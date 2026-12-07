@@ -41,8 +41,9 @@ static double step_loss(nt W, nt b, nt_opt *o, const float *x, const float *y)
     return l;
 }
 
-/* train, save, take the next loss, train on, restore: the next loss repeats (opt.t is host state, set back by hand) */
-static int test_ckpt_resume(void)
+/* train, save (with the optimiser's step count and scalars), take the next loss, train on, restore: the next loss repeats
+   with no fix-up of the optimiser. st selects safetensors over nwc format. */
+static int resume(int st)
 {
     const float x[8] = {1, 0, 0, 1, 1, 1, -1, 2}, y[4] = {1, 2, 3, 3};
     nt W = nt_param("W", 2, (int64_t[]){2, 1}), b = nt_param("b", 1, (int64_t[]){1});
@@ -52,20 +53,23 @@ static int test_ckpt_resume(void)
     nt_opt_init(&o, NT_ADAMW, 2, ps);
     o.lr = 0.05;
     for (int i = 0; i < 5; i++) step_loss(W, b, &o, x, y);
-    const char *path = DIR "ckpt_resume.nwck";
-    if (nt_save(path)) return 1;
-    const int64_t t = o.t;
+    const char *path = st ? DIR "ckpt_resume.safetensors" : DIR "ckpt_resume.nwck";
+    if (st ? nt_save_safetensors_opt(path, &o) : nt_save_opt(path, &o)) return 1;
     const double next = step_loss(W, b, &o, x, y);
     for (int i = 0; i < 3; i++) step_loss(W, b, &o, x, y);
-    if (nt_load(path)) return 1;
-    o.t = t;
+    o.lr = 0.5, o.beta1 = 0.1;   /* scrambled host state, to be restored from the file */
+    if (st ? nt_load_safetensors_opt(path, &o) : nt_load_opt(path, &o)) return 1;
+    const int restored = o.lr == 0.05 && o.beta1 == 0.9 && o.t == 5;
     const double again = step_loss(W, b, &o, x, y);
     printf("  next loss %.9g, after restore %.9g\n", next, again);
     nt_opt_free(&o);
     nt_free_all();
-    return next != again;
+    return next != again || !restored;
 }
+static int test_ckpt_resume(void) { return resume(0); }
 NWC_TEST(ckpt_resume);
+static int test_ckpt_resume_safetensors(void) { return resume(1); }
+NWC_TEST(ckpt_resume_safetensors);
 
 /* a name the program does not have is skipped (shape mismatches are nwc_fail, which exits) */
 static int test_ckpt_unknown(void)

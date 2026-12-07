@@ -45,13 +45,6 @@ nt nt_param(const char *name, int rank, const int64_t *shape);             /* re
 nt nt_state(const char *name, int rank, const int64_t *shape);             /* real, persistent, zero; not trainable */
 void nt_param_set(nt p, const float *data);                                /* host values into a parameter or state */
 void nt_param_get(nt p, float *data);
-/* checkpoints: every persistent tensor (params and optimiser state) by name; f32 values. Load matches by name, fails on a
-   shape mismatch, warns and skips names the program has no tensor for. Both return 0 on success, -1 if the file cannot be
-   opened or is malformed (nwc_fail on shape mismatch). nt_opt.t (the step count) is host state and is not saved. */
-int nt_save(const char *path);
-int nt_load(const char *path);
-int nt_save_safetensors(const char *path);
-int nt_load_safetensors(const char *path);
 nt nt_const(double v);                                                     /* real scalar (rank 0) */
 nt nt_full(nt_dtype, int rank, const int64_t *shape, double v);
 nt nt_arange(int64_t n);                                                   /* I32 [n]: 0 .. n-1 */
@@ -135,6 +128,19 @@ enum { NT_SGD, NT_ADAMW };
 void nt_opt_init(nt_opt *, int kind, int n, const nt *params);   /* defaults: lr 1e-3, momentum 0, betas .9 .999, eps 1e-8, wd 0 */
 void nt_opt_step(nt_opt *, const nt *grads);                     /* builds the update as nt_assign of each parameter */
 void nt_opt_free(nt_opt *);
+/* checkpoints: every persistent tensor (params and optimiser state) by name; f32 values. Load matches by name, fails on a
+   shape mismatch, warns and skips names the program has no tensor for. Both return 0 on success, -1 if the file cannot be
+   opened or is malformed (nwc_fail on shape mismatch). The _opt forms also store the host-side optimiser state (step count
+   t, lr, momentum, beta1, beta2, eps, wd) as metadata, and load restores it into the given nt_opt (null = tensors only);
+   a file without that metadata leaves the optimiser as it is. nt_save(p) is nt_save_opt(p, nullptr). */
+int nt_save_opt(const char *path, const nt_opt *o);
+int nt_load_opt(const char *path, nt_opt *o);
+int nt_save_safetensors_opt(const char *path, const nt_opt *o);
+int nt_load_safetensors_opt(const char *path, nt_opt *o);
+static inline int nt_save(const char *path) { return nt_save_opt(path, nullptr); }
+static inline int nt_load(const char *path) { return nt_load_opt(path, nullptr); }
+static inline int nt_save_safetensors(const char *path) { return nt_save_safetensors_opt(path, nullptr); }
+static inline int nt_load_safetensors(const char *path) { return nt_load_safetensors_opt(path, nullptr); }
 void nt_ema(int n, const nt *params, const nt *avg, double decay);
 
 #ifdef __cplusplus

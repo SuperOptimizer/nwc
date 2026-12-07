@@ -75,15 +75,55 @@ static float *tensor_f32(nt_node *p)
     return d;
 }
 
+/* optimiser metadata: the host-side scalars of an nt_opt as string key/value pairs (the step count t and the
+   hyper-parameters; kind, n and the state tensors are structure, not metadata) */
+#define NOKEYS 7
+static const char *const okeys[NOKEYS] = {"t", "lr", "momentum", "beta1", "beta2", "eps", "wd"};
+static void opt_vals(const nt_opt *o, char v[NOKEYS][32])
+{
+    snprintf(v[0], 32, "%lld", (long long)o->t);
+    snprintf(v[1], 32, "%.17g", o->lr), snprintf(v[2], 32, "%.17g", o->momentum);
+    snprintf(v[3], 32, "%.17g", o->beta1), snprintf(v[4], 32, "%.17g", o->beta2);
+    snprintf(v[5], 32, "%.17g", o->eps), snprintf(v[6], 32, "%.17g", o->wd);
+}
+/* unknown keys are ignored, so files from other tools (or older ones) load */
+static void opt_set(nt_opt *o, const char *k, const char *v)
+{
+    double *f[NOKEYS] = {nullptr, &o->lr, &o->momentum, &o->beta1, &o->beta2, &o->eps, &o->wd};
+    for (int i = 0; i < NOKEYS; i++)
+        if (!strcmp(k, okeys[i])) {
+            if (i) *f[i] = strtod(v, nullptr);
+            else o->t = strtoll(v, nullptr, 10);
+        }
+}
+
 /* ---- nwc format: "NWCKPT\0\0", u32 version, u32 count, then per tensor: u32 name length, name, u32 dtype (0 = f32),
-   u32 rank, i64 shape[rank], f32 data ---- */
-int nt_save(const char *path)
+   u32 rank, i64 shape[rank], f32 data; version 2 adds, after the tensors, u32 count then string pairs (u32 length, bytes)
+   of optimiser metadata ---- */
+static void put_str(FILE *f, const char *s)
+{
+    const uint32_t l = (uint32_t)strlen(s);
+    fwrite(&l, 4, 1, f), fwrite(s, 1, l, f);
+}
+/* a length-prefixed string at b + *o (nullptr when truncated) */
+static char *get_str(const char *b, size_t len, size_t *o)
+{
+    uint32_t l;
+    if (*o + 4 > len) return nullptr;
+    memcpy(&l, b + *o, 4), *o += 4;
+    if (*o + l > len) return nullptr;
+    char *r = strndup(b + *o, l);
+    *o += l;
+    return r;
+}
+
+int nt_save_opt(const char *path, const nt_opt *o)
 {
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
     nt_node **ps;
     const int n = persist_list(&ps);
-    const uint32_t ver = 1, cnt = (uint32_t)n;
+    const uint32_t ver = o ? 2 : 1, cnt = (uint32_t)n;
     fwrite("NWCKPT\0\0", 1, 8, f), fwrite(&ver, 4, 1, f), fwrite(&cnt, 4, 1, f);
     for (int i = 0; i < n; i++) {
         const nt_node *p = ps[i];
@@ -95,10 +135,17 @@ int nt_save(const char *path)
         free(d);
     }
     free(ps);
+    if (o) {
+        char v[NOKEYS][32];
+        const uint32_t mc = NOKEYS;
+        opt_vals(o, v);
+        fwrite(&mc, 4, 1, f);
+        for (int i = 0; i < NOKEYS; i++) put_str(f, okeys[i]), put_str(f, v[i]);
+    }
     return fclose(f) ? -1 : 0;
 }
 
-int nt_load(const char *path)
+int nt_load_opt(const char *path, nt_opt *o)
 {
     size_t len;
     char *b = slurp(path, &len);
@@ -106,25 +153,38 @@ int nt_load(const char *path)
     entry *e = nullptr;
     uint32_t cnt = 0, ver;
     int got = 0, bad = 1;
-    size_t o = 16;
+    size_t pos = 16;
+    nt_opt tmp = o ? *o : (nt_opt){0};
     if (len < 16 || memcmp(b, "NWCKPT\0\0", 8)) goto done;
     memcpy(&ver, b + 8, 4), memcpy(&cnt, b + 12, 4);
-    if (ver != 1 || cnt > 1000000) goto done;
+    if ((ver != 1 && ver != 2) || cnt > 1000000) goto done;
     e = calloc((size_t)cnt + 1, sizeof *e);
     for (; got < (int)cnt; got++) {
         uint32_t nl, dt, rk;
         entry *t = &e[got];
-        if (o + 4 > len) goto done;
-        memcpy(&nl, b + o, 4), o += 4;
-        if (o + nl + 8 > len) goto done;
-        t->name = strndup(b + o, nl), o += nl;
-        memcpy(&dt, b + o, 4), memcpy(&rk, b + o + 4, 4), o += 8;
-        if (dt != 0 || rk > NT_MAXDIM || o + 8 * (size_t)rk > len) goto done;
-        memcpy(t->shape, b + o, 8 * (size_t)rk), o += 8 * (size_t)rk, t->rank = (int)rk;
+        if (pos + 4 > len) goto done;
+        memcpy(&nl, b + pos, 4), pos += 4;
+        if (pos + nl + 8 > len) goto done;
+        t->name = strndup(b + pos, nl), pos += nl;
+        memcpy(&dt, b + pos, 4), memcpy(&rk, b + pos + 4, 4), pos += 8;
+        if (dt != 0 || rk > NT_MAXDIM || pos + 8 * (size_t)rk > len) goto done;
+        memcpy(t->shape, b + pos, 8 * (size_t)rk), pos += 8 * (size_t)rk, t->rank = (int)rk;
         size_t m = 1;
         for (uint32_t d = 0; d < rk; d++) m *= (size_t)t->shape[d];
-        if (o + 4 * m > len) goto done;
-        t->data = malloc((m ? m : 1) * 4), memcpy(t->data, b + o, 4 * m), o += 4 * m;
+        if (pos + 4 * m > len) goto done;
+        t->data = malloc((m ? m : 1) * 4), memcpy(t->data, b + pos, 4 * m), pos += 4 * m;
+    }
+    if (ver == 2) {
+        uint32_t mc;
+        if (pos + 4 > len) goto done;
+        memcpy(&mc, b + pos, 4), pos += 4;
+        if (mc > 1000) goto done;
+        for (uint32_t i = 0; i < mc; i++) {
+            char *k = get_str(b, len, &pos), *v = k ? get_str(b, len, &pos) : nullptr;
+            if (!v) { free(k); goto done; }
+            if (o) opt_set(&tmp, k, v);
+            free(k), free(v);
+        }
     }
     bad = 0;
 done:
@@ -132,6 +192,7 @@ done:
     if (bad) { free_entries(got < (int)cnt ? got + 1 : (int)cnt, e); return -1; }
     apply(path, (int)cnt, e);
     free_entries((int)cnt, e);
+    if (o) *o = tmp;
     return 0;
 }
 
@@ -147,7 +208,7 @@ static void jstr(FILE *f, const char *s)
     fputc('"', f);
 }
 
-int nt_save_safetensors(const char *path)
+int nt_save_safetensors_opt(const char *path, const nt_opt *o)
 {
     nt_node **ps;
     const int n = persist_list(&ps);
@@ -155,11 +216,24 @@ int nt_save_safetensors(const char *path)
     size_t sz = 0;
     FILE *h = open_memstream(&tmp, &sz);
     fputc('{', h);
+    int sep = 0;
+    if (o) {
+        char v[NOKEYS][32];
+        opt_vals(o, v);
+        fputs("\"__metadata__\":{", h);
+        for (int i = 0; i < NOKEYS; i++) {
+            if (i) fputc(',', h);
+            jstr(h, okeys[i]), fputc(':', h), jstr(h, v[i]);
+        }
+        fputc('}', h);
+        sep = 1;
+    }
     uint64_t off = 0;
     for (int i = 0; i < n; i++) {
         const nt_node *p = ps[i];
         const uint64_t bytes = (uint64_t)nwc_numel(p) * 4;
-        if (i) fputc(',', h);
+        if (sep) fputc(',', h);
+        sep = 1;
         jstr(h, p->name);
         fputs(":{\"dtype\":\"F32\",\"shape\":[", h);
         for (int d = 0; d < p->rank; d++) fprintf(h, "%s%lld", d ? "," : "", (long long)p->shape[d]);
@@ -240,6 +314,26 @@ static int jskip(jp *j)
     return 1;
 }
 
+/* the __metadata__ object: string values are optimiser scalars (kept if want), other values are skipped */
+static int jmeta(jp *j, nt_opt *tmp, int want)
+{
+    if (!eat(j, '{')) return 0;
+    if (eat(j, '}')) return 1;
+    do {
+        char *k = jstring(j);
+        if (!k || !eat(j, ':')) { free(k); return 0; }
+        ws(j);
+        if (j->s < j->end && *j->s == '"') {
+            char *v = jstring(j);
+            if (!v) { free(k); return 0; }
+            if (want) opt_set(tmp, k, v);
+            free(v);
+        } else if (!jskip(j)) { free(k); return 0; }
+        free(k);
+    } while (eat(j, ','));
+    return eat(j, '}');
+}
+
 /* one tensor's object {dtype, shape, data_offsets}; fills t (shape) and the offsets */
 static int jtensor(jp *j, entry *t, const char *path, long long off[2])
 {
@@ -276,7 +370,7 @@ static int jtensor(jp *j, entry *t, const char *path, long long off[2])
     return ok;
 }
 
-int nt_load_safetensors(const char *path)
+int nt_load_safetensors_opt(const char *path, nt_opt *o)
 {
     size_t len;
     char *b = slurp(path, &len);
@@ -284,6 +378,7 @@ int nt_load_safetensors(const char *path)
     uint64_t hl;
     entry *e = nullptr;
     int n = 0, cap = 0, bad = 1;
+    nt_opt tmp = o ? *o : (nt_opt){0};
     if (len < 8) goto done;
     memcpy(&hl, b, 8);
     if (hl > len - 8) goto done;
@@ -297,7 +392,7 @@ int nt_load_safetensors(const char *path)
             if (!name || !eat(&j, ':')) { free(name); goto done; }
             if (!strcmp(name, "__metadata__")) {
                 free(name);
-                if (!jskip(&j)) goto done;
+                if (!jmeta(&j, &tmp, o != nullptr)) goto done;
                 continue;
             }
             if (n == cap) e = realloc(e, (size_t)(cap = cap ? 2 * cap : 16) * sizeof *e);
@@ -318,5 +413,6 @@ done:
     if (bad) { free_entries(n, e); return -1; }
     apply(path, n, e);
     free_entries(n, e);
+    if (o) *o = tmp;
     return 0;
 }
