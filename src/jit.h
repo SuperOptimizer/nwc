@@ -68,7 +68,8 @@ typedef struct {
 
 /* a GEMM schedule (emit.c): the GPU tile and the instruction it computes with */
 typedef enum { GP_F32, GP_TF32, GP_BF16 } gprec;
-typedef struct { int bm, bn, bk, tm, tn, aord, bord; gprec prec; } gcfg;   /* aord / bord: 1 loads along k first */
+typedef struct { int bm, bn, bk, tm, tn, aord, bord; gprec prec; int split; } gcfg;   /* aord / bord: 1 loads along k first;
+                                                                                         split: k ranges added atomically */
 
 typedef struct { int slot; int kind; nt_node *target; } jroot;   /* kind 0 out, 1 assign (target the parameter), 2 read */
 
@@ -103,10 +104,11 @@ char *nwc_emit_c(const jprog *);
 char *nwc_emit_cu(const jprog *);
 /* one GEMM kernel under a given schedule, named name (the tuner's candidates) */
 char *nwc_emit_cu_gemm(const jprog *, int ki, const gcfg *, const char *name);
-int nwc_gemm_candidates(const kern *, gprec, gcfg *out, int max);
+int nwc_gemm_candidates(const kern *, gprec, int sms, gcfg *out, int max);
 void nwc_gemm_grid(const kern *, const gcfg *, unsigned grid[3], unsigned block[3]);
 /* the GPU launch shape of kernel i: block-per-output reduction or thread-per-output */
 int nwc_cu_blockred(const kern *);
+int nwc_cu_split(const jprog *, const kern *);   /* blocks per output of a split block reduction */
 
 /* cc.c: compile source text through the cache; returns the path of the built artefact (.so or .ptx), malloc'd */
 char *nwc_cc(const char *src, int cuda);
@@ -120,6 +122,9 @@ void nwc_jit_reset(void);
 void nwc_sync_val(nt_node *p);        /* a parameter's double value current (for the reference) */
 void nwc_param_dirty_val(nt_node *p); /* the double value was written: every other copy is stale */
 void nwc_jit_free_node(nt_node *);
+/* input buffers: reused across steps (no page faults each step), page-locked under the GPU backend (fast uploads) */
+void *nwc_raw_alloc(size_t bytes);
+void nwc_raw_free(void *);
 typedef struct { int programs, compiles, runs; } nwc_jit_stats;
 nwc_jit_stats nwc_jit_get_stats(void);
 

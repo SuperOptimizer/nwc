@@ -2,6 +2,7 @@
    (a __global__ per kernel). Every expression node is one statement, placed in the innermost loop it depends on. */
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include "jit.h"
@@ -125,7 +126,8 @@ static void lit_f(sbuf *b, double v)
 static void stmt(sbuf *b, const kern *k, int e, int ind)
 {
     const xn *x = &k->p.x[e];
-    sb(b, "%*sconst %s t%d = ", ind, "", x->ty == TY_F ? "float" : "int64_t", e);
+    /* integers whose bounds fit 32 bits compute in 32 (the GPU's 64-bit division is a long subroutine) */
+    sb(b, "%*sconst %s t%d = ", ind, "", x->ty == TY_F ? "float" : x->lo >= INT32_MIN && x->hi <= INT32_MAX ? "int" : "int64_t", e);
     const xn *A = x->k == X_UN || x->k == X_BIN || x->k == X_CAST || x->k == X_QUANT ? &k->p.x[x->a] : nullptr;
     switch (x->k) {
     case X_CF: lit_f(b, x->f); break;
@@ -382,6 +384,19 @@ int nwc_cu_blockred(const kern *k)
     return k->kind == K_MAP && k->redop != R_NONE && prod(k->shape, 0, k->rank) <= 4096 && prod(k->red, 0, k->nred) >= 512;
 }
 
+/* a block reduction over few outputs and a long domain splits each output over S blocks that add their partial sums
+   atomically (into an output the runtime zeroes); sums into f32 / i32 only */
+int nwc_cu_split(const jprog *p, const kern *k)
+{
+    if (!nwc_cu_blockred(k) || k->redop != R_SUM || (p->slot[k->out].dt != NT_F32 && p->slot[k->out].dt != NT_I32)) return 1;
+    const int64_t total = prod(k->shape, 0, k->rank), red = prod(k->red, 0, k->nred);
+    int64_t S = red / (256 * 32);
+    const int64_t want = (512 + total - 1) / total;
+    if (S > want) S = want;
+    if (S * total > 65535) S = 65535 / total;
+    return S < 1 ? 1 : (int)S;
+}
+
 static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
 {
     const kern *k = &p->k[ki];
@@ -416,11 +431,13 @@ static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
     emit_level(b, &L, 0, 4);
     if (br) {
         sb(b, "    __shared__ %s sh[256];\n", aty);
-        sb(b, "    for (int64_t p = blockIdx.x; p < %lldll; p += gridDim.x) {\n", (long long)total);
+        const int S = nwc_cu_split(p, k);
+        if (S > 1) sb(b, "    for (int64_t p = blockIdx.x / %d, part = blockIdx.x %% %d; p < %lldll; p += %lldll) {\n", S, S, (long long)total, (long long)total);
+        else sb(b, "    for (int64_t p = blockIdx.x, part = 0; p < %lldll; p += gridDim.x) {\n", (long long)total);
         unravel_vars(b, k, 0, k->rank, k->shape, "p", 8);
         emit_level(b, &L, 1, 8);
         acc_init(b, k, aty, 8);
-        sb(b, "        for (int64_t q = threadIdx.x; q < %lldll; q += blockDim.x) {\n", (long long)prod(k->red, 0, k->nred));
+        sb(b, "        for (int64_t q = part * 256 + threadIdx.x; q < %lldll; q += %d) {\n", (long long)prod(k->red, 0, k->nred), 256 * S);
         unravel_vars(b, k, k->rank, k->rank + k->nred, k->red, "q", 12);
         emit_level(b, &L, 2, 12);
         acc_add(b, k, k->root, 12);
@@ -429,7 +446,8 @@ static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
         if (k->redop == R_SUM) sb(b, "sh[threadIdx.x] += sh[threadIdx.x + s];\n");
         else sb(b, "sh[threadIdx.x] = sh[threadIdx.x + s] > sh[threadIdx.x] ? sh[threadIdx.x + s] : sh[threadIdx.x];\n");
         sb(b, "            __syncthreads();\n        }\n");
-        sb(b, "        if (threadIdx.x == 0) b%d[", k->out), out_index(b, k), sb(b, "] = (%s)sh[0];\n", ctype(p->slot[k->out].dt));
+        if (S > 1) sb(b, "        if (threadIdx.x == 0) atomicAdd(&b%d[", k->out), out_index(b, k), sb(b, "], (%s)sh[0]);\n", ctype(p->slot[k->out].dt));
+        else sb(b, "        if (threadIdx.x == 0) b%d[", k->out), out_index(b, k), sb(b, "] = (%s)sh[0];\n", ctype(p->slot[k->out].dt));
         sb(b, "        __syncthreads();\n    }\n}\n");
         lv_free(&L);
         return;
@@ -582,24 +600,119 @@ static void emit_c_gemm(sbuf *b, const jprog *p, int ki)
 /* ---- GPU ---- */
 static void unroll_note(sbuf *b) { (void)b; }
 
-/* the global -> shared loads of one operand: e over rows x BK, order 1 walks k fastest */
-static void cu_load(sbuf *b, const kern *k, int root, int rows, int bk, int ord, int nthr, const char *row_var, const char *row0,
-                    int64_t rext, const char *store_fmt)
+/* the global -> shared loads of one operand: e over rows x BK, order 1 walks k fastest. Each thread loads the same
+   (row, k offset) pairs every k step, so when they are few (cnt) the parts of the operand's expression that do not
+   depend on k (the row's coordinates, its base address, its bounds) are computed once before the k loop (ld_pre) into
+   registers h<tag><node>_<j>, and the loop (ld_loop) evaluates only the rest */
+typedef struct {
+    const kern *k;
+    int root, rows, bk, ord, nthr, cnt;
+    const char *rv, *row0, *tag;
+    int64_t rext;
+    char *u, *dep, *fr;   /* reached, depends on v3, frontier (hoisted and used in the loop) */
+} ldop;
+
+static void ld_init(ldop *o, const kern *k, int root, int rows, int bk, int ord, int nthr, const char *rv, const char *row0, int64_t rext,
+                    const char *tag)
 {
-    sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) {\n", rows * bk, nthr);
-    if (ord) sb(b, "            const int kk = e %% %d, rr = e / %d;\n", bk, bk);
-    else sb(b, "            const int rr = e %% %d, kk = e / %d;\n", rows, rows);
-    sb(b, "            const int64_t %s = %s + rr, v3 = k0 + kk;\n            float val = 0.0f;\n", row_var, row0);
-    sb(b, "            if (%s < %lldll && v3 < %lldll) {\n", row_var, (long long)rext, (long long)k->gk);
-    emit_sub(b, k, root, 16);
-    sb(b, "                val = t%d;\n            }\n", root);
-    sb(b, "%s", store_fmt);
-    sb(b, "        }\n");
+    *o = (ldop){k, root, rows, bk, ord, nthr, 0, rv, row0, tag, rext, nullptr, nullptr, nullptr};
+    const int n = k->p.n;
+    o->u = calloc((size_t)n + 1, 1), o->dep = calloc((size_t)n + 1, 1), o->fr = calloc((size_t)n + 1, 1);
+    mark_reach(k, root, o->u);
+    for (int e = 0; e < n; e++) {   /* children come before parents */
+        const xn *x = &k->p.x[e];
+        char d = 0;
+        switch (x->k) {
+        case X_VAR: d = x->a == 3; break;
+        case X_LOAD: case X_RAND: d = o->dep[x->b]; break;
+        case X_UN: case X_CAST: case X_QUANT: d = o->dep[x->a]; break;
+        case X_BIN: d = o->dep[x->a] | o->dep[x->b]; break;
+        case X_SEL: d = o->dep[x->a] | o->dep[x->b] | o->dep[x->c]; break;
+        default: break;
+        }
+        o->dep[e] = d;
+    }
+    int nf = 0;
+    for (int e = 0; e < n; e++) {
+        if (!o->u[e] || !o->dep[e]) continue;
+        const xn *x = &k->p.x[e];
+        const int ch[3] = {x->k == X_LOAD || x->k == X_RAND ? x->b : x->a, x->k == X_BIN || x->k == X_SEL ? x->b : -1, x->k == X_SEL ? x->c : -1};
+        for (int c = 0; c < 3; c++) {
+            if (x->k == X_CF || x->k == X_CI || x->k == X_VAR) break;
+            const int q = ch[c];
+            if (q < 0 || o->dep[q]) continue;
+            const int qk = k->p.x[q].k;
+            if (qk == X_CF || qk == X_CI || qk == X_VAR) continue;
+            nf += !o->fr[q], o->fr[q] = 1;
+        }
+    }
+    if (rows * bk % nthr == 0 && rows * bk / nthr <= 32 && nf * (rows * bk / nthr) <= 96 && o->dep[root]) o->cnt = rows * bk / nthr;
+}
+static void ld_free(ldop *o) { free(o->u), free(o->dep), free(o->fr); }
+
+static void ld_rk(sbuf *b, const ldop *o, int j, int ind)
+{
+    sb(b, "%*sconst int e = threadIdx.x + %d;\n", ind, "", j * o->nthr);
+    if (o->ord) sb(b, "%*sconst int kk = e %% %d, rr = e / %d;\n", ind, "", o->bk, o->bk);
+    else sb(b, "%*sconst int rr = e %% %d, kk = e / %d;\n", ind, "", o->rows, o->rows);
+}
+
+static void ld_pre(sbuf *b, const ldop *o)
+{
+    if (!o->cnt) return;
+    const kern *k = o->k;
+    for (int e = 0; e < k->p.n; e++)
+        if (o->fr[e])
+            for (int j = 0; j < o->cnt; j++) sb(b, "    %s h%s%d_%d;\n", k->p.x[e].ty == TY_F ? "float" : "int64_t", o->tag, e, j);
+    for (int j = 0; j < o->cnt; j++) {
+        sb(b, "    {\n");
+        ld_rk(b, o, j, 8);
+        /* past the edge the row is clamped (its loads stay in bounds); the loop masks it */
+        sb(b, "        const int64_t %s = %s + rr < %lldll ? %s + rr : %lldll;\n", o->rv, o->row0, (long long)o->rext, o->row0, (long long)(o->rext - 1));
+        for (int e = 0; e < k->p.n; e++)
+            if (o->u[e] && !o->dep[e]) stmt(b, k, e, 8);
+        for (int e = 0; e < k->p.n; e++)
+            if (o->fr[e]) sb(b, "        h%s%d_%d = t%d;\n", o->tag, e, j, e);
+        sb(b, "    }\n");
+    }
+}
+
+static void ld_loop(sbuf *b, const ldop *o, const char *store)
+{
+    const kern *k = o->k;
+    if (!o->cnt) {
+        sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) {\n", o->rows * o->bk, o->nthr);
+        if (o->ord) sb(b, "            const int kk = e %% %d, rr = e / %d;\n", o->bk, o->bk);
+        else sb(b, "            const int rr = e %% %d, kk = e / %d;\n", o->rows, o->rows);
+        sb(b, "            const int64_t %s = %s + rr, v3 = k0 + kk;\n            float val = 0.0f;\n", o->rv, o->row0);
+        sb(b, "            if (%s < %lldll && v3 < kend) {\n", o->rv, (long long)o->rext);
+        emit_sub(b, k, o->root, 16);
+        sb(b, "                val = t%d;\n            }\n", o->root);
+        sb(b, "%s", store);
+        sb(b, "        }\n");
+        return;
+    }
+    for (int j = 0; j < o->cnt; j++) {
+        sb(b, "        {\n");
+        ld_rk(b, o, j, 12);
+        sb(b, "            const int64_t %s = %s + rr, v3 = k0 + kk;\n            float val = 0.0f;\n", o->rv, o->row0);
+        sb(b, "            if (%s < %lldll && v3 < kend) {\n", o->rv, (long long)o->rext);
+        for (int e = 0; e < k->p.n; e++)
+            if (o->fr[e]) sb(b, "                const %s t%d = h%s%d_%d;\n", k->p.x[e].ty == TY_F ? "float" : "int64_t", e, o->tag, e, j);
+        for (int e = 0; e < k->p.n; e++) {
+            if (!o->u[e] || o->fr[e]) continue;
+            const int kd = k->p.x[e].k;
+            if (o->dep[e] || kd == X_CF || kd == X_CI || kd == X_VAR) stmt(b, k, e, 16);
+        }
+        sb(b, "                val = t%d;\n            }\n", o->root);
+        sb(b, "%s", store);
+        sb(b, "        }\n");
+    }
 }
 
 void nwc_gemm_grid(const kern *k, const gcfg *c, unsigned grid[3], unsigned block[3])
 {
-    grid[0] = (unsigned)((k->gn + c->bn - 1) / c->bn), grid[1] = (unsigned)((k->gm + c->bm - 1) / c->bm), grid[2] = (unsigned)k->gb;
+    grid[0] = (unsigned)((k->gn + c->bn - 1) / c->bn), grid[1] = (unsigned)((k->gm + c->bm - 1) / c->bm), grid[2] = (unsigned)(k->gb * c->split);
     block[0] = c->prec == GP_F32 ? (unsigned)((c->bm / c->tm) * (c->bn / c->tn)) : (unsigned)(32 * c->tm * c->tn), block[1] = block[2] = 1;
 }
 
@@ -612,19 +725,27 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
     sb(b, ") {\n");
     const int BM = c->bm, BN = c->bn, BK = c->bk;
-    sb(b, "    const int64_t v0 = blockIdx.z, m0 = (int64_t)blockIdx.y * %d, n0 = (int64_t)blockIdx.x * %d;\n", BM, BN);
+    {   /* split-K: blockIdx.z covers batch x split; each split a range of k in whole tiles */
+        const int64_t chunk = ((k->gk + c->split - 1) / c->split + BK - 1) / BK * BK;
+        sb(b, "    const int64_t v0 = blockIdx.z / %d, m0 = (int64_t)blockIdx.y * %d, n0 = (int64_t)blockIdx.x * %d;\n", c->split, BM, BN);
+        sb(b, "    const int64_t kbeg = (int64_t)(blockIdx.z %% %d) * %lldll, kend = kbeg + %lldll < %lldll ? kbeg + %lldll : %lldll;\n", c->split,
+           (long long)chunk, (long long)chunk, (long long)k->gk, (long long)chunk, (long long)k->gk);
+    }
+    const char *stor = c->split > 1 ? "            atomicAdd(&b%d[t%d], %s);\n" : "            b%d[t%d] = %s;\n";
     if (c->prec == GP_F32) {
         const int TM = c->tm, TN = c->tn, RY = BM / TM, RX = BN / TN, NT = RY * RX;
         sb(b, "    __shared__ float As[%d][%d], Bs[%d][%d];\n", BK, BM + 4, BK, BN + 4);
         sb(b, "    const int tr = threadIdx.x / %d, tc = threadIdx.x %% %d;\n", RX, RX);
         for (int i = 0; i < TM; i++)
             for (int j = 0; j < TN; j++) sb(b, "    float c%d_%d = 0.0f;\n", i, j);
-        sb(b, "    for (int64_t k0 = 0; k0 < %lldll; k0 += %d) {\n", (long long)k->gk, BK);
-        char st[128];
-        snprintf(st, sizeof st, "            As[kk][rr] = val;\n");
-        cu_load(b, k, k->ga, BM, BK, c->aord, NT, "v1", "m0", k->gm, st);
-        snprintf(st, sizeof st, "            Bs[kk][rr] = val;\n");
-        cu_load(b, k, k->gbx, BN, BK, c->bord, NT, "v2", "n0", k->gn, st);
+        ldop la, lb;
+        ld_init(&la, k, k->ga, BM, BK, c->aord, NT, "v1", "m0", k->gm, "a");
+        ld_init(&lb, k, k->gbx, BN, BK, c->bord, NT, "v2", "n0", k->gn, "b");
+        ld_pre(b, &la), ld_pre(b, &lb);
+        sb(b, "    for (int64_t k0 = kbeg; k0 < kend; k0 += %d) {\n", BK);
+        ld_loop(b, &la, "            As[kk][rr] = val;\n");
+        ld_loop(b, &lb, "            Bs[kk][rr] = val;\n");
+        ld_free(&la), ld_free(&lb);
         sb(b, "        __syncthreads();\n");
         for (int kk = 0; kk < BK; kk++) {
             sb(b, "        {\n");
@@ -640,7 +761,10 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                 sb(b, "    {\n        const int64_t v1 = m0 + tr + %d, v2 = n0 + tc + %d;\n", i * RY, j * RX);
                 sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n", (long long)k->gm, (long long)k->gn);
                 emit_sub(b, k, k->gout, 12);
-                sb(b, "            b%d[t%d] = c%d_%d;\n        }\n    }\n", k->out, k->gout, i, j);
+                char v[24];
+                snprintf(v, sizeof v, "c%d_%d", i, j);
+                sb(b, stor, k->out, k->gout, v);
+                sb(b, "        }\n    }\n");
             }
         sb(b, "}\n");
         return;
@@ -654,14 +778,19 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     sb(b, "    const int wm = (w / %d) * %d, wn = (w %% %d) * %d;\n", WX, WM, WX, WN);
     for (int i = 0; i < MT; i++)
         for (int j = 0; j < NTL; j++) sb(b, "    float d%d_%d_0 = 0.f, d%d_%d_1 = 0.f, d%d_%d_2 = 0.f, d%d_%d_3 = 0.f;\n", i, j, i, j, i, j, i, j);
-    sb(b, "    for (int64_t k0 = 0; k0 < %lldll; k0 += %d) {\n", (long long)k->gk, BK);
+    ldop la, lb;
+    ld_init(&la, k, k->ga, BM, BK, c->aord, 32 * NW, "v1", "m0", k->gm, "a");
+    ld_init(&lb, k, k->gbx, BN, BK, c->bord, 32 * NW, "v2", "n0", k->gn, "b");
+    ld_pre(b, &la), ld_pre(b, &lb);
+    sb(b, "    for (int64_t k0 = kbeg; k0 < kend; k0 += %d) {\n", BK);
     const char *cv = bf ? "            { uint32_t u = nwc_bits(val); u = (u & 0x7fffffffu) > 0x7f800000u ? u : u + 0x7fffu + (u >> 16 & 1u); %s[rr][kk] = (uint16_t)(u >> 16); }\n"
                         : "            { uint32_t u; asm(\"cvt.rna.tf32.f32 %%0, %%1;\" : \"=r\"(u) : \"f\"(val)); %s[rr][kk] = u; }\n";
     char st[512];
     snprintf(st, sizeof st, cv, "As");
-    cu_load(b, k, k->ga, BM, BK, c->aord, 32 * NW, "v1", "m0", k->gm, st);
+    ld_loop(b, &la, st);
     snprintf(st, sizeof st, cv, "Bs");
-    cu_load(b, k, k->gbx, BN, BK, c->bord, 32 * NW, "v2", "n0", k->gn, st);
+    ld_loop(b, &lb, st);
+    ld_free(&la), ld_free(&lb);
     sb(b, "        __syncthreads();\n");
     for (int kk = 0; kk < BK; kk += ks) {
         sb(b, "        {\n");
@@ -701,7 +830,10 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                 sb(b, "    {\n        const int64_t v1 = m0 + wm + %d + g + %d, v2 = n0 + wn + %d + 2 * t + %d;\n", i * 16, q >= 2 ? 8 : 0, j * 8, q & 1);
                 sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n", (long long)k->gm, (long long)k->gn);
                 emit_sub(b, k, k->gout, 12);
-                sb(b, "            b%d[t%d] = d%d_%d_%d;\n        }\n    }\n", k->out, k->gout, i, j, q);
+                char v[24];
+                snprintf(v, sizeof v, "d%d_%d_%d", i, j, q);
+                sb(b, stor, k->out, k->gout, v);
+                sb(b, "        }\n    }\n");
             }
     sb(b, "}\n");
     unroll_note(b);
@@ -714,20 +846,29 @@ char *nwc_emit_cu_gemm(const jprog *p, int ki, const gcfg *c, const char *name)
     return b.s;
 }
 
-int nwc_gemm_candidates(const kern *k, gprec prec, gcfg *out, int max)
+/* split-K when the output tiles alone leave the device idle: aim at 4 blocks per SM, each split at least 16 k-tiles */
+static int ksplit(const kern *k, const gcfg *c, int sms)
+{
+    const int64_t blocks = ((k->gm + c->bm - 1) / c->bm) * ((k->gn + c->bn - 1) / c->bn) * k->gb;
+    int64_t s = (4 * sms + blocks - 1) / blocks;
+    const int64_t mx = k->gk / (16 * c->bk);
+    if (s > mx) s = mx;
+    if (s * k->gb > 65535) s = 65535 / k->gb;
+    return s < 1 ? 1 : (int)s;
+}
+int nwc_gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int max)
 {
     int n = 0;
-    (void)k;
     if (prec == GP_F32) {
         static const int t[][5] = {{64, 64, 8, 4, 4}, {128, 64, 8, 8, 4}, {64, 128, 8, 4, 8}, {128, 128, 8, 8, 8}, {32, 64, 8, 2, 4}, {32, 32, 8, 2, 2}};
         for (size_t i = 0; i < sizeof t / sizeof *t; i++)
             for (int o = 0; o < 4 && n < max; o++)
-                out[n++] = (gcfg){t[i][0], t[i][1], t[i][2], t[i][3], t[i][4], o & 1, o >> 1, prec};
+                out[n] = (gcfg){t[i][0], t[i][1], t[i][2], t[i][3], t[i][4], o & 1, o >> 1, prec, 1}, out[n].split = ksplit(k, &out[n], sms), n++;
     } else {
         static const int t[][4] = {{64, 64, 2, 2}, {128, 64, 2, 2}, {64, 128, 2, 2}, {128, 128, 2, 4}, {32, 64, 1, 2}, {64, 32, 2, 1}};
         for (size_t i = 0; i < sizeof t / sizeof *t; i++)
             for (int o = 0; o < 4 && n < max; o++)
-                out[n++] = (gcfg){t[i][0], t[i][1], 32, t[i][2], t[i][3], o & 1, o >> 1, prec};
+                out[n] = (gcfg){t[i][0], t[i][1], 32, t[i][2], t[i][3], o & 1, o >> 1, prec, 1}, out[n].split = ksplit(k, &out[n], sms), n++;
     }
     return n;
 }

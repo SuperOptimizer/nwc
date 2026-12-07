@@ -182,6 +182,42 @@ static void lin_bounds(const xpool *p, const lin *l, int64_t *lo, int64_t *hi)
     *lo = sat(a), *hi = sat(b);
 }
 
+/* recombine digits: x % a + (x / a) a = x and x % a + ((x / a) % b) a = x % (a b), for floor division by a, b > 0 (an index
+   split into coordinates and flattened again comes back whole) */
+static int is_dm(const xpool *p, int e, int op, int *x, int64_t *n)
+{
+    const xn *q = &p->x[e];
+    if (q->k != X_BIN || q->op != op || p->x[q->b].k != X_CI || p->x[q->b].i <= 0) return 0;
+    *x = q->a, *n = p->x[q->b].i;
+    return 1;
+}
+static void lin_fold(xpool *p, lin *l)
+{
+    for (int again = 1; again && !l->over;) {
+        again = 0;
+        for (int i = 0; i < l->n && !again; i++) {
+            int X, D, X2;
+            int64_t a, a2, b;
+            if (!is_dm(p, l->atom[i], B_MOD, &X, &a)) continue;
+            for (int j = 0; j < l->n && !again; j++) {
+                if (j == i || l->coef[j] != l->coef[i] * a) continue;
+                const int64_t c = l->coef[i];
+                if (is_dm(p, l->atom[j], B_DIV, &X2, &a2) && X2 == X && a2 == a) {
+                    const int ai = l->atom[i], aj = l->atom[j];
+                    lin_add(l, ai, -c), lin_add(l, aj, -c * a);
+                    lin_of(p, X, c, l);
+                    again = 1;
+                } else if (is_dm(p, l->atom[j], B_MOD, &D, &b) && is_dm(p, D, B_DIV, &X2, &a2) && X2 == X && a2 == a) {
+                    const int ai = l->atom[i], aj = l->atom[j];
+                    lin_add(l, ai, -c), lin_add(l, aj, -c * a);
+                    lin_of(p, x_bin(p, B_MOD, X, x_ci(p, a * b)), c, l);
+                    again = 1;
+                }
+            }
+        }
+    }
+}
+
 /* a / n and a % n (floor) by a positive constant: the terms whose coefficients n divides come out whole */
 static int divmod(xpool *p, int a, int64_t n, int mod)
 {
@@ -254,6 +290,7 @@ int x_bin(xpool *p, xbin op, int a, int b)
     case B_ADD: case B_SUB: {
         lin l = {0};
         lin_of(p, a, 1, &l), lin_of(p, b, op == B_ADD ? 1 : -1, &l);
+        lin_fold(p, &l);
         if (!l.over) return lin_build(p, &l);
         break;
     }

@@ -137,7 +137,7 @@ nt nt_input(nt_dtype dt, int rank, const int64_t *shape, const void *data)
 {
     nt_node *t = nwc_node(OP_INPUT, dt, rank, shape, 0, nullptr);
     const size_t bytes = (size_t)nwc_numel(t) * (dt == NT_U8 ? 1 : 4);
-    t->raw = xcalloc(bytes ? bytes : 1, 1);
+    t->raw = nwc_raw_alloc(bytes);
     memcpy(t->raw, data, bytes);
     return t;
 }

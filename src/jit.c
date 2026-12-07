@@ -87,7 +87,47 @@ void nwc_jit_free_node(nt_node *t)
         else free(t->xbuf);
         t->xbuf = nullptr;
     }
-    free(t->raw), t->raw = nullptr;
+    nwc_raw_free(t->raw), t->raw = nullptr;
+}
+
+/* the live and the idle input buffers; idle ones are kept up to 1 GiB in all */
+typedef struct { void *p; size_t n; int pinned, idle; } rawbuf;
+static rawbuf *raws;
+static int nraw, capraw;
+static size_t rawidle;
+void *nwc_raw_alloc(size_t n)
+{
+    if (!n) n = 1;
+    for (int i = 0; i < nraw; i++)
+        if (raws[i].idle && raws[i].n == n) {
+            raws[i].idle = 0, rawidle -= n;
+            return raws[i].p;
+        }
+    rawbuf r = {nullptr, n, 0, 0};
+    if (n >= (1u << 20) && nwc_backend() == BK_GPU && !cudaMallocHost(&r.p, n)) r.pinned = 1;
+    else r.p = malloc(n);
+    if (!r.p) nwc_fail("out of memory (%zu bytes)", n);
+    if (nraw == capraw) raws = realloc(raws, (size_t)(capraw = capraw ? 2 * capraw : 16) * sizeof *raws);
+    raws[nraw++] = r;
+    return r.p;
+}
+void nwc_raw_free(void *p)
+{
+    if (!p) return;
+    for (int i = 0; i < nraw; i++)
+        if (raws[i].p == p) {
+            raws[i].idle = 1, rawidle += raws[i].n;
+            /* over budget: drop the other idle buffers, oldest first */
+            for (int j = 0; j < nraw && rawidle > (1ull << 30); j++)
+                if (raws[j].idle && j != i) {
+                    if (raws[j].pinned) cudaFreeHost(raws[j].p);
+                    else free(raws[j].p);
+                    rawidle -= raws[j].n, raws[j--] = raws[--nraw];
+                    if (i == nraw) i = j + 1;
+                }
+            return;
+        }
+    free(p);
 }
 
 /* ---- GEMM schedules (GPU): NWC_GEMM=f32|tf32|bf16 picks the instruction (default f32); each kernel's tile is chosen by
@@ -141,7 +181,7 @@ static void tune(jprog *p, void **scratch)
         const kern *k = &p->k[i];
         if (k->kind != K_GEMM) continue;
         gcfg cand[64];
-        const int nc = nwc_gemm_candidates(k, prec, cand, 64);
+        const int nc = nwc_gemm_candidates(k, prec, dp.multiProcessorCount, cand, 64);
         p->cfg[i] = cand[heuristic(k, cand, nc, dp.multiProcessorCount)];
         /* below ~16M multiply-adds a kernel takes microseconds: not worth a search */
         if (!tuning || nc == 1 || (double)k->gb * (double)k->gm * (double)k->gn * (double)k->gk < 16e6) continue;
@@ -329,8 +369,53 @@ static const char *kname(int i)
     return names[i];
 }
 
+static double wall(void);
+int nwc_cu_split(const jprog *, const kern *);
+/* NWC_PROFILE=1: every kernel synchronised and timed; the totals per kernel print at exit */
+static int prof;
+typedef struct { const jprog *p; int k; double t; long n; } profent;
+static profent *profs;
+static int nprof, capprof;
+static void prof_note(const jprog *p, int k, double t)
+{
+    for (int i = 0; i < nprof; i++)
+        if (profs[i].p == p && profs[i].k == k) {
+            if (profs[i].n < 0) profs[i].t = t, profs[i].n = 1;   /* the first run loads the kernel: not counted */
+            else profs[i].t += t, profs[i].n++;
+            return;
+        }
+    if (nprof == capprof) profs = realloc(profs, (size_t)(capprof = capprof ? 2 * capprof : 64) * sizeof *profs);
+    profs[nprof++] = (profent){p, k, 0, -1};
+}
+static void prof_dump(void)
+{
+    double tot = 0;
+    for (int i = 0; i < nprof; i++) tot += profs[i].n > 0 ? profs[i].t : 0;
+    for (int a = 0; a < nprof; a++)   /* largest first */
+        for (int b = a + 1; b < nprof; b++)
+            if (profs[b].t > profs[a].t) { const profent x = profs[a]; profs[a] = profs[b], profs[b] = x; }
+    fprintf(stderr, "nwc profile: %.1f ms in kernels\n", tot * 1e3);
+    for (int i = 0; i < nprof && i < 25; i++) {
+        const kern *k = &profs[i].p->k[profs[i].k];
+        char what[96];
+        if (k->kind == K_GEMM) snprintf(what, sizeof what, "gemm %lldx%lldx%lld b%lld", (long long)k->gm, (long long)k->gn, (long long)k->gk, (long long)k->gb);
+        else {
+            int64_t w = 1, r = 1;
+            for (int d = 0; d < k->rank; d++) w *= k->shape[d];
+            for (int d = 0; d < k->nred; d++) r *= k->red[d];
+            snprintf(what, sizeof what, "%s out %lld red %lld", k->kind == K_MAP ? "map" : k->kind == K_SCATTER ? "scatter" : "mx4", (long long)w, (long long)r);
+        }
+        fprintf(stderr, "  %6.1f%% %9.3f ms/run  k%-3d %s\n", 100 * profs[i].t / tot, profs[i].n > 0 ? profs[i].t * 1e3 / profs[i].n : 0.0, profs[i].k, what);
+    }
+}
+
 static void run_gpu(jprog *p, void **B)
 {
+    static int pinit;
+    if (!pinit) {
+        pinit = 1;
+        if ((prof = getenv("NWC_PROFILE") && strcmp(getenv("NWC_PROFILE"), "0"))) atexit(prof_dump);
+    }
     struct __mcuda_module *m = p->mod;
     for (int i = 0; i < p->nk; i++) {
         const kern *k = &p->k[i];
@@ -343,6 +428,7 @@ static void run_gpu(jprog *p, void **B)
         unsigned grid[3] = {1, 1, 1}, block[3] = {256, 1, 1};
         if (k->kind == K_GEMM) {
             nwc_gemm_grid(k, &p->cfg[i], grid, block);
+            if (p->cfg[i].split > 1) ck(cudaMemset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt)), "memset");
             work = 0;
         } else if (k->kind == K_MX4) work = p->slot[k->out].numel / 32;
         else {
@@ -350,14 +436,24 @@ static void run_gpu(jprog *p, void **B)
             for (int d = 0; d < k->rank; d++) work *= k->shape[d];
         }
         if (k->kind == K_GEMM) {
-        } else if (nwc_cu_blockred(k)) grid[0] = (unsigned)(work < 65535 ? work : 65535);
+        } else if (nwc_cu_blockred(k)) {
+            const int S = nwc_cu_split(p, k);
+            if (S > 1) ck(cudaMemset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt)), "memset");
+            work *= S;
+            grid[0] = (unsigned)(work < 65535 ? work : 65535);
+        }
         else {
             const int64_t g = (work + 255) / 256;
             grid[0] = (unsigned)(g < 1 ? 1 : g > 65535 ? 65535 : g);
         }
         const char *name = kname(i);
+        const double t0 = prof ? wall() : 0;
         const int e = __mcuda_launch(m, name, grid, block, 0, nullptr, args);
         if (e) nwc_fail("launch %s: CUDA error %d (%s)", name, e, cudaGetErrorString((cudaError_t)e));
+        if (prof) {
+            ck(cudaDeviceSynchronize(), "profile");
+            prof_note(p, i, wall() - t0);
+        }
     }
 }
 
