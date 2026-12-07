@@ -406,3 +406,6 @@ int x_subst(xpool *p, int e, int v, int with)
     free(m);
     return out;
 }
+
+/* the node as given, unsimplified (its bounds from its children) */
+int x_node(xpool *p, xn e) { return mk(p, e); }
