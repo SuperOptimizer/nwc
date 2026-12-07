@@ -51,3 +51,7 @@ microkernel depends on for its speed (72 -> 131 GFLOP/s a core). Things nwc work
 - mcuda caches a launch by the address of the kernel name, so nwc passes interned names;
 - mcuda keeps every module record and its PTX forever (no unregister), so nwc never frees them;
 - mcc's x86-64 allocator keeps 3 of the 16 vector registers as scratch, so the CPU microkernel is 5x16, not 6x16.
+
+## Data (include/nt_data.h)
+
+Local zarr v2/v3 rank-3 arrays (raw, zstd, blosc, zlib/gzip codecs; no sharding): `nt_arr_read` / `nt_arr_input` read a crop `{z,y,x,d,h,w}` into a host buffer or an input tensor; `nt_sampler_*` keeps N slots of random mask-centred crops filled by a thread pool, deterministic in (seed, crop index).
