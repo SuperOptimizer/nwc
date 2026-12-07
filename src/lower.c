@@ -1,0 +1,414 @@
+/* Lowering: the graph a step needs, its canonical key, which nodes get buffers, and one kernel per buffer.
+   Movement ops become index arithmetic; elementwise chains fuse into their one consumer; reductions, matmuls and convs
+   are kernels whose loop body reads their inputs' fused expressions. */
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "jit.h"
+
+/* ---- the graph of a set of roots ---- */
+typedef struct {
+    nt_node **list;   /* every node, in creation order (inputs before users) */
+    int n;
+    int *users;       /* users within the graph, by list index */
+} graph;
+
+static int is_leaf(const nt_node *t) { return t->op == OP_INPUT || t->op == OP_PARAM || t->xbuf; }
+
+static int by_id(const void *a, const void *b)
+{
+    const uint64_t x = (*(nt_node *const *)a)->id, y = (*(nt_node *const *)b)->id;
+    return (x > y) - (x < y);
+}
+
+static void collect(int nr, nt_node *const *roots, graph *g)
+{
+    int cap = 256, top = 0, sc = 256;
+    nt_node **stack = malloc((size_t)sc * sizeof *stack);
+    g->list = malloc((size_t)cap * sizeof *g->list), g->n = 0;
+    if (!stack || !g->list) nwc_fail("out of memory");
+    for (int i = 0; i < nr; i++)
+        if (!roots[i]->lix) roots[i]->lix = -1, stack[top++] = roots[i];
+    while (top) {
+        nt_node *t = stack[--top];
+        if (g->n == cap) g->list = realloc(g->list, (size_t)(cap *= 2) * sizeof *g->list);
+        g->list[g->n++] = t;
+        if (is_leaf(t)) continue;
+        for (int i = 0; i < t->nin; i++)
+            if (!t->in[i]->lix) {
+                if (top + 1 >= sc) stack = realloc(stack, (size_t)(sc *= 2) * sizeof *stack);
+                t->in[i]->lix = -1, stack[top++] = t->in[i];
+            }
+    }
+    free(stack);
+    qsort(g->list, (size_t)g->n, sizeof *g->list, by_id);
+    g->users = calloc((size_t)g->n, sizeof *g->users);
+    for (int i = 0; i < g->n; i++) g->list[i]->lix = i + 1;
+    for (int i = 0; i < g->n; i++)
+        if (!is_leaf(g->list[i]))
+            for (int k = 0; k < g->list[i]->nin; k++) g->users[g->list[i]->in[k]->lix - 1]++;
+}
+static void release(graph *g)
+{
+    for (int i = 0; i < g->n; i++) g->list[i]->lix = 0;
+    free(g->list), free(g->users);
+}
+
+/* ---- the key: the graph's structure, with leaves by kind and position, parameters by identity ---- */
+typedef struct { char *s; size_t n, cap; } sbuf;
+static void sb(sbuf *b, const char *fmt, ...)
+{
+    va_list ap;
+    for (;;) {
+        va_start(ap, fmt);
+        const int k = vsnprintf(b->s ? b->s + b->n : nullptr, b->s ? b->cap - b->n : 0, fmt, ap);
+        va_end(ap);
+        if (b->s && b->n + (size_t)k < b->cap) { b->n += (size_t)k; return; }
+        b->cap = b->cap * 2 + (size_t)k + 256;
+        b->s = realloc(b->s, b->cap);
+        if (!b->s) nwc_fail("out of memory");
+    }
+}
+
+static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, sbuf *b)
+{
+    sb(b, "b%d;", backend);
+    for (int i = 0; i < g->n; i++) {
+        const nt_node *t = g->list[i];
+        sb(b, "%d:%d:", t->op, t->dt);
+        for (int d = 0; d < t->rank; d++) sb(b, "%lld,", (long long)t->shape[d]);
+        if (t->op == OP_PARAM) { sb(b, "P%llu;", (unsigned long long)t->id); continue; }
+        if (is_leaf(t)) { sb(b, t->op == OP_INPUT ? "I;" : "E;"); continue; }
+        for (int k = 0; k < t->nin; k++) sb(b, "<%d", t->in[k]->lix - 1);
+        uint64_t c;
+        memcpy(&c, &t->c, 8);
+        if (t->op == OP_CONST) sb(b, "c%llx", (unsigned long long)c);
+        for (int d = 0; d < NT_MAXDIM; d++)
+            if (t->a[d] || t->b[d]) sb(b, "a%d=%lld/%lld", d, (long long)t->a[d], (long long)t->b[d]);
+        if (t->op >= OP_CONV) for (int d = 0; d < 11; d++) sb(b, ".%d", t->cv[d]);
+        sb(b, ";");
+    }
+    for (int i = 0; i < nr; i++) sb(b, "R%d.%d.%llu;", roots[i]->lix - 1, kinds[i], targets && targets[i] ? (unsigned long long)targets[i]->id : 0ull);
+}
+
+char *nwc_graph_key(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend)
+{
+    graph g;
+    collect(nr, roots, &g);
+    sbuf b = {0};
+    key_of(&g, nr, roots, kinds, targets, backend, &b);
+    release(&g);
+    return b.s;
+}
+
+/* ---- lowering ---- */
+typedef struct {
+    jprog *p;
+    graph g;
+    int *slot;        /* by list index: the node's buffer, or -1 */
+    kern *k;          /* the kernel being built */
+} lw;
+
+static int is_move(nwc_op op) { return op >= OP_RESHAPE && op <= OP_FLIP; }
+static int is_cheap(nwc_op op) { return is_move(op) || op == OP_CONST || op == OP_ARANGE || op == OP_CAST; }
+static int is_kernel_op(const nt_node *t)
+{
+    return t->op == OP_SUM || t->op == OP_AMAX || t->op == OP_MATMUL || t->op >= OP_CONV || t->op == OP_SCATTER_ADD ||
+           (t->op == OP_QUANT && t->a[0] == NT_FMT_MX4);
+}
+
+static int add_slot(jprog *p, sbkind kind, nt_node *t)
+{
+    p->slot = realloc(p->slot, (size_t)(p->nslot + 1) * sizeof *p->slot);
+    if (!p->slot) nwc_fail("out of memory");
+    p->slot[p->nslot] = (jslot){kind, t->dt, nwc_numel(t), t, 0};
+    return p->nslot++;
+}
+
+/* below a node that reads its input many times per element (matmul, conv, a broadcast, a gather source): the first
+   non-movement node gets a buffer, so the work behind it is done once */
+static void mat_below(lw *L, nt_node *t, int *mat)
+{
+    while (is_move(t->op) && !is_leaf(t)) t = t->in[0];
+    if (!is_leaf(t) && t->op != OP_CONST && t->op != OP_ARANGE) mat[t->lix - 1] = 1;
+}
+
+static int flat(xpool *x, const int *idx, const nt_node *t)
+{
+    int f = x_ci(x, 0);
+    int64_t s = 1;
+    for (int d = t->rank - 1; d >= 0; d--) {
+        f = x_bin(x, B_ADD, f, x_bin(x, B_MUL, idx[d], x_ci(x, s)));
+        s *= t->shape[d];
+    }
+    return f;
+}
+static void unravel(xpool *x, int f, const nt_node *t, int *idx)
+{
+    int64_t s = 1;
+    for (int d = t->rank - 1; d >= 0; d--) {
+        idx[d] = x_bin(x, B_MOD, x_bin(x, B_DIV, f, x_ci(x, s)), x_ci(x, t->shape[d]));
+        s *= t->shape[d];
+    }
+}
+
+static int expr(lw *L, nt_node *t, const int *idx, int top);
+
+static int zero_of(xpool *x, const nt_node *t) { return t->dt == NT_F32 ? x_cf(x, 0) : x_ci(x, 0); }
+
+static int expr(lw *L, nt_node *t, const int *idx, int top)
+{
+    xpool *x = &L->k->p;
+    const int s = L->slot[t->lix - 1];
+    if (s >= 0 && !top) return x_load(x, s, flat(x, idx, t));
+    nt_node *a = t->nin ? t->in[0] : nullptr;
+    int j[NT_MAXDIM];
+    switch (t->op) {
+    case OP_CONST: return t->dt == NT_F32 ? x_cf(x, t->c) : x_ci(x, (int64_t)t->c);
+    case OP_ARANGE: return idx[0];
+    case OP_RAND: return x_rand(x, (uint64_t)t->a[0], flat(x, idx, t));
+    case OP_NEG: case OP_EXP: case OP_LOG: case OP_SQRT: case OP_RECIP: case OP_RELU: case OP_SIGMOID: case OP_TANH: case OP_ABS:
+    case OP_SIN: case OP_COS: case OP_FLOOR:
+        return x_un(x, (xun)(t->op - OP_NEG), expr(L, a, idx, 0));
+    case OP_CAST: return x_cast(x, expr(L, a, idx, 0), t->dt);
+    case OP_QUANT: return x_quant(x, expr(L, a, idx, 0), (int)t->a[0]);
+    case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MAX: case OP_MIN: case OP_LT: case OP_EQ: {
+        static const xbin m[] = {B_ADD, B_SUB, B_MUL, B_DIV, B_MAX, B_MIN, B_LT, B_EQ};
+        return x_bin(x, m[t->op - OP_ADD], expr(L, a, idx, 0), expr(L, t->in[1], idx, 0));
+    }
+    case OP_WHERE: {
+        int c = expr(L, a, idx, 0);
+        const int u = expr(L, t->in[1], idx, 0), v = expr(L, t->in[2], idx, 0);
+        if (x->x[c].ty == TY_F) return x_sel(x, x_bin(x, B_EQ, c, x_cf(x, 0)), v, u);
+        return x_sel(x, c, u, v);
+    }
+    case OP_RESHAPE: unravel(x, flat(x, idx, t), a, j); return expr(L, a, j, 0);
+    case OP_PERMUTE:
+        for (int d = 0; d < t->rank; d++) j[t->a[d]] = idx[d];
+        return expr(L, a, j, 0);
+    case OP_EXPAND:
+        for (int d = 0; d < t->rank; d++) j[d] = a->shape[d] == 1 ? x_ci(x, 0) : idx[d];
+        return expr(L, a, j, 0);
+    case OP_SLICE:
+        for (int d = 0; d < t->rank; d++) j[d] = x_bin(x, B_ADD, idx[d], x_ci(x, t->a[d]));
+        return expr(L, a, j, 0);
+    case OP_FLIP:
+        for (int d = 0; d < t->rank; d++) j[d] = t->a[0] >> d & 1 ? x_bin(x, B_SUB, x_ci(x, t->shape[d] - 1), idx[d]) : idx[d];
+        return expr(L, a, j, 0);
+    case OP_PAD: {
+        int ok = x_ci(x, 1);
+        for (int d = 0; d < t->rank; d++) {
+            j[d] = x_bin(x, B_SUB, idx[d], x_ci(x, t->a[d]));
+            ok = x_bin(x, B_AND, ok, x_bin(x, B_AND, x_bin(x, B_LT, x_ci(x, -1), j[d]), x_bin(x, B_LT, j[d], x_ci(x, a->shape[d]))));
+        }
+        return x_sel(x, ok, expr(L, a, j, 0), zero_of(x, t));
+    }
+    case OP_GATHER: {
+        unravel(x, expr(L, t->in[1], idx, 0), a, j);
+        return expr(L, a, j, 0);
+    }
+    default: nwc_fail("lower: %s has no buffer and no expression", nwc_op_name[t->op]);
+    }
+}
+
+static void var_ext(kern *k)
+{
+    for (int d = 0; d < k->rank; d++) k->p.vext[d] = k->shape[d];
+    for (int r = 0; r < k->nred; r++) k->p.vext[k->rank + r] = k->red[r];
+}
+
+/* the conv kernels: forward, data gradient and weight gradient read x, w and g through their geometry */
+static void conv_kernel(lw *L, nt_node *t)
+{
+    kern *k = L->k;
+    xpool *x = &k->p;
+    const int nd = t->cv[10], G = t->cv[9];
+    const nt_node *X = t->op == OP_CONV ? t->in[0] : t->op == OP_CONV_BWD_DATA ? t : t->in[0];
+    const nt_node *W = t->op == OP_CONV ? t->in[1] : t->op == OP_CONV_BWD_DATA ? t->in[1] : t;
+    const nt_node *Y = t->op == OP_CONV ? t : t->op == OP_CONV_BWD_DATA ? t->in[0] : t->in[1];
+    const int64_t Cig = W->shape[1], Cog = W->shape[0] / G;
+    int v[2 * NT_MAXDIM + 4], ix[NT_MAXDIM], iw[NT_MAXDIM], iy[NT_MAXDIM];
+    k->rank = t->rank;
+    memcpy(k->shape, t->shape, sizeof k->shape);
+    k->redop = R_SUM;
+    if (t->op == OP_CONV) {   /* out [n][co][o]; sum over ci, taps */
+        k->nred = 1 + nd, k->red[0] = Cig;
+        for (int i = 0; i < nd; i++) k->red[1 + i] = W->shape[2 + i];
+    } else if (t->op == OP_CONV_BWD_DATA) {   /* out [n][ci][i]; sum over co in the group, taps */
+        k->nred = 1 + nd, k->red[0] = Cog;
+        for (int i = 0; i < nd; i++) k->red[1 + i] = W->shape[2 + i];
+    } else {   /* out [co][ci][k]; sum over n, output positions */
+        k->nred = 1 + nd, k->red[0] = X->shape[0];
+        for (int i = 0; i < nd; i++) k->red[1 + i] = Y->shape[2 + i];
+    }
+    var_ext(k);
+    for (int d = 0; d < k->rank + k->nred; d++) v[d] = x_var(x, d);
+    const int r = k->rank;
+    int ok = x_ci(x, 1);
+    if (t->op == OP_CONV) {
+        const int g = x_bin(x, B_DIV, v[1], x_ci(x, Cog));
+        ix[0] = v[0], ix[1] = x_bin(x, B_ADD, x_bin(x, B_MUL, g, x_ci(x, Cig)), v[r]);
+        iw[0] = v[1], iw[1] = v[r];
+        for (int i = 0; i < nd; i++) {
+            const int pos = x_bin(x, B_ADD, x_bin(x, B_MUL, v[2 + i], x_ci(x, t->cv[i])),
+                                  x_bin(x, B_SUB, x_bin(x, B_MUL, v[r + 1 + i], x_ci(x, t->cv[6 + i])), x_ci(x, t->cv[3 + i])));
+            ix[2 + i] = pos, iw[2 + i] = v[r + 1 + i];
+            ok = x_bin(x, B_AND, ok, x_bin(x, B_AND, x_bin(x, B_LT, x_ci(x, -1), pos), x_bin(x, B_LT, pos, x_ci(x, X->shape[2 + i]))));
+        }
+        const int xv = x_sel(x, ok, expr(L, t->in[0], ix, 0), x_cf(x, 0));
+        k->root = x_bin(x, B_MUL, xv, expr(L, t->in[1], iw, 0));
+    } else if (t->op == OP_CONV_BWD_DATA) {
+        const int g = x_bin(x, B_DIV, v[1], x_ci(x, Cig));
+        iy[0] = v[0], iy[1] = x_bin(x, B_ADD, x_bin(x, B_MUL, g, x_ci(x, Cog)), v[r]);
+        iw[0] = iy[1], iw[1] = x_bin(x, B_MOD, v[1], x_ci(x, Cig));
+        for (int i = 0; i < nd; i++) {
+            const int s = t->cv[i];
+            const int tp = x_bin(x, B_SUB, x_bin(x, B_ADD, v[2 + i], x_ci(x, t->cv[3 + i])), x_bin(x, B_MUL, v[r + 1 + i], x_ci(x, t->cv[6 + i])));
+            const int o = x_bin(x, B_DIV, tp, x_ci(x, s));
+            iy[2 + i] = o, iw[2 + i] = v[r + 1 + i];
+            ok = x_bin(x, B_AND, ok, x_bin(x, B_AND, x_bin(x, B_LT, x_ci(x, -1), tp), x_bin(x, B_LT, o, x_ci(x, Y->shape[2 + i]))));
+            if (s > 1) ok = x_bin(x, B_AND, ok, x_bin(x, B_EQ, x_bin(x, B_MOD, tp, x_ci(x, s)), x_ci(x, 0)));
+        }
+        const int gv = x_sel(x, ok, expr(L, t->in[0], iy, 0), x_cf(x, 0));
+        k->root = x_bin(x, B_MUL, gv, expr(L, t->in[1], iw, 0));
+    } else {
+        const int g = x_bin(x, B_DIV, v[0], x_ci(x, Cog));
+        ix[0] = v[r], ix[1] = x_bin(x, B_ADD, x_bin(x, B_MUL, g, x_ci(x, Cig)), v[1]);
+        iy[0] = v[r], iy[1] = v[0];
+        for (int i = 0; i < nd; i++) {
+            const int pos = x_bin(x, B_ADD, x_bin(x, B_MUL, v[r + 1 + i], x_ci(x, t->cv[i])),
+                                  x_bin(x, B_SUB, x_bin(x, B_MUL, v[2 + i], x_ci(x, t->cv[6 + i])), x_ci(x, t->cv[3 + i])));
+            ix[2 + i] = pos, iy[2 + i] = v[r + 1 + i];
+            ok = x_bin(x, B_AND, ok, x_bin(x, B_AND, x_bin(x, B_LT, x_ci(x, -1), pos), x_bin(x, B_LT, pos, x_ci(x, X->shape[2 + i]))));
+        }
+        const int xv = x_sel(x, ok, expr(L, t->in[0], ix, 0), x_cf(x, 0));
+        k->root = x_bin(x, B_MUL, xv, expr(L, t->in[1], iy, 0));
+    }
+}
+
+static void build_kernel(lw *L, nt_node *t, int out)
+{
+    jprog *p = L->p;
+    p->k = realloc(p->k, (size_t)(p->nk + 1) * sizeof *p->k);
+    if (!p->k) nwc_fail("out of memory");
+    kern *k = L->k = &p->k[p->nk++];
+    memset(k, 0, sizeof *k);
+    k->out = out, k->p.prog = p, k->aux = -1;
+    xpool *x = &k->p;
+    int v[2 * NT_MAXDIM + 4];
+    switch (t->op) {
+    case OP_SUM: case OP_AMAX: {
+        k->kind = K_MAP, k->redop = t->op == OP_SUM ? R_SUM : R_MAX, k->rank = t->rank;
+        memcpy(k->shape, t->shape, sizeof k->shape);
+        for (int d = 0; d < t->rank; d++)
+            if (t->a[0] >> d & 1) k->red[k->nred++] = t->in[0]->shape[d];
+        var_ext(k);
+        int j[NT_MAXDIM], r = 0;
+        for (int d = 0; d < t->rank; d++) j[d] = t->a[0] >> d & 1 ? x_var(x, t->rank + r++) : x_var(x, d);
+        k->root = expr(L, t->in[0], j, 0);
+        break;
+    }
+    case OP_MATMUL: {
+        const int R = t->rank;
+        k->kind = K_MAP, k->redop = R_SUM, k->rank = R, k->nred = 1;
+        memcpy(k->shape, t->shape, sizeof k->shape);
+        k->red[0] = t->in[0]->shape[R - 1];
+        var_ext(k);
+        int ia[NT_MAXDIM], ib[NT_MAXDIM];
+        for (int d = 0; d < R - 2; d++) ia[d] = ib[d] = x_var(x, d);
+        ia[R - 2] = x_var(x, R - 2), ia[R - 1] = x_var(x, R), ib[R - 2] = x_var(x, R), ib[R - 1] = x_var(x, R - 1);
+        k->root = x_bin(x, B_MUL, expr(L, t->in[0], ia, 0), expr(L, t->in[1], ib, 0));
+        break;
+    }
+    case OP_CONV: case OP_CONV_BWD_DATA: case OP_CONV_BWD_WEIGHT:
+        k->kind = K_MAP;
+        conv_kernel(L, t);
+        break;
+    case OP_SCATTER_ADD: {
+        nt_node *idx = t->in[0];
+        k->kind = K_SCATTER, k->rank = idx->rank;
+        memcpy(k->shape, idx->shape, sizeof k->shape);
+        var_ext(k);
+        for (int d = 0; d < k->rank; d++) v[d] = x_var(x, d);
+        k->aux = expr(L, idx, v, 0);
+        k->root = expr(L, t->in[1], v, 0);
+        break;
+    }
+    case OP_QUANT:
+        if (t->a[0] == NT_FMT_MX4) {
+            k->kind = K_MX4, k->rank = t->rank;
+            memcpy(k->shape, t->shape, sizeof k->shape);
+            k->aux = L->slot[t->in[0]->lix - 1];
+            break;
+        }
+        [[fallthrough]];
+    default:
+        k->kind = K_MAP, k->rank = t->rank;
+        memcpy(k->shape, t->shape, sizeof k->shape);
+        var_ext(k);
+        for (int d = 0; d < k->rank; d++) v[d] = x_var(x, d);
+        k->root = expr(L, t, v, 1);
+        break;
+    }
+}
+
+jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, const char *key)
+{
+    lw L = {0};
+    jprog *p = L.p = calloc(1, sizeof *p);
+    if (!p) nwc_fail("out of memory");
+    p->key = strdup(key), p->backend = backend;
+    collect(nr, roots, &L.g);
+    const int n = L.g.n;
+    int *mat = calloc((size_t)n, sizeof *mat);
+    L.slot = malloc((size_t)n * sizeof *L.slot);
+    for (int i = 0; i < n; i++) L.slot[i] = -1;
+    for (int i = 0; i < nr; i++) mat[roots[i]->lix - 1] = 1;
+    /* consumers before producers: what each node's users need decides it */
+    for (int i = n - 1; i >= 0; i--) {
+        nt_node *t = L.g.list[i];
+        if (is_leaf(t)) continue;
+        if (is_kernel_op(t)) mat[i] = 1;
+        if (L.g.users[i] > 1 && !is_cheap(t->op)) mat[i] = 1;
+        if (t->op == OP_MATMUL || t->op >= OP_CONV) for (int k = 0; k < t->nin; k++) mat_below(&L, t->in[k], mat);
+        if (t->op == OP_GATHER) mat_below(&L, t->in[0], mat);
+        if (t->op == OP_QUANT && t->a[0] == NT_FMT_MX4 && !is_leaf(t->in[0])) mat[t->in[0]->lix - 1] = 1;
+        if (t->op == OP_EXPAND && nwc_numel(t) > nwc_numel(t->in[0])) mat_below(&L, t->in[0], mat);
+    }
+    /* slots: leaves in graph order (the binding order of every run), then the buffers */
+    for (int i = 0; i < n; i++) {
+        nt_node *t = L.g.list[i];
+        if (is_leaf(t)) L.slot[i] = add_slot(p, t->op == OP_INPUT ? SB_INPUT : t->op == OP_PARAM ? SB_PARAM : SB_EXT, t);
+    }
+    for (int i = 0; i < n; i++)
+        if (L.slot[i] < 0 && mat[i]) {
+            L.slot[i] = add_slot(p, SB_TEMP, L.g.list[i]);
+            if (L.g.list[i]->op == OP_SCATTER_ADD) p->slot[L.slot[i]].dt = NT_F32;
+        }
+    for (int i = 0; i < n; i++)
+        if (L.slot[i] >= 0 && p->slot[L.slot[i]].kind == SB_TEMP) build_kernel(&L, L.g.list[i], L.slot[i]);
+    p->root = calloc((size_t)nr, sizeof *p->root), p->nroot = nr;
+    for (int i = 0; i < nr; i++) p->root[i] = (jroot){L.slot[roots[i]->lix - 1], kinds[i], targets ? targets[i] : nullptr};
+    /* the arena: temporaries, and on the GPU the inputs too, each 256-byte aligned */
+    size_t off = 0;
+    for (int s = 0; s < p->nslot; s++) {
+        jslot *q = &p->slot[s];
+        if (q->kind == SB_TEMP || (q->kind == SB_INPUT && backend == BK_GPU)) {
+            q->off = off;
+            const size_t es = q->dt == NT_U8 ? 1 : 4;
+            off += ((size_t)q->numel * es + 255) & ~(size_t)255;
+        }
+    }
+    p->arena_bytes = off;
+    for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
+    free(mat), free(L.slot);
+    release(&L.g);
+    return p;
+}
+
+void nwc_prog_free(jprog *p)
+{
+    for (int i = 0; i < p->nk; i++) x_free(&p->k[i].p);
+    free(p->k), free(p->slot), free(p->root), free(p->key), free(p->cfn), free(p->ptx), free(p);
+}

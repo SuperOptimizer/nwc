@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "nwc.h"
+#include "jit.h"
 
 const char *const nwc_op_name[OP_COUNT] = {
     "input", "param", "const", "arange", "rand",
@@ -91,22 +91,31 @@ void nt_step_begin(void)
 void nt_step_end(void)
 {
     if (!nwc_cur.open) nwc_fail("nt_step_end: no step is open");
-    int nr = nwc_cur.nout + nwc_cur.nas;
-    nt_node **roots = xcalloc((size_t)nr, sizeof *roots);
-    for (int i = 0; i < nwc_cur.nout; i++) roots[i] = nwc_cur.out[i].t;
-    for (int i = 0; i < nwc_cur.nas; i++) roots[nwc_cur.nout + i] = nwc_cur.as[i].v;
-    nwc_ref_run(nr, roots);
-    free(roots);
-    for (int i = 0; i < nwc_cur.nout; i++) {
-        const nt_node *t = nwc_cur.out[i].t;
-        for (int64_t j = 0, n = nwc_numel(t); j < n; j++) nwc_cur.out[i].dst[j] = (float)t->val[j];
-    }
-    /* every new value is computed before any parameter changes */
+    const int nr = nwc_cur.nout + nwc_cur.nas;
+    nt_node **roots = xcalloc((size_t)nr, sizeof *roots), **targets = xcalloc((size_t)nr, sizeof *targets);
+    int *kinds = xcalloc((size_t)nr, sizeof *kinds);
+    float **dst = xcalloc((size_t)nr, sizeof *dst);
+    for (int i = 0; i < nwc_cur.nout; i++) roots[i] = nwc_cur.out[i].t, dst[i] = nwc_cur.out[i].dst;
     for (int i = 0; i < nwc_cur.nas; i++) {
-        nt_node *p = nwc_cur.as[i].p;
-        memcpy(p->val, nwc_cur.as[i].v->val, (size_t)nwc_numel(p) * sizeof(double));
+        const int k = nwc_cur.nout + i;
+        roots[k] = nwc_cur.as[i].v, kinds[k] = 1, targets[k] = nwc_cur.as[i].p;
     }
-    for (size_t i = 0; i < nstep; i++) free(step_nodes[i]->val), free(step_nodes[i]);
+    if (nr && nwc_backend() != BK_REF) nwc_jit_run(nr, roots, kinds, targets, dst);
+    else if (nr) {
+        nwc_ref_run(nr, roots);
+        for (int i = 0; i < nwc_cur.nout; i++) {
+            const nt_node *t = nwc_cur.out[i].t;
+            for (int64_t j = 0, n = nwc_numel(t); j < n; j++) nwc_cur.out[i].dst[j] = (float)t->val[j];
+        }
+        /* every new value is computed before any parameter changes */
+        for (int i = 0; i < nwc_cur.nas; i++) {
+            nt_node *p = nwc_cur.as[i].p;
+            memcpy(p->val, nwc_cur.as[i].v->val, (size_t)nwc_numel(p) * sizeof(double));
+            nwc_param_dirty_val(p);
+        }
+    }
+    free(roots), free(targets), free(kinds), free(dst);
+    for (size_t i = 0; i < nstep; i++) nwc_jit_free_node(step_nodes[i]), free(step_nodes[i]->val), free(step_nodes[i]);
     nstep = 0;
     nwc_cur.nout = nwc_cur.nas = 0;
     nwc_cur.open = 0;
@@ -115,8 +124,9 @@ void nt_step_end(void)
 void nt_free_all(void)
 {
     if (nwc_cur.open) nt_step_end();
-    for (nt_node *p = persist, *q; p; p = q) q = p->pnext, free(p->val), free((char *)p->name), free(p);
+    for (nt_node *p = persist, *q; p; p = q) q = p->pnext, nwc_jit_free_node(p), free(p->val), free((char *)p->name), free(p);
     persist = nullptr;
+    nwc_jit_reset();
     free(step_nodes), step_nodes = nullptr, capstep = 0;
     free(nwc_cur.out), free(nwc_cur.as);
     memset(&nwc_cur, 0, sizeof nwc_cur);
@@ -126,10 +136,9 @@ void nt_free_all(void)
 nt nt_input(nt_dtype dt, int rank, const int64_t *shape, const void *data)
 {
     nt_node *t = nwc_node(OP_INPUT, dt, rank, shape, 0, nullptr);
-    const int64_t n = nwc_numel(t);
-    t->val = xcalloc((size_t)n, sizeof(double));
-    for (int64_t i = 0; i < n; i++)
-        t->val[i] = dt == NT_F32 ? ((const float *)data)[i] : dt == NT_I32 ? ((const int32_t *)data)[i] : ((const uint8_t *)data)[i];
+    const size_t bytes = (size_t)nwc_numel(t) * (dt == NT_U8 ? 1 : 4);
+    t->raw = xcalloc(bytes ? bytes : 1, 1);
+    memcpy(t->raw, data, bytes);
     return t;
 }
 
@@ -139,6 +148,7 @@ static nt persist_node(const char *name, int rank, const int64_t *shape, int tra
     t->trainable = trainable;
     t->name = strdup(name ? name : "");
     t->val = xcalloc((size_t)nwc_numel(t), sizeof(double));
+    t->fresh = NWC_F_VAL;
     return t;
 }
 nt nt_param(const char *name, int rank, const int64_t *shape) { return persist_node(name, rank, shape, 1); }
@@ -148,10 +158,12 @@ void nt_param_set(nt p, const float *data)
 {
     if (p->op != OP_PARAM) nwc_fail("nt_param_set: not a parameter");
     for (int64_t i = 0, n = nwc_numel(p); i < n; i++) p->val[i] = data[i];
+    nwc_param_dirty_val(p);
 }
 void nt_param_get(nt p, float *data)
 {
     if (p->op != OP_PARAM) nwc_fail("nt_param_get: not a parameter");
+    nwc_sync_val(p);
     for (int64_t i = 0, n = nwc_numel(p); i < n; i++) data[i] = (float)p->val[i];
 }
 
@@ -180,6 +192,7 @@ static double unif(uint64_t seed, uint64_t i) { return (double)(nwc_hash(seed, i
 void nt_init_uniform(nt p, double lo, double hi, uint64_t seed)
 {
     for (int64_t i = 0, n = nwc_numel(p); i < n; i++) p->val[i] = lo + (hi - lo) * unif(seed, (uint64_t)i);
+    nwc_param_dirty_val(p);
 }
 void nt_init_normal(nt p, double std, uint64_t seed)
 {
@@ -187,6 +200,7 @@ void nt_init_normal(nt p, double std, uint64_t seed)
         const double u1 = 1.0 - unif(seed, 2 * (uint64_t)i), u2 = unif(seed, 2 * (uint64_t)i + 1);
         p->val[i] = std * sqrt(-2.0 * log(u1)) * cos(6.283185307179586 * u2);
     }
+    nwc_param_dirty_val(p);
 }
 void nt_init_he(nt p, int64_t fan_in, uint64_t seed) { nt_init_normal(p, sqrt(2.0 / (double)fan_in), seed); }
 
@@ -212,14 +226,31 @@ void nt_out(nt t, float *dst)
 }
 void nt_read(nt t, float *dst)
 {
-    nwc_ref_run(1, &t);
-    for (int64_t i = 0, n = nwc_numel(t); i < n; i++) dst[i] = (float)t->val[i];
+    if (nwc_backend() == BK_REF) {
+        nwc_ref_run(1, &t);
+        for (int64_t i = 0, n = nwc_numel(t); i < n; i++) dst[i] = (float)t->val[i];
+        return;
+    }
+    if (t->op == OP_PARAM) { nt_param_get(t, dst); return; }
+    int kind = 2;
+    float *d = dst;
+    if (t->op == OP_INPUT || t->xbuf) kind = 0;   /* already a buffer: copy it out */
+    nwc_jit_run(1, &t, &kind, nullptr, &d);
+    if (kind == 2) {   /* realised into t->xbuf: copy that out */
+        int k0 = 0;
+        nwc_jit_run(1, &t, &k0, nullptr, &d);
+    }
 }
 double nt_item(nt t)
 {
     if (nwc_numel(t) != 1) nwc_fail("nt_item: %lld elements", (long long)nwc_numel(t));
-    nwc_ref_run(1, &t);
-    return t->val[0];
+    if (nwc_backend() == BK_REF) {
+        nwc_ref_run(1, &t);
+        return t->val[0];
+    }
+    float v;
+    nt_read(t, &v);
+    return v;
 }
 
 void nt_assign(nt p, nt v)

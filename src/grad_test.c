@@ -2,7 +2,8 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-#include "nwc.h"
+#include <cuda_runtime.h>
+#include "jit.h"
 #include "../third_party/ultra/fp.h"
 
 typedef nt (*build_fn)(const nt *p);
@@ -19,6 +20,8 @@ static nt loss_of(build_fn f, const nt *p)
 /* np parameters of the given shapes, filled from seed; init: 0 symmetric around 0, 1 positive (log, sqrt, recip) */
 static int check(const char *name, build_fn f, int np, const int64_t (*shapes)[NT_MAXDIM + 1], int positive)
 {
+    const int bk = nwc_backend();
+    nwc_set_backend(BK_REF);   /* finite differences perturb the double values in place */
     nt p[8];
     for (int i = 0; i < np; i++) {
         char nm[32];
@@ -55,6 +58,7 @@ static int check(const char *name, build_fn f, int np, const int64_t (*shapes)[N
         }
     nt_step_end();
     nt_free_all();
+    nwc_set_backend(bk);
     if (!bad) printf("  %-14s ok (worst relative error %.1e)\n", name, worst);
     return bad;
 }
@@ -140,3 +144,83 @@ static int test_grad(void)
     return bad;
 }
 NWC_TEST(grad);
+
+/* ---- every case above on a compiled backend against the reference: the values and every gradient ---- */
+typedef struct { const char *name; build_fn f; int np; int64_t shapes[3][NT_MAXDIM + 1]; int positive; } jcase;
+static const jcase cases[] = {
+    {"unary", f_unary, 1, {S2(2, 3)}, 0},
+    {"positive", f_positive, 1, {S2(2, 3)}, 1},
+    {"binary", f_binary, 2, {S2(2, 3), S1(3)}, 0},
+    {"where", f_where, 1, {S2(3, 3)}, 0},
+    {"reduce", f_reduce, 1, {S3(2, 3, 4)}, 0},
+    {"movement", f_move, 1, {S3(2, 3, 4)}, 0},
+    {"gather", f_gather, 1, {S2(2, 3)}, 0},
+    {"matmul", f_matmul, 2, {S4(2, 1, 3, 4), S3(3, 4, 2)}, 0},
+    {"conv1d", f_conv1, 2, {S3(2, 4, 9), S3(6, 2, 3)}, 0},
+    {"conv2d", f_conv2, 2, {S4(1, 2, 5, 6), S4(3, 2, 3, 2)}, 0},
+    {"conv3d", f_conv3, 2, {S5(1, 2, 4, 3, 4), S5(2, 2, 3, 3, 3)}, 0},
+    {"cross_entropy", f_ce, 1, {S2(4, 3)}, 0},
+    {"norms", f_norms, 3, {S3(2, 3, 4), S1(4), S1(4)}, 0},
+    {"attention", f_attn, 3, {S3(2, 3, 4), S3(2, 5, 4), S3(2, 5, 2)}, 0},
+    {"softmax", f_softmax, 1, {S2(3, 4)}, 0},
+    {"mse", f_mse, 2, {S2(3, 4), S2(3, 4)}, 0},
+};
+
+/* the case's outputs, loss and gradients, concatenated, on backend bk */
+static int64_t run_case(const jcase *c, int bk, float *out, int64_t cap)
+{
+    nwc_set_backend(bk);
+    nt p[8];
+    for (int i = 0; i < c->np; i++) {
+        p[i] = nt_param("p", (int)c->shapes[i][0], c->shapes[i] + 1);
+        if (c->positive) nt_init_uniform(p[i], 0.5, 2.0, 7 + (uint64_t)i);
+        else nt_init_uniform(p[i], -1.0, 1.0, 7 + (uint64_t)i);
+    }
+    nt_step_begin();
+    nt y = c->f(p);
+    if (nt_type(y) != NT_F32) y = nt_cast(y, NT_F32);
+    nt loss = loss_of(c->f, p), g[8];
+    nt_grad(loss, c->np, p, g);
+    int64_t n = 0;
+    nt all[10] = {y, loss};
+    for (int i = 0; i < c->np; i++) all[2 + i] = g[i];
+    for (int i = 0; i < c->np + 2; i++) {
+        if (n + nt_numel(all[i]) > cap) nwc_fail("run_case: too many values");
+        nt_out(all[i], out + n);
+        n += nt_numel(all[i]);
+    }
+    nt_step_end();
+    nt_free_all();
+    return n;
+}
+
+static int jit_vs_ref(int bk)
+{
+    static float a[1 << 16], b[1 << 16];
+    const int was = nwc_backend();
+    int bad = 0;
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        const int64_t n = run_case(&cases[i], BK_REF, a, 1 << 16), m = run_case(&cases[i], bk, b, 1 << 16);
+        double worst = 0;
+        int64_t at = 0;
+        for (int64_t k = 0; k < n; k++) {
+            const double e = fabs((double)a[k] - b[k]) / (1 + fabs((double)a[k]));
+            if (!fp_le(e, worst)) worst = e, at = k;
+        }
+        const int ok = n == m && fp_le(worst, 2e-5);
+        printf("  %-14s %s (%lld values, worst relative error %.1e at %lld: %.7g vs %.7g)\n", cases[i].name, ok ? "ok" : "FAIL",
+               (long long)n, worst, (long long)at, b[at], a[at]);
+        bad |= !ok;
+    }
+    nwc_set_backend(was);
+    return bad;
+}
+static int test_jit_cpu(void) { return jit_vs_ref(BK_CPU); }
+NWC_TEST(jit_cpu);
+static int test_jit_gpu(void)
+{
+    int n = 0;
+    if (cudaGetDeviceCount(&n) || n < 1) return printf("  no GPU\n"), NWC_SKIP;
+    return jit_vs_ref(BK_GPU);
+}
+NWC_TEST(jit_gpu);

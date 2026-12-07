@@ -4,7 +4,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include "nwc.h"
+#include "jit.h"
 #include "../third_party/ultra/mx.h"
 
 uint64_t nwc_hash(uint64_t seed, uint64_t i)
@@ -147,7 +147,11 @@ static void eval(nt_node *t)
     const double *xv = x ? x->val : nullptr, *yv = t->nin > 1 ? t->in[1]->val : nullptr;
     int64_t ix[NT_MAXDIM], st[NT_MAXDIM];
     switch (t->op) {
-    case OP_INPUT: case OP_PARAM: nwc_fail("eval: a leaf without a value");
+    case OP_INPUT:
+        for (int64_t i = 0; i < n; i++)
+            o[i] = t->dt == NT_F32 ? ((const float *)t->raw)[i] : t->dt == NT_I32 ? ((const int32_t *)t->raw)[i] : ((const uint8_t *)t->raw)[i];
+        break;
+    case OP_PARAM: nwc_fail("eval: a parameter without a value");
     case OP_CONST: for (int64_t i = 0; i < n; i++) o[i] = cast(t->c, t->dt); break;
     case OP_ARANGE: for (int64_t i = 0; i < n; i++) o[i] = (double)i; break;
     case OP_RAND: for (int64_t i = 0; i < n; i++) o[i] = (double)(nwc_hash((uint64_t)t->a[0], (uint64_t)i) >> 11) * 0x1p-53; break;
@@ -261,6 +265,7 @@ void nwc_ref_run(int n, nt_node *const *roots)
     for (int i = 0; i < n; i++) stack[top++] = roots[i];
     while (top) {
         nt_node *t = stack[--top];
+        if (t->op == OP_PARAM) { nwc_sync_val(t); continue; }
         if (t->val) continue;
         t->val = &mark;
         if (nl == cap || top + 3 >= cap) {
@@ -270,7 +275,7 @@ void nwc_ref_run(int n, nt_node *const *roots)
         }
         list[nl++] = t;
         for (int i = 0; i < t->nin; i++)
-            if (!t->in[i]->val) stack[top++] = t->in[i];
+            if (!t->in[i]->val || t->in[i]->op == OP_PARAM) stack[top++] = t->in[i];
     }
     qsort(list, nl, sizeof *list, by_id);   /* inputs are always made before their users */
     for (size_t i = 0; i < nl; i++) list[i]->val = nullptr;

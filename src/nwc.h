@@ -47,6 +47,13 @@ typedef struct nt_node {
     struct nt_node *pnext;    /* the list of persistent nodes */
     struct nt_node *gacc;     /* grad.c: the gradient being summed (null outside nt_grad) */
     int gneed;                /* grad.c: 1 when the node depends on a tensor a gradient is asked for */
+    int lix;                  /* lower.c: the node's index in the graph being lowered, -1 outside it */
+    void *raw;                /* INPUT: the host data in its own type */
+    float *hbuf;              /* PARAM: the CPU backend's copy */
+    void *dbuf;               /* PARAM: the GPU backend's copy */
+    int fresh;                /* PARAM: which copies are current: NWC_F_VAL | NWC_F_H | NWC_F_D */
+    void *xbuf;               /* a step node realised by a compiled program (nt_read): its buffer */
+    int xdev;                 /* xbuf is device memory */
 } nt_node;
 
 /* graph.c */
@@ -68,6 +75,8 @@ extern nwc_step nwc_cur;
 
 nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w);
 nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g);
+
+enum { NWC_F_VAL = 1, NWC_F_H = 2, NWC_F_D = 4 };
 
 /* ref.c: realise the given nodes (and everything they need) with the reference interpreter, in double */
 void nwc_ref_run(int n, nt_node *const *roots);

@@ -1,0 +1,116 @@
+#pragma once
+/* The compiler's middle: a step graph is lowered into kernels, each a loop nest over its output (and a reduction domain)
+   around one scalar expression DAG; the emitters turn kernels into C or CUDA C. */
+#include "nwc.h"
+
+/* ---- scalar expressions (expr.c) ---- */
+typedef enum { TY_F, TY_I } xty;   /* float (a real), int64 (integers, indices, 0 / 1 truth values) */
+typedef enum { X_CF, X_CI, X_VAR, X_LOAD, X_UN, X_BIN, X_SEL, X_CAST, X_RAND, X_QUANT } xkind;
+typedef enum { U_NEG, U_EXP, U_LOG, U_SQRT, U_RECIP, U_RELU, U_SIGMOID, U_TANH, U_ABS, U_SIN, U_COS, U_FLOOR } xun;
+typedef enum { B_ADD, B_SUB, B_MUL, B_DIV, B_MOD, B_MAX, B_MIN, B_LT, B_EQ, B_AND } xbin;   /* integer DIV / MOD floor */
+
+typedef struct {
+    uint8_t k, ty;
+    uint16_t op;          /* UN, BIN: the operation; CAST: target nt_dtype; QUANT: nt_fmt */
+    int32_t a, b, c;      /* children; LOAD: a buffer slot, b index; VAR: a the variable; RAND: b the flat index */
+    double f;             /* CF */
+    int64_t i;            /* CI, RAND seed */
+    int64_t lo, hi;       /* TY_I bounds (inclusive) */
+} xn;
+
+typedef struct {
+    xn *x;
+    int n, cap;
+    int *ht;              /* hash-consing table of node ids + 1 */
+    int htcap;
+    int64_t vext[2 * NT_MAXDIM + 4];   /* the extent of each variable */
+    const struct jprog *prog;          /* for buffer sizes */
+} xpool;
+
+int x_cf(xpool *, double);
+int x_ci(xpool *, int64_t);
+int x_var(xpool *, int v);
+int x_load(xpool *, int slot, int index);
+int x_un(xpool *, xun, int a);
+int x_bin(xpool *, xbin, int a, int b);
+int x_sel(xpool *, int c, int a, int b);
+int x_cast(xpool *, int a, nt_dtype to);
+int x_rand(xpool *, uint64_t seed, int index);
+int x_quant(xpool *, int a, int fmt);
+void x_free(xpool *);
+
+/* ---- programs (lower.c) ---- */
+typedef enum { SB_TEMP, SB_INPUT, SB_PARAM, SB_EXT } sbkind;
+typedef struct {
+    sbkind kind;
+    nt_dtype dt;
+    int64_t numel;
+    nt_node *node;        /* INPUT, PARAM, EXT: the node at lowering (the program re-binds each run); TEMP: the node it holds */
+    size_t off;           /* TEMP: byte offset in the arena */
+} jslot;
+
+typedef enum { K_MAP, K_SCATTER, K_MX4 } kkind;
+typedef enum { R_NONE, R_SUM, R_MAX } kred;
+typedef struct {
+    kkind kind;
+    int out;                          /* slot */
+    int rank, nred;
+    int64_t shape[NT_MAXDIM];         /* output domain: variables 0 .. rank-1 */
+    int64_t red[NT_MAXDIM + 4];       /* reduction domain: variables rank .. rank+nred-1 */
+    kred redop;
+    xpool p;
+    int root;                         /* value (MAP, SCATTER) */
+    int aux;                          /* SCATTER: the target index; MX4: the input slot */
+} kern;
+
+typedef struct { int slot; int kind; nt_node *target; } jroot;   /* kind 0 out, 1 assign (target the parameter), 2 read */
+
+typedef struct jprog {
+    char *key;
+    uint64_t hash;
+    int backend;
+    jslot *slot;
+    int nslot;
+    kern *k;
+    int nk;
+    jroot *root;
+    int nroot;
+    size_t arena_bytes;
+    /* built (jit.c) */
+    void *so;                         /* CPU: dlopen handle */
+    void (**cfn)(void *const *, int64_t, int64_t);
+    char *ptx;                        /* GPU */
+    void *mod;                        /* GPU: struct __mcuda_module * */
+    void *arena;
+    struct jprog *next;
+} jprog;
+
+/* lower a step: roots[i] with kinds; slots for the leaves come out in a canonical order so the key is the program's identity */
+jprog *nwc_lower(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, const char *key);
+char *nwc_graph_key(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend);
+void nwc_prog_free(jprog *);
+
+/* emit.c */
+char *nwc_emit_c(const jprog *);
+char *nwc_emit_cu(const jprog *);
+/* the GPU launch shape of kernel i: block-per-output reduction or thread-per-output */
+int nwc_cu_blockred(const kern *);
+
+/* cc.c: compile source text through the cache; returns the path of the built artefact (.so or .ptx), malloc'd */
+char *nwc_cc(const char *src, int cuda);
+
+/* jit.c */
+enum { BK_REF, BK_CPU, BK_GPU };
+int nwc_backend(void);
+void nwc_set_backend(int);
+void nwc_jit_run(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
+void nwc_jit_reset(void);
+void nwc_sync_val(nt_node *p);        /* a parameter's double value current (for the reference) */
+void nwc_param_dirty_val(nt_node *p); /* the double value was written: every other copy is stale */
+void nwc_jit_free_node(nt_node *);
+typedef struct { int programs, compiles, runs; } nwc_jit_stats;
+nwc_jit_stats nwc_jit_get_stats(void);
+
+/* pool.c */
+int nwc_threads(void);
+void nwc_pfor(int64_t n, int64_t grain, void (*fn)(void *, int64_t, int64_t), void *ctx);
