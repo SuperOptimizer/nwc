@@ -44,6 +44,20 @@ reduce, shared, then one atomic a group per block) about a shift c, the first va
 (`dc_shift`, one atomicCAS); a tiny kernel at the variance's place finishes sum (x - mean)^2 = S2 - 2 (mean - c) S1 + M
 (mean - c)^2 from them and the mean. The reductions get no big kernels (`NWC_NO_GNFUSE=1`: they do).
 
+Direct-conv schedules: each kernel's plan has a variant (kern `dv`): voxel tile, warps along m, channel chunk, stages of the
+shared ring (1, or 2: the next chunk / tile staged while this one computes), blocks an SM (`__launch_bounds__`, so the register
+cap), warps, output channels a block, the staging batch, and for the weight gradient its channel tiles and voxel chunks (blocks
+an SM the chunks aim for). Staging is unrolled and branch free: an operand is evaluated at coordinates clamped into its domain
+and selected after, a batch of elements' loads in flight before their stores; the 2-stage ring spreads the next stage's pieces
+between the MMA groups (plain loads, as the staging does math), and the fp8 kernel copies its codes with `cp.async` (zero
+fill outside). Convs of 5e8 multiply-adds or more are tuned on the device like the GEMMs: a coordinate search from the default
+(every one-parameter change of the best so far in one module, the GPU kept busy 0.3 s first, 3 round-robin passes, up to 3
+rounds), kept in `<cache>/tune` per kernel source and device; `NWC_TUNE=0` keeps the defaults, `NWC_DCV=d0,..,d7` forces a
+variant on every conv (tests). 64^3 x 64 kernels, before -> after (ms, idle GPU): bf16 weight gradient 1.46 -> 1.16, f32
+weight gradient 5.59 -> 4.21, fp8 forward / data gradient 0.65 -> 0.35 (block-scaled mma at one block an SM: at 128
+registers it spills), bf16 forward 0.99 -> 0.97; f32 forward unchanged. The 2-stage ring rarely beat a single stage with two
+blocks an SM (the tuner keeps it as a choice), so producer / consumer warp specialisation was not pursued.
+
 Low-precision activations: `NWC_ACT=f32|bf16|fp8|mx4` (default f32) stores every conv operand, the input and in the backward
 pass the output gradient, in that format: bf16, or MX blocks of 32 channels with one ue8m0 scale each, e4m3 values (fp8) or
 e2m1 (mx4). The graph gets a stored-format OP_QUANT on each operand (`nwc_act_quant`), so the reference emulates it bit for

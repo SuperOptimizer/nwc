@@ -513,7 +513,7 @@ static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
 {
     const kern *k = &p->k[ki];
     if (k->kind == K_CONV || k->kind == K_CONVW) {
-        char *s = nwc_emit_cu_conv(p, ki);
+        char *s = nwc_emit_cu_conv(p, ki, nullptr);
         sb(b, "%s", s);
         free(s);
         return;

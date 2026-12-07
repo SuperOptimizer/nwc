@@ -133,6 +133,7 @@ void nwc_raw_free(void *p)
 
 /* ---- GEMM schedules (GPU): NWC_GEMM=f32|tf32|bf16 picks the instruction (default f32); each kernel's tile is chosen by
    timing the candidates on the device, once per kernel source and device, kept in <cache>/tune (NWC_TUNE=0: the first) ---- */
+const char *mcuda_backend(void);
 static gprec gemm_prec(void)
 {
     const char *e = getenv("NWC_GEMM");
@@ -258,6 +259,155 @@ static void tune(jprog *p, void **scratch)
     }
 }
 
+/* ---- the direct convs' variants (conv_cu.c: tile, warps, channel chunk, stages of the shared ring, launch bounds, staging
+   batch, voxel chunks): a coordinate search from the default, each round every one-parameter change of the best so far
+   compiled into one module and timed on the device; at most 3 rounds, a change kept when 2 % faster. Once per kernel source
+   and device, kept in <cache>/tune like the GEMMs' ---- */
+#define CONV_TUNE_MACS 5e8   /* smaller convs keep the default: the search would cost more than it saves */
+static struct __mcuda_module *tune_module(char *src)
+{
+    char *ptxp = nwc_cc(src, 1);
+    FILE *pf = fopen(ptxp, "rb");
+    if (!pf) nwc_fail("cannot read %s", ptxp);
+    fseek(pf, 0, SEEK_END);
+    const long n = ftell(pf);
+    fseek(pf, 0, SEEK_SET);
+    char *ptx = malloc((size_t)n + 1);   /* kept: mcuda holds on to it */
+    if (fread(ptx, 1, (size_t)n, pf) != (size_t)n) nwc_fail("cannot read %s", ptxp);
+    ptx[n] = 0;
+    fclose(pf);
+    free(ptxp);
+    struct __mcuda_module *m = calloc(1, sizeof *m);
+    m->ptx = ptx, m->name = "nwc-tune";
+    return m;
+}
+static char *tune_path(const char *key)
+{
+    const char *cd = getenv("NWC_CACHE");
+    char dir[1100];
+    if (cd) snprintf(dir, sizeof dir, "%s/tune", cd);
+    else snprintf(dir, sizeof dir, "%s/.cache/nwc/tune", getenv("HOME") ? getenv("HOME") : "/tmp");
+    mkdir(dir, 0755);
+    char *path = malloc(1300);
+    snprintf(path, 1300, "%s/%s", dir, key);
+    return path;
+}
+
+static void tune_conv(jprog *p, int i, void **scratch, const struct cudaDeviceProp *dp)
+{
+    kern *k = &p->k[i];
+    int vals[8][8];
+    const char *te = getenv("NWC_TUNE"), *verbose = getenv("NWC_TUNE_VERBOSE");
+    if (!nwc_conv_params(k, vals) || (te && !strcmp(te, "0")) || strcmp(mcuda_backend(), "gpu") || k->rmacs < CONV_TUNE_MACS) return;
+    char *src0 = nwc_emit_cu_conv(p, i, "g");
+    char key[64];
+    snprintf(key, sizeof key, "c%016llx", (unsigned long long)fnv1(dp->name, fnv1(src0, 1469598103934665603ull) + 2));
+    free(src0);
+    char *path = tune_path(key), sig[128];
+    FILE *f = fopen(path, "r");
+    int best[8] = {0};
+    if (f) {
+        int d[8], ok = 1;
+        for (int j = 0; j < 8; j++) ok &= fscanf(f, "%d", &d[j]) == 1;
+        fclose(f);
+        if (ok && nwc_conv_variant(k, d, sig, sizeof sig)) {
+            memcpy(k->dv, d, sizeof d);
+            free(path);
+            return;
+        }
+    }
+    int sl[256];
+    const int ns = nwc_kslots(p, k, sl);
+    void *args[256];
+    for (int s = 0; s < ns; s++) args[s] = &scratch[sl[s]];
+    double bt = 1e30;
+    for (int round = 0; round < 3; round++) {
+        /* the candidates: the best so far, then each parameter changed, a plan once */
+        int cand[64][8], nc = 0;
+        char seen[64][128];
+        memcpy(cand[nc], best, sizeof best);
+        if (!nwc_conv_variant(k, best, seen[nc], sizeof seen[nc])) break;
+        nc++;
+        for (int pi = 0; pi < 8; pi++)
+            for (int vi = 0; vi < 8 && vals[pi][vi] && nc < 64; vi++) {
+                int d[8];
+                memcpy(d, best, sizeof d);
+                d[pi] = vals[pi][vi];
+                if (!nwc_conv_variant(k, d, sig, sizeof sig)) continue;
+                int dup = 0;
+                for (int c = 0; c < nc && !dup; c++) dup = !strcmp(seen[c], sig);
+                if (dup) continue;
+                memcpy(cand[nc], d, sizeof d), strcpy(seen[nc], sig), nc++;
+            }
+        if (nc == 1 && round) break;
+        char *src = nwc_emit_cu(&(jprog){.nk = 0});   /* the prelude alone */
+        size_t sl2 = strlen(src);
+        int dv0[8];
+        memcpy(dv0, k->dv, sizeof dv0);
+        for (int c = 0; c < nc; c++) {
+            char nm[16];
+            snprintf(nm, sizeof nm, "v%d", c);
+            memcpy(k->dv, cand[c], sizeof k->dv);
+            char *body = nwc_emit_cu_conv(p, i, nm);
+            const size_t bl = strlen(body);
+            src = realloc(src, sl2 + bl + 1);
+            memcpy(src + sl2, body, bl + 1), sl2 += bl;
+            free(body);
+        }
+        memcpy(k->dv, dv0, sizeof dv0);
+        struct __mcuda_module *m = tune_module(src);
+        free(src);
+        /* each candidate run once (it loads), the GPU kept busy 0.3 s (an idle laptop GPU clocks down, and timing right after
+           a compile would see it ramp up), then 3 passes over the candidates in turn, each the faster of two runs */
+        static char names[64][8];
+        unsigned grid[64][3], block[64][3];
+        size_t shm[64];
+        double tm[64];
+        for (int c = 0; c < nc; c++) {
+            kern t = *k;
+            memcpy(t.dv, cand[c], sizeof t.dv);
+            int zero;
+            nwc_conv_grid(&t, grid[c], block[c], &shm[c], &zero);
+            snprintf(names[c], 8, "v%d", c);
+            tm[c] = __mcuda_launch(m, names[c], grid[c], block[c], shm[c], nullptr, args) || cudaDeviceSynchronize() ? -1 : 1e30;
+            cudaGetLastError();
+        }
+        for (const double w1 = wall() + 0.3; wall() < w1;) {
+            __mcuda_launch(m, names[0], grid[0], block[0], shm[0], nullptr, args);
+            cudaDeviceSynchronize();
+        }
+        for (int pass = 0; pass < 3; pass++)
+            for (int c = 0; c < nc; c++)
+                for (int r = 0; r < 2 && tm[c] > 0; r++) {
+                    const double w0 = wall();
+                    __mcuda_launch(m, names[c], grid[c], block[c], shm[c], nullptr, args);
+                    cudaDeviceSynchronize();
+                    const double dt = wall() - w0;
+                    if (dt < tm[c]) tm[c] = dt;
+                }
+        int pick = -1;
+        double rbest = 1e30, t0c = 1e30;
+        for (int c = 0; c < nc; c++) {
+            if (tm[c] < 0) tm[c] = 1e30;
+            if (verbose) fprintf(stderr, "nwc tune: conv kernel %d round %d [%s]: %.3f ms\n", i, round, seen[c], tm[c] * 1e3);
+            if (!c) t0c = tm[c];
+            if (tm[c] < rbest) rbest = tm[c], pick = c;
+        }
+        if (round == 0) bt = t0c;
+        if (pick <= 0 || rbest > 0.98 * t0c) break;
+        memcpy(best, cand[pick], sizeof best), bt = rbest;
+    }
+    if (verbose) fprintf(stderr, "nwc tune: conv kernel %d: %d %d %d %d %d %d %d %d, %.3f ms\n", i, best[0], best[1], best[2], best[3], best[4], best[5],
+                         best[6], best[7], bt * 1e3);
+    if ((f = fopen(path, "w"))) {
+        for (int j = 0; j < 8; j++) fprintf(f, "%d ", best[j]);
+        fprintf(f, "\n");
+        fclose(f);
+    }
+    memcpy(k->dv, best, sizeof best);
+    free(path);
+}
+
 /* ---- building ---- */
 static void build(jprog *p)
 {
@@ -287,7 +437,7 @@ static void build(jprog *p)
     } else {
         p->cfg = calloc((size_t)p->nk, sizeof *p->cfg);
         int anyg = 0;
-        for (int i = 0; i < p->nk; i++) anyg |= p->k[i].kind == K_GEMM;
+        for (int i = 0; i < p->nk; i++) anyg |= p->k[i].kind == K_GEMM || (p->k[i].kind == K_CONV && p->k[i].rmacs >= CONV_TUNE_MACS);
         if (anyg) {   /* scratch buffers for timing: every slot, zeroed */
             void **scr = calloc((size_t)p->nslot, sizeof *scr);
             for (int s = 0; s < p->nslot; s++) {
@@ -296,6 +446,10 @@ static void build(jprog *p)
                 ck(cudaMemset(scr[s], 0, bytes), "tune memset");
             }
             tune(p, scr);
+            struct cudaDeviceProp dp;
+            cudaGetDeviceProperties(&dp, 0);
+            for (int i = 0; i < p->nk; i++)
+                if (p->k[i].kind == K_CONV) tune_conv(p, i, scr, &dp);
             for (int s = 0; s < p->nslot; s++) cudaFree(scr[s]);
             free(scr);
         }

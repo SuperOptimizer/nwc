@@ -75,6 +75,7 @@ typedef struct {
        output gradient g(v5 n, v6 co, v7..v9 z y x), forward form aux the packed weights a CONVW kernel (root: Wt(v0 co, v1 ci,
        v2..v4 taps)) writes */
     int64_t dc[16];
+    int dv[8];                        /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
     /* QST (a stored format's writer): domain [N][spatial...][blocks], v[rank] the channel in the block (red[0] values); root the
        value; dc[0] the format, dc[1] the rounding seed, dc[2] C, dc[3] the spatial size */
     /* CONV forward form: group statistics its epilogue adds up (lower.c stat_of): st[i] the summand, an expression of the output
@@ -143,7 +144,9 @@ int64_t nwc_qst_tiles(const kern *);              /* QST on the GPU: its blocks,
 
 /* conv_cu.c: the direct conv kernels (CONV, CONVW) as CUDA C, their launch shape (zero: the runtime zeroes the output
    first), a description for the profile */
-char *nwc_emit_cu_conv(const jprog *, int ki);
+char *nwc_emit_cu_conv(const jprog *, int ki, const char *name);   /* name: nullptr for k<ki> */
+int nwc_conv_params(const kern *, int vals[8][8]);                /* the tuner's values of each variant parameter (kern dv) */
+int nwc_conv_variant(const kern *, const int dv[8], char *sig, size_t n);   /* 0: no such plan; else its signature */
 void nwc_conv_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem, int *zero);
 void nwc_conv_desc(const kern *, char *buf, size_t n);
 int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weights' elements and type */

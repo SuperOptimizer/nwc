@@ -57,3 +57,14 @@ so they are not the same arithmetic as nwc's f32/bf16 convs. Its 64-wide cases r
 
 ufsm is 20-70x faster than nwc's f32/bf16 paths (nwc tops out near 10 TFLOP/s on 64->64 bf16, 3-5 on 16/32 channels).
 ufsm's times are at or near the DRAM floor of 4-bit storage; nwc is 10-100x above the f32 DRAM floor.
+
+## Tuned direct-conv schedules (wf/pipe), P=128
+
+Min wall ms of convbench at P=128 over 3-4 alternating runs (the GPU is shared, so single runs vary by 2x), before (wf/mx)
+-> after (tuned variants, branch-free batched staging, cp.async ring for fp8). Columns: fwd / dgrad / wgrad.
+
+| C | bf16 | f32 | fp8 (NWC_ACT=fp8, bf16 mma) |
+|---|---|---|---|
+| 16 | 1.31 / 1.45 / 1.24 -> 1.23 / 1.33 / 0.94 | 2.44 / 2.44 / 3.07 -> 2.32 / 2.37 / 2.21 | 1.47 / 1.44 / 2.16 -> 1.34 / 1.32 / 2.08 |
+| 32 | 3.05 / 2.85 / 3.48 -> 2.68 / 2.85 / 2.58 | 7.19 / 7.27 / 11.39 -> 7.14 / 7.32 / 8.08 | 2.45 / 2.45 / 5.18 -> 2.23 / 2.35 / 4.54 |
+| 64 | 9.34 / 9.09 / 12.19 -> 9.03 / 8.46 / 9.65 | 25.7 / 26.7 / 49.6 -> 26.3 / 23.4 / 42.6 | 8.97 / 8.96 / 17.06 -> 5.54 / 5.42 / 16.32 |
