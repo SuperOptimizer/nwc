@@ -1,0 +1,226 @@
+# Vesuvius networks nwc must compile at near hardware-limit speed
+
+Scope: the 27 net entries in the task list (about 33 distinct networks, counting gambiarra/dino3d and the four ink-ext nets separately). Training-patch sizes and precisions are as reported by each net's source notes. Inference-only nets are marked as such.
+
+## Summary table
+
+| # | Net | Source | Task | Arch | Training patch | Precision |
+|---|-----|--------|------|------|----------------|-----------|
+| 1 | wind96 (wind96-wk1-best) | src/unet.c, src/train.c (--task unwrap2) | 11-output winding/fit-field regression at 9.6um | 6-level 3D GN U-Net, ~11M params | P512 cube, B=1 per GPU, 2 GPUs | MX-fp4 convs, fp16 stem, fp32 master |
+| 2 | ift3-24000 (ink, = ink96 fine-tuned) | src/unet.c, src/train.c (task ink / unwrap2 --ink-head 1) | 3D ink segmentation at 9.6um | 7-level GN U-Net, 16-wide top | v2 arm B: P576 | MX-fp4 3^3 convs, fp16 logits |
+| 3 | papyrus / void (F-pool, F-full) | src/papyrus.h, src/unet.c | papyrus vs air, cutoff-conditioned | 4-level small GN U-Net | P256 B1 | MX-fp4 body, 16-bit or fp8 stem |
+| 4 | restore (CT SR) | src/restore.[ch], nn_restore.cu | CT super-resolution / restoration | 6-level GN U-Net | P512 (P384 for A/B) | MX-fp4 acts, 16-bit input |
+| 5 | dino-train | src/dino.c, src/nn_dino.cu | dense sheet-identity embeddings (16-d, recipe 32-d + 12 heads) | GN U-Net + optional bottleneck transformer | P512-768 | MX-fp4 convs, fp32 attention |
+| 6 | vwt | src/vwt_net.c, nn_vwt*.cu | winding phase along rays | conv encoder + 6 axial attn pairs + pixel-shuffle head | slab 128x128x384, B2 | fp32 ref; bf16/MX fast path |
+| 7 | villawind (inference) | src/villawind_net.c, nn_villawind.cu | published winding phase | vwt-family axial attention | slab 128x128x384 | fp16 GEMM, fp32 accum |
+| 8 | dinovol (inference) | src/dinovol_net.c, nn_dinovol.cu | volume embeddings (64-d + 32-d ink) | CNN stem + 10-block ViT (480 wide) + FPN head | tile 192^3, 8^3 patches | fp16 storage, fp32 accum |
+| 9 | hercuvit v0 (inference) | src/hercuvit_net.c, nn_hercuvit.cu | instance surface + 64 mask queries | dinovol encoder + decoupled pixel decoder + mask decoder | inference windows | fp16 convs, fp32 query decoder |
+| 10 | surfrecto (inference) | src/surfrecto_net.c, nn_surfrecto.cu | recto surface probability | ResEnc-D U-Net with scSE, IN | 256^3 windows | fp16 NDHWC |
+| 11a | gambiarra (inference) | src/ink3dext_net.c, nn_ink3dext.cu | 3D ink teacher at 4.8um | ResEnc-D, 5 stages, 24.5M | 128^3 crops (64^3 model input) | fp16 NDHWC |
+| 11b | dino3d (inference) | src/ink3dext_net.c | 3D ink teacher at 2.4um | ResEnc-D, 7 stages | 256^3 crops | fp16 NDHWC |
+| 12a | v8in (inference) | src/inkext_net.c, inkext.h | ink from rendered layer stacks | 3D ResNet-50 + 2D decoder | D24 T64 tiles | fp16, BN folded |
+| 12b | Hecate24 / Hecate96 (inference) | src/inkext_net.c, nn_xnet.cu | ink, depth-attention collapse | ResNet-152 3D + 3D U-Net decoder (GN) | D64 T256 / D16 T64 | fp16 |
+| 12c | Reader V3 (inference) | src/inkext_net.c | ink, hybrid depth stem | depth-fusion stem + 2D residual U-Net | D17 T384 | fp16 |
+| 12d | ink9um (inference) | src/inkext_net.c | ink, hybrid depth stem | as Reader V3 | D17 T128 | fp16 |
+| 13 | ultra U-Net | ~/trex-deps/ultra/NETSPEC.md, src/net.c, conv.cu, wgrad.cu | 3-class ink/papyrus/void + optional row groups | 6-level, 54.0M weights, 44 convs, WS convs, fold/unfold | 512^3 window, arenas | MX4 e2m1 + ue8m0 per 32 ch, SR grads, bf16 residual |
+| 14 | ultra SSL heads (not backbone) | src/ssl_head*.c/.cu, docs/SSL.md | DINO/iBOT/KoLeo self-distillation heads | fp32 MLP heads 192/128 -> 2048 -> 2048 -> 256 + prototypes | same crops as backbone | fp32 masters, fp16 operands |
+| 15 | Vesuvius NetworkFromConfig 3D UNet (surface/medial) | vesuvius/.../build_network_from_config.py, ps128_medial*.yaml | surface / medial surface | nnU-Net ResEnc-like, IN + LeakyReLU | 128^3 (ps128), 192^3 (ps192) | bf16 autocast |
+| 16 | Fiber UNet (4-class) | scripts/fiber_5class/model.py, ps128_fibers.yaml | fiber / ink 4-class | same ResEnc UNet, 7 stages | 256^3 B2 (ps128 variant 128^3) | bf16 autocast |
+| 17 | Ink UNet 3D (dino_guided v1/v2/v3, teacher) | vesuvius ink_detection model.py | ink, 1ch logit | default ResEnc UNet at 256^3 | 256^3 B2 | bf16 autocast |
+| 18 | Ink Hybrid 3D-stem + 2D UNet (aligned21) | hybrid_3d2d.py | ink on 21-slice volumes | 3D stem (16 ch) + depth softmax fusion + 2D UNet | 17x128x128, B64 | fp16 autocast |
+| 19 | Ink UNet 2.5D | model.py (unet_2p5d) | ink, Z as channels | 2D ResEnc UNet, in_ch = depth | config crop | fp16/bf16 |
+| 20 | Guided ink UNet (DinoVol guide) | guidance.py, ps128_guided_*.yaml | ink with frozen DinoVol guide | light 3D UNet (5 stages) + frozen ViT guide | 128^3 B1 | bf16 autocast |
+| 21 | MedNeXt v1/v2 (B, L) | vesuvius mednext/*.py | medial surface | ConvNeXt-style 3D blocks, depthwise large kernels | 128/192/256^3 B2 | bf16 autocast |
+| 22 | Primus (EVA ViT 3D) | primus_wrapper.py, transformers/*.py | surface segmentation (MAE) | patch-16 ViT, EVA blocks, RoPE/PoPE, SwiGLU | 128^3 | bf16 autocast |
+| 23 | DinoVol ViT-EVA (foundation model) | dinovol/dinovol_2/* | self-supervised volume embeddings | ViT-24, 864 wide, patch 16, 3D RoPE | global 96^3, local 48^3 | bf16 autocast |
+| 24 | Kaggle surfaces (frozen DinoVol + UNet decoder) | dinovol/evals/kaggle_surfaces/* | surface segmentation eval | frozen ViT + trainable nnU-Net decoder | 192^3 B2 | bf16 (encoder frozen) |
+| 25 | Lasagna 3D UNet (cos / grad_mag / direction) | lasagna/train_unet_3d.py | winding regression from CT, 8 ch | ResEnc UNet, regression head | 128^3 B2 | bf16/fp16 autocast |
+| 26 | Ink ResNet3D + 2D decoder (inference) | ink-detection/optimized_inference/model_resnet3d*.py | ink tile logits | 3D ResNet encoder + 2D UNet decoder (BN) | 64x64 tiles, Z ~26-65 | fp16/fp32 |
+| 27 | Ink TimeSformer (inference) | ink-detection/optimized_inference/model_timesformer.py | ink tile logits | dim 512, depth 8, heads 6, divided attn | 64x64 x 26 frames | fp16/fp32 |
+
+## Layer lists
+
+### 1. wind96 (production winding / fit-field net)
+- Input 4 ch (CT z-score + 3 radial dir channels); output 11 ch (unwrap2: 0-1 phase, 2-7 nn^T, 8 density, 9-10 wind4). Task unwrap adds recto + ink (11 heads).
+- Widths 32, 64, 96, 128, 160, 192; res at P512 = 512, 256, 128, 64, 32, 16.
+- L0: conv 4->32 k3 s1 (enc0.c1, fp16); conv 32->32 k3 @512^3; down0 32->64 k3 s2.
+- L1: 64->64 x2 @256^3; down1 64->96 s2.
+- L2: 96->96 x2 @128^3; down2 96->128 s2.
+- L3: 128->128 x2 @64^3; down3 128->160 s2.
+- L4: 160->160 x2 @32^3; down4 160->192 s2.
+- L5 (bottleneck): 192->192 x2 @16^3 (optional 2-block transformer, 4096 tokens at P512).
+- Decoder L4..L0: trilinear 2x up fused into conv1 -> concat skip -> conv (dec_in->w) + conv (w->w) k3; widths 160, 128, 96, 32 (dec1, narrow via --dec-widths 0,32), 32.
+- Head 1^3 32->11 @512^3.
+- Options (default off): scale-cond (voxel-size code added to stem bias), GN variants (gn/none/ema/ws/slab for level-0 norm), wcrush experiments (+2 radial attn blocks, C192 heads of 48, PEG/RoPE, SwiGLU, QK-norm).
+
+### 2. ift3-24000 (production ink net; v2 universal arm B shares shape)
+- Widths 16, 16, 32, 64, 128, 192, 256 (7 levels); res at P512 = 512, 256, 128, 64, 32, 16, 8.
+- L0: conv 4 (or 1+radial) -> 16, 16 -> 16 k3 @512^3; down0 16->16 s2.
+- L1: 16 x2 @256^3; down1 16->32. L2: 32 x2 @128^3; down2 32->64. L3: 64 x2 @64^3; down3 64->128.
+- L4: 128 x2 @32^3; down4 128->192. L5: 192 x2 @16^3; down5 192->256. L6: 256 x2 @8^3.
+- Decoder mirrors with up + concat + 2 convs k3. Head 1^3 16->1 (ink); v2 head 12 outputs (ink logit as channel 11).
+- Run via `predict` x3 with frozen GN; window 1024 halo 0 (or 1088/32). Train v2 arm B at P576, B1/GPU, 150k steps.
+
+### 3. papyrus / void net (F-pool, F-full)
+- F-full: widths 16, 32, 64, 96 (1.3M params) at P256: L0 2x conv3^3 (1/4 -> 16); down s2 -> 32 -> 64 -> 96; decoder up + concat + 2 convs; head 1^3 -> 1.
+- F-pool: widths 32, 64, 96, 128 (3.1M) on the 2x2x2 block-mean grid (128^3 for P256), trilinear upsampled logits.
+- Train P256 B1, 7048 steps, Muon 0.01 WSD, soft targets tau 2-8, sigma 1, dice 0. Predict window 544, halo 16.
+
+### 4. restore (CT super-resolution)
+- Widths 16, 32, 64, 96, 128, 192; res 512..16 at P512. Same conv3^3 x2 per level + stride-2 down + trilinear up + 1^3 head.
+- Output 1 ch (2 with uncertainty log-scale).
+
+### 5. dino-train (own dense embedding net)
+- Same GN U-Net, ~up to 192 wide at bottleneck (6 levels, C192 at 16^3 at P512); optional hybrid bottleneck transformer (width 192, 4 heads of 48, PEG/RoPE, SwiGLU, QK-norm; --attn-blocks).
+- Head 1^3 -> D=16 (recipe 32-d embedding + 12 dense heads = 48 out); optional registers.
+- Student + EMA teacher forward; bottleneck tokens 4096 at P512, 13824 at P768.
+
+### 6. vwt (trainable ray-attention winding model)
+- Input slab 128 x 128 x 384 (2 ch: CT, valid; optional frozen wind96 trunk features).
+- Encoder stages s=0..2: conv3^3 stride (2,2,1) Cin -> 32/64/96 + LN + GELU, conv3^3 + LN + GELU (res 64^2x384, 32^2x384, 16^2x384).
+- trunk_in 1x1 96 -> 192 + LN + GELU; stem 2 x [conv3 192 + LN + GELU, conv3 + LN, residual].
+- 6 x [ray attention over L=384 per column (RoPE, 192 ch) + transverse attention over 16^2 plane per ray pos (RoPE on i,j)], each pre-LN + MLP.
+- Decoder: up2 + skip1 (192+64 -> 96) conv3 LN GELU x2 @32^2; up2 + skip0 1x1 -> 32 LN GELU; 1x1 -> 4; pixel shuffle 2; softplus increments; cumsum along ray.
+- Default cfg: ch 32,64,96; trunk 192; stem 2; blocks 6; heads 4; mlp 256; dec 96. Train AdamW 5e-4, batch 2, 50k steps.
+
+### 7. villawind (inference)
+- Slab 128 x 128 x 384. 3 stages conv3 s(2,2,1) + LN + GELU x2; 1x1 -> 192; 2 res conv3 blocks; 6 x (ray attn + transverse attn over 16^2, 6 heads of 32, MLP 768, relative bias, distance clamp 128); decoder 2x conv3 96; head 1x1 32 -> 1x1 4 -> pixel shuffle -> softplus -> cumsum.
+
+### 8. dinovol (inference)
+- CNN stem (1 -> 32 conv + ch-LN + ReLU); BasicBlockD stages 32/64/128/256 at strides 1,2,2,2, depths 1,2,2,1; 1x1 to 480.
+- Tokens: 8^3 patches (192^3 tile -> 24^3 tokens), cls + 4 registers.
+- 10 EVA blocks (480 wide, 10 heads of 48, per-block mixed 3D RoPE, layer scale, SwiGLU 6912 -> 3456), final LN.
+- PointDenseHead FPN: 1x1 -> 64, up x2, grouped 3^3 + GELU + 1x1; MLP 768 -> 384 -> 384 + shortcut; LN; unit-norm readouts (64-d dense + 32-d ink). Variant dinovol_ps8_9.6um: width 288.
+
+### 9. hercuvit v0 (inference)
+- Encoder = dinovol_ps8_9.6um (CNN stem 16/48/128/192 at strides 1,2,2,2 + 288-wide ViT, 10 blocks x 6 heads of 48, 4 regs).
+- DecoupledPixelEncoder: per stage ConvTranspose3d k2 s2 -> ch-LN -> concat skip -> 2 BasicBlockD (conv3 + IN + LReLU 0.01); widths 128 @1/4, 48 @1/2, 32 @1.
+- 1x1 surface head (2 classes, margin).
+- DecoupledMaskDecoder: 64 queries width 32, 6 layers of 4 heads of 8 with QK-LN; masked cross-attn over trilinear U1 pools at 1/32, 1/16, 1/8 (+3D sine PE, level emb); self-attn; MLP 128; mask logits = embedding . U1.
+
+### 10. surfrecto (inference)
+- Stem conv3 1 -> 32 + IN + LReLU. 7 encoder stages of BasicBlockD (conv3 + IN + LReLU, conv3 + IN, scSE gate, residual; skip = AvgPool3d(2) + 1x1 + IN on strided first block).
+- Widths 32, 64, 128, 256, 320, 320, 320; blocks 1, 3, 4, 6, 6, 6, 6; scSE reduction 8, 8, 8, 16, 24, 24, 24.
+- 6 decoder stages: ConvTranspose3d k2 s2 -> concat skip -> conv3 + IN + LReLU; 1x1 head 32 -> 2.
+- P256 res 256, 128, 64, 32, 16, 8, 4.
+
+### 11a. gambiarra (inference, 4.8um teacher)
+- No stem; 5 stages, widths 32, 64, 128, 256, 320; blocks 1, 2, 2, 2, 2; strided first block of stages 1-4; 24.5M params.
+- Input 64^3 (128^3 crop avg-pooled 2); res 64, 32, 16, 8, 4. 1x1 ink head; no deep supervision.
+
+### 11b. dino3d (inference, 2.4um teacher)
+- Stem conv3 1 -> 32 + IN + LReLU; 7 stages widths 32, 64, 128, 256, 320, 320, 320; blocks 1, 3, 4, 6, 6, 6, 6; 6 decoder stages.
+- Input 256^3 crop; logits pooled 2 to 128^3. Gaussian blend sigma 16.
+
+### 12a. v8in (inference)
+- 3D ResNet-50 (bottleneck 3, 4, 6, 3; planes 64..512 x4; BN folded). Stem conv k7 stride (1,2,2) + maxpool 2D k3 s2; depth-max per level.
+- 2D decoder (3 convs ReLU + concat bilinear up); 1x1 logit. Input D24 T64 upsampled to 96 x 256 x 256.
+
+### 12b. Hecate24 / Hecate96 (inference)
+- ResNet-152 3D encoder + 3D U-Net decoder with ResConvBlock3D (GroupNorm 32 + ReLU); 'zscale' masked-softmax depth-attention collapse (nn_xnet.cu xhecate_collapse).
+- Hecate24: D64 T256. Hecate96: D16 T64.
+
+### 12c / 12d. Reader V3 and ink9um (inference)
+- Koine hybrid 3D depth-fusion stem (depth softmax attention + max, 2c channels) + 2D residual U-Net (BasicBlockD, IN). Reader V3: D17 T384 stride 192. ink9um: D17 T128.
+
+### 13. ultra U-Net (54.0M weights, 44 convs; NETSPEC normative)
+- Window 512^3 training (multiples of 32 for smaller). Input expand u8 -> 32 ch (fixed).
+- No stride-2 conv or pooling; downsample = space-to-depth fold (2x2x2 -> channels, x8); upsample = conv expanding to 8*w_l then unfold (depth-to-space).
+- All convs 3^3 stride 1 with bias, scaled weight standardisation, no normalization layers; ReLU applied on read.
+- Encoder (grid per level): e0a 32->32, e0b 32->32 @512^3; fold -> 256ch; e1a 256->64, e1b 64->64 @256^3; fold -> 512ch; e2a 512->96, e2b 96->96 @128^3; fold -> 768ch; e3a 768->128, e3b 128->128 @64^3; fold -> 1024ch; e4a 1024->160, e4b 160->160 @32^3; fold -> 1280ch; e5a 1280->192, e5b 192->192 @16^3.
+- Bottleneck: 8 residual blocks R1..R8 at 192 ch @16^3, each x + s_k*(conv(conv(x))), bf16 residual stream (16 convs).
+- Decoder l=4..0: u_l conv w_{l+1} -> 8*w_l on grid l+1 (then unfold), concat with e_l, d_la (2w_l -> w_l), d_lb (w_l -> w_l).
+  - u4 192->1280, d4a 320->160, d4b 160->160 @32^3.
+  - u3 160->1024, d3a 256->128, d3b 128->128 @64^3.
+  - u2 128->768, d2a 192->96, d2b 96->96 @128^3.
+  - u1 96->512, d1a 128->64, d1b 64->64 @256^3.
+  - u0 64->256, d0a 64->32, d0b 32->32 @512^3.
+- Head conv3 32->32 (rows >= K zero), fp32 logits, 512^3.
+- Row groups (optional): grey MGM rows 3-18, surface 19-20, fibre 21-23, geometry 24-31.
+- Inference 288^3 windows (264 zero-padded), stride 230, separable ramp blend. Z-slab mode for >512^3.
+
+### 14. ultra SSL heads (not backbone; not in checkpoint)
+- Global head: Linear 192 -> 2048, GELU, 2048 -> 2048, GELU, 2048 -> 256, L2 norm, weight-normed prototypes 256 -> 4096 (on bottleneck m, mean-pooled).
+- Dense head: Linear 128 -> 2048, GELU, 2048 -> 2048, GELU, 2048 -> 256, L2 norm, prototypes 256 -> 8192 (per cell at level 3, 64^3 at 512^3).
+- MGM reuses head rows 3-18. EMA teacher 0.994. 13.25M params total. Dense queue 16384, KoLeo queue 256.
+
+### 15. Vesuvius NetworkFromConfig 3D UNet (surface / medial, ps128 and ps192)
+- ps128: S0 res128 conv3 1 -> 32 + block 32 -> 32; S1 res64 3 blocks 32 -> 64; S2 res32 4 blocks 64 -> 128; S3 res16 6 blocks 128 -> 256; S4 res8 6 blocks 256 -> 320; S5 res4 6 blocks 320 -> 320.
+- Decoder: 5 x (convT k2 s2 Cin -> Cskip, concat, 3^3 ConvBlock 2*Cskip -> Cskip, IN, LeakyReLU) at res 8..128, widths 320, 256, 128, 64, 32.
+- Head 1x1x1 32 -> 2 (CE) or 1 (medial). Optional SE per stage (ps128_medial_se), stochastic depth.
+- ps192: 6 stages, same widths and blocks, explicit config.
+
+### 16. Fiber UNet (4-class)
+- 256^3 patch, 7 stages, widths 32, 64, 128, 256, 320, 320, 320; enc blocks 1, 3, 4, 6, 6, 6, 6; res 256 .. 4.
+- Decoder convT + concat + 1 conv per stage; head 1x1x1 32 -> 4 (2 for ps128_fibers).
+
+### 17. Ink UNet 3D (dino_guided v1/v2/v3, teacher, fullsup)
+- Default ResEnc UNet at 256^3: 7 stages, widths 32..320, blocks 1, 3, 4, 6, 6, 6, 6; IN + LeakyReLU; convT upsampling; head 32 -> 1.
+
+### 18. Ink Hybrid 3D-stem + 2D UNet (aligned21)
+- Stem on 17 x 128 x 128: Conv3d 1 -> 16 (k3) + IN + LReLU; Conv3d 16 -> 16 + IN + LReLU; 1x1x1 attention logits 16 -> 1 (zero-init); softmax over Z (fp32); sum_z + max_z -> 32 ch 2D map.
+- 2D UNet at 128^2: widths 32, 64, 128, 256, 320, 320 (res 128..4), blocks 1, 3, 4, 6, 6, 6; convT2d + ConvBlock decoder; head 1x1 32 -> 1.
+
+### 19. Ink UNet 2.5D
+- 2D ResEnc UNet widths 32, 64, 128, 256, 320, 320; first conv Cin = Z -> 32.
+
+### 20. Guided ink UNet (DinoVol guide variants)
+- Light 3D UNet: 5 stages, widths 32, 64, 128, 256, 320, 1 block per stage, res 128, 64, 32, 16, 8; head 32 -> 2.
+- Frozen DinoVol ViT guide (patch 16, 8^3 tokens at 128^3), tokenbook 256; guide loss weight 0.25.
+
+### 21. MedNeXt v1 / v2 (B, L)
+- Stem 1x1x1 1 -> C; 4 encoder levels + bottleneck; ConvNeXt blocks (depthwise 3^3 or 5^3, GN/LN, 1x1x1 expand then GELU, 1x1x1 project); strided down blocks; transposed-conv up blocks; additive skips; head 1x1x1 -> 2. Block counts per model id (B or L).
+
+### 22. Primus (EVA ViT 3D)
+- Patch embed conv k=s=16 1 -> embed_dim; N EVA blocks (LN, MHA with RoPE or PoPE, SwiGLU); token grid 8^3 for 128^3; patch decode back to full res; head 1x1x1.
+
+### 23. DinoVol ViT-EVA (self-supervised foundation model)
+- Patch 16^3, embed 864, depth 24, 16 heads x 54, SwiGLU ratio 8/3 (864 -> 2304 -> 864), axial 3D RoPE, 4 registers + CLS, pre-LN, qkv bias.
+- Patch embed Conv3d(1 -> 864, k16, s16) (or 'deeper' CNN stem). Global crops 96^3 (6^3 = 216 tokens), local 48^3 (27 tokens).
+- DINO + iBOT heads, EMA teacher, KoLeo.
+
+### 24. Kaggle surfaces (frozen DinoVol encoder + UNet decoder)
+- Frozen DinoVol (deeper embedding: CNN skips at full-res, ViT bottleneck 864 x 12^3 at 192^3).
+- Trainable nnU-Net decoder (BasicBlockD, 2 convs per stage, IN3d, LeakyReLU, convT, 3^3) back to 192^3; 2 classes. AdamW lr 1e-4, 50k steps.
+
+### 25. Lasagna 3D UNet (cos / grad_mag / direction)
+- ResEnc UNet at 128^3: widths 32, 64, 128, 256, 320, 320 (res 128..4); head 32 -> 8 (cos, grad_mag, 3x2 double-angle). Output sigmoid or clamp; masked multi-scale MSE.
+
+### 26. Ink ResNet3D + 2D decoder (inference)
+- 3D ResNet-18/34/50 encoder on 1 ch (stem conv7 s2 + maxpool, 4 residual stages C 64..512 with stride 2); max over Z per level; Conv2d 3x3 + BN + ReLU decoder with bilinear up; 1x1 logit. Tile 64 x 64, Z ~26-65.
+
+### 27. Ink TimeSformer (inference)
+- dim 512, depth 8, heads 6 x 64, patch 16 on 64 x 64 frames (26 frames): 16 patch tokens per frame; 8 blocks of divided temporal + spatial attention + MLP; head -> 16 logits -> 4 x 4 -> 16x upsample to 64 x 64.
+
+## Hot shapes
+
+Ranking method: each conv's MACs = Cin x Cout x 27 x voxels at its grid, for one P512 forward patch (ultra and wind96 are the main contributors; the ultra up-conv expansions dominate). Bytes = fp16-equivalent input + output activation traffic per conv (Cin + Cout) x voxels x 2 B. Numbers are rounded estimates from the layer lists above, not measured.
+
+Ranked by total MACs across nets (voxels per step = grid voxels for one conv at one 512^3 patch; "voxels/step" is the conv's output grid):
+
+1. 32 -> 32 k3 s1 @512^3 (134.2M voxels/step). MACs ~22 T (ultra e0a, e0b, d0b, head; wind96 L0 conv and dec0). Bytes ~ 0.5 GB per tensor, largest activation traffic of any shape.
+2. 64 -> 256 k3 s1 @256^3 (16.8M voxels/step). MACs ~7.4 T (ultra u0 expansion before unfold). Output 256 ch = large write.
+3. 256 -> 64 k3 s1 @256^3 (16.8M). MACs ~7.4 T (ultra e1a).
+4. 64 -> 64 k3 s1 @256^3 (16.8M). MACs ~7.4 T total (ultra e1b, d1b; wind96 L1 x2).
+5. 128 -> 64 k3 s1 @256^3 (16.8M). MACs ~3.7 T (ultra d1a).
+6. 512 -> 96 k3 s1 @128^3 (2.1M). MACs ~2.8 T (ultra e2a).
+7. 96 -> 512 k3 s1 @128^3 (2.1M). MACs ~2.8 T (ultra u1 expansion).
+8. 16 -> 16 k3 s1 @512^3 (134.2M). MACs ~1.9 T across ift3 L0 convs (6912 MAC/voxel); bytes ~4 GB per tensor at 16 ch, the highest bytes/MAC ratio on this list (memory-bound).
+
+Next in line: 64 -> 32 k3 @512^3 (ultra d0a, 2.5 T); 96 -> 96 k3 @128^3 (ultra e2b, d2b; wind96 L2 x2, ~1.0 T per pair); 1024 -> 128 k3 @64^3 (ultra e3a, ~0.9 T); 128 -> 768 k3 @64^3 (ultra u2, ~0.7 T); 192 -> 96 k3 @128^3 (ultra d2a, ~1.0 T); 128 -> 128 k3 @64^3 (wind96 and ultra L3, ~0.1 T each).
+
+Lowest priority by MACs but many calls: 192 -> 192 k3 @16^3 (ultra R1-R8, 16 convs at ~4.1 G MACs each; wind96 bottleneck, ViT-free). Attention / GEMM shapes (dinovol 480-wide, dino-train 192 bottleneck, vwt 192-wide axial, TimeSformer dim 512) are separate kernels and are not ranked here.
+
+## Ops nwc lacks (merged)
+
+- Block-scaled low-precision storage and compute: MX-fp4 e2m1 with ue8m0 per 32-channel block (activations and weights), MX-fp8 inputs, stochastic rounding on activation/optimizer gradients, tensor-core fp4 GEMM, bf16 residual stream carried beside the MX copy, packed-weight masking; widths must be multiples of 32 for packed kernels.
+- 3^3 conv with fused trilinear-up + concat (wind96/ift3), and up-conv expansion to 8*w followed by depth-to-space unfold (ultra).
+- Space-to-depth fold and depth-to-space unfold as MX-block copies; no stride-2 conv or pooling in ultra; stride-2 conv with GN in wind96/ift3 and ResEnc nets; AvgPool3d skip (surfrecto, gambiarra); 2x2x2 block-mean pool and pixel shuffle (papyrus, vwt).
+- Normalization: GroupNorm with frozen / per-window / calibrated stats (--gn-frozen) and slab/ema/ws variants; InstanceNorm3d (affine, fused one-pass); BatchNorm folded; channel LayerNorm (vwt, villawind, dinovol); weight standardisation with learned per-channel gain and its backward (ultra); learned scalar residual scale folded into the second conv.
+- Activations: LeakyReLU (0.01), GELU exact (erf) and tanh, SiLU, ReLU-on-read with MX4 sign-bit clearing (ultra), softplus + cumsum (monotone phase head).
+- Upsampling: ConvTranspose3d k2 s2, trilinear and bilinear align_corners=False, nearest-init upsampling, convT2d; pixelshuffle (3D).
+- Attention: flash attention (SIMT, no SxS) with QK-norm, RoPE, 3D mixed RoPE, PEG, PoPE, relative-distance bias axial attention (ray and transverse), radial ray-gather attention, deformable multi-scale 3D attention, masked cross-attention (Mask2Former), QK-LN, softmax over a spatial axis (depth) with fp32 cast, depth-max and depth-attention fusion (Hecate, Reader V3, ink9um), 3D sine PE, registers and CLS tokens, layer scale, SwiGLU, token masking (MAE).
+- Optimisers: Muon (Newton-Schulz on conv/linear matrices, NorMuon), adaptive Muon with DoG step size and autocool, AdamW, SGD nesterov, EMA and EMA teacher weight sets (TEMA 0.994), wsd / cosine-warmup schedules.
+- Losses: soft-BCE on cos/sin phasors and on prob254 soft targets, label-smoothed DC+BCE and DC+CE, set-softmax CE (-log sum over class set S with per-voxel bitmask), 16-bin masked grey CE, nn^T normal loss from phase gradient, count/density loss, wind4 min-over-4-gauges loss, shift-invariant phase loss, shell and multiview consistency losses, masked multi-scale MSE with validity mask, 1-R^2 geometry regression, gradient-RMS balancer, MedialSurfaceRecall (soft-skeleton), SupCon with EMA keys, variance hinge, DINO centring and sharpening, Sinkhorn-Knopp, KoLeo, iBOT per-token CE, PSNR-gain loss with Laplace-style uncertainty, per-source ink weights and pseudo-label masks.
+- Training-side ops: masked-cell skipping (all-masked tiles zeroed at every level), z-slab training with recompute / host-offload (arena planner), arena gradient summing across windows, degradation-augmentation recipes on GPU, point-wise embedding gather/scatter, per-window trilinear gather from grids, ray-aligned slab resampling, unit-norm readouts, frozen-teacher tap injection (gnet_tap / gnet_tap_grad).
+- Inference-side ops: p1/p99 percentile and histogram-based robust normalization, robust MAD normalization, Gaussian blend and separable ramp blend, 8x flip TTA, fixed u8 expand input op, depth-max pooling, maxpool2d k3 s2, pooled-max over cells, argmax / logsumexp over queries.
