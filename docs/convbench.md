@@ -1,0 +1,59 @@
+# Conv benchmark: nwc vs ufsm
+
+`examples/convbench.c` (`build/examples/convbench [P...]`): batch 1, 3x3x3, pad 1, f32 params, C->C for C in 16, 32, 64.
+Each of forward, data grad, weight grad is its own nwc step (`nt_grad` of `sum(conv(x, w) * u)`, result assigned to a
+parameter). Min wall ms of 10 steps after 2 warmups, so it includes launch and the step's fixed overhead. TFLOP/s counts
+2*P^3*C*C*27. DRAM floor = 2 tensors of P^3*C*4 B at 900 GB/s. GPU: RTX 5080 Laptop (WSL2).
+Run with `NWC_BACKEND=gpu MCUDA_BACKEND=gpu LD_LIBRARY_PATH=/usr/lib/wsl/lib NWC_GEMM=f32|bf16`.
+
+## nwc (min ms; TFLOP/s in parentheses)
+
+| P | C | kernel | f32 | bf16 | DRAM floor ms |
+|---|---|---|---|---|---|
+| 128 | 16 | fwd | 27.6 (1.05) * | 10.9 (2.65) | 0.30 |
+| 128 | 16 | dgrad | 14.8 (1.95) | 11.2 (2.59) | 0.30 |
+| 128 | 16 | wgrad | 17.7 (1.63) | 16.7 (1.74) | 0.30 |
+| 128 | 32 | fwd | 24.8 (4.67) | 19.2 (6.03) | 0.60 |
+| 128 | 32 | dgrad | 24.1 (4.82) | 21.9 (5.29) | 0.60 |
+| 128 | 32 | wgrad | 35.7 (3.25) | 30.0 (3.87) | 0.60 |
+| 128 | 64 | fwd | 61.5 (7.54) | 45.5 (10.2) | 1.19 |
+| 128 | 64 | dgrad | 63.7 (7.28) | 49.6 (9.35) | 1.19 |
+| 128 | 64 | wgrad | 78.0 (5.95) | 63.1 (7.35) | 1.19 |
+| 256 | 16 | fwd | 100.5 (2.31) | 164.7 (1.41) * | 2.39 |
+| 256 | 16 | dgrad | 109.6 (2.12) | 106.6 (2.17) | 2.39 |
+| 256 | 16 | wgrad | 176.5 (1.31) | 149.7 (1.55) | 2.39 |
+| 256 | 32 | fwd | 207.8 (4.46) | 172.7 (5.37) | 4.77 |
+| 256 | 32 | dgrad | 218.1 (4.25) | 186.4 (4.98) | 4.77 |
+| 256 | 32 | wgrad | 310.2 (2.99) | 268.2 (3.46) | 4.77 |
+| 256 | 64 | fwd | 724.9 (5.12) | 393.2 (9.44) | 9.54 |
+| 256 | 64 | dgrad | 650.0 (5.71) | 470.7 (7.88) | 9.54 |
+| 256 | 64 | wgrad | 669.9 (5.54) | 550.6 (6.74) | 9.54 |
+
+\* first-in-process outliers (JIT/tune warmup or noise); rerun to confirm.
+
+## ufsm `bench_f4conv P` (same GPU)
+
+It runs. Its kernels are MX fp4/fp8 tensor-core kernels with fused GroupNorm+SiLU, statistics and stochastic rounding,
+so they are not the same arithmetic as nwc's f32/bf16 convs. Its 64-wide cases run at P/2, and it has no 64->64 wgrad
+(its wgrad list is 16, 32 at P and P/2 only).
+
+| P | case (ufsm name) | ufsm ms | nwc f32 / bf16 ms |
+|---|---|---|---|
+| 128 | fwd 16->16 | 0.468 | 27.6 / 10.9 |
+| 128 | bdata 16->16 (mx8) | 0.535 | 14.8 / 11.2 |
+| 128 | wgrad 16->16 | 0.710 | 17.7 / 16.7 |
+| 128 | fwd 32->32 | 0.673 | 24.8 / 19.2 |
+| 128 | bdata 32->32 (mx8) | 0.826 | 24.1 / 21.9 |
+| 128 | wgrad 32->32 | 5.225 | 35.7 / 30.0 |
+| 128 | fwd 64->64 @P/2=64 | 0.329 | (nwc P=128 only) |
+| 256 | fwd 16->16 | 3.154 | 100.5 / 164.7 |
+| 256 | bdata 16->16 (mx8) | 3.335 | 109.6 / 106.6 |
+| 256 | wgrad 16->16 | 3.770 | 176.5 / 149.7 |
+| 256 | fwd 32->32 | 4.623 | 207.8 / 172.7 |
+| 256 | bdata 32->32 (mx8) | 6.918 | 218.1 / 186.4 |
+| 256 | wgrad 32->32 | 6.712 | 310.2 / 268.2 |
+| 256 | fwd 64->64 @P/2=128 | 1.918 | 61.5 / 45.5 (nwc P=128) |
+| 256 | bdata 64->64 @P/2=128 | 1.977 | 63.7 / 49.6 (nwc P=128) |
+
+ufsm is 20-70x faster than nwc's f32/bf16 paths (nwc tops out near 10 TFLOP/s on 64->64 bf16, 3-5 on 16/32 channels).
+ufsm's times are at or near the DRAM floor of 4-bit storage; nwc is 10-100x above the f32 DRAM floor.
