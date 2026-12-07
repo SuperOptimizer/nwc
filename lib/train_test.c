@@ -94,3 +94,66 @@ static int test_adamw_exact(void)
     return bad;
 }
 NWC_TEST(adamw_exact);
+
+/* two Muon steps on a 2x3 matrix (plus an AdamW-fallback bias) against the formula in double: ufsm nn_muon / nn_opt.cu
+   (nesterov momentum, Frobenius normalise, 5 Newton-Schulz iterations 3.4445 / -4.7750 / 2.0315, decoupled wd, sqrt(max(1, Co/K))) */
+static int test_muon_exact(void)
+{
+    enum { CO = 2, K = 3, N = CO * K };
+    nt W = nt_param("mW", 2, (int64_t[]){CO, K}), b = nt_param("mb", 1, (int64_t[]){2});
+    nt_param_set(W, (float[]){1, -2, 0.5f, 0.3f, 0.1f, -0.7f});
+    nt_param_set(b, (float[]){0.5f, -0.5f});
+    nt ps[2] = {W, b};
+    nt_opt o;
+    nt_opt_init(&o, NT_MUON, 2, ps);
+    o.lr = 0.1, o.adam_lr = 0.01, o.wd = 0.02;
+    const float gv[2][N] = {{0.3f, -1, 2, 0.5f, 0.2f, -0.4f}, {-0.5f, 0.25f, 1, 0.1f, -0.3f, 0.8f}};
+    const float gb[2][2] = {{0.4f, -0.2f}, {-0.1f, 0.6f}};
+    double p[N] = {1, -2, 0.5, 0.3, 0.1, -0.7}, mom[N] = {0}, pb[2] = {0.5, -0.5}, mb[2] = {0}, vb[2] = {0};
+    for (int s = 0; s < 2; s++) {
+        nt_step_begin();
+        nt g[2] = {nt_input(NT_F32, 2, (int64_t[]){CO, K}, gv[s]), nt_input(NT_F32, 1, (int64_t[]){2}, gb[s])};
+        nt_opt_step(&o, g);
+        nt_step_end();
+        double X[N], Y[N], A[CO * CO], B[CO * CO], ss = 0;
+        for (int i = 0; i < N; i++) mom[i] = 0.95 * mom[i] + gv[s][i], X[i] = gv[s][i] + 0.95 * mom[i], ss += X[i] * X[i];
+        for (int i = 0; i < N; i++) X[i] /= sqrt(ss) + 1e-7;
+        for (int it = 0; it < 5; it++) {
+            for (int i = 0; i < CO; i++)
+                for (int j = 0; j < CO; j++) {
+                    A[i * CO + j] = 0;
+                    for (int k = 0; k < K; k++) A[i * CO + j] += X[i * K + k] * X[j * K + k];
+                }
+            for (int i = 0; i < CO; i++)
+                for (int j = 0; j < CO; j++) {
+                    double aa = 0;
+                    for (int k = 0; k < CO; k++) aa += A[i * CO + k] * A[k * CO + j];
+                    B[i * CO + j] = -4.7750 * A[i * CO + j] + 2.0315 * aa;
+                }
+            for (int i = 0; i < CO; i++)
+                for (int k = 0; k < K; k++) {
+                    double t = 3.4445 * X[i * K + k];
+                    for (int j = 0; j < CO; j++) t += B[i * CO + j] * X[j * K + k];
+                    Y[i * K + k] = t;
+                }
+            memcpy(X, Y, sizeof X);
+        }
+        const double scale = sqrt(fmax(1.0, (double)CO / K));
+        for (int i = 0; i < N; i++) p[i] = p[i] * (1 - 0.1 * 0.02) - 0.1 * scale * X[i];
+        for (int i = 0; i < 2; i++) {
+            mb[i] = 0.9 * mb[i] + 0.1 * gb[s][i], vb[i] = 0.999 * vb[i] + 0.001 * gb[s][i] * gb[s][i];
+            const double mh = mb[i] / (1 - pow(0.9, s + 1)), vh = vb[i] / (1 - pow(0.999, s + 1));
+            pb[i] -= 0.01 * (mh / (sqrt(vh) + 1e-8) + 0.02 * pb[i]);
+        }
+    }
+    float got[N], gotb[2];
+    nt_param_get(W, got), nt_param_get(b, gotb);
+    nt_opt_free(&o);
+    int bad = 0;
+    for (int i = 0; i < N; i++)
+        if (!fp_le(fabs(got[i] - p[i]), 1e-5)) printf("  W[%d] = %.9g, want %.9g\n", i, got[i], p[i]), bad = 1;
+    for (int i = 0; i < 2; i++)
+        if (!fp_le(fabs(gotb[i] - pb[i]), 1e-6)) printf("  b[%d] = %.9g, want %.9g\n", i, gotb[i], pb[i]), bad = 1;
+    return bad;
+}
+NWC_TEST(muon_exact);
