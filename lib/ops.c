@@ -1,0 +1,240 @@
+/* Spatial ops for [N][C][spatial...] tensors (1 to 3 spatial axes), composed from primitives so every gradient comes from
+   the rules in grad.c: unfold / fold (sliding window patches), upsample, pixel shuffle, pooling, and the segmentation
+   losses (set-softmax cross entropy, dice). Index and weight tables are built on the host as step inputs. */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "../src/nwc.h"
+
+static int nsp(nt x)
+{
+    const int nd = nt_rank(x) - 2;
+    if (nd < 1 || nd > 3) nwc_fail("spatial op: rank %d, want [N][C] and 1 to 3 spatial axes", nt_rank(x));
+    return nd;
+}
+
+/* window geometry: padded and output extents */
+typedef struct { int nd; int64_t N, C, K, P[3], O[3], X[3], k[3], s[3], p[3], d[3]; } win;
+static win geom(nt x, const int *k, const int *s, const int *p, const int *d)
+{
+    win w = {.nd = nsp(x), .N = nt_dim(x, 0), .C = nt_dim(x, 1), .K = 1};
+    for (int i = 0; i < w.nd; i++) {
+        w.k[i] = k[i], w.s[i] = s ? s[i] : 1, w.p[i] = p ? p[i] : 0, w.d[i] = d ? d[i] : 1;
+        w.X[i] = nt_dim(x, 2 + i), w.P[i] = w.X[i] + 2 * w.p[i], w.K *= w.k[i];
+        const int64_t span = w.d[i] * (w.k[i] - 1) + 1;
+        if (w.P[i] < span) nwc_fail("unfold: window %lld exceeds the padded extent %lld", (long long)span, (long long)w.P[i]);
+        w.O[i] = (w.P[i] - span) / w.s[i] + 1;
+    }
+    return w;
+}
+static int64_t prod(const int64_t *v, int n)
+{
+    int64_t r = 1;
+    for (int i = 0; i < n; i++) r *= v[i];
+    return r;
+}
+
+/* the padded tensor's flat index of every element of [N][C][K][O...] */
+static nt window_index(const win *w)
+{
+    const int64_t OV = prod(w->O, w->nd), PV = prod(w->P, w->nd), n = w->N * w->C * w->K * OV;
+    int32_t *ix = malloc((size_t)(n ? n : 1) * sizeof *ix);
+    if (!ix) nwc_fail("out of memory");
+    int64_t f = 0;
+    for (int64_t b = 0; b < w->N * w->C; b++)
+        for (int64_t t = 0; t < w->K; t++) {
+            int64_t kk[3] = {0, 0, 0}, r = t;
+            for (int i = w->nd - 1; i >= 0; i--) kk[i] = r % w->k[i], r /= w->k[i];
+            for (int64_t o = 0; o < OV; o++, f++) {
+                int64_t oo[3] = {0, 0, 0}, q = o, pos = 0;
+                for (int i = w->nd - 1; i >= 0; i--) oo[i] = q % w->O[i], q /= w->O[i];
+                for (int i = 0; i < w->nd; i++) pos = pos * w->P[i] + oo[i] * w->s[i] + kk[i] * w->d[i];
+                ix[f] = (int32_t)(b * PV + pos);
+            }
+        }
+    nt r = nt_input(NT_I32, 1, (int64_t[]){n}, ix);
+    free(ix);
+    return r;
+}
+
+/* x padded by p on every spatial side with value v */
+static nt pad_value(nt x, const int *p, double v)
+{
+    if (!p) return x;
+    const int r = nt_rank(x);
+    int64_t lo[NT_MAXDIM] = {0}, hi[NT_MAXDIM] = {0};
+    int any = 0;
+    for (int i = 0; i < r - 2; i++) lo[2 + i] = hi[2 + i] = p[i], any |= p[i] != 0;
+    if (!any) return x;
+    nt y = nt_pad(x, lo, hi);
+    if (v == 0) return y;
+    int64_t sh[NT_MAXDIM], n = 1;
+    for (int i = 0; i < r; i++) sh[i] = nt_dim(y, i), n *= sh[i];
+    float *m = malloc((size_t)n * sizeof *m);
+    if (!m) nwc_fail("out of memory");
+    for (int64_t f = 0; f < n; f++) {
+        int64_t q = f;
+        int in = 1;
+        for (int i = r - 1; i >= 2; i--) {
+            const int64_t c = q % sh[i];
+            q /= sh[i];
+            in &= c >= p[i - 2] && c < sh[i] - p[i - 2];
+        }
+        m[f] = in ? 0.0f : 1.0f;
+    }
+    nt mask = nt_input(NT_F32, r, sh, m);
+    free(m);
+    return nt_add(y, nt_muls(mask, v));
+}
+
+static nt unfold5(nt x, const win *w, const int *p, double padv)
+{
+    nt g = nt_gather(pad_value(x, p, padv), window_index(w));
+    int64_t sh[NT_MAXDIM] = {w->N, w->C, w->K};
+    for (int i = 0; i < w->nd; i++) sh[3 + i] = w->O[i];
+    return nt_reshape(g, 3 + w->nd, sh);
+}
+
+nt nt_unfold(nt x, const int *k, const int *stride, const int *pad, const int *dil)
+{
+    const win w = geom(x, k, stride, pad, dil);
+    nt u = unfold5(x, &w, pad, 0);
+    int64_t sh[NT_MAXDIM] = {w.N, w.C * w.K};
+    for (int i = 0; i < w.nd; i++) sh[2 + i] = w.O[i];
+    return nt_reshape(u, 2 + w.nd, sh);
+}
+
+nt nt_fold(nt cols, const int64_t *out, const int *k, const int *stride, const int *pad, const int *dil)
+{
+    const int nd = nsp(cols);
+    int64_t xs[NT_MAXDIM] = {nt_dim(cols, 0), 0}, K = 1;
+    for (int i = 0; i < nd; i++) K *= k[i];
+    if (nt_dim(cols, 1) % K) nwc_fail("fold: %lld channels are not a multiple of the %lld taps", (long long)nt_dim(cols, 1), (long long)K);
+    xs[1] = nt_dim(cols, 1) / K;
+    for (int i = 0; i < nd; i++) xs[2 + i] = out[i];
+    nt proto = nt_full(NT_F32, 2 + nd, xs, 0);
+    const win w = geom(proto, k, stride, pad, dil);
+    for (int i = 0; i < nd; i++)
+        if (w.O[i] != nt_dim(cols, 2 + i))
+            nwc_fail("fold: axis %d has %lld windows, the output size gives %lld", i, (long long)nt_dim(cols, 2 + i), (long long)w.O[i]);
+    nt s = nt_scatter_add(window_index(&w), nt_reshape(cols, 1, (int64_t[]){-1}), w.N * w.C * prod(w.P, nd));
+    int64_t sh[NT_MAXDIM] = {w.N, w.C}, lo[NT_MAXDIM] = {0}, hi[NT_MAXDIM] = {w.N, w.C};
+    for (int i = 0; i < nd; i++) sh[2 + i] = w.P[i], lo[2 + i] = w.p[i], hi[2 + i] = w.p[i] + w.X[i];
+    return nt_slice(nt_reshape(s, 2 + nd, sh), lo, hi);
+}
+
+/* ---- pooling: window taps reduced over the tap axis; max pads with -1e30, avg counts the padding ---- */
+static nt pool(nt x, const int *k, const int *s, const int *p, int is_max)
+{
+    const win w = geom(x, k, s ? s : k, p, nullptr);
+    nt u = unfold5(x, &w, p, is_max ? -1e30 : 0);
+    return is_max ? nt_amax(u, 1u << 2, 0) : nt_mean(u, 1u << 2, 0);
+}
+nt nt_max_pool(nt x, const int *k, const int *stride, const int *pad) { return pool(x, k, stride, pad, 1); }
+nt nt_avg_pool(nt x, const int *k, const int *stride, const int *pad) { return pool(x, k, stride, pad, 0); }
+
+/* ---- upsample ---- */
+nt nt_upsample_nearest(nt x, const int *scale)
+{
+    const int nd = nsp(x);
+    int64_t a[NT_MAXDIM] = {nt_dim(x, 0), nt_dim(x, 1)}, b[NT_MAXDIM] = {nt_dim(x, 0), nt_dim(x, 1)}, o[NT_MAXDIM] = {nt_dim(x, 0), nt_dim(x, 1)};
+    int r = 2;
+    for (int i = 0; i < nd; i++) {   /* [N][C][d0][1][d1][1].. expanded to [d0][s0][d1][s1].. */
+        a[r] = nt_dim(x, 2 + i), b[r] = nt_dim(x, 2 + i), a[r + 1] = 1, b[r + 1] = scale[i];
+        o[2 + i] = nt_dim(x, 2 + i) * scale[i];
+        r += 2;
+    }
+    return nt_reshape(nt_expand(nt_reshape(x, r, a), r, b), 2 + nd, o);
+}
+
+/* the [in][out] matrix taking one axis to its interpolated resampling */
+static nt interp_matrix(int64_t in, int64_t out, int align)
+{
+    float *m = calloc((size_t)(in * out), sizeof *m);
+    if (!m) nwc_fail("out of memory");
+    for (int64_t o = 0; o < out; o++) {
+        double src = align ? (out > 1 ? (double)o * (double)(in - 1) / (double)(out - 1) : 0)
+                           : ((double)o + 0.5) * (double)in / (double)out - 0.5;
+        if (src < 0) src = 0;
+        int64_t i0 = (int64_t)floor(src);
+        if (i0 > in - 1) i0 = in - 1;
+        const int64_t i1 = i0 + 1 < in ? i0 + 1 : i0;
+        const double f = src - (double)i0;
+        m[i0 * out + o] += (float)(1 - f), m[i1 * out + o] += (float)f;
+    }
+    nt r = nt_input(NT_F32, 2, (int64_t[]){in, out}, m);
+    free(m);
+    return r;
+}
+nt nt_upsample_linear(nt x, const int64_t *size, int align_corners)
+{
+    const int nd = nsp(x);
+    for (int i = 0; i < nd; i++) {
+        const int a = 2 + i;
+        if (size[i] == nt_dim(x, a)) continue;
+        x = nt_transpose(nt_matmul(nt_transpose(x, a, -1), interp_matrix(nt_dim(x, a), size[i], align_corners)), a, -1);
+    }
+    return x;
+}
+
+/* ---- pixel / voxel shuffle: [N][C r^nd][s...] <-> [N][C][s r...] ---- */
+nt nt_pixel_shuffle(nt x, const int *r)
+{
+    const int nd = nsp(x);
+    int64_t R = 1, sh[NT_MAXDIM] = {nt_dim(x, 0)}, o[NT_MAXDIM] = {nt_dim(x, 0)};
+    for (int i = 0; i < nd; i++) R *= r[i];
+    if (nt_dim(x, 1) % R) nwc_fail("pixel_shuffle: %lld channels, factor %lld", (long long)nt_dim(x, 1), (long long)R);
+    const int64_t C = nt_dim(x, 1) / R;
+    sh[1] = C, o[1] = C;
+    for (int i = 0; i < nd; i++) sh[2 + i] = r[i], sh[2 + nd + i] = nt_dim(x, 2 + i), o[2 + i] = nt_dim(x, 2 + i) * r[i];
+    int perm[NT_MAXDIM] = {0, 1};
+    for (int i = 0; i < nd; i++) perm[2 + 2 * i] = 2 + nd + i, perm[3 + 2 * i] = 2 + i;
+    return nt_reshape(nt_permute(nt_reshape(x, 2 + 2 * nd, sh), perm), 2 + nd, o);
+}
+nt nt_pixel_unshuffle(nt x, const int *r)
+{
+    const int nd = nsp(x);
+    int64_t sh[NT_MAXDIM] = {nt_dim(x, 0), nt_dim(x, 1)}, o[NT_MAXDIM] = {nt_dim(x, 0), nt_dim(x, 1)};
+    for (int i = 0; i < nd; i++) {
+        if (nt_dim(x, 2 + i) % r[i]) nwc_fail("pixel_unshuffle: axis %d of %lld, factor %d", i, (long long)nt_dim(x, 2 + i), r[i]);
+        sh[2 + 2 * i] = nt_dim(x, 2 + i) / r[i], sh[3 + 2 * i] = r[i];
+        o[1] *= r[i], o[2 + i] = nt_dim(x, 2 + i) / r[i];
+    }
+    int perm[NT_MAXDIM] = {0, 1};   /* [N][C][s0][r0][s1][r1].. -> [N][C][r0][r1]..[s0][s1].. */
+    for (int i = 0; i < nd; i++) perm[2 + i] = 3 + 2 * i, perm[2 + nd + i] = 2 + 2 * i;
+    return nt_reshape(nt_permute(nt_reshape(x, 2 + 2 * nd, sh), perm), 2 + nd, o);
+}
+
+/* ---- losses ---- */
+/* class bits (I32 [...], bit c set: class c allowed) to a real 0 / 1 mask [..., classes]; classes <= 24 are exact in a float */
+nt nt_set_mask(nt bits, int64_t classes)
+{
+    if (classes > 24) nwc_fail("nt_set_mask: %lld classes, at most 24 fit exactly", (long long)classes);
+    const int r = nt_rank(bits);
+    int64_t sh[NT_MAXDIM];
+    for (int i = 0; i < r; i++) sh[i] = nt_dim(bits, i);
+    sh[r] = 1;
+    float *pw = malloc((size_t)classes * sizeof *pw);
+    if (!pw) nwc_fail("out of memory");
+    for (int64_t c = 0; c < classes; c++) pw[c] = (float)ldexp(1.0, -(int)c);
+    nt v = nt_mul(nt_cast(nt_reshape(bits, r + 1, sh), NT_F32), nt_input(NT_F32, 1, (int64_t[]){classes}, pw));
+    free(pw);
+    return nt_sub(nt_floor(v), nt_muls(nt_floor(nt_muls(v, 0.5)), 2));
+}
+
+/* -log of the probability mass the softmax puts on the allowed classes: logsumexp(all) - logsumexp(allowed). One allowed
+   class is plain cross entropy. Per-item loss [...]; an item with nothing allowed is not meaningful. */
+nt nt_set_cross_entropy(nt logits, nt allowed)
+{
+    nt sel = nt_where(nt_gt(allowed, nt_const(0.5)), logits, nt_const(-1e30));
+    return nt_sub(nt_logsumexp(logits, -1, 0), nt_logsumexp(sel, -1, 0));
+}
+
+/* soft dice over every element (the batch), weighted by w (null: 1): 1 - (2 sum(p t w) + eps) / (sum(p w) + sum(t w) + eps) */
+nt nt_dice_loss(nt p, nt t, nt w, double eps)
+{
+    if (w) p = nt_mul(p, w), t = nt_mul(t, w);
+    nt inter = nt_sum_all(nt_mul(p, t));
+    nt den = nt_add(nt_sum_all(p), nt_sum_all(t));
+    return nt_sub(nt_const(1), nt_div(nt_adds(nt_muls(inter, 2), eps), nt_adds(den, eps)));
+}
