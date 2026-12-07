@@ -77,19 +77,19 @@ static float *tensor_f32(nt_node *p)
 
 /* optimiser metadata: the host-side scalars of an nt_opt as string key/value pairs (the step count t and the
    hyper-parameters; kind, n and the state tensors are structure, not metadata) */
-#define NOKEYS 7
-static const char *const okeys[NOKEYS] = {"t", "lr", "momentum", "beta1", "beta2", "eps", "wd"};
+#define NOKEYS 8
+static const char *const okeys[NOKEYS] = {"t", "lr", "momentum", "beta1", "beta2", "eps", "wd", "adam_lr"};
 static void opt_vals(const nt_opt *o, char v[NOKEYS][32])
 {
     snprintf(v[0], 32, "%lld", (long long)o->t);
     snprintf(v[1], 32, "%.17g", o->lr), snprintf(v[2], 32, "%.17g", o->momentum);
     snprintf(v[3], 32, "%.17g", o->beta1), snprintf(v[4], 32, "%.17g", o->beta2);
-    snprintf(v[5], 32, "%.17g", o->eps), snprintf(v[6], 32, "%.17g", o->wd);
+    snprintf(v[5], 32, "%.17g", o->eps), snprintf(v[6], 32, "%.17g", o->wd), snprintf(v[7], 32, "%.17g", o->adam_lr);
 }
 /* unknown keys are ignored, so files from other tools (or older ones) load */
 static void opt_set(nt_opt *o, const char *k, const char *v)
 {
-    double *f[NOKEYS] = {nullptr, &o->lr, &o->momentum, &o->beta1, &o->beta2, &o->eps, &o->wd};
+    double *f[NOKEYS] = {nullptr, &o->lr, &o->momentum, &o->beta1, &o->beta2, &o->eps, &o->wd, &o->adam_lr};
     for (int i = 0; i < NOKEYS; i++)
         if (!strcmp(k, okeys[i])) {
             if (i) *f[i] = strtod(v, nullptr);
