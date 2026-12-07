@@ -233,6 +233,26 @@ static int divmod(xpool *p, int a, int64_t n, int mod)
     int64_t lo, hi;
     lin_bounds(p, &r, &lo, &hi);
     if (lo >= 0 && hi < n) return mod ? lin_build(p, &r) : lin_build(p, &d);
+    /* a term c h with c | n and the rest R in [0, c): (c h + R) / n = h / (n / c), (c h + R) % n = c (h % (n / c)) + R
+       (an index split into whole tiles h of c and an offset in one: the tile alone decides the quotient) */
+    for (int i = 0; i < r.n; i++) {
+        const int64_t c = r.coef[i];
+        if (c <= 1 || n % c) continue;
+        lin R = r;
+        R.atom[i] = R.atom[--R.n], R.coef[i] = R.coef[R.n];
+        int64_t rl, rh;
+        lin_bounds(p, &R, &rl, &rh);
+        if (rl < 0 || rh >= c) continue;
+        const int h = r.atom[i];
+        if (mod) {
+            lin o = R;
+            lin_add(&o, x_bin(p, B_MOD, h, x_ci(p, n / c)), c);
+            return lin_build(p, &o);
+        }
+        lin o = d;
+        lin_add(&o, x_bin(p, B_DIV, h, x_ci(p, n / c)), 1);
+        return lin_build(p, &o);
+    }
     const int re = lin_build(p, &r);
     if (mod) return raw_bin(p, B_MOD, re, x_ci(p, n));
     const int q = raw_bin(p, B_DIV, re, x_ci(p, n));
@@ -360,3 +380,29 @@ int x_quant(xpool *p, int a, int fmt) { return mk(p, (xn){.k = X_QUANT, .ty = TY
 
 static int64_t slot_numel(const xpool *p, int s) { return p->prog->slot[s].numel; }
 static nt_dtype slot_dt(const xpool *p, int s) { return p->prog->slot[s].dt; }
+
+/* e with variable v replaced by the expression with: every node rebuilt (and simplified again) */
+int x_subst(xpool *p, int e, int v, int with)
+{
+    const int n0 = p->n;
+    int *m = malloc((size_t)(n0 ? n0 : 1) * sizeof *m);
+    for (int i = 0; i <= e; i++) {
+        const xn x = p->x[i];
+        int r = i;
+        switch (x.k) {
+        case X_VAR: r = x.a == v ? with : i; break;
+        case X_LOAD: r = x_load(p, x.a, m[x.b]); break;
+        case X_RAND: r = x_rand(p, (uint64_t)x.i, m[x.b]); break;
+        case X_UN: r = x_un(p, (xun)x.op, m[x.a]); break;
+        case X_BIN: r = x_bin(p, (xbin)x.op, m[x.a], m[x.b]); break;
+        case X_SEL: r = x_sel(p, m[x.a], m[x.b], m[x.c]); break;
+        case X_CAST: r = x_cast(p, m[x.a], (nt_dtype)x.op); break;
+        case X_QUANT: r = x_quant(p, m[x.a], x.op); break;
+        default: break;
+        }
+        m[i] = r;
+    }
+    const int out = m[e];
+    free(m);
+    return out;
+}

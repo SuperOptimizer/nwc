@@ -38,6 +38,7 @@ int x_cast(xpool *, int a, nt_dtype to);
 int x_rand(xpool *, uint64_t seed, int index);
 int x_quant(xpool *, int a, int fmt);
 void x_free(xpool *);
+int x_subst(xpool *, int e, int v, int with);   /* e with variable v replaced */
 
 /* ---- programs (lower.c) ---- */
 typedef enum { SB_TEMP, SB_INPUT, SB_PARAM, SB_EXT } sbkind;
