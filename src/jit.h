@@ -75,6 +75,10 @@ typedef struct {
        value (the load epi) at v10..v14 (n, co, z, y, x), into slot sts[i] of [N][stg[i]] sums; CONVW: sts the slots it zeroes */
     int nst, st[2], sts[2], epi;
     int64_t stg[2];
+    /* roofline accounting (lower.c, at lowering): DRAM bytes (every slot the kernel reads or writes, once, by dtype), multiply-adds,
+       and whether a conv runs on the bf16 tensor cores */
+    double rbytes, rmacs;
+    int rbf;
 } kern;
 
 /* a GEMM schedule (emit.c): the GPU tile and the instruction it computes with */

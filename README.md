@@ -22,7 +22,14 @@ Matmul and the convolutions (forward, data and weight gradients) are one implici
 expressions read in place (no im2col buffer). CPU: packed panels and an AVX2 5x16 microkernel, split-K when the output
 is small. GPU: shared-memory tiles in f32 or on the tensor cores, picked by `NWC_GEMM=f32|tf32|bf16`; each GEMM's tile
 is chosen by timing the candidates on the device, once per kernel and device, kept in `<cache>/tune` (`NWC_TUNE=0`: a
-heuristic instead, `NWC_TUNE_VERBOSE=1`: report). `NWC_PROFILE=1` times every kernel and prints the totals at exit.
+heuristic instead, `NWC_TUNE_VERBOSE=1`: report). `NWC_PROFILE=1` times every kernel and prints the totals at exit. Each line also carries the kernel's DRAM bytes (every slot it reads or writes once, by dtype) and multiply-adds, recorded at
+lowering, and on the GPU its roofline floor: max(bytes / bandwidth, MACs / tensor rate) and measured / floor. Bandwidth is the
+device's memory clock x 2 x bus width; the tensor rate is SMs x clock x 256 MAC (bf16 mma, f32 accumulate) or 128 (tf32, f32 FMA)
+per SM per clock (sm_120). The clock is the one the driver reports (WSL gives the base clock), so a ratio just under 1 means the
+GPU boosted; tiny kernels show huge ratios (launch bound). Profiling a kernel in depth: `NWC_KEEP_SOURCE=1` keeps the generated
+.cu under `NWC_CACHE`, and `ncu --kernel-name k<i> ./prog` (k<i> as in the profile) shows its counters, with ncu from the CUDA
+toolkit. WSL2 exposes no GPU performance counters to it in general, and no `ncu` is installed here, so this is untested: the
+roofline numbers above are the substitute.
 
 On the GPU, 3D convs with stride 1, dilation 1, one group and kernels up to 3 (pad below the kernel) take a direct path
 instead (`src/conv_cu.c`, `NWC_NO_DCONV=1`: the GEMM): a block stages its output tile's input and halo into shared memory
