@@ -58,6 +58,7 @@ typedef struct nt_node {
 
 /* graph.c */
 int64_t nwc_numel(const nt_node *);
+nt_node *nwc_persist_head(void);   /* newest first, linked by pnext */
 nt_node *nwc_node(nwc_op op, nt_dtype dt, int rank, const int64_t *shape, int nin, nt_node *const *in);
 void nwc_fail(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
 const char *nwc_shape_str(const nt_node *, char *buf, size_t n);

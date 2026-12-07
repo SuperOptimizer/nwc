@@ -32,6 +32,7 @@ heuristic instead, `NWC_TUNE_VERBOSE=1`: report). `NWC_PROFILE=1` times every ke
 | `src/lower.c`, `src/expr.c`, `src/emit.c` | lowering, scalar expressions, C / CUDA emitters |
 | `src/jit.c`, `src/cc.c`, `src/pool.c` | program cache and runtime, mcc compile cache, CPU thread pool |
 | `src/grad.c` | reverse-mode autodiff (the backward pass is ordinary nodes) |
+| `src/ckpt.c` | checkpoints: nwc's own format and safetensors, by tensor name |
 | `lib/nn.c`, `lib/optim.c` | layers, losses, norms, attention; SGD, AdamW, EMA |
 | `third_party/ultra` | fp / bf16 / MX4 helpers vendored from ultra (commit in `COMMIT`) |
 
