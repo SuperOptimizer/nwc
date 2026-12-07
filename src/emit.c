@@ -515,86 +515,203 @@ static void emit_sub(sbuf *b, const kern *k, int root, int ind)
 }
 
 /* ---- CPU: tasks of MC x NB outputs; B packed KC x NB, A packed KC x 6, an AVX2 6 x 16 microkernel ---- */
-enum { G_MC = 96, G_KC = 256, G_MR = 6 };
+/* MR 5: 10 accumulators, 2 B vectors and a broadcast fill the 13 vector registers mcc allocates (3 are its scratch) */
+enum { G_MC = 80, G_KC = 256, G_MR = 5 };
 int nwc_c_gemm_nb(const kern *k)
 {
     const int64_t mt = (k->gm + G_MC - 1) / G_MC, t64 = k->gb * mt * ((k->gn + 63) / 64);
     return t64 >= 3 * nwc_threads() ? 64 : 16;
 }
+/* split-K when the output tiles are too few for the threads: each split at least two KC blocks */
+int nwc_c_gemm_ks(const kern *k)
+{
+    const int nb = nwc_c_gemm_nb(k);
+    const int64_t t = k->gb * ((k->gm + G_MC - 1) / G_MC) * ((k->gn + nb - 1) / nb), T = nwc_threads();
+    if (t >= 2 * T) return 1;
+    int64_t ks = (4 * T + t - 1) / t;
+    const int64_t mx = k->gk / (2 * G_KC);
+    if (ks > mx) ks = mx;
+    return ks < 1 ? 1 : (int)ks;
+}
 int64_t nwc_c_gemm_tasks(const kern *k)
 {
     const int nb = nwc_c_gemm_nb(k);
-    return k->gb * ((k->gm + G_MC - 1) / G_MC) * ((k->gn + nb - 1) / nb);
+    return k->gb * ((k->gm + G_MC - 1) / G_MC) * ((k->gn + nb - 1) / nb) * nwc_c_gemm_ks(k);
 }
 
 static const char cpu_gemm_prelude[] =
     "#include <immintrin.h>\n"
-    /* c[6][NB] (row stride NB) += a[kc][6] b[kc][NB], over 16-column panels */
-    "static inline void nwc_ukr(int64_t kc, const float *a, const float *b, float *c, int nb) {\n"
-    "    for (int j = 0; j < nb; j += 16) {\n"
-    "        __m256 c00 = _mm256_loadu_ps(c + 0 * nb + j), c01 = _mm256_loadu_ps(c + 0 * nb + j + 8);\n"
-    "        __m256 c10 = _mm256_loadu_ps(c + 1 * nb + j), c11 = _mm256_loadu_ps(c + 1 * nb + j + 8);\n"
-    "        __m256 c20 = _mm256_loadu_ps(c + 2 * nb + j), c21 = _mm256_loadu_ps(c + 2 * nb + j + 8);\n"
-    "        __m256 c30 = _mm256_loadu_ps(c + 3 * nb + j), c31 = _mm256_loadu_ps(c + 3 * nb + j + 8);\n"
-    "        __m256 c40 = _mm256_loadu_ps(c + 4 * nb + j), c41 = _mm256_loadu_ps(c + 4 * nb + j + 8);\n"
-    "        __m256 c50 = _mm256_loadu_ps(c + 5 * nb + j), c51 = _mm256_loadu_ps(c + 5 * nb + j + 8);\n"
-    "        const float *bp = b + j;\n"
-    "        for (int64_t k = 0; k < kc; k++, bp += nb) {\n"
-    "            const __m256 b0 = _mm256_loadu_ps(bp), b1 = _mm256_loadu_ps(bp + 8);\n"
-    "            const float *ap = a + 6 * k;\n"
-    "            __m256 x = _mm256_broadcast_ss(ap + 0); c00 = _mm256_fmadd_ps(x, b0, c00); c01 = _mm256_fmadd_ps(x, b1, c01);\n"
-    "            x = _mm256_broadcast_ss(ap + 1); c10 = _mm256_fmadd_ps(x, b0, c10); c11 = _mm256_fmadd_ps(x, b1, c11);\n"
-    "            x = _mm256_broadcast_ss(ap + 2); c20 = _mm256_fmadd_ps(x, b0, c20); c21 = _mm256_fmadd_ps(x, b1, c21);\n"
-    "            x = _mm256_broadcast_ss(ap + 3); c30 = _mm256_fmadd_ps(x, b0, c30); c31 = _mm256_fmadd_ps(x, b1, c31);\n"
-    "            x = _mm256_broadcast_ss(ap + 4); c40 = _mm256_fmadd_ps(x, b0, c40); c41 = _mm256_fmadd_ps(x, b1, c41);\n"
-    "            x = _mm256_broadcast_ss(ap + 5); c50 = _mm256_fmadd_ps(x, b0, c50); c51 = _mm256_fmadd_ps(x, b1, c51);\n"
-    "        }\n"
-    "        _mm256_storeu_ps(c + 0 * nb + j, c00); _mm256_storeu_ps(c + 0 * nb + j + 8, c01);\n"
-    "        _mm256_storeu_ps(c + 1 * nb + j, c10); _mm256_storeu_ps(c + 1 * nb + j + 8, c11);\n"
-    "        _mm256_storeu_ps(c + 2 * nb + j, c20); _mm256_storeu_ps(c + 2 * nb + j + 8, c21);\n"
-    "        _mm256_storeu_ps(c + 3 * nb + j, c30); _mm256_storeu_ps(c + 3 * nb + j + 8, c31);\n"
-    "        _mm256_storeu_ps(c + 4 * nb + j, c40); _mm256_storeu_ps(c + 4 * nb + j + 8, c41);\n"
-    "        _mm256_storeu_ps(c + 5 * nb + j, c50); _mm256_storeu_ps(c + 5 * nb + j + 8, c51);\n"
+    "#include <stdlib.h>\n"
+    /* c[5][16] (row stride ldc) += a[kc][5] b[kc][16] */
+    "static inline void nwc_ukr(int64_t kc, const float *a, const float *b, float *c, int ldc) {\n"
+    "    __m256 c00 = _mm256_loadu_ps(c + 0 * ldc), c01 = _mm256_loadu_ps(c + 0 * ldc + 8);\n"
+    "    __m256 c10 = _mm256_loadu_ps(c + 1 * ldc), c11 = _mm256_loadu_ps(c + 1 * ldc + 8);\n"
+    "    __m256 c20 = _mm256_loadu_ps(c + 2 * ldc), c21 = _mm256_loadu_ps(c + 2 * ldc + 8);\n"
+    "    __m256 c30 = _mm256_loadu_ps(c + 3 * ldc), c31 = _mm256_loadu_ps(c + 3 * ldc + 8);\n"
+    "    __m256 c40 = _mm256_loadu_ps(c + 4 * ldc), c41 = _mm256_loadu_ps(c + 4 * ldc + 8);\n"
+    "    for (int64_t k = 0; k < kc; k++, b += 16, a += 5) {\n"
+    "        const __m256 b0 = _mm256_loadu_ps(b), b1 = _mm256_loadu_ps(b + 8);\n"
+    "        __m256 x = _mm256_broadcast_ss(a + 0); c00 = _mm256_fmadd_ps(x, b0, c00); c01 = _mm256_fmadd_ps(x, b1, c01);\n"
+    "        x = _mm256_broadcast_ss(a + 1); c10 = _mm256_fmadd_ps(x, b0, c10); c11 = _mm256_fmadd_ps(x, b1, c11);\n"
+    "        x = _mm256_broadcast_ss(a + 2); c20 = _mm256_fmadd_ps(x, b0, c20); c21 = _mm256_fmadd_ps(x, b1, c21);\n"
+    "        x = _mm256_broadcast_ss(a + 3); c30 = _mm256_fmadd_ps(x, b0, c30); c31 = _mm256_fmadd_ps(x, b1, c31);\n"
+    "        x = _mm256_broadcast_ss(a + 4); c40 = _mm256_fmadd_ps(x, b0, c40); c41 = _mm256_fmadd_ps(x, b1, c41);\n"
     "    }\n"
+    "    _mm256_storeu_ps(c + 0 * ldc, c00); _mm256_storeu_ps(c + 0 * ldc + 8, c01);\n"
+    "    _mm256_storeu_ps(c + 1 * ldc, c10); _mm256_storeu_ps(c + 1 * ldc + 8, c11);\n"
+    "    _mm256_storeu_ps(c + 2 * ldc, c20); _mm256_storeu_ps(c + 2 * ldc + 8, c21);\n"
+    "    _mm256_storeu_ps(c + 3 * ldc, c30); _mm256_storeu_ps(c + 3 * ldc + 8, c31);\n"
+    "    _mm256_storeu_ps(c + 4 * ldc, c40); _mm256_storeu_ps(c + 4 * ldc + 8, c41);\n"
+    "}\n"
+    "static inline void nwc_addf(float *p, float v) {\n"
+    "    uint32_t o = __atomic_load_n((uint32_t *)p, __ATOMIC_RELAXED), n;\n"
+    "    do { n = nwc_bits(nwc_float(o) + v); } while (!__atomic_compare_exchange_n((uint32_t *)p, &o, n, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));\n"
     "}\n";
 
+/* CPU operand packing: the nodes of an operand's expression split by what they depend on, the row variable r and k (v3):
+   row-only nodes are computed once per task into arrays over the rows, k-only ones once per k, the rest per element */
+typedef struct { char *u, *dr, *dk, *fr, *fk; } cpack;
+static int is_const_var(const xn *x) { return x->k == X_CF || x->k == X_CI || x->k == X_VAR; }
+static void cp_init(cpack *c, const kern *k, int root, int rv)
+{
+    const int n = k->p.n + 1;
+    c->u = calloc((size_t)n, 1), c->dr = calloc((size_t)n, 1), c->dk = calloc((size_t)n, 1), c->fr = calloc((size_t)n, 1), c->fk = calloc((size_t)n, 1);
+    mark_reach(k, root, c->u);
+    for (int e = 0; e < k->p.n; e++) {
+        const xn *x = &k->p.x[e];
+        int ch[3] = {-1, -1, -1};
+        switch (x->k) {
+        case X_VAR: c->dr[e] = x->a == rv, c->dk[e] = x->a == 3; continue;
+        case X_LOAD: case X_RAND: ch[0] = x->b; break;
+        case X_UN: case X_CAST: case X_QUANT: ch[0] = x->a; break;
+        case X_BIN: ch[0] = x->a, ch[1] = x->b; break;
+        case X_SEL: ch[0] = x->a, ch[1] = x->b, ch[2] = x->c; break;
+        default: continue;
+        }
+        for (int i = 0; i < 3; i++)
+            if (ch[i] >= 0) c->dr[e] |= c->dr[ch[i]], c->dk[e] |= c->dk[ch[i]];
+    }
+    /* frontiers: hoisted nodes used by a per-element node, and the root itself when it does not depend on k */
+    if (c->dr[root] && !c->dk[root] && !is_const_var(&k->p.x[root])) c->fr[root] = 1;
+    for (int e = 0; e < k->p.n; e++) {
+        if (!c->u[e] || !(c->dr[e] && c->dk[e])) continue;
+        const xn *x = &k->p.x[e];
+        const int ch[3] = {x->k == X_LOAD || x->k == X_RAND ? x->b : x->a, x->k == X_BIN || x->k == X_SEL ? x->b : -1, x->k == X_SEL ? x->c : -1};
+        if (is_const_var(x)) continue;
+        for (int i = 0; i < 3; i++) {
+            const int q = ch[i];
+            if (q < 0 || is_const_var(&k->p.x[q])) continue;
+            if (c->dr[q] && !c->dk[q]) c->fr[q] = 1;
+            if (c->dk[q] && !c->dr[q]) c->fk[q] = 1;
+        }
+    }
+}
+static void cp_free(cpack *c) { free(c->u), free(c->dr), free(c->dk), free(c->fr), free(c->fk); }
+static const char *ity(const xn *x) { return x->ty == TY_F ? "float" : x->lo >= INT32_MIN && x->hi <= INT32_MAX ? "int" : "int64_t"; }
+/* the nodes of one class: 0 row-only (and constants), 1 k-only (and constants), 2 per element (and constants) */
+static void cp_emit(sbuf *b, const kern *k, const cpack *c, int cls, int ind)
+{
+    for (int e = 0; e < k->p.n; e++) {
+        if (!c->u[e]) continue;
+        const xn *x = &k->p.x[e];
+        const int r = c->dr[e], q = c->dk[e];
+        const int mine = cls == 0 ? r && !q : cls == 1 ? q && !r : r && q;
+        if (mine || (!r && !q) || (cls == 2 && x->k == X_VAR)) stmt(b, k, e, ind);
+        else if (cls == 2 && c->fr[e]) sb(b, "%*sconst %s t%d = hr%d[j];\n", ind, "", ity(x), e, e);
+    }
+}
+/* the per-row arrays of a pack, filled for rows 0..nr-1 (rows past the edge clamped to the last) */
+static void cp_rows(sbuf *b, const kern *k, const cpack *c, const char *rv, const char *row0, const char *nvalid, int nr, int ind)
+{
+    for (int e = 0; e < k->p.n; e++)
+        if (c->fr[e]) sb(b, "%*s%s hr%d[%d];\n", ind, "", ity(&k->p.x[e]), e, nr);
+    sb(b, "%*sfor (int j = 0; j < %d; j++) {\n", ind, "", nr);
+    sb(b, "%*s    const int64_t %s = %s + (j < %s ? j : %s - 1);\n", ind, "", rv, row0, nvalid, nvalid);
+    cp_emit(b, k, c, 0, ind + 4);
+    for (int e = 0; e < k->p.n; e++)
+        if (c->fr[e]) sb(b, "%*s    hr%d[j] = t%d;\n", ind, "", e, e);
+    sb(b, "%*s}\n", ind, "");
+}
+
+/* a task: one MC x NB output tile over one k split; tasks run n-tile fastest so a thread's consecutive tasks share their
+   A. Per KC block: B packed into 16-column panels (each 16 KB, kept in L1 while every 5-row block of A passes it). A is
+   packed for the whole k split at once when that fits 8 MB, once per (batch, m tile, split) a thread meets */
 static void emit_c_gemm(sbuf *b, const jprog *p, int ki)
 {
     const kern *k = &p->k[ki];
     int sl[256];
-    const int ns = kslots(p, k, sl), NB = nwc_c_gemm_nb(k);
+    const int ns = kslots(p, k, sl), NB = nwc_c_gemm_nb(k), KS = nwc_c_gemm_ks(k);
     const long long M = k->gm, N = k->gn, K = k->gk, nmt = (k->gm + G_MC - 1) / G_MC, nnt = (k->gn + NB - 1) / NB;
+    const long long chunk = ((K + KS - 1) / KS + G_KC - 1) / G_KC * G_KC, nkb = chunk / G_KC;
+    const int acache = (double)nkb * G_MC * G_KC * 4 <= 8e6;
+    const long long asz = acache ? nkb * G_MC * G_KC : G_MC * G_KC;
+    cpack ca, cbp;
+    cp_init(&ca, k, k->ga, 1), cp_init(&cbp, k, k->gbx, 2);
     sb(b, "static void k%d(void *const *B, int64_t lo, int64_t hi) {\n", ki);
     for (int i = 0; i < ns; i++) sb(b, "    %s *const b%d = (%s *)B[%d];\n", ctype(p->slot[sl[i]].dt), sl[i], ctype(p->slot[sl[i]].dt), sl[i]);
-    sb(b, "    float bp[%d * %d] __attribute__((aligned(32))), ap[%d * %d] __attribute__((aligned(32))), cb[%d * %d] __attribute__((aligned(32)));\n",
-       G_KC, NB, G_KC, G_MR, G_MC, NB);
+    sb(b, "    float *const ws = malloc(sizeof(float) * (%dll + %lldll + %dll));\n", G_KC * NB, asz, G_MC * NB);
+    sb(b, "    float *const bp = ws, *const apc = ws + %d, *const cb = ws + %lldll + %d;\n", G_KC * NB, asz, G_KC * NB);
+    sb(b, "    int64_t pa = -1;\n");
     sb(b, "    for (int64_t task = lo; task < hi; task++) {\n");
-    sb(b, "        const int64_t v0 = task / %lldll, mt = task / %lldll %% %lldll, nt = task %% %lldll;\n", nmt * nnt, nnt, nmt, nnt);
-    sb(b, "        const int64_t m0 = mt * %d, n0 = nt * %d;\n", G_MC, NB);
+    sb(b, "        const int64_t nt = task %% %lldll, t2 = task / %lldll, ks = t2 %% %d, t3 = t2 / %d;\n", nnt, nnt, KS, KS);
+    sb(b, "        const int64_t v0 = t3 / %lldll, mt = t3 %% %lldll;\n", nmt, nmt);
+    sb(b, "        const int64_t m0 = mt * %d, n0 = nt * %d, kbeg = ks * %lldll, kend = kbeg + %lldll < %lldll ? kbeg + %lldll : %lldll;\n", G_MC,
+       NB, chunk, chunk, K, chunk, K);
     sb(b, "        const int mc = m0 + %d <= %lldll ? %d : (int)(%lldll - m0), nc = n0 + %d <= %lldll ? %d : (int)(%lldll - n0);\n", G_MC, M,
        G_MC, M, NB, N, NB, N);
-    sb(b, "        for (int i = 0; i < %d * %d; i++) cb[i] = 0;\n", G_MC, NB);
-    sb(b, "        for (int64_t k0 = 0; k0 < %lldll; k0 += %d) {\n", K, G_KC);
-    sb(b, "            const int kc = k0 + %d <= %lldll ? %d : (int)(%lldll - k0);\n", G_KC, K, G_KC, K);
-    /* pack B */
+    sb(b, "        for (int i = 0; i < %d; i++) cb[i] = 0;\n", G_MC * NB);
+    /* A: apc[kblock][rowblock][kk][6] */
+    if (acache) {
+    sb(b, "        if (pa != t2) {\n            pa = t2;\n");
+    sb(b, "            for (int j = 0; j < (mc + 4) / 5 * 5; j++) {\n");
+    sb(b, "                const int64_t v1 = m0 + (j < mc ? j : mc - 1);\n");
+    cp_emit(b, k, &ca, 0, 16);
+    sb(b, "                for (int64_t v3 = kbeg; v3 < kend; v3++) {\n");
+    sb(b, "                    const int64_t kb = (v3 - kbeg) / %d, kk = (v3 - kbeg) %% %d;\n", G_KC, G_KC);
+    sb(b, "                    float val = 0.0f;\n                    if (j < mc) {\n");
+    /* in the A pack the row is the outer loop: k-only and per-element nodes both per element */
+    for (int e = 0; e < k->p.n; e++)
+        if (ca.u[e] && ca.dk[e]) stmt(b, k, e, 24);
+        else if (ca.u[e] && !ca.dr[e]) stmt(b, k, e, 24);
+    sb(b, "                        val = t%d;\n                    }\n", k->ga);
+    sb(b, "                    apc[kb * %d + (j / 5) * %d + kk * 5 + j %% 5] = val;\n                }\n            }\n        }\n", G_MC * G_KC, G_KC * G_MR);
+    }
+    /* B row arrays, once per task */
+    cp_rows(b, k, &cbp, "v2", "n0", "nc", NB, 8);
+    sb(b, "        for (int64_t k0 = kbeg; k0 < kend; k0 += %d) {\n", G_KC);
+    sb(b, "            const int kc = k0 + %d <= kend ? %d : (int)(kend - k0);\n", G_KC, G_KC);
+    if (!acache) {   /* A for this block only */
+        sb(b, "            for (int j = 0; j < (mc + 4) / 5 * 5; j++) {\n                const int64_t v1 = m0 + (j < mc ? j : mc - 1);\n");
+        cp_emit(b, k, &ca, 0, 16);
+        sb(b, "                for (int kk = 0; kk < kc; kk++) {\n                    const int64_t v3 = k0 + kk;\n                    float val = 0.0f;\n");
+        sb(b, "                    if (j < mc) {\n");
+        for (int e = 0; e < k->p.n; e++)
+            if (ca.u[e] && (ca.dk[e] || !ca.dr[e])) stmt(b, k, e, 24);
+        sb(b, "                        val = t%d;\n                    }\n                    apc[(j / 5) * %d + kk * 5 + j %% 5] = val;\n                }\n            }\n",
+           k->ga, G_KC * G_MR);
+    }
+    /* pack B: bp[panel][kk][16] */
     sb(b, "            for (int kk = 0; kk < kc; kk++) {\n                const int64_t v3 = k0 + kk;\n");
+    cp_emit(b, k, &cbp, 1, 16);
     sb(b, "                for (int j = 0; j < %d; j++) {\n                    const int64_t v2 = n0 + j;\n                    float val = 0.0f;\n", NB);
     sb(b, "                    if (j < nc) {\n");
-    emit_sub(b, k, k->gbx, 24);
-    sb(b, "                        val = t%d;\n                    }\n                    bp[kk * %d + j] = val;\n                }\n            }\n", k->gbx, NB);
-    /* A blocks of 6 rows */
-    sb(b, "            for (int i0 = 0; i0 < mc; i0 += 6) {\n");
-    sb(b, "                for (int kk = 0; kk < kc; kk++) {\n                    const int64_t v3 = k0 + kk;\n");
-    sb(b, "                    for (int i = 0; i < 6; i++) {\n                        const int64_t v1 = m0 + i0 + i;\n                        float val = 0.0f;\n");
-    sb(b, "                        if (i0 + i < mc) {\n");
-    emit_sub(b, k, k->ga, 28);
-    sb(b, "                            val = t%d;\n                        }\n                        ap[kk * 6 + i] = val;\n                    }\n                }\n", k->ga);
-    sb(b, "                nwc_ukr(kc, ap, bp, cb + i0 * %d, %d);\n            }\n        }\n", NB, NB);
-    /* store */
+    cp_emit(b, k, &cbp, 2, 24);
+    sb(b, "                        val = t%d;\n                    }\n                    bp[(j >> 4) * %d + kk * 16 + (j & 15)] = val;\n                }\n            }\n",
+       k->gbx, G_KC * 16);
+    if (acache) sb(b, "            const float *const ap = apc + (k0 - kbeg) / %d * %d;\n", G_KC, G_MC * G_KC);
+    else sb(b, "            const float *const ap = apc;\n");
+    sb(b, "            for (int jp = 0; jp < (nc + 15) / 16; jp++)\n");
+    sb(b, "                for (int i0 = 0; i0 < mc; i0 += 5) nwc_ukr(kc, ap + (i0 / 5) * %d, bp + jp * %d, cb + i0 * %d + jp * 16, %d);\n", G_KC * G_MR,
+       G_KC * 16, NB, NB);
+    sb(b, "        }\n");
+    /* store (split-K: added atomically into the output the runtime zeroed) */
     sb(b, "        for (int i = 0; i < mc; i++) {\n            const int64_t v1 = m0 + i;\n");
     sb(b, "            for (int j = 0; j < nc; j++) {\n                const int64_t v2 = n0 + j;\n");
     emit_sub(b, k, k->gout, 16);
-    sb(b, "                b%d[t%d] = cb[i * %d + j];\n            }\n        }\n    }\n}\n", k->out, k->gout, NB);
+    if (KS > 1) sb(b, "                nwc_addf(&b%d[t%d], cb[i * %d + j]);\n", k->out, k->gout, NB);
+    else sb(b, "                b%d[t%d] = cb[i * %d + j];\n", k->out, k->gout, NB);
+    sb(b, "            }\n        }\n    }\n    free(ws);\n}\n");
+    cp_free(&ca), cp_free(&cbp);
 }
 
 /* ---- GPU ---- */

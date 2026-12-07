@@ -12,6 +12,7 @@
 int nwc_kslots(const jprog *p, const kern *k, int *s);
 int nwc_c_split(const kern *k);
 int64_t nwc_c_gemm_tasks(const kern *k);
+int nwc_c_gemm_ks(const kern *k);
 #include <time.h>
 #include <sys/stat.h>
 
@@ -330,45 +331,6 @@ static void cpu_slice(void *ctx, int64_t lo, int64_t hi)
 
 static size_t esize(nt_dtype dt) { return dt == NT_U8 ? 1 : 4; }
 
-static void run_cpu(jprog *p, void **B)
-{
-    for (int i = 0; i < p->nk; i++) {
-        const kern *k = &p->k[i];
-        if (k->kind == K_SCATTER) memset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt));
-        int64_t n;
-        if (k->kind == K_MX4) n = p->slot[k->out].numel / 32;
-        else if (k->kind == K_GEMM) n = nwc_c_gemm_tasks(k);
-        else {
-            const int P = nwc_c_split(k);
-            n = 1;
-            for (int d = 0; d < P; d++) n *= k->shape[d];
-        }
-        cjob j = {p->cfn[i], B, 0};
-        if (k->kind == K_SCATTER) cpu_slice(&j, 0, n);   /* one thread: the additions must not race */
-        else nwc_pfor(n, 1, cpu_slice, &j);
-    }
-}
-
-/* "k<i>", one string per i for the life of the process: mcuda caches a launch by the address of its kernel name (the
-   string literal a compiled <<< >>> passes), so a reused buffer would find the previous kernel */
-static const char *kname(int i)
-{
-    static char **names;
-    static int n;
-    if (i >= n) {
-        const int m = i + 64;
-        names = realloc(names, (size_t)m * sizeof *names);
-        if (!names) nwc_fail("out of memory");
-        for (int k = n; k < m; k++) {
-            char b[24];
-            snprintf(b, sizeof b, "k%d", k);
-            names[k] = strdup(b);
-        }
-        n = m;
-    }
-    return names[i];
-}
-
 static double wall(void);
 int nwc_cu_split(const jprog *, const kern *);
 /* NWC_PROFILE=1: every kernel synchronised and timed; the totals per kernel print at exit */
@@ -409,13 +371,63 @@ static void prof_dump(void)
     }
 }
 
-static void run_gpu(jprog *p, void **B)
+static void prof_init(void)
 {
     static int pinit;
     if (!pinit) {
         pinit = 1;
         if ((prof = getenv("NWC_PROFILE") && strcmp(getenv("NWC_PROFILE"), "0"))) atexit(prof_dump);
     }
+}
+
+static void run_cpu(jprog *p, void **B)
+{
+    prof_init();
+    for (int i = 0; i < p->nk; i++) {
+        const kern *k = &p->k[i];
+        if (k->kind == K_SCATTER) memset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt));
+        int64_t n;
+        if (k->kind == K_MX4) n = p->slot[k->out].numel / 32;
+        else if (k->kind == K_GEMM) {
+            n = nwc_c_gemm_tasks(k);
+            if (nwc_c_gemm_ks(k) > 1) memset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt));
+        }
+        else {
+            const int P = nwc_c_split(k);
+            n = 1;
+            for (int d = 0; d < P; d++) n *= k->shape[d];
+        }
+        cjob j = {p->cfn[i], B, 0};
+        const double t0 = prof ? wall() : 0;
+        if (k->kind == K_SCATTER) cpu_slice(&j, 0, n);   /* one thread: the additions must not race */
+        else nwc_pfor(n, 1, cpu_slice, &j);
+        if (prof) prof_note(p, i, wall() - t0);
+    }
+}
+
+/* "k<i>", one string per i for the life of the process: mcuda caches a launch by the address of its kernel name (the
+   string literal a compiled <<< >>> passes), so a reused buffer would find the previous kernel */
+static const char *kname(int i)
+{
+    static char **names;
+    static int n;
+    if (i >= n) {
+        const int m = i + 64;
+        names = realloc(names, (size_t)m * sizeof *names);
+        if (!names) nwc_fail("out of memory");
+        for (int k = n; k < m; k++) {
+            char b[24];
+            snprintf(b, sizeof b, "k%d", k);
+            names[k] = strdup(b);
+        }
+        n = m;
+    }
+    return names[i];
+}
+
+static void run_gpu(jprog *p, void **B)
+{
+    prof_init();
     struct __mcuda_module *m = p->mod;
     for (int i = 0; i < p->nk; i++) {
         const kern *k = &p->k[i];
