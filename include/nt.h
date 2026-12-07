@@ -130,6 +130,41 @@ nt nt_set_mask(nt bits, int64_t classes);    /* I32 [...] class bits -> real 0 /
 nt nt_set_cross_entropy(nt logits, nt allowed);   /* logits [..., C], allowed real [..., C]: -log of the softmax mass on the allowed set, [...] */
 nt nt_dice_loss(nt p, nt t, nt w, double eps);    /* soft dice over all elements, weights w or null; scalar */
 
+/* the special losses of the Vesuvius nets (lib/losses.c), after their ufsm sources. Phase labels are codes 0..251 per turn, >= 252
+   unknown; logits, targets and masks [N][C][spatial...] / [N][spatial...] unless stated. */
+/* per (sample, channel): BCE_nc = sum m [pw p softplus(-x) + (1 - p) softplus(x)] / sum m, dice_nc = 1 - (2 sum s p + 1) / (sum s +
+   sum p + 1) over m > 0 (s = sigmoid x); the mean of BCE_nc + dice_w dice_nc over the (n, c) with sum m >= 1. p in [0, 1]; m: weights
+   (null: 1). The phasor, n n^T, density and recto heads all train with it (ufsm nn_loss.cu loss_stats_k / loss_grad_v). */
+nt nt_soft_bce_dice(nt logits, nt target, nt mask, double pos_w, double dice_w);
+/* phasor targets [N][2][...]: 0.5 + 0.5 cos / sin(2 pi phase / 252) as bytes / 255; mask: known 0 / 1 (nn_elem.cu phase_tg_k) */
+nt nt_phasor_targets(nt phase, nt *mask);
+/* phase [N][D][H][W] -> [N][7][D][H][W]: sign-free n n^T (n_z^2, n_y^2, n_x^2, 0.5 + n_z n_y, 0.5 + n_z n_x, 0.5 + n_y n_x) and density
+   (code 0: min(1, x), 1: x / (1 + x), x = dscale rho), n and rho from the wrapped central phase differences over +-s voxels, as bytes /
+   255; mask: all 7 codes known and rho >= 1e-3, times the packed-sheet weight (packed_w <= 1: none) (nn_elem.cu unwrap_tg_k) */
+nt nt_unwrap_targets(nt phase, int s, double dscale, int code, double um, double packed_um, double packed_w, nt *mask);
+/* wind4: logits a, b predict 0.5 + 0.5 cos / sin(2 pi W / 4); w4 codes (< 252) the target angle 2 pi w4 / 252, comp the gauge
+   component (0..254; 255 none), m weights (null: 1). Per component the soft BCE at the best of the four quarter-turn gauges; the sum
+   over components / (2 sum m) (nn_loss.cu w4_stats_k / w4_fin_k) */
+nt nt_wind4_loss(nt a, nt b, nt w4, nt comp, nt m);
+/* count loss: segments idx I32 [K][L - 1] of voxels of dens_logits, true turns tg [K], valid [K] 0 / 1: mean over valid segments of
+   |log((Tp + .05) / (tg + .05))|, Tp = sum exp(min(logit, 20)) / dscale (nn_loss.cu count_seg_k); nt_count_segments draws them
+   (count_seg_k on the host, no strata) from phase codes [D][H][W] and returns how many are valid */
+nt nt_count_loss(nt dens_logits, nt idx, nt tg, nt valid, double dscale);
+int nt_count_segments(const uint8_t *phase, int D, int H, int W, int s, int K, int L, uint64_t seed, int32_t *idx, float *tg, float *valid);
+/* phase wavenumber loss over voxel pairs (i, j) of the cos / sin phase logits: a, b the phasors 2 sigmoid - 1, u = exp(2 pi i dW);
+   sum w (1 - Re(b conj(a) conj(u)) / (|a| |b| + .05)) / sum w (|.| + 1e-6) (nn_loss.cu pgrad_k); nt_phase_pairs picks the pairs of
+   a window (pgrad_k on the host): writes up to cap, returns the count */
+nt nt_phase_pair_loss(nt lc, nt ls, nt i, nt j, nt dW, nt w);
+int64_t nt_phase_pairs(const uint8_t *phase, const uint8_t *wm, int D, int H, int W, int s, const float *dist, int nd, int mask,
+                       int32_t *i, int32_t *j, float *dW, float *w, int64_t cap);
+/* shift-invariant phase loss: sum w Huber_delta((ph - mean_c ph) - (tg - mean_c tg)) / sum w, means per component c (comp 0: no label,
+   ids < ncomp), w = pw (null: 1) where comp != 0 (ufsm nn_vwt.cu vt_losses phase); the density loss: sum wd Huber_delta(inc[k] -
+   (tg[k] - tg[k - 1])) / sum wd along the last axis where comp[k] == comp[k - 1] != 0, wd = min(w[k], w[k - 1]) (vt_losses density) */
+nt nt_phase_shift_loss(nt ph, nt tg, nt comp, nt pw, double delta, int64_t ncomp);
+nt nt_phase_density_loss(nt inc, nt tg, nt comp, nt pw, double delta);
+/* mean Huber_delta(r - mean r) (ufsm vwt_mv.c, villa multiview consistency) */
+nt nt_shift_huber(nt r, double delta);
+
 /* 3D augmentation (lib/aug.c), as ordinary tensor ops: x [N][C][D][H][W], labels I32 [N][D][H][W] or null. Every random
    draw is per sample and a pure function of seed. Geometry (flips, axis permutation, affine, elastic) is one sampling-coordinate
    map, trilinear for x and nearest for labels, borders replicated; intensity (gamma, scale, shift) and noise touch x only.
