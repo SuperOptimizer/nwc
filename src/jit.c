@@ -360,7 +360,8 @@ static void prof_dump(void)
     for (int i = 0; i < nprof && i < 25; i++) {
         const kern *k = &profs[i].p->k[profs[i].k];
         char what[96];
-        if (k->kind == K_GEMM) snprintf(what, sizeof what, "gemm %lldx%lldx%lld b%lld", (long long)k->gm, (long long)k->gn, (long long)k->gk, (long long)k->gb);
+        if (k->kind == K_CONV || k->kind == K_CONVW) nwc_conv_desc(k, what, sizeof what);
+        else if (k->kind == K_GEMM) snprintf(what, sizeof what, "gemm %lldx%lldx%lld b%lld", (long long)k->gm, (long long)k->gn, (long long)k->gk, (long long)k->gb);
         else {
             int64_t w = 1, r = 1;
             for (int d = 0; d < k->rank; d++) w *= k->shape[d];
@@ -438,7 +439,13 @@ static void run_gpu(jprog *p, void **B)
         for (int s = 0; s < ns; s++) args[s] = &B[sl[s]];
         int64_t work;
         unsigned grid[3] = {1, 1, 1}, block[3] = {256, 1, 1};
-        if (k->kind == K_GEMM) {
+        size_t shm = 0;
+        if (k->kind == K_CONV || k->kind == K_CONVW) {
+            int zero;
+            nwc_conv_grid(k, grid, block, &shm, &zero);
+            if (zero) ck(cudaMemset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt)), "memset");
+            work = 0;
+        } else if (k->kind == K_GEMM) {
             nwc_gemm_grid(k, &p->cfg[i], grid, block);
             if (p->cfg[i].split > 1) ck(cudaMemset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt)), "memset");
             work = 0;
@@ -447,7 +454,7 @@ static void run_gpu(jprog *p, void **B)
             work = 1;
             for (int d = 0; d < k->rank; d++) work *= k->shape[d];
         }
-        if (k->kind == K_GEMM) {
+        if (k->kind == K_GEMM || k->kind == K_CONV || k->kind == K_CONVW) {
         } else if (nwc_cu_blockred(k)) {
             const int S = nwc_cu_split(p, k);
             if (S > 1) ck(cudaMemset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt)), "memset");
@@ -460,7 +467,7 @@ static void run_gpu(jprog *p, void **B)
         }
         const char *name = kname(i);
         const double t0 = prof ? wall() : 0;
-        const int e = __mcuda_launch(m, name, grid, block, 0, nullptr, args);
+        const int e = __mcuda_launch(m, name, grid, block, shm, nullptr, args);
         if (e) nwc_fail("launch %s: CUDA error %d (%s)", name, e, cudaGetErrorString((cudaError_t)e));
         if (prof) {
             ck(cudaDeviceSynchronize(), "profile");

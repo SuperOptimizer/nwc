@@ -74,6 +74,7 @@ static void sb(sbuf *b, const char *fmt, ...)
 static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, sbuf *b)
 {
     sb(b, "b%d;g%s;", backend, backend == BK_GPU && getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "f32");
+    if (backend == BK_GPU && getenv("NWC_NO_DCONV")) sb(b, "nd%s;", getenv("NWC_NO_DCONV"));
     for (int i = 0; i < g->n; i++) {
         const nt_node *t = g->list[i];
         sb(b, "%d:%d:", t->op, t->dt);
@@ -287,6 +288,69 @@ static void conv_kernel(lw *L, nt_node *t)
     }
 }
 
+/* the GPU's direct conv (conv_cu.c): 3D, stride 1, dilation 1, one group, kernels up to 3 with pad below the kernel, in
+   bf16 (NWC_GEMM=bf16) or f32; NWC_NO_DCONV=1 keeps the GEMM. Two forms: Y[n][co][o] = sum over ci, t of
+   X[n][ci][o + t - P] Wt[co][ci][t] (the forward conv; the data gradient as the forward conv of g with Wt[ci][co][t] =
+   W[co][ci][K - 1 - t] and pad K - 1 - P), its weights packed first by a CONVW kernel into a buffer of their own; and the
+   weight gradient dW[co][ci][t] = sum over n, o of g[n][co][o] X[n][ci][o + t - P] */
+static int dconv_ok(const lw *L, const nt_node *t)
+{
+    const char *e = getenv("NWC_NO_DCONV"), *gm = getenv("NWC_GEMM");
+    if (L->p->backend != BK_GPU || t->dt != NT_F32 || (e && strcmp(e, "0")) || (gm && strcmp(gm, "f32") && strcmp(gm, "bf16"))) return 0;
+    if (t->op != OP_CONV && t->op != OP_CONV_BWD_DATA && t->op != OP_CONV_BWD_WEIGHT) return 0;
+    if (t->cv[10] != 3 || t->cv[9] != 1 || !nwc_conv_direct_ok()) return 0;
+    const nt_node *W = t->op == OP_CONV_BWD_WEIGHT ? t : t->in[1];
+    for (int i = 0; i < 3; i++)
+        if (t->cv[i] != 1 || t->cv[6 + i] != 1 || W->shape[2 + i] > 3 || t->cv[3 + i] > W->shape[2 + i] - 1) return 0;
+    return 1;
+}
+
+static void dconv_kernel(lw *L, nt_node *t)
+{
+    jprog *p = L->p;
+    const int wg = t->op == OP_CONV_BWD_WEIGHT, bd = t->op == OP_CONV_BWD_DATA;
+    nt_node *X = t->in[0];
+    const nt_node *W = wg ? t : t->in[1], *Y = wg ? t->in[1] : t;
+    int64_t dc[16] = {wg, X->shape[0], X->shape[1], Y->shape[1]};
+    for (int i = 0; i < 3; i++) {
+        dc[4 + i] = X->shape[2 + i], dc[7 + i] = Y->shape[2 + i], dc[10 + i] = W->shape[2 + i];
+        dc[13 + i] = bd ? W->shape[2 + i] - 1 - t->cv[3 + i] : t->cv[3 + i];
+    }
+    int v[10];
+    if (!wg) {   /* this kernel packs the weights into a buffer of their own; the conv follows */
+        kern *k = L->k;
+        k->kind = K_CONVW;
+        memcpy(k->dc, dc, sizeof dc);
+        const int64_t ext[5] = {dc[3], dc[2], dc[10], dc[11], dc[12]};
+        for (int d = 0; d < 5; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
+        int iw[5] = {v[0], v[1], v[2], v[3], v[4]};
+        if (bd) {
+            iw[0] = v[1], iw[1] = v[0];
+            for (int d = 0; d < 3; d++) iw[2 + d] = x_bin(&k->p, B_SUB, x_ci(&k->p, dc[10 + d] - 1), v[2 + d]);
+        }
+        k->root = expr(L, t->in[1], iw, 0);
+        nt_dtype wdt;
+        const int64_t wn = nwc_conv_wsize(k, &wdt);
+        p->slot = realloc(p->slot, (size_t)(p->nslot + 1) * sizeof *p->slot);
+        if (!p->slot) nwc_fail("out of memory");
+        p->slot[p->nslot] = (jslot){SB_TEMP, wdt, wn, nullptr, 0};
+        const int ws = p->nslot++, out = k->out;
+        k->out = ws;
+        p->k = realloc(p->k, (size_t)(p->nk + 1) * sizeof *p->k);
+        if (!p->k) nwc_fail("out of memory");
+        kern *c = L->k = &p->k[p->nk++];
+        memset(c, 0, sizeof *c);
+        c->out = out, c->p.prog = p, c->aux = ws;
+    }
+    kern *k = L->k;
+    k->kind = K_CONV;
+    memcpy(k->dc, dc, sizeof dc);
+    const int64_t ext[10] = {dc[1], dc[2], dc[4], dc[5], dc[6], dc[1], dc[3], dc[7], dc[8], dc[9]};
+    for (int d = 0; d < 10; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
+    k->ga = expr(L, X, v, 0);
+    if (wg) k->gbx = expr(L, t->in[1], v + 5, 0);
+}
+
 /* matmul and the three convs as one implicit GEMM: A and B are their operands' fused expressions, read through the
    (b, m, k) and (b, k, n) coordinates; nothing like im2col is ever stored */
 static int64_t prodd(const int64_t *s, int a, int b)
@@ -415,6 +479,10 @@ static void build_kernel(lw *L, nt_node *t, int out)
         break;
     }
     case OP_MATMUL: case OP_CONV: case OP_CONV_BWD_DATA: case OP_CONV_BWD_WEIGHT:
+        if (dconv_ok(L, t)) {
+            dconv_kernel(L, t);
+            break;
+        }
         if (t->dt == NT_F32 && !getenv("NWC_NO_GEMM")) {
             gemm_kernel(L, t);
             break;
@@ -482,7 +550,8 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         if (is_leaf(t)) continue;
         if (is_kernel_op(t)) mat[i] = 1;
         if (L.g.users[i] > 1 && !is_cheap(t->op)) mat[i] = 1;
-        if (t->op == OP_MATMUL || t->op >= OP_CONV) for (int k = 0; k < t->nin; k++) mat_below(&L, t->in[k], mat);
+        /* (a direct conv evaluates its operands while staging them, each element a few times at most: they fuse in) */
+        if ((t->op == OP_MATMUL || t->op >= OP_CONV) && !dconv_ok(&L, t)) for (int k = 0; k < t->nin; k++) mat_below(&L, t->in[k], mat);
         if (t->op == OP_GATHER) mat_below(&L, t->in[0], mat);
         if (t->op == OP_QUANT && t->a[0] == NT_FMT_MX4 && !is_leaf(t->in[0])) mat[t->in[0]->lix - 1] = 1;
         if (t->op == OP_EXPAND && nwc_numel(t) > nwc_numel(t->in[0])) mat_below(&L, t->in[0], mat);

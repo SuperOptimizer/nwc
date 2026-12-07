@@ -24,12 +24,20 @@ is small. GPU: shared-memory tiles in f32 or on the tensor cores, picked by `NWC
 is chosen by timing the candidates on the device, once per kernel and device, kept in `<cache>/tune` (`NWC_TUNE=0`: a
 heuristic instead, `NWC_TUNE_VERBOSE=1`: report). `NWC_PROFILE=1` times every kernel and prints the totals at exit.
 
+On the GPU, 3D convs with stride 1, dilation 1, one group and kernels up to 3 (pad below the kernel) take a direct path
+instead (`src/conv_cu.c`, `NWC_NO_DCONV=1`: the GEMM): a block stages its output tile's input and halo into shared memory
+once per chunk of channels, its operand's fused expression evaluated on the way, and every tap is an offset into it;
+bf16 mma with the weights packed into fragment order by a kernel of their own, or f32 FMA. The data gradient is the
+same kernel on the flipped, transposed weights; the weight gradient reduces chunks of voxel tiles per block and adds
+them atomically.
+
 | file | what |
 |---|---|
 | `include/nt.h` | the API |
 | `src/graph.c` | nodes, shape rules, builders, steps, parameters |
 | `src/ref.c` | reference interpreter |
 | `src/lower.c`, `src/expr.c`, `src/emit.c` | lowering, scalar expressions, C / CUDA emitters |
+| `src/conv_cu.c` | the GPU's direct convs |
 | `src/jit.c`, `src/cc.c`, `src/pool.c` | program cache and runtime, mcc compile cache, CPU thread pool |
 | `src/grad.c` | reverse-mode autodiff (the backward pass is ordinary nodes) |
 | `lib/nn.c`, `lib/optim.c` | layers, losses, norms, attention; SGD, AdamW, EMA |
@@ -49,3 +57,5 @@ microkernel depends on for its speed (72 -> 131 GFLOP/s a core). Things nwc work
 - mcuda caches a launch by the address of the kernel name, so nwc passes interned names;
 - mcuda keeps every module record and its PTX forever (no unregister), so nwc never frees them;
 - mcc's x86-64 allocator keeps 3 of the 16 vector registers as scratch, so the CPU microkernel is 5x16, not 6x16.
+- mcuda's CPU run time computes the f32 direct conv kernels wrong (its x86-64 translation of their loops; `MCUDA_JIT=0`,
+  `MCUDA_JIT_NOLOOP=1` or `MCUDA_JIT_NOCACHE=1` get them right), so without a GPU f32 convs keep the GEMM.
