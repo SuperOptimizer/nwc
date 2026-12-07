@@ -28,6 +28,7 @@ $(B)/%.o: %.c
 $(B)/examples/%: examples/%.c $(B)/libnwc.a
 	@mkdir -p $(dir $@)
 	$(MCC) $(CFLAGS) -o $@ $< $(B)/libnwc.a $(LIBS)
+$(B)/src/emit.o $(B)/src/ref.o: src/mxq.inc
 examples: $(EXAMPLES)
 check: $(B)/nwc
 	$(B)/nwc test

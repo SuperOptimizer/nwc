@@ -80,6 +80,7 @@ static void back(nt_node *t, nt g)
     case OP_SCATTER_ADD: acc(y, nt_gather(g, x)); break;
     case OP_MATMUL: acc(x, nt_matmul(g, nt_transpose(y, -1, -2))), acc(y, nt_matmul(nt_transpose(x, -1, -2), g)); break;
     case OP_CONV:
+        g = nwc_act_quant(g, 1);   /* (once for both gradients) */
         if (x->gneed) acc(x, nwc_conv_bwd_data(t, g, y));
         if (y->gneed) acc(y, nwc_conv_bwd_weight(t, x, g));
         break;

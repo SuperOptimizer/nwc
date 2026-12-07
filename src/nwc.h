@@ -35,7 +35,7 @@ typedef struct nt_node {
     int nin;
     struct nt_node *in[3];
     /* attributes by op: axes mask (SUM, AMAX, FLIP), perm (PERMUTE), start / lo in a, stop / hi in b (SLICE, PAD),
-       format (QUANT a[0]), n (SCATTER_ADD a[0]), seed (RAND a[0]) */
+       format (QUANT a[0]; a[1] axis + 1 of a stored format, a[2] its rounding seed), n (SCATTER_ADD a[0]), seed (RAND a[0]) */
     int64_t a[NT_MAXDIM], b[NT_MAXDIM];
     int cv[11];               /* CONV*: stride[3], pad[3] (both sides), dilation[3], groups, spatial axes */
     double c;                 /* CONST value */
@@ -76,6 +76,10 @@ extern nwc_step nwc_cur;
 
 nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w);
 nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g);
+/* NWC_ACT=f32|bf16|fp8|mx4: a conv operand (an activation; grad 1: an output gradient, stochastically rounded under
+   NWC_ACT_SR=1) stored in that format: an OP_QUANT with a[1] = axis + 1 (the channels, 1), a[2] the rounding seed (0 nearest) */
+nt nwc_act_quant(nt x, int grad);
+nt nwc_quant_store(nt x, int fmt, uint64_t seed);
 
 enum { NWC_F_VAL = 1, NWC_F_H = 2, NWC_F_D = 4 };
 

@@ -77,6 +77,7 @@ static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kin
     if (backend == BK_GPU && getenv("NWC_NO_DCONV")) sb(b, "nd%s;", getenv("NWC_NO_DCONV"));
     if (backend == BK_GPU && getenv("NWC_NO_CL")) sb(b, "ncl%s;", getenv("NWC_NO_CL"));
     if (backend == BK_GPU && getenv("NWC_NO_GNFUSE")) sb(b, "ngn%s;", getenv("NWC_NO_GNFUSE"));
+    if (backend == BK_GPU && getenv("NWC_NO_MXMMA")) sb(b, "nmx%s;", getenv("NWC_NO_MXMMA"));
     for (int i = 0; i < g->n; i++) {
         const nt_node *t = g->list[i];
         sb(b, "%d:%d:", t->op, t->dt);
@@ -123,7 +124,31 @@ static int is_cheap(nwc_op op) { return is_move(op) || op == OP_CONST || op == O
 static int is_kernel_op(const nt_node *t)
 {
     return t->op == OP_SUM || t->op == OP_AMAX || t->op == OP_MATMUL || t->op >= OP_CONV || t->op == OP_SCATTER_ADD ||
-           (t->op == OP_QUANT && t->a[0] == NT_FMT_MX4);
+           (t->op == OP_QUANT && (t->a[0] == NT_FMT_MX4 || t->a[1]));
+}
+static int is_qst(const nt_node *t) { return t->op == OP_QUANT && t->a[1]; }
+
+size_t nwc_slot_bytes(const jslot *q)
+{
+    const size_t n = (size_t)q->numel;
+    switch ((int)q->dt) {
+    case NT_U8: return n;
+    case ST_BF16: return 2 * n;
+    case ST_MX8: return n + n / (size_t)nwc_slot_bw(q);
+    case ST_MX4: return n / 2 + n / (size_t)nwc_slot_bw(q);
+    default: return 4 * n;
+    }
+}
+int nwc_slot_bw(const jslot *q) { return q->cl < 32 ? (int)q->cl : 32; }
+int64_t nwc_slot_so(const jslot *q) { return (int)q->dt == ST_MX4 ? q->numel / 2 : q->numel; }
+/* a stored format's slot: channels-last, C padded to 4 (bf16, or C <= 32: one block a position) or to a multiple of 32 */
+static void qst_slot(jslot *q, const nt_node *t)
+{
+    if (t->a[1] != 2) nwc_fail("a stored format along axis %lld (only the channels)", (long long)t->a[1] - 1);
+    const int64_t C = t->shape[1];
+    q->dt = (nt_dtype)(t->a[0] == NT_FMT_BF16 ? ST_BF16 : t->a[0] == NT_FMT_MX8 ? ST_MX8 : ST_MX4);
+    q->cl = t->a[0] == NT_FMT_BF16 || C <= 32 ? (C + 3) / 4 * 4 : (C + 31) / 32 * 32;
+    q->numel = nwc_numel(t) / C * q->cl;
 }
 
 static int add_slot(jprog *p, sbkind kind, nt_node *t)
@@ -169,10 +194,12 @@ static int sflat(lw *L, int s, const int *idx, const nt_node *t)
     xpool *x = &L->k->p;
     const int64_t cp = L->p->slot[s].cl;
     if (!cp) return flat(x, idx, t);
-    const int64_t sx = cp, sy = sx * t->shape[4], sz = sy * t->shape[3], sn = sz * t->shape[2];
-    const int64_t st[5] = {sn, 1, sz, sy, sx};
+    int64_t st[NT_MAXDIM], m = cp;   /* [N][spatial...][C padded] */
+    st[1] = 1;
+    for (int d = t->rank - 1; d >= 2; d--) st[d] = m, m *= t->shape[d];
+    st[0] = m;
     int f = x_ci(x, 0);
-    for (int d = 0; d < 5; d++) f = x_bin(x, B_ADD, f, x_bin(x, B_MUL, idx[d], x_ci(x, st[d])));
+    for (int d = 0; d < t->rank; d++) f = x_bin(x, B_ADD, f, x_bin(x, B_MUL, idx[d], x_ci(x, st[d])));
     return f;
 }
 
@@ -378,9 +405,14 @@ static void dconv_kernel(lw *L, nt_node *t)
         dc[13 + i] = bd ? W->shape[2 + i] - 1 - t->cv[3 + i] : t->cv[3 + i];
     }
     int v[10];
+    /* an input stored e4m3 meets weights the packing kernel rounds to e4m3 per 32 input channels (as bf16 rounds them), on the
+       block-scaled mma (NWC_GEMM=bf16; NWC_NO_MXMMA=1: dequantised to bf16) */
+    const char *gm = getenv("NWC_GEMM"), *nm = getenv("NWC_NO_MXMMA");
+    const int xs = L->slot[X->lix - 1];
+    const int dmx = !wg && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) && xs >= 0 && (int)p->slot[xs].dt == ST_MX8;
     if (!wg) {   /* this kernel packs the weights into a buffer of their own; the conv follows */
         kern *k = L->k;
-        k->kind = K_CONVW;
+        k->kind = K_CONVW, k->dmx = dmx;
         memcpy(k->dc, dc, sizeof dc);
         const int64_t ext[5] = {dc[3], dc[2], dc[10], dc[11], dc[12]};
         for (int d = 0; d < 5; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
@@ -404,7 +436,7 @@ static void dconv_kernel(lw *L, nt_node *t)
         c->out = out, c->p.prog = p, c->aux = ws;
     }
     kern *k = L->k;
-    k->kind = K_CONV;
+    k->kind = K_CONV, k->dmx = dmx;
     memcpy(k->dc, dc, sizeof dc);
     const int64_t ext[10] = {dc[1], dc[2], dc[4], dc[5], dc[6], dc[1], dc[3], dc[7], dc[8], dc[9]};
     for (int d = 0; d < 10; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
@@ -447,7 +479,7 @@ static int stat_ok(const lw *L, const nt_node *t, const nt_node *y, const nt_nod
 {
     if (t == y) return below;
     if (L->slot[t->lix - 1] >= 0) return is_leaf(t) || t->id < y->id;
-    if (is_elem(t->op) && !(t->op == OP_QUANT && t->a[0] == NT_FMT_MX4)) {
+    if (is_elem(t->op) && !(t->op == OP_QUANT && (t->a[0] == NT_FMT_MX4 || t->a[1]))) {
         for (int k = 0; k < t->nin; k++)
             if (!stat_ok(L, t->in[k], y, s, below)) return 0;
         return 1;
@@ -697,6 +729,30 @@ static void gemm_kernel(lw *L, nt_node *t)
     k->gout = flat_of(x, ix, t);
 }
 
+/* a stored format's writer: a thread a block of channels at one position, the value evaluated for each (zero in the padding),
+   then quantised (mxq.inc) */
+static void qst_kernel(lw *L, nt_node *t)
+{
+    kern *k = L->k;
+    xpool *x = &k->p;
+    const jslot *q = &L->p->slot[k->out];
+    const int r = t->rank;
+    const int64_t C = t->shape[1], cl = q->cl, bw = nwc_slot_bw(q);
+    k->kind = K_QST, k->rank = r, k->nred = 1, k->red[0] = bw;
+    k->shape[0] = t->shape[0], k->shape[r - 1] = cl / bw;
+    int64_t S = 1;
+    for (int d = 2; d < r; d++) k->shape[d - 1] = t->shape[d], S *= t->shape[d];
+    var_ext(k);
+    int v[NT_MAXDIM + 1], idx[NT_MAXDIM];
+    for (int d = 0; d <= r; d++) v[d] = x_var(x, d);
+    const int ch = x_bin(x, B_ADD, x_bin(x, B_MUL, v[r - 1], x_ci(x, bw)), v[r]);
+    idx[0] = v[0], idx[1] = cl > C ? x_bin(x, B_MIN, ch, x_ci(x, C - 1)) : ch;
+    for (int d = 2; d < r; d++) idx[d] = v[d - 1];
+    k->root = expr(L, t->in[0], idx, 0);
+    if (cl > C) k->root = x_sel(x, x_bin(x, B_LT, ch, x_ci(x, C)), k->root, x_cf(x, 0));
+    k->dc[0] = t->a[0], k->dc[1] = t->a[2], k->dc[2] = C, k->dc[3] = S;
+}
+
 static void build_kernel(lw *L, nt_node *t, int out)
 {
     jprog *p = L->p;
@@ -760,6 +816,10 @@ static void build_kernel(lw *L, nt_node *t, int out)
         break;
     }
     case OP_QUANT:
+        if (is_qst(t)) {
+            qst_kernel(L, t);
+            break;
+        }
         if (t->a[0] == NT_FMT_MX4) {
             k->kind = K_MX4, k->rank = t->rank;
             memcpy(k->shape, t->shape, sizeof k->shape);
@@ -797,7 +857,7 @@ static void roofline(jprog *p)
         int sl[256];
         const int ns = nwc_kslots(p, k, sl);
         double b = 0;
-        for (int s = 0; s < ns; s++) b += (double)p->slot[sl[s]].numel * (p->slot[sl[s]].dt == NT_U8 ? 1 : 4);
+        for (int s = 0; s < ns; s++) b += (double)nwc_slot_bytes(&p->slot[sl[s]]);
         k->rbytes = b;
         if (k->kind == K_GEMM) k->rmacs = (double)k->gb * (double)k->gm * (double)k->gn * (double)k->gk;
         else if (k->kind == K_CONV) {   /* N * Ci * Co * output voxels * taps */
@@ -829,7 +889,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         /* (a direct conv evaluates its operands while staging them, each element a few times at most: they fuse in) */
         if ((t->op == OP_MATMUL || t->op >= OP_CONV) && !dconv_ok(&L, t)) for (int k = 0; k < t->nin; k++) mat_below(&L, t->in[k], mat);
         if (t->op == OP_GATHER) mat_below(&L, t->in[0], mat);
-        if (t->op == OP_QUANT && t->a[0] == NT_FMT_MX4 && !is_leaf(t->in[0])) mat[t->in[0]->lix - 1] = 1;
+        if (t->op == OP_QUANT && t->a[0] == NT_FMT_MX4 && !t->a[1] && !is_leaf(t->in[0])) mat[t->in[0]->lix - 1] = 1;
         if (t->op == OP_EXPAND && nwc_numel(t) > nwc_numel(t->in[0])) mat_below(&L, t->in[0], mat);
     }
     /* slots: leaves in graph order (the binding order of every run), then the buffers */
@@ -842,6 +902,10 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             L.slot[i] = add_slot(p, SB_TEMP, L.g.list[i]);
             if (L.g.list[i]->op == OP_SCATTER_ADD) p->slot[L.slot[i]].dt = NT_F32;
         }
+    for (int i = 0; i < n; i++)
+        if (is_qst(L.g.list[i]) && L.slot[i] >= 0 && p->slot[L.slot[i]].kind == SB_TEMP) qst_slot(&p->slot[L.slot[i]], L.g.list[i]);
+    for (int i = 0; i < nr; i++)
+        if (is_qst(roots[i])) nwc_fail("a stored format (NWC_ACT) as an output");
     L.stat_of = malloc((size_t)n * sizeof *L.stat_of), L.m2_of = malloc((size_t)n * sizeof *L.m2_of), L.m2s = calloc((size_t)n * 3, sizeof *L.m2s);
     for (int i = 0; i < n; i++) L.stat_of[i] = L.m2_of[i] = -1;
     if (backend == BK_GPU) find_stats(&L);
@@ -856,8 +920,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         jslot *q = &p->slot[s];
         if (q->kind == SB_TEMP || (q->kind == SB_INPUT && backend == BK_GPU)) {
             q->off = off;
-            const size_t es = q->dt == NT_U8 ? 1 : 4;
-            off += ((size_t)q->numel * es + 255) & ~(size_t)255;
+            off += (nwc_slot_bytes(q) + 255) & ~(size_t)255;
         }
     }
     p->arena_bytes = off;

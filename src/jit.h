@@ -43,16 +43,20 @@ int x_node(xpool *, xn);                         /* the node as given, unsimplif
 
 /* ---- programs (lower.c) ---- */
 typedef enum { SB_TEMP, SB_INPUT, SB_PARAM, SB_EXT } sbkind;
+/* slot storage besides nt_dtype (NWC_ACT): bf16; e4m3 bytes or e2m1 nibbles (element i in byte i / 2, bits 4 (i & 1)), then one
+   ue8m0 scale byte per block of nwc_slot_bw elements from byte nwc_slot_so. Always channels-last (cl: C padded to 4, past 32 to
+   a multiple of 32, so a block is a channel run of one position). mxq.inc has the codecs. */
+enum { ST_BF16 = 16, ST_MX8, ST_MX4 };
 typedef struct {
     sbkind kind;
-    nt_dtype dt;
+    nt_dtype dt;          /* or ST_* */
     int64_t numel;
     nt_node *node;        /* INPUT, PARAM, EXT: the node at lowering (the program re-binds each run); TEMP: the node it holds */
     size_t off;           /* TEMP: byte offset in the arena */
     int64_t cl;           /* TEMP: 0 row-major; else a 5D [N][C][D][H][W] stored channels-last, [N][D][H][W][cl], C padded to cl */
 } jslot;
 
-typedef enum { K_MAP, K_SCATTER, K_MX4, K_GEMM, K_CONV, K_CONVW } kkind;
+typedef enum { K_MAP, K_SCATTER, K_MX4, K_GEMM, K_CONV, K_CONVW, K_QST } kkind;
 typedef enum { R_NONE, R_SUM, R_MAX } kred;
 typedef struct {
     kkind kind;
@@ -71,9 +75,12 @@ typedef struct {
        output gradient g(v5 n, v6 co, v7..v9 z y x), forward form aux the packed weights a CONVW kernel (root: Wt(v0 co, v1 ci,
        v2..v4 taps)) writes */
     int64_t dc[16];
+    /* QST (a stored format's writer): domain [N][spatial...][blocks], v[rank] the channel in the block (red[0] values); root the
+       value; dc[0] the format, dc[1] the rounding seed, dc[2] C, dc[3] the spatial size */
     /* CONV forward form: group statistics its epilogue adds up (lower.c stat_of): st[i] the summand, an expression of the output
        value (the load epi) at v10..v14 (n, co, z, y, x), into slot sts[i] of [N][stg[i]] sums; CONVW: sts the slots it zeroes */
     int nst, st[3], sts[4], epi;
+    int dmx;                          /* CONV forward form and its CONVW: the input stored e4m3 (ST_MX8), on the block-scaled mma */
     int64_t stg[3];
     /* a shift slot [N][shg] the epilogue's shifted sums read (the first value any block stores for the group, so a group's
        variance does not cancel: lower.c add_m2): shs1 its slot + 1 (0: none), shx the index token of its load in the summands, shf
@@ -118,6 +125,9 @@ typedef struct jprog {
 jprog *nwc_lower(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, const char *key);
 char *nwc_graph_key(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend);
 void nwc_prog_free(jprog *);
+size_t nwc_slot_bytes(const jslot *);
+int nwc_slot_bw(const jslot *);       /* ST_MX*: the block */
+int64_t nwc_slot_so(const jslot *);   /* ST_MX*: the scales' first byte */
 
 /* emit.c */
 char *nwc_emit_c(const jprog *);
@@ -129,6 +139,7 @@ void nwc_gemm_grid(const kern *, const gcfg *, unsigned grid[3], unsigned block[
 /* the GPU launch shape of kernel i: block-per-output reduction or thread-per-output */
 int nwc_cu_blockred(const kern *);
 int nwc_cu_split(const jprog *, const kern *);   /* blocks per output of a split block reduction */
+int64_t nwc_qst_tiles(const kern *);              /* QST on the GPU: its blocks, 32 positions of one channel block each */
 
 /* conv_cu.c: the direct conv kernels (CONV, CONVW) as CUDA C, their launch shape (zero: the runtime zeroes the output
    first), a description for the profile */

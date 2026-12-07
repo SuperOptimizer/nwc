@@ -30,6 +30,7 @@ typedef enum {
     NT_FMT_E4M3,   /* fp8, saturating to +-448 */
     NT_FMT_E5M2,   /* fp8, saturating to +-57344 */
     NT_FMT_MX4,    /* e2m1 values, one ue8m0 scale per 32 consecutive values of the last axis (which must be a multiple of 32) */
+    NT_FMT_MX8,    /* e4m3 values, one ue8m0 scale per 32: a storage format only (NWC_ACT=fp8), not for nt_quant */
 } nt_fmt;
 
 typedef struct nt_node *nt;

@@ -44,6 +44,19 @@ reduce, shared, then one atomic a group per block) about a shift c, the first va
 (`dc_shift`, one atomicCAS); a tiny kernel at the variance's place finishes sum (x - mean)^2 = S2 - 2 (mean - c) S1 + M
 (mean - c)^2 from them and the mean. The reductions get no big kernels (`NWC_NO_GNFUSE=1`: they do).
 
+Low-precision activations: `NWC_ACT=f32|bf16|fp8|mx4` (default f32) stores every conv operand, the input and in the backward
+pass the output gradient, in that format: bf16, or MX blocks of 32 channels with one ue8m0 scale each, e4m3 values (fp8) or
+e2m1 (mx4). The graph gets a stored-format OP_QUANT on each operand (`nwc_act_quant`), so the reference emulates it bit for
+bit (`src/mxq.inc`, the codecs both share: the ultra / ufsm scale rule, round to nearest, `NWC_ACT_SR=1` stochastic rounding
+for the gradients, keyed by element and the same each step). Its writer (a QST kernel, the producer's elementwise chain fused
+in) stores it channels-last, C padded to 4 (past 32 to a multiple of 32), a block per thread on the CPU and per 32 positions
+x block through shared memory on the GPU; readers decode it in their loads. With `NWC_GEMM=bf16` the direct conv's forward
+form (forward and data gradient) on an fp8 input runs the block-scaled `mma.m16n8k32.kind::mxf8f6f4` (sm_120a), the weights
+rounded to e4m3 per 32 input channels by their packing kernel as bf16 would round them (`NWC_NO_MXMMA=1`: bf16 mma on the
+decoded input); everything else decodes to bf16 / f32 in staging. At 64^3 x 64 channels the forward / data-gradient kernels
+take 0.71 ms (bf16: 1.0); the weight gradient decodes (1.7 ms, f32 input 1.5) and each store is an extra pass (0.26 ms), so
+whole steps are no faster yet. tinyconv's loss at step 60: 0.1059 f32, 0.1060 fp8, 0.1060 mx4.
+
 | file | what |
 |---|---|
 | `include/nt.h` | the API |
@@ -51,6 +64,7 @@ reduce, shared, then one atomic a group per block) about a shift c, the first va
 | `src/ref.c` | reference interpreter |
 | `src/lower.c`, `src/expr.c`, `src/emit.c` | lowering, scalar expressions, C / CUDA emitters |
 | `src/conv_cu.c` | the GPU's direct convs |
+| `src/mxq.inc` | the stored formats' codecs, shared by the reference and the kernels (NWC_ACT) |
 | `src/jit.c`, `src/cc.c`, `src/pool.c` | program cache and runtime, mcc compile cache, CPU thread pool |
 | `src/grad.c` | reverse-mode autodiff (the backward pass is ordinary nodes) |
 | `src/ckpt.c` | checkpoints: nwc's own format and safetensors, by tensor name |

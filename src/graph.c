@@ -81,11 +81,13 @@ nt_node *nwc_node(nwc_op op, nt_dtype dt, int rank, const int64_t *shape, int ni
     return t;
 }
 
+static uint64_t qseq;   /* the stochastically rounded tensors of the step so far: their seeds, the same every step */
+
 /* ---- steps ---- */
 void nt_step_begin(void)
 {
     if (nwc_cur.open) nwc_fail("nt_step_begin: a step is already open");
-    nwc_cur.open = 1;
+    nwc_cur.open = 1, qseq = 0;
 }
 
 void nt_step_end(void)
@@ -315,9 +317,28 @@ nt nt_quant(nt x, nt_fmt f)
     if (x->dt != NT_F32) x = nt_cast(x, NT_F32);
     if (f == NT_FMT_MX4 && (x->rank == 0 || x->shape[x->rank - 1] % 32))
         nwc_fail("nt_quant mx4: the last axis must be a multiple of 32");
+    if (f == NT_FMT_MX8) nwc_fail("nt_quant: NT_FMT_MX8 is a storage format (NWC_ACT=fp8)");
     nt_node *t = nwc_node(OP_QUANT, NT_F32, x->rank, x->shape, 1, &x);
     t->a[0] = f;
     return t;
+}
+
+nt nwc_quant_store(nt x, int f, uint64_t seed)
+{
+    if (x->rank < 3) nwc_fail("a stored format needs [N][C][spatial...], not rank %d", x->rank);
+    if (x->dt != NT_F32) x = nt_cast(x, NT_F32);
+    nt_node *t = nwc_node(OP_QUANT, NT_F32, x->rank, x->shape, 1, &x);
+    t->a[0] = f, t->a[1] = 2, t->a[2] = (int64_t)seed;
+    return t;
+}
+nt nwc_act_quant(nt x, int grad)
+{
+    const char *e = getenv("NWC_ACT"), *sr = getenv("NWC_ACT_SR");
+    if (!e || !*e || !strcmp(e, "f32")) return x;
+    const int f = !strcmp(e, "bf16") ? NT_FMT_BF16 : !strcmp(e, "fp8") ? NT_FMT_MX8 : !strcmp(e, "mx4") ? NT_FMT_MX4 : -1;
+    if (f < 0) nwc_fail("NWC_ACT=%s: f32, bf16, fp8 or mx4", e);
+    const uint64_t seed = grad && f != NT_FMT_BF16 && sr && strcmp(sr, "0") ? nwc_hash(0x5eed5eedull, qseq++) | 1 : 0;
+    return nwc_quant_store(x, f, seed);
 }
 
 static nt_dtype promote(nt_dtype a, nt_dtype b) { return a == NT_F32 || b == NT_F32 ? NT_F32 : a == NT_I32 || b == NT_I32 ? NT_I32 : NT_U8; }
@@ -633,6 +654,7 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
                  (long long)w->shape[1], groups);
     if (x->dt != NT_F32) x = nt_cast(x, NT_F32);
     if (w->dt != NT_F32) w = nt_cast(w, NT_F32);
+    x = nwc_act_quant(x, 0);
     int64_t s[NT_MAXDIM] = {x->shape[0], w->shape[0]};
     nt in[2] = {x, w};
     nt_node *t = nwc_node(OP_CONV, NT_F32, x->rank, s, 2, in);

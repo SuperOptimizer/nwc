@@ -152,7 +152,6 @@ static uint64_t fnv1(const char *s, uint64_t h)
     for (; *s; s++) h = (h ^ (uint8_t)*s) * 1099511628211ull;
     return h;
 }
-static size_t esz(nt_dtype dt) { return dt == NT_U8 ? 1 : 4; }
 
 /* without timing: A read along k, B along n (how matmul and conv operands lie in memory), and the largest tile that still
    gives every SM two blocks, else the smallest */
@@ -292,7 +291,7 @@ static void build(jprog *p)
         if (anyg) {   /* scratch buffers for timing: every slot, zeroed */
             void **scr = calloc((size_t)p->nslot, sizeof *scr);
             for (int s = 0; s < p->nslot; s++) {
-                const size_t bytes = (size_t)p->slot[s].numel * esz(p->slot[s].dt) + 256;
+                const size_t bytes = nwc_slot_bytes(&p->slot[s]) + 256;
                 ck(cudaMalloc(&scr[s], bytes), "tune alloc");
                 ck(cudaMemset(scr[s], 0, bytes), "tune memset");
             }
@@ -380,13 +379,14 @@ static void prof_dump(void)
             int64_t w = 1, r = 1;
             for (int d = 0; d < k->rank; d++) w *= k->shape[d];
             for (int d = 0; d < k->nred; d++) r *= k->red[d];
-            snprintf(what, sizeof what, "%s out %lld red %lld", k->kind == K_MAP ? "map" : k->kind == K_SCATTER ? "scatter" : "mx4", (long long)w, (long long)r);
+            snprintf(what, sizeof what, "%s out %lld red %lld", k->kind == K_MAP ? "map" : k->kind == K_SCATTER ? "scatter" : k->kind == K_MX4 ? "mx4" :
+                     (int)profs[i].p->slot[k->out].dt == ST_BF16 ? "store-bf16" : (int)profs[i].p->slot[k->out].dt == ST_MX8 ? "store-fp8" : "store-mx4", (long long)w, (long long)r);
         }
         const double ms = profs[i].n > 0 ? profs[i].t * 1e3 / profs[i].n : 0.0;
         char fl[80] = "";
         if (bw > 0) {   /* the floor: the larger of the memory time and the tensor time */
             const int bf = k->kind == K_CONV ? k->rbf : k->kind == K_GEMM && profs[i].p->cfg ? profs[i].p->cfg[profs[i].k].prec == GP_BF16 : 0;
-            const double fm = k->rbytes / bw * 1e3, fc = k->rmacs / (sms * clk * (bf ? 256 : 128)) * 1e3, f = fm > fc ? fm : fc;
+            const double fm = k->rbytes / bw * 1e3, fc = k->rmacs / (sms * clk * (bf == 2 ? 1024 : bf ? 256 : 128)) * 1e3, f = fm > fc ? fm : fc;
             snprintf(fl, sizeof fl, " floor %.3f ms (%s) x%.1f", f, fm > fc ? "mem" : "mac", f > 0 ? ms / f : 0.0);
         }
         fprintf(stderr, "  %6.1f%% %9.3f ms/run  k%-3d %s  %.1f MB %.2f GMAC%s\n", 100 * profs[i].t / tot, ms, profs[i].k, what,
@@ -411,7 +411,10 @@ static void run_cpu(jprog *p, void **B)
         if (k->kind == K_SCATTER) memset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt));
         int64_t n;
         if (k->kind == K_MX4) n = p->slot[k->out].numel / 32;
-        else if (k->kind == K_GEMM) {
+        else if (k->kind == K_QST) {
+            n = 1;
+            for (int d = 0; d < k->rank; d++) n *= k->shape[d];
+        } else if (k->kind == K_GEMM) {
             n = nwc_c_gemm_tasks(k);
             if (nwc_c_gemm_ks(k) > 1) memset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt));
         }
@@ -472,6 +475,7 @@ static void run_gpu(jprog *p, void **B)
             if (p->cfg[i].split > 1) ck(cudaMemset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt)), "memset");
             work = 0;
         } else if (k->kind == K_MX4) work = p->slot[k->out].numel / 32;
+        else if (k->kind == K_QST) work = 256 * nwc_qst_tiles(k);
         else {
             work = 1;
             for (int d = 0; d < k->rank; d++) work *= k->shape[d];

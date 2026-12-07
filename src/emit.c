@@ -81,8 +81,28 @@ static const char prelude[] =
     "    float m = nwc_float((uint32_t)(127 - e) << 23), sc = nwc_float((uint32_t)(e + 127) << 23);\n"
     "    for (int i = 0; i < 32; i++) out[i] = nwc_e2m1_dec(nwc_e2m1(v[i] * m)) * sc; }\n";
 
+/* the stored formats' codecs, shared with the reference */
+static const char mxq_src[] = {
+#embed "mxq.inc"
+    , 0};
+
 static const char cpu_gemm_prelude[];
-static const char *ctype(nt_dtype dt) { return dt == NT_F32 ? "float" : dt == NT_I32 ? "int32_t" : "uint8_t"; }
+static const char *ctype(nt_dtype dt)
+{
+    return dt == NT_F32 ? "float" : dt == NT_I32 ? "int32_t" : (int)dt == ST_BF16 ? "uint16_t" : "uint8_t";
+}
+/* the value at index t<i> of slot s, decoded from its storage */
+static void load(sbuf *b, const jprog *p, int s, int i)
+{
+    const jslot *q = &p->slot[s];
+    switch ((int)q->dt) {
+    case ST_BF16: sb(b, "nwc_ldbf(b%d, t%d)", s, i); break;
+    case ST_MX8: case ST_MX4:
+        sb(b, "nwc_ld%c(b%d, t%d, %lldll, %d)", (int)q->dt == ST_MX8 ? '8' : '4', s, i, (long long)nwc_slot_so(q), nwc_slot_bw(q));
+        break;
+    default: sb(b, "b%d[t%d]", s, i);
+    }
+}
 
 /* ---- levels: the loop each expression node belongs in ---- */
 typedef struct {
@@ -133,7 +153,10 @@ static void stmt(sbuf *b, const kern *k, int e, int ind)
     case X_CF: lit_f(b, x->f); break;
     case X_CI: sb(b, "%lldll", (long long)x->i); break;
     case X_VAR: sb(b, "v%d", x->a); break;
-    case X_LOAD: sb(b, x->ty == TY_F ? "b%d[t%d]" : "(int64_t)b%d[t%d]", x->a, x->b); break;
+    case X_LOAD:
+        if (x->ty == TY_F) load(b, k->p.prog, x->a, x->b);
+        else sb(b, "(int64_t)b%d[t%d]", x->a, x->b);
+        break;
     case X_RAND: sb(b, "nwc_rand(%lluull, (uint64_t)t%d)", (unsigned long long)x->i, x->b); break;
     case X_UN:
         if (x->ty == TY_I) {
@@ -296,12 +319,101 @@ static void acc_add(sbuf *b, const kern *k, int root, int ind)
 }
 
 static void emit_c_gemm(sbuf *b, const jprog *p, int ki);
+
+/* a stored format's writer (lower.c qst_kernel): blocks p (bw channels at one position) of the domain [N][spatial...][nb] */
+int64_t nwc_qst_tiles(const kern *k) { const int64_t nb = k->shape[k->rank - 1]; return (prod(k->shape, 0, k->rank) / nb + 31) / 32 * nb; }
+static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
+{
+    const kern *k = &p->k[ki];
+    const jslot *q = &p->slot[k->out];
+    int sl[256];
+    const int ns = kslots(p, k, sl), r = k->rank, bw = (int)k->red[0], o = k->out, dt = (int)q->dt;
+    const int64_t total = prod(k->shape, 0, r), nb = k->shape[r - 1], C = k->dc[2], S = k->dc[3], np = total / nb, so = nwc_slot_so(q);
+    const unsigned long long seed = (unsigned long long)k->dc[1];
+    if (cu) {
+        sb(b, "extern \"C\" __global__ void k%d(", ki);
+        for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
+        sb(b, ") {\n");
+    } else {
+        sb(b, "static void k%d(void *const *B, int64_t lo, int64_t hi) {\n", ki);
+        for (int i = 0; i < ns; i++) sb(b, "    %s *const b%d = (%s *)B[%d];\n", ctype(p->slot[sl[i]].dt), sl[i], ctype(p->slot[sl[i]].dt), sl[i]);
+    }
+    lv L;
+    lv_init(&L, k);
+    for (int d = 0; d < r; d++) L.varlvl[d] = 1;
+    L.varlvl[r] = cu ? 1 : 2;
+    lv_place(&L);
+    emit_level(b, &L, 0, 4);
+    if (!cu) {   /* a block a thread: its values, then the codec */
+        sb(b, "    for (int64_t p = lo; p < hi; p++) {\n");
+        unravel_vars(b, k, 0, r, k->shape, "p", 8);
+        emit_level(b, &L, 1, 8);
+        sb(b, "        float qv[32];\n        for (int64_t v%d = 0; v%d < %d; v%d++) {\n", r, r, bw, r);
+        emit_level(b, &L, 2, 12);
+        sb(b, "            qv[v%d] = t%d;\n        }\n", r, k->root);
+        if (dt == ST_BF16) sb(b, "        for (int j = 0; j < %d; j++) b%d[p * %d + j] = nwc_stbf(qv[j]);\n", bw, o, bw);
+        else {   /* the flat index of the block's first value in the row-major tensor keys the rounding */
+            sb(b, "        const int64_t qp = p / %lldll, qi = ((qp / %lldll) * %lldll + (p %% %lldll) * %d) * %lldll + qp %% %lldll;\n", (long long)nb,
+               (long long)S, (long long)C, (long long)nb, bw, (long long)S, (long long)S);
+            sb(b, "        nwc_st%c(qv, %d, b%d, p, %lldll, %lluull, (uint64_t)qi, %lldull);\n", dt == ST_MX8 ? '8' : '4', bw, o, (long long)so, seed,
+               (long long)S);
+        }
+        sb(b, "    }\n}\n");
+        lv_free(&L);
+        return;
+    }
+    /* GPU: a thread block per tile of 32 positions x one channel block. The values go through shared memory, read along the
+       positions (coalesced for a row-major source); then 8 threads a position, cpt channels each, find the block's scale with
+       shuffles and store their run of codes. */
+    const int cpt = (bw + 15) / 16 * 2;
+    sb(b, "    __shared__ float qt[%d];\n", 32 * bw);
+    sb(b, "    for (int64_t tb = blockIdx.x; tb < %lldll; tb += gridDim.x) {\n", (long long)nwc_qst_tiles(k));
+    sb(b, "        const int64_t blk = tb %% %lldll, pos0 = tb / %lldll * 32;\n", (long long)nb, (long long)nb);
+    sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", 32 * bw);
+    sb(b, "            const int pl = e & 31;\n            float val = 0.0f;\n");
+    sb(b, "            if (pos0 + pl < %lldll) {\n", (long long)np);
+    sb(b, "                const int64_t p = (pos0 + pl) * %lldll + blk, v%d = e >> 5;\n", (long long)nb, r);
+    unravel_vars(b, k, 0, r, k->shape, "p", 16);
+    emit_level(b, &L, 1, 16);
+    sb(b, "                val = t%d;\n            }\n            qt[e] = val;\n        }\n        __syncthreads();\n", k->root);
+    sb(b, "        {\n            const int pl = threadIdx.x >> 3, j0 = (threadIdx.x & 7) * %d;\n", cpt);
+    sb(b, "            const int64_t pos = pos0 + pl, p = pos * %lldll + blk;\n", (long long)nb);
+    for (int i = 0; i < cpt; i++) sb(b, "            float w%d = j0 + %d < %d ? qt[(j0 + %d) * 32 + pl] : 0.0f;\n", i, i, bw, i);
+    if (dt != ST_BF16) {
+        sb(b, "            uint32_t am = 0;\n");
+        for (int i = 0; i < cpt; i++) sb(b, "            w%d = nwc_mx_ftz(w%d);\n            am = (nwc_bits(w%d) & 0x7fffffffu) > am ? nwc_bits(w%d) & 0x7fffffffu : am;\n", i, i, i, i);
+        for (int m = 1; m < 8; m <<= 1) sb(b, "            { const uint32_t o = __shfl_xor_sync(0xffffffffu, am, %d); am = o > am ? o : am; }\n", m);
+    }
+    sb(b, "            if (pos < %lldll && j0 < %d) {\n", (long long)np, bw);
+    if (dt == ST_BF16) {
+        for (int i = 0; i < cpt; i++) sb(b, "                if (j0 + %d < %d) b%d[p * %d + j0 + %d] = nwc_stbf(w%d);\n", i, bw, o, bw, i, i);
+    } else {
+        const int f4 = dt == ST_MX4;
+        sb(b, "                const int qe = nwc_mx_e(am, %d);\n                const float m = nwc_float((uint32_t)(127 - qe) << 23);\n", f4);
+        sb(b, "                if (j0 == 0) b%d[%lldll + p] = (uint8_t)(qe + 127);\n", o, (long long)so);
+        if (seed) sb(b, "                const uint64_t qi = (uint64_t)(((pos / %lldll) * %lldll + blk * %d + j0) * %lldll + pos %% %lldll);\n", (long long)S,
+                     (long long)C, bw, (long long)S, (long long)S);
+        for (int i = 0; i < cpt; i++) {
+            if (seed) sb(b, "                const float g%d = nwc_q_%s(w%d * m, nwc_sr_u(%lluull, qi + %dull * %lldull), 1);\n", i, f4 ? "e2m1" : "e4m3", i, seed, i, (long long)S);
+            else sb(b, "                const float g%d = nwc_q_%s(w%d * m, 0.0f, 0);\n", i, f4 ? "e2m1" : "e4m3", i);
+        }
+        for (int i = 0; i < cpt; i += f4 ? 2 : 1) {
+            sb(b, "                if (j0 + %d < %d) ", i, bw);
+            if (f4) sb(b, "b%d[(p * %d + j0 + %d) >> 1] = (uint8_t)(nwc_e2m1(g%d) | nwc_e2m1(g%d) << 4);\n", o, bw, i, i, i + 1);
+            else sb(b, "b%d[p * %d + j0 + %d] = (uint8_t)nwc_enc_e4m3(g%d);\n", o, bw, i, i);
+        }
+    }
+    sb(b, "            }\n        }\n        __syncthreads();\n    }\n}\n");
+    lv_free(&L);
+}
+
 static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, const char *name);
 
 static void emit_c_kernel(sbuf *b, const jprog *p, int ki)
 {
     const kern *k = &p->k[ki];
     if (k->kind == K_GEMM) { emit_c_gemm(b, p, ki); return; }
+    if (k->kind == K_QST) { emit_qst(b, p, ki, 0); return; }
     int sl[256];
     const int ns = kslots(p, k, sl);
     sb(b, "static void k%d(void *const *B, int64_t lo, int64_t hi) {\n", ki);
@@ -370,7 +482,7 @@ char *nwc_emit_c(const jprog *p)
            "#define sinf nwc_libm.sinf\n#define cosf nwc_libm.cosf\n#define floorf nwc_libm.floorf\n#define truncf nwc_libm.truncf\n"
            "#define rintf nwc_libm.rintf\n"
            "#define F static inline\n%s\n"
-           "#define fabsf(x) nwc_float(nwc_bits(x) & 0x7fffffffu)\n%s", prelude, cpu_gemm_prelude);
+           "#define fabsf(x) nwc_float(nwc_bits(x) & 0x7fffffffu)\n%s%s", prelude, mxq_src, cpu_gemm_prelude);
     for (int i = 0; i < p->nk; i++) emit_c_kernel(&b, p, i);
     sb(&b, "void (*const nwc_kernels[])(void *const *, int64_t, int64_t) = {");
     for (int i = 0; i < p->nk; i++) sb(&b, "k%d, ", i);
@@ -404,6 +516,10 @@ static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
         char *s = nwc_emit_cu_conv(p, ki);
         sb(b, "%s", s);
         free(s);
+        return;
+    }
+    if (k->kind == K_QST) {
+        emit_qst(b, p, ki, 1);
         return;
     }
     if (k->kind == K_GEMM) {
@@ -487,7 +603,7 @@ static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
 char *nwc_emit_cu(const jprog *p)
 {
     sbuf b = {0};
-    sb(&b, "/* generated by nwc */\n#include <stdint.h>\n#define F __device__ static inline\n%s\n", prelude);
+    sb(&b, "/* generated by nwc */\n#include <stdint.h>\n#define F __device__ static inline\n%s%s\n", prelude, mxq_src);
     for (int i = 0; i < p->nk; i++) emit_cu_kernel(&b, p, i);
     return b.s;
 }
@@ -965,7 +1081,7 @@ static void ld_loop(sbuf *b, const ldop *o, const char *store)
             } else if (o->sp[e] == 2) {
                 const xn *l = &k->p.x[x->b];
                 const int i = o->sp[l->b] == 3 ? k->p.x[k->p.x[l->b].a].a : l->b;
-                sb(b, "                const float t%d = t%d ? b%d[t%d] : t%d;\n", e, x->a, l->a, i, x->c);
+                sb(b, "                const float t%d = t%d ? ", e, x->a), load(b, k->p.prog, l->a, i), sb(b, " : t%d;\n", x->c);
             } else if (o->lv[e] == 2 || x->k == X_CF || x->k == X_CI || x->k == X_VAR) stmt(b, k, e, 16);
         }
         sb(b, "                val = t%d;\n            }\n", o->root);
