@@ -117,6 +117,27 @@ nt nt_layer_norm(nt x, nt g, nt b, double eps);   /* over the last axis; g, b [C
 nt nt_group_norm(nt x, int groups, nt g, nt b, double eps);   /* x [N][C][...]; g, b [C] or null */
 nt nt_attention(nt q, nt k, nt v, nt mask);       /* [..., S, D]; softmax(q k^T / sqrt D + mask) v; mask additive or null */
 
+/* attention variants (lib/attn.c; sources ~/ufsm/src/attn.h, nn_attn*.cu). Weights are [in][out]. */
+nt nt_qk_norm(nt x, int heads, nt gain);                       /* x [..., C]: unit RMS per head (eps 1e-6) times gain [C] or null */
+nt nt_rope3(nt x, const float *pos, double base);              /* x [..., S, heads, hd], pos [S][3]; hd = 3 per, axial rotary */
+void nt_grid_pos(float *pos, int nreg, int D, int H, int W);   /* pos [nreg + D H W][3] of a z y x grid after nreg register tokens */
+nt nt_swiglu(nt h);                                            /* [..., 2F] -> silu(a) b */
+typedef struct {   /* hybrid U-Net bottleneck transformer block: pre-LN MHA (QK-norm, RoPE if pos) + pre-LN SwiGLU MLP, residual */
+    int heads;
+    const float *pos;   /* [S][3] or null */
+    double base;
+    nt ln1g, ln1b, wqkv, bqkv, qg, kg, wo, bo, ln2g, ln2b, w1, b1, w2, b2;   /* wqkv [C][3C], w1 [C][2F], w2 [F][C]; biases / gains may be null */
+} nt_attn_block_p;
+nt nt_attn_block(nt x, const nt_attn_block_p *p);              /* x [B, S, C] */
+nt nt_window_attention(nt q, nt k, nt v, const int *win, nt mask);   /* q k v [B, D, H, W, hd], windows win[3] dividing D H W */
+typedef struct nt_rays nt_rays;                                /* radial ray plan: stencil rows and weights of every ray slot */
+nt_rays *nt_rays_make(int n, int D, int Hh, int W, const int *ad, int Q, int Nr, const float *ray);   /* ray [n][Q][8] as at_rays */
+void nt_rays_free(nt_rays *);
+nt nt_rays_gather(nt x, const nt_rays *, int norm);            /* [n, S, C] -> [n, Q, Nr, C] */
+nt nt_rays_scatter(nt y, const nt_rays *);                     /* normalised adjoint: [n, Q, Nr, C] -> [n, S, C] */
+nt nt_ray_attention(nt q, nt k, nt v, int heads, const nt_rays *, nt qg, nt kg, const float *pos, double base);   /* [n, S, C] */
+nt nt_deform_attention(int L, const nt *v, const int64_t (*dims)[3], const double *f, const int64_t *grid, nt off, nt logits);
+
 /* spatial ops on [N][C][spatial...] (1 to 3 spatial axes); k, stride, pad, dil are per spatial axis (stride, pad, dil may be null) */
 nt nt_unfold(nt x, const int *k, const int *stride, const int *pad, const int *dil);   /* [N][C K][out...], channel c K + tap */
 nt nt_fold(nt cols, const int64_t *out, const int *k, const int *stride, const int *pad, const int *dil);   /* adjoint of unfold: overlaps sum */
