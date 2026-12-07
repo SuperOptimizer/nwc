@@ -45,6 +45,13 @@ nt nt_param(const char *name, int rank, const int64_t *shape);             /* re
 nt nt_state(const char *name, int rank, const int64_t *shape);             /* real, persistent, zero; not trainable */
 void nt_param_set(nt p, const float *data);                                /* host values into a parameter or state */
 void nt_param_get(nt p, float *data);
+/* checkpoints: every persistent tensor (params and optimiser state) by name; f32 values. Load matches by name, fails on a
+   shape mismatch, warns and skips names the program has no tensor for. Both return 0 on success, -1 if the file cannot be
+   opened or is malformed (nwc_fail on shape mismatch). nt_opt.t (the step count) is host state and is not saved. */
+int nt_save(const char *path);
+int nt_load(const char *path);
+int nt_save_safetensors(const char *path);
+int nt_load_safetensors(const char *path);
 nt nt_const(double v);                                                     /* real scalar (rank 0) */
 nt nt_full(nt_dtype, int rank, const int64_t *shape, double v);
 nt nt_arange(int64_t n);                                                   /* I32 [n]: 0 .. n-1 */

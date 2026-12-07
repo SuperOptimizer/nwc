@@ -121,6 +121,8 @@ void nt_step_end(void)
     nwc_cur.open = 0;
 }
 
+nt_node *nwc_persist_head(void) { return persist; }
+
 void nt_free_all(void)
 {
     if (nwc_cur.open) nt_step_end();
