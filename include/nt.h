@@ -130,6 +130,23 @@ nt nt_set_mask(nt bits, int64_t classes);    /* I32 [...] class bits -> real 0 /
 nt nt_set_cross_entropy(nt logits, nt allowed);   /* logits [..., C], allowed real [..., C]: -log of the softmax mass on the allowed set, [...] */
 nt nt_dice_loss(nt p, nt t, nt w, double eps);    /* soft dice over all elements, weights w or null; scalar */
 
+/* 3D augmentation (lib/aug.c), as ordinary tensor ops: x [N][C][D][H][W], labels I32 [N][D][H][W] or null. Every random
+   draw is per sample and a pure function of seed. Geometry (flips, axis permutation, affine, elastic) is one sampling-coordinate
+   map, trilinear for x and nearest for labels, borders replicated; intensity (gamma, scale, shift) and noise touch x only.
+   A zero field turns its step off. flip_p: chance of each axis flipping; permute needs D = H = W. */
+typedef struct {
+    double flip_p;
+    int permute;
+    double rot;                 /* max rotation about each axis, radians */
+    double scale;               /* zoom factor in [1 - scale, 1 + scale] */
+    double elastic_alpha;       /* displacement scale, voxels (rms of the smoothed field) */
+    int elastic_k;              /* smoothing: box kernel width, voxels (odd, default 7) */
+    double gamma;               /* gamma = exp(u g), u in [-1, 1], on x rescaled to [0, 1] per sample */
+    double int_scale, int_shift;/* x * (1 + u int_scale) + u int_shift */
+    double noise_std;           /* additive gaussian */
+} nt_aug_cfg;
+nt nt_aug(nt x, nt labels, uint64_t seed, const nt_aug_cfg *cfg, nt *labels_out);
+
 typedef struct {
     int kind;   /* NT_SGD, NT_ADAMW */
     double lr, momentum, beta1, beta2, eps, wd;
