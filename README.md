@@ -18,6 +18,12 @@ reductions / matmul / conv are kernels), its kernels are written as C or CUDA C 
 expressions with bounds and div/mod simplification (`src/expr.c`), compiled by mcc through the cache in `~/.cache/nwc`
 (`NWC_CACHE`; `NWC_KEEP_SOURCE=1` keeps the generated source there) and loaded with dlopen or as PTX (`src/jit.c`).
 
+Matmul and the convolutions (forward, data and weight gradients) are one implicit GEMM each, their operands fused
+expressions read in place (no im2col buffer). CPU: packed panels and an AVX2 5x16 microkernel, split-K when the output
+is small. GPU: shared-memory tiles in f32 or on the tensor cores, picked by `NWC_GEMM=f32|tf32|bf16`; each GEMM's tile
+is chosen by timing the candidates on the device, once per kernel and device, kept in `<cache>/tune` (`NWC_TUNE=0`: a
+heuristic instead, `NWC_TUNE_VERBOSE=1`: report). `NWC_PROFILE=1` times every kernel and prints the totals at exit.
+
 | file | what |
 |---|---|
 | `include/nt.h` | the API |
@@ -36,8 +42,10 @@ mcuda finds the NVIDIA driver through `LD_LIBRARY_PATH=/usr/lib/wsl/lib`; withou
 `MCUDA_BACKEND=gpu` turns that fallback into an error.
 
 ## microc notes
-Things nwc works around that belong in microc:
+nwc wants microc at c8c24e9 or later: since then the FMA intrinsics accumulate in place (vfmadd231), which the CPU
+microkernel depends on for its speed (72 -> 131 GFLOP/s a core). Things nwc works around that belong in microc:
 - a static program's dlopen gives a shared object only the GNU-ABI table of glibcabi.c, so generated CPU kernels get
   their math (expf, tanhf, ...) through a table nwc fills (`struct nwc_libm`);
 - mcuda caches a launch by the address of the kernel name, so nwc passes interned names;
-- mcuda keeps every module record and its PTX forever (no unregister), so nwc never frees them.
+- mcuda keeps every module record and its PTX forever (no unregister), so nwc never frees them;
+- mcc's x86-64 allocator keeps 3 of the 16 vector registers as scratch, so the CPU microkernel is 5x16, not 6x16.
