@@ -48,6 +48,7 @@ typedef struct {
     int64_t numel;
     nt_node *node;        /* INPUT, PARAM, EXT: the node at lowering (the program re-binds each run); TEMP: the node it holds */
     size_t off;           /* TEMP: byte offset in the arena */
+    int64_t cl;           /* TEMP: 0 row-major; else a 5D [N][C][D][H][W] stored channels-last, [N][D][H][W][cl], C padded to cl */
 } jslot;
 
 typedef enum { K_MAP, K_SCATTER, K_MX4, K_GEMM, K_CONV, K_CONVW } kkind;
@@ -69,6 +70,10 @@ typedef struct {
        output gradient g(v5 n, v6 co, v7..v9 z y x), forward form aux the packed weights a CONVW kernel (root: Wt(v0 co, v1 ci,
        v2..v4 taps)) writes */
     int64_t dc[16];
+    /* CONV forward form: group statistics its epilogue adds up (lower.c stat_of): st[i] the summand, an expression of the output
+       value (the load epi) at v10..v14 (n, co, z, y, x), into slot sts[i] of [N][stg[i]] sums; CONVW: sts the slots it zeroes */
+    int nst, st[2], sts[2], epi;
+    int64_t stg[2];
 } kern;
 
 /* a GEMM schedule (emit.c): the GPU tile and the instruction it computes with */

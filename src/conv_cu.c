@@ -207,6 +207,103 @@ static void value(sbuf *b, const kern *k, int root, const char *dst, int ind)
     free(s);
 }
 
+/* expression root reads a channels-last buffer (lower.c lower_layout) */
+static int reads_cl(const jprog *p, const kern *k, int root)
+{
+    char *u = calloc((size_t)k->p.n + 1, 1);
+    int *st = malloc(sizeof *st * (size_t)(3 * k->p.n + 1)), top = 0, r = 0;
+    st[top++] = root;
+    while (top) {
+        const int e = st[--top];
+        if (e < 0 || u[e]) continue;
+        u[e] = 1;
+        const xn *x = &k->p.x[e];
+        if (x->k == X_LOAD && p->slot[x->a].cl) r = 1;
+        const int un = x->k == X_UN || x->k == X_CAST || x->k == X_QUANT || x->k == X_BIN || x->k == X_SEL;
+        const int ch[3] = {x->k == X_LOAD || x->k == X_RAND ? x->b : un ? x->a : -1, x->k == X_BIN || x->k == X_SEL ? x->b : -1,
+                           x->k == X_SEL ? x->c : -1};
+        for (int i = 0; i < 3; i++)
+            if (ch[i] >= 0 && !u[ch[i]]) st[top++] = ch[i];
+    }
+    free(u), free(st);
+    return r;
+}
+
+/* a staging loop's element e as a position (of npos) and a channel (of nch): positions fastest, or for a channels-last
+   source runs of 8 channels fastest (32 bytes of a position read together) */
+static void split_e(sbuf *b, int cl, int npos, int nch, const char *pos, const char *ch, int ind)
+{
+    if (!cl) {
+        sb(b, "%*sconst int %s = e %% %d, %s = e / %d;\n", ind, "", pos, npos, ch, npos);
+        return;
+    }
+    const int cb = nch < 8 ? nch : 8;
+    if (nch % cb) nwc_fail("conv: %d channels in runs of %d", nch, cb);
+    sb(b, "%*sconst int %s = e / %d %% %d, %s = e / %d * %d + e %% %d;\n", ind, "", pos, cb, npos, ch, cb * npos, cb, cb);
+}
+
+/* the forward form's input a plain channels-last buffer: staged 4 channels (16 bytes) a load. Its slot, or -1 */
+static int cl_plain(const jprog *p, const kern *k)
+{
+    const xn *x = &k->p.x[k->ga];
+    return x->k == X_LOAD && p->slot[x->a].cl ? x->a : -1;
+}
+/* load the 4 channels ch.. at halo position (iz, iy, ix) of the plain input into u, zero outside */
+static void cl_load4(sbuf *b, const jprog *p, const kern *k, const dplan *c, int ind)
+{
+    const int s = cl_plain(p, k);
+    const long long Ci = (long long)c->Ci;
+    sb(b, "%*sfloat4 u = make_float4(0.f, 0.f, 0.f, 0.f);\n", ind, "");
+    sb(b, "%*sif (inb && ch < %lld) {\n", ind, "", Ci);
+    sb(b, "%*s    u = __ldg((const float4 *)(b%d + (((n * %lld + iz) * %lld + iy) * %lld + ix) * %lld + ch));\n", ind, "", s, (long long)c->X[0],
+       (long long)c->X[1], (long long)c->X[2], (long long)p->slot[s].cl);
+    if (c->Ci % 4)   /* the padding: whatever its writer left there */
+        sb(b, "%*s    if (ch + 1 >= %lld) u.y = 0.f;\n%*s    if (ch + 2 >= %lld) u.z = 0.f;\n%*s    if (ch + 3 >= %lld) u.w = 0.f;\n", ind, "", Ci, ind,
+           "", Ci, ind, "", Ci);
+    sb(b, "%*s}\n", ind, "");
+}
+
+/* statistic i's summand at the variables set before and the output value ev, added to acc */
+static int idch(char c) { return c == '_' || (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z'); }
+static void stat_add(sbuf *b, const kern *k, int i, const char *acc, int ind)
+{
+    char *s = nwc_cu_sub(k, k->st[i], ind + 4), tok[48];
+    const int tl = snprintf(tok, sizeof tok, "b%d[t%d]", k->out, k->p.x[k->epi].b);
+    sbuf o = {0};
+    sb(&o, "%s", "");
+    for (const char *q = s; *q;) {
+        if (!strncmp(q, tok, (size_t)tl) && (q == s || !idch(q[-1]))) {
+            sb(&o, "ev"), q += tl;
+            continue;
+        }
+        sb(&o, "%c", *q++);
+    }
+    sb(b, "%*s{\n%s%*s%s += t%d;\n%*s}\n", ind, "", o.s, ind + 4, "", acc, k->st[i], ind, "");
+    free(s), free(o.s);
+}
+
+/* group statistics: the block's sums per output channel in shared memory (the staging buffer's), then per group into the
+   output's sums */
+static void stats_init(sbuf *b, const kern *k, const dplan *c)
+{
+    sb(b, "    __syncthreads();\n    float *ss = (float *)xs;\n");
+    sb(b, "    for (int e = threadIdx.x; e < %d; e += %d) ss[e] = 0.f;\n    __syncthreads();\n    const int64_t v10 = n;\n", k->nst * c->BM, c->nthr);
+}
+static void stats_flush(sbuf *b, const kern *k, const dplan *c)
+{
+    sb(b, "    __syncthreads();\n");
+    for (int i = 0; i < k->nst; i++) {
+        const int64_t Cg = c->Co / k->stg[i];
+        sb(b, "    for (int c = threadIdx.x; c < %d; c += %d) {\n", c->BM, c->nthr);
+        sb(b, "        const int64_t co = (int64_t)cb * %d + c;\n", c->BM);
+        sb(b, "        if (co < %lld && (c == 0 || co %% %lld == 0)) {\n", (long long)c->Co, (long long)Cg);
+        sb(b, "            const int64_t gi = co / %lld;\n            float a = 0.f;\n", (long long)Cg);
+        sb(b, "            for (int e = c; e < %d && (int64_t)cb * %d + e < %lld && ((int64_t)cb * %d + e) / %lld == gi; e++) a += ss[%d + e];\n",
+           c->BM, c->BM, (long long)c->Co, c->BM, (long long)Cg, i * c->BM);
+        sb(b, "            atomicAdd(&b%d[n * %lld + gi], a);\n        }\n    }\n", k->sts[i], (long long)k->stg[i]);
+    }
+}
+
 /* the block's voxel tile from t (an int64_t expression): n, z0, y0, x0 */
 static void tile_of(sbuf *b, const dplan *c, const char *t)
 {
@@ -249,7 +346,11 @@ static void emit_pack(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "        }\n");
     if (c->bf) sb(b, "        b%d[e] = (int32_t)dc_pk(lo, hi);\n", k->out);
     else sb(b, "        b%d[e] = lo;\n", k->out);
-    sb(b, "    }\n}\n");
+    sb(b, "    }\n");
+    for (int i = 0; i < k->nst; i++)   /* the sums the conv adds its group statistics into */
+        sb(b, "    for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += (int64_t)gridDim.x * 256) b%d[e] = 0.f;\n",
+           (long long)p->slot[k->sts[i]].numel, k->sts[i]);
+    sb(b, "}\n");
 }
 
 /* staging the forward form's input chunk: q a halo position (pz, py, px), the channel(s) c0 + ... */
@@ -280,8 +381,15 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
         for (int j = 0; j < c->NT; j++) sb(b, "    float d%d_%d_0 = 0.f, d%d_%d_1 = 0.f, d%d_%d_2 = 0.f, d%d_%d_3 = 0.f;\n", i, j, i, j, i, j, i, j);
     sb(b, "    for (int c0 = 0; c0 < %lld; c0 += %d) {\n", (long long)c->Cip, c->CK);
     sb(b, "        __syncthreads();\n");
+    if (cl_plain(p, k) >= 0) {
+        sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", NPOS * (c->CK / 4));
+        sb(b, "            const int q = e / %d, c4 = e %% %d, ch = c0 + 4 * c4;\n", c->CK / 4, c->CK / 4);
+        halo_pos(b, c, "q", 12);
+        cl_load4(b, p, k, c, 12);
+        sb(b, "            *(uint2 *)&xs[q * %d + 2 * c4] = make_uint2(dc_pk(u.x, u.y), dc_pk(u.z, u.w));\n        }\n", c->SW);
+    } else {
     sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", NPOS * (c->CK / 2));
-    sb(b, "            const int q = e %% %d, cp = e / %d;\n", NPOS, NPOS);
+    split_e(b, reads_cl(p, k, k->ga), NPOS, c->CK / 2, "q", "cp", 12);
     halo_pos(b, c, "q", 12);
     sb(b, "            float lo = 0.0f, hi = 0.0f;\n");
     sb(b, "            if (inb) {\n");
@@ -292,6 +400,7 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
     value(b, k, k->ga, "hi", 20);
     sb(b, "                }\n            }\n");
     sb(b, "            xs[q * %d + cp] = dc_pk(lo, hi);\n        }\n", c->SW);
+    }
     sb(b, "        __syncthreads();\n");
     sb(b, "        const uint4 *wc = wa + (c0 >> 4) * 32;\n");
     for (int kc = 0; kc < c->CK / 16; kc++)
@@ -314,7 +423,8 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
                 }
     sb(b, "    }\n");
     /* the sums: c0 c1 (row g, cols 2t, 2t + 1), c2 c3 (row g + 8) */
-    const int pair = c->O[2] % 2 == 0;
+    const int64_t cl = p->slot[k->out].cl;
+    const int pair = c->O[2] % 2 == 0 && !cl;
     for (int i = 0; i < c->MT; i++)
         for (int j = 0; j < c->NT; j++)
             for (int h = 0; h < 2; h++) {
@@ -322,14 +432,41 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
                 sb(b, "        const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t;\n", j);
                 sb(b, "        if (co < %lld && oz < %lld && oy < %lld && ox < %lld) {\n", (long long)c->Co, (long long)c->O[0], (long long)c->O[1],
                    (long long)c->O[2]);
-                sb(b, "            const int64_t o = (((n * %lld + co) * %lld + oz) * %lld + oy) * %lld + ox;\n", (long long)c->Co,
-                   (long long)c->O[0], (long long)c->O[1], (long long)c->O[2]);
+                if (cl)
+                    sb(b, "            const int64_t o = (((n * %lld + oz) * %lld + oy) * %lld + ox) * %lld + co;\n", (long long)c->O[0],
+                       (long long)c->O[1], (long long)c->O[2], (long long)cl);
+                else
+                    sb(b, "            const int64_t o = (((n * %lld + co) * %lld + oz) * %lld + oy) * %lld + ox;\n", (long long)c->Co,
+                       (long long)c->O[0], (long long)c->O[1], (long long)c->O[2]);
                 if (pair) sb(b, "            *(float2 *)&b%d[o] = make_float2(d%d_%d_%d, d%d_%d_%d);\n", k->out, i, j, 2 * h, i, j, 2 * h + 1);
                 else
-                    sb(b, "            b%d[o] = d%d_%d_%d;\n            if (ox + 1 < %lld) b%d[o + 1] = d%d_%d_%d;\n", k->out, i, j, 2 * h,
-                       (long long)c->O[2], k->out, i, j, 2 * h + 1);
+                    sb(b, "            b%d[o] = d%d_%d_%d;\n            if (ox + 1 < %lld) b%d[o + %lld] = d%d_%d_%d;\n", k->out, i, j, 2 * h,
+                       (long long)c->O[2], k->out, (long long)(cl ? cl : 1), i, j, 2 * h + 1);
                 sb(b, "        }\n    }\n");
             }
+    if (k->nst) {
+        stats_init(b, k, c);
+        for (int i = 0; i < c->MT; i++)
+            for (int h = 0; h < 2; h++) {
+                sb(b, "    {\n        const int64_t co = cb * %d + (wm * %d + %d) * 16 + g + %d;\n", c->BM, c->MT, i, h * 8);
+                sb(b, "        float s0 = 0.f, s1 = 0.f;\n        if (co < %lld) {\n            const int64_t v11 = co;\n", (long long)c->Co);
+                for (int j = 0; j < c->NT; j++)
+                    for (int x = 0; x < 2; x++) {
+                        sb(b, "            {\n                const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t + %d;\n", j, x);
+                        sb(b, "                if (oz < %lld && oy < %lld && ox < %lld) {\n", (long long)c->O[0], (long long)c->O[1], (long long)c->O[2]);
+                        sb(b, "                    const int64_t v12 = oz, v13 = oy, v14 = ox;\n                    const float ev = d%d_%d_%d;\n", i, j, 2 * h + x);
+                        for (int st = 0; st < k->nst; st++) stat_add(b, k, st, st ? "s1" : "s0", 20);
+                        sb(b, "                }\n            }\n");
+                    }
+                sb(b, "        }\n");
+                for (int st = 0; st < k->nst; st++) {
+                    sb(b, "        s%d += __shfl_xor_sync(0xffffffffu, s%d, 1);\n        s%d += __shfl_xor_sync(0xffffffffu, s%d, 2);\n", st, st, st, st);
+                    sb(b, "        if (t == 0 && co < %lld) atomicAdd(&ss[%d + (int)(co - cb * %d)], s%d);\n", (long long)c->Co, st * c->BM, c->BM, st);
+                }
+                sb(b, "    }\n");
+            }
+        stats_flush(b, k, c);
+    }
     sb(b, "}\n");
 }
 
@@ -350,8 +487,16 @@ static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    for (int c0 = 0; c0 < %lld; c0 += %d) {\n", (long long)c->Cip, c->CK);
     sb(b, "        __syncthreads();\n");
     const int npos = c->PZ * c->PY * c->PX;
+    if (cl_plain(p, k) >= 0 && c->CK % 4 == 0) {
+        sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", npos * (c->CK / 4));
+        sb(b, "            const int q = e / %d, c4 = e %% %d, ch = c0 + 4 * c4;\n", c->CK / 4, c->CK / 4);
+        halo_pos(b, c, "q", 12);
+        cl_load4(b, p, k, c, 12);
+        sb(b, "            float *d = xs + 4 * c4 * %d + pz * %d + px * %d + py;\n", c->CS, c->PS, c->PY);
+        sb(b, "            d[0] = u.x, d[%d] = u.y, d[%d] = u.z, d[%d] = u.w;\n        }\n", c->CS, 2 * c->CS, 3 * c->CS);
+    } else {
     sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", npos * c->CK);
-    sb(b, "            const int q = e %% %d, cl = e / %d;\n", npos, npos);
+    split_e(b, reads_cl(p, k, k->ga), npos, c->CK, "q", "cl", 12);
     halo_pos(b, c, "q", 12);
     sb(b, "            float val = 0.0f;\n");
     sb(b, "            if (inb && c0 + cl < %lld) {\n", (long long)c->Ci);
@@ -359,6 +504,7 @@ static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
     value(b, k, k->ga, "val", 16);
     sb(b, "            }\n");
     sb(b, "            xs[cl * %d + pz * %d + px * %d + py] = val;\n        }\n", c->CS, c->PS, c->PY);
+    }
     sb(b, "        __syncthreads();\n");
     int U = 4;   /* channels a pass of the loop */
     while (c->CK % U) U--;
@@ -385,31 +531,78 @@ static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "          }\n");
     }
     sb(b, "        }\n    }\n");
-    const int quad = c->O[2] % 4 == 0;
+    const int64_t cl = p->slot[k->out].cl;
+    const int quad = c->O[2] % 4 == 0 && !cl;
     sb(b, "    const int oz = z0 + rz, oy = y0 + ry;\n");
     sb(b, "    if (oz < %lld && oy < %lld) {\n", (long long)c->O[0], (long long)c->O[1]);
     for (int j = 0; j < CPT; j++) {
         sb(b, "        {\n            const int64_t co = (int64_t)cb * %d + cg * %d + %d;\n", c->BM, CPT, j);
         sb(b, "            if (co < %lld) {\n", (long long)c->Co);
-        sb(b, "                float *o = b%d + (((n * %lld + co) * %lld + oz) * %lld + oy) * %lld + x0;\n", k->out, (long long)c->Co,
-           (long long)c->O[0], (long long)c->O[1], (long long)c->O[2]);
+        if (cl)
+            sb(b, "                float *o = b%d + (((n * %lld + oz) * %lld + oy) * %lld + x0) * %lld + co;\n", k->out, (long long)c->O[0],
+               (long long)c->O[1], (long long)c->O[2], (long long)cl);
+        else
+            sb(b, "                float *o = b%d + (((n * %lld + co) * %lld + oz) * %lld + oy) * %lld + x0;\n", k->out, (long long)c->Co,
+               (long long)c->O[0], (long long)c->O[1], (long long)c->O[2]);
         if (quad) {
             sb(b, "                *(float4 *)o = make_float4(a%d_0, a%d_1, a%d_2, a%d_3);\n", j, j, j, j);
             sb(b, "                if (x0 + 4 < %lld) *(float4 *)(o + 4) = make_float4(a%d_4, a%d_5, a%d_6, a%d_7);\n", (long long)c->O[2], j, j, j, j);
         } else
-            for (int x = 0; x < c->TX; x++) sb(b, "                if (x0 + %d < %lld) o[%d] = a%d_%d;\n", x, (long long)c->O[2], x, j, x);
+            for (int x = 0; x < c->TX; x++)
+                sb(b, "                if (x0 + %d < %lld) o[%lld] = a%d_%d;\n", x, (long long)c->O[2], (long long)(x * (cl ? cl : 1)), j, x);
         sb(b, "            }\n        }\n");
     }
-    sb(b, "    }\n}\n");
+    sb(b, "    }\n");
+    if (k->nst) {
+        /* a warp's lanes share its channels: each lane's sums r(st CPT + j), then a butterfly that halves the values a lane
+           holds at each step (m - 1 shuffles for m values, not 5 m), lane l ending with the warp's sum of value idx */
+        stats_init(b, k, c);
+        const int m = CPT * k->nst;
+        for (int i = 0; i < m; i++) sb(b, "    float r%d = 0.f;\n", i);
+        for (int j = 0; j < CPT; j++) {
+            sb(b, "    {\n        const int64_t co = (int64_t)cb * %d + cg * %d + %d;\n", c->BM, CPT, j);
+            sb(b, "        if (co < %lld && oz < %lld && oy < %lld) {\n", (long long)c->Co, (long long)c->O[0], (long long)c->O[1]);
+            sb(b, "            const int64_t v11 = co, v12 = oz, v13 = oy;\n");
+            for (int x = 0; x < c->TX; x++) {
+                sb(b, "            if (x0 + %d < %lld) {\n                const int64_t v14 = x0 + %d;\n                const float ev = a%d_%d;\n", x,
+                   (long long)c->O[2], x, j, x);
+                for (int st = 0; st < k->nst; st++) {
+                    char acc[16];
+                    snprintf(acc, sizeof acc, "r%d", st * CPT + j);
+                    stat_add(b, k, st, acc, 16);
+                }
+                sb(b, "            }\n");
+            }
+            sb(b, "        }\n    }\n");
+        }
+        int h = m, o = 16;
+        sb(b, "    int idx = 0;\n");
+        for (; h > 1 && o > 0; o >>= 1) {
+            h /= 2;
+            sb(b, "    {\n        const int up = l & %d;\n", o);
+            for (int i = 0; i < h; i++)
+                sb(b, "        const float q%d = __shfl_xor_sync(0xffffffffu, up ? r%d : r%d, %d);\n        r%d = (up ? r%d : r%d) + q%d;\n", i, i, i + h, o,
+                   i, i + h, i, i);
+            sb(b, "        idx += up ? %d : 0;\n    }\n", h);
+        }
+        int rest = 0;
+        for (; o > 0; o >>= 1) sb(b, "    r0 += __shfl_xor_sync(0xffffffffu, r0, %d);\n", o), rest |= o;
+        sb(b, "    {\n        const int st = idx / %d, j = idx %% %d;\n", CPT, CPT);
+        sb(b, "        if (!(l & %d) && (int64_t)cb * %d + cg * %d + j < %lld) atomicAdd(&ss[st * %d + cg * %d + j], r0);\n    }\n", rest, c->BM, CPT,
+           (long long)c->Co, c->BM, CPT);
+        stats_flush(b, k, c);
+    }
+    sb(b, "}\n");
 }
 
 /* the weight gradient's staging of one voxel tile: g rows (BM channels x R * 8 voxels), the input halo (BN channels) */
-static void wg_stage(sbuf *b, const kern *k, const dplan *c)
+static void wg_stage(sbuf *b, const jprog *p, const kern *k, const dplan *c)
 {
     const int bf = c->bf, NV = c->R * 8;
     /* g: bf16 pairs of voxels (v = 2 pp), f32 single voxels */
     sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) {\n", c->BM * NV / (bf ? 2 : 1), c->nthr);
-    sb(b, "            const int pp = e %% %d, cl = e / %d, v = pp * %d;\n", NV / (bf ? 2 : 1), NV / (bf ? 2 : 1), bf ? 2 : 1);
+    split_e(b, reads_cl(p, k, k->gbx), NV / (bf ? 2 : 1), c->BM, "pp", "cl", 12);
+    sb(b, "            const int v = pp * %d;\n", bf ? 2 : 1);
     sb(b, "            const int oz = z0 + v / %d, oy = y0 + v / 8 %% %d, ox = x0 + v %% 8;\n", 8 * c->TY, c->TY);
     sb(b, "            const int64_t co = (int64_t)co0 + cl;\n");
     sb(b, "            float lo = 0.0f, hi = 0.0f;\n");
@@ -429,7 +622,8 @@ static void wg_stage(sbuf *b, const kern *k, const dplan *c)
     /* the input halo: rows of PXs (bf16 pairs of positions) */
     const int np = c->PZ * c->PY * c->PXs / (bf ? 2 : 1);
     sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) {\n", c->BN * np, c->nthr);
-    sb(b, "            const int pp = e %% %d, cl = e / %d, q = pp * %d;\n", np, np, bf ? 2 : 1);
+    split_e(b, reads_cl(p, k, k->ga), np, c->BN, "pp", "cl", 12);
+    sb(b, "            const int q = pp * %d;\n", bf ? 2 : 1);
     sb(b, "            const int px = q %% %d, py = q / %d %% %d, pz = q / %d;\n", c->PXs, c->PXs, c->PY, c->PXs * c->PY);
     sb(b, "            const int iz = z0 + pz - %d, iy = y0 + py - %d, ix = x0 + px - %d;\n", (int)c->P[0], (int)c->P[1], (int)c->P[2]);
     sb(b, "            const int64_t ci = (int64_t)ci0 + cl;\n");
@@ -457,7 +651,7 @@ static void wg_head(sbuf *b, const dplan *c, const char *ty)
     sb(b, "    const int co0 = (int)(blockIdx.y %% %lld) * %d, ci0 = (int)(blockIdx.y / %lld) * %d;\n", (long long)c->cbm, c->BM, (long long)c->cbm, c->BN);
 }
 
-static void wg_loop(sbuf *b, const kern *k, const dplan *c)
+static void wg_loop(sbuf *b, const jprog *p, const kern *k, const dplan *c)
 {
     sb(b, "    const int64_t tb = (int64_t)blockIdx.x * %lld, te = tb + %lld < %lld ? tb + %lld : %lld;\n", (long long)c->tpc, (long long)c->tpc,
        (long long)c->ntile, (long long)c->tpc, (long long)c->ntile);
@@ -468,7 +662,7 @@ static void wg_loop(sbuf *b, const kern *k, const dplan *c)
     sb(b, "    const int z0 = (int)(bt %% %lld) * %d; bt /= %lld;\n", (long long)c->nt[0], c->TZ, (long long)c->nt[0]);
     sb(b, "    const int64_t n = bt;\n");
     sb(b, "        __syncthreads();\n");
-    wg_stage(b, k, c);
+    wg_stage(b, p, k, c);
     sb(b, "        __syncthreads();\n");
 }
 
@@ -495,7 +689,7 @@ static void emit_wg_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
         for (int i = 0; i < c->MT; i++)
             for (int j = 0; j < c->NT; j++)
                 sb(b, "    float d%d_%d_%d_0 = 0.f, d%d_%d_%d_1 = 0.f, d%d_%d_%d_2 = 0.f, d%d_%d_%d_3 = 0.f;\n", x, i, j, x, i, j, x, i, j, x, i, j);
-    wg_loop(b, k, c);
+    wg_loop(b, p, k, c);
     for (int s = 0; s < c->R / 2; s++) {
         const int r0 = 2 * s, r1 = r0 + 1;
         const int p0 = ((r0 / c->TY) * c->PY + r0 % c->TY) * c->PXs, p1 = ((r1 / c->TY) * c->PY + r1 % c->TY) * c->PXs;
@@ -540,7 +734,7 @@ static void emit_wg_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
     for (int x = 0; x < KW; x++)
         for (int j = 0; j < 4; j++)
             for (int i = 0; i < c->BN / 8; i++) sb(b, "    float a%d_%d_%d = 0.f;\n", x, j, i);
-    wg_loop(b, k, c);
+    wg_loop(b, p, k, c);
     sb(b, "        for (int row = 0; row < %d; row++) {\n", c->R);
     sb(b, "            const int rz = row / %d, ry = row %% %d;\n", c->TY, c->TY);
     for (int j = 0; j < 4; j++)

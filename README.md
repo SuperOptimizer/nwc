@@ -29,7 +29,11 @@ instead (`src/conv_cu.c`, `NWC_NO_DCONV=1`: the GEMM): a block stages its output
 once per chunk of channels, its operand's fused expression evaluated on the way, and every tap is an offset into it;
 bf16 mma with the weights packed into fragment order by a kernel of their own, or f32 FMA. The data gradient is the
 same kernel on the flipped, transposed weights; the weight gradient reduces chunks of voxel tiles per block and adds
-them atomically.
+them atomically. A buffer only these convs read, written by an elementwise kernel or a direct conv, is stored
+channels-last with its channels padded to 4 (`NWC_NO_CL=1`: row-major): its loads go through that layout, its writer's
+domain is permuted, and a conv stages a plain one 16 bytes a load. When a direct conv's output feeds a group norm (the
+sums of x and x^2 per group, `lib/nn.c`), the conv's epilogue adds them up (warp reduce, shared, then one atomic a group
+per block) and the two reductions get no kernels (`NWC_NO_GNFUSE=1`: they do).
 
 | file | what |
 |---|---|
