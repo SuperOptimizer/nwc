@@ -41,6 +41,46 @@ double nwc_quant(double v, int fmt)
     nwc_fail("nwc_quant: format %d", fmt);
 }
 
+/* the kernels' storage codecs (mxq.inc), on the same float operations */
+#define F static inline
+static inline uint32_t nwc_bits(float f) { return f2u(f); }
+static inline float nwc_float(uint32_t u) { return u2f(u); }
+static inline unsigned nwc_e2m1(float x) { return e2m1_rn(x); }
+static inline float nwc_e2m1_dec(unsigned n) { return e2m1_dec(n); }
+static inline float nwc_bf16(float v)
+{
+    const uint32_t u = nwc_bits(v);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return v;
+    return nwc_float(((u + 0x7fffu + (u >> 16 & 1u)) >> 16) << 16);
+}
+#include "mxq.inc"
+#undef F
+
+/* a stored format (NWC_ACT; OP_QUANT a[1] = axis + 1): bf16, or blocks of 32 along the axis (the last one shorter) with
+   element i's rounding keyed by its flat index, as the kernels store it (lower.c K_QST) */
+static void quant_store(const nt_node *t, const double *xv, double *o)
+{
+    const int ax = (int)t->a[1] - 1, f = (int)t->a[0];
+    const uint64_t seed = (uint64_t)t->a[2];
+    const int64_t n = nwc_numel(t), L = t->shape[ax];
+    if (f == NT_FMT_BF16) {
+        for (int64_t i = 0; i < n; i++) o[i] = nwc_bf16((float)xv[i]);
+        return;
+    }
+    int64_t in = 1;
+    for (int d = ax + 1; d < t->rank; d++) in *= t->shape[d];
+    for (int64_t q = 0; q < n / (L * in); q++)
+        for (int64_t i = 0; i < in; i++)
+            for (int64_t b0 = 0; b0 < L; b0 += 32) {
+                const int m = L - b0 < 32 ? (int)(L - b0) : 32;
+                const int64_t base = (q * L + b0) * in + i;
+                float v[32];
+                for (int j = 0; j < m; j++) v[j] = (float)xv[base + j * in];
+                const float sc = nwc_mx_scale(nwc_mxq(v, m, f == NT_FMT_MX4, seed, (uint64_t)base, (uint64_t)in));
+                for (int j = 0; j < m; j++) o[base + j * in] = v[j] * sc;
+            }
+}
+
 static void strides(const nt_node *t, int64_t *st)
 {
     int64_t s = 1;
@@ -161,7 +201,8 @@ static void eval(nt_node *t)
         break;
     case OP_CAST: for (int64_t i = 0; i < n; i++) o[i] = cast(xv[i], t->dt); break;
     case OP_QUANT:
-        if (t->a[0] == NT_FMT_MX4) {
+        if (t->a[1]) quant_store(t, xv, o);
+        else if (t->a[0] == NT_FMT_MX4) {
             for (int64_t b = 0; b < n; b += 32) {
                 float v[32];
                 for (int j = 0; j < 32; j++) v[j] = (float)xv[b + j];

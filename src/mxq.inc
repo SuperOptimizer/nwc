@@ -1,0 +1,96 @@
+/* Low-precision activation storage (NWC_ACT), shared word for word by the reference (ref.c includes this file) and the
+   generated kernels (emit.c embeds it after its prelude): the same float operations on both, so the reference emulates the
+   kernels' quantisation bit for bit. Needs F, nwc_bits, nwc_float, nwc_hash, nwc_e2m1 (= ultra e2m1_rn) and nwc_e2m1_dec.
+   A block is n <= 32 consecutive channels with one ue8m0 scale 2^e, e = ceil(log2(amax / qmax)) clamped to [-126, 126]
+   (ultra mx.h, ufsm lp_common.cuh: qmax 448 for e4m3, 6 for e2m1); inputs below FLT_MIN are flushed to zero first. */
+
+/* = cvt.rn.satfinite.e4m3x2.f32 (ufsm mx_sw.cuh mxsw_enc_e4m3): nearest even, saturating to +-448, NaN -> 0x7f */
+F unsigned nwc_enc_e4m3(float x) {
+    const uint32_t u = nwc_bits(x), s = (u >> 24) & 0x80u, a = u & 0x7fffffffu;
+    if (a > 0x7f800000u) return 0x7fu;
+    if (a >= 0x43e00000u) return s | 0x7eu;
+    if (a >= 0x3c800000u) return s | (((a + 0x7ffffu + ((a >> 20) & 1u)) >> 20) - (120u << 3));
+    const int e = (int)(a >> 23);
+    if (e < 116) return s;
+    const uint32_t m = (a & 0x7fffffu) | 0x800000u;
+    const int sh = 141 - e;
+    const uint32_t q = m >> sh, rem = m & ((1u << sh) - 1u), half = 1u << (sh - 1);
+    return s | (q + (rem > half || (rem == half && (q & 1u))));
+}
+F float nwc_dec_e4m3(unsigned b) {
+    const uint32_t e = (b >> 3) & 15u, m = b & 7u, s = (b & 0x80u) << 24;
+    if ((b & 0x7fu) == 0x7fu) return nwc_float(0x7fc00000u | s);
+    if (e) return nwc_float(s | (e + 120u) << 23 | m << 20);
+    return nwc_float(s | nwc_bits((float)m * 0x1p-9f));
+}
+/* the uniform of a stochastically rounded element: 24 bits of its hash, exact in float */
+F float nwc_sr_u(uint64_t seed, uint64_t i) { return (float)(nwc_hash(seed, i) >> 40) * 0x1p-24f; }
+/* y (already block-scaled: |y| <= qmax) on the e4m3 / e2m1 grid: nearest even, or (sr) down or up with probability the distance
+   to the grid point below over the step: up when u < that fraction. Every operation exact. */
+F float nwc_q_e4m3(float y, float u, int sr) {
+    const uint32_t b = nwc_bits(y), a = b & 0x7fffffffu;
+    if (!sr || a >= 0x7f800000u) return nwc_dec_e4m3(nwc_enc_e4m3(y));
+    int e = (int)(a >> 23) - 127;
+    if (e < -6) e = -6;
+    const float q = nwc_float((uint32_t)(e - 3 + 127) << 23), r = nwc_float(a) * nwc_float((uint32_t)(127 - e + 3) << 23);
+    const int fl = (int)r;
+    float v = (float)(fl + (u < r - (float)fl)) * q;
+    if (v > 448.f) v = 448.f;
+    return nwc_float(nwc_bits(v) | (b & 0x80000000u));
+}
+F float nwc_q_e2m1(float y, float u, int sr) {
+    const uint32_t b = nwc_bits(y), a = b & 0x7fffffffu;
+    if (!sr || a > 0x40c00000u) return nwc_e2m1_dec(nwc_e2m1(y));
+    const float x = nwc_float(a), q = x < 2.f ? .5f : x < 4.f ? 1.f : 2.f, r = x * (x < 2.f ? 2.f : x < 4.f ? 1.f : .5f);
+    const int fl = (int)r;
+    float v = (float)(fl + (u < r - (float)fl)) * q;
+    if (v > 6.f) v = 6.f;
+    return nwc_float(nwc_bits(v) | (b & 0x80000000u));
+}
+/* below FLT_MIN to (signed) zero, as the device's fast-math flushes */
+F float nwc_mx_ftz(float x) { return (nwc_bits(x) & 0x7fffffffu) < 0x00800000u ? nwc_float(nwc_bits(x) & 0x80000000u) : x; }
+/* the scale exponent of a block whose largest magnitude has the bits am */
+F int nwc_mx_e(uint32_t am, int f4) {
+    const uint32_t q = nwc_bits(nwc_float(am) * (f4 ? 1.f / 6.f : 1.f / 448.f));
+    if ((q & 0x7fffffffu) >= 0x7f800000u) return 128;
+    const int e = (int)((q >> 23) & 0xff) - 127 + ((q & 0x7fffff) != 0);
+    return e < -126 ? -126 : e > 126 ? 126 : e;
+}
+/* a block of n values in place: each becomes its grid value (before the scale); returns the scale byte e + 127. f4: e2m1, else
+   e4m3; seed nonzero: stochastic rounding, element i's uniform keyed by i0 + i is (its flat index in the row-major tensor) */
+F unsigned nwc_mxq(float *v, int n, int f4, uint64_t seed, uint64_t i0, uint64_t is) {
+    uint32_t am = 0;
+    for (int i = 0; i < n; i++) {
+        v[i] = nwc_mx_ftz(v[i]);
+        const uint32_t b = nwc_bits(v[i]) & 0x7fffffffu;
+        am = b > am ? b : am;
+    }
+    const int e = nwc_mx_e(am, f4);
+    const float m = nwc_float((uint32_t)(127 - e) << 23);
+    for (int i = 0; i < n; i++) {
+        const float y = v[i] * m, u = seed ? nwc_sr_u(seed, i0 + (uint64_t)i * is) : 0.f;
+        v[i] = f4 ? nwc_q_e2m1(y, u, seed != 0) : nwc_q_e4m3(y, u, seed != 0);
+    }
+    return (unsigned)(e + 127);
+}
+F float nwc_mx_scale(unsigned s) { return nwc_float(s << 23); }
+
+/* storage (the kernels): a block of bw values at element p bw of a buffer whose scales start at byte so */
+F void nwc_st8(const float *v, int bw, uint8_t *b, int64_t p, int64_t so, uint64_t seed, uint64_t i0, uint64_t is) {
+    float w[32];
+    for (int i = 0; i < bw; i++) w[i] = v[i];
+    b[so + p] = (uint8_t)nwc_mxq(w, bw, 0, seed, i0, is);
+    for (int i = 0; i < bw; i++) b[p * bw + i] = (uint8_t)nwc_enc_e4m3(w[i]);
+}
+F void nwc_st4(const float *v, int bw, uint8_t *b, int64_t p, int64_t so, uint64_t seed, uint64_t i0, uint64_t is) {
+    float w[32];
+    for (int i = 0; i < bw; i++) w[i] = v[i];
+    b[so + p] = (uint8_t)nwc_mxq(w, bw, 1, seed, i0, is);
+    for (int i = 0; i < bw; i += 2) b[(p * bw + i) >> 1] = (uint8_t)(nwc_e2m1(w[i]) | nwc_e2m1(w[i + 1]) << 4);
+}
+F float nwc_ld8(const uint8_t *b, int64_t i, int64_t so, int bw) { return nwc_dec_e4m3(b[i]) * nwc_mx_scale(b[so + i / bw]); }
+F float nwc_ld4(const uint8_t *b, int64_t i, int64_t so, int bw) {
+    return nwc_e2m1_dec((unsigned)(b[i >> 1] >> (4 * (i & 1))) & 15u) * nwc_mx_scale(b[so + i / bw]);
+}
+F float nwc_ldbf(const uint16_t *b, int64_t i) { return nwc_float((uint32_t)b[i] << 16); }
+F uint16_t nwc_stbf(float v) { return (uint16_t)(nwc_bits(nwc_bf16(v)) >> 16); }

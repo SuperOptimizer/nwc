@@ -111,7 +111,7 @@ int x_load(xpool *p, int slot, int index)
     if (slot_numel(p, slot) == 1) index = x_ci(p, 0);
     else if (ix->lo < 0 || ix->hi >= slot_numel(p, slot))   /* out of range only where a select will discard it: clamp */
         index = x_bin(p, B_MIN, x_bin(p, B_MAX, index, x_ci(p, 0)), x_ci(p, slot_numel(p, slot) - 1));
-    return mk(p, (xn){.k = X_LOAD, .ty = slot_dt(p, slot) == NT_F32 ? TY_F : TY_I, .a = slot, .b = index});
+    return mk(p, (xn){.k = X_LOAD, .ty = slot_dt(p, slot) == NT_F32 || (int)slot_dt(p, slot) >= ST_BF16 ? TY_F : TY_I, .a = slot, .b = index});
 }
 
 int x_un(xpool *p, xun op, int a)

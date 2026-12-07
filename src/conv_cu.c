@@ -4,6 +4,8 @@
    fused expression evaluated on the way), and every tap is a compile-time offset into it. bf16: mma m16n8k16, weights
    (packed into fragment order by a CONVW kernel) read straight into registers, the input by ldmatrix, fp32 sums. f32: FMA,
    a thread a row of 8 voxels x CPT channels, its weights float4 broadcasts.
+   An input stored e4m3 (NWC_ACT=fp8) under bf16: m16n8k32 kind::mxf8f6f4 block-scaled mma, the input's codes and scales staged
+   as stored, the weights rounded to e4m3 per 32 input channels by the CONVW kernel (emit_fwd_mx, emit_pack_mx).
    Weight gradient: a block owns BM x BN channels and every tap (a warp per (tz, ty), its KW taps in registers), walks a
    chunk of voxel tiles staging g (channels-first) and the input halo, and adds its sums into the output atomically. */
 #include <stdarg.h>
@@ -51,7 +53,7 @@ int nwc_conv_direct_ok(void)
 
 /* ---- the plan of a kernel: tiles, warps, shared memory ---- */
 typedef struct {
-    int wg, bf;
+    int wg, bf, mx;              /* mx: e4m3 x e4m3 block-scaled mma (kern dmx), else as bf */
     int64_t N, Ci, Co, X[3], O[3], K[3], P[3];
     int T, TZ, TY, TX, R;        /* taps; the voxel tile; its rows of TX voxels */
     int BM, BN, CK, CPT, NG;     /* channels a block (out, in), the input chunk, f32: out channels a thread, groups of them */
@@ -71,7 +73,7 @@ static void plan(const kern *k, dplan *c)
     memset(c, 0, sizeof *c);
     const int64_t *d = k->dc;
     const char *e = getenv("NWC_GEMM");
-    c->wg = (int)d[0], c->bf = e && !strcmp(e, "bf16");
+    c->wg = (int)d[0], c->bf = e && !strcmp(e, "bf16"), c->mx = k->dmx;
     c->N = d[1], c->Ci = d[2], c->Co = d[3];
     for (int i = 0; i < 3; i++) c->X[i] = d[4 + i], c->O[i] = d[7 + i], c->K[i] = d[10 + i], c->P[i] = d[13 + i];
     c->T = (int)(c->K[0] * c->K[1] * c->K[2]);
@@ -79,7 +81,7 @@ static void plan(const kern *k, dplan *c)
     const int KD = (int)c->K[0], KH = (int)c->K[1], KW = (int)c->K[2];
     if (!c->wg && c->bf) {
         c->BM = c->Co <= 16 ? 16 : c->Co <= 32 ? 32 : c->Co <= 48 ? 48 : 64;
-        c->CK = c->Ci <= 16 ? 16 : 32;
+        c->CK = c->Ci <= 16 && !c->mx ? 16 : 32;
         c->TZ = c->BM == 16 && c->CK == 16 ? 8 : 4;
         c->WM = c->BM == 64 ? 2 : 1;
         c->MT = c->BM / 16 / c->WM;
@@ -88,6 +90,7 @@ static void plan(const kern *k, dplan *c)
         c->NT = c->R / c->WN;
         c->nthr = 256;
         c->SW = c->CK / 2 + 4;
+        if (c->mx && c->NT % 2) c->mx = 0;
     } else if (!c->wg) {
         c->BM = c->Co <= 16 ? 16 : c->Co <= 32 ? 32 : 64;
         c->CPT = c->BM == 64 ? 8 : 4;
@@ -110,7 +113,12 @@ static void plan(const kern *k, dplan *c)
     c->ntile = c->N * c->nt[0] * c->nt[1] * c->nt[2];
     c->Cop = rup(c->Co, c->BM);
     c->cbm = c->Cop / c->BM;
-    if (!c->wg && c->bf) {
+    if (c->mx) {   /* a position: 32 e4m3 bytes in 12 words (conflict-free ldmatrix), its scale byte after them all */
+        c->Cip = rup(c->Ci, 32);
+        c->SW = 12;
+        c->smem = (size_t)c->PZ * c->PY * c->PX * (c->SW * 4 + 1);
+        if (c->smem < (size_t)c->BM * 8) c->smem = (size_t)c->BM * 8;
+    } else if (!c->wg && c->bf) {
         c->Cip = rup(c->Ci, c->CK);
         c->smem = (size_t)c->PZ * c->PY * c->PX * c->SW * 4;
     } else if (!c->wg) {
@@ -147,6 +155,7 @@ int64_t nwc_conv_wsize(const kern *k, nt_dtype *dt)
     dplan c;
     plan(k, &c);
     *dt = c.bf ? NT_I32 : NT_F32;
+    if (c.mx) return c.Cop / 16 * c.T * (c.Cip / 32) * 160;   /* fragments (32 lanes x 4 words), then the scales (a word a lane) */
     return c.bf ? c.Cop / 16 * c.T * (c.Cip / 16) * 128 : c.Cop * c.Cip * c.T;
 }
 
@@ -157,7 +166,7 @@ void nwc_conv_grid(const kern *k, unsigned grid[3], unsigned block[3], size_t *s
     grid[1] = grid[2] = 1, block[1] = block[2] = 1, *smem = 0, *zero = 0;
     if (k->kind == K_CONVW) {
         nt_dtype dt;
-        const int64_t n = cdiv(nwc_conv_wsize(k, &dt), 256);
+        const int64_t n = c.mx ? cdiv(c.Cop * c.T * (c.Cip / 32), 256) : cdiv(nwc_conv_wsize(k, &dt), 256);
         grid[0] = (unsigned)(n < 1 ? 1 : n > 4096 ? 4096 : n), block[0] = 256;
         return;
     }
@@ -170,7 +179,7 @@ int nwc_conv_bf(const kern *k)
 {
     dplan c;
     plan(k, &c);
-    return c.bf;
+    return c.mx ? 2 : c.bf;
 }
 
 void nwc_conv_desc(const kern *k, char *buf, size_t n)
@@ -178,12 +187,15 @@ void nwc_conv_desc(const kern *k, char *buf, size_t n)
     dplan c;
     plan(k, &c);
     snprintf(buf, n, "%s %s %lldx%lld %lldx%lldx%lld n%lld", k->kind == K_CONVW ? "convw" : c.wg ? "dconv-wgrad" : "dconv",
-             c.bf ? "bf16" : "f32", (long long)c.Ci, (long long)c.Co, (long long)c.O[0], (long long)c.O[1], (long long)c.O[2],
+             c.mx ? "mxf8" : c.bf ? "bf16" : "f32", (long long)c.Ci, (long long)c.Co, (long long)c.O[0], (long long)c.O[1], (long long)c.O[2],
              (long long)c.N);
 }
 
 /* ---- emitting ---- */
-static const char *ctype(nt_dtype dt) { return dt == NT_F32 ? "float" : dt == NT_I32 ? "int32_t" : "uint8_t"; }
+static const char *ctype(nt_dtype dt)
+{
+    return dt == NT_F32 ? "float" : dt == NT_I32 ? "int32_t" : (int)dt == ST_BF16 ? "uint16_t" : "uint8_t";
+}
 
 static void header(sbuf *b, const jprog *p, int ki, int nthr, int minb)
 {
@@ -200,6 +212,9 @@ static void header(sbuf *b, const jprog *p, int ki, int nthr, int minb)
           "{%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3};\" : \"+f\"(d##_0), \"+f\"(d##_1), \"+f\"(d##_2), \"+f\"(d##_3) : "
           "\"r\"(a.x), \"r\"(a.y), \"r\"(a.z), \"r\"(a.w), \"r\"(b0), \"r\"(b1))\n"
           "#define DC_LD4(p) (*(const float4 *)(p))\n"
+          "#define DC_MXMMA(d, a, b0, b1, sa, sb) asm volatile(\"mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+          "{%%0,%%1,%%2,%%3}, {%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3}, %%10, {0, 0}, %%11, {0, 0};\" : \"+f\"(d##_0), \"+f\"(d##_1), \"+f\"(d##_2), "
+          "\"+f\"(d##_3) : \"r\"(a.x), \"r\"(a.y), \"r\"(a.z), \"r\"(a.w), \"r\"(b0), \"r\"(b1), \"r\"(sa), \"r\"(sb))\n"
           "#endif\n");
     sb(b, "extern \"C\" __global__ void __launch_bounds__(%d, %d) k%d(", nthr, minb, ki);
     for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
@@ -253,7 +268,7 @@ static void split_e(sbuf *b, int cl, int npos, int nch, const char *pos, const c
 static int cl_plain(const jprog *p, const kern *k)
 {
     const xn *x = &k->p.x[k->ga];
-    return x->k == X_LOAD && p->slot[x->a].cl ? x->a : -1;
+    return x->k == X_LOAD && p->slot[x->a].cl && p->slot[x->a].dt == NT_F32 ? x->a : -1;
 }
 /* load the 4 channels ch.. at halo position (iz, iy, ix) of the plain input into u, zero outside */
 static void cl_load4(sbuf *b, const jprog *p, const kern *k, const dplan *c, int ind)
@@ -360,6 +375,34 @@ static void emit_pack(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "}\n");
 }
 
+/* mx: the weights rounded to e4m3 with one scale per row (output channel) and 32 input channels of a tap, in m16n8k32 A fragment
+   order: a thread a row of a (16-row tile, tap, 32-channel chunk); its values, their scale, then each code into its lane's
+   register byte (row g / g + 8: words 0 / 1, K 16.. words 2 / 3, K 4t.. 4t + 3 lane 4g + t) and the scale into lane 4g (+1) */
+static void emit_pack_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
+{
+    const kern *k = &p->k[ki];
+    const int KH = (int)c->K[1], KW = (int)c->K[2];
+    const int64_t KC = c->Cip / 32, nf = c->Cop / 16 * c->T * KC, rows = c->Cop * c->T * KC;
+    header(b, p, ki, 256, 1);
+    sb(b, "    uint8_t *const wb = (uint8_t *)b%d;\n    uint32_t *const ws = (uint32_t *)b%d + %lldll;\n", k->out, k->out, (long long)nf * 128);
+    sb(b, "    for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += (int64_t)gridDim.x * 256) {\n", (long long)rows);
+    sb(b, "        const int r = (int)(e & 15);\n        const int64_t f = e >> 4, kc = f %% %lld, tap = f / %lld %% %d, mt = f / %lld;\n",
+       (long long)KC, (long long)KC, c->T, (long long)(KC * c->T));
+    sb(b, "        const int64_t co = mt * 16 + r;\n        float w[32];\n        uint32_t am = 0;\n");
+    sb(b, "        for (int j = 0; j < 32; j++) {\n            float x = 0.0f;\n            const int64_t ci = kc * 32 + j;\n");
+    sb(b, "            if (co < %lld && ci < %lld) {\n", (long long)c->Co, (long long)c->Ci);
+    sb(b, "                const int64_t v0 = co, v1 = ci, v2 = tap / %d, v3 = tap / %d %% %d, v4 = tap %% %d;\n", KH * KW, KW, KH, KW);
+    value(b, k, k->root, "x", 16);
+    sb(b, "            }\n            w[j] = nwc_mx_ftz(x);\n            am = (nwc_bits(w[j]) & 0x7fffffffu) > am ? nwc_bits(w[j]) & 0x7fffffffu : am;\n        }\n");
+    sb(b, "        const int qe = nwc_mx_e(am, 0), g = r & 7, h = r >> 3;\n        const float m = nwc_float((uint32_t)(127 - qe) << 23);\n");
+    sb(b, "        for (int j = 0; j < 32; j++) wb[((f * 32 + 4 * g + (j & 15) / 4) * 4 + (j >> 4) * 2 + h) * 4 + (j & 3)] = (uint8_t)nwc_enc_e4m3(nwc_q_e4m3(w[j] * m, 0.0f, 0));\n");
+    sb(b, "        ws[f * 32 + 4 * g + h] = (uint32_t)(qe + 127);\n        if (!h) ws[f * 32 + 4 * g + 2] = ws[f * 32 + 4 * g + 3] = 0;\n    }\n");
+    for (int i = 0; i < k->nst; i++)
+        sb(b, "    for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += (int64_t)gridDim.x * 256) b%d[e] = 0.f;\n",
+           (long long)p->slot[k->sts[i]].numel, k->sts[i]);
+    sb(b, "}\n");
+}
+
 /* staging the forward form's input chunk: q a halo position (pz, py, px), the channel(s) c0 + ... */
 static void halo_pos(sbuf *b, const dplan *c, const char *q, int ind)
 {
@@ -367,6 +410,57 @@ static void halo_pos(sbuf *b, const dplan *c, const char *q, int ind)
     sb(b, "%*sconst int iz = z0 + pz - %d, iy = y0 + py - %d, ix = x0 + px - %d;\n", ind, "", (int)c->P[0], (int)c->P[1], (int)c->P[2]);
     sb(b, "%*sconst int inb = iz >= 0 && iz < %lld && iy >= 0 && iy < %lld && ix >= 0 && ix < %lld;\n", ind, "", (long long)c->X[0],
        (long long)c->X[1], (long long)c->X[2]);
+}
+
+/* the forward form's epilogue (bf16 and mx: the m16n8 accumulators): the output, the group statistics */
+static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
+{
+    /* the sums: c0 c1 (row g, cols 2t, 2t + 1), c2 c3 (row g + 8) */
+    const int64_t cl = p->slot[k->out].cl;
+    const int pair = c->O[2] % 2 == 0 && !cl;
+    for (int i = 0; i < c->MT; i++)
+        for (int j = 0; j < c->NT; j++)
+            for (int h = 0; h < 2; h++) {
+                sb(b, "    {\n        const int64_t co = cb * %d + (wm * %d + %d) * 16 + g + %d;\n", c->BM, c->MT, i, h * 8);
+                sb(b, "        const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t;\n", j);
+                sb(b, "        if (co < %lld && oz < %lld && oy < %lld && ox < %lld) {\n", (long long)c->Co, (long long)c->O[0], (long long)c->O[1],
+                   (long long)c->O[2]);
+                if (cl)
+                    sb(b, "            const int64_t o = (((n * %lld + oz) * %lld + oy) * %lld + ox) * %lld + co;\n", (long long)c->O[0],
+                       (long long)c->O[1], (long long)c->O[2], (long long)cl);
+                else
+                    sb(b, "            const int64_t o = (((n * %lld + co) * %lld + oz) * %lld + oy) * %lld + ox;\n", (long long)c->Co,
+                       (long long)c->O[0], (long long)c->O[1], (long long)c->O[2]);
+                if (pair) sb(b, "            *(float2 *)&b%d[o] = make_float2(d%d_%d_%d, d%d_%d_%d);\n", k->out, i, j, 2 * h, i, j, 2 * h + 1);
+                else
+                    sb(b, "            b%d[o] = d%d_%d_%d;\n            if (ox + 1 < %lld) b%d[o + %lld] = d%d_%d_%d;\n", k->out, i, j, 2 * h,
+                       (long long)c->O[2], k->out, (long long)(cl ? cl : 1), i, j, 2 * h + 1);
+                sb(b, "        }\n    }\n");
+            }
+    if (k->nst) {
+        stats_init(b, k, c);
+        for (int i = 0; i < c->MT; i++)
+            for (int h = 0; h < 2; h++) {
+                sb(b, "    {\n        const int64_t co = cb * %d + (wm * %d + %d) * 16 + g + %d;\n", c->BM, c->MT, i, h * 8);
+                sb(b, "        float s0 = 0.f, s1 = 0.f;\n        if (co < %lld) {\n            const int64_t v11 = co;\n", (long long)c->Co);
+                for (int j = 0; j < c->NT; j++)
+                    for (int x = 0; x < 2; x++) {
+                        sb(b, "            {\n                const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t + %d;\n", j, x);
+                        sb(b, "                if (oz < %lld && oy < %lld && ox < %lld) {\n", (long long)c->O[0], (long long)c->O[1], (long long)c->O[2]);
+                        sb(b, "                    const int64_t v12 = oz, v13 = oy, v14 = ox;\n                    const float ev = d%d_%d_%d;\n", i, j, 2 * h + x);
+                        for (int st = 0; st < k->nst; st++) stat_add(b, k, st, st ? "s1" : "s0", 20);
+                        sb(b, "                }\n            }\n");
+                    }
+                sb(b, "        }\n");
+                for (int st = 0; st < k->nst; st++) {
+                    sb(b, "        s%d += __shfl_xor_sync(0xffffffffu, s%d, 1);\n        s%d += __shfl_xor_sync(0xffffffffu, s%d, 2);\n", st, st, st, st);
+                    sb(b, "        if (t == 0 && co < %lld) atomicAdd(&ss[%d + (int)(co - cb * %d)], s%d);\n", (long long)c->Co, st * c->BM, c->BM, st);
+                }
+                sb(b, "    }\n");
+            }
+        stats_flush(b, k, c);
+    }
+    sb(b, "}\n");
 }
 
 static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
@@ -429,52 +523,72 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
                     sb(b, "        }\n");
                 }
     sb(b, "    }\n");
-    /* the sums: c0 c1 (row g, cols 2t, 2t + 1), c2 c3 (row g + 8) */
-    const int64_t cl = p->slot[k->out].cl;
-    const int pair = c->O[2] % 2 == 0 && !cl;
+    fwd_epilogue(b, p, k, c);
+}
+
+/* mx: the forward form on m16n8k32 e4m3 block-scaled mma. The input (stored e4m3, channels-last, cl channels a position)
+   is staged a 32-channel block at a time as it lies: 8 words a position and its scale byte, zero outside; B is column g = the
+   voxel, K 4t.. and 16 + 4t.. its channels, scale lane 4g. The epilogue is the bf16 kernel's. */
+static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
+{
+    const kern *k = &p->k[ki];
+    const int NPOS = c->PZ * c->PY * c->PX, KH = (int)c->K[1], KW = (int)c->K[2], KD = (int)c->K[0];
+    const int64_t KC = c->Cip / 32, nf = c->Cop / 16 * c->T * KC;
+    const jslot *q = &p->slot[k->p.x[k->ga].a];
+    const int s = k->p.x[k->ga].a, bw = nwc_slot_bw(q);
+    const int64_t cl = q->cl, so = nwc_slot_so(q);
+    header(b, p, ki, 256, 2);
+    sb(b, "    extern __shared__ uint32_t xs[];\n    uint8_t *const xsc = (uint8_t *)(xs + %d);\n", NPOS * c->SW);
+    sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, g = l >> 2, t = l & 3, wm = w %% %d, wn = w / %d;\n", c->WM, c->WM);
+    tile_of(b, c, "blockIdx.x");
+    sb(b, "    const int cb = blockIdx.y, r0 = wn * %d, rz = r0 / %d, ry = r0 %% %d, pb = (rz * %d + ry) * %d + g;\n", c->NT, c->TY, c->TY, c->PY, c->PX);
+    sb(b, "    const int64_t f0 = (int64_t)(cb * %d + wm * %d) * %lld;\n", c->BM / 16, c->MT, (long long)(c->T * KC));
+    sb(b, "    const uint32_t lb = (uint32_t)__cvta_generic_to_shared(xs) + (uint32_t)((((rz * %d + ry + (l >> 4 & 1)) * %d + (l & 7)) * %d + (l >> 3 & 1) * 4) * 4);\n",
+       c->PY, c->PX, c->SW);
+    sb(b, "    const uint4 *wa = (const uint4 *)b%d + f0 * 32 + l;\n    const uint32_t *wsa = (const uint32_t *)b%d + %lldll + f0 * 32 + l;\n", k->aux, k->aux,
+       (long long)nf * 128);
     for (int i = 0; i < c->MT; i++)
-        for (int j = 0; j < c->NT; j++)
-            for (int h = 0; h < 2; h++) {
-                sb(b, "    {\n        const int64_t co = cb * %d + (wm * %d + %d) * 16 + g + %d;\n", c->BM, c->MT, i, h * 8);
-                sb(b, "        const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t;\n", j);
-                sb(b, "        if (co < %lld && oz < %lld && oy < %lld && ox < %lld) {\n", (long long)c->Co, (long long)c->O[0], (long long)c->O[1],
-                   (long long)c->O[2]);
-                if (cl)
-                    sb(b, "            const int64_t o = (((n * %lld + oz) * %lld + oy) * %lld + ox) * %lld + co;\n", (long long)c->O[0],
-                       (long long)c->O[1], (long long)c->O[2], (long long)cl);
-                else
-                    sb(b, "            const int64_t o = (((n * %lld + co) * %lld + oz) * %lld + oy) * %lld + ox;\n", (long long)c->Co,
-                       (long long)c->O[0], (long long)c->O[1], (long long)c->O[2]);
-                if (pair) sb(b, "            *(float2 *)&b%d[o] = make_float2(d%d_%d_%d, d%d_%d_%d);\n", k->out, i, j, 2 * h, i, j, 2 * h + 1);
-                else
-                    sb(b, "            b%d[o] = d%d_%d_%d;\n            if (ox + 1 < %lld) b%d[o + %lld] = d%d_%d_%d;\n", k->out, i, j, 2 * h,
-                       (long long)c->O[2], k->out, (long long)(cl ? cl : 1), i, j, 2 * h + 1);
-                sb(b, "        }\n    }\n");
-            }
-    if (k->nst) {
-        stats_init(b, k, c);
-        for (int i = 0; i < c->MT; i++)
-            for (int h = 0; h < 2; h++) {
-                sb(b, "    {\n        const int64_t co = cb * %d + (wm * %d + %d) * 16 + g + %d;\n", c->BM, c->MT, i, h * 8);
-                sb(b, "        float s0 = 0.f, s1 = 0.f;\n        if (co < %lld) {\n            const int64_t v11 = co;\n", (long long)c->Co);
-                for (int j = 0; j < c->NT; j++)
-                    for (int x = 0; x < 2; x++) {
-                        sb(b, "            {\n                const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t + %d;\n", j, x);
-                        sb(b, "                if (oz < %lld && oy < %lld && ox < %lld) {\n", (long long)c->O[0], (long long)c->O[1], (long long)c->O[2]);
-                        sb(b, "                    const int64_t v12 = oz, v13 = oy, v14 = ox;\n                    const float ev = d%d_%d_%d;\n", i, j, 2 * h + x);
-                        for (int st = 0; st < k->nst; st++) stat_add(b, k, st, st ? "s1" : "s0", 20);
-                        sb(b, "                }\n            }\n");
-                    }
-                sb(b, "        }\n");
-                for (int st = 0; st < k->nst; st++) {
-                    sb(b, "        s%d += __shfl_xor_sync(0xffffffffu, s%d, 1);\n        s%d += __shfl_xor_sync(0xffffffffu, s%d, 2);\n", st, st, st, st);
-                    sb(b, "        if (t == 0 && co < %lld) atomicAdd(&ss[%d + (int)(co - cb * %d)], s%d);\n", (long long)c->Co, st * c->BM, c->BM, st);
-                }
-                sb(b, "    }\n");
-            }
-        stats_flush(b, k, c);
+        for (int j = 0; j < c->NT; j++) sb(b, "    float d%d_%d_0 = 0.f, d%d_%d_1 = 0.f, d%d_%d_2 = 0.f, d%d_%d_3 = 0.f;\n", i, j, i, j, i, j, i, j);
+    sb(b, "    for (int c0 = 0; c0 < %lld; c0 += 32) {\n        __syncthreads();\n", (long long)c->Cip);
+    const int vw = cl % 16 ? 1 : 4;   /* words a load: 16 bytes when the channel runs allow */
+    sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", NPOS * 8 / vw);
+    sb(b, "            const int q = e / %d, wd = e %% %d * %d;\n", 8 / vw, 8 / vw, vw);
+    halo_pos(b, c, "q", 12);
+    sb(b, "            const int64_t gp = ((n * %lld + iz) * %lld + iy) * %lld + ix;\n", (long long)c->X[0], (long long)c->X[1], (long long)c->X[2]);
+    if (vw == 4) {
+        sb(b, "            uint4 u = make_uint4(0u, 0u, 0u, 0u);\n");
+        sb(b, "            if (inb && c0 + 4 * wd < %lld) u = __ldg((const uint4 *)(b%d + gp * %lld + c0 + 4 * wd));\n", (long long)cl, s, (long long)cl);
+        sb(b, "            *(uint4 *)&xs[q * %d + wd] = u;\n", c->SW);
+    } else {
+        sb(b, "            uint32_t u = 0;\n            if (inb && c0 + 4 * wd < %lld) u = __ldg((const uint32_t *)(b%d + gp * %lld + c0 + 4 * wd));\n",
+           (long long)cl, s, (long long)cl);
+        sb(b, "            xs[q * %d + wd] = u;\n", c->SW);
     }
-    sb(b, "}\n");
+    sb(b, "            if (wd == 0) xsc[q] = inb ? b%d[%lldll + gp * %lld + c0 / %d] : (uint8_t)127;\n        }\n", s, (long long)so,
+       (long long)(cl / bw), bw);
+    sb(b, "        __syncthreads();\n        const int64_t kc = c0 >> 5;\n");
+    for (int tz = 0; tz < KD; tz++)
+        for (int ty = 0; ty < KH; ty++)
+            for (int tx = 0; tx < KW; tx++) {
+                const int tap = (tz * KH + ty) * KW + tx;
+                sb(b, "        {\n");
+                for (int i = 0; i < c->MT; i++)
+                    sb(b, "            const uint4 a%d = __ldg(wa + ((%d + kc) * 32));\n            const uint32_t sa%d = __ldg(wsa + ((%d + kc) * 32));\n", i,
+                       (int)(((int64_t)i * c->T + tap) * KC), i, (int)(((int64_t)i * c->T + tap) * KC));
+                for (int j = 0; j < c->NT; j += 2) {   /* ldmatrix x4: matrices (j, K 0..15), (j, 16..31), (j + 1, ..) */
+                    const int off = (tz * c->PY + ty + j) * c->PX + tx;
+                    sb(b, "            { uint32_t b0, b1, b2, b3;\n");
+                    sb(b, "              asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lb));\n",
+                       off * c->SW * 4);
+                    sb(b, "              const uint32_t s0 = xsc[pb + %d], s1 = xsc[pb + %d];\n", off, off + c->PX);
+                    for (int i = 0; i < c->MT; i++)
+                        sb(b, "              DC_MXMMA(d%d_%d, a%d, b0, b1, sa%d, s0); DC_MXMMA(d%d_%d, a%d, b2, b3, sa%d, s1);\n", i, j, i, i, i, j + 1, i, i);
+                    sb(b, "            }\n");
+                }
+                sb(b, "        }\n");
+            }
+    sb(b, "    }\n");
+    fwd_epilogue(b, p, k, c);
 }
 
 static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
@@ -778,8 +892,8 @@ char *nwc_emit_cu_conv(const jprog *p, int ki)
     plan(k, &c);
     sbuf b = {0};
     sb(&b, "%s", "");
-    if (k->kind == K_CONVW) emit_pack(&b, p, ki, &c);
+    if (k->kind == K_CONVW) (c.mx ? emit_pack_mx : emit_pack)(&b, p, ki, &c);
     else if (c.wg) (c.bf ? emit_wg_bf16 : emit_wg_f32)(&b, p, ki, &c);
-    else (c.bf ? emit_fwd_bf16 : emit_fwd_f32)(&b, p, ki, &c);
+    else (c.mx ? emit_fwd_mx : c.bf ? emit_fwd_bf16 : emit_fwd_f32)(&b, p, ki, &c);
     return b.s;
 }

@@ -1,0 +1,150 @@
+/* Stored formats (NWC_ACT): the codecs of mxq.inc against the plain rounding of ref.c, and a two-conv net with its gradients
+   through each format, compiled on the CPU and the GPU (direct convs and GEMMs) against the reference, which emulates the same
+   quantisation. */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <cuda_runtime.h>
+#include "jit.h"
+#include "../third_party/ultra/mx.h"
+
+#define F static inline
+static inline uint32_t nwc_bits(float f) { return f2u(f); }
+static inline float nwc_float(uint32_t u) { return u2f(u); }
+static inline unsigned nwc_e2m1(float x) { return e2m1_rn(x); }
+static inline float nwc_e2m1_dec(unsigned n) { return e2m1_dec(n); }
+static inline float nwc_bf16(float v) { return (float)nwc_quant(v, NT_FMT_BF16); }
+#include "mxq.inc"
+#undef F
+
+static int test_mx_codec(void)
+{
+    int bad = 0;
+    for (unsigned c = 0; c < 256; c++)   /* every code but NaN decodes and encodes back */
+        if ((c & 0x7f) != 0x7f && nwc_enc_e4m3(nwc_dec_e4m3(c)) != (c == 0x80 ? 0x80u : c)) bad++, printf("  e4m3 code %02x\n", c);
+    uint64_t h = 1;
+    for (int i = 0; i < 200000; i++) {   /* round to nearest = ref.c's e4m3 / e2m1 */
+        h = nwc_hash(h, (uint64_t)i);
+        const float y = (float)((double)(h >> 11) * 0x1p-53 * 960 - 480) * (i & 1 ? 1.f : 0x1p-7f);
+        if (nwc_q_e4m3(y, 0, 0) != (float)nwc_quant(y, NT_FMT_E4M3)) bad++;
+        const float z = y * 0x1p-6f;
+        if (nwc_q_e2m1(z, 0, 0) != e2m1_dec(e2m1_rn(z))) bad++;
+    }
+    /* stochastic rounding: on the grid, a neighbour of y, and unbiased (the mean within 4 sigma of a step) */
+    const float y8[4] = {0.3f, 2.7f, 113.f, 0.0041f}, y4[4] = {0.3f, 1.3f, 2.7f, 5.1f}, s8[4] = {0x1p-5f, 0x1p-2f, 8, 0x1p-9f}, s4[4] = {.5f, .5f, 1, 2};
+    for (int t = 0; t < 4; t++) {
+        double m8 = 0, m4 = 0;
+        const int n = 1 << 16;
+        for (int i = 0; i < n; i++) {
+            const float u = nwc_sr_u(7, (uint64_t)i), a = nwc_q_e4m3(y8[t], u, 1), b = nwc_q_e2m1(y4[t], u, 1);
+            if (fabsf(a - y8[t]) >= s8[t] || fabsf(b - y4[t]) >= s4[t] || nwc_q_e4m3(a, 0, 0) != a || nwc_q_e2m1(b, 0, 0) != b) bad++;
+            m8 += a, m4 += b;
+        }
+        if (fabs(m8 / n - y8[t]) > 2 * s8[t] / 256 || fabs(m4 / n - y4[t]) > 2 * s4[t] / 256)
+            bad++, printf("  sr mean %g %g: %g %g\n", y8[t], y4[t], m8 / n, m4 / n);
+    }
+    return bad;
+}
+NWC_TEST(mx_codec);
+
+static int have_gpu(void)
+{
+    int n = 0;
+    return !cudaGetDeviceCount(&n) && n > 0;
+}
+
+/* conv(relu(conv(X, W1)), W2) against R, its value and gradients: y, dW1, dW2, dX into o */
+static void net(int backend, int N, int Ci, int C1, int C2, int D, float *const *in, float *o)
+{
+    const int64_t xs[5] = {N, Ci, D, D + 1, D + 2}, w1s[5] = {C1, Ci, 3, 3, 3}, w2s[5] = {C2, C1, 3, 3, 3}, ys[5] = {N, C2, D, D + 1, D + 2};
+    nwc_set_backend(backend);
+    nt W1 = nt_param("w1", 5, w1s), W2 = nt_param("w2", 5, w2s);
+    nt_param_set(W1, in[1]), nt_param_set(W2, in[2]);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, xs, in[0]), R = nt_input(NT_F32, 5, ys, in[3]);
+    nt h = nt_relu(nt_adds(nt_conv(X, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1), 0.1));
+    nt y = nt_conv(h, W2, nullptr, (int[]){1, 1, 1}, nullptr, 1), g[3];
+    nt_grad(nt_sum_all(nt_mul(y, R)), 3, (nt[]){W1, W2, X}, g);
+    const int64_t ny = nt_numel(y), n1 = nt_numel(W1), n2 = nt_numel(W2);
+    nt_out(y, o), nt_out(g[0], o + ny), nt_out(g[1], o + ny + n1), nt_out(g[2], o + ny + n1 + n2);
+    nt_step_end();
+    nt_free_all();
+}
+
+static int act_case(const char *fmt, int sr, int N, int Ci, int C1, int C2, int D, double qtol)
+{
+    const int64_t V = (int64_t)D * (D + 1) * (D + 2), len[4] = {N * C2 * V, C1 * Ci * 27, C2 * C1 * 27, N * Ci * V};
+    const int64_t nin[4] = {N * Ci * V, C1 * Ci * 27, C2 * C1 * 27, N * C2 * V}, tot = len[0] + len[1] + len[2] + len[3];
+    float *in[4], *ref = malloc(sizeof(float) * (size_t)tot), *o = malloc(sizeof(float) * (size_t)tot);
+    uint64_t h = 99;
+    for (int t = 0; t < 4; t++) {
+        in[t] = malloc(sizeof(float) * (size_t)nin[t]);
+        const double sc = t == 0 ? 2 : t == 3 ? 1e-3 : 1 / sqrt(27.0 * (t == 1 ? Ci : C1));   /* a small gradient: scaled blocks matter */
+        for (int64_t i = 0; i < nin[t]; i++) h = nwc_hash(h, (uint64_t)i), in[t][i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * sc);
+        /* weights k / 8 2^s, |k| <= 8: exact in bf16 and in e4m3 under any block scale, so neither the bf16 mma nor the fp8
+           path's block-scaled one (which rounds the weights to e4m3 per 32 input channels) rounds them; nor the stored formats */
+        if (t == 1 || t == 2) {
+            const double s2 = exp2(floor(log2(sc * 2)));
+            for (int64_t i = 0; i < nin[t]; i++) in[t][i] = (float)(nearbyint(in[t][i] / s2 * 16) / 8 * s2);
+        }
+    }
+    setenv("NWC_ACT", fmt, 1);
+    if (sr) setenv("NWC_ACT_SR", "1", 1);
+    net(BK_REF, N, Ci, C1, C2, D, in, ref);
+    int bad = 0;
+    {   /* the format's own error: the reference with it against the reference in f32 */
+        setenv("NWC_ACT", "f32", 1);
+        net(BK_REF, N, Ci, C1, C2, D, in, o);
+        setenv("NWC_ACT", fmt, 1);
+        double mx = 0, err = 0;
+        for (int64_t i = 0; i < len[0]; i++) mx = fmax(mx, fabs(o[i])), err = fmax(err, fabs((double)ref[i] - o[i]));
+        const int ok = err > 0 && err <= qtol * mx;
+        printf("  %s%s %d->%d->%d: y against f32 %.1e%s\n", fmt, sr ? "+sr" : "", Ci, C1, C2, err / mx, ok ? "" : " FAIL");
+        bad |= !ok;
+    }
+    static const char *const cfg[][2] = {{"cpu", nullptr}, {"bf16", nullptr}, {"f32", nullptr}, {"bf16", "1"}};
+    const double tol = 1e-5;   /* the reference emulates the quantisation: only an element on a rounding boundary could differ */
+    for (int c = 0; c < 4; c++) {
+        if (c && !have_gpu()) break;
+        if (c) setenv("NWC_GEMM", cfg[c][0], 1);
+        if (cfg[c][1]) setenv("NWC_NO_DCONV", "1", 1);
+        net(c ? BK_GPU : BK_CPU, N, Ci, C1, C2, D, in, o);
+        unsetenv("NWC_GEMM"), unsetenv("NWC_NO_DCONV");
+        printf("  %s%s %d->%d->%d %-9s", fmt, sr ? "+sr" : "", Ci, C1, C2, c == 3 ? "bf16 gemm" : cfg[c][0]);
+        int64_t off = 0;
+        static const char *const what[4] = {"y", "dw1", "dw2", "dx"};
+        for (int t = 0; t < 4; t++) {
+            double mx = 0, err = 0;
+            for (int64_t i = 0; i < len[t]; i++) {
+                mx = fmax(mx, fabs(ref[off + i]));
+                const double e = fabs((double)ref[off + i] - o[off + i]);
+                err = e > err || e != e ? e : err;
+            }
+            const int ok = err <= tol * mx;
+            printf(" %s %.1e%s", what[t], err / mx, ok ? "" : " FAIL");
+            bad |= !ok;
+            off += len[t];
+        }
+        printf("\n");
+    }
+    unsetenv("NWC_ACT"), unsetenv("NWC_ACT_SR");
+    nwc_set_backend(BK_CPU);
+    for (int t = 0; t < 4; t++) free(in[t]);
+    free(ref), free(o);
+    fflush(stdout);
+    return bad;
+}
+
+static int test_act_quant(void)
+{
+    int bad = 0;
+    /* each format's error bound on y (of its largest value) */
+    bad |= act_case("bf16", 0, 1, 3, 16, 8, 6, 1e-2);
+    bad |= act_case("fp8", 0, 1, 3, 16, 8, 6, 5e-2);
+    bad |= act_case("fp8", 1, 2, 8, 40, 16, 5, 5e-2);
+    bad |= act_case("mx4", 0, 1, 3, 16, 8, 6, 0.3);
+    bad |= act_case("mx4", 1, 2, 8, 40, 16, 5, 0.3);
+    return bad;
+}
+NWC_TEST(act_quant);
