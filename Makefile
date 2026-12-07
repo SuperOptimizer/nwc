@@ -7,7 +7,9 @@ B     ?= build
 CFLAGS := -static -std=c23 -O2 -march=native -ffast-math -g -pthread -D_GNU_SOURCE -MMD -Iinclude -Isrc
 CUDA  ?= $(dir $(MCC))cuda
 CFLAGS += -isystem $(CUDA)/include
-LIBS   := -L$(CUDA)/lib64 -lcudart -lm -lpthread
+EXT   ?= $(dir $(MCC))linux-x64/ext
+CFLAGS += -isystem $(EXT)/include
+LIBS   := -L$(CUDA)/lib64 -L$(EXT)/lib -lcudart -lblosc -lzstd -llz4 -lz -lm -lpthread
 
 LIBSRC := $(filter-out src/main.c %_test.c,$(wildcard src/*.c lib/*.c))
 TSTSRC := $(wildcard src/*_test.c lib/*_test.c)
