@@ -126,7 +126,6 @@ char *nwc_emit_cu_conv(const jprog *, int ki);
 void nwc_conv_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem, int *zero);
 void nwc_conv_desc(const kern *, char *buf, size_t n);
 int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weights' elements and type */
-int nwc_conv_direct_ok(void);                          /* the direct conv for this NWC_GEMM and run time */
 /* emit.c, for conv_cu.c: the statements of the subexpression at root (names t<id>, variables v<i>) */
 char *nwc_cu_sub(const kern *, int root, int ind);
 int nwc_kslots(const jprog *, const kern *, int *s);

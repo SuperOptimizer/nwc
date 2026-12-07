@@ -55,11 +55,11 @@ mcuda finds the NVIDIA driver through `LD_LIBRARY_PATH=/usr/lib/wsl/lib`; withou
 
 ## microc notes
 nwc wants microc at c8c24e9 or later: since then the FMA intrinsics accumulate in place (vfmadd231), which the CPU
-microkernel depends on for its speed (72 -> 131 GFLOP/s a core). Things nwc works around that belong in microc:
+microkernel depends on for its speed (72 -> 131 GFLOP/s a core). Without a GPU, the direct conv's f32 kernels
+need 3b9a76e (branch nwc/emufix): before it mcuda's x86-64 translation lost a word of an `ld.v4` in a loop that keeps
+the fourth in a register (conv_direct and conv_fuse fail on the CPU run time; `MCUDA_JIT_NOLOOP=1` hides it). Things nwc works around that belong in microc:
 - a static program's dlopen gives a shared object only the GNU-ABI table of glibcabi.c, so generated CPU kernels get
   their math (expf, tanhf, ...) through a table nwc fills (`struct nwc_libm`);
 - mcuda caches a launch by the address of the kernel name, so nwc passes interned names;
 - mcuda keeps every module record and its PTX forever (no unregister), so nwc never frees them;
 - mcc's x86-64 allocator keeps 3 of the 16 vector registers as scratch, so the CPU microkernel is 5x16, not 6x16.
-- mcuda's CPU run time computes the f32 direct conv kernels wrong (its x86-64 translation of their loops; `MCUDA_JIT=0`,
-  `MCUDA_JIT_NOLOOP=1` or `MCUDA_JIT_NOCACHE=1` get them right), so without a GPU f32 convs keep the GEMM.

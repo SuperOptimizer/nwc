@@ -317,7 +317,7 @@ static int dconv_ok(const lw *L, const nt_node *t)
     const char *e = getenv("NWC_NO_DCONV"), *gm = getenv("NWC_GEMM");
     if (L->p->backend != BK_GPU || t->dt != NT_F32 || (e && strcmp(e, "0")) || (gm && strcmp(gm, "f32") && strcmp(gm, "bf16"))) return 0;
     if (t->op != OP_CONV && t->op != OP_CONV_BWD_DATA && t->op != OP_CONV_BWD_WEIGHT) return 0;
-    if (t->cv[10] != 3 || t->cv[9] != 1 || !nwc_conv_direct_ok()) return 0;
+    if (t->cv[10] != 3 || t->cv[9] != 1) return 0;
     const nt_node *W = t->op == OP_CONV_BWD_WEIGHT ? t : t->in[1];
     for (int i = 0; i < 3; i++)
         if (t->cv[i] != 1 || t->cv[6 + i] != 1 || W->shape[2 + i] > 3 || t->cv[3 + i] > W->shape[2 + i] - 1) return 0;
