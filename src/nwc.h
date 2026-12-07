@@ -1,0 +1,80 @@
+#pragma once
+/* nwc internals: the graph every nt_* call builds, the passes over it and the test registry. */
+#include <stddef.h>
+#include <stdint.h>
+#include "nt.h"
+
+typedef enum {
+    /* leaves */
+    OP_INPUT, OP_PARAM, OP_CONST, OP_ARANGE, OP_RAND,
+    /* unary */
+    OP_NEG, OP_EXP, OP_LOG, OP_SQRT, OP_RECIP, OP_RELU, OP_SIGMOID, OP_TANH, OP_ABS, OP_SIN, OP_COS, OP_FLOOR,
+    OP_CAST, OP_QUANT,
+    /* binary */
+    OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MAX, OP_MIN, OP_LT, OP_EQ,
+    /* ternary */
+    OP_WHERE,
+    /* reductions (keepdim) */
+    OP_SUM, OP_AMAX,
+    /* movement */
+    OP_RESHAPE, OP_PERMUTE, OP_EXPAND, OP_SLICE, OP_PAD, OP_FLIP, OP_GATHER, OP_SCATTER_ADD,
+    /* compute */
+    OP_MATMUL, OP_CONV, OP_CONV_BWD_DATA, OP_CONV_BWD_WEIGHT,
+    OP_COUNT
+} nwc_op;
+
+extern const char *const nwc_op_name[OP_COUNT];
+
+enum { NODE_STEP, NODE_PERSIST };
+
+typedef struct nt_node {
+    nwc_op op;
+    nt_dtype dt;
+    int rank;
+    int64_t shape[NT_MAXDIM];
+    int nin;
+    struct nt_node *in[3];
+    /* attributes by op: axes mask (SUM, AMAX, FLIP), perm (PERMUTE), start / lo in a, stop / hi in b (SLICE, PAD),
+       format (QUANT a[0]), n (SCATTER_ADD a[0]), seed (RAND a[0]) */
+    int64_t a[NT_MAXDIM], b[NT_MAXDIM];
+    int cv[11];               /* CONV*: stride[3], pad[3] (both sides), dilation[3], groups, spatial axes */
+    double c;                 /* CONST value */
+    int kind;                 /* NODE_STEP, NODE_PERSIST */
+    int trainable;            /* PARAM made by nt_param */
+    const char *name;
+    uint64_t id;              /* creation order within its lifetime: a topological order of the graph */
+    double *val;              /* the reference value (realised), numel doubles; persistent for PARAM */
+    struct nt_node *pnext;    /* the list of persistent nodes */
+    struct nt_node *gacc;     /* grad.c: the gradient being summed (null outside nt_grad) */
+    int gneed;                /* grad.c: 1 when the node depends on a tensor a gradient is asked for */
+} nt_node;
+
+/* graph.c */
+int64_t nwc_numel(const nt_node *);
+nt_node *nwc_node(nwc_op op, nt_dtype dt, int rank, const int64_t *shape, int nin, nt_node *const *in);
+void nwc_fail(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+const char *nwc_shape_str(const nt_node *, char *buf, size_t n);
+/* the step's pending outputs and assignments */
+typedef struct { nt_node *t; float *dst; } nwc_out;
+typedef struct { nt_node *p, *v; } nwc_assign;
+typedef struct {
+    nwc_out *out;
+    int nout, capout;
+    nwc_assign *as;
+    int nas, capas;
+    int open;
+} nwc_step;
+extern nwc_step nwc_cur;
+
+nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w);
+nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g);
+
+/* ref.c: realise the given nodes (and everything they need) with the reference interpreter, in double */
+void nwc_ref_run(int n, nt_node *const *roots);
+uint64_t nwc_hash(uint64_t seed, uint64_t i);
+double nwc_quant(double v, int fmt);   /* one value to bf16, f16, e4m3 or e5m2 (round to nearest) */
+
+/* tests: NWC_TEST(name) after "static int test_name(void)" (0 = pass, NWC_SKIP = skipped, prints why) */
+#define NWC_SKIP 77
+typedef struct { const char *name; int (*fn)(void); } nwc_test;
+#define NWC_TEST(n) __attribute__((used, section("nwc_tests"))) static const nwc_test nwc_test_##n = {#n, test_##n}

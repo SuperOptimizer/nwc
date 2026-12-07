@@ -1,0 +1,142 @@
+/* nt_grad against central finite differences, in double, for every differentiable op and the library's composites. */
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include "nwc.h"
+#include "../third_party/ultra/fp.h"
+
+typedef nt (*build_fn)(const nt *p);
+
+/* loss = sum(f(p) * r) with r fixed and irregular, so every output element's gradient matters */
+static nt loss_of(build_fn f, const nt *p)
+{
+    nt y = f(p);
+    if (nt_type(y) != NT_F32) y = nt_cast(y, NT_F32);
+    nt r = nt_rand(nt_rank(y), y->shape, 99);
+    return nt_sum_all(nt_mul(y, nt_adds(r, -0.3)));
+}
+
+/* np parameters of the given shapes, filled from seed; init: 0 symmetric around 0, 1 positive (log, sqrt, recip) */
+static int check(const char *name, build_fn f, int np, const int64_t (*shapes)[NT_MAXDIM + 1], int positive)
+{
+    nt p[8];
+    for (int i = 0; i < np; i++) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "p%d", i);
+        p[i] = nt_param(nm, (int)shapes[i][0], shapes[i] + 1);
+        if (positive) nt_init_uniform(p[i], 0.5, 2.0, 7 + (uint64_t)i);
+        else nt_init_uniform(p[i], -1.0, 1.0, 7 + (uint64_t)i);
+    }
+    nt_step_begin();
+    nt g[8];
+    nt_grad(loss_of(f, p), np, p, g);
+    double *ga[8];
+    for (int i = 0; i < np; i++) {
+        nwc_ref_run(1, &g[i]);
+        ga[i] = g[i]->val;
+    }
+    double worst = 0;
+    int bad = 0;
+    for (int i = 0; i < np && !bad; i++)
+        for (int64_t k = 0, n = nt_numel(p[i]); k < n; k++) {
+            const double v = p[i]->val[k], h = 1e-6 * (1 + fabs(v));
+            p[i]->val[k] = v + h;
+            const double up = nt_item(loss_of(f, p));
+            p[i]->val[k] = v - h;
+            const double dn = nt_item(loss_of(f, p));
+            p[i]->val[k] = v;
+            const double fd = (up - dn) / (2 * h), err = fabs(fd - ga[i][k]) / (1 + fabs(fd));
+            worst = err > worst ? err : worst;
+            if (!fp_le(err, 1e-6)) {
+                printf("  %s: d/dp%d[%lld] = %.10g, finite difference %.10g\n", name, i, (long long)k, ga[i][k], fd);
+                bad = 1;
+                break;
+            }
+        }
+    nt_step_end();
+    nt_free_all();
+    if (!bad) printf("  %-14s ok (worst relative error %.1e)\n", name, worst);
+    return bad;
+}
+
+#define S1(a) {1, a}
+#define S2(a, b) {2, a, b}
+#define S3(a, b, c) {3, a, b, c}
+#define S4(a, b, c, d) {4, a, b, c, d}
+#define S5(a, b, c, d, e) {5, a, b, c, d, e}
+
+static nt f_unary(const nt *p)
+{
+    nt x = p[0];
+    return nt_concat(9, (nt[]){nt_exp(x), nt_neg(x), nt_sigmoid(x), nt_tanh(x), nt_sin(x), nt_cos(x), nt_gelu(x), nt_silu(x),
+                               nt_relu(nt_adds(x, 0.05))}, 0);
+}
+static nt f_positive(const nt *p) { nt x = p[0]; return nt_concat(4, (nt[]){nt_log(x), nt_sqrt(x), nt_recip(x), nt_pows(x, 1.7)}, 0); }
+static nt f_binary(const nt *p)
+{
+    nt a = p[0], b = p[1];   /* b [3] broadcasts over a [2][3] */
+    return nt_concat(6, (nt[]){nt_add(a, b), nt_sub(b, a), nt_mul(a, b), nt_div(a, nt_adds(nt_abs(b), 0.5)), nt_max(a, b), nt_min(a, b)}, 0);
+}
+static nt f_where(const nt *p) { return nt_where(nt_gt(p[0], nt_const(0.1)), nt_square(p[0]), nt_muls(p[0], 3)); }
+static nt f_reduce(const nt *p)
+{
+    nt x = p[0];
+    return nt_concat(3, (nt[]){nt_sum(x, 5, 1), nt_amax(x, 5, 1), nt_mean(x, 5, 1)}, 1);
+}
+static nt f_move(const nt *p)
+{
+    nt x = p[0];   /* [2][3][4] */
+    nt a = nt_permute(x, (int[]){2, 0, 1});
+    nt b = nt_reshape(nt_flip(x, 5), 3, (int64_t[]){4, 2, 3});
+    nt c = nt_slice(nt_pad(x, (int64_t[]){1, 0, 2}, (int64_t[]){0, 1, 0}), (int64_t[]){1, 1, 0}, (int64_t[]){3, 4, 4});
+    nt d = nt_expand(nt_reshape(nt_sum(x, 1, 1), 3, (int64_t[]){4, 3, 1}), 3, (int64_t[]){4, 3, 2});
+    return nt_concat(4, (nt[]){a, b, nt_permute(c, (int[]){2, 0, 1}), nt_transpose(d, 1, 2)}, 0);   /* each [4][2][3] */
+}
+static nt f_gather(const nt *p)
+{
+    const int32_t ix[7] = {3, 0, 5, 5, 1, 0, 2};
+    nt I = nt_input(NT_I32, 1, (int64_t[]){7}, ix);
+    nt g = nt_gather(p[0], I);
+    return nt_concat(2, (nt[]){g, nt_slice(nt_scatter_add(I, nt_mul(g, g), 7), (int64_t[]){0}, (int64_t[]){7})}, 0);
+}
+static nt f_matmul(const nt *p) { return nt_matmul(p[0], p[1]); }   /* [2][1][3][4] x [3][4][2]: batch broadcast */
+static nt f_conv1(const nt *p) { return nt_conv(p[0], p[1], (int[]){2}, (int[]){1}, (int[]){2}, 2); }
+static nt f_conv2(const nt *p) { return nt_conv(p[0], p[1], (int[]){1, 2}, (int[]){1, 1}, nullptr, 1); }
+static nt f_conv3(const nt *p) { return nt_relu(nt_conv(p[0], p[1], nullptr, (int[]){1, 1, 1}, nullptr, 1)); }
+static nt f_ce(const nt *p)
+{
+    const int32_t lab[4] = {2, 0, 1, 2};
+    return nt_cross_entropy(p[0], nt_input(NT_I32, 1, (int64_t[]){4}, lab));
+}
+static nt f_norms(const nt *p)
+{
+    nt ln = nt_layer_norm(p[0], p[1], p[2], 1e-5);                                   /* [2][3][4] over 4 */
+    nt gn = nt_group_norm(nt_reshape(p[0], 3, (int64_t[]){2, 4, 3}), 2, p[1], p[2], 1e-5);   /* 4 channels in 2 groups */
+    return nt_concat(2, (nt[]){nt_reshape(ln, 1, (int64_t[]){24}), nt_reshape(gn, 1, (int64_t[]){24})}, 0);
+}
+static nt f_attn(const nt *p) { return nt_attention(p[0], p[1], p[2], nullptr); }
+static nt f_softmax(const nt *p) { return nt_concat(2, (nt[]){nt_softmax(p[0], 0), nt_log_softmax(p[0], 1)}, 1); }
+static nt f_mse(const nt *p) { return nt_reshape(nt_mse(p[0], p[1]), 1, (int64_t[]){1}); }
+
+static int test_grad(void)
+{
+    int bad = 0;
+    bad |= check("unary", f_unary, 1, (const int64_t[][9]){S2(2, 3)}, 0);
+    bad |= check("positive", f_positive, 1, (const int64_t[][9]){S2(2, 3)}, 1);
+    bad |= check("binary", f_binary, 2, (const int64_t[][9]){S2(2, 3), S1(3)}, 0);
+    bad |= check("where", f_where, 1, (const int64_t[][9]){S2(3, 3)}, 0);
+    bad |= check("reduce", f_reduce, 1, (const int64_t[][9]){S3(2, 3, 4)}, 0);
+    bad |= check("movement", f_move, 1, (const int64_t[][9]){S3(2, 3, 4)}, 0);
+    bad |= check("gather", f_gather, 1, (const int64_t[][9]){S2(2, 3)}, 0);
+    bad |= check("matmul", f_matmul, 2, (const int64_t[][9]){S4(2, 1, 3, 4), S3(3, 4, 2)}, 0);
+    bad |= check("conv1d", f_conv1, 2, (const int64_t[][9]){S3(2, 4, 9), S3(6, 2, 3)}, 0);
+    bad |= check("conv2d", f_conv2, 2, (const int64_t[][9]){S4(1, 2, 5, 6), S4(3, 2, 3, 2)}, 0);
+    bad |= check("conv3d", f_conv3, 2, (const int64_t[][9]){S5(1, 2, 4, 3, 4), S5(2, 2, 3, 3, 3)}, 0);
+    bad |= check("cross_entropy", f_ce, 1, (const int64_t[][9]){S2(4, 3)}, 0);
+    bad |= check("norms", f_norms, 3, (const int64_t[][9]){S3(2, 3, 4), S1(4), S1(4)}, 0);
+    bad |= check("attention", f_attn, 3, (const int64_t[][9]){S3(2, 3, 4), S3(2, 5, 4), S3(2, 5, 2)}, 0);
+    bad |= check("softmax", f_softmax, 1, (const int64_t[][9]){S2(3, 4)}, 0);
+    bad |= check("mse", f_mse, 2, (const int64_t[][9]){S2(3, 4), S2(3, 4)}, 0);
+    return bad;
+}
+NWC_TEST(grad);

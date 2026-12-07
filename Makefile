@@ -1,0 +1,33 @@
+# nwc: built by microc's mcc, static on microc's C library.
+#   make            build/nwc (the CLI and the tests) and build/libnwc.a
+#   make check      build/nwc test
+#   make examples   build/examples/*
+MCC   ?= $(HOME)/.local/mcc/mcc
+B     ?= build
+CFLAGS := -static -std=c23 -O2 -march=native -ffast-math -g -pthread -D_GNU_SOURCE -MMD -Iinclude -Isrc
+LIBS   := -lm -lpthread
+
+LIBSRC := $(filter-out src/main.c %_test.c,$(wildcard src/*.c lib/*.c))
+TSTSRC := $(wildcard src/*_test.c lib/*_test.c)
+LIBOBJ := $(patsubst %.c,$(B)/%.o,$(LIBSRC))
+TSTOBJ := $(patsubst %.c,$(B)/%.o,$(TSTSRC))
+EXAMPLES := $(patsubst examples/%.c,$(B)/examples/%,$(wildcard examples/*.c))
+
+all: $(B)/nwc $(B)/libnwc.a
+$(B)/nwc: $(B)/src/main.o $(TSTOBJ) $(LIBOBJ)
+	$(MCC) $(CFLAGS) -o $@ $^ $(LIBS)
+$(B)/libnwc.a: $(LIBOBJ)
+	rm -f $@ && $(MCC) ar $@ $^
+$(B)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(MCC) $(CFLAGS) -c $< -o $@
+$(B)/examples/%: examples/%.c $(B)/libnwc.a
+	@mkdir -p $(dir $@)
+	$(MCC) $(CFLAGS) -o $@ $< $(B)/libnwc.a $(LIBS)
+examples: $(EXAMPLES)
+check: $(B)/nwc
+	$(B)/nwc test
+clean:
+	rm -rf $(B)
+.PHONY: all examples check clean
+-include $(shell find $(B) -name '*.d' 2>/dev/null)

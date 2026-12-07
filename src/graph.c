@@ -1,0 +1,629 @@
+/* The graph: nodes, shape rules and the nt_* builders, steps and parameters. */
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "nwc.h"
+
+const char *const nwc_op_name[OP_COUNT] = {
+    "input", "param", "const", "arange", "rand",
+    "neg", "exp", "log", "sqrt", "recip", "relu", "sigmoid", "tanh", "abs", "sin", "cos", "floor", "cast", "quant",
+    "add", "sub", "mul", "div", "max", "min", "lt", "eq",
+    "where",
+    "sum", "amax",
+    "reshape", "permute", "expand", "slice", "pad", "flip", "gather", "scatter_add",
+    "matmul", "conv", "conv_bwd_data", "conv_bwd_weight",
+};
+
+nwc_step nwc_cur;
+static nt_node **step_nodes;
+static size_t nstep, capstep;
+static nt_node *persist;
+static uint64_t next_id = 1;
+
+void nwc_fail(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    fputs("nwc: ", stderr);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+    abort();
+}
+
+int64_t nwc_numel(const nt_node *t)
+{
+    int64_t n = 1;
+    for (int i = 0; i < t->rank; i++) n *= t->shape[i];
+    return n;
+}
+
+const char *nwc_shape_str(const nt_node *t, char *buf, size_t n)
+{
+    size_t o = (size_t)snprintf(buf, n, "[");
+    for (int i = 0; i < t->rank && o < n; i++) o += (size_t)snprintf(buf + o, n - o, i ? ",%lld" : "%lld", (long long)t->shape[i]);
+    if (o < n) snprintf(buf + o, n - o, "]");
+    return buf;
+}
+
+static void *xcalloc(size_t n, size_t s)
+{
+    void *p = calloc(n ? n : 1, s);
+    if (!p) nwc_fail("out of memory (%zu x %zu bytes)", n, s);
+    return p;
+}
+
+nt_node *nwc_node(nwc_op op, nt_dtype dt, int rank, const int64_t *shape, int nin, nt_node *const *in)
+{
+    if (rank < 0 || rank > NT_MAXDIM) nwc_fail("%s: rank %d", nwc_op_name[op], rank);
+    for (int i = 0; i < nin; i++)
+        if (!in[i]) nwc_fail("%s: input %d is null", nwc_op_name[op], i);
+    nt_node *t = xcalloc(1, sizeof *t);
+    t->op = op, t->dt = dt, t->rank = rank, t->nin = nin, t->id = next_id++;
+    for (int i = 0; i < rank; i++) {
+        if (shape[i] < 0) nwc_fail("%s: negative dimension", nwc_op_name[op]);
+        t->shape[i] = shape[i];
+    }
+    for (int i = 0; i < nin; i++) t->in[i] = in[i];
+    if (op == OP_PARAM) {
+        t->kind = NODE_PERSIST, t->pnext = persist, persist = t;
+    } else {
+        if (!nwc_cur.open) nwc_fail("%s: a tensor made outside nt_step_begin / nt_step_end", nwc_op_name[op]);
+        if (nstep == capstep) {
+            capstep = capstep ? 2 * capstep : 1024;
+            step_nodes = realloc(step_nodes, capstep * sizeof *step_nodes);
+            if (!step_nodes) nwc_fail("out of memory");
+        }
+        step_nodes[nstep++] = t;
+    }
+    return t;
+}
+
+/* ---- steps ---- */
+void nt_step_begin(void)
+{
+    if (nwc_cur.open) nwc_fail("nt_step_begin: a step is already open");
+    nwc_cur.open = 1;
+}
+
+void nt_step_end(void)
+{
+    if (!nwc_cur.open) nwc_fail("nt_step_end: no step is open");
+    int nr = nwc_cur.nout + nwc_cur.nas;
+    nt_node **roots = xcalloc((size_t)nr, sizeof *roots);
+    for (int i = 0; i < nwc_cur.nout; i++) roots[i] = nwc_cur.out[i].t;
+    for (int i = 0; i < nwc_cur.nas; i++) roots[nwc_cur.nout + i] = nwc_cur.as[i].v;
+    nwc_ref_run(nr, roots);
+    free(roots);
+    for (int i = 0; i < nwc_cur.nout; i++) {
+        const nt_node *t = nwc_cur.out[i].t;
+        for (int64_t j = 0, n = nwc_numel(t); j < n; j++) nwc_cur.out[i].dst[j] = (float)t->val[j];
+    }
+    /* every new value is computed before any parameter changes */
+    for (int i = 0; i < nwc_cur.nas; i++) {
+        nt_node *p = nwc_cur.as[i].p;
+        memcpy(p->val, nwc_cur.as[i].v->val, (size_t)nwc_numel(p) * sizeof(double));
+    }
+    for (size_t i = 0; i < nstep; i++) free(step_nodes[i]->val), free(step_nodes[i]);
+    nstep = 0;
+    nwc_cur.nout = nwc_cur.nas = 0;
+    nwc_cur.open = 0;
+}
+
+void nt_free_all(void)
+{
+    if (nwc_cur.open) nt_step_end();
+    for (nt_node *p = persist, *q; p; p = q) q = p->pnext, free(p->val), free((char *)p->name), free(p);
+    persist = nullptr;
+    free(step_nodes), step_nodes = nullptr, capstep = 0;
+    free(nwc_cur.out), free(nwc_cur.as);
+    memset(&nwc_cur, 0, sizeof nwc_cur);
+}
+
+/* ---- leaves ---- */
+nt nt_input(nt_dtype dt, int rank, const int64_t *shape, const void *data)
+{
+    nt_node *t = nwc_node(OP_INPUT, dt, rank, shape, 0, nullptr);
+    const int64_t n = nwc_numel(t);
+    t->val = xcalloc((size_t)n, sizeof(double));
+    for (int64_t i = 0; i < n; i++)
+        t->val[i] = dt == NT_F32 ? ((const float *)data)[i] : dt == NT_I32 ? ((const int32_t *)data)[i] : ((const uint8_t *)data)[i];
+    return t;
+}
+
+static nt persist_node(const char *name, int rank, const int64_t *shape, int trainable)
+{
+    nt_node *t = nwc_node(OP_PARAM, NT_F32, rank, shape, 0, nullptr);
+    t->trainable = trainable;
+    t->name = strdup(name ? name : "");
+    t->val = xcalloc((size_t)nwc_numel(t), sizeof(double));
+    return t;
+}
+nt nt_param(const char *name, int rank, const int64_t *shape) { return persist_node(name, rank, shape, 1); }
+nt nt_state(const char *name, int rank, const int64_t *shape) { return persist_node(name, rank, shape, 0); }
+
+void nt_param_set(nt p, const float *data)
+{
+    if (p->op != OP_PARAM) nwc_fail("nt_param_set: not a parameter");
+    for (int64_t i = 0, n = nwc_numel(p); i < n; i++) p->val[i] = data[i];
+}
+void nt_param_get(nt p, float *data)
+{
+    if (p->op != OP_PARAM) nwc_fail("nt_param_get: not a parameter");
+    for (int64_t i = 0, n = nwc_numel(p); i < n; i++) data[i] = (float)p->val[i];
+}
+
+nt nt_const(double v)
+{
+    nt_node *t = nwc_node(OP_CONST, NT_F32, 0, nullptr, 0, nullptr);
+    t->c = v;
+    return t;
+}
+nt nt_full(nt_dtype dt, int rank, const int64_t *shape, double v)
+{
+    nt_node *t = nwc_node(OP_CONST, dt, 0, nullptr, 0, nullptr);
+    t->c = v;
+    return nt_expand(t, rank, shape);
+}
+nt nt_arange(int64_t n) { return nwc_node(OP_ARANGE, NT_I32, 1, &n, 0, nullptr); }
+nt nt_rand(int rank, const int64_t *shape, uint64_t seed)
+{
+    nt_node *t = nwc_node(OP_RAND, NT_F32, rank, shape, 0, nullptr);
+    t->a[0] = (int64_t)seed;
+    return t;
+}
+
+/* host initialisers: counter-based, so the values do not depend on the order parameters are made in */
+static double unif(uint64_t seed, uint64_t i) { return (double)(nwc_hash(seed, i) >> 11) * 0x1p-53; }
+void nt_init_uniform(nt p, double lo, double hi, uint64_t seed)
+{
+    for (int64_t i = 0, n = nwc_numel(p); i < n; i++) p->val[i] = lo + (hi - lo) * unif(seed, (uint64_t)i);
+}
+void nt_init_normal(nt p, double std, uint64_t seed)
+{
+    for (int64_t i = 0, n = nwc_numel(p); i < n; i++) {
+        const double u1 = 1.0 - unif(seed, 2 * (uint64_t)i), u2 = unif(seed, 2 * (uint64_t)i + 1);
+        p->val[i] = std * sqrt(-2.0 * log(u1)) * cos(6.283185307179586 * u2);
+    }
+}
+void nt_init_he(nt p, int64_t fan_in, uint64_t seed) { nt_init_normal(p, sqrt(2.0 / (double)fan_in), seed); }
+
+/* ---- reading ---- */
+int nt_rank(nt t) { return t->rank; }
+int64_t nt_dim(nt t, int axis)
+{
+    if (axis < 0) axis += t->rank;
+    if (axis < 0 || axis >= t->rank) nwc_fail("nt_dim: axis %d of a rank %d tensor", axis, t->rank);
+    return t->shape[axis];
+}
+int64_t nt_numel(nt t) { return nwc_numel(t); }
+nt_dtype nt_type(nt t) { return t->dt; }
+
+void nt_out(nt t, float *dst)
+{
+    if (nwc_cur.nout == nwc_cur.capout) {
+        nwc_cur.capout = nwc_cur.capout ? 2 * nwc_cur.capout : 16;
+        nwc_cur.out = realloc(nwc_cur.out, (size_t)nwc_cur.capout * sizeof *nwc_cur.out);
+        if (!nwc_cur.out) nwc_fail("out of memory");
+    }
+    nwc_cur.out[nwc_cur.nout++] = (nwc_out){t, dst};
+}
+void nt_read(nt t, float *dst)
+{
+    nwc_ref_run(1, &t);
+    for (int64_t i = 0, n = nwc_numel(t); i < n; i++) dst[i] = (float)t->val[i];
+}
+double nt_item(nt t)
+{
+    if (nwc_numel(t) != 1) nwc_fail("nt_item: %lld elements", (long long)nwc_numel(t));
+    nwc_ref_run(1, &t);
+    return t->val[0];
+}
+
+void nt_assign(nt p, nt v)
+{
+    if (p->op != OP_PARAM) nwc_fail("nt_assign: the target is not a parameter or state");
+    if (p->rank != v->rank || memcmp(p->shape, v->shape, sizeof(int64_t) * (size_t)p->rank)) {
+        char b1[128], b2[128];
+        nwc_fail("nt_assign %s: shape %s from %s", p->name, nwc_shape_str(p, b1, sizeof b1), nwc_shape_str(v, b2, sizeof b2));
+    }
+    if (v->dt != NT_F32) v = nt_cast(v, NT_F32);
+    for (int i = 0; i < nwc_cur.nas; i++)
+        if (nwc_cur.as[i].p == p) nwc_fail("nt_assign: %s assigned twice in one step", p->name);
+    if (nwc_cur.nas == nwc_cur.capas) {
+        nwc_cur.capas = nwc_cur.capas ? 2 * nwc_cur.capas : 16;
+        nwc_cur.as = realloc(nwc_cur.as, (size_t)nwc_cur.capas * sizeof *nwc_cur.as);
+        if (!nwc_cur.as) nwc_fail("out of memory");
+    }
+    nwc_cur.as[nwc_cur.nas++] = (nwc_assign){p, v};
+}
+
+/* ---- elementwise ---- */
+static nt unary(nwc_op op, nt x)
+{
+    nt_dtype dt = x->dt;
+    if (op != OP_NEG && op != OP_ABS && op != OP_RELU) {
+        if (dt != NT_F32) x = nt_cast(x, NT_F32);
+        dt = NT_F32;
+    }
+    return nwc_node(op, dt, x->rank, x->shape, 1, &x);
+}
+nt nt_neg(nt x) { return unary(OP_NEG, x); }
+nt nt_exp(nt x) { return unary(OP_EXP, x); }
+nt nt_log(nt x) { return unary(OP_LOG, x); }
+nt nt_sqrt(nt x) { return unary(OP_SQRT, x); }
+nt nt_recip(nt x) { return unary(OP_RECIP, x); }
+nt nt_relu(nt x) { return unary(OP_RELU, x); }
+nt nt_sigmoid(nt x) { return unary(OP_SIGMOID, x); }
+nt nt_tanh(nt x) { return unary(OP_TANH, x); }
+nt nt_abs(nt x) { return unary(OP_ABS, x); }
+nt nt_sin(nt x) { return unary(OP_SIN, x); }
+nt nt_cos(nt x) { return unary(OP_COS, x); }
+nt nt_floor(nt x) { return unary(OP_FLOOR, x); }
+nt nt_rsqrt(nt x) { return nt_recip(nt_sqrt(x)); }
+nt nt_square(nt x) { return nt_mul(x, x); }
+nt nt_silu(nt x) { return nt_mul(x, nt_sigmoid(x)); }
+nt nt_gelu(nt x)   /* the tanh form */
+{
+    nt u = nt_muls(nt_add(x, nt_muls(nt_mul(x, nt_square(x)), 0.044715)), 0.7978845608028654);
+    return nt_mul(nt_muls(x, 0.5), nt_adds(nt_tanh(u), 1.0));
+}
+
+nt nt_cast(nt x, nt_dtype dt)
+{
+    if (x->dt == dt) return x;
+    nt_node *t = nwc_node(OP_CAST, dt, x->rank, x->shape, 1, &x);
+    return t;
+}
+nt nt_quant(nt x, nt_fmt f)
+{
+    if (x->dt != NT_F32) x = nt_cast(x, NT_F32);
+    if (f == NT_FMT_MX4 && (x->rank == 0 || x->shape[x->rank - 1] % 32))
+        nwc_fail("nt_quant mx4: the last axis must be a multiple of 32");
+    nt_node *t = nwc_node(OP_QUANT, NT_F32, x->rank, x->shape, 1, &x);
+    t->a[0] = f;
+    return t;
+}
+
+static nt_dtype promote(nt_dtype a, nt_dtype b) { return a == NT_F32 || b == NT_F32 ? NT_F32 : a == NT_I32 || b == NT_I32 ? NT_I32 : NT_U8; }
+
+/* numpy broadcasting of n tensors to one shape, in place */
+static void broadcast(int n, nt *ts)
+{
+    int rank = 0;
+    for (int i = 0; i < n; i++) rank = ts[i]->rank > rank ? ts[i]->rank : rank;
+    int64_t shape[NT_MAXDIM];
+    for (int d = 0; d < rank; d++) {
+        int64_t s = 1;
+        for (int i = 0; i < n; i++) {
+            const int k = d - (rank - ts[i]->rank);
+            const int64_t v = k < 0 ? 1 : ts[i]->shape[k];
+            if (v != 1) {
+                if (s != 1 && s != v) {
+                    char b1[128], b2[128];
+                    nwc_fail("cannot broadcast %s and %s", nwc_shape_str(ts[0], b1, sizeof b1), nwc_shape_str(ts[i], b2, sizeof b2));
+                }
+                s = v;
+            }
+        }
+        shape[d] = s;
+    }
+    for (int i = 0; i < n; i++) ts[i] = nt_expand(ts[i], rank, shape);
+}
+
+static nt binary(nwc_op op, nt a, nt b)
+{
+    nt ts[2] = {a, b};
+    broadcast(2, ts);
+    nt_dtype dt = promote(a->dt, b->dt);
+    if (op == OP_DIV) dt = NT_F32;
+    for (int i = 0; i < 2; i++)
+        if (ts[i]->dt != dt) ts[i] = nt_cast(ts[i], dt);
+    return nwc_node(op, op == OP_LT || op == OP_EQ ? NT_U8 : dt, ts[0]->rank, ts[0]->shape, 2, ts);
+}
+nt nt_add(nt a, nt b) { return binary(OP_ADD, a, b); }
+nt nt_sub(nt a, nt b) { return binary(OP_SUB, a, b); }
+nt nt_mul(nt a, nt b) { return binary(OP_MUL, a, b); }
+nt nt_div(nt a, nt b) { return binary(OP_DIV, a, b); }
+nt nt_max(nt a, nt b) { return binary(OP_MAX, a, b); }
+nt nt_min(nt a, nt b) { return binary(OP_MIN, a, b); }
+nt nt_lt(nt a, nt b) { return binary(OP_LT, a, b); }
+nt nt_eq(nt a, nt b) { return binary(OP_EQ, a, b); }
+nt nt_gt(nt a, nt b) { return binary(OP_LT, b, a); }
+static nt not01(nt m) { return binary(OP_EQ, m, nt_full(NT_U8, 0, nullptr, 0)); }
+nt nt_le(nt a, nt b) { return not01(nt_lt(b, a)); }
+nt nt_ge(nt a, nt b) { return not01(nt_lt(a, b)); }
+nt nt_adds(nt x, double v) { return nt_add(x, nt_const(v)); }
+nt nt_muls(nt x, double v) { return nt_mul(x, nt_const(v)); }
+nt nt_pows(nt x, double p)
+{
+    if (p == 1) return x;
+    if (p == 2) return nt_square(x);
+    if (p == 0.5) return nt_sqrt(x);
+    if (p == -1) return nt_recip(x);
+    if (p == -0.5) return nt_rsqrt(x);
+    return nt_exp(nt_muls(nt_log(x), p));
+}
+nt nt_clamp(nt x, double lo, double hi) { return nt_min(nt_max(x, nt_const(lo)), nt_const(hi)); }
+
+nt nt_where(nt c, nt a, nt b)
+{
+    nt ts[3] = {c, a, b};
+    broadcast(3, ts);
+    const nt_dtype dt = promote(a->dt, b->dt);
+    for (int i = 1; i < 3; i++)
+        if (ts[i]->dt != dt) ts[i] = nt_cast(ts[i], dt);
+    return nwc_node(OP_WHERE, dt, ts[0]->rank, ts[0]->shape, 3, ts);
+}
+
+/* ---- reductions ---- */
+static nt drop_axes(nt t, unsigned axes)
+{
+    int64_t s[NT_MAXDIM];
+    int r = 0;
+    for (int i = 0; i < t->rank; i++)
+        if (!(axes >> i & 1)) s[r++] = t->shape[i];
+    return nt_reshape(t, r, s);
+}
+static nt reduce(nwc_op op, nt x, unsigned axes, int keepdim)
+{
+    if (x->rank < 32) axes &= (1u << x->rank) - 1;
+    int64_t s[NT_MAXDIM];
+    for (int i = 0; i < x->rank; i++) s[i] = axes >> i & 1 ? 1 : x->shape[i];
+    nt_node *t = x;
+    if (axes) {
+        if (op == OP_SUM && x->dt == NT_U8) x = nt_cast(x, NT_I32);
+        t = nwc_node(op, x->dt, x->rank, s, 1, &x);
+        t->a[0] = axes;
+    }
+    return keepdim ? t : drop_axes(t, axes);
+}
+nt nt_sum(nt x, unsigned axes, int keepdim) { return reduce(OP_SUM, x, axes, keepdim); }
+nt nt_amax(nt x, unsigned axes, int keepdim) { return reduce(OP_AMAX, x, axes, keepdim); }
+nt nt_mean(nt x, unsigned axes, int keepdim)
+{
+    int64_t n = 1;
+    for (int i = 0; i < x->rank; i++)
+        if (axes >> i & 1) n *= x->shape[i];
+    return nt_muls(nt_sum(nt_cast(x, NT_F32), axes, keepdim), 1.0 / (double)(n ? n : 1));
+}
+nt nt_sum_all(nt x) { return nt_sum(x, ~0u, 0); }
+nt nt_mean_all(nt x) { return nt_mean(x, ~0u, 0); }
+
+/* ---- movement ---- */
+nt nt_reshape(nt x, int rank, const int64_t *shape)
+{
+    int64_t s[NT_MAXDIM], n = 1;
+    int neg = -1;
+    if (rank > NT_MAXDIM) nwc_fail("nt_reshape: rank %d", rank);
+    for (int i = 0; i < rank; i++) {
+        s[i] = shape[i];
+        if (s[i] == -1) {
+            if (neg >= 0) nwc_fail("nt_reshape: two -1 entries");
+            neg = i;
+        } else n *= s[i];
+    }
+    if (neg >= 0) s[neg] = n ? nwc_numel(x) / n : 0, n *= s[neg];
+    if (n != nwc_numel(x)) nwc_fail("nt_reshape: %lld elements into %lld", (long long)nwc_numel(x), (long long)n);
+    if (rank == x->rank && !memcmp(s, x->shape, sizeof(int64_t) * (size_t)rank)) return x;
+    return nwc_node(OP_RESHAPE, x->dt, rank, s, 1, &x);
+}
+
+nt nt_permute(nt x, const int *perm)
+{
+    int64_t s[NT_MAXDIM];
+    unsigned seen = 0;
+    int id = 1;
+    for (int i = 0; i < x->rank; i++) {
+        if (perm[i] < 0 || perm[i] >= x->rank || seen >> perm[i] & 1) nwc_fail("nt_permute: not a permutation");
+        seen |= 1u << perm[i], s[i] = x->shape[perm[i]], id &= perm[i] == i;
+    }
+    if (id) return x;
+    nt_node *t = nwc_node(OP_PERMUTE, x->dt, x->rank, s, 1, &x);
+    for (int i = 0; i < x->rank; i++) t->a[i] = perm[i];
+    return t;
+}
+nt nt_transpose(nt x, int a, int b)
+{
+    int p[NT_MAXDIM];
+    if (a < 0) a += x->rank;
+    if (b < 0) b += x->rank;
+    for (int i = 0; i < x->rank; i++) p[i] = i;
+    p[a] = b, p[b] = a;
+    return nt_permute(x, p);
+}
+
+nt nt_expand(nt x, int rank, const int64_t *shape)
+{
+    if (rank < x->rank) nwc_fail("nt_expand: rank %d to %d", x->rank, rank);
+    if (rank > x->rank) {   /* leading ones first */
+        int64_t s[NT_MAXDIM];
+        const int k = rank - x->rank;
+        for (int i = 0; i < rank; i++) s[i] = i < k ? 1 : x->shape[i - k];
+        x = nt_reshape(x, rank, s);
+    }
+    int same = 1;
+    for (int i = 0; i < rank; i++) {
+        if (x->shape[i] != shape[i] && x->shape[i] != 1) {
+            char b[128];
+            nwc_fail("nt_expand: %s to dimension %lld at axis %d", nwc_shape_str(x, b, sizeof b), (long long)shape[i], i);
+        }
+        same &= x->shape[i] == shape[i];
+    }
+    return same ? x : nwc_node(OP_EXPAND, x->dt, rank, shape, 1, &x);
+}
+
+nt nt_slice(nt x, const int64_t *start, const int64_t *stop)
+{
+    int64_t s[NT_MAXDIM];
+    int whole = 1;
+    for (int i = 0; i < x->rank; i++) {
+        if (start[i] < 0 || start[i] > stop[i] || stop[i] > x->shape[i]) nwc_fail("nt_slice: [%lld, %lld) of %lld at axis %d",
+            (long long)start[i], (long long)stop[i], (long long)x->shape[i], i);
+        s[i] = stop[i] - start[i], whole &= s[i] == x->shape[i];
+    }
+    if (whole) return x;
+    nt_node *t = nwc_node(OP_SLICE, x->dt, x->rank, s, 1, &x);
+    for (int i = 0; i < x->rank; i++) t->a[i] = start[i], t->b[i] = stop[i];
+    return t;
+}
+
+nt nt_pad(nt x, const int64_t *lo, const int64_t *hi)
+{
+    int64_t s[NT_MAXDIM];
+    int none = 1;
+    for (int i = 0; i < x->rank; i++) {
+        if (lo[i] < 0 || hi[i] < 0) nwc_fail("nt_pad: negative padding");
+        s[i] = x->shape[i] + lo[i] + hi[i], none &= !lo[i] && !hi[i];
+    }
+    if (none) return x;
+    nt_node *t = nwc_node(OP_PAD, x->dt, x->rank, s, 1, &x);
+    for (int i = 0; i < x->rank; i++) t->a[i] = lo[i], t->b[i] = hi[i];
+    return t;
+}
+
+nt nt_flip(nt x, unsigned axes)
+{
+    if (x->rank < 32) axes &= (1u << x->rank) - 1;
+    if (!axes) return x;
+    nt_node *t = nwc_node(OP_FLIP, x->dt, x->rank, x->shape, 1, &x);
+    t->a[0] = axes;
+    return t;
+}
+
+nt nt_concat(int n, const nt *ts, int axis)
+{
+    if (n < 1) nwc_fail("nt_concat: no tensors");
+    const int r = ts[0]->rank;
+    if (axis < 0) axis += r;
+    int64_t total = 0;
+    for (int i = 0; i < n; i++) {
+        if (ts[i]->rank != r) nwc_fail("nt_concat: ranks differ");
+        for (int d = 0; d < r; d++)
+            if (d != axis && ts[i]->shape[d] != ts[0]->shape[d]) nwc_fail("nt_concat: shapes differ off axis %d", axis);
+        total += ts[i]->shape[axis];
+    }
+    nt acc = nullptr;
+    int64_t off = 0;
+    for (int i = 0; i < n; i++) {
+        int64_t lo[NT_MAXDIM] = {0}, hi[NT_MAXDIM] = {0};
+        lo[axis] = off, hi[axis] = total - off - ts[i]->shape[axis];
+        off += ts[i]->shape[axis];
+        nt p = nt_pad(ts[i], lo, hi);
+        acc = acc ? nt_add(acc, p) : p;
+    }
+    return acc;
+}
+
+nt nt_gather(nt src, nt idx)
+{
+    if (idx->dt == NT_F32) nwc_fail("nt_gather: real indices");
+    nt in[2] = {src, idx};
+    return nwc_node(OP_GATHER, src->dt, idx->rank, idx->shape, 2, in);
+}
+nt nt_scatter_add(nt idx, nt val, int64_t n)
+{
+    if (idx->dt == NT_F32) nwc_fail("nt_scatter_add: real indices");
+    if (idx->rank != val->rank || memcmp(idx->shape, val->shape, sizeof(int64_t) * (size_t)idx->rank))
+        nwc_fail("nt_scatter_add: index and value shapes differ");
+    if (val->dt != NT_F32) val = nt_cast(val, NT_F32);
+    nt in[2] = {idx, val};
+    nt_node *t = nwc_node(OP_SCATTER_ADD, NT_F32, 1, &n, 2, in);
+    t->a[0] = n;
+    return t;
+}
+
+/* ---- compute ---- */
+nt nt_matmul(nt a, nt b)
+{
+    if (a->rank < 1 || b->rank < 1) nwc_fail("nt_matmul: scalar operand");
+    const int va = a->rank == 1, vb = b->rank == 1;
+    if (va) a = nt_reshape(a, 2, (int64_t[]){1, a->shape[0]});
+    if (vb) b = nt_reshape(b, 2, (int64_t[]){b->shape[0], 1});
+    const int64_t M = a->shape[a->rank - 2], K = a->shape[a->rank - 1], N = b->shape[b->rank - 1];
+    if (b->shape[b->rank - 2] != K) {
+        char b1[128], b2[128];
+        nwc_fail("nt_matmul: %s x %s", nwc_shape_str(a, b1, sizeof b1), nwc_shape_str(b, b2, sizeof b2));
+    }
+    /* broadcast the batch axes */
+    const int br = (a->rank > b->rank ? a->rank : b->rank) - 2;
+    int64_t bs[NT_MAXDIM];
+    for (int d = 0; d < br; d++) {
+        const int ka = d - (br - (a->rank - 2)), kb = d - (br - (b->rank - 2));
+        const int64_t x = ka < 0 ? 1 : a->shape[ka], y = kb < 0 ? 1 : b->shape[kb];
+        if (x != y && x != 1 && y != 1) nwc_fail("nt_matmul: batch axes do not broadcast");
+        bs[d] = x == 1 ? y : x;
+    }
+    bs[br] = M, bs[br + 1] = K;
+    a = nt_expand(a, br + 2, bs);
+    bs[br] = K, bs[br + 1] = N;
+    b = nt_expand(b, br + 2, bs);
+    const nt_dtype dt = promote(a->dt, b->dt);
+    if (a->dt != dt) a = nt_cast(a, dt);
+    if (b->dt != dt) b = nt_cast(b, dt);
+    bs[br] = M, bs[br + 1] = N;
+    nt in[2] = {a, b};
+    nt t = nwc_node(OP_MATMUL, dt, br + 2, bs, 2, in);
+    if (va || vb) {   /* drop the axes the vectors had added */
+        int64_t s[NT_MAXDIM];
+        int r = 0;
+        for (int d = 0; d < br; d++) s[r++] = bs[d];
+        if (!va) s[r++] = M;
+        if (!vb) s[r++] = N;
+        t = nt_reshape(t, r, s);
+    }
+    return t;
+}
+
+/* the output extent of a conv along one axis */
+static int64_t conv_out(int64_t in, int k, int s, int p, int d) { return (in + 2 * p - d * (k - 1) - 1) / s + 1; }
+
+static void set_cv(nt_node *t, int nd, const int *stride, const int *pad, const int *dil, int groups)
+{
+    for (int i = 0; i < 3; i++) {
+        t->cv[i] = i < nd && stride ? stride[i] : 1;
+        t->cv[3 + i] = i < nd && pad ? pad[i] : 0;
+        t->cv[6 + i] = i < nd && dil ? dil[i] : 1;
+        if (t->cv[i] < 1 || t->cv[3 + i] < 0 || t->cv[6 + i] < 1) nwc_fail("nt_conv: stride %d pad %d dilation %d", t->cv[i], t->cv[3 + i], t->cv[6 + i]);
+    }
+    t->cv[9] = groups, t->cv[10] = nd;
+}
+
+nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int groups)
+{
+    const int nd = x->rank - 2;
+    if (nd < 1 || nd > 3 || w->rank != x->rank) nwc_fail("nt_conv: x rank %d, w rank %d (want 3 to 5, equal)", x->rank, w->rank);
+    if (groups < 1 || x->shape[1] != w->shape[1] * groups || w->shape[0] % groups)
+        nwc_fail("nt_conv: %lld input channels, weights [%lld][%lld], %d groups", (long long)x->shape[1], (long long)w->shape[0],
+                 (long long)w->shape[1], groups);
+    if (x->dt != NT_F32) x = nt_cast(x, NT_F32);
+    if (w->dt != NT_F32) w = nt_cast(w, NT_F32);
+    int64_t s[NT_MAXDIM] = {x->shape[0], w->shape[0]};
+    nt in[2] = {x, w};
+    nt_node *t = nwc_node(OP_CONV, NT_F32, x->rank, s, 2, in);
+    set_cv(t, nd, stride, pad, dil, groups);
+    for (int i = 0; i < nd; i++) {
+        t->shape[2 + i] = conv_out(x->shape[2 + i], (int)w->shape[2 + i], t->cv[i], t->cv[3 + i], t->cv[6 + i]);
+        if (t->shape[2 + i] < 1) nwc_fail("nt_conv: no output along spatial axis %d", i);
+    }
+    return t;
+}
+
+/* the gradients of a conv (grad.c): with respect to its input, from the output gradient g and the weights; with respect to
+   its weights, from the input x and g. f is the forward conv node, whose geometry they share. */
+nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w)
+{
+    nt in[2] = {g, w};
+    nt_node *t = nwc_node(OP_CONV_BWD_DATA, NT_F32, f->in[0]->rank, f->in[0]->shape, 2, in);
+    memcpy(t->cv, f->cv, sizeof t->cv);
+    return t;
+}
+nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g)
+{
+    nt in[2] = {x, g};
+    nt_node *t = nwc_node(OP_CONV_BWD_WEIGHT, NT_F32, f->in[1]->rank, f->in[1]->shape, 2, in);
+    memcpy(t->cv, f->cv, sizeof t->cv);
+    return t;
+}

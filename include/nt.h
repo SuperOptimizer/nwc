@@ -1,0 +1,135 @@
+#pragma once
+/* nt: the nwc tensor API. Every nt_* operation is lazy: it adds a node to the current step's graph and returns at once.
+   Nothing is computed until nt_step_end (or a host read, nt_read, which is a graph break). The graph of a step is what
+   nwc compiles; with NWC_REF=1 (and, until the JIT exists, always) the reference interpreter runs it in double precision.
+
+   Lifetimes: parameters and optimiser state (nt_param, nt_state) live until nt_free_all; every other tensor belongs to
+   the step it was made in and is invalid after nt_step_end.
+
+   Shapes are row-major, up to NT_MAXDIM dimensions. Binary operations broadcast numpy-style. A "real" tensor (NT_F32)
+   holds real numbers whose storage format the compiler chooses; nt_quant states a format explicitly. */
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum { NT_MAXDIM = 8 };
+
+typedef enum {
+    NT_F32,   /* real */
+    NT_I32,   /* integer */
+    NT_U8,    /* byte; comparisons give 0 / 1 in it */
+} nt_dtype;
+
+/* storage formats nt_quant rounds to (the value stays real) */
+typedef enum {
+    NT_FMT_BF16,
+    NT_FMT_F16,
+    NT_FMT_E4M3,   /* fp8, saturating to +-448 */
+    NT_FMT_E5M2,   /* fp8, saturating to +-57344 */
+    NT_FMT_MX4,    /* e2m1 values, one ue8m0 scale per 32 consecutive values of the last axis (which must be a multiple of 32) */
+} nt_fmt;
+
+typedef struct nt_node *nt;
+
+/* ---- steps ---- */
+void nt_step_begin(void);
+void nt_step_end(void);    /* realises every nt_out and nt_assign of the step, then frees the step's tensors */
+void nt_free_all(void);    /* frees everything, parameters included */
+
+/* ---- leaves ---- */
+nt nt_input(nt_dtype, int rank, const int64_t *shape, const void *data);   /* data: float, int32_t or uint8_t; copied */
+nt nt_param(const char *name, int rank, const int64_t *shape);             /* real, persistent, zero; trainable */
+nt nt_state(const char *name, int rank, const int64_t *shape);             /* real, persistent, zero; not trainable */
+void nt_param_set(nt p, const float *data);                                /* host values into a parameter or state */
+void nt_param_get(nt p, float *data);
+nt nt_const(double v);                                                     /* real scalar (rank 0) */
+nt nt_full(nt_dtype, int rank, const int64_t *shape, double v);
+nt nt_arange(int64_t n);                                                   /* I32 [n]: 0 .. n-1 */
+nt nt_rand(int rank, const int64_t *shape, uint64_t seed);                 /* real uniform [0, 1), a pure function of seed and index */
+
+/* initialisers for parameters, on the host, from a seed */
+void nt_init_normal(nt p, double std, uint64_t seed);
+void nt_init_uniform(nt p, double lo, double hi, uint64_t seed);
+void nt_init_he(nt p, int64_t fan_in, uint64_t seed);                      /* normal, std sqrt(2 / fan_in) */
+
+/* ---- reading ---- */
+int nt_rank(nt);
+int64_t nt_dim(nt, int axis);    /* a negative axis counts from the end */
+int64_t nt_numel(nt);
+nt_dtype nt_type(nt);
+void nt_out(nt, float *dst);     /* at nt_step_end, the values of t into dst (numel floats) */
+void nt_read(nt, float *dst);    /* now (a graph break) */
+double nt_item(nt);              /* nt_read of a one-element tensor */
+
+/* ---- elementwise ---- */
+nt nt_neg(nt), nt_exp(nt), nt_log(nt), nt_sqrt(nt), nt_rsqrt(nt), nt_recip(nt), nt_relu(nt), nt_sigmoid(nt), nt_tanh(nt),
+   nt_abs(nt), nt_sin(nt), nt_cos(nt), nt_floor(nt), nt_square(nt), nt_gelu(nt), nt_silu(nt);
+nt nt_add(nt, nt), nt_sub(nt, nt), nt_mul(nt, nt), nt_div(nt, nt), nt_max(nt, nt), nt_min(nt, nt);
+nt nt_lt(nt, nt), nt_le(nt, nt), nt_gt(nt, nt), nt_ge(nt, nt), nt_eq(nt, nt);   /* U8 0 / 1 */
+nt nt_where(nt cond, nt a, nt b);
+nt nt_adds(nt, double), nt_muls(nt, double), nt_pows(nt, double);
+nt nt_clamp(nt, double lo, double hi);
+nt nt_cast(nt, nt_dtype);            /* real to integer truncates toward zero */
+nt nt_quant(nt, nt_fmt);             /* round to nearest in the format; the gradient passes straight through */
+
+/* ---- reductions (axes: bit i = axis i; keepdim 0 drops the reduced axes) ---- */
+nt nt_sum(nt, unsigned axes, int keepdim);
+nt nt_amax(nt, unsigned axes, int keepdim);
+nt nt_mean(nt, unsigned axes, int keepdim);
+nt nt_sum_all(nt);
+nt nt_mean_all(nt);
+
+/* ---- movement ---- */
+nt nt_reshape(nt, int rank, const int64_t *shape);   /* one entry may be -1 */
+nt nt_permute(nt, const int *perm);                   /* output axis i is input axis perm[i] */
+nt nt_transpose(nt, int a, int b);
+nt nt_expand(nt, int rank, const int64_t *shape);     /* broadcast to shape */
+nt nt_slice(nt, const int64_t *start, const int64_t *stop);
+nt nt_pad(nt, const int64_t *lo, const int64_t *hi);  /* zeros */
+nt nt_flip(nt, unsigned axes);
+nt nt_concat(int n, const nt *ts, int axis);
+nt nt_gather(nt src, nt idx);                         /* out[i] = src.flat[idx[i]], shape of idx (I32) */
+nt nt_scatter_add(nt idx, nt val, int64_t n);         /* real [n]: out[idx[i]] += val[i] */
+
+/* ---- compute ---- */
+nt nt_matmul(nt a, nt b);   /* [..., M, K] x [..., K, N]; batch axes broadcast; a 1-D operand is a row / column */
+/* x [N][Ci][spatial nd], w [Co][Ci / groups][k nd]; nd = rank - 2 in 1..3; per spatial axis stride, padding (both sides)
+   and dilation; null arrays mean 1, 0, 1 */
+nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int groups);
+
+/* ---- autodiff ---- */
+/* gradients of the scalar loss with respect to wrt[0..n-1], into g[0..n-1] (zeros where loss does not depend on one) */
+void nt_grad(nt loss, int n, const nt *wrt, nt *g);
+/* at nt_step_end, after every value of the step is computed, p takes the value of v (p is a parameter or state) */
+void nt_assign(nt p, nt v);
+
+/* ---- library: layers, losses, optimisers (lib/) ---- */
+nt nt_linear(nt x, nt w, nt b);                   /* x [..., in] w [in][out] b [out] or null */
+nt nt_softmax(nt, int axis);
+nt nt_log_softmax(nt, int axis);
+nt nt_logsumexp(nt, int axis, int keepdim);
+nt nt_cross_entropy(nt logits, nt labels);        /* logits [..., C], labels I32 [...]: per-item loss [...] */
+nt nt_mse(nt a, nt b);                            /* mean of squares, scalar */
+nt nt_layer_norm(nt x, nt g, nt b, double eps);   /* over the last axis; g, b [C] or null */
+nt nt_group_norm(nt x, int groups, nt g, nt b, double eps);   /* x [N][C][...]; g, b [C] or null */
+nt nt_attention(nt q, nt k, nt v, nt mask);       /* [..., S, D]; softmax(q k^T / sqrt D + mask) v; mask additive or null */
+
+typedef struct {
+    int kind;   /* NT_SGD, NT_ADAMW */
+    double lr, momentum, beta1, beta2, eps, wd;
+    int n;
+    nt *p, *m, *v;
+    int64_t t;
+} nt_opt;
+enum { NT_SGD, NT_ADAMW };
+void nt_opt_init(nt_opt *, int kind, int n, const nt *params);   /* defaults: lr 1e-3, momentum 0, betas .9 .999, eps 1e-8, wd 0 */
+void nt_opt_step(nt_opt *, const nt *grads);                     /* builds the update as nt_assign of each parameter */
+void nt_opt_free(nt_opt *);
+void nt_ema(int n, const nt *params, const nt *avg, double decay);
+
+#ifdef __cplusplus
+}
+#endif

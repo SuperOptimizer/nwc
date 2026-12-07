@@ -1,0 +1,279 @@
+/* The reference interpreter: every node in double, one plain loop nest per op. The oracle every compiled kernel is
+   compared with; written to be obviously right, not fast. */
+#include <float.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include "nwc.h"
+#include "../third_party/ultra/mx.h"
+
+uint64_t nwc_hash(uint64_t seed, uint64_t i)
+{
+    uint64_t z = seed ^ (i + 1) * 0x9e3779b97f4a7c15ull;   /* splitmix64 of the pair */
+    z = (z ^ z >> 30) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ z >> 27) * 0x94d049bb133111ebull;
+    return z ^ z >> 31;
+}
+
+/* round to nearest even into a float format of mbits fraction bits, least normal exponent emin and largest finite value
+   maxv; sat: values beyond maxv become +-maxv (fp8), else they overflow to infinity (bf16, f16) */
+static double qround(double v, int mbits, int emin, double maxv, int sat)
+{
+    if (!fp_isfinite(v) || v == 0) return v;
+    const double a = fabs(v);
+    int e;
+    frexp(a, &e);   /* a = f 2^e, f in [0.5, 1): the leading bit has weight 2^(e - 1) */
+    e -= 1;
+    if (e < emin) e = emin;
+    const double q = ldexp(1.0, e - mbits);
+    double r = nearbyint(a / q) * q;
+    if (r > maxv) r = sat ? maxv : HUGE_VAL;
+    return v < 0 ? -r : r;
+}
+double nwc_quant(double v, int fmt)
+{
+    switch (fmt) {
+    case NT_FMT_BF16: return qround(v, 7, -126, 0x1.fep127, 0);
+    case NT_FMT_F16: return qround(v, 10, -14, 65504.0, 0);
+    case NT_FMT_E4M3: return qround(v, 3, -6, 448.0, 1);
+    case NT_FMT_E5M2: return qround(v, 2, -14, 57344.0, 1);
+    }
+    nwc_fail("nwc_quant: format %d", fmt);
+}
+
+static void strides(const nt_node *t, int64_t *st)
+{
+    int64_t s = 1;
+    for (int i = t->rank - 1; i >= 0; i--) st[i] = s, s *= t->shape[i];
+}
+static void unravel(int64_t f, const nt_node *t, int64_t *ix)
+{
+    for (int i = t->rank - 1; i >= 0; i--) ix[i] = t->shape[i] ? f % t->shape[i] : 0, f = t->shape[i] ? f / t->shape[i] : 0;
+}
+
+static double un(nwc_op op, double x)
+{
+    switch (op) {
+    case OP_NEG: return -x;
+    case OP_EXP: return exp(x);
+    case OP_LOG: return log(x);
+    case OP_SQRT: return sqrt(x);
+    case OP_RECIP: return 1.0 / x;
+    case OP_RELU: return x > 0 ? x : 0;
+    case OP_SIGMOID: return 1.0 / (1.0 + exp(-x));
+    case OP_TANH: return tanh(x);
+    case OP_ABS: return fabs(x);
+    case OP_SIN: return sin(x);
+    case OP_COS: return cos(x);
+    case OP_FLOOR: return floor(x);
+    default: nwc_fail("un: %s", nwc_op_name[op]);
+    }
+}
+static double bin(nwc_op op, double a, double b)
+{
+    switch (op) {
+    case OP_ADD: return a + b;
+    case OP_SUB: return a - b;
+    case OP_MUL: return a * b;
+    case OP_DIV: return a / b;
+    case OP_MAX: return a >= b ? a : b;
+    case OP_MIN: return a <= b ? a : b;
+    case OP_LT: return a < b;
+    case OP_EQ: return a == b;
+    default: nwc_fail("bin: %s", nwc_op_name[op]);
+    }
+}
+static double cast(double v, nt_dtype dt)
+{
+    if (dt == NT_F32) return v;
+    const double t = fp_isfinite(v) ? trunc(v) : 0;   /* a non-finite value casts to 0 */
+    if (dt == NT_I32) return t > 2147483647.0 ? 2147483647.0 : t < -2147483648.0 ? -2147483648.0 : t;
+    const double m = fmod(t, 256.0);
+    return m < 0 ? m + 256 : m;   /* U8: modulo 256, as C converts an integer to unsigned char */
+}
+
+/* the three conv loops share one walk over (n, co, output position, ci, tap) */
+static void conv_walk(const nt_node *t, const nt_node *x, const nt_node *w, const nt_node *y, const double *xv, const double *wv,
+                      const double *yv, double *out, int mode)
+{
+    const int nd = t->cv[10], G = t->cv[9];
+    int64_t xs[3] = {1, 1, 1}, ks[3] = {1, 1, 1}, os[3] = {1, 1, 1};
+    int s[3] = {1, 1, 1}, p[3] = {0, 0, 0}, d[3] = {1, 1, 1};
+    for (int i = 0; i < nd; i++) {
+        const int j = 3 - nd + i;
+        xs[j] = x->shape[2 + i], ks[j] = w->shape[2 + i], os[j] = y->shape[2 + i];
+        s[j] = t->cv[i], p[j] = t->cv[3 + i], d[j] = t->cv[6 + i];
+    }
+    const int64_t N = x->shape[0], Ci = x->shape[1], Co = w->shape[0], Cig = w->shape[1], Cog = Co / G;
+    const int64_t XV = xs[0] * xs[1] * xs[2], KV = ks[0] * ks[1] * ks[2], OV = os[0] * os[1] * os[2];
+    for (int64_t n = 0; n < N; n++)
+        for (int64_t co = 0; co < Co; co++) {
+            const int64_t g = co / Cog;
+            for (int64_t o0 = 0; o0 < os[0]; o0++)
+                for (int64_t o1 = 0; o1 < os[1]; o1++)
+                    for (int64_t o2 = 0; o2 < os[2]; o2++) {
+                        const int64_t oi = (n * Co + co) * OV + (o0 * os[1] + o1) * os[2] + o2;
+                        double acc = 0;
+                        for (int64_t ci = 0; ci < Cig; ci++) {
+                            const int64_t xc = (n * Ci + g * Cig + ci) * XV, wc = (co * Cig + ci) * KV;
+                            for (int64_t k0 = 0; k0 < ks[0]; k0++) {
+                                const int64_t i0 = o0 * s[0] - p[0] + k0 * d[0];
+                                if (i0 < 0 || i0 >= xs[0]) continue;
+                                for (int64_t k1 = 0; k1 < ks[1]; k1++) {
+                                    const int64_t i1 = o1 * s[1] - p[1] + k1 * d[1];
+                                    if (i1 < 0 || i1 >= xs[1]) continue;
+                                    for (int64_t k2 = 0; k2 < ks[2]; k2++) {
+                                        const int64_t i2 = o2 * s[2] - p[2] + k2 * d[2];
+                                        if (i2 < 0 || i2 >= xs[2]) continue;
+                                        const int64_t xi = xc + (i0 * xs[1] + i1) * xs[2] + i2, wi = wc + (k0 * ks[1] + k1) * ks[2] + k2;
+                                        if (mode == 0) acc += xv[xi] * wv[wi];
+                                        else if (mode == 1) out[xi] += yv[oi] * wv[wi];
+                                        else out[wi] += yv[oi] * xv[xi];
+                                    }
+                                }
+                            }
+                        }
+                        if (mode == 0) out[oi] = acc;
+                    }
+        }
+}
+
+static void eval(nt_node *t)
+{
+    const int64_t n = nwc_numel(t);
+    double *o = t->val = calloc((size_t)(n ? n : 1), sizeof(double));
+    if (!o) nwc_fail("out of memory (%lld values)", (long long)n);
+    nt_node *x = t->nin ? t->in[0] : nullptr;
+    const double *xv = x ? x->val : nullptr, *yv = t->nin > 1 ? t->in[1]->val : nullptr;
+    int64_t ix[NT_MAXDIM], st[NT_MAXDIM];
+    switch (t->op) {
+    case OP_INPUT: case OP_PARAM: nwc_fail("eval: a leaf without a value");
+    case OP_CONST: for (int64_t i = 0; i < n; i++) o[i] = cast(t->c, t->dt); break;
+    case OP_ARANGE: for (int64_t i = 0; i < n; i++) o[i] = (double)i; break;
+    case OP_RAND: for (int64_t i = 0; i < n; i++) o[i] = (double)(nwc_hash((uint64_t)t->a[0], (uint64_t)i) >> 11) * 0x1p-53; break;
+    case OP_NEG: case OP_EXP: case OP_LOG: case OP_SQRT: case OP_RECIP: case OP_RELU: case OP_SIGMOID: case OP_TANH: case OP_ABS:
+    case OP_SIN: case OP_COS: case OP_FLOOR:
+        for (int64_t i = 0; i < n; i++) o[i] = un(t->op, xv[i]);
+        break;
+    case OP_CAST: for (int64_t i = 0; i < n; i++) o[i] = cast(xv[i], t->dt); break;
+    case OP_QUANT:
+        if (t->a[0] == NT_FMT_MX4) {
+            for (int64_t b = 0; b < n; b += 32) {
+                float v[32];
+                for (int j = 0; j < 32; j++) v[j] = (float)xv[b + j];
+                mx4_qdq(v, 0, 0, 0);
+                for (int j = 0; j < 32; j++) o[b + j] = v[j];
+            }
+        } else
+            for (int64_t i = 0; i < n; i++) o[i] = nwc_quant(xv[i], (int)t->a[0]);
+        break;
+    case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MAX: case OP_MIN: case OP_LT: case OP_EQ:
+        for (int64_t i = 0; i < n; i++) o[i] = cast(bin(t->op, xv[i], yv[i]), t->dt);
+        break;
+    case OP_WHERE: {
+        const double *bv = t->in[2]->val;
+        for (int64_t i = 0; i < n; i++) o[i] = xv[i] != 0 ? yv[i] : bv[i];
+        break;
+    }
+    case OP_SUM: case OP_AMAX: {
+        strides(t, st);
+        if (t->op == OP_AMAX)
+            for (int64_t i = 0; i < n; i++) o[i] = -DBL_MAX;
+        for (int64_t i = 0, m = nwc_numel(x); i < m; i++) {
+            unravel(i, x, ix);
+            int64_t f = 0;
+            for (int d = 0; d < t->rank; d++) f += (t->a[0] >> d & 1 ? 0 : ix[d]) * st[d];
+            if (t->op == OP_SUM) o[f] += xv[i];
+            else if (xv[i] > o[f]) o[f] = xv[i];
+        }
+        break;
+    }
+    case OP_RESHAPE: memcpy(o, xv, (size_t)n * sizeof(double)); break;
+    case OP_PERMUTE: case OP_EXPAND: case OP_SLICE: case OP_PAD: case OP_FLIP: {
+        int64_t xst[NT_MAXDIM];
+        strides(x, xst);
+        for (int64_t i = 0; i < n; i++) {
+            unravel(i, t, ix);
+            int64_t f = 0, in = 1;
+            for (int d = 0; d < t->rank; d++) {
+                int64_t k = ix[d];
+                switch (t->op) {
+                case OP_PERMUTE: f += k * xst[t->a[d]]; continue;
+                case OP_EXPAND: k = x->shape[d] == 1 ? 0 : k; break;
+                case OP_SLICE: k += t->a[d]; break;
+                case OP_PAD: k -= t->a[d], in &= k >= 0 && k < x->shape[d]; break;
+                default: k = t->a[0] >> d & 1 ? x->shape[d] - 1 - k : k; break;
+                }
+                f += k * xst[d];
+            }
+            o[i] = in ? xv[f] : 0;
+        }
+        break;
+    }
+    case OP_GATHER: {
+        const int64_t m = nwc_numel(x);
+        for (int64_t i = 0; i < n; i++) {
+            const int64_t k = (int64_t)yv[i];
+            if (k < 0 || k >= m) nwc_fail("gather: index %lld of %lld", (long long)k, (long long)m);
+            o[i] = xv[k];
+        }
+        break;
+    }
+    case OP_SCATTER_ADD:
+        for (int64_t i = 0, m = nwc_numel(x); i < m; i++) {
+            const int64_t k = (int64_t)xv[i];
+            if (k < 0 || k >= n) nwc_fail("scatter_add: index %lld of %lld", (long long)k, (long long)n);
+            o[k] += yv[i];
+        }
+        break;
+    case OP_MATMUL: {
+        const int r = t->rank;
+        const int64_t M = t->shape[r - 2], N = t->shape[r - 1], K = x->shape[r - 1], B = n / (M * N ? M * N : 1);
+        for (int64_t b = 0; b < B; b++)
+            for (int64_t i = 0; i < M; i++)
+                for (int64_t j = 0; j < N; j++) {
+                    double s = 0;
+                    for (int64_t k = 0; k < K; k++) s += xv[(b * M + i) * K + k] * yv[(b * K + k) * N + j];
+                    o[(b * M + i) * N + j] = s;
+                }
+        break;
+    }
+    case OP_CONV: conv_walk(t, x, t->in[1], t, xv, yv, nullptr, o, 0); break;
+    case OP_CONV_BWD_DATA: conv_walk(t, t, t->in[1], x, nullptr, yv, xv, o, 1); break;     /* in: g, w; out: gx */
+    case OP_CONV_BWD_WEIGHT: conv_walk(t, x, t, t->in[1], xv, nullptr, yv, o, 2); break;   /* in: x, g; out: gw */
+    case OP_COUNT: break;
+    }
+}
+
+static int by_id(const void *a, const void *b)
+{
+    const uint64_t x = (*(nt_node *const *)a)->id, y = (*(nt_node *const *)b)->id;
+    return (x > y) - (x < y);
+}
+
+void nwc_ref_run(int n, nt_node *const *roots)
+{
+    size_t cap = 256, top = 0, nl = 0;
+    nt_node **stack = malloc(cap * sizeof *stack), **list = malloc(cap * sizeof *list);
+    if (!stack || !list) nwc_fail("out of memory");
+    /* every unrealised node the roots need; a node is marked by a non-null val of a 1-byte sentinel until it is computed */
+    static double mark;
+    for (int i = 0; i < n; i++) stack[top++] = roots[i];
+    while (top) {
+        nt_node *t = stack[--top];
+        if (t->val) continue;
+        t->val = &mark;
+        if (nl == cap || top + 3 >= cap) {
+            cap *= 2;
+            stack = realloc(stack, cap * sizeof *stack), list = realloc(list, cap * sizeof *list);
+            if (!stack || !list) nwc_fail("out of memory");
+        }
+        list[nl++] = t;
+        for (int i = 0; i < t->nin; i++)
+            if (!t->in[i]->val) stack[top++] = t->in[i];
+    }
+    qsort(list, nl, sizeof *list, by_id);   /* inputs are always made before their users */
+    for (size_t i = 0; i < nl; i++) list[i]->val = nullptr;
+    for (size_t i = 0; i < nl; i++) eval(list[i]);
+    free(stack), free(list);
+}
