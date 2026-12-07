@@ -306,11 +306,26 @@ static void split(xpool *x, int f, const int64_t *e, int n, int *c)
 }
 static int flat_of(xpool *x, const int *c, const nt_node *t) { return flat(x, c, t); }
 
+/* a conv's k on the GPU = tap C + c (taps outer, channel inner: a k tile within one tap when its size divides C; the CPU
+   keeps c outer, its packing reads taps contiguously); e: C, taps;
+   c[0] the channel, c[1..] the taps */
+static void ksplit_taps(xpool *x, int f, const int64_t *e, int nd, int *c)
+{
+    int64_t o[4];
+    int r[4];
+    for (int i = 0; i < nd; i++) o[i] = e[1 + i];
+    o[nd] = e[0];
+    split(x, f, o, nd + 1, r);
+    c[0] = r[nd];
+    for (int i = 0; i < nd; i++) c[1 + i] = r[i];
+}
+
 static void gemm_kernel(lw *L, nt_node *t)
 {
     kern *k = L->k;
     xpool *x = &k->p;
     k->kind = K_GEMM;
+    const int gpu = L->p->backend == BK_GPU;
     if (t->op == OP_MATMUL) {
         const int R = t->rank;
         k->gb = prodd(t->shape, 0, R - 2), k->gm = t->shape[R - 2], k->gn = t->shape[R - 1], k->gk = t->in[0]->shape[R - 1];
@@ -351,7 +366,8 @@ static void gemm_kernel(lw *L, nt_node *t)
         /* conv: m co, n (img, o), k (ci, t); weight grad: m co, n (ci, t), k (img, o) */
         const int nidx = t->op == OP_CONV ? vn : vk, kidx = t->op == OP_CONV ? vk : vn;
         ke[0] = Cig;
-        split(x, kidx, ke, 1 + nd, tc);   /* tc[0] ci, tc[1..] taps */
+        if (t->op == OP_CONV && gpu) ksplit_taps(x, kidx, ke, nd, tc);
+        else split(x, kidx, ke, 1 + nd, tc);   /* tc[0] ci, tc[1..] taps */
         split(x, nidx, oe, 1 + nd, oc);   /* oc[0] image, oc[1..] output position */
         const int co = x_bin(x, B_ADD, x_bin(x, B_MUL, vb, x_ci(x, Cog)), vm);
         ix[0] = oc[0], ix[1] = x_bin(x, B_ADD, x_bin(x, B_MUL, vb, x_ci(x, Cig)), tc[0]);
@@ -373,7 +389,8 @@ static void gemm_kernel(lw *L, nt_node *t)
     }
     /* data gradient: m ci, n (img, i), k (co, t); g read at o = (i + p - t d) / s where that divides */
     ke[0] = Cog;
-    split(x, vk, ke, 1 + nd, tc);
+    if (gpu) ksplit_taps(x, vk, ke, nd, tc);
+    else split(x, vk, ke, 1 + nd, tc);
     split(x, vn, xe, 1 + nd, oc);   /* oc: image, input position */
     const int co = x_bin(x, B_ADD, x_bin(x, B_MUL, vb, x_ci(x, Cog)), tc[0]);
     iy[0] = oc[0], iy[1] = co;

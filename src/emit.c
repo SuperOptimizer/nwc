@@ -718,57 +718,177 @@ static void emit_c_gemm(sbuf *b, const jprog *p, int ki)
 static void unroll_note(sbuf *b) { (void)b; }
 
 /* the global -> shared loads of one operand: e over rows x BK, order 1 walks k fastest. Each thread loads the same
-   (row, k offset) pairs every k step, so when they are few (cnt) the parts of the operand's expression that do not
-   depend on k (the row's coordinates, its base address, its bounds) are computed once before the k loop (ld_pre) into
-   registers h<tag><node>_<j>, and the loop (ld_loop) evaluates only the rest */
+   (row, k offset) pairs every k step, so when they are few (cnt) the load is rewritten with k = h BK + kk (h the
+   k tile, kk the offset in it: fresh variables vh, vk) and its nodes split three ways: those free of h are computed
+   once per (thread, j) before the k loop (ld_pre) into registers h<tag><node>_<j> (the row and kk are fixed there),
+   those on h alone once per k step, and only those on h and (the row or kk) per element (ld_loop) */
 typedef struct {
     const kern *k;
-    int root, rows, bk, ord, nthr, cnt;
+    int root, rows, bk, ord, nthr, cnt, vh, vk, n, lit;   /* n: the pool size its arrays cover; lit: kk = j (one row a thread) */
     const char *rv, *row0, *tag;
     int64_t rext;
-    char *u, *dep, *fr;   /* reached, depends on v3, frontier (hoisted and used in the loop) */
+    char *u, *lv, *it, *fr, *sp;   /* reached, level (0 pre, 1 per k step, 2 per element), computed per k step, frontier,
+                                      per element: 1 a range test, 2 a select of a load, 3 folded into one of those */
 } ldop;
 
-static void ld_init(ldop *o, const kern *k, int root, int rows, int bk, int ord, int nthr, const char *rv, const char *row0, int64_t rext,
-                    const char *tag)
+static int ld_ch(const xn *x, int c)
 {
-    *o = (ldop){k, root, rows, bk, ord, nthr, 0, rv, row0, tag, rext, nullptr, nullptr, nullptr};
-    const int n = k->p.n;
-    o->u = calloc((size_t)n + 1, 1), o->dep = calloc((size_t)n + 1, 1), o->fr = calloc((size_t)n + 1, 1);
-    mark_reach(k, root, o->u);
-    for (int e = 0; e < n; e++) {   /* children come before parents */
-        const xn *x = &k->p.x[e];
-        char d = 0;
-        switch (x->k) {
-        case X_VAR: d = x->a == 3; break;
-        case X_LOAD: case X_RAND: d = o->dep[x->b]; break;
-        case X_UN: case X_CAST: case X_QUANT: d = o->dep[x->a]; break;
-        case X_BIN: d = o->dep[x->a] | o->dep[x->b]; break;
-        case X_SEL: d = o->dep[x->a] | o->dep[x->b] | o->dep[x->c]; break;
-        default: break;
-        }
-        o->dep[e] = d;
+    switch (x->k) {
+    case X_LOAD: case X_RAND: return c ? -1 : x->b;
+    case X_UN: case X_CAST: case X_QUANT: return c ? -1 : x->a;
+    case X_BIN: return c == 0 ? x->a : c == 1 ? x->b : -1;
+    case X_SEL: return c == 0 ? x->a : c == 1 ? x->b : x->c;
+    default: return -1;
     }
-    int nf = 0;
-    for (int e = 0; e < n; e++) {
-        if (!o->u[e] || !o->dep[e]) continue;
-        const xn *x = &k->p.x[e];
-        const int ch[3] = {x->k == X_LOAD || x->k == X_RAND ? x->b : x->a, x->k == X_BIN || x->k == X_SEL ? x->b : -1, x->k == X_SEL ? x->c : -1};
-        for (int c = 0; c < 3; c++) {
-            if (x->k == X_CF || x->k == X_CI || x->k == X_VAR) break;
-            const int q = ch[c];
-            if (q < 0 || o->dep[q]) continue;
-            const int qk = k->p.x[q].k;
-            if (qk == X_CF || qk == X_CI || qk == X_VAR) continue;
-            nf += !o->fr[q], o->fr[q] = 1;
-        }
-    }
-    if (rows * bk % nthr == 0 && rows * bk / nthr <= 32 && nf * (rows * bk / nthr) <= 96 && o->dep[root]) o->cnt = rows * bk / nthr;
 }
-static void ld_free(ldop *o) { free(o->u), free(o->dep), free(o->fr); }
+
+/* the level of every node: 1 on vh (and in lit mode vk), 2 also on the row or vk, 0 on neither */
+static void ld_levels(const xpool *p, int vh, int vk, int rvi, int lit, char *lv)
+{
+    char *dh = calloc((size_t)p->n + 1, 1), *dr = calloc((size_t)p->n + 1, 1);
+    for (int e = 0; e < p->n; e++) {   /* children come before parents */
+        const xn *x = &p->x[e];
+        if (x->k == X_VAR) dh[e] = x->a == vh || x->a == 3 || (lit && x->a == vk), dr[e] = x->a == rvi || x->a == vk || x->a == 3;
+        for (int c = 0; c < 3; c++) {
+            const int q = ld_ch(x, c);
+            if (q >= 0) dh[e] |= dh[q], dr[e] |= dr[q];
+        }
+        lv[e] = dh[e] ? dr[e] ? 2 : 1 : 0;
+    }
+    free(dh), free(dr);
+}
+
+/* the expression rebuilt with each integer sum regrouped by level, ((level 1 terms) + (level 0 terms + constant)) +
+   level 2 terms, so the parts on h alone and those before the loop are each one hoisted value */
+typedef struct { xpool *p; const char *lv; int *m; } ldra;
+static int ld_flat(const xpool *p, int e, int *lf, int nl)
+{
+    const xn *x = &p->x[e];
+    if (x->k == X_BIN && x->op == B_ADD && x->ty == TY_I && nl < 60) return ld_flat(p, x->b, lf, ld_flat(p, x->a, lf, nl));
+    lf[nl] = e;
+    return nl + 1;
+}
+static int ld_add(xpool *p, int a, int b) { return a < 0 ? b : b < 0 ? a : x_node(p, (xn){.k = X_BIN, .ty = TY_I, .op = B_ADD, .a = a, .b = b}); }
+static int ld_ra(ldra *R, int e)
+{
+    if (R->m[e] >= 0) return R->m[e];
+    xn x = R->p->x[e];
+    int r = e;
+    if (x.k == X_BIN && x.op == B_ADD && x.ty == TY_I) {
+        int lf[64], g[3] = {-1, -1, -1};
+        const int nl = ld_flat(R->p, e, lf, 0);
+        int64_t c = 0;
+        for (int i = 0; i < nl; i++) {
+            if (R->p->x[lf[i]].k == X_CI) {
+                c += R->p->x[lf[i]].i;
+                continue;
+            }
+            const int l = R->lv[lf[i]], t = ld_ra(R, lf[i]);
+            g[l] = ld_add(R->p, g[l], t);
+        }
+        if (c) {
+            const int l = g[0] >= 0 ? 0 : g[1] >= 0 ? 1 : 2;
+            g[l] = ld_add(R->p, g[l], x_ci(R->p, c));
+        }
+        r = ld_add(R->p, ld_add(R->p, g[1], g[0]), g[2]);
+    } else if (x.k != X_CF && x.k != X_CI && x.k != X_VAR) {
+        if (x.k == X_LOAD || x.k == X_RAND) x.b = ld_ra(R, x.b);
+        else {
+            x.a = ld_ra(R, x.a);
+            if (x.k == X_BIN || x.k == X_SEL) x.b = ld_ra(R, x.b);
+            if (x.k == X_SEL) x.c = ld_ra(R, x.c);
+        }
+        r = x_node(R->p, x);
+    }
+    return R->m[e] = r;
+}
+
+static void ld_init(ldop *o, const kern *k, int root, int rows, int bk, int ord, int nthr, int rvi, const char *rv, const char *row0,
+                    int64_t rext, const char *tag)
+{
+    *o = (ldop){k, root, rows, bk, ord, nthr, 0, -1, -1, 0, 0, rv, row0, tag, rext, nullptr, nullptr, nullptr, nullptr, nullptr};
+    const int per = rows * bk / nthr;
+    if (rows * bk % nthr || per > 32) return;
+    /* fresh variables per BK, so nodes hash-consed with the bounds of one tile size never meet another's */
+    int lg = 0;
+    while (lg < 7 && (1 << lg) < bk) lg++;
+    xpool *p = (xpool *)&k->p;
+    const int vh = 4 + 2 * lg, vk = vh + 1;
+    p->vext[vh] = (k->gk + bk - 1) / bk, p->vext[vk] = bk;
+    const int lit = !ord && nthr == rows;
+    int r = x_subst(p, root, 3, x_bin(p, B_ADD, x_bin(p, B_MUL, x_var(p, vh), x_ci(p, bk)), x_var(p, vk)));
+    {
+        const int n1 = p->n;
+        char *lv = calloc((size_t)n1 + 1, 1);
+        int *m = malloc(((size_t)n1 + 1) * sizeof *m);
+        for (int e = 0; e < n1; e++) m[e] = -1;
+        ld_levels(p, vh, vk, rvi, lit, lv);
+        r = ld_ra(&(ldra){p, lv, m}, r);
+        free(lv), free(m);
+    }
+    const int n = p->n;
+    o->u = calloc((size_t)n + 1, 1), o->lv = calloc((size_t)n + 1, 1), o->it = calloc((size_t)n + 1, 1), o->fr = calloc((size_t)n + 1, 1);
+    mark_reach(k, r, o->u);
+    ld_levels(p, vh, vk, rvi, lit, o->lv);
+    if (o->lv[r] != 2) return;
+    for (int e = 0; e < n; e++)
+        if (o->u[e] && o->lv[e] == 2)
+            for (int c = 0; c < 3; c++) {
+                const int q = ld_ch(&p->x[e], c);
+                if (q >= 0 && o->lv[q] == 1) mark_reach(k, q, o->it);
+            }
+    int nf = 0;
+    for (int e = 0; e < n; e++)
+        if (o->u[e] && o->lv[e] == 2)
+            for (int c = 0; c < 3; c++) {
+                const int q = ld_ch(&p->x[e], c);
+                if (q < 0 || o->lv[q] || o->it[q]) continue;
+                const int qk = p->x[q].k;
+                if (qk == X_CF || qk == X_CI || qk == X_VAR) continue;
+                nf += !o->fr[q], o->fr[q] = 1;
+            }
+    /* per element, -1 < x && x < n is one unsigned compare, and a select of a load (clamped into bounds) loads only
+       where it is kept */
+    o->sp = calloc((size_t)n + 1, 1);
+    int *nu = calloc((size_t)n + 1, sizeof *nu);
+    for (int e = 0; e < n; e++)
+        if (o->u[e])
+            for (int c = 0; c < 3; c++)
+                if (ld_ch(&p->x[e], c) >= 0) nu[ld_ch(&p->x[e], c)]++;
+    for (int e = 0; e < n; e++) {
+        const xn *x = &p->x[e];
+        if (!o->u[e] || o->lv[e] != 2 || (x->k != X_BIN && x->k != X_SEL)) continue;
+        const int one2a = nu[x->a] == 1 && o->lv[x->a] == 2, one2b = nu[x->b] == 1 && o->lv[x->b] == 2;
+        if (x->k == X_BIN && x->op == B_AND && one2a && one2b) {
+            const xn *A = &p->x[x->a], *B = &p->x[x->b];
+            if (A->k == X_BIN && A->op == B_LT && B->k == X_BIN && B->op == B_LT && A->b == B->a && p->x[A->a].k == X_CI && p->x[A->a].i == -1 &&
+                p->x[B->b].k == X_CI && p->x[B->b].i > 0)
+                o->sp[e] = 1, o->sp[x->a] = o->sp[x->b] = 3;
+        }
+        if (x->k == X_SEL && x->ty == TY_F && one2b && p->x[x->b].k == X_LOAD && p->x[x->b].ty == TY_F) {
+            o->sp[e] = 2, o->sp[x->b] = 3;
+            const int i = p->x[x->b].b;
+            const xn *mn = &p->x[i], *mx = mn->k == X_BIN && mn->op == B_MIN ? &p->x[mn->a] : nullptr;
+            if (mx && nu[i] == 1 && o->lv[i] == 2 && mx->k == X_BIN && mx->op == B_MAX && nu[mn->a] == 1 && o->lv[mn->a] == 2 &&
+                p->x[mx->b].k == X_CI && p->x[mx->b].i == 0)
+                o->sp[i] = o->sp[mn->a] = 3;
+        }
+    }
+    free(nu);
+    /* lit: the row is the thread's for every j and kk the literal j, so what depends on kk is folded per element and
+       what is hoisted is one set of registers */
+    if (nf * (lit ? 1 : per) <= 96) o->cnt = per, o->root = r, o->vh = vh, o->vk = vk, o->n = n, o->lit = lit;
+}
+static void ld_free(ldop *o) { free(o->u), free(o->lv), free(o->it), free(o->fr), free(o->sp); }
+
+static const char *ld_ty(const xn *x) { return x->ty == TY_F ? "float" : x->lo >= INT32_MIN && x->hi <= INT32_MAX ? "int" : "int64_t"; }
 
 static void ld_rk(sbuf *b, const ldop *o, int j, int ind)
 {
+    if (o->lit) {
+        sb(b, "%*sconst int kk = %d, rr = threadIdx.x;\n", ind, "", j);
+        return;
+    }
     sb(b, "%*sconst int e = threadIdx.x + %d;\n", ind, "", j * o->nthr);
     if (o->ord) sb(b, "%*sconst int kk = e %% %d, rr = e / %d;\n", ind, "", o->bk, o->bk);
     else sb(b, "%*sconst int rr = e %% %d, kk = e / %d;\n", ind, "", o->rows, o->rows);
@@ -778,17 +898,18 @@ static void ld_pre(sbuf *b, const ldop *o)
 {
     if (!o->cnt) return;
     const kern *k = o->k;
-    for (int e = 0; e < k->p.n; e++)
+    for (int e = 0; e < o->n; e++)
         if (o->fr[e])
-            for (int j = 0; j < o->cnt; j++) sb(b, "    %s h%s%d_%d;\n", k->p.x[e].ty == TY_F ? "float" : "int64_t", o->tag, e, j);
-    for (int j = 0; j < o->cnt; j++) {
+            for (int j = 0; j < (o->lit ? 1 : o->cnt); j++) sb(b, "    %s h%s%d_%d;\n", ld_ty(&k->p.x[e]), o->tag, e, j);
+    for (int j = 0; j < (o->lit ? 1 : o->cnt); j++) {
         sb(b, "    {\n");
         ld_rk(b, o, j, 8);
         /* past the edge the row is clamped (its loads stay in bounds); the loop masks it */
-        sb(b, "        const int64_t %s = %s + rr < %lldll ? %s + rr : %lldll;\n", o->rv, o->row0, (long long)o->rext, o->row0, (long long)(o->rext - 1));
-        for (int e = 0; e < k->p.n; e++)
-            if (o->u[e] && !o->dep[e]) stmt(b, k, e, 8);
-        for (int e = 0; e < k->p.n; e++)
+        sb(b, "        const int64_t %s = %s + rr < %lldll ? %s + rr : %lldll, v%d = kk;\n", o->rv, o->row0, (long long)o->rext, o->row0,
+           (long long)(o->rext - 1), o->vk);
+        for (int e = 0; e < o->n; e++)
+            if (o->u[e] && !o->lv[e]) stmt(b, k, e, 8);
+        for (int e = 0; e < o->n; e++)
             if (o->fr[e]) sb(b, "        h%s%d_%d = t%d;\n", o->tag, e, j, e);
         sb(b, "    }\n");
     }
@@ -809,22 +930,35 @@ static void ld_loop(sbuf *b, const ldop *o, const char *store)
         sb(b, "        }\n");
         return;
     }
+    sb(b, "        {\n            const int v%d = (int)(k0 / %d);\n", o->vh, o->bk);
+    for (int e = 0; e < o->n; e++)
+        if (o->it[e]) stmt(b, k, e, 12);
     for (int j = 0; j < o->cnt; j++) {
         sb(b, "        {\n");
         ld_rk(b, o, j, 12);
-        sb(b, "            const int64_t %s = %s + rr, v3 = k0 + kk;\n            float val = 0.0f;\n", o->rv, o->row0);
+        sb(b, "            const int64_t %s = %s + rr, v3 = k0 + kk, v%d = kk;\n            float val = 0.0f;\n", o->rv, o->row0, o->vk);
         sb(b, "            if (%s < %lldll && v3 < kend) {\n", o->rv, (long long)o->rext);
-        for (int e = 0; e < k->p.n; e++)
-            if (o->fr[e]) sb(b, "                const %s t%d = h%s%d_%d;\n", k->p.x[e].ty == TY_F ? "float" : "int64_t", e, o->tag, e, j);
-        for (int e = 0; e < k->p.n; e++) {
-            if (!o->u[e] || o->fr[e]) continue;
-            const int kd = k->p.x[e].k;
-            if (o->dep[e] || kd == X_CF || kd == X_CI || kd == X_VAR) stmt(b, k, e, 16);
+        for (int e = 0; e < o->n; e++)
+            if (o->fr[e]) sb(b, "                const %s t%d = h%s%d_%d;\n", ld_ty(&k->p.x[e]), e, o->tag, e, o->lit ? 0 : j);
+        for (int e = 0; e < o->n; e++) {
+            if (!o->u[e] || o->fr[e] || o->it[e] || o->sp[e] == 3) continue;
+            const xn *x = &k->p.x[e];
+            if (o->sp[e] == 1) {
+                const xn *v = &k->p.x[k->p.x[x->a].b];
+                const int w = v->lo >= INT32_MIN && v->hi <= INT32_MAX;
+                sb(b, "                const int t%d = (%s)t%d < %lldu;\n", e, w ? "uint32_t" : "uint64_t", k->p.x[x->a].b,
+                   (long long)k->p.x[k->p.x[x->b].b].i);
+            } else if (o->sp[e] == 2) {
+                const xn *l = &k->p.x[x->b];
+                const int i = o->sp[l->b] == 3 ? k->p.x[k->p.x[l->b].a].a : l->b;
+                sb(b, "                const float t%d = t%d ? b%d[t%d] : t%d;\n", e, x->a, l->a, i, x->c);
+            } else if (o->lv[e] == 2 || x->k == X_CF || x->k == X_CI || x->k == X_VAR) stmt(b, k, e, 16);
         }
         sb(b, "                val = t%d;\n            }\n", o->root);
         sb(b, "%s", store);
         sb(b, "        }\n");
     }
+    sb(b, "        }\n");
 }
 
 void nwc_gemm_grid(const kern *k, const gcfg *c, unsigned grid[3], unsigned block[3])
@@ -856,8 +990,8 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
         for (int i = 0; i < TM; i++)
             for (int j = 0; j < TN; j++) sb(b, "    float c%d_%d = 0.0f;\n", i, j);
         ldop la, lb;
-        ld_init(&la, k, k->ga, BM, BK, c->aord, NT, "v1", "m0", k->gm, "a");
-        ld_init(&lb, k, k->gbx, BN, BK, c->bord, NT, "v2", "n0", k->gn, "b");
+        ld_init(&la, k, k->ga, BM, BK, c->aord, NT, 1, "v1", "m0", k->gm, "a");
+        ld_init(&lb, k, k->gbx, BN, BK, c->bord, NT, 2, "v2", "n0", k->gn, "b");
         ld_pre(b, &la), ld_pre(b, &lb);
         sb(b, "    for (int64_t k0 = kbeg; k0 < kend; k0 += %d) {\n", BK);
         ld_loop(b, &la, "            As[kk][rr] = val;\n");
@@ -896,8 +1030,8 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     for (int i = 0; i < MT; i++)
         for (int j = 0; j < NTL; j++) sb(b, "    float d%d_%d_0 = 0.f, d%d_%d_1 = 0.f, d%d_%d_2 = 0.f, d%d_%d_3 = 0.f;\n", i, j, i, j, i, j, i, j);
     ldop la, lb;
-    ld_init(&la, k, k->ga, BM, BK, c->aord, 32 * NW, "v1", "m0", k->gm, "a");
-    ld_init(&lb, k, k->gbx, BN, BK, c->bord, 32 * NW, "v2", "n0", k->gn, "b");
+    ld_init(&la, k, k->ga, BM, BK, c->aord, 32 * NW, 1, "v1", "m0", k->gm, "a");
+    ld_init(&lb, k, k->gbx, BN, BK, c->bord, 32 * NW, 2, "v2", "n0", k->gn, "b");
     ld_pre(b, &la), ld_pre(b, &lb);
     sb(b, "    for (int64_t k0 = kbeg; k0 < kend; k0 += %d) {\n", BK);
     const char *cv = bf ? "            { uint32_t u = nwc_bits(val); u = (u & 0x7fffffffu) > 0x7f800000u ? u : u + 0x7fffu + (u >> 16 & 1u); %s[rr][kk] = (uint16_t)(u >> 16); }\n"
