@@ -73,7 +73,7 @@ static void sb(sbuf *b, const char *fmt, ...)
 
 static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, sbuf *b)
 {
-    sb(b, "b%d;", backend);
+    sb(b, "b%d;g%s;", backend, backend == BK_GPU && getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "f32");
     for (int i = 0; i < g->n; i++) {
         const nt_node *t = g->list[i];
         sb(b, "%d:%d:", t->op, t->dt);
@@ -287,6 +287,111 @@ static void conv_kernel(lw *L, nt_node *t)
     }
 }
 
+/* matmul and the three convs as one implicit GEMM: A and B are their operands' fused expressions, read through the
+   (b, m, k) and (b, k, n) coordinates; nothing like im2col is ever stored */
+static int64_t prodd(const int64_t *s, int a, int b)
+{
+    int64_t n = 1;
+    for (int i = a; i < b; i++) n *= s[i];
+    return n;
+}
+/* coordinates of a flat index f over extents e[0..n-1] */
+static void split(xpool *x, int f, const int64_t *e, int n, int *c)
+{
+    int64_t s = 1;
+    for (int d = n - 1; d >= 0; d--) {
+        c[d] = x_bin(x, B_MOD, x_bin(x, B_DIV, f, x_ci(x, s)), x_ci(x, e[d]));
+        s *= e[d];
+    }
+}
+static int flat_of(xpool *x, const int *c, const nt_node *t) { return flat(x, c, t); }
+
+static void gemm_kernel(lw *L, nt_node *t)
+{
+    kern *k = L->k;
+    xpool *x = &k->p;
+    k->kind = K_GEMM;
+    if (t->op == OP_MATMUL) {
+        const int R = t->rank;
+        k->gb = prodd(t->shape, 0, R - 2), k->gm = t->shape[R - 2], k->gn = t->shape[R - 1], k->gk = t->in[0]->shape[R - 1];
+    } else {
+        const int nd = t->cv[10], G = t->cv[9];
+        const nt_node *W = t->op == OP_CONV_BWD_WEIGHT ? t : t->in[1];
+        const nt_node *Y = t->op == OP_CONV ? t : t->op == OP_CONV_BWD_DATA ? t->in[0] : t->in[1];
+        const nt_node *X = t->op == OP_CONV ? t->in[0] : t->op == OP_CONV_BWD_DATA ? t : t->in[0];
+        const int64_t Cig = W->shape[1], Cog = W->shape[0] / G, KV = prodd(W->shape, 2, 2 + nd), N = X->shape[0];
+        const int64_t OV = prodd(Y->shape, 2, 2 + nd), XV = prodd(X->shape, 2, 2 + nd);
+        k->gb = G;
+        if (t->op == OP_CONV) k->gm = Cog, k->gn = N * OV, k->gk = Cig * KV;
+        else if (t->op == OP_CONV_BWD_DATA) k->gm = Cig, k->gn = N * XV, k->gk = Cog * KV;
+        else k->gm = Cog, k->gn = Cig * KV, k->gk = N * OV;
+    }
+    k->p.vext[0] = k->gb, k->p.vext[1] = k->gm, k->p.vext[2] = k->gn, k->p.vext[3] = k->gk;
+    const int vb = x_var(x, 0), vm = x_var(x, 1), vn = x_var(x, 2), vk = x_var(x, 3);
+    int ia[NT_MAXDIM], ib[NT_MAXDIM], io[NT_MAXDIM];
+    if (t->op == OP_MATMUL) {
+        const int R = t->rank;
+        split(x, vb, t->shape, R - 2, io);
+        for (int d = 0; d < R - 2; d++) ia[d] = ib[d] = io[d];
+        ia[R - 2] = vm, ia[R - 1] = vk, ib[R - 2] = vk, ib[R - 1] = vn, io[R - 2] = vm, io[R - 1] = vn;
+        k->ga = expr(L, t->in[0], ia, 0), k->gbx = expr(L, t->in[1], ib, 0), k->gout = flat_of(x, io, t);
+        return;
+    }
+    const int nd = t->cv[10];
+    const nt_node *W = t->op == OP_CONV_BWD_WEIGHT ? t : t->in[1];
+    const nt_node *Y = t->op == OP_CONV ? t : t->op == OP_CONV_BWD_DATA ? t->in[0] : t->in[1];
+    const nt_node *X = t->op == OP_CONV ? t->in[0] : t->op == OP_CONV_BWD_DATA ? t : t->in[0];
+    const int64_t Cig = W->shape[1], Cog = W->shape[0] / t->cv[9];
+    int64_t ke[4] = {0}, oe[4] = {X->shape[0]}, xe[4] = {X->shape[0]};
+    for (int i = 0; i < nd; i++) ke[1 + i] = W->shape[2 + i], oe[1 + i] = Y->shape[2 + i], xe[1 + i] = X->shape[2 + i];
+    /* tap coordinates t[i], output position o[i], input position: o s - p + t d */
+    int tc[4], oc[4], ok = x_ci(x, 1);
+    int ix[NT_MAXDIM], iw[NT_MAXDIM], iy[NT_MAXDIM];
+    if (t->op == OP_CONV || t->op == OP_CONV_BWD_WEIGHT) {
+        /* conv: m co, n (img, o), k (ci, t); weight grad: m co, n (ci, t), k (img, o) */
+        const int nidx = t->op == OP_CONV ? vn : vk, kidx = t->op == OP_CONV ? vk : vn;
+        ke[0] = Cig;
+        split(x, kidx, ke, 1 + nd, tc);   /* tc[0] ci, tc[1..] taps */
+        split(x, nidx, oe, 1 + nd, oc);   /* oc[0] image, oc[1..] output position */
+        const int co = x_bin(x, B_ADD, x_bin(x, B_MUL, vb, x_ci(x, Cog)), vm);
+        ix[0] = oc[0], ix[1] = x_bin(x, B_ADD, x_bin(x, B_MUL, vb, x_ci(x, Cig)), tc[0]);
+        iw[0] = co, iw[1] = tc[0];
+        iy[0] = oc[0], iy[1] = co;
+        for (int i = 0; i < nd; i++) {
+            const int pos = x_bin(x, B_ADD, x_bin(x, B_MUL, oc[1 + i], x_ci(x, t->cv[i])),
+                                  x_bin(x, B_SUB, x_bin(x, B_MUL, tc[1 + i], x_ci(x, t->cv[6 + i])), x_ci(x, t->cv[3 + i])));
+            ix[2 + i] = pos, iw[2 + i] = tc[1 + i], iy[2 + i] = oc[1 + i];
+            ok = x_bin(x, B_AND, ok, x_bin(x, B_AND, x_bin(x, B_LT, x_ci(x, -1), pos), x_bin(x, B_LT, pos, x_ci(x, X->shape[2 + i]))));
+        }
+        const int xv = x_sel(x, ok, expr(L, t->in[0], ix, 0), x_cf(x, 0));
+        if (t->op == OP_CONV) {
+            k->ga = expr(L, t->in[1], iw, 0), k->gbx = xv, k->gout = flat_of(x, iy, t);
+        } else {
+            k->ga = expr(L, t->in[1], iy, 0), k->gbx = xv, k->gout = flat_of(x, iw, t);
+        }
+        return;
+    }
+    /* data gradient: m ci, n (img, i), k (co, t); g read at o = (i + p - t d) / s where that divides */
+    ke[0] = Cog;
+    split(x, vk, ke, 1 + nd, tc);
+    split(x, vn, xe, 1 + nd, oc);   /* oc: image, input position */
+    const int co = x_bin(x, B_ADD, x_bin(x, B_MUL, vb, x_ci(x, Cog)), tc[0]);
+    iy[0] = oc[0], iy[1] = co;
+    iw[0] = co, iw[1] = vm;
+    ix[0] = oc[0], ix[1] = x_bin(x, B_ADD, x_bin(x, B_MUL, vb, x_ci(x, Cig)), vm);
+    for (int i = 0; i < nd; i++) {
+        const int s = t->cv[i];
+        const int tp = x_bin(x, B_SUB, x_bin(x, B_ADD, oc[1 + i], x_ci(x, t->cv[3 + i])), x_bin(x, B_MUL, tc[1 + i], x_ci(x, t->cv[6 + i])));
+        const int o = x_bin(x, B_DIV, tp, x_ci(x, s));
+        iy[2 + i] = o, iw[2 + i] = tc[1 + i], ix[2 + i] = oc[1 + i];
+        ok = x_bin(x, B_AND, ok, x_bin(x, B_AND, x_bin(x, B_LT, x_ci(x, -1), tp), x_bin(x, B_LT, o, x_ci(x, Y->shape[2 + i]))));
+        if (s > 1) ok = x_bin(x, B_AND, ok, x_bin(x, B_EQ, x_bin(x, B_MOD, tp, x_ci(x, s)), x_ci(x, 0)));
+    }
+    k->ga = expr(L, t->in[1], iw, 0);
+    k->gbx = x_sel(x, ok, expr(L, t->in[0], iy, 0), x_cf(x, 0));
+    k->gout = flat_of(x, ix, t);
+}
+
 static void build_kernel(lw *L, nt_node *t, int out)
 {
     jprog *p = L->p;
@@ -309,7 +414,17 @@ static void build_kernel(lw *L, nt_node *t, int out)
         k->root = expr(L, t->in[0], j, 0);
         break;
     }
-    case OP_MATMUL: {
+    case OP_MATMUL: case OP_CONV: case OP_CONV_BWD_DATA: case OP_CONV_BWD_WEIGHT:
+        if (t->dt == NT_F32 && !getenv("NWC_NO_GEMM")) {
+            gemm_kernel(L, t);
+            break;
+        }
+        if (t->op != OP_MATMUL) {
+            k->kind = K_MAP;
+            conv_kernel(L, t);
+            break;
+        }
+        {
         const int R = t->rank;
         k->kind = K_MAP, k->redop = R_SUM, k->rank = R, k->nred = 1;
         memcpy(k->shape, t->shape, sizeof k->shape);
@@ -320,11 +435,7 @@ static void build_kernel(lw *L, nt_node *t, int out)
         ia[R - 2] = x_var(x, R - 2), ia[R - 1] = x_var(x, R), ib[R - 2] = x_var(x, R), ib[R - 1] = x_var(x, R - 1);
         k->root = x_bin(x, B_MUL, expr(L, t->in[0], ia, 0), expr(L, t->in[1], ib, 0));
         break;
-    }
-    case OP_CONV: case OP_CONV_BWD_DATA: case OP_CONV_BWD_WEIGHT:
-        k->kind = K_MAP;
-        conv_kernel(L, t);
-        break;
+        }
     case OP_SCATTER_ADD: {
         nt_node *idx = t->in[0];
         k->kind = K_SCATTER, k->rank = idx->rank;
@@ -410,5 +521,5 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
 void nwc_prog_free(jprog *p)
 {
     for (int i = 0; i < p->nk; i++) x_free(&p->k[i].p);
-    free(p->k), free(p->slot), free(p->root), free(p->key), free(p->cfn), free(p->ptx), free(p);
+    free(p->k), free(p->slot), free(p->root), free(p->key), free(p->cfn), free(p->ptx), free(p->cfg), free(p);
 }

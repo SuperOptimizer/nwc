@@ -80,6 +80,7 @@ static const char prelude[] =
     "    float m = nwc_float((uint32_t)(127 - e) << 23), sc = nwc_float((uint32_t)(e + 127) << 23);\n"
     "    for (int i = 0; i < 32; i++) out[i] = nwc_e2m1_dec(nwc_e2m1(v[i] * m)) * sc; }\n";
 
+static const char cpu_gemm_prelude[];
 static const char *ctype(nt_dtype dt) { return dt == NT_F32 ? "float" : dt == NT_I32 ? "int32_t" : "uint8_t"; }
 
 /* ---- levels: the loop each expression node belongs in ---- */
@@ -292,9 +293,13 @@ static void acc_add(sbuf *b, const kern *k, int root, int ind)
     else sb(b, "%*sacc = t%d > acc ? t%d : acc;\n", ind, "", root, root);
 }
 
+static void emit_c_gemm(sbuf *b, const jprog *p, int ki);
+static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, const char *name);
+
 static void emit_c_kernel(sbuf *b, const jprog *p, int ki)
 {
     const kern *k = &p->k[ki];
+    if (k->kind == K_GEMM) { emit_c_gemm(b, p, ki); return; }
     int sl[256];
     const int ns = kslots(p, k, sl);
     sb(b, "static void k%d(void *const *B, int64_t lo, int64_t hi) {\n", ki);
@@ -363,7 +368,7 @@ char *nwc_emit_c(const jprog *p)
            "#define sinf nwc_libm.sinf\n#define cosf nwc_libm.cosf\n#define floorf nwc_libm.floorf\n#define truncf nwc_libm.truncf\n"
            "#define rintf nwc_libm.rintf\n"
            "#define F static inline\n%s\n"
-           "#define fabsf(x) nwc_float(nwc_bits(x) & 0x7fffffffu)\n", prelude);
+           "#define fabsf(x) nwc_float(nwc_bits(x) & 0x7fffffffu)\n%s", prelude, cpu_gemm_prelude);
     for (int i = 0; i < p->nk; i++) emit_c_kernel(&b, p, i);
     sb(&b, "void (*const nwc_kernels[])(void *const *, int64_t, int64_t) = {");
     for (int i = 0; i < p->nk; i++) sb(&b, "k%d, ", i);
@@ -380,6 +385,12 @@ int nwc_cu_blockred(const kern *k)
 static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
 {
     const kern *k = &p->k[ki];
+    if (k->kind == K_GEMM) {
+        char name[32];
+        snprintf(name, sizeof name, "k%d", ki);
+        emit_cu_gemm_body(b, p, ki, &p->cfg[ki], name);
+        return;
+    }
     int sl[256];
     const int ns = kslots(p, k, sl);
     sb(b, "extern \"C\" __global__ void k%d(", ki);
@@ -459,3 +470,264 @@ char *nwc_emit_cu(const jprog *p)
 
 /* exported for the runtime */
 int nwc_kslots(const jprog *p, const kern *k, int *s) { return kslots(p, k, s); }
+
+/* ======== GEMM kernels ======== */
+
+/* the statements of the subexpression at root, in a block of their own (so names t<id> never collide), its value t<root> */
+static void mark_reach(const kern *k, int e, char *u)
+{
+    if (e < 0 || u[e]) return;
+    u[e] = 1;
+    const xn *x = &k->p.x[e];
+    switch (x->k) {
+    case X_LOAD: case X_RAND: mark_reach(k, x->b, u); break;
+    case X_UN: case X_CAST: case X_QUANT: mark_reach(k, x->a, u); break;
+    case X_BIN: mark_reach(k, x->a, u), mark_reach(k, x->b, u); break;
+    case X_SEL: mark_reach(k, x->a, u), mark_reach(k, x->b, u), mark_reach(k, x->c, u); break;
+    default: break;
+    }
+}
+static void emit_sub(sbuf *b, const kern *k, int root, int ind)
+{
+    char *u = calloc((size_t)k->p.n + 1, 1);
+    mark_reach(k, root, u);
+    for (int e = 0; e < k->p.n; e++)
+        if (u[e]) stmt(b, k, e, ind);
+    free(u);
+}
+
+/* ---- CPU: tasks of MC x NB outputs; B packed KC x NB, A packed KC x 6, an AVX2 6 x 16 microkernel ---- */
+enum { G_MC = 96, G_KC = 256, G_MR = 6 };
+int nwc_c_gemm_nb(const kern *k)
+{
+    const int64_t mt = (k->gm + G_MC - 1) / G_MC, t64 = k->gb * mt * ((k->gn + 63) / 64);
+    return t64 >= 3 * nwc_threads() ? 64 : 16;
+}
+int64_t nwc_c_gemm_tasks(const kern *k)
+{
+    const int nb = nwc_c_gemm_nb(k);
+    return k->gb * ((k->gm + G_MC - 1) / G_MC) * ((k->gn + nb - 1) / nb);
+}
+
+static const char cpu_gemm_prelude[] =
+    "#include <immintrin.h>\n"
+    /* c[6][NB] (row stride NB) += a[kc][6] b[kc][NB], over 16-column panels */
+    "static inline void nwc_ukr(int64_t kc, const float *a, const float *b, float *c, int nb) {\n"
+    "    for (int j = 0; j < nb; j += 16) {\n"
+    "        __m256 c00 = _mm256_loadu_ps(c + 0 * nb + j), c01 = _mm256_loadu_ps(c + 0 * nb + j + 8);\n"
+    "        __m256 c10 = _mm256_loadu_ps(c + 1 * nb + j), c11 = _mm256_loadu_ps(c + 1 * nb + j + 8);\n"
+    "        __m256 c20 = _mm256_loadu_ps(c + 2 * nb + j), c21 = _mm256_loadu_ps(c + 2 * nb + j + 8);\n"
+    "        __m256 c30 = _mm256_loadu_ps(c + 3 * nb + j), c31 = _mm256_loadu_ps(c + 3 * nb + j + 8);\n"
+    "        __m256 c40 = _mm256_loadu_ps(c + 4 * nb + j), c41 = _mm256_loadu_ps(c + 4 * nb + j + 8);\n"
+    "        __m256 c50 = _mm256_loadu_ps(c + 5 * nb + j), c51 = _mm256_loadu_ps(c + 5 * nb + j + 8);\n"
+    "        const float *bp = b + j;\n"
+    "        for (int64_t k = 0; k < kc; k++, bp += nb) {\n"
+    "            const __m256 b0 = _mm256_loadu_ps(bp), b1 = _mm256_loadu_ps(bp + 8);\n"
+    "            const float *ap = a + 6 * k;\n"
+    "            __m256 x = _mm256_broadcast_ss(ap + 0); c00 = _mm256_fmadd_ps(x, b0, c00); c01 = _mm256_fmadd_ps(x, b1, c01);\n"
+    "            x = _mm256_broadcast_ss(ap + 1); c10 = _mm256_fmadd_ps(x, b0, c10); c11 = _mm256_fmadd_ps(x, b1, c11);\n"
+    "            x = _mm256_broadcast_ss(ap + 2); c20 = _mm256_fmadd_ps(x, b0, c20); c21 = _mm256_fmadd_ps(x, b1, c21);\n"
+    "            x = _mm256_broadcast_ss(ap + 3); c30 = _mm256_fmadd_ps(x, b0, c30); c31 = _mm256_fmadd_ps(x, b1, c31);\n"
+    "            x = _mm256_broadcast_ss(ap + 4); c40 = _mm256_fmadd_ps(x, b0, c40); c41 = _mm256_fmadd_ps(x, b1, c41);\n"
+    "            x = _mm256_broadcast_ss(ap + 5); c50 = _mm256_fmadd_ps(x, b0, c50); c51 = _mm256_fmadd_ps(x, b1, c51);\n"
+    "        }\n"
+    "        _mm256_storeu_ps(c + 0 * nb + j, c00); _mm256_storeu_ps(c + 0 * nb + j + 8, c01);\n"
+    "        _mm256_storeu_ps(c + 1 * nb + j, c10); _mm256_storeu_ps(c + 1 * nb + j + 8, c11);\n"
+    "        _mm256_storeu_ps(c + 2 * nb + j, c20); _mm256_storeu_ps(c + 2 * nb + j + 8, c21);\n"
+    "        _mm256_storeu_ps(c + 3 * nb + j, c30); _mm256_storeu_ps(c + 3 * nb + j + 8, c31);\n"
+    "        _mm256_storeu_ps(c + 4 * nb + j, c40); _mm256_storeu_ps(c + 4 * nb + j + 8, c41);\n"
+    "        _mm256_storeu_ps(c + 5 * nb + j, c50); _mm256_storeu_ps(c + 5 * nb + j + 8, c51);\n"
+    "    }\n"
+    "}\n";
+
+static void emit_c_gemm(sbuf *b, const jprog *p, int ki)
+{
+    const kern *k = &p->k[ki];
+    int sl[256];
+    const int ns = kslots(p, k, sl), NB = nwc_c_gemm_nb(k);
+    const long long M = k->gm, N = k->gn, K = k->gk, nmt = (k->gm + G_MC - 1) / G_MC, nnt = (k->gn + NB - 1) / NB;
+    sb(b, "static void k%d(void *const *B, int64_t lo, int64_t hi) {\n", ki);
+    for (int i = 0; i < ns; i++) sb(b, "    %s *const b%d = (%s *)B[%d];\n", ctype(p->slot[sl[i]].dt), sl[i], ctype(p->slot[sl[i]].dt), sl[i]);
+    sb(b, "    float bp[%d * %d] __attribute__((aligned(32))), ap[%d * %d] __attribute__((aligned(32))), cb[%d * %d] __attribute__((aligned(32)));\n",
+       G_KC, NB, G_KC, G_MR, G_MC, NB);
+    sb(b, "    for (int64_t task = lo; task < hi; task++) {\n");
+    sb(b, "        const int64_t v0 = task / %lldll, mt = task / %lldll %% %lldll, nt = task %% %lldll;\n", nmt * nnt, nnt, nmt, nnt);
+    sb(b, "        const int64_t m0 = mt * %d, n0 = nt * %d;\n", G_MC, NB);
+    sb(b, "        const int mc = m0 + %d <= %lldll ? %d : (int)(%lldll - m0), nc = n0 + %d <= %lldll ? %d : (int)(%lldll - n0);\n", G_MC, M,
+       G_MC, M, NB, N, NB, N);
+    sb(b, "        for (int i = 0; i < %d * %d; i++) cb[i] = 0;\n", G_MC, NB);
+    sb(b, "        for (int64_t k0 = 0; k0 < %lldll; k0 += %d) {\n", K, G_KC);
+    sb(b, "            const int kc = k0 + %d <= %lldll ? %d : (int)(%lldll - k0);\n", G_KC, K, G_KC, K);
+    /* pack B */
+    sb(b, "            for (int kk = 0; kk < kc; kk++) {\n                const int64_t v3 = k0 + kk;\n");
+    sb(b, "                for (int j = 0; j < %d; j++) {\n                    const int64_t v2 = n0 + j;\n                    float val = 0.0f;\n", NB);
+    sb(b, "                    if (j < nc) {\n");
+    emit_sub(b, k, k->gbx, 24);
+    sb(b, "                        val = t%d;\n                    }\n                    bp[kk * %d + j] = val;\n                }\n            }\n", k->gbx, NB);
+    /* A blocks of 6 rows */
+    sb(b, "            for (int i0 = 0; i0 < mc; i0 += 6) {\n");
+    sb(b, "                for (int kk = 0; kk < kc; kk++) {\n                    const int64_t v3 = k0 + kk;\n");
+    sb(b, "                    for (int i = 0; i < 6; i++) {\n                        const int64_t v1 = m0 + i0 + i;\n                        float val = 0.0f;\n");
+    sb(b, "                        if (i0 + i < mc) {\n");
+    emit_sub(b, k, k->ga, 28);
+    sb(b, "                            val = t%d;\n                        }\n                        ap[kk * 6 + i] = val;\n                    }\n                }\n", k->ga);
+    sb(b, "                nwc_ukr(kc, ap, bp, cb + i0 * %d, %d);\n            }\n        }\n", NB, NB);
+    /* store */
+    sb(b, "        for (int i = 0; i < mc; i++) {\n            const int64_t v1 = m0 + i;\n");
+    sb(b, "            for (int j = 0; j < nc; j++) {\n                const int64_t v2 = n0 + j;\n");
+    emit_sub(b, k, k->gout, 16);
+    sb(b, "                b%d[t%d] = cb[i * %d + j];\n            }\n        }\n    }\n}\n", k->out, k->gout, NB);
+}
+
+/* ---- GPU ---- */
+static void unroll_note(sbuf *b) { (void)b; }
+
+/* the global -> shared loads of one operand: e over rows x BK, order 1 walks k fastest */
+static void cu_load(sbuf *b, const kern *k, int root, int rows, int bk, int ord, int nthr, const char *row_var, const char *row0,
+                    int64_t rext, const char *store_fmt)
+{
+    sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) {\n", rows * bk, nthr);
+    if (ord) sb(b, "            const int kk = e %% %d, rr = e / %d;\n", bk, bk);
+    else sb(b, "            const int rr = e %% %d, kk = e / %d;\n", rows, rows);
+    sb(b, "            const int64_t %s = %s + rr, v3 = k0 + kk;\n            float val = 0.0f;\n", row_var, row0);
+    sb(b, "            if (%s < %lldll && v3 < %lldll) {\n", row_var, (long long)rext, (long long)k->gk);
+    emit_sub(b, k, root, 16);
+    sb(b, "                val = t%d;\n            }\n", root);
+    sb(b, "%s", store_fmt);
+    sb(b, "        }\n");
+}
+
+void nwc_gemm_grid(const kern *k, const gcfg *c, unsigned grid[3], unsigned block[3])
+{
+    grid[0] = (unsigned)((k->gn + c->bn - 1) / c->bn), grid[1] = (unsigned)((k->gm + c->bm - 1) / c->bm), grid[2] = (unsigned)k->gb;
+    block[0] = c->prec == GP_F32 ? (unsigned)((c->bm / c->tm) * (c->bn / c->tn)) : (unsigned)(32 * c->tm * c->tn), block[1] = block[2] = 1;
+}
+
+static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, const char *name)
+{
+    const kern *k = &p->k[ki];
+    int sl[256];
+    const int ns = kslots(p, k, sl);
+    sb(b, "extern \"C\" __global__ void %s(", name);
+    for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
+    sb(b, ") {\n");
+    const int BM = c->bm, BN = c->bn, BK = c->bk;
+    sb(b, "    const int64_t v0 = blockIdx.z, m0 = (int64_t)blockIdx.y * %d, n0 = (int64_t)blockIdx.x * %d;\n", BM, BN);
+    if (c->prec == GP_F32) {
+        const int TM = c->tm, TN = c->tn, RY = BM / TM, RX = BN / TN, NT = RY * RX;
+        sb(b, "    __shared__ float As[%d][%d], Bs[%d][%d];\n", BK, BM + 4, BK, BN + 4);
+        sb(b, "    const int tr = threadIdx.x / %d, tc = threadIdx.x %% %d;\n", RX, RX);
+        for (int i = 0; i < TM; i++)
+            for (int j = 0; j < TN; j++) sb(b, "    float c%d_%d = 0.0f;\n", i, j);
+        sb(b, "    for (int64_t k0 = 0; k0 < %lldll; k0 += %d) {\n", (long long)k->gk, BK);
+        char st[128];
+        snprintf(st, sizeof st, "            As[kk][rr] = val;\n");
+        cu_load(b, k, k->ga, BM, BK, c->aord, NT, "v1", "m0", k->gm, st);
+        snprintf(st, sizeof st, "            Bs[kk][rr] = val;\n");
+        cu_load(b, k, k->gbx, BN, BK, c->bord, NT, "v2", "n0", k->gn, st);
+        sb(b, "        __syncthreads();\n");
+        for (int kk = 0; kk < BK; kk++) {
+            sb(b, "        {\n");
+            for (int i = 0; i < TM; i++) sb(b, "            const float a%d = As[%d][tr + %d];\n", i, kk, i * RY);
+            for (int j = 0; j < TN; j++) sb(b, "            const float b%d = Bs[%d][tc + %d];\n", j, kk, j * RX);
+            for (int i = 0; i < TM; i++)
+                for (int j = 0; j < TN; j++) sb(b, "            c%d_%d += a%d * b%d;\n", i, j, i, j);
+            sb(b, "        }\n");
+        }
+        sb(b, "        __syncthreads();\n    }\n");
+        for (int i = 0; i < TM; i++)
+            for (int j = 0; j < TN; j++) {
+                sb(b, "    {\n        const int64_t v1 = m0 + tr + %d, v2 = n0 + tc + %d;\n", i * RY, j * RX);
+                sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n", (long long)k->gm, (long long)k->gn);
+                emit_sub(b, k, k->gout, 12);
+                sb(b, "            b%d[t%d] = c%d_%d;\n        }\n    }\n", k->out, k->gout, i, j);
+            }
+        sb(b, "}\n");
+        return;
+    }
+    /* tensor cores: warps WY x WX (tm, tn), each a (BM / WY) x (BN / WX) tile of 16 x 8 mma tiles */
+    const int WY = c->tm, WX = c->tn, NW = WY * WX, WM = BM / WY, WN = BN / WX, MT = WM / 16, NTL = WN / 8;
+    const int bf = c->prec == GP_BF16, ks = bf ? 16 : 8, pad = bf ? 8 : 4;
+    if (bf) sb(b, "    __shared__ uint16_t As[%d][%d], Bs[%d][%d];\n", BM, BK + pad, BN, BK + pad);
+    else sb(b, "    __shared__ uint32_t As[%d][%d], Bs[%d][%d];\n", BM, BK + pad, BN, BK + pad);
+    sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, g = l >> 2, t = l & 3;\n");
+    sb(b, "    const int wm = (w / %d) * %d, wn = (w %% %d) * %d;\n", WX, WM, WX, WN);
+    for (int i = 0; i < MT; i++)
+        for (int j = 0; j < NTL; j++) sb(b, "    float d%d_%d_0 = 0.f, d%d_%d_1 = 0.f, d%d_%d_2 = 0.f, d%d_%d_3 = 0.f;\n", i, j, i, j, i, j, i, j);
+    sb(b, "    for (int64_t k0 = 0; k0 < %lldll; k0 += %d) {\n", (long long)k->gk, BK);
+    const char *cv = bf ? "            { uint32_t u = nwc_bits(val); u = (u & 0x7fffffffu) > 0x7f800000u ? u : u + 0x7fffu + (u >> 16 & 1u); %s[rr][kk] = (uint16_t)(u >> 16); }\n"
+                        : "            { uint32_t u; asm(\"cvt.rna.tf32.f32 %%0, %%1;\" : \"=r\"(u) : \"f\"(val)); %s[rr][kk] = u; }\n";
+    char st[512];
+    snprintf(st, sizeof st, cv, "As");
+    cu_load(b, k, k->ga, BM, BK, c->aord, 32 * NW, "v1", "m0", k->gm, st);
+    snprintf(st, sizeof st, cv, "Bs");
+    cu_load(b, k, k->gbx, BN, BK, c->bord, 32 * NW, "v2", "n0", k->gn, st);
+    sb(b, "        __syncthreads();\n");
+    for (int kk = 0; kk < BK; kk += ks) {
+        sb(b, "        {\n");
+        for (int i = 0; i < MT; i++) {
+            const int r = i * 16;
+            if (bf) {
+                sb(b, "            const uint32_t a%d_0 = *(const uint32_t *)&As[wm + %d + g][%d + 2 * t];\n", i, r, kk);
+                sb(b, "            const uint32_t a%d_1 = *(const uint32_t *)&As[wm + %d + g][%d + 2 * t];\n", i, r + 8, kk);
+                sb(b, "            const uint32_t a%d_2 = *(const uint32_t *)&As[wm + %d + g][%d + 2 * t];\n", i, r, kk + 8);
+                sb(b, "            const uint32_t a%d_3 = *(const uint32_t *)&As[wm + %d + g][%d + 2 * t];\n", i, r + 8, kk + 8);
+            } else {
+                sb(b, "            const uint32_t a%d_0 = As[wm + %d + g][%d + t], a%d_1 = As[wm + %d + g][%d + t];\n", i, r, kk, i, r + 8, kk);
+                sb(b, "            const uint32_t a%d_2 = As[wm + %d + g][%d + t], a%d_3 = As[wm + %d + g][%d + t];\n", i, r, kk + 4, i, r + 8, kk + 4);
+            }
+        }
+        for (int j = 0; j < NTL; j++) {
+            const int cn = j * 8;
+            if (bf) {
+                sb(b, "            const uint32_t b%d_0 = *(const uint32_t *)&Bs[wn + %d + g][%d + 2 * t];\n", j, cn, kk);
+                sb(b, "            const uint32_t b%d_1 = *(const uint32_t *)&Bs[wn + %d + g][%d + 2 * t];\n", j, cn, kk + 8);
+            } else {
+                sb(b, "            const uint32_t b%d_0 = Bs[wn + %d + g][%d + t], b%d_1 = Bs[wn + %d + g][%d + t];\n", j, cn, kk, j, cn, kk + 4);
+            }
+        }
+        for (int i = 0; i < MT; i++)
+            for (int j = 0; j < NTL; j++)
+                sb(b, "            asm volatile(\"mma.sync.aligned.%s.row.col.f32.%s.%s.f32 {%%0,%%1,%%2,%%3}, {%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3};\"\n"
+                      "                : \"+f\"(d%d_%d_0), \"+f\"(d%d_%d_1), \"+f\"(d%d_%d_2), \"+f\"(d%d_%d_3)\n"
+                      "                : \"r\"(a%d_0), \"r\"(a%d_1), \"r\"(a%d_2), \"r\"(a%d_3), \"r\"(b%d_0), \"r\"(b%d_1));\n",
+                   bf ? "m16n8k16" : "m16n8k8", bf ? "bf16" : "tf32", bf ? "bf16" : "tf32", i, j, i, j, i, j, i, j, i, i, i, i, j, j);
+        sb(b, "        }\n");
+    }
+    sb(b, "        __syncthreads();\n    }\n");
+    for (int i = 0; i < MT; i++)
+        for (int j = 0; j < NTL; j++)
+            for (int q = 0; q < 4; q++) {
+                sb(b, "    {\n        const int64_t v1 = m0 + wm + %d + g + %d, v2 = n0 + wn + %d + 2 * t + %d;\n", i * 16, q >= 2 ? 8 : 0, j * 8, q & 1);
+                sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n", (long long)k->gm, (long long)k->gn);
+                emit_sub(b, k, k->gout, 12);
+                sb(b, "            b%d[t%d] = d%d_%d_%d;\n        }\n    }\n", k->out, k->gout, i, j, q);
+            }
+    sb(b, "}\n");
+    unroll_note(b);
+}
+
+char *nwc_emit_cu_gemm(const jprog *p, int ki, const gcfg *c, const char *name)
+{
+    sbuf b = {0};
+    emit_cu_gemm_body(&b, p, ki, c, name);
+    return b.s;
+}
+
+int nwc_gemm_candidates(const kern *k, gprec prec, gcfg *out, int max)
+{
+    int n = 0;
+    (void)k;
+    if (prec == GP_F32) {
+        static const int t[][5] = {{64, 64, 8, 4, 4}, {128, 64, 8, 8, 4}, {64, 128, 8, 4, 8}, {128, 128, 8, 8, 8}, {32, 64, 8, 2, 4}, {32, 32, 8, 2, 2}};
+        for (size_t i = 0; i < sizeof t / sizeof *t; i++)
+            for (int o = 0; o < 4 && n < max; o++)
+                out[n++] = (gcfg){t[i][0], t[i][1], t[i][2], t[i][3], t[i][4], o & 1, o >> 1, prec};
+    } else {
+        static const int t[][4] = {{64, 64, 2, 2}, {128, 64, 2, 2}, {64, 128, 2, 2}, {128, 128, 2, 4}, {32, 64, 1, 2}, {64, 32, 2, 1}};
+        for (size_t i = 0; i < sizeof t / sizeof *t; i++)
+            for (int o = 0; o < 4 && n < max; o++)
+                out[n++] = (gcfg){t[i][0], t[i][1], 32, t[i][2], t[i][3], o & 1, o >> 1, prec};
+    }
+    return n;
+}

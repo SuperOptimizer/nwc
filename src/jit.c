@@ -11,6 +11,9 @@
 
 int nwc_kslots(const jprog *p, const kern *k, int *s);
 int nwc_c_split(const kern *k);
+int64_t nwc_c_gemm_tasks(const kern *k);
+#include <time.h>
+#include <sys/stat.h>
 
 /* generated CPU kernels take their math from this program through a table (emit.c) */
 #include <math.h>
@@ -87,6 +90,134 @@ void nwc_jit_free_node(nt_node *t)
     free(t->raw), t->raw = nullptr;
 }
 
+/* ---- GEMM schedules (GPU): NWC_GEMM=f32|tf32|bf16 picks the instruction (default f32); each kernel's tile is chosen by
+   timing the candidates on the device, once per kernel source and device, kept in <cache>/tune (NWC_TUNE=0: the first) ---- */
+static gprec gemm_prec(void)
+{
+    const char *e = getenv("NWC_GEMM");
+    if (!e || !strcmp(e, "f32")) return GP_F32;
+    if (!strcmp(e, "tf32")) return GP_TF32;
+    if (!strcmp(e, "bf16")) return GP_BF16;
+    nwc_fail("NWC_GEMM=%s: f32, tf32 or bf16", e);
+}
+static double wall(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+static uint64_t fnv1(const char *s, uint64_t h)
+{
+    for (; *s; s++) h = (h ^ (uint8_t)*s) * 1099511628211ull;
+    return h;
+}
+static size_t esz(nt_dtype dt) { return dt == NT_U8 ? 1 : 4; }
+
+/* without timing: A read along k, B along n (how matmul and conv operands lie in memory), and the largest tile that still
+   gives every SM two blocks, else the smallest */
+static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
+{
+    int best = -1;
+    double area = 0;
+    for (int i = 0; i < nc; i++) {
+        if (c[i].aord != 1 || c[i].bord != 0) continue;
+        const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb;
+        const double a = (double)c[i].bm * c[i].bn;
+        if (blocks >= 2.0 * sms && a > area) best = i, area = a;
+    }
+    if (best >= 0) return best;
+    for (int i = 0; i < nc; i++)
+        if (c[i].aord == 1 && c[i].bord == 0 && (best < 0 || (double)c[i].bm * c[i].bn < area)) best = i, area = (double)c[i].bm * c[i].bn;
+    return best < 0 ? 0 : best;
+}
+
+static void tune(jprog *p, void **scratch)
+{
+    const gprec prec = gemm_prec();
+    const int tuning = !getenv("NWC_TUNE") || strcmp(getenv("NWC_TUNE"), "0");
+    struct cudaDeviceProp dp;
+    cudaGetDeviceProperties(&dp, 0);
+    for (int i = 0; i < p->nk; i++) {
+        const kern *k = &p->k[i];
+        if (k->kind != K_GEMM) continue;
+        gcfg cand[64];
+        const int nc = nwc_gemm_candidates(k, prec, cand, 64);
+        p->cfg[i] = cand[heuristic(k, cand, nc, dp.multiProcessorCount)];
+        /* below ~16M multiply-adds a kernel takes microseconds: not worth a search */
+        if (!tuning || nc == 1 || (double)k->gb * (double)k->gm * (double)k->gn * (double)k->gk < 16e6) continue;
+        /* the key: this kernel's source at the first schedule, the device and the instruction */
+        char *src0 = nwc_emit_cu_gemm(p, i, &cand[0], "g");
+        char key[64], path[1300];
+        snprintf(key, sizeof key, "%016llx", (unsigned long long)fnv1(dp.name, fnv1(src0, 1469598103934665603ull) + (uint64_t)prec));
+        free(src0);
+        const char *cd = getenv("NWC_CACHE");
+        char dir[1100];
+        if (cd) snprintf(dir, sizeof dir, "%s/tune", cd);
+        else snprintf(dir, sizeof dir, "%s/.cache/nwc/tune", getenv("HOME") ? getenv("HOME") : "/tmp");
+        mkdir(dir, 0755);
+        snprintf(path, sizeof path, "%s/%s", dir, key);
+        FILE *f = fopen(path, "r");
+        int pick = -1;
+        if (f) {
+            if (fscanf(f, "%d", &pick) != 1 || pick < 0 || pick >= nc) pick = -1;
+            fclose(f);
+        }
+        if (pick < 0) {
+            /* every candidate in one module, timed on scratch buffers */
+            char *src = nwc_emit_cu(&(jprog){.nk = 0});   /* the prelude alone */
+            size_t sl = strlen(src);
+            for (int c = 0; c < nc; c++) {
+                char nm[16];
+                snprintf(nm, sizeof nm, "c%d", c);
+                char *body = nwc_emit_cu_gemm(p, i, &cand[c], nm);
+                const size_t bl = strlen(body);
+                src = realloc(src, sl + bl + 1);
+                memcpy(src + sl, body, bl + 1), sl += bl;
+                free(body);
+            }
+            char *ptxp = nwc_cc(src, 1);
+            free(src);
+            FILE *pf = fopen(ptxp, "rb");
+            fseek(pf, 0, SEEK_END);
+            const long n = ftell(pf);
+            fseek(pf, 0, SEEK_SET);
+            char *ptx = malloc((size_t)n + 1);   /* kept: mcuda holds on to it */
+            if (fread(ptx, 1, (size_t)n, pf) != (size_t)n) nwc_fail("cannot read %s", ptxp);
+            ptx[n] = 0;
+            fclose(pf);
+            free(ptxp);
+            struct __mcuda_module *m = calloc(1, sizeof *m);
+            m->ptx = ptx, m->name = "nwc-tune";
+            int sl2[256];
+            const int ns = nwc_kslots(p, k, sl2);
+            void *args[256];
+            for (int s2 = 0; s2 < ns; s2++) args[s2] = &scratch[sl2[s2]];
+            double best = 1e30;
+            for (int c = 0; c < nc; c++) {
+                unsigned grid[3], block[3];
+                nwc_gemm_grid(k, &cand[c], grid, block);
+                static char names[64][8];
+                snprintf(names[c], 8, "c%d", c);
+                double t = 1e30;
+                for (int r = 0; r < 4; r++) {
+                    const double t0 = wall();
+                    if (__mcuda_launch(m, names[c], grid, block, 0, nullptr, args)) { t = 1e30; break; }
+                    ck(cudaDeviceSynchronize(), "tune");
+                    const double dt = wall() - t0;
+                    if (r && dt < t) t = dt;   /* the first run loads the kernel */
+                }
+                if (t < best) best = t, pick = c;
+            }
+            if (pick < 0) pick = 0;
+            if (getenv("NWC_TUNE_VERBOSE"))
+                fprintf(stderr, "nwc tune: kernel %d (%lld x %lld x %lld, batch %lld): candidate %d of %d, %.3f ms\n", i, (long long)k->gm,
+                        (long long)k->gn, (long long)k->gk, (long long)k->gb, pick, nc, best * 1e3);
+            if ((f = fopen(path, "w"))) fprintf(f, "%d\n", pick), fclose(f);
+        }
+        p->cfg[i] = cand[pick];
+    }
+}
+
 /* ---- building ---- */
 static void build(jprog *p)
 {
@@ -114,6 +245,20 @@ static void build(jprog *p)
         for (int i = 0; i < p->nk; i++) p->cfn[i] = tbl[i];
         if (p->arena_bytes && !(p->arena = malloc(p->arena_bytes))) nwc_fail("out of memory (arena %zu bytes)", p->arena_bytes);
     } else {
+        p->cfg = calloc((size_t)p->nk, sizeof *p->cfg);
+        int anyg = 0;
+        for (int i = 0; i < p->nk; i++) anyg |= p->k[i].kind == K_GEMM;
+        if (anyg) {   /* scratch buffers for timing: every slot, zeroed */
+            void **scr = calloc((size_t)p->nslot, sizeof *scr);
+            for (int s = 0; s < p->nslot; s++) {
+                const size_t bytes = (size_t)p->slot[s].numel * esz(p->slot[s].dt) + 256;
+                ck(cudaMalloc(&scr[s], bytes), "tune alloc");
+                ck(cudaMemset(scr[s], 0, bytes), "tune memset");
+            }
+            tune(p, scr);
+            for (int s = 0; s < p->nslot; s++) cudaFree(scr[s]);
+            free(scr);
+        }
         char *src = nwc_emit_cu(p);
         char *path = nwc_cc(src, 1);
         free(src);
@@ -152,6 +297,7 @@ static void run_cpu(jprog *p, void **B)
         if (k->kind == K_SCATTER) memset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt));
         int64_t n;
         if (k->kind == K_MX4) n = p->slot[k->out].numel / 32;
+        else if (k->kind == K_GEMM) n = nwc_c_gemm_tasks(k);
         else {
             const int P = nwc_c_split(k);
             n = 1;
@@ -195,12 +341,16 @@ static void run_gpu(jprog *p, void **B)
         for (int s = 0; s < ns; s++) args[s] = &B[sl[s]];
         int64_t work;
         unsigned grid[3] = {1, 1, 1}, block[3] = {256, 1, 1};
-        if (k->kind == K_MX4) work = p->slot[k->out].numel / 32;
+        if (k->kind == K_GEMM) {
+            nwc_gemm_grid(k, &p->cfg[i], grid, block);
+            work = 0;
+        } else if (k->kind == K_MX4) work = p->slot[k->out].numel / 32;
         else {
             work = 1;
             for (int d = 0; d < k->rank; d++) work *= k->shape[d];
         }
-        if (nwc_cu_blockred(k)) grid[0] = (unsigned)(work < 65535 ? work : 65535);
+        if (k->kind == K_GEMM) {
+        } else if (nwc_cu_blockred(k)) grid[0] = (unsigned)(work < 65535 ? work : 65535);
         else {
             const int64_t g = (work + 255) / 256;
             grid[0] = (unsigned)(g < 1 ? 1 : g > 65535 ? 65535 : g);

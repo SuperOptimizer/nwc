@@ -2,6 +2,7 @@
    reference. */
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <cuda_runtime.h>
 #include "jit.h"
 #include "../third_party/ultra/fp.h"
@@ -72,3 +73,69 @@ static int test_jit_train_cpu(void) { return train(BK_CPU); }
 NWC_TEST(jit_train_cpu);
 static int test_jit_train_gpu(void) { return have_gpu() ? train(BK_GPU) : (printf("  no GPU\n"), NWC_SKIP); }
 NWC_TEST(jit_train_gpu);
+
+/* tensor-core GEMMs (tf32, bf16) against the reference, at sizes with ragged tile edges: the error relative to the
+   largest output stays within what the format's mantissa allows */
+static int tc_case(const char *prec, double tol)
+{
+    setenv("NWC_GEMM", prec, 1);
+    enum { M = 70, K = 130, N = 90 };
+    static float a[M * K], bm[K * N], x[2 * 6 * 12 * 11 * 10], w[16 * 6 * 27];
+    for (int i = 0; i < M * K; i++) a[i] = (float)sin(i * 0.731);
+    for (int i = 0; i < K * N; i++) bm[i] = (float)cos(i * 0.377);
+    for (int i = 0; i < (int)(sizeof x / sizeof *x); i++) x[i] = (float)sin(i * 0.123);
+    for (int i = 0; i < (int)(sizeof w / sizeof *w); i++) w[i] = (float)cos(i * 0.917);
+    static float o[2][M * N + 2 * 16 * 12 * 11 * 10 + 16 * 6 * 27 + 2 * 6 * 12 * 11 * 10];
+    for (int pass = 0; pass < 2; pass++) {
+        nwc_set_backend(pass ? BK_GPU : BK_REF);
+        nt W = nt_param("w", 5, (int64_t[]){16, 6, 3, 3, 3});
+        nt_param_set(W, w);
+        nt_step_begin();
+        nt A = nt_input(NT_F32, 2, (int64_t[]){M, K}, a), Bm = nt_input(NT_F32, 2, (int64_t[]){K, N}, bm);
+        nt X = nt_input(NT_F32, 5, (int64_t[]){2, 6, 12, 11, 10}, x);
+        nt y = nt_conv(X, W, nullptr, (int[]){1, 1, 1}, nullptr, 1), g[2];
+        nt_grad(nt_sum_all(nt_square(y)), 2, (nt[]){W, X}, g);
+        float *q = o[pass];
+        nt_out(nt_matmul(A, Bm), q), q += M * N;
+        nt_out(y, q), q += nt_numel(y);
+        nt_out(g[0], q), q += nt_numel(g[0]);
+        nt_out(g[1], q);
+        nt_step_end();
+        nt_free_all();
+    }
+    unsetenv("NWC_GEMM");
+    nwc_set_backend(BK_CPU);
+    /* per output: error over the output's largest magnitude */
+    const int64_t len[4] = {M * N, 2 * 16 * 12 * 11 * 10, 16 * 6 * 27, 2 * 6 * 12 * 11 * 10};
+    int64_t off = 0;
+    int bad = 0;
+    const char *what[4] = {"matmul", "conv", "weight grad", "data grad"};
+    for (int t = 0; t < 4; t++) {
+        double mx = 0, err = 0;
+        if (t == 0)   /* the matmul's data cancel heavily: the scale of its rounding is sum |a| |b|, not the result */
+            for (int i = 0; i < M; i++)
+                for (int j = 0; j < N; j++) {
+                    double sab = 0;
+                    for (int q = 0; q < K; q++) sab += fabs((double)a[i * K + q] * bm[q * N + j]);
+                    mx = sab > mx ? sab : mx;
+                }
+        for (int64_t i = 0; i < len[t] && t; i++) {
+            mx = fabs(o[0][off + i]) > mx ? fabs(o[0][off + i]) : mx;
+        }
+        for (int64_t i = 0; i < len[t]; i++) {
+            const double e = fabs(o[0][off + i] - o[1][off + i]);
+            err = fp_le(e, err) ? err : e;
+        }
+        const int ok = fp_le(err, tol * mx);
+        printf("  %s %-12s max error / scale %.1e %s\n", prec, what[t], err / mx, ok ? "ok" : "FAIL");
+        bad |= !ok;
+        off += len[t];
+    }
+    return bad;
+}
+static int test_jit_tensorcore(void)
+{
+    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    return tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2);
+}
+NWC_TEST(jit_tensorcore);

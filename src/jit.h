@@ -49,7 +49,7 @@ typedef struct {
     size_t off;           /* TEMP: byte offset in the arena */
 } jslot;
 
-typedef enum { K_MAP, K_SCATTER, K_MX4 } kkind;
+typedef enum { K_MAP, K_SCATTER, K_MX4, K_GEMM } kkind;
 typedef enum { R_NONE, R_SUM, R_MAX } kred;
 typedef struct {
     kkind kind;
@@ -61,7 +61,14 @@ typedef struct {
     xpool p;
     int root;                         /* value (MAP, SCATTER) */
     int aux;                          /* SCATTER: the target index; MX4: the input slot */
+    /* GEMM: out[O(b, m, n)] = sum over k of A(b, m, k) B(b, k, n); variables 0 b, 1 m, 2 n, 3 k */
+    int64_t gb, gm, gn, gk;
+    int ga, gbx, gout;
 } kern;
+
+/* a GEMM schedule (emit.c): the GPU tile and the instruction it computes with */
+typedef enum { GP_F32, GP_TF32, GP_BF16 } gprec;
+typedef struct { int bm, bn, bk, tm, tn, aord, bord; gprec prec; } gcfg;   /* aord / bord: 1 loads along k first */
 
 typedef struct { int slot; int kind; nt_node *target; } jroot;   /* kind 0 out, 1 assign (target the parameter), 2 read */
 
@@ -82,6 +89,7 @@ typedef struct jprog {
     char *ptx;                        /* GPU */
     void *mod;                        /* GPU: struct __mcuda_module * */
     void *arena;
+    gcfg *cfg;                        /* GPU: the schedule of each GEMM kernel */
     struct jprog *next;
 } jprog;
 
@@ -93,6 +101,10 @@ void nwc_prog_free(jprog *);
 /* emit.c */
 char *nwc_emit_c(const jprog *);
 char *nwc_emit_cu(const jprog *);
+/* one GEMM kernel under a given schedule, named name (the tuner's candidates) */
+char *nwc_emit_cu_gemm(const jprog *, int ki, const gcfg *, const char *name);
+int nwc_gemm_candidates(const kern *, gprec, gcfg *out, int max);
+void nwc_gemm_grid(const kern *, const gcfg *, unsigned grid[3], unsigned block[3]);
 /* the GPU launch shape of kernel i: block-per-output reduction or thread-per-output */
 int nwc_cu_blockred(const kern *);
 
