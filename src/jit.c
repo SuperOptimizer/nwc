@@ -105,7 +105,7 @@ void *nwc_raw_alloc(size_t n)
             return raws[i].p;
         }
     rawbuf r = {nullptr, n, 0, 0};
-    if (n >= (1u << 20) && nwc_backend() == BK_GPU && !cudaMallocHost(&r.p, n)) r.pinned = 1;
+    if (nwc_backend() == BK_GPU && !cudaMallocHost(&r.p, n)) r.pinned = 1;
     else r.p = malloc(n);
     if (!r.p) nwc_fail("out of memory (%zu bytes)", n);
     if (nraw == capraw) raws = realloc(raws, (size_t)(capraw = capraw ? 2 * capraw : 16) * sizeof *raws);
@@ -605,28 +605,44 @@ static const char *kname(int i)
     return names[i];
 }
 
-static void run_gpu(jprog *p, void **B)
+/* ---- the GPU step: one stream; each kernel's launch worked out once per program (plan); the whole step (memsets, kernels,
+   output copies to pinned memory, assignments) replayed as a CUDA graph once the buffers it uses are the same as the last
+   run's (NWC_GRAPH=0: launched kernel by kernel) ---- */
+typedef struct glaunch {
+    const char *name;
+    unsigned grid[3], block[3];
+    size_t shm;
+    int ns, *sl;             /* the slots of the arguments */
+    int zero;                /* slot to clear first, or -1 */
+    size_t zbytes;
+} glaunch;
+
+static cudaStream_t gstream;
+static void htp(int);
+
+static void plan_gpu(jprog *p)
 {
-    prof_init();
-    struct __mcuda_module *m = p->mod;
+    p->plan = calloc((size_t)p->nk + 1, sizeof *p->plan);
+    if (!p->plan) nwc_fail("out of memory");
     for (int i = 0; i < p->nk; i++) {
         const kern *k = &p->k[i];
-        if (k->kind == K_SCATTER) ck(cudaMemset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt)), "memset");
+        glaunch *l = &p->plan[i];
         int sl[256];
-        const int ns = nwc_kslots(p, k, sl);
-        void *args[256];
-        for (int s = 0; s < ns; s++) args[s] = &B[sl[s]];
+        l->ns = nwc_kslots(p, k, sl);
+        l->sl = malloc((size_t)(l->ns + 1) * sizeof *l->sl);
+        memcpy(l->sl, sl, (size_t)l->ns * sizeof *sl);
+        l->zero = -1, l->zbytes = (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt);
+        l->grid[0] = l->grid[1] = l->grid[2] = 1, l->block[0] = 256, l->block[1] = l->block[2] = 1;
         int64_t work;
-        unsigned grid[3] = {1, 1, 1}, block[3] = {256, 1, 1};
-        size_t shm = 0;
+        if (k->kind == K_SCATTER) l->zero = k->out;
         if (k->kind == K_CONV || k->kind == K_CONVW) {
             int zero;
-            nwc_conv_grid(k, grid, block, &shm, &zero);
-            if (zero) ck(cudaMemset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt)), "memset");
+            nwc_conv_grid(k, l->grid, l->block, &l->shm, &zero);
+            if (zero) l->zero = k->out;
             work = 0;
         } else if (k->kind == K_GEMM) {
-            nwc_gemm_grid(k, &p->cfg[i], grid, block);
-            if (p->cfg[i].split > 1) ck(cudaMemset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt)), "memset");
+            nwc_gemm_grid(k, &p->cfg[i], l->grid, l->block);
+            if (p->cfg[i].split > 1) l->zero = k->out;
             work = 0;
         } else if (k->kind == K_MX4) work = p->slot[k->out].numel / 32;
         else if (k->kind == K_QST) work = 256 * nwc_qst_tiles(k);
@@ -637,23 +653,103 @@ static void run_gpu(jprog *p, void **B)
         if (k->kind == K_GEMM || k->kind == K_CONV || k->kind == K_CONVW) {
         } else if (nwc_cu_blockred(k)) {
             const int S = nwc_cu_split(p, k);
-            if (S > 1) ck(cudaMemset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt)), "memset");
+            if (S > 1) l->zero = k->out;
             work *= S;
-            grid[0] = (unsigned)(work < 65535 ? work : 65535);
-        }
-        else {
+            l->grid[0] = (unsigned)(work < 65535 ? work : 65535);
+        } else {
             const int64_t g = (work + 255) / 256;
-            grid[0] = (unsigned)(g < 1 ? 1 : g > 65535 ? 65535 : g);
+            l->grid[0] = (unsigned)(g < 1 ? 1 : g > 65535 ? 65535 : g);
         }
-        const char *name = kname(i);
+        l->name = kname(i);
+    }
+}
+
+static void enqueue_kernels(jprog *p, void **B)
+{
+    prof_init();
+    if (!p->plan) plan_gpu(p);
+    struct __mcuda_module *m = p->mod;
+    for (int i = 0; i < p->nk; i++) {
+        const glaunch *l = &p->plan[i];
+        if (l->zero >= 0) ck(cudaMemsetAsync(B[l->zero], 0, l->zbytes, gstream), "memset");
+        void *args[256];
+        for (int s = 0; s < l->ns; s++) args[s] = &B[l->sl[s]];
         const double t0 = prof ? wall() : 0;
-        const int e = __mcuda_launch(m, name, grid, block, shm, nullptr, args);
-        if (e) nwc_fail("launch %s: CUDA error %d (%s)", name, e, cudaGetErrorString((cudaError_t)e));
+        const int e = __mcuda_launch(m, l->name, l->grid, l->block, l->shm, gstream, args);
+        if (e) nwc_fail("launch %s: CUDA error %d (%s)", l->name, e, cudaGetErrorString((cudaError_t)e));
         if (prof) {
-            ck(cudaDeviceSynchronize(), "profile");
+            ck(cudaStreamSynchronize(gstream), "profile");
             prof_note(p, i, wall() - t0);
         }
     }
+}
+
+/* the step after the kernels, in stream order: outputs to their pinned buffers, reads kept on the device, then the
+   assignments (dstp[i], or null when the value is already in the parameter) */
+static void enqueue_tail(jprog *p, void **B, nt_node *const *roots, nt_node *const *targets, void *const *dstp)
+{
+    for (int i = 0; i < p->nroot; i++) {
+        const jroot *r = &p->root[i];
+        const size_t bytes = (size_t)p->slot[r->slot].numel * esize(p->slot[r->slot].dt);
+        if (r->kind == 0) ck(cudaMemcpyAsync(p->ostage[i], B[r->slot], bytes, cudaMemcpyDeviceToHost, gstream), "output download");
+        else if (r->kind == 2 && !roots[i]->xbuf) {
+            ck(cudaMalloc(&roots[i]->xbuf, bytes ? bytes : 1), "read alloc");
+            ck(cudaMemcpyAsync(roots[i]->xbuf, B[r->slot], bytes, cudaMemcpyDeviceToDevice, gstream), "read copy");
+            roots[i]->xdev = 1;
+        }
+    }
+    for (int i = 0; i < p->nroot; i++)
+        if (p->root[i].kind == 1 && dstp[i])
+            ck(cudaMemcpyAsync(dstp[i], B[p->root[i].slot], pbytes(targets[i]), cudaMemcpyDeviceToDevice, gstream), "assign");
+}
+
+static int graphs_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = !getenv("NWC_GRAPH") || strcmp(getenv("NWC_GRAPH"), "0");
+    return on;
+}
+
+/* run a step on the GPU and wait for it */
+static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *targets, void *const *dstp)
+{
+    prof_init();
+    int reads = 0;
+    for (int i = 0; i < p->nroot; i++) reads |= p->root[i].kind == 2;
+    const int usable = graphs_on() && !prof && !reads && !p->nograph && p->gruns >= 1;
+    int same = 0;
+    if (usable && p->gexec) {
+        same = !memcmp(p->gB, B, (size_t)p->nslot * sizeof *B) && !memcmp(p->gdst, dstp, (size_t)p->nroot * sizeof *dstp);
+        if (!same && ++p->gcaptures > 3) p->nograph = 1;   /* its buffers keep changing: not worth capturing again */
+    }
+    if (usable && p->gexec && same) {
+        ck(cudaGraphLaunch((cudaGraphExec_t)p->gexec, gstream), "graph launch");
+    } else if (usable && !p->nograph) {
+        cudaGraph_t g;
+        if (p->gexec) cudaGraphExecDestroy((cudaGraphExec_t)p->gexec), p->gexec = nullptr;
+        if (cudaStreamBeginCapture(gstream, cudaStreamCaptureModeGlobal)) {   /* the CPU run time has none */
+            cudaGetLastError();
+            p->nograph = 1;
+            enqueue_kernels(p, B), enqueue_tail(p, B, roots, targets, dstp);
+            goto done;
+        }
+        enqueue_kernels(p, B);
+        enqueue_tail(p, B, roots, targets, dstp);
+        ck(cudaStreamEndCapture(gstream, &g), "capture end");
+        ck(cudaGraphInstantiateWithFlags((cudaGraphExec_t *)&p->gexec, g, 0), "graph instantiate");
+        cudaGraphDestroy(g);
+        if (!p->gB) p->gB = malloc((size_t)p->nslot * sizeof *B), p->gdst = malloc((size_t)p->nroot * sizeof *dstp);
+        memcpy(p->gB, B, (size_t)p->nslot * sizeof *B), memcpy(p->gdst, dstp, (size_t)p->nroot * sizeof *dstp);
+        ck(cudaGraphLaunch((cudaGraphExec_t)p->gexec, gstream), "graph launch");
+    } else {
+        enqueue_kernels(p, B);
+        enqueue_tail(p, B, roots, targets, dstp);
+    }
+done:
+    p->gruns++;
+    htp(4);
+    ck(cudaStreamSynchronize(gstream), "kernels");
+    htp(5);
 }
 
 static uint64_t fnv(const char *s)
@@ -695,6 +791,11 @@ void nwc_jit_reset(void)
             jprog *p = tab[i];
             if (p->backend == BK_GPU) {
                 if (p->arena) cudaFree(p->arena);
+                if (p->gexec) cudaGraphExecDestroy((cudaGraphExec_t)p->gexec);
+                for (int r = 0; p->ostage && r < p->nroot; r++)
+                    if (p->ostage[r]) cudaFreeHost(p->ostage[r]);
+                for (int k = 0; p->plan && k < p->nk; k++) free(p->plan[k].sl);
+                free(p->plan), free(p->ostage), free(p->gB), free(p->gdst);
                 /* mcuda keeps every module it was shown, and its PTX, for the life of the process (there is no unregister):
                    both are kept, and live on in the module record */
                 p->ptx = nullptr;
@@ -749,9 +850,39 @@ static void to_float(const void *src, nt_dtype dt, int64_t n, float *dst)
         dst[i] = dt == NT_F32 ? ((const float *)src)[i] : dt == NT_I32 ? (float)((const int32_t *)src)[i] : (float)((const uint8_t *)src)[i];
 }
 
+/* NWC_HOSTTIME=1: where a run's host time goes (summed over runs, printed at exit) */
+static struct { int on; double t[8]; long runs; int warm; } ht;
+static const char *const htn[8] = {"user code (sample, metrics)", "graph build (nt_*, grad)", "graph key + lookup", "bind + input upload", "enqueue kernels", "wait for device", "output download", "assign + read"};
+static void ht_dump(void)
+{
+    double tot = 0;
+    const double n = (double)(ht.runs ? ht.runs : 1);
+    for (int i = 0; i < 8; i++) tot += ht.t[i];
+    fprintf(stderr, "nwc host time, %ld runs, %.3f ms per step:\n", ht.runs, 1e3 * tot / n);
+    for (int i = 0; i < 8; i++) fprintf(stderr, "  %-22s %7.1f us/run %5.1f%%\n", htn[i], 1e6 * ht.t[i] / n, 100 * ht.t[i] / (tot > 0 ? tot : 1));
+}
+static double htl;
+static void htp(int ph)
+{
+    if (!ht.on) return;
+    const double t = wall();
+    if (ht.warm) ht.t[ph] += t - htl;
+    htl = t;
+}
+
+void nwc_ht_step_begin(void)
+{
+    if (!ht.on && getenv("NWC_HOSTTIME") && strcmp(getenv("NWC_HOSTTIME"), "0")) ht.on = 1, atexit(ht_dump), htl = wall();
+    htp(0);
+}
+
 void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst)
 {
     const int bk = nwc_backend();
+    if (!ht.on && getenv("NWC_HOSTTIME") && strcmp(getenv("NWC_HOSTTIME"), "0")) ht.on = 1, atexit(ht_dump);
+    htp(1);
+    if (ht.on && stats.runs >= 3 && !ht.warm) ht.warm = 1;   /* (the first runs build and tune: not steady state) */
+    ht.runs += ht.warm;
     char *key = nwc_graph_key(nr, roots, kinds, targets, bk);
     const uint64_t h = fnv(key);
     jprog *p = lookup(key, h);
@@ -763,11 +894,13 @@ void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         stats.programs++;
     }
     free(key);
+    htp(2);
     stats.runs++;
     /* bind */
     nlist L = {0};
     leaves(nr, roots, &L);
     void **B = calloc((size_t)p->nslot, sizeof *B);
+    if (bk == BK_GPU && !gstream) ck(cudaStreamCreate(&gstream), "stream");
     int li = 0;
     for (int s = 0; s < p->nslot; s++) {
         jslot *q = &p->slot[s];
@@ -780,48 +913,56 @@ void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             B[s] = t->xbuf;
         } else if (bk == BK_GPU) {
             B[s] = (char *)p->arena + q->off;
-            ck(cudaMemcpy(B[s], t->raw, (size_t)q->numel * esize(q->dt), cudaMemcpyHostToDevice), "input upload");
+            ck(cudaMemcpyAsync(B[s], t->raw, (size_t)q->numel * esize(q->dt), cudaMemcpyHostToDevice, gstream), "input upload");
         } else B[s] = t->raw;
     }
     free(L.v);
-    if (bk == BK_GPU) run_gpu(p, B), ck(cudaDeviceSynchronize(), "kernels");
-    else run_cpu(p, B);
+    if (bk == BK_GPU) {
+        void **dstp = calloc((size_t)nr, sizeof *dstp);
+        if (!p->ostage) p->ostage = calloc((size_t)nr, sizeof *p->ostage);
+        for (int i = 0; i < nr; i++) {
+            const jroot *r = &p->root[i];
+            const jslot *q = &p->slot[r->slot];
+            if (r->kind == 0 && !p->ostage[i]) {
+                const size_t bytes = (size_t)q->numel * esize(q->dt);
+                if (cudaMallocHost(&p->ostage[i], bytes ? bytes : 4)) nwc_fail("output buffer alloc");
+            } else if (r->kind == 1) {
+                void *d = dev_copy(targets[i]);
+                dstp[i] = d != B[r->slot] ? d : nullptr;
+            }
+        }
+        htp(3);
+        run_gpu(p, B, roots, targets, dstp);
+        free(dstp);
+    } else {
+        htp(3);
+        run_cpu(p, B);
+    }
     /* outputs and reads first (they may read parameters the assignments change), then the assignments */
     for (int i = 0; i < nr; i++) {
         const jroot *r = &p->root[i];
         const jslot *q = &p->slot[r->slot];
         const size_t bytes = (size_t)q->numel * esize(q->dt);
-        if (r->kind == 0) {
-            if (bk == BK_GPU) {
-                void *h = malloc(bytes ? bytes : 1);
-                ck(cudaMemcpy(h, B[r->slot], bytes, cudaMemcpyDeviceToHost), "output download");
-                to_float(h, q->dt, q->numel, dst[i]);
-                free(h);
-            } else to_float(B[r->slot], q->dt, q->numel, dst[i]);
-        } else if (r->kind == 2) {
+        if (r->kind == 0) to_float(bk == BK_GPU ? p->ostage[i] : B[r->slot], q->dt, q->numel, dst[i]);
+        else if (r->kind == 2 && bk != BK_GPU) {
             nt_node *t = roots[i];
             if (t->xbuf) continue;
-            if (bk == BK_GPU) {
-                ck(cudaMalloc(&t->xbuf, bytes ? bytes : 1), "read alloc");
-                ck(cudaMemcpy(t->xbuf, B[r->slot], bytes, cudaMemcpyDeviceToDevice), "read copy");
-                t->xdev = 1;
-            } else {
-                t->xbuf = malloc(bytes ? bytes : 1);
-                memcpy(t->xbuf, B[r->slot], bytes);
-                t->xdev = 0;
-            }
+            t->xbuf = malloc(bytes ? bytes : 1);
+            memcpy(t->xbuf, B[r->slot], bytes);
+            t->xdev = 0;
         }
     }
+    htp(6);
     for (int i = 0; i < nr; i++) {
         const jroot *r = &p->root[i];
         if (r->kind != 1) continue;
         nt_node *t = targets[i];
-        void *dstp = bk == BK_GPU ? dev_copy(t) : (void *)host_copy(t);
-        if (dstp != B[r->slot]) {
-            if (bk == BK_GPU) ck(cudaMemcpy(dstp, B[r->slot], pbytes(t), cudaMemcpyDeviceToDevice), "assign");
-            else memcpy(dstp, B[r->slot], pbytes(t));
+        if (bk != BK_GPU) {
+            void *dstp = host_copy(t);
+            if (dstp != B[r->slot]) memcpy(dstp, B[r->slot], pbytes(t));
         }
         t->fresh = bk == BK_GPU ? NWC_F_D : NWC_F_H;
     }
     free(B);
+    htp(7);
 }

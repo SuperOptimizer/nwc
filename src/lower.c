@@ -57,43 +57,71 @@ static void release(graph *g)
 
 /* ---- the key: the graph's structure, with leaves by kind and position, parameters by identity ---- */
 typedef struct { char *s; size_t n, cap; } sbuf;
-static void sb(sbuf *b, const char *fmt, ...)
+/* (the key is built often, so its pieces are appended by hand: no printf) */
+static void sbr(sbuf *b, size_t k)
 {
-    va_list ap;
-    for (;;) {
-        va_start(ap, fmt);
-        const int k = vsnprintf(b->s ? b->s + b->n : nullptr, b->s ? b->cap - b->n : 0, fmt, ap);
-        va_end(ap);
-        if (b->s && b->n + (size_t)k < b->cap) { b->n += (size_t)k; return; }
-        b->cap = b->cap * 2 + (size_t)k + 256;
-        b->s = realloc(b->s, b->cap);
-        if (!b->s) nwc_fail("out of memory");
-    }
+    if (b->n + k + 1 < b->cap) return;
+    b->cap = b->cap * 2 + k + 256;
+    b->s = realloc(b->s, b->cap);
+    if (!b->s) nwc_fail("out of memory");
+}
+static void sbs(sbuf *b, const char *s)
+{
+    const size_t k = strlen(s);
+    sbr(b, k);
+    memcpy(b->s + b->n, s, k), b->n += k;
+}
+static void sbu(sbuf *b, unsigned long long v, int base)
+{
+    char t[24];
+    int k = 0;
+    do t[k++] = "0123456789abcdef"[v % (unsigned)base], v /= (unsigned)base;
+    while (v);
+    sbr(b, 24);
+    while (k) b->s[b->n++] = t[--k];
+}
+static void sbi(sbuf *b, long long v)
+{
+    sbr(b, 24);
+    if (v < 0) b->s[b->n++] = '-';
+    sbu(b, v < 0 ? 0ull - (unsigned long long)v : (unsigned long long)v, 10);
+}
+static void sbc(sbuf *b, char c)
+{
+    sbr(b, 1);
+    b->s[b->n++] = c;
 }
 
 static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, sbuf *b)
 {
-    sb(b, "b%d;g%s;", backend, backend == BK_GPU && getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "f32");
-    if (backend == BK_GPU && getenv("NWC_NO_DCONV")) sb(b, "nd%s;", getenv("NWC_NO_DCONV"));
-    if (backend == BK_GPU && getenv("NWC_NO_CL")) sb(b, "ncl%s;", getenv("NWC_NO_CL"));
-    if (backend == BK_GPU && getenv("NWC_NO_GNFUSE")) sb(b, "ngn%s;", getenv("NWC_NO_GNFUSE"));
-    if (backend == BK_GPU && getenv("NWC_NO_MXMMA")) sb(b, "nmx%s;", getenv("NWC_NO_MXMMA"));
+    sbc(b, 'b'), sbi(b, backend), sbs(b, ";g"), sbs(b, backend == BK_GPU && getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "f32"), sbc(b, ';');
+    if (backend == BK_GPU) {
+        static const char *const nm[4][2] = {{"NWC_NO_DCONV", "nd"}, {"NWC_NO_CL", "ncl"}, {"NWC_NO_GNFUSE", "ngn"}, {"NWC_NO_MXMMA", "nmx"}};
+        for (int i = 0; i < 4; i++)
+            if (getenv(nm[i][0])) sbs(b, nm[i][1]), sbs(b, getenv(nm[i][0])), sbc(b, ';');
+    }
     for (int i = 0; i < g->n; i++) {
         const nt_node *t = g->list[i];
-        sb(b, "%d:%d:", t->op, t->dt);
-        for (int d = 0; d < t->rank; d++) sb(b, "%lld,", (long long)t->shape[d]);
-        if (t->op == OP_PARAM) { sb(b, "P%llu;", (unsigned long long)t->id); continue; }
-        if (is_leaf(t)) { sb(b, t->op == OP_INPUT ? "I;" : "E;"); continue; }
-        for (int k = 0; k < t->nin; k++) sb(b, "<%d", t->in[k]->lix - 1);
+        sbi(b, t->op), sbc(b, ':'), sbi(b, t->dt), sbc(b, ':');
+        for (int d = 0; d < t->rank; d++) sbi(b, t->shape[d]), sbc(b, ',');
+        if (t->op == OP_PARAM) { sbc(b, 'P'), sbu(b, t->id, 10), sbc(b, ';'); continue; }
+        if (is_leaf(t)) { sbs(b, t->op == OP_INPUT ? "I;" : "E;"); continue; }
+        for (int k = 0; k < t->nin; k++) sbc(b, '<'), sbi(b, t->in[k]->lix - 1);
         uint64_t c;
         memcpy(&c, &t->c, 8);
-        if (t->op == OP_CONST) sb(b, "c%llx", (unsigned long long)c);
+        if (t->op == OP_CONST) sbc(b, 'c'), sbu(b, c, 16);
         for (int d = 0; d < NT_MAXDIM; d++)
-            if (t->a[d] || t->b[d]) sb(b, "a%d=%lld/%lld", d, (long long)t->a[d], (long long)t->b[d]);
-        if (t->op >= OP_CONV) for (int d = 0; d < 11; d++) sb(b, ".%d", t->cv[d]);
-        sb(b, ";");
+            if (t->a[d] || t->b[d]) sbc(b, 'a'), sbi(b, d), sbc(b, '='), sbi(b, t->a[d]), sbc(b, '/'), sbi(b, t->b[d]);
+        if (t->op >= OP_CONV)
+            for (int d = 0; d < 11; d++) sbc(b, '.'), sbi(b, t->cv[d]);
+        sbc(b, ';');
     }
-    for (int i = 0; i < nr; i++) sb(b, "R%d.%d.%llu;", roots[i]->lix - 1, kinds[i], targets && targets[i] ? (unsigned long long)targets[i]->id : 0ull);
+    for (int i = 0; i < nr; i++) {
+        sbc(b, 'R'), sbi(b, roots[i]->lix - 1), sbc(b, '.'), sbi(b, kinds[i]), sbc(b, '.');
+        sbu(b, targets && targets[i] ? targets[i]->id : 0, 10), sbc(b, ';');
+    }
+    sbr(b, 1);
+    b->s[b->n] = 0;
 }
 
 char *nwc_graph_key(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend)

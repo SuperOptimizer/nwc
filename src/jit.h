@@ -114,6 +114,13 @@ typedef struct jprog {
     void *mod;                        /* GPU: struct __mcuda_module * */
     void *arena;
     gcfg *cfg;                        /* GPU: the schedule of each GEMM kernel */
+    /* GPU, replay (jit.c): the launches' arguments worked out once; pinned buffers the outputs are copied to; the step's
+       kernels and copies captured as a CUDA graph, valid while the buffers it was captured with are the ones bound */
+    struct glaunch *plan;
+    void **ostage;                    /* per root: pinned host copy of an output (kind 0) */
+    void *gexec;                      /* cudaGraphExec_t */
+    void **gB, **gdst;                /* the bindings it was captured with */
+    int gruns, gcaptures, nograph;
     struct jprog *next;
 } jprog;
 
@@ -157,6 +164,7 @@ char *nwc_cc(const char *src, int cuda);
 enum { BK_REF, BK_CPU, BK_GPU };
 int nwc_backend(void);
 void nwc_set_backend(int);
+void nwc_ht_step_begin(void);
 void nwc_jit_run(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
 void nwc_jit_reset(void);
 void nwc_sync_val(nt_node *p);        /* a parameter's double value current (for the reference) */
