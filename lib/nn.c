@@ -61,9 +61,11 @@ nt nt_group_norm(nt x, int groups, nt g, nt b, double eps)
     const int r = nt_rank(x);
     const int64_t N = nt_dim(x, 0), C = nt_dim(x, 1);
     if (r < 2 || C % groups) nwc_fail("nt_group_norm: %lld channels in %d groups", (long long)C, groups);
+    /* one pass over x: the sums of x and x^2 (which a direct conv producing x adds up in its epilogue, lower.c find_stats) */
     nt v = nt_reshape(x, 3, (int64_t[]){N, groups, -1});
-    nt c = nt_sub(v, nt_mean(v, 4, 1));
-    nt y = nt_mul(c, nt_rsqrt(nt_adds(nt_mean(nt_square(c), 4, 1), eps)));
+    nt m = nt_mean(v, 4, 1);
+    nt var = nt_max(nt_sub(nt_mean(nt_square(v), 4, 1), nt_square(m)), nt_const(0));
+    nt y = nt_mul(nt_sub(v, m), nt_rsqrt(nt_adds(var, eps)));
     int64_t sh[NT_MAXDIM], cs[NT_MAXDIM];
     for (int i = 0; i < r; i++) sh[i] = nt_dim(x, i), cs[i] = i == 1 ? C : 1;
     y = nt_reshape(y, r, sh);

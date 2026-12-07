@@ -49,9 +49,10 @@ typedef struct {
     int64_t numel;
     nt_node *node;        /* INPUT, PARAM, EXT: the node at lowering (the program re-binds each run); TEMP: the node it holds */
     size_t off;           /* TEMP: byte offset in the arena */
+    int64_t cl;           /* TEMP: 0 row-major; else a 5D [N][C][D][H][W] stored channels-last, [N][D][H][W][cl], C padded to cl */
 } jslot;
 
-typedef enum { K_MAP, K_SCATTER, K_MX4, K_GEMM } kkind;
+typedef enum { K_MAP, K_SCATTER, K_MX4, K_GEMM, K_CONV, K_CONVW } kkind;
 typedef enum { R_NONE, R_SUM, R_MAX } kred;
 typedef struct {
     kkind kind;
@@ -66,6 +67,14 @@ typedef struct {
     /* GEMM: out[O(b, m, n)] = sum over k of A(b, m, k) B(b, k, n); variables 0 b, 1 m, 2 n, 3 k */
     int64_t gb, gm, gn, gk;
     int ga, gbx, gout;
+    /* CONV (conv_cu.c, the GPU's direct conv): dc the geometry; ga the input X(v0 n, v1 ci, v2 z, v3 y, v4 x), wgrad gbx the
+       output gradient g(v5 n, v6 co, v7..v9 z y x), forward form aux the packed weights a CONVW kernel (root: Wt(v0 co, v1 ci,
+       v2..v4 taps)) writes */
+    int64_t dc[16];
+    /* CONV forward form: group statistics its epilogue adds up (lower.c stat_of): st[i] the summand, an expression of the output
+       value (the load epi) at v10..v14 (n, co, z, y, x), into slot sts[i] of [N][stg[i]] sums; CONVW: sts the slots it zeroes */
+    int nst, st[2], sts[2], epi;
+    int64_t stg[2];
 } kern;
 
 /* a GEMM schedule (emit.c): the GPU tile and the instruction it computes with */
@@ -111,6 +120,17 @@ void nwc_gemm_grid(const kern *, const gcfg *, unsigned grid[3], unsigned block[
 /* the GPU launch shape of kernel i: block-per-output reduction or thread-per-output */
 int nwc_cu_blockred(const kern *);
 int nwc_cu_split(const jprog *, const kern *);   /* blocks per output of a split block reduction */
+
+/* conv_cu.c: the direct conv kernels (CONV, CONVW) as CUDA C, their launch shape (zero: the runtime zeroes the output
+   first), a description for the profile */
+char *nwc_emit_cu_conv(const jprog *, int ki);
+void nwc_conv_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem, int *zero);
+void nwc_conv_desc(const kern *, char *buf, size_t n);
+int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weights' elements and type */
+int nwc_conv_direct_ok(void);                          /* the direct conv for this NWC_GEMM and run time */
+/* emit.c, for conv_cu.c: the statements of the subexpression at root (names t<id>, variables v<i>) */
+char *nwc_cu_sub(const kern *, int root, int ind);
+int nwc_kslots(const jprog *, const kern *, int *s);
 
 /* cc.c: compile source text through the cache; returns the path of the built artefact (.so or .ptx), malloc'd */
 char *nwc_cc(const char *src, int cuda);

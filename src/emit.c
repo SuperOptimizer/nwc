@@ -238,7 +238,7 @@ static int kslots(const jprog *p, const kern *k, int *s)
 {
     char *u = calloc((size_t)p->nslot, 1);
     u[k->out] = 1;
-    if (k->kind == K_MX4) u[k->aux] = 1;
+    if (k->kind == K_MX4 || (k->kind == K_CONV && k->aux >= 0)) u[k->aux] = 1;
     for (int e = 0; e < k->p.n; e++)
         if (k->p.x[e].k == X_LOAD) u[k->p.x[e].a] = 1;
     int n = 0;
@@ -400,6 +400,12 @@ int nwc_cu_split(const jprog *p, const kern *k)
 static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
 {
     const kern *k = &p->k[ki];
+    if (k->kind == K_CONV || k->kind == K_CONVW) {
+        char *s = nwc_emit_cu_conv(p, ki);
+        sb(b, "%s", s);
+        free(s);
+        return;
+    }
     if (k->kind == K_GEMM) {
         char name[32];
         snprintf(name, sizeof name, "k%d", ki);
@@ -490,6 +496,14 @@ char *nwc_emit_cu(const jprog *p)
 int nwc_kslots(const jprog *p, const kern *k, int *s) { return kslots(p, k, s); }
 
 /* ======== GEMM kernels ======== */
+static void emit_sub(sbuf *b, const kern *k, int root, int ind);
+char *nwc_cu_sub(const kern *k, int root, int ind)
+{
+    sbuf b = {0};
+    sb(&b, "%s", "");
+    emit_sub(&b, k, root, ind);
+    return b.s;
+}
 
 /* the statements of the subexpression at root, in a block of their own (so names t<id> never collide), its value t<root> */
 static void mark_reach(const kern *k, int e, char *u)
