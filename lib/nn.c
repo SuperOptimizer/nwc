@@ -72,6 +72,88 @@ nt nt_group_norm(nt x, int groups, nt g, nt b, double eps)
     return y;
 }
 
+/* ---- GroupNorm variants (ufsm --l0-norm none|ema|ws|slab; src/nn_l0norm.cu, src/nn_lp.h) ---- */
+
+static nt gn_affine(nt y, nt x, nt g, nt b)
+{
+    const int r = nt_rank(x);
+    int64_t sh[NT_MAXDIM], cs[NT_MAXDIM];
+    for (int i = 0; i < r; i++) sh[i] = nt_dim(x, i), cs[i] = i == 1 ? nt_dim(x, 1) : 1;
+    y = nt_reshape(y, r, sh);
+    if (g) y = nt_mul(y, nt_reshape(g, r, cs));
+    if (b) y = nt_add(y, nt_reshape(b, r, cs));
+    return y;
+}
+
+/* Frozen statistics (--l0-norm none: mean and var null -> mean 0, rstd 1; ema / --gn-frozen: running mean and variance, [groups]).
+   y = (x - mean) / sqrt(var + eps) with the statistics constants: the gradient reaches x, g, b only (nn_set_gn_const). */
+nt nt_group_norm_frozen(nt x, int groups, nt g, nt b, nt mean, nt var, double eps)
+{
+    const int64_t N = nt_dim(x, 0), C = nt_dim(x, 1);
+    if (nt_rank(x) < 2 || C % groups) nwc_fail("nt_group_norm_frozen: %lld channels in %d groups", (long long)C, groups);
+    nt v = nt_reshape(x, 3, (int64_t[]){N, groups, -1});
+    if (mean) v = nt_sub(v, nt_reshape(mean, 3, (int64_t[]){1, groups, 1}));
+    if (var) v = nt_mul(v, nt_rsqrt(nt_adds(nt_reshape(var, 3, (int64_t[]){1, groups, 1}), eps)));
+    return gn_affine(v, x, g, b);
+}
+
+/* Slab-local statistics (--l0-norm slab): axis 2 is cut into slabs of sz planes; each (sample, slab, group) is normalised on its own
+   (unet cfg.l0_slab; nn_lp.h: plane z belongs to slab z / sz). Axis 2 must be a multiple of sz. */
+nt nt_group_norm_slab(nt x, int groups, int sz, nt g, nt b, double eps)
+{
+    const int64_t N = nt_dim(x, 0), C = nt_dim(x, 1), D = nt_rank(x) > 2 ? nt_dim(x, 2) : 0;
+    if (nt_rank(x) < 3 || C % groups || sz < 1 || D % sz) nwc_fail("nt_group_norm_slab: C %lld groups %d D %lld slab %d", (long long)C, groups, (long long)D, sz);
+    nt v = nt_reshape(x, 5, (int64_t[]){N, groups, C / groups, D / sz, -1});
+    const unsigned a = (1u << 2) | (1u << 4);
+    nt c = nt_sub(v, nt_mean(v, a, 1));
+    nt y = nt_mul(c, nt_rsqrt(nt_adds(nt_mean(nt_square(c), a, 1), eps)));
+    return gn_affine(y, x, g, b);
+}
+
+/* Batch statistics per group, pooled over the samples: mean [groups], biased variance [groups] (what nn_gn_ema_update tracks). */
+void nt_group_stats(nt x, int groups, nt *mean, nt *var)
+{
+    const int64_t N = nt_dim(x, 0);
+    nt v = nt_reshape(x, 4, (int64_t[]){N, groups, 1, -1});
+    nt mn = nt_mean(v, 8, 1);   /* [N][G][1][1] */
+    nt vn = nt_mean(nt_square(nt_sub(v, mn)), 8, 1);
+    nt m = nt_mean(mn, 1, 1), e2 = nt_mean(nt_add(vn, nt_square(mn)), 1, 1);   /* law of total variance */
+    *mean = nt_reshape(m, 1, (int64_t[]){groups});
+    *var = nt_reshape(nt_sub(e2, nt_square(m)), 1, (int64_t[]){groups});
+}
+
+/* EMA statistics (--l0-norm ema): normalises with the running statistics run_mean / run_var (states [groups], constants for the
+   gradient) and at nt_step_end moves them toward the batch's: run <- (1 - mom) run + mom batch (mom >= 1: replaced). */
+nt nt_group_norm_ema(nt x, int groups, nt g, nt b, nt run_mean, nt run_var, double mom, double eps)
+{
+    nt m, v;
+    nt_group_stats(x, groups, &m, &v);
+    nt y = nt_group_norm_frozen(x, groups, g, b, run_mean, run_var, eps);
+    if (mom >= 1) {
+        nt_assign(run_mean, m);
+        nt_assign(run_var, v);
+    } else {
+        nt_assign(run_mean, nt_add(nt_muls(run_mean, 1 - mom), nt_muls(m, mom)));
+        nt_assign(run_var, nt_add(nt_muls(run_var, 1 - mom), nt_muls(v, mom)));
+    }
+    return y;
+}
+
+/* Scaled weight standardisation (--l0-norm ws; nn_ws_fwd): per output channel o over its fan-in n,
+   wh = gain (w - mean) / (std sqrt(n) + eps), std biased. w [Co][...]; gain [Co] or null (1). */
+nt nt_weight_std(nt w, nt gain, double eps)
+{
+    const int64_t Co = nt_dim(w, 0), n = nt_numel(w) / Co;
+    nt v = nt_reshape(w, 2, (int64_t[]){Co, n});
+    nt c = nt_sub(v, nt_mean(v, 2, 1));
+    nt sd = nt_sqrt(nt_mean(nt_square(c), 2, 1));
+    nt y = nt_div(c, nt_adds(nt_muls(sd, sqrt((double)n)), eps));
+    if (gain) y = nt_mul(y, nt_reshape(gain, 2, (int64_t[]){Co, 1}));
+    int64_t sh[NT_MAXDIM];
+    for (int i = 0; i < nt_rank(w); i++) sh[i] = nt_dim(w, i);
+    return nt_reshape(y, nt_rank(w), sh);
+}
+
 nt nt_attention(nt q, nt k, nt v, nt mask)
 {
     nt s = nt_muls(nt_matmul(q, nt_transpose(k, -1, -2)), 1.0 / sqrt((double)nt_dim(q, -1)));

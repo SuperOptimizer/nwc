@@ -115,6 +115,11 @@ nt nt_cross_entropy(nt logits, nt labels);        /* logits [..., C], labels I32
 nt nt_mse(nt a, nt b);                            /* mean of squares, scalar */
 nt nt_layer_norm(nt x, nt g, nt b, double eps);   /* over the last axis; g, b [C] or null */
 nt nt_group_norm(nt x, int groups, nt g, nt b, double eps);   /* x [N][C][...]; g, b [C] or null */
+nt nt_group_norm_frozen(nt x, int groups, nt g, nt b, nt mean, nt var, double eps);   /* constant statistics [groups]; both null: mean 0, rstd 1 */
+nt nt_group_norm_slab(nt x, int groups, int sz, nt g, nt b, double eps);   /* statistics per (sample, group, slab of sz planes of axis 2) */
+void nt_group_stats(nt x, int groups, nt *mean, nt *var);                  /* pooled batch mean and biased variance, [groups] */
+nt nt_group_norm_ema(nt x, int groups, nt g, nt b, nt run_mean, nt run_var, double mom, double eps);   /* running statistics, updated at step end */
+nt nt_weight_std(nt w, nt gain, double eps);      /* scaled weight standardisation per output channel; gain [Co] or null */
 nt nt_attention(nt q, nt k, nt v, nt mask);       /* [..., S, D]; softmax(q k^T / sqrt D + mask) v; mask additive or null */
 
 /* spatial ops on [N][C][spatial...] (1 to 3 spatial axes); k, stride, pad, dil are per spatial axis (stride, pad, dil may be null) */
