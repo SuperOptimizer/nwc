@@ -51,7 +51,12 @@ int nwc_conv_direct_ok(void)
     return (e && !strcmp(e, "bf16")) || !strcmp(mcuda_backend(), "gpu");
 }
 
-/* ---- the plan of a kernel: tiles, warps, shared memory ---- */
+/* ---- the plan of a kernel: tiles, warps, shared memory ----
+   The variant (kern dv, the tuner's pick in jit.c among nwc_conv_variants; zeros the default) changes the kernel's schedule,
+   never the packed weights' layout (Cip, Cop: the default's). Forward bf16 / mx: dv[0] TZ, [1] warps along m, [2] CK,
+   [3] stages, [4] blocks an SM (launch bounds), [5] warps, [6] BM. Forward f32: [2] CK, [3] stages, [4] blocks an SM.
+   Weight gradient: [0] TZ, [1] bf16 m tiles, [2] bf16 n tiles, [3] stages, [4] blocks an SM, [7] blocks an SM the voxel
+   chunks aim for. */
 typedef struct {
     int wg, bf, mx;              /* mx: e4m3 x e4m3 block-scaled mma (kern dmx), else as bf */
     int64_t N, Ci, Co, X[3], O[3], K[3], P[3];
@@ -59,38 +64,61 @@ typedef struct {
     int BM, BN, CK, CPT, NG;     /* channels a block (out, in), the input chunk, f32: out channels a thread, groups of them */
     int64_t Cip, Cop;            /* channels padded: in to CK (forward) , out to BM */
     int MT, NT, WM, WN;          /* bf16: m tiles, n tiles a warp; warps along m, n */
-    int nthr;
+    int nthr, ST, MB, U;         /* threads; stages of the shared ring; blocks an SM (launch bounds); staging batch */
     int PZ, PY, PX, PXs;         /* the halo tile (PXs: rows padded) */
     int SW, PS, CS, GS, XS;      /* shared strides in words */
-    size_t smem;
+    size_t smem, sbuf;           /* shared bytes in all, a stage's */
     int64_t nt[3], ntile;        /* tiles along z, y, x; in all */
     int64_t tpc, chunks;         /* weight gradient: tiles a block, blocks along the voxels */
     int64_t cbm;                 /* blocks along the output channels */
 } dplan;
 
+static int plan_ok(const dplan *c)
+{
+    if (c->smem > 99 * 1024 || c->nthr > 1024 || c->nthr < 32 || c->ST < 1 || c->ST > 2 || c->MB < 1 || c->MB > 4) return 0;
+    if (!c->wg && c->bf)
+        return c->MT >= 1 && c->NT >= 2 && c->NT % 2 == 0 && c->WM * c->WN * 32 == c->nthr && c->R % c->WN == 0 && c->CK % 16 == 0 &&
+               c->NT <= c->TY && c->TY % c->NT == 0 && c->Cip % c->CK == 0 && c->Cop % c->BM == 0 && c->BM % (16 * c->WM) == 0 && (!c->mx || c->CK == 32);
+    if (c->wg && c->bf) return c->MT >= 1 && c->MT <= 4 && c->NT >= 1 && c->NT <= 4 && c->TZ >= 1;
+    if (c->wg && (c->BM % 16 || c->BM > 32 || c->BN % 16 || c->BN > 32)) return 0;
+    return c->TZ >= 1 && (c->wg || (c->Cip % c->CK == 0 && c->ST == 1));
+}
+
 static void plan(const kern *k, dplan *c)
 {
     memset(c, 0, sizeof *c);
     const int64_t *d = k->dc;
+    static const int dv0[8];
+    const int *dv = k->kind == K_CONV ? k->dv : dv0;
     const char *e = getenv("NWC_GEMM");
     c->wg = (int)d[0], c->bf = e && !strcmp(e, "bf16"), c->mx = k->dmx;
     c->N = d[1], c->Ci = d[2], c->Co = d[3];
     for (int i = 0; i < 3; i++) c->X[i] = d[4 + i], c->O[i] = d[7 + i], c->K[i] = d[10 + i], c->P[i] = d[13 + i];
     c->T = (int)(c->K[0] * c->K[1] * c->K[2]);
     c->TY = 8, c->TX = 8;
+    c->ST = dv[3] ? dv[3] : 1, c->MB = dv[4] ? dv[4] : 2;
+    c->U = c->wg ? (dv[5] ? dv[5] : 2) : dv[7] ? dv[7] : 4;
     const int KD = (int)c->K[0], KH = (int)c->K[1], KW = (int)c->K[2];
     if (!c->wg && c->bf) {
         c->BM = c->Co <= 16 ? 16 : c->Co <= 32 ? 32 : c->Co <= 48 ? 48 : 64;
         c->CK = c->Ci <= 16 && !c->mx ? 16 : 32;
+        c->Cip = c->mx ? rup(c->Ci, 32) : rup(c->Ci, c->CK), c->Cop = rup(c->Co, c->BM);
         c->TZ = c->BM == 16 && c->CK == 16 ? 8 : 4;
         c->WM = c->BM == 64 ? 2 : 1;
+        int nw = 8;
+        if (dv[6]) c->BM = dv[6];
+        if (dv[0]) c->TZ = dv[0];
+        if (dv[1]) c->WM = dv[1];
+        if (dv[2]) c->CK = dv[2];
+        if (dv[5]) nw = dv[5];
         c->MT = c->BM / 16 / c->WM;
-        c->WN = 8 / c->WM;
+        c->WN = nw / c->WM;
         c->R = c->TZ * c->TY;
         c->NT = c->R / c->WN;
-        c->nthr = 256;
+        c->nthr = 32 * nw;
         c->SW = c->CK / 2 + 4;
         if (c->mx && c->NT % 2) c->mx = 0;
+        if (c->mx && !dv[4]) c->MB = 1;   /* the block-scaled kernel at 128 registers spills (2x slower) */
     } else if (!c->wg) {
         c->BM = c->Co <= 16 ? 16 : c->Co <= 32 ? 32 : 64;
         c->CPT = c->BM == 64 ? 8 : 4;
@@ -98,29 +126,33 @@ static void plan(const kern *k, dplan *c)
         c->R = 256 / c->NG;
         c->TZ = c->R / c->TY;
         c->nthr = 256;
+        c->Cop = rup(c->Co, c->BM);
     } else if (c->bf) {
-        c->MT = c->Co <= 16 ? 1 : 2, c->BM = 16 * c->MT;
-        c->NT = c->Ci <= 8 ? 1 : 2, c->BN = 8 * c->NT;
-        c->TZ = 4, c->R = c->TZ * c->TY;
+        c->MT = c->Co <= 16 ? 1 : 2, c->NT = c->Ci <= 8 ? 1 : 2, c->TZ = 4;
+        if (dv[0]) c->TZ = dv[0];
+        if (dv[1]) c->MT = dv[1];
+        if (dv[2]) c->NT = dv[2];
+        c->BM = 16 * c->MT, c->BN = 8 * c->NT, c->R = c->TZ * c->TY;
         c->nthr = 32 * KD * KH;
+        c->Cop = rup(c->Co, c->BM);
     } else {
-        c->BM = 16, c->BN = 16, c->CPT = 4;
-        c->TZ = 2, c->R = c->TZ * c->TY;
+        c->BM = dv[1] ? dv[1] : 16, c->BN = dv[2] ? dv[2] : 16, c->CPT = 4;   /* a thread BM / 4 output x BN / 8 input channels */
+        c->TZ = dv[0] ? dv[0] : 2, c->R = c->TZ * c->TY;
         c->nthr = 32 * KD * KH;
+        c->Cop = rup(c->Co, c->BM);
     }
     c->PZ = c->TZ + KD - 1, c->PY = c->TY + KH - 1, c->PX = c->TX + KW - 1;
     c->nt[0] = cdiv(c->O[0], c->TZ), c->nt[1] = cdiv(c->O[1], c->TY), c->nt[2] = cdiv(c->O[2], c->TX);
     c->ntile = c->N * c->nt[0] * c->nt[1] * c->nt[2];
-    c->Cop = rup(c->Co, c->BM);
     c->cbm = c->Cop / c->BM;
     if (c->mx) {   /* a position: 32 e4m3 bytes in 12 words (conflict-free ldmatrix), its scale byte after them all */
-        c->Cip = rup(c->Ci, 32);
         c->SW = 12;
-        c->smem = (size_t)c->PZ * c->PY * c->PX * (c->SW * 4 + 1);
+        c->sbuf = (size_t)rup((int64_t)c->PZ * c->PY * c->PX * (c->SW * 4 + 1), 16);
+        c->smem = c->sbuf * (size_t)c->ST;
         if (c->smem < (size_t)c->BM * 8) c->smem = (size_t)c->BM * 8;
     } else if (!c->wg && c->bf) {
-        c->Cip = rup(c->Ci, c->CK);
-        c->smem = (size_t)c->PZ * c->PY * c->PX * c->SW * 4;
+        c->sbuf = (size_t)c->PZ * c->PY * c->PX * c->SW * 4;
+        c->smem = c->sbuf * (size_t)c->ST;
     } else if (!c->wg) {
         c->PS = c->PX * c->PY;
         while (c->PS % 32 != 8) c->PS++;
@@ -128,7 +160,9 @@ static void plan(const kern *k, dplan *c)
         c->CK = 16;
         while (c->CK > 1 && (size_t)c->CK * c->CS * 4 > 49152) c->CK /= 2;
         c->Cip = rup(c->Ci, c->CK);
-        c->smem = (size_t)c->CK * c->CS * 4;
+        if (dv[2] && c->Cip % dv[2] == 0) c->CK = dv[2];
+        c->sbuf = (size_t)c->CK * c->CS * 4;
+        c->smem = c->sbuf * (size_t)c->ST;
     } else {
         if (c->bf) {
             c->PXs = (int)rup(c->PX, 2);
@@ -141,12 +175,30 @@ static void plan(const kern *k, dplan *c)
             c->XS = c->PZ * c->PY * c->PXs;
             while (c->XS % 32 != 4) c->XS++;
         }
-        c->smem = (size_t)(c->BM * c->GS + c->BN * c->XS) * 4;
+        c->sbuf = (size_t)(c->BM * c->GS + c->BN * c->XS) * 4;
+        c->smem = c->sbuf * (size_t)c->ST;
+        if (!dv[4]) c->MB = c->bf ? 2 : c->smem > 50000 ? 1 : 2;
         const int64_t cb = c->cbm * cdiv(c->Ci, c->BN);
-        int64_t ch = cdiv(4 * sms(), cb);
+        int64_t ch = cdiv((dv[7] ? dv[7] : 4) * sms(), cb);
         ch = ch < 1 ? 1 : ch > c->ntile ? c->ntile : ch;
         c->tpc = cdiv(c->ntile, ch);
         c->chunks = cdiv(c->ntile, c->tpc);
+    }
+    /* experiments: NWC_DCV="d0,d1,..,d7" a variant for every conv kernel that has none (ignored where it does not fit) */
+    const char *ov = getenv("NWC_DCV");
+    int any = 0;
+    for (int i = 0; i < 8; i++) any |= dv[i];
+    if (ov && k->kind == K_CONV && !any) {
+        kern t = *k;
+        int n = sscanf(ov, "%d,%d,%d,%d,%d,%d,%d,%d", &t.dv[0], &t.dv[1], &t.dv[2], &t.dv[3], &t.dv[4], &t.dv[5], &t.dv[6], &t.dv[7]);
+        for (int i = n < 0 ? 0 : n; i < 8; i++) t.dv[i] = 0;
+        any = 0;
+        for (int i = 0; i < 8; i++) any |= t.dv[i];
+        if (any) {
+            dplan v;
+            plan(&t, &v);
+            if (plan_ok(&v)) *c = v;
+        }
     }
 }
 
@@ -197,6 +249,7 @@ static const char *ctype(nt_dtype dt)
     return dt == NT_F32 ? "float" : dt == NT_I32 ? "int32_t" : (int)dt == ST_BF16 ? "uint16_t" : "uint8_t";
 }
 
+static const char *kname;   /* the kernel's name when not k<i> (the tuner's candidates) */
 static void header(sbuf *b, const jprog *p, int ki, int nthr, int minb)
 {
     const kern *k = &p->k[ki];
@@ -216,7 +269,8 @@ static void header(sbuf *b, const jprog *p, int ki, int nthr, int minb)
           "{%%0,%%1,%%2,%%3}, {%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3}, %%10, {0, 0}, %%11, {0, 0};\" : \"+f\"(d##_0), \"+f\"(d##_1), \"+f\"(d##_2), "
           "\"+f\"(d##_3) : \"r\"(a.x), \"r\"(a.y), \"r\"(a.z), \"r\"(a.w), \"r\"(b0), \"r\"(b1), \"r\"(sa), \"r\"(sb))\n"
           "#endif\n");
-    sb(b, "extern \"C\" __global__ void __launch_bounds__(%d, %d) k%d(", nthr, minb, ki);
+    if (kname) sb(b, "extern \"C\" __global__ void __launch_bounds__(%d, %d) %s(", nthr, minb, kname);
+    else sb(b, "extern \"C\" __global__ void __launch_bounds__(%d, %d) k%d(", nthr, minb, ki);
     for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
     sb(b, ") {\n");
 }
@@ -271,18 +325,31 @@ static int cl_plain(const jprog *p, const kern *k)
     return x->k == X_LOAD && p->slot[x->a].cl && p->slot[x->a].dt == NT_F32 ? x->a : -1;
 }
 /* load the 4 channels ch.. at halo position (iz, iy, ix) of the plain input into u, zero outside */
-static void cl_load4(sbuf *b, const jprog *p, const kern *k, const dplan *c, int ind)
+static void cl_load4(sbuf *b, const jprog *p, const kern *k, const dplan *c, int bfree, int ind)
 {
     const int s = cl_plain(p, k);
-    const long long Ci = (long long)c->Ci;
-    sb(b, "%*sfloat4 u = make_float4(0.f, 0.f, 0.f, 0.f);\n", ind, "");
-    sb(b, "%*sif (inb && ch < %lld) {\n", ind, "", Ci);
-    sb(b, "%*s    u = __ldg((const float4 *)(b%d + (((n * %lld + iz) * %lld + iy) * %lld + ix) * %lld + ch));\n", ind, "", s, (long long)c->X[0],
-       (long long)c->X[1], (long long)c->X[2], (long long)p->slot[s].cl);
-    if (c->Ci % 4)   /* the padding: whatever its writer left there */
-        sb(b, "%*s    if (ch + 1 >= %lld) u.y = 0.f;\n%*s    if (ch + 2 >= %lld) u.z = 0.f;\n%*s    if (ch + 3 >= %lld) u.w = 0.f;\n", ind, "", Ci, ind,
-           "", Ci, ind, "", Ci);
-    sb(b, "%*s}\n", ind, "");
+    const long long Ci = (long long)c->Ci, cl = (long long)p->slot[s].cl;
+    if (!bfree) {   /* (the f32 kernel's staging: measured a little faster this way) */
+        sb(b, "%*sfloat4 u = make_float4(0.f, 0.f, 0.f, 0.f);\n", ind, "");
+        sb(b, "%*sif (inb && ch < %lld) {\n", ind, "", Ci);
+        sb(b, "%*s    u = __ldg((const float4 *)(b%d + (((n * %lld + iz) * %lld + iy) * %lld + ix) * %lld + ch));\n", ind, "", s, (long long)c->X[0],
+           (long long)c->X[1], (long long)c->X[2], cl);
+        if (c->Ci % 4)   /* the padding: whatever its writer left there */
+            sb(b, "%*s    if (ch + 1 >= %lld) u.y = 0.f;\n%*s    if (ch + 2 >= %lld) u.z = 0.f;\n%*s    if (ch + 3 >= %lld) u.w = 0.f;\n", ind, "", Ci, ind,
+               "", Ci, ind, "", Ci);
+        sb(b, "%*s}\n", ind, "");
+        return;
+    }
+    /* branch free: the load at the position and channel clamped into the buffer, the lanes selected after */
+    sb(b, "%*sconst int ok = inb && ch < %lld;\n", ind, "", Ci);
+    sb(b, "%*sconst int cz = iz < 0 ? 0 : iz < %lld ? iz : %lld, cy = iy < 0 ? 0 : iy < %lld ? iy : %lld, cx = ix < 0 ? 0 : ix < %lld ? ix : %lld;\n",
+       ind, "", (long long)c->X[0], (long long)c->X[0] - 1, (long long)c->X[1], (long long)c->X[1] - 1, (long long)c->X[2], (long long)c->X[2] - 1);
+    sb(b, "%*sfloat4 u = __ldg((const float4 *)(b%d + (((n * %lld + cz) * %lld + cy) * %lld + cx) * %lld + (ch < %lld ? ch : %lld)));\n", ind, "", s,
+       (long long)c->X[0], (long long)c->X[1], (long long)c->X[2], cl, cl, cl - 4);
+    /* the padding past Ci: whatever its writer left there */
+    for (int i = 0; i < 4; i++)
+        if (i == 0 || c->Ci % 4) sb(b, "%*su.%c = ok && ch + %d < %lld ? u.%c : 0.f;\n", ind, "", "xyzw"[i], i, Ci, "xyzw"[i]);
+        else sb(b, "%*su.%c = ok ? u.%c : 0.f;\n", ind, "", "xyzw"[i], "xyzw"[i]);
 }
 
 /* statistic i's summand at the variables set before and the output value ev, added to acc */
@@ -463,69 +530,129 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
     sb(b, "}\n");
 }
 
+/* the bf16 forward form's staging: element e of the chunk at channel c0 (an expression) into the words at dst. Mode 0 loads and
+   stores; 1 loads into registers suffixed j (declared before, s<j> the word to store or -1); 2 stores them. A plain channels-last
+   f32 input goes 4 channels a load (u: 2 words), any other 2 channels (lo, hi: a word) */
+static void fst_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, const char *c0, const char *dst, int j, int mode, int ind)
+{
+    const int NPOS = c->PZ * c->PY * c->PX, plain = cl_plain(p, k) >= 0;
+    if (mode == 2) {
+        if (plain) sb(b, "%*sif (s%d >= 0) *(uint2 *)&%s[s%d] = make_uint2(dc_pk(u%d.x, u%d.y), dc_pk(u%d.z, u%d.w));\n", ind, "", j, dst, j, j, j, j, j);
+        else sb(b, "%*sif (s%d >= 0) %s[s%d] = dc_pk(lo%d, hi%d);\n", ind, "", j, dst, j, j, j);
+        return;
+    }
+    if (plain) {
+        sb(b, "%*s{\n", ind, "");
+        sb(b, "%*s    const int q = e / %d, c4 = e %% %d, ch = %s + 4 * c4;\n", ind, "", c->CK / 4, c->CK / 4, c0);
+        halo_pos(b, c, "q", ind + 4);
+        cl_load4(b, p, k, c, 1, ind + 4);
+        if (mode == 0) sb(b, "%*s    *(uint2 *)&%s[q * %d + 2 * c4] = make_uint2(dc_pk(u.x, u.y), dc_pk(u.z, u.w));\n", ind, "", dst, c->SW);
+        else sb(b, "%*s    u%d = u, s%d = q * %d + 2 * c4;\n", ind, "", j, j, c->SW);
+        sb(b, "%*s}\n", ind, "");
+        return;
+    }
+    /* branch free (as wg_el): evaluated at the clamped coordinates, selected after */
+    sb(b, "%*s{\n", ind, "");
+    split_e(b, reads_cl(p, k, k->ga), NPOS, c->CK / 2, "q", "cp", ind + 4);
+    halo_pos(b, c, "q", ind + 4);
+    sb(b, "%*s    const int ch = %s + 2 * cp;\n", ind, "", c0);
+    sb(b, "%*s    const int64_t v0 = n, v2 = iz < 0 ? 0 : iz < %lld ? iz : %lld, v3 = iy < 0 ? 0 : iy < %lld ? iy : %lld, v4 = ix < 0 ? 0 : ix < %lld ? ix : %lld;\n",
+       ind, "", (long long)c->X[0], (long long)c->X[0] - 1, (long long)c->X[1], (long long)c->X[1] - 1, (long long)c->X[2], (long long)c->X[2] - 1);
+    sb(b, "%*s    float lo, hi;\n", ind, "");
+    for (int h = 0; h < 2; h++) {
+        sb(b, "%*s    {\n%*s        const int64_t v1 = ch + %d < %lld ? ch + %d : %lld;\n", ind, "", ind, "", h, (long long)c->Ci, h, (long long)c->Ci - 1);
+        value(b, k, k->ga, h ? "hi" : "lo", ind + 8);
+        sb(b, "%*s    }\n%*s    %s = inb && ch + %d < %lld ? %s : 0.0f;\n", ind, "", ind, "", h ? "hi" : "lo", h, (long long)c->Ci, h ? "hi" : "lo");
+    }
+    if (mode == 0) sb(b, "%*s    %s[q * %d + cp] = dc_pk(lo, hi);\n", ind, "", dst, c->SW);
+    else sb(b, "%*s    lo%d = lo, hi%d = hi, s%d = q * %d + cp;\n", ind, "", j, j, j, c->SW);
+    sb(b, "%*s}\n", ind, "");
+}
+static int fst_total(const jprog *p, const kern *k, const dplan *c)
+{
+    return c->PZ * c->PY * c->PX * (cl_plain(p, k) >= 0 ? c->CK / 4 : c->CK / 2);
+}
+/* element threadIdx.x + off into registers suffixed j, branch free: past the end it loads the last one and stores nothing (s<j>
+   -1), as it does unless ok (an expression) */
+static void fst_piece(sbuf *b, const jprog *p, const kern *k, const dplan *c, const char *c0, int j, int off, const char *ok, int ind)
+{
+    const int tot = fst_total(p, k, c);
+    if (cl_plain(p, k) >= 0) sb(b, "%*sfloat4 u%d;\n", ind, "", j);
+    else sb(b, "%*sfloat lo%d, hi%d;\n", ind, "", j, j);
+    sb(b, "%*sint s%d;\n%*s{\n", ind, "", j, ind, "");
+    if (off + c->nthr <= tot) sb(b, "%*s    const int e = threadIdx.x + %d;\n", ind, "", off);
+    else sb(b, "%*s    const int e0 = threadIdx.x + %d, e = e0 < %d ? e0 : %d;\n", ind, "", off, tot, tot - 1);
+    fst_el(b, p, k, c, c0, "", j, 1, ind + 4);
+    if (off + c->nthr > tot) sb(b, "%*s    if (e0 >= %d) s%d = -1;\n", ind, "", tot, j);
+    if (ok) sb(b, "%*s    if (!(%s)) s%d = -1;\n", ind, "", ok, j);
+    sb(b, "%*s}\n", ind, "");
+}
+/* the whole chunk at c0 into dst: unrolled, the loads of a batch of U elements, then their stores */
+static void fst_all(sbuf *b, const jprog *p, const kern *k, const dplan *c, const char *c0, const char *dst, int ind)
+{
+    const int tot = fst_total(p, k, c), ni = (tot + c->nthr - 1) / c->nthr, U = c->U;
+    for (int j0 = 0; j0 < ni; j0 += U) {
+        sb(b, "%*s{\n", ind, "");
+        for (int j = j0; j < ni && j < j0 + U; j++) fst_piece(b, p, k, c, c0, j, j * c->nthr, nullptr, ind + 4);
+        for (int j = j0; j < ni && j < j0 + U; j++) fst_el(b, p, k, c, c0, dst, j, 2, ind + 4);
+        sb(b, "%*s}\n", ind, "");
+    }
+}
+
+/* the forward form's compute on one chunk: groups (16-channel step kc, tap) of mma, the ldmatrix base lb; between groups, the
+   pieces of the next chunk's staging (stages 2): piece i's loads before group gl[i], its stores after group gs[i] */
 static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
 {
     const kern *k = &p->k[ki];
-    const int NPOS = c->PZ * c->PY * c->PX, KH = (int)c->K[1], KW = (int)c->K[2], KD = (int)c->K[0];
+    const int KH = (int)c->K[1], KW = (int)c->K[2], KD = (int)c->K[0];
     const int64_t KC = c->Cip / 16;
-    header(b, p, ki, 256, 2);
+    const int plain = cl_plain(p, k) >= 0, total = fst_total(p, k, c), NI = (total + c->nthr - 1) / c->nthr, G = c->CK / 16 * c->T;
+    header(b, p, ki, c->nthr, c->MB);
     sb(b, "    extern __shared__ uint32_t xs[];\n");
     sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, g = l >> 2, t = l & 3, wm = w %% %d, wn = w / %d;\n", c->WM, c->WM);
     tile_of(b, c, "blockIdx.x");
     sb(b, "    const int cb = blockIdx.y, r0 = wn * %d, rz = r0 / %d, ry = r0 %% %d;\n", c->NT, c->TY, c->TY);
     /* ldmatrix x4: matrix m = l >> 3 is n tile (m >> 1) of the pair, k half (m & 1); row l & 7 the voxel */
-    sb(b, "    const uint32_t lb = (uint32_t)__cvta_generic_to_shared(xs) + (uint32_t)((((rz * %d + ry + (l >> 4 & 1)) * %d + (l & 7)) * %d + (l >> 3 & 1) * 4) * 4);\n",
+    sb(b, "    const uint32_t lb0 = (uint32_t)__cvta_generic_to_shared(xs) + (uint32_t)((((rz * %d + ry + (l >> 4 & 1)) * %d + (l & 7)) * %d + (l >> 3 & 1) * 4) * 4);\n",
        c->PY, c->PX, c->SW);
     sb(b, "    const uint4 *wa = (const uint4 *)b%d + ((int64_t)(cb * %d + wm * %d) * %lld) * 32 + l;\n", k->aux, c->BM / 16, c->MT,
        (long long)(c->T * KC));
     for (int i = 0; i < c->MT; i++)
         for (int j = 0; j < c->NT; j++) sb(b, "    float d%d_%d_0 = 0.f, d%d_%d_1 = 0.f, d%d_%d_2 = 0.f, d%d_%d_3 = 0.f;\n", i, j, i, j, i, j, i, j);
-    sb(b, "    for (int c0 = 0; c0 < %lld; c0 += %d) {\n", (long long)c->Cip, c->CK);
+    if (c->ST == 2) fst_all(b, p, k, c, "0", "xs", 4);
+    sb(b, "    for (int c0 = 0, it = 0; c0 < %lld; c0 += %d, it++) {\n", (long long)c->Cip, c->CK);
     sb(b, "        __syncthreads();\n");
-    if (cl_plain(p, k) >= 0) {
-        sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", NPOS * (c->CK / 4));
-        sb(b, "            const int q = e / %d, c4 = e %% %d, ch = c0 + 4 * c4;\n", c->CK / 4, c->CK / 4);
-        halo_pos(b, c, "q", 12);
-        cl_load4(b, p, k, c, 12);
-        sb(b, "            *(uint2 *)&xs[q * %d + 2 * c4] = make_uint2(dc_pk(u.x, u.y), dc_pk(u.z, u.w));\n        }\n", c->SW);
+    if (c->ST == 1) {
+        fst_all(b, p, k, c, "c0", "xs", 8);
+        sb(b, "        __syncthreads();\n        const uint32_t lb = lb0;\n");
     } else {
-    sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", NPOS * (c->CK / 2));
-    split_e(b, reads_cl(p, k, k->ga), NPOS, c->CK / 2, "q", "cp", 12);
-    halo_pos(b, c, "q", 12);
-    sb(b, "            float lo = 0.0f, hi = 0.0f;\n");
-    sb(b, "            if (inb) {\n");
-    sb(b, "                const int64_t v0 = n, v2 = iz, v3 = iy, v4 = ix;\n                const int ch = c0 + 2 * cp;\n");
-    sb(b, "                if (ch < %lld) {\n                    const int64_t v1 = ch;\n", (long long)c->Ci);
-    value(b, k, k->ga, "lo", 20);
-    sb(b, "                }\n                if (ch + 1 < %lld) {\n                    const int64_t v1 = ch + 1;\n", (long long)c->Ci);
-    value(b, k, k->ga, "hi", 20);
-    sb(b, "                }\n            }\n");
-    sb(b, "            xs[q * %d + cp] = dc_pk(lo, hi);\n        }\n", c->SW);
+        sb(b, "        const uint32_t lb = lb0 + (uint32_t)(it & 1) * %zuu;\n", c->sbuf);
+        sb(b, "        uint32_t *const xn = xs + ((it + 1) & 1) * %zu;\n        const int nx = c0 + %d < %lld, c1 = c0 + %d;\n", c->sbuf / 4, c->CK,
+           (long long)c->Cip, c->CK);
     }
-    sb(b, "        __syncthreads();\n");
     sb(b, "        const uint4 *wc = wa + (c0 >> 4) * 32;\n");
-    for (int kc = 0; kc < c->CK / 16; kc++)
-        for (int tz = 0; tz < KD; tz++)
-            for (int ty = 0; ty < KH; ty++)
-                for (int tx = 0; tx < KW; tx++) {
-                    const int tap = (tz * KH + ty) * KW + tx;
-                    sb(b, "        {\n");
-                    for (int i = 0; i < c->MT; i++)
-                        sb(b, "            const uint4 a%d = __ldg(wc + %lld);\n", i, (long long)(((int64_t)i * c->T + tap) * KC + kc) * 32);
-                    for (int j = 0; j < c->NT; j += 2) {
-                        const int off = (((tz * c->PY + ty + j) * c->PX + tx) * c->SW + kc * 8) * 4;
-                        sb(b, "            { uint32_t b0, b1, b2, b3;\n");
-                        sb(b, "              asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lb));\n", off);
-                        for (int i = 0; i < c->MT; i++)
-                            sb(b, "              DC_MMA(d%d_%d, a%d, b0, b1); DC_MMA(d%d_%d, a%d, b2, b3);\n", i, j, i, i, j + 1, i);
-                        sb(b, "            }\n");
-                    }
-                    sb(b, "        }\n");
-                }
+    const int lag = 2;
+    for (int gi = 0, pl = 0, ps = 0; gi < G; gi++) {
+        const int kc = gi / c->T, tap = gi % c->T, tz = tap / (KH * KW), ty = tap / KW % KH, tx = tap % KW;
+        /* piece i loads before group i * G / NI, stores after lag groups more (the last group at the latest) */
+        for (; c->ST == 2 && pl < NI && pl * G / NI <= gi; pl++) fst_piece(b, p, k, c, "c1", pl, pl * c->nthr, "nx", 8);
+        sb(b, "        {\n");
+        for (int i = 0; i < c->MT; i++)
+            sb(b, "            const uint4 a%d = __ldg(wc + %lld);\n", i, (long long)(((int64_t)i * c->T + tap) * KC + kc) * 32);
+        for (int j = 0; j < c->NT; j += 2) {
+            const int off = (((tz * c->PY + ty + j) * c->PX + tx) * c->SW + kc * 8) * 4;
+            sb(b, "            { uint32_t b0, b1, b2, b3;\n");
+            sb(b, "              asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lb));\n", off);
+            for (int i = 0; i < c->MT; i++)
+                sb(b, "              DC_MMA(d%d_%d, a%d, b0, b1); DC_MMA(d%d_%d, a%d, b2, b3);\n", i, j, i, i, j + 1, i);
+            sb(b, "            }\n");
+        }
+        sb(b, "        }\n");
+        for (; c->ST == 2 && ps < pl && (ps * G / NI + lag <= gi || gi == G - 1); ps++) fst_el(b, p, k, c, "c1", "xn", ps, 2, 8);
+    }
     sb(b, "    }\n");
     fwd_epilogue(b, p, k, c);
 }
-
 /* mx: the forward form on m16n8k32 e4m3 block-scaled mma. The input (stored e4m3, channels-last, cl channels a position)
    is staged a 32-channel block at a time as it lies: 8 words a position and its scale byte, zero outside; B is column g = the
    voxel, K 4t.. and 16 + 4t.. its channels, scale lane 4g. The epilogue is the bf16 kernel's. */
@@ -537,36 +664,74 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
     const jslot *q = &p->slot[k->p.x[k->ga].a];
     const int s = k->p.x[k->ga].a, bw = nwc_slot_bw(q);
     const int64_t cl = q->cl, so = nwc_slot_so(q);
-    header(b, p, ki, 256, 2);
-    sb(b, "    extern __shared__ uint32_t xs[];\n    uint8_t *const xsc = (uint8_t *)(xs + %d);\n", NPOS * c->SW);
+    const int vw = cl % 16 ? 1 : 4, NE = NPOS * 8 / vw, NS = (NPOS + c->nthr - 1) / c->nthr;   /* words a copy: 16 bytes when the runs allow */
+    header(b, p, ki, c->nthr, c->MB);
+    sb(b, "    extern __shared__ uint32_t xs[];\n");
     sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, g = l >> 2, t = l & 3, wm = w %% %d, wn = w / %d;\n", c->WM, c->WM);
     tile_of(b, c, "blockIdx.x");
     sb(b, "    const int cb = blockIdx.y, r0 = wn * %d, rz = r0 / %d, ry = r0 %% %d, pb = (rz * %d + ry) * %d + g;\n", c->NT, c->TY, c->TY, c->PY, c->PX);
     sb(b, "    const int64_t f0 = (int64_t)(cb * %d + wm * %d) * %lld;\n", c->BM / 16, c->MT, (long long)(c->T * KC));
-    sb(b, "    const uint32_t lb = (uint32_t)__cvta_generic_to_shared(xs) + (uint32_t)((((rz * %d + ry + (l >> 4 & 1)) * %d + (l & 7)) * %d + (l >> 3 & 1) * 4) * 4);\n",
-       c->PY, c->PX, c->SW);
+    sb(b, "    const uint32_t xs0 = (uint32_t)__cvta_generic_to_shared(xs);\n");
+    sb(b, "    const uint32_t lb0 = xs0 + (uint32_t)((((rz * %d + ry + (l >> 4 & 1)) * %d + (l & 7)) * %d + (l >> 3 & 1) * 4) * 4);\n", c->PY, c->PX, c->SW);
     sb(b, "    const uint4 *wa = (const uint4 *)b%d + f0 * 32 + l;\n    const uint32_t *wsa = (const uint32_t *)b%d + %lldll + f0 * 32 + l;\n", k->aux, k->aux,
        (long long)nf * 128);
     for (int i = 0; i < c->MT; i++)
         for (int j = 0; j < c->NT; j++) sb(b, "    float d%d_%d_0 = 0.f, d%d_%d_1 = 0.f, d%d_%d_2 = 0.f, d%d_%d_3 = 0.f;\n", i, j, i, j, i, j, i, j);
-    sb(b, "    for (int c0 = 0; c0 < %lld; c0 += 32) {\n        __syncthreads();\n", (long long)c->Cip);
-    const int vw = cl % 16 ? 1 : 4;   /* words a load: 16 bytes when the channel runs allow */
-    sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", NPOS * 8 / vw);
-    sb(b, "            const int q = e / %d, wd = e %% %d * %d;\n", 8 / vw, 8 / vw, vw);
-    halo_pos(b, c, "q", 12);
-    sb(b, "            const int64_t gp = ((n * %lld + iz) * %lld + iy) * %lld + ix;\n", (long long)c->X[0], (long long)c->X[1], (long long)c->X[2]);
-    if (vw == 4) {
-        sb(b, "            uint4 u = make_uint4(0u, 0u, 0u, 0u);\n");
-        sb(b, "            if (inb && c0 + 4 * wd < %lld) u = __ldg((const uint4 *)(b%d + gp * %lld + c0 + 4 * wd));\n", (long long)cl, s, (long long)cl);
-        sb(b, "            *(uint4 *)&xs[q * %d + wd] = u;\n", c->SW);
-    } else {
-        sb(b, "            uint32_t u = 0;\n            if (inb && c0 + 4 * wd < %lld) u = __ldg((const uint32_t *)(b%d + gp * %lld + c0 + 4 * wd));\n",
-           (long long)cl, s, (long long)cl);
-        sb(b, "            xs[q * %d + wd] = u;\n", c->SW);
+    /* staging the chunk at channel cc into the stage at byte offset bo: the codes by cp.async (zero filled outside), the scales
+       (127: 1.0 outside) through registers sc<j>, stored by mx_scales */
+#define MX_COPY(cc, bo, ind)                                                                                                          \
+    do {                                                                                                                              \
+        sb(b, "%*sfor (int e = threadIdx.x; e < %d; e += %d) {\n", ind, "", NE, c->nthr);                                            \
+        sb(b, "%*s    const int q = e / %d, wd = e %% %d * %d;\n", ind, "", 8 / vw, 8 / vw, vw);                                         \
+        halo_pos(b, c, "q", ind + 4);                                                                                                 \
+        sb(b, "%*s    const int ok = inb && %s + 4 * wd < %lld;\n", ind, "", cc, (long long)cl);                                         \
+        sb(b, "%*s    const uint8_t *src = b%d + (ok ? (((n * %lld + iz) * %lld + iy) * %lld + ix) * %lld + %s + 4 * wd : 0);\n", ind, "", s, \
+           (long long)c->X[0], (long long)c->X[1], (long long)c->X[2], (long long)cl, cc);                                            \
+        sb(b, "%*s    asm volatile(\"cp.async.%s.shared.global [%%0], [%%1], %d, %%2;\" :: \"r\"(xs0 + %s + (uint32_t)(q * %d + wd) * 4u), \"l\"(src), \"r\"(ok ? %d : 0));\n", \
+           ind, "", vw == 4 ? "cg" : "ca", 4 * vw, bo, c->SW, 4 * vw);                                                                \
+        sb(b, "%*s}\n", ind, "");                                                                                                     \
+    } while (0)
+#define MX_SCLOAD(cc, ind)                                                                                                            \
+    do {                                                                                                                              \
+        for (int j = 0; j < NS; j++) {                                                                                                \
+            sb(b, "%*suint32_t sc%d = 127u;\n%*s{\n", ind, "", j, ind, "");                                                        \
+            sb(b, "%*s    const int q = threadIdx.x + %d < %d ? threadIdx.x + %d : %d;\n", ind, "", j * c->nthr, NPOS, j * c->nthr, NPOS - 1); \
+            halo_pos(b, c, "q", ind + 4);                                                                                             \
+            sb(b, "%*s    if (inb) sc%d = b%d[%lldll + (((n * %lld + iz) * %lld + iy) * %lld + ix) * %lld + %s / %d];\n", ind, "", j, s,       \
+               (long long)so, (long long)c->X[0], (long long)c->X[1], (long long)c->X[2], (long long)(cl / bw), cc, bw);              \
+            sb(b, "%*s}\n", ind, "");                                                                                                 \
+        }                                                                                                                             \
+    } while (0)
+#define MX_SCSTORE(bo, cond, ind)                                                                                                     \
+    do {                                                                                                                              \
+        for (int j = 0; j < NS; j++)                                                                                                  \
+            sb(b, "%*sif (%sthreadIdx.x + %d < %d) ((uint8_t *)xs)[%s + %d + threadIdx.x + %d] = (uint8_t)sc%d;\n", ind, "", cond,      \
+               j * c->nthr, NPOS, bo, NPOS * c->SW * 4, j * c->nthr, j);                                                               \
+    } while (0)
+    if (c->ST == 2) {
+        sb(b, "    {\n");
+        MX_COPY("0", "0u", 8);
+        MX_SCLOAD("0", 8);
+        MX_SCSTORE("0u", "", 8);
+        sb(b, "        asm volatile(\"cp.async.wait_all;\" ::: \"memory\");\n    }\n");
     }
-    sb(b, "            if (wd == 0) xsc[q] = inb ? b%d[%lldll + gp * %lld + c0 / %d] : (uint8_t)127;\n        }\n", s, (long long)so,
-       (long long)(cl / bw), bw);
-    sb(b, "        __syncthreads();\n        const int64_t kc = c0 >> 5;\n");
+    sb(b, "    for (int c0 = 0, it = 0; c0 < %lld; c0 += 32, it++) {\n        __syncthreads();\n", (long long)c->Cip);
+    if (c->ST == 1) {
+        sb(b, "        const uint32_t lb = lb0;\n        const uint8_t *const xsc = (const uint8_t *)xs + %d;\n", NPOS * c->SW * 4);
+        MX_COPY("c0", "0u", 8);
+        MX_SCLOAD("c0", 8);
+        MX_SCSTORE("0u", "", 8);
+        sb(b, "        asm volatile(\"cp.async.wait_all;\" ::: \"memory\");\n        __syncthreads();\n");
+    } else {
+        sb(b, "        const uint32_t bc = (uint32_t)(it & 1) * %zuu, bn = (uint32_t)(~it & 1) * %zuu;\n", c->sbuf, c->sbuf);
+        sb(b, "        const uint32_t lb = lb0 + bc;\n        const uint8_t *const xsc = (const uint8_t *)xs + bc + %d;\n", NPOS * c->SW * 4);
+        sb(b, "        const int nx = c0 + 32 < %lld, c1 = c0 + 32;\n", (long long)c->Cip);
+        sb(b, "        if (nx) {\n");
+        MX_COPY("c1", "bn", 12);
+        sb(b, "        }\n");
+        MX_SCLOAD("(nx ? c1 : c0)", 8);
+    }
+    sb(b, "        const int64_t kc = c0 >> 5;\n");
     for (int tz = 0; tz < KD; tz++)
         for (int ty = 0; ty < KH; ty++)
             for (int tx = 0; tx < KW; tx++) {
@@ -587,6 +752,13 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
                 }
                 sb(b, "        }\n");
             }
+    if (c->ST == 2) {
+        MX_SCSTORE("bn", "nx && ", 8);
+        sb(b, "        asm volatile(\"cp.async.wait_all;\" ::: \"memory\");\n");
+    }
+#undef MX_COPY
+#undef MX_SCLOAD
+#undef MX_SCSTORE
     sb(b, "    }\n");
     fwd_epilogue(b, p, k, c);
 }
@@ -595,7 +767,7 @@ static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
 {
     const kern *k = &p->k[ki];
     const int KH = (int)c->K[1], KW = (int)c->K[2], KD = (int)c->K[0], CPT = c->CPT, NX = c->TX + KW - 1;
-    header(b, p, ki, 256, 2);
+    header(b, p, ki, c->nthr, c->MB);
     sb(b, "    extern __shared__ float xs[];\n");
     sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, cg = w %% %d, r = w / %d * 32 + l, rz = r / %d, ry = r %% %d;\n", c->NG,
        c->NG, c->TY, c->TY);
@@ -612,7 +784,7 @@ static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
         sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", npos * (c->CK / 4));
         sb(b, "            const int q = e / %d, c4 = e %% %d, ch = c0 + 4 * c4;\n", c->CK / 4, c->CK / 4);
         halo_pos(b, c, "q", 12);
-        cl_load4(b, p, k, c, 12);
+        cl_load4(b, p, k, c, 0, 12);
         sb(b, "            float *d = xs + 4 * c4 * %d + pz * %d + px * %d + py;\n", c->CS, c->PS, c->PY);
         sb(b, "            d[0] = u.x, d[%d] = u.y, d[%d] = u.z, d[%d] = u.w;\n        }\n", c->CS, 2 * c->CS, 3 * c->CS);
     } else {
@@ -716,75 +888,155 @@ static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "}\n");
 }
 
-/* the weight gradient's staging of one voxel tile: g rows (BM channels x R * 8 voxels), the input halo (BN channels) */
-static void wg_stage(sbuf *b, const jprog *p, const kern *k, const dplan *c)
+/* the weight gradient's staging of one voxel tile (n, z0, y0, x0 set before): g rows (BM channels x R * 8 voxels; bf16 pairs of
+   voxels) into gd, the input halo (BN channels, rows of PXs; bf16 pairs of positions) into xd. Element e of part x (0 g, 1 the
+   halo); mode 0 loads and stores, 1 loads into registers suffixed j (s<j> the word to store or -1), 2 stores them */
+static int wg_count(const dplan *c, int x)
 {
-    const int bf = c->bf, NV = c->R * 8;
-    /* g: bf16 pairs of voxels (v = 2 pp), f32 single voxels */
-    sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) {\n", c->BM * NV / (bf ? 2 : 1), c->nthr);
-    split_e(b, reads_cl(p, k, k->gbx), NV / (bf ? 2 : 1), c->BM, "pp", "cl", 12);
-    sb(b, "            const int v = pp * %d;\n", bf ? 2 : 1);
-    sb(b, "            const int oz = z0 + v / %d, oy = y0 + v / 8 %% %d, ox = x0 + v %% 8;\n", 8 * c->TY, c->TY);
-    sb(b, "            const int64_t co = (int64_t)co0 + cl;\n");
-    sb(b, "            float lo = 0.0f, hi = 0.0f;\n");
-    sb(b, "            if (co < %lld && oz < %lld && oy < %lld) {\n", (long long)c->Co, (long long)c->O[0], (long long)c->O[1]);
-    sb(b, "                const int64_t v5 = n, v6 = co, v7 = oz, v8 = oy;\n");
-    sb(b, "                if (ox < %lld) {\n                    const int64_t v9 = ox;\n", (long long)c->O[2]);
-    value(b, k, k->gbx, "lo", 20);
-    sb(b, "                }\n");
-    if (bf) {
-        sb(b, "                if (ox + 1 < %lld) {\n                    const int64_t v9 = ox + 1;\n", (long long)c->O[2]);
-        value(b, k, k->gbx, "hi", 20);
-        sb(b, "                }\n");
+    return x ? c->BN * (c->PZ * c->PY * c->PXs / (c->bf ? 2 : 1)) : c->BM * c->R * 8 / (c->bf ? 2 : 1);
+}
+static void wg_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, int x, const char *dst, int j, int mode, int ind)
+{
+    const int bf = c->bf;
+    if (mode == 2) {
+        if (bf) sb(b, "%*sif (s%d >= 0) %s[s%d] = dc_pk(lo%d, hi%d);\n", ind, "", j, dst, j, j, j);
+        else sb(b, "%*sif (s%d >= 0) %s[s%d] = lo%d;\n", ind, "", j, dst, j, j);
+        return;
     }
-    sb(b, "            }\n");
-    if (bf) sb(b, "            gs[cl * %d + pp] = dc_pk(lo, hi);\n        }\n", c->GS);
-    else sb(b, "            gs[cl * %d + pp] = lo;\n        }\n", c->GS);
-    /* the input halo: rows of PXs (bf16 pairs of positions) */
-    const int np = c->PZ * c->PY * c->PXs / (bf ? 2 : 1);
-    sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) {\n", c->BN * np, c->nthr);
-    split_e(b, reads_cl(p, k, k->ga), np, c->BN, "pp", "cl", 12);
-    sb(b, "            const int q = pp * %d;\n", bf ? 2 : 1);
-    sb(b, "            const int px = q %% %d, py = q / %d %% %d, pz = q / %d;\n", c->PXs, c->PXs, c->PY, c->PXs * c->PY);
-    sb(b, "            const int iz = z0 + pz - %d, iy = y0 + py - %d, ix = x0 + px - %d;\n", (int)c->P[0], (int)c->P[1], (int)c->P[2]);
-    sb(b, "            const int64_t ci = (int64_t)ci0 + cl;\n");
-    sb(b, "            float lo = 0.0f, hi = 0.0f;\n");
-    sb(b, "            if (ci < %lld && iz >= 0 && iz < %lld && iy >= 0 && iy < %lld) {\n", (long long)c->Ci, (long long)c->X[0], (long long)c->X[1]);
-    sb(b, "                const int64_t v0 = n, v1 = ci, v2 = iz, v3 = iy;\n");
-    sb(b, "                if (px < %d && ix >= 0 && ix < %lld) {\n                    const int64_t v4 = ix;\n", c->PX, (long long)c->X[2]);
-    value(b, k, k->ga, "lo", 20);
-    sb(b, "                }\n");
-    if (bf) {
-        sb(b, "                if (px + 1 < %d && ix + 1 >= 0 && ix + 1 < %lld) {\n                    const int64_t v4 = ix + 1;\n", c->PX,
-           (long long)c->X[2]);
-        value(b, k, k->ga, "hi", 20);
-        sb(b, "                }\n");
+    /* branch free: the operand is evaluated at the coordinates clamped into its domain (every load in bounds), the value
+       selected after, so the loads of consecutive elements can be in flight together */
+    sb(b, "%*s{\n", ind, "");
+    ind += 4;
+    if (!x) {
+        const int NV = c->R * 8;
+        split_e(b, reads_cl(p, k, k->gbx), NV / (bf ? 2 : 1), c->BM, "pp", "cl", ind);
+        sb(b, "%*sconst int v = pp * %d;\n", ind, "", bf ? 2 : 1);
+        sb(b, "%*sconst int oz = z0 + v / %d, oy = y0 + v / 8 %% %d, ox = x0 + v %% 8;\n", ind, "", 8 * c->TY, c->TY);
+        sb(b, "%*sconst int co = co0 + cl, ok = co < %lld && oz < %lld && oy < %lld;\n", ind, "", (long long)c->Co, (long long)c->O[0], (long long)c->O[1]);
+        sb(b, "%*sconst int64_t v5 = n, v6 = co < %lld ? co : %lld, v7 = oz < %lld ? oz : %lld, v8 = oy < %lld ? oy : %lld;\n", ind, "", (long long)c->Co,
+           (long long)c->Co - 1, (long long)c->O[0], (long long)c->O[0] - 1, (long long)c->O[1], (long long)c->O[1] - 1);
+        sb(b, "%*sfloat lo, hi = 0.0f;\n", ind, "");
+        sb(b, "%*s{\n%*s    const int64_t v9 = ox < %lld ? ox : %lld;\n", ind, "", ind, "", (long long)c->O[2], (long long)c->O[2] - 1);
+        value(b, k, k->gbx, "lo", ind + 4);
+        sb(b, "%*s    lo = ok && ox < %lld ? lo : 0.0f;\n%*s}\n", ind, "", (long long)c->O[2], ind, "");
+        if (bf) {
+            sb(b, "%*s{\n%*s    const int64_t v9 = ox + 1 < %lld ? ox + 1 : %lld;\n", ind, "", ind, "", (long long)c->O[2], (long long)c->O[2] - 1);
+            value(b, k, k->gbx, "hi", ind + 4);
+            sb(b, "%*s    hi = ok && ox + 1 < %lld ? hi : 0.0f;\n%*s}\n", ind, "", (long long)c->O[2], ind, "");
+        }
+        if (mode == 0) sb(b, "%*s%s[cl * %d + pp] = %s;\n", ind, "", dst, c->GS, bf ? "dc_pk(lo, hi)" : "lo");
+        else sb(b, "%*slo%d = lo, hi%d = hi, s%d = cl * %d + pp;\n", ind, "", j, j, j, c->GS);
+    } else {
+        const int np = c->PZ * c->PY * c->PXs / (bf ? 2 : 1);
+        split_e(b, reads_cl(p, k, k->ga), np, c->BN, "pp", "cl", ind);
+        sb(b, "%*sconst int q = pp * %d;\n", ind, "", bf ? 2 : 1);
+        sb(b, "%*sconst int px = q %% %d, py = q / %d %% %d, pz = q / %d;\n", ind, "", c->PXs, c->PXs, c->PY, c->PXs * c->PY);
+        sb(b, "%*sconst int iz = z0 + pz - %d, iy = y0 + py - %d, ix = x0 + px - %d;\n", ind, "", (int)c->P[0], (int)c->P[1], (int)c->P[2]);
+        sb(b, "%*sconst int ci = ci0 + cl, ok = ci < %lld && iz >= 0 && iz < %lld && iy >= 0 && iy < %lld;\n", ind, "", (long long)c->Ci,
+           (long long)c->X[0], (long long)c->X[1]);
+        sb(b, "%*sconst int64_t v0 = n, v1 = ci < %lld ? ci : %lld, v2 = iz < 0 ? 0 : iz < %lld ? iz : %lld, v3 = iy < 0 ? 0 : iy < %lld ? iy : %lld;\n",
+           ind, "", (long long)c->Ci, (long long)c->Ci - 1, (long long)c->X[0], (long long)c->X[0] - 1, (long long)c->X[1], (long long)c->X[1] - 1);
+        sb(b, "%*sfloat lo, hi = 0.0f;\n", ind, "");
+        for (int h = 0; h < 1 + bf; h++) {
+            sb(b, "%*s{\n%*s    const int xx = ix + %d;\n", ind, "", ind, "", h);
+            sb(b, "%*s    const int64_t v4 = xx < 0 ? 0 : xx < %lld ? xx : %lld;\n", ind, "", (long long)c->X[2], (long long)c->X[2] - 1);
+            value(b, k, k->ga, h ? "hi" : "lo", ind + 4);
+            sb(b, "%*s    %s = ok && px + %d < %d && xx >= 0 && xx < %lld ? %s : 0.0f;\n%*s}\n", ind, "", h ? "hi" : "lo", h, c->PX, (long long)c->X[2],
+               h ? "hi" : "lo", ind, "");
+        }
+        if (mode == 0) sb(b, "%*s%s[cl * %d + pp] = %s;\n", ind, "", dst, c->XS, bf ? "dc_pk(lo, hi)" : "lo");
+        else sb(b, "%*slo%d = lo, hi%d = hi, s%d = cl * %d + pp;\n", ind, "", j, j, j, c->XS);
     }
-    sb(b, "            }\n");
-    if (bf) sb(b, "            xs[cl * %d + pp] = dc_pk(lo, hi);\n        }\n", c->XS);
-    else sb(b, "            xs[cl * %d + pp] = lo;\n        }\n", c->XS);
+    sb(b, "%*s}\n", ind - 4, "");
+}
+/* element threadIdx.x + off of part x into registers suffixed j, branch free: past the end it loads the last one and stores
+   nothing (s<j> -1), as it does unless ok (an expression) */
+static void wg_piece(sbuf *b, const jprog *p, const kern *k, const dplan *c, int x, int j, int off, const char *ok, int ind)
+{
+    const int tot = wg_count(c, x);
+    sb(b, "%*s{\n", ind, "");
+    if (off + c->nthr <= tot) sb(b, "%*s    const int e = threadIdx.x + %d;\n", ind, "", off);
+    else sb(b, "%*s    const int e0 = threadIdx.x + %d, e = e0 < %d ? e0 : %d;\n", ind, "", off, tot, tot - 1);
+    wg_el(b, p, k, c, x, "", j, 1, ind + 4);
+    if (off + c->nthr > tot) sb(b, "%*s    if (e0 >= %d) s%d = -1;\n", ind, "", tot, j);
+    if (ok) sb(b, "%*s    if (!(%s)) s%d = -1;\n", ind, "", ok, j);
+    sb(b, "%*s}\n", ind, "");
+}
+/* the whole tile: unrolled, every element's loads first (registers suffixed with the element), then their stores, in batches */
+static int wg_count(const dplan *c, int x);
+static void wg_stage(sbuf *b, const jprog *p, const kern *k, const dplan *c, const char *gd, const char *xd, int ind)
+{
+    const int U = c->U;
+    for (int x = 0; x < 2; x++) {
+        const int tot = wg_count(c, x), ni = (tot + c->nthr - 1) / c->nthr;
+        for (int j0 = 0; j0 < ni; j0 += U) {
+            sb(b, "%*s{\n", ind, "");
+            for (int j = j0; j < ni && j < j0 + U; j++) {
+                sb(b, "%*s    float lo%d, hi%d;\n%*s    int s%d;\n", ind, "", j, j, ind, "", j);
+                wg_piece(b, p, k, c, x, j, j * c->nthr, nullptr, ind + 4);
+            }
+            for (int j = j0; j < ni && j < j0 + U; j++) wg_el(b, p, k, c, x, x ? xd : gd, j, 2, ind + 4);
+            sb(b, "%*s}\n", ind, "");
+        }
+    }
+}
+/* tile t's coordinates n, z0, y0, x0 */
+static void wg_tile(sbuf *b, const dplan *c, const char *t, int ind)
+{
+    sb(b, "%*sint64_t bt = %s;\n", ind, "", t);
+    sb(b, "%*sconst int x0 = (int)(bt %% %lld) * %d; bt /= %lld;\n", ind, "", (long long)c->nt[2], c->TX, (long long)c->nt[2]);
+    sb(b, "%*sconst int y0 = (int)(bt %% %lld) * %d; bt /= %lld;\n", ind, "", (long long)c->nt[1], c->TY, (long long)c->nt[1]);
+    sb(b, "%*sconst int z0 = (int)(bt %% %lld) * %d; bt /= %lld;\n", ind, "", (long long)c->nt[0], c->TZ, (long long)c->nt[0]);
+    sb(b, "%*sconst int64_t n = bt;\n", ind, "");
 }
 
 static void wg_head(sbuf *b, const dplan *c, const char *ty)
 {
-    sb(b, "    extern __shared__ %s sm[];\n    %s *gs = sm, *xs = sm + %d;\n", ty, ty, c->BM * c->GS);
+    sb(b, "    extern __shared__ %s sm[];\n    %s *const gs0 = sm, *const xs0 = sm + %d;\n", ty, ty, c->BM * c->GS);
     sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, wz = w / %d, wy = w %% %d;\n", (int)c->K[1], (int)c->K[1]);
     sb(b, "    const int co0 = (int)(blockIdx.y %% %lld) * %d, ci0 = (int)(blockIdx.y / %lld) * %d;\n", (long long)c->cbm, c->BM, (long long)c->cbm, c->BN);
 }
 
-static void wg_loop(sbuf *b, const jprog *p, const kern *k, const dplan *c)
+/* the loop over the block's tiles: stages 1 stage each tile, then compute; stages 2 stage tile t + 1 into the other buffer while
+   computing tile t, piece i of it loading before group i * G / NI of the G compute groups and storing lag groups later. The
+   compute group gi is emitted by grp(b, c, gi) and reads gs, xs (this tile's buffers) */
+typedef void wg_grp(sbuf *, const dplan *, int gi);
+static void wg_loop(sbuf *b, const jprog *p, const kern *k, const dplan *c, int G, wg_grp *grp, const char *ty)
 {
     sb(b, "    const int64_t tb = (int64_t)blockIdx.x * %lld, te = tb + %lld < %lld ? tb + %lld : %lld;\n", (long long)c->tpc, (long long)c->tpc,
        (long long)c->ntile, (long long)c->tpc, (long long)c->ntile);
-    sb(b, "    for (int64_t tile = tb; tile < te; tile++) {\n");
-    sb(b, "    int64_t bt = tile;\n");
-    sb(b, "    const int x0 = (int)(bt %% %lld) * %d; bt /= %lld;\n", (long long)c->nt[2], c->TX, (long long)c->nt[2]);
-    sb(b, "    const int y0 = (int)(bt %% %lld) * %d; bt /= %lld;\n", (long long)c->nt[1], c->TY, (long long)c->nt[1]);
-    sb(b, "    const int z0 = (int)(bt %% %lld) * %d; bt /= %lld;\n", (long long)c->nt[0], c->TZ, (long long)c->nt[0]);
-    sb(b, "    const int64_t n = bt;\n");
-    sb(b, "        __syncthreads();\n");
-    wg_stage(b, p, k, c);
-    sb(b, "        __syncthreads();\n");
+    if (c->ST == 1) {
+        sb(b, "    for (int64_t tile = tb; tile < te; tile++) {\n        %s *const gs = gs0, *const xs = xs0;\n", ty);
+        sb(b, "        {\n");
+        wg_tile(b, c, "tile", 12);
+        sb(b, "            __syncthreads();\n");
+        wg_stage(b, p, k, c, "gs", "xs", 12);
+        sb(b, "        }\n        __syncthreads();\n");
+        for (int gi = 0; gi < G; gi++) grp(b, c, gi);
+        sb(b, "    }\n");
+        return;
+    }
+    const int n0 = (wg_count(c, 0) + c->nthr - 1) / c->nthr, n1 = (wg_count(c, 1) + c->nthr - 1) / c->nthr, NI = n0 + n1, lag = 2;
+    const size_t bw = c->sbuf / 4;
+    sb(b, "    {\n");
+    wg_tile(b, c, "tb", 8);
+    wg_stage(b, p, k, c, "gs0", "xs0", 8);
+    sb(b, "    }\n");
+    sb(b, "    for (int64_t tile = tb, it = 0; tile < te; tile++, it++) {\n        __syncthreads();\n");
+    sb(b, "        %s *const gs = gs0 + (it & 1) * %zu, *const xs = xs0 + (it & 1) * %zu;\n", ty, bw, bw);
+    sb(b, "        %s *const gn = gs0 + (~it & 1) * %zu, *const xn = xs0 + (~it & 1) * %zu;\n", ty, bw, bw);
+    sb(b, "        const int nx = tile + 1 < te;\n");
+    wg_tile(b, c, "nx ? tile + 1 : tile", 8);   /* the last tile stages itself again, stores nothing */
+    for (int gi = 0, pl = 0, ps = 0; gi < G; gi++) {
+        for (; pl < NI && pl * G / NI <= gi; pl++) {
+            const int x = pl >= n0, e = x ? pl - n0 : pl;
+            sb(b, "        float lo%d, hi%d;\n        int s%d;\n", pl, pl, pl);
+            wg_piece(b, p, k, c, x, pl, e * c->nthr, "nx", 8);
+        }
+        grp(b, c, gi);
+        for (; ps < pl && (ps * G / NI + lag <= gi || gi == G - 1); ps++) wg_el(b, p, k, c, ps >= n0, ps >= n0 ? "xn" : "gn", ps, 2, 8);
+    }
+    sb(b, "    }\n");
 }
 
 static void wg_store(sbuf *b, const kern *k, const dplan *c, const char *co, const char *ci, const char *tx, const char *v)
@@ -796,41 +1048,44 @@ static void wg_store(sbuf *b, const kern *k, const dplan *c, const char *co, con
     else sb(b, "    if (%s < %lld && %s < %lld) %s = %s;\n", co, (long long)c->Co, ci, (long long)c->Ci, at, v);
 }
 
+/* bf16: group s is voxel rows 2s, 2s + 1 (k 16 = two rows of 8): A = g by ldmatrix, B = the halo row at each tap x */
+static void wg_grp_bf16(sbuf *b, const dplan *c, int s)
+{
+    const int KW = (int)c->K[2], r0 = 2 * s, r1 = r0 + 1;
+    const int p0 = ((r0 / c->TY) * c->PY + r0 % c->TY) * c->PXs, p1 = ((r1 / c->TY) * c->PY + r1 % c->TY) * c->PXs;
+    sb(b, "        {\n");
+    sb(b, "            const uint32_t ga = (uint32_t)__cvta_generic_to_shared(gs) + gl;\n            const uint32_t *const xb = xs + xo;\n");
+    for (int i = 0; i < c->MT; i++)
+        sb(b, "            uint4 a%d; asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(a%d.x), \"=r\"(a%d.y), \"=r\"(a%d.z), \"=r\"(a%d.w) : \"r\"(ga));\n",
+           i, (i * 16 * c->GS + 8 * s) * 4, i, i, i, i);
+    for (int x = 0; x < KW; x++)
+        for (int j = 0; j < c->NT; j++) {
+            const int o0 = j * 8 * c->XS + (p0 + x) / 2, o1 = j * 8 * c->XS + (p1 + x) / 2;
+            if (x % 2 == 0) sb(b, "            { const uint32_t b0 = xb[%d], b1 = xb[%d];\n", o0, o1);
+            else
+                sb(b, "            { const uint32_t b0 = __byte_perm(xb[%d], xb[%d], 0x5432), b1 = __byte_perm(xb[%d], xb[%d], 0x5432);\n", o0, o0 + 1, o1,
+                   o1 + 1);
+            for (int i = 0; i < c->MT; i++) sb(b, "              DC_MMA(d%d_%d_%d, a%d, b0, b1);\n", x, i, j, i);
+            sb(b, "            }\n");
+        }
+    sb(b, "        }\n");
+}
+
 static void emit_wg_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
 {
     const kern *k = &p->k[ki];
     const int KW = (int)c->K[2];
-    header(b, p, ki, c->nthr, 2);
+    header(b, p, ki, c->nthr, c->MB);
     wg_head(b, c, "uint32_t");
     sb(b, "    const int g = l >> 2, t = l & 3;\n");
     /* ldmatrix x4 of g: matrix m = l >> 3 is rows (m & 1) * 8.. (channels), k half m >> 1 */
-    sb(b, "    const uint32_t ga = (uint32_t)__cvta_generic_to_shared(gs) + (uint32_t)((((l & 7) + (l >> 3 & 1) * 8) * %d + (l >> 4) * 4) * 4);\n", c->GS);
-    sb(b, "    const uint32_t *xb = xs + g * %d + t + (wz * %d + wy) * %d;\n", c->XS, c->PY, c->PXs / 2);
+    sb(b, "    const uint32_t gl = (uint32_t)((((l & 7) + (l >> 3 & 1) * 8) * %d + (l >> 4) * 4) * 4);\n", c->GS);
+    sb(b, "    const int xo = g * %d + t + (wz * %d + wy) * %d;\n", c->XS, c->PY, c->PXs / 2);
     for (int x = 0; x < KW; x++)
         for (int i = 0; i < c->MT; i++)
             for (int j = 0; j < c->NT; j++)
                 sb(b, "    float d%d_%d_%d_0 = 0.f, d%d_%d_%d_1 = 0.f, d%d_%d_%d_2 = 0.f, d%d_%d_%d_3 = 0.f;\n", x, i, j, x, i, j, x, i, j, x, i, j);
-    wg_loop(b, p, k, c);
-    for (int s = 0; s < c->R / 2; s++) {
-        const int r0 = 2 * s, r1 = r0 + 1;
-        const int p0 = ((r0 / c->TY) * c->PY + r0 % c->TY) * c->PXs, p1 = ((r1 / c->TY) * c->PY + r1 % c->TY) * c->PXs;
-        sb(b, "        {\n");
-        for (int i = 0; i < c->MT; i++)
-            sb(b, "            uint4 a%d; asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(a%d.x), \"=r\"(a%d.y), \"=r\"(a%d.z), \"=r\"(a%d.w) : \"r\"(ga));\n",
-               i, (i * 16 * c->GS + 8 * s) * 4, i, i, i, i);
-        for (int x = 0; x < KW; x++)
-            for (int j = 0; j < c->NT; j++) {
-                const int o0 = j * 8 * c->XS + (p0 + x) / 2, o1 = j * 8 * c->XS + (p1 + x) / 2;
-                if (x % 2 == 0) sb(b, "            { const uint32_t b0 = xb[%d], b1 = xb[%d];\n", o0, o1);
-                else
-                    sb(b, "            { const uint32_t b0 = __byte_perm(xb[%d], xb[%d], 0x5432), b1 = __byte_perm(xb[%d], xb[%d], 0x5432);\n", o0, o0 + 1,
-                       o1, o1 + 1);
-                for (int i = 0; i < c->MT; i++) sb(b, "              DC_MMA(d%d_%d_%d, a%d, b0, b1);\n", x, i, j, i);
-                sb(b, "            }\n");
-            }
-        sb(b, "        }\n");
-    }
-    sb(b, "    }\n");
+    wg_loop(b, p, k, c, c->R / 2, wg_grp_bf16, "uint32_t");
     for (int x = 0; x < KW; x++)
         for (int i = 0; i < c->MT; i++)
             for (int j = 0; j < c->NT; j++)
@@ -845,38 +1100,43 @@ static void emit_wg_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "}\n");
 }
 
-static void emit_wg_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
+/* f32: group row is one voxel row: g (4 channels x 8 voxels) and the halo row (BN / 8 channels) as float4, KW taps */
+static void wg_grp_f32(sbuf *b, const dplan *c, int row)
 {
-    const kern *k = &p->k[ki];
-    const int KW = (int)c->K[2], NX = c->PXs / 4;
-    header(b, p, ki, c->nthr, c->smem > 50000 ? 1 : 2);
-    wg_head(b, c, "float");
-    sb(b, "    const int cgo = l >> 3, cgi = l & 7;\n");
-    for (int x = 0; x < KW; x++)
-        for (int j = 0; j < 4; j++)
-            for (int i = 0; i < c->BN / 8; i++) sb(b, "    float a%d_%d_%d = 0.f;\n", x, j, i);
-    wg_loop(b, p, k, c);
-    sb(b, "        for (int row = 0; row < %d; row++) {\n", c->R);
-    sb(b, "            const int rz = row / %d, ry = row %% %d;\n", c->TY, c->TY);
-    for (int j = 0; j < 4; j++)
-        sb(b, "            const float4 g%d_0 = DC_LD4(&gs[(cgo * 4 + %d) * %d + row * 8]), g%d_1 = DC_LD4(&gs[(cgo * 4 + %d) * %d + row * 8 + 4]);\n",
-           j, j, c->GS, j, j, c->GS);
-    sb(b, "            const float *xh = xs + ((rz + wz) * %d + ry + wy) * %d;\n", c->PY, c->PXs);
+    const int KW = (int)c->K[2], NX = c->PXs / 4, rz = row / c->TY, ry = row % c->TY;
+    sb(b, "        {\n");
+    for (int j = 0; j < c->BM / 4; j++)
+        sb(b, "            const float4 g%d_0 = DC_LD4(&gs[(cgo * %d + %d) * %d + %d]), g%d_1 = DC_LD4(&gs[(cgo * %d + %d) * %d + %d]);\n", j, c->BM / 4,
+           j, c->GS, row * 8, j, c->BM / 4, j, c->GS, row * 8 + 4);
+    sb(b, "            const float *xh = xs + ((%d + wz) * %d + %d + wy) * %d;\n", rz, c->PY, ry, c->PXs);
     for (int i = 0; i < c->BN / 8; i++)
         for (int m = 0; m < NX; m++) sb(b, "            const float4 x%d_%d = DC_LD4(&xh[(cgi * %d + %d) * %d + %d]);\n", i, m, c->BN / 8, i, c->XS, 4 * m);
     for (int x = 0; x < KW; x++)
-        for (int j = 0; j < 4; j++)
+        for (int j = 0; j < c->BM / 4; j++)
             for (int i = 0; i < c->BN / 8; i++)
                 for (int v = 0; v < 8; v++) {
                     const int xi = v + x;
                     sb(b, "            a%d_%d_%d = fmaf(g%d_%d.%c, x%d_%d.%c, a%d_%d_%d);\n", x, j, i, j, v / 4, "xyzw"[v % 4], i, xi / 4, "xyzw"[xi % 4], x, j, i);
                 }
-    sb(b, "        }\n    }\n");
+    sb(b, "        }\n");
+}
+
+static void emit_wg_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
+{
+    const kern *k = &p->k[ki];
+    const int KW = (int)c->K[2];
+    header(b, p, ki, c->nthr, c->MB);
+    wg_head(b, c, "float");
+    sb(b, "    const int cgo = l >> 3, cgi = l & 7;\n");
     for (int x = 0; x < KW; x++)
-        for (int j = 0; j < 4; j++)
+        for (int j = 0; j < c->BM / 4; j++)
+            for (int i = 0; i < c->BN / 8; i++) sb(b, "    float a%d_%d_%d = 0.f;\n", x, j, i);
+    wg_loop(b, p, k, c, c->R, wg_grp_f32, "float");
+    for (int x = 0; x < KW; x++)
+        for (int j = 0; j < c->BM / 4; j++)
             for (int i = 0; i < c->BN / 8; i++) {
                 char co[64], ci[64], v[32], tx[8];
-                snprintf(co, sizeof co, "(int64_t)(co0 + cgo * 4 + %d)", j);
+                snprintf(co, sizeof co, "(int64_t)(co0 + cgo * %d + %d)", c->BM / 4, j);
                 snprintf(ci, sizeof ci, "(int64_t)(ci0 + cgi * %d + %d)", c->BN / 8, i);
                 snprintf(v, sizeof v, "a%d_%d_%d", x, j, i);
                 snprintf(tx, sizeof tx, "%d", x);
@@ -885,15 +1145,45 @@ static void emit_wg_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "}\n");
 }
 
-char *nwc_emit_cu_conv(const jprog *p, int ki)
+char *nwc_emit_cu_conv(const jprog *p, int ki, const char *name)
 {
     const kern *k = &p->k[ki];
     dplan c;
     plan(k, &c);
     sbuf b = {0};
     sb(&b, "%s", "");
+    kname = name;
     if (k->kind == K_CONVW) (c.mx ? emit_pack_mx : emit_pack)(&b, p, ki, &c);
     else if (c.wg) (c.bf ? emit_wg_bf16 : emit_wg_f32)(&b, p, ki, &c);
     else (c.mx ? emit_fwd_mx : c.bf ? emit_fwd_bf16 : emit_fwd_f32)(&b, p, ki, &c);
+    kname = nullptr;
     return b.s;
+}
+
+/* ---- the tuner's search space (jit.c tune_conv): the values each variant parameter may take (0 ends a list) ---- */
+int nwc_conv_params(const kern *k, int vals[8][8])
+{
+    dplan c;
+    plan(k, &c);
+    memset(vals, 0, sizeof(int[8][8]));
+    if (k->kind != K_CONV) return 0;
+    static const int fb[8][8] = {{2, 4, 8}, {1, 2, 4}, {16, 32, 64}, {1, 2}, {1, 2}, {4, 8}, {16, 32, 48, 64}, {2, 4, 8, 16}};
+    static const int ff[8][8] = {{0}, {0}, {4, 8, 16}, {0}, {1, 2}};
+    static const int wb[8][8] = {{1, 2, 4, 8}, {1, 2, 4}, {1, 2, 4}, {1, 2}, {1, 2, 3}, {1, 2, 4, 8}, {0}, {1, 2, 4, 8}};
+    static const int wf[8][8] = {{1, 2, 4}, {16, 32}, {16, 32}, {1, 2}, {1, 2}, {1, 2, 4, 8}, {0}, {1, 2, 4, 8}};
+    memcpy(vals, c.wg ? (c.bf ? wb : wf) : c.bf ? fb : ff, sizeof(int[8][8]));
+    return 1;
+}
+
+/* the variant's plan: 0 when it does not fit, else 1 and its signature (the plan's knobs: equal for variants that emit the
+   same kernel) */
+int nwc_conv_variant(const kern *k, const int dv[8], char *sig, size_t n)
+{
+    kern t = *k;
+    memcpy(t.dv, dv, sizeof t.dv);
+    dplan c;
+    plan(&t, &c);
+    if (!plan_ok(&c)) return 0;
+    snprintf(sig, n, "%d %d %d %d %d %d %d %d %d %d %d %lld", c.TZ, c.BM, c.BN, c.CK, c.MT, c.NT, c.WM, c.nthr, c.ST, c.MB, c.U, (long long)c.tpc);
+    return 1;
 }

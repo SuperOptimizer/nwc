@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <cuda_runtime.h>
 #include "jit.h"
 #include "../third_party/ultra/fp.h"
@@ -85,7 +86,33 @@ static int test_conv_direct(void)
     return bad;
 }
 NWC_TEST(conv_direct);
-
+/* the tuner's variants (conv_cu.c plan: tiles, warps, channel chunks, two-stage rings, launch bounds, staging batches, voxel
+   chunks), forced with NWC_DCV on every conv of a case (a variant that does not fit a kernel leaves it at its default), in bf16,
+   f32 and with e4m3 inputs on the block-scaled mma; each against the reference as conv_direct */
+const char *mcuda_backend(void);
+static int test_conv_variants(void)
+{
+    if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU (the emulator would take minutes)\n"), NWC_SKIP;
+    static const char *const vb[] = {"2,0,0,2,2",       "8,1,16,2,1,0,0,2", "4,4,64,1,1,4,0,4", "1,1,1,2,1,1,0,1",
+                                     "2,2,32,2,2,8,32,16", "4,1,4,2,1,8,16,1",  "0,0,0,0,3,0,0,8"};
+    static const char *const vf[] = {"1,0,4,2,1,4,0,1", "4,0,16,1,1,8,0,8", "2,0,8,2,2,2,0,2"};
+    static const int c[][8] = {{1, 32, 64, 6, 9, 17, 3, 1}, {2, 16, 16, 5, 6, 7, 1, 0}, {1, 64, 48, 9, 10, 11, 3, 1}};
+    int bad = 0;
+    for (int a = 0; a < 3; a++) {
+        if (a == 2) setenv("NWC_ACT", "fp8", 1);
+        const char *const *v = a == 1 ? vf : vb;
+        const int nv = a == 1 ? (int)(sizeof vf / sizeof *vf) : (int)(sizeof vb / sizeof *vb);
+        for (int i = 0; i < nv; i++) {
+            setenv("NWC_DCV", v[i], 1);
+            printf("  [%s]%s\n", v[i], a == 2 ? " fp8" : "");
+            for (size_t j = 0; j < sizeof c / sizeof *c; j++)
+                bad |= dcase(a == 1 ? "f32" : "bf16", a == 2 ? 2e-2 : 1e-5, c[j][0], c[j][1], c[j][2], c[j][3], c[j][4], c[j][5], c[j][6], c[j][7]);
+        }
+    }
+    unsetenv("NWC_DCV"), unsetenv("NWC_ACT");
+    return bad;
+}
+NWC_TEST(conv_variants);
 /* convs chained the way a net chains them: conv -> group norm -> relu -> conv -> conv, its loss and every gradient against
    the reference. On the GPU the group norm's sums come from the first conv's epilogue, the second conv's output (read only
    by convs, or the elementwise kernel's after it) and the gradients the convs pass back are stored channels-last. */
