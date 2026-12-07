@@ -40,15 +40,6 @@ static int sms(void)
     return n;
 }
 
-/* mcuda's CPU run time computes the f32 kernels wrong (its x86-64 translation of their loops: MCUDA_JIT=0,
-   MCUDA_JIT_NOLOOP=1 or MCUDA_JIT_NOCACHE=1 get them right), so there f32 convs keep the GEMM */
-const char *mcuda_backend(void);
-int nwc_conv_direct_ok(void)
-{
-    const char *e = getenv("NWC_GEMM");
-    return (e && !strcmp(e, "bf16")) || !strcmp(mcuda_backend(), "gpu");
-}
-
 /* ---- the plan of a kernel: tiles, warps, shared memory ---- */
 typedef struct {
     int wg, bf;
