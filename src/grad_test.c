@@ -122,6 +122,44 @@ static nt f_attn(const nt *p) { return nt_attention(p[0], p[1], p[2], nullptr); 
 static nt f_softmax(const nt *p) { return nt_concat(2, (nt[]){nt_softmax(p[0], 0), nt_log_softmax(p[0], 1)}, 1); }
 static nt f_mse(const nt *p) { return nt_reshape(nt_mse(p[0], p[1]), 1, (int64_t[]){1}); }
 
+static nt flat(nt x) { return nt_reshape(x, 1, (int64_t[]){-1}); }
+static nt f_unfold(const nt *p)   /* [1][2][4][5] */
+{
+    nt u = nt_unfold(p[0], (int[]){2, 3}, (int[]){2, 1}, (int[]){1, 1}, (int[]){1, 2});
+    nt c = nt_fold(nt_unfold(p[0], (int[]){3, 2}, nullptr, (int[]){1, 0}, nullptr), (int64_t[]){4, 5}, (int[]){3, 2}, nullptr, (int[]){1, 0}, nullptr);
+    return nt_concat(2, (nt[]){flat(u), flat(nt_square(c))}, 0);
+}
+static nt f_pool(const nt *p)   /* [1][2][4][5][3] */
+{
+    nt m = nt_max_pool(p[0], (int[]){2, 2, 2}, nullptr, nullptr);
+    nt m2 = nt_max_pool(p[0], (int[]){3, 2, 2}, (int[]){1, 2, 1}, (int[]){1, 0, 1});
+    nt a = nt_avg_pool(p[0], (int[]){2, 3, 2}, (int[]){2, 1, 1}, (int[]){0, 1, 1});
+    return nt_concat(3, (nt[]){flat(m), flat(m2), flat(a)}, 0);
+}
+static nt f_upsample(const nt *p)   /* [1][2][2][3][2] */
+{
+    nt n = nt_upsample_nearest(p[0], (int[]){2, 1, 3});
+    nt l = nt_upsample_linear(p[0], (int64_t[]){3, 5, 4}, 0);
+    nt c = nt_upsample_linear(p[0], (int64_t[]){4, 2, 3}, 1);
+    return nt_concat(3, (nt[]){flat(nt_square(n)), flat(nt_square(l)), flat(nt_square(c))}, 0);
+}
+static nt f_shuffle(const nt *p)   /* [1][8][2][3][2] */
+{
+    nt s = nt_pixel_shuffle(p[0], (int[]){2, 2, 2});
+    return nt_concat(2, (nt[]){flat(s), flat(nt_pixel_unshuffle(nt_square(s), (int[]){2, 1, 2}))}, 0);
+}
+static nt f_setce(const nt *p)   /* [5][4] */
+{
+    const int32_t bits[5] = {1, 6, 15, 8, 5};
+    nt A = nt_set_mask(nt_input(NT_I32, 1, (int64_t[]){5}, bits), 4);
+    return nt_set_cross_entropy(p[0], A);
+}
+static nt f_dice(const nt *p)   /* [2][3][4]: p[0] logits, p[1] target */
+{
+    nt w = nt_cast(nt_gt(nt_rand(3, (int64_t[]){2, 3, 4}, 5), nt_const(0.3)), NT_F32);
+    return nt_reshape(nt_dice_loss(nt_sigmoid(p[0]), nt_sigmoid(p[1]), w, 1e-3), 1, (int64_t[]){1});
+}
+
 static int test_grad(void)
 {
     int bad = 0;
@@ -141,6 +179,12 @@ static int test_grad(void)
     bad |= check("attention", f_attn, 3, (const int64_t[][9]){S3(2, 3, 4), S3(2, 5, 4), S3(2, 5, 2)}, 0);
     bad |= check("softmax", f_softmax, 1, (const int64_t[][9]){S2(3, 4)}, 0);
     bad |= check("mse", f_mse, 2, (const int64_t[][9]){S2(3, 4), S2(3, 4)}, 0);
+    bad |= check("unfold", f_unfold, 1, (const int64_t[][9]){S4(1, 2, 4, 5)}, 0);
+    bad |= check("pool", f_pool, 1, (const int64_t[][9]){S5(1, 2, 4, 5, 3)}, 0);
+    bad |= check("upsample", f_upsample, 1, (const int64_t[][9]){S5(1, 2, 2, 3, 2)}, 0);
+    bad |= check("shuffle", f_shuffle, 1, (const int64_t[][9]){S5(1, 8, 2, 3, 2)}, 0);
+    bad |= check("set_ce", f_setce, 1, (const int64_t[][9]){S2(5, 4)}, 0);
+    bad |= check("dice", f_dice, 2, (const int64_t[][9]){S3(2, 3, 4), S3(2, 3, 4)}, 0);
     return bad;
 }
 NWC_TEST(grad);
@@ -164,6 +208,12 @@ static const jcase cases[] = {
     {"attention", f_attn, 3, {S3(2, 3, 4), S3(2, 5, 4), S3(2, 5, 2)}, 0},
     {"softmax", f_softmax, 1, {S2(3, 4)}, 0},
     {"mse", f_mse, 2, {S2(3, 4), S2(3, 4)}, 0},
+    {"unfold", f_unfold, 1, {S4(1, 2, 4, 5)}, 0},
+    {"pool", f_pool, 1, {S5(1, 2, 4, 5, 3)}, 0},
+    {"upsample", f_upsample, 1, {S5(1, 2, 2, 3, 2)}, 0},
+    {"shuffle", f_shuffle, 1, {S5(1, 8, 2, 3, 2)}, 0},
+    {"set_ce", f_setce, 1, {S2(5, 4)}, 0},
+    {"dice", f_dice, 2, {S3(2, 3, 4), S3(2, 3, 4)}, 0},
 };
 
 /* the case's outputs, loss and gradients, concatenated, on backend bk */

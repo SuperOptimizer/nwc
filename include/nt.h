@@ -117,6 +117,19 @@ nt nt_layer_norm(nt x, nt g, nt b, double eps);   /* over the last axis; g, b [C
 nt nt_group_norm(nt x, int groups, nt g, nt b, double eps);   /* x [N][C][...]; g, b [C] or null */
 nt nt_attention(nt q, nt k, nt v, nt mask);       /* [..., S, D]; softmax(q k^T / sqrt D + mask) v; mask additive or null */
 
+/* spatial ops on [N][C][spatial...] (1 to 3 spatial axes); k, stride, pad, dil are per spatial axis (stride, pad, dil may be null) */
+nt nt_unfold(nt x, const int *k, const int *stride, const int *pad, const int *dil);   /* [N][C K][out...], channel c K + tap */
+nt nt_fold(nt cols, const int64_t *out, const int *k, const int *stride, const int *pad, const int *dil);   /* adjoint of unfold: overlaps sum */
+nt nt_max_pool(nt x, const int *k, const int *stride, const int *pad);   /* stride null: k; pads with -inf */
+nt nt_avg_pool(nt x, const int *k, const int *stride, const int *pad);   /* pad counts as zeros */
+nt nt_upsample_nearest(nt x, const int *scale);
+nt nt_upsample_linear(nt x, const int64_t *size, int align_corners);     /* (bi / tri)linear to the given spatial size */
+nt nt_pixel_shuffle(nt x, const int *r);     /* [N][C prod r][s...] -> [N][C][s r...] */
+nt nt_pixel_unshuffle(nt x, const int *r);   /* the inverse */
+nt nt_set_mask(nt bits, int64_t classes);    /* I32 [...] class bits -> real 0 / 1 [..., classes] (classes <= 24) */
+nt nt_set_cross_entropy(nt logits, nt allowed);   /* logits [..., C], allowed real [..., C]: -log of the softmax mass on the allowed set, [...] */
+nt nt_dice_loss(nt p, nt t, nt w, double eps);    /* soft dice over all elements, weights w or null; scalar */
+
 typedef struct {
     int kind;   /* NT_SGD, NT_ADAMW */
     double lr, momentum, beta1, beta2, eps, wd;
