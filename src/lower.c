@@ -112,6 +112,8 @@ typedef struct {
     int *slot;        /* by list index: the node's buffer, or -1 */
     kern *k;          /* the kernel being built */
     int *stat_of;     /* by list index: a SUM a direct conv's epilogue computes, the conv's list index; else -1 */
+    int *m2_of;       /* by list index: a SUM of squares about the mean a direct conv's epilogue and a kernel after it compute (find_stats) */
+    int *m2s;         /* of those, 3 slots each: the sums of x - c and (x - c)^2, the shift c */
     nt_node *epi;     /* while building a conv's statistics: its output, read as the epilogue's value epi_load */
     int epi_load;
 } lw;
@@ -363,6 +365,7 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
 }
 
 static void add_stat(lw *L, nt_node *y, nt_node *s);
+static void add_m2(lw *L, nt_node *y, int si);
 static void dconv_kernel(lw *L, nt_node *t)
 {
     jprog *p = L->p;
@@ -414,6 +417,12 @@ static void dconv_kernel(lw *L, nt_node *t)
             add_stat(L, t, L->g.list[i]);
             const int ss = k->sts[k->nst - 1];
             cw->sts[cw->nst++] = ss, x_load(&cw->p, ss, x_ci(&cw->p, 0));   /* the CONVW kernel zeroes the sums */
+        } else if (L->m2_of[i] == t->lix - 1) {
+            add_m2(L, t, i);
+            for (int j = 0; j < 3; j++) {
+                const int ss = L->m2s[3 * i + j];
+                cw->sts[cw->nst++] = ss, x_load(&cw->p, ss, x_ci(&cw->p, 0));
+            }
         }
 }
 
@@ -460,38 +469,110 @@ static nt_node *stat_conv(const lw *L, nt_node *t, int depth)
     }
     return nullptr;
 }
+/* s = sum over [N][G][M] of (v - m)^2, v the reshape of an elementwise function of a direct conv's output y, m [N][G][1]
+   (what a group norm's variance is, lib/nn.c; m the group's mean from another sum): the conv's epilogue adds up x - c and
+   (x - c)^2 about a shift c it picks (a value of the group, so nothing cancels when the mean is far from the spread), and a
+   kernel at s's place finishes sum (x - m)^2 = sum (x - c)^2 - 2 (m - c) sum (x - c) + M (m - c)^2 from them and m.
+   Returns the conv, and the reshape v and the mean m; or null */
+static nt_node *m2_match(const lw *L, const nt_node *s, nt_node **vp, nt_node **mp)
+{
+    if (s->op != OP_SUM || s->rank != 3 || s->a[0] != 4 || s->shape[2] != 1 || s->dt != NT_F32) return nullptr;
+    const nt_node *q = s->in[0];
+    if (q->op != OP_MUL || q->in[0] != q->in[1]) return nullptr;
+    const nt_node *d = q->in[0];
+    if (d->op != OP_SUB) return nullptr;
+    nt_node *v = d->in[0], *e = d->in[1];
+    if (e->op != OP_EXPAND || e->in[0]->rank != 3 || e->in[0]->shape[2] != 1 || e->in[0]->shape[0] != s->shape[0] || e->in[0]->shape[1] != s->shape[1] ||
+        L->slot[e->lix - 1] >= 0 || v->op != OP_RESHAPE || L->slot[v->lix - 1] >= 0)
+        return nullptr;
+    nt_node *y = stat_conv(L, v, 0);
+    if (!y || y->rank != 5 || y->shape[0] != s->shape[0] || y->shape[1] % s->shape[1] || !stat_ok(L, v, y, s, 0)) return nullptr;
+    *vp = v, *mp = e->in[0];
+    return y;
+}
 static void find_stats(lw *L)
 {
     const char *e = getenv("NWC_NO_GNFUSE");
     if (e && strcmp(e, "0")) return;
     int *cnt = calloc((size_t)L->g.n, sizeof *cnt);
     for (int i = 0; i < L->g.n; i++) {
-        nt_node *s = L->g.list[i];
+        nt_node *s = L->g.list[i], *v, *m;
+        nt_node *y2 = L->slot[i] >= 0 && L->p->slot[L->slot[i]].kind == SB_TEMP ? m2_match(L, s, &v, &m) : nullptr;
+        if (y2 && cnt[y2->lix - 1] <= 1) {
+            L->m2_of[i] = y2->lix - 1, cnt[y2->lix - 1] += 2;
+            continue;
+        }
         if (s->op != OP_SUM || L->slot[i] < 0 || L->p->slot[L->slot[i]].kind != SB_TEMP || s->dt != NT_F32 || s->rank != 3 || s->a[0] != 4)
             continue;
         nt_node *y = stat_conv(L, s->in[0], 0);
-        if (!y || y->rank != 5 || y->shape[0] != s->shape[0] || y->shape[1] % s->shape[1] || cnt[y->lix - 1] == 2) continue;
+        if (!y || y->rank != 5 || y->shape[0] != s->shape[0] || y->shape[1] % s->shape[1] || cnt[y->lix - 1] == 3) continue;
         if (!stat_ok(L, s->in[0], y, s, 0)) continue;
         L->stat_of[i] = y->lix - 1, cnt[y->lix - 1]++;
     }
     free(cnt);
 }
-static void add_stat(lw *L, nt_node *y, nt_node *s)
+/* the group's element of the sum operand a (reshape of an elementwise function of y to [N][G][M]) at the epilogue's variables
+   n, co, z, y, x (v10..v14) and the output value */
+static int epi_expr(lw *L, nt_node *y, nt_node *a, int64_t G)
 {
     kern *k = L->k;
     xpool *x = &k->p;
-    const int64_t G = s->shape[1], Cg = y->shape[1] / G, DHW = y->shape[2] * y->shape[3] * y->shape[4];
+    const int64_t Cg = y->shape[1] / G, DHW = y->shape[2] * y->shape[3] * y->shape[4];
     int v[5];
     for (int d = 0; d < 5; d++) x->vext[10 + d] = y->shape[d], v[d] = x_var(x, 10 + d);
     if (!k->nst) k->epi = x_load(x, k->out, x_ci(x, 0));
     L->epi = y, L->epi_load = k->epi;
     const int sp = x_bin(x, B_ADD, x_bin(x, B_MUL, x_bin(x, B_ADD, x_bin(x, B_MUL, v[2], x_ci(x, y->shape[3])), v[3]), x_ci(x, y->shape[4])), v[4]);
     int ia[3] = {v[0], x_bin(x, B_DIV, v[1], x_ci(x, Cg)), x_bin(x, B_ADD, x_bin(x, B_MUL, x_bin(x, B_MOD, v[1], x_ci(x, Cg)), x_ci(x, DHW)), sp)};
-    const int r = expr(L, s->in[0], ia, 0);
+    const int r = expr(L, a, ia, 0);
     L->epi = nullptr;
+    return r;
+}
+static void add_stat(lw *L, nt_node *y, nt_node *s)
+{
+    kern *k = L->k;
+    const int r = epi_expr(L, y, s->in[0], s->shape[1]);
     const int ss = L->slot[s->lix - 1];
-    x_load(x, ss, x_ci(x, 0));   /* (a parameter of the kernel) */
-    k->st[k->nst] = r, k->sts[k->nst] = ss, k->stg[k->nst++] = G;
+    x_load(&k->p, ss, x_ci(&k->p, 0));   /* (a parameter of the kernel) */
+    k->st[k->nst] = r, k->sts[k->nst] = ss, k->stg[k->nst++] = s->shape[1];
+}
+/* the sums of x - c and (x - c)^2 of the m2 SUM at list index si, about the shift c the epilogue takes from its first value */
+static void add_m2(lw *L, nt_node *y, int si)
+{
+    kern *k = L->k;
+    xpool *x = &k->p;
+    nt_node *s = L->g.list[si], *v, *m;
+    m2_match(L, s, &v, &m);
+    const int64_t G = s->shape[1];
+    const int f = epi_expr(L, y, v, G);
+    for (int j = 0; j < 3; j++) L->m2s[3 * si + j] = add_slot(L->p, SB_TEMP, s);
+    const int sh = L->m2s[3 * si + 2], z = x_ci(x, 0);
+    const int cl = x_load(x, sh, z), d = x_bin(x, B_SUB, f, cl);
+    k->shs1 = sh + 1, k->shx = z, k->shf = f, k->shg = G;
+    for (int j = 0; j < 2; j++) {
+        x_load(x, L->m2s[3 * si + j], z);
+        k->st[k->nst] = j ? x_bin(x, B_MUL, d, d) : d, k->sts[k->nst] = L->m2s[3 * si + j], k->stg[k->nst++] = G;
+    }
+}
+/* the kernel at an m2 SUM: sum (x - m)^2 from the epilogue's sums */
+static void m2_kernel(lw *L, nt_node *s, int si)
+{
+    kern *k = L->k;
+    xpool *x = &k->p;
+    nt_node *v, *m;
+    nt_node *y = m2_match(L, s, &v, &m);
+    k->kind = K_MAP, k->rank = 3;
+    memcpy(k->shape, s->shape, sizeof k->shape);
+    var_ext(k);
+    int idx[3];
+    for (int d = 0; d < 3; d++) idx[d] = x_var(x, d);
+    const int f = flat(x, idx, s);
+    const int t1 = x_load(x, L->m2s[3 * si], f), t2 = x_load(x, L->m2s[3 * si + 1], f), c = x_load(x, L->m2s[3 * si + 2], f);
+    const int d = x_bin(x, B_SUB, expr(L, m, idx, 0), c);
+    const double M = (double)(y->shape[1] / s->shape[1]) * (double)(y->shape[2] * y->shape[3] * y->shape[4]);
+    int r = x_bin(x, B_SUB, t2, x_bin(x, B_MUL, x_bin(x, B_MUL, x_cf(x, 2), d), t1));
+    r = x_bin(x, B_ADD, r, x_bin(x, B_MUL, x_cf(x, M), x_bin(x, B_MUL, d, d)));
+    k->root = x_bin(x, B_MAX, r, x_cf(x, 0));
 }
 
 /* matmul and the three convs as one implicit GEMM: A and B are their operands' fused expressions, read through the
@@ -626,6 +707,10 @@ static void build_kernel(lw *L, nt_node *t, int out)
     k->out = out, k->p.prog = p, k->aux = -1;
     xpool *x = &k->p;
     int v[2 * NT_MAXDIM + 4];
+    if (L->m2_of[t->lix - 1] >= 0) {
+        m2_kernel(L, t, t->lix - 1);
+        return;
+    }
     switch (t->op) {
     case OP_SUM: case OP_AMAX: {
         k->kind = K_MAP, k->redop = t->op == OP_SUM ? R_SUM : R_MAX, k->rank = t->rank;
@@ -736,8 +821,8 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             L.slot[i] = add_slot(p, SB_TEMP, L.g.list[i]);
             if (L.g.list[i]->op == OP_SCATTER_ADD) p->slot[L.slot[i]].dt = NT_F32;
         }
-    L.stat_of = malloc((size_t)n * sizeof *L.stat_of);
-    for (int i = 0; i < n; i++) L.stat_of[i] = -1;
+    L.stat_of = malloc((size_t)n * sizeof *L.stat_of), L.m2_of = malloc((size_t)n * sizeof *L.m2_of), L.m2s = calloc((size_t)n * 3, sizeof *L.m2s);
+    for (int i = 0; i < n; i++) L.stat_of[i] = L.m2_of[i] = -1;
     if (backend == BK_GPU) find_stats(&L);
     lower_layout(&L, nr, roots);
     for (int i = 0; i < n; i++)
@@ -756,7 +841,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     }
     p->arena_bytes = off;
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(L.slot), free(L.stat_of);
+    free(mat), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s);
     release(&L.g);
     return p;
 }

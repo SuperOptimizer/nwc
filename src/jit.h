@@ -73,8 +73,13 @@ typedef struct {
     int64_t dc[16];
     /* CONV forward form: group statistics its epilogue adds up (lower.c stat_of): st[i] the summand, an expression of the output
        value (the load epi) at v10..v14 (n, co, z, y, x), into slot sts[i] of [N][stg[i]] sums; CONVW: sts the slots it zeroes */
-    int nst, st[2], sts[2], epi;
-    int64_t stg[2];
+    int nst, st[3], sts[4], epi;
+    int64_t stg[3];
+    /* a shift slot [N][shg] the epilogue's shifted sums read (the first value any block stores for the group, so a group's
+       variance does not cancel: lower.c add_m2): shs1 its slot + 1 (0: none), shx the index token of its load in the summands, shf
+       the value to take it from (the summands' operand, an expression of the output value) */
+    int shs1, shx, shf;
+    int64_t shg;
 } kern;
 
 /* a GEMM schedule (emit.c): the GPU tile and the instruction it computes with */
