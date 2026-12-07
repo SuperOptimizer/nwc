@@ -357,6 +357,20 @@ static void prof_dump(void)
         for (int b = a + 1; b < nprof; b++)
             if (profs[b].t > profs[a].t) { const profent x = profs[a]; profs[a] = profs[b], profs[b] = x; }
     fprintf(stderr, "nwc profile: %.1f ms in kernels\n", tot * 1e3);
+    /* the device's limits: DRAM bandwidth = memory clock x 2 (DDR) x bus width; multiply-adds per second = SMs x clock x the
+       per-SM rate of the instruction (dense, sm_120: bf16 / f16 mma with f32 accumulate 256 a clock, tf32 128, f32 FMA 128; fp8
+       512, fp4 1024 - unused so far) */
+    double bw = 0, sms = 0, clk = 0;
+    if (nwc_backend() == BK_GPU) {
+        struct cudaDeviceProp dp;
+        int bus = 0;
+        cudaDeviceGetAttribute(&bus, (enum cudaDeviceAttr)37, 0);   /* the memory bus width in bits (cuda.h's GLOBAL_MEMORY_BUS_WIDTH) */
+        if (!cudaGetDeviceProperties(&dp, 0)) {
+            bw = (double)dp.memoryClockRate * 1e3 * 2 * bus / 8, sms = dp.multiProcessorCount, clk = dp.clockRate * 1e3;
+            fprintf(stderr, "  device %s: %.0f GB/s, %.0f SMs at %.0f MHz: bf16 %.1f, tf32 / f32 %.1f TMAC/s\n", dp.name, bw / 1e9, sms,
+                    clk / 1e6, sms * clk * 256 / 1e12, sms * clk * 128 / 1e12);
+        }
+    }
     for (int i = 0; i < nprof && i < 25; i++) {
         const kern *k = &profs[i].p->k[profs[i].k];
         char what[96];
@@ -368,7 +382,15 @@ static void prof_dump(void)
             for (int d = 0; d < k->nred; d++) r *= k->red[d];
             snprintf(what, sizeof what, "%s out %lld red %lld", k->kind == K_MAP ? "map" : k->kind == K_SCATTER ? "scatter" : "mx4", (long long)w, (long long)r);
         }
-        fprintf(stderr, "  %6.1f%% %9.3f ms/run  k%-3d %s\n", 100 * profs[i].t / tot, profs[i].n > 0 ? profs[i].t * 1e3 / profs[i].n : 0.0, profs[i].k, what);
+        const double ms = profs[i].n > 0 ? profs[i].t * 1e3 / profs[i].n : 0.0;
+        char fl[80] = "";
+        if (bw > 0) {   /* the floor: the larger of the memory time and the tensor time */
+            const int bf = k->kind == K_CONV ? k->rbf : k->kind == K_GEMM && profs[i].p->cfg ? profs[i].p->cfg[profs[i].k].prec == GP_BF16 : 0;
+            const double fm = k->rbytes / bw * 1e3, fc = k->rmacs / (sms * clk * (bf ? 256 : 128)) * 1e3, f = fm > fc ? fm : fc;
+            snprintf(fl, sizeof fl, " floor %.3f ms (%s) x%.1f", f, fm > fc ? "mem" : "mac", f > 0 ? ms / f : 0.0);
+        }
+        fprintf(stderr, "  %6.1f%% %9.3f ms/run  k%-3d %s  %.1f MB %.2f GMAC%s\n", 100 * profs[i].t / tot, ms, profs[i].k, what,
+                k->rbytes / 1e6, k->rmacs / 1e9, fl);
     }
 }
 

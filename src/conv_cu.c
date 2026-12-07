@@ -157,6 +157,13 @@ void nwc_conv_grid(const kern *k, unsigned grid[3], unsigned block[3], size_t *s
     else grid[0] = (unsigned)c.ntile, grid[1] = (unsigned)c.cbm;
 }
 
+int nwc_conv_bf(const kern *k)
+{
+    dplan c;
+    plan(k, &c);
+    return c.bf;
+}
+
 void nwc_conv_desc(const kern *k, char *buf, size_t n)
 {
     dplan c;

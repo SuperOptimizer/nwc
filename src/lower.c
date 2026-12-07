@@ -787,6 +787,27 @@ static void build_kernel(lw *L, nt_node *t, int out)
     }
 }
 
+int nwc_kslots(const jprog *p, const kern *k, int *s);
+int nwc_conv_bf(const kern *k);
+/* NWC_PROFILE's roofline: the DRAM bytes and multiply-adds of a kernel, from its shapes */
+static void roofline(jprog *p)
+{
+    for (int i = 0; i < p->nk; i++) {
+        kern *k = &p->k[i];
+        int sl[256];
+        const int ns = nwc_kslots(p, k, sl);
+        double b = 0;
+        for (int s = 0; s < ns; s++) b += (double)p->slot[sl[s]].numel * (p->slot[sl[s]].dt == NT_U8 ? 1 : 4);
+        k->rbytes = b;
+        if (k->kind == K_GEMM) k->rmacs = (double)k->gb * (double)k->gm * (double)k->gn * (double)k->gk;
+        else if (k->kind == K_CONV) {   /* N * Ci * Co * output voxels * taps */
+            k->rmacs = (double)k->dc[1] * (double)k->dc[2] * (double)k->dc[3];
+            for (int d = 0; d < 3; d++) k->rmacs *= (double)k->dc[7 + d] * (double)k->dc[10 + d];
+            k->rbf = nwc_conv_bf(k);
+        }
+    }
+}
+
 jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, const char *key)
 {
     lw L = {0};
@@ -843,6 +864,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
     free(mat), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s);
     release(&L.g);
+    roofline(p);
     return p;
 }
 

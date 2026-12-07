@@ -80,6 +80,10 @@ typedef struct {
        the value to take it from (the summands' operand, an expression of the output value) */
     int shs1, shx, shf;
     int64_t shg;
+    /* roofline accounting (lower.c, at lowering): DRAM bytes (every slot the kernel reads or writes, once, by dtype), multiply-adds,
+       and whether a conv runs on the bf16 tensor cores */
+    double rbytes, rmacs;
+    int rbf;
 } kern;
 
 /* a GEMM schedule (emit.c): the GPU tile and the instruction it computes with */
