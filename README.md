@@ -34,6 +34,7 @@ heuristic instead, `NWC_TUNE_VERBOSE=1`: report). `NWC_PROFILE=1` times every ke
 | `src/grad.c` | reverse-mode autodiff (the backward pass is ordinary nodes) |
 | `src/ckpt.c` | checkpoints: nwc's own format and safetensors, by tensor name |
 | `lib/nn.c`, `lib/optim.c` | layers, losses, norms, attention; SGD, AdamW, EMA |
+| `lib/losses.c` | the Vesuvius nets' losses after their ufsm sources: soft BCE + dice, phasor and n n^T / density targets, wind4, count, phase pair, shift-invariant phase / density / multiview Huber |
 | `lib/aug.c` | 3D augmentation (`nt_aug`): flips, permutes, affine, elastic, intensity, noise; labels follow |
 | `third_party/ultra` | fp / bf16 / MX4 helpers vendored from ultra (commit in `COMMIT`) |
 
