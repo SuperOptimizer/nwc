@@ -160,3 +160,89 @@ static int test_conv_fuse(void)
     return bad;
 }
 NWC_TEST(conv_fuse);
+
+/* group norm of data with mean 1e3 and std ~1 (a 1e-3 relative spread): E[x^2] - E[x]^2 loses the variance in f32 (x^2 ~ 1e6
+   has steps of 0.06), the mean of (x - mean)^2 does not. Either the input directly (every backend), or a conv's output
+   plus 1e3 (on the GPU the conv's epilogue adds the sums up: lower.c add_m2), the groups spanning several channel blocks.
+   The output's per-group mean must be 0 and its variance eps-close to 1. */
+static unsigned lcg(unsigned *s) { return *s = *s * 1664525u + 1013904223u; }
+static int gn_check(const char *what, const float *o, int N, int C, int G, int64_t sp)
+{
+    const int64_t M = (int64_t)(C / G) * sp;
+    double worst_m = 0, worst_v = 0;
+    for (int n = 0; n < N; n++)
+        for (int g = 0; g < G; g++) {
+            const float *q = o + ((int64_t)n * C + (int64_t)g * (C / G)) * sp;
+            double m = 0, v = 0;
+            for (int64_t i = 0; i < M; i++) m += q[i];
+            m /= (double)M;
+            for (int64_t i = 0; i < M; i++) v += (q[i] - m) * (q[i] - m);
+            v /= (double)M;
+            worst_m = fabs(m) > worst_m ? fabs(m) : worst_m;
+            worst_v = fabs(v - 1) > worst_v ? fabs(v - 1) : worst_v;
+        }
+    const int ok = worst_m < 2e-2 && worst_v < 2e-2;
+    printf("  %s: group mean %.1e, |var - 1| %.1e%s\n", what, worst_m, worst_v, ok ? "" : " FAIL");
+    fflush(stdout);
+    return !ok;
+}
+
+static int gn_direct(int backend, const char *name)
+{
+    const int N = 2, C = 8, G = 2, D = 6, H = 9, W = 11;
+    const int64_t sp = (int64_t)D * H * W, n = (int64_t)N * C * sp, xs[5] = {N, C, D, H, W};
+    float *x = malloc(sizeof *x * n), *o = malloc(sizeof *o * n);
+    unsigned s = 12345;
+    for (int64_t i = 0; i < n; i++) x[i] = 1000.f + ((float)(lcg(&s) >> 8) / 16777216.f * 2 - 1) * 1.7320508f;   /* uniform, std 1 */
+    nwc_set_backend(backend);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, xs, x);
+    nt_out(nt_group_norm(X, G, nullptr, nullptr, 1e-5), o);
+    nt_step_end();
+    nt_free_all();
+    nwc_set_backend(BK_CPU);
+    const int bad = gn_check(name, o, N, C, G, sp);
+    free(x), free(o);
+    return bad;
+}
+
+static int gn_conv(const char *prec, int N, int Ci, int C, int G, int D, int H, int W)
+{
+    const int64_t sp = (int64_t)D * H * W, nx = (int64_t)N * Ci * sp, nw = (int64_t)C * Ci * 27, ny = (int64_t)N * C * sp;
+    const int64_t xs[5] = {N, Ci, D, H, W}, ws[5] = {C, Ci, 3, 3, 3};
+    float *x = malloc(sizeof *x * nx), *w = malloc(sizeof *w * nw), *o = malloc(sizeof *o * ny);
+    for (int64_t i = 0; i < nx; i++) x[i] = (float)(i * 37 % 17 - 8) / 8;
+    for (int64_t i = 0; i < nw; i++) w[i] = (float)((i * 13) % 11 - 5) / 16;
+    nwc_set_backend(BK_GPU);
+    setenv("NWC_GEMM", prec, 1);
+    nt Wt = nt_param("w", 5, ws);
+    nt_param_set(Wt, w);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, xs, x);
+    const int p1[3] = {1, 1, 1};
+    nt y = nt_adds(nt_conv(X, Wt, nullptr, p1, nullptr, 1), 1000.0);
+    nt_out(nt_group_norm(y, G, nullptr, nullptr, 1e-5), o);
+    nt_step_end();
+    nt_free_all();
+    unsetenv("NWC_GEMM");
+    nwc_set_backend(BK_CPU);
+    char what[96];
+    snprintf(what, sizeof what, "conv + 1e3 -> gn %s N%d %d -> %d (gn %d) %dx%dx%d", prec, N, Ci, C, G, D, H, W);
+    const int bad = gn_check(what, o, N, C, G, sp);
+    free(x), free(w), free(o);
+    return bad;
+}
+
+static int test_gn_offset(void)
+{
+    int bad = gn_direct(BK_CPU, "gn of 1e3 + noise, cpu");
+    if (!have_gpu()) return printf("  no GPU\n"), bad;
+    bad |= gn_direct(BK_GPU, "gn of 1e3 + noise, gpu");
+    for (int p = 0; p < 2; p++) {
+        bad |= gn_conv(p ? "f32" : "bf16", 2, 3, 16, 4, 5, 7, 9);
+        bad |= gn_conv(p ? "f32" : "bf16", 1, 4, 96, 2, 6, 10, 12);
+        bad |= gn_conv(p ? "f32" : "bf16", 2, 5, 12, 12, 4, 6, 5);
+    }
+    return bad;
+}
+NWC_TEST(gn_offset);

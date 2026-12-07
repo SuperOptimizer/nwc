@@ -193,6 +193,14 @@ static void header(sbuf *b, const jprog *p, int ki, int nthr, int minb)
           "{%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3};\" : \"+f\"(d##_0), \"+f\"(d##_1), \"+f\"(d##_2), \"+f\"(d##_3) : "
           "\"r\"(a.x), \"r\"(a.y), \"r\"(a.z), \"r\"(a.w), \"r\"(b0), \"r\"(b1))\n"
           "#define DC_LD4(p) (*(const float4 *)(p))\n"
+          /* a group's shift: the first value any block offers (0: none yet, a zero value offers 1), the same for all of them */
+          "F float dc_shift(float *p, float v) {\n"
+          "    unsigned *q = (unsigned *)p, u = *(volatile unsigned *)q;\n"
+          "    if (!u) {\n"
+          "        const unsigned c = v == 0.f ? 0x3f800000u : nwc_bits(v), o = atomicCAS(q, 0u, c);\n"
+          "        u = o ? o : c;\n"
+          "    }\n"
+          "    return nwc_float(u); }\n"
           "#endif\n");
     sb(b, "extern \"C\" __global__ void __launch_bounds__(%d, %d) k%d(", nthr, minb, ki);
     for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
@@ -263,23 +271,42 @@ static void cl_load4(sbuf *b, const jprog *p, const kern *k, const dplan *c, int
     sb(b, "%*s}\n", ind, "");
 }
 
-/* statistic i's summand at the variables set before and the output value ev, added to acc */
+/* statistic i's summand at the variables set before, the output value ev and the group's shift sc, added to acc */
 static int idch(char c) { return c == '_' || (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z'); }
-static void stat_add(sbuf *b, const kern *k, int i, const char *acc, int ind)
+static char *stat_text(const kern *k, int root, int ind)
 {
-    char *s = nwc_cu_sub(k, k->st[i], ind + 4), tok[48];
-    const int tl = snprintf(tok, sizeof tok, "b%d[t%d]", k->out, k->p.x[k->epi].b);
+    char *s = nwc_cu_sub(k, root, ind), tok[2][48];
+    const int tl[2] = {snprintf(tok[0], sizeof tok[0], "b%d[t%d]", k->out, k->p.x[k->epi].b),
+                       k->shs1 ? snprintf(tok[1], sizeof tok[1], "b%d[t%d]", k->shs1 - 1, k->shx) : 0};
     sbuf o = {0};
     sb(&o, "%s", "");
     for (const char *q = s; *q;) {
-        if (!strncmp(q, tok, (size_t)tl) && (q == s || !idch(q[-1]))) {
-            sb(&o, "ev"), q += tl;
-            continue;
-        }
-        sb(&o, "%c", *q++);
+        int hit = 0;
+        for (int j = 0; j < 2 && !hit; j++)
+            if (tl[j] && !strncmp(q, tok[j], (size_t)tl[j]) && (q == s || !idch(q[-1]))) sb(&o, j ? "sc" : "ev"), q += tl[j], hit = 1;
+        if (!hit) sb(&o, "%c", *q++);
     }
-    sb(b, "%*s{\n%s%*s%s += t%d;\n%*s}\n", ind, "", o.s, ind + 4, "", acc, k->st[i], ind, "");
-    free(s), free(o.s);
+    free(s);
+    return o.s;
+}
+static void stat_add(sbuf *b, const kern *k, int i, const char *acc, int ind)
+{
+    char *o = stat_text(k, k->st[i], ind + 4);
+    sb(b, "%*s{\n%s%*s%s += t%d;\n%*s}\n", ind, "", o, ind + 4, "", acc, k->st[i], ind, "");
+    free(o);
+}
+/* the shift sc of the group of output channel co: fetched at the first value this thread has for the channel (the summand's operand shf at it) */
+static void shift_decl(sbuf *b, const kern *k, int ind)
+{
+    if (k->shs1) sb(b, "%*sfloat sc = 0.f;\n%*sint hv = 0;\n", ind, "", ind, "");
+}
+static void shift_get(sbuf *b, const kern *k, const dplan *c, int ind)
+{
+    if (!k->shs1) return;
+    char *o = stat_text(k, k->shf, ind + 4);
+    sb(b, "%*sif (!hv) {\n%s%*ssc = dc_shift(&b%d[n * %lld + co / %lld], t%d);\n%*shv = 1;\n%*s}\n", ind, "", o, ind + 4, "", k->shs1 - 1,
+       (long long)k->shg, (long long)(c->Co / k->shg), k->shf, ind + 4, "", ind, "");
+    free(o);
 }
 
 /* group statistics: the block's sums per output channel in shared memory (the staging buffer's), then per group into the
@@ -449,13 +476,16 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
         for (int i = 0; i < c->MT; i++)
             for (int h = 0; h < 2; h++) {
                 sb(b, "    {\n        const int64_t co = cb * %d + (wm * %d + %d) * 16 + g + %d;\n", c->BM, c->MT, i, h * 8);
-                sb(b, "        float s0 = 0.f, s1 = 0.f;\n        if (co < %lld) {\n            const int64_t v11 = co;\n", (long long)c->Co);
+                sb(b, "        float s0 = 0.f, s1 = 0.f, s2 = 0.f;\n");
+                shift_decl(b, k, 8);
+                sb(b, "        if (co < %lld) {\n            const int64_t v11 = co;\n", (long long)c->Co);
                 for (int j = 0; j < c->NT; j++)
                     for (int x = 0; x < 2; x++) {
                         sb(b, "            {\n                const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t + %d;\n", j, x);
                         sb(b, "                if (oz < %lld && oy < %lld && ox < %lld) {\n", (long long)c->O[0], (long long)c->O[1], (long long)c->O[2]);
                         sb(b, "                    const int64_t v12 = oz, v13 = oy, v14 = ox;\n                    const float ev = d%d_%d_%d;\n", i, j, 2 * h + x);
-                        for (int st = 0; st < k->nst; st++) stat_add(b, k, st, st ? "s1" : "s0", 20);
+                        shift_get(b, k, c, 20);
+                        for (int st = 0; st < k->nst; st++) stat_add(b, k, st, st == 0 ? "s0" : st == 1 ? "s1" : "s2", 20);
                         sb(b, "                }\n            }\n");
                     }
                 sb(b, "        }\n");
@@ -557,15 +587,18 @@ static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
         /* a warp's lanes share its channels: each lane's sums r(st CPT + j), then a butterfly that halves the values a lane
            holds at each step (m - 1 shuffles for m values, not 5 m), lane l ending with the warp's sum of value idx */
         stats_init(b, k, c);
-        const int m = CPT * k->nst;
+        int m = 1;
+        while (m < CPT * k->nst) m *= 2;   /* (a power of two for the butterfly; the values past the sums stay 0) */
         for (int i = 0; i < m; i++) sb(b, "    float r%d = 0.f;\n", i);
         for (int j = 0; j < CPT; j++) {
             sb(b, "    {\n        const int64_t co = (int64_t)cb * %d + cg * %d + %d;\n", c->BM, CPT, j);
             sb(b, "        if (co < %lld && oz < %lld && oy < %lld) {\n", (long long)c->Co, (long long)c->O[0], (long long)c->O[1]);
             sb(b, "            const int64_t v11 = co, v12 = oz, v13 = oy;\n");
+            shift_decl(b, k, 12);
             for (int x = 0; x < c->TX; x++) {
                 sb(b, "            if (x0 + %d < %lld) {\n                const int64_t v14 = x0 + %d;\n                const float ev = a%d_%d;\n", x,
                    (long long)c->O[2], x, j, x);
+                shift_get(b, k, c, 16);
                 for (int st = 0; st < k->nst; st++) {
                     char acc[16];
                     snprintf(acc, sizeof acc, "r%d", st * CPT + j);
@@ -588,7 +621,7 @@ static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
         int rest = 0;
         for (; o > 0; o >>= 1) sb(b, "    r0 += __shfl_xor_sync(0xffffffffu, r0, %d);\n", o), rest |= o;
         sb(b, "    {\n        const int st = idx / %d, j = idx %% %d;\n", CPT, CPT);
-        sb(b, "        if (!(l & %d) && (int64_t)cb * %d + cg * %d + j < %lld) atomicAdd(&ss[st * %d + cg * %d + j], r0);\n    }\n", rest, c->BM, CPT,
+        sb(b, "        if (!(l & %d) && st < %d && (int64_t)cb * %d + cg * %d + j < %lld) atomicAdd(&ss[st * %d + cg * %d + j], r0);\n    }\n", rest, k->nst, c->BM, CPT,
            (long long)c->Co, c->BM, CPT);
         stats_flush(b, k, c);
     }

@@ -31,9 +31,11 @@ bf16 mma with the weights packed into fragment order by a kernel of their own, o
 same kernel on the flipped, transposed weights; the weight gradient reduces chunks of voxel tiles per block and adds
 them atomically. A buffer only these convs read, written by an elementwise kernel or a direct conv, is stored
 channels-last with its channels padded to 4 (`NWC_NO_CL=1`: row-major): its loads go through that layout, its writer's
-domain is permuted, and a conv stages a plain one 16 bytes a load. When a direct conv's output feeds a group norm (the
-sums of x and x^2 per group, `lib/nn.c`), the conv's epilogue adds them up (warp reduce, shared, then one atomic a group
-per block) and the two reductions get no kernels (`NWC_NO_GNFUSE=1`: they do).
+domain is permuted, and a conv stages a plain one 16 bytes a load. When a direct conv's output feeds a group norm (`lib/nn.c`:
+mean x, then mean (x - mean)^2, precise when |mean| >> std), the conv's epilogue adds up x, x - c and (x - c)^2 per group (warp
+reduce, shared, then one atomic a group per block) about a shift c, the first value any block offers for the group
+(`dc_shift`, one atomicCAS); a tiny kernel at the variance's place finishes sum (x - mean)^2 = S2 - 2 (mean - c) S1 + M
+(mean - c)^2 from them and the mean. The reductions get no big kernels (`NWC_NO_GNFUSE=1`: they do).
 
 | file | what |
 |---|---|
