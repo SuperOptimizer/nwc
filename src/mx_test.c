@@ -186,3 +186,69 @@ static int test_prec_mixed(void)
     return bad;
 }
 NWC_TEST(prec_mixed);
+
+/* the weight gradient on the block-scaled mma (NWC_ACT=mx4 / fp8, graph.c wg_mx): its operands rounded along x (g stochastically under
+   NWC_ACT_SR), on the GPU against the reference's emulation (NWC_WG_MX=1); and the rounding's own error against f32. A conv of
+   Ci -> Co (multiples of 32) at N x D x H x W, W not a multiple of 64 (a pair half past the row); gn: its input silu(gn(x)),
+   an expression of a stored tensor the rounding evaluates (the GPU's float against the reference's double: 1e-2) */
+static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H, int W, int gn)
+{
+    const int64_t xs[5] = {N, Ci, D, H, W}, ws[5] = {Co, Ci, 3, 3, 3}, ys[5] = {N, Co, D, H, W}, nw = Co * Ci * 27;
+    const int64_t nx = N * Ci * D * H * W, ny = N * Co * D * H * W;
+    float *x = malloc(sizeof(float) * (size_t)nx), *w = malloc(sizeof(float) * (size_t)nw), *r = malloc(sizeof(float) * (size_t)ny);
+    float *o[3];
+    uint64_t h = 7;
+    for (int64_t i = 0; i < nx; i++) h = nwc_hash(h, (uint64_t)i), x[i] = (float)((double)(h >> 11) * 0x1p-53 - 0.5);
+    for (int64_t i = 0; i < nw; i++) h = nwc_hash(h, (uint64_t)i), w[i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * 0.1);
+    for (int64_t i = 0; i < ny; i++) h = nwc_hash(h, (uint64_t)i), r[i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * 1e-3);
+    if (sr) setenv("NWC_ACT_SR", "1", 1);
+    for (int c = 0; c < 3; c++) {   /* the reference emulating it, the GPU, the reference in f32 */
+        o[c] = malloc(sizeof(float) * (size_t)nw);
+        if (c < 2) setenv("NWC_ACT", fmt, 1);
+        if (c == 0) setenv("NWC_WG_MX", "1", 1);
+        if (c == 1) setenv("NWC_GEMM", "bf16", 1);
+        nwc_set_backend(c == 1 ? BK_GPU : BK_REF);
+        nt W1 = nt_param("w", 5, ws);
+        nt_param_set(W1, w);
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 5, xs, x), U = nt_input(NT_F32, 5, ys, r);
+        if (gn) X = nt_silu(nt_group_norm(X, 4, nullptr, nullptr, 1e-5));
+        nt y = nt_conv(X, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1), g;
+        nt_grad(nt_sum_all(nt_mul(y, U)), 1, (nt[]){W1}, &g);
+        nt_out(g, o[c]);
+        nt_step_end();
+        nt_free_all();
+        unsetenv("NWC_WG_MX"), unsetenv("NWC_GEMM"), unsetenv("NWC_ACT");
+    }
+    unsetenv("NWC_ACT_SR");
+    nwc_set_backend(BK_CPU);
+    double mx = 0, e1 = 0, e2 = 0;
+    for (int64_t i = 0; i < nw; i++) {
+        mx = fmax(mx, fabs(o[2][i]));
+        const double a = fabs((double)o[0][i] - o[1][i]), b = fabs((double)o[0][i] - o[2][i]);
+        e1 = a > e1 || a != a ? a : e1, e2 = b > e2 ? b : e2;
+    }
+    const int ok = e1 <= (gn ? 1e-2 : 1e-4) * mx && e2 <= 0.3 * mx && e2 > 0;
+    printf("  wgrad %s%s%s %dx%d %dx%dx%dx%d: gpu against the emulation %.1e, the emulation against f32 %.1e%s\n", fmt, sr ? "+sr" : "", gn ? " gn" : "", Ci, Co,
+           N, D, H, W, e1 / mx, e2 / mx, ok ? "" : " FAIL");
+    for (int c = 0; c < 3; c++) free(o[c]);
+    free(x), free(w), free(r);
+    fflush(stdout);
+    return !ok;
+}
+static int test_wg_mx(void)
+{
+    if (!have_gpu() || !nwc_gpu_has(GPU_MXMMA)) {
+        printf("  skipped: no GPU with the block-scaled mma\n");
+        return NWC_SKIP;
+    }
+    int bad = 0;
+    for (int f = 0; f < 2; f++) {
+        const char *fmt = f ? "fp8" : "mx4";
+        bad |= wg_case(fmt, 0, 1, 32, 32, 5, 6, 40, 0);
+        bad |= wg_case(fmt, 1, 2, 64, 32, 6, 5, 70, 0);
+        bad |= wg_case(fmt, 1, 1, 32, 64, 9, 3, 128, 1);
+    }
+    return bad;
+}
+NWC_TEST(wg_mx);

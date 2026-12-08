@@ -743,6 +743,23 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
     const int dsp = !wg && !bd && !Q && t->a[0] == 1 && !fma && !dmx && gm && !strcmp(gm, "bf16") && !(ns && strcmp(ns, "0")) && dc[2] > 16;
     /* SC_DIRECT: a forward-form conv Winograd could take (conv_cu.c: bf16, 3^3, not block-scaled) stays on the direct plans */
     const int dir = !wg && (L->sched & SC_DIRECT) && gm && !strcmp(gm, "bf16") && !fma && !dmx && dc[10] == 3 && dc[11] == 3 && dc[12] == 3;
+    if (wg && t->a[6] && !Q && xq < 0 && !fma && gm && !strcmp(gm, "bf16")) {
+        /* the weight gradient on the block-scaled mma (graph.c wg_mx; dmx 2 e2m1, 1 e4m3): a CONVW kernel rounds g and the x views
+           into a buffer of their own (conv_cu.c emit_wgq_prep), the conv multiplies them (emit_wgq_mm) */
+        kern *k = L->k;
+        const int out = k->out, wdmx = t->a[6] == NT_FMT_MX4 ? 2 : 1;
+        k->kind = K_CONVW, k->dmx = wdmx, k->qseed = (uint64_t)t->a[7];
+        memcpy(k->dc, dc, sizeof k->dc);
+        const int64_t ext[10] = {dc[1], dc[2], dc[4], dc[5], dc[6], dc[1], dc[3], dc[7], dc[8], dc[9]};
+        for (int d = 0; d < 10; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
+        k->ga = expr(L, X, v, 0), k->gbx = expr(L, t->in[1], v + 5, 0);
+        const int ws = new_slot(p, NT_I32, (nwc_conv_wgq_bytes(k) + 3) / 4);
+        k->out = ws;
+        kern *c = new_kern(L, out);
+        c->kind = K_CONV, c->dmx = wdmx, c->aux = ws;
+        memcpy(c->dc, dc, sizeof c->dc);
+        return;
+    }
     if (!wg) {   /* this kernel packs the weights into a buffer of their own; the conv follows */
         kern *k = L->k;
         k->kind = K_CONVW, k->dmx = dmx, k->dfma = fma, k->w8 = t->a[5] == NWC_W_E4M3, k->dsp = dsp, k->wino = dir;
