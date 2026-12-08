@@ -166,6 +166,14 @@ microkernel depends on for its speed (72 -> 131 GFLOP/s a core). Things nwc work
 - mcuda caches a launch by the address of the kernel name, so nwc passes interned names;
 - mcuda keeps every module record and its PTX forever (no unregister), so nwc never frees them;
 - mcc's x86-64 allocator keeps 3 of the 16 vector registers as scratch, so the CPU microkernel is 5x16, not 6x16.
+- codegen audit (bench1 64^3 x 64 bf16, the three direct convs): mcc's PTX against nvcc -arch=sm_120a's from the same .cu,
+  both through the driver's ptxas, runs as fast (forward 0.85 vs 1.06 ms, data grad 0.77 vs 0.78, weight grad 1.14 vs
+  1.10): ptxas does the scheduling and allocation, and which text gets the better allocation is luck (nvcc's forward spills
+  472 bytes). The one change that counted was in nwc: the bf16 packs (`dc_pk`, the bf16 GEMM's stores) are one
+  `cvt.rn.bf16x2.f32` where the integer rounding was 13 instructions: 64^3 x 64 weight gradient 1.14 -> 1.05 ms,
+  convbench 128^3 kernels 42.1 -> 40.8 ms in all (64-wide forward 9.0 -> 8.5), though the 16-wide forward goes
+  0.73 -> 0.83 (ptxas hoists its loads over the barrier and packs after it). microc branch nwc/mcc adds what nvcc's
+  text had and mcc's lacked (an "if" around a store without a branch, clamps as min / max): neutral on these kernels.
 - mcuda's CPU run time computes the f32 direct conv kernels wrong (its x86-64 translation of their loops; `MCUDA_JIT=0`,
   `MCUDA_JIT_NOLOOP=1` or `MCUDA_JIT_NOCACHE=1` get them right), so without a GPU f32 convs keep the GEMM.
 

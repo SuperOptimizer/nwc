@@ -1174,7 +1174,7 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     ld_init(&lb, k, k->gbx, BN, BK, c->bord, 32 * NW, 2, "v2", "n0", k->gn, "b");
     ld_pre(b, &la), ld_pre(b, &lb);
     sb(b, "    for (int64_t k0 = kbeg; k0 < kend; k0 += %d) {\n", BK);
-    const char *cv = bf ? "            { uint32_t u = nwc_bits(val); u = (u & 0x7fffffffu) > 0x7f800000u ? u : u + 0x7fffu + (u >> 16 & 1u); %s[rr][kk] = (uint16_t)(u >> 16); }\n"
+    const char *cv = bf ? "            { uint32_t u; asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%1;\" : \"=r\"(u) : \"f\"(val)); %s[rr][kk] = (uint16_t)u; }\n"
                         : "            { uint32_t u; asm(\"cvt.rna.tf32.f32 %%0, %%1;\" : \"=r\"(u) : \"f\"(val)); %s[rr][kk] = u; }\n";
     char st[512];
     snprintf(st, sizeof st, cv, "As");
