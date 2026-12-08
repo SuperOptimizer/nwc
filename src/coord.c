@@ -586,7 +586,8 @@ int nwc_coord_main(const char *hp, const char *dir)
     signal(SIGPIPE, SIG_IGN);
     nn_chaos_init(0);
     nn_chaos.kill = nn_chaos.delay = 0;
-    const int lfd = nn_listen(hp);
+    int lfd = nn_listen(hp);
+    for (int i = 0; i < 40 && lfd < 0 && errno == EADDRINUSE; i++) usleep(250000), lfd = nn_listen(hp);   /* (a previous one exiting) */
     if (lfd < 0) { fprintf(stderr, "nwc coord: cannot listen on %s: %s\n", hp, strerror(errno)); return 1; }
     C.gstep = -1, C.donor = -1, C.dir = dir;
     for (int f = 0; f < 16; f++) C.last_done[f] = -1;

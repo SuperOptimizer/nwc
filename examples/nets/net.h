@@ -343,7 +343,8 @@ static int64_t patch(int64_t dflt) { return PATCH ? PATCH : dflt; }
    at NWC_NET_BATCH samples a step (default the net's batch times NWC_DEVICES). Sample k's input is noise seeded by k and its
    target a function of it (BCE / MSE: channel 0 > 0; CE: channel 0 in three bands), so the loss can fall; where the output's
    shape differs from the input's, targets are noise seeded by k. Prints the usual line with the mean loss of the last
-   10 steps; NET_LOSS_LOG=file writes step, samples, loss, group loss and seconds a line. */
+   10 steps; NET_LOSS_LOG=file writes step, samples, loss, group loss and seconds a line; NET_LR, NET_OPT=muon: the inner
+   optimiser's lr and kind. */
 static int net_multi(net_cfg cfg, int steps)
 {
     const char *nb = getenv("NWC_NET_BATCH");
@@ -362,8 +363,8 @@ static int net_multi(net_cfg cfg, int steps)
     NP.k = 0;
     (void)net_forward(nt_input_split(NT_F32, cfg.rank, cfg.in, x), 1);
     nt_step_end();
-    nt_opt_init(&o, NT_ADAMW, NP.ntr, NP.tr);
-    o.lr = cfg.lr > 0 ? cfg.lr : 1e-4;
+    nt_opt_init(&o, getenv("NET_OPT") && !strcmp(getenv("NET_OPT"), "muon") ? NT_MUON : NT_ADAMW, NP.ntr, NP.tr);
+    o.lr = getenv("NET_LR") ? atof(getenv("NET_LR")) : cfg.lr > 0 ? cfg.lr : 1e-4;
     nt_net_cfg c;
     nt_net_defaults(&c);
     c.steps = steps, c.batch = B;

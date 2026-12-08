@@ -93,6 +93,6 @@ done
 [ $DRY = 1 ] && exit 0
 rc=0
 for p in "${PIDS[@]}"; do wait "$p" || rc=1; done
-[ -n "$CPID" ] && kill "$CPID" 2> /dev/null
+[ -n "$CPID" ] && kill "$CPID" 2> /dev/null && wait "$CPID" 2> /dev/null
 echo "logs in $LOGD"
 exit $rc
