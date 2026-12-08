@@ -75,6 +75,7 @@ per estimated second. Gradients equal the unplanned step's (`nwc test plan_budge
 | `NWC_GEMM` | `f32` (default), `tf32`, `bf16` | GPU GEMM / direct-conv operand type (tensor cores for tf32, bf16; f32 accumulation) |
 | `NWC_ACT` | `f32` (default), `bf16`, `fp8`, `mx4` | storage format of every conv operand (input and, backward, output gradient); fp8 / mx4 are MX blocks of 32 channels with a ue8m0 scale, e4m3 / e2m1 values |
 | `NWC_ACT_SR=1` | | stochastic rounding for the gradients (keyed by element, same each step) |
+| `NWC_ACT_AT` | unset (default), `in` | where fp8 / mx4 rounding happens: at the producer (the conv epilogue stores it; GN + SiLU feeding a direct conv are rounded in its staging and never written, as in ufsm) or at each consumer's operand |
 
 With `NWC_GEMM=bf16` the direct conv's forward and data gradient on an fp8 input use the block-scaled
 `mma.kind::mxf8f6f4` (sm_120a). Codecs are shared by reference and kernels (`src/mxq.inc`; `third_party/ultra` has the
@@ -87,6 +88,11 @@ fp / bf16 / MX4 helpers vendored from ultra).
   through a space-to-depth (forward, weight gradient) or 8 parity phases (data gradient); depthwise convs a tiled stencil;
   others, and convs too small to fill the device, use the implicit GEMM. Details:
   [docs/internals.md](docs/internals.md#off-floor-kernels-strided-depthwise-and-tiny-convs-maps-host-time).
+- **Fusion** (`src/lower.c`): elementwise chains fuse into their consumer; a node with several users is recomputed in each
+  when that reads no more bytes (a group norm's apply and activation run in the next conv's staging, its weight gradient's and
+  the backward maps, never stored), and a root flowing into one map is stored by it as a further output (AdamW: one kernel a
+  parameter, not three). Training steps: 34-37% fewer kernels, 5-11% faster; inference 15-20% faster (RTX 5060 Ti, five
+  nets; docs/internals.md).
 - **Tuner**: GEMM tiles, and direct convs of 5e8+ MACs, are timed on the device once per kernel and device and kept in `<cache>/tune`.
 - **Schedule search** (`NWC_SEARCH`): new GPU steps of 1 GFLOP or more are lowered under candidate schedules, each timed
   on the device; the winner is kept per graph key in `<cache>/sched`. On the benchmarks so far the default schedule always won.
@@ -138,6 +144,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_GEMM` | `f32`, `tf32`, `bf16`: GPU operand type |
 | `NWC_ACT` | `f32`, `bf16`, `fp8`, `mx4`: conv operand storage |
 | `NWC_ACT_SR=1` | stochastic rounding of gradients in `NWC_ACT` formats |
+| `NWC_ACT_AT=in` | round low-precision operands at each consumer instead of at the producer (default) |
 | `NWC_NO_GEMM` | f32 convs / matmuls not lowered to the GEMM kernel (tests) |
 | `NWC_NO_DCONV=1` | GPU: implicit GEMM instead of the direct conv |
 | `NWC_NO_DCONV_STRIDE=1`, `NWC_CONV2D_GEMM=1`, `NWC_NO_DW=1`, `NWC_DW_GEMM=1` | GPU: stride-2 convs, 2D convs, depthwise convs on the GEMM / plain maps |
@@ -148,6 +155,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_NO_CL=1` | GPU: row-major buffers instead of channels-last |
 | `NWC_NO_GNFUSE=1` | GPU: group-norm sums as their own reductions, not in the conv epilogue |
 | `NWC_NO_MXMMA=1` | GPU: bf16 mma on decoded fp8 input instead of block-scaled mma |
+| `NWC_NO_RECOMP=1` | elementwise nodes with several users stored, not recomputed in each (schedule bit `SC_STORE`) |
+| `NWC_NO_MULTI=1` | no multi-output maps (an AdamW update three kernels a parameter) |
 | `NWC_UP_FUSE=1` | `nt_upsample_linear` x2 as slices / pads / arithmetic instead of a matmul per axis |
 | `NWC_TUNE` | `0`: heuristic tiles, no on-device tuning |
 | `NWC_TUNE_VERBOSE=1` | report the tuner |

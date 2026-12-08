@@ -50,6 +50,8 @@ static int sms(void)
    chunks aim for. */
 typedef struct {
     int wg, bf, mx;              /* mx: e4m3 x e4m3 block-scaled mma (kern dmx), else as bf */
+    int qo;                      /* the output a stored format the epilogue writes (kern qo) */
+    int sq;                      /* the input an expression the staging rounds to e4m3 (3) / e2m1 (4) blocks (kern dmx 3, 4): mx only */
     int64_t N, Ci, Co, X[3], O[3], K[3], P[3];
     int T, TZ, TY, TX, R;        /* taps; the voxel tile; its rows of TX voxels */
     int BM, BN, CK, CPT, NG;     /* channels a block (out, in), the input chunk, f32: out channels a thread, groups of them */
@@ -66,7 +68,10 @@ typedef struct {
 
 static int plan_ok(const dplan *c)
 {
+    if (c->sq && !c->mx) return 0;
     if (c->smem > 99 * 1024 || c->nthr > 1024 || c->nthr < 32 || c->ST < 1 || c->ST > 2 || c->MB < 1 || c->MB > 4) return 0;
+    /* a stored output: each block of channels (32, or all of them up to 32) within one warp's tiles */
+    if (c->qo && c->qo != ST_BF16 && !c->wg && !((c->Co > 32 && c->BM % 32 == 0 && c->MT % 2 == 0) || (c->WM == 1 && c->cbm == 1))) return 0;
     if (!c->wg && c->bf)
         return c->MT >= 1 && c->NT >= 2 && c->NT % 2 == 0 && c->WM * c->WN * 32 == c->nthr && c->R % c->WN == 0 && c->CK % 16 == 0 &&
                c->NT <= c->TY && c->TY % c->NT == 0 && c->Cip % c->CK == 0 && c->Cop % c->BM == 0 && c->BM % (16 * c->WM) == 0 && (!c->mx || c->CK == 32);
@@ -75,6 +80,12 @@ static int plan_ok(const dplan *c)
     return c->TZ >= 1 && (c->wg || (c->Cip % c->CK == 0 && c->ST == 1));
 }
 
+static int any_dv(const int *dv)
+{
+    int a = 0;
+    for (int i = 0; i < 8; i++) a |= dv[i];
+    return a;
+}
 static void plan(const kern *k, dplan *c)
 {
     memset(c, 0, sizeof *c);
@@ -82,7 +93,9 @@ static void plan(const kern *k, dplan *c)
     static const int dv0[8];
     const int *dv = k->kind == K_CONV ? k->dv : dv0;
     const char *e = getenv("NWC_GEMM");
-    c->wg = (int)d[0], c->bf = e && !strcmp(e, "bf16") && !k->dfma, c->mx = k->dmx;
+    c->wg = (int)d[0], c->bf = e && !strcmp(e, "bf16") && !k->dfma, c->mx = k->dmx, c->sq = k->dmx >= 3 ? k->dmx : 0;
+    c->qo = k->kind == K_CONV ? k->qo : 0;
+    if (c->qo && (!c->bf || c->wg)) nwc_fail("conv: a stored output needs the bf16 forward form");
     c->N = d[1], c->Ci = d[2], c->Co = d[3];
     for (int i = 0; i < 3; i++) c->X[i] = d[4 + i], c->O[i] = d[7 + i], c->K[i] = d[10 + i], c->P[i] = d[13 + i];
     c->T = (int)(c->K[0] * c->K[1] * c->K[2]);
@@ -110,6 +123,7 @@ static void plan(const kern *k, dplan *c)
         c->nthr = 32 * nw;
         c->SW = c->CK / 2 + 4;
         if (c->mx && c->NT % 2) c->mx = 0;
+        if (c->sq && !c->mx && !any_dv(dv)) nwc_fail("conv: a staged rounding needs the block-scaled kernel (%d n tiles)", c->NT);
         if (c->mx && !dv[4]) c->MB = 1;   /* the block-scaled kernel at 128 registers spills (2x slower) */
     } else if (!c->wg) {
         c->BM = c->Co <= 16 ? 16 : c->Co <= 32 ? 32 : 64;
@@ -234,7 +248,7 @@ void nwc_conv_desc(const kern *k, char *buf, size_t n)
     dplan c;
     plan(k, &c);
     snprintf(buf, n, "%s %s %lldx%lld %lldx%lldx%lld n%lld", k->kind == K_CONVW ? "convw" : c.wg ? "dconv-wgrad" : "dconv",
-             c.mx ? "mxf8" : c.bf ? "bf16" : "f32", (long long)c.Ci, (long long)c.Co, (long long)c.O[0], (long long)c.O[1], (long long)c.O[2],
+             c.mx == 2 ? "mx4f8" : c.mx == 3 ? "mxf8q" : c.mx == 4 ? "mx4q" : c.mx ? "mxf8" : c.bf ? "bf16" : "f32", (long long)c.Ci, (long long)c.Co, (long long)c.O[0], (long long)c.O[1], (long long)c.O[2],
              (long long)c.N);
 }
 
@@ -267,6 +281,20 @@ static void header(sbuf *b, const jprog *p, int ki, int nthr, int minb)
           "        u = o ? o : c;\n"
           "    }\n"
           "    return nwc_float(u); }\n"
+          /* the codecs of mxq.inc as instructions (nwc_enc_e4m3 = cvt.rn.satfinite.e4m3x2.f32, nwc_e2m1 = ... e2m1x2): branch free */
+          "F uint32_t dc_e4m3x2(float lo, float hi) {\n"
+          "    uint32_t d;\n"
+          "    asm(\"{ .reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %%1, %%2; cvt.u32.u16 %%0, t; }\" : \"=r\"(d) : \"f\"(hi), \"f\"(lo));\n"
+          "    return d; }\n"
+          "F uint32_t dc_e2m1x2(float lo, float hi) {\n"
+          "    uint32_t d;\n"
+          "    asm(\"{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %%1, %%2; cvt.u32.u8 %%0, t; }\" : \"=r\"(d) : \"f\"(hi), \"f\"(lo));\n"
+          "    return d; }\n"
+          /* two e4m3 codes (the low 16 bits) as floats: through f16, exact */
+          "F float2 dc_d_e4m3x2(uint32_t c) {\n"
+          "    float2 r;\n"
+          "    asm(\"{ .reg .b16 t, l, h; .reg .b32 f, g; cvt.u16.u32 t, %%2; cvt.rn.f16x2.e4m3x2 f, t; cvt.u16.u32 l, f; shr.b32 g, f, 16; cvt.u16.u32 h, g; cvt.f32.f16 %%0, l; cvt.f32.f16 %%1, h; }\" : \"=f\"(r.x), \"=f\"(r.y) : \"r\"(c));\n"
+          "    return r; }\n"
           "#define DC_MXMMA(d, a, b0, b1, sa, sb) asm volatile(\"mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
           "{%%0,%%1,%%2,%%3}, {%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3}, %%10, {0, 0}, %%11, {0, 0};\" : \"+f\"(d##_0), \"+f\"(d##_1), \"+f\"(d##_2), "
           "\"+f\"(d##_3) : \"r\"(a.x), \"r\"(a.y), \"r\"(a.z), \"r\"(a.w), \"r\"(b0), \"r\"(b1), \"r\"(sa), \"r\"(sb))\n"
@@ -282,6 +310,29 @@ static void value(sbuf *b, const kern *k, int root, const char *dst, int ind)
 {
     char *s = nwc_cu_sub(k, root, ind + 4);
     sb(b, "%*s{\n%s%*s%s = t%d;\n%*s}\n", ind, "", s, ind + 4, "", dst, root, ind, "");
+    free(s);
+}
+
+/* ... with each occurrence of the text tok (a load as emit.c writes it) replaced by rep */
+static void value_sub(sbuf *b, const kern *k, int root, const char *dst, int ind, const char *tok, const char *rep)
+{
+    if (!tok) {
+        value(b, k, root, dst, ind);
+        return;
+    }
+    char *s = nwc_cu_sub(k, root, ind + 4);
+    const size_t tl = strlen(tok);
+    sb(b, "%*s{\n", ind, "");
+    for (const char *q = s; *q;) {
+        const char *h = strstr(q, tok);
+        if (!h) {
+            sb(b, "%s", q);
+            break;
+        }
+        sb(b, "%.*s%s", (int)(h - q), q, rep);
+        q = h + tl;
+    }
+    sb(b, "%*s%s = t%d;\n%*s}\n", ind + 4, "", dst, root, ind, "");
     free(s);
 }
 
@@ -359,7 +410,13 @@ static int idch(char c) { return c == '_' || (c >= '0' && c <= '9') || ((c | 32)
 static char *stat_text(const kern *k, int root, int ind)
 {
     char *s = nwc_cu_sub(k, root, ind), tok[2][48];
-    const int tl[2] = {snprintf(tok[0], sizeof tok[0], "b%d[t%d]", k->out, k->p.x[k->epi].b),
+    const jslot *q = &k->p.prog->slot[k->out];   /* (the output's load as emit.c writes it: decoded when stored) */
+    const int e = k->p.x[k->epi].b;
+    const int tl[2] = {(int)q->dt == ST_BF16 ? snprintf(tok[0], sizeof tok[0], "nwc_ldbf(b%d, t%d)", k->out, e)
+                       : (int)q->dt == ST_MX8 || (int)q->dt == ST_MX4
+                           ? snprintf(tok[0], sizeof tok[0], "nwc_ld%c(b%d, t%d, %lldll, %d)", (int)q->dt == ST_MX8 ? '8' : '4', k->out, e,
+                                      (long long)nwc_slot_so(q), nwc_slot_bw(q))
+                           : snprintf(tok[0], sizeof tok[0], "b%d[t%d]", k->out, e),
                        k->shs1 ? snprintf(tok[1], sizeof tok[1], "b%d[t%d]", k->shs1 - 1, k->shx) : 0};
     sbuf o = {0};
     sb(&o, "%s", "");
@@ -525,6 +582,75 @@ static int64_t out_dx(const jprog *p, const kern *k)
     return (cl ? cl : 1) * (k->dph[0] ? k->dph[2] : 1);
 }
 
+/* the forward form's output in a stored format (NWC_ACT, kern qo): a lane holds channels g, g + 8 of each 16-row tile for the
+   voxels 2t, 2t + 1 of each 8-voxel row, so a block's scale is the shuffled maximum over the 8 lanes g of a t (its tiles in the
+   lane's registers, plan_ok); then each value is rounded (mxq.inc, stochastically keyed by its row-major index under a seed),
+   its code stored (e2m1: the pair's other nibble from lane g ^ 1), and the accumulator replaced by the stored value for the
+   group statistics after */
+static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c)
+{
+    const jslot *q = &p->slot[k->out];
+    const int qo = k->qo, f4 = qo == ST_MX4, bf = qo == ST_BF16, o = k->out;
+    const long long cl = (long long)q->cl, bw = nwc_slot_bw(q), so = nwc_slot_so(q), Co = (long long)c->Co, Cop = (long long)c->Cop;
+    const long long O0 = (long long)c->O[0], O1 = (long long)c->O[1], O2 = (long long)c->O[2];
+    const unsigned long long seed = (unsigned long long)k->qseed;
+    const char *qf = f4 ? "e2m1" : "e4m3";
+    sb(b, "    const int64_t cw = (int64_t)cb * %d + wm * %d;\n", c->BM, c->MT * 16);
+    for (int j = 0; j < c->NT; j++)
+        for (int x = 0; x < 2; x++) {
+            sb(b, "    {\n        const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t + %d;\n", j, x);
+            sb(b, "        const int ok = oz < %lld && oy < %lld && ox < %lld;\n", O0, O1, O2);
+            sb(b, "        const int64_t pos = ((n * %lld + oz) * %lld + oy) * %lld + ox;\n", O0, O1, O2);
+            if (seed) sb(b, "        const uint64_t qi = (uint64_t)(n * %lld * %lld + ((int64_t)oz * %lld + oy) * %lld + ox);\n", Co, O0 * O1 * O2, O1, O2);
+            for (int i0 = 0; i0 < c->MT;) {
+                int i1 = i0 + 1;
+                while (i1 < c->MT && (i1 * 16) / bw == (i0 * 16) / bw) i1++;
+                sb(b, "        {\n");
+                for (int i = i0; i < i1; i++)
+                    for (int h = 0; h < 2; h++) {
+                        sb(b, "            const int64_t co%d%d = cw + %d + g;\n", i, h, i * 16 + h * 8);
+                        sb(b, "            float v%d%d = co%d%d < %lld ? d%d_%d_%d : 0.f;\n", i, h, i, h, Co, i, j, 2 * h + x);
+                    }
+                if (bf) {
+                    for (int i = i0; i < i1; i++)
+                        for (int h = 0; h < 2; h++) {
+                            sb(b, "            { const uint16_t u = nwc_stbf(v%d%d); d%d_%d_%d = nwc_float((uint32_t)u << 16);\n", i, h, i, j, 2 * h + x);
+                            sb(b, "              if (ok && co%d%d < %lld) b%d[pos * %lld + co%d%d] = u; }\n", i, h, cl, o, cl, i, h);
+                        }
+                    sb(b, "        }\n");
+                    i0 = i1;
+                    continue;
+                }
+                sb(b, "            uint32_t am = 0;\n");
+                for (int i = i0; i < i1; i++)
+                    for (int h = 0; h < 2; h++)
+                        sb(b, "            v%d%d = nwc_mx_ftz(v%d%d); am = (nwc_bits(v%d%d) & 0x7fffffffu) > am ? nwc_bits(v%d%d) & 0x7fffffffu : am;\n", i, h, i, h, i, h, i, h);
+                for (int m = 4; m < 32; m <<= 1) sb(b, "            { const uint32_t a = __shfl_xor_sync(0xffffffffu, am, %d); am = a > am ? a : am; }\n", m);
+                sb(b, "            const int qe = nwc_mx_e(am, %d);\n", f4);
+                sb(b, "            const float qm = nwc_float((uint32_t)(127 - qe) << 23), qs = nwc_float((uint32_t)(127 + qe) << 23);\n");
+                for (int i = i0; i < i1; i++)
+                    for (int h = 0; h < 2; h++) {
+                        if (seed) sb(b, "            const float g%d%d = nwc_q_%s(v%d%d * qm, nwc_sr_u(%lluull, qi + (uint64_t)co%d%d * %lldull), 1);\n", i, h, qf, i, h, seed, i, h, O0 * O1 * O2);
+                        else sb(b, "            const float g%d%d = nwc_q_%s(v%d%d * qm, 0.0f, 0);\n", i, h, qf, i, h);
+                        sb(b, "            d%d_%d_%d = g%d%d * qs;\n", i, j, 2 * h + x, i, h);
+                        if (f4) {
+                            sb(b, "            { const unsigned e = nwc_e2m1(g%d%d), f = __shfl_xor_sync(0xffffffffu, e, 4);\n", i, h);
+                            sb(b, "              if (ok && !(g & 1) && co%d%d < %lld) b%d[(pos * %lld + co%d%d) >> 1] = (uint8_t)(e | f << 4);\n", i, h, cl, o, cl, i, h);
+                            if (Cop < cl) sb(b, "              if (ok && !(g & 1) && cw + %d == %lld && co%d%d + 16 < %lld) b%d[(pos * %lld + co%d%d + 16) >> 1] = 0; }\n", i * 16 + 16, Cop, i, h, cl, o, cl, i, h);
+                            else sb(b, "            }\n");
+                        } else {
+                            sb(b, "            if (ok && co%d%d < %lld) b%d[pos * %lld + co%d%d] = (uint8_t)nwc_enc_e4m3(g%d%d);\n", i, h, cl, o, cl, i, h, i, h);
+                            if (Cop < cl) sb(b, "            if (ok && cw + %d == %lld && co%d%d + 16 < %lld) b%d[pos * %lld + co%d%d + 16] = 0;\n", i * 16 + 16, Cop, i, h, cl, o, cl, i, h);
+                        }
+                    }
+                sb(b, "            if (ok && g == 0 && cw + %d < %lld) b%d[%lldll + pos * %lld + (cw + %d) / %lld] = (uint8_t)(qe + 127);\n", i0 * 16, cl, o, so, cl / bw, i0 * 16, bw);
+                sb(b, "        }\n");
+                i0 = i1;
+            }
+            sb(b, "    }\n");
+        }
+}
+
 /* the forward form's epilogue (bf16 and mx: the m16n8 accumulators): the output, the group statistics */
 static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
 {
@@ -533,7 +659,8 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
     const int pair = c->O[2] % 2 == 0 && !cl && !k->dph[0];
     char oi[512];
     out_at(oi, sizeof oi, p, k, c, "oz", "oy", "ox");
-    for (int i = 0; i < c->MT; i++)
+    if (k->qo) fwd_store_q(b, p, k, c);
+    for (int i = 0; !k->qo && i < c->MT; i++)
         for (int j = 0; j < c->NT; j++)
             for (int h = 0; h < 2; h++) {
                 sb(b, "    {\n        const int64_t co = cb * %d + (wm * %d + %d) * 16 + g + %d;\n", c->BM, c->MT, i, h * 8);
@@ -699,6 +826,97 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    }\n");
     fwd_epilogue(b, p, k, c);
 }
+/* mx with an input stored e2m1 (NWC_ACT=mx4; cl a multiple of 8): every e2m1 value is an e4m3 one under the same block scale, so
+   staging widens the codes (8 nibbles a word load, a byte permute through the 8 magnitudes and the sign bits) and the kernel is
+   the e4m3 one: chunk cc's codes into the stage at byte offset bo, zero outside */
+static void mx4_copy(sbuf *b, const dplan *c, int s, int64_t cl, const char *cc, const char *bo, int ind)
+{
+    const int NPOS = c->PZ * c->PY * c->PX;
+    sb(b, "%*sfor (int e = threadIdx.x; e < %d; e += %d) {\n", ind, "", NPOS * 4, c->nthr);
+    sb(b, "%*s    const int q = e >> 2, wd = e & 3;\n", ind, "");
+    halo_pos(b, c, "q", ind + 4);
+    sb(b, "%*s    const int ok = inb && %s + 8 * wd < %lld;\n", ind, "", cc, (long long)cl);
+    sb(b, "%*s    uint32_t x = ok ? __ldg((const uint32_t *)(b%d + ((((n * %lld + iz) * %lld + iy) * %lld + ix) * %lld + %s + 8 * wd) / 2)) : 0u, w0, w1;\n", ind,
+       "", s, (long long)c->X[0], (long long)c->X[1], (long long)c->X[2], (long long)cl, cc);
+    sb(b, "%*s    asm(\"prmt.b32 %%0, %%1, %%2, %%3;\" : \"=r\"(w0) : \"r\"(0x3c383000u), \"r\"(0x4c484440u), \"r\"(x & 0x7777u));\n", ind, "");
+    sb(b, "%*s    asm(\"prmt.b32 %%0, %%1, %%2, %%3;\" : \"=r\"(w1) : \"r\"(0x3c383000u), \"r\"(0x4c484440u), \"r\"(x >> 16 & 0x7777u));\n", ind, "");
+    sb(b, "%*s    w0 |= (x & 0x8u) << 4 | (x & 0x80u) << 8 | (x & 0x800u) << 12 | (x & 0x8000u) << 16;\n", ind, "");
+    sb(b, "%*s    x >>= 16;\n%*s    w1 |= (x & 0x8u) << 4 | (x & 0x80u) << 8 | (x & 0x800u) << 12 | (x & 0x8000u) << 16;\n", ind, "", ind, "");
+    sb(b, "%*s    *(uint2 *)((uint8_t *)xs + %s + (uint32_t)(q * %d + 2 * wd) * 4u) = make_uint2(w0, w1);\n%*s}\n", ind, "", bo, c->SW, ind, "");
+}
+
+/* mx with an expression the staging rounds (kern dmx 3: e4m3, 4: e2m1, as nwc_act_staged's reference stores it): 4 lanes a
+   halo position, 8 channels each, evaluate it, their block's scale from the shuffled maximum (mxq.inc nwc_mxq), the rounded
+   values' e4m3 codes (e2m1 values are e4m3 ones) and the scale byte straight into the stage at byte offset bo; zero outside */
+static void mxq_stage(sbuf *b, const kern *k, const dplan *c, const char *cc, const char *bo, int ind)
+{
+    /* (16 channels or fewer, one chunk: LP = 2 or 1 lanes a position, the rest of its 32 bytes zeros) */
+    const int LP = c->Ci <= 8 ? 1 : c->Ci <= 16 ? 2 : 4, NPOS = c->PZ * c->PY * c->PX, NE = (int)rup((int64_t)NPOS * LP, 32);
+    const long long Ci = (long long)c->Ci;
+    sb(b, "%*sfor (int e = threadIdx.x; e < %d; e += %d) {\n", ind, "", NE, c->nthr);   /* (whole warps: the shuffles) */
+    sb(b, "%*s    const int q0 = e / %d, part = e %% %d, q = q0 < %d ? q0 : %d;\n", ind, "", LP, LP, NPOS, NPOS - 1);
+    halo_pos(b, c, "q", ind + 4);
+    sb(b, "%*s    const int64_t v0 = n, v2 = iz < 0 ? 0 : iz < %lld ? iz : %lld, v3 = iy < 0 ? 0 : iy < %lld ? iy : %lld, v4 = ix < 0 ? 0 : ix < %lld ? ix : %lld;\n",
+       ind, "", (long long)c->X[0], (long long)c->X[0] - 1, (long long)c->X[1], (long long)c->X[1] - 1, (long long)c->X[2], (long long)c->X[2] - 1);
+    sb(b, "%*s    float x0, x1, x2, x3, x4, x5, x6, x7;\n%*s    uint32_t am = 0;\n", ind, "", ind, "");
+    char tok[64] = "";
+    if (k->sxl) {   /* the stored load: 8 codes (a word or two) and their scale, decoded as nwc_ld8 / nwc_ld4 */
+        const xn *ld = &k->p.x[k->sxl - 1];
+        const jslot *q = &k->p.prog->slot[ld->a];
+        const int f4 = (int)q->dt == ST_MX4, s = ld->a, bw = nwc_slot_bw(q);
+        const long long so = (long long)nwc_slot_so(q), cl = (long long)q->cl;
+        snprintf(tok, sizeof tok, "nwc_ld%c(b%d, t%d, %lldll, %d)", f4 ? '4' : '8', s, ld->b, so, bw);
+        sb(b, "%*s    const int c8 = %s + 8 * part, o8 = c8 < %lld;\n", ind, "", cc, cl);
+        sb(b, "%*s    const int64_t i8 = (((v0 * %lld + v2) * %lld + v3) * %lld + v4) * %lld + (o8 ? c8 : 0);\n", ind, "", (long long)c->X[0],
+           (long long)c->X[1], (long long)c->X[2], cl);
+        sb(b, "%*s    const float s8 = nwc_mx_scale(o8 ? b%d[%lldll + i8 / %d] : 127u);\n", ind, "", s, so, bw);
+        if (f4) {
+            sb(b, "%*s    const uint32_t u8 = o8 ? __ldg((const uint32_t *)(b%d + i8 / 2)) : 0u;\n", ind, "", s);
+            for (int j = 0; j < 8; j++) sb(b, "%*s    const float xd%d = nwc_e2m1_dec(u8 >> %d & 15u) * s8;\n", ind, "", j, 4 * j);
+        } else {
+            sb(b, "%*s    const uint2 u8 = o8 ? __ldg((const uint2 *)(b%d + i8)) : make_uint2(0u, 0u);\n", ind, "", s);
+            for (int j = 0; j < 8; j += 2)
+                sb(b, "%*s    const float2 xp%d = dc_d_e4m3x2(u8.%c >> %d);\n%*s    const float xd%d = xp%d.x * s8, xd%d = xp%d.y * s8;\n", ind, "", j,
+                   j < 4 ? 'x' : 'y', 8 * (j % 4), ind, "", j, j, j + 1, j);
+        }
+    }
+    sb(b, "%*s    if (%s + 8 * part < %lld) {   /* (a block past the channels: zeros, nothing evaluated) */\n", ind, "", cc, Ci);
+    for (int j = 0; j < 8; j++) {
+        char dst[8], rep[8];
+        snprintf(dst, sizeof dst, "x%d", j), snprintf(rep, sizeof rep, "xd%d", j);
+        sb(b, "%*s    {\n%*s        const int ch = %s + 8 * part + %d;\n", ind, "", ind, "", cc, j);
+        sb(b, "%*s        const int64_t v1 = ch < %lld ? ch : %lld;\n", ind, "", Ci, Ci - 1);
+        value_sub(b, k, k->ga, dst, ind + 8, k->sxl ? tok : nullptr, rep);
+        sb(b, "%*s        x%d = nwc_mx_ftz(inb && ch < %lld ? x%d : 0.0f);\n", ind, "", j, Ci, j);
+        sb(b, "%*s        const uint32_t a = nwc_bits(x%d) & 0x7fffffffu;\n%*s        am = a > am ? a : am;\n%*s    }\n", ind, "", j, ind, "", ind, "");
+    }
+    sb(b, "%*s    } else x0 = x1 = x2 = x3 = x4 = x5 = x6 = x7 = 0.0f;\n", ind, "");
+    for (int m = 1; m < LP; m <<= 1) sb(b, "%*s    { const uint32_t a = __shfl_xor_sync(0xffffffffu, am, %d); am = a > am ? a : am; }\n", ind, "", m);
+    sb(b, "%*s    const int qe = nwc_mx_e(am, %d);\n%*s    const float qm = nwc_float((uint32_t)(127 - qe) << 23);\n", ind, "", c->sq == 4, ind, "");
+    sb(b, "%*s    float y0 = x0 * qm, y1 = x1 * qm, y2 = x2 * qm, y3 = x3 * qm, y4 = x4 * qm, y5 = x5 * qm, y6 = x6 * qm, y7 = x7 * qm;\n", ind, "");
+    if (k->sqseed) {   /* stochastic rounding (a gradient): element (n, ch, z, y, x)'s uniform keyed by its row-major flat index */
+        sb(b, "%*s    const uint64_t fi = (uint64_t)((((v0 * %lld + %s + 8 * part) * %lld + v2) * %lld + v3) * %lld + v4);\n", ind, "", Ci, cc,
+           (long long)c->X[0], (long long)c->X[1], (long long)c->X[2]);
+        for (int j = 0; j < 8; j++)
+            sb(b, "%*s    y%d = nwc_q_%s(y%d, nwc_sr_u(%lluull, fi + %lldull), 1);\n", ind, "", j, c->sq == 4 ? "e2m1" : "e4m3", j,
+               (unsigned long long)k->sqseed, (long long)j * c->X[0] * c->X[1] * c->X[2]);
+    }
+    if (c->sq == 4) {   /* the e2m1 codes widened to e4m3 ones, as mx4_copy does */
+        sb(b, "%*s    const uint32_t xq = dc_e2m1x2(y0, y1) | dc_e2m1x2(y2, y3) << 8 | dc_e2m1x2(y4, y5) << 16 | dc_e2m1x2(y6, y7) << 24;\n", ind, "");
+        sb(b, "%*s    uint32_t w0, w1, xh = xq;\n", ind, "");
+        sb(b, "%*s    asm(\"prmt.b32 %%0, %%1, %%2, %%3;\" : \"=r\"(w0) : \"r\"(0x3c383000u), \"r\"(0x4c484440u), \"r\"(xh & 0x7777u));\n", ind, "");
+        sb(b, "%*s    asm(\"prmt.b32 %%0, %%1, %%2, %%3;\" : \"=r\"(w1) : \"r\"(0x3c383000u), \"r\"(0x4c484440u), \"r\"(xh >> 16 & 0x7777u));\n", ind, "");
+        sb(b, "%*s    w0 |= (xh & 0x8u) << 4 | (xh & 0x80u) << 8 | (xh & 0x800u) << 12 | (xh & 0x8000u) << 16;\n", ind, "");
+        sb(b, "%*s    xh >>= 16;\n%*s    w1 |= (xh & 0x8u) << 4 | (xh & 0x80u) << 8 | (xh & 0x800u) << 12 | (xh & 0x8000u) << 16;\n", ind, "", ind, "");
+    } else
+        sb(b, "%*s    const uint32_t w0 = dc_e4m3x2(y0, y1) | dc_e4m3x2(y2, y3) << 16, w1 = dc_e4m3x2(y4, y5) | dc_e4m3x2(y6, y7) << 16;\n", ind, "");
+    sb(b, "%*s    if (q0 < %d) {\n", ind, "", NPOS);
+    sb(b, "%*s        *(uint2 *)((uint8_t *)xs + %s + (uint32_t)(q * %d + 2 * part) * 4u) = make_uint2(w0, w1);\n", ind, "", bo, c->SW);
+    if (LP == 1) sb(b, "%*s        *(uint2 *)((uint8_t *)xs + %s + (uint32_t)(q * %d + 2) * 4u) = make_uint2(0u, 0u);\n", ind, "", bo, c->SW);
+    if (LP < 4) sb(b, "%*s        if (part == %d) *(uint4 *)((uint8_t *)xs + %s + (uint32_t)(q * %d + 4) * 4u) = make_uint4(0u, 0u, 0u, 0u);\n", ind, "", LP - 1, bo, c->SW);
+    sb(b, "%*s        if (!part) ((uint8_t *)xs)[%s + %d + q] = (uint8_t)(qe + 127);\n%*s    }\n%*s}\n", ind, "", bo, NPOS * c->SW * 4, ind, "", ind, "");
+}
+
 /* mx: the forward form on m16n8k32 e4m3 block-scaled mma. The input (stored e4m3, channels-last, cl channels a position)
    is staged a 32-channel block at a time as it lies: 8 words a position and its scale byte, zero outside; B is column g = the
    voxel, K 4t.. and 16 + 4t.. its channels, scale lane 4g. The epilogue is the bf16 kernel's. */
@@ -707,10 +925,11 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
     const kern *k = &p->k[ki];
     const int NPOS = c->PZ * c->PY * c->PX, KH = (int)c->K[1], KW = (int)c->K[2], KD = (int)c->K[0];
     const int64_t KC = c->Cip / 32, nf = c->Cop / 16 * c->T * KC;
-    const jslot *q = &p->slot[k->p.x[k->ga].a];
-    const int s = k->p.x[k->ga].a, bw = nwc_slot_bw(q);
-    const int64_t cl = q->cl, so = nwc_slot_so(q);
-    const int vw = cl % 16 ? 1 : 4, NE = NPOS * 8 / vw, NS = (NPOS + c->nthr - 1) / c->nthr;   /* words a copy: 16 bytes when the runs allow */
+    const jslot q0 = {0}, *q = c->sq ? &q0 : &p->slot[k->p.x[k->ga].a];   /* (staged: an expression, no slot) */
+    const int s = c->sq ? -1 : k->p.x[k->ga].a, bw = c->sq ? 32 : nwc_slot_bw(q);
+    const int64_t cl = q->cl, so = c->sq ? 0 : nwc_slot_so(q);
+    const int vw = cl % 16 ? 1 : 4, NE = NPOS * 8 / vw, NS = c->sq ? 0 : (NPOS + c->nthr - 1) / c->nthr;   /* words a copy: 16 bytes when the runs allow */
+    const int f4 = !c->sq && (int)q->dt == ST_MX4;
     header(b, p, ki, c->nthr, c->MB);
     sb(b, "    extern __shared__ uint32_t xs[];\n");
     sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, g = l >> 2, t = l & 3, wm = w %% %d, wn = w / %d;\n", c->WM, c->WM);
@@ -727,6 +946,8 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
        (127: 1.0 outside) through registers sc<j>, stored by mx_scales */
 #define MX_COPY(cc, bo, ind)                                                                                                          \
     do {                                                                                                                              \
+        if (c->sq) { mxq_stage(b, k, c, cc, bo, ind); break; }                                                                       \
+        if (f4) { mx4_copy(b, c, s, cl, cc, bo, ind); break; }                                                                        \
         sb(b, "%*sfor (int e = threadIdx.x; e < %d; e += %d) {\n", ind, "", NE, c->nthr);                                            \
         sb(b, "%*s    const int q = e / %d, wd = e %% %d * %d;\n", ind, "", 8 / vw, 8 / vw, vw);                                         \
         halo_pos(b, c, "q", ind + 4);                                                                                                 \

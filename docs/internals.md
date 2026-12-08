@@ -79,9 +79,8 @@ would overrun is not begun); `NWC_SEARCH=0` off, `=1` on for any step; `NWC_SCHE
 tinyconv, a 2-level GN U-Net at 64^3 x 16 with stride-2 down, trilinear up and concat, 71 GFLOP a step: GEMM convs 2-3x
 slower, FMA, materialised operands, row-major and unfused GN sums 3-20% slower), so steady-state times are unchanged
 (U-Net 7.2 ms, bench1 64 64 17-18.7 ms, 64 16 4.2-4.9 ms, tinyconv 0.80-0.88 ms, before and after, shared GPU); the search
-costs about 30 s once per new step (more while the winner's kernels are tuned the first time). Not done: fusing an
-elementwise chain into the producer's epilogue (only bias adds could go there in these nets; group norm needs the whole
-output first), the depth-to-space up-conv epilogue and a flash-attention kernel.
+costs about 30 s once per new step (more while the winner's kernels are tuned the first time). A seventh bit, `SC_STORE`,
+turns off the recomputation below. Not done: a flash-attention kernel.
 
 Lowering changes with it: a reshape is index arithmetic by groups of axes whose extents multiply to the same (an axis of 1 is
 index 0), not a flatten and unravel of the whole shape; a pad along an axis of extent 1 reads index 0; a small function of the
@@ -91,6 +90,45 @@ size at 8 or more places steps its threads along x, not the channels (kern `fast
 makes `nt_upsample_linear` by 2 (align_corners 0) slices, pads and arithmetic instead of a matmul per axis, so the
 upsample and the concat after it fuse into one elementwise kernel (27 loads an element) and its gradient into the next; on
 that U-Net it measured even with the matmuls (64^3: 7.4 vs 7.2 ms, 128^3: 55-71 vs 60-62 ms, noisy), so it is not the default.
+
+Block fusion (`src/lower.c` `recompute`, `absorb`, `stage_guard`). A node read by several kernels used to get a buffer of its
+own. Now an elementwise node with several users, nothing else asking for its buffer (a GEMM operand, a gather source, a
+broadcast), is recomputed in every user when what it reads through unbuffered nodes is at most its own size of large buffers
+(small ones, a norm's statistics and affine or a bias, are free), in under 48 nodes, and nothing above it reads it at shifted
+places (a slice or gather: a pool would evaluate it per tap). So a conv's bias, the group norm's centring and apply and the
+activation after it are never stored: the next direct conv evaluates them while staging its input (forward and weight
+gradient: ufsm's conv prologue), and the backward maps from the conv output and the statistics; a transposed conv's
+depth-to-space is index arithmetic in its consumer the same way. The bias and activation are thus applied where the value is
+read, not in the producer's epilogue (which would need the group norm's statistics before the conv finishes); the group-norm
+sums stay in the conv epilogue. Second, a root (an assignment) whose every use flows through elementwise nodes of its shape
+into one other elementwise kernel is computed and stored there as a further output (`kern` `xo` / `xr`, up to 8, row-major):
+AdamW's two moments go into the parameter's kernel (three kernels a parameter become one, the moments not read back), as
+does SGD's momentum; a buffered node all of whose uses flow into one map loses its buffer. Third, a direct conv's operand
+whose expression holds 4+ slices (a stencil) or 64+ nodes is computed by an elementwise kernel first: the branch-free unrolled
+staging of `NWC_UP_FUSE=1`'s 27-load trilinear upsample made a 48 -> 16 conv at 96^3 875x its floor (ufsm_tiny inference
+1.5 s a step, before this change too); with the guard `NWC_UP_FUSE=1` is 118 vs 121 ms a ufsm_tiny training step but 26 vs
+24 ms an inference step, so still not the default (fusing the upsample into staging needs a staging that interpolates a
+half-resolution tile). `NWC_NO_RECOMP=1` / schedule `SC_STORE` and `NWC_NO_MULTI=1` turn the first two off; `nwc test
+fuse_counts` checks a GN U-Net block's AdamW steps against them (equal to 1e-7, 92 -> 59 kernels on the GPU). The step's live
+peak drops with the buffers (plan_budget's net: 4.2 -> 2.6 MB on the CPU), and the memory planner, when its greedy mix of
+recomputation and offload stalls above the budget, retries with offload alone.
+
+Measured by netbench (`NWC_GEMM=bf16 NWC_TUNE=0 NWC_SEARCH=0`, f32 activations) on forlindesk2's RTX 5060 Ti (GPU 0, 36 SMs,
+448 GB/s), before -> after, kernels a step and step ms (min of 5; losses equal to 4 digits):
+
+| net | train kernels | train ms | infer kernels | infer ms |
+|---|---|---|---|---|
+| ufsm_tiny 2x4x96^3 | 620 -> 392 | 134.2 -> 121.3 | 137 -> 103 | 28.9 -> 23.7 |
+| restore 1x1x128^3 | 974 -> 619 | 142.6 -> 127.3 | 217 -> 163 | 30.7 -> 24.7 |
+| wind96 1x4x128^3 | 976 -> 618 | 332.6 -> 296.3 | 217 -> 163 | 72.4 -> 58.0 |
+| papyrus 1x4x96^3 | 620 -> 392 | 62.4 -> 56.1 | 137 -> 103 | 14.0 -> 11.9 |
+| vesuvius_ps128 (ResEnc) 2x1x64^3 | 2295 -> 1517 | 134.2 -> 128.0 | 480 -> 384 | 27.1 -> 23.1 |
+
+Where it went (ufsm_tiny training): full-size elementwise kernels 137 (29.4 ms) -> 52 (11.1 ms); small maps (mostly AdamW on
+biases and norm affines) 290 -> 147; the direct convs pay for the recomputation in staging, forward 15.9 -> 18.7 ms and weight
+gradient 10.0 -> 12.9 ms. Left: the stride-2 convs on the implicit GEMM (62 ms of the 121), 93 reductions (12.5 ms: a group
+norm's backward sums each read the gradient again; one kernel with several accumulators needs a zeroed buffer per output
+for its split blocks) and ~150 tiny maps a step.
 
 
 ## Memory, compiling, the Vesuvius nets
@@ -276,4 +314,54 @@ budget (8 tiles of 144^3): the JIT run took 657 s to its first tile (compile and
 SASS), then 7.5e6 (JIT) vs 6.3e6 (frozen) voxels/s: the same kernels and plan, the difference is within the noise of the shared
 GPU; output identical. Training the same net, a 32^3 patch: the frozen step is 5.4 ms after a first step of 190 ms (module load and
 graph capture), losses equal the JIT's to 1e-4 over 20 steps (1e-6 over 5).
+
+
+### Quantisation at the producers (fp8 / mx4)
+
+The quantisation is placed at the producers (ufsm's dataflow; `NWC_ACT_AT=in`: the operand placement above). A conv output a
+group norm reads (`nt_group_norm`, with or without a broadcast bias between) is stored by the conv's own epilogue (`kern qo`:
+the block maximum shuffled across the lanes that hold a block's channels, the group statistics summed from the stored values),
+and the norm + activation of stored tensors that feeds a direct conv is never written: fp8 / mx4 round it to MX blocks in the
+conv's staging (`nwc_act_staged`, kern dmx 3 / 4, profile name `mxf8q` / `mx4q`: 2 or 4 lanes a halo position, 8 channels each,
+the stored input read 8 codes a load) onto the block-scaled mma. The reference sees the same rounding as a stored OP_QUANT
+(bit exact), the weight gradient reads the unrounded expression (bf16 mma, as without NWC_ACT). Backward, the data gradient of
+such an operand is stored by its conv's epilogue, and the output gradient computed from stored tensors is rounded (stochastically
+under `NWC_ACT_SR=1`) in the data-gradient conv's staging when it reads one stored tensor; one reading several (a group norm's
+gradient) gets a store kernel. Group-norm sums over a channels-last stored tensor run their threads along the channels
+(`kern rperm`: 0.34 -> 0.12 ms at 64^3 x 64). Strided convs (the implicit GEMM) keep the operand placement. e2m1 codes decode in
+three integer operations, not a compare chain (the mx4-staged forward 32x32 at 128^3: 3.55 -> 2.46 ms). On an RTX 5060 Ti
+(untuned, min ms, main -> this): ufsm's `bench_f4conv` chain as `convbench -g P C` (docs/convbench.md) at 128^3 x 32 fp8 31.0
+-> 21.5, mx4 32.7 -> 19.0; netbench train steps ufsm_tiny fp8 127.8 -> 110.2, mx4 136.7 -> 110.0, ultra fp8 174.0 -> 161.1,
+mx4 219.6 -> 171.4 (ufsm: ufsm_tiny 31 ms fp8). Not done: fp4 x fp4 mma (`kind::mxf4`, needs e2m1 weights) and a native fp8
+weight gradient (tried on the laptop 5080: 1.6-2.4 ms against bf16's 1.3 at 64^3 x 64, its per-32-voxel requantising
+staging costing more than the mma saves).
+tinyconv's loss at step 60 (5060 Ti): 0.1059 f32, 0.1060 fp8, 0.1075 mx4 (e2m1 on the block-scaled mma, its weights rounded
+to e4m3; `NWC_ACT_SR=1` 0.1061).
+
+Schedule search (GPU, `src/jit.c` `new_prog`): beyond each kernel's tile, a step's lowering has choices (`SC_*` in `src/jit.h`):
+the implicit GEMM instead of the direct conv for forward / data-gradient convs and for weight gradients, f32 FMA instead of
+bf16 mma for direct convs with 8 or fewer in or out channels, a conv's operand expression materialised by an elementwise
+kernel instead of recomputed in its staging, row-major instead of channels-last buffers, group-norm sums as reductions of
+their own instead of in the conv epilogue. A new step of 1 GFLOP or more is lowered under candidate schedules, a coordinate
+search from the default (each one-bit change of the best so far, up to 3 rounds; schedules lowering to the same program are
+skipped), each built and timed on the device with the step's own inputs and parameters (its kernels write only its own
+arena), with kernel tiles from the tuner's cache and defaults elsewhere; the winner is then built tuned and kept per graph
+key and device in `<cache>/sched`. `NWC_SEARCH_MS` (default 30000) bounds the search, compiles included (a candidate that
+would overrun is not begun); `NWC_SEARCH=0` off, `=1` on for any step; `NWC_SCHED=<bits>` forces a schedule;
+`NWC_SEARCH_VERBOSE=1` reports. On the benchmarks here the default schedule won every time (bench1 64^3 x 16 / 64 channels,
+tinyconv, a 2-level GN U-Net at 64^3 x 16 with stride-2 down, trilinear up and concat, 71 GFLOP a step: GEMM convs 2-3x
+slower, FMA, materialised operands, row-major and unfused GN sums 3-20% slower), so steady-state times are unchanged
+(U-Net 7.2 ms, bench1 64 64 17-18.7 ms, 64 16 4.2-4.9 ms, tinyconv 0.80-0.88 ms, before and after, shared GPU); the search
+costs about 30 s once per new step (more while the winner's kernels are tuned the first time). Not done: fusing an
+elementwise chain into the producer's epilogue (only bias adds could go there in these nets; group norm needs the whole
+output first), the depth-to-space up-conv epilogue and a flash-attention kernel.
+
+Lowering changes with it: a reshape is index arithmetic by groups of axes whose extents multiply to the same (an axis of 1 is
+index 0), not a flatten and unravel of the whole shape; a pad along an axis of extent 1 reads index 0; a small function of the
+indices alone (constants, aranges and elementwise / movement ops of them, 4096 elements at most) is recomputed where read
+instead of getting a kernel and a buffer; a channels-last elementwise kernel whose expression reads row-major buffers of its
+size at 8 or more places steps its threads along x, not the channels (kern `fast`), so those loads coalesce. `NWC_UP_FUSE=1`
+makes `nt_upsample_linear` by 2 (align_corners 0) slices, pads and arithmetic instead of a matmul per axis, so the
+upsample and the concat after it fuse into one elementwise kernel (27 loads an element) and its gradient into the next; on
+that U-Net it measured even with the matmuls (64^3: 7.4 vs 7.2 ms, 128^3: 55-71 vs 60-62 ms, noisy), so it is not the default.
 

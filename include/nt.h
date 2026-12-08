@@ -110,6 +110,7 @@ typedef struct {
     int64_t budget, naive, live, arena, params, host;   /* bytes: budget, every buffer apart, live-range peak, the arena, parameters, host */
     int recompute, offload;                             /* buffers recomputed / offloaded */
     double extra_s;                                     /* estimated cost of those, seconds a step */
+    int kernels;                                        /* the program's kernels */
 } nt_mem_info;
 nt_mem_info nt_mem_last(void);   /* the plan of the last program compiled */
 
