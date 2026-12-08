@@ -79,6 +79,8 @@ typedef struct {
     int dfma;                         /* CONV, CONVW: f32 FMA under NWC_GEMM=bf16 (a tiny channel count, schedule SC_FMA) */
     int dv[8];                        /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
     int ar;                           /* MAP: a copy whose output the replicas all-reduce in place, their number (dp.c) */
+    int nxo, xo[8], xr[8];            /* MAP without a reduction, row-major: further outputs, slots xo stored xr at the output's index
+                                         (lower.c absorb: an optimiser's moments with its parameter) */
     /* QST (a stored format's writer): domain [N][spatial...][blocks], v[rank] the channel in the block (red[0] values); root the
        value; dc[0] the format, dc[1] the rounding seed, dc[2] C, dc[3] the spatial size */
     /* CONV forward form: group statistics its epilogue adds up (lower.c stat_of): st[i] the summand, an expression of the output
@@ -112,7 +114,8 @@ enum {
     SC_MAT = 8,        /* a direct conv's operand expressions materialised by an elementwise kernel (not recomputed in staging) */
     SC_ROWMAJOR = 16,  /* no channels-last buffers */
     SC_NOGN = 32,      /* group-norm sums as reductions of their own, not in the conv epilogue */
-    SC_NBITS = 6
+    SC_STORE = 64,     /* elementwise nodes with several users stored, not recomputed in each (lower.c recompute) */
+    SC_NBITS = 7
 };
 /* GPU, one launch of a program (jit.c plan_gpu): grid, block, shared bytes, the argument slots, the slot to clear first */
 typedef struct glaunch {

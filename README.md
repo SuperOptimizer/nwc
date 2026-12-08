@@ -84,6 +84,11 @@ fp / bf16 / MX4 helpers vendored from ultra).
 
 - **Direct conv** (`src/conv_cu.c`): on the GPU, 3D convs with stride 1, dilation 1, one group and kernel <= 3 stage
   an input tile and halo into shared memory and run bf16 mma or f32 FMA (forward, data and weight gradient); others use the implicit GEMM.
+- **Fusion** (`src/lower.c`): elementwise chains fuse into their consumer; a node with several users is recomputed in each
+  when that reads no more bytes (a group norm's apply and activation run in the next conv's staging, its weight gradient's and
+  the backward maps, never stored), and a root flowing into one map is stored by it as a further output (AdamW: one kernel a
+  parameter, not three). Training steps: 34-37% fewer kernels, 5-11% faster; inference 15-20% faster (RTX 5060 Ti, five
+  nets; docs/internals.md).
 - **Tuner**: GEMM tiles, and direct convs of 5e8+ MACs, are timed on the device once per kernel and device and kept in `<cache>/tune`.
 - **Schedule search** (`NWC_SEARCH`): new GPU steps of 1 GFLOP or more are lowered under candidate schedules, each timed
   on the device; the winner is kept per graph key in `<cache>/sched`. On the benchmarks so far the default schedule always won.
@@ -140,6 +145,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_NO_CL=1` | GPU: row-major buffers instead of channels-last |
 | `NWC_NO_GNFUSE=1` | GPU: group-norm sums as their own reductions, not in the conv epilogue |
 | `NWC_NO_MXMMA=1` | GPU: bf16 mma on decoded fp8 input instead of block-scaled mma |
+| `NWC_NO_RECOMP=1` | elementwise nodes with several users stored, not recomputed in each (schedule bit `SC_STORE`) |
+| `NWC_NO_MULTI=1` | no multi-output maps (an AdamW update three kernels a parameter) |
 | `NWC_UP_FUSE=1` | `nt_upsample_linear` x2 as slices / pads / arithmetic instead of a matmul per axis |
 | `NWC_TUNE` | `0`: heuristic tiles, no on-device tuning |
 | `NWC_TUNE_VERBOSE=1` | report the tuner |

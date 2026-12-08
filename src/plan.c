@@ -336,6 +336,7 @@ void nwc_plan(jprog *p)
         }
         if (c.writer[k->out] == -1) c.writer[k->out] = i;
         else multi[k->out] = 1;
+        for (int j = 0; j < k->nxo; j++) c.writer[k->xo[j]] = i, multi[k->xo[j]] = 1;
         for (int j = 0; j < k->nst; j++) multi[k->sts[j]] = 1;
         if (k->shs1) multi[k->shs1 - 1] = 1;
         if (k->ar) multi[k->out] = 1;   /* (an all-reduced gradient: neither recomputed nor moved) */
@@ -376,13 +377,21 @@ void nwc_plan(jprog *p)
     const int64_t budget = nwc_plan_nobudget ? 0 : nwc_vram_budget();
     const double target0 = budget ? (double)budget - (double)nwc_persist_bytes() : 0;
     const char *pm = getenv("NWC_PLAN");   /* recompute | offload: one remedy only (tests) */
-    const int allow_re = !pm || strcmp(pm, "offload"), allow_off = !pm || strcmp(pm, "recompute");
+    int allow_re = !pm || strcmp(pm, "offload");
+    const int allow_off = !pm || strcmp(pm, "recompute");
     int nre = 0, noff = 0;
     double extra = 0;
     size_t arena = packed(&c, v);
-    sv *w = malloc(((size_t)ns + 1) * sizeof *w);
+    sv *w = malloc(((size_t)ns + 1) * sizeof *w), *v0 = malloc(((size_t)ns + 1) * sizeof *v0);
+    memcpy(v0, v, (size_t)ns * sizeof *v);
     const double t0 = now_s();
-    if (budget && (double)arena > target0) {
+    /* (a greedy mix of both remedies can stall above the budget, its recomputations keeping inputs live: then offload alone) */
+    for (int attempt = 0; attempt < 2 && budget && (double)arena > target0; attempt++) {
+        if (attempt) {
+            if (!allow_re || !allow_off) break;
+            allow_re = 0, nre = noff = 0, extra = 0;
+            memcpy(v, v0, (size_t)ns * sizeof *v);
+        }
         double target = target0;
         for (int round = 0; round < 6 && (double)arena > target0; round++) {
             for (int it = 0; it < 4 * ns; it++) {
@@ -432,7 +441,8 @@ void nwc_plan(jprog *p)
         p->arena_bytes = off;
     }
     p->mem = (nt_mem_info){.budget = budget, .naive = (int64_t)naive, .live = (int64_t)live, .arena = (int64_t)p->arena_bytes,
-                           .params = nwc_persist_bytes(), .host = (int64_t)p->host_bytes, .recompute = nre, .offload = noff, .extra_s = extra};
+                           .params = nwc_persist_bytes(), .host = (int64_t)p->host_bytes, .recompute = nre, .offload = noff, .extra_s = extra,
+                           .kernels = p->nk};
     last = p->mem;
     if (getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0"))
         fprintf(stderr, "nwc plan: %d kernels, buffers %.1f MB, live peak %.1f MB, arena %.1f MB (budget %.1f MB less %.1f MB parameters): "
@@ -440,7 +450,7 @@ void nwc_plan(jprog *p)
                 nk, naive / 1e6, live / 1e6, p->arena_bytes / 1e6, budget / 1e6, nwc_persist_bytes() / 1e6, nre, noff, p->host_bytes / 1e6, extra * 1e3);
     for (int s = 0; s < ns; s++) free(c.use[s]), free(c.in[s]);
     free(c.inarena), free(c.pinned), free(c.cand), free(c.bytes), free(c.writer), free(c.use), free(c.nuse), free(c.in), free(c.nin), free(c.kt);
-    free(multi), free(isroot), free(v), free(w), free(E);
+    free(multi), free(isroot), free(v), free(v0), free(w), free(E);
 }
 
 #include <time.h>

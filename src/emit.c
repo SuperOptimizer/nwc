@@ -247,6 +247,7 @@ static void lv_init(lv *L, const kern *k)
     L->varlvl = calloc((size_t)(k->rank + k->nred + 1), sizeof *L->varlvl);
     for (int e = 0; e < k->p.n; e++) L->lvl[e] = -1;
     if (k->kind != K_MX4) mark(L, k->root);
+    for (int j = 0; j < k->nxo; j++) mark(L, k->xr[j]);
     if (k->kind == K_SCATTER) mark(L, k->aux);
 }
 static void lv_place(lv *L)
@@ -261,6 +262,7 @@ static int kslots(const jprog *p, const kern *k, int *s)
 {
     char *u = calloc((size_t)p->nslot, 1);
     u[k->out] = 1;
+    for (int j = 0; j < k->nxo; j++) u[k->xo[j]] = 1;
     if (k->kind == K_MX4 || (k->kind == K_CONV && k->aux >= 0)) u[k->aux] = 1;
     for (int e = 0; e < k->p.n; e++)
         if (k->p.x[e].k == X_LOAD) u[k->p.x[e].a] = 1;
@@ -463,6 +465,7 @@ static void emit_c_kernel(sbuf *b, const jprog *p, int ki)
         sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = (%s)acc;\n", ctype(p->slot[k->out].dt));
     } else {
         sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->out].dt), k->root);
+        for (int j = 0; j < k->nxo; j++) sb(b, "%*sb%d[", ind, "", k->xo[j]), out_index(b, k), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->xo[j]].dt), k->xr[j]);
     }
     while (ind > 8) ind -= 4, sb(b, "%*s}\n", ind, "");
     sb(b, "    }\n}\n");
@@ -601,6 +604,7 @@ static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
         sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = (%s)acc;\n", ctype(p->slot[k->out].dt));
     } else {
         sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->out].dt), k->root);
+        for (int j = 0; j < k->nxo; j++) sb(b, "%*sb%d[", ind, "", k->xo[j]), out_index(b, k), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->xo[j]].dt), k->xr[j]);
     }
     sb(b, "    }\n}\n");
     lv_free(&L);
