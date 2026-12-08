@@ -337,6 +337,60 @@ statistics the result equals one whole-volume step (`nwc test tile_infer tile_za
   8 GB budget: arena 7.8 GB, 30 buffers recomputed, 41 offloaded (6.4 GB pinned host), 6.4 s a step (NWC_TUNE=0). P128: 2.65 GB
   unplanned at 268 ms a step; under 1 GB, 0.98 GB at 1150 ms (offload copies dominate over WSL's PCIe).
 
+## Spatial sparsity
+
+Scroll volumes are mostly masked air (value 0). Two levels skip it (`src/tile.c`, `src/graph.c`, `src/conv_cu.c`; tests
+`nwc test sparse_conv sparse_tile`; `examples/sparsevol.c` measures on real volumes).
+
+**Tiles** (`nt_infer_volume`): `opts.mask_zarr` (a coarse array over the whole input: an OME-Zarr pyramid's level, `<vol>/5`) or
+`opts.mask` (host, any resolution) marks occupancy; a coarse voxel covers ceil(shape / mask shape) voxels. The mask is dilated
+by `mask_dilate` coarse voxels (default 1); a tile is skipped when every coarse voxel its whole input (valid core plus the
+net's halo, so the receptive field is covered) touches is 0. Skipped tiles are never read nor run. `skip_below` also skips,
+after reading, tiles whose input is all <= `below`. A skipped tile's outputs are 0 (`NT_EMPTY_ZERO`) or the net's response to
+a tile of zeros (`NT_EMPTY_NET`, run once): the latter is bit for bit what the dense run computes there, so with an exact mask
+the result equals dense. `nt_zarr_write` leaves all-zero chunks unwritten (they read as the fill value 0).
+
+**Blocks** (`nt_sparse_begin(mask, block, base)`): until `nt_sparse_end` (or the step's end) every 3D conv's output is
+multiplied by the block mask at its resolution: a conv at base x 2^-k gets blocks of block x 2^-k voxels, or the mask
+max-pooled where that is under a voxel; other resolutions are left dense. Semantics are "masked" (sparse-conv libraries'
+submanifold convs with block granularity): the product is in the graph, so the reference, the CPU, gradients and norms all see
+y * mask (a norm's statistics include the zeros of inactive blocks; an active block's halo reads its inactive neighbours'
+masked values, not the dense ones). On the GPU the direct conv (forward form, bf16 / mx / f32) reads the mask and a block of
+threads whose output tile meets no active block skips staging and the mma loop: its sums are 0 and only the epilogue runs.
+When the blocks are whole tiles (multiples of 8 voxels; the plan keeps TZ a divisor) the masking MUL is the conv's output
+itself and is dropped from the consumers' expressions (`lower.c mask_exact`). Inactive tiles still launch and store their
+epilogue, and elementwise kernels, norms and the data / weight gradients stay dense (no compacted tile list yet).
+`NWC_NO_SPARSE=1` computes the same masked graph without skipping (the test's exactness check). In `nt_infer_volume`,
+`opts.block` > 0 sets the mask per tile from the input (a block active where any voxel > `below`, dilated by `block_dilate`
+blocks) and fills the outputs of inactive blocks as `empty` says; it is approximate (masked semantics), not equal to dense.
+
+Measured (`examples/sparsevol`):
+- occupancy, Herculaneum corpus (`/data/ultra-corpus`: 59 OME-Zarr v3 volumes, each a base level and level 5, sharded
+  volcomp, which nwc cannot read: slabs of 512 z-slices exported to zarr v2 with `ultra fetch`); `stats VOL 5`, blocks of the
+  level-5 voxel (32^3; 8^3 of the 2.2 um scan's stored level 2), level-5 mask dilated by 1:
+
+  | slab | empty blocks at level 0 | coarse-empty | after dilation | 256^3 tiles skipped | false negatives (nonzeros), before / after dilation |
+  |---|---|---|---|---|---|
+  | PHerc0139 9.4 um z 10240+ (512x6621^2) | 62.7% | 58.8% | 48.8% | 37.0% | 1.5e-4 (474 blocks) / 0 |
+  | PHerc1447 8.6 um z 12000+ (512x8343^2) | 79.4% | 77.1% | 71.7% | 65.4% | 1.6e-4 (435 blocks) / 0 |
+  | PHerc0343P 8.6 um z 2560+ (512x5057^2) | 93.9% | 91.6% | 85.2% | 75.4% | 7.2e-4 (169 blocks) / 0 |
+  | PHerc0500P2 2.2 um, level 2 z 3328+ (512x4553^2) | 94.0% | 93.3% | 91.7% | 82.4% | 0 / 0 |
+
+  The coarse level misses a few nonzeros (its downsampling rounds faint edges to 0); dilating by one coarse voxel catches all
+  of them in these slabs. The DLS pyramids under `/vesuvius/ultra/samples-dls` are not masked (air is noise, never 0): nothing
+  to skip there.
+- end to end, `sparsevol infer` (the papyrus U-Net, frozen GN, bf16, 256^3 tiles, reading the zarr included; RTX 5060 Ti,
+  shared): PHerc0139 box 512x3072x3072 (z 10240+, y and x 0+): dense 166 s; level-5 mask 115 s (34.9% of 972 tiles skipped,
+  1.44x); mask and `skip_below` 98.5 s (52.0% skipped, 1.68x); both outputs equal to dense (max diff 0). Adding `block` 16
+  inside the tiles run (86.6% of blocks active) is slower, 149 s: few inactive blocks, the host's per-tile block scan and the
+  masked U-Net's extra multiplies cost more than the skipped tiles save; its outputs differ from dense near the active
+  region's edge (masked semantics: 2.6% of voxels). PHerc0343P box 512x3072x3072 (z 2560+, y and x 1024+): dense 183 s;
+  mask 113 s (46.2% skipped, 1.62x); mask and `skip_below` 70.6 s (70.7% skipped, 2.60x), equal to dense. A 2048..5120
+  box of PHerc1447 is all scroll: nothing skipped, the mask costs nothing (182 vs 186 s).
+- block-masked convs, `sparsevol bench 128 C 16` (8 chained 3^3 convs C -> C at 128^3, bf16, blocks of 16^3 active at random,
+  RTX 5090): at 100% active the same as dense; 50 / 25 / 10% active: C=32 1.56 / 1.84 / 2.20x, C=64 1.72 / 2.47 / 3.29x,
+  C=128 1.79 / 3.24 / 5.68x. Inactive tiles still store their epilogue, so the small-channel convs gain least.
+
 ## Data parallel (NWC_DEVICES)
 `NWC_DEVICES=n` (or `nt_set_devices(n)`, n <= 8) trains n replicas of each step, replica r on GPU r mod the device count
 (`src/dp.c`). The step is built at one replica's batch: `nt_input_split` takes the global batch and gives replica r its rows;
@@ -470,3 +524,38 @@ makes `nt_upsample_linear` by 2 (align_corners 0) slices, pads and arithmetic in
 upsample and the concat after it fuse into one elementwise kernel (27 loads an element) and its gradient into the next; on
 that U-Net it measured even with the matmuls (64^3: 7.4 vs 7.2 ms, 128^3: 55-71 vs 60-62 ms, noisy), so it is not the default.
 
+
+### 2:4 weight sparsity
+
+`nt_sparse24(w, axis)` (lib/nn.c) is a graph composition, so the reference, CPU and GPU agree exactly: of each 4 consecutive
+entries along `axis` the 2 largest |w| are kept (j beats i if |w_j| > |w_i|, or equal and j < i; i is kept when fewer than 2
+beat it: abs, two compares, a sum over 4) and the result is `w * mask`, an OP_MUL with `a[0] = NWC_MUL_STE`, `a[1] = axis + 1`.
+Training is SR-STE without the decay term: the forward uses the masked weights, grad.c passes the gradient of that MUL to w
+unmasked (straight through), the optimiser updates the dense w, and the mask is recomputed from it every step (it is part of
+the step's graph; a few small kernels). Pruning after N dense steps is calling `nt_sparse24` from step N on (one recompile).
+
+A conv whose weights are such a node along axis 1 (input channels) gets `a[0] = 1` (nt_conv); with `NWC_GEMM=bf16` and more
+than 16 input channels its direct conv forward runs on the sparse tensor cores (kern `dsp`, profile name `bf16sp`;
+`NWC_NO_SPMMA=1` off). The CONVW kernel (`emit_pack_sp`) evaluates the masked weights and compresses them into
+`mma.sp::ordered_metadata.sync.aligned.m16n8k32.row.col.f32.bf16.bf16.f32` A fragments, a thread a lane of a (16-row tile,
+tap, 32-channel chunk): register q holds row g + 8 (q & 1), 4-channel group t + 4 (q >> 1), its two nonzeros as bf16 (the
+lower index in the low half); after all fragments a metadata word a lane: the groups 4 (t & 1) .. + 3 of row g in nibbles
+0..3, of row g + 8 in nibbles 4..7, each nibble the two 2-bit indices, the lower one low (sparsity selector 0: lanes 4g and
+4g + 1 supply it; lanes 4g + 2, 4g + 3 carry a copy). A group with fewer than two nonzeros names zeros as well (the products
+are exact either way); one with more would be wrong, which `nt_sparse24` rules out. The forward kernel is the bf16 one with
+32-channel steps (CK a multiple of 32, Cip padded to 32): per step and tap, a uint4 and a metadata word per m tile, two
+ldmatrix.x4 per pair of n tiles (B = channels 0..15 then 16..31 of the step: the k32 B fragment is two k16 ones), and one
+sparse mma per (m tile, n tile) where the dense kernel does two. The tuner's variants apply (tuned separately).
+
+The data gradient's weights are the transpose, 2:4 along the output channels, so it (and the weight gradient, whose output is
+the dense gradient) stays on the dense kernels; a mask along Co would be needed for a sparse data gradient. Not done: the fp8
+input path (`kind::mxf8f6f4.block_scale` sparse m16n8k64), the implicit GEMM (strided convs, nt_matmul), and Ci <= 16.
+
+RTX 5090 (pod, sm_120), `convbench -f [-s] -c C P`, NWC_GEMM=bf16, `NWC_PROFILE=min` forward kernel ms, tuned, dense -> 2:4:
+P 64: C 32 0.096 -> 0.067 (1.43x), C 64 0.323 -> 0.228 (1.42x), C 128 1.136 -> 0.767 (1.48x); P 128: C 32 0.667 -> 0.512
+(1.30x), C 64 2.126 -> 1.613 (1.32x), C 128 8.40 -> 5.96 (1.41x). Not 2x: the B operand's ldmatrix traffic and the staging
+are the same as dense, only the mma count and the A loads halve.
+Accuracy, tinyconv (`-c C -s K`: its 2nd and 3rd convs 2:4 from step K), mean loss of the last 20 of 300 steps: C 16 on the
+CPU: dense 0.0085, 2:4 from the start 0.0083, from step 100 0.0088; C 32 on the 5090 (NWC_GEMM=bf16, the 32x32 conv on the
+sparse mma, 0.013 ms against 0.019 for the same-shape dense data gradient): dense 0.0072, 2:4 from the start 0.0080, from step 100 0.0073 (step
+0.264 -> 0.287 ms: the mask and packing kernels outweigh the saving at 16^3).

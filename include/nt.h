@@ -101,6 +101,14 @@ nt nt_matmul(nt a, nt b);   /* [..., M, K] x [..., K, N]; batch axes broadcast; 
 /* x [N][Ci][spatial nd], w [Co][Ci / groups][k nd]; nd = rank - 2 in 1..3; per spatial axis stride, padding (both sides)
    and dilation; null arrays mean 1, 0, 1 */
 nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int groups);
+/* Block sparsity (submanifold-style masking): between nt_sparse_begin and nt_sparse_end (or the step's end) every 3D conv's
+   output is multiplied by the block mask at its resolution: mask [N][1][ceil(base / block)..] (f32, nonzero = active) over a
+   base volume base[3] (the net's input); a conv whose output is base x 2^-k (or x 2^k) gets the mask with blocks of
+   block x 2^-k voxels, max-pooled when that is under a voxel. The masked value is part of the graph (ref, CPU, gradients all
+   see y * mask); the GPU's direct conv skips the tiles of inactive blocks (their sums are 0) and runs only its epilogue there. */
+void nt_sparse_begin(nt mask, int block, const int64_t base[3]);
+void nt_sparse_end(void);
+nt nt_block_mask(nt x, int block, double below);   /* [N][1][ceil(d / block)]..: 1 where a block of x (any channel) has a value > below */
 
 /* ---- memory ---- */
 /* the device memory a step may use (arena and parameters), bytes; 0 none (default: NWC_VRAM, e.g. 6G). A step that does not fit
@@ -146,6 +154,10 @@ nt nt_group_norm_slab(nt x, int groups, int sz, nt g, nt b, double eps);   /* st
 void nt_group_stats(nt x, int groups, nt *mean, nt *var);                  /* pooled batch mean and biased variance, [groups] */
 nt nt_group_norm_ema(nt x, int groups, nt g, nt b, nt run_mean, nt run_var, double mom, double eps);   /* running statistics, updated at step end */
 nt nt_weight_std(nt w, nt gain, double eps);      /* scaled weight standardisation per output channel; gain [Co] or null */
+/* 2:4 structured sparsity (SR-STE): w with the 2 smallest |w| of each 4 consecutive entries along axis zeroed (ties: the lower
+   index kept); the mask is recomputed from w every step and the gradient reaches w dense (straight through). Conv weights
+   2:4 along axis 1 (input channels) run the direct conv forward on the sparse tensor cores (GPU, NWC_GEMM=bf16) */
+nt nt_sparse24(nt w, int axis);
 nt nt_attention(nt q, nt k, nt v, nt mask);       /* [..., S, D]; softmax(q k^T / sqrt D + mask) v; mask additive or null */
 
 /* attention variants (lib/attn.c; sources ~/ufsm/src/attn.h, nn_attn*.cu). Weights are [in][out]. */

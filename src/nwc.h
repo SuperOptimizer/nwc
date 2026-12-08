@@ -30,6 +30,11 @@ typedef enum {
 
 extern const char *const nwc_op_name[OP_COUNT];
 
+/* OP_MUL a[0] = NWC_MUL_STE: in[0] times the 0 / 1 mask in[1], the gradient to in[0] unmasked (straight through); a[1] the
+   axis + 1 the mask is 2:4 along (nt_sparse24). A conv whose weights are one along axis 1 (input channels) gets a[0] = 1:
+   its direct conv forward runs on the sparse mma (conv_cu.c) */
+enum { NWC_MUL_STE = 1 };
+
 enum { NODE_STEP, NODE_PERSIST };
 
 typedef struct nt_node {
@@ -61,6 +66,9 @@ typedef struct nt_node {
     void *xbuf;               /* a step node realised by a compiled program (nt_read): its buffer */
     int xdev;                 /* xbuf is device memory */
     void *rep;                /* PARAM: the copies of replicas 1.. (dp.c) */
+    struct nt_node *smask;    /* CONV under nt_sparse_begin: its block mask [N][1][nb][nb][nb] (not an edge: the conv's one user, a
+                                 MUL by the mask upsampled, reads it); the direct conv skips the blocks' tiles where it is 0 */
+    int sblk[3];              /* ... the blocks' extent in output voxels */
 } nt_node;
 
 /* graph.c */

@@ -41,7 +41,7 @@ All in `include/nt.h` unless noted; read its comments for signatures.
 | data parallel | `nt_set_devices` / `NWC_DEVICES`, `nt_devices`, `nt_input_split` (the global batch, split over the replicas) |
 | autodiff | `nt_grad` (reverse mode; the backward pass is ordinary graph nodes) |
 | optimisers | `nt_opt_init/step/free`: `NT_SGD`, `NT_ADAMW`, `NT_MUON`; `nt_ema` |
-| layers | `nt_linear`, `nt_conv`, `nt_max_pool` / `nt_avg_pool`, `nt_upsample_linear` / `_nearest`, `nt_weight_std` |
+| layers | `nt_linear`, `nt_conv`, `nt_max_pool` / `nt_avg_pool`, `nt_upsample_linear` / `_nearest`, `nt_weight_std`, `nt_sparse24` (2:4 weight sparsity, SR-STE) |
 | norms | `nt_group_norm` (+ `_frozen`, `_ema`, `_slab`), `nt_layer_norm`, `nt_qk_norm`; activations `nt_relu`, `nt_gelu`, `nt_silu`, `nt_swiglu`, ... |
 | attention | `nt_attention`, `nt_attn_block`, `nt_window_attention`, `nt_ray_attention` (+ `nt_rays_*`), `nt_deform_attention`, `nt_rope3` |
 | losses | `nt_mse`, `nt_cross_entropy`, `nt_dice_loss`, `nt_soft_bce_dice`, `nt_wind4_loss`, `nt_count_loss`, `nt_phase_pair_loss`, `nt_phase_shift_loss`, `nt_phase_density_loss`, `nt_shift_huber`, and their target builders (`nt_phasor_targets`, `nt_unwrap_targets`) |
@@ -49,6 +49,7 @@ All in `include/nt.h` unless noted; read its comments for signatures.
 | data (`nt_data.h`) | local zarr v2/v3 rank-3 arrays (raw, zstd, blosc, zlib/gzip; no sharding): `nt_arr_open/read/input`; `nt_sampler_*` keeps N slots of random mask-centred crops filled by a thread pool, deterministic in (seed, crop index); `nt_zarr_write` |
 | checkpoints | `nt_save` / `nt_load` (nwc's format) and `nt_save_safetensors` / `nt_load_safetensors`, by tensor name; `_opt` forms also keep the optimiser state |
 | inference | `nt_infer_volume(net, ctx, &opts)` runs a net over a zarr or host volume tile by tile (below); `nt_net_field` is the analysis alone |
+| sparsity | `nt_infer_volume` options `mask_zarr` (a pyramid level) / `mask` + `mask_dilate`, `skip_below`, `empty`, `block`: empty tiles unread and unrun, block-sparse convs inside tiles; `nt_sparse_begin(mask, block, base)` / `nt_sparse_end`, `nt_block_mask`: every 3D conv's output masked by a block mask, the direct conv skipping inactive tiles ([docs/internals.md](docs/internals.md#spatial-sparsity)); `examples/sparsevol` measures it on a real volume |
 | memory | `nt_set_vram(bytes)` / `NWC_VRAM`; `nt_mem_last()` |
 
 Whole-volume inference (`src/tile.c`): the net is built on small probes and every node's input interval is propagated
@@ -81,6 +82,8 @@ per estimated second. Gradients equal the unplanned step's (`nwc test plan_budge
 With `NWC_GEMM=bf16` the direct conv's forward and data gradient on an fp8 input use the block-scaled
 `mma.kind::mxf8f6f4`, on an mx4 input `mma.kind::mxf4` (e2m1 x e2m1, sm_120a). Codecs are shared by reference and kernels (`src/mxq.inc`; `third_party/ultra` has the
 fp / bf16 / MX4 helpers vendored from ultra).
+Conv weights made 2:4 sparse along their input channels by `nt_sparse24(w, 1)` run the bf16 direct conv forward on the sparse
+`mma.sp::ordered_metadata` m16n8k32 (more than 16 input channels; docs/internals.md, "2:4 weight sparsity").
 
 ## Performance
 
@@ -164,6 +167,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_GEMM_PIPE=0`, `NWC_GEMM_ORD=0`, `NWC_NO_BFOLD=1`, `NWC_TINY_GEMM=1` | GPU GEMM: no software pipeline, A along k / B along n, no batch folding, tiny matmuls as GEMMs |
 | `NWC_NO_MAP_UNROLL=1`, `NWC_NO_TMAP=1`, `NWC_NO_WARPRED=1`, `NWC_NO_COLRED=1`, `NWC_MAP_I64=1` | GPU maps: no 4-a-thread unroll, tiled transpose, warp / column reductions, 32-bit indices |
 | `NWC_OUT_WHOLE=1` | GPU: outputs over 64 MB download in one copy in the step, not in pieces after it |
+| `NWC_NO_SPARSE=1` | GPU: block-masked convs (`nt_sparse_begin`) computed in full, no tiles skipped |
 | `NWC_NO_CL=1` | GPU: row-major buffers instead of channels-last |
 | `NWC_NO_GNFUSE=1` | GPU: group-norm sums as their own reductions, not in the conv epilogue |
 | `NWC_NO_MXMMA=1` | GPU: bf16 mma on decoded fp8 / mx4 input instead of block-scaled mma |
@@ -172,6 +176,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_ATTN` | `0`: attention as its composite ops; `1`: the fused node on any backend (default: GPU with `NWC_GEMM=bf16`) |
 | `NWC_ATTN_FP8=1` | GPU: the fp8 (e4m3, block-scaled mma) flash-attention forward; slower than bf16 so far |
 | `NWC_MXF4=0` | GPU: an mx4 conv input widened to e4m3 onto the fp8 block-scaled mma (weights e4m3) instead of the fp4 `kind::mxf4` mma |
+| `NWC_NO_SPMMA=1` | GPU: 2:4 sparse conv weights (`nt_sparse24`) on the dense bf16 mma instead of the sparse one |
 | `NWC_UP_FUSE=1` | `nt_upsample_linear` x2 as slices / pads / arithmetic instead of a matmul per axis |
 | `NWC_TUNE` | `0`: heuristic tiles, no on-device tuning |
 | `NWC_TUNE_VERBOSE=1` | report the tuner |

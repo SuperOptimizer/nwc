@@ -97,12 +97,17 @@ typedef struct {
     int nst, st[3], sts[4], epi;
     int dmx;                          /* CONV forward form and its CONVW: the input stored e4m3 (ST_MX8), on the block-scaled mma */
     int w8;                           /* ... e4m3 weights, an e2m1 input widened (NWC_W_E4M3, NWC_PREC) */
+    int dsp;                          /* CONV forward form and its CONVW: weights 2:4 along the input channels (nt_sparse24), on
+                                         the sparse mma (bf16 m16n8k32), the CONVW kernel compressing them */
     int qo;                           /* CONV forward form: its output slot a stored format (ST_*) its epilogue writes (lower.c fq) */
     uint64_t qseed;                   /* ... with this rounding seed (0 nearest) */
     uint64_t sqseed;                  /* CONV, dmx 3 / 4: the staged rounding's seed (0 nearest; else keyed by the flat index) */
     int sxl;                          /* CONV, dmx 3 / 4: its expression's one stored (MX, channels-last) load at the input's own
                                          position and channel, node + 1: staged 8 channels a vector load (0: per element) */
     int64_t stg[3];
+    int msk;                          /* CONV forward form: a block mask's slot + 1 (nt_sparse_begin; 0 none): tiles of blocks where it
+                                         is 0 skip their sums; mblk the blocks' extent in output voxels, mnb the mask's extent */
+    int64_t mblk[3], mnb[3];
     /* a shift slot [N][shg] the epilogue's shifted sums read (the first value any block stores for the group, so a group's
        variance does not cancel: lower.c add_m2): shs1 its slot + 1 (0: none), shx the index token of its load in the summands, shf
        the value to take it from (the summands' operand, an expression of the output value) */

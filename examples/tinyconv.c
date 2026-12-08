@@ -1,13 +1,17 @@
 /* tinyconv: a three-layer 3D conv net learns to segment noisy sheets in a 16^3 volume (a miniature of the scroll problem).
-   build/examples/tinyconv [steps]   (NWC_DEVICES=n: n data parallel replicas of N each, the loss their mean) */
+   build/examples/tinyconv [steps] [-c C] [-s K]   (NWC_DEVICES=n: n data parallel replicas of N each, the loss their mean)
+   -c: C channels (default 8); -s K: the second and third convs' weights 2:4 sparse along their input channels (nt_sparse24)
+   from step K on (0: from the start); the mean loss of the last 20 steps is printed at the end */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include "nt.h"
 
-enum { N = 2, S = 16, C = 8 };
+enum { N = 2, S = 16 };
+static int C = 8;
 
 static double now(void)
 {
@@ -36,7 +40,13 @@ static void sample(uint64_t seed, int nb, float *x, int32_t *y)
 
 int main(int argc, char **argv)
 {
-    const int steps = argc > 1 ? atoi(argv[1]) : 60;
+    int steps = 60, spk = -1;
+    for (int i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "-c") && i + 1 < argc) C = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-s") && i + 1 < argc) spk = atoi(argv[++i]);
+        else steps = atoi(argv[i]);
+    double tail = 0;
+    int ntail = 0;
     const int pad[3] = {1, 1, 1};
     nt w1 = nt_param("w1", 5, (int64_t[]){C, 1, 3, 3, 3}), b1 = nt_param("b1", 1, (int64_t[]){C});
     nt w2 = nt_param("w2", 5, (int64_t[]){C, C, 3, 3, 3}), b2 = nt_param("b2", 1, (int64_t[]){C});
@@ -58,8 +68,9 @@ int main(int argc, char **argv)
         nt_step_begin();
         nt X = nt_input_split(NT_F32, 5, xs, x), Y = nt_input_split(NT_I32, 4, ys, y);
         nt h = nt_relu(nt_add(nt_conv(X, w1, nullptr, pad, nullptr, 1), nt_reshape(b1, 5, bs)));
-        h = nt_relu(nt_add(nt_conv(h, w2, nullptr, pad, nullptr, 1), nt_reshape(b2, 5, bs)));
-        nt z = nt_add(nt_conv(h, w3, nullptr, nullptr, nullptr, 1), nt_reshape(b3, 5, b3s));   /* [N][2][S][S][S] */
+        const int sp = spk >= 0 && s >= spk;
+        h = nt_relu(nt_add(nt_conv(h, sp ? nt_sparse24(w2, 1) : w2, nullptr, pad, nullptr, 1), nt_reshape(b2, 5, bs)));
+        nt z = nt_add(nt_conv(h, sp ? nt_sparse24(w3, 1) : w3, nullptr, nullptr, nullptr, 1), nt_reshape(b3, 5, b3s));   /* [N][2][S][S][S] */
         nt loss = nt_mean_all(nt_cross_entropy(nt_permute(z, (int[]){0, 2, 3, 4, 1}), Y));
         nt g[6];
         nt_grad(loss, 6, ps, g);
@@ -69,6 +80,7 @@ int main(int argc, char **argv)
         if (nd == 1) nt_out(z, logit);   /* (with replicas an output is their mean: the dice is left out) */
         nt_step_end();
         if (s >= 3 && now() - t0 < best) best = now() - t0;
+        if (s >= steps - 20) tail += l, ntail++;
         int tp = 0, fp = 0, fn = 0;
         for (int n = 0; n < N; n++)
             for (int v = 0; v < S * S * S; v++) {
@@ -80,6 +92,7 @@ int main(int argc, char **argv)
             else printf("step %3d  loss %.4f\n", s, l);
         }
     }
+    if (spk >= 0 || C != 8) printf("mean loss of the last %d steps %.4f\n", ntail, tail / (ntail ? ntail : 1));
     if (steps > 3) printf("min step %.3f ms (%d replica%s, %.0f samples/s)\n", best * 1e3, nd, nd > 1 ? "s" : "", nb / best);
     free(x), free(y);
     nt_opt_free(&o);

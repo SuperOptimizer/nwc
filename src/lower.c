@@ -101,9 +101,9 @@ static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kin
 {
     sbc(b, 'b'), sbi(b, backend), sbs(b, ";g"), sbs(b, backend == BK_GPU && getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "f32"), sbc(b, ';');
     if (backend == BK_GPU) {
-        static const char *const nm[6][2] = {{"NWC_NO_DCONV", "nd"}, {"NWC_NO_CL", "ncl"}, {"NWC_NO_GNFUSE", "ngn"}, {"NWC_NO_MXMMA", "nmx"},
-                                             {"NWC_SCHED", "sc"}, {"NWC_NO_QEPI", "nqe"}};
-        for (int i = 0; i < 6; i++)
+        static const char *const nm[8][2] = {{"NWC_NO_DCONV", "nd"}, {"NWC_NO_CL", "ncl"}, {"NWC_NO_GNFUSE", "ngn"}, {"NWC_NO_MXMMA", "nmx"},
+                                             {"NWC_SCHED", "sc"}, {"NWC_NO_QEPI", "nqe"}, {"NWC_NO_SPARSE", "nss"}, {"NWC_NO_SPMMA", "nsp"}};
+        for (int i = 0; i < 8; i++)
             if (getenv(nm[i][0])) sbs(b, nm[i][1]), sbs(b, getenv(nm[i][0])), sbc(b, ';');
     }
     for (int i = 0; i < g->n; i++) {
@@ -121,6 +121,7 @@ static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kin
             if (t->a[d] || t->b[d]) sbc(b, 'a'), sbi(b, d), sbc(b, '='), sbi(b, t->a[d]), sbc(b, '/'), sbi(b, t->b[d]);
         if (t->op >= OP_CONV)
             for (int d = 0; d < 11; d++) sbc(b, '.'), sbi(b, t->cv[d]);
+        if (t->smask && t->smask->lix > 0) sbc(b, 'm'), sbi(b, t->smask->lix - 1), sbc(b, '/'), sbi(b, t->sblk[0]);
         sbc(b, ';');
     }
     for (int i = 0; i < nr; i++) {
@@ -253,6 +254,18 @@ static int sflat(lw *L, int s, const int *idx, const nt_node *t)
 
 static int zero_of(xpool *x, const nt_node *t) { return t->dt == NT_F32 ? x_cf(x, 0) : x_ci(x, 0); }
 
+/* block sparsity (nt_sparse_begin): the direct conv t skips its inactive blocks' tiles (mask_ok); exactly the masking MUL
+   when its blocks are whole tiles (multiples of 8 voxels: conv_cu.c's plan keeps TZ a divisor), so the MUL reads as t itself */
+static int dconv_fwd(const lw *L, const nt_node *t);
+static int mask_ok(const lw *L, const nt_node *t)
+{
+    const char *e = getenv("NWC_NO_SPARSE");
+    if (t->op != OP_CONV || !t->smask || t->smask->lix <= 0 || L->g.users[t->lix - 1] != 1 || (e && strcmp(e, "0")) || !dconv_fwd(L, t)) return 0;
+    const int ms = L->slot[t->smask->lix - 1];
+    return ms >= 0 && L->p->slot[ms].dt == NT_F32 && !L->p->slot[ms].cl;
+}
+static int mask_exact(const lw *L, const nt_node *t) { return mask_ok(L, t) && t->sblk[0] % 8 == 0 && t->sblk[1] % 8 == 0 && t->sblk[2] % 8 == 0; }
+
 static int expr(lw *L, nt_node *t, const int *idx, int top)
 {
     xpool *x = &L->k->p;
@@ -270,6 +283,7 @@ static int expr(lw *L, nt_node *t, const int *idx, int top)
         }
         return r;
     }
+    if (t->op == OP_MUL && t->sblk[0] < 0 && mask_exact(L, t->in[0])) return expr(L, t->in[0], idx, 0);   /* (block sparsity) */
     nt_node *a = t->nin ? t->in[0] : nullptr;
     int j[NT_MAXDIM];
     switch (t->op) {
@@ -722,9 +736,13 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
     const int dmx = sq ? 3 + (X->a[0] == NT_FMT_MX4)
                     : !fma && !wg && !Q && t->a[5] != NWC_W_BF16 && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) &&
                             (sdt == ST_MX8 || (sdt == ST_MX4 && p->slot[xs].cl % 8 == 0)) ? 1 + (sdt == ST_MX4) : 0;
+    /* weights 2:4 along the input channels (nt_sparse24): the sparse mma (NWC_NO_SPMMA=1: dense). (At 16 input channels or
+       fewer its 32-channel steps would be half padding; the data gradient's weights are 2:4 along its output channels) */
+    const char *ns = getenv("NWC_NO_SPMMA");
+    const int dsp = !wg && !bd && !Q && t->a[0] == 1 && !fma && !dmx && gm && !strcmp(gm, "bf16") && !(ns && strcmp(ns, "0")) && dc[2] > 16;
     if (!wg) {   /* this kernel packs the weights into a buffer of their own; the conv follows */
         kern *k = L->k;
-        k->kind = K_CONVW, k->dmx = dmx, k->dfma = fma, k->w8 = t->a[5] == NWC_W_E4M3;
+        k->kind = K_CONVW, k->dmx = dmx, k->dfma = fma, k->w8 = t->a[5] == NWC_W_E4M3, k->dsp = dsp;
         memcpy(k->dc, dc, sizeof k->dc);
         const int64_t ext[5] = {dc[3], dc[2], dc[10], dc[11], dc[12]};
         for (int d = 0; d < 5; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
@@ -762,7 +780,7 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         c->out = out, c->p.prog = p, c->aux = ws;
     }
     kern *k = L->k;
-    k->kind = K_CONV, k->dmx = dmx, k->dfma = fma, k->w8 = t->a[5] == NWC_W_E4M3;
+    k->kind = K_CONV, k->dmx = dmx, k->dfma = fma, k->w8 = t->a[5] == NWC_W_E4M3, k->dsp = dsp;
     memcpy(k->dc, dc, sizeof k->dc);
     memcpy(k->dph, dph, sizeof k->dph);
     const int64_t ext[10] = {dc[1], dc[2], dc[4], dc[5], dc[6], dc[1], dc[3], dc[7], dc[8], dc[9]};
@@ -780,6 +798,13 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
     }
     if (wg) k->gbx = expr(L, t->in[1], v + 5, 0);
     if (wg || dph[0]) return;
+    /* block sparsity (nt_sparse_begin): the mask's buffer, if it has one, row-major f32, and the conv's one user the masking MUL */
+    if (mask_ok(L, t)) {
+        const int ms = L->slot[t->smask->lix - 1];
+        k->msk = ms + 1;
+        for (int a = 0; a < 3; a++) k->mblk[a] = t->sblk[a], k->mnb[a] = t->smask->shape[2 + a];
+        x_load(&k->p, ms, x_ci(&k->p, 0));   /* (an argument of the kernel) */
+    }
     kern *cw = &p->k[p->nk - 2];
     for (int i = 0; i < L->g.n; i++)
         if (L->stat_of[i] == sy->lix - 1) {

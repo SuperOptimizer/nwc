@@ -640,6 +640,7 @@ typedef struct {
     int64_t ready[2];           /* the tile each buffer holds, -1 */
     int64_t next;               /* the tile the reader fills next */
     int stop, err;
+    int emp[2];                 /* skip_below: the buffer's input is all <= below */
     pthread_mutex_t mu;
     pthread_cond_t cv;
 } reader;
@@ -655,7 +656,7 @@ static void read_tile(reader *R, int64_t k, float *dst)
             continue;
         }
         if (o->arr) {
-            const int64_t crop[6] = {org[0], org[1], org[2], R->T[0], R->T[1], R->T[2]};
+            const int64_t crop[6] = {o->box[0] + org[0], o->box[1] + org[1], o->box[2] + org[2], R->T[0], R->T[1], R->T[2]};
             if (nt_arr_read(o->arr[c], crop, NT_D_F32, d)) R->err = 1;
             continue;
         }
@@ -686,7 +687,15 @@ static void *reader_main(void *arg)
         const int64_t k = R->next++;
         pthread_mutex_unlock(&R->mu);
         read_tile(R, k, R->buf[b]);
+        int e = 0;
+        if (R->o->skip_below) {
+            const float *v = R->buf[b], th = (float)R->o->below;
+            const int64_t nv = R->T[0] * R->T[1] * R->T[2] * R->o->cin;
+            e = 1;
+            for (int64_t i = 0; i < nv && e; i++) e = !(v[i] > th);
+        }
         pthread_mutex_lock(&R->mu);
+        R->emp[b] = e;
         R->ready[b] = k;
         pthread_cond_broadcast(&R->cv);
     }
@@ -740,6 +749,12 @@ int nt_zarr_write(const char *dir, const int64_t shape[3], const int64_t chunk[3
                                 gz < shape[0] && gy < shape[1] && gx < shape[2] ? data[(gz * shape[1] + gy) * shape[2] + gx] : 0.0f;
                         }
                 snprintf(path, sizeof path, "%s/%lld.%lld.%lld", dir, (long long)cz, (long long)cy, (long long)cx);
+                int64_t nz = 0;   /* (an all-zero chunk is left unwritten: it reads as the fill value) */
+                for (int64_t i = 0; i < chunk[0] * chunk[1] * chunk[2] && !nz; i++) nz = cb[i] != 0.0f;
+                if (!nz) {
+                    unlink(path);
+                    continue;
+                }
                 if (!(f = fopen(path, "wb"))) return free(cb), -1;
                 fwrite(cb, sizeof *cb, (size_t)(chunk[0] * chunk[1] * chunk[2]), f);
                 fclose(f);
@@ -760,18 +775,105 @@ static int64_t default_vram(void)
     return (int64_t)sysconf(_SC_PHYS_PAGES) * (int64_t)sysconf(_SC_PAGESIZE) / 4;
 }
 
+/* the tiles the occupancy mask (o->mask_zarr / o->mask) calls non-empty: run[k] for crop k; -1 on failure */
+static int mask_tiles(const nt_vol_opts *o, const int64_t full[3], const int64_t T[3], int64_t (*crop)[3], int64_t n, uint8_t *run)
+{
+    int64_t Ms[3];
+    uint8_t *M = nullptr;
+    if (o->mask_zarr) {
+        nt_arr *a = nt_arr_open(o->mask_zarr);
+        if (!a) return fprintf(stderr, "nwc: nt_infer_volume: mask %s: %s\n", o->mask_zarr, nt_data_error()), -1;
+        nt_arr_shape(a, Ms);
+        M = malloc((size_t)(Ms[0] * Ms[1] * Ms[2]));
+        const int64_t c[6] = {0, 0, 0, Ms[0], Ms[1], Ms[2]};
+        const int rc = M ? nt_arr_read(a, c, NT_D_U8, M) : -1;
+        nt_arr_close(a);
+        if (rc) return free(M), fprintf(stderr, "nwc: nt_infer_volume: mask %s: %s\n", o->mask_zarr, nt_data_error()), -1;
+    } else {
+        memcpy(Ms, o->mask_shape, sizeof Ms);
+        M = (uint8_t *)o->mask;
+    }
+    /* summed volume of the nonzeros: S[(z+1)(y+1)(x+1)] */
+    const int64_t S1 = Ms[1] + 1, S2 = Ms[2] + 1;
+    int64_t *S = calloc((size_t)((Ms[0] + 1) * S1 * S2), sizeof *S);
+    for (int64_t z = 0; z < Ms[0]; z++)
+        for (int64_t y = 0; y < Ms[1]; y++)
+            for (int64_t x = 0; x < Ms[2]; x++)
+                S[((z + 1) * S1 + y + 1) * S2 + x + 1] = (M[(z * Ms[1] + y) * Ms[2] + x] != 0) + S[(z * S1 + y + 1) * S2 + x + 1] + S[((z + 1) * S1 + y) * S2 + x + 1] +
+                                                         S[((z + 1) * S1 + y + 1) * S2 + x] - S[(z * S1 + y) * S2 + x + 1] - S[(z * S1 + y + 1) * S2 + x] -
+                                                         S[((z + 1) * S1 + y) * S2 + x] + S[(z * S1 + y) * S2 + x];
+    if (o->mask_zarr) free(M);
+    const int64_t d = o->mask_dilate < 0 ? 0 : o->mask_dilate ? o->mask_dilate : 1;
+    int64_t f[3];
+    for (int a = 0; a < 3; a++) f[a] = (full[a] + Ms[a] - 1) / Ms[a];
+    for (int64_t k = 0; k < n; k++) {
+        int64_t lo[3], hi[3];
+        for (int a = 0; a < 3; a++) {
+            const int64_t g = (o->arr ? o->box[a] : 0) + crop[k][a];
+            lo[a] = g / f[a] - d, hi[a] = (g + T[a] - 1) / f[a] + d;
+            if (lo[a] < 0) lo[a] = 0;
+            if (hi[a] > Ms[a] - 1) hi[a] = Ms[a] - 1;
+        }
+        int64_t c = 0;
+        if (lo[0] <= hi[0] && lo[1] <= hi[1] && lo[2] <= hi[2]) {
+#define SV(z, y, x) S[((z) * S1 + (y)) * S2 + (x)]
+            c = SV(hi[0] + 1, hi[1] + 1, hi[2] + 1) - SV(lo[0], hi[1] + 1, hi[2] + 1) - SV(hi[0] + 1, lo[1], hi[2] + 1) - SV(hi[0] + 1, hi[1] + 1, lo[2]) +
+                SV(lo[0], lo[1], hi[2] + 1) + SV(lo[0], hi[1] + 1, lo[2]) + SV(hi[0] + 1, lo[1], lo[2]) - SV(lo[0], lo[1], lo[2]);
+#undef SV
+        }
+        run[k] = c > 0;
+    }
+    free(S);
+    return 0;
+}
+
+/* block sparsity: the tile's block mask (1 where a block of the input, grown by dil blocks, has a value > below), its active count */
+static int64_t tile_blocks(const nt_vol_opts *o, const float *v, const int64_t T[3], const int64_t nb[3], float *m, uint8_t *raw)
+{
+    const int B = o->block;
+    const float th = (float)o->below;
+    const int64_t NB = nb[0] * nb[1] * nb[2];
+    memset(raw, 0, (size_t)NB);
+    for (int c = 0; c < o->cin; c++)
+        for (int64_t z = 0; z < T[0]; z++)
+            for (int64_t y = 0; y < T[1]; y++) {
+                const float *r = v + ((c * T[0] + z) * T[1] + y) * T[2];
+                uint8_t *q = raw + (z / B * nb[1] + y / B) * nb[2];
+                for (int64_t x = 0; x < T[2]; x++)
+                    if (r[x] > th) q[x / B] = 1;
+            }
+    const int64_t d = o->block_dilate < 0 ? 0 : o->block_dilate ? o->block_dilate : 1;
+    int64_t na = 0;
+    for (int64_t z = 0; z < nb[0]; z++)
+        for (int64_t y = 0; y < nb[1]; y++)
+            for (int64_t x = 0; x < nb[2]; x++) {
+                int a = 0;
+                for (int64_t i = z - d; i <= z + d && !a; i++)
+                    for (int64_t j = y - d; j <= y + d && !a; j++)
+                        for (int64_t l = x - d; l <= x + d && !a; l++)
+                            if (i >= 0 && j >= 0 && l >= 0 && i < nb[0] && j < nb[1] && l < nb[2]) a = raw[(i * nb[1] + j) * nb[2] + l];
+                m[(z * nb[1] + y) * nb[2] + x] = (float)a, na += a;
+            }
+    return na;
+}
+
 int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
 {
     const double t0 = now();
     if (o->cin < 1) o->cin = 1;
+    int64_t full[3];
+    o->tiles_skipped = 0, o->block_frac = 0;
     if (o->arr) {
-        nt_arr_shape(o->arr[0], o->shape);
+        nt_arr_shape(o->arr[0], full);
         for (int c = 1; c < o->cin; c++) {
             int64_t s[3];
             nt_arr_shape(o->arr[c], s);
-            if (memcmp(s, o->shape, sizeof s)) return fprintf(stderr, "nwc: nt_infer_volume: input arrays of different shapes\n"), -1;
+            if (memcmp(s, full, sizeof s)) return fprintf(stderr, "nwc: nt_infer_volume: input arrays of different shapes\n"), -1;
         }
+        for (int a = 0; a < 3; a++) o->shape[a] = o->box[3] ? o->box[3 + a] : full[a];
+        if (!o->box[3]) memset(o->box, 0, sizeof o->box);
     } else if (!o->src && !o->plan_only) return fprintf(stderr, "nwc: nt_infer_volume: no input\n"), -1;
+    if (!o->arr) memcpy(full, o->shape, sizeof full);
     field fd;
     if (analyse(net, ctx, o, &fd)) return -1;
     if (!o->exact && o->verbose) fprintf(stderr, "nwc: the net has statistics over its whole input (group norm?): tiles approximate it\n");
@@ -884,35 +986,97 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
     for (int64_t k = 0, i = 0; i < no[0]; i++)
         for (int64_t j = 0; j < no[1]; j++)
             for (int64_t l = 0; l < no[2]; l++, k++) R.crop[k][0] = org[0][i], R.crop[k][1] = org[1][j], R.crop[k][2] = org[2][l];
+    /* sparsity: the tiles the mask calls empty are neither read nor run; the rest go to the reader */
+    int64_t (*skip)[3] = nullptr, nskip = 0;
+    if (!o->plan_only && (o->mask_zarr || o->mask)) {
+        uint8_t *run = malloc((size_t)o->ntiles);
+        if (mask_tiles(o, full, T, R.crop, o->ntiles, run)) return free(run), -1;
+        skip = malloc((size_t)o->ntiles * sizeof *skip);
+        int64_t na = 0;
+        for (int64_t k = 0; k < o->ntiles; k++)
+            if (run[k]) memmove(R.crop[na++], R.crop[k], sizeof *R.crop);
+            else memcpy(skip[nskip++], R.crop[k], sizeof *skip);
+        free(run);
+        R.ntile = na;
+        if (o->verbose) fprintf(stderr, "nwc tile: the mask skips %lld of %lld tiles\n", (long long)nskip, (long long)o->ntiles);
+    }
+    /* what a skipped tile (or an inactive block) outputs: 0, or the net on a tile of zeros */
+    float *y0 = nullptr;
+    const int sparse = !o->plan_only && (o->mask_zarr || o->mask || o->skip_below || o->block > 0);
+    if (sparse) {
+        y0 = calloc((size_t)(TQ * o->cout), sizeof *y0);
+        if (o->empty == NT_EMPTY_NET) {
+            float *z = calloc((size_t)(TV * o->cin), sizeof *z);
+            nt_step_begin();
+            nt_out(net(ctx, nt_input(NT_F32, 5, (int64_t[]){1, o->cin, T[0], T[1], T[2]}, z)), y0);
+            nt_step_end();
+            free(z);
+        }
+    }
+    int64_t nb[3] = {0}, NB = 0, nact = 0, nblk = 0;
+    float *bm = nullptr;
+    uint8_t *braw = nullptr;
+    if (!o->plan_only && o->block > 0) {
+        for (int a = 0; a < 3; a++) nb[a] = (T[a] + o->block - 1) / o->block;
+        NB = nb[0] * nb[1] * nb[2], bm = malloc((size_t)NB * sizeof *bm), braw = malloc((size_t)NB);
+    }
     R.buf[0] = malloc((size_t)(TV * o->cin) * sizeof(float)), R.buf[1] = malloc((size_t)(TV * o->cin) * sizeof(float));
     pthread_mutex_init(&R.mu, nullptr), pthread_cond_init(&R.cv, nullptr);
     pthread_t th;
     pthread_create(&th, nullptr, reader_main, &R);
     o->analyse_s = now() - t0;
     double tf = now(), t1 = tf;
-    for (int64_t k = 0; k < o->ntiles; k++) {
+#define ACCUM(cr, yv)                                                                                                       \
+    do {                                                                                                                    \
+        accjob J = {.y = (yv), .acc = acc, .wsum = wsum, .cout = o->cout};                                                  \
+        for (int a = 0; a < 3; a++) {                                                                                       \
+            const axres *r = &fd.ax[a];                                                                                     \
+            const int64_t og = (cr)[a];                                                                                     \
+            J.w[a] = w[a], J.Tq[a] = Tq[a], J.Vq[a] = Vq[a], J.go[a] = og * r->num / r->den;                                \
+            J.vlo[a] = og == 0 ? 0 : jlo[a];                                                                                \
+            J.vhi[a] = og + T[a] >= V[a] ? Tq[a] - 1 : jhi[a];                                                              \
+        }                                                                                                                   \
+        nwc_pfor(J.vhi[0] - J.vlo[0] + 1, 1, acc_slice, &J);                                                                \
+    } while (0)
+    for (int64_t k = 0; k < R.ntile; k++) {
         const int b = (int)(k & 1);
         pthread_mutex_lock(&R.mu);
         while (R.ready[b] != k) pthread_cond_wait(&R.cv, &R.mu);
+        const int emp = R.emp[b];
         pthread_mutex_unlock(&R.mu);
+        if (emp && !o->plan_only) {   /* skip_below: nothing above the threshold */
+            pthread_mutex_lock(&R.mu);
+            R.ready[b] = -1;
+            pthread_cond_broadcast(&R.cv);
+            pthread_mutex_unlock(&R.mu);
+            o->tiles_skipped++;
+            ACCUM(R.crop[k], y0);
+            continue;
+        }
+        int64_t na = NB;
+        if (bm) na = tile_blocks(o, R.buf[b], T, nb, bm, braw), nact += na, nblk += NB;
         nt_step_begin();
         nt x = nt_input(NT_F32, 5, (int64_t[]){1, o->cin, T[0], T[1], T[2]}, R.buf[b]);   /* (copied: the buffer is free again) */
         pthread_mutex_lock(&R.mu);
         R.ready[b] = -1;
         pthread_cond_broadcast(&R.cv);
         pthread_mutex_unlock(&R.mu);
+        if (bm && na < NB) nt_sparse_begin(nt_input(NT_F32, 5, (int64_t[]){1, 1, nb[0], nb[1], nb[2]}, bm), o->block, T);
         nt y = net(ctx, x);
+        nt_sparse_end();
         nt_out(y, ybuf);
         nt_step_end();
-        accjob J = {.y = ybuf, .acc = acc, .wsum = wsum, .cout = o->cout};
-        for (int a = 0; a < 3; a++) {
-            const axres *r = &fd.ax[a];
-            const int64_t og = R.crop[k][a];
-            J.w[a] = w[a], J.Tq[a] = Tq[a], J.Vq[a] = Vq[a], J.go[a] = og * r->num / r->den;
-            J.vlo[a] = og == 0 ? 0 : jlo[a];
-            J.vhi[a] = og + T[a] >= V[a] ? Tq[a] - 1 : jhi[a];
-        }
-        nwc_pfor(J.vhi[0] - J.vlo[0] + 1, 1, acc_slice, &J);
+        if (bm && na < NB)   /* the outputs of inactive blocks (at the output's resolution, through the scale) as a skipped tile's */
+            for (int64_t z = 0; z < Tq[0]; z++)
+                for (int64_t yy = 0; yy < Tq[1]; yy++)
+                    for (int64_t xx = 0; xx < Tq[2]; xx++) {
+                        const int64_t iz = z * fd.ax[0].den / fd.ax[0].num / o->block, iy = yy * fd.ax[1].den / fd.ax[1].num / o->block,
+                                      ix = xx * fd.ax[2].den / fd.ax[2].num / o->block;
+                        if (bm[(iz * nb[1] + iy) * nb[2] + ix] != 0.f) continue;
+                        const int64_t q = (z * Tq[1] + yy) * Tq[2] + xx;
+                        for (int c = 0; c < o->cout; c++) ybuf[c * TQ + q] = y0[c * TQ + q];
+                    }
+        ACCUM(R.crop[k], ybuf);
         if (k == 0) t1 = now(), o->first_s = t1 - tf;
         if (o->plan_only) {   /* the tile program is compiled (and recorded): stop the reader and return */
             pthread_mutex_lock(&R.mu);
@@ -923,6 +1087,11 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
         }
     }
     pthread_join(th, nullptr);
+    for (int64_t k = 0; k < nskip; k++) ACCUM(skip[k], y0);
+    o->tiles_skipped += nskip;
+    if (nblk) o->block_frac = (double)nact / (double)nblk;
+    free(skip), free(y0), free(bm), free(braw);
+#undef ACCUM
     if (o->plan_only) {
         pthread_mutex_destroy(&R.mu), pthread_cond_destroy(&R.cv);
         free(R.buf[0]), free(R.buf[1]), free(R.crop), free(acc), free(wsum), free(ybuf);
@@ -931,7 +1100,7 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
     }
     o->seconds = now() - t1;
     const double vox = (double)o->shape[0] * o->shape[1] * o->shape[2];
-    o->voxels_per_s = o->ntiles > 1 ? vox * (double)(o->ntiles - 1) / (double)o->ntiles / o->seconds : vox / o->first_s;
+    o->voxels_per_s = o->ntiles > 1 && o->seconds > 0 ? vox * (double)(o->ntiles - 1) / (double)o->ntiles / o->seconds : vox / o->first_s;
     int rc = R.err ? -1 : 0;
     if (R.err) fprintf(stderr, "nwc: nt_infer_volume: reading the input: %s\n", nt_data_error());
     /* normalise into the output */
@@ -954,9 +1123,11 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
         }
     }
     if (!o->dst) free(out);
+    o->total_s = now() - t0;
     if (o->verbose)
-        fprintf(stderr, "nwc tile: %lld tiles: analysis + tile choice %.2f s, first tile %.2f s, the rest %.2f s: %.3g voxels/s\n", (long long)o->ntiles,
-                o->analyse_s, o->first_s, o->seconds, o->voxels_per_s);
+        fprintf(stderr, "nwc tile: %lld tiles (%lld skipped%s): analysis + tile choice %.2f s, first tile %.2f s, the rest %.2f s: %.3g voxels/s; in all %.2f s\n",
+                (long long)o->ntiles, (long long)o->tiles_skipped, o->block > 0 ? ", block-sparse" : "", o->analyse_s, o->first_s, o->seconds,
+                o->voxels_per_s, o->total_s);
     pthread_mutex_destroy(&R.mu), pthread_cond_destroy(&R.cv);
     free(R.buf[0]), free(R.buf[1]), free(R.crop), free(acc), free(wsum), free(ybuf);
     for (int a = 0; a < 3; a++) free(org[a]), free(w[a]), free(fd.ax[a].lo), free(fd.ax[a].hi);

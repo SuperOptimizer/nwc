@@ -99,6 +99,7 @@ void nt_step_begin(void)
 {
     if (nwc_cur.open) nwc_fail("nt_step_begin: a step is already open");
     nwc_cur.open = 1, qseq = 0, psite = 0;
+    nt_sparse_end();
     nwc_ht_step_begin();
 }
 
@@ -753,6 +754,83 @@ int nwc_conv_direct(const nt_node *t)
     return 1;
 }
 
+/* ---- block sparsity (nt_sparse_begin): every 3D conv's output masked by the block mask at its resolution ---- */
+static struct {
+    nt_node *m;            /* the mask at the base resolution [N][1][nb..] (f32), blocks of B voxels over base[] */
+    int B;
+    int64_t base[3];
+    struct { int64_t q; nt_node *m; } pool[8];   /* masks max-pooled by q (resolutions coarser than a block) */
+    int npool;
+} sp;
+
+void nt_sparse_begin(nt mask, int block, const int64_t base[3])
+{
+    if (!nwc_cur.open) nwc_fail("nt_sparse_begin: outside a step");
+    if (mask->rank != 5 || mask->shape[1] != 1 || block < 1) nwc_fail("nt_sparse_begin: mask [N][1][d][h][w], block >= 1");
+    for (int a = 0; a < 3; a++)
+        if (mask->shape[2 + a] != (base[a] + block - 1) / block) nwc_fail("nt_sparse_begin: mask extent %lld along axis %d, want %lld", (long long)mask->shape[2 + a], a, (long long)((base[a] + block - 1) / block));
+    memset(&sp, 0, sizeof sp);
+    sp.m = mask->dt == NT_F32 ? mask : nt_cast(mask, NT_F32), sp.B = block;
+    memcpy(sp.base, base, sizeof sp.base);
+}
+void nt_sparse_end(void) { memset(&sp, 0, sizeof sp); }
+
+nt nt_block_mask(nt x, int block, double below)
+{
+    if (x->rank != 5 || block < 1) nwc_fail("nt_block_mask: x [N][C][d][h][w], block >= 1");
+    int64_t lo[5] = {0}, hi[5] = {0};
+    for (int a = 0; a < 3; a++) hi[2 + a] = (x->shape[2 + a] + block - 1) / block * block - x->shape[2 + a];
+    nt m = nt_amax(nt_cast(nt_gt(x, nt_full(NT_F32, 0, nullptr, below)), NT_F32), 2, 1);   /* [N][1][d][h][w] */
+    if (hi[2] || hi[3] || hi[4]) m = nt_pad(m, lo, hi);
+    const int k[3] = {block, block, block};
+    return nt_max_pool(m, k, nullptr, nullptr);
+}
+
+/* the mask at a conv output's resolution O (made before the conv, so its kernel runs first) and its blocks' extent there */
+static nt_node *sparse_mask(const int64_t *O, int64_t *Bo)
+{
+    int64_t q = 0;
+    *Bo = 0;
+    for (int a = 0; a < 3; a++) {   /* O = base x (the same factor along each axis) */
+        int64_t b = 0, qq = 0;
+        if ((sp.B * O[a]) % sp.base[a] == 0) b = sp.B * O[a] / sp.base[a];
+        else if (sp.base[a] % O[a] == 0 && (sp.base[a] / O[a]) % sp.B == 0) qq = sp.base[a] / O[a] / sp.B, b = 1;
+        else return nullptr;
+        if (a && (b != *Bo || qq != q)) return nullptr;
+        *Bo = b, q = qq;
+    }
+    nt_node *m = sp.m;
+    if (q > 1) {
+        m = nullptr;
+        for (int i = 0; i < sp.npool; i++)
+            if (sp.pool[i].q == q) m = sp.pool[i].m;
+        if (!m) {
+            int64_t lo[5] = {0}, hi[5] = {0};
+            for (int a = 0; a < 3; a++) hi[2 + a] = (sp.m->shape[2 + a] + q - 1) / q * q - sp.m->shape[2 + a];
+            m = hi[2] || hi[3] || hi[4] ? nt_pad(sp.m, lo, hi) : sp.m;
+            const int k[3] = {(int)q, (int)q, (int)q};
+            m = nt_max_pool(m, k, nullptr, nullptr);
+            if (sp.npool < 8) sp.pool[sp.npool].q = q, sp.pool[sp.npool++].m = m;
+        }
+    }
+    for (int a = 0; a < 3; a++)
+        if (m->shape[2 + a] * *Bo < O[a]) return nullptr;
+    return m;
+}
+/* y masked: y * the mask upsampled to its blocks; y remembers the mask (the direct conv skips the tiles of its 0 blocks) */
+static nt sparse_mul(nt_node *y, nt_node *m, int64_t Bo)
+{
+    nt u = m;
+    if (Bo > 1) u = nt_upsample_nearest(m, (const int[]){(int)Bo, (int)Bo, (int)Bo});
+    if (u->shape[2] != y->shape[2] || u->shape[3] != y->shape[3] || u->shape[4] != y->shape[4])
+        u = nt_slice(u, (const int64_t[]){0, 0, 0, 0, 0}, (const int64_t[]){u->shape[0], 1, y->shape[2], y->shape[3], y->shape[4]});
+    y->smask = m;
+    for (int a = 0; a < 3; a++) y->sblk[a] = (int)Bo;
+    nt_node *r = nt_mul(y, u);
+    if (r->op == OP_MUL && r->in[0] == y) r->sblk[0] = -1;   /* (the masking MUL: lower.c may read it as y) */
+    return r;
+}
+
 nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int groups)
 {
     const int nd = x->rank - 2;
@@ -777,6 +855,13 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
     if (!nwc_conv_direct(&shape) || !nwc_stored_fed(x, 0)) x = nwc_act_quant(x, 0);
     else if (!nwc_is_stored(x)) x = nwc_act_staged(x, 0);
     int64_t s[NT_MAXDIM] = {x->shape[0], w->shape[0]};
+    nt_node *sm = nullptr;
+    int64_t Bo = 0;
+    if (nd == 3 && sp.m && x->shape[0] == sp.m->shape[0]) {
+        int64_t O[3];
+        for (int i = 0; i < 3; i++) O[i] = conv_out(x->shape[2 + i], (int)w->shape[2 + i], shape.cv[i], shape.cv[3 + i], shape.cv[6 + i]);
+        sm = O[0] > 0 && O[1] > 0 && O[2] > 0 ? sparse_mask(O, &Bo) : nullptr;
+    }
     nt in[2] = {x, w};
     nt_node *t = nwc_node(OP_CONV, NT_F32, x->rank, s, 2, in);
     set_cv(t, nd, stride, pad, dil, groups);
@@ -785,7 +870,8 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
         t->shape[2 + i] = conv_out(x->shape[2 + i], (int)w->shape[2 + i], t->cv[i], t->cv[3 + i], t->cv[6 + i]);
         if (t->shape[2 + i] < 1) nwc_fail("nt_conv: no output along spatial axis %d", i);
     }
-    return t;
+    if (w->op == OP_MUL && w->a[0] == NWC_MUL_STE && w->a[1] == 2 && groups == 1) t->a[0] = 1;   /* 2:4 along the input channels */
+    return sm ? sparse_mul(t, sm, Bo) : t;
 }
 
 /* the gradients of a conv (grad.c): with respect to its input, from the output gradient g and the weights; with respect to

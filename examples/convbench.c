@@ -1,5 +1,6 @@
 /* convbench: the 3x3x3 conv kernels of nwc (forward, data grad, weight grad) timed one at a time, after ufsm's bench_f4conv.
-   build/examples/convbench [P...]   (default 128 256; batch 1, pad 1, f32 params; min wall ms of 10 steps after 2 warmups)
+   build/examples/convbench [-s] [-f] [-c C,..] [P...]   (default 128 256; batch 1, pad 1, f32 params; min wall ms of 10 steps after
+   2 warmups; -s 2:4 sparse weights, -f the forward only, -c the channel counts, default 16,32,64)
    Each mode is one step whose only device work is the kernel: operands are parameters, the result is assigned to a parameter.
    build/examples/convbench -g P C: ufsm's bench_f4conv case instead, a training step of conv(silu(gn(conv(X, W0))), W) with
    GN(8) + SiLU after each conv and the loss sum(silu(gn(y)) U), X 8 channels: under NWC_ACT each conv output is stored by its
@@ -47,17 +48,23 @@ static int chain(int P, int C)
 int main(int argc, char **argv)
 {
     if (argc == 4 && !strcmp(argv[1], "-g")) return chain(atoi(argv[2]), atoi(argv[3]));
-    int Ps[8] = {128, 256}, nP = 2;
-    if (argc > 1) {
-        nP = 0;
-        for (int i = 1; i < argc && nP < 8; i++) Ps[nP++] = atoi(argv[i]);
-    }
-    const int cs[3] = {16, 32, 64}, pad[3] = {1, 1, 1};
+    /* -s: the weights 2:4 sparse along the input channels (nt_sparse24; the forward on the sparse mma under NWC_GEMM=bf16);
+       -c C,C,..: the channel counts (default 16,32,64); -f: the forward only */
+    int Ps[8] = {128, 256}, nP = 0, cs[8] = {16, 32, 64}, nc = 3, sp = 0, nm = 3;
+    for (int i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "-s")) sp = 1;
+        else if (!strcmp(argv[i], "-f")) nm = 1;
+        else if (!strcmp(argv[i], "-c") && i + 1 < argc) {
+            nc = 0;
+            for (char *q = argv[++i]; *q && nc < 8; q += *q == ',') cs[nc++] = (int)strtol(q, &q, 10);
+        } else if (nP < 8) Ps[nP++] = atoi(argv[i]);
+    if (!nP) nP = 2;
+    const int pad[3] = {1, 1, 1};
     const char *mode[3] = {"fwd", "dgrad", "wgrad"};
     printf("%-6s %-8s %-6s %10s %9s %10s\n", "P", "C", "kernel", "min ms", "TFLOP/s", "DRAM ms");
     for (int ip = 0; ip < nP; ip++)
-        for (int ic = 0; ic < 3; ic++)
-            for (int m = 0; m < 3; m++) {
+        for (int ic = 0; ic < nc; ic++)
+            for (int m = 0; m < nm; m++) {
                 const int P = Ps[ip], C = cs[ic];
                 const int64_t xs[5] = {1, C, P, P, P}, ws[5] = {C, C, 3, 3, 3};
                 const double S = (double)P * P * P;
@@ -67,7 +74,7 @@ int main(int argc, char **argv)
                 for (int it = 0; it < 12; it++) {
                     const double t0 = now();
                     nt_step_begin();
-                    nt y = nt_conv(X, W, nullptr, pad, nullptr, 1), r;
+                    nt y = nt_conv(X, sp ? nt_sparse24(W, 1) : W, nullptr, pad, nullptr, 1), r;
                     if (m == 0) r = y;
                     else {
                         nt wrt = m == 1 ? X : W, g;
