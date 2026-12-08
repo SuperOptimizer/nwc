@@ -101,6 +101,13 @@ jobs on the other GPU), untuned (`NWC_TUNE=0 NWC_SEARCH=0`), `NWC_GEMM=bf16`; mi
 | 128 | 32 | 31.05 -> 21.51 | 32.67 -> 19.01 |
 | 128 | 64 | 70.83 -> 53.91 | 84.66 -> 49.65 |
 
+After merging wf/lowprec2 (the staged e2m1 rounding and the stored e2m1 input both on `kind::mxf4` with e2m1 weights,
+`mxf4q` / `mxf4`), P=128, same card on `CUDA_VISIBLE_DEVICES=1` (shared, noisier), min of 3: mx4 C 16 / 32 / 64 7.57 / 16.68 /
+42.91 ms against main's widening onto the e4m3 mma 7.75 / 17.56 / 46.88 (`NWC_MXF4=0` on the merge: 7.75 / 17.51 / 46.80) and
+wf/lowprec2's operand placement 15.17 / 29.99 / 66.77; fp8 unchanged (8.02 / 19.87 / 51.20, main 8.00 / 19.89 / 51.20).
+netbench train, `NWC_ACT=mx4`: ufsm_tiny 107.1 ms (main 109.5, lowprec2 128.3), ultra 149.3 (162.1, 157.0); fp8 ufsm_tiny 110.0
+(109.5), ultra 152.4 (155.7).
+
 The C x C kernels at P=128 (`NWC_PROFILE=min`) against `bench_f4conv 128` on the same card, ms, nwc fp8 / mx4 (ufsm):
 forward 16->16 0.85 / 0.92 (fp4 0.34), 32->32 2.22 / 2.46 (0.79); data gradient 16 0.63 / 0.87 (mx8 0.43, mx4 0.30), 32 1.46
 / 2.12 (1.14, 0.69); weight gradient (bf16 in both formats) 16 1.10, 32 3.89 (ufsm 0.51, 1.15). ufsm runs fp4 x fp4 mma

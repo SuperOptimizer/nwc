@@ -106,7 +106,8 @@ Conv weights made 2:4 sparse along their input channels by `nt_sparse24(w, 1)` r
   on the device; the winner is kept per graph key in `<cache>/sched`. On the benchmarks so far the default schedule always won.
 - **Flash attention** (`src/attn_cu.c`): with `NWC_GEMM=bf16` on the GPU `nt_attention` (head dims <= 128) is one node,
   its forward and backward kernels bf16 mma with an online softmax (masks, causal, windows), nothing of S x S stored;
-  dinovol / vwt / villawind inference 1.4-1.9x faster, training 1.1-1.15x (RTX 5080). `NWC_ATTN=0` off.
+  dinovol / vwt / villawind inference 1.4-1.9x faster, training 1.1-1.15x (RTX 5080). `NWC_ATTN=0` off. Under `NWC_ACT=fp8`
+  the forward runs on the block-scaled fp8 mma, keys resident in shared memory: 1.2-2x faster than bf16 attention.
 - **Precision search** (`NWC_PREC=search`, `src/prec.c`): per stored tensor and weight operand, f32 / bf16 / fp8 / mx4 by an
   error-budget prune on the step's batch, candidates timed on the device, a short training A/B against f32; the fastest
   passing is cached per graph key. RTX PRO 4500, train steps: ufsm_tiny 48.4 -> 39.8 ms, wind96 120.1 -> 103.1, ultra
@@ -178,7 +179,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_NO_RECOMP=1` | elementwise nodes with several users stored, not recomputed in each (schedule bit `SC_STORE`) |
 | `NWC_NO_MULTI=1` | no multi-output maps (an AdamW update three kernels a parameter) |
 | `NWC_ATTN` | `0`: attention as its composite ops; `1`: the fused node on any backend (default: GPU with `NWC_GEMM=bf16`) |
-| `NWC_ATTN_FP8=1` | GPU: the fp8 (e4m3, block-scaled mma) flash-attention forward; slower than bf16 so far |
+| `NWC_ATTN_FP8` | GPU: the fp8 (e4m3, block-scaled mma) flash-attention forward, default under `NWC_ACT=fp8` (`0`: bf16; `1`: fp8 even for small ones) |
 | `NWC_MXF4=0` | GPU: an mx4 conv input widened to e4m3 onto the fp8 block-scaled mma (weights e4m3) instead of the fp4 `kind::mxf4` mma |
 | `NWC_NO_SPMMA=1` | GPU: 2:4 sparse conv weights (`nt_sparse24`) on the dense bf16 mma instead of the sparse one |
 | `NWC_UP_FUSE=1` | `nt_upsample_linear` x2 as slices / pads / arithmetic instead of a matmul per axis |
