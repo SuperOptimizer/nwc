@@ -4,7 +4,11 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <unistd.h>
+#ifdef NWC_FROZEN
+#include "rt.h"
+#else
 #include "jit.h"
+#endif
 
 static int nthr;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;

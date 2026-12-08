@@ -64,9 +64,12 @@ typedef struct {
     double overlap;           /* overlap beyond the halo, a fraction of a tile's valid core (default 0) */
     int probe;                /* the analysis' extent along the other axes (0: the first of 16, 32, 64, 128 the net builds at) */
     int verbose;
+    int plan_only;            /* no input needed: choose the tile, run one tile of zeros (compiles the tile program, which nt_freeze_begin
+                                 records) and return; the volume's `shape` is given */
     /* results */
     int cout, exact;          /* exact: no whole-input statistics, so the tiles give the whole-volume result */
     int64_t out_shape[3], scale_num[3], scale_den[3];   /* output = input x num / den along each axis */
+    int64_t valid_lo[3], valid_hi[3];                   /* a tile's valid outputs: [lo, hi] of its output extent (tile_used x scale) */
     int64_t halo_lo[3], halo_hi[3], align[3];           /* input voxels a tile needs below / above its valid outputs; tile origins' period */
     int64_t tile_used[3], ntiles;
     int64_t peak_bytes;       /* the tile program's device memory: arena + parameters */
@@ -75,6 +78,25 @@ typedef struct {
 typedef nt (*nt_net_fn)(void *ctx, nt x);
 int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o);   /* 0, or -1 (message on stderr) */
 int nt_net_field(nt_net_fn net, void *ctx, nt_vol_opts *o);      /* the analysis only: cout, exact, scale, halo, align */
+
+/* ---- freezing (src/freeze.c): a standalone program from captured steps ----
+ * nt_freeze_begin() starts recording; every step the program then runs (nt_step_end) or nt_infer_volume compiles is a program
+ * of the frozen model. nt_freeze_write(dir, &opts) writes, in dir: the generated kernels (C, or CUDA C for the GPU backend), the
+ * launch and arena plan, the parameter table, the runtime (rt.c, a main, the zarr reader) and a Makefile: `make` there builds
+ * a program with mcc alone, no libnwc, that runs without JIT:
+ *   prog run [--ckpt f] [--in name=file.bin] [--out name=file.f32]    one step of program 0 (checkpoint: nwc or safetensors; default
+ *                                                                      params.nwc, the values at freeze; inputs: captured)
+ *   prog train [--ckpt f] [--steps n] [--lr x] [--save f]             steps of program 0 with the optimiser's scalars (opts.opt)
+ *   prog volume [--ckpt f] [--overlap x] [--gauss] --out dir|--raw file zarr...   opts.volume's tiled inference over zarr volumes
+ * Name inputs and outputs of a step (nt_name, nt.h) to select them by name. The backend is the one the steps ran on (cpu or gpu). Not frozen:
+ * programs with host offload (nt_set_vram) or nt_read graph breaks. Write before nt_free_all. */
+typedef struct {
+    const nt_vol_opts *volume;   /* a finished nt_infer_volume (plan_only is enough): the tiling the volume mode runs */
+    const nt_opt *opt;           /* the optimiser the step uses: its scalars (lr, betas, t) and checkpoint metadata */
+    int no_params;               /* do not write params.nwc (the current values) */
+} nt_freeze_opts;
+void nt_freeze_begin(void);
+int nt_freeze_write(const char *dir, const nt_freeze_opts *);   /* 0, or -1 (message on stderr) */
 
 #ifdef __cplusplus
 }

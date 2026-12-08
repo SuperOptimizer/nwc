@@ -136,6 +136,8 @@ static void *dev_copy(nt_node *p)
     }
     return p->dbuf;
 }
+void *nwc_dev_copy(nt_node *p) { return dev_copy(p); }
+float *nwc_host_copy(nt_node *p) { return host_copy(p); }
 void nwc_sync_val(nt_node *p)
 {
     if (p->op != OP_PARAM || p->fresh & NWC_F_VAL || !p->fresh) return;
@@ -151,6 +153,7 @@ void nwc_jit_free_node(nt_node *t)
         free(t->hbuf);
         if (t->dbuf) cudaFree(t->dbuf);
         t->hbuf = nullptr, t->dbuf = nullptr;
+        nwc_dp_free_node(t);
     }
     if (t->xbuf) {
         if (t->xdev) cudaFree(t->xbuf);
@@ -375,6 +378,7 @@ static struct __mcuda_module *tune_module(char *src)
     m->ptx = ptx, m->name = "nwc-tune";
     return m;
 }
+struct __mcuda_module *nwc_cu_module(char *src) { return tune_module(src); }
 static char *tune_path(const char *key)
 {
     const char *cd = getenv("NWC_CACHE");
@@ -771,8 +775,16 @@ static void run_cpu(jprog *p, void **B)
 {
     prof_init();
     for (int i = 0; i < p->nk; i++) {
-        const kern *k = &p->k[i];
         if (p->nxf) nwc_plan_xfer(p, i, B, nullptr);   /* (before the output is cleared: it may reuse a buffer going out) */
+        const double t0 = prof ? wall() : 0;
+        nwc_cpu_kernel(p, i, B);
+        if (prof) prof_note(p, i, wall() - t0);
+    }
+}
+void nwc_cpu_kernel(jprog *p, int i, void **B)
+{
+    {
+        const kern *k = &p->k[i];
         if (k->kind == K_SCATTER) memset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt));
         int64_t n;
         if (k->kind == K_MX4) n = p->slot[k->out].numel / 32;
@@ -789,10 +801,8 @@ static void run_cpu(jprog *p, void **B)
             for (int d = 0; d < P; d++) n *= k->shape[d];
         }
         cjob j = {p->cfn[i], B, 0};
-        const double t0 = prof ? wall() : 0;
         if (k->kind == K_SCATTER) cpu_slice(&j, 0, n);   /* one thread: the additions must not race */
         else nwc_pfor(n, 1, cpu_slice, &j);
-        if (prof) prof_note(p, i, wall() - t0);
     }
 }
 
@@ -819,14 +829,6 @@ static const char *kname(int i)
 /* ---- the GPU step: one stream; each kernel's launch worked out once per program (plan); the whole step (memsets, kernels,
    output copies to pinned memory, assignments) replayed as a CUDA graph once the buffers it uses are the same as the last
    run's (NWC_GRAPH=0: launched kernel by kernel) ---- */
-typedef struct glaunch {
-    const char *name;
-    unsigned grid[3], block[3];
-    size_t shm;
-    int ns, *sl;             /* the slots of the arguments */
-    int zero;                /* slot to clear first, or -1 */
-    size_t zbytes;
-} glaunch;
 
 static cudaStream_t gstream;
 static void htp(int);
@@ -875,24 +877,35 @@ static void plan_gpu(jprog *p)
     }
 }
 
+/* kernel i of the program on a stream (its output cleared first when it adds into it) */
+void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
+{
+    if (!p->plan) plan_gpu(p);
+    const glaunch *l = &p->plan[i];
+    if (l->zero >= 0) ck(cudaMemsetAsync(B[l->zero], 0, l->zbytes, stream), "memset");
+    void *args[256];
+    for (int s = 0; s < l->ns; s++) args[s] = &B[l->sl[s]];
+    const int e = __mcuda_launch(p->mod, l->name, l->grid, l->block, l->shm, stream, args);
+    if (e)
+        nwc_fail("launch %s: CUDA error %d (%s), grid %u %u %u, block %u %u %u, %zu bytes shared", l->name, e, cudaGetErrorString((cudaError_t)e),
+                 l->grid[0], l->grid[1], l->grid[2], l->block[0], l->block[1], l->block[2], l->shm);
+}
+
+void nwc_gpu_plan(jprog *p)
+{
+    if (!p->plan) plan_gpu(p);
+}
+
 static void enqueue_kernels(jprog *p, void **B)
 {
     prof_init();
     if (!p->plan) plan_gpu(p);
-    struct __mcuda_module *m = p->mod;
     for (int i = 0; i < p->nk; i++) {
-        const glaunch *l = &p->plan[i];
         if (p->nxf) nwc_plan_xfer(p, i, B, gstream);
-        if (l->zero >= 0) ck(cudaMemsetAsync(B[l->zero], 0, l->zbytes, gstream), "memset");
-        void *args[256];
-        for (int s = 0; s < l->ns; s++) args[s] = &B[l->sl[s]];
         static cudaEvent_t ev[2];   /* NWC_PROFILE: device time between events either side of the launch */
         if (prof && !ev[0]) ck(cudaEventCreate(&ev[0]), "event"), ck(cudaEventCreate(&ev[1]), "event");
         if (prof) ck(cudaEventRecord(ev[0], gstream), "event");
-        const int e = __mcuda_launch(m, l->name, l->grid, l->block, l->shm, gstream, args);
-        if (e)
-            nwc_fail("launch %s: CUDA error %d (%s), grid %u %u %u, block %u %u %u, %zu bytes shared", l->name, e, cudaGetErrorString((cudaError_t)e),
-                     l->grid[0], l->grid[1], l->grid[2], l->block[0], l->block[1], l->block[2], l->shm);
+        nwc_gpu_launch(p, i, B, gstream);
         if (prof) {
             float ms = 0;
             ck(cudaEventRecord(ev[1], gstream), "event");
@@ -1006,6 +1019,7 @@ static void insert(jprog *p)
 static void prog_drop(jprog *p)
 {
     prof_forget(p);
+    nwc_dp_free_prog(p);
             if (p->backend == BK_GPU) {
                 if (p->arena) cudaFree(p->arena);
                 if (p->gexec) cudaGraphExecDestroy((cudaGraphExec_t)p->gexec);
@@ -1024,6 +1038,7 @@ static void prog_drop(jprog *p)
 
 void nwc_jit_reset(void)
 {
+    nwc_freeze_reset();
     if (nprof) prof_dump();   /* (the profile names the programs' kernels: before they go) */
     for (size_t i = 0; i < tabcap; i++)
         if (tab[i]) prog_drop(tab[i]);
@@ -1036,6 +1051,14 @@ static int by_id(const void *a, const void *b)
 {
     const uint64_t x = (*(nt_node *const *)a)->id, y = (*(nt_node *const *)b)->id;
     return (x > y) - (x < y);
+}
+static void leaves(int nr, nt_node *const *roots, nlist *L);
+nt_node **nwc_leaves(int nr, nt_node *const *roots, int *n)
+{
+    nlist L = {0};
+    leaves(nr, roots, &L);
+    *n = L.n;
+    return L.v;
 }
 static void leaves(int nr, nt_node *const *roots, nlist *L)
 {
@@ -1273,9 +1296,15 @@ void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     free(key);
     htp(2);
     stats.runs++;
+    if (p->nrep > 1) {   /* data parallel replicas (dp.c) */
+        nwc_dp_run(p, nr, roots, kinds, targets, dst);
+        htp(7);
+        return;
+    }
     /* bind */
     nlist L = {0};
     leaves(nr, roots, &L);
+    if (nwc_freeze_on) nwc_freeze_note(p, L.v, L.n, nr, roots, kinds, targets);
     void **B = calloc((size_t)p->nslot, sizeof *B);
     if (bk == BK_GPU && !gstream) ck(cudaStreamCreate(&gstream), "stream");
     int li = 0;

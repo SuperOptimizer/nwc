@@ -343,7 +343,8 @@ int main(int argc, char **argv)
     const int train = argc < 2 || strcmp(argv[1], "infer");
     const int steps = argc > 2 ? atoi(argv[2]) : 10, warm = 3;
     PATCH = argc > 3 ? atoll(argv[3]) : 0;
-    const net_cfg cfg = net_main();
+    net_cfg cfg = net_main();
+    if (train) cfg.in[0] *= nt_devices();   /* NWC_DEVICES=n: n replicas, each at the net's batch */
     int64_t n = 1, no = 0;
     for (int i = 0; i < cfg.rank; i++) n *= cfg.in[i];
     float *x = malloc((size_t)n * sizeof *x), *y = nullptr, *t = nullptr;
@@ -357,7 +358,7 @@ int main(int argc, char **argv)
        the graphs of all steps list their leaves in one order (one program, not one for the first step and one after) */
     nt_step_begin();
     NP.k = 0;
-    (void)net_forward(nt_input(NT_F32, cfg.rank, cfg.in, x), train);
+    (void)net_forward((train ? nt_input_split : nt_input)(NT_F32, cfg.rank, cfg.in, x), train);   /* (NWC_DEVICES: replicas) */
     nt_step_end();
     if (train) {
         nt_opt_init(&o, NT_ADAMW, NP.ntr, NP.tr);
@@ -368,7 +369,7 @@ int main(int argc, char **argv)
         const double t0 = now();
         nt_step_begin();
         NP.k = 0;
-        nt X = nt_input(NT_F32, cfg.rank, cfg.in, x);
+        nt X = (train ? nt_input_split : nt_input)(NT_F32, cfg.rank, cfg.in, x);
         nt Y = net_forward(X, train);
         if (!no) {
             yr = nt_rank(Y), no = nt_numel(Y);
@@ -418,6 +419,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < cfg.rank; i++) printf("%c%lld", i ? 'x' : ' ', (long long)cfg.in[i]);
     printf(" real %s params %.2fM step_ms %.3f %.3f", cfg.real, (double)NP.count / 1e6, ts[warm], ts[warm + steps / 2]);
     if (train) printf(" loss %.4f %.4f", first, loss);
+    if (train && nt_devices() > 1) printf(" devices %d", nt_devices());
     printf("\n");
     nt_opt_free(&o);
     nt_free_all();

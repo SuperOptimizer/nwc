@@ -81,6 +81,7 @@ typedef struct {
                                          channels-last operand whose channels are the axis' outer factor (a group norm's sums) */
     int dfma;                         /* CONV, CONVW: f32 FMA under NWC_GEMM=bf16 (a tiny channel count, schedule SC_FMA) */
     int dv[8];                        /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
+    int ar;                           /* MAP: a copy whose output the replicas all-reduce in place, their number (dp.c) */
     /* QST (a stored format's writer): domain [N][spatial...][blocks], v[rank] the channel in the block (red[0] values); root the
        value; dc[0] the format, dc[1] the rounding seed, dc[2] C, dc[3] the spatial size */
     /* CONV forward form: group statistics its epilogue adds up (lower.c stat_of): st[i] the summand, an expression of the output
@@ -121,6 +122,15 @@ enum {
     SC_NOGN = 32,      /* group-norm sums as reductions of their own, not in the conv epilogue */
     SC_NBITS = 6
 };
+/* GPU, one launch of a program (jit.c plan_gpu): grid, block, shared bytes, the argument slots, the slot to clear first */
+typedef struct glaunch {
+    const char *name;
+    unsigned grid[3], block[3];
+    size_t shm;
+    int ns, *sl;             /* the slots of the arguments */
+    int zero;                /* slot to clear first, or -1 */
+    size_t zbytes;
+} glaunch;
 /* plan.c: a copy between the arena and host memory before kernel `at` (dir 0 down, 1 up) */
 typedef struct { int at, dir, slot; size_t hoff, bytes; } jxfer;
 typedef struct jprog {
@@ -155,6 +165,8 @@ typedef struct jprog {
     void *gexec;                      /* cudaGraphExec_t */
     void **gB, **gdst;                /* the bindings it was captured with */
     int gruns, gcaptures, nograph;
+    int nrep;                         /* data parallel: the replicas its all-reduces span (0: none) */
+    void *dp;                         /* their state (dp.c) */
     struct jprog *next;
 } jprog;
 
@@ -192,6 +204,7 @@ int nwc_kslots(const jprog *, const kern *, int *s);
 
 /* cc.c: compile source text through the cache; returns the path of the built artefact (.so or .ptx), malloc'd */
 char *nwc_cc(const char *src, int cuda);
+const char *nwc_mcc_path(void);
 
 /* jit.c */
 enum { BK_REF, BK_CPU, BK_GPU };
@@ -200,6 +213,11 @@ void nwc_set_backend(int);
 void nwc_ht_step_begin(void);
 void nwc_jit_run(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
 void nwc_jit_reset(void);
+void nwc_gpu_plan(jprog *);           /* the launches of a GPU program (grid, block, arguments), worked out once */
+/* freeze.c: nt_freeze_begin turns on nwc_freeze_on; jit.c then tells it each run's program and its bound leaves */
+extern int nwc_freeze_on;
+void nwc_freeze_note(jprog *, nt_node *const *leaf, int nleaf, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets);
+void nwc_freeze_reset(void);          /* the programs are going away */
 void nwc_sync_val(nt_node *p);        /* a parameter's double value current (for the reference) */
 void nwc_param_dirty_val(nt_node *p); /* the double value was written: every other copy is stale */
 void nwc_jit_free_node(nt_node *);
@@ -208,6 +226,17 @@ void *nwc_raw_alloc(size_t bytes);
 void nwc_raw_free(void *);
 typedef struct { int programs, compiles, runs; } nwc_jit_stats;
 nwc_jit_stats nwc_jit_get_stats(void);
+
+/* jit.c, for dp.c: the pieces of a run */
+void *nwc_dev_copy(nt_node *);
+float *nwc_host_copy(nt_node *);
+void nwc_gpu_launch(jprog *, int i, void **B, void *stream);
+void nwc_cpu_kernel(jprog *, int i, void **B);
+nt_node **nwc_leaves(int nr, nt_node *const *roots, int *n);   /* the leaves in binding order, malloc'd */
+struct __mcuda_module *nwc_cu_module(char *src);
+/* dp.c: data parallel (NWC_DEVICES, nt_set_devices): a program with all-reduces runs once per replica */
+void nwc_dp_run(jprog *, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
+void nwc_dp_free_prog(jprog *);
 
 /* plan.c: buffer offsets from live ranges; under a memory budget, recomputation and host offload (after lowering) */
 void nwc_plan(jprog *);

@@ -61,6 +61,7 @@ int nt_rank(nt);
 int64_t nt_dim(nt, int axis);    /* a negative axis counts from the end */
 int64_t nt_numel(nt);
 nt_dtype nt_type(nt);
+void nt_name(nt, const char *name);   /* names a step tensor (an input, an output) for a frozen program (nt_freeze_write, nt_data.h) */
 void nt_out(nt, float *dst);     /* at nt_step_end, the values of t into dst (numel floats) */
 void nt_read(nt, float *dst);    /* now (a graph break) */
 double nt_item(nt);              /* nt_read of a one-element tensor */
@@ -111,6 +112,18 @@ typedef struct {
     double extra_s;                                     /* estimated cost of those, seconds a step */
 } nt_mem_info;
 nt_mem_info nt_mem_last(void);   /* the plan of the last program compiled */
+
+/* ---- data parallel ---- */
+/* replicas of each step (default NWC_DEVICES, else 1; at most 8): a step is built at one replica's batch and runs once per
+   replica, replica r on GPU r mod the device count (NWC_DP_SAMEDEV=1: all on GPU 0), each with its own copies of the
+   parameters. nt_grad's gradients of parameters are the mean over the replicas (an all-reduce over PCIe peer copies,
+   overlapping the rest of the backward pass), so every replica takes the same optimiser step; nt_out gives the mean over the
+   replicas. Not with nt_read inside the step or host offload (NWC_VRAM). */
+void nt_set_devices(int n);
+int nt_devices(void);
+/* an input split over the replicas along axis 0: shape[0] is the global batch (a multiple of nt_devices()), data all of it;
+   the tensor has shape[0] / nt_devices() rows, replica r reading rows r shape[0] / n onwards */
+nt nt_input_split(nt_dtype, int rank, const int64_t *shape, const void *data);
 
 /* ---- autodiff ---- */
 /* gradients of the scalar loss with respect to wrt[0..n-1], into g[0..n-1] (zeros where loss does not depend on one) */

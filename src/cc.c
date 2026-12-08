@@ -26,6 +26,8 @@ static const char *mcc_path(void)
     return p;
 }
 
+const char *nwc_mcc_path(void) { return mcc_path(); }
+
 static const char *cache_dir(void)
 {
     static char d[1024];

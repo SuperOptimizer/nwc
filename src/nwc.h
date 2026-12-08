@@ -18,6 +18,8 @@ typedef enum {
     OP_SUM, OP_AMAX,
     /* movement */
     OP_RESHAPE, OP_PERMUTE, OP_EXPAND, OP_SLICE, OP_PAD, OP_FLIP, OP_GATHER, OP_SCATTER_ADD,
+    /* data parallel (dp.c): the mean of a gradient over the replicas, a[0] of them */
+    OP_ALLREDUCE,
     /* compute */
     OP_MATMUL, OP_CONV, OP_CONV_BWD_DATA, OP_CONV_BWD_WEIGHT,
     OP_COUNT
@@ -54,6 +56,7 @@ typedef struct nt_node {
     int fresh;                /* PARAM: which copies are current: NWC_F_VAL | NWC_F_H | NWC_F_D */
     void *xbuf;               /* a step node realised by a compiled program (nt_read): its buffer */
     int xdev;                 /* xbuf is device memory */
+    void *rep;                /* PARAM: the copies of replicas 1.. (dp.c) */
 } nt_node;
 
 /* graph.c */
@@ -95,7 +98,10 @@ int nwc_is_stored(const nt_node *x);   /* a stored OP_QUANT, not a staged one */
 int nwc_conv_direct(const nt_node *conv);   /* an OP_CONV of a direct conv's shape (stride 1, ...) */
 nt nwc_quant_store(nt x, int fmt, uint64_t seed);
 
-enum { NWC_F_VAL = 1, NWC_F_H = 2, NWC_F_D = 4 };
+enum { NWC_F_VAL = 1, NWC_F_H = 2, NWC_F_D = 4, NWC_F_R = 8 };   /* F_R: the replicas' copies equal replica 0's (dp.c) */
+/* dp.c: data parallel replicas */
+nt nwc_allreduce(nt g);   /* the mean over the replicas (identity with one) */
+void nwc_dp_free_node(nt_node *);
 
 /* ref.c: realise the given nodes (and everything they need) with the reference interpreter, in double */
 void nwc_ref_run(int n, nt_node *const *roots);

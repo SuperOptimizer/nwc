@@ -338,6 +338,7 @@ void nwc_plan(jprog *p)
         else multi[k->out] = 1;
         for (int j = 0; j < k->nst; j++) multi[k->sts[j]] = 1;
         if (k->shs1) multi[k->shs1 - 1] = 1;
+        if (k->ar) multi[k->out] = 1;   /* (an all-reduced gradient: neither recomputed nor moved) */
         c.kt[i] = k->rbytes / bw + k->rmacs / mac + 3e-6;
     }
     for (int r = 0; r < p->nroot; r++) isroot[p->root[r].slot] = 1;
