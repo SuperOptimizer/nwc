@@ -1,9 +1,15 @@
 /* convbench: the 3x3x3 conv kernels of nwc (forward, data grad, weight grad) timed one at a time, after ufsm's bench_f4conv.
    build/examples/convbench [P...]   (default 128 256; batch 1, pad 1, f32 params; min wall ms of 10 steps after 2 warmups)
-   Each mode is one step whose only device work is the kernel: operands are parameters, the result is assigned to a parameter. */
+   Each mode is one step whose only device work is the kernel: operands are parameters, the result is assigned to a parameter.
+   build/examples/convbench -g P C: ufsm's bench_f4conv case instead, a training step of conv(silu(gn(conv(X, W0))), W) with
+   GN(8) + SiLU after each conv and the loss sum(silu(gn(y)) U), X 8 channels: under NWC_ACT each conv output is stored by its
+   epilogue (with its group statistics), the norm applied in the next conv's staging, the data gradient stored by its
+   epilogue. Run under NWC_PROFILE=1: the C x C kernels (dconv CxC: forward, then data gradient; dconv-wgrad CxC) are
+   bench_f4conv's fwd, bdata and wgrad. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include "nt.h"
 
@@ -14,8 +20,33 @@ static double now(void)
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
+static int chain(int P, int C)
+{
+    const int pad[3] = {1, 1, 1};
+    const int64_t xs[5] = {1, 8, P, P, P}, us[5] = {1, C, P, P, P}, w0s[5] = {C, 8, 3, 3, 3}, ws[5] = {C, C, 3, 3, 3};
+    nt X = nt_param("x", 5, xs), W0 = nt_param("w0", 5, w0s), W = nt_param("w", 5, ws), U = nt_param("u", 5, us);
+    nt R0 = nt_param("r0", 5, w0s), R = nt_param("r", 5, ws);
+    nt_init_uniform(X, -1, 1, 1), nt_init_uniform(W0, -0.2, 0.2, 2), nt_init_uniform(W, -0.1, 0.1, 3), nt_init_uniform(U, -1, 1, 4);
+    double best = 1e9;
+    for (int it = 0; it < 12; it++) {
+        const double t0 = now();
+        nt_step_begin();
+        nt h = nt_silu(nt_group_norm(nt_conv(X, W0, nullptr, pad, nullptr, 1), 8, nullptr, nullptr, 1e-5));
+        nt z = nt_silu(nt_group_norm(nt_conv(h, W, nullptr, pad, nullptr, 1), 8, nullptr, nullptr, 1e-5)), g[2];
+        nt_grad(nt_sum_all(nt_mul(z, U)), 2, (nt[]){W0, W}, g);
+        nt_assign(R0, g[0]), nt_assign(R, g[1]);
+        nt_step_end();
+        const double t = (now() - t0) * 1e3;
+        if (it >= 2 && t < best) best = t;
+    }
+    printf("chain P %d C %d: step min %.3f ms\n", P, C, best);
+    nt_free_all();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 4 && !strcmp(argv[1], "-g")) return chain(atoi(argv[2]), atoi(argv[3]));
     int Ps[8] = {128, 256}, nP = 2;
     if (argc > 1) {
         nP = 0;

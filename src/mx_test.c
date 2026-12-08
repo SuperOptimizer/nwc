@@ -54,7 +54,10 @@ static int have_gpu(void)
     return !cudaGetDeviceCount(&n) && n > 0;
 }
 
-/* conv(relu(conv(X, W1)), W2) against R, its value and gradients: y, dW1, dW2, dX into o */
+/* conv(relu(conv(X, W1)), W2) against R (gn: silu(group norm) in place of the relu, so NWC_ACT is placed at the producers:
+   conv 1's epilogue stores its output, conv 2 stages the norm, conv 2's data gradient is stored by its epilogue), its value
+   and gradients: y, dW1, dW2, dX into o */
+static int gn_net;
 static void net(int backend, int N, int Ci, int C1, int C2, int D, float *const *in, float *o)
 {
     const int64_t xs[5] = {N, Ci, D, D + 1, D + 2}, w1s[5] = {C1, Ci, 3, 3, 3}, w2s[5] = {C2, C1, 3, 3, 3}, ys[5] = {N, C2, D, D + 1, D + 2};
@@ -63,7 +66,8 @@ static void net(int backend, int N, int Ci, int C1, int C2, int D, float *const 
     nt_param_set(W1, in[1]), nt_param_set(W2, in[2]);
     nt_step_begin();
     nt X = nt_input(NT_F32, 5, xs, in[0]), R = nt_input(NT_F32, 5, ys, in[3]);
-    nt h = nt_relu(nt_adds(nt_conv(X, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1), 0.1));
+    nt h = nt_conv(X, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1);
+    h = gn_net ? nt_silu(nt_group_norm(h, gn_net, nullptr, nullptr, 1e-5)) : nt_relu(nt_adds(h, 0.1));
     nt y = nt_conv(h, W2, nullptr, (int[]){1, 1, 1}, nullptr, 1), g[3];
     nt_grad(nt_sum_all(nt_mul(y, R)), 3, (nt[]){W1, W2, X}, g);
     const int64_t ny = nt_numel(y), n1 = nt_numel(W1), n2 = nt_numel(W2);
@@ -72,8 +76,9 @@ static void net(int backend, int N, int Ci, int C1, int C2, int D, float *const 
     nt_free_all();
 }
 
-static int act_case(const char *fmt, int sr, int N, int Ci, int C1, int C2, int D, double qtol)
+static int act_case(const char *fmt, int sr, int N, int Ci, int C1, int C2, int D, double qtol, int gn)
 {
+    gn_net = gn;
     const int64_t V = (int64_t)D * (D + 1) * (D + 2), len[4] = {N * C2 * V, C1 * Ci * 27, C2 * C1 * 27, N * Ci * V};
     const int64_t nin[4] = {N * Ci * V, C1 * Ci * 27, C2 * C1 * 27, N * C2 * V}, tot = len[0] + len[1] + len[2] + len[3];
     float *in[4], *ref = malloc(sizeof(float) * (size_t)tot), *o = malloc(sizeof(float) * (size_t)tot);
@@ -100,18 +105,20 @@ static int act_case(const char *fmt, int sr, int N, int Ci, int C1, int C2, int 
         double mx = 0, err = 0;
         for (int64_t i = 0; i < len[0]; i++) mx = fmax(mx, fabs(o[i])), err = fmax(err, fabs((double)ref[i] - o[i]));
         const int ok = err > 0 && err <= qtol * mx;
-        printf("  %s%s %d->%d->%d: y against f32 %.1e%s\n", fmt, sr ? "+sr" : "", Ci, C1, C2, err / mx, ok ? "" : " FAIL");
+        printf("  %s%s%s %d->%d->%d: y against f32 %.1e%s\n", fmt, sr ? "+sr" : "", gn ? " gn" : "", Ci, C1, C2, err / mx, ok ? "" : " FAIL");
         bad |= !ok;
     }
     static const char *const cfg[][2] = {{"cpu", nullptr}, {"bf16", nullptr}, {"f32", nullptr}, {"bf16", "1"}};
-    const double tol = 1e-5;   /* the reference emulates the quantisation: only an element on a rounding boundary could differ */
+    /* the reference emulates the quantisation: only an element on a rounding boundary could differ; with the norm in the
+       staging the bf16 mma rounds its operand (2^-9) */
     for (int c = 0; c < 4; c++) {
+        const double tol = gn && c != 2 ? 1e-2 : 1e-5;
         if (c && !have_gpu()) break;
         if (c) setenv("NWC_GEMM", cfg[c][0], 1);
         if (cfg[c][1]) setenv("NWC_NO_DCONV", "1", 1);
         net(c ? BK_GPU : BK_CPU, N, Ci, C1, C2, D, in, o);
         unsetenv("NWC_GEMM"), unsetenv("NWC_NO_DCONV");
-        printf("  %s%s %d->%d->%d %-9s", fmt, sr ? "+sr" : "", Ci, C1, C2, c == 3 ? "bf16 gemm" : cfg[c][0]);
+        printf("  %s%s%s %d->%d->%d %-9s", fmt, sr ? "+sr" : "", gn ? " gn" : "", Ci, C1, C2, c == 3 ? "bf16 gemm" : cfg[c][0]);
         int64_t off = 0;
         static const char *const what[4] = {"y", "dw1", "dw2", "dx"};
         for (int t = 0; t < 4; t++) {
@@ -140,11 +147,19 @@ static int test_act_quant(void)
 {
     int bad = 0;
     /* each format's error bound on y (of its largest value) */
-    bad |= act_case("bf16", 0, 1, 3, 16, 8, 6, 1e-2);
-    bad |= act_case("fp8", 0, 1, 3, 16, 8, 6, 5e-2);
-    bad |= act_case("fp8", 1, 2, 8, 40, 16, 5, 5e-2);
-    bad |= act_case("mx4", 0, 1, 3, 16, 8, 6, 0.3);
-    bad |= act_case("mx4", 1, 2, 8, 40, 16, 5, 0.3);
+    bad |= act_case("bf16", 0, 1, 3, 16, 8, 6, 1e-2, 0);
+    bad |= act_case("fp8", 0, 1, 3, 16, 8, 6, 5e-2, 0);
+    bad |= act_case("fp8", 1, 2, 8, 40, 16, 5, 5e-2, 0);
+    bad |= act_case("mx4", 0, 1, 3, 16, 8, 6, 0.3, 0);
+    bad |= act_case("mx4", 1, 2, 8, 40, 16, 5, 0.3, 0);
+    /* the producers' placement: conv 1's output stored by its epilogue (40 and 80 channels: two blocks, padding past 64) */
+    bad |= act_case("bf16", 0, 1, 3, 16, 8, 6, 1e-2, 4);
+    bad |= act_case("fp8", 0, 1, 3, 16, 8, 6, 8e-2, 4);   /* (the norm's output rounded too: nwc_act_staged) */
+    bad |= act_case("fp8", 1, 2, 8, 40, 16, 5, 8e-2, 8);
+    bad |= act_case("mx4", 0, 1, 3, 16, 8, 6, 0.3, 4);
+    bad |= act_case("mx4", 1, 2, 8, 40, 16, 5, 0.3, 8);
+    bad |= act_case("mx4", 1, 1, 4, 80, 24, 4, 0.3, 8);
+    bad |= act_case("fp8", 1, 1, 3, 8, 16, 5, 8e-2, 4);   /* (8 channels staged: a lane a position) */
     return bad;
 }
 NWC_TEST(act_quant);

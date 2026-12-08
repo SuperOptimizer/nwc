@@ -80,9 +80,19 @@ static void back(nt_node *t, nt g)
     case OP_SCATTER_ADD: acc(y, nt_gather(g, x)); break;
     case OP_MATMUL: acc(x, nt_matmul(g, nt_transpose(y, -1, -2))), acc(y, nt_matmul(nt_transpose(x, -1, -2), g)); break;
     case OP_CONV:
-        g = nwc_act_quant(g, 1);   /* (once for both gradients) */
-        if (x->gneed) acc(x, nwc_conv_bwd_data(t, g, y));
-        if (y->gneed) acc(y, nwc_conv_bwd_weight(t, x, g));
+        /* (once for both gradients; computed from stored ones, a direct conv's: rounded in the data gradient's staging, the
+           weight gradient reads it unrounded) */
+        nt gd = g;
+        if (!nwc_conv_direct(t) || !nwc_stored_fed(g, 1)) g = gd = nwc_act_quant(g, 1);
+        else gd = nwc_act_staged(g, 1);
+        if (x->gneed) {
+            nt d = nwc_conv_bwd_data(t, gd, y);
+            /* producers' placement: an operand computed from stored activations gets its data gradient stored (its epilogue) */
+            if (!nwc_is_stored(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
+            acc(x, d);
+        }
+        /* (a staged operand: the weight gradient reads the expression, rounded by the mma as without NWC_ACT) */
+        if (y->gneed) acc(y, nwc_conv_bwd_weight(t, x->op == OP_QUANT && x->a[1] && x->a[3] == 2 ? x->in[0] : x, g));
         break;
     case OP_CONV_BWD_DATA: case OP_CONV_BWD_WEIGHT: nwc_fail("nt_grad: no second derivative of a conv");
     case OP_COUNT: break;

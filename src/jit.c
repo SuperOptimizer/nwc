@@ -586,7 +586,7 @@ int nwc_cu_split(const jprog *, const kern *);
 /* NWC_PROFILE=1: every kernel synchronised and timed; the totals per kernel print at exit */
 static int prof;
 /* each entry snapshots what the report needs: the program may be freed (nt_free_all) before the atexit dump */
-typedef struct { const jprog *p; int k; double t; long n; char what[96]; double bytes, macs; int bf; } profent;
+typedef struct { const jprog *p; int k; double t, mn; long n; char what[96]; double bytes, macs; int bf; } profent;
 static profent *profs;
 static int nprof, capprof;
 static void prof_desc(const jprog *p, int ki, profent *e)
@@ -610,12 +610,12 @@ static void prof_note(const jprog *p, int k, double t)
 {
     for (int i = 0; i < nprof; i++)
         if (profs[i].p == p && profs[i].k == k) {
-            if (profs[i].n < 0) profs[i].t = t, profs[i].n = 1;   /* the first run loads the kernel: not counted */
-            else profs[i].t += t, profs[i].n++;
+            if (profs[i].n < 0) profs[i].t = profs[i].mn = t, profs[i].n = 1;   /* the first run loads the kernel: not counted */
+            else profs[i].t += t, profs[i].n++, profs[i].mn = t < profs[i].mn ? t : profs[i].mn;
             return;
         }
     if (nprof == capprof) profs = realloc(profs, (size_t)(capprof = capprof ? 2 * capprof : 64) * sizeof *profs);
-    profs[nprof] = (profent){p, k, 0, -1};
+    profs[nprof] = (profent){.p = p, .k = k, .n = -1};
     prof_desc(p, k, &profs[nprof++]);
 }
 static void prof_forget(const jprog *p)   /* the program is freed: its entries stay (snapshotted) but no longer match */
@@ -712,6 +712,8 @@ static void dev_measure(double *mhz, double *gbs)
 static void prof_dump(void)
 {
     if (!nprof) return;
+    if (!strcmp(getenv("NWC_PROFILE"), "min"))   /* NWC_PROFILE=min: each kernel's fastest run (a shared GPU), as if every run took it */
+        for (int i = 0; i < nprof; i++) profs[i].t = profs[i].mn * (double)profs[i].n;
     double tot = 0;
     for (int i = 0; i < nprof; i++) tot += profs[i].n > 0 ? profs[i].t : 0;
     for (int a = 0; a < nprof; a++)   /* largest first */

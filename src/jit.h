@@ -76,6 +76,9 @@ typedef struct {
        v2..v4 taps)) writes */
     int64_t dc[16];
     int fast;                         /* MAP (GPU, no reduction): the domain variable + 1 consecutive threads step along (0: the last) */
+    int rperm;                        /* MAP, one reduction axis of extent R (GPU block reduction): its index q taken in the order
+                                         (q % F) (R / F) + q / F, F = rperm (0: q), so consecutive threads read adjacent bytes of a
+                                         channels-last operand whose channels are the axis' outer factor (a group norm's sums) */
     int dfma;                         /* CONV, CONVW: f32 FMA under NWC_GEMM=bf16 (a tiny channel count, schedule SC_FMA) */
     int dv[8];                        /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
     /* QST (a stored format's writer): domain [N][spatial...][blocks], v[rank] the channel in the block (red[0] values); root the
@@ -84,6 +87,11 @@ typedef struct {
        value (the load epi) at v10..v14 (n, co, z, y, x), into slot sts[i] of [N][stg[i]] sums; CONVW: sts the slots it zeroes */
     int nst, st[3], sts[4], epi;
     int dmx;                          /* CONV forward form and its CONVW: the input stored e4m3 (ST_MX8), on the block-scaled mma */
+    int qo;                           /* CONV forward form: its output slot a stored format (ST_*) its epilogue writes (lower.c fq) */
+    uint64_t qseed;                   /* ... with this rounding seed (0 nearest) */
+    uint64_t sqseed;                  /* CONV, dmx 3 / 4: the staged rounding's seed (0 nearest; else keyed by the flat index) */
+    int sxl;                          /* CONV, dmx 3 / 4: its expression's one stored (MX, channels-last) load at the input's own
+                                         position and channel, node + 1: staged 8 channels a vector load (0: per element) */
     int64_t stg[3];
     /* a shift slot [N][shg] the epilogue's shifted sums read (the first value any block stores for the group, so a group's
        variance does not cancel: lower.c add_m2): shs1 its slot + 1 (0: none), shx the index token of its load in the summands, shf

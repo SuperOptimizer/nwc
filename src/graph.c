@@ -356,7 +356,61 @@ nt nwc_act_quant(nt x, int grad)
     const int f = !strcmp(e, "bf16") ? NT_FMT_BF16 : !strcmp(e, "fp8") ? NT_FMT_MX8 : !strcmp(e, "mx4") ? NT_FMT_MX4 : -1;
     if (f < 0) nwc_fail("NWC_ACT=%s: f32, bf16, fp8 or mx4", e);
     const uint64_t seed = grad && f != NT_FMT_BF16 && sr && strcmp(sr, "0") ? nwc_hash(0x5eed5eedull, qseq++) | 1 : 0;
-    return nwc_quant_store(x, f, seed);
+    nt t = nwc_quant_store(x, f, seed);
+    t->a[3] = grad;
+    return t;
+}
+
+/* NWC_ACT's placement: at the producers (default) or NWC_ACT_AT=in at every conv operand (each one stored by a kernel of its own) */
+int nwc_act_out(void)
+{
+    const char *a = getenv("NWC_ACT"), *e = getenv("NWC_ACT_AT");
+    return a && *a && strcmp(a, "f32") && !(e && !strcmp(e, "in"));
+}
+static int64_t base_numel(const nt_node *t)   /* through movement ops (a broadcast bias) */
+{
+    while (t->op >= OP_RESHAPE && t->op <= OP_FLIP && t->nin == 1) t = t->in[0];
+    return nwc_numel(t);
+}
+nt nwc_act_store_out(nt y)
+{
+    if (!nwc_act_out() || y->rank != 5) return y;
+    if (y->op == OP_CONV) return nwc_act_quant(y, 0);
+    /* a conv plus a broadcast bias: the conv's output stored, the bias added where it is read */
+    for (int k = 0; y->op == OP_ADD && k < 2; k++)
+        if (y->in[k]->op == OP_CONV && y->in[k]->rank == 5 && base_numel(y->in[1 - k]) * 8 < nwc_numel(y))
+            return nt_add(nwc_act_quant(y->in[k], 0), y->in[1 - k]);
+    return y;
+}
+/* x computed elementwise and through movement ops from stored tensors (at least one of role grad), nothing else of a
+   comparable size (small operands: statistics, parameters); budget bounds the walk */
+static int fed_walk(const nt_node *t, int64_t big, int grad, int *seen, int *budget)
+{
+    if (--*budget < 0) return 0;
+    if (t->op == OP_QUANT && t->a[1] && t->a[3] != 2) {   /* (a staged one, nwc_act_staged, is the expression it rounds) */
+        if (t->a[3] == grad) *seen = 1;
+        return 1;
+    }
+    if (nwc_numel(t) * 8 < big) return 1;
+    if (!((t->op >= OP_NEG && t->op <= OP_WHERE) || (t->op >= OP_RESHAPE && t->op <= OP_FLIP))) return 0;
+    for (int k = 0; k < t->nin; k++)
+        if (!fed_walk(t->in[k], big, grad, seen, budget)) return 0;
+    return 1;
+}
+int nwc_is_stored(const nt_node *x) { return x->op == OP_QUANT && x->a[1] && x->a[3] != 2; }
+nt nwc_act_staged(nt x, int grad)
+{
+    const char *e = getenv("NWC_ACT");
+    if (!e || (strcmp(e, "fp8") && strcmp(e, "mx4"))) return x;
+    nt t = nwc_act_quant(x, grad);
+    t->a[3] = 2;
+    return t;
+}
+int nwc_stored_fed(const nt_node *x, int grad)
+{
+    if (!nwc_act_out()) return 0;
+    int seen = 0, budget = 4096;
+    return fed_walk(x, nwc_numel(x), grad, &seen, &budget) && seen;
 }
 
 static nt_dtype promote(nt_dtype a, nt_dtype b) { return a == NT_F32 || b == NT_F32 ? NT_F32 : a == NT_I32 || b == NT_I32 ? NT_I32 : NT_U8; }
@@ -663,6 +717,17 @@ static void set_cv(nt_node *t, int nd, const int *stride, const int *pad, const 
     t->cv[9] = groups, t->cv[10] = nd;
 }
 
+/* the shape of a direct conv (lower.c dconv_ok: 3D, stride and dilation 1, kernels up to 3): NWC_ACT's producers' placement
+   evaluates the operands of these in their staging; the implicit GEMM (strides) reads its operands stored instead */
+int nwc_conv_direct(const nt_node *t)
+{
+    const nt_node *w = t->in[1];
+    if (t->op != OP_CONV || t->cv[10] != 3 || t->cv[9] != 1) return 0;
+    for (int i = 0; i < 3; i++)
+        if (t->cv[i] != 1 || t->cv[6 + i] != 1 || w->shape[2 + i] > 3 || t->cv[3 + i] > w->shape[2 + i] - 1) return 0;
+    return 1;
+}
+
 nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int groups)
 {
     const int nd = x->rank - 2;
@@ -672,7 +737,12 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
                  (long long)w->shape[1], groups);
     if (x->dt != NT_F32) x = nt_cast(x, NT_F32);
     if (w->dt != NT_F32) w = nt_cast(w, NT_F32);
-    x = nwc_act_quant(x, 0);
+    /* (else a direct conv's group norm and activation of stored tensors, evaluated in its staging: fp8 / mx4 round it there,
+       nwc_act_staged) */
+    nt_node shape = {.op = OP_CONV, .in = {x, w}};
+    set_cv(&shape, nd, stride, pad, dil, groups);
+    if (!nwc_conv_direct(&shape) || !nwc_stored_fed(x, 0)) x = nwc_act_quant(x, 0);
+    else if (!nwc_is_stored(x)) x = nwc_act_staged(x, 0);
     int64_t s[NT_MAXDIM] = {x->shape[0], w->shape[0]};
     nt in[2] = {x, w};
     nt_node *t = nwc_node(OP_CONV, NT_F32, x->rank, s, 2, in);
