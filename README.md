@@ -112,6 +112,33 @@ lookup, bind + upload, enqueue, wait for the device, output copies), averaged ov
 upload 294 -> 64 us, enqueue 516 -> 102 us, outputs and assignments 337 -> 20 us; what is left is the device (390 us, 47 small
 kernels), the example's own sampling and metrics (190 us), graph key and lookup (55 us) and building the graph (32 us).
 
+### Memory planning and whole-volume inference
+
+Buffers share the arena by live range (`src/plan.c`, after lowering: biggest first, each at the lowest address free over its
+range; integer buffers never share, so tuning runs on the arena's layout stay safe). `nt_set_vram(bytes)` or `NWC_VRAM=6G` sets a
+device-memory budget for a step (arena + parameters): a step whose live peak is over it gets buffers recomputed (the kernel that
+wrote one runs again just before its first use after a gap, its inputs kept or recomputed in turn: activation checkpointing) or
+sent to pinned host memory and back (copies in the step's stream, captured in its CUDA graph), picked greedily by bytes saved at
+the peak per estimated second (roofline kernel time vs PCIe). Gradients equal the unplanned step's (`nwc test plan_budget`).
+`NWC_PLAN=recompute|offload` allows one remedy only, `NWC_PLAN_VERBOSE=1` reports, `NWC_NO_PLAN=1` gives every buffer its own
+memory; `nt_mem_last()` returns the last plan's numbers.
+
+`nt_infer_volume(net, ctx, &opts)` (`include/nt_data.h`, `src/tile.c`) runs a net over a volume (a zarr per input channel, or a
+host array) tile by tile. The compiler builds the net on probes [P][m][m] (one axis at a time) and propagates, for every element
+of every node, the interval of input coordinates it depends on (conv taps, pools and unfolds through their index tables,
+interpolation matrices by their nonzeros, windows through reshapes); reductions spanning the probe over local operands are
+statistics (group norm: the result is then approximate, `opts.exact` 0). From the output's intervals: the period tiles must be
+aligned to and the halo. The tile is the largest (cube, clamped to the volume) whose lowered program fits the budget (`opts.vram`,
+`NWC_VRAM`, else 85% of free device memory); only outputs whose field lies in the tile (or at the volume's border) are kept,
+overlaps blended (constant or gaussian), the next tile read by a thread while the device runs this one. For nets without
+statistics the result equals one whole-volume step (`nwc test tile_infer tile_zarr`; tile_field checks halos and periods).
+`examples/volinfer.c` runs the papyrus F-full U-Net (docs/nets.md #3) both ways. Numbers (RTX 5080 laptop, shared):
+- inference, frozen GN: field halo 51 / 44 voxels, period 8, exact; a 512^3 zarr under a 2 GB budget: tile 200^3 (1.96 GB:
+  arena + parameters), 64 tiles, 1.3e7 voxels/s after the first tile (118 s: compile and tuning); one 256^3 tile is 4.1 GB.
+- training at its real patch, P256 B1: every buffer apart 53.8 GB, live peak 21.2 GB (more than the device's 16 GB); under an
+  8 GB budget: arena 7.8 GB, 30 buffers recomputed, 41 offloaded (6.4 GB pinned host), 6.4 s a step (NWC_TUNE=0). P128: 2.65 GB
+  unplanned at 268 ms a step; under 1 GB, 0.98 GB at 1150 ms (offload copies dominate over WSL's PCIe).
+
 | file | what |
 |---|---|
 | `include/nt.h` | the API |
@@ -119,6 +146,7 @@ kernels), the example's own sampling and metrics (190 us), graph key and lookup 
 | `src/ref.c` | reference interpreter |
 | `src/lower.c`, `src/expr.c`, `src/emit.c` | lowering, scalar expressions, C / CUDA emitters |
 | `src/conv_cu.c` | the GPU's direct convs |
+| `src/plan.c`, `src/tile.c` | memory planner (live ranges, recompute, offload); receptive-field analysis and tiled volume inference |
 | `src/mxq.inc` | the stored formats' codecs, shared by the reference and the kernels (NWC_ACT) |
 | `src/jit.c`, `src/cc.c`, `src/pool.c` | program cache and runtime, mcc compile cache, CPU thread pool |
 | `src/grad.c` | reverse-mode autodiff (the backward pass is ordinary nodes) |

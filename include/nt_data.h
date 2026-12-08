@@ -39,6 +39,43 @@ int nt_sampler_next(nt_sampler *, void *dst, int64_t origin[3]);   /* blocks for
 nt nt_sampler_input(nt_sampler *, int64_t origin[3]);              /* next crop as a [d,h,w] input tensor (NT_U8 or NT_F32) */
 void nt_sampler_close(nt_sampler *);                               /* stops the workers; does not close the arrays */
 
+/* a float volume [d][h][w] as a zarr v2 array (f32, raw chunks) in dir; 0 or -1 */
+int nt_zarr_write(const char *dir, const int64_t shape[3], const int64_t chunk[3], const float *data);
+
+/* ---- whole-volume inference (src/tile.c) ----
+ * net(ctx, x) builds the net on x [1][cin][d][h][w] and returns [1][cout][d'][h'][w'] (its parameters made beforehand).
+ * The compiler analyses the net's graph for its receptive field along each axis (convs, pools, upsamples, windows, ...): the
+ * halo, the period tiles must be aligned to (strides, windows) and whether statistics over the whole input (group norm) make it
+ * depend on everything; it picks the largest tile whose program fits the memory budget, runs the tiles (input crops read by a
+ * thread while the device computes the previous tile), keeps only each tile's outputs whose field lies inside it (or at the
+ * volume's border) and blends overlaps. Without whole-input statistics the result equals the net run on the whole volume. */
+enum { NT_BLEND_CONST, NT_BLEND_GAUSS };
+typedef struct {
+    int cin;                  /* input channels */
+    nt_arr **arr;             /* one rank-3 array per input channel (read as f32), or null */
+    const float *src;         /* or a host volume [cin][d][h][w] */
+    int64_t shape[3];         /* the volume (src; from the arrays when given) */
+    float *dst;               /* output [cout][d'][h'][w'], or null */
+    const char *dst_zarr;     /* and / or a directory: one f32 zarr v2 array per output channel, <dir>/<c> */
+    int64_t vram;             /* device memory budget, bytes; 0: NWC_VRAM, else 85% of the free device memory (CPU: RAM / 4) */
+    int64_t tile[3];          /* 0: chosen */
+    int blend;                /* NT_BLEND_CONST (default) or NT_BLEND_GAUSS */
+    double sigma;             /* gaussian sigma / tile (default 0.125) */
+    double overlap;           /* overlap beyond the halo, a fraction of a tile's valid core (default 0) */
+    int probe;                /* the analysis' extent along the other axes (0: the first of 16, 32, 64, 128 the net builds at) */
+    int verbose;
+    /* results */
+    int cout, exact;          /* exact: no whole-input statistics, so the tiles give the whole-volume result */
+    int64_t out_shape[3], scale_num[3], scale_den[3];   /* output = input x num / den along each axis */
+    int64_t halo_lo[3], halo_hi[3], align[3];           /* input voxels a tile needs below / above its valid outputs; tile origins' period */
+    int64_t tile_used[3], ntiles;
+    int64_t peak_bytes;       /* the tile program's device memory: arena + parameters */
+    double analyse_s, first_s, seconds, voxels_per_s;   /* analysis + tile choice, first tile (compile), the rest; throughput of the rest */
+} nt_vol_opts;
+typedef nt (*nt_net_fn)(void *ctx, nt x);
+int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o);   /* 0, or -1 (message on stderr) */
+int nt_net_field(nt_net_fn net, void *ctx, nt_vol_opts *o);      /* the analysis only: cout, exact, scale, halo, align */
+
 #ifdef __cplusplus
 }
 #endif

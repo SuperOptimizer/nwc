@@ -1,5 +1,6 @@
 /* The graph: nodes, shape rules and the nt_* builders, steps and parameters. */
 #include <math.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,10 +23,17 @@ static size_t nstep, capstep;
 static nt_node *persist;
 static uint64_t next_id = 1;
 
+jmp_buf *nwc_fail_jmp;   /* tile.c: trying a net at a size it may not take */
+char nwc_fail_msg[256];
 void nwc_fail(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
+    if (nwc_fail_jmp) {
+        vsnprintf(nwc_fail_msg, sizeof nwc_fail_msg, fmt, ap);
+        va_end(ap);
+        longjmp(*nwc_fail_jmp, 1);
+    }
     fputs("nwc: ", stderr);
     vfprintf(stderr, fmt, ap);
     fputc('\n', stderr);
@@ -118,6 +126,15 @@ void nt_step_end(void)
         }
     }
     free(roots), free(targets), free(kinds), free(dst);
+    for (size_t i = 0; i < nstep; i++) nwc_jit_free_node(step_nodes[i]), free(step_nodes[i]->val), free(step_nodes[i]);
+    nstep = 0;
+    nwc_cur.nout = nwc_cur.nas = 0;
+    nwc_cur.open = 0;
+}
+
+/* the open step's tensors freed, nothing run (tile.c: graphs built to be analysed or sized) */
+void nwc_step_abort(void)
+{
     for (size_t i = 0; i < nstep; i++) nwc_jit_free_node(step_nodes[i]), free(step_nodes[i]->val), free(step_nodes[i]);
     nstep = 0;
     nwc_cur.nout = nwc_cur.nas = 0;
