@@ -61,6 +61,7 @@ int nt_rank(nt);
 int64_t nt_dim(nt, int axis);    /* a negative axis counts from the end */
 int64_t nt_numel(nt);
 nt_dtype nt_type(nt);
+void nt_name(nt, const char *name);   /* names a step tensor (an input, an output) for a frozen program (nt_freeze_write, nt_data.h) */
 void nt_out(nt, float *dst);     /* at nt_step_end, the values of t into dst (numel floats) */
 void nt_read(nt, float *dst);    /* now (a graph break) */
 double nt_item(nt);              /* nt_read of a one-element tensor */

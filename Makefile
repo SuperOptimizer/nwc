@@ -32,6 +32,7 @@ $(B)/examples/%: examples/%.c $(B)/libnwc.a
 	@mkdir -p $(dir $@)
 	$(MCC) $(CFLAGS) -o $@ $< $(B)/libnwc.a $(LIBS)
 $(B)/src/emit.o $(B)/src/ref.o: src/mxq.inc
+$(B)/src/freeze_files.o: frozen/rt.h frozen/rt.c frozen/main.c src/pool.c lib/data.c include/nt.h include/nt_data.h
 examples: $(EXAMPLES)
 check: $(B)/nwc
 	$(B)/nwc test
