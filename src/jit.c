@@ -760,6 +760,7 @@ static void prof_dump(void)
         fprintf(stderr, "  %6.1f%% %9.3f ms/run  k%-3d %s  %.1f MB %.2f GMAC%s\n", 100 * profs[i].t / tot, ms, profs[i].k, what,
                 profs[i].bytes / 1e6, profs[i].macs / 1e9, fl);
     }
+    nprof = 0;   /* printed once: the cleanup's dump and the atexit one must not both print it */
 }
 
 static void prof_init(void)
