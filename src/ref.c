@@ -298,7 +298,7 @@ static int by_id(const void *a, const void *b)
 
 void nwc_ref_run(int n, nt_node *const *roots)
 {
-    size_t cap = 256, top = 0, nl = 0;
+    size_t cap = (size_t)n + 256, top = 0, nl = 0;   /* (every root may go on the stack at once) */
     nt_node **stack = malloc(cap * sizeof *stack), **list = malloc(cap * sizeof *list);
     if (!stack || !list) nwc_fail("out of memory");
     /* every unrealised node the roots need; a node is marked by a non-null val of a 1-byte sentinel until it is computed */

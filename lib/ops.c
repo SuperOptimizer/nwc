@@ -127,6 +127,21 @@ nt nt_fold(nt cols, const int64_t *out, const int *k, const int *stride, const i
 /* ---- pooling: window taps reduced over the tap axis; max pads with -1e30, avg counts the padding ---- */
 static nt pool(nt x, const int *k, const int *s, const int *p, int is_max)
 {
+    /* non-overlapping windows tiling x (stride = k, no pad): a reshape to [N][C][d0 / k0][k0]... and a reduction over the k
+       axes, index arithmetic only (the gather below builds an index table on the host every step) */
+    const int nd = nsp(x);
+    int tile = 1;
+    for (int i = 0; i < nd; i++) tile &= (!s || s[i] == k[i]) && (!p || !p[i]) && nt_dim(x, 2 + i) % k[i] == 0;
+    if (tile) {
+        int64_t sh[NT_MAXDIM] = {nt_dim(x, 0), nt_dim(x, 1)}, o[NT_MAXDIM] = {nt_dim(x, 0), nt_dim(x, 1)};
+        unsigned ax = 0;
+        for (int i = 0; i < nd; i++) {
+            sh[2 + 2 * i] = nt_dim(x, 2 + i) / k[i], sh[3 + 2 * i] = k[i], o[2 + i] = sh[2 + 2 * i];
+            ax |= 1u << (3 + 2 * i);
+        }
+        nt v = nt_reshape(x, 2 + 2 * nd, sh);
+        return nt_reshape(is_max ? nt_amax(v, ax, 0) : nt_mean(v, ax, 0), 2 + nd, o);
+    }
     const win w = geom(x, k, s ? s : k, p, nullptr);
     nt u = unfold5(x, &w, p, is_max ? -1e30 : 0);
     return is_max ? nt_amax(u, 1u << 2, 0) : nt_mean(u, 1u << 2, 0);

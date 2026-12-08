@@ -15,7 +15,7 @@ LIBSRC := $(filter-out src/main.c %_test.c,$(wildcard src/*.c lib/*.c))
 TSTSRC := $(wildcard src/*_test.c lib/*_test.c)
 LIBOBJ := $(patsubst %.c,$(B)/%.o,$(LIBSRC))
 TSTOBJ := $(patsubst %.c,$(B)/%.o,$(TSTSRC))
-EXAMPLES := $(patsubst examples/%.c,$(B)/examples/%,$(wildcard examples/*.c))
+EXAMPLES := $(patsubst examples/%.c,$(B)/examples/%,$(wildcard examples/*.c examples/nets/*.c))
 
 all: $(B)/nwc $(B)/libnwc.a
 $(B)/nwc: $(B)/src/main.o $(TSTOBJ) $(LIBOBJ)
@@ -25,6 +25,9 @@ $(B)/libnwc.a: $(LIBOBJ)
 $(B)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(MCC) $(CFLAGS) -c $< -o $@
+$(B)/examples/nets/%: examples/nets/%.c examples/nets/net.h $(B)/libnwc.a
+	@mkdir -p $(dir $@)
+	$(MCC) $(CFLAGS) -o $@ $< $(B)/libnwc.a $(LIBS)
 $(B)/examples/%: examples/%.c $(B)/libnwc.a
 	@mkdir -p $(dir $@)
 	$(MCC) $(CFLAGS) -o $@ $< $(B)/libnwc.a $(LIBS)

@@ -25,7 +25,7 @@ static int by_id(const void *a, const void *b)
 
 static void collect(int nr, nt_node *const *roots, graph *g)
 {
-    int cap = 256, top = 0, sc = 256;
+    int cap = 256, top = 0, sc = nr + 256;   /* (every root may go on the stack at once) */
     nt_node **stack = malloc((size_t)sc * sizeof *stack);
     g->list = malloc((size_t)cap * sizeof *g->list), g->n = 0;
     if (!stack || !g->list) nwc_fail("out of memory");
@@ -407,6 +407,9 @@ static int dconv_ok(const lw *L, const nt_node *t)
     const nt_node *W = t->op == OP_CONV_BWD_WEIGHT ? t : t->in[1];
     for (int i = 0; i < 3; i++)
         if (t->cv[i] != 1 || t->cv[6 + i] != 1 || W->shape[2 + i] > 3 || t->cv[3 + i] > W->shape[2 + i] - 1) return 0;
+    /* a 1^3 weight gradient is a plain GEMM (a convT's 1^3 conv to 8 Co channels: 64 -> 256 at 32^3 x 2 took 568 ms as a
+       direct conv, its chunks of voxel tiles reduced one tap at a time) */
+    if (t->op == OP_CONV_BWD_WEIGHT && W->shape[2] == 1 && W->shape[3] == 1 && W->shape[4] == 1) return 0;
     return 1;
 }
 
@@ -831,6 +834,77 @@ static void build_kernel(lw *L, nt_node *t, int out)
 
 int nwc_kslots(const jprog *p, const kern *k, int *s);
 int nwc_conv_bf(const kern *k);
+/* The arena: temporaries, and on the GPU the inputs too, each 256-byte aligned. Two buffers share bytes when their lives do not
+   overlap: a buffer lives from the first kernel that touches it to the last (an input from the start of the step, a root to its
+   end, after the kernels, where the outputs are copied and the assignments made); the kernels run in order, one at a time on
+   one stream. Placed largest first at the lowest offset clear of the placed buffers it overlaps in time (NWC_ARENA_FLAT=1:
+   every buffer its own bytes, as before). A training step's arena was the sum of all its temporaries: 64^3 x 2 through a
+   102M-parameter ResEnc U-Net took tens of GB. */
+typedef struct { size_t off, sz; int a, b; } abuf;
+static int by_off(const void *x, const void *y)
+{
+    const abuf *a = *(abuf *const *)x, *b = *(abuf *const *)y;
+    return (a->off > b->off) - (a->off < b->off);
+}
+static size_t pack_arena(jprog *p, int backend)
+{
+    const int ns = p->nslot, nk = p->nk;
+    abuf *bf = calloc((size_t)ns, sizeof *bf);
+    int *use = calloc((size_t)ns, sizeof *use), *ord = malloc((size_t)ns * sizeof *ord), n = 0;
+    for (int s = 0; s < ns; s++) bf[s].a = nk + 1, bf[s].b = -2;
+    for (int i = 0; i < nk; i++) {
+        int sl[256];
+        const int m = nwc_kslots(p, &p->k[i], sl);
+        for (int j = 0; j < m; j++) {
+            if (bf[sl[j]].a > i) bf[sl[j]].a = i;
+            if (bf[sl[j]].b < i) bf[sl[j]].b = i;
+        }
+        for (int j = 0; j < p->k[i].nst; j++) {
+            const int t = p->k[i].sts[j];
+            if (bf[t].a > i) bf[t].a = i;
+            if (bf[t].b < i) bf[t].b = i;
+        }
+    }
+    for (int r = 0; r < p->nroot; r++)
+        if (p->root[r].slot >= 0) bf[p->root[r].slot].b = nk;
+    const int flat = getenv("NWC_ARENA_FLAT") && strcmp(getenv("NWC_ARENA_FLAT"), "0");
+    for (int s = 0; s < ns; s++) {
+        jslot *q = &p->slot[s];
+        if (q->kind == SB_TEMP || (q->kind == SB_INPUT && backend == BK_GPU)) {
+            use[s] = 1, ord[n++] = s;
+            bf[s].sz = (nwc_slot_bytes(q) + 255) & ~(size_t)255;
+            if (q->kind == SB_INPUT || bf[s].b < bf[s].a || flat) bf[s].a = -1, bf[s].b = nk;   /* (untouched: kept apart) */
+        }
+    }
+    for (int i = 1; i < n; i++)   /* largest first (insertion sort on the few thousand buffers) */
+        for (int j = i; j > 0 && bf[ord[j]].sz > bf[ord[j - 1]].sz; j--) { const int t = ord[j]; ord[j] = ord[j - 1], ord[j - 1] = t; }
+    abuf **c = malloc((size_t)(n ? n : 1) * sizeof *c);
+    size_t top = 0;
+    for (int i = 0; i < n; i++) {
+        abuf *x = &bf[ord[i]];
+        int nc = 0;
+        for (int j = 0; j < i; j++) {
+            abuf *y = &bf[ord[j]];
+            if (y->a <= x->b && x->a <= y->b) c[nc++] = y;
+        }
+        qsort(c, (size_t)nc, sizeof *c, by_off);
+        size_t at = 0;
+        for (int j = 0; j < nc; j++) {
+            if (c[j]->off >= at + x->sz) break;
+            if (c[j]->off + c[j]->sz > at) at = c[j]->off + c[j]->sz;
+        }
+        x->off = at;
+        if (at + x->sz > top) top = at + x->sz;
+        p->slot[ord[i]].off = at;
+    }
+    if (getenv("NWC_ARENA_VERBOSE")) {
+        size_t sum = 0;
+        for (int i = 0; i < n; i++) sum += bf[ord[i]].sz;
+        fprintf(stderr, "nwc arena: %d kernels, %d buffers, %.1f MB (%.1f MB unshared)\n", nk, n, top / 1e6, sum / 1e6);
+    }
+    free(c), free(bf), free(use), free(ord);
+    return top;
+}
 /* NWC_PROFILE's roofline: the DRAM bytes and multiply-adds of a kernel, from its shapes */
 static void roofline(jprog *p)
 {
@@ -911,16 +985,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         if (L.slot[i] >= 0 && p->slot[L.slot[i]].kind == SB_TEMP && L.stat_of[i] < 0) build_kernel(&L, L.g.list[i], L.slot[i]);
     p->root = calloc((size_t)nr, sizeof *p->root), p->nroot = nr;
     for (int i = 0; i < nr; i++) p->root[i] = (jroot){L.slot[roots[i]->lix - 1], kinds[i], targets ? targets[i] : nullptr};
-    /* the arena: temporaries, and on the GPU the inputs too, each 256-byte aligned */
-    size_t off = 0;
-    for (int s = 0; s < p->nslot; s++) {
-        jslot *q = &p->slot[s];
-        if (q->kind == SB_TEMP || (q->kind == SB_INPUT && backend == BK_GPU)) {
-            q->off = off;
-            off += (nwc_slot_bytes(q) + 255) & ~(size_t)255;
-        }
-    }
-    p->arena_bytes = off;
+    p->arena_bytes = pack_arena(p, backend);
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
     free(mat), free(pure), free(L.slot), free(L.stat_of);
     release(&L.g);
