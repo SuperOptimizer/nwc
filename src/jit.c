@@ -1305,7 +1305,7 @@ void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     free(key);
     htp(2);
     stats.runs++;
-    if (p->nrep > 1) {   /* data parallel replicas (dp.c) */
+    if (p->nrep >= 1) {   /* data parallel replicas (dp.c), or all-reduces over the nodes */
         nwc_dp_run(p, nr, roots, kinds, targets, dst);
         htp(7);
         return;
