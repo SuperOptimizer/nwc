@@ -159,6 +159,7 @@ static int test_conv_sparse24(void)
     for (size_t j = 0; j < sizeof c / sizeof *c; j++)
         if (c[j][1] * c[j][3] <= 64 * 6) bad |= scase(BK_CPU, "f32", 1e-5, c[j][0], c[j][1], c[j][2], c[j][3], c[j][4], c[j][5], c[j][6], c[j][7]);
     if (!gpu()) return printf("  no GPU: CPU only\n"), bad;
+    setenv("NWC_DCONV_ANY", "1", 1);   /* (small volumes: the direct conv all the same, lower.c dconv_ok) */
     for (size_t j = 0; j < sizeof c / sizeof *c; j++) {
         bad |= scase(BK_GPU, "bf16", 1e-5, c[j][0], c[j][1], c[j][2], c[j][3], c[j][4], c[j][5], c[j][6], c[j][7]);
         if (j < 2) bad |= scase(BK_GPU, "f32", 1e-5, c[j][0], c[j][1], c[j][2], c[j][3], c[j][4], c[j][5], c[j][6], c[j][7]);
@@ -170,7 +171,7 @@ static int test_conv_sparse24(void)
         printf("  [%s]\n", vb[i]);
         bad |= scase(BK_GPU, "bf16", 1e-5, 1, 64, 64, 6, 9, 11, 3, 1);
     }
-    unsetenv("NWC_DCV");
+    unsetenv("NWC_DCV"), unsetenv("NWC_DCONV_ANY");
     return bad;
 }
 NWC_TEST(conv_sparse24);

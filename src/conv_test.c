@@ -149,7 +149,7 @@ static int test_conv_wino(void)
         printf("  [%s]\n", v[i]);
         for (size_t j = 0; j < sizeof c / sizeof *c; j++) bad |= dcase("bf16", 1e-2, c[j][0], c[j][1], c[j][2], c[j][3], c[j][4], c[j][5], c[j][6], c[j][7], 1);
     }
-    unsetenv("NWC_DCV"), unsetenv("NWC_SEARCH");
+    unsetenv("NWC_DCV"), unsetenv("NWC_SEARCH"), unsetenv("NWC_DCONV_ANY");   /* (set by have_gpu) */
     return bad;
 }
 NWC_TEST(conv_wino);
@@ -219,7 +219,7 @@ static int test_wino_accuracy(void)
     int bad = 0;
     setenv("NWC_SEARCH", "0", 1);
     for (size_t i = 0; i < sizeof c / sizeof *c; i++) bad |= acase(c[i][0], c[i][1], 12);
-    unsetenv("NWC_SEARCH");
+    unsetenv("NWC_SEARCH"), unsetenv("NWC_DCONV_ANY");   /* (set by have_gpu) */
     return bad;
 }
 NWC_TEST(wino_accuracy);
