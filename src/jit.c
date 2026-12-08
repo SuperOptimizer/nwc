@@ -1178,6 +1178,16 @@ static char *sched_path(const char *key)
     snprintf(nm, sizeof nm, "%016llx", (unsigned long long)fnv1(dp.name, fnv1(key, 1469598103934665603ull)));
     return cache_path("sched", nm);
 }
+/* prec.c's cache: <cache>/prec/<hash of the graph key and the device> */
+char *nwc_prec_path(const char *key)
+{
+    struct cudaDeviceProp dp = {0};
+    if (nwc_backend() == BK_GPU) cudaGetDeviceProperties(&dp, 0);
+    else snprintf(dp.name, sizeof dp.name, "cpu");
+    char nm[40];
+    snprintf(nm, sizeof nm, "%016llx", (unsigned long long)fnv1(dp.name, fnv1(key, 1469598103934665603ull)));
+    return cache_path("prec", nm);
+}
 /* what a schedule's lowering is: kernels, their kinds and sizes, the buffers and their layouts (equal: the same program) */
 static uint64_t prog_sig(const jprog *p)
 {
@@ -1373,6 +1383,7 @@ void nwc_ht_step_begin(void)
     htp(0);
 }
 
+static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
 void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst)
 {
     const int bk = nwc_backend();
@@ -1390,6 +1401,59 @@ void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     }
     free(key);
     htp(2);
+    exec(p, nr, roots, kinds, targets, dst);
+}
+
+/* prec.c's trials: a program outside the cache (schedule 0, kernel tiles from the tuner's cache, defaults elsewhere), run
+   like a step (its assignments too), timed (kernels only), dropped */
+jprog *nwc_jit_trial(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets)
+{
+    const int bk = nwc_backend(), tc = tune_cached;
+    char *key = nwc_graph_key(nr, roots, kinds, targets, bk);
+    tune_cached = 1;
+    jprog *p = lower_build(nr, roots, kinds, targets, bk, key, fnv(key), 0);
+    tune_cached = tc;
+    free(key);
+    return p;
+}
+void nwc_jit_exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst)
+{
+    exec(p, nr, roots, kinds, targets, dst);
+}
+double nwc_jit_time(jprog *p, int nr, nt_node *const *roots)
+{
+    if (p->backend == BK_GPU) return time_prog(p, nr, roots, 0.2);
+    nlist L = {0};
+    leaves(nr, roots, &L);
+    void **B = calloc((size_t)p->nslot + 1, sizeof *B);
+    for (int s = 0, li = 0; s < p->nslot; s++) {
+        jslot *q = &p->slot[s];
+        if (q->kind == SB_TEMP) { B[s] = (char *)p->arena + q->off; continue; }
+        nt_node *t = L.v[li++];
+        B[s] = q->kind == SB_PARAM ? (void *)host_copy(t) : q->kind == SB_EXT ? t->xbuf : t->raw;
+    }
+    free(L.v);
+    prof_init();
+    const int pv = prof;
+    prof = 0;
+    double best = 1e30;
+    for (int r = 0; r < 3; r++) {
+        const double a = wall();
+        run_cpu(p, B);
+        if (wall() - a < best) best = wall() - a;
+    }
+    prof = pv;
+    free(B);
+    return best;
+}
+void nwc_jit_drop(jprog *p) { prog_drop(p); }
+float *nwc_param_host(nt_node *p) { return host_copy(p); }
+void nwc_param_host_written(nt_node *p) { p->fresh = NWC_F_H; }
+
+static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst)
+{
+    const int bk = p->backend;
+    (void)kinds;
     stats.runs++;
     if (p->nrep > 1) {   /* data parallel replicas (dp.c) */
         nwc_dp_run(p, nr, roots, kinds, targets, dst);

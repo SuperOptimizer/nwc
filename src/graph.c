@@ -92,12 +92,13 @@ nt_node *nwc_node(nwc_op op, nt_dtype dt, int rank, const int64_t *shape, int ni
 }
 
 static uint64_t qseq;   /* the stochastically rounded tensors of the step so far: their seeds, the same every step */
+static int64_t psite;   /* NWC_PREC=search: the precision sites of the step so far */
 
 /* ---- steps ---- */
 void nt_step_begin(void)
 {
     if (nwc_cur.open) nwc_fail("nt_step_begin: a step is already open");
-    nwc_cur.open = 1, qseq = 0;
+    nwc_cur.open = 1, qseq = 0, psite = 0;
     nwc_ht_step_begin();
 }
 
@@ -113,17 +114,21 @@ void nt_step_end(void)
         const int k = nwc_cur.nout + i;
         roots[k] = nwc_cur.as[i].v, kinds[k] = 1, targets[k] = nwc_cur.as[i].p;
     }
+    if (nr && nwc_prec_on()) {   /* NWC_PREC: each site's format set (prec.c) */
+        nt_node **r = nwc_prec_roots(nr, roots, kinds, targets);
+        free(roots), roots = r;
+    }
     if (nr && nwc_backend() != BK_REF) nwc_jit_run(nr, roots, kinds, targets, dst);
     else if (nr) {
         nwc_ref_run(nr, roots);
         for (int i = 0; i < nwc_cur.nout; i++) {
-            const nt_node *t = nwc_cur.out[i].t;
+            const nt_node *t = roots[i];
             for (int64_t j = 0, n = nwc_numel(t); j < n; j++) nwc_cur.out[i].dst[j] = (float)t->val[j];
         }
         /* every new value is computed before any parameter changes */
         for (int i = 0; i < nwc_cur.nas; i++) {
             nt_node *p = nwc_cur.as[i].p;
-            memcpy(p->val, nwc_cur.as[i].v->val, (size_t)nwc_numel(p) * sizeof(double));
+            memcpy(p->val, roots[nwc_cur.nout + i]->val, (size_t)nwc_numel(p) * sizeof(double));
             nwc_param_dirty_val(p);
         }
     }
@@ -144,13 +149,14 @@ void nwc_step_abort(void)
 }
 
 nt_node *nwc_persist_head(void) { return persist; }
+nt_node *const *nwc_step_nodes(size_t *n) { return *n = nstep, step_nodes; }
 
 void nt_free_all(void)
 {
     if (nwc_cur.open) nt_step_end();
     for (nt_node *p = persist, *q; p; p = q) q = p->pnext, nwc_jit_free_node(p), free(p->val), free((char *)p->name), free(p);
-    persist = nullptr;
-    nwc_jit_reset();
+    persist = nullptr, next_id = 1;   /* (no node left: the same program builds the same graph keys again, caches hit) */
+    nwc_jit_reset(), nwc_prec_reset();
     free(step_nodes), step_nodes = nullptr, capstep = 0;
     free(nwc_cur.out), free(nwc_cur.as);
     memset(&nwc_cur, 0, sizeof nwc_cur);
@@ -258,12 +264,14 @@ void nt_read(nt t, float *dst)
     if (t->op == OP_PARAM) { nt_param_get(t, dst); return; }
     int kind = 2;
     float *d = dst;
+    void *u = nwc_prec_on() ? nwc_prec_plain(1, &t) : nullptr;   /* (NWC_PREC: a graph break runs in f32) */
     if (t->op == OP_INPUT || t->xbuf) kind = 0;   /* already a buffer: copy it out */
     nwc_jit_run(1, &t, &kind, nullptr, &d);
     if (kind == 2) {   /* realised into t->xbuf: copy that out */
         int k0 = 0;
         nwc_jit_run(1, &t, &k0, nullptr, &d);
     }
+    if (u) nwc_prec_undo(u);
 }
 double nt_item(nt t)
 {
@@ -351,9 +359,23 @@ nt nwc_quant_store(nt x, int f, uint64_t seed)
     t->a[0] = f, t->a[1] = 2, t->a[2] = (int64_t)seed;
     return t;
 }
+/* NWC_PREC=search on a compiled backend (or NWC_PREC_FORCE, any): every place NWC_ACT would store a tensor is a site */
+int nwc_prec_on(void)
+{
+    const char *e = getenv("NWC_PREC"), *f = getenv("NWC_PREC_FORCE");
+    if (f && *f) return 1;
+    if (!e || !*e || !strcmp(e, "off")) return 0;
+    if (strcmp(e, "search")) nwc_fail("NWC_PREC=%s: search or off", e);
+    return nwc_backend() != BK_REF;
+}
 nt nwc_act_quant(nt x, int grad)
 {
     const char *e = getenv("NWC_ACT"), *sr = getenv("NWC_ACT_SR");
+    if (nwc_prec_on()) {   /* a site: fp8 until prec.c sets its format at the step's end */
+        nt t = nwc_quant_store(x, NT_FMT_MX8, grad && sr && strcmp(sr, "0") ? nwc_hash(0x5eed5eedull, qseq++) | 1 : 0);
+        t->a[3] = grad, t->a[4] = ++psite, t->a[5] = grad;
+        return t;
+    }
     if (!e || !*e || !strcmp(e, "f32")) return x;
     const int f = !strcmp(e, "bf16") ? NT_FMT_BF16 : !strcmp(e, "fp8") ? NT_FMT_MX8 : !strcmp(e, "mx4") ? NT_FMT_MX4 : -1;
     if (f < 0) nwc_fail("NWC_ACT=%s: f32, bf16, fp8 or mx4", e);
@@ -367,6 +389,7 @@ nt nwc_act_quant(nt x, int grad)
 int nwc_act_out(void)
 {
     const char *a = getenv("NWC_ACT"), *e = getenv("NWC_ACT_AT");
+    if (nwc_prec_on()) return 1;
     return a && *a && strcmp(a, "f32") && !(e && !strcmp(e, "in"));
 }
 static int64_t base_numel(const nt_node *t)   /* through movement ops (a broadcast bias) */
@@ -403,7 +426,7 @@ int nwc_is_stored(const nt_node *x) { return x->op == OP_QUANT && x->a[1] && x->
 nt nwc_act_staged(nt x, int grad)
 {
     const char *e = getenv("NWC_ACT");
-    if (!e || (strcmp(e, "fp8") && strcmp(e, "mx4"))) return x;
+    if (!nwc_prec_on() && (!e || (strcmp(e, "fp8") && strcmp(e, "mx4")))) return x;
     nt t = nwc_act_quant(x, grad);
     t->a[3] = 2;
     return t;
@@ -757,6 +780,7 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
     nt in[2] = {x, w};
     nt_node *t = nwc_node(OP_CONV, NT_F32, x->rank, s, 2, in);
     set_cv(t, nd, stride, pad, dil, groups);
+    if (nwc_prec_on() && nwc_conv_direct(t)) t->a[4] = ++psite;   /* NWC_PREC: its weight operand's format (a[5], prec.c) */
     for (int i = 0; i < nd; i++) {
         t->shape[2 + i] = conv_out(x->shape[2 + i], (int)w->shape[2 + i], t->cv[i], t->cv[3 + i], t->cv[6 + i]);
         if (t->shape[2 + i] < 1) nwc_fail("nt_conv: no output along spatial axis %d", i);
@@ -771,6 +795,7 @@ nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w)
     nt in[2] = {g, w};
     nt_node *t = nwc_node(OP_CONV_BWD_DATA, NT_F32, f->in[0]->rank, f->in[0]->shape, 2, in);
     memcpy(t->cv, f->cv, sizeof t->cv);
+    t->a[4] = f->a[4], t->a[5] = f->a[5];   /* (the forward conv's weight format) */
     return t;
 }
 nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g)
@@ -778,6 +803,7 @@ nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g)
     nt in[2] = {x, g};
     nt_node *t = nwc_node(OP_CONV_BWD_WEIGHT, NT_F32, f->in[1]->rank, f->in[1]->shape, 2, in);
     memcpy(t->cv, f->cv, sizeof t->cv);
+    t->a[4] = f->a[4], t->a[5] = f->a[5];
     return t;
 }
 

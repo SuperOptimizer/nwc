@@ -178,7 +178,16 @@ size_t nwc_slot_bytes(const jslot *q)
     default: return 4 * n;
     }
 }
-int nwc_slot_bw(const jslot *q) { return q->cl < 32 ? (int)q->cl : 32; }
+/* a stored slot's block: its channels up to 32, else 32 (MX: cl a multiple of 32); bf16 (cl only a multiple of 4): the largest
+   power of two up to 32 dividing cl, so the writer's blocks cover every channel (40 channels were stored 32) */
+int nwc_slot_bw(const jslot *q)
+{
+    if (q->cl <= 32) return (int)q->cl;
+    if ((int)q->dt != ST_BF16) return 32;
+    int bw = 32;
+    while (q->cl % bw) bw /= 2;
+    return bw;
+}
 int64_t nwc_slot_so(const jslot *q) { return (int)q->dt == ST_MX4 ? q->numel / 2 : q->numel; }
 /* a stored format's slot: channels-last, C padded to 4 (bf16, or C <= 32: one block a position) or to a multiple of 32 */
 static void qst_slot(jslot *q, const nt_node *t)
@@ -522,6 +531,12 @@ static int dconv_ok(const lw *L, const nt_node *t)
 }
 
 static int dconv_fwd(const lw *L, const nt_node *t) { return (t->op == OP_CONV || t->op == OP_CONV_BWD_DATA) && dconv_ok(L, t); }
+/* a direct conv on f32 FMA (under NWC_GEMM=bf16): SC_FMA with 8 or fewer in or out channels, or its weights' format f32 (NWC_PREC) */
+static int conv_fma(const lw *L, const nt_node *t)
+{
+    const nt_node *X = t->in[0], *Y = t->op == OP_CONV_BWD_WEIGHT ? t->in[1] : t;
+    return t->a[5] == NWC_W_F32 || ((L->sched & SC_FMA) && (X->shape[1] <= 8 || Y->shape[1] <= 8));
+}
 
 /* ---- layout: a buffer only direct convs read, written by a kernel that handles it (an elementwise map, a direct conv's
    forward form), is stored channels-last with its channels padded to a multiple of 4: a conv stages it a channel run at a
@@ -700,13 +715,12 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
     const char *gm = getenv("NWC_GEMM"), *nm = getenv("NWC_NO_MXMMA");
     const int xs = L->slot[X->lix - 1];
     /* SC_FMA: a conv with a tiny channel count (a stem, a head) wastes most of a bf16 mma's 16 channels: f32 FMA instead */
-    const int fma = (L->sched & SC_FMA) && gm && !strcmp(gm, "bf16") && !strcmp(mcuda_backend(), "gpu") && (dc[2] <= 8 || dc[3] <= 8);
-    const int sdt = xs >= 0 ? (int)p->slot[xs].dt : 0;
+    const int fma = conv_fma(L, t) && gm && !strcmp(gm, "bf16") && !strcmp(mcuda_backend(), "gpu");
+    const int sdt = xs >= 0 ? (int)p->slot[xs].dt : 0;   /* (e2m1 widened to e4m3 in staging: 2) */
     const int sq = !wg && L->sq[X->lix - 1];   /* (the staging rounds it: 3 e4m3, 4 e2m1; never strided: lower sq) */
-    /* (e2m1 stored: a position's codes 4-byte aligned, cl a multiple of 8, for the 4-byte copies; a space-to-depth's staging
-       decodes its input, dmx 0) */
+    /* (a space-to-depth's staging decodes its input, dmx 0) */
     const int dmx = sq ? 3 + (X->a[0] == NT_FMT_MX4)
-                    : !fma && !wg && !Q && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) &&
+                    : !fma && !wg && !Q && t->a[5] != NWC_W_BF16 && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) &&
                             (sdt == ST_MX8 || (sdt == ST_MX4 && p->slot[xs].cl % 8 == 0)) ? 1 + (sdt == ST_MX4) : 0;
     if (!wg) {   /* this kernel packs the weights into a buffer of their own; the conv follows */
         kern *k = L->k;
@@ -1670,7 +1684,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             if (!is_qst(t) || is_leaf(y) || !dconv_fwd(&L, y) || L.g.users[y->lix - 1] != 1 || y->rank != 5) continue;
             int root = 0;
             for (int r = 0; r < nr; r++) root |= roots[r] == y;
-            if (root || ((L.sched & SC_FMA) && (y->in[0]->shape[1] <= 8 || y->shape[1] <= 8))) continue;
+            if (root || conv_fma(&L, y)) continue;
             L.fq[i] = 1, mat[y->lix - 1] = 0;
         }
     }
@@ -1692,8 +1706,8 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
                 for (int k = 0; k < u->nin; k++)
                     if (u->in[k] == t) {
                         nu++;
-                        ok &= k == 0 && (u->op == OP_CONV || u->op == OP_CONV_BWD_DATA) && dconv_ok(&L, u) && !conv_strided(u) &&
-                              !((L.sched & SC_FMA) && (u->in[0]->shape[1] <= 8 || u->shape[1] <= 8));
+                        ok &= k == 0 && (u->op == OP_CONV || u->op == OP_CONV_BWD_DATA) && dconv_ok(&L, u) && !conv_strided(u) && !conv_fma(&L, u) &&
+                              u->a[5] != NWC_W_BF16;
                     }
             }
             if (ok && nu == L.g.users[i]) L.sq[i] = 1, mat[i] = 0;

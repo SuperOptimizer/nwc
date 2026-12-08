@@ -76,6 +76,7 @@ per estimated second. Gradients equal the unplanned step's (`nwc test plan_budge
 | `NWC_ACT` | `f32` (default), `bf16`, `fp8`, `mx4` | storage format of every conv operand (input and, backward, output gradient); fp8 / mx4 are MX blocks of 32 channels with a ue8m0 scale, e4m3 / e2m1 values |
 | `NWC_ACT_SR=1` | | stochastic rounding for the gradients (keyed by element, same each step) |
 | `NWC_ACT_AT` | unset (default), `in` | where fp8 / mx4 rounding happens: at the producer (the conv epilogue stores it; GN + SiLU feeding a direct conv are rounded in its staging and never written, as in ufsm) or at each consumer's operand |
+| `NWC_PREC` | `off` (default), `search` | the compiler picks each stored tensor's and weight operand's format (f32 / bf16 / fp8 / mx4): an error-budget prune on the step's batch, then a short training A/B against f32 (loss within `NWC_PREC_TOL`), the fastest passing; cached per graph key ([details](docs/internals.md)) |
 
 With `NWC_GEMM=bf16` the direct conv's forward and data gradient on an fp8 input use the block-scaled
 `mma.kind::mxf8f6f4`, on an mx4 input `mma.kind::mxf4` (e2m1 x e2m1, sm_120a). Codecs are shared by reference and kernels (`src/mxq.inc`; `third_party/ultra` has the
@@ -99,6 +100,10 @@ fp / bf16 / MX4 helpers vendored from ultra).
 - **Flash attention** (`src/attn_cu.c`): with `NWC_GEMM=bf16` on the GPU `nt_attention` (head dims <= 128) is one node,
   its forward and backward kernels bf16 mma with an online softmax (masks, causal, windows), nothing of S x S stored;
   dinovol / vwt / villawind inference 1.4-1.9x faster, training 1.1-1.15x (RTX 5080). `NWC_ATTN=0` off.
+- **Precision search** (`NWC_PREC=search`, `src/prec.c`): per stored tensor and weight operand, f32 / bf16 / fp8 / mx4 by an
+  error-budget prune on the step's batch, candidates timed on the device, a short training A/B against f32; the fastest
+  passing is cached per graph key. RTX PRO 4500, train steps: ufsm_tiny 48.4 -> 39.8 ms, wind96 120.1 -> 103.1, ultra
+  87.2 -> 76.0 (fp8 chosen everywhere, loss within 0.002 of f32). [Details](docs/internals.md).
 - **Step replay**: from the second run a step is one CUDA graph launch (`NWC_GRAPH=0` off; `NWC_HOSTTIME=1` shows host time).
 - **Data parallel** (`src/dp.c`, `NWC_DEVICES=n`): n replicas of the step, one per GPU, the batch split by `nt_input_split`;
   parameter gradients are averaged by a ring all-reduce (peer copies, or staged through pinned host memory where the GPUs
@@ -148,6 +153,10 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_ACT` | `f32`, `bf16`, `fp8`, `mx4`: conv operand storage |
 | `NWC_ACT_SR=1` | stochastic rounding of gradients in `NWC_ACT` formats |
 | `NWC_ACT_AT=in` | round low-precision operands at each consumer instead of at the producer (default) |
+| `NWC_PREC` | `search`: per-tensor precision search (`off` default) |
+| `NWC_PREC_BUDGET`, `NWC_PREC_TOL`, `NWC_PREC_STEPS` | the prune's relative RMS error bound (0.2), the A/B's loss tolerance (0.01), its steps (8) |
+| `NWC_PREC_VERBOSE=1`, `NWC_PREC_CACHE=0` | report the search; search again |
+| `NWC_PREC_FORCE=<pattern>` | the sites' formats, cyclic: `f` `b` `8` `4` (tests) |
 | `NWC_NO_GEMM` | f32 convs / matmuls not lowered to the GEMM kernel (tests) |
 | `NWC_NO_DCONV=1` | GPU: implicit GEMM instead of the direct conv |
 | `NWC_NO_DCONV_STRIDE=1`, `NWC_CONV2D_GEMM=1`, `NWC_NO_DW=1`, `NWC_DW_GEMM=1` | GPU: stride-2 convs, 2D convs, depthwise convs on the GEMM / plain maps |
@@ -174,6 +183,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_GRAPH=0` | no CUDA-graph replay |
 | `NWC_HOSTTIME=1` | print where a step's host time goes |
 | `NWC_PROFILE=1` | per-kernel time, bytes, MACs, roofline at exit |
+| `NWC_PROFILE=min` | per-kernel fastest run (a shared GPU) |
 | `NWC_PROFILE_TOP=n` | kernels listed (default 25) |
 | `NWC_PEAK_CLOCK_MHZ`, `NWC_PEAK_GBS` | override the measured clock / bandwidth |
 | `NWC_DEVICES=n` | data-parallel replicas (default 1), replica r on GPU r mod the device count |
@@ -202,6 +212,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `src/freeze.c`, `frozen/` | standalone programs from captured steps: writer; the runtime and main copied next to the kernels |
 | `src/plan.c`, `src/tile.c` | memory planner; receptive-field analysis and tiled inference |
 | `src/ckpt.c`, `src/mxq.inc` | checkpoints (nwc, safetensors); stored-format codecs |
+| `src/prec.c` | the precision search (`NWC_PREC`) |
 | `lib/` | `nn.c` layers and norms, `attn.c`, `optim.c`, `losses.c`, `aug.c`, `data.c` (zarr, sampler), `ops.c`; `*_test.c` tests |
 | `src/*_test.c`, `lib/*_test.c` | the tests (`build/nwc test`) |
 | `examples/` | `tinyconv`, `convbench`, `netbench`, `volinfer`; `nets/<net>.c` the Vesuvius nets on random data (`build/examples/nets/<net> train\|infer [steps] [patch]`) |

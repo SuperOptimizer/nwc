@@ -106,6 +106,19 @@ nt nwc_attention(nt q, nt k, nt v, nt mask, int causal, int64_t win);
 int nwc_attn_fused(nt q, nt v);   /* nt_attention takes nwc_attention: NWC_ATTN=1, or the GPU with NWC_GEMM=bf16 (NWC_ATTN=0: never) */
 nt nwc_attn_bwd(const nt_node *f, nt dO);
 nt nwc_quant_store(nt x, int fmt, uint64_t seed);
+/* NWC_PREC=search (prec.c): each place NWC_ACT would store a tensor is a site (its OP_QUANT's a[4] = the site's number from
+   1, a[5] = 1 a gradient's), and so is each direct conv's weight operand (OP_CONV's a[4]; its gradients' convs carry it too);
+   at the step's end the graph is rewritten in place to each site's format: a stored one, none (f32, readers read the input),
+   or for a weight a[5] = NWC_W_* */
+enum { NWC_W_DEF, NWC_W_BF16, NWC_W_F32 };   /* e4m3 on the block-scaled mma when the input is MX, else bf16; bf16 mma; f32 FMA */
+int nwc_prec_on(void);
+/* the step's graph with each site's format (searched, or cached per graph key); the roots to run (malloc'd) */
+nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets);
+nt_node *const *nwc_step_nodes(size_t *n);   /* the open step's nodes, in creation order */
+void *nwc_prec_plain(int nr, nt_node **roots);   /* every site f32 until nwc_prec_undo (nt_read's graph break) */
+void nwc_prec_undo(void *);
+void nwc_prec_reset(void);                        /* nt_free_all: the choices kept in memory forgotten */
+const char *nwc_prec_last(int *searches);         /* tests: the last step's choice, the searches run so far */
 
 enum { NWC_F_VAL = 1, NWC_F_H = 2, NWC_F_D = 4, NWC_F_R = 8 };   /* F_R: the replicas' copies equal replica 0's (dp.c) */
 /* dp.c: data parallel replicas */
@@ -115,6 +128,7 @@ void nwc_dp_free_node(nt_node *);
 /* ref.c: realise the given nodes (and everything they need) with the reference interpreter, in double */
 void nwc_ref_run(int n, nt_node *const *roots);
 uint64_t nwc_hash(uint64_t seed, uint64_t i);
+void nwc_ref_quant_store(const nt_node *q, const double *x, double *o);   /* x stored as the OP_QUANT q (a[0..2]) stores it */
 double nwc_quant(double v, int fmt);   /* one value to bf16, f16, e4m3 or e5m2 (round to nearest) */
 
 /* tests: NWC_TEST(name) after "static int test_name(void)" (0 = pass, NWC_SKIP = skipped, prints why) */
