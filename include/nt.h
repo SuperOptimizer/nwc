@@ -101,6 +101,14 @@ nt nt_matmul(nt a, nt b);   /* [..., M, K] x [..., K, N]; batch axes broadcast; 
 /* x [N][Ci][spatial nd], w [Co][Ci / groups][k nd]; nd = rank - 2 in 1..3; per spatial axis stride, padding (both sides)
    and dilation; null arrays mean 1, 0, 1 */
 nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int groups);
+/* Block sparsity (submanifold-style masking): between nt_sparse_begin and nt_sparse_end (or the step's end) every 3D conv's
+   output is multiplied by the block mask at its resolution: mask [N][1][ceil(base / block)..] (f32, nonzero = active) over a
+   base volume base[3] (the net's input); a conv whose output is base x 2^-k (or x 2^k) gets the mask with blocks of
+   block x 2^-k voxels, max-pooled when that is under a voxel. The masked value is part of the graph (ref, CPU, gradients all
+   see y * mask); the GPU's direct conv skips the tiles of inactive blocks (their sums are 0) and runs only its epilogue there. */
+void nt_sparse_begin(nt mask, int block, const int64_t base[3]);
+void nt_sparse_end(void);
+nt nt_block_mask(nt x, int block, double below);   /* [N][1][ceil(d / block)]..: 1 where a block of x (any channel) has a value > below */
 
 /* ---- memory ---- */
 /* the device memory a step may use (arena and parameters), bytes; 0 none (default: NWC_VRAM, e.g. 6G). A step that does not fit

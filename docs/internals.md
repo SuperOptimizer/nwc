@@ -159,6 +159,33 @@ statistics the result equals one whole-volume step (`nwc test tile_infer tile_za
   8 GB budget: arena 7.8 GB, 30 buffers recomputed, 41 offloaded (6.4 GB pinned host), 6.4 s a step (NWC_TUNE=0). P128: 2.65 GB
   unplanned at 268 ms a step; under 1 GB, 0.98 GB at 1150 ms (offload copies dominate over WSL's PCIe).
 
+## Spatial sparsity
+
+Scroll volumes are mostly masked air (value 0). Two levels skip it (`src/tile.c`, `src/graph.c`, `src/conv_cu.c`; tests
+`nwc test sparse_conv sparse_tile`; `examples/sparsevol.c` measures on real volumes).
+
+**Tiles** (`nt_infer_volume`): `opts.mask_zarr` (a coarse array over the whole input: an OME-Zarr pyramid's level, `<vol>/5`) or
+`opts.mask` (host, any resolution) marks occupancy; a coarse voxel covers ceil(shape / mask shape) voxels. The mask is dilated
+by `mask_dilate` coarse voxels (default 1); a tile is skipped when every coarse voxel its whole input (valid core plus the
+net's halo, so the receptive field is covered) touches is 0. Skipped tiles are never read nor run. `skip_below` also skips,
+after reading, tiles whose input is all <= `below`. A skipped tile's outputs are 0 (`NT_EMPTY_ZERO`) or the net's response to
+a tile of zeros (`NT_EMPTY_NET`, run once): the latter is bit for bit what the dense run computes there, so with an exact mask
+the result equals dense. `nt_zarr_write` leaves all-zero chunks unwritten (they read as the fill value 0).
+
+**Blocks** (`nt_sparse_begin(mask, block, base)`): until `nt_sparse_end` (or the step's end) every 3D conv's output is
+multiplied by the block mask at its resolution: a conv at base x 2^-k gets blocks of block x 2^-k voxels, or the mask
+max-pooled where that is under a voxel; other resolutions are left dense. Semantics are "masked" (sparse-conv libraries'
+submanifold convs with block granularity): the product is in the graph, so the reference, the CPU, gradients and norms all see
+y * mask (a norm's statistics include the zeros of inactive blocks; an active block's halo reads its inactive neighbours'
+masked values, not the dense ones). On the GPU the direct conv (forward form, bf16 / mx / f32) reads the mask and a block of
+threads whose output tile meets no active block skips staging and the mma loop: its sums are 0 and only the epilogue runs.
+When the blocks are whole tiles (multiples of 8 voxels; the plan keeps TZ a divisor) the masking MUL is the conv's output
+itself and is dropped from the consumers' expressions (`lower.c mask_exact`). Inactive tiles still launch and store their
+epilogue, and elementwise kernels, norms and the data / weight gradients stay dense (no compacted tile list yet).
+`NWC_NO_SPARSE=1` computes the same masked graph without skipping (the test's exactness check). In `nt_infer_volume`,
+`opts.block` > 0 sets the mask per tile from the input (a block active where any voxel > `below`, dilated by `block_dilate`
+blocks) and fills the outputs of inactive blocks as `empty` says; it is approximate (masked semantics), not equal to dense.
+
 ## Data parallel (NWC_DEVICES)
 `NWC_DEVICES=n` (or `nt_set_devices(n)`, n <= 8) trains n replicas of each step, replica r on GPU r mod the device count
 (`src/dp.c`). The step is built at one replica's batch: `nt_input_split` takes the global batch and gives replica r its rows;

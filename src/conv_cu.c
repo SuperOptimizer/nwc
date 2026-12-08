@@ -51,6 +51,7 @@ static int sms(void)
 typedef struct {
     int wg, bf, mx;              /* mx: e4m3 x e4m3 block-scaled mma (kern dmx), else as bf */
     int qo;                      /* the output a stored format the epilogue writes (kern qo) */
+    int msk, mblk;               /* block sparsity with blocks of whole tiles (lower.c mask_exact): the blocks' z extent */
     int sq;                      /* the input an expression the staging rounds to e4m3 (3) / e2m1 (4) blocks (kern dmx 3, 4): mx only */
     int64_t N, Ci, Co, X[3], O[3], K[3], P[3];
     int T, TZ, TY, TX, R;        /* taps; the voxel tile; its rows of TX voxels */
@@ -69,6 +70,7 @@ typedef struct {
 static int plan_ok(const dplan *c)
 {
     if (c->sq && !c->mx) return 0;
+    if (c->msk && !c->wg && (c->mblk % c->TZ || c->TY != 8 || c->TX != 8)) return 0;   /* (block sparsity: a tile within a block) */
     if (c->smem > 99 * 1024 || c->nthr > 1024 || c->nthr < 32 || c->ST < 1 || c->ST > 2 || c->MB < 1 || c->MB > 4) return 0;
     /* a stored output: each block of channels (32, or all of them up to 32) within one warp's tiles */
     if (c->qo && c->qo != ST_BF16 && !c->wg && !((c->Co > 32 && c->BM % 32 == 0 && c->MT % 2 == 0) || (c->WM == 1 && c->cbm == 1))) return 0;
@@ -95,6 +97,7 @@ static void plan(const kern *k, dplan *c)
     const char *e = getenv("NWC_GEMM");
     c->wg = (int)d[0], c->bf = e && !strcmp(e, "bf16") && !k->dfma, c->mx = k->dmx, c->sq = k->dmx >= 3 ? k->dmx : 0;
     c->qo = k->kind == K_CONV ? k->qo : 0;
+    c->msk = k->kind == K_CONV && k->msk && k->mblk[0] % 8 == 0 && k->mblk[1] % 8 == 0 && k->mblk[2] % 8 == 0, c->mblk = (int)k->mblk[0];
     if (c->qo && (!c->bf || c->wg)) nwc_fail("conv: a stored output needs the bf16 forward form");
     c->N = d[1], c->Ci = d[2], c->Co = d[3];
     for (int i = 0; i < 3; i++) c->X[i] = d[4 + i], c->O[i] = d[7 + i], c->K[i] = d[10 + i], c->P[i] = d[13 + i];
@@ -477,6 +480,25 @@ static void tile_of(sbuf *b, const dplan *c, const char *t)
     sb(b, "    const int64_t n = bt;\n");
 }
 
+/* act: the block's tile meets an active block of the mask (nt_sparse_begin; always without one). An inactive tile skips its
+   sums (0) and runs only the epilogue: its output is multiplied by the mask's 0 after */
+static void mask_act(sbuf *b, const kern *k, const dplan *c)
+{
+    if (!k->msk) {
+        sb(b, "    const int act = 1;\n");
+        return;
+    }
+    const int ext[3] = {c->TZ, c->TY, c->TX};
+    static const char *const nm[3] = {"z", "y", "x"};
+    sb(b, "    int act = 0;\n    {\n");
+    for (int a = 0; a < 3; a++)
+        sb(b, "        const int l%s = %s0 / %lld, h%s = (%s0 + %d - 1 < %lld ? %s0 + %d - 1 : %lld) / %lld;\n", nm[a], nm[a], (long long)k->mblk[a], nm[a],
+           nm[a], ext[a], (long long)c->O[a], nm[a], ext[a], (long long)c->O[a] - 1, (long long)k->mblk[a]);
+    sb(b, "        for (int bz = lz; bz <= hz && bz < %lld; bz++)\n            for (int by = ly; by <= hy && by < %lld; by++)\n"
+          "                for (int bx = lx; bx <= hx && bx < %lld; bx++) act |= b%d[((n * %lldll + bz) * %lld + by) * %lld + bx] != 0.f;\n    }\n",
+       (long long)k->mnb[0], (long long)k->mnb[1], (long long)k->mnb[2], k->msk - 1, (long long)k->mnb[0], (long long)k->mnb[1], (long long)k->mnb[2]);
+}
+
 static void emit_pack(sbuf *b, const jprog *p, int ki, const dplan *c)
 {
     const kern *k = &p->k[ki];
@@ -758,6 +780,7 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    extern __shared__ uint32_t xs[];\n");
     sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, g = l >> 2, t = l & 3, wm = w %% %d, wn = w / %d;\n", c->WM, c->WM);
     tile_of(b, c, "blockIdx.x");
+    mask_act(b, k, c);
     sb(b, "    const int cb = blockIdx.y, r0 = wn * %d, rz = r0 / %d, ry = r0 %% %d;\n", c->NT, c->TY, c->TY);
     /* ldmatrix x4: matrix m = l >> 3 is n tile (m >> 1) of the pair, k half (m & 1); row l & 7 the voxel */
     sb(b, "    const uint32_t lb0 = (uint32_t)__cvta_generic_to_shared(xs) + (uint32_t)((((rz * %d + ry + (l >> 4 & 1)) * %d + (l & 7)) * %d + (l >> 3 & 1) * 4) * 4);\n",
@@ -766,6 +789,7 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
        (long long)(c->T * KC));
     for (int i = 0; i < c->MT; i++)
         for (int j = 0; j < c->NT; j++) sb(b, "    float d%d_%d_0 = 0.f, d%d_%d_1 = 0.f, d%d_%d_2 = 0.f, d%d_%d_3 = 0.f;\n", i, j, i, j, i, j, i, j);
+    sb(b, "    if (act) {\n");
     if (c->ST == 2) fst_all(b, p, k, c, "0", "xs", 4);
     sb(b, "    for (int c0 = 0, it = 0; c0 < %lld; c0 += %d, it++) {\n", (long long)c->Cip, c->CK);
     sb(b, "        __syncthreads();\n");
@@ -797,7 +821,7 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
         sb(b, "        }\n");
         for (; c->ST == 2 && ps < pl && (ps * G / NI + lag <= gi || gi == G - 1); ps++) fst_el(b, p, k, c, "c1", "xn", ps, 2, 8);
     }
-    sb(b, "    }\n");
+    sb(b, "    }\n    }\n");
     fwd_epilogue(b, p, k, c);
 }
 /* mx with an input stored e2m1 (NWC_ACT=mx4; cl a multiple of 8): every e2m1 value is an e4m3 one under the same block scale, so
@@ -908,6 +932,7 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    extern __shared__ uint32_t xs[];\n");
     sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, g = l >> 2, t = l & 3, wm = w %% %d, wn = w / %d;\n", c->WM, c->WM);
     tile_of(b, c, "blockIdx.x");
+    mask_act(b, k, c);
     sb(b, "    const int cb = blockIdx.y, r0 = wn * %d, rz = r0 / %d, ry = r0 %% %d, pb = (rz * %d + ry) * %d + g;\n", c->NT, c->TY, c->TY, c->PY, c->PX);
     sb(b, "    const int64_t f0 = (int64_t)(cb * %d + wm * %d) * %lld;\n", c->BM / 16, c->MT, (long long)(c->T * KC));
     sb(b, "    const uint32_t xs0 = (uint32_t)__cvta_generic_to_shared(xs);\n");
@@ -949,6 +974,7 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
             sb(b, "%*sif (%sthreadIdx.x + %d < %d) ((uint8_t *)xs)[%s + %d + threadIdx.x + %d] = (uint8_t)sc%d;\n", ind, "", cond,      \
                j * c->nthr, NPOS, bo, NPOS * c->SW * 4, j * c->nthr, j);                                                               \
     } while (0)
+    sb(b, "    if (act) {\n");
     if (c->ST == 2) {
         sb(b, "    {\n");
         MX_COPY("0", "0u", 8);
@@ -1000,7 +1026,7 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
 #undef MX_COPY
 #undef MX_SCLOAD
 #undef MX_SCSTORE
-    sb(b, "    }\n");
+    sb(b, "    }\n    }\n");
     fwd_epilogue(b, p, k, c);
 }
 
@@ -1013,12 +1039,13 @@ static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, cg = w %% %d, r = w / %d * 32 + l, rz = r / %d, ry = r %% %d;\n", c->NG,
        c->NG, c->TY, c->TY);
     tile_of(b, c, "blockIdx.x");
+    mask_act(b, k, c);
     sb(b, "    const int cb = blockIdx.y;\n");
     sb(b, "    const float4 *wf = (const float4 *)b%d + ((int64_t)cb * %lld + cg * %d) / 4;\n", k->aux, (long long)(c->Cip * c->T * c->BM), CPT);
     sb(b, "    const float *xr = xs + rz * %d + ry;\n", c->PS);
     for (int j = 0; j < CPT; j++)
         for (int x = 0; x < c->TX; x++) sb(b, "    float a%d_%d = 0.f;\n", j, x);
-    sb(b, "    for (int c0 = 0; c0 < %lld; c0 += %d) {\n", (long long)c->Cip, c->CK);
+    sb(b, "    if (act)\n    for (int c0 = 0; c0 < %lld; c0 += %d) {\n", (long long)c->Cip, c->CK);
     sb(b, "        __syncthreads();\n");
     const int npos = c->PZ * c->PY * c->PX;
     if (cl_plain(p, k) >= 0 && c->CK % 4 == 0) {

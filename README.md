@@ -49,6 +49,7 @@ All in `include/nt.h` unless noted; read its comments for signatures.
 | data (`nt_data.h`) | local zarr v2/v3 rank-3 arrays (raw, zstd, blosc, zlib/gzip; no sharding): `nt_arr_open/read/input`; `nt_sampler_*` keeps N slots of random mask-centred crops filled by a thread pool, deterministic in (seed, crop index); `nt_zarr_write` |
 | checkpoints | `nt_save` / `nt_load` (nwc's format) and `nt_save_safetensors` / `nt_load_safetensors`, by tensor name; `_opt` forms also keep the optimiser state |
 | inference | `nt_infer_volume(net, ctx, &opts)` runs a net over a zarr or host volume tile by tile (below); `nt_net_field` is the analysis alone |
+| sparsity | `nt_infer_volume` options `mask_zarr` (a pyramid level) / `mask` + `mask_dilate`, `skip_below`, `empty`, `block`: empty tiles unread and unrun, block-sparse convs inside tiles; `nt_sparse_begin(mask, block, base)` / `nt_sparse_end`, `nt_block_mask`: every 3D conv's output masked by a block mask, the direct conv skipping inactive tiles ([docs/internals.md](docs/internals.md#spatial-sparsity)); `examples/sparsevol` measures it on a real volume |
 | memory | `nt_set_vram(bytes)` / `NWC_VRAM`; `nt_mem_last()` |
 
 Whole-volume inference (`src/tile.c`): the net is built on small probes and every node's input interval is propagated
@@ -139,6 +140,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_ACT_AT=in` | round low-precision operands at each consumer instead of at the producer (default) |
 | `NWC_NO_GEMM` | f32 convs / matmuls not lowered to the GEMM kernel (tests) |
 | `NWC_NO_DCONV=1` | GPU: implicit GEMM instead of the direct conv |
+| `NWC_NO_SPARSE=1` | GPU: block-masked convs (`nt_sparse_begin`) computed in full, no tiles skipped |
 | `NWC_NO_CL=1` | GPU: row-major buffers instead of channels-last |
 | `NWC_NO_GNFUSE=1` | GPU: group-norm sums as their own reductions, not in the conv epilogue |
 | `NWC_NO_MXMMA=1` | GPU: bf16 mma on decoded fp8 input instead of block-scaled mma |

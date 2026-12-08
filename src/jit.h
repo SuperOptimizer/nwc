@@ -94,6 +94,9 @@ typedef struct {
     int sxl;                          /* CONV, dmx 3 / 4: its expression's one stored (MX, channels-last) load at the input's own
                                          position and channel, node + 1: staged 8 channels a vector load (0: per element) */
     int64_t stg[3];
+    int msk;                          /* CONV forward form: a block mask's slot + 1 (nt_sparse_begin; 0 none): tiles of blocks where it
+                                         is 0 skip their sums; mblk the blocks' extent in output voxels, mnb the mask's extent */
+    int64_t mblk[3], mnb[3];
     /* a shift slot [N][shg] the epilogue's shifted sums read (the first value any block stores for the group, so a group's
        variance does not cancel: lower.c add_m2): shs1 its slot + 1 (0: none), shx the index token of its load in the summands, shf
        the value to take it from (the summands' operand, an expression of the output value) */

@@ -391,7 +391,16 @@ static char *tune_path(const char *key)
     return path;
 }
 
+static void tune_conv1(jprog *p, int i, void **scratch, const struct cudaDeviceProp *dp);
+/* a block-masked conv (nt_sparse_begin) is tuned as the dense one (the scratch mask would make every tile inactive) */
 static void tune_conv(jprog *p, int i, void **scratch, const struct cudaDeviceProp *dp)
+{
+    const int msk = p->k[i].msk;
+    p->k[i].msk = 0;
+    tune_conv1(p, i, scratch, dp);
+    p->k[i].msk = msk;
+}
+static void tune_conv1(jprog *p, int i, void **scratch, const struct cudaDeviceProp *dp)
 {
     kern *k = &p->k[i];
     int vals[8][8];

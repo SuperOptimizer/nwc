@@ -50,6 +50,7 @@ int nt_zarr_write(const char *dir, const int64_t shape[3], const int64_t chunk[3
  * thread while the device computes the previous tile), keeps only each tile's outputs whose field lies inside it (or at the
  * volume's border) and blends overlaps. Without whole-input statistics the result equals the net run on the whole volume. */
 enum { NT_BLEND_CONST, NT_BLEND_GAUSS };
+enum { NT_EMPTY_ZERO, NT_EMPTY_NET };
 typedef struct {
     int cin;                  /* input channels */
     nt_arr **arr;             /* one rank-3 array per input channel (read as f32), or null */
@@ -66,7 +67,24 @@ typedef struct {
     int verbose;
     int plan_only;            /* no input needed: choose the tile, run one tile of zeros (compiles the tile program, which nt_freeze_begin
                                  records) and return; the volume's `shape` is given */
+    int64_t box[6];           /* a region of the arrays: z y x d h w (d 0: all of them) */
+    /* sparsity (docs/internals.md "Spatial sparsity"): tiles whose input is empty are not run (with a mask, not read either) */
+    const char *mask_zarr;    /* occupancy: a coarse array over the whole arrays, 0 = empty (an OME-Zarr pyramid level: "<vol>/5") */
+    const uint8_t *mask;      /* or a host mask [mask_shape] (any resolution: a voxel covers ceil(shape / mask_shape) voxels) */
+    int64_t mask_shape[3];
+    int mask_dilate;          /* coarse voxels the mask grows by (0: 1; negative: none); a tile is skipped when its whole input
+                                 (valid core and halo) meets only empty coarse voxels */
+    int skip_below;           /* 1: also skip tiles whose input, once read, is all <= below */
+    double below;
+    int empty;                /* skipped outputs: NT_EMPTY_ZERO (default) 0; NT_EMPTY_NET the net's response to a zero tile */
+    int block;                /* > 0: block-sparse convs inside a tile (nt_sparse_begin), blocks of this many input voxels, active
+                                 where the input has a value > below, grown by block_dilate blocks (0: 1; negative: none);
+                                 outputs of inactive blocks are filled as `empty` says */
+    int block_dilate;
     /* results */
+    int64_t tiles_skipped;    /* tiles not run (mask or skip_below) */
+    double block_frac;        /* block > 0: the fraction of active blocks over the tiles run */
+    double total_s;           /* the whole call, reading and writing included */
     int cout, exact;          /* exact: no whole-input statistics, so the tiles give the whole-volume result */
     int64_t out_shape[3], scale_num[3], scale_den[3];   /* output = input x num / den along each axis */
     int64_t valid_lo[3], valid_hi[3];                   /* a tile's valid outputs: [lo, hi] of its output extent (tile_used x scale) */

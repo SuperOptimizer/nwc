@@ -57,6 +57,9 @@ typedef struct nt_node {
     void *xbuf;               /* a step node realised by a compiled program (nt_read): its buffer */
     int xdev;                 /* xbuf is device memory */
     void *rep;                /* PARAM: the copies of replicas 1.. (dp.c) */
+    struct nt_node *smask;    /* CONV under nt_sparse_begin: its block mask [N][1][nb][nb][nb] (not an edge: the conv's one user, a
+                                 MUL by the mask upsampled, reads it); the direct conv skips the blocks' tiles where it is 0 */
+    int sblk[3];              /* ... the blocks' extent in output voxels */
 } nt_node;
 
 /* graph.c */
