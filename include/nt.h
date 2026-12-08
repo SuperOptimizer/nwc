@@ -233,16 +233,22 @@ typedef struct {
 nt nt_aug(nt x, nt labels, uint64_t seed, const nt_aug_cfg *cfg, nt *labels_out);
 
 typedef struct {
-    int kind;   /* NT_SGD, NT_ADAMW, NT_MUON */
+    int kind;   /* NT_SGD, NT_ADAMW, NT_MUON, NT_NORMUON */
     double adam_lr;             /* NT_MUON: lr of the AdamW fallback (parameters of rank < 2; betas, eps use the fields below) */
     double lr, momentum, beta1, beta2, eps, wd;
     int n;
-    nt *p, *m, *v;
+    nt *p, *m, *v, *r;          /* r: NT_NORMUON's per-matrix EMA of |g|_F^2 */
     int64_t t;
 } nt_opt;
 /* NT_MUON: parameters of rank >= 2 get Muon (nesterov momentum = `momentum`, default 0.95, Newton-Schulz, decoupled wd, lr);
-   the rest AdamW with adam_lr */
-enum { NT_SGD, NT_ADAMW, NT_MUON };
+   the rest AdamW with adam_lr.
+   NT_NORMUON: ultra's NorMuon (~/trex-deps/ultra src/opt.c, kind 1; NETSPEC 6), a relative step for weight-standardised convs.
+   Matrices (rank >= 2, [Co][K], Co <= K): nesterov momentum 0.95, x / (|x|_F + 1e-7), 5 Newton-Schulz iterations, rows divided by
+   sqrt of the EMA (0.95, no bias correction) of their mean square, rescaled to element RMS 1 over the non-zero rows, row c times
+   the population std of weight row c, the matrix times q = min(1, 0.05 |x|_F / sqrt(vhat)), vhat the bias-corrected EMA (beta2)
+   of |g|_F^2; p -= lr u, so lr is the update / weight ratio per step. Other parameters: Adam (no wd) with adam_lr.
+   Init sets beta2 = 0.99 (ultra's) for it. */
+enum { NT_SGD, NT_ADAMW, NT_MUON, NT_NORMUON };
 void nt_opt_init(nt_opt *, int kind, int n, const nt *params);   /* defaults: lr 1e-3, momentum 0, betas .9 .999, eps 1e-8, wd 0 */
 void nt_opt_step(nt_opt *, const nt *grads);                     /* builds the update as nt_assign of each parameter */
 void nt_opt_free(nt_opt *);
