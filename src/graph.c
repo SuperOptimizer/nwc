@@ -88,6 +88,7 @@ void nt_step_begin(void)
 {
     if (nwc_cur.open) nwc_fail("nt_step_begin: a step is already open");
     nwc_cur.open = 1, qseq = 0;
+    nwc_ht_step_begin();
 }
 
 void nt_step_end(void)

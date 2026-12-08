@@ -82,7 +82,7 @@ static void plan(const kern *k, dplan *c)
     static const int dv0[8];
     const int *dv = k->kind == K_CONV ? k->dv : dv0;
     const char *e = getenv("NWC_GEMM");
-    c->wg = (int)d[0], c->bf = e && !strcmp(e, "bf16"), c->mx = k->dmx;
+    c->wg = (int)d[0], c->bf = e && !strcmp(e, "bf16") && !k->dfma, c->mx = k->dmx;
     c->N = d[1], c->Ci = d[2], c->Co = d[3];
     for (int i = 0; i < 3; i++) c->X[i] = d[4 + i], c->O[i] = d[7 + i], c->K[i] = d[10 + i], c->P[i] = d[13 + i];
     c->T = (int)(c->K[0] * c->K[1] * c->K[2]);
