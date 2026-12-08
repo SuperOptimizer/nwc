@@ -159,6 +159,7 @@ nt nt_weight_std(nt w, nt gain, double eps)
 
 nt nt_attention(nt q, nt k, nt v, nt mask)
 {
+    if (nwc_attn_fused(q, v)) return nwc_attention(q, k, v, mask, 0, 0);
     nt s = nt_muls(nt_matmul(q, nt_transpose(k, -1, -2)), 1.0 / sqrt((double)nt_dim(q, -1)));
     if (mask) s = nt_add(s, mask);
     return nt_matmul(nt_softmax(s, -1), v);

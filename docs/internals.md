@@ -65,6 +65,47 @@ decoded input); everything else decodes to bf16 / f32 in staging. At 64^3 x 64 c
 take 0.71 ms (bf16: 1.0); the weight gradient decodes (1.7 ms, f32 input 1.5) and each store is an extra pass (0.26 ms), so
 whole steps are no faster yet. tinyconv's loss at step 60: 0.1059 f32, 0.1060 fp8, 0.1060 mx4.
 
+Block-scaled fp4 (wf/lowprec2): an mx4 input (cl a multiple of 8, so a position's codes are 4-byte aligned for the copies)
+runs `mma.m16n8k64.kind::mxf4.block_scale.scale_vec::2X` (e2m1 x e2m1, two ue8m0 scales a row / column for the 64-channel
+chunk, bytes 0 / 1 for channels 0-31 / 32-63), where it used to be widened onto the e4m3 path. The stored nibbles and both
+block scales are staged as they are (a position is the same 32 bytes as fp8's, now 64 channels), and the weights are rounded
+to e2m1 per 32 input channels by their packing kernel (`emit_pack_mx4`: lane 4g + k/8 of register (k >> 5) 2 + (row >> 3),
+nibble k & 7). act_quant's mx4 weights are on the e2m1 grid, so the compiled nets equal the reference exactly. convbench P=128
+forward / data gradient, RTX 5080 (RunPod pod), before -> after: 16 ch 1.00 -> 0.85 ms, 32 ch 2.27 -> 1.61, 64 ch 6.30 ->
+3.41 (136 TFLOP/s). The pod's driver (CUDA 13.0) reads PTX up to 9.0 and mcc writes 9.1: microc's `MCUDA_PTXDOWN=1`
+rewrites the version (branch nwc/lowprec2).
+
+Native fp8 weight gradient: not done, after measuring that it cannot pay. With its bf16 mma replaced by one integer op
+(the staging, loads and stores unchanged) the weight-gradient kernel at P=128 goes 7.97 -> 6.82 ms (fp8 input, 64 ch), 2.58
+-> 2.28 (32 ch), 1.08 -> 1.05 (16 ch): the mma is at most 15% of it. An e4m3 mma would save about half of that and needs
+operands requantised along the voxels (x's blocks run along the channels) with a scale per channel and tile, an extra pass
+through shared memory and a barrier; the kernel is bound by staging (decoding fp8 costs more than reading f32: 6.82 vs
+6.65 ms with the stub).
+
+Flash attention (`src/attn_cu.c`, OP_ATTN / OP_ATTN_BWD): with `NWC_GEMM=bf16` on the GPU (or `NWC_ATTN=1` anywhere; `=0`
+off) `nt_attention` with head dims up to 128 becomes one node `nwc_attention(q, k, v, mask, causal, window)`, its output
+[.., Sq, Dv + 1] (the last column the row's natural-log log-sum-exp, sliced off). Its backward is one OP_ATTN_BWD node
+packing dq, dk, dv ([.., Sq D + Sk D + Sk Dv]); a mask that needs a gradient gets it through a materialised composite
+(P (dO v^T - rowsum(dO o)), P from the saved log-sum-exp). The reference evaluates both nodes in double; the CPU and the
+GPU under f32 run a scalar kernel (a task a query row; backward a dq row or a dk / dv row); bf16 runs the tensor-core
+kernels: forward a block of 4 warps a 64-query tile, q fragments in registers, per 64-key tile k and v staged as bf16 (their
+fused expressions evaluated in staging), S on m16n8k16, the mask expression evaluated per score, online softmax in base 2
+(-1e30 sentinels: the JIT's fast math), P from the accumulators straight into A fragments, o / l and the log-sum-exp at
+the end. Backward FA2 without atomics: key blocks (k, v in registers, walking query tiles: dV, dK) and query blocks
+(walking key tiles: dQ) in one launch. `NWC_ATTN_FP8=1`: an fp8 forward, q / k rows e4m3 with a scale each, v a scale a
+tile and transposed into shared memory in the order the accumulators give P in (P x 256 to e4m3), both products on the
+block-scaled m16n8k32; it staged through a bf16 scratch for the scales and was slower (vwt inference, NWC_ACT=fp8, 142.8
+-> 161.5 ms; dinovol 226.8 -> 237.2), so it is not the default. Nets, RTX 5080 (RunPod pod), NWC_GEMM=bf16, untuned, step
+min ms, before -> after (inference at the default patch, training at 64-voxel patches):
+
+| net | infer f32 act | infer fp8 act | train f32 act | train fp8 act |
+|---|---|---|---|---|
+| dinovol | 341.6 -> 239.4 | 338.7 -> 231.8 | 80.4 -> 73.6 | 88.8 -> 78.8 |
+| vwt | 252.6 -> 169.5 | 243.1 -> 145.1 | 82.9 -> 73.7 | 80.7 -> 71.2 |
+| villawind | 323.9 -> 170.9 | 314.4 -> 163.6 | 108.9 -> 94.7 | 108.4 -> 94.3 |
+| reader_v3 (convs only) | 82.0 -> 80.7 | 77.9 -> 79.4 | 272.0 -> 272.3 | 331.6 -> 332.5 |
+| dino3d (convs only) | 47.6 -> 46.6 | 40.2 -> 40.0 | 214.3 -> 217.8 | 204.7 -> 202.8 |
+
 Schedule search (GPU, `src/jit.c` `new_prog`): beyond each kernel's tile, a step's lowering has choices (`SC_*` in `src/jit.h`):
 the implicit GEMM instead of the direct conv for forward / data-gradient convs and for weight gradients, f32 FMA instead of
 bf16 mma for direct convs with 8 or fewer in or out channels, a conv's operand expression materialised by an elementwise
@@ -80,7 +121,7 @@ tinyconv, a 2-level GN U-Net at 64^3 x 16 with stride-2 down, trilinear up and c
 slower, FMA, materialised operands, row-major and unfused GN sums 3-20% slower), so steady-state times are unchanged
 (U-Net 7.2 ms, bench1 64 64 17-18.7 ms, 64 16 4.2-4.9 ms, tinyconv 0.80-0.88 ms, before and after, shared GPU); the search
 costs about 30 s once per new step (more while the winner's kernels are tuned the first time). A seventh bit, `SC_STORE`,
-turns off the recomputation below. Not done: a flash-attention kernel.
+turns off the recomputation below. Not done: the depth-to-space up-conv epilogue.
 
 Lowering changes with it: a reshape is index arithmetic by groups of axes whose extents multiply to the same (an axis of 1 is
 index 0), not a flatten and unravel of the whole shape; a pad along an axis of extent 1 reads index 0; a small function of the
@@ -285,8 +326,11 @@ The quantisation is placed at the producers (ufsm's dataflow; `NWC_ACT_AT=in`: t
 group norm reads (`nt_group_norm`, with or without a broadcast bias between) is stored by the conv's own epilogue (`kern qo`:
 the block maximum shuffled across the lanes that hold a block's channels, the group statistics summed from the stored values),
 and the norm + activation of stored tensors that feeds a direct conv is never written: fp8 / mx4 round it to MX blocks in the
-conv's staging (`nwc_act_staged`, kern dmx 3 / 4, profile name `mxf8q` / `mx4q`: 2 or 4 lanes a halo position, 8 channels each,
-the stored input read 8 codes a load) onto the block-scaled mma. The reference sees the same rounding as a stored OP_QUANT
+conv's staging (`nwc_act_staged`, kern dmx 3 / 4, profile name `mxf8q` / `mxf4q`: up to 4 (e4m3) or 8 (e2m1) lanes a halo
+position, 8 channels each, the stored input read 8 codes a load) onto the block-scaled mma: e4m3 on `kind::mxf8f6f4`, e2m1
+written as the stored nibbles lie (a lane a word, lanes 0-3 / 4-7 the 64-channel chunk's two scales) onto `kind::mxf4` with
+e2m1 weights, as a stored mx4 input (`NWC_MXF4=0`: both widened to e4m3 codes onto the e4m3 mma with e4m3 weights, `mx4f8` /
+`mx4q`). The reference sees the same rounding as a stored OP_QUANT
 (bit exact), the weight gradient reads the unrounded expression (bf16 mma, as without NWC_ACT). Backward, the data gradient of
 such an operand is stored by its conv's epilogue, and the output gradient computed from stored tensors is rounded (stochastically
 under `NWC_ACT_SR=1`) in the data-gradient conv's staging when it reads one stored tensor; one reading several (a group norm's
@@ -295,8 +339,7 @@ gradient) gets a store kernel. Group-norm sums over a channels-last stored tenso
 three integer operations, not a compare chain (the mx4-staged forward 32x32 at 128^3: 3.55 -> 2.46 ms). On an RTX 5060 Ti
 (untuned, min ms, main -> this): ufsm's `bench_f4conv` chain as `convbench -g P C` (docs/convbench.md) at 128^3 x 32 fp8 31.0
 -> 21.5, mx4 32.7 -> 19.0; netbench train steps ufsm_tiny fp8 127.8 -> 110.2, mx4 136.7 -> 110.0, ultra fp8 174.0 -> 161.1,
-mx4 219.6 -> 171.4 (ufsm: ufsm_tiny 31 ms fp8). Not done: fp4 x fp4 mma (`kind::mxf4`, needs e2m1 weights) and a native fp8
-weight gradient (tried on the laptop 5080: 1.6-2.4 ms against bf16's 1.3 at 64^3 x 64, its per-32-voxel requantising
+mx4 219.6 -> 171.4 (ufsm: ufsm_tiny 31 ms fp8). Not done: a native fp8 weight gradient (tried on the laptop 5080: 1.6-2.4 ms against bf16's 1.3 at 64^3 x 64, its per-32-voxel requantising
 staging costing more than the mma saves).
 tinyconv's loss at step 60 (5060 Ti): 0.1059 f32, 0.1060 fp8, 0.1075 mx4 (e2m1 on the block-scaled mma, its weights rounded
 to e4m3; `NWC_ACT_SR=1` 0.1061).

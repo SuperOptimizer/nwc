@@ -69,6 +69,22 @@ Min wall ms of convbench at P=128 over 3-4 alternating runs (the GPU is shared, 
 | 32 | 3.05 / 2.85 / 3.48 -> 2.68 / 2.85 / 2.58 | 7.19 / 7.27 / 11.39 -> 7.14 / 7.32 / 8.08 | 2.45 / 2.45 / 5.18 -> 2.23 / 2.35 / 4.54 |
 | 64 | 9.34 / 9.09 / 12.19 -> 9.03 / 8.46 / 9.65 | 25.7 / 26.7 / 49.6 -> 26.3 / 23.4 / 42.6 | 8.97 / 8.96 / 17.06 -> 5.54 / 5.42 / 16.32 |
 
+## Block-scaled fp4 mma (wf/lowprec2), P=128
+
+convbench min ms, NWC_GEMM=bf16, NWC_TUNE=0, on an RTX 5080 (desktop, RunPod pod; not the laptop of the tables above).
+mx4: before, the e2m1 input widened onto the m16n8k32 e4m3 mma; after, `mma.m16n8k64.kind::mxf4` (e2m1 x e2m1). Columns
+fwd / dgrad / wgrad; f32 and fp8 unchanged (within 1%).
+
+| C | f32 act | fp8 act | mx4 act before | mx4 act after |
+|---|---|---|---|---|
+| 16 | 0.73 / 0.73 / 0.66 | 0.84 / 0.84 / 1.08 | 1.00 / 1.00 / 1.07 | 0.85 / 0.86 / 1.08 |
+| 32 | 1.79 / 1.79 / 2.24 | 1.65 / 1.65 / 2.59 | 2.27 / 2.27 / 2.53 | 1.61 / 1.61 / 2.54 |
+| 64 | 5.39 / 5.40 / 7.10 | 3.83 / 3.84 / 8.00 | 6.30 / 6.30 / 8.03 | 3.41 / 3.40 / 7.99 |
+
+Against ufsm's MX-fp4 forward (the same op, plus its fused GN+SiLU and statistics): 16->16 0.468 ms, 32->32 0.673 ms
+(`bench_f4conv 128`, RTX 5080 laptop, above) against nwc mx4 0.85 / 1.61 here, so ufsm stays 1.8-2.4x ahead. ufsm's
+binary could not run on the pod: its mcuda writes PTX 9.1, which the pod's driver (CUDA 13.0) refuses.
+
 ## The GN+SiLU chain under NWC_ACT, `convbench -g P C`
 
 One training step of conv(silu(gn(conv(X, W0))), W1), ufsm's `bench_f4conv` dataflow: the first conv's epilogue stores its

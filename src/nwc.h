@@ -22,6 +22,9 @@ typedef enum {
     OP_ALLREDUCE,
     /* compute */
     OP_MATMUL, OP_CONV, OP_CONV_BWD_DATA, OP_CONV_BWD_WEIGHT,
+    /* attention as one node (nwc_attention): q, k, v[, mask] -> [.., Sq, Dv + 1], the last column the rows' log-sum-exp;
+       its gradient: q, k, v, the forward node, dO[, mask] -> [.., Sq D + Sk D + Sk Dv], dq | dk | dv a batch entry */
+    OP_ATTN, OP_ATTN_BWD,
     OP_COUNT
 } nwc_op;
 
@@ -35,9 +38,10 @@ typedef struct nt_node {
     int rank;
     int64_t shape[NT_MAXDIM];
     int nin;
-    struct nt_node *in[3];
+    struct nt_node *in[6];
     /* attributes by op: axes mask (SUM, AMAX, FLIP), perm (PERMUTE), start / lo in a, stop / hi in b (SLICE, PAD),
-       format (QUANT a[0]; a[1] axis + 1 of a stored format, a[2] its rounding seed), n (SCATTER_ADD a[0]), seed (RAND a[0]) */
+       format (QUANT a[0]; a[1] axis + 1 of a stored format, a[2] its rounding seed), n (SCATTER_ADD a[0]), seed (RAND a[0]),
+       ATTN*: a[0] 1 causal (key j <= query i), a[1] window radius + 1 (|i - j| <= radius; 0 none), a[2] 1 a mask */
     int64_t a[NT_MAXDIM], b[NT_MAXDIM];
     int cv[11];               /* CONV*: stride[3], pad[3] (both sides), dilation[3], groups, spatial axes */
     double c;                 /* CONST value */
@@ -96,6 +100,11 @@ int nwc_stored_fed(const nt_node *x, int grad);   /* (x itself stored counts) */
 nt nwc_act_staged(nt x, int grad);
 int nwc_is_stored(const nt_node *x);   /* a stored OP_QUANT, not a staged one */
 int nwc_conv_direct(const nt_node *conv);   /* an OP_CONV of a direct conv's shape (stride 1, ...) */
+/* softmax(q k^T / sqrt D + mask) v as one OP_ATTN node (q [.., Sq, D], k [.., Sk, D], v [.., Sk, Dv], batch axes broadcast;
+   mask additive, broadcast to [.., Sq, Sk], or null; causal: key j <= query i; win > 0: |i - j| < win) */
+nt nwc_attention(nt q, nt k, nt v, nt mask, int causal, int64_t win);
+int nwc_attn_fused(nt q, nt v);   /* nt_attention takes nwc_attention: NWC_ATTN=1, or the GPU with NWC_GEMM=bf16 (NWC_ATTN=0: never) */
+nt nwc_attn_bwd(const nt_node *f, nt dO);
 nt nwc_quant_store(nt x, int fmt, uint64_t seed);
 
 enum { NWC_F_VAL = 1, NWC_F_H = 2, NWC_F_D = 4, NWC_F_R = 8 };   /* F_R: the replicas' copies equal replica 0's (dp.c) */

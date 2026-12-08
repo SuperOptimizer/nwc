@@ -92,6 +92,10 @@ static int act_case(const char *fmt, int sr, int N, int Ci, int C1, int C2, int 
         if (t == 1 || t == 2) {
             const double s2 = exp2(floor(log2(sc * 2)));
             for (int64_t i = 0; i < nin[t]; i++) in[t][i] = (float)(nearbyint(in[t][i] / s2 * 16) / 8 * s2);
+            /* mx4: e2m1 grid values 2^s (the e2m1 mma rounds the weights to e2m1 per 32 input channels; a block whose largest
+               value is smaller scales by a smaller power of two, the grid times 2 for values up to 3 is on the grid) */
+            if (!strcmp(fmt, "mx4"))
+                for (int64_t i = 0; i < nin[t]; i++) in[t][i] = nwc_e2m1_dec(nwc_e2m1((float)(in[t][i] / s2 * 6))) * (float)(s2 / 4);
         }
     }
     setenv("NWC_ACT", fmt, 1);

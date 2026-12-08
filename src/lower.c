@@ -594,14 +594,15 @@ static void dconv_kernel(lw *L, nt_node *t, nt_node *sy)
         dc[13 + i] = bd ? W->shape[2 + i] - 1 - t->cv[3 + i] : t->cv[3 + i];
     }
     int v[10];
-    /* an input stored e4m3 meets weights the packing kernel rounds to e4m3 per 32 input channels (as bf16 rounds them), on the
-       block-scaled mma (NWC_GEMM=bf16; NWC_NO_MXMMA=1: dequantised to bf16) */
+    /* an input stored e4m3 (e2m1) meets weights the packing kernel rounds to e4m3 (e2m1) per 32 input channels, on the
+       block-scaled mma, dmx 1 (2); rounded so by the staging, dmx 3 (4) (NWC_GEMM=bf16; NWC_NO_MXMMA=1: dequantised to bf16) */
     const char *gm = getenv("NWC_GEMM"), *nm = getenv("NWC_NO_MXMMA");
     const int xs = L->slot[X->lix - 1];
     /* SC_FMA: a conv with a tiny channel count (a stem, a head) wastes most of a bf16 mma's 16 channels: f32 FMA instead */
     const int fma = (L->sched & SC_FMA) && gm && !strcmp(gm, "bf16") && !strcmp(mcuda_backend(), "gpu") && (dc[2] <= 8 || dc[3] <= 8);
-    const int sdt = xs >= 0 ? (int)p->slot[xs].dt : 0;   /* (e2m1 widened to e4m3 in staging: 2) */
+    const int sdt = xs >= 0 ? (int)p->slot[xs].dt : 0;
     const int sq = !wg && L->sq[X->lix - 1];   /* (the staging rounds it: 3 e4m3, 4 e2m1) */
+    /* (e2m1 stored: a position's codes 4-byte aligned, cl a multiple of 8, for the 4-byte copies) */
     const int dmx = sq ? 3 + (X->a[0] == NT_FMT_MX4)
                     : !fma && !wg && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) &&
                             (sdt == ST_MX8 || (sdt == ST_MX4 && p->slot[xs].cl % 8 == 0)) ? 1 + (sdt == ST_MX4) : 0;
@@ -949,6 +950,42 @@ static void qst_kernel(lw *L, nt_node *t)
     k->dc[0] = t->a[0], k->dc[1] = t->a[2], k->dc[2] = C, k->dc[3] = S;
 }
 
+/* attention: the operands' expressions at (batch entry, row, column); the batch entry split over the leading axes */
+static void attn_kernel(lw *L, nt_node *t)
+{
+    kern *k = L->k;
+    xpool *x = &k->p;
+    const int bwd = t->op == OP_ATTN_BWD;
+    nt_node *f = bwd ? t->in[3] : t;
+    const int r = f->rank;
+    const int64_t Sq = f->shape[r - 2], D = f->in[0]->shape[r - 1], Sk = f->in[1]->shape[r - 2], Dv = f->in[2]->shape[r - 1];
+    const int64_t B = prodd(f->shape, 0, r - 2);
+    k->kind = K_ATTN, k->rank = 1;
+    k->shape[0] = bwd ? B * (Sq + Sk) : B * Sq;
+    /* NWC_ATTN_FP8=1: the fp8 forward (slower than bf16 on the nets measured, so not the default) */
+    const char *a8 = getenv("NWC_ATTN_FP8");
+    const int f8 = !bwd && a8 && !strcmp(a8, "1");
+    const int64_t dc[9] = {B, Sq, Sk, D, Dv, f->a[0], f->a[1], bwd, f8};
+    memcpy(k->dc, dc, sizeof dc);
+    const int64_t ext[5] = {B, Sq, Sk, D, Dv};
+    int v[5], bi[NT_MAXDIM], ix[NT_MAXDIM];
+    for (int d = 0; d < 5; d++) k->p.vext[d] = ext[d], v[d] = x_var(x, d);
+    split(x, v[0], f->shape, r - 2, bi);
+    memcpy(ix, bi, sizeof ix);
+#define AT(n, node, a, b) (ix[r - 2] = (a), ix[r - 1] = (b), k->at[n] = expr(L, (node), ix, 0))
+    for (int i = 0; i < 7; i++) k->at[i] = -1;
+    AT(0, f->in[0], v[1], v[3]);
+    AT(1, f->in[1], v[2], v[3]);
+    AT(2, f->in[2], v[2], v[4]);
+    if (f->a[2]) AT(3, f->in[3], v[1], v[2]);
+    if (bwd) {
+        AT(4, f, v[1], v[4]);
+        AT(5, f, v[1], x_ci(x, Dv));
+        AT(6, t->in[4], v[1], v[4]);
+    }
+#undef AT
+}
+
 static void build_kernel(lw *L, nt_node *t, int out)
 {
     jprog *p = L->p;
@@ -1002,6 +1039,7 @@ static void build_kernel(lw *L, nt_node *t, int out)
         k->root = x_bin(x, B_MUL, expr(L, t->in[0], ia, 0), expr(L, t->in[1], ib, 0));
         break;
         }
+    case OP_ATTN: case OP_ATTN_BWD: attn_kernel(L, t); break;
     case OP_SCATTER_ADD: {
         nt_node *idx = t->in[0];
         k->kind = K_SCATTER, k->rank = idx->rank;
@@ -1140,6 +1178,9 @@ static void roofline(jprog *p)
         for (int s = 0; s < ns; s++) b += (double)nwc_slot_bytes(&p->slot[sl[s]]);
         k->rbytes = b;
         if (k->kind == K_GEMM) k->rmacs = (double)k->gb * (double)k->gm * (double)k->gn * (double)k->gk;
+        else if (k->kind == K_ATTN)   /* q k^T and p v (backward: those again and dP, dQ, dK, dV) */
+            k->rmacs = (double)k->dc[0] * (double)k->dc[1] * (double)k->dc[2] * (double)(k->dc[3] + k->dc[4]) * (k->dc[7] ? 2.5 : 1) *
+                       (k->dc[5] ? 0.5 : 1);
         else if (k->kind == K_CONV) {   /* N * Ci * Co * output voxels * taps */
             k->rmacs = (double)k->dc[1] * (double)k->dc[2] * (double)k->dc[3];
             for (int d = 0; d < 3; d++) k->rmacs *= (double)k->dc[7 + d] * (double)k->dc[10 + d];

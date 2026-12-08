@@ -178,6 +178,8 @@ static void conv_walk(const nt_node *t, const nt_node *x, const nt_node *w, cons
         }
 }
 
+static void attn_eval(const nt_node *t, double *o);
+static void attn_bwd_eval(const nt_node *t, double *o);
 static void eval(nt_node *t)
 {
     const int64_t n = nwc_numel(t);
@@ -287,8 +289,80 @@ static void eval(nt_node *t)
     case OP_CONV_BWD_DATA: conv_walk(t, t, t->in[1], x, nullptr, yv, xv, o, 1); break;     /* in: g, w; out: gx */
     case OP_CONV_BWD_WEIGHT: conv_walk(t, x, t, t->in[1], xv, nullptr, yv, o, 2); break;   /* in: x, g; out: gw */
     case OP_ALLREDUCE: memcpy(o, xv, (size_t)n * sizeof *o); break;   /* (one replica) */
+    case OP_ATTN: attn_eval(t, o); break;
+    case OP_ATTN_BWD: attn_bwd_eval(t, o); break;
     case OP_COUNT: break;
     }
+}
+
+/* attention (OP_ATTN, OP_ATTN_BWD): key j visible from query i */
+static int attn_vis(const nt_node *t, int64_t i, int64_t j)
+{
+    return !(t->a[0] && j > i) && !(t->a[1] && (i - j >= t->a[1] || j - i >= t->a[1]));
+}
+/* the scores s[j] of query i of batch entry b (scaled, masked; -inf where hidden) */
+static void attn_scores(const nt_node *f, int64_t b, int64_t i, double *s)
+{
+    const int r = f->rank;
+    const int64_t Sq = f->shape[r - 2], D = f->in[0]->shape[r - 1], Sk = f->in[1]->shape[r - 2];
+    const double *q = f->in[0]->val + (b * Sq + i) * D, *k = f->in[1]->val + b * Sk * D, sc = 1 / sqrt((double)D);
+    for (int64_t j = 0; j < Sk; j++) {
+        double a = 0;
+        for (int64_t d = 0; d < D; d++) a += q[d] * k[j * D + d];
+        s[j] = attn_vis(f, i, j) ? a * sc + (f->a[2] ? f->in[3]->val[(b * Sq + i) * Sk + j] : 0) : -INFINITY;
+    }
+}
+static void attn_eval(const nt_node *t, double *o)
+{
+    const int r = t->rank;
+    const int64_t Sq = t->shape[r - 2], Sk = t->in[1]->shape[r - 2], Dv = t->in[2]->shape[r - 1], B = nwc_numel(t) / (Sq * (Dv + 1));
+    double *s = malloc(sizeof(double) * (size_t)(Sk ? Sk : 1));
+    for (int64_t b = 0; b < B; b++)
+        for (int64_t i = 0; i < Sq; i++) {
+            attn_scores(t, b, i, s);
+            double m = -INFINITY, l = 0;
+            for (int64_t j = 0; j < Sk; j++) m = s[j] > m ? s[j] : m;
+            double *y = o + (b * Sq + i) * (Dv + 1);
+            if (m == -INFINITY) {   /* every key hidden: zeros */
+                y[Dv] = -INFINITY;
+                continue;
+            }
+            for (int64_t j = 0; j < Sk; j++) l += s[j] = exp(s[j] - m);
+            const double *v = t->in[2]->val + b * Sk * Dv;
+            for (int64_t j = 0; j < Sk; j++)
+                for (int64_t e = 0; e < Dv; e++) y[e] += s[j] / l * v[j * Dv + e];
+            y[Dv] = m + log(l);
+        }
+    free(s);
+}
+static void attn_bwd_eval(const nt_node *t, double *o)
+{
+    const nt_node *f = t->in[3];
+    const int r = f->rank;
+    const int64_t Sq = f->shape[r - 2], D = f->in[0]->shape[r - 1], Sk = f->in[1]->shape[r - 2], Dv = f->in[2]->shape[r - 1];
+    const int64_t B = nwc_numel(f) / (Sq * (Dv + 1)), W = Sq * D + Sk * D + Sk * Dv;
+    const double sc = 1 / sqrt((double)D);
+    double *s = malloc(sizeof(double) * (size_t)(Sk ? Sk : 1));
+    for (int64_t b = 0; b < B; b++) {
+        const double *q = f->in[0]->val + b * Sq * D, *k = f->in[1]->val + b * Sk * D, *v = f->in[2]->val + b * Sk * Dv;
+        double *dq = o + b * W, *dk = dq + Sq * D, *dv = dk + Sk * D;
+        for (int64_t i = 0; i < Sq; i++) {
+            const double *y = f->val + (b * Sq + i) * (Dv + 1), *g = t->in[4]->val + (b * Sq + i) * Dv;
+            if (y[Dv] == -INFINITY) continue;
+            attn_scores(f, b, i, s);
+            double Di = 0;
+            for (int64_t e = 0; e < Dv; e++) Di += g[e] * y[e];
+            for (int64_t j = 0; j < Sk; j++) {
+                const double p = exp(s[j] - y[Dv]);
+                if (!(p > 0)) continue;
+                double dp = 0;
+                for (int64_t e = 0; e < Dv; e++) dp += g[e] * v[j * Dv + e], dv[j * Dv + e] += p * g[e];
+                const double ds = p * (dp - Di) * sc;
+                for (int64_t d = 0; d < D; d++) dq[i * D + d] += ds * k[j * D + d], dk[j * D + d] += ds * q[i * D + d];
+            }
+        }
+    }
+    free(s);
 }
 
 static int by_id(const void *a, const void *b)
@@ -310,7 +384,7 @@ void nwc_ref_run(int n, nt_node *const *roots)
         if (t->op == OP_PARAM) { nwc_sync_val(t); continue; }
         if (t->val) continue;
         t->val = &mark;
-        if (nl == cap || top + 3 >= cap) {
+        if (nl == cap || top + 6 >= cap) {
             cap *= 2;
             stack = realloc(stack, cap * sizeof *stack), list = realloc(list, cap * sizeof *list);
             if (!stack || !list) nwc_fail("out of memory");

@@ -16,6 +16,7 @@ const char *const nwc_op_name[OP_COUNT] = {
     "reshape", "permute", "expand", "slice", "pad", "flip", "gather", "scatter_add",
     "allreduce",
     "matmul", "conv", "conv_bwd_data", "conv_bwd_weight",
+    "attn", "attn_bwd",
 };
 
 nwc_step nwc_cur;
@@ -769,5 +770,62 @@ nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g)
     nt in[2] = {x, g};
     nt_node *t = nwc_node(OP_CONV_BWD_WEIGHT, NT_F32, f->in[1]->rank, f->in[1]->shape, 2, in);
     memcpy(t->cv, f->cv, sizeof t->cv);
+    return t;
+}
+
+/* ---- attention as one node (lowered to a flash-attention kernel: emit.c on the CPU, attn_cu.c on the GPU) ---- */
+int nwc_attn_fused(nt q, nt v)
+{
+    const char *e = getenv("NWC_ATTN"), *g = getenv("NWC_GEMM");
+    if (e && !strcmp(e, "0")) return 0;
+    if (nt_dim(q, -1) > 128 || nt_dim(v, -1) > 128 || q->rank < 2) return 0;
+    if (e && !strcmp(e, "1")) return 1;
+    return nwc_backend() == BK_GPU && g && !strcmp(g, "bf16");
+}
+
+nt nwc_attention(nt q, nt k, nt v, nt mask, int causal, int64_t win)
+{
+    const int r = q->rank;
+    if (r < 2 || k->rank != r || v->rank != r) nwc_fail("attention: ranks %d %d %d", q->rank, k->rank, v->rank);
+    const int64_t Sq = q->shape[r - 2], D = q->shape[r - 1], Sk = k->shape[r - 2], Dv = v->shape[r - 1];
+    if (k->shape[r - 1] != D || v->shape[r - 2] != Sk) nwc_fail("attention: q [%lld][%lld], k [%lld][%lld], v [%lld][%lld]", (long long)Sq,
+                                                              (long long)D, (long long)k->shape[r - 2], (long long)k->shape[r - 1],
+                                                              (long long)v->shape[r - 2], (long long)Dv);
+    int64_t bs[NT_MAXDIM];
+    for (int d = 0; d < r - 2; d++) {
+        const int64_t a = q->shape[d], b = k->shape[d], c = v->shape[d], m = a > b ? (a > c ? a : c) : b > c ? b : c;
+        if ((a != 1 && a != m) || (b != 1 && b != m) || (c != 1 && c != m)) nwc_fail("attention: batch axis %d does not broadcast", d);
+        bs[d] = m;
+    }
+    nt in[4];
+    bs[r - 2] = Sq, bs[r - 1] = D, in[0] = nt_expand(q->dt == NT_F32 ? q : nt_cast(q, NT_F32), r, bs);
+    bs[r - 2] = Sk, in[1] = nt_expand(k->dt == NT_F32 ? k : nt_cast(k, NT_F32), r, bs);
+    bs[r - 1] = Dv, in[2] = nt_expand(v->dt == NT_F32 ? v : nt_cast(v, NT_F32), r, bs);
+    if (mask) {
+        int64_t ms[NT_MAXDIM];
+        for (int d = 0; d < r; d++) ms[d] = d < r - mask->rank ? 1 : mask->shape[d - (r - mask->rank)];
+        if (mask->rank > r) nwc_fail("attention: mask rank %d", mask->rank);
+        bs[r - 2] = Sq, bs[r - 1] = Sk;
+        in[3] = nt_expand(nt_reshape(mask->dt == NT_F32 ? mask : nt_cast(mask, NT_F32), r, ms), r, bs);
+    }
+    bs[r - 2] = Sq, bs[r - 1] = Dv + 1;
+    nt_node *t = nwc_node(OP_ATTN, NT_F32, r, bs, mask ? 4 : 3, in);
+    t->a[0] = causal ? 1 : 0, t->a[1] = win > 0 ? win : 0, t->a[2] = mask ? 1 : 0;
+    int64_t lo[NT_MAXDIM] = {0}, hi[NT_MAXDIM];
+    for (int d = 0; d < r; d++) hi[d] = bs[d];
+    hi[r - 1] = Dv;
+    return nt_slice(t, lo, hi);
+}
+
+nt nwc_attn_bwd(const nt_node *f, nt dO)
+{
+    const int r = f->rank;
+    const int64_t Sq = f->shape[r - 2], D = f->in[0]->shape[r - 1], Sk = f->in[1]->shape[r - 2], Dv = f->in[2]->shape[r - 1];
+    int64_t s[NT_MAXDIM];
+    memcpy(s, f->shape, sizeof s);
+    s[r - 2] = Sq * D + Sk * D + Sk * Dv;
+    nt in[6] = {f->in[0], f->in[1], f->in[2], (nt)f, dO, f->a[2] ? f->in[3] : nullptr};
+    nt_node *t = nwc_node(OP_ATTN_BWD, NT_F32, r - 1, s, f->a[2] ? 6 : 5, in);
+    t->a[0] = f->a[0], t->a[1] = f->a[1], t->a[2] = f->a[2];
     return t;
 }

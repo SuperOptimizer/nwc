@@ -56,7 +56,7 @@ typedef struct {
     int64_t cl;           /* TEMP: 0 row-major; else a 5D [N][C][D][H][W] stored channels-last, [N][D][H][W][cl], C padded to cl */
 } jslot;
 
-typedef enum { K_MAP, K_SCATTER, K_MX4, K_GEMM, K_CONV, K_CONVW, K_QST } kkind;
+typedef enum { K_MAP, K_SCATTER, K_MX4, K_GEMM, K_CONV, K_CONVW, K_QST, K_ATTN } kkind;
 typedef enum { R_NONE, R_SUM, R_MAX } kred;
 typedef struct {
     kkind kind;
@@ -101,6 +101,12 @@ typedef struct {
        the value to take it from (the summands' operand, an expression of the output value) */
     int shs1, shx, shf;
     int64_t shg;
+    /* ATTN (OP_ATTN, OP_ATTN_BWD; attn_cu.c on the GPU under bf16, else the scalar kernel of emit.c): dc[0] batch entries,
+       [1] Sq, [2] Sk, [3] D, [4] Dv, [5] causal, [6] window radius + 1, [7] 1 backward, [8] the fp8 kernel; at[] the operands'
+       expressions at v0 the batch entry, v1 query i, v2 key j, v3 q / k column d, v4 v column e: at[0] q(v0, v1, v3),
+       [1] k(v0, v2, v3), [2] v(v0, v2, v4), [3] mask(v0, v1, v2) or -1, backward [4] o(v0, v1, v4), [5] its log-sum-exp
+       (v0, v1), [6] dO(v0, v1, v4); the kernel's tasks: shape[0] (rank 1) */
+    int at[7];
     /* roofline accounting (lower.c, at lowering): DRAM bytes (every slot the kernel reads or writes, once, by dtype), multiply-adds,
        and whether a conv runs on the bf16 tensor cores */
     double rbytes, rmacs;
@@ -201,6 +207,11 @@ int nwc_conv_variant(const kern *, const int dv[8], char *sig, size_t n);   /* 0
 void nwc_conv_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem, int *zero);
 void nwc_conv_desc(const kern *, char *buf, size_t n);
 int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weights' elements and type */
+/* attn_cu.c: the flash-attention kernels on the tensor cores (NWC_GEMM=bf16), their launch shape */
+int nwc_attn_tc(const kern *);                                  /* 0: the scalar kernel of emit.c */
+char *nwc_emit_cu_attn(const jprog *, int ki);
+void nwc_attn_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem);
+
 /* emit.c, for conv_cu.c: the statements of the subexpression at root (names t<id>, variables v<i>) */
 char *nwc_cu_sub(const kern *, int root, int ind);
 int nwc_kslots(const jprog *, const kern *, int *s);
