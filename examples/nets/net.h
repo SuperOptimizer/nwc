@@ -11,6 +11,7 @@
 #include <string.h>
 #include <time.h>
 #include "nt.h"
+#include "nt_net.h"
 
 typedef struct {
     int rank;            /* the input's rank: 5 (N C D H W) or 4 (N C H W) */
@@ -338,12 +339,119 @@ static int cmpd(const void *a, const void *b) { return *(const double *)a < *(co
 static int64_t PATCH;   /* the run patch from argv (0: the net's default); nets read it through patch() */
 static int64_t patch(int64_t dflt) { return PATCH ? PATCH : dflt; }
 
+/* Multi-node (NWC_NET, or NWC_NET_MODE / NWC_CKPT_DIR alone; include/nt_net.h): `steps` steps of the run, each node
+   at NWC_NET_BATCH samples a step (default the net's batch times NWC_DEVICES). Sample k's input is noise seeded by k and its
+   target a function of it (BCE / MSE: channel 0 > 0; CE: channel 0 in three bands), so the loss can fall; where the output's
+   shape differs from the input's, targets are noise seeded by k. Prints the usual line with the mean loss of the last
+   10 steps; NET_LOSS_LOG=file writes step, samples, loss, group loss and seconds a line; NET_LR, NET_OPT=muon: the inner
+   optimiser's lr and kind. */
+static int net_multi(net_cfg cfg, int steps)
+{
+    const char *nb = getenv("NWC_NET_BATCH");
+    const int64_t B = nb && atoll(nb) > 0 ? atoll(nb) : cfg.in[0] * nt_devices();
+    if (B % nt_devices()) { fprintf(stderr, "NWC_NET_BATCH=%lld: not a multiple of NWC_DEVICES\n", (long long)B); return 1; }
+    cfg.in[0] = B;
+    int64_t n = 1;
+    for (int i = 0; i < cfg.rank; i++) n *= cfg.in[i];
+    const int64_t per = n / B;   /* floats a sample */
+    float *x = malloc((size_t)n * sizeof *x), *t = nullptr;
+    int32_t *lab = nullptr;
+    int64_t ys[NT_MAXDIM], no = 0;
+    int yr = 0;
+    nt_opt o = {0};
+    nt_step_begin();   /* (the parameters and optimiser state before the first step, as in main) */
+    NP.k = 0;
+    (void)net_forward(nt_input_split(NT_F32, cfg.rank, cfg.in, x), 1);
+    nt_step_end();
+    nt_opt_init(&o, getenv("NET_OPT") && !strcmp(getenv("NET_OPT"), "muon") ? NT_MUON : NT_ADAMW, NP.ntr, NP.tr);
+    o.lr = getenv("NET_LR") ? atof(getenv("NET_LR")) : cfg.lr > 0 ? cfg.lr : 1e-4;
+    nt_net_cfg c;
+    nt_net_defaults(&c);
+    c.steps = steps, c.batch = B;
+    nt_net *net = nt_net_start(&c, NP.ntr, NP.tr, &o);
+    FILE *ll = getenv("NET_LOSS_LOG") ? fopen(getenv("NET_LOSS_LOG"), "a") : nullptr;
+    double last[10] = {0}, t0 = now(), ts = 0;
+    int nl = 0, ran = 0;
+    while (nt_net_more(net)) {
+        const int64_t st = nt_net_step(net);
+        for (int64_t i = 0; i < B; i++) {
+            uint64_t s = (uint64_t)nt_net_sample(net, i) * 0x9e3779b97f4a7c15ull + 0x632be59bd9b4e019ull;
+            for (int k = 0; k < 4; k++) rng(&s);
+            for (int64_t j = 0; j < per; j++) x[i * per + j] = (float)((double)(rng(&s) >> 11) / 9007199254740992.0 * 2 - 1);
+        }
+        const double t1 = now();
+        nt_step_begin();
+        NP.k = 0;
+        nt X = nt_input_split(NT_F32, cfg.rank, cfg.in, x);
+        nt Y = net_forward(X, 1);
+        if (!no) {
+            yr = nt_rank(Y), no = nt_numel(Y) * nt_devices();
+            for (int i = 0; i < yr; i++) ys[i] = nt_dim(Y, i);
+            ys[0] = B;
+        }
+        int same = yr == cfg.rank;   /* the output's spatial shape is the input's: targets from channel 0 */
+        for (int i = 2; i < yr && same; i++) same = ys[i] == cfg.in[i];
+        const int64_t sp = same ? per / cfg.in[1] : 0, oc = ys[1], ope = no / B;
+        float l = 0;
+        nt L;
+        if (cfg.loss == 3) L = cfg.lossfn(Y, X);
+        else if (cfg.loss == 2) {
+            int perm[NT_MAXDIM] = {0}, lr = 0;
+            int64_t ls[NT_MAXDIM];
+            for (int i = 1; i < yr - 1; i++) perm[i] = i + 1;
+            perm[yr - 1] = 1;
+            for (int i = 0; i < yr; i++) if (i != 1) ls[lr++] = ys[i];
+            if (!lab) lab = malloc((size_t)(no / oc) * sizeof *lab);
+            for (int64_t i = 0; i < B; i++)
+                for (int64_t j = 0; j < ope / oc; j++) {
+                    uint64_t s = (uint64_t)nt_net_sample(net, i) ^ (uint64_t)j * 0xd1b54a32d192ed03ull;
+                    const float v = same ? x[i * per + j] : (float)((double)(rng(&s) >> 11) / 4503599627370496.0 - 1);
+                    lab[i * (ope / oc) + j] = (v > 0.33f) + (v > -0.33f);
+                }
+            L = nt_mean_all(nt_cross_entropy(nt_permute(Y, perm), nt_input_split(NT_I32, lr, ls, lab)));
+        } else {
+            if (!t) t = malloc((size_t)no * sizeof *t);
+            for (int64_t i = 0; i < B; i++)
+                for (int64_t q = 0; q < oc; q++)
+                    for (int64_t j = 0; j < ope / oc; j++) {
+                        uint64_t s = (uint64_t)nt_net_sample(net, i) ^ (uint64_t)(q * (ope / oc) + j) * 0xd1b54a32d192ed03ull;
+                        t[i * ope + q * (ope / oc) + j] = same && j < sp ? x[i * per + j] > 0 : (float)(rng(&s) >> 63);
+                    }
+            nt T = nt_input_split(NT_F32, yr, ys, t);
+            L = cfg.loss == 1 ? nt_mse(nt_sigmoid(Y), T) : nt_mean_all(nt_sub(softplus(Y), nt_mul(Y, T)));
+        }
+        nt *g = malloc((size_t)NP.ntr * sizeof *g);
+        nt_grad(L, NP.ntr, NP.tr, g);
+        nt_opt_step(&o, g);
+        free(g);
+        nt_out(L, &l);
+        nt_step_end();
+        nt_net_end_step(net, l);
+        if (ran++ >= 3) ts += now() - t1;
+        last[nl++ % 10] = l;
+        if (ll) fprintf(ll, "%lld %lld %.6f %.6f %.3f\n", (long long)st, (long long)nt_net_samples(net), l, nt_net_loss(net), now() - t0), fflush(ll);
+        if (getenv("NET_VERBOSE")) fprintf(stderr, "step %lld %.2f ms loss %.5f\n", (long long)st, (now() - t1) * 1e3, l);
+    }
+    double m = 0;
+    for (int i = 0; i < (nl < 10 ? nl : 10); i++) m += last[i] / (nl < 10 ? nl : 10);
+    printf("net %s mode multi in", NET_NAME);
+    for (int i = 0; i < cfg.rank; i++) printf("%c%lld", i ? 'x' : ' ', (long long)cfg.in[i]);
+    printf(" params %.2fM slot %d steps %d samples %lld loss %.4f group %.4f seconds %.2f step_ms %.2f\n", (double)NP.count / 1e6, nt_net_slot(net), ran,
+           (long long)nt_net_samples(net), m, nt_net_loss(net), now() - t0, ran > 3 ? ts / (ran - 3) * 1e3 : 0.0);
+    nt_net_stop(net);
+    if (ll) fclose(ll);
+    nt_opt_free(&o);
+    nt_free_all();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const int train = argc < 2 || strcmp(argv[1], "infer");
     const int steps = argc > 2 ? atoi(argv[2]) : 10, warm = 3;
     PATCH = argc > 3 ? atoll(argv[3]) : 0;
     net_cfg cfg = net_main();
+    if (train && (getenv("NWC_NET") || getenv("NWC_NET_MODE") || getenv("NWC_CKPT_DIR"))) return net_multi(cfg, steps);
     if (train) cfg.in[0] *= nt_devices();   /* NWC_DEVICES=n: n replicas, each at the net's batch */
     int64_t n = 1, no = 0;
     for (int i = 0; i < cfg.rank; i++) n *= cfg.in[i];

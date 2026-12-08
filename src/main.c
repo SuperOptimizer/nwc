@@ -2,8 +2,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "nwc.h"
 #include "../third_party/ultra/fp.h"
+#include "net.h"
+
+int nwc_net_child(int argc, char **argv);   /* net_test.c: a worker of the multi-node tests */
 
 extern const nwc_test __start_nwc_tests[], __stop_nwc_tests[];
 
@@ -36,6 +40,28 @@ int main(int argc, char **argv)
 {
     fp_flush_denormals();
     if (argc >= 2 && !strcmp(argv[1], "test")) return run_tests(argc - 2, argv + 2);
-    fprintf(stderr, "usage: nwc test [name...]\n");
+    if (argc >= 3 && !strcmp(argv[1], "coord")) return nwc_coord_main(argv[2], argc > 3 ? argv[3] : nullptr);
+    if (argc >= 2 && !strcmp(argv[1], "jobs")) return nwc_jobs_main(argc - 2, argv + 2);
+    if (argc >= 2 && !strcmp(argv[1], "work")) return nwc_work_main(argc - 2, argv + 2);
+    if (argc >= 2 && !strcmp(argv[1], "net-child")) return nwc_net_child(argc - 2, argv + 2);
+    if (argc >= 2 && !strcmp(argv[1], "launch")) {   /* scripts/launch.sh next to build/ */
+        char exe[1024], sc[1100];
+        const ssize_t l = readlink("/proc/self/exe", exe, sizeof exe - 1);
+        if (l <= 0) return 1;
+        exe[l] = 0;
+        *strrchr(exe, '/') = 0;
+        snprintf(sc, sizeof sc, "%s/../scripts/launch.sh", exe);
+        char **av = calloc((size_t)argc + 2, sizeof *av);
+        av[0] = "bash", av[1] = sc;
+        for (int i = 2; i < argc; i++) av[i] = argv[i];
+        execv("/bin/bash", av);
+        perror("nwc launch: bash");
+        return 1;
+    }
+    fprintf(stderr, "usage: nwc test [name...]\n"
+                    "       nwc coord HOST:PORT [STATE_DIR]          the multi-node coordinator\n"
+                    "       nwc jobs HOST:PORT add CMD... | list      the coordinator's job queue\n"
+                    "       nwc work HOST:PORT                        run queued jobs\n"
+                    "       nwc launch [options] WORKER... -- COMMAND  start a multi-node run (scripts/launch.sh)\n");
     return 2;
 }

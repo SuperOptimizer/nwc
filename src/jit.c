@@ -1486,7 +1486,7 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
     const int bk = p->backend;
     (void)kinds;
     stats.runs++;
-    if (p->nrep > 1) {   /* data parallel replicas (dp.c) */
+    if (p->nrep >= 1) {   /* data parallel replicas (dp.c), or all-reduces over the nodes */
         nwc_dp_run(p, nr, roots, kinds, targets, dst);
         htp(7);
         return;

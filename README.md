@@ -147,6 +147,25 @@ The tuner and search take minutes per net the first time and can give 20-30% on 
 [docs/netperf.md](docs/netperf.md) (nets step by step, vs ufsm), [docs/convbench.md](docs/convbench.md) (conv kernels vs ufsm),
 [docs/nets.md](docs/nets.md) (the networks, their sizes and precisions). Mechanics, schedules, experiments: [docs/internals.md](docs/internals.md).
 
+## Multi-node training
+
+Several machines train one net through a coordinator, nodes joining and leaving at any time (spot GPUs, mixed models,
+WAN or LAN); our own TCP transport, no NCCL. Design, protocol and measurements: [docs/multinode.md](docs/multinode.md).
+
+    build/nwc coord 0.0.0.0:29400 state/                 # the coordinator (rendezvous, collectives hub, job queue)
+    NWC_NET=coordhost:29400 NWC_NET_MODE=diloco build/examples/nets/ufsm_tiny train 1000    # on each node
+    build/nwc launch local:2 pod:mypod user@host:1:0 -- build/examples/nets/ufsm_tiny train 1000   # or all at once
+
+`nwc launch` (`scripts/launch.sh`) starts the coordinator and a worker per `local|[user@]host|pod:NAME[:devices[:gpus[:dir]]]`
+through `ssh -R` tunnels (only ssh needs to be reachable). Modes: `sync` (data parallel every step: each gradient is
+sent while the backward pass goes on, compressed bf16 / fp8 with error feedback; for LANs) and `diloco` (H local steps,
+then an averaged pseudo-gradient and an outer Nesterov step; adaptive rounds for mixed GPU speeds; streaming fragments
+with overlap; for WANs). A killed node is dropped after `NWC_NET_GRACE`; a new or returning node fetches the weights and
+optimiser state from a peer at the next sync boundary; the coordinator can restart; checkpoints are written in the
+background and resumed from automatically, data order included. Programs use `include/nt_net.h` (the nets' harness does
+under `NWC_NET`). Independent jobs: `nwc jobs HOST:PORT add CMD`, `nwc jobs HOST:PORT list`, `nwc work HOST:PORT` on
+each machine; a lost job is queued again.
+
 ## Freezing a program
 
 `nt_freeze_begin()` before a run's steps and `nt_freeze_write(dir, &opts)` after (`src/freeze.c`) write the compiled programs as a
@@ -221,6 +240,28 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_NO_PLAN=1` | every buffer its own memory |
 | `NWC_ARENA_FLAT=1` | no live-range sharing in the arena |
 | `NWC_ARENA_VERBOSE=1` | report arena packing |
+| `NWC_NET` | multi-node: the coordinator's `host:port` (unset: alone) |
+| `NWC_NET_MODE` | `sync` (default) or `diloco` |
+| `NWC_NET_CODEC`, `NWC_NET_EF` | collective payload `f32`, `bf16` (default), `fp8` (e4m3, a scale per 256); error feedback (1) |
+| `NWC_NET_BATCH` | nets: samples a step on this node (default the net's batch x `NWC_DEVICES`); the averages are weighted by it |
+| `NWC_DILOCO_H`, `NWC_DILOCO_LR`, `NWC_DILOCO_MOM` | DiLoCo: inner steps a round (50), outer Nesterov lr (0.7) and momentum (0.9) |
+| `NWC_DILOCO_ADAPT` | 1 (default): a round closes when the first node has done H steps (shares follow speed) |
+| `NWC_DILOCO_FRAGS`, `NWC_DILOCO_OVERLAP` | streaming DiLoCo: fragments synced staggered (1); inner steps an exchange may overlap (0) |
+| `NWC_CKPT_DIR`, `NWC_CKPT_EVERY` | checkpoints (resumed from at start) and the rounds between them (100) |
+| `NWC_CKPT_PUSH=1`, `NWC_CKPT_COPY` | also send checkpoints to the coordinator; a command run on each (`%s`: its path) |
+| `NWC_NET_HB`, `NWC_NET_TIMEOUT`, `NWC_NET_GRACE` | heartbeat (1 s); silence (10 s) and disconnection (3 s) before a node is gone |
+| `NWC_NET_STRAGGLE` | seconds after a collective's first contribution before it completes without the late (60) |
+| `NWC_NET_SETTLE` | coordinator: seconds after its start it holds contributions back while workers reconnect (3) |
+| `NWC_NET_MIN` | workers starting together wait for this many (1) |
+| `NWC_NET_NAME`, `NWC_NET_SLOT` | a worker's name; the slot (data share) it asks for |
+| `NWC_NET_SEED`, `NWC_NET_SLOTS` | data order seed; lease slots, at least the number of nodes (16) |
+| `NWC_NET_CHUNK` | floats a collective chunk (262144) |
+| `NWC_NET_ZSTD`, `NWC_NET_LZ4=1` | compress frames (zstd level, or lz4) |
+| `NWC_NET_CHAOS` | fault injection: `drop=p,delay=ms,corrupt=p,kill=p,seed=n` |
+| `NWC_NET_VERBOSE=1` | a line a round |
+| `NWC_WORK_DIR` | `nwc work`: where job logs go |
+| `NET_LOSS_LOG` | nets: step, samples, loss, group loss, seconds a line |
+| `NET_LR`, `NET_OPT` | nets under NWC_NET: the inner optimiser's lr, `muon` for (Nor)Muon instead of AdamW |
 | `NET_DRY`, `NET_VERBOSE` | `examples/nets`: build the graph and stop; print each step's time and loss |
 | `NETBENCH_TIMEOUT` | netbench: seconds a run may take (default 2400); `TMPDIR` for its scratch |
 
@@ -234,6 +275,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `src/conv_cu.c` | the GPU's direct convs |
 | `src/jit.c`, `src/jit.h`, `src/cc.c`, `src/pool.c` | program cache, tuner, schedule search, replay; mcc compile cache; CPU thread pool |
 | `src/dp.c` | data parallel: split inputs, replica runs, gradient all-reduce |
+| `src/net.c`, `src/coord.c`, `src/mnode.c`, `include/nt_net.h` | multi-node: transport, coordinator, worker (docs/multinode.md) |
 | `src/freeze.c`, `frozen/` | standalone programs from captured steps: writer; the runtime and main copied next to the kernels |
 | `src/plan.c`, `src/tile.c` | memory planner; receptive-field analysis and tiled inference |
 | `src/ckpt.c`, `src/mxq.inc` | checkpoints (nwc, safetensors); stored-format codecs |
@@ -242,6 +284,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `src/*_test.c`, `lib/*_test.c` | the tests (`build/nwc test`) |
 | `examples/` | `tinyconv`, `convbench`, `netbench`, `volinfer`, `ultra_train` (ultra's ink training on its real samples, [docs/ultra-compare.md](docs/ultra-compare.md)); `nets/<net>.c` the Vesuvius nets on random data (`build/examples/nets/<net> train\|infer [steps] [patch]`) |
 | `scripts/perfcheck.sh` | perf regression check |
+| `scripts/launch.sh` | `nwc launch`: a multi-node run over ssh / RunPod |
 | `docs/` | `nets.md`, `netperf.md`, `convbench.md`, `internals.md`, `perf-baseline.txt` |
 | `third_party/ultra` | fp / bf16 / MX4 helpers vendored from ultra |
 

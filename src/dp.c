@@ -46,7 +46,7 @@ int nt_devices(void)
 nt nwc_allreduce(nt g)
 {
     const int n = nt_devices();
-    if (n <= 1) return g;
+    if (n <= 1 && !nwc_net_sync) return g;   /* (multi-node sync: all-reduced over the nodes even with one replica) */
     nt_node *t = nwc_node(OP_ALLREDUCE, g->dt, g->rank, g->shape, 1, &g);
     t->a[0] = n;
     return t;
@@ -95,6 +95,11 @@ typedef struct {
     int t0;                    /* NWC_DP_PROFILE: the all-reduce's start */
     int staged;                /* every copy between replicas staged through the host (NWC_DP_P2P=0, nwc_dp_staged) */
     float *stage[MAXREP];      /* GPU, without peer access: r's sends, staged through pinned host memory */
+    /* multi-node (nwc_net_sync): each all-reduce's result, after the replicas', goes to the network (mnode.c) */
+    int net;
+    int64_t *aoff;             /* all-reduce a's floats in hbuf */
+    float *hbuf;               /* GPU: pinned, the gradients downloaded for the network and its results */
+    cudaEvent_t *hev;          /* GPU: all-reduce a's download done */
 } dpst;
 
 /* NWC_DP_PROFILE=1: on replica 0, the device time of a step, the time its communication stream spends in all-reduces (the
@@ -235,6 +240,16 @@ static dpst *dp_init(jprog *p)
         dps.nrep = N, dps.ndev = nd < N ? nd : N, dps.direct = all;
     }
     if (gpu) d->done = calloc((size_t)(d->nar + 1) * (size_t)N, sizeof *d->done);
+    d->net = nwc_net_sync && d->nar;
+    if (d->net) {
+        d->aoff = calloc((size_t)d->nar + 1, sizeof *d->aoff);
+        for (a = 0; a < d->nar; a++) d->aoff[a + 1] = d->aoff[a] + p->slot[p->k[d->ar[a]].out].numel;
+        if (gpu) {
+            ck(cudaMallocHost((void **)&d->hbuf, (size_t)d->aoff[d->nar] * sizeof(float) + 4), "network buffer");
+            d->hev = calloc((size_t)d->nar + 1, sizeof *d->hev);
+            for (a = 0; a < d->nar; a++) ck(cudaEventCreateWithFlags(&d->hev[a], cudaEventDisableTiming), "event");
+        }
+    }
     if (gpu && d->nar && !armod) {
         static const char src[] =
             "extern \"C\" __global__ void nwc_ar_add(float *d, const float *s, long long n, float sc) {\n"
@@ -264,6 +279,9 @@ void nwc_dp_free_prog(jprog *p)
         } else if (r) free(d->arena[r]);
     }
     setdev(d, 0);
+    if (d->hbuf) cudaFreeHost(d->hbuf);
+    for (int a = 0; d->hev && a < d->nar; a++) cudaEventDestroy(d->hev[a]);
+    free(d->aoff), free(d->hev);
     free(d->ar), free(d->wst), free(d->wls), free(d->done), free(d);
     p->dp = nullptr;
 }
@@ -426,8 +444,38 @@ void nwc_dp_run(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_no
         }
     }
     free(L);
+    /* multi-node: an all-reduce's result goes to the network as it is ready (the CPU: at once; the GPU: downloaded on the
+       communication stream, handed over in order when the host first has to wait for one), and comes back before the
+       first kernel that reads it */
+    int nposted = 0, nlaunched = 0;
+    char *waited = d->net ? calloc((size_t)d->nar + 1, 1) : nullptr;
+    if (d->net) {
+        int64_t *ne = malloc((size_t)d->nar * sizeof *ne);
+        for (int a = 0; a < d->nar; a++) ne[a] = d->aoff[a + 1] - d->aoff[a];
+        nwc_net_ar_begin(d->nar, ne);
+        free(ne);
+    }
     /* the kernels, replica by replica each; the all-reduces after their copy kernels */
     for (int i = 0; i <= p->nk; i++) {
+        if (d->net && (d->wst[i] < d->wst[i + 1] || i == p->nk)) {
+            for (; gpu && nposted < nlaunched; nposted++) {
+                setdev(d, d->dev[0]);
+                ck(cudaEventSynchronize(d->hev[nposted]), "gradient download");
+                nwc_net_ar_post(nposted, d->hbuf + d->aoff[nposted]);
+            }
+            for (int w = i == p->nk ? 0 : d->wst[i]; w < (i == p->nk ? d->nar : d->wst[i + 1]); w++) {
+                const int a = i == p->nk ? w : d->wls[w], s = p->k[d->ar[a]].out;
+                if (waited[a]) continue;
+                waited[a] = 1;
+                const size_t bytes = (size_t)p->slot[s].numel * sizeof(float);
+                float *h = gpu ? d->hbuf + d->aoff[a] : B[0][s];
+                nwc_net_ar_wait(a, h);
+                for (int r = gpu ? 0 : 1; r < N; r++) {
+                    if (gpu) setdev(d, d->dev[r]), ck(cudaMemcpyAsync(B[r][s], h, bytes, cudaMemcpyHostToDevice, rs[r]), "gradient upload");
+                    else memcpy(B[r][s], h, bytes);
+                }
+            }
+        }
         for (int r = 0; r < N && gpu; r++) {
             setdev(d, d->dev[r]);
             const int tw = tp && !r && d->wst[i] < d->wst[i + 1] ? tmark(rs[0]) : -1;
@@ -443,6 +491,13 @@ void nwc_dp_run(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_no
             int a = 0;
             while (d->ar[a] != i) a++;
             ar_gpu(d, p, a, B);
+            if (d->net) {
+                const int s = p->k[i].out;
+                setdev(d, d->dev[0]);
+                ck(cudaMemcpyAsync(d->hbuf + d->aoff[a], B[0][s], (size_t)p->slot[s].numel * sizeof(float), cudaMemcpyDeviceToHost, cs[0]), "gradient download");
+                ck(cudaEventRecord(d->hev[a], cs[0]), "record");
+                nlaunched = a + 1;
+            }
         } else {   /* the mean in replica order */
             const int s = p->k[i].out;
             float *const b0 = B[0][s];
@@ -453,8 +508,14 @@ void nwc_dp_run(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_no
                 v *= sc;
                 for (int r = 0; r < N; r++) ((float *)B[r][s])[j] = v;
             }
+            if (d->net) {
+                int a = 0;
+                while (d->ar[a] != i) a++;
+                nwc_net_ar_post(a, b0);
+            }
         }
     }
+    free(waited);
     /* outputs, then the assignments, on each replica */
     for (int r = 0; r < N; r++) {
         setdev(d, d->dev[r]);
