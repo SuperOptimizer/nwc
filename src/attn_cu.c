@@ -109,7 +109,7 @@ static void plan(const kern *k, aplan *c)
     /* forward: q, k, v tiles; backward: q, dO, k, v tiles and per query its log-sum-exp and rowsum(dO o) */
     c->smem = (size_t)64 * 2 * (c->QS + c->KS + c->VS);
     if (c->bwd) c->smem = (size_t)64 * 2 * (c->QS + c->KS + 2 * c->VS) + 64 * 8;
-    c->f8 = !c->bwd && (int)k->dc[8];
+    c->f8 = !c->bwd && (int)k->dc[8] && nwc_gpu_has(GPU_MXMMA);   /* (block-scaled mma: sm_120a only; else bf16) */
     /* (fewer 64-query tiles than 2 an SM: bf16, its blocks smaller; dinovol's 517 x 517 x 10: 0.026 ms against fp8's 0.048) */
     if (k->dc[8] == 1 && c->B * c->nqt < 2 * sms()) c->f8 = 0;   /* (dc[8] 2: NWC_ATTN_FP8=1, fp8 regardless) */
     if (c->f8) f8_plan(c);
@@ -183,10 +183,12 @@ static void header(sbuf *b, const jprog *p, int ki, int nthr)
           "#define FA_LDM4T(r0, r1, r2, r3, a) asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%%0,%%1,%%2,%%3}, [%%4];\" : "
           "\"=r\"(r0), \"=r\"(r1), \"=r\"(r2), \"=r\"(r3) : \"r\"(a))\n"
           "F float fa_ex2(float x) { float y; asm(\"ex2.approx.ftz.f32 %%0, %%1;\" : \"=f\"(y) : \"f\"(x)); return y; }\n"
+          "#if __CUDA_ARCH__ >= 890\n"   /* (the fp8 forward runs on sm_120a only: nwc_gpu_has, plan) */
           "F uint32_t fa_e4(float lo, float hi) {\n"
           "    unsigned short d;\n"
           "    asm(\"cvt.rn.satfinite.e4m3x2.f32 %%0, %%1, %%2;\" : \"=h\"(d) : \"f\"(hi), \"f\"(lo));\n"
           "    return d; }\n"
+          "#endif\n"
           "#define FA_MX8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sa, sb) asm volatile(\"mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
           "{%%0,%%1,%%2,%%3}, {%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3}, %%10, {0, 0}, %%11, {0, 0};\" : \"+f\"(d0), \"+f\"(d1), \"+f\"(d2), \"+f\"(d3) : "
           "\"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1), \"r\"((uint32_t)(sa)), \"r\"((uint32_t)(sb)))\n"

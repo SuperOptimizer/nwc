@@ -67,6 +67,7 @@ typedef struct {
     int PZ, PY, PX, PXs;         /* the halo tile (PXs: rows padded) */
     int SW, PS, CS, GS, XS;      /* shared strides in words */
     size_t smem, sbuf;           /* shared bytes in all, a stage's */
+    int f8;                      /* mx on a GPU without block-scaled mma (Ada): plain e4m3 mma, the scales applied to its sums */
     int64_t nt[3], ntile;        /* tiles along z, y, x; in all */
     int64_t tpc, chunks;         /* weight gradient: tiles a block, blocks along the voxels */
     int64_t cbm;                 /* blocks along the output channels */
@@ -120,9 +121,10 @@ static void plan(const kern *k, dplan *c)
     const char *e = getenv("NWC_GEMM");
     c->wg = (int)d[0], c->bf = e && !strcmp(e, "bf16") && !k->dfma, c->sq = k->dmx >= 3 ? k->dmx : 0;
     /* kern dmx: 1 stored e4m3, 2 stored e2m1, 3 / 4 the same rounded in staging; e2m1 meets e2m1 weights on the kind::mxf4 mma
-       (mx 2) unless NWC_MXF4=0 (or the weights e4m3, kern w8: NWC_PREC) widens it to e4m3 (mx 1, w4) */
+       (mx 2) unless NWC_MXF4=0 (or the weights e4m3, kern w8: NWC_PREC; or a GPU without block-scaled mma, Ada: the plain e4m3
+       mma, f8) widens it to e4m3 (mx 1, w4) */
     const char *f4e = getenv("NWC_MXF4");
-    c->w4 = (k->dmx == 2 || k->dmx == 4) && ((f4e && !strcmp(f4e, "0")) || k->w8);
+    c->w4 = (k->dmx == 2 || k->dmx == 4) && ((f4e && !strcmp(f4e, "0")) || k->w8 || !nwc_gpu_has(GPU_MXMMA));
     c->mx = !k->dmx ? 0 : (k->dmx == 2 || k->dmx == 4) && !c->w4 ? 2 : 1;
     c->qo = k->kind == K_CONV ? k->qo : 0;
     c->msk = k->kind == K_CONV && k->msk && k->mblk[0] % 8 == 0 && k->mblk[1] % 8 == 0 && k->mblk[2] % 8 == 0, c->mblk = (int)k->mblk[0];
@@ -185,6 +187,7 @@ static void plan(const kern *k, dplan *c)
         c->SW = c->CK / 2 + 4;
         if (c->mx && c->NT % 2) c->mx = 0;
         if (c->sq && !c->mx && !any_dv(dv)) nwc_fail("conv: a staged rounding needs the block-scaled kernel (%d n tiles)", c->NT);
+        c->f8 = c->mx && !nwc_gpu_has(GPU_MXMMA);
         if (c->mx && !dv[4]) c->MB = 1;   /* the block-scaled kernel at 128 registers spills (2x slower) */
     } else if (!c->wg) {
         c->BM = c->Co <= 16 ? 16 : c->Co <= 32 ? 32 : 64;
@@ -382,20 +385,36 @@ static void header(sbuf *b, const jprog *p, int ki, int nthr, int minb)
           "        u = o ? o : c;\n"
           "    }\n"
           "    return nwc_float(u); }\n"
-          /* the codecs of mxq.inc as instructions (nwc_enc_e4m3 = cvt.rn.satfinite.e4m3x2.f32, nwc_e2m1 = ... e2m1x2): branch free */
+          /* the codecs of mxq.inc as instructions (nwc_enc_e4m3 = cvt.rn.satfinite.e4m3x2.f32, nwc_e2m1 = ... e2m1x2): branch free;
+             mxq.inc's software codecs on a GPU without them (e4m3 before sm_89, e2m1 before sm_100a) */
+          "#if __CUDA_ARCH__ >= 890\n"
           "F uint32_t dc_e4m3x2(float lo, float hi) {\n"
           "    uint32_t d;\n"
           "    asm(\"{ .reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %%1, %%2; cvt.u32.u16 %%0, t; }\" : \"=r\"(d) : \"f\"(hi), \"f\"(lo));\n"
-          "    return d; }\n"
-          "F uint32_t dc_e2m1x2(float lo, float hi) {\n"
-          "    uint32_t d;\n"
-          "    asm(\"{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %%1, %%2; cvt.u32.u8 %%0, t; }\" : \"=r\"(d) : \"f\"(hi), \"f\"(lo));\n"
           "    return d; }\n"
           /* two e4m3 codes (the low 16 bits) as floats: through f16, exact */
           "F float2 dc_d_e4m3x2(uint32_t c) {\n"
           "    float2 r;\n"
           "    asm(\"{ .reg .b16 t, l, h; .reg .b32 f, g; cvt.u16.u32 t, %%2; cvt.rn.f16x2.e4m3x2 f, t; cvt.u16.u32 l, f; shr.b32 g, f, 16; cvt.u16.u32 h, g; cvt.f32.f16 %%0, l; cvt.f32.f16 %%1, h; }\" : \"=f\"(r.x), \"=f\"(r.y) : \"r\"(c));\n"
           "    return r; }\n"
+          "#else\n"
+          "F uint32_t dc_e4m3x2(float lo, float hi) { return nwc_enc_e4m3(lo) | nwc_enc_e4m3(hi) << 8; }\n"
+          "F float2 dc_d_e4m3x2(uint32_t c) { return make_float2(nwc_dec_e4m3(c & 0xffu), nwc_dec_e4m3(c >> 8 & 0xffu)); }\n"
+          "#endif\n"
+          "#if __CUDA_ARCH__ >= 1000\n"
+          "F uint32_t dc_e2m1x2(float lo, float hi) {\n"
+          "    uint32_t d;\n"
+          "    asm(\"{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %%1, %%2; cvt.u32.u8 %%0, t; }\" : \"=r\"(d) : \"f\"(hi), \"f\"(lo));\n"
+          "    return d; }\n"
+          "#else\n"
+          "F uint32_t dc_e2m1x2(float lo, float hi) { return nwc_e2m1(lo) | nwc_e2m1(hi) << 4; }\n"
+          "#endif\n"
+          /* Ada (sm_89): plain e4m3 mma into zeroed sums, each scaled into the accumulator by its row's and column's scales
+             (s<r><c>: rows g / g + 8, columns 2t / 2t + 1), exact powers of two */
+          "#define DC_F8MMA(d, a, b0, b1, s00, s01, s10, s11) do { float q0 = 0.f, q1 = 0.f, q2 = 0.f, q3 = 0.f;"
+          " asm volatile(\"mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%%0,%%1,%%2,%%3}, {%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3};\""
+          " : \"+f\"(q0), \"+f\"(q1), \"+f\"(q2), \"+f\"(q3) : \"r\"(a.x), \"r\"(a.y), \"r\"(a.z), \"r\"(a.w), \"r\"(b0), \"r\"(b1));"
+          " d##_0 = fmaf(q0, s00, d##_0), d##_1 = fmaf(q1, s01, d##_1), d##_2 = fmaf(q2, s10, d##_2), d##_3 = fmaf(q3, s11, d##_3); } while (0)\n"
           "#define DC_MXMMA(d, a, b0, b1, sa, sb) asm volatile(\"mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
           "{%%0,%%1,%%2,%%3}, {%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3}, %%10, {0, 0}, %%11, {0, 0};\" : \"+f\"(d##_0), \"+f\"(d##_1), \"+f\"(d##_2), "
           "\"+f\"(d##_3) : \"r\"(a.x), \"r\"(a.y), \"r\"(a.z), \"r\"(a.w), \"r\"(b0), \"r\"(b1), \"r\"(sa), \"r\"(sb))\n"
@@ -1208,11 +1227,12 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
     tile_of(b, c, "blockIdx.x");
     mask_act(b, k, c);
     sb(b, "    const int cb = blockIdx.y, r0 = wn * %d, rz = r0 / %d, ry = r0 %% %d, pb = (rz * %d + ry) * %d + g;\n", c->NT, c->TY, c->TY, c->PY, c->PX);
+    if (c->f8) sb(b, "    const int pc = pb - g + 2 * t;   /* (the voxels of this lane's sums: columns 2t, 2t + 1) */\n");
     sb(b, "    const int64_t f0 = (int64_t)(cb * %d + wm * %d) * %lld;\n", c->BM / 16, c->MT, (long long)(c->T * KC));
     sb(b, "    const uint32_t xs0 = (uint32_t)__cvta_generic_to_shared(xs);\n");
     sb(b, "    const uint32_t lb0 = xs0 + (uint32_t)((((rz * %d + ry + (l >> 4 & 1)) * %d + (l & 7)) * %d + (l >> 3 & 1) * 4) * 4);\n", c->PY, c->PX, c->SW);
-    sb(b, "    const uint4 *wa = (const uint4 *)b%d + f0 * 32 + l;\n    const uint32_t *wsa = (const uint32_t *)b%d + %lldll + f0 * 32 + l;\n", k->aux, k->aux,
-       (long long)nf * 128);
+    sb(b, "    const uint4 *wa = (const uint4 *)b%d + f0 * 32 + l;\n    const uint32_t *wsa = (const uint32_t *)b%d + %lldll + f0 * 32 + %s;\n", k->aux, k->aux,
+       (long long)nf * 128, c->f8 ? "4 * g" : "l");   /* (f8: rows g, g + 8's scales, lanes 4g, 4g + 1) */
     for (int i = 0; i < c->MT; i++)
         for (int j = 0; j < c->NT; j++) sb(b, "    float d%d_%d_0 = 0.f, d%d_%d_1 = 0.f, d%d_%d_2 = 0.f, d%d_%d_3 = 0.f;\n", i, j, i, j, i, j, i, j);
     /* staging the chunk at channel cc into the stage at byte offset bo: the codes by cp.async (zero filled outside), the scales
@@ -1283,18 +1303,33 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
             for (int tx = 0; tx < KW; tx++) {
                 const int tap = (tz * KH + ty) * KW + tx;
                 sb(b, "        {\n");
-                for (int i = 0; i < c->MT; i++)
-                    sb(b, "            const uint4 a%d = __ldg(wa + ((%d + kc) * 32));\n            const uint32_t sa%d = __ldg(wsa + ((%d + kc) * 32));\n", i,
-                       (int)(((int64_t)i * c->T + tap) * KC), i, (int)(((int64_t)i * c->T + tap) * KC));
+                for (int i = 0; i < c->MT; i++) {
+                    const int o = (int)(((int64_t)i * c->T + tap) * KC);
+                    sb(b, "            const uint4 a%d = __ldg(wa + ((%d + kc) * 32));\n", i, o);
+                    if (c->f8)
+                        sb(b, "            const float fa%d_0 = nwc_float(__ldg(wsa + ((%d + kc) * 32)) << 23), fa%d_1 = nwc_float(__ldg(wsa + ((%d + kc) * 32) + 1) << 23);\n",
+                           i, o, i, o);
+                    else sb(b, "            const uint32_t sa%d = __ldg(wsa + ((%d + kc) * 32));\n", i, o);
+                }
                 for (int j = 0; j < c->NT; j += 2) {   /* ldmatrix x4: matrices (j, K 0..15), (j, 16..31), (j + 1, ..) */
                     const int off = (tz * c->PY + ty + j) * c->PX + tx;
                     sb(b, "            { uint32_t b0, b1, b2, b3;\n");
                     sb(b, "              asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lb));\n",
                        off * c->SW * 4);
-                    sb(b, "              const uint32_t s0 = xsc[pb + %d], s1 = xsc[pb + %d];\n", off, off + c->PX);
-                    for (int i = 0; i < c->MT; i++)
-                        sb(b, "              DC_MX%sMMA(d%d_%d, a%d, b0, b1, sa%d, s0); DC_MX%sMMA(d%d_%d, a%d, b2, b3, sa%d, s1);\n", f4 ? "4" : "", i, j, i, i,
-                           f4 ? "4" : "", i, j + 1, i, i);
+                    if (c->f8) {
+                        sb(b, "              const float fb0 = nwc_float((uint32_t)xsc[pc + %d] << 23), fb1 = nwc_float((uint32_t)xsc[pc + %d] << 23);\n", off, off + 1);
+                        sb(b, "              const float fb2 = nwc_float((uint32_t)xsc[pc + %d] << 23), fb3 = nwc_float((uint32_t)xsc[pc + %d] << 23);\n", off + c->PX,
+                           off + c->PX + 1);
+                        for (int i = 0; i < c->MT; i++)
+                            sb(b, "              DC_F8MMA(d%d_%d, a%d, b0, b1, fa%d_0 * fb0, fa%d_0 * fb1, fa%d_1 * fb0, fa%d_1 * fb1);"
+                                  " DC_F8MMA(d%d_%d, a%d, b2, b3, fa%d_0 * fb2, fa%d_0 * fb3, fa%d_1 * fb2, fa%d_1 * fb3);\n",
+                               i, j, i, i, i, i, i, i, j + 1, i, i, i, i, i);
+                    } else {
+                        sb(b, "              const uint32_t s0 = xsc[pb + %d], s1 = xsc[pb + %d];\n", off, off + c->PX);
+                        for (int i = 0; i < c->MT; i++)
+                            sb(b, "              DC_MX%sMMA(d%d_%d, a%d, b0, b1, sa%d, s0); DC_MX%sMMA(d%d_%d, a%d, b2, b3, sa%d, s1);\n", f4 ? "4" : "", i, j, i, i,
+                               f4 ? "4" : "", i, j + 1, i, i);
+                    }
                     sb(b, "            }\n");
                 }
                 sb(b, "        }\n");

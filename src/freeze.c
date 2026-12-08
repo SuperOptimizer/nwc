@@ -359,7 +359,7 @@ int nt_freeze_write(const char *dir, const nt_freeze_opts *o)
     if (put(dir, "model.c", m.s, m.n)) return -1;
     free(m.s);
     /* the Makefile: mcc and nothing else */
-    const char *mcc = nwc_mcc_path(), *arch = getenv("NWC_CUDA_ARCH") ? getenv("NWC_CUDA_ARCH") : "--cuda-arch=1200a";
+    const char *mcc = nwc_mcc_path(), *arch = nwc_cuda_arch_flag();
     sb mk = {0};
     sp(&mk, "# a frozen program (nwc src/freeze.c): `make` builds ./prog with mcc alone; no libnwc, no JIT at run time\n"
             "MCC ?= %s\nCUDA ?= $(dir $(MCC))cuda\nEXT ?= $(dir $(MCC))linux-x64/ext\n"

@@ -80,10 +80,24 @@ per estimated second. Gradients equal the unplanned step's (`nwc test plan_budge
 | `NWC_PREC` | `off` (default), `search` | the compiler picks each stored tensor's and weight operand's format (f32 / bf16 / fp8 / mx4): an error-budget prune on the step's batch, then a short training A/B against f32 (loss within `NWC_PREC_TOL`), the fastest passing; cached per graph key ([details](docs/internals.md)) |
 
 With `NWC_GEMM=bf16` the direct conv's forward and data gradient on an fp8 input use the block-scaled
-`mma.kind::mxf8f6f4`, on an mx4 input `mma.kind::mxf4` (e2m1 x e2m1, sm_120a). Codecs are shared by reference and kernels (`src/mxq.inc`; `third_party/ultra` has the
+`mma.kind::mxf8f6f4`, on an mx4 input `mma.kind::mxf4` (e2m1 x e2m1, sm_120a; plain e4m3 mma on Ada, below). Codecs are shared by reference and kernels (`src/mxq.inc`; `third_party/ultra` has the
 fp / bf16 / MX4 helpers vendored from ultra).
 Conv weights made 2:4 sparse along their input channels by `nt_sparse24(w, 1)` run the bf16 direct conv forward on the sparse
 `mma.sp::ordered_metadata` m16n8k32 (more than 16 input channels; docs/internals.md, "2:4 weight sparsity").
+
+## Supported GPUs
+
+The kernels are compiled for the device's compute capability (`NWC_CUDA_ARCH` overrides) and use only what it has
+(`nwc_gpu_has`, `src/cc.c`); every precision runs on every listed GPU, the reference checks all of them (`nwc test`).
+
+| GPU | arch | f32 / tf32 / bf16 | `NWC_ACT=fp8` (input of a direct conv) | `NWC_ACT=mx4` | codecs (e4m3 / e2m1) |
+|---|---|---|---|---|---|
+| Blackwell RTX 50xx, RTX PRO | sm_120 | mma m16n8k16 bf16, m16n8k8 tf32, FMA | block-scaled `mma.m16n8k32.kind::mxf8f6f4` | `mma.kind::mxf4` e2m1 x e2m1 (`NWC_MXF4=0`: widened to e4m3) | `cvt` instructions |
+| Ada RTX 40xx, RTX x000 Ada, L4, L40 | sm_89 | same | plain `mma.m16n8k32` e4m3, MX scales applied to each 32-channel k block's sums | widened to e4m3, e4m3 mma | e4m3 `cvt`; e2m1 in software |
+| Ampere A100, RTX 30xx, RTX A2000-A6000 | sm_80, sm_86 | same | stored fp8, decoded to bf16 in staging, bf16 mma | decoded to bf16, bf16 mma | software (`src/mxq.inc`) |
+
+Shared memory per block is planned within 99 KB (every arch above); the tuner, schedule and calibration caches key on the
+GPU's name, compiled kernels on the arch. 2:4 sparse weights (`mma.sp`, bf16) and Winograd run on all three; the fp8 flash-attention forward (block-scaled) on sm_120 only. Older GPUs (sm_75 and before) are refused. Numbers per arch: docs/internals.md.
 
 ## Performance
 
@@ -151,7 +165,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `MCUDA_BACKEND` | mcuda's: `gpu` errors if no driver, `cpu` forces the emulator (set `LD_LIBRARY_PATH=/usr/lib/wsl/lib` on WSL) |
 | `NWC_MCC` | path of the `mcc` the JIT runs (default `~/.local/mcc/mcc`) |
 | `NWC_CACHE` | compile / tune / schedule cache directory |
-| `NWC_CUDA_ARCH` | mcc flag for the target, default `--cuda-arch=1200a` |
+| `NWC_CUDA_ARCH` | mcc flag for the target, e.g. `--cuda-arch=890`; default the device's (`--cuda-arch=1200a` on an RTX 50xx) |
 | `NWC_KEEP_SOURCE=1` | keep the generated C / .cu in the cache |
 | `NWC_JIT_VERBOSE` | show mcuda's per-kernel compile messages |
 | `NWC_JIT_PROCS` | processes that precompile a new module's kernels (default half the cores, max 16; 1 off) |
@@ -239,3 +253,5 @@ and 3b9a76e (nwc/emufix) for the direct conv's f32 kernels on the CPU run time. 
 of mcc against nvcc are in [docs/internals.md](docs/internals.md#microc-notes).
 Several GPUs (`NWC_DEVICES`) use only calls mcuda already had; microc branch nwc/p2p adds `cudaDeviceGetP2PAttribute` and
 tests peer access, cross-device event waits and host-staged copies (`tests/cuda/multidev.cu`).
+Ampere / Ada need microc branch nwc/archs: `MCUDA_ARCH` / `--cuda-arch=sm_NN`, PTX checked against the target (an instruction
+the GPU lacks is a compile error naming the GPU it needs), and its own SASS backend only on sm_120 (ptxas elsewhere).

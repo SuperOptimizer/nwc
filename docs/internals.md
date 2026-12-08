@@ -493,6 +493,48 @@ the stall (the reductions of the first layers' gradients, finished last in the b
 bound: one replica replays a CUDA graph, two launch ~100 kernels each from the host. (ultra at lr 1e-3 has loss spikes with
 one GPU or two; the end loss of a 20-step run is noise.)
 
+## GPU architectures (Ampere, Ada, Blackwell)
+
+`nwc_gpu_arch()` (`src/cc.c`) is device 0's compute capability x 10 (`NWC_CUDA_ARCH` overrides; 1200 on mcuda's emulator);
+mcc compiles for it (`--cuda-arch=860`, `890`, `1200a`; mcc refuses an instruction the target lacks, naming the GPU it needs,
+and its own SASS backend is used on sm_120 only, the driver's ptxas elsewhere). What the kernels use (`nwc_gpu_has`):
+
+- sm_120a: the block-scaled `mma.m16n8k32.kind::mxf8f6f4` for an fp8 / mx4 input of a direct conv; e4m3 / e2m1 `cvt`.
+- sm_89: no block scale. `emit_fwd_mx` runs the plain `mma.m16n8k32.f32.e4m3.e4m3` into zeroed sums and adds them into the
+  accumulator times the row's (weight) and column's (voxel) scales, 2^(ea + eb), one 32-channel k block a mma (`DC_F8MMA`;
+  the weight packing is the same, a lane reads the scales of lanes 4g, 4g + 1). e4m3 `cvt`; e2m1 in software. Ada's e4m3 mma
+  accumulates in reduced precision, so its sums differ from the reference's by ~1e-5 relative (act_quant's tolerance there).
+- sm_80 / sm_86: no fp8 mma: an fp8 / mx4 input is decoded to bf16 in staging (the `NWC_NO_MXMMA` path), the staged rounding
+  of GN + SiLU (`nwc_act_staged`) is a stored QST kernel instead, every codec is `src/mxq.inc`'s software one.
+
+The generated source picks codecs by `__CUDA_ARCH__`; the lowering key and the compile cache carry the arch; tuner, schedule
+and calibration caches key on the GPU's name already. The roofline's per-SM rate is per arch (`mac_rate`, `src/jit.c`): bf16 /
+f32-accumulate 256 MACs a clock on GeForce sm_86 / sm_89 / sm_120, 512 on the professional Ampere / Ada cards, 1024 on A100;
+fp8 twice bf16 on Ada (sm_120 keeps 1024).
+
+Measured (RunPod, 2026-12-08; `convbench 64 128`, min ms; nets with `NWC_GEMM=bf16 NWC_TUNE=0 NWC_SEARCH=0`, step ms and the
+sum of the kernels' floors under `NWC_PROFILE=1`; 4090 min of 5 steps, A4000 median). Calibration: RTX 4090 (sm_89) 1008 GB/s, 128 SMs at 2626 MHz: bf16 86.0,
+fp8 172.1 TMAC/s; RTX A4000 (sm_86) 448 GB/s, 48 SMs at 1596 MHz: bf16 39.2 TMAC/s.
+
+| conv 3^3 (TFLOP/s) | 4090 bf16 | 4090 fp8 | A4000 bf16 | A4000 fp8 |
+|---|---|---|---|---|
+| P64 C16 fwd / dgrad / wgrad | 55 / 47 / 37 | 54 / 42 / 35 | 13.4 / 12.8 / 13.4 | 11.0 / 10.6 / 9.7 |
+| P64 C32 | 73 / 71 / 53 | 94 / 89 / 60 | 24.0 / 24.7 / 23.1 | 20.1 / 20.1 / 17.9 |
+| P64 C64 | 96 / 94 / 79 | 122 / 122 / 83 | 37.7 / 37.6 / 32.6 | 34.5 / 34.5 / 23.3 |
+| P128 C16 | 38 / 37 / 40 | 41 / 41 / 42 | 14.1 / 14.1 / 15.7 | 11.1 / 11.1 / 10.6 |
+| P128 C32 | 66 / 66 / 64 | 84 / 84 / 70 | 25.4 / 25.4 / 25.4 | 21.9 / 21.9 / 18.9 |
+| P128 C64 | 91 / 96 / 85 | 126 / 125 / 91 | 34.6 / 34.3 / 26.4 | 30.3 / 32.2 / 18.9 |
+
+| net, step ms (floor ms) | 4090 train | 4090 infer | A4000 train | A4000 infer |
+|---|---|---|---|---|
+| ufsm_tiny 2x4x96^3 | 46.4 (17.2) | 14.2 (3.2) | 141.7 (38.5) | 29.6 (7.1) |
+| ultra 128^3 | 79.9 (46.6) | 30.4 (11.3) | 211.3 (103.2) | 66.7 (24.8) |
+| wind96 4x128^3 | 108.4 (42.1) | 55.3 (7.8) | 319.5 (93.9) | 85.9 (17.3) |
+| ufsm_tiny `NWC_ACT=fp8` | 40.0 (10.2) | | 162.5 (25.9) | |
+
+fp8 pays on Ada (e4m3 mma, 1.3x the bf16 conv at 64 channels); on Ampere it only halves the stored bytes (the decode in
+staging and the software encode in the epilogue cost more than the reads saved at these sizes).
+
 ## microc notes
 nwc wants microc at c8c24e9 or later: since then the FMA intrinsics accumulate in place (vfmadd231), which the CPU
 microkernel depends on for its speed (72 -> 131 GFLOP/s a core). Without a GPU, the direct conv's f32 kernels

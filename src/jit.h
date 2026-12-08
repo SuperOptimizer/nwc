@@ -247,6 +247,12 @@ int nwc_kslots(const jprog *, const kern *, int *s);
 /* cc.c: compile source text through the cache; returns the path of the built artefact (.so or .ptx), malloc'd */
 char *nwc_cc(const char *src, int cuda);
 const char *nwc_mcc_path(void);
+/* the GPU code is made for, ten times its compute capability (1200 Blackwell RTX 50xx, 890 Ada, 860 / 800 Ampere): NWC_CUDA_ARCH's
+   number, else device 0's; 1200 on mcuda's CPU emulator. Gates what the kernels use (nwc_gpu_has) */
+int nwc_gpu_arch(void);
+const char *nwc_cuda_arch_flag(void);   /* mcc's --cuda-arch=N[a] for it (NWC_CUDA_ARCH verbatim if set) */
+enum { GPU_MXMMA, GPU_F8MMA, GPU_F8CVT, GPU_F4CVT };
+int nwc_gpu_has(int feature);   /* block-scaled mma (sm_120a); fp8 mma, fp8 conversions (sm_89+); fp4 conversions (sm_100a+) */
 
 /* jit.c */
 enum { BK_REF, BK_CPU, BK_GPU };
