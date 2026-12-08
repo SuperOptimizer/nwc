@@ -601,7 +601,7 @@ static void prof_desc(const jprog *p, int ki, profent *e)
     if (k->kind == K_CONV || k->kind == K_CONVW) nwc_conv_desc(k, what, sz);
     else if (k->kind == K_GEMM) snprintf(what, sz, "gemm %lldx%lldx%lld b%lld", (long long)k->gm, (long long)k->gn, (long long)k->gk, (long long)k->gb);
     else if (k->kind == K_ATTN)
-        snprintf(what, sz, "attn%s %s %lldx%lld d%lld/%lld b%lld", k->dc[7] ? "-bwd" : "", nwc_attn_tc(k) ? k->dc[8] ? "fp8" : "bf16" : "f32",
+        snprintf(what, sz, "attn%s %s %lldx%lld d%lld/%lld b%lld", k->dc[7] ? "-bwd" : "", nwc_attn_tc(k) ? nwc_attn_f8(k) ? "fp8" : "bf16" : "f32",
                  (long long)k->dc[1], (long long)k->dc[2], (long long)k->dc[3], (long long)k->dc[4], (long long)k->dc[0]);
     else {
         int64_t w = 1, r = 1;

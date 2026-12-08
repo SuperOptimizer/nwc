@@ -962,9 +962,10 @@ static void attn_kernel(lw *L, nt_node *t)
     const int64_t B = prodd(f->shape, 0, r - 2);
     k->kind = K_ATTN, k->rank = 1;
     k->shape[0] = bwd ? B * (Sq + Sk) : B * Sq;
-    /* NWC_ATTN_FP8=1: the fp8 forward (slower than bf16 on the nets measured, so not the default) */
+    /* the fp8 forward: NWC_ATTN_FP8=1, or by default under NWC_ACT=fp8 (NWC_ATTN_FP8=0: bf16) */
     const char *a8 = getenv("NWC_ATTN_FP8");
-    const int f8 = !bwd && a8 && !strcmp(a8, "1");
+    const char *act = getenv("NWC_ACT");
+    const int f8 = bwd ? 0 : a8 && *a8 ? 2 * !strcmp(a8, "1") : act && !strcmp(act, "fp8");
     const int64_t dc[9] = {B, Sq, Sk, D, Dv, f->a[0], f->a[1], bwd, f8};
     memcpy(k->dc, dc, sizeof dc);
     const int64_t ext[5] = {B, Sq, Sk, D, Dv};

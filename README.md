@@ -95,7 +95,8 @@ fp / bf16 / MX4 helpers vendored from ultra).
   on the device; the winner is kept per graph key in `<cache>/sched`. On the benchmarks so far the default schedule always won.
 - **Flash attention** (`src/attn_cu.c`): with `NWC_GEMM=bf16` on the GPU `nt_attention` (head dims <= 128) is one node,
   its forward and backward kernels bf16 mma with an online softmax (masks, causal, windows), nothing of S x S stored;
-  dinovol / vwt / villawind inference 1.4-1.9x faster, training 1.1-1.15x (RTX 5080). `NWC_ATTN=0` off.
+  dinovol / vwt / villawind inference 1.4-1.9x faster, training 1.1-1.15x (RTX 5080). `NWC_ATTN=0` off. Under `NWC_ACT=fp8`
+  the forward runs on the block-scaled fp8 mma, keys resident in shared memory: 1.2-2x faster than bf16 attention.
 - **Step replay**: from the second run a step is one CUDA graph launch (`NWC_GRAPH=0` off; `NWC_HOSTTIME=1` shows host time).
 - **Data parallel** (`src/dp.c`, `NWC_DEVICES=n`): n replicas of the step, one per GPU, the batch split by `nt_input_split`;
   parameter gradients are averaged by a ring all-reduce (peer copies, or staged through pinned host memory where the GPUs
@@ -153,7 +154,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_NO_RECOMP=1` | elementwise nodes with several users stored, not recomputed in each (schedule bit `SC_STORE`) |
 | `NWC_NO_MULTI=1` | no multi-output maps (an AdamW update three kernels a parameter) |
 | `NWC_ATTN` | `0`: attention as its composite ops; `1`: the fused node on any backend (default: GPU with `NWC_GEMM=bf16`) |
-| `NWC_ATTN_FP8=1` | GPU: the fp8 (e4m3, block-scaled mma) flash-attention forward; slower than bf16 so far |
+| `NWC_ATTN_FP8` | GPU: the fp8 (e4m3, block-scaled mma) flash-attention forward, default under `NWC_ACT=fp8` (`0`: bf16; `1`: fp8 even for small ones) |
 | `NWC_MXF4=0` | GPU: an mx4 conv input widened to e4m3 onto the fp8 block-scaled mma (weights e4m3) instead of the fp4 `kind::mxf4` mma |
 | `NWC_UP_FUSE=1` | `nt_upsample_linear` x2 as slices / pads / arithmetic instead of a matmul per axis |
 | `NWC_TUNE` | `0`: heuristic tiles, no on-device tuning |
