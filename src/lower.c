@@ -397,6 +397,19 @@ static void conv_kernel(lw *L, nt_node *t)
    X[n][ci][o + t - P] Wt[co][ci][t] (the forward conv; the data gradient as the forward conv of g with Wt[ci][co][t] =
    W[co][ci][K - 1 - t] and pad K - 1 - P), its weights packed first by a CONVW kernel into a buffer of their own; and the
    weight gradient dW[co][ci][t] = sum over n, o of g[n][co][o] X[n][ci][o + t - P] */
+/* a strided conv's data gradient as S^3 phases (ufsm's parity decomposition): dx at S m + r along an axis takes the taps
+   t = S j + q (q = (r + P) mod S) from g at m + c - j (c = (r + P - q) / S), a stride-1 forward-form conv of g with the J
+   flipped taps W[S (J - 1 - s) + q] and pad J - 1 - c, O outputs. Phase r of axis d of conv t, 0 when the direct conv cannot
+   take it. */
+typedef struct { int64_t J, P, O, tap0; } dphase;
+static int conv_phase(const nt_node *t, const nt_node *W, int d, int r, dphase *f)
+{
+    const int64_t S = t->cv[d], K = W->shape[2 + d], P = t->cv[3 + d], D = t->shape[2 + d], q = (r + P) % S, c = (r + P - q) / S;
+    f->J = K > q ? (K - q + S - 1) / S : 0, f->P = f->J - 1 - c, f->O = (D - r + S - 1) / S, f->tap0 = S * (f->J - 1) + q;
+    return f->J >= 1 && f->J <= 3 && f->P >= 0 && f->P <= f->J - 1 && f->O >= 1;
+}
+static int conv_strided(const nt_node *t) { return t->cv[0] != 1 || t->cv[1] != 1 || t->cv[2] != 1; }
+
 static int dconv_ok(const lw *L, const nt_node *t)
 {
     const char *e = getenv("NWC_NO_DCONV"), *gm = getenv("NWC_GEMM");
@@ -405,6 +418,17 @@ static int dconv_ok(const lw *L, const nt_node *t)
     if (t->cv[10] != 3 || t->cv[9] != 1 || !nwc_conv_direct_ok()) return 0;
     if (L->sched & (t->op == OP_CONV_BWD_WEIGHT ? SC_GEMM_WG : SC_GEMM_FWD)) return 0;
     const nt_node *W = t->op == OP_CONV_BWD_WEIGHT ? t : t->in[1];
+    const char *ns = getenv("NWC_NO_DCONV_STRIDE");
+    if (t->op == OP_CONV_BWD_DATA && conv_strided(t) && !(ns && strcmp(ns, "0"))) {   /* the phases (stride 2 at most) */
+        for (int i = 0; i < 3; i++) {
+            if (t->cv[i] > 2 || t->cv[6 + i] != 1 || W->shape[2 + i] > 3) return 0;
+            for (int r = 0; r < t->cv[i]; r++) {
+                dphase f;
+                if (!conv_phase(t, W, i, r, &f)) return 0;
+            }
+        }
+        return 1;
+    }
     for (int i = 0; i < 3; i++)
         if (t->cv[i] != 1 || t->cv[6 + i] != 1 || W->shape[2 + i] > 3 || t->cv[3 + i] > W->shape[2 + i] - 1) return 0;
     /* a 1^3 weight gradient is a plain GEMM (a convT's 1^3 conv to 8 Co channels: 64 -> 256 at 32^3 x 2 took 568 ms as a
@@ -452,17 +476,13 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
 }
 
 static void add_stat(lw *L, nt_node *y, nt_node *s);
-static void dconv_kernel(lw *L, nt_node *t)
+/* one direct conv (and the CONVW kernel packing its weights) into L->k on: geometry dc, phase dph, the flipped taps of a data
+   gradient W[tap0 - S v] */
+static void dconv_one(lw *L, nt_node *t, const int64_t dc[16], const int64_t dph[9], const int64_t tap0[3])
 {
     jprog *p = L->p;
     const int wg = t->op == OP_CONV_BWD_WEIGHT, bd = t->op == OP_CONV_BWD_DATA;
     nt_node *X = t->in[0];
-    const nt_node *W = wg ? t : t->in[1], *Y = wg ? t->in[1] : t;
-    int64_t dc[16] = {wg, X->shape[0], X->shape[1], Y->shape[1]};
-    for (int i = 0; i < 3; i++) {
-        dc[4 + i] = X->shape[2 + i], dc[7 + i] = Y->shape[2 + i], dc[10 + i] = W->shape[2 + i];
-        dc[13 + i] = bd ? W->shape[2 + i] - 1 - t->cv[3 + i] : t->cv[3 + i];
-    }
     int v[10];
     /* an input stored e4m3 meets weights the packing kernel rounds to e4m3 per 32 input channels (as bf16 rounds them), on the
        block-scaled mma (NWC_GEMM=bf16; NWC_NO_MXMMA=1: dequantised to bf16) */
@@ -474,13 +494,14 @@ static void dconv_kernel(lw *L, nt_node *t)
     if (!wg) {   /* this kernel packs the weights into a buffer of their own; the conv follows */
         kern *k = L->k;
         k->kind = K_CONVW, k->dmx = dmx, k->dfma = fma;
-        memcpy(k->dc, dc, sizeof dc);
+        memcpy(k->dc, dc, sizeof k->dc);
         const int64_t ext[5] = {dc[3], dc[2], dc[10], dc[11], dc[12]};
         for (int d = 0; d < 5; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
         int iw[5] = {v[0], v[1], v[2], v[3], v[4]};
         if (bd) {
             iw[0] = v[1], iw[1] = v[0];
-            for (int d = 0; d < 3; d++) iw[2 + d] = x_bin(&k->p, B_SUB, x_ci(&k->p, dc[10 + d] - 1), v[2 + d]);
+            for (int d = 0; d < 3; d++)
+                iw[2 + d] = x_bin(&k->p, B_SUB, x_ci(&k->p, tap0[d]), t->cv[d] > 1 ? x_bin(&k->p, B_MUL, v[2 + d], x_ci(&k->p, t->cv[d])) : v[2 + d]);
         }
         k->root = expr(L, t->in[1], iw, 0);
         nt_dtype wdt;
@@ -498,12 +519,13 @@ static void dconv_kernel(lw *L, nt_node *t)
     }
     kern *k = L->k;
     k->kind = K_CONV, k->dmx = dmx, k->dfma = fma;
-    memcpy(k->dc, dc, sizeof dc);
+    memcpy(k->dc, dc, sizeof k->dc);
+    memcpy(k->dph, dph, sizeof k->dph);
     const int64_t ext[10] = {dc[1], dc[2], dc[4], dc[5], dc[6], dc[1], dc[3], dc[7], dc[8], dc[9]};
     for (int d = 0; d < 10; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
     k->ga = expr(L, X, v, 0);
     if (wg) k->gbx = expr(L, t->in[1], v + 5, 0);
-    if (wg) return;
+    if (wg || dph[0]) return;
     kern *cw = &p->k[p->nk - 2];
     for (int i = 0; i < L->g.n; i++)
         if (L->stat_of[i] == t->lix - 1) {
@@ -511,6 +533,37 @@ static void dconv_kernel(lw *L, nt_node *t)
             const int ss = k->sts[k->nst - 1];
             cw->sts[cw->nst++] = ss, x_load(&cw->p, ss, x_ci(&cw->p, 0));   /* the CONVW kernel zeroes the sums */
         }
+}
+static void dconv_kernel(lw *L, nt_node *t)
+{
+    jprog *p = L->p;
+    const int wg = t->op == OP_CONV_BWD_WEIGHT, bd = t->op == OP_CONV_BWD_DATA, out = L->k->out;
+    const nt_node *X = t->in[0], *W = wg ? t : t->in[1], *Y = wg ? t->in[1] : t;
+    const int phased = bd && conv_strided(t), nph = phased ? (int)(t->cv[0] * t->cv[1] * t->cv[2]) : 1;
+    for (int ph = 0; ph < nph; ph++) {
+        int64_t dc[16] = {wg, X->shape[0], X->shape[1], Y->shape[1]}, dph[9] = {0}, tap0[3];
+        for (int i = 0; i < 3; i++) {
+            dc[4 + i] = X->shape[2 + i], dc[7 + i] = Y->shape[2 + i], dc[10 + i] = W->shape[2 + i];
+            dc[13 + i] = bd ? W->shape[2 + i] - 1 - t->cv[3 + i] : t->cv[3 + i];
+            tap0[i] = W->shape[2 + i] - 1;
+        }
+        for (int a = 2, rest = ph; phased && a >= 0; a--) {   /* phase ph: its offset r along z, y, x (x fastest) */
+            const int S = t->cv[a], r = rest % S;
+            rest /= S;
+            dphase f;
+            conv_phase(t, W, a, r, &f);
+            dc[7 + a] = f.O, dc[10 + a] = f.J, dc[13 + a] = f.P, tap0[a] = f.tap0;
+            dph[a] = S, dph[3 + a] = r, dph[6 + a] = Y->shape[2 + a];
+        }
+        if (ph) {   /* the next phase: its own CONVW and conv, writing the same output */
+            p->k = realloc(p->k, (size_t)(p->nk + 1) * sizeof *p->k);
+            if (!p->k) nwc_fail("out of memory");
+            kern *n = L->k = &p->k[p->nk++];
+            memset(n, 0, sizeof *n);
+            n->out = out, n->p.prog = p, n->aux = -1;
+        }
+        dconv_one(L, t, dc, dph, tap0);
+    }
 }
 
 /* ---- group statistics in a direct conv's epilogue ----
@@ -548,7 +601,7 @@ static int stat_ok(const lw *L, const nt_node *t, const nt_node *y, const nt_nod
 static nt_node *stat_conv(const lw *L, nt_node *t, int depth)
 {
     if (depth > 64) return nullptr;
-    if (L->slot[t->lix - 1] >= 0) return !is_leaf(t) && dconv_fwd(L, t) ? t : nullptr;
+    if (L->slot[t->lix - 1] >= 0) return !is_leaf(t) && dconv_fwd(L, t) && !conv_strided(t) ? t : nullptr;
     if (!is_elem(t->op) && t->op != OP_RESHAPE) return nullptr;
     for (int k = 0; k < t->nin; k++) {
         nt_node *y = stat_conv(L, t->in[k], depth + 1);
@@ -736,6 +789,16 @@ static void qst_kernel(lw *L, nt_node *t)
     k->dc[0] = t->a[0], k->dc[1] = t->a[2], k->dc[2] = C, k->dc[3] = S;
 }
 
+/* a depthwise conv (one input and one output channel a group: MedNeXt's) is a map over its taps, not a batch of 1-row GEMMs
+   (gemm 1 x DHW x 27 b C ran 35-226x its floor); NWC_DW_GEMM=1 keeps the GEMM */
+static int conv_depthwise(const nt_node *t)
+{
+    const char *e = getenv("NWC_DW_GEMM");
+    if (t->op < OP_CONV || t->cv[9] < 2 || (e && strcmp(e, "0"))) return 0;
+    const nt_node *W = t->op == OP_CONV_BWD_WEIGHT ? t : t->in[1];
+    return W->shape[1] == 1 && W->shape[0] == t->cv[9];
+}
+
 static void build_kernel(lw *L, nt_node *t, int out)
 {
     jprog *p = L->p;
@@ -763,7 +826,7 @@ static void build_kernel(lw *L, nt_node *t, int out)
             dconv_kernel(L, t);
             break;
         }
-        if (t->dt == NT_F32 && !getenv("NWC_NO_GEMM")) {
+        if (t->dt == NT_F32 && !getenv("NWC_NO_GEMM") && !conv_depthwise(t)) {
             gemm_kernel(L, t);
             break;
         }

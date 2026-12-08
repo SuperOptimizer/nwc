@@ -16,11 +16,11 @@ static int have_gpu(void)
 }
 
 /* one case: X [N][Ci][D][H][W] (a slice of a bigger input), W [Co][Ci][K]^3 with pad P; out: y, dW, dX */
-static int dcase(const char *prec, double tol, int N, int Ci, int Co, int D, int H, int Wd, int K, int P)
+static int dcase(const char *prec, double tol, int N, int Ci, int Co, int D, int H, int Wd, int K, int P, int S)
 {
     const int64_t xs[5] = {N, Ci, D + 1, H, Wd + 2}, ws[5] = {Co, Ci, K, K, K};
     const int64_t nx = N * Ci * (D + 1) * H * (Wd + 2), nw = Co * Ci * K * K * K;
-    const int64_t oD = D + 2 * P - K + 1, oH = H + 2 * P - K + 1, oW = Wd + 2 * P - K + 1, ny = N * Co * oD * oH * oW;
+    const int64_t oD = (D + 2 * P - K) / S + 1, oH = (H + 2 * P - K) / S + 1, oW = (Wd + 2 * P - K) / S + 1, ny = N * Co * oD * oH * oW;
     float *x = malloc(sizeof *x * nx), *w = malloc(sizeof *w * nw), *r = malloc(sizeof *r * ny);
     float *o[2];
     /* values bf16 holds exactly, so every product is exact and the sums nearly so in either format */
@@ -39,8 +39,8 @@ static int dcase(const char *prec, double tol, int N, int Ci, int Co, int D, int
         nt X = nt_slice(Xb, (int64_t[]){0, 0, 1, 0, 1}, (int64_t[]){N, Ci, D + 1, H, Wd + 1});
         if (N == 1) X = nt_adds(nt_muls(nt_relu(X), 2), -0.25);   /* an elementwise prologue (kept: the weight gradient reads it too) */
         /* a forward conv alone, its prologue fused into the staging */
-        nt y2 = nt_conv(nt_square(nt_slice(Xb, (int64_t[]){0, 0, 0, 0, 2}, (int64_t[]){N, Ci, D, H, Wd + 2})), Wt, nullptr, (int[]){P, P, P}, nullptr, 1);
-        nt y = nt_conv(X, Wt, nullptr, (int[]){P, P, P}, nullptr, 1), g[2];
+        nt y2 = nt_conv(nt_square(nt_slice(Xb, (int64_t[]){0, 0, 0, 0, 2}, (int64_t[]){N, Ci, D, H, Wd + 2})), Wt, (int[]){S, S, S}, (int[]){P, P, P}, nullptr, 1);
+        nt y = nt_conv(X, Wt, (int[]){S, S, S}, (int[]){P, P, P}, nullptr, 1), g[2];
         nt_grad(nt_sum_all(nt_mul(y, R)), 2, (nt[]){Wt, Xb}, g);
         nt_out(y, o[pass]);
         nt_out(g[0], o[pass] + ny);
@@ -54,7 +54,7 @@ static int dcase(const char *prec, double tol, int N, int Ci, int Co, int D, int
     int bad = 0;
     int64_t off = 0;
     const char *what[4] = {"fwd", "wgrad", "bdata", "fused"};
-    printf("  %s N%d %2d -> %2d %dx%dx%d k%d p%d:", prec, N, Ci, Co, D, H, Wd, K, P);
+    printf("  %s N%d %2d -> %2d %dx%dx%d k%d p%d s%d:", prec, N, Ci, Co, D, H, Wd, K, P, S);
     for (int t = 0; t < 4; t++) {
         double mx = 0, err = 0;
         for (int64_t i = 0; i < len[t]; i++) {
@@ -76,13 +76,16 @@ static int dcase(const char *prec, double tol, int N, int Ci, int Co, int D, int
 static int test_conv_direct(void)
 {
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
-    static const int c[][8] = {{2, 3, 16, 9, 11, 10, 3, 1},  {1, 16, 32, 7, 13, 9, 3, 1}, {1, 32, 64, 6, 9, 17, 3, 1},
-                               {1, 64, 16, 5, 8, 8, 3, 1},   {1, 64, 64, 9, 10, 11, 3, 1}, {1, 16, 3, 10, 9, 8, 3, 0},
-                               {2, 16, 16, 5, 6, 7, 1, 0},   {1, 32, 32, 4, 5, 6, 3, 2}};
+    /* stride 2: the data gradient as 8 phases (lower.c conv_phase; a 1^3 kernel's odd phases have no taps: the GEMM) */
+    static const int c[][9] = {{2, 3, 16, 9, 11, 10, 3, 1, 1},  {1, 16, 32, 7, 13, 9, 3, 1, 1}, {1, 32, 64, 6, 9, 17, 3, 1, 1},
+                               {1, 64, 16, 5, 8, 8, 3, 1, 1},   {1, 64, 64, 9, 10, 11, 3, 1, 1}, {1, 16, 3, 10, 9, 8, 3, 0, 1},
+                               {2, 16, 16, 5, 6, 7, 1, 0, 1},   {1, 32, 32, 4, 5, 6, 3, 2, 1},   {2, 16, 32, 9, 11, 10, 3, 1, 2},
+                               {1, 64, 32, 10, 9, 12, 3, 1, 2}, {1, 16, 16, 7, 6, 9, 2, 0, 2},   {1, 3, 16, 8, 8, 8, 3, 0, 2},
+                               {1, 16, 32, 6, 7, 8, 1, 0, 2}};
     int bad = 0;
     for (int p = 0; p < 2; p++)
         for (size_t i = 0; i < sizeof c / sizeof *c; i++)
-            bad |= dcase(p ? "f32" : "bf16", 1e-5, c[i][0], c[i][1], c[i][2], c[i][3], c[i][4], c[i][5], c[i][6], c[i][7]);
+            bad |= dcase(p ? "f32" : "bf16", 1e-5, c[i][0], c[i][1], c[i][2], c[i][3], c[i][4], c[i][5], c[i][6], c[i][7], c[i][8]);
     return bad;
 }
 NWC_TEST(conv_direct);
@@ -96,7 +99,8 @@ static int test_conv_variants(void)
     static const char *const vb[] = {"2,0,0,2,2",       "8,1,16,2,1,0,0,2", "4,4,64,1,1,4,0,4", "1,1,1,2,1,1,0,1",
                                      "2,2,32,2,2,8,32,16", "4,1,4,2,1,8,16,1",  "0,0,0,0,3,0,0,8"};
     static const char *const vf[] = {"1,0,4,2,1,4,0,1", "4,0,16,1,1,8,0,8", "2,0,8,2,2,2,0,2"};
-    static const int c[][8] = {{1, 32, 64, 6, 9, 17, 3, 1}, {2, 16, 16, 5, 6, 7, 1, 0}, {1, 64, 48, 9, 10, 11, 3, 1}};
+    static const int c[][9] = {{1, 32, 64, 6, 9, 17, 3, 1, 1}, {2, 16, 16, 5, 6, 7, 1, 0, 1}, {1, 64, 48, 9, 10, 11, 3, 1, 1},
+                               {1, 32, 64, 9, 10, 11, 3, 1, 2}};
     int bad = 0;
     for (int a = 0; a < 3; a++) {
         if (a == 2) setenv("NWC_ACT", "fp8", 1);
@@ -106,7 +110,7 @@ static int test_conv_variants(void)
             setenv("NWC_DCV", v[i], 1);
             printf("  [%s]%s\n", v[i], a == 2 ? " fp8" : "");
             for (size_t j = 0; j < sizeof c / sizeof *c; j++)
-                bad |= dcase(a == 1 ? "f32" : "bf16", a == 2 ? 2e-2 : 1e-5, c[j][0], c[j][1], c[j][2], c[j][3], c[j][4], c[j][5], c[j][6], c[j][7]);
+                bad |= dcase(a == 1 ? "f32" : "bf16", a == 2 ? 2e-2 : 1e-5, c[j][0], c[j][1], c[j][2], c[j][3], c[j][4], c[j][5], c[j][6], c[j][7], c[j][8]);
         }
     }
     unsetenv("NWC_DCV"), unsetenv("NWC_ACT");
