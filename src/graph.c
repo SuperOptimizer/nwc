@@ -743,8 +743,9 @@ static void set_cv(nt_node *t, int nd, const int *stride, const int *pad, const 
     t->cv[9] = groups, t->cv[10] = nd;
 }
 
-/* the shape of a direct conv (lower.c dconv_ok: 3D, stride and dilation 1, kernels up to 3): NWC_ACT's producers' placement
-   evaluates the operands of these in their staging; the implicit GEMM (strides) reads its operands stored instead */
+/* the shape of a stride-1 direct conv (lower.c dconv_ok: 3D, stride and dilation 1, kernels up to 3): NWC_ACT's producers'
+   placement evaluates the operands of these in their staging; the implicit GEMM, and the direct conv of a stride 2 (through
+   a space-to-depth or parity phases), read their operands stored instead */
 int nwc_conv_direct(const nt_node *t)
 {
     const nt_node *w = t->in[1];

@@ -1710,7 +1710,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         const int on = backend == BK_GPU && !(qe && strcmp(qe, "0")) && gm && !strcmp(gm, "bf16");
         for (int i = 0; on && i < n; i++) {
             nt_node *t = L.g.list[i], *y = t->nin ? t->in[0] : nullptr;
-            if (!is_qst(t) || is_leaf(y) || !dconv_fwd(&L, y) || L.g.users[y->lix - 1] != 1 || y->rank != 5) continue;
+            if (!is_qst(t) || is_leaf(y) || !dconv_fwd(&L, y) || conv_strided(y) || L.g.users[y->lix - 1] != 1 || y->rank != 5) continue;
             int root = 0;
             for (int r = 0; r < nr; r++) root |= roots[r] == y;
             if (root || conv_fma(&L, y)) continue;
