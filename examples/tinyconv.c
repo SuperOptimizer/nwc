@@ -4,9 +4,17 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include "nt.h"
 
 enum { N = 2, S = 16, C = 8 };
+
+static double now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
 
 /* a volume with two tilted sheets of value ~1 in noise, and its mask */
 static void sample(uint64_t seed, float *x, int32_t *y)
@@ -41,8 +49,10 @@ int main(int argc, char **argv)
     static float x[N * S * S * S], logit[N * 2 * S * S * S];
     static int32_t y[N * S * S * S];
     const int64_t xs[5] = {N, 1, S, S, S}, bs[5] = {1, C, 1, 1, 1}, b3s[5] = {1, 2, 1, 1, 1};
+    double best = 1e9;   /* the fastest step (step_begin to step_end) after 3 warmups */
     for (int s = 0; s < steps; s++) {
         sample((uint64_t)s, x, y);
+        const double t0 = now();
         nt_step_begin();
         nt X = nt_input(NT_F32, 5, xs, x), Y = nt_input(NT_I32, 4, (int64_t[]){N, S, S, S}, y);
         nt h = nt_relu(nt_add(nt_conv(X, w1, nullptr, pad, nullptr, 1), nt_reshape(b1, 5, bs)));
@@ -55,6 +65,7 @@ int main(int argc, char **argv)
         float l;
         nt_out(loss, &l), nt_out(z, logit);
         nt_step_end();
+        if (s >= 3 && now() - t0 < best) best = now() - t0;
         int tp = 0, fp = 0, fn = 0;
         for (int n = 0; n < N; n++)
             for (int v = 0; v < S * S * S; v++) {
@@ -64,6 +75,7 @@ int main(int argc, char **argv)
         if (s % 10 == 0 || s == steps - 1)
             printf("step %3d  loss %.4f  dice %.3f\n", s, l, 2.0 * tp / (2.0 * tp + fp + fn + 1e-9));
     }
+    if (steps > 3) printf("min step %.3f ms\n", best * 1e3);
     nt_opt_free(&o);
     nt_free_all();
     return 0;

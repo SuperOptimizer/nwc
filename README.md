@@ -25,8 +25,10 @@ is chosen by timing the candidates on the device, once per kernel and device, ke
 heuristic instead, `NWC_TUNE_VERBOSE=1`: report). `NWC_PROFILE=1` times every kernel and prints the totals at exit (the largest 25, `NWC_PROFILE_TOP=n`: n). Each line also carries the kernel's DRAM bytes (every slot it reads or writes once, by dtype) and multiply-adds, recorded at
 lowering, and on the GPU its roofline floor: max(bytes / bandwidth, MACs / tensor rate) and measured / floor. Bandwidth is the
 device's memory clock x 2 x bus width; the tensor rate is SMs x clock x 256 MAC (bf16 mma, f32 accumulate) or 128 (tf32, f32 FMA)
-per SM per clock (sm_120). The clock is the one the driver reports (WSL gives the base clock), so a ratio just under 1 means the
-GPU boosted; tiny kernels show huge ratios (launch bound). Profiling a kernel in depth: `NWC_KEEP_SOURCE=1` keeps the generated
+per SM per clock (sm_120). The clock and the bandwidth are measured, not the driver's (WSL reports the base clock): once per device a calibration kernel
+keeps every SM busy with FMAs for 100 ms and compares clock64 with globaltimer, and a float4 copy over 256 MB gives the
+bandwidth; both are cached in `<cache>/tune/dev-*` and printed in the profile header next to the driver's figures
+(`NWC_PEAK_CLOCK_MHZ` / `NWC_PEAK_GBS` override). A ratio just under 1 then means the GPU boosted above the sustained clock; tiny kernels show huge ratios (launch bound). Profiling a kernel in depth: `NWC_KEEP_SOURCE=1` keeps the generated
 .cu under `NWC_CACHE`, and `ncu --kernel-name k<i> ./prog` (k<i> as in the profile) shows its counters, with ncu from the CUDA
 toolkit. WSL2 exposes no GPU performance counters to it in general, and no `ncu` is installed here, so this is untested: the
 roofline numbers above are the substitute.
@@ -114,6 +116,7 @@ kernels), the example's own sampling and metrics (190 us), graph key and lookup 
 
 | file | what |
 |---|---|
+| `scripts/perfcheck.sh` | perf regression check (below) |
 | `include/nt.h` | the API |
 | `src/graph.c` | nodes, shape rules, builders, steps, parameters |
 | `src/ref.c` | reference interpreter |
@@ -129,6 +132,12 @@ kernels), the example's own sampling and metrics (190 us), graph key and lookup 
 | `third_party/ultra` | fp / bf16 / MX4 helpers vendored from ultra (commit in `COMMIT`) |
 
 Tests register with `NWC_TEST(name)` after `static int test_name(void)` (0 pass, `NWC_SKIP` skip) in any `*_test.c`.
+
+## Perf regression check
+`scripts/perfcheck.sh [-n RUNS] [-t PCT]` (GPU) runs convbench at P=64, C=16 and 64, bf16 (`NWC_GEMM=bf16`) and fp8
+(`NWC_ACT=fp8`), forward / dgrad / wgrad, and tinyconv's step time, RUNS times each (3), keeps the minimum of each and exits 1
+if any is more than PCT % (10) slower than `docs/perf-baseline.txt`. `--update` rewrites the baseline (do it on an idle GPU,
+with a warm `NWC_CACHE`). A shared GPU inflates times, so rerun before believing a failure.
 
 ## Running on the GPU (WSL2)
 mcuda finds the NVIDIA driver through `LD_LIBRARY_PATH=/usr/lib/wsl/lib`; without it, it silently uses its CPU emulator.

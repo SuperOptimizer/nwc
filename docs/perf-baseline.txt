@@ -1,0 +1,13 @@
+conv-bf16-C16-dgrad 0.139
+conv-bf16-C16-fwd 0.163
+conv-bf16-C16-wgrad 0.129
+conv-bf16-C64-dgrad 1.057
+conv-bf16-C64-fwd 1.035
+conv-bf16-C64-wgrad 1.358
+conv-fp8-C16-dgrad 0.178
+conv-fp8-C16-fwd 0.204
+conv-fp8-C16-wgrad 0.693
+conv-fp8-C64-dgrad 1.038
+conv-fp8-C64-fwd 0.790
+conv-fp8-C64-wgrad 2.390
+tinyconv-step 0.426

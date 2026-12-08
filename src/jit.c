@@ -494,9 +494,27 @@ static double wall(void);
 int nwc_cu_split(const jprog *, const kern *);
 /* NWC_PROFILE=1: every kernel synchronised and timed; the totals per kernel print at exit */
 static int prof;
-typedef struct { const jprog *p; int k; double t; long n; } profent;
+/* each entry snapshots what the report needs: the program may be freed (nt_free_all) before the atexit dump */
+typedef struct { const jprog *p; int k; double t; long n; char what[96]; double bytes, macs; int bf; } profent;
 static profent *profs;
 static int nprof, capprof;
+static void prof_desc(const jprog *p, int ki, profent *e)
+{
+    const kern *k = &p->k[ki];
+    char *what = e->what;
+    const size_t sz = sizeof e->what;
+    if (k->kind == K_CONV || k->kind == K_CONVW) nwc_conv_desc(k, what, sz);
+    else if (k->kind == K_GEMM) snprintf(what, sz, "gemm %lldx%lldx%lld b%lld", (long long)k->gm, (long long)k->gn, (long long)k->gk, (long long)k->gb);
+    else {
+        int64_t w = 1, r = 1;
+        for (int d = 0; d < k->rank; d++) w *= k->shape[d];
+        for (int d = 0; d < k->nred; d++) r *= k->red[d];
+        snprintf(what, sz, "%s out %lld red %lld", k->kind == K_MAP ? "map" : k->kind == K_SCATTER ? "scatter" : k->kind == K_MX4 ? "mx4" :
+                 (int)p->slot[k->out].dt == ST_BF16 ? "store-bf16" : (int)p->slot[k->out].dt == ST_MX8 ? "store-fp8" : "store-mx4", (long long)w, (long long)r);
+    }
+    e->bytes = k->rbytes, e->macs = k->rmacs;
+    e->bf = k->kind == K_CONV ? k->rbf : k->kind == K_GEMM && p->cfg ? p->cfg[ki].prec == GP_BF16 : 0;
+}
 static void prof_note(const jprog *p, int k, double t)
 {
     for (int i = 0; i < nprof; i++)
@@ -506,8 +524,100 @@ static void prof_note(const jprog *p, int k, double t)
             return;
         }
     if (nprof == capprof) profs = realloc(profs, (size_t)(capprof = capprof ? 2 * capprof : 64) * sizeof *profs);
-    profs[nprof++] = (profent){p, k, 0, -1};
+    profs[nprof] = (profent){p, k, 0, -1};
+    prof_desc(p, k, &profs[nprof++]);
 }
+static void prof_forget(const jprog *p)   /* the program is freed: its entries stay (snapshotted) but no longer match */
+{
+    for (int i = 0; i < nprof; i++)
+        if (profs[i].p == p) profs[i].p = nullptr;
+}
+/* the sustained SM clock and copy bandwidth of the device, measured once per device (<cache>/tune/dev-<hash>): the driver's clock
+   (WSL: the base clock) is far from what the SMs run at. A kernel keeps every SM busy with FMAs for 100 ms and reads clock64 and
+   globaltimer in block 0; the copy is float4 loads / stores over 2 x 256 MB, best of 5. NWC_PEAK_CLOCK_MHZ / NWC_PEAK_GBS override */
+static const char calib_src[] =
+    "extern \"C\" __global__ void clk(float *o, unsigned long long *r)\n{\n"
+    "    float a = threadIdx.x * 1e-3f, b = 1.0001f, c = 0.5f, d = 0.25f;\n"
+    "    unsigned long long t0, t1, c0, c1;\n"
+    "    asm volatile(\"mov.u64 %0, %%globaltimer;\" : \"=l\"(t0));\n"
+    "    asm volatile(\"mov.u64 %0, %%clock64;\" : \"=l\"(c0));\n"
+    "    for (;;) {\n"
+    "        for (int i = 0; i < 4096; i++) { a = a * b + c; c = c * b + d; d = d * b + a; }\n"
+    "        asm volatile(\"mov.u64 %0, %%globaltimer;\" : \"=l\"(t1));\n"
+    "        if (t1 - t0 > 100000000ull) break;\n"
+    "    }\n"
+    "    asm volatile(\"mov.u64 %0, %%clock64;\" : \"=l\"(c1));\n"
+    "    o[blockIdx.x * blockDim.x + threadIdx.x] = a + c + d;\n"
+    "    if (blockIdx.x == 0 && threadIdx.x == 0) r[0] = c1 - c0, r[1] = t1 - t0;\n}\n"
+    "extern \"C\" __global__ void cp(const float4 *x, float4 *y, long n)\n{\n"
+    "    const long st = (long)gridDim.x * blockDim.x;\n"
+    "    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += 4 * st) {\n"
+    "        float4 v0 = x[i], v1 = x[i + st], v2 = x[i + 2 * st], v3 = x[i + 3 * st];\n"
+    "        y[i] = v0, y[i + st] = v1, y[i + 2 * st] = v2, y[i + 3 * st] = v3;\n    }\n}\n";
+static void dev_measure(double *mhz, double *gbs)
+{
+    static double cm, cb;
+    if (!cm) {
+        struct cudaDeviceProp dp;
+        cudaGetDeviceProperties(&dp, 0);
+        char key[40];
+        snprintf(key, sizeof key, "dev-%016llx", (unsigned long long)fnv1(dp.name, fnv1(calib_src, 1469598103934665603ull)));
+        char *path = tune_path(key);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            if (fscanf(f, "%lf %lf", &cm, &cb) != 2) cm = cb = 0;
+            fclose(f);
+        }
+        if (!(cm > 0 && cb > 0)) {
+            char *src = nwc_emit_cu(&(jprog){.nk = 0});
+            const size_t sl = strlen(src);
+            src = realloc(src, sl + sizeof calib_src);
+            memcpy(src + sl, calib_src, sizeof calib_src);
+            struct __mcuda_module *m = tune_module(src);
+            free(src);
+            const long n = 16L << 20;   /* float4s: 256 MB */
+            float *o, *x, *y;
+            unsigned long long *r;
+            const int blocks = dp.multiProcessorCount * 4;
+            ck(cudaMalloc((void **)&o, (size_t)blocks * 256 * 4), "calib");
+            ck(cudaMalloc((void **)&r, 16), "calib");
+            ck(cudaMalloc((void **)&x, (size_t)n * 16), "calib");
+            ck(cudaMalloc((void **)&y, (size_t)n * 16), "calib");
+            cudaMemset(x, 0, (size_t)n * 16), cudaMemset(r, 0, 16);
+            unsigned g[3] = {(unsigned)blocks, 1, 1}, bl[3] = {256, 1, 1};
+            void *a1[2] = {&o, &r};
+            double best = 0;
+            for (int rep = 0; rep < 3; rep++) {   /* the first loads the kernel; the best of the others */
+                if (__mcuda_launch(m, "clk", g, bl, 0, nullptr, a1)) break;
+                ck(cudaDeviceSynchronize(), "calib");
+                unsigned long long h[2];
+                cudaMemcpy(h, r, 16, cudaMemcpyDeviceToHost);
+                const double v = h[1] ? (double)h[0] / (double)h[1] * 1e3 : 0;   /* cycles / ns = GHz */
+                if (rep && v > best) best = v;
+            }
+            cm = best;
+            long nn = n;
+            g[0] = 1024;   /* 4 x 1024 x 256 divides n */
+            void *a2[3] = {&x, &y, &nn};
+            double bt = 1e30;
+            for (int rep = 0; rep < 6; rep++) {
+                const double t0 = wall();
+                if (__mcuda_launch(m, "cp", g, bl, 0, nullptr, a2)) break;
+                ck(cudaDeviceSynchronize(), "calib");
+                const double dt = wall() - t0;
+                if (rep && dt < bt) bt = dt;
+            }
+            cb = bt < 1e29 ? 2.0 * (double)n * 16 / bt / 1e9 : 0;
+            cudaFree(o), cudaFree(r), cudaFree(x), cudaFree(y);
+            if (cm > 0 && cb > 0 && (f = fopen(path, "w"))) fprintf(f, "%.1f %.1f\n", cm, cb), fclose(f);
+        }
+        free(path);
+        if (!(cm > 0)) cm = dp.clockRate / 1e3;
+        if (!(cb > 0)) cb = (double)dp.memoryClockRate * 1e3 * 2 * 256 / 8 / 1e9;
+    }
+    *mhz = cm, *gbs = cb;
+}
+
 static void prof_dump(void)
 {
     double tot = 0;
@@ -525,33 +635,29 @@ static void prof_dump(void)
         int bus = 0;
         cudaDeviceGetAttribute(&bus, (enum cudaDeviceAttr)37, 0);   /* the memory bus width in bits (cuda.h's GLOBAL_MEMORY_BUS_WIDTH) */
         if (!cudaGetDeviceProperties(&dp, 0)) {
-            bw = (double)dp.memoryClockRate * 1e3 * 2 * bus / 8, sms = dp.multiProcessorCount, clk = dp.clockRate * 1e3;
-            fprintf(stderr, "  device %s: %.0f GB/s, %.0f SMs at %.0f MHz: bf16 %.1f, tf32 / f32 %.1f TMAC/s\n", dp.name, bw / 1e9, sms,
-                    clk / 1e6, sms * clk * 256 / 1e12, sms * clk * 128 / 1e12);
+            double mhz, gbs;
+            dev_measure(&mhz, &gbs);
+            const char *ec = getenv("NWC_PEAK_CLOCK_MHZ"), *eb = getenv("NWC_PEAK_GBS");
+            if (ec && atof(ec) > 0) mhz = atof(ec);
+            if (eb && atof(eb) > 0) gbs = atof(eb);
+            bw = gbs * 1e9, sms = dp.multiProcessorCount, clk = mhz * 1e6;
+            fprintf(stderr, "  device %s: %.0f GB/s (spec %.0f), %.0f SMs at %.0f MHz (driver %.0f): bf16 %.1f, tf32 / f32 %.1f TMAC/s\n", dp.name,
+                    gbs, (double)dp.memoryClockRate * 1e3 * 2 * bus / 8 / 1e9, sms, mhz, dp.clockRate / 1e3, sms * clk * 256 / 1e12,
+                    sms * clk * 128 / 1e12);
         }
     }
     const int top = getenv("NWC_PROFILE_TOP") ? atoi(getenv("NWC_PROFILE_TOP")) : 25;   /* (the kernels listed) */
     for (int i = 0; i < nprof && i < top; i++) {
-        const kern *k = &profs[i].p->k[profs[i].k];
-        char what[96];
-        if (k->kind == K_CONV || k->kind == K_CONVW) nwc_conv_desc(k, what, sizeof what);
-        else if (k->kind == K_GEMM) snprintf(what, sizeof what, "gemm %lldx%lldx%lld b%lld", (long long)k->gm, (long long)k->gn, (long long)k->gk, (long long)k->gb);
-        else {
-            int64_t w = 1, r = 1;
-            for (int d = 0; d < k->rank; d++) w *= k->shape[d];
-            for (int d = 0; d < k->nred; d++) r *= k->red[d];
-            snprintf(what, sizeof what, "%s out %lld red %lld", k->kind == K_MAP ? "map" : k->kind == K_SCATTER ? "scatter" : k->kind == K_MX4 ? "mx4" :
-                     (int)profs[i].p->slot[k->out].dt == ST_BF16 ? "store-bf16" : (int)profs[i].p->slot[k->out].dt == ST_MX8 ? "store-fp8" : "store-mx4", (long long)w, (long long)r);
-        }
+        const char *what = profs[i].what;
         const double ms = profs[i].n > 0 ? profs[i].t * 1e3 / profs[i].n : 0.0;
         char fl[80] = "";
         if (bw > 0) {   /* the floor: the larger of the memory time and the tensor time */
-            const int bf = k->kind == K_CONV ? k->rbf : k->kind == K_GEMM && profs[i].p->cfg ? profs[i].p->cfg[profs[i].k].prec == GP_BF16 : 0;
-            const double fm = k->rbytes / bw * 1e3, fc = k->rmacs / (sms * clk * (bf == 2 ? 1024 : bf ? 256 : 128)) * 1e3, f = fm > fc ? fm : fc;
+            const int bf = profs[i].bf;
+            const double fm = profs[i].bytes / bw * 1e3, fc = profs[i].macs / (sms * clk * (bf == 2 ? 1024 : bf ? 256 : 128)) * 1e3, f = fm > fc ? fm : fc;
             snprintf(fl, sizeof fl, " floor %.3f ms (%s) x%.1f", f, fm > fc ? "mem" : "mac", f > 0 ? ms / f : 0.0);
         }
         fprintf(stderr, "  %6.1f%% %9.3f ms/run  k%-3d %s  %.1f MB %.2f GMAC%s\n", 100 * profs[i].t / tot, ms, profs[i].k, what,
-                k->rbytes / 1e6, k->rmacs / 1e9, fl);
+                profs[i].bytes / 1e6, profs[i].macs / 1e9, fl);
     }
 }
 
@@ -793,6 +899,7 @@ static void insert(jprog *p)
 
 static void prog_drop(jprog *p)
 {
+    prof_forget(p);
             if (p->backend == BK_GPU) {
                 if (p->arena) cudaFree(p->arena);
                 if (p->gexec) cudaGraphExecDestroy((cudaGraphExec_t)p->gexec);
