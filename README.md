@@ -75,6 +75,7 @@ per estimated second. Gradients equal the unplanned step's (`nwc test plan_budge
 | `NWC_GEMM` | `f32` (default), `tf32`, `bf16` | GPU GEMM / direct-conv operand type (tensor cores for tf32, bf16; f32 accumulation) |
 | `NWC_ACT` | `f32` (default), `bf16`, `fp8`, `mx4` | storage format of every conv operand (input and, backward, output gradient); fp8 / mx4 are MX blocks of 32 channels with a ue8m0 scale, e4m3 / e2m1 values |
 | `NWC_ACT_SR=1` | | stochastic rounding for the gradients (keyed by element, same each step) |
+| `NWC_ACT_AT` | unset (default), `in` | where fp8 / mx4 rounding happens: at the producer (the conv epilogue stores it; GN + SiLU feeding a direct conv are rounded in its staging and never written, as in ufsm) or at each consumer's operand |
 
 With `NWC_GEMM=bf16` the direct conv's forward and data gradient on an fp8 input use the block-scaled
 `mma.kind::mxf8f6f4` (sm_120a). Codecs are shared by reference and kernels (`src/mxq.inc`; `third_party/ultra` has the
@@ -135,6 +136,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_GEMM` | `f32`, `tf32`, `bf16`: GPU operand type |
 | `NWC_ACT` | `f32`, `bf16`, `fp8`, `mx4`: conv operand storage |
 | `NWC_ACT_SR=1` | stochastic rounding of gradients in `NWC_ACT` formats |
+| `NWC_ACT_AT=in` | round low-precision operands at each consumer instead of at the producer (default) |
 | `NWC_NO_GEMM` | f32 convs / matmuls not lowered to the GEMM kernel (tests) |
 | `NWC_NO_DCONV=1` | GPU: implicit GEMM instead of the direct conv |
 | `NWC_NO_CL=1` | GPU: row-major buffers instead of channels-last |

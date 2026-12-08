@@ -4,7 +4,20 @@
    A block is n <= 32 consecutive channels with one ue8m0 scale 2^e, e = ceil(log2(amax / qmax)) clamped to [-126, 126]
    (ultra mx.h, ufsm lp_common.cuh: qmax 448 for e4m3, 6 for e2m1); inputs below FLT_MIN are flushed to zero first. */
 
-/* = cvt.rn.satfinite.e4m3x2.f32 (ufsm mx_sw.cuh mxsw_enc_e4m3): nearest even, saturating to +-448, NaN -> 0x7f */
+/* = cvt.rn.satfinite.e4m3x2.f32 (ufsm mx_sw.cuh mxsw_enc_e4m3): nearest even, saturating to +-448, NaN -> 0x7f. The generated GPU
+   code (NWC_HW_CODEC) runs the instructions themselves, branch free (the decode through f16, exact; NaN a NaN) */
+#ifdef NWC_HW_CODEC
+F unsigned nwc_enc_e4m3(float x) {
+    uint32_t d;
+    asm("{ .reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %1, %2; cvt.u32.u16 %0, t; }" : "=r"(d) : "f"(0.0f), "f"(x));
+    return d & 0xffu;
+}
+F float nwc_dec_e4m3(unsigned b) {
+    float r;
+    asm("{ .reg .b16 t, l; .reg .b32 f; cvt.u16.u32 t, %1; cvt.rn.f16x2.e4m3x2 f, t; cvt.u16.u32 l, f; cvt.f32.f16 %0, l; }" : "=f"(r) : "r"(b & 0xffu));
+    return r;
+}
+#else
 F unsigned nwc_enc_e4m3(float x) {
     const uint32_t u = nwc_bits(x), s = (u >> 24) & 0x80u, a = u & 0x7fffffffu;
     if (a > 0x7f800000u) return 0x7fu;
@@ -23,6 +36,7 @@ F float nwc_dec_e4m3(unsigned b) {
     if (e) return nwc_float(s | (e + 120u) << 23 | m << 20);
     return nwc_float(s | nwc_bits((float)m * 0x1p-9f));
 }
+#endif
 /* the uniform of a stochastically rounded element: 24 bits of its hash, exact in float */
 F float nwc_sr_u(uint64_t seed, uint64_t i) { return (float)(nwc_hash(seed, i) >> 40) * 0x1p-24f; }
 /* y (already block-scaled: |y| <= qmax) on the e4m3 / e2m1 grid: nearest even, or (sr) down or up with probability the distance
