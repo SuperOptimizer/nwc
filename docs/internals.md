@@ -82,11 +82,30 @@ kernels: forward a block of 4 warps a 64-query tile, q fragments in registers, p
 fused expressions evaluated in staging), S on m16n8k16, the mask expression evaluated per score, online softmax in base 2
 (-1e30 sentinels: the JIT's fast math), P from the accumulators straight into A fragments, o / l and the log-sum-exp at
 the end. Backward FA2 without atomics: key blocks (k, v in registers, walking query tiles: dV, dK) and query blocks
-(walking key tiles: dQ) in one launch. `NWC_ATTN_FP8=1`: an fp8 forward, q / k rows e4m3 with a scale each, v a scale a
-tile and transposed into shared memory in the order the accumulators give P in (P x 256 to e4m3), both products on the
-block-scaled m16n8k32; it staged through a bf16 scratch for the scales and was slower (vwt inference, NWC_ACT=fp8, 142.8
--> 161.5 ms; dinovol 226.8 -> 237.2), so it is not the default. Nets, RTX 5080 (RunPod pod), NWC_GEMM=bf16, untuned, step
-min ms, before -> after (inference at the default patch, training at 64-voxel patches):
+(walking key tiles: dQ) in one launch.
+
+fp8 attention forward (wf/fp8attn; the default under `NWC_ACT=fp8`, `NWC_ATTN_FP8=0` bf16, `=1` fp8 even where too small
+to pay): both products on the block-scaled `mma.m16n8k32.kind::mxf8f6f4`, q and k e4m3 with a ue8m0 scale per row and 32
+head columns, v per column and 32 keys (MX blocks along each mma's K, so the scales are the mma's own), P x 256 to e4m3
+straight from the accumulators. The first version was 3x slower than bf16 (vwt 384 x 384 x 1024 heads: 2.48 ms against
+0.81) because every 64-query block re-staged and re-quantised all of k and v (6 times at 384 keys) in several passes
+through a bf16 scratch (a row max, a tile max by atomics, byte-wise transposes, 4 barriers a tile). Now the operands'
+expressions go straight to e4m3 in one pass (a thread 8 values, the block's max by two shuffles), and at 1 byte a value
+every key a block's queries see stays resident in shared memory (up to a few hundred keys at head dim 64): staged once,
+the block (16 warps, 256 queries) walks its query tiles with no barrier in the key loop; longer key ranges go a 64-key
+tile at a time with 8 warps. Where there are fewer 64-query tiles than 2 an SM the bf16 kernel runs. Attention forward
+kernel ms a step, RTX 5080 pod, NWC_ACT=fp8, bf16 -> fp8 (first version in brackets): vwt infer 8.53 -> 4.81 (26.85),
+villawind infer 12.76 -> 6.17 (15.30), dinovol infer 4.47 -> 3.68 (14.12), timesformer infer 2.10 -> 1.86 (3.43);
+training at 64 voxels vwt 0.42 -> 0.44, villawind 0.57 -> 0.47, dinovol 0.24 -> 0.25, timesformer 2.12 -> 1.88. Step
+ms: vwt infer 137.1 -> 134.0, villawind 157.8 -> 150.7, dinovol 211.5 -> 210.1, timesformer 74.7 -> 74.5 (training
+unchanged within 1%: its backward stays bf16). The 384-key kernels reach the f32 operands' DRAM floor (0.44 ms, floor 0.47
+by the roofline's count); going further needs the projections to store q / k / v as e4m3. Error against the double
+reference (attn_fused test): y max 4-6e-2, mean 1e-2 of the largest value (bf16: 3e-3, 5e-4); vwt's training loss at step
+60 0.3973 (bf16 attention 0.3974), timesformer 0.6931 (0.6931). The backward stays bf16 (FA2) on the forward's o and
+log-sum-exp.
+
+Nets, RTX 5080 (RunPod pod), NWC_GEMM=bf16, untuned, step min ms, flash attention before -> after (inference at the
+default patch, training at 64-voxel patches):
 
 | net | infer f32 act | infer fp8 act | train f32 act | train fp8 act |
 |---|---|---|---|---|

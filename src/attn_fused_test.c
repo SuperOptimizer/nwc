@@ -57,14 +57,15 @@ static int cmp(const char *what, const acase *c, const float *a, const float *b,
     int bad = 0;
     printf("  %-8s %-10s", c->name, what);
     for (int t = 0; t < (c->mask ? 5 : 4); t++) {
-        double mx = 0, err = 0;
+        double mx = 0, err = 0, sum = 0;
         for (int64_t i = 0; i < len[t]; i++) {
             mx = fmax(mx, fabs(a[off + i]));
             const double e = fabs((double)a[off + i] - b[off + i]);
-            err = e > err || e != e ? e : err;
+            err = e > err || e != e ? e : err, sum += e;
         }
         const int ok = err <= tol * mx;
         printf(" %s %.1e%s", nm[t], err / mx, ok ? "" : " FAIL");
+        if (!t) printf(" (mean %.1e)", sum / (double)len[t] / mx);
         bad |= !ok;
         off += len[t];
     }
@@ -107,12 +108,20 @@ static int test_attn_fused(void)
             run(c, BK_GPU, 1, o);
             bad |= cmp("gpu bf16", c, ref, o, 3e-2);
             setenv("NWC_ACT", "fp8", 1);
+            setenv("NWC_ATTN_FP8", "0", 1);
             run(c, BK_GPU, 1, o);
             bad |= cmp("gpu fp8 act", c, ref, o, 3e-2);
-            setenv("NWC_ATTN_FP8", "1", 1);   /* the fp8 forward: e4m3 q, k, v, P (3 mantissa bits) */
+            setenv("NWC_ATTN_FP8", "1", 1);   /* the fp8 forward (forced: by default small ones stay bf16): e4m3 q, k, v, P (3 mantissa bits) */
             run(c, BK_GPU, 1, o);
             bad |= cmp("gpu fp8 attn", c, ref, o, 0.2);
-            unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_ATTN_FP8");
+            setenv("NWC_ATTN_FP8_G", "2", 1), setenv("NWC_ATTN_FP8_NW", "1", 1);   /* (16-query tiles, two a block) */
+            run(c, BK_GPU, 1, o);
+            bad |= cmp("gpu fp8 g2", c, ref, o, 0.2);
+            unsetenv("NWC_ATTN_FP8_G"), unsetenv("NWC_ATTN_FP8_NW");
+            setenv("NWC_ATTN_FP8_RES", "0", 1);   /* (a key tile at a time) */
+            run(c, BK_GPU, 1, o);
+            bad |= cmp("gpu fp8 tile", c, ref, o, 0.2);
+            unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_ATTN_FP8"), unsetenv("NWC_ATTN_FP8_RES");
         }
         free(ref), free(o);
     }
