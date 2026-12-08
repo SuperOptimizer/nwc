@@ -713,6 +713,18 @@ static void dev_measure(double *mhz, double *gbs)
     *mhz = cm, *gbs = cb;
 }
 
+/* dense multiply-adds an SM a clock, f32 accumulate, of a kernel's kind (bf: 0 f32 FMA / tf32, 1 bf16 mma, 2 e4m3 mma): sm_120
+   (RTX 50xx) bf16 256, fp8 1024 (as before; tf32 128); Ada and GA10x bf16 256 on GeForce, 512 on the professional cards (RTX A /
+   Ada, L4, L40), fp8 twice bf16 on Ada; A100 bf16 1024, f32 FMA 64 */
+static double mac_rate(int bf, const char *name)
+{
+    const int a = nwc_gpu_arch(), pro = !strstr(name, "GeForce") && !strstr(name, "TITAN");
+    if (a >= 1200) return bf == 2 ? 1024 : bf ? 256 : 128;
+    if (a == 800) return bf ? 1024 : 64;
+    const double r = pro ? 512 : 256;
+    return bf == 2 ? (a >= 890 ? 2 * r : r) : bf ? r : 128;
+}
+
 static void prof_dump(void)
 {
     static int done;   /* (microc's exit can run an atexit handler twice) */
@@ -729,7 +741,7 @@ static void prof_dump(void)
     /* the device's limits: DRAM bandwidth = memory clock x 2 (DDR) x bus width; multiply-adds per second = SMs x clock x the
        per-SM rate of the instruction (dense, sm_120: bf16 / f16 mma with f32 accumulate 256 a clock, tf32 128, f32 FMA 128; fp8
        512, fp4 1024 - unused so far) */
-    double bw = 0, sms = 0, clk = 0;
+    double bw = 0, sms = 0, clk = 0, rate[3] = {128, 256, 1024};
     if (nwc_backend() == BK_GPU) {
         struct cudaDeviceProp dp;
         int bus = 0;
@@ -744,9 +756,10 @@ static void prof_dump(void)
             if (gbs < spec) gbs = spec;
             if (eb && atof(eb) > 0) gbs = atof(eb);
             bw = gbs * 1e9, sms = dp.multiProcessorCount, clk = mhz * 1e6;
-            fprintf(stderr, "  device %s: %.0f GB/s (spec %.0f), %.0f SMs at %.0f MHz (driver %.0f): bf16 %.1f, tf32 / f32 %.1f TMAC/s\n", dp.name,
-                    gbs, (double)dp.memoryClockRate * 1e3 * 2 * bus / 8 / 1e9, sms, mhz, dp.clockRate / 1e3, sms * clk * 256 / 1e12,
-                    sms * clk * 128 / 1e12);
+            for (int i = 0; i < 3; i++) rate[i] = mac_rate(i, dp.name);
+            fprintf(stderr, "  device %s (sm_%d): %.0f GB/s (spec %.0f), %.0f SMs at %.0f MHz (driver %.0f): fp8 %.1f, bf16 %.1f, tf32 / f32 %.1f TMAC/s\n",
+                    dp.name, nwc_gpu_arch() / 10, gbs, (double)dp.memoryClockRate * 1e3 * 2 * bus / 8 / 1e9, sms, mhz, dp.clockRate / 1e3,
+                    sms * clk * rate[2] / 1e12, sms * clk * rate[1] / 1e12, sms * clk * rate[0] / 1e12);
         }
     }
     const int top = getenv("NWC_PROFILE_TOP") ? atoi(getenv("NWC_PROFILE_TOP")) : 25;   /* (the kernels listed) */
@@ -756,7 +769,7 @@ static void prof_dump(void)
         char fl[80] = "";
         if (bw > 0) {   /* the floor: the larger of the memory time and the tensor time */
             const int bf = profs[i].bf;
-            const double fm = profs[i].bytes / bw * 1e3, fc = profs[i].macs / (sms * clk * (bf == 2 ? 1024 : bf ? 256 : 128)) * 1e3, f = fm > fc ? fm : fc;
+            const double fm = profs[i].bytes / bw * 1e3, fc = profs[i].macs / (sms * clk * rate[bf == 2 ? 2 : bf ? 1 : 0]) * 1e3, f = fm > fc ? fm : fc;
             snprintf(fl, sizeof fl, " floor %.3f ms (%s) x%.1f", f, fm > fc ? "mem" : "mac", f > 0 ? ms / f : 0.0);
         }
         fprintf(stderr, "  %6.1f%% %9.3f ms/run  k%-3d %s  %.1f MB %.2f GMAC%s\n", 100 * profs[i].t / tot, ms, profs[i].k, what,

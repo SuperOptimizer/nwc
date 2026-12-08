@@ -110,9 +110,11 @@ static int act_case(const char *fmt, int sr, int N, int Ci, int C1, int C2, int 
     }
     static const char *const cfg[][2] = {{"cpu", nullptr}, {"bf16", nullptr}, {"f32", nullptr}, {"bf16", "1"}};
     /* the reference emulates the quantisation: only an element on a rounding boundary could differ; with the norm in the
-       staging the bf16 mma rounds its operand (2^-9) */
+       staging the bf16 mma rounds its operand (2^-9); so does Ada's e4m3 mma (no block scale: its sums, of a truncated
+       accumulator, scaled after it), which moves elements across the next format's rounding boundaries */
+    const int ada = have_gpu() && strcmp(fmt, "bf16") && nwc_gpu_has(GPU_F8MMA) && !nwc_gpu_has(GPU_MXMMA);
     for (int c = 0; c < 4; c++) {
-        const double tol = gn && c != 2 ? 1e-2 : 1e-5;
+        const double tol = (gn || (ada && c == 1)) && c != 2 ? 1e-2 : 1e-5;
         if (c && !have_gpu()) break;
         if (c) setenv("NWC_GEMM", cfg[c][0], 1);
         if (cfg[c][1]) setenv("NWC_NO_DCONV", "1", 1);

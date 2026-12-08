@@ -56,8 +56,8 @@ static const char prelude[] =
     "    if ((u & 0x7fffffffu) > 0x7f800000u) return v;\n"
     "    return nwc_float(((u + 0x7fffu + (u >> 16 & 1u)) >> 16) << 16); }\n"
     /* MX4 (mx.h, round to nearest): one block of 32 */
-    /* (the GPU: the instruction, branch free; NaN gives 6 as here) */
-    "#ifdef NWC_HW_CODEC\n"
+    /* (the GPU: the instruction where it has it (sm_100a on), branch free; NaN gives 6 as here) */
+    "#if defined(NWC_HW_CODEC) && __CUDA_ARCH__ >= 1000\n"
     "F unsigned nwc_e2m1(float x) {\n"
     "    uint32_t d;\n"
     "    asm(\"{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %1, %2; cvt.u32.u8 %0, t; }\" : \"=r\"(d) : \"f\"(0.0f), \"f\"(x));\n"

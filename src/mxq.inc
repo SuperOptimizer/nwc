@@ -5,8 +5,9 @@
    (ultra mx.h, ufsm lp_common.cuh: qmax 448 for e4m3, 6 for e2m1); inputs below FLT_MIN are flushed to zero first. */
 
 /* = cvt.rn.satfinite.e4m3x2.f32 (ufsm mx_sw.cuh mxsw_enc_e4m3): nearest even, saturating to +-448, NaN -> 0x7f. The generated GPU
-   code (NWC_HW_CODEC) runs the instructions themselves, branch free (the decode through f16, exact; NaN a NaN) */
-#ifdef NWC_HW_CODEC
+   code (NWC_HW_CODEC) runs the instructions themselves where the GPU has them (sm_89 on), branch free (the decode through f16,
+   exact; NaN a NaN) */
+#if defined(NWC_HW_CODEC) && __CUDA_ARCH__ >= 890
 F unsigned nwc_enc_e4m3(float x) {
     uint32_t d;
     asm("{ .reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %1, %2; cvt.u32.u16 %0, t; }" : "=r"(d) : "f"(0.0f), "f"(x));

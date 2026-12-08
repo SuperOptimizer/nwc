@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <cuda_runtime.h>
 #include "jit.h"
 
 static uint64_t fnv(const char *s)
@@ -14,6 +15,38 @@ static uint64_t fnv(const char *s)
     uint64_t h = 1469598103934665603ull;
     for (; *s; s++) h = (h ^ (uint8_t)*s) * 1099511628211ull;
     return h;
+}
+
+const char *mcuda_backend(void);
+int nwc_gpu_arch(void)
+{
+    static int arch;
+    if (!arch) {
+        const char *e = getenv("NWC_CUDA_ARCH");
+        if (e && strchr(e, '=')) e = strchr(e, '=') + 1;
+        if (e && *e) arch = atoi(e + (!strncmp(e, "sm_", 3) ? 3 : 0)) * (!strncmp(e, "sm_", 3) ? 10 : 1);
+        else if (strcmp(mcuda_backend(), "gpu")) arch = 1200;   /* (the emulator runs every instruction) */
+        else {
+            int mj = 0, mn = 0;
+            cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, 0);
+            cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, 0);
+            arch = mj * 100 + mn * 10;
+        }
+        if (arch < 800) nwc_fail("GPU of compute capability %d.%d: nwc needs 8.0 (Ampere) or later", arch / 100, arch / 10 % 10);
+    }
+    return arch;
+}
+const char *nwc_cuda_arch_flag(void)
+{
+    static char f[40];
+    if (getenv("NWC_CUDA_ARCH")) return getenv("NWC_CUDA_ARCH");
+    if (!*f) snprintf(f, sizeof f, "--cuda-arch=%d%s", nwc_gpu_arch(), nwc_gpu_arch() >= 900 ? "a" : "");
+    return f;
+}
+int nwc_gpu_has(int x)
+{
+    const int a = nwc_gpu_arch();
+    return x == GPU_MXMMA ? a >= 1200 && a < 1300 : x == GPU_F4CVT ? a >= 1000 : a >= 890;
 }
 
 static const char *mcc_path(void)
@@ -71,7 +104,7 @@ char *nwc_cc(const char *src, int cuda)
     struct stat ms;
     if (stat(mcc, &ms)) nwc_fail("no compiler at %s (set NWC_MCC)", mcc);
     char id[256];
-    snprintf(id, sizeof id, "|%s|%lld|%lld|%d", mcc, (long long)ms.st_size, (long long)ms.st_mtime, cuda);
+    snprintf(id, sizeof id, "|%s|%lld|%lld|%d%s", mcc, (long long)ms.st_size, (long long)ms.st_mtime, cuda, cuda ? nwc_cuda_arch_flag() : "");
     const uint64_t h = fnv(src) ^ fnv(id) * 0x9e3779b97f4a7c15ull;
     char out[1200], srcp[1200], tmp[1300];
     snprintf(out, sizeof out, "%s/%016llx.%s", dir, (unsigned long long)h, cuda ? "ptx" : "so");
@@ -90,7 +123,7 @@ char *nwc_cc(const char *src, int cuda)
         snprintf(pre, sizeof pre, "%s/cuda/include/mcuda_device.h", mdir);
         snprintf(ptxo, sizeof ptxo, "--ptx-out=%s", tmp);
         snprintf(obj, sizeof obj, "%s.o", tmp);
-        const char *arch = getenv("NWC_CUDA_ARCH") ? getenv("NWC_CUDA_ARCH") : "--cuda-arch=1200a";
+        const char *arch = nwc_cuda_arch_flag();
         char *argv[] = {(char *)mcc, "-O3", "-isystem", inc, "-include", pre, (char *)arch, "--cuda-fast-math", ptxo, "-c", srcp, "-o", obj, nullptr};
         rc = run(argv);
         unlink(obj);

@@ -105,6 +105,7 @@ static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kin
                                              {"NWC_SCHED", "sc"}, {"NWC_NO_QEPI", "nqe"}};
         for (int i = 0; i < 6; i++)
             if (getenv(nm[i][0])) sbs(b, nm[i][1]), sbs(b, getenv(nm[i][0])), sbc(b, ';');
+        sbs(b, "ar"), sbi(b, nwc_gpu_arch()), sbc(b, ';');   /* (what the kernels may use) */
     }
     for (int i = 0; i < g->n; i++) {
         const nt_node *t = g->list[i];
@@ -603,7 +604,7 @@ static void dconv_kernel(lw *L, nt_node *t, nt_node *sy)
     const int sdt = xs >= 0 ? (int)p->slot[xs].dt : 0;   /* (e2m1 widened to e4m3 in staging: 2) */
     const int sq = !wg && L->sq[X->lix - 1];   /* (the staging rounds it: 3 e4m3, 4 e2m1) */
     const int dmx = sq ? 3 + (X->a[0] == NT_FMT_MX4)
-                    : !fma && !wg && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) &&
+                    : !fma && !wg && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) && nwc_gpu_has(GPU_F8MMA) &&
                             (sdt == ST_MX8 || (sdt == ST_MX4 && p->slot[xs].cl % 8 == 0)) ? 1 + (sdt == ST_MX4) : 0;
     if (!wg) {   /* this kernel packs the weights into a buffer of their own; the conv follows */
         kern *k = L->k;
@@ -1374,7 +1375,8 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     L.sq = calloc((size_t)n, 1);
     {
         const char *nm = getenv("NWC_NO_MXMMA"), *gm = getenv("NWC_GEMM");
-        const int on = backend == BK_GPU && !(nm && strcmp(nm, "0")) && gm && !strcmp(gm, "bf16");
+        /* (an e4m3 mma: block-scaled on sm_120a, plain on Ada; none before sm_89) */
+        const int on = backend == BK_GPU && !(nm && strcmp(nm, "0")) && gm && !strcmp(gm, "bf16") && nwc_gpu_has(GPU_F8MMA);
         for (int i = 0; on && i < n; i++) {
             nt_node *t = L.g.list[i];
             if (!is_qst(t) || t->a[3] != 2 || t->rank != 5 || (t->a[0] != NT_FMT_MX8 && t->a[0] != NT_FMT_MX4)) continue;
