@@ -34,6 +34,31 @@ static int test_ops(void)
     nt_read(nt_avg_pool(x, (int[]){2, 2}, nullptr, nullptr), a);
     bad |= ck("max pool", m[0] == fmaxf(fmaxf(xs[0], xs[1]), fmaxf(xs[5], xs[6])));
     bad |= ck("avg pool", fabsf(a[0] - (xs[0] + xs[1] + xs[5] + xs[6]) / 4) < 1e-6f);
+    /* overlapping, padded windows against a direct loop (max pads with -inf, avg counts the padding) */
+    {
+        static const int K[2][2] = {{3, 3}, {3, 2}}, S[2][2] = {{2, 2}, {1, 2}}, P[2][2] = {{1, 1}, {1, 0}};
+        for (int mx = 0; mx < 2; mx++) {
+            const int64_t O0 = (4 + 2 * P[mx][0] - K[mx][0]) / S[mx][0] + 1, O1 = (5 + 2 * P[mx][1] - K[mx][1]) / S[mx][1] + 1;
+            float w[2 * 3 * 4 * 4];
+            nt_read((mx ? nt_avg_pool : nt_max_pool)(x, K[mx], S[mx], P[mx]), w);
+            double e = 0;
+            for (int bc = 0; bc < 6; bc++)
+                for (int64_t i = 0; i < O0; i++)
+                    for (int64_t j = 0; j < O1; j++) {
+                        double r = mx ? 0 : -1e30;
+                        for (int a0 = 0; a0 < K[mx][0]; a0++)
+                            for (int a1 = 0; a1 < K[mx][1]; a1++) {
+                                const int64_t y0 = i * S[mx][0] + a0 - P[mx][0], y1 = j * S[mx][1] + a1 - P[mx][1];
+                                const int in = y0 >= 0 && y0 < 4 && y1 >= 0 && y1 < 5;
+                                const double v = in ? xs[bc * 20 + y0 * 5 + y1] : mx ? 0 : -1e30;
+                                r = mx ? r + v : fmax(r, v);
+                            }
+                        if (mx) r /= K[mx][0] * K[mx][1];
+                        e = fmax(e, fabs(w[(bc * O0 + i) * O1 + j] - r));
+                    }
+            bad |= ck(mx ? "avg pool, stride and pad" : "max pool, stride and pad", e < 1e-5);
+        }
+    }
     float up[2 * 3 * 8 * 5];
     nt_read(nt_upsample_nearest(x, (int[]){2, 1}), up);
     bad |= ck("nearest", up[3 * 5 + 2] == xs[1 * 5 + 2] && up[4 * 5 + 2] == xs[2 * 5 + 2]);

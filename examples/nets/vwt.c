@@ -14,10 +14,13 @@ enum { HEADS = 6, HD = 32, MLP = 768 };
 #else
 enum { HEADS = 4, HD = 48, MLP = 256 };
 #endif
-enum { L = 384, C = 192 };
+enum { C = 192 };
+static int64_t L = 384;   /* the ray; the run's patch P: a P x P x 3P slab (real 128 x 128 x 384) */
 static net_cfg net_main(void)
 {
-    return (net_cfg){5, {1, 2, 128, 128, L}, 1, "128x128x384 B2", 5e-4};
+    const int64_t P = patch(128);
+    L = 3 * P;
+    return (net_cfg){5, {1, 2, P, P, L}, 1, "128x128x384 B2", 5e-4};
 }
 static nt lng(nt x) { return nt_gelu(cln(x)); }
 static nt aconv(nt x, int64_t co, int sxy) { return convg(x, co, (int[]){3, 3, 3}, (int[]){sxy, sxy, 1}, (int[]){1, 1, 1}, 1, 1); }

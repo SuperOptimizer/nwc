@@ -242,6 +242,23 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
 }
 
 static int tune_cached;   /* the schedule search's candidates: tuned schedules from the cache only, no new tuning */
+/* the tuners' scratch: a kernel's own slots, zeroed (index operands read as 0), allocated when it is timed and freed after
+   (a whole program's slots at once, unshared, were tens of GB for a ViT's step) */
+static void scr_take(const jprog *p, void **scr, const int *sl, int ns)
+{
+    for (int s = 0; s < ns; s++)
+        if (!scr[sl[s]]) {
+            const size_t bytes = nwc_slot_bytes(&p->slot[sl[s]]) + 256;
+            ck(cudaMalloc(&scr[sl[s]], bytes), "tune alloc");
+            ck(cudaMemset(scr[sl[s]], 0, bytes), "tune memset");
+        }
+}
+static void scr_drop(void **scr, const int *sl, int ns)
+{
+    for (int s = 0; s < ns; s++)
+        if (scr[sl[s]]) cudaFree(scr[sl[s]]), scr[sl[s]] = nullptr;
+}
+
 static void tune(jprog *p, void **scratch)
 {
     const gprec prec = gemm_prec();
@@ -304,6 +321,7 @@ static void tune(jprog *p, void **scratch)
             int sl2[256];
             const int ns = nwc_kslots(p, k, sl2);
             void *args[256];
+            scr_take(p, scratch, sl2, ns);
             for (int s2 = 0; s2 < ns; s2++) args[s2] = &scratch[sl2[s2]];
             double best = 1e30;
             for (int c = 0; c < nc; c++) {
@@ -321,6 +339,7 @@ static void tune(jprog *p, void **scratch)
                 }
                 if (t < best) best = t, pick = c;
             }
+            scr_drop(scratch, sl2, ns);
             if (pick < 0) pick = 0;
             if (getenv("NWC_TUNE_VERBOSE"))
                 fprintf(stderr, "nwc tune: kernel %d (%lld x %lld x %lld, batch %lld): candidate %d of %d, %.3f ms\n", i, (long long)k->gm,
@@ -398,6 +417,7 @@ static void tune_conv(jprog *p, int i, void **scratch, const struct cudaDevicePr
     int sl[256];
     const int ns = nwc_kslots(p, k, sl);
     void *args[256];
+    scr_take(p, scratch, sl, ns);
     for (int s = 0; s < ns; s++) args[s] = &scratch[sl[s]];
     double bt = 1e30;
     for (int round = 0; round < 3; round++) {
@@ -484,6 +504,7 @@ static void tune_conv(jprog *p, int i, void **scratch, const struct cudaDevicePr
         fclose(f);
     }
     memcpy(k->dv, best, sizeof best);
+    scr_drop(scratch, sl, ns);
     free(path);
 }
 
@@ -518,18 +539,14 @@ static void build(jprog *p)
         int anyg = 0;
         for (int i = 0; i < p->nk; i++) anyg |= p->k[i].kind == K_GEMM || (p->k[i].kind == K_CONV && p->k[i].rmacs >= CONV_TUNE_MACS);
         if (anyg) {   /* scratch buffers for timing: every slot, zeroed */
-            void **scr = calloc((size_t)p->nslot, sizeof *scr);
-            for (int s = 0; s < p->nslot; s++) {
-                const size_t bytes = nwc_slot_bytes(&p->slot[s]) + 256;
-                ck(cudaMalloc(&scr[s], bytes), "tune alloc");
-                ck(cudaMemset(scr[s], 0, bytes), "tune memset");
-            }
+            void **scr = calloc((size_t)p->nslot, sizeof *scr);   /* (scr_take) */
             tune(p, scr);
             struct cudaDeviceProp dp;
             cudaGetDeviceProperties(&dp, 0);
             for (int i = 0; i < p->nk; i++)
                 if (p->k[i].kind == K_CONV) tune_conv(p, i, scr, &dp);
-            for (int s = 0; s < p->nslot; s++) cudaFree(scr[s]);
+            for (int s = 0; s < p->nslot; s++)
+                if (scr[s]) cudaFree(scr[s]);
             free(scr);
         }
         char *src = nwc_emit_cu(p);
@@ -760,7 +777,9 @@ static void enqueue_kernels(jprog *p, void **B)
         if (prof && !ev[0]) ck(cudaEventCreate(&ev[0]), "event"), ck(cudaEventCreate(&ev[1]), "event");
         if (prof) ck(cudaEventRecord(ev[0], gstream), "event");
         const int e = __mcuda_launch(m, l->name, l->grid, l->block, l->shm, gstream, args);
-        if (e) nwc_fail("launch %s: CUDA error %d (%s)", l->name, e, cudaGetErrorString((cudaError_t)e));
+        if (e)
+            nwc_fail("launch %s: CUDA error %d (%s), grid %u %u %u, block %u %u %u, %zu bytes shared", l->name, e, cudaGetErrorString((cudaError_t)e),
+                     l->grid[0], l->grid[1], l->grid[2], l->block[0], l->block[1], l->block[2], l->shm);
         if (prof) {
             float ms = 0;
             ck(cudaEventRecord(ev[1], gstream), "event");

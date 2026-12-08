@@ -152,8 +152,8 @@ int main(int argc, char **argv)
                 fflush(stdout);
                 continue;
             }
-            printf("| %s | %s | %s | %s | %sM | %.1f / %.1f | %.1f | %d | %.1f | %.2f | %.1f | %.1f |\n", r->net, mode, r->in, r->real,
-                   r->params, r->smin, r->smed, r->arena / 1e3, r->nk, r->kms, r->fms, r->smin / r->fms, 2 * r->gmac / r->smin / 1e3);
+            printf("| %s | %s | %s | %s | %s | %.1f / %.1f | %.1f | %d | %.1f | %.2f | %.1f | %.1f |\n", r->net, mode, r->in, r->real,
+                   r->params, r->smin, r->smed, r->arena / 1e3, r->nk, r->kms, r->fms, r->smin / r->fms, 2 * r->gmac / r->smin);   /* GFLOP / ms */
             fflush(stdout);
         }
     for (int j = 0; j < nr; j++) {

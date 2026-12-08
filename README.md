@@ -110,7 +110,10 @@ a search from the start of a 57 MB module, which alone cost 70 s); `CUDA_CACHE_M
 ResEnc U-Net step at 64^3 x 2 (4850 kernels), its kernels already in the caches: first step 70 s -> 16 s. Also: a 1^3
 weight gradient is the GEMM, not the direct conv (a convT's 64 -> 256 at 32^3 x 2: 568 ms -> under 1 ms), and pooling with
 windows that tile the input (stride = kernel, no pad) is a reshape and a reduction instead of a gather through a host-built
-index table (that table was 70% of the host time of a ResEnc step).
+index table (that table was 70% of the host time of a ResEnc step); overlapping or padded windows are the K taps as strided
+views of the padded input, combined by max or summed (a ResNet stem's 3^3 / 2 max pool built a 170M-entry table every step:
+v8in inference 5.7 s -> 0.17 s a step). The tuners allocate scratch for one kernel's buffers at a time (all of a step's,
+unshared, did not fit for a ViT), and a batched GEMM of more than 65535 matrices (x split) folds the batch into gridDim.x.
 
 `examples/nets/<net>.c` (`net.h`: harness and blocks): the networks of `docs/nets.md` with random data,
 `build/examples/nets/<net> train|infer [steps] [patch]` (a training step: forward, loss, gradient, AdamW; an inference

@@ -44,6 +44,24 @@ static int big(int bk)
     bad |= !fp_le(fabs(t - ref_t), 1e-5 * ref_t);
     printf("  sum[0] %.6g (%.6g) max[0] %.6g (%.6g) mean exp %.7g (%.7g) scatter[3] %.6g (%.6g)\n", s[0], ref_s[0], m[0], ref_m[0], t,
            ref_t, r[3], ref_r[3]);
+    /* a batched matmul of more than 65535 matrices (the GPU's grid z stops there) */
+    enum { NB = 66000, MM = 8, KK = 16 };
+    float *a = malloc(sizeof(float) * NB * MM * KK), *c[2];
+    for (int i = 0; i < NB * MM * KK; i++) a[i] = (float)sin(i * 0.11);
+    for (int pass = 0; pass < 2; pass++) {
+        nwc_set_backend(pass ? bk : BK_REF);
+        c[pass] = malloc(sizeof(float) * NB * MM * MM);
+        nt_step_begin();
+        nt A = nt_input(NT_F32, 3, (int64_t[]){NB, MM, KK}, a);
+        nt_out(nt_matmul(A, nt_transpose(A, 1, 2)), c[pass]);
+        nt_step_end();
+        nt_free_all();
+    }
+    double e = 0;
+    for (int i = 0; i < NB * MM * MM; i++) e = fmax(e, fabs(c[1][i] - c[0][i]));
+    printf("  batch %d matmul: worst error %.2g\n", NB, e);
+    bad |= !fp_le(e, 1e-4);
+    free(a), free(c[0]), free(c[1]);
     nwc_set_backend(BK_CPU);
     return bad;
 }
