@@ -1823,12 +1823,12 @@ char *nwc_emit_cu_gemm(const jprog *p, int ki, const gcfg *c, const char *name)
     return b.s;
 }
 
-/* split-K when the output tiles alone leave the device idle: aim at 4 blocks per SM, each split at least 16 k-tiles */
+/* split-K when the output tiles alone leave the device idle: aim at 4 blocks per SM, each split at least 4 k-tiles */
 static int ksplit(const kern *k, const gcfg *c, int sms)
 {
     const int64_t blocks = ((k->gm + c->bm - 1) / c->bm) * ((k->gn + c->bn - 1) / c->bn) * k->gb;
     int64_t s = (4 * sms + blocks - 1) / blocks;
-    const int64_t mx = k->gk / (16 * c->bk);
+    const int64_t mx = k->gk / (4 * c->bk);
     if (s > mx) s = mx;
     if (s * k->gb > 65535) s = 65535 / k->gb;
     return s < 1 ? 1 : (int)s;

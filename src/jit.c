@@ -256,17 +256,18 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
     double area = 0;
     const char *eo = getenv("NWC_GEMM_ORD");
     const int ao = eo && !strcmp(eo, "0") ? 1 : op_ord(k, k->ga, 1, k->gm, 1), bo = eo && !strcmp(eo, "0") ? 0 : op_ord(k, k->gbx, 2, k->gn, 0);
-    /* the tile's area within the matrix, among tiles at most half empty (a 13-row product: 16-row tiles, not 128) */
+    /* the tile's area within the matrix, among tiles at most half empty (a 13-row product: 16-row tiles, not 128), counting the
+       blocks of split-K (ksplit): a long-K product with few output tiles takes big tiles split along K, not small ones */
     for (int i = 0; i < nc; i++) {
         if (c[i].aord != ao || c[i].bord != bo) continue;
-        const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb;
+        const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb * c[i].split;
         const double a = (double)(c[i].bm < k->gm ? c[i].bm : k->gm) * (double)(c[i].bn < k->gn ? c[i].bn : k->gn);
         if (blocks >= 2.0 * sms && 2 * a >= (double)c[i].bm * c[i].bn && a > area) best = i, area = a;
     }
     if (best >= 0) return best;
     for (int i = 0; i < nc; i++) {
         if (c[i].aord != ao || c[i].bord != bo) continue;
-        const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb;
+        const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb * c[i].split;
         const double a = (double)c[i].bm * c[i].bn;
         if (blocks >= 2.0 * sms && a > area) best = i, area = a;
     }
@@ -927,7 +928,10 @@ static void plan_gpu(jprog *p)
             nwc_attn_grid(k, l->grid, l->block, &l->shm);
             work = 0;
         } else if (k->kind == K_MX4) work = p->slot[k->out].numel / 32;
-        else if (k->kind == K_QST) work = 256 * nwc_qst_tiles(k);
+        else if (k->kind == K_QST) {
+            work = 256 * nwc_qst_tiles(k);
+            if (k->nst) l->zero = k->sts[0], l->zbytes = (size_t)p->slot[k->sts[0]].numel * sizeof(float);   /* (its channel sums) */
+        }
         else {
             work = 1;
             for (int d = 0; d < k->rank; d++) work *= k->shape[d];
