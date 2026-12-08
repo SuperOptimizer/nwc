@@ -1,9 +1,11 @@
 /* convbench: the 3x3x3 conv kernels of nwc (forward, data grad, weight grad) timed one at a time, after ufsm's bench_f4conv.
-   build/examples/convbench [P...]   (default 128 256; batch 1, pad 1, f32 params; min wall ms of 10 steps after 2 warmups)
+   build/examples/convbench [P...]   (default 128 256; batch 1, pad 1, f32 params; min wall ms of 10 steps after 2 warmups;
+   CONVBENCH_C=16,32 the channel counts, CONVBENCH_M=fwd,dgrad the kernels)
    Each mode is one step whose only device work is the kernel: operands are parameters, the result is assigned to a parameter. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include "nt.h"
 
@@ -21,12 +23,24 @@ int main(int argc, char **argv)
         nP = 0;
         for (int i = 1; i < argc && nP < 8; i++) Ps[nP++] = atoi(argv[i]);
     }
-    const int cs[3] = {16, 32, 64}, pad[3] = {1, 1, 1};
+    int cs[8] = {16, 32, 64}, nc = 3, mm = 7;
+    const int pad[3] = {1, 1, 1};
+    /* CONVBENCH_C=16,64,128: the channel counts; CONVBENCH_M=fwd|dgrad|wgrad (or several, comma separated): the kernels */
+    if (getenv("CONVBENCH_C")) {
+        nc = 0;
+        for (const char *q = getenv("CONVBENCH_C"); *q && nc < 8; q++)
+            if (q == getenv("CONVBENCH_C") || q[-1] == ',') cs[nc++] = atoi(q);
+    }
+    if (getenv("CONVBENCH_M")) {
+        const char *q = getenv("CONVBENCH_M");
+        mm = (strstr(q, "fwd") ? 1 : 0) | (strstr(q, "dgrad") ? 2 : 0) | (strstr(q, "wgrad") ? 4 : 0);
+    }
     const char *mode[3] = {"fwd", "dgrad", "wgrad"};
     printf("%-6s %-8s %-6s %10s %9s %10s\n", "P", "C", "kernel", "min ms", "TFLOP/s", "DRAM ms");
     for (int ip = 0; ip < nP; ip++)
-        for (int ic = 0; ic < 3; ic++)
+        for (int ic = 0; ic < nc; ic++)
             for (int m = 0; m < 3; m++) {
+                if (!(mm >> m & 1)) continue;
                 const int P = Ps[ip], C = cs[ic];
                 const int64_t xs[5] = {1, C, P, P, P}, ws[5] = {C, C, 3, 3, 3};
                 const double S = (double)P * P * P;

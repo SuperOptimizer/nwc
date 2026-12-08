@@ -492,9 +492,11 @@ static void dconv_kernel(lw *L, nt_node *t)
     /* SC_FMA: a conv with a tiny channel count (a stem, a head) wastes most of a bf16 mma's 16 channels: f32 FMA instead */
     const int fma = (L->sched & SC_FMA) && gm && !strcmp(gm, "bf16") && !strcmp(mcuda_backend(), "gpu") && (dc[2] <= 8 || dc[3] <= 8);
     const int dmx = !fma && !wg && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) && xs >= 0 && (int)p->slot[xs].dt == ST_MX8;
+    /* SC_DIRECT: a forward-form conv Winograd could take (conv_cu.c: bf16, 3^3, not block-scaled) stays on the direct plans */
+    const int dir = !wg && (L->sched & SC_DIRECT) && gm && !strcmp(gm, "bf16") && !fma && !dmx && dc[10] == 3 && dc[11] == 3 && dc[12] == 3;
     if (!wg) {   /* this kernel packs the weights into a buffer of their own; the conv follows */
         kern *k = L->k;
-        k->kind = K_CONVW, k->dmx = dmx, k->dfma = fma;
+        k->kind = K_CONVW, k->dmx = dmx, k->dfma = fma, k->wino = dir;
         memcpy(k->dc, dc, sizeof dc);
         const int64_t ext[5] = {dc[3], dc[2], dc[10], dc[11], dc[12]};
         for (int d = 0; d < 5; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
@@ -518,7 +520,7 @@ static void dconv_kernel(lw *L, nt_node *t)
         c->out = out, c->p.prog = p, c->aux = ws;
     }
     kern *k = L->k;
-    k->kind = K_CONV, k->dmx = dmx, k->dfma = fma;
+    k->kind = K_CONV, k->dmx = dmx, k->dfma = fma, k->wino = dir;
     memcpy(k->dc, dc, sizeof dc);
     const int64_t ext[10] = {dc[1], dc[2], dc[4], dc[5], dc[6], dc[1], dc[3], dc[7], dc[8], dc[9]};
     for (int d = 0; d < 10; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);

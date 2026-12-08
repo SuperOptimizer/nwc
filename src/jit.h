@@ -42,6 +42,7 @@ int x_subst(xpool *, int e, int v, int with);   /* e with variable v replaced */
 int x_node(xpool *, xn);                         /* the node as given, unsimplified */
 
 /* ---- programs (lower.c) ---- */
+#define NWC_DV 9   /* a direct conv's variant parameters (conv_cu.c plan) */
 typedef enum { SB_TEMP, SB_INPUT, SB_PARAM, SB_EXT } sbkind;
 /* slot storage besides nt_dtype (NWC_ACT): bf16; e4m3 bytes or e2m1 nibbles (element i in byte i / 2, bits 4 (i & 1)), then one
    ue8m0 scale byte per block of nwc_slot_bw elements from byte nwc_slot_so. Always channels-last (cl: C padded to 4, past 32 to
@@ -77,7 +78,9 @@ typedef struct {
     int64_t dc[16];
     int fast;                         /* MAP (GPU, no reduction): the domain variable + 1 consecutive threads step along (0: the last) */
     int dfma;                         /* CONV, CONVW: f32 FMA under NWC_GEMM=bf16 (a tiny channel count, schedule SC_FMA) */
-    int dv[8];                        /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
+    int dv[NWC_DV];                   /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
+    int wino;                         /* CONVW: its conv's dv[8] (0 the default, 1 direct, 2 Winograd: the packed weights' layout);
+                                         CONV: 1 direct only (schedule SC_DIRECT) */
     int ar;                           /* MAP: a copy whose output the replicas all-reduce in place, their number (dp.c) */
     int nxo, xo[8], xr[8];            /* MAP without a reduction, row-major: further outputs, slots xo stored xr at the output's index
                                          (lower.c absorb: an optimiser's moments with its parameter) */
@@ -115,7 +118,8 @@ enum {
     SC_ROWMAJOR = 16,  /* no channels-last buffers */
     SC_NOGN = 32,      /* group-norm sums as reductions of their own, not in the conv epilogue */
     SC_STORE = 64,     /* elementwise nodes with several users stored, not recomputed in each (lower.c recompute) */
-    SC_NBITS = 7
+    SC_DIRECT = 128,   /* no Winograd: forward-form 3^3 convs on the direct conv's plans only (conv_cu.c) */
+    SC_NBITS = 8
 };
 /* GPU, one launch of a program (jit.c plan_gpu): grid, block, shared bytes, the argument slots, the slot to clear first */
 typedef struct glaunch {
@@ -188,8 +192,9 @@ int64_t nwc_qst_tiles(const kern *);              /* QST on the GPU: its blocks,
 /* conv_cu.c: the direct conv kernels (CONV, CONVW) as CUDA C, their launch shape (zero: the runtime zeroes the output
    first), a description for the profile */
 char *nwc_emit_cu_conv(const jprog *, int ki, const char *name);   /* name: nullptr for k<ki> */
-int nwc_conv_params(const kern *, int vals[8][8]);                /* the tuner's values of each variant parameter (kern dv) */
-int nwc_conv_variant(const kern *, const int dv[8], char *sig, size_t n);   /* 0: no such plan; else its signature */
+int nwc_conv_params(const kern *, int vals[NWC_DV][8]);           /* the tuner's values of each variant parameter (kern dv) */
+int nwc_conv_variant(const kern *, const int dv[NWC_DV], char *sig, size_t n);   /* 0: no such plan; else its signature */
+int nwc_conv_wino(const kern *);                                  /* CONV: its plan is Winograd F(2,3) */
 void nwc_conv_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem, int *zero);
 void nwc_conv_desc(const kern *, char *buf, size_t n);
 int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weights' elements and type */

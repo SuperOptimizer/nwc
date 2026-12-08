@@ -80,9 +80,11 @@ static int test_conv_direct(void)
                                {1, 64, 16, 5, 8, 8, 3, 1},   {1, 64, 64, 9, 10, 11, 3, 1}, {1, 16, 3, 10, 9, 8, 3, 0},
                                {2, 16, 16, 5, 6, 7, 1, 0},   {1, 32, 32, 4, 5, 6, 3, 2}};
     int bad = 0;
+    setenv("NWC_WINO", "0", 1);   /* (the direct conv: Winograd has its own tests) */
     for (int p = 0; p < 2; p++)
         for (size_t i = 0; i < sizeof c / sizeof *c; i++)
             bad |= dcase(p ? "f32" : "bf16", 1e-5, c[i][0], c[i][1], c[i][2], c[i][3], c[i][4], c[i][5], c[i][6], c[i][7]);
+    unsetenv("NWC_WINO");
     return bad;
 }
 NWC_TEST(conv_direct);
@@ -98,6 +100,7 @@ static int test_conv_variants(void)
     static const char *const vf[] = {"1,0,4,2,1,4,0,1", "4,0,16,1,1,8,0,8", "2,0,8,2,2,2,0,2"};
     static const int c[][8] = {{1, 32, 64, 6, 9, 17, 3, 1}, {2, 16, 16, 5, 6, 7, 1, 0}, {1, 64, 48, 9, 10, 11, 3, 1}};
     int bad = 0;
+    setenv("NWC_WINO", "0", 1);
     for (int a = 0; a < 3; a++) {
         if (a == 2) setenv("NWC_ACT", "fp8", 1);
         const char *const *v = a == 1 ? vf : vb;
@@ -109,10 +112,100 @@ static int test_conv_variants(void)
                 bad |= dcase(a == 1 ? "f32" : "bf16", a == 2 ? 2e-2 : 1e-5, c[j][0], c[j][1], c[j][2], c[j][3], c[j][4], c[j][5], c[j][6], c[j][7]);
         }
     }
-    unsetenv("NWC_DCV"), unsetenv("NWC_ACT");
+    unsetenv("NWC_DCV"), unsetenv("NWC_ACT"), unsetenv("NWC_WINO");
     return bad;
 }
 NWC_TEST(conv_variants);
+/* Winograd F(2,3) (conv_cu.c emit_fwd_wino): the forward conv and data gradient of 3^3 convs against the reference as
+   conv_direct, at bf16's tolerance (U and V rounded to bf16), under each of its variants (NWC_DCV, [8] = 2) */
+static int test_conv_wino(void)
+{
+    if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU (the emulator would take minutes)\n"), NWC_SKIP;
+    static const char *const v[] = {"0,0,0,0,0,0,0,0,2", "4,0,16,0,0,0,0,0,2", "2,0,32,0,0,0,0,0,2", "4,1,16,0,1,4,16,0,2",
+                                    "2,2,32,0,1,8,32,4,2", "2,4,16,0,0,4,64,0,2"};
+    static const int c[][8] = {{2, 3, 16, 9, 11, 10, 3, 1}, {1, 16, 32, 7, 13, 9, 3, 1}, {1, 32, 64, 6, 9, 17, 3, 1},
+                               {1, 64, 16, 5, 8, 8, 3, 1},  {1, 64, 48, 9, 10, 11, 3, 1}, {1, 32, 32, 4, 5, 6, 3, 2}, {1, 16, 3, 10, 9, 8, 3, 0}};
+    int bad = 0;
+    setenv("NWC_SEARCH", "0", 1);   /* (the search could take SC_DIRECT) */
+    for (size_t i = 0; i < sizeof v / sizeof *v; i++) {
+        setenv("NWC_DCV", v[i], 1);
+        printf("  [%s]\n", v[i]);
+        for (size_t j = 0; j < sizeof c / sizeof *c; j++) bad |= dcase("bf16", 1e-2, c[j][0], c[j][1], c[j][2], c[j][3], c[j][4], c[j][5], c[j][6], c[j][7]);
+    }
+    unsetenv("NWC_DCV"), unsetenv("NWC_SEARCH");
+    return bad;
+}
+NWC_TEST(conv_wino);
+/* Winograd's accuracy against the direct conv's, both bf16, on random data (x uniform in [-1, 1], weights He-scaled): the
+   relative RMS and max error of the forward conv and the data gradient against the f64 reference, per channel count.
+   Winograd rounds V = B^T d B (sums of 8 inputs) and U = G g G^T to bf16 where the direct conv rounds d and g: a few
+   times the direct conv's error, still bf16-level (it fails above 4x the direct conv's or 1e-2) */
+static uint64_t acc_rng = 88172645463325252ull;
+static float acc_uni(void)
+{
+    acc_rng ^= acc_rng << 13, acc_rng ^= acc_rng >> 7, acc_rng ^= acc_rng << 17;
+    return (float)((double)(acc_rng >> 11) / 9007199254740992.0 * 2 - 1);
+}
+static int acase(int Ci, int Co, int S)
+{
+    const int64_t xs[5] = {1, Ci, S, S, S}, ws[5] = {Co, Ci, 3, 3, 3}, nx = (int64_t)Ci * S * S * S, nw = (int64_t)Co * Ci * 27, ny = (int64_t)Co * S * S * S;
+    float *x = malloc(sizeof *x * nx), *w = malloc(sizeof *w * nw), *r = malloc(sizeof *r * ny), *o[3];
+    acc_rng = 88172645463325252ull;
+    for (int64_t i = 0; i < nx; i++) x[i] = acc_uni();
+    for (int64_t i = 0; i < nw; i++) w[i] = acc_uni() * (float)sqrt(3.0 / (Ci * 27));
+    for (int64_t i = 0; i < ny; i++) r[i] = acc_uni();
+    for (int pass = 0; pass < 3; pass++) {
+        o[pass] = malloc(sizeof(float) * (ny + nx));
+        nwc_set_backend(pass ? BK_GPU : BK_REF);
+        setenv("NWC_GEMM", "bf16", 1);
+        setenv("NWC_DCV", pass == 2 ? "0,0,0,0,0,0,0,0,2" : "0,0,0,0,0,0,0,0,1", 1);
+        nt Wt = nt_param("w", 5, ws);
+        nt_param_set(Wt, w);
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 5, xs, x), R = nt_input(NT_F32, 5, (int64_t[]){1, Co, S, S, S}, r), g;
+        nt y = nt_conv(X, Wt, nullptr, (int[]){1, 1, 1}, nullptr, 1);
+        nt_grad(nt_sum_all(nt_mul(y, R)), 1, (nt[]){X}, &g);
+        nt_out(y, o[pass]);
+        nt_out(g, o[pass] + ny);
+        nt_step_end();
+        nt_free_all();
+    }
+    unsetenv("NWC_GEMM"), unsetenv("NWC_DCV");
+    nwc_set_backend(BK_CPU);
+    int bad = 0;
+    printf("  %2d -> %2d %d^3:", Ci, Co, S);
+    for (int t = 0; t < 2; t++) {
+        const int64_t off = t ? ny : 0, n = t ? nx : ny;
+        double e[3][2] = {{0}};   /* [direct, wino][rms, max]; e[2] the reference's norms */
+        for (int64_t i = 0; i < n; i++) {
+            const double v = o[0][off + i];
+            e[2][0] += v * v, e[2][1] = fabs(v) > e[2][1] ? fabs(v) : e[2][1];
+            for (int m = 0; m < 2; m++) {
+                const double d = fabs(o[1 + m][off + i] - v);
+                e[m][0] += d * d, e[m][1] = d > e[m][1] ? d : e[m][1];
+            }
+        }
+        for (int m = 0; m < 2; m++) e[m][0] = sqrt(e[m][0] / e[2][0]), e[m][1] /= e[2][1];
+        const int ok = e[1][0] <= 4 * e[0][0] + 1e-6 && e[1][0] < 1e-2;
+        printf(" %s rms direct %.1e wino %.1e, max %.1e %.1e%s", t ? "bdata" : "fwd", e[0][0], e[1][0], e[0][1], e[1][1], ok ? "" : " FAIL");
+        bad |= !ok;
+    }
+    printf("\n");
+    fflush(stdout);
+    free(x), free(w), free(r), free(o[0]), free(o[1]), free(o[2]);
+    return bad;
+}
+static int test_wino_accuracy(void)
+{
+    if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU (the emulator would take minutes)\n"), NWC_SKIP;
+    static const int c[][2] = {{16, 16}, {32, 32}, {64, 64}, {128, 64}, {256, 32}};
+    int bad = 0;
+    setenv("NWC_SEARCH", "0", 1);
+    for (size_t i = 0; i < sizeof c / sizeof *c; i++) bad |= acase(c[i][0], c[i][1], 12);
+    unsetenv("NWC_SEARCH");
+    return bad;
+}
+NWC_TEST(wino_accuracy);
 /* convs chained the way a net chains them: conv -> group norm -> relu -> conv -> conv, its loss and every gradient against
    the reference. On the GPU the group norm's sums come from the first conv's epilogue, the second conv's output (read only
    by convs, or the elementwise kernel's after it) and the gradients the convs pass back are stored channels-last. */
