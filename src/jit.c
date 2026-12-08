@@ -600,6 +600,9 @@ static void prof_desc(const jprog *p, int ki, profent *e)
     const size_t sz = sizeof e->what;
     if (k->kind == K_CONV || k->kind == K_CONVW) nwc_conv_desc(k, what, sz);
     else if (k->kind == K_GEMM) snprintf(what, sz, "gemm %lldx%lldx%lld b%lld", (long long)k->gm, (long long)k->gn, (long long)k->gk, (long long)k->gb);
+    else if (k->kind == K_ATTN)
+        snprintf(what, sz, "attn%s %s %lldx%lld d%lld/%lld b%lld", k->dc[7] ? "-bwd" : "", nwc_attn_tc(k) ? k->dc[8] ? "fp8" : "bf16" : "f32",
+                 (long long)k->dc[1], (long long)k->dc[2], (long long)k->dc[3], (long long)k->dc[4], (long long)k->dc[0]);
     else {
         int64_t w = 1, r = 1;
         for (int d = 0; d < k->rank; d++) w *= k->shape[d];
@@ -608,7 +611,7 @@ static void prof_desc(const jprog *p, int ki, profent *e)
                  (int)p->slot[k->out].dt == ST_BF16 ? "store-bf16" : (int)p->slot[k->out].dt == ST_MX8 ? "store-fp8" : "store-mx4", (long long)w, (long long)r);
     }
     e->bytes = k->rbytes, e->macs = k->rmacs;
-    e->bf = k->kind == K_CONV ? k->rbf : k->kind == K_GEMM && p->cfg ? p->cfg[ki].prec == GP_BF16 : 0;
+    e->bf = k->kind == K_CONV ? k->rbf : k->kind == K_ATTN ? nwc_attn_tc(k) : k->kind == K_GEMM && p->cfg ? p->cfg[ki].prec == GP_BF16 : 0;
 }
 static void prof_note(const jprog *p, int k, double t)
 {
@@ -855,13 +858,16 @@ static void plan_gpu(jprog *p)
             nwc_gemm_grid(k, &p->cfg[i], l->grid, l->block);
             if (p->cfg[i].split > 1) l->zero = k->out;
             work = 0;
+        } else if (k->kind == K_ATTN && nwc_attn_tc(k)) {
+            nwc_attn_grid(k, l->grid, l->block, &l->shm);
+            work = 0;
         } else if (k->kind == K_MX4) work = p->slot[k->out].numel / 32;
         else if (k->kind == K_QST) work = 256 * nwc_qst_tiles(k);
         else {
             work = 1;
             for (int d = 0; d < k->rank; d++) work *= k->shape[d];
         }
-        if (k->kind == K_GEMM || k->kind == K_CONV || k->kind == K_CONVW) {
+        if (k->kind == K_GEMM || k->kind == K_CONV || k->kind == K_CONVW || (k->kind == K_ATTN && nwc_attn_tc(k))) {
         } else if (nwc_cu_blockred(k)) {
             const int S = nwc_cu_split(p, k);
             if (S > 1) l->zero = k->out;

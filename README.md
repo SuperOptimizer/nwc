@@ -77,7 +77,7 @@ per estimated second. Gradients equal the unplanned step's (`nwc test plan_budge
 | `NWC_ACT_SR=1` | | stochastic rounding for the gradients (keyed by element, same each step) |
 
 With `NWC_GEMM=bf16` the direct conv's forward and data gradient on an fp8 input use the block-scaled
-`mma.kind::mxf8f6f4` (sm_120a). Codecs are shared by reference and kernels (`src/mxq.inc`; `third_party/ultra` has the
+`mma.kind::mxf8f6f4`, on an mx4 input `mma.kind::mxf4` (e2m1 x e2m1, sm_120a). Codecs are shared by reference and kernels (`src/mxq.inc`; `third_party/ultra` has the
 fp / bf16 / MX4 helpers vendored from ultra).
 
 ## Performance
@@ -87,6 +87,9 @@ fp / bf16 / MX4 helpers vendored from ultra).
 - **Tuner**: GEMM tiles, and direct convs of 5e8+ MACs, are timed on the device once per kernel and device and kept in `<cache>/tune`.
 - **Schedule search** (`NWC_SEARCH`): new GPU steps of 1 GFLOP or more are lowered under candidate schedules, each timed
   on the device; the winner is kept per graph key in `<cache>/sched`. On the benchmarks so far the default schedule always won.
+- **Flash attention** (`src/attn_cu.c`): with `NWC_GEMM=bf16` on the GPU `nt_attention` (head dims <= 128) is one node,
+  its forward and backward kernels bf16 mma with an online softmax (masks, causal, windows), nothing of S x S stored;
+  dinovol / vwt / villawind inference 1.4-1.9x faster, training 1.1-1.15x (RTX 5080). `NWC_ATTN=0` off.
 - **Step replay**: from the second run a step is one CUDA graph launch (`NWC_GRAPH=0` off; `NWC_HOSTTIME=1` shows host time).
 - **Data parallel** (`src/dp.c`, `NWC_DEVICES=n`): n replicas of the step, one per GPU, the batch split by `nt_input_split`;
   parameter gradients are averaged by a ring all-reduce (peer copies, or staged through pinned host memory where the GPUs
@@ -139,7 +142,9 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_NO_DCONV=1` | GPU: implicit GEMM instead of the direct conv |
 | `NWC_NO_CL=1` | GPU: row-major buffers instead of channels-last |
 | `NWC_NO_GNFUSE=1` | GPU: group-norm sums as their own reductions, not in the conv epilogue |
-| `NWC_NO_MXMMA=1` | GPU: bf16 mma on decoded fp8 input instead of block-scaled mma |
+| `NWC_NO_MXMMA=1` | GPU: bf16 mma on decoded fp8 / mx4 input instead of block-scaled mma |
+| `NWC_ATTN` | `0`: attention as its composite ops; `1`: the fused node on any backend (default: GPU with `NWC_GEMM=bf16`) |
+| `NWC_ATTN_FP8=1` | GPU: the fp8 (e4m3, block-scaled mma) flash-attention forward; slower than bf16 so far |
 | `NWC_UP_FUSE=1` | `nt_upsample_linear` x2 as slices / pads / arithmetic instead of a matmul per axis |
 | `NWC_TUNE` | `0`: heuristic tiles, no on-device tuning |
 | `NWC_TUNE_VERBOSE=1` | report the tuner |

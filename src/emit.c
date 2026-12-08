@@ -1,5 +1,6 @@
 /* Emitters: kernels as C (a function per kernel over a slice of its outermost loops, run by the thread pool) or as CUDA C
    (a __global__ per kernel). Every expression node is one statement, placed in the innermost loop it depends on. */
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -409,11 +410,14 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
 
 static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, const char *name);
 
+static void emit_attn(sbuf *b, const jprog *p, int ki, int cu);
+static void emit_sub(sbuf *b, const kern *k, int root, int ind);
 static void emit_c_kernel(sbuf *b, const jprog *p, int ki)
 {
     const kern *k = &p->k[ki];
     if (k->kind == K_GEMM) { emit_c_gemm(b, p, ki); return; }
     if (k->kind == K_QST) { emit_qst(b, p, ki, 0); return; }
+    if (k->kind == K_ATTN) { emit_attn(b, p, ki, 0); return; }
     int sl[256];
     const int ns = kslots(p, k, sl);
     sb(b, "static void k%d(void *const *B, int64_t lo, int64_t hi) {\n", ki);
@@ -469,6 +473,103 @@ static void emit_c_kernel(sbuf *b, const jprog *p, int ki)
     lv_free(&L);
 }
 
+
+/* ---- attention without tensor cores (lower.c attn_kernel): a task a query row (forward; backward: its dq) or a key row
+   (backward: its dk, dv), the scores recomputed and softmaxed online, nothing of S x S stored. The CPU's, and the GPU's
+   under f32 (a thread a task). ---- */
+static void asub(sbuf *b, const kern *k, int root, const char *dst, int ind)
+{
+    sb(b, "%*s{\n", ind, "");
+    emit_sub(b, k, root, ind + 4);
+    sb(b, "%*s%s t%d;\n%*s}\n", ind + 4, "", dst, root, ind, "");
+}
+/* the visibility of key v2 from query v1 (causal, window) as a condition, or null */
+static void attn_vis(sbuf *b, const kern *k)
+{
+    sb(b, "1");
+    if (k->dc[5]) sb(b, " && v2 <= v1");
+    if (k->dc[6]) sb(b, " && v1 - v2 < %lldll && v2 - v1 < %lldll", (long long)k->dc[6], (long long)k->dc[6]);
+}
+static void attn_score(sbuf *b, const kern *k, const char *qd, const char *kd, int ind)
+{
+    const long long D = (long long)k->dc[3];
+    sb(b, "%*sfloat s = 0.0f;\n%*sfor (v3 = 0; v3 < %lldll; v3++) {\n", ind, "", ind, "", D);
+    if (qd) sb(b, "%*s    float a = %s;\n", ind, "", qd);
+    else sb(b, "%*s    float a;\n", ind, ""), asub(b, k, k->at[0], "a =", ind + 4);
+    if (kd) sb(b, "%*s    float c = %s;\n", ind, "", kd);
+    else sb(b, "%*s    float c;\n", ind, ""), asub(b, k, k->at[1], "c =", ind + 4);
+    sb(b, "%*s    s += a * c;\n%*s}\n%*ss *= %af;\n", ind, "", ind, "", ind, "", (double)(float)(1 / sqrt((double)D)));
+    if (k->at[3] >= 0) asub(b, k, k->at[3], "s +=", ind);
+}
+static void emit_attn(sbuf *b, const jprog *p, int ki, int cu)
+{
+    const kern *k = &p->k[ki];
+    int sl[256];
+    const int ns = kslots(p, k, sl);
+    const long long B = (long long)k->dc[0], Sq = (long long)k->dc[1], Sk = (long long)k->dc[2], D = (long long)k->dc[3], Dv = (long long)k->dc[4];
+    const long long W = Sq * D + Sk * D + Sk * Dv;
+    if (cu) {
+        sb(b, "extern \"C\" __global__ void k%d(", ki);
+        for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
+        sb(b, ") {\n    for (int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; p < %lldll; p += (int64_t)gridDim.x * blockDim.x) {\n",
+           (long long)k->shape[0]);
+    } else {
+        sb(b, "static void k%d(void *const *B, int64_t lo, int64_t hi) {\n", ki);
+        for (int i = 0; i < ns; i++) sb(b, "    %s *const b%d = (%s *)B[%d];\n", ctype(p->slot[sl[i]].dt), sl[i], ctype(p->slot[sl[i]].dt), sl[i]);
+        sb(b, "    for (int64_t p = lo; p < hi; p++) {\n");
+    }
+    sb(b, "        int64_t v0, v1, v2, v3, v4;\n        float r0[%lld], r1[%lld], r2[%lld];\n", D > Dv ? D : Dv, D > Dv ? D : Dv, D > Dv ? D : Dv);
+    if (!k->dc[7]) {
+        sb(b, "        v0 = p / %lldll, v1 = p %% %lldll;\n", Sq, Sq);
+        sb(b, "        for (v3 = 0; v3 < %lldll; v3++) {\n", D), asub(b, k, k->at[0], "r0[v3] =", 12), sb(b, "        }\n");
+        sb(b, "        for (v4 = 0; v4 < %lldll; v4++) r1[v4] = 0.0f;\n        float m = -1e30f, l = 0.0f;\n", Dv);
+        sb(b, "        for (v2 = 0; v2 < %lldll; v2++) {\n            if (!(", Sk), attn_vis(b, k), sb(b, ")) continue;\n");
+        attn_score(b, k, "r0[v3]", nullptr, 12);
+        sb(b, "            if (!(s > -1e30f)) continue;\n");
+        sb(b, "            if (s > m) {\n                const float c = l > 0.0f ? expf(m - s) : 0.0f;\n                l *= c;\n");
+        sb(b, "                for (v4 = 0; v4 < %lldll; v4++) r1[v4] *= c;\n                m = s;\n            }\n", Dv);
+        sb(b, "            const float e = expf(s - m);\n            l += e;\n            for (v4 = 0; v4 < %lldll; v4++) {\n", Dv);
+        sb(b, "                float x;\n"), asub(b, k, k->at[2], "x =", 16), sb(b, "                r1[v4] += e * x;\n            }\n        }\n");
+        sb(b, "        float *const y = b%d + p * %lldll;\n", k->out, Dv + 1);
+        sb(b, "        for (v4 = 0; v4 < %lldll; v4++) y[v4] = l > 0.0f ? r1[v4] / l : 0.0f;\n", Dv);
+        sb(b, "        y[%lld] = l > 0.0f ? m + logf(l) : nwc_float(0xff800000u);\n    }\n}\n", Dv);
+        return;
+    }
+    const float sc = (float)(1 / sqrt((double)D));
+    /* dq of query row (v0, v1): dS K over the keys */
+    sb(b, "        if (p < %lldll) {\n            v0 = p / %lldll, v1 = p %% %lldll;\n            float lse, di = 0.0f;\n", B * Sq, Sq, Sq);
+    asub(b, k, k->at[5], "lse =", 12);
+    sb(b, "            for (v4 = 0; v4 < %lldll; v4++) {\n                float g, o;\n", Dv);
+    asub(b, k, k->at[6], "g =", 16), asub(b, k, k->at[4], "o =", 16);
+    sb(b, "                r1[v4] = g, di += g * o;\n            }\n");
+    sb(b, "            for (v3 = 0; v3 < %lldll; v3++) {\n", D), asub(b, k, k->at[0], "r0[v3] =", 16), sb(b, "                r2[v3] = 0.0f;\n            }\n");
+    sb(b, "            if (lse > -1e30f)\n            for (v2 = 0; v2 < %lldll; v2++) {\n                if (!(", Sk), attn_vis(b, k), sb(b, ")) continue;\n");
+    attn_score(b, k, "r0[v3]", nullptr, 16);
+    sb(b, "                const float e = expf(s - lse);\n                float dp = 0.0f;\n                for (v4 = 0; v4 < %lldll; v4++) {\n", Dv);
+    sb(b, "                    float x;\n"), asub(b, k, k->at[2], "x =", 20), sb(b, "                    dp += r1[v4] * x;\n                }\n");
+    sb(b, "                const float ds = e * (dp - di) * %af;\n                for (v3 = 0; v3 < %lldll; v3++) {\n", (double)sc, D);
+    sb(b, "                    float x;\n"), asub(b, k, k->at[1], "x =", 20), sb(b, "                    r2[v3] += ds * x;\n                }\n            }\n");
+    sb(b, "            for (v3 = 0; v3 < %lldll; v3++) b%d[v0 * %lldll + v1 * %lldll + v3] = r2[v3];\n", D, k->out, W, D);
+    /* dk, dv of key row (v0, v2): over the queries */
+    sb(b, "        } else {\n            const int64_t pp = p - %lldll;\n            v0 = pp / %lldll, v2 = pp %% %lldll;\n", B * Sq, Sk, Sk);
+    sb(b, "            float dk[%lld], dv[%lld];\n", D, Dv);
+    sb(b, "            for (v3 = 0; v3 < %lldll; v3++) {\n", D), asub(b, k, k->at[1], "r0[v3] =", 16), sb(b, "                dk[v3] = 0.0f;\n            }\n");
+    sb(b, "            for (v4 = 0; v4 < %lldll; v4++) {\n", Dv), asub(b, k, k->at[2], "r1[v4] =", 16), sb(b, "                dv[v4] = 0.0f;\n            }\n");
+    sb(b, "            for (v1 = 0; v1 < %lldll; v1++) {\n                if (!(", Sq), attn_vis(b, k), sb(b, ")) continue;\n                float lse;\n");
+    asub(b, k, k->at[5], "lse =", 16);
+    sb(b, "                if (!(lse > -1e30f)) continue;\n");
+    attn_score(b, k, nullptr, "r0[v3]", 16);
+    sb(b, "                const float e = expf(s - lse);\n                float di = 0.0f, dp = 0.0f;\n");
+    sb(b, "                for (v4 = 0; v4 < %lldll; v4++) {\n                    float g, o;\n", Dv);
+    asub(b, k, k->at[6], "g =", 20), asub(b, k, k->at[4], "o =", 20);
+    sb(b, "                    di += g * o, dp += g * r1[v4], dv[v4] += e * g;\n                }\n");
+    sb(b, "                const float ds = e * (dp - di) * %af;\n                for (v3 = 0; v3 < %lldll; v3++) {\n", (double)sc, D);
+    sb(b, "                    float x;\n"), asub(b, k, k->at[0], "x =", 20), sb(b, "                    dk[v3] += ds * x;\n                }\n            }\n");
+    sb(b, "            for (v3 = 0; v3 < %lldll; v3++) b%d[v0 * %lldll + %lldll + v2 * %lldll + v3] = dk[v3];\n", D, k->out, W, Sq * D, D);
+    sb(b, "            for (v4 = 0; v4 < %lldll; v4++) b%d[v0 * %lldll + %lldll + v2 * %lldll + v4] = dv[v4];\n        }\n    }\n}\n", Dv, k->out, W,
+       Sq * D + Sk * D, Dv);
+}
+
 char *nwc_emit_c(const jprog *p)
 {
     sbuf b = {0};
@@ -520,6 +621,14 @@ static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
     }
     if (k->kind == K_QST) {
         emit_qst(b, p, ki, 1);
+        return;
+    }
+    if (k->kind == K_ATTN) {
+        if (nwc_attn_tc(k)) {
+            char *s = nwc_emit_cu_attn(p, ki);
+            sb(b, "%s", s);
+            free(s);
+        } else emit_attn(b, p, ki, 1);
         return;
     }
     if (k->kind == K_GEMM) {
