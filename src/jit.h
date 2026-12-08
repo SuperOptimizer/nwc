@@ -218,6 +218,14 @@ void nwc_gpu_plan(jprog *);           /* the launches of a GPU program (grid, bl
 extern int nwc_freeze_on;
 void nwc_freeze_note(jprog *, nt_node *const *leaf, int nleaf, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets);
 void nwc_freeze_reset(void);          /* the programs are going away */
+/* prec.c: trial programs (not cached; schedule 0, cached kernel tiles), run as a step or timed (kernels only, seconds) */
+jprog *nwc_jit_trial(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets);
+void nwc_jit_exec(jprog *, int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
+double nwc_jit_time(jprog *, int n, nt_node *const *roots);
+void nwc_jit_drop(jprog *);
+char *nwc_prec_path(const char *key);     /* <cache>/prec/<hash of the key and the device> (malloc'd) */
+float *nwc_param_host(nt_node *p);         /* a parameter's host copy, current */
+void nwc_param_host_written(nt_node *p);   /* ... written: every other copy is stale */
 void nwc_sync_val(nt_node *p);        /* a parameter's double value current (for the reference) */
 void nwc_param_dirty_val(nt_node *p); /* the double value was written: every other copy is stale */
 void nwc_jit_free_node(nt_node *);

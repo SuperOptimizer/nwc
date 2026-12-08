@@ -85,6 +85,48 @@ staging costing more than the mma saves).
 tinyconv's loss at step 60 (5060 Ti): 0.1059 f32, 0.1060 fp8, 0.1075 mx4 (e2m1 on the block-scaled mma, its weights rounded
 to e4m3; `NWC_ACT_SR=1` 0.1061).
 
+Precision search (`NWC_PREC=search`, `src/prec.c`): instead of one `NWC_ACT` for the whole net, the compiler picks a format
+per site: every tensor `NWC_ACT` would store (activations, gradients, the staged norm + activation operands; f32, bf16, fp8,
+mx4) and every direct conv's weight operand (e4m3 on the block-scaled mma when its input is MX, bf16 mma, f32 FMA). The graph
+is built with a placeholder OP_QUANT at each site (`a[4]` its number, the conv's `a[4]` for a weight); at the step's end it is
+rewritten in place to the choice (an f32 site is dropped, its readers read its input; a conv's `a[5]` is its weight format),
+so the reference emulates any mix bit for bit (`NWC_PREC_FORCE=<pattern>`, cyclic over the sites, tests it: `prec_mixed`).
+The search, once per graph key and device (kept in `<cache>/prec`, with the knobs below in the key): (1) calibration, the
+all-f32 program run once on the step's own batch with a sample of every site's tensor as an extra output (batch 0, a slab
+of depth slices, ~2^18 elements, whole 32-channel blocks), each format's relative RMS error by the reference's codecs, the
+formats over `NWC_PREC_BUDGET` (0.2) pruned (on the nets below every tensor measures 0.0015-0.0017 bf16, 0.024-0.035 fp8,
+0.094-0.152 mx4, so the prune passes everything and the A/B decides); (2) five
+candidates: every site at its cheapest allowed format capped at bf16, at fp8, at fp8 with bf16-mma weights, activations
+uncapped with gradients at fp8, and uncapped; each built (schedule 0, cached kernel tiles) and timed on the device against
+the f32 program; (3) a training A/B: from the same parameters the f32 program and each candidate at least 3% faster than the
+best so far take `NWC_PREC_STEPS` (8) optimiser steps on the batch, and pass when each output (the loss) averaged over the
+last half of the steps is within `NWC_PREC_TOL` (0.01) relative of f32's (single steps' losses jitter by ~1% in Adam's
+first steps). A training that does not reproduce itself (two f32 runs differ through the device's atomics; ultra's random
+labels make it spike at step 6) compares the first 4, 2 or 1 steps instead, the most whose f32 runs agree within tol / 2.
+The fastest passing candidate is kept (a later one must be 3% faster than the best so far; none: f32) and the parameters
+restored. The steps after are as fast as `NWC_ACT` would make them: the memo is keyed by a cheap fingerprint of the step's
+nodes (the graph key, ~1.5 ms on ultra, only on a miss), so the search costs ~0.3 ms of host time a step. `NWC_PREC_VERBOSE=1` prints each site's errors and choice, the candidates' times, losses and deviation;
+`NWC_PREC_CACHE=0` searches again. A graph break (`nt_read`) runs in f32; with `NWC_DEVICES` > 1 only a cached choice is
+used (search with one device first).
+
+RTX PRO 4500 Blackwell (RunPod, 32 GB, sm_120), `NWC_GEMM=bf16`, netbench-style train steps (min ms of 10 after 3 warm-up;
+the loss after 13 steps on random data), plain (f32 activations) -> `NWC_PREC=search` (cached choice), hand `NWC_ACT=fp8`
+for reference:
+
+| net | sites (act / grad / staged / weight) | chosen | step ms f32 -> search (fp8) | speedup | loss f32 -> search (delta) | A/B deviation | search |
+|---|---|---|---|---|---|---|---|
+| ufsm_tiny 96^3 B2 | 24 / 21 / 19 / 15 | fp8 everywhere, e4m3 weights | 48.37 -> 39.79 (40.60) | 1.22x | 0.6945 -> 0.6941 (-0.0004) | 1.6e-3 | 25 s |
+| wind96 128^3 | 38 / 33 / 29 / 23 | fp8 everywhere, e4m3 weights | 120.07 -> 103.13 (102.62) | 1.16x | 0.6943 -> 0.6944 (+0.0001) | 3.1e-4 | 32 s |
+| ultra 128^3 | 45 / 44 / 0 / 45 | fp8 everywhere, e4m3 weights | 87.15 -> 75.99 (76.50) | 1.15x | 1.0986 -> 1.1002 (+0.0016) | 8.4e-5 (4 steps) | 34 s |
+
+Every candidate at fp8 passed the A/B; it was also the fastest in the trials (untuned, schedule 0): mx4 activations with
+fp8 gradients tied on ufsm_tiny (33.9 vs 34.1 ms, not 3% faster) and were 4-13% slower on wind96 / ultra, mx4 everywhere
+10-37% slower (e2m1 staging and widening cost more than the bytes save at these sizes); bf16 stored at the producers was
+3-25% slower than f32 activations, fp8 with bf16-mma weights 3-18%. So on these nets the search finds what a hand `NWC_ACT=fp8` gives, by
+measurement, per graph; the search itself costs 25-35 s once (plus compiling the chosen step). ultra's loss delta is its
+chaotic random-label training (f32 itself jumps to 2.28 at step 6), not the format: over the 4 reproducible steps fp8 is
+within 8.4e-5.
+
 Schedule search (GPU, `src/jit.c` `new_prog`): beyond each kernel's tile, a step's lowering has choices (`SC_*` in `src/jit.h`):
 the implicit GEMM instead of the direct conv for forward / data-gradient convs and for weight gradients, f32 FMA instead of
 bf16 mma for direct convs with 8 or fewer in or out channels, a conv's operand expression materialised by an elementwise

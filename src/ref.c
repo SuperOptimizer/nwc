@@ -81,6 +81,8 @@ static void quant_store(const nt_node *t, const double *xv, double *o)
             }
 }
 
+void nwc_ref_quant_store(const nt_node *t, const double *x, double *o) { quant_store(t, x, o); }
+
 static void strides(const nt_node *t, int64_t *st)
 {
     int64_t s = 1;
