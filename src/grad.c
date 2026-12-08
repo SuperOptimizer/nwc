@@ -79,7 +79,23 @@ static void back(nt_node *t, nt g)
     case OP_GATHER: acc(x, nt_reshape(nt_scatter_add(y, g, nwc_numel(x)), x->rank, x->shape)); break;
     case OP_SCATTER_ADD: acc(y, nt_gather(g, x)); break;
     case OP_ALLREDUCE: acc(x, nwc_allreduce(g)); break;
-    case OP_MATMUL: acc(x, nt_matmul(g, nt_transpose(y, -1, -2))), acc(y, nt_matmul(nt_transpose(x, -1, -2), g)); break;
+    case OP_MATMUL: {
+        const int R = t->rank;
+        int bc = R > 2 && y->op == OP_EXPAND;
+        for (int d = 0; bc && d < R - 2; d++) bc = y->in[0]->shape[d] == 1;
+        if (bc) {   /* B the same for every batch index (a linear layer's weights): its gradient one GEMM over the batch rows, not
+                       a batched one summed after (timesformer: [832][512][2048] written, then reduced) */
+            nt_node *w = y->in[0];
+            const int64_t K = y->shape[R - 2], N = y->shape[R - 1], BM = nwc_numel(x) / K;
+            acc(x, nt_matmul(g, nt_transpose(nt_reshape(w, 2, (int64_t[]){K, N}), -1, -2)));
+            if (w->gneed)
+                acc(w, nt_reshape(nt_matmul(nt_transpose(nt_reshape(x, 2, (int64_t[]){BM, K}), -1, -2), nt_reshape(g, 2, (int64_t[]){BM, N})), w->rank,
+                                  w->shape));
+            break;
+        }
+        acc(x, nt_matmul(g, nt_transpose(y, -1, -2))), acc(y, nt_matmul(nt_transpose(x, -1, -2), g));
+        break;
+    }
     case OP_CONV:
         g = nwc_act_quant(g, 1);   /* (once for both gradients) */
         if (x->gneed) acc(x, nwc_conv_bwd_data(t, g, y));

@@ -161,7 +161,7 @@ nt nt_input(nt_dtype dt, int rank, const int64_t *shape, const void *data)
     nt_node *t = nwc_node(OP_INPUT, dt, rank, shape, 0, nullptr);
     const size_t bytes = (size_t)nwc_numel(t) * (dt == NT_U8 ? 1 : 4);
     t->raw = nwc_raw_alloc(bytes);
-    memcpy(t->raw, data, bytes);
+    nwc_copy(t->raw, data, bytes);
     return t;
 }
 
@@ -673,6 +673,14 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
                  (long long)w->shape[1], groups);
     if (x->dt != NT_F32) x = nt_cast(x, NT_F32);
     if (w->dt != NT_F32) w = nt_cast(w, NT_F32);
+    const char *e2 = getenv("NWC_CONV2D_GEMM");
+    if (nd == 2 && !(e2 && strcmp(e2, "0"))) {   /* a 2D conv as a 3D one of depth 1: the GPU's direct conv takes it (NWC_CONV2D_GEMM=1: not) */
+        const int64_t xs[5] = {x->shape[0], x->shape[1], 1, x->shape[2], x->shape[3]}, ws[5] = {w->shape[0], w->shape[1], 1, w->shape[2], w->shape[3]};
+        const int s3[3] = {1, stride ? stride[0] : 1, stride ? stride[1] : 1}, p3[3] = {0, pad ? pad[0] : 0, pad ? pad[1] : 0},
+                  d3[3] = {1, dil ? dil[0] : 1, dil ? dil[1] : 1};
+        nt y = nt_conv(nt_reshape(x, 5, xs), nt_reshape(w, 5, ws), s3, p3, d3, groups);
+        return nt_reshape(y, 4, (int64_t[]){y->shape[0], y->shape[1], y->shape[3], y->shape[4]});
+    }
     x = nwc_act_quant(x, 0);
     int64_t s[NT_MAXDIM] = {x->shape[0], w->shape[0]};
     nt in[2] = {x, w};

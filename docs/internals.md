@@ -118,6 +118,43 @@ step: forward). `build/examples/netbench [-s steps] [-m train|infer] [net[:patch
 `NWC_PROFILE`, and prints each net's step time against the roofline floor of its kernels and the 10 kernels losing the most
 time to their floor; results and the comparison with ufsm in `docs/netperf.md`.
 
+## Off-floor kernels: strided, depthwise and tiny convs, maps, host time
+
+Measured on an RTX PRO 6000 Blackwell (188 SMs, 1.6 TB/s) at the nets' real patches; `docs/netperf.md` has the tables.
+
+- Strided convs (`src/lower.c` `s2d_x`, `conv_phase`): a stride-2 forward conv and its weight gradient run the direct conv on
+  the input's space-to-depth (the phases q < min(2, K) of each strided axis become channels, x'[m] = x[2 m + q - P], taps
+  W'[j] = W[2 j + q], zero past K, no pad), the weight gradient on a materialised x' into W', gathered back to W; the data
+  gradient (a stride-2 transposed conv) is 8 stride-1 direct convs, one per output parity (taps t = 2 j + q, flipped), each
+  writing its phase of dx (`kern dph`). The implicit GEMM these replaced ran 15-28x its floor (`gemm 32x16777216x1728`: 150 ms
+  at 256^3); `NWC_NO_DCONV_STRIDE=1` keeps it. Roofline MACs count the conv's own taps, not the space-to-depth's zeros.
+- Small convs: a forward or data-gradient conv with fewer than 8 tiles of 256 voxels x 64 channels (`NWC_DCONV_MINTILES`)
+  goes to the GEMM, which splits k (a 1024 -> 160 conv at 8^3: 46x its floor as a direct conv); 4-16 measured within 3% on
+  hecate96 / resnet3d_ink, 20 and 30 8-20% slower. A 2D conv is a 3D one of depth 1 (`graph.c`; `NWC_CONV2D_GEMM=1`: not),
+  so it takes the direct conv (TZ 1).
+- Depthwise convs (`lower.c` `dw_setup`, `emit.c` `emit_dw`; MedNeXt): forward and data gradient a tiled stencil (input and
+  halo of TZ x 8 x 32 outputs of one (n, c) in shared memory, weights in registers); the weight gradient the same tiles, each
+  thread's column of g against the staged x for every tap, warp and block sums added atomically to dW[c][tap] (3^3 taps at
+  most). They were batched 1-row GEMMs (35-226x) and then block reductions re-reading x per tap (10-18x). `NWC_NO_DW=1`,
+  `NWC_DW_GEMM=1` go back.
+- GEMMs: a batched matmul whose B (A) is the same for every batch (a linear layer) is one GEMM with the batch folded into m
+  (n), and its weight gradient one GEMM over all rows (`grad.c`), not a batched one summed after (`NWC_NO_BFOLD=1`); tiny
+  matrices (both sides <= 16, or k <= 8) are a map, a thread an output (`gemm 2x4x2 b65536`: 185x; `NWC_TINY_GEMM=1`); the
+  heuristic tile reads each operand in its memory order and prefers tiles at most half empty (a 16 x 64 tile for 13-16 row
+  products); bf16 GEMMs whose operand loads are fixed per thread are software pipelined (the next k tile into registers
+  during the MMAs, two shared buffers, ldmatrix fragments; `NWC_GEMM_PIPE=0`).
+- Maps (`emit.c`): 32-bit index arithmetic where the domain is below 2^30 (64-bit division by a constant is a multi-word
+  multiply); elementwise maps of 4M+ elements do 4 elements a thread, loads before stores (`NWC_NO_MAP_UNROLL=1`); a map
+  whose largest operand is contiguous along another axis than its output (a layout change, a permute) a 32 x 32 tile
+  through shared memory (`NWC_NO_TMAP=1`); a reduction along its operand's contiguous axis a warp an output
+  (`NWC_NO_WARPRED=1`), a long strided reduction to at most 1M outputs 32 outputs a block, 8 warps over the reduction
+  (`NWC_NO_COLRED=1`).
+- Host time: an output over 64 MB downloads after the step in 32 MB pieces into its pinned buffer, 8 in flight, each
+  converted to the caller's floats on the pool as it lands (`NWC_OUT_WHOLE=1`: one copy); `nt_input` copies on the pool;
+  idle pinned input buffers are kept up to the most ever live at once (dino_train's 3.2 GB target was pinned afresh every
+  step: 2.4 s -> 0.7 s); the pool's thread count respects a cgroup CPU quota (`/sys/fs/cgroup/cpu.max`: a RunPod pod
+  shows 384 CPUs and allows 40; 256 threads were throttled for most of each period: ssl_heads inference 806 -> 330 ms).
+
 ## Step replay (GPU)
 
 A step's work goes on one stream: input uploads are async copies from pinned memory, each kernel's launch (grid, block,
