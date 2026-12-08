@@ -73,7 +73,7 @@ static int test_plan_budget(void)
     for (int md = 0; md < 3; md++) {
         if (modes[md]) setenv("NWC_PLAN", modes[md], 1);
         else unsetenv("NWC_PLAN");
-        const int64_t arena_budget = m0.live * (md == 1 ? 6 : 4) / 10;   /* (recomputation alone bottoms out higher) */
+        const int64_t arena_budget = m0.live * (md == 1 ? 75 : 60) / 100;   /* (recomputation alone bottoms out higher; on the GPU the inputs stay) */
         nt_set_vram(arena_budget + m0.params);
         nwc_jit_reset();
         for (int rep = 0; rep < 3; rep++) step(&l1, got);   /* (the GPU replays a graph from the second run) */

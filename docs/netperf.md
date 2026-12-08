@@ -103,6 +103,9 @@ Over the 30 training steps, 8.7 s of kernels against 3.0 s of floor; by kind of 
 3. **Maps**: ~1.5-5x their floor each, and many of them: a ResEnc training step is 2400-2900 kernels, most of them
    normalisation statistics and applications, activations and one AdamW update per parameter tensor. Fusing the optimiser
    into one multi-tensor kernel and the norms' apply into the following conv's operand load are the two levers.
+   (Since done in part, after these tables: the norms' apply and activation are recomputed in the next conv's staging and
+   AdamW is one kernel a parameter; training steps 34-37% fewer kernels, 5-11% faster on a 5060 Ti: docs/internals.md, block
+   fusion.)
 4. **Small-M GEMMs**: attention and MLP products with 13-16 rows (`gemm 13x864x4608 b64` in dinovol_vit, 40-50x;
    `gemm 16x512x2048 b832` in timesformer, 22-27x in its training step), and tiny batched matrices (`gemm 2x4x2 b65536` in
    hecate96, 300x; `gemm 8x8x4 b1536` in restore). The GEMM tiles (64-128 rows) run mostly empty; such products want a
