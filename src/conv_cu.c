@@ -97,9 +97,9 @@ static void plan(const kern *k, dplan *c)
     const char *e = getenv("NWC_GEMM");
     c->wg = (int)d[0], c->bf = e && !strcmp(e, "bf16") && !k->dfma, c->sq = k->dmx >= 3 ? k->dmx : 0;
     /* kern dmx: 1 stored e4m3, 2 stored e2m1, 3 / 4 the same rounded in staging; e2m1 meets e2m1 weights on the kind::mxf4 mma
-       (mx 2) unless NWC_MXF4=0 widens it to e4m3 (mx 1, w4) */
+       (mx 2) unless NWC_MXF4=0 (or the weights e4m3, kern w8: NWC_PREC) widens it to e4m3 (mx 1, w4) */
     const char *f4e = getenv("NWC_MXF4");
-    c->w4 = (k->dmx == 2 || k->dmx == 4) && f4e && !strcmp(f4e, "0");
+    c->w4 = (k->dmx == 2 || k->dmx == 4) && ((f4e && !strcmp(f4e, "0")) || k->w8);
     c->mx = !k->dmx ? 0 : (k->dmx == 2 || k->dmx == 4) && !c->w4 ? 2 : 1;
     c->qo = k->kind == K_CONV ? k->qo : 0;
     if (c->qo && (!c->bf || c->wg)) nwc_fail("conv: a stored output needs the bf16 forward form");

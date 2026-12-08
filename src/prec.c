@@ -12,8 +12,9 @@
       the bound is then also at least twice their deviation). The fastest passing one is kept (none: f32; a candidate must beat the best so
       far by 3%, so ties keep the earlier, more precise one), the parameters restored, the choice cached in
       <cache>/prec. NWC_PREC_VERBOSE=1 reports; NWC_PREC_FORCE=<pattern> sets the sites cyclically (tests, any backend).
-   A choice is a string, one character a site in site order: f f32, b bf16, 8 fp8, 4 mx4 (a weight operand: 8 e4m3 on the
-   block-scaled mma when its input is MX, else bf16; b bf16 mma; f f32 FMA). */
+   A choice is a string, one character a site in site order: f f32, b bf16, 8 fp8, 4 mx4 (a weight operand: 4 e2m1 on the
+   kind::mxf4 mma when its input is mx4 (e4m3 when fp8), 8 e4m3 on the block-scaled mma when its input is MX (an mx4 one
+   widened), else bf16; b bf16 mma; f f32 FMA). */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -129,7 +130,7 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
             seti(u, &t->a[0], f);
             if (f == NT_FMT_BF16) seti(u, &t->a[2], 0);
         } else if (t->op == OP_CONV || t->op == OP_CONV_BWD_DATA || t->op == OP_CONV_BWD_WEIGHT)
-            seti(u, &t->a[5], c == 'b' ? NWC_W_BF16 : c == 'f' ? NWC_W_F32 : NWC_W_DEF);
+            seti(u, &t->a[5], c == 'b' ? NWC_W_BF16 : c == 'f' ? NWC_W_F32 : c == '8' ? NWC_W_E4M3 : NWC_W_DEF);
     }
     for (int r = 0; r < nr; r++)
         if (dropped(roots[r], as)) setp(u, &roots[r], through(roots[r], as));
@@ -308,9 +309,10 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
         for (int i = 0; i < ns; i++) {
             const float *x = sv[i];
             site *s = &S[i];
-            if (s->kind == S_W) {   /* e4m3 per 32 input channels (the block-scaled mma's) */
+            if (s->kind == S_W) {   /* e4m3 / e2m1 per 32 input channels (the block-scaled mma's) */
                 s->err[1] = qerr(smp[i], x, NT_FMT_BF16, 0), s->err[2] = qerr(smp[i], x, NT_FMT_MX8, 0);
-                s->p = s->err[2] <= budget ? '8' : 'b';
+                s->err[3] = qerr(smp[i], x, NT_FMT_MX4, 0);
+                s->p = s->err[3] <= budget ? '4' : s->err[2] <= budget ? '8' : 'b';
             } else {
                 const int g = s->kind == S_GRAD || s->kind == S_SGRAD;
                 s->err[1] = qerr(smp[i], x, NT_FMT_BF16, 0), s->err[2] = qerr(smp[i], x, NT_FMT_MX8, g && srn);
@@ -331,7 +333,7 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
         for (int i = 0; i < ns; i++) {
             const site *s = &S[i];
             const int g = s->kind == S_GRAD || s->kind == S_SGRAD;
-            if (s->kind == S_W) { cand[c][i] = c == 2 ? 'b' : s->p; continue; }
+            if (s->kind == S_W) { cand[c][i] = c == 2 ? 'b' : c < 2 && s->p == '4' ? '8' : s->p; continue; }   /* (fp4 uncapped) */
             /* caps: 0 bf16, 1 fp8, 2 fp8 with bf16 weights, 3 gradients at fp8, 4 none */
             const int cap = c == 0 ? 1 : c <= 2 ? 2 : c == 3 && g ? 2 : 3;
             const int l = lvl(s->p) < cap ? lvl(s->p) : cap;

@@ -87,7 +87,7 @@ to e4m3; `NWC_ACT_SR=1` 0.1061).
 
 Precision search (`NWC_PREC=search`, `src/prec.c`): instead of one `NWC_ACT` for the whole net, the compiler picks a format
 per site: every tensor `NWC_ACT` would store (activations, gradients, the staged norm + activation operands; f32, bf16, fp8,
-mx4) and every direct conv's weight operand (e4m3 on the block-scaled mma when its input is MX, bf16 mma, f32 FMA). The graph
+mx4) and every direct conv's weight operand (e2m1 on the `kind::mxf4` mma when its input is mx4, e4m3 on the block-scaled mma when its input is MX (an mx4 one widened), bf16 mma, f32 FMA). The graph
 is built with a placeholder OP_QUANT at each site (`a[4]` its number, the conv's `a[4]` for a weight); at the step's end it is
 rewritten in place to the choice (an f32 site is dropped, its readers read its input; a conv's `a[5]` is its weight format),
 so the reference emulates any mix bit for bit (`NWC_PREC_FORCE=<pattern>`, cyclic over the sites, tests it: `prec_mixed`).

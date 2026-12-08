@@ -110,7 +110,9 @@ nt nwc_quant_store(nt x, int fmt, uint64_t seed);
    1, a[5] = 1 a gradient's), and so is each direct conv's weight operand (OP_CONV's a[4]; its gradients' convs carry it too);
    at the step's end the graph is rewritten in place to each site's format: a stored one, none (f32, readers read the input),
    or for a weight a[5] = NWC_W_* */
-enum { NWC_W_DEF, NWC_W_BF16, NWC_W_F32 };   /* e4m3 on the block-scaled mma when the input is MX, else bf16; bf16 mma; f32 FMA */
+/* NWC_W_DEF: on the block-scaled mma when the input is MX (e2m1 on an e2m1 input, kind::mxf4; else e4m3), else bf16;
+   NWC_W_E4M3: e4m3 on the block-scaled mma, an e2m1 input widened to e4m3 (as NWC_MXF4=0); bf16 mma; f32 FMA */
+enum { NWC_W_DEF, NWC_W_BF16, NWC_W_F32, NWC_W_E4M3 };
 int nwc_prec_on(void);
 /* the step's graph with each site's format (searched, or cached per graph key); the roots to run (malloc'd) */
 nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets);
