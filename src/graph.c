@@ -14,6 +14,7 @@ const char *const nwc_op_name[OP_COUNT] = {
     "where",
     "sum", "amax",
     "reshape", "permute", "expand", "slice", "pad", "flip", "gather", "scatter_add",
+    "allreduce",
     "matmul", "conv", "conv_bwd_data", "conv_bwd_weight",
 };
 

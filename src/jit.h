@@ -78,6 +78,7 @@ typedef struct {
     int fast;                         /* MAP (GPU, no reduction): the domain variable + 1 consecutive threads step along (0: the last) */
     int dfma;                         /* CONV, CONVW: f32 FMA under NWC_GEMM=bf16 (a tiny channel count, schedule SC_FMA) */
     int dv[8];                        /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
+    int ar;                           /* MAP: a copy whose output the replicas all-reduce in place, their number (dp.c) */
     /* QST (a stored format's writer): domain [N][spatial...][blocks], v[rank] the channel in the block (red[0] values); root the
        value; dc[0] the format, dc[1] the rounding seed, dc[2] C, dc[3] the spatial size */
     /* CONV forward form: group statistics its epilogue adds up (lower.c stat_of): st[i] the summand, an expression of the output
@@ -147,6 +148,8 @@ typedef struct jprog {
     void *gexec;                      /* cudaGraphExec_t */
     void **gB, **gdst;                /* the bindings it was captured with */
     int gruns, gcaptures, nograph;
+    int nrep;                         /* data parallel: the replicas its all-reduces span (0: none) */
+    void *dp;                         /* their state (dp.c) */
     struct jprog *next;
 } jprog;
 
@@ -200,6 +203,17 @@ void *nwc_raw_alloc(size_t bytes);
 void nwc_raw_free(void *);
 typedef struct { int programs, compiles, runs; } nwc_jit_stats;
 nwc_jit_stats nwc_jit_get_stats(void);
+
+/* jit.c, for dp.c: the pieces of a run */
+void *nwc_dev_copy(nt_node *);
+float *nwc_host_copy(nt_node *);
+void nwc_gpu_launch(jprog *, int i, void **B, void *stream);
+void nwc_cpu_kernel(jprog *, int i, void **B);
+nt_node **nwc_leaves(int nr, nt_node *const *roots, int *n);   /* the leaves in binding order, malloc'd */
+struct __mcuda_module *nwc_cu_module(char *src);
+/* dp.c: data parallel (NWC_DEVICES, nt_set_devices): a program with all-reduces runs once per replica */
+void nwc_dp_run(jprog *, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
+void nwc_dp_free_prog(jprog *);
 
 /* plan.c: buffer offsets from live ranges; under a memory budget, recomputation and host offload (after lowering) */
 void nwc_plan(jprog *);

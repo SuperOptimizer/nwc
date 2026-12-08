@@ -78,6 +78,7 @@ static void back(nt_node *t, nt g)
     case OP_FLIP: acc(x, nt_flip(g, (unsigned)t->a[0])); break;
     case OP_GATHER: acc(x, nt_reshape(nt_scatter_add(y, g, nwc_numel(x)), x->rank, x->shape)); break;
     case OP_SCATTER_ADD: acc(y, nt_gather(g, x)); break;
+    case OP_ALLREDUCE: acc(x, nwc_allreduce(g)); break;
     case OP_MATMUL: acc(x, nt_matmul(g, nt_transpose(y, -1, -2))), acc(y, nt_matmul(nt_transpose(x, -1, -2), g)); break;
     case OP_CONV:
         g = nwc_act_quant(g, 1);   /* (once for both gradients) */
@@ -126,7 +127,8 @@ void nt_grad(nt loss, int n, const nt *wrt, nt *g)
         nt_node *t = list[i];
         if (t->gacc && t->gneed && t->nin) back(t, t->gacc);
     }
-    for (int i = 0; i < n; i++) g[i] = wrt[i]->gacc ? wrt[i]->gacc : zeros_like(wrt[i]);
+    /* data parallel: a parameter's gradient is the mean of the replicas' (dp.c) */
+    for (int i = 0; i < n; i++) g[i] = wrt[i]->gacc ? wrt[i]->op == OP_PARAM ? nwc_allreduce(wrt[i]->gacc) : wrt[i]->gacc : zeros_like(wrt[i]);
     for (size_t i = 0; i < nl; i++) list[i]->gacc = nullptr, list[i]->gneed = 0;
     for (int i = 0; i < n; i++) wrt[i]->gacc = nullptr, wrt[i]->gneed = 0;
     free(list), free(stack);

@@ -286,6 +286,7 @@ static void eval(nt_node *t)
     case OP_CONV: conv_walk(t, x, t->in[1], t, xv, yv, nullptr, o, 0); break;
     case OP_CONV_BWD_DATA: conv_walk(t, t, t->in[1], x, nullptr, yv, xv, o, 1); break;     /* in: g, w; out: gx */
     case OP_CONV_BWD_WEIGHT: conv_walk(t, x, t, t->in[1], xv, nullptr, yv, o, 2); break;   /* in: x, g; out: gw */
+    case OP_ALLREDUCE: memcpy(o, xv, (size_t)n * sizeof *o); break;   /* (one replica) */
     case OP_COUNT: break;
     }
 }

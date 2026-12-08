@@ -17,10 +17,14 @@ typedef struct {
 
 static int is_leaf(const nt_node *t) { return t->op == OP_INPUT || t->op == OP_PARAM || t->xbuf; }
 
+/* creation order, but a gradient's all-reduce (data parallel) right after the gradient: its reduction overlaps the rest of the
+   backward pass */
 static int by_id(const void *a, const void *b)
 {
-    const uint64_t x = (*(nt_node *const *)a)->id, y = (*(nt_node *const *)b)->id;
-    return (x > y) - (x < y);
+    const nt_node *s = *(nt_node *const *)a, *t = *(nt_node *const *)b;
+    const uint64_t x = s->op == OP_ALLREDUCE ? s->in[0]->id : s->id, y = t->op == OP_ALLREDUCE ? t->in[0]->id : t->id;
+    if (x != y) return (x > y) - (x < y);
+    return (s->op == OP_ALLREDUCE) - (t->op == OP_ALLREDUCE) ? (s->op == OP_ALLREDUCE) - (t->op == OP_ALLREDUCE) : (s->id > t->id) - (s->id < t->id);
 }
 
 static void collect(int nr, nt_node *const *roots, graph *g)
@@ -107,6 +111,7 @@ static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kin
         sbi(b, t->op), sbc(b, ':'), sbi(b, t->dt), sbc(b, ':');
         for (int d = 0; d < t->rank; d++) sbi(b, t->shape[d]), sbc(b, ',');
         if (t->op == OP_PARAM) { sbc(b, 'P'), sbu(b, t->id, 10), sbc(b, ';'); continue; }
+        if (t->op == OP_INPUT && t->a[0] > 1) sbc(b, 'x'), sbi(b, t->a[0]);   /* (split over replicas: nt_input_split) */
         if (is_leaf(t)) { sbs(b, t->op == OP_INPUT ? "I;" : "E;"); continue; }
         for (int k = 0; k < t->nin; k++) sbc(b, '<'), sbi(b, t->in[k]->lix - 1);
         uint64_t c;
@@ -154,7 +159,7 @@ static int is_move(nwc_op op) { return op >= OP_RESHAPE && op <= OP_FLIP; }
 static int is_cheap(nwc_op op) { return is_move(op) || op == OP_CONST || op == OP_ARANGE || op == OP_CAST; }
 static int is_kernel_op(const nt_node *t)
 {
-    return t->op == OP_SUM || t->op == OP_AMAX || t->op == OP_MATMUL || t->op >= OP_CONV || t->op == OP_SCATTER_ADD ||
+    return t->op == OP_SUM || t->op == OP_AMAX || t->op == OP_MATMUL || t->op >= OP_CONV || t->op == OP_SCATTER_ADD || t->op == OP_ALLREDUCE ||
            (t->op == OP_QUANT && (t->a[0] == NT_FMT_MX4 || t->a[1]));
 }
 static int is_qst(const nt_node *t) { return t->op == OP_QUANT && t->a[1]; }
@@ -252,6 +257,7 @@ static int expr(lw *L, nt_node *t, const int *idx, int top)
     case OP_SIN: case OP_COS: case OP_FLOOR:
         return x_un(x, (xun)(t->op - OP_NEG), expr(L, a, idx, 0));
     case OP_CAST: return x_cast(x, expr(L, a, idx, 0), t->dt);
+    case OP_ALLREDUCE: return expr(L, a, idx, 0);   /* (its kernel: a copy the runtime reduces in place) */
     case OP_QUANT: return x_quant(x, expr(L, a, idx, 0), (int)t->a[0]);
     case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MAX: case OP_MIN: case OP_LT: case OP_EQ: {
         static const xbin m[] = {B_ADD, B_SUB, B_MUL, B_DIV, B_MAX, B_MIN, B_LT, B_EQ};
@@ -915,6 +921,7 @@ static void build_kernel(lw *L, nt_node *t, int out)
         k->root = expr(L, t, v, 1);
         break;
     }
+    if (t->op == OP_ALLREDUCE) k->ar = (int)t->a[0];
 }
 
 int nwc_kslots(const jprog *p, const kern *k, int *s);
@@ -1068,6 +1075,13 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     lower_layout(&L, nr, roots);
     for (int i = 0; i < n; i++)
         if (L.slot[i] >= 0 && p->slot[L.slot[i]].kind == SB_TEMP && L.stat_of[i] < 0) build_kernel(&L, L.g.list[i], L.slot[i]);
+    for (int s = 0; s < p->nslot; s++)
+        if (p->slot[s].kind == SB_INPUT && p->slot[s].node->a[0] > p->nrep) p->nrep = (int)p->slot[s].node->a[0];
+    for (int i = 0; i < p->nk; i++)
+        if (p->k[i].ar) {
+            if (p->slot[p->k[i].out].dt != NT_F32 || p->slot[p->k[i].out].cl) nwc_fail("an all-reduce of a stored format");
+            p->nrep = p->k[i].ar;
+        }
     p->root = calloc((size_t)nr, sizeof *p->root), p->nroot = nr;
     for (int i = 0; i < nr; i++) p->root[i] = (jroot){L.slot[roots[i]->lix - 1], kinds[i], targets ? targets[i] : nullptr};
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
