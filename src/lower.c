@@ -996,25 +996,16 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         if (L.slot[i] >= 0 && p->slot[L.slot[i]].kind == SB_TEMP && L.stat_of[i] < 0) build_kernel(&L, L.g.list[i], L.slot[i]);
     p->root = calloc((size_t)nr, sizeof *p->root), p->nroot = nr;
     for (int i = 0; i < nr; i++) p->root[i] = (jroot){L.slot[roots[i]->lix - 1], kinds[i], targets ? targets[i] : nullptr};
-    /* the arena: temporaries, and on the GPU the inputs too, each 256-byte aligned */
-    size_t off = 0;
-    for (int s = 0; s < p->nslot; s++) {
-        jslot *q = &p->slot[s];
-        if (q->kind == SB_TEMP || (q->kind == SB_INPUT && backend == BK_GPU)) {
-            q->off = off;
-            off += (nwc_slot_bytes(q) + 255) & ~(size_t)255;
-        }
-    }
-    p->arena_bytes = off;
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
     free(mat), free(pure), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s);
     release(&L.g);
     roofline(p);
+    nwc_plan(p);   /* the arena: temporaries, and on the GPU the inputs too (plan.c) */
     return p;
 }
 
 void nwc_prog_free(jprog *p)
 {
     for (int i = 0; i < p->nk; i++) x_free(&p->k[i].p);
-    free(p->k), free(p->slot), free(p->root), free(p->key), free(p->cfn), free(p->ptx), free(p->cfg), free(p);
+    free(p->k), free(p->slot), free(p->root), free(p->xf), free(p->xfi), free(p->key), free(p->cfn), free(p->ptx), free(p->cfg), free(p);
 }

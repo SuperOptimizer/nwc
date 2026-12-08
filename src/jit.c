@@ -444,10 +444,13 @@ static void build(jprog *p)
         p->cfg = calloc((size_t)p->nk, sizeof *p->cfg);
         int anyg = 0;
         for (int i = 0; i < p->nk; i++) anyg |= p->k[i].kind == K_GEMM || (p->k[i].kind == K_CONV && p->k[i].rmacs >= CONV_TUNE_MACS);
-        if (anyg) {   /* scratch buffers for timing: every slot, zeroed */
-            void **scr = calloc((size_t)p->nslot, sizeof *scr);
+        if (anyg) {   /* scratch buffers for timing, zeroed: the arena's layout (plan.c: integers never share), the rest apart */
+            void **scr = calloc((size_t)p->nslot, sizeof *scr), *sa = nullptr;
+            ck(cudaMalloc(&sa, p->arena_bytes + 256), "tune alloc");
+            ck(cudaMemset(sa, 0, p->arena_bytes + 256), "tune memset");
             for (int s = 0; s < p->nslot; s++) {
                 const size_t bytes = nwc_slot_bytes(&p->slot[s]) + 256;
+                if (p->slot[s].kind == SB_TEMP || p->slot[s].kind == SB_INPUT) { scr[s] = (char *)sa + p->slot[s].off; continue; }
                 ck(cudaMalloc(&scr[s], bytes), "tune alloc");
                 ck(cudaMemset(scr[s], 0, bytes), "tune memset");
             }
@@ -456,7 +459,9 @@ static void build(jprog *p)
             cudaGetDeviceProperties(&dp, 0);
             for (int i = 0; i < p->nk; i++)
                 if (p->k[i].kind == K_CONV) tune_conv(p, i, scr, &dp);
-            for (int s = 0; s < p->nslot; s++) cudaFree(scr[s]);
+            for (int s = 0; s < p->nslot; s++)
+                if (p->slot[s].kind != SB_TEMP && p->slot[s].kind != SB_INPUT) cudaFree(scr[s]);
+            cudaFree(sa);
             free(scr);
         }
         char *src = nwc_emit_cu(p);
@@ -678,6 +683,7 @@ static void run_cpu(jprog *p, void **B)
     prof_init();
     for (int i = 0; i < p->nk; i++) {
         const kern *k = &p->k[i];
+        if (p->nxf) nwc_plan_xfer(p, i, B, nullptr);   /* (before the output is cleared: it may reuse a buffer going out) */
         if (k->kind == K_SCATTER) memset(B[k->out], 0, (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt));
         int64_t n;
         if (k->kind == K_MX4) n = p->slot[k->out].numel / 32;
@@ -787,6 +793,7 @@ static void enqueue_kernels(jprog *p, void **B)
     struct __mcuda_module *m = p->mod;
     for (int i = 0; i < p->nk; i++) {
         const glaunch *l = &p->plan[i];
+        if (p->nxf) nwc_plan_xfer(p, i, B, gstream);
         if (l->zero >= 0) ck(cudaMemsetAsync(B[l->zero], 0, l->zbytes, gstream), "memset");
         void *args[256];
         for (int s = 0; s < l->ns; s++) args[s] = &B[l->sl[s]];
@@ -915,6 +922,7 @@ static void prog_drop(jprog *p)
                 p->ptx = nullptr;
             } else free(p->arena);
             /* the dlopen'd library stays loaded: a kernel table may be shared by an identical later program */
+            nwc_plan_free(p);
             nwc_prog_free(p);
 }
 

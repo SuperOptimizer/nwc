@@ -113,6 +113,8 @@ enum {
     SC_NOGN = 32,      /* group-norm sums as reductions of their own, not in the conv epilogue */
     SC_NBITS = 6
 };
+/* plan.c: a copy between the arena and host memory before kernel `at` (dir 0 down, 1 up) */
+typedef struct { int at, dir, slot; size_t hoff, bytes; } jxfer;
 typedef struct jprog {
     char *key;
     uint64_t hash;
@@ -125,6 +127,12 @@ typedef struct jprog {
     jroot *root;
     int nroot;
     size_t arena_bytes;
+    /* plan.c: offloaded buffers' transfers (xfi[i]: the first before kernel i), their host memory, the plan's numbers */
+    jxfer *xf;
+    int nxf, *xfi;
+    size_t host_bytes;
+    void *xhost;
+    nt_mem_info mem;
     /* built (jit.c) */
     void *so;                         /* CPU: dlopen handle */
     void (**cfn)(void *const *, int64_t, int64_t);
@@ -192,6 +200,15 @@ void *nwc_raw_alloc(size_t bytes);
 void nwc_raw_free(void *);
 typedef struct { int programs, compiles, runs; } nwc_jit_stats;
 nwc_jit_stats nwc_jit_get_stats(void);
+
+/* plan.c: buffer offsets from live ranges; under a memory budget, recomputation and host offload (after lowering) */
+void nwc_plan(jprog *);
+void nwc_plan_xfer(jprog *, int i, void **B, void *stream);   /* the transfers before kernel i */
+void nwc_plan_free(jprog *);
+int64_t nwc_vram_budget(void);
+int64_t nwc_persist_bytes(void);
+int64_t nwc_parse_bytes(const char *);
+extern int nwc_plan_nobudget;
 
 /* pool.c */
 int nwc_threads(void);

@@ -101,6 +101,17 @@ nt nt_matmul(nt a, nt b);   /* [..., M, K] x [..., K, N]; batch axes broadcast; 
    and dilation; null arrays mean 1, 0, 1 */
 nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int groups);
 
+/* ---- memory ---- */
+/* the device memory a step may use (arena and parameters), bytes; 0 none (default: NWC_VRAM, e.g. 6G). A step that does not fit
+   is planned to: buffers recomputed (activation checkpointing) or kept in host memory between uses, chosen by cost */
+void nt_set_vram(int64_t bytes);
+typedef struct {
+    int64_t budget, naive, live, arena, params, host;   /* bytes: budget, every buffer apart, live-range peak, the arena, parameters, host */
+    int recompute, offload;                             /* buffers recomputed / offloaded */
+    double extra_s;                                     /* estimated cost of those, seconds a step */
+} nt_mem_info;
+nt_mem_info nt_mem_last(void);   /* the plan of the last program compiled */
+
 /* ---- autodiff ---- */
 /* gradients of the scalar loss with respect to wrt[0..n-1], into g[0..n-1] (zeros where loss does not depend on one) */
 void nt_grad(nt loss, int n, const nt *wrt, nt *g);
