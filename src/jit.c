@@ -827,14 +827,6 @@ static const char *kname(int i)
 /* ---- the GPU step: one stream; each kernel's launch worked out once per program (plan); the whole step (memsets, kernels,
    output copies to pinned memory, assignments) replayed as a CUDA graph once the buffers it uses are the same as the last
    run's (NWC_GRAPH=0: launched kernel by kernel) ---- */
-typedef struct glaunch {
-    const char *name;
-    unsigned grid[3], block[3];
-    size_t shm;
-    int ns, *sl;             /* the slots of the arguments */
-    int zero;                /* slot to clear first, or -1 */
-    size_t zbytes;
-} glaunch;
 
 static cudaStream_t gstream;
 static void htp(int);
@@ -895,6 +887,11 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
     if (e)
         nwc_fail("launch %s: CUDA error %d (%s), grid %u %u %u, block %u %u %u, %zu bytes shared", l->name, e, cudaGetErrorString((cudaError_t)e),
                  l->grid[0], l->grid[1], l->grid[2], l->block[0], l->block[1], l->block[2], l->shm);
+}
+
+void nwc_gpu_plan(jprog *p)
+{
+    if (!p->plan) plan_gpu(p);
 }
 
 static void enqueue_kernels(jprog *p, void **B)
@@ -1039,6 +1036,7 @@ static void prog_drop(jprog *p)
 
 void nwc_jit_reset(void)
 {
+    nwc_freeze_reset();
     if (nprof) prof_dump();   /* (the profile names the programs' kernels: before they go) */
     for (size_t i = 0; i < tabcap; i++)
         if (tab[i]) prog_drop(tab[i]);
@@ -1304,6 +1302,7 @@ void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     /* bind */
     nlist L = {0};
     leaves(nr, roots, &L);
+    if (nwc_freeze_on) nwc_freeze_note(p, L.v, L.n, nr, roots, kinds, targets);
     void **B = calloc((size_t)p->nslot, sizeof *B);
     if (bk == BK_GPU && !gstream) ck(cudaStreamCreate(&gstream), "stream");
     int li = 0;

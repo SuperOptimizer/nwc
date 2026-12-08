@@ -6,10 +6,13 @@
 #include <string.h>
 #include "../src/nwc.h"
 
-static nt scalar(double v)
+/* (named for a frozen program, src/freeze.c: it computes them from its own step count) */
+static nt scalar(const char *name, double v)
 {
     const float f = (float)v;
-    return nt_input(NT_F32, 0, nullptr, &f);
+    nt t = nt_input(NT_F32, 0, nullptr, &f);
+    nt_name(t, name);
+    return t;
 }
 
 static nt like(const char *suffix, nt p)
@@ -64,7 +67,7 @@ static void muon_step(nt_opt *o, int i, nt g, nt lr)
 void nt_opt_step(nt_opt *o, const nt *g)
 {
     o->t++;
-    nt lr = scalar(o->lr);
+    nt lr = scalar("opt.lr", o->lr);
     if (o->kind == NT_SGD) {
         for (int i = 0; i < o->n; i++) {
             nt d = g[i];
@@ -79,8 +82,8 @@ void nt_opt_step(nt_opt *o, const nt *g)
         return;
     }
     const double b1 = o->beta1, b2 = o->beta2;
-    nt c1 = scalar(1.0 / (1.0 - pow(b1, (double)o->t))), c2 = scalar(1.0 / (1.0 - pow(b2, (double)o->t)));
-    nt alr = o->kind == NT_MUON ? scalar(o->adam_lr) : lr;
+    nt c1 = scalar("opt.c1", 1.0 / (1.0 - pow(b1, (double)o->t))), c2 = scalar("opt.c2", 1.0 / (1.0 - pow(b2, (double)o->t)));
+    nt alr = o->kind == NT_MUON ? scalar("opt.adam_lr", o->adam_lr) : lr;
     for (int i = 0; i < o->n; i++) {
         if (o->kind == NT_MUON && nt_rank(o->p[i]) >= 2) {
             muon_step(o, i, g[i], lr);

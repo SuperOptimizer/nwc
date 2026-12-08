@@ -108,6 +108,14 @@ The tuner and search take minutes per net the first time and can give 20-30% on 
 [docs/netperf.md](docs/netperf.md) (nets step by step, vs ufsm), [docs/convbench.md](docs/convbench.md) (conv kernels vs ufsm),
 [docs/nets.md](docs/nets.md) (the networks, their sizes and precisions). Mechanics, schedules, experiments: [docs/internals.md](docs/internals.md).
 
+## Freezing a program
+
+`nt_freeze_begin()` before a run's steps and `nt_freeze_write(dir, &opts)` after (`src/freeze.c`) write the compiled programs as a
+directory that builds into `prog` with mcc alone: no libnwc, nothing compiled or tuned at run time (kernels, launch and arena plans,
+parameters by name, and the runtime in `frozen/`). `prog run | train | volume` runs one step, training steps, or
+`nt_infer_volume`'s tiling over zarr volumes; checkpoints load and save as nwc or safetensors. Frozen output equals the JIT run
+(`nwc test freeze_volume freeze_train`); `build/examples/freeze infer|train <dir>` is an example. Details: docs/internals.md.
+
 ## Environment variables
 
 Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
@@ -168,6 +176,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `src/conv_cu.c` | the GPU's direct convs |
 | `src/jit.c`, `src/jit.h`, `src/cc.c`, `src/pool.c` | program cache, tuner, schedule search, replay; mcc compile cache; CPU thread pool |
 | `src/dp.c` | data parallel: split inputs, replica runs, gradient all-reduce |
+| `src/freeze.c`, `frozen/` | standalone programs from captured steps: writer; the runtime and main copied next to the kernels |
 | `src/plan.c`, `src/tile.c` | memory planner; receptive-field analysis and tiled inference |
 | `src/ckpt.c`, `src/mxq.inc` | checkpoints (nwc, safetensors); stored-format codecs |
 | `lib/` | `nn.c` layers and norms, `attn.c`, `optim.c`, `losses.c`, `aug.c`, `data.c` (zarr, sampler), `ops.c`; `*_test.c` tests |

@@ -650,6 +650,10 @@ static void read_tile(reader *R, int64_t k, float *dst)
     const int64_t *org = R->crop[k], TV = R->T[0] * R->T[1] * R->T[2];
     for (int c = 0; c < o->cin; c++) {
         float *d = dst + c * TV;
+        if (!o->arr && !o->src) {
+            memset(d, 0, (size_t)TV * sizeof *d);
+            continue;
+        }
         if (o->arr) {
             const int64_t crop[6] = {org[0], org[1], org[2], R->T[0], R->T[1], R->T[2]};
             if (nt_arr_read(o->arr[c], crop, NT_D_F32, d)) R->err = 1;
@@ -767,7 +771,7 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
             nt_arr_shape(o->arr[c], s);
             if (memcmp(s, o->shape, sizeof s)) return fprintf(stderr, "nwc: nt_infer_volume: input arrays of different shapes\n"), -1;
         }
-    } else if (!o->src) return fprintf(stderr, "nwc: nt_infer_volume: no input\n"), -1;
+    } else if (!o->src && !o->plan_only) return fprintf(stderr, "nwc: nt_infer_volume: no input\n"), -1;
     field fd;
     if (analyse(net, ctx, o, &fd)) return -1;
     if (!o->exact && o->verbose) fprintf(stderr, "nwc: the net has statistics over its whole input (group norm?): tiles approximate it\n");
@@ -846,6 +850,7 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
         const axres *r = &fd.ax[a];
         Tq[a] = T[a] * r->num / r->den;
         valid(r, T[a], &jlo[a], &jhi[a]);
+        o->valid_lo[a] = jlo[a], o->valid_hi[a] = jhi[a];
         int64_t S = (int64_t)((double)(jhi[a] - jlo[a] + 1) * (1 - o->overlap)) * r->den / r->num / r->A * r->A;
         if (S < r->A) S = r->A;
         org[a] = malloc((size_t)(V[a] / r->A + 2) * sizeof *org[a]);
@@ -909,8 +914,21 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
         }
         nwc_pfor(J.vhi[0] - J.vlo[0] + 1, 1, acc_slice, &J);
         if (k == 0) t1 = now(), o->first_s = t1 - tf;
+        if (o->plan_only) {   /* the tile program is compiled (and recorded): stop the reader and return */
+            pthread_mutex_lock(&R.mu);
+            R.stop = 1;
+            pthread_cond_broadcast(&R.cv);
+            pthread_mutex_unlock(&R.mu);
+            break;
+        }
     }
     pthread_join(th, nullptr);
+    if (o->plan_only) {
+        pthread_mutex_destroy(&R.mu), pthread_cond_destroy(&R.cv);
+        free(R.buf[0]), free(R.buf[1]), free(R.crop), free(acc), free(wsum), free(ybuf);
+        for (int a = 0; a < 3; a++) free(org[a]), free(w[a]), free(fd.ax[a].lo), free(fd.ax[a].hi);
+        return 0;
+    }
     o->seconds = now() - t1;
     const double vox = (double)o->shape[0] * o->shape[1] * o->shape[2];
     o->voxels_per_s = o->ntiles > 1 ? vox * (double)(o->ntiles - 1) / (double)o->ntiles / o->seconds : vox / o->first_s;

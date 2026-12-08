@@ -114,6 +114,15 @@ enum {
     SC_NOGN = 32,      /* group-norm sums as reductions of their own, not in the conv epilogue */
     SC_NBITS = 6
 };
+/* GPU, one launch of a program (jit.c plan_gpu): grid, block, shared bytes, the argument slots, the slot to clear first */
+typedef struct glaunch {
+    const char *name;
+    unsigned grid[3], block[3];
+    size_t shm;
+    int ns, *sl;             /* the slots of the arguments */
+    int zero;                /* slot to clear first, or -1 */
+    size_t zbytes;
+} glaunch;
 /* plan.c: a copy between the arena and host memory before kernel `at` (dir 0 down, 1 up) */
 typedef struct { int at, dir, slot; size_t hoff, bytes; } jxfer;
 typedef struct jprog {
@@ -187,6 +196,7 @@ int nwc_kslots(const jprog *, const kern *, int *s);
 
 /* cc.c: compile source text through the cache; returns the path of the built artefact (.so or .ptx), malloc'd */
 char *nwc_cc(const char *src, int cuda);
+const char *nwc_mcc_path(void);
 
 /* jit.c */
 enum { BK_REF, BK_CPU, BK_GPU };
@@ -195,6 +205,11 @@ void nwc_set_backend(int);
 void nwc_ht_step_begin(void);
 void nwc_jit_run(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
 void nwc_jit_reset(void);
+void nwc_gpu_plan(jprog *);           /* the launches of a GPU program (grid, block, arguments), worked out once */
+/* freeze.c: nt_freeze_begin turns on nwc_freeze_on; jit.c then tells it each run's program and its bound leaves */
+extern int nwc_freeze_on;
+void nwc_freeze_note(jprog *, nt_node *const *leaf, int nleaf, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets);
+void nwc_freeze_reset(void);          /* the programs are going away */
 void nwc_sync_val(nt_node *p);        /* a parameter's double value current (for the reference) */
 void nwc_param_dirty_val(nt_node *p); /* the double value was written: every other copy is stale */
 void nwc_jit_free_node(nt_node *);

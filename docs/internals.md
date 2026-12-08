@@ -212,3 +212,31 @@ the fourth in a register (conv_direct and conv_fuse fail on the CPU run time; `M
   text had and mcc's lacked (an "if" around a store without a branch, clamps as min / max): neutral on these kernels.
 - mcuda's CPU run time computes the f32 direct conv kernels wrong (its x86-64 translation of their loops; `MCUDA_JIT=0`,
   `MCUDA_JIT_NOLOOP=1` or `MCUDA_JIT_NOCACHE=1` get them right), so without a GPU f32 convs keep the GEMM.
+
+### Freezing: a standalone program from a run
+
+`nt_freeze_begin()` before the steps, `nt_freeze_write(dir, &opts)` after (`include/nt_data.h`, `src/freeze.c`): the programs the run
+compiled, written as a directory that `make`s into `prog` with mcc alone (no libnwc, nothing compiled or tuned at run time):
+`kern<i>.c` or `.cu` (the kernels as the JIT built them, GEMM tiles, conv variants and schedule baked in; the CUDA ones called by
+`<<< >>>` from a launcher, so mcc builds them ahead of time), `model.c` (tables: slots with their arena offsets, each launch's grid /
+block / shared memory / buffer to clear, outputs and parameter assignments, parameters by name with shapes, the volume plan, the
+optimiser's scalars), the runtime (`frozen/rt.c`: arena, parameter load / save of nwc and safetensors checkpoints by name, one step
+on the CPU pool or the GPU, replayed as a CUDA graph from the second step; `frozen/main.c`), the zarr reader and pool from this tree,
+`params.nwc` (the parameters at the time) and `in/` (the inputs of the last run). Backend: the one the steps ran on.
+
+    prog run    [--ckpt f] [--in name=file.bin] [--out name=file.f32]   one step of program 0
+    prog train  [--ckpt f] [--steps n] [--lr x] [--save f]              steps; the optimiser's lr, bias corrections (`opt.*` inputs) from its step count
+    prog volume [--ckpt f] [--overlap x] [--gauss] --out dir zarr...    nt_infer_volume's tiling (opts.volume): tile, halo / period, blend, over zarr volumes
+
+A volume program is frozen by running `nt_infer_volume` between begin and write (a real run, or `plan_only` with just the volume's
+shape: it picks the tile under the budget and runs one tile of zeros); the frozen tile is fixed, the volume's shape is not
+(at least a tile along each axis). `nt_name` names inputs and outputs (`--in x=...`); programs with host offload (`nt_set_vram`) or
+`nt_read` are not frozen. `build/examples/freeze infer|train <dir>` freezes the papyrus U-Net (volinfer's) and compares both runs;
+`nwc test freeze_volume freeze_train` build and run frozen programs on the current backend: the tiled output equals the JIT run
+(max difference 0, CPU and GPU), three AdamW steps match (loss and parameters to 2.4e-7 on the GPU, exact on the CPU).
+Measured on an RTX 5060 Ti (shared with other jobs, caches cold for the JIT), the papyrus U-Net on a 192^3 volume under an 800 MB
+budget (8 tiles of 144^3): the JIT run took 657 s to its first tile (compile and tune), the frozen program 5.2 s (mcuda's PTX to
+SASS), then 7.5e6 (JIT) vs 6.3e6 (frozen) voxels/s: the same kernels and plan, the difference is within the noise of the shared
+GPU; output identical. Training the same net, a 32^3 patch: the frozen step is 5.4 ms after a first step of 190 ms (module load and
+graph capture), losses equal the JIT's to 1e-4 over 20 steps (1e-6 over 5).
+

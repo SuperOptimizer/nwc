@@ -334,6 +334,7 @@ int nt_arr_read(nt_arr *a, const int64_t crop[6], nt_dtype_host as, void *dst)
     return r;
 }
 
+#ifndef NWC_FROZEN   /* (a frozen program, src/freeze.c, has no tensors) */
 nt nt_arr_input(nt_arr *a, const int64_t crop[6], nt_dtype dt)
 {
     const int64_t n = crop[3] * crop[4] * crop[5];
@@ -343,6 +344,7 @@ nt nt_arr_input(nt_arr *a, const int64_t crop[6], nt_dtype dt)
     free(p);
     return t;
 }
+#endif
 
 /* ---- sampler ---- */
 struct nt_sampler {
@@ -442,6 +444,7 @@ int nt_sampler_next(nt_sampler *s, void *dst, int64_t origin[3])
     return bad ? fail("sampler read failed") : 0;
 }
 
+#ifndef NWC_FROZEN
 nt nt_sampler_input(nt_sampler *s, int64_t origin[3])
 {
     void *p = malloc(s->bytes);
@@ -456,6 +459,7 @@ nt nt_sampler_input(nt_sampler *s, int64_t origin[3])
     free(p);
     return t;
 }
+#endif
 
 void nt_sampler_close(nt_sampler *s)
 {
