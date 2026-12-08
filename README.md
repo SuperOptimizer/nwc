@@ -41,7 +41,7 @@ All in `include/nt.h` unless noted; read its comments for signatures.
 | data parallel | `nt_set_devices` / `NWC_DEVICES`, `nt_devices`, `nt_input_split` (the global batch, split over the replicas) |
 | autodiff | `nt_grad` (reverse mode; the backward pass is ordinary graph nodes) |
 | optimisers | `nt_opt_init/step/free`: `NT_SGD`, `NT_ADAMW`, `NT_MUON`; `nt_ema` |
-| layers | `nt_linear`, `nt_conv`, `nt_max_pool` / `nt_avg_pool`, `nt_upsample_linear` / `_nearest`, `nt_weight_std` |
+| layers | `nt_linear`, `nt_conv`, `nt_max_pool` / `nt_avg_pool`, `nt_upsample_linear` / `_nearest`, `nt_weight_std`, `nt_sparse24` (2:4 weight sparsity, SR-STE) |
 | norms | `nt_group_norm` (+ `_frozen`, `_ema`, `_slab`), `nt_layer_norm`, `nt_qk_norm`; activations `nt_relu`, `nt_gelu`, `nt_silu`, `nt_swiglu`, ... |
 | attention | `nt_attention`, `nt_attn_block`, `nt_window_attention`, `nt_ray_attention` (+ `nt_rays_*`), `nt_deform_attention`, `nt_rope3` |
 | losses | `nt_mse`, `nt_cross_entropy`, `nt_dice_loss`, `nt_soft_bce_dice`, `nt_wind4_loss`, `nt_count_loss`, `nt_phase_pair_loss`, `nt_phase_shift_loss`, `nt_phase_density_loss`, `nt_shift_huber`, and their target builders (`nt_phasor_targets`, `nt_unwrap_targets`) |
@@ -81,6 +81,8 @@ per estimated second. Gradients equal the unplanned step's (`nwc test plan_budge
 With `NWC_GEMM=bf16` the direct conv's forward and data gradient on an fp8 input use the block-scaled
 `mma.kind::mxf8f6f4` (sm_120a). Codecs are shared by reference and kernels (`src/mxq.inc`; `third_party/ultra` has the
 fp / bf16 / MX4 helpers vendored from ultra).
+Conv weights made 2:4 sparse along their input channels by `nt_sparse24(w, 1)` run the bf16 direct conv forward on the sparse
+`mma.sp::ordered_metadata` m16n8k32 (more than 16 input channels; docs/internals.md, "2:4 weight sparsity").
 
 ## Performance
 
@@ -144,6 +146,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_NO_CL=1` | GPU: row-major buffers instead of channels-last |
 | `NWC_NO_GNFUSE=1` | GPU: group-norm sums as their own reductions, not in the conv epilogue |
 | `NWC_NO_MXMMA=1` | GPU: bf16 mma on decoded fp8 input instead of block-scaled mma |
+| `NWC_NO_SPMMA=1` | GPU: 2:4 sparse conv weights (`nt_sparse24`) on the dense bf16 mma instead of the sparse one |
 | `NWC_UP_FUSE=1` | `nt_upsample_linear` x2 as slices / pads / arithmetic instead of a matmul per axis |
 | `NWC_TUNE` | `0`: heuristic tiles, no on-device tuning |
 | `NWC_TUNE_VERBOSE=1` | report the tuner |

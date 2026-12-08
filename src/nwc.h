@@ -27,6 +27,11 @@ typedef enum {
 
 extern const char *const nwc_op_name[OP_COUNT];
 
+/* OP_MUL a[0] = NWC_MUL_STE: in[0] times the 0 / 1 mask in[1], the gradient to in[0] unmasked (straight through); a[1] the
+   axis + 1 the mask is 2:4 along (nt_sparse24). A conv whose weights are one along axis 1 (input channels) gets a[0] = 1:
+   its direct conv forward runs on the sparse mma (conv_cu.c) */
+enum { NWC_MUL_STE = 1 };
+
 enum { NODE_STEP, NODE_PERSIST };
 
 typedef struct nt_node {

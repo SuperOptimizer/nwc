@@ -40,7 +40,10 @@ static void back(nt_node *t, nt g)
     case OP_CAST: case OP_QUANT: acc(x, g); break;   /* quantisation: straight through */
     case OP_ADD: acc(x, g), acc(y, g); break;
     case OP_SUB: acc(x, g), acc(y, nt_neg(g)); break;
-    case OP_MUL: acc(x, nt_mul(g, y)), acc(y, nt_mul(g, x)); break;
+    case OP_MUL:
+        if (t->a[0] == NWC_MUL_STE) acc(x, g);   /* a sparsity mask (nt_sparse24): straight through */
+        else acc(x, nt_mul(g, y)), acc(y, nt_mul(g, x));
+        break;
     case OP_DIV: acc(x, nt_div(g, y)), acc(y, nt_neg(nt_mul(g, nt_div(t, y)))); break;
     case OP_MAX: case OP_MIN: {   /* ties go to the first operand */
         nt m = t->op == OP_MAX ? nt_lt(x, y) : nt_lt(y, x);   /* 1 where the second operand is the result */

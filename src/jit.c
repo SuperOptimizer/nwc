@@ -1133,7 +1133,7 @@ static uint64_t prog_sig(const jprog *p)
     uint64_t h = 1469598103934665603ull;
     for (int i = 0; i < p->nk; i++) {
         const kern *k = &p->k[i];
-        const int64_t v[8] = {k->kind, k->out, k->dfma, k->dmx, k->nst, k->p.n, k->root, k->rank};
+        const int64_t v[8] = {k->kind, k->out, k->dfma, k->dmx + 16 * k->dsp, k->nst, k->p.n, k->root, k->rank};
         for (int j = 0; j < 8; j++) h = (h ^ (uint64_t)v[j]) * 1099511628211ull;
     }
     for (int s = 0; s < p->nslot; s++) {

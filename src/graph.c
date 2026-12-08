@@ -837,6 +837,7 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
         t->shape[2 + i] = conv_out(x->shape[2 + i], (int)w->shape[2 + i], t->cv[i], t->cv[3 + i], t->cv[6 + i]);
         if (t->shape[2 + i] < 1) nwc_fail("nt_conv: no output along spatial axis %d", i);
     }
+    if (w->op == OP_MUL && w->a[0] == NWC_MUL_STE && w->a[1] == 2 && groups == 1) t->a[0] = 1;   /* 2:4 along the input channels */
     return sm ? sparse_mul(t, sm, Bo) : t;
 }
 
