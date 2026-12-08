@@ -40,7 +40,7 @@ All in `include/nt.h` unless noted; read its comments for signatures.
 | steps | `nt_step_begin`, `nt_step_end`, `nt_out`, `nt_item`, `nt_read` |
 | data parallel | `nt_set_devices` / `NWC_DEVICES`, `nt_devices`, `nt_input_split` (the global batch, split over the replicas) |
 | autodiff | `nt_grad` (reverse mode; the backward pass is ordinary graph nodes) |
-| optimisers | `nt_opt_init/step/free`: `NT_SGD`, `NT_ADAMW`, `NT_MUON`; `nt_ema` |
+| optimisers | `nt_opt_init/step/free`: `NT_SGD`, `NT_ADAMW`, `NT_MUON`, `NT_NORMUON` (ultra's relative NorMuon); `nt_ema` |
 | layers | `nt_linear`, `nt_conv`, `nt_max_pool` / `nt_avg_pool`, `nt_upsample_linear` / `_nearest`, `nt_weight_std` |
 | norms | `nt_group_norm` (+ `_frozen`, `_ema`, `_slab`), `nt_layer_norm`, `nt_qk_norm`; activations `nt_relu`, `nt_gelu`, `nt_silu`, `nt_swiglu`, ... |
 | attention | `nt_attention`, `nt_attn_block`, `nt_window_attention`, `nt_ray_attention` (+ `nt_rays_*`), `nt_deform_attention`, `nt_rope3` |
@@ -181,7 +181,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `src/ckpt.c`, `src/mxq.inc` | checkpoints (nwc, safetensors); stored-format codecs |
 | `lib/` | `nn.c` layers and norms, `attn.c`, `optim.c`, `losses.c`, `aug.c`, `data.c` (zarr, sampler), `ops.c`; `*_test.c` tests |
 | `src/*_test.c`, `lib/*_test.c` | the tests (`build/nwc test`) |
-| `examples/` | `tinyconv`, `convbench`, `netbench`, `volinfer`; `nets/<net>.c` the Vesuvius nets on random data (`build/examples/nets/<net> train\|infer [steps] [patch]`) |
+| `examples/` | `tinyconv`, `convbench`, `netbench`, `volinfer`, `ultra_train` (ultra's ink training on its real samples, [docs/ultra-compare.md](docs/ultra-compare.md)); `nets/<net>.c` the Vesuvius nets on random data (`build/examples/nets/<net> train\|infer [steps] [patch]`) |
 | `scripts/perfcheck.sh` | perf regression check |
 | `docs/` | `nets.md`, `netperf.md`, `convbench.md`, `internals.md`, `perf-baseline.txt` |
 | `third_party/ultra` | fp / bf16 / MX4 helpers vendored from ultra |

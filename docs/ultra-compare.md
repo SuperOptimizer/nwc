@@ -1,0 +1,95 @@
+# ultra's ink training in nwc, on real scroll data, against ultra itself
+
+`examples/ultra_train.c` trains ultra's net (~/trex-deps/ultra, NETSPEC 2-6; `examples/nets/ultra.c` on random data) in
+nwc on ultra's own sample groups, window for window the same data as `ultra train`, and logs one line per step.
+
+    build/examples/ultra_train --win 128 --steps 4000 [--seed 1] [--loaders 8] [--log run.tsv] SAMPLE.zarr ...
+
+## Setup
+
+- Data: two of ultra's labelled sample groups (`/vesuvius/ultra/samples`, read in place): PHerc0343P 8.64 um 116 keV and
+  PHerc0500P2 9.362 um 113 keV, both `train`; class weights from ultra's sampler caches (void 0.209, papyrus 17.02,
+  ink 255, other material 0.194). Window 128^3, batch 1, seed 1, 4000 steps, no eval.
+- Same windows: ultra_train ports ultra's draw (block by class-weight mass, placement, 48 symmetries), targets (void by
+  distance transform, label band), dithered u8 weights and intensity augmentation (ramps, masked blur, noise).
+  Windows 0..5 dumped by both (`--dump`, ultra's `data_window`) are byte-identical (ct, class set, weight).
+- Net: NETSPEC 2 (54.02M weights, 6 levels 32..192, fold / unfold, 8 residual blocks, weight standardisation with
+  gains, ReLU on read, data mask at every level). Loss NETSPEC 4: sum w (-log sum_{k in S} p_k) / max(sum w, 1).
+- Optimiser: ultra's NorMuon (cfg `opt 1`), in nwc `NT_NORMUON` (lib/optim.c, exact test `normuon_exact`), lr 1e-3.
+- ultra a3fe4c9988bc (`ultra train --cfg ... --win 128`, `opt 1`, loaders 4): MX4 activations (e2m1 + ue8m0 per 32
+  channels), stochastic rounding of gradients, fp32 masters. nwc runs: f32 (default); `NWC_GEMM=bf16`; `NWC_GEMM=bf16
+  NWC_ACT=fp8`; `NWC_GEMM=bf16 NWC_ACT=mx4 NWC_ACT_SR=1` (2000 steps, `NWC_TUNE=0`); all `NWC_SEARCH=0`.
+- GPU: forlindesk2 GPU 1, RTX 5060 Ti 16 GB (sm_120), both trainers; the machine's other GPU and CPUs were shared with
+  other jobs.
+
+## Loss
+
+Single-window losses swing between 0.01 and 1 from window to window, so the table has two means ending at each step:
+ultra's `loss.tgt` row (the mean of its 10-step interval) against nwc's mean of the same 10 steps, and the mean of
+100 steps. Raw rows: [ultra-compare.csv](ultra-compare.csv).
+
+Mean of the 10 steps ending at the step (ultra: its `loss.tgt` row):
+
+| step | ultra | nwc f32 | nwc bf16 | nwc bf16 + fp8 | nwc bf16 + mx4 SR |
+|---|---|---|---|---|---|
+| 100 | 0.608 | 0.549 | 0.555 | 0.549 | 0.594 |
+| 500 | 0.486 | 0.550 | 0.548 | 0.553 | 0.558 |
+| 1000 | 0.429 | 0.404 | 0.404 | 0.406 | 0.412 |
+| 2000 | 0.333 | 0.348 | 0.345 | 0.349 | 0.349 |
+| 4000 | 0.333 | 0.331 | 0.332 | 0.333 | |
+
+Mean of the 100 steps ending at the step:
+
+| step | ultra | nwc f32 | nwc bf16 | nwc bf16 + fp8 | nwc bf16 + mx4 SR |
+|---|---|---|---|---|---|
+| 100 | 1.131 | 1.046 | 1.049 | 1.061 | 1.110 |
+| 500 | 0.432 | 0.458 | 0.458 | 0.460 | 0.471 |
+| 1000 | 0.386 | 0.389 | 0.389 | 0.390 | 0.396 |
+| 2000 | 0.419 | 0.425 | 0.424 | 0.424 | 0.428 |
+| 4000 | 0.438 | 0.437 | 0.437 | 0.439 | |
+
+Mean of each 1000 steps (steps 1-1000, ..., 3001-4000) and of all 4000:
+
+| | 1-1000 | 1001-2000 | 2001-3000 | 3001-4000 | all |
+|---|---|---|---|---|---|
+| ultra | 0.5254 | 0.4035 | 0.3828 | 0.3818 | 0.4234 |
+| nwc f32 | 0.5295 | 0.4091 | 0.3837 | 0.3843 | 0.4266 |
+| nwc bf16 | 0.5293 | 0.4092 | 0.3837 | 0.3840 | 0.4265 |
+| nwc bf16 + fp8 | 0.5314 | 0.4096 | 0.3841 | 0.3847 | 0.4275 |
+| nwc bf16 + mx4 SR | 0.5486 | 0.4133 | | | |
+
+## Step time
+
+Median step ms (loader waits excluded, both), RTX 5060 Ti:
+
+| | step ms | first step |
+|---|---|---|
+| ultra (MX4) | 99 | 2.8 s to the first window |
+| nwc f32 | 550 | 8 s (kernels and tunes cached by an earlier run; 224 s cold) |
+| nwc `NWC_GEMM=bf16` | 244 | 37 min (tuning every GEMM / direct conv, then cached) |
+| nwc bf16 + `NWC_ACT=fp8` | 206 | 65 min (tuning) |
+| nwc bf16 + `NWC_ACT=mx4 NWC_ACT_SR=1`, `NWC_TUNE=0` | 288 | 38 s |
+
+Under `NWC_PROFILE=1` the bf16 step spends 238 ms in kernels: the direct convs at 1.1-1.7x and their weight gradients
+at 1.7-1.9x the bf16 tensor-core floor (26.8 TMAC/s), the 128^3 x 32 channel elementwise maps at 1-1.5x the DRAM floor.
+ultra logs 8 ms forward convs, 9 ms data gradient, 21 ms weight gradient and 17 ms the rest per step: its convs run
+on MX4 operands (4.25 bits a value) with the fp4 MMA (`mma.sync m16n8k64 kind::mxf4`, src/conv.h, wgrad.cu), which
+nwc does not have (its fp8 / mx4 are storage formats; the MMA stays bf16).
+
+## Conclusions
+
+- nwc trains ultra's net on real scroll data as ultra does: on the same windows the loss curves agree within the
+  window-to-window noise at every step, and the 1000-step means differ by 0.2 to 1.4 % (nwc slightly above in every block; not
+  ultra's lower precision: nwc's own mx4 + SR run is above its f32 one, not below).
+- bf16 GEMMs change nothing measurable (all-steps mean 0.4265 against 0.4266 in f32). `NWC_ACT=fp8` converges like
+  f32 (0.4275) and is the fastest nwc setup; mx4 with stochastic rounding trains too, 2-4 % above f32 at 1000-2000 steps.
+- Speed: ultra is 2.1x faster than nwc's fastest (fp8 storage, bf16 MMA) and 5.6x faster than f32. nwc's largest
+  kernels already run at 1.1-1.9x the bf16 floor, so closing the gap needs block-scaled fp4 / fp8 MMA in the convs,
+  not better schedules.
+- nwc's first step: the on-device tuner compiles and times every candidate of each GEMM / direct conv and took 37 min
+  (bf16) and 65 min (fp8) for this net (once per device; cached after); `NWC_TUNE=0` starts in under a minute with the
+  heuristic schedules.
+
+Reproduce (forlindesk2): `ultra train --cfg ultra128.cfg --win 128` (cfg: the two samples, `seed 1`, `steps 4000`,
+`opt 1`, `loaders 4`); `ultra_train --win 128 --steps 4000 --loaders 8 --log nwc128.tsv` on the same two `.zarr` (ultra's
+`.sampler` caches beside them). Per-run logs in `/data/ultrareal/runs`.
