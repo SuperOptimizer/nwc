@@ -353,7 +353,7 @@ int nt_freeze_write(const char *dir, const nt_freeze_opts *o)
            (long long)v->valid_hi[0], (long long)v->valid_hi[1], (long long)v->valid_hi[2], v->overlap, v->sigma > 0 ? v->sigma : 0.125,
            v->blend == NT_BLEND_GAUSS);
     } else sp(&m, "const fz_volplan *const fz_volume = 0;\n");
-    if (o->opt) sp(&m, "const fz_optplan fz_optim = {%d, %.17g, %.17g, %.17g, %.17g, %lld};\n", o->opt->kind, o->opt->lr, o->opt->kind == NT_MUON ? o->opt->adam_lr : o->opt->lr,
+    if (o->opt) sp(&m, "const fz_optplan fz_optim = {%d, %.17g, %.17g, %.17g, %.17g, %lld};\n", o->opt->kind, o->opt->lr, o->opt->kind == NT_MUON || o->opt->kind == NT_NORMUON ? o->opt->adam_lr : o->opt->lr,
                    o->opt->beta1, o->opt->beta2, (long long)o->opt->t);
     else sp(&m, "const fz_optplan fz_optim = {-1, 0.001, 0.001, 0.9, 0.999, 0};\n");
     if (put(dir, "model.c", m.s, m.n)) return -1;
