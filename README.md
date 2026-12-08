@@ -92,6 +92,10 @@ Conv weights made 2:4 sparse along their input channels by `nt_sparse24(w, 1)` r
   through a space-to-depth (forward, weight gradient) or 8 parity phases (data gradient); depthwise convs a tiled stencil;
   others, and convs too small to fill the device, use the implicit GEMM. Details:
   [docs/internals.md](docs/internals.md#off-floor-kernels-strided-depthwise-and-tiny-convs-maps-host-time).
+- **Winograd** (`src/conv_cu.c`, bf16): 3^3 forward and data-gradient convs can run F(2x2, 3x3) in y, x with the z taps direct (12
+  multiplies an output, not 27), transforms in the staging and the epilogue, the products on the tensor cores. The tuner picks
+  direct or Winograd per kernel (default Winograd at 64+ channels in and out: 1.2-1.3x faster kernels there; error about 2x the
+  direct conv's, still bf16-level); `NWC_WINO=0|1`, schedule bit `SC_DIRECT`. Details: docs/internals.md.
 - **Fusion** (`src/lower.c`): elementwise chains fuse into their consumer; a node with several users is recomputed in each
   when that reads no more bytes (a group norm's apply and activation run in the next conv's staging, its weight gradient's and
   the backward maps, never stored), and a root flowing into one map is stored by it as a further output (AdamW: one kernel a
@@ -180,7 +184,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_UP_FUSE=1` | `nt_upsample_linear` x2 as slices / pads / arithmetic instead of a matmul per axis |
 | `NWC_TUNE` | `0`: heuristic tiles, no on-device tuning |
 | `NWC_TUNE_VERBOSE=1` | report the tuner |
-| `NWC_DCV=d0,..,d7` | force a direct-conv variant on every conv (tests) |
+| `NWC_DCV=d0,..,d8` | force a direct-conv variant on every conv (tests; d8 1 direct, 2 Winograd) |
+| `NWC_WINO` | `0`: no Winograd convs (nor in the tuner); `1`: Winograd for every eligible conv by default |
 | `NWC_SEARCH` | `0` off, `1` on for any step (default: steps of 1 GFLOP or more) |
 | `NWC_SEARCH_MS` | schedule search time bound (default 30000) |
 | `NWC_SEARCH_VERBOSE=1` | report the search |

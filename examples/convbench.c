@@ -1,6 +1,7 @@
 /* convbench: the 3x3x3 conv kernels of nwc (forward, data grad, weight grad) timed one at a time, after ufsm's bench_f4conv.
    build/examples/convbench [-s] [-f] [-c C,..] [P...]   (default 128 256; batch 1, pad 1, f32 params; min wall ms of 10 steps after
-   2 warmups; -s 2:4 sparse weights, -f the forward only, -c the channel counts, default 16,32,64)
+   2 warmups; -s 2:4 sparse weights, -f the forward only, -c the channel counts, default 16,32,64; CONVBENCH_C=16,32 the channel
+   counts, CONVBENCH_M=fwd,dgrad the kernels)
    Each mode is one step whose only device work is the kernel: operands are parameters, the result is assigned to a parameter.
    build/examples/convbench -g P C: ufsm's bench_f4conv case instead, a training step of conv(silu(gn(conv(X, W0))), W) with
    GN(8) + SiLU after each conv and the loss sum(silu(gn(y)) U), X 8 channels: under NWC_ACT each conv output is stored by its
@@ -50,21 +51,32 @@ int main(int argc, char **argv)
     if (argc == 4 && !strcmp(argv[1], "-g")) return chain(atoi(argv[2]), atoi(argv[3]));
     /* -s: the weights 2:4 sparse along the input channels (nt_sparse24; the forward on the sparse mma under NWC_GEMM=bf16);
        -c C,C,..: the channel counts (default 16,32,64); -f: the forward only */
-    int Ps[8] = {128, 256}, nP = 0, cs[8] = {16, 32, 64}, nc = 3, sp = 0, nm = 3;
+    int Ps[8] = {128, 256}, nP = 0, cs[8] = {16, 32, 64}, nc = 3, sp = 0, mm = 7;
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "-s")) sp = 1;
-        else if (!strcmp(argv[i], "-f")) nm = 1;
+        else if (!strcmp(argv[i], "-f")) mm = 1;
         else if (!strcmp(argv[i], "-c") && i + 1 < argc) {
             nc = 0;
             for (char *q = argv[++i]; *q && nc < 8; q += *q == ',') cs[nc++] = (int)strtol(q, &q, 10);
         } else if (nP < 8) Ps[nP++] = atoi(argv[i]);
     if (!nP) nP = 2;
     const int pad[3] = {1, 1, 1};
+    /* CONVBENCH_C=16,64,128: the channel counts; CONVBENCH_M=fwd|dgrad|wgrad (or several, comma separated): the kernels */
+    if (getenv("CONVBENCH_C")) {
+        nc = 0;
+        for (const char *q = getenv("CONVBENCH_C"); *q && nc < 8; q++)
+            if (q == getenv("CONVBENCH_C") || q[-1] == ',') cs[nc++] = atoi(q);
+    }
+    if (getenv("CONVBENCH_M")) {
+        const char *q = getenv("CONVBENCH_M");
+        mm = (strstr(q, "fwd") ? 1 : 0) | (strstr(q, "dgrad") ? 2 : 0) | (strstr(q, "wgrad") ? 4 : 0);
+    }
     const char *mode[3] = {"fwd", "dgrad", "wgrad"};
     printf("%-6s %-8s %-6s %10s %9s %10s\n", "P", "C", "kernel", "min ms", "TFLOP/s", "DRAM ms");
     for (int ip = 0; ip < nP; ip++)
         for (int ic = 0; ic < nc; ic++)
-            for (int m = 0; m < nm; m++) {
+            for (int m = 0; m < 3; m++) {
+                if (!(mm >> m & 1)) continue;
                 const int P = Ps[ip], C = cs[ic];
                 const int64_t xs[5] = {1, C, P, P, P}, ws[5] = {C, C, 3, 3, 3};
                 const double S = (double)P * P * P;

@@ -427,15 +427,16 @@ static void tune_conv1(jprog *p, int i, void **scratch, const struct cudaDeviceP
 /* a block-masked conv (nt_sparse_begin) is tuned as the dense one (the scratch mask would make every tile inactive) */
 static void tune_conv(jprog *p, int i, void **scratch, const struct cudaDeviceProp *dp)
 {
-    const int msk = p->k[i].msk;
+    const int msk = p->k[i].msk, wn = p->k[i].wino;
     p->k[i].msk = 0;
+    if (msk) p->k[i].wino = 1;   /* (and direct only, as the masked conv's plan: conv_cu.c plan) */
     tune_conv1(p, i, scratch, dp);
-    p->k[i].msk = msk;
+    p->k[i].msk = msk, p->k[i].wino = wn;
 }
 static void tune_conv1(jprog *p, int i, void **scratch, const struct cudaDeviceProp *dp)
 {
     kern *k = &p->k[i];
-    int vals[8][8];
+    int vals[NWC_DV][8];
     const char *te = getenv("NWC_TUNE"), *verbose = getenv("NWC_TUNE_VERBOSE");
     if (!nwc_conv_params(k, vals) || (te && !strcmp(te, "0")) || strcmp(mcuda_backend(), "gpu") || k->rmacs < CONV_TUNE_MACS) return;
     char *src0 = nwc_emit_cu_conv(p, i, "g");
@@ -444,10 +445,10 @@ static void tune_conv1(jprog *p, int i, void **scratch, const struct cudaDeviceP
     free(src0);
     char *path = tune_path(key), sig[128];
     FILE *f = fopen(path, "r");
-    int best[8] = {0};
-    if (f) {
-        int d[8], ok = 1;
-        for (int j = 0; j < 8; j++) ok &= fscanf(f, "%d", &d[j]) == 1;
+    int best[NWC_DV] = {0};
+    if (f) {   /* (files from before the ninth parameter hold eight: the rest 0) */
+        int d[NWC_DV] = {0}, ok = 1;
+        for (int j = 0; j < NWC_DV; j++) ok &= fscanf(f, "%d", &d[j]) == 1 || j >= 8;
         fclose(f);
         if (ok && nwc_conv_variant(k, d, sig, sizeof sig)) {
             memcpy(k->dv, d, sizeof d);
@@ -467,14 +468,14 @@ static void tune_conv1(jprog *p, int i, void **scratch, const struct cudaDeviceP
     double bt = 1e30;
     for (int round = 0; round < 3; round++) {
         /* the candidates: the best so far, then each parameter changed, a plan once */
-        int cand[64][8], nc = 0;
+        int cand[64][NWC_DV], nc = 0;
         char seen[64][128];
         memcpy(cand[nc], best, sizeof best);
         if (!nwc_conv_variant(k, best, seen[nc], sizeof seen[nc])) break;
         nc++;
-        for (int pi = 0; pi < 8; pi++)
+        for (int pi = 0; pi < NWC_DV; pi++)
             for (int vi = 0; vi < 8 && vals[pi][vi] && nc < 64; vi++) {
-                int d[8];
+                int d[NWC_DV];
                 memcpy(d, best, sizeof d);
                 d[pi] = vals[pi][vi];
                 if (!nwc_conv_variant(k, d, sig, sizeof sig)) continue;
@@ -486,7 +487,7 @@ static void tune_conv1(jprog *p, int i, void **scratch, const struct cudaDeviceP
         if (nc == 1 && round) break;
         char *src = nwc_emit_cu(&(jprog){.nk = 0});   /* the prelude alone */
         size_t sl2 = strlen(src);
-        int dv0[8];
+        int dv0[NWC_DV];
         memcpy(dv0, k->dv, sizeof dv0);
         for (int c = 0; c < nc; c++) {
             char nm[16];
@@ -541,10 +542,10 @@ static void tune_conv1(jprog *p, int i, void **scratch, const struct cudaDeviceP
         if (pick <= 0 || rbest > 0.98 * t0c) break;
         memcpy(best, cand[pick], sizeof best), bt = rbest;
     }
-    if (verbose) fprintf(stderr, "nwc tune: conv kernel %d: %d %d %d %d %d %d %d %d, %.3f ms\n", i, best[0], best[1], best[2], best[3], best[4], best[5],
-                         best[6], best[7], bt * 1e3);
+    if (verbose) fprintf(stderr, "nwc tune: conv kernel %d: %d %d %d %d %d %d %d %d %d, %.3f ms\n", i, best[0], best[1], best[2], best[3], best[4], best[5],
+                         best[6], best[7], best[8], bt * 1e3);
     if ((f = fopen(path, "w"))) {
-        for (int j = 0; j < 8; j++) fprintf(f, "%d ", best[j]);
+        for (int j = 0; j < NWC_DV; j++) fprintf(f, "%d ", best[j]);
         fprintf(f, "\n");
         fclose(f);
     }
@@ -594,6 +595,11 @@ static void build(jprog *p)
                 if (scr[s]) cudaFree(scr[s]);
             free(scr);
         }
+        /* a conv's packing kernel lays the weights out for the plan the conv took (direct or Winograd) */
+        for (int i = 0; i < p->nk; i++)
+            if (p->k[i].kind == K_CONV && !p->k[i].dc[0])
+                for (int j = 0; j < p->nk; j++)
+                    if (p->k[j].kind == K_CONVW && p->k[j].out == p->k[i].aux) p->k[j].wino = nwc_conv_wino(&p->k[i]) ? 2 : 1;
         char *src = nwc_emit_cu(p);
         char *path = nwc_cc(src, 1);
         free(src);
@@ -1203,8 +1209,11 @@ static uint64_t prog_sig(const jprog *p)
     uint64_t h = 1469598103934665603ull;
     for (int i = 0; i < p->nk; i++) {
         const kern *k = &p->k[i];
-        const int64_t v[9] = {k->kind, k->out, k->dfma, k->dmx + 16 * k->dsp + 256 * k->w8, k->nst, k->p.n, k->root, k->rank, k->nxo};
-        for (int j = 0; j < 9; j++) h = (h ^ (uint64_t)v[j]) * 1099511628211ull;
+        kern t = *k;   /* a conv's default plan Winograd or not (SC_DIRECT changes the program only where it is) */
+        memset(t.dv, 0, sizeof t.dv);
+        const int64_t v[10] = {k->kind, k->out, k->dfma, k->dmx + 16 * k->dsp + 256 * k->w8, k->nst, k->p.n, k->root, k->rank, k->nxo,
+                               k->kind == K_CONV && nwc_conv_wino(&t)};
+        for (int j = 0; j < 10; j++) h = (h ^ (uint64_t)v[j]) * 1099511628211ull;
     }
     for (int s = 0; s < p->nslot; s++) {
         const jslot *q = &p->slot[s];

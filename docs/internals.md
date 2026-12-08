@@ -52,6 +52,56 @@ weight gradient 5.59 -> 4.21, fp8 forward / data gradient 0.65 -> 0.35 (block-sc
 registers it spills), bf16 forward 0.99 -> 0.97; f32 forward unchanged. The 2-stage ring rarely beat a single stage with two
 blocks an SM (the tuner keeps it as a choice), so producer / consumer warp specialisation was not pursued.
 
+Winograd convs (`src/conv_cu.c` `emit_fwd_wino2`, `emit_pack_wino`; bf16 only, the forward form: forward conv and data
+gradient of 3^3 convs not on the block-scaled mma). F(2x2, 3x3) in y and x with the three z taps direct: per output 12
+multiplies, not 27. A block owns TZ x 8 x 8 outputs (TZ x 16 columns: an output z and a 2x2 tile) and BM output channels. Per
+chunk of 16 (or 32) input channels the halo is staged exactly as the direct conv stages it (the operand's fused expression
+evaluated on the way), every input z-slice of it is transformed once, V = B^T d B in f32 to bf16 V[point][z][tile][channel]
+in shared memory (16-byte chunks of a row swizzled for ldmatrix), and the 16 point-wise products, each summed over the 3 z
+taps, are m16n8k16 mma with U = G g G^T (per z tap) as the A operand, packed by the CONVW kernel (48 taps instead of 27, the
+buffer sized for either layout). A^T is folded in after every chunk: along x by the accumulator chain itself (D = A B + C:
+m1 seeds both outputs, U negated at c = 3, then one add each), along y by adds into 4 sums per (co, column); the epilogue
+stores the sums and adds the group-norm statistics as the direct conv's does. Variant parameters as the direct conv's
+(dv[0] TZ, [2] CK, [6] BM, [1] warps along m, [5] warps, [3] stages: the next chunk's halo staged during the products, [4]
+blocks an SM, [7] staging batch) plus dv[8]: 1 direct, 2 Winograd, 0 the default (Winograd at 64+ channels in and out). The
+tuner times direct and Winograd as one parameter of its search, per kernel and device; `NWC_WINO=0` takes Winograd out of the
+default and the tuner, `=1` makes it the default for every eligible conv; the schedule search's `SC_DIRECT` bit lowers a step
+with no Winograd convs where the default would use them. A weight-gradient Winograd was not written: the forward form did
+not win by enough to expect it (its products would be per tile pair, accumulated over all voxels).
+
+Accuracy (`nwc test wino_accuracy`, random inputs, He-scaled weights, against the f64 reference): relative RMS error 4.4e-3
+for the forward conv and the data gradient at 16-256 input channels, 1.9x the direct bf16 conv's 2.3e-3, flat in the channel
+count (V is a sum of 4 inputs and U of 9 weights / 4, each rounded to bf16 once). A full 3D F(2,3) (4^3 tiles, 8 multiplies
+an output) was written first: 2.4x the direct conv's error, and slower than the 2D form (its fold of 64 points into 8
+outputs after every chunk and its 64-point transform cost more than the multiplies saved: 8.5 vs 8.0 ms below). fp8 operands
+(U, V in e4m3) were not tried: V's range is the input's x4 and U's x2.25, and a 2x error at bf16 suggests e4m3 (3 mantissa
+bits, the direct fp8 path's error ~1e-2) would be around 2-3e-2.
+
+Kernel ms (`NWC_PROFILE=1`, `CONVBENCH_C=.. CONVBENCH_M=..`, convbench's batch-1 3^3 pad-1 C -> C convs, tuned, forlindesk2's
+RTX 5060 Ti GPU 0, 36 SMs, bf16 26.4 TMAC/s measured peak), direct (`NWC_WINO=0`) vs the tuner's pick with Winograd eligible:
+
+| shape | fwd direct | fwd Winograd | dgrad direct | dgrad Winograd |
+|---|---|---|---|---|
+| 128^3 x 16 | 1.23 | (direct kept) | 1.23 | 1.29 |
+| 128^3 x 32 | 2.72 | (direct kept) | 2.73 | (direct kept) |
+| 128^3 x 64 | 9.75 | 8.06 | 9.73 | 8.06 |
+| 64^3 x 128 | 4.87 | 3.74 | 4.88 | 3.76 |
+
+At 128^3 x 64 the direct conv runs at 89% of the tensor rate; Winograd's products alone would take 3.9 ms, but the kernel
+spends 8: ncu (through a host harness that loads the kernel's PTX: nwc's static binaries are not instrumentable) shows the
+tensor pipe 55-62% busy, stalls on the U fragments' global loads (each warp's A operand straight from L2, reused by only its
+2-4 column tiles: 0.06 B per multiply-add from L2) and the phases (staging, transform, products) serialised by barriers at
+1-2 blocks an SM. A double-buffered halo at TZ = 4 (one block an SM, 97 KB) did not beat two single-stage blocks. What would
+help next: U staged in shared memory per point group by cp.async (96 KB a chunk at BM 64: does not fit with the halo and V),
+or a producer warp group staging the halo while the others multiply.
+
+Per-net steps (netbench, min ms, `NWC_GEMM=bf16`, untuned and no schedule search so only the default differs, same GPU),
+direct only (`NWC_WINO=0`) -> the Winograd default: ufsm_tiny train 125.2 -> 122.2, infer 26.3 -> 23.9; restore 129.3 ->
+127.8, 25.0 -> 25.2; wind96 297.5 -> 299.9, 59.7 -> 58.8; papyrus 1037 -> 1038, 219.2 -> 219.2; vesuvius_ps128 778.9 -> 781.4,
+128.6 -> 129.6. Within noise except ufsm_tiny: these nets spend their time in convs of 32 channels or fewer, the
+implicit GEMM stems and the weight gradients; vesuvius_ps128's 64+-channel convs (about 30% of its inference) run at the
+direct conv's MAC floor under Winograd, but its direct convs at 64^3 and below were already near it.
+
 Low-precision activations: `NWC_ACT=f32|bf16|fp8|mx4` (default f32) stores every conv operand, the input and in the backward
 pass the output gradient, in that format: bf16, or MX blocks of 32 channels with one ue8m0 scale each, e4m3 values (fp8) or
 e2m1 (mx4). The graph gets a stored-format OP_QUANT on each operand (`nwc_act_quant`), so the reference emulates it bit for
@@ -183,7 +233,7 @@ tinyconv, a 2-level GN U-Net at 64^3 x 16 with stride-2 down, trilinear up and c
 slower, FMA, materialised operands, row-major and unfused GN sums 3-20% slower), so steady-state times are unchanged
 (U-Net 7.2 ms, bench1 64 64 17-18.7 ms, 64 16 4.2-4.9 ms, tinyconv 0.80-0.88 ms, before and after, shared GPU); the search
 costs about 30 s once per new step (more while the winner's kernels are tuned the first time). A seventh bit, `SC_STORE`,
-turns off the recomputation below. Not done: the depth-to-space up-conv epilogue.
+turns off the recomputation below; an eighth, `SC_DIRECT`, keeps convs whose default plan is Winograd (below) on the direct conv. Not done: the depth-to-space up-conv epilogue.
 
 Lowering changes with it: a reshape is index arithmetic by groups of axes whose extents multiply to the same (an axis of 1 is
 index 0), not a flatten and unravel of the whole shape; a pad along an axis of extent 1 reads index 0; a small function of the
