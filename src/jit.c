@@ -639,6 +639,9 @@ static void prof_dump(void)
             dev_measure(&mhz, &gbs);
             const char *ec = getenv("NWC_PEAK_CLOCK_MHZ"), *eb = getenv("NWC_PEAK_GBS");
             if (ec && atof(ec) > 0) mhz = atof(ec);
+            /* the floor is the theoretical limit: never below the spec bandwidth (a copy measured on a busy GPU reads low) */
+            const double spec = (double)dp.memoryClockRate * 1e3 * 2 * bus / 8 / 1e9;
+            if (gbs < spec) gbs = spec;
             if (eb && atof(eb) > 0) gbs = atof(eb);
             bw = gbs * 1e9, sms = dp.multiProcessorCount, clk = mhz * 1e6;
             fprintf(stderr, "  device %s: %.0f GB/s (spec %.0f), %.0f SMs at %.0f MHz (driver %.0f): bf16 %.1f, tf32 / f32 %.1f TMAC/s\n", dp.name,
