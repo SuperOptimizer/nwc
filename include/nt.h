@@ -145,6 +145,10 @@ nt nt_group_norm_slab(nt x, int groups, int sz, nt g, nt b, double eps);   /* st
 void nt_group_stats(nt x, int groups, nt *mean, nt *var);                  /* pooled batch mean and biased variance, [groups] */
 nt nt_group_norm_ema(nt x, int groups, nt g, nt b, nt run_mean, nt run_var, double mom, double eps);   /* running statistics, updated at step end */
 nt nt_weight_std(nt w, nt gain, double eps);      /* scaled weight standardisation per output channel; gain [Co] or null */
+/* 2:4 structured sparsity (SR-STE): w with the 2 smallest |w| of each 4 consecutive entries along axis zeroed (ties: the lower
+   index kept); the mask is recomputed from w every step and the gradient reaches w dense (straight through). Conv weights
+   2:4 along axis 1 (input channels) run the direct conv forward on the sparse tensor cores (GPU, NWC_GEMM=bf16) */
+nt nt_sparse24(nt w, int axis);
 nt nt_attention(nt q, nt k, nt v, nt mask);       /* [..., S, D]; softmax(q k^T / sqrt D + mask) v; mask additive or null */
 
 /* attention variants (lib/attn.c; sources ~/ufsm/src/attn.h, nn_attn*.cu). Weights are [in][out]. */

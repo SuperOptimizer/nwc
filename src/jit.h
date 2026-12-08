@@ -88,6 +88,8 @@ typedef struct {
        value (the load epi) at v10..v14 (n, co, z, y, x), into slot sts[i] of [N][stg[i]] sums; CONVW: sts the slots it zeroes */
     int nst, st[3], sts[4], epi;
     int dmx;                          /* CONV forward form and its CONVW: the input stored e4m3 (ST_MX8), on the block-scaled mma */
+    int dsp;                          /* CONV forward form and its CONVW: weights 2:4 along the input channels (nt_sparse24), on
+                                         the sparse mma (bf16 m16n8k32), the CONVW kernel compressing them */
     int qo;                           /* CONV forward form: its output slot a stored format (ST_*) its epilogue writes (lower.c fq) */
     uint64_t qseed;                   /* ... with this rounding seed (0 nearest) */
     uint64_t sqseed;                  /* CONV, dmx 3 / 4: the staged rounding's seed (0 nearest; else keyed by the flat index) */

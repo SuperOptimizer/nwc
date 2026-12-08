@@ -101,9 +101,9 @@ static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kin
 {
     sbc(b, 'b'), sbi(b, backend), sbs(b, ";g"), sbs(b, backend == BK_GPU && getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "f32"), sbc(b, ';');
     if (backend == BK_GPU) {
-        static const char *const nm[6][2] = {{"NWC_NO_DCONV", "nd"}, {"NWC_NO_CL", "ncl"}, {"NWC_NO_GNFUSE", "ngn"}, {"NWC_NO_MXMMA", "nmx"},
-                                             {"NWC_SCHED", "sc"}, {"NWC_NO_QEPI", "nqe"}};
-        for (int i = 0; i < 6; i++)
+        static const char *const nm[7][2] = {{"NWC_NO_DCONV", "nd"}, {"NWC_NO_CL", "ncl"}, {"NWC_NO_GNFUSE", "ngn"}, {"NWC_NO_MXMMA", "nmx"},
+                                             {"NWC_SCHED", "sc"}, {"NWC_NO_QEPI", "nqe"}, {"NWC_NO_SPMMA", "nsp"}};
+        for (int i = 0; i < 7; i++)
             if (getenv(nm[i][0])) sbs(b, nm[i][1]), sbs(b, getenv(nm[i][0])), sbc(b, ';');
     }
     for (int i = 0; i < g->n; i++) {
@@ -593,9 +593,13 @@ static void dconv_kernel(lw *L, nt_node *t, nt_node *sy)
     const int dmx = sq ? 3 + (X->a[0] == NT_FMT_MX4)
                     : !fma && !wg && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) &&
                             (sdt == ST_MX8 || (sdt == ST_MX4 && p->slot[xs].cl % 8 == 0)) ? 1 + (sdt == ST_MX4) : 0;
+    /* weights 2:4 along the input channels (nt_sparse24): the sparse mma (NWC_NO_SPMMA=1: dense). (At 16 input channels or
+       fewer its 32-channel steps would be half padding; the data gradient's weights are 2:4 along its output channels) */
+    const char *ns = getenv("NWC_NO_SPMMA");
+    const int dsp = !wg && !bd && t->a[0] == 1 && !fma && !dmx && gm && !strcmp(gm, "bf16") && !(ns && strcmp(ns, "0")) && dc[2] > 16;
     if (!wg) {   /* this kernel packs the weights into a buffer of their own; the conv follows */
         kern *k = L->k;
-        k->kind = K_CONVW, k->dmx = dmx, k->dfma = fma;
+        k->kind = K_CONVW, k->dmx = dmx, k->dfma = fma, k->dsp = dsp;
         memcpy(k->dc, dc, sizeof dc);
         const int64_t ext[5] = {dc[3], dc[2], dc[10], dc[11], dc[12]};
         for (int d = 0; d < 5; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
@@ -619,7 +623,7 @@ static void dconv_kernel(lw *L, nt_node *t, nt_node *sy)
         c->out = out, c->p.prog = p, c->aux = ws;
     }
     kern *k = L->k;
-    k->kind = K_CONV, k->dmx = dmx, k->dfma = fma;
+    k->kind = K_CONV, k->dmx = dmx, k->dfma = fma, k->dsp = dsp;
     memcpy(k->dc, dc, sizeof dc);
     const int64_t ext[10] = {dc[1], dc[2], dc[4], dc[5], dc[6], dc[1], dc[3], dc[7], dc[8], dc[9]};
     for (int d = 0; d < 10; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);

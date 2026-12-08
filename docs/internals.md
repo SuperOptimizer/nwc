@@ -290,3 +290,38 @@ makes `nt_upsample_linear` by 2 (align_corners 0) slices, pads and arithmetic in
 upsample and the concat after it fuse into one elementwise kernel (27 loads an element) and its gradient into the next; on
 that U-Net it measured even with the matmuls (64^3: 7.4 vs 7.2 ms, 128^3: 55-71 vs 60-62 ms, noisy), so it is not the default.
 
+
+### 2:4 weight sparsity
+
+`nt_sparse24(w, axis)` (lib/nn.c) is a graph composition, so the reference, CPU and GPU agree exactly: of each 4 consecutive
+entries along `axis` the 2 largest |w| are kept (j beats i if |w_j| > |w_i|, or equal and j < i; i is kept when fewer than 2
+beat it: abs, two compares, a sum over 4) and the result is `w * mask`, an OP_MUL with `a[0] = NWC_MUL_STE`, `a[1] = axis + 1`.
+Training is SR-STE without the decay term: the forward uses the masked weights, grad.c passes the gradient of that MUL to w
+unmasked (straight through), the optimiser updates the dense w, and the mask is recomputed from it every step (it is part of
+the step's graph; a few small kernels). Pruning after N dense steps is calling `nt_sparse24` from step N on (one recompile).
+
+A conv whose weights are such a node along axis 1 (input channels) gets `a[0] = 1` (nt_conv); with `NWC_GEMM=bf16` and more
+than 16 input channels its direct conv forward runs on the sparse tensor cores (kern `dsp`, profile name `bf16sp`;
+`NWC_NO_SPMMA=1` off). The CONVW kernel (`emit_pack_sp`) evaluates the masked weights and compresses them into
+`mma.sp::ordered_metadata.sync.aligned.m16n8k32.row.col.f32.bf16.bf16.f32` A fragments, a thread a lane of a (16-row tile,
+tap, 32-channel chunk): register q holds row g + 8 (q & 1), 4-channel group t + 4 (q >> 1), its two nonzeros as bf16 (the
+lower index in the low half); after all fragments a metadata word a lane: the groups 4 (t & 1) .. + 3 of row g in nibbles
+0..3, of row g + 8 in nibbles 4..7, each nibble the two 2-bit indices, the lower one low (sparsity selector 0: lanes 4g and
+4g + 1 supply it; lanes 4g + 2, 4g + 3 carry a copy). A group with fewer than two nonzeros names zeros as well (the products
+are exact either way); one with more would be wrong, which `nt_sparse24` rules out. The forward kernel is the bf16 one with
+32-channel steps (CK a multiple of 32, Cip padded to 32): per step and tap, a uint4 and a metadata word per m tile, two
+ldmatrix.x4 per pair of n tiles (B = channels 0..15 then 16..31 of the step: the k32 B fragment is two k16 ones), and one
+sparse mma per (m tile, n tile) where the dense kernel does two. The tuner's variants apply (tuned separately).
+
+The data gradient's weights are the transpose, 2:4 along the output channels, so it (and the weight gradient, whose output is
+the dense gradient) stays on the dense kernels; a mask along Co would be needed for a sparse data gradient. Not done: the fp8
+input path (`kind::mxf8f6f4.block_scale` sparse m16n8k64), the implicit GEMM (strided convs, nt_matmul), and Ci <= 16.
+
+RTX 5090 (pod, sm_120), `convbench -f [-s] -c C P`, NWC_GEMM=bf16, `NWC_PROFILE=min` forward kernel ms, tuned, dense -> 2:4:
+P 64: C 32 0.096 -> 0.067 (1.43x), C 64 0.323 -> 0.228 (1.42x), C 128 1.136 -> 0.767 (1.48x); P 128: C 32 0.667 -> 0.512
+(1.30x), C 64 2.126 -> 1.613 (1.32x), C 128 8.40 -> 5.96 (1.41x). Not 2x: the B operand's ldmatrix traffic and the staging
+are the same as dense, only the mma count and the A loads halve.
+Accuracy, tinyconv (`-c C -s K`: its 2nd and 3rd convs 2:4 from step K), mean loss of the last 20 of 300 steps: C 16 on the
+CPU: dense 0.0085, 2:4 from the start 0.0083, from step 100 0.0088; C 32 on the 5090 (NWC_GEMM=bf16, the 32x32 conv on the
+sparse mma, 0.013 ms against 0.019 for the same-shape dense data gradient): dense 0.0072, 2:4 from the start 0.0080, from step 100 0.0073 (step
+0.264 -> 0.287 ms: the mask and packing kernels outweigh the saving at 16^3).
