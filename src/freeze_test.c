@@ -97,8 +97,8 @@ static int test_freeze_volume(void)
 }
 NWC_TEST(freeze_volume);
 
-/* ---- training: conv, group norm, relu, conv, mse, AdamW; three steps from a checkpoint ---- */
-static int test_freeze_train(void)
+/* ---- training: conv, group norm, relu, conv, mse, AdamW (or NorMuon: its Adam lr apart); three steps from a checkpoint ---- */
+static int freeze_train(int kind)
 {
     if (env_backend() == BK_REF) return NWC_SKIP;
     char dir[] = "/tmp/nwc_freeze_XXXXXX", fdir[100], init[100], fin[100], cmd[600], log[100];
@@ -110,8 +110,9 @@ static int test_freeze_train(void)
     nt_init_he(w1, 27, 1), nt_init_uniform(g1, 0.8, 1.2, 2), nt_init_he(w2, 27 * CH, 3);
     nt ps[4] = {w1, g1, b1, w2};
     nt_opt o;
-    nt_opt_init(&o, NT_ADAMW, 4, ps);
-    o.lr = 0.01, o.wd = 0.01;
+    nt_opt_init(&o, kind, 4, ps);
+    if (kind == NT_ADAMW) o.lr = 0.01, o.wd = 0.01;
+    else o.lr = 0.02, o.adam_lr = 0.005;
     enum { N = 2, S = 8, V = N * S * S * S };
     float x[V], y[V];
     for (int i = 0; i < V; i++) x[i] = (float)sin(i * 0.37), y[i] = x[i] > 0.2f;
@@ -161,8 +162,8 @@ static int test_freeze_train(void)
             free(g);
         }
     }
-    printf("  frozen training (%s): losses %.6f %.6f %.6f, max rel diff of loss %.1e, of the parameters after 3 steps %.1e\n",
-           nwc_backend() == BK_GPU ? "gpu" : "cpu", loss[0], loss[1], loss[2], e, ew);
+    printf("  frozen training (%s, %s): losses %.6f %.6f %.6f, max rel diff of loss %.1e, of the parameters after 3 steps %.1e\n",
+           kind == NT_ADAMW ? "adamw" : "normuon", nwc_backend() == BK_GPU ? "gpu" : "cpu", loss[0], loss[1], loss[2], e, ew);
     bad |= !(e <= 1e-5) || !(ew <= 1e-5) || !(loss[2] < loss[0]);
     if (bad) printf("  (kept: %s)\n", dir);
     else rmtree(dir);
@@ -171,4 +172,7 @@ static int test_freeze_train(void)
     nt_free_all();
     return bad;
 }
+static int test_freeze_train(void) { return freeze_train(NT_ADAMW); }
 NWC_TEST(freeze_train);
+static int test_freeze_train_normuon(void) { return freeze_train(NT_NORMUON); }
+NWC_TEST(freeze_train_normuon);
