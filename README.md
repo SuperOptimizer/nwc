@@ -166,6 +166,39 @@ statistics the result equals one whole-volume step (`nwc test tile_infer tile_za
   8 GB budget: arena 7.8 GB, 30 buffers recomputed, 41 offloaded (6.4 GB pinned host), 6.4 s a step (NWC_TUNE=0). P128: 2.65 GB
   unplanned at 268 ms a step; under 1 GB, 0.98 GB at 1150 ms (offload copies dominate over WSL's PCIe).
 
+### Data parallel (NWC_DEVICES)
+`NWC_DEVICES=n` (or `nt_set_devices(n)`, n <= 8) trains n replicas of each step, replica r on GPU r mod the device count
+(`src/dp.c`). The step is built at one replica's batch: `nt_input_split` takes the global batch and gives replica r its rows;
+`nt_grad` wraps each parameter's gradient in an all-reduce (the mean over the replicas, `OP_ALLREDUCE`), lowered as a copy
+kernel placed right after the gradient's last kernel. The program runs once per replica (its own stream, arena, inputs and
+copies of the parameters, kernels launched one by one: no graph replay). At each copy kernel the replicas' buffers are
+reduced in place by a ring (reduce-scatter then all-gather, n chunks, an add kernel) on a communication stream per replica,
+while the compute streams go on with the backward pass; a compute stream waits for a reduction only before the first kernel
+that reads it (the optimiser). Copies go peer to peer where `cudaDeviceCanAccessPeer` allows it, else through pinned host
+memory (sender's stream device -> host, receiver's host -> device after its event; `NWC_DP_P2P=0` forces this,
+`NWC_DP_SAMEDEV=1` puts every replica on GPU 0). Every replica then takes the same optimiser step on the same reduced bytes,
+so the replicas stay bit for bit equal. `nt_out` gives the mean over the replicas (the global batch's loss for a mean loss);
+batch statistics are per replica; no `nt_read` inside the step or host offload. The CPU backend runs the replicas one after
+the other. `nwc test dp_cpu dp_gpu`: 2 replicas at batch 2 against one at batch 4, SGD and AdamW (the GPU's AdamW staged),
+4 steps: parameters within 6e-8. `NWC_DP_PROFILE=1` prints, at exit, replica 0's device time a step, the time its
+communication stream spends in all-reduces and how long its compute stream stalled for them.
+
+forlindesk2 (2x RTX 5060 Ti 16 GB, sm_120, both under one PCIe host bridge): no peer access (`cudaDeviceCanAccessPeer` 0),
+so the copies are staged. `NWC_GEMM=bf16 NWC_TUNE=0 NWC_SEARCH=0`, each replica at the net's batch (2 devices: twice the
+samples a step), min step of 20 (tinyconv: of 300); GPU 1 was shared with another job part of the time:
+
+| net | 1 GPU ms | 2 GPUs ms | throughput | all-reduce a step | its comm-stream time | overlapped |
+|---|---|---|---|---|---|---|
+| tinyconv | 0.167 | 0.45-0.61 | 0.55-0.75x | 0.01 MB | 0.17 ms | 90% |
+| ufsm_tiny | 134.5 | 138.9 | 1.94x | 5.4 MB | 65 ms | 100% |
+| ultra | 211.8 | 216.2 | 1.96x | 216 MB | 127 ms | 85% (19 ms stall) |
+| wind96 | 330.6 | 336.4 | 1.97x | 47 MB | 204 ms | 97% |
+
+The comm-stream time includes waiting for the other replica at each ring stage, so it overstates the transfer; what costs is
+the stall (the reductions of the first layers' gradients, finished last in the backward pass). tinyconv's step is launch
+bound: one replica replays a CUDA graph, two launch ~100 kernels each from the host. (ultra at lr 1e-3 has loss spikes with
+one GPU or two; the end loss of a 20-step run is noise.)
+
 | file | what |
 |---|---|
 | `scripts/perfcheck.sh` | perf regression check (below) |
@@ -178,6 +211,7 @@ statistics the result equals one whole-volume step (`nwc test tile_infer tile_za
 | `src/mxq.inc` | the stored formats' codecs, shared by the reference and the kernels (NWC_ACT) |
 | `src/jit.c`, `src/cc.c`, `src/pool.c` | program cache and runtime, mcc compile cache, CPU thread pool |
 | `src/grad.c` | reverse-mode autodiff (the backward pass is ordinary nodes) |
+| `src/dp.c` | data parallel replicas: split inputs, gradient all-reduce (ring, peer or host-staged), replica runs |
 | `src/ckpt.c` | checkpoints: nwc's own format and safetensors, by tensor name |
 | `lib/nn.c`, `lib/optim.c` | layers, losses, norms, attention; SGD, AdamW, EMA |
 | `lib/losses.c` | the Vesuvius nets' losses after their ufsm sources: soft BCE + dice, phasor and n n^T / density targets, wind4, count, phase pair, shift-invariant phase / density / multiview Huber |
@@ -196,6 +230,9 @@ with a warm `NWC_CACHE`). A shared GPU inflates times, so rerun before believing
 ## Running on the GPU (WSL2)
 mcuda finds the NVIDIA driver through `LD_LIBRARY_PATH=/usr/lib/wsl/lib`; without it, it silently uses its CPU emulator.
 `MCUDA_BACKEND=gpu` turns that fallback into an error.
+On native Linux (forlindesk2) the driver is found without it. For several GPUs (`NWC_DEVICES`) nwc uses only calls mcuda
+already had; microc branch nwc/p2p adds `cudaDeviceGetP2PAttribute` and tests peer access, cross-device event waits and
+host-staged copies (multidev).
 
 ## microc notes
 nwc wants microc at c8c24e9 or later: since then the FMA intrinsics accumulate in place (vfmadd231), which the CPU

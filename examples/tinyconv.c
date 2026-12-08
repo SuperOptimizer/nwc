@@ -1,5 +1,5 @@
 /* tinyconv: a three-layer 3D conv net learns to segment noisy sheets in a 16^3 volume (a miniature of the scroll problem).
-   build/examples/tinyconv [steps] */
+   build/examples/tinyconv [steps]   (NWC_DEVICES=n: n data parallel replicas of N each, the loss their mean) */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,10 +17,10 @@ static double now(void)
 }
 
 /* a volume with two tilted sheets of value ~1 in noise, and its mask */
-static void sample(uint64_t seed, float *x, int32_t *y)
+static void sample(uint64_t seed, int nb, float *x, int32_t *y)
 {
     srand((unsigned)seed);
-    for (int n = 0; n < N; n++) {
+    for (int n = 0; n < nb; n++) {
         const double a = (rand() % 100) / 300.0, b = (rand() % 100) / 300.0, z0 = 3 + rand() % 4, z1 = 9 + rand() % 4;
         for (int z = 0; z < S; z++)
             for (int yy = 0; yy < S; yy++)
@@ -46,15 +46,17 @@ int main(int argc, char **argv)
     nt_opt o;
     nt_opt_init(&o, NT_ADAMW, 6, ps);
     o.lr = 0.01;
-    static float x[N * S * S * S], logit[N * 2 * S * S * S];
-    static int32_t y[N * S * S * S];
-    const int64_t xs[5] = {N, 1, S, S, S}, bs[5] = {1, C, 1, 1, 1}, b3s[5] = {1, 2, 1, 1, 1};
+    const int nd = nt_devices(), nb = N * nd;   /* the global batch */
+    static float logit[N * 2 * S * S * S];
+    float *x = malloc(sizeof(float) * nb * S * S * S);
+    int32_t *y = malloc(sizeof(int32_t) * nb * S * S * S);
+    const int64_t xs[5] = {nb, 1, S, S, S}, ys[4] = {nb, S, S, S}, bs[5] = {1, C, 1, 1, 1}, b3s[5] = {1, 2, 1, 1, 1};
     double best = 1e9;   /* the fastest step (step_begin to step_end) after 3 warmups */
     for (int s = 0; s < steps; s++) {
-        sample((uint64_t)s, x, y);
+        sample((uint64_t)s, nb, x, y);
         const double t0 = now();
         nt_step_begin();
-        nt X = nt_input(NT_F32, 5, xs, x), Y = nt_input(NT_I32, 4, (int64_t[]){N, S, S, S}, y);
+        nt X = nt_input_split(NT_F32, 5, xs, x), Y = nt_input_split(NT_I32, 4, ys, y);
         nt h = nt_relu(nt_add(nt_conv(X, w1, nullptr, pad, nullptr, 1), nt_reshape(b1, 5, bs)));
         h = nt_relu(nt_add(nt_conv(h, w2, nullptr, pad, nullptr, 1), nt_reshape(b2, 5, bs)));
         nt z = nt_add(nt_conv(h, w3, nullptr, nullptr, nullptr, 1), nt_reshape(b3, 5, b3s));   /* [N][2][S][S][S] */
@@ -63,7 +65,8 @@ int main(int argc, char **argv)
         nt_grad(loss, 6, ps, g);
         nt_opt_step(&o, g);
         float l;
-        nt_out(loss, &l), nt_out(z, logit);
+        nt_out(loss, &l);
+        if (nd == 1) nt_out(z, logit);   /* (with replicas an output is their mean: the dice is left out) */
         nt_step_end();
         if (s >= 3 && now() - t0 < best) best = now() - t0;
         int tp = 0, fp = 0, fn = 0;
@@ -72,10 +75,13 @@ int main(int argc, char **argv)
                 const int p = logit[(n * 2 + 1) * S * S * S + v] > logit[n * 2 * S * S * S + v], t = y[n * S * S * S + v];
                 tp += p && t, fp += p && !t, fn += !p && t;
             }
-        if (s % 10 == 0 || s == steps - 1)
-            printf("step %3d  loss %.4f  dice %.3f\n", s, l, 2.0 * tp / (2.0 * tp + fp + fn + 1e-9));
+        if (s % 10 == 0 || s == steps - 1) {
+            if (nd == 1) printf("step %3d  loss %.4f  dice %.3f\n", s, l, 2.0 * tp / (2.0 * tp + fp + fn + 1e-9));
+            else printf("step %3d  loss %.4f\n", s, l);
+        }
     }
-    if (steps > 3) printf("min step %.3f ms\n", best * 1e3);
+    if (steps > 3) printf("min step %.3f ms (%d replica%s, %.0f samples/s)\n", best * 1e3, nd, nd > 1 ? "s" : "", nb / best);
+    free(x), free(y);
     nt_opt_free(&o);
     nt_free_all();
     return 0;
