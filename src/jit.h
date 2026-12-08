@@ -75,6 +75,8 @@ typedef struct {
        output gradient g(v5 n, v6 co, v7..v9 z y x), forward form aux the packed weights a CONVW kernel (root: Wt(v0 co, v1 ci,
        v2..v4 taps)) writes */
     int64_t dc[16];
+    int fast;                         /* MAP (GPU, no reduction): the domain variable + 1 consecutive threads step along (0: the last) */
+    int dfma;                         /* CONV, CONVW: f32 FMA under NWC_GEMM=bf16 (a tiny channel count, schedule SC_FMA) */
     int dv[8];                        /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
     /* QST (a stored format's writer): domain [N][spatial...][blocks], v[rank] the channel in the block (red[0] values); root the
        value; dc[0] the format, dc[1] the rounding seed, dc[2] C, dc[3] the spatial size */
@@ -96,10 +98,21 @@ typedef struct { int bm, bn, bk, tm, tn, aord, bord; gprec prec; int split; } gc
 
 typedef struct { int slot; int kind; nt_node *target; } jroot;   /* kind 0 out, 1 assign (target the parameter), 2 read */
 
+/* a step's schedule beyond tiles (lower.c consults it, jit.c's search picks it): bits that change how big ops lower */
+enum {
+    SC_GEMM_FWD = 1,   /* forward / data-gradient convs the direct conv would take run as the implicit GEMM */
+    SC_GEMM_WG = 2,    /* weight-gradient convs likewise */
+    SC_FMA = 4,        /* NWC_GEMM=bf16: direct convs with 8 or fewer in or out channels on f32 FMA instead of the tensor cores */
+    SC_MAT = 8,        /* a direct conv's operand expressions materialised by an elementwise kernel (not recomputed in staging) */
+    SC_ROWMAJOR = 16,  /* no channels-last buffers */
+    SC_NOGN = 32,      /* group-norm sums as reductions of their own, not in the conv epilogue */
+    SC_NBITS = 6
+};
 typedef struct jprog {
     char *key;
     uint64_t hash;
     int backend;
+    int sched;                        /* SC_* */
     jslot *slot;
     int nslot;
     kern *k;
@@ -125,7 +138,7 @@ typedef struct jprog {
 } jprog;
 
 /* lower a step: roots[i] with kinds; slots for the leaves come out in a canonical order so the key is the program's identity */
-jprog *nwc_lower(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, const char *key);
+jprog *nwc_lower(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, const char *key, int sched);
 char *nwc_graph_key(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend);
 void nwc_prog_free(jprog *);
 size_t nwc_slot_bytes(const jslot *);

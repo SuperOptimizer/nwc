@@ -22,7 +22,7 @@ Matmul and the convolutions (forward, data and weight gradients) are one implici
 expressions read in place (no im2col buffer). CPU: packed panels and an AVX2 5x16 microkernel, split-K when the output
 is small. GPU: shared-memory tiles in f32 or on the tensor cores, picked by `NWC_GEMM=f32|tf32|bf16`; each GEMM's tile
 is chosen by timing the candidates on the device, once per kernel and device, kept in `<cache>/tune` (`NWC_TUNE=0`: a
-heuristic instead, `NWC_TUNE_VERBOSE=1`: report). `NWC_PROFILE=1` times every kernel and prints the totals at exit. Each line also carries the kernel's DRAM bytes (every slot it reads or writes once, by dtype) and multiply-adds, recorded at
+heuristic instead, `NWC_TUNE_VERBOSE=1`: report). `NWC_PROFILE=1` times every kernel and prints the totals at exit (the largest 25, `NWC_PROFILE_TOP=n`: n). Each line also carries the kernel's DRAM bytes (every slot it reads or writes once, by dtype) and multiply-adds, recorded at
 lowering, and on the GPU its roofline floor: max(bytes / bandwidth, MACs / tensor rate) and measured / floor. Bandwidth is the
 device's memory clock x 2 x bus width; the tensor rate is SMs x clock x 256 MAC (bf16 mma, f32 accumulate) or 128 (tf32, f32 FMA)
 per SM per clock (sm_120). The clock is the one the driver reports (WSL gives the base clock), so a ratio just under 1 means the
@@ -68,6 +68,33 @@ rounded to e4m3 per 32 input channels by their packing kernel as bf16 would roun
 decoded input); everything else decodes to bf16 / f32 in staging. At 64^3 x 64 channels the forward / data-gradient kernels
 take 0.71 ms (bf16: 1.0); the weight gradient decodes (1.7 ms, f32 input 1.5) and each store is an extra pass (0.26 ms), so
 whole steps are no faster yet. tinyconv's loss at step 60: 0.1059 f32, 0.1060 fp8, 0.1060 mx4.
+
+Schedule search (GPU, `src/jit.c` `new_prog`): beyond each kernel's tile, a step's lowering has choices (`SC_*` in `src/jit.h`):
+the implicit GEMM instead of the direct conv for forward / data-gradient convs and for weight gradients, f32 FMA instead of
+bf16 mma for direct convs with 8 or fewer in or out channels, a conv's operand expression materialised by an elementwise
+kernel instead of recomputed in its staging, row-major instead of channels-last buffers, group-norm sums as reductions of
+their own instead of in the conv epilogue. A new step of 1 GFLOP or more is lowered under candidate schedules, a coordinate
+search from the default (each one-bit change of the best so far, up to 3 rounds; schedules lowering to the same program are
+skipped), each built and timed on the device with the step's own inputs and parameters (its kernels write only its own
+arena), with kernel tiles from the tuner's cache and defaults elsewhere; the winner is then built tuned and kept per graph
+key and device in `<cache>/sched`. `NWC_SEARCH_MS` (default 30000) bounds the search, compiles included (a candidate that
+would overrun is not begun); `NWC_SEARCH=0` off, `=1` on for any step; `NWC_SCHED=<bits>` forces a schedule;
+`NWC_SEARCH_VERBOSE=1` reports. On the benchmarks here the default schedule won every time (bench1 64^3 x 16 / 64 channels,
+tinyconv, a 2-level GN U-Net at 64^3 x 16 with stride-2 down, trilinear up and concat, 71 GFLOP a step: GEMM convs 2-3x
+slower, FMA, materialised operands, row-major and unfused GN sums 3-20% slower), so steady-state times are unchanged
+(U-Net 7.2 ms, bench1 64 64 17-18.7 ms, 64 16 4.2-4.9 ms, tinyconv 0.80-0.88 ms, before and after, shared GPU); the search
+costs about 30 s once per new step (more while the winner's kernels are tuned the first time). Not done: fusing an
+elementwise chain into the producer's epilogue (only bias adds could go there in these nets; group norm needs the whole
+output first), the depth-to-space up-conv epilogue and a flash-attention kernel.
+
+Lowering changes with it: a reshape is index arithmetic by groups of axes whose extents multiply to the same (an axis of 1 is
+index 0), not a flatten and unravel of the whole shape; a pad along an axis of extent 1 reads index 0; a small function of the
+indices alone (constants, aranges and elementwise / movement ops of them, 4096 elements at most) is recomputed where read
+instead of getting a kernel and a buffer; a channels-last elementwise kernel whose expression reads row-major buffers of its
+size at 8 or more places steps its threads along x, not the channels (kern `fast`), so those loads coalesce. `NWC_UP_FUSE=1`
+makes `nt_upsample_linear` by 2 (align_corners 0) slices, pads and arithmetic instead of a matmul per axis, so the
+upsample and the concat after it fuse into one elementwise kernel (27 loads an element) and its gradient into the next; on
+that U-Net it measured even with the matmuls (64^3: 7.4 vs 7.2 ms, 128^3: 55-71 vs 60-62 ms, noisy), so it is not the default.
 
 ### Step replay (GPU)
 

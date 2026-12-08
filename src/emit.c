@@ -575,7 +575,13 @@ static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
         return;
     }
     sb(b, "    for (int64_t p = %s; p < %lldll; p += %s) {\n", gtid, (long long)total, gstride);
-    unravel_vars(b, k, 0, k->rank, k->shape, "p", 8);
+    if (k->fast && k->redop == R_NONE && k->kind == K_MAP) {   /* threads along another axis than the last (lower.c: loads coalesce) */
+        const int f = k->fast - 1;
+        int64_t s = k->shape[f];
+        sb(b, "        const int64_t v%d = p %% %lldll;\n", f, (long long)s);
+        for (int d = k->rank - 1; d >= 0; d--)
+            if (d != f && k->shape[d] > 1) sb(b, "        const int64_t v%d = (p / %lldll) %% %lldll;\n", d, (long long)s, (long long)k->shape[d]), s *= k->shape[d];
+    } else unravel_vars(b, k, 0, k->rank, k->shape, "p", 8);
     emit_level(b, &L, 1, 8);
     int ind = 8, l = 2;
     if (k->kind == K_SCATTER) {

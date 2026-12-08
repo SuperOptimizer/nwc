@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "jit.h"
+const char *mcuda_backend(void);
 
 /* ---- the graph of a set of roots ---- */
 typedef struct {
@@ -96,8 +97,9 @@ static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kin
 {
     sbc(b, 'b'), sbi(b, backend), sbs(b, ";g"), sbs(b, backend == BK_GPU && getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "f32"), sbc(b, ';');
     if (backend == BK_GPU) {
-        static const char *const nm[4][2] = {{"NWC_NO_DCONV", "nd"}, {"NWC_NO_CL", "ncl"}, {"NWC_NO_GNFUSE", "ngn"}, {"NWC_NO_MXMMA", "nmx"}};
-        for (int i = 0; i < 4; i++)
+        static const char *const nm[5][2] = {{"NWC_NO_DCONV", "nd"}, {"NWC_NO_CL", "ncl"}, {"NWC_NO_GNFUSE", "ngn"}, {"NWC_NO_MXMMA", "nmx"},
+                                             {"NWC_SCHED", "sc"}};
+        for (int i = 0; i < 5; i++)
             if (getenv(nm[i][0])) sbs(b, nm[i][1]), sbs(b, getenv(nm[i][0])), sbc(b, ';');
     }
     for (int i = 0; i < g->n; i++) {
@@ -143,6 +145,7 @@ typedef struct {
     int *stat_of;     /* by list index: a SUM a direct conv's epilogue computes, the conv's list index; else -1 */
     nt_node *epi;     /* while building a conv's statistics: its output, read as the epilogue's value epi_load */
     int epi_load;
+    int sched;        /* SC_* (jit.h) */
 } lw;
 
 static int is_move(nwc_op op) { return op >= OP_RESHAPE && op <= OP_FLIP; }
@@ -258,7 +261,32 @@ static int expr(lw *L, nt_node *t, const int *idx, int top)
         if (x->x[c].ty == TY_F) return x_sel(x, x_bin(x, B_EQ, c, x_cf(x, 0)), v, u);
         return x_sel(x, c, u, v);
     }
-    case OP_RESHAPE: unravel(x, flat(x, idx, t), a, j); return expr(L, a, j, 0);
+    case OP_RESHAPE: {
+        if (!nwc_numel(t)) {
+            unravel(x, flat(x, idx, t), a, j);
+            return expr(L, a, j, 0);
+        }
+        /* by groups of axes whose extents multiply to the same, each flattened and unravelled on its own (an axis of 1 is
+           index 0): splitting or merging a few axes costs a few div / mod, not one per axis of the whole shape */
+        int i = 0, k = 0;
+        while (i < t->rank || k < a->rank) {
+            if (k < a->rank && a->shape[k] == 1) { j[k++] = x_ci(x, 0); continue; }
+            if (i < t->rank && t->shape[i] == 1) { i++; continue; }
+            const int i0 = i, k0 = k;
+            int64_t po = t->shape[i++], pi = a->shape[k++];
+            while (po != pi) {
+                if (po < pi) po *= t->shape[i++];
+                else pi *= a->shape[k++];
+            }
+            if (i - i0 == 1 && k - k0 == 1) { j[k0] = idx[i0]; continue; }
+            int f = x_ci(x, 0);
+            int64_t s = 1;
+            for (int d = i - 1; d >= i0; d--) f = x_bin(x, B_ADD, f, x_bin(x, B_MUL, idx[d], x_ci(x, s))), s *= t->shape[d];
+            s = 1;
+            for (int d = k - 1; d >= k0; d--) j[d] = x_bin(x, B_MOD, x_bin(x, B_DIV, f, x_ci(x, s)), x_ci(x, a->shape[d])), s *= a->shape[d];
+        }
+        return expr(L, a, j, 0);
+    }
     case OP_PERMUTE:
         for (int d = 0; d < t->rank; d++) j[t->a[d]] = idx[d];
         return expr(L, a, j, 0);
@@ -274,8 +302,10 @@ static int expr(lw *L, nt_node *t, const int *idx, int top)
     case OP_PAD: {
         int ok = x_ci(x, 1);
         for (int d = 0; d < t->rank; d++) {
+            if (!t->a[d] && !t->b[d]) { j[d] = idx[d]; continue; }
             j[d] = x_bin(x, B_SUB, idx[d], x_ci(x, t->a[d]));
             ok = x_bin(x, B_AND, ok, x_bin(x, B_AND, x_bin(x, B_LT, x_ci(x, -1), j[d]), x_bin(x, B_LT, j[d], x_ci(x, a->shape[d]))));
+            if (a->shape[d] == 1) j[d] = x_ci(x, 0);   /* (where it is read, the index is 0: loads of x the same as elsewhere) */
         }
         return x_sel(x, ok, expr(L, a, j, 0), zero_of(x, t));
     }
@@ -373,6 +403,7 @@ static int dconv_ok(const lw *L, const nt_node *t)
     if (L->p->backend != BK_GPU || t->dt != NT_F32 || (e && strcmp(e, "0")) || (gm && strcmp(gm, "f32") && strcmp(gm, "bf16"))) return 0;
     if (t->op != OP_CONV && t->op != OP_CONV_BWD_DATA && t->op != OP_CONV_BWD_WEIGHT) return 0;
     if (t->cv[10] != 3 || t->cv[9] != 1 || !nwc_conv_direct_ok()) return 0;
+    if (L->sched & (t->op == OP_CONV_BWD_WEIGHT ? SC_GEMM_WG : SC_GEMM_FWD)) return 0;
     const nt_node *W = t->op == OP_CONV_BWD_WEIGHT ? t : t->in[1];
     for (int i = 0; i < 3; i++)
         if (t->cv[i] != 1 || t->cv[6 + i] != 1 || W->shape[2 + i] > 3 || t->cv[3 + i] > W->shape[2 + i] - 1) return 0;
@@ -392,7 +423,7 @@ static int cl_reader(const lw *L, const nt_node *u, int k)
 static void lower_layout(lw *L, int nr, nt_node *const *roots)
 {
     const char *e = getenv("NWC_NO_CL");
-    if (L->p->backend != BK_GPU || (e && strcmp(e, "0"))) return;
+    if (L->p->backend != BK_GPU || (e && strcmp(e, "0")) || (L->sched & SC_ROWMAJOR)) return;
     const int n = L->g.n;
     char *ok = calloc((size_t)n, 1);
     for (int i = 0; i < n; i++) {
@@ -434,10 +465,12 @@ static void dconv_kernel(lw *L, nt_node *t)
        block-scaled mma (NWC_GEMM=bf16; NWC_NO_MXMMA=1: dequantised to bf16) */
     const char *gm = getenv("NWC_GEMM"), *nm = getenv("NWC_NO_MXMMA");
     const int xs = L->slot[X->lix - 1];
-    const int dmx = !wg && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) && xs >= 0 && (int)p->slot[xs].dt == ST_MX8;
+    /* SC_FMA: a conv with a tiny channel count (a stem, a head) wastes most of a bf16 mma's 16 channels: f32 FMA instead */
+    const int fma = (L->sched & SC_FMA) && gm && !strcmp(gm, "bf16") && !strcmp(mcuda_backend(), "gpu") && (dc[2] <= 8 || dc[3] <= 8);
+    const int dmx = !fma && !wg && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) && xs >= 0 && (int)p->slot[xs].dt == ST_MX8;
     if (!wg) {   /* this kernel packs the weights into a buffer of their own; the conv follows */
         kern *k = L->k;
-        k->kind = K_CONVW, k->dmx = dmx;
+        k->kind = K_CONVW, k->dmx = dmx, k->dfma = fma;
         memcpy(k->dc, dc, sizeof dc);
         const int64_t ext[5] = {dc[3], dc[2], dc[10], dc[11], dc[12]};
         for (int d = 0; d < 5; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
@@ -461,7 +494,7 @@ static void dconv_kernel(lw *L, nt_node *t)
         c->out = out, c->p.prog = p, c->aux = ws;
     }
     kern *k = L->k;
-    k->kind = K_CONV, k->dmx = dmx;
+    k->kind = K_CONV, k->dmx = dmx, k->dfma = fma;
     memcpy(k->dc, dc, sizeof dc);
     const int64_t ext[10] = {dc[1], dc[2], dc[4], dc[5], dc[6], dc[1], dc[3], dc[7], dc[8], dc[9]};
     for (int d = 0; d < 10; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
@@ -523,7 +556,7 @@ static nt_node *stat_conv(const lw *L, nt_node *t, int depth)
 static void find_stats(lw *L)
 {
     const char *e = getenv("NWC_NO_GNFUSE");
-    if (e && strcmp(e, "0")) return;
+    if ((e && strcmp(e, "0")) || (L->sched & SC_NOGN)) return;
     int *cnt = calloc((size_t)L->g.n, sizeof *cnt);
     for (int i = 0; i < L->g.n; i++) {
         nt_node *s = L->g.list[i];
@@ -781,6 +814,12 @@ static void build_kernel(lw *L, nt_node *t, int out)
             int idx[5] = {v[0], cp > C ? x_bin(x, B_MIN, v[4], x_ci(x, C - 1)) : v[4], v[1], v[2], v[3]};
             k->root = expr(L, t, idx, 1);
             if (cp > C) k->root = x_sel(x, x_bin(x, B_LT, v[4], x_ci(x, C)), k->root, zero_of(x, t));
+            /* threads step along the channels, so the stores coalesce; an expression reading row-major buffers of the output's
+               size at several places (an upsample's neighbours) has its threads step along x instead, so those loads do */
+            int rm = 0;
+            for (int i = 0; i < x->n; i++)
+                if (x->x[i].k == X_LOAD && !p->slot[x->x[i].a].cl && p->slot[x->x[i].a].numel * 16 >= p->slot[out].numel) rm++;
+            if (rm >= 8 && k->shape[3] >= 16) k->fast = 3 + 1;
             break;
         }
         var_ext(k);
@@ -811,26 +850,41 @@ static void roofline(jprog *p)
     }
 }
 
-jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, const char *key)
+jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, const char *key, int sched)
 {
-    lw L = {0};
+    lw L = {.sched = backend == BK_GPU ? sched : 0};
     jprog *p = L.p = calloc(1, sizeof *p);
     if (!p) nwc_fail("out of memory");
-    p->key = strdup(key), p->backend = backend;
+    p->key = strdup(key), p->backend = backend, p->sched = L.sched;
     collect(nr, roots, &L.g);
     const int n = L.g.n;
     int *mat = calloc((size_t)n, sizeof *mat);
     L.slot = malloc((size_t)n * sizeof *L.slot);
     for (int i = 0; i < n; i++) L.slot[i] = -1;
     for (int i = 0; i < nr; i++) mat[roots[i]->lix - 1] = 1;
+    /* a small function of the indices alone (constants, aranges, elementwise and movement ops of them: an upsample's weights)
+       is recomputed wherever it is read, not given a kernel and a buffer */
+    char *pure = calloc((size_t)n, 1);
+    for (int i = 0; i < n; i++) {
+        const nt_node *t = L.g.list[i];
+        if (t->op == OP_CONST || t->op == OP_ARANGE) { pure[i] = 1; continue; }
+        if (is_leaf(t) || !(is_elem(t->op) || is_move(t->op)) || nwc_numel(t) > 4096) continue;
+        pure[i] = 1;
+        for (int k = 0; k < t->nin; k++) pure[i] &= pure[t->in[k]->lix - 1];
+    }
     /* consumers before producers: what each node's users need decides it */
     for (int i = n - 1; i >= 0; i--) {
         nt_node *t = L.g.list[i];
         if (is_leaf(t)) continue;
         if (is_kernel_op(t)) mat[i] = 1;
-        if (L.g.users[i] > 1 && !is_cheap(t->op)) mat[i] = 1;
+        if (L.g.users[i] > 1 && !is_cheap(t->op) && !pure[i]) mat[i] = 1;
         /* (a direct conv evaluates its operands while staging them, each element a few times at most: they fuse in) */
         if ((t->op == OP_MATMUL || t->op >= OP_CONV) && !dconv_ok(&L, t)) for (int k = 0; k < t->nin; k++) mat_below(&L, t->in[k], mat);
+        /* (SC_MAT: they get a buffer instead, an elementwise kernel computing each element once; the forward weights are
+           packed anyway) */
+        else if (t->op >= OP_CONV && (L.sched & SC_MAT))
+            for (int k = 0; k < t->nin; k++)
+                if (k == 0 || t->op == OP_CONV_BWD_WEIGHT) mat_below(&L, t->in[k], mat);
         if (t->op == OP_GATHER) mat_below(&L, t->in[0], mat);
         if (t->op == OP_QUANT && t->a[0] == NT_FMT_MX4 && !t->a[1] && !is_leaf(t->in[0])) mat[t->in[0]->lix - 1] = 1;
         if (t->op == OP_EXPAND && nwc_numel(t) > nwc_numel(t->in[0])) mat_below(&L, t->in[0], mat);
@@ -868,7 +922,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     }
     p->arena_bytes = off;
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(L.slot), free(L.stat_of);
+    free(mat), free(pure), free(L.slot), free(L.stat_of);
     release(&L.g);
     roofline(p);
     return p;

@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "../src/nwc.h"
 
 static int nsp(nt x)
@@ -166,12 +167,57 @@ static nt interp_matrix(int64_t in, int64_t out, int align)
     free(m);
     return r;
 }
+/* x[lo, hi) along axis a */
+static nt axslice(nt x, int a, int64_t lo, int64_t hi)
+{
+    int64_t s[NT_MAXDIM] = {0}, e[NT_MAXDIM];
+    for (int i = 0; i < nt_rank(x); i++) e[i] = nt_dim(x, i);
+    s[a] = lo, e[a] = hi;
+    return nt_slice(x, s, e);
+}
+/* 2x linear along axis a, align_corners 0: out[2j] = 3/4 x[j] + 1/4 x[j - 1], out[2j + 1] = 3/4 x[j] + 1/4 x[j + 1], the
+   neighbours clamped at the ends. Slices, pads and arithmetic only (the gradient too), so it is index arithmetic fused
+   into its consumer (a conv's staging, or the kernel writing a concat) instead of a matmul with a transpose either side.
+   NWC_UP_FUSE=1 only: on a 2-level U-Net (P 64-128, 16-32 channels) it measured even with the matmuls (+-5%, noisy). */
+static nt up2(nt x, int a)
+{
+    const int r = nt_rank(x);
+    const int64_t n = nt_dim(x, a);
+    /* even: x[j] wl[j] + x[j - 1] / 4, odd: x[j] wr[j] + x[j + 1] / 4, the neighbours zero-padded shifts and the weights
+       wl = 3/4 (1 at j = 0), wr = 3/4 (1 at j = n - 1) from an arange: every node has one user, so neither this nor its
+       gradient (shifts of the incoming gradient times the same weights) gets a buffer */
+    int64_t z[NT_MAXDIM] = {0}, one[NT_MAXDIM] = {0}, bs[NT_MAXDIM];
+    for (int i = 0; i < r; i++) bs[i] = i == a ? n : 1;
+    one[a] = 1;
+    nt j = nt_reshape(nt_arange(n), r, bs);
+    nt wl = nt_adds(nt_muls(nt_cast(nt_lt(j, nt_full(NT_I32, 0, nullptr, 1)), NT_F32), 0.25), 0.75);
+    nt wr = nt_adds(nt_muls(nt_cast(nt_gt(j, nt_full(NT_I32, 0, nullptr, (double)(n - 2))), NT_F32), 0.25), 0.75);
+    nt ev = nt_mul(x, wl), od = nt_mul(x, wr);
+    if (n > 1) {
+        ev = nt_add(ev, nt_muls(nt_pad(axslice(x, a, 0, n - 1), one, z), 0.25));
+        od = nt_add(od, nt_muls(nt_pad(axslice(x, a, 1, n), z, one), 0.25));
+    }
+    int64_t sh[NT_MAXDIM], o[NT_MAXDIM];
+    for (int i = 0; i < r; i++) one[i] = 0;
+    for (int i = 0, j = 0; i < r; i++) {
+        o[i] = nt_dim(x, i) * (i == a ? 2 : 1);
+        sh[j++] = nt_dim(x, i);
+        if (i == a) sh[j++] = 1;
+    }
+    one[a + 1] = 1;
+    nt s = nt_add(nt_pad(nt_reshape(ev, r + 1, sh), z, one), nt_pad(nt_reshape(od, r + 1, sh), one, z));
+    return nt_reshape(s, r, o);
+}
 nt nt_upsample_linear(nt x, const int64_t *size, int align_corners)
 {
     const int nd = nsp(x);
     for (int i = 0; i < nd; i++) {
         const int a = 2 + i;
         if (size[i] == nt_dim(x, a)) continue;
+        if (!align_corners && size[i] == 2 * nt_dim(x, a) && getenv("NWC_UP_FUSE") && strcmp(getenv("NWC_UP_FUSE"), "0")) {
+            x = up2(x, a);
+            continue;
+        }
         x = nt_transpose(nt_matmul(nt_transpose(x, a, -1), interp_matrix(nt_dim(x, a), size[i], align_corners)), a, -1);
     }
     return x;

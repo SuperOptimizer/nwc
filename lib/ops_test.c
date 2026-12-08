@@ -1,6 +1,7 @@
 /* Values of the spatial ops against hand-computed results and identities, on the reference interpreter. */
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "../src/jit.h"
 
 static int ck(const char *what, int ok)
@@ -71,3 +72,33 @@ static int test_ops(void)
     return bad;
 }
 NWC_TEST(ops);
+
+/* 2x trilinear (slices and pads, on the backend) against the interpolation matrices (the reference), values and gradient */
+static int test_upsample2x(void)
+{
+    const int bk = nwc_backend();
+    int bad = 0;
+    {
+        enum { NU = 2 * 3 * 3 * 4 * 5, NO = NU * 8 };
+        static float xv[NU], rv[NO], o[2][NO + NU];
+        for (int i = 0; i < NU; i++) xv[i] = (float)(i * 37 % 23 - 11) / 8;
+        for (int i = 0; i < NO; i++) rv[i] = (float)(i * 13 % 7 - 3) / 4;
+        for (int m = 0; m < 2; m++) {
+            if (m) nwc_set_backend(BK_REF);
+            else setenv("NWC_UP_FUSE", "1", 1);
+            nt_step_begin();
+            nt X = nt_input(NT_F32, 5, (int64_t[]){2, 3, 3, 4, 5}, xv), R = nt_input(NT_F32, 5, (int64_t[]){2, 3, 6, 8, 10}, rv), g;
+            nt u = nt_upsample_linear(X, (int64_t[]){6, 8, 10}, 0);
+            nt_grad(nt_sum_all(nt_mul(u, R)), 1, &X, &g);
+            nt_out(u, o[m]), nt_out(g, o[m] + NO);
+            nt_step_end();
+            unsetenv("NWC_UP_FUSE");
+        }
+        double e = 0;
+        for (int i = 0; i < NO + NU; i++) e = fmax(e, fabs(o[0][i] - o[1][i]));
+        bad |= ck("trilinear 2x", e < 1e-5);
+    }
+    nwc_set_backend(bk);
+    return bad;
+}
+NWC_TEST(upsample2x);
