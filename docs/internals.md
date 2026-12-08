@@ -186,6 +186,33 @@ epilogue, and elementwise kernels, norms and the data / weight gradients stay de
 `opts.block` > 0 sets the mask per tile from the input (a block active where any voxel > `below`, dilated by `block_dilate`
 blocks) and fills the outputs of inactive blocks as `empty` says; it is approximate (masked semantics), not equal to dense.
 
+Measured (`examples/sparsevol`):
+- occupancy, Herculaneum corpus (`/data/ultra-corpus`: 59 OME-Zarr v3 volumes, each a base level and level 5, sharded
+  volcomp, which nwc cannot read: slabs of 512 z-slices exported to zarr v2 with `ultra fetch`); `stats VOL 5`, blocks of the
+  level-5 voxel (32^3; 8^3 of the 2.2 um scan's stored level 2), level-5 mask dilated by 1:
+
+  | slab | empty blocks at level 0 | coarse-empty | after dilation | 256^3 tiles skipped | false negatives (nonzeros), before / after dilation |
+  |---|---|---|---|---|---|
+  | PHerc0139 9.4 um z 10240+ (512x6621^2) | 62.7% | 58.8% | 48.8% | 37.0% | 1.5e-4 (474 blocks) / 0 |
+  | PHerc1447 8.6 um z 12000+ (512x8343^2) | 79.4% | 77.1% | 71.7% | 65.4% | 1.6e-4 (435 blocks) / 0 |
+  | PHerc0343P 8.6 um z 2560+ (512x5057^2) | 93.9% | 91.6% | 85.2% | 75.4% | 7.2e-4 (169 blocks) / 0 |
+  | PHerc0500P2 2.2 um, level 2 z 3328+ (512x4553^2) | 94.0% | 93.3% | 91.7% | 82.4% | 0 / 0 |
+
+  The coarse level misses a few nonzeros (its downsampling rounds faint edges to 0); dilating by one coarse voxel catches all
+  of them in these slabs. The DLS pyramids under `/vesuvius/ultra/samples-dls` are not masked (air is noise, never 0): nothing
+  to skip there.
+- end to end, `sparsevol infer` (the papyrus U-Net, frozen GN, bf16, 256^3 tiles, reading the zarr included; RTX 5060 Ti,
+  shared): PHerc0139 box 512x3072x3072 (z 10240+, y and x 0+): dense 166 s; level-5 mask 115 s (34.9% of 972 tiles skipped,
+  1.44x); mask and `skip_below` 98.5 s (52.0% skipped, 1.68x); both outputs equal to dense (max diff 0). Adding `block` 16
+  inside the tiles run (86.6% of blocks active) is slower, 149 s: few inactive blocks, the host's per-tile block scan and the
+  masked U-Net's extra multiplies cost more than the skipped tiles save; its outputs differ from dense near the active
+  region's edge (masked semantics: 2.6% of voxels). PHerc0343P box 512x3072x3072 (z 2560+, y and x 1024+): dense 183 s;
+  mask 113 s (46.2% skipped, 1.62x); mask and `skip_below` 70.6 s (70.7% skipped, 2.60x), equal to dense. A 2048..5120
+  box of PHerc1447 is all scroll: nothing skipped, the mask costs nothing (182 vs 186 s).
+- block-masked convs, `sparsevol bench 128 C 16` (8 chained 3^3 convs C -> C at 128^3, bf16, blocks of 16^3 active at random,
+  RTX 5090): at 100% active the same as dense; 50 / 25 / 10% active: C=32 1.56 / 1.84 / 2.20x, C=64 1.72 / 2.47 / 3.29x,
+  C=128 1.79 / 3.24 / 5.68x. Inactive tiles still store their epilogue, so the small-channel convs gain least.
+
 ## Data parallel (NWC_DEVICES)
 `NWC_DEVICES=n` (or `nt_set_devices(n)`, n <= 8) trains n replicas of each step, replica r on GPU r mod the device count
 (`src/dp.c`). The step is built at one replica's batch: `nt_input_split` takes the global batch and gives replica r its rows;
