@@ -69,10 +69,10 @@ static void bench(const char *spec, const char *mode, int steps, result *r)
     sscanf(pa + 8, "%15s", r->params);
     sscanf(st + 9, "%lf %lf", &r->smin, &r->smed);
     free(s);
-    s = slurp(err);   /* NWC_ARENA_VERBOSE=1 (set here): the step's device arena */
-    for (char *a = s; a && (a = strstr(a, "nwc arena: ")); a++) {
-        char *m = strstr(a, " buffers, ");
-        if (m) r->arena = atof(m + 10);
+    s = slurp(err);   /* NWC_PLAN_VERBOSE=1 (set here): the step's device arena (the last program's) */
+    for (char *a = s; a && (a = strstr(a, "nwc plan: ")); a++) {
+        char *m = strstr(a, " arena ");
+        if (m) r->arena = atof(m + 7);
     }
     free(s);
     snprintf(err, sizeof err, "%s/%s-%s.prof", tmp, net, mode);
@@ -128,7 +128,7 @@ int main(int argc, char **argv)
     char mk[1200];
     snprintf(mk, sizeof mk, "mkdir -p %s", tmp);
     if (run(mk)) return 1;
-    setenv("NWC_ARENA_VERBOSE", "1", 1);
+    setenv("NWC_PLAN_VERBOSE", "1", 1);
     static const char *all[] = {"wind96", "ift3", "papyrus", "ufsm_tiny", "restore", "dino_train", "vwt", "villawind", "dinovol",
                                 "surfrecto", "gambiarra", "dino3d", "v8in", "hecate96", "reader_v3", "ultra", "ssl_heads",
                                 "vesuvius_ps128", "fiber", "ink3d", "hybrid21", "unet25d", "guided_unet", "mednext", "primus",

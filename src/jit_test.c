@@ -44,6 +44,67 @@ static int big(int bk)
     bad |= !fp_le(fabs(t - ref_t), 1e-5 * ref_t);
     printf("  sum[0] %.6g (%.6g) max[0] %.6g (%.6g) mean exp %.7g (%.7g) scatter[3] %.6g (%.6g)\n", s[0], ref_s[0], m[0], ref_m[0], t,
            ref_t, r[3], ref_r[3]);
+    /* rows summed along their contiguous axis, more rows than a block reduction takes: a warp a row on the GPU (emit.c
+       nwc_cu_warpred) */
+    enum { NR = 5000, NC = 300 };
+    float *y = malloc(sizeof(float) * NR * NC), *ys[2], *ym[2], *yc[2];
+    for (int i = 0; i < NR * NC; i++) y[i] = (float)sin(i * 0.013) + 0.001f * (float)(i % 7);
+    for (int pass = 0; pass < 2; pass++) {
+        nwc_set_backend(pass ? bk : BK_REF);
+        ys[pass] = malloc(sizeof(float) * NR), ym[pass] = malloc(sizeof(float) * NR), yc[pass] = malloc(sizeof(float) * NR);
+        nt_step_begin();
+        nt Y = nt_input(NT_F32, 2, (int64_t[]){NR, NC}, y);
+        nt_out(nt_sum(nt_square(Y), 2, 0), ys[pass]);
+        nt_out(nt_amax(Y, 2, 0), ym[pass]);
+        /* the same numbers as [NC][NR] summed over NC: 5000 outputs of a strided reduction (emit.c nwc_cu_colred) */
+        nt_out(nt_sum(nt_input(NT_F32, 2, (int64_t[]){NC, NR}, y), 1, 0), yc[pass]);
+        nt_step_end();
+        nt_free_all();
+    }
+    double ew = 0;
+    for (int i = 0; i < NR; i++)
+        ew = fmax(ew, fmax(fmax(fabs(ys[1][i] - ys[0][i]) / (1 + fabs(ys[0][i])), fabs(ym[1][i] - ym[0][i])), fabs(yc[1][i] - yc[0][i]) / (1 + fabs(yc[0][i]))));
+    printf("  %d row sums, maxima and column sums of %d: worst error %.2g\n", NR, NC, ew);
+    bad |= !fp_le(ew, 1e-5);
+    free(y), free(ys[0]), free(ys[1]), free(ym[0]), free(ym[1]), free(yc[0]), free(yc[1]);
+    /* a permute with arithmetic, odd sizes: a tiled transpose on the GPU (emit.c nwc_cu_tmap) */
+    enum { PA = 37, PB = 45, PC = 70 };
+    float *z = malloc(sizeof(float) * PA * PB * PC), *zp[2];
+    for (int i = 0; i < PA * PB * PC; i++) z[i] = (float)sin(i * 0.07);
+    for (int pass = 0; pass < 2; pass++) {
+        nwc_set_backend(pass ? bk : BK_REF);
+        zp[pass] = malloc(sizeof(float) * PA * PB * PC);
+        nt_step_begin();
+        nt Z = nt_input(NT_F32, 3, (int64_t[]){PA, PB, PC}, z);
+        nt_out(nt_adds(nt_muls(nt_permute(Z, (int[]){2, 0, 1}), 3), 0.5), zp[pass]);
+        nt_step_end();
+        nt_free_all();
+    }
+    double ez = 0;
+    for (int i = 0; i < PA * PB * PC; i++) ez = fmax(ez, fabs(zp[1][i] - zp[0][i]));
+    printf("  permute %dx%dx%d: worst error %.2g\n", PA, PB, PC, ez);
+    bad |= !fp_le(ez, 1e-6);
+    free(z), free(zp[0]), free(zp[1]);
+    /* an elementwise map past 4M elements, a ragged count, a broadcast operand: 4 elements a thread on the GPU (emit.c
+       nwc_cu_unrolled) */
+    enum { UA = 2101, UB = 2003 };
+    float *u = malloc(sizeof(float) * UA * UB), *ur[2], ub[UB];
+    for (int i = 0; i < UA * UB; i++) u[i] = (float)sin(i * 0.011);
+    for (int i = 0; i < UB; i++) ub[i] = (float)cos(i * 0.3);
+    for (int pass = 0; pass < 2; pass++) {
+        nwc_set_backend(pass ? bk : BK_REF);
+        ur[pass] = malloc(sizeof(float) * UA * UB);
+        nt_step_begin();
+        nt U = nt_input(NT_F32, 2, (int64_t[]){UA, UB}, u), Ub = nt_input(NT_F32, 1, (int64_t[]){UB}, ub);
+        nt_out(nt_add(nt_mul(U, U), Ub), ur[pass]);
+        nt_step_end();
+        nt_free_all();
+    }
+    double eu = 0;
+    for (int i = 0; i < UA * UB; i++) eu = fmax(eu, fabs(ur[1][i] - ur[0][i]));
+    printf("  map %dx%d: worst error %.2g\n", UA, UB, eu);
+    bad |= !fp_le(eu, 1e-6);
+    free(u), free(ur[0]), free(ur[1]);
     /* a batched matmul of more than 65535 matrices (the GPU's grid z stops there) */
     enum { NB = 66000, MM = 8, KK = 16 };
     float *a = malloc(sizeof(float) * NB * MM * KK), *c[2];

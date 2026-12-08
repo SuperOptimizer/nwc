@@ -163,17 +163,19 @@ void nwc_jit_free_node(nt_node *t)
     nwc_raw_free(t->raw), t->raw = nullptr;
 }
 
-/* the live and the idle input buffers; idle ones are kept up to 1 GiB in all */
+/* the live and the idle input buffers; idle ones are kept up to 1 GiB in all, or the most ever live at once (a step's inputs:
+   dino_train's 3.2 GB target at 256^3 was pinned afresh every step, 2 s) */
 typedef struct { void *p; size_t n; int pinned, idle; } rawbuf;
 static rawbuf *raws;
 static int nraw, capraw;
-static size_t rawidle;
+static size_t rawidle, rawlive, rawpeak;
 void *nwc_raw_alloc(size_t n)
 {
     if (!n) n = 1;
     for (int i = 0; i < nraw; i++)
         if (raws[i].idle && raws[i].n == n) {
-            raws[i].idle = 0, rawidle -= n;
+            raws[i].idle = 0, rawidle -= n, rawlive += n;
+            if (rawlive > rawpeak) rawpeak = rawlive;
             return raws[i].p;
         }
     rawbuf r = {nullptr, n, 0, 0};
@@ -182,6 +184,8 @@ void *nwc_raw_alloc(size_t n)
     if (!r.p) nwc_fail("out of memory (%zu bytes)", n);
     if (nraw == capraw) raws = realloc(raws, (size_t)(capraw = capraw ? 2 * capraw : 16) * sizeof *raws);
     raws[nraw++] = r;
+    rawlive += n;
+    if (rawlive > rawpeak) rawpeak = rawlive;
     return r.p;
 }
 void nwc_raw_free(void *p)
@@ -189,9 +193,10 @@ void nwc_raw_free(void *p)
     if (!p) return;
     for (int i = 0; i < nraw; i++)
         if (raws[i].p == p) {
-            raws[i].idle = 1, rawidle += raws[i].n;
+            raws[i].idle = 1, rawidle += raws[i].n, rawlive -= raws[i].n;
             /* over budget: drop the other idle buffers, oldest first */
-            for (int j = 0; j < nraw && rawidle > (1ull << 30); j++)
+            const size_t budget = rawpeak > (1ull << 30) ? rawpeak : (1ull << 30);
+            for (int j = 0; j < nraw && rawidle > budget; j++)
                 if (raws[j].idle && j != i) {
                     if (raws[j].pinned) cudaFreeHost(raws[j].p);
                     else free(raws[j].p);
@@ -226,21 +231,48 @@ static uint64_t fnv1(const char *s, uint64_t h)
     return h;
 }
 
-/* without timing: A read along k, B along n (how matmul and conv operands lie in memory), and the largest tile that still
-   gives every SM two blocks, else the smallest */
+/* the order an operand's elements are best loaded in: 1 (k fastest) where its buffer is contiguous along k, 0 where along
+   the row (variable rv), else dflt */
+static int op_ord(const kern *k, int root, int rv, int64_t rext, int dflt)
+{
+    const int l = nwc_first_load(&k->p, root, 0);
+    if (l < 0 || rext < 2 || k->gk < 2) return dflt;
+    int64_t v[2 * NT_MAXDIM + 4] = {0};
+    v[rv] = 0, v[3] = 0;
+    const int ix = k->p.x[l].b;
+    const int64_t i0 = nwc_ieval(&k->p, ix, v);
+    v[3] = 1;
+    const int64_t dk = nwc_ieval(&k->p, ix, v) - i0;
+    v[3] = 0, v[rv] = 1;
+    const int64_t dr = nwc_ieval(&k->p, ix, v) - i0;
+    return dk == 1 ? 1 : dr == 1 ? 0 : dflt;
+}
+
+/* without timing: each operand read in the order its buffer lies in memory (op_ord; A along k, B along n when unclear), and
+   the largest tile that still gives every SM two blocks, else the smallest */
 static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
 {
     int best = -1;
     double area = 0;
+    const char *eo = getenv("NWC_GEMM_ORD");
+    const int ao = eo && !strcmp(eo, "0") ? 1 : op_ord(k, k->ga, 1, k->gm, 1), bo = eo && !strcmp(eo, "0") ? 0 : op_ord(k, k->gbx, 2, k->gn, 0);
+    /* the tile's area within the matrix, among tiles at most half empty (a 13-row product: 16-row tiles, not 128) */
     for (int i = 0; i < nc; i++) {
-        if (c[i].aord != 1 || c[i].bord != 0) continue;
+        if (c[i].aord != ao || c[i].bord != bo) continue;
+        const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb;
+        const double a = (double)(c[i].bm < k->gm ? c[i].bm : k->gm) * (double)(c[i].bn < k->gn ? c[i].bn : k->gn);
+        if (blocks >= 2.0 * sms && 2 * a >= (double)c[i].bm * c[i].bn && a > area) best = i, area = a;
+    }
+    if (best >= 0) return best;
+    for (int i = 0; i < nc; i++) {
+        if (c[i].aord != ao || c[i].bord != bo) continue;
         const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb;
         const double a = (double)c[i].bm * c[i].bn;
         if (blocks >= 2.0 * sms && a > area) best = i, area = a;
     }
     if (best >= 0) return best;
     for (int i = 0; i < nc; i++)
-        if (c[i].aord == 1 && c[i].bord == 0 && (best < 0 || (double)c[i].bm * c[i].bn < area)) best = i, area = (double)c[i].bm * c[i].bn;
+        if (c[i].aord == ao && c[i].bord == bo && (best < 0 || (double)c[i].bm * c[i].bn < area)) best = i, area = (double)c[i].bm * c[i].bn;
     return best < 0 ? 0 : best;
 }
 
@@ -873,12 +905,21 @@ static void plan_gpu(jprog *p)
             for (int d = 0; d < k->rank; d++) work *= k->shape[d];
         }
         if (k->kind == K_GEMM || k->kind == K_CONV || k->kind == K_CONVW || (k->kind == K_ATTN && nwc_attn_tc(k))) {
+        } else if (k->dw) {   /* a depthwise conv's tiles (emit.c emit_dw); its weight gradient adds into a zeroed output */
+            const int64_t g = nwc_cu_dw_tiles(k);
+            if (k->dw == 2) l->zero = k->out;
+            l->grid[0] = (unsigned)(g < 1 ? 1 : g > 65535 ? 65535 : g);
         } else if (nwc_cu_blockred(k)) {
             const int S = nwc_cu_split(p, k);
             if (S > 1) l->zero = k->out;
             work *= S;
             l->grid[0] = (unsigned)(work < 65535 ? work : 65535);
         } else {
+            int tvo, tvi;
+            if (nwc_cu_warpred(k)) work *= 32;
+            else if (nwc_cu_colred(k)) work = (work + 31) / 32 * 256;
+            else if (nwc_cu_unrolled(k)) work = (work + 3) / 4;
+            else if (nwc_cu_tmap(k, &tvo, &tvi)) work = 256 * nwc_cu_tmap_tiles(k, tvo, tvi);
             const int64_t g = (work + 255) / 256;
             l->grid[0] = (unsigned)(g < 1 ? 1 : g > 65535 ? 65535 : g);
         }
@@ -927,12 +968,23 @@ static void enqueue_kernels(jprog *p, void **B)
 
 /* the step after the kernels, in stream order: outputs to their pinned buffers, reads kept on the device, then the
    assignments (dstp[i], or null when the value is already in the parameter) */
+/* an output past 64 MB in the arena downloads after the step in 32 MB pieces, outside its graph, each converted to the caller's
+   floats while the next is on the bus (ssl_heads' 1.07 GB of features: the copy and the conversion overlap); NWC_OUT_WHOLE=1:
+   one copy in the step */
+enum { OUT_BIG = 64 << 20, OUT_PIECE = 32 << 20, OUT_WIN = 8 };
+static int out_big(const jprog *p, const jroot *r)
+{
+    static int whole = -1;
+    if (whole < 0) whole = getenv("NWC_OUT_WHOLE") && strcmp(getenv("NWC_OUT_WHOLE"), "0");
+    const jslot *q = &p->slot[r->slot];
+    return !whole && r->kind == 0 && q->kind == SB_TEMP && (size_t)q->numel * esize(q->dt) > OUT_BIG;
+}
 static void enqueue_tail(jprog *p, void **B, nt_node *const *roots, nt_node *const *targets, void *const *dstp)
 {
     for (int i = 0; i < p->nroot; i++) {
         const jroot *r = &p->root[i];
         const size_t bytes = (size_t)p->slot[r->slot].numel * esize(p->slot[r->slot].dt);
-        if (r->kind == 0) ck(cudaMemcpyAsync(p->ostage[i], B[r->slot], bytes, cudaMemcpyDeviceToHost, gstream), "output download");
+        if (r->kind == 0 && !out_big(p, r)) ck(cudaMemcpyAsync(p->ostage[i], B[r->slot], bytes, cudaMemcpyDeviceToHost, gstream), "output download");
         else if (r->kind == 2 && !roots[i]->xbuf) {
             ck(cudaMalloc(&roots[i]->xbuf, bytes ? bytes : 1), "read alloc");
             ck(cudaMemcpyAsync(roots[i]->xbuf, B[r->slot], bytes, cudaMemcpyDeviceToDevice, gstream), "read copy");
@@ -1255,10 +1307,44 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
     return best;
 }
 
+typedef struct { const void *src; nt_dtype dt; float *dst; } tfa;
+static void to_float_part(void *c, int64_t a, int64_t e)
+{
+    const tfa *t = c;
+    if (t->dt == NT_F32) {
+        memcpy(t->dst + a, (const float *)t->src + a, (size_t)(e - a) * sizeof(float));
+        return;
+    }
+    for (int64_t i = a; i < e; i++) t->dst[i] = t->dt == NT_I32 ? (float)((const int32_t *)t->src)[i] : (float)((const uint8_t *)t->src)[i];
+}
+/* (on the pool: one thread copied ssl_heads' 1.07 GB of features in 248 ms) */
 static void to_float(const void *src, nt_dtype dt, int64_t n, float *dst)
 {
-    for (int64_t i = 0; i < n; i++)
-        dst[i] = dt == NT_F32 ? ((const float *)src)[i] : dt == NT_I32 ? (float)((const int32_t *)src)[i] : (float)((const uint8_t *)src)[i];
+    tfa t = {src, dt, dst};
+    if (n < (1 << 20)) to_float_part(&t, 0, n);
+    else nwc_pfor(n, 1 << 18, to_float_part, &t);
+}
+/* a big output (out_big) after the step: pieces down to its pinned buffer, OUT_WIN in flight, each to dst as it lands */
+static void download_big(void *src, void *stage, nt_dtype dt, int64_t n, float *dst)
+{
+    static cudaEvent_t ev[OUT_WIN];
+    if (!ev[0])
+        for (int i = 0; i < OUT_WIN; i++) ck(cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming), "event");
+    const size_t es = esize(dt);
+    const int64_t per = OUT_PIECE / (int64_t)es, np = (n + per - 1) / per;
+    for (int64_t c = 0; c < np + OUT_WIN; c++) {
+        if (c >= OUT_WIN) {   /* piece c - OUT_WIN has landed: convert it */
+            const int64_t d = c - OUT_WIN, a = d * per, e = a + per < n ? a + per : n;
+            ck(cudaEventSynchronize(ev[d % OUT_WIN]), "output download");
+            to_float((const char *)stage + a * es, dt, e - a, dst + a);
+        }
+        if (c < np) {
+            const int64_t a = c * per, e = a + per < n ? a + per : n;
+            ck(cudaMemcpyAsync((char *)stage + a * es, (const char *)src + a * es, (size_t)(e - a) * es, cudaMemcpyDeviceToHost, gstream),
+               "output download");
+            ck(cudaEventRecord(ev[c % OUT_WIN], gstream), "event");
+        }
+    }
 }
 
 /* NWC_HOSTTIME=1: where a run's host time goes (summed over runs, printed at exit) */
@@ -1358,7 +1444,8 @@ void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         const jroot *r = &p->root[i];
         const jslot *q = &p->slot[r->slot];
         const size_t bytes = (size_t)q->numel * esize(q->dt);
-        if (r->kind == 0) to_float(bk == BK_GPU ? p->ostage[i] : B[r->slot], q->dt, q->numel, dst[i]);
+        if (r->kind == 0 && bk == BK_GPU && out_big(p, r)) download_big(B[r->slot], p->ostage[i], q->dt, q->numel, dst[i]);
+        else if (r->kind == 0) to_float(bk == BK_GPU ? p->ostage[i] : B[r->slot], q->dt, q->numel, dst[i]);
         else if (r->kind == 2 && bk != BK_GPU) {
             nt_node *t = roots[i];
             if (t->xbuf) continue;

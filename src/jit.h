@@ -75,11 +75,17 @@ typedef struct {
        output gradient g(v5 n, v6 co, v7..v9 z y x), forward form aux the packed weights a CONVW kernel (root: Wt(v0 co, v1 ci,
        v2..v4 taps)) writes */
     int64_t dc[16];
+    /* CONV forward form, one phase of a strided conv's data gradient (lower.c dconv_kernel): output voxel o of the phase is
+       voxel S o + R of the full output F (dph S[3], R[3], F[3]); S[0] 0: not a phase */
+    int64_t dph[9];
     int fast;                         /* MAP (GPU, no reduction): the domain variable + 1 consecutive threads step along (0: the last) */
     int rperm;                        /* MAP, one reduction axis of extent R (GPU block reduction): its index q taken in the order
                                          (q % F) (R / F) + q / F, F = rperm (0: q), so consecutive threads read adjacent bytes of a
                                          channels-last operand whose channels are the axis' outer factor (a group norm's sums) */
     int dfma;                         /* CONV, CONVW: f32 FMA under NWC_GEMM=bf16 (a tiny channel count, schedule SC_FMA) */
+    int dw;                           /* MAP (GPU): a depthwise conv as a tiled stencil (emit.c emit_dw; geometry dc): 1 the forward
+                                         form (input ga at v0..v4, weight gbx at v1 and taps v6..v8), 2 the weight gradient (x ga,
+                                         output gradient gbx at v5, v0, v6..v8 = n, c, z, y, x; taps added into a zeroed output) */
     int dv[8];                        /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
     int ar;                           /* MAP: a copy whose output the replicas all-reduce in place, their number (dp.c) */
     int nxo, xo[8], xr[8];            /* MAP without a reduction, row-major: further outputs, slots xo stored xr at the output's index
@@ -110,6 +116,8 @@ typedef struct {
     /* roofline accounting (lower.c, at lowering): DRAM bytes (every slot the kernel reads or writes, once, by dtype), multiply-adds,
        and whether a conv runs on the bf16 tensor cores */
     double rbytes, rmacs;
+    int s2d;        /* CONV: its input a space-to-depth (lower.c s2d_x), never a plain load of a buffer */
+    double tmacs;   /* CONV: the multiply-adds of the conv it stands for, when it does more (a space-to-depth's zero taps) */
     int rbf;
 } kern;
 
@@ -196,6 +204,14 @@ int nwc_gemm_candidates(const kern *, gprec, int sms, gcfg *out, int max);
 void nwc_gemm_grid(const kern *, const gcfg *, unsigned grid[3], unsigned block[3]);
 /* the GPU launch shape of kernel i: block-per-output reduction or thread-per-output */
 int nwc_cu_blockred(const kern *);
+int nwc_cu_warpred(const kern *);                               /* a reduction, a warp an output (emit.c) */
+int nwc_cu_colred(const kern *);                                /* a reduction, 32 outputs a block (emit.c) */
+int nwc_cu_unrolled(const kern *);                              /* a map 4 elements a thread (emit.c) */
+int nwc_cu_tmap(const kern *, int *vo, int *vi);                /* a layout-changing map, tiled (emit.c) */
+int64_t nwc_cu_tmap_tiles(const kern *, int vo, int vi);        /* its blocks */
+int64_t nwc_cu_dw_tiles(const kern *);                          /* a depthwise conv's blocks (emit.c emit_dw) */
+int64_t nwc_ieval(const xpool *, int e, const int64_t *v);     /* an integer expression at the variables v (0 where it cannot) */
+int nwc_first_load(const xpool *, int e, int depth);           /* the first buffer load under e, -1 if none */
 int nwc_cu_split(const jprog *, const kern *);   /* blocks per output of a split block reduction */
 int64_t nwc_qst_tiles(const kern *);              /* QST on the GPU: its blocks, 32 positions of one channel block each */
 
@@ -264,3 +280,4 @@ extern int nwc_plan_nobudget;
 /* pool.c */
 int nwc_threads(void);
 void nwc_pfor(int64_t n, int64_t grain, void (*fn)(void *, int64_t, int64_t), void *ctx);
+void nwc_copy(void *dst, const void *src, size_t n);   /* memcpy, on the pool when large */

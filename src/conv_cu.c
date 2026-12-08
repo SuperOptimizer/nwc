@@ -117,6 +117,7 @@ static void plan(const kern *k, dplan *c)
         c->TZ = c->BM == 16 && c->CK == 16 ? 8 : 4;
         c->WM = c->BM == 64 ? 2 : 1;
         int nw = 8;
+        if (c->O[0] == 1) c->TZ = 1, nw = 4 * c->WM;   /* depth 1 (a 2D conv, graph.c nt_conv): no z rows to waste */
         if (dv[6]) c->BM = dv[6];
         if (dv[0]) c->TZ = dv[0];
         if (dv[1]) c->WM = dv[1];
@@ -140,7 +141,10 @@ static void plan(const kern *k, dplan *c)
         c->nthr = 256;
         c->Cop = rup(c->Co, c->BM);
     } else if (c->bf) {
-        c->MT = c->Co <= 16 ? 1 : 2, c->NT = c->Ci <= 8 ? 1 : 2, c->TZ = 4;
+        c->MT = c->Co <= 16 ? 1 : 2, c->NT = c->Ci <= 8 ? 1 : 2, c->TZ = c->O[0] == 1 ? 1 : 4;
+        /* few taps (a space-to-depth's 2^3: 4 warps) and many input channels: wider n tiles (256 -> 64 at 64^3 2.3x faster;
+           at 3^3 they are slower) */
+        if (KD * KH <= 4 && c->Ci >= 128) c->NT = 4;
         if (dv[0]) c->TZ = dv[0];
         if (dv[1]) c->MT = dv[1];
         if (dv[2]) c->NT = dv[2];
@@ -383,7 +387,7 @@ static void split_e(sbuf *b, int cl, int npos, int nch, const char *pos, const c
 static int cl_plain(const jprog *p, const kern *k)
 {
     const xn *x = &k->p.x[k->ga];
-    return x->k == X_LOAD && p->slot[x->a].cl && p->slot[x->a].dt == NT_F32 ? x->a : -1;
+    return !k->s2d && x->k == X_LOAD && p->slot[x->a].cl && p->slot[x->a].dt == NT_F32 ? x->a : -1;
 }
 /* load the 4 channels ch.. at halo position (iz, iy, ix) of the plain input into u, zero outside */
 static void cl_load4(sbuf *b, const jprog *p, const kern *k, const dplan *c, int bfree, int ind)
@@ -615,13 +619,20 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c)
     const long long O0 = (long long)c->O[0], O1 = (long long)c->O[1], O2 = (long long)c->O[2];
     const unsigned long long seed = (unsigned long long)k->qseed;
     const char *qf = f4 ? "e2m1" : "e4m3";
+    /* a phase (kern dph) stores at S o + R of the full output */
+    const long long F0 = k->dph[0] ? (long long)k->dph[6] : O0, F1 = k->dph[0] ? (long long)k->dph[7] : O1, F2 = k->dph[0] ? (long long)k->dph[8] : O2;
+    char c3[3][64];
+    for (int i = 0; i < 3; i++)
+        if (k->dph[0]) snprintf(c3[i], sizeof c3[i], "(int64_t)o%c * %lld + %lld", "zyx"[i], (long long)k->dph[i], (long long)k->dph[3 + i]);
+        else snprintf(c3[i], sizeof c3[i], "(int64_t)o%c", "zyx"[i]);
     sb(b, "    const int64_t cw = (int64_t)cb * %d + wm * %d;\n", c->BM, c->MT * 16);
     for (int j = 0; j < c->NT; j++)
         for (int x = 0; x < 2; x++) {
             sb(b, "    {\n        const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t + %d;\n", j, x);
             sb(b, "        const int ok = oz < %lld && oy < %lld && ox < %lld;\n", O0, O1, O2);
-            sb(b, "        const int64_t pos = ((n * %lld + oz) * %lld + oy) * %lld + ox;\n", O0, O1, O2);
-            if (seed) sb(b, "        const uint64_t qi = (uint64_t)(n * %lld * %lld + ((int64_t)oz * %lld + oy) * %lld + ox);\n", Co, O0 * O1 * O2, O1, O2);
+            sb(b, "        const int64_t pz = %s, py = %s, px = %s;\n", c3[0], c3[1], c3[2]);
+            sb(b, "        const int64_t pos = ((n * %lld + pz) * %lld + py) * %lld + px;\n", F0, F1, F2);
+            if (seed) sb(b, "        const uint64_t qi = (uint64_t)(n * %lld * %lld + (pz * %lld + py) * %lld + px);\n", Co, F0 * F1 * F2, F1, F2);
             for (int i0 = 0; i0 < c->MT;) {
                 int i1 = i0 + 1;
                 while (i1 < c->MT && (i1 * 16) / bw == (i0 * 16) / bw) i1++;
@@ -650,7 +661,7 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c)
                 sb(b, "            const float qm = nwc_float((uint32_t)(127 - qe) << 23), qs = nwc_float((uint32_t)(127 + qe) << 23);\n");
                 for (int i = i0; i < i1; i++)
                     for (int h = 0; h < 2; h++) {
-                        if (seed) sb(b, "            const float g%d%d = nwc_q_%s(v%d%d * qm, nwc_sr_u(%lluull, qi + (uint64_t)co%d%d * %lldull), 1);\n", i, h, qf, i, h, seed, i, h, O0 * O1 * O2);
+                        if (seed) sb(b, "            const float g%d%d = nwc_q_%s(v%d%d * qm, nwc_sr_u(%lluull, qi + (uint64_t)co%d%d * %lldull), 1);\n", i, h, qf, i, h, seed, i, h, F0 * F1 * F2);
                         else sb(b, "            const float g%d%d = nwc_q_%s(v%d%d * qm, 0.0f, 0);\n", i, h, qf, i, h);
                         sb(b, "            d%d_%d_%d = g%d%d * qs;\n", i, j, 2 * h + x, i, h);
                         if (f4) {
@@ -670,13 +681,39 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c)
             sb(b, "    }\n");
         }
 }
+/* the forward form's output offset of voxel (oz, oy, ox) (expressions; x0 for ox in the f32 kernel), channel co: in the
+   output's layout, for a phase (kern dph) at S o + R of the full output */
+static void out_at(char *buf, size_t n, const jprog *p, const kern *k, const dplan *c, const char *oz, const char *oy, const char *ox)
+{
+    const int64_t cl = p->slot[k->out].cl, *S = k->dph, *R = k->dph + 3;
+    const int64_t F[3] = {k->dph[0] ? k->dph[6] : c->O[0], k->dph[0] ? k->dph[7] : c->O[1], k->dph[0] ? k->dph[8] : c->O[2]};
+    char a[3][96];
+    const char *v[3] = {oz, oy, ox};
+    for (int i = 0; i < 3; i++)
+        if (S[0]) snprintf(a[i], sizeof a[i], "((%s) * %lld + %lld)", v[i], (long long)S[i], (long long)R[i]);
+        else snprintf(a[i], sizeof a[i], "(%s)", v[i]);
+    if (cl)
+        snprintf(buf, n, "(((n * %lld + %s) * %lld + %s) * %lld + %s) * %lld + co", (long long)F[0], a[0], (long long)F[1], a[1], (long long)F[2], a[2],
+                 (long long)cl);
+    else
+        snprintf(buf, n, "(((n * %lld + co) * %lld + %s) * %lld + %s) * %lld + %s", (long long)c->Co, (long long)F[0], a[0], (long long)F[1], a[1],
+                 (long long)F[2], a[2]);
+}
+/* the step between voxels x and x + 1 of a row in the output */
+static int64_t out_dx(const jprog *p, const kern *k)
+{
+    const int64_t cl = p->slot[k->out].cl;
+    return (cl ? cl : 1) * (k->dph[0] ? k->dph[2] : 1);
+}
 
 /* the forward form's epilogue (bf16 and mx: the m16n8 accumulators): the output, the group statistics */
 static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
 {
     /* the sums: c0 c1 (row g, cols 2t, 2t + 1), c2 c3 (row g + 8) */
     const int64_t cl = p->slot[k->out].cl;
-    const int pair = c->O[2] % 2 == 0 && !cl;
+    const int pair = c->O[2] % 2 == 0 && !cl && !k->dph[0];
+    char oi[512];
+    out_at(oi, sizeof oi, p, k, c, "oz", "oy", "ox");
     if (k->qo) fwd_store_q(b, p, k, c);
     for (int i = 0; !k->qo && i < c->MT; i++)
         for (int j = 0; j < c->NT; j++)
@@ -685,16 +722,11 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
                 sb(b, "        const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t;\n", j);
                 sb(b, "        if (co < %lld && oz < %lld && oy < %lld && ox < %lld) {\n", (long long)c->Co, (long long)c->O[0], (long long)c->O[1],
                    (long long)c->O[2]);
-                if (cl)
-                    sb(b, "            const int64_t o = (((n * %lld + oz) * %lld + oy) * %lld + ox) * %lld + co;\n", (long long)c->O[0],
-                       (long long)c->O[1], (long long)c->O[2], (long long)cl);
-                else
-                    sb(b, "            const int64_t o = (((n * %lld + co) * %lld + oz) * %lld + oy) * %lld + ox;\n", (long long)c->Co,
-                       (long long)c->O[0], (long long)c->O[1], (long long)c->O[2]);
+                sb(b, "            const int64_t o = %s;\n", oi);
                 if (pair) sb(b, "            *(float2 *)&b%d[o] = make_float2(d%d_%d_%d, d%d_%d_%d);\n", k->out, i, j, 2 * h, i, j, 2 * h + 1);
                 else
                     sb(b, "            b%d[o] = d%d_%d_%d;\n            if (ox + 1 < %lld) b%d[o + %lld] = d%d_%d_%d;\n", k->out, i, j, 2 * h,
-                       (long long)c->O[2], k->out, (long long)(cl ? cl : 1), i, j, 2 * h + 1);
+                       (long long)c->O[2], k->out, (long long)out_dx(p, k), i, j, 2 * h + 1);
                 sb(b, "        }\n    }\n");
             }
     if (k->nst) {
@@ -1142,24 +1174,21 @@ static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
     }
     sb(b, "        }\n    }\n");
     const int64_t cl = p->slot[k->out].cl;
-    const int quad = c->O[2] % 4 == 0 && !cl;
+    const int quad = c->O[2] % 4 == 0 && !cl && !k->dph[0];
+    char oi[512];
+    out_at(oi, sizeof oi, p, k, c, "oz", "oy", "x0");
     sb(b, "    const int oz = z0 + rz, oy = y0 + ry;\n");
     sb(b, "    if (oz < %lld && oy < %lld) {\n", (long long)c->O[0], (long long)c->O[1]);
     for (int j = 0; j < CPT; j++) {
         sb(b, "        {\n            const int64_t co = (int64_t)cb * %d + cg * %d + %d;\n", c->BM, CPT, j);
         sb(b, "            if (co < %lld) {\n", (long long)c->Co);
-        if (cl)
-            sb(b, "                float *o = b%d + (((n * %lld + oz) * %lld + oy) * %lld + x0) * %lld + co;\n", k->out, (long long)c->O[0],
-               (long long)c->O[1], (long long)c->O[2], (long long)cl);
-        else
-            sb(b, "                float *o = b%d + (((n * %lld + co) * %lld + oz) * %lld + oy) * %lld + x0;\n", k->out, (long long)c->Co,
-               (long long)c->O[0], (long long)c->O[1], (long long)c->O[2]);
+        sb(b, "                float *o = b%d + %s;\n", k->out, oi);
         if (quad) {
             sb(b, "                *(float4 *)o = make_float4(a%d_0, a%d_1, a%d_2, a%d_3);\n", j, j, j, j);
             sb(b, "                if (x0 + 4 < %lld) *(float4 *)(o + 4) = make_float4(a%d_4, a%d_5, a%d_6, a%d_7);\n", (long long)c->O[2], j, j, j, j);
         } else
             for (int x = 0; x < c->TX; x++)
-                sb(b, "                if (x0 + %d < %lld) o[%lld] = a%d_%d;\n", x, (long long)c->O[2], (long long)(x * (cl ? cl : 1)), j, x);
+                sb(b, "                if (x0 + %d < %lld) o[%lld] = a%d_%d;\n", x, (long long)c->O[2], (long long)(x * out_dx(p, k)), j, x);
         sb(b, "            }\n        }\n");
     }
     sb(b, "    }\n");

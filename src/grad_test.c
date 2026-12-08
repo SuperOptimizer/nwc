@@ -107,6 +107,8 @@ static nt f_matmul(const nt *p) { return nt_matmul(p[0], p[1]); }   /* [2][1][3]
 static nt f_conv1(const nt *p) { return nt_conv(p[0], p[1], (int[]){2}, (int[]){1}, (int[]){2}, 2); }
 static nt f_conv2(const nt *p) { return nt_conv(p[0], p[1], (int[]){1, 2}, (int[]){1, 1}, nullptr, 1); }
 static nt f_conv3(const nt *p) { return nt_relu(nt_conv(p[0], p[1], nullptr, (int[]){1, 1, 1}, nullptr, 1)); }
+static nt f_conv3s(const nt *p) { return nt_conv(p[0], p[1], (int[]){1, 2, 2}, (int[]){1, 0, 1}, nullptr, 1); }   /* lower.c s2d_x, conv_phase */
+static nt f_dwconv(const nt *p) { return nt_conv(p[0], p[1], nullptr, (int[]){1, 1, 1}, nullptr, 3); }   /* depthwise (lower.c conv_depthwise) */
 static nt f_ce(const nt *p)
 {
     const int32_t lab[4] = {2, 0, 1, 2};
@@ -171,9 +173,12 @@ static int test_grad(void)
     bad |= check("movement", f_move, 1, (const int64_t[][9]){S3(2, 3, 4)}, 0);
     bad |= check("gather", f_gather, 1, (const int64_t[][9]){S2(2, 3)}, 0);
     bad |= check("matmul", f_matmul, 2, (const int64_t[][9]){S4(2, 1, 3, 4), S3(3, 4, 2)}, 0);
+    bad |= check("linear", f_matmul, 2, (const int64_t[][9]){S4(2, 3, 2, 4), S2(4, 5)}, 0);   /* shared weights: grad.c folds the batch */
     bad |= check("conv1d", f_conv1, 2, (const int64_t[][9]){S3(2, 4, 9), S3(6, 2, 3)}, 0);
     bad |= check("conv2d", f_conv2, 2, (const int64_t[][9]){S4(1, 2, 5, 6), S4(3, 2, 3, 2)}, 0);
     bad |= check("conv3d", f_conv3, 2, (const int64_t[][9]){S5(1, 2, 4, 3, 4), S5(2, 2, 3, 3, 3)}, 0);
+    bad |= check("conv3d_s", f_conv3s, 2, (const int64_t[][9]){S5(1, 2, 5, 6, 7), S5(3, 2, 3, 2, 3)}, 0);
+    bad |= check("dwconv", f_dwconv, 2, (const int64_t[][9]){S5(2, 3, 4, 3, 4), S5(3, 1, 3, 3, 3)}, 0);
     bad |= check("cross_entropy", f_ce, 1, (const int64_t[][9]){S2(4, 3)}, 0);
     bad |= check("norms", f_norms, 3, (const int64_t[][9]){S3(2, 3, 4), S1(4), S1(4)}, 0);
     bad |= check("attention", f_attn, 3, (const int64_t[][9]){S3(2, 3, 4), S3(2, 5, 4), S3(2, 5, 2)}, 0);
@@ -200,9 +205,12 @@ static const jcase cases[] = {
     {"movement", f_move, 1, {S3(2, 3, 4)}, 0},
     {"gather", f_gather, 1, {S2(2, 3)}, 0},
     {"matmul", f_matmul, 2, {S4(2, 1, 3, 4), S3(3, 4, 2)}, 0},
+    {"linear", f_matmul, 2, {S4(2, 3, 2, 4), S2(4, 5)}, 0},
     {"conv1d", f_conv1, 2, {S3(2, 4, 9), S3(6, 2, 3)}, 0},
     {"conv2d", f_conv2, 2, {S4(1, 2, 5, 6), S4(3, 2, 3, 2)}, 0},
     {"conv3d", f_conv3, 2, {S5(1, 2, 4, 3, 4), S5(2, 2, 3, 3, 3)}, 0},
+    {"conv3d_s", f_conv3s, 2, {S5(1, 2, 5, 6, 7), S5(3, 2, 3, 2, 3)}, 0},
+    {"dwconv", f_dwconv, 2, {S5(2, 3, 4, 3, 4), S5(3, 1, 3, 3, 3)}, 0},
     {"cross_entropy", f_ce, 1, {S2(4, 3)}, 0},
     {"norms", f_norms, 3, {S3(2, 3, 4), S1(4), S1(4)}, 0},
     {"attention", f_attn, 3, {S3(2, 3, 4), S3(2, 5, 4), S3(2, 5, 2)}, 0},

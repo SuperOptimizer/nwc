@@ -83,8 +83,11 @@ fp / bf16 / MX4 helpers vendored from ultra).
 
 ## Performance
 
-- **Direct conv** (`src/conv_cu.c`): on the GPU, 3D convs with stride 1, dilation 1, one group and kernel <= 3 stage
-  an input tile and halo into shared memory and run bf16 mma or f32 FMA (forward, data and weight gradient); others use the implicit GEMM.
+- **Direct conv** (`src/conv_cu.c`): on the GPU, 3D (and 2D, as depth 1) convs with dilation 1, one group and kernel <= 3
+  stage an input tile and halo into shared memory and run bf16 mma or f32 FMA (forward, data and weight gradient); stride 2
+  through a space-to-depth (forward, weight gradient) or 8 parity phases (data gradient); depthwise convs a tiled stencil;
+  others, and convs too small to fill the device, use the implicit GEMM. Details:
+  [docs/internals.md](docs/internals.md#off-floor-kernels-strided-depthwise-and-tiny-convs-maps-host-time).
 - **Fusion** (`src/lower.c`): elementwise chains fuse into their consumer; a node with several users is recomputed in each
   when that reads no more bytes (a group norm's apply and activation run in the next conv's staging, its weight gradient's and
   the backward maps, never stored), and a root flowing into one map is stored by it as a further output (AdamW: one kernel a
@@ -147,6 +150,11 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_ACT_AT=in` | round low-precision operands at each consumer instead of at the producer (default) |
 | `NWC_NO_GEMM` | f32 convs / matmuls not lowered to the GEMM kernel (tests) |
 | `NWC_NO_DCONV=1` | GPU: implicit GEMM instead of the direct conv |
+| `NWC_NO_DCONV_STRIDE=1`, `NWC_CONV2D_GEMM=1`, `NWC_NO_DW=1`, `NWC_DW_GEMM=1` | GPU: stride-2 convs, 2D convs, depthwise convs on the GEMM / plain maps |
+| `NWC_DCONV_MINTILES=n` | GPU: forward / data-gradient convs of fewer voxel x channel tiles take the GEMM (default 8; `NWC_DCONV_ANY=1`: never) |
+| `NWC_GEMM_PIPE=0`, `NWC_GEMM_ORD=0`, `NWC_NO_BFOLD=1`, `NWC_TINY_GEMM=1` | GPU GEMM: no software pipeline, A along k / B along n, no batch folding, tiny matmuls as GEMMs |
+| `NWC_NO_MAP_UNROLL=1`, `NWC_NO_TMAP=1`, `NWC_NO_WARPRED=1`, `NWC_NO_COLRED=1`, `NWC_MAP_I64=1` | GPU maps: no 4-a-thread unroll, tiled transpose, warp / column reductions, 32-bit indices |
+| `NWC_OUT_WHOLE=1` | GPU: outputs over 64 MB download in one copy in the step, not in pieces after it |
 | `NWC_NO_CL=1` | GPU: row-major buffers instead of channels-last |
 | `NWC_NO_GNFUSE=1` | GPU: group-norm sums as their own reductions, not in the conv epilogue |
 | `NWC_NO_MXMMA=1` | GPU: bf16 mma on decoded fp8 / mx4 input instead of block-scaled mma |
