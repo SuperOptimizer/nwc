@@ -22,7 +22,7 @@ Matmul and the convolutions (forward, data and weight gradients) are one implici
 expressions read in place (no im2col buffer). CPU: packed panels and an AVX2 5x16 microkernel, split-K when the output
 is small. GPU: shared-memory tiles in f32 or on the tensor cores, picked by `NWC_GEMM=f32|tf32|bf16`; each GEMM's tile
 is chosen by timing the candidates on the device, once per kernel and device, kept in `<cache>/tune` (`NWC_TUNE=0`: a
-heuristic instead, `NWC_TUNE_VERBOSE=1`: report). `NWC_PROFILE=1` times every kernel and prints the totals at exit (the largest 25, `NWC_PROFILE_TOP=n`: n). Each line also carries the kernel's DRAM bytes (every slot it reads or writes once, by dtype) and multiply-adds, recorded at
+heuristic instead, `NWC_TUNE_VERBOSE=1`: report). `NWC_PROFILE=1` times every kernel (on the GPU by CUDA events around its launch) and prints the totals at exit (the largest 25, `NWC_PROFILE_TOP=n`: n). Each line also carries the kernel's DRAM bytes (every slot it reads or writes once, by dtype) and multiply-adds, recorded at
 lowering, and on the GPU its roofline floor: max(bytes / bandwidth, MACs / tensor rate) and measured / floor. Bandwidth is the
 device's memory clock x 2 x bus width; the tensor rate is SMs x clock x 256 MAC (bf16 mma, f32 accumulate) or 128 (tf32, f32 FMA)
 per SM per clock (sm_120). The clock and the bandwidth are measured, not the driver's (WSL reports the base clock): once per device a calibration kernel
@@ -100,6 +100,31 @@ makes `nt_upsample_linear` by 2 (align_corners 0) slices, pads and arithmetic in
 upsample and the concat after it fuse into one elementwise kernel (27 loads an element) and its gradient into the next; on
 that U-Net it measured even with the matmuls (64^3: 7.4 vs 7.2 ms, 128^3: 55-71 vs 60-62 ms, noisy), so it is not the default.
 
+### Memory, compiling, the Vesuvius nets
+
+The arena: buffers whose lives (first to last kernel touching them; inputs from the start, roots to the end) do not overlap share
+bytes, placed largest first at the lowest free offset (`src/lower.c` pack_arena; `NWC_ARENA_FLAT=1`: every buffer its own,
+`NWC_ARENA_VERBOSE=1`: report). It was the sum of every temporary: a 6-level GN U-Net training step at 96^3 needed 6.5 GB, now
+3.5 GB (still ~4 KB a voxel: no recompute or offload, f32 activations by default). Compiling: mcuda compiles a kernel when it is
+first launched, and NVIDIA's driver compiles one program at a time in a process, so a new step of a few thousand kernels kept
+one core busy for minutes. Now each new module (a step's program, a tuner's candidates) is first compiled into mcuda's and the
+driver's caches by `NWC_JIT_PROCS` copies of the program (default half the cores, at most 16; 1: off), each taking every N-th
+kernel (microc branch `nwc/nets`: `__mcuda_precompile`, and the launch facts read from the kernel's own definition instead of
+a search from the start of a 57 MB module, which alone cost 70 s); `CUDA_CACHE_MAXSIZE` defaults to 4 GB. A 102M-parameter
+ResEnc U-Net step at 64^3 x 2 (4850 kernels), its kernels already in the caches: first step 70 s -> 16 s. Also: a 1^3
+weight gradient is the GEMM, not the direct conv (a convT's 64 -> 256 at 32^3 x 2: 568 ms -> under 1 ms), and pooling with
+windows that tile the input (stride = kernel, no pad) is a reshape and a reduction instead of a gather through a host-built
+index table (that table was 70% of the host time of a ResEnc step); overlapping or padded windows are the K taps as strided
+views of the padded input, combined by max or summed (a ResNet stem's 3^3 / 2 max pool built a 170M-entry table every step:
+v8in inference 5.7 s -> 0.17 s a step). The tuners allocate scratch for one kernel's buffers at a time (all of a step's,
+unshared, did not fit for a ViT), and a batched GEMM of more than 65535 matrices (x split) folds the batch into gridDim.x.
+
+`examples/nets/<net>.c` (`net.h`: harness and blocks): the networks of `docs/nets.md` with random data,
+`build/examples/nets/<net> train|infer [steps] [patch]` (a training step: forward, loss, gradient, AdamW; an inference
+step: forward). `build/examples/netbench [-s steps] [-m train|infer] [net[:patch]...]` runs each twice, plain and under
+`NWC_PROFILE`, and prints each net's step time against the roofline floor of its kernels and the 10 kernels losing the most
+time to their floor; results and the comparison with ufsm in `docs/netperf.md`.
+
 ### Step replay (GPU)
 
 A step's work goes on one stream: input uploads are async copies from pinned memory, each kernel's launch (grid, block,
@@ -156,6 +181,7 @@ statistics the result equals one whole-volume step (`nwc test tile_infer tile_za
 | `src/ckpt.c` | checkpoints: nwc's own format and safetensors, by tensor name |
 | `lib/nn.c`, `lib/optim.c` | layers, losses, norms, attention; SGD, AdamW, EMA |
 | `lib/losses.c` | the Vesuvius nets' losses after their ufsm sources: soft BCE + dice, phasor and n n^T / density targets, wind4, count, phase pair, shift-invariant phase / density / multiview Huber |
+| `examples/nets/`, `examples/netbench.c` | the Vesuvius nets (docs/nets.md) and their roofline benchmark (docs/netperf.md) |
 | `lib/aug.c` | 3D augmentation (`nt_aug`): flips, permutes, affine, elastic, intensity, noise; labels follow |
 | `third_party/ultra` | fp / bf16 / MX4 helpers vendored from ultra (commit in `COMMIT`) |
 
@@ -181,6 +207,16 @@ the fourth in a register (conv_direct and conv_fuse fail on the CPU run time; `M
 - mcuda caches a launch by the address of the kernel name, so nwc passes interned names;
 - mcuda keeps every module record and its PTX forever (no unregister), so nwc never frees them;
 - mcc's x86-64 allocator keeps 3 of the 16 vector registers as scratch, so the CPU microkernel is 5x16, not 6x16.
+- codegen audit (bench1 64^3 x 64 bf16, the three direct convs): mcc's PTX against nvcc -arch=sm_120a's from the same .cu,
+  both through the driver's ptxas, runs as fast (forward 0.85 vs 1.06 ms, data grad 0.77 vs 0.78, weight grad 1.14 vs
+  1.10): ptxas does the scheduling and allocation, and which text gets the better allocation is luck (nvcc's forward spills
+  472 bytes). The one change that counted was in nwc: the bf16 packs (`dc_pk`, the bf16 GEMM's stores) are one
+  `cvt.rn.bf16x2.f32` where the integer rounding was 13 instructions: 64^3 x 64 weight gradient 1.14 -> 1.05 ms,
+  convbench 128^3 kernels 42.1 -> 40.8 ms in all (64-wide forward 9.0 -> 8.5), though the 16-wide forward goes
+  0.73 -> 0.83 (ptxas hoists its loads over the barrier and packs after it). microc branch nwc/mcc adds what nvcc's
+  text had and mcc's lacked (an "if" around a store without a branch, clamps as min / max): neutral on these kernels.
+- mcuda's CPU run time computes the f32 direct conv kernels wrong (its x86-64 translation of their loops; `MCUDA_JIT=0`,
+  `MCUDA_JIT_NOLOOP=1` or `MCUDA_JIT_NOCACHE=1` get them right), so without a GPU f32 convs keep the GEMM.
 
 ## Data (include/nt_data.h)
 

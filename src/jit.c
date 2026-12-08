@@ -16,6 +16,75 @@ int nwc_c_gemm_ks(const kern *k);
 #include <time.h>
 #include <sys/stat.h>
 
+/* ---- compiling a module's kernels side by side (GPU) ----
+   NVIDIA's driver compiles one PTX program at a time in a process, and mcuda compiles a kernel when it is first launched, so
+   a step of a few thousand kernels spent minutes on its first run with one core busy. Before a new module's first launch,
+   NWC_JIT_PROCS processes (default: half the cores, at most 16; 1 = off) each compile every N-th of its kernels into mcuda's
+   and the driver's caches (__mcuda_precompile), and the launches then find them there. The children are this program
+   started again: the constructor below does their part and exits before main. */
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char **environ;
+__attribute__((constructor)) static void precompile_child(void)
+{
+    /* the driver keeps the kernels mcuda loads whole in its own cache, 256 MB unless told: thousands of kernels a net */
+    setenv("CUDA_CACHE_MAXSIZE", "4294967296", 0);
+    const char *path = getenv("NWC_PRECOMPILE"), *part = getenv("NWC_PRECOMPILE_PART");
+    int k, n;
+    if (!path || !part || sscanf(part, "%d/%d", &k, &n) != 2) return;
+    FILE *f = fopen(path, "rb");
+    if (!f) _exit(1);
+    fseek(f, 0, SEEK_END);
+    const long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *ptx = malloc((size_t)sz + 1);
+    if (!ptx || fread(ptx, 1, (size_t)sz, f) != (size_t)sz) _exit(1);
+    ptx[sz] = 0;
+    fclose(f);
+    static struct __mcuda_module m;
+    m.ptx = ptx, m.name = "nwc";
+    _exit(__mcuda_precompile(&m, k, n) < 0);
+}
+static void cu_precompile(const char *path, int nkern)
+{
+    static int procs = -1;
+    if (procs < 0) {
+        const char *e = getenv("NWC_JIT_PROCS");
+        const long nc = sysconf(_SC_NPROCESSORS_ONLN);
+        procs = e ? atoi(e) : nc > 2 ? (int)(nc / 2 < 16 ? nc / 2 : 16) : 1;
+    }
+    const int n = nkern < procs ? nkern : procs;
+    if (n <= 1) return;
+    int cnt = 0;
+    for (char **e = environ; *e; e++) cnt++;
+    char **env = malloc(sizeof *env * (size_t)(cnt + 3)), pv[1200], partv[64];
+    int j = 0;
+    for (char **e = environ; *e; e++)
+        if (strncmp(*e, "NWC_PRECOMPILE", 14)) env[j++] = *e;
+    snprintf(pv, sizeof pv, "NWC_PRECOMPILE=%s", path);
+    env[j++] = pv, env[j + 1] = nullptr;
+    pid_t pid[64];
+    char *argv[] = {(char *)"nwc-precompile", nullptr};
+    for (int i = 0; i < n && i < 64; i++) {
+        snprintf(partv, sizeof partv, "NWC_PRECOMPILE_PART=%d/%d", i, n);
+        env[j] = partv;
+        fflush(nullptr);
+        pid[i] = fork();
+        if (!pid[i]) {
+            if (!getenv("NWC_JIT_VERBOSE")) {   /* (mcuda reports every kernel it compiles) */
+                const int fd = open("/dev/null", O_WRONLY);
+                if (fd >= 0) dup2(fd, 1), dup2(fd, 2);
+            }
+            execve("/proc/self/exe", argv, env);
+            _exit(127);
+        }
+    }
+    for (int i = 0; i < n && i < 64; i++)
+        if (pid[i] > 0) waitpid(pid[i], nullptr, 0);
+    free(env);
+}
+
 /* generated CPU kernels take their math from this program through a table (emit.c) */
 #include <math.h>
 struct nwc_libm { float (*expf)(float), (*logf)(float), (*sqrtf)(float), (*tanhf)(float), (*sinf)(float), (*cosf)(float),
@@ -173,6 +242,23 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
 }
 
 static int tune_cached;   /* the schedule search's candidates: tuned schedules from the cache only, no new tuning */
+/* the tuners' scratch: a kernel's own slots, zeroed (index operands read as 0), allocated when it is timed and freed after
+   (a whole program's slots at once, unshared, were tens of GB for a ViT's step) */
+static void scr_take(const jprog *p, void **scr, const int *sl, int ns)
+{
+    for (int s = 0; s < ns; s++)
+        if (!scr[sl[s]]) {
+            const size_t bytes = nwc_slot_bytes(&p->slot[sl[s]]) + 256;
+            ck(cudaMalloc(&scr[sl[s]], bytes), "tune alloc");
+            ck(cudaMemset(scr[sl[s]], 0, bytes), "tune memset");
+        }
+}
+static void scr_drop(void **scr, const int *sl, int ns)
+{
+    for (int s = 0; s < ns; s++)
+        if (scr[sl[s]]) cudaFree(scr[sl[s]]), scr[sl[s]] = nullptr;
+}
+
 static void tune(jprog *p, void **scratch)
 {
     const gprec prec = gemm_prec();
@@ -228,12 +314,14 @@ static void tune(jprog *p, void **scratch)
             if (fread(ptx, 1, (size_t)n, pf) != (size_t)n) nwc_fail("cannot read %s", ptxp);
             ptx[n] = 0;
             fclose(pf);
+            cu_precompile(ptxp, nc);
             free(ptxp);
             struct __mcuda_module *m = calloc(1, sizeof *m);
             m->ptx = ptx, m->name = "nwc-tune";
             int sl2[256];
             const int ns = nwc_kslots(p, k, sl2);
             void *args[256];
+            scr_take(p, scratch, sl2, ns);
             for (int s2 = 0; s2 < ns; s2++) args[s2] = &scratch[sl2[s2]];
             double best = 1e30;
             for (int c = 0; c < nc; c++) {
@@ -251,6 +339,7 @@ static void tune(jprog *p, void **scratch)
                 }
                 if (t < best) best = t, pick = c;
             }
+            scr_drop(scratch, sl2, ns);
             if (pick < 0) pick = 0;
             if (getenv("NWC_TUNE_VERBOSE"))
                 fprintf(stderr, "nwc tune: kernel %d (%lld x %lld x %lld, batch %lld): candidate %d of %d, %.3f ms\n", i, (long long)k->gm,
@@ -278,6 +367,9 @@ static struct __mcuda_module *tune_module(char *src)
     if (fread(ptx, 1, (size_t)n, pf) != (size_t)n) nwc_fail("cannot read %s", ptxp);
     ptx[n] = 0;
     fclose(pf);
+    int nk = 0;
+    for (const char *q = ptx; (q = strstr(q, ".entry ")); q++) nk++;
+    cu_precompile(ptxp, nk);
     free(ptxp);
     struct __mcuda_module *m = calloc(1, sizeof *m);
     m->ptx = ptx, m->name = "nwc-tune";
@@ -325,6 +417,7 @@ static void tune_conv(jprog *p, int i, void **scratch, const struct cudaDevicePr
     int sl[256];
     const int ns = nwc_kslots(p, k, sl);
     void *args[256];
+    scr_take(p, scratch, sl, ns);
     for (int s = 0; s < ns; s++) args[s] = &scratch[sl[s]];
     double bt = 1e30;
     for (int round = 0; round < 3; round++) {
@@ -411,6 +504,7 @@ static void tune_conv(jprog *p, int i, void **scratch, const struct cudaDevicePr
         fclose(f);
     }
     memcpy(k->dv, best, sizeof best);
+    scr_drop(scratch, sl, ns);
     free(path);
 }
 
@@ -444,24 +538,15 @@ static void build(jprog *p)
         p->cfg = calloc((size_t)p->nk, sizeof *p->cfg);
         int anyg = 0;
         for (int i = 0; i < p->nk; i++) anyg |= p->k[i].kind == K_GEMM || (p->k[i].kind == K_CONV && p->k[i].rmacs >= CONV_TUNE_MACS);
-        if (anyg) {   /* scratch buffers for timing, zeroed: the arena's layout (plan.c: integers never share), the rest apart */
-            void **scr = calloc((size_t)p->nslot, sizeof *scr), *sa = nullptr;
-            ck(cudaMalloc(&sa, p->arena_bytes + 256), "tune alloc");
-            ck(cudaMemset(sa, 0, p->arena_bytes + 256), "tune memset");
-            for (int s = 0; s < p->nslot; s++) {
-                const size_t bytes = nwc_slot_bytes(&p->slot[s]) + 256;
-                if (p->slot[s].kind == SB_TEMP || p->slot[s].kind == SB_INPUT) { scr[s] = (char *)sa + p->slot[s].off; continue; }
-                ck(cudaMalloc(&scr[s], bytes), "tune alloc");
-                ck(cudaMemset(scr[s], 0, bytes), "tune memset");
-            }
+        if (anyg) {   /* scratch buffers for timing: every slot, zeroed */
+            void **scr = calloc((size_t)p->nslot, sizeof *scr);   /* (scr_take) */
             tune(p, scr);
             struct cudaDeviceProp dp;
             cudaGetDeviceProperties(&dp, 0);
             for (int i = 0; i < p->nk; i++)
                 if (p->k[i].kind == K_CONV) tune_conv(p, i, scr, &dp);
             for (int s = 0; s < p->nslot; s++)
-                if (p->slot[s].kind != SB_TEMP && p->slot[s].kind != SB_INPUT) cudaFree(scr[s]);
-            cudaFree(sa);
+                if (scr[s]) cudaFree(scr[s]);
             free(scr);
         }
         char *src = nwc_emit_cu(p);
@@ -476,6 +561,7 @@ static void build(jprog *p)
         if (!p->ptx || fread(p->ptx, 1, (size_t)n, f) != (size_t)n) nwc_fail("cannot read %s", path);
         p->ptx[n] = 0;
         fclose(f);
+        cu_precompile(path, p->nk);
         free(path);
         struct __mcuda_module *m = calloc(1, sizeof *m);
         m->ptx = p->ptx, m->name = "nwc";
@@ -625,6 +711,7 @@ static void dev_measure(double *mhz, double *gbs)
 
 static void prof_dump(void)
 {
+    if (!nprof) return;
     double tot = 0;
     for (int i = 0; i < nprof; i++) tot += profs[i].n > 0 ? profs[i].t : 0;
     for (int a = 0; a < nprof; a++)   /* largest first */
@@ -797,12 +884,19 @@ static void enqueue_kernels(jprog *p, void **B)
         if (l->zero >= 0) ck(cudaMemsetAsync(B[l->zero], 0, l->zbytes, gstream), "memset");
         void *args[256];
         for (int s = 0; s < l->ns; s++) args[s] = &B[l->sl[s]];
-        const double t0 = prof ? wall() : 0;
+        static cudaEvent_t ev[2];   /* NWC_PROFILE: device time between events either side of the launch */
+        if (prof && !ev[0]) ck(cudaEventCreate(&ev[0]), "event"), ck(cudaEventCreate(&ev[1]), "event");
+        if (prof) ck(cudaEventRecord(ev[0], gstream), "event");
         const int e = __mcuda_launch(m, l->name, l->grid, l->block, l->shm, gstream, args);
-        if (e) nwc_fail("launch %s: CUDA error %d (%s)", l->name, e, cudaGetErrorString((cudaError_t)e));
+        if (e)
+            nwc_fail("launch %s: CUDA error %d (%s), grid %u %u %u, block %u %u %u, %zu bytes shared", l->name, e, cudaGetErrorString((cudaError_t)e),
+                     l->grid[0], l->grid[1], l->grid[2], l->block[0], l->block[1], l->block[2], l->shm);
         if (prof) {
-            ck(cudaStreamSynchronize(gstream), "profile");
-            prof_note(p, i, wall() - t0);
+            float ms = 0;
+            ck(cudaEventRecord(ev[1], gstream), "event");
+            ck(cudaEventSynchronize(ev[1]), "profile");
+            ck(cudaEventElapsedTime(&ms, ev[0], ev[1]), "event");
+            prof_note(p, i, ms * 1e-3);
         }
     }
 }
@@ -928,6 +1022,7 @@ static void prog_drop(jprog *p)
 
 void nwc_jit_reset(void)
 {
+    if (nprof) prof_dump();   /* (the profile names the programs' kernels: before they go) */
     for (size_t i = 0; i < tabcap; i++)
         if (tab[i]) prog_drop(tab[i]);
     free(tab), tab = nullptr, tabcap = tabn = 0;

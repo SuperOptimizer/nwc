@@ -1100,6 +1100,7 @@ static void ld_loop(sbuf *b, const ldop *o, const char *store)
 void nwc_gemm_grid(const kern *k, const gcfg *c, unsigned grid[3], unsigned block[3])
 {
     grid[0] = (unsigned)((k->gn + c->bn - 1) / c->bn), grid[1] = (unsigned)((k->gm + c->bm - 1) / c->bm), grid[2] = (unsigned)(k->gb * c->split);
+    if (k->gb * c->split > 65535) grid[0] *= grid[2], grid[2] = 1;   /* (gridDim.z stops at 65535: batch x split folded into x) */
     block[0] = c->prec == GP_F32 ? (unsigned)((c->bm / c->tm) * (c->bn / c->tn)) : (unsigned)(32 * c->tm * c->tn), block[1] = block[2] = 1;
 }
 
@@ -1114,8 +1115,11 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     const int BM = c->bm, BN = c->bn, BK = c->bk;
     {   /* split-K: blockIdx.z covers batch x split; each split a range of k in whole tiles */
         const int64_t chunk = ((k->gk + c->split - 1) / c->split + BK - 1) / BK * BK;
-        sb(b, "    const int64_t v0 = blockIdx.z / %d, m0 = (int64_t)blockIdx.y * %d, n0 = (int64_t)blockIdx.x * %d;\n", c->split, BM, BN);
-        sb(b, "    const int64_t kbeg = (int64_t)(blockIdx.z %% %d) * %lldll, kend = kbeg + %lldll < %lldll ? kbeg + %lldll : %lldll;\n", c->split,
+        const int64_t nx = (k->gn + BN - 1) / BN;
+        if (k->gb * c->split > 65535) sb(b, "    const int64_t bz = blockIdx.x / %lldll, bx = blockIdx.x %% %lldll;\n", (long long)nx, (long long)nx);
+        else sb(b, "    const int64_t bz = blockIdx.z, bx = blockIdx.x;\n");
+        sb(b, "    const int64_t v0 = bz / %d, m0 = (int64_t)blockIdx.y * %d, n0 = bx * %d;\n", c->split, BM, BN);
+        sb(b, "    const int64_t kbeg = (int64_t)(bz %% %d) * %lldll, kend = kbeg + %lldll < %lldll ? kbeg + %lldll : %lldll;\n", c->split,
            (long long)chunk, (long long)chunk, (long long)k->gk, (long long)chunk, (long long)k->gk);
     }
     const char *stor = c->split > 1 ? "            atomicAdd(&b%d[t%d], %s);\n" : "            b%d[t%d] = %s;\n";
@@ -1170,7 +1174,7 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     ld_init(&lb, k, k->gbx, BN, BK, c->bord, 32 * NW, 2, "v2", "n0", k->gn, "b");
     ld_pre(b, &la), ld_pre(b, &lb);
     sb(b, "    for (int64_t k0 = kbeg; k0 < kend; k0 += %d) {\n", BK);
-    const char *cv = bf ? "            { uint32_t u = nwc_bits(val); u = (u & 0x7fffffffu) > 0x7f800000u ? u : u + 0x7fffu + (u >> 16 & 1u); %s[rr][kk] = (uint16_t)(u >> 16); }\n"
+    const char *cv = bf ? "            { uint32_t u; asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%1;\" : \"=r\"(u) : \"f\"(val)); %s[rr][kk] = (uint16_t)u; }\n"
                         : "            { uint32_t u; asm(\"cvt.rna.tf32.f32 %%0, %%1;\" : \"=r\"(u) : \"f\"(val)); %s[rr][kk] = u; }\n";
     char st[512];
     snprintf(st, sizeof st, cv, "As");

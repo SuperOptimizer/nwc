@@ -248,10 +248,9 @@ static void header(sbuf *b, const jprog *p, int ki, int nthr, int minb)
     const int ns = nwc_kslots(p, k, sl);
     sb(b, "#ifndef NWC_DC\n#define NWC_DC\n"
           "F uint32_t dc_pk(float lo, float hi) {\n"
-          "    uint32_t a = nwc_bits(lo), c = nwc_bits(hi);\n"
-          "    a = (a & 0x7fffffffu) > 0x7f800000u ? a : a + 0x7fffu + (a >> 16 & 1u);\n"
-          "    c = (c & 0x7fffffffu) > 0x7f800000u ? c : c + 0x7fffu + (c >> 16 & 1u);\n"
-          "    return (a >> 16) | (c & 0xffff0000u); }\n"
+          "    uint32_t d;\n"
+          "    asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(d) : \"f\"(hi), \"f\"(lo));\n"
+          "    return d; }\n"
           "#define DC_MMA(d, a, b0, b1) asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%%0,%%1,%%2,%%3}, "
           "{%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3};\" : \"+f\"(d##_0), \"+f\"(d##_1), \"+f\"(d##_2), \"+f\"(d##_3) : "
           "\"r\"(a.x), \"r\"(a.y), \"r\"(a.z), \"r\"(a.w), \"r\"(b0), \"r\"(b1))\n"

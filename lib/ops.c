@@ -127,9 +127,58 @@ nt nt_fold(nt cols, const int64_t *out, const int *k, const int *stride, const i
 /* ---- pooling: window taps reduced over the tap axis; max pads with -1e30, avg counts the padding ---- */
 static nt pool(nt x, const int *k, const int *s, const int *p, int is_max)
 {
+    /* non-overlapping windows tiling x (stride = k, no pad): a reshape to [N][C][d0 / k0][k0]... and a reduction over the k
+       axes, index arithmetic only (the gather below builds an index table on the host every step) */
+    const int nd = nsp(x);
+    int tile = 1;
+    for (int i = 0; i < nd; i++) tile &= (!s || s[i] == k[i]) && (!p || !p[i]) && nt_dim(x, 2 + i) % k[i] == 0;
+    if (tile) {
+        int64_t sh[NT_MAXDIM] = {nt_dim(x, 0), nt_dim(x, 1)}, o[NT_MAXDIM] = {nt_dim(x, 0), nt_dim(x, 1)};
+        unsigned ax = 0;
+        for (int i = 0; i < nd; i++) {
+            sh[2 + 2 * i] = nt_dim(x, 2 + i) / k[i], sh[3 + 2 * i] = k[i], o[2 + i] = sh[2 + 2 * i];
+            ax |= 1u << (3 + 2 * i);
+        }
+        nt v = nt_reshape(x, 2 + 2 * nd, sh);
+        return nt_reshape(is_max ? nt_amax(v, ax, 0) : nt_mean(v, ax, 0), 2 + nd, o);
+    }
+    /* otherwise the K taps as strided views of x padded (max: by -1e30, from per-axis masks; avg: by 0, the padding counted),
+       combined by max or summed: index arithmetic again, no table (the gather of window_index built one of N C K O entries
+       on the host every step: 3.6 s a step for a ResNet stem's 3^3 / 2 pool of 64 x 48 x 128 x 128) */
     const win w = geom(x, k, s ? s : k, p, nullptr);
-    nt u = unfold5(x, &w, p, is_max ? -1e30 : 0);
-    return is_max ? nt_amax(u, 1u << 2, 0) : nt_mean(u, 1u << 2, 0);
+    int64_t lo[NT_MAXDIM] = {0}, hi[NT_MAXDIM] = {0}, ps[NT_MAXDIM] = {1, 1};
+    for (int i = 0; i < nd; i++) {
+        const int64_t need = (w.k[i] - 1) + w.s[i] * w.O[i];   /* the last tap's strided span */
+        lo[2 + i] = w.p[i], hi[2 + i] = need > w.P[i] ? need - w.X[i] - w.p[i] : w.p[i];
+        ps[2 + i] = w.X[i] + lo[2 + i] + hi[2 + i];
+    }
+    nt y = nt_pad(x, lo, hi);
+    if (is_max) {
+        nt m = nullptr;
+        for (int i = 0; i < nd; i++) {
+            if (!lo[2 + i] && !hi[2 + i]) continue;
+            float *v = calloc((size_t)ps[2 + i], sizeof *v);
+            for (int64_t j = 0; j < ps[2 + i]; j++) v[j] = j < lo[2 + i] || j >= lo[2 + i] + w.X[i] ? -1e30f : 0.0f;
+            int64_t sh[NT_MAXDIM];
+            for (int a = 0; a < 2 + nd; a++) sh[a] = a == 2 + i ? ps[2 + i] : 1;
+            nt t = nt_input(NT_F32, 2 + nd, sh, v);
+            free(v);
+            m = m ? nt_min(m, t) : t;
+        }
+        if (m) y = nt_add(y, m);
+    }
+    nt r = nullptr;
+    for (int64_t t = 0; t < w.K; t++) {
+        int64_t kk[3] = {0, 0, 0}, q = t, a[NT_MAXDIM] = {0}, b[NT_MAXDIM] = {w.N, w.C};
+        for (int i = nd - 1; i >= 0; i--) kk[i] = q % w.k[i], q /= w.k[i];
+        for (int i = 0; i < nd; i++) a[2 + i] = kk[i], b[2 + i] = kk[i] + w.s[i] * w.O[i];
+        nt v = nt_slice(y, a, b);   /* [N][C][s O...], then every s-th */
+        int64_t sh[NT_MAXDIM] = {w.N, w.C}, c0[NT_MAXDIM] = {0}, c1[NT_MAXDIM] = {w.N, w.C}, o[NT_MAXDIM] = {w.N, w.C};
+        for (int i = 0; i < nd; i++) sh[2 + 2 * i] = c1[2 + 2 * i] = o[2 + i] = w.O[i], sh[3 + 2 * i] = w.s[i], c1[3 + 2 * i] = 1;
+        v = nt_reshape(nt_slice(nt_reshape(v, 2 + 2 * nd, sh), c0, c1), 2 + nd, o);
+        r = !r ? v : is_max ? nt_max(r, v) : nt_add(r, v);
+    }
+    return is_max ? r : nt_muls(r, 1.0 / (double)w.K);
 }
 nt nt_max_pool(nt x, const int *k, const int *stride, const int *pad) { return pool(x, k, stride, pad, 1); }
 nt nt_avg_pool(nt x, const int *k, const int *stride, const int *pad) { return pool(x, k, stride, pad, 0); }
