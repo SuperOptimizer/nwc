@@ -69,18 +69,26 @@ Min wall ms of convbench at P=128 over 3-4 alternating runs (the GPU is shared, 
 | 32 | 3.05 / 2.85 / 3.48 -> 2.68 / 2.85 / 2.58 | 7.19 / 7.27 / 11.39 -> 7.14 / 7.32 / 8.08 | 2.45 / 2.45 / 5.18 -> 2.23 / 2.35 / 4.54 |
 | 64 | 9.34 / 9.09 / 12.19 -> 9.03 / 8.46 / 9.65 | 25.7 / 26.7 / 49.6 -> 26.3 / 23.4 / 42.6 | 8.97 / 8.96 / 17.06 -> 5.54 / 5.42 / 16.32 |
 
-## Block-scaled fp4 mma (wf/lowprec2), P=128
+## The GN+SiLU chain under NWC_ACT, `convbench -g P C`
 
-convbench min ms, NWC_GEMM=bf16, NWC_TUNE=0, on an RTX 5080 (desktop, RunPod pod; not the laptop of the tables above).
-mx4: before, the e2m1 input widened onto the m16n8k32 e4m3 mma; after, `mma.m16n8k64.kind::mxf4` (e2m1 x e2m1). Columns
-fwd / dgrad / wgrad; f32 and fp8 unchanged (within 1%).
+One training step of conv(silu(gn(conv(X, W0))), W1), ufsm's `bench_f4conv` dataflow: the first conv's epilogue stores its
+output (fp8 / mx4) and the GN statistics, the second conv applies GN + SiLU and rounds to MX blocks in its staging (`mxf8q` /
+`mx4q`, block-scaled mma), the backward's data gradients likewise. RTX 5060 Ti (forlindesk2, `CUDA_VISIBLE_DEVICES=0`, other
+jobs on the other GPU), untuned (`NWC_TUNE=0 NWC_SEARCH=0`), `NWC_GEMM=bf16`; min step ms of 3 runs, main -> this.
 
-| C | f32 act | fp8 act | mx4 act before | mx4 act after |
-|---|---|---|---|---|
-| 16 | 0.73 / 0.73 / 0.66 | 0.84 / 0.84 / 1.08 | 1.00 / 1.00 / 1.07 | 0.85 / 0.86 / 1.08 |
-| 32 | 1.79 / 1.79 / 2.24 | 1.65 / 1.65 / 2.59 | 2.27 / 2.27 / 2.53 | 1.61 / 1.61 / 2.54 |
-| 64 | 5.39 / 5.40 / 7.10 | 3.83 / 3.84 / 8.00 | 6.30 / 6.30 / 8.03 | 3.41 / 3.40 / 7.99 |
+| P | C | fp8 | mx4 |
+|---|---|---|---|
+| 64 | 16 | 1.58 -> 0.93 | 1.84 -> 0.98 |
+| 64 | 32 | 3.74 -> 2.19 | 4.09 -> 2.29 |
+| 64 | 64 | 8.71 -> 5.45 | 10.48 -> 5.71 |
+| 128 | 16 | 14.95 -> 8.89 | 16.73 -> 8.51 |
+| 128 | 32 | 31.05 -> 21.51 | 32.67 -> 19.01 |
+| 128 | 64 | 70.83 -> 53.91 | 84.66 -> 49.65 |
 
-Against ufsm's MX-fp4 forward (the same op, plus its fused GN+SiLU and statistics): 16->16 0.468 ms, 32->32 0.673 ms
-(`bench_f4conv 128`, RTX 5080 laptop, above) against nwc mx4 0.85 / 1.61 here, so ufsm stays 1.8-2.4x ahead. ufsm's
-binary could not run on the pod: its mcuda writes PTX 9.1, which the pod's driver (CUDA 13.0) refuses.
+The C x C kernels at P=128 (`NWC_PROFILE=min`) against `bench_f4conv 128` on the same card, ms, nwc fp8 / mx4 (ufsm):
+forward 16->16 0.85 / 0.92 (fp4 0.34), 32->32 2.22 / 2.46 (0.79); data gradient 16 0.63 / 0.87 (mx8 0.43, mx4 0.30), 32 1.46
+/ 2.12 (1.14, 0.69); weight gradient (bf16 in both formats) 16 1.10, 32 3.89 (ufsm 0.51, 1.15). ufsm runs fp4 x fp4 mma
+(`kind::mxf4` m16n8k64, its weights e2m1 too) and an fp4 / fp8 weight gradient whose operands are requantised along the
+voxels; nwc keeps e4m3 weights (an e2m1 operand is widened to e4m3 codes on `kind::mxf8f6f4`) and a bf16 weight gradient (a
+native e4m3 one, both operands rounded per 32-voxel block in staging, measured 1.6-2.4 ms against bf16's 1.3 at 64^3 x 64 on
+the laptop 5080). The rest of nwc's step is the GN backward's reductions and elementwise passes, which ufsm fuses into its kernels.

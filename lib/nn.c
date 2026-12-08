@@ -61,6 +61,7 @@ nt nt_group_norm(nt x, int groups, nt g, nt b, double eps)
     const int r = nt_rank(x);
     const int64_t N = nt_dim(x, 0), C = nt_dim(x, 1);
     if (r < 2 || C % groups) nwc_fail("nt_group_norm: %lld channels in %d groups", (long long)C, groups);
+    x = nwc_act_store_out(x);   /* NWC_ACT: a conv's output stored by its epilogue, the norm applied where it is read */
     /* the variance as the mean of (x - mean)^2, not E[x^2] - E[x]^2, which cancels when |mean| >> std. A direct conv producing x
        gets both sums from its epilogue (lower.c find_stats: the second about a shift it picks, finished with the mean) */
     nt v = nt_reshape(x, 3, (int64_t[]){N, groups, -1});

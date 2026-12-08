@@ -92,6 +92,19 @@ nt nwc_act_quant(nt x, int grad);
 nt nwc_attention(nt q, nt k, nt v, nt mask, int causal, int64_t win);
 int nwc_attn_fused(nt q, nt v);   /* nt_attention takes nwc_attention: NWC_ATTN=1, or the GPU with NWC_GEMM=bf16 (NWC_ATTN=0: never) */
 nt nwc_attn_bwd(const nt_node *f, nt dO);
+/* NWC_ACT placed at the producers (the default; NWC_ACT_AT=in: at every conv operand): a conv output a group norm reads is stored
+   (nwc_act_store_out; the conv's epilogue writes it), an operand computed from stored tensors only is not stored again (its
+   group norm and activation are evaluated in the conv's staging), and in the backward pass the data gradient of such an operand
+   is stored, the output gradient computed from it not. a[3] of a stored OP_QUANT: 1 a gradient's, 2 staged. */
+int nwc_act_out(void);
+nt nwc_act_store_out(nt y);
+int nwc_stored_fed(const nt_node *x, int grad);   /* (x itself stored counts) */
+/* such an operand (grad 1: an output gradient, stochastically rounded under NWC_ACT_SR=1) under fp8 / mx4: rounded as stored
+   (a[3] = 2), but by the conv's staging (the block-scaled mma's operand), never written; the weight gradient reads the unrounded
+   operand */
+nt nwc_act_staged(nt x, int grad);
+int nwc_is_stored(const nt_node *x);   /* a stored OP_QUANT, not a staged one */
+int nwc_conv_direct(const nt_node *conv);   /* an OP_CONV of a direct conv's shape (stride 1, ...) */
 nt nwc_quant_store(nt x, int fmt, uint64_t seed);
 
 enum { NWC_F_VAL = 1, NWC_F_H = 2, NWC_F_D = 4, NWC_F_R = 8 };   /* F_R: the replicas' copies equal replica 0's (dp.c) */
