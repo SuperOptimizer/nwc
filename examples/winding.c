@@ -634,6 +634,7 @@ static const char *GRADS[] = {"uv_query", "blocks.9.mlp.2.weight", "blocks.0.cro
     "winding.atlas.backbone.down_projection.stem.convs.0.conv.weight", "tok_proj.0.weight", "aff_proj.0.weight", "cross_sheet_blocks.5.null_kv",
     "deform_blocks.2.proj.weight", "winding.token_refine.1.net.5.weight", "coarse_delta.weight", "q_to_fine.weight"};
 enum { NGRADS = sizeof GRADS / sizeof *GRADS };
+static float *GSS;   /* WINDING_GRADCHECK */
 /* joint_train.py's joint phase: everything but the backbone's CNN embedding, tokens and prefix norm (trainable_blocks 10: the
    EVA blocks and the final norm train) */
 static bool trainable(const char *name)
@@ -719,6 +720,7 @@ int main(int argc, char **argv)
     const char *ckpt = argv[2], *ref = nullptr, *zarr = nullptr, *out = nullptr, *weights = "model";
     int64_t zyx[3] = {0, 0, 0};
     int steps = 1, bench = 0;
+    double lr_scale = 1;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--ref") && i + 1 < argc) ref = argv[++i];
         else if (!strcmp(argv[i], "--zarr") && i + 1 < argc) zarr = argv[++i];
@@ -728,6 +730,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--side") && i + 1 < argc) SIDE = atoi(argv[++i]), TOK = SIDE / 8;
+        else if (!strcmp(argv[i], "--lr-scale") && i + 1 < argc) lr_scale = atof(argv[++i]);
         else { fprintf(stderr, "winding: unknown option %s\n", argv[i]); return 2; }
     }
     const int64_t V = (int64_t)SIDE * SIDE * SIDE;
@@ -782,9 +785,9 @@ int main(int argc, char **argv)
     for (int i = 0; i < NPS; i++) np += nt_numel(PS[i].p);
     printf("winding: %d tensors, %.1fM parameters\n", NPS, (double)np / 1e6);
     const double t0 = now();
-    const int nl = nt_load_pt(ckpt, weights, nullptr);
+    const int nl = strcmp(ckpt, "none") ? nt_load_pt(ckpt, weights, nullptr) : 0;   /* none: the initialisation */
     if (nl < 0) { fprintf(stderr, "winding: cannot load %s\n", ckpt); return 1; }
-    if (!strcmp(weights, "ema")) nt_load_pt(ckpt, "model", nullptr), nt_load_pt(ckpt, "ema", nullptr);   /* ema over model (buffers / frozen) */
+    if (nl > 0 && !strcmp(weights, "ema")) nt_load_pt(ckpt, "model", nullptr), nt_load_pt(ckpt, "ema", nullptr);   /* ema over model (buffers / frozen) */
     printf("winding: %s[%s]: %d tensors in %.1f s\n", ckpt, weights, nl, now() - t0);
 
     /* training targets (ref_winding.py --train), else made from the inputs */
@@ -814,7 +817,7 @@ int main(int argc, char **argv)
             for (int i = 0; i < NPS; i++)
                 if (PS[i].g == g && trainable(PS[i].name)) ps[n++] = PS[i].p;
             nt_opt_init(&opt[g], NT_ADAMW, n, ps);
-            opt[g].lr = GROUP_LR[g], opt[g].wd = 1e-4, opt[g].beta1 = 0.9, opt[g].beta2 = 0.999, opt[g].eps = 1e-8;
+            opt[g].lr = GROUP_LR[g] * lr_scale, opt[g].wd = 1e-4, opt[g].beta1 = 0.9, opt[g].beta2 = 0.999, opt[g].eps = 1e-8;
             nopt++;
         }
 
@@ -845,6 +848,10 @@ int main(int argc, char **argv)
             off = 0;
             for (int g = 0; g < nopt; g++) memcpy(pall + off, opt[g].p, sizeof(nt) * (size_t)opt[g].n), off += opt[g].n;
             nt_grad(l, off, pall, gall);
+            if (getenv("WINDING_GRADCHECK")) {   /* debug: every parameter's gradient sum of squares, its non-finite ones */
+                GSS = GSS ? GSS : malloc(sizeof(float) * (size_t)off);
+                for (int k = 0; k < off; k++) nt_out(nt_sum_all(nt_square(gall[k])), GSS + k);
+            }
             if (ref)   /* the probed gradients (every step: one program), compared after step 0 with ref_winding.py --train's */
                 for (int i = 0; i < NGRADS; i++)
                     for (int j = 0; j < NPS; j++)
@@ -852,7 +859,7 @@ int main(int argc, char **argv)
                             for (int k = 0; k < off; k++)
                                 if (pall[k] == PS[j].p) gdump[i] = gdump[i] ? gdump[i] : malloc(sizeof(float) * (size_t)nt_numel(pall[k])), gn_[i] = nt_numel(pall[k]), nt_out(gall[k], gdump[i]);
             off = 0;
-            for (int g = 0; g < nopt; g++) nt_opt_step(&opt[g], gall + off), off += opt[g].n;
+            for (int g = 0; g < nopt && !getenv("WINDING_NOOPT"); g++) nt_opt_step(&opt[g], gall + off), off += opt[g].n;
             free(gall), free(pall);
         } else {   /* every step the same outputs: one program */
             nt_out(e.band, o_band), nt_out(e.normal, o_normal), nt_out(e.embedding, o_emb), nt_out(e.phase, o_phase), nt_out(e.tok_proj, o_tok);
@@ -863,6 +870,41 @@ int main(int argc, char **argv)
         const double dt = now() - ts;
         if (s >= steps) tmin = dt < tmin ? dt : tmin, tsum += dt;
         if (train) printf("step %d loss %.8f %.1f ms\n", s, loss, 1e3 * dt);
+        if (getenv("WINDING_PCHECK"))   /* debug: parameters gone non-finite */
+            for (int g = 0; g < nopt; g++)
+                for (int j = 0; j < opt[g].n; j++) {
+                    const int64_t n = nt_numel(opt[g].p[j]);
+                    float *b = malloc(sizeof(float) * (size_t)n);
+                    nt_param_get(opt[g].p[j], b);
+                    int64_t bad = 0, first = -1;
+                    for (int64_t q = 0; q < n; q++)
+                        if (!isfinite(b[q])) bad++, first = first < 0 ? q : first;
+                    if (bad)
+                        for (int i = 0; i < NPS; i++)
+                            if (PS[i].p == opt[g].p[j]) printf("  step %d: %s (group %d, %lld elements): %lld non-finite, first at %lld\n", s, PS[i].name, g, (long long)n, (long long)bad, (long long)first);
+                    if (g == G_TREFINE) {   /* its Adam state */
+                        int64_t mb = 0, vb = 0, vneg = 0;
+                        double mmax = 0;
+                        nt_param_get(opt[g].m[j], b);
+                        for (int64_t q = 0; q < n; q++) mb += !isfinite(b[q]), mmax = fabs(b[q]) > mmax ? fabs(b[q]) : mmax;
+                        nt_param_get(opt[g].v[j], b);
+                        for (int64_t q = 0; q < n; q++) vb += !isfinite(b[q]), vneg += b[q] < 0;
+                        printf("  step %d: token_refine param %d: m non-finite %lld max %g, v non-finite %lld negative %lld\n", s, j, (long long)mb, mmax, (long long)vb, (long long)vneg);
+                    }
+                    free(b);
+                }
+        if (GSS)
+            for (int g = 0, k = 0; g < nopt; g++)
+                for (int j = 0; j < opt[g].n; j++, k++)
+                    if (!isfinite(GSS[k]))
+                        for (int i = 0; i < NPS; i++)
+                            if (PS[i].p == opt[g].p[j]) printf("  step %d: grad %s: sum of squares %g\n", s, PS[i].name, GSS[k]);
+        if (train && ref)   /* non-finite probed gradients */
+            for (int i = 0; i < NGRADS; i++) {
+                int64_t bad = 0;
+                for (int64_t j = 0; gdump[i] && j < gn_[i]; j++) bad += !isfinite(gdump[i][j]);
+                if (bad) printf("  step %d: grad %s: %lld non-finite\n", s, GRADS[i], (long long)bad);
+            }
         if (train && s == 0 && ref) {
             float *r = readf(ref, "train_loss.f32", 1);
             if (r) printf("  loss: torch %.8f, rel err %.2e\n", *r, fabs(loss - *r) / fabs(*r)), free(r);
