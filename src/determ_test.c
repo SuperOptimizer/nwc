@@ -111,7 +111,7 @@ static int test_norm_repeat(void)
     bad |= repeat_case("bf16", 2, 64, 64, 64);   /* (Winograd at 64 channels in and out) */
     return bad;
 }
-NWC_TEST(norm_repeat);
+NWC_TEST_F(norm_repeat, NWC_T_TUNE);   /* (keeps the GEMM and conv tuners in the suite) */
 
 /* group norm (G groups, no affine) in double of the values v, against o */
 static double gn_err(const float *v, const float *o, int N, int C, int G, int64_t sp)
@@ -157,7 +157,6 @@ static int var_case(int backend, int conv, const char *prec)
 }
 static int test_norm_variance(void)
 {
-    unsetenv("NWC_ACT");   /* (values 1e3 +- 1: an e4m3 or e2m1 store keeps none of the variance; the runner restores it after) */
     int bad = var_case(BK_CPU, 0, nullptr);
     if (!gpu_here()) return bad;
     bad |= var_case(BK_GPU, 0, nullptr);
@@ -165,5 +164,5 @@ static int test_norm_variance(void)
     bad |= var_case(BK_GPU, 1, "bf16");
     return bad;
 }
-NWC_TEST(norm_variance);
+NWC_TEST_F(norm_variance, NWC_T_QUICK | NWC_T_PLAIN);
 

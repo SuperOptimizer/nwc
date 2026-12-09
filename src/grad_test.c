@@ -177,7 +177,6 @@ static nt f_dice(const nt *p)   /* [2][3][4]: p[0] logits, p[1] target */
 
 static int test_grad(void)
 {
-    unsetenv("NWC_ACT");   /* (compared in f32: under NWC_ACT these tolerances do not hold; the runner restores it after) */
     int bad = 0;
     bad |= check("unary", f_unary, 1, (const int64_t[][9]){S2(2, 3)}, 0);
     bad |= check("positive", f_positive, 1, (const int64_t[][9]){S2(2, 3)}, 1);
@@ -208,7 +207,7 @@ static int test_grad(void)
     bad |= check("dice", f_dice, 2, (const int64_t[][9]){S3(2, 3, 4), S3(2, 3, 4)}, 0);
     return bad;
 }
-NWC_TEST(grad);
+NWC_TEST_F(grad, NWC_T_QUICK | NWC_T_PLAIN);
 
 /* ---- every case above on a compiled backend against the reference: the values and every gradient ---- */
 typedef struct { const char *name; build_fn f; int np; int64_t shapes[3][NT_MAXDIM + 1]; int positive; } jcase;
@@ -292,14 +291,14 @@ static int jit_vs_ref(int bk)
     return bad;
 }
 static int test_jit_cpu(void) { return jit_vs_ref(BK_CPU); }
-NWC_TEST(jit_cpu);
+NWC_TEST_F(jit_cpu, NWC_T_QUICK);
 static int test_jit_gpu(void)
 {
     int n = 0;
     if (cudaGetDeviceCount(&n) || n < 1) return printf("  no GPU\n"), NWC_SKIP;
     return jit_vs_ref(BK_GPU);
 }
-NWC_TEST(jit_gpu);
+NWC_TEST_F(jit_gpu, NWC_T_QUICK);
 
 /* nt_detach: d/dx sum(x detach(x) + detach(x)^2) is x (the detached factors are constants), on the reference and the backend */
 static int test_detach(void)
@@ -325,4 +324,4 @@ static int test_detach(void)
     printf("  %s\n", bad ? "FAIL" : "ok");
     return bad;
 }
-NWC_TEST(detach);
+NWC_TEST_F(detach, NWC_T_QUICK);

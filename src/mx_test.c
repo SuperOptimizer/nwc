@@ -46,7 +46,7 @@ static int test_mx_codec(void)
     }
     return bad;
 }
-NWC_TEST(mx_codec);
+NWC_TEST_F(mx_codec, NWC_T_QUICK);
 
 static int have_gpu(void)
 {
@@ -172,6 +172,12 @@ static int test_act_quant(void)
     bad |= act_case("fp8", 1, 2, 8, 40, 16, 5, 5e-2, 0);
     bad |= act_case("mx4", 0, 1, 3, 16, 8, 6, 0.3, 0);
     bad |= act_case("mx4", 1, 2, 8, 40, 16, 5, 0.3, 0);
+    return bad;
+}
+NWC_TEST_F(act_quant, NWC_T_QUICK);
+static int test_act_quant_epi(void)   /* (act_quant in three tests, side by side under nwc test -j) */
+{
+    int bad = 0;
     /* the producers' placement: conv 1's output stored by its epilogue (40 and 80 channels: two blocks, padding past 64) */
     bad |= act_case("bf16", 0, 1, 3, 16, 8, 6, 1e-2, 4);
     bad |= act_case("fp8", 0, 1, 3, 16, 8, 6, 8e-2, 4);   /* (the norm's output rounded too: nwc_act_staged) */
@@ -180,6 +186,12 @@ static int test_act_quant(void)
     bad |= act_case("mx4", 1, 2, 8, 40, 16, 5, 0.3, 8);
     bad |= act_case("mx4", 1, 1, 4, 80, 24, 4, 0.3, 8);
     bad |= act_case("fp8", 1, 1, 3, 8, 16, 5, 8e-2, 4);   /* (8 channels staged: a lane a position) */
+    return bad;
+}
+NWC_TEST(act_quant_epi);
+static int test_act_quant_tp(void)
+{
+    int bad = 0;
     /* 32 and 96 channels: the e2m1 mma on tap pairs (conv_cu.c tp); conv 1 of stride 2: dx by the data gradient's parity phases
        (taps 1 or 2 an axis), on the block-scaled mma too */
     bad |= act_case("mx4", 1, 1, 8, 32, 32, 4, 0.3, 0);
@@ -197,7 +209,7 @@ static int test_act_quant(void)
     bias_net = 0;
     return bad;
 }
-NWC_TEST(act_quant);
+NWC_TEST(act_quant_tp);
 
 /* NWC_PREC's mixed formats (a pattern over the sites: activations, gradients, staged ones, weight operands) */
 static int test_prec_mixed(void)
@@ -210,7 +222,7 @@ static int test_prec_mixed(void)
     bad |= act_case("p8f", 0, 1, 4, 80, 24, 4, 0.3, 8);
     return bad;
 }
-NWC_TEST(prec_mixed);
+NWC_TEST_F(prec_mixed, NWC_T_QUICK);
 
 /* the weight gradient on the block-scaled mma (NWC_ACT=mx4 / fp8, graph.c wg_mx): its operands rounded along x (g stochastically under
    NWC_ACT_SR), on the GPU against the reference's emulation (NWC_WG_MX=1); and the rounding's own error against f32. A conv of
@@ -276,7 +288,7 @@ static int test_wg_mx(void)
     }
     return bad;
 }
-NWC_TEST(wg_mx);
+NWC_TEST_F(wg_mx, NWC_T_QUICK);
 
 /* run to run, bit for bit: the bias gradient summed by the stored format's writer (find_qsums: per-tile partials summed in
    order, no atomics) in a NWC_ACT=fp8 step on the GPU, three runs; the other gradients' run-to-run differences are reported */

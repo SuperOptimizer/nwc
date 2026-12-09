@@ -53,7 +53,6 @@ static int test_plan_budget(void)
     /* (the chunked weight gradients' partials, lower.c conv_partials: 0.44 MB live for a kernel and its sum, which no remedy
        shrinks, more than these small budgets leave; the atomic form here, the environment restored after the test) */
     setenv("NWC_WG_ATOMIC", "1", 1);
-    unsetenv("NWC_ACT");   /* (its budgets are set for f32 buffers: quantised ones leave a small fixed part no remedy fits) */
     if (env_backend() == BK_REF) return NWC_SKIP;
     for (int i = 0; i < NL; i++) {
         char nm[3][16];
@@ -96,7 +95,7 @@ static int test_plan_budget(void)
     for (int i = 0; i < 3 * NL; i++) free(ref[i]), free(got[i]);
     return bad;
 }
-NWC_TEST(plan_budget);
+NWC_TEST_F(plan_budget, NWC_T_QUICK | NWC_T_PLAIN);
 
 /* No budget set: on the GPU the plan takes the device's free memory less a reserve (as the device reports it; then, through
    nwc_vram_free_test, as if another job held all but 60% of the step's live peak) and recomputes or offloads to fit it, with
@@ -107,7 +106,6 @@ static int test_plan_auto(void)
     /* (the chunked weight gradients' partials, lower.c conv_partials: 0.44 MB live for a kernel and its sum, which no remedy
        shrinks, more than these small budgets leave; the atomic form here, the environment restored after the test) */
     setenv("NWC_WG_ATOMIC", "1", 1);
-    unsetenv("NWC_ACT");   /* (its budgets are set for f32 buffers: quantised ones leave a small fixed part no remedy fits) */
     const int bk = env_backend();
     if (bk == BK_REF) return NWC_SKIP;
     for (int i = 0; i < NL; i++) {
@@ -170,4 +168,4 @@ static int test_plan_auto(void)
     for (int i = 0; i < 3 * NL; i++) free(ref[i]), free(got[i]);
     return bad;
 }
-NWC_TEST(plan_auto);
+NWC_TEST_F(plan_auto, NWC_T_QUICK | NWC_T_PLAIN);

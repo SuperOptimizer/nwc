@@ -96,7 +96,7 @@ static int test_ops(void)
     nwc_set_backend(bk);
     return bad;
 }
-NWC_TEST(ops);
+NWC_TEST_F(ops, NWC_T_QUICK);
 
 /* 2x trilinear (slices and pads, on the backend) against the interpolation matrices (the reference), values and gradient */
 static int test_upsample2x(void)
@@ -126,7 +126,7 @@ static int test_upsample2x(void)
     nwc_set_backend(bk);
     return bad;
 }
-NWC_TEST(upsample2x);
+NWC_TEST_F(upsample2x, NWC_T_QUICK);
 
 /* nt_grid_sample against a direct loop over torch's grid_sampler_3d (bilinear; zeros / border; both align_corners), on the
    reference and on the backend */
@@ -179,4 +179,4 @@ static int test_grid_sample(void)
     nwc_set_backend(bk);
     return bad;
 }
-NWC_TEST(grid_sample);
+NWC_TEST_F(grid_sample, NWC_T_QUICK);

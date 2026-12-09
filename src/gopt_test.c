@@ -93,11 +93,11 @@ static int test_gopt_rules(void)
     printf("  %d generated rules (%d proved)\n", n, proved);
     return bad || n < 20;
 }
-NWC_TEST(gopt_rules);
+NWC_TEST_F(gopt_rules, NWC_T_QUICK);
 
 static int test_gopt_infer(void)
 {
-    unsetenv("NWC_ACT");   /* (compared in f32: under NWC_ACT these tolerances do not hold; the runner restores it after) */
+    unsetenv("NWC_ACT");   /* (compared in f32: under NWC_ACT these tolerances do not hold; each test a process of its own) */
     float *a[NO], *b[NO];
     for (int i = 0; i < NO; i++) a[i] = malloc((size_t)osz[i] * sizeof(float)), b[i] = malloc((size_t)osz[i] * sizeof(float));
     unsetenv("NWC_GRAPHOPT");
@@ -128,7 +128,7 @@ static int test_gopt_infer(void)
     for (int i = 0; i < NO; i++) free(a[i]), free(b[i]);
     return bad;
 }
-NWC_TEST(gopt_infer);
+NWC_TEST_F(gopt_infer, NWC_T_QUICK);
 
 static int test_gopt_train(void)
 {
@@ -146,7 +146,7 @@ static int test_gopt_train(void)
     printf("  losses %.6f %.6f %.6f / rewritten %.6f %.6f %.6f, params %.9g / %.9g%s\n", la[0], la[1], la[2], lb[0], lb[1], lb[2], ca, cb, bad ? " FAIL" : "");
     return bad;
 }
-NWC_TEST(gopt_train);
+NWC_TEST_F(gopt_train, NWC_T_QUICK);
 
 /* NWC_JOINT=1 on the same net, the rewrite forced into the candidates (NWC_GRAPHOPT_TEST): both graphs calibrated, lowered,
    costed; the choice trains like the plain graph */
