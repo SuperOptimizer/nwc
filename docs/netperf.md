@@ -124,6 +124,43 @@ more than 65535 matrices failed to launch (hecate96); a 1^3 weight gradient took
 first step of a 4850-kernel program compiled for minutes on one core (now `NWC_JIT_PROCS` processes); 256-root limits in
 the graph walk and the reference interpreter.
 
+## Round 2 (wf/opt2): fp4 end to end, GEMM split-K, fused channel sums
+
+RTX PRO 6000 Blackwell (188 SMs, 1.6 TB/s), `NWC_GEMM=bf16 NWC_TUNE=0 NWC_SEARCH=0`, per-net runs as netbench does them
+(min of 5 steps). Changes:
+
+- **Weight gradient on the block-scaled mma** under `NWC_ACT=mx4` (`kind::mxf4`) and `fp8` (`kind::mxf8f6f4`), after ultra's
+  wgrad.cu (docs/internals.md): with the forward and data gradient already there, mx4 training is fp4 end to end.
+  convbench -g 128 64 mx4 + SR: 3.06 ms bf16 -> 0.82 rounding + 0.53 mma.
+- **GEMM heuristic**: split-K blocks count toward filling the device, splits as short as 4 k-tiles (was 16). The long-K,
+  few-tile GEMMs (deep convs on the implicit GEMM, 160x512x27648, 192x64x5184) went 30-90x -> 10-15x their floor.
+- **Channel sums in the stored format's writer** (`NWC_ACT`): a gradient read only by its QST and a bias-gradient SUM is no
+  longer written in f32 and read back twice (lower.c find_qsums).
+- **Small-volume 3^3 convs stay direct under fp8 / mx4** (opt1b's minimum tiles sent them to the GEMM, which decodes the
+  stored operand per element).
+
+ultra 128^3 train, untuned (min step ms):
+
+| | main f8ac3c1 | wf/opt2 |
+|---|---|---|
+| RTX PRO 6000, mx4 + SR | 47.6 | 37.5 |
+| RTX PRO 6000, fp8 + SR | 50.0 | 43.3 |
+| RTX 5060 Ti, mx4 + SR | 146 | 97 |
+| RTX 5060 Ti, fp8 + SR | 156 | 109 |
+| RTX 5060 Ti, ultra_train (real data, NorMuon), mx4 + SR | 288 | 140 (ultra itself: 99) |
+
+The 5060 Ti mx4 + SR step (NWC_PROFILE=1, 105 ms of kernels before the channel-sum fusion; non-kernel time ~3 ms):
+forward and data-gradient convs 19.9 ms (ultra 8 + 9), weight gradients 24.6 (ultra 21: rounding 12.5, mma 8.2, bf16 for
+the < 32-voxel rows 3.9), elementwise maps, stored-format writers and reductions 54.7 (ultra's rest 17), GEMMs 5.9. The fusion
+took ~12 ms of the elementwise bucket. ultra_train adds NorMuon: its Newton-Schulz GEMMs (5 iterations a matrix, 472
+kernels, 31 ms at 2.6x the bf16 floor) and 1300 elementwise kernels. Tuning (PRO 4500, NWC_TUNE=1 + NWC_SEARCH) gains < 3%
+(56.6 -> 55.1 ms).
+
+f32 activations (the default), all 60 runs against the wf/opt2 base: total 9790 -> 9827 ms, i.e. no change beyond
+run-to-run noise (papyrus training 220-267 ms and ssl_heads inference 275-313 ms across repeated runs of either build).
+Kernel time fell where the GEMMs are long-K or few-tile: ssl_heads train 287.7 -> 277.0 ms, villawind train 281.4 -> 258.9,
+timesformer train 61.2 -> 52.0, unet25d train 39.8 -> 30.4, primus train 81.4 -> 76.5, v8in train 76.3 -> 69.4.
+
 ## Against ufsm
 
 ufsm (`~/ufsm`, DESIGN.md) is the hand-written CUDA trainer these nets come from. Same network, same card class:
