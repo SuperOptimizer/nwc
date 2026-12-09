@@ -4,7 +4,7 @@
 #   make examples   build/examples/*
 MCC   ?= $(HOME)/.local/mcc/mcc
 B     ?= build
-CFLAGS := -static -std=c23 -O2 -march=native -ffast-math -g -pthread -D_GNU_SOURCE -MMD -Iinclude -Isrc
+CFLAGS := -static -std=c23 -O2 -march=native -ffast-math -g -pthread -D_GNU_SOURCE -MMD -Iinclude -Isrc -Ithird_party/volcomp
 CUDA  ?= $(dir $(MCC))cuda
 CFLAGS += -isystem $(CUDA)/include
 EXT   ?= $(dir $(MCC))linux-x64/ext
@@ -32,7 +32,7 @@ $(B)/examples/%: examples/%.c $(B)/libnwc.a
 	@mkdir -p $(dir $@)
 	$(MCC) $(CFLAGS) -o $@ $< $(B)/libnwc.a $(LIBS)
 $(B)/src/emit.o $(B)/src/ref.o: src/mxq.inc
-$(B)/src/freeze_files.o: frozen/rt.h frozen/rt.c frozen/main.c src/pool.c lib/data.c include/nt.h include/nt_data.h
+$(B)/src/freeze_files.o: frozen/rt.h frozen/rt.c frozen/main.c src/pool.c lib/data.c include/nt.h include/nt_data.h third_party/volcomp/volcomp.h
 examples: $(EXAMPLES)
 check: $(B)/nwc
 	$(B)/nwc test

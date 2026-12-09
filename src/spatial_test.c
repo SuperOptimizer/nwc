@@ -152,13 +152,19 @@ static int test_sparse_tile(void)
     float *mf = malloc((size_t)(ms[0] * ms[1] * ms[2]) * sizeof *mf);
     for (int64_t i = 0; i < ms[0] * ms[1] * ms[2]; i++) mf[i] = m[i];
     bad |= nt_zarr_write(mz, ms, (int64_t[]){4, 4, 4}, mf) != 0;
-    for (int c = 0; c < 4; c++) {
+    /* also: the dense grid less the empty tiles (part 1's schedule) against tiles placed over the occupied region; batches of
+       tiles (contiguous [B][cin][tile] inputs), with the threshold dropping tiles out of a batch */
+    int64_t grid_run = 0, placed_run = 0;
+    for (int c = 0; c < 7; c++) {
         nt_vol_opts o = d;
         o.dst = got;
-        if (c == 0) o.mask = m, memcpy(o.mask_shape, ms, sizeof ms), o.empty = NT_EMPTY_NET;
-        if (c == 1) o.skip_below = 1, o.empty = NT_EMPTY_NET;
+        if (c == 0 || c == 4 || c == 5) o.mask = m, memcpy(o.mask_shape, ms, sizeof ms), o.empty = NT_EMPTY_NET;
+        if (c == 1 || c == 6) o.skip_below = 1, o.empty = NT_EMPTY_NET;
         if (c == 2) o.mask_zarr = mz, o.empty = NT_EMPTY_NET;
         if (c == 3) o.mask = m, memcpy(o.mask_shape, ms, sizeof ms), o.mask_dilate = -1;
+        if (c == 4) o.grid = 1;
+        if (c == 5) o.batch = 3;
+        if (c == 6) o.batch = 2, o.mask_zarr = mz;
         if (nt_infer_volume(unet, nullptr, &o)) return 1;
         double e = reldiff(dense, got, 2 * V);
         if (c == 3) {   /* zero mode: outputs at the blob's voxels are the dense ones (their tiles all run), and some are 0 */
@@ -170,10 +176,15 @@ static int test_sparse_tile(void)
             }
             bad |= !z;
         }
-        static const char *const what[4] = {"host mask", "threshold", "zarr mask", "host mask, no dilation, zeros"};
-        printf("  %s: %lld of %lld tiles skipped: vs dense %.1e\n", what[c], (long long)o.tiles_skipped, (long long)o.ntiles, e);
-        bad |= !(e <= 1e-5) || o.tiles_skipped < o.ntiles / 2 || o.tiles_skipped == o.ntiles;
+        if (c == 0) placed_run = o.tiles_run;
+        if (c == 4) grid_run = o.tiles_run;
+        static const char *const what[7] = {"host mask", "threshold", "zarr mask", "host mask, no dilation, zeros", "host mask, dense grid",
+                                            "host mask, batches of 3", "zarr mask + threshold, batches of 2"};
+        printf("  %s: %lld tiles run (a %lld-tile grid)%s: vs dense %.1e\n", what[c], (long long)o.tiles_run, (long long)o.ntiles,
+               o.stored ? ", stored" : "", e);
+        bad |= !(e <= 1e-5) || o.tiles_skipped < o.ntiles / 2 || o.tiles_skipped == o.ntiles || !o.stored;
     }
+    bad |= placed_run > grid_run;
     /* block-sparse tiles: the same on the reference */
     if (bk != BK_REF) {
         float *rf = malloc((size_t)(2 * V) * sizeof *rf);
