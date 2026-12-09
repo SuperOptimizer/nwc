@@ -560,7 +560,7 @@ int main(int argc, char **argv)
     if (train) cfg.in[0] *= nt_devices();   /* NWC_DEVICES=n: n replicas, each at the net's batch */
     int64_t n = 1, no = 0;
     for (int i = 0; i < cfg.rank; i++) n *= cfg.in[i];
-    float *x = malloc((size_t)n * sizeof *x), *y = nullptr, *t = nullptr;
+    float *x = nt_host_alloc((size_t)n * sizeof *x), *y = nullptr, *t = nullptr;   /* (page-locked: uploaded and downloaded in place) */
     int32_t *lab = nullptr;
     nt_opt o = {0};
     double *ts = malloc(sizeof(double) * (size_t)(steps + warm)), loss = 0, first = 0;
@@ -590,12 +590,12 @@ int main(int argc, char **argv)
         const double t0 = now();
         nt_step_begin();
         NP.k = 0;
-        nt X = (train ? nt_input_split : nt_input)(NT_F32, cfg.rank, cfg.in, x);
+        nt X = (train ? nt_input_split : nt_input_ref)(NT_F32, cfg.rank, cfg.in, x);
         nt Y = net_forward(X, train);
         if (!no) {
             yr = nt_rank(Y), no = nt_numel(Y);
             for (int i = 0; i < yr; i++) ys[i] = nt_dim(Y, i);
-            y = malloc((size_t)no * sizeof *y), t = malloc((size_t)no * sizeof *t);
+            y = nt_host_alloc((size_t)no * sizeof *y), t = malloc((size_t)no * sizeof *t);
             for (int64_t i = 0; i < no; i++) t[i] = (float)(rng(&s) >> 63);
         }
         float l = 0;

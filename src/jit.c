@@ -338,7 +338,40 @@ void nwc_jit_free_node(nt_node *t)
         else free(t->xbuf);
         t->xbuf = nullptr;
     }
-    nwc_raw_free(t->raw), t->raw = nullptr;
+    if (!t->rawref) nwc_raw_free(t->raw);
+    t->raw = nullptr;
+}
+
+/* nt_host_alloc's blocks (page-locked on the GPU): a destination inside one takes the device's copy directly */
+typedef struct { char *p; size_t n; int pinned; } hblk;
+static hblk *hbs;
+static int nhb, caphb;
+void *nt_host_alloc(size_t n)
+{
+    hblk h = {nullptr, n ? n : 1, 0};
+    if (nwc_backend() == BK_GPU && !cudaMallocHost((void **)&h.p, h.n)) h.pinned = 1;
+    else h.p = malloc(h.n);
+    if (!h.p) nwc_fail("nt_host_alloc: out of memory (%zu bytes)", n);
+    if (nhb == caphb) hbs = realloc(hbs, (size_t)(caphb = caphb ? 2 * caphb : 8) * sizeof *hbs);
+    hbs[nhb++] = h;
+    return h.p;
+}
+void nt_host_free(void *p)
+{
+    for (int i = 0; i < nhb; i++)
+        if (hbs[i].p == p) {
+            if (hbs[i].pinned) cudaFreeHost(p);
+            else free(p);
+            hbs[i] = hbs[--nhb];
+            return;
+        }
+    free(p);
+}
+static int host_pinned(const void *p, size_t n)
+{
+    for (int i = 0; i < nhb; i++)
+        if (hbs[i].pinned && (const char *)p >= hbs[i].p && (const char *)p + n <= hbs[i].p + hbs[i].n) return 1;
+    return 0;
 }
 
 /* the live and the idle input buffers; idle ones are kept up to 1 GiB in all, or the most ever live at once (a step's inputs:
@@ -2224,7 +2257,10 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
         const jroot *r = &p->root[i];
         const jslot *q = &p->slot[r->slot];
         const size_t bytes = (size_t)q->numel * esize(q->dt);
-        if (r->kind == 0 && bk == BK_GPU && out_big(p, r)) download_big(B[r->slot], p->ostage[i], q->dt, q->numel, dst[i]);
+        if (r->kind == 0 && bk == BK_GPU && out_big(p, r) && q->dt == NT_F32 && host_pinned(dst[i], bytes)) {   /* (nt_host_alloc) */
+            ck(cudaMemcpyAsync(dst[i], B[r->slot], bytes, cudaMemcpyDeviceToHost, gstream), "output download");
+            ck(cudaStreamSynchronize(gstream), "output download");
+        } else if (r->kind == 0 && bk == BK_GPU && out_big(p, r)) download_big(B[r->slot], p->ostage[i], q->dt, q->numel, dst[i]);
         else if (r->kind == 0) to_float(bk == BK_GPU ? p->ostage[i] : B[r->slot], q->dt, q->numel, dst[i]);
         else if (r->kind == 2 && bk != BK_GPU) {
             nt_node *t = roots[i];

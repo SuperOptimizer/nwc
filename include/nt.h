@@ -42,6 +42,11 @@ void nt_free_all(void);    /* frees everything, parameters included */
 
 /* ---- leaves ---- */
 nt nt_input(nt_dtype, int rank, const int64_t *shape, const void *data);   /* data: float, int32_t or uint8_t; copied */
+nt nt_input_ref(nt_dtype, int rank, const int64_t *shape, const void *data);   /* not copied: unchanged until the step ends */
+/* page-locked host memory on the GPU (else malloc): nt_input_ref uploads straight from it, a large f32 nt_out downloads
+   straight into it (no staging copy, which a host's memory bandwidth bounds) */
+void *nt_host_alloc(size_t bytes);
+void nt_host_free(void *);
 nt nt_param(const char *name, int rank, const int64_t *shape);             /* real, persistent, zero; trainable */
 nt nt_state(const char *name, int rank, const int64_t *shape);             /* real, persistent, zero; not trainable */
 void nt_param_set(nt p, const float *data);                                /* host values into a parameter or state */

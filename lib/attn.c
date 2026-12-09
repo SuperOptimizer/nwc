@@ -41,17 +41,16 @@ nt nt_rope3(nt x, const float *pos, double base)
     const int r = nt_rank(x);
     const int64_t S = nt_dim(x, r - 3), hd = nt_dim(x, -1), per = hd / 3, np = per / 2;
     if (hd % 6) nwc_fail("nt_rope3: head dim %lld not a multiple of 6", (long long)hd);
-    float *cs = malloc(sizeof(float) * S * hd * 2), *sn = cs + S * hd;
-    for (int64_t t = 0; t < S; t++)
-        for (int a = 0; a < 3; a++)
-            for (int i = 0; i < np; i++) {
-                const double ang = pos[3 * t + a] * pow(base, -(double)i / np);
-                const int64_t o = t * hd + a * per + 2 * i;
-                cs[o] = cs[o + 1] = (float)cos(ang);
-                sn[o] = -(float)sin(ang), sn[o + 1] = (float)sin(ang);
-            }
-    nt c = nt_input(NT_F32, 3, (int64_t[]){S, 1, hd}, cs), s = nt_input(NT_F32, 3, (int64_t[]){S, 1, hd}, sn);
-    free(cs);
+    /* the angles on the device: pos [S][3] (small) times each dim's frequency, cos and sin computed where they are used
+       (was cos / sin tables of S x hd made on the host and uploaded every call: dinovol's 4101 tokens, 50 ms a step of host
+       time and 38 MB of uploads) */
+    float *fr = malloc(sizeof(float) * (size_t)hd * 2), *sg = fr + hd;
+    for (int64_t j = 0; j < hd; j++) fr[j] = (float)pow(base, -(double)(j % per / 2) / np), sg[j] = j & 1 ? 1.f : -1.f;
+    nt P = nt_input(NT_F32, 3, (int64_t[]){S, 3, 1}, pos);
+    nt F = nt_input(NT_F32, 1, (int64_t[]){hd}, fr), G = nt_input(NT_F32, 1, (int64_t[]){hd}, sg);
+    free(fr);
+    nt ang = nt_mul(nt_reshape(nt_expand(P, 3, (int64_t[]){S, 3, per}), 3, (int64_t[]){S, 1, hd}), F);
+    nt c = nt_cos(ang), s = nt_mul(nt_sin(ang), G);
     int64_t sh[NT_MAXDIM], fl[NT_MAXDIM];
     for (int i = 0; i < r; i++) sh[i] = fl[i] = nt_dim(x, i);
     sh[r - 1] = hd / 2, sh[r] = 2;

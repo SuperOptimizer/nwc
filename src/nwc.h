@@ -63,6 +63,7 @@ typedef struct nt_node {
     int gneed;                /* grad.c: 1 when the node depends on a tensor a gradient is asked for */
     int lix;                  /* lower.c: the node's index in the graph being lowered, -1 outside it */
     void *raw;                /* INPUT: the host data in its own type */
+    int rawref;               /* INPUT: raw is the caller's (nt_input_ref), not freed */
     float *hbuf;              /* PARAM: the CPU backend's copy */
     void *dbuf;               /* PARAM: the GPU backend's copy */
     int fresh;                /* PARAM: which copies are current: NWC_F_VAL | NWC_F_H | NWC_F_D */
