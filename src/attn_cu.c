@@ -209,14 +209,32 @@ static void value(sbuf *b, const kern *k, int root, const char *dst, int ind)
 static void stage(sbuf *b, const kern *k, int root, const char *sm, int st, int cp, int64_t cols, const char *r0, int64_t n, const char *rv,
                   const char *cv, int ind)
 {
-    sb(b, "%*sfor (int e = threadIdx.x; e < %d; e += 128) {\n", ind, "", 64 * cp / 2);
-    sb(b, "%*s    const int r = e / %d, c = e %% %d * 2;\n%*s    const int64_t %s = %s + r;\n", ind, "", cp / 2, cp / 2, ind, "", rv, r0);
-    sb(b, "%*s    float x0 = 0.0f, x1 = 0.0f;\n%*s    if (%s < %lldll) {\n", ind, "", ind, "", rv, (long long)n);
-    sb(b, "%*s        if (c < %lld) {\n%*s            const int64_t %s = c;\n", ind, "", (long long)cols, ind, "", cv);
-    value(b, k, root, "x0 =", ind + 12);
-    sb(b, "%*s        }\n%*s        if (c + 1 < %lld) {\n%*s            const int64_t %s = c + 1;\n", ind, "", ind, "", (long long)cols, ind, "", cv);
-    value(b, k, root, "x1 =", ind + 12);
-    sb(b, "%*s        }\n%*s    }\n%*s    *(uint32_t *)(%s + r * %d + c) = fa_pk(x0, x1);\n%*s}\n", ind, "", ind, "", ind, "", sm, st, ind, "");
+    /* unrolled, every value loaded before any is stored (the loads' latencies overlap) */
+    const int N = 64 * cp / 2, U = (N + 127) / 128;
+    sb(b, "%*s{\n", ind, "");
+    for (int u = 0; u < U; u++) {
+        sb(b, "%*s    float sx%d_0 = 0.0f, sx%d_1 = 0.0f;\n%*s    {\n", ind, "", u, u, ind, "");
+        sb(b, "%*s        const int e = threadIdx.x + %d, r = e / %d, c = e %% %d * 2;\n%*s        const int64_t %s = %s + r;\n", ind, "", 128 * u, cp / 2,
+           cp / 2, ind, "", rv, r0);
+        sb(b, "%*s        if (", ind, "");
+        if ((u + 1) * 128 > N) sb(b, "e < %d && ", N);
+        sb(b, "%s < %lldll) {\n", rv, (long long)n);
+        sb(b, "%*s            if (c < %lld) {\n%*s                const int64_t %s = c;\n", ind, "", (long long)cols, ind, "", cv);
+        char d[32];
+        snprintf(d, sizeof d, "sx%d_0 =", u);
+        value(b, k, root, d, ind + 16);
+        sb(b, "%*s            }\n%*s            if (c + 1 < %lld) {\n%*s                const int64_t %s = c + 1;\n", ind, "", ind, "", (long long)cols, ind, "",
+           cv);
+        snprintf(d, sizeof d, "sx%d_1 =", u);
+        value(b, k, root, d, ind + 16);
+        sb(b, "%*s            }\n%*s        }\n%*s    }\n", ind, "", ind, "", ind, "");
+    }
+    for (int u = 0; u < U; u++) {
+        sb(b, "%*s    { const int e = threadIdx.x + %d; ", ind, "", 128 * u);
+        if ((u + 1) * 128 > N) sb(b, "if (e < %d) ", N);
+        sb(b, "*(uint32_t *)(%s + e / %d * %d + e %% %d * 2) = fa_pk(sx%d_0, sx%d_1); }\n", sm, cp / 2, st, cp / 2, u, u);
+    }
+    sb(b, "%*s}\n", ind, "");
 }
 
 static void header(sbuf *b, const jprog *p, int ki, int nthr)
@@ -433,10 +451,22 @@ static void bwd_qtile(sbuf *b, const kern *k, const aplan *c, int ind)
     sb(b, "%*s{\n%*s    const int r = threadIdx.x >> 1;\n%*s    const int64_t v1 = i0 + r;\n%*s    float ls = 1e30f, ds = 0.f;\n", ind, "", ind, "", ind, "",
        ind, "");
     sb(b, "%*s    if (v1 < %lldll) {\n", ind, "", (long long)c->Sq);
-    sb(b, "%*s        for (int64_t v4 = threadIdx.x & 1; v4 < %lldll; v4 += 2) {\n%*s            float x, y;\n", ind, "", (long long)c->Dv, ind, "");
-    value(b, k, k->at[6], "x =", ind + 12);
-    value(b, k, k->at[4], "y =", ind + 12);
-    sb(b, "%*s            ds += x * y;\n%*s        }\n%*s        float lse;\n", ind, "", ind, "", ind, "");
+    /* (unrolled, the loads first) */
+    const int U = (int)(c->Dv + 1) / 2;
+    for (int u = 0; u < U; u++) {
+        sb(b, "%*s        float rx%d = 0.f, ry%d = 0.f;\n%*s        {\n%*s            const int64_t v4 = (threadIdx.x & 1) + %d;\n", ind, "", u, u, ind, "",
+           ind, "", 2 * u);
+        if (2 * u + 1 >= c->Dv) sb(b, "%*s            if (v4 < %lldll) {\n", ind, "", (long long)c->Dv);
+        char d[32];
+        snprintf(d, sizeof d, "rx%d =", u);
+        value(b, k, k->at[6], d, ind + 12);
+        snprintf(d, sizeof d, "ry%d =", u);
+        value(b, k, k->at[4], d, ind + 12);
+        if (2 * u + 1 >= c->Dv) sb(b, "%*s            }\n", ind, "");
+        sb(b, "%*s        }\n", ind, "");
+    }
+    for (int u = 0; u < U; u++) sb(b, "%*s        ds += rx%d * ry%d;\n", ind, "", u, u);
+    sb(b, "%*s        float lse;\n", ind, "");
     value(b, k, k->at[5], "lse =", ind + 8);
     sb(b, "%*s        if (lse > -1e30f) ls = lse * 1.44269504f;\n%*s    }\n", ind, "", ind, "");
     sb(b, "%*s    ds += __shfl_xor_sync(0xffffffffu, ds, 1);\n", ind, "");
@@ -694,6 +724,8 @@ static void emit_fwd8(sbuf *b, const jprog *p, int ki, const aplan *c)
    major, P transposed, all f32 in shared memory; the scores and the online softmax (base 2) in registers, a row's 64 keys over
    16 threads (shuffles). (Before, a thread a query row reading k and v from global memory: dinovol's 13829 tokens 36x off the
    FMA floor.) ---- */
+static void stage32(sbuf *b, const kern *k, int root, const char *dst, int st, int R, int c4, int cols, const char *r0, int64_t n,
+                    const char *rv, const char *cv, int tr, int nt, int ind);
 static void emit_fwd32(sbuf *b, const jprog *p, int ki, const splan *c)
 {
     const kern *k = &p->k[ki];
@@ -708,10 +740,7 @@ static void emit_fwd32(sbuf *b, const jprog *p, int ki, const splan *c)
     sb(b, "    const int tx = threadIdx.x & 15, ty = threadIdx.x >> 4;\n");
     sb(b, "    const int64_t v0 = blockIdx.x / %lldll, i0 = blockIdx.x %% %lldll * %d;\n", (long long)c->nqt, (long long)c->nqt, c->QT);
     /* q transposed: element e is row e % QT, column e / QT */
-    sb(b, "    for (int e = threadIdx.x; e < %d; e += %d) {\n        const int r = e %% %d, cc = e / %d;\n", c->QT * c->D4, c->NT, c->QT, c->QT);
-    sb(b, "        const int64_t v1 = i0 + r, v3 = cc;\n        float x = 0.f;\n        if (v1 < %lldll && cc < %d) {\n", (long long)c->Sq, c->D);
-    value(b, k, k->at[0], "x =", 12);
-    sb(b, "        }\n        qt[cc * %d + r] = x;\n    }\n", c->QS);
+    stage32(b, k, k->at[0], "qt", c->QS, c->QT, c->D4, c->D, "i0", c->Sq, "v1", "v3", 1, c->NT, 4);
     for (int i = 0; i < 4; i++) {   /* (scalars: mcc keeps a local array in local memory) */
         sb(b, "    float m%d = -1e30f, l%d = 0.f", i, i);
         for (int j = 0; j < c->NJ; j++) sb(b, ", o%d_%d = 0.f", i, j);
@@ -720,15 +749,9 @@ static void emit_fwd32(sbuf *b, const jprog *p, int ki, const splan *c)
     aplan a = {.Sq = c->Sq, .Sk = c->Sk, .causal = c->causal, .win = c->win, .QT = c->QT};
     key_range(b, &a, "i0", 4);
     sb(b, "    for (int64_t j0 = jlo; j0 < jhi; j0 += 64) {\n        __syncthreads();\n");
-    sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) {\n            const int r = e / %d, cc = e %% %d;\n", 64 * c->D4, c->NT, c->D4, c->D4);
-    sb(b, "            const int64_t v2 = j0 + r, v3 = cc;\n            float x = 0.f;\n            if (v2 < %lldll && cc < %d) {\n", (long long)c->Sk, c->D);
-    value(b, k, k->at[1], "x =", 16);
-    sb(b, "            }\n            kt[r * %d + cc] = x;\n        }\n", c->KS);
-    sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) {\n            const int r = e & 63, cc = e >> 6;\n", 64 * 16 * c->NJ, c->NT);   /* (v transposed) */
-    sb(b, "            const int64_t v2 = j0 + r, v4 = cc;\n            float x = 0.f;\n            if (v2 < %lldll && cc < %d) {\n", (long long)c->Sk,
-       c->Dv);
-    value(b, k, k->at[2], "x =", 16);
-    sb(b, "            }\n            vs[cc * %d + r] = x;\n        }\n        __syncthreads();\n", c->VS);
+    stage32(b, k, k->at[1], "kt", c->KS, 64, c->D4, c->D, "j0", c->Sk, "v2", "v3", 0, c->NT, 8);
+    stage32(b, k, k->at[2], "vs", c->VS, 64, 16 * c->NJ, c->Dv, "j0", c->Sk, "v2", "v4", 1, c->NT, 8);   /* (v transposed) */
+    sb(b, "        __syncthreads();\n");
     static const char xyzw[] = "xyzw";
     for (int i = 0; i < 4; i++) sb(b, "        float s%d_0 = 0.f, s%d_1 = 0.f, s%d_2 = 0.f, s%d_3 = 0.f;\n", i, i, i, i);
     /* 4 head columns at a time: q rows ty * 4 + i, keys tx + 16 j */
@@ -802,14 +825,28 @@ static void emit_fwd32(sbuf *b, const jprog *p, int ki, const splan *c)
 static void stage32(sbuf *b, const kern *k, int root, const char *dst, int st, int R, int c4, int cols, const char *r0, int64_t n,
                     const char *rv, const char *cv, int tr, int nt, int ind)
 {
-    sb(b, "%*sfor (int e = threadIdx.x; e < %d; e += %d) {\n", ind, "", R * c4, nt);
-    if (tr) sb(b, "%*s    const int r = e %% %d, cc = e / %d;\n", ind, "", R, R);
-    else sb(b, "%*s    const int r = e / %d, cc = e %% %d;\n", ind, "", c4, c4);
-    sb(b, "%*s    const int64_t %s = %s + r, %s = cc;\n%*s    float x = 0.f;\n", ind, "", rv, r0, cv, ind, "");
-    sb(b, "%*s    if (%s < %lldll && cc < %d) {\n", ind, "", rv, (long long)n, cols);
-    value(b, k, root, "x =", ind + 8);
-    if (tr) sb(b, "%*s    }\n%*s    %s[cc * %d + r] = x;\n%*s}\n", ind, "", ind, "", dst, st, ind, "");
-    else sb(b, "%*s    }\n%*s    %s[r * %d + cc] = x;\n%*s}\n", ind, "", ind, "", dst, st, ind, "");
+    /* unrolled, every value loaded before any is stored (the loads' latencies overlap); past 32 a thread, in rounds */
+    const int N = R * c4, U = (N + nt - 1) / nt, RU = U > 32 ? 32 : U;
+    sb(b, "%*sfor (int e0 = 0; e0 < %d; e0 += %d) {\n", ind, "", N, RU * nt);
+    for (int u = 0; u < RU; u++) {
+        sb(b, "%*s    float sx%d = 0.f;\n%*s    {\n%*s        const int e = e0 + threadIdx.x + %d;\n", ind, "", u, ind, "", ind, "", nt * u);
+        if (tr) sb(b, "%*s        const int r = e %% %d, cc = e / %d;\n", ind, "", R, R);
+        else sb(b, "%*s        const int r = e / %d, cc = e %% %d;\n", ind, "", c4, c4);
+        sb(b, "%*s        const int64_t %s = %s + r, %s = cc;\n%*s        if (", ind, "", rv, r0, cv, ind, "");
+        if (N % (RU * nt) || (u + 1) * nt > N) sb(b, "e < %d && ", N);
+        sb(b, "%s < %lldll && cc < %d) {\n", rv, (long long)n, cols);
+        char d[32];
+        snprintf(d, sizeof d, "sx%d =", u);
+        value(b, k, root, d, ind + 12);
+        sb(b, "%*s        }\n%*s    }\n", ind, "", ind, "");
+    }
+    for (int u = 0; u < RU; u++) {
+        sb(b, "%*s    { const int e = e0 + threadIdx.x + %d; ", ind, "", nt * u);
+        if (N % (RU * nt) || (u + 1) * nt > N) sb(b, "if (e < %d) ", N);
+        if (tr) sb(b, "%s[e / %d * %d + e %% %d] = sx%d; }\n", dst, R, st, R, u);
+        else sb(b, "%s[e / %d * %d + e %% %d] = sx%d; }\n", dst, c4, st, c4, u);
+    }
+    sb(b, "%*s}\n", ind, "");
 }
 
 /* the base-2 log-sum-exp (1e30 for a row with every key hidden) and rowsum(dO o) of queries r0 + r (nrow of them, tpr threads
