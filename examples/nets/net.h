@@ -549,6 +549,33 @@ static int net_volume(net_cfg cfg, int argc, char **argv)
     return 0;
 }
 
+/* a training step's loss of the output Y of X (its gradients and the optimiser's step added) */
+static nt net_loss_step(const net_cfg *cfg, nt_opt *o, nt X, nt Y, int yr, const int64_t *ys, int64_t no, float *t, int32_t **lab, uint64_t *s)
+{
+    nt L;
+    if (cfg->loss == 3) L = cfg->lossfn(Y, X);
+    else if (cfg->loss == 2) {   /* CE over channel axis 1 */
+        int perm[NT_MAXDIM] = {0}, lr = 0;
+        int64_t ls[NT_MAXDIM];
+        for (int i = 1; i < yr - 1; i++) perm[i] = i + 1;
+        perm[yr - 1] = 1;
+        for (int i = 0; i < yr; i++) if (i != 1) ls[lr++] = ys[i];
+        if (!*lab) {
+            *lab = nt_host_alloc((size_t)(no / ys[1]) * sizeof **lab);
+            for (int64_t i = 0; i < no / ys[1]; i++) (*lab)[i] = (int32_t)(rng(s) % (uint64_t)ys[1]);
+        }
+        L = nt_mean_all(nt_cross_entropy(nt_permute(Y, perm), nt_input_ref(NT_I32, lr, ls, *lab)));
+    } else {
+        nt T = nt_input_ref(NT_F32, yr, ys, t);
+        L = cfg->loss == 1 ? nt_mse(nt_sigmoid(Y), T) : nt_mean_all(nt_sub(softplus(Y), nt_mul(Y, T)));
+    }
+    nt *g = malloc((size_t)NP.ntr * sizeof *g);
+    nt_grad(L, NP.ntr, NP.tr, g);
+    nt_opt_step(o, g);
+    free(g);
+    return L;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "volume")) return net_volume(net_main(), argc, argv);
@@ -577,6 +604,37 @@ int main(int argc, char **argv)
         nt_opt_init(&o, NT_ADAMW, NP.ntr, NP.tr);
         o.lr = cfg.lr > 0 ? cfg.lr : 1e-4;
     }
+    /* NET_PRETRAIN=n (inference): n f32 training steps of the net on its random data first, so that the weights inferred with
+       (and NWC_PREC's A/B against f32) are trained ones, not a random init's (whose GroupNorm U-Nets amplify any rounding) */
+    const int pre = !train && getenv("NET_PRETRAIN") ? atoi(getenv("NET_PRETRAIN")) : 0;
+    if (pre > 0) {
+        char *pe = getenv("NWC_PREC") ? strdup(getenv("NWC_PREC")) : nullptr;
+        setenv("NWC_PREC", "f32", 1);
+        nt_opt_init(&o, NT_ADAMW, NP.ntr, NP.tr);
+        o.lr = cfg.lr > 0 ? cfg.lr : 1e-4;
+        float *pt = nullptr, pl = 0, p0 = 0;
+        int32_t *plab = nullptr;
+        int64_t pno = 0, pys[NT_MAXDIM];
+        int pyr = 0;
+        for (int it = 0; it < pre; it++) {
+            for (int64_t i = 0; i < n; i++) x[i] = (float)((double)(rng(&s) >> 11) / 9007199254740992.0 * 2 - 1);
+            nt_step_begin();
+            NP.k = 0;
+            nt X = nt_input_ref(NT_F32, cfg.rank, cfg.in, x), Y = net_forward(X, 1);
+            if (!pno) {
+                pyr = nt_rank(Y), pno = nt_numel(Y);
+                for (int i = 0; i < pyr; i++) pys[i] = nt_dim(Y, i);
+                pt = nt_host_alloc((size_t)pno * sizeof *pt);
+                for (int64_t i = 0; i < pno; i++) pt[i] = (float)(rng(&s) >> 63);
+            }
+            nt_out(net_loss_step(&cfg, &o, X, Y, pyr, pys, pno, pt, &plab, &s), &pl);
+            nt_step_end();
+            if (!it) p0 = pl;
+        }
+        fprintf(stderr, "net %s: pretrained %d steps, loss %.5f -> %.5f\n", NET_NAME, pre, p0, pl);
+        if (pe) setenv("NWC_PREC", pe, 1), free(pe);
+        else unsetenv("NWC_PREC");
+    }
     /* NET_SAME=1 (inference): every step the same input, the output's largest difference to the first step's printed
        (repeatability: 0 when every kernel reduces in a fixed order), NET_DUMP=file writes it; NET_XMEAN=m: the input's mean m (uniform in m +- 1) */
     const int same = getenv("NET_SAME") && strcmp(getenv("NET_SAME"), "0") && !train;
@@ -599,30 +657,8 @@ int main(int argc, char **argv)
             for (int64_t i = 0; i < no; i++) t[i] = (float)(rng(&s) >> 63);
         }
         float l = 0;
-        if (train) {
-            nt L;
-            if (cfg.loss == 3) L = cfg.lossfn(Y, X);
-            else if (cfg.loss == 2) {   /* CE over channel axis 1 */
-                int perm[NT_MAXDIM] = {0}, lr = 0;
-                int64_t ls[NT_MAXDIM];
-                for (int i = 1; i < yr - 1; i++) perm[i] = i + 1;
-                perm[yr - 1] = 1;
-                for (int i = 0; i < yr; i++) if (i != 1) ls[lr++] = ys[i];
-                if (!lab) {
-                    lab = nt_host_alloc((size_t)(no / ys[1]) * sizeof *lab);
-                    for (int64_t i = 0; i < no / ys[1]; i++) lab[i] = (int32_t)(rng(&s) % (uint64_t)ys[1]);
-                }
-                L = nt_mean_all(nt_cross_entropy(nt_permute(Y, perm), nt_input_ref(NT_I32, lr, ls, lab)));
-            } else {
-                nt T = nt_input_ref(NT_F32, yr, ys, t);
-                L = cfg.loss == 1 ? nt_mse(nt_sigmoid(Y), T) : nt_mean_all(nt_sub(softplus(Y), nt_mul(Y, T)));
-            }
-            nt *g = malloc((size_t)NP.ntr * sizeof *g);
-            nt_grad(L, NP.ntr, NP.tr, g);
-            nt_opt_step(&o, g);
-            free(g);
-            nt_out(L, &l);
-        } else nt_out(Y, y);
+        if (train) nt_out(net_loss_step(&cfg, &o, X, Y, yr, ys, no, t, &lab, &s), &l);
+        else nt_out(Y, y);
         if (getenv("NET_DRY")) {   /* the graph builds: report and stop */
             printf("net %s dry: %.2fM params, output", NET_NAME, (double)NP.count / 1e6);
             for (int i = 0; i < yr; i++) printf(" %lld", (long long)ys[i]);

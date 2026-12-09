@@ -351,6 +351,74 @@ static double qerr(const nt_node *s, const float *x, int fmt, int sr)
     return m > 0 ? sqrt(e / m) : 0;
 }
 
+/* ---- estimates of better MX quantisers, from a site's calibration sample (blocks of 32 along axis 1; round to nearest, saturating):
+   the ceil scale (the codecs' rule), the better of the ceil scale and half of it (each block's, by its squared error), a
+   normalised 32-point Walsh-Hadamard rotation of each whole block first (QuaRot-style: folded into a conv's weights, it spreads a
+   block's outliers), and both. Errors relative RMS, as qerr's (the rotation is orthonormal: the same in either domain) ---- */
+static double grid_round(double y, int f4)
+{
+    const double a = fabs(y), sg = y < 0 ? -1 : 1;
+    if (f4) {
+        static const double g[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
+        double b = 0;
+        for (int i = 0; i < 8; i++)
+            if (fabs(a - g[i]) < fabs(a - b)) b = g[i];
+        return sg * b;
+    }
+    if (a >= 448) return sg * 448;
+    int e;
+    frexp(a, &e);
+    e = e - 1 < -6 ? -6 : e - 1;
+    const double st = ldexp(1, e - 3);
+    return sg * fmin(448, nearbyint(a / st) * st);
+}
+static double blk_err(const double *v, int n, int f4, int best, double *out)
+{
+    double am = 0;
+    for (int i = 0; i < n; i++) am = fmax(am, fabs(v[i]));
+    if (am == 0) return 0;
+    const int e = (int)ceil(log2(am / (f4 ? 6.0 : 448.0)));
+    double be = INFINITY;
+    for (int k = 0; k <= best; k++) {
+        const double sc = ldexp(1, e - k);
+        double er = 0;
+        for (int i = 0; i < n; i++) {
+            const double q = grid_round(v[i] / sc, f4) * sc;
+            er += (q - v[i]) * (q - v[i]);
+        }
+        be = fmin(be, er);
+    }
+    (void)out;
+    return be;
+}
+static void fwht32(double *v)
+{
+    for (int h = 1; h < 32; h *= 2)
+        for (int i = 0; i < 32; i += 2 * h)
+            for (int j = i; j < i + h; j++) {
+                const double a = v[j], b = v[j + h];
+                v[j] = a + b, v[j + h] = a - b;
+            }
+    for (int i = 0; i < 32; i++) v[i] *= 0.17677669529663687;   /* 1 / sqrt(32) */
+}
+static void mx_est(const nt_node *s, const float *x, double alt[8])
+{
+    const int64_t C = s->rank > 1 ? s->shape[1] : 1, outer = s->shape[0];
+    int64_t in = 1;
+    for (int i = 2; i < s->rank; i++) in *= s->shape[i];
+    double e[8] = {0}, m = 0, v[32];
+    for (int64_t o = 0; o < outer; o++)
+        for (int64_t p = 0; p < in; p++)
+            for (int64_t c0 = 0; c0 < C; c0 += 32) {
+                const int n = C - c0 < 32 ? (int)(C - c0) : 32;
+                for (int i = 0; i < n; i++) v[i] = x[(o * C + c0 + i) * in + p], m += v[i] * v[i];
+                for (int f = 0; f < 2; f++) e[4 * f] += blk_err(v, n, f, 0, nullptr), e[4 * f + 1] += blk_err(v, n, f, 1, nullptr);
+                if (n == 32) fwht32(v);
+                for (int f = 0; f < 2; f++) e[4 * f + 2] += blk_err(v, n, f, 0, nullptr), e[4 * f + 3] += blk_err(v, n, f, 1, nullptr);
+            }
+    for (int i = 0; i < 8; i++) alt[i] = m > 0 ? sqrt(e[i] / m) : 0;
+}
+
 static char *dupas(const char *s) { return strcpy(malloc(strlen(s) + 1), s); }
 
 /* the trial graph: kind 2 (nt_read) as plain outputs, every output into a buffer of its own; outputs first (the A/B compares
@@ -425,6 +493,7 @@ void nwc_prec_calibrate(trial *T, nt_node *const *rr, site *S, int ns)
         const float *x = sv[i];
         site *s = &S[i];
         if (!s->t) continue;
+        if (getenv("NWC_PREC_EST") && strcmp(getenv("NWC_PREC_EST"), "0")) mx_est(smp[i], x, s->alt);   /* (the estimates: NWC_PREC_EST=1) */
         if (s->kind == S_W) {   /* e4m3 / e2m1 per 32 input channels (the block-scaled mma's) */
             s->err[1] = qerr(smp[i], x, NT_FMT_BF16, 0), s->err[2] = qerr(smp[i], x, NT_FMT_MX8, 0);
             s->err[3] = qerr(smp[i], x, NT_FMT_MX4, 0);
@@ -450,8 +519,14 @@ void nwc_prec_cands(const site *S, int ns, const char *head, char *cand[NWC_PREC
             const site *s = &S[i];
             const int g = s->kind == S_GRAD || s->kind == S_SGRAD;
             if (head && head[i]) { cand[c][i] = s->kind == S_W ? 'b' : 'f'; continue; }
+            if (c >= 5) {   /* the post-norm operands only: stored tensors f32, the staged norm + activation fp8 (5) or mx4 (6) */
+                const int l = s->kind == S_ACT || s->kind == S_GRAD ? 0 : s->kind == S_SGRAD ? 2 : c == 5 ? 2 : 3;
+                const int m = lvl(s->kind == S_W && s->p == 'b' ? 'b' : s->p) < l ? lvl(s->p) : l;
+                cand[c][i] = s->kind == S_W ? (m >= 3 ? '4' : m == 2 ? '8' : 'b') : m == 1 ? 'f' : lvc[m];
+                continue;
+            }
             if (s->kind == S_W) { cand[c][i] = c == 2 ? 'b' : c < 2 && s->p == '4' ? '8' : s->p; continue; }   /* (fp4 uncapped) */
-            /* caps: 0 bf16, 1 fp8, 2 fp8 with bf16 weights, 3 gradients at fp8, 4 none */
+            /* caps: 0 bf16, 1 fp8, 2 fp8 with bf16 weights, 3 gradients at fp8, 4 none; 5, 6 above */
             const int cap = c == 0 ? 1 : c <= 2 ? 2 : c == 3 && g ? 2 : 3;
             const int l = lvl(s->p) < cap ? lvl(s->p) : cap;
             cand[c][i] = (s->kind == S_SACT || s->kind == S_SGRAD) && l == 1 ? 'f' : lvc[l];
@@ -562,9 +637,11 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
        fewest bits within accuracy, whatever today's kernels make of them); time: the fastest passing, a candidate A/B'd only
        when 3% faster than the best so far */
     const int bits = pick_bits();
-    static const int ob[NWC_PREC_NC] = {4, 3, 1, 2, 0};
+    static const int ob[NWC_PREC_NC] = {4, 3, 1, 6, 2, 5, 0};
+    const char *ae = getenv("NWC_PREC_ALL");   /* (1: every candidate A/B'd, bf16's deviation reported beside the choice) */
+    const int all = ae && *ae && strcmp(ae, "0");
     int won = 0;
-    for (int ci = 0; ci < NWC_PREC_NC && !(bits && won); ci++) {
+    for (int ci = 0; ci < NWC_PREC_NC && !(bits && won && !all); ci++) {
         const int c = bits ? ob[ci] : ci;
         int dup = !strcmp(cand[c], ref);
         for (int dj = 0; dj < ci; dj++) dup |= !strcmp(cand[c], cand[bits ? ob[dj] : dj]);
@@ -572,9 +649,9 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
         p = build_as(T, cand[c]);
         const double t = time_as(T, p, cand[c]);
         double d = -1;
-        if (bits || t < 0.97 * best) {
+        if (bits || all || t < 0.97 * best) {
             d = nwc_ptrial_dev(T, p, nullptr, cand[c]);
-            if (d <= lim) best = t, bdev = d, free(win), win = dupas(cand[c]), won = 1;
+            if (d <= lim && (bits ? !won : t < 0.97 * best)) best = t, bdev = d, free(win), win = dupas(cand[c]), won = 1;
         }
         nwc_jit_drop(p);
         if (vb) {
@@ -587,8 +664,9 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
     if (vb) {
         for (int i = 0; i < ns; i++) {
             char sh[64];
-            fprintf(stderr, "nwc prec: site %d %-6s %-16s err bf16 %.4f fp8 %.4f mx4 %.4f -> %c%s\n", i + 1, skn[S[i].kind],
-                    nwc_shape_str(S[i].kind == S_W ? S[i].t->in[1] : S[i].t, sh, sizeof sh), S[i].err[1], S[i].err[2], S[i].err[3], win[i], head[i] ? " (head)" : "");
+            fprintf(stderr, "nwc prec: site %d %-6s %-16s err bf16 %.4f fp8 %.4f mx4 %.4f -> %c%s est fp8 %.4f %.4f %.4f %.4f mx4 %.4f %.4f %.4f %.4f\n", i + 1, skn[S[i].kind],
+                    nwc_shape_str(S[i].kind == S_W ? S[i].t->in[1] : S[i].t, sh, sizeof sh), S[i].err[1], S[i].err[2], S[i].err[3], win[i], head[i] ? " (head)" : "",
+                    S[i].alt[0], S[i].alt[1], S[i].alt[2], S[i].alt[3], S[i].alt[4], S[i].alt[5], S[i].alt[6], S[i].alt[7]);
         }
         int cnt[5][4] = {{0}};
         for (int i = 0; i < ns; i++) cnt[S[i].kind][lvl(win[i])]++;
