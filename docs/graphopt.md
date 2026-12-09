@@ -19,7 +19,10 @@ extraction), Ruler (Nandi et al., OOPSLA 2021: rule-set pruning by e-graph deriv
 2. **Saturation** (`eg_run`): every generated rule (both directions, matching on the class's nodes, egg-style backoff: a
    rule matching more than 4000 << bans times is banned for 2^bans rounds), then the hand rules, then constant folding, a
    rebuild; until saturated, `NWC_GRAPHOPT_ROUNDS` (8), `NWC_GRAPHOPT_NODES` (6 x the graph + 2000) or half of
-   `NWC_GRAPHOPT_MS` (4000).
+   `NWC_GRAPHOPT_MS` (4000). The budgets' milliseconds are of work, not time (egraph.c `nwc_gopt_ms`: matching steps,
+   rebuilt nodes, classes a cost walks, kernels lowered; `NWC_GRAPHOPT_UPMS` units a millisecond, about one on a laptop
+   CPU), so a graph gets the same plan on a loaded machine as on an idle one; the wall clock moves it on only past 8x.
+   `NWC_GRAPHOPT_WALL=1`: the wall clock, as before (a weight gradient's GEMM form or its conv varied run to run).
 3. **Extraction**: greedy by tree cost (each node's own roofline time + a launch for kernel ops, elementwise and movement
    ops ~free since lower.c fuses them), then local search on the DAG cost: the graph's kernels as lower.c would form them
    (kernel ops, roots, multi-user elementwise nodes that read more than they write, GEMM-lowered operands materialised;

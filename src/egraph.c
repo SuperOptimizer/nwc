@@ -7,12 +7,34 @@
 #include <time.h>
 #include "egraph.h"
 
-static double now_ms(void)
+static double wall_ms(void)
 {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec * 1e3 + (double)t.tv_nsec * 1e-6;
 }
+/* The graph optimiser's clock (its budgets, NWC_GRAPHOPT_MS): work done, not time, so the same graph gets the same search
+   and the same plan on a loaded machine as on an idle one (a wall-clock budget made the extraction, a weight gradient's
+   GEMM form or its conv, vary run to run). Units: pattern-matching steps, e-nodes rebuilt, e-classes a cost walks, kernels
+   lowered, weighted; NWC_GRAPHOPT_UPMS (300000) of them a "millisecond" (about one on a laptop CPU). The wall clock past 8x the
+   work's time moves it on all the same (a far slower machine still ends). NWC_GRAPHOPT_WALL=1: the wall clock. */
+long long nwc_gopt_work;
+double nwc_gopt_ms(void)
+{
+    static int wall = -1;
+    static double upms, w0;
+    if (wall < 0) {
+        const char *e = getenv("NWC_GRAPHOPT_WALL"), *u = getenv("NWC_GRAPHOPT_UPMS");
+        wall = e && strcmp(e, "0");
+        upms = u && atof(u) > 0 ? atof(u) : 300000;
+        w0 = wall_ms();
+    }
+    const double w = wall_ms() - w0;
+    if (wall) return w;
+    const double v = (double)nwc_gopt_work / upms;
+    return v > w / 8 ? v : w / 8;
+}
+#define now_ms nwc_gopt_ms
 static void *xrealloc(void *p, size_t n)
 {
     p = realloc(p, n ? n : 1);
@@ -437,6 +459,7 @@ int eg_union(eg *g, int a, int b)
    the classes' node and user lists, and the analyses to a fixed point */
 void eg_rebuild(eg *g)
 {
+    nwc_gopt_work += 4LL * g->nn;
     for (int round = 0; round < 64; round++) {
         ht_reset(g);
         int merged = 0;
@@ -617,6 +640,7 @@ static int try_node(eg *g, const gpat *p, int ni, goal *st, int top, gbind *b, m
 }
 static int solve(eg *g, goal *st, int top, gbind *b, mctx *M)
 {
+    nwc_gopt_work += 16;
     if (--M->budget < 0) return 1;
     if (!top) return M->fn(g, M->root, b, M->ctx);
     const goal gl = st[--top];
@@ -674,6 +698,7 @@ static int free_shape(const gpat *p) { return p->op == GP_BC || p->op == GP_FILL
 static int64_t clen(int64_t in, int k, int s, int p, int d) { return (in + 2 * p - d * (k - 1) - 1) / s + 1; }
 int eg_build(eg *g, const gpat *p, gbind *b, int rule, const int64_t *expect, int erank)
 {
+    nwc_gopt_work += 64;
     if (p->op == GP_VAR) return b->cls[p->var] >= 0 ? eg_find(g, b->cls[p->var]) : -1;
     if (p->op == GP_FILL) {
         if (!expect) return -1;

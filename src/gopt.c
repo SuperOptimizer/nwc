@@ -58,7 +58,10 @@ int gp_rules(const grule **out)
     return n;
 }
 
-static double now_ms(void)
+double nwc_gopt_ms(void);   /* (egraph.c: work done, not time) */
+extern long long nwc_gopt_work;
+#define now_ms nwc_gopt_ms
+static double wall_now_ms(void)
 {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -712,6 +715,7 @@ static int direct_conv(eg *g, const enode *n)
 static double dag_cost(eg *g, const int *choice, int nr, const int *roots, int *nkern)
 {
     const int nc = g->nc;
+    nwc_gopt_work += nc;
     int *st = malloc((size_t)nc * sizeof *st), *ord = malloc((size_t)nc * sizeof *ord), *stk = malloc((size_t)(8 * nc + 8) * sizeof *stk);
     int *users = calloc((size_t)nc, sizeof *users);
     char *mat = calloc((size_t)nc, 1);
@@ -1175,6 +1179,7 @@ static double lowered_cost(int nr, nt_node *const *roots, const int *kinds, nt_n
     jprog *p = nwc_lower(nr, roots, kinds, targets, nwc_backend(), key, 0);
     nwc_plan_nobudget = 0;
     free(key);
+    nwc_gopt_work += 60000LL * p->nk;   /* (a lowering: ~0.2 ms a kernel) */
     double t = 0;
     for (int i = 0; i < p->nk; i++) {
         const kern *k = &p->k[i];
@@ -1252,7 +1257,8 @@ static void hand_on(hctx *H)
 /* the search: e-graph, saturation, extraction; a plan (empty: keep the graph) */
 static plan *optimise(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets)
 {
-    const double t0 = now_ms(), budget = envf("NWC_GRAPHOPT_MS", 4000);
+    const double t0 = now_ms(), budget = envf("NWC_GRAPHOPT_MS", 4000), tw0 = wall_now_ms();
+    const long long u0 = nwc_gopt_work;
     roof_init();
     eg *g = eg_new();
     void *memo_ = eg_memo_new();
@@ -1367,7 +1373,7 @@ static plan *optimise(int nr, nt_node *const *roots, const int *kinds, nt_node *
             if (fired[i]) fprintf(stderr, " %s x%d;", R[i].name, fired[i]);
         fprintf(stderr, "\n");
     }
-    snprintf(last_report, sizeof last_report, "%s; search %.0f ms", rep, now_ms() - t0);
+    snprintf(last_report, sizeof last_report, "%s; search %.0f ms of work (%.0f ms, %lld units)", rep, now_ms() - t0, wall_now_ms() - tw0, nwc_gopt_work - u0);
     free(im.k), free(im.v), free(gch), free(och), free(ech), free(tch), free(rc), free(fired), free(ban);
     ban = nullptr;
     eg_free(g);
