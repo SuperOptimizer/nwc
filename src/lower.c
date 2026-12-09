@@ -514,7 +514,11 @@ static int dconv_ok(const lw *L, const nt_node *t)
     if (t->cv[10] != 3 || t->cv[9] != 1) return 0;
     if (L->sched & (t->op == OP_CONV_BWD_WEIGHT ? SC_GEMM_WG : SC_GEMM_FWD)) return 0;
     const nt_node *W = t->op == OP_CONV_BWD_WEIGHT ? t : t->in[1];
-    if (t->op != OP_CONV_BWD_WEIGHT && !getenv("NWC_DCONV_ANY")) {
+    /* (not under NWC_ACT=fp8 / mx4: the GEMM decodes the stored operand an element at a time, the direct conv reads it onto
+       the block-scaled mma; ultra 128^3 mx4 on the 5060 Ti 99.5 -> 96.1 ms with its 8^3 / 4^3 convs direct) */
+    const char *ea = getenv("NWC_ACT");
+    const int act8 = ea && (!strcmp(ea, "fp8") || !strcmp(ea, "mx4")) && !nwc_prec_on();
+    if (t->op != OP_CONV_BWD_WEIGHT && !getenv("NWC_DCONV_ANY") && !act8) {
         /* too few voxel tiles to fill the device (a 1024 -> 160 conv at 8^3: 6 blocks, 46x its floor): the GEMM, which splits
            k. Below 8 (256-voxel, 64-channel tiles; RTX PRO 6000: 4-20 within 4% on hecate96, resnet3d_ink at 8 the best of
            16 and 30 by 8-20%); NWC_DCONV_MINTILES sets it */
