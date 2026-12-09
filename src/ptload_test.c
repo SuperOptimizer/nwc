@@ -300,6 +300,14 @@ static int test_pt_load(void)
     nt_param_get(w, v);
     bad |= v[5] != 2 * 0.75f;
     bad |= nt_load_pt(path, "nothing", nullptr) != -1;
+    char *js = nt_pt_json(path, nullptr);   /* the whole pickle as JSON: tensors null */
+    if (getenv("NWC_PT_VERBOSE")) printf("  %s\n", js ? js : "(null)");
+    bad |= !js || strncmp(js, "{\"model\":{\"_orig_mod.lin.weight\":null,", 38) != 0 ||
+           !strstr(js, ",\"step\":7,\"cfg\":{\"lr\":0.001,\"name\":\"x\",\"tup\":[1,2.5,null,true]}}");
+    free(js);
+    js = nt_pt_json(path, "cfg");
+    bad |= !js || strcmp(js, "{\"lr\":0.001,\"name\":\"x\",\"tup\":[1,2.5,null,true]}") != 0;
+    free(js);
     nt_free_all();
     remove(path);
     printf("  %s\n", bad ? "FAIL" : "ok (6 + 1 tensors: f32 / f16 / bf16 / f64, strided, at an offset)");

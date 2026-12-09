@@ -1,5 +1,6 @@
 /* Checkpoints of every persistent tensor (params and optimiser state) by name: nwc's own format and safetensors. */
 #include <ctype.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -409,8 +410,30 @@ static int jmeta(jp *j, nt_opt *tmp, int want)
     return eat(j, '}');
 }
 
-/* one tensor's object {dtype, shape, data_offsets}; fills t (shape) and the offsets */
-static int jtensor(jp *j, entry *t, const char *path, long long off[2])
+/* safetensors dtypes: the floating ones are converted to f32, integer / bool tensors (BatchNorm's num_batches_tracked) skipped */
+enum { ST_F32, ST_F16, ST_BF16, ST_F64, ST_SKIP };
+static int st_dtype(const char *d, int *size)
+{
+    static const struct { const char *n; int k, sz; } T[] = {{"F32", ST_F32, 4}, {"F16", ST_F16, 2}, {"BF16", ST_BF16, 2}, {"F64", ST_F64, 8},
+        {"I64", ST_SKIP, 8}, {"I32", ST_SKIP, 4}, {"I16", ST_SKIP, 2}, {"I8", ST_SKIP, 1}, {"U8", ST_SKIP, 1}, {"BOOL", ST_SKIP, 1},
+        {"U16", ST_SKIP, 2}, {"U32", ST_SKIP, 4}, {"U64", ST_SKIP, 8}};
+    for (size_t i = 0; i < sizeof T / sizeof T[0]; i++)
+        if (!strcmp(d, T[i].n)) return *size = T[i].sz, T[i].k;
+    return -1;
+}
+static float st_f16(uint16_t h)
+{
+    const uint32_t s = (uint32_t)(h >> 15) << 31, e = (h >> 10) & 31, m = h & 1023;
+    float f;
+    if (e == 31) { uint32_t u = s | 0x7f800000u | m << 13; memcpy(&f, &u, 4); return f; }
+    if (e == 0) { f = ldexpf((float)m, -24); return s ? -f : f; }
+    uint32_t u = s | (e + 112) << 23 | m << 13;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+/* one tensor's object {dtype, shape, data_offsets}; fills t (shape), the offsets, the dtype (st_dtype) and its size */
+static int jtensor(jp *j, entry *t, const char *path, long long off[2], int *kind, int *esz)
 {
     char *dtype = nullptr;
     int haveoff = 0, ok = eat(j, '{');
@@ -437,7 +460,7 @@ static int jtensor(jp *j, entry *t, const char *path, long long off[2])
         if (!ok) { free(dtype); return 0; }
     } while (eat(j, ','));
     ok = eat(j, '}') && dtype && haveoff;
-    if (ok && strcmp(dtype, "F32")) {
+    if (ok && (*kind = st_dtype(dtype, esz)) < 0) {
         fprintf(stderr, "nwc: %s: tensor '%s' has unsupported dtype %s\n", path, t->name, dtype);
         ok = 0;
     }
@@ -475,11 +498,23 @@ int nt_load_safetensors_opt(const char *path, nt_opt *o)
             memset(t, 0, sizeof *t);
             t->name = name;
             long long off[2] = {0, 0};
-            if (!jtensor(&j, t, path, off)) goto done;
+            int kind = ST_F32, esz = 4;
+            if (!jtensor(&j, t, path, off, &kind, &esz)) goto done;
             size_t m = 1;
             for (int d = 0; d < t->rank; d++) m *= (size_t)t->shape[d];
-            if (off[0] < 0 || off[1] != off[0] + (long long)(4 * m) || (size_t)off[1] > dlen) goto done;
-            t->data = malloc((m ? m : 1) * 4), memcpy(t->data, data + off[0], 4 * m);
+            if (off[0] < 0 || off[1] != off[0] + (long long)(esz * m) || (size_t)off[1] > dlen) goto done;
+            if (kind == ST_SKIP) { free(name), n--; continue; }
+            t->data = malloc((m ? m : 1) * 4);
+            const unsigned char *q = (const unsigned char *)data + off[0];
+            for (size_t i = 0; i < m; i++) {   /* little-endian */
+                if (kind == ST_F32) memcpy(t->data + i, q + 4 * i, 4);
+                else if (kind == ST_F64) { double v; memcpy(&v, q + 8 * i, 8); t->data[i] = (float)v; }
+                else {
+                    const uint16_t h = (uint16_t)(q[2 * i] | q[2 * i + 1] << 8);
+                    if (kind == ST_F16) t->data[i] = st_f16(h);
+                    else { const uint32_t u = (uint32_t)h << 16; memcpy(t->data + i, &u, 4); }
+                }
+            }
         } while (eat(&j, ','));
     }
     bad = 0;

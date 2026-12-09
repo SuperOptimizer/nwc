@@ -1,0 +1,78 @@
+#pragma once
+/* The ink models of LimeGS/ink-sdk (lib/ink*.c): each of the SDK's adapter families as an nwc net whose parameters carry
+   the checkpoint's state-dict names, and the SDK's inference pipeline around it (depth window and order, intensity scaling,
+   tiling, blending, the forward / reverse / mean maps). docs/nets.md lists the families and their sources;
+   examples/inksdk.c runs a profile on a surface volume and matches it against the SDK's PyTorch output.
+
+   A surface volume is uint8 [D][H][W] (layers, rows, columns) at the profile's scale. Maps are float [H][W] probabilities,
+   0 where the profile writes no prediction (no CT under the pixel, no tile). */
+#include <stdint.h>
+#include "nt.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum { INK_TIMESFORMER, INK_V8IN, INK_CANONICAL, INK_HECATE, INK_INK9UM, INK_STUDIO, INK_NFAM } ink_family;
+enum { INK_FORWARD = 1, INK_REVERSE = 2, INK_BOTH = 3 };
+
+typedef struct {
+    const char *id;         /* the SDK profile id, e.g. "timesformer@gp-scroll1" */
+    ink_family fam;
+    const char *ckpt;       /* the checkpoint, relative to the models directory (the SDK's `ink-sdk fetch` layout) */
+    double um;              /* the scale the profile expects */
+    int depth, tile, stride, batch, direction;
+    int a, b;               /* family-specific: timesformer depth, heads; hecate 24 / 96 (2.4 / 9.6 um) */
+    const int *arch;        /* null: the profile's network; else a family's shrunk variant (tests; lib/ink_<family>.c) */
+} ink_profile;
+
+extern const ink_profile ink_profiles[];
+extern const int ink_nprofiles;
+const ink_profile *ink_profile_find(const char *id);   /* null if unknown */
+const char *ink_family_name(ink_family);
+
+/* a model: the profile's net, its parameters named as the checkpoint's state dict. ckpt: a safetensors or torch file (null:
+   the initialisation, random); batch: tiles a step (0: the profile's). One model at a time: its parameters are nwc's
+   (ink_model_free is nt_free_all). Null on failure (a message on stderr). */
+typedef struct ink_model ink_model;
+ink_model *ink_model_open(const ink_profile *, const char *ckpt, int batch);
+void ink_model_free(ink_model *);
+int64_t ink_model_nparams(const ink_model *);
+/* every tensor set from its name (the tests' weights, as scripts/inksdk_fixture.py sets the PyTorch model's): value i of
+   tensor `name` is ink_synth(name, i) scaled by the tensor's role (below); architecture constants (rotary tables) kept */
+void ink_model_synth(ink_model *);
+double ink_synth(const char *name, int64_t i);   /* in [0, 1): a hash of the name and the index */
+int ink_model_batch(const ink_model *);
+/* the net on one batch of prepared tiles x [batch][1][depth][tile][tile] (the profile's normalisation applied): per-pixel
+   probabilities [batch][tile][tile] (the sigmoid of the logits, brought to the tile as the SDK does) */
+nt ink_forward(ink_model *, nt x);
+
+/* the net on n prepared tiles x [n][depth][tile][tile]: probabilities y [n][tile][tile] (steps of the model's batch, the last
+   padded) */
+void ink_run_tiles(ink_model *, const float *x, int64_t n, float *y);
+double ink_now(void);   /* seconds, monotonic */
+
+/* the SDK pipeline over a surface volume: dir INK_FORWARD / INK_REVERSE / INK_BOTH; fwd / rev [H][W] (either may be null);
+   valid [H][W] (or null): where the SDK marks the map valid. Returns the tiles run, -1 on error. */
+int64_t ink_infer(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid);
+
+/* timing of the last ink_infer: seconds in the steps, on the host around them; tiles, steps */
+typedef struct { double step_s, host_s; int64_t tiles, steps; } ink_stats;
+ink_stats ink_last_stats(void);
+
+/* training (families with a ported recipe: timesformer, v8in, ink9um, studio): one optimiser step of the family's recipe on x [batch][1]
+   [depth][tile][tile] (prepared tiles), labels y [batch][tile][tile] in [0, 1], mask [batch][tile][tile] (1: supervised; null:
+   all; timesformer / v8in take none) at learning rate lr (< 0: -lr times the recipe's); returns the loss before the step (NAN
+   if the family has no recipe). The optimiser state lives in the model.
+   timesformer, v8in (train_timesformer_og.py, the v8-in trainer): 0.5 Dice + 0.5 soft BCE (smoothing 0.25), labels sampled
+   nearest to the net's output, gradient norm clipped to 1, AdamW (timesformer lr 3e-5 wd 0.01, v8in lr 2e-5 wd 1e-6),
+   BatchNorm on batch statistics; no dropout or augmentation.
+   ink9um: the checkpoint config's train.py recipe (lib/ink_ink9um.c). studio: train_softloss.py's soft loss and AdamW (lib/ink_studio.c). */
+double ink_train_step(ink_model *, const float *x, const float *y, const float *mask, double lr);
+/* the pipeline's prepared tile at (y0, x0) of a surface volume, direction INK_FORWARD / INK_REVERSE, into out [depth][tile]
+   [tile]: 1, 0 if the pipeline skips it (no scan), -1 if the family has no such hook or the volume is too thin */
+int ink_prepare_tile(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, float *out);
+
+#ifdef __cplusplus
+}
+#endif
