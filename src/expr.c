@@ -100,6 +100,16 @@ void x_free(xpool *p)
     free(p->x), free(p->ht);
     p->x = nullptr, p->ht = nullptr, p->n = p->cap = p->htcap = 0;
 }
+/* a copy with every node at its index (x_node per node merges equal ones, as a remapped pool can hold, and shifts the
+   references of every node after them) */
+void x_clone(xpool *d, const xpool *s)
+{
+    *d = *s;
+    d->x = malloc(((size_t)s->n + 1) * sizeof *d->x), d->cap = s->n + 1, d->ht = nullptr, d->htcap = 0;
+    if (!d->x) nwc_fail("out of memory");
+    memcpy(d->x, s->x, (size_t)s->n * sizeof *d->x);
+    rehash(d);
+}
 
 int x_cf(xpool *p, double v) { return mk(p, (xn){.k = X_CF, .ty = TY_F, .f = (double)(float)v}); }
 int x_ci(xpool *p, int64_t v) { return mk(p, (xn){.k = X_CI, .ty = TY_I, .i = v}); }

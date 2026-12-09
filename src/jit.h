@@ -38,6 +38,7 @@ int x_cast(xpool *, int a, nt_dtype to);
 int x_rand(xpool *, uint64_t seed, int index);
 int x_quant(xpool *, int a, int fmt);
 void x_free(xpool *);
+void x_clone(xpool *dst, const xpool *src);     /* every node at its index */
 int x_subst(xpool *, int e, int v, int with);   /* e with variable v replaced */
 int x_node(xpool *, xn);                         /* the node as given, unsimplified */
 

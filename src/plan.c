@@ -237,7 +237,10 @@ static int cmpop(const void *x, const void *y)
 {
     const op *a = x, *b = y;
     if (a->t != b->t) return a->t < b->t ? -1 : 1;
-    return a->type == 2 ? -1 : b->type == 2 ? 1 : 0;
+    if ((a->type == 2) != (b->type == 2)) return a->type == 2 ? -1 : 1;   /* (downloads first; a consistent order: two downloads at
+                                                                           one time made microc's qsort read out of bounds) */
+    if (a->type != b->type) return a->type < b->type ? -1 : 1;
+    return (a->a > b->a) - (a->a < b->a);
 }
 
 static void rewrite(pctx *c, sv *v)
@@ -278,10 +281,8 @@ static void rewrite(pctx *c, sv *v)
             else {   /* a copy of the writer, its statistics (atomics another kernel zeroes) left out */
                 const int s = ops[o].a;
                 k = p->k[c->writer[s]];
-                xpool q = {0};
-                memcpy(q.vext, k.p.vext, sizeof q.vext);
-                q.prog = k.p.prog;
-                for (int i = 0; i < k.p.n; i++) x_node(&q, k.p.x[i]);
+                xpool q;
+                x_clone(&q, &k.p);
                 k.p = q;
                 k.nst = 0, k.shs1 = 0;
                 map[s] = nslot[s];
