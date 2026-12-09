@@ -528,12 +528,62 @@ static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *c
         }
     }
 #undef TRY
+    /* 4c. the finalists tuned. The trials run on the tuner's cached kernel choices and defaults elsewhere, but a step tunes its
+       program: a candidate whose kernels were tuned before (the step's own f32 program, by an earlier run) is timed at its
+       best, one new to the tuner at its defaults (hybrid21 infer: the rewritten graph's trial 77.7 ms against the original's
+       66.9, tuned ~63 against 66.9; the example's step ranked them so). So the winner and each passing candidate (a checked
+       precision, or f32) within NWC_JOINT_TUNE_GAP (20%) of it, the closest NWC_JOINT_TUNE (3) of distinct graph and precision
+       first, are built as a step would (their kernels tuned: the winner's tuning is the step's own, done here) and timed again;
+       the fastest wins (by 1%: ties keep the trial's winner) */
+    int ntune = 0;
+    if (wi >= 0 && gpu) {
+        const int nfin = (int)envf("NWC_JOINT_TUNE", 3);
+        const double gap = envf("NWC_JOINT_TUNE_GAP", 0.2);
+        int fin[16], nf = 0;
+        fin[nf++] = wi;
+        while (nf < nfin + 1 && nf < 16) {   /* (the winner, then up to nfin others, nearest first) */
+            int bi = -1;
+            for (int i = 0; i < X.L.n; i++) {
+                const cand *c = &X.L.v[i];
+                if (!c->done || !(c->t <= X.L.v[wi].t * (1 + gap)) || !(c->ab == 1 || !strcmp(c->as, ref))) continue;
+                int dup = 0;
+                for (int f = 0; f < nf && !dup; f++) dup = X.L.v[fin[f]].g == c->g && !strcmp(X.L.v[fin[f]].as, c->as);
+                if (!dup && (bi < 0 || c->t < X.L.v[bi].t)) bi = i;
+            }
+            if (bi < 0) break;
+            fin[nf++] = bi;
+        }
+        double tbest = INFINITY;
+        int fw = wi;
+        for (int f = 0; f < nf && (nf > 1); f++) {
+            if (f && nwc_prec_now() - t0 + 2 * cmax > budget) break;
+            const double tb = nwc_prec_now();
+            cand *c = &X.L.v[fin[f]];
+            const double t_trial = c->t;
+            double t;
+            nwc_trial_tune = 1;
+            jprog *p = measure(&X, c, &t);
+            nwc_trial_tune = 0;
+            c->t = t_trial;   /* (the trial's time stays the candidate's: the ranking above used it) */
+            if (!p) continue;
+            nwc_jit_drop(p);
+            ntune++;
+            if (f == 0 ? t < tbest : t < 0.99 * tbest) tbest = t, fw = fin[f];
+            if (vb) fprintf(stderr, "nwc joint: tuned graph %d sched %d %s: trial %.3f ms, tuned %.3f ms (%.1f s)%s\n", c->g, c->sc, c->as, t_trial * 1e3, t * 1e3,
+                            nwc_prec_now() - tb, fw == fin[f] ? " (best)" : "");
+            if (lo < (int)sizeof log - 200)
+                lo += snprintf(log + lo, sizeof log - (size_t)lo, "\n  tuned graph %d sched %d trial %.3f ms, tuned %.3f ms%s", c->g, c->sc, t_trial * 1e3, t * 1e3,
+                               fw == fin[f] ? ", best" : "");
+        }
+        if (fw != wi) wi = fw, best = tbest, bdev = 0;
+        else if (tbest < INFINITY) best = tbest;
+    }
     const cand *w = wi >= 0 ? &X.L.v[wi] : nullptr;
     ch.g = w ? w->g : 0, ch.sc = w ? w->sc : 0, ch.as = dups(w ? w->as : ref);
     if (ch.g == 1) ch.plan = gp, gp = nullptr;
-    snprintf(ch.rep, sizeof ch.rep, "nwc joint: %d graphs, %d sites, %d lowerings, %d programs (%d precisions), %d timed (%d schedule refinements), %d A/B; f32 %.3f -> %.3f ms (x%.2f), graph %d, "
+    snprintf(ch.rep, sizeof ch.rep, "nwc joint: %d graphs, %d sites, %d lowerings, %d programs (%d precisions), %d timed (%d schedule refinements, %d tuned), %d A/B; f32 %.3f -> %.3f ms (x%.2f), graph %d, "
              "schedule %d, deviation %.2e; search %.1f s (calibration %.1f, graphopt %.1f, model %.1f)%s",
-             X.ng, X.ns, X.nlow, X.L.n, nps, nmeas + nref + 1, nref, nab, tr * 1e3, best * 1e3, tr / best, ch.g, ch.sc, bdev, nwc_prec_now() - t0, t_cal, t_gopt, t_model, log);
+             X.ng, X.ns, X.nlow, X.L.n, nps, nmeas + nref + 1, nref, ntune, nab, tr * 1e3, best * 1e3, tr / best, ch.g, ch.sc, bdev, nwc_prec_now() - t0, t_cal, t_gopt, t_model, log);
     if (vb) fprintf(stderr, "%s\n", ch.rep);
     if (gp) nwc_gopt_free(gp);
     for (int i = 0; i < X.L.n; i++) free(X.L.v[i].as), free(X.L.v[i].kf);
@@ -567,8 +617,8 @@ nt_node **nwc_joint_roots(int nr, nt_node *const *roots, const int *kinds, nt_no
     const int ns = nwc_psites(0, nullptr, &S);
     free(S);
     char knobs[256];
-    snprintf(knobs, sizeof knobs, ";joint 1 %s %g %g %d %s %s %s", getenv("NWC_JOINT_DIMS") ? getenv("NWC_JOINT_DIMS") : "gps", envf("NWC_PREC_BUDGET", 0.2),
-             envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8), getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
+    snprintf(knobs, sizeof knobs, ";joint 1 %s %g %g %d r%d %s %s %s", getenv("NWC_JOINT_DIMS") ? getenv("NWC_JOINT_DIMS") : "gps", envf("NWC_PREC_BUDGET", 0.2),
+             envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8), (int)envf("NWC_PREC_REPEAT", 2), getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
              getenv("NWC_GRAPHOPT_EXACT") ? getenv("NWC_GRAPHOPT_EXACT") : "");
     const uint64_t h = nwc_prec_fingerprint(nr, roots, kinds, targets, knobs);
     choice *c = nullptr;

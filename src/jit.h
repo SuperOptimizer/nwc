@@ -291,6 +291,7 @@ void nwc_freeze_reset(void);          /* the programs are going away */
 /* prec.c: trial programs (not cached; schedule 0, cached kernel tiles), run as a step or timed (kernels only, seconds) */
 jprog *nwc_jit_trial(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets);
 jprog *nwc_jit_trial_sched(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int sched);
+extern int nwc_trial_tune;   /* nonzero: trials tune their kernels (as a step does), not only the tuner's cached choices */
 void nwc_jit_time_kernels(jprog *, int n, nt_node *const *roots, double *kt, int reps);   /* joint.c: each kernel's time (GPU) */
 void nwc_jit_exec(jprog *, int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
 double nwc_jit_time(jprog *, int n, nt_node *const *roots);
