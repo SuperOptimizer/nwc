@@ -458,14 +458,20 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
 static int tune_cached;   /* the schedule search's candidates: tuned schedules from the cache only, no new tuning */
 /* the tuners' scratch: a kernel's own slots, zeroed (index operands read as 0), allocated when it is timed and freed after
    (a whole program's slots at once, unshared, were tens of GB for a ViT's step) */
-static void scr_take(const jprog *p, void **scr, const int *sl, int ns)
+/* -1 when the device has no room for them (a GPU shared with other work): the kernel is not timed, its default kept */
+static int scr_take(const jprog *p, void **scr, const int *sl, int ns)
 {
     for (int s = 0; s < ns; s++)
         if (!scr[sl[s]]) {
             const size_t bytes = nwc_slot_bytes(&p->slot[sl[s]]) + 256;
-            ck(cudaMalloc(&scr[sl[s]], bytes), "tune alloc");
+            if (cudaMalloc(&scr[sl[s]], bytes)) {
+                cudaGetLastError();
+                scr[sl[s]] = nullptr;
+                return -1;
+            }
             ck(cudaMemset(scr[sl[s]], 0, bytes), "tune memset");
         }
+    return 0;
 }
 static void scr_drop(void **scr, const int *sl, int ns)
 {
@@ -576,7 +582,11 @@ static void tune(jprog *p, void **scratch)
         int sl2[256];
         const int ns = nwc_kslots(p, k, sl2);
         void *args[256];
-        scr_take(p, scratch, sl2, ns);
+        if (scr_take(p, scratch, sl2, ns)) {   /* (untimed: the default, not kept in the cache) */
+            scr_drop(scratch, sl2, ns);
+            g->pick = 0;
+            continue;
+        }
         for (int s2 = 0; s2 < ns; s2++) args[s2] = &scratch[sl2[s2]];
         double best = 1e30;
         int pick = -1;
@@ -683,7 +693,7 @@ typedef struct {
     unsigned grid[64][3], block[64][3];
     size_t shm[64];
     double tm[64];
-    int ns, sl[256];
+    int ns, sl[256], oom;   /* (oom: no room for its buffers, not timed) */
     void *args[256];
     /* the fastest candidate as timed, to keep the GPU warm with (its own copy: the next round's modules replace m[]) */
     struct __mcuda_module *wm;
@@ -783,7 +793,10 @@ static void tune_prep(jprog *p, void **scratch, ctune *t)
 {
     kern *k = &p->k[t->i];
     t->ns = nwc_kslots(p, k, t->sl);
-    scr_take(p, scratch, t->sl, t->ns);
+    if ((t->oom = scr_take(p, scratch, t->sl, t->ns) != 0)) {
+        for (int c = 0; c < t->nc; c++) t->tm[c] = -1;
+        return;
+    }
     for (int s = 0; s < t->ns; s++) t->args[s] = &scratch[t->sl[s]];
     snprintf(t->kn, sizeof t->kn, "k%d", t->i);
     for (int c = 0; c < t->nc; c++) {
@@ -883,7 +896,7 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
             if (last >= 0) tune_release(scratch, &T[last], &T[cur], nullptr), last = -1;
         }
         if (cur < 0) {
-            if (last >= 0 && wall() > idle + 0.05) {   /* (about every 50 ms: the GPU is kept warm, the workers barely shared) */
+            if (last >= 0 && !T[last].oom && wall() > idle + 0.05) {   /* (about every 50 ms: the GPU is kept warm, the workers barely shared) */
                 ctune *w = &T[last];
                 __mcuda_launch(w->wm, w->kn, w->wgrid, w->wblock, w->wshm, nullptr, w->args);
                 cudaDeviceSynchronize();
@@ -896,7 +909,7 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
         ctune *t = &T[cur];
         const int nc = t->nc;
         const double jl0 = nwc_wall();
-        if (wall() > idle + 0.2) {
+        if (!t->oom && wall() > idle + 0.2) {
             nwc_jt.nwarm++;
             for (const double w1 = wall() + 0.3; wall() < w1;) {
                 __mcuda_launch(t->m[0], t->kn, t->grid[0], t->block[0], t->shm[0], nullptr, t->args);

@@ -53,6 +53,7 @@ static int test_plan_budget(void)
     /* (the chunked weight gradients' partials, lower.c conv_partials: 0.44 MB live for a kernel and its sum, which no remedy
        shrinks, more than these small budgets leave; the atomic form here, the environment restored after the test) */
     setenv("NWC_WG_ATOMIC", "1", 1);
+    unsetenv("NWC_ACT");   /* (its budgets are set for f32 buffers: quantised ones leave a small fixed part no remedy fits) */
     if (env_backend() == BK_REF) return NWC_SKIP;
     for (int i = 0; i < NL; i++) {
         char nm[3][16];
@@ -106,6 +107,7 @@ static int test_plan_auto(void)
     /* (the chunked weight gradients' partials, lower.c conv_partials: 0.44 MB live for a kernel and its sum, which no remedy
        shrinks, more than these small budgets leave; the atomic form here, the environment restored after the test) */
     setenv("NWC_WG_ATOMIC", "1", 1);
+    unsetenv("NWC_ACT");   /* (its budgets are set for f32 buffers: quantised ones leave a small fixed part no remedy fits) */
     const int bk = env_backend();
     if (bk == BK_REF) return NWC_SKIP;
     for (int i = 0; i < NL; i++) {

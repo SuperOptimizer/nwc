@@ -487,6 +487,7 @@ NWC_TEST(conv_dw);
    reference as conv_direct */
 static int test_conv_wg_determinism(void)
 {
+    unsetenv("NWC_GRAPHOPT");   /* (its plan is chosen by timing: the GEMM form or the conv, run to run) */
     if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU (the emulator would take minutes)\n"), NWC_SKIP;
     enum { N = 2, Ci = 32, Co = 64, D = 24, H = 20, W = 40 };
     const int64_t xs[5] = {N, Ci, D, H, W}, ws[5] = {Co, Ci, 3, 3, 3}, ys[5] = {N, Co, D, H, W};
