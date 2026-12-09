@@ -118,6 +118,7 @@ static int kcls(const kern *k, int gbf)
     else if (k->kind == K_MAP && k->nred) base = 9;
     return base * 4 + bf;
 }
+static void kt_put(uint64_t sg, float t, int tu);
 static void m_init(void)
 {
     if (M.init) return;
@@ -134,24 +135,44 @@ static void m_init(void)
         double t, r;
         int c, tu;
         if (sscanf(line, "k %llx %lg %d %lg %d", &sg, &t, &c, &r, &tu) == 5 && c >= 0 && c < NCLS) {
-            if (M.n == M.cap) M.e = realloc(M.e, (M.cap = M.cap ? 2 * M.cap : 4096) * sizeof *M.e);
-            M.e[M.n++] = (ktent){sg, (float)t, (uint8_t)tu};
+            kt_put(sg, (float)t, tu);
             if (!tu) M.st[c] += fmax(t - M.launch, 0), M.sr[c] += r, M.cnt[c]++;
         } else if (sscanf(line, "g %lg", &t) == 1 && t > 0.3 && t < 3) M.gsum += t, M.gn++;
     }
     fclose(f);
 }
-/* the measured time of a kernel signature (the latest; event-timed over the tuner's), or 0 */
+/* the measured time of a kernel signature (the latest event-timed one, else the tuner's), or 0: a hash table over the entries */
+static size_t *hix, hcap;
+static void kt_put(uint64_t sg, float t, int tu)
+{
+    if (M.n == M.cap) M.e = realloc(M.e, (M.cap = M.cap ? 2 * M.cap : 4096) * sizeof *M.e);
+    if (2 * (M.n + 1) > hcap) {
+        free(hix), hcap = hcap ? 2 * hcap : 8192, hix = calloc(hcap, sizeof *hix);
+        for (size_t i = 0; i < M.n; i++) {
+            size_t h = M.e[i].sig & (hcap - 1);
+            while (hix[h]) h = (h + 1) & (hcap - 1);
+            hix[h] = i + 1;
+        }
+    }
+    size_t h = sg & (hcap - 1);
+    while (hix[h] && M.e[hix[h] - 1].sig != sg) h = (h + 1) & (hcap - 1);
+    if (hix[h]) {   /* (one entry a signature: an event time replaces any, a tuner's only a tuner's) */
+        ktent *e = &M.e[hix[h] - 1];
+        if (tu <= e->tuner) e->t = t, e->tuner = (uint8_t)tu;
+        return;
+    }
+    M.e[M.n] = (ktent){sg, t, (uint8_t)tu};
+    hix[h] = ++M.n;
+}
 static double kt_get(uint64_t sg)
 {
-    double t = 0;
-    int tu = 2;
-    for (size_t i = M.n; i-- > 0;)
-        if (M.e[i].sig == sg) {
-            if (M.e[i].tuner < tu) t = M.e[i].t, tu = M.e[i].tuner;
-            if (!tu) break;
-        }
-    return t;
+    if (!hcap) return 0;
+    size_t h = sg & (hcap - 1);
+    while (hix[h]) {
+        if (M.e[hix[h] - 1].sig == sg) return M.e[hix[h] - 1].t;
+        h = (h + 1) & (hcap - 1);
+    }
+    return 0;
 }
 static double kroof(const kern *k, int gbf)
 {
@@ -175,8 +196,7 @@ void nwc_kt_note(const jprog *p, int i, double t, int tuner)
     const int gbf = gemm_bf(), c = kcls(k, gbf);
     const double r = kroof(k, gbf);
     const uint64_t sg = ksig(p, k);
-    if (M.n == M.cap) M.e = realloc(M.e, (M.cap = M.cap ? 2 * M.cap : 4096) * sizeof *M.e);
-    M.e[M.n++] = (ktent){sg, (float)t, (uint8_t)tuner};
+    kt_put(sg, (float)t, tuner);
     if (!tuner) M.st[c] += fmax(t - M.launch, 0), M.sr[c] += r, M.cnt[c]++;
     FILE *f = fopen(M.path, "a");
     if (f) fprintf(f, "k %016llx %.4g %d %.4g %d\n", (unsigned long long)sg, t, c, r, tuner), fclose(f);
@@ -290,11 +310,20 @@ static int consider(jctx *X, int g, const char *as, int sc)
     cl_add(&X->L, c);
     return X->L.n - 1;
 }
-/* the A/B of a candidate's graph and precision, at any schedule: 0 not run, 1 passed, 2 failed */
+static int lv(char c) { return c == 'b' ? 1 : c == '8' ? 2 : c == '4' ? 3 : 0; }
+/* the A/B of a candidate's graph and precision, at any schedule: 0 not run, 1 passed, 2 failed, 3 ruled out (every site at least
+   as coarse as in a precision that failed, on either graph: the rewrites are exact or nearly, the formats' error what fails) */
 static int ab_known(const jctx *X, const cand *c)
 {
     for (int i = 0; i < X->L.n; i++)
         if (X->L.v[i].ab && X->L.v[i].g == c->g && !strcmp(X->L.v[i].as, c->as)) return X->L.v[i].ab;
+    for (int i = 0; i < X->L.n; i++) {
+        if (X->L.v[i].ab != 2) continue;
+        const char *f = X->L.v[i].as;
+        int ge = 1;
+        for (int k = 0; f[k] && ge; k++) ge = lv(c->as[k]) >= lv(f[k]);
+        if (ge) return 3;
+    }
     return 0;
 }
 static void recost(jctx *X)
@@ -304,6 +333,8 @@ static void recost(jctx *X)
 /* build and time a candidate (its kernels timed one by one too: the model's calibration); the program kept for the A/B */
 static jprog *measure(jctx *X, cand *c, double *t)
 {
+    c->done = 1, *t = INFINITY;
+    if (c->arena && (double)c->arena + 768e6 > free_mem()) return nullptr;   /* (no room now: the device is shared, or the parameters grew) */
     jprog *p = nwc_ptrial_build(X->T, X->G[c->g], c->as, c->sc);
     *t = nwc_ptrial_time(X->T, p, X->G[c->g], c->as);
     if (nwc_backend() == BK_GPU) {
@@ -399,6 +430,17 @@ static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *c
     {
         cand tmp = {.g = 0, .sc = 0, .as = ref};
         jprog *p = measure(&X, ri >= 0 ? &X.L.v[ri] : &tmp, &tr);
+        if (!p) {   /* the reference does not fit beside what the device holds: no search, the plain step */
+            fprintf(stderr, "nwc joint: the f32 program does not fit in device memory now: not searched\n");
+            for (int i = 0; i < X.L.n; i++) free(X.L.v[i].as), free(X.L.v[i].kf);
+            free(X.L.v);
+            for (int g = 0; g < X.ng; g++) free(X.G[g]), free(X.S[g]);
+            nwc_ptrial_free(X.T);
+            if (gp) nwc_gopt_free(gp);
+            ch.as = ref, ch.sc = -1;
+            snprintf(ch.rep, sizeof ch.rep, "nwc joint: not searched (no room for the f32 program)");
+            return ch;
+        }
         nwc_ptrial_reference(X.T, p, X.G[0], ref);
         nwc_jit_drop(p);
         if (ri >= 0) X.L.v[ri].ab = 1;
@@ -416,6 +458,7 @@ static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *c
         const double tb = nwc_prec_now();                                                                                          \
         double t, d = -1;                                                                                                          \
         jprog *p = measure(&X, c, &t);                                                                                             \
+        if (!p) break;                                                                                                             \
         int ab = ab_known(&X, c);                                                                                                  \
         if (t < 0.97 * best && !ab) d = nwc_ptrial_dev(X.T, p, X.G[c->g], c->as), nab++, ab = d <= lim ? 1 : 2;                    \
         c->ab = ab;                                                                                                                \
@@ -435,7 +478,7 @@ static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *c
     while (nmeas < topk) {
         int bi = -1;
         for (int i = 0; i < X.L.n; i++)
-            if (!X.L.v[i].done && ab_known(&X, &X.L.v[i]) != 2 && (bi < 0 || X.L.v[i].model < X.L.v[bi].model)) bi = i;
+            if (!X.L.v[i].done && ab_known(&X, &X.L.v[i]) < 2 && (bi < 0 || X.L.v[i].model < X.L.v[bi].model)) bi = i;
         if (bi < 0) break;
         if (wi >= 0 && X.L.v[bi].model > X.L.v[wi].model * 1.10) break;   /* (the model: nothing left that could win) */
         if (nwc_prec_now() - t0 + cmax > budget) break;
@@ -531,7 +574,7 @@ nt_node **nwc_joint_roots(int nr, nt_node *const *roots, const int *kinds, nt_no
             nwc_freeze_on = 0;
             got = search(nr, roots, kinds, targets);
             nwc_freeze_on = fz, nsearch++;
-            if ((f = fopen(path, "w"))) fprintf(f, "nwc-joint 1 %d %d %s\n", got.g, got.sc, got.as), fclose(f);
+            if (got.sc >= 0 && (f = fopen(path, "w"))) fprintf(f, "nwc-joint 1 %d %d %s\n", got.g, got.sc, got.as), fclose(f);
             if (got.plan) nwc_gopt_save(got.plan, gpath);
         }
         free(path), free(key);
