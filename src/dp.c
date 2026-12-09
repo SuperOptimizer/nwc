@@ -252,7 +252,7 @@ static dpst *dp_init(jprog *p)
     }
     if (gpu && d->nar && !armod) {
         static const char src[] =
-            "extern \"C\" __global__ void nwc_ar_add(float *d, const float *s, long long n, float sc) {\n"
+            "extern \"C\" __global__ void __launch_bounds__(256) nwc_ar_add(float *d, const float *s, long long n, float sc) {\n"
             "    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x)\n"
             "        d[i] = (d[i] + s[i]) * sc;\n"
             "}\n";

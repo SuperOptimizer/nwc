@@ -643,6 +643,30 @@ static void value_sub(sbuf *b, const kern *k, int root, const char *dst, int ind
     free(s);
 }
 
+/* ... in fast math (__expf, __fdividef for the sigmoid): for an operand the kernel rounds to bf16 before any use (the bf16 weight
+   gradient's staging: 2 ulp of f32 under bf16's half ulp, rarely a different bf16), where nothing emulates the value bit for bit.
+   The sigmoid's exact expf and division were most of the staging of a GN + SiLU operand. NWC_WG_FAST=0: exact */
+static void value_fast(sbuf *b, const kern *k, int root, const char *dst, int ind)
+{
+    static int off = -1;
+    if (off < 0) off = getenv("NWC_WG_FAST") && !strcmp(getenv("NWC_WG_FAST"), "0");
+    if (off) {
+        value(b, k, root, dst, ind);
+        return;
+    }
+    char *s = nwc_cu_sub(k, root, ind + 4);
+    static const char *const from[2] = {"1.0f / (1.0f + expf(", "expf("}, *const to[2] = {"__fdividef(1.0f, 1.0f + __expf(", "__expf("};
+    sb(b, "%*s{\n", ind, "");
+    for (const char *q = s; *q;) {
+        int hit = 0;
+        for (int i = 0; i < 2 && !hit; i++)
+            if (!strncmp(q, from[i], strlen(from[i])) && (q == s || !(q[-1] == '_' || (q[-1] | 32) >= 'a' && (q[-1] | 32) <= 'z'))) sb(b, "%s", to[i]), q += strlen(from[i]), hit = 1;
+        if (!hit) sb(b, "%c", *q++);
+    }
+    sb(b, "%*s%s = t%d;\n%*s}\n", ind + 4, "", dst, root, ind, "");
+    free(s);
+}
+
 /* expression root reads a channels-last buffer (lower.c lower_layout) */
 static int reads_cl(const jprog *p, const kern *k, int root)
 {
@@ -2088,11 +2112,11 @@ static void wg_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, int x,
            (long long)c->Co - 1, (long long)c->O[0], (long long)c->O[0] - 1, (long long)c->O[1], (long long)c->O[1] - 1);
         sb(b, "%*sfloat lo, hi = 0.0f;\n", ind, "");
         sb(b, "%*s{\n%*s    const int64_t v9 = ox < %lld ? ox : %lld;\n", ind, "", ind, "", (long long)c->O[2], (long long)c->O[2] - 1);
-        value(b, k, k->gbx, "lo", ind + 4);
+        (bf ? value_fast : value)(b, k, k->gbx, "lo", ind + 4);
         sb(b, "%*s    lo = ok && ox < %lld ? lo : 0.0f;\n%*s}\n", ind, "", (long long)c->O[2], ind, "");
         if (bf) {
             sb(b, "%*s{\n%*s    const int64_t v9 = ox + 1 < %lld ? ox + 1 : %lld;\n", ind, "", ind, "", (long long)c->O[2], (long long)c->O[2] - 1);
-            value(b, k, k->gbx, "hi", ind + 4);
+            (bf ? value_fast : value)(b, k, k->gbx, "hi", ind + 4);
             sb(b, "%*s    hi = ok && ox + 1 < %lld ? hi : 0.0f;\n%*s}\n", ind, "", (long long)c->O[2], ind, "");
         }
         if (mode == 0) sb(b, "%*s%s[cl * %d + pp] = %s;\n", ind, "", dst, c->GS, bf ? "dc_pk(lo, hi)" : "lo");
@@ -2111,7 +2135,7 @@ static void wg_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, int x,
         for (int h = 0; h < 1 + bf; h++) {
             sb(b, "%*s{\n%*s    const int xx = ix + %d;\n", ind, "", ind, "", h);
             sb(b, "%*s    const int64_t v4 = xx < 0 ? 0 : xx < %lld ? xx : %lld;\n", ind, "", (long long)c->X[2], (long long)c->X[2] - 1);
-            value(b, k, k->ga, h ? "hi" : "lo", ind + 4);
+            (bf ? value_fast : value)(b, k, k->ga, h ? "hi" : "lo", ind + 4);
             sb(b, "%*s    %s = ok && px + %d < %d && xx >= 0 && xx < %lld ? %s : 0.0f;\n%*s}\n", ind, "", h ? "hi" : "lo", h, c->PX, (long long)c->X[2],
                h ? "hi" : "lo", ind, "");
         }
