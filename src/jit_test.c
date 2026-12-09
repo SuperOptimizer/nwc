@@ -228,17 +228,16 @@ static int test_jit_tensorcore(void)
 }
 NWC_TEST(jit_tensorcore);
 
-/* the tcgen05 conv (sm_100a / sm_103a) against the bf16 direct one, under bf16 activations: a conv, then a conv of its ReLU (the
-   second reads a channels-last bf16 slot: 16-byte copies, as the ReLU is stored), with their gradients; ragged
-   channels (72 of a 128-channel block) and voxel tiles */
-static int test_jit_tc5conv(void)
+/* the tcgen05 conv (sm_100a / sm_103a) against the mma.sync one, under stored activations (NWC_ACT act): a conv, then a conv of
+   its ReLU (the second reads a channels-last stored slot: 16-byte copies), with their gradients; ragged channels (C1 of a
+   128-channel block) and voxel tiles. bf16: kind::f16; fp8: e4m3 on kind::mxf8f6f4 (32-channel blocks: C1 a multiple of 32) */
+static int tc5conv_case(const char *act, int C1)
 {
-    if (!have_gpu() || !nwc_gpu_has(GPU_TC5)) return printf("  no sm_100a / sm_103a GPU\n"), NWC_SKIP;
-    enum { C0 = 16, C1 = 72, NX = 2 * C0 * 9 * 10 * 11 };
-    static float x[NX], w0[C1 * C0 * 27], w1[C0 * C1 * 27], o[2][NX + C1 * C0 * 27 + C0 * C1 * 27 + NX];
+    enum { C0 = 16, NX = 2 * C0 * 9 * 10 * 11, CM = 96 };
+    static float x[NX], w0[CM * C0 * 27], w1[C0 * CM * 27], o[2][NX + CM * C0 * 27 + C0 * CM * 27 + NX];
     for (int i = 0; i < NX; i++) x[i] = (float)sin(i * 0.123);
     for (int i = 0; i < C1 * C0 * 27; i++) w0[i] = (float)cos(i * 0.917) * 0.2f, w1[i] = (float)sin(i * 0.571) * 0.1f;
-    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_ACT", "bf16", 1), setenv("NWC_DCONV_ANY", "1", 1);   /* (direct convs at this size) */
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_ACT", act, 1), setenv("NWC_DCONV_ANY", "1", 1);   /* (direct convs at this size) */
     int64_t len[4];
     for (int pass = 0; pass < 2; pass++) {
         setenv("NWC_TC5", pass ? "1" : "0", 1);
@@ -269,10 +268,15 @@ static int test_jit_tc5conv(void)
             err = fp_le(e, err) ? err : e;
         }
         const int ok = mx > 0 && fp_le(err, 2e-2 * mx);
-        printf("  %-14s max error / scale %.1e %s\n", what[t], err / mx, ok ? "ok" : "FAIL");
+        printf("  %-4s %-14s max error / scale %.1e %s\n", act, what[t], err / mx, ok ? "ok" : "FAIL");
         bad |= !ok;
         off += len[t];
     }
     return bad;
+}
+static int test_jit_tc5conv(void)
+{
+    if (!have_gpu() || !nwc_gpu_has(GPU_TC5)) return printf("  no sm_100a / sm_103a GPU\n"), NWC_SKIP;
+    return tc5conv_case("bf16", 72) | tc5conv_case("fp8", 96);
 }
 NWC_TEST(jit_tc5conv);
