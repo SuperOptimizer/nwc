@@ -110,4 +110,4 @@ static int test_norm(void)
     nwc_set_backend(bk);
     return bad;
 }
-NWC_TEST(norm);
+NWC_TEST_F(norm, NWC_T_QUICK);

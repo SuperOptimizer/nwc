@@ -422,7 +422,7 @@ static int test_net_codec(void)
     nconn_close(&a), nconn_close(&c);
     return bad;
 }
-NWC_TEST(net_codec);
+NWC_TEST_F(net_codec, NWC_T_QUICK);
 
 /* ---- several processes ---- */
 /* sync data parallel, two workers of batches 2 and 6, chunks of 256 floats spanning the gradients: equal to one process
@@ -449,7 +449,7 @@ static int sync_case(const char *bk)
     return bad;
 }
 static int test_net_sync(void) { return sync_case("NWC_BACKEND=cpu"); }
-NWC_TEST(net_sync);
+NWC_TEST_F(net_sync, NWC_T_QUICK);
 /* the same on the GPU backend: the gradients go to the network from pinned host copies made on the communication stream */
 static int test_net_sync_gpu(void)
 {
@@ -486,7 +486,7 @@ static int test_net_diloco_h1(void)
     finish(bad, (const char *[]){"coord.log", "da.log", "db.log", "sa.log", nullptr});
     return bad;
 }
-NWC_TEST(net_diloco_h1);
+NWC_TEST_F(net_diloco_h1, NWC_T_QUICK);
 
 /* streaming DiLoCo (2 fragments, an overlap of 1 inner step) converges near sync; adaptive rounds with a slow node: the
    fast one is not held up and does more of the samples; a straggler in sync (a 3 s stall, the deadline 0.5 s) does not
@@ -661,7 +661,7 @@ static int test_net_resume(void)
     finish(bad, (const char *[]){"res.log", "coord.log", "da.log", "db.log", nullptr});
     return bad;
 }
-NWC_TEST(net_resume);
+NWC_TEST_F(net_resume, NWC_T_QUICK);
 
 /* fp8 gradients with error feedback converge as f32 ones do (adamw, sync, two workers); bf16 too */
 static int test_net_ef(void)
@@ -695,7 +695,7 @@ static int test_net_ef(void)
     finish(bad, (const char *[]){"coord.log", "a1.log", nullptr});
     return bad;
 }
-NWC_TEST(net_ef);
+NWC_TEST_F(net_ef, NWC_T_QUICK);
 
 /* the job queue: jobs run once each; a job whose worker is killed runs again elsewhere; the queue survives a restart of
    the coordinator */

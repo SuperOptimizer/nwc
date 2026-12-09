@@ -173,6 +173,6 @@ static int freeze_train(int kind)
     return bad;
 }
 static int test_freeze_train(void) { return freeze_train(NT_ADAMW); }
-NWC_TEST(freeze_train);
+NWC_TEST_F(freeze_train, NWC_T_QUICK);
 static int test_freeze_train_normuon(void) { return freeze_train(NT_NORMUON); }
-NWC_TEST(freeze_train_normuon);
+NWC_TEST_F(freeze_train_normuon, NWC_T_QUICK);
