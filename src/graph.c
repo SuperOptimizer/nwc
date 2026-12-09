@@ -7,6 +7,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "jit.h"
+#include "joint.h"
 
 const char *const nwc_op_name[OP_COUNT] = {
     "input", "param", "const", "arange", "rand",
@@ -116,17 +117,21 @@ void nt_step_end(void)
         const int k = nwc_cur.nout + i;
         roots[k] = nwc_cur.as[i].v, kinds[k] = 1, targets[k] = nwc_cur.as[i].p;
     }
-    if (nr && nwc_graphopt_mode()) {   /* NWC_GRAPHOPT: the graph rewritten (gopt.c), before the precision search */
+    int jsc = -1;
+    if (nr && nwc_joint_on()) {   /* NWC_JOINT: rewrite, precision and schedule chosen together (joint.c) */
+        nt_node **r = nwc_joint_roots(nr, roots, kinds, targets, &jsc);
+        free(roots), roots = r;
+    } else if (nr && nwc_graphopt_mode()) {   /* NWC_GRAPHOPT: the graph rewritten (gopt.c), before the precision search */
         nt_node **r = nwc_graphopt_roots(nr, roots, kinds, targets);
         free(roots), roots = r;
         const char *dry = getenv("NWC_GRAPHOPT_DRY");   /* (measurement: the report, then exit) */
         if (dry && *dry && strcmp(dry, "0")) fprintf(stderr, "%s\n", nwc_graphopt_last(nullptr)), fflush(stderr), _exit(0);
     }
-    if (nr && nwc_prec_on()) {   /* NWC_PREC: each site's format set (prec.c) */
+    if (nr && nwc_prec_on() && !nwc_joint_on()) {   /* NWC_PREC: each site's format set (prec.c) */
         nt_node **r = nwc_prec_roots(nr, roots, kinds, targets);
         free(roots), roots = r;
     }
-    if (nr && nwc_backend() != BK_REF) nwc_jit_run(nr, roots, kinds, targets, dst);
+    if (nr && nwc_backend() != BK_REF) nwc_sched_force = jsc, nwc_jit_run(nr, roots, kinds, targets, dst), nwc_sched_force = -1;
     else if (nr) {
         nwc_ref_run(nr, roots);
         for (int i = 0; i < nwc_cur.nout; i++) {
@@ -164,7 +169,7 @@ void nt_free_all(void)
     if (nwc_cur.open) nt_step_end();
     for (nt_node *p = persist, *q; p; p = q) q = p->pnext, nwc_jit_free_node(p), free(p->val), free((char *)p->name), free(p);
     persist = nullptr, next_id = 1;   /* (no node left: the same program builds the same graph keys again, caches hit) */
-    nwc_jit_reset(), nwc_prec_reset(), nwc_graphopt_reset();
+    nwc_jit_reset(), nwc_prec_reset(), nwc_graphopt_reset(), nwc_joint_reset();
     free(step_nodes), step_nodes = nullptr, capstep = 0;
     free(nwc_cur.out), free(nwc_cur.as);
     memset(&nwc_cur, 0, sizeof nwc_cur);
@@ -376,11 +381,18 @@ nt nwc_quant_store(nt x, int f, uint64_t seed)
     t->a[0] = f, t->a[1] = 2, t->a[2] = (int64_t)seed;
     return t;
 }
-/* NWC_PREC=search on a compiled backend (or NWC_PREC_FORCE, any): every place NWC_ACT would store a tensor is a site */
+static int dim_p(void)
+{
+    const char *d = getenv("NWC_JOINT_DIMS");
+    return !d || !*d || strchr(d, 'p');
+}
+/* NWC_PREC=search on a compiled backend (or NWC_PREC_FORCE, any), or NWC_JOINT: every place NWC_ACT would store a tensor is a
+   site */
 int nwc_prec_on(void)
 {
     const char *e = getenv("NWC_PREC"), *f = getenv("NWC_PREC_FORCE");
     if (f && *f) return 1;
+    if (nwc_joint_on()) return dim_p();   /* (the joint search's sites) */
     if (!e || !*e || !strcmp(e, "off")) return 0;
     if (strcmp(e, "search")) nwc_fail("NWC_PREC=%s: search or off", e);
     return nwc_backend() != BK_REF;
@@ -908,7 +920,8 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
         t->shape[2 + i] = conv_out(x->shape[2 + i], (int)w->shape[2 + i], t->cv[i], t->cv[3 + i], t->cv[6 + i]);
         if (t->shape[2 + i] < 1) nwc_fail("nt_conv: no output along spatial axis %d", i);
     }
-    if (w->op == OP_MUL && w->a[0] == NWC_MUL_STE && w->a[1] == 2 && groups == 1) t->a[0] = 1;   /* 2:4 along the input channels */
+    if (w->op == OP_MUL && w->a[0] == NWC_MUL_STE && w->a[1] == 2 && groups == 1)   /* 2:4 along the input channels (and outputs) */
+        t->a[0] = w->a[2] == NWC_SP_PAIR ? NWC_CSP_PAIR : w->a[2] == NWC_SP_T ? NWC_CSP_CI | NWC_CSP_CO : NWC_CSP_CI;
     return sm ? sparse_mul(t, sm, Bo) : t;
 }
 
@@ -920,6 +933,7 @@ nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w)
     nt_node *t = nwc_node(OP_CONV_BWD_DATA, NT_F32, f->in[0]->rank, f->in[0]->shape, 2, in);
     memcpy(t->cv, f->cv, sizeof t->cv);
     t->a[4] = f->a[4], t->a[5] = f->a[5];   /* (the forward conv's weight format) */
+    if (f->a[0] & NWC_CSP_CO) t->a[0] = NWC_CSP_CI;   /* (transposable 2:4: its weights 2:4 along its input channels) */
     return t;
 }
 /* NWC_ACT=mx4 (fp8): the weight gradient of a 3^3 stride-1 pad-1 conv of 32k channels in and out (x 32 voxels or more) on the

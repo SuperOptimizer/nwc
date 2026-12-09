@@ -33,10 +33,26 @@ same kernel on the flipped, transposed weights; the weight gradient reduces chun
 them atomically. A buffer only these convs read, written by an elementwise kernel or a direct conv, is stored
 channels-last with its channels padded to 4 (`NWC_NO_CL=1`: row-major): its loads go through that layout, its writer's
 domain is permuted, and a conv stages a plain one 16 bytes a load. When a direct conv's output feeds a group norm (`lib/nn.c`:
-mean x, then mean (x - mean)^2, precise when |mean| >> std), the conv's epilogue adds up x, x - c and (x - c)^2 per group (warp
-reduce, shared, then one atomic a group per block) about a shift c, the first value any block offers for the group
-(`dc_shift`, one atomicCAS); a tiny kernel at the variance's place finishes sum (x - mean)^2 = S2 - 2 (mean - c) S1 + M
-(mean - c)^2 from them and the mean. The reductions get no big kernels (`NWC_NO_GNFUSE=1`: they do).
+mean x, then mean (x - mean)^2, precise when |mean| >> std), the conv's epilogue adds up the group's sums, the same bits in
+every run: a thread sums its values of a channel in floats about its own first value c (x - c, (x - c)^2, their count: nothing
+cancels when |mean| >> std), turns them into doubles (sums of x and x^2), adds them with its lanes in a fixed order, then into
+128-bit fixed-point sums (value 2^48, |sum| < 2^78; integer atomics, so the order the warps and blocks come in changes no bit)
+in shared memory and in the kernel's own scratch slot (`kern part`, zeroed by the packing kernel); the last block to finish (a
+counter) writes the output's sums, a variance's about the group's mean (as the shift c), and a tiny kernel at the variance's
+place finishes sum (x - mean)^2 = S2 - 2 (mean - c) S1 + M (mean - c)^2 from them and the mean. The reductions get no big kernels
+(`NWC_NO_GNFUSE=1`: they do). Before, the sums were float atomics about the first value any block offered (one atomicCAS):
+dense inference of vesuvius_ps128 differed between runs by ~3e-4 (random data, up to 7e-3 at mean 100), the norm's tiny
+reordering differences grown through the net.
+
+Repeatability (`nwc test norm_repeat`): what a step's norms and losses hang on reduces in a fixed order on the GPU. Besides the
+conv statistics above: a block reduction split over S blocks (a loss's mean, a norm's sums of a plain tensor, emit.c) writes S
+partials and the last of them sums them in order; a GEMM's split-K (emit.c `gemm_finish`) the same per output tile. Two runs
+of a dense inference give the same bits (vesuvius_ps128 128^3: before ~3e-4 apart). Float atomics left, all in the backward
+pass or in ops that are atomic by nature: the direct conv's weight gradient over voxel chunks (conv_cu.c, `chunks > 1`, and
+the block-scaled one), the depthwise conv's weight gradient (emit.c `emit_dw`), a stored format's channel sums under `NWC_ACT`
+(a bias or norm affine gradient, emit.c `emit_qst`), `nt_scatter_add` (and the gathers whose gradient it is), and on the CPU
+a GEMM split along K over threads (`nwc_addf`). A CPU reduction adds up in double (a group of 4e5 values of mean 1e3 lost the
+mean in a float sum).
 
 Direct-conv schedules: each kernel's plan has a variant (kern `dv`): voxel tile, warps along m, channel chunk, stages of the
 shared ring (1, or 2: the next chunk / tile staged while this one computes), blocks an SM (`__launch_bounds__`, so the register
@@ -302,7 +318,12 @@ read, not in the producer's epilogue (which would need the group norm's statisti
 sums stay in the conv epilogue. Second, a root (an assignment) whose every use flows through elementwise nodes of its shape
 into one other elementwise kernel is computed and stored there as a further output (`kern` `xo` / `xr`, up to 8, row-major):
 AdamW's two moments go into the parameter's kernel (three kernels a parameter become one, the moments not read back), as
-does SGD's momentum; a buffered node all of whose uses flow into one map loses its buffer. Third, a direct conv's operand
+does SGD's momentum; a buffered node all of whose uses flow into one map loses its buffer. Every form of an elementwise GPU
+map stores them: the 4x unrolled one of 2^22+ elements did not (and the tiled transpose takes none), so a weight that big
+(vesuvius_ps128, fiber: 320 -> 640 3^3 convs) kept moments of whatever the arena held there: their loss went NaN at step 2
+(`nwc test adamw_big`; `scripts/nancheck.sh` trains the two nets and fails on a non-finite loss; `NWC_NANCHECK=1` with
+`NWC_GRAPH=0` fills each temporary with NaN before its first kernel and stops at the first kernel whose output is not finite,
+`=2` prints each output's hash to compare two runs). Third, a direct conv's operand
 whose expression holds 4+ slices (a stencil) or 64+ nodes is computed by an elementwise kernel first: the branch-free unrolled
 staging of `NWC_UP_FUSE=1`'s 27-load trilinear upsample made a 48 -> 16 conv at 96^3 875x its floor (ufsm_tiny inference
 1.5 s a step, before this change too); with the guard `NWC_UP_FUSE=1` is 118 vs 121 ms a ufsm_tiny training step but 26 vs
@@ -782,15 +803,75 @@ are exact either way); one with more would be wrong, which `nt_sparse24` rules o
 ldmatrix.x4 per pair of n tiles (B = channels 0..15 then 16..31 of the step: the k32 B fragment is two k16 ones), and one
 sparse mma per (m tile, n tile) where the dense kernel does two. The tuner's variants apply (tuned separately).
 
-The data gradient's weights are the transpose, 2:4 along the output channels, so it (and the weight gradient, whose output is
-the dense gradient) stays on the dense kernels; a mask along Co would be needed for a sparse data gradient. Not done: the fp8
-input path (`kind::mxf8f6f4.block_scale` sparse m16n8k64), the implicit GEMM (strided convs, nt_matmul), and Ci <= 16.
+**Transposable masks: the data gradient on the sparse mma.** The data gradient's weights are the transpose, 2:4 along the
+output channels. `nt_sparse24t(w)` keeps, of each 4 x 4 block of (output, input) channels at a tap, the pattern with 2 kept
+in each row and each column (90 of them) of the largest sum of |w|, so both the weights and their transpose are 2:4 along
+their input channels. It is one reduction kernel: per block and pattern the score (the 16 |w| times the pattern's column of
+a [16][90] 0 / 1 table), keyed floor(2^16 S / the block's sum) 128 + 127 - p (exact in f32), the maximum the best pattern
+(scores within 2^-16 of the block's sum of each other tie: the first); the mask is a gather from the table. nt_conv marks
+such a conv `NWC_CSP_CI | NWC_CSP_CO`, its data gradient gets `NWC_CSP_CI` and runs on the same sparse kernel (the CONVW
+kernel packs the flipped, transposed weights the way it packs the forward's). The weight gradient stays dense (its output is
+the dense gradient).
 
-RTX 5090 (pod, sm_120), `convbench -f [-s] -c C P`, NWC_GEMM=bf16, `NWC_PROFILE=min` forward kernel ms, tuned, dense -> 2:4:
-P 64: C 32 0.096 -> 0.067 (1.43x), C 64 0.323 -> 0.228 (1.42x), C 128 1.136 -> 0.767 (1.48x); P 128: C 32 0.667 -> 0.512
-(1.30x), C 64 2.126 -> 1.613 (1.32x), C 128 8.40 -> 5.96 (1.41x). Not 2x: the B operand's ldmatrix traffic and the staging
-are the same as dense, only the mma count and the A loads halve.
-Accuracy, tinyconv (`-c C -s K`: its 2nd and 3rd convs 2:4 from step K), mean loss of the last 20 of 300 steps: C 16 on the
-CPU: dense 0.0085, 2:4 from the start 0.0083, from step 100 0.0088; C 32 on the 5090 (NWC_GEMM=bf16, the 32x32 conv on the
-sparse mma, 0.013 ms against 0.019 for the same-shape dense data gradient): dense 0.0072, 2:4 from the start 0.0080, from step 100 0.0073 (step
-0.264 -> 0.287 ms: the mask and packing kernels outweigh the saving at 16^3).
+**fp8 (`NWC_ACT=fp8`).** `mma.sp::ordered_metadata ... m16n8k64 ... kind::mxf8f6f4.block_scale.scale_vec::1X` e4m3 (sm_120a):
+2:4, but one ue8m0 scale for all 64 of K, where nwc's block is 32 channels. The packing kernel (`emit_pack_mxsp`) scales
+a (row, tap, 64-channel chunk) as one block. The activation's two 32-channel scales become one: when the staging rounds the
+input itself (`mxf8spq`, kern dmx 3) its shuffled maximum spans the 64 channels (one scale, as the 1X mma wants); from a
+stored e4m3 tensor (`mxf8sp`, a data gradient) a pass over the staged chunk rounds the block of the smaller scale again
+under the larger (`dc_e4m3_shr`) and the mma reads the larger byte. Either way the input is rounded more coarsely than
+nwc_act_staged's reference (64-channel blocks), within the tests' tolerance. Lanes 4g + t: A registers row g + 8 (r & 1),
+its nonzeros of K [32 (r >> 1) + 8t, +8); metadata a word a lane, row g + 8 (t & 1), groups 8 (t >> 1) .. + 7 (all lanes:
+selector 0x0); scales lane 4g (row g), 4g + 1 (row g + 8). 64-channel steps; Ci a multiple of 64 after padding to 32.
+
+**fp4 (`NWC_ACT=mx4`).** The e2m1 sparse kinds (`kind::mxf4` 2X, `kind::mxf4nvf4` 2X / 4X, m16n8k128) are not 2:4 but
+pair-wise 4:8: of each 8 consecutive K, 2 of the 4 pairs kept. `nt_sparse48p(w, 1)` is that mask (the two pairs of the
+largest |w_2i| + |w_2i+1|, ties as nt_sparse24, SR-STE), and the kernel uses `kind::mxf4nvf4.block_scale.scale_vec::4X`
+with ue8m0 scales: one every 32 of K, nwc's mx4 blocks. A k128 step is a tap pair (2u, 2u + 1) x 64 channels on the dense
+mx4 staging (B: two ldmatrix.x4, one a tap; its scale word the two taps' 16-bit words), so a 3^3 conv's 27 taps take 14
+sparse mmas a 64-channel chunk where the dense kernel takes 27. Not transposable (a pair-wise pattern along Co would need
+its own mask): the data gradient stays dense.
+
+microc (`nwc/sparse24b`, installed as `~/.local/mcc-05dac2a` on forlindesk2): its own SASS lacked `HMMA.SP` (bf16 / f16
+m16n8k16 / k32), now selected (and the block-scaled `QMMA.SF.SP` / `OMMA.SF.SP` it had are checked against ptxas); the
+mcuda CPU emulator runs `mma.sp::ordered_metadata` (bf16 / f16, e4m3 / e5m2, the block-scaled kinds). nwc's default
+(ptxas) needs neither.
+
+RTX 5060 Ti (forlindesk2, sm_120), `NWC_PROFILE=min` kernel ms, tuned, 3^3 conv C -> C at P^3. bf16 (`convbench [-s|-t] -c C
+P`, NWC_GEMM=bf16; dense at C >= 64 is Winograd), dense -> 2:4 (forward with -s or -t; the data gradient with -t):
+
+| P | C | fwd dense | fwd 2:4 | dgrad dense | dgrad 2:4t |
+|---|---|---|---|---|---|
+| 64 | 32 | 0.368 | 0.273 (1.35x) | 0.370 | 0.275 (1.35x) |
+| 64 | 64 | 0.967 | 0.834 (1.16x) | 0.965 | 0.831 (1.16x) |
+| 64 | 128 | 3.618 | 3.075 (1.18x) | 3.618 | 3.087 (1.17x) |
+| 128 | 32 | 2.766 | 2.074 (1.33x) | 2.762 | 2.076 (1.33x) |
+| 128 | 64 | 7.823 | 6.842 (1.14x) | 7.827 | 6.825 (1.15x) |
+| 128 | 128 | 31.16 | 26.72 (1.17x) | 31.23 | 26.80 (1.17x) |
+
+fp8 and mx4 (`convbench -g P C [t|p]`: conv, activation, conv on the sparse weights; the second conv's forward reads the
+staged rounding, `q`; its data gradient a stored e4m3 / e2m1 gradient):
+
+| P | C | fp8 fwd | fp8 fwd 2:4t | fp8 dgrad | fp8 dgrad 2:4t | mx4 fwd | mx4 fwd 4:8p |
+|---|---|---|---|---|---|---|---|
+| 64 | 64 | 0.521 | 0.393 (1.33x) | 0.510 | 0.421 (1.21x) | 0.377 | 0.351 (1.07x) |
+| 64 | 128 | 1.895 | 1.546 (1.23x) | 1.680 | 1.359 (1.24x) | 1.417 | 1.340 (1.06x) |
+| 128 | 64 | 4.113 | 3.068 (1.34x) | 3.892 | 3.111 (1.25x) | 2.894 | 2.719 (1.06x) |
+| 128 | 128 | 14.90 | 12.27 (1.21x) | 13.38 | 10.67 (1.25x) | 11.32 | 10.66 (1.06x) |
+
+Not 2x anywhere: the B operand (activations) is staged and loaded as dense, only the mma count and the A loads halve; the
+mx4 kernel is bound by its staging (the dense one runs at 3x the e2m1 mma floor), so halving its mmas gains least. The
+masks are a few small kernels a step (nt_sparse24t: 5, 0.02 ms in all at 64 channels, 0.05 at 128).
+
+Accuracy, tinyconv C 32 on the 5060 Ti (`-s / -t / -p K`: its 2nd conv (and 3rd, -s / -p) sparse from step K), mean loss
+of the last 20 of 300 steps: bf16 dense 0.0072, 2:4 from the start 0.0077, from 100 0.0076, transposable 0.0075 / 0.0075;
+fp8 dense 0.0073, transposable 0.0072 / 0.0078; mx4 dense 0.0086, pair-wise 4:8 0.0093 / 0.0088. The step at 16^3 is
+slower (bf16 0.202 -> 0.244 ms with 2:4t from the start: the mask and packing kernels outweigh the saving at that size).
+Per step, `NET_SP24=s|t|p` (every conv with more than 16 input channels), 5060 Ti, patch 128, NWC_TUNE=0 (the tuner faults
+on ultra at 8dbce60, sparse or not), min step ms dense -> sparse: ultra bf16 188.7 -> 184.3 (s) / 189.5 (t), fp8 + SR
+109.2 -> 113.4 (t), mx4 + SR 92.0 -> 94.2 (p); papyrus bf16 81.0 -> 79.8 (s) / 81.5 (t), fp8 63.5 -> 64.9 (t), mx4 58.0 ->
+58.2 (p). About even: untuned, the sparse kernel loses to Winograd at 64^3 x 256 channels (4.08 against 3.39 ms) and a 32 ->
+64 data gradient at 128^3 runs at twice its floor (8.2 against the dense 4.8), and ultra's weight gradients, the same
+kernels, take 6 ms more in the sparse graph (the same in isolation: what fuses into their operands differs); the losses
+over 30 steps of random data match dense.
+Earlier (RTX 5090, nt_sparse24, forward only): P 64 C 32 0.096 -> 0.067, C 64 0.323 -> 0.228, C 128 1.136 -> 0.767 ms
+against the dense direct conv (not Winograd).

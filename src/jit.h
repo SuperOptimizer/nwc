@@ -103,12 +103,20 @@ typedef struct {
     /* QST (a stored format's writer): domain [N][spatial...][blocks], v[rank] the channel in the block (red[0] values); root the
        value; dc[0] the format, dc[1] the rounding seed, dc[2] C, dc[3] the spatial size */
     /* CONV forward form: group statistics its epilogue adds up (lower.c stat_of): st[i] the summand, an expression of the output
-       value (the load epi) at v10..v14 (n, co, z, y, x), into slot sts[i] of [N][stg[i]] sums; CONVW: sts the slots it zeroes */
-    int nst, st[3], sts[4], epi;
+       value (the load epi) at v10..v14 (n, co, z, y, x), into slot sts[i] of [N][stg[i]] sums; CONVW: sts the slots it zeroes.
+       stk[i]: 0 a plain sum, 1 / 2 a variance's sum of x - c / (x - c)^2 (lower.c add_m2; c the thread's first value, then the
+       group's mean: conv_cu.c stats_*). The sums are exact (128-bit fixed point), so the same in every run whatever order the
+       blocks finish in; the last block writes them out (part) */
+    int nst, st[3], sts[6], stk[3], epi;
+    int part;                         /* a deterministic reduction's scratch slot + 1 (0: none): CONV the statistics' exact sums,
+                                         non-finite flags and a counter (conv_cu.c stats_part); MAP, a block reduction split over
+                                         blocks (emit.c nwc_cu_split): their partial sums and counters */
     int dmx;                          /* CONV forward form and its CONVW: the input stored e4m3 (ST_MX8), on the block-scaled mma */
     int w8;                           /* ... e4m3 weights, an e2m1 input widened (NWC_W_E4M3, NWC_PREC) */
-    int dsp;                          /* CONV forward form and its CONVW: weights 2:4 along the input channels (nt_sparse24), on
-                                         the sparse mma (bf16 m16n8k32), the CONVW kernel compressing them */
+    int dsp;                          /* CONV forward form (a data gradient's of transposable weights) and its CONVW: NWC_CSP_CI
+                                         weights 2:4 along the input channels (nt_sparse24 / 24t: bf16 m16n8k32, e4m3 k64),
+                                         NWC_CSP_PAIR pair-wise 4:8 (nt_sparse48p: e2m1 k128), on the sparse mma; the CONVW
+                                         kernel compressing them */
     int qo;                           /* CONV forward form: its output slot a stored format (ST_*) its epilogue writes (lower.c fq) */
     int oex;                          /* CONV forward form: the value it stores, an expression of its output (the load epi) at v10..v14
                                          (n, co, z, y, x) and of small or same-shaped buffers (lower.c find_epis); 0: the output itself */
@@ -250,6 +258,8 @@ void nwc_conv_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *sm
 int64_t nwc_conv_chunks(const kern *);
 void nwc_conv_desc(const kern *, char *buf, size_t n);
 int64_t nwc_conv_wgq_bytes(const kern *);   /* the mxf4 weight gradient's CONVW: its rounded operands' bytes */
+int nwc_sms(void);   /* the device's SMs (conv_cu.c) */
+int64_t nwc_gemm_tiles(const kern *, const gcfg *);   /* a GEMM's output tiles under a schedule (emit.c) */
 int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weights' elements and type */
 /* attn_cu.c: the flash-attention kernels on the tensor cores (NWC_GEMM=bf16), their launch shape */
 int nwc_attn_tc(const kern *);                                  /* 0: the scalar kernel of emit.c */
@@ -287,10 +297,13 @@ void nwc_freeze_note(jprog *, nt_node *const *leaf, int nleaf, int nr, nt_node *
 void nwc_freeze_reset(void);          /* the programs are going away */
 /* prec.c: trial programs (not cached; schedule 0, cached kernel tiles), run as a step or timed (kernels only, seconds) */
 jprog *nwc_jit_trial(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets);
+jprog *nwc_jit_trial_sched(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int sched);
+void nwc_jit_time_kernels(jprog *, int n, nt_node *const *roots, double *kt, int reps);   /* joint.c: each kernel's time (GPU) */
 void nwc_jit_exec(jprog *, int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
 double nwc_jit_time(jprog *, int n, nt_node *const *roots);
 void nwc_jit_drop(jprog *);
 char *nwc_prec_path(const char *key);     /* <cache>/prec/<hash of the key and the device> (malloc'd) */
+char *nwc_cache_dev_path(const char *sub, const char *key);   /* <cache>/<sub>/<hash of the key and the device> */
 char *nwc_gopt_path(const char *key);     /* <cache>/graphopt/<hash of the key and the device> (malloc'd) */
 void nwc_roofline(double *bw, double rate[3]);   /* bytes / s, MACs / s (f32, bf16, e4m3) of the device (gopt.c) */
 float *nwc_param_host(nt_node *p);         /* a parameter's host copy, current */

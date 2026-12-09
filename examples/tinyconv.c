@@ -1,7 +1,8 @@
 /* tinyconv: a three-layer 3D conv net learns to segment noisy sheets in a 16^3 volume (a miniature of the scroll problem).
-   build/examples/tinyconv [steps] [-c C] [-s K]   (NWC_DEVICES=n: n data parallel replicas of N each, the loss their mean)
+   build/examples/tinyconv [steps] [-c C] [-s K | -t K | -p K]   (NWC_DEVICES=n: n data parallel replicas of N each, the loss their mean)
    -c: C channels (default 8); -s K: the second and third convs' weights 2:4 sparse along their input channels (nt_sparse24)
-   from step K on (0: from the start); the mean loss of the last 20 steps is printed at the end */
+   from step K on (0: from the start); -t K: the second conv's transposable (nt_sparse24t: its data gradient sparse too);
+   -p K: pair-wise 4:8 (nt_sparse48p); the mean loss of the last 20 steps is printed at the end */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -40,10 +41,10 @@ static void sample(uint64_t seed, int nb, float *x, int32_t *y)
 
 int main(int argc, char **argv)
 {
-    int steps = 60, spk = -1;
+    int steps = 60, spk = -1, spm = 0;
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "-c") && i + 1 < argc) C = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "-s") && i + 1 < argc) spk = atoi(argv[++i]);
+        else if ((!strcmp(argv[i], "-s") || !strcmp(argv[i], "-t") || !strcmp(argv[i], "-p")) && i + 1 < argc) spm = argv[i][1], spk = atoi(argv[++i]);
         else steps = atoi(argv[i]);
     double tail = 0;
     int ntail = 0;
@@ -69,8 +70,10 @@ int main(int argc, char **argv)
         nt X = nt_input_split(NT_F32, 5, xs, x), Y = nt_input_split(NT_I32, 4, ys, y);
         nt h = nt_relu(nt_add(nt_conv(X, w1, nullptr, pad, nullptr, 1), nt_reshape(b1, 5, bs)));
         const int sp = spk >= 0 && s >= spk;
-        h = nt_relu(nt_add(nt_conv(h, sp ? nt_sparse24(w2, 1) : w2, nullptr, pad, nullptr, 1), nt_reshape(b2, 5, bs)));
-        nt z = nt_add(nt_conv(h, sp ? nt_sparse24(w3, 1) : w3, nullptr, nullptr, nullptr, 1), nt_reshape(b3, 5, b3s));   /* [N][2][S][S][S] */
+        nt sw2 = !sp ? w2 : spm == 't' ? nt_sparse24t(w2) : spm == 'p' ? nt_sparse48p(w2, 1) : nt_sparse24(w2, 1);
+        nt sw3 = !sp ? w3 : spm == 'p' ? nt_sparse48p(w3, 1) : nt_sparse24(w3, 1);
+        h = nt_relu(nt_add(nt_conv(h, sw2, nullptr, pad, nullptr, 1), nt_reshape(b2, 5, bs)));
+        nt z = nt_add(nt_conv(h, sw3, nullptr, nullptr, nullptr, 1), nt_reshape(b3, 5, b3s));   /* [N][2][S][S][S] */
         nt loss = nt_mean_all(nt_cross_entropy(nt_permute(z, (int[]){0, 2, 3, 4, 1}), Y));
         nt g[6];
         nt_grad(loss, 6, ps, g);

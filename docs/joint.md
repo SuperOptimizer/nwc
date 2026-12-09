@@ -1,0 +1,183 @@
+# Joint search (`NWC_JOINT`)
+
+`NWC_JOINT=1` (or `NWC_PREC=search` together with `NWC_GRAPHOPT=search`; `NWC_JOINT=0` never) replaces the sequence
+
+    graphopt (roofline + kappa, sites at a placeholder fp8) -> prec.c (schedule 0) -> schedule search (on the chosen precision) -> memory plan
+
+with one search over graph rewrite x per-tensor precision x schedule (fusion, recompute, Winograd, conv kernel, layouts),
+each candidate checked against the memory it would need. Off by default; `src/joint.c`, `src/prec.h` (prec.c's pieces it
+reuses), `src/joint.h`.
+
+## What each pass misses alone
+
+| interaction | sequential | joint |
+|---|---|---|
+| a fusion only worth doing at fp8 (`SC_MAT` / `SC_STORE`: recompute an operand in the conv's staging, or store it once) | the schedule search sees only the precision prec.c picked at schedule 0 | every (precision, schedule) pair is costed; the best few are timed |
+| a rewrite that changes which tensors can go to fp4 | graphopt decides with every site at fp8, then prec.c calibrates the rewritten graph only | each graph is calibrated on its own tensors and gets its own precision candidates |
+| Winograd versus fusing the epilogue (`SC_DIRECT`) | decided after precision (Winograd is bf16 only: an fp8 operand rules it out) | Winograd at bf16 against the block-scaled direct conv at fp8 in the same ranking |
+| recompute that frees memory | the plan is fixed after everything else | a candidate's model cost includes its memory plan's recompute / offload estimate; one that would not fit is dropped, not run |
+
+## The search
+
+1. **Graphs**: the step's own and graphopt's proposal: the same equality saturation and extraction, the rules
+   backward-eliminated under the model below (`nwc_gopt_propose`), not accepted by graphopt's own threshold.
+2. **Precisions**: per graph, prec.c's calibration on that graph's tensors (one f32 run with the sites' samples), its
+   five candidates (bf16 cap, fp8 cap, fp8 with bf16 weights, gradients at fp8, uncapped) plus all-f32.
+3. **Model ranking**: every (graph, precision) is lowered dry at schedule 0 and costed; the best three get a coordinate
+   search over the schedule bits on the model (two rounds). Lowering is cheap (30-45 lowerings of an 8k-node training graph
+   in 0.4-0.5 s); a program whose arena would not fit next to what the device holds is dropped.
+4. **Validation on the device**: the f32 reference is built, timed and timed kernel by kernel, and runs prec.c's A/B
+   reference (two runs of `NWC_PREC_STEPS` steps, the tolerance from their agreement). Then, best model cost first, up to
+   `NWC_JOINT_TOPK` (4) distinct (graph, precision) pairs, each at its best schedule by the model, are built (cached kernel tiles, as prec.c's trials) and timed, each kernel timed too; after
+   each the model is recalibrated and every remaining candidate re-costed. A candidate 3% faster than the best so far runs
+   the A/B (prec.c's test, unchanged: each output averaged over the last half of the steps within `NWC_PREC_TOL` relative of
+   f32's, or twice f32's own deviation), against the f32 step of the candidate's own graph (run once per graph, as prec.c
+   on the graph graphopt chose: what the check bounds is the precisions, the rewrites being exact up to rounding). A (graph, precision) is A/B-checked once whatever its schedule; a precision whose
+   every site is at least as coarse as one that failed on the same graph is ruled out without a run. Stops when the model says no candidate
+   left can beat the best by more than 10% of its cost.
+5. **Schedule refinement**: from the winner, one schedule bit at a time, on the device: the first round times every bit
+   (as the sequential schedule search does: the model ranks schedules worst, Winograd against direct convolution above
+   all), the second only those the model puts within 10% of the winner. This replaces the sequential schedule search.
+6. **Cache**: the choice (graph, precision string, schedule) per graph key, knobs and device in `<cache>/joint` (the rewrite
+   beside it as graphopt's plan file), and per graph fingerprint in memory. Later steps replay it; the program is lowered under
+   its schedule (`nwc_sched_force`, NWC_SEARCH not run) and the tuner tunes the winner's kernels as usual.
+
+Bounds: `NWC_JOINT_MS` (300000) for the whole search (a build is not begun if the slowest so far would overrun it); the model
+phase at most a quarter of it. Under `NWC_DEVICES > 1` without a cached choice: f32, no search (as prec.c).
+
+## The cost model
+
+A kernel costs:
+
+- its **measured time**, when a kernel of the same signature (kind, shapes, reduction, conv geometry, formats, Winograd,
+  multi-output, its expression with buffers by type and size, not slot number) was timed on this device: by the joint search's
+  per-kernel timing (events around each launch, min of 2) or by the tuner (its best GEMM / direct-conv candidate);
+- else launch (3 us) + its roofline time (max of DRAM bytes / measured bandwidth, MACs / the tensor rate of its precision)
+  x its class's measured inefficiency. Classes: kernel kind (map, map with a reduction, depthwise, scatter, GEMM, direct conv,
+  Winograd conv, weight gradient, format writer, attention) x precision (f32, bf16, fp8, fp4). A class's inefficiency is
+  (sum of measured times less launches) / (sum of roofline times) over its measured kernels, with a prior worth 2 ms of
+  roofline time (map 1.3, GEMM / conv 1.8, attention 2.5, ...).
+
+A program costs the sum x the measured ratio of whole-program time to summed kernel times (overlap, gaps), plus its memory
+plan's recompute / offload estimate. Measurements persist in `<cache>/tune/<hash>` (`NWC_JOINT_KT` names another file), so
+the model improves across nets and runs. Updates are incremental: each candidate keeps its kernels' signatures and roofline
+times, so recalibrating after a measurement re-costs every candidate without lowering again, and a kernel already measured
+costs exactly what it measured.
+
+This is also graphopt's missing measured-time cost model: in the joint search graphopt's backward elimination costs its
+lowerings with it, and `NWC_GRAPHOPT_COST=measured` uses it in plain `NWC_GRAPHOPT` too.
+
+## Knobs
+
+`NWC_JOINT` (`1`; unset: on when `NWC_PREC=search` and `NWC_GRAPHOPT=search`; `0` off), `NWC_JOINT_DIMS` (letters searched:
+`g` graph, `p` precision, `s` schedule; default `gps`), `NWC_JOINT_TOPK` (4), `NWC_JOINT_MS` (300000), `NWC_JOINT_VERBOSE=1`,
+`NWC_JOINT_CACHE=0` (search again), `NWC_JOINT_KT` (the kernel-time table). prec.c's `NWC_PREC_BUDGET`, `_TOL`, `_STEPS`
+and graphopt's knobs apply.
+
+Tests: `joint_search` (prec_test.c: the A/B'd choice trains like f32, the cache reproduces it), `joint_gopt` (gopt_test.c:
+both graphs calibrated, lowered and costed; the choice trains like the plain graph).
+
+## Results
+
+Configs (each a fresh search cache, all from one primed compile cache; `NWC_GEMM=bf16`; step_ms of the example, 20 steps):
+B0 main plain; B1 main `NWC_PREC=search`; B3 main `NWC_PREC=search NWC_GRAPHOPT=search` (the sequential pipeline: graphopt,
+then prec.c, then the schedule search); joint `NWC_JOINT=1`. "best" is the best of B0, B1 and B3 for that net. Search
+seconds are the first run's wall time less B0's warm wall time (compiles included).
+
+**RTX 5060 Ti (forlindesk2, GPU 1, `NWC_JIT_PROCS=4`), the final build.** The nets narrowed to those where the pod
+sweep below showed joint and sequential choices differing. Each step_ms is the min over the search run and 3 warm runs.
+
+| net | mode | B0 | B1 prec | B3 gopt+prec | joint | joint / best | search s: B1 / B3 / joint |
+|---|---|---|---|---|---|---|---|
+| hecate96 | train | 114.1 | 114.6 | 114.6 | 90.6 | **0.794** | 184 / 113 / 427 |
+| resnet3d_ink | train | 63.2 | 61.8 | 59.9 | 58.2 | 0.971 | 151 / 145 / 143 |
+| dino3d | infer | 55.5 | 55.3 | 55.5 | 55.5 | 1.003 | 140 / 82 / 58 |
+| ssl_heads | infer | 128.7 | 128.3 | 127.9 | 128.1 | 1.001 | 1 / 6 / 8 |
+| reader_v3 | infer | 44.1 | 44.3 | 42.7 | 44.5 | 1.043 | 21 / 74 / 28 |
+| hybrid21 | infer | 75.6 | 75.6 | 71.9 | 75.6 | 1.051 | 9 / 36 / 23 |
+| ift3 | train | 61.0 | 50.8 | 49.2 | 52.8 | 1.072 | 143 / 173 / 152 |
+
+(hecate96, dino3d and ift3 ran on the build before "each rewritten graph timed at f32"; it changes nothing for them:
+their rewritten graph was timed anyway.)
+
+- hecate96 train: the precision joint picked is one of prec.c's five candidates (A/B deviation 2.3e-3),
+  but prec.c, trying them in its fixed order under its budget, kept f32; joint ranks the five by the model and times the
+  best first: x1.16 on the trial, -21% per step.
+- hybrid21 infer and reader_v3 infer: graphopt (B3) accepts its rewrite because at the placeholder fp8 its timing says
+  59.8 -> 56.3 ms; at f32, which is what prec.c then keeps (every reduced precision fails the A/B), the rewritten program
+  is slower on the device (joint times it: 77.7 against 66.9 ms; B3's own schedule search measures 77.9 ms). Joint keeps the
+  original graph, B3 the rewrite, and the example's step_ms, which includes the inference step's host side, ranks them the
+  other way round. The device-time objective and the end-to-end step disagree here; joint follows the former.
+- ift3 train: the A/B is noisy near its limit. B3's prec.c accepts all-mx4 on the original graph (deviation 8.6e-3, limit
+  1e-2); joint's run of nearly the same candidate measured over the limit, and joint kept fp8 on the rewritten graph.
+
+**RTX PRO 4500 (5 RunPod pods, all 30 nets x 2 modes started, 41 finished before the account ran out of credit).** The
+step_ms is the min over the search run and one or three warm runs. `*`: joint from an earlier build (before the per-graph
+A/B reference, the f32 timing of the rewritten graph and the full first round of schedule bits); "fail" is an example that
+fails on main too (OOM, NaN), or one cut off.
+
+| net | mode | B0 | B1 prec | B3 gopt+prec | joint | joint / best | search s: B1 / B3 / joint |
+|---|---|---|---|---|---|---|---|
+| dino3d | infer | 29.5 | 25.3 | 25.7 | 25.5 * | 1.007 | 104 / 127 / 145 |
+| dino3d | train | 129.1 | 129.8 | 112.3 | 110.0 * | 0.979 | 714 / 1847 / 493 |
+| dino_train | infer | 45.3 | 48.2 | 48.1 | 46.3 * | 1.023 | 23 / 34 / 38 |
+| dino_train | train | 120.4 | 105.3 | 105.4 | 105.3 * | 1.000 | 102 / 106 / 118 |
+| dinovol | infer | 181.2 | 177.7 | 181.0 | 181.4 | 1.021 | 36 / 42 / 70 |
+| dinovol | train | 301.6 | 303.4 | 304.7 | 303.0 * | 1.004 | 102 / 307 / 98 |
+| dinovol_vit | infer | 60.7 | 61.0 | 61.3 | 61.2 * | 1.008 | 13 / 12 / 12 |
+| dinovol_vit | train | 337.4 | 338.5 | 339.2 | 338.0 * | 1.002 | 137 / 108 / 103 |
+| fiber | infer | 52.2 | 48.0 | 48.6 | 48.5 * | 1.010 | 130 / 97 / 71 |
+| fiber | train | 231.8 | 232.9 | 209.2 | 231.5 * | 1.107 | 163 / 504 / 260 |
+| gambiarra | infer | 17.8 | 17.9 | 17.9 | 17.9 | 1.002 | 66 / 72 / 95 |
+| gambiarra | train | 82.1 | 82.3 | 81.5 | 82.6 | 1.013 | 116 / 259 / 153 |
+| guided_unet | infer | 16.3 | 16.4 | 16.5 | 16.6 * | 1.022 | 25 / 27 / 28 |
+| guided_unet | train | 76.5 | 76.7 | 76.8 | 77.2 * | 1.009 | 66 / 162 / 61 |
+| hecate96 | infer | 16.3 | 11.6 | 11.7 | 11.7 | 1.011 | 170 / 83 / 102 |
+| hecate96 | train | 59.7 | 51.3 | 60.7 | 50.1 * | 0.977 | 547 / 137 / 446 |
+| hybrid21 | infer | 35.5 | 35.8 | 34.4 | 35.7 * | 1.039 | 21 / 86 / 31 |
+| hybrid21 | train | 176.3 | 176.4 | 183.4 | 176.8 | 1.003 | 130 / 552 / 205 |
+| ift3 | infer | 9.8 | 9.8 | 10.1 | 9.9 | 1.004 | 23 / 25 / 27 |
+| ift3 | train | 34.3 | 29.6 | 31.3 | 30.4 * | 1.029 | 231 / 189 / 212 |
+| ink3d | infer | 29.4 | 29.8 | 29.8 | 25.6 | 0.869 | 241 / 160 / 782 |
+| kaggle_surf | infer | 248.9 | 233.9 | 229.9 | 256.0 | 1.114 | 199 / 90 / 134 |
+| kaggle_surf | train | 352.6 | 353.4 | 353.6 | 355.3 * | 1.008 | 90 / 87 / 89 |
+| lasagna | train | 232.1 | 215.7 | 221.9 | 192.0 | 0.890 | 445 / 357 / 476 |
+| mednext | infer | 93.4 | 93.7 | 95.8 | 93.7 * | 1.004 | 44 / 177 / 40 |
+| mednext | train | fail | fail | fail | fail | NA | 5 / 41 / 1 |
+| papyrus | infer | fail | 90.3 | 90.9 | fail | NA | 65 / 43 / 39 |
+| papyrus | train | fail | fail | fail | fail | NA | -5 / 29 / -8 |
+| reader_v3 | infer | 23.8 | 23.7 | 23.8 | 25.8 | 1.090 | 32 / 42 / 55 |
+| reader_v3 | train | 109.5 | 109.9 | 113.2 | 109.7 | 1.002 | 103 / 370 / 117 |
+| resnet3d_ink | train | 32.9 | 31.6 | 30.3 | 31.9 | 1.052 | 195 / 197 / 94 |
+| restore | infer | 9.3 | 9.3 | 9.4 | 9.3 | 1.008 | 26 / 25 / 27 |
+| ssl_heads | infer | 78.9 | 66.4 | 80.4 | 78.4 | 1.182 | 2 / 7 / 13 |
+| ssl_heads | train | 66.8 | 66.6 | 63.7 | 66.5 | 1.044 | 2 / 40 / 20 |
+| timesformer | infer | 23.2 | 23.3 | 23.2 | 23.1 | 0.996 | 14 / 11 / 12 |
+| timesformer | train | 93.5 | 93.6 | 94.2 | 94.0 | 1.005 | 29 / 23 / 25 |
+| ultra | infer | 20.6 | 20.7 | 20.6 | 20.6 | 0.999 | 27 / 31 / 36 |
+| unet25d | train | 50.8 | 50.5 | 51.6 | 51.1 | 1.013 | 95 / 66 / 54 |
+| vesuvius_ps128 | infer | 49.8 | 46.2 | 45.8 | 46.0 | 1.004 | 198 / 92 / 88 |
+| vesuvius_ps128 | train | 221.0 | 205.9 | 212.1 | 182.3 | 0.885 | 376 / 346 / 461 |
+| vwt | infer | 105.0 | 107.0 | 107.0 | 106.8 | 1.017 | 99 / 69 / 75 |
+
+Geomean joint / best over the 38 rows with all four configs: 1.010. Joint faster by 3% or more: ink3d infer (0.869),
+lasagna train (0.890), vesuvius_ps128 train (0.885); slower by 3% or more: fiber train* (1.107, the A/B against graph 0's
+f32 rejected graph 1's fp8, fixed since), kaggle_surf infer (1.114, run-to-run spread of 230-260 ms on the same program),
+reader_v3 infer and hybrid21 infer (above), resnet3d_ink train (1.052; joint wins on the 5060 Ti), ssl_heads infer (1.182)
+and train (1.044).
+
+Noise: for the smaller nets the example's step_ms varies 5-10% between processes running the same program (the device
+timing of the search, the "trial", varies under 1%); a single run per config, and the best of three baselines against one
+joint run, biases the comparison against joint by a few percent. The device-time column of the searches (B1 / B3 schedule
+search best, joint's winner) agrees to within 1% wherever the choices agree.
+
+Search time: joint's is of the order of B1's (prec.c + schedule search) and below B3's (graphopt + prec.c + schedule
+search) for large training steps (dino3d train: 263 s against 714 s and 1847 s; fiber train 262 / 163 / 504 s), because a
+schedule is searched for the winner only and the model rules out most candidates without a build. Cached per graph and
+device afterwards (`<cache>/joint`), as the sequential passes are.
+
+What did not pay: on most nets the sequential choice was already the joint one (same graph, precision and schedule within
+1% of device time); the joint search's gains come from ranking the precision candidates by the model before timing them
+(hecate96, ink3d, lasagna, vesuvius_ps128) rather than from rewrite x precision interactions, which the A/B rarely lets
+through: where joint kept a rewritten graph (dino3d train, ift3 train) it is at the same kind of precision prec.c gives the
+original graph.

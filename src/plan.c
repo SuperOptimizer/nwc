@@ -284,7 +284,7 @@ static void rewrite(pctx *c, sv *v)
                 q.prog = k.p.prog;
                 for (int i = 0; i < k.p.n; i++) x_node(&q, k.p.x[i]);
                 k.p = q;
-                k.nst = 0, k.shs1 = 0;
+                k.nst = 0, k.shs1 = 0, k.part = 0;
                 map[s] = nslot[s];
                 k.out = nslot[s];
             }
@@ -369,6 +369,7 @@ void nwc_plan(jprog *p)
         for (int j = 0; j < k->nxo; j++) c.writer[k->xo[j]] = i, multi[k->xo[j]] = 1;
         for (int j = 0; j < k->nst; j++) multi[k->sts[j]] = 1;
         if (k->shs1) multi[k->shs1 - 1] = 1;
+        if (k->part) multi[k->part - 1] = 1;
         if (k->ar) multi[k->out] = 1;   /* (an all-reduced gradient: neither recomputed nor moved) */
         c.kt[i] = k->rbytes / bw + k->rmacs / mac + 3e-6;
     }
@@ -397,7 +398,7 @@ void nwc_plan(jprog *p)
         const int n = nwc_kslots(p, w, sl);
         c.in[s] = malloc((size_t)(n + 1) * sizeof **c.in);
         for (int j = 0; j < n; j++) {
-            int skip = sl[j] == s || (w->shs1 && sl[j] == w->shs1 - 1);
+            int skip = sl[j] == s || (w->shs1 && sl[j] == w->shs1 - 1) || (w->part && sl[j] == w->part - 1);
             for (int i = 0; i < w->nst; i++) skip |= sl[j] == w->sts[i];
             if (!skip) c.in[s][c.nin[s]++] = sl[j];
         }

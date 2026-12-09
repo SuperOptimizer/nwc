@@ -14,7 +14,7 @@ static nt wsconv(nt x, int64_t co)   /* relu on read, WS conv3 + bias */
 {
     const int64_t ci = nt_dim(x, 1);
     nt w = par(5, (int64_t[]){co, ci, 3, 3, 3}, I_HE, (double)(ci * 27));
-    w = nt_weight_std(w, par1(co, I_ONE), 1e-4);
+    w = net_sp(nt_weight_std(w, par1(co, I_ONE), 1e-4));
     return bias(nt_conv(nt_relu(x), w, nullptr, (int[]){1, 1, 1}, nullptr, 1));
 }
 static nt net_forward(nt x, int train)
