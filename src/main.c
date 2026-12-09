@@ -300,6 +300,12 @@ static int run_tests(int argc, char **argv)
             nwc_cache_wclose(f, tp, hp);
         }
     }
+    if (fail) {
+        printf("failed:");
+        for (int i = 0; i < ran; i++)
+            if (!X[i].done || (X[i].rc && X[i].rc != NWC_SKIP)) printf(" %s", R[i].t->name);
+        printf("\n");
+    }
     printf("%d tests: %d passed, %d failed, %d skipped\n", ran, ran - fail - skip, fail, skip);
     return stop ? 130 : fail ? 1 : ran && skip == ran ? 3 : 0;
 }
