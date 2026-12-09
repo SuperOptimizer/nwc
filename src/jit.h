@@ -79,6 +79,7 @@ typedef struct {
     /* CONV forward form, one phase of a strided conv's data gradient (lower.c dconv_kernel): output voxel o of the phase is
        voxel S o + R of the full output F (dph S[3], R[3], F[3]); S[0] 0: not a phase */
     int64_t dph[9];
+    int bd;                           /* CONV forward form: a data gradient (the profile's name) */
     int fast;                         /* MAP (GPU, no reduction): the domain variable + 1 consecutive threads step along (0: the last) */
     int rperm;                        /* MAP, one reduction axis of extent R (GPU block reduction): its index q taken in the order
                                          (q % F) (R / F) + q / F, F = rperm (0: q), so consecutive threads read adjacent bytes of a
@@ -104,6 +105,9 @@ typedef struct {
                                          the sparse mma (bf16 m16n8k32), the CONVW kernel compressing them */
     int qo;                           /* CONV forward form: its output slot a stored format (ST_*) its epilogue writes (lower.c fq) */
     uint64_t qseed;                   /* ... with this rounding seed (0 nearest) */
+    int qx;                           /* ... the value it stores: an expression (node + 1) of the conv's output (load epi) at v10..v14, a data
+                                         gradient's elementwise reader (lower.c dg_epi); 0: the output itself */
+    int stnb;                         /* CONV: bit i, group statistic i summed over the batch too (a [stg[i]] buffer, not [N][stg[i]]) */
     uint64_t sqseed;                  /* CONV, dmx 3 / 4: the staged rounding's seed (0 nearest; else keyed by the flat index) */
     int sxl;                          /* CONV, dmx 3 / 4: its expression's one stored (MX, channels-last) load at the input's own
                                          position and channel, node + 1: staged 8 channels a vector load (0: per element) */
