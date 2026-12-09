@@ -83,6 +83,7 @@ typedef struct {
                                     chunks of 32 channels, 16 bytes a position; TU the K units a chunk (tap pairs; else the taps) */
 } dplan;
 static size_t stats_smem(const kern *k, const dplan *c);
+static int64_t wg_ncb(const dplan *c);
 static int qx_pad(const kern *k, const dplan *c);
 static size_t qx_et(const dplan *c) { return ((size_t)c->R * c->TX * 33 + 1) / 2 * 2; }   /* fwd_store_qx's staged floats (8-byte aligned after) */
 
@@ -473,7 +474,7 @@ void nwc_conv_grid(const kern *k, unsigned grid[3], unsigned block[3], size_t *s
         return;
     }
     block[0] = (unsigned)c.nthr, *smem = c.smem;
-    if (c.wg) grid[0] = (unsigned)c.chunks, grid[1] = (unsigned)(c.cbm * cdiv(c.Ci, c.BN)), *zero = c.chunks > 1;
+    if (c.wg) grid[0] = (unsigned)(c.chunks * wg_ncb(&c)), *zero = c.chunks > 1;
     else grid[0] = (unsigned)c.ntile, grid[1] = (unsigned)c.cbm;
 }
 
@@ -2160,11 +2161,14 @@ static void wg_tile(sbuf *b, const dplan *c, const char *t, int ind)
     sb(b, "%*sconst int64_t n = bt;\n", ind, "");
 }
 
+static int64_t wg_ncb(const dplan *c) { return c->cbm * cdiv(c->Ci, c->BN); }   /* blocks along the channels */
 static void wg_head(sbuf *b, const dplan *c, const char *ty)
 {
     sb(b, "    extern __shared__ %s sm[];\n    %s *const gs0 = sm, *const xs0 = sm + %d;\n", ty, ty, c->BM * c->GS);
     sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, wz = w / %d, wy = w %% %d;\n", (int)c->K[1], (int)c->K[1]);
-    sb(b, "    const int co0 = (int)(blockIdx.y %% %lld) * %d, ci0 = (int)(blockIdx.y / %lld) * %d;\n", (long long)c->cbm, c->BM, (long long)c->cbm, c->BN);
+    /* (the channel blocks of a chunk adjacent in the launch: they read the same voxels, from L2) */
+    sb(b, "    const int wcb = (int)(blockIdx.x %% %lld), wck = (int)(blockIdx.x / %lld);\n", (long long)wg_ncb(c), (long long)wg_ncb(c));
+    sb(b, "    const int co0 = (int)(wcb %% %lld) * %d, ci0 = (int)(wcb / %lld) * %d;\n", (long long)c->cbm, c->BM, (long long)c->cbm, c->BN);
 }
 
 /* the loop over the block's tiles: stages 1 stage each tile, then compute; stages 2 stage tile t + 1 into the other buffer while
@@ -2173,10 +2177,11 @@ static void wg_head(sbuf *b, const dplan *c, const char *ty)
 typedef void wg_grp(sbuf *, const dplan *, int gi);
 static void wg_loop(sbuf *b, const jprog *p, const kern *k, const dplan *c, int G, wg_grp *grp, const char *ty)
 {
-    sb(b, "    const int64_t tb = (int64_t)blockIdx.x * %lld, te = tb + %lld < %lld ? tb + %lld : %lld;\n", (long long)c->tpc, (long long)c->tpc,
-       (long long)c->ntile, (long long)c->tpc, (long long)c->ntile);
+    /* chunk wck's tiles: wck, wck + chunks, ..: at a time the chunks work on neighbouring tiles, whose halos they share in L2
+       (contiguous runs of tiles: ift3's 32 x 16 weight gradient read 2.2x its operands from DRAM) */
+    sb(b, "    const int64_t tb = wck, te = %lld;\n", (long long)c->ntile);
     if (c->ST == 1) {
-        sb(b, "    for (int64_t tile = tb; tile < te; tile++) {\n        %s *const gs = gs0, *const xs = xs0;\n", ty);
+        sb(b, "    for (int64_t tile = tb; tile < te; tile += %lld) {\n        %s *const gs = gs0, *const xs = xs0;\n", (long long)c->chunks, ty);
         sb(b, "        {\n");
         wg_tile(b, c, "tile", 12);
         sb(b, "            __syncthreads();\n");
@@ -2192,11 +2197,13 @@ static void wg_loop(sbuf *b, const jprog *p, const kern *k, const dplan *c, int 
     wg_tile(b, c, "tb", 8);
     wg_stage(b, p, k, c, "gs0", "xs0", 8);
     sb(b, "    }\n");
-    sb(b, "    for (int64_t tile = tb, it = 0; tile < te; tile++, it++) {\n        __syncthreads();\n");
+    sb(b, "    for (int64_t tile = tb, it = 0; tile < te; tile += %lld, it++) {\n        __syncthreads();\n", (long long)c->chunks);
     sb(b, "        %s *const gs = gs0 + (it & 1) * %zu, *const xs = xs0 + (it & 1) * %zu;\n", ty, bw, bw);
     sb(b, "        %s *const gn = gs0 + (~it & 1) * %zu, *const xn = xs0 + (~it & 1) * %zu;\n", ty, bw, bw);
-    sb(b, "        const int nx = tile + 1 < te;\n");
-    wg_tile(b, c, "nx ? tile + 1 : tile", 8);   /* the last tile stages itself again, stores nothing */
+    sb(b, "        const int nx = tile + %lld < te;\n", (long long)c->chunks);
+    char nt[64];
+    snprintf(nt, sizeof nt, "nx ? tile + %lld : tile", (long long)c->chunks);
+    wg_tile(b, c, nt, 8);   /* the last tile stages itself again, stores nothing */
     for (int gi = 0, pl = 0, ps = 0; gi < G; gi++) {
         for (; pl < NI && pl * G / NI <= gi; pl++) {
             const int x = pl >= n0, e = x ? pl - n0 : pl;
@@ -2215,7 +2222,7 @@ static void wg_store(sbuf *b, const kern *k, const dplan *c, const char *co, con
     snprintf(at, sizeof at, "b%d[((%s * %lld + %s) * %lld + wz) * %lld + wy * %lld + %s]", k->out, co, (long long)c->Ci, ci, (long long)c->K[0],
              (long long)(c->K[1] * c->K[2]), (long long)c->K[2], tx);
     if (k->wpart)   /* (chunk blockIdx.x's row of the partials) */
-        sb(b, "    if (%s < %lld && %s < %lld) b%d[(int64_t)blockIdx.x * %lldll + ((%s * %lld + %s) * %lld + wz) * %lld + wy * %lld + %s] = %s;\n", co,
+        sb(b, "    if (%s < %lld && %s < %lld) b%d[(int64_t)wck * %lldll + ((%s * %lld + %s) * %lld + wz) * %lld + wy * %lld + %s] = %s;\n", co,
            (long long)c->Co, ci, (long long)c->Ci, k->wpart - 1, (long long)(c->Co * c->Ci * c->K[0] * c->K[1] * c->K[2]), co, (long long)c->Ci, ci,
            (long long)c->K[0], (long long)(c->K[1] * c->K[2]), (long long)c->K[2], tx, v);
     else if (c->chunks > 1) sb(b, "    if (%s < %lld && %s < %lld) atomicAdd(&%s, %s);\n", co, (long long)c->Co, ci, (long long)c->Ci, at, v);
