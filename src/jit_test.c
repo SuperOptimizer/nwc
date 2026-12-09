@@ -215,6 +215,12 @@ static int tc_case(const char *prec, double tol)
 static int test_jit_tensorcore(void)
 {
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
-    return tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2);
+    int r = tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2);
+    if (nwc_gpu_has(GPU_TC5)) {   /* sm_100a / sm_103a: the bf16 GEMMs on tcgen05 alone */
+        setenv("NWC_TC5", "1", 1);
+        r |= tc_case("bf16", 1.5e-2);
+        unsetenv("NWC_TC5");
+    }
+    return r;
 }
 NWC_TEST(jit_tensorcore);
