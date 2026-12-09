@@ -7,7 +7,9 @@ B     ?= build
 CFLAGS := -static -std=c23 -O2 -march=native -ffast-math -g -pthread -D_GNU_SOURCE -MMD -Iinclude -Isrc -Ithird_party/volcomp
 CUDA  ?= $(dir $(MCC))cuda
 CFLAGS += -isystem $(CUDA)/include
-EXT   ?= $(dir $(MCC))linux-x64/ext
+# the third-party libraries (blosc, zstd, lz4, z): beside mcc, else in ~/.local/mcc's (a desk-install without them)
+EXT   ?= $(firstword $(wildcard $(dir $(MCC))linux-x64/ext/lib/libblosc.a $(HOME)/.local/mcc/linux-x64/ext/lib/libblosc.a))
+EXT   := $(patsubst %/lib/libblosc.a,%,$(EXT))
 CFLAGS += -isystem $(EXT)/include
 LIBS   := -L$(CUDA)/lib64 -L$(EXT)/lib -lcudart -lblosc -lzstd -llz4 -lz -lm -lpthread
 

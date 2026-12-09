@@ -85,6 +85,7 @@ cpu)
     suite_check "$O/t-cpu.log" cpu ;;
 det)
     gpu_env
+    export NWC_TUNE=cached NWC_SEARCH=cached   # (no tuning in the gate: cached picks, else the heuristic's)
     r=$(build/nwc test norm_repeat 2>&1 | tee "$O/norm_repeat.log" | grep -E '^[0-9]+ tests:')
     for i in 1 2; do NET_VERBOSE=1 build/examples/nets/ufsm_tiny train 6 2>&1 | tee "$O/train$i.log" | awk '$1 == "step" { printf "%s ", $NF }' > "$O/l$i"; done
     for i in 1 2; do NET_SAME=1 NET_DUMP=$O/y$i build/examples/nets/ufsm_tiny infer 3 > "$O/infer$i.log" 2>&1; done
@@ -95,7 +96,7 @@ det)
     [ $ok = 1 ] && echo "RESULT OK norm_repeat, ufsm_tiny train losses $(cat "$O/l1")equal, infer bitwise equal" || echo "RESULT FAIL $why" ;;
 nan:*)
     n=${JOB#nan:}
-    out=$(sh scripts/nancheck.sh "$n" 2>&1); rc=$?
+    out=$(NWC_TUNE=cached NWC_SEARCH=cached sh scripts/nancheck.sh "$n" 2>&1); rc=$?
     printf '%s\n' "$out" > "$O/nancheck.log"
     [ $rc = 0 ] && echo "RESULT OK $(printf '%s\n' "$out" | tail -1)" || echo "RESULT FAIL $(printf '%s\n' "$out" | tail -2 | tr '\n' ' ')" ;;
 smoke:*)
@@ -122,7 +123,8 @@ smoke:*)
     [ $ok = 1 ] && echo "RESULT OK$( [ $tuned = 1 ] && echo ' tuned'):$res" || echo "RESULT FAIL$( [ $tuned = 1 ] && echo ' tuned'):$res" ;;
 microc)
     [ -n "${MICROC:-}" ] && [ -d "$MICROC" ] || { echo "RESULT FAIL MICROC unset"; exit 1; }
-    out=$(cd "$MICROC" && make test J="${MU_J:-$(nproc)}" 2>&1); rc=$?
+    # (CUDA_VISIBLE_DEVICES unset: the cpu host's empty value hides mcuda's CPU device too, and tc5 runs on it)
+    out=$(unset CUDA_VISIBLE_DEVICES; cd "$MICROC" && make test J="${MU_J:-$(nproc)}" 2>&1); rc=$?
     printf '%s\n' "$out" > "$O/microc.log"
     s=$(printf '%s\n' "$out" | grep -E 'passed' | tr '\n' ';')
     [ $rc = 0 ] && echo "RESULT OK $s" || echo "RESULT FAIL $s $(printf '%s\n' "$out" | grep -m3 FAIL | tr '\n' ' ')" ;;

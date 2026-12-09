@@ -19,8 +19,8 @@
 #            its own cache (-N: not). Its times file (WARM.times) is the next run's costs.
 #   -c FILE  the cost table (default scripts/intgate-costs.txt): "JOB SECONDS [GPU_GB]"
 #   -p LOG   a previous run's time.log: its measured times override the table (default WARM.times when there)
-#   -t NETS  the nets whose smoke tunes from scratch (NWC_TUNE=fresh; default $INTGATE_TUNED, else the ones that met tuner
-#            bugs: papyrus dino_train ift3 restore wind96; "all": every net); the others run on cached picks, untuned
+#   -t NETS  the nets whose smoke tunes from scratch (NWC_TUNE=fresh; default $INTGATE_TUNED, else none: tuning was 78% of a
+#            cold net's wall for 2.7% of its step; "all": every net); the others run on cached picks, untuned
 #   -j SEL   the jobs, comma separated kinds or names (default all): mode, ref, det, nan, cpu, smoke, microc, smoke:ufsm_tiny ...
 #   -x SEL   jobs left out, named the same way (e.g. -x smoke:dinovol_vit when no host has the GPU memory; the summary says so)
 #   -M DIR   a built microc checkout: its make test as a job (on the cpu host)
@@ -39,7 +39,7 @@ set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 usage() { sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2; }
 SHA= MCC=${NWC_MCC:-$HOME/.local/mcc/mcc} WORK= WARM=${INTGATE_WARM:-/data/nwc-warm} COSTS=$here/scripts/intgate-costs.txt PREV=
-TUNED=${INTGATE_TUNED:-papyrus dino_train ift3 restore wind96} SEL=all EXCL= MICROC= REPO=$here DRY=0 UPDATE=1 PODS=${PODS:-/data/nwc-pods}
+TUNED=${INTGATE_TUNED:-} SEL=all EXCL= MICROC= REPO=$here DRY=0 UPDATE=1 PODS=${PODS:-/data/nwc-pods}
 while getopts s:m:w:W:c:p:t:j:x:M:r:nNUh o; do
     case $o in
     s) SHA=$OPTARG ;; m) MCC=$OPTARG ;; w) WORK=$OPTARG ;; W) WARM=$OPTARG ;; c) COSTS=$OPTARG ;; p) PREV=$OPTARG ;;
