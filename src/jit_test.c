@@ -230,8 +230,9 @@ NWC_TEST(jit_tensorcore);
 
 /* the tcgen05 conv (sm_100a / sm_103a) against the mma.sync one, under stored activations (NWC_ACT act): a conv, then a conv of
    its ReLU (the second reads a channels-last stored slot: 16-byte copies), with their gradients; ragged channels (C1 of a
-   128-channel block) and voxel tiles. bf16: kind::f16; fp8: e4m3 on kind::mxf8f6f4 (32-channel blocks: C1 a multiple of 32) */
-static int tc5conv_case(const char *act, int C1)
+   128-channel block) and voxel tiles. bf16: kind::f16; fp8: e4m3 on kind::mxf8f6f4; mx4: e2m1 on kind::mxf4 (32-channel blocks:
+   C1 a multiple of 32) */
+static int tc5conv_case(const char *act, int C1, double tol)
 {
     enum { C0 = 16, NX = 2 * C0 * 9 * 10 * 11, CM = 96 };
     static float x[NX], w0[CM * C0 * 27], w1[C0 * CM * 27], o[2][NX + CM * C0 * 27 + C0 * CM * 27 + NX];
@@ -267,7 +268,7 @@ static int tc5conv_case(const char *act, int C1)
             mx = v > mx ? v : mx;
             err = fp_le(e, err) ? err : e;
         }
-        const int ok = mx > 0 && fp_le(err, 2e-2 * mx);
+        const int ok = mx > 0 && fp_le(err, tol * mx);
         printf("  %-4s %-14s max error / scale %.1e %s\n", act, what[t], err / mx, ok ? "ok" : "FAIL");
         bad |= !ok;
         off += len[t];
@@ -277,6 +278,6 @@ static int tc5conv_case(const char *act, int C1)
 static int test_jit_tc5conv(void)
 {
     if (!have_gpu() || !nwc_gpu_has(GPU_TC5)) return printf("  no sm_100a / sm_103a GPU\n"), NWC_SKIP;
-    return tc5conv_case("bf16", 72) | tc5conv_case("fp8", 96);
+    return tc5conv_case("bf16", 72, 2e-2) | tc5conv_case("fp8", 96, 2e-2);
 }
 NWC_TEST(jit_tc5conv);

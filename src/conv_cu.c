@@ -126,6 +126,27 @@ static int wino_default(const dplan *c)
     return c->Ci >= 64 && c->Co >= 64;
 }
 
+/* the tcgen05 forward form (sm_100a / sm_103a; plan t5) for a conv of mx (0 bf16, 1 e4m3, 2 e2m1 x e2m1): dv[8] 3, the default
+   where 64 or more channels in and out; NWC_TC5=0 never, =1 always where eligible. A stored input (mx) read whole from a slot of
+   32-channel blocks, a 3D conv (N 128 voxels at least). The packing kernel follows its conv's choice (kern wino 3) */
+static int t5_elig(const kern *k, const int *dv, int mx)
+{
+    const int64_t *d = k->dc;
+    const char *t5e = getenv("NWC_TC5"), *gm = getenv("NWC_GEMM");
+    const int wd = k->kind == K_CONVW || k->wino == 1 ? k->wino : dv[8];
+    if (d[0] || !gm || strcmp(gm, "bf16") || k->dfma || k->dsp || k->msk || k->dmx >= 3 || !nwc_gpu_has(GPU_TC5) || (t5e && !strcmp(t5e, "0"))) return 0;
+    const char *f4 = getenv("NWC_TC5F4");   /* (e2m1 on kind::mxf4: not yet right, off unless NWC_TC5F4=1) */
+    if (mx == 2 && !(f4 && !strcmp(f4, "1"))) return 0;
+    if (mx) {
+        if (d[2] % 32 || d[7] <= 1) return 0;
+        if (k->kind == K_CONV) {
+            const xn *x = &k->p.x[k->ga];
+            const jslot *q = x->k == X_LOAD ? &k->p.prog->slot[x->a] : nullptr;
+            if (!q || (int)q->dt != (mx == 2 ? ST_MX4 : ST_MX8) || q->cl != d[2] || k->s2d) return 0;
+        }
+    }
+    return wd ? wd == 3 : (t5e && !strcmp(t5e, "1")) || (d[2] >= 64 && d[3] >= 64);
+}
 static void plan(const kern *k, dplan *c)
 {
     memset(c, 0, sizeof *c);
@@ -138,7 +159,7 @@ static void plan(const kern *k, dplan *c)
        (mx 2) unless NWC_MXF4=0 (or the weights e4m3, kern w8: NWC_PREC; or a GPU without block-scaled mma, Ada: the plain e4m3
        mma, f8) widens it to e4m3 (mx 1, w4) */
     const char *f4e = getenv("NWC_MXF4");
-    c->w4 = (k->dmx == 2 || k->dmx == 4) && ((f4e && !strcmp(f4e, "0")) || k->w8 || !nwc_gpu_has(GPU_MXMMA));
+    c->w4 = (k->dmx == 2 || k->dmx == 4) && ((f4e && !strcmp(f4e, "0")) || k->w8 || (!nwc_gpu_has(GPU_MXMMA) && !t5_elig(k, dv, 2)));
     c->mx = !k->dmx ? 0 : (k->dmx == 2 || k->dmx == 4) && !c->w4 ? 2 : 1;
     c->qo = k->kind == K_CONV ? (k->qo ? k->qo : k->q2 ? (int)k->p.prog->slot[k->q2 - 1].dt : 0) : 0;
     c->msk = k->kind == K_CONV && k->msk && k->mblk[0] % 8 == 0 && k->mblk[1] % 8 == 0 && k->mblk[2] % 8 == 0, c->mblk = (int)k->mblk[0];
@@ -178,20 +199,10 @@ static void plan(const kern *k, dplan *c)
        Not with what only the direct kernels do: 2:4 weights (dsp), a stored output (qo), a block mask, a phase, a space-to-depth */
     const int wd = k->kind == K_CONVW || k->wino == 1 ? k->wino : dv[8];
     const char *we = getenv("NWC_WINO");
-    /* tcgen05 (sm_100a / sm_103a): dv[8] 3, the default where 64 or more channels in and out; NWC_TC5=0 never, =1 always (where
-       eligible). The packing kernel follows its conv's choice (kern wino 3) */
-    const char *t5e = getenv("NWC_TC5");
-    int t5mx = c->mx == 1 && !c->w4 && c->Ci % 32 == 0 && c->O[0] > 1;   /* (e4m3 on kind::mxf8f6f4: N 128 at least) */
-    if (t5mx && k->kind == K_CONV) {
-        const xn *x = &k->p.x[k->ga];
-        const jslot *q = x->k == X_LOAD ? &k->p.prog->slot[x->a] : nullptr;
-        t5mx = q && (int)q->dt == ST_MX8 && q->cl == c->Ci && !k->s2d;
-    }
-    c->t5 = !c->wg && c->bf && (!c->mx || t5mx) && !k->dsp && !k->msk && !c->sq && nwc_gpu_has(GPU_TC5) && !(t5e && !strcmp(t5e, "0")) &&
-            (wd ? wd == 3 : (t5e && !strcmp(t5e, "1")) || (c->Ci >= 64 && c->Co >= 64));
+    c->t5 = t5_elig(k, dv, c->mx) && !c->w4;
     c->wino = !c->t5 && !c->wg && c->bf && !c->mx && !k->dsp && !c->qo && !(k->kind == K_CONV && k->oex) && !k->msk && !k->dph[0] && !k->s2d && KD == 3 && KH == 3 && KW == 3 && !(we && !strcmp(we, "0")) && (wd ? wd == 2 : wino_default(c));
     if (c->t5) {   /* 128 output channels x TZ 8 8 voxels a block; 8 warps as the bf16 form's 2 x 4 for its epilogue */
-        c->BM = 128, c->CK = c->mx ? 128 : 64, c->WM = 2, c->WN = 4, c->MT = 4, c->nthr = 256, c->MB = 1;
+        c->BM = 128, c->CK = c->mx == 2 ? 256 : c->mx ? 128 : 64, c->WM = 2, c->WN = 4, c->MT = 4, c->nthr = 256, c->MB = 1;
         c->TZ = c->O[0] == 1 ? 1 : 2;
         if (dv[0]) c->TZ = dv[0];
         if (c->mx && c->TZ < 2) c->TZ = 2;
@@ -287,7 +298,7 @@ static void plan(const kern *k, dplan *c)
     c->cbm = c->Cop / c->BM;
     if (c->t5) {   /* a stage: the weights (128 rows of 128 bytes), the voxels (TZ 64 rows); the sums staged as floats after */
         c->sbuf = (size_t)(128 + c->R * c->TX) * 128;
-        if (c->mx) c->sbuf = (size_t)rup((int64_t)c->sbuf + 512 * (1 + c->R * c->TX / 128), 1024);   /* (the scales, 512 bytes a 128 rows) */
+        if (c->mx) c->sbuf = (size_t)rup((int64_t)c->sbuf + 512 * c->mx * (1 + c->R * c->TX / 128), 1024);   /* (the scales: 512 bytes a 128 rows and 4 blocks) */
         const size_t ft = (size_t)128 * (c->R * c->TX + 1) * 4;
         c->smem = (c->sbuf * (size_t)c->ST > ft ? c->sbuf * (size_t)c->ST : ft) + 1024;
     } else if (c->wino) {
@@ -362,7 +373,7 @@ static int64_t pack_elems(const dplan *c)
 {
     /* mx: fragments (32 lanes x 4 words), then the scales (a word a lane); sp: the compressed fragments, then the metadata
        (mx sp: fragments, scales, metadata) */
-    if (c->t5) return c->Cop / 128 * c->T * (c->Cip / c->CK) * (c->mx ? 4224 : 4096);
+    if (c->t5) return c->Cop / 128 * c->T * (c->Cip / c->CK) * (4096 + 128 * c->mx);
     if (c->mx) return c->Cop / 16 * c->TU * (c->Cip / c->CK) * (c->sp ? 192 : 160);
     if (c->sp) return c->Cop / 16 * c->T * (c->Cip / 32) * 160;
     if (c->wino) return c->Copw / 16 * c->T * (c->Cipw / 16) * 128;
@@ -2664,30 +2675,38 @@ static void emit_pack_t5(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "}\n");
 }
 
-/* mx (e4m3 on kind::mxf8f6f4): a (128-row block, tap, 128-channel chunk) tile of 16 KB of codes in the same layout, then 512 bytes
-   of scales (ue8m0, a row and 32 channels: byte (r % 32) 16 + (r / 32) 4 + j, tcgen05.cp 32x128b.warpx4's); a thread a row and
-   32-channel block, rounded as emit_pack_mx */
+/* mx (e4m3 on kind::mxf8f6f4, mx 2 e2m1 on kind::mxf4: 128 bytes of a row a step, 128 / 256 channels): a (128-row block, tap,
+   chunk) tile of 16 KB of codes in the same layout (e2m1: the even channel in the low nibble), then 512 bytes of scales a 4 blocks
+   (ue8m0, a row and 32 channels: block j at chunk j / 4, byte (r % 32) 16 + (r / 32) 4 + j % 4, tcgen05.cp 32x128b.warpx4's); a
+   thread a row and 32-channel block, rounded as emit_pack_mx */
 static void emit_pack_t5mx(sbuf *b, const jprog *p, int ki, const dplan *c)
 {
     const kern *k = &p->k[ki];
     const int KH = (int)c->K[1], KW = (int)c->K[2];
-    const int64_t KC = c->Cip / 128, rows = c->Cop * c->T * KC * 4;
+    const int f4 = c->mx == 2, NBK = c->CK / 32;
+    const int64_t KC = c->Cip / c->CK, rows = c->Cop * c->T * KC * NBK;
     header(b, p, ki, 256, 1);
     sb(b, "    uint8_t *const wb = (uint8_t *)b%d;\n", k->out);
     sb(b, "    for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += (int64_t)gridDim.x * 256) {\n", (long long)rows);
-    sb(b, "        const int j = (int)(e & 3), r = (int)(e >> 2 & 127);\n");
-    sb(b, "        const int64_t f = e >> 9, kc = f %% %lld, tap = f / %lld %% %d, cb = f / %lld, co = cb * 128 + r;\n", (long long)KC, (long long)KC, c->T,
+    sb(b, "        const int j = (int)(e %% %d), r = (int)(e / %d %% 128);\n", NBK, NBK);
+    sb(b, "        const int64_t fq = e / %d;\n", NBK * 128);
+    sb(b, "        const int64_t f = fq, kc = f %% %lld, tap = f / %lld %% %d, cb = f / %lld, co = cb * 128 + r;\n", (long long)KC, (long long)KC, c->T,
        (long long)(KC * c->T));
-    sb(b, "        uint8_t *const tb = wb + f * 16896;\n        float w[32];\n        uint32_t am = 0;\n");
-    sb(b, "        for (int i = 0; i < 32; i++) {\n            float x = 0.0f;\n            const int64_t ci = kc * 128 + j * 32 + i;\n");
+    sb(b, "        uint8_t *const tb = wb + f * %d;\n        float w[32];\n        uint32_t am = 0;\n", 16384 + 512 * c->mx);
+    sb(b, "        for (int i = 0; i < 32; i++) {\n            float x = 0.0f;\n            const int64_t ci = kc * %d + j * 32 + i;\n", c->CK);
     sb(b, "            if (co < %lld && ci < %lld) {\n", (long long)c->Co, (long long)c->Ci);
     sb(b, "                const int64_t v0 = co, v1 = ci, v2 = tap / %d, v3 = tap / %d %% %d, v4 = tap %% %d;\n", KH * KW, KW, KH, KW);
     value(b, k, k->root, "x", 16);
     sb(b, "            }\n            w[i] = nwc_mx_ftz(x);\n            am = (nwc_bits(w[i]) & 0x7fffffffu) > am ? nwc_bits(w[i]) & 0x7fffffffu : am;\n        }\n");
-    sb(b, "        const int qe = nwc_mx_e(am, 0);\n        const float m = nwc_float((uint32_t)(127 - qe) << 23);\n");
-    sb(b, "        for (int i = 0; i < 32; i++) {\n            const int kk = j * 32 + i;\n");
-    sb(b, "            tb[r * 128 + (((kk >> 4) ^ (r & 7)) << 4) + (kk & 15)] = (uint8_t)nwc_enc_e4m3(nwc_q_e4m3(w[i] * m, 0.0f, 0));\n        }\n");
-    sb(b, "        tb[16384 + (r & 31) * 16 + (r >> 5) * 4 + j] = (uint8_t)(qe + 127);\n    }\n");
+    sb(b, "        const int qe = nwc_mx_e(am, %d);\n        const float m = nwc_float((uint32_t)(127 - qe) << 23);\n", f4);
+    if (f4) {
+        sb(b, "        for (int i = 0; i < 32; i += 2) {\n            const int kb = (j * 32 + i) >> 1;\n");
+        sb(b, "            tb[r * 128 + (((kb >> 4) ^ (r & 7)) << 4) + (kb & 15)] = (uint8_t)(nwc_e2m1(w[i] * m) | nwc_e2m1(w[i + 1] * m) << 4);\n        }\n");
+    } else {
+        sb(b, "        for (int i = 0; i < 32; i++) {\n            const int kk = j * 32 + i;\n");
+        sb(b, "            tb[r * 128 + (((kk >> 4) ^ (r & 7)) << 4) + (kk & 15)] = (uint8_t)nwc_enc_e4m3(nwc_q_e4m3(w[i] * m, 0.0f, 0));\n        }\n");
+    }
+    sb(b, "        tb[16384 + (j >> 2) * 512 + (r & 31) * 16 + (r >> 5) * 4 + (j & 3)] = (uint8_t)(qe + 127);\n    }\n");
     for (int i = 0; i < k->nst; i++)
         sb(b, "    for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += (int64_t)gridDim.x * 256) b%d[e] = 0.f;\n",
            (long long)p->slot[k->sts[i]].numel, k->sts[i]);
@@ -2715,11 +2734,12 @@ static void emit_fwd_t5(sbuf *b, const jprog *p, int ki, const dplan *c)
     const kern *k = &p->k[ki];
     const int KH = (int)c->K[1], KW = (int)c->K[2], N = c->R * c->TX, ST = c->ST, TB = (int)c->sbuf, NB = N * 8 / 256, FS = N + 1, mx = c->mx;
     const int64_t KC = c->Cip / c->CK, NK = KC * c->T;
-    /* mx: e4m3 (format 0) A and B, ue8m0 scales (bit 23), the scale ids (A 29, B 4) the mma's 32-channel block j */
-    const uint32_t idesc = mx ? 1u << 23 | (uint32_t)(N >> 3) << 17 | (uint32_t)(128 >> 4) << 24
+    /* mx: e4m3 (format 0) A and B, mx 2 e2m1 (1 at bits 7, 10); ue8m0 scales (bit 23), the scale ids (A 29, B 4): the mma's first
+       32-channel block in its 4-byte word */
+    const uint32_t idesc = mx ? 1u << 23 | (mx == 2 ? 1u << 7 | 1u << 10 : 0u) | (uint32_t)(N >> 3) << 17 | (uint32_t)(128 >> 4) << 24
                               : 1u << 4 | 1u << 7 | 1u << 10 | (uint32_t)(N >> 3) << 17 | (uint32_t)(128 >> 4) << 24;
     /* tensor memory: the sums (N columns), mx the scales after them (two sets: A's 4 columns, B's 4 a 128 rows) */
-    const int NSC = 4 * (1 + N / 128), NCOL = mx ? (N + 2 * NSC <= 256 ? 256 : 512) : N;
+    const int NCH = mx, NSC = 4 * NCH * (1 + N / 128), NCOL = mx ? (N + 2 * NSC <= 256 ? 256 : 512) : N;
     const int src = mx ? k->p.x[k->ga].a : t5_src(p, k, c);
     header(b, p, ki, 256, 1);
     sb(b, "    extern __shared__ __align__(1024) uint32_t xs[];\n    __shared__ __align__(8) uint64_t t5full[%d], t5empty[%d], t5done;\n    __shared__ uint32_t t5tmem;\n", ST, ST);
@@ -2739,7 +2759,7 @@ static void emit_fwd_t5(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    asm volatile(\"tcgen05.fence::before_thread_sync;\");\n    __syncthreads();\n    asm volatile(\"tcgen05.fence::after_thread_sync;\");\n");
     sb(b, "    const uint32_t t5tm = t5tmem;\n");
     sb(b, "#define T5WAIT(A5_, P5_) do { uint32_t ok_; do asm volatile(\"{\\n .reg .pred p;\\n mbarrier.try_wait.parity.shared::cta.b64 p, [%%1], %%2;\\n selp.u32 %%0, 1, 0, p;\\n}\" : \"=r\"(ok_) : \"r\"(A5_), \"r\"((uint32_t)(P5_)) : \"memory\"); while (!ok_); } while (0)\n");
-    const int WC = mx ? 1056 : 1024;   /* a weight tile's 16-byte chunks */
+    const int WC = 1024 + 32 * mx;   /* a weight tile's 16-byte chunks */
     sb(b, "    const uint4 *const t5w = (const uint4 *)b%d + (int64_t)cb * %lld;\n", k->aux, (long long)(c->T * KC * WC));
     sb(b, "    for (int it = 0; it <= %lld; it++) {\n", (long long)NK);
     sb(b, "        if (it < %lld) {\n", (long long)NK);
@@ -2756,13 +2776,13 @@ static void emit_fwd_t5(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "            for (int i = 0; i < %d; i++) {\n", NB);
     sb(b, "                const int e = threadIdx.x + i * 256, nn = e >> 3, q = e & 7;\n");
     sb(b, "                const int iz = z0 + nn / 64 + tz - %d, iy = y0 + (nn >> 3 & 7) + ty - %d, ix = x0 + (nn & 7) + tx - %d, ch = kc * %d + q * %d;\n",
-       (int)c->P[0], (int)c->P[1], (int)c->P[2], c->CK, mx ? 16 : 8);
+       (int)c->P[0], (int)c->P[1], (int)c->P[2], c->CK, mx == 2 ? 32 : mx ? 16 : 8);
     sb(b, "                const int ok = iz >= 0 && iz < %lld && iy >= 0 && iy < %lld && ix >= 0 && ix < %lld && ch < %lld;\n", (long long)c->X[0],
        (long long)c->X[1], (long long)c->X[2], (long long)c->Ci);
     sb(b, "                const uint32_t d_ = sb_ + (uint32_t)nn * 128u + (uint32_t)((q ^ (nn & 7)) << 4);\n");
-    if (mx) {   /* 16 codes a copy */
-        sb(b, "                const uint8_t *const s5 = ok ? b%d + (((n * %lld + iz) * %lld + iy) * %lld + ix) * %lld + ch : b%d;\n", src, (long long)c->X[0],
-           (long long)c->X[1], (long long)c->X[2], (long long)p->slot[src].cl, src);
+    if (mx) {   /* 16 / 32 codes a copy */
+        sb(b, "                const uint8_t *const s5 = ok ? b%d + ((((n * %lld + iz) * %lld + iy) * %lld + ix) * %lld + ch)%s : b%d;\n", src, (long long)c->X[0],
+           (long long)c->X[1], (long long)c->X[2], (long long)p->slot[src].cl, mx == 2 ? " / 2" : "", src);
         sb(b, "                asm volatile(\"cp.async.cg.shared.global [%%0], [%%1], 16, %%2;\" :: \"r\"(d_), \"l\"(s5), \"r\"(ok ? 16 : 0) : \"memory\");\n");
     } else if (src >= 0) {
         sb(b, "                const uint16_t *const s5 = ok ? b%d + (((n * %lld + iz) * %lld + iy) * %lld + ix) * %lld + ch : b%d;\n", src, (long long)c->X[0],
@@ -2787,11 +2807,13 @@ static void emit_fwd_t5(sbuf *b, const jprog *p, int ki, const dplan *c)
         sb(b, "            for (int nn = threadIdx.x; nn < %d; nn += 256) {\n", N);
         sb(b, "                const int iz = z0 + nn / 64 + tz - %d, iy = y0 + (nn >> 3 & 7) + ty - %d, ix = x0 + (nn & 7) + tx - %d;\n", (int)c->P[0], (int)c->P[1], (int)c->P[2]);
         sb(b, "                const int inb = iz >= 0 && iz < %lld && iy >= 0 && iy < %lld && ix >= 0 && ix < %lld;\n", (long long)c->X[0], (long long)c->X[1], (long long)c->X[2]);
-        sb(b, "                const int64_t sp_ = %lldll + (((n * %lld + iz) * %lld + iy) * %lld + ix) * %lld + kc * 4;\n", (long long)nwc_slot_so(&p->slot[src]),
-           (long long)c->X[0], (long long)c->X[1], (long long)c->X[2], (long long)(c->Ci / 32));
-        sb(b, "                uint32_t u_ = 0;\n                for (int j = 0; j < 4; j++) u_ |= (uint32_t)(inb && kc * 128 + j * 32 < %lld ? b%d[sp_ + j] : 127) << 8 * j;\n",
-           (long long)c->Ci, src);
-        sb(b, "                asm volatile(\"st.shared.b32 [%%0], %%1;\" :: \"r\"(sc_ + 512u + (uint32_t)(nn >> 7) * 512u + (uint32_t)(nn & 31) * 16u + (uint32_t)(nn >> 5 & 3) * 4u), \"r\"(u_) : \"memory\");\n");
+        sb(b, "                const int64_t sp_ = %lldll + (((n * %lld + iz) * %lld + iy) * %lld + ix) * %lld + kc * %d;\n", (long long)nwc_slot_so(&p->slot[src]),
+           (long long)c->X[0], (long long)c->X[1], (long long)c->X[2], (long long)(c->Ci / 32), 4 * NCH);
+        sb(b, "                for (int h = 0; h < %d; h++) {\n                    uint32_t u_ = 0;\n", NCH);
+        sb(b, "                    for (int j = 0; j < 4; j++) u_ |= (uint32_t)(inb && kc * %d + (h * 4 + j) * 32 < %lld ? b%d[sp_ + h * 4 + j] : 127) << 8 * j;\n",
+           c->CK, (long long)c->Ci, src);
+        sb(b, "                    asm volatile(\"st.shared.b32 [%%0], %%1;\" :: \"r\"(sc_ + (uint32_t)(%d + h * %d + (nn >> 7)) * 512u + (uint32_t)(nn & 31) * 16u + (uint32_t)(nn >> 5 & 3) * 4u), \"r\"(u_) : \"memory\");\n                }\n",
+           NCH, N / 128);
         sb(b, "            }\n");
     }
     sb(b, "        }\n");
@@ -2806,13 +2828,16 @@ static void emit_fwd_t5(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "                const uint32_t sa_ = t5s0 + (uint32_t)s1 * %du, sb_ = sa_ + 16384u;\n", TB);
     if (mx) {   /* the scales into tensor memory first (set (it - 1) & 1: the mma before may still read the other) */
         sb(b, "                const uint32_t sf_ = t5tm + %du + (uint32_t)(((it - 1) & 1) * %d), sc_ = sb_ + %du;\n", N, NSC, N * 128);
-        sb(b, "                for (int h = 0; h < %d; h++)\n", 1 + N / 128);
+        sb(b, "                for (int h = 0; h < %d; h++)\n", NCH * (1 + N / 128));
         sb(b, "                    asm volatile(\"tcgen05.cp.cta_group::1.32x128b.warpx4 [%%0], %%1;\" :: \"r\"(sf_ + 4u * h), \"l\"((uint64_t)(((sc_ + 512u * h) >> 4) & 0x3fffu) | 8ull << 16 | 8ull << 32 | 1ull << 46));\n");
     }
     sb(b, "                for (int j_ = 0; j_ < 4; j_++) {\n");
     sb(b, "                    const uint64_t da_ = (uint64_t)(((sa_ + j_ * 32u) >> 4) & 0x3fffu) | 1ull << 16 | 64ull << 32 | 1ull << 46 | 2ull << 61;\n");
     sb(b, "                    const uint64_t db_ = (uint64_t)(((sb_ + j_ * 32u) >> 4) & 0x3fffu) | 1ull << 16 | 64ull << 32 | 1ull << 46 | 2ull << 61;\n");
-    if (mx)
+    if (mx == 2)   /* (K 64: blocks 2 j, 2 j + 1, of word j / 2) */
+        sb(b, "                    asm volatile(\"{\\n .reg .pred p;\\n setp.ne.b32 p, %%4, 0;\\n tcgen05.mma.cta_group::1.kind::mxf4.block_scale.scale_vec::2X [%%0], %%1, %%2, %%3, [%%5], [%%6], p;\\n}\" :: \"r\"(t5tm), \"l\"(da_), \"l\"(db_), \"r\"(%uu | (uint32_t)(j_ & 1) << 5 | (uint32_t)(j_ & 1) << 30), \"r\"((int)(it > 1 || j_)), \"r\"(sf_ + 4u * (j_ >> 1)), \"r\"(sf_ + %du + %du * (j_ >> 1)));\n",
+           idesc, 4 * NCH, 4 * (N / 128));
+    else if (mx)
         sb(b, "                    asm volatile(\"{\\n .reg .pred p;\\n setp.ne.b32 p, %%4, 0;\\n tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X [%%0], %%1, %%2, %%3, [%%5], [%%6], p;\\n}\" :: \"r\"(t5tm), \"l\"(da_), \"l\"(db_), \"r\"(%uu | (uint32_t)j_ << 4 | (uint32_t)j_ << 29), \"r\"((int)(it > 1 || j_)), \"r\"(sf_), \"r\"(sf_ + 4u));\n", idesc);
     else
         sb(b, "                    asm volatile(\"{\\n .reg .pred p;\\n setp.ne.b32 p, %%4, 0;\\n tcgen05.mma.cta_group::1.kind::f16 [%%0], %%1, %%2, %%3, p;\\n}\" :: \"r\"(t5tm), \"l\"(da_), \"l\"(db_), \"r\"(%uu), \"r\"((int)(it > 1 || j_)));\n", idesc);
