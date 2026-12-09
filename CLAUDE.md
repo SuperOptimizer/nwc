@@ -1,0 +1,48 @@
+# nwc: working notes for Claude
+
+nwc is a C23 trace+JIT neural-net compiler for the Vesuvius Challenge nets (README.md is the user's guide;
+docs/internals.md is the design). It is built **only** by microc's `mcc` (~/trex-deps/microc, our own toolchain).
+Own stack first: mcc's own SASS (`NWC_SASS=own`, the default) and mcuda power everything; NVIDIA's ptxas is a
+reference only (`NWC_SASS=ptxas`). Perf comes second to correctness, but the goal is hardware-limit kernels for every
+net in examples/nets/.
+
+## Machines
+- **Laptop (WSL, RTX 5080 Laptop): no GPU jobs.** Edit, build, CPU tests only (`MCUDA_BACKEND=cpu build/nwc test`).
+- **forlindesk2** (ssh; 32 cores, 2x RTX 5060 Ti 16 GB, sm_120): all GPU work, the gate, warm caches. Work dirs under /data.
+- **Pods** (RunPod, /data/nwc-pods on forlindesk2: deploy.sh, podprep.sh, podsync.sh, status.sh): only when the user
+  asks. Never print the RunPod API key. Terminate pods when done.
+- Never modify or delete scroll data: /data/ultra-corpus, /vesuvius, ~/nas. Delete only dirs nwc work created, by name
+  (no `rm` with globs, no `cd x && rm`).
+
+## Build and test
+    make MCC=~/.local/mcc-<rev>/mcc            # build/nwc + build/libnwc.a (ext libs: <mcc dir>/linux-x64/ext)
+    build/nwc test --quick                     # inner loop
+    build/nwc test --area conv,mx              # one area
+    scripts/testmodes.sh                       # GPU suite in def / fp8 / mx4 / graphopt
+- Tests: `NWC_TEST(name)` / `NWC_TEST_F(name, flags)` in `*_test.c`. A test that needs special hardware
+  (sm_100a/sm_103a tcgen05, block-scaled mma) must be `NWC_T_HW`: under `NWC_TEST_REQUIRE_GPU=1` any other skip fails.
+  A test that is inherently f32 is `NWC_T_PLAIN` (keep it through merges: losing it fails 7 ink tests under fp8/mx4).
+- **Never tune in tests or gates.** Tuning is ~78% of a cold run for ~3% step time. Use `NWC_TUNE=0`/`cached`,
+  `NWC_SEARCH=0`/`cached`; tune only when measuring perf.
+- Share caches: `NWC_CACHE` is safe across processes and checkouts with the same mcc; seed from forlindesk2
+  /data/nwc-warm instead of starting cold.
+
+## Integration (docs/integration.md is the full procedure)
+- Work goes to **main**. The user wants everything merged; don't park finished or WIP work on side branches.
+- Merge origin/main into your branch often (at least before reporting ready); stale branches cost the integrator.
+- Gate on forlindesk2: `sh scripts/intgate.sh -s <sha> -m ~/.local/mcc-<rev>/mcc -M <microc dir> -x smoke:dinovol_vit gpu0 gpu1 cpu`
+  (`-n` prints the plan). dinovol_vit's train needs 24 GB: not on a 16 GB card.
+- Hosts are flock'd by the gate; never start a second runner on the same GPU (duplicate runners caused false OOMs).
+- A microc change: build and install a new mcc (`make && make x64 && make cuda && make desk-install
+  DEST=~/.local/mcc-<rev>`), test nwc against it, push microc main and nwc main together, update README's tested rev.
+- After integrating: delete merged branches and worktrees (local and origin), kill stale waiters on forlindesk2.
+- Time every integration step; the slow parts are compiling (thousands of kernels per net, per mode), not running.
+
+## Agents
+- Few agents: one or two at most; ask the user before starting more. Don't fan out because a list has many items.
+- Don't stop, redirect or interrupt the B300/sm_103 agent. If it dies, resume it.
+- No new pods without the user saying so.
+
+## Commits
+End messages with the session's Co-Authored-By / Claude-Session lines. Commit messages say what changed and why,
+with measured numbers where it's perf.
