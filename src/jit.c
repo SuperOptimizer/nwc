@@ -1895,12 +1895,16 @@ static double prog_floor(const jprog *p)
     }
     return t;
 }
-/* (bound > 0: a run slower than 1.3 x bound ends it, the candidate cannot win) */
-static void **bind_dev(jprog *p, int nr, nt_node *const *roots)
+/* A program bound for repeated timed runs (the schedule search, joint.c's calibration): its inputs live in the arena,
+   whose planner reuses an input's bytes after its last reader, so each run starts by restoring them from a device copy
+   (I[s]). Run once, a step uploads them each time; run again without this, a run read the temporaries of the one before
+   as its inputs (NaN, garbage indices: error 700 in papyrus's search). (bound > 0: a run slower than 1.3 x bound ends it,
+   the candidate cannot win) */
+static void **bind_dev(jprog *p, int nr, nt_node *const *roots, void ***in)
 {
     nlist L = {0};
     leaves(nr, roots, &L);
-    void **B = calloc((size_t)p->nslot + 1, sizeof *B);
+    void **B = calloc((size_t)p->nslot + 1, sizeof *B), **I = calloc((size_t)p->nslot + 1, sizeof *I);
     if (!gstream) ck(cudaStreamCreate(&gstream), "stream");
     int li = 0;
     for (int s = 0; s < p->nslot; s++) {
@@ -1910,28 +1914,45 @@ static void **bind_dev(jprog *p, int nr, nt_node *const *roots)
         if (q->kind == SB_PARAM) B[s] = dev_copy(t);
         else if (q->kind == SB_EXT) B[s] = t->xbuf;
         else {
+            const size_t bytes = (size_t)q->numel * esize(q->dt);
             B[s] = (char *)p->arena + q->off;
-            ck(cudaMemcpyAsync(B[s], t->raw, (size_t)q->numel * esize(q->dt), cudaMemcpyHostToDevice, gstream), "input upload");
+            ck(cudaMalloc(&I[s], bytes ? bytes : 4), "input copy");
+            ck(cudaMemcpyAsync(I[s], t->raw, bytes, cudaMemcpyHostToDevice, gstream), "input upload");
         }
     }
     free(L.v);
+    *in = I;
     return B;
+}
+static void inputs_restore(const jprog *p, void **B, void **I)
+{
+    for (int s = 0; s < p->nslot; s++)
+        if (I[s]) ck(cudaMemcpyAsync(B[s], I[s], (size_t)p->slot[s].numel * esize(p->slot[s].dt), cudaMemcpyDeviceToDevice, gstream), "input restore");
+}
+static void inputs_free(const jprog *p, void **I)
+{
+    ck(cudaStreamSynchronize(gstream), "input copies");
+    for (int s = 0; s < p->nslot; s++)
+        if (I[s]) cudaFree(I[s]);
+    free(I);
 }
 /* joint.c's calibration (GPU): each kernel's device time, the minimum over reps runs with events either side of each launch */
 void nwc_jit_time_kernels(jprog *p, int nr, nt_node *const *roots, double *kt, int reps)
 {
     if (p->backend != BK_GPU) return;
-    void **B = bind_dev(p, nr, roots);
+    void **I, **B = bind_dev(p, nr, roots, &I);
     prof_init();
     const int pv = prof;
     prof = 0;
     if (!p->plan) plan_gpu(p);
+    inputs_restore(p, B, I);
     enqueue_kernels(p, B);
     ck(cudaStreamSynchronize(gstream), "kernel times warm-up");
     static cudaEvent_t ev[2];
     if (!ev[0]) ck(cudaEventCreate(&ev[0]), "event"), ck(cudaEventCreate(&ev[1]), "event");
     for (int i = 0; i < p->nk; i++) kt[i] = 1e30;
-    for (int r = 0; r < reps; r++)
+    for (int r = 0; r < reps; r++) {
+        inputs_restore(p, B, I);
         for (int i = 0; i < p->nk; i++) {
             if (p->nxf) nwc_plan_xfer(p, i, B, gstream);
             ck(cudaEventRecord(ev[0], gstream), "event");
@@ -1942,20 +1963,25 @@ void nwc_jit_time_kernels(jprog *p, int nr, nt_node *const *roots, double *kt, i
             ck(cudaEventElapsedTime(&ms, ev[0], ev[1]), "event");
             if (ms * 1e-3 < kt[i]) kt[i] = ms * 1e-3;
         }
+    }
     prof = pv;
+    inputs_free(p, I);
     free(B);
 }
 static double time_prog(jprog *p, int nr, nt_node *const *roots, double cap, double bound)
 {
-    void **B = bind_dev(p, nr, roots);
+    void **I, **B = bind_dev(p, nr, roots, &I);
     prof_init();
     const int pv = prof;
     prof = 0;
+    inputs_restore(p, B, I);
     enqueue_kernels(p, B);
     ck(cudaStreamSynchronize(gstream), "search warm-up");
     double best = 1e30;
     const double t0 = wall();
     for (int r = 0; r < 20 && (r < 3 || wall() - t0 < cap); r++) {
+        inputs_restore(p, B, I);   /* (before the clock: a step uploads them before its kernels too) */
+        ck(cudaStreamSynchronize(gstream), "input restore");
         const double a = wall();
         enqueue_kernels(p, B);
         ck(cudaStreamSynchronize(gstream), "search run");
@@ -1964,6 +1990,7 @@ static double time_prog(jprog *p, int nr, nt_node *const *roots, double cap, dou
         if (bound > 0 && best > 1.3 * bound) break;
     }
     prof = pv;
+    inputs_free(p, I);
     free(B);
     return best;
 }
