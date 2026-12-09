@@ -22,6 +22,7 @@
 #   -t NETS  the nets whose smoke tunes from scratch (NWC_TUNE=fresh; default $INTGATE_TUNED, else the ones that met tuner
 #            bugs: papyrus dino_train ift3 restore wind96; "all": every net); the others run on cached picks, untuned
 #   -j SEL   the jobs, comma separated kinds or names (default all): mode, ref, det, nan, cpu, smoke, microc, smoke:ufsm_tiny ...
+#   -x SEL   jobs left out, named the same way (e.g. -x smoke:dinovol_vit when no host has the GPU memory; the summary says so)
 #   -M DIR   a built microc checkout: its make test as a job (on the cpu host)
 #   -r REPO  the nwc repository the commit comes from (default this checkout)
 #   -n       print the plan (jobs, costs, the longest-first assignment) and stop;  -N  do not update WARM
@@ -37,11 +38,11 @@ set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 usage() { sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2; }
 SHA= MCC=${NWC_MCC:-$HOME/.local/mcc/mcc} WORK= WARM=${INTGATE_WARM:-/data/nwc-warm} COSTS=$here/scripts/intgate-costs.txt PREV=
-TUNED=${INTGATE_TUNED:-papyrus dino_train ift3 restore wind96} SEL=all MICROC= REPO=$here DRY=0 UPDATE=1 PODS=${PODS:-/data/nwc-pods}
-while getopts s:m:w:W:c:p:t:j:M:r:nNh o; do
+TUNED=${INTGATE_TUNED:-papyrus dino_train ift3 restore wind96} SEL=all EXCL= MICROC= REPO=$here DRY=0 UPDATE=1 PODS=${PODS:-/data/nwc-pods}
+while getopts s:m:w:W:c:p:t:j:x:M:r:nNh o; do
     case $o in
     s) SHA=$OPTARG ;; m) MCC=$OPTARG ;; w) WORK=$OPTARG ;; W) WARM=$OPTARG ;; c) COSTS=$OPTARG ;; p) PREV=$OPTARG ;;
-    t) TUNED=$OPTARG ;; j) SEL=$OPTARG ;; M) MICROC=$OPTARG ;; r) REPO=$OPTARG ;; n) DRY=1 ;; N) UPDATE=0 ;; *) usage ;;
+    t) TUNED=$OPTARG ;; j) SEL=$OPTARG ;; x) EXCL=$OPTARG ;; M) MICROC=$OPTARG ;; r) REPO=$OPTARG ;; n) DRY=1 ;; N) UPDATE=0 ;; *) usage ;;
     esac
 done
 shift $((OPTIND - 1))
@@ -71,7 +72,8 @@ alljobs() {
     git -C "$REPO" ls-tree --name-only "$FULL" examples/nets/ | sed -n 's|^examples/nets/\(.*\)\.c$|smoke:\1|p'
     [ -z "$MICROC" ] || echo microc
 }
-selected() {   # JOB: in SEL (its kind or its name)
+selected() {   # JOB: in SEL (its kind or its name), not in EXCL
+    for s in $(echo "$EXCL" | tr , ' '); do [ "$s" = "$1" ] || [ "$s" = "${1%%:*}" ] && return 1; done
     [ "$SEL" = all ] && return 0
     for s in $(echo "$SEL" | tr , ' '); do [ "$s" = "$1" ] || [ "$s" = "${1%%:*}" ] && return 0; done
     return 1
@@ -237,6 +239,8 @@ tline gate all "$T0" "$T1" "$(grep -c '|FAIL|' "$WORK/results")" "$left jobs no 
 # ---- the summary ----
 {
     echo "intgate $RUNID: nwc $FULL, mcc $MCCID, hosts $HOSTS"
+    [ -z "$EXCL" ] || echo "left out (-x): $EXCL"
+    [ "$SEL" = all ] || echo "only (-j): $SEL"
     echo
     printf '%-26s %-12s %-4s %6s %6s  %s\n' job host res wall pred detail
     sort -t'|' -k4,4nr "$WORK/results" | awk -F'|' '{ printf "%-26s %-12s %-4s %6s %6s  %s\n", $1, $2, $3, $4, $5, substr($6, 1, 140) }'

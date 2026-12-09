@@ -1,0 +1,91 @@
+# Integration rounds in under an hour
+
+An integration round stacks the branches that are ready onto main, gates the stack (CPU suite, the GPU suite in 4 modes,
+the ptxas reference, determinism, nancheck, a 1-step smoke of every net, microc's tests) and pushes main once. The ultra
+batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run a round now.
+
+## Running a round
+
+1. **Branches merge main often.** Snippet for agents (put it in their brief):
+
+   > Before you report READY, and at least every few hours while you work: `git fetch origin && git merge origin/main`,
+   > resolve, rebuild, rerun your tests, push. A branch that is a day behind main is the integrator's conflict, not yours;
+   > one that merged main an hour ago stacks with no conflict. Report READY with the sha you pushed.
+
+2. **Stack** (any machine with the repo; a worktree of its own, nothing pushed):
+
+       scripts/intstack.sh wf/a wf/b wf/c ...          # onto origin/main, as int/stack-MMDD-HHMM in ../nwc-intstack-MMDD-HHMM
+
+   It stops at the first conflict with the files listed (resolve in the worktree, `git commit --no-edit`, then
+   `scripts/intstack.sh -c -w DIR`), or with `-s` skips the conflicting branches and stacks the rest (hand each back to its
+   agent: "merge main, push"). Its table has each branch's merge time, files changed and conflicting files.
+
+3. **microc**, if the round has microc branches: stack them the same way in microc (`git merge` each, or intstack.sh's
+   loop by hand), `make && make x64 && make cuda`, `make desk-install DEST=~/.local/mcc-<rev>` and copy it to forlindesk2.
+   Its `make test` now runs in parallel (below): 35 s on the laptop, 6 s on forlindesk2, as a gate job (`-M`).
+
+4. **Gate** on forlindesk2 (its 2 GPUs, plus pods when the round is big):
+
+       ssh forlindesk2
+       cd /data/<checkout> && git fetch && git checkout <the stack's sha or a branch with scripts/intgate.sh>
+       sh scripts/intgate.sh -s <stack sha> -m ~/.local/mcc-<rev>/mcc -M /data/<microc checkout> gpu0 gpu1 cpu [pod:NAME ...]
+
+   `-s` takes a sha (pushed or not: the source goes to the hosts by `git archive`), HEAD, or a ref fetched from origin.
+   `-n` prints the plan first: the jobs, their costs, the longest-first assignment and the predicted wall time.
+   Pods: `deploy.sh`, `podprep.sh`, then `/data/nwc-pods/podwarm.sh NAME /data/nwc-warm ~/.local/mcc-<rev>` while
+   stacking, so the gate's prep ships nothing.
+
+5. **Push** main when the summary says PASS (the gate does not push). A passing gate has also refreshed the warm cache.
+
+## The gate (scripts/intgate.sh)
+
+- **Hosts:** `gpuN` (a GPU of this machine), `cpu` (CPU jobs: the CPU suite, microc), `pod:NAME` (through
+  /data/nwc-pods/NAME/ssh), `ssh:HOST[:DIR][@N]`. Local hosts share one checkout, one build and one cache.
+- **Jobs** (scripts/intgate-host.sh): `mode:def|fp8|mx4|go` (the GPU suite, `NWC_TEST_REQUIRE_GPU=1`: any skip that is
+  not an `NWC_T_HW` test's fails; checked by the script as well, for checkouts whose nwc does not), `ref` (def under
+  `NWC_SASS=ptxas`, its own mcuda cache), `det`, `nan:vesuvius_ps128`, `nan:fiber`, `cpu`, `smoke:NET` for every
+  examples/nets/NET.c (train 1, then infer 1: exit 0, a result line, a finite loss), `microc`.
+- **Scheduling:** one queue, longest first; a host takes the next job it can run when it is free (LPT list scheduling).
+  Costs come from the last run's measurements (`<warm>.times`, appended by every run) and else from
+  scripts/intgate-costs.txt, which also gives a job's least GPU memory (dinovol_vit's train step does not fit 16 GB: it
+  needs a pod). A job no host can run is reported "not run", and the gate fails.
+- **Locks:** a host's prep takes it for its run (flock -n on its lock file, then an owner file); every job takes the lock
+  for its time and runs only while its run owns the host. A relaunched gate, or a second one, gets "host busy" instead of
+  doubling up (the ultra batch's duplicate waiters: 20 min and false OOMs).
+- **Output:** `WORK/time.log` (`step|host|start|end|exit|note`, epoch s: prep, seeding, build, every job),
+  `WORK/jobs/<job>.out`, the logs on the host (`out/<job>/`), and `WORK/summary.txt`: every job's host, result, wall and
+  predicted seconds, each host's busy and idle time, the wall time, PASS / FAIL. Exit 0 on PASS.
+
+## Warm caches
+
+- **Canonical cache:** forlindesk2 `/data/nwc-warm` (`-W`). It holds NWC_CACHE: the kernels (`.ptx`, `.so`), tune picks
+  (`tune/`), schedules (`sched/`), test times, and mcuda's machine code (`mcudahw/`, `mcudahw-ptxas/`: own SASS and
+  ptxas's, keyed by the PTX). Every host's cache is seeded from it: local hosts by hard links (instant; the driver's own
+  cache and the logs, which are written in place, are copied), remote ones by a tar shipped once per warm cache (its
+  `.warm-id`). A passing run replaces it with its own cache (pods' new files pulled back first; files unused for 14 days
+  dropped); `-N` leaves it.
+- **Tune picks are safe across versions.** A pick's key is the kernel's source, the device, the instruction, and now the
+  compiler (a hash of mcc's bytes) and a `TUNE_EPOCH` raised when what a pick means changes; a GEMM's key also covers its
+  candidate list (its pick is an index into it). A conv pick is also checked against the current parameters
+  (`nwc_conv_variant`) and a GEMM pick against `nwc_gemm_ok` when read. So a cache from another round never applies a
+  pick made for other kernels or by another mcc: they simply miss.
+- **Pods:** the image carries no cache (one cache serves one mcc, and most rounds bring a new mcc); `podwarm.sh` puts
+  it on a pod ahead of the gate.
+
+## Cheaper smoke
+
+The smoke's cost was the JIT and tuning, not running (dinovol_vit train: 235-544 s of wall for a 1.2 s step).
+
+- Most nets run `NWC_TUNE=cached NWC_SEARCH=cached`: cached tune picks and schedules where there are some, the
+  heuristic's tiles and schedule 0 elsewhere, no tuning or schedule search.
+- The nets that met tuner bugs (`-t`, default papyrus, dino_train, ift3, restore, wind96) run `NWC_TUNE=fresh`: the tuner
+  and the schedule search run whatever is cached (picks and schedules ignored and replaced), so a tuner change is
+  exercised every round. `-t all` tunes every net.
+
+## Where the time went, before and after
+
+TIMINGS
+
+## Still to do
+
+TODO

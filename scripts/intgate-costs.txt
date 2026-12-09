@@ -13,7 +13,7 @@ nan:fiber 190
 cpu 140
 microc 120
 # smoke (train 1 + infer 1): the tuned ones (scripts/intgate.sh -t) cost their tuning
-smoke:dinovol_vit 600
+smoke:dinovol_vit 600 24
 smoke:dino_train 420
 smoke:papyrus 360
 smoke:ift3 300
