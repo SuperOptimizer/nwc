@@ -56,6 +56,7 @@ int64_t nwc_vram_free_test = -1;
 static int64_t vram_auto(void)
 {
     size_t fr = 0, tot = 0;
+    nwc_pool_idle(-1);   /* (the precompile workers' contexts are not the step's to count) */
     if (cudaMemGetInfo(&fr, &tot) || !tot) return 0;
     if (nwc_vram_free_test >= 0) fr = (size_t)nwc_vram_free_test;
     const char *e = getenv("NWC_VRAM_RESERVE");
