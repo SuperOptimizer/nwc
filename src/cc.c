@@ -64,7 +64,7 @@ static const char *mcc_path(void)
 
 const char *nwc_mcc_path(void) { return mcc_path(); }
 
-static const char *cache_dir(void)
+const char *nwc_cache_dir(void)
 {
     static char d[1024];
     if (d[0]) return d;
@@ -178,7 +178,7 @@ static void cc_unlock(ccjob *j)
 }
 static void cc_begin(const char *src, int cuda, ccjob *j, const ccjob *prev, int nprev)
 {
-    const char *mcc = mcc_path(), *dir = cache_dir();
+    const char *mcc = mcc_path(), *dir = nwc_cache_dir();
     /* the key covers the source, the compiler's identity (path, size, time) and the target */
     struct stat ms;
     if (stat(mcc, &ms)) nwc_fail("no compiler at %s (set NWC_MCC)", mcc);
@@ -249,7 +249,7 @@ static void cc_end(ccjob *j)
 int nwc_cc_cached(const char *src, int cuda)
 {
     ccjob j;
-    const char *mcc = mcc_path(), *dir = cache_dir();
+    const char *mcc = mcc_path(), *dir = nwc_cache_dir();
     struct stat ms;
     if (stat(mcc, &ms)) return 0;
     char id[256];

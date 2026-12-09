@@ -54,12 +54,21 @@ __attribute__((constructor)) static void precompile_child(void)
 {
     /* the driver keeps the kernels mcuda loads whole in its own cache, 256 MB unless told: thousands of kernels a net */
     setenv("CUDA_CACHE_MAXSIZE", "4294967296", 0);
-    /* NWC_SASS=auto: each GPU kernel runs the fastest of the driver's code (ptxas), mcc's own SASS and mcc's own SASS
-       superoptimised on the device at its first launch (mcuda's MCUDA_SASS=auto, microc docs/sass-superopt.md; the
-       choice kept in mcuda's cache); =super: own superoptimised always, =own / =driver as MCUDA_SASS. Default: unset
-       (the driver's). */
+    /* The GPU kernels' machine code: NWC_SASS=own (the default) mcc's own SASS assembler (mcuda's MCUDA_SASS=own), a
+       kernel it refuses, or a GPU it has no assembler for (not sm_120), given to the driver's ptxas and logged
+       (mcuda: stderr, and a line in MCUDA_SASS_FALLBACKS, default <NWC_CACHE>/sass-fallbacks.log); =ptxas (or =driver)
+       NVIDIA's ptxas in the driver, the reference; =auto the fastest of ptxas, own and own superoptimised on the device
+       at a kernel's first launch (microc docs/sass-superopt.md; the choice kept in mcuda's cache); =super own
+       superoptimised always. */
     const char *sass = getenv("NWC_SASS");
-    if (sass && sass[0]) setenv("MCUDA_SASS", sass, 1);
+    if (!sass || !sass[0]) sass = "own";
+    if (!strcmp(sass, "ptxas")) sass = "driver";
+    setenv("MCUDA_SASS", sass, 1);
+    if (!getenv("MCUDA_SASS_FALLBACKS")) {
+        char fp[1200];
+        snprintf(fp, sizeof fp, "%s/sass-fallbacks.log", nwc_cache_dir());
+        setenv("MCUDA_SASS_FALLBACKS", fp, 0);
+    }
     if (!getenv("NWC_PRECOMPILE_WORKER")) return;
     const int verbose = getenv("NWC_JIT_VERBOSE") != nullptr;
     const double c0 = nwc_wall();

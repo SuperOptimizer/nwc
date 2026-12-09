@@ -313,6 +313,7 @@ nwc_jit_stats nwc_jit_get_stats(void);
 typedef struct { double mcc, pre, tload, tgemm, tgl, tconv, tcl, srch, build, first; long nwarm, nmcc, nccache, npre, nprek, ngemm, ngl, nconv, ncl, nrounds, nbuild; } nwc_jt_t;
 extern nwc_jt_t nwc_jt;
 void nwc_jit_log(const char *fmt, ...);
+const char *nwc_cache_dir(void);   /* NWC_CACHE, default ~/.cache/nwc (made) */
 double nwc_wall(void);
 int nwc_cpus(void);
 #include <stdio.h>
