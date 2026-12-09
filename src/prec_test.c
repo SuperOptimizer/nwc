@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "jit.h"
 
 /* conv3 GN SiLU x 2, 1^3 head, MSE; AdamW; the losses of `steps` steps into loss, the final parameters' checksum */
@@ -53,6 +54,9 @@ static int test_prec_search(void)
     float la[S], lb[S], lc[S];
     int n0, n1, n2;
     setenv("NWC_PREC", "search", 1), setenv("NWC_PREC_CACHE", "0", 1), setenv("NWC_PREC_STEPS", "3", 1);
+    char bud[48];   /* (the choice is cached by these knobs: a budget no other process has, so a suite running beside this one cannot replace the cached choice, which timing decides) */
+    snprintf(bud, sizeof bud, "0.2%05d", (int)(getpid() % 10000) * 10 + 1);   /* (%g shows six digits: 10000 distinct keys) */
+    setenv("NWC_PREC_BUDGET", bud, 1);
     nwc_prec_last(&n0);
     const double ca = run(S, la);
     char as[4096];
@@ -62,7 +66,7 @@ static int test_prec_search(void)
     nwc_prec_last(&n2);
     unsetenv("NWC_PREC"), setenv("NWC_PREC_FORCE", as, 1);
     const double cb = run(S, lb);
-    unsetenv("NWC_PREC_FORCE"), unsetenv("NWC_PREC_STEPS");
+    unsetenv("NWC_PREC_FORCE"), unsetenv("NWC_PREC_STEPS"), unsetenv("NWC_PREC_BUDGET");
     /* the GPU's sums (atomics) are not deterministic: a tolerance there */
     const double tol = nwc_backend() == BK_GPU ? 1e-4 : 0;
     int bad = n1 != n0 + 1 || n2 != n1 || !as[0];

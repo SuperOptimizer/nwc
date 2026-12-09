@@ -86,7 +86,9 @@ the same windows its loss stays where the earlier mx4 run was (block means 0.549
 f32 0.5295 / 0.4091). Step, RTX 5060 Ti, `examples/nets/ultra train 5 128` (random data, AdamW, `NWC_TUNE=0`): bf16
 170 ms; fp8 + SR 141 -> 120 ms with the fp8 weight gradient; mx4 + SR 135 -> 108 ms with the fp4 one, 97 ms after the
 channel-sum fusion and the small convs kept direct (docs/netperf.md, round 2); ultra_train (real data, NorMuon) mx4 + SR
-288 -> 140 ms against ultra's 99 (the rest: NorMuon's Newton-Schulz GEMMs, ~31 ms, and the elementwise maps).
+288 -> 140 ms against ultra's 99 (the rest: NorMuon's Newton-Schulz GEMMs, ~31 ms, and the elementwise maps). Round 3 (data gradient
+on tap pairs, its epilogue storing the next fp4 gradient, docs/netperf.md): block means 0.5475 / 0.4140, ultra_train
+160 -> 131 ms over 300 steps on main's build at that point.
 
 ## Conclusions
 

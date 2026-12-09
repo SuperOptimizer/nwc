@@ -1740,8 +1740,12 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     /* split-K: each split's products into the part slot (gemm_part: counters an output tile, then partials [split][out]);
        the last split of a tile to finish adds them in a fixed order (gemm_finish): the same sums in every run */
     const int dsplit = c->split > 1 && k->part;
+    if (dsplit && gemm_ct(k) + (int64_t)c->split * p->slot[k->out].numel > p->slot[k->part - 1].numel)
+        nwc_fail("GEMM kernel %d (%lld x %lld x %lld, batch %lld, split %d): its split-K scratch holds %lld floats, needs %lld", ki, (long long)k->gm,
+                 (long long)k->gn, (long long)k->gk, (long long)k->gb, c->split, (long long)p->slot[k->part - 1].numel,
+                 (long long)(gemm_ct(k) + (int64_t)c->split * p->slot[k->out].numel));
     char pstor[160];
-    snprintf(pstor, sizeof pstor, "            ((volatile float *)b%d)[%lldll + (bz %% %d) * %lldll + t%%d] = %%s;\n", k->part - 1,
+    snprintf(pstor, sizeof pstor, "            ((volatile float *)b%d)[%lldll + (bz %%%% %d) * %lldll + t%%d] = %%s;\n", k->part - 1,
              (long long)gemm_ct(k), c->split, (long long)p->slot[k->out].numel);
     const char *stor = dsplit ? pstor : c->split > 1 ? "            atomicAdd(&b%d[t%d], %s);\n" : "            b%d[t%d] = %s;\n";
     if (c->prec == GP_F32) {

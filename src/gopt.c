@@ -1103,9 +1103,12 @@ static void replay(const plan *p, int nr, nt_node **roots)
 #undef RES
     free(mine), free(snap);
 }
+FILE *nwc_cache_wopen(const char *path, char *tmp, size_t n);
+void nwc_cache_wclose(FILE *, const char *tmp, const char *path);
 static void plan_write(const plan *p, const char *path)
 {
-    FILE *f = fopen(path, "w");
+    char tp[1400];
+    FILE *f = nwc_cache_wopen(path, tp, sizeof tp);
     if (!f) return;
     fprintf(f, "nwc-graphopt 1 %d %d %d\n", p->nn, p->nr, p->nrules);
     for (int i = 0; i < p->nrules; i++) fprintf(f, "%d ", p->rules[i]);
@@ -1119,7 +1122,7 @@ static void plan_write(const plan *p, const char *path)
         fprintf(f, "\n");
     }
     for (int r = 0; r < p->nr; r++) fprintf(f, "%d %lld\n", p->root[r].kind, (long long)p->root[r].i);
-    fclose(f);
+    nwc_cache_wclose(f, tp, path);
 }
 static plan *plan_read(const char *path, int nr)
 {
@@ -1397,8 +1400,9 @@ nt_node **nwc_graphopt_roots(int nr, nt_node *const *roots, const int *kinds, nt
             p = optimise(nr, roots, kinds, targets);
             nsearches++;
             if (p->nn < 0) {
-                FILE *f = fopen(path, "w");
-                if (f) fprintf(f, "kept\n"), fclose(f);
+                char tp[1400];
+                FILE *f = nwc_cache_wopen(path, tp, sizeof tp);
+                if (f) fprintf(f, "kept\n"), nwc_cache_wclose(f, tp, path);
             } else plan_write(p, path);
         } else snprintf(last_report, sizeof last_report, "nwc graphopt: cached plan, %d new nodes", p->nn < 0 ? 0 : p->nn);
         free(path), free(key);

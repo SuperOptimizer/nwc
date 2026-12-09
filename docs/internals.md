@@ -162,6 +162,18 @@ planes and their halo, 3 views) and g rows in shared memory (cp.async, a row ahe
 `kind::mxf8f6f4 m16n8k32`) and adds its 27 taps of 32 x 32 into the output, its units of (4 planes, a K block, rows) split
 over chunks for a full wave. ref.c emulates it bit for bit (test wg_mx). convbench -g 128 64 mx4 + SR: 3.06 ms (bf16) ->
 0.82 (rounding) + 0.53 (mma); ultra 128^3 on the 5060 Ti mx4 + SR 135 -> 108 ms, fp8 + SR 141 -> 120. `NWC_WG_MX=0`: off.
+The data gradient (the forward form on the flipped, transposed weights, `kern bd`, profile name `dgrad` / `dgrad-ph`) on
+`kind::mxf4`: an input whose padded channels are an odd number of 32-blocks (32, 96, ...) takes K 64 as two taps x 32
+channels (`dplan tp`, profile `mxf4tp`, after ultra's conv.cu) instead of zero-padding half of every k64: the CONVW kernel
+packs the weights by tap pair (`TU` = ceil(taps / 2)), the staging keeps 16-byte rows and one scale a position, and the
+pair's two taps read their halves of the A fragment from their own shifted rows (scale_vec::2X, one scale each). Tap pairs
+run 2 blocks an SM (`NWC_MXTP=0`: off; the 64-channel form stays at 1: it spills at 2). The output gradient the next data
+gradient reads (the QST of where(y + b > 0, dgrad, 0), with a bias gradient's channel sums; lower.c find_dg_epi) is written
+by the data-gradient conv's own epilogue (`kern qx`, conv_cu.c fwd_store_qx): the accumulators go through shared memory a
+32-channel slice at a time, then a thread a voxel evaluates the mask (y read along x), rounds its block (stochastically
+under `NWC_ACT_SR`, the QST kernel's keys) and stores its 16 / 32 code bytes and scale, the channel sums by warp shuffles;
+the f32 gradient is never written (`NWC_NO_DGEPI=1`: off). mx_test act_quant covers stride 2 (parity phases), group norm
+and the bias + ReLU form, bit exact against the reference.
 tinyconv's loss at step 60 (5060 Ti): 0.1059 f32, 0.1060 fp8, 0.1075 mx4 (e2m1 on the block-scaled mma, its weights rounded
 to e4m3; `NWC_ACT_SR=1` 0.1061).
 
@@ -354,7 +366,8 @@ would not hold their contexts, ~300 MB each; 1: off), which take the kernels one
 search from the start of a 57 MB module, which alone cost 70 s); `CUDA_CACHE_MAXSIZE` defaults to 4 GB. The workers are
 started before mcc runs on a module it has not compiled before (a context takes the driver ~0.1 s of one lock, 3.3 s for 26
 at once) and kept until the program is built (through a schedule search: every candidate's build), not started again per
-module. A step's program is compiled in parts of up to 64 kernels or 128 KB of source, the workers started as
+module. A program's untuned GEMMs are tuned together (each one's candidates a module, all
+compiled side by side and by the workers, then timed in turn; identical kernels once). A step's program is compiled in parts of up to 64 kernels or 128 KB of source, the workers started as
 its lowering begins, mcc on them side by side (`nwc_cc_many`); children are started
 with `clone(CLONE_VM | CLONE_VFORK)` (a fork of a process holding a CUDA context copied gigabytes of page tables: tens of ms
 each, hundreds of times). `NWC_JIT_TIMES=1` prints where the compile and tune time went (mcc, workers, tuning launches,

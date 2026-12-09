@@ -45,12 +45,12 @@ static void norm_step(const nt *P, const float *x, const float *tk, const float 
     nt in = nt_group_norm(y, C, P[1], P[2], 1e-5), gn = nt_group_norm(nt_max(y, nt_muls(y, 0.01)), 8, P[3], P[4], 1e-5);
     nt xn = nt_group_norm(X, Ci, nullptr, nullptr, 1e-5);
     nt ln = nt_layer_norm(T, P[5], P[6], 1e-5);
-    nt mm = nt_matmul(nt_input(NT_F32, 2, (int64_t[]){64, 65536}, ma), nt_input(NT_F32, 2, (int64_t[]){65536, 48}, mb));
+    nt mm = nt_matmul(nt_input(NT_F32, 3, (int64_t[]){4, 64, 16384}, ma), nt_input(NT_F32, 3, (int64_t[]){4, 16384, 48}, mb));   /* (batched: split-K partials per batch) */
     nt L = nt_add(nt_add(nt_mean_all(nt_square(in)), nt_mean_all(nt_mul(gn, in))), nt_add(nt_mean_all(nt_square(ln)), nt_mean_all(nt_abs(xn))));
     nt g[6];
     nt_grad(L, 6, P + 1, g);
     nt_out(in, take(r, (int64_t)N * C * sp)), nt_out(gn, take(r, (int64_t)N * C * sp)), nt_out(xn, take(r, (int64_t)N * Ci * sp));
-    nt_out(ln, take(r, (int64_t)N * 4096 * 256)), nt_out(mm, take(r, 64 * 48)), nt_out(L, take(r, 1));
+    nt_out(ln, take(r, (int64_t)N * 4096 * 256)), nt_out(mm, take(r, 4 * 64 * 48)), nt_out(L, take(r, 1));
     nt_out(g[0], take(r, C)), nt_out(g[4], take(r, 256));
     nt_step_end();
 }
@@ -79,14 +79,25 @@ static int repeat_case(const char *prec, int N, int Ci, int C, int S)
     nt_free_all();
     unsetenv("NWC_GEMM");
     nwc_set_backend(BK_CPU);
-    static const char *const nm[NOUT] = {"instance norm", "group norm", "input norm", "layer norm", "split-K product", "loss", "IN gain grad", "LN gain grad"};
+    static const char *const nm[NOUT] = {"instance norm", "group norm", "input norm", "layer norm", "batched split-K product", "loss", "IN gain grad", "LN gain grad"};
     int bad = 0, nonfin = 0;
     for (int i = 0; i < r[0].no; i++) {
         int64_t diff = 0;
         for (int64_t j = 0; j < r[0].n[i]; j++) diff += memcmp(&r[0].o[i][j], &r[1].o[i][j], 4) != 0, nonfin += !isfinite(r[0].o[i][j]);
         if (diff) printf("  %s %s: %lld of %lld values differ between runs FAIL\n", prec, nm[i], (long long)diff, (long long)r[0].n[i]), bad = 1;
     }
-    printf("  %s N%d %d -> %d at %d^3: %s, loss %.6f%s\n", prec, N, Ci, C, S, bad ? "runs differ" : "bit-identical runs", r[0].o[5][0], nonfin ? " (non-finite values) FAIL" : "");
+    double pe = 0;   /* the product against the host's */
+    for (int q = 0; q < 4; q++)
+        for (int i = 0; i < 64; i++)
+            for (int j = 0; j < 48; j++) {
+                double a = 0;
+                for (int64_t t = 0; t < 16384; t++) a += (double)ma[(q * 64 + i) * 16384 + t] * mb[(q * 16384 + t) * 48 + j];
+                pe = fmax(pe, fabs(a - r[0].o[4][(q * 64 + i) * 48 + j]));
+            }
+    const int pbad = !(pe < (strcmp(prec, "f32") ? 2.0 : 5e-2));   /* (|a| ~ sqrt(16384 / 9) ~ 43: bf16 operands round to 2^-8) */
+    printf("  %s N%d %d -> %d at %d^3: %s, loss %.6f, product max error %.2e%s%s\n", prec, N, Ci, C, S, bad ? "runs differ" : "bit-identical runs", r[0].o[5][0], pe,
+           pbad ? " FAIL" : "", nonfin ? " (non-finite values) FAIL" : "");
+    bad |= pbad;
     outs_free(&r[0]), outs_free(&r[1]);
     free(x), free(tk), free(ma), free(mb);
     return bad || nonfin;
