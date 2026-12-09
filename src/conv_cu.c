@@ -367,6 +367,10 @@ static void plan(const kern *k, dplan *c)
         /* (Ada: half the voxel chunks, fewer atomics, -17 % on the nets' weight gradients; the RTX A5000's tuner picks it too, but
            on its nets it was neutral) */
         int64_t ch = cdiv((dv[7] ? dv[7] : sm8x() == 2 ? 2 : 4) * sms(), cb);
+        if (!dv[7]) {   /* (whole waves of its blocks, MB an SM: papyrus' 48x16 at 256^3 was 330 blocks on 164 places, a third wave of 2) */
+            const int64_t sl = (int64_t)c->MB * sms(), w = ch * cb / sl;
+            if (w >= 1 && w * sl / cb >= 1) ch = w * sl / cb;
+        }
         ch = ch < 1 ? 1 : ch > c->ntile ? c->ntile : ch;
         c->tpc = cdiv(c->ntile, ch);
         c->chunks = cdiv(c->ntile, c->tpc);
