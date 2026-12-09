@@ -278,7 +278,10 @@ static int kslots(const jprog *p, const kern *k, int *s)
         if (k->p.x[e].k == X_LOAD) u[k->p.x[e].a] = 1;
     int n = 0;
     for (int i = 0; i < p->nslot; i++)
-        if (u[i]) s[n++] = i;
+        if (u[i]) {
+            if (n == NWC_KSLOTS) nwc_fail("a kernel (kind %d, %d expressions, %d extra outputs) touches over %d buffers", k->kind, k->p.n, k->nxo, NWC_KSLOTS);
+            s[n++] = i;
+        }
     free(u);
     return n;
 }
@@ -807,7 +810,8 @@ int nwc_cu_tmap(const kern *k, int *vo, int *vi)
     static int off = -1;
     if (off < 0) off = getenv("NWC_NO_TMAP") && strcmp(getenv("NWC_NO_TMAP"), "0");
     const int64_t total = prod(k->shape, 0, k->rank);
-    if (off || k->kind != K_MAP || k->redop != R_NONE || k->fast || k->dw || k->p.x[k->root].ty != TY_F || total >= (1ll << 31) || !k->p.prog)
+    if (off || k->kind != K_MAP || k->redop != R_NONE || k->fast || k->dw || k->nxo || k->p.x[k->root].ty != TY_F || total >= (1ll << 31) ||
+        !k->p.prog)
         return 0;
     int o = -1;
     for (int d = 0; d < k->rank; d++)
@@ -1083,12 +1087,15 @@ static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
             sb(b, "            %s r%d;\n            int64_t o%d;\n            {\n                const int p = p0 + %d * st;\n", aty, u, u, u);
             unravel_i32(b, k, total, f32, 16);
             emit_level(b, &L, 1, 16);
-            sb(b, "                r%d = t%d;\n                o%d = ", u, k->root, u), out_index(b, k), sb(b, ";\n            }\n");
+            sb(b, "                r%d = t%d;\n                o%d = ", u, k->root, u), out_index(b, k), sb(b, ";\n");
+            for (int j = 0; j < k->nxo; j++) sb(b, "                b%d[o%d] = (%s)t%d;\n", k->xo[j], u, ctype(p->slot[k->xo[j]].dt), k->xr[j]);
+            sb(b, "            }\n");
         }
         for (int u = 0; u < 4; u++) sb(b, "            b%d[o%d] = (%s)r%d;\n", k->out, u, ctype(p->slot[k->out].dt), u);
         sb(b, "        } else\n            for (int p = p0; p < %d; p += st) {\n", (int)total);
         unravel_i32(b, k, total, f32, 16);
         emit_level(b, &L, 1, 16);
+        for (int j = 0; j < k->nxo; j++) sb(b, "                b%d[", k->xo[j]), out_index(b, k), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->xo[j]].dt), k->xr[j]);
         sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = (%s)t%d;\n            }\n    }\n}\n", ctype(p->slot[k->out].dt), k->root);
         lv_free(&L);
         return;
