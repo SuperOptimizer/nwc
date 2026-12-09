@@ -120,5 +120,41 @@ with torch.no_grad():
         stack = np.stack([np.clip(vol[i], 0, 200) for i in range(1, 25)], axis=2)
         for rev in (False, True):
             emit("V8IN_MAP_" + ("R" if rev else "F"), predict_stack(m, stack, reverse=rev, stride=21, batch_size=4, num_workers=0, device="cpu"))
+    elif a.family == "canonical2um":
+        from ink_sdk._vendor.canonical.model_resnet3d_3d_decoder import RegressionModel, Decoder3DUNet
+        from ink_sdk._vendor.canonical.models.resnetall import ResNet, Bottleneck
+        from ink_sdk.adapters import canonical2um as CA
+        m = RegressionModel(with_norm=True)   # arch {1, 1, 1, 1, 4, 8}
+        m.backbone = ResNet(Bottleneck, [1, 1, 1, 1], [4, 8, 16, 32], n_input_channels=1, forward_features=True, n_classes=3)
+        m.decoder = Decoder3DUNet(encoder_dims=(16, 32, 64, 128), decoder_dims=(8, 16, 32, 64))
+        m = synth_model(m).eval()
+        y = F.interpolate(m(tiles(62, 256)).sigmoid(), (256, 256), mode="bilinear", align_corners=False)
+        emit("CANON_TILES", y)
+        profile = get_profile("canonical_2um@r152-3ddec-v2-l5-epoch13")
+        vol = synth_volume(64, 256, 300)
+        raw = CA.Canonical2umAdapter(lambda c, d, f: m).run(prepared(vol, profile), profile,
+                                                             RunContext(device="cpu", models_dir=models, batch=2))
+        emit("CANON_MAP", raw.maps["forward"])
+    elif a.family == "hecate":
+        from ink_sdk._vendor import hecate as HV
+        from ink_sdk.adapters import hecate as HA
+        for um, patch, tag, vol in ((2.4, (64, 256, 256), "24", synth_volume(66, 256, 300)), (9.6, (16, 64, 64), "96", synth_volume(18, 100, 120))):
+            m = HV.Hecate(patch, um)   # arch {1, 1, 1, 1, 4, 8}
+            c = m.canonical
+            c.backbone = HV.ResNet(HV.Bottleneck, [1, 1, 1, 1], [4, 8, 16, 32], n_input_channels=1, forward_features=True, n_classes=3)
+            c.decoder = HV.Decoder3DUNet(encoder_dims=(16, 32, 64, 128), decoder_dims=(8, 16, 32, 64), deep_supervision=False)
+            c.backbone.maxpool = HV.SpatialMaxPool3d()
+            if m.xy_stride == 1:
+                c.backbone.conv1 = torch.nn.Conv3d(1, 4, 3, padding=1, bias=False)
+                c.backbone.maxpool = torch.nn.Identity()
+            m = synth_model(m).eval()
+            x = tiles(patch[0], patch[1])
+            y = torch.sigmoid(m(x, (x > 0).any(2, keepdim=True).expand(-1, 1, patch[0], -1, -1)))
+            emit(f"HECATE{tag}_TILES", y)
+            profile = get_profile(f"hecate@{um}um")
+            profile = profile.model_copy(update={"execution": profile.execution.model_copy(update={"direction": "both"})})
+            raw = HA.HecateAdapter(lambda c, d: m).run(prepared(vol, profile), profile, RunContext(device="cpu", models_dir=models))
+            emit(f"HECATE{tag}_MAP_F", raw.maps["forward"])
+            emit(f"HECATE{tag}_MAP_R", raw.maps["reverse"])
     else:
         raise SystemExit(f"no fixture for {a.family}")

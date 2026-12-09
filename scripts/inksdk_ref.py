@@ -33,7 +33,7 @@ vol = np.fromfile(a.vol, np.uint8).reshape(a.D, a.H, a.W)
 profile = get_profile(a.profile)
 if a.dir:
     d = {"f": "forward", "r": "reverse", "b": "both"}[a.dir]
-    profile = dataclasses.replace(profile, execution=dataclasses.replace(profile.execution, direction=d))
+    profile = profile.model_copy(update={"execution": profile.execution.model_copy(update={"direction": d})})
 fp32 = a.amp == "fp32"
 if fp32:
     torch.backends.cuda.matmul.allow_tf32 = False

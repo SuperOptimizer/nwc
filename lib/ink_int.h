@@ -10,6 +10,7 @@ struct ink_model {
     int64_t nparams;
     void *cfg;   /* family-specific */
     float *tab;  /* family tables (timesformer rotary sin / cos) */
+    const char *ptkey;   /* a torch checkpoint's state-dict entry (set by the family's open; null: the top level, then "state_dict") */
 };
 
 typedef struct {
@@ -18,7 +19,7 @@ typedef struct {
     void (*loaded)(ink_model *);                  /* after the checkpoint (derived tables) */
     int64_t (*infer)(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid);
 } ink_ops;
-extern const ink_ops ink_timesformer_ops, ink_v8in_ops;
+extern const ink_ops ink_timesformer_ops, ink_v8in_ops, ink_canonical_ops, ink_hecate_ops;
 
 /* parameters by state-dict name: the same name gives the same tensor. init > 0: normal with that std, 0: zeros, < 0: the
    constant -init. state: not trainable (running statistics, buffers). */
