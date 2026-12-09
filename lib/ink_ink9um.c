@@ -1,0 +1,381 @@
+/* The SDK's 9 um lane (adapters/ink9um.py), which runs ScrollPrize/villa's own inference module (ink-detection,
+   koine_machines.inference.infer: infer.py --overlap 0.5 --blend-mode hann --direction both --batch-size 1 --amp-dtype bf16
+   --no-compile). Every profile's checkpoint is a repo-training payload {model, config, step, ...} whose config builds
+   "vesuvius_unet_3d_stem_2d" (koine_machines/models/{make_model,hybrid_3d2d}.py, vesuvius/models/build):
+
+   LocalDepthFusionStem(16): Conv3d(1, 16, 3, pad 1, no bias), InstanceNorm3d(affine), LeakyReLU(0.01), the same 16 -> 16,
+   attention logits Conv3d(16, 1, 1); softmax over depth; [sum over depth of features x weights, max over depth] -> 32
+   channels. Then the vesuvius NetworkFromConfig 2D U-Net (op_dims 2, in 32): stem conv 3^2 32 -> F0 + InstanceNorm2d(affine,
+   eps 1e-5) + LeakyReLU(0.01); stages of BasicBlockD (ResNet-D: conv1 (stride) + IN + LReLU, conv2 + IN, skip avg-pool (stride)
+   then 1^2 conv (no bias) + IN when the width changes, LReLU of the sum); the shared decoder: transposed conv (kernel = stride)
+   up, concat with the skip, ConvBlock (conv + IN + LReLU) x n; the "ink" head 1^2 conv; sigmoid. Conv biases on (conv_bias).
+   The config (read with nt_pt_json) gives the tile (crop_size, else patch_size: [z, y, x]), features_per_stage,
+   n_blocks_per_stage, n_conv_per_stage_decoder, strides, stem_channels; absent (autoconfigure on 128 tiles): 32 64 128 256 320
+   320, 1 3 4 6 6 6, 1 x 5, (1, 2, 2, 2, 2, 2) — what NetworkFromConfig chooses there.
+
+   Pipeline (infer_single_zarr): the central `depth` layers (D / 2 - depth / 2 on), reversed for the reverse map; patches of the
+   tile at stride round(tile / 2) on _sliding_positions_1d (range + the last; one at 0 when the side is at most the tile) with
+   zero fill past the edge; a patch whose raw values are all 0 is skipped; vesuvius normalize_robust on the [depth][tile][tile]
+   patch (clip to its 1st / 99th percentiles, minus the median, over 1.4826 MAD; f32) or divide_255 / clip_divide; sigmoid;
+   stitched as sum(p w) / sum(w) with w the symmetric Hann window outer product / its max, floored at 1e-3 (cropped at the
+   edge); pixels never covered 0; clipped to [0, 1]; the TIFF's uint8 (truncated p 255) read back / 255. */
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ink_int.h"
+
+enum { NORM_ROBUST, NORM_DIV255, NORM_CLIP200 };
+enum { MAXS = 8 };
+typedef struct {
+    int tile, depth, stem, ns, norm;
+    int feat[MAXS], blocks[MAXS], dconv[MAXS], stride[MAXS];
+} cfg9;
+
+/* ---- the config's JSON: a value by key path, arrays of numbers (flattened) ---- */
+static const char *jws(const char *p) { while (*p && isspace((unsigned char)*p)) p++; return p; }
+static const char *jskip(const char *p)   /* past one value */
+{
+    p = jws(p);
+    if (*p == '"') {
+        for (p++; *p && *p != '"'; p++) if (*p == '\\' && p[1]) p++;
+        return *p ? p + 1 : p;
+    }
+    if (*p == '{' || *p == '[') {
+        int d = 0;
+        for (; *p; p++) {
+            if (*p == '"') { p = jskip(p) - 1; continue; }
+            if (*p == '{' || *p == '[') d++;
+            else if ((*p == '}' || *p == ']') && --d == 0) return p + 1;
+        }
+        return p;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']') p++;
+    return p;
+}
+static const char *jkey(const char *o, const char *key)   /* the value of key in object o, or null */
+{
+    o = o ? jws(o) : nullptr;
+    if (!o || *o != '{') return nullptr;
+    const size_t n = strlen(key);
+    for (const char *p = jws(o + 1); *p == '"';) {
+        const char *k = p + 1, *v = jws(jskip(p));
+        if (*v != ':') return nullptr;
+        v = jws(v + 1);
+        if ((size_t)(strchr(k, '"') - k) == n && !strncmp(k, key, n)) return v;
+        p = jws(jskip(v));
+        if (*p == ',') p = jws(p + 1);
+    }
+    return nullptr;
+}
+static int jnums(const char *v, int *out, int max)   /* numbers of a (nested) array, or a single number */
+{
+    if (!v) return 0;
+    v = jws(v);
+    if (*v != '[') return isdigit((unsigned char)*v) || *v == '-' ? (out[0] = atoi(v), 1) : 0;
+    const char *e = jskip(v);
+    int n = 0;
+    for (const char *p = v; p < e && n < max; p++)
+        if (isdigit((unsigned char)*p) || (*p == '-' && isdigit((unsigned char)p[1]))) {
+            out[n++] = (int)strtol(p, (char **)&p, 10);
+            if (*p == '.') while (isdigit((unsigned char)p[1]) || p[1] == '.') p++;
+        }
+    return n;
+}
+static int jis(const char *v, const char *s)   /* v is the string s */
+{
+    if (!v || *(v = jws(v)) != '"') return 0;
+    const size_t n = strlen(s);
+    return !strncmp(v + 1, s, n) && v[1 + n] == '"';
+}
+
+/* arch (tests): {stem channels, stages n, features x n, blocks x n}; decoder 1 conv a stage, strides 1 then 2 */
+static const cfg9 AUTO = {128, 17, 16, 6, NORM_ROBUST, {32, 64, 128, 256, 320, 320}, {1, 3, 4, 6, 6, 6}, {1, 1, 1, 1, 1}, {1, 2, 2, 2, 2, 2}};
+static int open9(ink_model *m, const char *ckpt)
+{
+    cfg9 *c = malloc(sizeof *c);
+    *c = AUTO;
+    c->tile = m->p->tile, c->depth = m->p->depth;
+    m->cfg = c;
+    if (m->p->arch) {
+        const int *a = m->p->arch;
+        c->stem = a[0], c->ns = a[1];
+        for (int s = 0; s < c->ns; s++) c->feat[s] = a[2 + s], c->blocks[s] = a[2 + c->ns + s], c->stride[s] = s ? 2 : 1, c->dconv[s] = 1;
+    }
+    if (!ckpt) return 0;
+    m->ptkey = "model";
+    char *j = nt_pt_json(ckpt, "config");
+    if (!j || *jws(j) != '{') { fprintf(stderr, "ink: %s: no config in the checkpoint\n", ckpt); free(j); return -1; }
+    int v[64];
+    const char *t = jkey(j, "model_type");
+    if (!jis(t, "vesuvius_unet_3d_stem_2d") && !jis(t, "unet_3d_stem_2d")) {
+        fprintf(stderr, "ink: %s: model_type %.40s is not vesuvius_unet_3d_stem_2d\n", ckpt, t ? t : "(none)");
+        free(j);
+        return -1;
+    }
+    const char *mode = jkey(j, "mode");
+    if (mode && !jis(mode, "flat")) { fprintf(stderr, "ink: %s: mode %.30s (only flat)\n", ckpt, mode); free(j); return -1; }
+    const char *cs = jkey(j, "crop_size");
+    if (!cs || *jws(cs) == 'n') cs = jkey(j, "patch_size");
+    if (jnums(cs, v, 3) != 3 || v[1] != v[2]) { fprintf(stderr, "ink: %s: no [z, y, x] crop_size / patch_size\n", ckpt); free(j); return -1; }
+    c->depth = v[0], c->tile = v[1];
+    const char *mc = jkey(j, "model_config");
+    if (jnums(jkey(mc, "stem_channels"), v, 1) == 1) c->stem = v[0];
+    const int nf = jnums(jkey(mc, "features_per_stage"), v, MAXS);
+    if (nf) {
+        c->ns = nf;
+        for (int s = 0; s < nf; s++) c->feat[s] = v[s];
+        if (jnums(jkey(mc, "n_blocks_per_stage"), v, MAXS) != nf) { fprintf(stderr, "ink: %s: n_blocks_per_stage\n", ckpt); free(j); return -1; }
+        for (int s = 0; s < nf; s++) c->blocks[s] = v[s];
+        if (jnums(jkey(mc, "n_conv_per_stage_decoder"), v, MAXS) == nf - 1)
+            for (int s = 0; s < nf - 1; s++) c->dconv[s] = v[s];
+        const char *st = jkey(mc, "strides");
+        if (!st) st = jkey(mc, "pool_op_kernel_sizes");
+        if (jnums(st, v, 2 * MAXS) == 2 * nf)
+            for (int s = 0; s < nf; s++) {
+                if (v[2 * s] != v[2 * s + 1]) { fprintf(stderr, "ink: %s: anisotropic strides\n", ckpt); free(j); return -1; }
+                c->stride[s] = v[2 * s];
+            }
+    } else if (c->tile != 128) {
+        fprintf(stderr, "ink: %s: autoconfigured network on %d tiles (only 128 is known)\n", ckpt, c->tile);
+        free(j);
+        return -1;
+    }
+    if (jkey(mc, "kernel_sizes") || jkey(mc, "norm_op") || jkey(mc, "nonlin") || jkey(mc, "squeeze_excitation") || jkey(mc, "conv_bias")) {
+        fprintf(stderr, "ink: %s: model_config overrides kernels / norm / nonlinearity (not ported)\n", ckpt);
+        free(j);
+        return -1;
+    }
+    const char *in = jkey(j, "image_normalization"), *nm = in && *jws(in) == '{' ? jkey(in, "mode") : in;
+    c->norm = jis(nm, "divide") || jis(nm, "divide_255") ? NORM_DIV255 : jis(nm, "clip_divide") ? NORM_CLIP200 : NORM_ROBUST;
+    free(j);
+    if (c->tile != m->p->tile || c->depth != m->p->depth) {
+        fprintf(stderr, "ink: %s: the checkpoint's tile %d x depth %d, the profile's %d x %d\n", ckpt, c->tile, c->depth, m->p->tile, m->p->depth);
+        return -1;
+    }
+    return 0;
+}
+
+/* ---- the net ---- */
+static nt lrelu(nt x) { return nt_max(x, nt_muls(x, 0.01)); }
+static nt inorm(nt x, const char *pre) { return ink_gn(x, pre, (int)nt_dim(x, 1), 1e-5); }   /* InstanceNorm(affine) */
+static nt cnl(nt x, const char *pre, int64_t co, int k, int s, int bias, int act)   /* ConvDropoutNormReLU: pre.conv, pre.norm */
+{
+    char a[160], b[160];
+    snprintf(a, sizeof a, "%s.conv", pre), snprintf(b, sizeof b, "%s.norm", pre);
+    nt y = inorm(ink_conv(x, a, co, (int[]){k, k}, (int[]){s, s}, (int[]){k / 2, k / 2}, bias), b);
+    return act ? lrelu(y) : y;
+}
+static nt basic_block(nt x, const char *pre, int64_t co, int s)
+{
+    char nm[160];
+    snprintf(nm, sizeof nm, "%s.conv1", pre);
+    nt o = cnl(x, nm, co, 3, s, 1, 1);
+    snprintf(nm, sizeof nm, "%s.conv2", pre);
+    o = cnl(o, nm, co, 3, 1, 1, 0);
+    nt r = x;
+    if (s != 1) r = nt_avg_pool(r, (int[]){s, s}, (int[]){s, s}, nullptr);
+    if (nt_dim(x, 1) != co) {
+        snprintf(nm, sizeof nm, "%s.skip.%d", pre, s != 1);
+        r = cnl(r, nm, co, 1, 1, 0, 0);
+    }
+    return lrelu(nt_add(o, r));
+}
+static nt transp(nt x, const char *pre, int64_t co, int s)   /* ConvTranspose2d(kernel = stride = s): a 1^2 conv to co s^2, pixel shuffle */
+{
+    const int64_t ci = nt_dim(x, 1);
+    nt w = ink_P(4, (int64_t[]){ci, co, s, s}, sqrt(1.0 / (double)(co * s * s)), 0, "%s.weight", pre);
+    nt w2 = ink_rs(nt_permute(w, (int[]){1, 2, 3, 0}), 4, co * s * s, ci, (int64_t)1, (int64_t)1);
+    nt y = s == 1 ? nt_conv(x, w2, nullptr, nullptr, nullptr, 1) : nt_pixel_shuffle(nt_conv(x, w2, nullptr, nullptr, nullptr, 1), (int[]){s, s});
+    return nt_add(y, ink_chanv(ink_P1(co, 0, "%s.bias", pre), 4));
+}
+static nt forward(ink_model *m, nt x)
+{
+    const cfg9 *c = m->cfg;
+    const int64_t B = nt_dim(x, 0), T = nt_dim(x, -1), S = c->stem;
+    /* LocalDepthFusionStem */
+    nt f = lrelu(inorm(ink_conv(x, "depth_fusion.features.0", S, (int[]){3, 3, 3}, nullptr, (int[]){1, 1, 1}, 0), "depth_fusion.features.1"));
+    f = lrelu(inorm(ink_conv(f, "depth_fusion.features.3", S, (int[]){3, 3, 3}, nullptr, (int[]){1, 1, 1}, 0), "depth_fusion.features.4"));
+    nt w = nt_softmax(ink_conv(f, "depth_fusion.attention_logits", 1, (int[]){1, 1, 1}, nullptr, nullptr, 1), 2);
+    nt y = ink_cat2(nt_sum(nt_mul(f, w), 1u << 2, 0), nt_amax(f, 1u << 2, 0), 1);
+    /* the 2D U-Net */
+    char nm[160];
+    y = cnl(y, "network.shared_encoder.stem.convs.0", c->feat[0], 3, 1, 1, 1);
+    nt sk[MAXS];
+    for (int s = 0; s < c->ns; s++) {
+        for (int b = 0; b < c->blocks[s]; b++) {
+            snprintf(nm, sizeof nm, "network.shared_encoder.stages.%d.blocks.%d", s, b);
+            y = basic_block(y, nm, c->feat[s], b ? 1 : c->stride[s]);
+        }
+        sk[s] = y;
+    }
+    nt lr = sk[c->ns - 1];
+    for (int s = 0; s < c->ns - 1; s++) {
+        const int lo = c->ns - 1 - s;   /* the level below */
+        snprintf(nm, sizeof nm, "network.shared_decoder.transpconvs.%d", s);
+        nt u = ink_cat2(transp(lr, nm, c->feat[lo - 1], c->stride[lo]), sk[lo - 1], 1);
+        for (int k = 0; k < c->dconv[s]; k++) {
+            snprintf(nm, sizeof nm, "network.shared_decoder.stages.%d.convs.%d", s, k);
+            u = cnl(u, nm, c->feat[lo - 1], 3, 1, 1, 1);
+        }
+        lr = u;
+    }
+    nt p = nt_sigmoid(ink_conv(lr, "network.task_heads.ink", 1, (int[]){1, 1}, nullptr, nullptr, 1));
+    if (nt_dim(p, 2) != T) p = nt_upsample_linear(p, (int64_t[]){T, T}, 0);   /* logits_to_probabilities */
+    return ink_rs(p, 3, B, T, T);
+}
+
+/* ---- vesuvius normalize_robust on uint8 values (with zero fill): exact order statistics from the histogram ---- */
+typedef struct { float v; int64_t n; } atom;
+static float kth(const atom *a, int na, int64_t k)   /* the k-th (0-based) value of atoms sorted by v */
+{
+    for (int i = 0; i < na; i++) {
+        if (k < a[i].n) return a[i].v;
+        k -= a[i].n;
+    }
+    return a[na - 1].v;
+}
+static int cmpatom(const void *x, const void *y)
+{
+    const float a = ((const atom *)x)->v, b = ((const atom *)y)->v;
+    return (a > b) - (a < b);
+}
+static double pct(const int64_t *h, int64_t n, double q)   /* np.percentile(linear) of the histogram's values */
+{
+    const double vi = q / 100.0 * (double)(n - 1);
+    const int64_t lo = (int64_t)floor(vi);
+    const double g = vi - (double)lo;
+    double a = 0, b = 0;
+    int64_t k = 0;
+    int got = 0;
+    for (int v = 0; v < 256 && got < 2; v++) {
+        if (!h[v]) continue;
+        if (!got && lo < k + h[v]) a = v, got = 1;
+        if (got == 1 && lo + 1 < k + h[v]) b = v, got = 2;
+        k += h[v];
+    }
+    if (got < 2) b = a;
+    const double d = b - a;
+    return g >= 0.5 ? b - d * (1 - g) : a + d * g;
+}
+static void robust(const uint8_t *u, int64_t n, float *out)
+{
+    int64_t h[256] = {0};
+    for (int64_t i = 0; i < n; i++) h[u[i]]++;
+    const float lo = (float)pct(h, n, 1.0), hi = (float)pct(h, n, 99.0);
+    /* the clipped values as atoms */
+    atom a[258];
+    int na = 0;
+    int64_t below = 0, above = 0;
+    for (int v = 0; v < 256; v++) {
+        if (!h[v]) continue;
+        if ((float)v <= lo) below += h[v];
+        else if ((float)v >= hi) above += h[v];
+        else a[na++] = (atom){(float)v, h[v]};
+    }
+    atom s[258];
+    int ns = 0;
+    if (below) s[ns++] = (atom){lo, below};
+    for (int i = 0; i < na; i++) s[ns++] = a[i];
+    if (above) s[ns++] = (atom){hi, above};
+    const float med = n % 2 ? kth(s, ns, n / 2) : (float)(((double)kth(s, ns, n / 2 - 1) + (double)kth(s, ns, n / 2)) / 2);
+    atom d[258];
+    for (int i = 0; i < ns; i++) d[i] = (atom){fabsf(s[i].v - med), s[i].n};
+    qsort(d, (size_t)ns, sizeof *d, cmpatom);
+    const float mad = n % 2 ? kth(d, ns, n / 2) : (float)(((double)kth(d, ns, n / 2 - 1) + (double)kth(d, ns, n / 2)) / 2);
+    double sm = 1.4826 * (double)mad;
+    if (!isfinite(sm) || sm < 1e-6) {   /* the fallbacks: the pre-clip std, half the percentile span, else 1 */
+        double m1 = 0, m2 = 0;
+        for (int v = 0; v < 256; v++) m1 += (double)v * (double)h[v];
+        m1 /= (double)n;
+        for (int v = 0; v < 256; v++) m2 += ((double)v - m1) * ((double)v - m1) * (double)h[v];
+        const double sd = sqrt(m2 / (double)n), span = ((double)hi - (double)lo) / 2;
+        sm = sd >= 1e-6 ? sd : span >= 1e-6 ? span : 1.0;
+    }
+    const float scale = (float)sm;
+    float lut[256];
+    for (int v = 0; v < 256; v++) {
+        const float c = (float)v < lo ? lo : (float)v > hi ? hi : (float)v;
+        lut[v] = (c - med) / scale;
+    }
+    for (int64_t i = 0; i < n; i++) out[i] = lut[u[i]];
+}
+
+static int positions(int64_t len, int tile, int stride, int64_t *pos)   /* _sliding_positions_1d */
+{
+    if (len <= tile) return pos[0] = 0, 1;
+    int n = 0;
+    for (int64_t s = 0; s < len - tile + 1; s += stride) pos[n++] = s;
+    if (pos[n - 1] != len - tile) pos[n++] = len - tile;
+    return n;
+}
+static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid)
+{
+    const cfg9 *c = m->cfg;
+    const int T = c->tile, ND = c->depth, st = (int)lround(T * 0.5) > 1 ? (int)lround(T * 0.5) : 1;
+    if (D < ND) { fprintf(stderr, "ink: %s needs %d layers, the volume has %lld\n", m->p->id, ND, (long long)D); return -1; }
+    const int64_t z0 = D / 2 - ND / 2;
+    int64_t *py = malloc(sizeof(int64_t) * (size_t)(H / st + 3)), *px = malloc(sizeof(int64_t) * (size_t)(W / st + 3));
+    const int ny = positions(H, T, st, py), nx = positions(W, T, st, px);
+    /* the Hann importance map */
+    float hw[T], *wm = malloc(sizeof(float) * (size_t)T * T), mx = 0;
+    const float k2 = (float)(2 * M_PI / (T - 1));
+    for (int i = 0; i < T; i++) hw[i] = T == 1 ? 1.0f : cosf((float)i * k2) * -0.5f + 0.5f;
+    for (int i = 0; i < T * T; i++) wm[i] = hw[i / T] * hw[i % T], mx = fmaxf(mx, wm[i]);
+    if (mx < 1.1920929e-07f) mx = 1.1920929e-07f;
+    for (int i = 0; i < T * T; i++) wm[i] = fmaxf(wm[i] / mx, 1e-3f);
+    const int64_t tv = (int64_t)ND * T * T, chunk = 4 * (int64_t)m->batch;
+    uint8_t *raw = malloc((size_t)tv);
+    float *xin = malloc(sizeof(float) * (size_t)(chunk * tv)), *prob = malloc(sizeof(float) * (size_t)(chunk * T * T));
+    float *num = malloc(sizeof(float) * (size_t)(H * W)), *den = malloc(sizeof(float) * (size_t)(H * W));
+    int64_t *by = malloc(sizeof(int64_t) * (size_t)chunk), *bx = malloc(sizeof(int64_t) * (size_t)chunk), ran = 0;
+    for (int d = 1; d <= 2; d++) {
+        float *out = d == 1 ? fwd : rev;
+        if (!(dir & d) || !out) continue;
+        memset(num, 0, sizeof(float) * (size_t)(H * W)), memset(den, 0, sizeof(float) * (size_t)(H * W));
+        int64_t k = 0;
+        for (int64_t b = 0; b <= (int64_t)ny * nx; b++) {
+            if (b < (int64_t)ny * nx) {
+                const int64_t y0 = py[b / nx], x0 = px[b % nx], vh = H - y0 < T ? H - y0 : T, vw = W - x0 < T ? W - x0 : T;
+                memset(raw, 0, (size_t)tv);
+                int any = 0;
+                for (int z = 0; z < ND; z++) {
+                    const int64_t zz = d == 2 ? z0 + ND - 1 - z : z0 + z;
+                    for (int64_t y = 0; y < vh; y++)
+                        for (int64_t x = 0; x < vw; x++) any |= raw[((int64_t)z * T + y) * T + x] = vol[(zz * H + y0 + y) * W + x0 + x];
+                }
+                if (!any) continue;
+                float *xi = xin + k * tv;
+                if (c->norm == NORM_ROBUST) robust(raw, tv, xi);
+                else
+                    for (int64_t i = 0; i < tv; i++) xi[i] = (float)(c->norm == NORM_CLIP200 && raw[i] > 200 ? 200 : raw[i]) * (float)(1.0 / 255.0);
+                by[k] = y0, bx[k] = x0, k++;
+                if (k < chunk) continue;
+            }
+            if (!k) continue;
+            ink_run_tiles(m, xin, k, prob);
+            ran += k;
+            for (int64_t i = 0; i < k; i++) {
+                const int64_t vh = H - by[i] < T ? H - by[i] : T, vw = W - bx[i] < T ? W - bx[i] : T;
+                for (int64_t y = 0; y < vh; y++)
+                    for (int64_t x = 0; x < vw; x++) {
+                        const int64_t o = (by[i] + y) * W + bx[i] + x;
+                        const float w = wm[y * T + x];
+                        num[o] += prob[(i * T + y) * T + x] * w, den[o] += w;
+                    }
+            }
+            k = 0;
+        }
+        for (int64_t i = 0; i < H * W; i++) {   /* write_output_tiff, then the adapter's / 255 */
+            float p = den[i] > 1e-6f ? num[i] / den[i] : num[i];
+            p = isfinite(p) ? fminf(fmaxf(p, 0), 1) : 0;
+            out[i] = (float)(uint8_t)(p * 255.0f) / 255.0f;
+        }
+    }
+    if (valid) memset(valid, 1, (size_t)(H * W));   /* the SDK: the prepared validity, else everywhere */
+    free(py), free(px), free(wm), free(raw), free(xin), free(prob), free(num), free(den), free(by), free(bx);
+    return ran;
+}
+
+const ink_ops ink_ink9um_ops = {open9, forward, nullptr, infer};

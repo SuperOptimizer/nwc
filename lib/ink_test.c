@@ -28,10 +28,12 @@ static float *synth_tiles(int64_t n)
     for (int64_t i = 0; i < n; i++) x[i] = (float)ink_synth("x", i);
     return x;
 }
+int64_t ink_test_blank_from;   /* > 0: the synthetic volume's columns from this one are 0 too (no CT) */
 static uint8_t *synth_volume(int64_t D, int64_t H, int64_t W)   /* the first 5 columns 0 (no CT) */
 {
     uint8_t *v = malloc((size_t)(D * H * W));
-    for (int64_t i = 0; i < D * H * W; i++) v[i] = i % W < 5 ? 0 : (uint8_t)floor(ink_synth("vol", i) * 256);
+    for (int64_t i = 0; i < D * H * W; i++)
+        v[i] = i % W < 5 || (ink_test_blank_from > 0 && i % W >= ink_test_blank_from) ? 0 : (uint8_t)floor(ink_synth("vol", i) * 256);
     return v;
 }
 /* the shrunk net of profile `id` on two synthetic tiles, and its pipeline on a D x H x W synthetic volume */

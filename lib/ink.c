@@ -19,6 +19,19 @@ const ink_profile ink_profiles[] = {
     {"v8in@pherc0306b-ahn-s0", INK_V8IN, "pherc0306b-ink-ahn/checkpoints/hn4_s0_final/model.safetensors", 8.64, 24, 64, 21, 8, INK_BOTH, 0, 0},
     {"v8in@pherc0306b-ahn-s1", INK_V8IN, "pherc0306b-ink-ahn/checkpoints/hn4_s1_final/model.safetensors", 8.64, 24, 64, 21, 8, INK_BOTH, 0, 0},
     {"v8in@pherc0306b-ahn-s2", INK_V8IN, "pherc0306b-ink-ahn/checkpoints/hn4_s2_final/model.safetensors", 8.64, 24, 64, 21, 8, INK_BOTH, 0, 0},
+    /* ink9um: tile and depth are the checkpoint config's crop_size (upstream infer.py's roi), stride round(tile / 2); argus's
+       profiles say 256 but their crop_size is 384, which is what upstream runs */
+    {"ink_9um@scrollprize-seed42-step75000", INK_INK9UM, "ink_9um/hybrid_3d2d-seed42/step-075000.pth", 9.6, 17, 128, 64, 1, INK_BOTH, 0, 0},
+    {"ink_9um@scrollprize-seed43-step75000", INK_INK9UM, "ink_9um/hybrid_3d2d-seed43/step-075000.pth", 9.6, 17, 128, 64, 1, INK_BOTH, 0, 0},
+    {"ink_9um@reader-v2-step040000", INK_INK9UM, "reader-v2/reader-v2-step040000.pth", 9.6, 17, 128, 64, 1, INK_BOTH, 0, 0},
+    {"ink_9um@reader-v3", INK_INK9UM, "reader-v3/reader-v3.pth", 9.362, 17, 384, 192, 1, INK_BOTH, 0, 0},
+    {"ink_9um@reader-v4", INK_INK9UM, "reader-v4/reader-v4.pth", 9.362, 17, 384, 192, 1, INK_BOTH, 0, 0},
+    {"ink_9um@argus-v2", INK_INK9UM, "argus-v2/argus-v2.pth", 9.362, 17, 384, 192, 1, INK_BOTH, 0, 0},
+    {"ink_9um@argus-v3", INK_INK9UM, "argus-v3/argus-v3.pth", 9.362, 17, 384, 192, 1, INK_BOTH, 0, 0},
+    {"ink_9um@rectina-m4", INK_INK9UM, "rectina/m4/ckpt_020000.pth", 9.362, 17, 384, 192, 1, INK_BOTH, 0, 0},
+    {"ink_9um@trace-v3b-step5000", INK_INK9UM, "trace/v3B_best.pth", 9.362, 17, 128, 64, 1, INK_BOTH, 0, 0},
+    {"ink_9um@dense-native-step016000", INK_INK9UM, "ink9um-dense-native/dense_native-016000.pth", 9.362, 17, 128, 64, 1, INK_BOTH, 0, 0},
+    {"ink_9um@jeff-0846a-sub8", INK_INK9UM, "jeff-0846a-sub8/readerv3_001000.pth", 9.362, 17, 384, 192, 1, INK_BOTH, 0, 0},
 };
 const int ink_nprofiles = (int)(sizeof ink_profiles / sizeof ink_profiles[0]);
 
@@ -30,7 +43,7 @@ const ink_profile *ink_profile_find(const char *id)
 }
 static const char *FAMN[INK_NFAM] = {"timesformer", "v8in", "canonical2um", "hecate", "ink9um", "studio"};
 const char *ink_family_name(ink_family f) { return f >= 0 && f < INK_NFAM ? FAMN[f] : "?"; }
-static const ink_ops *OPS[INK_NFAM] = {&ink_timesformer_ops, &ink_v8in_ops};
+static const ink_ops *OPS[INK_NFAM] = {[INK_TIMESFORMER] = &ink_timesformer_ops, [INK_V8IN] = &ink_v8in_ops, [INK_INK9UM] = &ink_ink9um_ops};
 
 /* ---- parameter registry ---- */
 static struct { nt p; char *name; } *REG;
@@ -213,8 +226,8 @@ ink_model *ink_model_open(const ink_profile *p, const char *ckpt, int batch)
         int n;
         if (st) n = nt_load_safetensors(ckpt) == 0 ? 1 : -1;
         else {
-            n = nt_load_pt(ckpt, nullptr, nullptr);
-            if (n <= 0) n = nt_load_pt(ckpt, "state_dict", nullptr);
+            n = nt_load_pt(ckpt, m->ptkey, nullptr);
+            if (n <= 0 && !m->ptkey) n = nt_load_pt(ckpt, "state_dict", nullptr);
         }
         if (n <= 0) { fprintf(stderr, "ink: %s: no tensors loaded\n", ckpt); ink_model_free(m); return nullptr; }
     }
