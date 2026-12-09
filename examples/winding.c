@@ -39,7 +39,8 @@
 #include "nt_data.h"
 
 /* ---- configuration (atlas_joint_192_v4.json; AtlasMiniH / dinovol backbone constants) ---- */
-enum { SIDE = 192, TOK = 24, EMB = 480, NHEAD = 10, HD = 48, DEPTH = 10, MLPH = 3456, NPRE = 5, EDIM = 32 };
+static int SIDE = 192, TOK = 24;   /* the cube (--side, a multiple of 16; the model is trained at 192) and its token grid */
+enum { EMB = 480, NHEAD = 10, HD = 48, DEPTH = 10, MLPH = 3456, NPRE = 5, EDIM = 32 };
 enum { DIM = 384, SH = 12, SHD = 32, NLAYER = 10, GC = 25, GF = 49, NREF = 3, NRAD = 7, RC = 160, POOLG = 5 };
 static const double SPACING = 5.0, SPAN_SCALE = 2.0;
 static const double RADII[NREF][NRAD] = {{-16, -10, -5, 0, 5, 10, 16}, {-6, -3, -1.5, 0, 1.5, 3, 6}, {-3, -1.5, -0.75, 0, 0.75, 1.5, 3}};
@@ -726,6 +727,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--steps") && i + 1 < argc) steps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--side") && i + 1 < argc) SIDE = atoi(argv[++i]), TOK = SIDE / 8;
         else { fprintf(stderr, "winding: unknown option %s\n", argv[i]); return 2; }
     }
     const int64_t V = (int64_t)SIDE * SIDE * SIDE;
@@ -843,21 +845,19 @@ int main(int argc, char **argv)
             off = 0;
             for (int g = 0; g < nopt; g++) memcpy(pall + off, opt[g].p, sizeof(nt) * (size_t)opt[g].n), off += opt[g].n;
             nt_grad(l, off, pall, gall);
-            if (s == 0 && ref)   /* the probed gradients against ref_winding.py --train's */
+            if (ref)   /* the probed gradients (every step: one program), compared after step 0 with ref_winding.py --train's */
                 for (int i = 0; i < NGRADS; i++)
                     for (int j = 0; j < NPS; j++)
                         if (!strcmp(PS[j].name, GRADS[i]))
                             for (int k = 0; k < off; k++)
-                                if (pall[k] == PS[j].p) gdump[i] = malloc(sizeof(float) * (size_t)nt_numel(pall[k])), gn_[i] = nt_numel(pall[k]), nt_out(gall[k], gdump[i]);
+                                if (pall[k] == PS[j].p) gdump[i] = gdump[i] ? gdump[i] : malloc(sizeof(float) * (size_t)nt_numel(pall[k])), gn_[i] = nt_numel(pall[k]), nt_out(gall[k], gdump[i]);
             off = 0;
             for (int g = 0; g < nopt; g++) nt_opt_step(&opt[g], gall + off), off += opt[g].n;
             free(gall), free(pall);
-        } else if (s == steps - 1) {
+        } else {   /* every step the same outputs: one program */
             nt_out(e.band, o_band), nt_out(e.normal, o_normal), nt_out(e.embedding, o_emb), nt_out(e.phase, o_phase), nt_out(e.tok_proj, o_tok);
             nt_out(d.pts_c, o_pc), nt_out(d.valid_c, o_vc), nt_out(d.pts_aux, o_aux);
             for (int r = 0; r < NREF; r++) nt_out(d.pts[r], o_p[r]), nt_out(d.valid[r], o_v[r]);
-        } else {
-            nt_out(d.valid[NREF - 1], o_v[NREF - 1]);
         }
         nt_step_end();
         const double dt = now() - ts;
@@ -871,10 +871,9 @@ int main(int argc, char **argv)
                     char nm[160];
                     snprintf(nm, sizeof nm, "grad_%s", GRADS[i]);
                     compare(ref, nm, gdump[i], gn_[i], 1);
-                    free(gdump[i]), gdump[i] = nullptr;
                 }
         }
-        else if (s < steps) printf("step %d %.1f ms\n", s, 1e3 * dt);
+        if (!train && s < steps) printf("step %d %.1f ms\n", s, 1e3 * dt);
     }
     if (bench) printf("winding: %s step min %.1f ms, mean %.1f ms over %d\n", train ? "train" : "infer", 1e3 * tmin, 1e3 * tsum / bench, bench);
     if (!train) {
