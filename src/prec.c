@@ -9,7 +9,8 @@
       the batch; a candidate passes when every output (the loss), averaged over the last half of the steps, is within
       NWC_PREC_TOL (0.01) relative of f32's (a training that does not reproduce itself, from the device's atomics in a
       chaotic net, compares the first half, quarter, ... of the steps, the most whose two f32 runs agree within tol / 2;
-      the bound is then also at least twice their deviation). The fastest passing one is kept (none: f32; a candidate must beat the best so
+      the bound is then also at least twice their deviation; a deviation in the upper half of the bound is measured
+      NWC_PREC_REPEAT (2) more times and the largest counts). The fastest passing one is kept (none: f32; a candidate must beat the best so
       far by 3%, so ties keep the earlier, more precise one), the parameters restored, the choice cached in
       <cache>/prec. NWC_PREC_VERBOSE=1 reports; NWC_PREC_FORCE=<pattern> sets the sites cyclically (tests, any backend).
    A choice is a string, one character a site in site order: f f32, b bf16, 8 fp8, 4 mx4 (a weight operand: 4 e2m1 on the

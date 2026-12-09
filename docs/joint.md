@@ -31,14 +31,22 @@ reuses), `src/joint.h`.
    `NWC_JOINT_TOPK` (4) distinct (graph, precision) pairs, each at its best schedule by the model, are built (cached kernel tiles, as prec.c's trials) and timed, each kernel timed too; after
    each the model is recalibrated and every remaining candidate re-costed. A candidate 3% faster than the best so far runs
    the A/B (prec.c's test, unchanged: each output averaged over the last half of the steps within `NWC_PREC_TOL` relative of
-   f32's, or twice f32's own deviation), against the f32 step of the candidate's own graph (run once per graph, as prec.c
+   f32's, or twice f32's own deviation; a deviation in the upper half of the limit measured twice more, the largest
+   counting: `NWC_PREC_REPEAT`), against the f32 step of the candidate's own graph (run once per graph, as prec.c
    on the graph graphopt chose: what the check bounds is the precisions, the rewrites being exact up to rounding). A (graph, precision) is A/B-checked once whatever its schedule; a precision whose
    every site is at least as coarse as one that failed on the same graph is ruled out without a run. Stops when the model says no candidate
    left can beat the best by more than 10% of its cost.
 5. **Schedule refinement**: from the winner, one schedule bit at a time, on the device: the first round times every bit
    (as the sequential schedule search does: the model ranks schedules worst, Winograd against direct convolution above
    all), the second only those the model puts within 10% of the winner. This replaces the sequential schedule search.
-6. **Cache**: the choice (graph, precision string, schedule) per graph key, knobs and device in `<cache>/joint` (the rewrite
+6. **Tuned finalists**: the trials so far run on the tuner's cached kernel choices and defaults elsewhere, while a step tunes
+   its program. A candidate whose kernels were tuned before (the step's own f32 program, by any earlier run) is timed at its
+   best, one new to the tuner at its defaults: the trial ranks them unfairly (below). So the winner and up to `NWC_JOINT_TUNE`
+   (3) other passing candidates (an A/B-passed precision, or f32) of distinct graph and precision within `NWC_JOINT_TUNE_GAP`
+   (30%) of it, nearest first, are built as a step would build them (their kernels tuned) and timed again; the fastest wins
+   (by 1%). A finalist is skipped when it could not win even if tuning made its untuned kernels (`kern.untuned`, their
+   measured times summed) `NWC_JOINT_TUNE_GAIN` (35%) faster. The winner's tuning is the step's own, done here.
+7. **Cache**: the choice (graph, precision string, schedule) per graph key, knobs and device in `<cache>/joint` (the rewrite
    beside it as graphopt's plan file), and per graph fingerprint in memory. Later steps replay it; the program is lowered under
    its schedule (`nwc_sched_force`, NWC_SEARCH not run) and the tuner tunes the winner's kernels as usual.
 
@@ -71,8 +79,8 @@ lowerings with it, and `NWC_GRAPHOPT_COST=measured` uses it in plain `NWC_GRAPHO
 
 `NWC_JOINT` (`1`; unset: on when `NWC_PREC=search` and `NWC_GRAPHOPT=search`; `0` off), `NWC_JOINT_DIMS` (letters searched:
 `g` graph, `p` precision, `s` schedule; default `gps`), `NWC_JOINT_TOPK` (4), `NWC_JOINT_MS` (300000), `NWC_JOINT_VERBOSE=1`,
-`NWC_JOINT_CACHE=0` (search again), `NWC_JOINT_KT` (the kernel-time table). prec.c's `NWC_PREC_BUDGET`, `_TOL`, `_STEPS`
-and graphopt's knobs apply.
+`NWC_JOINT_CACHE=0` (search again), `NWC_JOINT_KT` (the kernel-time table), `NWC_JOINT_TUNE` (3), `NWC_JOINT_TUNE_GAP` (0.3),
+`NWC_JOINT_TUNE_GAIN` (0.35). prec.c's `NWC_PREC_BUDGET`, `_TOL`, `_STEPS`, `_REPEAT` (2) and graphopt's knobs apply.
 
 Tests: `joint_search` (prec_test.c: the A/B'd choice trains like f32, the cache reproduces it), `joint_gopt` (gopt_test.c:
 both graphs calibrated, lowered and costed; the choice trains like the plain graph).
