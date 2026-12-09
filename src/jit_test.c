@@ -217,4 +217,4 @@ static int test_jit_tensorcore(void)
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
     return tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2);
 }
-NWC_TEST_F(jit_tensorcore, NWC_T_QUICK);
+NWC_TEST_F(jit_tensorcore, NWC_T_QUICK | NWC_T_PLAIN);

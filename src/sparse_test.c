@@ -278,7 +278,7 @@ static int test_conv_sparse24(void)
     unsetenv("NWC_DCV"), unsetenv("NWC_DCONV_ANY");
     return bad;
 }
-NWC_TEST_F(conv_sparse24, NWC_T_QUICK);
+NWC_TEST_F(conv_sparse24, NWC_T_QUICK | NWC_T_PLAIN);
 
 /* stored formats (NWC_ACT=fp8 / mx4): conv 2 of conv(relu(conv(X, W1) + .1), W2) on sparse weights (fp8: transposable 2:4, the
    forward and the data gradient on the e4m3 sparse mma; mx4: pair-wise 4:8, the forward on the e2m1 one), against the

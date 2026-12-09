@@ -155,4 +155,4 @@ static int test_ref_conv(void)
     bad |= conv_check(3, (int64_t[]){5, 4, 6}, 2, 4, (int64_t[]){3, 3, 3}, (int[]){2, 1, 1}, (int[]){1, 1, 1}, (int[]){1, 1, 2}, 2);
     return bad;
 }
-NWC_TEST_F(ref_conv, NWC_T_QUICK);
+NWC_TEST_F(ref_conv, NWC_T_QUICK | NWC_T_PLAIN);

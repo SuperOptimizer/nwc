@@ -206,7 +206,7 @@ static int test_grad(void)
     bad |= check("dice", f_dice, 2, (const int64_t[][9]){S3(2, 3, 4), S3(2, 3, 4)}, 0);
     return bad;
 }
-NWC_TEST_F(grad, NWC_T_QUICK);
+NWC_TEST_F(grad, NWC_T_QUICK | NWC_T_PLAIN);
 
 /* ---- every case above on a compiled backend against the reference: the values and every gradient ---- */
 typedef struct { const char *name; build_fn f; int np; int64_t shapes[3][NT_MAXDIM + 1]; int positive; } jcase;

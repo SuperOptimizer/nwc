@@ -91,6 +91,7 @@ static void start(trun *r, tres *x, int jobs, int gpu, int stream, const char *t
         prctl(PR_SET_PDEATHSIG, SIGKILL);   /* (the runner gone: so is the test) */
         signal(SIGINT, SIG_DFL), signal(SIGTERM, SIG_DFL);
         if (r->tmp[0]) setenv("TMPDIR", r->tmp, 1);
+        if (r->t->flags & NWC_T_PLAIN) unsetenv("NWC_ACT"), unsetenv("NWC_ACT_SR"), unsetenv("NWC_ACT_AT"), unsetenv("NWC_GRAPHOPT");
         if (!(r->t->flags & NWC_T_TUNE))   /* (no precompile workers either, whatever NWC_JIT_PROCS says (NWC_TEST_JIT_PROCS does): the kernels a test launches compile faster at their first launch than all of a module's by the workers, 45 vs 84 s cold on mx + attn_fused at -j 4) */
             setenv("NWC_TUNE", "0", 0), setenv("NWC_SEARCH", "0", 0), setenv("NWC_JIT_PROCS", getenv("NWC_TEST_JIT_PROCS") ? getenv("NWC_TEST_JIT_PROCS") : "0", 1);
         if (r->out >= 0) dup2(r->out, 1), dup2(r->out, 2), close(r->out);
@@ -167,8 +168,8 @@ static int run_tests(int argc, char **argv)
     if (list) {
         for (int i = 0; i < nr; i++) {
             char a[64];
-            printf("%-24s %-8s%s%s%s\n", R[i].t->name, area_of(R[i].t->file, a, sizeof a), R[i].t->flags & NWC_T_QUICK ? " quick" : "",
-                   R[i].t->flags & NWC_T_SOLO ? " solo" : "", R[i].t->flags & NWC_T_TUNE ? " tune" : "");
+            printf("%-24s %-8s%s%s%s%s\n", R[i].t->name, area_of(R[i].t->file, a, sizeof a), R[i].t->flags & NWC_T_QUICK ? " quick" : "",
+                   R[i].t->flags & NWC_T_SOLO ? " solo" : "", R[i].t->flags & NWC_T_TUNE ? " tune" : "", R[i].t->flags & NWC_T_PLAIN ? " plain" : "");
         }
         return 0;
     }

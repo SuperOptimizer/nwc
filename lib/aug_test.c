@@ -126,4 +126,4 @@ static int aug_full(int bk)
     return bad | worst > 2e-3 | lab > L / 100;
 }
 static int test_aug_full_cpu(void) { return aug_full(BK_CPU); }
-NWC_TEST_F(aug_full_cpu, NWC_T_QUICK);
+NWC_TEST_F(aug_full_cpu, NWC_T_QUICK | NWC_T_PLAIN);

@@ -164,5 +164,5 @@ static int test_norm_variance(void)
     bad |= var_case(BK_GPU, 1, "bf16");
     return bad;
 }
-NWC_TEST_F(norm_variance, NWC_T_QUICK);
+NWC_TEST_F(norm_variance, NWC_T_QUICK | NWC_T_PLAIN);
 
