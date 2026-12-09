@@ -86,7 +86,7 @@ typedef struct {
     jprog *p;
     int ns, nk;
     char *inarena;        /* slot in the arena */
-    char *pinned;         /* slot lives the whole step (integers: never shares memory) */
+    char *pinned;         /* slot lives the whole step (integers, indices: never share memory) */
     size_t *bytes;
     int *writer;          /* the single kernel writing it, -1 */
     int **use, *nuse;     /* kernels touching it, ascending */
@@ -375,6 +375,10 @@ void nwc_plan(jprog *p)
         if (k->ar) multi[k->out] = 1;   /* (an all-reduced gradient: neither recomputed nor moved) */
         c.kt[i] = k->rbytes / bw + k->rmacs / mac + 3e-6;
     }
+    /* (a direct conv's packed weights, int32 words of bf16 / e4m3 / e2m1, are data, not indices: they share the arena by
+       live range. Pinned whole-step they were 1.8 of plan_budget's 3.4 MB arena under NWC_GEMM=bf16, a 1.8 MB live peak) */
+    for (int s = 0; s < ns; s++)
+        if (c.pinned[s] && c.writer[s] >= 0 && p->k[c.writer[s]].kind == K_CONVW) c.pinned[s] = 0;
     for (int r = 0; r < p->nroot; r++) isroot[p->root[r].slot] = 1;
     sv *v = calloc((size_t)ns + 1, sizeof *v);
     for (int s = 0; s < ns; s++) {
