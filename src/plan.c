@@ -213,7 +213,9 @@ static size_t packed(const pctx *c, const sv *v)
 }
 
 /* ---- the program rewritten: new slots, kernels duplicated, loads remapped, transfers ---- */
-static void remap_pool(xpool *x, const int *map)
+/* (the pool rebuilt; a kernel's original pool is left alone: a later recompute copies its writer from p->k, rewrite frees
+   them at its end) */
+static void remap_pool(xpool *x, const int *map, int own)
 {
     xpool q = {0};
     memcpy(q.vext, x->vext, sizeof q.vext);
@@ -223,12 +225,12 @@ static void remap_pool(xpool *x, const int *map)
         if (e.k == X_LOAD && map[e.a] >= 0) e.a = map[e.a];
         if (x_node(&q, e) != i) nwc_fail("plan: a kernel's expressions do not copy");
     }
-    x_free(x);
+    if (own) x_free(x);
     *x = q;
 }
-static void remap_kern(kern *k, const int *map)
+static void remap_kern(kern *k, const int *map, int own)
 {
-    remap_pool(&k->p, map);
+    remap_pool(&k->p, map, own);
     if ((k->kind == K_MX4 || k->kind == K_CONV) && k->aux >= 0 && map[k->aux] >= 0) k->aux = map[k->aux];
 }
 
@@ -268,6 +270,7 @@ static void rewrite(pctx *c, sv *v)
     kern *nk2 = calloc((size_t)(no + 1), sizeof *nk2);
     double *kt = malloc((size_t)(no + 1) * sizeof *kt);
     int nkn = 0, nxf = 0;
+    char *remapped = calloc((size_t)nk + 1, 1);   /* (type 0 kernels given a pool of their own) */
     jxfer *xf = calloc((size_t)(2 * ns + 1), sizeof *xf);
     size_t hoff = 0;
     for (int o = 0; o < no; o++) {
@@ -292,7 +295,8 @@ static void rewrite(pctx *c, sv *v)
             }
             int any = 0;
             for (int s = 0; s < ns; s++) any |= map[s] >= 0;
-            if (any) remap_kern(&k, map);
+            if (any) remap_kern(&k, map, ops[o].type == 1);
+            if (any && ops[o].type == 0) remapped[ops[o].a] = 1;
             if (ops[o].type == 0 && k.out < ns && map[k.out] >= 0) k.out = map[k.out];
             kt[nkn] = c->kt[ops[o].type == 0 ? ops[o].a : c->writer[ops[o].a]];
             nk2[nkn++] = k;
@@ -312,6 +316,13 @@ static void rewrite(pctx *c, sv *v)
         if (ops[o].type <= 1) kn++;
         else xf[ops[o].a].at = kn;
     }
+    /* (a remapped kernel's pool was copied: the original freed only now. Freed as the kernel was remapped, a recompute of a
+       slot it writes, later in the step, copied freed memory (vesuvius_ps128 at NWC_VRAM=8G under the schedule search: 7
+       such recomputes, a chain every 12 kernels): an expression half another kernel's, integer sums of floats, the likely
+       cause of a conv source's "'v0' undeclared" seen once under a recomputing plan) */
+    for (int i = 0; i < nk; i++)
+        if (remapped[i]) x_free(&p->k[i].p);
+    free(remapped);
     free(p->k);
     p->k = nk2, p->nk = nkn;
     p->xf = xf, p->nxf = nxf, p->host_bytes = hoff;
