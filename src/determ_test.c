@@ -111,7 +111,7 @@ static int test_norm_repeat(void)
     bad |= repeat_case("bf16", 2, 64, 64, 64);   /* (Winograd at 64 channels in and out) */
     return bad;
 }
-NWC_TEST(norm_repeat);
+NWC_TEST_F(norm_repeat, NWC_T_TUNE);   /* (keeps the GEMM and conv tuners in the suite) */
 
 /* group norm (G groups, no affine) in double of the values v, against o */
 static double gn_err(const float *v, const float *o, int N, int C, int G, int64_t sp)
