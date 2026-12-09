@@ -135,8 +135,6 @@ static int t5_elig(const kern *k, const int *dv, int mx)
     const char *t5e = getenv("NWC_TC5"), *gm = getenv("NWC_GEMM");
     const int wd = k->kind == K_CONVW || k->wino == 1 ? k->wino : dv[8];
     if (d[0] || !gm || strcmp(gm, "bf16") || k->dfma || k->dsp || k->msk || k->dmx >= 3 || !nwc_gpu_has(GPU_TC5) || (t5e && !strcmp(t5e, "0"))) return 0;
-    const char *f4 = getenv("NWC_TC5F4");   /* (e2m1 on kind::mxf4: not yet right, off unless NWC_TC5F4=1) */
-    if (mx == 2 && !(f4 && !strcmp(f4, "1"))) return 0;
     if (mx) {
         if (d[2] % 32 || d[7] <= 1) return 0;
         if (k->kind == K_CONV) {

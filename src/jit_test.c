@@ -403,9 +403,6 @@ static int tc5exact_case(const char *act, int Ci, int Co)
 static int test_jit_tc5exact(void)
 {
     if (!have_gpu() || !nwc_gpu_has(GPU_TC5)) return printf("  no sm_100a / sm_103a GPU\n"), NWC_SKIP;
-    const char *f4 = getenv("NWC_TC5F4");
-    int r = tc5exact_case("bf16", 64, 96) | tc5exact_case("fp8", 64, 96);
-    if (f4 && !strcmp(f4, "1")) r |= tc5exact_case("mx4", 64, 96);   /* (kind::mxf4: off by default, conv_cu.c t5_elig) */
-    return r;
+    return tc5exact_case("bf16", 64, 96) | tc5exact_case("fp8", 64, 96) | tc5exact_case("mx4", 64, 96);
 }
 NWC_TEST_F(jit_tc5exact, NWC_T_PLAIN);   /* (it sets NWC_ACT itself) */
