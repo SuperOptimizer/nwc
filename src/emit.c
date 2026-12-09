@@ -1810,6 +1810,13 @@ void nwc_gemm_grid(const kern *k, const gcfg *c, unsigned grid[3], unsigned bloc
     if (gemm_fold(k, c)) grid[0] *= grid[1] * grid[2], grid[1] = grid[2] = 1;
     block[0] = c->prec == GP_F32 ? (unsigned)((c->bm / c->tm) * (c->bn / c->tn)) : (unsigned)(32 * c->tm * c->tn), block[1] = block[2] = 1;
 }
+/* a schedule the device can launch: gridDim.x below 2^31 as launched (nwc_gemm_grid: folded into x past gridDim.y / .z's
+   65535). Unlaunchable, the kernel never runs and is timed so it looks the fastest */
+int nwc_gemm_ok(const kern *k, const gcfg *c)
+{
+    const int64_t gx = (k->gn + c->bn - 1) / c->bn, gy = (k->gm + c->bm - 1) / c->bm, gz = k->gb * c->split;
+    return (gemm_fold(k, c) ? gx * gy * gz : gx) < (1ll << 31);   /* (folded: the whole grid in x) */
+}
 
 /* a GEMM's deterministic split-K (emit_cu_gemm_body): its part slot (lower.c), counters for the most output tiles any
    candidate has, then partials for the largest split any has (0: none splits) */

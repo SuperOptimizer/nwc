@@ -243,6 +243,7 @@ char *nwc_emit_cu_range(const jprog *, int k0, int k1);   /* the kernels k0 .. k
 char *nwc_emit_cu_gemm(const jprog *, int ki, const gcfg *, const char *name);
 int nwc_gemm_candidates(const kern *, gprec, int sms, gcfg *out, int max);
 void nwc_gemm_grid(const kern *, const gcfg *, unsigned grid[3], unsigned block[3]);
+int nwc_gemm_ok(const kern *, const gcfg *);
 /* the GPU launch shape of kernel i: block-per-output reduction or thread-per-output */
 int nwc_cu_blockred(const kern *);
 int nwc_cu_warpred(const kern *);                               /* a reduction, a warp an output (emit.c) */

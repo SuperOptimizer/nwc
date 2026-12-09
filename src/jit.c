@@ -343,7 +343,40 @@ void nwc_jit_free_node(nt_node *t)
         else free(t->xbuf);
         t->xbuf = nullptr;
     }
-    nwc_raw_free(t->raw), t->raw = nullptr;
+    if (!t->rawref) nwc_raw_free(t->raw);
+    t->raw = nullptr;
+}
+
+/* nt_host_alloc's blocks (page-locked on the GPU): a destination inside one takes the device's copy directly */
+typedef struct { char *p; size_t n; int pinned; } hblk;
+static hblk *hbs;
+static int nhb, caphb;
+void *nt_host_alloc(size_t n)
+{
+    hblk h = {nullptr, n ? n : 1, 0};
+    if (nwc_backend() == BK_GPU && !cudaMallocHost((void **)&h.p, h.n)) h.pinned = 1;
+    else h.p = malloc(h.n);
+    if (!h.p) nwc_fail("nt_host_alloc: out of memory (%zu bytes)", n);
+    if (nhb == caphb) hbs = realloc(hbs, (size_t)(caphb = caphb ? 2 * caphb : 8) * sizeof *hbs);
+    hbs[nhb++] = h;
+    return h.p;
+}
+void nt_host_free(void *p)
+{
+    for (int i = 0; i < nhb; i++)
+        if (hbs[i].p == p) {
+            if (hbs[i].pinned) cudaFreeHost(p);
+            else free(p);
+            hbs[i] = hbs[--nhb];
+            return;
+        }
+    free(p);
+}
+static int host_pinned(const void *p, size_t n)
+{
+    for (int i = 0; i < nhb; i++)
+        if (hbs[i].pinned && (const char *)p >= hbs[i].p && (const char *)p + n <= hbs[i].p + hbs[i].n) return 1;
+    return 0;
 }
 
 /* the live and the idle input buffers; idle ones are kept up to 1 GiB in all, or the most ever live at once (a step's inputs:
@@ -454,7 +487,7 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
     const int ag = nwc_gpu_arch();
     const double amax = c[0].prec == GP_BF16 && k->gm > 128 && k->gn > 128 && ag >= 890 && ag < 1200 && !(ea && !strcmp(ea, "0")) ? 64.0 * 128 : 1e30;
     for (int i = 0; i < nc; i++) {
-        if (c[i].aord != ao || c[i].bord != bo || c[i].bm * c[i].bn > gcap(&c[i]) || (double)c[i].bm * c[i].bn > amax) continue;
+        if (c[i].aord != ao || c[i].bord != bo || c[i].bm * c[i].bn > gcap(&c[i]) || !nwc_gemm_ok(k, &c[i]) || (double)c[i].bm * c[i].bn > amax) continue;
         const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb * c[i].split;
         const double a = (double)(c[i].bm < k->gm ? c[i].bm : k->gm) * (double)(c[i].bn < k->gn ? c[i].bn : k->gn);
         if (blocks >= 2.0 * sms && 2 * a >= (double)c[i].bm * c[i].bn && (a > area || (amax < 1e30 && a == area && c[i].bn > c[best].bn)))
@@ -462,14 +495,14 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
     }
     if (best >= 0) return best;
     for (int i = 0; i < nc; i++) {
-        if (c[i].aord != ao || c[i].bord != bo || c[i].bm * c[i].bn > gcap(&c[i])) continue;
+        if (c[i].aord != ao || c[i].bord != bo || c[i].bm * c[i].bn > gcap(&c[i]) || !nwc_gemm_ok(k, &c[i])) continue;
         const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb * c[i].split;
         const double a = (double)c[i].bm * c[i].bn;
         if (blocks >= 2.0 * sms && a > area) best = i, area = a;
     }
     if (best >= 0) return best;
     for (int i = 0; i < nc; i++)
-        if (c[i].aord == ao && c[i].bord == bo && (best < 0 || (double)c[i].bm * c[i].bn < area)) best = i, area = (double)c[i].bm * c[i].bn;
+        if (c[i].aord == ao && c[i].bord == bo && nwc_gemm_ok(k, &c[i]) && (best < 0 || (double)c[i].bm * c[i].bn < area)) best = i, area = (double)c[i].bm * c[i].bn;
     return best < 0 ? 0 : best;
 }
 
@@ -519,6 +552,11 @@ static void tune(jprog *p, void **scratch)
         const int nc = nwc_gemm_candidates(k, kp, dp.multiProcessorCount, cand, 64);
         const int h0 = heuristic(k, cand, nc, dp.multiProcessorCount);
         p->cfg[i] = cand[h0];
+        if (getenv("NWC_GEMM_CAND")) {   /* (debugging: candidate i for every GEMM, where it can launch) */
+            const int f = atoi(getenv("NWC_GEMM_CAND"));
+            if (f >= 0 && f < nc && nwc_gemm_ok(k, &cand[f])) p->cfg[i] = cand[f];
+            continue;
+        }
         /* below ~16M multiply-adds a kernel takes microseconds: not worth a search */
         if (!tuning || nc == 1 || (double)k->gb * (double)k->gm * (double)k->gn * (double)k->gk < 16e6) continue;
         /* the key: this kernel's source at the first schedule, the device and the instruction */
@@ -535,11 +573,19 @@ static void tune(jprog *p, void **scratch)
         FILE *f = fopen(path, "r");
         int pick = -1;
         if (f) {
-            if (fscanf(f, "%d", &pick) != 1 || pick < 0 || pick >= nc) pick = -1;
+            if (fscanf(f, "%d", &pick) != 1 || pick < 0 || pick >= nc || !nwc_gemm_ok(k, &cand[pick])) pick = -1;
             fclose(f);
+        }
+        if (pick >= 0 && getenv("NWC_TUNE_ONLY")) {   /* (debugging, lo-hi: only those kernels' picks used) */
+            int lo = 0, hi = 0;
+            if (sscanf(getenv("NWC_TUNE_ONLY"), "%d-%d", &lo, &hi) == 2 && (i < lo || i > hi)) continue;
         }
         if (pick >= 0) {
             p->cfg[i] = cand[pick];
+            if (getenv("NWC_TUNE_VERBOSE"))
+                fprintf(stderr, "nwc tune: kernel %d (%lld x %lld x %lld, batch %lld): cached candidate %d of %d, %dx%dx%d split %d ord %d %d\n", i,
+                        (long long)k->gm, (long long)k->gn, (long long)k->gk, (long long)k->gb, pick, nc, cand[pick].bm, cand[pick].bn, cand[pick].bk,
+                        cand[pick].split, cand[pick].aord, cand[pick].bord);
             continue;
         }
         if (tune_cached) {
@@ -620,12 +666,13 @@ static void tune(jprog *p, void **scratch)
             static char names[64][8];
             snprintf(names[c], 8, "c%d", c);
             double t = 1e30;
+            if (!nwc_gemm_ok(k, &g->cand[c])) continue;   /* (unlaunchable) */
             if (getenv("NWC_TUNE_VERBOSE") && atoi(getenv("NWC_TUNE_VERBOSE")) > 1)
                 fprintf(stderr, "nwc tune: kernel %d candidate %d: %dx%dx%d split %d prec %d, grid %u %u %u\n", g->i, c, g->cand[c].bm, g->cand[c].bn,
                         g->cand[c].bk, g->cand[c].split, (int)g->cand[c].prec, grid[0], grid[1], grid[2]);
             for (int r = 0; r < 4; r++) {
                 const double t0 = wall();
-                if (__mcuda_launch(m, names[c], grid, block, 0, nullptr, args)) { t = 1e30; break; }
+                if (__mcuda_launch(m, names[c], grid, block, 0, nullptr, args)) { cudaGetLastError(), t = 1e30; break; }
                 ck(cudaDeviceSynchronize(), "tune");
                 const double dt = wall() - t0;
                 if (r && dt < t) t = dt;   /* the first run loads the kernel */
@@ -633,7 +680,7 @@ static void tune(jprog *p, void **scratch)
             if (t < best) best = t, pick = c;
         }
         scr_drop(scratch, sl2, ns);
-        g->pick = pick < 0 ? 0 : pick;
+        g->pick = pick < 0 ? heuristic(k, g->cand, g->nc, dp.multiProcessorCount) : pick;
         if (best < 1e29) nwc_kt_note(p, g->i, best, 1);
         if (getenv("NWC_TUNE_VERBOSE"))
             fprintf(stderr, "nwc tune: kernel %d (%lld x %lld x %lld, batch %lld): candidate %d of %d, %.3f ms\n", g->i, (long long)k->gm,
@@ -2035,12 +2082,16 @@ static double prog_floor(const jprog *p)
     }
     return t;
 }
-/* (bound > 0: a run slower than 1.3 x bound ends it, the candidate cannot win) */
-static void **bind_dev(jprog *p, int nr, nt_node *const *roots)
+/* A program bound for repeated timed runs (the schedule search, joint.c's calibration): its inputs live in the arena,
+   whose planner reuses an input's bytes after its last reader, so each run starts by restoring them from a device copy
+   (I[s]). Run once, a step uploads them each time; run again without this, a run read the temporaries of the one before
+   as its inputs (NaN, garbage indices: error 700 in papyrus's search). (bound > 0: a run slower than 1.3 x bound ends it,
+   the candidate cannot win) */
+static void **bind_dev(jprog *p, int nr, nt_node *const *roots, void ***in)
 {
     nlist L = {0};
     leaves(nr, roots, &L);
-    void **B = calloc((size_t)p->nslot + 1, sizeof *B);
+    void **B = calloc((size_t)p->nslot + 1, sizeof *B), **I = calloc((size_t)p->nslot + 1, sizeof *I);
     if (!gstream) ck(cudaStreamCreate(&gstream), "stream");
     int li = 0;
     for (int s = 0; s < p->nslot; s++) {
@@ -2050,28 +2101,45 @@ static void **bind_dev(jprog *p, int nr, nt_node *const *roots)
         if (q->kind == SB_PARAM) B[s] = dev_copy(t);
         else if (q->kind == SB_EXT) B[s] = t->xbuf;
         else {
+            const size_t bytes = (size_t)q->numel * esize(q->dt);
             B[s] = (char *)p->arena + q->off;
-            ck(cudaMemcpyAsync(B[s], t->raw, (size_t)q->numel * esize(q->dt), cudaMemcpyHostToDevice, gstream), "input upload");
+            ck(cudaMalloc(&I[s], bytes ? bytes : 4), "input copy");
+            ck(cudaMemcpyAsync(I[s], t->raw, bytes, cudaMemcpyHostToDevice, gstream), "input upload");
         }
     }
     free(L.v);
+    *in = I;
     return B;
+}
+static void inputs_restore(const jprog *p, void **B, void **I)
+{
+    for (int s = 0; s < p->nslot; s++)
+        if (I[s]) ck(cudaMemcpyAsync(B[s], I[s], (size_t)p->slot[s].numel * esize(p->slot[s].dt), cudaMemcpyDeviceToDevice, gstream), "input restore");
+}
+static void inputs_free(const jprog *p, void **I)
+{
+    ck(cudaStreamSynchronize(gstream), "input copies");
+    for (int s = 0; s < p->nslot; s++)
+        if (I[s]) cudaFree(I[s]);
+    free(I);
 }
 /* joint.c's calibration (GPU): each kernel's device time, the minimum over reps runs with events either side of each launch */
 void nwc_jit_time_kernels(jprog *p, int nr, nt_node *const *roots, double *kt, int reps)
 {
     if (p->backend != BK_GPU) return;
-    void **B = bind_dev(p, nr, roots);
+    void **I, **B = bind_dev(p, nr, roots, &I);
     prof_init();
     const int pv = prof;
     prof = 0;
     if (!p->plan) plan_gpu(p);
+    inputs_restore(p, B, I);
     enqueue_kernels(p, B);
     ck(cudaStreamSynchronize(gstream), "kernel times warm-up");
     static cudaEvent_t ev[2];
     if (!ev[0]) ck(cudaEventCreate(&ev[0]), "event"), ck(cudaEventCreate(&ev[1]), "event");
     for (int i = 0; i < p->nk; i++) kt[i] = 1e30;
-    for (int r = 0; r < reps; r++)
+    for (int r = 0; r < reps; r++) {
+        inputs_restore(p, B, I);
         for (int i = 0; i < p->nk; i++) {
             if (p->nxf) nwc_plan_xfer(p, i, B, gstream);
             ck(cudaEventRecord(ev[0], gstream), "event");
@@ -2082,20 +2150,25 @@ void nwc_jit_time_kernels(jprog *p, int nr, nt_node *const *roots, double *kt, i
             ck(cudaEventElapsedTime(&ms, ev[0], ev[1]), "event");
             if (ms * 1e-3 < kt[i]) kt[i] = ms * 1e-3;
         }
+    }
     prof = pv;
+    inputs_free(p, I);
     free(B);
 }
 static double time_prog(jprog *p, int nr, nt_node *const *roots, double cap, double bound)
 {
-    void **B = bind_dev(p, nr, roots);
+    void **I, **B = bind_dev(p, nr, roots, &I);
     prof_init();
     const int pv = prof;
     prof = 0;
+    inputs_restore(p, B, I);
     enqueue_kernels(p, B);
     ck(cudaStreamSynchronize(gstream), "search warm-up");
     double best = 1e30;
     const double t0 = wall();
     for (int r = 0; r < 20 && (r < 3 || wall() - t0 < cap); r++) {
+        inputs_restore(p, B, I);   /* (before the clock: a step uploads them before its kernels too) */
+        ck(cudaStreamSynchronize(gstream), "input restore");
         const double a = wall();
         enqueue_kernels(p, B);
         ck(cudaStreamSynchronize(gstream), "search run");
@@ -2104,6 +2177,7 @@ static double time_prog(jprog *p, int nr, nt_node *const *roots, double cap, dou
         if (bound > 0 && best > 1.3 * bound) break;
     }
     prof = pv;
+    inputs_free(p, I);
     free(B);
     return best;
 }
@@ -2452,7 +2526,10 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
         const jroot *r = &p->root[i];
         const jslot *q = &p->slot[r->slot];
         const size_t bytes = (size_t)q->numel * esize(q->dt);
-        if (r->kind == 0 && bk == BK_GPU && out_big(p, r)) download_big(B[r->slot], p->ostage[i], q->dt, q->numel, dst[i]);
+        if (r->kind == 0 && bk == BK_GPU && out_big(p, r) && q->dt == NT_F32 && host_pinned(dst[i], bytes)) {   /* (nt_host_alloc) */
+            ck(cudaMemcpyAsync(dst[i], B[r->slot], bytes, cudaMemcpyDeviceToHost, gstream), "output download");
+            ck(cudaStreamSynchronize(gstream), "output download");
+        } else if (r->kind == 0 && bk == BK_GPU && out_big(p, r)) download_big(B[r->slot], p->ostage[i], q->dt, q->numel, dst[i]);
         else if (r->kind == 0) to_float(bk == BK_GPU ? p->ostage[i] : B[r->slot], q->dt, q->numel, dst[i]);
         else if (r->kind == 2 && bk != BK_GPU) {
             nt_node *t = roots[i];

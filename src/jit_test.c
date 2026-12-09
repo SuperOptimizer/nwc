@@ -274,3 +274,82 @@ static int test_jit_gemm_rows(void)
     return bad;
 }
 NWC_TEST(jit_gemm_rows);
+
+/* GEMM schedules the device cannot launch are never picked: the tuner timed them as the fastest (the launch fails, nothing
+   runs) and the step then left the output unwritten. A grid past gridDim.y / .z's 65535 is folded into x (emit.c gemm_fold:
+   a 2M-row product's 16- and 32-row tiles launch so), so nwc_gemm_ok must agree with the grid as launched: every candidate
+   of the 2M-row product launchable, some of them folded; and a product whose folded grid passes 2^31 blocks rejected */
+static int test_gemm_grid_limits(void)
+{
+    static const int64_t shape[2][2] = {{2097152, 256}, {1ll << 34, 4096}};
+    gcfg c[64];
+    int fails = 0;
+    for (int s = 0; s < 2; s++) {
+        kern k = {0};
+        k.kind = K_GEMM, k.gm = shape[s][0], k.gn = shape[s][1], k.gk = 128, k.gb = 1;
+        int folded = 0, bad = 0, n = 0;
+        for (int pr = 0; pr < 3; pr++) {
+            const int nc = nwc_gemm_candidates(&k, (gprec)pr, 36, c, 64);
+            for (int i = 0; i < nc; i++, n++) {
+                unsigned g[3], b[3];
+                nwc_gemm_grid(&k, &c[i], g, b);
+                const int64_t blocks = ((k.gn + c[i].bn - 1) / c[i].bn) * ((k.gm + c[i].bm - 1) / c[i].bm) * k.gb * c[i].split;
+                const int fits = blocks < (1ll << 31);
+                folded += (k.gm + c[i].bm - 1) / c[i].bm > 65535;
+                if (fits != nwc_gemm_ok(&k, &c[i]) || (fits && (g[1] > 65535 || g[2] > 65535)))
+                    printf("  FAIL candidate %d (%dx%d): grid %u %u %u, ok %d\n", i, c[i].bm, c[i].bn, g[0], g[1], g[2], nwc_gemm_ok(&k, &c[i])), fails++;
+                bad += !fits;
+            }
+        }
+        printf("  %lld x %lld x 128: %d candidates, %d folded, %d unlaunchable rejected\n", (long long)k.gm, (long long)k.gn, n, folded, bad);
+        if (s == 0 && (bad || !folded)) printf("  FAIL the 2M-row product: every candidate launchable, some folded\n"), fails++;
+        if (s == 1 && !bad) printf("  FAIL no unlaunchable candidate: the case no longer tests the check\n"), fails++;
+    }
+    return fails;
+}
+NWC_TEST_F(gemm_grid_limits, NWC_T_QUICK);
+
+/* The schedule search runs each candidate program several times on one binding: an input whose arena bytes the planner
+   gives to a later temporary must be restored before each run (jit.c bind_dev). Unrestored, papyrus's search (infer at
+   64^3 and up) read its trilinear upsamples' interpolation matrices after a conv's small group-norm sums had taken their
+   bytes: NaN under NWC_NANCHECK (which poisons each temporary before its first kernel and stops at the first non-finite
+   output), garbage and error 700 without (a PRO 4500). This decoder (conv GN SiLU, upsample, twice) runs the search under
+   NWC_NANCHECK; at this size the planner does not reuse the inputs' bytes, so it guards the path rather than reproducing
+   the reuse (papyrus infer 1 64 under NWC_SEARCH=1 NWC_NANCHECK=1 NWC_GRAPH=0 does). The result against the reference. */
+const char *mcuda_backend(void);
+static int test_search_inputs(void)
+{
+    if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU\n"), NWC_SKIP;
+    enum { C = 8, S = 16, NI = C * S * S * S, NO = 64 * NI };
+    static float x[NI], w[3][C * C * 27], o[2][NO];
+    for (int i = 0; i < NI; i++) x[i] = (float)sin(i * 0.37);
+    for (int l = 0; l < 3; l++)
+        for (int i = 0; i < C * C * 27; i++) w[l][i] = (float)cos(i * 0.71 + l) * 0.1f;
+    setenv("NWC_SEARCH", "1", 1), setenv("NWC_SEARCH_MS", "5000", 1), setenv("NWC_GEMM", "bf16", 1), setenv("NWC_NANCHECK", "1", 1), setenv("NWC_GRAPH", "0", 1);
+    for (int pass = 0; pass < 2; pass++) {
+        nwc_set_backend(pass ? BK_GPU : BK_REF);
+        nt W[3];
+        for (int l = 0; l < 3; l++) {
+            char nm[8];
+            snprintf(nm, sizeof nm, "w%d", l);
+            W[l] = nt_param(nm, 5, (int64_t[]){C, C, 3, 3, 3}), nt_param_set(W[l], w[l]);
+        }
+        nt_step_begin();
+        nt h = nt_input(NT_F32, 5, (int64_t[]){1, C, S, S, S}, x);
+        for (int l = 0; l < 3; l++) {
+            h = nt_silu(nt_group_norm(nt_conv(h, W[l], nullptr, (int[]){1, 1, 1}, nullptr, 1), 4, nullptr, nullptr, 1e-5));
+            if (l < 2) h = nt_upsample_linear(h, (int64_t[]){S << (l + 1), S << (l + 1), S << (l + 1)}, 0);
+        }
+        nt_out(h, o[pass]);
+        nt_step_end();
+        nt_free_all();
+        nwc_jit_reset();
+    }
+    unsetenv("NWC_SEARCH"), unsetenv("NWC_SEARCH_MS"), unsetenv("NWC_GEMM"), unsetenv("NWC_NANCHECK"), unsetenv("NWC_GRAPH");
+    nwc_set_backend(BK_CPU);
+    double mx = 0, err = 0;
+    for (int i = 0; i < NO; i++) mx = fmax(mx, fabs(o[0][i])), err = isfinite(o[1][i]) ? fmax(err, fabs(o[0][i] - o[1][i])) : INFINITY;
+    printf("  conv GN SiLU up x2, search on: max error %.2e of %.2e %s\n", err, mx, err <= 5e-2 * mx ? "ok" : "FAIL");
+    return !(err <= 5e-2 * mx);
+}
+NWC_TEST_F(search_inputs, NWC_T_QUICK | NWC_T_PLAIN | NWC_T_TUNE);

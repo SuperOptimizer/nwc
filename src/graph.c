@@ -192,6 +192,12 @@ nt nt_input(nt_dtype dt, int rank, const int64_t *shape, const void *data)
     nwc_copy(t->raw, data, bytes);
     return t;
 }
+nt nt_input_ref(nt_dtype dt, int rank, const int64_t *shape, const void *data)
+{
+    nt_node *t = nwc_node(OP_INPUT, dt, rank, shape, 0, nullptr);
+    t->raw = (void *)data, t->rawref = 1;
+    return t;
+}
 
 static nt persist_node(const char *name, int rank, const int64_t *shape, int trainable)
 {

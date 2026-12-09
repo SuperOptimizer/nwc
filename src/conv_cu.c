@@ -416,7 +416,7 @@ void nwc_conv_grid(const kern *k, unsigned grid[3], unsigned block[3], size_t *s
         nt_dtype dt;
         (void)dt;
         const int64_t n = c.mx ? cdiv(c.Cop * c.TU * (c.Cip / c.CK), 256) : c.sp ? cdiv(c.Cop / 16 * c.T * (c.Cip / 32) * 32, 256)
-                                                                              : cdiv(pack_elems(&c), 256);
+                          : c.wino ? cdiv(pack_elems(&c) / 16, 256) : cdiv(pack_elems(&c), 256);
         grid[0] = (unsigned)(n < 1 ? 1 : n > 4096 ? 4096 : n), block[0] = 256;
         return;
     }
@@ -942,25 +942,34 @@ static void emit_pack_wino(sbuf *b, const jprog *p, int ki, const dplan *c)
 {
     const kern *k = &p->k[ki];
     const int64_t KC = c->Cipw / 16;
+    /* a thread a lane word (co, ci and ci + 1) of a (16-row tile, z tap, 16-channel chunk): the 9 y, x taps of each channel
+       loaded once, U = G g G^T separably, its 16 points stored (each a coalesced row of 128 words); was a thread a point,
+       summing all 27 taps (10x its floor) */
     header(b, p, ki, 256, 1);
-    sb(b, "    for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += (int64_t)gridDim.x * 256) {\n", (long long)pack_elems(c));
+    sb(b, "    for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += (int64_t)gridDim.x * 256) {\n", (long long)(pack_elems(c) / 16));
     sb(b, "        const int r = (int)(e & 3), l = (int)(e >> 2 & 31);\n");
-    sb(b, "        const int64_t f = e >> 7, kc = f %% %lld, xi = f / %lld %% %d, mt = f / %lld;\n", (long long)KC, (long long)KC, c->T, (long long)(KC * c->T));
+    sb(b, "        const int64_t f = e >> 7, kc = f %% %lld, wz = f / %lld %% 3, mt = f / %lld;\n", (long long)KC, (long long)KC, (long long)(KC * 3));
     sb(b, "        const int64_t co = mt * 16 + (l >> 2) + (r & 1) * 8, ci = kc * 16 + 2 * (l & 3) + (r >> 1) * 8;\n");
-    sb(b, "        const int wz = (int)(xi >> 4), wb = (int)(xi >> 2 & 3), wc = (int)(xi & 3);\n");
-    sb(b, "        float lo = 0.0f, hi = 0.0f;\n");
-    sb(b, "        if (co < %lld)\n", (long long)c->Co);
-    sb(b, "            for (int q = 0; q < 27; q++) {\n");
-    sb(b, "                const float cf = (q / 9 == wz ? 1.0f : 0.0f) * dc_wg(wb, q / 3 %% 3) * dc_wg(wc, q %% 3) * (wc == 3 ? -1.0f : 1.0f);\n");
-    sb(b, "                if (cf == 0.0f) continue;\n");
-    sb(b, "                const int64_t v0 = co, v2 = q / 9, v3 = q / 3 %% 3, v4 = q %% 3;\n");
-    for (int h = 0; h < 2; h++) {
-        sb(b, "                if (ci + %d < %lld) {\n                    const int64_t v1 = ci + %d;\n                    float x;\n", h, (long long)c->Ci, h);
-        value(b, k, k->root, "x", 20);
-        sb(b, "                    %s += cf * x;\n                }\n", h ? "hi" : "lo");
-    }
-    sb(b, "            }\n");
-    sb(b, "        b%d[e] = (int32_t)dc_pk(lo, hi);\n    }\n", k->out);
+    sb(b, "        float g[2][9];\n");
+    for (int h = 0; h < 2; h++)
+        for (int q = 0; q < 9; q++) {
+            sb(b, "        g[%d][%d] = 0.0f;\n        if (co < %lld && ci + %d < %lld) {\n", h, q, (long long)c->Co, h, (long long)c->Ci);
+            sb(b, "            const int64_t v0 = co, v1 = ci + %d, v2 = wz, v3 = %d, v4 = %d;\n            float x;\n", h, q / 3, q % 3);
+            value(b, k, k->root, "x", 12);
+            sb(b, "            g[%d][%d] = x;\n        }\n", h, q);
+        }
+    sb(b, "        float u[2][16];\n");
+    sb(b, "        for (int h = 0; h < 2; h++) {\n");
+    sb(b, "            float t[4][3];\n");
+    sb(b, "            for (int x = 0; x < 3; x++) {\n");
+    sb(b, "                const float a = g[h][x], bb = g[h][3 + x], cc = g[h][6 + x];\n");
+    sb(b, "                t[0][x] = a, t[1][x] = 0.5f * (a + bb + cc), t[2][x] = 0.5f * (a - bb + cc), t[3][x] = cc;\n            }\n");
+    sb(b, "            for (int y = 0; y < 4; y++) {\n");
+    sb(b, "                const float a = t[y][0], bb = t[y][1], cc = t[y][2];\n");
+    sb(b, "                u[h][4 * y] = a, u[h][4 * y + 1] = 0.5f * (a + bb + cc), u[h][4 * y + 2] = 0.5f * (a - bb + cc), u[h][4 * y + 3] = -cc;\n");
+    sb(b, "            }\n        }\n");
+    sb(b, "        int32_t *const o = b%d + ((mt * %d + wz * 16) * %lld + kc) * 128 + (e & 127);\n", k->out, c->T, (long long)KC);
+    sb(b, "        for (int j = 0; j < 16; j++) o[(int64_t)j * %lld] = (int32_t)dc_pk(u[0][j], u[1][j]);\n    }\n", (long long)(KC * 128));
     for (int i = 0; i < k->nst; i++)
         sb(b, "    for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += (int64_t)gridDim.x * 256) b%d[e] = 0.f;\n",
            (long long)p->slot[k->sts[i]].numel, k->sts[i]);
