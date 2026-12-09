@@ -103,11 +103,12 @@ The kernels are compiled for the device's compute capability (`NWC_CUDA_ARCH` ov
 | GPU | arch | f32 / tf32 / bf16 | `NWC_ACT=fp8` (input of a direct conv) | `NWC_ACT=mx4` | codecs (e4m3 / e2m1) |
 |---|---|---|---|---|---|
 | Blackwell RTX 50xx, RTX PRO | sm_120 | mma m16n8k16 bf16, m16n8k8 tf32, FMA | block-scaled `mma.m16n8k32.kind::mxf8f6f4` | `mma.kind::mxf4` e2m1 x e2m1 (`NWC_MXF4=0`: widened to e4m3) | `cvt` instructions |
+| Blackwell B200, B300 | sm_100, sm_103 | as sm_120; `NWC_GEMM=bf16` GEMMs also on `tcgen05.mma` (tensor memory), a tuner candidate | as Ada: plain e4m3 mma (the block-scaled `mma.sync` is sm_120a only) | as Ada | `cvt` instructions |
 | Ada RTX 40xx, RTX x000 Ada, L4, L40 | sm_89 | same | plain `mma.m16n8k32` e4m3, MX scales applied to each 32-channel k block's sums | widened to e4m3, e4m3 mma | e4m3 `cvt`; e2m1 in software |
 | Ampere A100, RTX 30xx, RTX A2000-A6000 | sm_80, sm_86 | same | stored fp8, decoded to bf16 in staging, bf16 mma | decoded to bf16, bf16 mma | software (`src/mxq.inc`) |
 
 Shared memory per block is planned within 99 KB (every arch above); the tuner, schedule and calibration caches key on the
-GPU's name, compiled kernels on the arch. 2:4 sparse weights (`mma.sp`, bf16) and Winograd run on all three; the fp8 flash-attention forward (block-scaled) on sm_120 only. Older GPUs (sm_75 and before) are refused. Numbers per arch: docs/internals.md.
+GPU's name, compiled kernels on the arch. 2:4 sparse weights (`mma.sp`, bf16) and Winograd run on all of them; the fp8 flash-attention forward (block-scaled) on sm_120 only. Older GPUs (sm_75 and before) are refused. Numbers per arch: docs/internals.md.
 
 ## Performance
 

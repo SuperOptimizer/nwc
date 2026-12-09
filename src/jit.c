@@ -1241,6 +1241,7 @@ static double mac_rate(int bf, const char *name)
 {
     const int a = nwc_gpu_arch(), pro = !strstr(name, "GeForce") && !strstr(name, "TITAN");
     if (a >= 1200) return bf == 2 ? 1024 : bf ? 256 : 128;
+    if (a >= 1000) return bf == 2 ? 8192 : bf ? 4096 : 128;   /* sm_100 / sm_103 (B200, B300): tcgen05's dense rates */
     if (a == 800) return bf ? 1024 : 64;
     const double r = pro ? 512 : 256;
     return bf == 2 ? (a >= 890 ? 2 * r : r) : bf ? r : 128;

@@ -1806,7 +1806,9 @@ static void emit_tc5(sbuf *b, const kern *k, const gcfg *c, int dsplit, const ch
     }
     ld_free(&la), ld_free(&lb);
     /* the last commit covers every mma before it (an empty k range: none, the sums are zero) */
-    sb(b, "    const int t5any = kbeg < kend;\n    if (t5any) T5WAIT(t5buf ^ 1);\n    asm volatile(\"tcgen05.fence::after_thread_sync;\");\n");
+    /* (the barrier: thread 0's last commit is issued before anyone waits for it - mcuda's CPU run time does the mmas when
+       issued, and a wait there on a phase not yet done would spin) */
+    sb(b, "    const int t5any = kbeg < kend;\n    __syncthreads();\n    if (t5any) T5WAIT(t5buf ^ 1);\n    asm volatile(\"tcgen05.fence::after_thread_sync;\");\n");
     for (int c0 = 0; c0 < BN; c0 += 32) {
         sb(b, "    {\n        uint32_t q[32];\n        asm volatile(\"tcgen05.ld.sync.aligned.32x32b.x32.b32 {");
         for (int j = 0; j < 32; j++) sb(b, "%s%%%d", j ? "," : "", j);
