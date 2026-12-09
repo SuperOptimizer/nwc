@@ -88,6 +88,10 @@ typedef struct {
     int dw;                           /* MAP (GPU): a depthwise conv as a tiled stencil (emit.c emit_dw; geometry dc): 1 the forward
                                          form (input ga at v0..v4, weight gbx at v1 and taps v6..v8), 2 the weight gradient (x ga,
                                          output gradient gbx at v5, v0, v6..v8 = n, c, z, y, x; taps added into a zeroed output) */
+    int part;                         /* dw 2: slot + 1 of its partials [tile][taps], each tile's sums stored there (a MAP after it
+                                         sums them in order: lower.c dw_partials); 0: added atomically into the output. CONV weight
+                                         gradient: [chunk][weights], partn rows (its chunks at most; lower.c conv_partials) */
+    int partn;
     int dv[NWC_DV];                   /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
     int wino;                         /* CONVW: its conv's dv[8] (0 the default, 1 direct, 2 Winograd: the packed weights' layout);
                                          CONV: 1 direct only (schedule SC_DIRECT) */
@@ -241,6 +245,7 @@ int nwc_conv_params(const kern *, int vals[NWC_DV][8]);           /* the tuner's
 int nwc_conv_variant(const kern *, const int dv[NWC_DV], char *sig, size_t n);   /* 0: no such plan; else its signature */
 int nwc_conv_wino(const kern *);                                  /* CONV: its plan is Winograd F(2,3) */
 void nwc_conv_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem, int *zero);
+int64_t nwc_conv_chunks(const kern *);
 void nwc_conv_desc(const kern *, char *buf, size_t n);
 int64_t nwc_conv_wgq_bytes(const kern *);   /* the mxf4 weight gradient's CONVW: its rounded operands' bytes */
 int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weights' elements and type */

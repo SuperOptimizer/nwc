@@ -985,12 +985,30 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
     free(msk);
 }
 
+/* the step's arena on the device; when it does not fit, say so with the numbers and stop (exit 2: no core dump, nothing
+   to debug; the planner already said why on stderr) */
+#include <setjmp.h>
+extern jmp_buf *nwc_fail_jmp;
+static void arena_alloc(jprog *p)
+{
+    const cudaError_t e = cudaMalloc(&p->arena, p->arena_bytes);
+    if (e == cudaSuccess) return;
+    if (e != cudaErrorMemoryAllocation || nwc_fail_jmp) ck(e, "arena alloc");
+    size_t fr = 0, tot = 0;
+    (void)cudaGetLastError();
+    cudaMemGetInfo(&fr, &tot);
+    fprintf(stderr, "nwc: the step does not fit in %.1f GB: its arena needs %.2f GB beside %.2f GB of parameters and optimiser state, "
+                    "%.2f GB of the device free; try a smaller patch or batch (the nets: argument 3, NWC_NET_BATCH), NWC_ACT=fp8 or mx4, "
+                    "NWC_VRAM to plan for less, or a larger GPU\n",
+            tot / 1e9, p->arena_bytes / 1e9, nwc_persist_bytes() / 1e9, fr / 1e9);
+    exit(2);
+}
 /* ---- building ---- */
 static void build(jprog *p)
 {
     if (!p->nk) {   /* only copies: nothing to compile */
         if (p->arena_bytes) {
-            if (p->backend == BK_GPU) ck(cudaMalloc(&p->arena, p->arena_bytes), "arena alloc");
+            if (p->backend == BK_GPU) arena_alloc(p);
             else if (!(p->arena = malloc(p->arena_bytes))) nwc_fail("out of memory");
         }
         return;
@@ -1074,7 +1092,7 @@ static void build(jprog *p)
             size_t fr = 0, tot = 0;
             if (cudaMemGetInfo(&fr, &tot) || (double)fr < (double)p->arena_bytes + 5e8) pool_close();
         }
-        if (p->arena_bytes) ck(cudaMalloc(&p->arena, p->arena_bytes), "arena alloc");
+        if (p->arena_bytes) arena_alloc(p);
     }
     nwc_jt.build += nwc_wall() - jb0;
 }
@@ -1376,7 +1394,9 @@ static void plan_gpu(jprog *p)
         if (k->kind == K_CONV || k->kind == K_CONVW) {
             int zero;
             nwc_conv_grid(k, l->grid, l->block, &l->shm, &zero);
-            if (zero) l->zero = k->out;
+            if (k->part) {   /* (its partials: rows past its chunks zeroed for the sum after it) */
+                if (nwc_conv_chunks(k) < k->partn) l->zero = k->part - 1, l->zbytes = (size_t)p->slot[k->part - 1].numel * sizeof(float);
+            } else if (zero) l->zero = k->out;
             work = 0;
         } else if (k->kind == K_GEMM) {
             nwc_gemm_grid(k, &p->cfg[i], l->grid, l->block);
@@ -1397,7 +1417,7 @@ static void plan_gpu(jprog *p)
         if (k->kind == K_GEMM || k->kind == K_CONV || k->kind == K_CONVW || (k->kind == K_ATTN && nwc_attn_tc(k))) {
         } else if (k->dw) {   /* a depthwise conv's tiles (emit.c emit_dw); its weight gradient adds into a zeroed output */
             const int64_t g = nwc_cu_dw_tiles(k);
-            if (k->dw == 2) l->zero = k->out;
+            if (k->dw == 2 && !k->part) l->zero = k->out;
             l->grid[0] = (unsigned)(g < 1 ? 1 : g > 65535 ? 65535 : g);
         } else if (nwc_cu_blockred(k)) {
             const int S = nwc_cu_split(p, k);
