@@ -5,9 +5,22 @@
 #include "nwc.h"
 #include <math.h>
 
+static nt_node *scatter_of(nt g)   /* g a scatter-add (reshaped), else null */
+{
+    if (g->op == OP_RESHAPE) g = g->in[0];
+    return g->op == OP_SCATTER_ADD ? g : nullptr;
+}
+static nt flat1(nt x) { return nt_reshape(x, 1, (int64_t[]){nwc_numel(x)}); }
 static void acc(nt_node *x, nt g)
 {
     if (x->dt != NT_F32 || !x->gneed) return;   /* integers carry no gradient; neither does what no wrt tensor feeds */
+    nt_node *a = x->gacc ? scatter_of(x->gacc) : nullptr, *b = scatter_of(g);
+    if (a && b && a->a[0] == b->a[0]) {   /* two scatters into x: one, its indices and values concatenated (the 8 gathers of
+                                             a grid_sample each scattered into a buffer of the volume's size, all live until summed) */
+        nt s = nt_scatter_add(nt_concat(2, (nt[]){flat1(a->in[0]), flat1(b->in[0])}, 0), nt_concat(2, (nt[]){flat1(a->in[1]), flat1(b->in[1])}, 0), a->a[0]);
+        x->gacc = nt_reshape(s, g->rank, g->shape);
+        return;
+    }
     x->gacc = x->gacc ? nt_add(x->gacc, g) : g;
 }
 
