@@ -247,7 +247,7 @@ typedef struct {
     kfeat *kf;
     int nk, done, ab;
     uint64_t sig;
-    double model, t, extra;
+    double model, t, extra, ut;   /* (ut: the trial's time in kernels the tuner had no choice for: at their defaults) */
     size_t arena;
 } cand;
 typedef struct { cand *v; int n, cap; } clist;
@@ -354,8 +354,9 @@ static jprog *measure(jctx *X, cand *c, double *t)
         nwc_jit_time_kernels(p, X->nr, r, kt, 2);
         nwc_prec_undo(u);
         free(r);
+        c->ut = 0;
         for (int i = 0; i < p->nk; i++)
-            if (kt[i] < 1e29) nwc_kt_note(p, i, kt[i], 0), sum += kt[i];
+            if (kt[i] < 1e29) nwc_kt_note(p, i, kt[i], 0), sum += kt[i], c->ut += p->k[i].untuned ? kt[i] : 0;
         if (sum > 0) g_note(*t / sum);
         free(kt);
     }
@@ -532,13 +533,14 @@ static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *c
        program: a candidate whose kernels were tuned before (the step's own f32 program, by an earlier run) is timed at its
        best, one new to the tuner at its defaults (hybrid21 infer: the rewritten graph's trial 77.7 ms against the original's
        66.9, tuned ~63 against 66.9; the example's step ranked them so). So the winner and each passing candidate (a checked
-       precision, or f32) within NWC_JOINT_TUNE_GAP (20%) of it, the closest NWC_JOINT_TUNE (3) of distinct graph and precision
+       precision, or f32) within NWC_JOINT_TUNE_GAP (30%) of it, the closest NWC_JOINT_TUNE (3) of distinct graph and precision
        first, are built as a step would (their kernels tuned: the winner's tuning is the step's own, done here) and timed again;
-       the fastest wins (by 1%: ties keep the trial's winner) */
+       the fastest wins (by 1%: ties keep the trial's winner). A finalist is not tuned (tens of seconds) when it could not win
+       even if tuning made its untuned kernels NWC_JOINT_TUNE_GAIN (35%) faster: hybrid21's rewrite went 95.7 -> 82.3 ms */
     int ntune = 0;
     if (wi >= 0 && gpu) {
         const int nfin = (int)envf("NWC_JOINT_TUNE", 3);
-        const double gap = envf("NWC_JOINT_TUNE_GAP", 0.2);
+        const double gap = envf("NWC_JOINT_TUNE_GAP", 0.3), gain = envf("NWC_JOINT_TUNE_GAIN", 0.35);
         int fin[16], nf = 0;
         fin[nf++] = wi;
         while (nf < nfin + 1 && nf < 16) {   /* (the winner, then up to nfin others, nearest first) */
@@ -560,6 +562,10 @@ static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *c
             const double tb = nwc_prec_now();
             cand *c = &X.L.v[fin[f]];
             const double t_trial = c->t;
+            if (f && t_trial - gain * c->ut >= 0.99 * tbest) {
+                if (vb) fprintf(stderr, "nwc joint: not tuned graph %d sched %d: trial %.3f ms, %.3f ms of it untuned: cannot beat %.3f ms\n", c->g, c->sc, t_trial * 1e3, c->ut * 1e3, tbest * 1e3);
+                continue;
+            }
             double t;
             nwc_trial_tune = 1;
             jprog *p = measure(&X, c, &t);

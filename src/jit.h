@@ -144,6 +144,7 @@ typedef struct {
     int s2d;        /* CONV: its input a space-to-depth (lower.c s2d_x), never a plain load of a buffer */
     double tmacs;   /* CONV: the multiply-adds of the conv it stands for, when it does more (a space-to-depth's zero taps) */
     int rbf;
+    int untuned;    /* a trial's GEMM / conv the tuner has no choice cached for: at its default schedule (jit.c tune_cached) */
 } kern;
 
 /* a GEMM schedule (emit.c): the GPU tile and the instruction it computes with */

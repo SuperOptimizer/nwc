@@ -518,7 +518,10 @@ static void tune(jprog *p, void **scratch)
             p->cfg[i] = cand[pick];
             continue;
         }
-        if (tune_cached) continue;
+        if (tune_cached) {
+            p->k[i].untuned = 1;
+            continue;
+        }
         G = realloc(G, sizeof *G * (size_t)(ng + 1));
         gjob *g = &G[ng];
         g->i = i, g->nc = nc, g->lead = -1, g->pick = -1;
@@ -849,6 +852,7 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
             }
         }
         if (tune_cached) {
+            p->k[i].untuned = 1;
             free(path);
             continue;
         }
