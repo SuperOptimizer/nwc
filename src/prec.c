@@ -659,6 +659,8 @@ static uint64_t signature(int nr, nt_node *const *roots, const int *kinds)
 #undef MIX
     return h;
 }
+static uint64_t last_sig;
+uint64_t nwc_prec_last_sig(void) { return last_sig; }
 static const char *const prectab[] = {
 #include "prectab.inc"
     nullptr};
@@ -710,7 +712,7 @@ static void knobs_of(char *knobs, size_t n)
 /* auto's choice; a table entry also seeds the search's cache (NWC_PREC=search then takes the calibrated choice) */
 static char *auto_choice(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, const site *S, int ns)
 {
-    const uint64_t sig = signature(nr, roots, kinds);
+    const uint64_t sig = last_sig = signature(nr, roots, kinds);
     char who[96] = "rules";
     char *as = tab_find(sig, ns, who, sizeof who);
     if (as && nt_devices() <= 1) {

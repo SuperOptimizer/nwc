@@ -143,6 +143,7 @@ void *nwc_prec_plain(int nr, nt_node **roots);   /* every site f32 until nwc_pre
 void nwc_prec_undo(void *);
 void nwc_prec_reset(void);                        /* nt_free_all: the choices kept in memory forgotten */
 const char *nwc_prec_last(int *searches);         /* tests: the last step's choice, the searches run so far */
+uint64_t nwc_prec_last_sig(void);                 /* tests: NWC_PREC auto's last graph signature (prec.c's table key) */
 
 enum { NWC_F_VAL = 1, NWC_F_H = 2, NWC_F_D = 4, NWC_F_R = 8 };   /* F_R: the replicas' copies equal replica 0's (dp.c) */
 /* dp.c: data parallel replicas */

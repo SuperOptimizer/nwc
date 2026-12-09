@@ -109,3 +109,39 @@ static int test_joint_search(void)
     return bad;
 }
 NWC_TEST_F(joint_search, NWC_T_QUICK);
+
+/* NWC_PREC=auto: a graph not in the table takes the rules (fp8 sites, the heads f32 with bf16-mma weights); with a table line
+   for its signature (NWC_PREC_TABLE) it takes that choice, and trains as the choice forced does */
+static int test_prec_auto(void)
+{
+    if (nwc_backend() == BK_REF) return printf("  (a compiled backend's test)\n"), NWC_SKIP;
+    enum { S = 2 };
+    float la[S], lb[S], lc[S];
+    setenv("NWC_PREC", "auto", 1);
+    run(S, la);
+    char ru[4096], tab[4096], fn[600];
+    snprintf(ru, sizeof ru, "%s", nwc_prec_last(nullptr));
+    const uint64_t sig = nwc_prec_last_sig();
+    const int ns = (int)strlen(ru);
+    int bad = !ns || strspn(ru, "fb8") != (size_t)ns || !strchr(ru, '8');
+    for (int i = 0; i < ns; i++) tab[i] = ru[i] == '8' ? "b84"[i % 3] : ru[i];
+    tab[ns] = 0;
+    snprintf(fn, sizeof fn, "%s/prectab-%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
+    FILE *f = fopen(fn, "w");
+    if (!f) return printf("  %s: not written\n", fn), 1;
+    fprintf(f, "# a test's table\nnet train %016llx %d %s\n", (unsigned long long)sig, ns, tab), fclose(f);
+    setenv("NWC_PREC_TABLE", fn, 1);
+    const double ca = run(S, lc);
+    const int hit = !strcmp(nwc_prec_last(nullptr), tab);
+    setenv("NWC_PREC", "f32", 1), setenv("NWC_PREC_FORCE", tab, 1);
+    const double cb = run(S, lb);
+    unsetenv("NWC_PREC_FORCE"), unsetenv("NWC_PREC_TABLE"), unlink(fn);
+    const double tol = nwc_backend() == BK_GPU ? 0x1p-6 : 0;
+    bad |= !hit;
+    for (int s = 0; s < S; s++) bad |= !(fabs(lc[s] - lb[s]) <= tol * fabs(lb[s]));
+    bad |= !(fabs(ca - cb) <= fmax(tol, 1e-12) * fabs(cb));
+    printf("  rules %s, table %s (%s), losses %.6f %.6f / forced %.6f %.6f%s\n", ru, tab, hit ? "taken" : "NOT taken", lc[0], lc[1], lb[0], lb[1],
+           bad ? " FAIL" : "");
+    return bad;
+}
+NWC_TEST_F(prec_auto, NWC_T_QUICK);

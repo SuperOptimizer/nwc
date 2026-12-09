@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""scripts/prectab.py OUT [--inc]: scripts/preccal.sh's logs (OUT/NET-CFG/) as a markdown report (net, mode, choice, step ms at
+f32 / bf16 / chosen, % of the roofline floor at the chosen precision, A/B deviation, the sites that stay f32 / bf16 and their
+errors) or, with --inc, as src/prectab.inc's lines."""
+import glob, os, re, sys
+
+out = sys.argv[1]
+inc = '--inc' in sys.argv
+
+
+def bench(n, c):
+    """bench.md's summary rows: mode -> (step min ms, floor ms)"""
+    r = {}
+    try:
+        s = open(f'{out}/{n}-{c}/bench.md').read()
+    except OSError:
+        return r
+    for l in s.splitlines():
+        f = [x.strip() for x in l.split('|')]
+        if len(f) > 12 and f[1] == n and f[2] in ('train', 'infer'):
+            try:
+                r[f[2]] = (float(f[6].split('/')[0]), float(f[10]))
+            except ValueError:
+                pass
+    return r
+
+
+def searches(n):
+    """the search's verbose log per mode: a list of blocks (signature, sites, choice, the chose line, the f32 line, sites)"""
+    r = {}
+    for e in glob.glob(f'{out}/{n}-search/netbench.*/{n}-*.err'):
+        if e.endswith('.prof'):
+            continue
+        mode = os.path.basename(e)[len(n) + 1:-4]
+        blocks, cur = [], None
+        for l in open(e, errors='replace'):
+            m = re.match(r'nwc prec: signature ([0-9a-f]+), (\d+) sites', l)
+            if m:
+                cur = {'sig': m.group(1), 'ns': int(m.group(2)), 'sites': [], 'cands': []}
+                continue
+            if cur is None:
+                continue
+            m = re.match(r'nwc prec: site (\d+) (\S+)\s+(\S+)\s+err bf16 (\S+) fp8 (\S+) mx4 (\S+) -> (\S)( \(head\))?', l)
+            if m:
+                cur['sites'].append((m.group(2), m.group(3), float(m.group(4)), float(m.group(5)), float(m.group(6)), m.group(7), bool(m.group(8))))
+            elif l.startswith('nwc prec: candidate'):
+                cur['cands'].append(l.strip()[len('nwc prec: '):])
+            elif re.match(r'nwc prec: \d+ sites', l):
+                cur['head'] = l.strip()[len('nwc prec: '):]
+            elif l.startswith('nwc prec: chose'):
+                cur['chose'] = l.strip()[len('nwc prec: chose '):]
+                m = re.search(r'deviation (\S+), search (\S+) s', l)
+                cur['dev'], cur['secs'] = (float(m.group(1)), float(m.group(2))) if m else (None, None)
+                if len(cur['sites']) == cur['ns']:
+                    blocks.append(cur)
+                cur = None
+        r[mode] = blocks
+    return r
+
+
+nets = []
+for d in sorted(glob.glob(f'{out}/*-search')):
+    nets.append(os.path.basename(d)[:-len('-search')])
+order = [l.split()[0] for l in open(f'{out}/times')] if os.path.exists(f'{out}/times') else []
+nets.sort(key=lambda n: order.index(n) if n in order else 1e9)
+
+if inc:
+    for n in nets:
+        for mode, blocks in sorted(searches(n).items()):
+            seen = set()
+            for b in blocks:
+                if b['sig'] in seen:
+                    continue
+                seen.add(b['sig'])
+                print(f'    "{n} {mode} {b["sig"]} {b["ns"]} ' + ''.join(s[5] for s in b['sites']) + '",')
+    sys.exit(0)
+
+
+def summary(s):
+    k = {}
+    for kind, _, _, _, _, c, _ in s:
+        k.setdefault(kind, {}).setdefault(c, 0)
+        k[kind][c] += 1
+    name = {'f': 'f32', 'b': 'bf16', '8': 'fp8', '4': 'mx4'}
+    return '; '.join(kind + ' ' + ', '.join(f'{name[c]} {v}' for c, v in sorted(cs.items(), key=lambda x: 'fb84'.index(x[0]))) for kind, cs in k.items())
+
+
+print('| net | mode | sites | chosen | step ms f32 / bf16 / chosen | chosen vs bf16 | % of floor (chosen) | A/B deviation | search s |')
+print('|---|---|---|---|---|---|---|---|---|')
+notes = []
+for n in nets:
+    S, B, F = searches(n), bench(n, 'bf16'), bench(n, 'f32')
+    C = bench(n, 'search')
+    for mode in ('train', 'infer'):
+        bl = S.get(mode, [])
+        if not bl:
+            print(f'| {n} | {mode} | | (no search) | {F.get(mode, ("-",))[0]} / {B.get(mode, ("-",))[0]} / {C.get(mode, ("-",))[0]} | | | | |')
+            continue
+        b = bl[-1]
+        f, bb, c = F.get(mode, (None, None)), B.get(mode, (None, None)), C.get(mode, (None, None))
+        fmt = lambda x: f'{x:.2f}' if x else '-'
+        sp = f'x{bb[0] / c[0]:.2f}' if bb[0] and c[0] else ''
+        pf = f'{100 * c[1] / c[0]:.0f}%' if c[0] and c[1] else ''
+        print(f'| {n} | {mode} | {b["ns"]} | {summary(b["sites"])} | {fmt(f[0])} / {fmt(bb[0])} / {fmt(c[0])} | {sp} | {pf} | '
+              f'{b["dev"]:.1e} | {b["secs"]:.0f} |')
+        hi = [s for s in b['sites'] if s[5] in 'fb' and not s[6] and s[0] != 'weight' or (s[0] == 'weight' and s[5] in 'fb' and not s[6])]
+        if hi:
+            notes.append((n, mode, b, hi))
+print()
+for n, mode, b, hi in notes:
+    print(f'**{n} {mode}**: {len(hi)} non-head sites at f32 / bf16. {b.get("head", "")}')
+    for c in b['cands']:
+        print(f'- {c}')
+    for kind, sh, e1, e2, e4, c, _ in hi[:12]:
+        print(f'  - {kind} {sh}: err bf16 {e1:.4f} fp8 {e2:.4f} mx4 {e4:.4f} -> {c}')
+    print()
