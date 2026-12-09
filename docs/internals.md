@@ -33,10 +33,26 @@ same kernel on the flipped, transposed weights; the weight gradient reduces chun
 them atomically. A buffer only these convs read, written by an elementwise kernel or a direct conv, is stored
 channels-last with its channels padded to 4 (`NWC_NO_CL=1`: row-major): its loads go through that layout, its writer's
 domain is permuted, and a conv stages a plain one 16 bytes a load. When a direct conv's output feeds a group norm (`lib/nn.c`:
-mean x, then mean (x - mean)^2, precise when |mean| >> std), the conv's epilogue adds up x, x - c and (x - c)^2 per group (warp
-reduce, shared, then one atomic a group per block) about a shift c, the first value any block offers for the group
-(`dc_shift`, one atomicCAS); a tiny kernel at the variance's place finishes sum (x - mean)^2 = S2 - 2 (mean - c) S1 + M
-(mean - c)^2 from them and the mean. The reductions get no big kernels (`NWC_NO_GNFUSE=1`: they do).
+mean x, then mean (x - mean)^2, precise when |mean| >> std), the conv's epilogue adds up the group's sums, the same bits in
+every run: a thread sums its values of a channel in floats about its own first value c (x - c, (x - c)^2, their count: nothing
+cancels when |mean| >> std), turns them into doubles (sums of x and x^2), adds them with its lanes in a fixed order, then into
+128-bit fixed-point sums (value 2^48, |sum| < 2^78; integer atomics, so the order the warps and blocks come in changes no bit)
+in shared memory and in the kernel's own scratch slot (`kern part`, zeroed by the packing kernel); the last block to finish (a
+counter) writes the output's sums, a variance's about the group's mean (as the shift c), and a tiny kernel at the variance's
+place finishes sum (x - mean)^2 = S2 - 2 (mean - c) S1 + M (mean - c)^2 from them and the mean. The reductions get no big kernels
+(`NWC_NO_GNFUSE=1`: they do). Before, the sums were float atomics about the first value any block offered (one atomicCAS):
+dense inference of vesuvius_ps128 differed between runs by ~3e-4 (random data, up to 7e-3 at mean 100), the norm's tiny
+reordering differences grown through the net.
+
+Repeatability (`nwc test norm_repeat`): what a step's norms and losses hang on reduces in a fixed order on the GPU. Besides the
+conv statistics above: a block reduction split over S blocks (a loss's mean, a norm's sums of a plain tensor, emit.c) writes S
+partials and the last of them sums them in order; a GEMM's split-K (emit.c `gemm_finish`) the same per output tile. Two runs
+of a dense inference give the same bits (vesuvius_ps128 128^3: before ~3e-4 apart). Float atomics left, all in the backward
+pass or in ops that are atomic by nature: the direct conv's weight gradient over voxel chunks (conv_cu.c, `chunks > 1`, and
+the block-scaled one), the depthwise conv's weight gradient (emit.c `emit_dw`), a stored format's channel sums under `NWC_ACT`
+(a bias or norm affine gradient, emit.c `emit_qst`), `nt_scatter_add` (and the gathers whose gradient it is), and on the CPU
+a GEMM split along K over threads (`nwc_addf`). A CPU reduction adds up in double (a group of 4e5 values of mean 1e3 lost the
+mean in a float sum).
 
 Direct-conv schedules: each kernel's plan has a variant (kern `dv`): voxel tile, warps along m, channel chunk, stages of the
 shared ring (1, or 2: the next chunk / tile staged while this one computes), blocks an SM (`__launch_bounds__`, so the register
@@ -290,7 +306,12 @@ read, not in the producer's epilogue (which would need the group norm's statisti
 sums stay in the conv epilogue. Second, a root (an assignment) whose every use flows through elementwise nodes of its shape
 into one other elementwise kernel is computed and stored there as a further output (`kern` `xo` / `xr`, up to 8, row-major):
 AdamW's two moments go into the parameter's kernel (three kernels a parameter become one, the moments not read back), as
-does SGD's momentum; a buffered node all of whose uses flow into one map loses its buffer. Third, a direct conv's operand
+does SGD's momentum; a buffered node all of whose uses flow into one map loses its buffer. Every form of an elementwise GPU
+map stores them: the 4x unrolled one of 2^22+ elements did not (and the tiled transpose takes none), so a weight that big
+(vesuvius_ps128, fiber: 320 -> 640 3^3 convs) kept moments of whatever the arena held there: their loss went NaN at step 2
+(`nwc test adamw_big`; `scripts/nancheck.sh` trains the two nets and fails on a non-finite loss; `NWC_NANCHECK=1` with
+`NWC_GRAPH=0` fills each temporary with NaN before its first kernel and stops at the first kernel whose output is not finite,
+`=2` prints each output's hash to compare two runs). Third, a direct conv's operand
 whose expression holds 4+ slices (a stencil) or 64+ nodes is computed by an elementwise kernel first: the branch-free unrolled
 staging of `NWC_UP_FUSE=1`'s 27-load trilinear upsample made a 48 -> 16 conv at 96^3 875x its floor (ufsm_tiny inference
 1.5 s a step, before this change too); with the guard `NWC_UP_FUSE=1` is 118 vs 121 ms a ufsm_tiny training step but 26 vs

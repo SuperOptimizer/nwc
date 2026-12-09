@@ -44,6 +44,7 @@ static int sms(void)
     }
     return n;
 }
+int nwc_sms(void) { return sms(); }
 
 /* ---- the plan of a kernel: tiles, warps, shared memory ----
    The variant (kern dv, the tuner's pick in jit.c among nwc_conv_variants; zeros the default) changes the kernel's schedule,
@@ -77,6 +78,7 @@ typedef struct {
     int wgq;                     /* the weight gradient on kind::mxf4 (kern dmx 2 on a weight gradient: emit_wgq_*) */
     int64_t NP, nu, nys, nzs, ys;   /* ... K-units (64 voxels e2m1, 32 e4m3) a row; the conv's units, along y, z; rows a unit */
 } dplan;
+static size_t stats_smem(const kern *k, const dplan *c);
 
 /* the block-scaled weight gradient's rounding kernel (emit_wgq_prep): its zero slot of 32 floats in shared memory */
 enum { WQ_ZS = 130 * 33 };
@@ -289,6 +291,7 @@ static void plan(const kern *k, dplan *c)
         c->tpc = cdiv(c->ntile, ch);
         c->chunks = cdiv(c->ntile, c->tpc);
     }
+    if (k->kind == K_CONV && k->nst && !c->wg && c->smem < stats_smem(k, c)) c->smem = stats_smem(k, c);   /* (the block's exact sums: stats_init) */
     /* experiments: NWC_DCV="d0,d1,..,d8" a variant for every conv kernel that has none (ignored where it does not fit) */
     const char *ov = getenv("NWC_DCV");
     int any = 0;
@@ -411,14 +414,22 @@ static void header(sbuf *b, const jprog *p, int ki, int nthr, int minb)
           "{%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%10,%%11,%%12,%%13};\" : \"=f\"(d##_0), \"=f\"(d##_1), \"=f\"(d##_2), \"=f\"(d##_3) : "
           "\"r\"(a.x), \"r\"(a.y), \"r\"(a.z), \"r\"(a.w), \"r\"(b0), \"r\"(b1), \"f\"(c##_0), \"f\"(c##_1), \"f\"(c##_2), \"f\"(c##_3))\n"
           "F float dc_wg(int a, int t) { return a == 0 ? (t == 0 ? 1.0f : 0.0f) : a == 3 ? (t == 2 ? 1.0f : 0.0f) : a == 2 && t == 1 ? -0.5f : 0.5f; }\n"
-          /* a group's shift: the first value any block offers (0: none yet, a zero value offers 1), the same for all of them */
-          "F float dc_shift(float *p, float v) {\n"
-          "    unsigned *q = (unsigned *)p, u = *(volatile unsigned *)q;\n"
-          "    if (!u) {\n"
-          "        const unsigned c = v == 0.f ? 0x3f800000u : nwc_bits(v), o = atomicCAS(q, 0u, c);\n"
-          "        u = o ? o : c;\n"
-          "    }\n"
-          "    return nwc_float(u); }\n"
+          /* group statistics, exactly (stats_*): v 2^48 as a 128-bit integer (p[0] the low word, p[1] the high) added into p:
+             integer adds, so the sum is the same whatever order the blocks and warps come in. |v| < 2^78; v 2^48's fraction
+             dropped (2^-48 = 3.6e-15 a value); a value past the range or not finite makes the flag *f a NaN (the outputs' too) */
+          "F void dc_xadd2(unsigned long long *p, unsigned long long lo, unsigned long long hi) {\n"
+          "    const unsigned long long o = atomicAdd(&p[0], lo);\n"
+          "    atomicAdd(&p[1], hi + (o + lo < o ? 1ull : 0ull)); }\n"
+          "F void dc_xadd(unsigned long long *p, double v, float *f) {\n"
+          "    if (!(fabs(v) < 0x1p78)) *(volatile float *)f = __int_as_float(0x7fc00000);\n"
+          "    const double s = fabs(v) < 0x1p78 ? v * 0x1p-16 : 0.0, h = floor(s);\n"
+          "    dc_xadd2(p, (unsigned long long)((s - h) * 0x1p64), (unsigned long long)(long long)h); }\n"
+          "F double dc_xget(const unsigned long long *p) {\n"
+          "    unsigned long long lo = ((const volatile unsigned long long *)p)[0], hi = ((const volatile unsigned long long *)p)[1];\n"
+          "    const int neg = (long long)hi < 0;\n"
+          "    if (neg) lo = ~lo + 1ull, hi = ~hi + (lo == 0ull ? 1ull : 0ull);\n"
+          "    const double r = ((double)hi * 0x1p64 + (double)lo) * 0x1p-48;\n"
+          "    return neg ? -r : r; }\n"
           /* the codecs of mxq.inc as instructions (nwc_enc_e4m3 = cvt.rn.satfinite.e4m3x2.f32, nwc_e2m1 = ... e2m1x2): branch free;
              mxq.inc's software codecs on a GPU without them (e4m3 before sm_89, e2m1 before sm_100a) */
           "#if __CUDA_ARCH__ >= 890\n"
@@ -593,40 +604,122 @@ static void stat_add(sbuf *b, const kern *k, int i, const char *acc, int ind)
     sb(b, "%*s{\n%s%*s%s += t%d;\n%*s}\n", ind, "", o, ind + 4, "", acc, k->st[i], ind, "");
     free(o);
 }
-/* the shift sc of the group of output channel co: fetched at the first value this thread has for the channel (the summand's operand shf at it) */
+/* Group statistics, the same in every run (no float atomics, whose order varies with the blocks'): each thread sums its values
+   of a channel in floats (a variance's x - sc and (x - sc)^2 about sc, its own first value of the channel: nothing cancels when
+   the mean is far from the spread; and their count nv), turns them into doubles (sums of x and x^2: stats_fold), adds them up
+   with its lanes in a fixed order, then adds them exactly (dc_xadd: 128-bit fixed point) into the block's sums in shared memory
+   and those into the program's (the part slot); the last block to finish turns them into the output's sums (stats_flush): a
+   plain sum as it is; a variance's about the group's mean c, which it writes as the shift (the m2 kernel, lower.c, finishes
+   sum (x - m)^2 from those).
+   Accumulators a < nst the statistics, a = nst a variance's count. The part slot (lower.c): 2 words a sum, then a flag a sum
+   (a float: 0, or NaN when a value was not finite), then the counter of blocks done */
+static int st_nacc(const kern *k) { return k->nst + (k->shs1 ? 1 : 0); }
+static int64_t st_groups(const kern *k, int a) { return a < k->nst ? k->stg[a] : k->shg; }
+static int64_t st_off(const kern *k, int a)   /* accumulator a's first sum */
+{
+    int64_t o = 0;
+    for (int i = 0; i < a; i++) o += k->dc[1] * st_groups(k, i);
+    return o;
+}
+int64_t nwc_conv_part_floats(const kern *k) { return 5 * st_off(k, st_nacc(k)) + 2; }
+static size_t stats_smem(const kern *k, const dplan *c) { return (size_t)st_nacc(k) * (size_t)c->BM * 16; }
+/* the thread's sums of a channel: sc its first value of the variance's operand (shf), nv its values */
 static void shift_decl(sbuf *b, const kern *k, int ind)
 {
-    if (k->shs1) sb(b, "%*sfloat sc = 0.f;\n%*sint hv = 0;\n", ind, "", ind, "");
+    if (k->shs1) sb(b, "%*sfloat sc = 0.f, nv = 0.f;\n%*sint hv = 0;\n", ind, "", ind, "");
 }
 static void shift_get(sbuf *b, const kern *k, const dplan *c, int ind)
 {
+    (void)c;
     if (!k->shs1) return;
     char *o = stat_text(k, k->shf, ind + 4);
-    sb(b, "%*sif (!hv) {\n%s%*ssc = dc_shift(&b%d[n * %lld + co / %lld], t%d);\n%*shv = 1;\n%*s}\n", ind, "", o, ind + 4, "", k->shs1 - 1,
-       (long long)k->shg, (long long)(c->Co / k->shg), k->shf, ind + 4, "", ind, "");
+    sb(b, "%*sif (!hv) {\n%s%*ssc = t%d;\n%*shv = 1;\n%*s}\n%*snv += 1.f;\n", ind, "", o, ind + 4, "", k->shf, ind + 4, "", ind, "", ind, "");
     free(o);
 }
-
-/* group statistics: the block's sums per output channel in shared memory (the staging buffer's), then per group into the
-   output's sums */
+/* the thread's float sums u[i] of a channel as doubles d[a]: a variance's as sums of x and x^2 (and the count) */
+static void stats_fold(sbuf *b, const kern *k, char u[][16], char d[][16], int ind)
+{
+    int i1 = 0;
+    for (int i = 0; i < k->nst; i++)
+        if (k->stk[i] == 1) i1 = i;
+    for (int i = 0; i < k->nst; i++)
+        if (k->stk[i] == 1) sb(b, "%*s%s = (double)nv * sc + %s;\n", ind, "", d[i], u[i]);
+        else if (k->stk[i] == 2) sb(b, "%*s%s = ((double)nv * sc + 2.0 * %s) * sc + %s;\n", ind, "", d[i], u[i1], u[i]);
+        else sb(b, "%*s%s = %s;\n", ind, "", d[i], u[i]);
+    if (k->shs1) sb(b, "%*s%s = nv;\n", ind, "", d[k->nst]);
+}
+/* a lane's double v of accumulator a (an expression), channel co (an expression: in this block), into the block's sums */
+static void stats_add(sbuf *b, const kern *k, const dplan *c, const char *a, const char *co, const char *v, int ind)
+{
+    sb(b, "%*s{\n%*s    const int a_ = %s;\n%*s    const int64_t c_ = %s, g_ = a_ ", ind, "", ind, "", a, ind, "", co);
+    for (int i = 0; i < st_nacc(k); i++) sb(b, "== %d ? %lldll : a_ ", i, (long long)st_groups(k, i));
+    sb(b, "== -1 ? 1 : 1, o_ = a_ ");
+    for (int i = 0; i < st_nacc(k); i++) sb(b, "== %d ? %lldll : a_ ", i, (long long)st_off(k, i));
+    sb(b, "== -1 ? 0 : 0;\n");
+    sb(b, "%*s    dc_xadd(&ssx[2 * (a_ * %d + (int)(c_ - (int64_t)cb * %d))], %s, (float *)b%d + %lldll + o_ + n * g_ + c_ / (%lldll / g_));\n%*s}\n", ind, "",
+       c->BM, c->BM, v, k->part - 1, (long long)(4 * st_off(k, st_nacc(k))), (long long)c->Co, ind, "");
+}
+/* sites with 4 lanes (t) a channel: float sums s0.. of the channel co, then the doubles, added over the lanes, into the block's sums */
+static void stats_lanes4(sbuf *b, const kern *k, const dplan *c)
+{
+    char u[3][16], d[4][16];
+    for (int i = 0; i < 3; i++) snprintf(u[i], sizeof u[i], "s%d", i);
+    for (int a = 0; a < 4; a++) snprintf(d[a], sizeof d[a], "d%d", a);
+    sb(b, "        double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;\n");
+    stats_fold(b, k, u, d, 8);
+    for (int a = 0; a < st_nacc(k); a++) {
+        char av[8];
+        snprintf(av, sizeof av, "%d", a);
+        sb(b, "        d%d += __shfl_xor_sync(0xffffffffu, d%d, 1);\n        d%d += __shfl_xor_sync(0xffffffffu, d%d, 2);\n", a, a, a, a);
+        sb(b, "        if (t == 0 && co < %lld)\n", (long long)c->Co);
+        stats_add(b, k, c, av, "co", d[a], 12);
+    }
+}
 static void stats_init(sbuf *b, const kern *k, const dplan *c)
 {
-    sb(b, "    __syncthreads();\n    float *ss = (float *)xs;\n");
-    sb(b, "    for (int e = threadIdx.x; e < %d; e += %d) ss[e] = 0.f;\n    __syncthreads();\n    const int64_t v10 = n;\n", k->nst * c->BM, c->nthr);
+    sb(b, "    __syncthreads();\n    unsigned long long *ssx = (unsigned long long *)xs;\n");
+    sb(b, "    for (int e = threadIdx.x; e < %d; e += %d) ssx[e] = 0ull;\n    __syncthreads();\n    const int64_t v10 = n;\n", 2 * st_nacc(k) * c->BM, c->nthr);
 }
 static void stats_flush(sbuf *b, const kern *k, const dplan *c)
 {
-    sb(b, "    __syncthreads();\n");
-    for (int i = 0; i < k->nst; i++) {
-        const int64_t Cg = c->Co / k->stg[i];
-        sb(b, "    for (int c = threadIdx.x; c < %d; c += %d) {\n", c->BM, c->nthr);
-        sb(b, "        const int64_t co = (int64_t)cb * %d + c;\n", c->BM);
-        sb(b, "        if (co < %lld && (c == 0 || co %% %lld == 0)) {\n", (long long)c->Co, (long long)Cg);
-        sb(b, "            const int64_t gi = co / %lld;\n            float a = 0.f;\n", (long long)Cg);
-        sb(b, "            for (int e = c; e < %d && (int64_t)cb * %d + e < %lld && ((int64_t)cb * %d + e) / %lld == gi; e++) a += ss[%d + e];\n",
-           c->BM, c->BM, (long long)c->Co, c->BM, (long long)Cg, i * c->BM);
-        sb(b, "            atomicAdd(&b%d[n * %lld + gi], a);\n        }\n    }\n", k->sts[i], (long long)k->stg[i]);
+    const int ps = k->part - 1;
+    const int64_t E = st_off(k, st_nacc(k));
+    sb(b, "    __syncthreads();\n    {\n        unsigned long long *const A = (unsigned long long *)b%d;\n", ps);
+    for (int a = 0; a < st_nacc(k); a++) {
+        const int64_t G = st_groups(k, a), Cg = c->Co / G;
+        sb(b, "        for (int c = threadIdx.x; c < %d; c += %d) {\n", c->BM, c->nthr);
+        sb(b, "            const int64_t co = (int64_t)cb * %d + c;\n", c->BM);
+        sb(b, "            if (co < %lld && (c == 0 || co %% %lld == 0)) {\n", (long long)c->Co, (long long)Cg);
+        sb(b, "                const int64_t gi = co / %lld;\n                unsigned long long lo = 0ull, hi = 0ull;\n", (long long)Cg);
+        sb(b, "                for (int e = c; e < %d && (int64_t)cb * %d + e < %lld && ((int64_t)cb * %d + e) / %lld == gi; e++) {\n", c->BM, c->BM,
+           (long long)c->Co, c->BM, (long long)Cg);
+        sb(b, "                    const unsigned long long l2 = ssx[2 * (%d + e)];\n                    lo += l2;\n", a * c->BM);
+        sb(b, "                    hi += ssx[2 * (%d + e) + 1] + (lo < l2 ? 1ull : 0ull);\n                }\n", a * c->BM);
+        sb(b, "                dc_xadd2(A + 2 * (%lldll + n * %lldll + gi), lo, hi);\n            }\n        }\n", (long long)st_off(k, a), (long long)G);
     }
+    /* the last block: the sums out */
+    sb(b, "        __shared__ int dc_last;\n        __threadfence();\n        __syncthreads();\n");
+    sb(b, "        if (threadIdx.x == 0) dc_last = atomicAdd((unsigned *)((float *)b%d + %lldll), 1u) == gridDim.x * gridDim.y * gridDim.z - 1u;\n", ps,
+       (long long)(5 * E));
+    sb(b, "        __syncthreads();\n        if (dc_last) {\n            __threadfence();\n");
+    sb(b, "            const volatile float *const fl = (const volatile float *)b%d + %lldll;\n", ps, (long long)(4 * E));
+    int i1 = -1, i2 = -1;
+    for (int i = 0; i < k->nst; i++)
+        if (k->stk[i] == 1) i1 = i;
+        else if (k->stk[i] == 2) i2 = i;
+        else
+            sb(b, "            for (int e = threadIdx.x; e < %lld; e += %d) b%d[e] = (float)dc_xget(A + 2 * (%lldll + e)) + fl[%lldll + e];\n",
+               (long long)(k->dc[1] * k->stg[i]), c->nthr, k->sts[i], (long long)st_off(k, i), (long long)st_off(k, i));
+    if (i1 >= 0) {   /* a variance's: about c, the group's mean as a float (the shift the m2 kernel reads) */
+        const long long o1 = st_off(k, i1), o2 = st_off(k, i2), on = st_off(k, k->nst);
+        sb(b, "            for (int e = threadIdx.x; e < %lld; e += %d) {\n", (long long)(k->dc[1] * k->shg), c->nthr);
+        sb(b, "                const double s1 = dc_xget(A + 2 * (%lldll + e)), s2 = dc_xget(A + 2 * (%lldll + e)), m = dc_xget(A + 2 * (%lldll + e));\n", o1, o2, on);
+        sb(b, "                const float f = fl[%lldll + e] + fl[%lldll + e] + fl[%lldll + e], c = m > 0.0 ? (float)(s1 / m) : 0.f;\n", o1, o2, on);
+        sb(b, "                b%d[e] = (float)(s1 - m * (double)c) + f;\n", k->sts[i1]);
+        sb(b, "                b%d[e] = (float)(s2 - (double)c * (2.0 * s1 - m * (double)c)) + f;\n", k->sts[i2]);
+        sb(b, "                b%d[e] = c + f;\n            }\n", k->shs1 - 1);
+    }
+    sb(b, "        }\n    }\n");
 }
 
 /* the block's voxel tile from t (an int64_t expression): n, z0, y0, x0 */
@@ -978,10 +1071,7 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
                         sb(b, "                }\n            }\n");
                     }
                 sb(b, "        }\n");
-                for (int st = 0; st < k->nst; st++) {
-                    sb(b, "        s%d += __shfl_xor_sync(0xffffffffu, s%d, 1);\n        s%d += __shfl_xor_sync(0xffffffffu, s%d, 2);\n", st, st, st, st);
-                    sb(b, "        if (t == 0 && co < %lld) atomicAdd(&ss[%d + (int)(co - cb * %d)], s%d);\n", (long long)c->Co, st * c->BM, c->BM, st);
-                }
+                stats_lanes4(b, k, c);
                 sb(b, "    }\n");
             }
         stats_flush(b, k, c);
@@ -1465,12 +1555,12 @@ static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
            holds at each step (m - 1 shuffles for m values, not 5 m), lane l ending with the warp's sum of value idx */
         stats_init(b, k, c);
         int m = 1;
-        while (m < CPT * k->nst) m *= 2;   /* (a power of two for the butterfly; the values past the sums stay 0) */
-        for (int i = 0; i < m; i++) sb(b, "    float r%d = 0.f;\n", i);
+        while (m < CPT * st_nacc(k)) m *= 2;   /* (a power of two for the butterfly; the values past the sums stay 0) */
+        for (int i = 0; i < m; i++) sb(b, "    double r%d = 0.0;\n", i);
         for (int j = 0; j < CPT; j++) {
             sb(b, "    {\n        const int64_t co = (int64_t)cb * %d + cg * %d + %d;\n", c->BM, CPT, j);
             sb(b, "        if (co < %lld && oz < %lld && oy < %lld) {\n", (long long)c->Co, (long long)c->O[0], (long long)c->O[1]);
-            sb(b, "            const int64_t v11 = co, v12 = oz, v13 = oy;\n");
+            sb(b, "            const int64_t v11 = co, v12 = oz, v13 = oy;\n            float u0 = 0.f, u1 = 0.f, u2 = 0.f;\n");
             shift_decl(b, k, 12);
             for (int x = 0; x < c->TX; x++) {
                 sb(b, "            if (x0 + %d < %lld) {\n                const int64_t v14 = x0 + %d;\n                const float ev = a%d_%d;\n", x,
@@ -1478,11 +1568,15 @@ static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
                 shift_get(b, k, c, 16);
                 for (int st = 0; st < k->nst; st++) {
                     char acc[16];
-                    snprintf(acc, sizeof acc, "r%d", st * CPT + j);
+                    snprintf(acc, sizeof acc, "u%d", st);
                     stat_add(b, k, st, acc, 16);
                 }
                 sb(b, "            }\n");
             }
+            char u[3][16], d[4][16];
+            for (int i = 0; i < 3; i++) snprintf(u[i], sizeof u[i], "u%d", i);
+            for (int a = 0; a < 4; a++) snprintf(d[a], sizeof d[a], "r%d", a * CPT + j);
+            stats_fold(b, k, u, d, 12);
             sb(b, "        }\n    }\n");
         }
         int h = m, o = 16;
@@ -1491,15 +1585,16 @@ static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
             h /= 2;
             sb(b, "    {\n        const int up = l & %d;\n", o);
             for (int i = 0; i < h; i++)
-                sb(b, "        const float q%d = __shfl_xor_sync(0xffffffffu, up ? r%d : r%d, %d);\n        r%d = (up ? r%d : r%d) + q%d;\n", i, i, i + h, o,
+                sb(b, "        const double q%d = __shfl_xor_sync(0xffffffffu, up ? r%d : r%d, %d);\n        r%d = (up ? r%d : r%d) + q%d;\n", i, i, i + h, o,
                    i, i + h, i, i);
             sb(b, "        idx += up ? %d : 0;\n    }\n", h);
         }
         int rest = 0;
         for (; o > 0; o >>= 1) sb(b, "    r0 += __shfl_xor_sync(0xffffffffu, r0, %d);\n", o), rest |= o;
         sb(b, "    {\n        const int st = idx / %d, j = idx %% %d;\n", CPT, CPT);
-        sb(b, "        if (!(l & %d) && st < %d && (int64_t)cb * %d + cg * %d + j < %lld) atomicAdd(&ss[st * %d + cg * %d + j], r0);\n    }\n", rest, k->nst, c->BM, CPT,
-           (long long)c->Co, c->BM, CPT);
+        sb(b, "        const int64_t co = (int64_t)cb * %d + cg * %d + j;\n        if (!(l & %d) && st < %d && co < %lld)\n", c->BM, CPT, rest, st_nacc(k), (long long)c->Co);
+        stats_add(b, k, c, "st", "co", "r0", 8);
+        sb(b, "    }\n");
         stats_flush(b, k, c);
     }
     sb(b, "}\n");
@@ -1868,10 +1963,7 @@ static void wino2_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *
                         sb(b, "            }\n");
                     }
                 sb(b, "        }\n");
-                for (int st = 0; st < k->nst; st++) {
-                    sb(b, "        s%d += __shfl_xor_sync(0xffffffffu, s%d, 1);\n        s%d += __shfl_xor_sync(0xffffffffu, s%d, 2);\n", st, st, st, st);
-                    sb(b, "        if (t == 0 && co < %lld) atomicAdd(&ss[%d + (int)(co - cb * %d)], s%d);\n", (long long)c->Co, st * c->BM, c->BM, st);
-                }
+                stats_lanes4(b, k, c);
                 sb(b, "    }\n");
             }
         stats_flush(b, k, c);

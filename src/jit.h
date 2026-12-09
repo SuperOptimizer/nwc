@@ -96,8 +96,14 @@ typedef struct {
     /* QST (a stored format's writer): domain [N][spatial...][blocks], v[rank] the channel in the block (red[0] values); root the
        value; dc[0] the format, dc[1] the rounding seed, dc[2] C, dc[3] the spatial size */
     /* CONV forward form: group statistics its epilogue adds up (lower.c stat_of): st[i] the summand, an expression of the output
-       value (the load epi) at v10..v14 (n, co, z, y, x), into slot sts[i] of [N][stg[i]] sums; CONVW: sts the slots it zeroes */
-    int nst, st[3], sts[4], epi;
+       value (the load epi) at v10..v14 (n, co, z, y, x), into slot sts[i] of [N][stg[i]] sums; CONVW: sts the slots it zeroes.
+       stk[i]: 0 a plain sum, 1 / 2 a variance's sum of x - c / (x - c)^2 (lower.c add_m2; c the thread's first value, then the
+       group's mean: conv_cu.c stats_*). The sums are exact (128-bit fixed point), so the same in every run whatever order the
+       blocks finish in; the last block writes them out (part) */
+    int nst, st[3], sts[6], stk[3], epi;
+    int part;                         /* a deterministic reduction's scratch slot + 1 (0: none): CONV the statistics' exact sums,
+                                         non-finite flags and a counter (conv_cu.c stats_part); MAP, a block reduction split over
+                                         blocks (emit.c nwc_cu_split): their partial sums and counters */
     int dmx;                          /* CONV forward form and its CONVW: the input stored e4m3 (ST_MX8), on the block-scaled mma */
     int w8;                           /* ... e4m3 weights, an e2m1 input widened (NWC_W_E4M3, NWC_PREC) */
     int dsp;                          /* CONV forward form and its CONVW: weights 2:4 along the input channels (nt_sparse24), on
@@ -235,6 +241,8 @@ int nwc_conv_wino(const kern *);                                  /* CONV: its p
 void nwc_conv_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem, int *zero);
 void nwc_conv_desc(const kern *, char *buf, size_t n);
 int64_t nwc_conv_wgq_bytes(const kern *);   /* the mxf4 weight gradient's CONVW: its rounded operands' bytes */
+int nwc_sms(void);   /* the device's SMs (conv_cu.c) */
+int64_t nwc_gemm_tiles(const kern *, const gcfg *);   /* a GEMM's output tiles under a schedule (emit.c) */
 int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weights' elements and type */
 /* attn_cu.c: the flash-attention kernels on the tensor cores (NWC_GEMM=bf16), their launch shape */
 int nwc_attn_tc(const kern *);                                  /* 0: the scalar kernel of emit.c */
