@@ -345,7 +345,8 @@ would not hold their contexts, ~300 MB each; 1: off), which take the kernels one
 search from the start of a 57 MB module, which alone cost 70 s); `CUDA_CACHE_MAXSIZE` defaults to 4 GB. The workers are
 started before mcc runs on a module it has not compiled before (a context takes the driver ~0.1 s of one lock, 3.3 s for 26
 at once) and kept until the program is built (through a schedule search: every candidate's build), not started again per
-module. A step's program is compiled in parts of up to 64 kernels or 128 KB of source, the workers started as
+module. A program's untuned GEMMs are tuned together (each one's candidates a module, all
+compiled side by side and by the workers, then timed in turn; identical kernels once). A step's program is compiled in parts of up to 64 kernels or 128 KB of source, the workers started as
 its lowering begins, mcc on them side by side (`nwc_cc_many`); children are started
 with `clone(CLONE_VM | CLONE_VFORK)` (a fork of a process holding a CUDA context copied gigabytes of page tables: tens of ms
 each, hundreds of times). `NWC_JIT_TIMES=1` prints where the compile and tune time went (mcc, workers, tuning launches,
