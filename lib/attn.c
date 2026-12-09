@@ -69,6 +69,62 @@ void nt_grid_pos(float *pos, int nreg, int D, int H, int W)
             for (int x = 0; x < W; x++, p += 3) p[0] = z, p[1] = y, p[2] = x;
 }
 
+/* rotate-half RoPE (dinovol rope_apply): x [..., S, hd] -> x cos + [-x2 | x1] sin, sin / cos [.., S - prefix, hd] broadcast over
+   x's leading axes; the first `prefix` tokens are left as they are */
+nt nt_rope_apply(nt x, nt sin, nt cos, int prefix)
+{
+    const int r = nt_rank(x);
+    const int64_t S = nt_dim(x, r - 2), hd = nt_dim(x, -1);
+    int64_t a[NT_MAXDIM] = {0}, b[NT_MAXDIM];
+    for (int i = 0; i < r; i++) b[i] = nt_dim(x, i);
+    nt head = nullptr;
+    if (prefix) {
+        b[r - 2] = prefix, head = nt_slice(x, a, b);
+        a[r - 2] = prefix, b[r - 2] = S, x = nt_slice(x, a, b);
+    }
+    nt x1 = last_slice(x, 0, hd / 2), x2 = last_slice(x, hd / 2, hd);
+    nt rot = nt_concat(2, (nt[]){nt_neg(x2), x1}, r - 1);
+    nt y = nt_add(nt_mul(x, cos), nt_mul(rot, sin));
+    return prefix ? nt_concat(2, (nt[]){head, y}, r - 2) : y;
+}
+
+/* Compass RoPE (dinovol_2 model/rope.py CompassRopePositionEmbedding, 3D, use_dft): per head h and pair p a frequency vector
+   radii[h][p] (sin pol cos az, sin pol sin az, cos pol) (angles[h][p] = (az, pol)), mixed over the pairs by the orthonormal
+   Hartley matrix (cos + sin)(2 pi i j / P) / sqrt P; phases 2 pi coords . f, tiled twice to hd. x [B][heads][prefix + T][hd],
+   coords [T][3] (host). radii / angles are parameters: the gradient reaches them. */
+nt nt_rope_compass(nt x, nt radii, nt angles, const float *coords, int64_t T, int prefix)
+{
+    const int64_t H = nt_dim(radii, 0), P = nt_dim(radii, 1);
+    float *m = malloc(sizeof(float) * (size_t)(P * P));
+    for (int64_t i = 0; i < P; i++)
+        for (int64_t j = 0; j < P; j++) {
+            const double ph = 2 * M_PI / (double)P * (double)i * (double)j;
+            m[i * P + j] = (float)((cos(ph) + sin(ph)) / sqrt((double)P));
+        }
+    nt M = nt_input(NT_F32, 2, (int64_t[]){P, P}, m);
+    free(m);
+    nt az = nt_reshape(nt_slice(angles, (int64_t[]){0, 0, 0}, (int64_t[]){H, P, 1}), 2, (int64_t[]){H, P});
+    nt pol = nt_reshape(nt_slice(angles, (int64_t[]){0, 0, 1}, (int64_t[]){H, P, 2}), 2, (int64_t[]){H, P});
+    nt sp = nt_sin(pol);
+    nt dir = nt_concat(3, (nt[]){nt_reshape(nt_mul(sp, nt_cos(az)), 3, (int64_t[]){H, P, 1}),
+                                 nt_reshape(nt_mul(sp, nt_sin(az)), 3, (int64_t[]){H, P, 1}),
+                                 nt_reshape(nt_cos(pol), 3, (int64_t[]){H, P, 1})}, 2);
+    nt f = nt_matmul(M, nt_mul(nt_reshape(radii, 3, (int64_t[]){H, P, 1}), dir));   /* [H][P][3] */
+    nt c = nt_input(NT_F32, 2, (int64_t[]){T, 3}, coords);
+    nt ph = nt_muls(nt_matmul(c, nt_transpose(f, 1, 2)), 2 * M_PI);   /* [H][T][P] */
+    ph = nt_concat(2, (nt[]){ph, ph}, 2);
+    return nt_rope_apply(x, nt_sin(ph), nt_cos(ph), prefix);
+}
+
+/* dinovol's token coordinates of a D x H x W patch grid, normalize_coords "separate", no augmentation: 2 (i + 0.5) / n - 1 */
+void nt_rope_grid_coords(float *c, int64_t D, int64_t H, int64_t W)
+{
+    for (int64_t z = 0; z < D; z++)
+        for (int64_t y = 0; y < H; y++)
+            for (int64_t x = 0; x < W; x++, c += 3)
+                c[0] = (float)(2 * (z + 0.5) / D - 1), c[1] = (float)(2 * (y + 0.5) / H - 1), c[2] = (float)(2 * (x + 0.5) / W - 1);
+}
+
 nt nt_swiglu(nt h)   /* [..., 2F] = [a | b] -> silu(a) b */
 {
     const int64_t F = nt_dim(h, -1) / 2;

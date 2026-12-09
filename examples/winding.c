@@ -1,0 +1,938 @@
+/* winding: the Vesuvius Challenge winding surface model (huggingface.co/scrollprize/winding_surface_model,
+   atlas_joint_192_v4_step9000.pt), ported from its source: ScrollPrize/villa commit 514d256b8c73,
+   vesuvius/src/vesuvius/neural_tracing/winding_models/atlas_surface/model.py (AtlasSurfaceModel), atlas_winding/model.py
+   (AtlasWindingModel), atlas_winding/atlas_mini_h.py (AtlasMiniH: Decoder, standardise), and the backbone
+   dinovol/dinovol_2/model/{dinov2_eva,patch_encode_decode,rope}.py (Eva with the 'deeper' CNN embedding and Compass RoPE),
+   with the exact config configs/atlas_joint_192_v4.json. Parameter names and shapes are the checkpoint's (state-dict keys,
+   torch layouts), so nt_load_pt loads it as it is.
+
+   encode (one 192^3 cube): standardise -> CNN embedding (conv stem, BasicBlockD stages 32 64 128 256 at strides 1 2 2 2,
+   channel LayerNorm + ReLU) -> 1^3 to 480 -> cls + 4 registers + 24^3 tokens -> 10 EVA blocks (10 heads of 48, QK RMSNorm,
+   Compass RoPE, SwiGLU 3456, layer scale) -> LN -> two zero-init residual 3D blocks on the /8 tokens -> U-Net decoder over the
+   CNN skips (120 88 56 32, transposed 2^3 convs, GN + SiLU residual blocks) -> band logits, unit normal; token context +
+   embedding (32, unit) and phase heads at full resolution; tok_proj (480 -> 320).
+   decode (M sheets of the cube, each an anchor, a frame (t_u, t_v, n), its phase phi and embedding): a 12-channel winding
+   affinity at /8 from the detached heads -> scene (384) -> 2^3-pooled keys; 625 UV queries (25 x 25, sin-cos positions)
+   through 10 blocks of self-attention, cross-attention to the scene and a GELU MLP; at blocks 2, 5, 8 a deformable block
+   (the scene sampled trilinearly at the current coarse surface and +-8 voxels along its normals) and a cross-sheet block
+   (attention to the other sheets' 5 x 5 pooled tokens and a null token); coarse 25^2 points (tanh-bounded offsets in the
+   frame) and validity; then three 2D refiners at 49^2 on normal profiles of the full-resolution heads sampled along the
+   local normals (radii 16 / 6 / 3, caps 24 / 8 / 3).
+
+   The sheets come from the source's discover_windings_in_cube (a host-side clustering of the band, normal, embedding and
+   phase, not ported) or a file; the training step uses band_normal_loss (exact) and a reduced surface_decoder_loss (decomposed
+   normal / tangent vertex loss and BCE + Dice validity on every refinement step, without the curvature / tail / closest-point
+   / grid-regularisation terms), with the config's per-group AdamW learning rates.
+
+     build/examples/winding infer|train CKPT.pt [options]
+       --ref DIR      input ct.u8 (192^3), sheets.f32 (M x 45: anchor zyx, frame 3x3, phi, emb 32), targets for train;
+                      outputs are compared with DIR's *.f32 (ref_winding.py) and written to --out
+       --zarr PATH --zyx Z Y X   read the cube from a zarr instead
+       --weights model|ema --steps N --out DIR --bench N (timed steps) */
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "nt.h"
+#include "nt_data.h"
+
+/* ---- configuration (atlas_joint_192_v4.json; AtlasMiniH / dinovol backbone constants) ---- */
+static int SIDE = 192, TOK = 24;   /* the cube (--side, a multiple of 16; the model is trained at 192) and its token grid */
+enum { EMB = 480, NHEAD = 10, HD = 48, DEPTH = 10, MLPH = 3456, NPRE = 5, EDIM = 32 };
+enum { DIM = 384, SH = 12, SHD = 32, NLAYER = 10, GC = 25, GF = 49, NREF = 3, NRAD = 7, RC = 160, POOLG = 5 };
+static const double SPACING = 5.0, SPAN_SCALE = 2.0;
+static const double RADII[NREF][NRAD] = {{-16, -10, -5, 0, 5, 10, 16}, {-6, -3, -1.5, 0, 1.5, 3, 6}, {-3, -1.5, -0.75, 0, 0.75, 1.5, 3}};
+static const double CAPS[NREF] = {24, 8, 3};
+static const int RDIL[4] = {1, 2, 4, 1};
+static const int TAPS[3] = {2, 5, 8}, AUX_TAP = 5;
+
+/* ---- parameters by state-dict name ---- */
+typedef enum { G_BACKBONE, G_DECODER, G_TREFINE, G_HEADS, G_SURFACE, NGROUP } pgroup;
+static const double GROUP_LR[NGROUP] = {3e-6, 2e-5, 1.5e-5, 6e-5, 1.2e-4};
+static struct { nt p; char *name; pgroup g; } PS[1024];
+static int NPS;
+static pgroup cur_group;
+
+static nt P(int rank, const int64_t *sh, double init, const char *fmt, ...)   /* init: >0 normal std, 0 zeros, <0 constant -init */
+{
+    char nm[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(nm, sizeof nm, fmt, ap);
+    va_end(ap);
+    for (int i = 0; i < NPS; i++)
+        if (!strcmp(PS[i].name, nm)) return PS[i].p;
+    nt p = nt_param(nm, rank, sh);
+    if (init > 0) nt_init_normal(p, init, (uint64_t)NPS + 1);
+    else if (init < 0) nt_init_uniform(p, -init, -init, 0);
+    PS[NPS].p = p, PS[NPS].name = strdup(nm), PS[NPS].g = cur_group;
+    NPS++;
+    return p;
+}
+static nt P1(int64_t n, double init, const char *name) { return P(1, (int64_t[]){n}, init, "%s", name); }
+static char *cat(const char *a, const char *b)   /* a rotating buffer of joined names */
+{
+    static char buf[16][256];
+    static int i;
+    char *o = buf[i++ & 15];
+    snprintf(o, 256, "%s%s", a, b);
+    return o;
+}
+
+/* ---- layers in torch's layouts ---- */
+static nt chanv(nt v, int rank)   /* [C] -> [1][C][1..] */
+{
+    int64_t s[NT_MAXDIM];
+    for (int i = 0; i < rank; i++) s[i] = i == 1 ? nt_dim(v, 0) : 1;
+    return nt_reshape(v, rank, s);
+}
+/* Conv3d / Conv2d: weight [Co][Ci][k..] named pre.weight, bias pre.bias */
+static nt conv(nt x, const char *pre, int64_t co, int k, int stride, int pad, int dil, int bias)
+{
+    const int nd = nt_rank(x) - 2;
+    int64_t ws[5] = {co, nt_dim(x, 1), k, k, k};
+    const int s[3] = {stride, stride, stride}, p[3] = {pad, pad, pad}, d[3] = {dil, dil, dil};
+    nt w = P(2 + nd, ws, 1 / sqrt((double)(nt_dim(x, 1) * k * k * (nd == 3 ? k : 1))), "%s.weight", pre);
+    nt y = nt_conv(x, w, s, p, d, 1);
+    return bias ? nt_add(y, chanv(P1(co, 0, cat(pre, ".bias")), nt_rank(y))) : y;
+}
+/* ConvTranspose3d k = s = 2: weight [Ci][Co][2][2][2] as a 1^3 conv to Co 8 channels, then the voxel shuffle */
+static nt convT2(nt x, const char *pre, int64_t co)
+{
+    const int64_t ci = nt_dim(x, 1);
+    nt w = P(5, (int64_t[]){ci, co, 2, 2, 2}, 1 / sqrt((double)ci), "%s.weight", pre);
+    nt w1 = nt_reshape(nt_transpose(nt_reshape(w, 2, (int64_t[]){ci, co * 8}), 0, 1), 5, (int64_t[]){co * 8, ci, 1, 1, 1});
+    nt y = nt_pixel_shuffle(nt_conv(x, w1, nullptr, nullptr, nullptr, 1), (int[]){2, 2, 2});
+    return nt_add(y, chanv(P1(co, 0, cat(pre, ".bias")), 5));
+}
+/* Linear: weight [out][in], y = x W^T + b */
+static nt linear(nt x, const char *pre, int64_t out, int bias)
+{
+    const int64_t in = nt_dim(x, -1);
+    nt w = P(2, (int64_t[]){out, in}, 1 / sqrt((double)in), "%s.weight", pre);
+    nt y = nt_matmul(x, nt_transpose(w, 0, 1));
+    return bias ? nt_add(y, P1(out, 0, cat(pre, ".bias"))) : y;
+}
+static nt gn(nt x, const char *pre) { return nt_group_norm(x, 8, P1(nt_dim(x, 1), -1, cat(pre, ".weight")), P1(nt_dim(x, 1), 0, cat(pre, ".bias")), 1e-5); }
+static nt ln(nt x, const char *pre) { return nt_layer_norm(x, P1(nt_dim(x, -1), -1, cat(pre, ".weight")), P1(nt_dim(x, -1), 0, cat(pre, ".bias")), 1e-5); }
+static nt cln(nt x, const char *pre)   /* dinovol LayerNormNd: over the channels of [N][C][...], eps 1e-5 */
+{
+    const int r = nt_rank(x);
+    nt c = nt_sub(x, nt_mean(x, 2, 1));
+    nt y = nt_mul(c, nt_rsqrt(nt_adds(nt_mean(nt_square(c), 2, 1), 1e-5)));
+    return nt_add(nt_mul(y, chanv(P1(nt_dim(x, 1), -1, cat(pre, ".weight")), r)), chanv(P1(nt_dim(x, 1), 0, cat(pre, ".bias")), r));
+}
+static nt l2norm(nt x, int axis)   /* F.normalize(x, dim=axis, eps=1e-6) */
+{
+    if (axis < 0) axis += nt_rank(x);
+    return nt_div(x, nt_max(nt_sqrt(nt_sum(nt_square(x), 1u << axis, 1)), nt_const(1e-6)));
+}
+static nt sl(nt x, int axis, int64_t lo, int64_t hi)
+{
+    int64_t a[NT_MAXDIM] = {0}, b[NT_MAXDIM];
+    const int r = nt_rank(x);
+    if (axis < 0) axis += r;
+    for (int i = 0; i < r; i++) b[i] = nt_dim(x, i);
+    a[axis] = lo, b[axis] = hi;
+    return nt_slice(x, a, b);
+}
+static nt cat2(nt a, nt b, int axis) { return nt_concat(2, (nt[]){a, b}, axis < 0 ? axis + nt_rank(a) : axis); }
+#define rs(x, r, ...) nt_reshape((x), (r), (int64_t[]){__VA_ARGS__})   /* every dim as int64_t */
+static nt pool(nt x, int k, int is_max)
+{
+    const int kk[3] = {k, k, k};
+    return is_max ? nt_max_pool(x, kk, nullptr, nullptr) : nt_avg_pool(x, kk, nullptr, nullptr);
+}
+static nt fin(int rank, const int64_t *sh, const float *v) { return nt_input(NT_F32, rank, sh, v); }
+
+/* ---- the dinovol backbone (Eva + PatchEmbedDeeper) ---- */
+static nt conv_norm(nt x, const char *pre, int64_t co, int k, int stride, int bias, int relu)   /* ConvDropoutNormReLU */
+{
+    nt y = cln(conv(x, cat(pre, ".conv"), co, k, stride, (k - 1) / 2, 1, bias), cat(pre, ".norm"));
+    return relu ? nt_relu(y) : y;
+}
+static nt basic_block(nt x, const char *pre, int64_t co, int stride)   /* BasicBlockD */
+{
+    nt r = x;
+    if (stride > 1) r = pool(r, 2, 0);
+    if (nt_dim(x, 1) != co) r = conv_norm(r, cat(pre, stride > 1 ? ".skip.1" : ".skip.0"), co, 1, 1, 0, 0);
+    nt y = conv_norm(conv_norm(x, cat(pre, ".conv1"), co, 3, stride, 0, 1), cat(pre, ".conv2"), co, 3, 1, 0, 0);
+    return nt_relu(nt_add(y, r));
+}
+static nt eva_block(nt x, int b, const float *coords)
+{
+    char pre[64];
+    snprintf(pre, sizeof pre, "winding.atlas.backbone.blocks.%d", b);
+    const int64_t B = nt_dim(x, 0), N = nt_dim(x, 1);
+    nt h = ln(x, cat(pre, ".norm1"));
+    nt qkv = nt_permute(rs(linear(h, cat(pre, ".attn.qkv"), 3 * EMB, 0), 5, B, N, (int64_t)3, (int64_t)NHEAD, (int64_t)HD), (int[]){2, 0, 3, 1, 4});
+    nt q = rs(sl(qkv, 0, 0, 1), 4, B, (int64_t)NHEAD, N, (int64_t)HD), k = rs(sl(qkv, 0, 1, 2), 4, B, (int64_t)NHEAD, N, (int64_t)HD);
+    nt v = rs(sl(qkv, 0, 2, 3), 4, B, (int64_t)NHEAD, N, (int64_t)HD);
+    nt qn = P1(HD, -1, cat(pre, ".attn.q_norm.weight")), kn = P1(HD, -1, cat(pre, ".attn.k_norm.weight"));
+    q = nt_mul(nt_mul(q, nt_rsqrt(nt_adds(nt_mean(nt_square(q), 8, 1), 1e-6))), qn);
+    k = nt_mul(nt_mul(k, nt_rsqrt(nt_adds(nt_mean(nt_square(k), 8, 1), 1e-6))), kn);
+    nt radii = P(2, (int64_t[]){NHEAD, HD / 2}, 0.1, "%s.rope_embed.radii", pre);
+    nt ang = P(3, (int64_t[]){NHEAD, HD / 2, 2}, 1.0, "%s.rope_embed.angles", pre);
+    q = nt_rope_compass(q, radii, ang, coords, N - NPRE, NPRE), k = nt_rope_compass(k, radii, ang, coords, N - NPRE, NPRE);
+    nt a = rs(nt_transpose(nt_attention(q, k, v, nullptr), 1, 2), 3, B, N, (int64_t)EMB);
+    a = linear(a, cat(pre, ".attn.proj"), EMB, 1);
+    x = nt_add(x, nt_mul(P1(EMB, -1e-5, cat(pre, ".gamma_1")), a));
+    nt m = linear(ln(x, cat(pre, ".norm2")), cat(pre, ".mlp.fc1"), 2 * MLPH, 1);
+    m = linear(nt_mul(nt_silu(sl(m, -1, 0, MLPH)), sl(m, -1, MLPH, 2 * MLPH)), cat(pre, ".mlp.fc2"), EMB, 1);
+    return nt_add(x, nt_mul(P1(EMB, -1e-5, cat(pre, ".gamma_2")), m));
+}
+/* x [1][1][S][S][S] standardised -> tokens [1][480][S/8]^3; skips[0..2] at /1 /2 /4 */
+static nt backbone(nt x, nt *skips)
+{
+    const char *dp = "winding.atlas.backbone.down_projection";
+    nt h = conv_norm(x, cat(dp, ".stem.convs.0"), 32, 3, 1, 1, 1);
+    static const int ch[4] = {32, 64, 128, 256}, st[4] = {1, 2, 2, 2}, dep[4] = {1, 2, 2, 1};
+    for (int s = 0; s < 4; s++) {
+        for (int b = 0; b < dep[s]; b++) {
+            char pre[128];
+            snprintf(pre, sizeof pre, "%s.stages.%d.blocks.%d", dp, s, b);
+            h = basic_block(h, pre, ch[s], b == 0 ? st[s] : 1);
+        }
+        if (s < 3) skips[s] = h;
+    }
+    h = conv(h, cat(dp, ".final_proj"), EMB, 1, 1, 0, 1, 1);
+    const int64_t g = nt_dim(h, 2), T = g * g * g;
+    nt t = nt_transpose(rs(h, 3, (int64_t)1, (int64_t)EMB, T), 1, 2);
+    nt pre = cat2(P(3, (int64_t[]){1, 1, EMB}, 1e-6, "winding.atlas.backbone.cls_token"), P(3, (int64_t[]){1, 4, EMB}, 1e-6, "winding.atlas.backbone.reg_token"), 1);
+    P(3, (int64_t[]){1, 1, EMB}, 0, "winding.atlas.backbone.mask_token");   /* unused at inference (masks None) */
+    t = cat2(pre, t, 1);
+    float *coords = malloc(sizeof(float) * 3 * (size_t)T);
+    nt_rope_grid_coords(coords, g, g, g);
+    for (int b = 0; b < DEPTH; b++) t = eva_block(t, b, coords);
+    free(coords);
+    P1(EMB, -1, "winding.atlas.backbone.local_cls_norm.weight"), P1(EMB, 0, "winding.atlas.backbone.local_cls_norm.bias");   /* prefix norm, unused */
+    t = ln(sl(t, 1, NPRE, NPRE + T), "winding.atlas.backbone.norm");
+    return rs(nt_transpose(t, 1, 2), 5, (int64_t)1, (int64_t)EMB, g, g, g);
+}
+
+/* ---- AtlasMiniH decoder and the winding heads ---- */
+static nt reduce(nt x, const char *pre, int64_t co)   /* ConvGNSiLU3d: 1^3 conv (no bias), GN 8, SiLU */
+{
+    return nt_silu(gn(conv(x, cat(pre, ".0"), co, 1, 1, 0, 1, 0), cat(pre, ".1")));
+}
+static nt ublock(nt x, const char *pre, int64_t co)   /* atlas_mini_h Block */
+{
+    nt y = nt_silu(gn(conv(x, cat(pre, ".first"), co, 3, 1, 1, 1, 0), cat(pre, ".norm_first")));
+    nt z = gn(conv(y, cat(pre, ".second"), co, 3, 1, 1, 1, 0), cat(pre, ".norm_second"));
+    nt s = nt_dim(x, 1) != co ? conv(x, cat(pre, ".skip"), co, 1, 1, 0, 1, 0) : x;
+    return nt_silu(nt_add(z, s));
+}
+static nt zero_res(nt x, const char *pre, int dil)   /* _ZeroRes3dBlock */
+{
+    nt h = nt_silu(gn(x, cat(pre, ".net.0")));
+    h = conv(h, cat(pre, ".net.2"), nt_dim(x, 1), 3, 1, dil, dil, 0);
+    h = nt_silu(gn(h, cat(pre, ".net.3")));
+    return nt_add(x, conv(h, cat(pre, ".net.5"), nt_dim(x, 1), 3, 1, 1, 1, 0));
+}
+
+typedef struct {
+    nt band, normal, embedding, phase, feat, tok_proj;   /* [1][..][S^3]; normal x y z */
+    nt band_p, normal_zyx, band_64, normal_64, emb_64, phase_64;
+} enc_t;
+
+static enc_t encode(nt ct)
+{
+    enc_t e;
+    const int64_t n = nt_numel(ct);
+    nt mean = nt_mean(ct, 28, 1);
+    nt c = nt_sub(ct, mean);
+    nt sd = nt_max(nt_sqrt(nt_muls(nt_sum(nt_square(c), 28, 1), 1.0 / (double)(n - 1))), nt_const(1.0));   /* unbiased std, clamp 1 */
+    nt x = nt_div(c, sd);
+    nt skips[3];
+    cur_group = G_BACKBONE;
+    nt tok = backbone(x, skips);
+    cur_group = G_TREFINE;
+    tok = zero_res(tok, "winding.token_refine.0", 1);
+    tok = zero_res(tok, "winding.token_refine.1", 2);
+    cur_group = G_DECODER;
+    const char *dp = "winding.atlas.decoder";
+    nt y = ublock(reduce(tok, cat(dp, ".tokens"), 120), cat(dp, ".bottom"), 120);
+    y = ublock(cat2(convT2(y, cat(dp, ".up2"), 88), reduce(skips[2], cat(dp, ".skip2"), 88), 1), cat(dp, ".block2"), 88);
+    y = ublock(cat2(convT2(y, cat(dp, ".up1"), 56), reduce(skips[1], cat(dp, ".skip1"), 56), 1), cat(dp, ".block1"), 56);
+    y = ublock(nt_concat(3, (nt[]){convT2(y, cat(dp, ".up0"), 32), reduce(skips[0], cat(dp, ".skip0"), 32), x}, 1), cat(dp, ".block0"), 32);
+    nt feat = ublock(y, cat(dp, ".refine"), 32);
+    e.feat = feat;
+    e.band = conv(feat, cat(dp, ".band"), 1, 1, 1, 0, 1, 1);
+    nt nh = nt_silu(gn(conv(feat, cat(dp, ".normal.0"), 32, 3, 1, 1, 1, 0), cat(dp, ".normal.1")));
+    e.normal = l2norm(conv(nh, cat(dp, ".normal.3"), 3, 1, 1, 0, 1, 1), 1);
+    cur_group = G_HEADS;
+    const int64_t S = nt_dim(ct, 2);
+    nt ctx = nt_upsample_linear(reduce(tok, "winding.token_ctx", 32), (int64_t[]){S, S, S}, 0);
+    nt fused = cat2(feat, ctx, 1);
+    e.embedding = l2norm(conv(ublock(fused, "winding.embed_head.0", 48), "winding.embed_head.1", EDIM, 1, 1, 0, 1, 1), 1);
+    e.phase = conv(ublock(ublock(fused, "winding.phase_head.0", 48), "winding.phase_head.1", 32), "winding.phase_head.2", 1, 1, 1, 0, 1, 1);
+    cur_group = G_SURFACE;
+    e.tok_proj = reduce(tok, "tok_proj", DIM - 64);
+    e.band_p = nt_sigmoid(e.band);
+    e.normal_zyx = nt_flip(e.normal, 2);
+    e.band_64 = pool(e.band_p, 2, 0);
+    e.normal_64 = l2norm(pool(e.normal_zyx, 2, 0), 1);
+    e.emb_64 = l2norm(pool(e.embedding, 2, 0), 1);
+    e.phase_64 = pool(e.phase, 2, 0);
+    return e;
+}
+
+/* ---- surface decoder geometry (atlas_surface/geometry.py) ---- */
+static nt dot3(nt a, nt b) { return nt_sum(nt_mul(a, b), 1u << (nt_rank(a) - 1), 1); }
+static nt cross3(nt a, nt b)
+{
+    nt a0 = sl(a, -1, 0, 1), a1 = sl(a, -1, 1, 2), a2 = sl(a, -1, 2, 3), b0 = sl(b, -1, 0, 1), b1 = sl(b, -1, 1, 2), b2 = sl(b, -1, 2, 3);
+    return nt_concat(3, (nt[]){nt_sub(nt_mul(a1, b2), nt_mul(a2, b1)), nt_sub(nt_mul(a2, b0), nt_mul(a0, b2)), nt_sub(nt_mul(a0, b1), nt_mul(a1, b0))},
+                     nt_rank(a) - 1);
+}
+static nt grid_diff(nt p, int axis)   /* central differences along a grid axis of [M][G][G][3], one-sided at the ends */
+{
+    const int64_t G = nt_dim(p, axis);
+    nt first = nt_sub(sl(p, axis, 1, 2), sl(p, axis, 0, 1)), last = nt_sub(sl(p, axis, G - 1, G), sl(p, axis, G - 2, G - 1));
+    nt mid = nt_muls(nt_sub(sl(p, axis, 2, G), sl(p, axis, 0, G - 2)), 0.5);
+    return nt_concat(3, (nt[]){first, mid, last}, axis);
+}
+/* grid_normals_torch (valid None): unit normals of [M][G][G][3], one orientation a sheet, fallback fb [M][3] */
+static nt grid_normals(nt p, nt fb3)
+{
+    const int64_t M = nt_dim(p, 0), G = nt_dim(p, 1);
+    nt n = cross3(grid_diff(p, 1), grid_diff(p, 2));
+    nt len = nt_sqrt(dot3(n, n));
+    nt fb = rs(l2norm(fb3, -1), 4, M, (int64_t)1, (int64_t)1, (int64_t)3);
+    nt ok = nt_gt(len, nt_const(1e-4));
+    nt nu = nt_where(ok, nt_div(n, nt_max(len, nt_const(1e-6))), fb);
+    nt dots = dot3(nu, fb);   /* [M][G][G][1] */
+    const int64_t c = G / 2;
+    nt okf = nt_cast(ok, NT_F32);
+    nt cdot = rs(sl(sl(dots, 1, c, c + 1), 2, c, c + 1), 1, M), cok = rs(sl(sl(ok, 1, c, c + 1), 2, c, c + 1), 1, M);
+    nt ref = nt_where(cok, cdot, rs(nt_sum(nt_mul(dots, okf), 6, 0), 1, M));
+    nt sign = rs(nt_where(nt_ge(ref, nt_const(0)), nt_const(1), nt_const(-1)), 4, M, (int64_t)1, (int64_t)1, (int64_t)1);
+    return nt_where(ok, nt_mul(nu, sign), nt_expand(fb, 4, (int64_t[]){M, G, G, 3}));
+}
+/* local_grid_frame_torch: per-vertex (t_u, t_v, n) of [M][G][G][3]; frame [M][3][3] rows t_u t_v n */
+static void local_frame(nt p, nt frame, nt *tu, nt *tv, nt *n)
+{
+    const int64_t M = nt_dim(p, 0);
+    nt fr0 = rs(sl(frame, 1, 0, 1), 4, M, (int64_t)1, (int64_t)1, (int64_t)3), fr1 = rs(sl(frame, 1, 1, 2), 4, M, (int64_t)1, (int64_t)1, (int64_t)3);
+    nt nl = grid_normals(p, rs(sl(frame, 1, 2, 3), 2, M, (int64_t)3));
+    nt du = grid_diff(p, 1);
+    nt traw = nt_sub(du, nt_mul(dot3(du, nl), nl));
+    nt tfb = nt_sub(fr0, nt_mul(dot3(fr0, nl), nl)), tfb2 = nt_sub(fr1, nt_mul(dot3(fr1, nl), nl));
+    nt use = nt_where(nt_gt(nt_sqrt(dot3(traw, traw)), nt_const(1e-4)), traw, nt_where(nt_gt(nt_sqrt(dot3(tfb, tfb)), nt_const(1e-4)), tfb, tfb2));
+    *tu = l2norm(use, -1);
+    *tv = l2norm(cross3(nl, *tu), -1);
+    *n = nl;
+}
+static nt plane_grid(nt anchor, nt frame, int g, double spacing)   /* make_plane_grid_torch: [M][g][g][3] */
+{
+    const int64_t M = nt_dim(anchor, 0);
+    const double half = 0.5 * (g - 1) * spacing;
+    float *uu = malloc(sizeof(float) * (size_t)g * g * 2), *vv = uu + g * g;
+    for (int i = 0; i < g; i++)
+        for (int j = 0; j < g; j++) uu[i * g + j] = (float)(-half + 2 * half * i / (g - 1)), vv[i * g + j] = (float)(-half + 2 * half * j / (g - 1));
+    nt U = fin(4, (int64_t[]){1, g, g, 1}, uu), V = fin(4, (int64_t[]){1, g, g, 1}, vv);
+    free(uu);
+    nt tu = rs(sl(frame, 1, 0, 1), 4, M, (int64_t)1, (int64_t)1, (int64_t)3), tv = rs(sl(frame, 1, 1, 2), 4, M, (int64_t)1, (int64_t)1, (int64_t)3);
+    return nt_add(rs(anchor, 4, M, (int64_t)1, (int64_t)1, (int64_t)3), nt_add(nt_mul(U, tu), nt_mul(V, tv)));
+}
+/* frame [M][3][3] applied to [M][G][G][3] vectors: einsum("mij,muvj->miuv") -> [M][3][G][G] */
+static nt in_frame(nt frame, nt v)
+{
+    const int64_t M = nt_dim(v, 0), G = nt_dim(v, 1);
+    return rs(nt_matmul(frame, nt_transpose(rs(v, 3, M, G * G, (int64_t)3), 1, 2)), 4, M, (int64_t)3, G, G);
+}
+/* _sample_grouped_3d for one cube: vol [1][C][D][H][W] at pts [M][N][3] (z y x voxels) -> [M][N][C]; coordinates normalised with
+   align_corners 1 (the volume's own resolution) */
+static nt sample_vol(nt vol, nt pts, int padding)
+{
+    const int64_t M = nt_dim(pts, 0), N = nt_dim(pts, 1), C = nt_dim(vol, 1);
+    const double d = (double)nt_dim(vol, 2) - 1, h = (double)nt_dim(vol, 3) - 1, w = (double)nt_dim(vol, 4) - 1;
+    nt g = nt_concat(3, (nt[]){nt_adds(nt_muls(sl(pts, 2, 2, 3), 2 / w), -1), nt_adds(nt_muls(sl(pts, 2, 1, 2), 2 / h), -1),
+                               nt_adds(nt_muls(sl(pts, 2, 0, 1), 2 / d), -1)}, 2);
+    nt s = nt_grid_sample(vol, rs(g, 3, (int64_t)1, M * N, (int64_t)3), 1, padding);   /* [1][C][M N] */
+    return nt_transpose(rs(s, 3, C, M, N), 0, 1) /* [M][C][N] */ ;
+}
+
+/* ---- surface decoder blocks ---- */
+static nt heads(nt x, int64_t h) { const int64_t B = nt_dim(x, 0), N = nt_dim(x, 1); return nt_transpose(rs(x, 4, B, N, h, nt_dim(x, 2) / h), 1, 2); }
+static nt unheads(nt x) { const int64_t B = nt_dim(x, 0), N = nt_dim(x, 2); return rs(nt_transpose(x, 1, 2), 3, B, N, nt_dim(x, 1) * nt_dim(x, 3)); }
+
+static nt cross_block(nt x, nt kv, int b)   /* _CrossAttnBlock */
+{
+    char pre[32];
+    snprintf(pre, sizeof pre, "blocks.%d", b);
+    const int64_t B = nt_dim(x, 0), N = nt_dim(x, 1), Mk = nt_dim(kv, 1);
+    nt qkv = nt_permute(rs(linear(ln(x, cat(pre, ".norm1")), cat(pre, ".self_qkv"), 3 * DIM, 0), 5, B, N, (int64_t)3, (int64_t)SH, (int64_t)SHD), (int[]){2, 0, 3, 1, 4});
+    nt q = rs(sl(qkv, 0, 0, 1), 4, B, (int64_t)SH, N, (int64_t)SHD), k = rs(sl(qkv, 0, 1, 2), 4, B, (int64_t)SH, N, (int64_t)SHD);
+    nt v = rs(sl(qkv, 0, 2, 3), 4, B, (int64_t)SH, N, (int64_t)SHD);
+    x = nt_add(x, linear(unheads(nt_attention(q, k, v, nullptr)), cat(pre, ".self_out"), DIM, 1));
+    q = heads(linear(ln(x, cat(pre, ".norm2")), cat(pre, ".cross_q"), DIM, 0), SH);
+    nt kvp = nt_permute(rs(linear(ln(kv, cat(pre, ".norm_kv")), cat(pre, ".cross_kv"), 2 * DIM, 0), 5, B, Mk, (int64_t)2, (int64_t)SH, (int64_t)SHD), (int[]){2, 0, 3, 1, 4});
+    k = rs(sl(kvp, 0, 0, 1), 4, B, (int64_t)SH, Mk, (int64_t)SHD), v = rs(sl(kvp, 0, 1, 2), 4, B, (int64_t)SH, Mk, (int64_t)SHD);
+    x = nt_add(x, linear(unheads(nt_attention(q, k, v, nullptr)), cat(pre, ".cross_out"), DIM, 1));
+    nt m = linear(nt_gelu_erf(linear(ln(x, cat(pre, ".norm3")), cat(pre, ".mlp.0"), 4 * DIM, 1)), cat(pre, ".mlp.2"), DIM, 1);
+    return nt_add(x, m);
+}
+/* _Deformable3dSampleBlock: scene [M][D][24^3] at pts and +-8 voxels along n (align_corners 0, zeros) */
+static nt deform_block(nt q, nt scene, nt pts, nt n, int b)
+{
+    char pre[32];
+    snprintf(pre, sizeof pre, "deform_blocks.%d", b);
+    const int64_t M = nt_dim(pts, 0), NQ = nt_dim(pts, 1) * nt_dim(pts, 2), C = nt_dim(scene, 1);
+    nt pf = rs(pts, 3, M, NQ, (int64_t)3), nf = rs(n, 3, M, NQ, (int64_t)3);
+    nt all = nt_concat(3, (nt[]){nt_add(pf, nt_muls(nf, -8)), pf, nt_add(pf, nt_muls(nf, 8))}, 1);   /* [M][3 NQ][3] */
+    const double s = 2.0 / SIDE;
+    nt g = nt_concat(3, (nt[]){nt_adds(nt_muls(nt_adds(sl(all, 2, 2, 3), 0.5), s), -1), nt_adds(nt_muls(nt_adds(sl(all, 2, 1, 2), 0.5), s), -1),
+                               nt_adds(nt_muls(nt_adds(sl(all, 2, 0, 1), 0.5), s), -1)}, 2);
+    nt smp = nt_grid_sample(scene, g, 0, NT_PAD_ZEROS);   /* [M][C][3 NQ] */
+    nt feat = rs(nt_permute(rs(smp, 4, M, C, (int64_t)3, NQ), (int[]){0, 3, 2, 1}), 3, M, NQ, 3 * C);
+    return nt_add(q, linear(ln(feat, cat(pre, ".norm")), cat(pre, ".proj"), DIM, 1));
+}
+/* _CrossSheetAttnBlock (one cube): every sheet's queries attend to the other sheets' 5 x 5 pooled tokens and a null token */
+static nt cross_sheet_block(nt q, nt pts, nt phi, int b)
+{
+    char pre[32];
+    snprintf(pre, sizeof pre, "cross_sheet_blocks.%d", b);
+    const int64_t M = nt_dim(q, 0), NQ = nt_dim(q, 1), C = nt_dim(q, 2), G = nt_dim(pts, 1), K = POOLG * POOLG;
+    nt pn = nt_adds(nt_muls(pts, 2.0 / SIDE), -1);   /* [M][G][G][3] in [-1, 1] */
+    const int kp[2] = {G / POOLG, G / POOLG};
+    nt sfeat = nt_transpose(rs(nt_avg_pool(rs(nt_transpose(q, 1, 2), 4, M, C, G, G), kp, nullptr, nullptr), 3, M, C, K), 1, 2);
+    nt spts = nt_transpose(rs(nt_avg_pool(nt_permute(pn, (int[]){0, 3, 1, 2}), kp, nullptr, nullptr), 3, M, (int64_t)3, K), 1, 2);
+    nt qpts = rs(pn, 3, M, NQ, (int64_t)3);
+    nt rel = nt_clamp(nt_muls(nt_sub(phi, nt_mean(phi, 1, 1)), 0.25), -3, 3);   /* [M] */
+    nt relq = nt_expand(rs(rel, 3, M, (int64_t)1, (int64_t)1), 3, (int64_t[]){M, NQ, 1});
+    nt relk = nt_expand(rs(rel, 3, M, (int64_t)1, (int64_t)1), 3, (int64_t[]){M, K, 1});
+    #define PE(c) linear(nt_silu(linear(c, cat(pre, ".pos_enc.0"), C, 1)), cat(pre, ".pos_enc.2"), C, 1)
+    nt peq = PE(cat2(qpts, relq, 2)), pek = PE(cat2(spts, relk, 2));
+    #undef PE
+    nt qh = heads(linear(nt_add(ln(q, cat(pre, ".norm_q")), peq), cat(pre, ".q_proj"), C, 0), SH);   /* [M][h][NQ][hd] */
+    nt stok = rs(nt_add(ln(sfeat, cat(pre, ".norm_kv")), pek), 3, (int64_t)1, M * K, C);
+    nt pool_kv = cat2(stok, P(3, (int64_t[]){1, 1, C}, 0, "%s.null_kv", pre), 1);
+    const int64_t L = M * K + 1;
+    nt kvp = nt_permute(rs(linear(pool_kv, cat(pre, ".kv_proj"), 2 * C, 0), 5, (int64_t)1, L, (int64_t)2, (int64_t)SH, C / SH), (int[]){2, 0, 3, 1, 4});
+    nt k = rs(sl(kvp, 0, 0, 1), 4, (int64_t)1, (int64_t)SH, L, C / SH), v = rs(sl(kvp, 0, 1, 2), 4, (int64_t)1, (int64_t)SH, L, C / SH);
+    float *mk = malloc(sizeof(float) * (size_t)(M * L));
+    for (int64_t i = 0; i < M; i++)
+        for (int64_t j = 0; j < L; j++) mk[i * L + j] = j < M * K && j / K == i ? -1e9f : 0.f;
+    nt mask = fin(4, (int64_t[]){M, 1, 1, L}, mk);
+    free(mk);
+    return nt_add(q, linear(unheads(nt_attention(qh, k, v, mask)), cat(pre, ".out_proj"), C, 1));
+}
+static nt res2d(nt x, const char *pre, int dil)   /* _Res2dBlock */
+{
+    nt h = conv(nt_silu(gn(x, cat(pre, ".net.0"))), cat(pre, ".net.2"), nt_dim(x, 1), 3, 1, dil, dil, 0);
+    return nt_add(x, conv(nt_silu(gn(h, cat(pre, ".net.3"))), cat(pre, ".net.5"), nt_dim(x, 1), 3, 1, 1, 1, 0));
+}
+
+typedef struct { nt pts_c, valid_c, pts_aux, pts[NREF], valid[NREF]; } dec_t;
+
+static nt coarse_pts(nt qn, nt pinit, nt frame)   /* _coarse_pts_from_norm_q */
+{
+    const int64_t M = nt_dim(qn, 0);
+    const double span = 0.5 * (GF - 1) * SPACING;
+    nt raw = rs(linear(qn, "coarse_delta", 3, 1), 4, M, (int64_t)GC, (int64_t)GC, (int64_t)3);
+    raw = nt_muls(nt_tanh(nt_muls(raw, 1 / SPAN_SCALE)), span * SPAN_SCALE);
+    nt out = pinit;
+    for (int i = 0; i < 3; i++)
+        out = nt_add(out, nt_mul(sl(raw, 3, i, i + 1), rs(sl(frame, 1, i, i + 1), 4, M, (int64_t)1, (int64_t)1, (int64_t)3)));
+    return out;
+}
+
+/* _sample_normal_profile: [M][4 R + 32][G][G] */
+static nt profile(const enc_t *e, nt pts, nt nloc, nt phi, nt emb, const double *offs)
+{
+    const int64_t M = nt_dim(pts, 0), G = nt_dim(pts, 1), N = G * G;
+    nt pf = rs(pts, 3, M, N, (int64_t)3), nf = rs(nloc, 3, M, N, (int64_t)3);
+    nt parts[NRAD];
+    for (int o = 0; o < NRAD; o++) parts[o] = nt_add(pf, nt_muls(nf, offs[o]));
+    nt all = nt_concat(NRAD, parts, 1);   /* [M][R N][3] */
+    nt inb = nullptr;
+    for (int a = 0; a < 3; a++) {
+        nt c = sl(all, 2, a, a + 1);
+        nt ok = nt_cast(nt_mul(nt_cast(nt_ge(c, nt_const(0)), NT_F32), nt_cast(nt_le(c, nt_const(SIDE - 1)), NT_F32)), NT_F32);
+        inb = inb ? nt_mul(inb, ok) : ok;
+    }
+    nt in = nt_gt(inb, nt_const(0.5));   /* [M][R N][1] */
+    nt bs = nt_transpose(sample_vol(nt_detach(e->band_p), all, NT_PAD_ZEROS), 1, 2);
+    nt ps = nt_transpose(sample_vol(nt_detach(e->phase), all, NT_PAD_BORDER), 1, 2);
+    nt es = nt_transpose(sample_vol(nt_detach(e->embedding), all, NT_PAD_ZEROS), 1, 2);
+    nt ns = nt_transpose(sample_vol(nt_detach(e->normal_zyx), all, NT_PAD_ZEROS), 1, 2);
+    nt cosr = dot3(l2norm(es, -1), rs(emb, 3, M, (int64_t)1, (int64_t)EDIM));
+    nt coss = nt_where(in, cosr, nt_const(0));
+    nt dph = nt_where(in, nt_muls(nt_clamp(nt_sub(ps, rs(phi, 3, M, (int64_t)1, (int64_t)1)), -3, 3), 1.0 / 3), nt_const(1));
+    nt nrep = nt_concat(NRAD, (nt[]){nf, nf, nf, nf, nf, nf, nf}, 1);
+    nt ncs = nt_where(in, nt_abs(dot3(l2norm(ns, -1), nrep)), nt_const(0));
+    nt prof = nt_concat(4, (nt[]){bs, coss, dph, ncs}, 2);   /* [M][R N][4] */
+    prof = rs(nt_permute(rs(prof, 5, M, (int64_t)NRAD, G, G, (int64_t)4), (int[]){0, 1, 4, 2, 3}), 4, M, (int64_t)(NRAD * 4), G, G);
+    nt f0 = rs(sample_vol(e->feat, pf, NT_PAD_ZEROS), 4, M, (int64_t)32, G, G);
+    return cat2(prof, f0, 1);
+}
+
+static float *sincos2d(void)   /* _sincos_2d(GC, DIM) */
+{
+    const int half = DIM / 4;
+    float *o = malloc(sizeof(float) * GC * GC * DIM);
+    for (int i = 0; i < GC; i++)
+        for (int j = 0; j < GC; j++)
+            for (int f = 0; f < half; f++) {
+                const float fr = expf((float)f * (float)(-log(10000.0) / (half - 1)));
+                const float u = -1.0f + 2.0f * (float)i / (GC - 1), v = -1.0f + 2.0f * (float)j / (GC - 1);
+                const float au = u * fr * (float)M_PI, av = v * fr * (float)M_PI;
+                float *r = o + (i * GC + j) * DIM;
+                r[f] = sinf(au), r[half + f] = cosf(au), r[2 * half + f] = sinf(av), r[3 * half + f] = cosf(av);
+            }
+    return o;
+}
+
+/* decode_windings for M sheets of the cube: anchor [M][3], frame [M][3][3], phi [M], emb [M][32] */
+static dec_t decode(const enc_t *e, nt anchor, nt frame, nt phi, nt emb)
+{
+    cur_group = G_SURFACE;
+    dec_t d;
+    const int64_t M = nt_dim(anchor, 0), g8 = SIDE / 8;
+    /* _build_winding_affinity_tok */
+    nt bh = nt_detach(e->band_64), eh = nt_detach(e->emb_64), nh = nt_detach(e->normal_64), ph = nt_detach(e->phase_64);
+    const int64_t S2 = nt_dim(bh, 2), V2 = S2 * S2 * S2;
+    nt cosh = rs(nt_matmul(emb, rs(eh, 2, (int64_t)EDIM, V2)), 5, M, (int64_t)1, S2, S2, S2);
+    nt dphi = nt_clamp(nt_sub(ph, rs(phi, 5, M, (int64_t)1, (int64_t)1, (int64_t)1, (int64_t)1)), -4, 4);
+    nt gs = nt_exp(nt_muls(nt_square(nt_muls(dphi, 1 / 0.35)), -0.5));
+    nt wself = nt_mul(nt_mul(bh, nt_sigmoid(nt_muls(nt_adds(cosh, -0.5), 8))), gs);
+    nt wadj = nt_mul(bh, nt_exp(nt_muls(nt_square(nt_muls(nt_adds(nt_abs(dphi), -1), 1 / 0.35)), -0.5)));
+    nt bmax = nt_expand(pool(bh, 4, 1), 5, (int64_t[]){M, 1, g8, g8, g8});
+    nt nt4 = rs(pool(nh, 4, 0), 2, (int64_t)3, g8 * g8 * g8);
+    nt nloc = rs(nt_matmul(frame, nt4), 5, M, (int64_t)3, g8, g8, g8);
+    float *ct = malloc(sizeof(float) * 3 * (size_t)(g8 * g8 * g8));
+    for (int64_t i = 0; i < g8 * g8 * g8; i++)
+        ct[3 * i] = (float)(i / (g8 * g8) * 8 + 4), ct[3 * i + 1] = (float)(i / g8 % g8 * 8 + 4), ct[3 * i + 2] = (float)(i % g8 * 8 + 4);
+    nt ctok = fin(3, (int64_t[]){1, g8 * g8 * g8, 3}, ct);
+    free(ct);
+    nt rel = nt_muls(nt_sub(ctok, rs(anchor, 3, M, (int64_t)1, (int64_t)3)), 1.0 / (0.5 * SIDE));
+    nt rloc = rs(nt_matmul(frame, nt_transpose(rel, 1, 2)), 5, M, (int64_t)3, g8, g8, g8);
+    nt aff = nt_concat(8, (nt[]){pool(wself, 4, 1), pool(wself, 4, 0), pool(wadj, 4, 1), pool(cosh, 4, 1), nt_muls(pool(dphi, 4, 0), 0.25), bmax, nloc, rloc}, 1);
+    nt aff_f = nt_silu(gn(conv(aff, "aff_proj.0", 64, 1, 1, 0, 1, 0), "aff_proj.1"));
+    /* scene_fuse factored: the tok_proj part once for the cube */
+    nt fw = P(5, (int64_t[]){DIM, DIM, 1, 1, 1}, 1 / sqrt((double)DIM), "scene_fuse.0.weight");
+    nt tokf = nt_conv(e->tok_proj, sl(fw, 1, 0, DIM - 64), nullptr, nullptr, nullptr, 1);
+    nt afff = nt_conv(aff_f, sl(fw, 1, DIM - 64, DIM), nullptr, nullptr, nullptr, 1);
+    nt scene = nt_silu(gn(nt_add(tokf, afff), "scene_fuse.1"));   /* [M][D][g8^3] */
+    nt kv = nt_transpose(rs(pool(scene, 2, 0), 3, M, (int64_t)DIM, (g8 / 2) * (g8 / 2) * (g8 / 2)), 1, 2);
+    nt pinit = plane_grid(anchor, frame, GC, SPACING * (GF - 1) / (GC - 1));
+    float *pe = sincos2d();
+    nt q = nt_add(P(3, (int64_t[]){1, GC * GC, DIM}, 0.02, "uv_query"), fin(3, (int64_t[]){1, GC * GC, DIM}, pe));
+    free(pe);
+    q = nt_expand(q, 3, (int64_t[]){M, GC * GC, DIM});
+    nt nn_m = rs(sl(frame, 1, 2, 3), 2, M, (int64_t)3);
+    d.pts_aux = nullptr;
+    for (int b = 0; b < NLAYER; b++) {
+        q = cross_block(q, kv, b);
+        int tap = 0;
+        for (int t = 0; t < 3; t++) tap |= TAPS[t] == b;
+        if (!tap) continue;
+        nt pm = coarse_pts(ln(q, "coarse_norm"), pinit, frame);
+        if (b == AUX_TAP) d.pts_aux = pm;
+        nt pd = nt_detach(pm);
+        q = deform_block(q, scene, pd, grid_normals(pd, nn_m), b);
+        q = cross_sheet_block(q, pd, nt_detach(phi), b);
+    }
+    nt qo = ln(q, "coarse_norm");
+    d.valid_c = rs(linear(qo, "coarse_valid", 1, 1), 3, M, (int64_t)GC, (int64_t)GC);
+    d.pts_c = coarse_pts(qo, pinit, frame);
+    /* fine */
+    nt pf = nt_permute(nt_upsample_linear(nt_permute(d.pts_c, (int[]){0, 3, 1, 2}), (int64_t[]){GF, GF}, 1), (int[]){0, 2, 3, 1});
+    nt q2 = rs(nt_transpose(qo, 1, 2), 4, M, (int64_t)DIM, (int64_t)GC, (int64_t)GC);
+    nt qf = nt_upsample_linear(conv(q2, "q_to_fine", 64, 1, 1, 0, 1, 1), (int64_t[]){GF, GF}, 1);
+    nt pinit_f = plane_grid(anchor, frame, GF, SPACING);
+    float *uv = malloc(sizeof(float) * 2 * GF * GF);
+    for (int i = 0; i < GF; i++)
+        for (int j = 0; j < GF; j++) uv[i * GF + j] = -1.0f + 2.0f * (float)i / (GF - 1), uv[GF * GF + i * GF + j] = -1.0f + 2.0f * (float)j / (GF - 1);
+    nt uvf = nt_expand(fin(4, (int64_t[]){1, 2, GF, GF}, uv), 4, (int64_t[]){M, 2, GF, GF});
+    free(uv);
+    const double span = 0.5 * (GF - 1) * SPACING;
+    for (int r = 0; r < NREF; r++) {
+        nt pd = nt_detach(pf), tu, tv, nl;
+        local_frame(pd, frame, &tu, &tv, &nl);
+        nt prof = profile(e, pd, nl, phi, emb, RADII[r]);
+        nt disp = in_frame(frame, nt_muls(nt_sub(pd, pinit_f), 1 / span));
+        nt inp = nt_concat(5, (nt[]){qf, prof, uvf, disp, in_frame(frame, nl)}, 1);
+        char pre[32];
+        snprintf(pre, sizeof pre, "refiners.%d", r);
+        nt h = conv(inp, cat(pre, ".0"), RC, 3, 1, 1, 1, 0);
+        for (int i = 0; i < 4; i++) {
+            char rp[48];
+            snprintf(rp, sizeof rp, "%s.%d", pre, i + 1);
+            h = res2d(h, rp, RDIL[i]);
+        }
+        h = nt_silu(gn(h, cat(pre, ".5")));
+        snprintf(pre, sizeof pre, "refine_delta.%d", r);
+        nt dd = nt_permute(nt_muls(nt_tanh(conv(h, pre, 3, 1, 1, 0, 1, 1)), CAPS[r]), (int[]){0, 2, 3, 1});
+        pf = nt_add(pf, nt_add(nt_mul(sl(dd, 3, 0, 1), tu), nt_add(nt_mul(sl(dd, 3, 1, 2), tv), nt_mul(sl(dd, 3, 2, 3), nl))));
+        snprintf(pre, sizeof pre, "refine_valid.%d", r);
+        d.valid[r] = rs(conv(h, pre, 1, 1, 1, 0, 1, 1), 3, M, (int64_t)GF, (int64_t)GF);
+        d.pts[r] = pf;
+    }
+    return d;
+}
+
+/* ---- losses (atlas_winding/losses.py band_normal_loss; a reduced atlas_surface/losses.py surface_decoder_loss) ---- */
+static nt bce_logits(nt x, nt t) { return nt_add(nt_sub(nt_relu(x), nt_mul(x, t)), nt_log(nt_adds(nt_exp(nt_neg(nt_abs(x))), 1))); }
+static nt band_normal_loss(const enc_t *e, nt tband, nt wcode, nt tnorm)
+{
+    nt w = wcode;   /* weights [0, 1, 10, 0.05][code], on the host */
+    nt lb = nt_div(nt_sum_all(nt_mul(bce_logits(e->band, tband), w)), nt_max(nt_sum_all(w), nt_const(1)));
+    nt known = nt_cast(nt_gt(nt_sum(nt_square(tnorm), 2, 1), nt_const(0.25)), NT_F32);
+    nt cabs = nt_clamp(nt_abs(nt_sum(nt_mul(e->normal, tnorm), 2, 1)), 0, 1);
+    nt ln_ = nt_muls(nt_div(nt_sum_all(nt_mul(nt_sub(nt_const(1), cabs), known)), nt_max(nt_sum_all(known), nt_const(1))), 0.5);
+    return nt_add(lb, nt_muls(ln_, 0.5));
+}
+static nt smooth_l1(nt x, double beta) { nt a = nt_abs(x); return nt_where(nt_lt(a, nt_const(beta)), nt_muls(nt_square(x), 0.5 / beta), nt_adds(a, -0.5 * beta)); }
+static nt vertex_loss(nt pred, nt gt, nt valid, nt gtn, double beta, double tw)   /* _decomposed_vertex_loss, no weights / tail */
+{
+    nt v = nt_reshape(valid, 4, (int64_t[]){nt_dim(valid, 0), nt_dim(valid, 1), nt_dim(valid, 2), 1});
+    nt diff = nt_mul(nt_sub(pred, gt), v), n = nt_mul(gtn, v);
+    nt ne = dot3(diff, n);
+    nt tvec = nt_sub(diff, nt_mul(ne, n));
+    nt te = nt_sqrt(nt_adds(dot3(tvec, tvec), 1e-8));
+    nt vs = nt_max(nt_sum_all(v), nt_const(1));
+    nt ln_ = nt_div(nt_sum_all(nt_mul(smooth_l1(ne, beta), v)), vs), lt = nt_div(nt_sum_all(nt_mul(smooth_l1(te, 2), v)), vs);
+    return nt_add(nt_muls(ln_, 2.5), nt_muls(lt, tw));
+}
+static nt dice_bce(nt logits, nt t)   /* _dice_bce_loss, no mask */
+{
+    nt bce = nt_mean_all(bce_logits(logits, t));
+    nt p = nt_sigmoid(logits);
+    nt inter = nt_sum(nt_mul(p, t), 6, 0), den = nt_adds(nt_add(nt_sum(p, 6, 0), nt_sum(t, 6, 0)), 1e-4);
+    return nt_add(bce, nt_sub(nt_const(1), nt_mean_all(nt_div(nt_muls(inter, 2), den))));
+}
+/* surface_decoder_loss's vertex and validity terms with its 3-step weights (coarse 0.30 / 0.25, aux 0.075, steps 0.35 0.55 1.0 /
+   0.25 0.35 0.8, betas 1 0.75 0.45, tangent 0.2): gt pts [M][GF][GF][3], valid [M][GF][GF] (0 / 1); the coarse targets are its
+   even rows and columns */
+static nt surface_loss(const dec_t *d, nt gtp, nt gtv, nt nfb)
+{
+    static const double pw[NREF] = {0.35, 0.55, 1.0}, vw[NREF] = {0.25, 0.35, 0.8}, be[NREF] = {1.0, 0.75, 0.45};
+    const int64_t M = nt_dim(gtp, 0);
+    nt gtn = grid_normals(gtp, nfb);
+    nt sub[3];
+    for (int k = 0; k < 3; k++) {
+        nt t = k == 0 ? gtp : k == 1 ? gtn : rs(gtv, 4, M, (int64_t)GF, (int64_t)GF, (int64_t)1);
+        t = rs(nt_pad(t, (int64_t[]){0, 0, 0, 0}, (int64_t[]){0, 1, 1, 0}), 6, M, (int64_t)GC, (int64_t)2, (int64_t)GC, (int64_t)2, nt_dim(t, 3));
+        sub[k] = rs(nt_slice(t, (int64_t[]){0, 0, 0, 0, 0, 0}, (int64_t[]){M, GC, 1, GC, 1, nt_dim(t, 5)}), 4, M, (int64_t)GC, (int64_t)GC, nt_dim(t, 5));
+    }
+    nt vc = rs(sub[2], 3, M, (int64_t)GC, (int64_t)GC);
+    nt l = nt_add(nt_muls(vertex_loss(d->pts_c, sub[0], vc, sub[1], 1.5, 0.2), 0.30), nt_muls(dice_bce(d->valid_c, vc), 0.25));
+    l = nt_add(l, nt_muls(vertex_loss(d->pts_aux, sub[0], vc, sub[1], 1.5, 0.2), 0.25 * 0.30));
+    for (int r = 0; r < NREF; r++)
+        l = nt_add(l, nt_add(nt_muls(vertex_loss(d->pts[r], gtp, gtv, gtn, be[r], 0.2), pw[r]), nt_muls(dice_bce(d->valid[r], gtv), vw[r])));
+    return l;
+}
+
+/* ---- host side ---- */
+static const char *GRADS[] = {"uv_query", "blocks.9.mlp.2.weight", "blocks.0.cross_kv.weight", "refiners.2.0.weight", "refiners.0.0.weight",
+    "winding.atlas.decoder.band.weight", "winding.atlas.decoder.block0.first.weight", "winding.atlas.backbone.blocks.9.attn.qkv.weight",
+    "winding.atlas.backbone.blocks.3.rope_embed.radii", "winding.atlas.backbone.blocks.3.rope_embed.angles",
+    "winding.atlas.backbone.down_projection.stem.convs.0.conv.weight", "tok_proj.0.weight", "aff_proj.0.weight", "cross_sheet_blocks.5.null_kv",
+    "deform_blocks.2.proj.weight", "winding.token_refine.1.net.5.weight", "coarse_delta.weight", "q_to_fine.weight"};
+enum { NGRADS = sizeof GRADS / sizeof *GRADS };
+static float *GSS;   /* WINDING_GRADCHECK */
+/* joint_train.py's joint phase: everything but the backbone's CNN embedding, tokens and prefix norm (trainable_blocks 10: the
+   EVA blocks and the final norm train) */
+static bool trainable(const char *name)
+{
+    static const char bb[] = "winding.atlas.backbone.";
+    if (strncmp(name, bb, sizeof bb - 1)) return true;
+    return !strncmp(name + sizeof bb - 1, "blocks.", 7) || !strncmp(name + sizeof bb - 1, "norm.", 5);
+}
+static float *readf(const char *dir, const char *name, int64_t n)
+{
+    char p[1024];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    FILE *f = fopen(p, "rb");
+    if (!f) return nullptr;
+    float *b = malloc(sizeof(float) * (size_t)n);
+    const size_t got = fread(b, sizeof(float), (size_t)n, f);
+    fclose(f);
+    if ((int64_t)got != n) { free(b); return nullptr; }
+    return b;
+}
+static int64_t fsize(const char *dir, const char *name)
+{
+    char p[1024];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    FILE *f = fopen(p, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    const int64_t n = ftell(f);
+    fclose(f);
+    return n;
+}
+static void writef(const char *dir, const char *name, const float *v, int64_t n)
+{
+    if (!dir) return;
+    char p[1024];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    FILE *f = fopen(p, "wb");
+    if (f) fwrite(v, sizeof(float), (size_t)n, f), fclose(f);
+}
+/* error of a against the reference file: max |a - r| / max |r|, rms(a - r) / rms(r), and for vectors along the last axis of
+   length vd (normals, embeddings) the mean and min cosine */
+static void compare(const char *ref, const char *name, const float *a, int64_t n, int vd)
+{
+    if (!ref) return;
+    char fn[128];
+    snprintf(fn, sizeof fn, "%s.f32", name);
+    float *r = readf(ref, fn, n);
+    if (!r) { printf("  %-12s (no reference)\n", name); return; }
+    double ma = 0, mr = 0, se = 0, sr = 0;
+    for (int64_t i = 0; i < n; i++) {
+        const double e = fabs((double)a[i] - r[i]);
+        ma = e > ma ? e : ma, mr = fabs(r[i]) > mr ? fabs(r[i]) : mr, se += e * e, sr += (double)r[i] * r[i];
+    }
+    printf("  %-12s max %.2e (rel %.2e)  rms rel %.2e", name, ma, ma / (mr + 1e-30), sqrt(se / (sr + 1e-30)));
+    if (vd > 1) {   /* channel-first [C][V]: cosine per voxel */
+        const int64_t V = n / vd;
+        double cs = 0, cmin = 1;
+        for (int64_t v = 0; v < V; v++) {
+            double ab = 0, aa = 0, bb = 0;
+            for (int c = 0; c < vd; c++) ab += (double)a[c * V + v] * r[c * V + v], aa += (double)a[c * V + v] * a[c * V + v], bb += (double)r[c * V + v] * r[c * V + v];
+            const double c = ab / sqrt(aa * bb + 1e-30);
+            cs += c, cmin = c < cmin ? c : cmin;
+        }
+        printf("  cos mean %.6f min %.4f", cs / V, cmin);
+    }
+    printf("\n");
+    free(r);
+}
+static double now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 3) {
+        fprintf(stderr, "usage: winding infer|train CKPT.pt [--ref DIR] [--zarr PATH --zyx Z Y X] [--weights model|ema] [--steps N] [--out DIR] [--bench N]\n");
+        return 2;
+    }
+    const int train = !strcmp(argv[1], "train");
+    const char *ckpt = argv[2], *ref = nullptr, *zarr = nullptr, *out = nullptr, *weights = "model";
+    int64_t zyx[3] = {0, 0, 0};
+    int steps = 1, bench = 0;
+    double lr_scale = 1;
+    for (int i = 3; i < argc; i++) {
+        if (!strcmp(argv[i], "--ref") && i + 1 < argc) ref = argv[++i];
+        else if (!strcmp(argv[i], "--zarr") && i + 1 < argc) zarr = argv[++i];
+        else if (!strcmp(argv[i], "--zyx") && i + 3 < argc) for (int a = 0; a < 3; a++) zyx[a] = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--weights") && i + 1 < argc) weights = argv[++i];
+        else if (!strcmp(argv[i], "--steps") && i + 1 < argc) steps = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
+        else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--side") && i + 1 < argc) SIDE = atoi(argv[++i]), TOK = SIDE / 8;
+        else if (!strcmp(argv[i], "--lr-scale") && i + 1 < argc) lr_scale = atof(argv[++i]);
+        else { fprintf(stderr, "winding: unknown option %s\n", argv[i]); return 2; }
+    }
+    const int64_t V = (int64_t)SIDE * SIDE * SIDE;
+    float *ct = malloc(sizeof(float) * (size_t)V);
+    if (zarr) {
+        nt_arr *a = nt_arr_open(zarr);
+        if (!a || nt_arr_read(a, (int64_t[]){zyx[0], zyx[1], zyx[2], SIDE, SIDE, SIDE}, NT_D_F32, ct)) {
+            fprintf(stderr, "winding: %s: %s\n", zarr, nt_data_error());
+            return 1;
+        }
+        nt_arr_close(a);
+    } else if (ref) {
+        char p[1024];
+        snprintf(p, sizeof p, "%s/ct.u8", ref);
+        FILE *f = fopen(p, "rb");
+        uint8_t *u = malloc((size_t)V);
+        if (!f || fread(u, 1, (size_t)V, f) != (size_t)V) { fprintf(stderr, "winding: cannot read %s\n", p); return 1; }
+        fclose(f);
+        for (int64_t i = 0; i < V; i++) ct[i] = u[i];
+        free(u);
+    } else {
+        for (int64_t i = 0; i < V; i++) ct[i] = (float)(128 + 60 * sin(0.21 * (double)(i % SIDE) + 0.05 * (double)(i / (SIDE * SIDE))));   /* sheets */
+    }
+    /* sheets: from the reference's discovery, else one sheet through the centre facing x */
+    int64_t M = 1;
+    float *sh = nullptr;
+    if (ref && fsize(ref, "sheets.f32") > 0) {
+        M = fsize(ref, "sheets.f32") / (45 * 4);
+        sh = readf(ref, "sheets.f32", M * 45);
+    } else {
+        sh = calloc(45, sizeof(float));
+        sh[0] = sh[1] = sh[2] = SIDE / 2.0f;
+        sh[3 + 1] = 1, sh[3 + 3 + 0] = -1, sh[3 + 6 + 2] = 1;   /* t_u = y, t_v = -z, n = x */
+        for (int c = 0; c < EDIM; c++) sh[13 + c] = 1.0f / sqrtf(EDIM);
+    }
+    float *an = malloc(sizeof(float) * 3 * M), *fr = malloc(sizeof(float) * 9 * M), *ph = malloc(sizeof(float) * M), *em = malloc(sizeof(float) * EDIM * M);
+    for (int64_t m = 0; m < M; m++) {
+        memcpy(an + 3 * m, sh + 45 * m, 12), memcpy(fr + 9 * m, sh + 45 * m + 3, 36);
+        ph[m] = sh[45 * m + 12], memcpy(em + EDIM * m, sh + 45 * m + 13, 4 * EDIM);
+    }
+    printf("winding: %s, %lld sheet%s, %s\n", train ? "train" : "infer", (long long)M, M > 1 ? "s" : "", ref ? ref : zarr ? zarr : "synthetic cube");
+
+    /* the parameters: a dry build of the graph, then the checkpoint by name */
+    nt_step_begin();
+    {
+        nt x = fin(5, (int64_t[]){1, 1, SIDE, SIDE, SIDE}, ct);
+        enc_t e = encode(x);
+        decode(&e, fin(2, (int64_t[]){M, 3}, an), fin(3, (int64_t[]){M, 3, 3}, fr), fin(1, (int64_t[]){M}, ph), fin(2, (int64_t[]){M, EDIM}, em));
+    }
+    nt_step_end();
+    int64_t np = 0;
+    for (int i = 0; i < NPS; i++) np += nt_numel(PS[i].p);
+    printf("winding: %d tensors, %.1fM parameters\n", NPS, (double)np / 1e6);
+    const double t0 = now();
+    const int nl = strcmp(ckpt, "none") ? nt_load_pt(ckpt, weights, nullptr) : 0;   /* none: the initialisation */
+    if (nl < 0) { fprintf(stderr, "winding: cannot load %s\n", ckpt); return 1; }
+    if (nl > 0 && !strcmp(weights, "ema")) nt_load_pt(ckpt, "model", nullptr), nt_load_pt(ckpt, "ema", nullptr);   /* ema over model (buffers / frozen) */
+    printf("winding: %s[%s]: %d tensors in %.1f s\n", ckpt, weights, nl, now() - t0);
+
+    /* training targets (ref_winding.py --train), else made from the inputs */
+    float *tband = nullptr, *wcode = nullptr, *tnorm = nullptr, *gtp = nullptr, *gtv = nullptr;
+    if (train) {
+        if (ref) tband = readf(ref, "t_band.f32", V), wcode = readf(ref, "t_w.f32", V), tnorm = readf(ref, "t_normal.f32", 3 * V),
+                 gtp = readf(ref, "t_pts.f32", M * GF * GF * 3), gtv = readf(ref, "t_valid.f32", M * GF * GF);
+        if (!tband || !wcode || !tnorm || !gtp || !gtv) {
+            tband = calloc((size_t)V, 4), wcode = malloc(4 * (size_t)V), tnorm = calloc(3 * (size_t)V, 4);
+            gtp = malloc(sizeof(float) * (size_t)(M * GF * GF * 3)), gtv = malloc(sizeof(float) * (size_t)(M * GF * GF));
+            for (int64_t i = 0; i < V; i++) tband[i] = ct[i] > 140 ? 1.0f : 0.0f, wcode[i] = 1, tnorm[2 * V + i] = 1;
+            for (int64_t m = 0; m < M; m++)
+                for (int i = 0; i < GF; i++)
+                    for (int j = 0; j < GF; j++) {
+                        float *p = gtp + ((m * GF + i) * GF + j) * 3;
+                        for (int a = 0; a < 3; a++) p[a] = an[3 * m + a] + (float)(5 * (i - GF / 2)) * fr[9 * m + a] + (float)(5 * (j - GF / 2)) * fr[9 * m + 3 + a];
+                        gtv[(m * GF + i) * GF + j] = 1;
+                    }
+        }
+    }
+    nt_opt opt[NGROUP];
+    int nopt = 0;
+    if (train)
+        for (int g = 0; g < NGROUP; g++) {
+            nt ps[1024];
+            int n = 0;
+            for (int i = 0; i < NPS; i++)
+                if (PS[i].g == g && trainable(PS[i].name)) ps[n++] = PS[i].p;
+            nt_opt_init(&opt[g], NT_ADAMW, n, ps);
+            opt[g].lr = GROUP_LR[g] * lr_scale, opt[g].wd = 1e-4, opt[g].beta1 = 0.9, opt[g].beta2 = 0.999, opt[g].eps = 1e-8;
+            nopt++;
+        }
+
+    float *o_band = malloc(4 * (size_t)V), *o_normal = malloc(12 * (size_t)V), *o_emb = malloc(4 * EDIM * (size_t)V), *o_phase = malloc(4 * (size_t)V);
+    float *o_tok = malloc(4 * (size_t)(DIM - 64) * TOK * TOK * TOK);
+    float *o_pc = malloc(sizeof(float) * (size_t)(M * GC * GC * 3)), *o_vc = malloc(sizeof(float) * (size_t)(M * GC * GC));
+    float *o_aux = malloc(sizeof(float) * (size_t)(M * GC * GC * 3));
+    float *o_p[NREF], *o_v[NREF];
+    for (int r = 0; r < NREF; r++) o_p[r] = malloc(sizeof(float) * (size_t)(M * GF * GF * 3)), o_v[r] = malloc(sizeof(float) * (size_t)(M * GF * GF));
+    float loss = 0, *gdump[NGRADS] = {0};
+    int64_t gn_[NGRADS] = {0};
+    const int total = steps + bench;
+    double tmin = 1e30, tsum = 0;
+    for (int s = 0; s < total; s++) {
+        const double ts = now();
+        nt_step_begin();
+        nt x = fin(5, (int64_t[]){1, 1, SIDE, SIDE, SIDE}, ct);
+        enc_t e = encode(x);
+        dec_t d = decode(&e, fin(2, (int64_t[]){M, 3}, an), fin(3, (int64_t[]){M, 3, 3}, fr), fin(1, (int64_t[]){M}, ph), fin(2, (int64_t[]){M, EDIM}, em));
+        if (train) {
+            nt l = nt_muls(band_normal_loss(&e, fin(5, (int64_t[]){1, 1, SIDE, SIDE, SIDE}, tband), fin(5, (int64_t[]){1, 1, SIDE, SIDE, SIDE}, wcode),
+                                            fin(5, (int64_t[]){1, 3, SIDE, SIDE, SIDE}, tnorm)), 0.5);
+            l = nt_add(l, nt_muls(surface_loss(&d, fin(4, (int64_t[]){M, GF, GF, 3}, gtp), fin(3, (int64_t[]){M, GF, GF}, gtv), rs(sl(fin(3, (int64_t[]){M, 3, 3}, fr), 1, 2, 3), 2, M, (int64_t)3)), 0.5));
+            nt_out(l, &loss);
+            int off = 0;
+            for (int g = 0; g < nopt; g++) off += opt[g].n;
+            nt *gall = malloc(sizeof(nt) * (size_t)off), *pall = malloc(sizeof(nt) * (size_t)off);
+            off = 0;
+            for (int g = 0; g < nopt; g++) memcpy(pall + off, opt[g].p, sizeof(nt) * (size_t)opt[g].n), off += opt[g].n;
+            nt_grad(l, off, pall, gall);
+            if (getenv("WINDING_GRADCHECK")) {   /* debug: every parameter's gradient sum of squares, its non-finite ones */
+                GSS = GSS ? GSS : malloc(sizeof(float) * (size_t)off);
+                for (int k = 0; k < off; k++) nt_out(nt_sum_all(nt_square(gall[k])), GSS + k);
+            }
+            if (ref)   /* the probed gradients (every step: one program), compared after step 0 with ref_winding.py --train's */
+                for (int i = 0; i < NGRADS; i++)
+                    for (int j = 0; j < NPS; j++)
+                        if (!strcmp(PS[j].name, GRADS[i]))
+                            for (int k = 0; k < off; k++)
+                                if (pall[k] == PS[j].p) gdump[i] = gdump[i] ? gdump[i] : malloc(sizeof(float) * (size_t)nt_numel(pall[k])), gn_[i] = nt_numel(pall[k]), nt_out(gall[k], gdump[i]);
+            off = 0;
+            for (int g = 0; g < nopt && !getenv("WINDING_NOOPT"); g++) nt_opt_step(&opt[g], gall + off), off += opt[g].n;
+            free(gall), free(pall);
+        } else {   /* every step the same outputs: one program */
+            nt_out(e.band, o_band), nt_out(e.normal, o_normal), nt_out(e.embedding, o_emb), nt_out(e.phase, o_phase), nt_out(e.tok_proj, o_tok);
+            nt_out(d.pts_c, o_pc), nt_out(d.valid_c, o_vc), nt_out(d.pts_aux, o_aux);
+            for (int r = 0; r < NREF; r++) nt_out(d.pts[r], o_p[r]), nt_out(d.valid[r], o_v[r]);
+        }
+        nt_step_end();
+        const double dt = now() - ts;
+        if (s >= steps) tmin = dt < tmin ? dt : tmin, tsum += dt;
+        if (train) printf("step %d loss %.8f %.1f ms\n", s, loss, 1e3 * dt);
+        if (getenv("WINDING_PCHECK"))   /* debug: parameters gone non-finite */
+            for (int g = 0; g < nopt; g++)
+                for (int j = 0; j < opt[g].n; j++) {
+                    const int64_t n = nt_numel(opt[g].p[j]);
+                    float *b = malloc(sizeof(float) * (size_t)n);
+                    nt_param_get(opt[g].p[j], b);
+                    int64_t bad = 0, first = -1;
+                    for (int64_t q = 0; q < n; q++)
+                        if (!isfinite(b[q])) bad++, first = first < 0 ? q : first;
+                    if (bad)
+                        for (int i = 0; i < NPS; i++)
+                            if (PS[i].p == opt[g].p[j]) printf("  step %d: %s (group %d, %lld elements): %lld non-finite, first at %lld\n", s, PS[i].name, g, (long long)n, (long long)bad, (long long)first);
+                    if (g == G_TREFINE) {   /* its Adam state */
+                        int64_t mb = 0, vb = 0, vneg = 0;
+                        double mmax = 0;
+                        nt_param_get(opt[g].m[j], b);
+                        for (int64_t q = 0; q < n; q++) mb += !isfinite(b[q]), mmax = fabs(b[q]) > mmax ? fabs(b[q]) : mmax;
+                        nt_param_get(opt[g].v[j], b);
+                        for (int64_t q = 0; q < n; q++) vb += !isfinite(b[q]), vneg += b[q] < 0;
+                        printf("  step %d: token_refine param %d: m non-finite %lld max %g, v non-finite %lld negative %lld\n", s, j, (long long)mb, mmax, (long long)vb, (long long)vneg);
+                    }
+                    free(b);
+                }
+        if (GSS)
+            for (int g = 0, k = 0; g < nopt; g++)
+                for (int j = 0; j < opt[g].n; j++, k++)
+                    if (!isfinite(GSS[k]))
+                        for (int i = 0; i < NPS; i++)
+                            if (PS[i].p == opt[g].p[j]) printf("  step %d: grad %s: sum of squares %g\n", s, PS[i].name, GSS[k]);
+        if (train && ref)   /* non-finite probed gradients */
+            for (int i = 0; i < NGRADS; i++) {
+                int64_t bad = 0;
+                for (int64_t j = 0; gdump[i] && j < gn_[i]; j++) bad += !isfinite(gdump[i][j]);
+                if (bad) printf("  step %d: grad %s: %lld non-finite\n", s, GRADS[i], (long long)bad);
+            }
+        if (train && s == 0 && ref) {
+            float *r = readf(ref, "train_loss.f32", 1);
+            if (r) printf("  loss: torch %.8f, rel err %.2e\n", *r, fabs(loss - *r) / fabs(*r)), free(r);
+            for (int i = 0; i < NGRADS; i++)
+                if (gdump[i]) {
+                    char nm[160];
+                    snprintf(nm, sizeof nm, "grad_%s", GRADS[i]);
+                    compare(ref, nm, gdump[i], gn_[i], 1);
+                }
+        }
+        if (!train && s < steps) printf("step %d %.1f ms\n", s, 1e3 * dt);
+    }
+    if (bench) printf("winding: %s step min %.1f ms, mean %.1f ms over %d\n", train ? "train" : "infer", 1e3 * tmin, 1e3 * tsum / bench, bench);
+    if (!train) {
+        compare(ref, "enc_band", o_band, V, 1), compare(ref, "enc_normal", o_normal, 3 * V, 3), compare(ref, "enc_embedding", o_emb, EDIM * V, EDIM);
+        compare(ref, "enc_phase", o_phase, V, 1), compare(ref, "enc_tok_proj", o_tok, (DIM - 64) * TOK * TOK * TOK, 1);
+        compare(ref, "pts_17", o_pc, M * GC * GC * 3, 1), compare(ref, "valid_17", o_vc, M * GC * GC, 1), compare(ref, "pts_17_aux", o_aux, M * GC * GC * 3, 1);
+        for (int r = 0; r < NREF; r++) {
+            char a[32], b[32];
+            snprintf(a, sizeof a, "pts_r%d", r), snprintf(b, sizeof b, "valid_r%d", r);
+            compare(ref, a, o_p[r], M * GF * GF * 3, 1), compare(ref, b, o_v[r], M * GF * GF, 1);
+            if (out) {
+                char fa[40], fb[40];
+                snprintf(fa, sizeof fa, "%s.f32", a), snprintf(fb, sizeof fb, "%s.f32", b);
+                writef(out, fa, o_p[r], M * GF * GF * 3), writef(out, fb, o_v[r], M * GF * GF);
+            }
+        }
+        writef(out, "enc_band.f32", o_band, V), writef(out, "enc_phase.f32", o_phase, V);
+    }
+    return 0;
+}

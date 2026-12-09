@@ -333,3 +333,47 @@ nt nt_dice_loss(nt p, nt t, nt w, double eps)
     nt den = nt_add(nt_sum_all(p), nt_sum_all(t));
     return nt_sub(nt_const(1), nt_div(nt_adds(nt_muls(inter, 2), eps), nt_adds(den, eps)));
 }
+
+/* ---- grid sampling (torch.nn.functional.grid_sample, 3D, bilinear) ----
+   vol [N][C][D][H][W], grid [N][P][3] holding (x, y, z) in [-1, 1] (torch's order): out [N][C][P]. align_corners as torch's
+   (1: -1 and 1 are the corner voxels' centres; 0: their outer edges); padding NT_PAD_ZEROS (corners outside read 0) or
+   NT_PAD_BORDER (coordinates clipped into the volume, their gradient 0 where clipped). Eight gathers of the flat volume,
+   weighted by the trilinear fractions: the gradient reaches vol through the gathers (scatter-adds) and grid through the
+   fractions, as torch's backward. */
+static nt ici(int64_t v) { return nt_full(NT_I32, 0, nullptr, (double)v); }
+nt nt_grid_sample(nt vol, nt grid, int align_corners, int padding)
+{
+    if (nt_rank(vol) != 5 || nt_rank(grid) != 3 || nt_dim(grid, 2) != 3 || nt_dim(grid, 0) != nt_dim(vol, 0))
+        nwc_fail("nt_grid_sample: vol [N][C][D][H][W], grid [N][P][3]");
+    const int64_t N = nt_dim(vol, 0), C = nt_dim(vol, 1), P = nt_dim(grid, 1), lim[3] = {nt_dim(vol, 2), nt_dim(vol, 3), nt_dim(vol, 4)};
+    const int64_t S = lim[0] * lim[1] * lim[2];
+    if (N * C * S >= INT32_MAX) nwc_fail("nt_grid_sample: a volume of %lld elements needs 64-bit indices", (long long)(N * C * S));
+    nt co[3][2], cw[3][2];   /* per axis (z y x) and corner: clamped index [N][1][P], weight */
+    for (int ax = 0; ax < 3; ax++) {
+        const int gi = 2 - ax;   /* grid holds x y z */
+        const double n = (double)lim[ax];
+        nt g = nt_reshape(nt_slice(grid, (int64_t[]){0, 0, gi}, (int64_t[]){N, P, gi + 1}), 3, (int64_t[]){N, 1, P});
+        nt c = align_corners ? nt_muls(nt_adds(g, 1), 0.5 * (n - 1)) : nt_adds(nt_muls(nt_adds(g, 1), 0.5 * n), -0.5);
+        if (padding == NT_PAD_BORDER) c = nt_clamp(c, 0, n - 1);
+        nt fl = nt_floor(c), fr = nt_sub(c, fl), i0 = nt_cast(fl, NT_I32);
+        for (int q = 0; q < 2; q++) {
+            nt ia = q ? nt_add(i0, ici(1)) : i0;
+            nt w = q ? fr : nt_sub(nt_const(1), fr);
+            if (padding != NT_PAD_BORDER)
+                w = nt_mul(w, nt_cast(nt_mul(nt_cast(nt_ge(ia, ici(0)), NT_I32), nt_cast(nt_lt(ia, ici(lim[ax])), NT_I32)), NT_F32));
+            co[ax][q] = nt_min(nt_max(ia, ici(0)), ici(lim[ax] - 1));
+            cw[ax][q] = w;
+        }
+    }
+    nt flat = nt_reshape(vol, 1, (int64_t[]){N * C * S});
+    nt base = nt_add(nt_mul(nt_reshape(nt_arange(N), 3, (int64_t[]){N, 1, 1}), ici(C * S)),
+                     nt_mul(nt_reshape(nt_arange(C), 3, (int64_t[]){1, C, 1}), ici(S)));   /* [N][C][1] */
+    nt out = nullptr;
+    for (int q = 0; q < 8; q++) {
+        const int qz = q >> 2, qy = (q >> 1) & 1, qx = q & 1;
+        nt sp = nt_add(nt_mul(nt_add(nt_mul(co[0][qz], ici(lim[1])), co[1][qy]), ici(lim[2])), co[2][qx]);   /* [N][1][P] */
+        nt term = nt_mul(nt_gather(flat, nt_add(base, sp)), nt_mul(cw[0][qz], nt_mul(cw[1][qy], cw[2][qx])));
+        out = out ? nt_add(out, term) : term;
+    }
+    return out;
+}

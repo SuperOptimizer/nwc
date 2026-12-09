@@ -264,8 +264,8 @@ static void cu_precompile(const char *path, struct __mcuda_module *m, int nkern)
 /* generated CPU kernels take their math from this program through a table (emit.c) */
 #include <math.h>
 struct nwc_libm { float (*expf)(float), (*logf)(float), (*sqrtf)(float), (*tanhf)(float), (*sinf)(float), (*cosf)(float),
-    (*floorf)(float), (*truncf)(float), (*rintf)(float); };
-static const struct nwc_libm libm = {expf, logf, sqrtf, tanhf, sinf, cosf, floorf, truncf, rintf};
+    (*floorf)(float), (*truncf)(float), (*rintf)(float), (*erff)(float); };
+static const struct nwc_libm libm = {expf, logf, sqrtf, tanhf, sinf, cosf, floorf, truncf, rintf, erff};
 
 static int backend = -1;
 static jprog **tab;

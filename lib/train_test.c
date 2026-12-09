@@ -1,6 +1,7 @@
 /* Training end to end on the reference: a small MLP learns two interleaved spirals; AdamW and SGD against hand-computed steps. */
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "../src/nwc.h"
 #include "../third_party/ultra/fp.h"
 
@@ -94,6 +95,33 @@ static int test_adamw_exact(void)
     return bad;
 }
 NWC_TEST(adamw_exact);
+
+/* AdamW of a parameter of 2^22 elements: the update is a map past the GPU's unrolled-map threshold, its moments extra outputs
+   (once never stored there: the moments stayed whatever the memory held, the winding model's 480^2 x 27 weights went NaN) */
+static int test_adamw_big(void)
+{
+    enum { N = 1 << 22 };
+    nt p = nt_param("pbig", 1, (int64_t[]){N});
+    float *gv = malloc(sizeof(float) * N), *got = malloc(sizeof(float) * N), *m = malloc(sizeof(float) * N), *v = malloc(sizeof(float) * N);
+    for (int i = 0; i < N; i++) gv[i] = (float)sin(0.001 * i), got[i] = (float)cos(0.003 * i);
+    nt_param_set(p, got);
+    nt_opt o;
+    nt_opt_init(&o, NT_ADAMW, 1, &p);
+    o.lr = 0.1, o.wd = 0.01;
+    nt_step_begin();
+    nt g = nt_input(NT_F32, 1, (int64_t[]){N}, gv);
+    nt_opt_step(&o, &g);
+    nt_step_end();
+    nt_param_get(o.m[0], m), nt_param_get(o.v[0], v);
+    int64_t bad = 0;
+    for (int i = 0; i < N; i++)
+        bad += !fp_le(fabs(m[i] - 0.1 * gv[i]), 1e-6) || !fp_le(fabs(v[i] - 0.001 * (double)gv[i] * gv[i]), 1e-7);
+    if (bad) printf("  %lld of %d moments wrong\n", (long long)bad, N);
+    nt_opt_free(&o);
+    free(gv), free(got), free(m), free(v);
+    return bad != 0;
+}
+NWC_TEST(adamw_big);
 
 /* two Muon steps on a 2x3 matrix (plus an AdamW-fallback bias) against the formula in double: ufsm nn_muon / nn_opt.cu
    (nesterov momentum, Frobenius normalise, 5 Newton-Schulz iterations 3.4445 / -4.7750 / 2.0315, decoupled wd, sqrt(max(1, Co/K))) */
