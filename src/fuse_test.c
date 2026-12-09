@@ -82,7 +82,7 @@ static int test_fuse_counts(void)
     printf("  kernels %d -> %d, loss %.6f / %.6f, max rel diff %.1e\n", k0, k1, l0, l1, e);
     return e > 1e-5 || k1 > k0 - 2 * NP;
 }
-NWC_TEST_F(fuse_counts, NWC_T_QUICK);
+NWC_TEST_F(fuse_counts, NWC_T_QUICK | NWC_T_PLAIN);   /* (fusion's counts, in f32: a stored format adds its own kernels) */
 
 /* an elementwise tree over more tensors than a kernel's arguments hold (NWC_KSLOTS): a sum of 600 inputs and the squared norm
    of 600 (a gradient norm over every parameter) are cut into kernels that each fit, and equal the reference */

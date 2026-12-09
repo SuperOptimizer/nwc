@@ -222,4 +222,4 @@ static int test_plan_recompute_dgrad(void)
     for (int i = 0; i < 3 * NL; i++) free(ref[i]), free(got[i]);
     return bad;
 }
-NWC_TEST_F(plan_recompute_dgrad, NWC_T_QUICK);
+NWC_TEST_F(plan_recompute_dgrad, NWC_T_QUICK | NWC_T_PLAIN);   /* (the planner's choices, in f32: under fp8 / mx4 the data-gradient convs are another kind) */
