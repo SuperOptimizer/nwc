@@ -31,12 +31,22 @@ F unsigned nwc_enc_e4m3(float x) {
     const uint32_t q = m >> sh, rem = m & ((1u << sh) - 1u), half = 1u << (sh - 1);
     return s | (q + (rem > half || (rem == half && (q & 1u))));
 }
+#if defined(NWC_HW_CODEC) && defined(__CUDA_ARCH__)
+/* (sm_80 / sm_86: the code's bits as an f16's, exponent bias 15 against 7, so times 2^8: exact, subnormals too; branch free) */
+F float nwc_dec_e4m3(unsigned b) {
+    float r;
+    asm("{ .reg .b16 t; cvt.u16.u32 t, %1; cvt.f32.f16 %0, t; }" : "=f"(r) : "r"((b & 0x80u) << 8 | (b & 0x7fu) << 7));
+    r *= 256.0f;
+    return (b & 0x7fu) == 0x7fu ? nwc_float(0x7fc00000u | (b & 0x80u) << 24) : r;
+}
+#else
 F float nwc_dec_e4m3(unsigned b) {
     const uint32_t e = (b >> 3) & 15u, m = b & 7u, s = (b & 0x80u) << 24;
     if ((b & 0x7fu) == 0x7fu) return nwc_float(0x7fc00000u | s);
     if (e) return nwc_float(s | (e + 120u) << 23 | m << 20);
     return nwc_float(s | nwc_bits((float)m * 0x1p-9f));
 }
+#endif
 #endif
 /* the uniform of a stochastically rounded element: 24 bits of its hash, exact in float */
 F float nwc_sr_u(uint64_t seed, uint64_t i) { return (float)(nwc_hash(seed, i) >> 40) * 0x1p-24f; }

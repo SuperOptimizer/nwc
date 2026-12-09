@@ -123,6 +123,21 @@ static int wino_default(const dplan *c)
     return c->Ci >= 64 && c->Co >= 64;
 }
 
+/* Ada: the defaults the tuner moved to on an RTX 4090 (convbench 64^3 / 128^3 x 16..128 channels) that held on the nets
+   (docs/internals.md, GPU architectures), the variant's starting point there; on an RTX A5000 (sm_86) the tuner kept sm_120's
+   but for the weight gradient's voxel chunks, neutral on the nets, so Ampere keeps them all. 0 sm_120 (or NWC_ARCH_TILES=0),
+   1 Ampere, 2 Ada */
+static int sm8x(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("NWC_ARCH_TILES");
+        const int a = nwc_gpu_arch();
+        v = (e && !strcmp(e, "0")) || a >= 1200 ? 0 : a >= 890 ? 2 : 1;
+    }
+    return v;
+}
+
 static void plan(const kern *k, dplan *c)
 {
     memset(c, 0, sizeof *c);
@@ -179,6 +194,10 @@ static void plan(const kern *k, dplan *c)
     if (c->wino) {
         c->BM = c->Co <= 16 ? 16 : c->Co <= 32 ? 32 : 64;
         c->TZ = 2, c->CK = 16;
+        if (sm8x() == 2) {   /* (Winograd at 64 and 128 channels: 4 output planes a block and the staging double buffered, +5-9 %) */
+            c->TZ = 4;
+            if (!dv[3]) c->ST = 2;
+        }
         if (dv[6]) c->BM = dv[6];
         if (dv[0]) c->TZ = dv[0];
         if (dv[2]) c->CK = dv[2];
@@ -212,6 +231,9 @@ static void plan(const kern *k, dplan *c)
         c->Cip = c->mx ? rup(c->Ci, c->CK) : c->sp ? rup(c->Ci, 32) : rup(c->Ci, c->CK), c->Cop = rup(c->Co, c->BM);
         c->TZ = c->BM == 16 && c->CK == 16 ? 8 : 4;
         c->WM = c->BM == 64 ? 2 : 1;
+        /* (16 channels: 2 planes a block, +16-26 % in convbench, -15 % on the nets' 16-channel convs. Two warps along m at 32
+           channels won 5-15 % in convbench but lost 40 % on ultra's 32 x 32 convs with their fused GN statistics: not taken) */
+        if (sm8x() == 2 && !c->mx && !c->sp && c->BM == 16 && c->CK == 16) c->TZ = 2;
         int nw = 8;
         if (c->O[0] == 1) c->TZ = 1, nw = 4 * c->WM;   /* depth 1 (a 2D conv, graph.c nt_conv): no z rows to waste */
         if (dv[6]) c->BM = dv[6];
@@ -241,6 +263,7 @@ static void plan(const kern *k, dplan *c)
         c->Cop = rup(c->Co, c->BM);
     } else if (c->bf) {
         c->MT = c->Co <= 16 ? 1 : 2, c->NT = c->Ci <= 8 ? 1 : 2, c->TZ = c->O[0] == 1 ? 1 : 4;
+        if (sm8x() == 2 && c->Ci <= 32) c->NT = 1;   /* (one 8-channel n tile a warp at 16 and 32 input channels: +40-90 %) */
         /* few taps (a space-to-depth's 2^3: 4 warps) and many input channels: wider n tiles (256 -> 64 at 64^3 2.3x faster;
            at 3^3 they are slower) */
         if (KD * KH <= 4 && c->Ci >= 128) c->NT = 4;
@@ -302,7 +325,9 @@ static void plan(const kern *k, dplan *c)
         c->smem = c->sbuf * (size_t)c->ST;
         if (!dv[4]) c->MB = c->bf ? 2 : c->smem > 50000 ? 1 : 2;
         const int64_t cb = c->cbm * cdiv(c->Ci, c->BN);
-        int64_t ch = cdiv((dv[7] ? dv[7] : 4) * sms(), cb);
+        /* (Ada: half the voxel chunks, fewer atomics, -17 % on the nets' weight gradients; the RTX A5000's tuner picks it too, but
+           on its nets it was neutral) */
+        int64_t ch = cdiv((dv[7] ? dv[7] : sm8x() == 2 ? 2 : 4) * sms(), cb);
         ch = ch < 1 ? 1 : ch > c->ntile ? c->ntile : ch;
         c->tpc = cdiv(c->ntile, ch);
         c->chunks = cdiv(c->ntile, c->tpc);
