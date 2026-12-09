@@ -167,7 +167,14 @@ uint64_t nwc_hash(uint64_t seed, uint64_t i);
 void nwc_ref_quant_store(const nt_node *q, const double *x, double *o);   /* x stored as the OP_QUANT q (a[0..2]) stores it */
 double nwc_quant(double v, int fmt);   /* one value to bf16, f16, e4m3 or e5m2 (round to nearest) */
 
-/* tests: NWC_TEST(name) after "static int test_name(void)" (0 = pass, NWC_SKIP = skipped, prints why) */
+/* tests: NWC_TEST(name) after "static int test_name(void)" (0 = pass, NWC_SKIP = skipped, prints why); NWC_TEST_F(name,
+   flags) with NWC_T_* (main.c run_tests: each test a process of its own, several at once under -j) */
 #define NWC_SKIP 77
-typedef struct { const char *name; int (*fn)(void); } nwc_test;
-#define NWC_TEST(n) __attribute__((used, section("nwc_tests"))) static const nwc_test nwc_test_##n = {#n, test_##n}
+enum {
+    NWC_T_SOLO = 1,    /* runs with no other test beside it (many processes, wall-clock timing, much memory) */
+    NWC_T_TUNE = 2,    /* tests the tuner or the schedule search: NWC_TUNE / NWC_SEARCH left as the user set them (others: 0) */
+    NWC_T_QUICK = 4,   /* in `nwc test --quick`, the inner-loop tier */
+};
+typedef struct { const char *name; int (*fn)(void); int flags; } nwc_test;
+#define NWC_TEST_F(n, f) __attribute__((used, section("nwc_tests"))) static const nwc_test nwc_test_##n = {#n, test_##n, f}
+#define NWC_TEST(n) NWC_TEST_F(n, 0)

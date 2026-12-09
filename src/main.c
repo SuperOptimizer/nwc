@@ -3,7 +3,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include "nwc.h"
+#include "jit.h"
 #include "../third_party/ultra/fp.h"
 #include "net.h"
 
@@ -13,27 +19,253 @@ extern const nwc_test __start_nwc_tests[], __stop_nwc_tests[];
 
 static int cmp_test(const void *a, const void *b) { return strcmp(((const nwc_test *)a)->name, ((const nwc_test *)b)->name); }
 
+/* `nwc test [-j N] [--quick] [name...]`: each test a process of its own (forked; its own process group, TMPDIR and deadline),
+   up to N at once (default: the cores on the CPU, 4 on the GPU; NWC_TEST_J), its output kept and printed whole, in name
+   order. NWC_T_SOLO tests run with nothing beside them. Tests not flagged NWC_T_TUNE run with NWC_TUNE=0 and NWC_SEARCH=0
+   unless those are set. NWC_TEST_TIMEOUT (s, default 1200) is each test's deadline. -j 1 shows the output as it comes;
+   NWC_TEST_FORK=0 runs the tests in this process, one after another (a debugger). At the end: the slowest tests and where
+   the time went (nwc_jt: mcc, the precompile workers' ptxas, tuning, the schedule search, first runs). Each test's wall time
+   is kept in <cache>/test-times, and the longest start first the next time. */
+typedef struct { int done, rc, sig; double wall; nwc_jt_t jt; } tres;
+typedef struct { const nwc_test *t; double hist, t0; pid_t pid; int out, solo, fin; char tmp[600]; } trun;
+
+static void rmtree(const char *d)
+{
+    DIR *D = opendir(d);
+    if (D) {
+        struct dirent *e;
+        char p[1200];
+        while ((e = readdir(D)))
+            if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) {
+                snprintf(p, sizeof p, "%s/%s", d, e->d_name);
+                struct stat st;
+                if (!lstat(p, &st) && S_ISDIR(st.st_mode)) rmtree(p);
+                else unlink(p);
+            }
+        closedir(D);
+    }
+    rmdir(d);
+}
+static volatile sig_atomic_t stop;
+static void on_int(int s) { (void)s, stop = 1; }
+
+static void print_out(trun *r, const tres *x, int stream)
+{
+    if (!stream) {
+        printf("%s\n", r->t->name);
+        fflush(stdout);
+        if (r->out >= 0) {
+            char b[65536];
+            ssize_t k;
+            lseek(r->out, 0, SEEK_SET);
+            while ((k = read(r->out, b, sizeof b)) > 0) fwrite(b, 1, (size_t)k, stdout);
+        }
+    }
+    if (r->out >= 0) close(r->out), r->out = -1;
+    printf("  (%.2f s)\n", x->wall);
+    if (!x->done) {
+        if (x->sig == -1) printf("  TIMEOUT\n");
+        else if (x->sig) printf("  CRASH (signal %d)\n", x->sig);
+        printf("  FAIL\n");
+    } else if (x->rc == NWC_SKIP) printf("  SKIP\n");
+    else if (x->rc) printf("  FAIL\n");
+    fflush(stdout);
+}
+
+static void start(trun *r, tres *x, int jobs, int gpu, int stream, const char *td)
+{
+    snprintf(r->tmp, sizeof r->tmp, "%s/nwc-test-%s-XXXXXX", td, r->t->name);
+    if (!mkdtemp(r->tmp)) r->tmp[0] = 0;
+    if (stream) printf("%s\n", r->t->name);
+    else {
+        char op[700];
+        snprintf(op, sizeof op, "%s/nwc-test-out-XXXXXX", td);
+        if ((r->out = mkstemp(op)) >= 0) unlink(op);
+    }
+    fflush(stdout), fflush(stderr);
+    r->t0 = nwc_wall();
+    const pid_t pid = fork();
+    if (pid == 0) {
+        setpgid(0, 0);
+        signal(SIGINT, SIG_DFL), signal(SIGTERM, SIG_DFL);
+        if (r->tmp[0]) setenv("TMPDIR", r->tmp, 1);
+        if (!(r->t->flags & NWC_T_TUNE)) setenv("NWC_TUNE", "0", 0), setenv("NWC_SEARCH", "0", 0);
+        if (jobs > 1 && !gpu) {   /* (the thread pools of the tests running share the cores) */
+            char th[16];
+            snprintf(th, sizeof th, "%d", nwc_cpus() / jobs > 4 ? nwc_cpus() / jobs : 4);
+            setenv("NWC_THREADS", th, 0);
+        }
+        if (r->out >= 0) dup2(r->out, 1), dup2(r->out, 2), close(r->out);
+        setvbuf(stdout, nullptr, _IONBF, 0);
+        const double t0 = nwc_wall();
+        const int rc = r->t->fn();
+        nt_free_all();
+        x->wall = nwc_wall() - t0, x->jt = nwc_jt, x->rc = rc, x->done = 1;
+        exit(rc == 0 ? 0 : rc == NWC_SKIP ? NWC_SKIP : 1);
+    }
+    if (pid < 0) perror("nwc test: fork");
+    else setpgid(pid, pid);
+    r->pid = pid > 0 ? pid : 0, r->fin = pid < 0;
+}
+
 static int run_tests(int argc, char **argv)
 {
     const size_t n = (size_t)(__stop_nwc_tests - __start_nwc_tests);
     nwc_test t[n ? n : 1];
     memcpy(t, __start_nwc_tests, n * sizeof *t);
     qsort(t, n, sizeof *t, cmp_test);
-    int fail = 0, ran = 0, skip = 0;
+    const char *bk = getenv("MCUDA_BACKEND"), *nb = getenv("NWC_BACKEND");
+    const int gpu = (bk && !strcmp(bk, "gpu")) || (nb && !strcmp(nb, "gpu"));
+    int jobs = getenv("NWC_TEST_J") ? atoi(getenv("NWC_TEST_J")) : 0, quick = 0, nn = 0;
+    char *names[argc + 1];
+    for (int k = 0; k < argc; k++) {
+        if (!strcmp(argv[k], "--quick")) quick = 1;
+        else if (!strncmp(argv[k], "-j", 2)) jobs = atoi(argv[k][2] ? argv[k] + 2 : k + 1 < argc ? argv[++k] : "0");
+        else names[nn++] = argv[k];
+    }
+    if (jobs <= 0) jobs = gpu ? 4 : nwc_cpus();
+    const int forked = !getenv("NWC_TEST_FORK") || strcmp(getenv("NWC_TEST_FORK"), "0");
+    const double tmo = getenv("NWC_TEST_TIMEOUT") ? atof(getenv("NWC_TEST_TIMEOUT")) : 1200;
+    trun *R = calloc(n ? n : 1, sizeof *R);
+    int nr = 0;
     for (size_t i = 0; i < n; i++) {
-        int want = argc == 0;
-        for (int k = 0; k < argc; k++) want |= !strcmp(argv[k], t[i].name);
-        if (!want) continue;
-        printf("%s\n", t[i].name);
-        fflush(stdout);
-        const int r = t[i].fn();
-        nt_free_all();
-        ran++;
-        if (r == NWC_SKIP) skip++, printf("  SKIP\n");
-        else if (r) fail++, printf("  FAIL\n");
+        int want = nn == 0 && (!quick || t[i].flags & NWC_T_QUICK);
+        for (int k = 0; k < nn; k++) want |= !strcmp(names[k], t[i].name);
+        if (want) R[nr].t = &t[i], R[nr].out = -1, R[nr].solo = !!(t[i].flags & NWC_T_SOLO), nr++;
+    }
+    for (int k = 0; k < nn; k++) {
+        int found = 0;
+        for (size_t i = 0; i < n && !found; i++) found = !strcmp(names[k], t[i].name);
+        if (!found) return fprintf(stderr, "nwc test: no test named %s\n", names[k]), 2;
+    }
+    if (jobs > nr) jobs = nr > 0 ? nr : 1;
+    tres *X = mmap(nullptr, sizeof *X * (size_t)(nr ? nr : 1), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (X == MAP_FAILED) return perror("nwc test: mmap"), 1;
+    char hp[1100];   /* the previous run's times: the longest start first */
+    snprintf(hp, sizeof hp, "%s/test-times", nwc_cache_dir());
+    FILE *hf = fopen(hp, "r");
+    if (hf) {
+        char nm[256];
+        double w;
+        while (fscanf(hf, "%255s %lf", nm, &w) == 2)
+            for (int i = 0; i < nr; i++)
+                if (!strcmp(R[i].t->name, nm)) R[i].hist = w;
+        fclose(hf);
+    }
+    int *ord = malloc(sizeof *ord * (size_t)(nr ? nr : 1));   /* the start order: solo tests, then the rest longest first */
+    for (int i = 0; i < nr; i++) ord[i] = i;
+    for (int i = 1; i < nr; i++)
+        for (int k = i; k > 0; k--) {
+            const trun *a = &R[ord[k - 1]], *b = &R[ord[k]];
+            if (a->solo > b->solo || (a->solo == b->solo && a->hist >= b->hist)) break;
+            const int s = ord[k];
+            ord[k] = ord[k - 1], ord[k - 1] = s;
+        }
+    const char *td = getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+    const int stream = jobs == 1;
+    int next = 0, running = 0, printed = 0, solo_on = 0;
+    struct sigaction sa = {0}, oi, ot;
+    sa.sa_handler = on_int;
+    sigaction(SIGINT, &sa, &oi), sigaction(SIGTERM, &sa, &ot);
+    const double T0 = nwc_wall();
+    while (printed < nr && !stop) {
+        while (next < nr && running < jobs && !solo_on && !(R[ord[next]].solo && running)) {
+            const int i = ord[next++];
+            trun *r = &R[i];
+            if (!forked) {   /* in this process */
+                printf("%s\n", r->t->name);
+                fflush(stdout);
+                memset(&nwc_jt, 0, sizeof nwc_jt);
+                const double t0 = nwc_wall();
+                X[i].rc = r->t->fn();
+                nt_free_all();
+                X[i].wall = nwc_wall() - t0, X[i].jt = nwc_jt, X[i].done = 1, r->fin = 1;
+                continue;
+            }
+            start(r, &X[i], jobs, gpu, stream, td);
+            if (r->pid) running++, solo_on = r->solo;
+        }
+        if (running) {
+            int st = 0;
+            const pid_t p = waitpid(-1, &st, WNOHANG);
+            if (p <= 0) {
+                const double now = nwc_wall();
+                for (int i = 0; i < nr; i++)
+                    if (R[i].pid > 0 && X[i].sig != -1 && now - R[i].t0 > tmo) kill(-R[i].pid, SIGKILL), X[i].sig = -1;
+                usleep(10000);
+            } else
+                for (int i = 0; i < nr; i++)
+                    if (R[i].pid == p) {
+                        kill(-p, SIGKILL);   /* (whatever it left behind: net children, precompile workers) */
+                        if (!X[i].done) {
+                            X[i].wall = nwc_wall() - R[i].t0;
+                            if (X[i].sig != -1) X[i].sig = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
+                        }
+                        if (R[i].tmp[0]) rmtree(R[i].tmp);
+                        R[i].pid = 0, R[i].fin = 1, running--;
+                        if (R[i].solo) solo_on = 0;
+                    }
+        }
+        while (printed < nr && R[printed].fin) print_out(&R[printed], &X[printed], stream || !forked), printed++;
+    }
+    if (stop)
+        for (int i = 0; i < nr; i++)
+            if (R[i].pid > 0) kill(-R[i].pid, SIGKILL), waitpid(R[i].pid, nullptr, 0), rmtree(R[i].tmp);
+    sigaction(SIGINT, &oi, nullptr), sigaction(SIGTERM, &ot, nullptr);
+    const double T = nwc_wall() - T0;
+    int fail = 0, skip = 0;
+    const int ran = printed;
+    nwc_jt_t S = {0};
+    double sw = 0;
+    for (int i = 0; i < ran; i++) {
+        if (!X[i].done || (X[i].rc && X[i].rc != NWC_SKIP)) fail++;
+        else if (X[i].rc == NWC_SKIP) skip++;
+        const nwc_jt_t *j = &X[i].jt;
+        S.mcc += j->mcc, S.pre += j->pre, S.tgemm += j->tgemm, S.tconv += j->tconv, S.srch += j->srch, S.first += j->first;
+        S.nmcc += j->nmcc, S.nccache += j->nccache, S.nprek += j->nprek;
+        sw += X[i].wall;
+    }
+    if (ran > 1) {   /* the slowest, and where the time went (tuning and the search include their own compiles) */
+        int *s = malloc(sizeof *s * (size_t)ran);
+        for (int i = 0; i < ran; i++) s[i] = i;
+        for (int i = 1; i < ran; i++)
+            for (int k = i; k > 0 && X[s[k - 1]].wall < X[s[k]].wall; k--) {
+                const int q = s[k];
+                s[k] = s[k - 1], s[k - 1] = q;
+            }
+        printf("slowest (s)          wall    mcc  ptxas   tune search  first\n");
+        for (int q = 0; q < ran && q < 10; q++) {
+            const tres *x = &X[s[q]];
+            printf("  %-18.18s %6.1f %6.1f %6.1f %6.1f %6.1f %6.1f\n", R[s[q]].t->name, x->wall, x->jt.mcc, x->jt.pre, x->jt.tgemm + x->jt.tconv,
+                   x->jt.srch, x->jt.first);
+        }
+        printf("  %-18s %6.1f %6.1f %6.1f %6.1f %6.1f %6.1f\n", "sum", sw, S.mcc, S.pre, S.tgemm + S.tconv, S.srch, S.first);
+        printf("  %.1f s elapsed at -j %d; mcc %ld runs, %ld cached; %ld kernels to ptxas\n", T, forked ? jobs : 1, S.nmcc, S.nccache, S.nprek);
+        free(s);
+    }
+    if (forked && ran && !stop) {   /* the times, for the next run's order (others' kept) */
+        char tp[1200];
+        FILE *f = nwc_cache_wopen(hp, tp, sizeof tp);
+        if (f) {
+            for (size_t i = 0; i < n; i++) {
+                double w = -1;
+                for (int k = 0; k < nr; k++)
+                    if (R[k].t == &t[i]) w = k < ran ? X[k].wall : R[k].hist;
+                if (w < 0) {   /* (not run now: its time from the file) */
+                    hf = fopen(hp, "r");
+                    char nm[256];
+                    double v;
+                    while (hf && fscanf(hf, "%255s %lf", nm, &v) == 2)
+                        if (!strcmp(nm, t[i].name)) w = v;
+                    if (hf) fclose(hf);
+                }
+                if (w > 0) fprintf(f, "%s %.2f\n", t[i].name, w);
+            }
+            nwc_cache_wclose(f, tp, hp);
+        }
     }
     printf("%d tests: %d passed, %d failed, %d skipped\n", ran, ran - fail - skip, fail, skip);
-    return fail ? 1 : ran && skip == ran ? 3 : 0;
+    return stop ? 130 : fail ? 1 : ran && skip == ran ? 3 : 0;
 }
 
 int main(int argc, char **argv)
@@ -59,7 +291,7 @@ int main(int argc, char **argv)
         return 1;
     }
     if (argc >= 2 && !strcmp(argv[1], "rulegen")) return nwc_rulegen(argc - 2, argv + 2);
-    fprintf(stderr, "usage: nwc test [name...]\n"
+    fprintf(stderr, "usage: nwc test [-j N] [--quick] [name...]\n"
                     "       nwc rulegen [k] [out]                     generate + verify graphopt rules\n"
                     "       nwc coord HOST:PORT [STATE_DIR]          the multi-node coordinator\n"
                     "       nwc jobs HOST:PORT add CMD... | list      the coordinator's job queue\n"

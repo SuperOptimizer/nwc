@@ -78,6 +78,7 @@ static const char *cache_dir(void)
     if (mkdir(d, 0755) && errno != EEXIST) nwc_fail("cannot make the cache directory %s", d);
     return d;
 }
+const char *nwc_cache_dir(void) { return cache_dir(); }
 
 /* A child started without copying this process: fork() copies the page tables, and a process holding a CUDA context
    (gigabytes of mappings) took tens of milliseconds a fork, with the parent waiting, for each of hundreds of compiles. The
