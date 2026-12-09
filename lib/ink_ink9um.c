@@ -476,8 +476,16 @@ static double train9(ink_model *m, const float *x, const float *y, const float *
     nt_grad(loss, n, P, G);
     nt coef = nt_const(1);
     if (c->clip > 0) {
-        nt sq = nt_sum_all(nt_square(G[0]));
-        for (int i = 1; i < n; i++) sq = nt_add(sq, nt_sum_all(nt_square(G[i])));
+        /* the squared norms gathered 32 at a time (one kernel may touch at most 256 buffers) */
+        nt part[64], sq = nullptr;
+        int np = 0;
+        for (int i0 = 0; i0 < n; i0 += 32) {
+            nt e[32];
+            const int k = n - i0 < 32 ? n - i0 : 32;
+            for (int i = 0; i < k; i++) e[i] = ink_rs(nt_sum_all(nt_square(G[i0 + i])), 1, (int64_t)1);
+            part[np++] = nt_sum_all(nt_concat(k, e, 0));
+        }
+        for (int i = 0; i < np; i++) sq = sq ? nt_add(sq, part[i]) : part[i];
         coef = nt_clamp(nt_muls(nt_recip(nt_adds(nt_sqrt(sq), 1e-6)), c->clip), -HUGE_VAL, 1);
     }
     for (int i = 0; i < n; i++) {
