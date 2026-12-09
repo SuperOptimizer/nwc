@@ -1674,7 +1674,8 @@ void nwc_gemm_grid(const kern *k, const gcfg *c, unsigned grid[3], unsigned bloc
 {
     grid[0] = (unsigned)((k->gn + c->bn - 1) / c->bn), grid[1] = (unsigned)((k->gm + c->bm - 1) / c->bm), grid[2] = (unsigned)(k->gb * c->split);
     if (k->gb * c->split > 65535) grid[0] *= grid[2], grid[2] = 1;   /* (gridDim.z stops at 65535: batch x split folded into x) */
-    block[0] = c->prec == GP_F32 ? (unsigned)((c->bm / c->tm) * (c->bn / c->tn)) : (unsigned)(32 * c->tm * c->tn), block[1] = block[2] = 1;
+    block[0] = c->prec == GP_F32 ? (unsigned)((c->bm / c->tm) * (c->bn / c->tn)) : c->prec == GP_TC5 ? (unsigned)(32 * (c->tm + 1))
+                                                                                    : (unsigned)(32 * c->tm * c->tn), block[1] = block[2] = 1;
 }
 
 /* a GEMM's deterministic split-K (emit_cu_gemm_body): its part slot (lower.c), counters for the most output tiles any
@@ -1720,104 +1721,145 @@ static void gemm_finish(sbuf *b, const jprog *p, const kern *k, const gcfg *c, i
         sb(b, "            b%d[t%d] = a;\n        }\n    }\n", k->out, k->gout);
     } else sb(b, "    }\n");
 }
-/* the pipelined bf16 GEMM on tcgen05: the registers of a k tile into shared memory in the canonical K-major layout */
-static void ld_store2t(sbuf *b, const ldop *o, const char *dst)
+/* an operand read straight from its slot (tc5_direct): element (v0, row, k) at c0 + bs v0 + ld row + k of slot s, f32 or bf16 */
+typedef struct { int s, bf; int64_t c0, bs, ld; } t5dir;
+/* e as a sum of integer multiples of variables 0..3 and a constant (co[v], *c); 0 if it is not one */
+static int t5_lin(const xpool *p, int e, int64_t m, int64_t co[4], int64_t *c)
 {
-    for (int j = 0; j < o->cnt; j += 2) {
-        sb(b, "        {\n");
-        ld_rk(b, o, j, 12);
-        sb(b, "            uint32_t u; asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(u) : \"f\"(r%s_%d), \"f\"(r%s_%d));\n", o->tag, j + 1, o->tag, j);
-        sb(b, "            *(uint32_t *)&%s[T5O(rr, kk)] = u;\n        }\n", dst);
-    }
+    const xn *x = &p->x[e];
+    if (x->k == X_CI) return *c += m * x->i, 1;
+    if (x->k == X_VAR) return x->a < 4 ? (co[x->a] += m, 1) : 0;
+    if (x->k != X_BIN || x->ty != TY_I) return 0;
+    if (x->op == B_ADD) return t5_lin(p, x->a, m, co, c) && t5_lin(p, x->b, m, co, c);
+    if (x->op == B_SUB) return t5_lin(p, x->a, m, co, c) && t5_lin(p, x->b, -m, co, c);
+    if (x->op == B_MUL && p->x[x->b].k == X_CI) return t5_lin(p, x->a, m * p->x[x->b].i, co, c);
+    if (x->op == B_MUL && p->x[x->a].k == X_CI) return t5_lin(p, x->b, m * p->x[x->a].i, co, c);
+    return 0;
 }
-/* bf16 on the 5th-generation tensor cores (sm_100a / sm_103a, GP_TC5): a 128 x BN tile a block of 4 warps, the sums in tensor
-   memory (BN columns: lane = row), one thread issuing tcgen05.mma (M 128, N BN, K 16) from shared memory described by
-   descriptors. The operands staged as the other kernels do (their expressions, rounded to bf16), into two buffers in the
-   canonical K-major layout without swizzle (core matrices of 8 rows x 16 bytes: (row / 8, k / 8) at ((row / 8) BK / 8 + k / 8)
-   128 bytes; LBO 128, SBO BK 16); a buffer is written again once its mmas are done (tcgen05.commit -> mbarrier). The
-   epilogue: warp w reads lanes 32 w .. (tcgen05.ld 32x32b, 32 columns a load), one row a thread. */
+/* the operand root (row variable rv, the other operand's ov) a load of an f32 or bf16 slot along k (unit stride), its rows and
+   batches 16-byte aligned, k a multiple of 8 (a 16-byte chunk of 8 values is in the k range or out of it): NWC_TC5D=0 never */
+static int tc5_direct(const jprog *p, const kern *k, int root, int rv, int ov, t5dir *d)
+{
+    const char *e = getenv("NWC_TC5D");
+    const xn *x = &k->p.x[root];
+    if ((e && !strcmp(e, "0")) || x->k != X_LOAD || k->gk % 8) return 0;
+    const jslot *q = &p->slot[x->a];
+    if (q->dt != NT_F32 && (int)q->dt != ST_BF16) return 0;
+    int64_t co[4] = {0, 0, 0, 0}, c = 0;
+    if (!t5_lin(&k->p, x->b, 1, co, &c) || co[3] != 1 || co[ov] || c < 0 || co[0] < 0 || co[rv] < 0) return 0;
+    const int es = q->dt == NT_F32 ? 4 : 2;
+    if ((c * es) % 16 || (co[0] * es) % 16 || (co[rv] * es) % 16) return 0;
+    /* every element of the operand's range in the slot */
+    if (c + co[0] * (k->gb - 1) + co[rv] * ((rv == 1 ? k->gm : k->gn) - 1) + k->gk > q->numel) return 0;
+    *d = (t5dir){x->a, es == 2, c, co[0], co[rv]};
+    return 1;
+}
+/* a direct operand's 16-byte chunks of one k tile into stage buffer dst (rows x 64 bf16, the 128-byte swizzle): chunk c of the
+   tile is row c / 8, k chunk c % 8, a thread's every NPT-th; bf16 by cp.async (zeros outside the operand), f32 two 16-byte loads
+   rounded to bf16 */
+static void tc5_dload(sbuf *b, const t5dir *d, int rows, int npt, const char *row0, int64_t rext, const char *dst)
+{
+    const int n = rows * 8 / npt;
+    sb(b, "        for (int i_ = 0; i_ < %d; i_++) {\n", n);
+    sb(b, "            const int c_ = threadIdx.x + i_ * %d, r_ = c_ >> 3, q_ = c_ & 7;\n", npt);
+    sb(b, "            const int64_t row_ = %s + r_, kk_ = k0 + q_ * 8;\n            const int ok_ = row_ < %lldll && kk_ < kend;\n", row0, (long long)rext);
+    sb(b, "            const uint32_t d_ = %s + (uint32_t)(r_ * 128 + ((q_ ^ (r_ & 7)) << 4));\n", dst);
+    sb(b, "            const int64_t o_ = ok_ ? %lldll + v0 * %lldll + row_ * %lldll + kk_ : 0;\n", (long long)d->c0, (long long)d->bs, (long long)d->ld);
+    if (d->bf)
+        sb(b, "            asm volatile(\"cp.async.cg.shared.global [%%0], [%%1], 16, %%2;\" :: \"r\"(d_), \"l\"((const uint16_t *)b%d + o_), \"r\"(ok_ ? 16 : 0) : \"memory\");\n", d->s);
+    else {
+        sb(b, "            float4 x_ = make_float4(0.f, 0.f, 0.f, 0.f), y_ = x_;\n");
+        sb(b, "            if (ok_) { x_ = *(const float4 *)((const float *)b%d + o_); y_ = *(const float4 *)((const float *)b%d + o_ + 4); }\n", d->s, d->s);
+        sb(b, "            uint32_t u0_, u1_, u2_, u3_;\n");
+        sb(b, "            asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(u0_) : \"f\"(x_.y), \"f\"(x_.x));\n");
+        sb(b, "            asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(u1_) : \"f\"(x_.w), \"f\"(x_.z));\n");
+        sb(b, "            asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(u2_) : \"f\"(y_.y), \"f\"(y_.x));\n");
+        sb(b, "            asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(u3_) : \"f\"(y_.w), \"f\"(y_.z));\n");
+        sb(b, "            asm volatile(\"st.shared.v4.b32 [%%0], {%%1, %%2, %%3, %%4};\" :: \"r\"(d_), \"r\"(u0_), \"r\"(u1_), \"r\"(u2_), \"r\"(u3_) : \"memory\");\n");
+    }
+    sb(b, "        }\n");
+}
+/* bf16 on the 5th-generation tensor cores (sm_100a / sm_103a, GP_TC5): a 128 x BN tile a block, the sums in tensor memory (BN
+   columns: lane = row). Warp specialised: NP warps (cfg tm) stage the operands into a ring of ST stages (cfg tn) of 64 k each, in
+   the K-major layout with the 128-byte swizzle (row r at r 128 bytes, its 16-byte chunk q at (q ^ r % 8) 16); warp NP's first
+   lane issues the tcgen05.mma (M 128, N BN, K 16; 4 a stage) and commits each stage to its `empty` mbarrier, which the stagers
+   wait for before they write it again; they arrive on its `full` one when it is written. An operand that is a plain load of an
+   f32 / bf16 slot along k (tc5_direct) moves in 16-byte chunks (bf16: cp.async, its arrival one stage later); any other is
+   computed element by element (its expression, rounded to bf16). The epilogue: the stagers read the sums (tcgen05.ld 32x32b:
+   warp w lanes 32 (w % 4) .., warps 4.. the second half of the columns). */
 static void emit_tc5(sbuf *b, const kern *k, const gcfg *c, int dsplit, const char *stor, const jprog *p)
 {
-    const int BM = 128, BN = c->bn, BK = c->bk, NT = 128, TB = (BM + BN) * BK;
+    const int BM = 128, BN = c->bn, BK = 64, NP = c->tm, NPT = 32 * NP, ST = c->tn, TB = (BM + BN) * BK * 2, NCOL = BN < 32 ? 32 : BN;
     const uint32_t idesc = 1u << 4 | 1u << 7 | 1u << 10 | (uint32_t)(BN >> 3) << 17 | (uint32_t)(BM >> 4) << 24;
-    sb(b, "#define T5O(rr, kk) ((((rr) >> 3) * %d + ((kk) >> 3)) * 64 + ((rr) & 7) * 8 + ((kk) & 7))\n", BK / 8);
-    sb(b, "    extern __shared__ __align__(1024) uint16_t t5s[];\n    __shared__ __align__(8) uint64_t t5bar[2];\n    __shared__ uint32_t t5tmem;\n");
+    t5dir da, db;
+    const int dA = tc5_direct(p, k, k->ga, 1, 2, &da), dB = tc5_direct(p, k, k->gbx, 2, 1, &db), cpa = (dA && da.bf) || (dB && db.bf);
+    sb(b, "#define T5SW(rr, kk) ((rr) * 64 + ((((kk) >> 3) ^ ((rr) & 7)) << 3) + ((kk) & 7))\n");
+    sb(b, "    extern __shared__ __align__(1024) uint8_t t5raw[];\n    __shared__ __align__(8) uint64_t t5full[%d], t5empty[%d], t5done;\n    __shared__ uint32_t t5tmem;\n", ST, ST);
+    sb(b, "    uint8_t *const t5s = (uint8_t *)(((uintptr_t)t5raw + 1023) & ~(uintptr_t)1023);\n");
     sb(b, "    const int t5w = threadIdx.x >> 5, t5l = threadIdx.x & 31;\n");
-    sb(b, "    const uint32_t t5s0 = (uint32_t)__cvta_generic_to_shared(t5s), t5b0 = (uint32_t)__cvta_generic_to_shared(t5bar);\n");
+    sb(b, "    const uint32_t t5s0 = (uint32_t)__cvta_generic_to_shared(t5s), t5f0 = (uint32_t)__cvta_generic_to_shared(t5full), "
+          "t5e0 = (uint32_t)__cvta_generic_to_shared(t5empty), t5d = (uint32_t)__cvta_generic_to_shared(&t5done);\n");
     sb(b, "    if (t5w == 0) {\n        asm volatile(\"tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%%0], %d;\" :: \"r\"((uint32_t)__cvta_generic_to_shared(&t5tmem)));\n"
-          "        asm volatile(\"tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;\");\n    }\n", BN < 32 ? 32 : BN);
-    sb(b, "    if (threadIdx.x == 0) {\n        asm volatile(\"mbarrier.init.shared::cta.b64 [%%0], 1;\" :: \"r\"(t5b0));\n"
-          "        asm volatile(\"mbarrier.init.shared::cta.b64 [%%0], 1;\" :: \"r\"(t5b0 + 8u));\n        asm volatile(\"fence.mbarrier_init.release.cluster;\");\n    }\n");
+          "        asm volatile(\"tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;\");\n    }\n", NCOL);
+    sb(b, "    if (threadIdx.x == 0) {\n        for (int i = 0; i < %d; i++) {\n", ST);
+    sb(b, "            asm volatile(\"mbarrier.init.shared::cta.b64 [%%0], %d;\" :: \"r\"(t5f0 + 8u * i));\n", NPT);
+    sb(b, "            asm volatile(\"mbarrier.init.shared::cta.b64 [%%0], 1;\" :: \"r\"(t5e0 + 8u * i));\n        }\n");
+    sb(b, "        asm volatile(\"mbarrier.init.shared::cta.b64 [%%0], 1;\" :: \"r\"(t5d));\n        asm volatile(\"fence.mbarrier_init.release.cluster;\");\n    }\n");
     sb(b, "    asm volatile(\"tcgen05.fence::before_thread_sync;\");\n    __syncthreads();\n    asm volatile(\"tcgen05.fence::after_thread_sync;\");\n");
-    sb(b, "    const uint32_t t5tm = t5tmem;\n    uint32_t t5ph = 0;\n    int t5buf = 0, t5it = 0;\n");
-    /* the wait for buffer x's mmas (its mbarrier's phase in bit x of t5ph) */
-    sb(b, "#define T5WAIT(X5_) do { uint32_t ok_; do asm volatile(\"{\\n .reg .pred p;\\n mbarrier.try_wait.parity.shared::cta.b64 p, [%%1], %%2;\\n selp.u32 %%0, 1, 0, p;\\n}\" : \"=r\"(ok_) : \"r\"(t5b0 + 8u * (uint32_t)(X5_)), \"r\"((t5ph >> (X5_)) & 1u) : \"memory\"); while (!ok_); t5ph ^= 1u << (X5_); } while (0)\n");
-    /* thread 0: the k tile in buffer x, BK / 16 mmas, then a commit to its mbarrier */
-    sb(b, "#define T5MMA(X5_, F5_) do { if (threadIdx.x == 0) { asm volatile(\"tcgen05.fence::after_thread_sync;\"); \\\n");
-    sb(b, "        const uint32_t sa_ = t5s0 + (uint32_t)(X5_) * %du, sb_ = sa_ + %du; \\\n", TB * 2, BM * BK * 2);
-    sb(b, "        for (int j_ = 0; j_ < %d; j_++) { \\\n", BK / 16);
-    sb(b, "            const uint64_t da_ = (uint64_t)(((sa_ + j_ * 256u) >> 4) & 0x3fffu) | 8ull << 16 | (uint64_t)%du << 32 | 1ull << 46; \\\n", BK);
-    sb(b, "            const uint64_t db_ = (uint64_t)(((sb_ + j_ * 256u) >> 4) & 0x3fffu) | 8ull << 16 | (uint64_t)%du << 32 | 1ull << 46; \\\n", BK);
-    sb(b, "            asm volatile(\"{\\n .reg .pred p;\\n setp.ne.b32 p, %%4, 0;\\n tcgen05.mma.cta_group::1.kind::f16 [%%0], %%1, %%2, %%3, p;\\n}\" :: \"r\"(t5tm), \"l\"(da_), \"l\"(db_), \"r\"(%uu), \"r\"((int)(!(F5_) || j_))); } \\\n", idesc);
-    sb(b, "        asm volatile(\"tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%%0];\" :: \"r\"(t5b0 + 8u * (uint32_t)(X5_))); } } while (0)\n");
+    sb(b, "    const uint32_t t5tm = t5tmem;\n    const int t5any = kbeg < kend;\n");
+    sb(b, "#define T5WAIT(A5_, P5_) do { uint32_t ok_; do asm volatile(\"{\\n .reg .pred p;\\n mbarrier.try_wait.parity.shared::cta.b64 p, [%%1], %%2;\\n selp.u32 %%0, 1, 0, p;\\n}\" : \"=r\"(ok_) : \"r\"(A5_), \"r\"((uint32_t)(P5_)) : \"memory\"); while (!ok_); } while (0)\n");
+    sb(b, "#define T5ARRIVE(A5_) asm volatile(\"mbarrier.arrive.shared::cta.b64 _, [%%0];\" :: \"r\"(A5_) : \"memory\")\n");
+    /* the stagers */
+    sb(b, "    if (threadIdx.x < %d) {\n", NPT);
     ldop la, lb;
-    ld_init(&la, k, k->ga, BM, BK, c->aord, NT, 1, "v1", "m0", k->gm, "a");
-    ld_init(&lb, k, k->gbx, BN, BK, c->bord, NT, 2, "v2", "n0", k->gn, "b");
-    const char *ep = getenv("NWC_GEMM_PIPE");
-    const int pipe = la.cnt && lb.cnt && la.cnt % 2 == 0 && lb.cnt % 2 == 0 && !(ep && !strcmp(ep, "0"));
-    char a0[64], b0[64];
-    if (pipe) {
-        la.pr = !la.lit, lb.pr = !lb.lit;
-        for (int j = 0; j < la.cnt; j++) sb(b, "    float ra_%d;\n", j);
-        for (int j = 0; j < lb.cnt; j++) sb(b, "    float rb_%d;\n", j);
-    }
-    ld_pre(b, &la), ld_pre(b, &lb);
-    if (pipe) {
-        sb(b, "    {\n        const int64_t k0 = kbeg;\n");
-        ld_loop(b, &la, "            ra_%d = val;\n", 1);
-        ld_loop(b, &lb, "            rb_%d = val;\n", 1);
-        sb(b, "    }\n");
-        snprintf(a0, sizeof a0, "t5s"), snprintf(b0, sizeof b0, "(t5s + %d)", BM * BK);
-        ld_store2t(b, &la, a0), ld_store2t(b, &lb, b0);
-        sb(b, "    for (int64_t k0 = kbeg; k0 < kend; k0 += %d, t5it++) {\n", BK);
-        sb(b, "        const int more = k0 + %d < kend;\n", BK);
-        sb(b, "        if (more) {\n            const int64_t k1 = k0 + %d;\n            {\n            const int64_t k0 = k1;\n", BK);
-        ld_loop(b, &la, "            ra_%d = val;\n", 1);
-        ld_loop(b, &lb, "            rb_%d = val;\n", 1);
-        sb(b, "            }\n        }\n");
-        sb(b, "        asm volatile(\"fence.proxy.async.shared::cta;\" ::: \"memory\");\n        __syncthreads();\n");
-        sb(b, "        T5MMA(t5buf, k0 == kbeg);\n");
-        sb(b, "        if (more) {\n            if (t5it >= 1) T5WAIT(t5buf ^ 1);\n");
-        sb(b, "            uint16_t *const t5A = t5s + (t5buf ^ 1) * %d, *const t5B = t5A + %d;\n", TB, BM * BK);
-        ld_store2t(b, &la, "t5A"), ld_store2t(b, &lb, "t5B");
-        sb(b, "        }\n        t5buf ^= 1;\n    }\n");
-    } else {
-        sb(b, "    for (int64_t k0 = kbeg; k0 < kend; k0 += %d, t5it++) {\n", BK);
-        sb(b, "        if (t5it >= 2) T5WAIT(t5buf);\n");
-        sb(b, "        uint16_t *const t5A = t5s + t5buf * %d, *const t5B = t5A + %d;\n", TB, BM * BK);
-        const char *cv = "            { uint32_t u; asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%1;\" : \"=r\"(u) : \"f\"(val)); %s[T5O(rr, kk)] = (uint16_t)u; }\n";
-        char st[512];
-        snprintf(st, sizeof st, cv, "t5A");
-        ld_loop(b, &la, st, 0);
-        snprintf(st, sizeof st, cv, "t5B");
-        ld_loop(b, &lb, st, 0);
-        sb(b, "        asm volatile(\"fence.proxy.async.shared::cta;\" ::: \"memory\");\n        __syncthreads();\n");
-        sb(b, "        T5MMA(t5buf, k0 == kbeg);\n        t5buf ^= 1;\n    }\n");
-    }
-    ld_free(&la), ld_free(&lb);
-    /* the last commit covers every mma before it (an empty k range: none, the sums are zero) */
-    /* (the barrier: thread 0's last commit is issued before anyone waits for it - mcuda's CPU run time does the mmas when
-       issued, and a wait there on a phase not yet done would spin) */
-    sb(b, "    const int t5any = kbeg < kend;\n    __syncthreads();\n    if (t5any) T5WAIT(t5buf ^ 1);\n    asm volatile(\"tcgen05.fence::after_thread_sync;\");\n");
-    for (int c0 = 0; c0 < BN; c0 += 32) {
+    if (!dA) ld_init(&la, k, k->ga, BM, BK, c->aord, NPT, 1, "v1", "m0", k->gm, "a"), ld_pre(b, &la);
+    if (!dB) ld_init(&lb, k, k->gbx, BN, BK, c->bord, NPT, 2, "v2", "n0", k->gn, "b"), ld_pre(b, &lb);
+    sb(b, "    int t5it = 0;\n    for (int64_t k0 = kbeg; k0 < kend; k0 += %d, t5it++) {\n", BK);
+    sb(b, "        const int s_ = t5it %% %d;\n        if (t5it >= %d) T5WAIT(t5e0 + 8u * s_, ((t5it / %d) - 1) & 1);\n", ST, ST, ST);
+    sb(b, "        const uint32_t sa_ = t5s0 + (uint32_t)s_ * %du, sb_ = sa_ + %du;\n", TB, BM * BK * 2);
+    sb(b, "        uint16_t *const t5A = (uint16_t *)(t5s + (size_t)s_ * %d), *const t5B = t5A + %d;\n", TB, BM * BK);
+    const char *cv = "            { uint32_t u; asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%1;\" : \"=r\"(u) : \"f\"(val)); %s[T5SW(rr, kk)] = (uint16_t)u; }\n";
+    char st[512];
+    if (dA) tc5_dload(b, &da, BM, NPT, "m0", k->gm, "sa_");
+    else snprintf(st, sizeof st, cv, "t5A"), ld_loop(b, &la, st, 0);
+    if (dB) tc5_dload(b, &db, BN, NPT, "n0", k->gn, "sb_");
+    else snprintf(st, sizeof st, cv, "t5B"), ld_loop(b, &lb, st, 0);
+    if (cpa) {   /* this stage's copies in flight; the previous one's done: it is written */
+        sb(b, "        asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n");
+        sb(b, "        if (t5it) {\n            asm volatile(\"cp.async.wait_group 1;\" ::: \"memory\");\n");
+        sb(b, "            asm volatile(\"fence.proxy.async.shared::cta;\" ::: \"memory\");\n            T5ARRIVE(t5f0 + 8u * ((t5it - 1) %% %d));\n        }\n", ST);
+    } else sb(b, "        asm volatile(\"fence.proxy.async.shared::cta;\" ::: \"memory\");\n        T5ARRIVE(t5f0 + 8u * s_);\n");
+    sb(b, "    }\n");
+    if (cpa)
+        sb(b, "    if (t5it) {\n        asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n        asm volatile(\"fence.proxy.async.shared::cta;\" ::: \"memory\");\n"
+              "        T5ARRIVE(t5f0 + 8u * ((t5it - 1) %% %d));\n    }\n", ST);
+    if (!dA) ld_free(&la);
+    if (!dB) ld_free(&lb);
+    /* the mma issuer */
+    sb(b, "    } else if (threadIdx.x == %d) {\n        int t5it = 0;\n", NPT);
+    sb(b, "        for (int64_t k0 = kbeg; k0 < kend; k0 += %d, t5it++) {\n", BK);
+    sb(b, "            const int s_ = t5it %% %d;\n            T5WAIT(t5f0 + 8u * s_, (t5it / %d) & 1);\n", ST, ST);
+    sb(b, "            asm volatile(\"tcgen05.fence::after_thread_sync;\");\n");
+    sb(b, "            const uint32_t sa_ = t5s0 + (uint32_t)s_ * %du, sb_ = sa_ + %du;\n", TB, BM * BK * 2);
+    sb(b, "            for (int j_ = 0; j_ < 4; j_++) {\n");
+    sb(b, "                const uint64_t da_ = (uint64_t)(((sa_ + j_ * 32u) >> 4) & 0x3fffu) | 1ull << 16 | 64ull << 32 | 1ull << 46 | 2ull << 61;\n");
+    sb(b, "                const uint64_t db_ = (uint64_t)(((sb_ + j_ * 32u) >> 4) & 0x3fffu) | 1ull << 16 | 64ull << 32 | 1ull << 46 | 2ull << 61;\n");
+    sb(b, "                asm volatile(\"{\\n .reg .pred p;\\n setp.ne.b32 p, %%4, 0;\\n tcgen05.mma.cta_group::1.kind::f16 [%%0], %%1, %%2, %%3, p;\\n}\" :: \"r\"(t5tm), \"l\"(da_), \"l\"(db_), \"r\"(%uu), \"r\"((int)(t5it || j_)));\n", idesc);
+    sb(b, "            }\n            asm volatile(\"tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%%0];\" :: \"r\"(t5e0 + 8u * s_));\n        }\n");
+    sb(b, "        asm volatile(\"tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%%0];\" :: \"r\"(t5d));\n    }\n");
+    /* the epilogue (the last commit covers every mma before it; an empty k range: none, the sums are zero) */
+    const int CW = NP >= 8 ? BN / 2 : BN;   /* columns a warp reads */
+    sb(b, "    const int t5h = t5w >> 2, t5r = (t5w & 3) * 32 + t5l;\n");
+    sb(b, "    if (t5w < %d) {\n    if (t5any) T5WAIT(t5d, 0);\n    asm volatile(\"tcgen05.fence::after_thread_sync;\");\n", NP >= 8 ? 8 : 4);
+    for (int c0 = 0; c0 < CW; c0 += 32) {
         sb(b, "    {\n        uint32_t q[32];\n        asm volatile(\"tcgen05.ld.sync.aligned.32x32b.x32.b32 {");
         for (int j = 0; j < 32; j++) sb(b, "%s%%%d", j ? "," : "", j);
         sb(b, "}, [%%32];\"\n            : ");
         for (int j = 0; j < 32; j++) sb(b, "%s\"=r\"(q[%d])", j ? ", " : "", j);
-        sb(b, "\n            : \"r\"(t5tm + ((uint32_t)(t5w * 32) << 16) + %du));\n", c0);
+        sb(b, "\n            : \"r\"(t5tm + ((uint32_t)((t5w & 3) * 32) << 16) + (uint32_t)(t5h * %d + %d)));\n", CW, c0);
         sb(b, "        asm volatile(\"tcgen05.wait::ld.sync.aligned;\" ::: \"memory\");\n");
-        for (int j = 0; j < 32 && c0 + j < BN; j++) {
-            sb(b, "    {\n        const int64_t v1 = m0 + t5w * 32 + t5l, v2 = n0 + %d;\n", c0 + j);
+        for (int j = 0; j < 32 && c0 + j < CW; j++) {
+            sb(b, "    {\n        const int64_t v1 = m0 + t5r, v2 = n0 + t5h * %d + %d;\n", CW, c0 + j);
             sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n", (long long)k->gm, (long long)k->gn);
             emit_sub(b, k, k->gout, 12);
             char v[48];
@@ -1828,19 +1870,21 @@ static void emit_tc5(sbuf *b, const kern *k, const gcfg *c, int dsplit, const ch
         }
         sb(b, "    }\n");
     }
-    sb(b, "    asm volatile(\"tcgen05.fence::before_thread_sync;\");\n    __syncthreads();\n");
-    sb(b, "    if (t5w == 0) asm volatile(\"tcgen05.dealloc.cta_group::1.sync.aligned.b32 %%0, %d;\" :: \"r\"(t5tm));\n", BN < 32 ? 32 : BN);
+    sb(b, "    }\n    asm volatile(\"tcgen05.fence::before_thread_sync;\");\n    __syncthreads();\n");
+    sb(b, "    if (t5w == 0) asm volatile(\"tcgen05.dealloc.cta_group::1.sync.aligned.b32 %%0, %d;\" :: \"r\"(t5tm));\n", NCOL);
     if (dsplit) {
         gemm_finish(b, p, k, c, 0);
-        for (int j = 0; j < BN; j++) {
-            sb(b, "    {\n        const int64_t v1 = m0 + t5w * 32 + t5l, v2 = n0 + %d;\n", j);
+        sb(b, "    if (t5w < %d) {\n", NP >= 8 ? 8 : 4);
+        for (int j = 0; j < CW; j++) {
+            sb(b, "    {\n        const int64_t v1 = m0 + t5r, v2 = n0 + t5h * %d + %d;\n", CW, j);
             gemm_finish(b, p, k, c, 1);
         }
+        sb(b, "    }\n");
         gemm_finish(b, p, k, c, 2);
     }
-    sb(b, "#undef T5O\n#undef T5WAIT\n#undef T5MMA\n}\n");
+    sb(b, "#undef T5SW\n#undef T5WAIT\n#undef T5ARRIVE\n}\n");
 }
-unsigned nwc_gemm_shm(const gcfg *c) { return c->prec == GP_TC5 ? (unsigned)(2 * (128 + c->bn) * c->bk * 2) : 0; }
+unsigned nwc_gemm_shm(const gcfg *c) { return c->prec == GP_TC5 ? (unsigned)(c->tn * (128 + c->bn) * 64 * 2 + 1024) : 0; }
 
 static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, const char *name)
 {
@@ -2070,6 +2114,14 @@ char *nwc_emit_cu_gemm(const jprog *p, int ki, const gcfg *c, const char *name)
 }
 
 /* split-K when the output tiles alone leave the device idle: aim at 4 blocks per SM, each split at least 4 k-tiles */
+/* NWC_TC5CFG=BN,NP,ST: only that tcgen05 tile (0 any) */
+static int tc5_cfg_ok(int bn, int np, int st)
+{
+    const char *e = getenv("NWC_TC5CFG");
+    int b = 0, n = 0, s = 0;
+    if (!e || sscanf(e, "%d,%d,%d", &b, &n, &s) < 1) return 1;
+    return (!b || b == bn) && (!n || n == np) && (!s || s == st);
+}
 static int ksplit(const kern *k, const gcfg *c, int sms)
 {
     const int64_t blocks = ((k->gm + c->bm - 1) / c->bm) * ((k->gn + c->bn - 1) / c->bn) * k->gb;
@@ -2092,13 +2144,16 @@ int nwc_gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int max)
         for (size_t i = 0; i < sizeof t / sizeof *t; i++)
             for (int o = 0; o < 4 && n < max; o++)
                 out[n] = (gcfg){t[i][0], t[i][1], 32, t[i][2], t[i][3], o & 1, o >> 1, prec, 1}, out[n].split = ksplit(k, &out[n], sms), n++;
-        /* sm_100a / sm_103a: the tcgen05 tiles (128 x 64 / 128 / 256, 4 warps); NWC_TC5=0 leaves them out, =1 has them alone */
+        /* sm_100a / sm_103a: the tcgen05 tiles (128 x 64 / 128 / 256; 4 or 8 staging warps, 2 to 4 stages of 64 k within the shared
+           memory); NWC_TC5=0 leaves them out, =1 has them alone */
         const char *e5 = getenv("NWC_TC5");
         if (prec == GP_BF16 && nwc_gpu_has(GPU_TC5) && e5 && !strcmp(e5, "1")) n = 0;
         if (prec == GP_BF16 && nwc_gpu_has(GPU_TC5) && !(e5 && !strcmp(e5, "0")))
             for (int bn = 64; bn <= 256; bn *= 2)
-                for (int o = 0; o < 4 && n < max; o++)
-                    out[n] = (gcfg){128, bn, 32, 2, 2, o & 1, o >> 1, GP_TC5, 1}, out[n].split = ksplit(k, &out[n], sms), n++;
+                for (int np = 4; np <= 8; np *= 2)
+                    for (int st = 2; st <= 4 && n < max; st++)
+                        if (st * (128 + bn) * 128 + 1024 <= 227 * 1024 && tc5_cfg_ok(bn, np, st))
+                            out[n] = (gcfg){128, bn, 64, np, st, 0, 0, GP_TC5, 1}, out[n].split = ksplit(k, &out[n], sms), n++;
     }
     return n;
 }

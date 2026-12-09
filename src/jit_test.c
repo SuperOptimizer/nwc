@@ -158,7 +158,7 @@ NWC_TEST(jit_train_gpu);
 static int tc_case(const char *prec, double tol)
 {
     setenv("NWC_GEMM", prec, 1);
-    enum { M = 70, K = 130, N = 90 };
+    enum { M = 70, K = 136, N = 90 };   /* (K a multiple of 8: the tcgen05 GEMM reads A straight from its slot) */
     static float a[M * K], bm[K * N], x[2 * 6 * 12 * 11 * 10], w[16 * 6 * 27];
     for (int i = 0; i < M * K; i++) a[i] = (float)sin(i * 0.731);
     for (int i = 0; i < K * N; i++) bm[i] = (float)cos(i * 0.377);
@@ -219,6 +219,9 @@ static int test_jit_tensorcore(void)
     if (nwc_gpu_has(GPU_TC5)) {   /* sm_100a / sm_103a: the bf16 GEMMs on tcgen05 alone */
         setenv("NWC_TC5", "1", 1);
         r |= tc_case("bf16", 1.5e-2);
+        setenv("NWC_TC5D", "0", 1);   /* every operand element by element */
+        r |= tc_case("bf16", 1.5e-2);
+        unsetenv("NWC_TC5D");
         unsetenv("NWC_TC5");
     }
     return r;
