@@ -132,7 +132,9 @@ static void blob(float *v, const int64_t *s, uint8_t *m, const int64_t *ms)
             }
 }
 
-static int test_sparse_tile(void)
+/* part 0: the dense run and the masks, thresholds, batches; part 1: small tiles and block-sparse tiles (two tests, side
+   by side under nwc test -j) */
+static int sparse_tile_part(int part)
 {
     const int bk = env_backend();
     if (bk == BK_REF) return NWC_SKIP;
@@ -143,7 +145,7 @@ static int test_sparse_tile(void)
     params();
     int bad = 0;
     nt_vol_opts d = {.cin = 2, .src = v, .shape = {s[0], s[1], s[2]}, .dst = dense, .tile = {32, 32, 32}};
-    if (nt_infer_volume(unet, nullptr, &d)) return 1;
+    if (!part && nt_infer_volume(unet, nullptr, &d)) return 1;
     /* a coarse mask (dilated by 1), the net's zero response; then 0 for skipped tiles, against the dense run made 0 where
        the mask skips; the threshold; a zarr mask */
     char dir[] = "/tmp/nwc_sparse_XXXXXX", mz[64];
@@ -153,7 +155,7 @@ static int test_sparse_tile(void)
     for (int64_t i = 0; i < ms[0] * ms[1] * ms[2]; i++) mf[i] = m[i];
     bad |= nt_zarr_write(mz, ms, (int64_t[]){4, 4, 4}, mf) != 0;
     /* also batches of tiles (contiguous [B][cin][tile] inputs), with the threshold dropping tiles out of a batch */
-    for (int c = 0; c < 6; c++) {
+    for (int c = 0; c < (part ? 0 : 6); c++) {
         nt_vol_opts o = d;
         o.dst = got;
         if (c == 0 || c == 4) o.mask = m, memcpy(o.mask_shape, ms, sizeof ms), o.empty = NT_EMPTY_NET;
@@ -179,7 +181,7 @@ static int test_sparse_tile(void)
                o.stored ? ", stored" : "", e);
         bad |= !(e <= 1e-5) || o.tiles_skipped < o.ntiles / 2 || o.tiles_skipped == o.ntiles || !o.stored;
     }
-    {   /* small tiles (28), in batches of 4: against dense at the same tile */
+    if (part) {   /* small tiles (28), in batches of 4: against dense at the same tile */
         float *d24 = malloc((size_t)(2 * V) * sizeof *d24);
         nt_vol_opts o = d;
         o.tile[0] = o.tile[1] = o.tile[2] = 28, o.dst = d24;
@@ -193,7 +195,7 @@ static int test_sparse_tile(void)
         free(d24);
     }
     /* block-sparse tiles: the same on the reference */
-    if (bk != BK_REF) {   /* (on a 32x32x48 crop around the blob: the reference is slow) */
+    if (part && bk != BK_REF) {   /* (on a 32x32x48 crop around the blob: the reference is slow) */
         const int64_t cs[3] = {32, 32, 48}, c0[3] = {4, 14, 0}, CV = cs[0] * cs[1] * cs[2];
         float *cv_ = malloc((size_t)(2 * CV) * sizeof *cv_), *rf = malloc((size_t)(2 * CV) * sizeof *rf);
         for (int64_t c = 0; c < 2; c++)
@@ -228,4 +230,7 @@ static int test_sparse_tile(void)
     free(v), free(dense), free(got), free(m), free(mf);
     return bad;
 }
+static int test_sparse_tile(void) { return sparse_tile_part(0); }
 NWC_TEST_F(sparse_tile, NWC_T_QUICK);
+static int test_sparse_tile2(void) { return sparse_tile_part(1); }
+NWC_TEST_F(sparse_tile2, NWC_T_QUICK);
