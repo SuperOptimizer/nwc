@@ -416,6 +416,13 @@ nt nwc_act_quant(nt x, int grad)
     return t;
 }
 
+double nwc_act_eps(void)
+{
+    const char *e = getenv("NWC_ACT");
+    if (nwc_prec_on() || (e && !strcmp(e, "fp8"))) return 0x1p-4;
+    return !e ? 0 : !strcmp(e, "bf16") ? 0x1p-8 : !strcmp(e, "mx4") ? 0x1p-2 : 0;
+}
+
 /* NWC_ACT's placement: at the producers (default) or NWC_ACT_AT=in at every conv operand (each one stored by a kernel of its own) */
 int nwc_act_out(void)
 {

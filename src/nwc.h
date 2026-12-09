@@ -105,6 +105,11 @@ nt nwc_act_quant(nt x, int grad);
    group norm and activation are evaluated in the conv's staging), and in the backward pass the data gradient of such an operand
    is stored, the output gradient computed from it not. a[3] of a stored OP_QUANT: 1 a gradient's, 2 staged. */
 int nwc_act_out(void);
+double nwc_act_eps(void);   /* the unit roundoff of NWC_ACT's format (bf16 2^-8, fp8's e4m3 2^-4, mx4's e2m1 2^-2; 0: f32): the
+                               tests' tolerances in a mode */
+static inline float nwc_wgrid(int64_t k) { return (float)(k == 5 ? 6 : k == -5 ? -6 : k) / 16; }   /* k in -5 .. 5: a test's
+   weight, k / 16 with 5 as 6 (on e2m1's grid under any block scale, as bf16's and e4m3's: the block-scaled mma's rounding of the
+   weights, which the reference does not emulate, exact in every NWC_ACT mode) */
 extern int nwc_act_hold;   /* > 0: convs built now keep f32 operands whatever NWC_ACT / NWC_PREC say (aug.c's smoothing of a
                               displacement field: data, not a net's activations) */
 nt nwc_act_store_out(nt y);
@@ -176,9 +181,8 @@ enum {
     NWC_T_SOLO = 1,    /* runs with no other test beside it (many processes, wall-clock timing, much memory) */
     NWC_T_TUNE = 2,    /* tests the tuner or the schedule search: NWC_TUNE / NWC_SEARCH left as the user set them (others: 0) */
     NWC_T_QUICK = 4,   /* in `nwc test --quick`, the inner-loop tier */
-    NWC_T_PLAIN = 8,   /* runs with NWC_ACT* and NWC_GRAPHOPT unset whatever the suite's mode (its tolerances are f32's, or
-                          graphopt's rewrite fails it: see the list in main.c); the old in-process runner left those unset
-                          after the first test that cleared them (act_quant, gopt_*), so these never ran in the mode */
+    NWC_T_PLAIN = 8,   /* runs with NWC_ACT* unset whatever the suite's mode (inherently f32: grad's finite differences);
+                          NWC_TEST_NOPLAIN=1 runs it in the mode anyway */
 };
 typedef struct { const char *name; int (*fn)(void); int flags; const char *file; } nwc_test;   /* file: its area (`nwc test --area`) */
 #define NWC_TEST_F(n, f) __attribute__((used, section("nwc_tests"))) static const nwc_test nwc_test_##n = {#n, test_##n, f, __FILE__}

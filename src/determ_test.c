@@ -143,7 +143,8 @@ static int var_case(int backend, int conv, const char *prec)
     nt_step_begin();
     nt X = nt_input(NT_F32, 5, (int64_t[]){N, Ci, S, S, S}, x);
     const int pad[3] = {1, 1, 1};
-    nt y = conv ? nt_adds(nt_conv(X, W, nullptr, pad, nullptr, 1), 1000.0) : X;
+    /* (NWC_ACT: the conv's output stored, the norm against what it reads) */
+    nt y = conv ? nwc_act_store_out(nt_adds(nt_conv(X, W, nullptr, pad, nullptr, 1), 1000.0)) : X;
     nt_out(y, v), nt_out(nt_group_norm(y, conv ? G : 2, nullptr, nullptr, 1e-5), o);
     nt_step_end();
     nt_free_all();
@@ -164,5 +165,5 @@ static int test_norm_variance(void)
     bad |= var_case(BK_GPU, 1, "bf16");
     return bad;
 }
-NWC_TEST_F(norm_variance, NWC_T_QUICK | NWC_T_PLAIN);
+NWC_TEST_F(norm_variance, NWC_T_QUICK);
 

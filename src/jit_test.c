@@ -205,7 +205,7 @@ static int tc_case(const char *prec, double tol)
             const double e = fabs(o[0][off + i] - o[1][off + i]);
             err = fp_le(e, err) ? err : e;
         }
-        const int ok = fp_le(err, tol * mx);
+        const int ok = fp_le(err, (tol + 2 * nwc_act_eps()) * mx);   /* (NWC_ACT: the weights rounded by the GPU only, x by both) */
         printf("  %s %-12s max error / scale %.1e %s\n", prec, what[t], err / mx, ok ? "ok" : "FAIL");
         bad |= !ok;
         off += len[t];
@@ -217,4 +217,4 @@ static int test_jit_tensorcore(void)
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
     return tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2);
 }
-NWC_TEST_F(jit_tensorcore, NWC_T_QUICK | NWC_T_PLAIN);
+NWC_TEST_F(jit_tensorcore, NWC_T_QUICK);
