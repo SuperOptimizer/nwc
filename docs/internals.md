@@ -450,7 +450,7 @@ order (part 1's); skipped regions are never read, have no step and no device cop
 gathers the tiles' inputs (tiles `skip_below` finds empty take no place) into a contiguous [B][cin][T] buffer, NSLOT = 3
 batches ahead of the device (each zarr read decoding on its own threads, above), and a writer thread scatters a batch's outputs
 while the device runs the next. An exact net under constant blending is written in place (store mode: every tile keeping an
-output computes it from the same field, so no weight sums and no full-volume accumulators, 2 x 4 bytes a voxel less); the empty
+output computes it from the same field, so no weight sums and no full-volume accumulators: 4 (cout + 1) bytes a voxel less); the empty
 value is filled first from the net's response to a tile of zeros, taken at the position part 1 takes it (inside the core it must
 not depend on the position, checked; within the halo of the volume's border it does: padding), so the result is part 1's and,
 where the dilated mask is non-zero, dense's. Other nets keep the weighted blend. Tried and dropped: tiles placed greedily over
@@ -489,6 +489,26 @@ Measured (`examples/sparsevol`):
 - block-masked convs, `sparsevol bench 128 C 16` (8 chained 3^3 convs C -> C at 128^3, bf16, blocks of 16^3 active at random,
   RTX 5090): at 100% active the same as dense; 50 / 25 / 10% active: C=32 1.56 / 1.84 / 2.20x, C=64 1.72 / 2.47 / 3.29x,
   C=128 1.79 / 3.24 / 5.68x. Inactive tiles still store their epilogue, so the small-channel convs gain least.
+
+Measured, part 2 (forlindesk2, RTX 5060 Ti; the machine shared with other jobs, load 80-110 on its 32 cores, so the CPU side is
+pessimistic):
+- reader, `sparsevol read` (tiles of 256^3 stepping 154 as the U-Net's halo makes them, read as f32, over a 512x1024x1024 box
+  of PHerc0139 inside the scroll, 108 tiles): part 1's reader on the zarr v2 export (blosc zstd) 272 ms a tile; part 2 on the
+  same export 30.9 ms (8.8x); on the corpus volume itself (sharded volcomp q 8) 20.0 ms (13.6x; 1 thread 61.4 ms, no cache
+  42.2 ms). The export and the volcomp decode are byte for byte equal (level 0 and 5).
+- end to end, `sparsevol infer` (the papyrus U-Net, frozen GN, bf16, 256^3 tiles, reading included), boxes of 512x3072x3072
+  (4.8 GB of u8); "sparse" is the level-5 mask (dilated by 1) and `skip_below`:
+
+  | volume, box | part 1 dense | part 1 sparse | part 2 dense | part 2 sparse | tiles run | vs part 1 sparse | vs dense |
+  |---|---|---|---|---|---|---|---|
+  | PHerc0139, z 10240+ (v2 export / volcomp) | 192.4 s | 86.1 s | 144.6 s | 72.2 s (batch 2: 66.7 s) | 467 of 972 | 1.19x (1.29x) | 2.0x |
+  | PHerc0343P, z 2560+, y x 1024+ | 152.3 s | 60.0 s | 138.3 s | 42.3 s | 285 of 972 | 1.42x | 3.3x |
+
+  Part 1 read the zarr v2 exports (it cannot read the corpus); part 2 the corpus volumes directly (on the PHerc0139 export:
+  dense 137.8 s, sparse 67.7 s). Every sparse output equals dense everywhere (max difference 0). Part 1's sparse runs were
+  bound by its reader (210 ms a tile); part 2's by the device: 142-148 ms a 256^3 tile dense or sparse, the reader (2-6 s a
+  run on its thread) and the writer (1-6 s) hidden, the device waiting for reads 0.15 s at most in a run. Batches of 2
+  tiles gain 8% (fewer, larger launches).
 
 ## Data parallel (NWC_DEVICES)
 `NWC_DEVICES=n` (or `nt_set_devices(n)`, n <= 8) trains n replicas of each step, replica r on GPU r mod the device count

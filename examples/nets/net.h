@@ -503,7 +503,8 @@ static int net_volume(net_cfg cfg, int argc, char **argv)
         nt_vol_opts o = base;
         memcpy(o.box, box, sizeof o.box);
         o.dst = out[r];
-        if (r) o.mask_zarr = pk, o.empty = NT_EMPTY_NET, o.skip_below = 1, o.batch = batch;
+        if (r && !getenv("NET_DENSE2")) o.mask_zarr = pk, o.empty = NT_EMPTY_NET, o.skip_below = 1;
+        if (r) o.batch = batch;
         const double t0 = now();
         if (nt_infer_volume(vol_net, nullptr, &o)) return 1;
         const double t = now() - t0;
