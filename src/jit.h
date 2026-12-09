@@ -247,6 +247,7 @@ int64_t nwc_qst_tiles(const kern *);              /* QST on the GPU: its blocks,
 char *nwc_emit_cu_conv(const jprog *, int ki, const char *name);   /* name: nullptr for k<ki> */
 int nwc_conv_params(const kern *, int vals[NWC_DV][8]);           /* the tuner's values of each variant parameter (kern dv) */
 int nwc_conv_variant(const kern *, const int dv[NWC_DV], char *sig, size_t n);   /* 0: no such plan; else its signature */
+extern int nwc_conv_cands_done;   /* NWC_CONV_CANDS=1: the convs' candidates compiled so far (jit.c nwc_conv_cands_cc) */
 int nwc_conv_wino(const kern *);                                  /* CONV: its plan is Winograd F(2,3) */
 void nwc_conv_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem, int *zero);
 void nwc_conv_desc(const kern *, char *buf, size_t n);
