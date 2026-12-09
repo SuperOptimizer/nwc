@@ -292,7 +292,7 @@ static int expr(lw *L, nt_node *t, const int *idx, int top)
     case OP_ARANGE: return idx[0];
     case OP_RAND: return x_rand(x, (uint64_t)t->a[0], flat(x, idx, t));
     case OP_NEG: case OP_EXP: case OP_LOG: case OP_SQRT: case OP_RECIP: case OP_RELU: case OP_SIGMOID: case OP_TANH: case OP_ABS:
-    case OP_SIN: case OP_COS: case OP_FLOOR:
+    case OP_SIN: case OP_COS: case OP_FLOOR: case OP_ERF:
         return x_un(x, (xun)(t->op - OP_NEG), expr(L, a, idx, 0));
     case OP_CAST: return x_cast(x, expr(L, a, idx, 0), t->dt);
     case OP_ALLREDUCE: return expr(L, a, idx, 0);   /* (its kernel: a copy the runtime reduces in place) */

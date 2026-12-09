@@ -9,7 +9,7 @@
 
 const char *const nwc_op_name[OP_COUNT] = {
     "input", "param", "const", "arange", "rand",
-    "neg", "exp", "log", "sqrt", "recip", "relu", "sigmoid", "tanh", "abs", "sin", "cos", "floor", "cast", "quant",
+    "neg", "exp", "log", "sqrt", "recip", "relu", "sigmoid", "tanh", "abs", "sin", "cos", "floor", "erf", "cast", "quant",
     "add", "sub", "mul", "div", "max", "min", "lt", "eq",
     "where",
     "sum", "amax",
@@ -326,6 +326,7 @@ nt nt_abs(nt x) { return unary(OP_ABS, x); }
 nt nt_sin(nt x) { return unary(OP_SIN, x); }
 nt nt_cos(nt x) { return unary(OP_COS, x); }
 nt nt_floor(nt x) { return unary(OP_FLOOR, x); }
+nt nt_erf(nt x) { return unary(OP_ERF, x); }
 nt nt_rsqrt(nt x) { return nt_recip(nt_sqrt(x)); }
 nt nt_square(nt x) { return nt_mul(x, x); }
 nt nt_silu(nt x) { return nt_mul(x, nt_sigmoid(x)); }
@@ -335,10 +336,18 @@ nt nt_gelu(nt x)   /* the tanh form */
     return nt_mul(nt_muls(x, 0.5), nt_adds(nt_tanh(u), 1.0));
 }
 
+nt nt_gelu_erf(nt x) { return nt_mul(nt_muls(x, 0.5), nt_adds(nt_erf(nt_muls(x, 0.7071067811865476)), 1.0)); }
+
 nt nt_cast(nt x, nt_dtype dt)
 {
     if (x->dt == dt) return x;
     nt_node *t = nwc_node(OP_CAST, dt, x->rank, x->shape, 1, &x);
+    return t;
+}
+nt nt_detach(nt x)   /* a cast to its own type marked a[0] 1: the values pass, the gradient stops (grad.c) */
+{
+    nt_node *t = nwc_node(OP_CAST, x->dt, x->rank, x->shape, 1, &x);
+    t->a[0] = 1;
     return t;
 }
 nt nt_quant(nt x, nt_fmt f)

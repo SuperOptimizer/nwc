@@ -68,13 +68,15 @@ double nt_item(nt);              /* nt_read of a one-element tensor */
 
 /* ---- elementwise ---- */
 nt nt_neg(nt), nt_exp(nt), nt_log(nt), nt_sqrt(nt), nt_rsqrt(nt), nt_recip(nt), nt_relu(nt), nt_sigmoid(nt), nt_tanh(nt),
-   nt_abs(nt), nt_sin(nt), nt_cos(nt), nt_floor(nt), nt_square(nt), nt_gelu(nt), nt_silu(nt);
+   nt_abs(nt), nt_sin(nt), nt_cos(nt), nt_floor(nt), nt_erf(nt), nt_square(nt), nt_gelu(nt), nt_silu(nt);
+nt nt_gelu_erf(nt);   /* x Phi(x), the exact (erf) form; nt_gelu is the tanh form */
 nt nt_add(nt, nt), nt_sub(nt, nt), nt_mul(nt, nt), nt_div(nt, nt), nt_max(nt, nt), nt_min(nt, nt);
 nt nt_lt(nt, nt), nt_le(nt, nt), nt_gt(nt, nt), nt_ge(nt, nt), nt_eq(nt, nt);   /* U8 0 / 1 */
 nt nt_where(nt cond, nt a, nt b);
 nt nt_adds(nt, double), nt_muls(nt, double), nt_pows(nt, double);
 nt nt_clamp(nt, double lo, double hi);
 nt nt_cast(nt, nt_dtype);            /* real to integer truncates toward zero */
+nt nt_detach(nt);                    /* the same values, no gradient through it (torch's .detach()) */
 nt nt_quant(nt, nt_fmt);             /* round to nearest in the format; the gradient passes straight through */
 
 /* ---- reductions (axes: bit i = axis i; keepdim 0 drops the reduced axes) ---- */
@@ -164,7 +166,11 @@ nt nt_attention(nt q, nt k, nt v, nt mask);       /* [..., S, D]; softmax(q k^T 
 nt nt_qk_norm(nt x, int heads, nt gain);                       /* x [..., C]: unit RMS per head (eps 1e-6) times gain [C] or null */
 nt nt_rope3(nt x, const float *pos, double base);              /* x [..., S, heads, hd], pos [S][3]; hd = 3 per, axial rotary */
 void nt_grid_pos(float *pos, int nreg, int D, int H, int W);   /* pos [nreg + D H W][3] of a z y x grid after nreg register tokens */
-nt nt_swiglu(nt h);                                            /* [..., 2F] -> silu(a) b */
+nt nt_rope_apply(nt x, nt sin, nt cos, int prefix);            /* x [..., S, hd]: x cos + [-x2 | x1] sin past `prefix` tokens */
+/* dinovol Compass RoPE: x [B][heads][prefix + T][hd], radii [heads][hd/2], angles [heads][hd/2][2] (params), coords [T][3] */
+nt nt_rope_compass(nt x, nt radii, nt angles, const float *coords, int64_t T, int prefix);
+void nt_rope_grid_coords(float *c, int64_t D, int64_t H, int64_t W);   /* [D H W][3]: 2 (i + 0.5) / n - 1 per axis */
+nt nt_swiglu(nt h);                                         /* [..., 2F] -> silu(a) b */
 typedef struct {   /* hybrid U-Net bottleneck transformer block: pre-LN MHA (QK-norm, RoPE if pos) + pre-LN SwiGLU MLP, residual */
     int heads;
     const float *pos;   /* [S][3] or null */
@@ -188,6 +194,10 @@ nt nt_max_pool(nt x, const int *k, const int *stride, const int *pad);   /* stri
 nt nt_avg_pool(nt x, const int *k, const int *stride, const int *pad);   /* pad counts as zeros */
 nt nt_upsample_nearest(nt x, const int *scale);
 nt nt_upsample_linear(nt x, const int64_t *size, int align_corners);     /* (bi / tri)linear to the given spatial size */
+/* F.grid_sample, 3D bilinear: vol [N][C][D][H][W] at grid [N][P][3] = (x, y, z) in [-1, 1] -> [N][C][P]; align_corners as
+   torch's; padding NT_PAD_ZEROS or NT_PAD_BORDER; differentiable in vol and grid */
+enum { NT_PAD_ZEROS, NT_PAD_BORDER };
+nt nt_grid_sample(nt vol, nt grid, int align_corners, int padding);
 nt nt_pixel_shuffle(nt x, const int *r);     /* [N][C prod r][s...] -> [N][C][s r...] */
 nt nt_pixel_unshuffle(nt x, const int *r);   /* the inverse */
 nt nt_set_mask(nt bits, int64_t classes);    /* I32 [...] class bits -> real 0 / 1 [..., classes] (classes <= 24) */
@@ -279,6 +289,11 @@ static inline int nt_save(const char *path) { return nt_save_opt(path, nullptr);
 static inline int nt_load(const char *path) { return nt_load_opt(path, nullptr); }
 static inline int nt_save_safetensors(const char *path) { return nt_save_safetensors_opt(path, nullptr); }
 static inline int nt_load_safetensors(const char *path) { return nt_load_safetensors_opt(path, nullptr); }
+/* a PyTorch checkpoint (torch.save zip, read without torch; src/ptload.c): the tensors of the top-level dict `key` ("model",
+   "ema", ...; null: the top level is the state dict) into the persistent tensors of the same name ("_orig_mod." / "module."
+   removed, then `strip` if it begins the name); f32 / bf16 / f16 / f64, any strides. Returns the count loaded, -1 if the file is
+   not a torch checkpoint; a shape mismatch fails. NWC_PT_VERBOSE=1 lists names on either side without a match. */
+int nt_load_pt(const char *path, const char *key, const char *strip);
 void nt_ema(int n, const nt *params, const nt *avg, double decay);
 
 #ifdef __cplusplus

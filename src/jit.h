@@ -6,7 +6,7 @@
 /* ---- scalar expressions (expr.c) ---- */
 typedef enum { TY_F, TY_I } xty;   /* float (a real), int64 (integers, indices, 0 / 1 truth values) */
 typedef enum { X_CF, X_CI, X_VAR, X_LOAD, X_UN, X_BIN, X_SEL, X_CAST, X_RAND, X_QUANT } xkind;
-typedef enum { U_NEG, U_EXP, U_LOG, U_SQRT, U_RECIP, U_RELU, U_SIGMOID, U_TANH, U_ABS, U_SIN, U_COS, U_FLOOR } xun;
+typedef enum { U_NEG, U_EXP, U_LOG, U_SQRT, U_RECIP, U_RELU, U_SIGMOID, U_TANH, U_ABS, U_SIN, U_COS, U_FLOOR, U_ERF } xun;
 typedef enum { B_ADD, B_SUB, B_MUL, B_DIV, B_MOD, B_MAX, B_MIN, B_LT, B_EQ, B_AND } xbin;   /* integer DIV / MOD floor */
 
 typedef struct {
