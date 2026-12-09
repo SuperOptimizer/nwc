@@ -25,7 +25,7 @@
    before on this device (the search's per-kernel timing, or the tuner's), else launch + its roofline time (max of DRAM
    bytes / bandwidth and MACs / the precision's tensor rate) times its class's measured inefficiency (class: kernel kind x
    precision, Winograd apart); a program costs the sum times the measured ratio of whole-program to summed kernel time, plus
-   the memory plan's recompute / offload estimate. Measurements persist in <cache>/joint/kt-<device>, so the model improves
+   the memory plan's recompute / offload estimate. Measurements persist in <cache>/tune (NWC_JOINT_KT), so the model improves
    across nets. graphopt's backward elimination costs its lowerings with the same model here (NWC_GRAPHOPT_COST=measured:
    in plain NWC_GRAPHOPT too).
 
