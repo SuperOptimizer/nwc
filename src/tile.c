@@ -734,7 +734,6 @@ static int64_t default_vram(void)
     if (b) return b;
     if (nwc_backend() == BK_GPU) {
         size_t fr = 0, tot = 0;
-        nwc_pool_idle(-1);
         cudaMemGetInfo(&fr, &tot);
         return (int64_t)((double)fr * 0.85) + nwc_persist_bytes();
     }

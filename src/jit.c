@@ -140,7 +140,6 @@ static struct {
     size_t outn, outcap, outoff;
     unsigned char *done;
     int nseq, capseq, seq0;   /* seq0: nseq when opened */
-    double idle;             /* when its last build ended: kept a while for the next (a test, a net's first steps build many) */
 } pool;
 static void pool_close(void)
 {
@@ -235,13 +234,6 @@ static void pool_open(void)
     pool.wfd = in[1], pool.rfd = out[0], pool.seq0 = pool.nseq;
     fcntl(pool.wfd, F_SETFL, O_NONBLOCK);   /* (pool_pump writes what fits) */
     if (!pool.n) close(pool.wfd), close(pool.rfd);
-}
-/* The workers stay open after a build (opening them costs each a context: ~0.3-1 s, more with many processes on the GPU)
-   and are closed once no build has come for `after` seconds (checked when a step runs), or at once (after < 0) before the
-   free device memory is measured (plan.c, tile.c) */
-void nwc_pool_idle(double after)
-{
-    if (pool.n && !pool.hold && (after < 0 || nwc_wall() - pool.idle > after)) pool_close();
 }
 /* the kernels of these modules that the caches do not hold, compiled into them by the workers */
 static void cu_precompile_many(char *const *paths, struct __mcuda_module *const *mods, int nmod, int nkern)
@@ -1087,7 +1079,7 @@ static void build(jprog *p)
                     nwc_wall() - je2, je0 - jb0);
         for (int s = 0; s < np; s++) free(paths[s]);
         free(paths), free(srcs);
-        if (!pool.hold) pool.idle = nwc_wall();   /* (closed by nwc_pool_idle when no build follows) */
+        if (!pool.hold) pool_close();
         p->kmod = malloc(sizeof *p->kmod * (size_t)p->nk);
         for (int q = 0; q < np; q++)
             for (int i = k0[q]; i < k0[q + 1]; i++) p->kmod[i] = mods[q];
@@ -2180,7 +2172,6 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
 {
     const int bk = p->backend;
     (void)kinds;
-    nwc_pool_idle(2.0);
     stats.runs++;
     if (p->nrep >= 1) {   /* data parallel replicas (dp.c), or all-reduces over the nodes */
         nwc_dp_run(p, nr, roots, kinds, targets, dst);
