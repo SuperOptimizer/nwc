@@ -264,12 +264,12 @@ Per kernel, RTX PRO 4500 (pod), 10 heads of 48, ms (x the profile's MAC floor; t
 | tokens | f32 bwd scalar | f32 bwd tiled | f32 fwd | bf16 bwd before -> after | bf16 fwd before -> after |
 |---|---|---|---|---|---|
 | 1733 (winding 96^3) | 20.3 (x84) | 0.98 (x4.1) | 0.40 (x4.1) | 0.353 -> 0.259 (x2.9 -> x2.1) | 0.100 |
-| 13829 (winding 192^3) | ~1300 (x84 est.) | 57 (x3.7) | 20.2 (x3.3) | 22.3 -> 14.2 (x2.9 -> x1.8) | 5.1 -> 4.3 |
+| 13829 (winding 192^3) | 1093 (x71) | 57 (x3.7) | 20.2 (x3.3) | 22.3 -> 14.2 (x2.9 -> x1.8) | 5.1 -> 4.3 |
 
 At 13829 tokens the f32 backward's time without its staging is 47 ms, without the contiguous products 47 ms, its
 scores and dP part 28 ms. winding f32 training at 96^3 (synthetic cube, one sheet): 626 ms a step with the scalar backward
 (NWC_ATTN=1), 385 ms tiled, 421 ms as the composite (so the threshold moved from 2^26 to 2^24); 192^3 f32 training needs
-38 GB and does not fit the 32 GB pod.
+38 GB and does not fit the 32 GB pod (its 10 encoder backward kernels: 10.9 s scalar, 0.57 s tiled).
 
 fp8 attention forward (wf/fp8attn; the default under `NWC_ACT=fp8`, `NWC_ATTN_FP8=0` bf16, `=1` fp8 even where too small
 to pay): both products on the block-scaled `mma.m16n8k32.kind::mxf8f6f4`, q and k e4m3 with a ue8m0 scale per row and 32
