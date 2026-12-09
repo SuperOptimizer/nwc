@@ -210,6 +210,7 @@ typedef struct jprog {
     void *so;                         /* CPU: dlopen handle */
     void (**cfn)(void *const *, int64_t, int64_t);
     char *ptx;                        /* GPU */
+    const char **kn;                  /* GPU: each kernel's name, from its text (nwc_kcanon), interned */
     void **kmod;                      /* GPU: each kernel's module (struct __mcuda_module *: the program in parts, compiled side by side) */
     void *arena;
     gcfg *cfg;                        /* GPU: the schedule of each GEMM kernel */
@@ -236,7 +237,8 @@ int64_t nwc_slot_so(const jslot *);   /* ST_MX*: the scales' first byte */
 /* emit.c */
 char *nwc_emit_c(const jprog *);
 char *nwc_emit_cu(const jprog *);
-char *nwc_emit_cu_range(const jprog *, int k0, int k1);   /* the kernels k0 .. k1 - 1 alone */
+char *nwc_emit_cu_range(const jprog *, int k0, int k1);
+char *nwc_kcanon(const char *body, const char *name, const char **canon);   /* body renamed to its content's name */   /* the kernels k0 .. k1 - 1 alone */
 /* one GEMM kernel under a given schedule, named name (the tuner's candidates) */
 char *nwc_emit_cu_gemm(const jprog *, int ki, const gcfg *, const char *name);
 int nwc_gemm_candidates(const kern *, gprec, int sms, gcfg *out, int max);
@@ -261,6 +263,7 @@ int64_t nwc_qst_tiles(const kern *);              /* QST on the GPU: its blocks,
 char *nwc_emit_cu_conv(const jprog *, int ki, const char *name);   /* name: nullptr for k<ki> */
 int nwc_conv_params(const kern *, int vals[NWC_DV][8]);           /* the tuner's values of each variant parameter (kern dv) */
 int nwc_conv_variant(const kern *, const int dv[NWC_DV], char *sig, size_t n);   /* 0: no such plan; else its signature */
+double nwc_conv_model(const kern *, const int dv[NWC_DV], int sms, int thr_sm, size_t smem_sm, int *fam, double feat[3]);   /* the tuner's cost model (lower: faster) */
 extern int nwc_conv_cands_done;   /* NWC_CONV_CANDS=1: the convs' candidates compiled so far (jit.c nwc_conv_cands_cc) */
 int nwc_conv_pack(const kern *);                                  /* CONV: its weights' packing (1 direct, 2 Winograd, 3 tcgen05) */
 int nwc_conv_wino(const kern *);                                  /* CONV: its plan is Winograd F(2,3) */

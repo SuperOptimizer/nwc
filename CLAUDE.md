@@ -25,7 +25,9 @@ net in examples/nets/.
 - **Never tune in tests or gates.** Tuning is ~78% of a cold run for ~3% step time. Use `NWC_TUNE=0`/`cached`,
   `NWC_SEARCH=0`/`cached`; tune only when measuring perf.
 - Share caches: `NWC_CACHE` is safe across processes and checkouts with the same mcc; seed from forlindesk2
-  /data/nwc-warm instead of starting cold.
+  /data/nwc-warm instead of starting cold. Kernels are named by their text (jit.c `nwc_kcanon`), so one cache serves
+  every net, test and mode. **After every push to main**, run `scripts/warmmain.sh` on forlindesk2 (the gate on
+  origin/main, refreshing /data/nwc-warm).
 
 ## Integration (docs/integration.md is the full procedure)
 - Work goes to **main**. The user wants everything merged; don't park finished or WIP work on side branches.

@@ -11,6 +11,7 @@
    chunk of voxel tiles staging g (channels-first) and the input halo, and adds its sums into the output atomically.
    Winograd F(2x2, 3x3) in y, x (bf16 forward form, 3^3; emit_fwd_wino2, emit_pack_wino): the same staging, the halo transformed
    in shared memory, 16 point-wise products a z tap on the mma, the output transform folded into the sums. */
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -3086,4 +3087,39 @@ int nwc_conv_variant(const kern *k, const int dv[NWC_DV], char *sig, size_t n)
     if (!plan_ok(&c)) return 0;
     snprintf(sig, n, "%d %d %d %d %d %d %d %d %d %d %d %d %lld", c.wino + 4 * c.t5, c.TZ, c.BM, c.BN, c.CK, c.MT, c.NT, c.WM, c.nthr, c.ST, c.MB, c.U, (long long)c.tpc);
     return 1;
+}
+
+/* ---- the tuner's cost model (jit.c tune_convs): a variant's estimated time relative to others of the same conv, from its
+   launch alone (no compile): the waves its blocks make over the SMs (blocks an SM by threads, shared memory and its launch
+   bounds), the warps an SM keeps (latency hiding), and the tile's padding of the channels and voxels. Lower is faster.
+   fam / feat: its family (direction and precision) and shape (log channels in, out, voxels), for neighbours' picks ---- */
+double nwc_conv_model(const kern *k, const int dv[NWC_DV], int sms, int thr_sm, size_t smem_sm, int *fam, double feat[3])
+{
+    kern t = *k;
+    memcpy(t.dv, dv, sizeof t.dv);
+    dplan c;
+    plan(&t, &c);
+    if (fam) *fam = c.wg | c.bf << 1 | (c.mx & 3) << 3 | c.sp << 5 | (k->kind == K_CONVW) << 6 | c.wgq << 7;
+    if (feat) feat[0] = log2((double)c.Ci + 1), feat[1] = log2((double)c.Co + 1), feat[2] = log2((double)c.N * c.O[0] * c.O[1] * c.O[2] + 1);
+    if (!plan_ok(&c)) return 1e30;
+    unsigned g[3], b[3];
+    size_t sm = 0;
+    int zero = 0;
+    nwc_conv_grid(&t, g, b, &sm, &zero);
+    const double blocks = (double)g[0] * g[1] * g[2], thr = (double)b[0] * b[1] * b[2];
+    if (blocks <= 0 || thr <= 0) return 1e30;
+    double bps = floor(thr_sm / thr);
+    if (sm > 0 && floor((double)smem_sm / (double)(sm + 1024)) < bps) bps = floor((double)smem_sm / (double)(sm + 1024));
+    if (c.MB > 0 && c.MB < bps) bps = c.MB;
+    if (bps > 32) bps = 32;
+    if (bps < 1) return 1e30;
+    const double slots = bps * sms, waves = ceil(blocks / slots), eff = blocks / (waves * slots);
+    const double warps = bps * thr / 32, occ = warps >= 16 ? 1 : 0.4 + 0.6 * warps / 16;
+    double pad = 1;
+    if (c.BM > 0 && c.Co > 0) pad *= (double)cdiv(c.Co, c.BM) * c.BM / (double)c.Co;
+    if (c.ntile > 0 && c.TZ > 0) {
+        const double vox = (double)c.O[0] * c.O[1] * c.O[2], tv = (double)c.ntile * c.TZ * (c.TY > 0 ? c.TY : 1) * (c.TX > 0 ? c.TX : 1);
+        if (vox > 0 && tv >= vox) pad *= tv / vox;
+    }
+    return pad / (eff * occ);
 }
