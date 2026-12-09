@@ -15,7 +15,8 @@
 #include "net.h"
 #include <cuda_runtime.h>
 
-int nwc_net_child(int argc, char **argv);   /* net_test.c: a worker of the multi-node tests */
+int nwc_net_child(int argc, char **argv);
+const char *mcuda_backend(void);   /* net_test.c: a worker of the multi-node tests */
 
 extern const nwc_test __start_nwc_tests[], __stop_nwc_tests[];
 
@@ -105,6 +106,12 @@ static void start(trun *r, tres *x, int jobs, int gpu, int stream, const char *t
             const cudaError_t e = cudaGetDeviceCount(&nd);
             if (e && e != cudaErrorNoDevice && e != cudaErrorInsufficientDriver) {
                 fprintf(stderr, "nwc test: %s: the GPU probe failed: CUDA error %d (%s)\n", r->t->name, (int)e, cudaGetErrorString(e));
+                _exit(TRANSIENT);
+            }
+            /* (without MCUDA_BACKEND=gpu, mcuda falls back to its CPU run time, silently, when the driver's context fails: the
+               tests that need the GPU then skipped with "no GPU", the rest ran on the emulator; a pod's go suite, norm_repeat) */
+            if (!e && nd > 0 && strcmp(mcuda_backend(), "gpu") && !(getenv("MCUDA_BACKEND") && !strcmp(getenv("MCUDA_BACKEND"), "cpu"))) {
+                fprintf(stderr, "nwc test: %s: the GPU probe: mcuda chose its CPU run time (the driver failed)\n", r->t->name);
                 _exit(TRANSIENT);
             }
         }

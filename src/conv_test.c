@@ -142,6 +142,35 @@ static int test_conv_variants_f32(void) { return conv_variants_a(1); }
 NWC_TEST(conv_variants_f32);
 static int test_conv_variants_fp8(void) { return conv_variants_a(2); }
 NWC_TEST(conv_variants_fp8);
+/* the candidates the conv tuner could pick (from the whole product of its parameters' values, one per plan signature: 64 of
+   each conv's ~1000 spread over it; NWC_CONV_CANDS=all for every one, ~2.5 min a conv) for the forward, data gradient and
+   weight gradient convs of a few cases, in bf16, f32 and with e4m3 inputs, compiled (jit.c nwc_conv_cands_cc; mcc's error
+   fails the test, naming the source); the default ones run against the reference as conv_direct */
+static int conv_cands_body(void)
+{
+    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    static const int c[][9] = {{1, 32, 64, 6, 9, 17, 3, 1, 1}, {2, 16, 16, 5, 6, 7, 1, 0, 1}, {1, 32, 64, 9, 10, 11, 3, 1, 2}};
+    int bad = 0;
+    if (!getenv("NWC_CONV_CANDS")) setenv("NWC_CONV_CANDS", "64", 1);
+    for (int a = 0; a < 3; a++) {
+        if (a == 2) setenv("NWC_ACT", "fp8", 1);
+        for (size_t j = 0; j < sizeof c / sizeof *c; j++) {
+            const int n0 = nwc_conv_cands_done;
+            bad |= dcase(a == 1 ? "f32" : "bf16", a == 2 ? 2e-2 : 1e-5, c[j][0], c[j][1], c[j][2], c[j][3], c[j][4], c[j][5], c[j][6], c[j][7], c[j][8]);
+            printf("    %d candidates compiled\n", nwc_conv_cands_done - n0);
+            bad |= nwc_conv_cands_done == n0;
+        }
+    }
+    unsetenv("NWC_CONV_CANDS"), unsetenv("NWC_ACT");
+    return bad;
+}
+static int test_conv_cands(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends with the test) */
+{
+    const int r = conv_cands_body();
+    unsetenv("NWC_DCONV_ANY");
+    return r;
+}
+NWC_TEST(conv_cands);
 /* Winograd F(2,3) (conv_cu.c emit_fwd_wino): the forward conv and data gradient of 3^3 convs against the reference as
    conv_direct, at bf16's tolerance (U and V rounded to bf16), under each of its variants (NWC_DCV, [8] = 2) */
 static int test_conv_wino(void)

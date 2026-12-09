@@ -850,6 +850,68 @@ static void tune_release(void **scratch, const ctune *t, const ctune *a, const c
         if (!keep && scratch[t->sl[s]]) cudaFree(scratch[t->sl[s]]), scratch[t->sl[s]] = nullptr;
     }
 }
+int nwc_conv_cands_done;
+/* NWC_CONV_CANDS=n (conv_test conv_cands): the candidates the tuner could pick for each direct conv, from the whole product
+   of its parameters' values (one per plan signature, ~1000 a conv), n of them spread evenly over it (all: every one; a conv
+   of the test's took ~2.5 min on 24 cores), compiled, not run: a schedule the emitter gets wrong fails mcc here rather than
+   in some net's tuning. Returns the number compiled */
+int nwc_conv_cands_cc(jprog *p)
+{
+    char *pre = nwc_emit_cu(&(jprog){.nk = 0});
+    const size_t pl = strlen(pre);
+    int total = 0;
+    for (int i = 0; i < p->nk; i++) {
+        kern *k = &p->k[i];
+        int vals[NWC_DV][8], nv[NWC_DV], dv0[NWC_DV];
+        if (k->kind != K_CONV || !nwc_conv_params(k, vals)) continue;
+        memcpy(dv0, k->dv, sizeof dv0);
+        int64_t np = 1;
+        for (int d = 0; d < NWC_DV; d++) {
+            nv[d] = 0;
+            while (nv[d] < 8 && vals[d][nv[d]]) nv[d]++;
+            np *= nv[d] + 1;   /* (and 0: the default) */
+        }
+        char (*seen)[128] = nullptr, **srcs = nullptr;
+        int ns = 0, nsrc = 0;
+        int (*cd)[NWC_DV] = nullptr;   /* the distinct candidates */
+        char *b = nullptr;   /* the source being filled: the prelude, then up to 16 candidates */
+        size_t bl = 0;
+        for (int64_t c = 0; c < np; c++) {
+            int d[NWC_DV];
+            int64_t r = c;
+            for (int j = 0; j < NWC_DV; j++) d[j] = (int)(r % (nv[j] + 1)) ? vals[j][r % (nv[j] + 1) - 1] : 0, r /= nv[j] + 1;
+            char sig[128];
+            if (!nwc_conv_variant(k, d, sig, sizeof sig)) continue;
+            int dup = 0;
+            for (int q = 0; q < ns && !dup; q++) dup = !strcmp(seen[q], sig);
+            if (dup) continue;
+            seen = realloc(seen, sizeof *seen * (size_t)(ns + 1)), strcpy(seen[ns], sig);
+            cd = realloc(cd, sizeof *cd * (size_t)(ns + 1)), memcpy(cd[ns++], d, sizeof *cd);
+        }
+        const char *e = getenv("NWC_CONV_CANDS");
+        const int want = !strcmp(e, "all") ? ns : atoi(e) > 0 ? atoi(e) : 1, nsel = want < ns ? want : ns;
+        for (int q = 0; q < nsel; q++) {
+            memcpy(k->dv, cd[(int64_t)q * ns / nsel], sizeof k->dv);
+            char nm[32];
+            snprintf(nm, sizeof nm, "c%d", q);
+            char *body = nwc_emit_cu_conv(p, i, nm);
+            const size_t l = strlen(body);
+            if (!b) b = malloc(pl + 1), memcpy(b, pre, pl + 1), bl = pl;
+            b = realloc(b, bl + l + 1), memcpy(b + bl, body, l + 1), bl += l;
+            free(body);
+            if (q % 16 == 15) srcs = realloc(srcs, sizeof *srcs * (size_t)(nsrc + 1)), srcs[nsrc++] = b, b = nullptr;
+        }
+        if (b) srcs = realloc(srcs, sizeof *srcs * (size_t)(nsrc + 1)), srcs[nsrc++] = b;
+        memcpy(k->dv, dv0, sizeof dv0);
+        char **out = nwc_cc_many(srcs, nsrc, 1);   /* (mcc's error fails the run, naming the source) */
+        for (int j = 0; j < nsrc; j++) free(srcs[j]), free(out[j]);
+        free(srcs), free(out), free(seen), free(cd);
+        if (getenv("NWC_TUNE_VERBOSE")) fprintf(stderr, "nwc conv cands: kernel %d: %d of %d candidates compiled\n", i, nsel, ns);
+        total += nsel;
+    }
+    free(pre);
+    return total;
+}
 static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp)
 {
     const char *te = getenv("NWC_TUNE"), *verbose = getenv("NWC_TUNE_VERBOSE");
@@ -1084,6 +1146,7 @@ static void build(jprog *p)
         for (int i = 0; i < p->nk; i++) p->cfn[i] = tbl[i];
         if (p->arena_bytes && !(p->arena = malloc(p->arena_bytes))) nwc_fail("out of memory (arena %zu bytes)", p->arena_bytes);
     } else {
+        if (getenv("NWC_CONV_CANDS") && strcmp(getenv("NWC_CONV_CANDS"), "0")) nwc_conv_cands_done += nwc_conv_cands_cc(p);
         p->cfg = calloc((size_t)p->nk, sizeof *p->cfg);
         int anyg = 0;
         for (int i = 0; i < p->nk; i++) anyg |= p->k[i].kind == K_GEMM || (p->k[i].kind == K_CONV && p->k[i].rmacs >= CONV_TUNE_MACS);
