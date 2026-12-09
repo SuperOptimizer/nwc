@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "jit.h"
 
 const char *const nwc_op_name[OP_COUNT] = {
@@ -115,6 +116,12 @@ void nt_step_end(void)
         const int k = nwc_cur.nout + i;
         roots[k] = nwc_cur.as[i].v, kinds[k] = 1, targets[k] = nwc_cur.as[i].p;
     }
+    if (nr && nwc_graphopt_mode()) {   /* NWC_GRAPHOPT: the graph rewritten (gopt.c), before the precision search */
+        nt_node **r = nwc_graphopt_roots(nr, roots, kinds, targets);
+        free(roots), roots = r;
+        const char *dry = getenv("NWC_GRAPHOPT_DRY");   /* (measurement: the report, then exit) */
+        if (dry && *dry && strcmp(dry, "0")) fprintf(stderr, "%s\n", nwc_graphopt_last(nullptr)), fflush(stderr), _exit(0);
+    }
     if (nr && nwc_prec_on()) {   /* NWC_PREC: each site's format set (prec.c) */
         nt_node **r = nwc_prec_roots(nr, roots, kinds, targets);
         free(roots), roots = r;
@@ -157,7 +164,7 @@ void nt_free_all(void)
     if (nwc_cur.open) nt_step_end();
     for (nt_node *p = persist, *q; p; p = q) q = p->pnext, nwc_jit_free_node(p), free(p->val), free((char *)p->name), free(p);
     persist = nullptr, next_id = 1;   /* (no node left: the same program builds the same graph keys again, caches hit) */
-    nwc_jit_reset(), nwc_prec_reset();
+    nwc_jit_reset(), nwc_prec_reset(), nwc_graphopt_reset();
     free(step_nodes), step_nodes = nullptr, capstep = 0;
     free(nwc_cur.out), free(nwc_cur.as);
     memset(&nwc_cur, 0, sizeof nwc_cur);

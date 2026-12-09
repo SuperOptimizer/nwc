@@ -58,7 +58,9 @@ int main(int argc, char **argv)
         perror("nwc launch: bash");
         return 1;
     }
+    if (argc >= 2 && !strcmp(argv[1], "rulegen")) return nwc_rulegen(argc - 2, argv + 2);
     fprintf(stderr, "usage: nwc test [name...]\n"
+                    "       nwc rulegen [k] [out]                     generate + verify graphopt rules\n"
                     "       nwc coord HOST:PORT [STATE_DIR]          the multi-node coordinator\n"
                     "       nwc jobs HOST:PORT add CMD... | list      the coordinator's job queue\n"
                     "       nwc work HOST:PORT                        run queued jobs\n"

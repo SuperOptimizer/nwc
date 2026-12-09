@@ -78,6 +78,7 @@ per estimated second. Gradients equal the unplanned step's (`nwc test plan_budge
 | `NWC_ACT_SR=1` | | stochastic rounding for the gradients (keyed by element, same each step) |
 | `NWC_ACT_AT` | unset (default), `in` | where fp8 / mx4 rounding happens: at the producer (the conv epilogue stores it; GN + SiLU feeding a direct conv are rounded in its staging and never written, as in ufsm) or at each consumer's operand |
 | `NWC_PREC` | `off` (default), `search` | the compiler picks each stored tensor's and weight operand's format (f32 / bf16 / fp8 / mx4): an error-budget prune on the step's batch, then a short training A/B against f32 (loss within `NWC_PREC_TOL`), the fastest passing; cached per graph key ([details](docs/internals.md)) |
+| `NWC_GRAPHOPT` | `0` (default), `1`, `search` | graph-level superoptimisation before precision and lowering: generated and verified rewrite rules (`nwc rulegen`) plus domain rules (bias before a norm, parallel-conv merging, 1x1 / affine / pooling folds, concat splits, upsample commuting), equality saturation, extraction by a fusion-aware roofline cost, accepted only if nwc's real lowering costs less (`search`: if it runs faster); cached per graph ([docs/graphopt.md](docs/graphopt.md)) |
 
 With `NWC_GEMM=bf16` the direct conv's forward and data gradient on an fp8 input use the block-scaled
 `mma.kind::mxf8f6f4`, on an mx4 input `mma.kind::mxf4` (e2m1 x e2m1, sm_120a; plain e4m3 mma on Ada, below). Codecs are shared by reference and kernels (`src/mxq.inc`; `third_party/ultra` has the
@@ -286,7 +287,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `examples/` | `tinyconv`, `convbench`, `netbench`, `volinfer`, `ultra_train` (ultra's ink training on its real samples, [docs/ultra-compare.md](docs/ultra-compare.md)); `nets/<net>.c` the Vesuvius nets on random data (`build/examples/nets/<net> train\|infer [steps] [patch]`) |
 | `scripts/perfcheck.sh` | perf regression check |
 | `scripts/launch.sh` | `nwc launch`: a multi-node run over ssh / RunPod |
-| `docs/` | `nets.md`, `netperf.md`, `convbench.md`, `internals.md`, `perf-baseline.txt` |
+| `docs/` | `nets.md`, `netperf.md`, `convbench.md`, `graphopt.md`, `internals.md`, `perf-baseline.txt` |
 | `third_party/ultra` | fp / bf16 / MX4 helpers vendored from ultra |
 
 ## Dependency on microc

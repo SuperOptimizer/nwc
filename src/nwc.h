@@ -151,6 +151,13 @@ int nwc_ckpt_load_blob(const void *b, size_t len, nt_opt *o, const char *what);
 
 /* ref.c: realise the given nodes (and everything they need) with the reference interpreter, in double */
 void nwc_ref_run(int n, nt_node *const *roots);
+int nwc_rulegen(int argc, char **argv);   /* gopt_gen.c: `nwc rulegen` */
+/* NWC_GRAPHOPT=0|1|search (gopt.c, docs/graphopt.md): the step's graph rewritten by equality saturation and extraction by
+   cost, before the precision search and lowering; a plan cached per graph */
+int nwc_graphopt_mode(void);
+nt_node **nwc_graphopt_roots(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets);
+void nwc_graphopt_reset(void);
+const char *nwc_graphopt_last(int *searches);   /* tests: the last report, the searches run so far */
 uint64_t nwc_hash(uint64_t seed, uint64_t i);
 void nwc_ref_quant_store(const nt_node *q, const double *x, double *o);   /* x stored as the OP_QUANT q (a[0..2]) stores it */
 double nwc_quant(double v, int fmt);   /* one value to bf16, f16, e4m3 or e5m2 (round to nearest) */

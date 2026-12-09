@@ -1222,6 +1222,35 @@ char *nwc_prec_path(const char *key)
     snprintf(nm, sizeof nm, "%016llx", (unsigned long long)fnv1(dp.name, fnv1(key, 1469598103934665603ull)));
     return cache_path("prec", nm);
 }
+/* gopt.c's cache: <cache>/graphopt/<hash of the graph key and the device> */
+char *nwc_gopt_path(const char *key)
+{
+    struct cudaDeviceProp dp = {0};
+    if (nwc_backend() == BK_GPU) cudaGetDeviceProperties(&dp, 0);
+    else snprintf(dp.name, sizeof dp.name, "cpu");
+    char nm[40];
+    snprintf(nm, sizeof nm, "%016llx", (unsigned long long)fnv1(dp.name, fnv1(key, 1469598103934665603ull)));
+    return cache_path("graphopt", nm);
+}
+/* the roofline gopt.c's cost model uses: DRAM bytes a second, multiply-adds a second (f32 FMA, bf16 mma, e4m3 mma), as NWC_PROFILE
+   reports them (the device's measured clock and bandwidth, cached); on the CPU a nominal 50 GB/s and 1 / 1 / 1 TMAC/s */
+void nwc_roofline(double *bw, double rate[3])
+{
+    if (nwc_backend() != BK_GPU) {
+        *bw = 50e9, rate[0] = rate[1] = rate[2] = 1e12;
+        return;
+    }
+    struct cudaDeviceProp dp;
+    cudaGetDeviceProperties(&dp, 0);
+    double mhz, gbs;
+    dev_measure(&mhz, &gbs);
+    int bus = 0;
+    cudaDeviceGetAttribute(&bus, (enum cudaDeviceAttr)37, 0);
+    const double spec = (double)dp.memoryClockRate * 1e3 * 2 * bus / 8 / 1e9;
+    if (gbs < spec) gbs = spec;
+    *bw = gbs * 1e9;
+    for (int i = 0; i < 3; i++) rate[i] = (double)dp.multiProcessorCount * mhz * 1e6 * mac_rate(i, dp.name);
+}
 /* what a schedule's lowering is: kernels, their kinds and sizes, the buffers and their layouts (equal: the same program) */
 static uint64_t prog_sig(const jprog *p)
 {
