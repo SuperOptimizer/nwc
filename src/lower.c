@@ -153,7 +153,8 @@ typedef struct {
     int *m2_of;       /* by list index: a SUM of squares about the mean a direct conv's epilogue and a kernel after it compute (find_stats) */
     int *m2s;         /* of those, 3 slots each: the sums of x - c and (x - c)^2, the shift c */
     char *fq;         /* by list index: a stored format (NWC_ACT) whose conv's epilogue writes it (the conv gets no buffer) */
-    int *fqx;         /* ... the data gradient whose epilogue evaluates its value (an elementwise expression of it, find_dg_epi): list index + 1 */
+    int *fqx;         /* ... the conv whose epilogue evaluates its value (an elementwise expression of it: a data gradient's,
+                         find_dg_epi, a forward conv's bias / mask / ReLU, fq_conv): list index + 1 */
     char *sq;         /* by list index: a staged OP_QUANT (nwc_act_staged) its convs' staging rounds (no buffer) */
     int *qsum;        /* by list index: a QST kernel that also sums its value per channel (the value's one other reader, a SUM over
                          the spatial axes: a bias gradient), the SUM's index; at that SUM, the QST's (find_qsums); else -1 */
@@ -161,6 +162,8 @@ typedef struct {
     int epi_load;
     int sched;        /* SC_* (jit.h) */
     char *absorb;     /* by list index: 1 a root computed and stored by the kernel of the node it flows into, 2 that kernel (absorb) */
+    int *ep;          /* by list index: an elementwise node a direct conv's epilogue computes from its output (find_epis), the conv's
+                         list index + 1 (the conv gets no buffer); else 0 */
 } lw;
 
 static int is_move(nwc_op op) { return op >= OP_RESHAPE && op <= OP_FLIP; }
@@ -839,7 +842,24 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         k->ga = x_load(&k->p, xq, f);
     } else k->ga = Q ? s2d_x(L, t, v, Q) : expr(L, sq ? X->in[0] : X, v, 0);
     if (sq) k->sxl = staged_load(L, k, v, dc), k->sqseed = (uint64_t)X->a[2];
-    if (sy != t && sy->op == OP_QUANT) k->qo = (int)p->slot[k->out].dt, k->qseed = (uint64_t)sy->a[2];   /* (each phase's) */
+    if (sy != t && sy->op == OP_QUANT) {
+        /* (each phase's; the stored value a function of the output, find_dg_epi / fq_conv: kern qx, dg_epi_setup below) */
+        k->qo = (int)p->slot[k->out].dt, k->qseed = (uint64_t)sy->a[2];
+    } else if (sy != t) {   /* find_epis: sy elementwise in the conv's output, at the epilogue's v10 .. v14 (n, co, z, y, x) */
+        xpool *x = &k->p;
+        int ve[5];
+        for (int d = 0; d < 5; d++) x->vext[10 + d] = t->shape[d], ve[d] = x_var(x, 10 + d);
+        if (!k->epi) k->epi = x_load(x, k->out, x_ci(x, 0));
+        L->epi = t, L->epi_load = k->epi;
+        k->oex = expr(L, sy, ve, 1);
+        for (int j = 0; j < L->g.n; j++)
+            if (L->ep[j] == -sy->lix) {   /* (find_epis: its stored format too, a function of sy read as the load epi) */
+                nt_node *q = L->g.list[j];
+                L->epi = sy;
+                k->q2 = L->slot[j] + 1, k->qseed = (uint64_t)q->a[2], k->q2x = expr(L, q->in[0], ve, 0);
+            }
+        L->epi = nullptr;
+    }
     if (Q) {   /* the roofline's multiply-adds: the strided conv's own (not the space-to-depth's zero taps) */
         k->s2d = 1;
         k->tmacs = (double)dc[1] * (double)nwc_numel(wg ? t : t->in[1]) * (double)(dc[7] * dc[8] * dc[9]);
@@ -1206,6 +1226,7 @@ static void gemm_kernel(lw *L, nt_node *t)
     int fold = 0;   /* a batched matmul whose B (A) is the same for every batch: one GEMM with the batch folded into m (n) */
     if (t->op == OP_MATMUL) {
         const int R = t->rank;
+        k->dfma = (int)t->a[0];   /* (nt_matmul_f32) */
         k->gb = prodd(t->shape, 0, R - 2), k->gm = t->shape[R - 2], k->gn = t->shape[R - 1], k->gk = t->in[0]->shape[R - 1];
         const char *ef = getenv("NWC_NO_BFOLD");
         if (k->gb > 1 && !(ef && strcmp(ef, "0"))) {
@@ -1422,6 +1443,10 @@ static void build_kernel(lw *L, nt_node *t, int out)
     int v[2 * NT_MAXDIM + 4];
     if (L->m2_of[t->lix - 1] >= 0) {
         m2_kernel(L, t, t->lix - 1);
+        return;
+    }
+    if (L->ep[t->lix - 1] > 0) {   /* the conv's epilogue computes it (find_epis) */
+        dconv_kernel(L, L->g.list[L->ep[t->lix - 1] - 1], t);
         return;
     }
     switch (t->op) {
@@ -1772,6 +1797,138 @@ static void stage_guard(lw *L, int *mat)
     free(seen);
 }
 
+/* ---- elementwise epilogues: z = f(y, ...) for a direct conv's output y read by nothing else, every other operand of f small
+   (a bias, a mask of 1 / C the size: broadcast) or of z's shape and read at z's own index (a ReLU's mask in the backward):
+   the conv's epilogue computes z from its accumulators (kern oex) and stores it, y is never written (one f32 pass over the
+   output instead of three: y written, read back with the rest, z written). GPU, bf16 forward form; NWC_NO_EPI=1: off ---- */
+/* -1: not so; 1: the conv is below t (every node between read by one user only, so nothing else needs y); 0: it is not */
+static int ep_walk(const lw *L, const int *mat, const nt_node *t, const nt_node *z, int64_t n, int same, int *nbig, int *conv, int depth)
+{
+    if (depth > 48) return -1;
+    if (t->op == OP_CONST) return 0;
+    const int i = t->lix - 1;
+    if (t != z && (mat[i] || is_leaf(t))) {
+        if (nwc_numel(t) * 8 < n) return 0;   /* (small: read through any index) */
+        if (!same || t->rank != z->rank || memcmp(t->shape, z->shape, sizeof *t->shape * (size_t)t->rank)) return -1;
+        if (!is_leaf(t) && dconv_fwd(L, t) && !conv_strided(t) && L->g.users[i] == 1 && !L->fq[i] && *conv < 0) {
+            *conv = i;
+            return 1;
+        }
+        return ++*nbig <= 2 ? 0 : -1;
+    }
+    if (t->op == OP_EXPAND || t->op == OP_RESHAPE) {
+        if (nwc_numel(t->in[0]) * 8 >= n) return -1;   /* (only small things broadcast) */
+        return ep_walk(L, mat, t->in[0], z, n, 0, nbig, conv, depth + 1) < 0 ? -1 : 0;
+    }
+    if (!is_elem(t->op) || is_kernel_op(t) || t->op == OP_QUANT || t->op == OP_RAND) return -1;
+    int r = 0;
+    for (int k = 0; k < t->nin; k++) {
+        const int q = ep_walk(L, mat, t->in[k], z, n, same && t->in[k]->rank == t->rank, nbig, conv, depth + 1);
+        if (q < 0) return -1;
+        r |= q;
+    }
+    return r && t != z && L->g.users[i] != 1 ? -1 : r;
+}
+/* t elementwise in z (read at its own index; 1) and in small things only (0); -1 not so */
+static int ep_fz(const lw *L, const int *mat, const nt_node *t, const nt_node *z, int64_t n, int depth)
+{
+    if (t == z) return 1;
+    if (depth > 32) return -1;
+    if (t->op == OP_CONST) return 0;
+    if (mat[t->lix - 1] || is_leaf(t)) return nwc_numel(t) * 8 < n ? 0 : -1;
+    if (t->op == OP_EXPAND || t->op == OP_RESHAPE) return nwc_numel(t->in[0]) * 8 < n && ep_fz(L, mat, t->in[0], z, n, depth + 1) == 0 ? 0 : -1;
+    if (!is_elem(t->op) || is_kernel_op(t) || t->op == OP_QUANT || t->op == OP_RAND || t->rank != z->rank) return -1;
+    int r = 0;
+    for (int k = 0; k < t->nin; k++) {
+        const int q = ep_fz(L, mat, t->in[k], z, n, depth + 1);
+        if (q < 0) return -1;
+        r |= q;
+    }
+    return r;
+}
+/* the direct forward conv t (n elements) is a function of, through unbuffered single-user elementwise ops whose other operands
+   are small (ep_fz), else null */
+static nt_node *fq_conv(const lw *L, const int *mat, nt_node *t, int64_t n, int depth)
+{
+    if (depth > 32 || is_leaf(t)) return nullptr;
+    if (depth && dconv_fwd(L, t)) return t;
+    if (mat[t->lix - 1] || L->g.users[t->lix - 1] != 1 || !is_elem(t->op) || is_kernel_op(t) || t->op == OP_QUANT || t->op == OP_RAND ||
+        nwc_numel(t) != n)
+        return nullptr;
+    nt_node *c = nullptr;
+    for (int k = 0; k < t->nin; k++) {
+        nt_node *u = t->in[k];
+        if (u->op == OP_CONST || nwc_numel(u) * 8 < n || ((u->op == OP_EXPAND || u->op == OP_RESHAPE) && nwc_numel(u->in[0]) * 8 < n)) continue;
+        if (c) return nullptr;   /* (two big operands) */
+        if (!(c = fq_conv(L, mat, u, n, depth + 1))) return nullptr;
+    }
+    return depth || (c && ep_fz(L, mat, t, c, n, 0) == 1) ? c : nullptr;
+}
+static void find_epis(lw *L, int *mat, int nr, nt_node *const *roots)
+{
+    const char *e = getenv("NWC_NO_EPI"), *gm = getenv("NWC_GEMM");
+    L->ep = calloc((size_t)L->g.n, sizeof *L->ep);
+    if (L->p->backend != BK_GPU || (e && strcmp(e, "0")) || !gm || strcmp(gm, "bf16")) return;
+    for (int i = 0; i < L->g.n; i++) {
+        nt_node *z = L->g.list[i];
+        if (!mat[i] || L->absorb[i] || is_leaf(z) || is_kernel_op(z) || !is_elem(z->op) || z->op == OP_QUANT || z->rank != 5 || z->dt != NT_F32) continue;
+        int nbig = 0, c = -1;
+        if (ep_walk(L, mat, z, z, nwc_numel(z), 1, &nbig, &c, 0) != 1) continue;
+        nt_node *y = L->g.list[c];
+        int root = 0;
+        for (int r = 0; r < nr; r++) root |= roots[r] == y;
+        if (root || conv_fma(L, y) || y->rank != 5 || L->ep[c]) continue;
+        L->ep[i] = c + 1, mat[c] = 0;
+        /* a stored format of a function of z alone (and small things: a ReLU) written by a QST kernel of its own: the same
+           epilogue writes it too (kern q2), z is not read back for it */
+        for (int j = i + 1; j < L->g.n; j++) {
+            nt_node *q = L->g.list[j];
+            if (!is_qst(q) || !mat[j] || L->fq[j] || L->sq[j] || L->qsum[j] >= 0 || q->rank != 5 || memcmp(q->shape, z->shape, sizeof z->shape))
+                continue;
+            int rq = 0;
+            for (int r = 0; r < nr; r++) rq |= roots[r] == q;
+            if (!rq && ep_fz(L, mat, q->in[0], z, nwc_numel(z), 0) == 1) {
+                L->ep[j] = -(i + 1);
+                break;
+            }
+        }
+    }
+}
+
+/* NWC_KDUMP=1: each kernel, its output and the slots it reads (the node each holds, dtype, elements), to stderr */
+static void kdump_slot(const jprog *p, int s)
+{
+    static const char *const kn[] = {"temp", "in", "param", "ext"};
+    const jslot *q = &p->slot[s];
+    const nt_node *t = q->node;
+    const char *dt = q->dt == ST_BF16 ? "bf16" : q->dt == ST_MX8 ? "mx8" : q->dt == ST_MX4 ? "mx4" : q->dt == NT_F32 ? "f32" : "i";
+    fprintf(stderr, " s%d:%s:%s:%s%s:%lld", s, kn[q->kind], t ? nwc_op_name[t->op] : "?", dt, q->cl ? "cl" : "", (long long)q->numel);
+    if (t && t->nin) {
+        fprintf(stderr, "(");
+        for (int i = 0; i < t->nin; i++) fprintf(stderr, "%s%s", i ? "," : "", nwc_op_name[t->in[i]->op]);
+        fprintf(stderr, ")");
+    }
+}
+static void kdump(const jprog *p)
+{
+    static const char *const kk[] = {"map", "scatter", "mx4", "gemm", "conv", "convw", "qst", "attn"};
+    int *s = malloc(sizeof *s * (size_t)(p->nslot + 1));
+    for (int i = 0; i < p->nk; i++) {
+        const kern *k = &p->k[i];
+        int nop[OP_COUNT + 16] = {0};
+        for (int e = 0; e < k->p.n; e++) nop[k->p.x[e].k]++;
+        fprintf(stderr, "K%d %s red%d xn%d ld%d out", i, kk[k->kind], k->nred, k->p.n, nop[X_LOAD]);
+        kdump_slot(p, k->out);
+        for (int j = 0; j < k->nxo; j++) kdump_slot(p, k->xo[j]);
+        fprintf(stderr, " <-");
+        const int n = nwc_kslots(p, k, s);
+        for (int j = 0; j < n; j++)
+            if (s[j] != k->out) kdump_slot(p, s[j]);
+        fprintf(stderr, "\n");
+    }
+    free(s);
+}
+
 jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, const char *key, int sched)
 {
     lw L = {.sched = backend == BK_GPU ? sched : 0};
@@ -1831,13 +1988,18 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     {
         const char *qe = getenv("NWC_NO_QEPI"), *gm = getenv("NWC_GEMM");
         const int on = backend == BK_GPU && !(qe && strcmp(qe, "0")) && gm && !strcmp(gm, "bf16");
+        const char *fx = getenv("NWC_NO_QEPIX");
         for (int i = 0; on && i < n; i++) {
             nt_node *t = L.g.list[i], *y = t->nin ? t->in[0] : nullptr;
-            if (!is_qst(t) || is_leaf(y) || !dconv_fwd(&L, y) || conv_strided(y) || L.g.users[y->lix - 1] != 1 || y->rank != 5) continue;
+            if (!is_qst(t) || is_leaf(y)) continue;
+            /* (or a function of the conv's output alone and of small things, the bias, the ReLU: the epilogue evaluates it,
+               find_epis' rule; NWC_NO_QEPIX=1: not so) */
+            if (!dconv_fwd(&L, y) && !(fx && strcmp(fx, "0")) && y->rank == 5) y = fq_conv(&L, mat, y, nwc_numel(y), 0);
+            if (!y || is_leaf(y) || !dconv_fwd(&L, y) || conv_strided(y) || L.g.users[y->lix - 1] != 1 || y->rank != 5) continue;
             int root = 0;
             for (int r = 0; r < nr; r++) root |= roots[r] == y;
             if (root || conv_fma(&L, y)) continue;
-            L.fq[i] = 1, mat[y->lix - 1] = 0;
+            L.fq[i] = 1, L.fqx[i] = y == t->in[0] ? 0 : y->lix, mat[y->lix - 1] = 0;
         }
     }
     /* a staged rounding (nwc_act_staged) read only by direct forward convs on the block-scaled mma: each one's staging rounds
@@ -1872,6 +2034,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     L.absorb = calloc((size_t)n, 1);
     stage_guard(&L, mat);
     absorb(&L, mat, nr, roots);
+    find_epis(&L, mat, nr, roots);
     /* slots: leaves in graph order (the binding order of every run), then the buffers */
     for (int i = 0; i < n; i++) {
         nt_node *t = L.g.list[i];
@@ -1894,7 +2057,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         const int q = L.qsum[i];
         if (q >= 0 && q < i) continue;   /* (a QST and the SUM it computes: built at the first of the two) */
         const int b = q >= 0 && L.g.list[i]->op == OP_SUM ? q : i;
-        if (L.slot[b] >= 0 && p->slot[L.slot[b]].kind == SB_TEMP && L.stat_of[b] < 0 && !(L.absorb[b] & 1)) build_kernel(&L, L.g.list[b], L.slot[b]);
+        if (L.slot[b] >= 0 && p->slot[L.slot[b]].kind == SB_TEMP && L.stat_of[b] < 0 && !(L.absorb[b] & 1) && L.ep[b] >= 0) build_kernel(&L, L.g.list[b], L.slot[b]);
     }
     for (int s = 0; s < p->nslot; s++)
         if (p->slot[s].kind == SB_INPUT && p->slot[s].node->a[0] > p->nrep) p->nrep = (int)p->slot[s].node->a[0];
@@ -1905,8 +2068,9 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         }
     p->root = calloc((size_t)nr, sizeof *p->root), p->nroot = nr;
     for (int i = 0; i < nr; i++) p->root[i] = (jroot){L.slot[roots[i]->lix - 1], kinds[i], targets ? targets[i] : nullptr};
+    if (getenv("NWC_KDUMP")) kdump(p);
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum);
+    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep);
     release(&L.g);
     roofline(p);
     nwc_plan(p);   /* the arena: temporaries, and on the GPU the inputs too (plan.c) */

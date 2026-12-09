@@ -58,6 +58,7 @@ Mean of each 1000 steps (steps 1-1000, ..., 3001-4000) and of all 4000:
 | nwc bf16 + fp8 | 0.5314 | 0.4096 | 0.3841 | 0.3847 | 0.4275 |
 | nwc bf16 + mx4 SR | 0.5486 | 0.4133 | | | |
 | nwc bf16 + mx4 SR, fp4 weight gradient (wf/opt2) | 0.5495 | 0.4166 | | | |
+| nwc bf16 + mx4 SR, wf/opt3 (f32 Gram-space Newton-Schulz, ReLU mask from the stored copy) | 0.5256 | 0.4103 | | | |
 
 ## Step time
 
@@ -71,6 +72,7 @@ Median step ms (loader waits excluded, both), RTX 5060 Ti:
 | nwc bf16 + `NWC_ACT=fp8` | 206 | 65 min (tuning) |
 | nwc bf16 + `NWC_ACT=mx4 NWC_ACT_SR=1`, `NWC_TUNE=0` | 288 | 38 s |
 | the same, wf/opt2 (fp4 weight gradient, GEMM split-K, fused channel sums) | 140 | 4 s (cached kernels) |
+| the same, wf/opt3 (Gram-space Newton-Schulz, conv epilogues, GEMM tiles) | 106 | 4 s (cached kernels) |
 
 Under `NWC_PROFILE=1` the bf16 step spends 238 ms in kernels: the direct convs at 1.1-1.7x and their weight gradients
 at 1.7-1.9x the bf16 tensor-core floor (26.8 TMAC/s), the 128^3 x 32 channel elementwise maps at 1-1.5x the DRAM floor.
@@ -89,6 +91,22 @@ channel-sum fusion and the small convs kept direct (docs/netperf.md, round 2); u
 288 -> 140 ms against ultra's 99 (the rest: NorMuon's Newton-Schulz GEMMs, ~31 ms, and the elementwise maps). Round 3 (data gradient
 on tap pairs, its epilogue storing the next fp4 gradient, docs/netperf.md): block means 0.5475 / 0.4140, ultra_train
 160 -> 131 ms over 300 steps on main's build at that point.
+
+Round 3 (wf/opt3, docs/netperf.md): ultra_train mx4 + SR 134.5 -> 106.4 ms median (40 steps, idle 5060 Ti; kernels 2822
+-> 1906 a step). NorMuon's Newton-Schulz on the matrices of at most 192 rows runs in the Gram space in f32, all of them
+batched (A = X X^T, 5 iterations of 192^3 products on the 39 padded Gram matrices at once, then Q X); the conv epilogues write the bias /
+mask / ReLU maps and the stored copies the next conv reads, the ReLU's gradient mask comes from that copy (as ultra's ReLU
+on read); the GEMM heuristic takes 64 x 128 tiles. Loss over the same 2000 windows: block means 0.5256 / 0.4103 (wf/opt2
+0.5495 / 0.4166, f32 0.5295 / 0.4091, ultra 0.5254 / 0.4035). What is left (NWC_PROFILE=min, ~100 ms of kernels): the
+forward and data-gradient convs 23 ms (ultra 17), the weight gradients and their rounding 24 (ultra 21), the stored-format
+writers, maps and reductions 31, NorMuon's X-space bf16 GEMMs for the 256-1280-row matrices 19 (at 1.5x the bf16 floor),
+and ~6 ms of gaps between the 1906 kernels.
+
+Both together (wf/opt3 merged with main at 8dbce60: the forward convs' epilogues writing the stored ReLU, the data
+gradients' writing the stored masked gradient and the bias sums): ultra_train 40 steps median 105.8 ms (min 101.8; the
+5060 Ti shared with other jobs), 95 ms of kernels in 1881 (GEMMs 19, data gradients 15.6, weight gradients and their
+rounding 24, forward convs 8.5, stored-format writers 9, maps and reductions 15). Loss over the same 2000 windows: block
+means 0.5276 / 0.4095.
 
 ## Conclusions
 

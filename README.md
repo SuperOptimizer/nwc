@@ -204,6 +204,11 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_ACT_SR=1` | stochastic rounding of gradients in `NWC_ACT` formats |
 | `NWC_ACT_AT=in` | round low-precision operands at each consumer instead of at the producer (default) |
 | `NWC_WG_MX` | `0`: the 3^3 conv weight gradient under `NWC_ACT=mx4` / `fp8` stays bf16 (default: block-scaled mma on sm_120a; `1` everywhere, the reference emulating it) |
+| `NWC_RELU_MASK=f32` | `NWC_ACT`: a ReLU read by a conv through its stored format takes its gradient mask from its f32 input (default: from the stored copy, as ultra) |
+| `NWC_NO_QEPIX=1` | GPU `NWC_GEMM=bf16`: a stored format of a function of a direct conv's output (bias, mask, ReLU) in a kernel of its own, not the conv's epilogue |
+| `NWC_NO_EPI=1` | GPU `NWC_GEMM=bf16`: an elementwise function of a direct conv's output in a kernel of its own, not the conv's epilogue |
+| `NWC_NS_GRAM=0` | NorMuon: every Newton-Schulz iteration in X space (bf16), none in the Gram space (f32, batched) |
+| `NWC_KDUMP=1` | print each kernel with the slots it writes and reads and their nodes' ops |
 | `NWC_NO_QSUM=1` | `NWC_ACT`: a gradient's channel sums (bias) in their own kernel, not in its stored format's writer |
 | `NWC_PREC` | `search`: per-tensor precision search (`off` default) |
 | `NWC_PREC_BUDGET`, `NWC_PREC_TOL`, `NWC_PREC_STEPS` | the prune's relative RMS error bound (0.2), the A/B's loss tolerance (0.01), its steps (8) |
@@ -227,8 +232,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_MXF4=0` | GPU: an mx4 conv input widened to e4m3 onto the fp8 block-scaled mma (weights e4m3) instead of the fp4 `kind::mxf4` mma |
 | `NWC_NO_SPMMA=1` | GPU: 2:4 sparse conv weights (`nt_sparse24`) on the dense bf16 mma instead of the sparse one |
 | `NWC_UP_FUSE=1` | `nt_upsample_linear` x2 as slices / pads / arithmetic instead of a matmul per axis |
-| `NWC_TUNE` | `0`: heuristic tiles, no on-device tuning |
-| `NWC_TUNE_VERBOSE=1` | report the tuner |
+| `NWC_TUNE` | `0`: heuristic tiles, no on-device tuning; `gemm`: GEMMs tuned, convs not |
+| `NWC_TUNE_VERBOSE=1` | report the tuner (GEMMs: the pick against the heuristic's tile and time) |
 | `NWC_DCV=d0,..,d8` | force a direct-conv variant on every conv (tests; d8 1 direct, 2 Winograd) |
 | `NWC_WINO` | `0`: no Winograd convs (nor in the tuner); `1`: Winograd for every eligible conv by default |
 | `NWC_SEARCH` | `0` off, `1` on for any step (default: steps of 1 GFLOP or more) |
