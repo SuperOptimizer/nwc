@@ -472,21 +472,21 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
     /* the tile's area within the matrix, among tiles at most half empty (a 13-row product: 16-row tiles, not 128), counting the
        blocks of split-K (ksplit): a long-K product with few output tiles takes big tiles split along K, not small ones */
     for (int i = 0; i < nc; i++) {
-        if (c[i].aord != ao || c[i].bord != bo || c[i].bm * c[i].bn > gcap(&c[i])) continue;
+        if (c[i].aord != ao || c[i].bord != bo || c[i].bm * c[i].bn > gcap(&c[i]) || !nwc_gemm_ok(k, &c[i])) continue;
         const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb * c[i].split;
         const double a = (double)(c[i].bm < k->gm ? c[i].bm : k->gm) * (double)(c[i].bn < k->gn ? c[i].bn : k->gn);
         if (blocks >= 2.0 * sms && 2 * a >= (double)c[i].bm * c[i].bn && a > area) best = i, area = a;
     }
     if (best >= 0) return best;
     for (int i = 0; i < nc; i++) {
-        if (c[i].aord != ao || c[i].bord != bo || c[i].bm * c[i].bn > gcap(&c[i])) continue;
+        if (c[i].aord != ao || c[i].bord != bo || c[i].bm * c[i].bn > gcap(&c[i]) || !nwc_gemm_ok(k, &c[i])) continue;
         const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb * c[i].split;
         const double a = (double)c[i].bm * c[i].bn;
         if (blocks >= 2.0 * sms && a > area) best = i, area = a;
     }
     if (best >= 0) return best;
     for (int i = 0; i < nc; i++)
-        if (c[i].aord == ao && c[i].bord == bo && (best < 0 || (double)c[i].bm * c[i].bn < area)) best = i, area = (double)c[i].bm * c[i].bn;
+        if (c[i].aord == ao && c[i].bord == bo && nwc_gemm_ok(k, &c[i]) && (best < 0 || (double)c[i].bm * c[i].bn < area)) best = i, area = (double)c[i].bm * c[i].bn;
     return best < 0 ? 0 : best;
 }
 
@@ -544,7 +544,7 @@ static void tune(jprog *p, void **scratch)
         FILE *f = fopen(path, "r");
         int pick = -1;
         if (f) {
-            if (fscanf(f, "%d", &pick) != 1 || pick < 0 || pick >= nc) pick = -1;
+            if (fscanf(f, "%d", &pick) != 1 || pick < 0 || pick >= nc || !nwc_gemm_ok(k, &cand[pick])) pick = -1;
             fclose(f);
         }
         if (pick >= 0) {
@@ -622,12 +622,13 @@ static void tune(jprog *p, void **scratch)
             static char names[64][8];
             snprintf(names[c], 8, "c%d", c);
             double t = 1e30;
+            if (!nwc_gemm_ok(k, &g->cand[c])) continue;   /* (unlaunchable) */
             if (getenv("NWC_TUNE_VERBOSE") && atoi(getenv("NWC_TUNE_VERBOSE")) > 1)
                 fprintf(stderr, "nwc tune: kernel %d candidate %d: %dx%dx%d split %d prec %d, grid %u %u %u\n", g->i, c, g->cand[c].bm, g->cand[c].bn,
                         g->cand[c].bk, g->cand[c].split, (int)g->cand[c].prec, grid[0], grid[1], grid[2]);
             for (int r = 0; r < 4; r++) {
                 const double t0 = wall();
-                if (__mcuda_launch(m, names[c], grid, block, 0, nullptr, args)) { t = 1e30; break; }
+                if (__mcuda_launch(m, names[c], grid, block, 0, nullptr, args)) { cudaGetLastError(), t = 1e30; break; }
                 ck(cudaDeviceSynchronize(), "tune");
                 const double dt = wall() - t0;
                 if (r && dt < t) t = dt;   /* the first run loads the kernel */
@@ -635,7 +636,7 @@ static void tune(jprog *p, void **scratch)
             if (t < best) best = t, pick = c;
         }
         scr_drop(scratch, sl2, ns);
-        g->pick = pick < 0 ? 0 : pick;
+        g->pick = pick < 0 ? heuristic(k, g->cand, g->nc, dp.multiProcessorCount) : pick;
         if (best < 1e29) nwc_kt_note(p, g->i, best, 1);
         if (getenv("NWC_TUNE_VERBOSE"))
             fprintf(stderr, "nwc tune: kernel %d (%lld x %lld x %lld, batch %lld): candidate %d of %d, %.3f ms\n", g->i, (long long)k->gm,

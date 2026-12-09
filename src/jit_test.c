@@ -218,3 +218,27 @@ static int test_jit_tensorcore(void)
     return tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2);
 }
 NWC_TEST(jit_tensorcore);
+
+/* GEMM schedules the device cannot launch (gridDim.y past 65535: a 2M-row product's 16- and 32-row tiles) are never picked:
+   the tuner timed them as the fastest (the launch fails, nothing runs) and the step then left the output unwritten */
+static int test_gemm_grid_limits(void)
+{
+    kern k = {0};
+    k.kind = K_GEMM, k.gm = 2097152, k.gn = 256, k.gk = 128, k.gb = 1;
+    gcfg c[64];
+    int fails = 0, bad = 0;
+    for (int pr = 0; pr < 3; pr++) {
+        const int nc = nwc_gemm_candidates(&k, (gprec)pr, 36, c, 64);
+        for (int i = 0; i < nc; i++) {
+            unsigned g[3], b[3];
+            nwc_gemm_grid(&k, &c[i], g, b);
+            const int fits = g[1] <= 65535 && g[2] <= 65535 && g[0] < (1u << 31);
+            if (fits != nwc_gemm_ok(&k, &c[i])) printf("  FAIL candidate %d (%dx%d): grid %u %u %u, ok %d\n", i, c[i].bm, c[i].bn, g[0], g[1], g[2], nwc_gemm_ok(&k, &c[i])), fails++;
+            bad += !fits;
+        }
+    }
+    printf("  2097152 x 256 x 128: %d unlaunchable candidates rejected\n", bad);
+    if (!bad) printf("  FAIL no unlaunchable candidate: the case no longer tests the check\n"), fails++;
+    return fails;
+}
+NWC_TEST(gemm_grid_limits);
