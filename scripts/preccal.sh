@@ -6,12 +6,12 @@
 O=${1:?usage: preccal.sh OUT NET...}; shift
 mkdir -p "$O"
 B=$(cd "$(dirname "$0")/.." && pwd)/build/examples
-export NET_PRETRAIN=${NET_PRETRAIN:-200} NWC_TUNE=${NWC_TUNE:-0} NWC_SEARCH=${NWC_SEARCH:-0} NETBENCH_TIMEOUT=${NETBENCH_TIMEOUT:-1500}
+export NWC_TUNE=${NWC_TUNE:-0} NWC_SEARCH=${NWC_SEARCH:-0} NETBENCH_TIMEOUT=${NETBENCH_TIMEOUT:-1500}
 unset NWC_ACT NWC_GRAPHOPT NWC_JOINT
 for n in "$@"; do
     for c in ${PRECCAL_CFGS:-search bf16 f32}; do
         case $c in
-        search) e="NWC_GEMM=bf16 NWC_PREC=search NWC_PREC_VERBOSE=1" ;;
+        search) e="NWC_GEMM=bf16 NWC_PREC=search NWC_PREC_VERBOSE=1 NET_PRETRAIN=${NET_PRETRAIN:-200}" ;;   # (inference on 200 f32-trained steps)
         bf16) e="NWC_GEMM=bf16 NWC_PREC=f32" ;;
         f32) e="NWC_GEMM=f32 NWC_PREC=f32" ;;
         auto) e="NWC_PREC= NWC_PREC_VERBOSE=1" ;;   # (the default: unset)
