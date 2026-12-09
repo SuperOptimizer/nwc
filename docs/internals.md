@@ -409,6 +409,33 @@ step: forward). `build/examples/netbench [-s steps] [-m train|infer] [net[:patch
 `NWC_PROFILE`, and prints each net's step time against the roofline floor of its kernels and the 10 kernels losing the most
 time to their floor; results and the comparison with ufsm in `docs/netperf.md`.
 
+## The test suite's time (wf/fast, 2026-12-09)
+
+`nwc test` forks a process per test, `-j N` at once (main.c run_tests), and ends with the slowest tests and the time per
+phase from `nwc_jt` (mcc, ptxas by the precompile workers, tuning, the search, first runs: the driver's JIT of what the
+workers did not compile). Where the time went, GPU suite, def mode:
+
+- **The precompile workers opened on every GPU build.** `nwc_cc_cached` keyed without the arch flag, so every module
+  looked uncached and `build` / `tune` opened `NWC_JIT_PROCS` workers, each making a CUDA context, and `pool_close` waited
+  for them: 548-711 builds a suite, ~1 s each on a busy GPU. Base forlindesk2 (RTX 5060 Ti, shared): builds 526 of 711 s
+  (cold `NWC_CACHE`), 684 of 858 s warm; mcc 31 s, ptxas 5 s (the machine's mcuda cache warm). Fixed (one key function),
+  and workers given nothing to do are killed rather than waited for.
+- **The workers lose to the first launch in tests.** Fully cold (fresh `NWC_CACHE` and `MCUDA_CACHE`), mx + attn_fused:
+  -j 4 with 4 workers each 84 s (ptxas 217 s summed), no workers 45 s (first runs 118 s summed); -j 1 with 16 workers
+  231 s, none 94 s. The workers compile every kernel of a module, the first launch only those launched. Tests run without
+  workers (`NWC_TEST_JIT_PROCS`, default 0); nets keep them. Base def fully cold: ptxas 362 s for 5707 kernels (4 workers).
+- **Then**: CPU suite run time dominated (sparse_tile 62 s of 142); GPU warm def 37.5 s at -j 4 with mcc 0.2 s and
+  ptxas 2.2 s, cold `NWC_CACHE` 78 s with mcc 27.5 s and first runs 99 s (summed over tests). A fully cold machine pays ptxas
+  for ~5000-6000 kernels a mode.
+- mcc builds nwc itself in 0.3 s (full) / 0.1 s (one file): not worth work.
+- Cache keys: two warm runs recompile nothing except tests that search on timing with their caches off (joint_gopt,
+  `NWC_JOINT_CACHE=0`: 12 mcc runs). The compiler's identity in the key is now a hash of its bytes (and
+  mcuda_device.h), not its path and mtime, so `NWC_CACHE=/data/nwc-cache-shared` serves checkouts, symlinked installs
+  and pods with the same mcc.
+- The old in-process runner lost the suite's mode: act_quant, gopt_* `unsetenv` `NWC_ACT` / `NWC_GRAPHOPT` at their
+  end, so the fp8 / mx4 / graphopt suites ran almost every test in the default mode. Isolated, 20 tests with f32 tolerances
+  fail there; they are flagged `NWC_T_PLAIN` (run with those unset, as before) and the rest now really run in the mode.
+
 ## Off-floor kernels: strided, depthwise and tiny convs, maps, host time
 
 Measured on an RTX PRO 6000 Blackwell (188 SMs, 1.6 TB/s) at the nets' real patches; `docs/netperf.md` has the tables.

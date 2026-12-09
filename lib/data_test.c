@@ -164,7 +164,7 @@ static int test_zarr_read(void)
     cleanup();
     return bad;
 }
-NWC_TEST(zarr_read);
+NWC_TEST_F(zarr_read, NWC_T_QUICK);
 
 static int test_zarr_sampler(void)
 {
@@ -224,7 +224,7 @@ static int test_zarr_sampler(void)
     cleanup();
     return bad;
 }
-NWC_TEST(zarr_sampler);
+NWC_TEST_F(zarr_sampler, NWC_T_QUICK);
 
 /* ---- sharded zarr v3 (sharding_indexed), written here: shards of SHZ x SHY x SHX holding chunks of CZ x CY x CX ---- */
 enum { SHZ = 8, SHY = 10, SHX = 12 };
@@ -361,7 +361,7 @@ static int test_zarr_shard(void)
     cleanup();
     return bad;
 }
-NWC_TEST(zarr_shard);
+NWC_TEST_F(zarr_shard, NWC_T_QUICK);
 
 /* ---- sharded volcomp, as the scroll volumes are stored: u8, 128^3 chunks, shards of 128 x 256 x 256 ---- */
 static void make_volcomp(const char *dir, const int S[3], float q, uint8_t (*fv)(int, int, int))
@@ -510,4 +510,4 @@ static int test_zarr_volcomp(void)
     cleanup();
     return bad;
 }
-NWC_TEST(zarr_volcomp);
+NWC_TEST_F(zarr_volcomp, NWC_T_QUICK);

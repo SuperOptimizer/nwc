@@ -153,4 +153,4 @@ static int test_attn_fused(void)
     fflush(stdout);
     return bad;
 }
-NWC_TEST(attn_fused);
+NWC_TEST_F(attn_fused, NWC_T_QUICK);

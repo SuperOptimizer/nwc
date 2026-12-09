@@ -403,4 +403,4 @@ static int test_losses(void)
     bad |= t_vwt();
     return bad;
 }
-NWC_TEST(losses);
+NWC_TEST_F(losses, NWC_T_QUICK);
