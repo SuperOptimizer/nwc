@@ -10,7 +10,8 @@
 #        pod:NAME      a RunPod pod, through /data/nwc-pods/NAME/ssh (PODS), work directory /root/intgate
 #        ssh:HOST[:DIR] any machine ssh reaches, work directory DIR (default /tmp/intgate)
 # Options:
-#   -s SHA   the nwc commit (a sha, or a ref fetched from origin, e.g. int/ultra), archived from REPO: unpushed is fine
+#   -s SHA   the nwc commit: a sha or HEAD (REPO's), or a ref fetched from origin (int/ultra); archived from REPO, so an
+#            unpushed commit is fine
 #   -m MCC   the mcc binary (default $NWC_MCC, else ~/.local/mcc/mcc); remote hosts get a copy of its install directory
 #   -w WORK  this run's directory (default /data/intgate-<sha>-<time>): time.log, results, summary.txt, jobs/<job>.out
 #   -W WARM  the canonical warm cache (default $INTGATE_WARM, else /data/nwc-warm): seeds every host's NWC_CACHE (local:
@@ -50,6 +51,7 @@ HOSTS=$*
 
 # ---- the commit, the compiler ----
 case $SHA in
+HEAD*|@*) FULL=$(git -C "$REPO" rev-parse -q --verify "$SHA^{commit}") ;;
 *[!0-9a-f]*) git -C "$REPO" fetch -q origin "$SHA" && FULL=$(git -C "$REPO" rev-parse FETCH_HEAD) ;;
 *) FULL=$(git -C "$REPO" rev-parse -q --verify "$SHA^{commit}" 2>/dev/null) ||
        { git -C "$REPO" fetch -q origin "$SHA" 2>/dev/null; FULL=$(git -C "$REPO" rev-parse -q --verify "$SHA^{commit}"); } ;;
@@ -224,6 +226,7 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
     done
 }
 
+trap 'trap - INT TERM; kill 0' INT TERM   # (stopped: its jobs on this machine with it)
 for h in $HOSTS; do worker "$h" & done
 wait
 T1=$(date +%s)
