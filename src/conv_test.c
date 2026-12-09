@@ -574,3 +574,49 @@ static int test_conv_wg_det(void)
     return r;
 }
 NWC_TEST_F(conv_wg_det, NWC_T_PLAIN);   /* (its modes set NWC_ACT themselves; graphopt's budgets are work, not time: gopt.c) */
+
+/* a conv whose output passes 2^31 elements (16 -> 64 channels at 324^3: 2.18e9), its indices 64-bit where they must be: x and w
+   small integers (exact in bf16, e4m3 and e2m1 under any power-of-two block scale, their sums in f32), so every mode's result
+   is the reference's exactly. Checked: the last plane and plane D - 3 whole, 200000 positions at random */
+static int test_conv_wide_gpu(void)
+{
+    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    enum { Ci = 16, Co = 64, D = 324 };
+    const int64_t V = (int64_t)D * D * D, ny = Co * V;
+    float *x = malloc(sizeof *x * (size_t)(Ci * V)), *y = malloc(sizeof *y * (size_t)ny), w[Co * Ci * 27];
+    if (!x || !y) return free(x), free(y), printf("  no memory\n"), NWC_SKIP;
+    for (int64_t i = 0; i < Ci * V; i++) x[i] = (float)((uint32_t)((uint64_t)i * 2654435761u) >> 30);
+    for (int i = 0; i < Co * Ci * 27; i++) w[i] = (float)((uint32_t)((uint64_t)(i + 7) * 2246822519u) >> 30);
+    nwc_set_backend(BK_GPU);
+    nt_step_begin();
+    nt X = nt_input_ref(NT_F32, 5, (int64_t[]){1, Ci, D, D, D}, x), W = nt_input(NT_F32, 5, (int64_t[]){Co, Ci, 3, 3, 3}, w);
+    nt_out(nt_conv(X, W, nullptr, (int[]){1, 1, 1}, nullptr, 1), y);
+    nt_step_end();
+    nt_free_all();
+    nwc_set_backend(BK_CPU);
+    int64_t bad = 0, n = 0, first = -1;
+    uint64_t r = 88172645463325252ull;
+    for (int64_t s = 0;; s++) {   /* positions: plane D - 1, plane D - 3, then random */
+        const int64_t pl = (int64_t)D * D;
+        int64_t o, z, yy, xx;
+        if (s < 2 * Co * pl) o = s / pl % Co, z = s < Co * pl ? D - 1 : D - 3, yy = s % pl / D, xx = s % D;
+        else if (s < 2 * Co * pl + 200000) {
+            r ^= r << 13, r ^= r >> 7, r ^= r << 17;
+            const int64_t f = (int64_t)(r % (uint64_t)ny);
+            o = f / V, z = f / pl % D, yy = f / D % D, xx = f % D;
+        } else break;
+        float ref = 0;
+        for (int c = 0; c < Ci; c++)
+            for (int t = 0; t < 27; t++) {
+                const int64_t iz = z + t / 9 - 1, iy = yy + t / 3 % 3 - 1, ix = xx + t % 3 - 1;
+                if (iz >= 0 && iz < D && iy >= 0 && iy < D && ix >= 0 && ix < D) ref += w[(o * Ci + c) * 27 + t] * x[((c * D + iz) * D + iy) * D + ix];
+            }
+        const int64_t at = ((o * D + z) * D + yy) * D + xx;
+        n++;
+        if (y[at] != ref && !bad++) first = at;
+    }
+    printf("  %lld outputs: %lld of %lld checked wrong (first at %lld)\n", (long long)ny, (long long)bad, (long long)n, (long long)first);
+    free(x), free(y);
+    return bad != 0;
+}
+NWC_TEST_F(conv_wide_gpu, NWC_T_SOLO);
