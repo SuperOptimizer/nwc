@@ -2384,7 +2384,7 @@ static void plan_gpu(jprog *p)
             const int S = nwc_cu_split(p, k);
             if (k->part) l->zero = k->part - 1, l->zbytes = (size_t)work * sizeof(float);   /* (its counters: lower.c, emit.c) */
             else if (S > 1) l->zero = k->out;
-            work *= S;
+            work = nwc_cu_chred(p, k) ? S : work * S;   /* (emit.c nwc_cu_chred: a block all the outputs) */
             l->grid[0] = (unsigned)(work < 65535 ? work : 65535);
         } else {
             int tvo, tvi;

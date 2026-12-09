@@ -2122,6 +2122,88 @@ static char *hf_norm(const jprog *p, const char *src, int **slp, int *nop)
     *slp = sl, *nop = no;
     return o;
 }
+/* node e of pool s into pool d (the same variables), hash-consed: what the two share is computed once */
+static int x_import(xpool *d, const xpool *s, int e, int *memo)
+{
+    if (e < 0) return e;
+    if (memo[e] >= 0) return memo[e];
+    xn n = s->x[e];
+    switch (n.k) {
+    case X_LOAD: case X_RAND: n.b = x_import(d, s, n.b, memo); break;
+    case X_UN: case X_CAST: case X_QUANT: n.a = x_import(d, s, n.a, memo); break;
+    case X_BIN: n.a = x_import(d, s, n.a, memo), n.b = x_import(d, s, n.b, memo); break;
+    case X_SEL: n.a = x_import(d, s, n.a, memo), n.b = x_import(d, s, n.b, memo), n.c = x_import(d, s, n.c, memo); break;
+    default: break;
+    }
+    return memo[e] = x_node(d, n);
+}
+/* the slots kernel k may write (conservative: every slot it touches but does not load) */
+static int kwrites(const jprog *p, const kern *k, int s)
+{
+    if (s == k->out) return 1;
+    for (int e = 0; e < k->p.n; e++)
+        if (k->p.x[e].k == X_LOAD && k->p.x[e].a == s) return 0;
+    int sl[256];
+    const int n = nwc_kslots(p, k, sl);
+    for (int j = 0; j < n; j++)
+        if (sl[j] == s) return 1;
+    return 0;
+}
+static int kloads(const kern *k, int s)
+{
+    for (int e = 0; e < k->p.n; e++)
+        if (k->p.x[e].k == X_LOAD && k->p.x[e].a == s) return 1;
+    return 0;
+}
+/* sibling channel reductions (emit.c nwc_cu_chred: a norm's backward sums dy, dy x^ of the same recomputed dy; a bias gradient
+   with them) are one kernel: the later one's value another output (kern xo, xr) of the earlier, moved up to it when nothing
+   between them writes what it reads or touches its output. Each was compute bound on recomputing the same operand (a stored
+   format decoded, the activation's gradient): papyrus' three 16-channel sums at 256^3 3.1 ms each. NWC_NO_REDFUSE=1: not */
+int nwc_cu_chred(const jprog *, const kern *);
+static void redfuse(jprog *p)
+{
+    const char *e = getenv("NWC_NO_REDFUSE");
+    if ((e && strcmp(e, "0")) || nwc_freeze_on) return;
+    for (int i = 0; i < p->nk; i++) {
+        kern *a = &p->k[i];
+        if (a->kind != K_MAP || !a->nred || !nwc_cu_chred(p, a)) continue;
+        for (int j = i + 1; j < p->nk && j <= i + 64 && a->nxo < 4; j++) {
+            kern *b = &p->k[j];
+            if (b->kind != K_MAP || b->nred != a->nred || b->rank != a->rank || b->redop != a->redop || b->rperm != a->rperm || b->nxo ||
+                memcmp(b->shape, a->shape, sizeof a->shape) || memcmp(b->red, a->red, sizeof(int64_t) * (size_t)a->nred) || !nwc_cu_chred(p, b))
+                continue;
+            int ok = !kloads(b, a->out) && !kloads(a, b->out);
+            for (int x = 0; ok && x < a->nxo; x++) ok = !kloads(b, a->xo[x]);
+            for (int m = i + 1; ok && m < j; m++) {
+                const kern *c = &p->k[m];
+                int sl[256];
+                const int n = nwc_kslots(p, c, sl);
+                for (int q = 0; ok && q < n; q++) ok = sl[q] != b->out && !(kloads(b, sl[q]) && kwrites(p, c, sl[q]));
+            }
+            if (!ok) continue;
+            {   /* (the merged kernel's buffers within a launch's) */
+                int sa[256], sbb[256], nu = 0;
+                const int na = nwc_kslots(p, a, sa), nb = nwc_kslots(p, b, sbb);
+                for (int q = 0; q < nb; q++) {
+                    int in = 0;
+                    for (int r = 0; r < na; r++) in |= sa[r] == sbb[q];
+                    nu += !in;
+                }
+                if (na + nu > 200) continue;
+            }
+            int *memo = malloc(sizeof *memo * (size_t)(b->p.n + 1));
+            for (int q = 0; q <= b->p.n; q++) memo[q] = -1;
+            const int r = x_import(&a->p, &b->p, b->root, memo);
+            free(memo);
+            a->xo[a->nxo] = b->out, a->xr[a->nxo++] = r;
+            x_free(&b->p);
+            memmove(b, b + 1, sizeof *b * (size_t)(p->nk - j - 1));
+            p->nk--, j--;
+            a = &p->k[i];
+        }
+    }
+}
+
 static void hfuse(jprog *p)
 {
     const char *e = getenv("NWC_HFUSE");
@@ -2130,7 +2212,7 @@ static void hfuse(jprog *p)
     hfk *H = calloc((size_t)nk + 1, sizeof *H);
     for (int i = 0; i < nk; i++) {
         kern *k = &p->k[i];
-        if (k->kind != K_MAP || k->dw || k->ar || (nwc_cu_blockred(k) && nwc_cu_split(p, k) > 1)) continue;
+        if (k->kind != K_MAP || k->dw || k->ar || (nwc_cu_blockred(k) && nwc_cu_split(p, k) > 1) || nwc_cu_chred(p, k)) continue;
         {   /* (small ones only: a launch saves ~0.5 us; a large map moved away from its producer loses its reads from L2) */
             int sl[256];
             const int n = nwc_kslots(p, k, sl);
@@ -2351,6 +2433,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
                 if (p->k[j].kind == K_CONV && p->k[j].dc[0]) conv_partials(&L, j);
         }
     }
+    if (backend == BK_GPU) redfuse(p);
     if (backend == BK_GPU)   /* a block reduction split over S blocks: their partial sums and counters, summed in a fixed order (emit.c) */
         for (int i = 0; i < p->nk; i++) {
             kern *k = &p->k[i];
@@ -2368,7 +2451,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             if (S > 1) {
                 int64_t total = 1;
                 for (int d = 0; d < k->rank; d++) total *= k->shape[d];
-                k->part = new_slot(p, NT_F32, total * (S + 1)) + 1;
+                k->part = new_slot(p, NT_F32, total * (S * (1 + (int64_t)k->nxo) + 1)) + 1;   /* (redfuse: a row of partials an output) */
             }
         }
     for (int s = 0; s < p->nslot; s++)
