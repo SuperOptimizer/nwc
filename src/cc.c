@@ -175,15 +175,41 @@ static void cc_unlock(ccjob *j)
     close(j->lockfd);
     j->lockfd = -1;
 }
-/* the output's path in the cache: the key covers the source, the compiler's identity (path, size, time) and the target;
-   0 when there is no compiler */
+/* the compiler's identity: a hash of its binary's bytes (and of the device header next to it), not its path or time, so
+   that checkouts, machines and pods with the same mcc share a cache (NWC_CACHE=/data/nwc-cache-shared); 0: no compiler */
+static uint64_t mcc_id(void)
+{
+    static uint64_t id;
+    if (id) return id;
+    char hp[1100];
+    snprintf(hp, sizeof hp, "%s", mcc_path());
+    char *sl = strrchr(hp, '/');
+    const char *files[2] = {mcc_path(), hp};
+    if (sl) snprintf(sl, sizeof hp - (size_t)(sl - hp), "/cuda/include/mcuda_device.h");
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < (sl ? 2 : 1); i++) {
+        FILE *f = fopen(files[i], "rb");
+        if (!f) {
+            if (i == 0) return 0;
+            continue;
+        }
+        static unsigned char b[1 << 16];
+        size_t n;
+        while ((n = fread(b, 1, sizeof b, f)) > 0)
+            for (size_t k = 0; k < n; k++) h = (h ^ b[k]) * 1099511628211ull;
+        fclose(f);
+    }
+    return id = h ? h : 1;
+}
+/* the output's path in the cache: the key covers the source, the compiler's identity and the target; 0 when there is no
+   compiler */
 static int cc_out(const char *src, int cuda, char *out, size_t n)
 {
-    const char *mcc = mcc_path(), *dir = cache_dir();
-    struct stat ms;
-    if (stat(mcc, &ms)) return 0;
+    const char *dir = cache_dir();
+    const uint64_t mid = mcc_id();
+    if (!mid) return 0;
     char id[256];
-    snprintf(id, sizeof id, "|%s|%lld|%lld|%d%s", mcc, (long long)ms.st_size, (long long)ms.st_mtime, cuda, cuda ? nwc_cuda_arch_flag() : "");
+    snprintf(id, sizeof id, "|%016llx|%d%s", (unsigned long long)mid, cuda, cuda ? nwc_cuda_arch_flag() : "");
     const uint64_t h = fnv(src) ^ fnv(id) * 0x9e3779b97f4a7c15ull;
     snprintf(out, n, "%s/%016llx.%s", dir, (unsigned long long)h, cuda ? "ptx" : "so");
     return 1;
