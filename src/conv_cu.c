@@ -698,21 +698,42 @@ static void stats_add(sbuf *b, const kern *k, const dplan *c, const char *a, con
     sb(b, "%*s    dc_xadd(&ssx[2 * (a_ * %d + (int)(c_ - (int64_t)cb * %d))], %s, (float *)b%d + %lldll + o_ + r_ * g_ + c_ / (%lldll / g_));\n%*s}\n", ind, "",
        c->BM, c->BM, v, k->part - 1, (long long)(4 * st_off(k, st_nacc(k))), (long long)c->Co, ind, "");
 }
-/* sites with 4 lanes (t) a channel: float sums s0.. of the channel co, then the doubles, added over the lanes, into the block's sums */
+/* sites with 4 lanes (t) a channel: float sums s0.. of the channel co, added over the 4 lanes in floats (a variance's moved first
+   to one shift, the first lane's with a value: the lanes' shifts are values of the channel, their differences of the spread's
+   size), then lane t turns accumulator t into a double and adds it into the block's sums (one dc_xadd a lane, not 4 a lane
+   with a quarter of the lanes on: FP64 runs at 1/64 the rate of floats on GeForce parts, and this was half a 32-channel
+   conv's time) */
 static void stats_lanes4(sbuf *b, const kern *k, const dplan *c)
 {
-    char u[3][16], d[4][16];
-    for (int i = 0; i < 3; i++) snprintf(u[i], sizeof u[i], "s%d", i);
-    for (int a = 0; a < 4; a++) snprintf(d[a], sizeof d[a], "d%d", a);
-    sb(b, "        double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;\n");
-    stats_fold(b, k, u, d, 8);
-    for (int a = 0; a < st_nacc(k); a++) {
-        char av[8];
-        snprintf(av, sizeof av, "%d", a);
-        sb(b, "        d%d += __shfl_xor_sync(0xffffffffu, d%d, 1);\n        d%d += __shfl_xor_sync(0xffffffffu, d%d, 2);\n", a, a, a, a);
-        sb(b, "        if (t == 0 && co < %lld)\n", (long long)c->Co);
-        stats_add(b, k, c, av, "co", d[a], 12);
+    if (st_nacc(k) > 4) nwc_fail("conv stats: %d accumulators", st_nacc(k));
+    int i1 = -1;
+    for (int i = 0; i < k->nst; i++)
+        if (k->stk[i] == 1) i1 = i;
+    if (k->shs1) {
+        sb(b, "        {\n            const int q0 = (threadIdx.x & 31) & ~3;\n            float sq = 0.f;\n            int hq = 0;\n");
+        sb(b, "            for (int q = 3; q >= 0; q--) {\n");
+        sb(b, "                const float s_ = __shfl_sync(0xffffffffu, sc, q0 + q);\n                const int h_ = __shfl_sync(0xffffffffu, hv, q0 + q);\n");
+        sb(b, "                if (h_) sq = s_, hq = 1;\n            }\n");
+        sb(b, "            const float dl = hv ? sc - sq : 0.f;\n");
+        for (int i = 0; i < k->nst; i++)
+            if (k->stk[i] == 2) sb(b, "            s%d += dl * (2.f * s%d + nv * dl);\n", i, i1);
+        for (int i = 0; i < k->nst; i++)
+            if (k->stk[i] == 1) sb(b, "            s%d += nv * dl;\n", i);
+        sb(b, "            sc = sq, hv = hq;\n        }\n");
     }
+    for (int i = 0; i < k->nst; i++) sb(b, "        s%d += __shfl_xor_sync(0xffffffffu, s%d, 1);\n        s%d += __shfl_xor_sync(0xffffffffu, s%d, 2);\n", i, i, i, i);
+    if (k->shs1) sb(b, "        nv += __shfl_xor_sync(0xffffffffu, nv, 1);\n        nv += __shfl_xor_sync(0xffffffffu, nv, 2);\n");
+    sb(b, "        if (t < %d && co < %lld) {\n            double dv;\n", st_nacc(k), (long long)c->Co);
+    for (int a = 0; a < st_nacc(k); a++) {
+        sb(b, "            %sif (t == %d) ", a ? "else " : "", a);
+        if (a == k->nst) sb(b, "dv = nv;\n");
+        else if (k->stk[a] == 1) sb(b, "dv = (double)nv * sc + s%d;\n", a);
+        else if (k->stk[a] == 2) sb(b, "dv = ((double)nv * sc + 2.0 * s%d) * sc + s%d;\n", i1, a);
+        else sb(b, "dv = s%d;\n", a);
+    }
+    sb(b, "            else dv = 0.0;\n");
+    stats_add(b, k, c, "t", "co", "dv", 12);
+    sb(b, "        }\n");
 }
 static void stats_init(sbuf *b, const kern *k, const dplan *c)
 {
