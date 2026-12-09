@@ -140,6 +140,8 @@ typedef struct {
     int s2d;        /* CONV: its input a space-to-depth (lower.c s2d_x), never a plain load of a buffer */
     double tmacs;   /* CONV: the multiply-adds of the conv it stands for, when it does more (a space-to-depth's zero taps) */
     int rbf;
+    int hm, *hsl;                     /* GPU, a map: hm > 1 the kernels of hm identical maps fused horizontally (lower.c hfuse), member m
+                                         at blockIdx.y m; hsl their buffers, member-major, in the order of the leader's (nwc_kslots) */
 } kern;
 
 /* a GEMM schedule (emit.c): the GPU tile and the instruction it computes with */
@@ -235,7 +237,8 @@ int64_t nwc_cu_tmap_tiles(const kern *, int vo, int vi);        /* its blocks */
 int64_t nwc_cu_dw_tiles(const kern *);                          /* a depthwise conv's blocks (emit.c emit_dw) */
 int64_t nwc_ieval(const xpool *, int e, const int64_t *v);     /* an integer expression at the variables v (0 where it cannot) */
 int nwc_first_load(const xpool *, int e, int depth);           /* the first buffer load under e, -1 if none */
-int nwc_cu_split(const jprog *, const kern *);   /* blocks per output of a split block reduction */
+int nwc_cu_split(const jprog *, const kern *);
+char *nwc_emit_cu_one(const jprog *, int ki);   /* one kernel's CUDA source, without the prelude */   /* blocks per output of a split block reduction */
 int64_t nwc_qst_tiles(const kern *);              /* QST on the GPU: its blocks, 32 positions of one channel block each */
 
 /* conv_cu.c: the direct conv kernels (CONV, CONVW) as CUDA C, their launch shape (zero: the runtime zeroes the output

@@ -1430,6 +1430,7 @@ static void plan_gpu(jprog *p)
             const int64_t g = (work + 255) / 256;
             l->grid[0] = (unsigned)(g < 1 ? 1 : g > 65535 ? 65535 : g);
         }
+        if (k->hm > 1) l->grid[1] = (unsigned)k->hm;   /* (lower.c hfuse: member m at blockIdx.y m) */
         l->name = kname(i);
     }
 }

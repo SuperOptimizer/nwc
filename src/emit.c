@@ -270,6 +270,11 @@ static void lv_free(lv *L) { free(L->lvl), free(L->varlvl); }
 /* the slots a kernel reads or writes, ascending */
 static int kslots(const jprog *p, const kern *k, int *s)
 {
+    if (k->hm > 1) {   /* (fused: every member's buffers, its own first; emit_cu_kernel's parameters) */
+        const int n = k->hm * k->hsl[-1];
+        memcpy(s, k->hsl, sizeof *s * (size_t)n);
+        return n;
+    }
     char *u = calloc((size_t)p->nslot, 1);
     u[k->out] = 1;
     for (int j = 0; j < k->nxo; j++) u[k->xo[j]] = 1;
@@ -938,7 +943,45 @@ int nwc_cu_unrolled(const kern *k)
            !nwc_cu_tmap(k, &vo, &vi);
 }
 
+static void emit_cu_kernel1(sbuf *b, const jprog *p, int ki);
+/* a fused kernel (kern hm): the leader's text, its buffers chosen by blockIdx.y among the members' (parameters h<m>_<o>) */
 static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
+{
+    const kern *k = &p->k[ki];
+    if (k->hm <= 1) {
+        emit_cu_kernel1(b, p, ki);
+        return;
+    }
+    kern one = *k;
+    one.hm = 0;
+    jprog q = *p;
+    q.k = &one - ki;   /* (only k[ki] is read) */
+    sbuf t = {0};
+    emit_cu_kernel1(&t, &q, ki);
+    const char *body = strstr(t.s, ") {\n");
+    if (!body) nwc_fail("hfuse: no kernel body");
+    const int no = k->hsl[-1];
+    sb(b, "extern \"C\" __global__ void k%d(", ki);
+    for (int m = 0; m < k->hm; m++)
+        for (int o = 0; o < no; o++) sb(b, "%s%s *h%d_%d", m || o ? ", " : "", ctype(p->slot[k->hsl[o]].dt), m, o);
+    sb(b, ") {\n    const int hy = blockIdx.y;\n");
+    for (int o = 0; o < no; o++) {
+        sb(b, "    %s *const b%d = ", ctype(p->slot[k->hsl[o]].dt), k->hsl[o]);
+        for (int m = 1; m < k->hm; m++) sb(b, "hy == %d ? h%d_%d : ", m, m, o);
+        sb(b, "h0_%d;\n", o);
+    }
+    sb(b, "%s", body + 4);
+    free(t.s);
+}
+char *nwc_emit_cu_one(const jprog *p, int ki)
+{
+    sbuf b = {0};
+    sb(&b, "%s", "");
+    emit_cu_kernel(&b, p, ki);
+    return b.s;
+}
+
+static void emit_cu_kernel1(sbuf *b, const jprog *p, int ki)
 {
     const kern *k = &p->k[ki];
     if (k->kind == K_CONV || k->kind == K_CONVW) {
