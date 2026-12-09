@@ -404,7 +404,7 @@ NWC_TEST(gn_offset);
 /* the schedules the search picks among (jit.h SC_*: GEMM instead of the direct conv, f32 FMA for tiny channel counts,
    materialised operands, row-major buffers, group-norm sums apart), each forced with NWC_SCHED on the conv chain of
    conv_fuse; then the search itself (NWC_SEARCH=1, any size) */
-static int sched_variants_body(void)
+static int sched_variants_body(int m0, int m1)   /* (masks m0 .. m1 - 1; nm: the search) */
 {
     if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU (the emulator would take minutes)\n"), NWC_SKIP;
     static const int c[][10] = {{2, 3, 16, 4, 13, 5, 7, 9, 10}, {1, 5, 24, 3, 38, 3, 5, 7, 9}};
@@ -413,7 +413,7 @@ static int sched_variants_body(void)
     const int nm = (int)(sizeof masks / sizeof *masks);
     int bad = 0;
     char buf[16];
-    for (int m = 0; m <= nm; m++) {
+    for (int m = m0; m < m1 && m <= nm; m++) {
         if (m < nm) snprintf(buf, sizeof buf, "%d", masks[m]), setenv("NWC_SCHED", buf, 1), printf("  [sched %s]\n", buf);
         else unsetenv("NWC_SCHED"), setenv("NWC_SEARCH", "1", 1), setenv("NWC_SEARCH_MS", "3000", 1), printf("  [search]\n");
         for (int p = 0; p < 2; p++)
@@ -424,10 +424,13 @@ static int sched_variants_body(void)
     unsetenv("NWC_SEARCH"), unsetenv("NWC_SEARCH_MS");
     return bad;
 }
-static int test_sched_variants(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends with the test) */
+static int sched_variants_part(int m0, int m1)   /* (NWC_DCONV_ANY, set by have_gpu, ends with the test) */
 {
-    const int r = sched_variants_body();
+    const int r = sched_variants_body(m0, m1);
     unsetenv("NWC_DCONV_ANY");
     return r;
 }
+static int test_sched_variants(void) { return sched_variants_part(0, 5); }   /* (in two tests, side by side under nwc test -j) */
 NWC_TEST(sched_variants);
+static int test_sched_variants2(void) { return sched_variants_part(5, 100); }
+NWC_TEST(sched_variants2);
