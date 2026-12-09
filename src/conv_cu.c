@@ -501,7 +501,7 @@ static const char *ctype(nt_dtype dt)
     return dt == NT_F32 ? "float" : dt == NT_I32 ? "int32_t" : (int)dt == ST_BF16 ? "uint16_t" : "uint8_t";
 }
 
-static const char *kname;   /* the kernel's name when not k<i> (the tuner's candidates) */
+static _Thread_local const char *kname;   /* (per thread: jit.c build emits side by side) the kernel's name when not k<i> (the tuner's candidates) */
 static void header(sbuf *b, const jprog *p, int ki, int nthr, int minb)
 {
     const kern *k = &p->k[ki];
@@ -798,7 +798,7 @@ static void stats_fold(sbuf *b, const kern *k, char u[][16], char d[][16], int i
         else sb(b, "%*s%s = %s;\n", ind, "", d[i], u[i]);
     if (k->shs1) sb(b, "%*s%s = nv;\n", ind, "", d[k->nst]);
 }
-static int st_stride = 1;   /* slot i at ssw[i * st_stride] (fwd_store_qx: 33, in its staged tile's unused column) */
+static _Thread_local int st_stride = 1;   /* (per thread: jit.c build emits side by side)  slot i at ssw[i * st_stride] (fwd_store_qx: 33, in its staged tile's unused column) */
 /* a lane's value v of accumulator a (an expression), channel co (an expression: in this block), into its warp's slot */
 static void stats_add(sbuf *b, const kern *k, const dplan *c, const char *a, const char *co, const char *v, int ind)
 {

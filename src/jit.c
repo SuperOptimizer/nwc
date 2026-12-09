@@ -565,6 +565,7 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
    family the cache has tuned (tune/gemm-nbr, tune/conv-nbr), when there is one: often the answer. NWC_TUNE_LOG=file: a line
    for each candidate timed (kernel, its rank by the model, its time) to correct the model by. */
 static char *tune_path(const char *key);
+static double prog_floor(const jprog *p);
 static struct __mcuda_module *ptx_module(const char *ptxp);
 static double kern_floor(const kern *k)
 {
@@ -1034,6 +1035,7 @@ typedef struct {
     int i, lead, round, on, nc, best[NWC_DV], cand[64][NWC_DV], nsq, sq[64];   /* sq: its candidates sent to the workers */
     int ncomp, seed[NWC_DV], hasseed;   /* candidates compiled so far; the nearest tuned neighbour's pick */
     int fol, fcap, fam;                 /* fol: the conv of its shape it follows (that one's pick against its default), else -1 */
+    double share, t0;                   /* its roofline floor's share of the program's; its default's time */
     double ft[3];
     double score[64], bound;            /* the model's score of each candidate; the roofline floor */
     int cpi[64], cval[64];              /* the parameter a candidate changes and its value (-1: the best so far, a seed) */
@@ -1124,7 +1126,10 @@ static int next_round(tctx *X, ctune *t)
     int vals[NWC_DV][8];
     nwc_conv_params(k, vals);
     char sig[128];
-    const int cap = t->fcap ? t->fcap : tknob("NWC_TUNE_CAP", 8), bat = tknob("NWC_TUNE_BATCH", 4);
+    /* a kernel's search widens with its share of the step: a conv of 5 % of it (vesuvius_ps128's largest: 10 %, its best
+       change the model's fifth) gets 4 times the batch and the candidates of one of under 2 % */
+    const int wide = t->share >= 0.05 ? 4 : t->share >= 0.02 ? 2 : 1;
+    const int cap = t->fcap ? t->fcap : wide * tknob("NWC_TUNE_CAP", 8), bat = wide * tknob("NWC_TUNE_BATCH", 4);
     int sms, thr;
     size_t smem;
     conv_dev(&sms, &thr, &smem);
@@ -1335,6 +1340,7 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
     if ((te && (!strcmp(te, "0") || !strcmp(te, "gemm"))) || strcmp(mcuda_backend(), "gpu")) return;
     ctune *T = nullptr;
     int nt = 0;
+    double pfl = -1;   /* the program's roofline floor */
     /* a block-masked conv (nt_sparse_begin) is tuned as the dense one (the scratch mask would make every tile inactive), and
        direct only, as the masked conv's plan (conv_cu.c plan): its msk and wino so while the search runs */
     int *msk = malloc(sizeof *msk * 2 * (size_t)p->nk);
@@ -1370,7 +1376,9 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
         T = realloc(T, sizeof *T * (size_t)(nt + 1));
         ctune *t = &T[nt];
         memset(t, 0, sizeof *t);
-        t->i = i, t->path = path, t->lead = -1, t->on = 1, t->bt = 1e30, t->bound = kern_floor(k);
+        t->i = i, t->path = path, t->lead = -1, t->on = 1, t->bt = 1e30, t->bound = kern_floor(k), t->t0 = 1e30;
+        if (pfl < 0) pfl = prog_floor(p);
+        t->share = pfl > 0 ? t->bound / pfl : 0;
         {   /* the nearest tuned neighbour of its family: its pick first */
             static tnbr *nb;
             static int nnb, ld;
@@ -1422,8 +1430,12 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
         for (int j = 0; j < nt; j++) {
             ctune *t = &T[j];
             if (t->fol < 0 || t->lead >= 0) continue;
-            memcpy(t->seed, T[t->fol].best, sizeof t->seed), t->hasseed = 1, t->fcap = 3, t->on = 1;
-            if (next_round(&X, t)) nleft++, nwc_jt.nrounds++;
+            /* the leader's pick taken as it is (no compile, no timing) when it beat the leader's default by 5 %: the same
+               shape and family, so the same waves and tiles; else the follower keeps its default */
+            const ctune *L = &T[t->fol];
+            char sg[128];
+            if (L->bt < 0.95 * L->t0 && nwc_conv_variant(&p->k[t->i], L->best, sg, sizeof sg)) memcpy(t->best, L->best, sizeof t->best);
+            t->on = 0;
         }
     }
     while (nleft) {
@@ -1464,7 +1476,9 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
             int who[130], n = 0;
             cudaEventRecord(ev[0], nullptr);
             for (int c = 0; c < nc; c++)
-                for (int r = 0; r < 2 - !pass && t->tm[c] > 0 && (!pass || t->tm[c] < 1.1 * tb); r++) {
+                /* (one run each, then again those within 1.3 x the best, then within 1.1 x: a slow candidate - two to
+                   four times the default's time, vesuvius_ps128's half of the timing - runs once) */
+                for (int r = 0; r < 1 && t->tm[c] > 0 && (!pass || t->tm[c] < (pass == 1 ? 1.3 : 1.1) * tb); r++) {
                     __mcuda_launch(t->m[c], t->cn[c], t->grid[c], t->block[c], t->shm[c], nullptr, t->args);
                     if (verbose && !strcmp(verbose, "2") && cudaDeviceSynchronize())
                         fprintf(stderr, "nwc tune: conv kernel %d round %d [%s] failed: %s\n", t->i, t->round, t->seen[c], cudaGetErrorString(cudaGetLastError())), exit(1);
@@ -1500,7 +1514,7 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
             t->wm = t->m[f], t->wkn = t->cn[f], t->wshm = t->shm[f];
             memcpy(t->wgrid, t->grid[f], sizeof t->wgrid), memcpy(t->wblock, t->block[f], sizeof t->wblock);
         }
-        if (t->round == 0) t->bt = t0c;
+        if (t->round == 0) t->bt = t0c, t->t0 = t0c;
         nwc_jt.tcl += nwc_wall() - jl0;
         t->round++;
         /* this kernel's buffers kept (it keeps the GPU warm), the one kept before let go */
@@ -1625,20 +1639,40 @@ static char *kc_rename(const char *body, const char *name, const char *rep)
     out[o] = 0;
     return out;
 }
-char *nwc_kcanon(const char *body, const char *name, const char **canon)
+static char *kc_canon0(const char *body, const char *name, char nm[32])   /* (nm: the name, not interned) */
 {
     char *z = kc_rename(body, name, "\001");
-    char nm[32];
-    snprintf(nm, sizeof nm, "q%016llx", (unsigned long long)fnv1(z, 1469598103934665603ull));
+    snprintf(nm, 32, "q%016llx", (unsigned long long)fnv1(z, 1469598103934665603ull));
     free(z);
-    *canon = kc_intern(nm);
     return kc_rename(body, name, nm);
+}
+char *nwc_kcanon(const char *body, const char *name, const char **canon)
+{
+    char nm[32];
+    char *r = kc_canon0(body, name, nm);
+    *canon = kc_intern(nm);
+    return r;
 }
 static const char *kc_fin(const char *name)   /* <name>_f, interned */
 {
     char b[48];
     snprintf(b, sizeof b, "%s_f", name);
     return kc_intern(b);
+}
+
+/* each kernel's text emitted and renamed (nwc_kcanon), side by side: the emitters keep no state but idempotent lazy
+   lookups (0.6 s of a warm ink3d run on one core) */
+struct emit_par { const jprog *p; const char *pr; size_t pre0; char **body; char (*nm)[32]; };
+static void emit_par_range(void *c, int64_t lo, int64_t hi)
+{
+    struct emit_par *a = c;
+    for (int64_t i = lo; i < hi; i++) {
+        char *one = nwc_emit_cu_range(a->p, (int)i, (int)i + 1), old[24];
+        if (strncmp(one, a->pr, a->pre0)) nwc_fail("build: kernel %d's source does not begin with the prelude", (int)i);
+        snprintf(old, sizeof old, "k%d", (int)i);
+        a->body[i] = kc_canon0(one + a->pre0, old, a->nm[i]);
+        free(one);
+    }
 }
 
 /* ---- building ---- */
@@ -1698,12 +1732,27 @@ static void build(jprog *p)
         char **body = malloc(sizeof *body * (size_t)p->nk);
         p->kn = malloc(sizeof *p->kn * (size_t)p->nk);
         int *home = malloc(sizeof *home * (size_t)p->nk);   /* the kernel whose copy it uses (itself, or the first of its name) */
+        char (*knm)[32] = malloc(sizeof *knm * (size_t)p->nk);
+        nwc_pfor(p->nk, 8, emit_par_range, &(struct emit_par){p, pr, pre0, body, knm});
+        for (int i = 0; i < p->nk; i++) p->kn[i] = kc_intern(knm[i]);
+        if (getenv("NWC_EMIT_CHECK"))
+            for (int i = 0; i < p->nk; i++) {
+                char *b0 = body[i], nm0[32];
+                struct emit_par a1 = {p, pr, pre0, body, knm};
+                memcpy(nm0, p->kn[i], 32);
+                knm = malloc(sizeof *knm * (size_t)p->nk);
+                a1.nm = knm;
+                emit_par_range(&a1, i, i + 1);
+                if (strcmp(b0, body[i]) || strcmp(nm0, knm[i])) {
+                    size_t d = 0;
+                    while (b0[d] == body[i][d]) d++;
+                    fprintf(stderr, "EMITCHECK kernel %d kind %d hm %d: %s vs %s at %zu: [%.80s] vs [%.80s]\n", i, p->k[i].kind, p->k[i].hm, nm0, knm[i], d, b0 + (d > 20 ? d - 20 : 0), body[i] + (d > 20 ? d - 20 : 0));
+                }
+                free(knm);
+                body[i] = b0;
+            }
+        if (!getenv("NWC_EMIT_CHECK")) free(knm);
         for (int i = 0; i < p->nk; i++) {
-            char *one = nwc_emit_cu_range(p, i, i + 1), old[24];
-            if (strncmp(one, pr, pre0)) nwc_fail("build: kernel %d's source does not begin with the prelude", i);
-            snprintf(old, sizeof old, "k%d", i);
-            body[i] = nwc_kcanon(one + pre0, old, &p->kn[i]);
-            free(one);
             home[i] = i;
             for (int j = i - 1; j >= 0 && home[i] == i; j--)
                 if (p->kn[j] == p->kn[i]) home[i] = home[j];
@@ -1736,7 +1785,25 @@ static void build(jprog *p)
         const double je2 = nwc_wall();
         struct __mcuda_module **mods = malloc(sizeof *mods * (size_t)np);
         for (int s = 0; s < np; s++) mods[s] = ptx_module(paths[s]), mods[s]->name = "nwc", free(srcs[s]);
-        cu_precompile_many(paths, mods, np, p->nk);
+        /* every part in mcc's cache: the program was built before with this compiler, its kernels' machine code in mcuda's
+           cache with it - the precompile's check (each kernel's text hashed, as its first launch does again) skipped: 0.5 s
+           of a warm ink3d run. (A cache that lost the machine code compiles it at the first launches.) */
+        {
+            /* a stamp per set of modules, compiler and device: written after a precompile, so a cache whose PTX is from
+               an earlier compiler (its own SASS keyed apart) still precompiles once */
+            struct cudaDeviceProp dp;
+            uint64_t h = fnv1(cudaGetDeviceProperties(&dp, 0) ? "?" : dp.name, nwc_mcc_id() ^ 0x707265ull);
+            for (int q = 0; q < np; q++) h = fnv1(paths[q], h * 31 + 1);
+            char st[1200];
+            snprintf(st, sizeof st, "%s/pre", nwc_cache_dir());
+            mkdir(st, 0755);
+            snprintf(st, sizeof st, "%s/pre/%016llx", nwc_cache_dir(), (unsigned long long)h);
+            if (!cached || getenv("NWC_PRECOMPILE_ALWAYS") || access(st, F_OK)) {
+                cu_precompile_many(paths, mods, np, p->nk);
+                FILE *sf = fopen(st, "w");
+                if (sf) fclose(sf);
+            }
+        }
         nwc_jit_log("build %d %.3f %.3f %.3f %.3f", p->nk, je1 - je0, je2 - je1, nwc_wall() - je2, je0 - jb0);
         if (getenv("NWC_JIT_TIMES"))
             fprintf(stderr, "nwc build: %d kernels, emit %.1f s, mcc %.1f s, precompile %.1f s (tuning before: %.1f s)\n", p->nk, je1 - je0, je2 - je1,
