@@ -272,6 +272,8 @@ void nwc_jit_exec(jprog *, int n, nt_node *const *roots, const int *kinds, nt_no
 double nwc_jit_time(jprog *, int n, nt_node *const *roots);
 void nwc_jit_drop(jprog *);
 char *nwc_prec_path(const char *key);     /* <cache>/prec/<hash of the key and the device> (malloc'd) */
+char *nwc_gopt_path(const char *key);     /* <cache>/graphopt/<hash of the key and the device> (malloc'd) */
+void nwc_roofline(double *bw, double rate[3]);   /* bytes / s, MACs / s (f32, bf16, e4m3) of the device (gopt.c) */
 float *nwc_param_host(nt_node *p);         /* a parameter's host copy, current */
 void nwc_param_host_written(nt_node *p);   /* ... written: every other copy is stale */
 void nwc_sync_val(nt_node *p);        /* a parameter's double value current (for the reference) */

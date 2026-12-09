@@ -36,6 +36,7 @@ int main(int argc, char **argv)
 {
     fp_flush_denormals();
     if (argc >= 2 && !strcmp(argv[1], "test")) return run_tests(argc - 2, argv + 2);
-    fprintf(stderr, "usage: nwc test [name...]\n");
+    if (argc >= 2 && !strcmp(argv[1], "rulegen")) return nwc_rulegen(argc - 2, argv + 2);
+    fprintf(stderr, "usage: nwc test [name...] | nwc rulegen [k] [out]\n");
     return 2;
 }
