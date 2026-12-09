@@ -3089,6 +3089,22 @@ int nwc_conv_variant(const kern *k, const int dv[NWC_DV], char *sig, size_t n)
     return 1;
 }
 
+/* a conv's geometry, for the tuner's shipped picks (jit.c "shipped picks"): what its plans depend on - its kind and dimensions
+   (dc), precisions, stored formats, sparsity, the weights' packing - and not its text, so a pick serves the conv in another
+   net, with another epilogue or input expression, under another compiler or emitter */
+uint64_t nwc_conv_geom(const kern *k)
+{
+    kern t = *k;
+    memset(t.dv, 0, sizeof t.dv);
+    dplan c;
+    plan(&t, &c);
+    const int64_t f[] = {k->kind, c.wg, c.bf, c.mx, c.sp, c.qo, c.msk, c.mblk, c.sq, c.w4, c.f8, k->dfma, k->wino, k->s2d, k->dsp, k->w8, k->dmx};
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < sizeof f / sizeof *f; i++) h = (h ^ (uint64_t)f[i]) * 1099511628211ull;
+    for (int i = 0; i < 16; i++) h = (h ^ (uint64_t)k->dc[i]) * 1099511628211ull;
+    return h;
+}
+
 /* ---- the tuner's cost model (jit.c tune_convs): a variant's estimated time relative to others of the same conv, from its
    launch alone (no compile): the waves its blocks make over the SMs (blocks an SM by threads, shared memory and its launch
    bounds), the warps an SM keeps (latency hiding), and the tile's padding of the channels and voxels. Lower is faster.

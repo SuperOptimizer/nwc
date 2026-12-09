@@ -44,8 +44,8 @@ static void jt_dump(void)
 {
     const nwc_jt_t *j = &nwc_jt;
     fprintf(stderr, "nwc jit times: mcc %.1f s (%ld runs, %ld cached) | precompile (ptxas) %.1f s (%ld modules, %ld kernels) | gemm tune %.1f s (%ld kernels, launches %.1f s / %ld) | "
-            "conv tune %.1f s (%ld kernels, %ld rounds, launches %.1f s / %ld, loads %.1f s, warm-ups %ld) | search %.1f s | builds %ld, %.1f s | first runs %.1f s\n",
-            j->mcc, j->nmcc, j->nccache, j->pre, j->npre, j->nprek, j->tgemm, j->ngemm, j->tgl, j->ngl, j->tconv, j->nconv, j->nrounds, j->tcl, j->ncl, j->tload, j->nwarm, j->srch, j->nbuild, j->build, j->first);
+            "conv tune %.1f s (%ld kernels, %ld rounds, launches %.1f s / %ld, loads %.1f s, warm-ups %ld) | shipped picks %ld | search %.1f s | builds %ld, %.1f s | first runs %.1f s\n",
+            j->mcc, j->nmcc, j->nccache, j->pre, j->npre, j->nprek, j->tgemm, j->ngemm, j->tgl, j->ngl, j->tconv, j->nconv, j->nrounds, j->tcl, j->ncl, j->tload, j->nwarm, j->nship, j->srch, j->nbuild, j->build, j->first);
 }
 /* A worker (NWC_PRECOMPILE_WORKER): its context made at once (while the parent still runs mcc), then work from stdin, a
    record a kernel ("item items path", PRE_REC bytes: written whole, read whole), and a byte down stdout for each done. */
@@ -647,6 +647,65 @@ static int nbr_near(const tnbr *a, int n, int fam, const double f[3])
     return b;
 }
 
+/* ---- shipped picks: what full searches picked on a device (scripts/tunepicks.sh: every kernel of the priority nets searched
+   alone, NWC_TUNE_CAP 64), kept in src/tune_picks.inc by the device (its name and SMs) and the kernel's geometry (a conv's
+   nwc_conv_geom; a GEMM's shape, precision and operand orders), not its text, so they hold across compilers and emitter
+   changes. A kernel the tune cache lacks takes its shipped pick untimed (the cache keeps it) when that is a plan of the
+   kernel; the rest are searched. A cold run on such a device so costs about what an untuned one does and runs at the full
+   search's speed. NWC_TUNE_SHIPPED=0: none taken (the script's own runs); NWC_TUNE_PICKS=file: each searched kernel's pick
+   appended there as the table's lines. Not under NWC_TUNE=cached (the gates) or fresh. ---- */
+static int tune_cache_only(void), tune_fresh(void);
+static const char tune_picks_txt[] =
+#include "tune_picks.inc"
+    ;
+typedef struct { char kind; uint64_t geom; int v[NWC_DV]; } tpick;
+static uint64_t dev_key(void)
+{
+    static uint64_t h;
+    struct cudaDeviceProp dp;
+    if (!h && !cudaGetDeviceProperties(&dp, 0)) h = fnv1(dp.name, 1469598103934665603ull + (uint64_t)dp.multiProcessorCount);
+    return h;
+}
+static const int *picks_find(char kind, uint64_t geom)
+{
+    static tpick *a;
+    static int n = -1;
+    const char *e = getenv("NWC_TUNE_SHIPPED");
+    if ((e && !strcmp(e, "0")) || tune_fresh() || tune_cache_only()) return nullptr;
+    if (n < 0) {
+        n = 0;
+        const uint64_t dev = dev_key();
+        for (const char *q = tune_picks_txt; dev && q && *q; q = strchr(q, '\n'), q = q ? q + 1 : q) {
+            tpick x;
+            unsigned long long d, g;
+            if (sscanf(q, " %c %llx %llx %d %d %d %d %d %d %d %d %d", &x.kind, &d, &g, &x.v[0], &x.v[1], &x.v[2], &x.v[3], &x.v[4], &x.v[5], &x.v[6], &x.v[7],
+                       &x.v[8]) == 12 && d == dev)
+                x.geom = g, a = realloc(a, sizeof *a * (size_t)(n + 1)), a[n++] = x;
+        }
+    }
+    for (int i = 0; i < n; i++)
+        if (a[i].kind == kind && a[i].geom == geom) return a[i].v;
+    return nullptr;
+}
+static void picks_note(char kind, uint64_t geom, const int v[NWC_DV])
+{
+    const char *path = getenv("NWC_TUNE_PICKS");
+    FILE *f = path ? fopen(path, "a") : nullptr;
+    if (!f) return;
+    fprintf(f, "%c %016llx %016llx", kind, (unsigned long long)dev_key(), (unsigned long long)geom);
+    for (int i = 0; i < NWC_DV; i++) fprintf(f, " %d", v[i]);
+    fprintf(f, "\n");
+    fclose(f);
+}
+static void pick_cache(const char *path, const int *v, int n)   /* (a pick into the tune cache: n values) */
+{
+    char tp[1400];
+    FILE *f = nwc_cache_wopen(path, tp, sizeof tp);
+    if (!f) return;
+    for (int q = 0; q < n; q++) fprintf(f, "%d%s", v[q], q + 1 < n ? " " : "\n");
+    nwc_cache_wclose(f, tp, path);
+}
+
 static int tune_cached;   /* the schedule search's candidates: tuned schedules from the cache only, no new tuning */
 /* NWC_TUNE=cached: tuned schedules from the cache only, the heuristic's where none is (a run that pays no tuning, as the
    integration gate's smoke: scripts/intgate.sh); NWC_TUNE=fresh: every kernel tuned and every step searched again, the
@@ -718,6 +777,7 @@ static void tune(jprog *p, void **scratch)
         int i, nc, lead, pick, ord[64], nord, next, miss, on, rc[64], rn;   /* ord: the candidates by the model; rc: this round's */
         const char *rname[64];   /* this round's candidates' kernel names (nwc_kcanon) */
         int fol, h0;   /* fol: the job of the same shape it follows (its pick tried against the heuristic's, after), else -1 */
+        uint64_t geom;   /* (shipped picks) */
         double best, bound, score[64];
         gcfg cand[64];
         char path[1300];
@@ -776,9 +836,26 @@ static void tune(jprog *p, void **scratch)
             p->k[i].untuned = 1;
             continue;
         }
+        const int ao = op_ord(k, k->ga, 1, k->gm, 1), bo = op_ord(k, k->gbx, 2, k->gn, 0);
+        uint64_t geom = 1469598103934665603ull;
+        {
+            const int64_t f[] = {kp, k->gm, k->gn, k->gk, k->gb, ao, bo, k->dfma};
+            for (size_t j = 0; j < sizeof f / sizeof *f; j++) geom = (geom ^ (uint64_t)f[j]) * 1099511628211ull;
+        }
+        const int *sv = picks_find('g', geom);
+        int sc = -1;
+        for (int c = 0; sv && c < nc && sc < 0; c++)
+            if (cand[c].bm == sv[0] && cand[c].bn == sv[1] && cand[c].bk == sv[2] && cand[c].tm == sv[3] && cand[c].tn == sv[4] && cand[c].aord == sv[5] &&
+                cand[c].bord == sv[6] && cand[c].split == sv[7] && (int)cand[c].prec == sv[8] && nwc_gemm_ok(k, &cand[c]))
+                sc = c;
+        if (sc >= 0) {   /* (a shipped pick: taken untimed) */
+            p->cfg[i] = cand[sc], nwc_jt.nship++;
+            pick_cache(path, &sc, 1);
+            continue;
+        }
         G = realloc(G, sizeof *G * (size_t)(ng + 1));
         gjob *g = &G[ng];
-        g->i = i, g->nc = nc, g->lead = -1, g->pick = -1;
+        g->i = i, g->nc = nc, g->lead = -1, g->pick = -1, g->geom = geom;
         memcpy(g->cand, cand, sizeof cand), strcpy(g->path, path);
         /* the order to try them: the nearest tuned neighbour's pick, the heuristic's, then by the model */
         if (!nbl++) nb = nbr_load("gemm-nbr", &nnb);
@@ -794,7 +871,6 @@ static void tune(jprog *p, void **scratch)
         g->nord = 0;
         if (seed >= 0) g->ord[g->nord++] = seed;
         if (h0 != seed && nwc_gemm_ok(k, &cand[h0])) g->ord[g->nord++] = h0;
-        const int ao = op_ord(k, k->ga, 1, k->gm, 1), bo = op_ord(k, k->gbx, 2, k->gn, 0);
         for (int c = 0; c < nc; c++) {
             const gcfg *q = &cand[c];
             const double mt = (double)((k->gm + q->bm - 1) / q->bm), ntl = (double)((k->gn + q->bn - 1) / q->bn);
@@ -953,6 +1029,8 @@ static void tune(jprog *p, void **scratch)
             const double gf[3] = {log2((double)k->gm), log2((double)k->gn), log2((double)k->gk * (double)k->gb)};
             const int v[9] = {c->bm, c->bn, c->bk, c->tm, c->tn, c->aord, c->bord, c->split, 0};
             nbr_add("gemm-nbr", (int)c->prec, gf, v);
+            const int sv[NWC_DV] = {c->bm, c->bn, c->bk, c->tm, c->tn, c->aord, c->bord, c->split, (int)c->prec};
+            if (g->fol == -1) picks_note('g', g->geom, sv);   /* (searched: not a follower's two) */
         }
         if (getenv("NWC_TUNE_VERBOSE"))
             fprintf(stderr, "nwc tune: kernel %d (%lld x %lld x %lld, batch %lld): candidate %d of %d (%d timed), %.3f ms\n", g->i, (long long)k->gm,
@@ -1038,6 +1116,7 @@ typedef struct {
     double share, t0;                   /* its roofline floor's share of the program's; its default's time */
     double ft[3];
     double score[64], bound;            /* the model's score of each candidate; the roofline floor */
+    uint64_t geom;                      /* (shipped picks) */
     int cpi[64], cval[64];              /* the parameter a candidate changes and its value (-1: the best so far, a seed) */
     const char *cn[64], *wkn;           /* each candidate's kernel name (nwc_kcanon), the warm-keeping one's */
     int nmcc;                 /* its candidates' mcc not yet done (they are in tctx's queue or running) */
@@ -1373,10 +1452,18 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
             free(path);
             continue;
         }
+        const uint64_t geom = nwc_conv_geom(k);
+        const int *sv = picks_find('c', geom);
+        if (sv && nwc_conv_variant(k, sv, sig, sizeof sig)) {   /* (a shipped pick: taken untimed) */
+            memcpy(k->dv, sv, sizeof k->dv), nwc_jt.nship++;
+            pick_cache(path, sv, NWC_DV);
+            free(path);
+            continue;
+        }
         T = realloc(T, sizeof *T * (size_t)(nt + 1));
         ctune *t = &T[nt];
         memset(t, 0, sizeof *t);
-        t->i = i, t->path = path, t->lead = -1, t->on = 1, t->bt = 1e30, t->bound = kern_floor(k), t->t0 = 1e30;
+        t->i = i, t->path = path, t->lead = -1, t->on = 1, t->bt = 1e30, t->bound = kern_floor(k), t->t0 = 1e30, t->geom = geom;
         if (pfl < 0) pfl = prog_floor(p);
         t->share = pfl > 0 ? t->bound / pfl : 0;
         {   /* the nearest tuned neighbour of its family: its pick first */
@@ -1555,6 +1642,7 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
                 conv_dev(&sms, &thr, &smem);
                 nwc_conv_model(&p->k[t->i], p->k[t->i].dv, sms, thr, smem, &fam, ft);
                 nbr_add("conv-nbr", fam, ft, best);
+                if (t->fol < 0) picks_note('c', t->geom, best);   /* (searched: not a follower) */
             }
             char tp[1400];
             FILE *f = t->oom ? nullptr : nwc_cache_wopen(t->path, tp, sizeof tp);
