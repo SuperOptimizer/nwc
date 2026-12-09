@@ -105,7 +105,8 @@ and ~6 ms of gaps between the 1906 kernels.
 Both together (wf/opt3 merged with main at 8dbce60: the forward convs' epilogues writing the stored ReLU, the data
 gradients' writing the stored masked gradient and the bias sums): ultra_train 40 steps median 105.8 ms (min 101.8; the
 5060 Ti shared with other jobs), 95 ms of kernels in 1881 (GEMMs 19, data gradients 15.6, weight gradients and their
-rounding 24, forward convs 8.5, stored-format writers 9, maps and reductions 15).
+rounding 24, forward convs 8.5, stored-format writers 9, maps and reductions 15). Loss over the same 2000 windows: block
+means 0.5276 / 0.4095.
 
 ## Conclusions
 
