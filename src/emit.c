@@ -2482,7 +2482,9 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
         }
         for (int i = 0; i < MT; i++)
             for (int j = 0; j < NTL; j++)
-                sb(b, "            asm volatile(\"mma.sync.aligned.%s.row.col.f32.%s.%s.f32 {%%0,%%1,%%2,%%3}, {%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3};\"\n"
+                /* (not volatile: a product whose sums nothing stores - a tile's rows past M - is dropped by mcc as by ptxas;
+                   papyrus' GEMM of one row ran 32 mma.sync a step where 4 count) */
+                sb(b, "            asm(\"mma.sync.aligned.%s.row.col.f32.%s.%s.f32 {%%0,%%1,%%2,%%3}, {%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3};\"\n"
                       "                : \"+f\"(d%d_%d_0), \"+f\"(d%d_%d_1), \"+f\"(d%d_%d_2), \"+f\"(d%d_%d_3)\n"
                       "                : \"r\"(a%d_0), \"r\"(a%d_1), \"r\"(a%d_2), \"r\"(a%d_3), \"r\"(b%d_0), \"r\"(b%d_1));\n",
                    bf ? "m16n8k16" : "m16n8k8", bf ? "bf16" : "tf32", bf ? "bf16" : "tf32", i, j, i, j, i, j, i, j, i, i, i, i, j, j);
