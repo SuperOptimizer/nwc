@@ -83,6 +83,7 @@ static float *run(int bk, const char *prec, const float *x, const float *m, cons
 
 static int test_sparse_conv(void)
 {
+    unsetenv("NWC_ACT");   /* (compared in f32: under NWC_ACT these tolerances do not hold; the runner restores it after) */
     const int bk = env_backend();
     if (bk == BK_REF) return NWC_SKIP;
     const int64_t S[3] = {24, 32, 40}, nv = 2 * S[0] * S[1] * S[2];
@@ -134,6 +135,7 @@ static void blob(float *v, const int64_t *s, uint8_t *m, const int64_t *ms)
 
 static int test_sparse_tile(void)
 {
+    unsetenv("NWC_ACT");   /* (compared in f32: under NWC_ACT these tolerances do not hold; the runner restores it after) */
     const int bk = env_backend();
     if (bk == BK_REF) return NWC_SKIP;
     const int64_t s[3] = {64, 72, 96}, V = s[0] * s[1] * s[2], ms[3] = {8, 9, 12};

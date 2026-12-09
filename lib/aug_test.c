@@ -125,5 +125,9 @@ static int aug_full(int bk)
     for (int i = 0; i < V; i++) bad |= r[i] < lo - 1e-5f || r[i] > hi + 1e-5f;
     return bad | worst > 2e-3 | lab > L / 100;
 }
-static int test_aug_full_cpu(void) { return aug_full(BK_CPU); }
+static int test_aug_full_cpu(void)
+{
+    unsetenv("NWC_ACT");   /* (compared in f32: under NWC_ACT these tolerances do not hold; the runner restores it after) */
+    return aug_full(BK_CPU);
+}
 NWC_TEST(aug_full_cpu);

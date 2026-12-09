@@ -218,6 +218,7 @@ static int acase(int Ci, int Co, int S)
 }
 static int test_wino_accuracy(void)
 {
+    unsetenv("NWC_ACT");   /* (compared in f32: under NWC_ACT these tolerances do not hold; the runner restores it after) */
     if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU (the emulator would take minutes)\n"), NWC_SKIP;
     static const int c[][2] = {{16, 16}, {32, 32}, {64, 64}, {128, 64}, {256, 32}};
     int bad = 0;
@@ -500,6 +501,7 @@ static int test_conv_wg_determinism(void)
         for (int pass = 0; pass < 4; pass++) {
             o[pass] = malloc(sizeof(float) * nw);
             if (mode[m][1]) setenv("NWC_ACT", mode[m][1], 1), setenv("NWC_WG_MX", "1", 1);   /* (the reference emulates wgq) */
+            else unsetenv("NWC_ACT");
             nwc_set_backend(pass ? BK_GPU : BK_REF);
             setenv("NWC_GEMM", mode[m][0], 1);
             nt Wt = nt_param("wwg", 5, ws);

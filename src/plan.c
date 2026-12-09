@@ -391,7 +391,7 @@ void nwc_plan(jprog *p)
         if (best < 0) continue;
         q->lastb = c.use[s][best], q->cut = c.use[s][best + 1];
         const kern *w = &p->k[c.writer[s]];
-        if (w->kind == K_CONVW) continue;
+        if (w->kind == K_CONVW || w->nore) continue;
         c.cand[s] = 1;
         int sl[256];
         const int n = nwc_kslots(p, w, sl);

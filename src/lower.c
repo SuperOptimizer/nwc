@@ -865,6 +865,7 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         k->tmacs = (double)dc[1] * (double)nwc_numel(wg ? t : t->in[1]) * (double)(dc[7] * dc[8] * dc[9]);
     }
     if (wg) k->gbx = expr(L, t->in[1], v + 5, 0);
+    k->nore = bd;   /* (plan.c: not recomputed) */
     if (wg || dph[0]) return;
     /* block sparsity (nt_sparse_begin): the mask's buffer, if it has one, row-major f32, and the conv's one user the masking MUL */
     if (mask_ok(L, t)) {

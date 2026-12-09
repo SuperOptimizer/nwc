@@ -1,3 +1,4 @@
+#include <stdlib.h>
 /* The reference interpreter against hand-computed values and against itself by independent routes. */
 #include <math.h>
 #include <stdio.h>
@@ -148,6 +149,7 @@ static int conv_check(int nd, const int64_t *xs, int64_t ci, int64_t co, const i
 
 static int test_ref_conv(void)
 {
+    unsetenv("NWC_ACT");   /* (compared in f32: under NWC_ACT these tolerances do not hold; the runner restores it after) */
     int bad = 0;
     bad |= conv_check(1, (int64_t[]){9}, 2, 3, (int64_t[]){3}, (int[]){1}, (int[]){1}, (int[]){1}, 1);
     bad |= conv_check(1, (int64_t[]){11}, 4, 6, (int64_t[]){3}, (int[]){2}, (int[]){2}, (int[]){2}, 2);

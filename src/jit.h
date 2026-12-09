@@ -92,6 +92,8 @@ typedef struct {
                                          sums them in order: lower.c dw_partials); 0: added atomically into the output. CONV weight
                                          gradient: [chunk][weights], partn rows (its chunks at most; lower.c conv_partials) */
     int partn;
+    int nore;                         /* a data-gradient conv: never recomputed by the planner (plan.c: a recomputed copy gave
+                                         wrong gradients in plan_budget once wg partials opened a gap after one; not understood) */
     int dv[NWC_DV];                   /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
     int wino;                         /* CONVW: its conv's dv[8] (0 the default, 1 direct, 2 Winograd: the packed weights' layout);
                                          CONV: 1 direct only (schedule SC_DIRECT) */

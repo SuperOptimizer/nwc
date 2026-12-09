@@ -215,6 +215,7 @@ static int tc_case(const char *prec, double tol)
 }
 static int test_jit_tensorcore(void)
 {
+    unsetenv("NWC_ACT");   /* (compared in f32: under NWC_ACT these tolerances do not hold; the runner restores it after) */
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
     return tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2);
 }

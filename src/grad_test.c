@@ -1,3 +1,4 @@
+#include <stdlib.h>
 /* nt_grad against central finite differences, in double, for every differentiable op and the library's composites. */
 #include <math.h>
 #include <stdio.h>
@@ -176,6 +177,7 @@ static nt f_dice(const nt *p)   /* [2][3][4]: p[0] logits, p[1] target */
 
 static int test_grad(void)
 {
+    unsetenv("NWC_ACT");   /* (compared in f32: under NWC_ACT these tolerances do not hold; the runner restores it after) */
     int bad = 0;
     bad |= check("unary", f_unary, 1, (const int64_t[][9]){S2(2, 3)}, 0);
     bad |= check("positive", f_positive, 1, (const int64_t[][9]){S2(2, 3)}, 1);

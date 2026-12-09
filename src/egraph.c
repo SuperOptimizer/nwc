@@ -264,7 +264,8 @@ static int make(eg *g, int i)
     uint32_t cax = ones(c), z[4];
     int nz = 0, hf = 0;
     double fv = 0;
-    switch (n->op) {
+    switch (n->opq ? OP_INPUT : n->op) {   /* (an opaque leaf, a sparse mask among them, keeps its op but has no children) */
+    case OP_INPUT: break;
     case OP_CONST: cax = (uint32_t)full_mask(c), hf = 1, fv = n->c; break;
     case OP_EXPAND:
         cax |= x->cax | ones(x);
