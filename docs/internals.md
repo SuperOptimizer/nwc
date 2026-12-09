@@ -651,6 +651,61 @@ fp8 172.1 TMAC/s; RTX A4000 (sm_86) 448 GB/s, 48 SMs at 1596 MHz: bf16 39.2 TMAC
 fp8 pays on Ada (e4m3 mma, 1.3x the bf16 conv at 64 channels); on Ampere it only halves the stored bytes (the decode in
 staging and the software encode in the epilogue cost more than the reads saved at these sizes).
 
+### Tuning on Ada and Ampere (RTX 4090, RTX A5000; RunPod 2026-12-09)
+
+- "GEMMs at 0.02-0.2 TFLOP/s" was the CPU backend: `NWC_BACKEND` defaults to `cpu`, so a net run without
+  `NWC_BACKEND=gpu` lowers every conv to an im2col GEMM on the host (ufsm_tiny train 26 s a step on the 4090 pod's CPU).
+  On the GPU no op falls to a pathological path.
+- The conv tuner could crash a fresh tuning with the driver's ptxas (error 700 at the next load; 3 of 3 runs of a 64^3 x 64
+  weight gradient on the 4090): while a kernel's next round compiled, the keep-warm launch took `m[fast]`, already replaced
+  by a new round's module, with the old round's grid and shared bytes. Fixed (`tune_convs` keeps the fastest launch apart).
+- Budgets: sm_86 / sm_89 have sm_120's 64K registers and 99 KB of shared memory a block (100 KB an SM), so no plan of
+  sm_120's is out of reach there; only sm_80's 163 KB is left unused (plans stop at 99 KB). The staged operands are f32
+  expressions converted on the way (cp.async copies bytes only); the stored fp8 / mx4 operands already stage by
+  cp.async in a ring of up to 2 stages, chosen per device by the tuner.
+- Ada defaults (`conv_cu.c` `sm8x`, `NWC_ARCH_TILES=0` off): from where the tuner moved on the 4090 (convbench 64^3 / 128^3 x
+  16..128 channels) and the nets agreed: Winograd 4 planes a block, staging double buffered; the 16-channel forward 2
+  planes a block; the weight gradient one n tile a warp at 16 / 32 input channels, half the voxel chunks. Two warps along m
+  at 32 channels won 5-15 % in convbench and lost 40 % on ultra's 32 x 32 convs (fused GN statistics): not taken. The A5000's
+  tuner kept sm_120's defaults but for the voxel chunks, neutral on its nets: Ampere keeps them.
+- GEMM heuristic on Ada: tiles of at most 64 x 128 when both sides pass 128 (the tuner's pick for every large GEMM there):
+  untuned 4096^3 67.5 -> 81.3 TFLOP/s (the tuned rate), 864x4096x3456 51.1 -> 71.0.
+- e4m3 decode on sm_80 / sm_86 branch free through f16 (exact). fp4 / mx4: Ada widens e2m1 to e4m3 onto its fp8 mma, Ampere
+  decodes to bf16; `NWC_PREC=search` on the 4090 stores every site fp8, none mx4 (ufsm_tiny x1.18, ultra x1.21 against f32).
+  On the A5000 `NWC_ACT=fp8` train steps went 77.3 / 183.3 / 176.1 -> 72.3 / 163.1 / 164.2 ms (ufsm_tiny / ultra / wind96)
+  with the decode, still slower than bf16 (61.7 / 155.3 / 134.8): there fp8 storage only pays where memory is short, and the
+  precision search, which times its candidates, is what should choose it (its A5000 run was cut off with the pod).
+
+Kernel classes over the 7 nets below, train + infer, untuned (`NWC_GEMM=bf16 NWC_TUNE=0 NWC_SEARCH=0`), before -> after;
+% of peak = achieved MACs over the bf16 rate (4090 85.0 TMAC/s, A5000 58.5), floor / ms = the roofline's share:
+
+| class | 4090 ms | 4090 % of peak | 4090 floor / ms | A5000 ms | A5000 % of peak |
+|---|---|---|---|---|---|
+| gemm (1471) | 296 -> 260 | 30 -> 34 % | 35 -> 39 % | 634 -> 642 | 21 -> 20 % |
+| dconv bf16 forward (90) | 62 -> 61 | 35 -> 36 % | 50 % | 133 | 24 % |
+| dconv weight gradient (115) | 62 -> 52 | 29 -> 35 % | 32 -> 38 % | 116 | 23 % |
+| Winograd forward (80) | 20.5 -> 19.5 | 75 -> 79 % | 75 -> 79 % | 50 | 45 % |
+| data gradient bf16 (31) | 20.7 -> 20.3 | 47 -> 48 % | 63 % | 39 | 37 % |
+| attention backward (80) | 22.4 | 7 % | 35 % | 61 | 4 % |
+| maps (8845) | 295 -> 300 | | 95 % | 505 -> 499 | |
+
+Step ms (min of 5), before -> after:
+
+| net | 4090 train | 4090 infer | A5000 train | A5000 infer |
+|---|---|---|---|---|
+| ufsm_tiny 2x4x96^3 | 34.2 -> 31.8 | 11.5 -> 10.0 | 62.3 -> 61.7 | 19.9 -> 19.7 |
+| ultra 128^3 | 74.4 -> 70.0 | 21.9 -> 19.7 | 152.7 -> 155.3 | 45.5 -> 45.8 |
+| wind96 4x128^3 | 80.4 -> 73.6 | 26.0 -> 24.5 | 135.9 -> 134.8 | 41.6 -> 39.1 |
+| restore 128^3 | 38.0 -> 37.0 | 10.3 -> 9.4 | 68.5 -> 67.9 | 20.0 -> 18.2 |
+| dinovol_vit 16x96^3 | 321.5 -> 306.9 | 62.6 -> 57.5 | 660.1 -> 678.5 | 133.8 -> 124.6 |
+| timesformer 32x26x64^2 | 85.0 -> 79.4 | 24.9 -> 21.5 | 182.3 -> 185.8 | 53.3 -> 48.0 |
+| primus 2x128^3 | 155.4 -> 153.1 | 56.1 -> 58.5 | 263.3 -> 251.7 | 99.8 -> 97.4 |
+
+(The A5000's "after" ran with the Ada GEMM heuristic on as well, since dropped there: its changes are within run-to-run noise,
+2-5 % on these pods.) What is left: the GEMM's staging (scalar f32 loads, a convert, a 32-bit store per pair) holds it to 30-40 %
+of the tensor rate, worst on the professional Ampere cards whose mma is twice the GeForce rate; vector loads of contiguous
+operands are the next step there. PyTorch was not compared: the pod image has no glibc (no Python, no torch wheels).
+
 ## microc notes
 nwc wants microc at c8c24e9 or later: since then the FMA intrinsics accumulate in place (vfmadd231), which the CPU
 microkernel depends on for its speed (72 -> 131 GFLOP/s a core). Without a GPU, the direct conv's f32 kernels
