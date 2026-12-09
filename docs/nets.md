@@ -203,6 +203,30 @@ Scope: the 27 net entries in the task list (about 33 distinct networks, counting
 ### 27. Ink TimeSformer (inference)
 - dim 512, depth 8, heads 6 x 64, patch 16 on 64 x 64 frames (26 frames): 16 patch tokens per frame; 8 blocks of divided temporal + spatial attention + MLP; head -> 16 logits -> 4 x 4 -> 16x upsample to 64 x 64.
 
+
+## The LimeGS/ink-sdk models (lib/ink*.c, include/nt_ink.h)
+
+Every model of [LimeGS/ink-sdk](https://github.com/LimeGS/ink-sdk) (7a8c6c8) runs in nwc's own graph API, from the SDK's exact
+checkpoints (safetensors f32 / f16 / bf16 / f64, or torch .pth / .ckpt), together with the SDK's pipeline: normalisation, depth
+choice and order, tiling, stride, blend, and the forward / reverse maps. `inksdk list` shows the profiles.
+`build/examples/inksdk run PROFILE --models DIR --vol F D H W` (or `--zarr P --box z y x d h w`) writes the maps.
+`--ref DIR` compares them with `scripts/inksdk_ref.py` (the SDK's adapters in PyTorch). `--tiles DIR` compares the net alone on
+the reference's tiles. `--bench N` times the pipeline. `inksdk train PROFILE --labels L.u8` runs the family's training recipe
+where the original code exists. Run on the GPU with `NWC_BACKEND=gpu`; the default backend is the CPU.
+
+| family | profiles | net | pipeline | training |
+|---|---|---|---|---|
+| timesformer | gp-scroll1, large-scroll1, scroll5 | lucidrains TimeSformer 0.4.1: dim 512, depth 8 (large 16), heads 6 (large 8), head 64; divided time / space attention with a cls token, rotary (rotate_every_two), GEGLU; 16 logits per 64x64 tile, sigmoid, bilinear to 64 | central 26 planes, clip 200 / 200, reverse depth order; tile 64 stride 16 over tiles with any CT; np.hanning blend | train_timesformer_og.py (VILLA archived): 0.5 Dice + 0.5 soft BCE (0.25), clip 1, AdamW 3e-5 |
+| v8in | ink-8um-v8in, jeff-0846a-sub8, pherc0306b-ahn-s0/s1/s2 | InstanceNorm3d(1), trilinear to 96x256x256, ResNet3D-50 (Bottleneck 3 4 6 3), depth max per level, 2D decoder, 1x1 logit, bilinear to the tile | central 24 planes, clip 200 / 255; coverage closed by a 7x7 ellipse; tile 64 stride 21 fully inside it; gaussian-kernel blend | the v8-in trainer (training/configs/v8in.json): 0.5 Dice + 0.5 soft BCE, clip 1, AdamW 2e-5 wd 1e-6, BN on batch statistics |
+| ink9um | 11 (seed42/43, reader v2/v3/v4, argus v2/v3, rectina m4, trace v3b, dense-native, jeff) | villa vesuvius_unet_3d_stem_2d from each checkpoint's config (section 12c / 12d) | villa infer.py: central 17, robust MAD, overlap 0.5, Hann, all-zero patches skipped | the config's train.py (not reader-v4, jeff) |
+| studio | softloss-20261023, jeff-0846a-sub8 | DeepResidualUNet (3D residual encoder, depth collapse, 2D decoder) | central 16 planes, 128 windows reflect-padded, clip 200 / 255, central 96 Hann-blended at stride 64 | train_softloss.py: soft loss (BCE 0.25 smoothing + Dice, central 96, Dropout3d), AdamW 6e-5 wd .01, clip 1 |
+
+The tier-1 tests (`nwc test ink_timesformer ink_v8in ink_ink9um ink_ink9um_train ink_studio`) run shrunk nets with synthetic
+weights (`ink_synth`, a hash the fixture script shares), so they download nothing. Each checks the tiles, the maps, and three
+training steps against the SDK's own code (`scripts/inksdk_fixture.py FAMILY` regenerates `lib/ink_fixture.inc`).
+Parity and speed on real checkpoints are in the branch report. f32 matches PyTorch fp32 to about 1e-6 (maps: 1 uint8 level for
+ink9um). `NWC_GEMM=bf16` is within about 5e-3 of PyTorch's native autocast, at correlation 0.9998 or better.
+
 ## Hot shapes
 
 Ranking method: each conv's MACs = Cin x Cout x 27 x voxels at its grid, for one P512 forward patch (ultra and wind96 are the main contributors; the ultra up-conv expansions dominate). Bytes = fp16-equivalent input + output activation traffic per conv (Cin + Cout) x voxels x 2 B. Numbers are rounded estimates from the layer lists above, not measured.

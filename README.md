@@ -318,9 +318,9 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `src/ckpt.c`, `src/mxq.inc` | checkpoints (nwc, safetensors); stored-format codecs |
 | `src/prec.c` | the precision search (`NWC_PREC`) |
 | `src/joint.c` | the joint search (`NWC_JOINT`): rewrite x precision x schedule, measured-time cost model |
-| `lib/` | `nn.c` layers and norms, `attn.c`, `optim.c`, `losses.c`, `aug.c`, `data.c` (zarr, sampler), `ops.c`; `*_test.c` tests |
+| `lib/` | `nn.c` layers and norms, `attn.c`, `optim.c`, `losses.c`, `aug.c`, `data.c` (zarr, sampler), `ops.c`, `ink*.c` (the ink-sdk models, `include/nt_ink.h`); `*_test.c` tests |
 | `src/*_test.c`, `lib/*_test.c` | the tests (`build/nwc test`) |
-| `examples/` | `tinyconv`, `convbench`, `netbench`, `volinfer`, `ultra_train` (ultra's ink training on its real samples, [docs/ultra-compare.md](docs/ultra-compare.md)); `nets/<net>.c` the Vesuvius nets on random data (`build/examples/nets/<net> train\|infer [steps] [patch]`, or `volume` over a real volume); `sparsevol` (spatial sparsity on real volumes); `winding` (scrollprize/winding_surface_model from its PyTorch checkpoint: inference on a 192^3 cube and its joint training step, matched against PyTorch) |
+| `examples/` | `tinyconv`, `convbench`, `netbench`, `volinfer`, `ultra_train` (ultra's ink training on its real samples, [docs/ultra-compare.md](docs/ultra-compare.md)); `nets/<net>.c` the Vesuvius nets on random data (`build/examples/nets/<net> train\|infer [steps] [patch]`, or `volume` over a real volume); `sparsevol` (spatial sparsity on real volumes); `winding` (scrollprize/winding_surface_model from its PyTorch checkpoint: inference on a 192^3 cube and its joint training step, matched against PyTorch); `inksdk` (every LimeGS/ink-sdk model with its pipeline, from the exact checkpoints: `inksdk list | run | train`, [docs/nets.md](docs/nets.md#the-limegsink-sdk-models-libinkc-includent_inkh)) |
 | `scripts/perfcheck.sh` | perf regression check |
 | `scripts/launch.sh` | `nwc launch`: a multi-node run over ssh / RunPod |
 | `docs/` | `nets.md`, `netperf.md`, `convbench.md`, `graphopt.md`, `joint.md`, `internals.md`, `perf-baseline.txt` |
