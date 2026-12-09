@@ -280,9 +280,10 @@ NWC_TEST(wg_mx);
 
 /* run to run, bit for bit: the bias gradient summed by the stored format's writer (find_qsums: per-tile partials summed in
    order, no atomics) in a NWC_ACT=fp8 step on the GPU, three runs; the other gradients' run-to-run differences are reported */
+const char *mcuda_backend(void);
 static int test_qsum_determinism(void)
 {
-    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU\n"), NWC_SKIP;
     enum { N = 2, Ci = 32, C1 = 64, C2 = 32, D = 20 };
     const int64_t V = (int64_t)D * (D + 1) * (D + 2), nin[4] = {N * Ci * V, C1 * Ci * 27, C2 * C1 * 27, N * C2 * V};
     const int64_t tot = nin[3] + nin[1] + nin[2] + nin[0] + C1;

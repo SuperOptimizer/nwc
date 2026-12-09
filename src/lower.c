@@ -1414,6 +1414,11 @@ static void conv_partials(lw *L, int ki)
     var_ext(k);
     const int i = x_var(x, 0), r = x_var(x, 1);
     k->root = x_load(x, ps, x_bin(x, B_ADD, x_bin(x, B_MUL, r, x_ci(x, W)), i));
+    if (ki + 2 < p->nk) {   /* right after the conv (a strided one's gather into W reads its output next) */
+        const kern s = *k;
+        memmove(&p->k[ki + 2], &p->k[ki + 1], (size_t)(p->nk - 2 - ki) * sizeof *p->k);
+        p->k[ki + 1] = s, L->k = &p->k[ki + 1];
+    }
 }
 
 /* attention: the operands' expressions at (batch entry, row, column); the batch entry split over the leading axes */

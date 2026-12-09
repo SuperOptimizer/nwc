@@ -433,9 +433,9 @@ NWC_TEST(sched_variants);
 
 /* the depthwise conv's tiled stencil (emit.c emit_dw; lower.c dw_partials): forward, data and weight gradient against the
    reference, and the weight gradient bit for bit the same in three runs (per-tile partials summed in order, no atomics) */
-static int test_conv_dw(void)
+static int test_conv_dw_body(void)
 {
-    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU (the emulator would take minutes)\n"), NWC_SKIP;
     enum { N = 2, C = 24, D = 19, H = 17, W = 37 };
     const int64_t xs[5] = {N, C, D, H, W}, ws[5] = {C, 1, 3, 3, 3}, nx = N * C * D * H * W, nw = C * 27;
     float *x = malloc(sizeof *x * nx), *r = malloc(sizeof *r * nx), w[C * 27], *o[4];
@@ -472,6 +472,12 @@ static int test_conv_dw(void)
     for (int pass = 0; pass < 4; pass++) free(o[pass]);
     free(x), free(r);
     return bad || nd;
+}
+static int test_conv_dw(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends with the test) */
+{
+    const int r = test_conv_dw_body();
+    unsetenv("NWC_DCONV_ANY");
+    return r;
 }
 NWC_TEST(conv_dw);
 

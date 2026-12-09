@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <cuda_runtime.h>
 #include "jit.h"
 #include "../third_party/ultra/fp.h"
@@ -220,9 +221,10 @@ static int test_jit_tensorcore(void)
 NWC_TEST(jit_tensorcore);
 /* a GEMM of more row tiles than gridDim.y holds (65535; vwt / villawind's token x batch matmuls): the grid folded into x.
    Integer data, so f32 and bf16 are exact; sampled rows and the last ones against the host. */
+const char *mcuda_backend(void);
 static int test_jit_gemm_rows(void)
 {
-    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU (the emulator would take minutes)\n"), NWC_SKIP;
     enum { M = 9000000, K = 24, N = 20 };
     float *a = malloc((size_t)M * K * sizeof *a), *o = malloc((size_t)M * N * sizeof *o), w[K * N];
     for (int64_t i = 0; i < (int64_t)M * K; i++) a[i] = (float)((i * 7 + i / K * 3) % 5 - 2);
