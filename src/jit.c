@@ -554,6 +554,10 @@ static void tune(jprog *p, void **scratch)
             if (fscanf(f, "%d", &pick) != 1 || pick < 0 || pick >= nc || !nwc_gemm_ok(k, &cand[pick])) pick = -1;
             fclose(f);
         }
+        if (pick >= 0 && getenv("NWC_TUNE_ONLY")) {   /* (debugging, lo-hi: only those kernels' picks used) */
+            int lo = 0, hi = 0;
+            if (sscanf(getenv("NWC_TUNE_ONLY"), "%d-%d", &lo, &hi) == 2 && (i < lo || i > hi)) continue;
+        }
         if (pick >= 0) {
             p->cfg[i] = cand[pick];
             if (getenv("NWC_TUNE_VERBOSE"))
