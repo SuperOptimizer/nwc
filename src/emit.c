@@ -402,6 +402,11 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
     unravel_vars(b, k, 0, r, k->shape, "p", 16);
     emit_level(b, &L, 1, 16);
     sb(b, "                val = t%d;\n            }\n            qt[e] = val;\n        }\n        __syncthreads();\n", k->root);
+    if (k->nst)   /* the value's channel sums (lower.c find_qsums), into a zeroed buffer: [C], or [N][C] (stg[0] positions an entry) */
+        sb(b, "        if (threadIdx.x < %d && blk * %d + threadIdx.x < %lldll) {\n            float s = 0.0f;\n"
+              "            for (int j = 0; j < 32; j++) s += qt[threadIdx.x * 32 + j];\n"
+              "            atomicAdd(&b%d[pos0 / %lldll * %lldll + blk * %d + threadIdx.x], s);\n        }\n",
+           bw, bw, (long long)C, k->sts[0], (long long)(k->stg[0] ? k->stg[0] : np + 32), (long long)C, bw);
     sb(b, "        {\n            const int pl = threadIdx.x >> 3, j0 = (threadIdx.x & 7) * %d;\n", cpt);
     sb(b, "            const int64_t pos = pos0 + pl, p = pos * %lldll + blk;\n", (long long)nb);
     for (int i = 0; i < cpt; i++) sb(b, "            float w%d = j0 + %d < %d ? qt[(j0 + %d) * 32 + pl] : 0.0f;\n", i, i, bw, i);
