@@ -1103,9 +1103,12 @@ static void replay(const plan *p, int nr, nt_node **roots)
 #undef RES
     free(mine), free(snap);
 }
+FILE *nwc_cache_wopen(const char *path, char *tmp, size_t n);
+void nwc_cache_wclose(FILE *, const char *tmp, const char *path);
 static void plan_write(const plan *p, const char *path)
 {
-    FILE *f = fopen(path, "w");
+    char tp[1400];
+    FILE *f = nwc_cache_wopen(path, tp, sizeof tp);
     if (!f) return;
     fprintf(f, "nwc-graphopt 1 %d %d %d\n", p->nn, p->nr, p->nrules);
     for (int i = 0; i < p->nrules; i++) fprintf(f, "%d ", p->rules[i]);
@@ -1119,7 +1122,7 @@ static void plan_write(const plan *p, const char *path)
         fprintf(f, "\n");
     }
     for (int r = 0; r < p->nr; r++) fprintf(f, "%d %lld\n", p->root[r].kind, (long long)p->root[r].i);
-    fclose(f);
+    nwc_cache_wclose(f, tp, path);
 }
 static plan *plan_read(const char *path, int nr)
 {
@@ -1161,7 +1164,9 @@ static size_t mem0;   /* (the original's memory, the first lowered) */
 static double lowered_cost(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int *nk)
 {
     char *key = nwc_graph_key(nr, roots, kinds, targets, nwc_backend());
+    nwc_plan_nobudget = 1;   /* (the arena of live-range sharing alone: no budget's recomputation or offload) */
     jprog *p = nwc_lower(nr, roots, kinds, targets, nwc_backend(), key, 0);
+    nwc_plan_nobudget = 0;
     free(key);
     double t = 0;
     for (int i = 0; i < p->nk; i++) {
@@ -1170,8 +1175,7 @@ static double lowered_cost(int nr, nt_node *const *roots, const int *kinds, nt_n
     }
     if (nk) *nk = p->nk;
     /* the memory planner's arena: a rewrite that needs more memory is refused (nets run near the device's memory;
-       the original sets the bound) */
-    nwc_plan(p);
+       the original sets the bound; nwc_lower planned it) */
     const size_t mem = p->arena_bytes + p->host_bytes;
     nwc_plan_free(p), nwc_prog_free(p);
     if (!mem0) mem0 = mem;
@@ -1396,8 +1400,9 @@ nt_node **nwc_graphopt_roots(int nr, nt_node *const *roots, const int *kinds, nt
             p = optimise(nr, roots, kinds, targets);
             nsearches++;
             if (p->nn < 0) {
-                FILE *f = fopen(path, "w");
-                if (f) fprintf(f, "kept\n"), fclose(f);
+                char tp[1400];
+                FILE *f = nwc_cache_wopen(path, tp, sizeof tp);
+                if (f) fprintf(f, "kept\n"), nwc_cache_wclose(f, tp, path);
             } else plan_write(p, path);
         } else snprintf(last_report, sizeof last_report, "nwc graphopt: cached plan, %d new nodes", p->nn < 0 ? 0 : p->nn);
         free(path), free(key);

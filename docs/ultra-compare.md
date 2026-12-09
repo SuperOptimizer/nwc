@@ -88,7 +88,9 @@ the same windows its loss stays where the earlier mx4 run was (block means 0.549
 f32 0.5295 / 0.4091). Step, RTX 5060 Ti, `examples/nets/ultra train 5 128` (random data, AdamW, `NWC_TUNE=0`): bf16
 170 ms; fp8 + SR 141 -> 120 ms with the fp8 weight gradient; mx4 + SR 135 -> 108 ms with the fp4 one, 97 ms after the
 channel-sum fusion and the small convs kept direct (docs/netperf.md, round 2); ultra_train (real data, NorMuon) mx4 + SR
-288 -> 140 ms against ultra's 99 (the rest: NorMuon's Newton-Schulz GEMMs, ~31 ms, and the elementwise maps).
+288 -> 140 ms against ultra's 99 (the rest: NorMuon's Newton-Schulz GEMMs, ~31 ms, and the elementwise maps). Round 3 (data gradient
+on tap pairs, its epilogue storing the next fp4 gradient, docs/netperf.md): block means 0.5475 / 0.4140, ultra_train
+160 -> 131 ms over 300 steps on main's build at that point.
 
 Round 3 (wf/opt3, docs/netperf.md): ultra_train mx4 + SR 134.5 -> 106.4 ms median (40 steps, idle 5060 Ti; kernels 2822
 -> 1906 a step). NorMuon's Newton-Schulz on the matrices of at most 192 rows runs in the Gram space in f32, all of them
@@ -99,6 +101,11 @@ on read); the GEMM heuristic takes 64 x 128 tiles. Loss over the same 2000 windo
 forward and data-gradient convs 23 ms (ultra 17), the weight gradients and their rounding 24 (ultra 21), the stored-format
 writers, maps and reductions 31, NorMuon's X-space bf16 GEMMs for the 256-1280-row matrices 19 (at 1.5x the bf16 floor),
 and ~6 ms of gaps between the 1906 kernels.
+
+Both together (wf/opt3 merged with main at 8dbce60: the forward convs' epilogues writing the stored ReLU, the data
+gradients' writing the stored masked gradient and the bias sums): ultra_train 40 steps median 105.8 ms (min 101.8; the
+5060 Ti shared with other jobs), 95 ms of kernels in 1881 (GEMMs 19, data gradients 15.6, weight gradients and their
+rounding 24, forward convs 8.5, stored-format writers 9, maps and reductions 15).
 
 ## Conclusions
 

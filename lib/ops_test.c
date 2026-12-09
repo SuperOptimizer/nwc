@@ -127,3 +127,56 @@ static int test_upsample2x(void)
     return bad;
 }
 NWC_TEST(upsample2x);
+
+/* nt_grid_sample against a direct loop over torch's grid_sampler_3d (bilinear; zeros / border; both align_corners), on the
+   reference and on the backend */
+static double gs_ref(const float *v, int D, int H, int W, const float *g, int align, int border)
+{
+    const int lim[3] = {D, H, W};
+    double c[3];
+    for (int a = 0; a < 3; a++) {
+        const double x = g[2 - a], n = lim[a];
+        c[a] = align ? (x + 1) / 2 * (n - 1) : ((x + 1) * n - 1) / 2;
+        if (border) c[a] = fmin(fmax(c[a], 0), n - 1);
+    }
+    const int i0[3] = {(int)floor(c[0]), (int)floor(c[1]), (int)floor(c[2])};
+    double s = 0;
+    for (int q = 0; q < 8; q++) {
+        int ix[3], ok = 1;
+        double w = 1;
+        for (int a = 0; a < 3; a++) {
+            const int b = (q >> (2 - a)) & 1;
+            ix[a] = i0[a] + b, w *= b ? c[a] - i0[a] : 1 - (c[a] - i0[a]);
+            ok &= ix[a] >= 0 && ix[a] < lim[a];
+        }
+        if (ok) s += w * v[(ix[0] * H + ix[1]) * W + ix[2]];
+    }
+    return s;
+}
+static int test_grid_sample(void)
+{
+    const int bk = nwc_backend();
+    int bad = 0;
+    enum { C = 3, D = 4, H = 5, W = 6, P = 40 };
+    static float v[C * D * H * W], g[P * 3], o[C * P];
+    for (int i = 0; i < C * D * H * W; i++) v[i] = (float)(i * 37 % 29 - 14) / 7;
+    for (int i = 0; i < P * 3; i++) g[i] = (float)((i * 53 % 97) / 96.0 * 2.6 - 1.3);   /* past both edges */
+    for (int b = 0; b < 2; b++)
+        for (int mode = 0; mode < 3; mode++) {
+            const int align = mode == 0, border = mode == 2;
+            nwc_set_backend(b ? bk : BK_REF);
+            nt_step_begin();
+            nt V = nt_input(NT_F32, 5, (int64_t[]){1, C, D, H, W}, v), G = nt_input(NT_F32, 3, (int64_t[]){1, P, 3}, g);
+            nt_out(nt_grid_sample(V, G, align, border ? NT_PAD_BORDER : NT_PAD_ZEROS), o);
+            nt_step_end();
+            double e = 0;
+            for (int c = 0; c < C; c++)
+                for (int p = 0; p < P; p++) e = fmax(e, fabs(o[c * P + p] - gs_ref(v + c * D * H * W, D, H, W, g + 3 * p, align, border)));
+            char nm[64];
+            snprintf(nm, sizeof nm, "grid_sample %s mode %d (err %.1e)", b ? "backend" : "ref", mode, e);
+            bad |= ck(nm, e < 1e-5);
+        }
+    nwc_set_backend(bk);
+    return bad;
+}
+NWC_TEST(grid_sample);

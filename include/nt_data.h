@@ -1,8 +1,11 @@
 /* nt_data: zarr v2/v3 arrays on local disk, cropped reads, and a background crop sampler for training.
  *
  * Arrays are rank 3 (z,y,x), chunked, C order, little endian; stored as uint8/int8/uint16/int16/uint32/int32/float32/float64.
- * Codecs: raw, zstd, blosc, zlib/gzip. Not supported: sharding, F order, big endian, rank != 3 (reported by nt_data_error()).
- * Missing chunks read as the array's fill_value. Reads are thread safe. */
+ * Codecs: raw, zstd, blosc, zlib/gzip, volcomp (third_party/volcomp: 128^3 chunks), crc32c; v3 sharding (sharding_indexed, index
+ * at the end or start, bytes + crc32c index codecs). Not supported: F order / transpose, big endian, rank != 3 (reported by
+ * nt_data_error()). Missing chunks (and chunks a shard's index lists as absent) read as the array's fill_value. Reads are thread
+ * safe; a read decodes its chunks on NT_READ_THREADS threads (default: the CPUs, at most 32) and keeps them in the array's LRU
+ * cache (NT_ZARR_CACHE_MB, default 1024; nt_arr_cache), so overlapping crops decode a chunk once. */
 #ifndef NT_DATA_H
 #define NT_DATA_H
 #include <stdint.h>
@@ -22,7 +25,8 @@ const char *nt_data_error(void);   /* message of the last failure on this thread
 nt_arr *nt_arr_open(const char *path);   /* directory holding .zarray (v2) or zarr.json (v3); NULL on failure */
 void nt_arr_close(nt_arr *);
 void nt_arr_shape(const nt_arr *, int64_t shape[3]);
-void nt_arr_chunks(const nt_arr *, int64_t chunks[3]);
+void nt_arr_chunks(const nt_arr *, int64_t chunks[3]);   /* the decode unit (a shard's inner chunk) */
+void nt_arr_cache(nt_arr *, int64_t bytes);              /* the decoded-chunk cache's cap (0: none kept between reads) */
 
 /* crop = {z, y, x, d, h, w}: reads the box into dst (d*h*w elements of `as`), converting (floats round and saturate into integers).
  * Parts outside the array read as 0. Returns 0, or -1 (see nt_data_error). */
@@ -47,8 +51,10 @@ int nt_zarr_write(const char *dir, const int64_t shape[3], const int64_t chunk[3
  * The compiler analyses the net's graph for its receptive field along each axis (convs, pools, upsamples, windows, ...): the
  * halo, the period tiles must be aligned to (strides, windows) and whether statistics over the whole input (group norm) make it
  * depend on everything; it picks the largest tile whose program fits the memory budget, runs the tiles (input crops read by a
- * thread while the device computes the previous tile), keeps only each tile's outputs whose field lies inside it (or at the
- * volume's border) and blends overlaps. Without whole-input statistics the result equals the net run on the whole volume. */
+ * thread while the device computes the previous ones), keeps only each tile's outputs whose field lies inside it (or at the
+ * volume's border) and blends overlaps. Without whole-input statistics the result equals the net run on the whole volume.
+ * Tiles are read (and their chunks decoded on several threads) `batch` at a time into one contiguous input while the device
+ * runs the previous batch, and its outputs are scattered by another thread. */
 enum { NT_BLEND_CONST, NT_BLEND_GAUSS };
 enum { NT_EMPTY_ZERO, NT_EMPTY_NET };
 typedef struct {
@@ -68,6 +74,10 @@ typedef struct {
     int plan_only;            /* no input needed: choose the tile, run one tile of zeros (compiles the tile program, which nt_freeze_begin
                                  records) and return; the volume's `shape` is given */
     int64_t box[6];           /* a region of the arrays: z y x d h w (d 0: all of them) */
+    int batch;                /* tiles a step (0: 1): gathered into one input [batch][cin][tile], the tile chosen for the batch */
+    int64_t halo, period;     /* halo > 0: window mode, no field analysis: a tile's outputs are kept but for halo input voxels at each
+                                 side (sliding windows; approximate when the net's field is wider, e.g. deep nnU-Nets); origins are
+                                 multiples of period (default 32), which the net's input must be a multiple of */
     /* sparsity (docs/internals.md "Spatial sparsity"): tiles whose input is empty are not run (with a mask, not read either) */
     const char *mask_zarr;    /* occupancy: a coarse array over the whole arrays, 0 = empty (an OME-Zarr pyramid level: "<vol>/5") */
     const uint8_t *mask;      /* or a host mask [mask_shape] (any resolution: a voxel covers ceil(shape / mask_shape) voxels) */
@@ -82,7 +92,10 @@ typedef struct {
                                  outputs of inactive blocks are filled as `empty` says */
     int block_dilate;
     /* results */
-    int64_t tiles_skipped;    /* tiles not run (mask or skip_below) */
+    int64_t tiles_skipped;    /* the dense grid's tiles less those run */
+    int64_t tiles_run;
+    int stored;               /* outputs written in place (exact net, constant blend) rather than blended through weight sums */
+    double read_s, wait_s, write_s;   /* reading (on the reader's thread), the device waiting for it, scattering outputs (writer's) */
     double block_frac;        /* block > 0: the fraction of active blocks over the tiles run */
     double total_s;           /* the whole call, reading and writing included */
     int cout, exact;          /* exact: no whole-input statistics, so the tiles give the whole-volume result */

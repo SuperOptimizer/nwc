@@ -1,6 +1,7 @@
 /* Compiling generated source with mcc, through a content-addressed cache: ~/.cache/nwc/<hash>.so or .ptx (NWC_CACHE
    overrides the directory, NWC_MCC the compiler). The same source is compiled once, ever. */
 #include <errno.h>
+#include <sys/file.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -124,28 +125,19 @@ static int exists(const char *p)
 }
 
 /* one compile: its paths, and the mcc started on it (pid 0: already in the cache) */
-typedef struct { char out[1200], srcp[1200], tmp[1300]; pid_t pid; int cuda; } ccjob;
-static void cc_begin(const char *src, int cuda, ccjob *j, const ccjob *prev, int nprev)
+typedef struct { char out[1200], srcp[1300], tmp[1300]; pid_t pid; int cuda, lockfd, waiting; char *src; } ccjob;
+/* Concurrent processes (workers of one run, test suites) share the cache. Writers never show a partial file: an output
+   is made under a name of its own (pid, address) and rename(2)d into place, the source mcc reads has a name of its own
+   too, and one process compiles a given key at a time: it holds flock(2) on <out>.lock (released by the kernel if it
+   dies); the others wait for the output, and one takes over if the holder went away without producing it. */
+static void cc_launch(ccjob *j, const char *src)
 {
-    const char *mcc = mcc_path(), *dir = cache_dir();
-    /* the key covers the source, the compiler's identity (path, size, time) and the target */
-    struct stat ms;
-    if (stat(mcc, &ms)) nwc_fail("no compiler at %s (set NWC_MCC)", mcc);
-    char id[256];
-    snprintf(id, sizeof id, "|%s|%lld|%lld|%d%s", mcc, (long long)ms.st_size, (long long)ms.st_mtime, cuda, cuda ? nwc_cuda_arch_flag() : "");
-    const uint64_t h = fnv(src) ^ fnv(id) * 0x9e3779b97f4a7c15ull;
-    j->pid = 0, j->cuda = cuda;
-    snprintf(j->out, sizeof j->out, "%s/%016llx.%s", dir, (unsigned long long)h, cuda ? "ptx" : "so");
-    if (exists(j->out)) {
-        nwc_jt.nccache++;
-        return;
-    }
-    for (int i = 0; i < nprev; i++)   /* the same source twice in a batch: compiled once (and its file written once) */
-        if (!strcmp(prev[i].out, j->out)) return;
-    snprintf(j->srcp, sizeof j->srcp, "%s/%016llx.%s", dir, (unsigned long long)h, cuda ? "cu" : "c");
+    const char *mcc = mcc_path();
+    const int cuda = j->cuda;
+    snprintf(j->tmp, sizeof j->tmp, "%s.%d.%p.tmp", j->out, (int)getpid(), (void *)j);
+    snprintf(j->srcp, sizeof j->srcp, "%s.%d.%p.%s", j->out, (int)getpid(), (void *)j, cuda ? "cu" : "c");
     FILE *f = fopen(j->srcp, "w");
     if (!f || fputs(src, f) < 0 || fclose(f)) nwc_fail("cannot write %s", j->srcp);
-    snprintf(j->tmp, sizeof j->tmp, "%s.%d.%p.tmp", j->out, (int)getpid(), (void *)j);
     if (cuda) {
         char mdir[1024], inc[1100], pre[1200], ptxo[1400], obj[1400];
         snprintf(mdir, sizeof mdir, "%s", mcc);
@@ -163,10 +155,76 @@ static void cc_begin(const char *src, int cuda, ccjob *j, const ccjob *prev, int
         j->pid = start(argv);
     }
 }
-static void cc_end(ccjob *j)
+/* the compile lock of j->out: 1 held (in j->lockfd), 0 another process holds it */
+static int cc_lock(ccjob *j)
 {
-    if (!j->pid) return;
-    const int rc = reap(j->pid);
+    char lp[1300];
+    snprintf(lp, sizeof lp, "%s.lock", j->out);
+    const int fd = open(lp, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (fd < 0) return j->lockfd = -1, 1;   /* (no lock possible: compile anyway, the rename keeps it correct) */
+    if (flock(fd, LOCK_EX | LOCK_NB)) return close(fd), 0;
+    return j->lockfd = fd, 1;
+}
+static void cc_unlock(ccjob *j)
+{
+    if (j->lockfd < 0) return;
+    char lp[1300];
+    snprintf(lp, sizeof lp, "%s.lock", j->out);
+    unlink(lp);
+    close(j->lockfd);
+    j->lockfd = -1;
+}
+static void cc_begin(const char *src, int cuda, ccjob *j, const ccjob *prev, int nprev)
+{
+    const char *mcc = mcc_path(), *dir = cache_dir();
+    /* the key covers the source, the compiler's identity (path, size, time) and the target */
+    struct stat ms;
+    if (stat(mcc, &ms)) nwc_fail("no compiler at %s (set NWC_MCC)", mcc);
+    char id[256];
+    snprintf(id, sizeof id, "|%s|%lld|%lld|%d%s", mcc, (long long)ms.st_size, (long long)ms.st_mtime, cuda, cuda ? nwc_cuda_arch_flag() : "");
+    const uint64_t h = fnv(src) ^ fnv(id) * 0x9e3779b97f4a7c15ull;
+    j->pid = 0, j->cuda = cuda, j->lockfd = -1, j->waiting = 0, j->src = nullptr;
+    snprintf(j->out, sizeof j->out, "%s/%016llx.%s", dir, (unsigned long long)h, cuda ? "ptx" : "so");
+    if (exists(j->out)) {
+        nwc_jt.nccache++;
+        return;
+    }
+    for (int i = 0; i < nprev; i++)   /* the same source twice in a batch: compiled once (and its file written once) */
+        if (!strcmp(prev[i].out, j->out)) return;
+    if (!cc_lock(j)) {   /* another process is on it: cc_wait */
+        j->waiting = 1, j->src = strdup(src);
+        return;
+    }
+    if (exists(j->out)) {   /* (finished while we took the lock) */
+        cc_unlock(j);
+        nwc_jt.nccache++;
+        return;
+    }
+    cc_launch(j, src);
+}
+/* a job waiting on another process: 1 when the output exists, or this process took the compile over (pid set); else 0
+   (after sleeping a little when wait) */
+static int cc_wait(ccjob *j, int wait)
+{
+    for (;;) {
+        if (exists(j->out)) break;
+        if (cc_lock(j)) {
+            if (!exists(j->out)) {
+                cc_launch(j, j->src);
+                break;
+            }
+            cc_unlock(j);
+            break;
+        }
+        if (!wait) return 0;
+        usleep(2000);
+    }
+    free(j->src), j->src = nullptr, j->waiting = 0;
+    return 1;
+}
+/* the compile finished with status rc: publish its output */
+static void cc_publish(ccjob *j, int rc)
+{
     nwc_jt.nmcc++;
     if (j->cuda) {
         char obj[1400];
@@ -176,6 +234,13 @@ static void cc_end(ccjob *j)
     if (rc || !exists(j->tmp)) nwc_fail("mcc failed (%d) on %s", rc, j->srcp);
     if (rename(j->tmp, j->out)) nwc_fail("rename %s: %s", j->tmp, strerror(errno));
     if (!getenv("NWC_KEEP_SOURCE")) unlink(j->srcp);
+    cc_unlock(j);
+}
+static void cc_end(ccjob *j)
+{
+    if (j->waiting) cc_wait(j, 1);
+    if (!j->pid) return;
+    cc_publish(j, reap(j->pid));
 }
 
 int nwc_cc_cached(const char *src, int cuda)
@@ -213,7 +278,7 @@ nwc_ccjob *nwc_cc_begin(const char *src, int cuda)
     for (int i = 0; i < nflying; i++) prev[i] = flying[i]->j;
     cc_begin(src, cuda, &a->j, prev, nflying);
     free(prev);
-    if (!a->j.pid && !exists(a->j.out)) a->alias = 1;   /* (another job's source) */
+    if (!a->j.pid && !a->j.waiting && !exists(a->j.out)) a->alias = 1;   /* (another job's source) */
     if (a->j.pid) {
         if (nflying == capflying) flying = realloc(flying, sizeof *flying * (size_t)(capflying = capflying ? 2 * capflying : 64));
         flying[nflying++] = a;
@@ -222,6 +287,7 @@ nwc_ccjob *nwc_cc_begin(const char *src, int cuda)
 }
 char *nwc_cc_poll(nwc_ccjob *a, int wait)
 {
+    if (a->j.waiting && !cc_wait(&a->j, wait)) return nullptr;
     if (a->alias) {
         while (!exists(a->j.out)) {
             if (!wait) return nullptr;
@@ -231,20 +297,27 @@ char *nwc_cc_poll(nwc_ccjob *a, int wait)
         int st;
         const pid_t r = waitpid(a->j.pid, &st, wait ? 0 : WNOHANG);
         if (r == 0) return nullptr;
-        nwc_jt.nmcc++;
-        char obj[1400];
-        snprintf(obj, sizeof obj, "%s.o", a->j.tmp);
-        if (a->j.cuda) unlink(obj);
-        const int rc = r < 0 ? 128 : WIFEXITED(st) ? WEXITSTATUS(st) : 128;
-        if (rc || !exists(a->j.tmp)) nwc_fail("mcc failed (%d) on %s", rc, a->j.srcp);
-        if (rename(a->j.tmp, a->j.out)) nwc_fail("rename %s: %s", a->j.tmp, strerror(errno));
-        if (!getenv("NWC_KEEP_SOURCE")) unlink(a->j.srcp);
+        cc_publish(&a->j, r < 0 ? 128 : WIFEXITED(st) ? WEXITSTATUS(st) : 128);
         for (int i = 0; i < nflying; i++)
             if (flying[i] == a) flying[i] = flying[--nflying];
     }
     char *out = strdup(a->j.out);
     free(a);
     return out;
+}
+
+/* the cache's small files (tuning results, plans): written whole under a name of their own, then renamed into place, so
+   a reader never sees half a file */
+FILE *nwc_cache_wopen(const char *path, char *tmp, size_t n)
+{
+    static int seq;
+    snprintf(tmp, n, "%s.%d.%d.tmp", path, (int)getpid(), seq++);
+    return fopen(tmp, "w");
+}
+void nwc_cache_wclose(FILE *f, const char *tmp, const char *path)
+{
+    const int bad = ferror(f) | fclose(f);
+    if (bad || rename(tmp, path)) unlink(tmp);
 }
 
 /* several sources compiled side by side (mcc uses one core), at most NWC_JIT_PROCS (default: the cores) at a time */

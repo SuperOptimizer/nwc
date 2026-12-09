@@ -33,12 +33,38 @@ int64_t nwc_parse_bytes(const char *s)
     }
     return (int64_t)v;
 }
-/* the budget for a step's device memory (arena and parameters), 0: none */
-int64_t nwc_vram_budget(void)
+/* the budget for a step's device memory (arena and parameters) the program set (nt_set_vram, NWC_VRAM), 0: none */
+static int vram_is_set(void) { return vram_set >= 0 || getenv("NWC_VRAM"); }
+int64_t nwc_vram_set_bytes(void)
 {
     if (vram_set >= 0) return vram_set;
     return nwc_parse_bytes(getenv("NWC_VRAM"));
 }
+/* the persistent tensors' bytes already on the device (in cudaMemGetInfo's used memory) */
+static int64_t persist_dev_bytes(void)
+{
+    int64_t b = 0;
+    for (nt_node *p = nwc_persist_head(); p; p = p->pnext)
+        if (p->dbuf) b += (nwc_numel(p) * 4 + 255) & ~(int64_t)255;
+    return b;
+}
+/* the GPU's budget when none is set: what the device has free now (other programs' arenas and other processes already
+   out), plus the parameters already there (the budget counts them), less a reserve for what is not in the plan
+   (NWC_VRAM_RESERVE, default max(512 MB, 4% of the device): the context's growth, modules, the step's graph, reads kept on
+   the device, the tuner's scratch) */
+int64_t nwc_vram_free_test = -1;
+static int64_t vram_auto(void)
+{
+    size_t fr = 0, tot = 0;
+    if (cudaMemGetInfo(&fr, &tot) || !tot) return 0;
+    if (nwc_vram_free_test >= 0) fr = (size_t)nwc_vram_free_test;
+    const char *e = getenv("NWC_VRAM_RESERVE");
+    const int64_t res = e ? nwc_parse_bytes(e) : (int64_t)fmax(512e6, 0.04 * (double)tot);
+    const int64_t b = (int64_t)fr + persist_dev_bytes() - res;
+    return b > 1 ? b : 1;
+}
+/* the planner's budget: the one set, else on the GPU vram_auto's */
+int64_t nwc_vram_budget(void) { return vram_is_set() ? nwc_vram_set_bytes() : nwc_backend() == BK_GPU ? vram_auto() : 0; }
 int64_t nwc_persist_bytes(void)
 {
     int64_t b = 0;
@@ -97,8 +123,8 @@ static int cmpev(const void *a, const void *b)
     if (x->t != y->t) return x->t < y->t ? -1 : 1;
     return (y->d > 0) - (x->d > 0);   /* additions first: inclusive ends overlap */
 }
-/* peak bytes live, and the excess over target integrated over time (normalised) */
-static double peak(const pctx *c, const sv *v, double target, double *excess, ev *E)
+/* peak bytes live (at time *tpk), and the excess over target integrated over time (normalised) */
+static double peak(const pctx *c, const sv *v, double target, double *excess, ev *E, double *tpk)
 {
     int n = 0;
     for (int s = 0; s < c->ns; s++) {
@@ -111,7 +137,10 @@ static double peak(const pctx *c, const sv *v, double target, double *excess, ev
     for (int i = 0; i < n; i++) {
         if (i && cur > target) ex += (cur - target) * (E[i].t - E[i - 1].t);
         cur += (double)E[i].d;
-        if (cur > pk) pk = cur;
+        if (cur > pk) {
+            pk = cur;
+            if (tpk) *tpk = E[i].t;
+        }
     }
     if (excess) *excess = ex / (1000.0 * (c->nk + 1));
     return pk;
@@ -373,12 +402,14 @@ void nwc_plan(jprog *p)
         }
     }
     ev *E = malloc((size_t)(4 * ns + 4) * sizeof *E);
-    const double live = peak(&c, v, 0, nullptr, E);
+    const double live = peak(&c, v, 0, nullptr, E, nullptr);
     const int64_t budget = nwc_plan_nobudget ? 0 : nwc_vram_budget();
     const double target0 = budget ? (double)budget - (double)nwc_persist_bytes() : 0;
     const char *pm = getenv("NWC_PLAN");   /* recompute | offload: one remedy only (tests) */
     int allow_re = !pm || strcmp(pm, "offload");
-    const int allow_off = !pm || strcmp(pm, "recompute");
+    /* (the budget: the program's, else on the GPU the device's free memory; data-parallel replicas cannot offload: dp.c) */
+    const int autob = budget && !vram_is_set() && gpu;
+    const int allow_off = (!pm || strcmp(pm, "recompute")) && !(autob && nt_devices() > 1);
     int nre = 0, noff = 0;
     double extra = 0;
     size_t arena = packed(&c, v);
@@ -386,7 +417,7 @@ void nwc_plan(jprog *p)
     memcpy(v0, v, (size_t)ns * sizeof *v);
     const double t0 = now_s();
     /* (a greedy mix of both remedies can stall above the budget, its recomputations keeping inputs live: then offload alone) */
-    for (int attempt = 0; attempt < 2 && budget && (double)arena > target0; attempt++) {
+    for (int attempt = 0; attempt < 2 && budget && target0 > 0 && (double)arena > target0; attempt++) {
         if (attempt) {
             if (!allow_re || !allow_off) break;
             allow_re = 0, nre = noff = 0, extra = 0;
@@ -395,32 +426,38 @@ void nwc_plan(jprog *p)
         double target = target0;
         for (int round = 0; round < 6 && (double)arena > target0; round++) {
             for (int it = 0; it < 4 * ns; it++) {
-                double ex0;
-                const double pk0 = peak(&c, v, target, &ex0, E);
+                double ex0, tpk = 0;
+                const double pk0 = peak(&c, v, target, &ex0, E, &tpk);
                 if (pk0 <= target) break;
                 double bs = 0, bc = 0;
                 int bsl = -1, bm = 0;
+                /* scored: the candidates whose gap (freed between their last use before it and the next use) spans the peak, the
+                   only ones that can lower it; all of them when none does. (Scoring every candidate, a full peak() each, is
+                   cubic in the slots: hours on a training step of thousands of buffers.) */
+                int span = 0;
+                for (int s = 0; s < ns; s++) span |= c.cand[s] && !v[s].mode && T(v[s].lastb) < tpk && tpk < T(v[s].cut);
                 for (int s = 0; s < ns; s++) {
                     if (!c.cand[s] || v[s].mode) continue;
+                    if (span && !(T(v[s].lastb) < tpk && tpk < T(v[s].cut))) continue;
                     for (int m = PM_RE; m <= PM_OFF; m++) {
                         if ((m == PM_RE && !allow_re) || (m == PM_OFF && !allow_off)) continue;
                         memcpy(w, v, (size_t)ns * sizeof *w);
                         apply(&c, w, s, m);
                         double ex1;
-                        const double pk1 = peak(&c, w, target, &ex1, E);
+                        const double pk1 = peak(&c, w, target, &ex1, E, nullptr);
                         const double gain = (pk0 - pk1) + 0.5 * (ex0 - ex1);
                         const double cost = m == PM_RE ? c.kt[c.writer[s]] : 2.0 * (double)c.bytes[s] / c.bw_pcie;
                         if (gain > 0 && gain / cost > bs) bs = gain / cost, bsl = s, bm = m, bc = cost;
                     }
                 }
-                if (bsl < 0) break;
+                if (bsl < 0 || now_s() - t0 > 60) break;
                 apply(&c, v, bsl, bm);
                 extra += bc;
                 if (bm == PM_RE) nre++;
                 else noff++;
             }
             arena = packed(&c, v);
-            target -= (double)arena - peak(&c, v, 0, nullptr, E);   /* fragmentation: aim lower */
+            target -= (double)arena - peak(&c, v, 0, nullptr, E, nullptr);   /* fragmentation: aim lower */
             if (now_s() - t0 > 20) break;
         }
     }
@@ -444,10 +481,16 @@ void nwc_plan(jprog *p)
                            .params = nwc_persist_bytes(), .host = (int64_t)p->host_bytes, .recompute = nre, .offload = noff, .extra_s = extra,
                            .kernels = p->nk};
     last = p->mem;
+    if (budget && (double)p->arena_bytes > target0) {   /* (no plan found within the budget: say why, once a program) */
+        fprintf(stderr, "nwc plan: the step does not fit the %s budget of %.1f MB: parameters and optimiser state %.1f MB, live peak %.1f MB, "
+                        "arena %.1f MB after %d recomputed and %d offloaded (%s); a smaller patch or batch, NWC_ACT=bf16, or a larger NWC_VRAM\n",
+                autob ? "device's" : "set", budget / 1e6, nwc_persist_bytes() / 1e6, live / 1e6, p->arena_bytes / 1e6, nre, noff,
+                target0 <= 0 ? "the parameters alone exceed it" : "no more buffers can be recomputed or offloaded");
+    }
     if (getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0"))
-        fprintf(stderr, "nwc plan: %d kernels, buffers %.1f MB, live peak %.1f MB, arena %.1f MB (budget %.1f MB less %.1f MB parameters): "
+        fprintf(stderr, "nwc plan: %d kernels, buffers %.1f MB, live peak %.1f MB, arena %.1f MB (budget %.1f MB%s less %.1f MB parameters): "
                         "%d recomputed, %d offloaded (%.1f MB host), +%.2f ms estimated\n",
-                nk, naive / 1e6, live / 1e6, p->arena_bytes / 1e6, budget / 1e6, nwc_persist_bytes() / 1e6, nre, noff, p->host_bytes / 1e6, extra * 1e3);
+                nk, naive / 1e6, live / 1e6, p->arena_bytes / 1e6, budget / 1e6, autob ? " free" : "", nwc_persist_bytes() / 1e6, nre, noff, p->host_bytes / 1e6, extra * 1e3);
     for (int s = 0; s < ns; s++) free(c.use[s]), free(c.in[s]);
     free(c.inarena), free(c.pinned), free(c.cand), free(c.bytes), free(c.writer), free(c.use), free(c.nuse), free(c.in), free(c.nin), free(c.kt);
     free(multi), free(isroot), free(v), free(v0), free(w), free(E);

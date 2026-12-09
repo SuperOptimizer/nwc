@@ -146,6 +146,18 @@ planes and their halo, 3 views) and g rows in shared memory (cp.async, a row ahe
 `kind::mxf8f6f4 m16n8k32`) and adds its 27 taps of 32 x 32 into the output, its units of (4 planes, a K block, rows) split
 over chunks for a full wave. ref.c emulates it bit for bit (test wg_mx). convbench -g 128 64 mx4 + SR: 3.06 ms (bf16) ->
 0.82 (rounding) + 0.53 (mma); ultra 128^3 on the 5060 Ti mx4 + SR 135 -> 108 ms, fp8 + SR 141 -> 120. `NWC_WG_MX=0`: off.
+The data gradient (the forward form on the flipped, transposed weights, `kern bd`, profile name `dgrad` / `dgrad-ph`) on
+`kind::mxf4`: an input whose padded channels are an odd number of 32-blocks (32, 96, ...) takes K 64 as two taps x 32
+channels (`dplan tp`, profile `mxf4tp`, after ultra's conv.cu) instead of zero-padding half of every k64: the CONVW kernel
+packs the weights by tap pair (`TU` = ceil(taps / 2)), the staging keeps 16-byte rows and one scale a position, and the
+pair's two taps read their halves of the A fragment from their own shifted rows (scale_vec::2X, one scale each). Tap pairs
+run 2 blocks an SM (`NWC_MXTP=0`: off; the 64-channel form stays at 1: it spills at 2). The output gradient the next data
+gradient reads (the QST of where(y + b > 0, dgrad, 0), with a bias gradient's channel sums; lower.c find_dg_epi) is written
+by the data-gradient conv's own epilogue (`kern qx`, conv_cu.c fwd_store_qx): the accumulators go through shared memory a
+32-channel slice at a time, then a thread a voxel evaluates the mask (y read along x), rounds its block (stochastically
+under `NWC_ACT_SR`, the QST kernel's keys) and stores its 16 / 32 code bytes and scale, the channel sums by warp shuffles;
+the f32 gradient is never written (`NWC_NO_DGEPI=1`: off). mx_test act_quant covers stride 2 (parity phases), group norm
+and the bias + ReLU form, bit exact against the reference.
 tinyconv's loss at step 60 (5060 Ti): 0.1059 f32, 0.1060 fp8, 0.1075 mx4 (e2m1 on the block-scaled mma, its weights rounded
 to e4m3; `NWC_ACT_SR=1` 0.1061).
 
@@ -411,6 +423,26 @@ device-memory budget for a step (arena + parameters): a step whose live peak is 
 wrote one runs again just before its first use after a gap, its inputs kept or recomputed in turn: activation checkpointing) or
 sent to pinned host memory and back (copies in the step's stream, captured in its CUDA graph), picked greedily by bytes saved at
 the peak per estimated second (roofline kernel time vs PCIe). Gradients equal the unplanned step's (`nwc test plan_budget`).
+With no budget set (`NWC_VRAM` unset, `nt_set_vram(-1)`) the GPU's budget is what `cudaMemGetInfo` reports free when the step
+is lowered, plus the parameters already on the device, less `NWC_VRAM_RESERVE` (default max(512 MB, 4% of the device): the
+context's growth, modules, the step's graph, reads kept on the device, the tuner's per-kernel scratch); `NWC_VRAM=0` or
+`nt_set_vram(0)`: none. Before, the default was no budget: a step whose arena did not fit what was free (a net at its real patch,
+or a GPU shared with another job) failed at `cudaMalloc`. A step that fits is planned as before (no remedies, no cost).
+Data-parallel replicas get recomputation only (dp.c cannot offload). When parameters and optimiser state alone exceed the
+budget, or no more buffers can be recomputed or moved, the plan says so on stderr with the numbers (`nwc test plan_auto`).
+The graph optimiser's memory check (`src/gopt.c`) compares unbudgeted arenas (its lowering used to plan twice).
+RTX 5060 Ti 16 GB, `NWC_GEMM=bf16 NWC_TUNE=0 NWC_SEARCH=0`, training at the nets' default patches, another process holding
+6 GB of the card (min step ms; before: main at a2906fc):
+
+| net | live peak | before | after: budget, plan | after: step | peak device memory |
+|---|---|---|---|---|---|
+| dinovol 128^3 B1 | 8.4 GB + 0.77 params | 526 ms (fit) | 9.08 GB: 1 recomputed | 548 ms | 8.7 GB |
+| papyrus 256^3 B1 | 11.3 GB + 0.02 | arena alloc: out of memory | 9.08 GB: 7 recomputed, arena 9.0 GB | 751 ms (703 unshared) | 8.8 GB |
+| vesuvius_ps128 128^3 B2 | 9.7 GB + 1.23 | arena alloc: out of memory | 9.08 GB: 22 recomputed, arena 7.7 GB | 530 ms (511 unshared) | 8.9 GB |
+| villawind 1x2x128x128x384, `NWC_ACT=fp8`, card unshared | 23.4 GB + 0.13 | arena alloc: out of memory | 15.66 GB: 56 recomputed, arena 15.5 GB | 1010 ms | 15.1 GB |
+
+On the unshared card the three fit as before (no remedies, same step times); in all four the planner picked recomputation only,
+no offload.
 `NWC_PLAN=recompute|offload` allows one remedy only, `NWC_PLAN_VERBOSE=1` reports, `NWC_NO_PLAN=1` gives every buffer its own
 memory; `nt_mem_last()` returns the last plan's numbers.
 
@@ -457,6 +489,36 @@ epilogue, and elementwise kernels, norms and the data / weight gradients stay de
 `opts.block` > 0 sets the mask per tile from the input (a block active where any voxel > `below`, dilated by `block_dilate`
 blocks) and fills the outputs of inactive blocks as `empty` says; it is approximate (masked semantics), not equal to dense.
 
+**Readers** (`lib/data.c`): zarr v3 `sharding_indexed` (inner chunks of a shard, the index at the end or start, its `bytes` +
+`crc32c` codecs checked; absent chunks, `~0` in the index, and absent shards read as the fill value), the `crc32c` codec and
+`volcomp` (`third_party/volcomp/volcomp.h`, ultra's MIT single-header codec, 128^3 chunks; the scroll corpus stores every
+level as shards of 1024^3 holding volcomp chunks of 128^3). The decode unit is the inner chunk; a shard's index is read once
+(pread of its tail) and kept, a chunk's bytes are one pread. A read's chunks are fetched and decoded on `NT_READ_THREADS`
+threads (default: the CPUs, at most 32) into the array's LRU cache of decoded chunks (`NT_ZARR_CACHE_MB`, default 1 GB;
+`nt_arr_cache`; a chunk being decoded is waited for, not decoded twice), so the tiles' overlapping halos decode a chunk once;
+u8 / u16 to f32 rows convert without the generic per-element path. `nwc test zarr_shard zarr_volcomp`: sharded fixtures
+written in C (raw, zstd, blosc, gzip inner codecs, crc32c, index at either end, an absent chunk and shard, a corrupt index
+refused), lossless volcomp read back exactly, and a net over a sharded volcomp volume equal to the same volume from host memory,
+dense and with a sharded mask (tiles placed, batches of 2).
+
+**Active tiles** (`src/tile.c`): the tiles to run are the grid's tiles the mask does not call empty, a compacted list in grid
+order (part 1's); skipped regions are never read, have no step and no device copy. `opts.batch` tiles a step: a reader thread
+gathers the tiles' inputs (tiles `skip_below` finds empty take no place) into a contiguous [B][cin][T] buffer, NSLOT = 3
+batches ahead of the device (each zarr read decoding on its own threads, above), and a writer thread scatters a batch's outputs
+while the device runs the next. An exact net under constant blending is written in place (store mode: every tile keeping an
+output computes it from the same field, so no weight sums and no full-volume accumulators: 4 (cout + 1) bytes a voxel less); the empty
+value is filled first from the net's response to a tile of zeros, taken at the position part 1 takes it (inside the core it must
+not depend on the position, checked; within the halo of the volume's border it does: padding), so the result is part 1's and,
+where the dilated mask is non-zero, dense's. Other nets keep the weighted blend. Tried and dropped: tiles placed greedily over
+the outputs whose field meets the mask instead of the grid. At 256^3 tiles on PHerc0139 it placed as many tiles as the grid
+keeps (642), and its off-grid origins (multiples of the period, 8) are not bit-exact on the GPU: bf16 kernels (Winograd at the
+1/8 level) round with the position at their own tile phase, 1.8e-2 differences; with 24^3 tiles it placed more tiles than the
+grid (1287 vs 960). Window mode (`opts.halo` > 0, `opts.period`): no field analysis (one build gives the scale and channels); a
+tile keeps all but `halo` voxels at each side: sliding windows for nets whose field is wider than any tile (the nnU-Net style
+surface nets), approximate by nature; `build/examples/nets/<net> volume` runs any net of examples/nets that way over a real
+volume, dense and masked. Sub-tile skipping stays `opts.block` (part 1's masked convs, below): its per-tile block scan and the
+masking cost more than the inactive blocks inside run tiles save, and it changes outputs near the occupied region's edge.
+
 Measured (`examples/sparsevol`):
 - occupancy, Herculaneum corpus (`/data/ultra-corpus`: 59 OME-Zarr v3 volumes, each a base level and level 5, sharded
   volcomp, which nwc cannot read: slabs of 512 z-slices exported to zarr v2 with `ultra fetch`); `stats VOL 5`, blocks of the
@@ -483,6 +545,36 @@ Measured (`examples/sparsevol`):
 - block-masked convs, `sparsevol bench 128 C 16` (8 chained 3^3 convs C -> C at 128^3, bf16, blocks of 16^3 active at random,
   RTX 5090): at 100% active the same as dense; 50 / 25 / 10% active: C=32 1.56 / 1.84 / 2.20x, C=64 1.72 / 2.47 / 3.29x,
   C=128 1.79 / 3.24 / 5.68x. Inactive tiles still store their epilogue, so the small-channel convs gain least.
+
+Measured, part 2 (forlindesk2, RTX 5060 Ti, shared with other jobs: the PHerc0139 rows and the reader at a load of 80-110 on
+its 32 cores, the PHerc0343P row rerun at 10-30; under load part 1 took 60.0 s, part 2 42.3 s there):
+- reader, `sparsevol read` (tiles of 256^3 stepping 154 as the U-Net's halo makes them, read as f32, over a 512x1024x1024 box
+  of PHerc0139 inside the scroll, 108 tiles): part 1's reader on the zarr v2 export (blosc zstd) 272 ms a tile; part 2 on the
+  same export 30.9 ms (8.8x); on the corpus volume itself (sharded volcomp q 8) 20.0 ms (13.6x; 1 thread 61.4 ms, no cache
+  42.2 ms). The export and the volcomp decode are byte for byte equal (level 0 and 5).
+- end to end, `sparsevol infer` (the papyrus U-Net, frozen GN, bf16, 256^3 tiles, reading included), boxes of 512x3072x3072
+  (4.8 GB of u8); "sparse" is the level-5 mask (dilated by 1) and `skip_below`:
+
+  | volume, box | part 1 dense | part 1 sparse | part 2 dense | part 2 sparse | tiles run | vs part 1 sparse | vs dense |
+  |---|---|---|---|---|---|---|---|
+  | PHerc0139, z 10240+ (v2 export / volcomp) | 192.4 s | 86.1 s | 144.6 s | 72.2 s (batch 2: 66.7 s) | 467 of 972 | 1.19x (1.29x) | 2.0x |
+  | PHerc0343P, z 2560+, y x 1024+ | 180.7 s | 72.5 s | 146.9 s | 42.1 s | 285 of 972 | 1.72x | 3.5x |
+
+  Part 1 read the zarr v2 exports (it cannot read the corpus); part 2 the corpus volumes directly (on the PHerc0139 export:
+  dense 137.8 s, sparse 67.7 s). Every sparse output equals dense everywhere (max difference 0). Part 1's sparse runs were
+  bound by its reader (210 ms a tile); part 2's by the device: 142-148 ms a 256^3 tile dense or sparse, the reader (2-6 s a
+  run on its thread) and the writer (1-6 s) hidden, the device waiting for reads 0.15 s at most in a run. Batches of 2
+  tiles gain 8% (fewer, larger launches); the batch's program is another program, so on the GPU its outputs differ from the
+  unbatched run's in the last bits (1e-7 relative in `nwc test sparse_tile`); batch 1 is bit for bit dense.
+- a surface net, `build/examples/nets/vesuvius_ps128 volume` (net 15, the nnU-Net ResEnc surface / medial U-Net, random
+  weights, bf16; window mode: 128^3 tiles keeping all but 16 voxels a side, gaussian blend; 2 output channels), boxes of
+  512x2048x2048 (2.1 GB of u8) read from the volcomp corpus, sparse at 4 tiles a step: PHerc0343P z 2560+, y x 1024+: dense
+  161.0 s, sparse 63.5 s (840 of 2205 tiles run, 2.5x); PHerc0139 z 10240+, y x 1536+ (all scroll, nothing skipped): 143.7 s
+  dense, 117.2 s in batches of 4 (139.4 s one tile a step). Its outputs are not reproducible run to run on the GPU: the instance
+  norms' statistics are summed in a varying order (a conv + IN over 32 x 96^3 run three times: 1.5e-5 apart), amplified through dozens of IN layers of
+  random weights to 0.25-0.5 between two dense runs, and 1.8 between dense and sparse near the scroll's edges, where tiles of
+  little variance amplify most. The skipping itself is exact: `nwc test zarr_volcomp` runs the same window / gaussian path with
+  a deterministic net over a sharded volcomp volume, masked equal to dense (difference 0, CPU and GPU).
 
 ## Data parallel (NWC_DEVICES)
 `NWC_DEVICES=n` (or `nt_set_devices(n)`, n <= 8) trains n replicas of each step, replica r on GPU r mod the device count

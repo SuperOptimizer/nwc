@@ -355,7 +355,7 @@ struct fz_state {
 };
 
 struct libm { float (*expf)(float), (*logf)(float), (*sqrtf)(float), (*tanhf)(float), (*sinf)(float), (*cosf)(float),
-    (*floorf)(float), (*truncf)(float), (*rintf)(float); };
+    (*floorf)(float), (*truncf)(float), (*rintf)(float), (*erff)(float); };
 
 fz_state *fz_open(int prog)
 {
@@ -382,7 +382,7 @@ fz_state *fz_open(int prog)
     for (int i = 0; i < P->nroot; i++)
         if (P->root[i].kind == 0) ck(cudaMallocHost(&S->ostage[i], (size_t)P->root[i].numel * 4 + 4), "output buffer");
 #else
-    const struct libm lm = {expf, logf, sqrtf, tanhf, sinf, cosf, floorf, truncf, rintf};
+    const struct libm lm = {expf, logf, sqrtf, tanhf, sinf, cosf, floorf, truncf, rintf, erff};
     memcpy(P->libm(), &lm, sizeof lm);
 #endif
     return S;

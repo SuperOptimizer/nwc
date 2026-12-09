@@ -5,9 +5,12 @@
         empty) before and after the dilation
      build/examples/sparsevol bench P C B: 8 chained 3^3 convs at P^3 x C, dense and block-masked (blocks of B, 100/50/25/10% active)
      build/examples/sparsevol infer VOL LEVEL z y x d h w [block=0] [outdir]
-        the papyrus U-Net (volinfer's, random weights, frozen GN) over the box of VOL/0: dense, then the coarse mask VOL/LEVEL
-        skipping tiles (unread), then (block > 0) block-sparse convs inside the tiles run; end-to-end times (reading included,
-        and writing a zarr per run under outdir when given), tiles skipped, the difference against dense */
+        the papyrus U-Net (volinfer's, random weights, frozen GN) over the box of VOL/0, the runs SV_RUNS names (below): dense,
+        sparse (the tiles the coarse mask VOL/LEVEL calls empty unread, skip_below), block-sparse convs inside the tiles run
+        (block > 0); SV_BATCH tiles a step; end-to-end times (reading included, and writing a zarr per run under outdir when
+        given), tiles run, the difference against the first run
+     build/examples/sparsevol read ARRAY z y x d h w [tile=256] [overlap=102]
+        the reader alone: tiles over the box, overlapping as the U-Net's halo makes them, read as f32 */
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -181,47 +184,104 @@ static nt unet(void *ctx, nt x)
     return nt_conv(h, W[j], nullptr, nullptr, nullptr, 1);
 }
 
+/* runs (SV_RUNS, comma separated; default dense,sparse): dense (every tile of the grid), sparse (the grid less the tiles the
+   mask calls empty, unread, and skip_below), block (sparse with block-sparse convs, `block` > 0); SV_BATCH tiles a step. Each is
+   compared with the first run: everywhere, and where the coarse mask (undilated) is non-zero */
 static int infer(const char *vol, int level, const int64_t box[6], int block, const char *outdir)
 {
     char p0[1024], pk[1024];
     snprintf(p0, sizeof p0, "%s/0", vol), snprintf(pk, sizeof pk, "%s/%d", vol, level);
-    nt_arr *a = nt_arr_open(p0);
-    if (!a) return fprintf(stderr, "open: %s\n", nt_data_error()), 1;
+    nt_arr *a = nt_arr_open(p0), *ak = nt_arr_open(pk);
+    if (!a || !ak) return fprintf(stderr, "open: %s\n", nt_data_error()), 1;
+    int64_t S[3], Ms[3], f[3];
+    nt_arr_shape(a, S), nt_arr_shape(ak, Ms);
+    for (int i = 0; i < 3; i++) f[i] = (S[i] + Ms[i] - 1) / Ms[i];
+    uint8_t *M = malloc((size_t)(Ms[0] * Ms[1] * Ms[2]));
+    if (nt_arr_read(ak, (int64_t[]){0, 0, 0, Ms[0], Ms[1], Ms[2]}, NT_D_U8, M)) return fprintf(stderr, "read: %s\n", nt_data_error()), 1;
+    nt_arr_close(ak);
     make();
+    const char *runs = getenv("SV_RUNS") ? getenv("SV_RUNS") : "dense,sparse";
+    const int batch = getenv("SV_BATCH") ? atoi(getenv("SV_BATCH")) : 1;
     const int64_t V = box[3] * box[4] * box[5];
     float *out[2] = {malloc((size_t)V * sizeof(float)), malloc((size_t)V * sizeof(float))};
-    /* a warm-up run on a small box compiles and tunes the tile program (the tile is fixed, so all runs share it) */
-    for (int r = 0; r < (block > 0 ? 2 : 1); r++) {   /* (the block-sparse tile program too) */
-        nt_vol_opts w = {.cin = 1, .arr = &a, .box = {box[0], box[1], box[2], 256, 256, 256}, .dst = out[0], .tile = {256, 256, 256}, .block = r ? block : 0};
+    /* a warm-up run on a small box compiles and tunes the tile programs (the tile is fixed, so all runs share them) */
+    for (int r = 0; r < 3; r++) {
+        if ((r == 1 && batch <= 1) || (r == 2 && block <= 0)) continue;
+        nt_vol_opts w = {.cin = 1, .arr = &a, .box = {box[0], box[1], box[2], 256, 256, 256}, .dst = out[0], .tile = {256, 256, 256}};
+        if (r == 1) w.batch = batch, w.box[5] = 512;
+        if (r == 2) w.block = block;
         if (nt_infer_volume(unet, nullptr, &w)) return 1;
     }
-    const char *nm[4] = {"dense", "mask", "mask+thr", "+block"};
-    for (int r = 0; r < (block > 0 ? 4 : 3); r++) {
+    int nrun = 0;
+    for (const char *p = runs; *p;) {
+        char nm[16] = {0};
+        size_t l = strcspn(p, ",");
+        memcpy(nm, p, l < 15 ? l : 15);
+        p += l + (p[l] == ',');
         char od[1100];
-        snprintf(od, sizeof od, "%s/%s", outdir ? outdir : "", nm[r]);
-        nt_vol_opts o = {.cin = 1, .arr = &a, .dst = out[r ? 1 : 0], .tile = {256, 256, 256}, .dst_zarr = outdir ? od : nullptr, .verbose = 1};
+        snprintf(od, sizeof od, "%s/%s", outdir ? outdir : "", nm);
+        nt_vol_opts o = {.cin = 1, .arr = &a, .dst = out[nrun ? 1 : 0], .tile = {256, 256, 256}, .dst_zarr = outdir ? od : nullptr, .verbose = 1};
         memcpy(o.box, box, sizeof o.box);
-        if (r) o.mask_zarr = pk, o.empty = NT_EMPTY_NET;
-        if (r >= 2) o.skip_below = 1;
-        if (r == 3) o.block = block;
+        if (strcmp(nm, "dense")) o.mask_zarr = pk, o.empty = NT_EMPTY_NET, o.skip_below = 1;
+        if (strcmp(nm, "block")) o.batch = batch;
+        if (!strcmp(nm, "block")) o.block = block;
         const double t0 = now();
         if (nt_infer_volume(unet, nullptr, &o)) return 1;
         const double t = now() - t0;
-        float *ref = out[0], *got = out[r ? 1 : 0];
-        double md = 0, mx = 0;
-        int64_t nd = 0;
-        for (int64_t i = 0; i < V; i++) {
-            mx = fmax(mx, fabs(ref[i]));
-            const double e = fabs(got[i] - ref[i]);
-            md = fmax(md, e), nd += e > 1e-3 * fabs(ref[i]) + 1e-6;
+        double md = 0, mm = 0, mx = 0;
+        int64_t nd = 0, nm_ = 0;
+        if (nrun) {
+            const float *ref = out[0], *got = out[1];
+            for (int64_t z = 0; z < box[3]; z++)
+                for (int64_t y = 0; y < box[4]; y++) {
+                    const uint8_t *mr = M + (((box[0] + z) / f[0]) * Ms[1] + (box[1] + y) / f[1]) * Ms[2];
+                    for (int64_t x = 0; x < box[5]; x++) {
+                        const int64_t i = (z * box[4] + y) * box[5] + x;
+                        const double e = fabs(got[i] - ref[i]);
+                        mx = fmax(mx, fabs(ref[i])), md = fmax(md, e), nd += e > 1e-3 * fabs(ref[i]) + 1e-6;
+                        if (mr[(box[2] + x) / f[2]]) mm = fmax(mm, e), nm_++;
+                    }
+                }
         }
-        printf("%-10s %lld tiles of %lld^3, %lld skipped (%.1f%%)%s: %.2f s end to end (tiles %.2f s), %.3g voxels/s; vs dense max diff %.2e (of %.2e), %.2e of voxels differ\n",
-               nm[r], (long long)o.ntiles, (long long)o.tile_used[0], (long long)o.tiles_skipped, 100.0 * o.tiles_skipped / o.ntiles,
-               r == 3 ? " + blocks" : "", t, o.first_s + o.seconds, V / t, md, mx, (double)nd / V);
-        if (r == 3) printf("           active blocks in the tiles run: %.1f%%\n", 100 * o.block_frac);
+        printf("%-6s %lld tiles run of %lld (tile %lld^3%s): %.2f s end to end (tiles %.2f s; waiting for reads %.2f s, reading %.2f s, writing %.2f s), "
+               "%.3g voxels/s",
+               nm, (long long)o.tiles_run, (long long)o.ntiles, (long long)o.tile_used[0], o.batch > 1 ? ", batched" : "", t, o.first_s + o.seconds, o.wait_s,
+               o.read_s, o.write_s, V / t);
+        if (nrun)
+            printf("; vs the first: max diff %.2e (of %.2e), %.2e of voxels differ; where the mask is non-zero (%.1f%% of voxels) max diff %.2e", md, mx,
+                   (double)nd / V, 100.0 * nm_ / V, mm);
+        if (!strcmp(nm, "block")) printf("; active blocks in the tiles run: %.1f%%", 100 * o.block_frac);
+        printf("\n");
         fflush(stdout);
+        nrun++;
     }
+    free(out[0]), free(out[1]), free(M);
     nt_arr_close(a);
+    return 0;
+}
+
+/* ---- read: tiles of side `tile` (overlapping by `ov`, as a net's halo makes them) read over a box of a level, as f32 ---- */
+static int readbench(const char *arr, const int64_t box[6], int64_t tile, int64_t ov)
+{
+    nt_arr *a = nt_arr_open(arr);
+    if (!a) return fprintf(stderr, "open: %s\n", nt_data_error()), 1;
+    float *buf = malloc((size_t)(tile * tile * tile) * sizeof *buf);
+    const double t0 = now();
+    int64_t n = 0;
+    double nz = 0;
+    for (int64_t z = 0; z + ov < box[3]; z += tile - ov)
+        for (int64_t y = 0; y + ov < box[4]; y += tile - ov)
+            for (int64_t x = 0; x + ov < box[5]; x += tile - ov) {
+                if (nt_arr_read(a, (int64_t[]){box[0] + z, box[1] + y, box[2] + x, tile, tile, tile}, NT_D_F32, buf))
+                    return fprintf(stderr, "read: %s\n", nt_data_error()), 1;
+                for (int64_t i = 0; i < tile * tile * tile; i += 4097) nz += buf[i] != 0;
+                n++;
+            }
+    const double t = now() - t0;
+    printf("%s: %lld tiles of %lld^3 (step %lld) in %.2f s: %.1f ms a tile, %.3g voxels/s read (%.3g of the box's voxels/s); sampled nonzero %.1f%%\n", arr,
+           (long long)n, (long long)tile, (long long)(tile - ov), t, 1e3 * t / n, (double)n * tile * tile * tile / t, (double)box[3] * box[4] * box[5] / t,
+           100.0 * nz / ((double)n * (tile * tile * tile / 4097 + 1)));
+    free(buf), nt_arr_close(a);
     return 0;
 }
 
@@ -273,6 +333,11 @@ int main(int argc, char **argv)
         for (int i = 0; i < 6; i++) box[i] = atoll(argv[4 + i]);
         return infer(argv[2], atoi(argv[3]), box, argc > 10 ? atoi(argv[10]) : 0, argc > 11 ? argv[11] : nullptr);
     }
-    fprintf(stderr, "usage: sparsevol stats VOL LEVEL [tile] [threads] | infer VOL LEVEL z y x d h w [block] [outdir]\n");
+    if (argc > 8 && !strcmp(argv[1], "read")) {
+        int64_t box[6];
+        for (int i = 0; i < 6; i++) box[i] = atoll(argv[3 + i]);
+        return readbench(argv[2], box, argc > 9 ? atoll(argv[9]) : 256, argc > 10 ? atoll(argv[10]) : 102);
+    }
+    fprintf(stderr, "usage: sparsevol stats VOL LEVEL [tile] [threads] | infer VOL LEVEL z y x d h w [block] [outdir] | read ARRAY z y x d h w [tile] [overlap]\n");
     return 2;
 }

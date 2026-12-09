@@ -56,22 +56,32 @@ static int have_gpu(void)
 
 /* conv(relu(conv(X, W1)), W2) against R (gn: silu(group norm) in place of the relu, so NWC_ACT is placed at the producers:
    conv 1's epilogue stores its output, conv 2 stages the norm, conv 2's data gradient is stored by its epilogue), its value
-   and gradients: y, dW1, dW2, dX into o */
-static int gn_net;
+   and gradients: y, dW1, dW2, dX into o; bias_net: relu(conv 1 + b) with a parameter b, its gradient (a channel sum of the
+   gradient conv 2's data-gradient epilogue stores, lower.c dg_epi) after dX */
+static int gn_net, st_net, bias_net;   /* (st_net: conv 1 of stride 2, its data gradient the parity phases) */
 static void net(int backend, int N, int Ci, int C1, int C2, int D, float *const *in, float *o)
 {
-    const int64_t xs[5] = {N, Ci, D, D + 1, D + 2}, w1s[5] = {C1, Ci, 3, 3, 3}, w2s[5] = {C2, C1, 3, 3, 3}, ys[5] = {N, C2, D, D + 1, D + 2};
+    const int s = st_net ? 2 : 1;
+    const int64_t xs[5] = {N, Ci, s * D, s * (D + 1), s * (D + 2)}, w1s[5] = {C1, Ci, 3, 3, 3}, w2s[5] = {C2, C1, 3, 3, 3}, ys[5] = {N, C2, D, D + 1, D + 2};
     nwc_set_backend(backend);
     nt W1 = nt_param("w1", 5, w1s), W2 = nt_param("w2", 5, w2s);
     nt_param_set(W1, in[1]), nt_param_set(W2, in[2]);
     nt_step_begin();
+    nt B = nt_param("b1", 5, (int64_t[]){1, C1, 1, 1, 1});
+    {
+        float bv[256];
+        for (int c = 0; c < C1 && c < 256; c++) bv[c] = 0.1f * (float)(c % 5) - 0.15f;
+        nt_param_set(B, bv);
+    }
     nt X = nt_input(NT_F32, 5, xs, in[0]), R = nt_input(NT_F32, 5, ys, in[3]);
-    nt h = nt_conv(X, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1);
-    h = gn_net ? nt_silu(nt_group_norm(h, gn_net, nullptr, nullptr, 1e-5)) : nt_relu(nt_adds(h, 0.1));
-    nt y = nt_conv(h, W2, nullptr, (int[]){1, 1, 1}, nullptr, 1), g[3];
-    nt_grad(nt_sum_all(nt_mul(y, R)), 3, (nt[]){W1, W2, X}, g);
-    const int64_t ny = nt_numel(y), n1 = nt_numel(W1), n2 = nt_numel(W2);
+    nt h = nt_conv(X, W1, (int[]){s, s, s}, (int[]){1, 1, 1}, nullptr, 1);
+    h = gn_net ? nt_silu(nt_group_norm(h, gn_net, nullptr, nullptr, 1e-5))
+        : bias_net ? nt_relu(nt_add(h, nt_expand(B, 5, (int64_t[]){N, C1, D, D + 1, D + 2}))) : nt_relu(nt_adds(h, 0.1));
+    nt y = nt_conv(h, W2, nullptr, (int[]){1, 1, 1}, nullptr, 1), g[4];
+    nt_grad(nt_sum_all(nt_mul(y, R)), 3 + bias_net, (nt[]){W1, W2, X, B}, g);
+    const int64_t ny = nt_numel(y), n1 = nt_numel(W1), n2 = nt_numel(W2), nx = nt_numel(X);
     nt_out(y, o), nt_out(g[0], o + ny), nt_out(g[1], o + ny + n1), nt_out(g[2], o + ny + n1 + n2);
+    if (bias_net) nt_out(nt_muls(g[3], 2.0), o + ny + n1 + n2 + nx);   /* (not a root itself: find_qsums) */
     nt_step_end();
     nt_free_all();
 }
@@ -79,8 +89,8 @@ static void net(int backend, int N, int Ci, int C1, int C2, int D, float *const 
 static int act_case(const char *fmt, int sr, int N, int Ci, int C1, int C2, int D, double qtol, int gn)
 {
     gn_net = gn;
-    const int64_t V = (int64_t)D * (D + 1) * (D + 2), len[4] = {N * C2 * V, C1 * Ci * 27, C2 * C1 * 27, N * Ci * V};
-    const int64_t nin[4] = {N * Ci * V, C1 * Ci * 27, C2 * C1 * 27, N * C2 * V}, tot = len[0] + len[1] + len[2] + len[3];
+    const int64_t V = (int64_t)D * (D + 1) * (D + 2), VX = st_net ? 8 * V : V, len[5] = {N * C2 * V, C1 * Ci * 27, C2 * C1 * 27, N * Ci * VX, bias_net ? C1 : 0};
+    const int64_t nin[4] = {N * Ci * VX, C1 * Ci * 27, C2 * C1 * 27, N * C2 * V}, tot = len[0] + len[1] + len[2] + len[3] + len[4];
     float *in[4], *ref = malloc(sizeof(float) * (size_t)tot), *o = malloc(sizeof(float) * (size_t)tot);
     uint64_t h = 99;
     for (int t = 0; t < 4; t++) {
@@ -111,7 +121,7 @@ static int act_case(const char *fmt, int sr, int N, int Ci, int C1, int C2, int 
         double mx = 0, err = 0;
         for (int64_t i = 0; i < len[0]; i++) mx = fmax(mx, fabs(o[i])), err = fmax(err, fabs((double)ref[i] - o[i]));
         const int ok = err > 0 && err <= qtol * mx;
-        printf("  %s%s%s %d->%d->%d: y against f32 %.1e%s\n", fmt, sr ? "+sr" : "", gn ? " gn" : "", Ci, C1, C2, err / mx, ok ? "" : " FAIL");
+        printf("  %s%s%s%s%s %d->%d->%d: y against f32 %.1e%s\n", fmt, sr ? "+sr" : "", gn ? " gn" : "", st_net ? " s2" : "", bias_net ? " b" : "", Ci, C1, C2, err / mx, ok ? "" : " FAIL");
         bad |= !ok;
     }
     static const char *const cfg[][2] = {{"cpu", nullptr}, {"bf16", nullptr}, {"f32", nullptr}, {"bf16", "1"}};
@@ -128,10 +138,10 @@ static int act_case(const char *fmt, int sr, int N, int Ci, int C1, int C2, int 
         if (cfg[c][1]) setenv("NWC_NO_DCONV", "1", 1);
         net(c ? BK_GPU : BK_CPU, N, Ci, C1, C2, D, in, o);
         unsetenv("NWC_GEMM"), unsetenv("NWC_NO_DCONV");
-        printf("  %s%s%s %d->%d->%d %-9s", fmt, sr ? "+sr" : "", gn ? " gn" : "", Ci, C1, C2, c == 3 ? "bf16 gemm" : cfg[c][0]);
+        printf("  %s%s%s%s%s %d->%d->%d %-9s", fmt, sr ? "+sr" : "", gn ? " gn" : "", st_net ? " s2" : "", bias_net ? " b" : "", Ci, C1, C2, c == 3 ? "bf16 gemm" : cfg[c][0]);
         int64_t off = 0;
-        static const char *const what[4] = {"y", "dw1", "dw2", "dx"};
-        for (int t = 0; t < 4; t++) {
+        static const char *const what[5] = {"y", "dw1", "dw2", "dx", "db"};
+        for (int t = 0; t < 4 + bias_net; t++) {
             double mx = 0, err = 0;
             for (int64_t i = 0; i < len[t]; i++) {
                 mx = fmax(mx, fabs(ref[off + i]));
@@ -170,6 +180,21 @@ static int test_act_quant(void)
     bad |= act_case("mx4", 1, 2, 8, 40, 16, 5, 0.3, 8);
     bad |= act_case("mx4", 1, 1, 4, 80, 24, 4, 0.3, 8);
     bad |= act_case("fp8", 1, 1, 3, 8, 16, 5, 8e-2, 4);   /* (8 channels staged: a lane a position) */
+    /* 32 and 96 channels: the e2m1 mma on tap pairs (conv_cu.c tp); conv 1 of stride 2: dx by the data gradient's parity phases
+       (taps 1 or 2 an axis), on the block-scaled mma too */
+    bad |= act_case("mx4", 1, 1, 8, 32, 32, 4, 0.3, 0);
+    bad |= act_case("mx4", 1, 1, 8, 96, 32, 4, 0.3, 8);
+    st_net = 1;
+    bad |= act_case("mx4", 1, 1, 8, 32, 96, 3, 0.3, 0);
+    bad |= act_case("fp8", 1, 1, 8, 32, 64, 3, 8e-2, 8);
+    bad |= act_case("mx4", 1, 1, 8, 64, 32, 3, 0.3, 8);
+    st_net = 0;
+    /* a bias before the ReLU: conv 2's data gradient, masked, stored by its epilogue with its channel sums (the bias gradient) */
+    bias_net = 1;
+    bad |= act_case("mx4", 1, 2, 8, 32, 16, 4, 0.3, 0);
+    bad |= act_case("mx4", 0, 1, 8, 40, 32, 4, 0.3, 0);
+    bad |= act_case("fp8", 1, 2, 8, 64, 32, 4, 8e-2, 0);
+    bias_net = 0;
     return bad;
 }
 NWC_TEST(act_quant);

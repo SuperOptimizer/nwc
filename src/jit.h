@@ -6,7 +6,7 @@
 /* ---- scalar expressions (expr.c) ---- */
 typedef enum { TY_F, TY_I } xty;   /* float (a real), int64 (integers, indices, 0 / 1 truth values) */
 typedef enum { X_CF, X_CI, X_VAR, X_LOAD, X_UN, X_BIN, X_SEL, X_CAST, X_RAND, X_QUANT } xkind;
-typedef enum { U_NEG, U_EXP, U_LOG, U_SQRT, U_RECIP, U_RELU, U_SIGMOID, U_TANH, U_ABS, U_SIN, U_COS, U_FLOOR } xun;
+typedef enum { U_NEG, U_EXP, U_LOG, U_SQRT, U_RECIP, U_RELU, U_SIGMOID, U_TANH, U_ABS, U_SIN, U_COS, U_FLOOR, U_ERF } xun;
 typedef enum { B_ADD, B_SUB, B_MUL, B_DIV, B_MOD, B_MAX, B_MIN, B_LT, B_EQ, B_AND } xbin;   /* integer DIV / MOD floor */
 
 typedef struct {
@@ -79,6 +79,7 @@ typedef struct {
     /* CONV forward form, one phase of a strided conv's data gradient (lower.c dconv_kernel): output voxel o of the phase is
        voxel S o + R of the full output F (dph S[3], R[3], F[3]); S[0] 0: not a phase */
     int64_t dph[9];
+    int bd;                           /* CONV forward form: a data gradient (the profile's name) */
     int fast;                         /* MAP (GPU, no reduction): the domain variable + 1 consecutive threads step along (0: the last) */
     int rperm;                        /* MAP, one reduction axis of extent R (GPU block reduction): its index q taken in the order
                                          (q % F) (R / F) + q / F, F = rperm (0: q), so consecutive threads read adjacent bytes of a
@@ -108,6 +109,9 @@ typedef struct {
     int q2, q2x;                      /* ... and a stored format of a function of that value (q2x: of the load epi, v10..v14), slot q2 + 1
                                          (0: none), written by the same epilogue (lower.c find_epis; seed qseed) */
     uint64_t qseed;                   /* ... with this rounding seed (0 nearest) */
+    int qx;                           /* ... the value it stores: an expression (node + 1) of the conv's output (load epi) at v10..v14, a data
+                                         gradient's elementwise reader (lower.c dg_epi); 0: the output itself */
+    int stnb;                         /* CONV: bit i, group statistic i summed over the batch too (a [stg[i]] buffer, not [N][stg[i]]) */
     uint64_t sqseed;                  /* CONV, dmx 3 / 4: the staged rounding's seed (0 nearest; else keyed by the flat index) */
     int sxl;                          /* CONV, dmx 3 / 4: its expression's one stored (MX, channels-last) load at the input's own
                                          position and channel, node + 1: staged 8 channels a vector load (0: per element) */
@@ -248,6 +252,7 @@ void nwc_attn_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *sm
 
 /* emit.c, for conv_cu.c: the statements of the subexpression at root (names t<id>, variables v<i>) */
 char *nwc_cu_sub(const kern *, int root, int ind);
+enum { NWC_KSLOTS = 256 };   /* the most buffers a kernel touches (callers' int sl[NWC_KSLOTS]) */
 int nwc_kslots(const jprog *, const kern *, int *s);
 
 /* cc.c: compile source text through the cache; returns the path of the built artefact (.so or .ptx), malloc'd */
@@ -296,10 +301,13 @@ typedef struct { double mcc, pre, tload, tgemm, tgl, tconv, tcl, srch, build, fi
 extern nwc_jt_t nwc_jt;
 double nwc_wall(void);
 int nwc_cpus(void);
+#include <stdio.h>
 #include <sys/types.h>
 pid_t nwc_spawn(const char *path, char *const *argv, char *const *envp, int quiet);   /* without copying this process */
 pid_t nwc_spawn_io(const char *path, char *const *argv, char *const *envp, int quiet, int in, int out);   /* in / out: its stdin / stdout (-1: ours) */
 int nwc_cc_cached(const char *src, int cuda);
+FILE *nwc_cache_wopen(const char *path, char *tmp, size_t n);   /* a cache file written under a temporary name ... */
+void nwc_cache_wclose(FILE *, const char *tmp, const char *path);   /* ... and renamed to path (atomic) */
 typedef struct nwc_ccjob nwc_ccjob;
 nwc_ccjob *nwc_cc_begin(const char *src, int cuda);   /* one compile, not waited for */
 char *nwc_cc_poll(nwc_ccjob *, int wait);              /* its path when done (the job freed), else nullptr */   /* whether nwc_cc has it already */   /* the cores this process may use (affinity, cgroup quota) */
@@ -319,10 +327,12 @@ void nwc_dp_free_prog(jprog *);
 void nwc_plan(jprog *);
 void nwc_plan_xfer(jprog *, int i, void **B, void *stream);   /* the transfers before kernel i */
 void nwc_plan_free(jprog *);
-int64_t nwc_vram_budget(void);
+int64_t nwc_vram_budget(void);      /* the planner's: the one set, else on the GPU from its free memory */
+int64_t nwc_vram_set_bytes(void);   /* the one set (nt_set_vram, NWC_VRAM), 0 none */
 int64_t nwc_persist_bytes(void);
 int64_t nwc_parse_bytes(const char *);
 extern int nwc_plan_nobudget;
+extern int64_t nwc_vram_free_test;   /* tests: the free device memory the automatic budget sees (-1: cudaMemGetInfo) */
 
 /* pool.c */
 int nwc_threads(void);
