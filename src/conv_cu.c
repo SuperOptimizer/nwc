@@ -131,7 +131,7 @@ static void plan(const kern *k, dplan *c)
     const char *f4e = getenv("NWC_MXF4");
     c->w4 = (k->dmx == 2 || k->dmx == 4) && ((f4e && !strcmp(f4e, "0")) || k->w8 || !nwc_gpu_has(GPU_MXMMA));
     c->mx = !k->dmx ? 0 : (k->dmx == 2 || k->dmx == 4) && !c->w4 ? 2 : 1;
-    c->qo = k->kind == K_CONV ? k->qo : 0;
+    c->qo = k->kind == K_CONV ? (k->qo ? k->qo : k->q2 ? (int)k->p.prog->slot[k->q2 - 1].dt : 0) : 0;
     c->msk = k->kind == K_CONV && k->msk && k->mblk[0] % 8 == 0 && k->mblk[1] % 8 == 0 && k->mblk[2] % 8 == 0, c->mblk = (int)k->mblk[0];
     if (c->qo && (!c->bf || c->wg)) nwc_fail("conv: a stored output needs the bf16 forward form");
     c->N = d[1], c->Ci = d[2], c->Co = d[3];
@@ -169,7 +169,7 @@ static void plan(const kern *k, dplan *c)
        Not with what only the direct kernels do: 2:4 weights (dsp), a stored output (qo), a block mask, a phase, a space-to-depth */
     const int wd = k->kind == K_CONVW || k->wino == 1 ? k->wino : dv[8];
     const char *we = getenv("NWC_WINO");
-    c->wino = !c->wg && c->bf && !c->mx && !k->dsp && !c->qo && !k->msk && !k->dph[0] && !k->s2d && KD == 3 && KH == 3 && KW == 3 && !(we && !strcmp(we, "0")) && (wd ? wd == 2 : wino_default(c));
+    c->wino = !c->wg && c->bf && !c->mx && !k->dsp && !c->qo && !(k->kind == K_CONV && k->oex) && !k->msk && !k->dph[0] && !k->s2d && KD == 3 && KH == 3 && KW == 3 && !(we && !strcmp(we, "0")) && (wd ? wd == 2 : wino_default(c));
     if (c->wino) {
         c->BM = c->Co <= 16 ? 16 : c->Co <= 32 ? 32 : 64;
         c->TZ = 2, c->CK = 16;
@@ -842,10 +842,10 @@ static void halo_pos(sbuf *b, const dplan *c, const char *q, int ind)
    lane's registers, plan_ok); then each value is rounded (mxq.inc, stochastically keyed by its row-major index under a seed),
    its code stored (e2m1: the pair's other nibble from lane g ^ 1), and the accumulator replaced by the stored value for the
    group statistics after */
-static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c)
+static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, int o, int qo)   /* o: the slot, qo its format */
 {
-    const jslot *q = &p->slot[k->out];
-    const int qo = k->qo, f4 = qo == ST_MX4, bf = qo == ST_BF16, o = k->out;
+    const jslot *q = &p->slot[o];
+    const int f4 = qo == ST_MX4, bf = qo == ST_BF16;
     const long long cl = (long long)q->cl, bw = nwc_slot_bw(q), so = nwc_slot_so(q), Co = (long long)c->Co, Cop = (long long)c->Cop;
     const long long O0 = (long long)c->O[0], O1 = (long long)c->O[1], O2 = (long long)c->O[2];
     const unsigned long long seed = (unsigned long long)k->qseed;
@@ -945,7 +945,24 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
     const int pair = c->O[2] % 2 == 0 && !cl && !k->dph[0];
     char oi[512];
     out_at(oi, sizeof oi, p, k, c, "oz", "oy", "ox");
-    if (k->qo) fwd_store_q(b, p, k, c);
+    if (k->qo && k->q2x) {   /* (lower.c fq_conv: the stored value an expression of the accumulator, ev, in its place) */
+        char *qt = stat_text(k, k->q2x, 12);
+        for (int i = 0; i < c->MT; i++)
+            for (int j = 0; j < c->NT; j++)
+                for (int h = 0; h < 2; h++) {
+                    sb(b, "    {\n        const int64_t co = cb * %d + (wm * %d + %d) * 16 + g + %d;\n", c->BM, c->MT, i, h * 8);
+                    sb(b, "        const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t;\n", j);
+                    for (int x = 0; x < 2; x++) {
+                        sb(b, "        if (co < %lld && oz < %lld && oy < %lld && ox + %d < %lld) {\n", (long long)c->Co, (long long)c->O[0], (long long)c->O[1], x,
+                           (long long)c->O[2]);
+                        sb(b, "            const int64_t v10 = n, v11 = co, v12 = oz, v13 = oy, v14 = ox + %d;\n", x);
+                        sb(b, "            const float ev = d%d_%d_%d;\n%s            d%d_%d_%d = t%d;\n        }\n", i, j, 2 * h + x, qt, i, j, 2 * h + x, k->q2x);
+                    }
+                    sb(b, "    }\n");
+                }
+        free(qt);
+    }
+    if (k->qo) fwd_store_q(b, p, k, c, k->out, k->qo);
     for (int i = 0; !k->qo && i < c->MT; i++)
         for (int j = 0; j < c->NT; j++)
             for (int h = 0; h < 2; h++) {
@@ -954,12 +971,26 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
                 sb(b, "        if (co < %lld && oz < %lld && oy < %lld && ox < %lld) {\n", (long long)c->Co, (long long)c->O[0], (long long)c->O[1],
                    (long long)c->O[2]);
                 sb(b, "            const int64_t o = %s;\n", oi);
-                if (pair) sb(b, "            *(float2 *)&b%d[o] = make_float2(d%d_%d_%d, d%d_%d_%d);\n", k->out, i, j, 2 * h, i, j, 2 * h + 1);
+                if (k->oex) {   /* (lower.c find_epis: the stored value an expression of the accumulator, ev) */
+                    char *ot = stat_text(k, k->oex, 16), *qt = k->q2 ? stat_text(k, k->q2x, 20) : nullptr;
+                    for (int x = 0; x < 2; x++) {
+                        if (x) sb(b, "            if (ox + 1 < %lld) {\n", (long long)c->O[2]);
+                        else sb(b, "            {\n");
+                        sb(b, "                const int64_t v10 = n, v11 = co, v12 = oz, v13 = oy, v14 = ox + %d;\n", x);
+                        sb(b, "                const float ev = d%d_%d_%d;\n%s", i, j, 2 * h + x, ot);
+                        sb(b, "                b%d[o + %lld] = t%d;\n", k->out, x ? (long long)out_dx(p, k) : 0ll, k->oex);
+                        /* (the stored format's value, from this one: quantised after the loop by fwd_store_q) */
+                        if (qt) sb(b, "                {\n                    const float ev = t%d;\n%s                    d%d_%d_%d = t%d;\n                }\n", k->oex, qt, i, j, 2 * h + x, k->q2x);
+                        sb(b, "            }\n");
+                    }
+                    free(ot), free(qt);
+                } else if (pair) sb(b, "            *(float2 *)&b%d[o] = make_float2(d%d_%d_%d, d%d_%d_%d);\n", k->out, i, j, 2 * h, i, j, 2 * h + 1);
                 else
                     sb(b, "            b%d[o] = d%d_%d_%d;\n            if (ox + 1 < %lld) b%d[o + %lld] = d%d_%d_%d;\n", k->out, i, j, 2 * h,
                        (long long)c->O[2], k->out, (long long)out_dx(p, k), i, j, 2 * h + 1);
                 sb(b, "        }\n    }\n");
             }
+    if (k->q2) fwd_store_q(b, p, k, c, k->q2 - 1, (int)p->slot[k->q2 - 1].dt);
     if (k->nst) {
         stats_init(b, k, c);
         for (int i = 0; i < c->MT; i++)
@@ -2039,6 +2070,7 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    __syncthreads();\n");
     sb(b, "    if (warp == 0 ? j >= %lld : j >= %lld) return;\n", CO / 32, CI / 32);
     sb(b, "    const int isg = warp == 0, kx = warp - 1, q = lane >> 3;\n");
+    if (f4) sb(b, "    uint32_t pk0_0, pk0_1, pk0_2, pk0_3, pk1_0, pk1_1, pk1_2, pk1_3;\n");
     sb(b, "    const int64_t C = isg ? %lld : %lld;\n", CO, CI);
     sb(b, "    uint8_t *const o = (uint8_t *)b%d + (isg ? 0 : %lldll + (int64_t)kx * %lldll);\n", k->out, (long long)wgq_xoff(c), KU * CI * (32 + SB));
     for (int h = 0; h < 2; h++) {
@@ -2065,15 +2097,30 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
             }
             sb(b, "        }\n");
         }
-        if (f4)
+        if (f4)   /* (packed, stored after both halves: wgq_store4) */
             for (int w = 0; w < 4; w++)
-                sb(b, "        ow[%d + (isg ? %d + (q & 1) : 2 * (q & 1) + %d)] = dc_e2m1x2(y%d, y%d) | dc_e2m1x2(y%d, y%d) << 8 | dc_e2m1x2(y%d, y%d) << 16 | dc_e2m1x2(y%d, y%d) << 24;\n",
-                   4 * w, 2 * h, h, 8 * w, 8 * w + 1, 8 * w + 2, 8 * w + 3, 8 * w + 4, 8 * w + 5, 8 * w + 6, 8 * w + 7);
+                sb(b, "        pk%d_%d = dc_e2m1x2(y%d, y%d) | dc_e2m1x2(y%d, y%d) << 8 | dc_e2m1x2(y%d, y%d) << 16 | dc_e2m1x2(y%d, y%d) << 24;\n", h, w,
+                   8 * w, 8 * w + 1, 8 * w + 2, 8 * w + 3, 8 * w + 4, 8 * w + 5, 8 * w + 6, 8 * w + 7);
         else
             for (int w = 0; w < 8; w++)
                 sb(b, "        ow[%d + (isg ? %d + (q & 1) : 2 * (q & 1) + %d)] = dc_e4m3x2(y%d, y%d) | dc_e4m3x2(y%d, y%d) << 16;\n", 4 * (w & 3), 2 * (w >> 2),
                    w >> 2, 4 * w, 4 * w + 1, 4 * w + 2, 4 * w + 3);
         sb(b, "        o[%lldll * C + (pq * C + j * 32) * %d + %d + (lane & 7) * 4 + q] = (uint8_t)(qe + 127);\n    }\n", KU * 32, SB, f4 ? 32 * h : 0);
+    }
+    if (f4) {
+        /* the unit's 16 words of lane pair (l, l ^ 8) (its channels' word w, half h at 4 w + 2 h + (q & 1) for g, 4 w + 2 (q & 1) + h
+           for x): words 0-7 to the even lane, 8-15 to the odd one (a shuffle of w 2, 3 against w 0, 1), stored as 2 uint4 */
+        sb(b, "    {\n        const int par = q & 1;\n");
+        sb(b, "        uint32_t *const ow = (uint32_t *)(o + ((R * %lld + sg) * C + j * 32) * 32) + (q >> 1) * 128 + (lane & 7) * 16 + par * 8;\n", NP);
+        for (int w = 0; w < 2; w++) {
+            sb(b, "        {\n");
+            for (int h = 0; h < 2; h++) {
+                sb(b, "            const uint32_t r%d = __shfl_xor_sync(0xffffffffu, par ? pk%d_%d : pk%d_%d, 8);\n", h, h, w, h, w + 2);
+                sb(b, "            const uint32_t m0%d = par ? r%d : pk%d_%d, m1%d = par ? pk%d_%d : r%d;\n", h, h, h, w, h, h, w + 2, h);
+            }
+            sb(b, "            *(uint4 *)(ow + %d) = isg ? make_uint4(m00, m10, m01, m11) : make_uint4(m00, m01, m10, m11);\n        }\n", 4 * w);
+        }
+        sb(b, "    }\n");
     }
     sb(b, "}\n");
 }

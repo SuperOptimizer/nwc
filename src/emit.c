@@ -273,6 +273,7 @@ static int kslots(const jprog *p, const kern *k, int *s)
     u[k->out] = 1;
     for (int j = 0; j < k->nxo; j++) u[k->xo[j]] = 1;
     if (k->kind == K_MX4 || (k->kind == K_CONV && k->aux >= 0)) u[k->aux] = 1;
+    if (k->kind == K_CONV && k->q2) u[k->q2 - 1] = 1;
     for (int e = 0; e < k->p.n; e++)
         if (k->p.x[e].k == X_LOAD) u[k->p.x[e].a] = 1;
     int n = 0;
@@ -1674,7 +1675,7 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     const char *stor = c->split > 1 ? "            atomicAdd(&b%d[t%d], %s);\n" : "            b%d[t%d] = %s;\n";
     if (c->prec == GP_F32) {
         const int TM = c->tm, TN = c->tn, RY = BM / TM, RX = BN / TN, NT = RY * RX;
-        sb(b, "    __shared__ float As[%d][%d], Bs[%d][%d];\n", BK, BM + 4, BK, BN + 4);
+        sb(b, "    __shared__ __align__(16) float As[%d][%d];\n    __shared__ __align__(16) float Bs[%d][%d];\n", BK, BM + 4, BK, BN + 4);
         sb(b, "    const int tr = threadIdx.x / %d, tc = threadIdx.x %% %d;\n", RX, RX);
         for (int i = 0; i < TM; i++)
             for (int j = 0; j < TN; j++) sb(b, "    float c%d_%d = 0.0f;\n", i, j);
@@ -1687,10 +1688,26 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
         ld_loop(b, &lb, "            Bs[kk][rr] = val;\n", 0);
         ld_free(&la), ld_free(&lb);
         sb(b, "        __syncthreads();\n");
+        /* a thread's TM rows and TN columns are contiguous (rows tr TM ..), read 4 (2) floats a shared load: an FMA tile of 4 x 4
+           costs 2 loads, not 8 (the scalar loads bound the old interleaved form) */
+        const int va = TM % 4 == 0 ? 4 : TM % 2 == 0 ? 2 : 1, vb = TN % 4 == 0 ? 4 : TN % 2 == 0 ? 2 : 1;
+        static const char *const vt[5] = {"", "float", "float2", "", "float4"}, *const vc[4] = {".x", ".y", ".z", ".w"};
         for (int kk = 0; kk < BK; kk++) {
             sb(b, "        {\n");
-            for (int i = 0; i < TM; i++) sb(b, "            const float a%d = As[%d][tr + %d];\n", i, kk, i * RY);
-            for (int j = 0; j < TN; j++) sb(b, "            const float b%d = Bs[%d][tc + %d];\n", j, kk, j * RX);
+            for (int i = 0; i < TM; i += va) {
+                if (va == 1) sb(b, "            const float a%d = As[%d][tr * %d + %d];\n", i, kk, TM, i);
+                else {
+                    sb(b, "            const %s av%d = *(const %s *)&As[%d][tr * %d + %d];\n", vt[va], i, vt[va], kk, TM, i);
+                    for (int q = 0; q < va; q++) sb(b, "            const float a%d = av%d%s;\n", i + q, i, vc[q]);
+                }
+            }
+            for (int j = 0; j < TN; j += vb) {
+                if (vb == 1) sb(b, "            const float b%d = Bs[%d][tc * %d + %d];\n", j, kk, TN, j);
+                else {
+                    sb(b, "            const %s bv%d = *(const %s *)&Bs[%d][tc * %d + %d];\n", vt[vb], j, vt[vb], kk, TN, j);
+                    for (int q = 0; q < vb; q++) sb(b, "            const float b%d = bv%d%s;\n", j + q, j, vc[q]);
+                }
+            }
             for (int i = 0; i < TM; i++)
                 for (int j = 0; j < TN; j++) sb(b, "            c%d_%d += a%d * b%d;\n", i, j, i, j);
             sb(b, "        }\n");
@@ -1698,7 +1715,7 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
         sb(b, "        __syncthreads();\n    }\n");
         for (int i = 0; i < TM; i++)
             for (int j = 0; j < TN; j++) {
-                sb(b, "    {\n        const int64_t v1 = m0 + tr + %d, v2 = n0 + tc + %d;\n", i * RY, j * RX);
+                sb(b, "    {\n        const int64_t v1 = m0 + tr * %d + %d, v2 = n0 + tc * %d + %d;\n", TM, i, TN, j);
                 sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n", (long long)k->gm, (long long)k->gn);
                 emit_sub(b, k, k->gout, 12);
                 char v[24];

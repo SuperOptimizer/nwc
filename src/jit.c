@@ -425,6 +425,9 @@ static int op_ord(const kern *k, int root, int rv, int64_t rext, int dflt)
 
 /* without timing: each operand read in the order its buffer lies in memory (op_ord; A along k, B along n when unclear), and
    the largest tile that still gives every SM two blocks, else the smallest */
+/* the largest tile area the heuristic takes (timed on an RTX 5060 Ti: 64x128 bf16 tiles 1.3-1.5x faster than 128x128 on
+   1024-1280 x 1024-5184 products, 64x64 f32 ones 1.5x faster than 128x128) */
+static int gcap(const gcfg *c) { return c->prec == GP_F32 ? 64 * 64 : 64 * 128; }
 static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
 {
     int best = -1;
@@ -434,14 +437,14 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
     /* the tile's area within the matrix, among tiles at most half empty (a 13-row product: 16-row tiles, not 128), counting the
        blocks of split-K (ksplit): a long-K product with few output tiles takes big tiles split along K, not small ones */
     for (int i = 0; i < nc; i++) {
-        if (c[i].aord != ao || c[i].bord != bo) continue;
+        if (c[i].aord != ao || c[i].bord != bo || c[i].bm * c[i].bn > gcap(&c[i])) continue;
         const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb * c[i].split;
         const double a = (double)(c[i].bm < k->gm ? c[i].bm : k->gm) * (double)(c[i].bn < k->gn ? c[i].bn : k->gn);
         if (blocks >= 2.0 * sms && 2 * a >= (double)c[i].bm * c[i].bn && a > area) best = i, area = a;
     }
     if (best >= 0) return best;
     for (int i = 0; i < nc; i++) {
-        if (c[i].aord != ao || c[i].bord != bo) continue;
+        if (c[i].aord != ao || c[i].bord != bo || c[i].bm * c[i].bn > gcap(&c[i])) continue;
         const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb * c[i].split;
         const double a = (double)c[i].bm * c[i].bn;
         if (blocks >= 2.0 * sms && a > area) best = i, area = a;
@@ -482,7 +485,8 @@ static void tune(jprog *p, void **scratch)
         gcfg cand[64];
         const gprec kp = k->dfma ? GP_F32 : prec;   /* (nt_matmul_f32) */
         const int nc = nwc_gemm_candidates(k, kp, dp.multiProcessorCount, cand, 64);
-        p->cfg[i] = cand[heuristic(k, cand, nc, dp.multiProcessorCount)];
+        const int h0 = heuristic(k, cand, nc, dp.multiProcessorCount);
+        p->cfg[i] = cand[h0];
         /* below ~16M multiply-adds a kernel takes microseconds: not worth a search */
         if (!tuning || nc == 1 || (double)k->gb * (double)k->gm * (double)k->gn * (double)k->gk < 16e6) continue;
         /* the key: this kernel's source at the first schedule, the device and the instruction */
@@ -538,7 +542,7 @@ static void tune(jprog *p, void **scratch)
             void *args[256];
             scr_take(p, scratch, sl2, ns);
             for (int s2 = 0; s2 < ns; s2++) args[s2] = &scratch[sl2[s2]];
-            double best = 1e30;
+            double best = 1e30, tcs[64];
             const double jl0 = nwc_wall();
             nwc_jt.ngl += 4 * nc;
             for (int c = 0; c < nc; c++) {
@@ -554,6 +558,7 @@ static void tune(jprog *p, void **scratch)
                     const double dt = wall() - t0;
                     if (r && dt < t) t = dt;   /* the first run loads the kernel */
                 }
+                tcs[c] = t;
                 if (t < best) best = t, pick = c;
             }
             nwc_jt.tgl += nwc_wall() - jl0;
@@ -561,8 +566,10 @@ static void tune(jprog *p, void **scratch)
             if (pick < 0) pick = 0;
             nwc_jt.tgemm += nwc_wall() - jg0;
             if (getenv("NWC_TUNE_VERBOSE"))
-                fprintf(stderr, "nwc tune: kernel %d (%lld x %lld x %lld, batch %lld): candidate %d of %d, %.3f ms\n", i, (long long)k->gm,
-                        (long long)k->gn, (long long)k->gk, (long long)k->gb, pick, nc, best * 1e3);
+                fprintf(stderr, "nwc tune: kernel %d (%lld x %lld x %lld, batch %lld): candidate %d (heuristic %d) of %d, %.3f ms\n", i, (long long)k->gm,
+                        (long long)k->gn, (long long)k->gk, (long long)k->gb, pick, h0, nc, best * 1e3);
+            if (getenv("NWC_TUNE_VERBOSE"))
+                fprintf(stderr, "  pick %dx%dx%d t%dx%d o%d%d s%d, heuristic %dx%dx%d t%dx%d o%d%d s%d %.3f ms\n", cand[pick].bm, cand[pick].bn, cand[pick].bk, cand[pick].tm, cand[pick].tn, cand[pick].aord, cand[pick].bord, cand[pick].split, cand[h0].bm, cand[h0].bn, cand[h0].bk, cand[h0].tm, cand[h0].tn, cand[h0].aord, cand[h0].bord, cand[h0].split, tcs[h0] * 1e3);
             if ((f = fopen(path, "w"))) fprintf(f, "%d\n", pick), fclose(f);
         }
         p->cfg[i] = cand[pick];
@@ -760,7 +767,7 @@ static void tune_release(void **scratch, const ctune *t, const ctune *a, const c
 static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp)
 {
     const char *te = getenv("NWC_TUNE"), *verbose = getenv("NWC_TUNE_VERBOSE");
-    if ((te && !strcmp(te, "0")) || strcmp(mcuda_backend(), "gpu")) return;
+    if ((te && (!strcmp(te, "0") || !strcmp(te, "gemm"))) || strcmp(mcuda_backend(), "gpu")) return;
     ctune *T = nullptr;
     int nt = 0;
     /* a block-masked conv (nt_sparse_begin) is tuned as the dense one (the scratch mask would make every tile inactive), and

@@ -70,7 +70,7 @@ static void back(nt_node *t, nt g)
     case OP_LOG: acc(x, nt_div(g, x)); break;
     case OP_SQRT: acc(x, nt_div(nt_muls(g, 0.5), t)); break;
     case OP_RECIP: acc(x, nt_neg(nt_mul(g, nt_mul(t, t)))); break;
-    case OP_RELU: acc(x, nt_where(nt_lt(nt_const(0), x), g, nt_const(0))); break;
+    case OP_RELU: acc(x, nt_where(nt_lt(nt_const(0), t->qz ? t->qz : x), g, nt_const(0))); break;   /* (qz: graph.c nt_conv) */
     case OP_SIGMOID: acc(x, nt_mul(g, nt_mul(t, nt_sub(nt_const(1), t)))); break;
     case OP_TANH: acc(x, nt_mul(g, nt_sub(nt_const(1), nt_mul(t, t)))); break;
     case OP_ABS: acc(x, nt_where(nt_lt(x, nt_const(0)), nt_neg(g), g)); break;

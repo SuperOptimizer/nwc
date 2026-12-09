@@ -849,6 +849,14 @@ static nt sparse_mul(nt_node *y, nt_node *m, int64_t Bo)
     return r;
 }
 
+/* NWC_ACT: a ReLU a conv reads through a stored format has its gradient's mask taken from that copy (node qz; ultra's ReLU on
+   read): the f32 input is then not kept for the backward. A value that rounds to 0 passes no gradient. NWC_RELU_MASK=f32: off */
+static int relu_mask_stored(void)
+{
+    const char *e = getenv("NWC_RELU_MASK");
+    return !(e && !strcmp(e, "f32"));
+}
+
 nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int groups)
 {
     const int nd = x->rank - 2;
@@ -870,7 +878,10 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
        nwc_act_staged) */
     nt_node shape = {.op = OP_CONV, .in = {x, w}};
     set_cv(&shape, nd, stride, pad, dil, groups);
-    if (!nwc_conv_direct(&shape) || !nwc_stored_fed(x, 0)) x = nwc_act_quant(x, 0);
+    if (!nwc_conv_direct(&shape) || !nwc_stored_fed(x, 0)) {
+        x = nwc_act_quant(x, 0);
+        if (x->op == OP_QUANT && x->in[0]->op == OP_RELU && relu_mask_stored()) x->in[0]->qz = x;
+    }
     else if (!nwc_is_stored(x)) x = nwc_act_staged(x, 0);
     int64_t s[NT_MAXDIM] = {x->shape[0], w->shape[0]};
     nt_node *sm = nullptr;

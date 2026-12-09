@@ -103,6 +103,10 @@ typedef struct {
     int dsp;                          /* CONV forward form and its CONVW: weights 2:4 along the input channels (nt_sparse24), on
                                          the sparse mma (bf16 m16n8k32), the CONVW kernel compressing them */
     int qo;                           /* CONV forward form: its output slot a stored format (ST_*) its epilogue writes (lower.c fq) */
+    int oex;                          /* CONV forward form: the value it stores, an expression of its output (the load epi) at v10..v14
+                                         (n, co, z, y, x) and of small or same-shaped buffers (lower.c find_epis); 0: the output itself */
+    int q2, q2x;                      /* ... and a stored format of a function of that value (q2x: of the load epi, v10..v14), slot q2 + 1
+                                         (0: none), written by the same epilogue (lower.c find_epis; seed qseed) */
     uint64_t qseed;                   /* ... with this rounding seed (0 nearest) */
     uint64_t sqseed;                  /* CONV, dmx 3 / 4: the staged rounding's seed (0 nearest; else keyed by the flat index) */
     int sxl;                          /* CONV, dmx 3 / 4: its expression's one stored (MX, channels-last) load at the input's own

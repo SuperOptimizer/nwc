@@ -69,6 +69,8 @@ typedef struct nt_node {
     struct nt_node *smask;    /* CONV under nt_sparse_begin: its block mask [N][1][nb][nb][nb] (not an edge: the conv's one user, a
                                  MUL by the mask upsampled, reads it); the direct conv skips the blocks' tiles where it is 0 */
     int sblk[3];              /* ... the blocks' extent in output voxels */
+    struct nt_node *qz;       /* RELU: the stored format (NWC_ACT) a direct conv reads it through (graph.c nt_conv); its gradient's mask
+                                 reads that, not an f32 copy of the input (grad.c) */
 } nt_node;
 
 /* graph.c */
