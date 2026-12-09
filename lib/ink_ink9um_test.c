@@ -27,7 +27,7 @@ static int test_ink_ink9um(void)
     ink_test_blank_from = 0;
     return r;
 }
-NWC_TEST(ink_ink9um);
+NWC_TEST_F(ink_ink9um, NWC_T_PLAIN);   /* (parity with PyTorch f32 to ~1e-5: run in f32 under every mode) */
 
 static int test_ink_ink9um_train(void)
 {
@@ -57,4 +57,4 @@ static int test_ink_ink9um_train(void)
     free(x), free(y), free(mk), free(o);
     return worst > 5e-5;
 }
-NWC_TEST(ink_ink9um_train);
+NWC_TEST_F(ink_ink9um_train, NWC_T_PLAIN);   /* (parity with PyTorch f32 to ~1e-5: run in f32 under every mode) */

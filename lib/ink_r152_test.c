@@ -16,7 +16,7 @@ static int test_ink_canonical2um(void)
     if (ink_test_lossy_act()) return NWC_SKIP;
     return ink_test_family("canonical_2um@r152-3ddec-v2-l5-epoch13", TINY, 2, CANON_TILES, 64, 256, 300, INK_FORWARD, CANON_MAP, nullptr, 2e-5);
 }
-NWC_TEST(ink_canonical2um);
+NWC_TEST_F(ink_canonical2um, NWC_T_PLAIN);   /* (parity with PyTorch f32 to ~1e-5: run in f32 under every mode) */
 static int test_ink_hecate(void)
 {
     if (ink_test_lossy_act()) return NWC_SKIP;
@@ -24,4 +24,4 @@ static int test_ink_hecate(void)
     bad |= ink_test_family("hecate@2.4um", TINY, 2, HECATE24_TILES, 66, 256, 300, INK_BOTH, HECATE24_MAP_F, HECATE24_MAP_R, 2e-5);
     return bad;
 }
-NWC_TEST(ink_hecate);
+NWC_TEST_F(ink_hecate, NWC_T_PLAIN);   /* (parity with PyTorch f32 to ~1e-5: run in f32 under every mode) */

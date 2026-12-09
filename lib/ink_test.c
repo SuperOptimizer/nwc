@@ -97,7 +97,7 @@ static int test_ink_timesformer(void)
     return ink_test_family("timesformer@gp-scroll1", arch, 4, TSF_TILES, 28, 80, 96, INK_REVERSE, nullptr, TSF_MAP, 2e-5) |
            train3("timesformer@gp-scroll1", arch, 1e-3, TSF_TRAIN, 2e-5);
 }
-NWC_TEST(ink_timesformer);
+NWC_TEST_F(ink_timesformer, NWC_T_PLAIN);   /* (parity with PyTorch f32 to ~1e-5: run in f32 under every mode) */
 static int test_ink_v8in(void)
 {
     if (ink_test_lossy_act()) return NWC_SKIP;
@@ -105,4 +105,4 @@ static int test_ink_v8in(void)
     return ink_test_family("v8in@ink-8um-v8in", arch, 4, V8IN_TILES, 26, 100, 120, INK_BOTH, V8IN_MAP_F, V8IN_MAP_R, 2e-5) |
            train3("v8in@ink-8um-v8in", arch, 1e-3, V8IN_TRAIN, 5e-4);   /* a near tie in layer2's depth max goes the other way than in PyTorch: the steps after the first drift ~2e-4 */
 }
-NWC_TEST(ink_v8in);
+NWC_TEST_F(ink_v8in, NWC_T_PLAIN);   /* (parity with PyTorch f32 to ~1e-5: run in f32 under every mode) */

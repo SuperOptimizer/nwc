@@ -60,4 +60,4 @@ static int test_ink_studio(void)
     if (ink_test_lossy_act()) return NWC_SKIP;
     return ink_test_family("studio@softloss-20261023", ARCH, 4, STUDIO_TILES, 18, 150, 170, INK_BOTH, STUDIO_MAP_F, STUDIO_MAP_R, 2e-5) | train3();
 }
-NWC_TEST(ink_studio);
+NWC_TEST_F(ink_studio, NWC_T_PLAIN);   /* (parity with PyTorch f32 to ~1e-5: run in f32 under every mode) */
