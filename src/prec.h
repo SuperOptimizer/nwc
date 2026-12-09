@@ -33,6 +33,10 @@ double nwc_ptrial_time(ptrial *, jprog *, nt_node *const *rr, const char *as);
 /* the f32 reference (rr, ref, its program p): its K-step outputs twice, the steps compared and the tolerance (prec.c's) */
 void nwc_ptrial_reference(ptrial *, jprog *, nt_node *const *rr, const char *ref);
 double nwc_ptrial_dev(ptrial *, jprog *, nt_node *const *rr, const char *as);   /* a candidate's A/B deviation */
+size_t nwc_ptrial_ref_size(const ptrial *);   /* the reference's outputs (floats): another graph's f32 step is its own reference */
+void nwc_ptrial_ref_get(const ptrial *, float *dst);
+void nwc_ptrial_ref_set(ptrial *, const float *src);
+void nwc_ptrial_ref_rerun(ptrial *, jprog *, nt_node *const *rr, const char *ref);   /* (the self-agreement and limit kept) */
 double nwc_ptrial_lim(const ptrial *);   /* the deviation a candidate may have */
 void nwc_ptrial_kinds(const ptrial *, const int **kinds, nt_node *const **targets);   /* in the trial's order */
 double nwc_ptrial_d0(const ptrial *, int *ka, int *ks);   /* f32 against itself: deviation, steps compared, steps */

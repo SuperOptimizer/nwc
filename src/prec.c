@@ -431,6 +431,11 @@ double nwc_ptrial_dev(trial *T, jprog *p, nt_node *const *rr, const char *as)
     run_rr(T, p, rr, as, T->Ks, T->co);
     return dev(T, T->Ka, T->co, T->ro);
 }
+/* the reference outputs: their size in floats; copied out, in; rerun from another program (the same tolerance) */
+size_t nwc_ptrial_ref_size(const trial *T) { return (size_t)(T->Ks * T->olen + 1); }
+void nwc_ptrial_ref_get(const trial *T, float *dst) { memcpy(dst, T->ro, nwc_ptrial_ref_size(T) * sizeof *dst); }
+void nwc_ptrial_ref_set(trial *T, const float *src) { memcpy(T->ro, src, nwc_ptrial_ref_size(T) * sizeof *src); }
+void nwc_ptrial_ref_rerun(trial *T, jprog *p, nt_node *const *rr, const char *ref) { run_rr(T, p, rr, ref, T->Ks, T->ro); }
 double nwc_ptrial_lim(const trial *T) { return T->lim; }
 void nwc_ptrial_kinds(const trial *T, const int **kinds, nt_node *const **targets) { *kinds = T->kinds, *targets = T->targets; }
 double nwc_ptrial_d0(const trial *T, int *ka, int *ks)

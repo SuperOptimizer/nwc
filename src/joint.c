@@ -279,6 +279,7 @@ typedef struct {
     clist L;
     double fr;
     int nlow;
+    float *refo[2];          /* each graph's f32 outputs over the trial's steps: its candidates' A/B reference (null: not run yet) */
 } jctx;
 
 /* lower (g, as, sc) dry and cost it: its index in the list (the one listed already when it is the same program), -1 when it does
@@ -325,7 +326,7 @@ static int ab_known(const jctx *X, const cand *c)
     for (int i = 0; i < X->L.n; i++)
         if (X->L.v[i].ab && X->L.v[i].g == c->g && !strcmp(X->L.v[i].as, c->as)) return X->L.v[i].ab;
     for (int i = 0; i < X->L.n; i++) {
-        if (X->L.v[i].ab != 2) continue;
+        if (X->L.v[i].ab != 2 || X->L.v[i].g != c->g) continue;   /* (per graph: its own reference, its own sites) */
         const char *f = X->L.v[i].as;
         int ge = 1;
         for (int k = 0; f[k] && ge; k++) ge = lv(c->as[k]) >= lv(f[k]);
@@ -360,6 +361,21 @@ static jprog *measure(jctx *X, cand *c, double *t)
     }
     c->done = 1, c->t = *t;
     return p;
+}
+/* a candidate's A/B deviation, against the f32 step of its own graph, as when prec.c searches the graph graphopt chose (the
+   rewrites are exact up to rounding: what the check bounds is the precisions'); inf: no room to run that reference */
+static double ab_dev(jctx *X, jprog *p, const cand *c, const char *ref)
+{
+    if (!X->refo[c->g]) {
+        if (c->arena && (double)c->arena + 768e6 > free_mem()) return INFINITY;
+        jprog *q = nwc_ptrial_build(X->T, X->G[c->g], ref, c->sc);
+        nwc_ptrial_ref_rerun(X->T, q, X->G[c->g], ref);
+        nwc_jit_drop(q);
+        X->refo[c->g] = malloc(nwc_ptrial_ref_size(X->T) * sizeof(float));
+        nwc_ptrial_ref_get(X->T, X->refo[c->g]);
+    }
+    nwc_ptrial_ref_set(X->T, X->refo[c->g]);
+    return nwc_ptrial_dev(X->T, p, X->G[c->g], c->as);
 }
 static int by_model(const void *a, const void *b)
 {
@@ -448,6 +464,8 @@ static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *c
         }
         nwc_ptrial_reference(X.T, p, X.G[0], ref);
         nwc_jit_drop(p);
+        X.refo[0] = malloc(nwc_ptrial_ref_size(X.T) * sizeof(float));
+        nwc_ptrial_ref_get(X.T, X.refo[0]);
         if (ri >= 0) X.L.v[ri].ab = 1;
     }
     const double lim = nwc_ptrial_lim(X.T);
@@ -465,7 +483,7 @@ static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *c
         jprog *p = measure(&X, c, &t);                                                                                             \
         if (!p) break;                                                                                                             \
         int ab = ab_known(&X, c);                                                                                                  \
-        if (t < 0.97 * best && !ab) d = nwc_ptrial_dev(X.T, p, X.G[c->g], c->as), nab++, ab = d <= lim ? 1 : 2;                    \
+        if (t < 0.97 * best && !ab) d = ab_dev(&X, p, c, ref), nab++, ab = d <= lim ? 1 : 2;                    \
         c->ab = ab;                                                                                                                \
         const int won = t < 0.97 * best && ab == 1;                                                                                \
         if (won) best = t, bdev = d >= 0 ? d : bdev, wi = ci;                                                                      \
@@ -516,7 +534,7 @@ static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *c
     if (gp) nwc_gopt_free(gp);
     for (int i = 0; i < X.L.n; i++) free(X.L.v[i].as), free(X.L.v[i].kf);
     free(X.L.v), free(ref);
-    for (int g = 0; g < X.ng; g++) free(X.G[g]), free(X.S[g]);
+    for (int g = 0; g < X.ng; g++) free(X.G[g]), free(X.S[g]), free(X.refo[g]);
     nwc_ptrial_free(X.T);
     return ch;
 }
