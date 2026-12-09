@@ -161,6 +161,38 @@ run-to-run noise (papyrus training 220-267 ms and ssl_heads inference 275-313 ms
 Kernel time fell where the GEMMs are long-K or few-tile: ssl_heads train 287.7 -> 277.0 ms, villawind train 281.4 -> 258.9,
 timesformer train 61.2 -> 52.0, unet25d train 39.8 -> 30.4, primus train 81.4 -> 76.5, v8in train 76.3 -> 69.4.
 
+## Round 3 (wf/opt3): NorMuon in the Gram space, conv epilogues, GEMM tiles
+
+RTX 5060 Ti, `NWC_GEMM=bf16 NWC_TUNE=0 NWC_SEARCH=0`. Changes:
+
+- **NorMuon's Newton-Schulz in the Gram space** (lib/optim.c newton_schulz): a matrix of at most 192 rows (and at least 3x
+  as many columns) iterates on A = X X^T instead of X: B = bA + cA^2, Q <- aQ + BQ, A <- (aI + B) A (aI + B), then
+  X5 = Q X. All such matrices of a step go together, padded to one size and batched, in f32 (`nt_matmul_f32`: the
+  iteration amplifies rounding; bf16 there is 5 % off, tf32 10-40 %, f32 5e-5). Larger ones keep the bf16 X-space
+  iteration. `NWC_NS_GRAM=0`: all in X space.
+- **Conv epilogues** (`NWC_GEMM=bf16`, lower.c find_epis / fq_conv): an elementwise function of a direct conv's output and
+  small tensors (bias add, padding mask) is computed in the conv's epilogue (kern oex) instead of being written by a map
+  that reads the conv's f32 output back; a stored format (`NWC_ACT`) of a function of it (the ReLU the next conv reads) is
+  quantised there too (kern q2 / q2x), so the conv's f32 output is not written at all where nothing else reads it.
+- **The ReLU's gradient mask from the stored copy** (`NWC_ACT`, graph.c / grad.c node qz): the f32 pre-activation is no
+  longer kept for the backward, as ultra's ReLU on read. `NWC_RELU_MASK=f32`: as before.
+- **GEMM heuristic tiles**: at most 64x128 for bf16 and 64x64 for f32 (tuning picked them on every large NorMuon product,
+  1.3-1.5x faster than 128x128); `NWC_TUNE=gemm` tunes only the GEMMs. The f32 GEMM reads its shared tiles as float4.
+- The e2m1 weight-gradient rounding kernel stores uint4s; the 3-class head's bf16 weight gradient takes 32 input channels
+  a block (2.11 -> 1.76 ms).
+
+ultra (min / median step ms, mx4 + SR):
+
+| | main 4f9b050 | wf/opt3 |
+|---|---|---|
+| `examples/nets/ultra train 8 128` (random data, AdamW) | 98.1 / 99.1 | 82.1 / 82.7 |
+| ultra_train (real data, NorMuon), 30-40 steps | median 134.5 | median 106.4 (min 105.5; ultra itself: 99) |
+
+ultra_train's kernels (NWC_PROFILE=min): ~101 ms, 2822 -> 1906 kernels. GEMMs 31 -> 19 ms (the Gram-space
+products of the <= 192-row matrices 3.5 ms, the bf16 X-space ones of the 256-1280-row matrices 14 ms at 1.5x the bf16 floor), the
+elementwise maps 26 -> 10, the stored-format writers 19 -> 14. Loss over 2000 real windows: block means 0.5256 / 0.4103
+(wf/opt2 0.5495 / 0.4166; ultra 0.5254 / 0.4035; docs/ultra-compare.md).
+
 ## Against ufsm
 
 ufsm (`~/ufsm`, DESIGN.md) is the hand-written CUDA trainer these nets come from. Same network, same card class:

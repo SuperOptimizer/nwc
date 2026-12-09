@@ -230,6 +230,8 @@ static void plan(const kern *k, dplan *c)
         /* few taps (a space-to-depth's 2^3: 4 warps) and many input channels: wider n tiles (256 -> 64 at 64^3 2.3x faster;
            at 3^3 they are slower) */
         if (KD * KH <= 4 && c->Ci >= 128) c->NT = 4;
+        /* (a few output channels, as a 3-class head's 32 -> 3: all 32 input channels a block, x staged once) */
+        if (c->Co <= 16 && c->Ci > 16 && c->Ci <= 32) c->NT = 4;   /* (2.11 -> 1.76 ms at 128^3, mx4 x) */
         if (dv[0]) c->TZ = dv[0];
         if (dv[1]) c->MT = dv[1];
         if (dv[2]) c->NT = dv[2];
