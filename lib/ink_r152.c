@@ -118,6 +118,12 @@ static nt attn_scores(nt f, const char *pre)
     return ink_conv(f, nm, 1, (int[]){1, 1, 1}, nullptr, nullptr, 1);
 }
 
+static int canonical_open(ink_model *m, const char *ckpt)
+{
+    (void)ckpt;
+    m->ptkey = "state_dict";   /* a Lightning checkpoint */
+    return 0;
+}
 static nt canonical_forward(ink_model *m, nt x)
 {
     const int *a = m->p->arch ? m->p->arch : ARCH;
@@ -299,5 +305,5 @@ static int64_t hecate_infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t
     return run;
 }
 
-const ink_ops ink_canonical_ops = {nullptr, canonical_forward, nullptr, canonical_infer};
+const ink_ops ink_canonical_ops = {canonical_open, canonical_forward, nullptr, canonical_infer};
 const ink_ops ink_hecate_ops = {hecate_open, hecate_forward, nullptr, hecate_infer};
