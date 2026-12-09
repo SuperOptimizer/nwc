@@ -82,7 +82,7 @@ static void f8_plan(aplan *c)
     c->res = 0;
     for (int nw = 16; nw >= 4 && !c->res && !nores; nw /= 2) {
         c->QT = 16 * nw;
-        c->res = f8_smem(c, rup((int)c->Sk, 64)) <= 99 * 1024, c->NW = nw;
+        c->res = f8_smem(c, rup((int)c->Sk, 64)) <= nwc_gpu_smem(), c->NW = nw;
     }
     if (!c->res) c->NW = 8;
     while (c->NW > 1 && 8 * c->NW >= c->Sq) c->NW /= 2;
@@ -90,7 +90,7 @@ static void f8_plan(aplan *c)
     if (ew) c->NW = atoi(ew);
     c->QT = 16 * c->NW, c->nqt = (c->Sq + c->QT - 1) / c->QT;
     c->smem = f8_smem(c, c->res ? rup((int)c->Sk, 64) : 64);
-    if (c->smem > 99 * 1024) c->res = 0, c->smem = f8_smem(c, 64);
+    if (c->smem > nwc_gpu_smem()) c->res = 0, c->smem = f8_smem(c, 64);
     /* resident keys are staged once for G query tiles: as many as leave 2 blocks an SM */
     const char *eg = getenv("NWC_ATTN_FP8_G");
     int64_t G = !c->res ? 1 : eg ? atoi(eg) : c->B * c->nqt / (2 * sms());

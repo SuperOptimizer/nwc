@@ -39,6 +39,16 @@ int nwc_gpu_arch(void)
     }
     return arch;
 }
+int nwc_gpu_smem(void)
+{
+    static int s;
+    if (!s) {
+        int v = 0;
+        s = 99 * 1024;
+        if (!strcmp(mcuda_backend(), "gpu") && !cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0) && v > 0 && v < s) s = v;
+    }
+    return s;
+}
 const char *nwc_cuda_arch_flag(void)
 {
     static char f[40];

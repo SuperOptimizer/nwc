@@ -1676,7 +1676,7 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
         if (e2) nwc_fail("launch %s: CUDA error %d (%s)", l->fname, e2, cudaGetErrorString((cudaError_t)e2));
     }
     if (e)
-        nwc_fail("launch %s: CUDA error %d (%s), grid %u %u %u, block %u %u %u, %zu bytes shared", l->name, e, cudaGetErrorString((cudaError_t)e),
+        nwc_fail("launch %s (kind %d): CUDA error %d (%s), grid %u %u %u, block %u %u %u, %zu bytes shared", l->name, p->k[i].kind, e, cudaGetErrorString((cudaError_t)e),
                  l->grid[0], l->grid[1], l->grid[2], l->block[0], l->block[1], l->block[2], l->shm);
 }
 

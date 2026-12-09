@@ -298,6 +298,9 @@ int nwc_gpu_arch(void);
 const char *nwc_cuda_arch_flag(void);   /* mcc's --cuda-arch=N[a] for it (NWC_CUDA_ARCH verbatim if set) */
 enum { GPU_MXMMA, GPU_F8MMA, GPU_F8CVT, GPU_F4CVT, GPU_TC5 };
 int nwc_gpu_has(int feature);   /* block-scaled mma (sm_120a); fp8 mma, fp8 conversions (sm_89+); fp4 conversions (sm_100a+) */
+/* the most shared memory a block may have (bytes): the device's opt-in limit, at most 99 KB (what the kernels are planned for:
+   NVIDIA's since Ampere; an AMD GPU has 64 KB); 99 KB on mcuda's CPU emulator */
+int nwc_gpu_smem(void);
 
 /* jit.c */
 enum { BK_REF, BK_CPU, BK_GPU };

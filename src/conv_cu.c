@@ -95,7 +95,7 @@ static int plan_ok(const dplan *c)
         return c->smem <= 227 * 1024 && c->ST >= 2 && c->ST <= 6 && (c->TZ == 1 || c->TZ == 2 || c->TZ == 4) && (!c->qo || c->qo == ST_BF16 || c->Co > 32);
     if ((c->sq && !c->mx) || (c->tp && (c->mx != 2 || c->CK != 32)) || (c->sp && (c->CK % 32 || c->wg || !c->bf || (c->mx && (c->CK != 64 || c->tp || c->f8 || c->w4))))) return 0;
     if (c->msk && !c->wg && (c->mblk % c->TZ || c->TY != 8 || c->TX != 8)) return 0;   /* (block sparsity: a tile within a block) */
-    if (c->smem > 99 * 1024 || c->nthr > 1024 || c->nthr < 32 || c->ST < 1 || c->ST > 2 || c->MB < 1 || c->MB > 4) return 0;
+    if (c->smem > nwc_gpu_smem() || c->nthr > 1024 || c->nthr < 32 || c->ST < 1 || c->ST > 2 || c->MB < 1 || c->MB > 4) return 0;
     /* a stored output: each block of channels (32, or all of them up to 32) within one warp's tiles */
     if (c->qo && c->qo != ST_BF16 && !c->wg && !((c->Co > 32 && c->BM % 32 == 0 && c->MT % 2 == 0) || (c->WM == 1 && c->cbm == 1))) return 0;
     if (c->wino)
@@ -378,6 +378,15 @@ static void plan(const kern *k, dplan *c)
         if (c->smem < e) c->smem = e;
     }
     if (k->kind == K_CONV && k->nst && !c->wg && c->smem < stats_smem(k, c)) c->smem = stats_smem(k, c);   /* (the block's exact sums: stats_init) */
+    /* less shared memory a block than the tiles were planned for (an AMD GPU's 64 KB): tiles half as deep */
+    if (k->kind == K_CONV && !dv[0] && !c->wgq && c->TZ > 1 && c->smem > (size_t)nwc_gpu_smem()) {
+        kern t = *k;
+        dplan v;
+        t.dv[0] = c->TZ / 2;
+        plan(&t, &v);
+        if (v.smem < c->smem) *c = v;
+        return;
+    }
     /* experiments: NWC_DCV="d0,d1,..,d8" a variant for every conv kernel that has none (ignored where it does not fit) */
     const char *ov = getenv("NWC_DCV");
     int any = 0;
