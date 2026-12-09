@@ -616,7 +616,7 @@ static int hand(eg *g, void *ctx)
 }
 
 /* ---- cost ---- */
-typedef struct { double bw, rate, launch; int gpu; } roof;
+typedef struct { double bw, rate, launch, kappa; int gpu; } roof;
 static roof R0;
 static void roof_init(void)
 {
@@ -625,6 +625,15 @@ static void roof_init(void)
     const char *gm = getenv("NWC_GEMM");
     R0.bw = bw, R0.rate = gm && !strcmp(gm, "bf16") ? r[1] : r[0], R0.gpu = nwc_backend() == BK_GPU;
     R0.launch = R0.gpu ? 4e-6 : 2e-6;   /* (a kernel's launch and tail on a replayed CUDA graph; a CPU kernel's fork / join) */
+    R0.kappa = envf("NWC_GRAPHOPT_KAPPA", 3);
+}
+/* a kernel's time: memory-bound kernels on the bandwidth; a conv or GEMM its MACs plus kappa x its operand bytes. Measured
+   (RTX 5060 Ti, docs/graphopt.md): a direct conv does not hide operand traffic behind its MACs, each fused operand input is
+   loaded through its staging at a fraction of DRAM bandwidth; a rewrite that moved one more buffer into a conv's operand
+   cost it 3-6x the bytes' DRAM time. max(bytes, MACs) called those rewrites wins, and they were not */
+static double ktime(double bytes, double macs)
+{
+    return macs > 0 ? macs / R0.rate + R0.kappa * bytes / R0.bw : bytes / R0.bw;
 }
 static int kernel_op(int op) { return op == OP_SUM || op == OP_AMAX || op == OP_MATMUL || op >= OP_CONV || op == OP_GATHER || op == OP_SCATTER_ADD; }
 static int is_ew(int op) { return op >= OP_NEG && op <= OP_WHERE; }
@@ -659,7 +668,7 @@ static double own(eg *g, const enode *n)
         return 1e-13 * (double)numel_c(o) + 1e-12;
     double by = bytes_c(o);
     for (int i = 0; i < n->nin; i++) by += bytes_c(C(g, n->ch[i]));
-    const double t = fmax(by / R0.bw, macs_of(g, n) / R0.rate);
+    const double t = ktime(by, macs_of(g, n));
     return t + R0.launch;
 }
 
@@ -796,7 +805,7 @@ static double dag_cost(eg *g, const int *choice, int nr, const int *roots, int *
             for (int r = 0; r < nr; r++) root |= eg_find(g, roots[r]) == c;
             if (!root) { mat[c] = 0; continue; }   /* (recomputed in its users) */
         }
-        total += fmax(by / R0.bw, macs_of(g, n) / R0.rate) + R0.launch;
+        total += ktime(by, macs_of(g, n)) + R0.launch;
         nk++;
     }
     free(seen), free(st), free(ord), free(stk), free(users), free(mat);
@@ -1148,6 +1157,7 @@ static plan *plan_read(const char *path, int nr)
 }
 
 /* ---- the roofline cost of the real lowering ---- */
+static size_t mem0;   /* (the original's memory, the first lowered) */
 static double lowered_cost(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int *nk)
 {
     char *key = nwc_graph_key(nr, roots, kinds, targets, nwc_backend());
@@ -1156,11 +1166,16 @@ static double lowered_cost(int nr, nt_node *const *roots, const int *kinds, nt_n
     double t = 0;
     for (int i = 0; i < p->nk; i++) {
         const kern *k = &p->k[i];
-        const double rate = k->rbf ? R0.rate : R0.rate;
-        t += fmax(k->rbytes / R0.bw, k->rmacs / rate) + R0.launch;
+        t += ktime(k->rbytes, k->rmacs) + R0.launch;
     }
     if (nk) *nk = p->nk;
+    /* the memory planner's arena: a rewrite that needs more memory is refused (nets run near the device's memory;
+       the original sets the bound) */
+    nwc_plan(p);
+    const size_t mem = p->arena_bytes + p->host_bytes;
     nwc_plan_free(p), nwc_prog_free(p);
+    if (!mem0) mem0 = mem;
+    else if ((double)mem > (double)mem0 * 1.01) t = INFINITY;
     return t;
 }
 
@@ -1236,7 +1251,7 @@ static plan *optimise(int nr, nt_node *const *roots, const int *kinds, nt_node *
     const int n0 = g->nn;
     g->maxnodes = (int)envf("NWC_GRAPHOPT_NODES", 6) * n0 + 2000;
     const grule *R;
-    const int ng = gp_rules(&R);
+    const int ng = envf("NWC_GRAPHOPT_GEN", 1) > 0 ? gp_rules(&R) : (gp_rules(&R), 0);   /* (0: the hand rules only) */
     hctx H = {0};
     hand_on(&H);
     egstats S = {0};
@@ -1275,6 +1290,7 @@ static plan *optimise(int nr, nt_node *const *roots, const int *kinds, nt_node *
         /* the real lowering decides (lower.c's fusion, which the model only approximates): the extraction lowered, then
            backward elimination of the rules it used, each banned in turn and the extraction redone, while one helps */
         int k0, k1;
+        mem0 = 0;
         const double l0 = lowered_cost(nr, roots, kinds, targets, &k0);
         p = make_plan(g, bch, nr, rc, &im);
         replay(p, nr, nr2);
@@ -1307,13 +1323,19 @@ static plan *optimise(int nr, nt_node *const *roots, const int *kinds, nt_node *
         if (!p->nn) plan_free(p), p = nullptr;
         else if (nwc_graphopt_mode() == 2 && nwc_backend() == BK_GPU) {   /* search: timed on the device */
             replay(p, nr, nr2);
-            jprog *a = nwc_jit_trial(nr, roots, kinds, targets), *b = nwc_jit_trial(nr, nr2, kinds, targets);
-            double ta = INFINITY, tb = INFINITY;
-            for (int i = 0; i < 3; i++) ta = fmin(ta, nwc_jit_time(a, nr, roots)), tb = fmin(tb, nwc_jit_time(b, nr, nr2));
-            nwc_jit_drop(a), nwc_jit_drop(b);
+            double ta = INFINITY, tb = INFINITY;   /* (one program at a time: two arenas may not fit) */
+            jprog *a = nwc_jit_trial(nr, roots, kinds, targets);
+            for (int i = 0; i < 3; i++) ta = fmin(ta, nwc_jit_time(a, nr, roots));
+            nwc_jit_drop(a);
+            jprog *b = nwc_jit_trial(nr, nr2, kinds, targets);
+            for (int i = 0; i < 3; i++) tb = fmin(tb, nwc_jit_time(b, nr, nr2));
+            nwc_jit_drop(b);
+            a = nwc_jit_trial(nr, roots, kinds, targets);   /* (again: a shared GPU's drift) */
+            for (int i = 0; i < 3; i++) ta = fmin(ta, nwc_jit_time(a, nr, roots));
+            nwc_jit_drop(a);
             o += snprintf(rep + o, sizeof rep - (size_t)o, "; timed %.3f -> %.3f ms", ta * 1e3, tb * 1e3);
             if (!(tb < ta * 0.99)) plan_free(p), p = nullptr;
-        } else if (!(l1 < l0 * (1 - 2e-3))) plan_free(p), p = nullptr;
+        } else if (!(l1 < l0 * (1 - envf("NWC_GRAPHOPT_MIN", 0.01)))) plan_free(p), p = nullptr;
     }
     free(nr2), free(bch), free(xch);
     if (p) {
@@ -1346,8 +1368,8 @@ nt_node **nwc_graphopt_roots(int nr, nt_node *const *roots, const int *kinds, nt
     memcpy(r, roots, (size_t)nr * sizeof *r);
     char knobs[256];
     const grule *R_;
-    snprintf(knobs, sizeof knobs, ";graphopt v1 r%d %d %s %s %s %s %s %s", gp_rules(&R_), nwc_graphopt_mode(), getenv("NWC_GRAPHOPT_EXACT") ? getenv("NWC_GRAPHOPT_EXACT") : "",
-             getenv("NWC_GRAPHOPT_ALGO") ? getenv("NWC_GRAPHOPT_ALGO") : "", getenv("NWC_GRAPHOPT_OFF") ? getenv("NWC_GRAPHOPT_OFF") : "",
+    snprintf(knobs, sizeof knobs, ";graphopt v1 r%d %d %s %s %s %s %s %s %s", gp_rules(&R_), nwc_graphopt_mode(), getenv("NWC_GRAPHOPT_EXACT") ? getenv("NWC_GRAPHOPT_EXACT") : "",
+             getenv("NWC_GRAPHOPT_ALGO") ? getenv("NWC_GRAPHOPT_ALGO") : "", getenv("NWC_GRAPHOPT_OFF") ? getenv("NWC_GRAPHOPT_OFF") : "", getenv("NWC_GRAPHOPT_GEN") ? getenv("NWC_GRAPHOPT_GEN") : "",
              getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "", getenv("NWC_ACT") ? getenv("NWC_ACT") : "", getenv("NWC_PREC") ? getenv("NWC_PREC") : "");
     imap im = step_index();
     const uint64_t h = fingerprint(&im, nr, roots, kinds, targets, knobs);
