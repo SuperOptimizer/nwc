@@ -726,6 +726,7 @@ static void emit_fwd8(sbuf *b, const jprog *p, int ki, const aplan *c)
    FMA floor.) ---- */
 static void stage32(sbuf *b, const kern *k, int root, const char *dst, int st, int R, int c4, int cols, const char *r0, int64_t n,
                     const char *rv, const char *cv, int tr, int nt, int ind);
+static void mm_stx(sbuf *b, const char *acc, const char *at, int sat, const char *bt, int sbt, int c4, int tx, int nj);
 static void emit_fwd32(sbuf *b, const jprog *p, int ki, const splan *c)
 {
     const kern *k = &p->k[ki];
@@ -755,15 +756,7 @@ static void emit_fwd32(sbuf *b, const jprog *p, int ki, const splan *c)
     static const char xyzw[] = "xyzw";
     for (int i = 0; i < 4; i++) sb(b, "        float s%d_0 = 0.f, s%d_1 = 0.f, s%d_2 = 0.f, s%d_3 = 0.f;\n", i, i, i, i);
     /* 4 head columns at a time: q rows ty * 4 + i, keys tx + 16 j */
-    sb(b, "        for (int kk = 0; kk < %d; kk += 4) {\n", c->D4);
-    for (int j = 0; j < 4; j++) sb(b, "            const float4 k%d = *(const float4 *)(kt + (tx + %d) * %d + kk);\n", j, 16 * j, c->KS);
-    for (int u = 0; u < 4; u++) {
-        sb(b, "            { const float4 qa = *(const float4 *)(qt + (kk + %d) * %d + ty * 4);\n", u, c->QS);
-        for (int i = 0; i < 4; i++)
-            for (int j = 0; j < 4; j++) sb(b, "              s%d_%d = fmaf(qa.%c, k%d.%c, s%d_%d);\n", i, j, xyzw[i], j, xyzw[u], i, j);
-        sb(b, "            }\n");
-    }
-    sb(b, "        }\n");
+    mm_stx(b, "s", "qt", c->QS, "kt", c->KS, c->D4, 16, 4);
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++) {
             sb(b, "        {\n            const int64_t v1 = i0 + ty * 4 + %d, v2 = j0 + tx + %d;\n            float x = s%d_%d * %af;\n            if (", i, 16 * j,
@@ -790,15 +783,9 @@ static void emit_fwd32(sbuf *b, const jprog *p, int ki, const splan *c)
     sb(b, "        __syncthreads();\n");   /* (every k read before P overwrites it) */
     for (int j = 0; j < 4; j++)
         sb(b, "        *(float4 *)(pt + (tx + %d) * %d + ty * 4) = make_float4(s0_%d, s1_%d, s2_%d, s3_%d);\n", 16 * j, c->PS, j, j, j, j);
-    sb(b, "        __syncthreads();\n        for (int kk = 0; kk < 64; kk += 4) {\n");
-    for (int u = 0; u < 4; u++) sb(b, "            const float4 p%d = *(const float4 *)(pt + (kk + %d) * %d + ty * 4);\n", u, u, c->PS);
-    for (int j = 0; j < c->NJ; j++) {
-        sb(b, "            { const float4 vv = *(const float4 *)(vs + (tx + %d) * %d + kk);\n", 16 * j, c->VS);
-        for (int u = 0; u < 4; u++)
-            for (int i = 0; i < 4; i++) sb(b, "              o%d_%d = fmaf(p%d.%c, vv.%c, o%d_%d);\n", i, j, u, xyzw[i], xyzw[u], i, j);
-        sb(b, "            }\n");
-    }
-    sb(b, "        }\n    }\n");
+    sb(b, "        __syncthreads();\n");
+    mm_stx(b, "o", "pt", c->PS, "vs", c->VS, 64, 16, c->NJ);
+    sb(b, "    }\n");
     sb(b, "    float *const y = b%d + v0 * %lldll;\n", k->out, (long long)(c->Sq * (c->Dv + 1)));
     for (int i = 0; i < 4; i++) {
         sb(b, "    { float lv = l%d;\n", i);
@@ -909,24 +896,25 @@ static int unroll32(int dflt)
     const char *e = getenv("NWC_ATTN_SIMT_U");
     return e ? atoi(e) : dflt;
 }
-static void mm_st(sbuf *b, const char *acc, const char *at, const char *bt, int sbt, int c4, int tx)
+static void mm_stx(sbuf *b, const char *acc, const char *at, int sat, const char *bt, int sbt, int c4, int tx, int nj)
 {
     static const char xyzw[] = "xyzw";
     int uf = unroll32(4);
     while (uf > 1 && (c4 / 4) % uf) uf--;
     sb(b, "        for (int kk = 0; kk < %d; kk += %d) {\n", c4, 4 * uf);
     for (int s = 0; s < uf; s++) {
-        for (int j = 0; j < 4; j++)
+        for (int j = 0; j < nj; j++)
             sb(b, "            const float4 b%d_%d = *(const float4 *)(%s + (tx + %d) * %d + kk + %d);\n", s, j, bt, tx * j, sbt, 4 * s);
-        for (int u = 0; u < 4; u++) sb(b, "            const float4 a%d_%d = *(const float4 *)(%s + (kk + %d) * 68 + ty * 4);\n", s, u, at, 4 * s + u);
+        for (int u = 0; u < 4; u++) sb(b, "            const float4 a%d_%d = *(const float4 *)(%s + (kk + %d) * %d + ty * 4);\n", s, u, at, 4 * s + u, sat);
     }
     for (int s = 0; s < uf; s++)
         for (int u = 0; u < 4; u++)
             for (int i = 0; i < 4; i++)
-                for (int j = 0; j < 4; j++)
+                for (int j = 0; j < nj; j++)
                     sb(b, "            %s%d_%d = fmaf(a%d_%d.%c, b%d_%d.%c, %s%d_%d);\n", acc, i, j, s, u, xyzw[i], s, j, xyzw[u], acc, i, j);
     sb(b, "        }\n");
 }
+static void mm_st(sbuf *b, const char *acc, const char *at, const char *bt, int sbt, int c4, int tx) { mm_stx(b, acc, at, 68, bt, sbt, c4, tx, 4); }
 
 /* the columns of c4 a thread owns in the contiguous products: G0 full groups (tx * 4 + 4 TX g, 4 each), then where c4 leaves
    2 TX a half group (4 TX G0 + tx * 2, 2 each), else a guarded group of 4; their accumulators */
