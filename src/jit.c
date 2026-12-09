@@ -639,6 +639,11 @@ typedef struct {
     size_t shm[64];
     double tm[64];
     int ns, sl[256], fast;
+    /* the fastest of its last timed round's launch, kept apart: the next round's modules replace m[] as they compile (the
+       GPU kept warm with m[fast] under the old grid and block ran another variant's kernel out of bounds: error 700) */
+    struct __mcuda_module *wm;
+    unsigned wgrid[3], wblock[3];
+    size_t wshm;
     void *args[256];
     double bt, t0c;
     char *path, seen[64][128], kn[16];
@@ -836,7 +841,7 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
         if (cur < 0) {
             if (last >= 0 && wall() > idle + 0.05) {   /* (about every 50 ms: the GPU is kept warm, the workers barely shared) */
                 ctune *w = &T[last];
-                __mcuda_launch(w->m[w->fast], w->kn, w->grid[w->fast], w->block[w->fast], w->shm[w->fast], nullptr, w->args);
+                __mcuda_launch(w->wm, w->kn, w->wgrid, w->wblock, w->wshm, nullptr, w->args);
                 cudaDeviceSynchronize();
                 idle = wall();
             }
@@ -890,6 +895,8 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
             if (t->tm[c] < rbest) rbest = t->tm[c], pick = c;
         }
         t->fast = pick < 0 ? 0 : pick;
+        t->wm = t->m[t->fast], t->wshm = t->shm[t->fast];
+        memcpy(t->wgrid, t->grid[t->fast], sizeof t->wgrid), memcpy(t->wblock, t->block[t->fast], sizeof t->wblock);
         if (t->round == 0) t->bt = t0c;
         nwc_jt.tcl += nwc_wall() - jl0;
         t->round++;
