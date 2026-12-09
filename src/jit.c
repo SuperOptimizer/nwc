@@ -67,6 +67,13 @@ __attribute__((constructor)) static void precompile_child(void)
     if (!strcmp(sass, "own")) setenv("PX_FAST", "1", 0);
     if (!strcmp(sass, "full")) sass = "own";
     setenv("MCUDA_SASS", sass, 1);
+    /* mcuda's cache (the kernels' machine code, own SASS or ptxas's, keyed by the PTX, the device, the driver and the
+       run time's build) beside nwc's when NWC_CACHE names one: a shared NWC_CACHE (pods, checkouts) then shares both */
+    if (getenv("NWC_CACHE") && !getenv("MCUDA_CACHE")) {
+        char mp[1200];
+        snprintf(mp, sizeof mp, "%s/mcudahw", nwc_cache_dir());
+        setenv("MCUDA_CACHE", mp, 0);
+    }
     if (!getenv("MCUDA_SASS_FALLBACKS")) {
         char fp[1200];
         snprintf(fp, sizeof fp, "%s/sass-fallbacks.log", nwc_cache_dir());

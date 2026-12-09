@@ -205,7 +205,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_BACKEND` | `ref`, `cpu` (default), `gpu` |
 | `MCUDA_BACKEND` | mcuda's: `gpu` errors if no driver, `cpu` forces the emulator (set `LD_LIBRARY_PATH=/usr/lib/wsl/lib` on WSL) |
 | `NWC_MCC` | path of the `mcc` the JIT runs (default `~/.local/mcc/mcc`) |
-| `NWC_CACHE` | compile / tune / schedule cache directory |
+| `NWC_CACHE` | compile / tune / schedule cache directory; when set, mcuda's cache of the kernels' machine code (own SASS or ptxas) is `<cache>/mcudahw` unless `MCUDA_CACHE` says otherwise, so one shared directory serves both |
 | `NWC_CUDA_ARCH` | mcc flag for the target, e.g. `--cuda-arch=890`; default the device's (`--cuda-arch=1200a` on an RTX 50xx) |
 | `NWC_KEEP_SOURCE=1` | keep the generated C / .cu in the cache |
 | `NWC_JIT_VERBOSE` | show mcuda's per-kernel compile messages |
