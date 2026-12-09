@@ -1169,6 +1169,7 @@ static int discover(const float *band, const float *nxyz, const float *emb, cons
     return nk;
 }
 
+void nwc_jit_reset(void);   /* (src/jit.h: drops the compiled programs and their arenas, the parameters kept) */
 static double now(void)
 {
     struct timespec t;
@@ -1295,6 +1296,7 @@ int main(int argc, char **argv)
             writef(out, "sheets.f32", sh, 45 * M);
         }
         free(eb), free(en), free(ee), free(ep);
+        nwc_jit_reset();   /* (the encode-only program and its arena dropped: the step's own plans for the whole GPU) */
     }
 
     /* training targets (ref_winding.py --train), else made from the inputs */
