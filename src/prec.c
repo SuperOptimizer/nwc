@@ -801,7 +801,7 @@ static char *rules(int nr, nt_node *const *roots, const int *kinds, const site *
 }
 static void knobs_of(char *knobs, size_t n)
 {
-    snprintf(knobs, n, ";prec2 %c%g %g %g %d r%d %s %s %s", pick_bits() ? 'b' : 't', envf("NWC_PREC_PERTURB", 1), envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
+    snprintf(knobs, n, ";prec3 %c%g %g %g %d r%d %s %s %s", pick_bits() ? 'b' : 't', envf("NWC_PREC_PERTURB", 1), envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
              (int)envf("NWC_PREC_REPEAT", 2), getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
              getenv("NWC_PREC_PROTECT") ? getenv("NWC_PREC_PROTECT") : "");
 }
