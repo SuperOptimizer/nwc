@@ -180,7 +180,7 @@ NWC_TEST_F(jit_train_gpu, NWC_T_QUICK);
 static int tc_case(const char *prec, double tol)
 {
     setenv("NWC_GEMM", prec, 1);
-    enum { M = 70, K = 130, N = 90 };
+    enum { M = 70, K = 136, N = 90 };   /* (K a multiple of 8: the tcgen05 GEMM reads A straight from its slot) */
     static float a[M * K], bm[K * N], x[2 * 6 * 12 * 11 * 10], w[16 * 6 * 27];
     for (int i = 0; i < M * K; i++) a[i] = (float)sin(i * 0.731);
     for (int i = 0; i < K * N; i++) bm[i] = (float)cos(i * 0.377);
@@ -237,7 +237,16 @@ static int tc_case(const char *prec, double tol)
 static int test_jit_tensorcore(void)
 {
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
-    return tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2);
+    int r = tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2);
+    if (nwc_gpu_has(GPU_TC5)) {   /* sm_100a / sm_103a: the bf16 GEMMs on tcgen05 alone */
+        setenv("NWC_TC5", "1", 1);
+        r |= tc_case("bf16", 1.5e-2);
+        setenv("NWC_TC5D", "0", 1);   /* every operand element by element */
+        r |= tc_case("bf16", 1.5e-2);
+        unsetenv("NWC_TC5D");
+        unsetenv("NWC_TC5");
+    }
+    return r;
 }
 NWC_TEST_F(jit_tensorcore, NWC_T_QUICK);
 /* a GEMM of more row tiles than gridDim.y holds (65535; vwt / villawind's token x batch matmuls): the grid folded into x.
@@ -353,3 +362,57 @@ static int test_search_inputs(void)
     return !(err <= 5e-2 * mx);
 }
 NWC_TEST_F(search_inputs, NWC_T_QUICK | NWC_T_PLAIN | NWC_T_TUNE);
+
+/* the tcgen05 conv (sm_100a / sm_103a) against the mma.sync one, under stored activations (NWC_ACT act): a conv, then a conv of
+   its ReLU (the second reads a channels-last stored slot: 16-byte copies), with their gradients; ragged channels (C1 of a
+   128-channel block) and voxel tiles. bf16: kind::f16; fp8: e4m3 on kind::mxf8f6f4; mx4: e2m1 on kind::mxf4 (32-channel blocks:
+   C1 a multiple of 32) */
+static int tc5conv_case(const char *act, int C1, double tol)
+{
+    enum { C0 = 16, NX = 2 * C0 * 9 * 10 * 11, CM = 96 };
+    static float x[NX], w0[CM * C0 * 27], w1[C0 * CM * 27], o[2][NX + CM * C0 * 27 + C0 * CM * 27 + NX];
+    for (int i = 0; i < NX; i++) x[i] = (float)sin(i * 0.123);
+    for (int i = 0; i < C1 * C0 * 27; i++) w0[i] = (float)cos(i * 0.917) * 0.2f, w1[i] = (float)sin(i * 0.571) * 0.1f;
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_ACT", act, 1), setenv("NWC_DCONV_ANY", "1", 1);   /* (direct convs at this size) */
+    int64_t len[4];
+    for (int pass = 0; pass < 2; pass++) {
+        setenv("NWC_TC5", pass ? "1" : "0", 1);
+        nwc_set_backend(BK_GPU);
+        nt W0 = nt_param("w0", 5, (int64_t[]){C1, C0, 3, 3, 3}), W1 = nt_param("w1", 5, (int64_t[]){C0, C1, 3, 3, 3});
+        nt_param_set(W0, w0), nt_param_set(W1, w1);
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 5, (int64_t[]){2, C0, 9, 10, 11}, x);
+        nt h = nt_conv(X, W0, nullptr, (int[]){1, 1, 1}, nullptr, 1);
+        nt y = nt_conv(nt_relu(h), W1, nullptr, (int[]){1, 1, 1}, nullptr, 1), g[3];
+        nt_grad(nt_sum_all(nt_square(y)), 3, (nt[]){W0, W1, X}, g);
+        float *q = o[pass];
+        nt r[4] = {y, g[0], g[1], g[2]};
+        for (int i = 0; i < 4; i++) nt_out(r[i], q), len[i] = nt_numel(r[i]), q += len[i];
+        nt_step_end();
+        nt_free_all();
+    }
+    unsetenv("NWC_TC5"), unsetenv("NWC_ACT"), unsetenv("NWC_GEMM"), unsetenv("NWC_DCONV_ANY");
+    nwc_set_backend(BK_CPU);
+    const char *what[4] = {"conv", "weight grad 0", "weight grad 1", "data grad"};
+    int64_t off = 0;
+    int bad = 0;
+    for (int t = 0; t < 4; t++) {
+        double mx = 0, err = 0;
+        for (int64_t i = 0; i < len[t]; i++) {
+            const double v = fabs(o[0][off + i]), e = fabs(o[0][off + i] - o[1][off + i]);
+            mx = v > mx ? v : mx;
+            err = fp_le(e, err) ? err : e;
+        }
+        const int ok = mx > 0 && fp_le(err, tol * mx);
+        printf("  %-4s %-14s max error / scale %.1e %s\n", act, what[t], err / mx, ok ? "ok" : "FAIL");
+        bad |= !ok;
+        off += len[t];
+    }
+    return bad;
+}
+static int test_jit_tc5conv(void)
+{
+    if (!have_gpu() || !nwc_gpu_has(GPU_TC5)) return printf("  no sm_100a / sm_103a GPU\n"), NWC_SKIP;
+    return tc5conv_case("bf16", 72, 2e-2) | tc5conv_case("fp8", 96, 2e-2);
+}
+NWC_TEST_F(jit_tc5conv, NWC_T_PLAIN | NWC_T_HW);   /* (it sets NWC_ACT itself) */

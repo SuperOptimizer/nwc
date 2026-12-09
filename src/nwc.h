@@ -184,6 +184,8 @@ enum {
     NWC_T_QUICK = 4,   /* in `nwc test --quick`, the inner-loop tier */
     NWC_T_PLAIN = 8,   /* runs with NWC_ACT* unset whatever the suite's mode (inherently f32: grad's finite differences);
                           NWC_TEST_NOPLAIN=1 runs it in the mode anyway */
+    NWC_T_HW = 16,     /* needs a GPU feature only some have (tcgen05: sm_100a / sm_103a): its skip elsewhere is not a failure
+                          under NWC_TEST_REQUIRE_GPU */
 };
 typedef struct { const char *name; int (*fn)(void); int flags; const char *file; } nwc_test;   /* file: its area (`nwc test --area`) */
 #define NWC_TEST_F(n, f) __attribute__((used, section("nwc_tests"))) static const nwc_test nwc_test_##n = {#n, test_##n, f, __FILE__}

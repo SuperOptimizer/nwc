@@ -499,7 +499,7 @@ static int op_ord(const kern *k, int root, int rv, int64_t rext, int dflt)
    the largest tile that still gives every SM two blocks, else the smallest */
 /* the largest tile area the heuristic takes (timed on an RTX 5060 Ti: 64x128 bf16 tiles 1.3-1.5x faster than 128x128 on
    1024-1280 x 1024-5184 products, 64x64 f32 ones 1.5x faster than 128x128) */
-static int gcap(const gcfg *c) { return c->prec == GP_F32 ? 64 * 64 : 64 * 128; }
+static int gcap(const gcfg *c) { return c->prec == GP_F32 ? 64 * 64 : c->prec == GP_TC5 ? 128 * 256 : 64 * 128; }
 static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
 {
     int best = -1;
@@ -700,7 +700,7 @@ static void tune(jprog *p, void **scratch)
                         g->cand[c].bk, g->cand[c].split, (int)g->cand[c].prec, grid[0], grid[1], grid[2]);
             for (int r = 0; r < 4; r++) {
                 const double t0 = wall();
-                if (__mcuda_launch(m, names[c], grid, block, 0, nullptr, args)) { cudaGetLastError(), t = 1e30; break; }
+                if (__mcuda_launch(m, names[c], grid, block, nwc_gemm_shm(&g->cand[c]), nullptr, args)) { cudaGetLastError(), t = 1e30; break; }
                 ck(cudaDeviceSynchronize(), "tune");
                 const double dt = wall() - t0;
                 if (r && dt < t) t = dt;   /* the first run loads the kernel */
@@ -1239,7 +1239,7 @@ static void build(jprog *p)
         for (int i = 0; i < p->nk; i++)
             if (p->k[i].kind == K_CONV && !p->k[i].dc[0])
                 for (int j = 0; j < p->nk; j++)
-                    if (p->k[j].kind == K_CONVW && p->k[j].out == p->k[i].aux) p->k[j].wino = nwc_conv_wino(&p->k[i]) ? 2 : 1;
+                    if (p->k[j].kind == K_CONVW && p->k[j].out == p->k[i].aux) p->k[j].wino = nwc_conv_pack(&p->k[i]);
         /* in parts, each a module of its own: mcc (one core) runs on them side by side. A part ends at 64 kernels or 128 KB of
            kernel source (a fixed size, so that the parts and their place in mcc's cache do not depend on the machine) */
         const double je0 = nwc_wall();
@@ -1325,7 +1325,7 @@ static void prof_desc(const jprog *p, int ki, profent *e)
                  (int)p->slot[k->out].dt == ST_BF16 ? "store-bf16" : (int)p->slot[k->out].dt == ST_MX8 ? "store-fp8" : "store-mx4", (long long)w, (long long)r);
     }
     e->bytes = k->rbytes, e->macs = k->rmacs;
-    e->bf = k->kind == K_CONV ? k->rbf : k->kind == K_ATTN ? nwc_attn_tc(k) : k->kind == K_GEMM && p->cfg ? p->cfg[ki].prec == GP_BF16 : 0;
+    e->bf = k->kind == K_CONV ? k->rbf : k->kind == K_ATTN ? nwc_attn_tc(k) : k->kind == K_GEMM && p->cfg ? (p->cfg[ki].prec == GP_BF16 || p->cfg[ki].prec == GP_TC5) : 0;
 }
 static void prof_note(const jprog *p, int k, double t)
 {
@@ -1438,6 +1438,7 @@ static double mac_rate(int bf, const char *name)
 {
     const int a = nwc_gpu_arch(), pro = !strstr(name, "GeForce") && !strstr(name, "TITAN");
     if (a >= 1200) return bf == 2 ? 1024 : bf ? 256 : 128;
+    if (a >= 1000) return bf == 2 ? 8192 : bf ? 4096 : 128;   /* sm_100 / sm_103 (B200, B300): tcgen05's dense rates */
     if (a == 800) return bf ? 1024 : 64;
     const double r = pro ? 512 : 256;
     return bf == 2 ? (a >= 890 ? 2 * r : r) : bf ? r : 128;
@@ -1615,6 +1616,7 @@ static void plan_gpu(jprog *p)
             work = 0;
         } else if (k->kind == K_GEMM) {
             nwc_gemm_grid(k, &p->cfg[i], l->grid, l->block);
+            l->shm = nwc_gemm_shm(&p->cfg[i]);
             if (nwc_gemm_fin(k, &p->cfg[i])) {   /* (its splits' sum: emit.c emit_cu_gemm_fin) */
                 l->fname = kfname(i);
                 l->fgrid[0] = (unsigned)((k->gb * k->gm * k->gn + 255) / 256), l->fgrid[1] = l->fgrid[2] = 1;
@@ -2082,7 +2084,7 @@ uint64_t nwc_prog_sig(const jprog *p)
         kern t = *k;   /* a conv's default plan Winograd or not (SC_DIRECT changes the program only where it is) */
         memset(t.dv, 0, sizeof t.dv);
         const int64_t v[10] = {k->kind, k->out, k->dfma, k->dmx + 16 * k->dsp + 256 * k->w8, k->nst, k->p.n, k->root, k->rank, k->nxo,
-                               k->kind == K_CONV && nwc_conv_wino(&t)};
+                               k->kind == K_CONV ? nwc_conv_pack(&t) : 0};
         for (int j = 0; j < 10; j++) h = (h ^ (uint64_t)v[j]) * 1099511628211ull;
     }
     for (int s = 0; s < p->nslot; s++) {

@@ -188,8 +188,8 @@ static int run_tests(int argc, char **argv)
     if (list) {
         for (int i = 0; i < nr; i++) {
             char a[64];
-            printf("%-24s %-8s%s%s%s%s\n", R[i].t->name, area_of(R[i].t->file, a, sizeof a), R[i].t->flags & NWC_T_QUICK ? " quick" : "",
-                   R[i].t->flags & NWC_T_SOLO ? " solo" : "", R[i].t->flags & NWC_T_TUNE ? " tune" : "", R[i].t->flags & NWC_T_PLAIN ? " plain" : "");
+            printf("%-24s %-8s%s%s%s%s%s\n", R[i].t->name, area_of(R[i].t->file, a, sizeof a), R[i].t->flags & NWC_T_QUICK ? " quick" : "",
+                   R[i].t->flags & NWC_T_SOLO ? " solo" : "", R[i].t->flags & NWC_T_TUNE ? " tune" : "", R[i].t->flags & NWC_T_PLAIN ? " plain" : "", R[i].t->flags & NWC_T_HW ? " hw" : "");
         }
         return 0;
     }
@@ -297,7 +297,7 @@ static int run_tests(int argc, char **argv)
     /* NWC_TEST_REQUIRE_GPU=1 (testmodes.sh, podtest.sh): a skip on the GPU is a failure (the GPU suites skip nothing) */
     const int req = rg && strcmp(rg, "0");
     for (int i = 0; i < ran; i++) {
-        if (req && X[i].done && X[i].rc == NWC_SKIP) printf("%s: skipped under NWC_TEST_REQUIRE_GPU=1: FAIL\n", R[i].t->name), X[i].rc = 1;
+        if (req && X[i].done && X[i].rc == NWC_SKIP && !(R[i].t->flags & NWC_T_HW)) printf("%s: skipped under NWC_TEST_REQUIRE_GPU=1: FAIL\n", R[i].t->name), X[i].rc = 1;
         if (!X[i].done || (X[i].rc && X[i].rc != NWC_SKIP)) fail++;
         else if (X[i].rc == NWC_SKIP) skip++;
         const nwc_jt_t *j = &X[i].jt;

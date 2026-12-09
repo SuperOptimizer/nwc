@@ -49,7 +49,7 @@ const char *nwc_cuda_arch_flag(void)
 int nwc_gpu_has(int x)
 {
     const int a = nwc_gpu_arch();
-    return x == GPU_MXMMA ? a >= 1200 && a < 1300 : x == GPU_F4CVT ? a >= 1000 : a >= 890;
+    return x == GPU_MXMMA ? a >= 1200 && a < 1300 : x == GPU_F4CVT ? a >= 1000 : x == GPU_TC5 ? a >= 1000 && a < 1100 : a >= 890;
 }
 
 static const char *mcc_path(void)

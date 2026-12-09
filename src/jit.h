@@ -159,7 +159,7 @@ typedef struct {
 } kern;
 
 /* a GEMM schedule (emit.c): the GPU tile and the instruction it computes with */
-typedef enum { GP_F32, GP_TF32, GP_BF16 } gprec;
+typedef enum { GP_F32, GP_TF32, GP_BF16, GP_TC5 } gprec;   /* GP_TC5: bf16 on tcgen05 (sm_100a / sm_103a) */
 typedef struct { int bm, bn, bk, tm, tn, aord, bord; gprec prec; int split; } gcfg;   /* aord / bord: 1 loads along k first;
                                                                                          split: k ranges added atomically */
 
@@ -264,6 +264,7 @@ char *nwc_emit_cu_conv(const jprog *, int ki, const char *name);   /* name: null
 int nwc_conv_params(const kern *, int vals[NWC_DV][8]);           /* the tuner's values of each variant parameter (kern dv) */
 int nwc_conv_variant(const kern *, const int dv[NWC_DV], char *sig, size_t n);   /* 0: no such plan; else its signature */
 extern int nwc_conv_cands_done;   /* NWC_CONV_CANDS=1: the convs' candidates compiled so far (jit.c nwc_conv_cands_cc) */
+int nwc_conv_pack(const kern *);                                  /* CONV: its weights' packing (1 direct, 2 Winograd, 3 tcgen05) */
 int nwc_conv_wino(const kern *);                                  /* CONV: its plan is Winograd F(2,3) */
 void nwc_conv_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem, int *zero);
 int64_t nwc_conv_chunks(const kern *);
@@ -273,6 +274,7 @@ int64_t nwc_conv_wgq_bytes(const kern *);   /* the mxf4 weight gradient's CONVW:
 int nwc_sms(void);   /* the device's SMs (conv_cu.c) */
 int64_t nwc_gemm_tiles(const kern *, const gcfg *);   /* a GEMM's output tiles under a schedule (emit.c) */
 int nwc_gemm_fin(const kern *, const gcfg *);         /* split-K, deterministic: its sums by a kernel after it, k<i>_f */
+unsigned nwc_gemm_shm(const gcfg *);   /* a GEMM schedule's dynamic shared bytes (emit.c) */
 int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weights' elements and type */
 /* attn_cu.c: the flash-attention kernels on the tensor cores (NWC_GEMM=bf16), their launch shape */
 int nwc_attn_tc(const kern *);                                  /* 0: the scalar kernel of emit.c */
@@ -294,7 +296,7 @@ const char *nwc_mcc_path(void);
    number, else device 0's; 1200 on mcuda's CPU emulator. Gates what the kernels use (nwc_gpu_has) */
 int nwc_gpu_arch(void);
 const char *nwc_cuda_arch_flag(void);   /* mcc's --cuda-arch=N[a] for it (NWC_CUDA_ARCH verbatim if set) */
-enum { GPU_MXMMA, GPU_F8MMA, GPU_F8CVT, GPU_F4CVT };
+enum { GPU_MXMMA, GPU_F8MMA, GPU_F8CVT, GPU_F4CVT, GPU_TC5 };
 int nwc_gpu_has(int feature);   /* block-scaled mma (sm_120a); fp8 mma, fp8 conversions (sm_89+); fp4 conversions (sm_100a+) */
 
 /* jit.c */
