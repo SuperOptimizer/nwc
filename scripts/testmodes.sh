@@ -26,7 +26,7 @@ for m in $(echo "$modes" | tr , ' '); do
     esac
     j=${NWC_TEST_J:-2}
     [ "$m" = cpu ] && j=${NWC_TEST_J_CPU:-0}
-    env NWC_TEST_REQUIRE_GPU=${NWC_TEST_REQUIRE_GPU:-1} $e NWC_TEST_J=$j "$nwc" test "$@" > "$out/t-$m.log" 2>&1 &
+    env NWC_TEST_REQUIRE_GPU=${NWC_TEST_REQUIRE_GPU:-1} MCUDA_BACKEND=${MCUDA_BACKEND:-gpu} $e NWC_TEST_J=$j "$nwc" test "$@" > "$out/t-$m.log" 2>&1 &
     pids="$pids $!:$m"
 done
 rc=0
