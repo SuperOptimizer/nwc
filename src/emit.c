@@ -1240,16 +1240,25 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         sb(b, "    if (j < J) {\n        const int64_t p = o;\n");
         unravel_vars(b, k, 0, k->rank, k->shape, "p", 8);
         emit_level(b, &L, 1, 8);
-        sb(b, "        for (int64_t s = (int64_t)blockIdx.x * J + j; s < %s; s += (int64_t)J * gridDim.x) {\n            const int64_t q = s * G + f;\n",
-           num('l', R / F));
-        if (k->rperm) sb(b, "            const int64_t qp = (int64_t)%s * %s + (int64_t)%s;\n", umod("(unsigned)q", k->rperm), num('l', k->red[0] / k->rperm),
-                         udiv("(unsigned)q", k->rperm));   /* (lower.c red_perm) */
-        unravel_vars(b, k, k->rank, k->rank + k->nred, k->red, k->rperm ? "qp" : "q", 12);
-        emit_level(b, &L, 2, 12);
-        for (int r = 0; r < NR; r++)
-            if (k->redop == R_SUM) sb(b, "            acc%d += t%d;\n", r, roots[r]);
-            else sb(b, "            acc%d = t%d > acc%d ? t%d : acc%d;\n", r, roots[r], r, roots[r], r);
-        sb(b, "        }\n    }\n");
+        /* (4 positions a trip, each in its own scope, in order: their loads in flight together; the same sums as one at a time) */
+        sb(b, "        const int64_t st = (int64_t)J * gridDim.x, se = %s;\n        int64_t s0 = (int64_t)blockIdx.x * J + j;\n", num('l', R / F));
+        for (int pass = 0; pass < 2; pass++) {
+            const int U = pass ? 1 : 4;
+            sb(b, "        for (; s0 + %d * st < se; s0 += %d * st) {\n", U - 1, U);
+            for (int u = 0; u < U; u++) {
+                sb(b, "          {\n            const int64_t q = (s0 + %d * st) * G + f;\n", u);
+                if (k->rperm) sb(b, "            const int64_t qp = (int64_t)%s * %s + (int64_t)%s;\n", umod("(unsigned)q", k->rperm), num('l', k->red[0] / k->rperm),
+                                 udiv("(unsigned)q", k->rperm));   /* (lower.c red_perm) */
+                unravel_vars(b, k, k->rank, k->rank + k->nred, k->red, k->rperm ? "qp" : "q", 12);
+                emit_level(b, &L, 2, 12);
+                for (int r = 0; r < NR; r++)
+                    if (k->redop == R_SUM) sb(b, "            acc%d += t%d;\n", r, roots[r]);
+                    else sb(b, "            acc%d = t%d > acc%d ? t%d : acc%d;\n", r, roots[r], r, roots[r], r);
+                sb(b, "          }\n");
+            }
+            sb(b, "        }\n");
+        }
+        sb(b, "    }\n");
         for (int r = 0; r < NR; r++) sb(b, "    sh[%d][threadIdx.x] = acc%d;\n", r, r);
         sb(b, "    __syncthreads();\n");
         /* the block's J G sums of an output in order, then (split) its row of partials and the last block's sum of the rows */
