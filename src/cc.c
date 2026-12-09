@@ -1,6 +1,7 @@
 /* Compiling generated source with mcc, through a content-addressed cache: ~/.cache/nwc/<hash>.so or .ptx (NWC_CACHE
    overrides the directory, NWC_MCC the compiler). The same source is compiled once, ever. */
 #include <errno.h>
+#include <stdarg.h>
 #include <sys/file.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -125,7 +126,7 @@ static int exists(const char *p)
 }
 
 /* one compile: its paths, and the mcc started on it (pid 0: already in the cache) */
-typedef struct { char out[1200], srcp[1300], tmp[1300]; pid_t pid; int cuda, lockfd, waiting; char *src; } ccjob;
+typedef struct { char out[1200], srcp[1300], tmp[1300]; pid_t pid; int cuda, lockfd, waiting; char *src; double t0; size_t len; } ccjob;
 /* Concurrent processes (workers of one run, test suites) share the cache. Writers never show a partial file: an output
    is made under a name of its own (pid, address) and rename(2)d into place, the source mcc reads has a name of its own
    too, and one process compiles a given key at a time: it holds flock(2) on <out>.lock (released by the kernel if it
@@ -136,6 +137,7 @@ static void cc_launch(ccjob *j, const char *src)
     const int cuda = j->cuda;
     snprintf(j->tmp, sizeof j->tmp, "%s.%d.%p.tmp", j->out, (int)getpid(), (void *)j);
     snprintf(j->srcp, sizeof j->srcp, "%s.%d.%p.%s", j->out, (int)getpid(), (void *)j, cuda ? "cu" : "c");
+    j->t0 = nwc_wall(), j->len = strlen(src);
     FILE *f = fopen(j->srcp, "w");
     if (!f || fputs(src, f) < 0 || fclose(f)) nwc_fail("cannot write %s", j->srcp);
     if (cuda) {
@@ -233,6 +235,7 @@ static void cc_publish(ccjob *j, int rc)
     }
     if (rc || !exists(j->tmp)) nwc_fail("mcc failed (%d) on %s", rc, j->srcp);
     if (rename(j->tmp, j->out)) nwc_fail("rename %s: %s", j->tmp, strerror(errno));
+    nwc_jit_log("mcc %s %zu %.3f %s", j->cuda ? "cu" : "c", j->len, nwc_wall() - j->t0, strrchr(j->out, '/') + 1);
     if (!getenv("NWC_KEEP_SOURCE")) unlink(j->srcp);
     cc_unlock(j);
 }
@@ -304,6 +307,23 @@ char *nwc_cc_poll(nwc_ccjob *a, int wait)
     char *out = strdup(a->j.out);
     free(a);
     return out;
+}
+
+/* NWC_JIT_LOG=file: a line appended for each compile (mcc here, the driver's in the workers), for measuring */
+void nwc_jit_log(const char *fmt, ...)
+{
+    static int fd = -2;
+    if (fd == -2) fd = getenv("NWC_JIT_LOG") ? open(getenv("NWC_JIT_LOG"), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1;
+    if (fd < 0) return;
+    char b[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(b, sizeof b - 1, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n > (int)sizeof b - 2) n = (int)sizeof b - 2;
+    b[n++] = '\n';
+    if (write(fd, b, (size_t)n) < 0) {}
 }
 
 /* the cache's small files (tuning results, plans): written whole under a name of their own, then renamed into place, so

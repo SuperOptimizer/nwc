@@ -104,7 +104,9 @@ __attribute__((constructor)) static void precompile_child(void)
                 mc[s].path = strdup(path), mc[s].m = m;
             }
         }
-        if (m) __mcuda_precompile(m, item, items);   /* (the item-th of the module's kernels, largest first) */
+        const double p0 = nwc_wall();
+        if (m) __mcuda_precompile(m, item, items);
+        nwc_jit_log("pre %d %d %.3f %s", item, items, nwc_wall() - p0, strrchr(path, '/') ? strrchr(path, '/') + 1 : path);   /* (the item-th of the module's kernels, largest first) */
         nitems++;
         if (write(1, &seq, sizeof seq) != (ssize_t)sizeof seq) break;
     }
@@ -1072,6 +1074,7 @@ static void build(jprog *p)
         struct __mcuda_module **mods = malloc(sizeof *mods * (size_t)np);
         for (int s = 0; s < np; s++) mods[s] = ptx_module(paths[s]), mods[s]->name = "nwc", free(srcs[s]);
         cu_precompile_many(paths, mods, np, p->nk);
+        nwc_jit_log("build %d %.3f %.3f %.3f %.3f", p->nk, je1 - je0, je2 - je1, nwc_wall() - je2, je0 - jb0);
         if (getenv("NWC_JIT_TIMES"))
             fprintf(stderr, "nwc build: %d kernels, emit %.1f s, mcc %.1f s, precompile %.1f s (tuning before: %.1f s)\n", p->nk, je1 - je0, je2 - je1,
                     nwc_wall() - je2, je0 - jb0);
