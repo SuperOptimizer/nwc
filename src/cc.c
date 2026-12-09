@@ -213,6 +213,10 @@ static uint64_t mcc_id(void)
     }
     return id = h ? h : 1;
 }
+uint64_t nwc_mcc_id(void)
+{
+    return mcc_id();
+}
 /* the output's path in the cache: the key covers the source, the compiler's identity and the target; 0 when there is no
    compiler */
 static int cc_out(const char *src, int cuda, char *out, size_t n)
