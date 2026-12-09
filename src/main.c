@@ -253,7 +253,6 @@ static int run_tests(int argc, char **argv)
                         kill(-p, SIGKILL);   /* (whatever it left behind: net children, precompile workers) */
                         if (!X[i].done && WIFEXITED(st) && WEXITSTATUS(st) == TRANSIENT && R[i].tries < 5) {   /* run it again */
                             const unsigned w = 2u << R[i].tries++;
-                            fprintf(stderr, "nwc test: %s: the GPU probe failed (above); again in %u s\n", R[i].t->name, w);
                             if (R[i].out >= 0) {   /* (its output, the probe's error, to the runner's stderr) */
                                 char b[4096];
                                 ssize_t k;
@@ -261,6 +260,7 @@ static int run_tests(int argc, char **argv)
                                 while ((k = read(R[i].out, b, sizeof b)) > 0) fwrite(b, 1, (size_t)k, stderr);
                                 close(R[i].out), R[i].out = -1;
                             }
+                            fprintf(stderr, "nwc test: %s: the GPU probe failed (above); again in %u s\n", R[i].t->name, w);
                             if (R[i].tmp[0]) rmtree(R[i].tmp);
                             sleep(w);
                             start(&R[i], &X[i], jobs, gpu, stream, td);
