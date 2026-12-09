@@ -481,26 +481,31 @@ static int test_zarr_volcomp(void)
     w1 = nt_param("vsh_w1", 5, (int64_t[]){4, 1, 3, 3, 3}), w2 = nt_param("vsh_w2", 5, (int64_t[]){1, 4, 3, 3, 3});
     nt_init_he(w1, 27, 1), nt_init_he(w2, 108, 2);
     const int64_t V = (int64_t)S[0] * S[1] * S[2];
-    float *host = malloc(V * sizeof *host), *ref = malloc(V * sizeof *ref), *got = malloc(V * sizeof *got);
+    float *host = malloc(V * sizeof *host), *ref = malloc(V * sizeof *ref), *got = malloc(V * sizeof *got), *wref = malloc(V * sizeof *wref);
     bad |= nt_arr_read(a, (int64_t[]){0, 0, 0, S[0], S[1], S[2]}, NT_D_F32, host) != 0;
     nt_vol_opts h = {.cin = 1, .src = host, .shape = {S[0], S[1], S[2]}, .dst = ref, .tile = {64, 64, 64}};
     bad |= nt_infer_volume(vnet, nullptr, &h) != 0;
-    for (int r = 0; r < 2; r++) {
-        nt_vol_opts o = {.cin = 1, .arr = &a, .dst = got, .tile = {64, 64, 64}};
-        if (r) o.mask_zarr = dm, o.empty = NT_EMPTY_NET, o.batch = 2;
+    /* 0 dense, 1 masked (batches of 2), against the host run; 2 window mode (halo 8, gaussian blend: the weighted path), dense,
+       3 the same masked, against 2 */
+    for (int r = 0; r < 4; r++) {
+        nt_vol_opts o = {.cin = 1, .arr = &a, .dst = r == 2 ? wref : got, .tile = {64, 64, 64}};
+        if (r & 1) o.mask_zarr = dm, o.empty = NT_EMPTY_NET, o.batch = r == 1 ? 2 : 1;
+        if (r >= 2) o.halo = 8, o.period = 8, o.blend = NT_BLEND_GAUSS;
         bad |= nt_infer_volume(vnet, nullptr, &o) != 0;
+        if (r == 2) continue;
         double md = 0;
         int64_t nb = 0;
         for (int64_t i = 0; i < V; i++) {
             const int64_t z = i / ((int64_t)S[1] * S[2]), y = i / S[2] % S[1], x = i % S[2];
             if (r && !vc_blob_mask((int)(z / 16), (int)(y / 16), (int)(x / 16))) continue;
-            md = fmax(md, fabs(got[i] - ref[i])), nb++;
+            md = fmax(md, fabs(got[i] - (r == 3 ? wref : ref)[i])), nb++;
         }
-        printf("  volcomp q8, sharded, zarr in%s: %lld of %lld tiles run, %lld voxels compared: max diff %.1e\n", r ? ", sharded mask, batches of 2" : "",
-               (long long)o.tiles_run, (long long)o.ntiles, (long long)nb, md);
-        bad |= md != 0 || (r && o.tiles_run >= o.ntiles);
+        printf("  volcomp q8, sharded, zarr in%s: %lld of %lld tiles run, %lld voxels compared: max diff %.1e\n",
+               r == 1 ? ", sharded mask, batches of 2" : r == 3 ? ", windows + gaussian, sharded mask" : "", (long long)o.tiles_run, (long long)o.ntiles,
+               (long long)nb, md);
+        bad |= md != 0 || (r && o.tiles_run >= o.ntiles) || o.stored != (r < 2);
     }
-    free(host), free(ref), free(got), nt_arr_close(a);
+    free(host), free(ref), free(got), free(wref), nt_arr_close(a);
     nt_free_all();
     cleanup();
     return bad;
