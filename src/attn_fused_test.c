@@ -80,6 +80,9 @@ static const acase cases[] = {
     {"window", 1, 1, 50, 50, 16, 24, 1, 0, 5, 1.5},
     {"long", 1, 2, 300, 260, 64, 32, 0, 0, 0, 1},
     {"dims", 2, 1, 20, 33, 24, 40, 1, 1, 0, 1.5},
+    {"wind48", 1, 3, 131, 131, 48, 48, 0, 0, 0, 1.5},   /* (winding's head dims: the encoder's 48, the decoder's 32) */
+    {"wind32", 2, 2, 97, 213, 32, 32, 0, 0, 0, 1.5},
+    {"causal48", 1, 2, 150, 150, 48, 48, 1, 1, 0, 1.5},
 };
 enum { NCASE = sizeof cases / sizeof *cases };
 
@@ -104,9 +107,30 @@ static int test_attn_fused(void)
         if (gpu) {
             run(c, BK_GPU, 1, o);
             bad |= cmp("gpu f32", c, ref, o, 1e-4);
+            {   /* the tiled f32 backward: the same bits twice; walked tiles of 64 (forced); against the scalar backward */
+                float *o2 = malloc(sizeof(float) * (size_t)size_of(c));
+                const int64_t n = run(c, BK_GPU, 1, o2);
+                if (memcmp(o, o2, sizeof(float) * (size_t)n)) printf("  %-8s gpu f32 not bit-identical across runs FAIL\n", c->name), bad = 1;
+                setenv("NWC_ATTN_SIMT_W", "64", 1);
+                run(c, BK_GPU, 1, o2);
+                bad |= cmp("gpu f32 w64", c, ref, o2, 1e-4);
+                unsetenv("NWC_ATTN_SIMT_W");
+                setenv("NWC_ATTN_SIMT", "fwd", 1);
+                run(c, BK_GPU, 1, o2);
+                bad |= cmp("gpu scalar", c, ref, o2, 1e-4);
+                bad |= cmp("tiled-scal", c, o2, o, 1e-4);
+                unsetenv("NWC_ATTN_SIMT");
+                free(o2);
+            }
             setenv("NWC_GEMM", "bf16", 1);
             run(c, BK_GPU, 1, o);
             bad |= cmp("gpu bf16", c, ref, o, 3e-2);
+            {
+                float *o2 = malloc(sizeof(float) * (size_t)size_of(c));
+                const int64_t n = run(c, BK_GPU, 1, o2);
+                if (memcmp(o, o2, sizeof(float) * (size_t)n)) printf("  %-8s gpu bf16 not bit-identical across runs FAIL\n", c->name), bad = 1;
+                free(o2);
+            }
             setenv("NWC_ACT", "fp8", 1);
             setenv("NWC_ATTN_FP8", "0", 1);
             run(c, BK_GPU, 1, o);
