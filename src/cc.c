@@ -175,17 +175,23 @@ static void cc_unlock(ccjob *j)
     close(j->lockfd);
     j->lockfd = -1;
 }
-static void cc_begin(const char *src, int cuda, ccjob *j, const ccjob *prev, int nprev)
+/* the output's path in the cache: the key covers the source, the compiler's identity (path, size, time) and the target;
+   0 when there is no compiler */
+static int cc_out(const char *src, int cuda, char *out, size_t n)
 {
     const char *mcc = mcc_path(), *dir = cache_dir();
-    /* the key covers the source, the compiler's identity (path, size, time) and the target */
     struct stat ms;
-    if (stat(mcc, &ms)) nwc_fail("no compiler at %s (set NWC_MCC)", mcc);
+    if (stat(mcc, &ms)) return 0;
     char id[256];
     snprintf(id, sizeof id, "|%s|%lld|%lld|%d%s", mcc, (long long)ms.st_size, (long long)ms.st_mtime, cuda, cuda ? nwc_cuda_arch_flag() : "");
     const uint64_t h = fnv(src) ^ fnv(id) * 0x9e3779b97f4a7c15ull;
+    snprintf(out, n, "%s/%016llx.%s", dir, (unsigned long long)h, cuda ? "ptx" : "so");
+    return 1;
+}
+static void cc_begin(const char *src, int cuda, ccjob *j, const ccjob *prev, int nprev)
+{
+    if (!cc_out(src, cuda, j->out, sizeof j->out)) nwc_fail("no compiler at %s (set NWC_MCC)", mcc_path());
     j->pid = 0, j->cuda = cuda, j->lockfd = -1, j->waiting = 0, j->src = nullptr;
-    snprintf(j->out, sizeof j->out, "%s/%016llx.%s", dir, (unsigned long long)h, cuda ? "ptx" : "so");
     if (exists(j->out)) {
         nwc_jt.nccache++;
         return;
@@ -244,17 +250,10 @@ static void cc_end(ccjob *j)
     cc_publish(j, reap(j->pid));
 }
 
-int nwc_cc_cached(const char *src, int cuda)
+int nwc_cc_cached(const char *src, int cuda)   /* (the same key as cc_begin's: the arch in it) */
 {
-    ccjob j;
-    const char *mcc = mcc_path(), *dir = cache_dir();
-    struct stat ms;
-    if (stat(mcc, &ms)) return 0;
-    char id[256];
-    snprintf(id, sizeof id, "|%s|%lld|%lld|%d", mcc, (long long)ms.st_size, (long long)ms.st_mtime, cuda);
-    const uint64_t h = fnv(src) ^ fnv(id) * 0x9e3779b97f4a7c15ull;
-    snprintf(j.out, sizeof j.out, "%s/%016llx.%s", dir, (unsigned long long)h, cuda ? "ptx" : "so");
-    return exists(j.out);
+    char out[1200];
+    return cc_out(src, cuda, out, sizeof out) && exists(out);
 }
 
 char *nwc_cc(const char *src, int cuda)

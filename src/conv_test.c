@@ -102,7 +102,7 @@ NWC_TEST(conv_direct);
    chunks), forced with NWC_DCV on every conv of a case (a variant that does not fit a kernel leaves it at its default), in bf16,
    f32 and with e4m3 inputs on the block-scaled mma; each against the reference as conv_direct */
 const char *mcuda_backend(void);
-static int conv_variants_body(void)
+static int conv_variants_body(int a)
 {
     if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU (the emulator would take minutes)\n"), NWC_SKIP;
     static const char *const vb[] = {"2,0,0,2,2",       "8,1,16,2,1,0,0,2", "4,4,64,1,1,4,0,4", "1,1,1,2,1,1,0,1",
@@ -112,7 +112,7 @@ static int conv_variants_body(void)
                                {1, 32, 64, 9, 10, 11, 3, 1, 2}};
     int bad = 0;
     setenv("NWC_WINO", "0", 1);
-    for (int a = 0; a < 3; a++) {
+    {   /* (a: bf16, f32, fp8; three tests, run side by side by nwc test -j) */
         if (a == 2) setenv("NWC_ACT", "fp8", 1);
         const char *const *v = a == 1 ? vf : vb;
         const int nv = a == 1 ? (int)(sizeof vf / sizeof *vf) : (int)(sizeof vb / sizeof *vb);
@@ -126,13 +126,18 @@ static int conv_variants_body(void)
     unsetenv("NWC_DCV"), unsetenv("NWC_ACT"), unsetenv("NWC_WINO");
     return bad;
 }
-static int test_conv_variants(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends with the test) */
+static int conv_variants_a(int a)   /* (NWC_DCONV_ANY, set by have_gpu, ends with the test) */
 {
-    const int r = conv_variants_body();
+    const int r = conv_variants_body(a);
     unsetenv("NWC_DCONV_ANY");
     return r;
 }
+static int test_conv_variants(void) { return conv_variants_a(0); }
 NWC_TEST(conv_variants);
+static int test_conv_variants_f32(void) { return conv_variants_a(1); }
+NWC_TEST(conv_variants_f32);
+static int test_conv_variants_fp8(void) { return conv_variants_a(2); }
+NWC_TEST(conv_variants_fp8);
 /* Winograd F(2,3) (conv_cu.c emit_fwd_wino): the forward conv and data gradient of 3^3 convs against the reference as
    conv_direct, at bf16's tolerance (U and V rounded to bf16), under each of its variants (NWC_DCV, [8] = 2) */
 static int test_conv_wino(void)
