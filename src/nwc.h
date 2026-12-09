@@ -134,6 +134,20 @@ enum { NWC_F_VAL = 1, NWC_F_H = 2, NWC_F_D = 4, NWC_F_R = 8 };   /* F_R: the rep
 /* dp.c: data parallel replicas */
 nt nwc_allreduce(nt g);   /* the mean over the replicas (identity with one) */
 void nwc_dp_free_node(nt_node *);
+/* mnode.c: multi-node sync data parallel: gradients get an all-reduce node even with one local replica, and the runtime
+   hands each to the network as its kernel finishes (dp.c) */
+extern int nwc_net_sync;
+void nwc_net_ar_begin(int nar, const int64_t *numel);   /* a step's all-reduces, in kernel order */
+void nwc_net_ar_post(int a, const float *g);            /* gradient a (the mean over the local replicas) is ready */
+void nwc_net_ar_wait(int a, float *g);                  /* its mean over the nodes, into g */
+
+/* ckpt.c: checkpoints as bytes, and extra host state in them */
+typedef struct { const char *name; int64_t n; float *data; } nwc_ckpt_extra;
+void nwc_ckpt_extras(int n, const nwc_ckpt_extra *x);   /* saved as rank-1 tensors; loaded back into data */
+void nwc_ckpt_meta_set(const char *k, const char *v);   /* saved key / value (v null: removed) */
+const char *nwc_ckpt_meta_get(const char *k);           /* from the last load */
+void *nwc_ckpt_blob(const nt_opt *o, size_t *len);      /* nt_save_opt's bytes */
+int nwc_ckpt_load_blob(const void *b, size_t len, nt_opt *o, const char *what);
 
 /* ref.c: realise the given nodes (and everything they need) with the reference interpreter, in double */
 void nwc_ref_run(int n, nt_node *const *roots);

@@ -100,10 +100,21 @@ static void opt_set(nt_opt *o, const char *k, const char *v)
 /* ---- nwc format: "NWCKPT\0\0", u32 version, u32 count, then per tensor: u32 name length, name, u32 dtype (0 = f32),
    u32 rank, i64 shape[rank], f32 data; version 2 adds, after the tensors, u32 count then string pairs (u32 length, bytes)
    of optimiser metadata ---- */
-static void put_str(FILE *f, const char *s)
+typedef struct { uint8_t *b; size_t n, cap; } wbuf;
+static void wput(wbuf *w, const void *p, size_t sz, size_t cnt)
+{
+    const size_t m = sz * cnt;
+    if (w->n + m > w->cap) {
+        while (w->n + m > w->cap) w->cap = w->cap ? w->cap * 2 : 1 << 16;
+        w->b = realloc(w->b, w->cap);
+        if (!w->b) nwc_fail("checkpoint: out of memory");
+    }
+    memcpy(w->b + w->n, p, m), w->n += m;
+}
+static void put_str(wbuf *f, const char *s)
 {
     const uint32_t l = (uint32_t)strlen(s);
-    fwrite(&l, 4, 1, f), fwrite(s, 1, l, f);
+    wput(f, &l, 4, 1), wput(f, s, 1, l);
 }
 /* a length-prefixed string at b + *o (nullptr when truncated) */
 static char *get_str(const char *b, size_t len, size_t *o)
@@ -117,39 +128,81 @@ static char *get_str(const char *b, size_t len, size_t *o)
     return r;
 }
 
-int nt_save_opt(const char *path, const nt_opt *o)
+/* ---- extra host state in checkpoints (multi-node: the outer optimiser's vectors, the data loader's position): f32
+   vectors saved as tensors after the persistent ones and key / value strings saved with the optimiser metadata;
+   loaded ones are copied back into the registered vectors, loaded keys are kept for nwc_ckpt_meta_get ---- */
+static struct { int n; nwc_ckpt_extra x[16]; } extras;
+static struct { int n; char *k[64], *v[64]; } meta, lmeta;
+void nwc_ckpt_extras(int n, const nwc_ckpt_extra *x)
 {
-    FILE *f = fopen(path, "wb");
-    if (!f) return -1;
+    extras.n = n < 16 ? n : 16;
+    for (int i = 0; i < extras.n; i++) extras.x[i] = x[i];
+}
+static void kv_set(int *n, char **k, char **v, const char *key, const char *val)
+{
+    for (int i = 0; i < *n; i++)
+        if (!strcmp(k[i], key)) { free(v[i]), v[i] = val ? strdup(val) : nullptr; return; }
+    if (*n < 64 && val) k[*n] = strdup(key), v[(*n)++] = strdup(val);
+}
+void nwc_ckpt_meta_set(const char *k, const char *v) { kv_set(&meta.n, meta.k, meta.v, k, v); }
+const char *nwc_ckpt_meta_get(const char *k)
+{
+    for (int i = 0; i < lmeta.n; i++)
+        if (!strcmp(lmeta.k[i], k)) return lmeta.v[i];
+    return nullptr;
+}
+
+void *nwc_ckpt_blob(const nt_opt *o, size_t *len)
+{
+    wbuf f = {0};
     nt_node **ps;
     const int n = persist_list(&ps);
-    const uint32_t ver = o ? 2 : 1, cnt = (uint32_t)n;
-    fwrite("NWCKPT\0\0", 1, 8, f), fwrite(&ver, 4, 1, f), fwrite(&cnt, 4, 1, f);
-    for (int i = 0; i < n; i++) {
-        const nt_node *p = ps[i];
-        const uint32_t nl = (uint32_t)strlen(p->name), dt = 0, rk = (uint32_t)p->rank;
-        fwrite(&nl, 4, 1, f), fwrite(p->name, 1, nl, f), fwrite(&dt, 4, 1, f), fwrite(&rk, 4, 1, f);
-        fwrite(p->shape, 8, (size_t)p->rank, f);
+    int nm = 0;
+    for (int i = 0; i < meta.n; i++) nm += meta.v[i] != nullptr;
+    const uint32_t ver = o || nm ? 2 : 1, cnt = (uint32_t)(n + extras.n);
+    wput(&f, "NWCKPT\0\0", 1, 8), wput(&f, &ver, 4, 1), wput(&f, &cnt, 4, 1);
+    for (int i = 0; i < n + extras.n; i++) {
+        const nt_node *p = i < n ? ps[i] : nullptr;
+        const char *name = p ? p->name : extras.x[i - n].name;
+        const int64_t one = i < n ? 0 : extras.x[i - n].n;
+        const uint32_t nl = (uint32_t)strlen(name), dt = 0, rk = p ? (uint32_t)p->rank : 1;
+        wput(&f, &nl, 4, 1), wput(&f, name, 1, nl), wput(&f, &dt, 4, 1), wput(&f, &rk, 4, 1);
+        wput(&f, p ? p->shape : &one, 8, rk);
+        if (!p) { wput(&f, extras.x[i - n].data, 4, (size_t)one); continue; }
         float *d = tensor_f32(ps[i]);
-        fwrite(d, 4, (size_t)nwc_numel(p), f);
+        wput(&f, d, 4, (size_t)nwc_numel(p));
         free(d);
     }
     free(ps);
-    if (o) {
+    if (ver == 2) {
         char v[NOKEYS][32];
-        const uint32_t mc = NOKEYS;
-        opt_vals(o, v);
-        fwrite(&mc, 4, 1, f);
-        for (int i = 0; i < NOKEYS; i++) put_str(f, okeys[i]), put_str(f, v[i]);
+        const uint32_t mc = (o ? NOKEYS : 0) + (uint32_t)nm;
+        wput(&f, &mc, 4, 1);
+        if (o) {
+            opt_vals(o, v);
+            for (int i = 0; i < NOKEYS; i++) put_str(&f, okeys[i]), put_str(&f, v[i]);
+        }
+        for (int i = 0; i < meta.n; i++)
+            if (meta.v[i]) put_str(&f, meta.k[i]), put_str(&f, meta.v[i]);
     }
-    return fclose(f) ? -1 : 0;
+    *len = f.n;
+    return f.b;
 }
 
-int nt_load_opt(const char *path, nt_opt *o)
+int nt_save_opt(const char *path, const nt_opt *o)
 {
-    size_t len;
-    char *b = slurp(path, &len);
-    if (!b) return -1;
+    size_t n;
+    void *b = nwc_ckpt_blob(o, &n);
+    FILE *f = fopen(path, "wb");
+    if (!f) { free(b); return -1; }
+    const int ok = fwrite(b, 1, n, f) == n;
+    free(b);
+    return fclose(f) || !ok ? -1 : 0;
+}
+
+int nwc_ckpt_load_blob(const void *blob, size_t len, nt_opt *o, const char *path)
+{
+    const char *b = blob;
     entry *e = nullptr;
     uint32_t cnt = 0, ver;
     int got = 0, bad = 1;
@@ -174,6 +227,8 @@ int nt_load_opt(const char *path, nt_opt *o)
         if (pos + 4 * m > len) goto done;
         t->data = malloc((m ? m : 1) * 4), memcpy(t->data, b + pos, 4 * m), pos += 4 * m;
     }
+    for (int i = 0; i < lmeta.n; i++) free(lmeta.k[i]), free(lmeta.v[i]);
+    lmeta.n = 0;
     if (ver == 2) {
         uint32_t mc;
         if (pos + 4 > len) goto done;
@@ -183,17 +238,37 @@ int nt_load_opt(const char *path, nt_opt *o)
             char *k = get_str(b, len, &pos), *v = k ? get_str(b, len, &pos) : nullptr;
             if (!v) { free(k); goto done; }
             if (o) opt_set(&tmp, k, v);
+            kv_set(&lmeta.n, lmeta.k, lmeta.v, k, v);
             free(k), free(v);
         }
     }
     bad = 0;
 done:
-    free(b);
     if (bad) { free_entries(got < (int)cnt ? got + 1 : (int)cnt, e); return -1; }
-    apply(path, (int)cnt, e);
-    free_entries((int)cnt, e);
+    int kept = 0;   /* the registered extras first, the rest by name onto the persistent tensors */
+    for (int i = 0; i < (int)cnt; i++) {
+        int x = -1;
+        for (int j = 0; j < extras.n && x < 0; j++)
+            if (!strcmp(extras.x[j].name, e[i].name)) x = j;
+        if (x >= 0 && e[i].rank == 1 && e[i].shape[0] == extras.x[x].n) {
+            memcpy(extras.x[x].data, e[i].data, (size_t)extras.x[x].n * 4);
+            free(e[i].name), free(e[i].data);
+        } else e[kept++] = e[i];
+    }
+    apply(path, kept, e);
+    free_entries(kept, e);
     if (o) *o = tmp;
     return 0;
+}
+
+int nt_load_opt(const char *path, nt_opt *o)
+{
+    size_t len;
+    char *b = slurp(path, &len);
+    if (!b) return -1;
+    const int r = nwc_ckpt_load_blob(b, len, o, path);
+    free(b);
+    return r;
 }
 
 /* ---- safetensors ---- */

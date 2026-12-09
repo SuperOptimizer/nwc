@@ -30,6 +30,12 @@ __attribute__((constructor)) static void precompile_child(void)
 {
     /* the driver keeps the kernels mcuda loads whole in its own cache, 256 MB unless told: thousands of kernels a net */
     setenv("CUDA_CACHE_MAXSIZE", "4294967296", 0);
+    /* NWC_SASS=auto: each GPU kernel runs the fastest of the driver's code (ptxas), mcc's own SASS and mcc's own SASS
+       superoptimised on the device at its first launch (mcuda's MCUDA_SASS=auto, microc docs/sass-superopt.md; the
+       choice kept in mcuda's cache); =super: own superoptimised always, =own / =driver as MCUDA_SASS. Default: unset
+       (the driver's). */
+    const char *sass = getenv("NWC_SASS");
+    if (sass && sass[0]) setenv("MCUDA_SASS", sass, 1);
     const char *path = getenv("NWC_PRECOMPILE"), *part = getenv("NWC_PRECOMPILE_PART");
     int k, n;
     if (!path || !part || sscanf(part, "%d/%d", &k, &n) != 2) return;
@@ -1490,7 +1496,7 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
     const int bk = p->backend;
     (void)kinds;
     stats.runs++;
-    if (p->nrep > 1) {   /* data parallel replicas (dp.c) */
+    if (p->nrep >= 1) {   /* data parallel replicas (dp.c), or all-reduces over the nodes */
         nwc_dp_run(p, nr, roots, kinds, targets, dst);
         htp(7);
         return;
