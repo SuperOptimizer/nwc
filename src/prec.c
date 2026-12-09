@@ -5,13 +5,14 @@
       (the reference's codecs) prunes the formats over NWC_PREC_BUDGET (default 0.2);
    2. candidates: each site at the cheapest format the prune allows, capped at bf16, fp8, or not (mx4), and acts as pruned
       with gradients capped at fp8; each is built (schedule 0, cached tiles) and timed against the all-f32 program;
-   3. training A/B: from the same parameters, the f32 program and every faster candidate take NWC_PREC_STEPS (8) steps on
+   3. training A/B (NWC_PREC_PICK=bits, the default: the candidates cheapest first, mx4, until one passes; time: every
+      candidate 3% faster than the best so far): from the same parameters, the f32 program and the candidate take NWC_PREC_STEPS (8) steps on
       the batch; a candidate passes when every output (the loss), averaged over the last half of the steps, is within
       NWC_PREC_TOL (0.01) relative of f32's (a training that does not reproduce itself, from the device's atomics in a
       chaotic net, compares the first half, quarter, ... of the steps, the most whose two f32 runs agree within tol / 2;
       the bound is then also at least twice their deviation; a deviation in the upper half of the bound is measured
-      NWC_PREC_REPEAT (2) more times and the largest counts). The fastest passing one is kept (none: f32; a candidate must beat the best so
-      far by 3%, so ties keep the earlier, more precise one), the parameters restored, the choice cached in
+      NWC_PREC_REPEAT (2) more times and the largest counts). bits keeps the first passing; time the fastest passing one (none: f32; a candidate must beat the best so
+      far by 3%, so ties keep the earlier, more precise one); the parameters restored, the choice cached in
       <cache>/prec. NWC_PREC_VERBOSE=1 reports; NWC_PREC_FORCE=<pattern> sets the sites cyclically (tests, any backend).
    A choice is a string, one character a site in site order: f f32, b bf16, 8 fp8, 4 mx4 (a weight operand: 4 e2m1 on the
    kind::mxf4 mma when its input is mx4 (e4m3 when fp8), 8 e4m3 on the block-scaled mma when its input is MX (an mx4 one
@@ -526,6 +527,12 @@ const float *nwc_ptrial_losses(const trial *T, int ref, int *ks)
     return T->nout && T->len[0] == 1 ? ref ? T->ro : T->co : nullptr;
 }
 
+static int pick_bits(void)
+{
+    const char *e = getenv("NWC_PREC_PICK");
+    if (e && *e && strcmp(e, "bits") && strcmp(e, "time")) nwc_fail("NWC_PREC_PICK=%s: bits or time", e);
+    return !(e && !strcmp(e, "time"));
+}
 static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, site *S, int ns)
 {
     const double t0 = now();
@@ -551,16 +558,23 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
         for (int s = 0; s < Ks && T->nout && T->len[0] == 1; s++) fprintf(stderr, " %.5f", T->ro[s * olen]);
         fprintf(stderr, "\n");
     }
-    for (int c = 0; c < NWC_PREC_NC; c++) {
+    /* NWC_PREC_PICK=bits (default): the cheapest candidate that passes the A/B, mx4 first (the user's rule: a net is judged at the
+       fewest bits within accuracy, whatever today's kernels make of them); time: the fastest passing, a candidate A/B'd only
+       when 3% faster than the best so far */
+    const int bits = pick_bits();
+    static const int ob[NWC_PREC_NC] = {4, 3, 1, 2, 0};
+    int won = 0;
+    for (int ci = 0; ci < NWC_PREC_NC && !(bits && won); ci++) {
+        const int c = bits ? ob[ci] : ci;
         int dup = !strcmp(cand[c], ref);
-        for (int d = 0; d < c; d++) dup |= !strcmp(cand[c], cand[d]);
+        for (int dj = 0; dj < ci; dj++) dup |= !strcmp(cand[c], cand[bits ? ob[dj] : dj]);
         if (dup) continue;
         p = build_as(T, cand[c]);
         const double t = time_as(T, p, cand[c]);
         double d = -1;
-        if (t < 0.97 * best) {
+        if (bits || t < 0.97 * best) {
             d = nwc_ptrial_dev(T, p, nullptr, cand[c]);
-            if (d <= lim) best = t, bdev = d, free(win), win = dupas(cand[c]);
+            if (d <= lim) best = t, bdev = d, free(win), win = dupas(cand[c]), won = 1;
         }
         nwc_jit_drop(p);
         if (vb) {
@@ -705,7 +719,7 @@ static char *rules(int nr, nt_node *const *roots, const int *kinds, const site *
 }
 static void knobs_of(char *knobs, size_t n)
 {
-    snprintf(knobs, n, ";prec2 p%g %g %g %d r%d %s %s %s", envf("NWC_PREC_PERTURB", 1), envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
+    snprintf(knobs, n, ";prec2 %c%g %g %g %d r%d %s %s %s", pick_bits() ? 'b' : 't', envf("NWC_PREC_PERTURB", 1), envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
              (int)envf("NWC_PREC_REPEAT", 2), getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
              getenv("NWC_PREC_PROTECT") ? getenv("NWC_PREC_PROTECT") : "");
 }
