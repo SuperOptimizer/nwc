@@ -709,6 +709,9 @@ static int staged_load(lw *L, kern *k, const int *v, const int64_t *dc)
     return idx == n.b ? found + 1 : 0;
 }
 /* a temporary buffer of its own; a kernel after the others, writing slot out (L->k) */
+int64_t nwc_conv_part_floats(const kern *k);
+int nwc_cu_split(const jprog *, const kern *);
+int64_t nwc_gemm_part_floats(const jprog *, const kern *);
 static int new_slot(jprog *p, nt_dtype dt, int64_t n)
 {
     p->slot = realloc(p->slot, (size_t)(p->nslot + 1) * sizeof *p->slot);
@@ -744,7 +747,7 @@ static void dg_epi_setup(lw *L, nt_node *c, nt_node *q, kern *cw)
     const int ss = L->slot[si];
     x_load(x, ss, x_ci(x, 0));   /* (a parameter of the kernel) */
     if (L->g.list[si]->a[0] & 1) k->stnb |= 1 << k->nst;
-    k->st[k->nst] = k->epi, k->sts[k->nst] = ss, k->stg[k->nst++] = c->shape[1];
+    k->st[k->nst] = k->epi, k->sts[k->nst] = ss, k->stk[k->nst] = 0, k->stg[k->nst++] = c->shape[1];
     cw->sts[cw->nst++] = ss, x_load(&cw->p, ss, x_ci(&cw->p, 0));
 }
 /* one direct conv (and the CONVW kernel packing its weights) into L->k on: geometry dc, phase dph, the flipped taps of a data
@@ -888,6 +891,11 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
                 cw->sts[cw->nst++] = ss, x_load(&cw->p, ss, x_ci(&cw->p, 0));
             }
         }
+    if (k->nst) {   /* the sums' exact accumulators, flags and counter (conv_cu.c stats_part), zeroed by the CONVW kernel too */
+        const int ps = new_slot(p, NT_F32, nwc_conv_part_floats(k));
+        k->part = ps + 1;
+        cw->sts[cw->nst++] = ps, x_load(&cw->p, ps, x_ci(&cw->p, 0));
+    }
 }
 static void dconv_kernel(lw *L, nt_node *t, nt_node *sy)
 {
@@ -1136,7 +1144,7 @@ static void add_stat(lw *L, nt_node *y, nt_node *s)
     const int r = epi_expr(L, y, s->in[0], s->shape[1]);
     const int ss = L->slot[s->lix - 1];
     x_load(&k->p, ss, x_ci(&k->p, 0));   /* (a parameter of the kernel) */
-    k->st[k->nst] = r, k->sts[k->nst] = ss, k->stg[k->nst++] = s->shape[1];
+    k->st[k->nst] = r, k->sts[k->nst] = ss, k->stk[k->nst] = 0, k->stg[k->nst++] = s->shape[1];
 }
 /* the sums of x - c and (x - c)^2 of the m2 SUM at list index si, about the shift c the epilogue takes from its first value */
 static void add_m2(lw *L, nt_node *y, int si)
@@ -1153,7 +1161,7 @@ static void add_m2(lw *L, nt_node *y, int si)
     k->shs1 = sh + 1, k->shx = z, k->shf = f, k->shg = G;
     for (int j = 0; j < 2; j++) {
         x_load(x, L->m2s[3 * si + j], z);
-        k->st[k->nst] = j ? x_bin(x, B_MUL, d, d) : d, k->sts[k->nst] = L->m2s[3 * si + j], k->stg[k->nst++] = G;
+        k->st[k->nst] = j ? x_bin(x, B_MUL, d, d) : d, k->sts[k->nst] = L->m2s[3 * si + j], k->stk[k->nst] = 1 + j, k->stg[k->nst++] = G;
     }
 }
 /* the kernel at an m2 SUM: sum (x - m)^2 from the epilogue's sums */
@@ -2207,6 +2215,21 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         const int b = q >= 0 && L.g.list[i]->op == OP_SUM ? q : i;
         if (L.slot[b] >= 0 && p->slot[L.slot[b]].kind == SB_TEMP && L.stat_of[b] < 0 && !(L.absorb[b] & 1) && L.ep[b] >= 0) build_kernel(&L, L.g.list[b], L.slot[b]);
     }
+    if (backend == BK_GPU)   /* a block reduction split over S blocks: their partial sums and counters, summed in a fixed order (emit.c) */
+        for (int i = 0; i < p->nk; i++) {
+            kern *k = &p->k[i];
+            if (k->kind == K_GEMM && p->slot[k->out].dt == NT_F32) {   /* split-K's partials (emit.c gemm_finish) */
+                const int64_t n = nwc_gemm_part_floats(p, k);
+                if (n) k->part = new_slot(p, NT_F32, n) + 1;
+                continue;
+            }
+            const int S = k->kind == K_MAP && p->slot[k->out].dt == NT_F32 ? nwc_cu_split(p, k) : 1;
+            if (S > 1) {
+                int64_t total = 1;
+                for (int d = 0; d < k->rank; d++) total *= k->shape[d];
+                k->part = new_slot(p, NT_F32, total * (S + 1)) + 1;
+            }
+        }
     for (int s = 0; s < p->nslot; s++)
         if (p->slot[s].kind == SB_INPUT && p->slot[s].node->a[0] > p->nrep) p->nrep = (int)p->slot[s].node->a[0];
     for (int i = 0; i < p->nk; i++)

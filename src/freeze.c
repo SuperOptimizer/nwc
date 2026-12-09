@@ -275,13 +275,14 @@ static void emit_program(sb *m, int pi, const fprog *f, int gpu, const char *dir
     for (int i = 0; i < p->nk; i++) {
         const kern *k = &p->k[i];
         int zero = -1;
+        size_t zbytes = 0;
         int64_t ntask = 0;
         int serial = 0;
         unsigned grid[3] = {1, 1, 1}, block[3] = {1, 1, 1};
         size_t shm = 0;
         if (gpu) {
             const glaunch *l = &p->plan[i];
-            memcpy(grid, l->grid, sizeof grid), memcpy(block, l->block, sizeof block), shm = l->shm, zero = l->zero;
+            memcpy(grid, l->grid, sizeof grid), memcpy(block, l->block, sizeof block), shm = l->shm, zero = l->zero, zbytes = l->zbytes;
         } else {
             if (k->kind == K_SCATTER) zero = k->out, serial = 1;
             if (k->kind == K_MX4) ntask = p->slot[k->out].numel / 32;
@@ -290,8 +291,9 @@ static void emit_program(sb *m, int pi, const fprog *f, int gpu, const char *dir
                 ntask = nwc_c_gemm_tasks(k);
                 if (nwc_c_gemm_ks(k) > 1) zero = k->out;
             } else ntask = prod(k->shape, nwc_c_split(k));
+            if (zero >= 0) zbytes = (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt);
         }
-        sp(m, "    {%d, %zu, {%u, %u, %u}, {%u, %u, %u}, %zu, %lld, %d},\n", zero, zero >= 0 ? (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt) : (size_t)0,
+        sp(m, "    {%d, %zu, {%u, %u, %u}, {%u, %u, %u}, %zu, %lld, %d},\n", zero, zero >= 0 ? zbytes : (size_t)0,
            grid[0], grid[1], grid[2], block[0], block[1], block[2], shm, (long long)ntask, serial);
     }
     sp(m, "    {0}};\nstatic const fz_root p%d_root[] = {\n", pi);

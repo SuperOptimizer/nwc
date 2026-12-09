@@ -280,6 +280,7 @@ static int kslots(const jprog *p, const kern *k, int *s)
     for (int j = 0; j < k->nxo; j++) u[k->xo[j]] = 1;
     if (k->kind == K_MX4 || (k->kind == K_CONV && k->aux >= 0)) u[k->aux] = 1;
     if (k->kind == K_CONV && k->q2) u[k->q2 - 1] = 1;
+    if (k->part) u[k->part - 1] = 1;
     for (int e = 0; e < k->p.n; e++)
         if (k->p.x[e].k == X_LOAD) u[k->p.x[e].a] = 1;
     int n = 0;
@@ -477,7 +478,9 @@ static void emit_c_kernel(sbuf *b, const jprog *p, int ki)
     for (int r = 0; r < k->nred; r++) L.varlvl[k->rank + r] = k->red[r] > 1 ? nl++ : lout;
     lv_place(&L);
     const xty rty = k->p.x[k->root].ty;
-    const char *aty = rty == TY_F ? "float" : "int64_t";
+    /* a sum in double: a thread adds up a whole reduction (a group norm's 4e5 values of mean 1e3 in a float lost the mean to
+       the sum's steps of 32) */
+    const char *aty = rty == TY_F ? (k->redop == R_SUM ? "double" : "float") : "int64_t";
     emit_level(b, &L, 0, 4);
     sb(b, "    for (int64_t p = lo; p < hi; p++) {\n");
     unravel_vars(b, k, 0, P, k->shape, "p", 8);
@@ -1058,7 +1061,18 @@ static void emit_cu_kernel1(sbuf *b, const jprog *p, int ki)
         if (k->redop == R_SUM) sb(b, "sh[threadIdx.x] += sh[threadIdx.x + s];\n");
         else sb(b, "sh[threadIdx.x] = sh[threadIdx.x + s] > sh[threadIdx.x] ? sh[threadIdx.x + s] : sh[threadIdx.x];\n");
         sb(b, "            __syncthreads();\n        }\n");
-        if (S > 1) sb(b, "        if (threadIdx.x == 0) atomicAdd(&b%d[", k->out), out_index(b, k), sb(b, "], (%s)sh[0]);\n", ctype(p->slot[k->out].dt));
+        if (S > 1 && k->part) {   /* (lower.c: a counter an output, then the partials [total][S]; the last of its S blocks sums them in order) */
+            const int ps = k->part - 1;
+            sb(b, "        __shared__ int last;\n        if (threadIdx.x == 0) {\n");
+            sb(b, "            ((volatile float *)b%d)[%lldll + p * %d + part] = sh[0];\n            __threadfence();\n", ps, (long long)total, S);
+            sb(b, "            last = atomicAdd((unsigned *)&b%d[p], 1u) == %du;\n        }\n        __syncthreads();\n", ps, S - 1);
+            sb(b, "        if (last) {\n            __threadfence();\n            %s a = 0;\n", aty);
+            sb(b, "            for (int j = threadIdx.x; j < %d; j += 256) a += ((volatile float *)b%d)[%lldll + p * %d + j];\n", S, ps, (long long)total, S);
+            sb(b, "            __syncthreads();\n            sh[threadIdx.x] = a;\n            __syncthreads();\n");
+            sb(b, "            for (int s = 128; s > 0; s >>= 1) {\n                if ((int)threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];\n"
+                  "                __syncthreads();\n            }\n");
+            sb(b, "            if (threadIdx.x == 0) b%d[", k->out), out_index(b, k), sb(b, "] = (%s)sh[0];\n        }\n", ctype(p->slot[k->out].dt));
+        } else if (S > 1) sb(b, "        if (threadIdx.x == 0) atomicAdd(&b%d[", k->out), out_index(b, k), sb(b, "], (%s)sh[0]);\n", ctype(p->slot[k->out].dt));
         else sb(b, "        if (threadIdx.x == 0) b%d[", k->out), out_index(b, k), sb(b, "] = (%s)sh[0];\n", ctype(p->slot[k->out].dt));
         sb(b, "        __syncthreads();\n    }\n}\n");
         lv_free(&L);
@@ -1133,7 +1147,8 @@ static void emit_cu_kernel1(sbuf *b, const jprog *p, int ki)
         sb(b, "    for (int p0 = blockIdx.x * blockDim.x + threadIdx.x; p0 < %d; p0 += 4 * st) {\n", (int)total);
         sb(b, "        if (p0 + 3 * st < %d) {\n", (int)total);
         for (int u = 0; u < 4; u++) {
-            sb(b, "            %s r%d;\n            int64_t o%d;\n            {\n                const int p = p0 + %d * st;\n", aty, u, u, u);
+            sb(b, "            %s r%d;\n            int64_t o%d;\n", aty, u, u);
+            sb(b, "            {\n                const int p = p0 + %d * st;\n", u);
             unravel_i32(b, k, total, f32, 16);
             emit_level(b, &L, 1, 16);
             sb(b, "                r%d = t%d;\n                o%d = ", u, k->root, u), out_index(b, k), sb(b, ";\n");
@@ -1790,16 +1805,67 @@ void nwc_gemm_grid(const kern *k, const gcfg *c, unsigned grid[3], unsigned bloc
     block[0] = c->prec == GP_F32 ? (unsigned)((c->bm / c->tm) * (c->bn / c->tn)) : (unsigned)(32 * c->tm * c->tn), block[1] = block[2] = 1;
 }
 
+/* a GEMM's deterministic split-K (emit_cu_gemm_body): its part slot (lower.c), counters for the most output tiles any
+   candidate has, then partials for the largest split any has (0: none splits) */
+int nwc_gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int max);
+int64_t nwc_gemm_tiles(const kern *k, const gcfg *c) { return k->gb * ((k->gm + c->bm - 1) / c->bm) * ((k->gn + c->bn - 1) / c->bn); }
+static int64_t gemm_tiles(const kern *k, const gcfg *c) { return k->gb * ((k->gm + c->bm - 1) / c->bm) * ((k->gn + c->bn - 1) / c->bn); }
+static int64_t gemm_ct(const kern *k)
+{
+    gcfg cand[64];
+    int64_t ct = 0;
+    for (int pr = 0; pr < 3; pr++) {
+        const int nc = nwc_gemm_candidates(k, (gprec)pr, nwc_sms(), cand, 64);
+        for (int i = 0; i < nc; i++)
+            if (cand[i].split > 1 && gemm_tiles(k, &cand[i]) > ct) ct = gemm_tiles(k, &cand[i]);
+    }
+    return (ct + 3) / 4 * 4;
+}
+int64_t nwc_gemm_part_floats(const jprog *p, const kern *k)
+{
+    gcfg cand[64];
+    int sp = 1;
+    for (int pr = 0; pr < 3; pr++) {
+        const int nc = nwc_gemm_candidates(k, (gprec)pr, nwc_sms(), cand, 64);
+        for (int i = 0; i < nc; i++)
+            if (cand[i].split > sp) sp = cand[i].split;
+    }
+    return sp > 1 ? gemm_ct(k) + (int64_t)sp * p->slot[k->out].numel : 0;
+}
+/* part 0: wait for the tile's other splits (the last to finish goes on), 1: an element v1, v2 (its scope open) summed, 2: the end */
+static void gemm_finish(sbuf *b, const jprog *p, const kern *k, const gcfg *c, int part)
+{
+    if (part == 0) {
+        sb(b, "    __shared__ int g_last;\n    __threadfence();\n    __syncthreads();\n");
+        sb(b, "    if (threadIdx.x == 0) g_last = atomicAdd((unsigned *)b%d + (v0 * %lldll + blockIdx.y) * %lldll + bx, 1u) == %du;\n", k->part - 1,
+           (long long)((k->gm + c->bm - 1) / c->bm), (long long)((k->gn + c->bn - 1) / c->bn), c->split - 1);
+        sb(b, "    __syncthreads();\n    if (g_last) {\n    __threadfence();\n");
+    } else if (part == 1) {
+        sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n", (long long)k->gm, (long long)k->gn);
+        emit_sub(b, k, k->gout, 12);
+        sb(b, "            float a = 0.f;\n            for (int j = 0; j < %d; j++) a += ((volatile float *)b%d)[%lldll + j * %lldll + t%d];\n", c->split,
+           k->part - 1, (long long)gemm_ct(k), (long long)p->slot[k->out].numel, k->gout);
+        sb(b, "            b%d[t%d] = a;\n", k->out, k->gout);
+        if (k->gsym) {   /* (the mirror: gemm_store) */
+            sb(b, "            if (v2 / %d * %d >= (v1 / %d + 1) * %d) {\n", c->bm, c->bm, c->bn, c->bn);
+            sb(b, "                const int64_t w1 = v1;\n                {\n                const int64_t v1 = v2, v2 = w1;\n");
+            emit_sub(b, k, k->gout, 16);
+            sb(b, "                b%d[t%d] = a;\n                }\n            }\n", k->out, k->gout);
+        }
+        sb(b, "        }\n    }\n");
+    } else sb(b, "    }\n");
+}
 /* a GEMM's output element (v1, v2) = (e1, e2) of value v; symmetric (kern gsym): also at (v2, v1) when that falls in a tile
    the kernel skips (every element stored once: a skipped tile's elements mirror kept ones) */
-static void gemm_store(sbuf *b, const kern *k, const gcfg *c, const char *stor, const char *e1, const char *e2, const char *v)
+static void gemm_store(sbuf *b, const kern *k, const gcfg *c, const char *stor, const char *e1, const char *e2, const char *v, int dsplit)
 {
     sb(b, "    {\n        const int64_t v1 = %s, v2 = %s;\n", e1, e2);
     sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n", (long long)k->gm, (long long)k->gn);
     emit_sub(b, k, k->gout, 12);
-    sb(b, stor, k->out, k->gout, v);
+    if (dsplit) sb(b, stor, k->gout, v);   /* (a split's partial: gemm_finish sums them, and mirrors) */
+    else sb(b, stor, k->out, k->gout, v);
     sb(b, "        }\n");
-    if (k->gsym) {
+    if (k->gsym && !dsplit) {
         sb(b, "        if (v1 < %lldll && v2 < %lldll && v2 / %d * %d >= (v1 / %d + 1) * %d) {\n", (long long)k->gm, (long long)k->gn, c->bm, c->bm, c->bn, c->bn);
         sb(b, "            const int64_t w1 = v1;\n            {\n            const int64_t v1 = v2, v2 = w1;\n");
         emit_sub(b, k, k->gout, 12);
@@ -1828,7 +1894,17 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
            (long long)chunk, (long long)chunk, (long long)k->gk, (long long)chunk, (long long)k->gk);
         if (k->gsym) sb(b, "    if (m0 >= n0 + %d) return;   /* (symmetric: below the diagonal, stored as the mirror) */\n", BN);
     }
-    const char *stor = c->split > 1 ? "            atomicAdd(&b%d[t%d], %s);\n" : "            b%d[t%d] = %s;\n";
+    /* split-K: each split's products into the part slot (gemm_part: counters an output tile, then partials [split][out]);
+       the last split of a tile to finish adds them in a fixed order (gemm_finish): the same sums in every run */
+    const int dsplit = c->split > 1 && k->part;
+    if (dsplit && gemm_ct(k) + (int64_t)c->split * p->slot[k->out].numel > p->slot[k->part - 1].numel)
+        nwc_fail("GEMM kernel %d (%lld x %lld x %lld, batch %lld, split %d): its split-K scratch holds %lld floats, needs %lld", ki, (long long)k->gm,
+                 (long long)k->gn, (long long)k->gk, (long long)k->gb, c->split, (long long)p->slot[k->part - 1].numel,
+                 (long long)(gemm_ct(k) + (int64_t)c->split * p->slot[k->out].numel));
+    char pstor[160];
+    snprintf(pstor, sizeof pstor, "            ((volatile float *)b%d)[%lldll + (bz %%%% %d) * %lldll + t%%d] = %%s;\n", k->part - 1,
+             (long long)gemm_ct(k), c->split, (long long)p->slot[k->out].numel);
+    const char *stor = dsplit ? pstor : c->split > 1 ? "            atomicAdd(&b%d[t%d], %s);\n" : "            b%d[t%d] = %s;\n";
     if (c->prec == GP_F32) {
         const int TM = c->tm, TN = c->tn, RY = BM / TM, RX = BN / TN, NT = RY * RX;
         sb(b, "    __shared__ __align__(16) float As[%d][%d];\n    __shared__ __align__(16) float Bs[%d][%d];\n", BK, BM + 4, BK, BN + 4);
@@ -1874,8 +1950,17 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                 char e1[96], e2[96], v[24];
                 snprintf(e1, sizeof e1, "m0 + tr * %d + %d", TM, i), snprintf(e2, sizeof e2, "n0 + tc * %d + %d", TN, j);
                 snprintf(v, sizeof v, "c%d_%d", i, j);
-                gemm_store(b, k, c, stor, e1, e2, v);
+                gemm_store(b, k, c, stor, e1, e2, v, dsplit);
             }
+        if (dsplit) {
+            gemm_finish(b, p, k, c, 0);
+            for (int i = 0; i < TM; i++)
+                for (int j = 0; j < TN; j++) {
+                    sb(b, "    {\n        const int64_t v1 = m0 + tr + %d, v2 = n0 + tc + %d;\n", i * RY, j * RX);
+                    gemm_finish(b, p, k, c, 1);
+                }
+            gemm_finish(b, p, k, c, 2);
+        }
         sb(b, "}\n");
         return;
     }
@@ -1984,8 +2069,18 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                 char e1[96], e2[96], v[24];
                 snprintf(e1, sizeof e1, "m0 + wm + %d + g + %d", i * 16, q >= 2 ? 8 : 0), snprintf(e2, sizeof e2, "n0 + wn + %d + 2 * t + %d", j * 8, q & 1);
                 snprintf(v, sizeof v, "d%d_%d_%d", i, j, q);
-                gemm_store(b, k, c, stor, e1, e2, v);
+                gemm_store(b, k, c, stor, e1, e2, v, dsplit);
             }
+    if (dsplit) {
+        gemm_finish(b, p, k, c, 0);
+        for (int i = 0; i < MT; i++)
+            for (int j = 0; j < NTL; j++)
+                for (int q = 0; q < 4; q++) {
+                    sb(b, "    {\n        const int64_t v1 = m0 + wm + %d + g + %d, v2 = n0 + wn + %d + 2 * t + %d;\n", i * 16, q >= 2 ? 8 : 0, j * 8, q & 1);
+                    gemm_finish(b, p, k, c, 1);
+                }
+        gemm_finish(b, p, k, c, 2);
+    }
     sb(b, "}\n");
     unroll_note(b);
 }
