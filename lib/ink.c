@@ -321,6 +321,26 @@ int64_t ink_infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_
     return r;
 }
 
+/* a training tile of the timesformer / v8in pipelines: planes z0.. z0 + nd - 1 (reversed for INK_REVERSE), u8 clipped to 200,
+   times scale; 0 when no plane has CT in the tile (the pipelines run no such tile) */
+int ink_prepare_clip(const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, int64_t z0, int nd,
+                     int T, float scale, float *out)
+{
+    if (z0 < 0 || z0 + nd > D) return -1;
+    int any = 0;
+    for (int z = 0; z < nd; z++) {
+        const int64_t zz = dir == INK_REVERSE ? z0 + nd - 1 - z : z0 + z;
+        for (int y = 0; y < T; y++)
+            for (int x = 0; x < T; x++) {
+                const int64_t yy = y0 + y, xx = x0 + x;
+                const int u = yy < H && xx < W ? vol[(zz * H + yy) * W + xx] : 0;
+                any |= u > 0;
+                out[((int64_t)z * T + y) * T + x] = (float)(u < 200 ? u : 200) * scale;
+            }
+    }
+    return any;
+}
+
 /* ---- the timesformer / v8in training recipe ---- */
 typedef struct {
     nt_opt opt;

@@ -221,4 +221,9 @@ static double train(ink_model *m, const float *x, const float *y, const float *m
 {
     return ink_train_dice_bce(m, forward, 3e-5, 0.01, x, y, mask, lr);   /* train_timesformer_og.py: AdamW(lr 3e-5), default decay */
 }
-const ink_ops ink_timesformer_ops = {.open = open, .forward = probs, .loaded = loaded, .infer = infer, .train = train};
+static int prepare(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, float *out)
+{
+    (void)m;
+    return ink_prepare_clip(vol, D, H, W, dir, y0, x0, D / 2 - 13, NF, 64, 1.0f / 200.0f, out);
+}
+const ink_ops ink_timesformer_ops = {.open = open, .forward = probs, .loaded = loaded, .infer = infer, .train = train, .prepare = prepare};

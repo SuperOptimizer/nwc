@@ -29,6 +29,8 @@ extern const ink_ops ink_timesformer_ops, ink_v8in_ops, ink_ink9um_ops;
 double ink_train_dice_bce(ink_model *m, nt (*logits)(ink_model *, nt), double lr0, double wd, const float *x, const float *y,
                           const float *mask, double lr);
 extern int ink_training;
+int ink_prepare_clip(const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, int64_t z0, int nd,
+                     int T, float scale, float *out);
 
 /* parameters by state-dict name: the same name gives the same tensor. init > 0: normal with that std, 0: zeros, < 0: the
    constant -init. state: not trainable (running statistics, buffers). */

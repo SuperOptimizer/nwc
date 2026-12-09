@@ -164,4 +164,9 @@ static double train(ink_model *m, const float *x, const float *y, const float *m
 {
     return ink_train_dice_bce(m, forward, 2e-5, 1e-6, x, y, mask, lr);   /* training/configs/v8in.json: lr 2e-5, weight_decay 1e-6 */
 }
-const ink_ops ink_v8in_ops = {.forward = probs, .infer = infer, .train = train};
+static int prepare(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, float *out)
+{
+    (void)m;
+    return ink_prepare_clip(vol, D, H, W, dir, y0, x0, (D - 24) / 2, 24, 64, (float)(1.0 / 255.0), out);
+}
+const ink_ops ink_v8in_ops = {.forward = probs, .infer = infer, .train = train, .prepare = prepare};

@@ -183,7 +183,7 @@ int main(int argc, char **argv)
             }
             const double f = st < warmup ? (double)st / (warmup > 1 ? warmup : 1)
                                          : 0.5 * (1 + cos(M_PI * (double)(st - warmup) / (double)(steps - warmup > 1 ? steps - warmup : 1)));
-            const double l = ink_train_step(m, x, y, mk, lr > 0 ? f * lr : -f);
+            const double l = ink_train_step(m, x, y, msk || p->fam == INK_INK9UM ? mk : nullptr, lr > 0 ? f * lr : -f);
             if (isnan(l)) return 1;
             if (st == 0) first = l;
             last = l;
