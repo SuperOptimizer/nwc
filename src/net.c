@@ -42,6 +42,14 @@ uint64_t nn_hash(const void *p, size_t n, uint64_t h)
     return h ^ (h >> 32);
 }
 
+/* The job token (NWC_NET_TOKEN, any string; unset: none) is folded into the seed of every frame's checksum: a peer of
+   another job or run, or anything that is not nwc, fails its very first frame and is dropped at once. */
+static uint64_t token_seed(void)
+{
+    const char *t = getenv("NWC_NET_TOKEN");
+    return 0x6e7763 ^ (t && *t ? nn_hash(t, strlen(t), 0x746f6b656e) : 0);
+}
+
 double nn_now(void)
 {
     struct timespec t;
@@ -132,7 +140,7 @@ void nconn_send(nconn *c, int type, uint64_t key, uint64_t off, uint64_t total, 
         if (z) f->p = z, f->h.len = (uint32_t)zl;
         else f->p = malloc(len), memcpy(f->p, p, len);
     }
-    f->h.sum = nn_hash(f->p, f->h.len, nn_hash(&f->h, sizeof f->h, 0x6e7763));
+    f->h.sum = nn_hash(f->p, f->h.len, nn_hash(&f->h, sizeof f->h, token_seed()));
     nframe **h = bulk ? &c->lo : &c->hi, **t = bulk ? &c->lot : &c->hit;
     if (*t) (*t)->next = f;
     else *h = f;
@@ -210,12 +218,12 @@ int nconn_read(nconn *c, void (*fn)(void *, nconn *, const nhdr *, const uint8_t
         nhdr h = c->in;
         const uint64_t sum = h.sum;
         h.sum = 0;
-        if (nn_hash(c->inbuf, h.len, nn_hash(&h, sizeof h, 0x6e7763)) != sum) {
-            fprintf(stderr, "nwc net: checksum mismatch in a frame from %s (type %d, %u bytes): dropping the connection\n", c->peer, h.type, h.len);
+        if (nn_hash(c->inbuf, h.len, nn_hash(&h, sizeof h, token_seed())) != sum) {
+            fprintf(stderr, "nwc net: checksum mismatch in a frame from %s (type %d, %u bytes; corrupt, or a peer with another NWC_NET_TOKEN): dropping the connection\n", c->peer, h.type, h.len);
             c->err = 1;
             return -1;
         }
-        c->inh = c->inp = 0, c->last_rx = nn_now();
+        c->inh = c->inp = 0, c->last_rx = nn_now(), c->ok = 1;
         uint8_t *pl = c->inbuf, *dec = nullptr;
         if (h.flags & (NF_ZSTD | NF_LZ4)) {
             dec = malloc(h.rawlen + 1);

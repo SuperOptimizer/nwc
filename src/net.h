@@ -56,7 +56,7 @@ typedef struct {
     size_t inh, inp;                /* header bytes / payload bytes read */
     uint8_t *inbuf;
     double last_rx;
-    int err;
+    int err, ok;                    /* ok: a valid frame has arrived (the peer holds our token) */
     char peer[64];
 } nconn;
 void nconn_init(nconn *, int fd);

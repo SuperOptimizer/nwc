@@ -4,6 +4,7 @@
    resume reading the same data, fp8 with error feedback, chaos (drops, delays, corrupted frames) and the job queue. */
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <signal.h>
@@ -108,6 +109,30 @@ int nwc_net_child(int argc, char **argv)
 /* ---- the parent: processes ---- */
 static char exe[1024], dir[256];
 static int port;
+static int lfd = -1;       /* the coordinator's listening socket, bound by the test and kept: no other process can take the port in between */
+static int spawn_fd = -1;  /* inherited by the next child (the coordinator) */
+/* every child of a test, and a deadline for the test: when it passes, the children are killed, so a hung run fails (the
+   waits below give up when `expired` is set) */
+enum { MAXKIDS = 64, DEADLINE_S = 110 };
+static volatile pid_t kids[MAXKIDS];
+static volatile sig_atomic_t expired;
+static void on_alarm(int sig)
+{
+    (void)sig;
+    expired = 1;
+    for (int i = 0; i < MAXKIDS; i++)
+        if (kids[i] > 0) kill(kids[i], SIGKILL);
+}
+static void kid_add(pid_t p)
+{
+    for (int i = 0; i < MAXKIDS; i++)
+        if (kids[i] <= 0) { kids[i] = p; return; }
+}
+static void kid_del(pid_t p)
+{
+    for (int i = 0; i < MAXKIDS; i++)
+        if (kids[i] == p) kids[i] = 0;
+}
 static pid_t spawn(const char *log, const char *const *env, const char *const *args)
 {
     int ne = 0, na = 0;
@@ -140,10 +165,12 @@ static pid_t spawn(const char *log, const char *const *env, const char *const *a
     const pid_t p = fork();
     if (p == 0) {
         freopen(lp, "a", stderr), freopen(lp, "a", stdout);
+        if (spawn_fd >= 0) fcntl(spawn_fd, F_SETFD, 0);
         execve(exe, av, ev);
         _exit(127);
     }
     free(ev), free(av);
+    kid_add(p);
     return p;
 }
 static int reap(pid_t p, double timeout)   /* exit status, or -1 (killed on timeout) */
@@ -152,10 +179,10 @@ static int reap(pid_t p, double timeout)   /* exit status, or -1 (killed on time
     int st;
     for (;;) {
         const pid_t r = waitpid(p, &st, WNOHANG);
-        if (r == p) return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
-        if (r < 0) return -1;
+        if (r == p) return kid_del(p), WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+        if (r < 0) return kid_del(p), -1;
         if (nn_now() > t0 + timeout) {
-            kill(p, SIGKILL), waitpid(p, &st, 0);
+            kill(p, SIGKILL), waitpid(p, &st, 0), kid_del(p);
             fprintf(stderr, "  (pid %d timed out)\n", (int)p);
             return -1;
         }
@@ -196,12 +223,25 @@ static int setup(void)
     const char *t = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
     snprintf(dir, sizeof dir, "%s/nwc-net-XXXXXX", t);
     if (!mkdtemp(dir)) return -1;
-    const int fd = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    /* a token of this test's own in every frame (NWC_NET_TOKEN, inherited by its children): a stray peer, from another
+       suite running at the same time, is dropped at its first frame */
+    static int ntest;
+    char tok[96];
+    snprintf(tok, sizeof tok, "net-test-%d-%d-%.0f", (int)getpid(), ntest++, nn_now() * 1e6);
+    setenv("NWC_NET_TOKEN", tok, 1);
+    if (lfd >= 0) close(lfd);
+    lfd = nn_listen("127.0.0.1:0");
+    struct sockaddr_in a;
     socklen_t al = sizeof a;
-    if (bind(fd, (struct sockaddr *)&a, sizeof a) || getsockname(fd, (struct sockaddr *)&a, &al)) return -1;
+    if (lfd < 0 || getsockname(lfd, (struct sockaddr *)&a, &al)) return -1;
+    fcntl(lfd, F_SETFD, FD_CLOEXEC);
     port = ntohs(a.sin_port);
-    close(fd);
+    expired = 0;
+    for (int i = 0; i < MAXKIDS; i++) kids[i] = 0;
+    struct sigaction sa = {.sa_handler = on_alarm};
+    sigaction(SIGALRM, &sa, nullptr);
+    const char *dl = getenv("NWC_NET_TEST_DEADLINE");
+    alarm(dl ? (unsigned)atoi(dl) : DEADLINE_S);
     return 0;
 }
 static char hp[64], netenv[96];
@@ -213,8 +253,12 @@ static pid_t coord_start(const char *state)
     snprintf(hp, sizeof hp, "127.0.0.1:%d", port), snprintf(netenv, sizeof netenv, "NWC_NET=%s", hp);
     char sd[512];
     snprintf(sd, sizeof sd, "%s/%s", dir, state ? state : "coord");
-    const char *env[] = {"NWC_NET_HB=0.2", "NWC_NET_TIMEOUT=3", "NWC_NET_GRACE=1", "NWC_NET_CHAOS=", settle_env, straggle_env, nullptr};
+    char fe[32];
+    snprintf(fe, sizeof fe, "NWC_COORD_FD=%d", lfd);
+    const char *env[] = {"NWC_NET_HB=0.2", "NWC_NET_TIMEOUT=3", "NWC_NET_GRACE=1", "NWC_NET_CHAOS=", settle_env, straggle_env, fe, nullptr};
+    spawn_fd = lfd;
     const pid_t p = spawn("coord.log", env, (const char *[]){"coord", hp, sd, nullptr});
+    spawn_fd = -1;
     for (int i = 0; i < 200; i++) {
         const int fd = nn_connect(hp, 1);
         if (fd >= 0) { close(fd); return p; }
@@ -287,6 +331,11 @@ static double final_loss(const res *r, int k)   /* mean of the last k steps' los
 #define CHECK(c, ...) do { if (!(c)) { fprintf(stderr, "  FAIL %s:%d: ", __FILE__, __LINE__), fprintf(stderr, __VA_ARGS__), fputc('\n', stderr); bad = 1; } } while (0)
 static void finish(int bad, const char *const *logs)
 {
+    alarm(0);
+    if (expired) fprintf(stderr, "  (the test passed its %d s deadline: its processes were killed)\n", DEADLINE_S);
+    for (int i = 0; i < MAXKIDS; i++)
+        if (kids[i] > 0) kill(kids[i], SIGKILL), waitpid(kids[i], nullptr, 0), kids[i] = 0;
+    if (lfd >= 0) close(lfd), lfd = -1;
     if (bad)
         for (int i = 0; logs[i]; i++) cat(logs[i]);
     if (!bad && !getenv("NWC_NET_TEST_KEEP")) rmtree(dir);
@@ -498,10 +547,10 @@ static int test_net_kill_join(void)
     minenv = "NWC_NET_MIN=3";
     const pid_t a = worker("a", 60, 4, slow), b = worker("b", 60, 4, slow), k = worker("k", 60, 4, slow);
     minenv = "NWC_NET_MIN=2";
-    while (steps_done("k") < 10 && nn_now() < 1e12) usleep(10000);
+    while (steps_done("k") < 10 && !expired) usleep(10000);
     kill(k, SIGKILL), reap(k, 5);
     const double tk = nn_now();
-    while (steps_done("a") < 30) usleep(10000);
+    while (steps_done("a") < 30 && !expired) usleep(10000);
     const pid_t j = worker("j", 60, 4, slow);
     CHECK(!reap(a, 180) && !reap(b, 180) && !reap(j, 180), "a worker failed");
     coord_stop(c);
@@ -531,7 +580,7 @@ static int test_net_coord_restart(void)
     pid_t c = coord_start(nullptr);
     const char *e0[] = {"NWC_NET_SLOT=0", "NWC_TEST_SLEEP_MS=40", nullptr}, *e1[] = {"NWC_NET_SLOT=1", "NWC_TEST_SLEEP_MS=40", nullptr};
     pid_t a = worker("a", 40, 4, e0), b = worker("b", 40, 4, e1);
-    while (steps_done("a") < 12) usleep(10000);
+    while (steps_done("a") < 12 && !expired) usleep(10000);
     coord_stop(c);
     usleep(1500000);
     settle_env = "NWC_NET_SETTLE=3";
@@ -682,7 +731,7 @@ static int test_net_jobs(void)
     pid_t w2 = spawn("w2.log", we, (const char *[]){"work", hp, nullptr});
     const double t0 = nn_now();
     int done = 0;
-    while (!done && nn_now() < t0 + 30) {
+    while (!done && !expired && nn_now() < t0 + 30) {
         jobs_cmd((const char *[]){"jobs", hp, "list", nullptr}, out, sizeof out);
         done = !strstr(out, "pending") && !strstr(out, "running") && strstr(out, "job 3");
         usleep(200000);
@@ -701,3 +750,72 @@ static int test_net_jobs(void)
     return bad;
 }
 NWC_TEST(net_jobs);
+
+/* strays on the coordinator's port while a job runs: a peer that connects and says nothing, one sending garbage, half a
+   header, a well-formed frame under another job's token and one with none, a peer that sends and then lingers. None of
+   them becomes a member or holds up a collective: the workers finish, equal to each other and to a run without strays */
+static int stray(const char *token, int kind)
+{
+    const int fd = nn_connect(hp, 2);
+    if (fd < 0) return -1;
+    if (kind == 0) return fd;   /* silent */
+    if (kind == 1) {
+        char g[200];
+        for (int i = 0; i < 200; i++) g[i] = (char)(i * 37 + 11);
+        if (write(fd, g, sizeof g) < 0) {}
+        return fd;
+    }
+    if (kind == 2) {   /* half of a header */
+        const uint32_t m = NF_MAGIC;
+        char h[30] = {0};
+        memcpy(h, &m, 4);
+        if (write(fd, h, sizeof h) < 0) {}
+        return fd;
+    }
+    char *old = getenv("NWC_NET_TOKEN") ? strdup(getenv("NWC_NET_TOKEN")) : nullptr;
+    if (token) setenv("NWC_NET_TOKEN", token, 1);
+    else unsetenv("NWC_NET_TOKEN");
+    nconn c;
+    nconn_init(&c, fd);
+    nconn_send(&c, NM_HELLO, 0x1234, 0, 0, (uint64_t)-1, 0, 0, "stray\0x", 8, 0);   /* (a HELLO that would take a slot) */
+    for (int i = 0; i < 50 && nconn_want_write(&c); i++) nconn_flush(&c), usleep(1000);
+    if (old) setenv("NWC_NET_TOKEN", old, 1);
+    else unsetenv("NWC_NET_TOKEN");
+    free(old);
+    c.fd = -1;   /* (kept open by the caller) */
+    nconn_close(&c);
+    return fd;
+}
+static int test_net_foreign(void)
+{
+    if (setup()) return 1;
+    int bad = 0;
+    setenv("NWC_NET_HANDSHAKE", "1", 1);
+    pid_t c = coord_start(nullptr);
+    const char *e0[] = {"NWC_NET_SLOT=0", "NWC_TEST_SLEEP_MS=60", nullptr}, *e1[] = {"NWC_NET_SLOT=1", "NWC_TEST_SLEEP_MS=60", nullptr};
+    pid_t a = worker("a", 30, 4, e0), b = worker("b", 30, 4, e1);
+    int fds[16], nf = 0;
+    for (int round = 0; round < 3; round++) {
+        while (steps_done("a") < 3 + 5 * round && !expired) usleep(10000);
+        for (int k = 0; k < 5; k++) fds[nf++] = stray(k == 3 ? "another-job" : nullptr, k);
+        if (round == 0) fds[nf++] = stray("another-job", 3);
+    }
+    CHECK(!reap(a, 100) && !reap(b, 100), "a worker failed with strays about");
+    for (int i = 0; i < nf; i++)
+        if (fds[i] >= 0) close(fds[i]);
+    coord_stop(c);
+    c = coord_start(nullptr);
+    pid_t ra = worker("ra", 30, 4, (const char *[]){"NWC_NET_SLOT=0", "NWC_TEST_SLEEP_MS=60", nullptr}),
+          rb = worker("rb", 30, 4, (const char *[]){"NWC_NET_SLOT=1", "NWC_TEST_SLEEP_MS=60", nullptr});
+    CHECK(!reap(ra, 100) && !reap(rb, 100), "a reference worker failed");
+    coord_stop(c);
+    res A, B, R;
+    CHECK(!load("a", &A) && !load("b", &B) && !load("ra", &R), "results missing");
+    CHECK(pdiff(&A, &B) == 0, "workers differ: %g", pdiff(&A, &B));
+    CHECK(pdiff(&A, &R) == 0, "strays vs none: %g", pdiff(&A, &R));
+    unload(&A), unload(&B), unload(&R);
+    unsetenv("NWC_NET_HANDSHAKE");
+    finish(bad, (const char *[]){"coord.log", "a.log", "b.log", "ra.log", nullptr});
+    return bad;
+}
+NWC_TEST(net_foreign);

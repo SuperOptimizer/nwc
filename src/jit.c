@@ -562,7 +562,8 @@ static void tune(jprog *p, void **scratch)
             if (getenv("NWC_TUNE_VERBOSE"))
                 fprintf(stderr, "nwc tune: kernel %d (%lld x %lld x %lld, batch %lld): candidate %d of %d, %.3f ms\n", i, (long long)k->gm,
                         (long long)k->gn, (long long)k->gk, (long long)k->gb, pick, nc, best * 1e3);
-            if ((f = fopen(path, "w"))) fprintf(f, "%d\n", pick), fclose(f);
+            char tp[1400];
+            if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%d\n", pick), nwc_cache_wclose(f, tp, path);
         }
         p->cfg[i] = cand[pick];
     }
@@ -914,11 +915,12 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
             if (verbose)
                 fprintf(stderr, "nwc tune: conv kernel %d: %d %d %d %d %d %d %d %d %d, %.3f ms\n", t->i, best[0], best[1], best[2], best[3], best[4],
                         best[5], best[6], best[7], best[8], t->bt * 1e3);
-            FILE *f = fopen(t->path, "w");
+            char tp[1400];
+            FILE *f = nwc_cache_wopen(t->path, tp, sizeof tp);
             if (f) {
                 for (int q = 0; q < NWC_DV; q++) fprintf(f, "%d ", best[q]);
                 fprintf(f, "\n");
-                fclose(f);
+                nwc_cache_wclose(f, tp, t->path);
             }
         }
         memcpy(p->k[t->i].dv, best, sizeof t->best);
@@ -1157,7 +1159,8 @@ static void dev_measure(double *mhz, double *gbs)
             }
             cb = bt < 1e29 ? 2.0 * (double)n * 16 / bt / 1e9 : 0;
             cudaFree(o), cudaFree(r), cudaFree(x), cudaFree(y);
-            if (cm > 0 && cb > 0 && (f = fopen(path, "w"))) fprintf(f, "%.1f %.1f\n", cm, cb), fclose(f);
+            char tp[1400];
+            if (cm > 0 && cb > 0 && (f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%.1f %.1f\n", cm, cb), nwc_cache_wclose(f, tp, path);
         }
         free(path);
         if (!(cm > 0)) cm = dp.clockRate / 1e3;
@@ -1773,7 +1776,8 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
             if (verbose) fprintf(stderr, "nwc search: %.2f GFLOP, %d kernels: no other schedule\n", flops / 1e9, best->nk);
             build(best);
             pool_close();
-            if ((f = fopen(path, "w"))) fprintf(f, "%d\n", 0), fclose(f);
+            char tp[1400];
+            if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%d\n", 0), nwc_cache_wclose(f, tp, path);
             free(path);
             return best;
         }
@@ -1833,7 +1837,8 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
     pool.hold = 0;
     pool_close();
     if (verbose) fprintf(stderr, "nwc search: schedule %d of %d candidates, %.3f ms, %.1f s (tuned: %.1f s)\n", win, ncand, bt * 1e3, t1 - t0, wall() - t0);
-    if ((f = fopen(path, "w"))) fprintf(f, "%d\n", win), fclose(f);
+    char tp[1400];
+    if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%d\n", win), nwc_cache_wclose(f, tp, path);
     free(path);
     return best;
 }

@@ -293,10 +293,13 @@ typedef struct { double mcc, pre, tload, tgemm, tgl, tconv, tcl, srch, build, fi
 extern nwc_jt_t nwc_jt;
 double nwc_wall(void);
 int nwc_cpus(void);
+#include <stdio.h>
 #include <sys/types.h>
 pid_t nwc_spawn(const char *path, char *const *argv, char *const *envp, int quiet);   /* without copying this process */
 pid_t nwc_spawn_io(const char *path, char *const *argv, char *const *envp, int quiet, int in, int out);   /* in / out: its stdin / stdout (-1: ours) */
 int nwc_cc_cached(const char *src, int cuda);
+FILE *nwc_cache_wopen(const char *path, char *tmp, size_t n);   /* a cache file written under a temporary name ... */
+void nwc_cache_wclose(FILE *, const char *tmp, const char *path);   /* ... and renamed to path (atomic) */
 typedef struct nwc_ccjob nwc_ccjob;
 nwc_ccjob *nwc_cc_begin(const char *src, int cuda);   /* one compile, not waited for */
 char *nwc_cc_poll(nwc_ccjob *, int wait);              /* its path when done (the job freed), else nullptr */   /* whether nwc_cc has it already */   /* the cores this process may use (affinity, cgroup quota) */

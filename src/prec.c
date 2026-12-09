@@ -493,7 +493,8 @@ nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_nod
             nwc_freeze_on = 0;
             got = search(nr, roots, kinds, targets, S, ns);
             nwc_freeze_on = fz, nsearch++;
-            if ((f = fopen(path, "w"))) fprintf(f, "%s\n", got), fclose(f);
+            char tp[1400];
+            if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%s\n", got), nwc_cache_wclose(f, tp, path);
         }
         free(path);
         if (nmemo == 64) free(memo[--nmemo].as);

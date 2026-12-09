@@ -586,7 +586,9 @@ int nwc_coord_main(const char *hp, const char *dir)
     signal(SIGPIPE, SIG_IGN);
     nn_chaos_init(0);
     nn_chaos.kill = nn_chaos.delay = 0;
-    int lfd = nn_listen(hp);
+    int lfd = getenv("NWC_COORD_FD") ? atoi(getenv("NWC_COORD_FD")) : -1;   /* (tests: a socket bound and listening already) */
+    if (lfd >= 0) nn_sockopts(lfd);
+    else lfd = nn_listen(hp);
     for (int i = 0; i < 40 && lfd < 0 && errno == EADDRINUSE; i++) usleep(250000), lfd = nn_listen(hp);   /* (a previous one exiting) */
     if (lfd < 0) { fprintf(stderr, "nwc coord: cannot listen on %s: %s\n", hp, strerror(errno)); return 1; }
     C.gstep = -1, C.donor = -1, C.dir = dir;
@@ -620,6 +622,7 @@ int nwc_coord_main(const char *hp, const char *dir)
     }
     logf_("listening on %s", hp);
     struct pollfd pf[MAXC + 1];
+    const double hs_to = envd("NWC_NET_HANDSHAKE", 5);
     for (;;) {
         pf[0] = (struct pollfd){lfd, POLLIN, 0};
         for (int i = 0; i < C.nc; i++) pf[i + 1] = (struct pollfd){C.c[i]->fd, (short)(POLLIN | (nconn_want_write(C.c[i]) ? POLLOUT : 0)), 0};
@@ -641,6 +644,13 @@ int nwc_coord_main(const char *hp, const char *dir)
             const uint64_t na = (uint64_t)__builtin_popcountll(live_mask());
             for (int i = 0; i < C.nc; i++)
                 if (C.cm[i] >= 0) nconn_send(C.c[i], NM_HB, 0, 0, 0, (uint64_t)C.gstep, na, 0, nullptr, 0, 0);
+        }
+        for (int i = C.nc - 1; i >= 0; i--) {   /* strays: no valid frame (not nwc, or another job's token) soon, or a client gone quiet */
+            nconn *c = C.c[i];
+            if (C.cm[i] < 0 && now > c->last_rx + (c->ok ? 60 : hs_to)) {
+                fprintf(stderr, "nwc coord: dropping %s: %s\n", c->peer, c->ok ? "idle" : "no valid frame (not this job's peer)");
+                c->err = 1;
+            }
         }
         for (int s = 0; s < MAXM; s++) {
             member *m = &C.m[s];
