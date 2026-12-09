@@ -1,0 +1,45 @@
+#pragma once
+/* internals of the ink models (lib/ink*.c): the model record, the parameter registry, torch-layout layers, the tile runner */
+#include <stdint.h>
+#include "nt.h"
+#include "nt_ink.h"
+
+struct ink_model {
+    const ink_profile *p;
+    int batch;
+    int64_t nparams;
+    void *cfg;   /* family-specific */
+    float *tab;  /* family tables (timesformer rotary sin / cos) */
+};
+
+typedef struct {
+    int (*open)(ink_model *, const char *ckpt);   /* before the build: read the checkpoint's configuration (may be null) */
+    nt (*forward)(ink_model *, nt x);
+    void (*loaded)(ink_model *);                  /* after the checkpoint (derived tables) */
+    int64_t (*infer)(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid);
+} ink_ops;
+extern const ink_ops ink_timesformer_ops, ink_v8in_ops;
+
+/* parameters by state-dict name: the same name gives the same tensor. init > 0: normal with that std, 0: zeros, < 0: the
+   constant -init. state: not trainable (running statistics, buffers). */
+nt ink_P(int rank, const int64_t *sh, double init, int state, const char *fmt, ...);
+nt ink_P1(int64_t n, double init, const char *fmt, ...);
+nt ink_find(const char *name);   /* a registered tensor, or null */
+void ink_reg_reset(void);
+int64_t ink_reg_count(void);
+
+/* layers in torch's layouts; pre is the module's name ("backbone.layer1.0.conv1") */
+nt ink_chanv(nt v, int rank);                                                   /* [C] -> [1][C][1..] */
+nt ink_conv(nt x, const char *pre, int64_t co, const int *k, const int *s, const int *p, int bias);   /* Conv2d / Conv3d */
+nt ink_linear(nt x, const char *pre, int64_t out, int bias);                   /* Linear: weight [out][in] */
+nt ink_bn(nt x, const char *pre, double eps);                                  /* BatchNorm (eval: running statistics) */
+nt ink_ln(nt x, const char *pre, double eps);                                  /* LayerNorm over the last axis */
+nt ink_gn(nt x, const char *pre, int groups, double eps);                      /* GroupNorm */
+nt ink_sl(nt x, int axis, int64_t lo, int64_t hi);
+nt ink_cat2(nt a, nt b, int axis);
+nt ink_rs(nt x, int rank, ...);                                                /* reshape, dims as int64_t varargs */
+
+/* host helpers of the SDK pipelines */
+int ink_grid(int64_t len, int tile, int stride, int64_t *pos);   /* the SDK's grid(): range(0, len - tile + 1, stride) + len - tile */
+void ink_stats_reset(void);
+void ink_stats_add(double step_s, int64_t tiles);

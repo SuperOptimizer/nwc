@@ -1,0 +1,60 @@
+#pragma once
+/* The ink models of LimeGS/ink-sdk (lib/ink*.c): each of the SDK's adapter families as an nwc net whose parameters carry
+   the checkpoint's state-dict names, and the SDK's inference pipeline around it (depth window and order, intensity scaling,
+   tiling, blending, the forward / reverse / mean maps). docs/nets.md lists the families and their sources;
+   examples/inksdk.c runs a profile on a surface volume and matches it against the SDK's PyTorch output.
+
+   A surface volume is uint8 [D][H][W] (layers, rows, columns) at the profile's scale. Maps are float [H][W] probabilities,
+   0 where the profile writes no prediction (no CT under the pixel, no tile). */
+#include <stdint.h>
+#include "nt.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum { INK_TIMESFORMER, INK_V8IN, INK_CANONICAL, INK_HECATE, INK_INK9UM, INK_STUDIO, INK_NFAM } ink_family;
+enum { INK_FORWARD = 1, INK_REVERSE = 2, INK_BOTH = 3 };
+
+typedef struct {
+    const char *id;         /* the SDK profile id, e.g. "timesformer@gp-scroll1" */
+    ink_family fam;
+    const char *ckpt;       /* the checkpoint, relative to the models directory (the SDK's `ink-sdk fetch` layout) */
+    double um;              /* the scale the profile expects */
+    int depth, tile, stride, batch, direction;
+    int a, b;               /* family-specific: timesformer depth, heads; hecate 24 / 96 (2.4 / 9.6 um) */
+} ink_profile;
+
+extern const ink_profile ink_profiles[];
+extern const int ink_nprofiles;
+const ink_profile *ink_profile_find(const char *id);   /* null if unknown */
+const char *ink_family_name(ink_family);
+
+/* a model: the profile's net, its parameters named as the checkpoint's state dict. ckpt: a safetensors or torch file (null:
+   the initialisation, random); batch: tiles a step (0: the profile's). One model at a time: its parameters are nwc's
+   (ink_model_free is nt_free_all). Null on failure (a message on stderr). */
+typedef struct ink_model ink_model;
+ink_model *ink_model_open(const ink_profile *, const char *ckpt, int batch);
+void ink_model_free(ink_model *);
+int64_t ink_model_nparams(const ink_model *);
+int ink_model_batch(const ink_model *);
+/* the net on one batch of prepared tiles x [batch][1][depth][tile][tile] (the profile's normalisation applied): per-pixel
+   probabilities [batch][tile][tile] (the sigmoid of the logits, brought to the tile as the SDK does) */
+nt ink_forward(ink_model *, nt x);
+
+/* the net on n prepared tiles x [n][depth][tile][tile]: probabilities y [n][tile][tile] (steps of the model's batch, the last
+   padded) */
+void ink_run_tiles(ink_model *, const float *x, int64_t n, float *y);
+double ink_now(void);   /* seconds, monotonic */
+
+/* the SDK pipeline over a surface volume: dir INK_FORWARD / INK_REVERSE / INK_BOTH; fwd / rev [H][W] (either may be null);
+   valid [H][W] (or null): where the SDK marks the map valid. Returns the tiles run, -1 on error. */
+int64_t ink_infer(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid);
+
+/* timing of the last ink_infer: seconds in the steps, on the host around them; tiles, steps */
+typedef struct { double step_s, host_s; int64_t tiles, steps; } ink_stats;
+ink_stats ink_last_stats(void);
+
+#ifdef __cplusplus
+}
+#endif

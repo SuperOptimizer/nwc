@@ -1,0 +1,253 @@
+/* The ink models of LimeGS/ink-sdk (7a8c6c8): the profile table, the parameter registry, torch-layout layers and the tile
+   runner shared by the families (lib/ink_<family>.c). */
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "ink_int.h"
+
+/* ---- the SDK's profiles (src/ink_sdk/profiles/*.toml): checkpoint path under the models directory, scale, depth, tile,
+   stride, batch, direction, family variant ---- */
+const ink_profile ink_profiles[] = {
+    {"timesformer@gp-scroll1", INK_TIMESFORMER, "timesformer-gp-scroll1/model.safetensors", 7.91, 26, 64, 16, 16, INK_REVERSE, 8, 6},
+    {"timesformer@large-scroll1", INK_TIMESFORMER, "timesformer-large-scroll1/model.safetensors", 7.91, 26, 64, 16, 16, INK_REVERSE, 16, 8},
+    {"timesformer@scroll5", INK_TIMESFORMER, "timesformer-scroll5/model.ckpt", 7.91, 26, 64, 16, 16, INK_REVERSE, 8, 6},
+    {"v8in@ink-8um-v8in", INK_V8IN, "ink-8um-v8in/model.safetensors", 8.64, 24, 64, 21, 8, INK_BOTH, 0, 0},
+    {"v8in@jeff-0846a-sub8", INK_V8IN, "jeff-0846a-sub8/v8in/model.safetensors", 8.64, 24, 64, 21, 8, INK_BOTH, 0, 0},
+    {"v8in@pherc0306b-ahn-s0", INK_V8IN, "pherc0306b-ink-ahn/checkpoints/hn4_s0_final/model.safetensors", 8.64, 24, 64, 21, 8, INK_BOTH, 0, 0},
+    {"v8in@pherc0306b-ahn-s1", INK_V8IN, "pherc0306b-ink-ahn/checkpoints/hn4_s1_final/model.safetensors", 8.64, 24, 64, 21, 8, INK_BOTH, 0, 0},
+    {"v8in@pherc0306b-ahn-s2", INK_V8IN, "pherc0306b-ink-ahn/checkpoints/hn4_s2_final/model.safetensors", 8.64, 24, 64, 21, 8, INK_BOTH, 0, 0},
+};
+const int ink_nprofiles = (int)(sizeof ink_profiles / sizeof ink_profiles[0]);
+
+const ink_profile *ink_profile_find(const char *id)
+{
+    for (int i = 0; i < ink_nprofiles; i++)
+        if (!strcmp(ink_profiles[i].id, id)) return &ink_profiles[i];
+    return nullptr;
+}
+static const char *FAMN[INK_NFAM] = {"timesformer", "v8in", "canonical2um", "hecate", "ink9um", "studio"};
+const char *ink_family_name(ink_family f) { return f >= 0 && f < INK_NFAM ? FAMN[f] : "?"; }
+static const ink_ops *OPS[INK_NFAM] = {&ink_timesformer_ops, &ink_v8in_ops};
+
+/* ---- parameter registry ---- */
+static struct { nt p; char *name; } *REG;
+static int NREG, CREG;
+static int64_t NPAR;
+
+nt ink_find(const char *name)
+{
+    for (int i = NREG - 1; i >= 0; i--)
+        if (!strcmp(REG[i].name, name)) return REG[i].p;
+    return nullptr;
+}
+static nt vP(int rank, const int64_t *sh, double init, int state, const char *fmt, va_list ap)
+{
+    char nm[256];
+    vsnprintf(nm, sizeof nm, fmt, ap);
+    nt p = ink_find(nm);
+    if (p) {
+        for (int i = 0; i < rank; i++)
+            if (nt_dim(p, i) != sh[i]) { fprintf(stderr, "ink: %s: shape changed\n", nm); exit(1); }
+        return p;
+    }
+    p = state ? nt_state(nm, rank, sh) : nt_param(nm, rank, sh);
+    if (init > 0) nt_init_normal(p, init, (uint64_t)NREG + 1);
+    else if (init < 0) nt_init_uniform(p, -init, -init, 0);
+    if (NREG == CREG) REG = realloc(REG, sizeof *REG * (size_t)(CREG = CREG ? 2 * CREG : 512));
+    REG[NREG].p = p, REG[NREG].name = strdup(nm), NREG++;
+    NPAR += nt_numel(p);
+    return p;
+}
+nt ink_P(int rank, const int64_t *sh, double init, int state, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    nt p = vP(rank, sh, init, state, fmt, ap);
+    va_end(ap);
+    return p;
+}
+nt ink_P1(int64_t n, double init, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    nt p = vP(1, (int64_t[]){n}, init, 0, fmt, ap);
+    va_end(ap);
+    return p;
+}
+void ink_reg_reset(void)
+{
+    for (int i = 0; i < NREG; i++) free(REG[i].name);
+    free(REG), REG = nullptr, NREG = CREG = 0, NPAR = 0;
+}
+int64_t ink_reg_count(void) { return NPAR; }
+
+/* ---- layers ---- */
+nt ink_chanv(nt v, int rank)
+{
+    int64_t s[NT_MAXDIM];
+    for (int i = 0; i < rank; i++) s[i] = i == 1 ? nt_dim(v, 0) : 1;
+    return nt_reshape(v, rank, s);
+}
+nt ink_conv(nt x, const char *pre, int64_t co, const int *k, const int *s, const int *p, int bias)
+{
+    const int nd = nt_rank(x) - 2;
+    int64_t ws[5] = {co, nt_dim(x, 1)};
+    int64_t fan = nt_dim(x, 1);
+    for (int i = 0; i < nd; i++) ws[2 + i] = k[i], fan *= k[i];
+    nt w = ink_P(2 + nd, ws, sqrt(2.0 / (double)fan), 0, "%s.weight", pre);
+    nt y = nt_conv(x, w, s, p, nullptr, 1);
+    return bias ? nt_add(y, ink_chanv(ink_P1(co, 0, "%s.bias", pre), nt_rank(y))) : y;
+}
+nt ink_linear(nt x, const char *pre, int64_t out, int bias)
+{
+    const int64_t in = nt_dim(x, -1);
+    nt w = ink_P(2, (int64_t[]){out, in}, 1 / sqrt((double)in), 0, "%s.weight", pre);
+    nt y = nt_matmul(x, nt_transpose(w, 0, 1));
+    return bias ? nt_add(y, ink_P1(out, 0, "%s.bias", pre)) : y;
+}
+nt ink_bn(nt x, const char *pre, double eps)
+{
+    const int64_t c = nt_dim(x, 1);
+    const int r = nt_rank(x);
+    nt g = ink_P1(c, -1, "%s.weight", pre), b = ink_P1(c, 0, "%s.bias", pre);
+    nt m = ink_P(1, (int64_t[]){c}, 0, 1, "%s.running_mean", pre), v = ink_P(1, (int64_t[]){c}, -1, 1, "%s.running_var", pre);
+    nt sc = nt_mul(g, nt_rsqrt(nt_adds(v, eps)));   /* per channel: (x - m) g / sqrt(v + eps) + b */
+    return nt_add(nt_mul(x, ink_chanv(sc, r)), ink_chanv(nt_sub(b, nt_mul(m, sc)), r));
+}
+nt ink_ln(nt x, const char *pre, double eps)
+{
+    const int64_t c = nt_dim(x, -1);
+    return nt_layer_norm(x, ink_P1(c, -1, "%s.weight", pre), ink_P1(c, 0, "%s.bias", pre), eps);
+}
+nt ink_gn(nt x, const char *pre, int groups, double eps)
+{
+    const int64_t c = nt_dim(x, 1);
+    return nt_group_norm(x, groups, ink_P1(c, -1, "%s.weight", pre), ink_P1(c, 0, "%s.bias", pre), eps);
+}
+nt ink_sl(nt x, int axis, int64_t lo, int64_t hi)
+{
+    int64_t a[NT_MAXDIM] = {0}, b[NT_MAXDIM];
+    const int r = nt_rank(x);
+    if (axis < 0) axis += r;
+    for (int i = 0; i < r; i++) b[i] = nt_dim(x, i);
+    a[axis] = lo, b[axis] = hi;
+    return nt_slice(x, a, b);
+}
+nt ink_cat2(nt a, nt b, int axis) { return nt_concat(2, (nt[]){a, b}, axis < 0 ? axis + nt_rank(a) : axis); }
+nt ink_rs(nt x, int rank, ...)
+{
+    int64_t s[NT_MAXDIM];
+    va_list ap;
+    va_start(ap, rank);
+    for (int i = 0; i < rank; i++) s[i] = va_arg(ap, int64_t);
+    va_end(ap);
+    return nt_reshape(x, rank, s);
+}
+
+/* ---- models ---- */
+static int is_safetensors(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    unsigned char h[9] = {0};
+    const size_t n = fread(h, 1, 9, f);
+    fclose(f);
+    return n == 9 && h[8] == '{';
+}
+ink_model *ink_model_open(const ink_profile *p, const char *ckpt, int batch)
+{
+    if (!p || p->fam < 0 || p->fam >= INK_NFAM || !OPS[p->fam]) {
+        fprintf(stderr, "ink: no port of the %s family\n", p ? ink_family_name(p->fam) : "?");
+        return nullptr;
+    }
+    const ink_ops *o = OPS[p->fam];
+    ink_model *m = calloc(1, sizeof *m);
+    m->p = p, m->batch = batch > 0 ? batch : p->batch;
+    if (o->open && o->open(m, ckpt) < 0) return free(m), nullptr;
+    ink_reg_reset();
+    /* the parameters: one build of the net (nothing runs: no outputs) */
+    nt_step_begin();
+    o->forward(m, nt_full(NT_F32, 5, (int64_t[]){m->batch, 1, p->depth, p->tile, p->tile}, 0));
+    nt_step_end();
+    m->nparams = ink_reg_count();
+    if (ckpt) {
+        const int st = is_safetensors(ckpt);
+        if (st < 0) { fprintf(stderr, "ink: cannot open %s\n", ckpt); ink_model_free(m); return nullptr; }
+        int n;
+        if (st) n = nt_load_safetensors(ckpt) == 0 ? 1 : -1;
+        else {
+            n = nt_load_pt(ckpt, nullptr, nullptr);
+            if (n <= 0) n = nt_load_pt(ckpt, "state_dict", nullptr);
+        }
+        if (n <= 0) { fprintf(stderr, "ink: %s: no tensors loaded\n", ckpt); ink_model_free(m); return nullptr; }
+    }
+    if (o->loaded) o->loaded(m);
+    return m;
+}
+void ink_model_free(ink_model *m)
+{
+    if (!m) return;
+    nt_free_all();
+    ink_reg_reset();
+    free(m->cfg), free(m->tab), free(m);
+}
+int64_t ink_model_nparams(const ink_model *m) { return m->nparams; }
+int ink_model_batch(const ink_model *m) { return m->batch; }
+nt ink_forward(ink_model *m, nt x) { return OPS[m->p->fam]->forward(m, x); }
+
+/* ---- running ---- */
+static ink_stats ST;
+double ink_now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
+}
+void ink_stats_reset(void) { memset(&ST, 0, sizeof ST); }
+void ink_stats_add(double step_s, int64_t tiles) { ST.step_s += step_s, ST.tiles += tiles, ST.steps++; }
+ink_stats ink_last_stats(void) { return ST; }
+
+void ink_run_tiles(ink_model *m, const float *x, int64_t n, float *y)
+{
+    const ink_profile *p = m->p;
+    const int64_t B = m->batch, tv = (int64_t)p->depth * p->tile * p->tile, to = (int64_t)p->tile * p->tile;
+    float *xb = nullptr, *yb = nullptr;
+    for (int64_t i = 0; i < n; i += B) {
+        const int64_t k = n - i < B ? n - i : B;
+        const float *xi = x + i * tv;
+        float *yi = y + i * to;
+        if (k < B) {   /* the last batch, padded: one program for every step */
+            xb = xb ? xb : calloc((size_t)(B * tv), sizeof(float)), yb = yb ? yb : malloc(sizeof(float) * (size_t)(B * to));
+            memcpy(xb, xi, sizeof(float) * (size_t)(k * tv)), memset(xb + k * tv, 0, sizeof(float) * (size_t)((B - k) * tv));
+            xi = xb, yi = yb;
+        }
+        const double t0 = ink_now();
+        nt_step_begin();
+        nt_out(ink_forward(m, nt_input(NT_F32, 5, (int64_t[]){B, 1, p->depth, p->tile, p->tile}, xi)), yi);
+        nt_step_end();
+        ink_stats_add(ink_now() - t0, k);
+        if (k < B) memcpy(y + i * to, yb, sizeof(float) * (size_t)(k * to));
+    }
+    free(xb), free(yb);
+}
+
+int ink_grid(int64_t len, int tile, int stride, int64_t *pos)
+{
+    int n = 0;
+    if (len < tile) return 0;
+    for (int64_t s = 0; s <= len - tile; s += stride) pos[n++] = s;
+    if (pos[n - 1] != len - tile) pos[n++] = len - tile;
+    return n;
+}
+
+int64_t ink_infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid)
+{
+    ink_stats_reset();
+    const double t0 = ink_now();
+    const int64_t r = OPS[m->p->fam]->infer(m, vol, D, H, W, dir, fwd, rev, valid);
+    ST.host_s = ink_now() - t0 - ST.step_s;
+    return r;
+}
