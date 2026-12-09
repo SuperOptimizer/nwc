@@ -19,7 +19,7 @@ extern const nwc_test __start_nwc_tests[], __stop_nwc_tests[];
 
 static int cmp_test(const void *a, const void *b) { return strcmp(((const nwc_test *)a)->name, ((const nwc_test *)b)->name); }
 
-/* `nwc test [-j N] [--quick] [name...]`: each test a process of its own (forked; its own process group, TMPDIR and deadline),
+/* `nwc test [-j N] [--quick] [--area conv,mx] [--list] [name...]` (areas: the test files, src/conv_test.c is conv): each test a process of its own (forked; its own process group, TMPDIR and deadline),
    up to N at once (default: the cores on the CPU, 4 on the GPU; NWC_TEST_J), its output kept and printed whole, in name
    order. NWC_T_SOLO tests run with nothing beside them. Tests not flagged NWC_T_TUNE run with NWC_TUNE=0 and NWC_SEARCH=0
    unless those are set. NWC_TEST_TIMEOUT (s, default 1200) is each test's deadline. -j 1 shows the output as it comes;
@@ -108,6 +108,29 @@ static void start(trun *r, tres *x, int jobs, int gpu, int stream, const char *t
     r->pid = pid > 0 ? pid : 0, r->fin = pid < 0;
 }
 
+/* a test's area: its file's name less _test.c ("src/conv_test.c": conv) */
+static const char *area_of(const char *file, char *a, size_t n)
+{
+    const char *b = strrchr(file, '/');
+    snprintf(a, n, "%s", b ? b + 1 : file);
+    char *e = strstr(a, "_test.c");
+    if (e) *e = 0;
+    return a;
+}
+static int area_in(const char *areas, const char *file)   /* areas: "conv,mx" */
+{
+    char a[64];
+    area_of(file, a, sizeof a);
+    const size_t l = strlen(a);
+    for (const char *p = areas; *p;) {
+        const char *c = strchr(p, ',');
+        const size_t m = c ? (size_t)(c - p) : strlen(p);
+        if (m == l && !strncmp(p, a, l)) return 1;
+        p += m + !!c;
+    }
+    return 0;
+}
+
 static int run_tests(int argc, char **argv)
 {
     const size_t n = (size_t)(__stop_nwc_tests - __start_nwc_tests);
@@ -118,8 +141,13 @@ static int run_tests(int argc, char **argv)
     const int gpu = (bk && !strcmp(bk, "gpu")) || (nb && !strcmp(nb, "gpu"));
     int jobs = getenv("NWC_TEST_J") ? atoi(getenv("NWC_TEST_J")) : 0, quick = 0, nn = 0;
     char *names[argc + 1];
+    const char *areas = nullptr;
+    int list = 0;
     for (int k = 0; k < argc; k++) {
         if (!strcmp(argv[k], "--quick")) quick = 1;
+        else if (!strcmp(argv[k], "--list")) list = 1;
+        else if (!strcmp(argv[k], "--area") && k + 1 < argc) areas = argv[++k];
+        else if (!strncmp(argv[k], "--area=", 7)) areas = argv[k] + 7;
         else if (!strncmp(argv[k], "-j", 2)) jobs = atoi(argv[k][2] ? argv[k] + 2 : k + 1 < argc ? argv[++k] : "0");
         else names[nn++] = argv[k];
     }
@@ -129,7 +157,7 @@ static int run_tests(int argc, char **argv)
     trun *R = calloc(n ? n : 1, sizeof *R);
     int nr = 0;
     for (size_t i = 0; i < n; i++) {
-        int want = nn == 0 && (!quick || t[i].flags & NWC_T_QUICK);
+        int want = nn == 0 && (!quick || t[i].flags & NWC_T_QUICK) && (!areas || area_in(areas, t[i].file));
         for (int k = 0; k < nn; k++) want |= !strcmp(names[k], t[i].name);
         if (want) R[nr].t = &t[i], R[nr].out = -1, R[nr].solo = !!(t[i].flags & NWC_T_SOLO), nr++;
     }
@@ -137,6 +165,14 @@ static int run_tests(int argc, char **argv)
         int found = 0;
         for (size_t i = 0; i < n && !found; i++) found = !strcmp(names[k], t[i].name);
         if (!found) return fprintf(stderr, "nwc test: no test named %s\n", names[k]), 2;
+    }
+    if (list) {
+        for (int i = 0; i < nr; i++) {
+            char a[64];
+            printf("%-24s %-8s%s%s%s\n", R[i].t->name, area_of(R[i].t->file, a, sizeof a), R[i].t->flags & NWC_T_QUICK ? " quick" : "",
+                   R[i].t->flags & NWC_T_SOLO ? " solo" : "", R[i].t->flags & NWC_T_TUNE ? " tune" : "");
+        }
+        return 0;
     }
     if (jobs > nr) jobs = nr > 0 ? nr : 1;
     tres *X = mmap(nullptr, sizeof *X * (size_t)(nr ? nr : 1), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -291,7 +327,7 @@ int main(int argc, char **argv)
         return 1;
     }
     if (argc >= 2 && !strcmp(argv[1], "rulegen")) return nwc_rulegen(argc - 2, argv + 2);
-    fprintf(stderr, "usage: nwc test [-j N] [--quick] [name...]\n"
+    fprintf(stderr, "usage: nwc test [-j N] [--quick] [--area a,b] [--list] [name...]\n"
                     "       nwc rulegen [k] [out]                     generate + verify graphopt rules\n"
                     "       nwc coord HOST:PORT [STATE_DIR]          the multi-node coordinator\n"
                     "       nwc jobs HOST:PORT add CMD... | list      the coordinator's job queue\n"

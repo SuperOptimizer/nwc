@@ -175,6 +175,6 @@ enum {
     NWC_T_TUNE = 2,    /* tests the tuner or the schedule search: NWC_TUNE / NWC_SEARCH left as the user set them (others: 0) */
     NWC_T_QUICK = 4,   /* in `nwc test --quick`, the inner-loop tier */
 };
-typedef struct { const char *name; int (*fn)(void); int flags; } nwc_test;
-#define NWC_TEST_F(n, f) __attribute__((used, section("nwc_tests"))) static const nwc_test nwc_test_##n = {#n, test_##n, f}
+typedef struct { const char *name; int (*fn)(void); int flags; const char *file; } nwc_test;   /* file: its area (`nwc test --area`) */
+#define NWC_TEST_F(n, f) __attribute__((used, section("nwc_tests"))) static const nwc_test nwc_test_##n = {#n, test_##n, f, __FILE__}
 #define NWC_TEST(n) NWC_TEST_F(n, 0)
