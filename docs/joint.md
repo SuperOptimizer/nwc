@@ -79,4 +79,105 @@ both graphs calibrated, lowered and costed; the choice trains like the plain gra
 
 ## Results
 
-RESULTS
+Configs (each a fresh search cache, all from one primed compile cache; `NWC_GEMM=bf16`; step_ms of the example, 20 steps):
+B0 main plain; B1 main `NWC_PREC=search`; B3 main `NWC_PREC=search NWC_GRAPHOPT=search` (the sequential pipeline: graphopt,
+then prec.c, then the schedule search); joint `NWC_JOINT=1`. "best" is the best of B0, B1 and B3 for that net. Search
+seconds are the first run's wall time less B0's warm wall time (compiles included).
+
+**RTX 5060 Ti (forlindesk2, GPU 1, `NWC_JIT_PROCS=4`), the final build.** The nets narrowed to those where the pod
+sweep below showed joint and sequential choices differing. Each step_ms is the min over the search run and 3 warm runs.
+
+| net | mode | B0 | B1 prec | B3 gopt+prec | joint | joint / best | search s: B1 / B3 / joint |
+|---|---|---|---|---|---|---|---|
+| hecate96 | train | 114.1 | 114.6 | 114.6 | 90.6 | **0.794** | 184 / 113 / 427 |
+| resnet3d_ink | train | 63.2 | 61.8 | 59.9 | 58.2 | 0.971 | 151 / 145 / 143 |
+| dino3d | infer | 55.5 | 55.3 | 55.5 | 55.5 | 1.003 | 140 / 82 / 58 |
+| ssl_heads | infer | 128.7 | 128.3 | 127.9 | 128.1 | 1.001 | 1 / 6 / 8 |
+| reader_v3 | infer | 44.1 | 44.3 | 42.7 | 44.5 | 1.043 | 21 / 74 / 28 |
+| hybrid21 | infer | 75.6 | 75.6 | 71.9 | 75.6 | 1.051 | 9 / 36 / 23 |
+| ift3 | train | 61.0 | 50.8 | 49.2 | 52.8 | 1.072 | 143 / 173 / 152 |
+
+(hecate96, dino3d and ift3 ran on the build before "each rewritten graph timed at f32"; it changes nothing for them:
+their rewritten graph was timed anyway.)
+
+- hecate96 train: the precision joint picked is one of prec.c's five candidates (A/B deviation 2.3e-3),
+  but prec.c, trying them in its fixed order under its budget, kept f32; joint ranks the five by the model and times the
+  best first: x1.16 on the trial, -21% per step.
+- hybrid21 infer and reader_v3 infer: graphopt (B3) accepts its rewrite because at the placeholder fp8 its timing says
+  59.8 -> 56.3 ms; at f32, which is what prec.c then keeps (every reduced precision fails the A/B), the rewritten program
+  is slower on the device (joint times it: 77.7 against 66.9 ms; B3's own schedule search measures 77.9 ms). Joint keeps the
+  original graph, B3 the rewrite, and the example's step_ms, which includes the inference step's host side, ranks them the
+  other way round. The device-time objective and the end-to-end step disagree here; joint follows the former.
+- ift3 train: the A/B is noisy near its limit. B3's prec.c accepts all-mx4 on the original graph (deviation 8.6e-3, limit
+  1e-2); joint's run of nearly the same candidate measured over the limit, and joint kept fp8 on the rewritten graph.
+
+**RTX PRO 4500 (5 RunPod pods, all 30 nets x 2 modes started, 41 finished before the account ran out of credit).** The
+step_ms is the min over the search run and one or three warm runs. `*`: joint from an earlier build (before the per-graph
+A/B reference, the f32 timing of the rewritten graph and the full first round of schedule bits); "fail" is an example that
+fails on main too (OOM, NaN), or one cut off.
+
+| net | mode | B0 | B1 prec | B3 gopt+prec | joint | joint / best | search s: B1 / B3 / joint |
+|---|---|---|---|---|---|---|---|
+| dino3d | infer | 29.5 | 25.3 | 25.7 | 25.5 * | 1.007 | 104 / 127 / 145 |
+| dino3d | train | 129.1 | 129.8 | 112.3 | 110.0 * | 0.979 | 714 / 1847 / 493 |
+| dino_train | infer | 45.3 | 48.2 | 48.1 | 46.3 * | 1.023 | 23 / 34 / 38 |
+| dino_train | train | 120.4 | 105.3 | 105.4 | 105.3 * | 1.000 | 102 / 106 / 118 |
+| dinovol | infer | 181.2 | 177.7 | 181.0 | 181.4 | 1.021 | 36 / 42 / 70 |
+| dinovol | train | 301.6 | 303.4 | 304.7 | 303.0 * | 1.004 | 102 / 307 / 98 |
+| dinovol_vit | infer | 60.7 | 61.0 | 61.3 | 61.2 * | 1.008 | 13 / 12 / 12 |
+| dinovol_vit | train | 337.4 | 338.5 | 339.2 | 338.0 * | 1.002 | 137 / 108 / 103 |
+| fiber | infer | 52.2 | 48.0 | 48.6 | 48.5 * | 1.010 | 130 / 97 / 71 |
+| fiber | train | 231.8 | 232.9 | 209.2 | 231.5 * | 1.107 | 163 / 504 / 260 |
+| gambiarra | infer | 17.8 | 17.9 | 17.9 | 17.9 | 1.002 | 66 / 72 / 95 |
+| gambiarra | train | 82.1 | 82.3 | 81.5 | 82.6 | 1.013 | 116 / 259 / 153 |
+| guided_unet | infer | 16.3 | 16.4 | 16.5 | 16.6 * | 1.022 | 25 / 27 / 28 |
+| guided_unet | train | 76.5 | 76.7 | 76.8 | 77.2 * | 1.009 | 66 / 162 / 61 |
+| hecate96 | infer | 16.3 | 11.6 | 11.7 | 11.7 | 1.011 | 170 / 83 / 102 |
+| hecate96 | train | 59.7 | 51.3 | 60.7 | 50.1 * | 0.977 | 547 / 137 / 446 |
+| hybrid21 | infer | 35.5 | 35.8 | 34.4 | 35.7 * | 1.039 | 21 / 86 / 31 |
+| hybrid21 | train | 176.3 | 176.4 | 183.4 | 176.8 | 1.003 | 130 / 552 / 205 |
+| ift3 | infer | 9.8 | 9.8 | 10.1 | 9.9 | 1.004 | 23 / 25 / 27 |
+| ift3 | train | 34.3 | 29.6 | 31.3 | 30.4 * | 1.029 | 231 / 189 / 212 |
+| ink3d | infer | 29.4 | 29.8 | 29.8 | 25.6 | 0.869 | 241 / 160 / 782 |
+| kaggle_surf | infer | 248.9 | 233.9 | 229.9 | 256.0 | 1.114 | 199 / 90 / 134 |
+| kaggle_surf | train | 352.6 | 353.4 | 353.6 | 355.3 * | 1.008 | 90 / 87 / 89 |
+| lasagna | train | 232.1 | 215.7 | 221.9 | 192.0 | 0.890 | 445 / 357 / 476 |
+| mednext | infer | 93.4 | 93.7 | 95.8 | 93.7 * | 1.004 | 44 / 177 / 40 |
+| mednext | train | fail | fail | fail | fail | NA | 5 / 41 / 1 |
+| papyrus | infer | fail | 90.3 | 90.9 | fail | NA | 65 / 43 / 39 |
+| papyrus | train | fail | fail | fail | fail | NA | -5 / 29 / -8 |
+| reader_v3 | infer | 23.8 | 23.7 | 23.8 | 25.8 | 1.090 | 32 / 42 / 55 |
+| reader_v3 | train | 109.5 | 109.9 | 113.2 | 109.7 | 1.002 | 103 / 370 / 117 |
+| resnet3d_ink | train | 32.9 | 31.6 | 30.3 | 31.9 | 1.052 | 195 / 197 / 94 |
+| restore | infer | 9.3 | 9.3 | 9.4 | 9.3 | 1.008 | 26 / 25 / 27 |
+| ssl_heads | infer | 78.9 | 66.4 | 80.4 | 78.4 | 1.182 | 2 / 7 / 13 |
+| ssl_heads | train | 66.8 | 66.6 | 63.7 | 66.5 | 1.044 | 2 / 40 / 20 |
+| timesformer | infer | 23.2 | 23.3 | 23.2 | 23.1 | 0.996 | 14 / 11 / 12 |
+| timesformer | train | 93.5 | 93.6 | 94.2 | 94.0 | 1.005 | 29 / 23 / 25 |
+| ultra | infer | 20.6 | 20.7 | 20.6 | 20.6 | 0.999 | 27 / 31 / 36 |
+| unet25d | train | 50.8 | 50.5 | 51.6 | 51.1 | 1.013 | 95 / 66 / 54 |
+| vesuvius_ps128 | infer | 49.8 | 46.2 | 45.8 | 46.0 | 1.004 | 198 / 92 / 88 |
+| vesuvius_ps128 | train | 221.0 | 205.9 | 212.1 | 182.3 | 0.885 | 376 / 346 / 461 |
+| vwt | infer | 105.0 | 107.0 | 107.0 | 106.8 | 1.017 | 99 / 69 / 75 |
+
+Geomean joint / best over the 38 rows with all four configs: 1.010. Joint faster by 3% or more: ink3d infer (0.869),
+lasagna train (0.890), vesuvius_ps128 train (0.885); slower by 3% or more: fiber train* (1.107, the A/B against graph 0's
+f32 rejected graph 1's fp8, fixed since), kaggle_surf infer (1.114, run-to-run spread of 230-260 ms on the same program),
+reader_v3 infer and hybrid21 infer (above), resnet3d_ink train (1.052; joint wins on the 5060 Ti), ssl_heads infer (1.182)
+and train (1.044).
+
+Noise: for the smaller nets the example's step_ms varies 5-10% between processes running the same program (the device
+timing of the search, the "trial", varies under 1%); a single run per config, and the best of three baselines against one
+joint run, biases the comparison against joint by a few percent. The device-time column of the searches (B1 / B3 schedule
+search best, joint's winner) agrees to within 1% wherever the choices agree.
+
+Search time: joint's is of the order of B1's (prec.c + schedule search) and below B3's (graphopt + prec.c + schedule
+search) for large training steps (dino3d train: 263 s against 714 s and 1847 s; fiber train 262 / 163 / 504 s), because a
+schedule is searched for the winner only and the model rules out most candidates without a build. Cached per graph and
+device afterwards (`<cache>/joint`), as the sequential passes are.
+
+What did not pay: on most nets the sequential choice was already the joint one (same graph, precision and schedule within
+1% of device time); the joint search's gains come from ranking the precision candidates by the model before timing them
+(hecate96, ink3d, lasagna, vesuvius_ps128) rather than from rewrite x precision interactions, which the A/B rarely lets
+through: where joint kept a rewritten graph (dino3d train, ift3 train) it is at the same kind of precision prec.c gives the
+original graph.
