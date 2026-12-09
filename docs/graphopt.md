@@ -150,7 +150,10 @@ ms roofline, kaggle_surf train, surfrecto infer, villawind / vwt train by < 0.5%
 
 ## What is left
 
-- A cost model from the tuner's measured kernel times rather than the roofline + kappa; `search` mode is the reliable one.
+- A cost model from measured kernel times: done in the joint search (docs/joint.md), whose model graphopt uses there and
+  under `NWC_GRAPHOPT_COST=measured`; it is only as good as the kernels measured so far on the device, so `search` mode
+  (timing the rewrite) stays the reliable one.
 - Conv channel splitting for tiles, attention reassociation, layout-transpose cancellation across kernels (the rules exist
   for transposes, nets rarely have them across kernels).
-- TASO's search needs incremental cost evaluation to be competitive at these graph sizes (8-11k nodes in training).
+- TASO's search needs incremental cost evaluation to be competitive at these graph sizes (8-11k nodes in training); the
+  joint model re-costs a lowered program from its kernels' kept features, but a rewrite still needs a new lowering.

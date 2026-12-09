@@ -20,16 +20,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include "jit.h"
+#include "prec.h"
 
-enum { S_ACT, S_GRAD, S_SACT, S_SGRAD, S_W };   /* stored activation / gradient, staged ones, weight operand */
 static const char *const skn[5] = {"act", "grad", "sact", "sgrad", "weight"};
-typedef struct {
-    int kind;
-    nt_node *t;       /* the OP_QUANT (the conv for a weight) */
-    double err[4];    /* relative RMS error at f b 8 4 */
-    char p;           /* the cheapest format within the budget */
-} site;
+typedef psite site;
 
 static int lvl(char c) { return c == 'b' ? 1 : c == '8' ? 2 : c == '4' ? 3 : 0; }
 static const char lvc[4] = {'f', 'b', '8', '4'};
@@ -39,6 +33,7 @@ static double now(void)
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
+double nwc_prec_now(void) { return now(); }
 static uint64_t fnv(const char *s)
 {
     uint64_t h = 1469598103934665603ull;
@@ -56,8 +51,56 @@ static int verbose(void)
     return e && *e && strcmp(e, "0");
 }
 
+/* nodes reachable from the roots: an open-addressed pointer set */
+typedef struct { const nt_node **k; size_t cap, n; } pset;
+static int pset_add(pset *s, const nt_node *t)
+{
+    if (2 * (s->n + 1) > s->cap) {
+        pset o = *s;
+        s->cap = s->cap ? 2 * s->cap : 1024, s->n = 0, s->k = calloc(s->cap, sizeof *s->k);
+        for (size_t i = 0; i < o.cap; i++)
+            if (o.k[i]) pset_add(s, o.k[i]);
+        free(o.k);
+    }
+    size_t i = ((uintptr_t)t >> 4) * 0x9e3779b97f4a7c15ull & (s->cap - 1);
+    while (s->k[i]) {
+        if (s->k[i] == t) return 0;
+        i = (i + 1) & (s->cap - 1);
+    }
+    s->k[i] = t, s->n++;
+    return 1;
+}
+static pset reach(int nr, nt_node *const *roots)
+{
+    pset s = {0};
+    size_t n = 0, cap = 256 + (size_t)nr;
+    const nt_node **st = malloc(cap * sizeof *st);
+    for (int r = 0; r < nr; r++)
+        if (pset_add(&s, roots[r])) st[n++] = roots[r];
+    while (n) {
+        const nt_node *t = st[--n];
+        for (int k = 0; k < t->nin; k++)
+            if (pset_add(&s, t->in[k])) {
+                if (n == cap) st = realloc(st, (cap *= 2) * sizeof *st);
+                st[n++] = t->in[k];
+            }
+    }
+    free(st);
+    return s;
+}
+static int pset_has(const pset *s, const nt_node *t)
+{
+    if (!s->cap) return 0;
+    size_t i = ((uintptr_t)t >> 4) * 0x9e3779b97f4a7c15ull & (s->cap - 1);
+    while (s->k[i]) {
+        if (s->k[i] == t) return 1;
+        i = (i + 1) & (s->cap - 1);
+    }
+    return 0;
+}
+
 /* the step's sites, by id (a[4]) */
-static int sites_of(site **out)
+int nwc_psites(int nr, nt_node *const *roots, site **out)
 {
     size_t n;
     nt_node *const *v = nwc_step_nodes(&n);
@@ -65,13 +108,26 @@ static int sites_of(site **out)
     for (size_t i = 0; i < n; i++)
         if ((v[i]->op == OP_QUANT || v[i]->op == OP_CONV) && v[i]->a[4] > ns) ns = (int)v[i]->a[4];
     site *s = calloc((size_t)ns + 1, sizeof *s);
+    pset R = roots ? reach(nr, roots) : (pset){0};
     for (size_t i = 0; i < n; i++) {
         nt_node *t = v[i];
+        if (roots && !pset_has(&R, t)) continue;
         if (t->op == OP_QUANT && t->a[4] > 0) s[t->a[4] - 1] = (site){t->a[3] == 2 ? S_SACT + (int)t->a[5] : (int)t->a[5], t, {0}, 'f'};
         else if (t->op == OP_CONV && t->a[4] > 0) s[t->a[4] - 1] = (site){S_W, t, {0}, '8'};
     }
+    free(R.k);
+    for (int i = 0; i < ns; i++)
+        if (!s[i].t) s[i].p = 'f';
     *out = s;
     return ns;
+}
+static int sites_of(site **out) { return nwc_psites(0, nullptr, out); }
+char *nwc_prec_ref(const site *S, int ns)
+{
+    char *ref = malloc((size_t)ns + 1);
+    for (int i = 0; i < ns; i++) ref[i] = S[i].kind == S_W ? '8' : 'f';
+    ref[ns] = 0;
+    return ref;
 }
 
 /* the heads: the convs an output (kind 0: an inference output, the loss) reaches through no other conv, matmul or attention,
@@ -141,6 +197,7 @@ static void undo(ulog *u)
         else *u->e[i].q = u->e[i].w;
     free(u->e), *u = (ulog){0};
 }
+void *nwc_prec_log(void) { return calloc(1, sizeof(ulog)); }
 
 /* a site dropped (f32; a staged one at bf16, which the conv's bf16 staging does anyway): readers read its input */
 static int dropped(const nt_node *t, const char *as)
@@ -175,18 +232,23 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
     for (int r = 0; r < nr; r++)
         if (dropped(roots[r], as)) setp(u, &roots[r], through(roots[r], as));
 }
+void nwc_prec_apply(const char *as, int nr, nt_node **roots, void *u) { apply(as, nr, roots, u); }
 
 /* ---- trials ---- */
-typedef struct {
+struct ptrial {
     int nr, nout;
     nt_node **roots, **targets;
-    int *kinds;
+    int *kinds, *perm;  /* perm[i]: the step's root at trial root i */
     float **dst;
-    int64_t *len;
+    int64_t *len, olen;
     int np;            /* assigned parameters, their values at the search's start */
     nt_node **par;
     float **saved;
-} trial;
+    int train, Ks, Ka; /* steps a training A/B runs, those it compares */
+    float *ro, *co;    /* the reference's outputs, the last run's */
+    double d0, lim;
+};
+typedef ptrial trial;
 
 static void restore(const trial *T)
 {
@@ -195,37 +257,40 @@ static void restore(const trial *T)
         nwc_param_host_written(T->par[i]);
     }
 }
+static nt_node **applied(const trial *T, nt_node *const *rr, const char *as, ulog *u)
+{
+    nt_node **r = malloc((size_t)T->nr * sizeof *r);
+    memcpy(r, rr ? rr : T->roots, (size_t)T->nr * sizeof *r);
+    apply(as, T->nr, r, u);
+    return r;
+}
 /* a program of the graph under the choice */
-static jprog *build_as(trial *T, const char *as)
+jprog *nwc_ptrial_build(trial *T, nt_node *const *rr, const char *as, int sched)
 {
     ulog u = {0};
-    nt_node **r = malloc((size_t)T->nr * sizeof *r);
-    memcpy(r, T->roots, (size_t)T->nr * sizeof *r);
-    apply(as, T->nr, r, &u);
-    jprog *p = nwc_jit_trial(T->nr, r, T->kinds, T->targets);
+    nt_node **r = applied(T, rr, as, &u);
+    jprog *p = nwc_jit_trial_sched(T->nr, r, T->kinds, T->targets, sched);
     undo(&u);
     free(r);
     return p;
 }
-static double time_as(trial *T, jprog *p, const char *as)
+double nwc_ptrial_time(trial *T, jprog *p, nt_node *const *rr, const char *as)
 {
     ulog u = {0};
-    nt_node **r = malloc((size_t)T->nr * sizeof *r);
-    memcpy(r, T->roots, (size_t)T->nr * sizeof *r);
-    apply(as, T->nr, r, &u);
+    nt_node **r = applied(T, rr, as, &u);
     const double t = nwc_jit_time(p, T->nr, r);
     undo(&u);
     free(r);
     restore(T);
     return t;
 }
+static jprog *build_as(trial *T, const char *as) { return nwc_ptrial_build(T, nullptr, as, 0); }
+static double time_as(trial *T, jprog *p, const char *as) { return nwc_ptrial_time(T, p, nullptr, as); }
 /* K steps from the saved parameters, every output of every step into o (K x the outputs' floats) */
-static void run_as(trial *T, jprog *p, const char *as, int K, float *o)
+static void run_rr(trial *T, jprog *p, nt_node *const *rr, const char *as, int K, float *o)
 {
     ulog u = {0};
-    nt_node **r = malloc((size_t)T->nr * sizeof *r);
-    memcpy(r, T->roots, (size_t)T->nr * sizeof *r);
-    apply(as, T->nr, r, &u);
+    nt_node **r = applied(T, rr, as, &u);
     restore(T);
     for (int s = 0; s < K; s++) {
         nwc_jit_exec(p, T->nr, r, T->kinds, T->targets, T->dst);
@@ -286,96 +351,103 @@ static double qerr(const nt_node *s, const float *x, int fmt, int sr)
 
 static char *dupas(const char *s) { return strcpy(malloc(strlen(s) + 1), s); }
 
-static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, site *S, int ns)
+/* the trial graph: kind 2 (nt_read) as plain outputs, every output into a buffer of its own; outputs first (the A/B compares
+   them), assignments after */
+trial *nwc_ptrial_new(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets)
 {
-    const double t0 = now(), budget = envf("NWC_PREC_BUDGET", 0.2), tol = envf("NWC_PREC_TOL", 0.01);
-    const int K = (int)envf("NWC_PREC_STEPS", 8), vb = verbose();
-    const char *sr = getenv("NWC_ACT_SR");
-    const int srn = sr && *sr && strcmp(sr, "0");
-    /* the trial graph: kind 2 (nt_read) as plain outputs, every output into a buffer of its own */
-    trial T = {.nr = nr};
-    T.roots = malloc((size_t)nr * sizeof *T.roots), T.targets = calloc((size_t)nr, sizeof *T.targets);
-    T.kinds = calloc((size_t)nr, sizeof *T.kinds), T.dst = calloc((size_t)nr, sizeof *T.dst);
-    T.len = calloc((size_t)nr, sizeof *T.len), T.par = calloc((size_t)nr, sizeof *T.par), T.saved = calloc((size_t)nr, sizeof *T.saved);
-    int train = 0;
-    for (int i = 0; i < nr; i++) {
-        T.roots[i] = roots[i], T.targets[i] = targets ? targets[i] : nullptr, T.kinds[i] = kinds[i] == 1;
-        if (kinds[i] == 1) {
-            train = 1;
-            nt_node *p = targets[i];
-            T.par[T.np] = p, T.saved[T.np] = malloc((size_t)nwc_numel(p) * sizeof(float));
-            memcpy(T.saved[T.np++], nwc_param_host(p), (size_t)nwc_numel(p) * sizeof(float));
-        }
-    }
-    /* outputs first (the A/B compares them), assignments after */
-    nt_node **rr = malloc((size_t)nr * sizeof *rr), **tt = malloc((size_t)nr * sizeof *tt);
-    int *kk = malloc((size_t)nr * sizeof *kk), m = 0;
+    trial *T = calloc(1, sizeof *T);
+    T->nr = nr;
+    T->roots = malloc((size_t)nr * sizeof *T->roots), T->targets = calloc((size_t)nr, sizeof *T->targets);
+    T->kinds = calloc((size_t)nr, sizeof *T->kinds), T->dst = calloc((size_t)nr, sizeof *T->dst), T->perm = calloc((size_t)nr, sizeof *T->perm);
+    T->len = calloc((size_t)nr, sizeof *T->len), T->par = calloc((size_t)nr, sizeof *T->par), T->saved = calloc((size_t)nr, sizeof *T->saved);
+    int m = 0;
     for (int pass = 0; pass < 2; pass++)
         for (int i = 0; i < nr; i++)
-            if (T.kinds[i] == pass) rr[m] = T.roots[i], tt[m] = T.targets[i], kk[m++] = pass;
-    memcpy(T.roots, rr, (size_t)nr * sizeof *rr), memcpy(T.targets, tt, (size_t)nr * sizeof *tt), memcpy(T.kinds, kk, (size_t)nr * sizeof *kk);
-    free(rr), free(tt), free(kk);
-    for (int i = 0; i < nr && T.kinds[i] == 0; i++) T.nout++, T.len[i] = nwc_numel(T.roots[i]), T.dst[i] = malloc((size_t)T.len[i] * sizeof(float));
-    const int Ks = train ? K : 1;
-
-    char *ref = malloc((size_t)ns + 1);
-    for (int i = 0; i < ns; i++) ref[i] = S[i].kind == S_W ? '8' : 'f';
-    ref[ns] = 0;
-
-    /* 1. calibration: the all-f32 graph with the sites' samples (and the weight operands) as outputs */
-    {
-        trial C = T;
-        C.roots = malloc((size_t)(nr + ns) * sizeof *C.roots), C.targets = calloc((size_t)(nr + ns), sizeof *C.targets);
-        C.kinds = calloc((size_t)(nr + ns), sizeof *C.kinds), C.dst = calloc((size_t)(nr + ns), sizeof *C.dst);
-        memcpy(C.roots, T.roots, (size_t)nr * sizeof *C.roots), memcpy(C.targets, T.targets, (size_t)nr * sizeof *C.targets);
-        memcpy(C.kinds, T.kinds, (size_t)nr * sizeof *C.kinds), memcpy(C.dst, T.dst, (size_t)nr * sizeof *C.dst);
-        ulog u = {0};
-        apply(ref, nr, C.roots, &u);
-        nt_node **smp = calloc((size_t)ns, sizeof *smp);
-        float **sv = calloc((size_t)ns, sizeof *sv);
-        for (int i = 0; i < ns; i++) {
-            nt_node *x = S[i].kind == S_W ? S[i].t->in[1] : through(S[i].t->in[0], ref);
-            smp[i] = S[i].kind == S_W ? x : sample(x);   /* (a weight whole: small, its blocks along axis 1) */
-            if (smp[i]->op == OP_PARAM) sv[i] = nwc_param_host(smp[i]);   /* (leaves are read, not run) */
-            else if (smp[i]->op == OP_INPUT && smp[i]->dt == NT_F32) sv[i] = smp[i]->raw;
-            else C.roots[C.nr] = smp[i], C.dst[C.nr] = sv[i] = malloc((size_t)nwc_numel(smp[i]) * sizeof(float)), C.nr++;
+            if ((kinds[i] == 1) == pass) T->perm[m] = i, T->roots[m] = roots[i], T->targets[m] = targets ? targets[i] : nullptr, T->kinds[m++] = pass;
+    for (int i = 0; i < nr; i++)
+        if (T->kinds[i] == 1) {
+            T->train = 1;
+            nt_node *p = T->targets[i];
+            T->par[T->np] = p, T->saved[T->np] = malloc((size_t)nwc_numel(p) * sizeof(float));
+            memcpy(T->saved[T->np++], nwc_param_host(p), (size_t)nwc_numel(p) * sizeof(float));
         }
-        jprog *p = nwc_jit_trial(C.nr, C.roots, C.kinds, C.targets);
-        restore(&T);
-        nwc_jit_exec(p, C.nr, C.roots, C.kinds, C.targets, C.dst);
-        nwc_jit_drop(p);
-        undo(&u);
-        restore(&T);
-        for (int i = 0; i < ns; i++) {
-            const float *x = sv[i];
-            site *s = &S[i];
-            if (s->kind == S_W) {   /* e4m3 / e2m1 per 32 input channels (the block-scaled mma's) */
-                s->err[1] = qerr(smp[i], x, NT_FMT_BF16, 0), s->err[2] = qerr(smp[i], x, NT_FMT_MX8, 0);
-                s->err[3] = qerr(smp[i], x, NT_FMT_MX4, 0);
-                s->p = s->err[3] <= budget ? '4' : s->err[2] <= budget ? '8' : 'b';
-            } else {
-                const int g = s->kind == S_GRAD || s->kind == S_SGRAD;
-                s->err[1] = qerr(smp[i], x, NT_FMT_BF16, 0), s->err[2] = qerr(smp[i], x, NT_FMT_MX8, g && srn);
-                s->err[3] = qerr(smp[i], x, NT_FMT_MX4, g && srn);
-                s->p = 'f';
-                for (int f = 3; f >= 1 && s->p == 'f'; f--)
-                    if (s->err[f] <= budget && !(f == 1 && (s->kind == S_SACT || s->kind == S_SGRAD))) s->p = lvc[f];
-            }
-        }
-        for (int i = nr; i < C.nr; i++) free(C.dst[i]);
-        free(sv), free(smp), free(C.roots), free(C.targets), free(C.kinds), free(C.dst);
+    for (int i = 0; i < nr && T->kinds[i] == 0; i++) T->nout++, T->len[i] = nwc_numel(T->roots[i]), T->dst[i] = malloc((size_t)T->len[i] * sizeof(float));
+    for (int i = 0; i < T->nout; i++) T->olen += T->len[i];
+    T->Ks = T->train ? (int)envf("NWC_PREC_STEPS", 8) : 1;
+    T->ro = malloc((size_t)(T->Ks * T->olen + 1) * sizeof *T->ro), T->co = malloc((size_t)(T->Ks * T->olen + 1) * sizeof *T->co);
+    return T;
+}
+void nwc_ptrial_free(trial *T)
+{
+    restore(T);
+    for (int i = 0; i < T->np; i++) free(T->saved[i]);
+    for (int i = 0; i < T->nout; i++) free(T->dst[i]);
+    free(T->ro), free(T->co), free(T->roots), free(T->targets), free(T->kinds), free(T->perm), free(T->dst), free(T->len), free(T->par), free(T->saved), free(T);
+}
+void nwc_ptrial_order(const trial *T, nt_node *const *roots, nt_node **out)
+{
+    for (int i = 0; i < T->nr; i++) out[i] = roots[T->perm[i]];
+}
+
+/* 1. calibration: the all-f32 graph with the sites' samples (and the weight operands) as outputs */
+void nwc_prec_calibrate(trial *T, nt_node *const *rr, site *S, int ns)
+{
+    const double budget = envf("NWC_PREC_BUDGET", 0.2);
+    const char *sre = getenv("NWC_ACT_SR");
+    const int srn = sre && *sre && strcmp(sre, "0"), nr = T->nr;
+    char *ref = nwc_prec_ref(S, ns);
+    trial C = *T;
+    C.roots = malloc((size_t)(nr + ns) * sizeof *C.roots), C.targets = calloc((size_t)(nr + ns), sizeof *C.targets);
+    C.kinds = calloc((size_t)(nr + ns), sizeof *C.kinds), C.dst = calloc((size_t)(nr + ns), sizeof *C.dst);
+    memcpy(C.roots, rr ? rr : T->roots, (size_t)nr * sizeof *C.roots), memcpy(C.targets, T->targets, (size_t)nr * sizeof *C.targets);
+    memcpy(C.kinds, T->kinds, (size_t)nr * sizeof *C.kinds), memcpy(C.dst, T->dst, (size_t)nr * sizeof *C.dst);
+    ulog u = {0};
+    apply(ref, nr, C.roots, &u);
+    nt_node **smp = calloc((size_t)ns, sizeof *smp);
+    float **sv = calloc((size_t)ns, sizeof *sv);
+    for (int i = 0; i < ns; i++) {
+        if (!S[i].t) continue;
+        nt_node *x = S[i].kind == S_W ? S[i].t->in[1] : through(S[i].t->in[0], ref);
+        smp[i] = S[i].kind == S_W ? x : sample(x);   /* (a weight whole: small, its blocks along axis 1) */
+        if (smp[i]->op == OP_PARAM) sv[i] = nwc_param_host(smp[i]);   /* (leaves are read, not run) */
+        else if (smp[i]->op == OP_INPUT && smp[i]->dt == NT_F32) sv[i] = smp[i]->raw;
+        else C.roots[C.nr] = smp[i], C.dst[C.nr] = sv[i] = malloc((size_t)nwc_numel(smp[i]) * sizeof(float)), C.nr++;
     }
-    /* 2. candidates */
-    char *head = malloc((size_t)ns + 1);
-    const int nh = mark_heads(nr, roots, kinds, S, ns, head);
-    enum { NC = 5 };
-    char *cand[NC];
-    for (int c = 0; c < NC; c++) {
+    jprog *p = nwc_jit_trial(C.nr, C.roots, C.kinds, C.targets);
+    restore(T);
+    nwc_jit_exec(p, C.nr, C.roots, C.kinds, C.targets, C.dst);
+    nwc_jit_drop(p);
+    undo(&u);
+    restore(T);
+    for (int i = 0; i < ns; i++) {
+        const float *x = sv[i];
+        site *s = &S[i];
+        if (!s->t) continue;
+        if (s->kind == S_W) {   /* e4m3 / e2m1 per 32 input channels (the block-scaled mma's) */
+            s->err[1] = qerr(smp[i], x, NT_FMT_BF16, 0), s->err[2] = qerr(smp[i], x, NT_FMT_MX8, 0);
+            s->err[3] = qerr(smp[i], x, NT_FMT_MX4, 0);
+            s->p = s->err[3] <= budget ? '4' : s->err[2] <= budget ? '8' : 'b';
+        } else {
+            const int g = s->kind == S_GRAD || s->kind == S_SGRAD;
+            s->err[1] = qerr(smp[i], x, NT_FMT_BF16, 0), s->err[2] = qerr(smp[i], x, NT_FMT_MX8, g && srn);
+            s->err[3] = qerr(smp[i], x, NT_FMT_MX4, g && srn);
+            s->p = 'f';
+            for (int f = 3; f >= 1 && s->p == 'f'; f--)
+                if (s->err[f] <= budget && !(f == 1 && (s->kind == S_SACT || s->kind == S_SGRAD))) s->p = lvc[f];
+        }
+    }
+    for (int i = nr; i < C.nr; i++) free(C.dst[i]);
+    free(sv), free(smp), free(C.roots), free(C.targets), free(C.kinds), free(C.dst), free(ref);
+}
+/* 2. candidates */
+void nwc_prec_cands(const site *S, int ns, const char *head, char *cand[NWC_PREC_NC])
+{
+    for (int c = 0; c < NWC_PREC_NC; c++) {
         cand[c] = malloc((size_t)ns + 1), cand[c][ns] = 0;
         for (int i = 0; i < ns; i++) {
             const site *s = &S[i];
             const int g = s->kind == S_GRAD || s->kind == S_SGRAD;
-            if (head[i]) { cand[c][i] = s->kind == S_W ? 'b' : 'f'; continue; }
+            if (head && head[i]) { cand[c][i] = s->kind == S_W ? 'b' : 'f'; continue; }
             if (s->kind == S_W) { cand[c][i] = c == 2 ? 'b' : c < 2 && s->p == '4' ? '8' : s->p; continue; }   /* (fp4 uncapped) */
             /* caps: 0 bf16, 1 fp8, 2 fp8 with bf16 weights, 3 gradients at fp8, 4 none */
             const int cap = c == 0 ? 1 : c <= 2 ? 2 : c == 3 && g ? 2 : 3;
@@ -383,48 +455,86 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
             cand[c][i] = (s->kind == S_SACT || s->kind == S_SGRAD) && l == 1 ? 'f' : lvc[l];
         }
     }
-    int64_t olen = 0;
-    for (int i = 0; i < T.nout; i++) olen += T.len[i];
-    /* 3. the f32 reference: timed, K steps */
-    float *ro = malloc((size_t)(Ks * olen + 1) * sizeof *ro), *co = malloc((size_t)(Ks * olen + 1) * sizeof *co);
-    jprog *p = build_as(&T, ref);
-    const double tr = time_as(&T, p, ref);
-    run_as(&T, p, ref, Ks, ro);
-    run_as(&T, p, ref, Ks, co);   /* (f32 against itself: the device's own nondeterminism, atomics) */
-    /* a short training that does not reproduce itself (the device's atomics, a chaotic net) compares fewer steps: the most,
-       halving, whose f32 runs agree within tol / 2 (a run's first k steps are the k-step run) */
-    int Ka = Ks;
-    while (Ka > 1 && dev(&T, Ka, co, ro) > tol / 2) Ka /= 2;
-    const double d0 = dev(&T, Ka, co, ro), lim = fmax(tol, 2 * d0);
+}
+/* 3. the f32 reference, K steps twice: a short training that does not reproduce itself (the device's atomics, a chaotic net)
+   compares fewer steps: the most, halving, whose f32 runs agree within tol / 2 (a run's first k steps are the k-step run) */
+void nwc_ptrial_reference(trial *T, jprog *p, nt_node *const *rr, const char *ref)
+{
+    const double tol = envf("NWC_PREC_TOL", 0.01);
+    run_rr(T, p, rr, ref, T->Ks, T->ro);
+    run_rr(T, p, rr, ref, T->Ks, T->co);   /* (f32 against itself: the device's own nondeterminism, atomics) */
+    int Ka = T->Ks;
+    while (Ka > 1 && dev(T, Ka, T->co, T->ro) > tol / 2) Ka /= 2;
+    T->Ka = Ka, T->d0 = dev(T, Ka, T->co, T->ro), T->lim = fmax(tol, 2 * T->d0);
+}
+double nwc_ptrial_dev(trial *T, jprog *p, nt_node *const *rr, const char *as)
+{
+    run_rr(T, p, rr, as, T->Ks, T->co);
+    return dev(T, T->Ka, T->co, T->ro);
+}
+/* the reference outputs: their size in floats; copied out, in; rerun from another program (the same tolerance) */
+size_t nwc_ptrial_ref_size(const trial *T) { return (size_t)(T->Ks * T->olen + 1); }
+void nwc_ptrial_ref_get(const trial *T, float *dst) { memcpy(dst, T->ro, nwc_ptrial_ref_size(T) * sizeof *dst); }
+void nwc_ptrial_ref_set(trial *T, const float *src) { memcpy(T->ro, src, nwc_ptrial_ref_size(T) * sizeof *src); }
+void nwc_ptrial_ref_rerun(trial *T, jprog *p, nt_node *const *rr, const char *ref) { run_rr(T, p, rr, ref, T->Ks, T->ro); }
+double nwc_ptrial_lim(const trial *T) { return T->lim; }
+void nwc_ptrial_kinds(const trial *T, const int **kinds, nt_node *const **targets) { *kinds = T->kinds, *targets = T->targets; }
+double nwc_ptrial_d0(const trial *T, int *ka, int *ks)
+{
+    if (ka) *ka = T->Ka;
+    if (ks) *ks = T->Ks;
+    return T->d0;
+}
+const float *nwc_ptrial_losses(const trial *T, int ref, int *ks)
+{
+    if (ks) *ks = T->Ks;
+    return T->nout && T->len[0] == 1 ? ref ? T->ro : T->co : nullptr;
+}
+
+static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, site *S, int ns)
+{
+    const double t0 = now();
+    const int vb = verbose();
+    trial *T = nwc_ptrial_new(nr, roots, kinds, targets);
+    const int Ks = T->Ks;
+    const int64_t olen = T->olen;
+    char *ref = nwc_prec_ref(S, ns);
+    nwc_prec_calibrate(T, nullptr, S, ns);
+    char *head = malloc((size_t)ns + 1);
+    const int nh = mark_heads(nr, roots, kinds, S, ns, head);
+    char *cand[NWC_PREC_NC];
+    nwc_prec_cands(S, ns, head, cand);
+    jprog *p = build_as(T, ref);
+    const double tr = time_as(T, p, ref);
+    nwc_ptrial_reference(T, p, nullptr, ref);
+    const double lim = T->lim;
     nwc_jit_drop(p);
     double best = tr, bdev = 0;
     char *win = dupas(ref);
     if (vb) {
-        fprintf(stderr, "nwc prec: %d sites (%d at heads, kept f32), f32 %.3f ms, deviation from itself %.2e over %d of %d steps, losses", ns, nh, tr * 1e3, d0, Ka, Ks);
-        for (int s = 0; s < Ks && T.nout && T.len[0] == 1; s++) fprintf(stderr, " %.5f", ro[s * olen]);
+        fprintf(stderr, "nwc prec: %d sites (%d at heads, kept f32), f32 %.3f ms, deviation from itself %.2e over %d of %d steps, losses", ns, nh, tr * 1e3, T->d0, T->Ka, Ks);
+        for (int s = 0; s < Ks && T->nout && T->len[0] == 1; s++) fprintf(stderr, " %.5f", T->ro[s * olen]);
         fprintf(stderr, "\n");
     }
-    for (int c = 0; c < NC; c++) {
+    for (int c = 0; c < NWC_PREC_NC; c++) {
         int dup = !strcmp(cand[c], ref);
         for (int d = 0; d < c; d++) dup |= !strcmp(cand[c], cand[d]);
         if (dup) continue;
-        p = build_as(&T, cand[c]);
-        const double t = time_as(&T, p, cand[c]);
+        p = build_as(T, cand[c]);
+        const double t = time_as(T, p, cand[c]);
         double d = -1;
         if (t < 0.97 * best) {
-            run_as(&T, p, cand[c], Ks, co);
-            d = dev(&T, Ka, co, ro);
+            d = nwc_ptrial_dev(T, p, nullptr, cand[c]);
             if (d <= lim) best = t, bdev = d, free(win), win = dupas(cand[c]);
         }
         nwc_jit_drop(p);
         if (vb) {
             if (d < 0) fprintf(stderr, "nwc prec: candidate %d %s %.3f ms, not 3%% faster", c, cand[c], t * 1e3);
             else fprintf(stderr, "nwc prec: candidate %d %s %.3f ms, deviation %.2e%s:", c, cand[c], t * 1e3, d, d <= lim ? "" : " (over)");
-            for (int s = 0; d >= 0 && s < Ks && T.nout && T.len[0] == 1; s++) fprintf(stderr, " %.5f", co[s * olen]);
+            for (int s = 0; d >= 0 && s < Ks && T->nout && T->len[0] == 1; s++) fprintf(stderr, " %.5f", T->co[s * olen]);
             fprintf(stderr, "\n");
         }
     }
-    restore(&T);
     if (vb) {
         for (int i = 0; i < ns; i++) {
             char sh[64];
@@ -437,11 +547,9 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
         for (int k = 0; k < 5; k++) fprintf(stderr, " %s f%d/b%d/8:%d/4:%d", skn[k], cnt[k][0], cnt[k][1], cnt[k][2], cnt[k][3]);
         fprintf(stderr, "; %.3f -> %.3f ms (x%.2f), deviation %.2e, search %.1f s\n", tr * 1e3, best * 1e3, tr / best, bdev, now() - t0);
     }
-    for (int c = 0; c < NC; c++) free(cand[c]);
-    free(head);
-    for (int i = 0; i < T.np; i++) free(T.saved[i]);
-    for (int i = 0; i < T.nout; i++) free(T.dst[i]);
-    free(ro), free(co), free(ref), free(T.roots), free(T.targets), free(T.kinds), free(T.dst), free(T.len), free(T.par), free(T.saved);
+    for (int c = 0; c < NWC_PREC_NC; c++) free(cand[c]);
+    free(ref), free(head);
+    nwc_ptrial_free(T);
     return win;
 }
 
@@ -477,6 +585,10 @@ static uint64_t fingerprint(int nr, nt_node *const *roots, const int *kinds, nt_
     for (int r = 0; r < nr; r++) MIX(roots[r]->op == OP_PARAM ? roots[r]->id : top - roots[r]->id), MIX(kinds[r]), MIX(targets && targets[r] ? targets[r]->id : 0);
 #undef MIX
     return h;
+}
+uint64_t nwc_prec_fingerprint(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, const char *knobs)
+{
+    return fingerprint(nr, roots, kinds, targets, knobs);
 }
 const char *nwc_prec_last(int *searches)
 {

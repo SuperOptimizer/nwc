@@ -84,6 +84,7 @@ instead of failing to allocate; one that cannot fit even so says why. Gradients 
 | `NWC_ACT_AT` | unset (default), `in` | where fp8 / mx4 rounding happens: at the producer (the conv epilogue stores it; GN + SiLU feeding a direct conv are rounded in its staging and never written, as in ufsm) or at each consumer's operand |
 | `NWC_PREC` | `off` (default), `search` | the compiler picks each stored tensor's and weight operand's format (f32 / bf16 / fp8 / mx4): an error-budget prune on the step's batch, then a short training A/B against f32 (loss within `NWC_PREC_TOL`), the fastest passing; cached per graph key ([details](docs/internals.md)) |
 | `NWC_GRAPHOPT` | `0` (default), `1`, `search` | graph-level superoptimisation before precision and lowering: generated and verified rewrite rules (`nwc rulegen`) plus domain rules (bias before a norm, parallel-conv merging, 1x1 / affine / pooling folds, concat splits, upsample commuting), equality saturation, extraction by a fusion-aware roofline cost, accepted only if nwc's real lowering costs less (`search`: if it runs faster); cached per graph ([docs/graphopt.md](docs/graphopt.md)) |
+| `NWC_JOINT` | unset (default), `1`, `0` | graph rewrite, per-tensor precision and schedule (fusion, recompute, Winograd, kernels) searched together instead of in sequence: a cost model calibrated on measured kernel times ranks them, the best few are timed and pass prec.c's training A/B; cached per graph. Unset: on when `NWC_PREC=search` and `NWC_GRAPHOPT=search` ([docs/joint.md](docs/joint.md)) |
 
 With `NWC_GEMM=bf16` the direct conv's forward and data gradient on an fp8 input use the block-scaled
 `mma.kind::mxf8f6f4`, on an mx4 input `mma.kind::mxf4` (e2m1 x e2m1, sm_120a; plain e4m3 mma on Ada, below). Codecs are shared by reference and kernels (`src/mxq.inc`; `third_party/ultra` has the
@@ -216,6 +217,9 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_PREC` | `search`: per-tensor precision search (`off` default) |
 | `NWC_PREC_BUDGET`, `NWC_PREC_TOL`, `NWC_PREC_STEPS` | the prune's relative RMS error bound (0.2), the A/B's loss tolerance (0.01), its steps (8) |
 | `NWC_PREC_VERBOSE=1`, `NWC_PREC_CACHE=0` | report the search; search again |
+| `NWC_JOINT`, `NWC_JOINT_DIMS`, `NWC_JOINT_TOPK`, `NWC_JOINT_MS` | joint search: on / off; dimensions (`gps`); candidates timed (4); time bound (300000 ms) |
+| `NWC_JOINT_VERBOSE=1`, `NWC_JOINT_CACHE=0`, `NWC_JOINT_KT` | report; search again; the measured kernel-time table (default in `<cache>/tune`) |
+| `NWC_GRAPHOPT_COST=measured` | graphopt's lowered cost from the joint search's measured-time model |
 | `NWC_PREC_FORCE=<pattern>` | the sites' formats, cyclic: `f` `b` `8` `4` (tests) |
 | `NWC_NO_GEMM` | f32 convs / matmuls not lowered to the GEMM kernel (tests) |
 | `NWC_NO_DCONV=1` | GPU: implicit GEMM instead of the direct conv |
@@ -301,12 +305,13 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `src/plan.c`, `src/tile.c` | memory planner; receptive-field analysis and tiled inference |
 | `src/ckpt.c`, `src/mxq.inc` | checkpoints (nwc, safetensors); stored-format codecs |
 | `src/prec.c` | the precision search (`NWC_PREC`) |
+| `src/joint.c` | the joint search (`NWC_JOINT`): rewrite x precision x schedule, measured-time cost model |
 | `lib/` | `nn.c` layers and norms, `attn.c`, `optim.c`, `losses.c`, `aug.c`, `data.c` (zarr, sampler), `ops.c`; `*_test.c` tests |
 | `src/*_test.c`, `lib/*_test.c` | the tests (`build/nwc test`) |
 | `examples/` | `tinyconv`, `convbench`, `netbench`, `volinfer`, `ultra_train` (ultra's ink training on its real samples, [docs/ultra-compare.md](docs/ultra-compare.md)); `nets/<net>.c` the Vesuvius nets on random data (`build/examples/nets/<net> train\|infer [steps] [patch]`, or `volume` over a real volume); `sparsevol` (spatial sparsity on real volumes); `winding` (scrollprize/winding_surface_model from its PyTorch checkpoint: inference on a 192^3 cube and its joint training step, matched against PyTorch; `--discover N` finds the sheets on the host as its discover_windings_in_cube, `--full-loss` trains with the whole surface_decoder_loss) |
 | `scripts/perfcheck.sh` | perf regression check |
 | `scripts/launch.sh` | `nwc launch`: a multi-node run over ssh / RunPod |
-| `docs/` | `nets.md`, `netperf.md`, `convbench.md`, `graphopt.md`, `internals.md`, `perf-baseline.txt` |
+| `docs/` | `nets.md`, `netperf.md`, `convbench.md`, `graphopt.md`, `joint.md`, `internals.md`, `perf-baseline.txt` |
 | `third_party/ultra` | fp / bf16 / MX4 helpers vendored from ultra |
 | `third_party/volcomp` | volcomp.h (MIT), the scroll volumes' chunk codec, vendored from ultra |
 
