@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "jit.h"
+#include "joint.h"
 
 /* conv3 GN SiLU x 2, 1^3 head, MSE; AdamW; the losses of `steps` steps into loss, the final parameters' checksum */
 static double run(int steps, float *loss)
@@ -73,3 +74,31 @@ static int test_prec_search(void)
     return bad;
 }
 NWC_TEST(prec_search);
+
+/* NWC_JOINT=1: the same net under the joint search (rewrite x precision x schedule); its choice trains like f32 within the A/B's
+   tolerance, a second run takes it from the cache (no search) and reproduces the first. */
+static int test_joint_search(void)
+{
+    if (nwc_backend() == BK_REF) return printf("  (a compiled backend's test)\n"), NWC_SKIP;
+    enum { S = 3 };
+    float lf[S], la[S], lc[S];
+    int n0, n1, n2;
+    run(S, lf);   /* (f32) */
+    setenv("NWC_JOINT", "1", 1), setenv("NWC_JOINT_CACHE", "0", 1), setenv("NWC_PREC_STEPS", "3", 1);
+    nwc_joint_last(&n0);
+    const double ca = run(S, la);
+    char rep[1200];
+    snprintf(rep, sizeof rep, "%s", nwc_joint_last(&n1));
+    unsetenv("NWC_JOINT_CACHE");
+    const double cc = run(S, lc);
+    nwc_joint_last(&n2);
+    unsetenv("NWC_JOINT"), unsetenv("NWC_PREC_STEPS");
+    const double tol = nwc_backend() == BK_GPU ? 1e-4 : 0;
+    int bad = n1 != n0 + 1 || n2 != n1 || strncmp(rep, "nwc joint: ", 11);
+    for (int s = 0; s < S; s++) bad |= fabs(la[s] - lc[s]) > tol * fabs(lc[s]) || !(fabs(la[s] - lf[s]) <= 0.05 * fabs(lf[s]));
+    bad |= fabs(ca - cc) > fmax(tol, 1e-12) * fabs(cc);
+    printf("  %.300s\n  losses f32 %.6f %.6f %.6f / joint %.6f %.6f %.6f / cached %.6f %.6f %.6f (%d searches)%s\n", rep, lf[0], lf[1], lf[2], la[0], la[1],
+           la[2], lc[0], lc[1], lc[2], n1 - n0, bad ? " FAIL" : "");
+    return bad;
+}
+NWC_TEST(joint_search);

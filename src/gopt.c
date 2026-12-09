@@ -13,6 +13,7 @@
 #include <string.h>
 #include <time.h>
 #include "egraph.h"
+#include "joint.h"
 
 /* ---- the rules ---- */
 static const char *const gen_rules[][6] = {
@@ -1157,6 +1158,12 @@ static plan *plan_read(const char *path, int nr)
 }
 
 /* ---- the roofline cost of the real lowering ---- */
+static int joint_mode;   /* nwc_gopt_propose: the rewrite proposed to the joint search, not accepted here */
+static int measured_cost(void)   /* NWC_GRAPHOPT_COST=measured: the joint search's calibrated model (joint.c) */
+{
+    const char *e = getenv("NWC_GRAPHOPT_COST");
+    return e && !strcmp(e, "measured");
+}
 static size_t mem0;   /* (the original's memory, the first lowered) */
 static double lowered_cost(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int *nk)
 {
@@ -1168,6 +1175,7 @@ static double lowered_cost(int nr, nt_node *const *roots, const int *kinds, nt_n
         const kern *k = &p->k[i];
         t += ktime(k->rbytes, k->rmacs) + R0.launch;
     }
+    if (joint_mode || measured_cost()) t = nwc_cost_prog(p);   /* (the joint search's model: measured kernel times) */
     if (nk) *nk = p->nk;
     /* the memory planner's arena: a rewrite that needs more memory is refused (nets run near the device's memory;
        the original sets the bound) */
@@ -1175,7 +1183,7 @@ static double lowered_cost(int nr, nt_node *const *roots, const int *kinds, nt_n
     const size_t mem = p->arena_bytes + p->host_bytes;
     nwc_plan_free(p), nwc_prog_free(p);
     if (!mem0) mem0 = mem;
-    else if ((double)mem > (double)mem0 * 1.01) t = INFINITY;
+    else if ((double)mem > (double)mem0 * 1.01 && !joint_mode) t = INFINITY;   /* (joint: whether it fits is the search's) */
     return t;
 }
 
@@ -1321,6 +1329,7 @@ static plan *optimise(int nr, nt_node *const *roots, const int *kinds, nt_node *
         o += snprintf(rep + o, sizeof rep - (size_t)o, "; lowered %d -> %d kernels, %.3f -> %.3f ms (first extraction %.3f, %d rules eliminated of %d tries)",
                       k0, k1, l0 * 1e3, l1 * 1e3, l_first * 1e3, nelim, ntried);
         if (!p->nn) plan_free(p), p = nullptr;
+        else if (joint_mode) {}   /* (the joint search decides) */
         else if (nwc_graphopt_mode() == 2 && nwc_backend() == BK_GPU) {   /* search: timed on the device */
             replay(p, nr, nr2);
             double ta = INFINITY, tb = INFINITY;   /* (one program at a time: two arenas may not fit) */
@@ -1368,7 +1377,7 @@ nt_node **nwc_graphopt_roots(int nr, nt_node *const *roots, const int *kinds, nt
     memcpy(r, roots, (size_t)nr * sizeof *r);
     char knobs[256];
     const grule *R_;
-    snprintf(knobs, sizeof knobs, ";graphopt v1 r%d %d %s %s %s %s %s %s %s", gp_rules(&R_), nwc_graphopt_mode(), getenv("NWC_GRAPHOPT_EXACT") ? getenv("NWC_GRAPHOPT_EXACT") : "",
+    snprintf(knobs, sizeof knobs, ";graphopt v1 r%d %d%s %s %s %s %s %s %s %s", gp_rules(&R_), nwc_graphopt_mode(), measured_cost() ? " measured" : "", getenv("NWC_GRAPHOPT_EXACT") ? getenv("NWC_GRAPHOPT_EXACT") : "",
              getenv("NWC_GRAPHOPT_ALGO") ? getenv("NWC_GRAPHOPT_ALGO") : "", getenv("NWC_GRAPHOPT_OFF") ? getenv("NWC_GRAPHOPT_OFF") : "", getenv("NWC_GRAPHOPT_GEN") ? getenv("NWC_GRAPHOPT_GEN") : "",
              getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "", getenv("NWC_ACT") ? getenv("NWC_ACT") : "", getenv("NWC_PREC") ? getenv("NWC_PREC") : "");
     imap im = step_index();
@@ -1408,3 +1417,20 @@ nt_node **nwc_graphopt_roots(int nr, nt_node *const *roots, const int *kinds, nt
     if (p->nn >= 0) replay(p, nr, r);
     return r;
 }
+
+/* joint.c: the rewrite the search proposes (its extraction after backward elimination by the lowered cost), neither accepted
+   nor cached here; null: none */
+void *nwc_gopt_propose(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets)
+{
+    joint_mode = 1;
+    plan *p = optimise(nr, roots, kinds, targets);
+    joint_mode = 0;
+    nsearches++;
+    if (p->nn <= 0) plan_free(p), p = nullptr;
+    return p;
+}
+void nwc_gopt_replay(const void *p, int nr, nt_node **roots) { replay(p, nr, roots); }
+void nwc_gopt_save(const void *p, const char *path) { plan_write(p, path); }
+void *nwc_gopt_load(const char *path, int nr) { return plan_read(path, nr); }
+void nwc_gopt_free(void *p) { plan_free(p); }
+int nwc_gopt_size(const void *p) { return ((const plan *)p)->nn; }
