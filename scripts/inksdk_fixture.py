@@ -142,5 +142,27 @@ with torch.no_grad():
         raw = ST.StudioAdapter(lambda c, d: m).run(prepared(vol, profile), profile,
                                                     RunContext(device="cpu", models_dir=models, amp="fp32", batch=4, workdir=Path("/tmp")))
         emit("STUDIO_MAP_F", raw.maps["forward"]); emit("STUDIO_MAP_R", raw.maps["reverse"])
+        # three AdamW steps of the soft-loss recipe (train_softloss.py soft_terms, clip 1.0; Dropout3d off: eval mode)
+        sys.path.insert(0, "/data/inksdk-studio-src/repo/studio-softloss-20261023")
+        x = tiles(16, 128); lab = torch.from_numpy(np.floor(synth_array("y", 2 * 128 * 128) * 3).astype(np.uint8).reshape(2, 1, 128, 128))
+        z0 = m(x)  # [2][1][128][128]
+        def soft_terms(logits, categorical, SMOOTH=.25):   # train_softloss.py, verbatim
+            z = logits[..., 16:112, 16:112].float(); state = categorical[..., 16:112, 16:112]
+            y = (state == 2).float(); m_ = (state > 0).float(); axes = (1, 2, 3)
+            count = m_.sum(axes); active = count > 0
+            target = y * (1 - SMOOTH) + (1 - y) * SMOOTH
+            bce = (m_ * F.binary_cross_entropy_with_logits(z, target, reduction='none')).sum(axes) / count.clamp_min(1)
+            p = z.sigmoid(); mp = m_ * p; my = m_ * y
+            positives = my.sum()
+            dice_batch = (1 - 2 * (mp * y).sum() / (mp.sum() + positives).clamp_min(1e-7)) * (positives > 0)
+            return .5 * (bce * active).sum() + .5 * dice_batch * active.sum(), active
+        opt = torch.optim.AdamW(m.parameters(), lr=1e-3, weight_decay=.01)
+        losses = []
+        with torch.enable_grad():
+            for _ in range(3):
+                opt.zero_grad()
+                ls, act = soft_terms(m(x), lab); loss = ls / act.sum()
+                loss.backward(); torch.nn.utils.clip_grad_norm_(m.parameters(), 1.); opt.step(); losses.append(float(loss))
+        print("static const double STUDIO_TRAIN[3] = {" + ", ".join(f"{v:.9g}" for v in losses) + "};")
     else:
         raise SystemExit(f"no fixture for {a.family}")

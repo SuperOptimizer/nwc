@@ -19,6 +19,8 @@ typedef struct {
     int64_t (*infer)(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid);
 } ink_ops;
 extern const ink_ops ink_timesformer_ops, ink_v8in_ops, ink_studio_ops;
+/* Studio's soft-loss training loss on a batch x [B][1][16][128][128], labels [B][128][128] (0 unknown, 1 papyrus, 2 ink) */
+nt ink_studio_loss(ink_model *, nt x, nt labels, double smooth, int dropout, uint64_t seed);
 
 /* parameters by state-dict name: the same name gives the same tensor. init > 0: normal with that std, 0: zeros, < 0: the
    constant -init. state: not trainable (running statistics, buffers). */
@@ -27,6 +29,8 @@ nt ink_P1(int64_t n, double init, const char *fmt, ...);
 nt ink_find(const char *name);   /* a registered tensor, or null */
 void ink_reg_reset(void);
 int64_t ink_reg_count(void);
+int ink_test_nparams(void);
+nt ink_test_param(int i);
 
 /* layers in torch's layouts; pre is the module's name ("backbone.layer1.0.conv1") */
 nt ink_chanv(nt v, int rank);                                                   /* [C] -> [1][C][1..] */

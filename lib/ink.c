@@ -85,6 +85,8 @@ void ink_reg_reset(void)
     free(REG), REG = nullptr, NREG = CREG = 0, NPAR = 0;
 }
 int64_t ink_reg_count(void) { return NPAR; }
+int ink_test_nparams(void) { return NREG; }   /* the registry, for tests' own training loops */
+nt ink_test_param(int i) { return REG[i].p; }
 
 /* ---- layers ---- */
 nt ink_chanv(nt v, int rank)

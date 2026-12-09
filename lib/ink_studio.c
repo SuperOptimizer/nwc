@@ -21,6 +21,10 @@
 static const int ARCH[14] = {48, 96, 192, 384, 640, 2, 3, 4, 5, 6, 3, 3, 2, 2};
 enum { PL = 16, T = 128, K = 96, OFF = 16 };
 
+static double DROPS[5] = {.02, .05, .10, .15, .20};   /* Dropout3d of the residual branches, per stage (training) */
+static int TRAIN;          /* building a training step: Dropout3d on */
+static uint64_t DSEED;     /* its masks: a seed per block and step */
+
 static int gcd(int a, int b) { return b ? gcd(b, a % b) : a; }
 static nt gns(nt x, const char *pre)   /* norm(c) + SiLU */
 {
@@ -31,7 +35,7 @@ static nt conv3(nt x, const char *pre, int64_t co, const int *s)
 {
     return ink_conv(x, pre, co, (int[]){3, 3, 3}, s ? s : (int[]){1, 1, 1}, (int[]){1, 1, 1}, 0);
 }
-static nt resblock(nt x, const char *pre)
+static nt resblock(nt x, const char *pre, double drop)
 {
     char a[96];
     snprintf(a, sizeof a, "%s.branch.0", pre);
@@ -40,11 +44,15 @@ static nt resblock(nt x, const char *pre)
     h = conv3(h, a, nt_dim(x, 1), nullptr);
     snprintf(a, sizeof a, "%s.branch.3", pre);
     h = gns(h, a);
+    if (TRAIN && drop > 0) {   /* Dropout3d: whole channels of a sample, kept ones scaled by 1 / (1 - p) */
+        nt keep = nt_cast(nt_ge(nt_rand(5, (int64_t[]){nt_dim(h, 0), nt_dim(h, 1), 1, 1, 1}, ++DSEED), nt_const(drop)), NT_F32);
+        h = nt_mul(h, nt_muls(keep, 1 / (1 - drop)));
+    }
     snprintf(a, sizeof a, "%s.branch.6", pre);
     h = conv3(h, a, nt_dim(x, 1), nullptr);
     return nt_add(x, h);
 }
-static nt forward(ink_model *m, nt x)
+static nt logits(ink_model *m, nt x)   /* [B][1][H][W] */
 {
     const int *a = m->p->arch ? m->p->arch : ARCH;
     const int *w = a, *cnt = a + 5, *dc = a + 10;
@@ -52,7 +60,7 @@ static nt forward(ink_model *m, nt x)
     char nm[96];
     nt y = conv3(x, "stem", w[0], nullptr), skip[4];
     for (int i = 0; i < 5; i++) {
-        for (int b = 0; b < cnt[i]; b++) snprintf(nm, sizeof nm, "enc.%d.%d", i, b), y = resblock(y, nm);
+        for (int b = 0; b < cnt[i]; b++) snprintf(nm, sizeof nm, "enc.%d.%d", i, b), y = resblock(y, nm, DROPS[i]);
         if (i < 4) {
             skip[i] = y;
             snprintf(nm, sizeof nm, "down.%d.0", i);
@@ -71,12 +79,42 @@ static nt forward(ink_model *m, nt x)
         y = gns(y, nm);
         snprintf(nm, sizeof nm, "fuse.%d.2", j);
         y = ink_conv(y, nm, w[3 - j], (int[]){1, 1, 1}, nullptr, nullptr, 0);
-        for (int b = 0; b < dc[j]; b++) snprintf(nm, sizeof nm, "dec.%d.%d", j, b), y = resblock(y, nm);
+        for (int b = 0; b < dc[j]; b++) snprintf(nm, sizeof nm, "dec.%d.%d", j, b), y = resblock(y, nm, DROPS[3 - j]);
     }
     y = ink_conv(gns(y, "head.0"), "head.2", 1, (int[]){1, 1, 1}, nullptr, nullptr, 1);   /* [B][1][D][H][W] */
     nt dw = nt_softmax(ink_P1(D, 0, "depth_logits"), 0);
-    y = nt_sum(nt_mul(y, nt_reshape(dw, 5, (int64_t[]){1, 1, D, 1, 1})), 1u << 2, 0);   /* [B][1][H][W] */
-    return ink_rs(nt_sigmoid(y), 3, B, H, W);
+    return nt_sum(nt_mul(y, nt_reshape(dw, 5, (int64_t[]){1, 1, D, 1, 1})), 1u << 2, 0);   /* [B][1][H][W] */
+}
+static nt forward(ink_model *m, nt x)
+{
+    nt y = logits(m, x);
+    return ink_rs(nt_sigmoid(y), 3, nt_dim(y, 0), nt_dim(y, 2), nt_dim(y, 3));
+}
+
+/* the soft-loss stage's training loss (studio-softloss-20261023/train_softloss.py soft_terms, one microbatch): on the central
+   96 px, labels 0 unknown / 1 papyrus / 2 ink; per example the masked BCE against targets smoothed by `smooth` (0.25), the
+   Dice over the batch's masked pixels (0 without ink), 0.5 each over the examples with labels. dropout: Dropout3d as in
+   training (seeded by `seed`), else none. */
+nt ink_studio_loss(ink_model *m, nt x, nt labels, double smooth, int dropout, uint64_t seed)
+{
+    TRAIN = dropout, DSEED = seed * 1000003u;
+    nt lg = logits(m, x);
+    TRAIN = 0;
+    const int64_t B = nt_dim(lg, 0);
+    nt z = ink_sl(ink_sl(lg, 2, OFF, OFF + K), 3, OFF, OFF + K);
+    nt st = ink_sl(ink_sl(nt_reshape(labels, 4, (int64_t[]){B, 1, T, T}), 2, OFF, OFF + K), 3, OFF, OFF + K);
+    nt y = nt_cast(nt_eq(st, nt_const(2)), NT_F32), mk = nt_cast(nt_gt(st, nt_const(0)), NT_F32);
+    const unsigned ax = 1u << 1 | 1u << 2 | 1u << 3;
+    nt cnt = nt_sum(mk, ax, 0), act = nt_cast(nt_gt(cnt, nt_const(0)), NT_F32);
+    nt tg = nt_adds(nt_muls(y, 1 - 2 * smooth), smooth);
+    nt bcel = nt_add(nt_sub(nt_relu(z), nt_mul(z, tg)), nt_log(nt_adds(nt_exp(nt_neg(nt_abs(z))), 1)));
+    nt bce = nt_div(nt_sum(nt_mul(mk, bcel), ax, 0), nt_max(cnt, nt_const(1)));
+    nt mp = nt_mul(mk, nt_sigmoid(z)), pos = nt_sum_all(nt_mul(mk, y));
+    nt dice = nt_sub(nt_const(1), nt_div(nt_muls(nt_sum_all(nt_mul(mp, y)), 2), nt_max(nt_add(nt_sum_all(mp), pos), nt_const(1e-7))));
+    dice = nt_mul(dice, nt_cast(nt_gt(pos, nt_const(0)), NT_F32));
+    nt na = nt_sum_all(act);
+    nt sum = nt_add(nt_muls(nt_sum_all(nt_mul(bce, act)), 0.5), nt_muls(nt_mul(dice, na), 0.5));
+    return nt_div(sum, nt_max(na, nt_const(1)));
 }
 
 static int64_t reflect(int64_t l, int64_t L)   /* numpy's reflect padding of an axis of length L at index l */
