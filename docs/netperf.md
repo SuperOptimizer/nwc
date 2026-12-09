@@ -220,6 +220,37 @@ mednext, villawind and vwt run out of memory at their default sizes on the 16 GB
 139.4 (its depthwise data gradients are not on the block-scaled mma). Loss: ultra_train mx4 + SR, 2000 steps on the same
 windows, block means 0.5475 / 0.4140 (round 2: 0.5495 / 0.4166; ultra 0.5254 / 0.4035); mean step 136.4 ms.
 
+## Round 4 (wf/opt4): async steps, symmetric GEMMs, NorMuon passes, float4 GEMM loads
+
+RTX 5060 Ti, `NWC_GEMM=bf16 NWC_TUNE=0 NWC_SEARCH=0`, ultra_train (real data, NorMuon) mx4 + SR, median / min of 25-40
+steps after 5, idle GPU, A/B alternated:
+
+| change | median ms | |
+|---|---|---|
+| main (opt3 + fp4dgrad merged) | 103.8 (min 101.6) | |
+| `nt_step_end_async` / `nt_sync` (ultra_train's default; `--sync` off) | 97.7 | the host builds step s+1 while the GPU runs s |
+| symmetric GEMMs (lower.c mm_sym, kern gsym) | 95.0 | X X^T, A A: tiles below the diagonal skipped, mirrored in the epilogue; `NWC_GEMM_SYM=0` |
+| e2m1 weight-gradient prep: 32 channels a uint4 (conv_cu.c wq_fast) | 93.6 | `NWC_WGQ_VEC=0` |
+| NorMuon in fewer passes (lib/optim.c) | 90.7 | the norm scale folded into the first Newton-Schulz step, one-pass std, momentum in the parameter's shape |
+| float4 operand loads in the pipelined bf16 GEMM (emit.c ld_vec, vgrp) | 88.1 | contiguity proven symbolically; `NWC_GEMM_VEC=0` |
+| horizontal fusion of small identical maps (lower.c hfuse) | 87.7 | 1724 -> 1370 kernels a step; `NWC_HFUSE=0` |
+
+What the profile showed: the replayed graph's device time (`NWC_HOSTTIME` now reports it) equalled the sum of the kernels'
+(in-graph launches ~0.6 us each, measured), so fusing kernels for their launches buys little; the step's 6-10 ms beyond the
+kernels was host time, which the async step hides. hfuse merges maps whose kernel text matches but for buffers and that
+are independent (a parameter's optimiser maps and its same-shaped peers), member m at blockIdx.y m; only maps of at most
+4 MB (a large map moved away from its producer loses its reads from L2: ultra infer +2.7 % before the limit).
+`NWC_PROFILE=graph` times each kernel in the stream with the gap before it.
+
+What is left (NWC_PROFILE=min, ~78 ms of kernels): GEMMs ~13 ms (NorMuon's X-space products ~2x the bf16 floor), the
+stored-format writers ~9 (the largest re-reads an f32 skip), the e2m1 weight-gradient preps ~9 (2x their DRAM floor), the
+fp4 weight gradients 7.5, data gradients 15, forward convs 8, the 3-class head's bf16 data and weight gradients 4.5 (x8 its
+floor: 3 channels in a K 16 mma).
+
+All nets (netbench -s 5, train and infer, default f32 activations, best of 2 runs each, main and branch alternated): total
+-0.4 %; timesformer -7 / -12 %, ssl_heads train -8 %, dinovol_vit infer -12 %, primus -2 / -4 % (GEMM float4 loads,
+symmetric products); every other net within +-3 %.
+
 ## Against ufsm
 
 ufsm (`~/ufsm`, DESIGN.md) is the hand-written CUDA trainer these nets come from. Same network, same card class:

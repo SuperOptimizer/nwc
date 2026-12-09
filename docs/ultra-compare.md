@@ -59,6 +59,7 @@ Mean of each 1000 steps (steps 1-1000, ..., 3001-4000) and of all 4000:
 | nwc bf16 + mx4 SR | 0.5486 | 0.4133 | | | |
 | nwc bf16 + mx4 SR, fp4 weight gradient (wf/opt2) | 0.5495 | 0.4166 | | | |
 | nwc bf16 + mx4 SR, wf/opt3 (f32 Gram-space Newton-Schulz, ReLU mask from the stored copy) | 0.5256 | 0.4103 | | | |
+| nwc bf16 + mx4 SR, wf/opt4 (async steps, symmetric GEMMs, NorMuon in fewer passes) | 0.5256 | 0.4111 | | | |
 
 ## Step time
 
@@ -73,6 +74,7 @@ Median step ms (loader waits excluded, both), RTX 5060 Ti:
 | nwc bf16 + `NWC_ACT=mx4 NWC_ACT_SR=1`, `NWC_TUNE=0` | 288 | 38 s |
 | the same, wf/opt2 (fp4 weight gradient, GEMM split-K, fused channel sums) | 140 | 4 s (cached kernels) |
 | the same, wf/opt3 (Gram-space Newton-Schulz, conv epilogues, GEMM tiles) | 106 | 4 s (cached kernels) |
+| the same, wf/opt4 (async steps, symmetric GEMMs, float4 GEMM loads, NorMuon passes) | 88 | 4 s (cached kernels) |
 
 Under `NWC_PROFILE=1` the bf16 step spends 238 ms in kernels: the direct convs at 1.1-1.7x and their weight gradients
 at 1.7-1.9x the bf16 tensor-core floor (26.8 TMAC/s), the 128^3 x 32 channel elementwise maps at 1-1.5x the DRAM floor.
@@ -107,6 +109,15 @@ gradients' writing the stored masked gradient and the bias sums): ultra_train 40
 5060 Ti shared with other jobs), 95 ms of kernels in 1881 (GEMMs 19, data gradients 15.6, weight gradients and their
 rounding 24, forward convs 8.5, stored-format writers 9, maps and reductions 15). Loss over the same 2000 windows: block
 means 0.5276 / 0.4095.
+
+Round 4 (wf/opt4, docs/netperf.md): ultra_train mx4 + SR 103.8 -> 87.7 ms median (min 101.6 -> 87.0; 25-40 steps, idle 5060
+Ti), below ultra's 99. The step's GPU time was already the sum of its kernels (a kernel in a replayed graph costs ~0.6 us);
+the 6-10 ms "gaps" were the host's work between steps, serialised with the device: `nt_step_end_async` launches a step and
+returns, so the host builds the next while the GPU runs (-6 ms). Then the NorMuon products X X^T and A A compute only the
+tiles on and above the diagonal and mirror them (-2.5 ms), the e2m1 weight-gradient prep reads 32 channels as one uint4
+(-1.5), NorMuon's step takes fewer passes and kernels a matrix (-2.9), and the pipelined bf16 GEMM loads its f32 operands
+as float4s (-2.7). Loss over the same 2000 windows: block means 0.5256 / 0.4111 (ultra 0.5254 / 0.4035; main 0.5276 / 0.4095;
+the runs vary by ~0.002 with the atomics' order).
 
 ## Conclusions
 
