@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <cuda_runtime.h>
 #include "jit.h"
 
 enum { NL = 5, C = 8, S = 16, NB = 2 };
@@ -92,3 +93,73 @@ static int test_plan_budget(void)
     return bad;
 }
 NWC_TEST(plan_budget);
+
+/* No budget set: on the GPU the plan takes the device's free memory less a reserve (as the device reports it; then, through
+   nwc_vram_free_test, as if another job held all but 60% of the step's live peak) and recomputes or offloads to fit it, with
+   the unplanned gradients; a budget below the parameters alone still runs, unplanned (the planner reports it cannot fit).
+   The CPU has no automatic budget. */
+static int test_plan_auto(void)
+{
+    const int bk = env_backend();
+    if (bk == BK_REF) return NWC_SKIP;
+    for (int i = 0; i < NL; i++) {
+        char nm[3][16];
+        snprintf(nm[0], 16, "w%d", i), snprintf(nm[1], 16, "g%d", i), snprintf(nm[2], 16, "b%d", i);
+        W[i] = nt_param(nm[0], 5, (int64_t[]){C, i ? C : 1, 3, 3, 3});
+        G[i] = nt_param(nm[1], 1, (int64_t[]){C}), Bi[i] = nt_param(nm[2], 1, (int64_t[]){C});
+        nt_init_he(W[i], 27 * (i ? C : 1), 40 + i);
+        nt_init_uniform(G[i], 0.8, 1.2, 50 + i), nt_init_uniform(Bi[i], -0.1, 0.1, 60 + i);
+    }
+    int64_t n[3 * NL];
+    float *ref[3 * NL], *got[3 * NL], l0, l1;
+    for (int i = 0; i < 3 * NL; i++) {
+        n[i] = i % 3 ? C : C * (i ? C : 1) * 27;
+        ref[i] = malloc((size_t)n[i] * sizeof(float)), got[i] = malloc((size_t)n[i] * sizeof(float));
+    }
+    char *env0 = getenv("NWC_VRAM") ? strdup(getenv("NWC_VRAM")) : nullptr;
+    unsetenv("NWC_VRAM"), unsetenv("NWC_PLAN");
+    nt_set_vram(0);
+    nwc_jit_reset();
+    step(&l0, ref);
+    const nt_mem_info m0 = nt_mem_last();
+    int bad = 0;
+    nt_set_vram(-1);   /* (none set from here: the automatic budget) */
+    static const char *const name[3] = {"device", "forced low", "under params"};
+    for (int md = 0; md < 3; md++) {
+        int64_t want = -1;   /* the budget expected (-1: the device's free memory less the reserve, not known here) */
+        if (md == 1 && bk != BK_GPU) continue;
+        if (md == 1) {   /* the free memory the plan sees set so the budget is `want` (another job holding the rest) */
+            want = m0.live * 60 / 100 + m0.params;
+            int64_t dev = 0;   /* (the budget adds the parameters already on the device: plan.c vram_auto) */
+            for (nt_node *p = nwc_persist_head(); p; p = p->pnext)
+                if (p->dbuf) dev += (nwc_numel(p) * 4 + 255) & ~(int64_t)255;
+            setenv("NWC_VRAM_RESERVE", "0", 1);
+            nwc_vram_free_test = want - dev > 0 ? want - dev : 0;
+        } else if (md) nt_set_vram(want = m0.params / 2);   /* (a set budget: the automatic one counts the parameters on the device) */
+        if (!md && bk == BK_CPU) want = 0;   /* (the CPU has none) */
+        nwc_jit_reset();
+        for (int rep = 0; rep < 3; rep++) step(&l1, got);
+        const nt_mem_info m = nt_mem_last();
+        double e = fabs(l1 - l0) / fabs(l0);
+        for (int i = 0; i < 3 * NL; i++) e = fmax(e, maxrel(ref[i], got[i], n[i]));
+        printf("  %-12s budget %.2f MB: arena %.2f MB, %d recomputed, %d offloaded; max rel diff %.1e\n", name[md], m.budget / 1e6, m.arena / 1e6,
+               m.recompute, m.offload, e);
+        bad |= e > 1e-5 || (want >= 0 && llabs(m.budget - want) > 4096);
+        if (md == 1) bad |= m.arena > m.budget - m.params || !(m.recompute + m.offload);
+        else bad |= m.recompute + m.offload != 0;   /* (the device has room for this small step; under the parameters: nothing to gain) */
+        if (!md && bk == BK_GPU) {
+            size_t fr = 0, tot = 0;
+            cudaMemGetInfo(&fr, &tot);
+            bad |= m.budget <= 0 || m.budget > (int64_t)tot;
+        }
+        nwc_vram_free_test = -1;
+        unsetenv("NWC_VRAM_RESERVE");
+    }
+    nt_set_vram(-1);
+    unsetenv("NWC_VRAM_RESERVE");
+    if (env0) setenv("NWC_VRAM", env0, 1), free(env0);
+    nwc_jit_reset();
+    for (int i = 0; i < 3 * NL; i++) free(ref[i]), free(got[i]);
+    return bad;
+}
+NWC_TEST(plan_auto);

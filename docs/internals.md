@@ -387,6 +387,26 @@ device-memory budget for a step (arena + parameters): a step whose live peak is 
 wrote one runs again just before its first use after a gap, its inputs kept or recomputed in turn: activation checkpointing) or
 sent to pinned host memory and back (copies in the step's stream, captured in its CUDA graph), picked greedily by bytes saved at
 the peak per estimated second (roofline kernel time vs PCIe). Gradients equal the unplanned step's (`nwc test plan_budget`).
+With no budget set (`NWC_VRAM` unset, `nt_set_vram(-1)`) the GPU's budget is what `cudaMemGetInfo` reports free when the step
+is lowered, plus the parameters already on the device, less `NWC_VRAM_RESERVE` (default max(512 MB, 4% of the device): the
+context's growth, modules, the step's graph, reads kept on the device, the tuner's per-kernel scratch); `NWC_VRAM=0` or
+`nt_set_vram(0)`: none. Before, the default was no budget: a step whose arena did not fit what was free (a net at its real patch,
+or a GPU shared with another job) failed at `cudaMalloc`. A step that fits is planned as before (no remedies, no cost).
+Data-parallel replicas get recomputation only (dp.c cannot offload). When parameters and optimiser state alone exceed the
+budget, or no more buffers can be recomputed or moved, the plan says so on stderr with the numbers (`nwc test plan_auto`).
+The graph optimiser's memory check (`src/gopt.c`) compares unbudgeted arenas (its lowering used to plan twice).
+RTX 5060 Ti 16 GB, `NWC_GEMM=bf16 NWC_TUNE=0 NWC_SEARCH=0`, training at the nets' default patches, another process holding
+6 GB of the card (min step ms; before: main at a2906fc):
+
+| net | live peak | before | after: budget, plan | after: step | peak device memory |
+|---|---|---|---|---|---|
+| dinovol 128^3 B1 | 8.4 GB + 0.77 params | 526 ms (fit) | 9.08 GB: 1 recomputed | 548 ms | 8.7 GB |
+| papyrus 256^3 B1 | 11.3 GB + 0.02 | arena alloc: out of memory | 9.08 GB: 7 recomputed, arena 9.0 GB | 751 ms (703 unshared) | 8.8 GB |
+| vesuvius_ps128 128^3 B2 | 9.7 GB + 1.23 | arena alloc: out of memory | 9.08 GB: 22 recomputed, arena 7.7 GB | 530 ms (511 unshared) | 8.9 GB |
+| villawind 1x2x128x128x384, `NWC_ACT=fp8`, card unshared | 23.4 GB + 0.13 | arena alloc: out of memory | 15.66 GB: 56 recomputed, arena 15.5 GB | 1010 ms | 15.1 GB |
+
+On the unshared card the three fit as before (no remedies, same step times); in all four the planner picked recomputation only,
+no offload.
 `NWC_PLAN=recompute|offload` allows one remedy only, `NWC_PLAN_VERBOSE=1` reports, `NWC_NO_PLAN=1` gives every buffer its own
 memory; `nt_mem_last()` returns the last plan's numbers.
 

@@ -61,7 +61,9 @@ over the whole input the result equals one whole-volume step (group norm makes i
 
 VRAM budget planning (`src/plan.c`): buffers share the arena by live range. A step whose live peak exceeds the budget
 gets buffers recomputed (activation checkpointing) or offloaded to pinned host memory, picked greedily by bytes saved
-per estimated second. Gradients equal the unplanned step's (`nwc test plan_budget`).
+per estimated second. The budget is `nt_set_vram` / `NWC_VRAM`, else on the GPU the device's free memory when the step is
+compiled (less `NWC_VRAM_RESERVE`), so a step too big for the device, or for what other jobs left of it, is planned to fit
+instead of failing to allocate; one that cannot fit even so says why. Gradients equal the unplanned step's (`nwc test plan_budget plan_auto`).
 
 ## Backends and precisions
 
@@ -236,7 +238,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_DP_P2P=0` | replicas' copies staged through host memory even where peer access works |
 | `NWC_DP_SAMEDEV=1` | every replica on GPU 0 (tests) |
 | `NWC_DP_PROFILE=1` | data parallel: device time, all-reduce time and the compute stall it causes, at exit |
-| `NWC_VRAM` | device-memory budget for planning and tiled inference, e.g. `6G` |
+| `NWC_VRAM` | device-memory budget for planning and tiled inference, e.g. `6G` (`0`: none); unset: the GPU's free memory less `NWC_VRAM_RESERVE` |
+| `NWC_VRAM_RESERVE` | GPU memory the automatic budget leaves out of the plan (context, modules, graphs, tuner scratch; default max(512 MB, 4% of the device)) |
 | `NWC_PLAN` | `recompute` or `offload`: allow one remedy only |
 | `NWC_PLAN_VERBOSE=1` | report the memory plan |
 | `NWC_NO_PLAN=1` | every buffer its own memory |

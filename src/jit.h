@@ -300,10 +300,12 @@ void nwc_dp_free_prog(jprog *);
 void nwc_plan(jprog *);
 void nwc_plan_xfer(jprog *, int i, void **B, void *stream);   /* the transfers before kernel i */
 void nwc_plan_free(jprog *);
-int64_t nwc_vram_budget(void);
+int64_t nwc_vram_budget(void);      /* the planner's: the one set, else on the GPU from its free memory */
+int64_t nwc_vram_set_bytes(void);   /* the one set (nt_set_vram, NWC_VRAM), 0 none */
 int64_t nwc_persist_bytes(void);
 int64_t nwc_parse_bytes(const char *);
 extern int nwc_plan_nobudget;
+extern int64_t nwc_vram_free_test;   /* tests: the free device memory the automatic budget sees (-1: cudaMemGetInfo) */
 
 /* pool.c */
 int nwc_threads(void);
