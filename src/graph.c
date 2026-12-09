@@ -397,9 +397,11 @@ int nwc_prec_on(void)
     if (strcmp(e, "search")) nwc_fail("NWC_PREC=%s: search or off", e);
     return nwc_backend() != BK_REF;
 }
+int nwc_act_hold;
 nt nwc_act_quant(nt x, int grad)
 {
     const char *e = getenv("NWC_ACT"), *sr = getenv("NWC_ACT_SR");
+    if (nwc_act_hold) return x;
     if (nwc_prec_on()) {   /* a site: fp8 until prec.c sets its format at the step's end */
         nt t = nwc_quant_store(x, NT_FMT_MX8, grad && sr && strcmp(sr, "0") ? nwc_hash(0x5eed5eedull, qseq++) | 1 : 0);
         t->a[3] = grad, t->a[4] = ++psite, t->a[5] = grad;
@@ -418,6 +420,7 @@ nt nwc_act_quant(nt x, int grad)
 int nwc_act_out(void)
 {
     const char *a = getenv("NWC_ACT"), *e = getenv("NWC_ACT_AT");
+    if (nwc_act_hold) return 0;
     if (nwc_prec_on()) return 1;
     return a && *a && strcmp(a, "f32") && !(e && !strcmp(e, "in"));
 }
@@ -455,7 +458,7 @@ int nwc_is_stored(const nt_node *x) { return x->op == OP_QUANT && x->a[1] && x->
 nt nwc_act_staged(nt x, int grad)
 {
     const char *e = getenv("NWC_ACT");
-    if (!nwc_prec_on() && (!e || (strcmp(e, "fp8") && strcmp(e, "mx4")))) return x;
+    if (nwc_act_hold || (!nwc_prec_on() && (!e || (strcmp(e, "fp8") && strcmp(e, "mx4"))))) return x;
     nt t = nwc_act_quant(x, grad);
     t->a[3] = 2;
     return t;

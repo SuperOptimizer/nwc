@@ -105,6 +105,8 @@ nt nwc_act_quant(nt x, int grad);
    group norm and activation are evaluated in the conv's staging), and in the backward pass the data gradient of such an operand
    is stored, the output gradient computed from it not. a[3] of a stored OP_QUANT: 1 a gradient's, 2 staged. */
 int nwc_act_out(void);
+extern int nwc_act_hold;   /* > 0: convs built now keep f32 operands whatever NWC_ACT / NWC_PREC say (aug.c's smoothing of a
+                              displacement field: data, not a net's activations) */
 nt nwc_act_store_out(nt y);
 int nwc_stored_fed(const nt_node *x, int grad);   /* (x itself stored counts) */
 /* such an operand (grad 1: an output gradient, stochastically rounded under NWC_ACT_SR=1) under fp8 / mx4: rounded as stored

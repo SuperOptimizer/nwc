@@ -20,6 +20,7 @@ static nt grid(int a, int64_t len)
 /* separable box blur of a [N][3][D][H][W] field, one channel at a time */
 static nt depthwise_box(nt f, int k)
 {
+    nwc_act_hold++;   /* (a displacement field: NWC_ACT=fp8 rounding it moved the warp by a voxel) */
     for (int a = 0; a < 3; a++) {
         int64_t ws[5] = {3, 1, 1, 1, 1};
         ws[2 + a] = k;
@@ -27,6 +28,7 @@ static nt depthwise_box(nt f, int k)
         pad[a] = k / 2;
         f = nt_conv(f, nt_full(NT_F32, 5, ws, 1.0 / k), nullptr, pad, nullptr, 3);
     }
+    nwc_act_hold--;
     return f;
 }
 
