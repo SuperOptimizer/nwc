@@ -86,7 +86,7 @@ enum { WQ_ZS = 130 * 33 };
 static int plan_ok(const dplan *c)
 {
     if (c->wgq) return 1;
-    if ((c->sq && !c->mx) || (c->tp && (c->mx != 2 || c->CK != 32)) || (c->sp && (c->CK % 32 || c->wg || !c->bf || (c->mx && (c->CK != 64 || c->tp || c->f8 || c->sq || c->w4))))) return 0;
+    if ((c->sq && !c->mx) || (c->tp && (c->mx != 2 || c->CK != 32)) || (c->sp && (c->CK % 32 || c->wg || !c->bf || (c->mx && (c->CK != 64 || c->tp || c->f8 || c->w4))))) return 0;
     if (c->msk && !c->wg && (c->mblk % c->TZ || c->TY != 8 || c->TX != 8)) return 0;   /* (block sparsity: a tile within a block) */
     if (c->smem > 99 * 1024 || c->nthr > 1024 || c->nthr < 32 || c->ST < 1 || c->ST > 2 || c->MB < 1 || c->MB > 4) return 0;
     /* a stored output: each block of channels (32, or all of them up to 32) within one warp's tiles */
@@ -202,8 +202,8 @@ static void plan(const kern *k, dplan *c)
         const char *tpe = getenv("NWC_MXTP");
         c->tp = c->mx == 2 && rup(c->Ci, 32) % 64 == 32 && !(tpe && !strcmp(tpe, "0"));
         /* the sparse kinds: bf16 and e4m3 on 2:4 weights, e2m1 (kind::mxf4nvf4) on pair-wise 4:8 ones; e4m3 and e2m1 in
-           64-channel chunks (not with a staged rounding, an e2m1 input widened, tap pairs of 32 channels, Ada's unscaled mma) */
-        const int f8 = c->mx && !nwc_gpu_has(GPU_MXMMA), cpi = !c->sq && !c->w4 && !c->tp && !f8 && rup(c->Ci, 32) % 64 == 0;
+           64-channel chunks (not with an e2m1 input widened, tap pairs of 32 channels, Ada's unscaled mma) */
+        const int f8 = c->mx && !nwc_gpu_has(GPU_MXMMA), cpi = !c->w4 && !c->tp && !f8 && rup(c->Ci, 32) % 64 == 0;
         c->sp = !c->mx ? !!(k->dsp & NWC_CSP_CI) : c->mx == 1 ? cpi && (k->dsp & NWC_CSP_CI) : cpi && (k->dsp & NWC_CSP_PAIR);
         c->CK = c->mx ? (c->tp ? 32 : c->sp ? 64 : 32 * c->mx) : c->Ci <= 16 && !c->sp ? 16 : 32;
         c->Cip = c->mx ? rup(c->Ci, c->CK) : c->sp ? rup(c->Ci, 32) : rup(c->Ci, c->CK), c->Cop = rup(c->Co, c->BM);
@@ -394,7 +394,7 @@ void nwc_conv_desc(const kern *k, char *buf, size_t n)
     dplan c;
     plan(k, &c);
     snprintf(buf, n, "%s %s %lldx%lld %lldx%lldx%lld n%lld", k->kind == K_CONVW ? (c.wgq ? "wgq" : "convw") : c.wg ? "dconv-wgrad" : k->bd ? (k->dph[0] ? "dgrad-ph" : "dgrad") : "dconv",
-             c.mx == 2 ? (c.sq ? (c.tp ? "mxf4tpq" : "mxf4q") : c.tp ? "mxf4tp" : c.sp ? "mxf4sp" : "mxf4") : c.mx && c.w4 ? (c.sq ? "mx4q" : "mx4f8") : c.mx ? (c.sq ? "mxf8q" : c.sp ? "mxf8sp" : "mxf8") : c.sp ? "bf16sp" : c.wino ? "wino-bf16" : c.bf ? "bf16" : "f32",
+             c.mx == 2 ? (c.sq ? (c.tp ? "mxf4tpq" : c.sp ? "mxf4spq" : "mxf4q") : c.tp ? "mxf4tp" : c.sp ? "mxf4sp" : "mxf4") : c.mx && c.w4 ? (c.sq ? "mx4q" : "mx4f8") : c.mx ? (c.sq ? (c.sp ? "mxf8spq" : "mxf8q") : c.sp ? "mxf8sp" : "mxf8") : c.sp ? "bf16sp" : c.wino ? "wino-bf16" : c.bf ? "bf16" : "f32",
              (long long)c.Ci, (long long)c.Co, (long long)c.O[0], (long long)c.O[1], (long long)c.O[2],
              (long long)c.N);
 }
@@ -1338,7 +1338,7 @@ static void mx4_copy(sbuf *b, const dplan *c, int s, int64_t cl, const char *cc,
 static void mxq_stage(sbuf *b, const kern *k, const dplan *c, const char *cc, const char *bo, int ind)
 {
     /* (fewer channels than a chunk: LP = 4, 2 or 1 lanes a position, the rest of its 32 bytes zeros) */
-    const int f4 = c->mx == 2, LP = c->Ci <= 8 ? 1 : c->Ci <= 16 ? 2 : c->Ci <= 32 || !f4 || c->tp ? 4 : 8, NPOS = c->PZ * c->PY * c->PX, NE = (int)rup((int64_t)NPOS * LP, 32);
+    const int f4 = c->mx == 2, LP = c->Ci <= 8 ? 1 : c->Ci <= 16 ? 2 : c->Ci <= 32 || (!f4 && !c->sp) || c->tp ? 4 : 8, NPOS = c->PZ * c->PY * c->PX, NE = (int)rup((int64_t)NPOS * LP, 32);
     const long long Ci = (long long)c->Ci;
     sb(b, "%*sfor (int e = threadIdx.x; e < %d; e += %d) {\n", ind, "", NE, c->nthr);   /* (whole warps: the shuffles) */
     sb(b, "%*s    const int q0 = e / %d, part = e %% %d, q = q0 < %d ? q0 : %d;\n", ind, "", LP, LP, NPOS, NPOS - 1);
@@ -1378,7 +1378,8 @@ static void mxq_stage(sbuf *b, const kern *k, const dplan *c, const char *cc, co
         sb(b, "%*s        const uint32_t a = nwc_bits(x%d) & 0x7fffffffu;\n%*s        am = a > am ? a : am;\n%*s    }\n", ind, "", j, ind, "", ind, "");
     }
     sb(b, "%*s    } else x0 = x1 = x2 = x3 = x4 = x5 = x6 = x7 = 0.0f;\n", ind, "");
-    for (int m = 1; m < LP && m < 4; m <<= 1) sb(b, "%*s    { const uint32_t a = __shfl_xor_sync(0xffffffffu, am, %d); am = a > am ? a : am; }\n", ind, "", m);
+    for (int m = 1; m < LP && (m < 4 || (c->sp && !f4)); m <<= 1)   /* (sp e4m3: the 64 channels one block, scale_vec::1X) */
+        sb(b, "%*s    { const uint32_t a = __shfl_xor_sync(0xffffffffu, am, %d); am = a > am ? a : am; }\n", ind, "", m);
     sb(b, "%*s    const int qe = nwc_mx_e(am, %d);\n%*s    const float qm = nwc_float((uint32_t)(127 - qe) << 23);\n", ind, "", c->sq == 4, ind, "");
     sb(b, "%*s    float y0 = x0 * qm, y1 = x1 * qm, y2 = x2 * qm, y3 = x3 * qm, y4 = x4 * qm, y5 = x5 * qm, y6 = x6 * qm, y7 = x7 * qm;\n", ind, "");
     if (k->sqseed) {   /* stochastic rounding (a gradient): element (n, ch, z, y, x)'s uniform keyed by its row-major flat index */
@@ -1423,7 +1424,9 @@ static void mxq_stage(sbuf *b, const kern *k, const dplan *c, const char *cc, co
     sb(b, "%*s        *(uint2 *)((uint8_t *)xs + %s + (uint32_t)(q * %d + 2 * part) * 4u) = make_uint2(w0, w1);\n", ind, "", bo, c->SW);
     if (LP == 1) sb(b, "%*s        *(uint2 *)((uint8_t *)xs + %s + (uint32_t)(q * %d + 2) * 4u) = make_uint2(0u, 0u);\n", ind, "", bo, c->SW);
     if (LP < 4) sb(b, "%*s        if (part == %d) *(uint4 *)((uint8_t *)xs + %s + (uint32_t)(q * %d + 4) * 4u) = make_uint4(0u, 0u, 0u, 0u);\n", ind, "", LP - 1, bo, c->SW);
-    sb(b, "%*s        if (!part) ((uint8_t *)xs)[%s + %d + q] = (uint8_t)(qe + 127);\n%*s    }\n%*s}\n", ind, "", bo, NPOS * c->SW * 4, ind, "", ind, "");
+    if (c->sp) /* (sp: 64 channels, 8 lanes a position, two scale bytes: emit_fwd_mx's MX_SPFIX makes them one) */
+        sb(b, "%*s        if (!(part & 3)) ((uint8_t *)xs)[%s + %d + 2 * q + (part >> 2)] = (uint8_t)(qe + 127);\n%*s    }\n%*s}\n", ind, "", bo, NPOS * c->SW * 4, ind, "", ind, "");
+    else sb(b, "%*s        if (!part) ((uint8_t *)xs)[%s + %d + q] = (uint8_t)(qe + 127);\n%*s    }\n%*s}\n", ind, "", bo, NPOS * c->SW * 4, ind, "", ind, "");
 }
 
 /* mx: the forward form on m16n8k32 e4m3 block-scaled mma. The input (stored e4m3, channels-last, cl channels a position)
@@ -1439,6 +1442,7 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
     const int64_t KC = c->Cip / c->CK, nf = c->Cop / 16 * c->TU * KC;
     const int f4 = c->mx == 2, tp = c->tp, sh = (f4 && !tp) || c->sp ? 6 : 5;   /* e2m1, sp: 64 channels a chunk, two scales a position */
     const int sp8 = c->sp && !f4, WP = tp ? 4 : sp8 ? 16 : 8, sc2 = (f4 && !tp) || c->sp;   /* words a staged position; two scale bytes a position */
+    const int fix = sp8 && !c->sq;   /* (sq: the staging scales the 64 channels as one block: nothing to fix) */
     const jslot q0 = {0}, *q = c->sq ? &q0 : &p->slot[k->p.x[k->ga].a];   /* (staged: an expression, no slot) */
     const int s = c->sq ? -1 : k->p.x[k->ga].a, bw = c->sq ? 32 : nwc_slot_bw(q);
     const int64_t cl = q->cl, so = c->sq ? 0 : nwc_slot_so(q), BP = f4 ? cl / 2 : cl;   /* bytes a position */
@@ -1464,7 +1468,7 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
        the larger, in the stage at byte offset bo once its copies have landed (the kernel reads the larger of the two bytes) */
 #define MX_SPFIX(bo, ind)                                                                                                             \
     do {                                                                                                                              \
-        if (!sp8) break;                                                                                                              \
+        if (!fix) break;                                                                                                              \
         sb(b, "%*sfor (int e = threadIdx.x; e < %d; e += %d) {\n", ind, "", NPOS * 16, c->nthr);                                       \
         sb(b, "%*s    const uint32_t sw = ((const uint16_t *)((const uint8_t *)xs + %s + %d))[e >> 4];\n", ind, "", bo, NPOS * c->SW * 4); \
         sb(b, "%*s    const int n = (e & 8) ? (int)(sw & 255u) - (int)(sw >> 8) : (int)(sw >> 8) - (int)(sw & 255u);\n", ind, "");          \
@@ -1516,7 +1520,7 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
         MX_SCLOAD("0", 8);
         MX_SCSTORE("0u", "", 8);
         sb(b, "        asm volatile(\"cp.async.wait_all;\" ::: \"memory\");\n");
-        if (sp8) sb(b, "        __syncthreads();\n");
+        if (fix) sb(b, "        __syncthreads();\n");
         MX_SPFIX("0u", 8);
         sb(b, "    }\n");
     }
@@ -1529,7 +1533,7 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
         MX_SCSTORE("0u", "", 8);
         sb(b, "        asm volatile(\"cp.async.wait_all;\" ::: \"memory\");\n        __syncthreads();\n");
         MX_SPFIX("0u", 8);
-        if (sp8) sb(b, "        __syncthreads();\n");
+        if (fix) sb(b, "        __syncthreads();\n");
     } else {
         sb(b, "        const uint32_t bc = (uint32_t)(it & 1) * %zuu, bn = (uint32_t)(~it & 1) * %zuu;\n", c->sbuf, c->sbuf);
         sb(b, "        const uint32_t lb = lb0 + bc;\n        const %s *const xsc = (const %s *)((const uint8_t *)xs + bc + %d);\n", sct, sct, NPOS * c->SW * 4);
@@ -1650,7 +1654,7 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
     if (c->ST == 2) {
         MX_SCSTORE("bn", "nx && ", 8);
         sb(b, "        asm volatile(\"cp.async.wait_all;\" ::: \"memory\");\n");
-        if (sp8) {
+        if (fix) {
             sb(b, "        if (nx) {\n        __syncthreads();\n");
             MX_SPFIX("bn", 8);
             sb(b, "        }\n");

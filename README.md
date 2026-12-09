@@ -41,7 +41,7 @@ All in `include/nt.h` unless noted; read its comments for signatures.
 | data parallel | `nt_set_devices` / `NWC_DEVICES`, `nt_devices`, `nt_input_split` (the global batch, split over the replicas) |
 | autodiff | `nt_grad` (reverse mode; the backward pass is ordinary graph nodes) |
 | optimisers | `nt_opt_init/step/free`: `NT_SGD`, `NT_ADAMW`, `NT_MUON`, `NT_NORMUON` (ultra's relative NorMuon); `nt_ema` |
-| layers | `nt_linear`, `nt_conv`, `nt_max_pool` / `nt_avg_pool`, `nt_upsample_linear` / `_nearest`, `nt_weight_std`, `nt_sparse24` (2:4 weight sparsity, SR-STE) |
+| layers | `nt_linear`, `nt_conv`, `nt_max_pool` / `nt_avg_pool`, `nt_upsample_linear` / `_nearest`, `nt_weight_std`, `nt_sparse24` / `nt_sparse24t` / `nt_sparse48p` (2:4, transposable 2:4, pair-wise 4:8 weight sparsity, SR-STE) |
 | norms | `nt_group_norm` (+ `_frozen`, `_ema`, `_slab`), `nt_layer_norm`, `nt_qk_norm`; activations `nt_relu`, `nt_gelu`, `nt_silu`, `nt_swiglu`, ... |
 | attention | `nt_attention`, `nt_attn_block`, `nt_window_attention`, `nt_ray_attention` (+ `nt_rays_*`), `nt_deform_attention`, `nt_rope3` |
 | losses | `nt_mse`, `nt_cross_entropy`, `nt_dice_loss`, `nt_soft_bce_dice`, `nt_wind4_loss`, `nt_count_loss`, `nt_phase_pair_loss`, `nt_phase_shift_loss`, `nt_phase_density_loss`, `nt_shift_huber`, and their target builders (`nt_phasor_targets`, `nt_unwrap_targets`) |
@@ -89,7 +89,10 @@ With `NWC_GEMM=bf16` the direct conv's forward and data gradient on an fp8 input
 `mma.kind::mxf8f6f4`, on an mx4 input `mma.kind::mxf4` (e2m1 x e2m1, sm_120a; plain e4m3 mma on Ada, below). Codecs are shared by reference and kernels (`src/mxq.inc`; `third_party/ultra` has the
 fp / bf16 / MX4 helpers vendored from ultra).
 Conv weights made 2:4 sparse along their input channels by `nt_sparse24(w, 1)` run the bf16 direct conv forward on the sparse
-`mma.sp::ordered_metadata` m16n8k32 (more than 16 input channels; docs/internals.md, "2:4 weight sparsity").
+`mma.sp::ordered_metadata` m16n8k32 (more than 16 input channels; docs/internals.md, "2:4 weight sparsity"); transposable
+ones (`nt_sparse24t(w)`) the data gradient too, and under `NWC_ACT=fp8` both on the block-scaled e4m3 k64 sparse mma; pair-wise
+4:8 ones (`nt_sparse48p(w, 1)`) the forward under `NWC_ACT=mx4` on the e2m1 `kind::mxf4nvf4` k128 sparse mma (sm_120a).
+`NET_SP24=s|t|p` opts the Vesuvius nets' convs in.
 
 ## Supported GPUs
 
@@ -225,7 +228,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_ATTN` | `0`: attention as its composite ops; `1`: the fused node on any backend (default: GPU with `NWC_GEMM=bf16`) |
 | `NWC_ATTN_FP8` | GPU: the fp8 (e4m3, block-scaled mma) flash-attention forward, default under `NWC_ACT=fp8` (`0`: bf16; `1`: fp8 even for small ones) |
 | `NWC_MXF4=0` | GPU: an mx4 conv input widened to e4m3 onto the fp8 block-scaled mma (weights e4m3) instead of the fp4 `kind::mxf4` mma |
-| `NWC_NO_SPMMA=1` | GPU: 2:4 sparse conv weights (`nt_sparse24`) on the dense bf16 mma instead of the sparse one |
+| `NWC_NO_SPMMA=1` | GPU: sparse conv weights (`nt_sparse24` / `24t` / `48p`) on the dense mma instead of the sparse one |
 | `NWC_UP_FUSE=1` | `nt_upsample_linear` x2 as slices / pads / arithmetic instead of a matmul per axis |
 | `NWC_TUNE` | `0`: heuristic tiles, no on-device tuning |
 | `NWC_TUNE_VERBOSE=1` | report the tuner |

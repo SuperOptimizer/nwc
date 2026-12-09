@@ -101,8 +101,10 @@ typedef struct {
     int nst, st[3], sts[4], epi;
     int dmx;                          /* CONV forward form and its CONVW: the input stored e4m3 (ST_MX8), on the block-scaled mma */
     int w8;                           /* ... e4m3 weights, an e2m1 input widened (NWC_W_E4M3, NWC_PREC) */
-    int dsp;                          /* CONV forward form and its CONVW: weights 2:4 along the input channels (nt_sparse24), on
-                                         the sparse mma (bf16 m16n8k32), the CONVW kernel compressing them */
+    int dsp;                          /* CONV forward form (a data gradient's of transposable weights) and its CONVW: NWC_CSP_CI
+                                         weights 2:4 along the input channels (nt_sparse24 / 24t: bf16 m16n8k32, e4m3 k64),
+                                         NWC_CSP_PAIR pair-wise 4:8 (nt_sparse48p: e2m1 k128), on the sparse mma; the CONVW
+                                         kernel compressing them */
     int qo;                           /* CONV forward form: its output slot a stored format (ST_*) its epilogue writes (lower.c fq) */
     uint64_t qseed;                   /* ... with this rounding seed (0 nearest) */
     int qx;                           /* ... the value it stores: an expression (node + 1) of the conv's output (load epi) at v10..v14, a data

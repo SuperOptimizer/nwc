@@ -284,7 +284,7 @@ NWC_TEST(conv_sparse24);
    forward and the data gradient on the e4m3 sparse mma; mx4: pair-wise 4:8, the forward on the e2m1 one), against the
    reference, which emulates the stored formats. Weights on a grid each format holds under any block scale; e4m3 sp gives a
    position one scale for its 64 channels (scale_vec::1X at K 64), the block of the smaller one rounded again: not emulated */
-static int mxcase(const char *fmt, int N, int Ci, int C1, int C2, int D, double tol)
+static int mxcase(const char *fmt, int N, int Ci, int C1, int C2, int D, double tol, int gn)
 {
     const int64_t xs[5] = {N, Ci, D, D + 1, D + 2}, w1s[5] = {C1, Ci, 3, 3, 3}, w2s[5] = {C2, C1, 3, 3, 3}, ys[5] = {N, C2, D, D + 1, D + 2};
     const int64_t V = (int64_t)D * (D + 1) * (D + 2), len[4] = {N * C2 * V, C1 * Ci * 27, C2 * C1 * 27, N * Ci * V};
@@ -313,7 +313,8 @@ static int mxcase(const char *fmt, int N, int Ci, int C1, int C2, int D, double 
         for (int pl = pass; pl >= 0; pl--) {
             nt_step_begin();
             nt X = nt_input(NT_F32, 5, xs, in[0]), R = nt_input(NT_F32, 5, ys, in[3]), g[3];
-            nt hh = nt_relu(nt_adds(nt_conv(X, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1), 0.1));
+            nt h1 = nt_conv(X, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1);   /* (gn: the norm and SiLU in conv 2's staging, rounded there) */
+            nt hh = gn ? nt_silu(nt_group_norm(h1, 8, nullptr, nullptr, 1e-5)) : nt_relu(nt_adds(h1, 0.1));
             nt y = nt_conv(hh, spw(W2), nullptr, (int[]){1, 1, 1}, nullptr, 1);
             nt_grad(nt_sum_all(nt_mul(y, R)), 3, (nt[]){W1, W2, X}, g);
             if (pl) {
@@ -331,7 +332,7 @@ static int mxcase(const char *fmt, int N, int Ci, int C1, int C2, int D, double 
     /* (the data gradient: its g stored e4m3, the e4m3 sparse kernel wants 64-channel chunks; else the dense one) */
     const int want = !getenv("NWC_NO_SPMMA") && nwc_gpu_has(GPU_MXMMA) ? 1 | (smode == 1 && C2 % 64 == 0) << 1 : 0;
     int bad = planned != want;
-    printf("  %s %s %d->%d->%d%s%s:", fmt, smode == 1 ? "24t" : "48p", Ci, C1, C2, planned & 1 ? " (sparse mma)" : "", planned & 2 ? " (dgrad sparse)" : "");
+    printf("  %s %s%s %d->%d->%d%s%s:", fmt, smode == 1 ? "24t" : "48p", gn ? " gn" : "", Ci, C1, C2, planned & 1 ? " (sparse mma)" : "", planned & 2 ? " (dgrad sparse)" : "");
     static const char *const what[4] = {"y", "dw1", "dw2", "dx"};
     for (int t = 0, off = 0; t < 4; off += (int)len[t], t++) {
         double mx = 0, err = 0;
@@ -356,10 +357,12 @@ static int test_conv_sparse_mx(void)
     if (!gpu() || !nwc_gpu_has(GPU_MXMMA)) return printf("  no sm_120 GPU: skipped\n"), 0;
     setenv("NWC_DCONV_ANY", "1", 1);
     int bad = 0;
-    bad |= mxcase("mx4", 1, 32, 64, 32, 6, 1e-5);
-    bad |= mxcase("mx4", 2, 16, 128, 64, 5, 1e-5);
-    bad |= mxcase("fp8", 1, 32, 64, 64, 6, 3e-2);
-    bad |= mxcase("fp8", 1, 16, 128, 32, 5, 3e-2);
+    bad |= mxcase("mx4", 1, 32, 64, 32, 6, 1e-5, 0);
+    bad |= mxcase("mx4", 2, 16, 128, 64, 5, 1e-5, 0);
+    bad |= mxcase("mx4", 1, 32, 64, 64, 6, 1e-2, 1);
+    bad |= mxcase("fp8", 1, 32, 64, 64, 6, 3e-2, 0);
+    bad |= mxcase("fp8", 1, 16, 128, 32, 5, 3e-2, 0);
+    bad |= mxcase("fp8", 1, 32, 64, 64, 6, 3e-2, 1);
     unsetenv("NWC_DCONV_ANY");
     return bad;
 }

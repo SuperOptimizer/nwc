@@ -206,41 +206,48 @@ nt nt_sparse48p(nt w, int axis)
 }
 
 /* transposable 2:4 (w [Co][Ci][...]): of each 4 x 4 block of (output, input) channels at a tap, the 2:4 pattern along both
-   axes (2 kept in each row and each column: 90 of them) of the largest sum of |w| kept (ties: the first in the table), so
-   the data gradient's weights, the transpose, are 2:4 along its input channels as well ("transposable N:M"). The scores
-   are a 16-term product with a 0 / 1 table (exact sums of the kept 8), the best by amax, the first best by a second amax.
-   SR-STE as nt_sparse24 */
+   axes (2 kept in each row and each column: 90 of them) of the largest sum of |w| kept, so the data gradient's weights, the
+   transpose, are 2:4 along its input channels as well ("transposable N:M"). One reduction kernel: per block and pattern p
+   the score S (the 16 |w| times the pattern's 0 / 1 column of the table, in a fixed order: the kept 8 summed exactly the
+   same way on every backend), its key floor(2^16 S / (the block's sum)) 128 + 127 - p (an integer below 2^24: exact),
+   their maximum: the best pattern (scores within 2^-16 of the block's sum of each other count as ties: the first). The mask
+   a gather from the table at (pattern, element). SR-STE as nt_sparse24 */
 nt nt_sparse24t(nt w)
 {
     const int r = nt_rank(w);
     if (r < 2 || nt_dim(w, 0) % 4 || nt_dim(w, 1) % 4) nwc_fail("nt_sparse24t: want a rank >= 2 tensor with axes 0 and 1 multiples of 4");
     int64_t T = 1, sh[NT_MAXDIM];
     for (int i = 0; i < r; i++) sh[i] = nt_dim(w, i), T *= i > 1 ? sh[i] : 1;
-    const int64_t G0 = sh[0] / 4, G1 = sh[1] / 4, Bn = G0 * G1 * T;
-    static float pat[16 * 90];   /* pat[e][p]: element e = 4 i + j (row i: output channel) of pattern p */
+    const int64_t G0 = sh[0] / 4, G1 = sh[1] / 4;
+    static float tab[90 * 16], tabt[16 * 90];   /* tab[16 p + 4 i + j]: element (i: output channel, j: input) of pattern p; tabt its transpose */
     static int np;
     if (!np) {
+        static const int pr[6][2] = {{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}};
         for (int c = 0; c < 6 * 6 * 6 * 6; c++) {   /* each row one of the 6 pairs; columns twice each */
-            static const int pr[6] = {3, 5, 6, 9, 10, 12};
-            int cnt[4] = {0}, row[4];
-            for (int i = 0, x = c; i < 4; i++, x /= 6) row[i] = pr[x % 6];
-            for (int i = 0; i < 4; i++)
-                for (int j = 0; j < 4; j++) cnt[j] += row[i] >> j & 1;
+            int cnt[4] = {0}, k[4];
+            for (int i = 0, x = c; i < 4; i++, x /= 6) k[i] = x % 6, cnt[pr[k[i]][0]]++, cnt[pr[k[i]][1]]++;
             if (cnt[0] != 2 || cnt[1] != 2 || cnt[2] != 2 || cnt[3] != 2) continue;
-            for (int e = 0; e < 16; e++) pat[e * 90 + np] = (float)(row[e / 4] >> (e % 4) & 1);
+            for (int i = 0; i < 4; i++) tab[16 * np + 4 * i + pr[k[i]][0]] = tab[16 * np + 4 * i + pr[k[i]][1]] = 1;
             np++;
         }
         if (np != 90) nwc_fail("nt_sparse24t: %d patterns", np);
+        for (int q = 0; q < 90; q++)
+            for (int e = 0; e < 16; e++) tabt[e * 90 + q] = tab[16 * q + e];
     }
-    nt P = nt_input(NT_F32, 3, (int64_t[]){1, 16, 90}, pat);
-    nt m = nt_permute(nt_reshape(nt_abs(w), 5, (int64_t[]){G0, 4, G1, 4, T}), (int[]){0, 2, 4, 1, 3});
-    nt S = nt_sum(nt_mul(nt_reshape(m, 3, (int64_t[]){Bn, 16, 1}), P), 1u << 1, 0);   /* [Bn][90] */
-    nt idx = nt_reshape(nt_cast(nt_arange(90), NT_F32), 2, (int64_t[]){1, 90});
-    nt sel = nt_where(nt_eq(S, nt_amax(S, 1u << 1, 1)), idx, nt_const(90));
-    nt first = nt_neg(nt_amax(nt_neg(sel), 1u << 1, 1));   /* [Bn][1]: the lowest best pattern */
-    nt one = nt_reshape(nt_cast(nt_eq(idx, first), NT_F32), 3, (int64_t[]){Bn, 1, 90});
-    nt mk = nt_sum(nt_mul(one, P), 1u << 2, 0);   /* [Bn][16] */
-    mk = nt_permute(nt_reshape(mk, 5, (int64_t[]){G0, G1, T, 4, 4}), (int[]){0, 3, 1, 4, 2});
+    nt m = nt_reshape(nt_abs(w), 5, (int64_t[]){G0, 4, G1, 4, T}), TB = nt_input(NT_F32, 2, (int64_t[]){16, 90}, tabt), S = nullptr, tot = nullptr;
+    for (int e = 0; e < 16; e++) {
+        const int i = e / 4, j = e % 4;
+        nt a = nt_reshape(nt_slice(m, (int64_t[]){0, i, 0, j, 0}, (int64_t[]){G0, i + 1, G1, j + 1, T}), 4, (int64_t[]){G0, G1, T, 1});
+        nt t = nt_mul(a, nt_reshape(nt_slice(TB, (int64_t[]){e, 0}, (int64_t[]){e + 1, 90}), 4, (int64_t[]){1, 1, 1, 90}));
+        S = S ? nt_add(S, t) : t, tot = tot ? nt_add(tot, a) : a;
+    }
+    nt p = nt_reshape(nt_cast(nt_arange(90), NT_F32), 4, (int64_t[]){1, 1, 1, 90});
+    nt key = nt_sub(nt_muls(nt_floor(nt_muls(nt_div(S, nt_max(tot, nt_const(1e-30))), 65536)), 128), nt_adds(p, -127));
+    nt K = nt_amax(key, 1u << 3, 1);   /* [G0][G1][T][1] */
+    nt idx = nt_sub(nt_const(127), nt_sub(K, nt_muls(nt_floor(nt_muls(K, 1.0 / 128)), 128)));
+    nt e = nt_reshape(nt_arange(16), 5, (int64_t[]){1, 4, 1, 4, 1});
+    nt gi = nt_add(nt_cast(nt_muls(nt_reshape(idx, 5, (int64_t[]){G0, 1, G1, 1, T}), 16), NT_I32), e);
+    nt mk = nt_gather(nt_input(NT_F32, 1, (int64_t[]){90 * 16}, tab), gi);
     nt_node *y = nt_mul(w, nt_reshape(mk, r, sh));
     y->a[0] = NWC_MUL_STE, y->a[1] = 2, y->a[2] = NWC_SP_T;
     return y;

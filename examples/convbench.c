@@ -1,9 +1,9 @@
 /* convbench: the 3x3x3 conv kernels of nwc (forward, data grad, weight grad) timed one at a time, after ufsm's bench_f4conv.
-   build/examples/convbench [-s] [-f] [-c C,..] [P...]   (default 128 256; batch 1, pad 1, f32 params; min wall ms of 10 steps after
-   2 warmups; -s 2:4 sparse weights, -f the forward only, -c the channel counts, default 16,32,64; CONVBENCH_C=16,32 the channel
+   build/examples/convbench [-s|-t|-p] [-f] [-c C,..] [P...]   (default 128 256; batch 1, pad 1, f32 params; min wall ms of 10 steps
+   after 2 warmups; -s 2:4 sparse weights (nt_sparse24), -t transposable 2:4 (nt_sparse24t), -p pair-wise 4:8 (nt_sparse48p), -f the forward only, -c the channel counts, default 16,32,64; CONVBENCH_C=16,32 the channel
    counts, CONVBENCH_M=fwd,dgrad the kernels)
    Each mode is one step whose only device work is the kernel: operands are parameters, the result is assigned to a parameter.
-   build/examples/convbench -g P C: ufsm's bench_f4conv case instead, a training step of conv(silu(gn(conv(X, W0))), W) with
+   build/examples/convbench -g P C [s|t|p]: ufsm's bench_f4conv case instead (W sparse as above), a training step of conv(silu(gn(conv(X, W0))), W) with
    GN(8) + SiLU after each conv and the loss sum(silu(gn(y)) U), X 8 channels: under NWC_ACT each conv output is stored by its
    epilogue (with its group statistics), the norm applied in the next conv's staging, the data gradient stored by its
    epilogue. Run under NWC_PROFILE=1: the C x C kernels (dconv CxC: forward, then data gradient; dconv-wgrad CxC) are
@@ -22,7 +22,8 @@ static double now(void)
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
-static int chain(int P, int C)
+static nt spw(nt w, int sp) { return sp == 1 ? nt_sparse24(w, 1) : sp == 2 ? nt_sparse24t(w) : sp == 3 ? nt_sparse48p(w, 1) : w; }
+static int chain(int P, int C, int sp)
 {
     const int pad[3] = {1, 1, 1};
     const int64_t xs[5] = {1, 8, P, P, P}, us[5] = {1, C, P, P, P}, w0s[5] = {C, 8, 3, 3, 3}, ws[5] = {C, C, 3, 3, 3};
@@ -34,7 +35,7 @@ static int chain(int P, int C)
         const double t0 = now();
         nt_step_begin();
         nt h = nt_silu(nt_group_norm(nt_conv(X, W0, nullptr, pad, nullptr, 1), 8, nullptr, nullptr, 1e-5));
-        nt z = nt_silu(nt_group_norm(nt_conv(h, W, nullptr, pad, nullptr, 1), 8, nullptr, nullptr, 1e-5)), g[2];
+        nt z = nt_silu(nt_group_norm(nt_conv(h, spw(W, sp), nullptr, pad, nullptr, 1), 8, nullptr, nullptr, 1e-5)), g[2];
         nt_grad(nt_sum_all(nt_mul(z, U)), 2, (nt[]){W0, W}, g);
         nt_assign(R0, g[0]), nt_assign(R, g[1]);
         nt_step_end();
@@ -48,12 +49,14 @@ static int chain(int P, int C)
 
 int main(int argc, char **argv)
 {
-    if (argc == 4 && !strcmp(argv[1], "-g")) return chain(atoi(argv[2]), atoi(argv[3]));
+    if (argc >= 4 && !strcmp(argv[1], "-g")) return chain(atoi(argv[2]), atoi(argv[3]), argc > 4 ? (argv[4][0] == 's' ? 1 : argv[4][0] == 't' ? 2 : argv[4][0] == 'p' ? 3 : 0) : 0);
     /* -s: the weights 2:4 sparse along the input channels (nt_sparse24; the forward on the sparse mma under NWC_GEMM=bf16);
        -c C,C,..: the channel counts (default 16,32,64); -f: the forward only */
     int Ps[8] = {128, 256}, nP = 0, cs[8] = {16, 32, 64}, nc = 3, sp = 0, mm = 7;
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "-s")) sp = 1;
+        else if (!strcmp(argv[i], "-t")) sp = 2;
+        else if (!strcmp(argv[i], "-p")) sp = 3;
         else if (!strcmp(argv[i], "-f")) mm = 1;
         else if (!strcmp(argv[i], "-c") && i + 1 < argc) {
             nc = 0;
@@ -86,7 +89,7 @@ int main(int argc, char **argv)
                 for (int it = 0; it < 12; it++) {
                     const double t0 = now();
                     nt_step_begin();
-                    nt y = nt_conv(X, sp ? nt_sparse24(W, 1) : W, nullptr, pad, nullptr, 1), r;
+                    nt y = nt_conv(X, spw(W, sp), nullptr, pad, nullptr, 1), r;
                     if (m == 0) r = y;
                     else {
                         nt wrt = m == 1 ? X : W, g;
