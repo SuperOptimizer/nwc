@@ -701,7 +701,8 @@ one GPU or two; the end loss of a 20-step run is noise.)
 
 `nwc_gpu_arch()` (`src/cc.c`) is device 0's compute capability x 10 (`NWC_CUDA_ARCH` overrides; 1200 on mcuda's emulator);
 mcc compiles for it (`--cuda-arch=860`, `890`, `1200a`; mcc refuses an instruction the target lacks, naming the GPU it needs,
-and its own SASS backend is used on sm_120 only, the driver's ptxas elsewhere). What the kernels use (`nwc_gpu_has`):
+and its own SASS backend, nwc's default (`NWC_SASS=own`), is used on sm_120 only, the driver's ptxas elsewhere and for a kernel it
+refuses, each logged). What the kernels use (`nwc_gpu_has`):
 
 - sm_120a: the block-scaled `mma.m16n8k32.kind::mxf8f6f4` for an fp8 / mx4 input of a direct conv; e4m3 / e2m1 `cvt`.
 - sm_89: no block scale. `emit_fwd_mx` runs the plain `mma.m16n8k32.f32.e4m3.e4m3` into zeroed sums and adds them into the

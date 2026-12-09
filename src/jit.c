@@ -54,16 +54,35 @@ __attribute__((constructor)) static void precompile_child(void)
 {
     /* the driver keeps the kernels mcuda loads whole in its own cache, 256 MB unless told: thousands of kernels a net */
     setenv("CUDA_CACHE_MAXSIZE", "4294967296", 0);
-    /* NWC_SASS=auto: each GPU kernel runs the fastest of the driver's code (ptxas), mcc's own SASS and mcc's own SASS
-       superoptimised on the device at its first launch (mcuda's MCUDA_SASS=auto, microc docs/sass-superopt.md; the
-       choice kept in mcuda's cache); =super: own superoptimised always, =own / =driver as MCUDA_SASS. Default: unset
-       (the driver's). */
+    /* The GPU kernels' machine code: NWC_SASS=own (the default) mcc's own SASS assembler (mcuda's MCUDA_SASS=own), each
+       kernel made once (microc PX_FAST=1: none of its tries for faster code, which took 25-250 times as long, nwc's large
+       modules a minute or more); =full own with those tries; a kernel it refuses, or a GPU it has no assembler for (not
+       sm_120), given to the driver's ptxas and logged (mcuda: stderr, and a line in MCUDA_SASS_FALLBACKS, default
+       <NWC_CACHE>/sass-fallbacks.log); =ptxas (or =driver) NVIDIA's ptxas in the driver, the reference; =auto the
+       fastest of ptxas, own and own superoptimised on the device at a kernel's first launch (microc
+       docs/sass-superopt.md; the choice kept in mcuda's cache); =super own superoptimised always. */
     const char *sass = getenv("NWC_SASS");
-    if (sass && sass[0]) setenv("MCUDA_SASS", sass, 1);
+    if (!sass || !sass[0]) sass = "own";
+    if (!strcmp(sass, "ptxas")) sass = "driver";
+    if (!strcmp(sass, "own")) setenv("PX_FAST", "1", 0);
+    if (!strcmp(sass, "full")) sass = "own";
+    setenv("MCUDA_SASS", sass, 1);
+    /* mcuda's cache (the kernels' machine code, own SASS or ptxas's, keyed by the PTX, the device, the driver and the
+       run time's build) beside nwc's when NWC_CACHE names one: a shared NWC_CACHE (pods, checkouts) then shares both */
+    if (getenv("NWC_CACHE") && !getenv("MCUDA_CACHE")) {
+        char mp[1200];
+        snprintf(mp, sizeof mp, "%s/mcudahw", getenv("NWC_CACHE"));
+        setenv("MCUDA_CACHE", mp, 0);
+    }
+    if (!getenv("MCUDA_SASS_FALLBACKS")) {
+        char fp[1200];
+        snprintf(fp, sizeof fp, "%s%s/sass-fallbacks.log", getenv("NWC_CACHE") ? getenv("NWC_CACHE") : getenv("HOME") ? getenv("HOME") : "/tmp", getenv("NWC_CACHE") ? "" : "/.cache/nwc");   /* (not made here: a constructor does not fail; mcuda writes it only when the directory is there) */
+        setenv("MCUDA_SASS_FALLBACKS", fp, 0);
+    }
     if (!getenv("NWC_PRECOMPILE_WORKER")) return;
     const int verbose = getenv("NWC_JIT_VERBOSE") != nullptr;
     const double c0 = nwc_wall();
-    cudaFree(nullptr);
+    if (!getenv("NWC_PRECOMPILE_OWN")) cudaFree(nullptr);   /* (own SASS needs no context: mcuda makes one if it falls back) */
     const double c1 = nwc_wall();
     struct { char *path; struct __mcuda_module *m; } mc[8] = {0};   /* the modules lately used */
     int nm = 0, nitems = 0;
@@ -104,7 +123,9 @@ __attribute__((constructor)) static void precompile_child(void)
                 mc[s].path = strdup(path), mc[s].m = m;
             }
         }
-        if (m) __mcuda_precompile(m, item, items);   /* (the item-th of the module's kernels, largest first) */
+        const double p0 = nwc_wall();
+        if (m) __mcuda_precompile(m, item, items);
+        nwc_jit_log("pre %d %d %.3f %s", item, items, nwc_wall() - p0, strrchr(path, '/') ? strrchr(path, '/') + 1 : path);   /* (the item-th of the module's kernels, largest first) */
         nitems++;
         if (write(1, &seq, sizeof seq) != (ssize_t)sizeof seq) break;
     }
@@ -135,6 +156,7 @@ int nwc_cpus(void)
    gone: then the first launch compiles it). */
 static struct {
     int n, wfd, rfd, hold;   /* hold: kept open across builds (a schedule search) */
+    int own;                 /* the workers make own SASS without contexts: kept open (they take no GPU memory) */
     pid_t pid[64];
     char *out;               /* records not yet written (the pipe was full) */
     size_t outn, outcap, outoff;
@@ -207,8 +229,11 @@ static void pool_open(void)
     if (pool.n || strcmp(mcuda_backend(), "gpu")) return;
     const char *e = getenv("NWC_JIT_PROCS");
     int n = e ? atoi(e) : nwc_cpus() > 2 ? nwc_cpus() - 1 : 1;
+    /* own SASS (sm_120): the workers make no context (no GPU memory, none of the driver's lock), see precompile_child */
+    const char *ms = getenv("MCUDA_SASS");
+    const int own = ms && !strcmp(ms, "own") && nwc_gpu_arch() >= 1200 && nwc_gpu_arch() < 1300;
     size_t fr = 0, tot = 0;
-    if (!cudaMemGetInfo(&fr, &tot) && (double)fr < 1e9 + 3e8 * n) n = fr > 1e9 ? (int)(((double)fr - 1e9) / 3e8) : 0;
+    if (!own && !cudaMemGetInfo(&fr, &tot) && (double)fr < 1e9 + 3e8 * n) n = fr > 1e9 ? (int)(((double)fr - 1e9) / 3e8) : 0;
     if (n > 64) n = 64;
     if (n < 2) return;
     int in[2], out[2];
@@ -219,11 +244,13 @@ static void pool_open(void)
     }
     int cnt = 0;
     for (char **v = environ; *v; v++) cnt++;
-    char **env = malloc(sizeof *env * (size_t)(cnt + 2));
+    char **env = malloc(sizeof *env * (size_t)(cnt + 3));
     int j = 0;
     for (char **v = environ; *v; v++)
         if (strncmp(*v, "NWC_PRECOMPILE", 14)) env[j++] = *v;
-    env[j++] = (char *)"NWC_PRECOMPILE_WORKER=1", env[j] = nullptr;
+    env[j++] = (char *)"NWC_PRECOMPILE_WORKER=1";
+    if (own) env[j++] = (char *)"NWC_PRECOMPILE_OWN=1";
+    env[j] = nullptr;
     char *argv[] = {(char *)"nwc-precompile", nullptr};
     for (int i = 0; i < n; i++) {
         const pid_t pid = nwc_spawn_io("/proc/self/exe", argv, env, !getenv("NWC_JIT_VERBOSE"), in[0], out[1]);   /* (mcuda reports every kernel) */
@@ -234,6 +261,7 @@ static void pool_open(void)
     pool.wfd = in[1], pool.rfd = out[0], pool.seq0 = pool.nseq;
     fcntl(pool.wfd, F_SETFL, O_NONBLOCK);   /* (pool_pump writes what fits) */
     if (!pool.n) close(pool.wfd), close(pool.rfd);
+    pool.own = own;
 }
 /* the kernels of these modules that the caches do not hold, compiled into them by the workers */
 static void cu_precompile_many(char *const *paths, struct __mcuda_module *const *mods, int nmod, int nkern)
@@ -1240,17 +1268,18 @@ static void build(jprog *p)
         struct __mcuda_module **mods = malloc(sizeof *mods * (size_t)np);
         for (int s = 0; s < np; s++) mods[s] = ptx_module(paths[s]), mods[s]->name = "nwc", free(srcs[s]);
         cu_precompile_many(paths, mods, np, p->nk);
+        nwc_jit_log("build %d %.3f %.3f %.3f %.3f", p->nk, je1 - je0, je2 - je1, nwc_wall() - je2, je0 - jb0);
         if (getenv("NWC_JIT_TIMES"))
             fprintf(stderr, "nwc build: %d kernels, emit %.1f s, mcc %.1f s, precompile %.1f s (tuning before: %.1f s)\n", p->nk, je1 - je0, je2 - je1,
                     nwc_wall() - je2, je0 - jb0);
         for (int s = 0; s < np; s++) free(paths[s]);
         free(paths), free(srcs);
-        if (!pool.hold) pool_close();
+        if (!pool.hold && !pool.own) pool_close();
         p->kmod = malloc(sizeof *p->kmod * (size_t)p->nk);
         for (int q = 0; q < np; q++)
             for (int i = k0[q]; i < k0[q + 1]; i++) p->kmod[i] = mods[q];
         free(mods), free(k0);
-        if (p->arena_bytes && pool.n) {   /* (the workers' contexts take GPU memory: closed when the arena needs it) */
+        if (p->arena_bytes && pool.n) {   /* (the workers' contexts take GPU memory - own SASS workers too, cold mednext ran out without this: closed when the arena needs it) */
             size_t fr = 0, tot = 0;
             if (cudaMemGetInfo(&fr, &tot) || (double)fr < (double)p->arena_bytes + 5e8) pool_close();
         }
@@ -2224,7 +2253,7 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
         if (!alt) {
             if (verbose) fprintf(stderr, "nwc search: %.2f GFLOP, %d kernels: no other schedule\n", flops / 1e9, best->nk);
             build(best);
-            pool_close();
+            if (!pool.own) pool_close();
             char tp[1400];
             if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%d\n", 0), nwc_cache_wclose(f, tp, path);
             free(path);
@@ -2284,7 +2313,7 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
     prog_drop(best);
     best = lower_build(nr, roots, kinds, targets, bk, key, h, win);
     pool.hold = 0;
-    pool_close();
+    if (!pool.own) pool_close();
     if (verbose) fprintf(stderr, "nwc search: schedule %d of %d candidates, %.3f ms, %.1f s (tuned: %.1f s)\n", win, ncand, bt * 1e3, t1 - t0, wall() - t0);
     char tp[1400];
     if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%d\n", win), nwc_cache_wclose(f, tp, path);

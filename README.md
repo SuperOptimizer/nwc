@@ -205,7 +205,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_BACKEND` | `ref`, `cpu` (default), `gpu` |
 | `MCUDA_BACKEND` | mcuda's: `gpu` errors if no driver, `cpu` forces the emulator (set `LD_LIBRARY_PATH=/usr/lib/wsl/lib` on WSL) |
 | `NWC_MCC` | path of the `mcc` the JIT runs (default `~/.local/mcc/mcc`) |
-| `NWC_CACHE` | compile / tune / schedule cache directory |
+| `NWC_CACHE` | compile / tune / schedule cache directory; when set, mcuda's cache of the kernels' machine code (own SASS or ptxas) is `<cache>/mcudahw` unless `MCUDA_CACHE` says otherwise, so one shared directory serves both |
 | `NWC_CUDA_ARCH` | mcc flag for the target, e.g. `--cuda-arch=890`; default the device's (`--cuda-arch=1200a` on an RTX 50xx) |
 | `NWC_KEEP_SOURCE=1` | keep the generated C / .cu in the cache |
 | `NWC_JIT_VERBOSE` | show mcuda's per-kernel compile messages |
@@ -263,7 +263,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_SEARCH_VERBOSE=1` | report the search |
 | `NWC_SCHED=<bits>` | force a schedule |
 | `NWC_GRAPH=0` | no CUDA-graph replay |
-| `NWC_SASS=auto` | per GPU kernel the fastest of ptxas, mcc's own SASS and own SASS superoptimised at its first launch (mcuda `MCUDA_SASS=auto`; `super`: own superoptimised always; `own`, `driver`); default unset: ptxas |
+| `NWC_SASS` | the GPU kernels' machine code. Default `own`: mcc's own SASS assembler everywhere (tests, examples, netbench, training), each kernel made once (microc `PX_FAST=1`: about ptxas's compile time); `full`: own with its tries for faster code (25-250x the compile time); a kernel it refuses, or a GPU it has none for (only sm_120 has one), goes to the driver's ptxas, each such fallback logged on stderr and as a line (kernel, sm, reason) in `MCUDA_SASS_FALLBACKS` (default `<NWC_CACHE>/sass-fallbacks.log`). `ptxas` (or `driver`): NVIDIA's ptxas, the reference (integration runs set it). `auto`: per kernel the fastest of ptxas, own and own superoptimised at its first launch; `super`: own superoptimised always. netbench prints which ran: compare like with like |
 | `NWC_HOSTTIME=1` | print where a step's host time goes |
 | `NWC_PROFILE=1` | per-kernel time, bytes, MACs, roofline at exit |
 | `NWC_PROFILE=min` | per-kernel fastest run (a shared GPU) |

@@ -129,6 +129,11 @@ int main(int argc, char **argv)
     snprintf(mk, sizeof mk, "mkdir -p %s", tmp);
     if (run(mk)) return 1;
     setenv("NWC_PLAN_VERBOSE", "1", 1);
+    {   /* (which machine code the GPU runs: an A/B compares the same on both sides) */
+        const char *s = getenv("MCUDA_SASS");   /* (set from NWC_SASS by libnwc before main) */
+        printf("GPU code: %s (NWC_SASS=%s)\n\n", s && !strcmp(s, "driver") ? "NVIDIA ptxas" : s && !strcmp(s, "own") ? (getenv("PX_FAST") && atoi(getenv("PX_FAST")) > 0 ? "mcc's own SASS (made once, PX_FAST)" : "mcc's own SASS (full)") : s ? s : "?",
+               getenv("NWC_SASS") ? getenv("NWC_SASS") : "unset: own");
+    }
     static const char *all[] = {"wind96", "ift3", "papyrus", "ufsm_tiny", "restore", "dino_train", "vwt", "villawind", "dinovol",
                                 "surfrecto", "gambiarra", "dino3d", "v8in", "hecate96", "reader_v3", "ultra", "ssl_heads",
                                 "vesuvius_ps128", "fiber", "ink3d", "hybrid21", "unet25d", "guided_unet", "mednext", "primus",
