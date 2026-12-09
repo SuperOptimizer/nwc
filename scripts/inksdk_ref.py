@@ -33,7 +33,7 @@ vol = np.fromfile(a.vol, np.uint8).reshape(a.D, a.H, a.W)
 profile = get_profile(a.profile)
 if a.dir:
     d = {"f": "forward", "r": "reverse", "b": "both"}[a.dir]
-    profile = dataclasses.replace(profile, execution=dataclasses.replace(profile.execution, direction=d))
+    profile = profile.model_copy(update={"execution": profile.execution.model_copy(update={"direction": d})})
 fp32 = a.amp == "fp32"
 if fp32:
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -65,6 +65,10 @@ def hook(post):
 
 def compiled(model):
     return torch.compile(model) if a.compile else model
+
+def prepared_input():
+    return PreparedInput(path=Path(a.vol), array=vol, pixel_um=(profile.input.scale_um,) * 3, source=Path(a.vol),
+                         scale_plan=ScalePlan(profile.input.scale_um, profile.input.scale_um, "native"))
 
 def run():
     maps = {}
@@ -138,6 +142,29 @@ def run():
                                  scale_plan=ScalePlan(profile.input.scale_um, profile.input.scale_um, "native"))
         ctx = RunContext(device=a.device, models_dir=models, batch=a.batch, amp="fp32" if fp32 else None, workdir=Path(a.out))
         maps = S.StudioAdapter(factory).run(prepared, profile, ctx).maps
+    elif fam == "canonical2um":
+        from ink_sdk.adapters import canonical2um as CA
+        def factory(ckpt, device, frames):
+            m = CA._default_model_factory(ckpt, device, frames)
+            if a.tiles:
+                T = profile.input.tile
+                hook(lambda y: F.interpolate(y.float().sigmoid(), (T, T), mode="bilinear", align_corners=False))(m)
+            if a.compile:
+                m.forward = torch.compile(m.forward)
+            return m
+        ctx = RunContext(device=a.device, models_dir=models, batch=a.batch)
+        maps = CA.Canonical2umAdapter(factory).run(prepared_input(), profile, ctx).maps
+    elif fam == "hecate":
+        from ink_sdk.adapters import hecate as HA
+        def factory(ckpt, device):
+            m = HA._default_model_factory(ckpt, device)
+            if a.tiles:
+                hook(lambda y: y.float().sigmoid())(m)
+            if a.compile:
+                m.forward = torch.compile(m.forward)
+            return m
+        ctx = RunContext(device=a.device, models_dir=models, batch=a.batch)
+        maps = HA.HecateAdapter(factory).run(prepared_input(), profile, ctx).maps
     else:
         raise SystemExit(f"no reference for {fam}")
     return maps

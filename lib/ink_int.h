@@ -10,8 +10,8 @@ struct ink_model {
     int64_t nparams;
     void *cfg;   /* family-specific */
     float *tab;  /* family tables (timesformer rotary sin / cos) */
-    const char *ptkey;   /* a torch checkpoint's state dict under this top-level key (the open hook may set it) */
-    void *train;         /* the training recipe's state (ink.c's ink_train_dice_bce) */
+    const char *ptkey;   /* a torch checkpoint's state-dict entry (set by the family's open; null: the top level, then "state_dict") */
+    void *train;         /* the training recipe's state (ink.c's ink_train_adamw) */
 };
 
 typedef struct {
@@ -35,7 +35,7 @@ int64_t ink_train_steps(const ink_model *m);   /* ink_train_adamw steps so far (
 extern int ink_training;
 int ink_prepare_clip(const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, int64_t z0, int nd,
                      int T, float scale, float *out);
-extern const ink_ops ink_timesformer_ops, ink_v8in_ops, ink_ink9um_ops, ink_studio_ops;
+extern const ink_ops ink_timesformer_ops, ink_v8in_ops, ink_ink9um_ops, ink_studio_ops, ink_canonical_ops, ink_hecate_ops;
 /* Studio's soft-loss training loss on a batch x [B][1][16][128][128], labels [B][128][128] (0 unknown, 1 papyrus, 2 ink) */
 nt ink_studio_loss(ink_model *, nt x, nt labels, double smooth, int dropout, uint64_t seed);
 

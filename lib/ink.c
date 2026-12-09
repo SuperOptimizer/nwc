@@ -34,6 +34,9 @@ const ink_profile ink_profiles[] = {
     {"ink_9um@jeff-0846a-sub8", INK_INK9UM, "jeff-0846a-sub8/readerv3_001000.pth", 9.362, 17, 384, 192, 1, INK_BOTH, 0, 0},
     {"studio@softloss-20261023", INK_STUDIO, "studio/studio-softloss-20261023-ema.safetensors", 9.362, 16, 128, 64, 8, INK_BOTH, 0, 0},
     {"studio@jeff-0846a-sub8", INK_STUDIO, "jeff-0846a-sub8/studio_000500.safetensors", 9.362, 16, 128, 64, 8, INK_BOTH, 0, 0},
+    {"canonical_2um@r152-3ddec-v2-l5-epoch13", INK_CANONICAL, "canonical/r152_3ddec_v2_l5_epoch13.ckpt", 2.399, 62, 256, 128, 4, INK_FORWARD, 0, 0},
+    {"hecate@2.4um", INK_HECATE, "hecate/hecate_2.4um.pth", 2.4, 64, 256, 128, 1, INK_FORWARD, 24, 0},
+    {"hecate@9.6um", INK_HECATE, "hecate/hecate_9.6um.pth", 9.6, 16, 64, 32, 1, INK_FORWARD, 96, 0},
 };
 const int ink_nprofiles = (int)(sizeof ink_profiles / sizeof ink_profiles[0]);
 
@@ -46,7 +49,7 @@ const ink_profile *ink_profile_find(const char *id)
 static const char *FAMN[INK_NFAM] = {"timesformer", "v8in", "canonical2um", "hecate", "ink9um", "studio"};
 const char *ink_family_name(ink_family f) { return f >= 0 && f < INK_NFAM ? FAMN[f] : "?"; }
 static const ink_ops *OPS[INK_NFAM] = {[INK_TIMESFORMER] = &ink_timesformer_ops, [INK_V8IN] = &ink_v8in_ops, [INK_INK9UM] = &ink_ink9um_ops,
-                                        [INK_STUDIO] = &ink_studio_ops};
+                                        [INK_STUDIO] = &ink_studio_ops, [INK_CANONICAL] = &ink_canonical_ops, [INK_HECATE] = &ink_hecate_ops};
 
 /* ---- parameter registry ---- */
 static struct { nt p; char *name; int state; } *REG;
@@ -251,8 +254,8 @@ ink_model *ink_model_open(const ink_profile *p, const char *ckpt, int batch)
         int n;
         if (st) n = nt_load_safetensors(ckpt) == 0 ? 1 : -1;
         else {
-            n = nt_load_pt(ckpt, m->ptkey, nullptr);
-            if (n <= 0 && !m->ptkey) n = nt_load_pt(ckpt, "state_dict", nullptr);
+            if (m->ptkey) n = nt_load_pt(ckpt, m->ptkey, nullptr);
+            else if ((n = nt_load_pt(ckpt, nullptr, nullptr)) <= 0) n = nt_load_pt(ckpt, "state_dict", nullptr);
         }
         if (n <= 0) { fprintf(stderr, "ink: %s: no tensors loaded\n", ckpt); ink_model_free(m); return nullptr; }
     }
