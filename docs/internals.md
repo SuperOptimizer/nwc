@@ -242,6 +242,32 @@ measurement, per graph; the search itself costs 25-35 s once (plus compiling the
 chaotic random-label training (f32 itself jumps to 2.28 at step 6), not the format: over the 4 reproducible steps fp8 is
 within 8.4e-5.
 
+Precision by default (`NWC_PREC=auto`, prec.c's table and rules): on the GPU, with `NWC_ACT` unset and `NWC_GEMM` unset or
+`bf16`, every step runs at `NWC_GEMM=bf16` with each site's format from a table of calibrated nets (`src/prectab.inc`, version
+1; `NWC_PREC_TABLE=file` is read before it). A line is `name mode signature sites choice`; the signature hashes the step's
+graph's structure: every node's op, type, rank and inputs (by distance back), a parameter's shape, a conv's geometry, the
+roots' kinds. Shapes are left out, so one entry serves the net at any patch or batch. A graph not in the table takes the
+corpus's rules (prec.c `rules`): a training step stores activations (staged ones too) and runs the weights in mx4, with gradients
+in fp8; an inference step keeps f32 sites on the bf16 mma; the heads (`mark_heads`) stay f32 with bf16-mma weights. Nothing is
+searched or timed. A table hit also seeds `<cache>/prec`, so `NWC_PREC=search` takes the calibrated choice. `NWC_PREC=f32`
+(or `off`) is the old default: no sites, `NWC_ACT` / `NWC_GEMM` as set. `nwc test` sets it unless the mode says otherwise
+(testmodes `auto` runs the suite at `NWC_PREC=auto`; `NWC_T_PLAIN` tests unset `NWC_ACT*` and `NWC_GEMM`).
+
+The table comes from one calibration over examples/nets (`scripts/preccal.sh OUT NET...` on one GPU, `scripts/prectab.py OUT
+[--inc]` for the report and the lines). Each net runs `NWC_PREC=search` once per mode, untuned, with every candidate A/B'd
+(`NWC_PREC_ALL=1`). The choice is the cheapest passing candidate (`NWC_PREC_PICK=bits`, the search's default since; `time`
+is the old fastest-passing rule): a net is judged at the fewest bits within accuracy, whatever today's kernels make of them.
+Bits order: mx4 everywhere, mx4 activations with fp8 gradients, fp8, post-norm-only mx4 (the stored tensors f32, the staged
+norm + activation operands mx4), fp8 with bf16-mma weights, post-norm-only fp8, bf16. Inference is A/B'd on weights trained for
+200 f32 steps (`NET_PRETRAIN`) on a learnable target (the input's sign at the output's position): random-init GroupNorm U-Nets
+amplify any rounding, and random labels collapse the output to a constant. Two A/B changes came with the calibration:
+- The reference's second f32 run starts from bf16-rounded parameters (`NWC_PREC_PERTURB=0`: not). The device is
+  deterministic now, so f32 matched itself bit for bit, and ultra's chaotic random-label training (loss 1.099 -> 2.07 by step
+  8) was compared over all 8 steps. Every format failed there, bf16 too, at 5e-2. Perturbed, the A/B compares the first 4 steps.
+- `NWC_PREC_EST=1` adds per-site error estimates of two better MX quantisers: each block's scale chosen as the better of the
+  codecs' ceil rule and one below it, and a 32-channel Walsh-Hadamard rotation of each block (QuaRot-style, folded into the
+  conv's weights).
+
 Block-scaled fp4 (wf/lowprec2): an mx4 input (cl a multiple of 8, so a position's codes are 4-byte aligned for the copies)
 runs `mma.m16n8k64.kind::mxf4.block_scale.scale_vec::2X` (e2m1 x e2m1, two ue8m0 scales a row / column for the 64-channel
 chunk, bytes 0 / 1 for channels 0-31 / 32-63), where it used to be widened onto the e4m3 path. The stored nibbles and both
