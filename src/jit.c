@@ -1475,7 +1475,9 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
             int who[130], n = 0;
             cudaEventRecord(ev[0], nullptr);
             for (int c = 0; c < nc; c++)
-                for (int r = 0; r < 2 - !pass && t->tm[c] > 0 && (!pass || t->tm[c] < 1.1 * tb); r++) {
+                /* (one run each, then again those within 1.3 x the best, then within 1.1 x: a slow candidate - two to
+                   four times the default's time, vesuvius_ps128's half of the timing - runs once) */
+                for (int r = 0; r < 1 && t->tm[c] > 0 && (!pass || t->tm[c] < (pass == 1 ? 1.3 : 1.1) * tb); r++) {
                     __mcuda_launch(t->m[c], t->cn[c], t->grid[c], t->block[c], t->shm[c], nullptr, t->args);
                     if (verbose && !strcmp(verbose, "2") && cudaDeviceSynchronize())
                         fprintf(stderr, "nwc tune: conv kernel %d round %d [%s] failed: %s\n", t->i, t->round, t->seen[c], cudaGetErrorString(cudaGetLastError())), exit(1);
@@ -1636,20 +1638,40 @@ static char *kc_rename(const char *body, const char *name, const char *rep)
     out[o] = 0;
     return out;
 }
-char *nwc_kcanon(const char *body, const char *name, const char **canon)
+static char *kc_canon0(const char *body, const char *name, char nm[32])   /* (nm: the name, not interned) */
 {
     char *z = kc_rename(body, name, "\001");
-    char nm[32];
-    snprintf(nm, sizeof nm, "q%016llx", (unsigned long long)fnv1(z, 1469598103934665603ull));
+    snprintf(nm, 32, "q%016llx", (unsigned long long)fnv1(z, 1469598103934665603ull));
     free(z);
-    *canon = kc_intern(nm);
     return kc_rename(body, name, nm);
+}
+char *nwc_kcanon(const char *body, const char *name, const char **canon)
+{
+    char nm[32];
+    char *r = kc_canon0(body, name, nm);
+    *canon = kc_intern(nm);
+    return r;
 }
 static const char *kc_fin(const char *name)   /* <name>_f, interned */
 {
     char b[48];
     snprintf(b, sizeof b, "%s_f", name);
     return kc_intern(b);
+}
+
+/* each kernel's text emitted and renamed (nwc_kcanon), side by side: the emitters keep no state but idempotent lazy
+   lookups (0.6 s of a warm ink3d run on one core) */
+struct emit_par { const jprog *p; const char *pr; size_t pre0; char **body; char (*nm)[32]; };
+static void emit_par_range(void *c, int64_t lo, int64_t hi)
+{
+    struct emit_par *a = c;
+    for (int64_t i = lo; i < hi; i++) {
+        char *one = nwc_emit_cu_range(a->p, (int)i, (int)i + 1), old[24];
+        if (strncmp(one, a->pr, a->pre0)) nwc_fail("build: kernel %d's source does not begin with the prelude", (int)i);
+        snprintf(old, sizeof old, "k%d", (int)i);
+        a->body[i] = kc_canon0(one + a->pre0, old, a->nm[i]);
+        free(one);
+    }
 }
 
 /* ---- building ---- */
@@ -1709,12 +1731,27 @@ static void build(jprog *p)
         char **body = malloc(sizeof *body * (size_t)p->nk);
         p->kn = malloc(sizeof *p->kn * (size_t)p->nk);
         int *home = malloc(sizeof *home * (size_t)p->nk);   /* the kernel whose copy it uses (itself, or the first of its name) */
+        char (*knm)[32] = malloc(sizeof *knm * (size_t)p->nk);
+        nwc_pfor(p->nk, 8, emit_par_range, &(struct emit_par){p, pr, pre0, body, knm});
+        for (int i = 0; i < p->nk; i++) p->kn[i] = kc_intern(knm[i]);
+        if (getenv("NWC_EMIT_CHECK"))
+            for (int i = 0; i < p->nk; i++) {
+                char *b0 = body[i], nm0[32];
+                struct emit_par a1 = {p, pr, pre0, body, knm};
+                memcpy(nm0, p->kn[i], 32);
+                knm = malloc(sizeof *knm * (size_t)p->nk);
+                a1.nm = knm;
+                emit_par_range(&a1, i, i + 1);
+                if (strcmp(b0, body[i]) || strcmp(nm0, knm[i])) {
+                    size_t d = 0;
+                    while (b0[d] == body[i][d]) d++;
+                    fprintf(stderr, "EMITCHECK kernel %d kind %d hm %d: %s vs %s at %zu: [%.80s] vs [%.80s]\n", i, p->k[i].kind, p->k[i].hm, nm0, knm[i], d, b0 + (d > 20 ? d - 20 : 0), body[i] + (d > 20 ? d - 20 : 0));
+                }
+                free(knm);
+                body[i] = b0;
+            }
+        if (!getenv("NWC_EMIT_CHECK")) free(knm);
         for (int i = 0; i < p->nk; i++) {
-            char *one = nwc_emit_cu_range(p, i, i + 1), old[24];
-            if (strncmp(one, pr, pre0)) nwc_fail("build: kernel %d's source does not begin with the prelude", i);
-            snprintf(old, sizeof old, "k%d", i);
-            body[i] = nwc_kcanon(one + pre0, old, &p->kn[i]);
-            free(one);
             home[i] = i;
             for (int j = i - 1; j >= 0 && home[i] == i; j--)
                 if (p->kn[j] == p->kn[i]) home[i] = home[j];
