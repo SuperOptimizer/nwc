@@ -83,4 +83,4 @@ static int test_fuse_counts(void)
     printf("  kernels %d -> %d, loss %.6f / %.6f, max rel diff %.1e\n", k0, k1, l0, l1, e);
     return e > 1e-5 || k1 > k0 - 2 * NP;
 }
-NWC_TEST(fuse_counts);
+NWC_TEST_F(fuse_counts, NWC_T_QUICK);

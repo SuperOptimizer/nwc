@@ -33,9 +33,9 @@ static int roundtrip(int st)
     return bad;
 }
 static int test_ckpt_nwc(void) { return roundtrip(0); }
-NWC_TEST(ckpt_nwc);
+NWC_TEST_F(ckpt_nwc, NWC_T_QUICK);
 static int test_ckpt_safetensors(void) { return roundtrip(1); }
-NWC_TEST(ckpt_safetensors);
+NWC_TEST_F(ckpt_safetensors, NWC_T_QUICK);
 
 static double step_loss(nt W, nt b, nt_opt *o, const float *x, const float *y)
 {
@@ -77,9 +77,9 @@ static int resume(int st)
     return next != again || !restored;
 }
 static int test_ckpt_resume(void) { return resume(0); }
-NWC_TEST(ckpt_resume);
+NWC_TEST_F(ckpt_resume, NWC_T_QUICK);
 static int test_ckpt_resume_safetensors(void) { return resume(1); }
-NWC_TEST(ckpt_resume_safetensors);
+NWC_TEST_F(ckpt_resume_safetensors, NWC_T_QUICK);
 
 /* a name the program does not have is skipped (shape mismatches are nwc_fail, which exits) */
 static int test_ckpt_unknown(void)
@@ -93,4 +93,4 @@ static int test_ckpt_unknown(void)
     nt_free_all();
     return r || nt_load(tpath("does_not_exist")) != -1;
 }
-NWC_TEST(ckpt_unknown);
+NWC_TEST_F(ckpt_unknown, NWC_T_QUICK);

@@ -58,7 +58,7 @@ static int test_ref_basic(void)
     nt_step_end();
     return bad;
 }
-NWC_TEST(ref_basic);
+NWC_TEST_F(ref_basic, NWC_T_QUICK);
 
 static int test_ref_quant(void)
 {
@@ -81,7 +81,7 @@ static int test_ref_quant(void)
     nt_step_end();
     return bad;
 }
-NWC_TEST(ref_quant);
+NWC_TEST_F(ref_quant, NWC_T_QUICK);
 
 /* the conv against the same conv built from pad, slice, matmul and gather: two routes to one answer */
 static int conv_check(int nd, const int64_t *xs, int64_t ci, int64_t co, const int64_t *ks, const int *s, const int *p, const int *d,
@@ -155,4 +155,4 @@ static int test_ref_conv(void)
     bad |= conv_check(3, (int64_t[]){5, 4, 6}, 2, 4, (int64_t[]){3, 3, 3}, (int[]){2, 1, 1}, (int[]){1, 1, 1}, (int[]){1, 1, 2}, 2);
     return bad;
 }
-NWC_TEST(ref_conv);
+NWC_TEST_F(ref_conv, NWC_T_QUICK | NWC_T_PLAIN);

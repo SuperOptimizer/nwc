@@ -316,4 +316,4 @@ static int test_attn(void)
     nwc_set_backend(bk);
     return bad;
 }
-NWC_TEST(attn);
+NWC_TEST_F(attn, NWC_T_QUICK);

@@ -127,9 +127,9 @@ static int big(int bk)
     return bad;
 }
 static int test_jit_big_cpu(void) { return big(BK_CPU); }
-NWC_TEST(jit_big_cpu);
+NWC_TEST_F(jit_big_cpu, NWC_T_QUICK);
 static int test_jit_big_gpu(void) { return have_gpu() ? big(BK_GPU) : (printf("  no GPU\n"), NWC_SKIP); }
-NWC_TEST(jit_big_gpu);
+NWC_TEST_F(jit_big_gpu, NWC_T_QUICK);
 
 /* training: the same run on the reference and on bk; the loss curves agree and the steps replay one program */
 static int train(int bk)
@@ -149,9 +149,9 @@ static int train(int bk)
     return !(fp_le(fabs(a1 - r1), 1e-3 + 0.02 * r1) && fp_le(fabs(a0 - r0), 1e-5) && s1.programs - s0.programs <= 2 && s1.runs - s0.runs == 60);
 }
 static int test_jit_train_cpu(void) { return train(BK_CPU); }
-NWC_TEST(jit_train_cpu);
+NWC_TEST_F(jit_train_cpu, NWC_T_QUICK);
 static int test_jit_train_gpu(void) { return have_gpu() ? train(BK_GPU) : (printf("  no GPU\n"), NWC_SKIP); }
-NWC_TEST(jit_train_gpu);
+NWC_TEST_F(jit_train_gpu, NWC_T_QUICK);
 
 /* tensor-core GEMMs (tf32, bf16) against the reference, at sizes with ragged tile edges: the error relative to the
    largest output stays within what the format's mantissa allows */
@@ -226,7 +226,7 @@ static int test_jit_tensorcore(void)
     }
     return r;
 }
-NWC_TEST(jit_tensorcore);
+NWC_TEST_F(jit_tensorcore, NWC_T_QUICK | NWC_T_PLAIN);
 
 /* the tcgen05 conv (sm_100a / sm_103a) against the mma.sync one, under stored activations (NWC_ACT act): a conv, then a conv of
    its ReLU (the second reads a channels-last stored slot: 16-byte copies), with their gradients; ragged channels (C1 of a
@@ -280,4 +280,4 @@ static int test_jit_tc5conv(void)
     if (!have_gpu() || !nwc_gpu_has(GPU_TC5)) return printf("  no sm_100a / sm_103a GPU\n"), NWC_SKIP;
     return tc5conv_case("bf16", 72, 2e-2) | tc5conv_case("fp8", 96, 2e-2);
 }
-NWC_TEST(jit_tc5conv);
+NWC_TEST_F(jit_tc5conv, NWC_T_PLAIN);   /* (it sets NWC_ACT itself) */
