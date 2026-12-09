@@ -22,15 +22,22 @@ typedef struct {
     double (*train)(ink_model *, const float *x, const float *y, const float *mask, double lr);   /* one step (may be null) */
     int (*prepare)(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, float *out);
 } ink_ops;
-extern const ink_ops ink_timesformer_ops, ink_v8in_ops, ink_ink9um_ops;
 /* the timesformer / v8in training recipe (ink.c): 0.5 smp Dice + 0.5 soft BCE (smoothing 0.25) on logits(m, x) [B][1][h][w],
    labels nearest-sampled to h x w, gradient norm clipped to 1, AdamW (lr, weight decay as given; lr < 0 in the call: -lr times
    it), BatchNorm (ink_bn) on batch statistics while ink_training */
 double ink_train_dice_bce(ink_model *m, nt (*logits)(ink_model *, nt), double lr0, double wd, const float *x, const float *y,
                           const float *mask, double lr);
+/* one AdamW step (betas .9 .999, eps 1e-8, weight decay wd; lr as ink_train_step's, lr0 the recipe's) on loss(m, x [B][1]
+   [depth][tile][tile], y [B][1][tile][tile], mask (the same, or null), arg), gradient norm clipped to 1; state in m->train */
+double ink_train_adamw(ink_model *m, double lr0, double wd, nt (*loss)(ink_model *, nt x, nt y, nt mask, void *), void *arg,
+                       const float *x, const float *y, const float *mask, double lr);
+int64_t ink_train_steps(const ink_model *m);   /* ink_train_adamw steps so far (the current one included) */
 extern int ink_training;
 int ink_prepare_clip(const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, int64_t z0, int nd,
                      int T, float scale, float *out);
+extern const ink_ops ink_timesformer_ops, ink_v8in_ops, ink_ink9um_ops, ink_studio_ops;
+/* Studio's soft-loss training loss on a batch x [B][1][16][128][128], labels [B][128][128] (0 unknown, 1 papyrus, 2 ink) */
+nt ink_studio_loss(ink_model *, nt x, nt labels, double smooth, int dropout, uint64_t seed);
 
 /* parameters by state-dict name: the same name gives the same tensor. init > 0: normal with that std, 0: zeros, < 0: the
    constant -init. state: not trainable (running statistics, buffers). */
@@ -40,6 +47,8 @@ nt ink_find(const char *name);   /* a registered tensor, or null */
 void ink_reg_reset(void);
 int64_t ink_reg_count(void);
 int ink_reg_params(nt *p, const char **names);   /* the trainable tensors (p, names may be null): their count */
+int ink_test_nparams(void);
+nt ink_test_param(int i);
 
 /* layers in torch's layouts; pre is the module's name ("backbone.layer1.0.conv1") */
 nt ink_chanv(nt v, int rank);                                                   /* [C] -> [1][C][1..] */

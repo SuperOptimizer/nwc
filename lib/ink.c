@@ -32,6 +32,8 @@ const ink_profile ink_profiles[] = {
     {"ink_9um@trace-v3b-step5000", INK_INK9UM, "trace/v3B_best.pth", 9.362, 17, 128, 64, 1, INK_BOTH, 0, 0},
     {"ink_9um@dense-native-step016000", INK_INK9UM, "ink9um-dense-native/dense_native-016000.pth", 9.362, 17, 128, 64, 1, INK_BOTH, 0, 0},
     {"ink_9um@jeff-0846a-sub8", INK_INK9UM, "jeff-0846a-sub8/readerv3_001000.pth", 9.362, 17, 384, 192, 1, INK_BOTH, 0, 0},
+    {"studio@softloss-20261023", INK_STUDIO, "studio/studio-softloss-20261023-ema.safetensors", 9.362, 16, 128, 64, 8, INK_BOTH, 0, 0},
+    {"studio@jeff-0846a-sub8", INK_STUDIO, "jeff-0846a-sub8/studio_000500.safetensors", 9.362, 16, 128, 64, 8, INK_BOTH, 0, 0},
 };
 const int ink_nprofiles = (int)(sizeof ink_profiles / sizeof ink_profiles[0]);
 
@@ -43,7 +45,8 @@ const ink_profile *ink_profile_find(const char *id)
 }
 static const char *FAMN[INK_NFAM] = {"timesformer", "v8in", "canonical2um", "hecate", "ink9um", "studio"};
 const char *ink_family_name(ink_family f) { return f >= 0 && f < INK_NFAM ? FAMN[f] : "?"; }
-static const ink_ops *OPS[INK_NFAM] = {[INK_TIMESFORMER] = &ink_timesformer_ops, [INK_V8IN] = &ink_v8in_ops, [INK_INK9UM] = &ink_ink9um_ops};
+static const ink_ops *OPS[INK_NFAM] = {[INK_TIMESFORMER] = &ink_timesformer_ops, [INK_V8IN] = &ink_v8in_ops, [INK_INK9UM] = &ink_ink9um_ops,
+                                        [INK_STUDIO] = &ink_studio_ops};
 
 /* ---- parameter registry ---- */
 static struct { nt p; char *name; int state; } *REG;
@@ -107,6 +110,8 @@ int ink_reg_params(nt *p, const char **names)
         }
     return n;
 }
+int ink_test_nparams(void) { return NREG; }   /* the registry, for tests' own training loops */
+nt ink_test_param(int i) { return REG[i].p; }
 
 /* ---- layers ---- */
 nt ink_chanv(nt v, int rank)
@@ -346,7 +351,9 @@ typedef struct {
     nt_opt opt;
     nt *ps;
     int n;
+    int64_t step;
 } dice_trainer;
+int64_t ink_train_steps(const ink_model *m) { return m->train ? ((const dice_trainer *)m->train)->step : 0; }
 static void dice_trainer_free(ink_model *m)
 {
     dice_trainer *t = m->train;
@@ -364,10 +371,28 @@ static nt dice_softbce(nt lg, nt y)
     nt bce = nt_mean_all(nt_add(nt_sub(nt_relu(lg), nt_mul(lg, st)), nt_log(nt_adds(nt_exp(nt_neg(nt_abs(lg))), 1))));
     return nt_add(nt_muls(dice, 0.5), nt_muls(bce, 0.5));
 }
-double ink_train_dice_bce(ink_model *m, nt (*logits)(ink_model *, nt), double lr0, double wd, const float *x, const float *labels,
+static nt dice_bce_loss(ink_model *m, nt x, nt y, nt mask, void *arg)
+{
+    nt (*logits)(ink_model *, nt) = (nt (*)(ink_model *, nt))arg;
+    (void)mask;
+    ink_training = 1;
+    nt lg = logits(m, x);
+    ink_training = 0;
+    const int64_t B = nt_dim(y, 0), T = nt_dim(y, 3), h = nt_dim(lg, 2), w = nt_dim(lg, 3);
+    if (h != T || w != T)   /* F.interpolate(nearest) to h x w: pixel (i T / h, j T / w) */
+        y = nt_reshape(nt_slice(nt_reshape(y, 6, (int64_t[]){B, 1, h, T / h, w, T / w}), (int64_t[]){0, 0, 0, 0, 0, 0},
+                                (int64_t[]){B, 1, h, 1, w, 1}), 4, (int64_t[]){B, 1, h, w});
+    return dice_softbce(lg, y);
+}
+double ink_train_dice_bce(ink_model *m, nt (*logits)(ink_model *, nt), double lr0, double wd, const float *x, const float *y,
                           const float *mask, double lr)
 {
     if (mask) { fprintf(stderr, "ink: %s: the recipe has no loss mask\n", m->p->id); return NAN; }
+    return ink_train_adamw(m, lr0, wd, dice_bce_loss, (void *)logits, x, y, mask, lr);
+}
+double ink_train_adamw(ink_model *m, double lr0, double wd, nt (*loss)(ink_model *, nt x, nt y, nt mask, void *), void *arg,
+                       const float *x, const float *labels, const float *mask, double lr)
+{
     dice_trainer *t = m->train;
     if (!t) {
         t = m->train = calloc(1, sizeof *t);
@@ -378,19 +403,13 @@ double ink_train_dice_bce(ink_model *m, nt (*logits)(ink_model *, nt), double lr
         t->opt.beta1 = 0.9, t->opt.beta2 = 0.999, t->opt.eps = 1e-8, t->opt.wd = wd;   /* torch.optim.AdamW's defaults */
     }
     t->opt.lr = lr > 0 ? lr : -lr * lr0;
+    t->step++;
     const ink_profile *p = m->p;
     const int64_t B = m->batch, T = p->tile;
-    float loss = 0;
+    float loss_v = 0;
     nt_step_begin();
-    ink_training = 1;
-    nt lg = logits(m, nt_input(NT_F32, 5, (int64_t[]){B, 1, p->depth, T, T}, x));
-    ink_training = 0;
-    nt y = nt_input(NT_F32, 4, (int64_t[]){B, 1, T, T}, labels);
-    const int64_t h = nt_dim(lg, 2), w = nt_dim(lg, 3);
-    if (h != T || w != T)   /* F.interpolate(nearest) to h x w: pixel (i T / h, j T / w) */
-        y = nt_reshape(nt_slice(nt_reshape(y, 6, (int64_t[]){B, 1, h, T / h, w, T / w}), (int64_t[]){0, 0, 0, 0, 0, 0},
-                                (int64_t[]){B, 1, h, 1, w, 1}), 4, (int64_t[]){B, 1, h, w});
-    nt l = dice_softbce(lg, y);
+    nt xi = nt_input(NT_F32, 5, (int64_t[]){B, 1, p->depth, T, T}, x), yi = nt_input(NT_F32, 4, (int64_t[]){B, 1, T, T}, labels);
+    nt l = loss(m, xi, yi, mask ? nt_input(NT_F32, 4, (int64_t[]){B, 1, T, T}, mask) : nullptr, arg);
     nt *g = malloc(sizeof(nt) * (size_t)t->n);
     nt_grad(l, t->n, t->ps, g);
     /* clip_grad_norm_(1.0): g max_norm / (|g| + 1e-6) when that is under 1; the squared norms gathered 32 at a time (one
@@ -405,10 +424,10 @@ double ink_train_dice_bce(ink_model *m, nt (*logits)(ink_model *, nt), double lr
     nt sc = nt_min(nt_div(nt_const(1.0), nt_adds(nt_sqrt(ss), 1e-6)), nt_const(1));
     for (int i = 0; i < t->n; i++) g[i] = nt_mul(g[i], sc);
     nt_opt_step(&t->opt, g);
-    nt_out(l, &loss);
+    nt_out(l, &loss_v);
     nt_step_end();
     free(g);
-    return loss;
+    return loss_v;
 }
 
 double ink_train_step(ink_model *m, const float *x, const float *y, const float *mask, double lr)

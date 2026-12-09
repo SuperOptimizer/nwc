@@ -127,6 +127,17 @@ def run():
         if d == "both": maps["reverse"] = _read_map(work / "ink_reverse.tif")
         if d == "reverse": maps["reverse"] = _read_map(work / "ink.tif")
         import shutil; shutil.rmtree(work)
+    elif fam == "studio":
+        from ink_sdk.adapters import studio as S
+        def factory(ckpt, device):
+            m = S._default_model_factory(ckpt, device)
+            if a.tiles:
+                hook(lambda y: y.float().sigmoid())(m)
+            return compiled(m)
+        prepared = PreparedInput(path=Path(a.vol), array=vol, pixel_um=(profile.input.scale_um,) * 3, source=Path(a.vol),
+                                 scale_plan=ScalePlan(profile.input.scale_um, profile.input.scale_um, "native"))
+        ctx = RunContext(device=a.device, models_dir=models, batch=a.batch, amp="fp32" if fp32 else None, workdir=Path(a.out))
+        maps = S.StudioAdapter(factory).run(prepared, profile, ctx).maps
     else:
         raise SystemExit(f"no reference for {fam}")
     return maps
