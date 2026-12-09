@@ -544,6 +544,38 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
 }
 
 static int tune_cached;   /* the schedule search's candidates: tuned schedules from the cache only, no new tuning */
+/* NWC_TUNE=cached: tuned schedules from the cache only, the heuristic's where none is (a run that pays no tuning, as the
+   integration gate's smoke: scripts/intgate.sh); NWC_TUNE=fresh: every kernel tuned and every step searched again, the
+   cache's picks and schedules ignored (and replaced): the gate's tuned smoke, which runs the tuner whatever is cached */
+static int tune_cache_only(void)
+{
+    const char *e = getenv("NWC_TUNE");
+    return tune_cached || (e && !strcmp(e, "cached"));
+}
+static int tune_fresh(void)
+{
+    const char *e = getenv("NWC_TUNE");
+    return !tune_cached && e && !strcmp(e, "fresh");
+}
+/* what a cached pick holds for beyond its kernel's source and the device: the compiler (a variant that launched under one
+   mcc may not under another: registers, shared memory, a miscompile the tuner timed instead of the right kernel) and
+   TUNE_EPOCH, raised when what a pick means changes (the candidates' order, the conv parameters). A GEMM's key covers its
+   candidate list too (its pick is an index into it). A cache shared across versions (scripts/intgate.sh's warm cache)
+   so never applies a pick made for other kernels or another compiler. */
+#define TUNE_EPOCH 2
+static uint64_t tune_salt(void)
+{
+    return nwc_mcc_id() * 0x9e3779b97f4a7c15ull + TUNE_EPOCH;
+}
+static uint64_t gcand_hash(const gcfg *c, int nc)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < nc; i++) {
+        const int f[9] = {c[i].bm, c[i].bn, c[i].bk, c[i].tm, c[i].tn, c[i].aord, c[i].bord, (int)c[i].prec, c[i].split};
+        for (int j = 0; j < 9; j++) h = (h ^ (uint64_t)(uint32_t)f[j]) * 1099511628211ull;
+    }
+    return h;
+}
 /* the tuners' scratch: a kernel's own slots, zeroed (index operands read as 0), allocated when it is timed and freed after
    (a whole program's slots at once, unshared, were tens of GB for a ViT's step) */
 /* (-1: the device has no room for them (its free memory taken by the step's own arena or other processes): the kernel
@@ -596,10 +628,11 @@ static void tune(jprog *p, void **scratch)
         }
         /* below ~16M multiply-adds a kernel takes microseconds: not worth a search */
         if (!tuning || nc == 1 || (double)k->gb * (double)k->gm * (double)k->gn * (double)k->gk < 16e6) continue;
-        /* the key: this kernel's source at the first schedule, the device and the instruction */
+        /* the key: this kernel's source at the first schedule, the device, the instruction, the candidates and tune_salt */
         char *src0 = nwc_emit_cu_gemm(p, i, &cand[0], "g");
         char key[64], path[1300];
-        snprintf(key, sizeof key, "%016llx", (unsigned long long)fnv1(dp.name, fnv1(src0, 1469598103934665603ull) + (uint64_t)kp));
+        snprintf(key, sizeof key, "%016llx",
+                 (unsigned long long)fnv1(dp.name, (fnv1(src0, 1469598103934665603ull) + (uint64_t)kp) ^ gcand_hash(cand, nc) ^ tune_salt()));
         free(src0);
         const char *cd = getenv("NWC_CACHE");
         char dir[1100];
@@ -607,7 +640,7 @@ static void tune(jprog *p, void **scratch)
         else snprintf(dir, sizeof dir, "%s/.cache/nwc/tune", getenv("HOME") ? getenv("HOME") : "/tmp");
         mkdir(dir, 0755);
         snprintf(path, sizeof path, "%s/%s", dir, key);
-        FILE *f = fopen(path, "r");
+        FILE *f = tune_fresh() ? nullptr : fopen(path, "r");
         int pick = -1;
         if (f) {
             if (fscanf(f, "%d", &pick) != 1 || pick < 0 || pick >= nc || !nwc_gemm_ok(k, &cand[pick])) pick = -1;
@@ -625,7 +658,7 @@ static void tune(jprog *p, void **scratch)
                         cand[pick].split, cand[pick].aord, cand[pick].bord);
             continue;
         }
-        if (tune_cached) {
+        if (tune_cache_only()) {
             p->k[i].untuned = 1;
             continue;
         }
@@ -1015,10 +1048,10 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
         if (k->kind != K_CONV || !nwc_conv_params(k, vals) || k->rmacs < CONV_TUNE_MACS) continue;
         char *src0 = nwc_emit_cu_conv(p, i, "g");
         char key[64];
-        snprintf(key, sizeof key, "c%016llx", (unsigned long long)fnv1(dp->name, fnv1(src0, 1469598103934665603ull) + 2));
+        snprintf(key, sizeof key, "c%016llx", (unsigned long long)fnv1(dp->name, (fnv1(src0, 1469598103934665603ull) + 2) ^ tune_salt()));
         free(src0);
         char *path = tune_path(key), sig[128];
-        FILE *f = fopen(path, "r");
+        FILE *f = tune_fresh() ? nullptr : fopen(path, "r");
         if (f) {   /* (files from before the ninth parameter hold eight: the rest 0) */
             int d[NWC_DV] = {0}, ok = 1;
             for (int j = 0; j < NWC_DV; j++) ok &= fscanf(f, "%d", &d[j]) == 1 || j >= 8;
@@ -1029,7 +1062,7 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
                 continue;
             }
         }
-        if (tune_cached) {
+        if (tune_cache_only()) {
             p->k[i].untuned = 1;
             free(path);
             continue;
@@ -2242,13 +2275,14 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
     if (bk != BK_GPU || fe) return lower_build(nr, roots, kinds, targets, bk, key, h, fe ? atoi(fe) : 0);
     if (se && !strcmp(se, "0")) return lower_build(nr, roots, kinds, targets, bk, key, h, 0);
     char *path = sched_path(key);
-    FILE *f = fopen(path, "r");
+    FILE *f = tune_fresh() ? nullptr : fopen(path, "r");
     int sc = -1;
     if (f) {
         if (fscanf(f, "%d", &sc) != 1) sc = -1;
         fclose(f);
     }
     if (sc >= 0) return free(path), lower_build(nr, roots, kinds, targets, bk, key, h, sc);
+    if (se && !strcmp(se, "cached")) return free(path), lower_build(nr, roots, kinds, targets, bk, key, h, 0);   /* (no search) */
     jprog *best = nwc_lower(nr, roots, kinds, targets, bk, key, 0);
     best->hash = h;
     double flops = 0;

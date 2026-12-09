@@ -1,0 +1,45 @@
+# scripts/intgate-costs.txt: the integration gate's cost table (scripts/intgate.sh -c): JOB SECONDS [GPU_GB]
+# SECONDS orders the queue (longest first) when no previous run measured the job (a run's measurements, WARM.times, win);
+# GPU_GB: the least GPU memory the job runs in (0 or none: any). Seeds: the ultra batch (2026-12-09, pods) and forlindesk2
+# (RTX 5060 Ti 16 GB, warm cache), see docs/integration.md. Unlisted: smoke 120, others 300.
+mode:def 300
+mode:fp8 300
+mode:mx4 330
+mode:go 300
+ref 420
+det 130
+nan:vesuvius_ps128 190
+nan:fiber 190
+cpu 140
+microc 120
+# smoke (train 1 + infer 1): the tuned ones (scripts/intgate.sh -t) cost their tuning
+smoke:dinovol_vit 600 24
+smoke:dino_train 420
+smoke:papyrus 360
+smoke:ift3 300
+smoke:restore 300
+smoke:wind96 300
+smoke:dinovol 240
+smoke:dino3d 240
+smoke:timesformer 200
+smoke:ultra 200
+smoke:vesuvius_ps128 180
+smoke:fiber 180
+smoke:hecate96 180
+smoke:mednext 180
+smoke:primus 180
+smoke:v8in 150
+smoke:villawind 150
+smoke:vwt 150
+smoke:hybrid21 150
+smoke:guided_unet 120
+smoke:unet25d 120
+smoke:resnet3d_ink 120
+smoke:ink3d 120
+smoke:reader_v3 120
+smoke:ssl_heads 120
+smoke:surfrecto 120
+smoke:lasagna 100
+smoke:kaggle_surf 100
+smoke:gambiarra 100
+smoke:ufsm_tiny 60
