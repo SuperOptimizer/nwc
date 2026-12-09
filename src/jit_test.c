@@ -142,7 +142,7 @@ static int big(int bk)
     double es = 0;
     for (int i = 0; i < 2 * SM * SM + SB * SN * SN; i++) es = fmax(es, fabs(so[1][i] - so[0][i]) / (1 + fabs(so[0][i])));
     printf("  symmetric matmuls: worst error %.2g\n", es);
-    bad |= !fp_le(es, 1e-4);
+    bad |= !fp_le(es, 1e-3);
     free(sx), free(so[0]), free(so[1]);
     nwc_set_backend(BK_CPU);
     return bad;

@@ -1722,30 +1722,64 @@ static void ld_store2(sbuf *b, const ldop *o, const char *dst)
     }
 }
 
-/* the vector width an operand's loads take (ldop vec): its root a plain load of an f32 buffer, 16-byte aligned groups of 4
-   consecutive elements along k (order 1) or along the rows (order 0) that a bound check passes or fails as a whole; else 0.
-   NWC_GEMM_VEC=0: none */
+/* an integer index e over a group of 4 values of variable d, d = 4 t + i (i 0..3): 1 if it is B + c i there for every t, B a
+   multiple of g (0: B 0); else 0. Integers are non-negative (indices). Within a group, a division or modulus stays linear
+   when B mod m leaves room for the group's 3 c */
+static int64_t vg_gcd(int64_t a, int64_t b)
+{
+    a = a < 0 ? -a : a, b = b < 0 ? -b : b;
+    while (b) { const int64_t t = a % b; a = b, b = t; }
+    return a;
+}
+static int vgrp(const xpool *p, int e, int d, int64_t *c, int64_t *g)
+{
+    const xn *x = &p->x[e];
+    if (x->k == X_CI) return *c = 0, *g = x->i < 0 ? -x->i : x->i, 1;
+    if (x->k == X_VAR) return x->a == d ? (*c = 1, *g = 4) : (*c = 0, *g = 1), 1;
+    if (x->k == X_SEL) {
+        int64_t ca, ga, cb, gb, cc, gc;
+        if (!vgrp(p, x->a, d, &ca, &ga) || !vgrp(p, x->b, d, &cb, &gb) || !vgrp(p, x->c, d, &cc, &gc) || ca || cb || cc) return 0;
+        return *c = 0, *g = 1, 1;   /* (the condition constant in the group: B either side, unknown) */
+    }
+    if (x->k != X_BIN) return 0;
+    int64_t ca, ga, cb, gb;
+    if (!vgrp(p, x->a, d, &ca, &ga) || !vgrp(p, x->b, d, &cb, &gb)) return 0;
+    switch (x->op) {
+    case B_ADD: case B_SUB: return *c = x->op == B_ADD ? ca + cb : ca - cb, *g = vg_gcd(ga, gb), 1;
+    case B_MUL:
+        if (!ca && !cb) return *c = 0, *g = ga * gb, 1;
+        if (cb && p->x[x->a].k == X_CI) return *c = cb * p->x[x->a].i, *g = gb * p->x[x->a].i, 1;
+        if (ca && p->x[x->b].k == X_CI) return *c = ca * p->x[x->b].i, *g = ga * p->x[x->b].i, 1;
+        return 0;
+    case B_DIV: case B_MOD: {
+        if (cb || p->x[x->b].k != X_CI || p->x[x->b].i <= 0 || ca < 0) return 0;
+        const int64_t m = p->x[x->b].i;
+        if (!ca) return *c = 0, *g = x->op == B_MOD ? vg_gcd(ga, m) : (ga && ga % m == 0 ? ga / m : 1), 1;
+        /* B mod m a multiple of h = gcd(g, m), at most m - h: the group stays within one block of m when h > 3 c */
+        const int64_t h = vg_gcd(ga, m);
+        if (h <= 3 * ca) return 0;
+        if (x->op == B_MOD) return *c = ca, *g = h, 1;
+        return *c = 0, *g = 1, 1;
+    }
+    default:
+        if (!ca && !cb) return *c = 0, *g = 1, 1;
+        return 0;
+    }
+}
+/* the vector width an operand's loads take (ldop vec): its root a plain load of an f32 buffer whose index, over 4 consecutive
+   values of k (order 1) or of the row (order 0) from a multiple of 4, is 4 consecutive 16-byte-aligned elements (vgrp); else
+   0. NWC_GEMM_VEC=0: none */
 static int ld_vec(const kern *k, const ldop *o, int root, int rvi, int64_t rext)
 {
     const char *e = getenv("NWC_GEMM_VEC");
     if ((e && !strcmp(e, "0")) || o->lit || !o->cnt || o->bk % 4 || rext % 4 || o->rows % 4) return 0;
     const xn *l = &k->p.x[root];
     if (l->k != X_LOAD || k->p.prog->slot[l->a].dt != NT_F32 || k->p.prog->slot[l->a].cl) return 0;
-    const int w = o->ord ? 4 : 8, dv = o->ord ? 3 : rvi;
+    const int w = o->ord ? 4 : 8, d = o->ord ? 3 : rvi;
     if (o->cnt % w || (o->rows * o->bk / w) % o->nthr) return 0;
     if (o->ord && k->gk % 4) return 0;
-    static const int64_t pts[4][3] = {{0, 0, 0}, {1, 4, 8}, {0, 8, 12}, {1, 12, 4}};
-    for (int t = 0; t < 4; t++) {
-        int64_t v[2 * NT_MAXDIM + 4] = {0};
-        v[0] = k->gb > 1 ? pts[t][0] : 0, v[rvi] = pts[t][1], v[3] = pts[t][2];
-        if (v[rvi] >= rext || v[3] >= k->gk) continue;
-        const int64_t i0 = nwc_ieval(&k->p, l->b, v);
-        if (i0 % 4) return 0;
-        for (int d = 1; d < 4; d++) {
-            v[dv]++;
-            if (nwc_ieval(&k->p, l->b, v) != i0 + d) return 0;
-        }
-    }
+    int64_t c, g;
+    if (!vgrp(&k->p, l->b, d, &c, &g) || c != 1 || g % 4) return 0;
     return w;
 }
 
