@@ -40,8 +40,8 @@ All in `include/nt.h` unless noted; read its comments for signatures.
 | steps | `nt_step_begin`, `nt_step_end`, `nt_out`, `nt_item`, `nt_read` |
 | data parallel | `nt_set_devices` / `NWC_DEVICES`, `nt_devices`, `nt_input_split` (the global batch, split over the replicas) |
 | autodiff | `nt_grad` (reverse mode; the backward pass is ordinary graph nodes) |
-| optimisers | `nt_opt_init/step/free`: `NT_SGD`, `NT_ADAMW`, `NT_MUON`; `nt_ema` |
-| layers | `nt_linear`, `nt_conv`, `nt_max_pool` / `nt_avg_pool`, `nt_upsample_linear` / `_nearest`, `nt_weight_std` |
+| optimisers | `nt_opt_init/step/free`: `NT_SGD`, `NT_ADAMW`, `NT_MUON`, `NT_NORMUON` (ultra's relative NorMuon); `nt_ema` |
+| layers | `nt_linear`, `nt_conv`, `nt_max_pool` / `nt_avg_pool`, `nt_upsample_linear` / `_nearest`, `nt_weight_std`, `nt_sparse24` (2:4 weight sparsity, SR-STE) |
 | norms | `nt_group_norm` (+ `_frozen`, `_ema`, `_slab`), `nt_layer_norm`, `nt_qk_norm`; activations `nt_relu`, `nt_gelu`, `nt_silu`, `nt_swiglu`, ... |
 | attention | `nt_attention`, `nt_attn_block`, `nt_window_attention`, `nt_ray_attention` (+ `nt_rays_*`), `nt_deform_attention`, `nt_rope3` |
 | losses | `nt_mse`, `nt_cross_entropy`, `nt_dice_loss`, `nt_soft_bce_dice`, `nt_wind4_loss`, `nt_count_loss`, `nt_phase_pair_loss`, `nt_phase_shift_loss`, `nt_phase_density_loss`, `nt_shift_huber`, and their target builders (`nt_phasor_targets`, `nt_unwrap_targets`) |
@@ -49,6 +49,7 @@ All in `include/nt.h` unless noted; read its comments for signatures.
 | data (`nt_data.h`) | local zarr v2/v3 rank-3 arrays (raw, zstd, blosc, zlib/gzip; no sharding): `nt_arr_open/read/input`; `nt_sampler_*` keeps N slots of random mask-centred crops filled by a thread pool, deterministic in (seed, crop index); `nt_zarr_write` |
 | checkpoints | `nt_save` / `nt_load` (nwc's format) and `nt_save_safetensors` / `nt_load_safetensors`, by tensor name; `_opt` forms also keep the optimiser state |
 | inference | `nt_infer_volume(net, ctx, &opts)` runs a net over a zarr or host volume tile by tile (below); `nt_net_field` is the analysis alone |
+| sparsity | `nt_infer_volume` options `mask_zarr` (a pyramid level) / `mask` + `mask_dilate`, `skip_below`, `empty`, `block`: empty tiles unread and unrun, block-sparse convs inside tiles; `nt_sparse_begin(mask, block, base)` / `nt_sparse_end`, `nt_block_mask`: every 3D conv's output masked by a block mask, the direct conv skipping inactive tiles ([docs/internals.md](docs/internals.md#spatial-sparsity)); `examples/sparsevol` measures it on a real volume |
 | memory | `nt_set_vram(bytes)` / `NWC_VRAM`; `nt_mem_last()` |
 
 Whole-volume inference (`src/tile.c`): the net is built on small probes and every node's input interval is propagated
@@ -76,15 +77,39 @@ per estimated second. Gradients equal the unplanned step's (`nwc test plan_budge
 | `NWC_ACT` | `f32` (default), `bf16`, `fp8`, `mx4` | storage format of every conv operand (input and, backward, output gradient); fp8 / mx4 are MX blocks of 32 channels with a ue8m0 scale, e4m3 / e2m1 values |
 | `NWC_ACT_SR=1` | | stochastic rounding for the gradients (keyed by element, same each step) |
 | `NWC_ACT_AT` | unset (default), `in` | where fp8 / mx4 rounding happens: at the producer (the conv epilogue stores it; GN + SiLU feeding a direct conv are rounded in its staging and never written, as in ufsm) or at each consumer's operand |
+| `NWC_PREC` | `off` (default), `search` | the compiler picks each stored tensor's and weight operand's format (f32 / bf16 / fp8 / mx4): an error-budget prune on the step's batch, then a short training A/B against f32 (loss within `NWC_PREC_TOL`), the fastest passing; cached per graph key ([details](docs/internals.md)) |
 
 With `NWC_GEMM=bf16` the direct conv's forward and data gradient on an fp8 input use the block-scaled
-`mma.kind::mxf8f6f4` (sm_120a). Codecs are shared by reference and kernels (`src/mxq.inc`; `third_party/ultra` has the
+`mma.kind::mxf8f6f4`, on an mx4 input `mma.kind::mxf4` (e2m1 x e2m1, sm_120a; plain e4m3 mma on Ada, below). Codecs are shared by reference and kernels (`src/mxq.inc`; `third_party/ultra` has the
 fp / bf16 / MX4 helpers vendored from ultra).
+Conv weights made 2:4 sparse along their input channels by `nt_sparse24(w, 1)` run the bf16 direct conv forward on the sparse
+`mma.sp::ordered_metadata` m16n8k32 (more than 16 input channels; docs/internals.md, "2:4 weight sparsity").
+
+## Supported GPUs
+
+The kernels are compiled for the device's compute capability (`NWC_CUDA_ARCH` overrides) and use only what it has
+(`nwc_gpu_has`, `src/cc.c`); every precision runs on every listed GPU, the reference checks all of them (`nwc test`).
+
+| GPU | arch | f32 / tf32 / bf16 | `NWC_ACT=fp8` (input of a direct conv) | `NWC_ACT=mx4` | codecs (e4m3 / e2m1) |
+|---|---|---|---|---|---|
+| Blackwell RTX 50xx, RTX PRO | sm_120 | mma m16n8k16 bf16, m16n8k8 tf32, FMA | block-scaled `mma.m16n8k32.kind::mxf8f6f4` | `mma.kind::mxf4` e2m1 x e2m1 (`NWC_MXF4=0`: widened to e4m3) | `cvt` instructions |
+| Ada RTX 40xx, RTX x000 Ada, L4, L40 | sm_89 | same | plain `mma.m16n8k32` e4m3, MX scales applied to each 32-channel k block's sums | widened to e4m3, e4m3 mma | e4m3 `cvt`; e2m1 in software |
+| Ampere A100, RTX 30xx, RTX A2000-A6000 | sm_80, sm_86 | same | stored fp8, decoded to bf16 in staging, bf16 mma | decoded to bf16, bf16 mma | software (`src/mxq.inc`) |
+
+Shared memory per block is planned within 99 KB (every arch above); the tuner, schedule and calibration caches key on the
+GPU's name, compiled kernels on the arch. 2:4 sparse weights (`mma.sp`, bf16) and Winograd run on all three; the fp8 flash-attention forward (block-scaled) on sm_120 only. Older GPUs (sm_75 and before) are refused. Numbers per arch: docs/internals.md.
 
 ## Performance
 
-- **Direct conv** (`src/conv_cu.c`): on the GPU, 3D convs with stride 1, dilation 1, one group and kernel <= 3 stage
-  an input tile and halo into shared memory and run bf16 mma or f32 FMA (forward, data and weight gradient); others use the implicit GEMM.
+- **Direct conv** (`src/conv_cu.c`): on the GPU, 3D (and 2D, as depth 1) convs with dilation 1, one group and kernel <= 3
+  stage an input tile and halo into shared memory and run bf16 mma or f32 FMA (forward, data and weight gradient); stride 2
+  through a space-to-depth (forward, weight gradient) or 8 parity phases (data gradient); depthwise convs a tiled stencil;
+  others, and convs too small to fill the device, use the implicit GEMM. Details:
+  [docs/internals.md](docs/internals.md#off-floor-kernels-strided-depthwise-and-tiny-convs-maps-host-time).
+- **Winograd** (`src/conv_cu.c`, bf16): 3^3 forward and data-gradient convs can run F(2x2, 3x3) in y, x with the z taps direct (12
+  multiplies an output, not 27), transforms in the staging and the epilogue, the products on the tensor cores. The tuner picks
+  direct or Winograd per kernel (default Winograd at 64+ channels in and out: 1.2-1.3x faster kernels there; error about 2x the
+  direct conv's, still bf16-level); `NWC_WINO=0|1`, schedule bit `SC_DIRECT`. Details: docs/internals.md.
 - **Fusion** (`src/lower.c`): elementwise chains fuse into their consumer; a node with several users is recomputed in each
   when that reads no more bytes (a group norm's apply and activation run in the next conv's staging, its weight gradient's and
   the backward maps, never stored), and a root flowing into one map is stored by it as a further output (AdamW: one kernel a
@@ -93,6 +118,14 @@ fp / bf16 / MX4 helpers vendored from ultra).
 - **Tuner**: GEMM tiles, and direct convs of 5e8+ MACs, are timed on the device once per kernel and device and kept in `<cache>/tune`.
 - **Schedule search** (`NWC_SEARCH`): new GPU steps of 1 GFLOP or more are lowered under candidate schedules, each timed
   on the device; the winner is kept per graph key in `<cache>/sched`. On the benchmarks so far the default schedule always won.
+- **Flash attention** (`src/attn_cu.c`): with `NWC_GEMM=bf16` on the GPU `nt_attention` (head dims <= 128) is one node,
+  its forward and backward kernels bf16 mma with an online softmax (masks, causal, windows), nothing of S x S stored;
+  dinovol / vwt / villawind inference 1.4-1.9x faster, training 1.1-1.15x (RTX 5080). `NWC_ATTN=0` off. Under `NWC_ACT=fp8`
+  the forward runs on the block-scaled fp8 mma, keys resident in shared memory: 1.2-2x faster than bf16 attention.
+- **Precision search** (`NWC_PREC=search`, `src/prec.c`): per stored tensor and weight operand, f32 / bf16 / fp8 / mx4 by an
+  error-budget prune on the step's batch, candidates timed on the device, a short training A/B against f32; the fastest
+  passing is cached per graph key. RTX PRO 4500, train steps: ufsm_tiny 48.4 -> 39.8 ms, wind96 120.1 -> 103.1, ultra
+  87.2 -> 76.0 (fp8 chosen everywhere, loss within 0.002 of f32). [Details](docs/internals.md).
 - **Step replay**: from the second run a step is one CUDA graph launch (`NWC_GRAPH=0` off; `NWC_HOSTTIME=1` shows host time).
 - **Data parallel** (`src/dp.c`, `NWC_DEVICES=n`): n replicas of the step, one per GPU, the batch split by `nt_input_split`;
   parameter gradients are averaged by a ring all-reduce (peer copies, or staged through pinned host memory where the GPUs
@@ -132,7 +165,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `MCUDA_BACKEND` | mcuda's: `gpu` errors if no driver, `cpu` forces the emulator (set `LD_LIBRARY_PATH=/usr/lib/wsl/lib` on WSL) |
 | `NWC_MCC` | path of the `mcc` the JIT runs (default `~/.local/mcc/mcc`) |
 | `NWC_CACHE` | compile / tune / schedule cache directory |
-| `NWC_CUDA_ARCH` | mcc flag for the target, default `--cuda-arch=1200a` |
+| `NWC_CUDA_ARCH` | mcc flag for the target, e.g. `--cuda-arch=890`; default the device's (`--cuda-arch=1200a` on an RTX 50xx) |
 | `NWC_KEEP_SOURCE=1` | keep the generated C / .cu in the cache |
 | `NWC_JIT_VERBOSE` | show mcuda's per-kernel compile messages |
 | `NWC_JIT_PROCS` | worker processes that precompile a new module's kernels (default the usable cores less one, max 64; 1 off) |
@@ -143,17 +176,32 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_ACT` | `f32`, `bf16`, `fp8`, `mx4`: conv operand storage |
 | `NWC_ACT_SR=1` | stochastic rounding of gradients in `NWC_ACT` formats |
 | `NWC_ACT_AT=in` | round low-precision operands at each consumer instead of at the producer (default) |
+| `NWC_PREC` | `search`: per-tensor precision search (`off` default) |
+| `NWC_PREC_BUDGET`, `NWC_PREC_TOL`, `NWC_PREC_STEPS` | the prune's relative RMS error bound (0.2), the A/B's loss tolerance (0.01), its steps (8) |
+| `NWC_PREC_VERBOSE=1`, `NWC_PREC_CACHE=0` | report the search; search again |
+| `NWC_PREC_FORCE=<pattern>` | the sites' formats, cyclic: `f` `b` `8` `4` (tests) |
 | `NWC_NO_GEMM` | f32 convs / matmuls not lowered to the GEMM kernel (tests) |
 | `NWC_NO_DCONV=1` | GPU: implicit GEMM instead of the direct conv |
+| `NWC_NO_DCONV_STRIDE=1`, `NWC_CONV2D_GEMM=1`, `NWC_NO_DW=1`, `NWC_DW_GEMM=1` | GPU: stride-2 convs, 2D convs, depthwise convs on the GEMM / plain maps |
+| `NWC_DCONV_MINTILES=n` | GPU: forward / data-gradient convs of fewer voxel x channel tiles take the GEMM (default 8; `NWC_DCONV_ANY=1`: never) |
+| `NWC_GEMM_PIPE=0`, `NWC_GEMM_ORD=0`, `NWC_NO_BFOLD=1`, `NWC_TINY_GEMM=1` | GPU GEMM: no software pipeline, A along k / B along n, no batch folding, tiny matmuls as GEMMs |
+| `NWC_NO_MAP_UNROLL=1`, `NWC_NO_TMAP=1`, `NWC_NO_WARPRED=1`, `NWC_NO_COLRED=1`, `NWC_MAP_I64=1` | GPU maps: no 4-a-thread unroll, tiled transpose, warp / column reductions, 32-bit indices |
+| `NWC_OUT_WHOLE=1` | GPU: outputs over 64 MB download in one copy in the step, not in pieces after it |
+| `NWC_NO_SPARSE=1` | GPU: block-masked convs (`nt_sparse_begin`) computed in full, no tiles skipped |
 | `NWC_NO_CL=1` | GPU: row-major buffers instead of channels-last |
 | `NWC_NO_GNFUSE=1` | GPU: group-norm sums as their own reductions, not in the conv epilogue |
-| `NWC_NO_MXMMA=1` | GPU: bf16 mma on decoded fp8 input instead of block-scaled mma |
+| `NWC_NO_MXMMA=1` | GPU: bf16 mma on decoded fp8 / mx4 input instead of block-scaled mma |
 | `NWC_NO_RECOMP=1` | elementwise nodes with several users stored, not recomputed in each (schedule bit `SC_STORE`) |
 | `NWC_NO_MULTI=1` | no multi-output maps (an AdamW update three kernels a parameter) |
+| `NWC_ATTN` | `0`: attention as its composite ops; `1`: the fused node on any backend (default: GPU with `NWC_GEMM=bf16`) |
+| `NWC_ATTN_FP8` | GPU: the fp8 (e4m3, block-scaled mma) flash-attention forward, default under `NWC_ACT=fp8` (`0`: bf16; `1`: fp8 even for small ones) |
+| `NWC_MXF4=0` | GPU: an mx4 conv input widened to e4m3 onto the fp8 block-scaled mma (weights e4m3) instead of the fp4 `kind::mxf4` mma |
+| `NWC_NO_SPMMA=1` | GPU: 2:4 sparse conv weights (`nt_sparse24`) on the dense bf16 mma instead of the sparse one |
 | `NWC_UP_FUSE=1` | `nt_upsample_linear` x2 as slices / pads / arithmetic instead of a matmul per axis |
 | `NWC_TUNE` | `0`: heuristic tiles, no on-device tuning |
 | `NWC_TUNE_VERBOSE=1` | report the tuner |
-| `NWC_DCV=d0,..,d7` | force a direct-conv variant on every conv (tests) |
+| `NWC_DCV=d0,..,d8` | force a direct-conv variant on every conv (tests; d8 1 direct, 2 Winograd) |
+| `NWC_WINO` | `0`: no Winograd convs (nor in the tuner); `1`: Winograd for every eligible conv by default |
 | `NWC_SEARCH` | `0` off, `1` on for any step (default: steps of 1 GFLOP or more) |
 | `NWC_SEARCH_MS` | schedule search time bound (default 30000) |
 | `NWC_SEARCH_VERBOSE=1` | report the search |
@@ -161,6 +209,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_GRAPH=0` | no CUDA-graph replay |
 | `NWC_HOSTTIME=1` | print where a step's host time goes |
 | `NWC_PROFILE=1` | per-kernel time, bytes, MACs, roofline at exit |
+| `NWC_PROFILE=min` | per-kernel fastest run (a shared GPU) |
 | `NWC_PROFILE_TOP=n` | kernels listed (default 25) |
 | `NWC_PEAK_CLOCK_MHZ`, `NWC_PEAK_GBS` | override the measured clock / bandwidth |
 | `NWC_DEVICES=n` | data-parallel replicas (default 1), replica r on GPU r mod the device count |
@@ -189,9 +238,10 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `src/freeze.c`, `frozen/` | standalone programs from captured steps: writer; the runtime and main copied next to the kernels |
 | `src/plan.c`, `src/tile.c` | memory planner; receptive-field analysis and tiled inference |
 | `src/ckpt.c`, `src/mxq.inc` | checkpoints (nwc, safetensors); stored-format codecs |
+| `src/prec.c` | the precision search (`NWC_PREC`) |
 | `lib/` | `nn.c` layers and norms, `attn.c`, `optim.c`, `losses.c`, `aug.c`, `data.c` (zarr, sampler), `ops.c`; `*_test.c` tests |
 | `src/*_test.c`, `lib/*_test.c` | the tests (`build/nwc test`) |
-| `examples/` | `tinyconv`, `convbench`, `netbench`, `volinfer`; `nets/<net>.c` the Vesuvius nets on random data (`build/examples/nets/<net> train\|infer [steps] [patch]`) |
+| `examples/` | `tinyconv`, `convbench`, `netbench`, `volinfer`, `ultra_train` (ultra's ink training on its real samples, [docs/ultra-compare.md](docs/ultra-compare.md)); `nets/<net>.c` the Vesuvius nets on random data (`build/examples/nets/<net> train\|infer [steps] [patch]`) |
 | `scripts/perfcheck.sh` | perf regression check |
 | `docs/` | `nets.md`, `netperf.md`, `convbench.md`, `internals.md`, `perf-baseline.txt` |
 | `third_party/ultra` | fp / bf16 / MX4 helpers vendored from ultra |
@@ -204,3 +254,5 @@ and 3b9a76e (nwc/emufix) for the direct conv's f32 kernels on the CPU run time. 
 of mcc against nvcc are in [docs/internals.md](docs/internals.md#microc-notes).
 Several GPUs (`NWC_DEVICES`) use only calls mcuda already had; microc branch nwc/p2p adds `cudaDeviceGetP2PAttribute` and
 tests peer access, cross-device event waits and host-staged copies (`tests/cuda/multidev.cu`).
+Ampere / Ada need microc branch nwc/archs: `MCUDA_ARCH` / `--cuda-arch=sm_NN`, PTX checked against the target (an instruction
+the GPU lacks is a compile error naming the GPU it needs), and its own SASS backend only on sm_120 (ptxas elsewhere).

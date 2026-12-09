@@ -159,7 +159,28 @@ nt nt_weight_std(nt w, nt gain, double eps)
 
 nt nt_attention(nt q, nt k, nt v, nt mask)
 {
+    if (nwc_attn_fused(q, v)) return nwc_attention(q, k, v, mask, 0, 0);
     nt s = nt_muls(nt_matmul(q, nt_transpose(k, -1, -2)), 1.0 / sqrt((double)nt_dim(q, -1)));
     if (mask) s = nt_add(s, mask);
     return nt_matmul(nt_softmax(s, -1), v);
+}
+
+/* 2:4 structured sparsity (SR-STE): of each 4 consecutive entries along axis, the 2 largest |w| kept (ties to the lower
+   index), the rest zero; the mask is recomputed from w at every step, and the gradient passes to w dense (straight through) */
+nt nt_sparse24(nt w, int axis)
+{
+    const int r = nt_rank(w), a = axis < 0 ? axis + r : axis;
+    if (a < 0 || a >= r || nt_dim(w, a) % 4) nwc_fail("nt_sparse24: axis %d of a rank %d tensor (want a multiple of 4)", axis, r);
+    int64_t pre = 1, post = 1, sh[NT_MAXDIM];
+    for (int i = 0; i < r; i++) sh[i] = nt_dim(w, i), pre *= i < a ? sh[i] : 1, post *= i > a ? sh[i] : 1;
+    const int64_t G = sh[a] / 4;
+    nt m = nt_abs(w);
+    nt ai = nt_reshape(m, 5, (int64_t[]){pre, G, 4, 1, post}), aj = nt_reshape(m, 5, (int64_t[]){pre, G, 1, 4, post});
+    nt ii = nt_reshape(nt_arange(4), 5, (int64_t[]){1, 1, 4, 1, 1}), jj = nt_reshape(nt_arange(4), 5, (int64_t[]){1, 1, 1, 4, 1});
+    /* j beats i: |w_j| > |w_i|, or equal and j < i; i is kept when fewer than 2 beat it */
+    nt beats = nt_add(nt_cast(nt_gt(aj, ai), NT_F32), nt_mul(nt_cast(nt_eq(aj, ai), NT_F32), nt_cast(nt_lt(jj, ii), NT_F32)));
+    nt keep = nt_cast(nt_lt(nt_sum(beats, 1u << 3, 0), nt_const(1.5)), NT_F32);
+    nt_node *y = nt_mul(w, nt_reshape(keep, r, sh));
+    y->a[0] = NWC_MUL_STE, y->a[1] = a + 1;
+    return y;
 }

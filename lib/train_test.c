@@ -157,3 +157,87 @@ static int test_muon_exact(void)
     return bad;
 }
 NWC_TEST(muon_exact);
+
+/* three NorMuon steps (ultra src/opt.c kind 1) on a 3x8 matrix whose last row never has a gradient (a dead row: not counted in the
+   RMS rescale), plus an Adam bias, against the formula in double */
+static int test_normuon_exact(void)
+{
+    enum { CO = 3, K = 8, N = CO * K, T = 3 };
+    float w0[N], gv[T][N], gb[T][2];
+    uint64_t r = 7;
+    for (int i = 0; i < N; i++) w0[i] = (float)((int)(nwc_hash(r, (uint64_t)i) % 2001) - 1000) / 1000;
+    for (int s = 0; s < T; s++) {
+        for (int i = 0; i < N; i++) gv[s][i] = i / K == 2 ? 0 : (float)((int)(nwc_hash(r + 1 + (uint64_t)s, (uint64_t)i) % 2001) - 1000) / 500;
+        gb[s][0] = 0.3f * (float)(s + 1), gb[s][1] = -0.2f / (float)(s + 1);
+    }
+    nt W = nt_param("nW", 2, (int64_t[]){CO, K}), b = nt_param("nb", 1, (int64_t[]){2});
+    nt_param_set(W, w0);
+    nt_param_set(b, (float[]){0.5f, -0.5f});
+    nt ps[2] = {W, b};
+    nt_opt o;
+    nt_opt_init(&o, NT_NORMUON, 2, ps);
+    o.lr = 0.05, o.adam_lr = 0.01;
+    double p[N], mom[N] = {0}, E[CO] = {0}, gvs = 0, pb[2] = {0.5, -0.5}, mb[2] = {0}, vb[2] = {0};
+    for (int i = 0; i < N; i++) p[i] = w0[i];
+    for (int s = 0; s < T; s++) {
+        nt_step_begin();
+        nt g[2] = {nt_input(NT_F32, 2, (int64_t[]){CO, K}, gv[s]), nt_input(NT_F32, 1, (int64_t[]){2}, gb[s])};
+        nt_opt_step(&o, g);
+        nt_step_end();
+        double X[N], Y[N], A[CO * CO], B[CO * CO], ss = 0, gg = 0;
+        for (int i = 0; i < N; i++) mom[i] = 0.95 * mom[i] + gv[s][i], X[i] = gv[s][i] + 0.95 * mom[i], ss += X[i] * X[i], gg += (double)gv[s][i] * gv[s][i];
+        for (int i = 0; i < N; i++) X[i] /= sqrt(ss) + 1e-7;
+        for (int it = 0; it < 5; it++) {
+            for (int i = 0; i < CO; i++)
+                for (int j = 0; j < CO; j++) {
+                    A[i * CO + j] = 0;
+                    for (int k = 0; k < K; k++) A[i * CO + j] += X[i * K + k] * X[j * K + k];
+                }
+            for (int i = 0; i < CO; i++)
+                for (int j = 0; j < CO; j++) {
+                    double aa = 0;
+                    for (int k = 0; k < CO; k++) aa += A[i * CO + k] * A[k * CO + j];
+                    B[i * CO + j] = -4.7750 * A[i * CO + j] + 2.0315 * aa;
+                }
+            for (int i = 0; i < CO; i++)
+                for (int k = 0; k < K; k++) {
+                    double t = 3.4445 * X[i * K + k];
+                    for (int j = 0; j < CO; j++) t += B[i * CO + j] * X[j * K + k];
+                    Y[i * K + k] = t;
+                }
+            memcpy(X, Y, sizeof X);
+        }
+        double h[CO], pw[CO], post = 0, sd[CO];
+        int live = 0;
+        for (int i = 0; i < CO; i++) {
+            pw[i] = 0;
+            for (int k = 0; k < K; k++) pw[i] += X[i * K + k] * X[i * K + k] / K;
+            E[i] += 0.05 * (pw[i] - E[i]);
+            h[i] = 1 / sqrt(fmax(E[i], 1e-20)), post += pw[i] * K * h[i] * h[i], live += pw[i] > 0;
+            double mu = 0, v = 0;
+            for (int k = 0; k < K; k++) mu += p[i * K + k] / K;
+            for (int k = 0; k < K; k++) v += (p[i * K + k] - mu) * (p[i * K + k] - mu) / K;
+            sd[i] = sqrt(v);
+        }
+        const double sc = sqrt(live * K / post);
+        gvs = 0.99 * gvs + 0.01 * gg;
+        const double q = fmin(1, 0.05 * sqrt(ss / (gvs / (1 - pow(0.99, s + 1)))));
+        for (int i = 0; i < N; i++) p[i] -= 0.05 * q * sd[i / K] * sc * h[i / K] * X[i];
+        for (int i = 0; i < 2; i++) {
+            mb[i] = 0.9 * mb[i] + 0.1 * gb[s][i], vb[i] = 0.99 * vb[i] + 0.01 * gb[s][i] * gb[s][i];
+            const double mh = mb[i] / (1 - pow(0.9, s + 1)), vh = vb[i] / (1 - pow(0.99, s + 1));
+            pb[i] -= 0.01 * mh / (sqrt(vh) + 1e-8);
+        }
+    }
+    float got[N], gotb[2];
+    nt_param_get(W, got), nt_param_get(b, gotb);
+    nt_opt_free(&o);
+    int bad = 0;
+    for (int i = 0; i < N; i++)
+        if (!fp_le(fabs(got[i] - p[i]), 2e-5)) printf("  W[%d] = %.9g, want %.9g\n", i, got[i], p[i]), bad = 1;
+    for (int i = 0; i < 2; i++)
+        if (!fp_le(fabs(gotb[i] - pb[i]), 1e-6)) printf("  b[%d] = %.9g, want %.9g\n", i, gotb[i], pb[i]), bad = 1;
+    for (int i = 2 * K; i < N; i++) bad |= got[i] != w0[i];   /* the dead row does not move */
+    return bad;
+}
+NWC_TEST(normuon_exact);

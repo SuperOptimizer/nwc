@@ -333,17 +333,19 @@ void nwc_jit_free_node(nt_node *t)
     nwc_raw_free(t->raw), t->raw = nullptr;
 }
 
-/* the live and the idle input buffers; idle ones are kept up to 1 GiB in all */
+/* the live and the idle input buffers; idle ones are kept up to 1 GiB in all, or the most ever live at once (a step's inputs:
+   dino_train's 3.2 GB target at 256^3 was pinned afresh every step, 2 s) */
 typedef struct { void *p; size_t n; int pinned, idle; } rawbuf;
 static rawbuf *raws;
 static int nraw, capraw;
-static size_t rawidle;
+static size_t rawidle, rawlive, rawpeak;
 void *nwc_raw_alloc(size_t n)
 {
     if (!n) n = 1;
     for (int i = 0; i < nraw; i++)
         if (raws[i].idle && raws[i].n == n) {
-            raws[i].idle = 0, rawidle -= n;
+            raws[i].idle = 0, rawidle -= n, rawlive += n;
+            if (rawlive > rawpeak) rawpeak = rawlive;
             return raws[i].p;
         }
     rawbuf r = {nullptr, n, 0, 0};
@@ -352,6 +354,8 @@ void *nwc_raw_alloc(size_t n)
     if (!r.p) nwc_fail("out of memory (%zu bytes)", n);
     if (nraw == capraw) raws = realloc(raws, (size_t)(capraw = capraw ? 2 * capraw : 16) * sizeof *raws);
     raws[nraw++] = r;
+    rawlive += n;
+    if (rawlive > rawpeak) rawpeak = rawlive;
     return r.p;
 }
 void nwc_raw_free(void *p)
@@ -359,9 +363,10 @@ void nwc_raw_free(void *p)
     if (!p) return;
     for (int i = 0; i < nraw; i++)
         if (raws[i].p == p) {
-            raws[i].idle = 1, rawidle += raws[i].n;
+            raws[i].idle = 1, rawidle += raws[i].n, rawlive -= raws[i].n;
             /* over budget: drop the other idle buffers, oldest first */
-            for (int j = 0; j < nraw && rawidle > (1ull << 30); j++)
+            const size_t budget = rawpeak > (1ull << 30) ? rawpeak : (1ull << 30);
+            for (int j = 0; j < nraw && rawidle > budget; j++)
                 if (raws[j].idle && j != i) {
                     if (raws[j].pinned) cudaFreeHost(raws[j].p);
                     else free(raws[j].p);
@@ -395,21 +400,48 @@ static uint64_t fnv1(const char *s, uint64_t h)
     return h;
 }
 
-/* without timing: A read along k, B along n (how matmul and conv operands lie in memory), and the largest tile that still
-   gives every SM two blocks, else the smallest */
+/* the order an operand's elements are best loaded in: 1 (k fastest) where its buffer is contiguous along k, 0 where along
+   the row (variable rv), else dflt */
+static int op_ord(const kern *k, int root, int rv, int64_t rext, int dflt)
+{
+    const int l = nwc_first_load(&k->p, root, 0);
+    if (l < 0 || rext < 2 || k->gk < 2) return dflt;
+    int64_t v[2 * NT_MAXDIM + 4] = {0};
+    v[rv] = 0, v[3] = 0;
+    const int ix = k->p.x[l].b;
+    const int64_t i0 = nwc_ieval(&k->p, ix, v);
+    v[3] = 1;
+    const int64_t dk = nwc_ieval(&k->p, ix, v) - i0;
+    v[3] = 0, v[rv] = 1;
+    const int64_t dr = nwc_ieval(&k->p, ix, v) - i0;
+    return dk == 1 ? 1 : dr == 1 ? 0 : dflt;
+}
+
+/* without timing: each operand read in the order its buffer lies in memory (op_ord; A along k, B along n when unclear), and
+   the largest tile that still gives every SM two blocks, else the smallest */
 static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
 {
     int best = -1;
     double area = 0;
+    const char *eo = getenv("NWC_GEMM_ORD");
+    const int ao = eo && !strcmp(eo, "0") ? 1 : op_ord(k, k->ga, 1, k->gm, 1), bo = eo && !strcmp(eo, "0") ? 0 : op_ord(k, k->gbx, 2, k->gn, 0);
+    /* the tile's area within the matrix, among tiles at most half empty (a 13-row product: 16-row tiles, not 128) */
     for (int i = 0; i < nc; i++) {
-        if (c[i].aord != 1 || c[i].bord != 0) continue;
+        if (c[i].aord != ao || c[i].bord != bo) continue;
+        const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb;
+        const double a = (double)(c[i].bm < k->gm ? c[i].bm : k->gm) * (double)(c[i].bn < k->gn ? c[i].bn : k->gn);
+        if (blocks >= 2.0 * sms && 2 * a >= (double)c[i].bm * c[i].bn && a > area) best = i, area = a;
+    }
+    if (best >= 0) return best;
+    for (int i = 0; i < nc; i++) {
+        if (c[i].aord != ao || c[i].bord != bo) continue;
         const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb;
         const double a = (double)c[i].bm * c[i].bn;
         if (blocks >= 2.0 * sms && a > area) best = i, area = a;
     }
     if (best >= 0) return best;
     for (int i = 0; i < nc; i++)
-        if (c[i].aord == 1 && c[i].bord == 0 && (best < 0 || (double)c[i].bm * c[i].bn < area)) best = i, area = (double)c[i].bm * c[i].bn;
+        if (c[i].aord == ao && c[i].bord == bo && (best < 0 || (double)c[i].bm * c[i].bn < area)) best = i, area = (double)c[i].bm * c[i].bn;
     return best < 0 ? 0 : best;
 }
 
@@ -591,7 +623,7 @@ static struct __mcuda_module *ptx_module(const char *ptxp)
    program (k<i>): the best so far, again a candidate in the next round, and the winner, in the program after, are the same
    text, found in the caches (mcc's, mcuda's and the driver's) instead of compiled again. */
 typedef struct {
-    int i, lead, round, on, nc, best[8], cand[64][8], nsq, sq[64];   /* sq: its candidates sent to the workers */
+    int i, lead, round, on, nc, best[NWC_DV], cand[64][NWC_DV], nsq, sq[64];   /* sq: its candidates sent to the workers */
     int nmcc;                 /* its candidates' mcc not yet done (they are in tctx's queue or running) */
     nwc_ccjob *job[64];
     /* when ready to time (tune_prep): its candidates' launches, their times so far, its buffers; fast: the fastest */
@@ -612,16 +644,16 @@ static int next_round(tctx *X, ctune *t)
 {
     jprog *p = X->p;
     kern *k = &p->k[t->i];
-    int vals[8][8];
+    int vals[NWC_DV][8];
     nwc_conv_params(k, vals);
     char sig[128];
     t->nc = 0;
     memcpy(t->cand[0], t->best, sizeof t->best);
     if (t->round >= 3 || !nwc_conv_variant(k, t->best, t->seen[0], sizeof t->seen[0])) return t->on = 0;
     t->nc = 1;
-    for (int pi = 0; pi < 8; pi++)
+    for (int pi = 0; pi < NWC_DV; pi++)
         for (int vi = 0; vi < 8 && vals[pi][vi] && t->nc < 64; vi++) {
-            int d[8];
+            int d[NWC_DV];
             memcpy(d, t->best, sizeof d);
             d[pi] = vals[pi][vi];
             if (!nwc_conv_variant(k, d, sig, sizeof sig)) continue;
@@ -631,7 +663,7 @@ static int next_round(tctx *X, ctune *t)
             memcpy(t->cand[t->nc], d, sizeof d), strcpy(t->seen[t->nc], sig), t->nc++;
         }
     if (t->nc == 1 && t->round) return t->on = 0;
-    int dv0[8];
+    int dv0[NWC_DV];
     memcpy(dv0, k->dv, sizeof dv0);
     const int n = X->nsrc + t->nc;
     X->srcs = realloc(X->srcs, sizeof *X->srcs * (size_t)n), X->own = realloc(X->own, sizeof *X->own * (size_t)n);
@@ -723,9 +755,16 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
     if ((te && !strcmp(te, "0")) || strcmp(mcuda_backend(), "gpu")) return;
     ctune *T = nullptr;
     int nt = 0;
+    /* a block-masked conv (nt_sparse_begin) is tuned as the dense one (the scratch mask would make every tile inactive), and
+       direct only, as the masked conv's plan (conv_cu.c plan): its msk and wino so while the search runs */
+    int *msk = malloc(sizeof *msk * 2 * (size_t)p->nk);
+    for (int i = 0; i < p->nk; i++) {
+        msk[2 * i] = p->k[i].msk, msk[2 * i + 1] = p->k[i].wino;
+        if (p->k[i].kind == K_CONV && p->k[i].msk) p->k[i].msk = 0, p->k[i].wino = 1;
+    }
     for (int i = 0; i < p->nk; i++) {
         kern *k = &p->k[i];
-        int vals[8][8];
+        int vals[NWC_DV][8];
         if (k->kind != K_CONV || !nwc_conv_params(k, vals) || k->rmacs < CONV_TUNE_MACS) continue;
         char *src0 = nwc_emit_cu_conv(p, i, "g");
         char key[64];
@@ -733,9 +772,9 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
         free(src0);
         char *path = tune_path(key), sig[128];
         FILE *f = fopen(path, "r");
-        if (f) {
-            int d[8], ok = 1;
-            for (int j = 0; j < 8; j++) ok &= fscanf(f, "%d", &d[j]) == 1;
+        if (f) {   /* (files from before the ninth parameter hold eight: the rest 0) */
+            int d[NWC_DV] = {0}, ok = 1;
+            for (int j = 0; j < NWC_DV; j++) ok &= fscanf(f, "%d", &d[j]) == 1 || j >= 8;
             fclose(f);
             if (ok && nwc_conv_variant(k, d, sig, sizeof sig)) {
                 memcpy(k->dv, d, sizeof d);
@@ -755,7 +794,11 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
             if (T[j].lead < 0 && !strcmp(T[j].path, path)) t->lead = j, t->on = 0;
         nt++;
     }
-    if (!nt) return;
+    if (!nt) {
+        for (int i = 0; i < p->nk; i++) p->k[i].msk = msk[2 * i], p->k[i].wino = msk[2 * i + 1];
+        free(msk);
+        return;
+    }
     pool_open();   /* (their contexts made while mcc runs) */
     const double jc0 = nwc_wall();
     char *pre = nwc_emit_cu(&(jprog){.nk = 0});   /* the prelude alone */
@@ -862,11 +905,11 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
         if (t->lead < 0) {
             nwc_jt.nconv++;
             if (verbose)
-                fprintf(stderr, "nwc tune: conv kernel %d: %d %d %d %d %d %d %d %d, %.3f ms\n", t->i, best[0], best[1], best[2], best[3], best[4],
-                        best[5], best[6], best[7], t->bt * 1e3);
+                fprintf(stderr, "nwc tune: conv kernel %d: %d %d %d %d %d %d %d %d %d, %.3f ms\n", t->i, best[0], best[1], best[2], best[3], best[4],
+                        best[5], best[6], best[7], best[8], t->bt * 1e3);
             FILE *f = fopen(t->path, "w");
             if (f) {
-                for (int q = 0; q < 8; q++) fprintf(f, "%d ", best[q]);
+                for (int q = 0; q < NWC_DV; q++) fprintf(f, "%d ", best[q]);
                 fprintf(f, "\n");
                 fclose(f);
             }
@@ -876,6 +919,8 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
     }
     free(T);
     nwc_jt.tconv += nwc_wall() - jc0;
+    for (int i = 0; i < p->nk; i++) p->k[i].msk = msk[2 * i], p->k[i].wino = msk[2 * i + 1];
+    free(msk);
 }
 
 /* ---- building ---- */
@@ -920,6 +965,11 @@ static void build(jprog *p)
                 if (scr[s]) cudaFree(scr[s]);
             free(scr);
         }
+        /* a conv's packing kernel lays the weights out for the plan the conv took (direct or Winograd) */
+        for (int i = 0; i < p->nk; i++)
+            if (p->k[i].kind == K_CONV && !p->k[i].dc[0])
+                for (int j = 0; j < p->nk; j++)
+                    if (p->k[j].kind == K_CONVW && p->k[j].out == p->k[i].aux) p->k[j].wino = nwc_conv_wino(&p->k[i]) ? 2 : 1;
         /* in parts, each a module of its own: mcc (one core) runs on them side by side. A part ends at 64 kernels or 128 KB of
            kernel source (a fixed size, so that the parts and their place in mcc's cache do not depend on the machine) */
         const double je0 = nwc_wall();
@@ -993,6 +1043,9 @@ static void prof_desc(const jprog *p, int ki, profent *e)
     const size_t sz = sizeof e->what;
     if (k->kind == K_CONV || k->kind == K_CONVW) nwc_conv_desc(k, what, sz);
     else if (k->kind == K_GEMM) snprintf(what, sz, "gemm %lldx%lldx%lld b%lld", (long long)k->gm, (long long)k->gn, (long long)k->gk, (long long)k->gb);
+    else if (k->kind == K_ATTN)
+        snprintf(what, sz, "attn%s %s %lldx%lld d%lld/%lld b%lld", k->dc[7] ? "-bwd" : "", nwc_attn_tc(k) ? nwc_attn_f8(k) ? "fp8" : "bf16" : "f32",
+                 (long long)k->dc[1], (long long)k->dc[2], (long long)k->dc[3], (long long)k->dc[4], (long long)k->dc[0]);
     else {
         int64_t w = 1, r = 1;
         for (int d = 0; d < k->rank; d++) w *= k->shape[d];
@@ -1001,7 +1054,7 @@ static void prof_desc(const jprog *p, int ki, profent *e)
                  (int)p->slot[k->out].dt == ST_BF16 ? "store-bf16" : (int)p->slot[k->out].dt == ST_MX8 ? "store-fp8" : "store-mx4", (long long)w, (long long)r);
     }
     e->bytes = k->rbytes, e->macs = k->rmacs;
-    e->bf = k->kind == K_CONV ? k->rbf : k->kind == K_GEMM && p->cfg ? p->cfg[ki].prec == GP_BF16 : 0;
+    e->bf = k->kind == K_CONV ? k->rbf : k->kind == K_ATTN ? nwc_attn_tc(k) : k->kind == K_GEMM && p->cfg ? p->cfg[ki].prec == GP_BF16 : 0;
 }
 static void prof_note(const jprog *p, int k, double t)
 {
@@ -1106,6 +1159,18 @@ static void dev_measure(double *mhz, double *gbs)
     *mhz = cm, *gbs = cb;
 }
 
+/* dense multiply-adds an SM a clock, f32 accumulate, of a kernel's kind (bf: 0 f32 FMA / tf32, 1 bf16 mma, 2 e4m3 mma): sm_120
+   (RTX 50xx) bf16 256, fp8 1024 (as before; tf32 128); Ada and GA10x bf16 256 on GeForce, 512 on the professional cards (RTX A /
+   Ada, L4, L40), fp8 twice bf16 on Ada; A100 bf16 1024, f32 FMA 64 */
+static double mac_rate(int bf, const char *name)
+{
+    const int a = nwc_gpu_arch(), pro = !strstr(name, "GeForce") && !strstr(name, "TITAN");
+    if (a >= 1200) return bf == 2 ? 1024 : bf ? 256 : 128;
+    if (a == 800) return bf ? 1024 : 64;
+    const double r = pro ? 512 : 256;
+    return bf == 2 ? (a >= 890 ? 2 * r : r) : bf ? r : 128;
+}
+
 static void prof_dump(void)
 {
     static int done;   /* (microc's exit can run an atexit handler twice) */
@@ -1122,7 +1187,7 @@ static void prof_dump(void)
     /* the device's limits: DRAM bandwidth = memory clock x 2 (DDR) x bus width; multiply-adds per second = SMs x clock x the
        per-SM rate of the instruction (dense, sm_120: bf16 / f16 mma with f32 accumulate 256 a clock, tf32 128, f32 FMA 128; fp8
        512, fp4 1024 - unused so far) */
-    double bw = 0, sms = 0, clk = 0;
+    double bw = 0, sms = 0, clk = 0, rate[3] = {128, 256, 1024};
     if (nwc_backend() == BK_GPU) {
         struct cudaDeviceProp dp;
         int bus = 0;
@@ -1137,9 +1202,10 @@ static void prof_dump(void)
             if (gbs < spec) gbs = spec;
             if (eb && atof(eb) > 0) gbs = atof(eb);
             bw = gbs * 1e9, sms = dp.multiProcessorCount, clk = mhz * 1e6;
-            fprintf(stderr, "  device %s: %.0f GB/s (spec %.0f), %.0f SMs at %.0f MHz (driver %.0f): bf16 %.1f, tf32 / f32 %.1f TMAC/s\n", dp.name,
-                    gbs, (double)dp.memoryClockRate * 1e3 * 2 * bus / 8 / 1e9, sms, mhz, dp.clockRate / 1e3, sms * clk * 256 / 1e12,
-                    sms * clk * 128 / 1e12);
+            for (int i = 0; i < 3; i++) rate[i] = mac_rate(i, dp.name);
+            fprintf(stderr, "  device %s (sm_%d): %.0f GB/s (spec %.0f), %.0f SMs at %.0f MHz (driver %.0f): fp8 %.1f, bf16 %.1f, tf32 / f32 %.1f TMAC/s\n",
+                    dp.name, nwc_gpu_arch() / 10, gbs, (double)dp.memoryClockRate * 1e3 * 2 * bus / 8 / 1e9, sms, mhz, dp.clockRate / 1e3,
+                    sms * clk * rate[2] / 1e12, sms * clk * rate[1] / 1e12, sms * clk * rate[0] / 1e12);
         }
     }
     const int top = getenv("NWC_PROFILE_TOP") ? atoi(getenv("NWC_PROFILE_TOP")) : 25;   /* (the kernels listed) */
@@ -1149,7 +1215,7 @@ static void prof_dump(void)
         char fl[80] = "";
         if (bw > 0) {   /* the floor: the larger of the memory time and the tensor time */
             const int bf = profs[i].bf;
-            const double fm = profs[i].bytes / bw * 1e3, fc = profs[i].macs / (sms * clk * (bf == 2 ? 1024 : bf ? 256 : 128)) * 1e3, f = fm > fc ? fm : fc;
+            const double fm = profs[i].bytes / bw * 1e3, fc = profs[i].macs / (sms * clk * rate[bf == 2 ? 2 : bf ? 1 : 0]) * 1e3, f = fm > fc ? fm : fc;
             snprintf(fl, sizeof fl, " floor %.3f ms (%s) x%.1f", f, fm > fc ? "mem" : "mac", f > 0 ? ms / f : 0.0);
         }
         fprintf(stderr, "  %6.1f%% %9.3f ms/run  k%-3d %s  %.1f MB %.2f GMAC%s\n", 100 * profs[i].t / tot, ms, profs[i].k, what,
@@ -1253,19 +1319,31 @@ static void plan_gpu(jprog *p)
             nwc_gemm_grid(k, &p->cfg[i], l->grid, l->block);
             if (p->cfg[i].split > 1) l->zero = k->out;
             work = 0;
+        } else if (k->kind == K_ATTN && nwc_attn_tc(k)) {
+            nwc_attn_grid(k, l->grid, l->block, &l->shm);
+            work = 0;
         } else if (k->kind == K_MX4) work = p->slot[k->out].numel / 32;
         else if (k->kind == K_QST) work = 256 * nwc_qst_tiles(k);
         else {
             work = 1;
             for (int d = 0; d < k->rank; d++) work *= k->shape[d];
         }
-        if (k->kind == K_GEMM || k->kind == K_CONV || k->kind == K_CONVW) {
+        if (k->kind == K_GEMM || k->kind == K_CONV || k->kind == K_CONVW || (k->kind == K_ATTN && nwc_attn_tc(k))) {
+        } else if (k->dw) {   /* a depthwise conv's tiles (emit.c emit_dw); its weight gradient adds into a zeroed output */
+            const int64_t g = nwc_cu_dw_tiles(k);
+            if (k->dw == 2) l->zero = k->out;
+            l->grid[0] = (unsigned)(g < 1 ? 1 : g > 65535 ? 65535 : g);
         } else if (nwc_cu_blockred(k)) {
             const int S = nwc_cu_split(p, k);
             if (S > 1) l->zero = k->out;
             work *= S;
             l->grid[0] = (unsigned)(work < 65535 ? work : 65535);
         } else {
+            int tvo, tvi;
+            if (nwc_cu_warpred(k)) work *= 32;
+            else if (nwc_cu_colred(k)) work = (work + 31) / 32 * 256;
+            else if (nwc_cu_unrolled(k)) work = (work + 3) / 4;
+            else if (nwc_cu_tmap(k, &tvo, &tvi)) work = 256 * nwc_cu_tmap_tiles(k, tvo, tvi);
             const int64_t g = (work + 255) / 256;
             l->grid[0] = (unsigned)(g < 1 ? 1 : g > 65535 ? 65535 : g);
         }
@@ -1314,12 +1392,23 @@ static void enqueue_kernels(jprog *p, void **B)
 
 /* the step after the kernels, in stream order: outputs to their pinned buffers, reads kept on the device, then the
    assignments (dstp[i], or null when the value is already in the parameter) */
+/* an output past 64 MB in the arena downloads after the step in 32 MB pieces, outside its graph, each converted to the caller's
+   floats while the next is on the bus (ssl_heads' 1.07 GB of features: the copy and the conversion overlap); NWC_OUT_WHOLE=1:
+   one copy in the step */
+enum { OUT_BIG = 64 << 20, OUT_PIECE = 32 << 20, OUT_WIN = 8 };
+static int out_big(const jprog *p, const jroot *r)
+{
+    static int whole = -1;
+    if (whole < 0) whole = getenv("NWC_OUT_WHOLE") && strcmp(getenv("NWC_OUT_WHOLE"), "0");
+    const jslot *q = &p->slot[r->slot];
+    return !whole && r->kind == 0 && q->kind == SB_TEMP && (size_t)q->numel * esize(q->dt) > OUT_BIG;
+}
 static void enqueue_tail(jprog *p, void **B, nt_node *const *roots, nt_node *const *targets, void *const *dstp)
 {
     for (int i = 0; i < p->nroot; i++) {
         const jroot *r = &p->root[i];
         const size_t bytes = (size_t)p->slot[r->slot].numel * esize(p->slot[r->slot].dt);
-        if (r->kind == 0) ck(cudaMemcpyAsync(p->ostage[i], B[r->slot], bytes, cudaMemcpyDeviceToHost, gstream), "output download");
+        if (r->kind == 0 && !out_big(p, r)) ck(cudaMemcpyAsync(p->ostage[i], B[r->slot], bytes, cudaMemcpyDeviceToHost, gstream), "output download");
         else if (r->kind == 2 && !roots[i]->xbuf) {
             ck(cudaMalloc(&roots[i]->xbuf, bytes ? bytes : 1), "read alloc");
             ck(cudaMemcpyAsync(roots[i]->xbuf, B[r->slot], bytes, cudaMemcpyDeviceToDevice, gstream), "read copy");
@@ -1516,14 +1605,27 @@ static char *sched_path(const char *key)
     snprintf(nm, sizeof nm, "%016llx", (unsigned long long)fnv1(dp.name, fnv1(key, 1469598103934665603ull)));
     return cache_path("sched", nm);
 }
+/* prec.c's cache: <cache>/prec/<hash of the graph key and the device> */
+char *nwc_prec_path(const char *key)
+{
+    struct cudaDeviceProp dp = {0};
+    if (nwc_backend() == BK_GPU) cudaGetDeviceProperties(&dp, 0);
+    else snprintf(dp.name, sizeof dp.name, "cpu");
+    char nm[40];
+    snprintf(nm, sizeof nm, "%016llx", (unsigned long long)fnv1(dp.name, fnv1(key, 1469598103934665603ull)));
+    return cache_path("prec", nm);
+}
 /* what a schedule's lowering is: kernels, their kinds and sizes, the buffers and their layouts (equal: the same program) */
 static uint64_t prog_sig(const jprog *p)
 {
     uint64_t h = 1469598103934665603ull;
     for (int i = 0; i < p->nk; i++) {
         const kern *k = &p->k[i];
-        const int64_t v[9] = {k->kind, k->out, k->dfma, k->dmx, k->nst, k->p.n, k->root, k->rank, k->nxo};
-        for (int j = 0; j < 9; j++) h = (h ^ (uint64_t)v[j]) * 1099511628211ull;
+        kern t = *k;   /* a conv's default plan Winograd or not (SC_DIRECT changes the program only where it is) */
+        memset(t.dv, 0, sizeof t.dv);
+        const int64_t v[10] = {k->kind, k->out, k->dfma, k->dmx + 16 * k->dsp + 256 * k->w8, k->nst, k->p.n, k->root, k->rank, k->nxo,
+                               k->kind == K_CONV && nwc_conv_wino(&t)};
+        for (int j = 0; j < 10; j++) h = (h ^ (uint64_t)v[j]) * 1099511628211ull;
     }
     for (int s = 0; s < p->nslot; s++) {
         const jslot *q = &p->slot[s];
@@ -1697,10 +1799,44 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
     return best;
 }
 
+typedef struct { const void *src; nt_dtype dt; float *dst; } tfa;
+static void to_float_part(void *c, int64_t a, int64_t e)
+{
+    const tfa *t = c;
+    if (t->dt == NT_F32) {
+        memcpy(t->dst + a, (const float *)t->src + a, (size_t)(e - a) * sizeof(float));
+        return;
+    }
+    for (int64_t i = a; i < e; i++) t->dst[i] = t->dt == NT_I32 ? (float)((const int32_t *)t->src)[i] : (float)((const uint8_t *)t->src)[i];
+}
+/* (on the pool: one thread copied ssl_heads' 1.07 GB of features in 248 ms) */
 static void to_float(const void *src, nt_dtype dt, int64_t n, float *dst)
 {
-    for (int64_t i = 0; i < n; i++)
-        dst[i] = dt == NT_F32 ? ((const float *)src)[i] : dt == NT_I32 ? (float)((const int32_t *)src)[i] : (float)((const uint8_t *)src)[i];
+    tfa t = {src, dt, dst};
+    if (n < (1 << 20)) to_float_part(&t, 0, n);
+    else nwc_pfor(n, 1 << 18, to_float_part, &t);
+}
+/* a big output (out_big) after the step: pieces down to its pinned buffer, OUT_WIN in flight, each to dst as it lands */
+static void download_big(void *src, void *stage, nt_dtype dt, int64_t n, float *dst)
+{
+    static cudaEvent_t ev[OUT_WIN];
+    if (!ev[0])
+        for (int i = 0; i < OUT_WIN; i++) ck(cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming), "event");
+    const size_t es = esize(dt);
+    const int64_t per = OUT_PIECE / (int64_t)es, np = (n + per - 1) / per;
+    for (int64_t c = 0; c < np + OUT_WIN; c++) {
+        if (c >= OUT_WIN) {   /* piece c - OUT_WIN has landed: convert it */
+            const int64_t d = c - OUT_WIN, a = d * per, e = a + per < n ? a + per : n;
+            ck(cudaEventSynchronize(ev[d % OUT_WIN]), "output download");
+            to_float((const char *)stage + a * es, dt, e - a, dst + a);
+        }
+        if (c < np) {
+            const int64_t a = c * per, e = a + per < n ? a + per : n;
+            ck(cudaMemcpyAsync((char *)stage + a * es, (const char *)src + a * es, (size_t)(e - a) * es, cudaMemcpyDeviceToHost, gstream),
+               "output download");
+            ck(cudaEventRecord(ev[c % OUT_WIN], gstream), "event");
+        }
+    }
 }
 
 /* NWC_HOSTTIME=1: where a run's host time goes (summed over runs, printed at exit) */
@@ -1729,6 +1865,7 @@ void nwc_ht_step_begin(void)
     htp(0);
 }
 
+static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
 void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst)
 {
     const int bk = nwc_backend();
@@ -1746,6 +1883,59 @@ void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     }
     free(key);
     htp(2);
+    exec(p, nr, roots, kinds, targets, dst);
+}
+
+/* prec.c's trials: a program outside the cache (schedule 0, kernel tiles from the tuner's cache, defaults elsewhere), run
+   like a step (its assignments too), timed (kernels only), dropped */
+jprog *nwc_jit_trial(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets)
+{
+    const int bk = nwc_backend(), tc = tune_cached;
+    char *key = nwc_graph_key(nr, roots, kinds, targets, bk);
+    tune_cached = 1;
+    jprog *p = lower_build(nr, roots, kinds, targets, bk, key, fnv(key), 0);
+    tune_cached = tc;
+    free(key);
+    return p;
+}
+void nwc_jit_exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst)
+{
+    exec(p, nr, roots, kinds, targets, dst);
+}
+double nwc_jit_time(jprog *p, int nr, nt_node *const *roots)
+{
+    if (p->backend == BK_GPU) return time_prog(p, nr, roots, 0.2, 0);
+    nlist L = {0};
+    leaves(nr, roots, &L);
+    void **B = calloc((size_t)p->nslot + 1, sizeof *B);
+    for (int s = 0, li = 0; s < p->nslot; s++) {
+        jslot *q = &p->slot[s];
+        if (q->kind == SB_TEMP) { B[s] = (char *)p->arena + q->off; continue; }
+        nt_node *t = L.v[li++];
+        B[s] = q->kind == SB_PARAM ? (void *)host_copy(t) : q->kind == SB_EXT ? t->xbuf : t->raw;
+    }
+    free(L.v);
+    prof_init();
+    const int pv = prof;
+    prof = 0;
+    double best = 1e30;
+    for (int r = 0; r < 3; r++) {
+        const double a = wall();
+        run_cpu(p, B);
+        if (wall() - a < best) best = wall() - a;
+    }
+    prof = pv;
+    free(B);
+    return best;
+}
+void nwc_jit_drop(jprog *p) { prog_drop(p); }
+float *nwc_param_host(nt_node *p) { return host_copy(p); }
+void nwc_param_host_written(nt_node *p) { p->fresh = NWC_F_H; }
+
+static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst)
+{
+    const int bk = p->backend;
+    (void)kinds;
     stats.runs++;
     if (p->nrep > 1) {   /* data parallel replicas (dp.c) */
         nwc_dp_run(p, nr, roots, kinds, targets, dst);
@@ -1800,7 +1990,8 @@ void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         const jroot *r = &p->root[i];
         const jslot *q = &p->slot[r->slot];
         const size_t bytes = (size_t)q->numel * esize(q->dt);
-        if (r->kind == 0) to_float(bk == BK_GPU ? p->ostage[i] : B[r->slot], q->dt, q->numel, dst[i]);
+        if (r->kind == 0 && bk == BK_GPU && out_big(p, r)) download_big(B[r->slot], p->ostage[i], q->dt, q->numel, dst[i]);
+        else if (r->kind == 0) to_float(bk == BK_GPU ? p->ostage[i] : B[r->slot], q->dt, q->numel, dst[i]);
         else if (r->kind == 2 && bk != BK_GPU) {
             nt_node *t = roots[i];
             if (t->xbuf) continue;

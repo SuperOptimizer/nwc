@@ -22,10 +22,18 @@ typedef enum {
     OP_ALLREDUCE,
     /* compute */
     OP_MATMUL, OP_CONV, OP_CONV_BWD_DATA, OP_CONV_BWD_WEIGHT,
+    /* attention as one node (nwc_attention): q, k, v[, mask] -> [.., Sq, Dv + 1], the last column the rows' log-sum-exp;
+       its gradient: q, k, v, the forward node, dO[, mask] -> [.., Sq D + Sk D + Sk Dv], dq | dk | dv a batch entry */
+    OP_ATTN, OP_ATTN_BWD,
     OP_COUNT
 } nwc_op;
 
 extern const char *const nwc_op_name[OP_COUNT];
+
+/* OP_MUL a[0] = NWC_MUL_STE: in[0] times the 0 / 1 mask in[1], the gradient to in[0] unmasked (straight through); a[1] the
+   axis + 1 the mask is 2:4 along (nt_sparse24). A conv whose weights are one along axis 1 (input channels) gets a[0] = 1:
+   its direct conv forward runs on the sparse mma (conv_cu.c) */
+enum { NWC_MUL_STE = 1 };
 
 enum { NODE_STEP, NODE_PERSIST };
 
@@ -35,9 +43,10 @@ typedef struct nt_node {
     int rank;
     int64_t shape[NT_MAXDIM];
     int nin;
-    struct nt_node *in[3];
+    struct nt_node *in[6];
     /* attributes by op: axes mask (SUM, AMAX, FLIP), perm (PERMUTE), start / lo in a, stop / hi in b (SLICE, PAD),
-       format (QUANT a[0]; a[1] axis + 1 of a stored format, a[2] its rounding seed), n (SCATTER_ADD a[0]), seed (RAND a[0]) */
+       format (QUANT a[0]; a[1] axis + 1 of a stored format, a[2] its rounding seed), n (SCATTER_ADD a[0]), seed (RAND a[0]),
+       ATTN*: a[0] 1 causal (key j <= query i), a[1] window radius + 1 (|i - j| <= radius; 0 none), a[2] 1 a mask */
     int64_t a[NT_MAXDIM], b[NT_MAXDIM];
     int cv[11];               /* CONV*: stride[3], pad[3] (both sides), dilation[3], groups, spatial axes */
     double c;                 /* CONST value */
@@ -57,6 +66,9 @@ typedef struct nt_node {
     void *xbuf;               /* a step node realised by a compiled program (nt_read): its buffer */
     int xdev;                 /* xbuf is device memory */
     void *rep;                /* PARAM: the copies of replicas 1.. (dp.c) */
+    struct nt_node *smask;    /* CONV under nt_sparse_begin: its block mask [N][1][nb][nb][nb] (not an edge: the conv's one user, a
+                                 MUL by the mask upsampled, reads it); the direct conv skips the blocks' tiles where it is 0 */
+    int sblk[3];              /* ... the blocks' extent in output voxels */
 } nt_node;
 
 /* graph.c */
@@ -96,7 +108,27 @@ int nwc_stored_fed(const nt_node *x, int grad);   /* (x itself stored counts) */
 nt nwc_act_staged(nt x, int grad);
 int nwc_is_stored(const nt_node *x);   /* a stored OP_QUANT, not a staged one */
 int nwc_conv_direct(const nt_node *conv);   /* an OP_CONV of a direct conv's shape (stride 1, ...) */
+/* softmax(q k^T / sqrt D + mask) v as one OP_ATTN node (q [.., Sq, D], k [.., Sk, D], v [.., Sk, Dv], batch axes broadcast;
+   mask additive, broadcast to [.., Sq, Sk], or null; causal: key j <= query i; win > 0: |i - j| < win) */
+nt nwc_attention(nt q, nt k, nt v, nt mask, int causal, int64_t win);
+int nwc_attn_fused(nt q, nt v);   /* nt_attention takes nwc_attention: NWC_ATTN=1, or the GPU with NWC_GEMM=bf16 (NWC_ATTN=0: never) */
+nt nwc_attn_bwd(const nt_node *f, nt dO);
 nt nwc_quant_store(nt x, int fmt, uint64_t seed);
+/* NWC_PREC=search (prec.c): each place NWC_ACT would store a tensor is a site (its OP_QUANT's a[4] = the site's number from
+   1, a[5] = 1 a gradient's), and so is each direct conv's weight operand (OP_CONV's a[4]; its gradients' convs carry it too);
+   at the step's end the graph is rewritten in place to each site's format: a stored one, none (f32, readers read the input),
+   or for a weight a[5] = NWC_W_* */
+/* NWC_W_DEF: on the block-scaled mma when the input is MX (e2m1 on an e2m1 input, kind::mxf4; else e4m3), else bf16;
+   NWC_W_E4M3: e4m3 on the block-scaled mma, an e2m1 input widened to e4m3 (as NWC_MXF4=0); bf16 mma; f32 FMA */
+enum { NWC_W_DEF, NWC_W_BF16, NWC_W_F32, NWC_W_E4M3 };
+int nwc_prec_on(void);
+/* the step's graph with each site's format (searched, or cached per graph key); the roots to run (malloc'd) */
+nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets);
+nt_node *const *nwc_step_nodes(size_t *n);   /* the open step's nodes, in creation order */
+void *nwc_prec_plain(int nr, nt_node **roots);   /* every site f32 until nwc_prec_undo (nt_read's graph break) */
+void nwc_prec_undo(void *);
+void nwc_prec_reset(void);                        /* nt_free_all: the choices kept in memory forgotten */
+const char *nwc_prec_last(int *searches);         /* tests: the last step's choice, the searches run so far */
 
 enum { NWC_F_VAL = 1, NWC_F_H = 2, NWC_F_D = 4, NWC_F_R = 8 };   /* F_R: the replicas' copies equal replica 0's (dp.c) */
 /* dp.c: data parallel replicas */
@@ -106,6 +138,7 @@ void nwc_dp_free_node(nt_node *);
 /* ref.c: realise the given nodes (and everything they need) with the reference interpreter, in double */
 void nwc_ref_run(int n, nt_node *const *roots);
 uint64_t nwc_hash(uint64_t seed, uint64_t i);
+void nwc_ref_quant_store(const nt_node *q, const double *x, double *o);   /* x stored as the OP_QUANT q (a[0..2]) stores it */
 double nwc_quant(double v, int fmt);   /* one value to bf16, f16, e4m3 or e5m2 (round to nearest) */
 
 /* tests: NWC_TEST(name) after "static int test_name(void)" (0 = pass, NWC_SKIP = skipped, prints why) */

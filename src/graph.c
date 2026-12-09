@@ -16,6 +16,7 @@ const char *const nwc_op_name[OP_COUNT] = {
     "reshape", "permute", "expand", "slice", "pad", "flip", "gather", "scatter_add",
     "allreduce",
     "matmul", "conv", "conv_bwd_data", "conv_bwd_weight",
+    "attn", "attn_bwd",
 };
 
 nwc_step nwc_cur;
@@ -91,12 +92,14 @@ nt_node *nwc_node(nwc_op op, nt_dtype dt, int rank, const int64_t *shape, int ni
 }
 
 static uint64_t qseq;   /* the stochastically rounded tensors of the step so far: their seeds, the same every step */
+static int64_t psite;   /* NWC_PREC=search: the precision sites of the step so far */
 
 /* ---- steps ---- */
 void nt_step_begin(void)
 {
     if (nwc_cur.open) nwc_fail("nt_step_begin: a step is already open");
-    nwc_cur.open = 1, qseq = 0;
+    nwc_cur.open = 1, qseq = 0, psite = 0;
+    nt_sparse_end();
     nwc_ht_step_begin();
 }
 
@@ -112,17 +115,21 @@ void nt_step_end(void)
         const int k = nwc_cur.nout + i;
         roots[k] = nwc_cur.as[i].v, kinds[k] = 1, targets[k] = nwc_cur.as[i].p;
     }
+    if (nr && nwc_prec_on()) {   /* NWC_PREC: each site's format set (prec.c) */
+        nt_node **r = nwc_prec_roots(nr, roots, kinds, targets);
+        free(roots), roots = r;
+    }
     if (nr && nwc_backend() != BK_REF) nwc_jit_run(nr, roots, kinds, targets, dst);
     else if (nr) {
         nwc_ref_run(nr, roots);
         for (int i = 0; i < nwc_cur.nout; i++) {
-            const nt_node *t = nwc_cur.out[i].t;
+            const nt_node *t = roots[i];
             for (int64_t j = 0, n = nwc_numel(t); j < n; j++) nwc_cur.out[i].dst[j] = (float)t->val[j];
         }
         /* every new value is computed before any parameter changes */
         for (int i = 0; i < nwc_cur.nas; i++) {
             nt_node *p = nwc_cur.as[i].p;
-            memcpy(p->val, nwc_cur.as[i].v->val, (size_t)nwc_numel(p) * sizeof(double));
+            memcpy(p->val, roots[nwc_cur.nout + i]->val, (size_t)nwc_numel(p) * sizeof(double));
             nwc_param_dirty_val(p);
         }
     }
@@ -143,13 +150,14 @@ void nwc_step_abort(void)
 }
 
 nt_node *nwc_persist_head(void) { return persist; }
+nt_node *const *nwc_step_nodes(size_t *n) { return *n = nstep, step_nodes; }
 
 void nt_free_all(void)
 {
     if (nwc_cur.open) nt_step_end();
     for (nt_node *p = persist, *q; p; p = q) q = p->pnext, nwc_jit_free_node(p), free(p->val), free((char *)p->name), free(p);
-    persist = nullptr;
-    nwc_jit_reset();
+    persist = nullptr, next_id = 1;   /* (no node left: the same program builds the same graph keys again, caches hit) */
+    nwc_jit_reset(), nwc_prec_reset();
     free(step_nodes), step_nodes = nullptr, capstep = 0;
     free(nwc_cur.out), free(nwc_cur.as);
     memset(&nwc_cur, 0, sizeof nwc_cur);
@@ -161,7 +169,7 @@ nt nt_input(nt_dtype dt, int rank, const int64_t *shape, const void *data)
     nt_node *t = nwc_node(OP_INPUT, dt, rank, shape, 0, nullptr);
     const size_t bytes = (size_t)nwc_numel(t) * (dt == NT_U8 ? 1 : 4);
     t->raw = nwc_raw_alloc(bytes);
-    memcpy(t->raw, data, bytes);
+    nwc_copy(t->raw, data, bytes);
     return t;
 }
 
@@ -257,12 +265,14 @@ void nt_read(nt t, float *dst)
     if (t->op == OP_PARAM) { nt_param_get(t, dst); return; }
     int kind = 2;
     float *d = dst;
+    void *u = nwc_prec_on() ? nwc_prec_plain(1, &t) : nullptr;   /* (NWC_PREC: a graph break runs in f32) */
     if (t->op == OP_INPUT || t->xbuf) kind = 0;   /* already a buffer: copy it out */
     nwc_jit_run(1, &t, &kind, nullptr, &d);
     if (kind == 2) {   /* realised into t->xbuf: copy that out */
         int k0 = 0;
         nwc_jit_run(1, &t, &k0, nullptr, &d);
     }
+    if (u) nwc_prec_undo(u);
 }
 double nt_item(nt t)
 {
@@ -350,9 +360,23 @@ nt nwc_quant_store(nt x, int f, uint64_t seed)
     t->a[0] = f, t->a[1] = 2, t->a[2] = (int64_t)seed;
     return t;
 }
+/* NWC_PREC=search on a compiled backend (or NWC_PREC_FORCE, any): every place NWC_ACT would store a tensor is a site */
+int nwc_prec_on(void)
+{
+    const char *e = getenv("NWC_PREC"), *f = getenv("NWC_PREC_FORCE");
+    if (f && *f) return 1;
+    if (!e || !*e || !strcmp(e, "off")) return 0;
+    if (strcmp(e, "search")) nwc_fail("NWC_PREC=%s: search or off", e);
+    return nwc_backend() != BK_REF;
+}
 nt nwc_act_quant(nt x, int grad)
 {
     const char *e = getenv("NWC_ACT"), *sr = getenv("NWC_ACT_SR");
+    if (nwc_prec_on()) {   /* a site: fp8 until prec.c sets its format at the step's end */
+        nt t = nwc_quant_store(x, NT_FMT_MX8, grad && sr && strcmp(sr, "0") ? nwc_hash(0x5eed5eedull, qseq++) | 1 : 0);
+        t->a[3] = grad, t->a[4] = ++psite, t->a[5] = grad;
+        return t;
+    }
     if (!e || !*e || !strcmp(e, "f32")) return x;
     const int f = !strcmp(e, "bf16") ? NT_FMT_BF16 : !strcmp(e, "fp8") ? NT_FMT_MX8 : !strcmp(e, "mx4") ? NT_FMT_MX4 : -1;
     if (f < 0) nwc_fail("NWC_ACT=%s: f32, bf16, fp8 or mx4", e);
@@ -366,6 +390,7 @@ nt nwc_act_quant(nt x, int grad)
 int nwc_act_out(void)
 {
     const char *a = getenv("NWC_ACT"), *e = getenv("NWC_ACT_AT");
+    if (nwc_prec_on()) return 1;
     return a && *a && strcmp(a, "f32") && !(e && !strcmp(e, "in"));
 }
 static int64_t base_numel(const nt_node *t)   /* through movement ops (a broadcast bias) */
@@ -402,7 +427,7 @@ int nwc_is_stored(const nt_node *x) { return x->op == OP_QUANT && x->a[1] && x->
 nt nwc_act_staged(nt x, int grad)
 {
     const char *e = getenv("NWC_ACT");
-    if (!e || (strcmp(e, "fp8") && strcmp(e, "mx4"))) return x;
+    if (!nwc_prec_on() && (!e || (strcmp(e, "fp8") && strcmp(e, "mx4")))) return x;
     nt t = nwc_act_quant(x, grad);
     t->a[3] = 2;
     return t;
@@ -718,8 +743,9 @@ static void set_cv(nt_node *t, int nd, const int *stride, const int *pad, const 
     t->cv[9] = groups, t->cv[10] = nd;
 }
 
-/* the shape of a direct conv (lower.c dconv_ok: 3D, stride and dilation 1, kernels up to 3): NWC_ACT's producers' placement
-   evaluates the operands of these in their staging; the implicit GEMM (strides) reads its operands stored instead */
+/* the shape of a stride-1 direct conv (lower.c dconv_ok: 3D, stride and dilation 1, kernels up to 3): NWC_ACT's producers'
+   placement evaluates the operands of these in their staging; the implicit GEMM, and the direct conv of a stride 2 (through
+   a space-to-depth or parity phases), read their operands stored instead */
 int nwc_conv_direct(const nt_node *t)
 {
     const nt_node *w = t->in[1];
@@ -727,6 +753,83 @@ int nwc_conv_direct(const nt_node *t)
     for (int i = 0; i < 3; i++)
         if (t->cv[i] != 1 || t->cv[6 + i] != 1 || w->shape[2 + i] > 3 || t->cv[3 + i] > w->shape[2 + i] - 1) return 0;
     return 1;
+}
+
+/* ---- block sparsity (nt_sparse_begin): every 3D conv's output masked by the block mask at its resolution ---- */
+static struct {
+    nt_node *m;            /* the mask at the base resolution [N][1][nb..] (f32), blocks of B voxels over base[] */
+    int B;
+    int64_t base[3];
+    struct { int64_t q; nt_node *m; } pool[8];   /* masks max-pooled by q (resolutions coarser than a block) */
+    int npool;
+} sp;
+
+void nt_sparse_begin(nt mask, int block, const int64_t base[3])
+{
+    if (!nwc_cur.open) nwc_fail("nt_sparse_begin: outside a step");
+    if (mask->rank != 5 || mask->shape[1] != 1 || block < 1) nwc_fail("nt_sparse_begin: mask [N][1][d][h][w], block >= 1");
+    for (int a = 0; a < 3; a++)
+        if (mask->shape[2 + a] != (base[a] + block - 1) / block) nwc_fail("nt_sparse_begin: mask extent %lld along axis %d, want %lld", (long long)mask->shape[2 + a], a, (long long)((base[a] + block - 1) / block));
+    memset(&sp, 0, sizeof sp);
+    sp.m = mask->dt == NT_F32 ? mask : nt_cast(mask, NT_F32), sp.B = block;
+    memcpy(sp.base, base, sizeof sp.base);
+}
+void nt_sparse_end(void) { memset(&sp, 0, sizeof sp); }
+
+nt nt_block_mask(nt x, int block, double below)
+{
+    if (x->rank != 5 || block < 1) nwc_fail("nt_block_mask: x [N][C][d][h][w], block >= 1");
+    int64_t lo[5] = {0}, hi[5] = {0};
+    for (int a = 0; a < 3; a++) hi[2 + a] = (x->shape[2 + a] + block - 1) / block * block - x->shape[2 + a];
+    nt m = nt_amax(nt_cast(nt_gt(x, nt_full(NT_F32, 0, nullptr, below)), NT_F32), 2, 1);   /* [N][1][d][h][w] */
+    if (hi[2] || hi[3] || hi[4]) m = nt_pad(m, lo, hi);
+    const int k[3] = {block, block, block};
+    return nt_max_pool(m, k, nullptr, nullptr);
+}
+
+/* the mask at a conv output's resolution O (made before the conv, so its kernel runs first) and its blocks' extent there */
+static nt_node *sparse_mask(const int64_t *O, int64_t *Bo)
+{
+    int64_t q = 0;
+    *Bo = 0;
+    for (int a = 0; a < 3; a++) {   /* O = base x (the same factor along each axis) */
+        int64_t b = 0, qq = 0;
+        if ((sp.B * O[a]) % sp.base[a] == 0) b = sp.B * O[a] / sp.base[a];
+        else if (sp.base[a] % O[a] == 0 && (sp.base[a] / O[a]) % sp.B == 0) qq = sp.base[a] / O[a] / sp.B, b = 1;
+        else return nullptr;
+        if (a && (b != *Bo || qq != q)) return nullptr;
+        *Bo = b, q = qq;
+    }
+    nt_node *m = sp.m;
+    if (q > 1) {
+        m = nullptr;
+        for (int i = 0; i < sp.npool; i++)
+            if (sp.pool[i].q == q) m = sp.pool[i].m;
+        if (!m) {
+            int64_t lo[5] = {0}, hi[5] = {0};
+            for (int a = 0; a < 3; a++) hi[2 + a] = (sp.m->shape[2 + a] + q - 1) / q * q - sp.m->shape[2 + a];
+            m = hi[2] || hi[3] || hi[4] ? nt_pad(sp.m, lo, hi) : sp.m;
+            const int k[3] = {(int)q, (int)q, (int)q};
+            m = nt_max_pool(m, k, nullptr, nullptr);
+            if (sp.npool < 8) sp.pool[sp.npool].q = q, sp.pool[sp.npool++].m = m;
+        }
+    }
+    for (int a = 0; a < 3; a++)
+        if (m->shape[2 + a] * *Bo < O[a]) return nullptr;
+    return m;
+}
+/* y masked: y * the mask upsampled to its blocks; y remembers the mask (the direct conv skips the tiles of its 0 blocks) */
+static nt sparse_mul(nt_node *y, nt_node *m, int64_t Bo)
+{
+    nt u = m;
+    if (Bo > 1) u = nt_upsample_nearest(m, (const int[]){(int)Bo, (int)Bo, (int)Bo});
+    if (u->shape[2] != y->shape[2] || u->shape[3] != y->shape[3] || u->shape[4] != y->shape[4])
+        u = nt_slice(u, (const int64_t[]){0, 0, 0, 0, 0}, (const int64_t[]){u->shape[0], 1, y->shape[2], y->shape[3], y->shape[4]});
+    y->smask = m;
+    for (int a = 0; a < 3; a++) y->sblk[a] = (int)Bo;
+    nt_node *r = nt_mul(y, u);
+    if (r->op == OP_MUL && r->in[0] == y) r->sblk[0] = -1;   /* (the masking MUL: lower.c may read it as y) */
+    return r;
 }
 
 nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int groups)
@@ -738,6 +841,14 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
                  (long long)w->shape[1], groups);
     if (x->dt != NT_F32) x = nt_cast(x, NT_F32);
     if (w->dt != NT_F32) w = nt_cast(w, NT_F32);
+    const char *e2 = getenv("NWC_CONV2D_GEMM");
+    if (nd == 2 && !(e2 && strcmp(e2, "0"))) {   /* a 2D conv as a 3D one of depth 1: the GPU's direct conv takes it (NWC_CONV2D_GEMM=1: not) */
+        const int64_t xs[5] = {x->shape[0], x->shape[1], 1, x->shape[2], x->shape[3]}, ws[5] = {w->shape[0], w->shape[1], 1, w->shape[2], w->shape[3]};
+        const int s3[3] = {1, stride ? stride[0] : 1, stride ? stride[1] : 1}, p3[3] = {0, pad ? pad[0] : 0, pad ? pad[1] : 0},
+                  d3[3] = {1, dil ? dil[0] : 1, dil ? dil[1] : 1};
+        nt y = nt_conv(nt_reshape(x, 5, xs), nt_reshape(w, 5, ws), s3, p3, d3, groups);
+        return nt_reshape(y, 4, (int64_t[]){y->shape[0], y->shape[1], y->shape[3], y->shape[4]});
+    }
     /* (else a direct conv's group norm and activation of stored tensors, evaluated in its staging: fp8 / mx4 round it there,
        nwc_act_staged) */
     nt_node shape = {.op = OP_CONV, .in = {x, w}};
@@ -745,14 +856,23 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
     if (!nwc_conv_direct(&shape) || !nwc_stored_fed(x, 0)) x = nwc_act_quant(x, 0);
     else if (!nwc_is_stored(x)) x = nwc_act_staged(x, 0);
     int64_t s[NT_MAXDIM] = {x->shape[0], w->shape[0]};
+    nt_node *sm = nullptr;
+    int64_t Bo = 0;
+    if (nd == 3 && sp.m && x->shape[0] == sp.m->shape[0]) {
+        int64_t O[3];
+        for (int i = 0; i < 3; i++) O[i] = conv_out(x->shape[2 + i], (int)w->shape[2 + i], shape.cv[i], shape.cv[3 + i], shape.cv[6 + i]);
+        sm = O[0] > 0 && O[1] > 0 && O[2] > 0 ? sparse_mask(O, &Bo) : nullptr;
+    }
     nt in[2] = {x, w};
     nt_node *t = nwc_node(OP_CONV, NT_F32, x->rank, s, 2, in);
     set_cv(t, nd, stride, pad, dil, groups);
+    if (nwc_prec_on() && nwc_conv_direct(t)) t->a[4] = ++psite;   /* NWC_PREC: its weight operand's format (a[5], prec.c) */
     for (int i = 0; i < nd; i++) {
         t->shape[2 + i] = conv_out(x->shape[2 + i], (int)w->shape[2 + i], t->cv[i], t->cv[3 + i], t->cv[6 + i]);
         if (t->shape[2 + i] < 1) nwc_fail("nt_conv: no output along spatial axis %d", i);
     }
-    return t;
+    if (w->op == OP_MUL && w->a[0] == NWC_MUL_STE && w->a[1] == 2 && groups == 1) t->a[0] = 1;   /* 2:4 along the input channels */
+    return sm ? sparse_mul(t, sm, Bo) : t;
 }
 
 /* the gradients of a conv (grad.c): with respect to its input, from the output gradient g and the weights; with respect to
@@ -762,6 +882,7 @@ nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w)
     nt in[2] = {g, w};
     nt_node *t = nwc_node(OP_CONV_BWD_DATA, NT_F32, f->in[0]->rank, f->in[0]->shape, 2, in);
     memcpy(t->cv, f->cv, sizeof t->cv);
+    t->a[4] = f->a[4], t->a[5] = f->a[5];   /* (the forward conv's weight format) */
     return t;
 }
 nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g)
@@ -769,5 +890,63 @@ nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g)
     nt in[2] = {x, g};
     nt_node *t = nwc_node(OP_CONV_BWD_WEIGHT, NT_F32, f->in[1]->rank, f->in[1]->shape, 2, in);
     memcpy(t->cv, f->cv, sizeof t->cv);
+    t->a[4] = f->a[4], t->a[5] = f->a[5];
+    return t;
+}
+
+/* ---- attention as one node (lowered to a flash-attention kernel: emit.c on the CPU, attn_cu.c on the GPU) ---- */
+int nwc_attn_fused(nt q, nt v)
+{
+    const char *e = getenv("NWC_ATTN"), *g = getenv("NWC_GEMM");
+    if (e && !strcmp(e, "0")) return 0;
+    if (nt_dim(q, -1) > 128 || nt_dim(v, -1) > 128 || q->rank < 2) return 0;
+    if (e && !strcmp(e, "1")) return 1;
+    return nwc_backend() == BK_GPU && g && !strcmp(g, "bf16");
+}
+
+nt nwc_attention(nt q, nt k, nt v, nt mask, int causal, int64_t win)
+{
+    const int r = q->rank;
+    if (r < 2 || k->rank != r || v->rank != r) nwc_fail("attention: ranks %d %d %d", q->rank, k->rank, v->rank);
+    const int64_t Sq = q->shape[r - 2], D = q->shape[r - 1], Sk = k->shape[r - 2], Dv = v->shape[r - 1];
+    if (k->shape[r - 1] != D || v->shape[r - 2] != Sk) nwc_fail("attention: q [%lld][%lld], k [%lld][%lld], v [%lld][%lld]", (long long)Sq,
+                                                              (long long)D, (long long)k->shape[r - 2], (long long)k->shape[r - 1],
+                                                              (long long)v->shape[r - 2], (long long)Dv);
+    int64_t bs[NT_MAXDIM];
+    for (int d = 0; d < r - 2; d++) {
+        const int64_t a = q->shape[d], b = k->shape[d], c = v->shape[d], m = a > b ? (a > c ? a : c) : b > c ? b : c;
+        if ((a != 1 && a != m) || (b != 1 && b != m) || (c != 1 && c != m)) nwc_fail("attention: batch axis %d does not broadcast", d);
+        bs[d] = m;
+    }
+    nt in[4];
+    bs[r - 2] = Sq, bs[r - 1] = D, in[0] = nt_expand(q->dt == NT_F32 ? q : nt_cast(q, NT_F32), r, bs);
+    bs[r - 2] = Sk, in[1] = nt_expand(k->dt == NT_F32 ? k : nt_cast(k, NT_F32), r, bs);
+    bs[r - 1] = Dv, in[2] = nt_expand(v->dt == NT_F32 ? v : nt_cast(v, NT_F32), r, bs);
+    if (mask) {
+        int64_t ms[NT_MAXDIM];
+        for (int d = 0; d < r; d++) ms[d] = d < r - mask->rank ? 1 : mask->shape[d - (r - mask->rank)];
+        if (mask->rank > r) nwc_fail("attention: mask rank %d", mask->rank);
+        bs[r - 2] = Sq, bs[r - 1] = Sk;
+        in[3] = nt_expand(nt_reshape(mask->dt == NT_F32 ? mask : nt_cast(mask, NT_F32), r, ms), r, bs);
+    }
+    bs[r - 2] = Sq, bs[r - 1] = Dv + 1;
+    nt_node *t = nwc_node(OP_ATTN, NT_F32, r, bs, mask ? 4 : 3, in);
+    t->a[0] = causal ? 1 : 0, t->a[1] = win > 0 ? win : 0, t->a[2] = mask ? 1 : 0;
+    int64_t lo[NT_MAXDIM] = {0}, hi[NT_MAXDIM];
+    for (int d = 0; d < r; d++) hi[d] = bs[d];
+    hi[r - 1] = Dv;
+    return nt_slice(t, lo, hi);
+}
+
+nt nwc_attn_bwd(const nt_node *f, nt dO)
+{
+    const int r = f->rank;
+    const int64_t Sq = f->shape[r - 2], D = f->in[0]->shape[r - 1], Sk = f->in[1]->shape[r - 2], Dv = f->in[2]->shape[r - 1];
+    int64_t s[NT_MAXDIM];
+    memcpy(s, f->shape, sizeof s);
+    s[r - 2] = Sq * D + Sk * D + Sk * Dv;
+    nt in[6] = {f->in[0], f->in[1], f->in[2], (nt)f, dO, f->a[2] ? f->in[3] : nullptr};
+    nt_node *t = nwc_node(OP_ATTN_BWD, NT_F32, r - 1, s, f->a[2] ? 6 : 5, in);
+    t->a[0] = f->a[0], t->a[1] = f->a[1], t->a[2] = f->a[2];
     return t;
 }

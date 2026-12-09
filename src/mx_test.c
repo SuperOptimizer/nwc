@@ -92,16 +92,22 @@ static int act_case(const char *fmt, int sr, int N, int Ci, int C1, int C2, int 
         if (t == 1 || t == 2) {
             const double s2 = exp2(floor(log2(sc * 2)));
             for (int64_t i = 0; i < nin[t]; i++) in[t][i] = (float)(nearbyint(in[t][i] / s2 * 16) / 8 * s2);
+            /* mx4: e2m1 grid values 2^s (the e2m1 mma rounds the weights to e2m1 per 32 input channels; a block whose largest
+               value is smaller scales by a smaller power of two, the grid times 2 for values up to 3 is on the grid) */
+            if (!strcmp(fmt, "mx4"))
+                for (int64_t i = 0; i < nin[t]; i++) in[t][i] = nwc_e2m1_dec(nwc_e2m1((float)(in[t][i] / s2 * 6))) * (float)(s2 / 4);
         }
     }
-    setenv("NWC_ACT", fmt, 1);
+    const int pf = fmt[0] == 'p';   /* p<pattern>: NWC_PREC_FORCE, the sites' formats mixed */
+    const char *ev = pf ? "NWC_PREC_FORCE" : "NWC_ACT", *fv = fmt + pf;
+    setenv(ev, fv, 1);
     if (sr) setenv("NWC_ACT_SR", "1", 1);
     net(BK_REF, N, Ci, C1, C2, D, in, ref);
     int bad = 0;
     {   /* the format's own error: the reference with it against the reference in f32 */
-        setenv("NWC_ACT", "f32", 1);
+        unsetenv(ev);
         net(BK_REF, N, Ci, C1, C2, D, in, o);
-        setenv("NWC_ACT", fmt, 1);
+        setenv(ev, fv, 1);
         double mx = 0, err = 0;
         for (int64_t i = 0; i < len[0]; i++) mx = fmax(mx, fabs(o[i])), err = fmax(err, fabs((double)ref[i] - o[i]));
         const int ok = err > 0 && err <= qtol * mx;
@@ -110,9 +116,13 @@ static int act_case(const char *fmt, int sr, int N, int Ci, int C1, int C2, int 
     }
     static const char *const cfg[][2] = {{"cpu", nullptr}, {"bf16", nullptr}, {"f32", nullptr}, {"bf16", "1"}};
     /* the reference emulates the quantisation: only an element on a rounding boundary could differ; with the norm in the
-       staging the bf16 mma rounds its operand (2^-9) */
+       staging the bf16 mma rounds its operand (2^-9); so does Ada's e4m3 mma (no block scale: its sums, of a truncated
+       accumulator, scaled after it), which moves elements across the next format's rounding boundaries */
+    const int ada = have_gpu() && strcmp(fmt, "bf16") && nwc_gpu_has(GPU_F8MMA) && !nwc_gpu_has(GPU_MXMMA);
     for (int c = 0; c < 4; c++) {
-        const double tol = gn && c != 2 ? 1e-2 : 1e-5;
+        /* (an f32 site before a stored one: the bf16 mma rounds it, the store after may round an element the other way, an
+           fp8 / e2m1 step; the CPU and f32 GEMM runs check the mixed formats exactly) */
+        const double tol = c == 0 || c == 2 ? 1e-5 : pf ? 5e-2 : gn || (ada && c == 1) ? 1e-2 : 1e-5;
         if (c && !have_gpu()) break;
         if (c) setenv("NWC_GEMM", cfg[c][0], 1);
         if (cfg[c][1]) setenv("NWC_NO_DCONV", "1", 1);
@@ -135,7 +145,7 @@ static int act_case(const char *fmt, int sr, int N, int Ci, int C1, int C2, int 
         }
         printf("\n");
     }
-    unsetenv("NWC_ACT"), unsetenv("NWC_ACT_SR");
+    unsetenv("NWC_ACT"), unsetenv("NWC_ACT_SR"), unsetenv("NWC_PREC_FORCE");
     nwc_set_backend(BK_CPU);
     for (int t = 0; t < 4; t++) free(in[t]);
     free(ref), free(o);
@@ -163,3 +173,16 @@ static int test_act_quant(void)
     return bad;
 }
 NWC_TEST(act_quant);
+
+/* NWC_PREC's mixed formats (a pattern over the sites: activations, gradients, staged ones, weight operands) */
+static int test_prec_mixed(void)
+{
+    int bad = 0;
+    bad |= act_case("p84bf", 0, 1, 3, 16, 8, 6, 0.3, 0);
+    bad |= act_case("pf48b", 1, 2, 8, 40, 16, 5, 0.3, 4);
+    bad |= act_case("p4b8", 0, 1, 3, 16, 8, 6, 0.3, 4);
+    bad |= act_case("pb8f4", 1, 2, 8, 40, 16, 5, 0.3, 8);
+    bad |= act_case("p8f", 0, 1, 4, 80, 24, 4, 0.3, 8);
+    return bad;
+}
+NWC_TEST(prec_mixed);

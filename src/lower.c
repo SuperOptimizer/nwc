@@ -101,10 +101,11 @@ static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kin
 {
     sbc(b, 'b'), sbi(b, backend), sbs(b, ";g"), sbs(b, backend == BK_GPU && getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "f32"), sbc(b, ';');
     if (backend == BK_GPU) {
-        static const char *const nm[6][2] = {{"NWC_NO_DCONV", "nd"}, {"NWC_NO_CL", "ncl"}, {"NWC_NO_GNFUSE", "ngn"}, {"NWC_NO_MXMMA", "nmx"},
-                                             {"NWC_SCHED", "sc"}, {"NWC_NO_QEPI", "nqe"}};
-        for (int i = 0; i < 6; i++)
+        static const char *const nm[8][2] = {{"NWC_NO_DCONV", "nd"}, {"NWC_NO_CL", "ncl"}, {"NWC_NO_GNFUSE", "ngn"}, {"NWC_NO_MXMMA", "nmx"},
+                                             {"NWC_SCHED", "sc"}, {"NWC_NO_QEPI", "nqe"}, {"NWC_NO_SPARSE", "nss"}, {"NWC_NO_SPMMA", "nsp"}};
+        for (int i = 0; i < 8; i++)
             if (getenv(nm[i][0])) sbs(b, nm[i][1]), sbs(b, getenv(nm[i][0])), sbc(b, ';');
+        sbs(b, "ar"), sbi(b, nwc_gpu_arch()), sbc(b, ';');   /* (what the kernels may use) */
     }
     for (int i = 0; i < g->n; i++) {
         const nt_node *t = g->list[i];
@@ -121,6 +122,7 @@ static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kin
             if (t->a[d] || t->b[d]) sbc(b, 'a'), sbi(b, d), sbc(b, '='), sbi(b, t->a[d]), sbc(b, '/'), sbi(b, t->b[d]);
         if (t->op >= OP_CONV)
             for (int d = 0; d < 11; d++) sbc(b, '.'), sbi(b, t->cv[d]);
+        if (t->smask && t->smask->lix > 0) sbc(b, 'm'), sbi(b, t->smask->lix - 1), sbc(b, '/'), sbi(b, t->sblk[0]);
         sbc(b, ';');
     }
     for (int i = 0; i < nr; i++) {
@@ -178,7 +180,16 @@ size_t nwc_slot_bytes(const jslot *q)
     default: return 4 * n;
     }
 }
-int nwc_slot_bw(const jslot *q) { return q->cl < 32 ? (int)q->cl : 32; }
+/* a stored slot's block: its channels up to 32, else 32 (MX: cl a multiple of 32); bf16 (cl only a multiple of 4): the largest
+   power of two up to 32 dividing cl, so the writer's blocks cover every channel (40 channels were stored 32) */
+int nwc_slot_bw(const jslot *q)
+{
+    if (q->cl <= 32) return (int)q->cl;
+    if ((int)q->dt != ST_BF16) return 32;
+    int bw = 32;
+    while (q->cl % bw) bw /= 2;
+    return bw;
+}
 int64_t nwc_slot_so(const jslot *q) { return (int)q->dt == ST_MX4 ? q->numel / 2 : q->numel; }
 /* a stored format's slot: channels-last, C padded to 4 (bf16, or C <= 32: one block a position) or to a multiple of 32 */
 static void qst_slot(jslot *q, const nt_node *t)
@@ -244,6 +255,18 @@ static int sflat(lw *L, int s, const int *idx, const nt_node *t)
 
 static int zero_of(xpool *x, const nt_node *t) { return t->dt == NT_F32 ? x_cf(x, 0) : x_ci(x, 0); }
 
+/* block sparsity (nt_sparse_begin): the direct conv t skips its inactive blocks' tiles (mask_ok); exactly the masking MUL
+   when its blocks are whole tiles (multiples of 8 voxels: conv_cu.c's plan keeps TZ a divisor), so the MUL reads as t itself */
+static int dconv_fwd(const lw *L, const nt_node *t);
+static int mask_ok(const lw *L, const nt_node *t)
+{
+    const char *e = getenv("NWC_NO_SPARSE");
+    if (t->op != OP_CONV || !t->smask || t->smask->lix <= 0 || L->g.users[t->lix - 1] != 1 || (e && strcmp(e, "0")) || !dconv_fwd(L, t)) return 0;
+    const int ms = L->slot[t->smask->lix - 1];
+    return ms >= 0 && L->p->slot[ms].dt == NT_F32 && !L->p->slot[ms].cl;
+}
+static int mask_exact(const lw *L, const nt_node *t) { return mask_ok(L, t) && t->sblk[0] % 8 == 0 && t->sblk[1] % 8 == 0 && t->sblk[2] % 8 == 0; }
+
 static int expr(lw *L, nt_node *t, const int *idx, int top)
 {
     xpool *x = &L->k->p;
@@ -261,6 +284,7 @@ static int expr(lw *L, nt_node *t, const int *idx, int top)
         }
         return r;
     }
+    if (t->op == OP_MUL && t->sblk[0] < 0 && mask_exact(L, t->in[0])) return expr(L, t->in[0], idx, 0);   /* (block sparsity) */
     nt_node *a = t->nin ? t->in[0] : nullptr;
     int j[NT_MAXDIM];
     switch (t->op) {
@@ -419,6 +443,67 @@ static void conv_kernel(lw *L, nt_node *t)
    X[n][ci][o + t - P] Wt[co][ci][t] (the forward conv; the data gradient as the forward conv of g with Wt[ci][co][t] =
    W[co][ci][K - 1 - t] and pad K - 1 - P), its weights packed first by a CONVW kernel into a buffer of their own; and the
    weight gradient dW[co][ci][t] = sum over n, o of g[n][co][o] X[n][ci][o + t - P] */
+/* a strided conv's data gradient as S^3 phases (ufsm's parity decomposition): dx at S m + r along an axis takes the taps
+   t = S j + q (q = (r + P) mod S) from g at m + c - j (c = (r + P - q) / S), a stride-1 forward-form conv of g with the J
+   flipped taps W[S (J - 1 - s) + q] and pad J - 1 - c, O outputs. Phase r of axis d of conv t, 0 when the direct conv cannot
+   take it. */
+typedef struct { int64_t J, P, O, tap0; } dphase;
+static int conv_phase(const nt_node *t, const nt_node *W, int d, int r, dphase *f)
+{
+    const int64_t S = t->cv[d], K = W->shape[2 + d], P = t->cv[3 + d], D = t->shape[2 + d], q = (r + P) % S, c = (r + P - q) / S;
+    f->J = K > q ? (K - q + S - 1) / S : 0, f->P = f->J - 1 - c, f->O = (D - r + S - 1) / S, f->tap0 = S * (f->J - 1) + q;
+    return f->J >= 1 && f->J <= 3 && f->P >= 0 && f->P <= f->J - 1 && f->O >= 1;
+}
+static int conv_strided(const nt_node *t) { return t->cv[0] != 1 || t->cv[1] != 1 || t->cv[2] != 1; }
+/* a strided forward conv and its weight gradient as stride-1 direct convs on the input's space-to-depth (ufsm's stride-2 conv):
+   along an axis of stride 2 the input's phases q < Q = min(2, K) become channels (ci' = q Ci + ci, q over the axes x fastest),
+   x'[m] = x[2 m + q - P] (zero outside), J = ceil(K / 2) taps W'[j] = W[2 j + q] (zero past K), no pad, O + J - 1 positions.
+   An axis of stride 1 keeps its taps and pad. s2d_geo: the geometry dc[2], [4..6], [10..15] of conv t (input X, weights W). */
+static void s2d_geo(const nt_node *t, const nt_node *X, const nt_node *W, const nt_node *Y, int64_t dc[16], int64_t Q[3])
+{
+    dc[2] = X->shape[1];
+    for (int i = 0; i < 3; i++) {
+        const int64_t S = t->cv[i], K = W->shape[2 + i];
+        Q[i] = S == 1 ? 1 : K < S ? K : S;
+        dc[2] *= Q[i];
+        dc[10 + i] = S == 1 ? K : (K + S - 1) / S, dc[13 + i] = S == 1 ? t->cv[3 + i] : 0;
+        dc[4 + i] = S == 1 ? X->shape[2 + i] : Y->shape[2 + i] + dc[10 + i] - 1;
+    }
+}
+static int s2d_ok(const nt_node *t, const nt_node *W)
+{
+    const char *ns = getenv("NWC_NO_DCONV_STRIDE");
+    if (ns && strcmp(ns, "0")) return 0;
+    for (int i = 0; i < 3; i++) {
+        const int64_t S = t->cv[i], K = W->shape[2 + i];
+        if (S > 2 || t->cv[6 + i] != 1 || K > 3 || (S == 1 && t->cv[3 + i] > K - 1)) return 0;
+    }
+    return 1;
+}
+/* x' at the variables v (n, ci', z, y, x) of the kernel being built: the input of conv t through its space-to-depth */
+/* ci' = ci Q + q as (ci, q): the phases of a channel next to each other (a block's channels read whole lines of x; measured a
+   little faster than q Ci + ci) */
+static void s2d_split(xpool *x, int c, const int64_t Q[3], int *ci, int *q)
+{
+    const int64_t Qt = Q[0] * Q[1] * Q[2];
+    *ci = x_bin(x, B_DIV, c, x_ci(x, Qt)), *q = x_bin(x, B_MOD, c, x_ci(x, Qt));
+}
+static int s2d_x(lw *L, nt_node *t, const int *v, const int64_t Q[3])
+{
+    xpool *x = &L->k->p;
+    nt_node *X = t->in[0];
+    int j[5] = {v[0]}, q, ok = x_ci(x, 1);
+    s2d_split(x, v[1], Q, &j[1], &q);
+    for (int d = 2; d >= 0; d--) {
+        if (t->cv[d] == 1) { j[2 + d] = v[2 + d]; continue; }
+        const int qd = Q[d] > 1 ? x_bin(x, B_MOD, q, x_ci(x, Q[d])) : x_ci(x, 0);
+        q = x_bin(x, B_DIV, q, x_ci(x, Q[d]));
+        j[2 + d] = x_bin(x, B_SUB, x_bin(x, B_ADD, x_bin(x, B_MUL, v[2 + d], x_ci(x, t->cv[d])), qd), x_ci(x, t->cv[3 + d]));
+        ok = x_bin(x, B_AND, ok, x_bin(x, B_AND, x_bin(x, B_LT, x_ci(x, -1), j[2 + d]), x_bin(x, B_LT, j[2 + d], x_ci(x, X->shape[2 + d]))));
+    }
+    return x_sel(x, ok, expr(L, X, j, 0), zero_of(x, X));
+}
+
 static int dconv_ok(const lw *L, const nt_node *t)
 {
     const char *e = getenv("NWC_NO_DCONV"), *gm = getenv("NWC_GEMM");
@@ -427,6 +512,31 @@ static int dconv_ok(const lw *L, const nt_node *t)
     if (t->cv[10] != 3 || t->cv[9] != 1) return 0;
     if (L->sched & (t->op == OP_CONV_BWD_WEIGHT ? SC_GEMM_WG : SC_GEMM_FWD)) return 0;
     const nt_node *W = t->op == OP_CONV_BWD_WEIGHT ? t : t->in[1];
+    if (t->op != OP_CONV_BWD_WEIGHT && !getenv("NWC_DCONV_ANY")) {
+        /* too few voxel tiles to fill the device (a 1024 -> 160 conv at 8^3: 6 blocks, 46x its floor): the GEMM, which splits
+           k. Below 8 (256-voxel, 64-channel tiles; RTX PRO 6000: 4-20 within 4% on hecate96, resnet3d_ink at 8 the best of
+           16 and 30 by 8-20%); NWC_DCONV_MINTILES sets it */
+        const int64_t co = t->op == OP_CONV ? W->shape[0] : W->shape[1];
+        const char *mt = getenv("NWC_DCONV_MINTILES");
+        if (nwc_numel(t) / t->shape[1] / 256 * ((co + 63) / 64) < (mt ? atoi(mt) : 8)) return 0;
+    }
+    const char *ns = getenv("NWC_NO_DCONV_STRIDE");
+    if (t->op == OP_CONV_BWD_DATA && conv_strided(t) && !(ns && strcmp(ns, "0"))) {   /* the phases (stride 2 at most) */
+        for (int i = 0; i < 3; i++) {
+            if (t->cv[i] > 2 || t->cv[6 + i] != 1 || W->shape[2 + i] > 3) return 0;
+            for (int r = 0; r < t->cv[i]; r++) {
+                dphase f;
+                if (!conv_phase(t, W, i, r, &f)) return 0;
+            }
+        }
+        return 1;
+    }
+    if (conv_strided(t)) {   /* the space-to-depth (a weight gradient of 1^3 taps there: the GEMM, as below) */
+        if (!s2d_ok(t, W)) return 0;
+        int one = 1;
+        for (int i = 0; i < 3; i++) one &= (t->cv[i] == 1 ? W->shape[2 + i] : (W->shape[2 + i] + 1) / 2) == 1;
+        return !(t->op == OP_CONV_BWD_WEIGHT && one);
+    }
     for (int i = 0; i < 3; i++)
         if (t->cv[i] != 1 || t->cv[6 + i] != 1 || W->shape[2 + i] > 3 || t->cv[3 + i] > W->shape[2 + i] - 1) return 0;
     /* a 1^3 weight gradient is a plain GEMM (a convT's 1^3 conv to 8 Co channels: 64 -> 256 at 32^3 x 2 took 568 ms as a
@@ -436,6 +546,12 @@ static int dconv_ok(const lw *L, const nt_node *t)
 }
 
 static int dconv_fwd(const lw *L, const nt_node *t) { return (t->op == OP_CONV || t->op == OP_CONV_BWD_DATA) && dconv_ok(L, t); }
+/* a direct conv on f32 FMA (under NWC_GEMM=bf16): SC_FMA with 8 or fewer in or out channels, or its weights' format f32 (NWC_PREC) */
+static int conv_fma(const lw *L, const nt_node *t)
+{
+    const nt_node *X = t->in[0], *Y = t->op == OP_CONV_BWD_WEIGHT ? t->in[1] : t;
+    return t->a[5] == NWC_W_F32 || ((L->sched & SC_FMA) && (X->shape[1] <= 8 || Y->shape[1] <= 8));
+}
 
 /* ---- layout: a buffer only direct convs read, written by a kernel that handles it (an elementwise map, a direct conv's
    forward form), is stored channels-last with its channels padded to a multiple of 4: a conv stages it a channel run at a
@@ -582,41 +698,77 @@ static int staged_load(lw *L, kern *k, const int *v, const int64_t *dc)
     const int idx = x_bin(x, B_ADD, x_bin(x, B_MUL, pos, x_ci(x, q->cl)), v[1]);
     return idx == n.b ? found + 1 : 0;
 }
-static void dconv_kernel(lw *L, nt_node *t, nt_node *sy)
+/* a temporary buffer of its own; a kernel after the others, writing slot out (L->k) */
+static int new_slot(jprog *p, nt_dtype dt, int64_t n)
+{
+    p->slot = realloc(p->slot, (size_t)(p->nslot + 1) * sizeof *p->slot);
+    if (!p->slot) nwc_fail("out of memory");
+    p->slot[p->nslot] = (jslot){SB_TEMP, dt, n, nullptr, 0};
+    return p->nslot++;
+}
+static kern *new_kern(lw *L, int out)
+{
+    jprog *p = L->p;
+    p->k = realloc(p->k, (size_t)(p->nk + 1) * sizeof *p->k);
+    if (!p->k) nwc_fail("out of memory");
+    kern *k = L->k = &p->k[p->nk++];
+    memset(k, 0, sizeof *k);
+    k->out = out, k->p.prog = p, k->aux = -1;
+    return k;
+}
+/* one direct conv (and the CONVW kernel packing its weights) into L->k on: geometry dc, phase dph, the flipped taps of a data
+   gradient W[tap0 - S v]; sy the node whose statistics (and, a QUANT, whose stored format: kern qo) its
+   epilogue adds; Q (or null) the phases of a space-to-depth (s2d_geo) */
+static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], const int64_t dph[9], const int64_t tap0[3], const int64_t *Q, int xq)
 {
     jprog *p = L->p;
     const int wg = t->op == OP_CONV_BWD_WEIGHT, bd = t->op == OP_CONV_BWD_DATA;
     nt_node *X = t->in[0];
-    const nt_node *W = wg ? t : t->in[1], *Y = wg ? t->in[1] : t;
-    int64_t dc[16] = {wg, X->shape[0], X->shape[1], Y->shape[1]};
-    for (int i = 0; i < 3; i++) {
-        dc[4 + i] = X->shape[2 + i], dc[7 + i] = Y->shape[2 + i], dc[10 + i] = W->shape[2 + i];
-        dc[13 + i] = bd ? W->shape[2 + i] - 1 - t->cv[3 + i] : t->cv[3 + i];
-    }
     int v[10];
-    /* an input stored e4m3 meets weights the packing kernel rounds to e4m3 per 32 input channels (as bf16 rounds them), on the
-       block-scaled mma (NWC_GEMM=bf16; NWC_NO_MXMMA=1: dequantised to bf16) */
+    /* an input stored e4m3 (e2m1) meets weights the packing kernel rounds to e4m3 (e2m1) per 32 input channels, on the
+       block-scaled mma, dmx 1 (2); rounded so by the staging, dmx 3 (4) (NWC_GEMM=bf16; NWC_NO_MXMMA=1: dequantised to bf16) */
     const char *gm = getenv("NWC_GEMM"), *nm = getenv("NWC_NO_MXMMA");
     const int xs = L->slot[X->lix - 1];
     /* SC_FMA: a conv with a tiny channel count (a stem, a head) wastes most of a bf16 mma's 16 channels: f32 FMA instead */
-    const int fma = (L->sched & SC_FMA) && gm && !strcmp(gm, "bf16") && !strcmp(mcuda_backend(), "gpu") && (dc[2] <= 8 || dc[3] <= 8);
+    const int fma = conv_fma(L, t) && gm && !strcmp(gm, "bf16") && !strcmp(mcuda_backend(), "gpu");
     const int sdt = xs >= 0 ? (int)p->slot[xs].dt : 0;   /* (e2m1 widened to e4m3 in staging: 2) */
-    const int sq = !wg && L->sq[X->lix - 1];   /* (the staging rounds it: 3 e4m3, 4 e2m1) */
+    const int sq = !wg && L->sq[X->lix - 1];   /* (the staging rounds it: 3 e4m3, 4 e2m1; never strided: lower sq) */
+    /* (a space-to-depth's staging decodes its input, dmx 0) */
     const int dmx = sq ? 3 + (X->a[0] == NT_FMT_MX4)
-                    : !fma && !wg && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) &&
+                    : !fma && !wg && !Q && t->a[5] != NWC_W_BF16 && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) && nwc_gpu_has(GPU_F8MMA) &&
                             (sdt == ST_MX8 || (sdt == ST_MX4 && p->slot[xs].cl % 8 == 0)) ? 1 + (sdt == ST_MX4) : 0;
+    /* weights 2:4 along the input channels (nt_sparse24): the sparse mma (NWC_NO_SPMMA=1: dense). (At 16 input channels or
+       fewer its 32-channel steps would be half padding; the data gradient's weights are 2:4 along its output channels) */
+    const char *ns = getenv("NWC_NO_SPMMA");
+    const int dsp = !wg && !bd && !Q && t->a[0] == 1 && !fma && !dmx && gm && !strcmp(gm, "bf16") && !(ns && strcmp(ns, "0")) && dc[2] > 16;
+    /* SC_DIRECT: a forward-form conv Winograd could take (conv_cu.c: bf16, 3^3, not block-scaled) stays on the direct plans */
+    const int dir = !wg && (L->sched & SC_DIRECT) && gm && !strcmp(gm, "bf16") && !fma && !dmx && dc[10] == 3 && dc[11] == 3 && dc[12] == 3;
     if (!wg) {   /* this kernel packs the weights into a buffer of their own; the conv follows */
         kern *k = L->k;
-        k->kind = K_CONVW, k->dmx = dmx, k->dfma = fma;
-        memcpy(k->dc, dc, sizeof dc);
+        k->kind = K_CONVW, k->dmx = dmx, k->dfma = fma, k->w8 = t->a[5] == NWC_W_E4M3, k->dsp = dsp, k->wino = dir;
+        memcpy(k->dc, dc, sizeof k->dc);
         const int64_t ext[5] = {dc[3], dc[2], dc[10], dc[11], dc[12]};
         for (int d = 0; d < 5; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
         int iw[5] = {v[0], v[1], v[2], v[3], v[4]};
         if (bd) {
             iw[0] = v[1], iw[1] = v[0];
-            for (int d = 0; d < 3; d++) iw[2 + d] = x_bin(&k->p, B_SUB, x_ci(&k->p, dc[10 + d] - 1), v[2 + d]);
+            for (int d = 0; d < 3; d++)
+                iw[2 + d] = x_bin(&k->p, B_SUB, x_ci(&k->p, tap0[d]), t->cv[d] > 1 ? x_bin(&k->p, B_MUL, v[2 + d], x_ci(&k->p, t->cv[d])) : v[2 + d]);
         }
-        k->root = expr(L, t->in[1], iw, 0);
+        int ok = x_ci(&k->p, 1);
+        if (Q) {   /* W'[co][q Ci + ci][j] = W[co][ci][2 j + q], zero past the taps */
+            xpool *x = &k->p;
+            int q;
+            s2d_split(x, v[1], Q, &iw[1], &q);
+            for (int d = 2; d >= 0; d--) {
+                if (t->cv[d] == 1) continue;
+                const int qd = Q[d] > 1 ? x_bin(x, B_MOD, q, x_ci(x, Q[d])) : x_ci(x, 0);
+                q = x_bin(x, B_DIV, q, x_ci(x, Q[d]));
+                iw[2 + d] = x_bin(x, B_ADD, x_bin(x, B_MUL, v[2 + d], x_ci(x, t->cv[d])), qd);
+                ok = x_bin(x, B_AND, ok, x_bin(x, B_LT, iw[2 + d], x_ci(x, t->in[1]->shape[2 + d])));
+            }
+        }
+        k->root = x_sel(&k->p, ok, expr(L, t->in[1], iw, 0), x_cf(&k->p, 0));
         nt_dtype wdt;
         const int64_t wn = nwc_conv_wsize(k, &wdt);
         p->slot = realloc(p->slot, (size_t)(p->nslot + 1) * sizeof *p->slot);
@@ -631,14 +783,31 @@ static void dconv_kernel(lw *L, nt_node *t, nt_node *sy)
         c->out = out, c->p.prog = p, c->aux = ws;
     }
     kern *k = L->k;
-    k->kind = K_CONV, k->dmx = dmx, k->dfma = fma;
-    memcpy(k->dc, dc, sizeof dc);
+    k->kind = K_CONV, k->dmx = dmx, k->dfma = fma, k->w8 = t->a[5] == NWC_W_E4M3, k->dsp = dsp, k->wino = dir;
+    memcpy(k->dc, dc, sizeof k->dc);
+    memcpy(k->dph, dph, sizeof k->dph);
     const int64_t ext[10] = {dc[1], dc[2], dc[4], dc[5], dc[6], dc[1], dc[3], dc[7], dc[8], dc[9]};
     for (int d = 0; d < 10; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
-    k->ga = expr(L, sq ? X->in[0] : X, v, 0);
+    if (xq >= 0) {   /* x' materialized: [N][Ci'][M] */
+        int f = v[0];
+        for (int d = 1; d < 5; d++) f = x_bin(&k->p, B_ADD, x_bin(&k->p, B_MUL, f, x_ci(&k->p, dc[d == 1 ? 2 : 2 + d])), v[d]);
+        k->ga = x_load(&k->p, xq, f);
+    } else k->ga = Q ? s2d_x(L, t, v, Q) : expr(L, sq ? X->in[0] : X, v, 0);
     if (sq) k->sxl = staged_load(L, k, v, dc), k->sqseed = (uint64_t)X->a[2];
+    if (sy != t && sy->op == OP_QUANT) k->qo = (int)p->slot[k->out].dt, k->qseed = (uint64_t)sy->a[2];   /* (each phase's) */
+    if (Q) {   /* the roofline's multiply-adds: the strided conv's own (not the space-to-depth's zero taps) */
+        k->s2d = 1;
+        k->tmacs = (double)dc[1] * (double)nwc_numel(wg ? t : t->in[1]) * (double)(dc[7] * dc[8] * dc[9]);
+    }
     if (wg) k->gbx = expr(L, t->in[1], v + 5, 0);
-    if (wg) return;
+    if (wg || dph[0]) return;
+    /* block sparsity (nt_sparse_begin): the mask's buffer, if it has one, row-major f32, and the conv's one user the masking MUL */
+    if (mask_ok(L, t)) {
+        const int ms = L->slot[t->smask->lix - 1];
+        k->msk = ms + 1;
+        for (int a = 0; a < 3; a++) k->mblk[a] = t->sblk[a], k->mnb[a] = t->smask->shape[2 + a];
+        x_load(&k->p, ms, x_ci(&k->p, 0));   /* (an argument of the kernel) */
+    }
     kern *cw = &p->k[p->nk - 2];
     for (int i = 0; i < L->g.n; i++)
         if (L->stat_of[i] == sy->lix - 1) {
@@ -652,6 +821,69 @@ static void dconv_kernel(lw *L, nt_node *t, nt_node *sy)
                 cw->sts[cw->nst++] = ss, x_load(&cw->p, ss, x_ci(&cw->p, 0));
             }
         }
+}
+static void dconv_kernel(lw *L, nt_node *t, nt_node *sy)
+{
+    jprog *p = L->p;
+    const int wg = t->op == OP_CONV_BWD_WEIGHT, bd = t->op == OP_CONV_BWD_DATA, out = L->k->out;
+    const nt_node *X = t->in[0], *W = wg ? t : t->in[1], *Y = wg ? t->in[1] : t;
+    if (conv_strided(t) && !bd) {   /* the space-to-depth: forward, or the weight gradient into W' then gathered to W */
+        int64_t dc[16] = {wg, X->shape[0], 0, Y->shape[1], 0, 0, 0, Y->shape[2], Y->shape[3], Y->shape[4]}, dph[9] = {0}, tap0[3] = {0}, Q[3];
+        s2d_geo(t, X, W, Y, dc, Q);
+        if (!wg) {   /* (x' through the expression: as fast as a plain input here) */
+            dconv_one(L, t, sy, dc, dph, tap0, Q, -1);
+            return;
+        }
+        /* x' materialized first (its expression in the weight gradient's staging, 50 integer operations an element, ran 2x
+           slower than the copy and a plain staging), W' into a buffer of its own */
+        const int64_t xshape[5] = {dc[1], dc[2], dc[4], dc[5], dc[6]};
+        const int xq = new_slot(p, NT_F32, xshape[0] * xshape[1] * xshape[2] * xshape[3] * xshape[4]);
+        const int ws = new_slot(p, NT_F32, dc[3] * dc[2] * dc[10] * dc[11] * dc[12]);
+        kern *m = L->k;
+        m->out = xq, m->kind = K_MAP, m->rank = 5;
+        memcpy(m->shape, xshape, sizeof xshape);
+        var_ext(m);
+        int v[5], q = x_ci(&m->p, 0), j[3];
+        for (int d = 0; d < 5; d++) v[d] = x_var(&m->p, d);
+        m->root = s2d_x(L, t, v, Q);
+        new_kern(L, ws);
+        dconv_one(L, t, sy, dc, dph, tap0, Q, xq);
+        kern *g = new_kern(L, out);
+        g->kind = K_MAP, g->rank = t->rank;
+        memcpy(g->shape, t->shape, sizeof g->shape);
+        var_ext(g);
+        xpool *x = &g->p;
+        q = x_ci(x, 0);
+        for (int d = 0; d < 5; d++) v[d] = x_var(x, d);
+        for (int d = 0; d < 3; d++) {   /* tap w = 2 j + q along a strided axis */
+            const int S = t->cv[d];
+            j[d] = S == 1 ? v[2 + d] : x_bin(x, B_DIV, v[2 + d], x_ci(x, S));
+            if (S > 1 && Q[d] > 1) q = x_bin(x, B_ADD, x_bin(x, B_MUL, q, x_ci(x, Q[d])), x_bin(x, B_MOD, v[2 + d], x_ci(x, S)));
+        }
+        int f = x_bin(x, B_ADD, x_bin(x, B_MUL, v[0], x_ci(x, dc[2])), x_bin(x, B_ADD, x_bin(x, B_MUL, v[1], x_ci(x, Q[0] * Q[1] * Q[2])), q));
+        for (int d = 0; d < 3; d++) f = x_bin(x, B_ADD, x_bin(x, B_MUL, f, x_ci(x, dc[10 + d])), j[d]);
+        g->root = x_load(x, ws, f);
+        return;
+    }
+    const int phased = bd && conv_strided(t), nph = phased ? (int)(t->cv[0] * t->cv[1] * t->cv[2]) : 1;
+    for (int ph = 0; ph < nph; ph++) {
+        int64_t dc[16] = {wg, X->shape[0], X->shape[1], Y->shape[1]}, dph[9] = {0}, tap0[3];
+        for (int i = 0; i < 3; i++) {
+            dc[4 + i] = X->shape[2 + i], dc[7 + i] = Y->shape[2 + i], dc[10 + i] = W->shape[2 + i];
+            dc[13 + i] = bd ? W->shape[2 + i] - 1 - t->cv[3 + i] : t->cv[3 + i];
+            tap0[i] = W->shape[2 + i] - 1;
+        }
+        for (int a = 2, rest = ph; phased && a >= 0; a--) {   /* phase ph: its offset r along z, y, x (x fastest) */
+            const int S = t->cv[a], r = rest % S;
+            rest /= S;
+            dphase f;
+            conv_phase(t, W, a, r, &f);
+            dc[7 + a] = f.O, dc[10 + a] = f.J, dc[13 + a] = f.P, tap0[a] = f.tap0;
+            dph[a] = S, dph[3 + a] = r, dph[6 + a] = Y->shape[2 + a];
+        }
+        if (ph) new_kern(L, out);   /* the next phase: its own CONVW and conv, writing the same output */
+        dconv_one(L, t, sy, dc, dph, tap0, nullptr, -1);
+    }
 }
 
 /* ---- group statistics in a direct conv's epilogue ----
@@ -689,7 +921,10 @@ static int stat_ok(const lw *L, const nt_node *t, const nt_node *y, const nt_nod
 static nt_node *stat_conv(const lw *L, nt_node *t, int depth)
 {
     if (depth > 64) return nullptr;
-    if (L->slot[t->lix - 1] >= 0) return !is_leaf(t) && (dconv_fwd(L, t) || L->fq[t->lix - 1]) ? t : nullptr;
+    if (L->slot[t->lix - 1] >= 0) {   /* (a strided data gradient's phases add no statistics) */
+        const nt_node *c = L->fq[t->lix - 1] ? t->in[0] : t;
+        return !is_leaf(t) && (dconv_fwd(L, t) || L->fq[t->lix - 1]) && !(c->op == OP_CONV_BWD_DATA && conv_strided(c)) ? t : nullptr;
+    }
     if (!is_elem(t->op) && t->op != OP_RESHAPE) return nullptr;
     for (int k = 0; k < t->nin; k++) {
         nt_node *y = stat_conv(L, t->in[k], depth + 1);
@@ -836,15 +1071,29 @@ static void ksplit_taps(xpool *x, int f, const int64_t *e, int nd, int *c)
     for (int i = 0; i < nd; i++) c[1 + i] = r[i];
 }
 
+/* a matmul operand the same for every batch index: an expand of something of extent 1 along each batch axis */
+static int mm_bcast(const nt_node *a, int R)
+{
+    if (a->op != OP_EXPAND) return 0;
+    for (int d = 0; d < R - 2; d++)
+        if (a->in[0]->shape[d] != 1) return 0;
+    return 1;
+}
 static void gemm_kernel(lw *L, nt_node *t)
 {
     kern *k = L->k;
     xpool *x = &k->p;
     k->kind = K_GEMM;
     const int gpu = L->p->backend == BK_GPU;
+    int fold = 0;   /* a batched matmul whose B (A) is the same for every batch: one GEMM with the batch folded into m (n) */
     if (t->op == OP_MATMUL) {
         const int R = t->rank;
         k->gb = prodd(t->shape, 0, R - 2), k->gm = t->shape[R - 2], k->gn = t->shape[R - 1], k->gk = t->in[0]->shape[R - 1];
+        const char *ef = getenv("NWC_NO_BFOLD");
+        if (k->gb > 1 && !(ef && strcmp(ef, "0"))) {
+            if (mm_bcast(t->in[1], R)) fold = 1, k->gm *= k->gb, k->gb = 1;
+            else if (mm_bcast(t->in[0], R)) fold = 2, k->gn *= k->gb, k->gb = 1;
+        }
     } else {
         const int nd = t->cv[10], G = t->cv[9];
         const nt_node *W = t->op == OP_CONV_BWD_WEIGHT ? t : t->in[1];
@@ -862,9 +1111,12 @@ static void gemm_kernel(lw *L, nt_node *t)
     int ia[NT_MAXDIM], ib[NT_MAXDIM], io[NT_MAXDIM];
     if (t->op == OP_MATMUL) {
         const int R = t->rank;
-        split(x, vb, t->shape, R - 2, io);
+        const int64_t M = t->shape[R - 2], N = t->shape[R - 1];
+        const int bi = fold == 1 ? x_bin(x, B_DIV, vm, x_ci(x, M)) : fold == 2 ? x_bin(x, B_DIV, vn, x_ci(x, N)) : vb;
+        const int mi = fold == 1 ? x_bin(x, B_MOD, vm, x_ci(x, M)) : vm, ni = fold == 2 ? x_bin(x, B_MOD, vn, x_ci(x, N)) : vn;
+        split(x, bi, t->shape, R - 2, io);
         for (int d = 0; d < R - 2; d++) ia[d] = ib[d] = io[d];
-        ia[R - 2] = vm, ia[R - 1] = vk, ib[R - 2] = vk, ib[R - 1] = vn, io[R - 2] = vm, io[R - 1] = vn;
+        ia[R - 2] = mi, ia[R - 1] = vk, ib[R - 2] = vk, ib[R - 1] = ni, io[R - 2] = mi, io[R - 1] = ni;
         k->ga = expr(L, t->in[0], ia, 0), k->gbx = expr(L, t->in[1], ib, 0), k->gout = flat_of(x, io, t);
         return;
     }
@@ -949,6 +1201,97 @@ static void qst_kernel(lw *L, nt_node *t)
     k->dc[0] = t->a[0], k->dc[1] = t->a[2], k->dc[2] = C, k->dc[3] = S;
 }
 
+/* attention: the operands' expressions at (batch entry, row, column); the batch entry split over the leading axes */
+static void attn_kernel(lw *L, nt_node *t)
+{
+    kern *k = L->k;
+    xpool *x = &k->p;
+    const int bwd = t->op == OP_ATTN_BWD;
+    nt_node *f = bwd ? t->in[3] : t;
+    const int r = f->rank;
+    const int64_t Sq = f->shape[r - 2], D = f->in[0]->shape[r - 1], Sk = f->in[1]->shape[r - 2], Dv = f->in[2]->shape[r - 1];
+    const int64_t B = prodd(f->shape, 0, r - 2);
+    k->kind = K_ATTN, k->rank = 1;
+    k->shape[0] = bwd ? B * (Sq + Sk) : B * Sq;
+    /* the fp8 forward: NWC_ATTN_FP8=1, or by default under NWC_ACT=fp8 (NWC_ATTN_FP8=0: bf16) */
+    const char *a8 = getenv("NWC_ATTN_FP8");
+    const char *act = getenv("NWC_ACT");
+    const int f8 = bwd ? 0 : a8 && *a8 ? 2 * !strcmp(a8, "1") : act && !strcmp(act, "fp8");
+    const int64_t dc[9] = {B, Sq, Sk, D, Dv, f->a[0], f->a[1], bwd, f8};
+    memcpy(k->dc, dc, sizeof dc);
+    const int64_t ext[5] = {B, Sq, Sk, D, Dv};
+    int v[5], bi[NT_MAXDIM], ix[NT_MAXDIM];
+    for (int d = 0; d < 5; d++) k->p.vext[d] = ext[d], v[d] = x_var(x, d);
+    split(x, v[0], f->shape, r - 2, bi);
+    memcpy(ix, bi, sizeof ix);
+#define AT(n, node, a, b) (ix[r - 2] = (a), ix[r - 1] = (b), k->at[n] = expr(L, (node), ix, 0))
+    for (int i = 0; i < 7; i++) k->at[i] = -1;
+    AT(0, f->in[0], v[1], v[3]);
+    AT(1, f->in[1], v[2], v[3]);
+    AT(2, f->in[2], v[2], v[4]);
+    if (f->a[2]) AT(3, f->in[3], v[1], v[2]);
+    if (bwd) {
+        AT(4, f, v[1], v[4]);
+        AT(5, f, v[1], x_ci(x, Dv));
+        AT(6, t->in[4], v[1], v[4]);
+    }
+#undef AT
+}
+
+/* a depthwise conv (one input and one output channel a group: MedNeXt's) is a map over its taps, not a batch of 1-row GEMMs
+   (gemm 1 x DHW x 27 b C ran 35-226x its floor); NWC_DW_GEMM=1 keeps the GEMM */
+static int conv_depthwise(const nt_node *t)
+{
+    const char *e = getenv("NWC_DW_GEMM");
+    if (t->op < OP_CONV || t->cv[9] < 2 || (e && strcmp(e, "0"))) return 0;
+    const nt_node *W = t->op == OP_CONV_BWD_WEIGHT ? t : t->in[1];
+    return W->shape[1] == 1 && W->shape[0] == t->cv[9];
+}
+
+/* GPU: a depthwise conv's forward or data gradient (stride 1, same size) as a tiled stencil (emit.c emit_dw) instead of a
+   map over the taps (ran 7-16x its floor in MedNeXt); its weight gradient (3^3 taps at most) as the same tiles, each adding
+   its taps' sums into the output (a block reduction over the voxels re-read the input for every tap: 10-18x its floor).
+   NWC_NO_DW=1 keeps the maps */
+static void dw_setup(lw *L, nt_node *t)
+{
+    const char *e = getenv("NWC_NO_DW");
+    if (L->p->backend != BK_GPU || (e && strcmp(e, "0")) || !conv_depthwise(t) || t->cv[10] != 3 || L->p->slot[L->k->out].cl) return;
+    const int bd = t->op == OP_CONV_BWD_DATA, wg = t->op == OP_CONV_BWD_WEIGHT;
+    nt_node *X = t->in[0], *W = wg ? t : t->in[1], *Y = wg ? t->in[1] : t;
+    for (int i = 0; i < 3; i++)
+        if (t->cv[i] != 1 || t->cv[6 + i] != 1 || W->shape[2 + i] > (wg ? 3 : 7) || X->shape[2 + i] != Y->shape[2 + i]) return;
+    kern *k = L->k;
+    xpool *x = &k->p;
+    k->dw = wg ? 2 : 1;
+    k->dc[1] = Y->shape[0], k->dc[2] = Y->shape[1];
+    for (int i = 0; i < 3; i++)
+        k->dc[7 + i] = Y->shape[2 + i], k->dc[10 + i] = W->shape[2 + i], k->dc[13 + i] = bd ? W->shape[2 + i] - 1 - t->cv[3 + i] : t->cv[3 + i];
+    int v[5], iw[5];
+    for (int d = 0; d < 5; d++) v[d] = x_var(x, d);
+    if (wg) {   /* x and the output gradient at (n, c, z, y, x): the map's variables 5, 0, 6..8 (their extents) */
+        const int u[5] = {x_var(x, 5), v[0], x_var(x, 6), x_var(x, 7), x_var(x, 8)};
+        k->ga = expr(L, X, u, 0), k->gbx = expr(L, t->in[1], u, 0);
+        return;
+    }
+    k->ga = expr(L, X, v, 0);
+    iw[0] = v[1], iw[1] = x_ci(x, 0);
+    for (int i = 0; i < 3; i++) {
+        const int tv = x_var(x, 6 + i);
+        iw[2 + i] = bd ? x_bin(x, B_SUB, x_ci(x, W->shape[2 + i] - 1), tv) : tv;
+    }
+    k->gbx = expr(L, W, iw, 0);
+}
+
+/* a matmul of tiny matrices (both sides 16 or less, or k 8 or less: hecate96's 2 x 4 x 2 a batch of 65536 ran 300x its floor in
+   64-row GEMM tiles): a map, a thread an output; NWC_TINY_GEMM=1 keeps the GEMM */
+static int mm_tiny(const nt_node *t)
+{
+    const char *e = getenv("NWC_TINY_GEMM");
+    if (t->op != OP_MATMUL || (e && strcmp(e, "0"))) return 0;
+    const int64_t M = t->shape[t->rank - 2], N = t->shape[t->rank - 1], K = t->in[0]->shape[t->rank - 1];
+    return (M <= 16 && N <= 16 && (K <= 256 || nwc_numel(t) <= 4096)) || K <= 8;   /* (a long k over many outputs: the GEMM) */
+}
+
 static void build_kernel(lw *L, nt_node *t, int out)
 {
     jprog *p = L->p;
@@ -981,13 +1324,14 @@ static void build_kernel(lw *L, nt_node *t, int out)
             dconv_kernel(L, t, t);
             break;
         }
-        if (t->dt == NT_F32 && !getenv("NWC_NO_GEMM")) {
+        if (t->dt == NT_F32 && !getenv("NWC_NO_GEMM") && !conv_depthwise(t) && !mm_tiny(t)) {
             gemm_kernel(L, t);
             break;
         }
         if (t->op != OP_MATMUL) {
             k->kind = K_MAP;
             conv_kernel(L, t);
+            dw_setup(L, t);
             break;
         }
         {
@@ -1002,6 +1346,7 @@ static void build_kernel(lw *L, nt_node *t, int out)
         k->root = x_bin(x, B_MUL, expr(L, t->in[0], ia, 0), expr(L, t->in[1], ib, 0));
         break;
         }
+    case OP_ATTN: case OP_ATTN_BWD: attn_kernel(L, t); break;
     case OP_SCATTER_ADD: {
         nt_node *idx = t->in[0];
         k->kind = K_SCATTER, k->rank = idx->rank;
@@ -1015,7 +1360,6 @@ static void build_kernel(lw *L, nt_node *t, int out)
     case OP_QUANT:
         if (is_qst(t) && L->fq[t->lix - 1]) {   /* the conv's epilogue stores it */
             dconv_kernel(L, t->in[0], t);
-            L->k->qo = (int)p->slot[out].dt, L->k->qseed = (uint64_t)t->a[2];
             break;
         }
         if (is_qst(t)) {
@@ -1140,9 +1484,13 @@ static void roofline(jprog *p)
         for (int s = 0; s < ns; s++) b += (double)nwc_slot_bytes(&p->slot[sl[s]]);
         k->rbytes = b;
         if (k->kind == K_GEMM) k->rmacs = (double)k->gb * (double)k->gm * (double)k->gn * (double)k->gk;
+        else if (k->kind == K_ATTN)   /* q k^T and p v (backward: those again and dP, dQ, dK, dV) */
+            k->rmacs = (double)k->dc[0] * (double)k->dc[1] * (double)k->dc[2] * (double)(k->dc[3] + k->dc[4]) * (k->dc[7] ? 2.5 : 1) *
+                       (k->dc[5] ? 0.5 : 1);
         else if (k->kind == K_CONV) {   /* N * Ci * Co * output voxels * taps */
             k->rmacs = (double)k->dc[1] * (double)k->dc[2] * (double)k->dc[3];
             for (int d = 0; d < 3; d++) k->rmacs *= (double)k->dc[7 + d] * (double)k->dc[10 + d];
+            if (k->tmacs > 0) k->rmacs = k->tmacs;
             k->rbf = nwc_conv_bf(k);
         }
     }
@@ -1362,10 +1710,10 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         const int on = backend == BK_GPU && !(qe && strcmp(qe, "0")) && gm && !strcmp(gm, "bf16");
         for (int i = 0; on && i < n; i++) {
             nt_node *t = L.g.list[i], *y = t->nin ? t->in[0] : nullptr;
-            if (!is_qst(t) || is_leaf(y) || !dconv_fwd(&L, y) || L.g.users[y->lix - 1] != 1 || y->rank != 5) continue;
+            if (!is_qst(t) || is_leaf(y) || !dconv_fwd(&L, y) || conv_strided(y) || L.g.users[y->lix - 1] != 1 || y->rank != 5) continue;
             int root = 0;
             for (int r = 0; r < nr; r++) root |= roots[r] == y;
-            if (root || ((L.sched & SC_FMA) && (y->in[0]->shape[1] <= 8 || y->shape[1] <= 8))) continue;
+            if (root || conv_fma(&L, y)) continue;
             L.fq[i] = 1, mat[y->lix - 1] = 0;
         }
     }
@@ -1374,7 +1722,8 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     L.sq = calloc((size_t)n, 1);
     {
         const char *nm = getenv("NWC_NO_MXMMA"), *gm = getenv("NWC_GEMM");
-        const int on = backend == BK_GPU && !(nm && strcmp(nm, "0")) && gm && !strcmp(gm, "bf16");
+        /* (an e4m3 mma: block-scaled on sm_120a, plain on Ada; none before sm_89) */
+        const int on = backend == BK_GPU && !(nm && strcmp(nm, "0")) && gm && !strcmp(gm, "bf16") && nwc_gpu_has(GPU_F8MMA);
         for (int i = 0; on && i < n; i++) {
             nt_node *t = L.g.list[i];
             if (!is_qst(t) || t->a[3] != 2 || t->rank != 5 || (t->a[0] != NT_FMT_MX8 && t->a[0] != NT_FMT_MX4)) continue;
@@ -1387,8 +1736,8 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
                 for (int k = 0; k < u->nin; k++)
                     if (u->in[k] == t) {
                         nu++;
-                        ok &= k == 0 && (u->op == OP_CONV || u->op == OP_CONV_BWD_DATA) && dconv_ok(&L, u) &&
-                              !((L.sched & SC_FMA) && (u->in[0]->shape[1] <= 8 || u->shape[1] <= 8));
+                        ok &= k == 0 && (u->op == OP_CONV || u->op == OP_CONV_BWD_DATA) && dconv_ok(&L, u) && !conv_strided(u) && !conv_fma(&L, u) &&
+                              u->a[5] != NWC_W_BF16;
                     }
             }
             if (ok && nu == L.g.users[i]) L.sq[i] = 1, mat[i] = 0;

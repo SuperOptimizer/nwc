@@ -14,7 +14,7 @@ Matmul and the convolutions (forward, data and weight gradients) are one implici
 expressions read in place (no im2col buffer). CPU: packed panels and an AVX2 5x16 microkernel, split-K when the output
 is small. GPU: shared-memory tiles in f32 or on the tensor cores, picked by `NWC_GEMM=f32|tf32|bf16`; each GEMM's tile
 is chosen by timing the candidates on the device, once per kernel and device, kept in `<cache>/tune` (`NWC_TUNE=0`: a
-heuristic instead, `NWC_TUNE_VERBOSE=1`: report). `NWC_PROFILE=1` times every kernel (on the GPU by CUDA events around its launch) and prints the totals at exit (the largest 25, `NWC_PROFILE_TOP=n`: n). Each line also carries the kernel's DRAM bytes (every slot it reads or writes once, by dtype) and multiply-adds, recorded at
+heuristic instead, `NWC_TUNE_VERBOSE=1`: report). `NWC_PROFILE=1` times every kernel (on the GPU by CUDA events around its launch) and prints the totals at exit (`NWC_PROFILE=min`: each kernel's fastest run, for a shared GPU; the largest 25, `NWC_PROFILE_TOP=n`: n). Each line also carries the kernel's DRAM bytes (every slot it reads or writes once, by dtype) and multiply-adds, recorded at
 lowering, and on the GPU its roofline floor: max(bytes / bandwidth, MACs / tensor rate) and measured / floor. Bandwidth is the
 device's memory clock x 2 x bus width; the tensor rate is SMs x clock x 256 MAC (bf16 mma, f32 accumulate) or 128 (tf32, f32 FMA)
 per SM per clock (sm_120). The clock and the bandwidth are measured, not the driver's (WSL reports the base clock): once per device a calibration kernel
@@ -58,6 +58,56 @@ weight gradient 5.59 -> 4.21, fp8 forward / data gradient 0.65 -> 0.35 (block-sc
 registers it spills), bf16 forward 0.99 -> 0.97; f32 forward unchanged. The 2-stage ring rarely beat a single stage with two
 blocks an SM (the tuner keeps it as a choice), so producer / consumer warp specialisation was not pursued.
 
+Winograd convs (`src/conv_cu.c` `emit_fwd_wino2`, `emit_pack_wino`; bf16 only, the forward form: forward conv and data
+gradient of 3^3 convs not on the block-scaled mma). F(2x2, 3x3) in y and x with the three z taps direct: per output 12
+multiplies, not 27. A block owns TZ x 8 x 8 outputs (TZ x 16 columns: an output z and a 2x2 tile) and BM output channels. Per
+chunk of 16 (or 32) input channels the halo is staged exactly as the direct conv stages it (the operand's fused expression
+evaluated on the way), every input z-slice of it is transformed once, V = B^T d B in f32 to bf16 V[point][z][tile][channel]
+in shared memory (16-byte chunks of a row swizzled for ldmatrix), and the 16 point-wise products, each summed over the 3 z
+taps, are m16n8k16 mma with U = G g G^T (per z tap) as the A operand, packed by the CONVW kernel (48 taps instead of 27, the
+buffer sized for either layout). A^T is folded in after every chunk: along x by the accumulator chain itself (D = A B + C:
+m1 seeds both outputs, U negated at c = 3, then one add each), along y by adds into 4 sums per (co, column); the epilogue
+stores the sums and adds the group-norm statistics as the direct conv's does. Variant parameters as the direct conv's
+(dv[0] TZ, [2] CK, [6] BM, [1] warps along m, [5] warps, [3] stages: the next chunk's halo staged during the products, [4]
+blocks an SM, [7] staging batch) plus dv[8]: 1 direct, 2 Winograd, 0 the default (Winograd at 64+ channels in and out). The
+tuner times direct and Winograd as one parameter of its search, per kernel and device; `NWC_WINO=0` takes Winograd out of the
+default and the tuner, `=1` makes it the default for every eligible conv; the schedule search's `SC_DIRECT` bit lowers a step
+with no Winograd convs where the default would use them. A weight-gradient Winograd was not written: the forward form did
+not win by enough to expect it (its products would be per tile pair, accumulated over all voxels).
+
+Accuracy (`nwc test wino_accuracy`, random inputs, He-scaled weights, against the f64 reference): relative RMS error 4.4e-3
+for the forward conv and the data gradient at 16-256 input channels, 1.9x the direct bf16 conv's 2.3e-3, flat in the channel
+count (V is a sum of 4 inputs and U of 9 weights / 4, each rounded to bf16 once). A full 3D F(2,3) (4^3 tiles, 8 multiplies
+an output) was written first: 2.4x the direct conv's error, and slower than the 2D form (its fold of 64 points into 8
+outputs after every chunk and its 64-point transform cost more than the multiplies saved: 8.5 vs 8.0 ms below). fp8 operands
+(U, V in e4m3) were not tried: V's range is the input's x4 and U's x2.25, and a 2x error at bf16 suggests e4m3 (3 mantissa
+bits, the direct fp8 path's error ~1e-2) would be around 2-3e-2.
+
+Kernel ms (`NWC_PROFILE=1`, `CONVBENCH_C=.. CONVBENCH_M=..`, convbench's batch-1 3^3 pad-1 C -> C convs, tuned, forlindesk2's
+RTX 5060 Ti GPU 0, 36 SMs, bf16 26.4 TMAC/s measured peak), direct (`NWC_WINO=0`) vs the tuner's pick with Winograd eligible:
+
+| shape | fwd direct | fwd Winograd | dgrad direct | dgrad Winograd |
+|---|---|---|---|---|
+| 128^3 x 16 | 1.23 | (direct kept) | 1.23 | 1.29 |
+| 128^3 x 32 | 2.72 | (direct kept) | 2.73 | (direct kept) |
+| 128^3 x 64 | 9.75 | 8.06 | 9.73 | 8.06 |
+| 64^3 x 128 | 4.87 | 3.74 | 4.88 | 3.76 |
+
+At 128^3 x 64 the direct conv runs at 89% of the tensor rate; Winograd's products alone would take 3.9 ms, but the kernel
+spends 8: ncu (through a host harness that loads the kernel's PTX: nwc's static binaries are not instrumentable) shows the
+tensor pipe 55-62% busy, stalls on the U fragments' global loads (each warp's A operand straight from L2, reused by only its
+2-4 column tiles: 0.06 B per multiply-add from L2) and the phases (staging, transform, products) serialised by barriers at
+1-2 blocks an SM. A double-buffered halo at TZ = 4 (one block an SM, 97 KB) did not beat two single-stage blocks. What would
+help next: U staged in shared memory per point group by cp.async (96 KB a chunk at BM 64: does not fit with the halo and V),
+or a producer warp group staging the halo while the others multiply.
+
+Per-net steps (netbench, min ms, `NWC_GEMM=bf16`, untuned and no schedule search so only the default differs, same GPU),
+direct only (`NWC_WINO=0`) -> the Winograd default: ufsm_tiny train 125.2 -> 122.2, infer 26.3 -> 23.9; restore 129.3 ->
+127.8, 25.0 -> 25.2; wind96 297.5 -> 299.9, 59.7 -> 58.8; papyrus 1037 -> 1038, 219.2 -> 219.2; vesuvius_ps128 778.9 -> 781.4,
+128.6 -> 129.6. Within noise except ufsm_tiny: these nets spend their time in convs of 32 channels or fewer, the
+implicit GEMM stems and the weight gradients; vesuvius_ps128's 64+-channel convs (about 30% of its inference) run at the
+direct conv's MAC floor under Winograd, but its direct convs at 64^3 and below were already near it.
+
 Low-precision activations: `NWC_ACT=f32|bf16|fp8|mx4` (default f32) stores every conv operand, the input and in the backward
 pass the output gradient, in that format: bf16, or MX blocks of 32 channels with one ue8m0 scale each, e4m3 values (fp8) or
 e2m1 (mx4). The graph gets a stored-format OP_QUANT on each operand (`nwc_act_quant`), so the reference emulates it bit for
@@ -67,9 +117,131 @@ in) stores it channels-last, C padded to 4 (past 32 to a multiple of 32), a bloc
 x block through shared memory on the GPU; readers decode it in their loads. With `NWC_GEMM=bf16` the direct conv's forward
 form (forward and data gradient) on an fp8 input runs the block-scaled `mma.m16n8k32.kind::mxf8f6f4` (sm_120a), the weights
 rounded to e4m3 per 32 input channels by their packing kernel as bf16 would round them (`NWC_NO_MXMMA=1`: bf16 mma on the
-decoded input); everything else decodes to bf16 / f32 in staging. At 64^3 x 64 channels the forward / data-gradient kernels
-take 0.71 ms (bf16: 1.0); the weight gradient decodes (1.7 ms, f32 input 1.5) and each store is an extra pass (0.26 ms), so
-whole steps are no faster yet. tinyconv's loss at step 60: 0.1059 f32, 0.1060 fp8, 0.1060 mx4.
+decoded input; an e2m1 input is widened to e4m3 codes in staging and runs on the same mma); everything else decodes to bf16 /
+f32 in staging. On the GPU the codecs are the `cvt` instructions themselves (`NWC_HW_CODEC` in `src/mxq.inc`: branch free, the
+same bits as the reference's emulation).
+
+The quantisation is placed at the producers (ufsm's dataflow; `NWC_ACT_AT=in`: the operand placement above). A conv output a
+group norm reads (`nt_group_norm`, with or without a broadcast bias between) is stored by the conv's own epilogue (`kern qo`:
+the block maximum shuffled across the lanes that hold a block's channels, the group statistics summed from the stored values),
+and the norm + activation of stored tensors that feeds a direct conv is never written: fp8 / mx4 round it to MX blocks in the
+conv's staging (`nwc_act_staged`, kern dmx 3 / 4, profile name `mxf8q` / `mx4q`: 2 or 4 lanes a halo position, 8 channels each,
+the stored input read 8 codes a load) onto the block-scaled mma. The reference sees the same rounding as a stored OP_QUANT
+(bit exact), the weight gradient reads the unrounded expression (bf16 mma, as without NWC_ACT). Backward, the data gradient of
+such an operand is stored by its conv's epilogue, and the output gradient computed from stored tensors is rounded (stochastically
+under `NWC_ACT_SR=1`) in the data-gradient conv's staging when it reads one stored tensor; one reading several (a group norm's
+gradient) gets a store kernel. Group-norm sums over a channels-last stored tensor run their threads along the channels
+(`kern rperm`: 0.34 -> 0.12 ms at 64^3 x 64). Strided convs (the implicit GEMM) keep the operand placement. e2m1 codes decode in
+three integer operations, not a compare chain (the mx4-staged forward 32x32 at 128^3: 3.55 -> 2.46 ms). On an RTX 5060 Ti
+(untuned, min ms, main -> this): ufsm's `bench_f4conv` chain as `convbench -g P C` (docs/convbench.md) at 128^3 x 32 fp8 31.0
+-> 21.5, mx4 32.7 -> 19.0; netbench train steps ufsm_tiny fp8 127.8 -> 110.2, mx4 136.7 -> 110.0, ultra fp8 174.0 -> 161.1,
+mx4 219.6 -> 171.4 (ufsm: ufsm_tiny 31 ms fp8). Not done: fp4 x fp4 mma (`kind::mxf4`, needs e2m1 weights) and a native fp8
+weight gradient (tried on the laptop 5080: 1.6-2.4 ms against bf16's 1.3 at 64^3 x 64, its per-32-voxel requantising
+staging costing more than the mma saves).
+tinyconv's loss at step 60 (5060 Ti): 0.1059 f32, 0.1060 fp8, 0.1075 mx4 (e2m1 on the block-scaled mma, its weights rounded
+to e4m3; `NWC_ACT_SR=1` 0.1061).
+
+Precision search (`NWC_PREC=search`, `src/prec.c`): instead of one `NWC_ACT` for the whole net, the compiler picks a format
+per site: every tensor `NWC_ACT` would store (activations, gradients, the staged norm + activation operands; f32, bf16, fp8,
+mx4) and every direct conv's weight operand (e2m1 on the `kind::mxf4` mma when its input is mx4, e4m3 on the block-scaled mma when its input is MX (an mx4 one widened), bf16 mma, f32 FMA). The graph
+is built with a placeholder OP_QUANT at each site (`a[4]` its number, the conv's `a[4]` for a weight); at the step's end it is
+rewritten in place to the choice (an f32 site is dropped, its readers read its input; a conv's `a[5]` is its weight format),
+so the reference emulates any mix bit for bit (`NWC_PREC_FORCE=<pattern>`, cyclic over the sites, tests it: `prec_mixed`).
+The search, once per graph key and device (kept in `<cache>/prec`, with the knobs below in the key): (1) calibration, the
+all-f32 program run once on the step's own batch with a sample of every site's tensor as an extra output (batch 0, a slab
+of depth slices, ~2^18 elements, whole 32-channel blocks), each format's relative RMS error by the reference's codecs, the
+formats over `NWC_PREC_BUDGET` (0.2) pruned (on the nets below every tensor measures 0.0015-0.0017 bf16, 0.024-0.035 fp8,
+0.094-0.152 mx4, so the prune passes everything and the A/B decides); (2) five
+candidates: every site at its cheapest allowed format capped at bf16, at fp8, at fp8 with bf16-mma weights, activations
+uncapped with gradients at fp8, and uncapped; each built (schedule 0, cached kernel tiles) and timed on the device against
+the f32 program; (3) a training A/B: from the same parameters the f32 program and each candidate at least 3% faster than the
+best so far take `NWC_PREC_STEPS` (8) optimiser steps on the batch, and pass when each output (the loss) averaged over the
+last half of the steps is within `NWC_PREC_TOL` (0.01) relative of f32's (single steps' losses jitter by ~1% in Adam's
+first steps). A training that does not reproduce itself (two f32 runs differ through the device's atomics; ultra's random
+labels make it spike at step 6) compares the first 4, 2 or 1 steps instead, the most whose f32 runs agree within tol / 2.
+The fastest passing candidate is kept (a later one must be 3% faster than the best so far; none: f32) and the parameters
+restored. The steps after are as fast as `NWC_ACT` would make them: the memo is keyed by a cheap fingerprint of the step's
+nodes (the graph key, ~1.5 ms on ultra, only on a miss), so the search costs ~0.3 ms of host time a step. `NWC_PREC_VERBOSE=1` prints each site's errors and choice, the candidates' times, losses and deviation;
+`NWC_PREC_CACHE=0` searches again. A graph break (`nt_read`) runs in f32; with `NWC_DEVICES` > 1 only a cached choice is
+used (search with one device first).
+
+RTX PRO 4500 Blackwell (RunPod, 32 GB, sm_120), `NWC_GEMM=bf16`, netbench-style train steps (min ms of 10 after 3 warm-up;
+the loss after 13 steps on random data), plain (f32 activations) -> `NWC_PREC=search` (cached choice), hand `NWC_ACT=fp8`
+for reference:
+
+| net | sites (act / grad / staged / weight) | chosen | step ms f32 -> search (fp8) | speedup | loss f32 -> search (delta) | A/B deviation | search |
+|---|---|---|---|---|---|---|---|
+| ufsm_tiny 96^3 B2 | 24 / 21 / 19 / 15 | fp8 everywhere, e4m3 weights | 48.37 -> 39.79 (40.60) | 1.22x | 0.6945 -> 0.6941 (-0.0004) | 1.6e-3 | 25 s |
+| wind96 128^3 | 38 / 33 / 29 / 23 | fp8 everywhere, e4m3 weights | 120.07 -> 103.13 (102.62) | 1.16x | 0.6943 -> 0.6944 (+0.0001) | 3.1e-4 | 32 s |
+| ultra 128^3 | 45 / 44 / 0 / 45 | fp8 everywhere, e4m3 weights | 87.15 -> 75.99 (76.50) | 1.15x | 1.0986 -> 1.1002 (+0.0016) | 8.4e-5 (4 steps) | 34 s |
+
+Every candidate at fp8 passed the A/B; it was also the fastest in the trials (untuned, schedule 0): mx4 activations with
+fp8 gradients tied on ufsm_tiny (33.9 vs 34.1 ms, not 3% faster) and were 4-13% slower on wind96 / ultra, mx4 everywhere
+10-37% slower (e2m1 staging and widening cost more than the bytes save at these sizes); bf16 stored at the producers was
+3-25% slower than f32 activations, fp8 with bf16-mma weights 3-18%. So on these nets the search finds what a hand `NWC_ACT=fp8` gives, by
+measurement, per graph; the search itself costs 25-35 s once (plus compiling the chosen step). ultra's loss delta is its
+chaotic random-label training (f32 itself jumps to 2.28 at step 6), not the format: over the 4 reproducible steps fp8 is
+within 8.4e-5.
+
+Block-scaled fp4 (wf/lowprec2): an mx4 input (cl a multiple of 8, so a position's codes are 4-byte aligned for the copies)
+runs `mma.m16n8k64.kind::mxf4.block_scale.scale_vec::2X` (e2m1 x e2m1, two ue8m0 scales a row / column for the 64-channel
+chunk, bytes 0 / 1 for channels 0-31 / 32-63), where it used to be widened onto the e4m3 path. The stored nibbles and both
+block scales are staged as they are (a position is the same 32 bytes as fp8's, now 64 channels), and the weights are rounded
+to e2m1 per 32 input channels by their packing kernel (`emit_pack_mx4`: lane 4g + k/8 of register (k >> 5) 2 + (row >> 3),
+nibble k & 7). act_quant's mx4 weights are on the e2m1 grid, so the compiled nets equal the reference exactly. convbench P=128
+forward / data gradient, RTX 5080 (RunPod pod), before -> after: 16 ch 1.00 -> 0.85 ms, 32 ch 2.27 -> 1.61, 64 ch 6.30 ->
+3.41 (136 TFLOP/s). The pod's driver (CUDA 13.0) reads PTX up to 9.0 and mcc writes 9.1: microc's `MCUDA_PTXDOWN=1`
+rewrites the version (branch nwc/lowprec2).
+
+Native fp8 weight gradient: not done, after measuring that it cannot pay. With its bf16 mma replaced by one integer op
+(the staging, loads and stores unchanged) the weight-gradient kernel at P=128 goes 7.97 -> 6.82 ms (fp8 input, 64 ch), 2.58
+-> 2.28 (32 ch), 1.08 -> 1.05 (16 ch): the mma is at most 15% of it. An e4m3 mma would save about half of that and needs
+operands requantised along the voxels (x's blocks run along the channels) with a scale per channel and tile, an extra pass
+through shared memory and a barrier; the kernel is bound by staging (decoding fp8 costs more than reading f32: 6.82 vs
+6.65 ms with the stub).
+
+Flash attention (`src/attn_cu.c`, OP_ATTN / OP_ATTN_BWD): with `NWC_GEMM=bf16` on the GPU (or `NWC_ATTN=1` anywhere; `=0`
+off) `nt_attention` with head dims up to 128 becomes one node `nwc_attention(q, k, v, mask, causal, window)`, its output
+[.., Sq, Dv + 1] (the last column the row's natural-log log-sum-exp, sliced off). Its backward is one OP_ATTN_BWD node
+packing dq, dk, dv ([.., Sq D + Sk D + Sk Dv]); a mask that needs a gradient gets it through a materialised composite
+(P (dO v^T - rowsum(dO o)), P from the saved log-sum-exp). The reference evaluates both nodes in double; the CPU and the
+GPU under f32 run a scalar kernel (a task a query row; backward a dq row or a dk / dv row); bf16 runs the tensor-core
+kernels: forward a block of 4 warps a 64-query tile, q fragments in registers, per 64-key tile k and v staged as bf16 (their
+fused expressions evaluated in staging), S on m16n8k16, the mask expression evaluated per score, online softmax in base 2
+(-1e30 sentinels: the JIT's fast math), P from the accumulators straight into A fragments, o / l and the log-sum-exp at
+the end. Backward FA2 without atomics: key blocks (k, v in registers, walking query tiles: dV, dK) and query blocks
+(walking key tiles: dQ) in one launch.
+
+fp8 attention forward (wf/fp8attn; the default under `NWC_ACT=fp8`, `NWC_ATTN_FP8=0` bf16, `=1` fp8 even where too small
+to pay): both products on the block-scaled `mma.m16n8k32.kind::mxf8f6f4`, q and k e4m3 with a ue8m0 scale per row and 32
+head columns, v per column and 32 keys (MX blocks along each mma's K, so the scales are the mma's own), P x 256 to e4m3
+straight from the accumulators. The first version was 3x slower than bf16 (vwt 384 x 384 x 1024 heads: 2.48 ms against
+0.81) because every 64-query block re-staged and re-quantised all of k and v (6 times at 384 keys) in several passes
+through a bf16 scratch (a row max, a tile max by atomics, byte-wise transposes, 4 barriers a tile). Now the operands'
+expressions go straight to e4m3 in one pass (a thread 8 values, the block's max by two shuffles), and at 1 byte a value
+every key a block's queries see stays resident in shared memory (up to a few hundred keys at head dim 64): staged once,
+the block (16 warps, 256 queries) walks its query tiles with no barrier in the key loop; longer key ranges go a 64-key
+tile at a time with 8 warps. Where there are fewer 64-query tiles than 2 an SM the bf16 kernel runs. Attention forward
+kernel ms a step, RTX 5080 pod, NWC_ACT=fp8, bf16 -> fp8 (first version in brackets): vwt infer 8.53 -> 4.81 (26.85),
+villawind infer 12.76 -> 6.17 (15.30), dinovol infer 4.47 -> 3.68 (14.12), timesformer infer 2.10 -> 1.86 (3.43);
+training at 64 voxels vwt 0.42 -> 0.44, villawind 0.57 -> 0.47, dinovol 0.24 -> 0.25, timesformer 2.12 -> 1.88. Step
+ms: vwt infer 137.1 -> 134.0, villawind 157.8 -> 150.7, dinovol 211.5 -> 210.1, timesformer 74.7 -> 74.5 (training
+unchanged within 1%: its backward stays bf16). The 384-key kernels reach the f32 operands' DRAM floor (0.44 ms, floor 0.47
+by the roofline's count); going further needs the projections to store q / k / v as e4m3. Error against the double
+reference (attn_fused test): y max 4-6e-2, mean 1e-2 of the largest value (bf16: 3e-3, 5e-4); vwt's training loss at step
+60 0.3973 (bf16 attention 0.3974), timesformer 0.6931 (0.6931). The backward stays bf16 (FA2) on the forward's o and
+log-sum-exp.
+
+Nets, RTX 5080 (RunPod pod), NWC_GEMM=bf16, untuned, step min ms, flash attention before -> after (inference at the
+default patch, training at 64-voxel patches):
+
+| net | infer f32 act | infer fp8 act | train f32 act | train fp8 act |
+|---|---|---|---|---|
+| dinovol | 341.6 -> 239.4 | 338.7 -> 231.8 | 80.4 -> 73.6 | 88.8 -> 78.8 |
+| vwt | 252.6 -> 169.5 | 243.1 -> 145.1 | 82.9 -> 73.7 | 80.7 -> 71.2 |
+| villawind | 323.9 -> 170.9 | 314.4 -> 163.6 | 108.9 -> 94.7 | 108.4 -> 94.3 |
+| reader_v3 (convs only) | 82.0 -> 80.7 | 77.9 -> 79.4 | 272.0 -> 272.3 | 331.6 -> 332.5 |
+| dino3d (convs only) | 47.6 -> 46.6 | 40.2 -> 40.0 | 214.3 -> 217.8 | 204.7 -> 202.8 |
 
 Schedule search (GPU, `src/jit.c` `new_prog`): beyond each kernel's tile, a step's lowering has choices (`SC_*` in `src/jit.h`):
 the implicit GEMM instead of the direct conv for forward / data-gradient convs and for weight gradients, f32 FMA instead of
@@ -87,7 +259,7 @@ tinyconv, a 2-level GN U-Net at 64^3 x 16 with stride-2 down, trilinear up and c
 slower, FMA, materialised operands, row-major and unfused GN sums 3-20% slower), so steady-state times are unchanged
 (U-Net 7.2 ms, bench1 64 64 17-18.7 ms, 64 16 4.2-4.9 ms, tinyconv 0.80-0.88 ms, before and after, shared GPU); the search
 costs about 30 s once per new step (more while the winner's kernels are tuned the first time). A seventh bit, `SC_STORE`,
-turns off the recomputation below. Not done: a flash-attention kernel.
+turns off the recomputation below; an eighth, `SC_DIRECT`, keeps convs whose default plan is Winograd (below) on the direct conv. Not done: the depth-to-space up-conv epilogue.
 
 Lowering changes with it: a reshape is index arithmetic by groups of axes whose extents multiply to the same (an axis of 1 is
 index 0), not a flatten and unravel of the whole shape; a pad along an axis of extent 1 reads index 0; a small function of the
@@ -172,6 +344,43 @@ step: forward). `build/examples/netbench [-s steps] [-m train|infer] [net[:patch
 `NWC_PROFILE`, and prints each net's step time against the roofline floor of its kernels and the 10 kernels losing the most
 time to their floor; results and the comparison with ufsm in `docs/netperf.md`.
 
+## Off-floor kernels: strided, depthwise and tiny convs, maps, host time
+
+Measured on an RTX PRO 6000 Blackwell (188 SMs, 1.6 TB/s) at the nets' real patches; `docs/netperf.md` has the tables.
+
+- Strided convs (`src/lower.c` `s2d_x`, `conv_phase`): a stride-2 forward conv and its weight gradient run the direct conv on
+  the input's space-to-depth (the phases q < min(2, K) of each strided axis become channels, x'[m] = x[2 m + q - P], taps
+  W'[j] = W[2 j + q], zero past K, no pad), the weight gradient on a materialised x' into W', gathered back to W; the data
+  gradient (a stride-2 transposed conv) is 8 stride-1 direct convs, one per output parity (taps t = 2 j + q, flipped), each
+  writing its phase of dx (`kern dph`). The implicit GEMM these replaced ran 15-28x its floor (`gemm 32x16777216x1728`: 150 ms
+  at 256^3); `NWC_NO_DCONV_STRIDE=1` keeps it. Roofline MACs count the conv's own taps, not the space-to-depth's zeros.
+- Small convs: a forward or data-gradient conv with fewer than 8 tiles of 256 voxels x 64 channels (`NWC_DCONV_MINTILES`)
+  goes to the GEMM, which splits k (a 1024 -> 160 conv at 8^3: 46x its floor as a direct conv); 4-16 measured within 3% on
+  hecate96 / resnet3d_ink, 20 and 30 8-20% slower. A 2D conv is a 3D one of depth 1 (`graph.c`; `NWC_CONV2D_GEMM=1`: not),
+  so it takes the direct conv (TZ 1).
+- Depthwise convs (`lower.c` `dw_setup`, `emit.c` `emit_dw`; MedNeXt): forward and data gradient a tiled stencil (input and
+  halo of TZ x 8 x 32 outputs of one (n, c) in shared memory, weights in registers); the weight gradient the same tiles, each
+  thread's column of g against the staged x for every tap, warp and block sums added atomically to dW[c][tap] (3^3 taps at
+  most). They were batched 1-row GEMMs (35-226x) and then block reductions re-reading x per tap (10-18x). `NWC_NO_DW=1`,
+  `NWC_DW_GEMM=1` go back.
+- GEMMs: a batched matmul whose B (A) is the same for every batch (a linear layer) is one GEMM with the batch folded into m
+  (n), and its weight gradient one GEMM over all rows (`grad.c`), not a batched one summed after (`NWC_NO_BFOLD=1`); tiny
+  matrices (both sides <= 16, or k <= 8) are a map, a thread an output (`gemm 2x4x2 b65536`: 185x; `NWC_TINY_GEMM=1`); the
+  heuristic tile reads each operand in its memory order and prefers tiles at most half empty (a 16 x 64 tile for 13-16 row
+  products); bf16 GEMMs whose operand loads are fixed per thread are software pipelined (the next k tile into registers
+  during the MMAs, two shared buffers, ldmatrix fragments; `NWC_GEMM_PIPE=0`).
+- Maps (`emit.c`): 32-bit index arithmetic where the domain is below 2^30 (64-bit division by a constant is a multi-word
+  multiply); elementwise maps of 4M+ elements do 4 elements a thread, loads before stores (`NWC_NO_MAP_UNROLL=1`); a map
+  whose largest operand is contiguous along another axis than its output (a layout change, a permute) a 32 x 32 tile
+  through shared memory (`NWC_NO_TMAP=1`); a reduction along its operand's contiguous axis a warp an output
+  (`NWC_NO_WARPRED=1`), a long strided reduction to at most 1M outputs 32 outputs a block, 8 warps over the reduction
+  (`NWC_NO_COLRED=1`).
+- Host time: an output over 64 MB downloads after the step in 32 MB pieces into its pinned buffer, 8 in flight, each
+  converted to the caller's floats on the pool as it lands (`NWC_OUT_WHOLE=1`: one copy); `nt_input` copies on the pool;
+  idle pinned input buffers are kept up to the most ever live at once (dino_train's 3.2 GB target was pinned afresh every
+  step: 2.4 s -> 0.7 s); the pool's thread count respects a cgroup CPU quota (`/sys/fs/cgroup/cpu.max`: a RunPod pod
+  shows 384 CPUs and allows 40; 256 threads were throttled for most of each period: ssl_heads inference 806 -> 330 ms).
+
 ## Step replay (GPU)
 
 A step's work goes on one stream: input uploads are async copies from pinned memory, each kernel's launch (grid, block,
@@ -213,6 +422,60 @@ statistics the result equals one whole-volume step (`nwc test tile_infer tile_za
   8 GB budget: arena 7.8 GB, 30 buffers recomputed, 41 offloaded (6.4 GB pinned host), 6.4 s a step (NWC_TUNE=0). P128: 2.65 GB
   unplanned at 268 ms a step; under 1 GB, 0.98 GB at 1150 ms (offload copies dominate over WSL's PCIe).
 
+## Spatial sparsity
+
+Scroll volumes are mostly masked air (value 0). Two levels skip it (`src/tile.c`, `src/graph.c`, `src/conv_cu.c`; tests
+`nwc test sparse_conv sparse_tile`; `examples/sparsevol.c` measures on real volumes).
+
+**Tiles** (`nt_infer_volume`): `opts.mask_zarr` (a coarse array over the whole input: an OME-Zarr pyramid's level, `<vol>/5`) or
+`opts.mask` (host, any resolution) marks occupancy; a coarse voxel covers ceil(shape / mask shape) voxels. The mask is dilated
+by `mask_dilate` coarse voxels (default 1); a tile is skipped when every coarse voxel its whole input (valid core plus the
+net's halo, so the receptive field is covered) touches is 0. Skipped tiles are never read nor run. `skip_below` also skips,
+after reading, tiles whose input is all <= `below`. A skipped tile's outputs are 0 (`NT_EMPTY_ZERO`) or the net's response to
+a tile of zeros (`NT_EMPTY_NET`, run once): the latter is bit for bit what the dense run computes there, so with an exact mask
+the result equals dense. `nt_zarr_write` leaves all-zero chunks unwritten (they read as the fill value 0).
+
+**Blocks** (`nt_sparse_begin(mask, block, base)`): until `nt_sparse_end` (or the step's end) every 3D conv's output is
+multiplied by the block mask at its resolution: a conv at base x 2^-k gets blocks of block x 2^-k voxels, or the mask
+max-pooled where that is under a voxel; other resolutions are left dense. Semantics are "masked" (sparse-conv libraries'
+submanifold convs with block granularity): the product is in the graph, so the reference, the CPU, gradients and norms all see
+y * mask (a norm's statistics include the zeros of inactive blocks; an active block's halo reads its inactive neighbours'
+masked values, not the dense ones). On the GPU the direct conv (forward form, bf16 / mx / f32) reads the mask and a block of
+threads whose output tile meets no active block skips staging and the mma loop: its sums are 0 and only the epilogue runs.
+When the blocks are whole tiles (multiples of 8 voxels; the plan keeps TZ a divisor) the masking MUL is the conv's output
+itself and is dropped from the consumers' expressions (`lower.c mask_exact`). Inactive tiles still launch and store their
+epilogue, and elementwise kernels, norms and the data / weight gradients stay dense (no compacted tile list yet).
+`NWC_NO_SPARSE=1` computes the same masked graph without skipping (the test's exactness check). In `nt_infer_volume`,
+`opts.block` > 0 sets the mask per tile from the input (a block active where any voxel > `below`, dilated by `block_dilate`
+blocks) and fills the outputs of inactive blocks as `empty` says; it is approximate (masked semantics), not equal to dense.
+
+Measured (`examples/sparsevol`):
+- occupancy, Herculaneum corpus (`/data/ultra-corpus`: 59 OME-Zarr v3 volumes, each a base level and level 5, sharded
+  volcomp, which nwc cannot read: slabs of 512 z-slices exported to zarr v2 with `ultra fetch`); `stats VOL 5`, blocks of the
+  level-5 voxel (32^3; 8^3 of the 2.2 um scan's stored level 2), level-5 mask dilated by 1:
+
+  | slab | empty blocks at level 0 | coarse-empty | after dilation | 256^3 tiles skipped | false negatives (nonzeros), before / after dilation |
+  |---|---|---|---|---|---|
+  | PHerc0139 9.4 um z 10240+ (512x6621^2) | 62.7% | 58.8% | 48.8% | 37.0% | 1.5e-4 (474 blocks) / 0 |
+  | PHerc1447 8.6 um z 12000+ (512x8343^2) | 79.4% | 77.1% | 71.7% | 65.4% | 1.6e-4 (435 blocks) / 0 |
+  | PHerc0343P 8.6 um z 2560+ (512x5057^2) | 93.9% | 91.6% | 85.2% | 75.4% | 7.2e-4 (169 blocks) / 0 |
+  | PHerc0500P2 2.2 um, level 2 z 3328+ (512x4553^2) | 94.0% | 93.3% | 91.7% | 82.4% | 0 / 0 |
+
+  The coarse level misses a few nonzeros (its downsampling rounds faint edges to 0); dilating by one coarse voxel catches all
+  of them in these slabs. The DLS pyramids under `/vesuvius/ultra/samples-dls` are not masked (air is noise, never 0): nothing
+  to skip there.
+- end to end, `sparsevol infer` (the papyrus U-Net, frozen GN, bf16, 256^3 tiles, reading the zarr included; RTX 5060 Ti,
+  shared): PHerc0139 box 512x3072x3072 (z 10240+, y and x 0+): dense 166 s; level-5 mask 115 s (34.9% of 972 tiles skipped,
+  1.44x); mask and `skip_below` 98.5 s (52.0% skipped, 1.68x); both outputs equal to dense (max diff 0). Adding `block` 16
+  inside the tiles run (86.6% of blocks active) is slower, 149 s: few inactive blocks, the host's per-tile block scan and the
+  masked U-Net's extra multiplies cost more than the skipped tiles save; its outputs differ from dense near the active
+  region's edge (masked semantics: 2.6% of voxels). PHerc0343P box 512x3072x3072 (z 2560+, y and x 1024+): dense 183 s;
+  mask 113 s (46.2% skipped, 1.62x); mask and `skip_below` 70.6 s (70.7% skipped, 2.60x), equal to dense. A 2048..5120
+  box of PHerc1447 is all scroll: nothing skipped, the mask costs nothing (182 vs 186 s).
+- block-masked convs, `sparsevol bench 128 C 16` (8 chained 3^3 convs C -> C at 128^3, bf16, blocks of 16^3 active at random,
+  RTX 5090): at 100% active the same as dense; 50 / 25 / 10% active: C=32 1.56 / 1.84 / 2.20x, C=64 1.72 / 2.47 / 3.29x,
+  C=128 1.79 / 3.24 / 5.68x. Inactive tiles still store their epilogue, so the small-channel convs gain least.
+
 ## Data parallel (NWC_DEVICES)
 `NWC_DEVICES=n` (or `nt_set_devices(n)`, n <= 8) trains n replicas of each step, replica r on GPU r mod the device count
 (`src/dp.c`). The step is built at one replica's batch: `nt_input_split` takes the global batch and gives replica r its rows;
@@ -245,6 +508,48 @@ The comm-stream time includes waiting for the other replica at each ring stage, 
 the stall (the reductions of the first layers' gradients, finished last in the backward pass). tinyconv's step is launch
 bound: one replica replays a CUDA graph, two launch ~100 kernels each from the host. (ultra at lr 1e-3 has loss spikes with
 one GPU or two; the end loss of a 20-step run is noise.)
+
+## GPU architectures (Ampere, Ada, Blackwell)
+
+`nwc_gpu_arch()` (`src/cc.c`) is device 0's compute capability x 10 (`NWC_CUDA_ARCH` overrides; 1200 on mcuda's emulator);
+mcc compiles for it (`--cuda-arch=860`, `890`, `1200a`; mcc refuses an instruction the target lacks, naming the GPU it needs,
+and its own SASS backend is used on sm_120 only, the driver's ptxas elsewhere). What the kernels use (`nwc_gpu_has`):
+
+- sm_120a: the block-scaled `mma.m16n8k32.kind::mxf8f6f4` for an fp8 / mx4 input of a direct conv; e4m3 / e2m1 `cvt`.
+- sm_89: no block scale. `emit_fwd_mx` runs the plain `mma.m16n8k32.f32.e4m3.e4m3` into zeroed sums and adds them into the
+  accumulator times the row's (weight) and column's (voxel) scales, 2^(ea + eb), one 32-channel k block a mma (`DC_F8MMA`;
+  the weight packing is the same, a lane reads the scales of lanes 4g, 4g + 1). e4m3 `cvt`; e2m1 in software. Ada's e4m3 mma
+  accumulates in reduced precision, so its sums differ from the reference's by ~1e-5 relative (act_quant's tolerance there).
+- sm_80 / sm_86: no fp8 mma: an fp8 / mx4 input is decoded to bf16 in staging (the `NWC_NO_MXMMA` path), the staged rounding
+  of GN + SiLU (`nwc_act_staged`) is a stored QST kernel instead, every codec is `src/mxq.inc`'s software one.
+
+The generated source picks codecs by `__CUDA_ARCH__`; the lowering key and the compile cache carry the arch; tuner, schedule
+and calibration caches key on the GPU's name already. The roofline's per-SM rate is per arch (`mac_rate`, `src/jit.c`): bf16 /
+f32-accumulate 256 MACs a clock on GeForce sm_86 / sm_89 / sm_120, 512 on the professional Ampere / Ada cards, 1024 on A100;
+fp8 twice bf16 on Ada (sm_120 keeps 1024).
+
+Measured (RunPod, 2026-12-08; `convbench 64 128`, min ms; nets with `NWC_GEMM=bf16 NWC_TUNE=0 NWC_SEARCH=0`, step ms and the
+sum of the kernels' floors under `NWC_PROFILE=1`; 4090 min of 5 steps, A4000 median). Calibration: RTX 4090 (sm_89) 1008 GB/s, 128 SMs at 2626 MHz: bf16 86.0,
+fp8 172.1 TMAC/s; RTX A4000 (sm_86) 448 GB/s, 48 SMs at 1596 MHz: bf16 39.2 TMAC/s.
+
+| conv 3^3 (TFLOP/s) | 4090 bf16 | 4090 fp8 | A4000 bf16 | A4000 fp8 |
+|---|---|---|---|---|
+| P64 C16 fwd / dgrad / wgrad | 55 / 47 / 37 | 54 / 42 / 35 | 13.4 / 12.8 / 13.4 | 11.0 / 10.6 / 9.7 |
+| P64 C32 | 73 / 71 / 53 | 94 / 89 / 60 | 24.0 / 24.7 / 23.1 | 20.1 / 20.1 / 17.9 |
+| P64 C64 | 96 / 94 / 79 | 122 / 122 / 83 | 37.7 / 37.6 / 32.6 | 34.5 / 34.5 / 23.3 |
+| P128 C16 | 38 / 37 / 40 | 41 / 41 / 42 | 14.1 / 14.1 / 15.7 | 11.1 / 11.1 / 10.6 |
+| P128 C32 | 66 / 66 / 64 | 84 / 84 / 70 | 25.4 / 25.4 / 25.4 | 21.9 / 21.9 / 18.9 |
+| P128 C64 | 91 / 96 / 85 | 126 / 125 / 91 | 34.6 / 34.3 / 26.4 | 30.3 / 32.2 / 18.9 |
+
+| net, step ms (floor ms) | 4090 train | 4090 infer | A4000 train | A4000 infer |
+|---|---|---|---|---|
+| ufsm_tiny 2x4x96^3 | 46.4 (17.2) | 14.2 (3.2) | 141.7 (38.5) | 29.6 (7.1) |
+| ultra 128^3 | 79.9 (46.6) | 30.4 (11.3) | 211.3 (103.2) | 66.7 (24.8) |
+| wind96 4x128^3 | 108.4 (42.1) | 55.3 (7.8) | 319.5 (93.9) | 85.9 (17.3) |
+| ufsm_tiny `NWC_ACT=fp8` | 40.0 (10.2) | | 162.5 (25.9) | |
+
+fp8 pays on Ada (e4m3 mma, 1.3x the bf16 conv at 64 channels); on Ampere it only halves the stored bytes (the decode in
+staging and the software encode in the epilogue cost more than the reads saved at these sizes).
 
 ## microc notes
 nwc wants microc at c8c24e9 or later: since then the FMA intrinsics accumulate in place (vfmadd231), which the CPU
@@ -301,8 +606,11 @@ The quantisation is placed at the producers (ufsm's dataflow; `NWC_ACT_AT=in`: t
 group norm reads (`nt_group_norm`, with or without a broadcast bias between) is stored by the conv's own epilogue (`kern qo`:
 the block maximum shuffled across the lanes that hold a block's channels, the group statistics summed from the stored values),
 and the norm + activation of stored tensors that feeds a direct conv is never written: fp8 / mx4 round it to MX blocks in the
-conv's staging (`nwc_act_staged`, kern dmx 3 / 4, profile name `mxf8q` / `mx4q`: 2 or 4 lanes a halo position, 8 channels each,
-the stored input read 8 codes a load) onto the block-scaled mma. The reference sees the same rounding as a stored OP_QUANT
+conv's staging (`nwc_act_staged`, kern dmx 3 / 4, profile name `mxf8q` / `mxf4q`: up to 4 (e4m3) or 8 (e2m1) lanes a halo
+position, 8 channels each, the stored input read 8 codes a load) onto the block-scaled mma: e4m3 on `kind::mxf8f6f4`, e2m1
+written as the stored nibbles lie (a lane a word, lanes 0-3 / 4-7 the 64-channel chunk's two scales) onto `kind::mxf4` with
+e2m1 weights, as a stored mx4 input (`NWC_MXF4=0`: both widened to e4m3 codes onto the e4m3 mma with e4m3 weights, `mx4f8` /
+`mx4q`). The reference sees the same rounding as a stored OP_QUANT
 (bit exact), the weight gradient reads the unrounded expression (bf16 mma, as without NWC_ACT). Backward, the data gradient of
 such an operand is stored by its conv's epilogue, and the output gradient computed from stored tensors is rounded (stochastically
 under `NWC_ACT_SR=1`) in the data-gradient conv's staging when it reads one stored tensor; one reading several (a group norm's
@@ -311,8 +619,7 @@ gradient) gets a store kernel. Group-norm sums over a channels-last stored tenso
 three integer operations, not a compare chain (the mx4-staged forward 32x32 at 128^3: 3.55 -> 2.46 ms). On an RTX 5060 Ti
 (untuned, min ms, main -> this): ufsm's `bench_f4conv` chain as `convbench -g P C` (docs/convbench.md) at 128^3 x 32 fp8 31.0
 -> 21.5, mx4 32.7 -> 19.0; netbench train steps ufsm_tiny fp8 127.8 -> 110.2, mx4 136.7 -> 110.0, ultra fp8 174.0 -> 161.1,
-mx4 219.6 -> 171.4 (ufsm: ufsm_tiny 31 ms fp8). Not done: fp4 x fp4 mma (`kind::mxf4`, needs e2m1 weights) and a native fp8
-weight gradient (tried on the laptop 5080: 1.6-2.4 ms against bf16's 1.3 at 64^3 x 64, its per-32-voxel requantising
+mx4 219.6 -> 171.4 (ufsm: ufsm_tiny 31 ms fp8). Not done: a native fp8 weight gradient (tried on the laptop 5080: 1.6-2.4 ms against bf16's 1.3 at 64^3 x 64, its per-32-voxel requantising
 staging costing more than the mma saves).
 tinyconv's loss at step 60 (5060 Ti): 0.1059 f32, 0.1060 fp8, 0.1075 mx4 (e2m1 on the block-scaled mma, its weights rounded
 to e4m3; `NWC_ACT_SR=1` 0.1061).
@@ -345,3 +652,38 @@ makes `nt_upsample_linear` by 2 (align_corners 0) slices, pads and arithmetic in
 upsample and the concat after it fuse into one elementwise kernel (27 loads an element) and its gradient into the next; on
 that U-Net it measured even with the matmuls (64^3: 7.4 vs 7.2 ms, 128^3: 55-71 vs 60-62 ms, noisy), so it is not the default.
 
+
+### 2:4 weight sparsity
+
+`nt_sparse24(w, axis)` (lib/nn.c) is a graph composition, so the reference, CPU and GPU agree exactly: of each 4 consecutive
+entries along `axis` the 2 largest |w| are kept (j beats i if |w_j| > |w_i|, or equal and j < i; i is kept when fewer than 2
+beat it: abs, two compares, a sum over 4) and the result is `w * mask`, an OP_MUL with `a[0] = NWC_MUL_STE`, `a[1] = axis + 1`.
+Training is SR-STE without the decay term: the forward uses the masked weights, grad.c passes the gradient of that MUL to w
+unmasked (straight through), the optimiser updates the dense w, and the mask is recomputed from it every step (it is part of
+the step's graph; a few small kernels). Pruning after N dense steps is calling `nt_sparse24` from step N on (one recompile).
+
+A conv whose weights are such a node along axis 1 (input channels) gets `a[0] = 1` (nt_conv); with `NWC_GEMM=bf16` and more
+than 16 input channels its direct conv forward runs on the sparse tensor cores (kern `dsp`, profile name `bf16sp`;
+`NWC_NO_SPMMA=1` off). The CONVW kernel (`emit_pack_sp`) evaluates the masked weights and compresses them into
+`mma.sp::ordered_metadata.sync.aligned.m16n8k32.row.col.f32.bf16.bf16.f32` A fragments, a thread a lane of a (16-row tile,
+tap, 32-channel chunk): register q holds row g + 8 (q & 1), 4-channel group t + 4 (q >> 1), its two nonzeros as bf16 (the
+lower index in the low half); after all fragments a metadata word a lane: the groups 4 (t & 1) .. + 3 of row g in nibbles
+0..3, of row g + 8 in nibbles 4..7, each nibble the two 2-bit indices, the lower one low (sparsity selector 0: lanes 4g and
+4g + 1 supply it; lanes 4g + 2, 4g + 3 carry a copy). A group with fewer than two nonzeros names zeros as well (the products
+are exact either way); one with more would be wrong, which `nt_sparse24` rules out. The forward kernel is the bf16 one with
+32-channel steps (CK a multiple of 32, Cip padded to 32): per step and tap, a uint4 and a metadata word per m tile, two
+ldmatrix.x4 per pair of n tiles (B = channels 0..15 then 16..31 of the step: the k32 B fragment is two k16 ones), and one
+sparse mma per (m tile, n tile) where the dense kernel does two. The tuner's variants apply (tuned separately).
+
+The data gradient's weights are the transpose, 2:4 along the output channels, so it (and the weight gradient, whose output is
+the dense gradient) stays on the dense kernels; a mask along Co would be needed for a sparse data gradient. Not done: the fp8
+input path (`kind::mxf8f6f4.block_scale` sparse m16n8k64), the implicit GEMM (strided convs, nt_matmul), and Ci <= 16.
+
+RTX 5090 (pod, sm_120), `convbench -f [-s] -c C P`, NWC_GEMM=bf16, `NWC_PROFILE=min` forward kernel ms, tuned, dense -> 2:4:
+P 64: C 32 0.096 -> 0.067 (1.43x), C 64 0.323 -> 0.228 (1.42x), C 128 1.136 -> 0.767 (1.48x); P 128: C 32 0.667 -> 0.512
+(1.30x), C 64 2.126 -> 1.613 (1.32x), C 128 8.40 -> 5.96 (1.41x). Not 2x: the B operand's ldmatrix traffic and the staging
+are the same as dense, only the mma count and the A loads halve.
+Accuracy, tinyconv (`-c C -s K`: its 2nd and 3rd convs 2:4 from step K), mean loss of the last 20 of 300 steps: C 16 on the
+CPU: dense 0.0085, 2:4 from the start 0.0083, from step 100 0.0088; C 32 on the 5090 (NWC_GEMM=bf16, the 32x32 conv on the
+sparse mma, 0.013 ms against 0.019 for the same-shape dense data gradient): dense 0.0072, 2:4 from the start 0.0080, from step 100 0.0073 (step
+0.264 -> 0.287 ms: the mask and packing kernels outweigh the saving at 16^3).

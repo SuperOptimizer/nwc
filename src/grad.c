@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nwc.h"
+#include <math.h>
 
 static void acc(nt_node *x, nt g)
 {
@@ -20,6 +21,44 @@ static nt unexpand(nt g, const nt_node *x)
 }
 
 static nt zeros_like(const nt_node *x) { return nt_full(NT_F32, x->rank, x->shape, 0); }
+
+static nt last_range(nt x, int64_t lo, int64_t hi)
+{
+    int64_t a[NT_MAXDIM] = {0}, b[NT_MAXDIM];
+    for (int d = 0; d < x->rank; d++) b[d] = x->shape[d];
+    a[x->rank - 1] = lo, b[x->rank - 1] = hi;
+    return nt_slice(x, a, b);
+}
+/* OP_ATTN: dq, dk, dv from one OP_ATTN_BWD node; a mask that needs one gets dS = P (dP - rowsum(dO O)), materialised */
+static void attn_back(nt_node *t, nt g)
+{
+    nt_node *q = t->in[0], *k = t->in[1], *v = t->in[2], *m = t->a[2] ? t->in[3] : nullptr;
+    const int r = t->rank;
+    const int64_t Sq = t->shape[r - 2], D = q->shape[r - 1], Sk = k->shape[r - 2], Dv = v->shape[r - 1];
+    nt dO = last_range(g, 0, Dv);
+    if (q->gneed || k->gneed || v->gneed) {
+        nt b = nwc_attn_bwd(t, dO);
+        if (q->gneed) acc(q, nt_reshape(last_range(b, 0, Sq * D), r, q->shape));
+        if (k->gneed) acc(k, nt_reshape(last_range(b, Sq * D, Sq * D + Sk * D), r, k->shape));
+        if (v->gneed) acc(v, nt_reshape(last_range(b, Sq * D + Sk * D, Sq * D + Sk * D + Sk * Dv), r, v->shape));
+    }
+    if (m && m->gneed) {
+        int64_t bs[NT_MAXDIM];
+        memcpy(bs, m->shape, sizeof bs);
+        nt s = nt_add(nt_muls(nt_matmul(q, nt_transpose(k, -1, -2)), 1 / sqrt((double)D)), m);
+        nt P = nt_exp(nt_sub(s, nt_expand(last_range(t, Dv, Dv + 1), r, bs)));
+        if (t->a[0] || t->a[1]) {   /* hidden keys: P 0 */
+            uint8_t *vis = malloc((size_t)(Sq * Sk));
+            for (int64_t i = 0; i < Sq; i++)
+                for (int64_t j = 0; j < Sk; j++) vis[i * Sk + j] = !(t->a[0] && j > i) && !(t->a[1] && (i - j >= t->a[1] || j - i >= t->a[1]));
+            nt w = nt_input(NT_U8, 2, (int64_t[]){Sq, Sk}, vis);
+            free(vis);
+            P = nt_where(w, P, nt_const(0));
+        }
+        nt Di = nt_sum(nt_mul(dO, last_range(t, 0, Dv)), 1u << (r - 1), 1);
+        acc(m, nt_mul(P, nt_sub(nt_matmul(dO, nt_transpose(v, -1, -2)), nt_expand(Di, r, bs))));
+    }
+}
 
 static void back(nt_node *t, nt g)
 {
@@ -40,7 +79,10 @@ static void back(nt_node *t, nt g)
     case OP_CAST: case OP_QUANT: acc(x, g); break;   /* quantisation: straight through */
     case OP_ADD: acc(x, g), acc(y, g); break;
     case OP_SUB: acc(x, g), acc(y, nt_neg(g)); break;
-    case OP_MUL: acc(x, nt_mul(g, y)), acc(y, nt_mul(g, x)); break;
+    case OP_MUL:
+        if (t->a[0] == NWC_MUL_STE) acc(x, g);   /* a sparsity mask (nt_sparse24): straight through */
+        else acc(x, nt_mul(g, y)), acc(y, nt_mul(g, x));
+        break;
     case OP_DIV: acc(x, nt_div(g, y)), acc(y, nt_neg(nt_mul(g, nt_div(t, y)))); break;
     case OP_MAX: case OP_MIN: {   /* ties go to the first operand */
         nt m = t->op == OP_MAX ? nt_lt(x, y) : nt_lt(y, x);   /* 1 where the second operand is the result */
@@ -79,7 +121,23 @@ static void back(nt_node *t, nt g)
     case OP_GATHER: acc(x, nt_reshape(nt_scatter_add(y, g, nwc_numel(x)), x->rank, x->shape)); break;
     case OP_SCATTER_ADD: acc(y, nt_gather(g, x)); break;
     case OP_ALLREDUCE: acc(x, nwc_allreduce(g)); break;
-    case OP_MATMUL: acc(x, nt_matmul(g, nt_transpose(y, -1, -2))), acc(y, nt_matmul(nt_transpose(x, -1, -2), g)); break;
+    case OP_MATMUL: {
+        const int R = t->rank;
+        int bc = R > 2 && y->op == OP_EXPAND;
+        for (int d = 0; bc && d < R - 2; d++) bc = y->in[0]->shape[d] == 1;
+        if (bc) {   /* B the same for every batch index (a linear layer's weights): its gradient one GEMM over the batch rows, not
+                       a batched one summed after (timesformer: [832][512][2048] written, then reduced) */
+            nt_node *w = y->in[0];
+            const int64_t K = y->shape[R - 2], N = y->shape[R - 1], BM = nwc_numel(x) / K;
+            acc(x, nt_matmul(g, nt_transpose(nt_reshape(w, 2, (int64_t[]){K, N}), -1, -2)));
+            if (w->gneed)
+                acc(w, nt_reshape(nt_matmul(nt_transpose(nt_reshape(x, 2, (int64_t[]){BM, K}), -1, -2), nt_reshape(g, 2, (int64_t[]){BM, N})), w->rank,
+                                  w->shape));
+            break;
+        }
+        acc(x, nt_matmul(g, nt_transpose(y, -1, -2))), acc(y, nt_matmul(nt_transpose(x, -1, -2), g));
+        break;
+    }
     case OP_CONV:
         /* (once for both gradients; computed from stored ones, a direct conv's: rounded in the data gradient's staging, the
            weight gradient reads it unrounded) */
@@ -96,6 +154,8 @@ static void back(nt_node *t, nt g)
         if (y->gneed) acc(y, nwc_conv_bwd_weight(t, x->op == OP_QUANT && x->a[1] && x->a[3] == 2 ? x->in[0] : x, g));
         break;
     case OP_CONV_BWD_DATA: case OP_CONV_BWD_WEIGHT: nwc_fail("nt_grad: no second derivative of a conv");
+    case OP_ATTN: attn_back(t, g); break;
+    case OP_ATTN_BWD: nwc_fail("nt_grad: no second derivative of attention");
     case OP_COUNT: break;
     }
 }
@@ -118,7 +178,7 @@ void nt_grad(nt loss, int n, const nt *wrt, nt *g)
     loss->gneed = -1;   /* -1: visited, need not yet known */
     while (top) {
         nt_node *t = stack[--top];
-        if (nl == cap || top + 3 >= cap) {
+        if (nl == cap || top + 6 >= cap) {
             cap *= 2;
             list = realloc(list, cap * sizeof *list), stack = realloc(stack, cap * sizeof *stack);
             if (!list || !stack) nwc_fail("out of memory");

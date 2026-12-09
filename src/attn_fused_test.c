@@ -1,0 +1,132 @@
+/* Attention as one node (nwc_attention, OP_ATTN): on the reference against nt_attention's composite (value and the gradients
+   of q, k, v and a mask), then compiled (the scalar kernel on the CPU and the GPU under f32, the tensor-core kernels under
+   NWC_GEMM=bf16, NWC_ACT=fp8 and the fp8 forward of NWC_ATTN_FP8=1) against the reference. */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <cuda_runtime.h>
+#include "jit.h"
+
+typedef struct { const char *name; int B, H, Sq, Sk, D, Dv, mask, causal, win; double sc; } acase;
+
+/* y = attention(q, k, v, mask) and its gradients (q, k, v, mask) of sum(y r), into o; fused 0: the composite with the hidden
+   keys as an additive -1e30 */
+static int64_t run(const acase *c, int backend, int fused, float *o)
+{
+    nwc_set_backend(backend);
+    const int64_t qs[4] = {c->B, c->H, c->Sq, c->D}, ks[4] = {c->B, c->H, c->Sk, c->D}, vs[4] = {c->B, c->H, c->Sk, c->Dv};
+    const int64_t ms[3] = {c->H, c->Sq, c->Sk}, ys[4] = {c->B, c->H, c->Sq, c->Dv};
+    nt P[4] = {nt_param("q", 4, qs), nt_param("k", 4, ks), nt_param("v", 4, vs), nt_param("m", 3, ms)};
+    for (int i = 0; i < 4; i++) nt_init_uniform(P[i], i == 3 ? -2 : -c->sc, i == 3 ? 2 : c->sc, 11 + (uint64_t)i);
+    nt_step_begin();
+    nt m = c->mask ? P[3] : nullptr, y;
+    if (fused) y = nwc_attention(P[0], P[1], P[2], m, c->causal, c->win);
+    else {
+        if (c->causal || c->win) {
+            float *h = malloc(sizeof(float) * (size_t)c->Sq * c->Sk);
+            for (int i = 0; i < c->Sq; i++)
+                for (int j = 0; j < c->Sk; j++)
+                    h[i * c->Sk + j] = (c->causal && j > i) || (c->win && (i - j >= c->win || j - i >= c->win)) ? -1e30f : 0.f;
+            nt hb = nt_input(NT_F32, 2, (int64_t[]){c->Sq, c->Sk}, h);
+            free(h);
+            m = m ? nt_add(m, hb) : hb;
+        }
+        setenv("NWC_ATTN", "0", 1);
+        y = nt_attention(P[0], P[1], P[2], m);
+        unsetenv("NWC_ATTN");
+    }
+    nt r = nt_rand(4, ys, 5), g[4];
+    const int np = c->mask ? 4 : 3;
+    nt_grad(nt_sum_all(nt_mul(y, nt_adds(r, -0.4))), np, P, g);
+    int64_t n = 0;
+    nt_out(y, o), n += nt_numel(y);
+    for (int i = 0; i < np; i++) nt_out(g[i], o + n), n += nt_numel(g[i]);
+    nt_step_end();
+    nt_free_all();
+    return n;
+}
+
+static int cmp(const char *what, const acase *c, const float *a, const float *b, double tol)
+{
+    /* per part (y, dq, dk, dv, dmask): the largest error against the part's largest value */
+    const int64_t len[5] = {(int64_t)c->B * c->H * c->Sq * c->Dv, (int64_t)c->B * c->H * c->Sq * c->D, (int64_t)c->B * c->H * c->Sk * c->D,
+                            (int64_t)c->B * c->H * c->Sk * c->Dv, (int64_t)c->H * c->Sq * c->Sk};
+    static const char *const nm[5] = {"y", "dq", "dk", "dv", "dm"};
+    int64_t off = 0;
+    int bad = 0;
+    printf("  %-8s %-10s", c->name, what);
+    for (int t = 0; t < (c->mask ? 5 : 4); t++) {
+        double mx = 0, err = 0, sum = 0;
+        for (int64_t i = 0; i < len[t]; i++) {
+            mx = fmax(mx, fabs(a[off + i]));
+            const double e = fabs((double)a[off + i] - b[off + i]);
+            err = e > err || e != e ? e : err, sum += e;
+        }
+        const int ok = err <= tol * mx;
+        printf(" %s %.1e%s", nm[t], err / mx, ok ? "" : " FAIL");
+        if (!t) printf(" (mean %.1e)", sum / (double)len[t] / mx);
+        bad |= !ok;
+        off += len[t];
+    }
+    printf("\n");
+    return bad;
+}
+
+static const acase cases[] = {
+    {"plain", 2, 3, 37, 37, 48, 48, 0, 0, 0, 1.5},
+    {"mask", 2, 2, 40, 70, 32, 16, 1, 0, 0, 1.5},
+    {"causal", 1, 2, 70, 70, 64, 64, 0, 1, 0, 2},
+    {"window", 1, 1, 50, 50, 16, 24, 1, 0, 5, 1.5},
+    {"long", 1, 2, 300, 260, 64, 32, 0, 0, 0, 1},
+    {"dims", 2, 1, 20, 33, 24, 40, 1, 1, 0, 1.5},
+};
+enum { NCASE = sizeof cases / sizeof *cases };
+
+static int64_t size_of(const acase *c)
+{
+    return (int64_t)c->B * c->H * (2 * c->Sq * c->Dv + c->Sq * c->D + c->Sk * (c->D + c->Dv)) + (int64_t)c->H * c->Sq * c->Sk + 16;
+}
+
+static int test_attn_fused(void)
+{
+    int bad = 0, ngpu = 0;
+    const int gpu = !cudaGetDeviceCount(&ngpu) && ngpu > 0;
+    const int was = nwc_backend();
+    for (int i = 0; i < NCASE; i++) {
+        const acase *c = &cases[i];
+        float *ref = malloc(sizeof(float) * (size_t)size_of(c)), *o = malloc(sizeof(float) * (size_t)size_of(c));
+        run(c, BK_REF, 1, ref);
+        run(c, BK_REF, 0, o);
+        bad |= cmp("composite", c, ref, o, 1e-5);
+        run(c, BK_CPU, 1, o);
+        bad |= cmp("cpu", c, ref, o, 1e-4);
+        if (gpu) {
+            run(c, BK_GPU, 1, o);
+            bad |= cmp("gpu f32", c, ref, o, 1e-4);
+            setenv("NWC_GEMM", "bf16", 1);
+            run(c, BK_GPU, 1, o);
+            bad |= cmp("gpu bf16", c, ref, o, 3e-2);
+            setenv("NWC_ACT", "fp8", 1);
+            setenv("NWC_ATTN_FP8", "0", 1);
+            run(c, BK_GPU, 1, o);
+            bad |= cmp("gpu fp8 act", c, ref, o, 3e-2);
+            setenv("NWC_ATTN_FP8", "1", 1);   /* the fp8 forward (forced: by default small ones stay bf16): e4m3 q, k, v, P (3 mantissa bits) */
+            run(c, BK_GPU, 1, o);
+            bad |= cmp("gpu fp8 attn", c, ref, o, 0.2);
+            setenv("NWC_ATTN_FP8_G", "2", 1), setenv("NWC_ATTN_FP8_NW", "1", 1);   /* (16-query tiles, two a block) */
+            run(c, BK_GPU, 1, o);
+            bad |= cmp("gpu fp8 g2", c, ref, o, 0.2);
+            unsetenv("NWC_ATTN_FP8_G"), unsetenv("NWC_ATTN_FP8_NW");
+            setenv("NWC_ATTN_FP8_RES", "0", 1);   /* (a key tile at a time) */
+            run(c, BK_GPU, 1, o);
+            bad |= cmp("gpu fp8 tile", c, ref, o, 0.2);
+            unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_ATTN_FP8"), unsetenv("NWC_ATTN_FP8_RES");
+        }
+        free(ref), free(o);
+    }
+    nwc_set_backend(was);
+    fflush(stdout);
+    return bad;
+}
+NWC_TEST(attn_fused);

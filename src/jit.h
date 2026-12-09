@@ -42,6 +42,7 @@ int x_subst(xpool *, int e, int v, int with);   /* e with variable v replaced */
 int x_node(xpool *, xn);                         /* the node as given, unsimplified */
 
 /* ---- programs (lower.c) ---- */
+#define NWC_DV 9   /* a direct conv's variant parameters (conv_cu.c plan) */
 typedef enum { SB_TEMP, SB_INPUT, SB_PARAM, SB_EXT } sbkind;
 /* slot storage besides nt_dtype (NWC_ACT): bf16; e4m3 bytes or e2m1 nibbles (element i in byte i / 2, bits 4 (i & 1)), then one
    ue8m0 scale byte per block of nwc_slot_bw elements from byte nwc_slot_so. Always channels-last (cl: C padded to 4, past 32 to
@@ -56,7 +57,7 @@ typedef struct {
     int64_t cl;           /* TEMP: 0 row-major; else a 5D [N][C][D][H][W] stored channels-last, [N][D][H][W][cl], C padded to cl */
 } jslot;
 
-typedef enum { K_MAP, K_SCATTER, K_MX4, K_GEMM, K_CONV, K_CONVW, K_QST } kkind;
+typedef enum { K_MAP, K_SCATTER, K_MX4, K_GEMM, K_CONV, K_CONVW, K_QST, K_ATTN } kkind;
 typedef enum { R_NONE, R_SUM, R_MAX } kred;
 typedef struct {
     kkind kind;
@@ -75,12 +76,20 @@ typedef struct {
        output gradient g(v5 n, v6 co, v7..v9 z y x), forward form aux the packed weights a CONVW kernel (root: Wt(v0 co, v1 ci,
        v2..v4 taps)) writes */
     int64_t dc[16];
+    /* CONV forward form, one phase of a strided conv's data gradient (lower.c dconv_kernel): output voxel o of the phase is
+       voxel S o + R of the full output F (dph S[3], R[3], F[3]); S[0] 0: not a phase */
+    int64_t dph[9];
     int fast;                         /* MAP (GPU, no reduction): the domain variable + 1 consecutive threads step along (0: the last) */
     int rperm;                        /* MAP, one reduction axis of extent R (GPU block reduction): its index q taken in the order
                                          (q % F) (R / F) + q / F, F = rperm (0: q), so consecutive threads read adjacent bytes of a
                                          channels-last operand whose channels are the axis' outer factor (a group norm's sums) */
     int dfma;                         /* CONV, CONVW: f32 FMA under NWC_GEMM=bf16 (a tiny channel count, schedule SC_FMA) */
-    int dv[8];                        /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
+    int dw;                           /* MAP (GPU): a depthwise conv as a tiled stencil (emit.c emit_dw; geometry dc): 1 the forward
+                                         form (input ga at v0..v4, weight gbx at v1 and taps v6..v8), 2 the weight gradient (x ga,
+                                         output gradient gbx at v5, v0, v6..v8 = n, c, z, y, x; taps added into a zeroed output) */
+    int dv[NWC_DV];                   /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
+    int wino;                         /* CONVW: its conv's dv[8] (0 the default, 1 direct, 2 Winograd: the packed weights' layout);
+                                         CONV: 1 direct only (schedule SC_DIRECT) */
     int ar;                           /* MAP: a copy whose output the replicas all-reduce in place, their number (dp.c) */
     int nxo, xo[8], xr[8];            /* MAP without a reduction, row-major: further outputs, slots xo stored xr at the output's index
                                          (lower.c absorb: an optimiser's moments with its parameter) */
@@ -90,20 +99,34 @@ typedef struct {
        value (the load epi) at v10..v14 (n, co, z, y, x), into slot sts[i] of [N][stg[i]] sums; CONVW: sts the slots it zeroes */
     int nst, st[3], sts[4], epi;
     int dmx;                          /* CONV forward form and its CONVW: the input stored e4m3 (ST_MX8), on the block-scaled mma */
+    int w8;                           /* ... e4m3 weights, an e2m1 input widened (NWC_W_E4M3, NWC_PREC) */
+    int dsp;                          /* CONV forward form and its CONVW: weights 2:4 along the input channels (nt_sparse24), on
+                                         the sparse mma (bf16 m16n8k32), the CONVW kernel compressing them */
     int qo;                           /* CONV forward form: its output slot a stored format (ST_*) its epilogue writes (lower.c fq) */
     uint64_t qseed;                   /* ... with this rounding seed (0 nearest) */
     uint64_t sqseed;                  /* CONV, dmx 3 / 4: the staged rounding's seed (0 nearest; else keyed by the flat index) */
     int sxl;                          /* CONV, dmx 3 / 4: its expression's one stored (MX, channels-last) load at the input's own
                                          position and channel, node + 1: staged 8 channels a vector load (0: per element) */
     int64_t stg[3];
+    int msk;                          /* CONV forward form: a block mask's slot + 1 (nt_sparse_begin; 0 none): tiles of blocks where it
+                                         is 0 skip their sums; mblk the blocks' extent in output voxels, mnb the mask's extent */
+    int64_t mblk[3], mnb[3];
     /* a shift slot [N][shg] the epilogue's shifted sums read (the first value any block stores for the group, so a group's
        variance does not cancel: lower.c add_m2): shs1 its slot + 1 (0: none), shx the index token of its load in the summands, shf
        the value to take it from (the summands' operand, an expression of the output value) */
     int shs1, shx, shf;
     int64_t shg;
+    /* ATTN (OP_ATTN, OP_ATTN_BWD; attn_cu.c on the GPU under bf16, else the scalar kernel of emit.c): dc[0] batch entries,
+       [1] Sq, [2] Sk, [3] D, [4] Dv, [5] causal, [6] window radius + 1, [7] 1 backward, [8] the fp8 kernel; at[] the operands'
+       expressions at v0 the batch entry, v1 query i, v2 key j, v3 q / k column d, v4 v column e: at[0] q(v0, v1, v3),
+       [1] k(v0, v2, v3), [2] v(v0, v2, v4), [3] mask(v0, v1, v2) or -1, backward [4] o(v0, v1, v4), [5] its log-sum-exp
+       (v0, v1), [6] dO(v0, v1, v4); the kernel's tasks: shape[0] (rank 1) */
+    int at[7];
     /* roofline accounting (lower.c, at lowering): DRAM bytes (every slot the kernel reads or writes, once, by dtype), multiply-adds,
        and whether a conv runs on the bf16 tensor cores */
     double rbytes, rmacs;
+    int s2d;        /* CONV: its input a space-to-depth (lower.c s2d_x), never a plain load of a buffer */
+    double tmacs;   /* CONV: the multiply-adds of the conv it stands for, when it does more (a space-to-depth's zero taps) */
     int rbf;
 } kern;
 
@@ -123,7 +146,8 @@ enum {
     SC_ROWMAJOR = 16,  /* no channels-last buffers */
     SC_NOGN = 32,      /* group-norm sums as reductions of their own, not in the conv epilogue */
     SC_STORE = 64,     /* elementwise nodes with several users stored, not recomputed in each (lower.c recompute) */
-    SC_NBITS = 7
+    SC_DIRECT = 128,   /* no Winograd: forward-form 3^3 convs on the direct conv's plans only (conv_cu.c) */
+    SC_NBITS = 8
 };
 /* GPU, one launch of a program (jit.c plan_gpu): grid, block, shared bytes, the argument slots, the slot to clear first */
 typedef struct glaunch {
@@ -191,17 +215,32 @@ int nwc_gemm_candidates(const kern *, gprec, int sms, gcfg *out, int max);
 void nwc_gemm_grid(const kern *, const gcfg *, unsigned grid[3], unsigned block[3]);
 /* the GPU launch shape of kernel i: block-per-output reduction or thread-per-output */
 int nwc_cu_blockred(const kern *);
+int nwc_cu_warpred(const kern *);                               /* a reduction, a warp an output (emit.c) */
+int nwc_cu_colred(const kern *);                                /* a reduction, 32 outputs a block (emit.c) */
+int nwc_cu_unrolled(const kern *);                              /* a map 4 elements a thread (emit.c) */
+int nwc_cu_tmap(const kern *, int *vo, int *vi);                /* a layout-changing map, tiled (emit.c) */
+int64_t nwc_cu_tmap_tiles(const kern *, int vo, int vi);        /* its blocks */
+int64_t nwc_cu_dw_tiles(const kern *);                          /* a depthwise conv's blocks (emit.c emit_dw) */
+int64_t nwc_ieval(const xpool *, int e, const int64_t *v);     /* an integer expression at the variables v (0 where it cannot) */
+int nwc_first_load(const xpool *, int e, int depth);           /* the first buffer load under e, -1 if none */
 int nwc_cu_split(const jprog *, const kern *);   /* blocks per output of a split block reduction */
 int64_t nwc_qst_tiles(const kern *);              /* QST on the GPU: its blocks, 32 positions of one channel block each */
 
 /* conv_cu.c: the direct conv kernels (CONV, CONVW) as CUDA C, their launch shape (zero: the runtime zeroes the output
    first), a description for the profile */
 char *nwc_emit_cu_conv(const jprog *, int ki, const char *name);   /* name: nullptr for k<ki> */
-int nwc_conv_params(const kern *, int vals[8][8]);                /* the tuner's values of each variant parameter (kern dv) */
-int nwc_conv_variant(const kern *, const int dv[8], char *sig, size_t n);   /* 0: no such plan; else its signature */
+int nwc_conv_params(const kern *, int vals[NWC_DV][8]);           /* the tuner's values of each variant parameter (kern dv) */
+int nwc_conv_variant(const kern *, const int dv[NWC_DV], char *sig, size_t n);   /* 0: no such plan; else its signature */
+int nwc_conv_wino(const kern *);                                  /* CONV: its plan is Winograd F(2,3) */
 void nwc_conv_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem, int *zero);
 void nwc_conv_desc(const kern *, char *buf, size_t n);
 int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weights' elements and type */
+/* attn_cu.c: the flash-attention kernels on the tensor cores (NWC_GEMM=bf16), their launch shape */
+int nwc_attn_tc(const kern *);                                  /* 0: the scalar kernel of emit.c */
+int nwc_attn_f8(const kern *);                                  /* the fp8 forward kernel */
+char *nwc_emit_cu_attn(const jprog *, int ki);
+void nwc_attn_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem);
+
 /* emit.c, for conv_cu.c: the statements of the subexpression at root (names t<id>, variables v<i>) */
 char *nwc_cu_sub(const kern *, int root, int ind);
 int nwc_kslots(const jprog *, const kern *, int *s);
@@ -210,6 +249,12 @@ int nwc_kslots(const jprog *, const kern *, int *s);
 char *nwc_cc(const char *src, int cuda);
 char **nwc_cc_many(char *const *srcs, int n, int cuda);   /* side by side; each result malloc'd */
 const char *nwc_mcc_path(void);
+/* the GPU code is made for, ten times its compute capability (1200 Blackwell RTX 50xx, 890 Ada, 860 / 800 Ampere): NWC_CUDA_ARCH's
+   number, else device 0's; 1200 on mcuda's CPU emulator. Gates what the kernels use (nwc_gpu_has) */
+int nwc_gpu_arch(void);
+const char *nwc_cuda_arch_flag(void);   /* mcc's --cuda-arch=N[a] for it (NWC_CUDA_ARCH verbatim if set) */
+enum { GPU_MXMMA, GPU_F8MMA, GPU_F8CVT, GPU_F4CVT };
+int nwc_gpu_has(int feature);   /* block-scaled mma (sm_120a); fp8 mma, fp8 conversions (sm_89+); fp4 conversions (sm_100a+) */
 
 /* jit.c */
 enum { BK_REF, BK_CPU, BK_GPU };
@@ -223,6 +268,14 @@ void nwc_gpu_plan(jprog *);           /* the launches of a GPU program (grid, bl
 extern int nwc_freeze_on;
 void nwc_freeze_note(jprog *, nt_node *const *leaf, int nleaf, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets);
 void nwc_freeze_reset(void);          /* the programs are going away */
+/* prec.c: trial programs (not cached; schedule 0, cached kernel tiles), run as a step or timed (kernels only, seconds) */
+jprog *nwc_jit_trial(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets);
+void nwc_jit_exec(jprog *, int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
+double nwc_jit_time(jprog *, int n, nt_node *const *roots);
+void nwc_jit_drop(jprog *);
+char *nwc_prec_path(const char *key);     /* <cache>/prec/<hash of the key and the device> (malloc'd) */
+float *nwc_param_host(nt_node *p);         /* a parameter's host copy, current */
+void nwc_param_host_written(nt_node *p);   /* ... written: every other copy is stale */
 void nwc_sync_val(nt_node *p);        /* a parameter's double value current (for the reference) */
 void nwc_param_dirty_val(nt_node *p); /* the double value was written: every other copy is stale */
 void nwc_jit_free_node(nt_node *);
@@ -267,3 +320,4 @@ extern int nwc_plan_nobudget;
 /* pool.c */
 int nwc_threads(void);
 void nwc_pfor(int64_t n, int64_t grain, void (*fn)(void *, int64_t, int64_t), void *ctx);
+void nwc_copy(void *dst, const void *src, size_t n);   /* memcpy, on the pool when large */
