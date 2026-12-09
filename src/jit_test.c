@@ -127,9 +127,9 @@ static int big(int bk)
     return bad;
 }
 static int test_jit_big_cpu(void) { return big(BK_CPU); }
-NWC_TEST(jit_big_cpu);
+NWC_TEST_F(jit_big_cpu, NWC_T_QUICK);
 static int test_jit_big_gpu(void) { return have_gpu() ? big(BK_GPU) : (printf("  no GPU\n"), NWC_SKIP); }
-NWC_TEST(jit_big_gpu);
+NWC_TEST_F(jit_big_gpu, NWC_T_QUICK);
 
 /* training: the same run on the reference and on bk; the loss curves agree and the steps replay one program */
 static int train(int bk)
@@ -149,9 +149,9 @@ static int train(int bk)
     return !(fp_le(fabs(a1 - r1), 1e-3 + 0.02 * r1) && fp_le(fabs(a0 - r0), 1e-5) && s1.programs - s0.programs <= 2 && s1.runs - s0.runs == 60);
 }
 static int test_jit_train_cpu(void) { return train(BK_CPU); }
-NWC_TEST(jit_train_cpu);
+NWC_TEST_F(jit_train_cpu, NWC_T_QUICK);
 static int test_jit_train_gpu(void) { return have_gpu() ? train(BK_GPU) : (printf("  no GPU\n"), NWC_SKIP); }
-NWC_TEST(jit_train_gpu);
+NWC_TEST_F(jit_train_gpu, NWC_T_QUICK);
 
 /* tensor-core GEMMs (tf32, bf16) against the reference, at sizes with ragged tile edges: the error relative to the
    largest output stays within what the format's mantissa allows */
@@ -217,7 +217,7 @@ static int test_jit_tensorcore(void)
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
     return tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2);
 }
-NWC_TEST(jit_tensorcore);
+NWC_TEST_F(jit_tensorcore, NWC_T_QUICK | NWC_T_PLAIN);
 
 /* GEMM schedules the device cannot launch (gridDim.y past 65535: a 2M-row product's 16- and 32-row tiles) are never picked:
    the tuner timed them as the fastest (the launch fails, nothing runs) and the step then left the output unwritten */
@@ -241,4 +241,4 @@ static int test_gemm_grid_limits(void)
     if (!bad) printf("  FAIL no unlaunchable candidate: the case no longer tests the check\n"), fails++;
     return fails;
 }
-NWC_TEST(gemm_grid_limits);
+NWC_TEST_F(gemm_grid_limits, NWC_T_QUICK);

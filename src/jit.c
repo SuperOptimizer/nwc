@@ -139,12 +139,14 @@ static struct {
     char *out;               /* records not yet written (the pipe was full) */
     size_t outn, outcap, outoff;
     unsigned char *done;
-    int nseq, capseq;
+    int nseq, capseq, seq0;   /* seq0: nseq when opened */
 } pool;
 static void pool_close(void)
 {
     if (!pool.n) return;
     close(pool.wfd);
+    if (pool.nseq == pool.seq0)   /* given nothing to do (the kernels were in the caches): not waited for to make their contexts */
+        for (int i = 0; i < pool.n; i++) kill(pool.pid[i], SIGKILL);
     char b[256];
     while (read(pool.rfd, b, sizeof b) > 0) {}
     for (int i = 0; i < pool.n; i++) waitpid(pool.pid[i], nullptr, 0);
@@ -229,7 +231,7 @@ static void pool_open(void)
     }
     free(env);
     close(in[0]), close(out[1]);
-    pool.wfd = in[1], pool.rfd = out[0];
+    pool.wfd = in[1], pool.rfd = out[0], pool.seq0 = pool.nseq;
     fcntl(pool.wfd, F_SETFL, O_NONBLOCK);   /* (pool_pump writes what fits) */
     if (!pool.n) close(pool.wfd), close(pool.rfd);
 }

@@ -322,6 +322,7 @@ pid_t nwc_spawn_io(const char *path, char *const *argv, char *const *envp, int q
 int nwc_cc_cached(const char *src, int cuda);
 FILE *nwc_cache_wopen(const char *path, char *tmp, size_t n);   /* a cache file written under a temporary name ... */
 void nwc_cache_wclose(FILE *, const char *tmp, const char *path);   /* ... and renamed to path (atomic) */
+const char *nwc_cache_dir(void);   /* NWC_CACHE, else ~/.cache/nwc (made if missing) */
 typedef struct nwc_ccjob nwc_ccjob;
 nwc_ccjob *nwc_cc_begin(const char *src, int cuda);   /* one compile, not waited for */
 char *nwc_cc_poll(nwc_ccjob *, int wait);              /* its path when done (the job freed), else nullptr */   /* whether nwc_cc has it already */   /* the cores this process may use (affinity, cgroup quota) */
