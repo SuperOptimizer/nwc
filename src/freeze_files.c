@@ -18,6 +18,9 @@ static const char f_pool_c[] = {
 static const char f_data_c[] = {
 #embed "../lib/data.c"
     , 0};
+static const char f_volcomp_h[] = {
+#embed "../third_party/volcomp/volcomp.h"
+    , 0};
 static const char f_nt_h[] = {
 #embed "../include/nt.h"
     , 0};
@@ -28,4 +31,4 @@ static const char f_nt_data_h[] = {
 const struct { const char *name, *text; size_t n; } nwc_frozen_files[] = {
     {"rt.h", f_rt_h, sizeof f_rt_h - 1},       {"rt.c", f_rt_c, sizeof f_rt_c - 1},       {"main.c", f_main_c, sizeof f_main_c - 1},
     {"pool.c", f_pool_c, sizeof f_pool_c - 1}, {"data.c", f_data_c, sizeof f_data_c - 1}, {"nt.h", f_nt_h, sizeof f_nt_h - 1},
-    {"nt_data.h", f_nt_data_h, sizeof f_nt_data_h - 1}, {nullptr, nullptr, 0}};
+    {"nt_data.h", f_nt_data_h, sizeof f_nt_data_h - 1}, {"volcomp.h", f_volcomp_h, sizeof f_volcomp_h - 1}, {nullptr, nullptr, 0}};
