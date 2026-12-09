@@ -45,8 +45,14 @@ an SM the chunks aim for). Staging is unrolled and branch free: an operand is ev
 and selected after, a batch of elements' loads in flight before their stores; the 2-stage ring spreads the next stage's pieces
 between the MMA groups (plain loads, as the staging does math), and the fp8 kernel copies its codes with `cp.async` (zero
 fill outside). Convs of 5e8 multiply-adds or more are tuned on the device like the GEMMs: a coordinate search from the default
-(every one-parameter change of the best so far in one module, the GPU kept busy 0.3 s first, 3 round-robin passes, up to 3
-rounds), kept in `<cache>/tune` per kernel source and device; `NWC_TUNE=0` keeps the defaults, `NWC_DCV=d0,..,d7` forces a
+(every one-parameter change of the best so far, the GPU kept busy 0.3 s first when idle, 3 round-robin passes timed by CUDA
+events, one run each and then the faster of two for the candidates within 10 % of the best, up to 3 rounds), kept in `<cache>/tune` per kernel source
+and device. All of a program's convs are searched at once, pipelined: each candidate a module of its own (its kernel named as in
+the program, the best so far found in the caches in the next round), mcc side by side, the workers compiling while the GPU
+times the kernels whose candidates are ready (each candidate loaded by a one-block launch while the device runs the
+kernel before; the last kernel timed run every 50 ms while none is ready, so the GPU stays clocked up), and a kernel's next
+round begun as soon as it is timed; identical convs are
+searched once; `NWC_TUNE=0` keeps the defaults, `NWC_DCV=d0,..,d7` forces a
 variant on every conv (tests). 64^3 x 64 kernels, before -> after (ms, idle GPU): bf16 weight gradient 1.46 -> 1.16, f32
 weight gradient 5.59 -> 4.21, fp8 forward / data gradient 0.65 -> 0.35 (block-scaled mma at one block an SM: at 128
 registers it spills), bf16 forward 0.99 -> 0.97; f32 forward unchanged. The 2-stage ring rarely beat a single stage with two
@@ -246,7 +252,8 @@ search from the default (each one-bit change of the best so far, up to 3 rounds;
 skipped), each built and timed on the device with the step's own inputs and parameters (its kernels write only its own
 arena), with kernel tiles from the tuner's cache and defaults elsewhere; the winner is then built tuned and kept per graph
 key and device in `<cache>/sched`. `NWC_SEARCH_MS` (default 30000) bounds the search, compiles included (a candidate that
-would overrun is not begun); `NWC_SEARCH=0` off, `=1` on for any step; `NWC_SCHED=<bits>` forces a schedule;
+would overrun is not begun; one whose roofline floor, each kernel at 1.2 x the spec bandwidth and 1.5 x the driver's clock, is
+above the best's time is not built, and a candidate's timing stops at a run 1.3 x the best's); `NWC_SEARCH=0` off, `=1` on for any step; `NWC_SCHED=<bits>` forces a schedule;
 `NWC_SEARCH_VERBOSE=1` reports. On the benchmarks here the default schedule won every time (bench1 64^3 x 16 / 64 channels,
 tinyconv, a 2-level GN U-Net at 64^3 x 16 with stride-2 down, trilinear up and concat, 71 GFLOP a step: GEMM convs 2-3x
 slower, FMA, materialised operands, row-major and unfused GN sums 3-20% slower), so steady-state times are unchanged
@@ -310,10 +317,19 @@ bytes, placed largest first at the lowest free offset (`src/lower.c` pack_arena;
 `NWC_ARENA_VERBOSE=1`: report). It was the sum of every temporary: a 6-level GN U-Net training step at 96^3 needed 6.5 GB, now
 3.5 GB (still ~4 KB a voxel: no recompute or offload, f32 activations by default). Compiling: mcuda compiles a kernel when it is
 first launched, and NVIDIA's driver compiles one program at a time in a process, so a new step of a few thousand kernels kept
-one core busy for minutes. Now each new module (a step's program, a tuner's candidates) is first compiled into mcuda's and the
-driver's caches by `NWC_JIT_PROCS` copies of the program (default half the cores, at most 16; 1: off), each taking every N-th
-kernel (microc branch `nwc/nets`: `__mcuda_precompile`, and the launch facts read from the kernel's own definition instead of
-a search from the start of a 57 MB module, which alone cost 70 s); `CUDA_CACHE_MAXSIZE` defaults to 4 GB. A 102M-parameter
+one core busy for minutes. Now the kernels of each new module (a step's program, a tuner's candidates) that mcuda's and the
+driver's caches lack (`__mcuda_precompile_pending`, microc branch `nwc/jitspeed`) are first compiled into them by `NWC_JIT_PROCS` workers, copies of the
+program (default the cores less one, as the affinity mask and the cgroup's CPU quota allow, fewer when the GPU's free memory
+would not hold their contexts, ~300 MB each; 1: off), which take the kernels one at a time from a pipe as they come free
+(microc branch `nwc/nets`: `__mcuda_precompile`, and the launch facts read from the kernel's own definition instead of a
+search from the start of a 57 MB module, which alone cost 70 s); `CUDA_CACHE_MAXSIZE` defaults to 4 GB. The workers are
+started before mcc runs on a module it has not compiled before (a context takes the driver ~0.1 s of one lock, 3.3 s for 26
+at once) and kept until the program is built (through a schedule search: every candidate's build), not started again per
+module. A step's program is compiled in parts of up to 64 kernels or 128 KB of source, the workers started as
+its lowering begins, mcc on them side by side (`nwc_cc_many`); children are started
+with `clone(CLONE_VM | CLONE_VFORK)` (a fork of a process holding a CUDA context copied gigabytes of page tables: tens of ms
+each, hundreds of times). `NWC_JIT_TIMES=1` prints where the compile and tune time went (mcc, workers, tuning launches,
+search) at exit. A 102M-parameter
 ResEnc U-Net step at 64^3 x 2 (4850 kernels), its kernels already in the caches: first step 70 s -> 16 s. Also: a 1^3
 weight gradient is the GEMM, not the direct conv (a convT's 64 -> 256 at 32^3 x 2: 568 ms -> under 1 ms), and pooling with
 windows that tile the input (stride = kernel, no pad) is a reshape and a reduction instead of a gather through a host-built
@@ -617,7 +633,8 @@ search from the default (each one-bit change of the best so far, up to 3 rounds;
 skipped), each built and timed on the device with the step's own inputs and parameters (its kernels write only its own
 arena), with kernel tiles from the tuner's cache and defaults elsewhere; the winner is then built tuned and kept per graph
 key and device in `<cache>/sched`. `NWC_SEARCH_MS` (default 30000) bounds the search, compiles included (a candidate that
-would overrun is not begun); `NWC_SEARCH=0` off, `=1` on for any step; `NWC_SCHED=<bits>` forces a schedule;
+would overrun is not begun; one whose roofline floor, each kernel at 1.2 x the spec bandwidth and 1.5 x the driver's clock, is
+above the best's time is not built, and a candidate's timing stops at a run 1.3 x the best's); `NWC_SEARCH=0` off, `=1` on for any step; `NWC_SCHED=<bits>` forces a schedule;
 `NWC_SEARCH_VERBOSE=1` reports. On the benchmarks here the default schedule won every time (bench1 64^3 x 16 / 64 channels,
 tinyconv, a 2-level GN U-Net at 64^3 x 16 with stride-2 down, trilinear up and concat, 71 GFLOP a step: GEMM convs 2-3x
 slower, FMA, materialised operands, row-major and unfused GN sums 3-20% slower), so steady-state times are unchanged

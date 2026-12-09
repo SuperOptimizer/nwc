@@ -182,7 +182,7 @@ typedef struct jprog {
     void *so;                         /* CPU: dlopen handle */
     void (**cfn)(void *const *, int64_t, int64_t);
     char *ptx;                        /* GPU */
-    void *mod;                        /* GPU: struct __mcuda_module * */
+    void **kmod;                      /* GPU: each kernel's module (struct __mcuda_module *: the program in parts, compiled side by side) */
     void *arena;
     gcfg *cfg;                        /* GPU: the schedule of each GEMM kernel */
     /* GPU, replay (jit.c): the launches' arguments worked out once; pinned buffers the outputs are copied to; the step's
@@ -208,6 +208,7 @@ int64_t nwc_slot_so(const jslot *);   /* ST_MX*: the scales' first byte */
 /* emit.c */
 char *nwc_emit_c(const jprog *);
 char *nwc_emit_cu(const jprog *);
+char *nwc_emit_cu_range(const jprog *, int k0, int k1);   /* the kernels k0 .. k1 - 1 alone */
 /* one GEMM kernel under a given schedule, named name (the tuner's candidates) */
 char *nwc_emit_cu_gemm(const jprog *, int ki, const gcfg *, const char *name);
 int nwc_gemm_candidates(const kern *, gprec, int sms, gcfg *out, int max);
@@ -246,6 +247,7 @@ int nwc_kslots(const jprog *, const kern *, int *s);
 
 /* cc.c: compile source text through the cache; returns the path of the built artefact (.so or .ptx), malloc'd */
 char *nwc_cc(const char *src, int cuda);
+char **nwc_cc_many(char *const *srcs, int n, int cuda);   /* side by side; each result malloc'd */
 const char *nwc_mcc_path(void);
 /* the GPU code is made for, ten times its compute capability (1200 Blackwell RTX 50xx, 890 Ada, 860 / 800 Ampere): NWC_CUDA_ARCH's
    number, else device 0's; 1200 on mcuda's CPU emulator. Gates what the kernels use (nwc_gpu_has) */
@@ -284,6 +286,18 @@ void *nwc_raw_alloc(size_t bytes);
 void nwc_raw_free(void *);
 typedef struct { int programs, compiles, runs; } nwc_jit_stats;
 nwc_jit_stats nwc_jit_get_stats(void);
+/* NWC_JIT_TIMES=1: where the compile / tune time goes, printed at exit */
+typedef struct { double mcc, pre, tload, tgemm, tgl, tconv, tcl, srch, build, first; long nwarm, nmcc, nccache, npre, nprek, ngemm, ngl, nconv, ncl, nrounds, nbuild; } nwc_jt_t;
+extern nwc_jt_t nwc_jt;
+double nwc_wall(void);
+int nwc_cpus(void);
+#include <sys/types.h>
+pid_t nwc_spawn(const char *path, char *const *argv, char *const *envp, int quiet);   /* without copying this process */
+pid_t nwc_spawn_io(const char *path, char *const *argv, char *const *envp, int quiet, int in, int out);   /* in / out: its stdin / stdout (-1: ours) */
+int nwc_cc_cached(const char *src, int cuda);
+typedef struct nwc_ccjob nwc_ccjob;
+nwc_ccjob *nwc_cc_begin(const char *src, int cuda);   /* one compile, not waited for */
+char *nwc_cc_poll(nwc_ccjob *, int wait);              /* its path when done (the job freed), else nullptr */   /* whether nwc_cc has it already */   /* the cores this process may use (affinity, cgroup quota) */
 
 /* jit.c, for dp.c: the pieces of a run */
 void *nwc_dev_copy(nt_node *);

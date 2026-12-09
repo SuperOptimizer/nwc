@@ -188,7 +188,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_CUDA_ARCH` | mcc flag for the target, e.g. `--cuda-arch=890`; default the device's (`--cuda-arch=1200a` on an RTX 50xx) |
 | `NWC_KEEP_SOURCE=1` | keep the generated C / .cu in the cache |
 | `NWC_JIT_VERBOSE` | show mcuda's per-kernel compile messages |
-| `NWC_JIT_PROCS` | processes that precompile a new module's kernels (default half the cores, max 16; 1 off) |
+| `NWC_JIT_PROCS` | worker processes that precompile a new module's kernels (default the usable cores less one, max 64; 1 off) |
+| `NWC_JIT_TIMES` | `1`: print where compile and tune time went at exit |
 | `NWC_PRECOMPILE`, `NWC_PRECOMPILE_PART` | internal: set by nwc for its precompile children |
 | `NWC_THREADS` | CPU thread-pool size |
 | `NWC_GEMM` | `f32`, `tf32`, `bf16`: GPU operand type |
