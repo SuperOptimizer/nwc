@@ -206,6 +206,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_SEARCH_VERBOSE=1` | report the search |
 | `NWC_SCHED=<bits>` | force a schedule |
 | `NWC_GRAPH=0` | no CUDA-graph replay |
+| `NWC_SASS=auto` | per GPU kernel the fastest of ptxas, mcc's own SASS and own SASS superoptimised at its first launch (mcuda `MCUDA_SASS=auto`; `super`: own superoptimised always; `own`, `driver`); default unset: ptxas |
 | `NWC_HOSTTIME=1` | print where a step's host time goes |
 | `NWC_PROFILE=1` | per-kernel time, bytes, MACs, roofline at exit |
 | `NWC_PROFILE=min` | per-kernel fastest run (a shared GPU) |
