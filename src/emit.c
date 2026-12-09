@@ -148,17 +148,22 @@ static const char *numf(double v)   /* a float constant */
     return s;
 }
 /* x / d and x % d of an unsigned 32-bit x below 2^31 (x an expression of type unsigned) */
+static int lg2(int64_t d) { int l = 0; while ((1ll << l) < d) l++; return l; }
+/* (a power of two lifted as a shift or a mask: the text then says only that it is one, and a runtime shift costs what a
+   constant one does, where the general fast division is three instructions; mednext's maps were 13% slower without) */
 static const char *udiv(const char *x, int64_t d)
 {
     char *s = ring();
-    if (lift_on) snprintf(s, 160, "nwc_udiv(%s, \001D%llx\002)", x, (unsigned long long)d);
+    if (lift_on && d > 0 && !(d & (d - 1))) snprintf(s, 160, "(%s >> \001u%x\002)", x, lg2(d));
+    else if (lift_on) snprintf(s, 160, "nwc_udiv(%s, \001D%llx\002)", x, (unsigned long long)d);
     else snprintf(s, 160, "(%s / %lluu)", x, (unsigned long long)d);
     return s;
 }
 static const char *umod(const char *x, int64_t d)
 {
     char *s = ring();
-    if (lift_on) snprintf(s, 160, "nwc_umod(%s, \001D%llx\002, \001u%llx\002)", x, (unsigned long long)d, (unsigned long long)d);
+    if (lift_on && d > 0 && !(d & (d - 1))) snprintf(s, 160, "(%s & \001u%llx\002)", x, (unsigned long long)(d - 1));
+    else if (lift_on) snprintf(s, 160, "nwc_umod(%s, \001D%llx\002, \001u%llx\002)", x, (unsigned long long)d, (unsigned long long)d);
     else snprintf(s, 160, "(%s %% %lluu)", x, (unsigned long long)d);
     return s;
 }
@@ -261,6 +266,18 @@ static void stmt(sbuf *b, const kern *k, int e, int ind)
         snprintf(ta, sizeof ta, "(unsigned)t%d", a);
         if (fdv && (x->op == B_DIV || x->op == B_MOD)) {
             sb(b, "(int64_t)%s", x->op == B_DIV ? udiv(ta, C->i) : umod(ta, C->i));
+            break;
+        }
+        if ((x->op == B_DIV || x->op == B_MOD) && A->ty == TY_I && C->k == X_CI) {
+            /* (a divisor the fast path does not take, a negative dividend's floor division: a literal, so the compiler
+               divides by a constant, not the subroutine a variable takes; mednext's depthwise maps were 4 times slower) */
+            const long long dv = (long long)C->i;
+            /* (in the type the variable had: a 32-bit dividend's division stays 32-bit, as before) */
+            const int w32 = A->lo >= INT32_MIN && A->hi <= INT32_MAX && C->lo >= INT32_MIN && C->hi <= INT32_MAX;
+            char lit[32];
+            snprintf(lit, sizeof lit, w32 ? "%lld" : "%lldll", dv);
+            if (x->op == B_DIV) sb(b, A->lo >= 0 ? "t%d / %s" : "nwc_fdiv(t%d, %s)", a, lit);
+            else sb(b, A->lo >= 0 ? "t%d %% %s" : "nwc_fmod(t%d, %s)", a, lit);
             break;
         }
         switch ((xbin)x->op) {
@@ -392,6 +409,13 @@ static void out_index(sbuf *b, const kern *k)
             else sb(b, "%s(int64_t)v%d * %s", any++ ? " + " : "", d, num('l', st));
         }
     if (!any) sb(b, "0");
+}
+/* ... at flat, the domain's row-major index of total elements: when the domain is the output's shape, flat itself (with
+   lifted strides the sum of products is 64-bit multiplies the compiler cannot fold, 10% of a streaming map) */
+static void out_index_flat(sbuf *b, const kern *k, const char *flat, int64_t total)
+{
+    if (lift_on && total == prod(k->shape, 0, k->rank)) sb(b, "(int64_t)%s", flat);
+    else out_index(b, k);
 }
 
 static void unravel32(sbuf *b, int v0, int v1, const int64_t *ext, const char *flat, int ind);
@@ -1090,6 +1114,10 @@ static int lift_ok(const jprog *p, const kern *k)
     static int off = -1;
     if (off < 0) off = getenv("NWC_NO_LIFT") && strcmp(getenv("NWC_NO_LIFT"), "0");
     if (off || prod(k->shape, 0, k->rank) >= (1ll << 31) || prod(k->red, 0, k->nred) >= (1ll << 31)) return 0;
+    /* stencils keep their shapes: a depthwise conv's weight gradient (emit_dw) and a reduction over a small window (a
+       depthwise conv or a pool as a map) do index arithmetic an element that literals fold (mednext: 25-40% slower each,
+       16% of its step, lifted) */
+    if (k->dw || (k->redop != R_NONE && prod(k->red, 0, k->nred) <= 64)) return 0;
     int sl[NWC_KSLOTS];
     const int ns = kslots(p, k, sl);
     for (int i = 0; i < ns; i++)
@@ -1175,7 +1203,9 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         unravel_vars(b, k, 0, k->rank, k->shape, "p", 8);
         emit_level(b, &L, 1, 8);
         acc_init(b, k, aty, 8);
-        sb(b, "        for (int64_t q = part * 256 + threadIdx.x; q < %s; q += %s) {\n", num('l', prod(k->red, 0, k->nred)), num('i', 256 * S));
+        if (lift_on)   /* (32-bit, its step a literal: a lifted bound and step cost the loop a third of its speed in 64 bits) */
+            sb(b, "        for (int q = (int)part * 256 + (int)threadIdx.x; q < %s; q += %d) {\n", num('i', prod(k->red, 0, k->nred)), 256 * S);
+        else sb(b, "        for (int64_t q = part * 256 + threadIdx.x; q < %s; q += %s) {\n", num('l', prod(k->red, 0, k->nred)), num('i', 256 * S));
         if (k->rperm) sb(b, "            const int64_t qp = (int64_t)%s * %s + (int64_t)%s;\n", umod("(unsigned)q", k->rperm), num('l', k->red[0] / k->rperm),
                          udiv("(unsigned)q", k->rperm));   /* (lower.c red_perm) */
         unravel_vars(b, k, k->rank, k->rank + k->nred, k->red, k->rperm ? "qp" : "q", 12);
@@ -1276,7 +1306,7 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             sb(b, "            {\n                const int p = p0 + %d * st;\n", u);
             unravel_i32(b, k, total, f32, 16);
             emit_level(b, &L, 1, 16);
-            sb(b, "                r%d = t%d;\n                o%d = ", u, k->root, u), out_index(b, k), sb(b, ";\n");
+            sb(b, "                r%d = t%d;\n                o%d = ", u, k->root, u), out_index_flat(b, k, "p", f32 < 0 ? total : -1), sb(b, ";\n");
             for (int j = 0; j < k->nxo; j++) sb(b, "                b%d[o%d] = (%s)t%d;\n", k->xo[j], u, ctype(p->slot[k->xo[j]].dt), k->xr[j]);
             sb(b, "            }\n");
         }
@@ -1284,8 +1314,8 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         sb(b, "        } else\n            for (int p = p0; p < %s; p += st) {\n", num('i', total));
         unravel_i32(b, k, total, f32, 16);
         emit_level(b, &L, 1, 16);
-        for (int j = 0; j < k->nxo; j++) sb(b, "                b%d[", k->xo[j]), out_index(b, k), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->xo[j]].dt), k->xr[j]);
-        sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = (%s)t%d;\n            }\n    }\n}\n", ctype(p->slot[k->out].dt), k->root);
+        for (int j = 0; j < k->nxo; j++) sb(b, "                b%d[", k->xo[j]), out_index_flat(b, k, "p", f32 < 0 ? total : -1), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->xo[j]].dt), k->xr[j]);
+        sb(b, "                b%d[", k->out), out_index_flat(b, k, "p", f32 < 0 ? total : -1), sb(b, "] = (%s)t%d;\n            }\n    }\n}\n", ctype(p->slot[k->out].dt), k->root);
         lv_free(&L);
         return;
     }
@@ -1324,7 +1354,8 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         for (int r = 0; r < k->nred; r++)
             if (k->red[r] > 1) {
                 const int v = k->rank + r;
-                if (k->red[r] < (1ll << 31)) sb(b, "%*sfor (int v%d = 0; v%d < %s; v%d++) {\n", ind, "", v, v, num('i', k->red[r]), v);
+                if (k->red[r] <= 16) sb(b, "%*sfor (int v%d = 0; v%d < %d; v%d++) {\n", ind, "", v, v, (int)k->red[r], v);   /* (short: unrolled, its bound a literal) */
+                else if (k->red[r] < (1ll << 31)) sb(b, "%*sfor (int v%d = 0; v%d < %s; v%d++) {\n", ind, "", v, v, num('i', k->red[r]), v);
                 else sb(b, "%*sfor (int64_t v%d = 0; v%d < %s; v%d++) {\n", ind, "", v, v, num('l', k->red[r]), v);
                 ind += 4;
                 emit_level(b, &L, l++, ind);
