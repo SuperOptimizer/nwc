@@ -742,7 +742,7 @@ staging and the software encode in the epilogue cost more than the reads saved a
 
 ### Tuning on Ada and Ampere (RTX 4090, RTX A5000; RunPod 2026-12-09)
 
-- "GEMMs at 0.02-0.2 TFLOP/s" was the CPU backend: `NWC_BACKEND` defaults to `cpu`, so a net run without
+- "GEMMs at 0.02-0.2 TFLOP/s" was the CPU backend: `NWC_BACKEND` defaulted to `cpu` then (now: the GPU when there is one), so a net run without
   `NWC_BACKEND=gpu` lowers every conv to an im2col GEMM on the host (ufsm_tiny train 26 s a step on the 4090 pod's CPU).
   On the GPU no op falls to a pathological path.
 - The conv tuner could crash a fresh tuning with the driver's ptxas (error 700 at the next load; 3 of 3 runs of a 64^3 x 64

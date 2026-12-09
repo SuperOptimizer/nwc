@@ -1180,7 +1180,19 @@ static void emit_cu_kernel1(sbuf *b, const jprog *p, int ki)
     } else unravel_vars(b, k, 0, k->rank, k->shape, "p", 8);
     emit_level(b, &L, 1, 8);
     int ind = 8, l = 2;
-    if (k->kind == K_SCATTER) {
+    if (k->kind == K_SCATTER && k->part) {
+        /* deterministic: the value into its output's 128-bit fixed point (integer part, then 64 bits of fraction: every f32 in
+           [2^-41, 2^62) exactly), integer adds in any order the same sum; past that range (or not finite) a float added apart.
+           k<i>_f joins them */
+        sb(b, "%*sif (t%d >= 0 && t%d < %lldll) {\n", ind, "", k->aux, k->aux, (long long)p->slot[k->out].numel);
+        sb(b, "%*s    const float v_ = t%d;\n%*s    unsigned long long *q_ = (unsigned long long *)b%d + 3 * t%d;\n", ind, "", k->root, ind, "",
+           k->part - 1, k->aux);
+        sb(b, "%*s    if (fabsf(v_) < 0x1p62f) {\n"
+              "%*s        const double h_ = floor((double)v_);\n"
+              "%*s        const unsigned long long l_ = (unsigned long long)(((double)v_ - h_) * 0x1p64), o_ = atomicAdd(q_, l_);\n"
+              "%*s        atomicAdd(q_ + 1, (unsigned long long)(long long)h_ + (o_ + l_ < o_ ? 1ull : 0ull));\n"
+              "%*s    } else atomicAdd((float *)(q_ + 2), v_);\n%*s}\n", ind, "", ind, "", ind, "", ind, "", ind, "", ind, "");
+    } else if (k->kind == K_SCATTER) {
         sb(b, "%*sif (t%d >= 0 && t%d < %lldll) atomicAdd(&b%d[t%d], t%d);\n", ind, "", k->aux, k->aux, (long long)p->slot[k->out].numel,
            k->out, k->aux, k->root);
     } else if (k->redop != R_NONE) {
@@ -1202,7 +1214,15 @@ static void emit_cu_kernel1(sbuf *b, const jprog *p, int ki)
     }
     sb(b, "    }\n}\n");
     lv_free(&L);
+    if (k->kind == K_SCATTER && k->part) {   /* (jit.c plan_gpu: after it, an output a thread) */
+        sb(b, "extern \"C\" __global__ void k%d_f(", ki);
+        for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
+        sb(b, ") {\n    const int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x;\n    if (e >= %lldll) return;\n", (long long)p->slot[k->out].numel);
+        sb(b, "    const unsigned long long *q = (const unsigned long long *)b%d + 3 * e;\n", k->part - 1);
+        sb(b, "    b%d[e] = (float)((double)(long long)q[1] + (double)q[0] * 0x1p-64) + *(const float *)(q + 2);\n}\n", k->out);
+    }
 }
+int nwc_scatter_fin(const kern *k) { return k->kind == K_SCATTER && k->part; }
 
 char *nwc_emit_cu_range(const jprog *p, int k0, int k1)
 {

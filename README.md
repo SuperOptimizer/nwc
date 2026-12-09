@@ -7,7 +7,8 @@ programs are cached on disk and in memory; a step seen before replays its progra
 
 A program builds a step with `nt_*` calls between `nt_step_begin` and `nt_step_end`; nothing runs until the step ends
 (or `nt_read`, a graph break). `NWC_BACKEND` picks how it runs: `ref` (the reference interpreter, double precision, the
-oracle every compiled kernel is tested against), `cpu` (default) or `gpu`.
+oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` when mcuda finds a GPU (and
+`MCUDA_BACKEND` is not `cpu`), else `cpu`.
 
 ## Quick start
 

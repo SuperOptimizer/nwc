@@ -35,8 +35,7 @@ static void step(float *l, float **g)
 /* the backend NWC_BACKEND names (an earlier test may have left another) */
 static int env_backend(void)
 {
-    const char *e = getenv("NWC_BACKEND");
-    nwc_set_backend(e && !strcmp(e, "gpu") ? BK_GPU : e && !strcmp(e, "ref") ? BK_REF : BK_CPU);
+    nwc_set_backend(nwc_backend_default());
     return nwc_backend();
 }
 
@@ -176,3 +175,51 @@ static int test_plan_auto(void)
     return bad;
 }
 NWC_TEST_F(plan_auto, NWC_T_QUICK);
+
+/* recomputation of data-gradient convs, the weight gradients' partials on (lower.c conv_partials, their gap after the data
+   gradient): the planner recomputes some, and the loss and gradients are the unplanned step's. Such recomputes were once
+   turned off (a recomputed copy gave gradients 1e10 off): rewrite freed a remapped kernel's expressions, which a later
+   recompute of a slot that kernel writes copied (plan.c remap_pool, fixed since) */
+static int test_plan_recompute_dgrad(void)
+{
+    unsetenv("NWC_WG_ATOMIC");
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    for (int i = 0; i < NL; i++) {
+        char nm[3][16];
+        snprintf(nm[0], 16, "w%d", i), snprintf(nm[1], 16, "g%d", i), snprintf(nm[2], 16, "b%d", i);
+        W[i] = nt_param(nm[0], 5, (int64_t[]){C, i ? C : 1, 3, 3, 3});
+        G[i] = nt_param(nm[1], 1, (int64_t[]){C}), Bi[i] = nt_param(nm[2], 1, (int64_t[]){C});
+        nt_init_he(W[i], 27 * (i ? C : 1), 70 + i);
+        nt_init_uniform(G[i], 0.8, 1.2, 80 + i), nt_init_uniform(Bi[i], -0.1, 0.1, 90 + i);
+    }
+    int64_t n[3 * NL];
+    float *ref[3 * NL], *got[3 * NL], l0, l1;
+    for (int i = 0; i < 3 * NL; i++) {
+        n[i] = i % 3 ? C : C * (i ? C : 1) * 27;
+        ref[i] = malloc((size_t)n[i] * sizeof(float)), got[i] = malloc((size_t)n[i] * sizeof(float));
+    }
+    nt_set_vram(0);
+    step(&l0, ref);
+    const nt_mem_info m0 = nt_mem_last();
+    setenv("NWC_PLAN", "recompute", 1);
+    int bad = 0, bd = 0, re = 0;
+    for (int pct = 90; pct >= 50 && !bd; pct -= 10) {
+        nt_set_vram(m0.live * pct / 100 + m0.params);
+        nwc_jit_reset();
+        step(&l1, got);
+        bd = nwc_plan_last_bd, re = nt_mem_last().recompute;
+        for (int rep = 0; rep < 2; rep++) step(&l1, got);   /* (the GPU replays a graph from the second run) */
+        double e = fabs(l1 - l0) / fabs(l0);
+        for (int i = 0; i < 3 * NL; i++) e = fmax(e, maxrel(ref[i], got[i], n[i]));
+        printf("  budget %d%% of the live peak: %d recomputed, %d of them data-gradient convs; max rel diff %.1e%s\n", pct, re, bd, e, e > 1e-5 ? " FAIL" : "");
+        bad |= e > 1e-5;
+    }
+    if (!bd && nwc_backend() == BK_GPU) printf("  no data-gradient conv recomputed FAIL\n"), bad = 1;
+    else if (!bd) printf("  (no direct data-gradient convs on the CPU: the GEMM form)\n");
+    unsetenv("NWC_PLAN");
+    nt_set_vram(-1);
+    nwc_jit_reset();
+    for (int i = 0; i < 3 * NL; i++) free(ref[i]), free(got[i]);
+    return bad;
+}
+NWC_TEST_F(plan_recompute_dgrad, NWC_T_QUICK);

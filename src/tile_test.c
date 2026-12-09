@@ -76,8 +76,7 @@ static float *whole(net_t *n, const float *v, const int64_t *s, int64_t *outn)
 /* the backend NWC_BACKEND names (an earlier test may have left another) */
 static int env_backend(void)
 {
-    const char *e = getenv("NWC_BACKEND");
-    nwc_set_backend(e && !strcmp(e, "gpu") ? BK_GPU : e && !strcmp(e, "ref") ? BK_REF : BK_CPU);
+    nwc_set_backend(nwc_backend_default());
     return nwc_backend();
 }
 

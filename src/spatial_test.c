@@ -14,8 +14,7 @@
 
 static int env_backend(void)
 {
-    const char *e = getenv("NWC_BACKEND");
-    nwc_set_backend(e && !strcmp(e, "gpu") ? BK_GPU : e && !strcmp(e, "ref") ? BK_REF : BK_CPU);
+    nwc_set_backend(nwc_backend_default());
     return nwc_backend();
 }
 static double reldiff(const float *a, const float *b, int64_t n)

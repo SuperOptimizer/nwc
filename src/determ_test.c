@@ -167,3 +167,44 @@ static int test_norm_variance(void)
 }
 NWC_TEST_F(norm_variance, NWC_T_QUICK);
 
+
+/* scatter_add (and gather's gradient, which is one) on the GPU: many values into few outputs, magnitudes 1e-6 to 1e4; two runs
+   give the same bits (exact 128-bit fixed-point sums, emit.c), each output within an ulp of the sum in double. The float
+   atomics they replaced changed the low bits from run to run */
+static int test_scatter_repeat(void)
+{
+    if (!gpu_here()) return printf("  no GPU\n"), NWC_SKIP;
+    enum { M = 1 << 20, NO = 1000, NS = 4096 };
+    int32_t *ix = malloc(M * 4), *gx = malloc(M * 4);
+    float *v = malloc(M * 4), *src = malloc(NS * 4), *o[2], *g[2];
+    unsigned s = 5;
+    for (int i = 0; i < M; i++) {
+        ix[i] = (int)(lcg(&s) >> 8) % NO, gx[i] = (int)(lcg(&s) >> 8) % NS;
+        v[i] = unif(&s) * (i % 3 == 0 ? 1e4f : i % 3 == 1 ? 1.f : 1e-6f);
+    }
+    for (int i = 0; i < NS; i++) src[i] = unif(&s);
+    nwc_set_backend(BK_GPU);
+    nt S = nt_param("src", 1, (int64_t[]){NS});
+    nt_param_set(S, src);
+    for (int k = 0; k < 2; k++) {
+        o[k] = malloc(NO * 4), g[k] = malloc(NS * 4);
+        nt_step_begin();
+        nt I = nt_input(NT_I32, 1, (int64_t[]){M}, ix), V = nt_input(NT_F32, 1, (int64_t[]){M}, v), G = nt_input(NT_I32, 1, (int64_t[]){M}, gx);
+        nt L = nt_sum_all(nt_mul(nt_gather(S, G), V)), dS;
+        nt_grad(L, 1, &S, &dS);
+        nt_out(nt_scatter_add(I, V, NO), o[k]), nt_out(dS, g[k]);
+        nt_step_end();
+    }
+    nt_free_all();
+    nwc_set_backend(BK_CPU);
+    double *e = calloc(NO, sizeof *e), *eg = calloc(NS, sizeof *eg);
+    for (int i = 0; i < M; i++) e[ix[i]] += v[i], eg[gx[i]] += v[i];
+    int diff = 0, far = 0;
+    for (int j = 0; j < NO; j++) diff += memcmp(&o[0][j], &o[1][j], 4) != 0, far += !(fabs(o[0][j] - e[j]) <= fabs(e[j]) * 0x1p-23 + 1e-30);
+    for (int j = 0; j < NS; j++) diff += memcmp(&g[0][j], &g[1][j], 4) != 0, far += !(fabs(g[0][j] - eg[j]) <= fabs(eg[j]) * 0x1p-23 + 1e-30);
+    printf("  %d of %d outputs differ between runs, %d off the exact sum by over an ulp%s\n", diff, NO + NS, far, diff || far ? " FAIL" : "");
+    for (int k = 0; k < 2; k++) free(o[k]), free(g[k]);
+    free(ix), free(gx), free(v), free(src), free(e), free(eg);
+    return diff || far;
+}
+NWC_TEST_F(scatter_repeat, NWC_T_QUICK);

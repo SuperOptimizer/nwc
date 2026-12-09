@@ -346,6 +346,7 @@ static void rewrite(pctx *c, sv *v)
 }
 
 static double now_s(void);
+int nwc_plan_last_bd;
 void nwc_plan(jprog *p)
 {
     const int ns = p->nslot, nk = p->nk, gpu = p->backend == BK_GPU;
@@ -410,7 +411,7 @@ void nwc_plan(jprog *p)
         if (best < 0) continue;
         q->lastb = c.use[s][best], q->cut = c.use[s][best + 1];
         const kern *w = &p->k[c.writer[s]];
-        if (w->kind == K_CONVW || w->nore) continue;
+        if (w->kind == K_CONVW) continue;
         c.cand[s] = 1;
         int sl[256];
         const int n = nwc_kslots(p, w, sl);
@@ -503,6 +504,8 @@ void nwc_plan(jprog *p)
             if (now_s() - ta > 60) break;
         }
     }
+    nwc_plan_last_bd = 0;
+    for (int s = 0; s < ns; s++) nwc_plan_last_bd += v[s].mode == PM_RE && p->k[c.writer[s]].kind == K_CONV && p->k[c.writer[s]].bd;
     if (nre + noff) rewrite(&c, v);
     else {
         item *it = calloc((size_t)ns + 1, sizeof *it);

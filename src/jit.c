@@ -304,13 +304,22 @@ static jprog **tab;
 static size_t tabcap, tabn;
 static nwc_jit_stats stats;
 
+/* NWC_BACKEND, else the GPU when mcuda runs on one (a device there and MCUDA_BACKEND not cpu), else the CPU */
+const char *mcuda_backend(void);
+int nwc_backend_default(void)
+{
+    const char *e = getenv("NWC_BACKEND"), *m = getenv("MCUDA_BACKEND");
+    if (e && *e) {
+        const int b = !strcmp(e, "cpu") ? BK_CPU : !strcmp(e, "gpu") ? BK_GPU : !strcmp(e, "ref") ? BK_REF : -1;
+        if (b < 0) nwc_fail("NWC_BACKEND=%s: ref, cpu or gpu", e);
+        return b;
+    }
+    if (m && !strcmp(m, "cpu")) return BK_CPU;
+    return !strcmp(mcuda_backend(), "gpu") ? BK_GPU : BK_CPU;
+}
 int nwc_backend(void)
 {
-    if (backend < 0) {
-        const char *e = getenv("NWC_BACKEND");
-        backend = !e || !strcmp(e, "cpu") ? BK_CPU : !strcmp(e, "gpu") ? BK_GPU : !strcmp(e, "ref") ? BK_REF : -1;
-        if (backend < 0) nwc_fail("NWC_BACKEND=%s: ref, cpu or gpu", e);
-    }
+    if (backend < 0) backend = nwc_backend_default();
     return backend;
 }
 void nwc_set_backend(int b) { backend = b; }
@@ -1606,7 +1615,13 @@ static void plan_gpu(jprog *p)
         l->zero = -1, l->zbytes = (size_t)p->slot[k->out].numel * esize(p->slot[k->out].dt);
         l->grid[0] = l->grid[1] = l->grid[2] = 1, l->block[0] = 256, l->block[1] = l->block[2] = 1;
         int64_t work;
-        if (k->kind == K_SCATTER) l->zero = k->out;
+        if (k->kind == K_SCATTER) {   /* (exact sums: its scratch cleared, then k<i>_f writes the output: emit.c) */
+            if (nwc_scatter_fin(k)) {
+                l->zero = k->part - 1, l->zbytes = (size_t)p->slot[k->part - 1].numel * sizeof(float);
+                const int64_t g = (p->slot[k->out].numel + 255) / 256;
+                l->fname = kfname(i), l->fgrid[0] = (unsigned)g, l->fgrid[1] = l->fgrid[2] = 1, l->fblock[0] = 256, l->fblock[1] = l->fblock[2] = 1;
+            } else l->zero = k->out;
+        }
         if (k->kind == K_CONV || k->kind == K_CONVW) {
             int zero;
             nwc_conv_grid(k, l->grid, l->block, &l->shm, &zero);

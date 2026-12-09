@@ -157,7 +157,9 @@ static int run_tests(int argc, char **argv)
     qsort(t, n, sizeof *t, cmp_test);
     const char *bk = getenv("MCUDA_BACKEND"), *nb = getenv("NWC_BACKEND");
     const char *rg = getenv("NWC_TEST_REQUIRE_GPU");   /* (set: a GPU machine, whatever the backend variables say) */
-    const int gpu = (bk && !strcmp(bk, "gpu")) || (nb && !strcmp(nb, "gpu")) || (rg && strcmp(rg, "0"));
+    /* (a GPU by its device nodes, not by mcuda: the forked tests open the driver, this process must not) */
+    const int gpu = (bk && !strcmp(bk, "gpu")) || (nb && !strcmp(nb, "gpu")) || (rg && strcmp(rg, "0")) ||
+                    (!(bk && !strcmp(bk, "cpu")) && !(nb && *nb) && (!access("/dev/nvidiactl", F_OK) || !access("/dev/dxg", F_OK)));
     int jobs = getenv("NWC_TEST_J") ? atoi(getenv("NWC_TEST_J")) : 0, quick = 0, nn = 0;
     char *names[argc + 1];
     const char *areas = nullptr;

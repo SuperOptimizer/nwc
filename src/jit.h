@@ -95,8 +95,6 @@ typedef struct {
                                          sums them in order: lower.c dw_partials); 0: added atomically into the output. CONV weight
                                          gradient: [chunk][weights], wpartn rows (its chunks at most; lower.c conv_partials) */
     int wpartn;
-    int nore;                         /* a data-gradient conv: never recomputed by the planner (plan.c: a recomputed copy gave
-                                         wrong gradients in plan_budget once wg partials opened a gap after one; not understood) */
     int dv[NWC_DV];                   /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
     int wino;                         /* CONVW: its conv's dv[8] (0 the default, 1 direct, 2 Winograd: the packed weights' layout);
                                          CONV: 1 direct only (schedule SC_DIRECT) */
@@ -273,6 +271,7 @@ int nwc_conv_fin(const kern *);   /* its statistics finished by a kernel of thei
 int64_t nwc_conv_wgq_bytes(const kern *);   /* the mxf4 weight gradient's CONVW: its rounded operands' bytes */
 int nwc_sms(void);   /* the device's SMs (conv_cu.c) */
 int64_t nwc_gemm_tiles(const kern *, const gcfg *);   /* a GEMM's output tiles under a schedule (emit.c) */
+int nwc_scatter_fin(const kern *);                    /* a scatter's exact sums: k<i>_f joins them (emit.c) */
 int nwc_gemm_fin(const kern *, const gcfg *);         /* split-K, deterministic: its sums by a kernel after it, k<i>_f */
 unsigned nwc_gemm_shm(const gcfg *);   /* a GEMM schedule's dynamic shared bytes (emit.c) */
 int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weights' elements and type */
@@ -305,6 +304,8 @@ int nwc_gpu_smem(void);
 /* jit.c */
 enum { BK_REF, BK_CPU, BK_GPU };
 int nwc_backend(void);
+int nwc_backend_default(void);
+extern int nwc_plan_last_bd;   /* the last plan's recomputed data-gradient convs (plan.c; tests) */   /* NWC_BACKEND, else gpu when there is one, else cpu */
 void nwc_set_backend(int);
 void nwc_ht_step_begin(void);
 void nwc_jit_run(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);

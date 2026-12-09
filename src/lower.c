@@ -869,7 +869,6 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         k->tmacs = (double)dc[1] * (double)nwc_numel(wg ? t : t->in[1]) * (double)(dc[7] * dc[8] * dc[9]);
     }
     if (wg) k->gbx = expr(L, t->in[1], v + 5, 0);
-    k->nore = bd;   /* (plan.c: not recomputed) */
     if (wg || dph[0]) return;
     /* block sparsity (nt_sparse_begin): the mask's buffer, if it has one, row-major f32, and the conv's one user the masking MUL */
     if (mask_ok(L, t)) {
@@ -2358,6 +2357,11 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             if (k->kind == K_GEMM && p->slot[k->out].dt == NT_F32) {   /* split-K's partials (emit.c gemm_finish) */
                 const int64_t n = nwc_gemm_part_floats(p, k);
                 if (n) k->part = new_slot(p, NT_F32, n) + 1;
+                continue;
+            }
+            if (k->kind == K_SCATTER) {   /* exact sums (emit.c): 128-bit fixed point + a float for the rest, an output each */
+                const char *e = getenv("NWC_SCATTER_ATOMIC");
+                if (!(e && strcmp(e, "0")) && k->hm <= 1) k->part = new_slot(p, NT_F32, 6 * p->slot[k->out].numel) + 1;
                 continue;
             }
             const int S = k->kind == K_MAP && p->slot[k->out].dt == NT_F32 ? nwc_cu_split(p, k) : 1;
