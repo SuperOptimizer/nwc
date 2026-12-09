@@ -908,7 +908,8 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
         t->shape[2 + i] = conv_out(x->shape[2 + i], (int)w->shape[2 + i], t->cv[i], t->cv[3 + i], t->cv[6 + i]);
         if (t->shape[2 + i] < 1) nwc_fail("nt_conv: no output along spatial axis %d", i);
     }
-    if (w->op == OP_MUL && w->a[0] == NWC_MUL_STE && w->a[1] == 2 && groups == 1) t->a[0] = 1;   /* 2:4 along the input channels */
+    if (w->op == OP_MUL && w->a[0] == NWC_MUL_STE && w->a[1] == 2 && groups == 1)   /* 2:4 along the input channels (and outputs) */
+        t->a[0] = w->a[2] == NWC_SP_PAIR ? NWC_CSP_PAIR : w->a[2] == NWC_SP_T ? NWC_CSP_CI | NWC_CSP_CO : NWC_CSP_CI;
     return sm ? sparse_mul(t, sm, Bo) : t;
 }
 
@@ -920,6 +921,7 @@ nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w)
     nt_node *t = nwc_node(OP_CONV_BWD_DATA, NT_F32, f->in[0]->rank, f->in[0]->shape, 2, in);
     memcpy(t->cv, f->cv, sizeof t->cv);
     t->a[4] = f->a[4], t->a[5] = f->a[5];   /* (the forward conv's weight format) */
+    if (f->a[0] & NWC_CSP_CO) t->a[0] = NWC_CSP_CI;   /* (transposable 2:4: its weights 2:4 along its input channels) */
     return t;
 }
 /* NWC_ACT=mx4 (fp8): the weight gradient of a 3^3 stride-1 pad-1 conv of 32k channels in and out (x 32 voxels or more) on the

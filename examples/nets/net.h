@@ -69,6 +69,15 @@ static nt chan(nt v, nt x)   /* [C] -> [1][C][1..] broadcastable on x */
 static nt bias(nt x) { return nt_add(x, chan(par1(nt_dim(x, 1), I_ZERO), x)); }
 
 /* ---- convolutions ---- */
+/* NET_SP24=s|t|p: conv weights [Co][Ci][k..] with more than 16 input channels (Ci a multiple of 8, Co of 4) 2:4 sparse along Ci
+   (nt_sparse24: the forward on the sparse mma), transposable 2:4 (nt_sparse24t: the data gradient too), or pair-wise 4:8
+   (nt_sparse48p: the e2m1 forward under NWC_ACT=mx4); SR-STE, the mask recomputed every step */
+static nt net_sp(nt w)
+{
+    const char *e = getenv("NET_SP24");
+    if (!e || !e[0] || nt_rank(w) < 3 || nt_dim(w, 1) <= 16 || nt_dim(w, 1) % 8 || nt_dim(w, 0) % 4) return w;
+    return e[0] == 't' ? nt_sparse24t(w) : e[0] == 'p' ? nt_sparse48p(w, 1) : nt_sparse24(w, 1);
+}
 /* general: k, s, p per spatial axis (p null: (k - 1) / 2 for odd k, else (k - s) / 2), groups */
 static nt convg(nt x, int64_t co, const int *k, const int *s, const int *p, int groups, int b)
 {
@@ -77,7 +86,8 @@ static nt convg(nt x, int64_t co, const int *k, const int *s, const int *p, int 
     int pp[3], one[3] = {1, 1, 1};
     if (!s) s = one;
     for (int i = 0; i < nd; i++) ws[2 + i] = k[i], fan *= k[i], pp[i] = p ? p[i] : k[i] % 2 ? (k[i] - 1) / 2 : (k[i] - s[i]) / 2;
-    nt y = nt_conv(x, par(2 + nd, ws, I_HE, (double)fan), s, pp, nullptr, groups);
+    nt w = par(2 + nd, ws, I_HE, (double)fan);
+    nt y = nt_conv(x, groups == 1 ? net_sp(w) : w, s, pp, nullptr, groups);
     return b ? bias(y) : y;
 }
 static nt conv(nt x, int64_t co, int k, int s, int b)
