@@ -68,8 +68,11 @@ static int test_prec_search(void)
     unsetenv("NWC_PREC"), setenv("NWC_PREC_FORCE", as, 1);
     const double cb = run(S, lb);
     unsetenv("NWC_PREC_FORCE"), unsetenv("NWC_PREC_STEPS"), unsetenv("NWC_PREC_BUDGET");
-    /* the GPU's sums (atomics) are not deterministic: a tolerance there */
-    const double tol = nwc_backend() == BK_GPU ? 1e-4 : 0;
+    /* the GPU's sums (atomics) are not deterministic: a tolerance there, scaled by the coarsest format chosen (an element on a
+       rounding boundary rounds either way, one step of 2 u: mx4 everywhere, under a loaded GPU's timings, put the parameters
+       2.6e-3 apart) */
+    const double u = strchr(as, '4') ? 0x1p-2 : strchr(as, '8') ? 0x1p-4 : strchr(as, 'b') ? 0x1p-8 : 0;
+    const double tol = nwc_backend() == BK_GPU ? fmax(1e-4, u / 16) : 0;
     int bad = n1 != n0 + 1 || n2 != n1 || !as[0];
     for (int s = 0; s < S; s++) bad |= fabs(la[s] - lb[s]) > tol * fabs(lb[s]) || fabs(lc[s] - lb[s]) > tol * fabs(lb[s]);
     bad |= fabs(ca - cb) > fmax(tol, 1e-12) * fabs(cb) || fabs(cc - cb) > fmax(tol, 1e-12) * fabs(cb);
