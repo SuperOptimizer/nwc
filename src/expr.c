@@ -30,6 +30,7 @@ static void rehash(xpool *p)
 {
     free(p->ht);
     p->htcap = p->htcap ? 2 * p->htcap : 256;
+    while (p->htcap < 2 * (p->n + 1)) p->htcap *= 2;   /* (x_clone: a pool of any size from no table) */
     p->ht = calloc((size_t)p->htcap, sizeof *p->ht);
     if (!p->ht) nwc_fail("out of memory");
     for (int i = 0; i < p->n; i++) {
