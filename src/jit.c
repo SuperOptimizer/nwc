@@ -293,9 +293,11 @@ static void ck(cudaError_t e, const char *what)
 /* ---- parameters: a double value for the reference, a float copy per backend ---- */
 static size_t pbytes(const nt_node *p) { return (size_t)nwc_numel(p) * sizeof(float); }
 
+static void retire(void);
 static float *host_copy(nt_node *p)
 {
     const int64_t n = nwc_numel(p);
+    retire();
     if (!p->hbuf && !(p->hbuf = malloc(pbytes(p) ? pbytes(p) : 4))) nwc_fail("out of memory");
     if (!(p->fresh & NWC_F_H)) {
         if (p->fresh & NWC_F_D) ck(cudaMemcpy(p->hbuf, p->dbuf, pbytes(p), cudaMemcpyDeviceToHost), "parameter download");
@@ -308,6 +310,7 @@ static void *dev_copy(nt_node *p)
 {
     if (!p->dbuf) ck(cudaMalloc(&p->dbuf, pbytes(p) ? pbytes(p) : 4), "parameter alloc");
     if (!(p->fresh & NWC_F_D)) {
+        retire();
         ck(cudaMemcpy(p->dbuf, host_copy(p), pbytes(p), cudaMemcpyHostToDevice), "parameter upload");
         p->fresh |= NWC_F_D;
     }
@@ -342,9 +345,9 @@ void nwc_jit_free_node(nt_node *t)
 
 /* the live and the idle input buffers; idle ones are kept up to 1 GiB in all, or the most ever live at once (a step's inputs:
    dino_train's 3.2 GB target at 256^3 was pinned afresh every step, 2 s) */
-typedef struct { void *p; size_t n; int pinned, idle; } rawbuf;
+typedef struct { void *p; size_t n; int pinned, idle, held; } rawbuf;
 static rawbuf *raws;
-static int nraw, capraw;
+static int nraw, capraw, rawhold;   /* rawhold: a step is in flight (nt_step_end_async); the buffers freed meanwhile are held */
 static size_t rawidle, rawlive, rawpeak;
 void *nwc_raw_alloc(size_t n)
 {
@@ -355,7 +358,7 @@ void *nwc_raw_alloc(size_t n)
             if (rawlive > rawpeak) rawpeak = rawlive;
             return raws[i].p;
         }
-    rawbuf r = {nullptr, n, 0, 0};
+    rawbuf r = {nullptr, n, 0, 0, 0};
     if (nwc_backend() == BK_GPU && !cudaMallocHost(&r.p, n)) r.pinned = 1;
     else r.p = malloc(n);
     if (!r.p) nwc_fail("out of memory (%zu bytes)", n);
@@ -370,6 +373,10 @@ void nwc_raw_free(void *p)
     if (!p) return;
     for (int i = 0; i < nraw; i++)
         if (raws[i].p == p) {
+            if (rawhold) {   /* (its upload may still be in flight) */
+                raws[i].held = 1;
+                return;
+            }
             raws[i].idle = 1, rawidle += raws[i].n, rawlive -= raws[i].n;
             /* over budget: drop the other idle buffers, oldest first */
             const size_t budget = rawpeak > (1ull << 30) ? rawpeak : (1ull << 30);
@@ -1497,7 +1504,7 @@ static int graphs_on(void)
 }
 
 /* run a step on the GPU and wait for it */
-static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *targets, void *const *dstp)
+static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *targets, void *const *dstp, int async)
 {
     prof_init();
     const double jf0 = nwc_wall();
@@ -1536,6 +1543,7 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
 done:
     p->gruns++;
     htp(4);
+    if (async) return;
     ck(cudaStreamSynchronize(gstream), "kernels");
     if (jfirst) nwc_jt.first += nwc_wall() - jf0;
     htp(5);
@@ -1595,6 +1603,7 @@ static void prog_drop(jprog *p)
 
 void nwc_jit_reset(void)
 {
+    retire();
     nwc_freeze_reset();
     if (nprof) prof_dump();   /* (the profile names the programs' kernels: before they go) */
     for (size_t i = 0; i < tabcap; i++)
@@ -2022,6 +2031,7 @@ void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     const uint64_t h = fnv(key);
     jprog *p = lookup(key, h);
     if (!p) {
+        retire();   /* (lowering may tune on the device) */
         p = new_prog(nr, roots, kinds, targets, bk, key, h);
         insert(p);
         stats.programs++;
@@ -2081,9 +2091,30 @@ void nwc_jit_drop(jprog *p) { prog_drop(p); }
 float *nwc_param_host(nt_node *p) { return host_copy(p); }
 void nwc_param_host_written(nt_node *p) { p->fresh = NWC_F_H; }
 
+/* nt_step_end_async: the step in flight (its kernels launched, not waited for): its outputs, converted from their pinned
+   buffers when it is retired (the next step's bind, a parameter copy, nt_sync) */
+int nwc_async_req;
+static struct { jprog *p; int n; int *ri; float **dst; } pend;
+static void retire(void)
+{
+    if (!pend.p) return;
+    jprog *p = pend.p;
+    pend.p = nullptr;
+    ck(cudaStreamSynchronize(gstream), "kernels");
+    for (int j = 0; j < pend.n; j++) {
+        const jslot *q = &p->slot[p->root[pend.ri[j]].slot];
+        to_float(p->ostage[pend.ri[j]], q->dt, q->numel, pend.dst[j]);
+    }
+    rawhold = 0;
+    for (int i = 0; i < nraw; i++)
+        if (raws[i].held) raws[i].held = 0, nwc_raw_free(raws[i].p), i = -1;   /* (nwc_raw_free may reorder raws) */
+}
+void nt_sync(void) { retire(); }
+
 static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst)
 {
     const int bk = p->backend;
+    if (bk == BK_GPU) retire();
     (void)kinds;
     stats.runs++;
     if (p->nrep >= 1) {   /* data parallel replicas (dp.c), or all-reduces over the nodes */
@@ -2127,9 +2158,22 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
                 dstp[i] = d != B[r->slot] ? d : nullptr;
             }
         }
+        int async = nwc_async_req && graphs_on();
+        for (int i = 0; i < nr; i++) async &= p->root[i].kind == 1 || (p->root[i].kind == 0 && !out_big(p, &p->root[i]));
         htp(3);
-        run_gpu(p, B, roots, targets, dstp);
+        run_gpu(p, B, roots, targets, dstp, async);
         free(dstp);
+        if (async) {   /* the outputs at retire(); the assignments' values are on the device in stream order */
+            pend.p = p, pend.n = 0;
+            pend.ri = realloc(pend.ri, sizeof *pend.ri * (size_t)(nr + 1)), pend.dst = realloc(pend.dst, sizeof *pend.dst * (size_t)(nr + 1));
+            for (int i = 0; i < nr; i++)
+                if (p->root[i].kind == 0) pend.ri[pend.n] = i, pend.dst[pend.n++] = dst[i];
+                else targets[i]->fresh = NWC_F_D;
+            rawhold = 1;
+            free(B);
+            htp(7);
+            return;
+        }
     } else {
         htp(3);
         run_cpu(p, B);

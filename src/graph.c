@@ -105,6 +105,14 @@ void nt_step_begin(void)
     nwc_ht_step_begin();
 }
 
+extern int nwc_async_req;
+void nt_step_end_async(void)
+{
+    nwc_async_req = 1;
+    nt_step_end();
+    nwc_async_req = 0;
+}
+
 void nt_step_end(void)
 {
     if (!nwc_cur.open) nwc_fail("nt_step_end: no step is open");
