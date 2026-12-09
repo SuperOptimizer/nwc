@@ -111,8 +111,10 @@ void nt_sparse_end(void);
 nt nt_block_mask(nt x, int block, double below);   /* [N][1][ceil(d / block)]..: 1 where a block of x (any channel) has a value > below */
 
 /* ---- memory ---- */
-/* the device memory a step may use (arena and parameters), bytes; 0 none (default: NWC_VRAM, e.g. 6G). A step that does not fit
-   is planned to: buffers recomputed (activation checkpointing) or kept in host memory between uses, chosen by cost */
+/* the device memory a step may use (arena and parameters), bytes; 0 none; -1 the default: NWC_VRAM (e.g. 6G, 0 none), else on the
+   GPU the device's free memory when the step is compiled, less NWC_VRAM_RESERVE (default max(512 MB, 4%)). A step that does not
+   fit is planned to: buffers recomputed (activation checkpointing) or kept in host memory between uses, chosen by cost; one
+   that cannot fit even so is reported on stderr */
 void nt_set_vram(int64_t bytes);
 typedef struct {
     int64_t budget, naive, live, arena, params, host;   /* bytes: budget, every buffer apart, live-range peak, the arena, parameters, host */

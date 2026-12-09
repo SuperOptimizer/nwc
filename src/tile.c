@@ -730,7 +730,7 @@ int nt_zarr_write(const char *dir, const int64_t shape[3], const int64_t chunk[3
 
 static int64_t default_vram(void)
 {
-    const int64_t b = nwc_vram_budget();
+    const int64_t b = nwc_vram_set_bytes();
     if (b) return b;
     if (nwc_backend() == BK_GPU) {
         size_t fr = 0, tot = 0;

@@ -1161,7 +1161,9 @@ static size_t mem0;   /* (the original's memory, the first lowered) */
 static double lowered_cost(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int *nk)
 {
     char *key = nwc_graph_key(nr, roots, kinds, targets, nwc_backend());
+    nwc_plan_nobudget = 1;   /* (the arena of live-range sharing alone: no budget's recomputation or offload) */
     jprog *p = nwc_lower(nr, roots, kinds, targets, nwc_backend(), key, 0);
+    nwc_plan_nobudget = 0;
     free(key);
     double t = 0;
     for (int i = 0; i < p->nk; i++) {
@@ -1170,8 +1172,7 @@ static double lowered_cost(int nr, nt_node *const *roots, const int *kinds, nt_n
     }
     if (nk) *nk = p->nk;
     /* the memory planner's arena: a rewrite that needs more memory is refused (nets run near the device's memory;
-       the original sets the bound) */
-    nwc_plan(p);
+       the original sets the bound; nwc_lower planned it) */
     const size_t mem = p->arena_bytes + p->host_bytes;
     nwc_plan_free(p), nwc_prog_free(p);
     if (!mem0) mem0 = mem;
