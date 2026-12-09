@@ -956,12 +956,18 @@ static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
         emit_cu_kernel1(b, p, ki);
         return;
     }
-    kern one = *k;
-    one.hm = 0;
+    /* the program with this kernel unfused: a copy of all the kernels (the emitter reads others than k[ki]: a pointer to
+       a lone copy, &one - ki, made those reads land on the stack, and a fused kernel's text name another's buffer, b4223
+       undeclared in fiber's) */
+    kern *kk = malloc(sizeof *kk * (size_t)p->nk);
+    if (!kk) nwc_fail("out of memory");
+    memcpy(kk, p->k, sizeof *kk * (size_t)p->nk);
+    kk[ki].hm = 0;
     jprog q = *p;
-    q.k = &one - ki;   /* (only k[ki] is read) */
+    q.k = kk;
     sbuf t = {0};
     emit_cu_kernel1(&t, &q, ki);
+    free(kk);
     const char *body = strstr(t.s, ") {\n");
     if (!body) nwc_fail("hfuse: no kernel body");
     const int no = k->hsl[-1];
