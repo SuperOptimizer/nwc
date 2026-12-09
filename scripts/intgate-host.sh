@@ -1,0 +1,129 @@
+#!/bin/sh
+# scripts/intgate-host.sh: one host's side of the integration gate (scripts/intgate.sh runs it; not meant to be run by hand).
+#   intgate-host.sh prep          claim the host for this run (LOCK), build nwc in $SRC (all, examples) with $NWC_MCC unless
+#                                 NOBUILD=1; print the GPU's memory (GB)
+#   intgate-host.sh job JOB       run one gate job; the last line printed is "RESULT OK|FAIL <detail>"
+# Environment (set by intgate.sh):
+#   HW      this host's work directory: out/<job>/ (logs);  SRC  the checkout (default $HW/src; local hosts share one)
+#   NWC_MCC the compiler;  CACHE  NWC_CACHE (shared by the jobs of a host; local hosts share one)
+#   LOCK    the GPU's lock file (default $HW/lock; a local GPU's is /tmp/intgate-gpuN.lock, whatever the work directory),
+#           LOCK.owner the run that holds the host
+#   RUNID   the gate run's id: prep takes the host (flock -n LOCK, then LOCK.owner = RUNID; refused while another run's job
+#           holds LOCK); a job takes LOCK for its time and runs only while LOCK.owner is its run's. No second runner on a
+#           GPU: two at once OOM each other and time each other's kernels (the ultra batch lost 20 min to a relaunched waiter)
+#   TUNED   nets whose smoke tunes (NWC_TUNE=fresh: the tuner and the schedule search run whatever is cached); the others run
+#           NWC_TUNE=cached NWC_SEARCH=cached (cached picks and schedules, no tuning), the way a net runs after its first time
+# Jobs:
+#   mode:M          the GPU suite in mode M (testmodes.sh: def fp8 mx4 go bf16), NWC_TEST_REQUIRE_GPU=1: a skip fails
+#                   unless the test is NWC_T_HW (a GPU feature this one lacks)
+#   ref             mode def under NWC_SASS=ptxas (NVIDIA's assembler: the reference for our own SASS), its own mcuda cache
+#   det             determinism: norm_repeat, ufsm_tiny's train losses twice equal, its inference output bitwise equal
+#   nan:NET         scripts/nancheck.sh NET (5 train steps, finite loss)
+#   smoke:NET       NET train 1 and infer 1 (examples/nets), exit 0, a result line, finite loss
+#   cpu             the suite on the CPU (MCUDA_BACKEND=cpu NWC_BACKEND=cpu)
+#   microc          microc's make test (MICROC: its checkout, built), in parallel (MU_J)
+set -u
+cmd=$1; shift
+SRC=${SRC:-$HW/src} LOCK=${LOCK:-$HW/lock}
+mkdir -p "$HW"
+export NWC_MCC NWC_CACHE=$CACHE
+unset NWC_ACT NWC_GRAPHOPT NWC_GEMM NWC_TUNE NWC_SEARCH NWC_SASS MCUDA_CACHE
+
+case $cmd in
+prep)
+    exec 9> "$LOCK"
+    flock -n 9 || { echo "RESULT FAIL host busy: a job of run $(cat "$LOCK.owner" 2>/dev/null) holds $LOCK"; exit 1; }
+    echo "$RUNID" > "$LOCK.owner"
+    cd "$SRC" || { echo "RESULT FAIL no checkout at $SRC"; exit 1; }
+    out=; [ "${NOBUILD:-0}" = 1 ] || out=$(make -s -j"$(nproc)" MCC="$NWC_MCC" all examples 2>&1)
+    if [ $? -ne 0 ] || [ ! -x build/nwc ] || [ ! -x build/examples/nets/ufsm_tiny ]; then printf '%s\n' "$out" | grep -i -m5 error; echo "RESULT FAIL build"; exit 1; fi
+    mem=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i "${CUDA_VISIBLE_DEVICES:-0}" 2>/dev/null | head -1)
+    echo "RESULT OK built $(git rev-parse --short HEAD 2>/dev/null || cat .sha 2>/dev/null) gpumem ${mem:+$((mem / 1024))}"
+    exit 0 ;;
+job) ;;
+*) echo "usage: intgate-host.sh prep | job JOB" >&2; exit 2 ;;
+esac
+
+JOB=$1
+O=$HW/out/$(echo "$JOB" | tr ':/' '__')
+mkdir -p "$O"
+# the host's lock: one job at a time, and only this run's
+exec 9> "$LOCK"
+flock -n 9 || { echo "RESULT FAIL host busy: another job holds $LOCK"; exit 1; }
+[ "$(cat "$LOCK.owner" 2>/dev/null)" = "$RUNID" ] || { echo "RESULT FAIL host taken by run $(cat "$LOCK.owner" 2>/dev/null)"; exit 1; }
+cd "$SRC" || { echo "RESULT FAIL no checkout"; exit 1; }
+
+# suite LOG: OK when the summary line has 0 failed and every skip is an NWC_T_HW test
+suite_check() {
+    log=$1
+    sum=$(grep -E '^[0-9]+ tests:' "$log" | tail -1)
+    [ -n "$sum" ] || { echo "RESULT FAIL no summary ($(tail -3 "$log" | tr '\n' ' '))"; return 1; }
+    failed=$(echo "$sum" | sed -E 's/.* ([0-9]+) failed.*/\1/')
+    skipped=$(awk '/^[^ ]/ { name = $1 } /^  SKIP$/ { print name }' "$log" | sort -u)
+    hw=$(build/nwc test --list 2>/dev/null | awk '/ hw$/ { print $1 }')
+    bad=
+    for s in $skipped; do echo "$hw" | grep -qx "$s" || bad="$bad $s"; done
+    fl=$(grep '^failed:' "$log" | head -1)
+    if [ "$failed" != 0 ] || [ -n "$bad" ]; then echo "RESULT FAIL $sum ${fl:+($fl)}${bad:+ skipped, not NWC_T_HW:$bad}"; return 1; fi
+    echo "RESULT OK $sum"
+}
+
+gpu_env() { export MCUDA_BACKEND=gpu NWC_BACKEND=gpu; }
+
+case $JOB in
+mode:*)
+    m=${JOB#mode:}
+    NWC_TEST_MODES=$m NWC_TEST_J=${NWC_TEST_J:-4} NWC_TEST_REQUIRE_GPU=1 OUT=$O timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
+    suite_check "$O/t-$m.log" ;;
+ref)
+    NWC_SASS=ptxas MCUDA_CACHE=$CACHE/mcudahw-ptxas NWC_TEST_MODES=def NWC_TEST_J=${NWC_TEST_J:-4} NWC_TEST_REQUIRE_GPU=1 OUT=$O \
+        timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
+    suite_check "$O/t-def.log" ;;
+cpu)
+    MCUDA_BACKEND=cpu NWC_BACKEND=cpu timeout 3600 build/nwc test > "$O/t-cpu.log" 2>&1
+    suite_check "$O/t-cpu.log" ;;
+det)
+    gpu_env
+    r=$(build/nwc test norm_repeat 2>&1 | tee "$O/norm_repeat.log" | grep -E '^[0-9]+ tests:')
+    for i in 1 2; do NET_VERBOSE=1 build/examples/nets/ufsm_tiny train 6 2>&1 | tee "$O/train$i.log" | awk '$1 == "step" { printf "%s ", $NF }' > "$O/l$i"; done
+    for i in 1 2; do NET_SAME=1 NET_DUMP=$O/y$i build/examples/nets/ufsm_tiny infer 3 > "$O/infer$i.log" 2>&1; done
+    ok=1 why=
+    case $r in *" 0 failed"*) ;; *) ok=0 why="norm_repeat: $r;" ;; esac
+    { [ -s "$O/l1" ] && cmp -s "$O/l1" "$O/l2"; } || { ok=0; why="$why train losses differ ($(cat "$O/l1") | $(cat "$O/l2"));"; }
+    { [ -s "$O/y1" ] && cmp -s "$O/y1" "$O/y2"; } || { ok=0; why="$why infer output differs;"; }
+    [ $ok = 1 ] && echo "RESULT OK norm_repeat, ufsm_tiny train losses $(cat "$O/l1")equal, infer bitwise equal" || echo "RESULT FAIL $why" ;;
+nan:*)
+    n=${JOB#nan:}
+    out=$(sh scripts/nancheck.sh "$n" 2>&1); rc=$?
+    printf '%s\n' "$out" > "$O/nancheck.log"
+    [ $rc = 0 ] && echo "RESULT OK $(printf '%s\n' "$out" | tail -1)" || echo "RESULT FAIL $(printf '%s\n' "$out" | tail -2 | tr '\n' ' ')" ;;
+smoke:*)
+    n=${JOB#smoke:}
+    gpu_env
+    tuned=0
+    for t in $TUNED; do [ "$t" = "$n" ] || [ "$t" = all ] && tuned=1; done
+    if [ $tuned = 1 ]; then export NWC_TUNE=fresh; else export NWC_TUNE=cached NWC_SEARCH=cached; fi
+    res= ok=1
+    for m in train infer; do
+        t0=$(date +%s)
+        NWC_JIT_TIMES=1 timeout 1800 "build/examples/nets/$n" $m 1 > "$O/$m.log" 2>&1; r=$?
+        t1=$(date +%s)
+        line=$(grep "^net $n mode" "$O/$m.log")
+        ms=$(printf '%s\n' "$line" | grep -o 'step_ms [0-9.]*' | cut -d' ' -f2)
+        loss=$(printf '%s\n' "$line" | grep -o 'loss [^ ]* [^ ]*')
+        st=ok
+        [ $r -ne 0 ] && st="exit $r"
+        [ -z "$line" ] && st="${st#ok} no result"
+        case "$loss" in *nan*|*inf*) st="loss $loss" ;; esac
+        [ "$st" = ok ] || { ok=0; st="$st: $(grep -m2 -i -E 'error|nwc:|fail' "$O/$m.log" | tr '\n' ' ')"; }
+        res="$res $m $((t1 - t0)) s step_ms ${ms:-?} $st;"
+    done
+    [ $ok = 1 ] && echo "RESULT OK$( [ $tuned = 1 ] && echo ' tuned'):$res" || echo "RESULT FAIL$( [ $tuned = 1 ] && echo ' tuned'):$res" ;;
+microc)
+    [ -n "${MICROC:-}" ] && [ -d "$MICROC" ] || { echo "RESULT FAIL MICROC unset"; exit 1; }
+    out=$(cd "$MICROC" && make test J="${MU_J:-$(nproc)}" 2>&1); rc=$?
+    printf '%s\n' "$out" > "$O/microc.log"
+    s=$(printf '%s\n' "$out" | grep -E 'passed' | tr '\n' ';')
+    [ $rc = 0 ] && echo "RESULT OK $s" || echo "RESULT FAIL $s $(printf '%s\n' "$out" | grep -m3 FAIL | tr '\n' ' ')" ;;
+*) echo "RESULT FAIL unknown job $JOB" ;;
+esac

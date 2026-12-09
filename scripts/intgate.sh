@@ -1,0 +1,275 @@
+#!/bin/sh
+# scripts/intgate.sh: the integration gate. One pinned nwc commit, every check, spread over the hosts given, longest job first,
+# with a timing line per step and a summary table. Run it on the machine that reaches the hosts (forlindesk2: its GPUs, the
+# pods' ssh files in /data/nwc-pods); docs/integration.md is the round around it.
+#
+#   scripts/intgate.sh -s SHA [options] HOST...
+#
+# HOST:  gpuN          GPU N of this machine (CUDA_VISIBLE_DEVICES=N); the local hosts share one checkout, build and cache
+#        cpu           this machine's CPU: the CPU-only jobs (cpu, microc); without one they go to any host
+#        pod:NAME      a RunPod pod, through /data/nwc-pods/NAME/ssh (PODS), work directory /root/intgate
+#        ssh:HOST[:DIR] any machine ssh reaches, work directory DIR (default /tmp/intgate)
+# Options:
+#   -s SHA   the nwc commit (a sha, or a ref fetched from origin, e.g. int/ultra), archived from REPO: unpushed is fine
+#   -m MCC   the mcc binary (default $NWC_MCC, else ~/.local/mcc/mcc); remote hosts get a copy of its install directory
+#   -w WORK  this run's directory (default /data/intgate-<sha>-<time>): time.log, results, summary.txt, jobs/<job>.out
+#   -W WARM  the canonical warm cache (default $INTGATE_WARM, else /data/nwc-warm): seeds every host's NWC_CACHE (local:
+#            hard links, instant; remote: shipped once per warm cache, kept in <dir>/cache); a passing run replaces it with
+#            its own cache (-N: not). Its times file (WARM.times) is the next run's costs.
+#   -c FILE  the cost table (default scripts/intgate-costs.txt): "JOB SECONDS [GPU_GB]"
+#   -p LOG   a previous run's time.log: its measured times override the table (default WARM.times when there)
+#   -t NETS  the nets whose smoke tunes from scratch (NWC_TUNE=fresh; default $INTGATE_TUNED, else the ones that met tuner
+#            bugs: papyrus dino_train ift3 restore wind96; "all": every net); the others run on cached picks, untuned
+#   -j SEL   the jobs, comma separated kinds or names (default all): mode, ref, det, nan, cpu, smoke, microc, smoke:ufsm_tiny ...
+#   -M DIR   a built microc checkout: its make test as a job (on the cpu host)
+#   -r REPO  the nwc repository the commit comes from (default this checkout)
+#   -n       print the plan (jobs, costs, the longest-first assignment) and stop;  -N  do not update WARM
+# Jobs (scripts/intgate-host.sh): mode:def mode:fp8 mode:mx4 mode:go (the GPU suite, NWC_TEST_REQUIRE_GPU=1: any skip but an
+# NWC_T_HW test's fails), ref (def under NWC_SASS=ptxas), det (determinism), nan:vesuvius_ps128 nan:fiber (nancheck.sh),
+# cpu (the CPU suite), smoke:NET for every examples/nets/NET.c (train 1 + infer 1), microc (with -M).
+# Scheduling: one queue, longest first (costs: -p's measurements, else the table); a host takes the next job it can run (its
+# GPU's memory at least the job's GB) when it is free: LPT list scheduling, which also absorbs wrong costs.
+# Locks: a GPU runs one job at a time and belongs to one run (scripts/intgate-host.sh: flock on the host's lock file, owner
+# file), so a relaunched or second gate cannot double up on it.
+# Output: WORK/time.log "step|host|start|end|exit|note" (epoch s), WORK/summary.txt; exit 0 when every job passed.
+set -u
+here=$(cd "$(dirname "$0")/.." && pwd)
+usage() { sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2; }
+SHA= MCC=${NWC_MCC:-$HOME/.local/mcc/mcc} WORK= WARM=${INTGATE_WARM:-/data/nwc-warm} COSTS=$here/scripts/intgate-costs.txt PREV=
+TUNED=${INTGATE_TUNED:-papyrus dino_train ift3 restore wind96} SEL=all MICROC= REPO=$here DRY=0 UPDATE=1 PODS=${PODS:-/data/nwc-pods}
+while getopts s:m:w:W:c:p:t:j:M:r:nNh o; do
+    case $o in
+    s) SHA=$OPTARG ;; m) MCC=$OPTARG ;; w) WORK=$OPTARG ;; W) WARM=$OPTARG ;; c) COSTS=$OPTARG ;; p) PREV=$OPTARG ;;
+    t) TUNED=$OPTARG ;; j) SEL=$OPTARG ;; M) MICROC=$OPTARG ;; r) REPO=$OPTARG ;; n) DRY=1 ;; N) UPDATE=0 ;; *) usage ;;
+    esac
+done
+shift $((OPTIND - 1))
+[ -n "$SHA" ] && [ $# -gt 0 ] || usage
+HOSTS=$*
+[ -z "$PREV" ] && [ -f "$WARM.times" ] && PREV=$WARM.times
+
+# ---- the commit, the compiler ----
+case $SHA in
+*[!0-9a-f]*) git -C "$REPO" fetch -q origin "$SHA" && FULL=$(git -C "$REPO" rev-parse FETCH_HEAD) ;;
+*) FULL=$(git -C "$REPO" rev-parse -q --verify "$SHA^{commit}" 2>/dev/null) ||
+       { git -C "$REPO" fetch -q origin "$SHA" 2>/dev/null; FULL=$(git -C "$REPO" rev-parse -q --verify "$SHA^{commit}"); } ;;
+esac
+[ -n "${FULL:-}" ] || { echo "intgate: no commit $SHA in $REPO" >&2; exit 2; }
+S8=$(echo "$FULL" | cut -c1-8)
+MCC=$(readlink -f "$MCC")
+[ -x "$MCC" ] || { echo "intgate: no mcc at $MCC" >&2; exit 2; }
+MCCDIR=$(dirname "$MCC") MCCID=$(cksum < "$MCC" | cut -d' ' -f1)
+RUNID=$S8-$(date +%m%d%H%M%S)-$$
+WORK=${WORK:-/data/intgate-$RUNID}
+
+# ---- the jobs and their costs ----
+alljobs() {
+    for m in def fp8 mx4 go; do echo mode:$m; done
+    echo ref; echo det; echo nan:vesuvius_ps128; echo nan:fiber; echo cpu
+    git -C "$REPO" ls-tree --name-only "$FULL" examples/nets/ | sed -n 's|^examples/nets/\(.*\)\.c$|smoke:\1|p'
+    [ -z "$MICROC" ] || echo microc
+}
+selected() {   # JOB: in SEL (its kind or its name)
+    [ "$SEL" = all ] && return 0
+    for s in $(echo "$SEL" | tr , ' '); do [ "$s" = "$1" ] || [ "$s" = "${1%%:*}" ] && return 0; done
+    return 1
+}
+# "SECONDS GB JOB" a line, longest first: the previous run's measured time, else the table's, else a default by kind
+costs() {
+    for j in $(alljobs); do selected "$j" && echo "$j"; done | awk -v table="$COSTS" -v prev="$PREV" '
+        BEGIN {
+            while (table != "" && (getline l < table) > 0) { if (l ~ /^ *(#|$)/) continue; split(l, f, " "); c[f[1]] = f[2]; g[f[1]] = f[3] + 0 }
+            while (prev != "" && (getline l < prev) > 0) { n = split(l, f, "|"); if (n >= 5 && f[3] ~ /^[0-9]+$/ && f[2] != "gate") m[f[1]] = f[4] - f[3] }
+        }
+        { j = $1; k = j; sub(/:.*/, "", k)
+          s = (j in m) ? m[j] : (j in c) ? c[j] : (k == "smoke") ? 120 : 300
+          print s, (j in g ? g[j] : 0), j }' | sort -k1,1nr -k3,3
+}
+
+# ---- hosts ----
+kind() { case $1 in gpu[0-9]*) echo local ;; cpu) echo local ;; pod:*) echo pod ;; ssh:*) echo ssh ;; *) echo bad ;; esac; }
+for h in $HOSTS; do [ "$(kind "$h")" != bad ] || { echo "intgate: unknown host $h" >&2; exit 2; }; done
+hascpu=0; for h in $HOSTS; do [ "$h" = cpu ] && hascpu=1; done
+rdir() { case $1 in pod:*) echo /root/intgate ;; ssh:*:*) echo "${1#ssh:*:}" ;; ssh:*) echo /tmp/intgate ;; esac; }
+rhost() { h=${1#ssh:}; echo "${h%%:*}"; }
+rsh() {   # HOST CMD: CMD on a remote host
+    h=$1; shift
+    case $h in pod:*) sh "$PODS/${h#pod:}/ssh" "$*" ;; ssh:*) ssh -o BatchMode=yes "$(rhost "$h")" "$*" ;; esac
+}
+# can HOST (GPU memory MEM GB, 0: unknown or none) run JOB needing GB?
+canrun() {
+    h=$1 mem=$2 gb=$3 j=$4
+    case $j in cpu|microc) [ $hascpu = 0 ] || [ "$h" = cpu ]; return ;; esac
+    [ "$h" != cpu ] || return 1
+    [ "$gb" = 0 ] || [ "$mem" = 0 ] || [ "$mem" -ge "$gb" ]
+}
+
+if [ $DRY = 1 ]; then
+    echo "intgate plan: $FULL, mcc $MCC ($MCCID), hosts $HOSTS, tuned: $TUNED"
+    costs | awk -v hosts="$HOSTS" '
+        BEGIN { nh = split(hosts, H, " ") }
+        { best = 0
+          for (i = 1; i <= nh; i++) {
+              ok = ($3 == "cpu" || $3 == "microc") ? (hosts ~ /(^| )cpu( |$)/ ? H[i] == "cpu" : 1) : H[i] != "cpu"
+              if (ok && (best == 0 || L[i] < L[best])) best = i }
+          L[best] += $1; J[best] = J[best] " " $3 "(" $1 ")"; tot += $1 }
+        END { for (i = 1; i <= nh; i++) { printf "%-14s %6d s:%s\n", H[i], L[i], J[i]; if (L[i] > mx) mx = L[i] }
+              printf "total %d s of jobs, predicted wall %d s (%.0f min) on %d hosts\n", tot, mx, mx / 60, nh }'
+    exit 0
+fi
+
+mkdir -p "$WORK/jobs" || exit 1
+TL=$WORK/time.log
+: > "$WORK/results"
+echo "# step|host|start|end|exit|note (epoch s): run $RUNID, nwc $FULL, mcc $MCC ($MCCID), hosts $HOSTS" > "$TL"
+tline() { echo "$1|$2|$3|$4|$5|$6" >> "$TL"; }
+T0=$(date +%s)
+echo "intgate $RUNID: nwc $FULL, mcc $MCCID, work $WORK"
+costs > "$WORK/queue"
+echo "intgate: $(wc -l < "$WORK/queue") jobs, $(awk '{ s += $1 } END { print s }' "$WORK/queue") s of work (predicted), hosts: $HOSTS"
+
+# seed DIR from WARM: hard links (nothing in a cache is written in place but the driver's own cache and the logs: copied)
+seed() {
+    mkdir -p "$1"
+    [ -d "$WARM" ] || return 0
+    cp -al "$WARM/." "$1/" 2>/dev/null
+    for d in mcudahw/driver mcudahw-ptxas/driver; do
+        [ -d "$WARM/$d" ] || continue
+        rm -rf "${1:?}/$d"; cp -a "$WARM/$d" "$1/$d"
+    done
+    for f in "$1"/*.log; do [ -f "$f" ] && cp "$f" "$f.c" && mv "$f.c" "$f"; done
+    touch "$1/.seeded"
+}
+
+# ---- local prep: the checkout, the build, the cache (shared by gpuN and cpu) ----
+LOCALS=; for h in $HOSTS; do [ "$(kind "$h")" = local ] && LOCALS="$LOCALS $h"; done
+if [ -n "$LOCALS" ]; then
+    t0=$(date +%s)
+    mkdir -p "$WORK/src" && git -C "$REPO" archive "$FULL" | tar -C "$WORK/src" -xf - && echo "$FULL" > "$WORK/src/.sha"
+    seed "$WORK/cache"
+    t1=$(date +%s); tline "seed cache (local, hard links)" local "$t0" "$t1" 0 "$(du -sh "$WORK/cache" 2>/dev/null | cut -f1)"
+    out=$(cd "$WORK/src" && make -s -j"$(nproc)" MCC="$MCC" all examples 2>&1); rc=$?
+    t2=$(date +%s); tline "build nwc+examples (local)" local "$t1" "$t2" $rc ""
+    [ $rc = 0 ] || { printf '%s\n' "$out" | grep -i -m5 error; echo "intgate: local build failed"; exit 1; }
+fi
+
+# ---- the queue: a host takes the longest job it can run ----
+pop() {   # HOST MEM: the next job for it, removed from the queue (none: nothing printed)
+    (
+        flock 8
+        while read -r c gb j; do
+            if canrun "$1" "$2" "$gb" "$j"; then
+                awk -v j="$j" '$3 != j' "$WORK/queue" > "$WORK/queue.t" && mv "$WORK/queue.t" "$WORK/queue"
+                echo "$c $gb $j"; break
+            fi
+        done < "$WORK/queue"
+    ) 8> "$WORK/queue.lock"
+}
+henv() {   # HOST: the environment of intgate-host.sh there
+    case $(kind "$1") in
+    local)
+        g=${1#gpu}; [ "$1" = cpu ] && g=
+        echo "HW=$WORK/h/$1 SRC=$WORK/src CACHE=$WORK/cache NWC_MCC=$MCC RUNID=$RUNID TUNED='$TUNED' MICROC='$MICROC'" \
+             "LOCK=/tmp/intgate-$1.lock CUDA_VISIBLE_DEVICES=$g" ;;
+    *)  d=$(rdir "$1"); echo "HW=$d SRC=$d/src CACHE=$d/cache NWC_MCC=$d/mcc/mcc RUNID=$RUNID TUNED='$TUNED'" ;;
+    esac
+}
+hrun() {   # HOST ARGS: intgate-host.sh ARGS on HOST
+    h=$1; shift
+    case $(kind "$h") in
+    local) env -i HOME="$HOME" PATH="$PATH" USER="${USER:-}" sh -c "$(henv "$h") exec sh '$here/scripts/intgate-host.sh' $*" ;;
+    *) rsh "$h" "$(henv "$h") sh $(rdir "$h")/intgate-host.sh $*" ;;
+    esac
+}
+# a remote host's prep: the checkout (git archive), the compiler and the warm cache when it has another, the host script
+rprep() {
+    h=$1 d=$(rdir "$1")
+    t0=$(date +%s)
+    rsh "$h" "rm -rf $d/src.new && mkdir -p $d/src.new $d/cache" &&
+        git -C "$REPO" archive "$FULL" | rsh "$h" "tar -C $d/src.new -xf - && echo $FULL > $d/src.new/.sha && rm -rf $d/src && mv $d/src.new $d/src" &&
+        rsh "$h" "cat > $d/intgate-host.sh" < "$here/scripts/intgate-host.sh" || return 1
+    if [ "$(rsh "$h" "cat $d/mcc/.id 2>/dev/null")" != "$MCCID" ]; then
+        tar -C "$MCCDIR" -czf - . | rsh "$h" "rm -rf $d/mcc && mkdir -p $d/mcc && tar -C $d/mcc -xzf - && echo $MCCID > $d/mcc/.id" || return 1
+        tline "ship mcc" "$h" "$t0" "$(date +%s)" 0 "$(du -sh "$MCCDIR" | cut -f1)"
+    fi
+    wid=$(cat "$WARM/.warm-id" 2>/dev/null)
+    if [ -n "$wid" ] && [ "$(rsh "$h" "cat $d/cache/.warm-id 2>/dev/null")" != "$wid" ]; then
+        t1=$(date +%s)
+        tar -C "$WARM" --exclude=./mcudahw/driver --exclude=./mcudahw-ptxas/driver --exclude='*.lock' --exclude='*.log' -cf - . | gzip -1 |
+            rsh "$h" "gzip -dc | tar -C $d/cache -xf - && echo $wid > $d/cache/.warm-id" || return 1
+        tline "ship warm cache" "$h" "$t1" "$(date +%s)" 0 "$(du -sh "$WARM" | cut -f1)"
+    fi
+    rsh "$h" "touch $d/cache/.seeded"
+}
+worker() {   # HOST: prep, then jobs until the queue has none for it
+    h=$1
+    t0=$(date +%s)
+    if [ "$(kind "$h")" = local ]; then mkdir -p "$WORK/h/$h"; r=$(NOBUILD=1 hrun "$h" prep 2>&1 | tail -1)
+    else r=$(rprep "$h" >/dev/null 2>&1 && hrun "$h" prep 2>&1 | tail -1); fi
+    t1=$(date +%s)
+    case $r in "RESULT OK"*) tline "prep" "$h" "$t0" "$t1" 0 "${r#RESULT OK }" ;;
+    *) tline "prep" "$h" "$t0" "$t1" 1 "${r:-no answer}"; echo "prep|$h|FAIL|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"; return ;; esac
+    mem=$(echo "$r" | sed -n 's/.*gpumem \([0-9][0-9]*\).*/\1/p'); mem=${mem:-0}
+    while :; do
+        n=$(pop "$h" "$mem"); [ -n "$n" ] || break
+        set -- $n; j=$3
+        f=$WORK/jobs/$(echo "$j" | tr ':/' '__').out
+        a=$(date +%s); hrun "$h" job "$j" > "$f" 2>&1; b=$(date +%s)
+        r=$(grep '^RESULT ' "$f" | tail -1); r=${r:-RESULT FAIL no result ($(tail -1 "$f"))}
+        st=OK rc=0; case $r in "RESULT OK"*) ;; *) st=FAIL rc=1 ;; esac
+        d=${r#RESULT OK}; d=${d#RESULT FAIL}
+        tline "$j" "$h" "$a" "$b" $rc "$d"
+        echo "$j|$h|$st|$((b - a))|$1|$d" >> "$WORK/results"
+        echo "  $(date +%H:%M:%S) $h $j: $st $((b - a)) s (predicted $1)$( [ $st = OK ] || echo ":$d")"
+    done
+}
+
+for h in $HOSTS; do worker "$h" & done
+wait
+T1=$(date +%s)
+left=$(wc -l < "$WORK/queue")
+tline gate all "$T0" "$T1" "$(grep -c '|FAIL|' "$WORK/results")" "$left jobs no host could run"
+
+# ---- the summary ----
+{
+    echo "intgate $RUNID: nwc $FULL, mcc $MCCID, hosts $HOSTS"
+    echo
+    printf '%-26s %-12s %-4s %6s %6s  %s\n' job host res wall pred detail
+    sort -t'|' -k4,4nr "$WORK/results" | awk -F'|' '{ printf "%-26s %-12s %-4s %6s %6s  %s\n", $1, $2, $3, $4, $5, substr($6, 1, 140) }'
+    awk -F'|' '{ print }' "$WORK/queue" | sed 's/^/not run (no host for it): /'
+    echo
+    printf '%-12s %6s %5s %6s\n' host busy jobs idle
+    awk -F'|' -v T="$((T1 - T0))" '$3 != "" && $1 != "prep" { b[$2] += $4; n[$2]++ } END { for (h in b) printf "%-12s %6d %5d %6d\n", h, b[h], n[h], T - b[h] }' "$WORK/results" | sort
+    fails=$(grep -c '|FAIL|' "$WORK/results")
+    echo
+    echo "wall $((T1 - T0)) s ($(( (T1 - T0 + 30) / 60 )) min), $(awk -F'|' '{ s += $4 } END { print s + 0 }' "$WORK/results") s of jobs; $fails failed, $left not run: $( [ "$fails" = 0 ] && [ "$left" = 0 ] && echo PASS || echo FAIL)"
+} > "$WORK/summary.txt"
+cat "$WORK/summary.txt"
+ok=0; [ "$(grep -c '|FAIL|' "$WORK/results")" = 0 ] && [ "$left" = 0 ] && ok=1
+
+# the measured times, for the next run's order (appended: the newest line of a job counts)
+if [ -d "$(dirname "$WARM")" ]; then
+    cat "$TL" >> "$WARM.times" && tail -n 5000 "$WARM.times" > "$WARM.times.t" && mv "$WARM.times.t" "$WARM.times"
+fi
+
+# ---- a passing run's cache becomes the warm cache (remote hosts' new files pulled in first) ----
+if [ $ok = 1 ] && [ $UPDATE = 1 ]; then
+    t0=$(date +%s)
+    mkdir -p "$WORK/cache"
+    for h in $HOSTS; do
+        [ "$(kind "$h")" = local ] && continue
+        d=$(rdir "$h")
+        rsh "$h" "cd $d/cache && find . -type f -newer .seeded ! -name '*.lock' ! -name '*.tmp' ! -name '*.log' ! -path './mcudahw*/driver/*' | tar -cf - -T - | gzip -1" |
+            gzip -dc | tar -C "$WORK/cache" -xf -
+    done
+    find "$WORK/cache" -type f -mtime +14 ! -path '*/driver/*' -delete 2>/dev/null   # (what no run used in two weeks)
+    find "$WORK/cache" \( -name '*.lock' -o -name '*.tmp' -o -name '.seeded' -o -name '.warm-id' \) -type f -delete 2>/dev/null
+    rm -rf "$WARM.new" && mkdir -p "$WARM.new" && cp -al "$WORK/cache/." "$WARM.new/" &&
+        for d in mcudahw/driver mcudahw-ptxas/driver; do [ -d "$WORK/cache/$d" ] && rm -rf "${WARM:?}.new/$d" && cp -a "$WORK/cache/$d" "$WARM.new/$d"; done
+    echo "$RUNID" > "$WARM.new/.warm-id"
+    [ -d "$WARM" ] && mv "$WARM" "$WARM.old"
+    mv "$WARM.new" "$WARM" && rm -rf "$WARM.old"
+    t1=$(date +%s); tline "update warm cache" local "$t0" "$t1" 0 "$WARM $(du -sh "$WARM" | cut -f1)"
+    echo "intgate: warm cache $WARM updated ($(du -sh "$WARM" | cut -f1), $((t1 - t0)) s)"
+fi
+[ $ok = 1 ]
