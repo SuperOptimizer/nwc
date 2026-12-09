@@ -695,6 +695,7 @@ nt nt_scatter_add(nt idx, nt val, int64_t n)
 }
 
 /* ---- compute ---- */
+static int mm_f32;   /* nt_matmul_f32: the node's a[0] (lower.c: an f32 GEMM whatever NWC_GEMM says) */
 nt nt_matmul(nt a, nt b)
 {
     if (a->rank < 1 || b->rank < 1) nwc_fail("nt_matmul: scalar operand");
@@ -725,6 +726,7 @@ nt nt_matmul(nt a, nt b)
     bs[br] = M, bs[br + 1] = N;
     nt in[2] = {a, b};
     nt t = nwc_node(OP_MATMUL, dt, br + 2, bs, 2, in);
+    t->a[0] = mm_f32;
     if (va || vb) {   /* drop the axes the vectors had added */
         int64_t s[NT_MAXDIM];
         int r = 0;
@@ -733,6 +735,14 @@ nt nt_matmul(nt a, nt b)
         if (!vb) s[r++] = N;
         t = nt_reshape(t, r, s);
     }
+    return t;
+}
+
+nt nt_matmul_f32(nt a, nt b)
+{
+    mm_f32 = 1;
+    nt t = nt_matmul(a, b);
+    mm_f32 = 0;
     return t;
 }
 

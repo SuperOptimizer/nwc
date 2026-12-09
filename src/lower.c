@@ -1146,6 +1146,7 @@ static void gemm_kernel(lw *L, nt_node *t)
     int fold = 0;   /* a batched matmul whose B (A) is the same for every batch: one GEMM with the batch folded into m (n) */
     if (t->op == OP_MATMUL) {
         const int R = t->rank;
+        k->dfma = (int)t->a[0];   /* (nt_matmul_f32) */
         k->gb = prodd(t->shape, 0, R - 2), k->gm = t->shape[R - 2], k->gn = t->shape[R - 1], k->gk = t->in[0]->shape[R - 1];
         const char *ef = getenv("NWC_NO_BFOLD");
         if (k->gb > 1 && !(ef && strcmp(ef, "0"))) {
@@ -1712,6 +1713,40 @@ static void stage_guard(lw *L, int *mat)
     free(seen);
 }
 
+/* NWC_KDUMP=1: each kernel, its output and the slots it reads (the node each holds, dtype, elements), to stderr */
+static void kdump_slot(const jprog *p, int s)
+{
+    static const char *const kn[] = {"temp", "in", "param", "ext"};
+    const jslot *q = &p->slot[s];
+    const nt_node *t = q->node;
+    const char *dt = q->dt == ST_BF16 ? "bf16" : q->dt == ST_MX8 ? "mx8" : q->dt == ST_MX4 ? "mx4" : q->dt == NT_F32 ? "f32" : "i";
+    fprintf(stderr, " s%d:%s:%s:%s%s:%lld", s, kn[q->kind], t ? nwc_op_name[t->op] : "?", dt, q->cl ? "cl" : "", (long long)q->numel);
+    if (t && t->nin) {
+        fprintf(stderr, "(");
+        for (int i = 0; i < t->nin; i++) fprintf(stderr, "%s%s", i ? "," : "", nwc_op_name[t->in[i]->op]);
+        fprintf(stderr, ")");
+    }
+}
+static void kdump(const jprog *p)
+{
+    static const char *const kk[] = {"map", "scatter", "mx4", "gemm", "conv", "convw", "qst", "attn"};
+    int *s = malloc(sizeof *s * (size_t)(p->nslot + 1));
+    for (int i = 0; i < p->nk; i++) {
+        const kern *k = &p->k[i];
+        int nop[OP_COUNT + 16] = {0};
+        for (int e = 0; e < k->p.n; e++) nop[k->p.x[e].k]++;
+        fprintf(stderr, "K%d %s red%d xn%d ld%d out", i, kk[k->kind], k->nred, k->p.n, nop[X_LOAD]);
+        kdump_slot(p, k->out);
+        for (int j = 0; j < k->nxo; j++) kdump_slot(p, k->xo[j]);
+        fprintf(stderr, " <-");
+        const int n = nwc_kslots(p, k, s);
+        for (int j = 0; j < n; j++)
+            if (s[j] != k->out) kdump_slot(p, s[j]);
+        fprintf(stderr, "\n");
+    }
+    free(s);
+}
+
 jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, const char *key, int sched)
 {
     lw L = {.sched = backend == BK_GPU ? sched : 0};
@@ -1844,6 +1879,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         }
     p->root = calloc((size_t)nr, sizeof *p->root), p->nroot = nr;
     for (int i = 0; i < nr; i++) p->root[i] = (jroot){L.slot[roots[i]->lix - 1], kinds[i], targets ? targets[i] : nullptr};
+    if (getenv("NWC_KDUMP")) kdump(p);
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
     free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.sq), free(L.qsum);
     release(&L.g);

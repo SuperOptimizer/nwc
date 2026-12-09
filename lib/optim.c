@@ -74,25 +74,89 @@ static void muon_step(nt_opt *o, int i, nt g, nt lr)
     nt_assign(p, nt_sub(pf, nt_mul(nt_muls(lr, scale), nt_reshape(x, nt_rank(p), p->shape))));
 }
 
-/* NorMuon for one matrix (ultra opt.c normuon / pc_grad, kind 1): see nt.h. c2 = 1 / (1 - beta2^t) */
-static void normuon_step(nt_opt *o, int i, nt g, nt lr, nt c2)
+/* NorMuon's five Newton-Schulz iterations (X = a X + (b A + c A A) X, A = X X^T) on n matrices x[i] [Co][K], in place.
+   A matrix of at most NS_GRAM rows and K >= 3 Co takes them in the Gram space (every A_t and the polynomials of it commute):
+   A_0 = X X^T, then per iteration B = b A + c A A, Q <- (a I + B) Q, A <- (a I + B) A (a I + B) (as C = a A + B A,
+   A = a C + B C), and X_5 = Q X_0: two Co x Co x K products, the rest Co x Co, all in f32 (the Gram form amplifies
+   rounding: with bf16 operands Q X_0 is off by ~5%, in f32 by ~1e-5, where the X-space iteration in bf16 is ~1e-3 - 1e-2).
+   Those Co x Co iterations run batched, the matrices zero-padded to the largest Co (a zero row block stays zero: B = 0
+   there, and the padding of Q is sliced off). The others (Co > NS_GRAM: the up-convs, K ~ 4 Co) iterate in X space as
+   before (NWC_GEMM's precision). NWC_NS_GRAM=0: all in X space. */
+enum { NS_GRAM = 192 };
+static void newton_schulz(int n, nt *x)
+{
+    const double a = 3.4445, b = -4.7750, c = 2.0315;
+    const char *e = getenv("NWC_NS_GRAM");
+    const int gram = !(e && !strcmp(e, "0"));
+    int *gi = malloc(sizeof *gi * (size_t)(n + 1)), ng = 0;
+    int64_t cp = 0;
+    for (int i = 0; i < n; i++) {
+        const int64_t co = x[i]->shape[0], k = x[i]->shape[1];
+        if (gram && co <= NS_GRAM && k >= 3 * co && co > 1) {
+            gi[ng++] = i;
+            if (co > cp) cp = co;
+            continue;
+        }
+        nt X = x[i];
+        for (int it = 0; it < 5; it++) {
+            nt A = nt_matmul(X, nt_transpose(X, 0, 1));
+            nt B = nt_add(nt_muls(A, b), nt_muls(nt_matmul(A, A), c));
+            X = nt_add(nt_muls(X, a), nt_matmul(B, X));
+        }
+        x[i] = X;
+    }
+    if (ng) {
+        nt *a0 = malloc(sizeof *a0 * (size_t)ng);
+        for (int j = 0; j < ng; j++) {
+            nt X = x[gi[j]];
+            const int64_t co = X->shape[0];
+            nt A = nt_matmul_f32(X, nt_transpose(X, 0, 1));
+            if (co < cp) A = nt_pad(A, (int64_t[]){0, 0}, (int64_t[]){cp - co, cp - co});
+            a0[j] = nt_reshape(A, 3, (int64_t[]){1, cp, cp});
+        }
+        nt A = ng > 1 ? nt_concat(ng, a0, 0) : a0[0], Q = nullptr;
+        free(a0);
+        nt I = nt_reshape(nt_cast(nt_eq(nt_reshape(nt_arange(cp), 2, (int64_t[]){cp, 1}), nt_reshape(nt_arange(cp), 2, (int64_t[]){1, cp})), NT_F32), 3,
+                          (int64_t[]){1, cp, cp});
+        for (int it = 0; it < 5; it++) {
+            nt B = nt_add(nt_muls(A, b), nt_muls(nt_matmul_f32(A, A), c));
+            Q = it ? nt_add(nt_muls(Q, a), nt_matmul_f32(B, Q)) : nt_add(nt_muls(I, a), B);
+            if (it < 4) {
+                nt C = nt_add(nt_muls(A, a), nt_matmul_f32(B, A));
+                A = nt_add(nt_muls(C, a), nt_matmul_f32(B, C));
+            }
+        }
+        for (int j = 0; j < ng; j++) {
+            nt X = x[gi[j]];
+            const int64_t co = X->shape[0];
+            nt q = nt_reshape(nt_slice(Q, (int64_t[]){j, 0, 0}, (int64_t[]){j + 1, co, co}), 2, (int64_t[]){co, co});
+            x[gi[j]] = nt_matmul_f32(q, X);
+        }
+    }
+    free(gi);
+}
+
+/* NorMuon for one matrix (ultra opt.c normuon / pc_grad, kind 1): see nt.h. c2 = 1 / (1 - beta2^t). Before the
+   Newton-Schulz iterations (all matrices' at once: newton_schulz): the momentum, x / (|x|_F + 1e-7) and |x|_F^2 */
+static nt normuon_pre(nt_opt *o, int i, nt g, nt *ssp)
 {
     nt p = o->p[i];
     const int64_t co = p->shape[0], k = nt_numel(p) / co;
     if (co > k) nwc_fail("NT_NORMUON: %s has more rows (%lld) than columns (%lld)", p->name ? p->name : "?", (long long)co, (long long)k);
-    const double beta = o->momentum, b2 = o->beta2;
+    const double beta = o->momentum;
     nt gm = nt_reshape(g, 2, (int64_t[]){co, k}), mo = nt_reshape(o->m[i], 2, (int64_t[]){co, k});
     nt mom = nt_add(nt_muls(mo, beta), gm);
     nt_assign(o->m[i], nt_reshape(mom, nt_rank(p), p->shape));
     nt x = nt_add(gm, nt_muls(mom, beta));
-    nt ss = nt_sum_all(nt_square(x));
-    x = nt_div(x, nt_adds(nt_sqrt(ss), 1e-7));
-    const double a = 3.4445, b = -4.7750, c = 2.0315;
-    for (int it = 0; it < 5; it++) {
-        nt A = nt_matmul(x, nt_transpose(x, 0, 1));
-        nt B = nt_add(nt_muls(A, b), nt_muls(nt_matmul(A, A), c));
-        x = nt_add(nt_muls(x, a), nt_matmul(B, x));
-    }
+    nt ss = *ssp = nt_sum_all(nt_square(x));
+    return nt_div(x, nt_adds(nt_sqrt(ss), 1e-7));
+}
+static void normuon_step(nt_opt *o, int i, nt g, nt x, nt ss, nt lr, nt c2)
+{
+    nt p = o->p[i];
+    const int64_t co = p->shape[0], k = nt_numel(p) / co;
+    const double beta = o->momentum, b2 = o->beta2;
+    nt gm = nt_reshape(g, 2, (int64_t[]){co, k});
     nt pw = nt_mean(nt_square(x), 2, 1);                                          /* [Co][1] row mean squares */
     nt e = nt_reshape(o->v[i], 2, (int64_t[]){co, 1});
     e = nt_add(e, nt_muls(nt_sub(pw, e), 1 - beta));                              /* EMA 0.95 (the momentum's), no bias correction */
@@ -131,15 +195,21 @@ void nt_opt_step(nt_opt *o, const nt *g)
     const double b1 = o->beta1, b2 = o->beta2;
     nt c1 = scalar("opt.c1", 1.0 / (1.0 - pow(b1, (double)o->t))), c2 = scalar("opt.c2", 1.0 / (1.0 - pow(b2, (double)o->t)));
     nt alr = o->kind == NT_MUON || o->kind == NT_NORMUON ? scalar("opt.adam_lr", o->adam_lr) : lr;
+    if (o->kind == NT_NORMUON) {   /* the matrices: Newton-Schulz on all of them together */
+        nt *x = malloc(sizeof *x * 2 * (size_t)(o->n + 1)), *ss = x + o->n + 1;
+        int *mi = malloc(sizeof *mi * (size_t)(o->n + 1)), nm = 0;
+        for (int i = 0; i < o->n; i++)
+            if (nt_rank(o->p[i]) >= 2) mi[nm] = i, x[nm] = normuon_pre(o, i, g[i], &ss[nm]), nm++;
+        newton_schulz(nm, x);
+        for (int j = 0; j < nm; j++) normuon_step(o, mi[j], g[mi[j]], x[j], ss[j], lr, c2);
+        free(x), free(mi);
+    }
     for (int i = 0; i < o->n; i++) {
         if (o->kind == NT_MUON && nt_rank(o->p[i]) >= 2) {
             muon_step(o, i, g[i], lr);
             continue;
         }
-        if (o->kind == NT_NORMUON && nt_rank(o->p[i]) >= 2) {
-            normuon_step(o, i, g[i], lr, c2);
-            continue;
-        }
+        if (o->kind == NT_NORMUON && nt_rank(o->p[i]) >= 2) continue;
         nt m = nt_add(nt_muls(o->m[i], b1), nt_muls(g[i], 1 - b1));
         nt v = nt_add(nt_muls(o->v[i], b2), nt_muls(nt_square(g[i]), 1 - b2));
         nt_assign(o->m[i], m), nt_assign(o->v[i], v);

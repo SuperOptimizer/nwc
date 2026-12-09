@@ -98,6 +98,7 @@ nt nt_scatter_add(nt idx, nt val, int64_t n);         /* real [n]: out[idx[i]] +
 
 /* ---- compute ---- */
 nt nt_matmul(nt a, nt b);   /* [..., M, K] x [..., K, N]; batch axes broadcast; a 1-D operand is a row / column */
+nt nt_matmul_f32(nt a, nt b);   /* the same, computed in f32 on the GPU whatever NWC_GEMM says (not tf32 / bf16) */
 /* x [N][Ci][spatial nd], w [Co][Ci / groups][k nd]; nd = rank - 2 in 1..3; per spatial axis stride, padding (both sides)
    and dilation; null arrays mean 1, 0, 1 */
 nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int groups);

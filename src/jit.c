@@ -480,14 +480,15 @@ static void tune(jprog *p, void **scratch)
         const kern *k = &p->k[i];
         if (k->kind != K_GEMM) continue;
         gcfg cand[64];
-        const int nc = nwc_gemm_candidates(k, prec, dp.multiProcessorCount, cand, 64);
+        const gprec kp = k->dfma ? GP_F32 : prec;   /* (nt_matmul_f32) */
+        const int nc = nwc_gemm_candidates(k, kp, dp.multiProcessorCount, cand, 64);
         p->cfg[i] = cand[heuristic(k, cand, nc, dp.multiProcessorCount)];
         /* below ~16M multiply-adds a kernel takes microseconds: not worth a search */
         if (!tuning || nc == 1 || (double)k->gb * (double)k->gm * (double)k->gn * (double)k->gk < 16e6) continue;
         /* the key: this kernel's source at the first schedule, the device and the instruction */
         char *src0 = nwc_emit_cu_gemm(p, i, &cand[0], "g");
         char key[64], path[1300];
-        snprintf(key, sizeof key, "%016llx", (unsigned long long)fnv1(dp.name, fnv1(src0, 1469598103934665603ull) + (uint64_t)prec));
+        snprintf(key, sizeof key, "%016llx", (unsigned long long)fnv1(dp.name, fnv1(src0, 1469598103934665603ull) + (uint64_t)kp));
         free(src0);
         const char *cd = getenv("NWC_CACHE");
         char dir[1100];
@@ -1686,7 +1687,7 @@ static double prog_floor(const jprog *p)
     double t = 0;
     for (int i = 0; i < p->nk; i++) {
         const kern *k = &p->k[i];
-        const int bf = k->kind == K_CONV ? k->rbf : k->kind == K_GEMM ? gbf : 0;
+        const int bf = k->kind == K_CONV ? k->rbf : k->kind == K_GEMM ? gbf && !k->dfma : 0;
         const double fm = k->rbytes / bw, fc = k->rmacs / (mac * (bf == 2 ? 1024 : bf ? 256 : 128));
         t += fm > fc ? fm : fc;
     }
