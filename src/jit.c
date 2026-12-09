@@ -433,11 +433,18 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
     const int ao = eo && !strcmp(eo, "0") ? 1 : op_ord(k, k->ga, 1, k->gm, 1), bo = eo && !strcmp(eo, "0") ? 0 : op_ord(k, k->gbx, 2, k->gn, 0);
     /* the tile's area within the matrix, among tiles at most half empty (a 13-row product: 16-row tiles, not 128), counting the
        blocks of split-K (ksplit): a long-K product with few output tiles takes big tiles split along K, not small ones */
+    /* Ada (bf16): tiles of at most 64 x 128 where both sides pass 128, the tuner's pick on an RTX 4090 for every large GEMM
+       measured (128 x 128: 1.2-1.4x slower; a 96-wide one keeps its one 128 x 128 column of tiles). The RTX A5000's tuner
+       picks them too, 5-10 % in isolation, but its nets' GEMMs did not move: Ampere keeps sm_120's choice */
+    const char *ea = getenv("NWC_ARCH_TILES");
+    const int ag = nwc_gpu_arch();
+    const double amax = c[0].prec == GP_BF16 && k->gm > 128 && k->gn > 128 && ag >= 890 && ag < 1200 && !(ea && !strcmp(ea, "0")) ? 64.0 * 128 : 1e30;
     for (int i = 0; i < nc; i++) {
-        if (c[i].aord != ao || c[i].bord != bo) continue;
+        if (c[i].aord != ao || c[i].bord != bo || (double)c[i].bm * c[i].bn > amax) continue;
         const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb * c[i].split;
         const double a = (double)(c[i].bm < k->gm ? c[i].bm : k->gm) * (double)(c[i].bn < k->gn ? c[i].bn : k->gn);
-        if (blocks >= 2.0 * sms && 2 * a >= (double)c[i].bm * c[i].bn && a > area) best = i, area = a;
+        if (blocks >= 2.0 * sms && 2 * a >= (double)c[i].bm * c[i].bn && (a > area || (amax < 1e30 && a == area && c[i].bn > c[best].bn)))
+            best = i, area = a;   /* (sm_8x: 64 x 128 before 128 x 64) */
     }
     if (best >= 0) return best;
     for (int i = 0; i < nc; i++) {
