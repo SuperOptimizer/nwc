@@ -73,7 +73,7 @@ static int pset_add(pset *s, const nt_node *t)
 static pset reach(int nr, nt_node *const *roots)
 {
     pset s = {0};
-    size_t n = 0, cap = 256;
+    size_t n = 0, cap = 256 + (size_t)nr;
     const nt_node **st = malloc(cap * sizeof *st);
     for (int r = 0; r < nr; r++)
         if (pset_add(&s, roots[r])) st[n++] = roots[r];
