@@ -18,7 +18,7 @@ for n in "$@"; do
         esac
         d=$O/$n-$c; mkdir -p "$d"
         t0=$(date +%s)
-        env $e NWC_PREC_ALL=1 NWC_PREC_EST=1 TMPDIR="$d" "$B/netbench" -s ${PRECCAL_STEPS:-5} -m both "$n" > "$d/bench.md" 2>&1
-        echo "$n $c $(($(date +%s) - t0)) s" >> "$O/times"
+        env $e NWC_PREC_ALL=1 NWC_PREC_EST=1 TMPDIR="$d" "$B/netbench" -s ${PRECCAL_STEPS:-5} -m ${PRECCAL_MODES:-both} "$n" > "$d/bench.md" 2>&1
+        echo "$n $c ${PRECCAL_MODES:-both} $(($(date +%s) - t0)) s" >> "$O/times"
     done
 done

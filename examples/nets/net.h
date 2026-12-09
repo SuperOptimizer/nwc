@@ -625,7 +625,26 @@ int main(int argc, char **argv)
                 pyr = nt_rank(Y), pno = nt_numel(Y);
                 for (int i = 0; i < pyr; i++) pys[i] = nt_dim(Y, i);
                 pt = nt_host_alloc((size_t)pno * sizeof *pt);
-                for (int64_t i = 0; i < pno; i++) pt[i] = (float)(rng(&s) >> 63);
+            }
+            /* a learnable target (random labels collapse the output to a constant: no output to compare): each output element
+               the sign of the input's channel (c mod Ci) at the same, scaled, position (CE: its class); custom losses keep their own */
+            const int lrn = pyr == cfg.rank && pys[0] == cfg.in[0] && cfg.loss != 3;
+            for (int64_t i = 0; i < pno; i++) {
+                if (!lrn) { pt[i] = (float)(rng(&s) >> 63); continue; }
+                int64_t r = i, ix = 0, st = 1, co[NT_MAXDIM];
+                for (int d = pyr - 1; d >= 0; d--) co[d] = r % pys[d], r /= pys[d];
+                for (int d = pyr - 1; d >= 2; d--) ix += co[d] * cfg.in[d] / pys[d] * st, st *= cfg.in[d];
+                ix += (co[1] % cfg.in[1]) * st + co[0] * st * cfg.in[1];
+                pt[i] = x[ix] > 0;
+            }
+            if (cfg.loss == 2 && lrn) {   /* (CE: the class of each position, from the input's first channel's sign) */
+                const int64_t np = pno / pys[1], C = pys[1];
+                if (!plab) plab = nt_host_alloc((size_t)np * sizeof *plab);
+                for (int64_t q = 0, k = 0; q < pno; q++) {
+                    int64_t r = q, c = (r / (pno / pys[0] / C)) % C;
+                    if (c) continue;
+                    plab[k++] = (int32_t)(pt[q] > 0 ? 1 % C : 0);
+                }
             }
             nt_out(net_loss_step(&cfg, &o, X, Y, pyr, pys, pno, pt, &plab, &s), &pl);
             nt_step_end();

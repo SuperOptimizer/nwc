@@ -43,8 +43,13 @@ def searches(n):
             m = re.match(r'nwc prec: site (\d+) (\S+)\s+(\S+)\s+err bf16 (\S+) fp8 (\S+) mx4 (\S+) -> (\S)( \(head\))?', l)
             if m:
                 cur['sites'].append((m.group(2), m.group(3), float(m.group(4)), float(m.group(5)), float(m.group(6)), m.group(7), bool(m.group(8))))
+                e = re.search(r'est fp8 (\S+) (\S+) (\S+) (\S+) mx4 (\S+) (\S+) (\S+) (\S+)', l)
+                cur.setdefault('est', []).append((m.group(2), [float(x) for x in e.groups()]) if e else None)
             elif l.startswith('nwc prec: candidate'):
                 cur['cands'].append(l.strip()[len('nwc prec: '):])
+                m = re.match(r'nwc prec: candidate (\d) \S+ (\S+) ms, deviation ([0-9.e+-]+)', l)
+                if m:
+                    cur.setdefault('cd', {})[int(m.group(1))] = (float(m.group(2)), float(m.group(3)))
             elif re.match(r'nwc prec: \d+ sites', l):
                 cur['head'] = l.strip()[len('nwc prec: '):]
             elif l.startswith('nwc prec: chose'):
@@ -85,7 +90,7 @@ def summary(s):
     return '; '.join(kind + ' ' + ', '.join(f'{name[c]} {v}' for c, v in sorted(cs.items(), key=lambda x: 'fb84'.index(x[0]))) for kind, cs in k.items())
 
 
-print('| net | mode | sites | chosen | step ms f32 / bf16 / chosen | chosen vs bf16 | % of floor (chosen) | A/B deviation | search s |')
+print('| net | mode | sites | chosen | step ms f32 / bf16 / chosen | chosen vs bf16 | % of floor (chosen) | A/B deviation (bf16 candidate\'s) | search s |')
 print('|---|---|---|---|---|---|---|---|---|')
 notes = []
 for n in nets:
@@ -101,11 +106,35 @@ for n in nets:
         fmt = lambda x: f'{x:.2f}' if x else '-'
         sp = f'x{bb[0] / c[0]:.2f}' if bb[0] and c[0] else ''
         pf = f'{100 * c[1] / c[0]:.0f}%' if c[0] and c[1] else ''
+        b0 = b.get('cd', {}).get(0)
         print(f'| {n} | {mode} | {b["ns"]} | {summary(b["sites"])} | {fmt(f[0])} / {fmt(bb[0])} / {fmt(c[0])} | {sp} | {pf} | '
-              f'{b["dev"]:.1e} | {b["secs"]:.0f} |')
+              + (f'{b["dev"]:.1e} ({b0[1]:.1e})' if b0 else f'{b["dev"]:.1e}') + f' | {b["secs"]:.0f} |')
         hi = [s for s in b['sites'] if s[5] in 'fb' and not s[6] and s[0] != 'weight' or (s[0] == 'weight' and s[5] in 'fb' and not s[6])]
         if hi:
             notes.append((n, mode, b, hi))
+print()
+cn = {4: 'mx4', 3: 'mx4 a / fp8 g', 1: 'fp8', 6: 'post-norm mx4', 2: 'fp8 bf16-w', 5: 'post-norm fp8', 0: 'bf16'}
+print('Every candidate: A/B deviation (step ms), the limit 1e-2 (or twice f32 against its perturbed self)\n')
+print('| net | mode | ' + ' | '.join(cn[c] for c in cn) + ' |')
+print('|---|---|' + '---|' * len(cn))
+est = {}
+for n in nets:
+    for mode, bl in sorted(searches(n).items()):
+        if not bl:
+            continue
+        b = bl[-1]
+        cd = b.get('cd', {})
+        print(f'| {n} | {mode} | ' + ' | '.join(f'{cd[c][1]:.1e} ({cd[c][0]:.1f})' if c in cd else '-' for c in cn) + ' |')
+        for x in b.get('est', []):
+            if x and x[0] in ('act', 'sact'):
+                est.setdefault(n, []).append(x[1])
+print()
+print('MX error estimates (activation sites, mean relative RMS): ceil scale / best of ceil, ceil-1 / 32-ch Hadamard / both\n')
+print('| net | fp8 | mx4 |')
+print('|---|---|---|')
+for n, v in est.items():
+    mean = [sum(x[i] for x in v) / len(v) for i in range(8)]
+    print(f'| {n} | ' + ' / '.join(f'{x:.4f}' for x in mean[:4]) + ' | ' + ' / '.join(f'{x:.4f}' for x in mean[4:]) + ' |')
 print()
 for n, mode, b, hi in notes:
     print(f'**{n} {mode}**: {len(hi)} non-head sites at f32 / bf16. {b.get("head", "")}')
