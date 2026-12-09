@@ -71,12 +71,12 @@ __attribute__((constructor)) static void precompile_child(void)
        run time's build) beside nwc's when NWC_CACHE names one: a shared NWC_CACHE (pods, checkouts) then shares both */
     if (getenv("NWC_CACHE") && !getenv("MCUDA_CACHE")) {
         char mp[1200];
-        snprintf(mp, sizeof mp, "%s/mcudahw", nwc_cache_dir());
+        snprintf(mp, sizeof mp, "%s/mcudahw", getenv("NWC_CACHE"));
         setenv("MCUDA_CACHE", mp, 0);
     }
     if (!getenv("MCUDA_SASS_FALLBACKS")) {
         char fp[1200];
-        snprintf(fp, sizeof fp, "%s/sass-fallbacks.log", nwc_cache_dir());
+        snprintf(fp, sizeof fp, "%s%s/sass-fallbacks.log", getenv("NWC_CACHE") ? getenv("NWC_CACHE") : getenv("HOME") ? getenv("HOME") : "/tmp", getenv("NWC_CACHE") ? "" : "/.cache/nwc");   /* (not made here: a constructor does not fail; mcuda writes it only when the directory is there) */
         setenv("MCUDA_SASS_FALLBACKS", fp, 0);
     }
     if (!getenv("NWC_PRECOMPILE_WORKER")) return;
