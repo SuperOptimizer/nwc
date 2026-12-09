@@ -1297,12 +1297,19 @@ static void prof_dump(void)
     nprof = 0;   /* printed once: the cleanup's dump and the atexit one must not both print it */
 }
 
+/* NWC_PROFILE=graph: the step launched kernel by kernel without synchronising (the device runs ahead of the host as in its
+   graph; an event in a captured graph cannot be timed), an event after each kernel; a
+   kernel's time is from the event before it to its own, so the gaps between kernels count too */
+static int profg;
+static cudaEvent_t *pgev;
+static int npgev;
 static void prof_init(void)
 {
     static int pinit;
     if (!pinit) {
         pinit = 1;
         if ((prof = getenv("NWC_PROFILE") && strcmp(getenv("NWC_PROFILE"), "0"))) atexit(prof_dump);
+        profg = prof && !strcmp(getenv("NWC_PROFILE"), "graph");
     }
 }
 
@@ -1450,13 +1457,21 @@ static void enqueue_kernels(jprog *p, void **B)
 {
     prof_init();
     if (!p->plan) plan_gpu(p);
+    if (profg) {
+        for (; npgev < p->nk + 1; npgev++) {
+            pgev = realloc(pgev, sizeof *pgev * (size_t)(npgev + 1));
+            ck(cudaEventCreate(&pgev[npgev]), "event");
+        }
+        ck(cudaEventRecord(pgev[0], gstream), "event");
+    }
     for (int i = 0; i < p->nk; i++) {
         if (p->nxf) nwc_plan_xfer(p, i, B, gstream);
         static cudaEvent_t ev[2];   /* NWC_PROFILE: device time between events either side of the launch */
-        if (prof && !ev[0]) ck(cudaEventCreate(&ev[0]), "event"), ck(cudaEventCreate(&ev[1]), "event");
-        if (prof) ck(cudaEventRecord(ev[0], gstream), "event");
+        if (prof && !profg && !ev[0]) ck(cudaEventCreate(&ev[0]), "event"), ck(cudaEventCreate(&ev[1]), "event");
+        if (prof && !profg) ck(cudaEventRecord(ev[0], gstream), "event");
         nwc_gpu_launch(p, i, B, gstream);
-        if (prof) {
+        if (profg) ck(cudaEventRecord(pgev[i + 1], gstream), "event");
+        else if (prof) {
             float ms = 0;
             ck(cudaEventRecord(ev[1], gstream), "event");
             ck(cudaEventSynchronize(ev[1]), "profile");
@@ -1504,6 +1519,17 @@ static int graphs_on(void)
 }
 
 /* run a step on the GPU and wait for it */
+/* NWC_HOSTTIME: the device time of the replayed graphs (events either side of the launch), summed when each is waited for */
+static struct { cudaEvent_t e[2]; int pend; double sum; long n; } gdt;
+static int ht_on(void);
+static void gdt_take(void)
+{
+    if (!gdt.pend) return;
+    float ms = 0;
+    ck(cudaEventSynchronize(gdt.e[1]), "event");
+    ck(cudaEventElapsedTime(&ms, gdt.e[0], gdt.e[1]), "event");
+    gdt.sum += ms * 1e-3, gdt.n++, gdt.pend = 0;
+}
 static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *targets, void *const *dstp, int async)
 {
     prof_init();
@@ -1518,7 +1544,11 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
         if (!same && ++p->gcaptures > 3) p->nograph = 1;   /* its buffers keep changing: not worth capturing again */
     }
     if (usable && p->gexec && same) {
+        const int t = ht_on();
+        if (t && !gdt.e[0]) ck(cudaEventCreate(&gdt.e[0]), "event"), ck(cudaEventCreate(&gdt.e[1]), "event");
+        if (t) ck(cudaEventRecord(gdt.e[0], gstream), "event");
         ck(cudaGraphLaunch((cudaGraphExec_t)p->gexec, gstream), "graph launch");
+        if (t) ck(cudaEventRecord(gdt.e[1], gstream), "event"), gdt.pend = 1;
     } else if (usable && !p->nograph) {
         cudaGraph_t g;
         if (p->gexec) cudaGraphExecDestroy((cudaGraphExec_t)p->gexec), p->gexec = nullptr;
@@ -1545,6 +1575,13 @@ done:
     htp(4);
     if (async) return;
     ck(cudaStreamSynchronize(gstream), "kernels");
+    gdt_take();
+    if (profg && p->gruns > 2)   /* (the first runs compile and tune) */
+        for (int i = 0; i < p->nk; i++) {
+            float ms = 0;
+            ck(cudaEventElapsedTime(&ms, pgev[i], pgev[i + 1]), "event");
+            prof_note(p, i, ms * 1e-3);
+        }
     if (jfirst) nwc_jt.first += nwc_wall() - jf0;
     htp(5);
 }
@@ -2003,7 +2040,9 @@ static void ht_dump(void)
     for (int i = 0; i < 8; i++) tot += ht.t[i];
     fprintf(stderr, "nwc host time, %ld runs, %.3f ms per step:\n", ht.runs, 1e3 * tot / n);
     for (int i = 0; i < 8; i++) fprintf(stderr, "  %-22s %7.1f us/run %5.1f%%\n", htn[i], 1e6 * ht.t[i] / n, 100 * ht.t[i] / (tot > 0 ? tot : 1));
+    if (gdt.n) fprintf(stderr, "  (device time of %ld graph replays: %.1f us each)\n", gdt.n, 1e6 * gdt.sum / (double)gdt.n);
 }
+static int ht_on(void) { return ht.on; }
 static double htl;
 static void htp(int ph)
 {
@@ -2101,6 +2140,7 @@ static void retire(void)
     jprog *p = pend.p;
     pend.p = nullptr;
     ck(cudaStreamSynchronize(gstream), "kernels");
+    gdt_take();
     for (int j = 0; j < pend.n; j++) {
         const jslot *q = &p->slot[p->root[pend.ri[j]].slot];
         to_float(p->ostage[pend.ri[j]], q->dt, q->numel, pend.dst[j]);
@@ -2158,7 +2198,7 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
                 dstp[i] = d != B[r->slot] ? d : nullptr;
             }
         }
-        int async = nwc_async_req && graphs_on();
+        int async = nwc_async_req && graphs_on() && !prof;
         for (int i = 0; i < nr; i++) async &= p->root[i].kind == 1 || (p->root[i].kind == 0 && !out_big(p, &p->root[i]));
         htp(3);
         run_gpu(p, B, roots, targets, dstp, async);
