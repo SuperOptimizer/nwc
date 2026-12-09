@@ -115,7 +115,7 @@ static int test_sparse_conv(void)
     env_backend();
     return bad;
 }
-NWC_TEST(sparse_conv);
+NWC_TEST_F(sparse_conv, NWC_T_QUICK);
 
 /* a volume of zeros but a blob; a coarse mask over it at 1/8 */
 static void blob(float *v, const int64_t *s, uint8_t *m, const int64_t *ms)
@@ -228,4 +228,4 @@ static int test_sparse_tile(void)
     free(v), free(dense), free(got), free(m), free(mf);
     return bad;
 }
-NWC_TEST(sparse_tile);
+NWC_TEST_F(sparse_tile, NWC_T_QUICK);

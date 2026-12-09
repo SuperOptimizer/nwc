@@ -50,9 +50,9 @@ static int aug_flip(int bk)
     return bad | !moved;
 }
 static int test_aug_flip_ref(void) { return aug_flip(BK_REF); }
-NWC_TEST(aug_flip_ref);
+NWC_TEST_F(aug_flip_ref, NWC_T_QUICK);
 static int test_aug_flip_cpu(void) { return aug_flip(BK_CPU); }
-NWC_TEST(aug_flip_cpu);
+NWC_TEST_F(aug_flip_cpu, NWC_T_QUICK);
 
 /* identity config, and permutation: values are a permutation of the input per sample, labels follow x */
 static int test_aug_perm_ref(void)
@@ -76,7 +76,7 @@ static int test_aug_perm_ref(void)
     }
     return bad;
 }
-NWC_TEST(aug_perm_ref);
+NWC_TEST_F(aug_perm_ref, NWC_T_QUICK);
 
 /* labels as x: x' (nearest-compatible exactly for flips / permutations) equals labels' */
 static int test_aug_labels_follow(void)
@@ -98,7 +98,7 @@ static int test_aug_labels_follow(void)
     for (int i = 0; i < L; i++) bad |= o[i] != lf[i];
     return bad;
 }
-NWC_TEST(aug_labels_follow);
+NWC_TEST_F(aug_labels_follow, NWC_T_QUICK);
 
 /* everything on, against the reference; trilinear output stays inside the input range when only geometry is on */
 static int aug_full(int bk)
@@ -126,4 +126,4 @@ static int aug_full(int bk)
     return bad | worst > 2e-3 | lab > L / 100;
 }
 static int test_aug_full_cpu(void) { return aug_full(BK_CPU); }
-NWC_TEST(aug_full_cpu);
+NWC_TEST_F(aug_full_cpu, NWC_T_QUICK);

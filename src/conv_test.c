@@ -227,7 +227,7 @@ static int test_wino_accuracy(void)
     unsetenv("NWC_SEARCH"), unsetenv("NWC_DCONV_ANY");   /* (set by have_gpu) */
     return bad;
 }
-NWC_TEST(wino_accuracy);
+NWC_TEST_F(wino_accuracy, NWC_T_QUICK);
 /* convs chained the way a net chains them: conv -> group norm -> relu -> conv -> conv, its loss and every gradient against
    the reference. On the GPU the group norm's sums come from the first conv's epilogue, the second conv's output (read only
    by convs, or the elementwise kernel's after it) and the gradients the convs pass back are stored channels-last. */
@@ -307,7 +307,7 @@ static int test_conv_fuse(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends with 
     unsetenv("NWC_DCONV_ANY");
     return r;
 }
-NWC_TEST(conv_fuse);
+NWC_TEST_F(conv_fuse, NWC_T_QUICK);
 
 /* group norm of data with mean 1e3 and std ~1 (a 1e-3 relative spread): E[x^2] - E[x]^2 loses the variance in f32 (x^2 ~ 1e6
    has steps of 0.06), the mean of (x - mean)^2 does not. Either the input directly (every backend), or a conv's output
@@ -399,7 +399,7 @@ static int test_gn_offset(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends with 
     unsetenv("NWC_DCONV_ANY");
     return r;
 }
-NWC_TEST(gn_offset);
+NWC_TEST_F(gn_offset, NWC_T_QUICK);
 
 /* the schedules the search picks among (jit.h SC_*: GEMM instead of the direct conv, f32 FMA for tiny channel counts,
    materialised operands, row-major buffers, group-norm sums apart), each forced with NWC_SCHED on the conv chain of
@@ -433,4 +433,4 @@ static int sched_variants_part(int m0, int m1)   /* (NWC_DCONV_ANY, set by have_
 static int test_sched_variants(void) { return sched_variants_part(0, 5); }   /* (in two tests, side by side under nwc test -j) */
 NWC_TEST(sched_variants);
 static int test_sched_variants2(void) { return sched_variants_part(5, 100); }
-NWC_TEST(sched_variants2);
+NWC_TEST_F(sched_variants2, NWC_T_QUICK);

@@ -46,7 +46,7 @@ static int test_mx_codec(void)
     }
     return bad;
 }
-NWC_TEST(mx_codec);
+NWC_TEST_F(mx_codec, NWC_T_QUICK);
 
 static int have_gpu(void)
 {
@@ -174,7 +174,7 @@ static int test_act_quant(void)
     bad |= act_case("mx4", 1, 2, 8, 40, 16, 5, 0.3, 0);
     return bad;
 }
-NWC_TEST(act_quant);
+NWC_TEST_F(act_quant, NWC_T_QUICK);
 static int test_act_quant_epi(void)   /* (act_quant in three tests, side by side under nwc test -j) */
 {
     int bad = 0;
@@ -222,7 +222,7 @@ static int test_prec_mixed(void)
     bad |= act_case("p8f", 0, 1, 4, 80, 24, 4, 0.3, 8);
     return bad;
 }
-NWC_TEST(prec_mixed);
+NWC_TEST_F(prec_mixed, NWC_T_QUICK);
 
 /* the weight gradient on the block-scaled mma (NWC_ACT=mx4 / fp8, graph.c wg_mx): its operands rounded along x (g stochastically under
    NWC_ACT_SR), on the GPU against the reference's emulation (NWC_WG_MX=1); and the rounding's own error against f32. A conv of
@@ -288,4 +288,4 @@ static int test_wg_mx(void)
     }
     return bad;
 }
-NWC_TEST(wg_mx);
+NWC_TEST_F(wg_mx, NWC_T_QUICK);

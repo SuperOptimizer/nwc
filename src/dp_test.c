@@ -90,11 +90,11 @@ static int dp(int bk)
 }
 
 static int test_dp_cpu(void) { return dp(BK_CPU); }
-NWC_TEST(dp_cpu);
+NWC_TEST_F(dp_cpu, NWC_T_QUICK);
 static int test_dp_gpu(void)
 {
     int n = 0;
     if (cudaGetDeviceCount(&n) || n < 1) return printf("  no GPU\n"), NWC_SKIP;
     return dp(BK_GPU);
 }
-NWC_TEST(dp_gpu);
+NWC_TEST_F(dp_gpu, NWC_T_QUICK);

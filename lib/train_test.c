@@ -63,7 +63,7 @@ static int test_train_spirals(void)
     printf("  sgd:   loss %.4f -> %.4f, accuracy %.3f\n", m0, m1, acc2);
     return !(fp_le(0.97, acc) && fp_lt(l1, 0.1 * l0) && fp_lt(m1, 0.8 * m0));
 }
-NWC_TEST(train_spirals);
+NWC_TEST_F(train_spirals, NWC_T_QUICK);
 
 /* two AdamW steps with weight decay against the formula, in double */
 static int test_adamw_exact(void)
@@ -94,7 +94,7 @@ static int test_adamw_exact(void)
         if (!fp_le(fabs(got[i] - ref[i]), 1e-6)) printf("  p[%d] = %.9g, want %.9g\n", i, got[i], ref[i]), bad = 1;
     return bad;
 }
-NWC_TEST(adamw_exact);
+NWC_TEST_F(adamw_exact, NWC_T_QUICK);
 
 /* AdamW of a parameter of 2^22 elements: the update is a map past the GPU's unrolled-map threshold, its moments extra outputs
    (once never stored there: the moments stayed whatever the memory held, the winding model's 480^2 x 27 weights went NaN) */
@@ -121,7 +121,7 @@ static int test_adamw_big(void)
     free(gv), free(got), free(m), free(v);
     return bad != 0;
 }
-NWC_TEST(adamw_big);
+NWC_TEST_F(adamw_big, NWC_T_QUICK);
 
 /* two Muon steps on a 2x3 matrix (plus an AdamW-fallback bias) against the formula in double: ufsm nn_muon / nn_opt.cu
    (nesterov momentum, Frobenius normalise, 5 Newton-Schulz iterations 3.4445 / -4.7750 / 2.0315, decoupled wd, sqrt(max(1, Co/K))) */
@@ -184,7 +184,7 @@ static int test_muon_exact(void)
         if (!fp_le(fabs(gotb[i] - pb[i]), 1e-6)) printf("  b[%d] = %.9g, want %.9g\n", i, gotb[i], pb[i]), bad = 1;
     return bad;
 }
-NWC_TEST(muon_exact);
+NWC_TEST_F(muon_exact, NWC_T_QUICK);
 
 /* three NorMuon steps (ultra src/opt.c kind 1) on a 3x8 matrix whose last row never has a gradient (a dead row: not counted in the
    RMS rescale), plus an Adam bias, against the formula in double */
@@ -270,4 +270,4 @@ static int normuon_case(int K)   /* K 8: Newton-Schulz in X space; 16: in the Gr
     return bad;
 }
 static int test_normuon_exact(void) { return normuon_case(8) | normuon_case(16); }
-NWC_TEST(normuon_exact);
+NWC_TEST_F(normuon_exact, NWC_T_QUICK);
