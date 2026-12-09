@@ -113,7 +113,7 @@ static int lfd = -1;       /* the coordinator's listening socket, bound by the t
 static int spawn_fd = -1;  /* inherited by the next child (the coordinator) */
 /* every child of a test, and a deadline for the test: when it passes, the children are killed, so a hung run fails (the
    waits below give up when `expired` is set) */
-enum { MAXKIDS = 64, DEADLINE_S = 110 };
+enum { MAXKIDS = 64, DEADLINE_S = 240 };
 static volatile pid_t kids[MAXKIDS];
 static volatile sig_atomic_t expired;
 static void on_alarm(int sig)
@@ -247,6 +247,7 @@ static int setup(void)
 static char hp[64], netenv[96];
 static const char *settle_env = "NWC_NET_SETTLE=0";
 static const char *straggle_env = "NWC_NET_STRAGGLE=60";
+static const char *toenv = "NWC_NET_TIMEOUT=3";   /* (heartbeat silence that drops a member: tests that kill nobody raise it, a loaded machine stalls a process for seconds) */
 static const char *minenv = "NWC_NET_MIN=2";   /* (workers starting together wait for each other) */   /* (a coordinator that restarts: 3 s) */
 static pid_t coord_start(const char *state)
 {
@@ -255,7 +256,7 @@ static pid_t coord_start(const char *state)
     snprintf(sd, sizeof sd, "%s/%s", dir, state ? state : "coord");
     char fe[32];
     snprintf(fe, sizeof fe, "NWC_COORD_FD=%d", lfd);
-    const char *env[] = {"NWC_NET_HB=0.2", "NWC_NET_TIMEOUT=3", "NWC_NET_GRACE=1", "NWC_NET_CHAOS=", settle_env, straggle_env, fe, nullptr};
+    const char *env[] = {"NWC_NET_HB=0.2", toenv, "NWC_NET_GRACE=1", "NWC_NET_CHAOS=", settle_env, straggle_env, fe, getenv("NWC_NET_HANDSHAKE") ? "NWC_NET_HB=0.2" : "NWC_NET_HANDSHAKE=30", nullptr};
     spawn_fd = lfd;
     const pid_t p = spawn("coord.log", env, (const char *[]){"coord", hp, sd, nullptr});
     spawn_fd = -1;
@@ -269,7 +270,7 @@ static pid_t coord_start(const char *state)
 /* a worker: out file name, steps, batch, extra env */
 static pid_t worker(const char *name, int steps, int batch, const char *const *extra)
 {
-    const char *env[24] = {netenv, "NWC_NET_HB=0.2", "NWC_NET_TIMEOUT=3", "NWC_NET_CHUNK=256", "NWC_NET_CODEC=f32", "NWC_BACKEND=cpu", minenv};
+    const char *env[24] = {netenv, "NWC_NET_HB=0.2", toenv, "NWC_NET_CHUNK=256", "NWC_NET_CODEC=f32", "NWC_BACKEND=cpu", minenv};
     int k = 7;
     char nm[64];
     snprintf(nm, sizeof nm, "NWC_NET_NAME=%s", name);
@@ -430,10 +431,11 @@ static int sync_case(const char *bk)
 {
     if (setup()) return 1;
     int bad = 0;
+    toenv = "NWC_NET_TIMEOUT=30";   /* nobody dies here: a process starved for seconds must not be dropped as dead */
     const pid_t c = coord_start(nullptr);
     const pid_t a = worker("a", 12, 2, (const char *[]){"NWC_NET_SLOT=0", bk, nullptr}), b = worker("b", 12, 6, (const char *[]){"NWC_NET_SLOT=1", bk, nullptr});
     const pid_t r = worker("ref", 12, 0, (const char *[]){"NWC_TEST_REF=2,6", "NWC_NET=", bk, nullptr});
-    CHECK(!reap(a, 120) && !reap(b, 120) && !reap(r, 120), "a worker failed");
+    CHECK(!reap(a, 230) && !reap(b, 230) && !reap(r, 230), "a worker failed");
     coord_stop(c);
     res A, B, R;
     CHECK(!load("a", &A) && !load("b", &B) && !load("ref", &R), "results missing");
@@ -442,6 +444,7 @@ static int sync_case(const char *bk)
     CHECK(final_loss(&A, 3) < 0.8 * A.loss[0], "no progress: %g -> %g", A.loss[0], final_loss(&A, 3));
     fprintf(stderr, "  sync vs one process: max param diff %.3g; loss %.4f -> %.4f\n", pdiff(&A, &R), A.loss[0], final_loss(&A, 3));
     unload(&A), unload(&B), unload(&R);
+    toenv = "NWC_NET_TIMEOUT=3";
     finish(bad, (const char *[]){"coord.log", "a.log", "b.log", "ref.log", nullptr});
     return bad;
 }
@@ -461,16 +464,17 @@ static int test_net_diloco_h1(void)
 {
     if (setup()) return 1;
     int bad = 0;
+    toenv = "NWC_NET_TIMEOUT=30";
     pid_t c = coord_start(nullptr);
     const char *dl[] = {"NWC_NET_MODE=diloco", "NWC_DILOCO_H=1", "NWC_DILOCO_LR=1", "NWC_DILOCO_MOM=0", "NWC_DILOCO_ADAPT=0", nullptr};
     const char *d0[8] = {"NWC_NET_SLOT=0"}, *d1[8] = {"NWC_NET_SLOT=1"};
     for (int i = 0; dl[i]; i++) d0[i + 1] = d1[i + 1] = dl[i];
     pid_t a = worker("da", 10, 4, d0), b = worker("db", 10, 4, d1);
-    CHECK(!reap(a, 120) && !reap(b, 120), "a DiLoCo worker failed");
+    CHECK(!reap(a, 230) && !reap(b, 230), "a DiLoCo worker failed");
     coord_stop(c);
     c = coord_start(nullptr);
     a = worker("sa", 10, 4, (const char *[]){"NWC_NET_SLOT=0", nullptr}), b = worker("sb", 10, 4, (const char *[]){"NWC_NET_SLOT=1", nullptr});
-    CHECK(!reap(a, 120) && !reap(b, 120), "a sync worker failed");
+    CHECK(!reap(a, 230) && !reap(b, 230), "a sync worker failed");
     coord_stop(c);
     res DA, DB, SA;
     CHECK(!load("da", &DA) && !load("db", &DB) && !load("sa", &SA), "results missing");
@@ -478,6 +482,7 @@ static int test_net_diloco_h1(void)
     CHECK(pdiff(&DA, &SA) < 1e-5, "DiLoCo H=1 vs sync: %g", pdiff(&DA, &SA));
     fprintf(stderr, "  DiLoCo H=1 vs sync: max param diff %.3g\n", pdiff(&DA, &SA));
     unload(&DA), unload(&DB), unload(&SA);
+    toenv = "NWC_NET_TIMEOUT=3";
     finish(bad, (const char *[]){"coord.log", "da.log", "db.log", "sa.log", nullptr});
     return bad;
 }
@@ -493,26 +498,26 @@ static int test_net_hetero(void)
     pid_t c = coord_start(nullptr);
     const char *st[] = {"NWC_NET_MODE=diloco", "NWC_DILOCO_H=4", "NWC_DILOCO_FRAGS=2", "NWC_DILOCO_OVERLAP=1", "NWC_DILOCO_LR=0.7", "NWC_DILOCO_MOM=0.5", nullptr};
     pid_t a = worker("fa", 40, 4, st), b = worker("fb", 40, 4, st);
-    CHECK(!reap(a, 120) && !reap(b, 120), "a streaming worker failed");
+    CHECK(!reap(a, 230) && !reap(b, 230), "a streaming worker failed");
     const char *ad[] = {"NWC_NET_MODE=diloco", "NWC_DILOCO_H=8", "NWC_DILOCO_ADAPT=1", "NWC_DILOCO_MOM=0.5", nullptr};
     const char *ad2[] = {"NWC_NET_MODE=diloco", "NWC_DILOCO_H=8", "NWC_DILOCO_ADAPT=1", "NWC_DILOCO_MOM=0.5", "NWC_TEST_SLEEP_MS=40", nullptr};
     const double t0 = nn_now();
     a = worker("qa", 40, 4, ad), b = worker("qb", 40, 4, ad2);
-    CHECK(!reap(a, 120), "the fast adaptive worker failed");
+    CHECK(!reap(a, 230), "the fast adaptive worker failed");
     const double tf = nn_now() - t0;
-    CHECK(!reap(b, 120), "the slow adaptive worker failed");
+    CHECK(!reap(b, 230), "the slow adaptive worker failed");
     coord_stop(c);
     straggle_env = "NWC_NET_STRAGGLE=0.5";
     c = coord_start(nullptr);
     straggle_env = "NWC_NET_STRAGGLE=60";
     const double t1 = nn_now();
     a = worker("sa", 20, 4, nullptr), b = worker("sb", 20, 4, (const char *[]){"NWC_TEST_STALL=5:3000", nullptr});
-    CHECK(!reap(a, 120), "the sync worker failed");
+    CHECK(!reap(a, 230), "the sync worker failed");
     const double ts = nn_now() - t1;
-    CHECK(!reap(b, 120), "the stalled sync worker failed");
+    CHECK(!reap(b, 230), "the stalled sync worker failed");
     coord_stop(c);
     const pid_t r = worker("ref", 40, 8, (const char *[]){"NWC_NET=", nullptr});
-    CHECK(!reap(r, 120), "the reference failed");
+    CHECK(!reap(r, 230), "the reference failed");
     res FA, FB, QA, QB, SA, SB, R;
     CHECK(!load("fa", &FA) && !load("fb", &FB) && !load("qa", &QA) && !load("qb", &QB) && !load("sa", &SA) && !load("sb", &SB) && !load("ref", &R), "results missing");
     const double lf = final_loss(&FA, 4), lr = final_loss(&R, 4);
@@ -555,7 +560,7 @@ static int test_net_kill_join(void)
     CHECK(!reap(a, 180) && !reap(b, 180) && !reap(j, 180), "a worker failed");
     coord_stop(c);
     const pid_t r = worker("ref", 60, 8, (const char *[]){"NWC_NET=", nullptr});
-    CHECK(!reap(r, 120), "the reference failed");
+    CHECK(!reap(r, 230), "the reference failed");
     res A, B, J, R;
     CHECK(!load("a", &A) && !load("b", &B) && !load("j", &J) && !load("ref", &R), "results missing");
     CHECK(pdiff(&A, &B) == 0 && pdiff(&A, &J) == 0, "survivors / joiner differ: %g %g", pdiff(&A, &B), pdiff(&A, &J));
@@ -619,12 +624,12 @@ static int test_net_resume(void)
     snprintf(cd, sizeof cd, "%s/ck", dir), snprintf(ce, sizeof ce, "NWC_CKPT_DIR=%s", cd);
     const char *e[] = {"NWC_NET=", "NWC_TEST_DATASET=50", "NWC_CKPT_EVERY=2", ce, "NWC_TEST_DIE_AT=7", nullptr};
     pid_t p = worker("res", 12, 4, e);
-    reap(p, 120);
+    reap(p, 230);
     e[4] = nullptr;
     p = worker("res", 12, 4, e);
-    CHECK(!reap(p, 120), "the resumed run failed");
+    CHECK(!reap(p, 230), "the resumed run failed");
     p = worker("one", 12, 4, (const char *[]){"NWC_NET=", "NWC_TEST_DATASET=50", nullptr});
-    CHECK(!reap(p, 120), "the undisturbed run failed");
+    CHECK(!reap(p, 230), "the undisturbed run failed");
     res R, O;
     CHECK(!load("res", &R) && !load("one", &O), "results missing");
     CHECK(R.nst == 12 && O.nst == 12, "steps %d %d", R.nst, O.nst);
@@ -637,16 +642,16 @@ static int test_net_resume(void)
     const char *d0[] = {"NWC_NET_SLOT=0", "NWC_NET_MODE=diloco", "NWC_DILOCO_H=2", "NWC_DILOCO_ADAPT=0", "NWC_TEST_DATASET=50", "NWC_CKPT_EVERY=1", ce, "NWC_TEST_DIE_AT=7", nullptr};
     const char *d1[] = {"NWC_NET_SLOT=1", "NWC_NET_MODE=diloco", "NWC_DILOCO_H=2", "NWC_DILOCO_ADAPT=0", "NWC_TEST_DATASET=50", "NWC_CKPT_EVERY=1", ce2, "NWC_TEST_DIE_AT=7", nullptr};
     pid_t a = worker("da", 12, 4, d0), b = worker("db", 12, 4, d1);
-    reap(a, 120), reap(b, 120);
+    reap(a, 230), reap(b, 230);
     usleep(1500000);   /* (their slots free again) */
     d0[7] = d1[7] = nullptr;
     a = worker("da", 12, 4, d0), b = worker("db", 12, 4, d1);
-    CHECK(!reap(a, 120) && !reap(b, 120), "resumed DiLoCo workers failed");
+    CHECK(!reap(a, 230) && !reap(b, 230), "resumed DiLoCo workers failed");
     d0[6] = d1[6] = nullptr;
     coord_stop(c);
     c = coord_start(nullptr);
     a = worker("ua", 12, 4, d0), b = worker("ub", 12, 4, d1);
-    CHECK(!reap(a, 120) && !reap(b, 120), "undisturbed DiLoCo workers failed");
+    CHECK(!reap(a, 230) && !reap(b, 230), "undisturbed DiLoCo workers failed");
     coord_stop(c);
     res DA, UA;
     CHECK(!load("da", &DA) && !load("ua", &UA), "DiLoCo results missing");
@@ -671,7 +676,7 @@ static int test_net_ef(void)
         char na[8], nb[8];
         snprintf(na, sizeof na, "a%d", c), snprintf(nb, sizeof nb, "b%d", c);
         const pid_t a = worker(na, 60, 4, (const char *[]){cod, "NWC_TEST_OPT=adamw", nullptr}), b = worker(nb, 60, 4, (const char *[]){cod, "NWC_TEST_OPT=adamw", nullptr});
-        CHECK(!reap(a, 120) && !reap(b, 120), "worker failed (%s)", cod);
+        CHECK(!reap(a, 230) && !reap(b, 230), "worker failed (%s)", cod);
         coord_stop(co);
         res A, B;
         CHECK(!load(na, &A) && !load(nb, &B), "results missing");
