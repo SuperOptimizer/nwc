@@ -1949,8 +1949,8 @@ static void kdump(const jprog *p)
 /* ---- horizontal fusion (GPU): maps whose kernels are the same text but for their buffers, and independent of each other
    (a parameter's optimiser step and the same-shaped ones of the others: foreach), run as one launch, member m at blockIdx.y m.
    A later kernel joins an earlier one's launch when nothing in between writes what it reads or touches what it writes, nor
-   does a member already there. Not maps whose outputs are cleared first (split reductions), nor 2D or 3D grids. NWC_HFUSE=0:
-   off ---- */
+   does a member already there. Only maps of at most 4 MB of buffers; not maps whose outputs are cleared first (split
+   reductions), nor 2D or 3D grids. NWC_HFUSE=0: off ---- */
 enum { HF_MAXM = 32, HF_MAXS = 192 };
 typedef struct { char *sig; uint64_t h; int no, *sl; int nr, nw, *rd, *wr; } hfk;
 static int hf_id(char c) { return c == '_' || (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z'); }
@@ -1995,6 +1995,13 @@ static void hfuse(jprog *p)
     for (int i = 0; i < nk; i++) {
         kern *k = &p->k[i];
         if (k->kind != K_MAP || k->dw || k->ar || (nwc_cu_blockred(k) && nwc_cu_split(p, k) > 1)) continue;
+        {   /* (small ones only: a launch saves ~0.5 us; a large map moved away from its producer loses its reads from L2) */
+            int sl[256];
+            const int n = nwc_kslots(p, k, sl);
+            size_t by = 0;
+            for (int j = 0; j < n; j++) by += nwc_slot_bytes(&p->slot[sl[j]]);
+            if (by > ((size_t)4 << 20)) continue;
+        }
         char *src = nwc_emit_cu_one(p, i);
         H[i].sig = hf_norm(p, src, &H[i].sl, &H[i].no);
         free(src);
