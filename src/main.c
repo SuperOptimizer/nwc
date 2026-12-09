@@ -92,11 +92,6 @@ static void start(trun *r, tres *x, int jobs, int gpu, int stream, const char *t
         signal(SIGINT, SIG_DFL), signal(SIGTERM, SIG_DFL);
         if (r->tmp[0]) setenv("TMPDIR", r->tmp, 1);
         if (!(r->t->flags & NWC_T_TUNE)) setenv("NWC_TUNE", "0", 0), setenv("NWC_SEARCH", "0", 0);
-        if (jobs > 1 && !gpu) {   /* (the thread pools of the tests running share the cores) */
-            char th[16];
-            snprintf(th, sizeof th, "%d", nwc_cpus() / jobs > 4 ? nwc_cpus() / jobs : 4);
-            setenv("NWC_THREADS", th, 0);
-        }
         if (r->out >= 0) dup2(r->out, 1), dup2(r->out, 2), close(r->out);
         setvbuf(stdout, nullptr, _IONBF, 0);
         const double t0 = nwc_wall();
@@ -179,17 +174,23 @@ static int run_tests(int argc, char **argv)
     if (jobs > nr) jobs = nr > 0 ? nr : 1;
     tres *X = mmap(nullptr, sizeof *X * (size_t)(nr ? nr : 1), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (X == MAP_FAILED) return perror("nwc test: mmap"), 1;
-    char hp[1100];   /* the previous run's times: the longest start first */
-    snprintf(hp, sizeof hp, "%s/test-times", nwc_cache_dir());
-    FILE *hf = fopen(hp, "r");
-    if (hf) {
+    /* the previous run's times, the longest started first: <cache>/test-times, else (a new cache) ~/.cache/nwc/test-times */
+    char hp[2][1100];
+    snprintf(hp[0], sizeof hp[0], "%s/test-times", nwc_cache_dir());
+    snprintf(hp[1], sizeof hp[1], "%s/.cache/nwc/test-times", getenv("HOME") ? getenv("HOME") : "/tmp");
+    double *H = calloc(n ? n : 1, sizeof *H);   /* (by t[]) */
+    for (int q = 0; q < 2; q++) {
+        FILE *hf = fopen(hp[q], "r");
+        if (!hf) continue;
         char nm[256];
         double w;
         while (fscanf(hf, "%255s %lf", nm, &w) == 2)
-            for (int i = 0; i < nr; i++)
-                if (!strcmp(R[i].t->name, nm)) R[i].hist = w;
+            for (size_t i = 0; i < n; i++)
+                if (!strcmp(t[i].name, nm)) H[i] = w;
         fclose(hf);
+        break;
     }
+    for (int i = 0; i < nr; i++) R[i].hist = H[R[i].t - t];
     int *ord = malloc(sizeof *ord * (size_t)(nr ? nr : 1));   /* the start order: solo tests, then the rest longest first */
     for (int i = 0; i < nr; i++) ord[i] = i;
     for (int i = 1; i < nr; i++)
@@ -282,24 +283,14 @@ static int run_tests(int argc, char **argv)
         free(s);
     }
     if (forked && ran && !stop) {   /* the times, for the next run's order (others' kept) */
-        char tp[1200];
-        FILE *f = nwc_cache_wopen(hp, tp, sizeof tp);
-        if (f) {
-            for (size_t i = 0; i < n; i++) {
-                double w = -1;
-                for (int k = 0; k < nr; k++)
-                    if (R[k].t == &t[i]) w = k < ran ? X[k].wall : R[k].hist;
-                if (w < 0) {   /* (not run now: its time from the file) */
-                    hf = fopen(hp, "r");
-                    char nm[256];
-                    double v;
-                    while (hf && fscanf(hf, "%255s %lf", nm, &v) == 2)
-                        if (!strcmp(nm, t[i].name)) w = v;
-                    if (hf) fclose(hf);
-                }
-                if (w > 0) fprintf(f, "%s %.2f\n", t[i].name, w);
-            }
-            nwc_cache_wclose(f, tp, hp);
+        for (int k = 0; k < ran; k++) H[R[k].t - t] = X[k].wall;
+        for (int q = 0; q < 2; q++) {
+            char tp[1200];
+            FILE *f = nwc_cache_wopen(hp[q], tp, sizeof tp);
+            if (!f) continue;
+            for (size_t i = 0; i < n; i++)
+                if (H[i] > 0) fprintf(f, "%s %.2f\n", t[i].name, H[i]);
+            nwc_cache_wclose(f, tp, hp[q]);
         }
     }
     if (fail) {
