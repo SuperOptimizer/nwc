@@ -1043,7 +1043,7 @@ static void build(jprog *p)
         for (int i = 0; i < p->nk; i++)
             if (p->k[i].kind == K_CONV && !p->k[i].dc[0])
                 for (int j = 0; j < p->nk; j++)
-                    if (p->k[j].kind == K_CONVW && p->k[j].out == p->k[i].aux) p->k[j].wino = nwc_conv_wino(&p->k[i]) ? 2 : 1;
+                    if (p->k[j].kind == K_CONVW && p->k[j].out == p->k[i].aux) p->k[j].wino = nwc_conv_pack(&p->k[i]);
         /* in parts, each a module of its own: mcc (one core) runs on them side by side. A part ends at 64 kernels or 128 KB of
            kernel source (a fixed size, so that the parts and their place in mcc's cache do not depend on the machine) */
         const double je0 = nwc_wall();
@@ -1819,7 +1819,7 @@ uint64_t nwc_prog_sig(const jprog *p)
         kern t = *k;   /* a conv's default plan Winograd or not (SC_DIRECT changes the program only where it is) */
         memset(t.dv, 0, sizeof t.dv);
         const int64_t v[10] = {k->kind, k->out, k->dfma, k->dmx + 16 * k->dsp + 256 * k->w8, k->nst, k->p.n, k->root, k->rank, k->nxo,
-                               k->kind == K_CONV && nwc_conv_wino(&t)};
+                               k->kind == K_CONV ? nwc_conv_pack(&t) : 0};
         for (int j = 0; j < 10; j++) h = (h ^ (uint64_t)v[j]) * 1099511628211ull;
     }
     for (int s = 0; s < p->nslot; s++) {

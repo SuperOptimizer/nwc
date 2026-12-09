@@ -227,3 +227,52 @@ static int test_jit_tensorcore(void)
     return r;
 }
 NWC_TEST(jit_tensorcore);
+
+/* the tcgen05 conv (sm_100a / sm_103a) against the bf16 direct one, under bf16 activations: a conv, then a conv of its ReLU (the
+   second reads a channels-last bf16 slot: 16-byte copies, as the ReLU is stored), with their gradients; ragged
+   channels (72 of a 128-channel block) and voxel tiles */
+static int test_jit_tc5conv(void)
+{
+    if (!have_gpu() || !nwc_gpu_has(GPU_TC5)) return printf("  no sm_100a / sm_103a GPU\n"), NWC_SKIP;
+    enum { C0 = 16, C1 = 72, NX = 2 * C0 * 9 * 10 * 11 };
+    static float x[NX], w0[C1 * C0 * 27], w1[C0 * C1 * 27], o[2][NX + C1 * C0 * 27 + C0 * C1 * 27 + NX];
+    for (int i = 0; i < NX; i++) x[i] = (float)sin(i * 0.123);
+    for (int i = 0; i < C1 * C0 * 27; i++) w0[i] = (float)cos(i * 0.917) * 0.2f, w1[i] = (float)sin(i * 0.571) * 0.1f;
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_ACT", "bf16", 1), setenv("NWC_DCONV_ANY", "1", 1);   /* (direct convs at this size) */
+    int64_t len[4];
+    for (int pass = 0; pass < 2; pass++) {
+        setenv("NWC_TC5", pass ? "1" : "0", 1);
+        nwc_set_backend(BK_GPU);
+        nt W0 = nt_param("w0", 5, (int64_t[]){C1, C0, 3, 3, 3}), W1 = nt_param("w1", 5, (int64_t[]){C0, C1, 3, 3, 3});
+        nt_param_set(W0, w0), nt_param_set(W1, w1);
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 5, (int64_t[]){2, C0, 9, 10, 11}, x);
+        nt h = nt_conv(X, W0, nullptr, (int[]){1, 1, 1}, nullptr, 1);
+        nt y = nt_conv(nt_relu(h), W1, nullptr, (int[]){1, 1, 1}, nullptr, 1), g[3];
+        nt_grad(nt_sum_all(nt_square(y)), 3, (nt[]){W0, W1, X}, g);
+        float *q = o[pass];
+        nt r[4] = {y, g[0], g[1], g[2]};
+        for (int i = 0; i < 4; i++) nt_out(r[i], q), len[i] = nt_numel(r[i]), q += len[i];
+        nt_step_end();
+        nt_free_all();
+    }
+    unsetenv("NWC_TC5"), unsetenv("NWC_ACT"), unsetenv("NWC_GEMM"), unsetenv("NWC_DCONV_ANY");
+    nwc_set_backend(BK_CPU);
+    const char *what[4] = {"conv", "weight grad 0", "weight grad 1", "data grad"};
+    int64_t off = 0;
+    int bad = 0;
+    for (int t = 0; t < 4; t++) {
+        double mx = 0, err = 0;
+        for (int64_t i = 0; i < len[t]; i++) {
+            const double v = fabs(o[0][off + i]), e = fabs(o[0][off + i] - o[1][off + i]);
+            mx = v > mx ? v : mx;
+            err = fp_le(e, err) ? err : e;
+        }
+        const int ok = mx > 0 && fp_le(err, 2e-2 * mx);
+        printf("  %-14s max error / scale %.1e %s\n", what[t], err / mx, ok ? "ok" : "FAIL");
+        bad |= !ok;
+        off += len[t];
+    }
+    return bad;
+}
+NWC_TEST(jit_tc5conv);

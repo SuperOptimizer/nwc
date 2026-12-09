@@ -78,6 +78,7 @@ typedef struct {
     size_t hbytes;               /* Winograd: the halo's bytes (V after it) */
     int wgq;                     /* the weight gradient on kind::mxf4 (kern dmx 2 on a weight gradient: emit_wgq_*) */
     int64_t NP, nu, nys, nzs, ys;   /* ... K-units (64 voxels e2m1, 32 e4m3) a row; the conv's units, along y, z; rows a unit */
+    int t5;                      /* bf16 on tcgen05 (sm_100a / sm_103a; emit_fwd_t5, emit_pack_t5) */
     int tp, TU;                  /* mx 2, input channels an odd number of 32-blocks: K 64 = a pair of taps x 32 channels (ultra's conv.cu),
                                     chunks of 32 channels, 16 bytes a position; TU the K units a chunk (tap pairs; else the taps) */
 } dplan;
@@ -89,6 +90,8 @@ enum { WQ_ZS = 130 * 33 };
 static int plan_ok(const dplan *c)
 {
     if (c->wgq) return 1;
+    if (c->t5)
+        return c->smem <= 227 * 1024 && c->ST >= 2 && c->ST <= 6 && (c->TZ == 1 || c->TZ == 2 || c->TZ == 4) && (!c->qo || c->qo == ST_BF16 || c->Co > 32);
     if ((c->sq && !c->mx) || (c->tp && (c->mx != 2 || c->CK != 32)) || (c->sp && (c->CK % 32 || c->wg || !c->bf || (c->mx && (c->CK != 64 || c->tp || c->f8 || c->w4))))) return 0;
     if (c->msk && !c->wg && (c->mblk % c->TZ || c->TY != 8 || c->TX != 8)) return 0;   /* (block sparsity: a tile within a block) */
     if (c->smem > 99 * 1024 || c->nthr > 1024 || c->nthr < 32 || c->ST < 1 || c->ST > 2 || c->MB < 1 || c->MB > 4) return 0;
@@ -175,8 +178,20 @@ static void plan(const kern *k, dplan *c)
        Not with what only the direct kernels do: 2:4 weights (dsp), a stored output (qo), a block mask, a phase, a space-to-depth */
     const int wd = k->kind == K_CONVW || k->wino == 1 ? k->wino : dv[8];
     const char *we = getenv("NWC_WINO");
-    c->wino = !c->wg && c->bf && !c->mx && !k->dsp && !c->qo && !(k->kind == K_CONV && k->oex) && !k->msk && !k->dph[0] && !k->s2d && KD == 3 && KH == 3 && KW == 3 && !(we && !strcmp(we, "0")) && (wd ? wd == 2 : wino_default(c));
-    if (c->wino) {
+    /* tcgen05 (sm_100a / sm_103a): dv[8] 3, the default where 64 or more channels in and out; NWC_TC5=0 never, =1 always (where
+       eligible). The packing kernel follows its conv's choice (kern wino 3) */
+    const char *t5e = getenv("NWC_TC5");
+    c->t5 = !c->wg && c->bf && !c->mx && !k->dsp && !k->msk && !c->sq && nwc_gpu_has(GPU_TC5) && !(t5e && !strcmp(t5e, "0")) &&
+            (wd ? wd == 3 : (t5e && !strcmp(t5e, "1")) || (c->Ci >= 64 && c->Co >= 64));
+    c->wino = !c->t5 && !c->wg && c->bf && !c->mx && !k->dsp && !c->qo && !(k->kind == K_CONV && k->oex) && !k->msk && !k->dph[0] && !k->s2d && KD == 3 && KH == 3 && KW == 3 && !(we && !strcmp(we, "0")) && (wd ? wd == 2 : wino_default(c));
+    if (c->t5) {   /* 128 output channels x TZ 8 8 voxels a block; 8 warps as the bf16 form's 2 x 4 for its epilogue */
+        c->BM = 128, c->CK = 64, c->WM = 2, c->WN = 4, c->MT = 4, c->nthr = 256, c->MB = 1;
+        c->TZ = c->O[0] == 1 ? 1 : 2;
+        if (dv[0]) c->TZ = dv[0];
+        c->ST = dv[3] ? dv[3] : 3;
+        c->R = c->TZ * c->TY, c->NT = c->R / c->WN;
+        c->Cip = rup(c->Ci, 64), c->Cop = rup(c->Co, 128);
+    } else if (c->wino) {
         c->BM = c->Co <= 16 ? 16 : c->Co <= 32 ? 32 : 64;
         c->TZ = 2, c->CK = 16;
         if (dv[6]) c->BM = dv[6];
@@ -263,7 +278,11 @@ static void plan(const kern *k, dplan *c)
     c->nt[0] = cdiv(c->O[0], c->TZ), c->nt[1] = cdiv(c->O[1], c->TY), c->nt[2] = cdiv(c->O[2], c->TX);
     c->ntile = c->N * c->nt[0] * c->nt[1] * c->nt[2];
     c->cbm = c->Cop / c->BM;
-    if (c->wino) {
+    if (c->t5) {   /* a stage: the weights (128 rows of 128 bytes), the voxels (TZ 64 rows); the sums staged as floats after */
+        c->sbuf = (size_t)(128 + c->R * c->TX) * 128;
+        const size_t ft = (size_t)128 * (c->R * c->TX + 1) * 4;
+        c->smem = (c->sbuf * (size_t)c->ST > ft ? c->sbuf * (size_t)c->ST : ft) + 1024;
+    } else if (c->wino) {
         c->hbytes = (size_t)c->PZ * c->PY * c->PX * c->SW * 4;
         c->sbuf = c->hbytes;
         c->smem = c->hbytes * (size_t)c->ST + (size_t)16 * c->VW * 4;
@@ -335,6 +354,7 @@ static int64_t pack_elems(const dplan *c)
 {
     /* mx: fragments (32 lanes x 4 words), then the scales (a word a lane); sp: the compressed fragments, then the metadata
        (mx sp: fragments, scales, metadata) */
+    if (c->t5) return c->Cop / 128 * c->T * (c->Cip / 64) * 4096;
     if (c->mx) return c->Cop / 16 * c->TU * (c->Cip / c->CK) * (c->sp ? 192 : 160);
     if (c->sp) return c->Cop / 16 * c->T * (c->Cip / 32) * 160;
     if (c->wino) return c->Copw / 16 * c->T * (c->Cipw / 16) * 128;
@@ -347,7 +367,7 @@ int64_t nwc_conv_wsize(const kern *k, nt_dtype *dt)
     plan(k, &c);
     *dt = c.bf ? NT_I32 : NT_F32;
     int64_t n = pack_elems(&c);
-    for (int w = 1; w <= 2; w++) {
+    for (int w = 1; w <= 3; w++) {
         kern t = *k;
         t.wino = w;
         dplan v;
@@ -362,6 +382,12 @@ int nwc_conv_wino(const kern *k)
     dplan c;
     plan(k, &c);
     return c.wino;
+}
+int nwc_conv_pack(const kern *k)
+{
+    dplan c;
+    plan(k, &c);
+    return c.wino ? 2 : c.t5 ? 3 : 1;
 }
 
 void nwc_conv_grid(const kern *k, unsigned grid[3], unsigned block[3], size_t *smem, int *zero)
@@ -2593,6 +2619,153 @@ static void emit_wgq_mm(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "}\n");
 }
 
+/* ---- tcgen05 (sm_100a / sm_103a; plan t5): the forward conv as an implicit GEMM, M the 128 output channels of a block, N its
+   TZ x 8 x 8 voxels, K a (64-channel chunk, tap) pair at a time, the sums in tensor memory ---- */
+
+/* the weights for it: a (128-row block, tap, 64-channel chunk) tile of 16 KB, in the K-major layout with the 128-byte swizzle
+   (row r at r 128 bytes, its 16-byte chunk q at (q ^ r % 8) 16), the tiles (row block, tap, chunk) row-major: a 32-bit word
+   (two channels) a thread */
+static void emit_pack_t5(sbuf *b, const jprog *p, int ki, const dplan *c)
+{
+    const kern *k = &p->k[ki];
+    const int64_t total = pack_elems(c), KC = c->Cip / 64;
+    const int KH = (int)c->K[1], KW = (int)c->K[2];
+    header(b, p, ki, 256, 1);
+    sb(b, "    for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += (int64_t)gridDim.x * 256) {\n", (long long)total);
+    sb(b, "        const int w = (int)(e & 4095), r = w >> 5, kk = (((w >> 2) & 7) ^ (r & 7)) * 8 + (w & 3) * 2;\n");
+    sb(b, "        const int64_t f = e >> 12, kc = f %% %lld, tap = f / %lld %% %d, cb = f / %lld;\n", (long long)KC, (long long)KC, c->T, (long long)(KC * c->T));
+    sb(b, "        const int64_t co = cb * 128 + r, ci = kc * 64 + kk;\n");
+    sb(b, "        float lo = 0.0f, hi = 0.0f;\n");
+    sb(b, "        if (co < %lld) {\n", (long long)c->Co);
+    sb(b, "            const int64_t v0 = co, v2 = tap / %d, v3 = tap / %d %% %d, v4 = tap %% %d;\n", KH * KW, KW, KH, KW);
+    sb(b, "            if (ci < %lld) {\n                const int64_t v1 = ci;\n", (long long)c->Ci);
+    value(b, k, k->root, "lo", 16);
+    sb(b, "            }\n");
+    sb(b, "            if (ci + 1 < %lld) {\n                const int64_t v1 = ci + 1;\n", (long long)c->Ci);
+    value(b, k, k->root, "hi", 16);
+    sb(b, "            }\n        }\n");
+    sb(b, "        b%d[e] = (int32_t)dc_pk(lo, hi);\n    }\n", k->out);
+    for (int i = 0; i < k->nst; i++)
+        sb(b, "    for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += (int64_t)gridDim.x * 256) b%d[e] = 0.f;\n",
+           (long long)p->slot[k->sts[i]].numel, k->sts[i]);
+    sb(b, "}\n");
+}
+
+/* the input as the tcgen05 conv stages it: a channels-last bf16 slot read whole moves in 16-byte cp.async copies (zero outside),
+   its slot; -1 any other (its expression, element by element) */
+static int t5_src(const jprog *p, const kern *k, const dplan *c)
+{
+    const xn *x = &k->p.x[k->ga];
+    if (x->k != X_LOAD || k->s2d || c->Ci % 8) return -1;
+    const jslot *s = &p->slot[x->a];
+    return s->cl && (int)s->dt == ST_BF16 && s->cl % 8 == 0 && s->cl >= c->Ci ? x->a : -1;
+}
+
+/* the forward conv on tcgen05. 8 warps stage a ring of ST stages, each a (chunk, tap) step: the weights' packed tile (cp.async,
+   16 KB) and the voxels' (N rows of 64 channels: (z, y, x) shifted by the tap, zero outside, in the same swizzled layout); a
+   stage arrives on its `full` mbarrier one step later (its copies done), thread 0 then issues its 4 mma (K 16) and commits them
+   to its `empty` one, which the stagers wait for before they write it again. The sums: from tensor memory (32x32b: warp w lanes
+   32 (w % 4) .., half the columns) through shared memory into the bf16 form's m16n8 accumulators (warps 2 x 4), whose
+   epilogue (fwd_epilogue: the output, a stored format, the group statistics) follows */
+static void emit_fwd_t5(sbuf *b, const jprog *p, int ki, const dplan *c)
+{
+    const kern *k = &p->k[ki];
+    const int KH = (int)c->K[1], KW = (int)c->K[2], N = c->R * c->TX, ST = c->ST, TB = (int)c->sbuf, NB = N * 8 / 256, FS = N + 1;
+    const int64_t KC = c->Cip / 64, NK = KC * c->T;
+    const uint32_t idesc = 1u << 4 | 1u << 7 | 1u << 10 | (uint32_t)(N >> 3) << 17 | (uint32_t)(128 >> 4) << 24;
+    const int src = t5_src(p, k, c);
+    header(b, p, ki, 256, 1);
+    sb(b, "    extern __shared__ __align__(1024) uint32_t xs[];\n    __shared__ __align__(8) uint64_t t5full[%d], t5empty[%d], t5done;\n    __shared__ uint32_t t5tmem;\n", ST, ST);
+    sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, g = l >> 2, t = l & 3, wm = w %% 2, wn = w / 2;\n");
+    tile_of(b, c, "blockIdx.x");
+    mask_act(b, k, c);
+    sb(b, "    const int cb = blockIdx.y, r0 = wn * %d, rz = r0 / %d, ry = r0 %% %d;\n", c->NT, c->TY, c->TY);
+    sb(b, "    uint8_t *const t5s = (uint8_t *)(((uintptr_t)xs + 1023) & ~(uintptr_t)1023);\n");
+    sb(b, "    const uint32_t t5s0 = (uint32_t)__cvta_generic_to_shared(t5s), t5f0 = (uint32_t)__cvta_generic_to_shared(t5full), "
+          "t5e0 = (uint32_t)__cvta_generic_to_shared(t5empty), t5d = (uint32_t)__cvta_generic_to_shared(&t5done);\n");
+    sb(b, "    if (w == 0) {\n        asm volatile(\"tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%%0], %d;\" :: \"r\"((uint32_t)__cvta_generic_to_shared(&t5tmem)));\n"
+          "        asm volatile(\"tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;\");\n    }\n", N);
+    sb(b, "    if (threadIdx.x == 0) {\n        for (int i = 0; i < %d; i++) {\n", ST);
+    sb(b, "            asm volatile(\"mbarrier.init.shared::cta.b64 [%%0], 256;\" :: \"r\"(t5f0 + 8u * i));\n");
+    sb(b, "            asm volatile(\"mbarrier.init.shared::cta.b64 [%%0], 1;\" :: \"r\"(t5e0 + 8u * i));\n        }\n");
+    sb(b, "        asm volatile(\"mbarrier.init.shared::cta.b64 [%%0], 1;\" :: \"r\"(t5d));\n        asm volatile(\"fence.mbarrier_init.release.cluster;\");\n    }\n");
+    sb(b, "    asm volatile(\"tcgen05.fence::before_thread_sync;\");\n    __syncthreads();\n    asm volatile(\"tcgen05.fence::after_thread_sync;\");\n");
+    sb(b, "    const uint32_t t5tm = t5tmem;\n");
+    sb(b, "#define T5WAIT(A5_, P5_) do { uint32_t ok_; do asm volatile(\"{\\n .reg .pred p;\\n mbarrier.try_wait.parity.shared::cta.b64 p, [%%1], %%2;\\n selp.u32 %%0, 1, 0, p;\\n}\" : \"=r\"(ok_) : \"r\"(A5_), \"r\"((uint32_t)(P5_)) : \"memory\"); while (!ok_); } while (0)\n");
+    sb(b, "    const uint4 *const t5w = (const uint4 *)b%d + (int64_t)cb * %lld;\n", k->aux, (long long)(c->T * KC * 1024));
+    sb(b, "    for (int it = 0; it <= %lld; it++) {\n", (long long)NK);
+    sb(b, "        if (it < %lld) {\n", (long long)NK);
+    sb(b, "            const int s_ = it %% %d;\n            if (it >= %d) T5WAIT(t5e0 + 8u * s_, ((it / %d) - 1) & 1);\n", ST, ST, ST);
+    sb(b, "            const int kc = it / %d, tap = it %% %d, tz = tap / %d, ty = tap / %d %% %d, tx = tap %% %d;\n", c->T, c->T, KH * KW, KW, KH, KW);
+    sb(b, "            const uint32_t sa_ = t5s0 + (uint32_t)s_ * %du, sb_ = sa_ + 16384u;\n", TB);
+    /* the weights: 1024 16-byte chunks of tile (cb, tap, kc) */
+    sb(b, "            const uint4 *const wt = t5w + ((int64_t)tap * %lld + kc) * 1024;\n", (long long)KC);
+    sb(b, "            for (int i = threadIdx.x; i < 1024; i += 256)\n");
+    sb(b, "                asm volatile(\"cp.async.cg.shared.global [%%0], [%%1], 16;\" :: \"r\"(sa_ + 16u * i), \"l\"(wt + i) : \"memory\");\n");
+    /* the voxels: N rows x 8 chunks, 8 threads a row (128 bytes together) */
+    sb(b, "            for (int i = 0; i < %d; i++) {\n", NB);
+    sb(b, "                const int e = threadIdx.x + i * 256, nn = e >> 3, q = e & 7;\n");
+    sb(b, "                const int iz = z0 + nn / 64 + tz - %d, iy = y0 + (nn >> 3 & 7) + ty - %d, ix = x0 + (nn & 7) + tx - %d, ch = kc * 64 + q * 8;\n",
+       (int)c->P[0], (int)c->P[1], (int)c->P[2]);
+    sb(b, "                const int ok = iz >= 0 && iz < %lld && iy >= 0 && iy < %lld && ix >= 0 && ix < %lld && ch < %lld;\n", (long long)c->X[0],
+       (long long)c->X[1], (long long)c->X[2], (long long)c->Ci);
+    sb(b, "                const uint32_t d_ = sb_ + (uint32_t)nn * 128u + (uint32_t)((q ^ (nn & 7)) << 4);\n");
+    if (src >= 0) {
+        sb(b, "                const uint16_t *const s5 = ok ? b%d + (((n * %lld + iz) * %lld + iy) * %lld + ix) * %lld + ch : b%d;\n", src, (long long)c->X[0],
+           (long long)c->X[1], (long long)c->X[2], (long long)p->slot[src].cl, src);
+        sb(b, "                asm volatile(\"cp.async.cg.shared.global [%%0], [%%1], 16, %%2;\" :: \"r\"(d_), \"l\"(s5), \"r\"(ok ? 16 : 0) : \"memory\");\n");
+    } else {   /* (as fst_el: evaluated at the clamped coordinates, selected after) */
+        sb(b, "                const int64_t v0 = n, v2 = iz < 0 ? 0 : iz < %lld ? iz : %lld, v3 = iy < 0 ? 0 : iy < %lld ? iy : %lld, v4 = ix < 0 ? 0 : ix < %lld ? ix : %lld;\n",
+           (long long)c->X[0], (long long)c->X[0] - 1, (long long)c->X[1], (long long)c->X[1] - 1, (long long)c->X[2], (long long)c->X[2] - 1);
+        sb(b, "                float f_[8];\n");
+        for (int h = 0; h < 8; h++) {
+            char dst[16];
+            snprintf(dst, sizeof dst, "f_[%d]", h);
+            sb(b, "                {\n                    const int64_t v1 = ch + %d < %lld ? ch + %d : %lld;\n", h, (long long)c->Ci, h, (long long)c->Ci - 1);
+            value(b, k, k->ga, dst, 20);
+            sb(b, "                    f_[%d] = ok && ch + %d < %lld ? f_[%d] : 0.0f;\n                }\n", h, h, (long long)c->Ci, h);
+        }
+        sb(b, "                asm volatile(\"st.shared.v4.b32 [%%0], {%%1, %%2, %%3, %%4};\" :: \"r\"(d_), \"r\"(dc_pk(f_[0], f_[1])), \"r\"(dc_pk(f_[2], f_[3])), "
+              "\"r\"(dc_pk(f_[4], f_[5])), \"r\"(dc_pk(f_[6], f_[7])) : \"memory\");\n");
+    }
+    sb(b, "            }\n        }\n");
+    sb(b, "        asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n");
+    /* the step before: its copies done */
+    sb(b, "        if (it) {\n            const int s1 = (it - 1) %% %d;\n", ST);
+    sb(b, "            if (it < %lld) asm volatile(\"cp.async.wait_group 1;\" ::: \"memory\");\n            else asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n", (long long)NK);
+    sb(b, "            asm volatile(\"fence.proxy.async.shared::cta;\" ::: \"memory\");\n");
+    sb(b, "            asm volatile(\"mbarrier.arrive.shared::cta.b64 _, [%%0];\" :: \"r\"(t5f0 + 8u * s1) : \"memory\");\n");
+    sb(b, "            if (threadIdx.x == 0) {\n                T5WAIT(t5f0 + 8u * s1, ((it - 1) / %d) & 1);\n", ST);
+    sb(b, "                asm volatile(\"tcgen05.fence::after_thread_sync;\");\n");
+    sb(b, "                const uint32_t sa_ = t5s0 + (uint32_t)s1 * %du, sb_ = sa_ + 16384u;\n", TB);
+    sb(b, "                for (int j_ = 0; j_ < 4; j_++) {\n");
+    sb(b, "                    const uint64_t da_ = (uint64_t)(((sa_ + j_ * 32u) >> 4) & 0x3fffu) | 1ull << 16 | 64ull << 32 | 1ull << 46 | 2ull << 61;\n");
+    sb(b, "                    const uint64_t db_ = (uint64_t)(((sb_ + j_ * 32u) >> 4) & 0x3fffu) | 1ull << 16 | 64ull << 32 | 1ull << 46 | 2ull << 61;\n");
+    sb(b, "                    asm volatile(\"{\\n .reg .pred p;\\n setp.ne.b32 p, %%4, 0;\\n tcgen05.mma.cta_group::1.kind::f16 [%%0], %%1, %%2, %%3, p;\\n}\" :: \"r\"(t5tm), \"l\"(da_), \"l\"(db_), \"r\"(%uu), \"r\"((int)(it > 1 || j_)));\n", idesc);
+    sb(b, "                }\n                asm volatile(\"tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%%0];\" :: \"r\"(t5e0 + 8u * s1));\n");
+    sb(b, "                if (it == %lld) asm volatile(\"tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%%0];\" :: \"r\"(t5d));\n", (long long)NK);
+    sb(b, "            }\n        }\n    }\n");
+    /* the sums: tensor memory -> shared (row co, column the voxel; FS floats a row) -> the m16n8 accumulators */
+    sb(b, "    T5WAIT(t5d, 0);\n    asm volatile(\"tcgen05.fence::after_thread_sync;\");\n");
+    sb(b, "    float *const ft = (float *)t5s;\n    {\n        const int co = (w & 3) * 32 + l, h0 = (w >> 2) * %d;\n", N / 2);
+    sb(b, "        for (int c0 = 0; c0 < %d; c0 += 32) {\n            uint32_t q[32];\n            asm volatile(\"tcgen05.ld.sync.aligned.32x32b.x32.b32 {", N / 2);
+    for (int j = 0; j < 32; j++) sb(b, "%s%%%d", j ? "," : "", j);
+    sb(b, "}, [%%32];\"\n                : ");
+    for (int j = 0; j < 32; j++) sb(b, "%s\"=r\"(q[%d])", j ? ", " : "", j);
+    sb(b, "\n                : \"r\"(t5tm + ((uint32_t)((w & 3) * 32) << 16) + (uint32_t)(h0 + c0)));\n");
+    sb(b, "            asm volatile(\"tcgen05.wait::ld.sync.aligned;\" ::: \"memory\");\n");
+    sb(b, "            for (int j = 0; j < 32; j++) ft[co * %d + h0 + c0 + j] = __uint_as_float(q[j]);\n        }\n    }\n", FS);
+    sb(b, "    asm volatile(\"tcgen05.fence::before_thread_sync;\");\n    __syncthreads();\n");
+    sb(b, "    if (w == 0) asm volatile(\"tcgen05.dealloc.cta_group::1.sync.aligned.b32 %%0, %d;\" :: \"r\"(t5tm));\n", N);
+    for (int i = 0; i < c->MT; i++)
+        for (int j = 0; j < c->NT; j++)
+            for (int h = 0; h < 2; h++)
+                sb(b, "    float d%d_%d_%d = ft[((wm * %d + %d) * 16 + g + %d) * %d + (r0 + %d) * 8 + 2 * t], d%d_%d_%d = ft[((wm * %d + %d) * 16 + g + %d) * %d + (r0 + %d) * 8 + 2 * t + 1];\n",
+                   i, j, 2 * h, c->MT, i, 8 * h, FS, j, i, j, 2 * h + 1, c->MT, i, 8 * h, FS, j);
+    sb(b, "    __syncthreads();\n    (void)act;\n#undef T5WAIT\n");
+    fwd_epilogue(b, p, k, c);
+}
+
 char *nwc_emit_cu_conv(const jprog *p, int ki, const char *name)
 {
     const kern *k = &p->k[ki];
@@ -2602,9 +2775,9 @@ char *nwc_emit_cu_conv(const jprog *p, int ki, const char *name)
     sb(&b, "%s", "");
     kname = name;
     if (c.wgq) (k->kind == K_CONVW ? emit_wgq_prep : emit_wgq_mm)(&b, p, ki, &c);
-    else if (k->kind == K_CONVW) (c.mx ? (c.sp ? emit_pack_mxsp : emit_pack_mx) : c.sp ? emit_pack_sp : c.wino ? emit_pack_wino : emit_pack)(&b, p, ki, &c);
+    else if (k->kind == K_CONVW) (c.t5 ? emit_pack_t5 : c.mx ? (c.sp ? emit_pack_mxsp : emit_pack_mx) : c.sp ? emit_pack_sp : c.wino ? emit_pack_wino : emit_pack)(&b, p, ki, &c);
     else if (c.wg) (c.bf ? emit_wg_bf16 : emit_wg_f32)(&b, p, ki, &c);
-    else (c.mx ? emit_fwd_mx : c.wino ? emit_fwd_wino2 : c.bf ? emit_fwd_bf16 : emit_fwd_f32)(&b, p, ki, &c);
+    else (c.t5 ? emit_fwd_t5 : c.mx ? emit_fwd_mx : c.wino ? emit_fwd_wino2 : c.bf ? emit_fwd_bf16 : emit_fwd_f32)(&b, p, ki, &c);
     kname = nullptr;
     return b.s;
 }
@@ -2628,7 +2801,16 @@ int nwc_conv_params(const kern *k, int vals[NWC_DV][8])
     dplan v;
     plan(&t, &v);
     const char *we = getenv("NWC_WINO");
-    if (!v.wino || (we && !strcmp(we, "0"))) vals[8][0] = 0;   /* not eligible, Winograd off (or SC_DIRECT) */
+    const int wok = v.wino && !(we && !strcmp(we, "0"));   /* Winograd eligible and not off (nor SC_DIRECT) */
+    t.dv[8] = 3;
+    plan(&t, &v);
+    int nv = 0;   /* [8]: 1 direct, 2 Winograd, 3 tcgen05 (its [0] TZ 1 / 2 / 4, [3] stages); none where direct is all there is */
+    memset(vals[8], 0, sizeof vals[8]);
+    if (wok || v.t5) vals[8][nv++] = 1;
+    if (wok) vals[8][nv++] = 2;
+    if (v.t5) vals[8][nv++] = 3;
+    const char *t5e = getenv("NWC_TC5");
+    if (v.t5 && t5e && !strcmp(t5e, "1")) vals[8][0] = 3, vals[8][1] = vals[8][2] = 0;   /* (tcgen05 alone) */
     return 1;
 }
 
@@ -2641,6 +2823,6 @@ int nwc_conv_variant(const kern *k, const int dv[NWC_DV], char *sig, size_t n)
     dplan c;
     plan(&t, &c);
     if (!plan_ok(&c)) return 0;
-    snprintf(sig, n, "%d %d %d %d %d %d %d %d %d %d %d %d %lld", c.wino, c.TZ, c.BM, c.BN, c.CK, c.MT, c.NT, c.WM, c.nthr, c.ST, c.MB, c.U, (long long)c.tpc);
+    snprintf(sig, n, "%d %d %d %d %d %d %d %d %d %d %d %d %lld", c.wino + 4 * c.t5, c.TZ, c.BM, c.BN, c.CK, c.MT, c.NT, c.WM, c.nthr, c.ST, c.MB, c.U, (long long)c.tpc);
     return 1;
 }
