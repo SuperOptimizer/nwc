@@ -651,6 +651,7 @@ int main(int argc, char **argv)
             if (!it) p0 = pl;
         }
         fprintf(stderr, "net %s: pretrained %d steps, loss %.5f -> %.5f\n", NET_NAME, pre, p0, pl);
+        nt_profile_reset();   /* (NWC_PROFILE: the inference's kernels only) */
         if (pe) setenv("NWC_PREC", pe, 1), free(pe);
         else unsetenv("NWC_PREC");
     }

@@ -2073,6 +2073,7 @@ static void prof_note(const jprog *p, int k, double t)
     profs[nprof] = (profent){.p = p, .k = k, .n = -1};
     prof_desc(p, k, &profs[nprof++]);
 }
+void nt_profile_reset(void) { nprof = 0; }   /* NWC_PROFILE: what ran so far not reported (a net's pretraining) */
 static void prof_forget(const jprog *p)   /* the program is freed: its entries stay (snapshotted) but no longer match */
 {
     for (int i = 0; i < nprof; i++)

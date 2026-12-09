@@ -129,6 +129,7 @@ nt nt_block_mask(nt x, int block, double below);   /* [N][1][ceil(d / block)]..:
    fit is planned to: buffers recomputed (activation checkpointing) or kept in host memory between uses, chosen by cost; one
    that cannot fit even so is reported on stderr */
 void nt_set_vram(int64_t bytes);
+void nt_profile_reset(void);   /* NWC_PROFILE: the kernels run so far left out of the report (warm-up, a pretraining) */
 typedef struct {
     int64_t budget, naive, live, arena, params, host;   /* bytes: budget, every buffer apart, live-range peak, the arena, parameters, host */
     int recompute, offload;                             /* buffers recomputed / offloaded */
