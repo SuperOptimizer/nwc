@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "egraph.h"
+#include "joint.h"
 
 static nt chanv(nt v, int r)   /* [C] -> [1][C][1..] */
 {
@@ -145,3 +146,27 @@ static int test_gopt_train(void)
     return bad;
 }
 NWC_TEST(gopt_train);
+
+/* NWC_JOINT=1 on the same net, the rewrite forced into the candidates (NWC_GRAPHOPT_TEST): both graphs calibrated, lowered,
+   costed; the choice trains like the plain graph */
+static int test_joint_gopt(void)
+{
+    if (nwc_backend() == BK_REF) return printf("  (a compiled backend's test)\n"), NWC_SKIP;
+    enum { S = 3 };
+    float la[S], lb[S];
+    unsetenv("NWC_GRAPHOPT");
+    run(S, nullptr, la);
+    setenv("NWC_JOINT", "1", 1), setenv("NWC_GRAPHOPT_TEST", "1", 1), setenv("NWC_JOINT_CACHE", "0", 1), setenv("NWC_PREC_STEPS", "3", 1);
+    run(S, nullptr, lb);
+    char rep[1200];
+    snprintf(rep, sizeof rep, "%s", nwc_joint_last(nullptr));
+    unsetenv("NWC_JOINT"), unsetenv("NWC_GRAPHOPT_TEST"), unsetenv("NWC_JOINT_CACHE"), unsetenv("NWC_PREC_STEPS");
+    int bad = strncmp(rep, "nwc joint: 2 graphs", 19) != 0;
+    /* (as the A/B bounds it: over the steps, not each; a reduced precision's first steps may stray further on this tiny net) */
+    double ma = 0, mb = 0;
+    for (int s = 0; s < S; s++) ma += la[s] / S, mb += lb[s] / S;
+    bad |= !(fabs(ma - mb) <= 0.05 * fabs(ma)) || !(fabs(la[S - 1] - lb[S - 1]) <= 0.05 * fabs(la[S - 1]));
+    printf("  %.200s\n  losses %.6f %.6f %.6f / joint %.6f %.6f %.6f%s\n", rep, la[0], la[1], la[2], lb[0], lb[1], lb[2], bad ? " FAIL" : "");
+    return bad;
+}
+NWC_TEST(joint_gopt);

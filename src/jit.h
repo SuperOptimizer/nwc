@@ -282,10 +282,13 @@ void nwc_freeze_note(jprog *, nt_node *const *leaf, int nleaf, int nr, nt_node *
 void nwc_freeze_reset(void);          /* the programs are going away */
 /* prec.c: trial programs (not cached; schedule 0, cached kernel tiles), run as a step or timed (kernels only, seconds) */
 jprog *nwc_jit_trial(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets);
+jprog *nwc_jit_trial_sched(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int sched);
+void nwc_jit_time_kernels(jprog *, int n, nt_node *const *roots, double *kt, int reps);   /* joint.c: each kernel's time (GPU) */
 void nwc_jit_exec(jprog *, int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
 double nwc_jit_time(jprog *, int n, nt_node *const *roots);
 void nwc_jit_drop(jprog *);
 char *nwc_prec_path(const char *key);     /* <cache>/prec/<hash of the key and the device> (malloc'd) */
+char *nwc_cache_dev_path(const char *sub, const char *key);   /* <cache>/<sub>/<hash of the key and the device> */
 char *nwc_gopt_path(const char *key);     /* <cache>/graphopt/<hash of the key and the device> (malloc'd) */
 void nwc_roofline(double *bw, double rate[3]);   /* bytes / s, MACs / s (f32, bf16, e4m3) of the device (gopt.c) */
 float *nwc_param_host(nt_node *p);         /* a parameter's host copy, current */

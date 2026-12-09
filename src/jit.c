@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 #include <mcuda.h>
 #include "jit.h"
+#include "joint.h"
 
 int nwc_kslots(const jprog *p, const kern *k, int *s);
 int nwc_c_split(const kern *k);
@@ -598,6 +599,7 @@ static void tune(jprog *p, void **scratch)
         }
         scr_drop(scratch, sl2, ns);
         g->pick = pick < 0 ? 0 : pick;
+        if (best < 1e29) nwc_kt_note(p, g->i, best, 1);
         if (getenv("NWC_TUNE_VERBOSE"))
             fprintf(stderr, "nwc tune: kernel %d (%lld x %lld x %lld, batch %lld): candidate %d of %d, %.3f ms\n", g->i, (long long)k->gm,
                     (long long)k->gn, (long long)k->gk, (long long)k->gb, g->pick, g->nc, best * 1e3);
@@ -968,6 +970,7 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
             if (verbose)
                 fprintf(stderr, "nwc tune: conv kernel %d: %d %d %d %d %d %d %d %d %d, %.3f ms\n", t->i, best[0], best[1], best[2], best[3], best[4],
                         best[5], best[6], best[7], best[8], t->bt * 1e3);
+            if (t->bt < 1e29) nwc_kt_note(p, t->i, t->bt, 1);
             char tp[1400];
             FILE *f = nwc_cache_wopen(t->path, tp, sizeof tp);
             if (f) {
@@ -1681,6 +1684,16 @@ char *nwc_prec_path(const char *key)
     snprintf(nm, sizeof nm, "%016llx", (unsigned long long)fnv1(dp.name, fnv1(key, 1469598103934665603ull)));
     return cache_path("prec", nm);
 }
+/* joint.c's caches: <cache>/<sub>/<hash of the key and the device> */
+char *nwc_cache_dev_path(const char *sub, const char *key)
+{
+    struct cudaDeviceProp dp = {0};
+    if (nwc_backend() == BK_GPU) cudaGetDeviceProperties(&dp, 0);
+    else snprintf(dp.name, sizeof dp.name, "cpu");
+    char nm[40];
+    snprintf(nm, sizeof nm, "%016llx", (unsigned long long)fnv1(dp.name, fnv1(key, 1469598103934665603ull)));
+    return cache_path(sub, nm);
+}
 /* gopt.c's cache: <cache>/graphopt/<hash of the graph key and the device> */
 char *nwc_gopt_path(const char *key)
 {
@@ -1711,7 +1724,7 @@ void nwc_roofline(double *bw, double rate[3])
     for (int i = 0; i < 3; i++) rate[i] = (double)dp.multiProcessorCount * mhz * 1e6 * mac_rate(i, dp.name);
 }
 /* what a schedule's lowering is: kernels, their kinds and sizes, the buffers and their layouts (equal: the same program) */
-static uint64_t prog_sig(const jprog *p)
+uint64_t nwc_prog_sig(const jprog *p)
 {
     uint64_t h = 1469598103934665603ull;
     for (int i = 0; i < p->nk; i++) {
@@ -1749,7 +1762,7 @@ static double prog_floor(const jprog *p)
     return t;
 }
 /* (bound > 0: a run slower than 1.3 x bound ends it, the candidate cannot win) */
-static double time_prog(jprog *p, int nr, nt_node *const *roots, double cap, double bound)
+static void **bind_dev(jprog *p, int nr, nt_node *const *roots)
 {
     nlist L = {0};
     leaves(nr, roots, &L);
@@ -1768,6 +1781,39 @@ static double time_prog(jprog *p, int nr, nt_node *const *roots, double cap, dou
         }
     }
     free(L.v);
+    return B;
+}
+/* joint.c's calibration (GPU): each kernel's device time, the minimum over reps runs with events either side of each launch */
+void nwc_jit_time_kernels(jprog *p, int nr, nt_node *const *roots, double *kt, int reps)
+{
+    if (p->backend != BK_GPU) return;
+    void **B = bind_dev(p, nr, roots);
+    prof_init();
+    const int pv = prof;
+    prof = 0;
+    if (!p->plan) plan_gpu(p);
+    enqueue_kernels(p, B);
+    ck(cudaStreamSynchronize(gstream), "kernel times warm-up");
+    static cudaEvent_t ev[2];
+    if (!ev[0]) ck(cudaEventCreate(&ev[0]), "event"), ck(cudaEventCreate(&ev[1]), "event");
+    for (int i = 0; i < p->nk; i++) kt[i] = 1e30;
+    for (int r = 0; r < reps; r++)
+        for (int i = 0; i < p->nk; i++) {
+            if (p->nxf) nwc_plan_xfer(p, i, B, gstream);
+            ck(cudaEventRecord(ev[0], gstream), "event");
+            nwc_gpu_launch(p, i, B, gstream);
+            ck(cudaEventRecord(ev[1], gstream), "event");
+            ck(cudaEventSynchronize(ev[1]), "kernel times");
+            float ms = 0;
+            ck(cudaEventElapsedTime(&ms, ev[0], ev[1]), "event");
+            if (ms * 1e-3 < kt[i]) kt[i] = ms * 1e-3;
+        }
+    prof = pv;
+    free(B);
+}
+static double time_prog(jprog *p, int nr, nt_node *const *roots, double cap, double bound)
+{
+    void **B = bind_dev(p, nr, roots);
     prof_init();
     const int pv = prof;
     prof = 0;
@@ -1794,9 +1840,11 @@ static jprog *lower_build(int nr, nt_node *const *roots, const int *kinds, nt_no
     build(p);
     return p;
 }
+int nwc_sched_force = -1;
 static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int bk, const char *key, uint64_t h)
 {
     const char *fe = getenv("NWC_SCHED"), *se = getenv("NWC_SEARCH");
+    if (nwc_sched_force >= 0 && !fe) return lower_build(nr, roots, kinds, targets, bk, key, h, nwc_sched_force);   /* (the joint search's) */
     if (bk != BK_GPU || fe) return lower_build(nr, roots, kinds, targets, bk, key, h, fe ? atoi(fe) : 0);
     if (se && !strcmp(se, "0")) return lower_build(nr, roots, kinds, targets, bk, key, h, 0);
     char *path = sched_path(key);
@@ -1816,13 +1864,13 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
     const double budget = (getenv("NWC_SEARCH_MS") ? atof(getenv("NWC_SEARCH_MS")) : 30000) / 1e3, t0 = wall();
     const int verbose = getenv("NWC_SEARCH_VERBOSE") && strcmp(getenv("NWC_SEARCH_VERBOSE"), "0");
     {   /* no schedule one bit away lowers to another program that fits: nothing to search (and nothing to build untuned) */
-        const uint64_t s0 = prog_sig(best);
+        const uint64_t s0 = nwc_prog_sig(best);
         size_t fr = 0, tot = 0;
         cudaMemGetInfo(&fr, &tot);
         int alt = 0;
         for (int b = 0; b < SC_NBITS && !alt; b++) {
             jprog *c = nwc_lower(nr, roots, kinds, targets, bk, key, 1 << b);
-            alt = prog_sig(c) != s0 && (double)c->arena_bytes * 2.2 + 256e6 <= (double)fr - (double)best->arena_bytes;   /* (as below: best built) */
+            alt = nwc_prog_sig(c) != s0 && (double)c->arena_bytes * 2.2 + 256e6 <= (double)fr - (double)best->arena_bytes;   /* (as below: best built) */
             nwc_prog_free(c);
         }
         if (!alt) {
@@ -1845,7 +1893,7 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
     uint64_t sigs[64];
     char tried[1 << SC_NBITS] = {0};
     int nsig = 0, ncand = 1;
-    sigs[nsig++] = prog_sig(best), tried[0] = 1;
+    sigs[nsig++] = nwc_prog_sig(best), tried[0] = 1;
     for (int round = 0, better = 1; better && round < 3; round++) {
         better = 0;
         for (int b = 0; b < SC_NBITS && wall() - t0 + cmax < budget; b++) {   /* (a candidate that would overrun is not begun) */
@@ -1853,7 +1901,7 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
             if (tried[m]) continue;
             tried[m] = 1;
             jprog *c = nwc_lower(nr, roots, kinds, targets, bk, key, m);
-            const uint64_t sg = prog_sig(c);
+            const uint64_t sg = nwc_prog_sig(c);
             int dup = 0;
             for (int i = 0; i < nsig; i++) dup |= sigs[i] == sg;
             size_t fr = 0, tot = 0;
@@ -1987,10 +2035,14 @@ void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const
    like a step (its assignments too), timed (kernels only), dropped */
 jprog *nwc_jit_trial(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets)
 {
+    return nwc_jit_trial_sched(nr, roots, kinds, targets, 0);
+}
+jprog *nwc_jit_trial_sched(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int sched)
+{
     const int bk = nwc_backend(), tc = tune_cached;
     char *key = nwc_graph_key(nr, roots, kinds, targets, bk);
     tune_cached = 1;
-    jprog *p = lower_build(nr, roots, kinds, targets, bk, key, fnv(key), 0);
+    jprog *p = lower_build(nr, roots, kinds, targets, bk, key, fnv(key), sched);
     tune_cached = tc;
     free(key);
     return p;
