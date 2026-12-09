@@ -433,6 +433,36 @@ epilogue, and elementwise kernels, norms and the data / weight gradients stay de
 `opts.block` > 0 sets the mask per tile from the input (a block active where any voxel > `below`, dilated by `block_dilate`
 blocks) and fills the outputs of inactive blocks as `empty` says; it is approximate (masked semantics), not equal to dense.
 
+**Readers** (`lib/data.c`): zarr v3 `sharding_indexed` (inner chunks of a shard, the index at the end or start, its `bytes` +
+`crc32c` codecs checked; absent chunks, `~0` in the index, and absent shards read as the fill value), the `crc32c` codec and
+`volcomp` (`third_party/volcomp/volcomp.h`, ultra's MIT single-header codec, 128^3 chunks; the scroll corpus stores every
+level as shards of 1024^3 holding volcomp chunks of 128^3). The decode unit is the inner chunk; a shard's index is read once
+(pread of its tail) and kept, a chunk's bytes are one pread. A read's chunks are fetched and decoded on `NT_READ_THREADS`
+threads (default: the CPUs, at most 32) into the array's LRU cache of decoded chunks (`NT_ZARR_CACHE_MB`, default 1 GB;
+`nt_arr_cache`; a chunk being decoded is waited for, not decoded twice), so the tiles' overlapping halos decode a chunk once;
+u8 / u16 to f32 rows convert without the generic per-element path. `nwc test zarr_shard zarr_volcomp`: sharded fixtures
+written in C (raw, zstd, blosc, gzip inner codecs, crc32c, index at either end, an absent chunk and shard, a corrupt index
+refused), lossless volcomp read back exactly, and a net over a sharded volcomp volume equal to the same volume from host memory,
+dense and with a sharded mask (tiles placed, batches of 2).
+
+**Active tiles** (`src/tile.c`): the tiles to run are the grid's tiles the mask does not call empty, a compacted list in grid
+order (part 1's); skipped regions are never read, have no step and no device copy. `opts.batch` tiles a step: a reader thread
+gathers the tiles' inputs (tiles `skip_below` finds empty take no place) into a contiguous [B][cin][T] buffer, NSLOT = 3
+batches ahead of the device (each zarr read decoding on its own threads, above), and a writer thread scatters a batch's outputs
+while the device runs the next. An exact net under constant blending is written in place (store mode: every tile keeping an
+output computes it from the same field, so no weight sums and no full-volume accumulators, 2 x 4 bytes a voxel less); the empty
+value is filled first from the net's response to a tile of zeros, taken at the position part 1 takes it (inside the core it must
+not depend on the position, checked; within the halo of the volume's border it does: padding), so the result is part 1's and,
+where the dilated mask is non-zero, dense's. Other nets keep the weighted blend. Tried and dropped: tiles placed greedily over
+the outputs whose field meets the mask instead of the grid. At 256^3 tiles on PHerc0139 it placed as many tiles as the grid
+keeps (642), and its off-grid origins (multiples of the period, 8) are not bit-exact on the GPU: bf16 kernels (Winograd at the
+1/8 level) round with the position at their own tile phase, 1.8e-2 differences; with 24^3 tiles it placed more tiles than the
+grid (1287 vs 960). Window mode (`opts.halo` > 0, `opts.period`): no field analysis (one build gives the scale and channels); a
+tile keeps all but `halo` voxels at each side: sliding windows for nets whose field is wider than any tile (the nnU-Net style
+surface nets), approximate by nature; `build/examples/nets/<net> volume` runs any net of examples/nets that way over a real
+volume, dense and masked. Sub-tile skipping stays `opts.block` (part 1's masked convs, below): its per-tile block scan and the
+masking cost more than the inactive blocks inside run tiles save, and it changes outputs near the occupied region's edge.
+
 Measured (`examples/sparsevol`):
 - occupancy, Herculaneum corpus (`/data/ultra-corpus`: 59 OME-Zarr v3 volumes, each a base level and level 5, sharded
   volcomp, which nwc cannot read: slabs of 512 z-slices exported to zarr v2 with `ultra fetch`); `stats VOL 5`, blocks of the

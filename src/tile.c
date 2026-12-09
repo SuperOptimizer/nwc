@@ -12,10 +12,13 @@
    those outputs are exact too. The probe grows until the interior shows two periods; a field that never fits (attention
    over all tokens) makes the axis untileable.
 
-   Tiles: the largest (cube, clamped to the volume) whose lowered program (plan.c's arena) and parameters fit the budget; along
-   an axis the origins step by the valid core (less any overlap), the last tile flush with the volume's end. A reader thread
-   fills the next tile's input while the device computes this one; outputs are accumulated with weights (1 or a gaussian
-   about the tile's centre) over each tile's valid region and divided by the weight sum. */
+   Tiles: the largest (cube, clamped to the volume; for `batch` tiles a step) whose lowered program (plan.c's arena) and
+   parameters fit the budget; along an axis the origins step by the valid core (less any overlap), the last tile flush with the
+   volume's end. With an occupancy mask the tiles run are the grid's non-empty ones (a compacted list). A reader thread gathers the tiles' inputs, `batch` at a time,
+   into contiguous [B][cin][T] buffers some batches ahead (a zarr read decodes its chunks on several threads through the array's
+   cache); the device runs a batch while a writer thread scatters the previous one's outputs: written in place (store mode, an
+   exact net under constant blending: every tile keeping an output computes the same value) or accumulated with weights (1 or a
+   gaussian about the tile's centre) over each tile's valid region and divided by the weight sum. */
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
@@ -785,7 +788,6 @@ static int64_t occ_box(const occ *m, const int64_t lo_[3], const int64_t hi_[3])
 #undef SV
 }
 static int64_t mask_dil(const nt_vol_opts *o) { return o->mask_dilate < 0 ? 0 : o->mask_dilate ? o->mask_dilate : 1; }
-static int64_t fdiv(int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
 
 /* grid tiles the mask calls non-empty (their whole input meets a nonzero of the dilated mask): run[k] for crop k */
 static void mask_tiles(const nt_vol_opts *o, const occ *m, const int64_t T[3], int64_t (*crop)[3], int64_t n, uint8_t *run)
@@ -799,82 +801,6 @@ static void mask_tiles(const nt_vol_opts *o, const occ *m, const int64_t T[3], i
         }
         run[k] = occ_box(m, lo, hi) > 0;
     }
-}
-
-/* ---- active-tile placement ----
-   The outputs that need a run: those whose field (input voxels, the analysis' halo) meets a nonzero of the dilated mask. Along
-   z, then y within each z tile, then x within each (z, y) tile, tiles are placed greedily: the first needed output not yet
-   covered starts the next tile's valid core (its origin rounded down to the period, clamped to the volume), so tiles follow
-   the occupied region instead of a fixed grid. Every output a tile keeps is exact (period-aligned origin, field inside the tile
-   or the volume's border), so where a nonzero of the mask lies the result is the dense one. */
-typedef struct {
-    const nt_vol_opts *o;
-    const occ *m;
-    const field *fd;
-    int64_t T[3], V[3], Tq[3], jlo[3], jhi[3], d;
-} plc;
-static void fcoarse(const plc *p, int a, int64_t q0, int64_t q1, int64_t *c0, int64_t *c1)   /* coarse range of the field of outputs [q0, q1] */
-{
-    const axres *r = &p->fd->ax[a];
-    const int64_t b = p->o->arr ? p->o->box[a] : 0;
-    const int64_t i0 = q0 * r->den / r->num - p->o->halo_lo[a], i1 = ((q1 + 1) * r->den + r->num - 1) / r->num - 1 + p->o->halo_hi[a];
-    *c0 = fdiv(b + i0, p->m->f[a]) - p->d, *c1 = fdiv(b + i1, p->m->f[a]) + p->d;
-}
-static void kept(const plc *p, int a, int64_t og, int64_t *q0, int64_t *q1)   /* the outputs a tile at og keeps */
-{
-    const axres *r = &p->fd->ax[a];
-    const int64_t b = og * r->num / r->den;
-    *q0 = b + (og == 0 ? 0 : p->jlo[a]), *q1 = b + (og + p->T[a] >= p->V[a] ? p->Tq[a] - 1 : p->jhi[a]);
-    if (*q1 > p->o->out_shape[a] - 1) *q1 = p->o->out_shape[a] - 1;
-}
-/* origins along axis a covering the outputs q with an active field (the other axes' coarse ranges in lo / hi) */
-static int64_t cover(const plc *p, int a, int64_t lo[3], int64_t hi[3], int64_t *org)
-{
-    const axres *r = &p->fd->ax[a];
-    int64_t n = 0;
-    for (int64_t q = 0; q < p->o->out_shape[a];) {
-        fcoarse(p, a, q, q, &lo[a], &hi[a]);
-        if (!occ_box(p->m, lo, hi)) {
-            q++;
-            continue;
-        }
-        int64_t og = 0;
-        if (p->T[a] < p->V[a]) {
-            const int64_t t = q - p->jlo[a];
-            og = t <= 0 ? 0 : t * r->den / r->num / r->A * r->A;
-            if (og > p->V[a] - p->T[a]) og = p->V[a] - p->T[a];
-        }
-        org[n++] = og;
-        int64_t q0, q1;
-        kept(p, a, og, &q0, &q1);
-        q = q1 + 1;
-    }
-    return n;
-}
-static int64_t place(const plc *p, int64_t (**run)[3])
-{
-    int64_t *oz = malloc((size_t)(p->o->out_shape[0] + 1) * sizeof *oz), *oy = malloc((size_t)(p->o->out_shape[1] + 1) * sizeof *oy),
-            *ox = malloc((size_t)(p->o->out_shape[2] + 1) * sizeof *ox);
-    int64_t n = 0, cap = 1024, lo[3], hi[3], q0, q1;
-    *run = malloc((size_t)cap * sizeof **run);
-    for (int a = 1; a < 3; a++) fcoarse(p, a, 0, p->o->out_shape[a] - 1, &lo[a], &hi[a]);
-    const int64_t nz = cover(p, 0, lo, hi, oz);
-    for (int64_t i = 0; i < nz; i++) {
-        kept(p, 0, oz[i], &q0, &q1), fcoarse(p, 0, q0, q1, &lo[0], &hi[0]);
-        fcoarse(p, 2, 0, p->o->out_shape[2] - 1, &lo[2], &hi[2]);
-        const int64_t ny = cover(p, 1, lo, hi, oy);
-        for (int64_t j = 0; j < ny; j++) {
-            kept(p, 1, oy[j], &q0, &q1), fcoarse(p, 1, q0, q1, &lo[1], &hi[1]);
-            const int64_t nx = cover(p, 2, lo, hi, ox);
-            for (int64_t l = 0; l < nx; l++) {
-                if (n == cap) *run = realloc(*run, (size_t)(cap *= 2) * sizeof **run);
-                (*run)[n][0] = oz[i], (*run)[n][1] = oy[j], (*run)[n][2] = ox[l], n++;
-            }
-            fcoarse(p, 1, 0, p->o->out_shape[1] - 1, &lo[1], &hi[1]);
-        }
-    }
-    free(oz), free(oy), free(ox);
-    return n;
 }
 
 /* ---- the reader: tiles of the run list read (a zarr read decodes its chunks on several threads, through the array's cache)
@@ -1304,19 +1230,14 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
         fprintf(stderr, "nwc: nt_infer_volume: out of host memory\n");
         return -1;
     }
-    /* the tiles to run: the dense grid, less the tiles the mask calls empty; or (store mode) placed over the occupied region */
+    /* the tiles to run: the dense grid, less the tiles the mask calls empty (compacted, in order) */
     reader R = {.o = o, .B = B};
     memcpy(R.T, T, sizeof T);
     int64_t (*skip)[3] = nullptr, nskip = 0;
     occ m = {0};
     const int masked = !o->plan_only && (o->mask_zarr || o->mask);
     if (masked && occ_load(o, full, &m)) return -1;
-    if (masked && store && !o->grid) {
-        plc P = {.o = o, .m = &m, .fd = &fd, .d = mask_dil(o)};
-        memcpy(P.T, T, sizeof T), memcpy(P.V, V, sizeof V), memcpy(P.Tq, Tq, sizeof Tq), memcpy(P.jlo, jlo, sizeof jlo), memcpy(P.jhi, jhi, sizeof jhi);
-        R.ntile = place(&P, &R.crop);
-        if (o->verbose) fprintf(stderr, "nwc tile: %lld tiles placed over the mask's occupied region (the dense grid has %lld)\n", (long long)R.ntile, (long long)o->ntiles);
-    } else {
+    {
         R.ntile = o->ntiles;
         R.crop = malloc((size_t)o->ntiles * sizeof *R.crop);
         for (int64_t k = 0, i = 0; i < no[0]; i++)

@@ -51,8 +51,10 @@ int nt_zarr_write(const char *dir, const int64_t shape[3], const int64_t chunk[3
  * The compiler analyses the net's graph for its receptive field along each axis (convs, pools, upsamples, windows, ...): the
  * halo, the period tiles must be aligned to (strides, windows) and whether statistics over the whole input (group norm) make it
  * depend on everything; it picks the largest tile whose program fits the memory budget, runs the tiles (input crops read by a
- * thread while the device computes the previous tile), keeps only each tile's outputs whose field lies inside it (or at the
- * volume's border) and blends overlaps. Without whole-input statistics the result equals the net run on the whole volume. */
+ * thread while the device computes the previous ones), keeps only each tile's outputs whose field lies inside it (or at the
+ * volume's border) and blends overlaps. Without whole-input statistics the result equals the net run on the whole volume.
+ * Tiles are read (and their chunks decoded on several threads) `batch` at a time into one contiguous input while the device
+ * runs the previous batch, and its outputs are scattered by another thread. */
 enum { NT_BLEND_CONST, NT_BLEND_GAUSS };
 enum { NT_EMPTY_ZERO, NT_EMPTY_NET };
 typedef struct {
@@ -89,8 +91,6 @@ typedef struct {
                                  where the input has a value > below, grown by block_dilate blocks (0: 1; negative: none);
                                  outputs of inactive blocks are filled as `empty` says */
     int block_dilate;
-    int grid;                 /* 1: the dense grid of tiles less those the mask calls empty, not tiles placed over the occupied
-                                 region (placement needs an exact net under constant blending, else the grid is used) */
     /* results */
     int64_t tiles_skipped;    /* the dense grid's tiles less those run */
     int64_t tiles_run;

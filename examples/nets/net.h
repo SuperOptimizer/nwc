@@ -1,6 +1,6 @@
 /* Shared harness and building blocks of the Vesuvius net ports (examples/nets/<name>.c, docs/nets.md).
    A net file defines NET_NAME, a net_cfg net_main(void) describing its run, and net_forward() building the forward graph
-   from the input; this header supplies main: build/examples/nets/<name> [train|infer] [steps] [patch]
+   from the input; this header supplies main: build/examples/nets/<name> [train|infer] [steps] [patch] (or volume: below)
    prints one line "net <name> <mode> ... step_ms <min> <median>" after `warm` untimed steps (compile, tune, search).
    Parameters are created in build order on the first step and returned in the same order after, so a forward is
    written once, inline, and called every step. Data is random (a pure function of the step). */
@@ -445,8 +445,102 @@ static int net_multi(net_cfg cfg, int steps)
     return 0;
 }
 
+/* Volume mode: build/examples/nets/<name> volume VOL LEVEL z y x d h w [tile=128] [halo=tile/8]
+   the net (random weights) over a box of the OME-Zarr pyramid VOL (VOL/0; every input channel reads it), in sliding windows
+   (nt_infer_volume's window mode: tiles keep all but `halo` voxels at each side, origins multiples of NET_PERIOD, default 32;
+   gaussian blending): dense, then the coarse mask VOL/LEVEL (tiles the mask calls empty unread, skip_below) at NET_BATCH tiles
+   a step. Prints end-to-end times and the difference to dense, everywhere and where the mask is non-zero. */
+#include "nt_data.h"
+static nt vol_net(void *ctx, nt x)
+{
+    (void)ctx;
+    NP.k = 0;
+    return net_forward(x, 0);
+}
+static int net_volume(net_cfg cfg, int argc, char **argv)
+{
+    if (argc < 10) return fprintf(stderr, "usage: %s volume VOL LEVEL z y x d h w [tile] [halo]\n", argv[0]), 2;
+    char p0[1024], pk[1024];
+    snprintf(p0, sizeof p0, "%s/0", argv[2]), snprintf(pk, sizeof pk, "%s/%s", argv[2], argv[3]);
+    int64_t box[6];
+    for (int i = 0; i < 6; i++) box[i] = atoll(argv[4 + i]);
+    const int64_t tile = argc > 10 ? atoll(argv[10]) : 128, halo = argc > 11 ? atoll(argv[11]) : tile / 8;
+    const int cin = (int)cfg.in[1], batch = getenv("NET_BATCH") ? atoi(getenv("NET_BATCH")) : 1;
+    nt_arr *a = nt_arr_open(p0), *ak = nt_arr_open(pk);
+    if (!a || !ak) return fprintf(stderr, "open: %s\n", nt_data_error()), 1;
+    int64_t S[3], Ms[3], f[3];
+    nt_arr_shape(a, S), nt_arr_shape(ak, Ms);
+    for (int i = 0; i < 3; i++) f[i] = (S[i] + Ms[i] - 1) / Ms[i];
+    uint8_t *M = malloc((size_t)(Ms[0] * Ms[1] * Ms[2]));
+    if (nt_arr_read(ak, (int64_t[]){0, 0, 0, Ms[0], Ms[1], Ms[2]}, NT_D_U8, M)) return fprintf(stderr, "read: %s\n", nt_data_error()), 1;
+    nt_arr_close(ak);
+    nt_arr **arr = malloc((size_t)cin * sizeof *arr);
+    for (int c = 0; c < cin; c++) arr[c] = a;
+    {   /* the parameters, made once */
+        float *z = calloc((size_t)(cin * 64 * 64 * 64), sizeof *z);
+        nt_step_begin();
+        NP.k = 0;
+        (void)net_forward(nt_input(NT_F32, 5, (int64_t[]){1, cin, 64, 64, 64}, z), 0);
+        nt_step_end();
+        free(z);
+    }
+    const int64_t period = getenv("NET_PERIOD") ? atoll(getenv("NET_PERIOD")) : 32;
+    nt_vol_opts base = {.cin = cin, .arr = arr, .tile = {tile, tile, tile}, .halo = halo, .period = period, .blend = NT_BLEND_GAUSS, .verbose = 1};
+    /* warm-up: a small box compiles and tunes the programs (batch 1 and NET_BATCH) */
+    float *out[2] = {nullptr, nullptr};
+    for (int r = 0; r < (batch > 1 ? 2 : 1); r++) {
+        nt_vol_opts w = base;
+        memcpy(w.box, box, sizeof w.box);
+        w.box[3] = w.box[4] = tile, w.box[5] = r ? 2 * tile : tile, w.batch = r ? batch : 1, w.verbose = 0;
+        float *t = malloc((size_t)(tile * tile * 2 * tile) * 16 * sizeof *t);
+        w.dst = t;
+        if (nt_infer_volume(vol_net, nullptr, &w)) return 1;
+        if (!r) out[0] = malloc((size_t)(box[3] * box[4] * box[5] * w.cout) * sizeof(float)), out[1] = malloc((size_t)(box[3] * box[4] * box[5] * w.cout) * sizeof(float));
+        free(t);
+    }
+    int cout = 0;
+    for (int r = 0; r < 2; r++) {
+        nt_vol_opts o = base;
+        memcpy(o.box, box, sizeof o.box);
+        o.dst = out[r];
+        if (r) o.mask_zarr = pk, o.empty = NT_EMPTY_NET, o.skip_below = 1, o.batch = batch;
+        const double t0 = now();
+        if (nt_infer_volume(vol_net, nullptr, &o)) return 1;
+        const double t = now() - t0;
+        cout = o.cout;
+        printf("net %s volume %s: %lld tiles run of %lld (tile %lld^3, halo %lld%s): %.2f s end to end (tiles %.2f s; waiting for reads %.2f s, reading %.2f s, "
+               "writing %.2f s), %.3g voxels/s",
+               NET_NAME, r ? "sparse" : "dense", (long long)o.tiles_run, (long long)o.ntiles, (long long)o.tile_used[0], (long long)halo,
+               o.batch > 1 ? ", batched" : "", t, o.first_s + o.seconds, o.wait_s, o.read_s, o.write_s, (double)box[3] * box[4] * box[5] / t);
+        if (r) {
+            const int64_t V = box[3] * box[4] * box[5];
+            double md = 0, mm = 0;
+            int64_t nm = 0;
+            for (int c = 0; c < cout; c++)
+                for (int64_t z = 0; z < box[3]; z++)
+                    for (int64_t y = 0; y < box[4]; y++) {
+                        const uint8_t *mr = M + (((box[0] + z) / f[0]) * Ms[1] + (box[1] + y) / f[1]) * Ms[2];
+                        for (int64_t x = 0; x < box[5]; x++) {
+                            const int64_t i = c * V + (z * box[4] + y) * box[5] + x;
+                            const double e = fabs(out[1][i] - out[0][i]);
+                            md = fmax(md, e);
+                            if (mr[(box[2] + x) / f[2]]) mm = fmax(mm, e), nm++;
+                        }
+                    }
+            printf("; vs dense: max diff %.2e, where the mask is non-zero (%.1f%%) %.2e", md, 100.0 * nm / (V * cout), mm);
+        }
+        printf("\n");
+        fflush(stdout);
+    }
+    free(out[0]), free(out[1]), free(M), free(arr);
+    nt_arr_close(a);
+    nt_free_all();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "volume")) return net_volume(net_main(), argc, argv);
     const int train = argc < 2 || strcmp(argv[1], "infer");
     const int steps = argc > 2 ? atoi(argv[2]) : 10, warm = 3;
     PATCH = argc > 3 ? atoll(argv[3]) : 0;

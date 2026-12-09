@@ -421,7 +421,7 @@ static uint8_t vc_blob_mask(int z, int y, int x)   /* the ball at 1/16, as a pyr
 }
 
 /* lossless volcomp reads back exactly; a tiny conv net over a sharded volcomp volume (zarr in) against the same volume from host
-   memory, dense and with a sharded mask (tiles placed over the ball, batches of 2): equal where the mask is non-zero */
+   memory, dense and with a sharded mask (empty tiles unread, batches of 2): equal where the mask is non-zero */
 static nt w1, w2;
 static nt vnet(void *ctx, nt x)
 {
