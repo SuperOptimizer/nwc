@@ -10,6 +10,18 @@ reductions / matmul / conv are kernels), its kernels are written as C or CUDA C 
 expressions with bounds and div/mod simplification (`src/expr.c`), compiled by mcc through the cache in `~/.cache/nwc`
 (`NWC_CACHE`; `NWC_KEEP_SOURCE=1` keeps the generated source there) and loaded with dlopen or as PTX (`src/jit.c`).
 
+GPU kernels are named by their text (`nwc_kcanon`: `q<hash>`), so one kernel is compiled once whatever program or module
+holds it, and mcuda's SASS cache (keyed by the kernel's PTX) finds it again. Before hashing, the text's buffer, temporary and
+loop-variable numbers (b12, t40, v3) are renumbered in order of first use (`nwc_kc_ids`), and the maps and reductions
+(`emit.c`: elementwise, fused, movement, norms) take their sizes as arguments: the emitter writes each size, stride, constant
+and divisor as a marker (`\001<type><hex>\002`), and the build lifts the markers into parameters `nwcP<i>` after the buffers,
+their values kept with the kernel (`kern.pv`) and passed at launch. A divisor is passed as its magic number
+(`nwc_udiv_magic`: x / d = (mulhi(x, m) + x) >> l for x < 2^31), so a runtime division costs what a constant one did. One
+kernel then serves every shape of its op pattern: ink3d's cold run compiles 410 kernels where it compiled 1829. Kernels of
+2^31 elements or more, and `NWC_NO_LIFT=1`, keep their sizes as literals. Convs, GEMMs and attention keep theirs (their
+tiles and loop bounds are specialised: each of ink3d's convs is about 3% of its step). `NWC_KLIST=file` appends each
+distinct kernel of a build (name, kind, source bytes, arguments, description) to file.
+
 Matmul and the convolutions (forward, data and weight gradients) are one implicit GEMM each, their operands fused
 expressions read in place (no im2col buffer). CPU: packed panels and an AVX2 5x16 microkernel, split-K when the output
 is small. GPU: shared-memory tiles in f32 or on the tensor cores, picked by `NWC_GEMM=f32|tf32|bf16`; each GEMM's tile

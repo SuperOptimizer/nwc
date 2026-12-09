@@ -2392,6 +2392,6 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
 
 void nwc_prog_free(jprog *p)
 {
-    for (int i = 0; i < p->nk; i++) x_free(&p->k[i].p), free(p->k[i].hsl ? p->k[i].hsl - 1 : nullptr);
+    for (int i = 0; i < p->nk; i++) x_free(&p->k[i].p), free(p->k[i].hsl ? p->k[i].hsl - 1 : nullptr), free(p->k[i].pv);
     free(p->k), free(p->slot), free(p->root), free(p->xf), free(p->xfi), free(p->key), free(p->cfn), free(p->ptx), free(p->kn), free(p->kmod), free(p->cfg), free(p);
 }

@@ -541,3 +541,44 @@ static int test_jit_tc5exact(void)
     return tc5exact_case("bf16", 64, 96) | tc5exact_case("fp8", 64, 96) | tc5exact_case("mx4", 64, 96);
 }
 NWC_TEST_F(jit_tc5exact, NWC_T_PLAIN | NWC_T_HW);   /* (it sets NWC_ACT itself) */
+
+/* kernels named by their text: the emitters' numbered names renumbered as they first appear (jit.c nwc_kc_ids), PTX's .b32,
+   members, numbers and leading-zero names left alone */
+static int test_kc_ids(void)
+{
+    static const char *const io[][2] = {
+        {"void k(float *b12, float *b3) { const int t9 = v4 + 1; b3_s[t9] = b12[t9]; }",
+         "void k(float *b0, float *b1) { const int t0 = v0 + 1; b1_s[t0] = b0[t0]; }"},
+        {"asm(\"cvt.rn.b32 %0;\" : \"=r\"(t7)); x.v4 = 0xb1 + t07 + b2x + t7 + 1e5f + 0x1.8p-3f;",
+         "asm(\"cvt.rn.b32 %0;\" : \"=r\"(t0)); x.v4 = 0xb1 + t07 + b2x + t0 + 1e5f + 0x1.8p-3f;"},
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof io / sizeof *io; i++) {
+        char *r = nwc_kc_ids(io[i][0]);
+        if (strcmp(r, io[i][1])) printf("  kc_ids: %s\n  gave    %s\n  not     %s\n", io[i][0], r, io[i][1]), bad = 1;
+        free(r);
+    }
+    return bad;
+}
+NWC_TEST_F(kc_ids, NWC_T_QUICK);
+
+/* a map's sizes as its arguments: the division by a divisor's magic (jit.c nwc_udiv_magic, emit.c nwc_udiv) is exact below 2^31 */
+static int test_udiv_magic(void)
+{
+    uint64_t r = 88172645463325252ull;
+    int bad = 0;
+    for (int i = 0; i < 400000 && bad < 5; i++) {
+        r ^= r << 13, r ^= r >> 7, r ^= r << 17;
+        const uint32_t d = i < 4096 ? (uint32_t)(i + 1) : i % 3 == 0 ? (uint32_t)(1u << (r % 31)) + (uint32_t)(r >> 40) % 3 - 1 : (uint32_t)(r % 0x7fffffffu) + 1;
+        if (!d || d >= 0x80000000u) continue;
+        const uint64_t mg = nwc_udiv_magic(d);
+        for (int t = 0; t < 8; t++) {
+            const uint32_t x = t == 0 ? 0x7fffffffu : t == 1 ? d - 1 : t == 2 ? d : t == 3 ? (0x7fffffffu / d) * d - 1 : (uint32_t)((r >> (8 * t)) & 0x7fffffffu);
+            if (x >= 0x80000000u) continue;
+            const uint32_t q = (uint32_t)((((uint64_t)x * (uint32_t)mg) >> 32) + x) >> (uint32_t)(mg >> 32);
+            if (q != x / d) printf("  %u / %u: %u, not %u\n", x, d, q, x / d), bad++;
+        }
+    }
+    return bad != 0;
+}
+NWC_TEST_F(udiv_magic, NWC_T_QUICK);

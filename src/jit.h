@@ -154,6 +154,8 @@ typedef struct {
     int hm, *hsl;                     /* GPU, a map: hm > 1 the kernels of hm identical maps fused horizontally (lower.c hfuse), member m
                                          at blockIdx.y m; hsl their buffers, member-major, in the order of the leader's (nwc_kslots) */
     int untuned;    /* a trial's GEMM / conv the tuner has no choice cached for: at its default schedule (jit.c tune_cached) */
+    uint64_t *pv;   /* GPU: the values of its sizes, the arguments after its buffers (emit.c lift_on, jit.c klift), npv of them */
+    int npv;
 } kern;
 
 /* a GEMM schedule (emit.c): the GPU tile and the instruction it computes with */
@@ -238,7 +240,11 @@ int64_t nwc_slot_so(const jslot *);   /* ST_MX*: the scales' first byte */
 char *nwc_emit_c(const jprog *);
 char *nwc_emit_cu(const jprog *);
 char *nwc_emit_cu_range(const jprog *, int k0, int k1);
-char *nwc_kcanon(const char *body, const char *name, const char **canon);   /* body renamed to its content's name */   /* the kernels k0 .. k1 - 1 alone */
+char *nwc_kcanon(const char *body, const char *name, const char **canon, uint64_t **pv, int *npv);   /* pv: its sizes' values (emit.c lift_on; nullptr: none allowed) */
+uint64_t nwc_udiv_magic(uint64_t d);
+char *nwc_kc_lits(char *src);   /* the size markers (emit.c lift_on) written as literals, src freed */   /* body renamed to its content's name */   /* the kernels k0 .. k1 - 1 alone */
+char *nwc_kc_ids(const char *src);        /* its numbered names (b<slot>, t<node>, v<i>) renumbered as they first appear (jit.c) */
+char *nwc_kc_ids_free(char *src);         /* ... and src freed */
 /* one GEMM kernel under a given schedule, named name (the tuner's candidates) */
 char *nwc_emit_cu_gemm(const jprog *, int ki, const gcfg *, const char *name);
 int nwc_gemm_candidates(const kern *, gprec, int sms, gcfg *out, int max);

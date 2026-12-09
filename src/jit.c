@@ -743,7 +743,7 @@ static void tune(jprog *p, void **scratch)
         /* below ~16M multiply-adds a kernel takes microseconds: not worth a search */
         if (!tuning || nc == 1 || (double)k->gb * (double)k->gm * (double)k->gn * (double)k->gk < 16e6) continue;
         /* the key: this kernel's source at the first schedule, the device, the instruction, the candidates and tune_salt */
-        char *src0 = nwc_emit_cu_gemm(p, i, &cand[0], "g");
+        char *src0 = nwc_kc_ids_free(nwc_emit_cu_gemm(p, i, &cand[0], "g"));
         char key[64], path[1300];
         snprintf(key, sizeof key, "%016llx",
                  (unsigned long long)fnv1(dp.name, (fnv1(src0, 1469598103934665603ull) + (uint64_t)kp) ^ gcand_hash(cand, nc) ^ tune_salt()));
@@ -851,7 +851,7 @@ static void tune(jprog *p, void **scratch)
                 char nm[16];
                 snprintf(nm, sizeof nm, "c%d", g->rc[r]);
                 char *body0 = nwc_emit_cu_gemm(p, g->i, &g->cand[g->rc[r]], nm);
-                char *body = nwc_kcanon(body0, nm, &g->rname[r]);   /* (the program's kernel, if it wins: found again) */
+                char *body = nwc_kcanon(body0, nm, &g->rname[r], nullptr, nullptr);   /* (the program's kernel, if it wins: found again) */
                 free(body0);
                 const size_t bl = strlen(body);
                 src = realloc(src, sl + bl + 1);
@@ -1185,7 +1185,7 @@ static int next_round(tctx *X, ctune *t)
         memcpy(k->dv, t->cand[c], sizeof k->dv);
         char *body0 = nwc_emit_cu_conv(p, t->i, nullptr), old[24];
         snprintf(old, sizeof old, "k%d", t->i);
-        char *body = nwc_kcanon(body0, old, &t->cn[c]);   /* (named as the program will name it: the winner's code is found again) */
+        char *body = nwc_kcanon(body0, old, &t->cn[c], nullptr, nullptr);   /* (named as the program will name it: the winner's code is found again) */
         free(body0);
         const size_t bl = strlen(body);
         char *src = malloc(X->pl + bl + 1);
@@ -1352,7 +1352,7 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
         kern *k = &p->k[i];
         int vals[NWC_DV][8];
         if (k->kind != K_CONV || !nwc_conv_params(k, vals) || k->rmacs < CONV_TUNE_MACS) continue;
-        char *src0 = nwc_emit_cu_conv(p, i, "g");
+        char *src0 = nwc_kc_ids_free(nwc_emit_cu_conv(p, i, "g"));
         char key[64];
         snprintf(key, sizeof key, "c%016llx", (unsigned long long)fnv1(dp->name, (fnv1(src0, 1469598103934665603ull) + 2) ^ tune_salt()));
         free(src0);
@@ -1639,17 +1639,194 @@ static char *kc_rename(const char *body, const char *name, const char *rep)
     out[o] = 0;
     return out;
 }
-static char *kc_canon0(const char *body, const char *name, char nm[32])   /* (nm: the name, not interned) */
+/* the emitters' numbered names (b<slot> a buffer, t<node> an expression's value, v<i> a variable, and names made from them,
+   b<slot>_...) renumbered in the order they first appear, each letter on its own: the same kernel over other buffers or built
+   from another pool (a U-Net's repeated blocks, the inference program's kernels in the training one) is then the same text.
+   A bijection on such names, so the kernel means what it did; a name after '.' (PTX's .b32, a member) is not one */
+char *nwc_kc_ids(const char *s)
 {
+    enum { NP = 3 };
+    static const char pre[NP] = {'b', 't', 'v'};
+    int *map[NP] = {0}, cap[NP] = {0}, nm[NP] = {0};
+    const size_t n = strlen(s);
+    size_t cp = n + 64, o = 0;
+    char *out = malloc(cp);
+    for (size_t i = 0; i < n;) {
+        const char c = s[i];
+        int pi = -1;
+        if (i == 0 || (!kc_idch(s[i - 1]) && s[i - 1] != '.'))
+            for (int q = 0; q < NP; q++)
+                if (c == pre[q] && s[i + 1] >= '0' && s[i + 1] <= '9') pi = q;
+        if (pi >= 0) {
+            size_t j = i + 1;
+            long v = 0;
+            while (s[j] >= '0' && s[j] <= '9' && v < 100000000) v = v * 10 + (s[j] - '0'), j++;
+            if (!(s[j] >= '0' && s[j] <= '9') && (!kc_idch(s[j]) || s[j] == '_') && !(s[i + 1] == '0' && j > i + 2)) {
+                if (v >= cap[pi]) {
+                    const int nc = (int)v + 64;
+                    map[pi] = realloc(map[pi], sizeof **map * (size_t)nc);
+                    for (int z = cap[pi]; z < nc; z++) map[pi][z] = -1;
+                    cap[pi] = nc;
+                }
+                if (map[pi][v] < 0) map[pi][v] = nm[pi]++;
+                if (o + 24 > cp) out = realloc(out, cp = 2 * cp + 24);
+                o += (size_t)sprintf(out + o, "%c%d", c, map[pi][v]);
+                i = j;
+                continue;
+            }
+        }
+        if (kc_idch(c)) {   /* (the rest of an identifier or number as it is) */
+            size_t j = i;
+            while (j < n && kc_idch(s[j])) j++;
+            if (o + (j - i) + 1 > cp) out = realloc(out, cp = 2 * cp + (j - i));
+            memcpy(out + o, s + i, j - i), o += j - i, i = j;
+            continue;
+        }
+        if (o + 2 > cp) out = realloc(out, cp = 2 * cp);
+        out[o++] = s[i++];
+    }
+    out[o] = 0;
+    for (int q = 0; q < NP; q++) free(map[q]);
+    return out;
+}
+char *nwc_kc_ids_free(char *s)
+{
+    char *r = nwc_kc_ids(s);
+    free(s);
+    return r;
+}
+/* ---- a map's sizes as its arguments: emit.c prints them as markers \001<type><hex>\002 (emit.c num); here each distinct
+   type and value becomes a parameter nwcP<i>, in the order they first appear, declared after the buffers of every kernel of
+   the text (a finisher k<i>_f is launched with the same arguments). Their values, the bytes a launch passes (the first 4 or
+   8 of a little-endian word), in *pv ---- */
+uint64_t nwc_udiv_magic(uint64_t d)   /* d in [1, 2^31): m | l << 32, x / d = (mulhi(x, m) + x) >> l for x < 2^31 */
+{
+    int l = 0;
+    while ((1ull << l) < d) l++;
+    const uint64_t m = ((1ull << 32) * ((1ull << l) - d)) / d + 1;
+    return m | (uint64_t)l << 32;
+}
+static char *klift(const char *s, uint64_t **pv, int *npv)
+{
+    *pv = nullptr, *npv = 0;
+    if (!strchr(s, '\001')) return strdup(s);
+    struct { char ty; uint64_t v; } *P = nullptr;
+    int n = 0;
+    size_t cap = strlen(s) + 64, o = 0;
+    char *out = malloc(cap);
+    for (const char *q = s; *q;) {
+        if (*q != '\001') {
+            if (o + 2 > cap) out = realloc(out, cap *= 2);
+            out[o++] = *q++;
+            continue;
+        }
+        const char ty = q[1];
+        char *e;
+        const uint64_t v = strtoull(q + 2, &e, 16);
+        if (*e != '\002') nwc_fail("klift: a bad marker");
+        q = e + 1;
+        int i = 0;
+        while (i < n && !(P[i].ty == ty && P[i].v == v)) i++;
+        if (i == n) {
+            P = realloc(P, sizeof *P * (size_t)(n + 1));
+            P[n].ty = ty, P[n].v = v, n++;
+        }
+        if (o + 24 > cap) out = realloc(out, cap = 2 * cap + 24);
+        o += (size_t)sprintf(out + o, "nwcP%d", i);
+    }
+    out[o] = 0;
+    /* the declarations, after the buffers of each __global__ */
+    size_t dl = 0;
+    char *decl = malloc((size_t)n * 40 + 1);
+    decl[0] = 0;
+    for (int i = 0; i < n; i++) {
+        const char *t = P[i].ty == 'i' ? "int" : P[i].ty == 'u' ? "unsigned" : P[i].ty == 'l' ? "long long" : P[i].ty == 'f' ? "float" : "unsigned long long";
+        if (!strchr("iulLfD", P[i].ty)) nwc_fail("klift: marker type %c", P[i].ty);
+        dl += (size_t)sprintf(decl + dl, ", %s nwcP%d", t, i);
+    }
+    size_t c2 = o + 64, o2 = 0;
+    char *res = malloc(c2);
+    const char *q = out, *g;
+    while ((g = strstr(q, "__global__"))) {
+        const char *a = strchr(g, '(');
+        if (a && !strncmp(a - 17, "__launch_bounds__", 17)) a = strchr(strchr(a, ')'), '(');   /* (past __launch_bounds__(..)) */
+        if (!a) nwc_fail("klift: no parameters");
+        int depth = 0;
+        const char *c = a;
+        for (; *c; c++)
+            if (*c == '(') depth++;
+            else if (*c == ')' && !--depth) break;
+        if (!*c) nwc_fail("klift: unbalanced parameters");
+        const size_t pre = (size_t)(c - q);
+        if (o2 + pre + dl + 2 > c2) res = realloc(res, c2 = 2 * c2 + pre + dl);
+        memcpy(res + o2, q, pre), o2 += pre;
+        memcpy(res + o2, c[-1] == '(' ? decl + 2 : decl, c[-1] == '(' ? dl - 2 : dl), o2 += c[-1] == '(' ? dl - 2 : dl;
+        q = c;
+    }
+    const size_t rest = strlen(q);
+    if (o2 + rest + 1 > c2) res = realloc(res, c2 = o2 + rest + 1);
+    memcpy(res + o2, q, rest + 1);
+    free(out), free(decl);
+    uint64_t *v = malloc(sizeof *v * (size_t)n);
+    for (int i = 0; i < n; i++)
+        switch (P[i].ty) {
+        case 'i': case 'u': case 'f': v[i] = (uint32_t)P[i].v; break;
+        case 'D': v[i] = nwc_udiv_magic(P[i].v); break;
+        default: v[i] = P[i].v; break;
+        }
+    free(P);
+    *pv = v, *npv = n;
+    return res;
+}
+/* the markers written as the literals they stand for (a frozen program's source: freeze.c) */
+char *nwc_kc_lits(char *s)
+{
+    size_t cap = strlen(s) + 64, o = 0;
+    char *out = malloc(cap);
+    for (const char *q = s; *q;) {
+        if (o + 48 > cap) out = realloc(out, cap = 2 * cap + 48);
+        if (*q != '\001') {
+            out[o++] = *q++;
+            continue;
+        }
+        char *e;
+        const uint64_t v = strtoull(q + 2, &e, 16);
+        switch (q[1]) {
+        case 'i': o += (size_t)sprintf(out + o, "%d", (int)(uint32_t)v); break;
+        case 'u': o += (size_t)sprintf(out + o, "%uu", (unsigned)v); break;
+        case 'l': o += (size_t)sprintf(out + o, "%lldll", (long long)v); break;
+        case 'L': o += (size_t)sprintf(out + o, "%lluull", (unsigned long long)v); break;
+        case 'f': o += (size_t)sprintf(out + o, "nwc_float(0x%08xu)", (unsigned)v); break;
+        case 'D': o += (size_t)sprintf(out + o, "%lluull", (unsigned long long)nwc_udiv_magic(v)); break;
+        default: nwc_fail("kc_lits: marker type %c", q[1]);
+        }
+        q = e + 1;
+    }
+    out[o] = 0;
+    free(s);
+    return out;
+}
+static char *kc_canon0(const char *body0, const char *name, char nm[32], uint64_t **pv, int *npv)   /* (nm: the name, not interned) */
+{
+    uint64_t *v0;
+    int n0;
+    char *lifted = klift(body0, &v0, &n0);
+    if (pv) *pv = v0, *npv = n0;
+    else if (n0) nwc_fail("kcanon: kernel %s takes its sizes as arguments here", name);
+    else free(v0);
+    char *body = nwc_kc_ids(lifted);
+    free(lifted);
     char *z = kc_rename(body, name, "\001");
     snprintf(nm, 32, "q%016llx", (unsigned long long)fnv1(z, 1469598103934665603ull));
     free(z);
-    return kc_rename(body, name, nm);
+    char *r = kc_rename(body, name, nm);
+    free(body);
+    return r;
 }
-char *nwc_kcanon(const char *body, const char *name, const char **canon)
+char *nwc_kcanon(const char *body, const char *name, const char **canon, uint64_t **pv, int *npv)
 {
     char nm[32];
-    char *r = kc_canon0(body, name, nm);
+    char *r = kc_canon0(body, name, nm, pv, npv);
     *canon = kc_intern(nm);
     return r;
 }
@@ -1670,7 +1847,10 @@ static void emit_par_range(void *c, int64_t lo, int64_t hi)
         char *one = nwc_emit_cu_range(a->p, (int)i, (int)i + 1), old[24];
         if (strncmp(one, a->pr, a->pre0)) nwc_fail("build: kernel %d's source does not begin with the prelude", (int)i);
         snprintf(old, sizeof old, "k%d", (int)i);
-        a->body[i] = kc_canon0(one + a->pre0, old, a->nm[i]);
+        kern *k = (kern *)&a->p->k[i];   /* (its own kernel's sizes: no other thread writes them) */
+        free(k->pv);
+        k->pv = nullptr, k->npv = 0;
+        a->body[i] = kc_canon0(one + a->pre0, old, a->nm[i], &k->pv, &k->npv);
         free(one);
     }
 }
@@ -1757,23 +1937,42 @@ static void build(jprog *p)
             for (int j = i - 1; j >= 0 && home[i] == i; j--)
                 if (p->kn[j] == p->kn[i]) home[i] = home[j];
         }
+        if (getenv("NWC_KLIST")) {   /* (measuring: a line a distinct kernel, its name, kind, what it is and its text's size) */
+            FILE *kl = fopen(getenv("NWC_KLIST"), "a");
+            for (int i = 0; kl && i < p->nk; i++) {
+                if (home[i] != i) continue;
+                const kern *k = &p->k[i];
+                char d[160] = "";
+                if (k->kind == K_CONV || k->kind == K_CONVW) nwc_conv_desc(k, d, sizeof d);
+                else snprintf(d, sizeof d, "rank %d red %d %s%s%s", k->rank, k->nred, nwc_cu_blockred(k) ? "block" : nwc_cu_warpred(k) ? "warp" : nwc_cu_colred(k) ? "col" : "",
+                              k->dw ? " dw" : "", k->hm > 1 ? " hfused" : "");
+                fprintf(kl, "%s %d %zu %d %s\n", p->kn[i], k->kind, strlen(body[i]), k->npv, d);
+            }
+            if (kl) fclose(kl);
+        }
         int np = 0, *k0 = malloc(sizeof *k0 * (size_t)(p->nk + 1)), *kpart = malloc(sizeof *kpart * (size_t)p->nk);
         char **srcs = malloc(sizeof *srcs * (size_t)(p->nk ? p->nk : 1));
         int cached = 1;
         for (int i = 0; i < p->nk;) {
             int e = i;
+            const int i0 = i;
             size_t len = 0, sl = pre0;
             char *src = malloc(pre0 + 1);
             memcpy(src, pr, pre0 + 1);
-            while (e < p->nk && e - i < 64 && len < 128 * 1024) {
+            int own = 0;   /* (kernels whose text an earlier one has are in that one's part: not counted, not repeated) */
+            while (e < p->nk && own < 64 && len < 128 * 1024) {
                 if (home[e] == e) {
                     const size_t bl = strlen(body[e]);
-                    src = realloc(src, sl + bl + 1), memcpy(src + sl, body[e], bl + 1), sl += bl, len += bl;
+                    src = realloc(src, sl + bl + 1), memcpy(src + sl, body[e], bl + 1), sl += bl, len += bl, own++;
                 }
                 kpart[e++] = np;
             }
-            k0[np] = i, srcs[np] = src, cached &= nwc_cc_cached(srcs[np], 1), np++;
             i = e;
+            if (!own) {
+                free(src);
+                continue;
+            }
+            k0[np] = i0, srcs[np] = src, cached &= nwc_cc_cached(srcs[np], 1), np++;
         }
         free(pr);
         for (int i = 0; i < p->nk; i++) free(body[i]);
@@ -2209,8 +2408,11 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
     if (!p->plan) plan_gpu(p);
     const glaunch *l = &p->plan[i];
     if (l->zero >= 0) ck(cudaMemsetAsync(B[l->zero], 0, l->zbytes, stream), "memset");
-    void *args[256];
+    void *args[512];
     for (int s = 0; s < l->ns; s++) args[s] = &B[l->sl[s]];
+    const kern *k = &p->k[i];   /* (then its sizes: emit.c lift_on) */
+    if (l->ns + k->npv > 512) nwc_fail("launch %s: %d arguments", l->name, l->ns + k->npv);
+    for (int j = 0; j < k->npv; j++) args[l->ns + j] = (void *)&k->pv[j];
     const int e = __mcuda_launch(p->kmod[i], l->name, l->grid, l->block, l->shm, stream, args);
     {   /* NWC_KDUMP=name: that kernel's launch on stderr (grid, block, shared bytes, each argument's buffer bytes), once -
            what a stand-alone run of its cubin needs (microc's SASS work) */

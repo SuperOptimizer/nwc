@@ -196,7 +196,7 @@ static int64_t prod(const int64_t *v, int n)
 /* the CUDA source: kernels renamed p<i>_k<n> (programs share a link), then the launcher */
 static char *cu_source(const jprog *p, int pi)
 {
-    char *src = nwc_emit_cu(p);
+    char *src = nwc_kc_lits(nwc_emit_cu(p));   /* (its sizes as literals: the frozen program launches with its buffers only) */
     sb b = {0};
     sp(&b, "#include <cuda_runtime.h>\n");
     const char *s = src, *g;
