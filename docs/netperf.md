@@ -161,6 +161,33 @@ run-to-run noise (papyrus training 220-267 ms and ssl_heads inference 275-313 ms
 Kernel time fell where the GEMMs are long-K or few-tile: ssl_heads train 287.7 -> 277.0 ms, villawind train 281.4 -> 258.9,
 timesformer train 61.2 -> 52.0, unet25d train 39.8 -> 30.4, primus train 81.4 -> 76.5, v8in train 76.3 -> 69.4.
 
+## Round 3 (wf/fp4dgrad): the data gradient on fp4, its epilogue storing the next gradient
+
+RTX 5060 Ti, `NWC_GEMM=bf16 NWC_TUNE=0 NWC_SEARCH=0`, `NWC_ACT_SR=1`, min of 5 steps, main 7484635 -> wf/fp4dgrad
+(docs/internals.md):
+
+- **Tap pairs**: a data gradient (or forward conv) whose input has an odd number of 32-channel blocks takes `kind::mxf4`'s K 64
+  as 2 taps x 32 channels instead of zero-padding half of it, at 2 blocks an SM. convbench -g 128 32 dgrad 2.04 -> 1.10 ms;
+  ultra's 32x32 128^3 dgrad 1.07 -> 0.85.
+- **The data gradient's epilogue writes the next stored gradient**: Q(where(y + b > 0, dgrad, 0)) and the bias gradient's channel
+  sums (ultra fuses mask and SR into its dgrad epilogue the same way); the f32 gradient and the store-mx4 pass over it go.
+  ultra: 25 store kernels (-5.7 ms) for +3.6 ms in the dgrad kernels (profiled), 4-7 ms a step unprofiled.
+
+| train step, ms | mx4 main | mx4 branch | fp8 main | fp8 branch |
+|---|---|---|---|---|
+| ultra 128^3 | 95.8 | 92.1 | 109.1 | 109.4 |
+| ultra_train (real data, NorMuon), 300 steps | 160.4 | 130.9 | | |
+| dino_train | 191.6 | 182.9 | 209.9 | 208.8 |
+| v8in | 307.7 | 288.7 | 249.8 | 249.3 |
+| fiber | 396.3 | 388.5 | 502.9 | 503.2 |
+| papyrus | 509.1 | 498.8 | 567.6 | 568.5 |
+| guided_unet | 131.2 | 127.1 | 176.4 | 177.0 |
+
+The other 20 nets that fit move by less than 2% either way (fp8 has no tap pairs: e4m3's K 32 is one tap). dinovol_vit,
+mednext, villawind and vwt run out of memory at their default sizes on the 16 GB card (either build); mednext at 64^3 139.4 ->
+139.4 (its depthwise data gradients are not on the block-scaled mma). Loss: ultra_train mx4 + SR, 2000 steps on the same
+windows, block means 0.5475 / 0.4140 (round 2: 0.5495 / 0.4166; ultra 0.5254 / 0.4035); mean step 136.4 ms.
+
 ## Against ufsm
 
 ufsm (`~/ufsm`, DESIGN.md) is the hand-written CUDA trainer these nets come from. Same network, same card class:

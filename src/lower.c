@@ -153,6 +153,7 @@ typedef struct {
     int *m2_of;       /* by list index: a SUM of squares about the mean a direct conv's epilogue and a kernel after it compute (find_stats) */
     int *m2s;         /* of those, 3 slots each: the sums of x - c and (x - c)^2, the shift c */
     char *fq;         /* by list index: a stored format (NWC_ACT) whose conv's epilogue writes it (the conv gets no buffer) */
+    int *fqx;         /* ... the data gradient whose epilogue evaluates its value (an elementwise expression of it, find_dg_epi): list index + 1 */
     char *sq;         /* by list index: a staged OP_QUANT (nwc_act_staged) its convs' staging rounds (no buffer) */
     int *qsum;        /* by list index: a QST kernel that also sums its value per channel (the value's one other reader, a SUM over
                          the spatial axes: a bias gradient), the SUM's index; at that SUM, the QST's (find_qsums); else -1 */
@@ -722,6 +723,27 @@ static kern *new_kern(lw *L, int out)
     k->out = out, k->p.prog = p, k->aux = -1;
     return k;
 }
+/* a data gradient c whose stored format q reads it through an elementwise expression (dg_epi): the epilogue's value is that
+   expression of the conv's output (kern qx, at v10..v14), and the value's channel sums (find_qsums' SUM of it: a bias
+   gradient) are the epilogue's statistics, zeroed by the CONVW kernel cw */
+static void dg_epi_setup(lw *L, nt_node *c, nt_node *q, kern *cw)
+{
+    kern *k = L->k;
+    xpool *x = &k->p;
+    int v[5];
+    for (int d = 0; d < 5; d++) x->vext[10 + d] = c->shape[d], v[d] = x_var(x, 10 + d);
+    k->epi = x_load(x, k->out, x_ci(x, 0));
+    L->epi = c, L->epi_load = k->epi;
+    k->qx = expr(L, q->in[0], v, 0) + 1;
+    L->epi = nullptr;
+    const int si = L->qsum[q->lix - 1];
+    if (si < 0) return;
+    const int ss = L->slot[si];
+    x_load(x, ss, x_ci(x, 0));   /* (a parameter of the kernel) */
+    if (L->g.list[si]->a[0] & 1) k->stnb |= 1 << k->nst;
+    k->st[k->nst] = k->epi, k->sts[k->nst] = ss, k->stg[k->nst++] = c->shape[1];
+    cw->sts[cw->nst++] = ss, x_load(&cw->p, ss, x_ci(&cw->p, 0));
+}
 /* one direct conv (and the CONVW kernel packing its weights) into L->k on: geometry dc, phase dph, the flipped taps of a data
    gradient W[tap0 - S v]; sy the node whose statistics (and, a QUANT, whose stored format: kern qo) its
    epilogue adds; Q (or null) the phases of a space-to-depth (s2d_geo) */
@@ -806,7 +828,7 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         c->out = out, c->p.prog = p, c->aux = ws;
     }
     kern *k = L->k;
-    k->kind = K_CONV, k->dmx = dmx, k->dfma = fma, k->w8 = t->a[5] == NWC_W_E4M3, k->dsp = dsp, k->wino = dir;
+    k->kind = K_CONV, k->dmx = dmx, k->dfma = fma, k->w8 = t->a[5] == NWC_W_E4M3, k->dsp = dsp, k->wino = dir, k->bd = bd;
     memcpy(k->dc, dc, sizeof k->dc);
     memcpy(k->dph, dph, sizeof k->dph);
     const int64_t ext[10] = {dc[1], dc[2], dc[4], dc[5], dc[6], dc[1], dc[3], dc[7], dc[8], dc[9]};
@@ -832,6 +854,7 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         x_load(&k->p, ms, x_ci(&k->p, 0));   /* (an argument of the kernel) */
     }
     kern *cw = &p->k[p->nk - 2];
+    if (sy != t && sy->op == OP_QUANT && sy->in[0] != t) dg_epi_setup(L, t, sy, cw);
     for (int i = 0; i < L->g.n; i++)
         if (L->stat_of[i] == sy->lix - 1) {
             add_stat(L, sy, L->g.list[i]);
@@ -944,6 +967,7 @@ static int stat_ok(const lw *L, const nt_node *t, const nt_node *y, const nt_nod
 static nt_node *stat_conv(const lw *L, nt_node *t, int depth)
 {
     if (depth > 64) return nullptr;
+    if (L->fqx[t->lix - 1]) return nullptr;   /* (a data gradient's epilogue expression: its statistics are its channel sums) */
     if (L->slot[t->lix - 1] >= 0) {   /* (a strided data gradient's phases add no statistics) */
         const nt_node *c = L->fq[t->lix - 1] ? t->in[0] : t;
         return !is_leaf(t) && (dconv_fwd(L, t) || L->fq[t->lix - 1]) && !(c->op == OP_CONV_BWD_DATA && conv_strided(c)) ? t : nullptr;
@@ -1008,6 +1032,42 @@ static void find_qsums(lw *L, int *mat, int nr, nt_node *const *roots, int backe
             (!(s->a[0] & 1) && y->shape[0] > 1 && (y->shape[2] * y->shape[3] * y->shape[4]) % 32))
             continue;
         L->qsum[i] = si, L->qsum[si] = i, mat[yi] = 0;
+    }
+}
+
+/* NWC_ACT: a stored format q whose value is elementwise in one direct data gradient c (through elementwise nodes of q's shape,
+   each read by nothing else; the value itself maybe also by find_qsums' SUM): the conv's epilogue evaluates it and stores q, so
+   neither c nor the value is written in f32 and read back (ultra's conv.cu backward-data epilogue: mask, residual, rounding).
+   Returns c, or null. NWC_NO_DGEPI=1: off */
+static nt_node *dg_walk(const lw *L, nt_node *u, const nt_node *q, int *mat, int depth)
+{
+    if (depth > 32 || is_leaf(u) || u->rank != 5 || memcmp(u->shape, q->shape, 5 * sizeof *u->shape)) return nullptr;
+    if (u->op == OP_CONV_BWD_DATA)
+        return L->g.users[u->lix - 1] == 1 && u->dt == NT_F32 && dconv_fwd(L, u) && !conv_strided(u) && !conv_fma(L, u) ? u : nullptr;
+    if (!is_elem(u->op) || (depth && L->g.users[u->lix - 1] != 1) || (depth && mat[u->lix - 1])) return nullptr;
+    nt_node *c = nullptr;
+    for (int k = 0; k < u->nin; k++) {
+        nt_node *r = dg_walk(L, u->in[k], q, mat, depth + 1);
+        if (r && c && r != c) return nullptr;
+        if (r) c = r;
+    }
+    return c;
+}
+static void find_dg_epi(lw *L, int *mat, int nr, nt_node *const *roots, int backend)
+{
+    const char *e = getenv("NWC_NO_DGEPI"), *qe = getenv("NWC_NO_QEPI"), *gm = getenv("NWC_GEMM");
+    if (backend != BK_GPU || (e && strcmp(e, "0")) || (qe && strcmp(qe, "0")) || !gm || strcmp(gm, "bf16")) return;
+    for (int i = 0; i < L->g.n; i++) {
+        nt_node *t = L->g.list[i], *y = t->nin ? t->in[0] : nullptr;
+        if (!is_qst(t) || L->fq[i] || L->sq[i] || t->rank != 5 || is_leaf(y) || !is_elem(y->op) || mat[y->lix - 1]) continue;
+        if (L->g.users[y->lix - 1] != (L->qsum[i] >= 0 ? 2 : 1)) continue;
+        int root = 0;
+        for (int r = 0; r < nr; r++) root |= roots[r] == y || roots[r] == t;
+        nt_node *c = root ? nullptr : dg_walk(L, y, t, mat, 0);
+        if (!c) continue;
+        for (int r = 0; r < nr; r++) root |= roots[r] == c;
+        if (root) continue;
+        L->fq[i] = 1, L->fqx[i] = c->lix, mat[c->lix - 1] = 0;
     }
 }
 
@@ -1417,7 +1477,7 @@ static void build_kernel(lw *L, nt_node *t, int out)
     }
     case OP_QUANT:
         if (is_qst(t) && L->fq[t->lix - 1]) {   /* the conv's epilogue stores it */
-            dconv_kernel(L, t->in[0], t);
+            dconv_kernel(L, L->fqx[t->lix - 1] ? L->g.list[L->fqx[t->lix - 1] - 1] : t->in[0], t);
             break;
         }
         if (is_qst(t)) {
@@ -1767,7 +1827,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     }
     /* a stored format (NWC_ACT) of a direct conv's output read by nothing else: the conv's epilogue quantises and stores it
        (bf16 mma; NWC_NO_QEPI=1: a kernel of its own) */
-    L.fq = calloc((size_t)n, 1);
+    L.fq = calloc((size_t)n, 1), L.fqx = calloc((size_t)n, sizeof *L.fqx);
     {
         const char *qe = getenv("NWC_NO_QEPI"), *gm = getenv("NWC_GEMM");
         const int on = backend == BK_GPU && !(qe && strcmp(qe, "0")) && gm && !strcmp(gm, "bf16");
@@ -1807,6 +1867,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         }
     }
     find_qsums(&L, mat, nr, roots, backend);
+    find_dg_epi(&L, mat, nr, roots, backend);
     recompute(&L, mat, pure);
     L.absorb = calloc((size_t)n, 1);
     stage_guard(&L, mat);
@@ -1845,7 +1906,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     p->root = calloc((size_t)nr, sizeof *p->root), p->nroot = nr;
     for (int i = 0; i < nr; i++) p->root[i] = (jroot){L.slot[roots[i]->lix - 1], kinds[i], targets ? targets[i] : nullptr};
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.sq), free(L.qsum);
+    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum);
     release(&L.g);
     roofline(p);
     nwc_plan(p);   /* the arena: temporaries, and on the GPU the inputs too (plan.c) */
