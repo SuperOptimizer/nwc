@@ -16,6 +16,9 @@ static int have_gpu(void)
     return !cudaGetDeviceCount(&n) && n > 0;
 }
 
+/* a weight in -4/16 .. 4/16 (on the e2m1 grid of any block), hashed: no period in the taps or channels */
+static float wgrid(int64_t i, int j) { return (float)((int)((((uint32_t)i + 977u * (uint32_t)j) * 2654435761u) >> 13) % 9 - 4) / 16; }
+
 /* one case: X [N][Ci][D][H][W] (a slice of a bigger input), W [Co][Ci][K]^3 with pad P; out: y, dW, dX */
 static int dcase(const char *prec, double tol, int N, int Ci, int Co, int D, int H, int Wd, int K, int P, int S)
 {
@@ -24,9 +27,10 @@ static int dcase(const char *prec, double tol, int N, int Ci, int Co, int D, int
     const int64_t oD = (D + 2 * P - K) / S + 1, oH = (H + 2 * P - K) / S + 1, oW = (Wd + 2 * P - K) / S + 1, ny = N * Co * oD * oH * oW;
     float *x = malloc(sizeof *x * nx), *w = malloc(sizeof *w * nw), *r = malloc(sizeof *r * ny);
     float *o[2];
-    /* values bf16 holds exactly, so every product is exact and the sums nearly so in either format */
+    /* values bf16 holds exactly, so every product is exact and the sums nearly so in either format; the weights on the e2m1
+       grid of any 32-channel block (NWC_ACT=mx4 rounds them so for the kind::mxf4 mma; the reference keeps them) */
     for (int64_t i = 0; i < nx; i++) x[i] = (float)(i * 37 % 17 - 8) / 8;
-    for (int64_t i = 0; i < nw; i++) w[i] = (float)(i * 13 % 11 - 5) / 16;
+    for (int64_t i = 0; i < nw; i++) w[i] = wgrid(i, 0);
     for (int64_t i = 0; i < ny; i++) r[i] = (float)(i * 7 % 9 - 4) / 4;
     const int64_t len[4] = {ny, nw, nx, ny};
     for (int pass = 0; pass < 2; pass++) {
@@ -237,7 +241,7 @@ static int fcase(const char *prec, double tol, int N, int Ci, int C1, int G, int
     for (int64_t i = 0; i < ny; i++) r[i] = (float)(i * 7 % 9 - 4) / 4;
     for (int j = 0; j < 3; j++) {
         w[j] = malloc(sizeof(float) * nw[j]);
-        for (int64_t i = 0; i < nw[j]; i++) w[j][i] = (float)((i * (13 + 2 * j)) % 11 - 5) / 16;
+        for (int64_t i = 0; i < nw[j]; i++) w[j][i] = wgrid(i, j);
     }
     for (int i = 0; i < 2 * C1; i++) gb[i] = (float)(i % 5) / 4 + (i < C1 ? 0.5f : -0.25f);
     for (int pass = 0; pass < 2; pass++) {

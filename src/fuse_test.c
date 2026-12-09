@@ -84,3 +84,32 @@ static int test_fuse_counts(void)
     return e > 1e-5 || k1 > k0 - 2 * NP;
 }
 NWC_TEST(fuse_counts);
+
+/* an elementwise tree over more tensors than a kernel's arguments hold (NWC_KSLOTS): a sum of 600 inputs and the squared norm
+   of 600 (a gradient norm over every parameter) are cut into kernels that each fit, and equal the reference */
+static int test_fuse_kslots(void)
+{
+    enum { NI = 600, E = 37 };
+    static float x[NI][E], o[2][E + 1];
+    for (int i = 0; i < NI; i++)
+        for (int j = 0; j < E; j++) x[i][j] = (float)sin(i * 0.37 + j * 0.11);
+    const int bk = env_backend();
+    for (int pass = 0; pass < 2; pass++) {
+        nwc_set_backend(pass ? bk : BK_REF);
+        nt_step_begin();
+        nt s = nt_input(NT_F32, 1, (int64_t[]){E}, x[0]), q = nt_sum_all(nt_square(s));
+        for (int i = 1; i < NI; i++) {
+            nt xi = nt_input(NT_F32, 1, (int64_t[]){E}, x[i]);
+            s = nt_add(s, xi), q = nt_add(q, nt_sum_all(nt_square(xi)));
+        }
+        nt_out(s, o[pass]), nt_out(q, o[pass] + E);
+        nt_step_end();
+        nt_free_all();
+    }
+    nwc_set_backend(bk);
+    double err = 0;
+    for (int j = 0; j <= E; j++) err = fmax(err, fabs(o[0][j] - o[1][j]) / (1 + fabs(o[0][j])));
+    printf("  max relative error %.1e\n", err);
+    return !(err < 1e-5);
+}
+NWC_TEST(fuse_kslots);

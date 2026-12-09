@@ -218,3 +218,36 @@ static int test_jit_tensorcore(void)
     return tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2);
 }
 NWC_TEST(jit_tensorcore);
+/* a GEMM of more row tiles than gridDim.y holds (65535; vwt / villawind's token x batch matmuls): the grid folded into x.
+   Integer data, so f32 and bf16 are exact; sampled rows and the last ones against the host. */
+static int test_jit_gemm_rows(void)
+{
+    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    enum { M = 9000000, K = 24, N = 20 };
+    float *a = malloc((size_t)M * K * sizeof *a), *o = malloc((size_t)M * N * sizeof *o), w[K * N];
+    for (int64_t i = 0; i < (int64_t)M * K; i++) a[i] = (float)((i * 7 + i / K * 3) % 5 - 2);
+    for (int i = 0; i < K * N; i++) w[i] = (float)(i % 7 - 3);
+    int bad = 0;
+    for (int pass = 0; pass < 2 && !bad; pass++) {
+        if (pass) setenv("NWC_GEMM", "bf16", 1);
+        nwc_set_backend(BK_GPU);
+        nt_step_begin();
+        nt_out(nt_matmul(nt_input(NT_F32, 2, (int64_t[]){M, K}, a), nt_input(NT_F32, 2, (int64_t[]){K, N}, w)), o);
+        nt_step_end();
+        nt_free_all();
+        int64_t nbad = 0;
+        for (int64_t i = 0; i < M; i += (i < M - 300 ? 997 : 1))
+            for (int j = 0; j < N; j++) {
+                double s = 0;
+                for (int q = 0; q < K; q++) s += (double)a[i * K + q] * w[q * N + j];
+                nbad += o[i * N + j] != (float)s;
+            }
+        printf("  %s: %lld wrong\n", pass ? "bf16" : "f32", (long long)nbad);
+        bad |= nbad != 0;
+    }
+    unsetenv("NWC_GEMM");
+    nwc_set_backend(BK_CPU);
+    free(a), free(o);
+    return bad;
+}
+NWC_TEST(jit_gemm_rows);

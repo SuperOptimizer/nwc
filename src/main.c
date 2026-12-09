@@ -13,8 +13,39 @@ extern const nwc_test __start_nwc_tests[], __stop_nwc_tests[];
 
 static int cmp_test(const void *a, const void *b) { return strcmp(((const nwc_test *)a)->name, ((const nwc_test *)b)->name); }
 
+/* the NWC_* environment as the run started: restored after each test (tests that set and then unset NWC_ACT, NWC_GEMM, ...
+   left the rest of an NWC_ACT=mx4 run in f32) */
+extern char **environ;
+static char **env_save(void)
+{
+    int n = 0;
+    for (char **e = environ; *e; e++) n += !strncmp(*e, "NWC_", 4);
+    char **s = calloc((size_t)n + 1, sizeof *s);
+    n = 0;
+    for (char **e = environ; *e; e++)
+        if (!strncmp(*e, "NWC_", 4)) s[n++] = strdup(*e);
+    return s;
+}
+static void env_restore(char *const *s)
+{
+    for (;;) {   /* (unsetenv edits environ: rescan after each) */
+        char **e = environ;
+        while (*e && strncmp(*e, "NWC_", 4)) e++;
+        if (!*e) break;
+        char nm[256];
+        const size_t l = strcspn(*e, "=");
+        snprintf(nm, sizeof nm, "%.*s", (int)(l < sizeof nm - 1 ? l : sizeof nm - 1), *e);
+        unsetenv(nm);
+    }
+    for (int i = 0; s[i]; i++) {
+        char *v = strchr(s[i], '=');
+        *v = 0, setenv(s[i], v + 1, 1), *v = '=';
+    }
+}
+
 static int run_tests(int argc, char **argv)
 {
+    char **env0 = env_save();
     const size_t n = (size_t)(__stop_nwc_tests - __start_nwc_tests);
     nwc_test t[n ? n : 1];
     memcpy(t, __start_nwc_tests, n * sizeof *t);
@@ -28,6 +59,7 @@ static int run_tests(int argc, char **argv)
         fflush(stdout);
         const int r = t[i].fn();
         nt_free_all();
+        env_restore(env0);
         ran++;
         if (r == NWC_SKIP) skip++, printf("  SKIP\n");
         else if (r) fail++, printf("  FAIL\n");

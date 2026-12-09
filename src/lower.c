@@ -1771,6 +1771,53 @@ static void absorb(lw *L, int *mat, int nr, nt_node *const *roots)
     free(uo), free(ul), free(fill), free(into), free(cnt), free(root);
 }
 
+/* ---- the buffers a kernel touches ----
+   A kernel's arguments are its buffers, at most NWC_KSLOTS (jit.h). An elementwise tree over hundreds of tensors (a sum of
+   every parameter's gradient norm) would fuse into one kernel reading them all: its region (what it reads through nodes
+   without buffers, absorbed roots included) is cut by giving buffers to inner elementwise / movement nodes, each the largest
+   whose own region fits, until every kernel's does. Producers first, so a cut node's region is already final. */
+enum { KG_CAP = NWC_KSLOTS - 16 };   /* (room for extra outputs, statistics, an aux buffer) */
+static int kg_bound(const lw *L, const int *mat, const nt_node *a) { return is_leaf(a) || (mat[a->lix - 1] && !(L->absorb[a->lix - 1] & 1)); }
+static int kg_walk(const lw *L, const int *mat, int *seen, int mark, const nt_node *a, int top, int *in, int *nin)
+{
+    const int i = a->lix - 1;
+    if (seen[i] == mark) return 0;
+    seen[i] = mark;
+    if (!top && kg_bound(L, mat, a)) return 1;
+    if (in && !top) in[(*nin)++] = i;
+    int c = 0;
+    for (int k = 0; k < a->nin; k++) c += kg_walk(L, mat, seen, mark, a->in[k], 0, in, nin);
+    return c;
+}
+static int kg_cut_ok(const lw *L, const nt_node *x)
+{
+    const int i = x->lix - 1;
+    return ((is_elem(x->op) && !is_kernel_op(x)) || is_move(x->op)) && !is_qst(x) && !L->sq[i] && !L->ep[i] && !L->fq[i] && L->qsum[i] < 0;
+}
+static void kslot_guard(lw *L, int *mat)
+{
+    const int n = L->g.n;
+    int *seen = calloc((size_t)n, sizeof *seen), *in = malloc((size_t)n * sizeof *in), mark = 0;
+    for (int i = 0; i < n; i++) {
+        const nt_node *t = L->g.list[i];
+        if (is_leaf(t) || !mat[i] || (L->absorb[i] & 1) || L->ep[i] < 0) continue;
+        for (;;) {
+            int nin = 0;
+            if (kg_walk(L, mat, seen, ++mark, t, 1, in, &nin) <= KG_CAP) break;
+            int best = -1, bc = 1;
+            for (int j = 0; j < nin; j++) {
+                const nt_node *x = L->g.list[in[j]];
+                if (!kg_cut_ok(L, x)) continue;
+                const int c = kg_walk(L, mat, seen, ++mark, x, 1, nullptr, nullptr);
+                if (c <= KG_CAP && c > bc) best = in[j], bc = c;
+            }
+            if (best < 0) break;   /* (nothing to cut: nwc_kslots says so) */
+            mat[best] = 1, L->absorb[best] = 0;
+        }
+    }
+    free(seen), free(in);
+}
+
 /* a direct conv stages its operand's expression a few times an element, unrolled and branch free: a stencil in it (the
    27 shifted reads of a fused trilinear upsample) made a 48 -> 16 conv at 96^3 875x its floor. Such an operand gets a
    buffer (an elementwise kernel evaluates it once) */
@@ -2035,6 +2082,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     stage_guard(&L, mat);
     absorb(&L, mat, nr, roots);
     find_epis(&L, mat, nr, roots);
+    kslot_guard(&L, mat);
     /* slots: leaves in graph order (the binding order of every run), then the buffers */
     for (int i = 0; i < n; i++) {
         nt_node *t = L.g.list[i];
