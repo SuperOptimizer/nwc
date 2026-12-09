@@ -17,6 +17,9 @@ time (the compiler the JIT calls) point elsewhere.
     make                                     # build/nwc (CLI + tests) and build/libnwc.a
     MCUDA_BACKEND=cpu build/nwc test         # all tests on the CPU (make check: same, default env)
     build/nwc test tile_infer plan_budget    # named tests only
+    build/nwc test --quick                   # the inner-loop tier (every area and emitter; ~50 s on a GPU, warm cache)
+    build/nwc test --area conv,mx            # the tests of src/conv_test.c, src/mx_test.c; --list shows areas and flags
+    scripts/testmodes.sh                     # GPU: def, NWC_ACT=fp8, NWC_ACT=mx4, NWC_GRAPHOPT=1 side by side
     make examples                            # build/examples/{tinyconv,convbench,netbench,volinfer,nets/*}
     build/examples/tinyconv 60               # a 3D conv net segmenting noisy sheets, prints the loss
 
@@ -26,7 +29,14 @@ its CPU emulator. `MCUDA_BACKEND=gpu` makes that an error.
     export LD_LIBRARY_PATH=/usr/lib/wsl/lib MCUDA_BACKEND=gpu NWC_BACKEND=gpu
     NWC_GEMM=bf16 build/examples/tinyconv 60
 
-Tests register with `NWC_TEST(name)` after `static int test_name(void)` (0 pass, `NWC_SKIP` skip) in any `*_test.c`.
+Tests register with `NWC_TEST(name)` after `static int test_name(void)` (0 pass, `NWC_SKIP` skip) in any `*_test.c`,
+or `NWC_TEST_F(name, flags)`: `NWC_T_QUICK` (in `--quick`), `NWC_T_SOLO` (runs alone), `NWC_T_TUNE` (keeps the tuner and
+the schedule search on). `nwc test` runs each test in a process of its own (own TMPDIR, process group and deadline,
+`NWC_TEST_TIMEOUT` s, default 1200), `-j N` at once (default: the cores on the CPU, 4 on the GPU; `NWC_TEST_J`), the
+longest first (`<cache>/test-times`), output printed whole in name order; others run with `NWC_TUNE=0 NWC_SEARCH=0` unless
+set. At the end: the 10 slowest tests and the time in mcc, ptxas (the precompile workers), tuning, the search and first
+runs. `-j 1` streams the output; `NWC_TEST_FORK=0` runs all in one process (a debugger). The cache (`NWC_CACHE`) can be
+shared by concurrent suites and checkouts: compiles are flock'd per key, every file written whole and renamed.
 Without a GPU, f32 direct convs keep the GEMM (mcuda's CPU run time mistranslates them; see docs/internals.md).
 
 ## API overview
