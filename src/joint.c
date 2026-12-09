@@ -310,6 +310,13 @@ static int consider(jctx *X, int g, const char *as, int sc)
     cl_add(&X->L, c);
     return X->L.n - 1;
 }
+/* a candidate of the same graph and precision was timed already */
+static int gp_timed(const jctx *X, const cand *c)
+{
+    for (int i = 0; i < X->L.n; i++)
+        if (X->L.v[i].done && X->L.v[i].g == c->g && !strcmp(X->L.v[i].as, c->as)) return 1;
+    return 0;
+}
 static int lv(char c) { return c == 'b' ? 1 : c == '8' ? 2 : c == '4' ? 3 : 0; }
 /* the A/B of a candidate's graph and precision, at any schedule: 0 not run, 1 passed, 2 failed, 3 ruled out (every site at least
    as coarse as in a precision that failed, on either graph: the rewrites are exact or nearly, the formats' error what fails) */
@@ -474,11 +481,12 @@ static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *c
                     c->as, c->model * 1e3, t * 1e3, d, ab == 2 ? " (over)" : won ? " (best)" : "");                                \
         recost(&X);                                                                                                                \
     } while (0)
-    /* 4a. the best few by the model, each (graph, precision) A/B-checked once */
+    /* 4a. the best few (graph, precision) pairs by the model, each at its best schedule by the model and A/B-checked once (the
+       schedules of the winner are 4b's) */
     while (nmeas < topk) {
         int bi = -1;
         for (int i = 0; i < X.L.n; i++)
-            if (!X.L.v[i].done && ab_known(&X, &X.L.v[i]) < 2 && (bi < 0 || X.L.v[i].model < X.L.v[bi].model)) bi = i;
+            if (!X.L.v[i].done && ab_known(&X, &X.L.v[i]) < 2 && !gp_timed(&X, &X.L.v[i]) && (bi < 0 || X.L.v[i].model < X.L.v[bi].model)) bi = i;
         if (bi < 0) break;
         if (wi >= 0 && X.L.v[bi].model > X.L.v[wi].model * 1.10) break;   /* (the model: nothing left that could win) */
         if (nwc_prec_now() - t0 + cmax > budget) break;
