@@ -220,10 +220,12 @@ where the original code exists. Run on the GPU with `NWC_BACKEND=gpu`; the defau
 | v8in | ink-8um-v8in, jeff-0846a-sub8, pherc0306b-ahn-s0/s1/s2 | InstanceNorm3d(1), trilinear to 96x256x256, ResNet3D-50 (Bottleneck 3 4 6 3), depth max per level, 2D decoder, 1x1 logit, bilinear to the tile | central 24 planes, clip 200 / 255; coverage closed by a 7x7 ellipse; tile 64 stride 21 fully inside it; gaussian-kernel blend | the v8-in trainer (training/configs/v8in.json): 0.5 Dice + 0.5 soft BCE, clip 1, AdamW 2e-5 wd 1e-6, BN on batch statistics |
 | ink9um | 11 (seed42/43, reader v2/v3/v4, argus v2/v3, rectina m4, trace v3b, dense-native, jeff) | villa vesuvius_unet_3d_stem_2d from each checkpoint's config (section 12c / 12d) | villa infer.py: central 17, robust MAD, overlap 0.5, Hann, all-zero patches skipped | the config's train.py (not reader-v4, jeff) |
 | studio | softloss-20261023, jeff-0846a-sub8 | DeepResidualUNet (3D residual encoder, depth collapse, 2D decoder) | central 16 planes, 128 windows reflect-padded, clip 200 / 255, central 96 Hann-blended at stride 64 | train_softloss.py: soft loss (BCE 0.25 smoothing + Dice, central 96, Dropout3d), AdamW 6e-5 wd .01, clip 1 |
+| canonical2um | r152-3ddec-v2-l5-epoch13 | ResNet3D-152 encoder + Decoder3DUNet (lib/ink_r152.c) | 62 planes at 2.4 um, tile 256 stride 128, forward | none: the Lightning training code is not public |
+| hecate | 2.4um, 9.6um | ResNet3D-152 + 3D U-Net with ResConvBlock3D (GN 32), per-depth logits, depth-coordinate attention collapse (9.6: a 3^3 stem, no max-pool) | 64 / 16 planes, margin, CT-support mask, uint8 maps | none: no Hecate trainer upstream |
 
-The tier-1 tests (`nwc test ink_timesformer ink_v8in ink_ink9um ink_ink9um_train ink_studio`) run shrunk nets with synthetic
-weights (`ink_synth`, a hash the fixture script shares), so they download nothing. Each checks the tiles, the maps, and three
-training steps against the SDK's own code (`scripts/inksdk_fixture.py FAMILY` regenerates `lib/ink_fixture.inc`).
+The tier-1 tests (`nwc test ink_timesformer ink_v8in ink_ink9um ink_ink9um_train ink_studio ink_canonical2um ink_hecate`) run shrunk nets with synthetic
+weights (`ink_synth`, a hash the fixture script shares), so they download nothing. Each checks the tiles, the maps, and (where
+there is a recipe) three training steps against the SDK's own code (`scripts/inksdk_fixture.py FAMILY` regenerates `lib/ink_fixture.inc`).
 Parity and speed on real checkpoints are in the branch report. f32 matches PyTorch fp32 to about 1e-6 (maps: 1 uint8 level for
 ink9um). `NWC_GEMM=bf16` is within about 5e-3 of PyTorch's native autocast, at correlation 0.9998 or better.
 
