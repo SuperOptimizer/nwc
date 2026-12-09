@@ -60,6 +60,14 @@ int64_t ink_infer(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t
 typedef struct { double step_s, host_s; int64_t tiles, steps; } ink_stats;
 ink_stats ink_last_stats(void);
 
+/* training (families with a ported recipe: ink9um): one optimiser step of the checkpoint config's recipe on x [batch][1][depth]
+   [tile][tile] (prepared tiles), labels y [batch][tile][tile] in [0, 1], mask [batch][tile][tile] (1: supervised; null: all) at
+   learning rate lr (< 0: -lr times the config's); returns the loss before the step (NAN if the family has no recipe) */
+double ink_train_step(ink_model *, const float *x, const float *y, const float *mask, double lr);
+/* the pipeline's prepared tile at (y0, x0) of a surface volume, direction INK_FORWARD / INK_REVERSE, into out [depth][tile]
+   [tile]: 1, 0 if the pipeline skips it (no scan), -1 if the family has no such hook or the volume is too thin */
+int ink_prepare_tile(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, float *out);
+
 #ifdef __cplusplus
 }
 #endif

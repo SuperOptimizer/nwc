@@ -18,6 +18,8 @@ typedef struct {
     nt (*forward)(ink_model *, nt x);
     void (*loaded)(ink_model *);                  /* after the checkpoint (derived tables) */
     int64_t (*infer)(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid);
+    double (*train)(ink_model *, const float *x, const float *y, const float *mask, double lr);   /* one step (may be null) */
+    int (*prepare)(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, float *out);
 } ink_ops;
 extern const ink_ops ink_timesformer_ops, ink_v8in_ops, ink_ink9um_ops;
 
@@ -28,6 +30,7 @@ nt ink_P1(int64_t n, double init, const char *fmt, ...);
 nt ink_find(const char *name);   /* a registered tensor, or null */
 void ink_reg_reset(void);
 int64_t ink_reg_count(void);
+int ink_reg_params(nt *p, const char **names);   /* the trainable tensors (p, names may be null): their count */
 
 /* layers in torch's layouts; pre is the module's name ("backbone.layer1.0.conv1") */
 nt ink_chanv(nt v, int rank);                                                   /* [C] -> [1][C][1..] */

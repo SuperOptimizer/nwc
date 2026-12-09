@@ -46,7 +46,7 @@ const char *ink_family_name(ink_family f) { return f >= 0 && f < INK_NFAM ? FAMN
 static const ink_ops *OPS[INK_NFAM] = {[INK_TIMESFORMER] = &ink_timesformer_ops, [INK_V8IN] = &ink_v8in_ops, [INK_INK9UM] = &ink_ink9um_ops};
 
 /* ---- parameter registry ---- */
-static struct { nt p; char *name; } *REG;
+static struct { nt p; char *name; int state; } *REG;
 static int NREG, CREG;
 static int64_t NPAR;
 
@@ -70,7 +70,7 @@ static nt vP(int rank, const int64_t *sh, double init, int state, const char *fm
     if (init > 0) nt_init_normal(p, init, (uint64_t)NREG + 1);
     else if (init < 0) nt_init_uniform(p, -init, -init, 0);
     if (NREG == CREG) REG = realloc(REG, sizeof *REG * (size_t)(CREG = CREG ? 2 * CREG : 512));
-    REG[NREG].p = p, REG[NREG].name = strdup(nm), NREG++;
+    REG[NREG].p = p, REG[NREG].name = strdup(nm), REG[NREG].state = state, NREG++;
     NPAR += nt_numel(p);
     return p;
 }
@@ -96,6 +96,17 @@ void ink_reg_reset(void)
     free(REG), REG = nullptr, NREG = CREG = 0, NPAR = 0;
 }
 int64_t ink_reg_count(void) { return NPAR; }
+int ink_reg_params(nt *p, const char **names)
+{
+    int n = 0;
+    for (int i = 0; i < NREG; i++)
+        if (!REG[i].state) {
+            if (p) p[n] = REG[i].p;
+            if (names) names[n] = REG[i].name;
+            n++;
+        }
+    return n;
+}
 
 /* ---- layers ---- */
 nt ink_chanv(nt v, int rank)
@@ -297,4 +308,16 @@ int64_t ink_infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_
     const int64_t r = OPS[m->p->fam]->infer(m, vol, D, H, W, dir, fwd, rev, valid);
     ST.host_s = ink_now() - t0 - ST.step_s;
     return r;
+}
+
+double ink_train_step(ink_model *m, const float *x, const float *y, const float *mask, double lr)
+{
+    const ink_ops *o = OPS[m->p->fam];
+    if (!o->train) { fprintf(stderr, "ink: no training recipe for the %s family\n", ink_family_name(m->p->fam)); return NAN; }
+    return o->train(m, x, y, mask, lr);
+}
+int ink_prepare_tile(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, float *out)
+{
+    const ink_ops *o = OPS[m->p->fam];
+    return o->prepare ? o->prepare(m, vol, D, H, W, dir, y0, x0, out) : -1;
 }

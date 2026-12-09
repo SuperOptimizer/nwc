@@ -12,7 +12,16 @@
        --ref DIR           compare with DIR's forward.f32 / reverse.f32 (the SDK's maps, tools: inksdk_ref.py)
        --tiles DIR         instead of the pipeline: the net on DIR/tiles_x.f32 ([n][depth][tile][tile], prepared) against
                            DIR/tiles_y.f32 ([n][tile][tile] probabilities)
-       --bench N           run the pipeline N more times, report the fastest */
+       --bench N           run the pipeline N more times, report the fastest
+     build/examples/inksdk train PROFILE [--models DIR | --ckpt PATH] (--vol F D H W | --zarr ..) --labels F [options]
+       the checkpoint config's training recipe (families with one: ink9um), forward-direction tiles of the volume at random
+       positions (seed 1), prepared as the pipeline prepares them:
+       --labels FILE       uint8 [H][W]: ink where > 127
+       --mask FILE         uint8 [H][W]: supervised where nonzero (default everywhere)
+       --steps N           optimiser steps (default 100), --batch N tiles a step
+       --lr X --warmup N   peak learning rate (default the config's), warmup steps then cosine to 0 over the steps
+                           (train.py's diffusers_cosine_warmup; default warmup steps / 10)
+       --save PATH         the trained tensors as safetensors (state-dict names) */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,7 +70,7 @@ static void compare(const char *what, const float *a, const float *b, int64_t n)
 
 int main(int argc, char **argv)
 {
-    if (argc < 2 || (!strcmp(argv[1], "run") && argc < 3)) {
+    if (argc < 2 || ((!strcmp(argv[1], "run") || !strcmp(argv[1], "train")) && argc < 3)) {
         fprintf(stderr, "usage: inksdk list | run PROFILE [--models DIR | --ckpt PATH] (--vol F D H W | --zarr P --box z y x d h w)\n"
                         "       [--dir f|r|b] [--batch N] [--out DIR] [--ref DIR] [--tiles DIR] [--bench N]\n");
         return 2;
@@ -78,7 +87,9 @@ int main(int argc, char **argv)
     if (!p) { fprintf(stderr, "inksdk: unknown profile %s (inksdk list)\n", argv[2]); return 2; }
     const char *models = nullptr, *ckpt = nullptr, *volf = nullptr, *zarr = nullptr, *out = nullptr, *ref = nullptr, *tiles = nullptr;
     int64_t D = 0, H = 0, W = 0, box[6] = {0};
-    int dir = p->direction, batch = 0, bench = 0;
+    int dir = p->direction, batch = 0, bench = 0, steps = 100, warmup = -1;
+    const char *labf = nullptr, *maskf = nullptr, *save = nullptr;
+    double lr = 0;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--models") && i + 1 < argc) models = argv[++i];
         else if (!strcmp(argv[i], "--ckpt") && i + 1 < argc) ckpt = argv[++i];
@@ -94,6 +105,12 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--ref") && i + 1 < argc) ref = argv[++i];
         else if (!strcmp(argv[i], "--tiles") && i + 1 < argc) tiles = argv[++i];
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--labels") && i + 1 < argc) labf = argv[++i];
+        else if (!strcmp(argv[i], "--mask") && i + 1 < argc) maskf = argv[++i];
+        else if (!strcmp(argv[i], "--steps") && i + 1 < argc) steps = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--warmup") && i + 1 < argc) warmup = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--lr") && i + 1 < argc) lr = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--save") && i + 1 < argc) save = argv[++i];
         else { fprintf(stderr, "inksdk: unknown option %s\n", argv[i]); return 2; }
     }
     char cpath[1024];
@@ -136,6 +153,47 @@ int main(int argc, char **argv)
     } else {
         fprintf(stderr, "inksdk: no volume (--vol or --zarr)\n");
         return 2;
+    }
+    if (!strcmp(argv[1], "train")) {
+        int64_t ll = 0, lm = 0;
+        uint8_t *lab = labf ? readall(labf, &ll) : nullptr, *msk = maskf ? readall(maskf, &lm) : nullptr;
+        if (!lab || ll != H * W || (maskf && (!msk || lm != H * W))) { fprintf(stderr, "inksdk: --labels / --mask: uint8 [%lld][%lld]\n", (long long)H, (long long)W); return 2; }
+        const int64_t B = ink_model_batch(m), T = p->tile, tv = (int64_t)p->depth * T * T;
+        float *x = malloc(sizeof(float) * (size_t)(B * tv)), *y = malloc(sizeof(float) * (size_t)(B * T * T)), *mk = malloc(sizeof(float) * (size_t)(B * T * T));
+        uint64_t rng = 1;
+        if (warmup < 0) warmup = steps / 10;
+        const double t1 = ink_now();
+        double first = NAN, last = NAN;
+        for (int st = 0; st < steps; st++) {
+            for (int64_t b = 0; b < B; b++) {
+                int64_t y0 = 0, x0 = 0;
+                for (int tries = 0; tries < 1000; tries++) {
+                    rng ^= rng << 13, rng ^= rng >> 7, rng ^= rng << 17;
+                    y0 = H > T ? (int64_t)(rng % (uint64_t)(H - T + 1)) : 0, x0 = W > T ? (int64_t)((rng >> 32) % (uint64_t)(W - T + 1)) : 0;
+                    const int r = ink_prepare_tile(m, vol, D, H, W, INK_FORWARD, y0, x0, x + b * tv);
+                    if (r < 0) { fprintf(stderr, "inksdk: %s: no tile preparation for training\n", p->id); return 1; }
+                    if (r) break;
+                }
+                for (int64_t i = 0; i < T; i++)
+                    for (int64_t j = 0; j < T; j++) {
+                        const int64_t o = b * T * T + i * T + j, yy = y0 + i, xx = x0 + j, in = yy < H && xx < W;
+                        y[o] = in && lab[yy * W + xx] > 127;
+                        mk[o] = in && (!msk || msk[yy * W + xx]);
+                    }
+            }
+            const double f = st < warmup ? (double)st / (warmup > 1 ? warmup : 1)
+                                         : 0.5 * (1 + cos(M_PI * (double)(st - warmup) / (double)(steps - warmup > 1 ? steps - warmup : 1)));
+            const double l = ink_train_step(m, x, y, mk, lr > 0 ? f * lr : -f);
+            if (isnan(l)) return 1;
+            if (st == 0) first = l;
+            last = l;
+            if (st % 10 == 0 || st == steps - 1) printf("inksdk: step %d loss %.5f\n", st, l);
+        }
+        printf("inksdk: train %s: %d steps of %lld tiles, loss %.5f -> %.5f, %.2f s (%.1f tiles/s)\n", p->id, steps, (long long)B, first, last,
+               ink_now() - t1, (double)(steps * B) / (ink_now() - t1));
+        if (save && nt_save_safetensors(save)) { fprintf(stderr, "inksdk: cannot write %s\n", save); return 1; }
+        ink_model_free(m);
+        return 0;
     }
     float *fwd = calloc((size_t)(H * W), sizeof(float)), *rev = calloc((size_t)(H * W), sizeof(float));
     uint8_t *valid = calloc((size_t)(H * W), 1);

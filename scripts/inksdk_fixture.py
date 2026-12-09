@@ -153,5 +153,30 @@ with torch.no_grad():
                         "1", "--amp-dtype", "bf16", "--no-compile", "--num-workers", "0"], check=True, env=env, capture_output=True)
         emit("INK9_MAP_F", _read_map(work / "ink.tif"))
         emit("INK9_MAP_R", _read_map(work / "ink_reverse.tif"))
+        # training (train.py's step, fp32, constant lr): its loss (create_loss_from_config), clip_grad_norm_, vesuvius
+        # create_optimizer; 3 steps on the 2 tiles, labels synth("y") > 0.5, supervised where synth("mask") > 0.2
+        from koine_machines.training.loss.losses import create_loss_from_config
+        from vesuvius.models.training.optimizers import create_optimizer
+        tc = dict(cfg, optimizer="sgd", learning_rate=0.01, weight_decay=3e-5, grad_clip=1.0,
+                  loss={"bce_label_smoothing": 0.5, "dice_label_smoothing": 0.0})
+        loss_fn = create_loss_from_config(tc)
+        opt = create_optimizer({"name": "sgd", "learning_rate": 0.01, "weight_decay": 3e-5, "betas": (0.9, 0.999), "momentum": 0.99,
+                                "nesterov": True}, m)
+        x = tiles(17, 128)
+        y = torch.from_numpy((synth_array("y", 2 * 128 * 128) > 0.5).astype(np.float32).reshape(2, 1, 128, 128))
+        mk = torch.from_numpy((synth_array("mask", 2 * 128 * 128) > 0.2).astype(np.float32).reshape(2, 1, 128, 128))
+        losses = []
+        with torch.enable_grad():
+            m.train()
+            for _ in range(3):
+                l = loss_fn(m(x)["ink"].float(), torch.cat([y, 1 - mk], dim=1))
+                l = l[0] if isinstance(l, tuple) else l
+                losses.append(float(l))
+                l.backward()
+                torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
+                opt.step(); opt.zero_grad(set_to_none=True)
+        m.eval()
+        print("static const double INK9_TRAIN_LOSS[3] = {" + ", ".join(f"{v:.9g}" for v in losses) + "};")
+        emit("INK9_TRAIN_TILES", m(x)["ink"].sigmoid())
     else:
         raise SystemExit(f"no fixture for {a.family}")

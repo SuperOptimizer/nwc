@@ -28,9 +28,16 @@
 
 enum { NORM_ROBUST, NORM_DIV255, NORM_CLIP200 };
 enum { MAXS = 8 };
+enum { OPT_SGD, OPT_ADAMW };
 typedef struct {
     int tile, depth, stem, ns, norm;
     int feat[MAXS], blocks[MAXS], dconv[MAXS], stride[MAXS];
+    /* the training recipe (koine_machines/training/train.py): optimiser, LabelSmoothedDCAndBCELoss weights; why not, if not */
+    int opt, nesterov, logits;
+    double lr, wd, mom, beta1, beta2, eps, clip, bce_ls, w_ce, w_dice;
+    char notrain[96];
+    nt *buf;   /* optimiser state per trainable tensor: momentum / Adam m, v */
+    int64_t t;
 } cfg9;
 
 /* ---- the config's JSON: a value by key path, arrays of numbers (flattened) ---- */
@@ -90,8 +97,17 @@ static int jis(const char *v, const char *s)   /* v is the string s */
     return !strncmp(v + 1, s, n) && v[1 + n] == '"';
 }
 
-/* arch (tests): {stem channels, stages n, features x n, blocks x n}; decoder 1 conv a stage, strides 1 then 2 */
-static const cfg9 AUTO = {128, 17, 16, 6, NORM_ROBUST, {32, 64, 128, 256, 320, 320}, {1, 3, 4, 6, 6, 6}, {1, 1, 1, 1, 1}, {1, 2, 2, 2, 2, 2}};
+static int jdbl(const char *v, double *out)   /* a number (null / other values: unchanged, 0) */
+{
+    if (!v || !(isdigit((unsigned char)*(v = jws(v))) || *v == '-' || *v == '.')) return 0;
+    *out = strtod(v, nullptr);
+    return 1;
+}
+
+/* arch (tests): {stem channels, stages n, features x n, blocks x n}; decoder 1 conv a stage, strides 1 then 2. The recipe
+   without a checkpoint: scrollprize seed42's (sgd lr 0.01 momentum 0.99 nesterov, wd 3e-5, clip 1, bce smoothing 0.5) */
+static const cfg9 AUTO = {128, 17, 16, 6, NORM_ROBUST, {32, 64, 128, 256, 320, 320}, {1, 3, 4, 6, 6, 6}, {1, 1, 1, 1, 1}, {1, 2, 2, 2, 2, 2},
+                          OPT_SGD, 1, 0, 0.01, 3e-5, 0.99, 0.9, 0.999, 1e-8, 1.0, 0.5, 1.0, 0.25, "", nullptr, 0};
 static int open9(ink_model *m, const char *ckpt)
 {
     cfg9 *c = malloc(sizeof *c);
@@ -149,6 +165,23 @@ static int open9(ink_model *m, const char *ckpt)
     }
     const char *in = jkey(j, "image_normalization"), *nm = in && *jws(in) == '{' ? jkey(in, "mode") : in;
     c->norm = jis(nm, "divide") || jis(nm, "divide_255") ? NORM_DIV255 : jis(nm, "clip_divide") ? NORM_CLIP200 : NORM_ROBUST;
+    /* the training recipe: train.py's optimiser (create_optimizer: sgd momentum 0.99 nesterov, or adamw), grad_clip, the
+       default loss term (LabelSmoothedDCAndBCELoss, dice 0.25, ce 1) */
+    const char *op = jkey(j, "optimizer");
+    c->opt = !op || jis(op, "sgd") ? OPT_SGD : jis(op, "adamw") ? OPT_ADAMW : -1;
+    if (c->opt < 0) snprintf(c->notrain, sizeof c->notrain, "optimizer %.30s", op);
+    jdbl(jkey(j, "learning_rate"), &c->lr), jdbl(jkey(j, "weight_decay"), &c->wd), jdbl(jkey(j, "optimizer_momentum"), &c->mom);
+    const char *nv = jkey(j, "optimizer_nesterov");
+    if (nv && *jws(nv) == 'f') c->nesterov = 0;
+    c->clip = 0;
+    jdbl(jkey(j, "grad_clip"), &c->clip);
+    const char *lc = jkey(j, "loss");
+    if (jkey(lc, "terms")) snprintf(c->notrain, sizeof c->notrain, "a loss.terms list (not the default LabelSmoothedDCAndBCELoss)");
+    c->bce_ls = 0;
+    jdbl(jkey(j, "bce_label_smoothing"), &c->bce_ls), jdbl(jkey(lc, "bce_label_smoothing"), &c->bce_ls);
+    jdbl(jkey(lc, "dice_weight"), &c->w_dice), jdbl(jkey(lc, "ce_weight"), &c->w_ce);
+    double dls = 0;
+    if (jdbl(jkey(lc, "dice_label_smoothing"), &dls) && dls != 0) snprintf(c->notrain, sizeof c->notrain, "dice label smoothing");
     free(j);
     if (c->tile != m->p->tile || c->depth != m->p->depth) {
         fprintf(stderr, "ink: %s: the checkpoint's tile %d x depth %d, the profile's %d x %d\n", ckpt, c->tile, c->depth, m->p->tile, m->p->depth);
@@ -221,7 +254,9 @@ static nt forward(ink_model *m, nt x)
         }
         lr = u;
     }
-    nt p = nt_sigmoid(ink_conv(lr, "network.task_heads.ink", 1, (int[]){1, 1}, nullptr, nullptr, 1));
+    nt z = ink_conv(lr, "network.task_heads.ink", 1, (int[]){1, 1}, nullptr, nullptr, 1);
+    if (c->logits) return z;   /* training: [B][1][T][T] logits */
+    nt p = nt_sigmoid(z);
     if (nt_dim(p, 2) != T) p = nt_upsample_linear(p, (int64_t[]){T, T}, 0);   /* logits_to_probabilities */
     return ink_rs(p, 3, B, T, T);
 }
@@ -302,6 +337,34 @@ static void robust(const uint8_t *u, int64_t n, float *out)
     for (int64_t i = 0; i < n; i++) out[i] = lut[u[i]];
 }
 
+/* the patch at (y0, x0), direction d (1 forward, 2 reverse) as OmeZarrBlockDataset prepares it, into out [depth][tile][tile]
+   (raw: scratch of that size); 0 if its raw values are all 0 (skipped upstream) */
+static int prep9(const cfg9 *c, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int d, int64_t y0, int64_t x0, uint8_t *raw, float *out)
+{
+    const int T = c->tile, ND = c->depth;
+    const int64_t tv = (int64_t)ND * T * T, z0 = D / 2 - ND / 2, vh = H - y0 < T ? H - y0 : T, vw = W - x0 < T ? W - x0 : T;
+    memset(raw, 0, (size_t)tv);
+    int any = 0;
+    for (int z = 0; z < ND; z++) {
+        const int64_t zz = d == 2 ? z0 + ND - 1 - z : z0 + z;
+        for (int64_t y = 0; y < vh; y++)
+            for (int64_t x = 0; x < vw; x++) any |= raw[((int64_t)z * T + y) * T + x] = vol[(zz * H + y0 + y) * W + x0 + x];
+    }
+    if (!any) return 0;
+    if (c->norm == NORM_ROBUST) robust(raw, tv, out);
+    else
+        for (int64_t i = 0; i < tv; i++) out[i] = (float)(c->norm == NORM_CLIP200 && raw[i] > 200 ? 200 : raw[i]) * (float)(1.0 / 255.0);
+    return 1;
+}
+static int prepare9(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, float *out)
+{
+    const cfg9 *c = m->cfg;
+    if (D < c->depth) return -1;
+    uint8_t *raw = malloc((size_t)c->depth * (size_t)c->tile * (size_t)c->tile);
+    const int r = prep9(c, vol, D, H, W, dir == INK_REVERSE ? 2 : 1, y0, x0, raw, out);
+    free(raw);
+    return r;
+}
 static int positions(int64_t len, int tile, int stride, int64_t *pos)   /* _sliding_positions_1d */
 {
     if (len <= tile) return pos[0] = 0, 1;
@@ -315,7 +378,6 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
     const cfg9 *c = m->cfg;
     const int T = c->tile, ND = c->depth, st = (int)lround(T * 0.5) > 1 ? (int)lround(T * 0.5) : 1;
     if (D < ND) { fprintf(stderr, "ink: %s needs %d layers, the volume has %lld\n", m->p->id, ND, (long long)D); return -1; }
-    const int64_t z0 = D / 2 - ND / 2;
     int64_t *py = malloc(sizeof(int64_t) * (size_t)(H / st + 3)), *px = malloc(sizeof(int64_t) * (size_t)(W / st + 3));
     const int ny = positions(H, T, st, py), nx = positions(W, T, st, px);
     /* the Hann importance map */
@@ -337,19 +399,8 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
         int64_t k = 0;
         for (int64_t b = 0; b <= (int64_t)ny * nx; b++) {
             if (b < (int64_t)ny * nx) {
-                const int64_t y0 = py[b / nx], x0 = px[b % nx], vh = H - y0 < T ? H - y0 : T, vw = W - x0 < T ? W - x0 : T;
-                memset(raw, 0, (size_t)tv);
-                int any = 0;
-                for (int z = 0; z < ND; z++) {
-                    const int64_t zz = d == 2 ? z0 + ND - 1 - z : z0 + z;
-                    for (int64_t y = 0; y < vh; y++)
-                        for (int64_t x = 0; x < vw; x++) any |= raw[((int64_t)z * T + y) * T + x] = vol[(zz * H + y0 + y) * W + x0 + x];
-                }
-                if (!any) continue;
-                float *xi = xin + k * tv;
-                if (c->norm == NORM_ROBUST) robust(raw, tv, xi);
-                else
-                    for (int64_t i = 0; i < tv; i++) xi[i] = (float)(c->norm == NORM_CLIP200 && raw[i] > 200 ? 200 : raw[i]) * (float)(1.0 / 255.0);
+                const int64_t y0 = py[b / nx], x0 = px[b % nx];
+                if (!prep9(c, vol, D, H, W, d, y0, x0, raw, xin + k * tv)) continue;
                 by[k] = y0, bx[k] = x0, k++;
                 if (k < chunk) continue;
             }
@@ -378,4 +429,75 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
     return ran;
 }
 
-const ink_ops ink_ink9um_ops = {open9, forward, nullptr, infer};
+/* ---- one training step: train.py's (fp32; no autocast / grad scaler), the 2D "flat" mode's loss on the logits:
+   LabelSmoothedDCAndBCELoss = w_ce sum(BCEWithLogits(z, y (1 - s) + s / 2) mask) / max(sum mask, 1e-8)
+   - w_dice mean over samples of (2 sum(p y mask) + 1) / max(sum(y mask) + sum(p mask) + 1, 1e-8), p = sigmoid(z);
+   clip_grad_norm_(grad_clip); SGD (momentum, dampening 0, nesterov, weight decay added to the gradient) or AdamW ---- */
+static double train9(ink_model *m, const float *x, const float *y, const float *mask, double lr)
+{
+    cfg9 *c = m->cfg;
+    if (c->notrain[0]) { fprintf(stderr, "ink: %s: training not ported: %s\n", m->p->id, c->notrain); return NAN; }
+    const int64_t B = m->batch, T = c->tile;
+    const int n = ink_reg_params(nullptr, nullptr);
+    nt *P = malloc(sizeof(nt) * (size_t)n), *G = malloc(sizeof(nt) * (size_t)n);
+    const char **nm = malloc(sizeof(char *) * (size_t)n);
+    ink_reg_params(P, nm);
+    const int nb = c->opt == OPT_ADAMW ? 2 : 1;
+    c->t++;
+    const float sc[3] = {(float)(lr >= 0 ? lr : -lr * c->lr), (float)(1 - pow(c->beta1, (double)c->t)), (float)(1 - pow(c->beta2, (double)c->t))};
+    float L = NAN;
+    nt_step_begin();
+    if (!c->buf) {
+        c->buf = malloc(sizeof(nt) * (size_t)(n * nb));
+        for (int i = 0; i < n; i++)
+            for (int k = 0; k < nb; k++) {
+                char b[300];
+                int64_t sh[NT_MAXDIM];
+                for (int a = 0; a < nt_rank(P[i]); a++) sh[a] = nt_dim(P[i], a);
+                snprintf(b, sizeof b, "opt.%s.%s", k ? "v" : "m", nm[i]);
+                c->buf[i * nb + k] = nt_state(b, nt_rank(P[i]), sh);
+            }
+    }
+    nt xi = nt_input(NT_F32, 5, (int64_t[]){B, 1, c->depth, T, T}, x), yt = nt_input(NT_F32, 4, (int64_t[]){B, 1, T, T}, y);
+    nt mk = mask ? nt_input(NT_F32, 4, (int64_t[]){B, 1, T, T}, mask) : nt_full(NT_F32, 4, (int64_t[]){B, 1, T, T}, 1);
+    nt s = nt_input(NT_F32, 1, (int64_t[]){3}, sc), lrt = ink_sl(s, 0, 0, 1), c1 = ink_sl(s, 0, 1, 2), c2 = ink_sl(s, 0, 2, 3);
+    c->logits = 1;
+    nt z = forward(m, xi);
+    c->logits = 0;
+    nt ts = nt_adds(nt_muls(yt, 1 - c->bce_ls), 0.5 * c->bce_ls);
+    nt bce = nt_add(nt_sub(nt_relu(z), nt_mul(z, ts)), nt_log(nt_adds(nt_exp(nt_neg(nt_abs(z))), 1)));
+    nt ce = nt_div(nt_sum_all(nt_mul(bce, mk)), nt_clamp(nt_sum_all(mk), 1e-8, HUGE_VAL));
+    nt p = nt_sigmoid(z), ym = nt_mul(yt, mk);
+    const unsigned hw = 1u << 2 | 1u << 3;
+    nt I = nt_sum(nt_mul(p, ym), hw, 0), Ps = nt_sum(nt_mul(p, mk), hw, 0), Gs = nt_sum(ym, hw, 0);
+    nt dc = nt_mean_all(nt_div(nt_adds(nt_muls(I, 2), 1), nt_clamp(nt_adds(nt_add(Gs, Ps), 1), 1e-8, HUGE_VAL)));
+    nt loss = nt_sub(nt_muls(ce, c->w_ce), nt_muls(dc, c->w_dice));
+    nt_out(loss, &L);
+    nt_grad(loss, n, P, G);
+    nt coef = nt_const(1);
+    if (c->clip > 0) {
+        nt sq = nt_sum_all(nt_square(G[0]));
+        for (int i = 1; i < n; i++) sq = nt_add(sq, nt_sum_all(nt_square(G[i])));
+        coef = nt_clamp(nt_muls(nt_recip(nt_adds(nt_sqrt(sq), 1e-6)), c->clip), -HUGE_VAL, 1);
+    }
+    for (int i = 0; i < n; i++) {
+        nt g = nt_mul(G[i], coef), w = P[i], mb = c->buf[i * nb];
+        if (c->opt == OPT_SGD) {
+            nt d = c->wd ? nt_add(g, nt_muls(w, c->wd)) : g;
+            nt b = nt_add(nt_muls(mb, c->mom), d);   /* torch's first buffer is the gradient: mb starts at 0 */
+            nt u = c->nesterov ? nt_add(d, nt_muls(b, c->mom)) : b;
+            nt_assign(w, nt_sub(w, nt_mul(u, lrt))), nt_assign(mb, b);
+        } else {
+            nt vb = c->buf[i * nb + 1];
+            nt w1 = nt_sub(w, nt_mul(w, nt_muls(lrt, c->wd)));   /* decoupled decay */
+            nt m1 = nt_add(nt_muls(mb, c->beta1), nt_muls(g, 1 - c->beta1)), v1 = nt_add(nt_muls(vb, c->beta2), nt_muls(nt_square(g), 1 - c->beta2));
+            nt den = nt_adds(nt_div(nt_sqrt(v1), nt_sqrt(c2)), c->eps);
+            nt_assign(w, nt_sub(w1, nt_div(nt_mul(m1, nt_div(lrt, c1)), den))), nt_assign(mb, m1), nt_assign(vb, v1);
+        }
+    }
+    nt_step_end();
+    free(P), free(G), free(nm);
+    return L;
+}
+
+const ink_ops ink_ink9um_ops = {open9, forward, nullptr, infer, train9, prepare9};
