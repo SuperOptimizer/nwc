@@ -1441,7 +1441,7 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
     for (int s = 0; s < l->ns; s++) args[s] = &B[l->sl[s]];
     const int e = __mcuda_launch(p->kmod[i], l->name, l->grid, l->block, l->shm, stream, args);
     if (e)
-        nwc_fail("launch %s: CUDA error %d (%s), grid %u %u %u, block %u %u %u, %zu bytes shared", l->name, e, cudaGetErrorString((cudaError_t)e),
+        nwc_fail("launch %s (kind %d): CUDA error %d (%s), grid %u %u %u, block %u %u %u, %zu bytes shared", l->name, p->k[i].kind, e, cudaGetErrorString((cudaError_t)e),
                  l->grid[0], l->grid[1], l->grid[2], l->block[0], l->block[1], l->block[2], l->shm);
 }
 
