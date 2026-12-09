@@ -281,3 +281,131 @@ static int test_jit_tc5conv(void)
     return tc5conv_case("bf16", 72, 2e-2) | tc5conv_case("fp8", 96, 2e-2);
 }
 NWC_TEST_F(jit_tc5conv, NWC_T_PLAIN);   /* (it sets NWC_ACT itself) */
+
+/* The tcgen05 conv against an exact reference: operands the stored format holds exactly (NWC_ACT_AT=in: each conv operand
+   stored by a kernel of its own, the outputs f32), so the quantisation is the identity and a scalar f64 conv of the host
+   values is the answer. mx: every 32-value block (along the channels of a voxel; along either channel axis of a weight tap,
+   for the data gradient's transposed blocks) holds the format's largest value times its power of two, so its scale is exact.
+   The loss sum(y U) makes the data gradient conv(U, W^T) and the weight gradient U x X, of exact operands too. Each output
+   is checked against its f64 value within 1e-5 of the sum of its terms' magnitudes (f32 accumulation). */
+enum { XE_N = 1, XE_D = 6, XE_H = 7, XE_W = 9, XE_V = XE_D * XE_H * XE_W };
+static double xe_grid(const char *act, uint64_t h)   /* a value of the format's grid, below its largest */
+{
+    static const double e2[] = {0, 0.5, 1, 1.5, 2, 3, 4};
+    const double sg = h >> 63 ? -1 : 1;
+    if (!strcmp(act, "mx4")) return sg * e2[h % 7];
+    if (!strcmp(act, "fp8")) {   /* e4m3: 1.m (3 bits) x 2^e, e -6..7 (below 448) */
+        const int e = (int)(h % 14) - 6, m = (int)(h >> 8 & 7);
+        return sg * ldexp(1 + m / 8.0, e);
+    }
+    return sg * ldexp(1 + (double)(h >> 16 & 127) / 128, (int)(h % 9) - 4);   /* bf16 */
+}
+static double xe_max(const char *act) { return !strcmp(act, "mx4") ? 6 : !strcmp(act, "fp8") ? 448 : 3; }
+static uint64_t xe_h(uint64_t a, uint64_t b) { return nwc_hash(a * 0x9e3779b97f4a7c15ull + b, 0x5151) * 0xbf58476d1ce4e5b9ull; }
+static int tc5exact_case(const char *act, int Ci, int Co)
+{
+    const int64_t nx = (int64_t)XE_N * Ci * XE_V, nw = (int64_t)Co * Ci * 27, ny = (int64_t)XE_N * Co * XE_V;
+    float *x = malloc(sizeof(float) * (size_t)nx), *w = malloc(sizeof(float) * (size_t)nw), *u = malloc(sizeof(float) * (size_t)ny);
+    float *y = malloc(sizeof(float) * (size_t)ny), *gx = malloc(sizeof(float) * (size_t)nx), *gw = malloc(sizeof(float) * (size_t)nw);
+    const double mx = xe_max(act);
+    /* x, u: voxel p's channel c in block c / 32 of scale 2^(k), channel c % 32 == 0 the largest */
+    for (int c = 0; c < Ci; c++)
+        for (int p = 0; p < XE_V; p++) {
+            const uint64_t h = xe_h(1, (uint64_t)c * XE_V + p), hb = xe_h(2, (uint64_t)(c / 32) * XE_V + p);
+            x[(int64_t)c * XE_V + p] = (float)ldexp(c % 32 ? xe_grid(act, h) : (h >> 63 ? -mx : mx), (int)(hb % 5) - 3);
+        }
+    for (int c = 0; c < Co; c++)
+        for (int p = 0; p < XE_V; p++) {
+            const uint64_t h = xe_h(3, (uint64_t)c * XE_V + p), hb = xe_h(4, (uint64_t)(c / 32) * XE_V + p);
+            u[(int64_t)c * XE_V + p] = (float)ldexp(c % 32 ? xe_grid(act, h) : (h >> 63 ? -mx : mx), (int)(hb % 5) - 3);
+        }
+    /* w: the 32 x 32 tile (co / 32, ci / 32, tap) of one scale, its diagonal the largest */
+    for (int o = 0; o < Co; o++)
+        for (int c = 0; c < Ci; c++)
+            for (int t = 0; t < 27; t++) {
+                const uint64_t h = xe_h(5, ((uint64_t)o * Ci + c) * 27 + t), hb = xe_h(6, ((uint64_t)(o / 32) * Ci + c / 32) * 27 + t);
+                w[((int64_t)o * Ci + c) * 27 + t] = (float)ldexp(o % 32 == c % 32 ? (h >> 63 ? -mx : mx) : xe_grid(act, h), (int)(hb % 5) - 6);
+            }
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_ACT", act, 1), setenv("NWC_ACT_AT", "in", 1), setenv("NWC_DCONV_ANY", "1", 1);
+    setenv("NWC_TC5", "1", 1);
+    nwc_set_backend(BK_GPU);
+    nt W = nt_param("w", 5, (int64_t[]){Co, Ci, 3, 3, 3});
+    nt_param_set(W, w);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){XE_N, Ci, XE_D, XE_H, XE_W}, x), U = nt_input(NT_F32, 5, (int64_t[]){XE_N, Co, XE_D, XE_H, XE_W}, u);
+    nt Y = nt_conv(X, W, nullptr, (int[]){1, 1, 1}, nullptr, 1), g[2];
+    nt_grad(nt_sum_all(nt_mul(Y, U)), 2, (nt[]){X, W}, g);
+    nt_out(Y, y), nt_out(g[0], gx), nt_out(g[1], gw);
+    nt_step_end();
+    nt_free_all();
+    unsetenv("NWC_TC5"), unsetenv("NWC_ACT"), unsetenv("NWC_ACT_AT"), unsetenv("NWC_GEMM"), unsetenv("NWC_DCONV_ANY");
+    nwc_set_backend(BK_CPU);
+    /* the f64 sums: y[o][q] = sum w[o][c][t] x[c][q + t - 1]; gx[c][i] = sum w[o][c][t] u[o][i - t + 1]; gw[o][c][t] = sum u[o][q] x[c][q + t - 1] */
+    double we[3] = {0}, wr[3] = {0};
+    int bad = 0;
+    for (int o = 0; o < Co; o++)
+        for (int z = 0; z < XE_D; z++)
+            for (int yy = 0; yy < XE_H; yy++)
+                for (int xx = 0; xx < XE_W; xx++) {
+                    double sy = 0, ay = 0;
+                    for (int t = 0; t < 27; t++) {
+                        const int iz = z + t / 9 - 1, iy = yy + t / 3 % 3 - 1, ix = xx + t % 3 - 1;
+                        if (iz < 0 || iz >= XE_D || iy < 0 || iy >= XE_H || ix < 0 || ix >= XE_W) continue;
+                        for (int c = 0; c < Ci; c++) {
+                            const double v = (double)w[((int64_t)o * Ci + c) * 27 + t] * x[(int64_t)c * XE_V + (iz * XE_H + iy) * XE_W + ix];
+                            sy += v, ay += fabs(v);
+                        }
+                    }
+                    const double e = fabs(y[(int64_t)o * XE_V + (z * XE_H + yy) * XE_W + xx] - sy) / (ay + 1e-30);
+                    we[0] = e > we[0] ? e : we[0];
+                }
+    for (int c = 0; c < Ci; c++)
+        for (int z = 0; z < XE_D; z++)
+            for (int yy = 0; yy < XE_H; yy++)
+                for (int xx = 0; xx < XE_W; xx++) {
+                    double s = 0, a = 0;
+                    for (int t = 0; t < 27; t++) {
+                        const int oz = z - t / 9 + 1, oy = yy - t / 3 % 3 + 1, ox = xx - t % 3 + 1;
+                        if (oz < 0 || oz >= XE_D || oy < 0 || oy >= XE_H || ox < 0 || ox >= XE_W) continue;
+                        for (int o = 0; o < Co; o++) {
+                            const double v = (double)w[((int64_t)o * Ci + c) * 27 + t] * u[(int64_t)o * XE_V + (oz * XE_H + oy) * XE_W + ox];
+                            s += v, a += fabs(v);
+                        }
+                    }
+                    const double e = fabs(gx[(int64_t)c * XE_V + (z * XE_H + yy) * XE_W + xx] - s) / (a + 1e-30);
+                    we[1] = e > we[1] ? e : we[1];
+                }
+    for (int o = 0; o < Co; o++)
+        for (int c = 0; c < Ci; c++)
+            for (int t = 0; t < 27; t++) {
+                double s = 0, a = 0;
+                for (int z = 0; z < XE_D; z++)
+                    for (int yy = 0; yy < XE_H; yy++)
+                        for (int xx = 0; xx < XE_W; xx++) {
+                            const int iz = z + t / 9 - 1, iy = yy + t / 3 % 3 - 1, ix = xx + t % 3 - 1;
+                            if (iz < 0 || iz >= XE_D || iy < 0 || iy >= XE_H || ix < 0 || ix >= XE_W) continue;
+                            const double v = (double)u[(int64_t)o * XE_V + (z * XE_H + yy) * XE_W + xx] * x[(int64_t)c * XE_V + (iz * XE_H + iy) * XE_W + ix];
+                            s += v, a += fabs(v);
+                        }
+                const double e = fabs(gw[((int64_t)o * Ci + c) * 27 + t] - s) / (a + 1e-30);
+                we[2] = e > we[2] ? e : we[2];
+            }
+    const char *what[3] = {"conv", "data grad", "weight grad"};
+    for (int i = 0; i < 3; i++) {
+        (void)wr;
+        const int ok = we[i] <= 1e-5;
+        printf("  %-4s %3d -> %-3d %-11s max error / sum |terms| %.1e %s\n", act, Ci, Co, what[i], we[i], ok ? "ok" : "FAIL");
+        bad |= !ok;
+    }
+    free(x), free(w), free(u), free(y), free(gx), free(gw);
+    return bad;
+}
+static int test_jit_tc5exact(void)
+{
+    if (!have_gpu() || !nwc_gpu_has(GPU_TC5)) return printf("  no sm_100a / sm_103a GPU\n"), NWC_SKIP;
+    const char *f4 = getenv("NWC_TC5F4");
+    int r = tc5exact_case("bf16", 64, 96) | tc5exact_case("fp8", 64, 96);
+    if (f4 && !strcmp(f4, "1")) r |= tc5exact_case("mx4", 64, 96);   /* (kind::mxf4: off by default, conv_cu.c t5_elig) */
+    return r;
+}
+NWC_TEST_F(jit_tc5exact, NWC_T_PLAIN);   /* (it sets NWC_ACT itself) */
