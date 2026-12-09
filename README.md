@@ -30,13 +30,15 @@ its CPU emulator. `MCUDA_BACKEND=gpu` makes that an error.
     NWC_GEMM=bf16 build/examples/tinyconv 60
 
 Tests register with `NWC_TEST(name)` after `static int test_name(void)` (0 pass, `NWC_SKIP` skip) in any `*_test.c`,
-or `NWC_TEST_F(name, flags)`: `NWC_T_QUICK` (in `--quick`), `NWC_T_SOLO` (runs alone), `NWC_T_TUNE` (keeps the tuner and
-the schedule search on). `nwc test` runs each test in a process of its own (own TMPDIR, process group and deadline,
+or `NWC_TEST_F(name, flags)`: `NWC_T_QUICK` (in `--quick`), `NWC_T_SOLO` (runs alone), `NWC_T_TUNE` (keeps the tuner,
+the schedule search and the precompile workers on), `NWC_T_PLAIN` (runs with `NWC_ACT*` and `NWC_GRAPHOPT` unset: f32
+tolerances). `nwc test` runs each test in a process of its own (own TMPDIR, process group and deadline,
 `NWC_TEST_TIMEOUT` s, default 1200), `-j N` at once (default: the cores on the CPU, 4 on the GPU; `NWC_TEST_J`), the
 longest first (`<cache>/test-times`), output printed whole in name order; others run with `NWC_TUNE=0 NWC_SEARCH=0` unless
-set. At the end: the 10 slowest tests and the time in mcc, ptxas (the precompile workers), tuning, the search and first
+set, and without precompile workers (`NWC_TEST_JIT_PROCS`, default 0: a test's kernels compile faster at first launch). At the end: the 10 slowest tests and the time in mcc, ptxas (the precompile workers), tuning, the search and first
 runs. `-j 1` streams the output; `NWC_TEST_FORK=0` runs all in one process (a debugger). The cache (`NWC_CACHE`) can be
-shared by concurrent suites and checkouts: compiles are flock'd per key, every file written whole and renamed.
+shared by concurrent suites, checkouts and machines with the same mcc (keyed by its bytes, not its path): compiles are
+flock'd per key, every file written whole and renamed.
 Without a GPU, f32 direct convs keep the GEMM (mcuda's CPU run time mistranslates them; see docs/internals.md).
 
 ## API overview
