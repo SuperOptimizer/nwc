@@ -6,7 +6,7 @@
 /* ---- scalar expressions (expr.c) ---- */
 typedef enum { TY_F, TY_I } xty;   /* float (a real), int64 (integers, indices, 0 / 1 truth values) */
 typedef enum { X_CF, X_CI, X_VAR, X_LOAD, X_UN, X_BIN, X_SEL, X_CAST, X_RAND, X_QUANT } xkind;
-typedef enum { U_NEG, U_EXP, U_LOG, U_SQRT, U_RECIP, U_RELU, U_SIGMOID, U_TANH, U_ABS, U_SIN, U_COS, U_FLOOR } xun;
+typedef enum { U_NEG, U_EXP, U_LOG, U_SQRT, U_RECIP, U_RELU, U_SIGMOID, U_TANH, U_ABS, U_SIN, U_COS, U_FLOOR, U_ERF } xun;
 typedef enum { B_ADD, B_SUB, B_MUL, B_DIV, B_MOD, B_MAX, B_MIN, B_LT, B_EQ, B_AND } xbin;   /* integer DIV / MOD floor */
 
 typedef struct {
@@ -252,6 +252,7 @@ void nwc_attn_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *sm
 
 /* emit.c, for conv_cu.c: the statements of the subexpression at root (names t<id>, variables v<i>) */
 char *nwc_cu_sub(const kern *, int root, int ind);
+enum { NWC_KSLOTS = 256 };   /* the most buffers a kernel touches (callers' int sl[NWC_KSLOTS]) */
 int nwc_kslots(const jprog *, const kern *, int *s);
 
 /* cc.c: compile source text through the cache; returns the path of the built artefact (.so or .ptx), malloc'd */

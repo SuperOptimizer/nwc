@@ -76,7 +76,8 @@ static void back(nt_node *t, nt g)
     case OP_ABS: acc(x, nt_where(nt_lt(x, nt_const(0)), nt_neg(g), g)); break;
     case OP_SIN: acc(x, nt_mul(g, nt_cos(x))); break;
     case OP_COS: acc(x, nt_neg(nt_mul(g, nt_sin(x)))); break;
-    case OP_CAST: case OP_QUANT: acc(x, g); break;   /* quantisation: straight through */
+    case OP_ERF: acc(x, nt_mul(g, nt_muls(nt_exp(nt_neg(nt_square(x))), 1.1283791670955126))); break;   /* 2 / sqrt(pi) e^-x^2 */
+    case OP_CAST: case OP_QUANT: if (!(t->op == OP_CAST && t->a[0] == 1)) acc(x, g); break;   /* quantisation: straight through */
     case OP_ADD: acc(x, g), acc(y, g); break;
     case OP_SUB: acc(x, g), acc(y, nt_neg(g)); break;
     case OP_MUL:
@@ -191,7 +192,8 @@ void nt_grad(nt loss, int n, const nt *wrt, nt *g)
     for (int i = 0; i < n; i++) wrt[i]->gneed = 1;
     qsort(list, nl, sizeof *list, by_id_desc);
     for (size_t i = nl; i-- > 0;)   /* forward order: a node needs a gradient when one of its inputs does */
-        for (int k = 0; k < list[i]->nin; k++) list[i]->gneed |= list[i]->in[k]->gneed;
+        if (!(list[i]->op == OP_CAST && list[i]->a[0] == 1))   /* nt_detach: no gradient through it */
+            for (int k = 0; k < list[i]->nin; k++) list[i]->gneed |= list[i]->in[k]->gneed;
     loss->gacc = nt_full(NT_F32, loss->rank, loss->shape, 1.0);
     for (size_t i = 0; i < nl; i++) {
         nt_node *t = list[i];

@@ -3,9 +3,7 @@
      stats_*; and plain inputs), a loss over all of them (a block reduction split over blocks: emit.c), a long-K product (GEMM
      split-K) and the norms' affine gradients: two runs of the same step give the same bits.
    - norm_variance: a group norm of values with mean 1e3 and std 1 (input, and a conv's output plus 1e3) against a double
-     computation from the same values, element by element.
-   - adamw_big: AdamW on a parameter of 2^22+ elements (the GPU's unrolled map, which stores the moments as further outputs: they
-     went unwritten, the next step read whatever the arena held there: NaN losses in vesuvius_ps128 / fiber) against the CPU. */
+     computation from the same values, element by element. (AdamW on a 2^22-element parameter, the NaN-at-step-2 regression: lib/train_test.c adamw_big.) */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -157,41 +155,3 @@ static int test_norm_variance(void)
 }
 NWC_TEST(norm_variance);
 
-/* AdamW, 3 steps on [2048][2049] (past the unrolled map's 2^22) and a small parameter, GPU against CPU */
-static void adamw_run(int backend, float *out)
-{
-    nwc_set_backend(backend);
-    const int64_t R = 2048, C = 2049, n = R * C;
-    nt P[2] = {nt_param("big", 2, (int64_t[]){R, C}), nt_param("small", 1, (int64_t[]){C})};
-    nt_init_uniform(P[0], -1, 1, 1), nt_init_uniform(P[1], -1, 1, 2);
-    nt_opt o;
-    nt_opt_init(&o, NT_ADAMW, 2, P);
-    o.lr = 1e-2;
-    float *t = malloc((size_t)n * 4);
-    for (int s = 0; s < 3; s++) {
-        for (int64_t i = 0; i < n; i++) t[i] = (float)sin((double)(i + 7 * s) * 0.001);
-        nt_step_begin();
-        nt d = nt_sub(nt_add(P[0], P[1]), nt_input(NT_F32, 2, (int64_t[]){R, C}, t)), g[2];
-        nt_grad(nt_mean_all(nt_square(d)), 2, P, g);
-        nt_opt_step(&o, g);
-        nt_step_end();
-    }
-    nt_param_get(P[0], out), nt_param_get(P[1], out + n);
-    nt_opt_free(&o);
-    nt_free_all();
-    free(t);
-    nwc_set_backend(BK_CPU);
-}
-static int test_adamw_big(void)
-{
-    if (!gpu_here()) return printf("  no GPU\n"), NWC_SKIP;
-    const int64_t n = 2048 * 2049 + 2049;
-    float *a = malloc((size_t)n * 4), *b = malloc((size_t)n * 4);
-    adamw_run(BK_CPU, a), adamw_run(BK_GPU, b);
-    double e = 0;
-    for (int64_t i = 0; i < n; i++) e = isfinite(b[i]) ? fmax(e, fabs(a[i] - b[i])) : INFINITY;
-    printf("  parameters after 3 steps, gpu vs cpu: max diff %.2e\n", e);
-    free(a), free(b);
-    return !(e < 1e-4);
-}
-NWC_TEST(adamw_big);

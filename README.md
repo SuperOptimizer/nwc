@@ -47,7 +47,7 @@ All in `include/nt.h` unless noted; read its comments for signatures.
 | losses | `nt_mse`, `nt_cross_entropy`, `nt_dice_loss`, `nt_soft_bce_dice`, `nt_wind4_loss`, `nt_count_loss`, `nt_phase_pair_loss`, `nt_phase_shift_loss`, `nt_phase_density_loss`, `nt_shift_huber`, and their target builders (`nt_phasor_targets`, `nt_unwrap_targets`) |
 | augmentation | `nt_aug(x, labels, seed, &cfg, &labels_out)`: flips, permutes, affine, elastic, intensity, noise; labels follow (`lib/aug.c`) |
 | data (`nt_data.h`) | local zarr v2/v3 rank-3 arrays (raw, zstd, blosc, zlib/gzip, volcomp, crc32c; v3 sharding): `nt_arr_open/read/input`, a read's chunks decoded on threads into an LRU cache (`nt_arr_cache`); `nt_sampler_*` keeps N slots of random mask-centred crops filled by a thread pool, deterministic in (seed, crop index); `nt_zarr_write` |
-| checkpoints | `nt_save` / `nt_load` (nwc's format) and `nt_save_safetensors` / `nt_load_safetensors`, by tensor name; `_opt` forms also keep the optimiser state |
+| checkpoints | `nt_save` / `nt_load` (nwc's format) and `nt_save_safetensors` / `nt_load_safetensors`, by tensor name; `_opt` forms also keep the optimiser state; `nt_load_pt(path, key, strip)` reads a PyTorch `.pt` (zip + pickle, natively) by state-dict name |
 | inference | `nt_infer_volume(net, ctx, &opts)` runs a net over a zarr or host volume tile by tile (below); `nt_net_field` is the analysis alone |
 | sparsity | `nt_infer_volume` options `mask_zarr` (a pyramid level) / `mask` + `mask_dilate`, `skip_below`, `empty`, `batch`, `grid`, `block`: tiles placed over the mask's occupied region only (empty space unread and unrun), batches of tiles a step, block-sparse convs inside tiles; `nt_sparse_begin(mask, block, base)` / `nt_sparse_end`, `nt_block_mask`: every 3D conv's output masked by a block mask, the direct conv skipping inactive tiles ([docs/internals.md](docs/internals.md#spatial-sparsity)); `examples/sparsevol` measures it on a real volume |
 | memory | `nt_set_vram(bytes)` / `NWC_VRAM`; `nt_mem_last()` |
@@ -295,7 +295,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `src/prec.c` | the precision search (`NWC_PREC`) |
 | `lib/` | `nn.c` layers and norms, `attn.c`, `optim.c`, `losses.c`, `aug.c`, `data.c` (zarr, sampler), `ops.c`; `*_test.c` tests |
 | `src/*_test.c`, `lib/*_test.c` | the tests (`build/nwc test`) |
-| `examples/` | `tinyconv`, `convbench`, `netbench`, `volinfer`, `ultra_train` (ultra's ink training on its real samples, [docs/ultra-compare.md](docs/ultra-compare.md)); `nets/<net>.c` the Vesuvius nets on random data (`build/examples/nets/<net> train\|infer [steps] [patch]`, or `volume` over a real volume); `sparsevol` (spatial sparsity on real volumes) |
+| `examples/` | `tinyconv`, `convbench`, `netbench`, `volinfer`, `ultra_train` (ultra's ink training on its real samples, [docs/ultra-compare.md](docs/ultra-compare.md)); `nets/<net>.c` the Vesuvius nets on random data (`build/examples/nets/<net> train\|infer [steps] [patch]`, or `volume` over a real volume); `sparsevol` (spatial sparsity on real volumes); `winding` (scrollprize/winding_surface_model from its PyTorch checkpoint: inference on a 192^3 cube and its joint training step, matched against PyTorch) |
 | `scripts/perfcheck.sh` | perf regression check |
 | `scripts/launch.sh` | `nwc launch`: a multi-node run over ssh / RunPod |
 | `docs/` | `nets.md`, `netperf.md`, `convbench.md`, `graphopt.md`, `internals.md`, `perf-baseline.txt` |

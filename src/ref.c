@@ -108,6 +108,7 @@ static double un(nwc_op op, double x)
     case OP_SIN: return sin(x);
     case OP_COS: return cos(x);
     case OP_FLOOR: return floor(x);
+    case OP_ERF: return erf(x);
     default: nwc_fail("un: %s", nwc_op_name[op]);
     }
 }
@@ -261,7 +262,7 @@ static void eval(nt_node *t)
     case OP_ARANGE: for (int64_t i = 0; i < n; i++) o[i] = (double)i; break;
     case OP_RAND: for (int64_t i = 0; i < n; i++) o[i] = (double)(nwc_hash((uint64_t)t->a[0], (uint64_t)i) >> 11) * 0x1p-53; break;
     case OP_NEG: case OP_EXP: case OP_LOG: case OP_SQRT: case OP_RECIP: case OP_RELU: case OP_SIGMOID: case OP_TANH: case OP_ABS:
-    case OP_SIN: case OP_COS: case OP_FLOOR:
+    case OP_SIN: case OP_COS: case OP_FLOOR: case OP_ERF:
         for (int64_t i = 0; i < n; i++) o[i] = un(t->op, xv[i]);
         break;
     case OP_CAST: for (int64_t i = 0; i < n; i++) o[i] = cast(xv[i], t->dt); break;

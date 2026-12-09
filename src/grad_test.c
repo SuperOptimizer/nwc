@@ -72,8 +72,8 @@ static int check(const char *name, build_fn f, int np, const int64_t (*shapes)[N
 static nt f_unary(const nt *p)
 {
     nt x = p[0];
-    return nt_concat(9, (nt[]){nt_exp(x), nt_neg(x), nt_sigmoid(x), nt_tanh(x), nt_sin(x), nt_cos(x), nt_gelu(x), nt_silu(x),
-                               nt_relu(nt_adds(x, 0.05))}, 0);
+    return nt_concat(11, (nt[]){nt_exp(x), nt_neg(x), nt_sigmoid(x), nt_tanh(x), nt_sin(x), nt_cos(x), nt_gelu(x), nt_silu(x),
+                                nt_relu(nt_adds(x, 0.05)), nt_erf(x), nt_gelu_erf(x)}, 0);
 }
 static nt f_positive(const nt *p) { nt x = p[0]; return nt_concat(4, (nt[]){nt_log(x), nt_sqrt(x), nt_recip(x), nt_pows(x, 1.7)}, 0); }
 static nt f_binary(const nt *p)
@@ -121,6 +121,18 @@ static nt f_norms(const nt *p)
     return nt_concat(2, (nt[]){nt_reshape(ln, 1, (int64_t[]){24}), nt_reshape(gn, 1, (int64_t[]){24})}, 0);
 }
 static nt f_attn(const nt *p) { return nt_attention(p[0], p[1], p[2], nullptr); }
+static nt f_grid(const nt *p)   /* vol [1][2][3][4][5], grid [1][6][3] scaled past the edges */
+{
+    nt g = nt_muls(p[1], 1.2);
+    return nt_concat(3, (nt[]){nt_grid_sample(p[0], g, 1, NT_PAD_ZEROS), nt_grid_sample(p[0], g, 0, NT_PAD_ZEROS),
+                               nt_grid_sample(p[0], g, 0, NT_PAD_BORDER)}, 2);
+}
+static nt f_compass(const nt *p)   /* x [1][2][1 + 6][4], radii [2][2], angles [2][2][2]: a 1 x 2 x 3 grid after one prefix token */
+{
+    float c[18];
+    nt_rope_grid_coords(c, 1, 2, 3);
+    return nt_rope_compass(p[0], nt_muls(p[1], 3), p[2], c, 6, 1);
+}
 static nt f_softmax(const nt *p) { return nt_concat(2, (nt[]){nt_softmax(p[0], 0), nt_log_softmax(p[0], 1)}, 1); }
 static nt f_mse(const nt *p) { return nt_reshape(nt_mse(p[0], p[1]), 1, (int64_t[]){1}); }
 
@@ -182,6 +194,8 @@ static int test_grad(void)
     bad |= check("cross_entropy", f_ce, 1, (const int64_t[][9]){S2(4, 3)}, 0);
     bad |= check("norms", f_norms, 3, (const int64_t[][9]){S3(2, 3, 4), S1(4), S1(4)}, 0);
     bad |= check("attention", f_attn, 3, (const int64_t[][9]){S3(2, 3, 4), S3(2, 5, 4), S3(2, 5, 2)}, 0);
+    bad |= check("grid_sample", f_grid, 2, (const int64_t[][9]){S5(1, 2, 3, 4, 5), S3(1, 6, 3)}, 0);
+    bad |= check("rope_compass", f_compass, 3, (const int64_t[][9]){S4(1, 2, 7, 4), S2(2, 2), S3(2, 2, 2)}, 0);
     bad |= check("softmax", f_softmax, 1, (const int64_t[][9]){S2(3, 4)}, 0);
     bad |= check("mse", f_mse, 2, (const int64_t[][9]){S2(3, 4), S2(3, 4)}, 0);
     bad |= check("unfold", f_unfold, 1, (const int64_t[][9]){S4(1, 2, 4, 5)}, 0);
@@ -214,6 +228,8 @@ static const jcase cases[] = {
     {"cross_entropy", f_ce, 1, {S2(4, 3)}, 0},
     {"norms", f_norms, 3, {S3(2, 3, 4), S1(4), S1(4)}, 0},
     {"attention", f_attn, 3, {S3(2, 3, 4), S3(2, 5, 4), S3(2, 5, 2)}, 0},
+    {"grid_sample", f_grid, 2, {S5(1, 2, 3, 4, 5), S3(1, 6, 3)}, 0},
+    {"rope_compass", f_compass, 3, {S4(1, 2, 7, 4), S2(2, 2), S3(2, 2, 2)}, 0},
     {"softmax", f_softmax, 1, {S2(3, 4)}, 0},
     {"mse", f_mse, 2, {S2(3, 4), S2(3, 4)}, 0},
     {"unfold", f_unfold, 1, {S4(1, 2, 4, 5)}, 0},
@@ -282,3 +298,29 @@ static int test_jit_gpu(void)
     return jit_vs_ref(BK_GPU);
 }
 NWC_TEST(jit_gpu);
+
+/* nt_detach: d/dx sum(x detach(x) + detach(x)^2) is x (the detached factors are constants), on the reference and the backend */
+static int test_detach(void)
+{
+    const int was = nwc_backend();
+    int bad = 0;
+    for (int b = 0; b < 2; b++) {
+        nwc_set_backend(b ? was : BK_REF);
+        nt x = nt_param("x", 1, (int64_t[]){5});
+        nt_init_uniform(x, -1, 1, 3);
+        float xv[5], gv[5], yv[5];
+        nt_param_get(x, xv);
+        nt_step_begin();
+        nt d = nt_detach(x), g;
+        nt y = nt_add(nt_mul(x, d), nt_square(d));
+        nt_grad(nt_sum_all(y), 1, &x, &g);
+        nt_out(g, gv), nt_out(y, yv);
+        nt_step_end();
+        for (int i = 0; i < 5; i++) bad |= fabsf(gv[i] - xv[i]) > 1e-6f || fabsf(yv[i] - 2 * xv[i] * xv[i]) > 1e-6f;
+        nt_free_all();
+    }
+    nwc_set_backend(was);
+    printf("  %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+NWC_TEST(detach);
