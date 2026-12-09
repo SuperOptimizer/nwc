@@ -499,6 +499,10 @@ static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *c
     } while (0)
     /* 4a. the best few (graph, precision) pairs by the model, each at its best schedule by the model and A/B-checked once (the
        schedules of the winner are 4b's) */
+    for (int g = 1; g < X.ng; g++) {   /* each rewritten graph at f32 (no A/B to fail: what graphopt alone would be timed on) */
+        const int gi = consider(&X, g, ref, 0);
+        if (gi >= 0 && !X.L.v[gi].done && nwc_prec_now() - t0 + cmax <= budget) TRY(gi, "graph");
+    }
     while (nmeas < topk) {
         int bi = -1;
         for (int i = 0; i < X.L.n; i++)

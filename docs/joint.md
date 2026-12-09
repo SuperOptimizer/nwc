@@ -28,15 +28,16 @@ reuses), `src/joint.h`.
    in 0.4-0.5 s); a program whose arena would not fit next to what the device holds is dropped.
 4. **Validation on the device**: the f32 reference is built, timed and timed kernel by kernel, and runs prec.c's A/B
    reference (two runs of `NWC_PREC_STEPS` steps, the tolerance from their agreement). Then, best model cost first, up to
-   `NWC_JOINT_TOPK` (4) candidates are built (cached kernel tiles, as prec.c's trials) and timed, each kernel timed too; after
+   `NWC_JOINT_TOPK` (4) distinct (graph, precision) pairs, each at its best schedule by the model, are built (cached kernel tiles, as prec.c's trials) and timed, each kernel timed too; after
    each the model is recalibrated and every remaining candidate re-costed. A candidate 3% faster than the best so far runs
    the A/B (prec.c's test, unchanged: each output averaged over the last half of the steps within `NWC_PREC_TOL` relative of
-   f32's, or twice f32's own deviation). A (graph, precision) is A/B-checked once whatever its schedule; a precision whose
-   every site is at least as coarse as one that failed is ruled out without a run. Stops when the model says no candidate
+   f32's, or twice f32's own deviation), against the f32 step of the candidate's own graph (run once per graph, as prec.c
+   on the graph graphopt chose: what the check bounds is the precisions, the rewrites being exact up to rounding). A (graph, precision) is A/B-checked once whatever its schedule; a precision whose
+   every site is at least as coarse as one that failed on the same graph is ruled out without a run. Stops when the model says no candidate
    left can beat the best by more than 10% of its cost.
-5. **Schedule refinement**: from the winner, one schedule bit at a time, on the device, skipping those the model puts more
-   than 10% above it (two rounds). This is where the schedule search of the sequential pipeline would run; here it starts
-   from the model's best and builds only the plausible ones.
+5. **Schedule refinement**: from the winner, one schedule bit at a time, on the device: the first round times every bit
+   (as the sequential schedule search does: the model ranks schedules worst, Winograd against direct convolution above
+   all), the second only those the model puts within 10% of the winner. This replaces the sequential schedule search.
 6. **Cache**: the choice (graph, precision string, schedule) per graph key, knobs and device in `<cache>/joint` (the rewrite
    beside it as graphopt's plan file), and per graph fingerprint in memory. Later steps replay it; the program is lowered under
    its schedule (`nwc_sched_force`, NWC_SEARCH not run) and the tuner tunes the winner's kernels as usual.
