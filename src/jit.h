@@ -248,6 +248,7 @@ int64_t nwc_conv_wgq_bytes(const kern *);   /* the mxf4 weight gradient's CONVW:
 int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weights' elements and type */
 /* attn_cu.c: the flash-attention kernels on the tensor cores (NWC_GEMM=bf16), their launch shape */
 int nwc_attn_tc(const kern *);                                  /* 0: the scalar kernel of emit.c */
+int nwc_attn_simt(const kern *);                                /* the f32 tiled forward (attn_cu.c) */
 int nwc_attn_f8(const kern *);                                  /* the fp8 forward kernel */
 char *nwc_emit_cu_attn(const jprog *, int ki);
 void nwc_attn_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem);

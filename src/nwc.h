@@ -116,7 +116,7 @@ int nwc_conv_direct(const nt_node *conv);   /* an OP_CONV of a direct conv's sha
 /* softmax(q k^T / sqrt D + mask) v as one OP_ATTN node (q [.., Sq, D], k [.., Sk, D], v [.., Sk, Dv], batch axes broadcast;
    mask additive, broadcast to [.., Sq, Sk], or null; causal: key j <= query i; win > 0: |i - j| < win) */
 nt nwc_attention(nt q, nt k, nt v, nt mask, int causal, int64_t win);
-int nwc_attn_fused(nt q, nt v);   /* nt_attention takes nwc_attention: NWC_ATTN=1, or the GPU with NWC_GEMM=bf16 (NWC_ATTN=0: never) */
+int nwc_attn_fused(nt q, nt v);   /* nt_attention takes nwc_attention: NWC_ATTN=1, or the GPU with NWC_GEMM=bf16 or 2^26 scores or more (NWC_ATTN=0: never) */
 nt nwc_attn_bwd(const nt_node *f, nt dO);
 nt nwc_quant_store(nt x, int fmt, uint64_t seed);
 /* NWC_PREC=search (prec.c): each place NWC_ACT would store a tensor is a site (its OP_QUANT's a[4] = the site's number from

@@ -959,7 +959,11 @@ int nwc_attn_fused(nt q, nt v)
     if (e && !strcmp(e, "0")) return 0;
     if (nt_dim(q, -1) > 128 || nt_dim(v, -1) > 128 || q->rank < 2) return 0;
     if (e && !strcmp(e, "1")) return 1;
-    return nwc_backend() == BK_GPU && g && !strcmp(g, "bf16");
+    if (nwc_backend() != BK_GPU) return 0;
+    /* f32: the tiled forward (attn_cu.c) once the composite's scores would be big (dinovol at 192^3: 13829^2 x 10 heads, 7.6 GB) */
+    int64_t sc = nt_dim(q, -2) * nt_dim(v, -2);
+    for (int d = 0; d < q->rank - 2; d++) sc *= q->shape[d];
+    return (g && !strcmp(g, "bf16")) || sc >= (int64_t)1 << 26;
 }
 
 nt nwc_attention(nt q, nt k, nt v, nt mask, int causal, int64_t win)

@@ -952,7 +952,7 @@ static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
         return;
     }
     if (k->kind == K_ATTN) {
-        if (nwc_attn_tc(k)) {
+        if (nwc_attn_tc(k) || nwc_attn_simt(k)) {
             char *s = nwc_emit_cu_attn(p, ki);
             sb(b, "%s", s);
             free(s);
