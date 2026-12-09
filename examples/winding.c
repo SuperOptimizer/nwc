@@ -20,7 +20,7 @@
    local normals (radii 16 / 6 / 3, caps 24 / 8 / 3).
 
    The sheets come from the source's discover_windings_in_cube (a host-side clustering of the band, normal, embedding and
-   phase, not ported) or a file; the training step uses band_normal_loss (exact) and a reduced surface_decoder_loss (decomposed
+   phase: discover(), --discover) or a file; the training step uses band_normal_loss (exact) and a reduced surface_decoder_loss (decomposed
    normal / tangent vertex loss and BCE + Dice validity on every refinement step, without the curvature / tail / closest-point
    / grid-regularisation terms), with the config's per-group AdamW learning rates.
 
@@ -28,7 +28,8 @@
        --ref DIR      input ct.u8 (192^3), sheets.f32 (M x 45: anchor zyx, frame 3x3, phi, emb 32), targets for train;
                       outputs are compared with DIR's *.f32 (ref_winding.py) and written to --out
        --zarr PATH --zyx Z Y X   read the cube from a zarr instead
-       --weights model|ema --steps N --out DIR --bench N (timed steps) */
+       --weights model|ema --steps N --out DIR --bench N (timed steps)
+       --discover N   the sheets from discover_windings_in_cube on this run's own encoder outputs (at most N, 0 its default) */
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -703,6 +704,201 @@ static void compare(const char *ref, const char *name, const float *a, int64_t n
     printf("\n");
     free(r);
 }
+/* ---- discover_windings_in_cube (atlas_surface/geometry.py), on the host: the band's voxels clustered by embedding and phase into
+   sheets, each an anchor (the member nearest the members' centroid), a canonical frame from the mean normal near it, the
+   members' median phase and mean embedding; then a dedup by support and the sheets in phase order. Its defaults for a cube of
+   160^3 or more (band 0.5, border 0, phase tol 0.42, embedding cos 0.5, 80 voxels, 48000 candidates); torch's histc, lower
+   median and first-index argmax / argmin. ---- */
+static void unit3(const double *v, double *o)
+{
+    const double n = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]), d = n > 1e-6 ? n : 1e-6;
+    for (int i = 0; i < 3; i++) o[i] = v[i] / d;
+}
+static void canonical_frame(const double *nz, float *fr)   /* canonical_frame_torch: rows t_u, t_v, n (zyx) */
+{
+    double n[3], tv[3], tu[3], c[3];
+    unit3(nz, n);
+    int mi = 0;
+    for (int i = 1; i < 3; i++)
+        if (fabs((float)n[i]) > fabs((float)n[mi])) mi = i;
+    if (n[mi] < 0)
+        for (int i = 0; i < 3; i++) n[i] = -n[i];
+    const double ref[3] = {fabs(n[0]) < 0.85 ? 1 : 0, fabs(n[0]) < 0.85 ? 0 : 1, 0}, rn = ref[0] * n[0] + ref[1] * n[1] + ref[2] * n[2];
+    for (int i = 0; i < 3; i++) c[i] = ref[i] - rn * n[i];
+    unit3(c, tv);
+    c[0] = tv[1] * n[2] - tv[2] * n[1], c[1] = tv[2] * n[0] - tv[0] * n[2], c[2] = tv[0] * n[1] - tv[1] * n[0];
+    unit3(c, tu);
+    for (int i = 0; i < 3; i++) fr[i] = (float)tu[i], fr[3 + i] = (float)tv[i], fr[6 + i] = (float)n[i];
+}
+static int cmpf(const void *a, const void *b) { const float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
+static float median_of(const float *v, const int *idx, int n, float *tmp)   /* torch.median: the lower middle */
+{
+    for (int i = 0; i < n; i++) tmp[i] = v[idx[i]];
+    qsort(tmp, (size_t)n, sizeof *tmp, cmpf);
+    return tmp[(n - 1) / 2];
+}
+typedef struct { float s[45]; int64_t nvox; } wsheet;   /* anchor zyx, frame 3 x 3, phi, emb 32 (sheets.f32's row) */
+static int cmp_nvox(const void *a, const void *b) { const wsheet *x = a, *y = b; return (y->nvox > x->nvox) - (y->nvox < x->nvox); }
+static int cmp_phi(const void *a, const void *b) { const wsheet *x = a, *y = b; return (x->s[12] > y->s[12]) - (x->s[12] < y->s[12]); }
+/* band logits [V], normal x y z [3][V], embedding [EDIM][V], phase [V] of an S^3 cube -> sheets (malloc'd rows of 45), their count */
+static int discover(const float *band, const float *nxyz, const float *emb, const float *phase, int S, int max_w, float **out)
+{
+    const int64_t V = (int64_t)S * S * S;
+    const double b_thr = 0.5, phase_tol = 0.42, ecos = 0.5;
+    const int large = S >= 160, m_vox = large ? 80 : 100, m_wind = max_w > 0 ? max_w : large ? 40 : 24, m_cand = large ? 48000 : 16000;
+    int64_t nc = 0;
+    for (int64_t v = 0; v < V; v++) nc += (float)(1 / (1 + exp(-(double)band[v]))) > b_thr;   /* (band_p: the sigmoid as float) */
+    *out = nullptr;
+    if (nc < m_vox) return 0;
+    const int64_t stride = nc > m_cand ? nc / m_cand : 1;
+    const double scale = (double)stride;
+    const int n = (int)((nc + stride - 1) / stride);
+    int64_t *vox = malloc(sizeof(int64_t) * (size_t)n);
+    for (int64_t v = 0, k = 0, j = 0; v < V; v++)
+        if ((float)(1 / (1 + exp(-(double)band[v]))) > b_thr) {
+            if (k % stride == 0 && j < n) vox[j++] = v;
+            k++;
+        }
+    float *phi = malloc(sizeof(float) * (size_t)n), *bp = malloc(sizeof(float) * (size_t)n), *ce = malloc(sizeof(float) * (size_t)n * EDIM);
+    float *cn = malloc(sizeof(float) * (size_t)n * 3), *pt = malloc(sizeof(float) * (size_t)n * 3), *tmp = malloc(sizeof(float) * (size_t)n);
+    for (int i = 0; i < n; i++) {
+        const int64_t v = vox[i];
+        phi[i] = phase[v], bp[i] = (float)(1 / (1 + exp(-(double)band[v])));
+        double s = 0, q[3];
+        for (int c = 0; c < EDIM; c++) s += (double)emb[c * V + v] * emb[c * V + v];
+        s = sqrt(s) > 1e-6 ? sqrt(s) : 1e-6;
+        for (int c = 0; c < EDIM; c++) ce[i * EDIM + c] = (float)(emb[c * V + v] / s);
+        for (int c = 0; c < 3; c++) q[c] = nxyz[(2 - c) * V + v];   /* zyx */
+        double u[3];
+        unit3(q, u);
+        for (int c = 0; c < 3; c++) cn[i * 3 + c] = (float)u[c];
+        pt[i * 3] = (float)(v / ((int64_t)S * S)), pt[i * 3 + 1] = (float)(v / S % S), pt[i * 3 + 2] = (float)(v % S);
+    }
+    char *alive = malloc((size_t)n);
+    memset(alive, 1, (size_t)n);
+    int *rem = malloc(sizeof(int) * (size_t)n), *mem = malloc(sizeof(int) * (size_t)n), *inb = malloc(sizeof(int) * (size_t)n);
+    float *sim = malloc(sizeof(float) * (size_t)n), *dph = malloc(sizeof(float) * (size_t)n);
+    const int min_sub = (int)fmax(6, nearbyint(m_vox / scale));
+    wsheet *W = malloc(sizeof(wsheet) * (size_t)m_wind);
+    int nw = 0;
+    for (int it = 0; it < m_wind; it++) {
+        int nr = 0;
+        for (int i = 0; i < n; i++)
+            if (alive[i]) rem[nr++] = i;
+        if (nr < min_sub) break;
+        float pmin = phi[rem[0]], pmax = phi[rem[0]];
+        for (int r = 1; r < nr; r++) pmin = fminf(pmin, phi[rem[r]]), pmax = fmaxf(pmax, phi[rem[r]]);
+        const int nb = (int)fmax(4, nearbyint(((double)pmax - pmin) / 0.15) + 1);
+        int *hist = calloc((size_t)nb, sizeof(int));
+        const float hlo = pmin, hhi = (float)((double)pmax + 1e-4);
+        for (int r = 0; r < nr; r++) {   /* torch.histc */
+            int b = (int)((phi[rem[r]] - hlo) * nb / (hhi - hlo));
+            hist[b >= nb ? nb - 1 : b < 0 ? 0 : b]++;
+        }
+        int bb = 0;
+        for (int b = 1; b < nb; b++)
+            if (hist[b] > hist[bb]) bb = b;
+        free(hist);
+        const float bc = (float)(pmin + (bb + 0.5) * ((double)pmax - pmin + 1e-4) / nb);
+        int ni = 0;
+        for (int r = 0; r < nr; r++)
+            if (fabsf(phi[rem[r]] - bc) <= 0.25f) inb[ni++] = rem[r];
+        if (!ni) memcpy(inb, rem, sizeof(int) * (size_t)nr), ni = nr;
+        int seed = inb[0];
+        for (int r = 1; r < ni; r++)
+            if (bp[inb[r]] > bp[seed]) seed = inb[r];
+        const float *e0 = ce + (size_t)seed * EDIM, p0 = phi[seed];
+        int nm = 0;
+        for (int r = 0; r < nr; r++) {
+            float d = 0;
+            for (int c = 0; c < EDIM; c++) d += ce[(size_t)rem[r] * EDIM + c] * e0[c];
+            if (d > ecos && fabsf(phi[rem[r]] - p0) < phase_tol) mem[nm++] = rem[r];
+        }
+        if (nm < min_sub) {
+            for (int j = 0; j < nm; j++) alive[mem[j]] = 0;
+            alive[seed] = 0;
+            continue;
+        }
+        double em[EDIM] = {0}, s = 0;
+        for (int j = 0; j < nm; j++)
+            for (int c = 0; c < EDIM; c++) em[c] += ce[(size_t)mem[j] * EDIM + c];
+        for (int c = 0; c < EDIM; c++) em[c] /= nm, s += em[c] * em[c];
+        s = sqrt(s) > 1e-6 ? sqrt(s) : 1e-6;
+        float emf[EDIM];
+        for (int c = 0; c < EDIM; c++) emf[c] = (float)(em[c] / s);
+        const float pmed = median_of(phi, mem, nm, tmp);
+        for (int r = 0; r < nr; r++) {
+            float d = 0;
+            for (int c = 0; c < EDIM; c++) d += ce[(size_t)rem[r] * EDIM + c] * emf[c];
+            sim[r] = d, dph[r] = fabsf(phi[rem[r]] - pmed);
+        }
+        nm = 0;
+        for (int r = 0; r < nr; r++)
+            if (sim[r] > ecos && dph[r] < phase_tol) mem[nm++] = rem[r];
+        const double ab = fmax(ecos + 0.05, 0.55);
+        for (int r = 0; r < nr; r++)   /* absorbed: same-winding voxels */
+            if ((sim[r] > ab && dph[r] < 0.72f) || (sim[r] > 0.35f && dph[r] < 0.58f)) alive[rem[r]] = 0;
+        for (int j = 0; j < nm; j++) alive[mem[j]] = 0;
+        alive[seed] = 0;
+        if (nm < min_sub) continue;
+        double cen[3] = {0};
+        for (int j = 0; j < nm; j++)
+            for (int c = 0; c < 3; c++) cen[c] += pt[mem[j] * 3 + c];
+        for (int c = 0; c < 3; c++) cen[c] /= nm;
+        int al = 0;
+        double dmin = 1e300;
+        for (int j = 0; j < nm; j++) {
+            double d = 0;
+            for (int c = 0; c < 3; c++) d += (pt[mem[j] * 3 + c] - cen[c]) * (pt[mem[j] * 3 + c] - cen[c]);
+            tmp[j] = (float)sqrt(d);
+            if (tmp[j] < dmin) dmin = tmp[j], al = j;
+        }
+        const int ai = mem[al];
+        double na[3] = {0};
+        int nn = 0;
+        for (int j = 0; j < nm; j++)
+            if (tmp[j] <= 14.0f) {
+                const float *q = cn + mem[j] * 3, *q0 = cn + ai * 3;
+                const double sg = q[0] * q0[0] + q[1] * q0[1] + q[2] * q0[2] >= 0 ? 1 : -1;
+                for (int c = 0; c < 3; c++) na[c] += sg * q[c];
+                nn++;
+            }
+        if (!nn)
+            for (int c = 0; c < 3; c++) na[c] = cn[ai * 3 + c], nn = 1;
+        for (int c = 0; c < 3; c++) na[c] /= nn;
+        wsheet *w = &W[nw++];
+        for (int c = 0; c < 3; c++) w->s[c] = pt[ai * 3 + c];
+        canonical_frame(na, w->s + 3);
+        w->s[12] = median_of(phi, mem, nm, tmp);
+        for (int c = 0; c < EDIM; c++) em[c] = 0;
+        s = 0;
+        for (int j = 0; j < nm; j++)
+            for (int c = 0; c < EDIM; c++) em[c] += ce[(size_t)mem[j] * EDIM + c];
+        for (int c = 0; c < EDIM; c++) em[c] /= nm, s += em[c] * em[c];
+        s = sqrt(s) > 1e-6 ? sqrt(s) : 1e-6;
+        for (int c = 0; c < EDIM; c++) w->s[13 + c] = (float)(em[c] / s);
+        w->nvox = (int64_t)nearbyint(nm * scale);
+    }
+    /* NMS: a smaller fragment duplicating a kept winding dropped; then in phase order */
+    qsort(W, (size_t)nw, sizeof *W, cmp_nvox);   /* (glibc / microc qsort: stable enough here, ties in support are rare) */
+    int nk = 0;
+    for (int i = 0; i < nw; i++) {
+        int dup = 0;
+        for (int j = 0; j < nk && !dup; j++) {
+            double ec = 0;
+            for (int c = 0; c < EDIM; c++) ec += (double)W[i].s[13 + c] * W[j].s[13 + c];
+            const double dp = fabs((double)W[i].s[12] - W[j].s[12]);
+            dup = (dp < 0.72 && ec > 0.55) || (dp < 0.58 && ec > 0.30);
+        }
+        if (!dup) W[nk++] = W[i];
+    }
+    qsort(W, (size_t)nk, sizeof *W, cmp_phi);
+    *out = malloc(sizeof(float) * 45 * (size_t)(nk ? nk : 1));
+    for (int i = 0; i < nk; i++) memcpy(*out + 45 * i, W[i].s, sizeof W[i].s);
+    free(vox), free(phi), free(bp), free(ce), free(cn), free(pt), free(tmp), free(alive), free(rem), free(mem), free(inb), free(sim), free(dph), free(W);
+    return nk;
+}
+
 static double now(void)
 {
     struct timespec t;
@@ -719,7 +915,7 @@ int main(int argc, char **argv)
     const int train = !strcmp(argv[1], "train");
     const char *ckpt = argv[2], *ref = nullptr, *zarr = nullptr, *out = nullptr, *weights = "model";
     int64_t zyx[3] = {0, 0, 0};
-    int steps = 1, bench = 0;
+    int steps = 1, bench = 0, disc = -1;
     double lr_scale = 1;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--ref") && i + 1 < argc) ref = argv[++i];
@@ -730,6 +926,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--side") && i + 1 < argc) SIDE = atoi(argv[++i]), TOK = SIDE / 8;
+        else if (!strcmp(argv[i], "--discover") && i + 1 < argc) disc = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--lr-scale") && i + 1 < argc) lr_scale = atof(argv[++i]);
         else { fprintf(stderr, "winding: unknown option %s\n", argv[i]); return 2; }
     }
@@ -789,6 +986,45 @@ int main(int argc, char **argv)
     if (nl < 0) { fprintf(stderr, "winding: cannot load %s\n", ckpt); return 1; }
     if (nl > 0 && !strcmp(weights, "ema")) nt_load_pt(ckpt, "model", nullptr), nt_load_pt(ckpt, "ema", nullptr);   /* ema over model (buffers / frozen) */
     printf("winding: %s[%s]: %d tensors in %.1f s\n", ckpt, weights, nl, now() - t0);
+    if (disc >= 0) {   /* the sheets from this cube's own encoding (infer_cube_all_windings' first pass) */
+        float *eb = malloc(4 * (size_t)V), *en = malloc(12 * (size_t)V), *ee = malloc(4 * EDIM * (size_t)V), *ep = malloc(4 * (size_t)V);
+        const double td = now();
+        nt_step_begin();
+        enc_t e = encode(fin(5, (int64_t[]){1, 1, SIDE, SIDE, SIDE}, ct));
+        nt_out(e.band, eb), nt_out(e.normal, en), nt_out(e.embedding, ee), nt_out(e.phase, ep);
+        nt_step_end();
+        const double th = now();
+        float *ds = nullptr;
+        const int nd = discover(eb, en, ee, ep, SIDE, disc, &ds);
+        printf("winding: discovered %d sheet%s (encode %.1f s, clustering %.2f s)\n", nd, nd == 1 ? "" : "s", th - td, now() - th);
+        if (ref && sh && M > 0) {   /* against the reference's (discovered from torch's encoding) */
+            for (int i = 0; i < nd; i++) {
+                int best = 0;
+                double bd = 1e30;
+                for (int j = 0; j < M; j++) {
+                    double d = 0;
+                    for (int c = 0; c < 3; c++) d += (ds[45 * i + c] - sh[45 * j + c]) * (ds[45 * i + c] - sh[45 * j + c]);
+                    if (d < bd) bd = d, best = j;
+                }
+                double ec = 0, nc = 0;
+                for (int c = 0; c < EDIM; c++) ec += (double)ds[45 * i + 13 + c] * sh[45 * best + 13 + c];
+                for (int c = 0; c < 3; c++) nc += (double)ds[45 * i + 9 + c] * sh[45 * best + 9 + c];
+                printf("  sheet %d: anchor %.0f %.0f %.0f, phi %.4f; reference %d at %.2f voxels, phi %+.2e, normal cos %.6f, embedding cos %.6f\n", i,
+                       ds[45 * i], ds[45 * i + 1], ds[45 * i + 2], ds[45 * i + 12], best, sqrt(bd), ds[45 * i + 12] - sh[45 * best + 12], nc, ec);
+            }
+        }
+        if (nd > 0) {
+            free(sh), free(an), free(fr), free(ph), free(em);
+            sh = ds, M = nd;
+            an = malloc(sizeof(float) * 3 * M), fr = malloc(sizeof(float) * 9 * M), ph = malloc(sizeof(float) * M), em = malloc(sizeof(float) * EDIM * M);
+            for (int64_t m = 0; m < M; m++) {
+                memcpy(an + 3 * m, sh + 45 * m, 12), memcpy(fr + 9 * m, sh + 45 * m + 3, 36);
+                ph[m] = sh[45 * m + 12], memcpy(em + EDIM * m, sh + 45 * m + 13, 4 * EDIM);
+            }
+            writef(out, "sheets.f32", sh, 45 * M);
+        }
+        free(eb), free(en), free(ee), free(ep);
+    }
 
     /* training targets (ref_winding.py --train), else made from the inputs */
     float *tband = nullptr, *wcode = nullptr, *tnorm = nullptr, *gtp = nullptr, *gtv = nullptr;
