@@ -110,7 +110,8 @@ static int test_joint_search(void)
 }
 NWC_TEST_F(joint_search, NWC_T_QUICK);
 
-/* NWC_PREC=auto: a graph not in the table takes the rules (fp8 sites, the heads f32 with bf16-mma weights); with a table line
+/* NWC_PREC=auto: a graph not in the table takes the rules (training: mx4 activations and weights, fp8 gradients; the heads f32
+   with bf16-mma weights); with a table line
    for its signature (NWC_PREC_TABLE) it takes that choice, and trains as the choice forced does */
 static int test_prec_auto(void)
 {
@@ -123,8 +124,8 @@ static int test_prec_auto(void)
     snprintf(ru, sizeof ru, "%s", nwc_prec_last(nullptr));
     const uint64_t sig = nwc_prec_last_sig();
     const int ns = (int)strlen(ru);
-    int bad = !ns || strspn(ru, "fb8") != (size_t)ns || !strchr(ru, '8');
-    for (int i = 0; i < ns; i++) tab[i] = ru[i] == '8' ? "b84"[i % 3] : ru[i];
+    int bad = !ns || strspn(ru, "fb84") != (size_t)ns || !strchr(ru, '8') || !strchr(ru, '4');
+    for (int i = 0; i < ns; i++) tab[i] = ru[i] == '8' || ru[i] == '4' ? "b84"[i % 3] : ru[i];
     tab[ns] = 0;
     snprintf(fn, sizeof fn, "%s/prectab-%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
     FILE *f = fopen(fn, "w");

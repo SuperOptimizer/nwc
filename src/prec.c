@@ -705,14 +705,18 @@ static char *tab_find(uint64_t sig, int ns, char *who, size_t nw)
     for (int i = 0; !as && prectab[i]; i++) as = tab_line(prectab[i], sig, ns, who, nw);
     return as;
 }
-/* the rules, from the calibrated corpus (docs/internals.md, "Precision by default"): every site at its kind's format, the heads
-   (mark_heads) f32 with bf16-mma weights */
+/* the rules, from the calibrated corpus (docs/internals.md, "Precision by default"; 2026-12, 30 nets, RTX PRO 4500): a training
+   step stores activations (and the staged ones) and runs the weights in mx4 (every trained net passed its A/B at mx4 activations),
+   the gradients in fp8 (dino_train's failed at mx4); an inference step keeps f32 sites on the bf16 mma (fp8 moved the GroupNorm
+   U-Nets' random-init outputs 17-22%, bf16 storage 1.5-1.8%, over the A/B's 1%). The heads (mark_heads) f32, bf16-mma weights */
 static char *rules(int nr, nt_node *const *roots, const int *kinds, const site *S, int ns)
 {
-    static const char kc[5] = {'8', '8', '8', '8', '8'};   /* act, grad, staged act, staged grad, weight */
+    int train = 0;
+    for (int r = 0; r < nr; r++) train |= kinds[r] == 1;
+    static const char kt[5] = {'4', '8', '4', '8', '4'}, ki[5] = {'f', 'f', 'f', 'f', '8'};   /* act, grad, staged act, staged grad, weight */
     char *head = malloc((size_t)ns + 1), *as = malloc((size_t)ns + 1);
     mark_heads(nr, roots, kinds, S, ns, head);
-    for (int i = 0; i < ns; i++) as[i] = !S[i].t ? 'f' : head[i] ? (S[i].kind == S_W ? 'b' : 'f') : kc[S[i].kind];
+    for (int i = 0; i < ns; i++) as[i] = !S[i].t ? 'f' : head[i] ? (S[i].kind == S_W ? 'b' : 'f') : (train ? kt : ki)[S[i].kind];
     as[ns] = 0;
     free(head);
     return as;
