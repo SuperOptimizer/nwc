@@ -36,6 +36,14 @@ static uint8_t *synth_volume(int64_t D, int64_t H, int64_t W)   /* the first 5 c
         v[i] = i % W < 5 || (ink_test_blank_from > 0 && i % W >= ink_test_blank_from) ? 0 : (uint8_t)floor(ink_synth("vol", i) * 256);
     return v;
 }
+/* the ink tests match PyTorch's f32 to ~1e-5: under a lossy NWC_ACT (conv operands stored bf16 / fp8 / mx4) they are skipped */
+int ink_test_lossy_act(void)
+{
+    const char *a = getenv("NWC_ACT");
+    if (!a || !*a || !strcmp(a, "f32")) return 0;
+    printf("  (parity with PyTorch f32: not under NWC_ACT=%s)\n", a);
+    return 1;
+}
 /* the shrunk net of profile `id` on two synthetic tiles, and its pipeline on a D x H x W synthetic volume */
 int ink_test_family(const char *id, const int *arch, int batch, const double *tiles, int64_t D, int64_t H, int64_t W, int dir,
                     const double *mf, const double *mr, double tol)
@@ -84,6 +92,7 @@ static int train3(const char *id, const int *arch, double lr, const double *e, d
 
 static int test_ink_timesformer(void)
 {
+    if (ink_test_lossy_act()) return NWC_SKIP;
     const int arch[] = {32, 1, 2, 16};
     return ink_test_family("timesformer@gp-scroll1", arch, 4, TSF_TILES, 28, 80, 96, INK_REVERSE, nullptr, TSF_MAP, 2e-5) |
            train3("timesformer@gp-scroll1", arch, 1e-3, TSF_TRAIN, 2e-5);
@@ -91,6 +100,7 @@ static int test_ink_timesformer(void)
 NWC_TEST(ink_timesformer);
 static int test_ink_v8in(void)
 {
+    if (ink_test_lossy_act()) return NWC_SKIP;
     const int arch[] = {1, 1, 1, 1, 4, 24, 64};
     return ink_test_family("v8in@ink-8um-v8in", arch, 4, V8IN_TILES, 26, 100, 120, INK_BOTH, V8IN_MAP_F, V8IN_MAP_R, 2e-5) |
            train3("v8in@ink-8um-v8in", arch, 1e-3, V8IN_TRAIN, 5e-4);   /* a near tie in layer2's depth max goes the other way than in PyTorch: the steps after the first drift ~2e-4 */
