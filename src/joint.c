@@ -604,7 +604,10 @@ nt_node **nwc_joint_roots(int nr, nt_node *const *roots, const int *kinds, nt_no
             nwc_freeze_on = 0;
             got = search(nr, roots, kinds, targets);
             nwc_freeze_on = fz, nsearch++;
-            if (got.sc >= 0 && (f = fopen(path, "w"))) fprintf(f, "nwc-joint 1 %d %d %s\n", got.g, got.sc, got.as), fclose(f);
+            if (got.sc >= 0) {
+                char tp[1400];
+                if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "nwc-joint 1 %d %d %s\n", got.g, got.sc, got.as), nwc_cache_wclose(f, tp, path);
+            }
             if (got.plan) nwc_gopt_save(got.plan, gpath);
         }
         free(path), free(key);
