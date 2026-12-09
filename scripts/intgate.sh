@@ -25,7 +25,8 @@
 #   -x SEL   jobs left out, named the same way (e.g. -x smoke:dinovol_vit when no host has the GPU memory; the summary says so)
 #   -M DIR   a built microc checkout: its make test as a job (on the cpu host)
 #   -r REPO  the nwc repository the commit comes from (default this checkout)
-#   -n       print the plan (jobs, costs, the longest-first assignment) and stop;  -N  do not update WARM
+#   -n       print the plan (jobs, costs, the longest-first assignment) and stop;  -N  do not update WARM;  -U  update it even
+#            when the gate failed (its kernels are as good; a tuned net that failed may leave a bad pick: rerun it -t)
 # Jobs (scripts/intgate-host.sh): mode:def mode:fp8 mode:mx4 mode:go (the GPU suite, NWC_TEST_REQUIRE_GPU=1: any skip but an
 # NWC_T_HW test's fails), ref (def under NWC_SASS=ptxas), det (determinism), nan:vesuvius_ps128 nan:fiber (nancheck.sh),
 # cpu (the CPU suite), smoke:NET for every examples/nets/NET.c (train 1 + infer 1), microc (with -M).
@@ -39,10 +40,10 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 usage() { sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2; }
 SHA= MCC=${NWC_MCC:-$HOME/.local/mcc/mcc} WORK= WARM=${INTGATE_WARM:-/data/nwc-warm} COSTS=$here/scripts/intgate-costs.txt PREV=
 TUNED=${INTGATE_TUNED:-papyrus dino_train ift3 restore wind96} SEL=all EXCL= MICROC= REPO=$here DRY=0 UPDATE=1 PODS=${PODS:-/data/nwc-pods}
-while getopts s:m:w:W:c:p:t:j:x:M:r:nNh o; do
+while getopts s:m:w:W:c:p:t:j:x:M:r:nNUh o; do
     case $o in
     s) SHA=$OPTARG ;; m) MCC=$OPTARG ;; w) WORK=$OPTARG ;; W) WARM=$OPTARG ;; c) COSTS=$OPTARG ;; p) PREV=$OPTARG ;;
-    t) TUNED=$OPTARG ;; j) SEL=$OPTARG ;; x) EXCL=$OPTARG ;; M) MICROC=$OPTARG ;; r) REPO=$OPTARG ;; n) DRY=1 ;; N) UPDATE=0 ;; *) usage ;;
+    t) TUNED=$OPTARG ;; j) SEL=$OPTARG ;; x) EXCL=$OPTARG ;; M) MICROC=$OPTARG ;; r) REPO=$OPTARG ;; n) DRY=1 ;; N) UPDATE=0 ;; U) UPDATE=2 ;; *) usage ;;
     esac
 done
 shift $((OPTIND - 1))
@@ -261,7 +262,7 @@ if [ -d "$(dirname "$WARM")" ]; then
 fi
 
 # ---- a passing run's cache becomes the warm cache (remote hosts' new files pulled in first) ----
-if [ $ok = 1 ] && [ $UPDATE = 1 ]; then
+if { [ $ok = 1 ] && [ $UPDATE = 1 ]; } || [ $UPDATE = 2 ]; then
     t0=$(date +%s)
     mkdir -p "$WORK/cache"
     for h in $HOSTS; do
