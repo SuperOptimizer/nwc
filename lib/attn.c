@@ -36,11 +36,21 @@ nt nt_qk_norm(nt x, int heads, nt gain)
 
 /* x [..., S, heads, hd], pos [S][3] token coordinates; hd = 3 per, axis a rotates dims [a per, (a + 1) per) in per / 2 pairs
    (2i, 2i + 1) at angle pos base^(-i / (per / 2)): (u, v) -> (u c - v s, u s + v c). Zero positions rotate by nothing. */
-nt nt_rope3(nt x, const float *pos, double base)
+/* the tables of the last few (positions, S, hd, base): a ViT rebuilds its step every step, each layer's q and k the same
+   tables (kaggle_surf: 48 a step, 2.2M cos / sin / pow, ~50 ms of host time a step before the device starts) */
+static struct { uint64_t h; int64_t S, hd; double base; float *t; } rope_memo[8];
+static int rope_next;
+static const float *rope_tables(const float *pos, int64_t S, int64_t hd, double base)
 {
-    const int r = nt_rank(x);
-    const int64_t S = nt_dim(x, r - 3), hd = nt_dim(x, -1), per = hd / 3, np = per / 2;
-    if (hd % 6) nwc_fail("nt_rope3: head dim %lld not a multiple of 6", (long long)hd);
+    uint64_t h = 1469598103934665603ull;
+    for (int64_t i = 0; i < 3 * S; i++) {
+        uint32_t u;
+        memcpy(&u, &pos[i], 4);
+        h = (h ^ u) * 0x100000001b3ull;
+    }
+    for (int m = 0; m < 8; m++)
+        if (rope_memo[m].t && rope_memo[m].h == h && rope_memo[m].S == S && rope_memo[m].hd == hd && rope_memo[m].base == base) return rope_memo[m].t;
+    const int64_t per = hd / 3, np = per / 2;
     float *cs = malloc(sizeof(float) * S * hd * 2), *sn = cs + S * hd;
     for (int64_t t = 0; t < S; t++)
         for (int a = 0; a < 3; a++)
@@ -50,8 +60,18 @@ nt nt_rope3(nt x, const float *pos, double base)
                 cs[o] = cs[o + 1] = (float)cos(ang);
                 sn[o] = -(float)sin(ang), sn[o + 1] = (float)sin(ang);
             }
+    const int m = rope_next++ & 7;
+    free(rope_memo[m].t);
+    rope_memo[m].h = h, rope_memo[m].S = S, rope_memo[m].hd = hd, rope_memo[m].base = base, rope_memo[m].t = cs;
+    return cs;
+}
+nt nt_rope3(nt x, const float *pos, double base)
+{
+    const int r = nt_rank(x);
+    const int64_t S = nt_dim(x, r - 3), hd = nt_dim(x, -1);
+    if (hd % 6) nwc_fail("nt_rope3: head dim %lld not a multiple of 6", (long long)hd);
+    const float *cs = rope_tables(pos, S, hd, base), *sn = cs + S * hd;
     nt c = nt_input(NT_F32, 3, (int64_t[]){S, 1, hd}, cs), s = nt_input(NT_F32, 3, (int64_t[]){S, 1, hd}, sn);
-    free(cs);
     int64_t sh[NT_MAXDIM], fl[NT_MAXDIM];
     for (int i = 0; i < r; i++) sh[i] = fl[i] = nt_dim(x, i);
     sh[r - 1] = hd / 2, sh[r] = 2;
