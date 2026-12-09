@@ -237,7 +237,10 @@ static int cmpop(const void *x, const void *y)
 {
     const op *a = x, *b = y;
     if (a->t != b->t) return a->t < b->t ? -1 : 1;
-    return a->type == 2 ? -1 : b->type == 2 ? 1 : 0;
+    if ((a->type == 2) != (b->type == 2)) return a->type == 2 ? -1 : 1;   /* (downloads first) */
+    /* (a total order: two downloads at one time compared both ways -1, and libc's qsort ran off the array: a segfault
+       whenever a plan offloaded two buffers after one kernel, a big net on a GPU with little free memory) */
+    return a->type != b->type ? a->type - b->type : a->a - b->a;
 }
 
 static void rewrite(pctx *c, sv *v)
