@@ -108,12 +108,21 @@ nt ink_linear(nt x, const char *pre, int64_t out, int bias)
     nt y = nt_matmul(x, nt_transpose(w, 0, 1));
     return bias ? nt_add(y, ink_P1(out, 0, "%s.bias", pre)) : y;
 }
+int ink_training;
 nt ink_bn(nt x, const char *pre, double eps)
 {
     const int64_t c = nt_dim(x, 1);
     const int r = nt_rank(x);
     nt g = ink_P1(c, -1, "%s.weight", pre), b = ink_P1(c, 0, "%s.bias", pre);
     nt m = ink_P(1, (int64_t[]){c}, 0, 1, "%s.running_mean", pre), v = ink_P(1, (int64_t[]){c}, -1, 1, "%s.running_var", pre);
+    if (ink_training) {   /* torch's train mode: batch statistics (biased); the running ones moved by 0.1 (variance unbiased) */
+        const unsigned ax = ((1u << r) - 1) & ~2u;
+        nt bm = nt_mean(x, ax, 1), xc = nt_sub(x, bm), bv = nt_mean(nt_square(xc), ax, 1);   /* [1][C][1..] */
+        const double n = (double)(nt_numel(x) / c);
+        nt_assign(m, nt_add(nt_muls(m, 0.9), nt_muls(nt_reshape(nt_detach(bm), 1, (int64_t[]){c}), 0.1)));
+        nt_assign(v, nt_add(nt_muls(v, 0.9), nt_muls(nt_reshape(nt_detach(bv), 1, (int64_t[]){c}), 0.1 * n / (n - 1))));
+        return nt_add(nt_mul(nt_mul(xc, nt_rsqrt(nt_adds(bv, eps))), ink_chanv(g, r)), ink_chanv(b, r));
+    }
     nt sc = nt_mul(g, nt_rsqrt(nt_adds(v, eps)));   /* per channel: (x - m) g / sqrt(v + eps) + b */
     return nt_add(nt_mul(x, ink_chanv(sc, r)), ink_chanv(nt_sub(b, nt_mul(m, sc)), r));
 }
@@ -284,4 +293,73 @@ int64_t ink_infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_
     const int64_t r = OPS[m->p->fam]->infer(m, vol, D, H, W, dir, fwd, rev, valid);
     ST.host_s = ink_now() - t0 - ST.step_s;
     return r;
+}
+
+/* ---- training: one step of the family's original recipe ---- */
+struct ink_trainer {
+    ink_model *m;
+    nt_opt opt;
+    nt *ps;
+    int n;
+};
+ink_trainer *ink_train_new(ink_model *m)
+{
+    if (!OPS[m->p->fam]->logits) { fprintf(stderr, "ink: no training step for %s\n", ink_family_name(m->p->fam)); return nullptr; }
+    ink_trainer *t = calloc(1, sizeof *t);
+    t->m = m;
+    t->ps = malloc(sizeof(nt) * (size_t)NREG);
+    for (int i = 0; i < NREG; i++)   /* trainable: not buffers or running statistics */
+        if (!ends(REG[i].name, ".running_mean") && !ends(REG[i].name, ".running_var") && !ends(REG[i].name, ".inv_freqs") &&
+            !ends(REG[i].name, ".scales"))
+            t->ps[t->n++] = REG[i].p;
+    nt_opt_init(&t->opt, NT_ADAMW, t->n, t->ps);
+    t->opt.beta1 = 0.9, t->opt.beta2 = 0.999, t->opt.eps = 1e-8;   /* torch.optim.AdamW's defaults */
+    if (m->p->fam == INK_TIMESFORMER) t->opt.lr = 3e-5, t->opt.wd = 0.01;   /* train_timesformer_og.py: AdamW(lr 3e-5) */
+    else t->opt.lr = 2e-5, t->opt.wd = 1e-6;                                  /* training/configs/v8in.json */
+    return t;
+}
+void ink_train_free(ink_trainer *t)
+{
+    if (!t) return;
+    nt_opt_free(&t->opt), free(t->ps), free(t);
+}
+void ink_train_lr(ink_trainer *t, double lr) { t->opt.lr = lr; }
+/* smp DiceLoss(mode binary, from logits): over the whole batch, 0 without positives; + SoftBCEWithLogitsLoss(smooth 0.25) */
+static nt dice_softbce(nt lg, nt y)
+{
+    nt p = nt_sigmoid(lg);
+    nt inter = nt_sum_all(nt_mul(p, y)), card = nt_add(nt_sum_all(p), nt_sum_all(y));
+    nt dice = nt_sub(nt_const(1), nt_div(nt_muls(inter, 2), nt_max(card, nt_const(1e-7))));
+    dice = nt_mul(dice, nt_cast(nt_gt(nt_sum_all(y), nt_const(0)), NT_F32));
+    nt st = nt_adds(nt_muls(y, 0.5), 0.25);   /* (1 - y) 0.25 + y 0.75 */
+    nt bce = nt_mean_all(nt_add(nt_sub(nt_relu(lg), nt_mul(lg, st)), nt_log(nt_adds(nt_exp(nt_neg(nt_abs(lg))), 1))));
+    return nt_add(nt_muls(dice, 0.5), nt_muls(bce, 0.5));
+}
+double ink_train_step(ink_trainer *t, const float *x, const float *labels)
+{
+    ink_model *m = t->m;
+    const ink_profile *p = m->p;
+    const int64_t B = m->batch, T = p->tile;
+    float loss = 0;
+    nt_step_begin();
+    ink_training = 1;
+    nt lg = OPS[p->fam]->logits(m, nt_input(NT_F32, 5, (int64_t[]){B, 1, p->depth, T, T}, x));
+    ink_training = 0;
+    nt y = nt_input(NT_F32, 4, (int64_t[]){B, 1, T, T}, labels);
+    const int64_t h = nt_dim(lg, 2), w = nt_dim(lg, 3);
+    if (h != T || w != T)   /* F.interpolate(nearest) to h x w: pixel (i T / h, j T / w) */
+        y = nt_reshape(nt_slice(nt_reshape(y, 6, (int64_t[]){B, 1, h, T / h, w, T / w}), (int64_t[]){0, 0, 0, 0, 0, 0},
+                                (int64_t[]){B, 1, h, 1, w, 1}), 4, (int64_t[]){B, 1, h, w});
+    nt l = dice_softbce(lg, y);
+    nt *g = malloc(sizeof(nt) * (size_t)t->n);
+    nt_grad(l, t->n, t->ps, g);
+    nt ss = nt_const(0);   /* clip_grad_norm_(1.0): g max_norm / (|g| + 1e-6) when that is under 1 */
+    for (int i = 0; i < t->n; i++) ss = nt_add(ss, nt_sum_all(nt_square(g[i])));
+    nt sc = nt_min(nt_div(nt_const(1.0), nt_adds(nt_sqrt(ss), 1e-6)), nt_const(1));
+    for (int i = 0; i < t->n; i++) g[i] = nt_mul(g[i], sc);
+    nt_opt_step(&t->opt, g);
+    nt_out(l, &loss);
+    nt_step_end();
+    free(g);
+    return loss;
 }

@@ -57,13 +57,43 @@ int ink_test_family(const char *id, const int *arch, int batch, const double *ti
     return bad;
 }
 
+/* the training recipe: three steps (lr lr) on the two synthetic tiles, labels synth("y") > 0.7; the losses as PyTorch's */
+static int train3(const char *id, const int *arch, double lr, const double *e, double tol)
+{
+    ink_profile p = *ink_profile_find(id);
+    p.arch = arch;
+    ink_model *m = ink_model_open(&p, nullptr, 2);
+    if (!m) return 1;
+    ink_model_synth(m);
+    const int64_t T = p.tile, tv = (int64_t)p.depth * T * T;
+    float *x = synth_tiles(2 * tv), *y = malloc(sizeof(float) * (size_t)(2 * T * T));
+    for (int64_t i = 0; i < 2 * T * T; i++) y[i] = ink_synth("y", i) > 0.7 ? 1.0f : 0.0f;
+    ink_trainer *t = ink_train_new(m);
+    ink_train_lr(t, lr);
+    double worst = 0;
+    for (int s = 0; s < 3; s++) {
+        const double l = ink_train_step(t, x, y);
+        if (getenv("INK_TEST_VERBOSE")) printf("  step %d loss %.9g (PyTorch %.9g)\n", s, l, e[s]);
+        worst = fmax(worst, fabs(l - e[s]));
+    }
+    printf("  %-12s max |d| %.2e%s\n", "train loss", worst, worst <= tol ? "" : "  FAIL");
+    ink_train_free(t);
+    ink_model_free(m);
+    free(x), free(y);
+    return worst > tol;
+}
+
 static int test_ink_timesformer(void)
 {
-    return ink_test_family("timesformer@gp-scroll1", (const int[]){32, 1, 2, 16}, 4, TSF_TILES, 28, 80, 96, INK_REVERSE, nullptr, TSF_MAP, 2e-5);
+    const int arch[] = {32, 1, 2, 16};
+    return ink_test_family("timesformer@gp-scroll1", arch, 4, TSF_TILES, 28, 80, 96, INK_REVERSE, nullptr, TSF_MAP, 2e-5) |
+           train3("timesformer@gp-scroll1", arch, 1e-3, TSF_TRAIN, 2e-5);
 }
 NWC_TEST(ink_timesformer);
 static int test_ink_v8in(void)
 {
-    return ink_test_family("v8in@ink-8um-v8in", (const int[]){1, 1, 1, 1, 4, 24, 64}, 4, V8IN_TILES, 26, 100, 120, INK_BOTH, V8IN_MAP_F, V8IN_MAP_R, 2e-5);
+    const int arch[] = {1, 1, 1, 1, 4, 24, 64};
+    return ink_test_family("v8in@ink-8um-v8in", arch, 4, V8IN_TILES, 26, 100, 120, INK_BOTH, V8IN_MAP_F, V8IN_MAP_R, 2e-5) |
+           train3("v8in@ink-8um-v8in", arch, 1e-3, V8IN_TRAIN, 5e-4);   /* a near tie in layer2's depth max goes the other way than in PyTorch: the steps after the first drift ~2e-4 */
 }
 NWC_TEST(ink_v8in);

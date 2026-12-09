@@ -70,7 +70,13 @@ static nt forward(ink_model *m, nt x)
         snprintf(a, sizeof a, "decoder.convs.%d.0", i - 1), snprintf(b, sizeof b, "decoder.convs.%d.1", i - 1);
         f[i - 1] = nt_relu(ink_bn(ink_conv(c, a, nt_dim(f[i - 1], 1), (int[]){3, 3}, nullptr, (int[]){1, 1}, 0), b, 1e-5));
     }
-    nt pr = nt_sigmoid(ink_conv(f[0], "decoder.logit", 1, (int[]){1, 1}, nullptr, nullptr, 1));
+    (void)B;
+    return ink_conv(f[0], "decoder.logit", 1, (int[]){1, 1}, nullptr, nullptr, 1);   /* [B][1][h][w] */
+}
+static nt probs(ink_model *m, nt x)
+{
+    const int64_t B = nt_dim(x, 0), T = nt_dim(x, -1);
+    nt pr = nt_sigmoid(forward(m, x));
     if (nt_dim(pr, 2) != T) pr = nt_upsample_linear(pr, (int64_t[]){T, T}, 0);   /* predict_stack: bilinear to the tile */
     return ink_rs(pr, 3, B, T, T);
 }
@@ -154,4 +160,4 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
     return n * (((dir & 1) && fwd) + ((dir & 2) && rev));
 }
 
-const ink_ops ink_v8in_ops = {nullptr, forward, nullptr, infer};
+const ink_ops ink_v8in_ops = {nullptr, probs, nullptr, infer, forward};

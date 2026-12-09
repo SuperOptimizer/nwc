@@ -85,6 +85,31 @@ def tiles(depth, T, n=2):
     return torch.from_numpy(synth_array("x", n * depth * T * T).astype(np.float32).reshape(n, 1, depth, T, T))
 
 
+def train(name, m, depth, lr, wd, steps=3):
+    """the training recipe (train_timesformer_og.py, the v8-in trainer): 0.5 smp DiceLoss(binary) + 0.5
+    SoftBCEWithLogitsLoss(smooth_factor 0.25), labels nearest-sampled to the logits, clip_grad_norm_(1.0), AdamW; the losses
+    of `steps` steps on the same two tiles (labels: synth("y") > 0.7)"""
+    m.train()
+    x = tiles(depth, 64)
+    lab = torch.from_numpy((synth_array("y", 2 * 64 * 64) > 0.7).astype(np.float32).reshape(2, 1, 64, 64))
+    opt = torch.optim.AdamW(m.parameters(), lr=lr, weight_decay=wd)
+    out = []
+    with torch.enable_grad():
+        for _ in range(steps):
+            lg = m(x)
+            y = F.interpolate(lab, size=lg.shape[-2:]) if lg.shape[-1] != 64 else lab
+            p = lg.sigmoid().view(2, 1, -1); t = y.view(2, 1, -1)
+            inter = (p * t).sum(dim=(0, 2)); card = (p + t).sum(dim=(0, 2))
+            dice = (1 - (2 * inter / card.clamp_min(1e-7))) * (t.sum(dim=(0, 2)) > 0)
+            bce = F.binary_cross_entropy_with_logits(lg, (1 - y) * 0.25 + y * 0.75)
+            loss = 0.5 * dice.mean() + 0.5 * bce
+            opt.zero_grad(); loss.backward()
+            torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
+            opt.step()
+            out.append(loss.item())
+    print(f"static const double {name}[{steps}] = {{" + ", ".join(f"{v:.9g}" for v in out) + "};")
+
+
 torch.manual_seed(0)
 with torch.no_grad():
     if a.family == "timesformer":
@@ -106,6 +131,7 @@ with torch.no_grad():
         raw = TS.TimeSformerAdapter(lambda c, d, p: m).run(prepared(vol, profile), profile,
                                                             RunContext(device="cpu", models_dir=models, amp="fp32", batch=4))
         emit("TSF_MAP", raw.maps["reverse"])
+        train("TSF_TRAIN", m, 26, 1e-3, 0.01)
     elif a.family == "v8in":
         sys.path.insert(0, str(models / "ink-8um-v8in"))
         from ink8um.modeling import InkDetector, ResNet3DEncoder, Decoder2D
@@ -120,5 +146,6 @@ with torch.no_grad():
         stack = np.stack([np.clip(vol[i], 0, 200) for i in range(1, 25)], axis=2)
         for rev in (False, True):
             emit("V8IN_MAP_" + ("R" if rev else "F"), predict_stack(m, stack, reverse=rev, stride=21, batch_size=4, num_workers=0, device="cpu"))
+        train("V8IN_TRAIN", m, 24, 1e-3, 1e-6)
     else:
         raise SystemExit(f"no fixture for {a.family}")

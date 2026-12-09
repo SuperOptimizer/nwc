@@ -97,8 +97,12 @@ static nt forward(ink_model *m, nt x)
         t = nt_add(t, ink_linear(h, nm, DIM, 1));
     }
     nt c = ink_ln(ink_rs(ink_sl(t, 1, 0, 1), 2, B, (int64_t)DIM), "backbone.to_out.0", 1e-5);
-    nt y = nt_sigmoid(ink_rs(ink_linear(c, "backbone.to_out.1", 16, 1), 4, B, (int64_t)1, (int64_t)4, (int64_t)4));
-    y = nt_upsample_linear(y, (int64_t[]){64, 64}, 0);
+    return ink_rs(ink_linear(c, "backbone.to_out.1", 16, 1), 4, B, (int64_t)1, (int64_t)4, (int64_t)4);   /* [B][1][4][4] */
+}
+static nt probs(ink_model *m, nt x)   /* sigmoid, bilinear (align_corners false) to 64 x 64 */
+{
+    const int64_t B = nt_dim(x, 0);
+    nt y = nt_upsample_linear(nt_sigmoid(forward(m, x)), (int64_t[]){64, 64}, 0);
     return ink_rs(y, 3, B, (int64_t)64, (int64_t)64);
 }
 
@@ -213,4 +217,4 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
     return nt_ * ((dir & 1) && fwd ? 1 : 0) + nt_ * ((dir & 2) && rev ? 1 : 0);
 }
 
-const ink_ops ink_timesformer_ops = {open, forward, loaded, infer};
+const ink_ops ink_timesformer_ops = {open, probs, loaded, infer, forward};

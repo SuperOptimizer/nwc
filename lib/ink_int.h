@@ -17,7 +17,9 @@ typedef struct {
     nt (*forward)(ink_model *, nt x);
     void (*loaded)(ink_model *);                  /* after the checkpoint (derived tables) */
     int64_t (*infer)(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid);
+    nt (*logits)(ink_model *, nt x);              /* training: [B][1][h][w] logits (null: no training step) */
 } ink_ops;
+extern int ink_training;   /* set while a training step is built: BatchNorm on batch statistics, running statistics updated */
 extern const ink_ops ink_timesformer_ops, ink_v8in_ops;
 
 /* parameters by state-dict name: the same name gives the same tensor. init > 0: normal with that std, 0: zeros, < 0: the
