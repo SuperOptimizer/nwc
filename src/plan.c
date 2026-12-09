@@ -97,8 +97,8 @@ static int cmpev(const void *a, const void *b)
     if (x->t != y->t) return x->t < y->t ? -1 : 1;
     return (y->d > 0) - (x->d > 0);   /* additions first: inclusive ends overlap */
 }
-/* peak bytes live, and the excess over target integrated over time (normalised) */
-static double peak(const pctx *c, const sv *v, double target, double *excess, ev *E)
+/* peak bytes live (at time *tpk), and the excess over target integrated over time (normalised) */
+static double peak(const pctx *c, const sv *v, double target, double *excess, ev *E, double *tpk)
 {
     int n = 0;
     for (int s = 0; s < c->ns; s++) {
@@ -111,7 +111,10 @@ static double peak(const pctx *c, const sv *v, double target, double *excess, ev
     for (int i = 0; i < n; i++) {
         if (i && cur > target) ex += (cur - target) * (E[i].t - E[i - 1].t);
         cur += (double)E[i].d;
-        if (cur > pk) pk = cur;
+        if (cur > pk) {
+            pk = cur;
+            if (tpk) *tpk = E[i].t;
+        }
     }
     if (excess) *excess = ex / (1000.0 * (c->nk + 1));
     return pk;
@@ -373,7 +376,7 @@ void nwc_plan(jprog *p)
         }
     }
     ev *E = malloc((size_t)(4 * ns + 4) * sizeof *E);
-    const double live = peak(&c, v, 0, nullptr, E);
+    const double live = peak(&c, v, 0, nullptr, E, nullptr);
     const int64_t budget = nwc_plan_nobudget ? 0 : nwc_vram_budget();
     const double target0 = budget ? (double)budget - (double)nwc_persist_bytes() : 0;
     const char *pm = getenv("NWC_PLAN");   /* recompute | offload: one remedy only (tests) */
@@ -395,32 +398,38 @@ void nwc_plan(jprog *p)
         double target = target0;
         for (int round = 0; round < 6 && (double)arena > target0; round++) {
             for (int it = 0; it < 4 * ns; it++) {
-                double ex0;
-                const double pk0 = peak(&c, v, target, &ex0, E);
+                double ex0, tpk = 0;
+                const double pk0 = peak(&c, v, target, &ex0, E, &tpk);
                 if (pk0 <= target) break;
                 double bs = 0, bc = 0;
                 int bsl = -1, bm = 0;
+                /* scored: the candidates whose gap (freed between their last use before it and the next use) spans the peak, the
+                   only ones that can lower it; all of them when none does. (Scoring every candidate, a full peak() each, is
+                   cubic in the slots: hours on a training step of thousands of buffers.) */
+                int span = 0;
+                for (int s = 0; s < ns; s++) span |= c.cand[s] && !v[s].mode && T(v[s].lastb) < tpk && tpk < T(v[s].cut);
                 for (int s = 0; s < ns; s++) {
                     if (!c.cand[s] || v[s].mode) continue;
+                    if (span && !(T(v[s].lastb) < tpk && tpk < T(v[s].cut))) continue;
                     for (int m = PM_RE; m <= PM_OFF; m++) {
                         if ((m == PM_RE && !allow_re) || (m == PM_OFF && !allow_off)) continue;
                         memcpy(w, v, (size_t)ns * sizeof *w);
                         apply(&c, w, s, m);
                         double ex1;
-                        const double pk1 = peak(&c, w, target, &ex1, E);
+                        const double pk1 = peak(&c, w, target, &ex1, E, nullptr);
                         const double gain = (pk0 - pk1) + 0.5 * (ex0 - ex1);
                         const double cost = m == PM_RE ? c.kt[c.writer[s]] : 2.0 * (double)c.bytes[s] / c.bw_pcie;
                         if (gain > 0 && gain / cost > bs) bs = gain / cost, bsl = s, bm = m, bc = cost;
                     }
                 }
-                if (bsl < 0) break;
+                if (bsl < 0 || now_s() - t0 > 60) break;
                 apply(&c, v, bsl, bm);
                 extra += bc;
                 if (bm == PM_RE) nre++;
                 else noff++;
             }
             arena = packed(&c, v);
-            target -= (double)arena - peak(&c, v, 0, nullptr, E);   /* fragmentation: aim lower */
+            target -= (double)arena - peak(&c, v, 0, nullptr, E, nullptr);   /* fragmentation: aim lower */
             if (now_s() - t0 > 20) break;
         }
     }
