@@ -35,18 +35,24 @@ channels-last with its channels padded to 4 (`NWC_NO_CL=1`: row-major): its load
 domain is permuted, and a conv stages a plain one 16 bytes a load. When a direct conv's output feeds a group norm (`lib/nn.c`:
 mean x, then mean (x - mean)^2, precise when |mean| >> std), the conv's epilogue adds up the group's sums, the same bits in
 every run: a thread sums its values of a channel in floats about its own first value c (x - c, (x - c)^2, their count: nothing
-cancels when |mean| >> std), turns them into doubles (sums of x and x^2), adds them with its lanes in a fixed order, then into
-128-bit fixed-point sums (value 2^48, |sum| < 2^78; integer atomics, so the order the warps and blocks come in changes no bit)
-in shared memory and in the kernel's own scratch slot (`kern part`, zeroed by the packing kernel); the last block to finish (a
-counter) writes the output's sums, a variance's about the group's mean (as the shift c), and a tiny kernel at the variance's
-place finishes sum (x - mean)^2 = S2 - 2 (mean - c) S1 + M (mean - c)^2 from them and the mean. The reductions get no big kernels
+cancels when |mean| >> std), turns them into doubles (sums of x and x^2; plain sums stay floats), adds them with its lanes in a
+fixed order into its warp's slot in shared memory (one writer a slot: plain adds; the stored-format epilogue `fwd_store_qx`
+reduces a warp's 32 channels by a 31-shuffle butterfly, lane l ending with channel l, its slots in the staged tile's unused 33rd
+column); the block adds its warps' slots in order and those as 128-bit fixed point (value 2^48, |sum| < 2^78) into the kernel's
+own scratch slot (`kern part`, zeroed by the packing kernel), 4 32-bit digits in 4 64-bit words (integer atomics nobody waits
+on: the order the blocks come in changes no bit). A one-block kernel after the conv (`k<i>_f`, conv_cu.c `stats_fin`, glaunch
+`fname`) writes the output's sums, a variance's about the group's mean (as the shift c), and a tiny kernel at the variance's
+place finishes sum (x - mean)^2 = S2 - 2 (mean - c) S1 + M (mean - c)^2 from them and the mean. (wf/nanfix first had the
+blocks add doubles into 128-bit sums in shared memory, each warp and channel, and the last block to finish convert them: ultra's
+data gradients 15.5 -> 24.4 ms; now 13.9.) The reductions get no big kernels
 (`NWC_NO_GNFUSE=1`: they do). Before, the sums were float atomics about the first value any block offered (one atomicCAS):
 dense inference of vesuvius_ps128 differed between runs by ~3e-4 (random data, up to 7e-3 at mean 100), the norm's tiny
 reordering differences grown through the net.
 
 Repeatability (`nwc test norm_repeat`): what a step's norms and losses hang on reduces in a fixed order on the GPU. Besides the
 conv statistics above: a block reduction split over S blocks (a loss's mean, a norm's sums of a plain tensor, emit.c) writes S
-partials and the last of them sums them in order; a GEMM's split-K (emit.c `gemm_finish`) the same per output tile. Two runs
+partials and the last of them sums them in order; a GEMM's split-K stores each split's partials and a kernel after it
+(`k<i>_f`, emit.c `emit_cu_gemm_fin`) adds them, an element a thread, in a fixed order. Two runs
 of a dense inference give the same bits (vesuvius_ps128 128^3: before ~3e-4 apart). Float atomics left, all in the backward
 pass or in ops that are atomic by nature: the direct conv's weight gradient over voxel chunks (conv_cu.c, `chunks > 1`, and
 the block-scaled one), the depthwise conv's weight gradient (emit.c `emit_dw`), a stored format's channel sums under `NWC_ACT`

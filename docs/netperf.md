@@ -247,6 +247,12 @@ stored-format writers ~9 (the largest re-reads an f32 skip), the e2m1 weight-gra
 fp4 weight gradients 7.5, data gradients 15, forward convs 8, the 3-class head's bf16 data and weight gradients 4.5 (x8 its
 floor: 3 channels in a K 16 mma).
 
+Merged with main's wf/nanfix (deterministic reductions; ultra_train 103.8 -> 115.8 ms on main, the data gradients' exact channel
+sums +8.9 ms and split-K partials +1.6): the conv statistics by per-warp slots, a butterfly in the stored-format epilogue and a
+finish kernel, split-K partials summed by a finish kernel (docs/internals.md). The same bits run to run (norm_repeat; vesuvius_ps128
+inference drift 0); ultra_train median 87.8 / 88.1 ms (main 116.2 / 115.4); vesuvius_ps128 train 523.0 / 532.0 ms (main 535.0 /
+534.9), fiber train 538.2 / 547.6 (main 556.6 / 549.6), vesuvius_ps128 infer 117.7 (main 127.3).
+
 All nets (netbench -s 5, train and infer, default f32 activations, best of 2 runs each, main and branch alternated): total
 -0.4 %; timesformer -7 / -12 %, ssl_heads train -8 %, dinovol_vit infer -12 %, primus -2 / -4 % (GEMM float4 loads,
 symmetric products); every other net within +-3 %.
