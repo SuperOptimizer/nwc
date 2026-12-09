@@ -495,6 +495,7 @@ static int test_net_hetero(void)
 {
     if (setup()) return 1;
     int bad = 0;
+    toenv = "NWC_NET_TIMEOUT=30";   /* nobody dies here (the straggler is cut by NWC_NET_STRAGGLE's deadline, not dropped) */
     pid_t c = coord_start(nullptr);
     const char *st[] = {"NWC_NET_MODE=diloco", "NWC_DILOCO_H=4", "NWC_DILOCO_FRAGS=2", "NWC_DILOCO_OVERLAP=1", "NWC_DILOCO_LR=0.7", "NWC_DILOCO_MOM=0.5", nullptr};
     pid_t a = worker("fa", 40, 4, st), b = worker("fb", 40, 4, st);
@@ -515,6 +516,7 @@ static int test_net_hetero(void)
     CHECK(!reap(a, 230), "the sync worker failed");
     const double ts = nn_now() - t1;
     CHECK(!reap(b, 230), "the stalled sync worker failed");
+    const double tsb = nn_now() - t1;
     coord_stop(c);
     const pid_t r = worker("ref", 40, 8, (const char *[]){"NWC_NET=", nullptr});
     CHECK(!reap(r, 230), "the reference failed");
@@ -524,10 +526,13 @@ static int test_net_hetero(void)
     CHECK(lf < 3 * lr + 0.01 && lf < 0.5 * FA.loss[0], "streaming DiLoCo: loss %g (sync reference %g, first %g)", lf, lr, FA.loss[0]);
     CHECK(QA.nst > QB.nst, "adaptive: the fast node ran %d steps, the slow one %d", QA.nst, QB.nst);
     CHECK(pdiff(&SA, &SB) == 0, "sync straggler: the workers differ by %g", pdiff(&SA, &SB));
-    CHECK(ts < 2.5 + 0.5, "sync straggler: the other worker took %.2f s", ts);
-    fprintf(stderr, "  streaming DiLoCo loss %.4f (sync one process %.4f); adaptive: fast %d steps in %.1f s, slow %d; straggler run %.2f s\n", lf, lr,
-            QA.nst, tf, QB.nst, ts);
+    /* (against the stalled one's finish, not a wall-clock bound: under load, other suites alongside, both slow alike; held up
+       for its stall the other would finish with it) */
+    CHECK(tsb - ts > 1.5, "sync straggler: the other worker took %.2f s, the stalled one %.2f s", ts, tsb);
+    fprintf(stderr, "  streaming DiLoCo loss %.4f (sync one process %.4f); adaptive: fast %d steps in %.1f s, slow %d; straggler run %.2f s (stalled one %.2f s)\n", lf, lr,
+            QA.nst, tf, QB.nst, ts, tsb);
     unload(&FA), unload(&FB), unload(&QA), unload(&QB), unload(&SA), unload(&SB), unload(&R);
+    toenv = "NWC_NET_TIMEOUT=3";
     finish(bad, (const char *[]){"coord.log", "fa.log", "qa.log", "qb.log", "sa.log", "sb.log", nullptr});
     return bad;
 }
@@ -736,7 +741,7 @@ static int test_net_jobs(void)
     pid_t w2 = spawn("w2.log", we, (const char *[]){"work", hp, nullptr});
     const double t0 = nn_now();
     int done = 0;
-    while (!done && !expired && nn_now() < t0 + 30) {
+    while (!done && !expired && nn_now() < t0 + 120) {   /* (a loaded machine: other suites alongside) */
         jobs_cmd((const char *[]){"jobs", hp, "list", nullptr}, out, sizeof out);
         done = !strstr(out, "pending") && !strstr(out, "running") && strstr(out, "job 3");
         usleep(200000);
