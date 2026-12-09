@@ -157,6 +157,7 @@ static int var_case(int backend, int conv, const char *prec)
 }
 static int test_norm_variance(void)
 {
+    unsetenv("NWC_ACT");   /* (values 1e3 +- 1: an e4m3 or e2m1 store keeps none of the variance; the runner restores it after) */
     int bad = var_case(BK_CPU, 0, nullptr);
     if (!gpu_here()) return bad;
     bad |= var_case(BK_GPU, 0, nullptr);
