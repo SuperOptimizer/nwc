@@ -282,7 +282,7 @@ static int jit_vs_ref(int bk)
             const double e = fabs((double)a[k] - b[k]) / (1 + fabs((double)a[k]));
             if (!fp_le(e, worst)) worst = e, at = k;
         }
-        const int ok = n == m && fp_le(worst, 2e-5);
+        const int ok = n == m && fp_le(worst, fmax(2e-5, 4 * nwc_gemm_eps()));   /* (NWC_GEMM=bf16, NWC_PREC auto: bf16 operands) */
         printf("  %-14s %s (%lld values, worst relative error %.1e at %lld: %.7g vs %.7g)\n", cases[i].name, ok ? "ok" : "FAIL",
                (long long)n, worst, (long long)at, b[at], a[at]);
         bad |= !ok;

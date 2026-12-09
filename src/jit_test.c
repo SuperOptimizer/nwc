@@ -151,7 +151,7 @@ static int big(int bk)
 static int test_jit_big_cpu(void) { return big(BK_CPU); }
 NWC_TEST_F(jit_big_cpu, NWC_T_QUICK);
 static int test_jit_big_gpu(void) { return have_gpu() ? big(BK_GPU) : (printf("  no GPU\n"), NWC_SKIP); }
-NWC_TEST_F(jit_big_gpu, NWC_T_QUICK);
+NWC_TEST_F(jit_big_gpu, NWC_T_QUICK | NWC_T_PLAIN);   /* (indexing at f32's exactness) */
 
 /* training: the same run on the reference and on bk; the loss curves agree and the steps replay one program */
 static int train(int bk)
@@ -168,7 +168,8 @@ static int train(int bk)
     nwc_set_backend(BK_CPU);
     printf("  reference loss %.5f -> %.5f (accuracy %.3f); compiled %.5f -> %.5f (%.3f); %d runs, %d new programs\n", r0, r1, ra, a0, a1, aa,
            s1.runs - s0.runs, s1.programs - s0.programs);
-    return !(fp_le(fabs(a1 - r1), 1e-3 + 0.02 * r1) && fp_le(fabs(a0 - r0), 1e-5) && s1.programs - s0.programs <= 2 && s1.runs - s0.runs == 60);
+    const double ge = bk == BK_GPU ? nwc_gemm_eps() : 0;   /* (bf16 operands: the first loss to their unit, 60 steps' drift x4) */
+    return !(fp_le(fabs(a1 - r1), 1e-3 + (ge > 0 ? 0.25 : 0.02) * r1) && fp_le(fabs(a0 - r0), 1e-5 + ge * r0) && s1.programs - s0.programs <= 2 && s1.runs - s0.runs == 60);
 }
 static int test_jit_train_cpu(void) { return train(BK_CPU); }
 NWC_TEST_F(jit_train_cpu, NWC_T_QUICK);

@@ -119,7 +119,7 @@ static int test_gopt_infer(void)
         double m = 0, e = 0;
         for (int64_t j = 0; j < osz[i]; j++) m = fmax(m, fabs(a[i][j])), e = fmax(e, fabs(a[i][j] - b[i][j]));
         worst = fmax(worst, e / fmax(m, 1e-30));
-        bad |= !(e <= 1e-4 * fmax(m, 1e-30));
+        bad |= !(e <= fmax(1e-4, 4 * nwc_gemm_eps()) * fmax(m, 1e-30));   /* (bf16 operands: rewrites move the roundings) */
     }
     static const char *const want[] = {"norm-shift", "merge parallel convs", "avg-pool", "fold 1x1", "fold affine", "channel concat", "linear upsample"};
     printf("  %s\n  worst relative error %.2e\n", rep, worst);
@@ -146,7 +146,7 @@ static int test_gopt_train(void)
     printf("  losses %.6f %.6f %.6f / rewritten %.6f %.6f %.6f, params %.9g / %.9g%s\n", la[0], la[1], la[2], lb[0], lb[1], lb[2], ca, cb, bad ? " FAIL" : "");
     return bad;
 }
-NWC_TEST_F(gopt_train, NWC_T_QUICK);
+NWC_TEST_F(gopt_train, NWC_T_QUICK | NWC_T_PLAIN);   /* (f32 rewrites' parameters to 1e-5 after AdamW, which amplifies bf16's) */
 
 /* NWC_JOINT=1 on the same net, the rewrite forced into the candidates (NWC_GRAPHOPT_TEST): both graphs calibrated, lowered,
    costed; the choice trains like the plain graph */

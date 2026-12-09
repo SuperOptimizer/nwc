@@ -109,7 +109,7 @@ static int test_tile_field(void)
     }
     return bad;
 }
-NWC_TEST_F(tile_field, NWC_T_QUICK);
+NWC_TEST_F(tile_field, NWC_T_QUICK | NWC_T_PLAIN);   /* (the tiling's geometry and exactness, in f32) */
 
 static int test_tile_infer(void)
 {
@@ -149,7 +149,7 @@ static int test_tile_infer(void)
     free(v);
     return bad;
 }
-NWC_TEST_F(tile_infer, NWC_T_QUICK);
+NWC_TEST_F(tile_infer, NWC_T_QUICK | NWC_T_PLAIN);
 
 /* zarr in, zarr out */
 static int test_tile_zarr(void)
