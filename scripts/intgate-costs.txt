@@ -6,6 +6,7 @@ mode:def 300
 mode:fp8 300
 mode:mx4 330
 mode:go 300
+mode:auto 330
 ref 420
 det 130
 nan:vesuvius_ps128 190

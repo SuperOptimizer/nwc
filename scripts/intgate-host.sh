@@ -14,7 +14,7 @@
 #   TUNED   nets whose smoke tunes (NWC_TUNE=fresh: the tuner and the schedule search run whatever is cached); the others run
 #           NWC_TUNE=cached NWC_SEARCH=cached (cached picks and schedules, no tuning), the way a net runs after its first time
 # Jobs:
-#   mode:M          the GPU suite in mode M (testmodes.sh: def fp8 mx4 go bf16), NWC_TEST_REQUIRE_GPU=1: a skip fails
+#   mode:M          the GPU suite in mode M (testmodes.sh: def fp8 mx4 go bf16 auto), NWC_TEST_REQUIRE_GPU=1: a skip fails
 #                   unless the test is NWC_T_HW (a GPU feature this one lacks)
 #   ref             mode def under NWC_SASS=ptxas (NVIDIA's assembler: the reference for our own SASS), its own mcuda cache
 #   det             determinism: norm_repeat, ufsm_tiny's train losses twice equal, its inference output bitwise equal

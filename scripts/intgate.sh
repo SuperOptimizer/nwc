@@ -27,7 +27,7 @@
 #   -r REPO  the nwc repository the commit comes from (default this checkout)
 #   -n       print the plan (jobs, costs, the longest-first assignment) and stop;  -N  do not update WARM;  -U  update it even
 #            when the gate failed (its kernels are as good; a tuned net that failed may leave a bad pick: rerun it -t)
-# Jobs (scripts/intgate-host.sh): mode:def mode:fp8 mode:mx4 mode:go (the GPU suite, NWC_TEST_REQUIRE_GPU=1: any skip but an
+# Jobs (scripts/intgate-host.sh): mode:def mode:fp8 mode:mx4 mode:go mode:auto (the GPU suite, NWC_TEST_REQUIRE_GPU=1: any skip but an
 # NWC_T_HW test's fails), ref (def under NWC_SASS=ptxas), det (determinism), nan:vesuvius_ps128 nan:fiber (nancheck.sh),
 # cpu (the CPU suite), smoke:NET for every examples/nets/NET.c (train 1 + infer 1), microc (with -M).
 # Scheduling: one queue, longest first (costs: -p's measurements, else the table); a host takes the next job it can run (its
@@ -68,7 +68,7 @@ WORK=${WORK:-/data/intgate-$RUNID}
 
 # ---- the jobs and their costs ----
 alljobs() {
-    for m in def fp8 mx4 go; do echo mode:$m; done
+    for m in def fp8 mx4 go auto; do echo mode:$m; done
     echo ref; echo det; echo nan:vesuvius_ps128; echo nan:fiber; echo cpu
     git -C "$REPO" ls-tree --name-only "$FULL" examples/nets/ | sed -n 's|^examples/nets/\(.*\)\.c$|smoke:\1|p'
     [ -z "$MICROC" ] || echo microc

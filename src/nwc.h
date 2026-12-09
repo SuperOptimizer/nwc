@@ -135,7 +135,8 @@ nt nwc_quant_store(nt x, int fmt, uint64_t seed);
    NWC_W_E4M3: e4m3 on the block-scaled mma, an e2m1 input widened to e4m3 (as NWC_MXF4=0); bf16 mma; f32 FMA */
 enum { NWC_W_DEF, NWC_W_BF16, NWC_W_F32, NWC_W_E4M3 };
 int nwc_prec_on(void);
-int nwc_prec_auto(void);   /* NWC_PREC=auto, or unset on the GPU with NWC_ACT unset and NWC_GEMM unset or bf16: the table / rules */
+int nwc_prec_auto(void);
+double nwc_gemm_eps(void);   /* tests: the GPU GEMM operands' rounding unit in this mode (bf16 2^-8, tf32 2^-11, f32 0) */   /* NWC_PREC=auto, or unset on the GPU with NWC_ACT unset and NWC_GEMM unset or bf16: the table / rules */
 /* the step's graph with each site's format (searched, or cached per graph key); the roots to run (malloc'd) */
 nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets);
 nt_node *const *nwc_step_nodes(size_t *n);   /* the open step's nodes, in creation order */
@@ -184,7 +185,7 @@ enum {
     NWC_T_SOLO = 1,    /* runs with no other test beside it (many processes, wall-clock timing, much memory) */
     NWC_T_TUNE = 2,    /* tests the tuner or the schedule search: NWC_TUNE / NWC_SEARCH left as the user set them (others: 0) */
     NWC_T_QUICK = 4,   /* in `nwc test --quick`, the inner-loop tier */
-    NWC_T_PLAIN = 8,   /* runs with NWC_ACT* unset whatever the suite's mode (inherently f32: grad's finite differences);
+    NWC_T_PLAIN = 8,   /* runs with NWC_ACT* and NWC_GEMM unset, NWC_PREC=f32, whatever the suite's mode (inherently f32: grad's finite differences);
                           NWC_TEST_NOPLAIN=1 runs it in the mode anyway */
     NWC_T_HW = 16,     /* needs a GPU feature only some have (tcgen05: sm_100a / sm_103a): its skip elsewhere is not a failure
                           under NWC_TEST_REQUIRE_GPU */

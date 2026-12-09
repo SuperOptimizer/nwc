@@ -461,6 +461,15 @@ double nwc_act_eps(void)
     return !e ? 0 : !strcmp(e, "bf16") ? 0x1p-8 : !strcmp(e, "mx4") ? 0x1p-2 : 0;
 }
 
+/* the GPU GEMM's operand rounding unit (tests' tolerances in a mode): bf16 2^-8, tf32 2^-11, f32 0; NWC_PREC auto runs bf16 */
+double nwc_gemm_eps(void)
+{
+    if (nwc_backend() != BK_GPU) return 0;
+    const char *g = getenv("NWC_GEMM");
+    if (!g || !*g) return nwc_prec_auto() ? 0x1p-8 : 0;
+    return !strcmp(g, "bf16") ? 0x1p-8 : !strcmp(g, "tf32") ? 0x1p-11 : 0;
+}
+
 /* NWC_ACT's placement: at the producers (default) or NWC_ACT_AT=in at every conv operand (each one stored by a kernel of its own) */
 int nwc_act_out(void)
 {
