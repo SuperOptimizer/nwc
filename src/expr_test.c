@@ -71,6 +71,6 @@ static int test_expr_bounds(void)
     return bad;
 }
 
-NWC_TEST(expr_mod_div);
-NWC_TEST(expr_subst);
-NWC_TEST(expr_bounds);
+NWC_TEST_F(expr_mod_div, NWC_T_QUICK);
+NWC_TEST_F(expr_subst, NWC_T_QUICK);
+NWC_TEST_F(expr_bounds, NWC_T_QUICK);
