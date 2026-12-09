@@ -530,6 +530,11 @@ static void tune(jprog *p, void **scratch)
         const int nc = nwc_gemm_candidates(k, kp, dp.multiProcessorCount, cand, 64);
         const int h0 = heuristic(k, cand, nc, dp.multiProcessorCount);
         p->cfg[i] = cand[h0];
+        if (getenv("NWC_GEMM_CAND")) {   /* (debugging: candidate i for every GEMM, where it can launch) */
+            const int f = atoi(getenv("NWC_GEMM_CAND"));
+            if (f >= 0 && f < nc && nwc_gemm_ok(k, &cand[f])) p->cfg[i] = cand[f];
+            continue;
+        }
         /* below ~16M multiply-adds a kernel takes microseconds: not worth a search */
         if (!tuning || nc == 1 || (double)k->gb * (double)k->gm * (double)k->gn * (double)k->gk < 16e6) continue;
         /* the key: this kernel's source at the first schedule, the device and the instruction */
