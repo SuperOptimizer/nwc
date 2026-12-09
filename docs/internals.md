@@ -16,7 +16,12 @@ loop-variable numbers (b12, t40, v3) are renumbered in order of first use (`nwc_
 (`emit.c`: elementwise, fused, movement, norms) take their sizes as arguments: the emitter writes each size, stride, constant
 and divisor as a marker (`\001<type><hex>\002`), and the build lifts the markers into parameters `nwcP<i>` after the buffers,
 their values kept with the kernel (`kern.pv`) and passed at launch. A divisor is passed as its magic number
-(`nwc_udiv_magic`: x / d = (mulhi(x, m) + x) >> l for x < 2^31), so a runtime division costs what a constant one did. One
+(`nwc_udiv_magic`: x / d = (mulhi(x, m) + x) >> l for x < 2^31), so a runtime division costs what a constant one did; a
+power of two as a shift or a mask (the text says only that it is one). What literals buy stays literal: divisors the fast
+path does not take (floor division of a negative dividend), reduction loops of 16 or fewer (unrolled), the step of a block
+reduction's loop (32-bit), and stencils (a depthwise conv's weight gradient, reductions over 64 or fewer elements: their
+per-element index arithmetic folds; lifted, mednext was 16% slower). An unrolled map whose domain is its output's shape
+stores at its flat index. One
 kernel then serves every shape of its op pattern: ink3d's cold run compiles 410 kernels where it compiled 1829. Kernels of
 2^31 elements or more, and `NWC_NO_LIFT=1`, keep their sizes as literals. Convs, GEMMs and attention keep theirs (their
 tiles and loop bounds are specialised: each of ink3d's convs is about 3% of its step). `NWC_KLIST=file` appends each
