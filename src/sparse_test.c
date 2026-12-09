@@ -76,7 +76,7 @@ static int test_sparse24(void)
     printf("  %d of 336 kept (%d backends)%s\n", nz, nb, bad ? " FAIL" : "");
     return bad || nz > 168;
 }
-NWC_TEST(sparse24);
+NWC_TEST_F(sparse24, NWC_T_QUICK);
 
 /* nt_sparse24t of w [8][12][3] and nt_sparse48p of v [6][16] (axis 1): the masked values and the straight-through gradients */
 static void maskt_run(int bk, const float *w, const float *v, const float *r, const float *rv, float *o)
@@ -163,7 +163,7 @@ static int test_sparse24t(void)
     printf("  transposable 2:4 and pair-wise 4:8 masks (%d backends)%s\n", nb, bad ? " FAIL" : "");
     return bad != 0;
 }
-NWC_TEST(sparse24t);
+NWC_TEST_F(sparse24t, NWC_T_QUICK);
 
 /* the plans of the convs of roots r: bit 0 a forward conv on the sparse mma (desc kind sk), bit 1 a data gradient on it */
 static int sparse_planned(int n, nt *r, const char *sk)
@@ -278,7 +278,7 @@ static int test_conv_sparse24(void)
     unsetenv("NWC_DCV"), unsetenv("NWC_DCONV_ANY");
     return bad;
 }
-NWC_TEST(conv_sparse24);
+NWC_TEST_F(conv_sparse24, NWC_T_QUICK | NWC_T_PLAIN);
 
 /* stored formats (NWC_ACT=fp8 / mx4): conv 2 of conv(relu(conv(X, W1) + .1), W2) on sparse weights (fp8: transposable 2:4, the
    forward and the data gradient on the e4m3 sparse mma; mx4: pair-wise 4:8, the forward on the e2m1 one), against the
@@ -366,4 +366,4 @@ static int test_conv_sparse_mx(void)
     unsetenv("NWC_DCONV_ANY");
     return bad;
 }
-NWC_TEST(conv_sparse_mx);
+NWC_TEST_F(conv_sparse_mx, NWC_T_QUICK);

@@ -313,4 +313,4 @@ static int test_pt_load(void)
     printf("  %s\n", bad ? "FAIL" : "ok (6 + 1 tensors: f32 / f16 / bf16 / f64, strided, at an offset)");
     return bad;
 }
-NWC_TEST(pt_load);
+NWC_TEST_F(pt_load, NWC_T_QUICK);

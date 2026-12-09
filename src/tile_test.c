@@ -110,7 +110,7 @@ static int test_tile_field(void)
     }
     return bad;
 }
-NWC_TEST(tile_field);
+NWC_TEST_F(tile_field, NWC_T_QUICK);
 
 static int test_tile_infer(void)
 {
@@ -150,7 +150,7 @@ static int test_tile_infer(void)
     free(v);
     return bad;
 }
-NWC_TEST(tile_infer);
+NWC_TEST_F(tile_infer, NWC_T_QUICK);
 
 /* zarr in, zarr out */
 static int test_tile_zarr(void)
@@ -198,4 +198,4 @@ static int test_tile_zarr(void)
     free(v), free(ref), free(got);
     return bad;
 }
-NWC_TEST(tile_zarr);
+NWC_TEST_F(tile_zarr, NWC_T_QUICK);

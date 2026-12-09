@@ -77,7 +77,7 @@ static int test_prec_search(void)
            la[2], lb[0], lb[1], lb[2], ca, cb, bad ? " FAIL" : "");
     return bad;
 }
-NWC_TEST(prec_search);
+NWC_TEST_F(prec_search, NWC_T_QUICK);
 
 /* NWC_JOINT=1: the same net under the joint search (rewrite x precision x schedule); its choice trains like f32 within the A/B's
    tolerance, a second run takes it from the cache (no search) and reproduces the first. */
@@ -105,4 +105,4 @@ static int test_joint_search(void)
            la[2], lc[0], lc[1], lc[2], n1 - n0, bad ? " FAIL" : "");
     return bad;
 }
-NWC_TEST(joint_search);
+NWC_TEST_F(joint_search, NWC_T_QUICK);

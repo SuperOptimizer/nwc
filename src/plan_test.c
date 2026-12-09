@@ -92,7 +92,7 @@ static int test_plan_budget(void)
     for (int i = 0; i < 3 * NL; i++) free(ref[i]), free(got[i]);
     return bad;
 }
-NWC_TEST(plan_budget);
+NWC_TEST_F(plan_budget, NWC_T_QUICK | NWC_T_PLAIN);
 
 /* No budget set: on the GPU the plan takes the device's free memory less a reserve (as the device reports it; then, through
    nwc_vram_free_test, as if another job held all but 60% of the step's live peak) and recomputes or offloads to fit it, with
@@ -162,4 +162,4 @@ static int test_plan_auto(void)
     for (int i = 0; i < 3 * NL; i++) free(ref[i]), free(got[i]);
     return bad;
 }
-NWC_TEST(plan_auto);
+NWC_TEST_F(plan_auto, NWC_T_QUICK | NWC_T_PLAIN);
