@@ -463,12 +463,18 @@ static void scr_drop(void **scr, const int *sl, int ns)
         if (scr[sl[s]]) cudaFree(scr[sl[s]]), scr[sl[s]] = nullptr;
 }
 
+/* the GEMMs: each kernel's candidates in one module, timed on scratch buffers. All of a program's untuned GEMMs at once:
+   their modules compiled side by side (nwc_cc_many) and by the workers, then timed in turn; kernels of the same source
+   (identical layers) searched once */
 static void tune(jprog *p, void **scratch)
 {
     const gprec prec = gemm_prec();
     const int tuning = !getenv("NWC_TUNE") || strcmp(getenv("NWC_TUNE"), "0");
     struct cudaDeviceProp dp;
     cudaGetDeviceProperties(&dp, 0);
+    typedef struct { int i, nc, lead, pick; gcfg cand[64]; char path[1300]; } gjob;
+    gjob *G = nullptr;
+    int ng = 0;
     for (int i = 0; i < p->nk; i++) {
         const kern *k = &p->k[i];
         if (k->kind != K_GEMM) continue;
@@ -494,71 +500,105 @@ static void tune(jprog *p, void **scratch)
             if (fscanf(f, "%d", &pick) != 1 || pick < 0 || pick >= nc) pick = -1;
             fclose(f);
         }
-        if (pick < 0 && tune_cached) continue;
-        if (pick < 0) {
-            const double jg0 = nwc_wall();
-            nwc_jt.ngemm++;
-            /* every candidate in one module, timed on scratch buffers */
-            char *src = nwc_emit_cu(&(jprog){.nk = 0});   /* the prelude alone */
-            size_t sl = strlen(src);
-            for (int c = 0; c < nc; c++) {
-                char nm[16];
-                snprintf(nm, sizeof nm, "c%d", c);
-                char *body = nwc_emit_cu_gemm(p, i, &cand[c], nm);
-                const size_t bl = strlen(body);
-                src = realloc(src, sl + bl + 1);
-                memcpy(src + sl, body, bl + 1), sl += bl;
-                free(body);
-            }
-            if (!nwc_cc_cached(src, 1)) pool_open();
-            char *ptxp = nwc_cc(src, 1);
-            free(src);
-            FILE *pf = fopen(ptxp, "rb");
-            fseek(pf, 0, SEEK_END);
-            const long n = ftell(pf);
-            fseek(pf, 0, SEEK_SET);
-            char *ptx = malloc((size_t)n + 1);   /* kept: mcuda holds on to it */
-            if (fread(ptx, 1, (size_t)n, pf) != (size_t)n) nwc_fail("cannot read %s", ptxp);
-            ptx[n] = 0;
-            fclose(pf);
-            struct __mcuda_module *m = calloc(1, sizeof *m);
-            m->ptx = ptx, m->name = "nwc-tune";
-            cu_precompile(ptxp, m, nc);
-            free(ptxp);
-            int sl2[256];
-            const int ns = nwc_kslots(p, k, sl2);
-            void *args[256];
-            scr_take(p, scratch, sl2, ns);
-            for (int s2 = 0; s2 < ns; s2++) args[s2] = &scratch[sl2[s2]];
-            double best = 1e30;
-            const double jl0 = nwc_wall();
-            nwc_jt.ngl += 4 * nc;
-            for (int c = 0; c < nc; c++) {
-                unsigned grid[3], block[3];
-                nwc_gemm_grid(k, &cand[c], grid, block);
-                static char names[64][8];
-                snprintf(names[c], 8, "c%d", c);
-                double t = 1e30;
-                for (int r = 0; r < 4; r++) {
-                    const double t0 = wall();
-                    if (__mcuda_launch(m, names[c], grid, block, 0, nullptr, args)) { t = 1e30; break; }
-                    ck(cudaDeviceSynchronize(), "tune");
-                    const double dt = wall() - t0;
-                    if (r && dt < t) t = dt;   /* the first run loads the kernel */
-                }
-                if (t < best) best = t, pick = c;
-            }
-            nwc_jt.tgl += nwc_wall() - jl0;
-            scr_drop(scratch, sl2, ns);
-            if (pick < 0) pick = 0;
-            nwc_jt.tgemm += nwc_wall() - jg0;
-            if (getenv("NWC_TUNE_VERBOSE"))
-                fprintf(stderr, "nwc tune: kernel %d (%lld x %lld x %lld, batch %lld): candidate %d of %d, %.3f ms\n", i, (long long)k->gm,
-                        (long long)k->gn, (long long)k->gk, (long long)k->gb, pick, nc, best * 1e3);
-            if ((f = fopen(path, "w"))) fprintf(f, "%d\n", pick), fclose(f);
+        if (pick >= 0) {
+            p->cfg[i] = cand[pick];
+            continue;
         }
-        p->cfg[i] = cand[pick];
+        if (tune_cached) continue;
+        G = realloc(G, sizeof *G * (size_t)(ng + 1));
+        gjob *g = &G[ng];
+        g->i = i, g->nc = nc, g->lead = -1, g->pick = -1;
+        memcpy(g->cand, cand, sizeof cand), strcpy(g->path, path);
+        for (int q = 0; q < ng && g->lead < 0; q++)
+            if (G[q].lead < 0 && !strcmp(G[q].path, path)) g->lead = q;
+        ng++;
     }
+    if (!ng) return;
+    const double jg0 = nwc_wall();
+    int nl = 0;
+    char **srcs = malloc(sizeof *srcs * (size_t)ng);
+    int *who = malloc(sizeof *who * (size_t)ng);
+    for (int q = 0; q < ng; q++) {
+        if (G[q].lead >= 0) continue;
+        char *src = nwc_emit_cu(&(jprog){.nk = 0});   /* the prelude alone */
+        size_t sl = strlen(src);
+        for (int c = 0; c < G[q].nc; c++) {
+            char nm[16];
+            snprintf(nm, sizeof nm, "c%d", c);
+            char *body = nwc_emit_cu_gemm(p, G[q].i, &G[q].cand[c], nm);
+            const size_t bl = strlen(body);
+            src = realloc(src, sl + bl + 1);
+            memcpy(src + sl, body, bl + 1), sl += bl;
+            free(body);
+        }
+        srcs[nl] = src, who[nl++] = q;
+    }
+    int cached = 1, nkern = 0;
+    for (int q = 0; q < nl; q++) cached &= nwc_cc_cached(srcs[q], 1), nkern += G[who[q]].nc;
+    if (!cached) pool_open();
+    char **paths = nwc_cc_many(srcs, nl, 1);
+    struct __mcuda_module **mods = malloc(sizeof *mods * (size_t)nl);
+    for (int q = 0; q < nl; q++) {
+        FILE *pf = fopen(paths[q], "rb");
+        if (!pf) nwc_fail("cannot read %s", paths[q]);
+        fseek(pf, 0, SEEK_END);
+        const long n = ftell(pf);
+        fseek(pf, 0, SEEK_SET);
+        char *ptx = malloc((size_t)n + 1);   /* kept: mcuda holds on to it */
+        if (fread(ptx, 1, (size_t)n, pf) != (size_t)n) nwc_fail("cannot read %s", paths[q]);
+        ptx[n] = 0;
+        fclose(pf);
+        mods[q] = calloc(1, sizeof *mods[q]);
+        mods[q]->ptx = ptx, mods[q]->name = "nwc-tune";
+        free(srcs[q]);
+    }
+    cu_precompile_many(paths, mods, nl, nkern);
+    for (int q = 0; q < nl; q++) free(paths[q]);
+    free(paths), free(srcs);
+    const double jl0 = nwc_wall();
+    for (int l = 0; l < nl; l++) {
+        gjob *g = &G[who[l]];
+        const kern *k = &p->k[g->i];
+        struct __mcuda_module *m = mods[l];
+        nwc_jt.ngemm++;
+        int sl2[256];
+        const int ns = nwc_kslots(p, k, sl2);
+        void *args[256];
+        scr_take(p, scratch, sl2, ns);
+        for (int s2 = 0; s2 < ns; s2++) args[s2] = &scratch[sl2[s2]];
+        double best = 1e30;
+        int pick = -1;
+        nwc_jt.ngl += 4 * g->nc;
+        for (int c = 0; c < g->nc; c++) {
+            unsigned grid[3], block[3];
+            nwc_gemm_grid(k, &g->cand[c], grid, block);
+            static char names[64][8];
+            snprintf(names[c], 8, "c%d", c);
+            double t = 1e30;
+            for (int r = 0; r < 4; r++) {
+                const double t0 = wall();
+                if (__mcuda_launch(m, names[c], grid, block, 0, nullptr, args)) { t = 1e30; break; }
+                ck(cudaDeviceSynchronize(), "tune");
+                const double dt = wall() - t0;
+                if (r && dt < t) t = dt;   /* the first run loads the kernel */
+            }
+            if (t < best) best = t, pick = c;
+        }
+        scr_drop(scratch, sl2, ns);
+        g->pick = pick < 0 ? 0 : pick;
+        if (getenv("NWC_TUNE_VERBOSE"))
+            fprintf(stderr, "nwc tune: kernel %d (%lld x %lld x %lld, batch %lld): candidate %d of %d, %.3f ms\n", g->i, (long long)k->gm,
+                    (long long)k->gn, (long long)k->gk, (long long)k->gb, g->pick, g->nc, best * 1e3);
+        FILE *f = fopen(g->path, "w");
+        if (f) fprintf(f, "%d\n", g->pick), fclose(f);
+    }
+    nwc_jt.tgl += nwc_wall() - jl0;
+    for (int q = 0; q < ng; q++) {
+        const int pk = G[q].lead < 0 ? G[q].pick : G[G[q].lead].pick;
+        p->cfg[G[q].i] = G[q].cand[pk];
+    }
+    free(mods), free(who), free(G);
+    nwc_jt.tgemm += nwc_wall() - jg0;
 }
 
 /* ---- the direct convs' variants (conv_cu.c: tile, warps, channel chunk, stages of the shared ring, launch bounds, staging
@@ -626,12 +666,16 @@ typedef struct {
     int i, lead, round, on, nc, best[NWC_DV], cand[64][NWC_DV], nsq, sq[64];   /* sq: its candidates sent to the workers */
     int nmcc;                 /* its candidates' mcc not yet done (they are in tctx's queue or running) */
     nwc_ccjob *job[64];
-    /* when ready to time (tune_prep): its candidates' launches, their times so far, its buffers; fast: the fastest */
+    /* when ready to time (tune_prep): its candidates' launches, their times so far, its buffers */
     unsigned grid[64][3], block[64][3];
     size_t shm[64];
     double tm[64];
-    int ns, sl[256], fast;
+    int ns, sl[256];
     void *args[256];
+    /* the fastest candidate as timed, to keep the GPU warm with (its own copy: the next round's modules replace m[]) */
+    struct __mcuda_module *wm;
+    unsigned wgrid[3], wblock[3];
+    size_t wshm;
     double bt, t0c;
     char *path, seen[64][128], kn[16];
     struct __mcuda_module *m[64];
@@ -828,7 +872,7 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
         if (cur < 0) {
             if (last >= 0 && wall() > idle + 0.05) {   /* (about every 50 ms: the GPU is kept warm, the workers barely shared) */
                 ctune *w = &T[last];
-                __mcuda_launch(w->m[w->fast], w->kn, w->grid[w->fast], w->block[w->fast], w->shm[w->fast], nullptr, w->args);
+                __mcuda_launch(w->wm, w->kn, w->wgrid, w->wblock, w->wshm, nullptr, w->args);
                 cudaDeviceSynchronize();
                 idle = wall();
             }
@@ -881,7 +925,11 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
             if (!c) t0c = t->tm[c];
             if (t->tm[c] < rbest) rbest = t->tm[c], pick = c;
         }
-        t->fast = pick < 0 ? 0 : pick;
+        {
+            const int f = pick < 0 ? 0 : pick;
+            t->wm = t->m[f], t->wshm = t->shm[f];
+            memcpy(t->wgrid, t->grid[f], sizeof t->wgrid), memcpy(t->wblock, t->block[f], sizeof t->wblock);
+        }
         if (t->round == 0) t->bt = t0c;
         nwc_jt.tcl += nwc_wall() - jl0;
         t->round++;
