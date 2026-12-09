@@ -124,7 +124,8 @@ static void m_init(void)
     M.init = 1;
     nwc_roofline(&M.bw, M.rate);
     M.launch = nwc_backend() == BK_GPU ? 3e-6 : 2e-6;
-    M.path = nwc_cache_dev_path("joint", "kernel times v1");
+    const char *kp = getenv("NWC_JOINT_KT");   /* (a table of one's own: measurements) */
+    M.path = kp && *kp ? strdup(kp) : nwc_cache_dev_path("tune", "joint kernel times v1");
     FILE *f = fopen(M.path, "r");
     if (!f) return;
     char line[256];
