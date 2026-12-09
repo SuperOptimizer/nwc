@@ -2,6 +2,7 @@
    pool or the GPU, and the copies of parameters each backend keeps. NWC_BACKEND=ref|cpu|gpu picks the backend
    (default cpu). */
 #include <dlfcn.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -588,6 +589,9 @@ static void tune(jprog *p, void **scratch)
             static char names[64][8];
             snprintf(names[c], 8, "c%d", c);
             double t = 1e30;
+            if (getenv("NWC_TUNE_VERBOSE") && atoi(getenv("NWC_TUNE_VERBOSE")) > 1)
+                fprintf(stderr, "nwc tune: kernel %d candidate %d: %dx%dx%d split %d prec %d, grid %u %u %u\n", g->i, c, g->cand[c].bm, g->cand[c].bn,
+                        g->cand[c].bk, g->cand[c].split, (int)g->cand[c].prec, grid[0], grid[1], grid[2]);
             for (int r = 0; r < 4; r++) {
                 const double t0 = wall();
                 if (__mcuda_launch(m, names[c], grid, block, 0, nullptr, args)) { t = 1e30; break; }
@@ -795,6 +799,9 @@ static void tune_prep(jprog *p, void **scratch, ctune *t)
         nwc_conv_grid(&tk, t->grid[c], t->block[c], &t->shm[c], &zero);
         t->tm[c] = __mcuda_launch(t->m[c], t->kn, (unsigned[]){1, 1, 1}, t->block[c], t->shm[c], nullptr, t->args) ? -1 : 1e30;
         cudaGetLastError();
+        const char *tv = getenv("NWC_TUNE_VERBOSE");
+        if (tv && !strcmp(tv, "2") && cudaDeviceSynchronize())
+            fprintf(stderr, "nwc tune: conv kernel %d candidate %d [%s] (load) failed: %s\n", t->i, c, t->seen[c], cudaGetErrorString(cudaGetLastError())), exit(1);
     }
     if (cudaDeviceSynchronize()) cudaGetLastError();
 }
@@ -913,6 +920,8 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
             for (int c = 0; c < nc; c++)
                 for (int r = 0; r < 2 - !pass && t->tm[c] > 0 && (!pass || t->tm[c] < 1.1 * tb); r++) {
                     __mcuda_launch(t->m[c], t->kn, t->grid[c], t->block[c], t->shm[c], nullptr, t->args);
+                    if (verbose && !strcmp(verbose, "2") && cudaDeviceSynchronize())
+                        fprintf(stderr, "nwc tune: conv kernel %d round %d [%s] failed: %s\n", t->i, t->round, t->seen[c], cudaGetErrorString(cudaGetLastError())), exit(1);
                     cudaEventRecord(ev[n + 1], nullptr);
                     who[n++] = c;
                 }
@@ -1383,7 +1392,8 @@ static void plan_gpu(jprog *p)
             work = 0;
         } else if (k->kind == K_GEMM) {
             nwc_gemm_grid(k, &p->cfg[i], l->grid, l->block);
-            if (p->cfg[i].split > 1) l->zero = k->out;
+            if (p->cfg[i].split > 1 && k->part) l->zero = k->part - 1, l->zbytes = (size_t)nwc_gemm_tiles(k, &p->cfg[i]) * 4;   /* (counters: emit.c) */
+            else if (p->cfg[i].split > 1) l->zero = k->out;
             work = 0;
         } else if (k->kind == K_ATTN && nwc_attn_tc(k)) {
             nwc_attn_grid(k, l->grid, l->block, &l->shm);
@@ -1404,7 +1414,8 @@ static void plan_gpu(jprog *p)
             l->grid[0] = (unsigned)(g < 1 ? 1 : g > 65535 ? 65535 : g);
         } else if (nwc_cu_blockred(k)) {
             const int S = nwc_cu_split(p, k);
-            if (S > 1) l->zero = k->out;
+            if (k->part) l->zero = k->part - 1, l->zbytes = (size_t)work * sizeof(float);   /* (its counters: lower.c, emit.c) */
+            else if (S > 1) l->zero = k->out;
             work *= S;
             l->grid[0] = (unsigned)(work < 65535 ? work : 65535);
         } else {
@@ -1439,11 +1450,80 @@ void nwc_gpu_plan(jprog *p)
     if (!p->plan) plan_gpu(p);
 }
 
+/* NWC_NANCHECK=1 (debugging; with NWC_GRAPH=0): the arena filled with NaN before the step (a kernel reading what it did not
+   write, or a sum into an uncleared buffer, shows up), then after each kernel its f32 outputs checked: the first non-finite one
+   is reported and the run stops */
+static int nancheck(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("NWC_NANCHECK") && strcmp(getenv("NWC_NANCHECK"), "0");
+    return on;
+}
+static void nancheck_slot(jprog *p, int i, void **B, int s, const char *what)
+{
+    const jslot *q = &p->slot[s];
+    if (q->dt != NT_F32 || q->cl || !q->numel) return;
+    float *h = malloc((size_t)q->numel * 4);
+    const cudaError_t e = cudaStreamSynchronize(gstream);
+    if (e) nwc_fail("nancheck: kernel %d %s (kind %d): CUDA error %d (%s)", i, kname(i), p->k[i].kind, (int)e, cudaGetErrorString(e));
+    ck(cudaMemcpy(h, B[s], (size_t)q->numel * 4, cudaMemcpyDeviceToHost), "nancheck");
+    int64_t bad = 0, first = -1;
+    for (int64_t j = 0; j < q->numel; j++)
+        if (!isfinite(h[j])) bad++, first = first < 0 ? j : first;
+    if (!strcmp(getenv("NWC_NANCHECK"), "2")) {   /* (2: each output's hash too, to compare runs) */
+        uint64_t hs = 1469598103934665603ull;
+        for (int64_t j = 0; j < q->numel; j++) hs = (hs ^ (uint64_t)((const uint32_t *)h)[j]) * 1099511628211ull;
+        fprintf(stderr, "nancheck: run %d kernel %d %s kind %d %s slot %d hash %016llx\n", p->gruns, i, kname(i), p->k[i].kind, what, s, (unsigned long long)hs);
+    }
+    free(h);
+    if (bad) {
+        const kern *k = &p->k[i];
+        fprintf(stderr, "nancheck: kernel %d %s (kind %d dw %d dph %lld nst %d nxo %d) %s slot %d: %lld of %lld non-finite, first at %lld\n", i,
+                kname(i), k->kind, k->dw, (long long)k->dph[0], k->nst, k->nxo, what, s, (long long)bad, (long long)q->numel, (long long)first);
+        for (int j = 0; j < p->nk; j++)
+            if (p->k[j].out == s || (j > i - 12 && j < i + 12))
+                fprintf(stderr, "  k%d: kind %d out %d dph %lld %lld %lld R %lld %lld %lld\n", j, p->k[j].kind, p->k[j].out, (long long)p->k[j].dph[0],
+                        (long long)p->k[j].dph[1], (long long)p->k[j].dph[2], (long long)p->k[j].dph[3], (long long)p->k[j].dph[4], (long long)p->k[j].dph[5]);
+        const glaunch *l = &p->plan[i];
+        for (int a = 0; a < l->ns; a++) {
+            const jslot *r = &p->slot[l->sl[a]];
+            int64_t nb = 0;
+            if (r->dt == NT_F32 && !r->cl && r->numel) {
+                float *g = malloc((size_t)r->numel * 4);
+                ck(cudaMemcpy(g, B[l->sl[a]], (size_t)r->numel * 4, cudaMemcpyDeviceToHost), "nancheck");
+                for (int64_t j = 0; j < r->numel; j++) nb += !isfinite(g[j]);
+                free(g);
+            }
+            fprintf(stderr, "  arg b%d: kind %d dt %d cl %lld numel %lld, %lld non-finite\n", l->sl[a], r->kind, r->dt, (long long)r->cl, (long long)r->numel, (long long)nb);
+        }
+        exit(3);
+    }
+}
+
 static void enqueue_kernels(jprog *p, void **B)
 {
     prof_init();
     if (!p->plan) plan_gpu(p);
+    char *seen = nancheck() ? calloc((size_t)p->nslot, 1) : nullptr;
     for (int i = 0; i < p->nk; i++) {
+        if (nancheck() && i) {   /* (a strided conv's data gradient: its phases write one output, checked after the last) */
+            const kern *k = &p->k[i - 1];
+            int later = 0;
+            for (int j = i; j < p->nk && !later; j++) later = p->k[j].out == k->out;
+            if (!later) nancheck_slot(p, i - 1, B, k->out, "out");
+            for (int j = 0; j < k->nxo; j++) nancheck_slot(p, i - 1, B, k->xo[j], "xo");
+            for (int j = 0; j < k->nst; j++) nancheck_slot(p, i - 1, B, k->sts[j], "stats");
+        }
+        if (seen) {   /* each temporary poisoned before the first kernel touching it */
+            int sl[256];
+            const int m = nwc_kslots(p, &p->k[i], sl);
+            for (int j = 0; j < m + p->k[i].nst; j++) {
+                const int s = j < m ? sl[j] : p->k[i].sts[j - m];
+                if (seen[s] || p->slot[s].kind != SB_TEMP) continue;
+                seen[s] = 1;
+                if (nwc_slot_bytes(&p->slot[s])) ck(cudaMemsetAsync(B[s], 0xff, nwc_slot_bytes(&p->slot[s]), gstream), "nancheck");
+            }
+        }
         if (p->nxf) nwc_plan_xfer(p, i, B, gstream);
         static cudaEvent_t ev[2];   /* NWC_PROFILE: device time between events either side of the launch */
         if (prof && !ev[0]) ck(cudaEventCreate(&ev[0]), "event"), ck(cudaEventCreate(&ev[1]), "event");
@@ -1456,6 +1536,11 @@ static void enqueue_kernels(jprog *p, void **B)
             ck(cudaEventElapsedTime(&ms, ev[0], ev[1]), "event");
             prof_note(p, i, ms * 1e-3);
         }
+    }
+    free(seen);
+    if (nancheck() && p->nk) {
+        const kern *k = &p->k[p->nk - 1];
+        nancheck_slot(p, p->nk - 1, B, k->out, "out");
     }
 }
 

@@ -553,7 +553,7 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "volume")) return net_volume(net_main(), argc, argv);
     const int train = argc < 2 || strcmp(argv[1], "infer");
-    const int steps = argc > 2 ? atoi(argv[2]) : 10, warm = 3;
+    const int steps = argc > 2 ? atoi(argv[2]) : 10, warm = getenv("NET_WARM") ? atoi(getenv("NET_WARM")) : 3;   /* (NET_WARM: untimed steps) */
     PATCH = argc > 3 ? atoll(argv[3]) : 0;
     net_cfg cfg = net_main();
     if (train && (getenv("NWC_NET") || getenv("NWC_NET_MODE") || getenv("NWC_CKPT_DIR"))) return net_multi(cfg, steps);
@@ -577,8 +577,16 @@ int main(int argc, char **argv)
         nt_opt_init(&o, NT_ADAMW, NP.ntr, NP.tr);
         o.lr = cfg.lr > 0 ? cfg.lr : 1e-4;
     }
+    /* NET_SAME=1 (inference): every step the same input, the output's largest difference to the first step's printed
+       (repeatability: 0 when every kernel reduces in a fixed order), NET_DUMP=file writes it; NET_XMEAN=m: the input's mean m (uniform in m +- 1) */
+    const int same = getenv("NET_SAME") && strcmp(getenv("NET_SAME"), "0") && !train;
+    const double xmean = getenv("NET_XMEAN") ? atof(getenv("NET_XMEAN")) : 0;
+    float *y0 = nullptr;
+    double drift = 0;
+    int nonfin = 0;   /* steps whose loss was not finite (the exit status is 3 then) */
     for (int it = 0; it < steps + warm; it++) {
-        for (int64_t i = 0; i < n; i++) x[i] = (float)((double)(rng(&s) >> 11) / 9007199254740992.0 * 2 - 1);
+        if (!same || !it)
+            for (int64_t i = 0; i < n; i++) x[i] = (float)((double)(rng(&s) >> 11) / 9007199254740992.0 * 2 - 1 + xmean);
         const double t0 = now();
         nt_step_begin();
         NP.k = 0;
@@ -623,8 +631,16 @@ int main(int argc, char **argv)
         }
         nt_step_end();
         ts[it] = (now() - t0) * 1e3;
+        if (same && !it) {
+            y0 = malloc((size_t)no * sizeof *y0), memcpy(y0, y, (size_t)no * sizeof *y0);
+            FILE *df = getenv("NET_DUMP") ? fopen(getenv("NET_DUMP"), "wb") : nullptr;   /* (NET_DUMP=file: the first output, raw f32) */
+            if (df) fwrite(y, sizeof *y, (size_t)no, df), fclose(df);
+        }
+        else if (same)
+            for (int64_t i = 0; i < no; i++) drift = fmax(drift, isfinite(y[i]) ? fabs((double)y[i] - y0[i]) : INFINITY);
         if (it == 0) first = l;
         loss = l;
+        nonfin += train && !isfinite(l);
         if (getenv("NET_VERBOSE")) fprintf(stderr, "step %d %.2f ms loss %.5f\n", it, ts[it], l);
     }
     qsort(ts + warm, (size_t)steps, sizeof *ts, cmpd);
@@ -633,8 +649,11 @@ int main(int argc, char **argv)
     printf(" real %s params %.2fM step_ms %.3f %.3f", cfg.real, (double)NP.count / 1e6, ts[warm], ts[warm + steps / 2]);
     if (train) printf(" loss %.4f %.4f", first, loss);
     if (train && nt_devices() > 1) printf(" devices %d", nt_devices());
+    if (same) printf(" drift %.3g", drift);
+    if (nonfin) printf(" non-finite loss in %d steps", nonfin);
     printf("\n");
+    free(y0);
     nt_opt_free(&o);
     nt_free_all();
-    return 0;
+    return nonfin ? 3 : 0;
 }
