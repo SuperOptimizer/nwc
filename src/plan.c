@@ -237,7 +237,10 @@ static int cmpop(const void *x, const void *y)
 {
     const op *a = x, *b = y;
     if (a->t != b->t) return a->t < b->t ? -1 : 1;
-    return a->type == 2 ? -1 : b->type == 2 ? 1 : 0;
+    if ((a->type == 2) != (b->type == 2)) return a->type == 2 ? -1 : 1;   /* (downloads first; a consistent order: two downloads at
+                                                                           one time made microc's qsort read out of bounds) */
+    if (a->type != b->type) return a->type < b->type ? -1 : 1;
+    return (a->a > b->a) - (a->a < b->a);
 }
 
 static void rewrite(pctx *c, sv *v)
@@ -263,6 +266,7 @@ static void rewrite(pctx *c, sv *v)
     /* every kernel reads the version of each slot live at its time */
     int *map = malloc((size_t)(ns + nv) * sizeof *map);
     kern *nk2 = calloc((size_t)(no + 1), sizeof *nk2);
+    char *remapped = calloc((size_t)nk + 1, 1);   /* (kernels whose pool was remapped on a copy: the originals freed at the end) */
     double *kt = malloc((size_t)(no + 1) * sizeof *kt);
     int nkn = 0, nxf = 0;
     jxfer *xf = calloc((size_t)(2 * ns + 1), sizeof *xf);
@@ -278,10 +282,8 @@ static void rewrite(pctx *c, sv *v)
             else {   /* a copy of the writer, its statistics (atomics another kernel zeroes) left out */
                 const int s = ops[o].a;
                 k = p->k[c->writer[s]];
-                xpool q = {0};
-                memcpy(q.vext, k.p.vext, sizeof q.vext);
-                q.prog = k.p.prog;
-                for (int i = 0; i < k.p.n; i++) x_node(&q, k.p.x[i]);
+                xpool q;
+                x_clone(&q, &k.p);
                 k.p = q;
                 k.nst = 0, k.shs1 = 0, k.part = 0;
                 map[s] = nslot[s];
@@ -289,6 +291,13 @@ static void rewrite(pctx *c, sv *v)
             }
             int any = 0;
             for (int s = 0; s < ns; s++) any |= map[s] >= 0;
+            if (any && ops[o].type == 0) {   /* (remapped on a copy: a later recomputation copies the original kernel; remapping
+                                                its pool in place freed it under that copy, which then read another kernel's) */
+                xpool q;
+                x_clone(&q, &k.p);
+                k.p = q;
+                remapped[ops[o].a] = 1;
+            }
             if (any) remap_kern(&k, map);
             if (ops[o].type == 0 && k.out < ns && map[k.out] >= 0) k.out = map[k.out];
             kt[nkn] = c->kt[ops[o].type == 0 ? ops[o].a : c->writer[ops[o].a]];
@@ -309,7 +318,9 @@ static void rewrite(pctx *c, sv *v)
         if (ops[o].type <= 1) kn++;
         else xf[ops[o].a].at = kn;
     }
-    free(p->k);
+    for (int i = 0; i < nk; i++)
+        if (remapped[i]) x_free(&p->k[i].p);
+    free(p->k), free(remapped);
     p->k = nk2, p->nk = nkn;
     p->xf = xf, p->nxf = nxf, p->host_bytes = hoff;
     p->xfi = malloc((size_t)(nkn + 2) * sizeof *p->xfi);

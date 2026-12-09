@@ -979,7 +979,13 @@ int nwc_attn_fused(nt q, nt v)
     if (e && !strcmp(e, "0")) return 0;
     if (nt_dim(q, -1) > 128 || nt_dim(v, -1) > 128 || q->rank < 2) return 0;
     if (e && !strcmp(e, "1")) return 1;
-    return nwc_backend() == BK_GPU && g && !strcmp(g, "bf16");
+    if (nwc_backend() != BK_GPU) return 0;
+    /* f32: the tiled kernels (attn_cu.c) from 2^24 scores, 2^26 past head dim 96 (winding at 96^3, 1733^2 x 10 heads: train
+       step 421 ms composite, 385 fused; at 192^3 the composite would need 7.6 GB a block) */
+    int64_t sc = nt_dim(q, -2) * nt_dim(v, -2);
+    for (int d = 0; d < q->rank - 2; d++) sc *= q->shape[d];
+    const int tiled = nt_dim(q, -1) <= 96 && nt_dim(v, -1) <= 96;   /* (the tiled backward fits: head dims to 96) */
+    return (g && !strcmp(g, "bf16")) || sc >= (int64_t)1 << 26 || (tiled && sc >= (int64_t)1 << 24);
 }
 
 nt nwc_attention(nt q, nt k, nt v, nt mask, int causal, int64_t win)

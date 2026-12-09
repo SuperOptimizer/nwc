@@ -19,7 +19,7 @@ void nwc_prec_apply(const char *as, int nr, nt_node **roots, void *undo);
 void *nwc_prec_log(void);   /* an empty undo log */
 /* prec.c's candidate choices from the pruned sites (cand[c] malloc'd) */
 enum { NWC_PREC_NC = 5 };
-void nwc_prec_cands(const psite *S, int ns, char *cand[NWC_PREC_NC]);
+void nwc_prec_cands(const psite *S, int ns, const char *head, char *cand[NWC_PREC_NC]);   /* (head: sites kept f32, or nullptr) */
 
 /* a trial: the step's outputs first, then its assignments; the parameters saved, restored after every run */
 typedef struct ptrial ptrial;

@@ -130,6 +130,46 @@ char *nwc_prec_ref(const site *S, int ns)
     return ref;
 }
 
+/* the heads: the convs an output (kind 0: an inference output, the loss) reaches through no other conv, matmul or attention,
+   their input and weight sites (head[i] 1). A head's error reaches the output undamped (a unit normal's 3 channels, a validity
+   logit), and the heads are small: they stay f32 (NWC_PREC_PROTECT=0: searched like the rest). Norms and the attention
+   (softmax) are no sites: f32 statistics, bf16 or f32 attention under NWC_PREC. */
+static int mark_heads(int nr, nt_node *const *roots, const int *kinds, const site *S, int ns, char *head)
+{
+    memset(head, 0, (size_t)ns);
+    const char *e = getenv("NWC_PREC_PROTECT");
+    if (e && !strcmp(e, "0")) return 0;
+    size_t n;
+    nt_node *const *v = nwc_step_nodes(&n);
+    if (!n) return 0;
+    uint64_t lo = UINT64_MAX, top = 0;   /* (ids: creation order; seen indexed from the step's first) */
+    for (size_t i = 0; i < n; i++) top = v[i]->id > top ? v[i]->id : top, lo = v[i]->id < lo ? v[i]->id : lo;
+    char *seen = calloc((size_t)(top - lo) + 2, 1);
+#define FRESH(u) ((u)->id >= lo && (u)->id <= top && !seen[(u)->id - lo])
+    nt_node **st = malloc((n + (size_t)nr + 1) * sizeof *st);
+    size_t sp = 0;
+    int nh = 0;
+    for (int r = 0; r < nr; r++)
+        if (kinds[r] == 0 && FRESH(roots[r])) seen[roots[r]->id - lo] = 1, st[sp++] = roots[r];
+    while (sp) {
+        nt_node *t = st[--sp];
+        if (t->op >= OP_MATMUL) {
+            if (t->op == OP_CONV) {
+                for (int i = 0; i < ns; i++)
+                    if (!head[i] && (S[i].t == t || (S[i].kind != S_W && S[i].t == t->in[0]))) head[i] = 1, nh++;
+            }
+            continue;
+        }
+        for (int k = 0; k < t->nin; k++) {
+            nt_node *u = t->in[k];
+            if (u->op != OP_PARAM && u->op != OP_INPUT && FRESH(u)) seen[u->id - lo] = 1, st[sp++] = u;
+        }
+    }
+#undef FRESH
+    free(seen), free(st);
+    return nh;
+}
+
 /* writes into the graph, undone in reverse */
 typedef struct { int64_t *p, v; nt_node **q, *w; } uent;
 typedef struct { uent *e; int n, cap; } ulog;
@@ -400,13 +440,14 @@ void nwc_prec_calibrate(trial *T, nt_node *const *rr, site *S, int ns)
     free(sv), free(smp), free(C.roots), free(C.targets), free(C.kinds), free(C.dst), free(ref);
 }
 /* 2. candidates */
-void nwc_prec_cands(const site *S, int ns, char *cand[NWC_PREC_NC])
+void nwc_prec_cands(const site *S, int ns, const char *head, char *cand[NWC_PREC_NC])
 {
     for (int c = 0; c < NWC_PREC_NC; c++) {
         cand[c] = malloc((size_t)ns + 1), cand[c][ns] = 0;
         for (int i = 0; i < ns; i++) {
             const site *s = &S[i];
             const int g = s->kind == S_GRAD || s->kind == S_SGRAD;
+            if (head && head[i]) { cand[c][i] = s->kind == S_W ? 'b' : 'f'; continue; }
             if (s->kind == S_W) { cand[c][i] = c == 2 ? 'b' : c < 2 && s->p == '4' ? '8' : s->p; continue; }   /* (fp4 uncapped) */
             /* caps: 0 bf16, 1 fp8, 2 fp8 with bf16 weights, 3 gradients at fp8, 4 none */
             const int cap = c == 0 ? 1 : c <= 2 ? 2 : c == 3 && g ? 2 : 3;
@@ -459,8 +500,10 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
     const int64_t olen = T->olen;
     char *ref = nwc_prec_ref(S, ns);
     nwc_prec_calibrate(T, nullptr, S, ns);
+    char *head = malloc((size_t)ns + 1);
+    const int nh = mark_heads(nr, roots, kinds, S, ns, head);
     char *cand[NWC_PREC_NC];
-    nwc_prec_cands(S, ns, cand);
+    nwc_prec_cands(S, ns, head, cand);
     jprog *p = build_as(T, ref);
     const double tr = time_as(T, p, ref);
     nwc_ptrial_reference(T, p, nullptr, ref);
@@ -469,7 +512,7 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
     double best = tr, bdev = 0;
     char *win = dupas(ref);
     if (vb) {
-        fprintf(stderr, "nwc prec: %d sites, f32 %.3f ms, deviation from itself %.2e over %d of %d steps, losses", ns, tr * 1e3, T->d0, T->Ka, Ks);
+        fprintf(stderr, "nwc prec: %d sites (%d at heads, kept f32), f32 %.3f ms, deviation from itself %.2e over %d of %d steps, losses", ns, nh, tr * 1e3, T->d0, T->Ka, Ks);
         for (int s = 0; s < Ks && T->nout && T->len[0] == 1; s++) fprintf(stderr, " %.5f", T->ro[s * olen]);
         fprintf(stderr, "\n");
     }
@@ -495,8 +538,8 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
     if (vb) {
         for (int i = 0; i < ns; i++) {
             char sh[64];
-            fprintf(stderr, "nwc prec: site %d %-6s %-16s err bf16 %.4f fp8 %.4f mx4 %.4f -> %c\n", i + 1, skn[S[i].kind],
-                    nwc_shape_str(S[i].kind == S_W ? S[i].t->in[1] : S[i].t, sh, sizeof sh), S[i].err[1], S[i].err[2], S[i].err[3], win[i]);
+            fprintf(stderr, "nwc prec: site %d %-6s %-16s err bf16 %.4f fp8 %.4f mx4 %.4f -> %c%s\n", i + 1, skn[S[i].kind],
+                    nwc_shape_str(S[i].kind == S_W ? S[i].t->in[1] : S[i].t, sh, sizeof sh), S[i].err[1], S[i].err[2], S[i].err[3], win[i], head[i] ? " (head)" : "");
         }
         int cnt[5][4] = {{0}};
         for (int i = 0; i < ns; i++) cnt[S[i].kind][lvl(win[i])]++;
@@ -505,7 +548,7 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
         fprintf(stderr, "; %.3f -> %.3f ms (x%.2f), deviation %.2e, search %.1f s\n", tr * 1e3, best * 1e3, tr / best, bdev, now() - t0);
     }
     for (int c = 0; c < NWC_PREC_NC; c++) free(cand[c]);
-    free(ref);
+    free(ref), free(head);
     nwc_ptrial_free(T);
     return win;
 }
@@ -580,8 +623,9 @@ nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_nod
     const char *ce = getenv("NWC_PREC_CACHE");
     const int fresh = ce && !strcmp(ce, "0");   /* (the file not read: search again, once a process) */
     char knobs[160];
-    snprintf(knobs, sizeof knobs, ";prec %g %g %d %s %s", envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
-             getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "");
+    snprintf(knobs, sizeof knobs, ";prec %g %g %d %s %s %s", envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
+             getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
+             getenv("NWC_PREC_PROTECT") ? getenv("NWC_PREC_PROTECT") : "");
     const uint64_t h = fingerprint(nr, roots, kinds, targets, knobs);
     const char *as = nullptr;
     for (int i = 0; i < nmemo && !as; i++)

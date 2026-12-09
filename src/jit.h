@@ -38,6 +38,7 @@ int x_cast(xpool *, int a, nt_dtype to);
 int x_rand(xpool *, uint64_t seed, int index);
 int x_quant(xpool *, int a, int fmt);
 void x_free(xpool *);
+void x_clone(xpool *dst, const xpool *src);     /* every node at its index */
 int x_subst(xpool *, int e, int v, int with);   /* e with variable v replaced */
 int x_node(xpool *, xn);                         /* the node as given, unsimplified */
 
@@ -265,6 +266,7 @@ int nwc_gemm_fin(const kern *, const gcfg *);         /* split-K, deterministic:
 int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weights' elements and type */
 /* attn_cu.c: the flash-attention kernels on the tensor cores (NWC_GEMM=bf16), their launch shape */
 int nwc_attn_tc(const kern *);                                  /* 0: the scalar kernel of emit.c */
+int nwc_attn_simt(const kern *);                                /* the f32 tiled forward (attn_cu.c) */
 int nwc_attn_f8(const kern *);                                  /* the fp8 forward kernel */
 char *nwc_emit_cu_attn(const jprog *, int ki);
 void nwc_attn_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem);

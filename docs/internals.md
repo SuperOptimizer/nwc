@@ -247,12 +247,35 @@ off) `nt_attention` with head dims up to 128 becomes one node `nwc_attention(q, 
 [.., Sq, Dv + 1] (the last column the row's natural-log log-sum-exp, sliced off). Its backward is one OP_ATTN_BWD node
 packing dq, dk, dv ([.., Sq D + Sk D + Sk Dv]); a mask that needs a gradient gets it through a materialised composite
 (P (dO v^T - rowsum(dO o)), P from the saved log-sum-exp). The reference evaluates both nodes in double; the CPU and the
-GPU under f32 run a scalar kernel (a task a query row; backward a dq row or a dk / dv row); bf16 runs the tensor-core
+GPU under f32 below the tiled kernels' sizes run a scalar kernel (a task a query row; backward a dq row or a dk / dv row); bf16 runs the tensor-core
 kernels: forward a block of 4 warps a 64-query tile, q fragments in registers, per 64-key tile k and v staged as bf16 (their
 fused expressions evaluated in staging), S on m16n8k16, the mask expression evaluated per score, online softmax in base 2
 (-1e30 sentinels: the JIT's fast math), P from the accumulators straight into A fragments, o / l and the log-sum-exp at
 the end. Backward FA2 without atomics: key blocks (k, v in registers, walking query tiles: dV, dK) and query blocks
 (walking key tiles: dQ) in one launch.
+
+f32 attention on the GPU (`NWC_GEMM` f32 / tf32; fused from 2^24 scores, 2^26 past head dim 96): tiled FMA kernels
+(`emit_fwd32`, `emit_bwd32`; `NWC_ATTN_SIMT=0` the scalar kernels, `=fwd` the scalar backward). The backward matches the
+forward's tiling and is deterministic (each output element summed by one thread in a fixed order, no atomics; attn_fused
+checks two runs bit for bit): key blocks own 64 keys (k, v transposed in shared memory) and walk query tiles of W (32, or 64
+where two blocks fit an SM): S^T, P^T from the saved log-sum-exp, dP^T = v dO^T (a thread 4 x 4), dS^T = P^T (dP^T -
+rowsum(dO o)) / sqrt D, then P and dS through shared memory into dV += P^T dO, dK += dS^T q (a thread 4 rows x its
+columns: groups of 4, a float2 half group where the head dim leaves one, 48 at W 32); query blocks own 64 queries and walk
+key tiles: S, P, dP, dS, dQ += dS k. 7 MACs a score-dim instead of the minimum 5 (S and dP computed by both kinds). The
+products are unrolled 4 steps with each step's shared loads first; the next walked tile (q, dO, rowsum; k, v) is loaded
+into registers while the current one computes. Staging everywhere (bf16 tiles too) is unrolled with every load before any
+store: it had been one load at a time, two thirds of the bf16 backward's time.
+Per kernel, RTX PRO 4500 (pod), 10 heads of 48, ms (x the profile's MAC floor; the backward's floor counts 5 MACs):
+
+| tokens | f32 bwd scalar | f32 bwd tiled | f32 fwd | bf16 bwd before -> after | bf16 fwd before -> after |
+|---|---|---|---|---|---|
+| 1733 (winding 96^3) | 20.3 (x84) | 0.98 (x4.1) | 0.40 (x4.1) | 0.353 -> 0.259 (x2.9 -> x2.1) | 0.100 |
+| 13829 (winding 192^3) | 1093 (x71) | 57 (x3.7) | 20.2 (x3.3) | 22.3 -> 14.2 (x2.9 -> x1.8) | 5.1 -> 4.3 |
+
+At 13829 tokens the f32 backward's time without its staging is 47 ms, without the contiguous products 47 ms, its
+scores and dP part 28 ms. winding f32 training at 96^3 (synthetic cube, one sheet): 626 ms a step with the scalar backward
+(NWC_ATTN=1), 385 ms tiled, 421 ms as the composite (so the threshold moved from 2^26 to 2^24); 192^3 f32 training needs
+38 GB and does not fit the 32 GB pod (its 10 encoder backward kernels: 10.9 s scalar, 0.57 s tiled).
 
 fp8 attention forward (wf/fp8attn; the default under `NWC_ACT=fp8`, `NWC_ATTN_FP8=0` bf16, `=1` fp8 even where too small
 to pay): both products on the block-scaled `mma.m16n8k32.kind::mxf8f6f4`, q and k e4m3 with a ue8m0 scale per row and 32

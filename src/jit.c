@@ -1438,7 +1438,7 @@ static void plan_gpu(jprog *p)
                 l->fblock[0] = 256, l->fblock[1] = l->fblock[2] = 1;
             } else if (p->cfg[i].split > 1) l->zero = k->out;
             work = 0;
-        } else if (k->kind == K_ATTN && nwc_attn_tc(k)) {
+        } else if (k->kind == K_ATTN && (nwc_attn_tc(k) || nwc_attn_simt(k))) {
             nwc_attn_grid(k, l->grid, l->block, &l->shm);
             work = 0;
         } else if (k->kind == K_MX4) work = p->slot[k->out].numel / 32;
@@ -1450,7 +1450,7 @@ static void plan_gpu(jprog *p)
             work = 1;
             for (int d = 0; d < k->rank; d++) work *= k->shape[d];
         }
-        if (k->kind == K_GEMM || k->kind == K_CONV || k->kind == K_CONVW || (k->kind == K_ATTN && nwc_attn_tc(k))) {
+        if (k->kind == K_GEMM || k->kind == K_CONV || k->kind == K_CONVW || (k->kind == K_ATTN && (nwc_attn_tc(k) || nwc_attn_simt(k)))) {
         } else if (k->dw) {   /* a depthwise conv's tiles (emit.c emit_dw); its weight gradient adds into a zeroed output */
             const int64_t g = nwc_cu_dw_tiles(k);
             if (k->dw == 2) l->zero = k->out;

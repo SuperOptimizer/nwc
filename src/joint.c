@@ -419,7 +419,7 @@ static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *c
         consider(&X, g, ref, 0);
         if (!dim('p')) continue;
         char *cn[NWC_PREC_NC];
-        nwc_prec_cands(X.S[g], X.ns, cn);
+        nwc_prec_cands(X.S[g], X.ns, nullptr, cn);
         for (int c = 0; c < NWC_PREC_NC; c++) consider(&X, g, cn[c], 0), free(cn[c]);
     }
     const int nps = X.L.n;
