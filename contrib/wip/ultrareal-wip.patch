@@ -1,0 +1,264 @@
+From 6a23118d95866d82a21a3ce592e019ab68197a46 Mon Sep 17 00:00:00 2001
+From: SuperOptimizer <156155735+SuperOptimizer@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 10:24:23 -0600
+Subject: [PATCH] WIP wf/ultrareal (agent stopped by an interrupt; untested)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YU57jminJMkEdkDFZx5r7U
+---
+ README.md        |  4 +--
+ include/nt.h     | 14 +++++---
+ lib/optim.c      | 61 ++++++++++++++++++++++++++++++++---
+ lib/train_test.c | 84 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 152 insertions(+), 11 deletions(-)
+
+diff --git a/README.md b/README.md
+index aa4acce..277f829 100644
+--- a/README.md
++++ b/README.md
+@@ -40,7 +40,7 @@ All in `include/nt.h` unless noted; read its comments for signatures.
+ | steps | `nt_step_begin`, `nt_step_end`, `nt_out`, `nt_item`, `nt_read` |
+ | data parallel | `nt_set_devices` / `NWC_DEVICES`, `nt_devices`, `nt_input_split` (the global batch, split over the replicas) |
+ | autodiff | `nt_grad` (reverse mode; the backward pass is ordinary graph nodes) |
+-| optimisers | `nt_opt_init/step/free`: `NT_SGD`, `NT_ADAMW`, `NT_MUON`; `nt_ema` |
++| optimisers | `nt_opt_init/step/free`: `NT_SGD`, `NT_ADAMW`, `NT_MUON`, `NT_NORMUON` (ultra's relative NorMuon); `nt_ema` |
+ | layers | `nt_linear`, `nt_conv`, `nt_max_pool` / `nt_avg_pool`, `nt_upsample_linear` / `_nearest`, `nt_weight_std` |
+ | norms | `nt_group_norm` (+ `_frozen`, `_ema`, `_slab`), `nt_layer_norm`, `nt_qk_norm`; activations `nt_relu`, `nt_gelu`, `nt_silu`, `nt_swiglu`, ... |
+ | attention | `nt_attention`, `nt_attn_block`, `nt_window_attention`, `nt_ray_attention` (+ `nt_rays_*`), `nt_deform_attention`, `nt_rope3` |
+@@ -172,7 +172,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
+ | `src/ckpt.c`, `src/mxq.inc` | checkpoints (nwc, safetensors); stored-format codecs |
+ | `lib/` | `nn.c` layers and norms, `attn.c`, `optim.c`, `losses.c`, `aug.c`, `data.c` (zarr, sampler), `ops.c`; `*_test.c` tests |
+ | `src/*_test.c`, `lib/*_test.c` | the tests (`build/nwc test`) |
+-| `examples/` | `tinyconv`, `convbench`, `netbench`, `volinfer`; `nets/<net>.c` the Vesuvius nets on random data (`build/examples/nets/<net> train\|infer [steps] [patch]`) |
++| `examples/` | `tinyconv`, `convbench`, `netbench`, `volinfer`, `ultra_train` (ultra's ink training on its real samples, [docs/ultra-compare.md](docs/ultra-compare.md)); `nets/<net>.c` the Vesuvius nets on random data (`build/examples/nets/<net> train\|infer [steps] [patch]`) |
+ | `scripts/perfcheck.sh` | perf regression check |
+ | `docs/` | `nets.md`, `netperf.md`, `convbench.md`, `internals.md`, `perf-baseline.txt` |
+ | `third_party/ultra` | fp / bf16 / MX4 helpers vendored from ultra |
+diff --git a/include/nt.h b/include/nt.h
+index 7c11a2a..f28dd1e 100644
+--- a/include/nt.h
++++ b/include/nt.h
+@@ -233,16 +233,22 @@ typedef struct {
+ nt nt_aug(nt x, nt labels, uint64_t seed, const nt_aug_cfg *cfg, nt *labels_out);
+ 
+ typedef struct {
+-    int kind;   /* NT_SGD, NT_ADAMW, NT_MUON */
++    int kind;   /* NT_SGD, NT_ADAMW, NT_MUON, NT_NORMUON */
+     double adam_lr;             /* NT_MUON: lr of the AdamW fallback (parameters of rank < 2; betas, eps use the fields below) */
+     double lr, momentum, beta1, beta2, eps, wd;
+     int n;
+-    nt *p, *m, *v;
++    nt *p, *m, *v, *r;          /* r: NT_NORMUON's per-matrix EMA of |g|_F^2 */
+     int64_t t;
+ } nt_opt;
+ /* NT_MUON: parameters of rank >= 2 get Muon (nesterov momentum = `momentum`, default 0.95, Newton-Schulz, decoupled wd, lr);
+-   the rest AdamW with adam_lr */
+-enum { NT_SGD, NT_ADAMW, NT_MUON };
++   the rest AdamW with adam_lr.
++   NT_NORMUON: ultra's NorMuon (~/trex-deps/ultra src/opt.c, kind 1; NETSPEC 6), a relative step for weight-standardised convs.
++   Matrices (rank >= 2, [Co][K], Co <= K): nesterov momentum 0.95, x / (|x|_F + 1e-7), 5 Newton-Schulz iterations, rows divided by
++   sqrt of the EMA (0.95, no bias correction) of their mean square, rescaled to element RMS 1 over the non-zero rows, row c times
++   the population std of weight row c, the matrix times q = min(1, 0.05 |x|_F / sqrt(vhat)), vhat the bias-corrected EMA (beta2)
++   of |g|_F^2; p -= lr u, so lr is the update / weight ratio per step. Other parameters: Adam (no wd) with adam_lr.
++   Init sets beta2 = 0.99 (ultra's) for it. */
++enum { NT_SGD, NT_ADAMW, NT_MUON, NT_NORMUON };
+ void nt_opt_init(nt_opt *, int kind, int n, const nt *params);   /* defaults: lr 1e-3, momentum 0, betas .9 .999, eps 1e-8, wd 0 */
+ void nt_opt_step(nt_opt *, const nt *grads);                     /* builds the update as nt_assign of each parameter */
+ void nt_opt_free(nt_opt *);
+diff --git a/lib/optim.c b/lib/optim.c
+index 1641b34..f3122a6 100644
+--- a/lib/optim.c
++++ b/lib/optim.c
+@@ -24,13 +24,23 @@ void nt_opt_init(nt_opt *o, int kind, int n, const nt *params)
+     memset(o, 0, sizeof *o);
+     o->kind = kind, o->n = n;
+     o->lr = 1e-3, o->adam_lr = 1e-3, o->beta1 = 0.9, o->beta2 = 0.999, o->eps = 1e-8;
+-    if (kind == NT_MUON) o->momentum = 0.95;
++    if (kind == NT_MUON || kind == NT_NORMUON) o->momentum = 0.95;
++    if (kind == NT_NORMUON) o->beta2 = 0.99;
+     o->p = calloc((size_t)n, sizeof *o->p), o->m = calloc((size_t)n, sizeof *o->m), o->v = calloc((size_t)n, sizeof *o->v);
+-    if (!o->p || !o->m || !o->v) nwc_fail("out of memory");
++    o->r = calloc((size_t)n, sizeof *o->r);
++    if (!o->p || !o->m || !o->v || !o->r) nwc_fail("out of memory");
+     for (int i = 0; i < n; i++) {
+         o->p[i] = params[i];
+         o->m[i] = like("m", params[i]);
+-        if (kind == NT_ADAMW || (kind == NT_MUON && nt_rank(params[i]) < 2)) o->v[i] = like("v", params[i]);
++        const int mat = nt_rank(params[i]) >= 2;
++        if (kind == NT_ADAMW || ((kind == NT_MUON || kind == NT_NORMUON) && !mat)) o->v[i] = like("v", params[i]);
++        if (kind == NT_NORMUON && mat) {
++            char name[256];
++            snprintf(name, sizeof name, "%s.e", params[i]->name ? params[i]->name : "");
++            o->v[i] = nt_state(name, 1, params[i]->shape);   /* the row EMAs [Co] */
++            snprintf(name, sizeof name, "%s.gv", params[i]->name ? params[i]->name : "");
++            o->r[i] = nt_state(name, 0, nullptr);
++        }
+     }
+ }
+ 
+@@ -61,6 +71,43 @@ static void muon_step(nt_opt *o, int i, nt g, nt lr)
+     nt_assign(p, nt_sub(pf, nt_mul(nt_muls(lr, scale), nt_reshape(x, nt_rank(p), p->shape))));
+ }
+ 
++/* NorMuon for one matrix (ultra opt.c normuon / pc_grad, kind 1): see nt.h. c2 = 1 / (1 - beta2^t) */
++static void normuon_step(nt_opt *o, int i, nt g, nt lr, nt c2)
++{
++    nt p = o->p[i];
++    const int64_t co = p->shape[0], k = nt_numel(p) / co;
++    if (co > k) nwc_fail("NT_NORMUON: %s has more rows (%lld) than columns (%lld)", p->name ? p->name : "?", (long long)co, (long long)k);
++    const double beta = o->momentum, b2 = o->beta2;
++    nt gm = nt_reshape(g, 2, (int64_t[]){co, k}), mo = nt_reshape(o->m[i], 2, (int64_t[]){co, k});
++    nt mom = nt_add(nt_muls(mo, beta), gm);
++    nt_assign(o->m[i], nt_reshape(mom, nt_rank(p), p->shape));
++    nt x = nt_add(gm, nt_muls(mom, beta));
++    nt ss = nt_sum_all(nt_square(x));
++    x = nt_div(x, nt_adds(nt_sqrt(ss), 1e-7));
++    const double a = 3.4445, b = -4.7750, c = 2.0315;
++    for (int it = 0; it < 5; it++) {
++        nt A = nt_matmul(x, nt_transpose(x, 0, 1));
++        nt B = nt_add(nt_muls(A, b), nt_muls(nt_matmul(A, A), c));
++        x = nt_add(nt_muls(x, a), nt_matmul(B, x));
++    }
++    nt pw = nt_mean(nt_square(x), 2, 1);                                          /* [Co][1] row mean squares */
++    nt e = nt_reshape(o->v[i], 2, (int64_t[]){co, 1});
++    e = nt_add(e, nt_muls(nt_sub(pw, e), 1 - beta));                              /* EMA 0.95 (the momentum's), no bias correction */
++    nt_assign(o->v[i], nt_reshape(e, 1, (int64_t[]){co}));
++    nt h = nt_rsqrt(nt_max(e, nt_const(1e-20)));
++    nt post = nt_sum_all(nt_mul(nt_muls(pw, (double)k), nt_square(h)));
++    nt live = nt_sum_all(nt_cast(nt_gt(pw, nt_const(0)), NT_F32));
++    nt sc = nt_sqrt(nt_div(nt_muls(live, (double)k), nt_max(post, nt_const(1e-30))));   /* element RMS 1 over the live rows */
++    nt W = nt_reshape(p, 2, (int64_t[]){co, k});
++    nt cw = nt_sub(W, nt_mean(W, 2, 1));
++    nt sd = nt_sqrt(nt_mean(nt_square(cw), 2, 1));                                /* [Co][1] population std of each row */
++    nt gv = nt_add(nt_muls(o->r[i], b2), nt_muls(nt_sum_all(nt_square(gm)), 1 - b2));
++    nt_assign(o->r[i], gv);
++    nt q = nt_min(nt_const(1), nt_muls(nt_sqrt(nt_div(ss, nt_max(nt_mul(gv, c2), nt_const(1e-30)))), 1 - beta));
++    nt u = nt_mul(x, nt_mul(nt_mul(h, sd), nt_mul(sc, q)));
++    nt_assign(p, nt_sub(p, nt_mul(lr, nt_reshape(u, nt_rank(p), p->shape))));
++}
++
+ void nt_opt_step(nt_opt *o, const nt *g)
+ {
+     o->t++;
+@@ -80,12 +127,16 @@ void nt_opt_step(nt_opt *o, const nt *g)
+     }
+     const double b1 = o->beta1, b2 = o->beta2;
+     nt c1 = scalar(1.0 / (1.0 - pow(b1, (double)o->t))), c2 = scalar(1.0 / (1.0 - pow(b2, (double)o->t)));
+-    nt alr = o->kind == NT_MUON ? scalar(o->adam_lr) : lr;
++    nt alr = o->kind == NT_MUON || o->kind == NT_NORMUON ? scalar(o->adam_lr) : lr;
+     for (int i = 0; i < o->n; i++) {
+         if (o->kind == NT_MUON && nt_rank(o->p[i]) >= 2) {
+             muon_step(o, i, g[i], lr);
+             continue;
+         }
++        if (o->kind == NT_NORMUON && nt_rank(o->p[i]) >= 2) {
++            normuon_step(o, i, g[i], lr, c2);
++            continue;
++        }
+         nt m = nt_add(nt_muls(o->m[i], b1), nt_muls(g[i], 1 - b1));
+         nt v = nt_add(nt_muls(o->v[i], b2), nt_muls(nt_square(g[i]), 1 - b2));
+         nt_assign(o->m[i], m), nt_assign(o->v[i], v);
+@@ -97,7 +148,7 @@ void nt_opt_step(nt_opt *o, const nt *g)
+ 
+ void nt_opt_free(nt_opt *o)
+ {
+-    free(o->p), free(o->m), free(o->v);
++    free(o->p), free(o->m), free(o->v), free(o->r);
+     memset(o, 0, sizeof *o);
+ }
+ 
+diff --git a/lib/train_test.c b/lib/train_test.c
+index 14cc341..2275ca4 100644
+--- a/lib/train_test.c
++++ b/lib/train_test.c
+@@ -157,3 +157,87 @@ static int test_muon_exact(void)
+     return bad;
+ }
+ NWC_TEST(muon_exact);
++
++/* three NorMuon steps (ultra src/opt.c kind 1) on a 3x8 matrix whose last row never has a gradient (a dead row: not counted in the
++   RMS rescale), plus an Adam bias, against the formula in double */
++static int test_normuon_exact(void)
++{
++    enum { CO = 3, K = 8, N = CO * K, T = 3 };
++    float w0[N], gv[T][N], gb[T][2];
++    uint64_t r = 7;
++    for (int i = 0; i < N; i++) w0[i] = (float)((int)(nwc_hash(r, (uint64_t)i) % 2001) - 1000) / 1000;
++    for (int s = 0; s < T; s++) {
++        for (int i = 0; i < N; i++) gv[s][i] = i / K == 2 ? 0 : (float)((int)(nwc_hash(r + 1 + (uint64_t)s, (uint64_t)i) % 2001) - 1000) / 500;
++        gb[s][0] = 0.3f * (float)(s + 1), gb[s][1] = -0.2f / (float)(s + 1);
++    }
++    nt W = nt_param("nW", 2, (int64_t[]){CO, K}), b = nt_param("nb", 1, (int64_t[]){2});
++    nt_param_set(W, w0);
++    nt_param_set(b, (float[]){0.5f, -0.5f});
++    nt ps[2] = {W, b};
++    nt_opt o;
++    nt_opt_init(&o, NT_NORMUON, 2, ps);
++    o.lr = 0.05, o.adam_lr = 0.01;
++    double p[N], mom[N] = {0}, E[CO] = {0}, gvs = 0, pb[2] = {0.5, -0.5}, mb[2] = {0}, vb[2] = {0};
++    for (int i = 0; i < N; i++) p[i] = w0[i];
++    for (int s = 0; s < T; s++) {
++        nt_step_begin();
++        nt g[2] = {nt_input(NT_F32, 2, (int64_t[]){CO, K}, gv[s]), nt_input(NT_F32, 1, (int64_t[]){2}, gb[s])};
++        nt_opt_step(&o, g);
++        nt_step_end();
++        double X[N], Y[N], A[CO * CO], B[CO * CO], ss = 0, gg = 0;
++        for (int i = 0; i < N; i++) mom[i] = 0.95 * mom[i] + gv[s][i], X[i] = gv[s][i] + 0.95 * mom[i], ss += X[i] * X[i], gg += (double)gv[s][i] * gv[s][i];
++        for (int i = 0; i < N; i++) X[i] /= sqrt(ss) + 1e-7;
++        for (int it = 0; it < 5; it++) {
++            for (int i = 0; i < CO; i++)
++                for (int j = 0; j < CO; j++) {
++                    A[i * CO + j] = 0;
++                    for (int k = 0; k < K; k++) A[i * CO + j] += X[i * K + k] * X[j * K + k];
++                }
++            for (int i = 0; i < CO; i++)
++                for (int j = 0; j < CO; j++) {
++                    double aa = 0;
++                    for (int k = 0; k < CO; k++) aa += A[i * CO + k] * A[k * CO + j];
++                    B[i * CO + j] = -4.7750 * A[i * CO + j] + 2.0315 * aa;
++                }
++            for (int i = 0; i < CO; i++)
++                for (int k = 0; k < K; k++) {
++                    double t = 3.4445 * X[i * K + k];
++                    for (int j = 0; j < CO; j++) t += B[i * CO + j] * X[j * K + k];
++                    Y[i * K + k] = t;
++                }
++            memcpy(X, Y, sizeof X);
++        }
++        double h[CO], pw[CO], post = 0, sd[CO];
++        int live = 0;
++        for (int i = 0; i < CO; i++) {
++            pw[i] = 0;
++            for (int k = 0; k < K; k++) pw[i] += X[i * K + k] * X[i * K + k] / K;
++            E[i] += 0.05 * (pw[i] - E[i]);
++            h[i] = 1 / sqrt(fmax(E[i], 1e-20)), post += pw[i] * K * h[i] * h[i], live += pw[i] > 0;
++            double mu = 0, v = 0;
++            for (int k = 0; k < K; k++) mu += p[i * K + k] / K;
++            for (int k = 0; k < K; k++) v += (p[i * K + k] - mu) * (p[i * K + k] - mu) / K;
++            sd[i] = sqrt(v);
++        }
++        const double sc = sqrt(live * K / post);
++        gvs = 0.99 * gvs + 0.01 * gg;
++        const double q = fmin(1, 0.05 * sqrt(ss / (gvs / (1 - pow(0.99, s + 1)))));
++        for (int i = 0; i < N; i++) p[i] -= 0.05 * q * sd[i / K] * sc * h[i / K] * X[i];
++        for (int i = 0; i < 2; i++) {
++            mb[i] = 0.9 * mb[i] + 0.1 * gb[s][i], vb[i] = 0.99 * vb[i] + 0.01 * gb[s][i] * gb[s][i];
++            const double mh = mb[i] / (1 - pow(0.9, s + 1)), vh = vb[i] / (1 - pow(0.99, s + 1));
++            pb[i] -= 0.01 * mh / (sqrt(vh) + 1e-8);
++        }
++    }
++    float got[N], gotb[2];
++    nt_param_get(W, got), nt_param_get(b, gotb);
++    nt_opt_free(&o);
++    int bad = 0;
++    for (int i = 0; i < N; i++)
++        if (!fp_le(fabs(got[i] - p[i]), 2e-5)) printf("  W[%d] = %.9g, want %.9g\n", i, got[i], p[i]), bad = 1;
++    for (int i = 0; i < 2; i++)
++        if (!fp_le(fabs(gotb[i] - pb[i]), 1e-6)) printf("  b[%d] = %.9g, want %.9g\n", i, gotb[i], pb[i]), bad = 1;
++    for (int i = 2 * K; i < N; i++) bad |= got[i] != w0[i];   /* the dead row does not move */
++    return bad;
++}
++NWC_TEST(normuon_exact);
+-- 
+2.53.0
+

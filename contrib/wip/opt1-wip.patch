@@ -1,0 +1,372 @@
+From ebad7227e55e8ad4f6257caad780abbd745f959c Mon Sep 17 00:00:00 2001
+From: SuperOptimizer <156155735+SuperOptimizer@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 06:19:20 -0600
+Subject: [PATCH] WIP opt1 (interrupted; untested)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01YU57jminJMkEdkDFZx5r7U
+---
+ src/conv_cu.c   | 51 +++++++++++++++++++---------
+ src/conv_test.c | 26 +++++++++------
+ src/jit.h       |  3 ++
+ src/lower.c     | 89 +++++++++++++++++++++++++++++++++++++++++--------
+ 4 files changed, 129 insertions(+), 40 deletions(-)
+
+diff --git a/src/conv_cu.c b/src/conv_cu.c
+index 6b019ce..407e884 100644
+--- a/src/conv_cu.c
++++ b/src/conv_cu.c
+@@ -478,12 +478,39 @@ static void halo_pos(sbuf *b, const dplan *c, const char *q, int ind)
+        (long long)c->X[1], (long long)c->X[2]);
+ }
+ 
++/* the forward form's output offset of voxel (oz, oy, ox) (expressions; x0 for ox in the f32 kernel), channel co: in the
++   output's layout, for a phase (kern dph) at S o + R of the full output */
++static void out_at(char *buf, size_t n, const jprog *p, const kern *k, const dplan *c, const char *oz, const char *oy, const char *ox)
++{
++    const int64_t cl = p->slot[k->out].cl, *S = k->dph, *R = k->dph + 3;
++    const int64_t F[3] = {k->dph[0] ? k->dph[6] : c->O[0], k->dph[0] ? k->dph[7] : c->O[1], k->dph[0] ? k->dph[8] : c->O[2]};
++    char a[3][96];
++    const char *v[3] = {oz, oy, ox};
++    for (int i = 0; i < 3; i++)
++        if (S[0]) snprintf(a[i], sizeof a[i], "((%s) * %lld + %lld)", v[i], (long long)S[i], (long long)R[i]);
++        else snprintf(a[i], sizeof a[i], "(%s)", v[i]);
++    if (cl)
++        snprintf(buf, n, "(((n * %lld + %s) * %lld + %s) * %lld + %s) * %lld + co", (long long)F[0], a[0], (long long)F[1], a[1], (long long)F[2], a[2],
++                 (long long)cl);
++    else
++        snprintf(buf, n, "(((n * %lld + co) * %lld + %s) * %lld + %s) * %lld + %s", (long long)c->Co, (long long)F[0], a[0], (long long)F[1], a[1],
++                 (long long)F[2], a[2]);
++}
++/* the step between voxels x and x + 1 of a row in the output */
++static int64_t out_dx(const jprog *p, const kern *k)
++{
++    const int64_t cl = p->slot[k->out].cl;
++    return (cl ? cl : 1) * (k->dph[0] ? k->dph[2] : 1);
++}
++
+ /* the forward form's epilogue (bf16 and mx: the m16n8 accumulators): the output, the group statistics */
+ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
+ {
+     /* the sums: c0 c1 (row g, cols 2t, 2t + 1), c2 c3 (row g + 8) */
+     const int64_t cl = p->slot[k->out].cl;
+-    const int pair = c->O[2] % 2 == 0 && !cl;
++    const int pair = c->O[2] % 2 == 0 && !cl && !k->dph[0];
++    char oi[512];
++    out_at(oi, sizeof oi, p, k, c, "oz", "oy", "ox");
+     for (int i = 0; i < c->MT; i++)
+         for (int j = 0; j < c->NT; j++)
+             for (int h = 0; h < 2; h++) {
+@@ -491,16 +518,11 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
+                 sb(b, "        const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t;\n", j);
+                 sb(b, "        if (co < %lld && oz < %lld && oy < %lld && ox < %lld) {\n", (long long)c->Co, (long long)c->O[0], (long long)c->O[1],
+                    (long long)c->O[2]);
+-                if (cl)
+-                    sb(b, "            const int64_t o = (((n * %lld + oz) * %lld + oy) * %lld + ox) * %lld + co;\n", (long long)c->O[0],
+-                       (long long)c->O[1], (long long)c->O[2], (long long)cl);
+-                else
+-                    sb(b, "            const int64_t o = (((n * %lld + co) * %lld + oz) * %lld + oy) * %lld + ox;\n", (long long)c->Co,
+-                       (long long)c->O[0], (long long)c->O[1], (long long)c->O[2]);
++                sb(b, "            const int64_t o = %s;\n", oi);
+                 if (pair) sb(b, "            *(float2 *)&b%d[o] = make_float2(d%d_%d_%d, d%d_%d_%d);\n", k->out, i, j, 2 * h, i, j, 2 * h + 1);
+                 else
+                     sb(b, "            b%d[o] = d%d_%d_%d;\n            if (ox + 1 < %lld) b%d[o + %lld] = d%d_%d_%d;\n", k->out, i, j, 2 * h,
+-                       (long long)c->O[2], k->out, (long long)(cl ? cl : 1), i, j, 2 * h + 1);
++                       (long long)c->O[2], k->out, (long long)out_dx(p, k), i, j, 2 * h + 1);
+                 sb(b, "        }\n    }\n");
+             }
+     if (k->nst) {
+@@ -824,24 +846,21 @@ static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
+     }
+     sb(b, "        }\n    }\n");
+     const int64_t cl = p->slot[k->out].cl;
+-    const int quad = c->O[2] % 4 == 0 && !cl;
++    const int quad = c->O[2] % 4 == 0 && !cl && !k->dph[0];
++    char oi[512];
++    out_at(oi, sizeof oi, p, k, c, "oz", "oy", "x0");
+     sb(b, "    const int oz = z0 + rz, oy = y0 + ry;\n");
+     sb(b, "    if (oz < %lld && oy < %lld) {\n", (long long)c->O[0], (long long)c->O[1]);
+     for (int j = 0; j < CPT; j++) {
+         sb(b, "        {\n            const int64_t co = (int64_t)cb * %d + cg * %d + %d;\n", c->BM, CPT, j);
+         sb(b, "            if (co < %lld) {\n", (long long)c->Co);
+-        if (cl)
+-            sb(b, "                float *o = b%d + (((n * %lld + oz) * %lld + oy) * %lld + x0) * %lld + co;\n", k->out, (long long)c->O[0],
+-               (long long)c->O[1], (long long)c->O[2], (long long)cl);
+-        else
+-            sb(b, "                float *o = b%d + (((n * %lld + co) * %lld + oz) * %lld + oy) * %lld + x0;\n", k->out, (long long)c->Co,
+-               (long long)c->O[0], (long long)c->O[1], (long long)c->O[2]);
++        sb(b, "                float *o = b%d + %s;\n", k->out, oi);
+         if (quad) {
+             sb(b, "                *(float4 *)o = make_float4(a%d_0, a%d_1, a%d_2, a%d_3);\n", j, j, j, j);
+             sb(b, "                if (x0 + 4 < %lld) *(float4 *)(o + 4) = make_float4(a%d_4, a%d_5, a%d_6, a%d_7);\n", (long long)c->O[2], j, j, j, j);
+         } else
+             for (int x = 0; x < c->TX; x++)
+-                sb(b, "                if (x0 + %d < %lld) o[%lld] = a%d_%d;\n", x, (long long)c->O[2], (long long)(x * (cl ? cl : 1)), j, x);
++                sb(b, "                if (x0 + %d < %lld) o[%lld] = a%d_%d;\n", x, (long long)c->O[2], (long long)(x * out_dx(p, k)), j, x);
+         sb(b, "            }\n        }\n");
+     }
+     sb(b, "    }\n");
+diff --git a/src/conv_test.c b/src/conv_test.c
+index 0777fed..c503c6a 100644
+--- a/src/conv_test.c
++++ b/src/conv_test.c
+@@ -16,11 +16,11 @@ static int have_gpu(void)
+ }
+ 
+ /* one case: X [N][Ci][D][H][W] (a slice of a bigger input), W [Co][Ci][K]^3 with pad P; out: y, dW, dX */
+-static int dcase(const char *prec, double tol, int N, int Ci, int Co, int D, int H, int Wd, int K, int P)
++static int dcase(const char *prec, double tol, int N, int Ci, int Co, int D, int H, int Wd, int K, int P, int S)
+ {
+     const int64_t xs[5] = {N, Ci, D + 1, H, Wd + 2}, ws[5] = {Co, Ci, K, K, K};
+     const int64_t nx = N * Ci * (D + 1) * H * (Wd + 2), nw = Co * Ci * K * K * K;
+-    const int64_t oD = D + 2 * P - K + 1, oH = H + 2 * P - K + 1, oW = Wd + 2 * P - K + 1, ny = N * Co * oD * oH * oW;
++    const int64_t oD = (D + 2 * P - K) / S + 1, oH = (H + 2 * P - K) / S + 1, oW = (Wd + 2 * P - K) / S + 1, ny = N * Co * oD * oH * oW;
+     float *x = malloc(sizeof *x * nx), *w = malloc(sizeof *w * nw), *r = malloc(sizeof *r * ny);
+     float *o[2];
+     /* values bf16 holds exactly, so every product is exact and the sums nearly so in either format */
+@@ -39,8 +39,8 @@ static int dcase(const char *prec, double tol, int N, int Ci, int Co, int D, int
+         nt X = nt_slice(Xb, (int64_t[]){0, 0, 1, 0, 1}, (int64_t[]){N, Ci, D + 1, H, Wd + 1});
+         if (N == 1) X = nt_adds(nt_muls(nt_relu(X), 2), -0.25);   /* an elementwise prologue (kept: the weight gradient reads it too) */
+         /* a forward conv alone, its prologue fused into the staging */
+-        nt y2 = nt_conv(nt_square(nt_slice(Xb, (int64_t[]){0, 0, 0, 0, 2}, (int64_t[]){N, Ci, D, H, Wd + 2})), Wt, nullptr, (int[]){P, P, P}, nullptr, 1);
+-        nt y = nt_conv(X, Wt, nullptr, (int[]){P, P, P}, nullptr, 1), g[2];
++        nt y2 = nt_conv(nt_square(nt_slice(Xb, (int64_t[]){0, 0, 0, 0, 2}, (int64_t[]){N, Ci, D, H, Wd + 2})), Wt, (int[]){S, S, S}, (int[]){P, P, P}, nullptr, 1);
++        nt y = nt_conv(X, Wt, (int[]){S, S, S}, (int[]){P, P, P}, nullptr, 1), g[2];
+         nt_grad(nt_sum_all(nt_mul(y, R)), 2, (nt[]){Wt, Xb}, g);
+         nt_out(y, o[pass]);
+         nt_out(g[0], o[pass] + ny);
+@@ -54,7 +54,7 @@ static int dcase(const char *prec, double tol, int N, int Ci, int Co, int D, int
+     int bad = 0;
+     int64_t off = 0;
+     const char *what[4] = {"fwd", "wgrad", "bdata", "fused"};
+-    printf("  %s N%d %2d -> %2d %dx%dx%d k%d p%d:", prec, N, Ci, Co, D, H, Wd, K, P);
++    printf("  %s N%d %2d -> %2d %dx%dx%d k%d p%d s%d:", prec, N, Ci, Co, D, H, Wd, K, P, S);
+     for (int t = 0; t < 4; t++) {
+         double mx = 0, err = 0;
+         for (int64_t i = 0; i < len[t]; i++) {
+@@ -76,13 +76,16 @@ static int dcase(const char *prec, double tol, int N, int Ci, int Co, int D, int
+ static int test_conv_direct(void)
+ {
+     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+-    static const int c[][8] = {{2, 3, 16, 9, 11, 10, 3, 1},  {1, 16, 32, 7, 13, 9, 3, 1}, {1, 32, 64, 6, 9, 17, 3, 1},
+-                               {1, 64, 16, 5, 8, 8, 3, 1},   {1, 64, 64, 9, 10, 11, 3, 1}, {1, 16, 3, 10, 9, 8, 3, 0},
+-                               {2, 16, 16, 5, 6, 7, 1, 0},   {1, 32, 32, 4, 5, 6, 3, 2}};
++    /* stride 2: the data gradient as 8 phases (lower.c conv_phase; a 1^3 kernel's odd phases have no taps: the GEMM) */
++    static const int c[][9] = {{2, 3, 16, 9, 11, 10, 3, 1, 1},  {1, 16, 32, 7, 13, 9, 3, 1, 1}, {1, 32, 64, 6, 9, 17, 3, 1, 1},
++                               {1, 64, 16, 5, 8, 8, 3, 1, 1},   {1, 64, 64, 9, 10, 11, 3, 1, 1}, {1, 16, 3, 10, 9, 8, 3, 0, 1},
++                               {2, 16, 16, 5, 6, 7, 1, 0, 1},   {1, 32, 32, 4, 5, 6, 3, 2, 1},   {2, 16, 32, 9, 11, 10, 3, 1, 2},
++                               {1, 64, 32, 10, 9, 12, 3, 1, 2}, {1, 16, 16, 7, 6, 9, 2, 0, 2},   {1, 3, 16, 8, 8, 8, 3, 0, 2},
++                               {1, 16, 32, 6, 7, 8, 1, 0, 2}};
+     int bad = 0;
+     for (int p = 0; p < 2; p++)
+         for (size_t i = 0; i < sizeof c / sizeof *c; i++)
+-            bad |= dcase(p ? "f32" : "bf16", 1e-5, c[i][0], c[i][1], c[i][2], c[i][3], c[i][4], c[i][5], c[i][6], c[i][7]);
++            bad |= dcase(p ? "f32" : "bf16", 1e-5, c[i][0], c[i][1], c[i][2], c[i][3], c[i][4], c[i][5], c[i][6], c[i][7], c[i][8]);
+     return bad;
+ }
+ NWC_TEST(conv_direct);
+@@ -96,7 +99,8 @@ static int test_conv_variants(void)
+     static const char *const vb[] = {"2,0,0,2,2",       "8,1,16,2,1,0,0,2", "4,4,64,1,1,4,0,4", "1,1,1,2,1,1,0,1",
+                                      "2,2,32,2,2,8,32,16", "4,1,4,2,1,8,16,1",  "0,0,0,0,3,0,0,8"};
+     static const char *const vf[] = {"1,0,4,2,1,4,0,1", "4,0,16,1,1,8,0,8", "2,0,8,2,2,2,0,2"};
+-    static const int c[][8] = {{1, 32, 64, 6, 9, 17, 3, 1}, {2, 16, 16, 5, 6, 7, 1, 0}, {1, 64, 48, 9, 10, 11, 3, 1}};
++    static const int c[][9] = {{1, 32, 64, 6, 9, 17, 3, 1, 1}, {2, 16, 16, 5, 6, 7, 1, 0, 1}, {1, 64, 48, 9, 10, 11, 3, 1, 1},
++                               {1, 32, 64, 9, 10, 11, 3, 1, 2}};
+     int bad = 0;
+     for (int a = 0; a < 3; a++) {
+         if (a == 2) setenv("NWC_ACT", "fp8", 1);
+@@ -106,7 +110,7 @@ static int test_conv_variants(void)
+             setenv("NWC_DCV", v[i], 1);
+             printf("  [%s]%s\n", v[i], a == 2 ? " fp8" : "");
+             for (size_t j = 0; j < sizeof c / sizeof *c; j++)
+-                bad |= dcase(a == 1 ? "f32" : "bf16", a == 2 ? 2e-2 : 1e-5, c[j][0], c[j][1], c[j][2], c[j][3], c[j][4], c[j][5], c[j][6], c[j][7]);
++                bad |= dcase(a == 1 ? "f32" : "bf16", a == 2 ? 2e-2 : 1e-5, c[j][0], c[j][1], c[j][2], c[j][3], c[j][4], c[j][5], c[j][6], c[j][7], c[j][8]);
+         }
+     }
+     unsetenv("NWC_DCV"), unsetenv("NWC_ACT");
+diff --git a/src/jit.h b/src/jit.h
+index acd9186..5b73a5f 100644
+--- a/src/jit.h
++++ b/src/jit.h
+@@ -75,6 +75,9 @@ typedef struct {
+        output gradient g(v5 n, v6 co, v7..v9 z y x), forward form aux the packed weights a CONVW kernel (root: Wt(v0 co, v1 ci,
+        v2..v4 taps)) writes */
+     int64_t dc[16];
++    /* CONV forward form, one phase of a strided conv's data gradient (lower.c dconv_kernel): output voxel o of the phase is
++       voxel S o + R of the full output F (dph S[3], R[3], F[3]); S[0] 0: not a phase */
++    int64_t dph[9];
+     int fast;                         /* MAP (GPU, no reduction): the domain variable + 1 consecutive threads step along (0: the last) */
+     int dfma;                         /* CONV, CONVW: f32 FMA under NWC_GEMM=bf16 (a tiny channel count, schedule SC_FMA) */
+     int dv[8];                        /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
+diff --git a/src/lower.c b/src/lower.c
+index 7fe8874..e973904 100644
+--- a/src/lower.c
++++ b/src/lower.c
+@@ -397,6 +397,19 @@ static void conv_kernel(lw *L, nt_node *t)
+    X[n][ci][o + t - P] Wt[co][ci][t] (the forward conv; the data gradient as the forward conv of g with Wt[ci][co][t] =
+    W[co][ci][K - 1 - t] and pad K - 1 - P), its weights packed first by a CONVW kernel into a buffer of their own; and the
+    weight gradient dW[co][ci][t] = sum over n, o of g[n][co][o] X[n][ci][o + t - P] */
++/* a strided conv's data gradient as S^3 phases (ufsm's parity decomposition): dx at S m + r along an axis takes the taps
++   t = S j + q (q = (r + P) mod S) from g at m + c - j (c = (r + P - q) / S), a stride-1 forward-form conv of g with the J
++   flipped taps W[S (J - 1 - s) + q] and pad J - 1 - c, O outputs. Phase r of axis d of conv t, 0 when the direct conv cannot
++   take it. */
++typedef struct { int64_t J, P, O, tap0; } dphase;
++static int conv_phase(const nt_node *t, const nt_node *W, int d, int r, dphase *f)
++{
++    const int64_t S = t->cv[d], K = W->shape[2 + d], P = t->cv[3 + d], D = t->shape[2 + d], q = (r + P) % S, c = (r + P - q) / S;
++    f->J = K > q ? (K - q + S - 1) / S : 0, f->P = f->J - 1 - c, f->O = (D - r + S - 1) / S, f->tap0 = S * (f->J - 1) + q;
++    return f->J >= 1 && f->J <= 3 && f->P >= 0 && f->P <= f->J - 1 && f->O >= 1;
++}
++static int conv_strided(const nt_node *t) { return t->cv[0] != 1 || t->cv[1] != 1 || t->cv[2] != 1; }
++
+ static int dconv_ok(const lw *L, const nt_node *t)
+ {
+     const char *e = getenv("NWC_NO_DCONV"), *gm = getenv("NWC_GEMM");
+@@ -405,6 +418,17 @@ static int dconv_ok(const lw *L, const nt_node *t)
+     if (t->cv[10] != 3 || t->cv[9] != 1 || !nwc_conv_direct_ok()) return 0;
+     if (L->sched & (t->op == OP_CONV_BWD_WEIGHT ? SC_GEMM_WG : SC_GEMM_FWD)) return 0;
+     const nt_node *W = t->op == OP_CONV_BWD_WEIGHT ? t : t->in[1];
++    const char *ns = getenv("NWC_NO_DCONV_STRIDE");
++    if (t->op == OP_CONV_BWD_DATA && conv_strided(t) && !(ns && strcmp(ns, "0"))) {   /* the phases (stride 2 at most) */
++        for (int i = 0; i < 3; i++) {
++            if (t->cv[i] > 2 || t->cv[6 + i] != 1 || W->shape[2 + i] > 3) return 0;
++            for (int r = 0; r < t->cv[i]; r++) {
++                dphase f;
++                if (!conv_phase(t, W, i, r, &f)) return 0;
++            }
++        }
++        return 1;
++    }
+     for (int i = 0; i < 3; i++)
+         if (t->cv[i] != 1 || t->cv[6 + i] != 1 || W->shape[2 + i] > 3 || t->cv[3 + i] > W->shape[2 + i] - 1) return 0;
+     /* a 1^3 weight gradient is a plain GEMM (a convT's 1^3 conv to 8 Co channels: 64 -> 256 at 32^3 x 2 took 568 ms as a
+@@ -452,17 +476,13 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
+ }
+ 
+ static void add_stat(lw *L, nt_node *y, nt_node *s);
+-static void dconv_kernel(lw *L, nt_node *t)
++/* one direct conv (and the CONVW kernel packing its weights) into L->k on: geometry dc, phase dph, the flipped taps of a data
++   gradient W[tap0 - S v] */
++static void dconv_one(lw *L, nt_node *t, const int64_t dc[16], const int64_t dph[9], const int64_t tap0[3])
+ {
+     jprog *p = L->p;
+     const int wg = t->op == OP_CONV_BWD_WEIGHT, bd = t->op == OP_CONV_BWD_DATA;
+     nt_node *X = t->in[0];
+-    const nt_node *W = wg ? t : t->in[1], *Y = wg ? t->in[1] : t;
+-    int64_t dc[16] = {wg, X->shape[0], X->shape[1], Y->shape[1]};
+-    for (int i = 0; i < 3; i++) {
+-        dc[4 + i] = X->shape[2 + i], dc[7 + i] = Y->shape[2 + i], dc[10 + i] = W->shape[2 + i];
+-        dc[13 + i] = bd ? W->shape[2 + i] - 1 - t->cv[3 + i] : t->cv[3 + i];
+-    }
+     int v[10];
+     /* an input stored e4m3 meets weights the packing kernel rounds to e4m3 per 32 input channels (as bf16 rounds them), on the
+        block-scaled mma (NWC_GEMM=bf16; NWC_NO_MXMMA=1: dequantised to bf16) */
+@@ -474,13 +494,14 @@ static void dconv_kernel(lw *L, nt_node *t)
+     if (!wg) {   /* this kernel packs the weights into a buffer of their own; the conv follows */
+         kern *k = L->k;
+         k->kind = K_CONVW, k->dmx = dmx, k->dfma = fma;
+-        memcpy(k->dc, dc, sizeof dc);
++        memcpy(k->dc, dc, sizeof k->dc);
+         const int64_t ext[5] = {dc[3], dc[2], dc[10], dc[11], dc[12]};
+         for (int d = 0; d < 5; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
+         int iw[5] = {v[0], v[1], v[2], v[3], v[4]};
+         if (bd) {
+             iw[0] = v[1], iw[1] = v[0];
+-            for (int d = 0; d < 3; d++) iw[2 + d] = x_bin(&k->p, B_SUB, x_ci(&k->p, dc[10 + d] - 1), v[2 + d]);
++            for (int d = 0; d < 3; d++)
++                iw[2 + d] = x_bin(&k->p, B_SUB, x_ci(&k->p, tap0[d]), t->cv[d] > 1 ? x_bin(&k->p, B_MUL, v[2 + d], x_ci(&k->p, t->cv[d])) : v[2 + d]);
+         }
+         k->root = expr(L, t->in[1], iw, 0);
+         nt_dtype wdt;
+@@ -498,12 +519,13 @@ static void dconv_kernel(lw *L, nt_node *t)
+     }
+     kern *k = L->k;
+     k->kind = K_CONV, k->dmx = dmx, k->dfma = fma;
+-    memcpy(k->dc, dc, sizeof dc);
++    memcpy(k->dc, dc, sizeof k->dc);
++    memcpy(k->dph, dph, sizeof k->dph);
+     const int64_t ext[10] = {dc[1], dc[2], dc[4], dc[5], dc[6], dc[1], dc[3], dc[7], dc[8], dc[9]};
+     for (int d = 0; d < 10; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
+     k->ga = expr(L, X, v, 0);
+     if (wg) k->gbx = expr(L, t->in[1], v + 5, 0);
+-    if (wg) return;
++    if (wg || dph[0]) return;
+     kern *cw = &p->k[p->nk - 2];
+     for (int i = 0; i < L->g.n; i++)
+         if (L->stat_of[i] == t->lix - 1) {
+@@ -512,6 +534,37 @@ static void dconv_kernel(lw *L, nt_node *t)
+             cw->sts[cw->nst++] = ss, x_load(&cw->p, ss, x_ci(&cw->p, 0));   /* the CONVW kernel zeroes the sums */
+         }
+ }
++static void dconv_kernel(lw *L, nt_node *t)
++{
++    jprog *p = L->p;
++    const int wg = t->op == OP_CONV_BWD_WEIGHT, bd = t->op == OP_CONV_BWD_DATA, out = L->k->out;
++    const nt_node *X = t->in[0], *W = wg ? t : t->in[1], *Y = wg ? t->in[1] : t;
++    const int phased = bd && conv_strided(t), nph = phased ? (int)(t->cv[0] * t->cv[1] * t->cv[2]) : 1;
++    for (int ph = 0; ph < nph; ph++) {
++        int64_t dc[16] = {wg, X->shape[0], X->shape[1], Y->shape[1]}, dph[9] = {0}, tap0[3];
++        for (int i = 0; i < 3; i++) {
++            dc[4 + i] = X->shape[2 + i], dc[7 + i] = Y->shape[2 + i], dc[10 + i] = W->shape[2 + i];
++            dc[13 + i] = bd ? W->shape[2 + i] - 1 - t->cv[3 + i] : t->cv[3 + i];
++            tap0[i] = W->shape[2 + i] - 1;
++        }
++        for (int a = 2, rest = ph; phased && a >= 0; a--) {   /* phase ph: its offset r along z, y, x (x fastest) */
++            const int S = t->cv[a], r = rest % S;
++            rest /= S;
++            dphase f;
++            conv_phase(t, W, a, r, &f);
++            dc[7 + a] = f.O, dc[10 + a] = f.J, dc[13 + a] = f.P, tap0[a] = f.tap0;
++            dph[a] = S, dph[3 + a] = r, dph[6 + a] = Y->shape[2 + a];
++        }
++        if (ph) {   /* the next phase: its own CONVW and conv, writing the same output */
++            p->k = realloc(p->k, (size_t)(p->nk + 1) * sizeof *p->k);
++            if (!p->k) nwc_fail("out of memory");
++            kern *n = L->k = &p->k[p->nk++];
++            memset(n, 0, sizeof *n);
++            n->out = out, n->p.prog = p, n->aux = -1;
++        }
++        dconv_one(L, t, dc, dph, tap0);
++    }
++}
+ 
+ /* ---- group statistics in a direct conv's epilogue ----
+    A SUM over the last axis of [N][G][M] whose operand is elementwise in the conv's output y [N][C][D][H][W], seen through one
+@@ -548,7 +601,7 @@ static int stat_ok(const lw *L, const nt_node *t, const nt_node *y, const nt_nod
+ static nt_node *stat_conv(const lw *L, nt_node *t, int depth)
+ {
+     if (depth > 64) return nullptr;
+-    if (L->slot[t->lix - 1] >= 0) return !is_leaf(t) && dconv_fwd(L, t) ? t : nullptr;
++    if (L->slot[t->lix - 1] >= 0) return !is_leaf(t) && dconv_fwd(L, t) && !conv_strided(t) ? t : nullptr;
+     if (!is_elem(t->op) && t->op != OP_RESHAPE) return nullptr;
+     for (int k = 0; k < t->nin; k++) {
+         nt_node *y = stat_conv(L, t->in[k], depth + 1);
+@@ -736,6 +789,16 @@ static void qst_kernel(lw *L, nt_node *t)
+     k->dc[0] = t->a[0], k->dc[1] = t->a[2], k->dc[2] = C, k->dc[3] = S;
+ }
+ 
++/* a depthwise conv (one input and one output channel a group: MedNeXt's) is a map over its taps, not a batch of 1-row GEMMs
++   (gemm 1 x DHW x 27 b C ran 35-226x its floor); NWC_DW_GEMM=1 keeps the GEMM */
++static int conv_depthwise(const nt_node *t)
++{
++    const char *e = getenv("NWC_DW_GEMM");
++    if (t->op < OP_CONV || t->cv[9] < 2 || (e && strcmp(e, "0"))) return 0;
++    const nt_node *W = t->op == OP_CONV_BWD_WEIGHT ? t : t->in[1];
++    return W->shape[1] == 1 && W->shape[0] == t->cv[9];
++}
++
+ static void build_kernel(lw *L, nt_node *t, int out)
+ {
+     jprog *p = L->p;
+@@ -763,7 +826,7 @@ static void build_kernel(lw *L, nt_node *t, int out)
+             dconv_kernel(L, t);
+             break;
+         }
+-        if (t->dt == NT_F32 && !getenv("NWC_NO_GEMM")) {
++        if (t->dt == NT_F32 && !getenv("NWC_NO_GEMM") && !conv_depthwise(t)) {
+             gemm_kernel(L, t);
+             break;
+         }
+-- 
+2.53.0
+
