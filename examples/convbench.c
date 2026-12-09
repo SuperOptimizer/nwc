@@ -7,7 +7,8 @@
    GN(8) + SiLU after each conv and the loss sum(silu(gn(y)) U), X 8 channels: under NWC_ACT each conv output is stored by its
    epilogue (with its group statistics), the norm applied in the next conv's staging, the data gradient stored by its
    epilogue. Run under NWC_PROFILE=1: the C x C kernels (dconv CxC: forward, then data gradient; dconv-wgrad CxC) are
-   bench_f4conv's fwd, bdata and wgrad. */
+   bench_f4conv's fwd, bdata and wgrad.
+   build/examples/convbench -d P C: a U-Net decoder's 2C x C conv (decoder below). */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,8 +48,35 @@ static int chain(int P, int C, int sp)
     return 0;
 }
 
+/* -d P C: a U-Net decoder step, conv(silu(gn(cat(trilinear 2x up of a C-channel P/2 volume, a C-channel skip)))) to C, the
+   loss sum(silu(gn(y)) U), gradients of the weights, the low volume and the skip: the 2C x C kernels (concat in the staging) */
+static int decoder(int P, int C)
+{
+    const int pad[3] = {1, 1, 1};
+    const int64_t ls[5] = {1, C, P / 2, P / 2, P / 2}, ss[5] = {1, C, P, P, P}, ws[5] = {C, 2 * C, 3, 3, 3};
+    nt L = nt_param("lo", 5, ls), S = nt_param("skip", 5, ss), W = nt_param("w", 5, ws), U = nt_param("u", 5, ss);
+    nt RW = nt_param("rw", 5, ws), RL = nt_param("rl", 5, ls), RS = nt_param("rs", 5, ss);
+    nt_init_uniform(L, -1, 1, 1), nt_init_uniform(S, -1, 1, 2), nt_init_uniform(W, -0.1, 0.1, 3), nt_init_uniform(U, -1, 1, 4);
+    double best = 1e9;
+    for (int it = 0; it < 12; it++) {
+        const double t0 = now();
+        nt_step_begin();
+        nt h = nt_concat(2, (nt[]){nt_upsample_linear(L, (int64_t[]){P, P, P}, 0), S}, 1);
+        nt z = nt_silu(nt_group_norm(nt_conv(h, W, nullptr, pad, nullptr, 1), 8, nullptr, nullptr, 1e-5)), g[3];
+        nt_grad(nt_sum_all(nt_mul(z, U)), 3, (nt[]){W, L, S}, g);
+        nt_assign(RW, g[0]), nt_assign(RL, g[1]), nt_assign(RS, g[2]);
+        nt_step_end();
+        const double t = (now() - t0) * 1e3;
+        if (it >= 2 && t < best) best = t;
+    }
+    printf("decoder P %d C %d: step min %.3f ms\n", P, C, best);
+    nt_free_all();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc >= 4 && !strcmp(argv[1], "-d")) return decoder(atoi(argv[2]), atoi(argv[3]));
     if (argc >= 4 && !strcmp(argv[1], "-g")) return chain(atoi(argv[2]), atoi(argv[3]), argc > 4 ? (argv[4][0] == 's' ? 1 : argv[4][0] == 't' ? 2 : argv[4][0] == 'p' ? 3 : 0) : 0);
     /* -s: the weights 2:4 sparse along the input channels (nt_sparse24; the forward on the sparse mma under NWC_GEMM=bf16);
        -c C,C,..: the channel counts (default 16,32,64); -f: the forward only */
