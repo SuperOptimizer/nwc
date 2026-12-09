@@ -53,16 +53,17 @@ flock -n 9 || { echo "RESULT FAIL host busy: another job holds $LOCK"; exit 1; }
 [ "$(cat "$LOCK.owner" 2>/dev/null)" = "$RUNID" ] || { echo "RESULT FAIL host taken by run $(cat "$LOCK.owner" 2>/dev/null)"; exit 1; }
 cd "$SRC" || { echo "RESULT FAIL no checkout"; exit 1; }
 
-# suite LOG: OK when the summary line has 0 failed and every skip is an NWC_T_HW test
+# suite LOG [cpu]: OK when the summary line has 0 failed and (on the GPU) every skip is an NWC_T_HW test's (on the CPU the
+# GPU tests skip)
 suite_check() {
-    log=$1
+    log=$1 oncpu=${2:-}
     sum=$(grep -E '^[0-9]+ tests:' "$log" | tail -1)
     [ -n "$sum" ] || { echo "RESULT FAIL no summary ($(tail -3 "$log" | tr '\n' ' '))"; return 1; }
     failed=$(echo "$sum" | sed -E 's/.* ([0-9]+) failed.*/\1/')
     skipped=$(awk '/^[^ ]/ { name = $1 } /^  SKIP$/ { print name }' "$log" | sort -u)
     hw=$(build/nwc test --list 2>/dev/null | awk '/ hw$/ { print $1 }')
     bad=
-    for s in $skipped; do echo "$hw" | grep -qx "$s" || bad="$bad $s"; done
+    [ -n "$oncpu" ] || for s in $skipped; do echo "$hw" | grep -qx "$s" || bad="$bad $s"; done
     fl=$(grep '^failed:' "$log" | head -1)
     if [ "$failed" != 0 ] || [ -n "$bad" ]; then echo "RESULT FAIL $sum ${fl:+($fl)}${bad:+ skipped, not NWC_T_HW:$bad}"; return 1; fi
     echo "RESULT OK $sum"
@@ -81,7 +82,7 @@ ref)
     suite_check "$O/t-def.log" ;;
 cpu)
     MCUDA_BACKEND=cpu NWC_BACKEND=cpu timeout 3600 build/nwc test > "$O/t-cpu.log" 2>&1
-    suite_check "$O/t-cpu.log" ;;
+    suite_check "$O/t-cpu.log" cpu ;;
 det)
     gpu_env
     r=$(build/nwc test norm_repeat 2>&1 | tee "$O/norm_repeat.log" | grep -E '^[0-9]+ tests:')
