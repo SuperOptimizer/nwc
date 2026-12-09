@@ -18,7 +18,7 @@ typedef struct {
     void (*loaded)(ink_model *);                  /* after the checkpoint (derived tables) */
     int64_t (*infer)(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid);
 } ink_ops;
-extern const ink_ops ink_timesformer_ops, ink_v8in_ops;
+extern const ink_ops ink_timesformer_ops, ink_v8in_ops, ink_studio_ops;
 
 /* parameters by state-dict name: the same name gives the same tensor. init > 0: normal with that std, 0: zeros, < 0: the
    constant -init. state: not trainable (running statistics, buffers). */

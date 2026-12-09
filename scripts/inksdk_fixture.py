@@ -120,5 +120,27 @@ with torch.no_grad():
         stack = np.stack([np.clip(vol[i], 0, 200) for i in range(1, 25)], axis=2)
         for rev in (False, True):
             emit("V8IN_MAP_" + ("R" if rev else "F"), predict_stack(m, stack, reverse=rev, stride=21, batch_size=4, num_workers=0, device="cpu"))
+    elif a.family == "studio":
+        from ink_sdk.adapters import studio as ST
+        sys.path.insert(0, str(Path(a.sdk) / "src/ink_sdk/_vendor/studio"))
+        import model as SM
+        from torch import nn
+        w, cnt, dc = (4, 8, 8, 16, 16), (1, 1, 1, 1, 1), (1, 1, 1, 1)   # the test's arch
+        m = SM.DeepResidualUNet(deeper=False)
+        m.stem = nn.Conv3d(1, w[0], 3, padding=1, bias=False)
+        m.enc = nn.ModuleList([nn.Sequential(*[SM.ResidualBlock(c, 0) for _ in range(n)]) for c, n in zip(w, cnt)])
+        m.down = nn.ModuleList([nn.Sequential(SM.norm(w[i]), nn.SiLU(), nn.Conv3d(w[i], w[i + 1], 3, stride=(1 if i == 0 else 2, 2, 2),
+                                padding=1, bias=False)) for i in range(4)])
+        m.up = nn.ModuleList([nn.Conv3d(w[i + 1], w[i], 1, bias=False) for i in range(3, -1, -1)])
+        m.fuse = nn.ModuleList([nn.Sequential(SM.norm(w[i] * 2), nn.SiLU(), nn.Conv3d(w[i] * 2, w[i], 1, bias=False)) for i in range(3, -1, -1)])
+        m.dec = nn.ModuleList([nn.Sequential(*[SM.ResidualBlock(w[i], 0) for _ in range(n)]) for i, n in zip(range(3, -1, -1), dc)])
+        m.head = nn.Sequential(SM.norm(w[0]), nn.SiLU(), nn.Conv3d(w[0], 1, 1))
+        m = synth_model(m).eval()
+        emit("STUDIO_TILES", m(tiles(16, 128)).sigmoid())
+        profile = get_profile("studio@softloss-20261023")
+        vol = synth_volume(18, 150, 170)
+        raw = ST.StudioAdapter(lambda c, d: m).run(prepared(vol, profile), profile,
+                                                    RunContext(device="cpu", models_dir=models, amp="fp32", batch=4, workdir=Path("/tmp")))
+        emit("STUDIO_MAP_F", raw.maps["forward"]); emit("STUDIO_MAP_R", raw.maps["reverse"])
     else:
         raise SystemExit(f"no fixture for {a.family}")

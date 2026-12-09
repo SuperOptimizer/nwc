@@ -19,6 +19,8 @@ const ink_profile ink_profiles[] = {
     {"v8in@pherc0306b-ahn-s0", INK_V8IN, "pherc0306b-ink-ahn/checkpoints/hn4_s0_final/model.safetensors", 8.64, 24, 64, 21, 8, INK_BOTH, 0, 0},
     {"v8in@pherc0306b-ahn-s1", INK_V8IN, "pherc0306b-ink-ahn/checkpoints/hn4_s1_final/model.safetensors", 8.64, 24, 64, 21, 8, INK_BOTH, 0, 0},
     {"v8in@pherc0306b-ahn-s2", INK_V8IN, "pherc0306b-ink-ahn/checkpoints/hn4_s2_final/model.safetensors", 8.64, 24, 64, 21, 8, INK_BOTH, 0, 0},
+    {"studio@softloss-20261023", INK_STUDIO, "studio/studio-softloss-20261023-ema.safetensors", 9.362, 16, 128, 64, 8, INK_BOTH, 0, 0},
+    {"studio@jeff-0846a-sub8", INK_STUDIO, "jeff-0846a-sub8/studio_000500.safetensors", 9.362, 16, 128, 64, 8, INK_BOTH, 0, 0},
 };
 const int ink_nprofiles = (int)(sizeof ink_profiles / sizeof ink_profiles[0]);
 
@@ -30,7 +32,7 @@ const ink_profile *ink_profile_find(const char *id)
 }
 static const char *FAMN[INK_NFAM] = {"timesformer", "v8in", "canonical2um", "hecate", "ink9um", "studio"};
 const char *ink_family_name(ink_family f) { return f >= 0 && f < INK_NFAM ? FAMN[f] : "?"; }
-static const ink_ops *OPS[INK_NFAM] = {&ink_timesformer_ops, &ink_v8in_ops};
+static const ink_ops *OPS[INK_NFAM] = {[INK_TIMESFORMER] = &ink_timesformer_ops, [INK_V8IN] = &ink_v8in_ops, [INK_STUDIO] = &ink_studio_ops};
 
 /* ---- parameter registry ---- */
 static struct { nt p; char *name; } *REG;
