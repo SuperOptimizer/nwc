@@ -72,6 +72,8 @@ typedef struct {
     /* GEMM: out[O(b, m, n)] = sum over k of A(b, m, k) B(b, k, n); variables 0 b, 1 m, 2 n, 3 k */
     int64_t gb, gm, gn, gk;
     int ga, gbx, gout;
+    int gsym;                         /* GEMM (GPU): the product symmetric (X X^T, or A A of such an A): the tiles below the diagonal
+                                         skipped, the others also storing their mirror where it falls in a skipped tile */
     /* CONV (conv_cu.c, the GPU's direct conv): dc the geometry; ga the input X(v0 n, v1 ci, v2 z, v3 y, v4 x), wgrad gbx the
        output gradient g(v5 n, v6 co, v7..v9 z y x), forward form aux the packed weights a CONVW kernel (root: Wt(v0 co, v1 ci,
        v2..v4 taps)) writes */

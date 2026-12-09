@@ -2306,6 +2306,49 @@ int64_t nwc_conv_wgq_bytes(const kern *k)
     plan(k, &c);
     return wgq_xoff(&c) + 3 * wq_ku(&c) * c.Ci * (32 + wq_sb(&c));
 }
+/* the prep's operand (x: ga at v0..v4, else g: gbx at v5..v9) a plain load of a channels-last e2m1 slot whose 32-channel
+   blocks are 16 aligned bytes (index c + 32-aligned base, the block's scale one byte): the load node, else -1. Such an operand is
+   read a position a thread, a uint4 and a scale byte decoded to its 32 channels, not a byte and a scale byte per value */
+static int wq_fast(const jprog *p, const kern *k, int x)
+{
+    const char *e = getenv("NWC_WGQ_VEC");
+    if (e && !strcmp(e, "0")) return -1;
+    const int r = x ? k->ga : k->gbx;
+    const xn *l = &k->p.x[r];
+    if (l->k != X_LOAD || (int)p->slot[l->a].dt != ST_MX4 || nwc_slot_bw(&p->slot[l->a]) != 32) return -1;
+    const int vn = x ? 0 : 5, vc = vn + 1;
+    static const int64_t pts[3][4] = {{0, 0, 0, 0}, {0, 1, 2, 3}, {0, 2, 1, 5}};
+    for (int t = 0; t < 3; t++) {
+        int64_t v[2 * NT_MAXDIM + 4] = {0};
+        v[vn] = pts[t][0], v[vn + 2] = pts[t][1], v[vn + 3] = pts[t][2], v[vn + 4] = pts[t][3];
+        const int64_t i0 = nwc_ieval(&k->p, l->b, v);
+        if (i0 % 32) return -1;
+        for (int ch = 1; ch < 32; ch++) {
+            v[vc] = ch;
+            if (nwc_ieval(&k->p, l->b, v) != i0 + ch) return -1;
+        }
+    }
+    return r;
+}
+/* the fast load of operand x's position i (of the shared slots from s0) for the prep */
+static void wq_vload(sbuf *b, const jprog *p, const kern *k, int x, const char *i, int s0, int ind)
+{
+    const long long W = k->dc[9];
+    const int r = x ? k->ga : k->gbx, s = k->p.x[r].a;
+    sb(b, "%*s{\n%*s    const int xx = x0 %s+ %s, ok = xx >= 0 && xx < %lld;\n", ind, "", ind, "", x ? "- 1 " : "", i, W);
+    if (x) sb(b, "%*s    const int64_t v0 = n, v1 = j * 32, v2 = z, v3 = y, v4 = xx < 0 ? 0 : xx < %lld ? xx : %lld;\n", ind, "", W, W - 1);
+    else sb(b, "%*s    const int64_t v5 = n, v6 = j * 32, v7 = z, v8 = y, v9 = xx < %lld ? xx : %lld;\n", ind, "", W, W - 1);
+    sb(b, "%*s    int64_t base;\n", ind, "");
+    value(b, k, k->p.x[r].b, "base", ind + 4);
+    sb(b, "%*s    float *const d = fs + (%d + %s) * 33;\n", ind, "", s0, i);
+    sb(b, "%*s    if (ok) {\n%*s        const uint4 w = *(const uint4 *)(b%d + (base >> 1));\n", ind, "", ind, "", s);
+    sb(b, "%*s        const float sc = nwc_mx_scale(b%d[%lldll + (base >> 5)]);\n", ind, "", s, (long long)nwc_slot_so(&p->slot[s]));
+    static const char *const wc[4] = {"x", "y", "z", "w"};
+    for (int q = 0; q < 4; q++)
+        for (int h = 0; h < 8; h++) sb(b, "%*s        d[%d] = nwc_e2m1_dec(w.%s >> %d & 15u) * sc;\n", ind, "", 8 * q + h, wc[q], 4 * h);
+    sb(b, "%*s    } else\n%*s        for (int c = 0; c < 32; c++) d[c] = 0.f;\n%*s}\n", ind, "", ind, "", ind, "");
+}
+
 static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
 {
     const kern *k = &p->k[ki];
@@ -2319,7 +2362,22 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    if (threadIdx.x < 32) fs[%d + threadIdx.x] = 0.f;\n", WQ_ZS);
     /* slots of 33 floats: g at x0 + i in slot i (64), x at x0 - 1 + i in slot 64 + i (66), then a zero slot; consecutive threads
        along the channels of a channels-last operand, else along x */
+    const int fg = wq_fast(p, k, 0) >= 0, fx = wq_fast(p, k, 1) >= 0;
+    if (fg && fx) {   /* both fast: g's 64 positions and x's 66 over the 128 threads */
+        sb(b, "    for (int i = threadIdx.x; i < 130; i += 128) {\n");
+        sb(b, "        if (i < 64) {\n            if (j < %lld) {\n", CO / 32);
+        wq_vload(b, p, k, 0, "i", 0, 16);
+        sb(b, "            }\n        } else if (j < %lld) {\n            const int i1 = i - 64;\n", CI / 32);
+        wq_vload(b, p, k, 1, "i1", 64, 12);
+        sb(b, "        }\n    }\n");
+    }
     for (int x = 0; x < 2; x++) {   /* (unrolled, 8 elements' loads in flight before their stores) */
+        if (fg && fx) break;
+        if (x ? fx : fg) {
+            sb(b, "    if (j < %lld)\n        for (int i = threadIdx.x; i < %d; i += 128)\n", (x ? CI : CO) / 32, x ? 66 : 64);
+            wq_vload(b, p, k, x, "i", x ? 64 : 0, 12);
+            continue;
+        }
         const int cl = reads_cl(p, k, x ? k->ga : k->gbx), nv = x ? 66 : 64, ne = nv * 32, ni = (ne + 127) / 128;
         sb(b, "    if (j < %lld) {\n", (x ? CI : CO) / 32);
         for (int j0 = 0; j0 < ni; j0 += 8) {

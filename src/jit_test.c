@@ -123,6 +123,27 @@ static int big(int bk)
     printf("  batch %d matmul: worst error %.2g\n", NB, e);
     bad |= !fp_le(e, 1e-4);
     free(a), free(c[0]), free(c[1]);
+    /* symmetric products (GPU: the tiles below the diagonal skipped, their elements mirrored; lower.c mm_sym): X X^T and A A,
+       one matrix and a batch of 3, ragged tile edges */
+    enum { SM = 300, SK = 170, SB = 3, SN = 130 };
+    float *sx = malloc(sizeof(float) * SB * SN * SK), *so[2];
+    for (int i = 0; i < SB * SN * SK; i++) sx[i] = (float)sin(i * 0.37 + 0.2);
+    for (int pass = 0; pass < 2; pass++) {
+        nwc_set_backend(pass ? bk : BK_REF);
+        so[pass] = malloc(sizeof(float) * (2 * SM * SM + SB * SN * SN));
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 2, (int64_t[]){SM, SK}, sx), Xb = nt_input(NT_F32, 3, (int64_t[]){SB, SN, SK}, sx);
+        nt A = nt_matmul(X, nt_transpose(X, 0, 1));
+        nt_out(A, so[pass]), nt_out(nt_muls(nt_matmul(A, A), 0.01), so[pass] + SM * SM);
+        nt_out(nt_matmul(Xb, nt_transpose(Xb, 1, 2)), so[pass] + 2 * SM * SM);
+        nt_step_end();
+        nt_free_all();
+    }
+    double es = 0;
+    for (int i = 0; i < 2 * SM * SM + SB * SN * SN; i++) es = fmax(es, fabs(so[1][i] - so[0][i]) / (1 + fabs(so[0][i])));
+    printf("  symmetric matmuls: worst error %.2g\n", es);
+    bad |= !fp_le(es, 1e-4);
+    free(sx), free(so[0]), free(so[1]);
     nwc_set_backend(BK_CPU);
     return bad;
 }

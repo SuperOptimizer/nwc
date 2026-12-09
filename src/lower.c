@@ -1218,6 +1218,20 @@ static int mm_bcast(const nt_node *a, int R)
         if (a->in[0]->shape[d] != 1) return 0;
     return 1;
 }
+/* a matmul whose result is symmetric: X X^T (B a transpose of the last two axes of A itself), or A A with A such a product */
+static int mm_sym(const nt_node *t)
+{
+    const int R = t->rank;
+    if (t->op != OP_MATMUL || t->shape[R - 2] != t->shape[R - 1]) return 0;
+    const nt_node *a = t->in[0], *b = t->in[1];
+    if (b->op == OP_PERMUTE && b->in[0] == a) {
+        for (int d = 0; d < R - 2; d++)
+            if (b->a[d] != d) return 0;
+        return b->a[R - 2] == R - 1 && b->a[R - 1] == R - 2;
+    }
+    return a == b && mm_sym(a);
+}
+
 static void gemm_kernel(lw *L, nt_node *t)
 {
     kern *k = L->k;
@@ -1234,6 +1248,8 @@ static void gemm_kernel(lw *L, nt_node *t)
             if (mm_bcast(t->in[1], R)) fold = 1, k->gm *= k->gb, k->gb = 1;
             else if (mm_bcast(t->in[0], R)) fold = 2, k->gn *= k->gb, k->gb = 1;
         }
+        const char *es = getenv("NWC_GEMM_SYM");
+        k->gsym = gpu && !fold && mm_sym(t) && !(es && !strcmp(es, "0"));
     } else {
         const int nd = t->cv[10], G = t->cv[9];
         const nt_node *W = t->op == OP_CONV_BWD_WEIGHT ? t : t->in[1];

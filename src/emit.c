@@ -1662,6 +1662,25 @@ void nwc_gemm_grid(const kern *k, const gcfg *c, unsigned grid[3], unsigned bloc
     block[0] = c->prec == GP_F32 ? (unsigned)((c->bm / c->tm) * (c->bn / c->tn)) : (unsigned)(32 * c->tm * c->tn), block[1] = block[2] = 1;
 }
 
+/* a GEMM's output element (v1, v2) = (e1, e2) of value v; symmetric (kern gsym): also at (v2, v1) when that falls in a tile
+   the kernel skips (every element stored once: a skipped tile's elements mirror kept ones) */
+static void gemm_store(sbuf *b, const kern *k, const gcfg *c, const char *stor, const char *e1, const char *e2, const char *v)
+{
+    sb(b, "    {\n        const int64_t v1 = %s, v2 = %s;\n", e1, e2);
+    sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n", (long long)k->gm, (long long)k->gn);
+    emit_sub(b, k, k->gout, 12);
+    sb(b, stor, k->out, k->gout, v);
+    sb(b, "        }\n");
+    if (k->gsym) {
+        sb(b, "        if (v1 < %lldll && v2 < %lldll && v2 / %d * %d >= (v1 / %d + 1) * %d) {\n", (long long)k->gm, (long long)k->gn, c->bm, c->bm, c->bn, c->bn);
+        sb(b, "            const int64_t w1 = v1;\n            {\n            const int64_t v1 = v2, v2 = w1;\n");
+        emit_sub(b, k, k->gout, 12);
+        sb(b, stor, k->out, k->gout, v);
+        sb(b, "            }\n        }\n");
+    }
+    sb(b, "    }\n");
+}
+
 static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, const char *name)
 {
     const kern *k = &p->k[ki];
@@ -1679,6 +1698,7 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
         sb(b, "    const int64_t v0 = bz / %d, m0 = (int64_t)blockIdx.y * %d, n0 = bx * %d;\n", c->split, BM, BN);
         sb(b, "    const int64_t kbeg = (int64_t)(bz %% %d) * %lldll, kend = kbeg + %lldll < %lldll ? kbeg + %lldll : %lldll;\n", c->split,
            (long long)chunk, (long long)chunk, (long long)k->gk, (long long)chunk, (long long)k->gk);
+        if (k->gsym) sb(b, "    if (m0 >= n0 + %d) return;   /* (symmetric: below the diagonal, stored as the mirror) */\n", BN);
     }
     const char *stor = c->split > 1 ? "            atomicAdd(&b%d[t%d], %s);\n" : "            b%d[t%d] = %s;\n";
     if (c->prec == GP_F32) {
@@ -1723,13 +1743,10 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
         sb(b, "        __syncthreads();\n    }\n");
         for (int i = 0; i < TM; i++)
             for (int j = 0; j < TN; j++) {
-                sb(b, "    {\n        const int64_t v1 = m0 + tr * %d + %d, v2 = n0 + tc * %d + %d;\n", TM, i, TN, j);
-                sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n", (long long)k->gm, (long long)k->gn);
-                emit_sub(b, k, k->gout, 12);
-                char v[24];
+                char e1[96], e2[96], v[24];
+                snprintf(e1, sizeof e1, "m0 + tr * %d + %d", TM, i), snprintf(e2, sizeof e2, "n0 + tc * %d + %d", TN, j);
                 snprintf(v, sizeof v, "c%d_%d", i, j);
-                sb(b, stor, k->out, k->gout, v);
-                sb(b, "        }\n    }\n");
+                gemm_store(b, k, c, stor, e1, e2, v);
             }
         sb(b, "}\n");
         return;
@@ -1835,13 +1852,10 @@ static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     for (int i = 0; i < MT; i++)
         for (int j = 0; j < NTL; j++)
             for (int q = 0; q < 4; q++) {
-                sb(b, "    {\n        const int64_t v1 = m0 + wm + %d + g + %d, v2 = n0 + wn + %d + 2 * t + %d;\n", i * 16, q >= 2 ? 8 : 0, j * 8, q & 1);
-                sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n", (long long)k->gm, (long long)k->gn);
-                emit_sub(b, k, k->gout, 12);
-                char v[24];
+                char e1[96], e2[96], v[24];
+                snprintf(e1, sizeof e1, "m0 + wm + %d + g + %d", i * 16, q >= 2 ? 8 : 0), snprintf(e2, sizeof e2, "n0 + wn + %d + 2 * t + %d", j * 8, q & 1);
                 snprintf(v, sizeof v, "d%d_%d_%d", i, j, q);
-                sb(b, stor, k->out, k->gout, v);
-                sb(b, "        }\n    }\n");
+                gemm_store(b, k, c, stor, e1, e2, v);
             }
     sb(b, "}\n");
     unroll_note(b);
@@ -1857,7 +1871,12 @@ char *nwc_emit_cu_gemm(const jprog *p, int ki, const gcfg *c, const char *name)
 /* split-K when the output tiles alone leave the device idle: aim at 4 blocks per SM, each split at least 4 k-tiles */
 static int ksplit(const kern *k, const gcfg *c, int sms)
 {
-    const int64_t blocks = ((k->gm + c->bm - 1) / c->bm) * ((k->gn + c->bn - 1) / c->bn) * k->gb;
+    int64_t blocks = ((k->gm + c->bm - 1) / c->bm) * ((k->gn + c->bn - 1) / c->bn) * k->gb;
+    if (k->gsym) {   /* (the tiles it keeps: m0 < n0 + bn) */
+        blocks = 0;
+        for (int64_t n0 = 0; n0 < k->gn; n0 += c->bn) blocks += ((n0 + c->bn < k->gm ? n0 + c->bn : k->gm) + c->bm - 1) / c->bm;
+        blocks *= k->gb;
+    }
     int64_t s = (4 * sms + blocks - 1) / blocks;
     const int64_t mx = k->gk / (4 * c->bk);
     if (s > mx) s = mx;
