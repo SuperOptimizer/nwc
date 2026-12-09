@@ -493,7 +493,7 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
     const int64_t total = prod(k->shape, 0, r), nb = k->shape[r - 1], C = k->dc[2], S = k->dc[3], np = total / nb, so = nwc_slot_so(q);
     const unsigned long long seed = (unsigned long long)k->dc[1];
     if (cu) {
-        sb(b, "extern \"C\" __global__ void k%d(", ki);
+        sb(b, "extern \"C\" __global__ void __launch_bounds__(256) k%d(", ki);
         for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
         sb(b, ") {\n");
     } else {
@@ -678,7 +678,7 @@ static void emit_attn(sbuf *b, const jprog *p, int ki, int cu)
     const long long B = (long long)k->dc[0], Sq = (long long)k->dc[1], Sk = (long long)k->dc[2], D = (long long)k->dc[3], Dv = (long long)k->dc[4];
     const long long W = Sq * D + Sk * D + Sk * Dv;
     if (cu) {
-        sb(b, "extern \"C\" __global__ void k%d(", ki);
+        sb(b, "extern \"C\" __global__ void __launch_bounds__(256) k%d(", ki);
         for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
         sb(b, ") {\n    for (int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; p < %lldll; p += (int64_t)gridDim.x * blockDim.x) {\n",
            (long long)k->shape[0]);
@@ -1130,7 +1130,7 @@ static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
     const char *body = strstr(t.s, ") {\n");
     if (!body) nwc_fail("hfuse: no kernel body");
     const int no = k->hsl[-1];
-    sb(b, "extern \"C\" __global__ void k%d(", ki);
+    sb(b, "extern \"C\" __global__ void __launch_bounds__(256) k%d(", ki);
     for (int m = 0; m < k->hm; m++)
         for (int o = 0; o < no; o++) sb(b, "%s%s *h%d_%d", m || o ? ", " : "", ctype(p->slot[k->hsl[o]].dt), m, o);
     sb(b, ") {\n    const int hy = blockIdx.y;\n");
@@ -1206,7 +1206,7 @@ static void emit_cu_kernel1(sbuf *b, const jprog *p, int ki)
 static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
 {
     const kern *k = &p->k[ki];
-    sb(b, "extern \"C\" __global__ void k%d(", ki);
+    sb(b, "extern \"C\" __global__ void __launch_bounds__(256) k%d(", ki);
     for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
     sb(b, ") {\n");
     const char *gtid = "(int64_t)blockIdx.x * blockDim.x + threadIdx.x", *gstride = "(int64_t)gridDim.x * blockDim.x";
@@ -1479,7 +1479,7 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
     sb(b, "    }\n}\n");
     lv_free(&L);
     if (k->kind == K_SCATTER && k->part) {   /* (jit.c plan_gpu: after it, an output a thread) */
-        sb(b, "extern \"C\" __global__ void k%d_f(", ki);
+        sb(b, "extern \"C\" __global__ void __launch_bounds__(256) k%d_f(", ki);
         for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
         sb(b, ") {\n    const int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x;\n    if (e >= %s) return;\n", num('l', p->slot[k->out].numel));
         sb(b, "    const unsigned long long *q = (const unsigned long long *)b%d + 3 * e;\n", k->part - 1);
@@ -2516,7 +2516,7 @@ static void emit_cu_gemm_fin(sbuf *b, const jprog *p, int ki, const gcfg *c, con
     const kern *k = &p->k[ki];
     int sl[256];
     const int ns = kslots(p, k, sl);
-    sb(b, "extern \"C\" __global__ void %s_f(", name);
+    sb(b, "extern \"C\" __global__ void __launch_bounds__(256) %s_f(", name);
     for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
     sb(b, ") {\n");
     const long long M = k->gm, N = k->gn, n = (long long)k->gb * M * N;
