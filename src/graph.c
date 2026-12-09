@@ -892,12 +892,31 @@ nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w)
     t->a[4] = f->a[4], t->a[5] = f->a[5];   /* (the forward conv's weight format) */
     return t;
 }
+/* NWC_ACT=mx4 (fp8): the weight gradient of a 3^3 stride-1 pad-1 conv of 32k channels in and out (x 32 voxels or more) on the
+   block-scaled mma, its operands rounded to e2m1 (e4m3) blocks of 32 voxels along x (ultra's wgrad.cu): g stochastically under
+   NWC_ACT_SR (a 16-bit uniform per value, from the hash of its block and value / 4), x as three views shifted by the x taps,
+   nearest (conv_cu.c emit_wgq_*). Where the GPU runs it (NWC_GEMM=bf16, sm_120a); the reference emulates it (ref.c wg_mx) on
+   the GPU's graphs, or anywhere under NWC_WG_MX=1 (the tests); NWC_WG_MX=0: off. Returns the format (0: none) */
+static int wg_mx(const nt_node *f, const nt_node *x, const nt_node *g)
+{
+    const char *e = getenv("NWC_ACT"), *m = getenv("NWC_WG_MX"), *gm = getenv("NWC_GEMM"), *nd = getenv("NWC_NO_DCONV");
+    if (!e || nwc_prec_on() || (m && !strcmp(m, "0"))) return 0;
+    const int fmt = !strcmp(e, "mx4") ? NT_FMT_MX4 : !strcmp(e, "fp8") ? NT_FMT_MX8 : 0;
+    if (!fmt || f->cv[10] != 3 || f->cv[9] != 1 || x->rank != 5) return 0;
+    for (int i = 0; i < 3; i++)
+        if (f->cv[i] != 1 || f->cv[3 + i] != 1 || f->cv[6 + i] != 1 || f->in[1]->shape[2 + i] != 3) return 0;
+    if (x->shape[1] % 32 || g->shape[1] % 32 || x->shape[4] < 32) return 0;
+    if (m && !strcmp(m, "1")) return fmt;
+    return nwc_backend() == BK_GPU && gm && !strcmp(gm, "bf16") && !(nd && strcmp(nd, "0")) && nwc_gpu_has(GPU_MXMMA) ? fmt : 0;
+}
 nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g)
 {
     nt in[2] = {x, g};
     nt_node *t = nwc_node(OP_CONV_BWD_WEIGHT, NT_F32, f->in[1]->rank, f->in[1]->shape, 2, in);
     memcpy(t->cv, f->cv, sizeof t->cv);
     t->a[4] = f->a[4], t->a[5] = f->a[5];
+    const char *sr = getenv("NWC_ACT_SR");
+    if ((t->a[6] = wg_mx(f, x, g))) t->a[7] = sr && strcmp(sr, "0") ? (int64_t)(nwc_hash(0x3a6f00d5ull, qseq++) | 1) : 0;
     return t;
 }
 

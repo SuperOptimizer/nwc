@@ -402,6 +402,11 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
     unravel_vars(b, k, 0, r, k->shape, "p", 16);
     emit_level(b, &L, 1, 16);
     sb(b, "                val = t%d;\n            }\n            qt[e] = val;\n        }\n        __syncthreads();\n", k->root);
+    if (k->nst)   /* the value's channel sums (lower.c find_qsums), into a zeroed buffer: [C], or [N][C] (stg[0] positions an entry) */
+        sb(b, "        if (threadIdx.x < %d && blk * %d + threadIdx.x < %lldll) {\n            float s = 0.0f;\n"
+              "            for (int j = 0; j < 32; j++) s += qt[threadIdx.x * 32 + j];\n"
+              "            atomicAdd(&b%d[pos0 / %lldll * %lldll + blk * %d + threadIdx.x], s);\n        }\n",
+           bw, bw, (long long)C, k->sts[0], (long long)(k->stg[0] ? k->stg[0] : np + 32), (long long)C, bw);
     sb(b, "        {\n            const int pl = threadIdx.x >> 3, j0 = (threadIdx.x & 7) * %d;\n", cpt);
     sb(b, "            const int64_t pos = pos0 + pl, p = pos * %lldll + blk;\n", (long long)nb);
     for (int i = 0; i < cpt; i++) sb(b, "            float w%d = j0 + %d < %d ? qt[(j0 + %d) * 32 + pl] : 0.0f;\n", i, i, bw, i);
@@ -1824,12 +1829,12 @@ char *nwc_emit_cu_gemm(const jprog *p, int ki, const gcfg *c, const char *name)
     return b.s;
 }
 
-/* split-K when the output tiles alone leave the device idle: aim at 4 blocks per SM, each split at least 16 k-tiles */
+/* split-K when the output tiles alone leave the device idle: aim at 4 blocks per SM, each split at least 4 k-tiles */
 static int ksplit(const kern *k, const gcfg *c, int sms)
 {
     const int64_t blocks = ((k->gm + c->bm - 1) / c->bm) * ((k->gn + c->bn - 1) / c->bn) * k->gb;
     int64_t s = (4 * sms + blocks - 1) / blocks;
-    const int64_t mx = k->gk / (16 * c->bk);
+    const int64_t mx = k->gk / (4 * c->bk);
     if (s > mx) s = mx;
     if (s * k->gb > 65535) s = 65535 / k->gb;
     return s < 1 ? 1 : (int)s;

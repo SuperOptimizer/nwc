@@ -57,6 +57,7 @@ Mean of each 1000 steps (steps 1-1000, ..., 3001-4000) and of all 4000:
 | nwc bf16 | 0.5293 | 0.4092 | 0.3837 | 0.3840 | 0.4265 |
 | nwc bf16 + fp8 | 0.5314 | 0.4096 | 0.3841 | 0.3847 | 0.4275 |
 | nwc bf16 + mx4 SR | 0.5486 | 0.4133 | | | |
+| nwc bf16 + mx4 SR, fp4 weight gradient (wf/opt2) | 0.5495 | 0.4166 | | | |
 
 ## Step time
 
@@ -69,12 +70,23 @@ Median step ms (loader waits excluded, both), RTX 5060 Ti:
 | nwc `NWC_GEMM=bf16` | 244 | 37 min (tuning every GEMM / direct conv, then cached) |
 | nwc bf16 + `NWC_ACT=fp8` | 206 | 65 min (tuning) |
 | nwc bf16 + `NWC_ACT=mx4 NWC_ACT_SR=1`, `NWC_TUNE=0` | 288 | 38 s |
+| the same, wf/opt2 (fp4 weight gradient, GEMM split-K, fused channel sums) | 140 | 4 s (cached kernels) |
 
 Under `NWC_PROFILE=1` the bf16 step spends 238 ms in kernels: the direct convs at 1.1-1.7x and their weight gradients
 at 1.7-1.9x the bf16 tensor-core floor (26.8 TMAC/s), the 128^3 x 32 channel elementwise maps at 1-1.5x the DRAM floor.
 ultra logs 8 ms forward convs, 9 ms data gradient, 21 ms weight gradient and 17 ms the rest per step: its convs run
 on MX4 operands (4.25 bits a value) with the fp4 MMA (`mma.sync m16n8k64 kind::mxf4`, src/conv.h, wgrad.cu), which
 nwc does not have (its fp8 / mx4 are storage formats; the MMA stays bf16).
+
+Round 2 (wf/opt2): the weight gradient runs on the block-scaled mma too (`NWC_ACT=mx4`: kind::mxf4 m16n8k64, fp8:
+kind::mxf8f6f4 m16n8k32; graph.c wg_mx, conv_cu.c emit_wgq_*, after ultra's wgrad.cu): a prep kernel rounds g
+(stochastically under `NWC_ACT_SR`) and three x-shifted views of x into e2m1 / e4m3 blocks of 32 voxels along x, a GEMM
+kernel walks rings of x and g rows. So mx4 training is fp4 end to end (forward, data and weight gradient), as in ultra. On
+the same windows its loss stays where the earlier mx4 run was (block means 0.5495 / 0.4166 against 0.5486 / 0.4133;
+f32 0.5295 / 0.4091). Step, RTX 5060 Ti, `examples/nets/ultra train 5 128` (random data, AdamW, `NWC_TUNE=0`): bf16
+170 ms; fp8 + SR 141 -> 120 ms with the fp8 weight gradient; mx4 + SR 135 -> 108 ms with the fp4 one, 97 ms after the
+channel-sum fusion and the small convs kept direct (docs/netperf.md, round 2); ultra_train (real data, NorMuon) mx4 + SR
+288 -> 140 ms against ultra's 99 (the rest: NorMuon's Newton-Schulz GEMMs, ~31 ms, and the elementwise maps).
 
 ## Conclusions
 

@@ -154,6 +154,8 @@ typedef struct {
     int *m2s;         /* of those, 3 slots each: the sums of x - c and (x - c)^2, the shift c */
     char *fq;         /* by list index: a stored format (NWC_ACT) whose conv's epilogue writes it (the conv gets no buffer) */
     char *sq;         /* by list index: a staged OP_QUANT (nwc_act_staged) its convs' staging rounds (no buffer) */
+    int *qsum;        /* by list index: a QST kernel that also sums its value per channel (the value's one other reader, a SUM over
+                         the spatial axes: a bias gradient), the SUM's index; at that SUM, the QST's (find_qsums); else -1 */
     nt_node *epi;     /* while building a conv's statistics: its output, read as the epilogue's value epi_load */
     int epi_load;
     int sched;        /* SC_* (jit.h) */
@@ -512,7 +514,11 @@ static int dconv_ok(const lw *L, const nt_node *t)
     if (t->cv[10] != 3 || t->cv[9] != 1) return 0;
     if (L->sched & (t->op == OP_CONV_BWD_WEIGHT ? SC_GEMM_WG : SC_GEMM_FWD)) return 0;
     const nt_node *W = t->op == OP_CONV_BWD_WEIGHT ? t : t->in[1];
-    if (t->op != OP_CONV_BWD_WEIGHT && !getenv("NWC_DCONV_ANY")) {
+    /* (not under NWC_ACT=fp8 / mx4: the GEMM decodes the stored operand an element at a time, the direct conv reads it onto
+       the block-scaled mma; ultra 128^3 mx4 on the 5060 Ti 99.5 -> 96.1 ms with its 8^3 / 4^3 convs direct) */
+    const char *ea = getenv("NWC_ACT");
+    const int act8 = ea && (!strcmp(ea, "fp8") || !strcmp(ea, "mx4")) && !nwc_prec_on();
+    if (t->op != OP_CONV_BWD_WEIGHT && !getenv("NWC_DCONV_ANY") && !act8) {
         /* too few voxel tiles to fill the device (a 1024 -> 160 conv at 8^3: 6 blocks, 46x its floor): the GEMM, which splits
            k. Below 8 (256-voxel, 64-channel tiles; RTX PRO 6000: 4-20 within 4% on hecate96, resnet3d_ink at 8 the best of
            16 and 30 by 8-20%); NWC_DCONV_MINTILES sets it */
@@ -743,6 +749,23 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
     const int dsp = !wg && !bd && !Q && t->a[0] == 1 && !fma && !dmx && gm && !strcmp(gm, "bf16") && !(ns && strcmp(ns, "0")) && dc[2] > 16;
     /* SC_DIRECT: a forward-form conv Winograd could take (conv_cu.c: bf16, 3^3, not block-scaled) stays on the direct plans */
     const int dir = !wg && (L->sched & SC_DIRECT) && gm && !strcmp(gm, "bf16") && !fma && !dmx && dc[10] == 3 && dc[11] == 3 && dc[12] == 3;
+    if (wg && t->a[6] && !Q && xq < 0 && !fma && gm && !strcmp(gm, "bf16")) {
+        /* the weight gradient on the block-scaled mma (graph.c wg_mx; dmx 2 e2m1, 1 e4m3): a CONVW kernel rounds g and the x views
+           into a buffer of their own (conv_cu.c emit_wgq_prep), the conv multiplies them (emit_wgq_mm) */
+        kern *k = L->k;
+        const int out = k->out, wdmx = t->a[6] == NT_FMT_MX4 ? 2 : 1;
+        k->kind = K_CONVW, k->dmx = wdmx, k->qseed = (uint64_t)t->a[7];
+        memcpy(k->dc, dc, sizeof k->dc);
+        const int64_t ext[10] = {dc[1], dc[2], dc[4], dc[5], dc[6], dc[1], dc[3], dc[7], dc[8], dc[9]};
+        for (int d = 0; d < 10; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
+        k->ga = expr(L, X, v, 0), k->gbx = expr(L, t->in[1], v + 5, 0);
+        const int ws = new_slot(p, NT_I32, (nwc_conv_wgq_bytes(k) + 3) / 4);
+        k->out = ws;
+        kern *c = new_kern(L, out);
+        c->kind = K_CONV, c->dmx = wdmx, c->aux = ws;
+        memcpy(c->dc, dc, sizeof c->dc);
+        return;
+    }
     if (!wg) {   /* this kernel packs the weights into a buffer of their own; the conv follows */
         kern *k = L->k;
         k->kind = K_CONVW, k->dmx = dmx, k->dfma = fma, k->w8 = t->a[5] == NWC_W_E4M3, k->dsp = dsp, k->wino = dir;
@@ -953,6 +976,41 @@ static nt_node *m2_match(const lw *L, const nt_node *s, nt_node **vp, nt_node **
     *vp = v, *mp = e->in[0];
     return y;
 }
+/* NWC_ACT: an elementwise value read only by its stored format's writer (QST) and by a SUM over the spatial axes (and maybe
+   the batch: a bias or gain gradient) is not written out: the QST kernel evaluates it and adds each tile's channel sums into the SUM's zeroed buffer
+   (emit.c emit_qst; the f32 value was written, read back by both: 3 passes over it). GPU; NWC_NO_QSUM=1: off */
+static void find_qsums(lw *L, int *mat, int nr, nt_node *const *roots, int backend)
+{
+    const int n = L->g.n;
+    L->qsum = malloc((size_t)n * sizeof *L->qsum);
+    for (int i = 0; i < n; i++) L->qsum[i] = -1;
+    const char *e = getenv("NWC_NO_QSUM");
+    if (backend != BK_GPU || (e && strcmp(e, "0"))) return;
+    for (int i = 0; i < n; i++) {
+        nt_node *t = L->g.list[i], *y = t->nin ? t->in[0] : nullptr;
+        if (!is_qst(t) || L->fq[i] || L->sq[i] || t->rank != 5 || is_leaf(y) || is_kernel_op(y) || !is_elem(y->op)) continue;
+        const int yi = y->lix - 1;
+        if (mat[yi] != 2 || L->g.users[yi] != 2 || L->qsum[i] >= 0) continue;
+        int si = -1, root = 0;
+        for (int r = 0; r < nr; r++) root |= roots[r] == y || roots[r] == t;
+        for (int j = 0; j < n && !root; j++) {
+            const nt_node *u = L->g.list[j];
+            if (u != t && !is_leaf(u))
+                for (int k = 0; k < u->nin; k++)
+                    if (u->in[k] == y) si = j;
+        }
+        if (root || si < 0) continue;
+        const nt_node *s = L->g.list[si];
+        int sroot = 0;
+        for (int r = 0; r < nr; r++) sroot |= roots[r] == s;
+        /* (over the spatial axes and maybe the batch; a tile of 32 positions within one batch entry when it is kept) */
+        if (sroot || s->op != OP_SUM || s->in[0] != y || s->nin != 1 || s->rank != 5 || (s->a[0] & 30) != 28 || s->dt != NT_F32 || L->qsum[si] >= 0 ||
+            (!(s->a[0] & 1) && y->shape[0] > 1 && (y->shape[2] * y->shape[3] * y->shape[4]) % 32))
+            continue;
+        L->qsum[i] = si, L->qsum[si] = i, mat[yi] = 0;
+    }
+}
+
 static void find_stats(lw *L)
 {
     const char *e = getenv("NWC_NO_GNFUSE");
@@ -1364,6 +1422,11 @@ static void build_kernel(lw *L, nt_node *t, int out)
         }
         if (is_qst(t)) {
             qst_kernel(L, t);
+            if (L->qsum[t->lix - 1] >= 0) {   /* (find_qsums) */
+                const int ss = L->slot[L->qsum[t->lix - 1]];
+                x_load(&k->p, ss, x_ci(&k->p, 0));   /* (a parameter of the kernel) */
+                k->nst = 1, k->sts[0] = ss, k->stg[0] = L->g.list[L->qsum[t->lix - 1]]->a[0] & 1 ? 0 : k->dc[3];   /* (per batch entry: its positions) */
+            }
             break;
         }
         if (t->a[0] == NT_FMT_MX4) {
@@ -1743,6 +1806,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             if (ok && nu == L.g.users[i]) L.sq[i] = 1, mat[i] = 0;
         }
     }
+    find_qsums(&L, mat, nr, roots, backend);
     recompute(&L, mat, pure);
     L.absorb = calloc((size_t)n, 1);
     stage_guard(&L, mat);
@@ -1765,8 +1829,12 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     for (int i = 0; i < n; i++) L.stat_of[i] = L.m2_of[i] = -1;
     if (backend == BK_GPU) find_stats(&L);
     lower_layout(&L, nr, roots);
-    for (int i = 0; i < n; i++)
-        if (L.slot[i] >= 0 && p->slot[L.slot[i]].kind == SB_TEMP && L.stat_of[i] < 0 && !(L.absorb[i] & 1)) build_kernel(&L, L.g.list[i], L.slot[i]);
+    for (int i = 0; i < n; i++) {
+        const int q = L.qsum[i];
+        if (q >= 0 && q < i) continue;   /* (a QST and the SUM it computes: built at the first of the two) */
+        const int b = q >= 0 && L.g.list[i]->op == OP_SUM ? q : i;
+        if (L.slot[b] >= 0 && p->slot[L.slot[b]].kind == SB_TEMP && L.stat_of[b] < 0 && !(L.absorb[b] & 1)) build_kernel(&L, L.g.list[b], L.slot[b]);
+    }
     for (int s = 0; s < p->nslot; s++)
         if (p->slot[s].kind == SB_INPUT && p->slot[s].node->a[0] > p->nrep) p->nrep = (int)p->slot[s].node->a[0];
     for (int i = 0; i < p->nk; i++)
@@ -1777,7 +1845,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     p->root = calloc((size_t)nr, sizeof *p->root), p->nroot = nr;
     for (int i = 0; i < nr; i++) p->root[i] = (jroot){L.slot[roots[i]->lix - 1], kinds[i], targets ? targets[i] : nullptr};
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.sq);
+    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.sq), free(L.qsum);
     release(&L.g);
     roofline(p);
     nwc_plan(p);   /* the arena: temporaries, and on the GPU the inputs too (plan.c) */

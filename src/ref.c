@@ -180,6 +180,67 @@ static void conv_walk(const nt_node *t, const nt_node *x, const nt_node *w, cons
         }
 }
 
+/* the weight gradient on the block-scaled mma (graph.c wg_mx; conv_cu.c emit_wgq_*): 3^3, stride and pad 1; g rounded to blocks
+   of 32 along x (stochastically under the seed a[7]: below), x as three views v_k[x] = x[x + k - 1] (zero outside) each
+   rounded so, nearest; then the sums of their products */
+static void wg_mx(const nt_node *t, const nt_node *x, const nt_node *g, const double *xv, const double *gv, double *out)
+{
+    const int f4 = t->a[6] == NT_FMT_MX4;
+    const uint64_t seed = (uint64_t)t->a[7];
+    const int64_t N = x->shape[0], Ci = x->shape[1], Co = g->shape[1], D = x->shape[2], H = x->shape[3], W = x->shape[4], R = N * D * H;
+    double *gq = malloc(sizeof *gq * (size_t)(N * Co * D * H * W)), *vq = malloc(sizeof *vq * (size_t)(3 * N * Ci * D * H * W));
+    float v[32];
+    for (int64_t r = 0; r < N * Co * D * H; r++)
+        for (int64_t b0 = 0; b0 < W; b0 += 32) {
+            const int m = W - b0 < 32 ? (int)(W - b0) : 32;
+            for (int j = 0; j < m; j++) v[j] = (float)gv[r * W + b0 + j];
+            float sc;
+            if (seed) {   /* value j's uniform: 16 bits (j % 4) of the hash of (block, j / 4), the block r nb + b0 / 32 */
+                uint32_t am = 0;
+                for (int j = 0; j < m; j++) {
+                    v[j] = nwc_mx_ftz(v[j]);
+                    const uint32_t a = nwc_bits(v[j]) & 0x7fffffffu;
+                    am = a > am ? a : am;
+                }
+                const int e = nwc_mx_e(am, f4);
+                const float mm = nwc_float((uint32_t)(127 - e) << 23);
+                const uint64_t fb = ((uint64_t)r * (uint64_t)((W + 31) / 32) + (uint64_t)(b0 / 32)) * 8;
+                for (int j = 0; j < m; j++) {
+                    const float u = (float)(uint32_t)(nwc_hash(seed, fb + (uint64_t)(j / 4)) >> 16 * (j % 4) & 0xffffu) * 0x1p-16f;
+                    v[j] = f4 ? nwc_q_e2m1(v[j] * mm, u, 1) : nwc_q_e4m3(v[j] * mm, u, 1);
+                }
+                sc = nwc_mx_scale((unsigned)(e + 127));
+            } else sc = nwc_mx_scale(nwc_mxq(v, m, f4, 0, 0, 0));
+            for (int j = 0; j < m; j++) gq[r * W + b0 + j] = v[j] * sc;
+        }
+    for (int k = 0; k < 3; k++)
+        for (int64_t r = 0; r < N * Ci * D * H; r++)
+            for (int64_t b0 = 0; b0 < W; b0 += 32) {
+                const int m = W - b0 < 32 ? (int)(W - b0) : 32;
+                for (int j = 0; j < m; j++) {
+                    const int64_t xi = b0 + j + k - 1;
+                    v[j] = xi >= 0 && xi < W ? (float)xv[r * W + xi] : 0.f;
+                }
+                const float sc = nwc_mx_scale(nwc_mxq(v, m, f4, 0, 0, 0));
+                for (int j = 0; j < m; j++) vq[(k * N * Ci * D * H + r) * W + b0 + j] = v[j] * sc;
+            }
+    memset(out, 0, sizeof *out * (size_t)(Co * Ci * 27));
+    for (int64_t co = 0; co < Co; co++)
+        for (int64_t ci = 0; ci < Ci; ci++)
+            for (int tp = 0; tp < 27; tp++) {
+                const int kz = tp / 9, ky = tp / 3 % 3, kx = tp % 3;
+                double s = 0;
+                for (int64_t q = 0; q < R; q++) {
+                    const int64_t n = q / (D * H), z = q / H % D, y = q % H, iz = z + kz - 1, iy = y + ky - 1;
+                    if (iz < 0 || iz >= D || iy < 0 || iy >= H) continue;
+                    const double *a = gq + (((n * Co + co) * D + z) * H + y) * W, *b = vq + ((((kx * N + n) * Ci + ci) * D + iz) * H + iy) * W;
+                    for (int64_t i = 0; i < W; i++) s += a[i] * b[i];
+                }
+                out[(co * Ci + ci) * 27 + tp] = s;
+            }
+    free(gq), free(vq);
+}
+
 static void attn_eval(const nt_node *t, double *o);
 static void attn_bwd_eval(const nt_node *t, double *o);
 static void eval(nt_node *t)
@@ -289,7 +350,10 @@ static void eval(nt_node *t)
     }
     case OP_CONV: conv_walk(t, x, t->in[1], t, xv, yv, nullptr, o, 0); break;
     case OP_CONV_BWD_DATA: conv_walk(t, t, t->in[1], x, nullptr, yv, xv, o, 1); break;     /* in: g, w; out: gx */
-    case OP_CONV_BWD_WEIGHT: conv_walk(t, x, t, t->in[1], xv, nullptr, yv, o, 2); break;   /* in: x, g; out: gw */
+    case OP_CONV_BWD_WEIGHT:   /* in: x, g; out: gw */
+        if (t->a[6]) wg_mx(t, x, t->in[1], xv, yv, o);
+        else conv_walk(t, x, t, t->in[1], xv, nullptr, yv, o, 2);
+        break;
     case OP_ALLREDUCE: memcpy(o, xv, (size_t)n * sizeof *o); break;   /* (one replica) */
     case OP_ATTN: attn_eval(t, o); break;
     case OP_ATTN_BWD: attn_bwd_eval(t, o); break;

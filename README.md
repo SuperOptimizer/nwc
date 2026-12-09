@@ -196,6 +196,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_ACT` | `f32`, `bf16`, `fp8`, `mx4`: conv operand storage |
 | `NWC_ACT_SR=1` | stochastic rounding of gradients in `NWC_ACT` formats |
 | `NWC_ACT_AT=in` | round low-precision operands at each consumer instead of at the producer (default) |
+| `NWC_WG_MX` | `0`: the 3^3 conv weight gradient under `NWC_ACT=mx4` / `fp8` stays bf16 (default: block-scaled mma on sm_120a; `1` everywhere, the reference emulating it) |
+| `NWC_NO_QSUM=1` | `NWC_ACT`: a gradient's channel sums (bias) in their own kernel, not in its stored format's writer |
 | `NWC_PREC` | `search`: per-tensor precision search (`off` default) |
 | `NWC_PREC_BUDGET`, `NWC_PREC_TOL`, `NWC_PREC_STEPS` | the prune's relative RMS error bound (0.2), the A/B's loss tolerance (0.01), its steps (8) |
 | `NWC_PREC_VERBOSE=1`, `NWC_PREC_CACHE=0` | report the search; search again |

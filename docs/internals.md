@@ -135,9 +135,17 @@ gradient) gets a store kernel. Group-norm sums over a channels-last stored tenso
 three integer operations, not a compare chain (the mx4-staged forward 32x32 at 128^3: 3.55 -> 2.46 ms). On an RTX 5060 Ti
 (untuned, min ms, main -> this): ufsm's `bench_f4conv` chain as `convbench -g P C` (docs/convbench.md) at 128^3 x 32 fp8 31.0
 -> 21.5, mx4 32.7 -> 19.0; netbench train steps ufsm_tiny fp8 127.8 -> 110.2, mx4 136.7 -> 110.0, ultra fp8 174.0 -> 161.1,
-mx4 219.6 -> 171.4 (ufsm: ufsm_tiny 31 ms fp8). Not done: fp4 x fp4 mma (`kind::mxf4`, needs e2m1 weights) and a native fp8
-weight gradient (tried on the laptop 5080: 1.6-2.4 ms against bf16's 1.3 at 64^3 x 64, its per-32-voxel requantising
-staging costing more than the mma saves).
+mx4 219.6 -> 171.4 (ufsm: ufsm_tiny 31 ms fp8).
+The weight gradient of a 3^3 stride-1 conv with 32k channels (x 32 voxels or more) runs on the block-scaled mma as ultra's
+wgrad.cu does it (graph.c wg_mx, OP_CONV_BWD_WEIGHT a[6] the format, a[7] the seed; conv_cu.c emit_wgq_*): its reduction runs
+over voxels, so both operands are re-blocked along x. A CONVW kernel evaluates g and x for a row (n, z, y), 64 x and 32
+channels into shared memory and rounds g (stochastically under `NWC_ACT_SR`: a 16-bit uniform per value from the hash of its
+block and value / 4) and the three views v_k[x] = x[x + k - 1] (nearest) to e2m1 (mx4) or e4m3 (fp8) blocks of 32 voxels,
+one scale each, in the mma's fragment order. The conv (576 threads: 9 (dz, dy) taps x 2 n-halves) keeps rings of x rows (4
+planes and their halo, 3 views) and g rows in shared memory (cp.async, a row ahead), runs `kind::mxf4 m16n8k64` (e4m3:
+`kind::mxf8f6f4 m16n8k32`) and adds its 27 taps of 32 x 32 into the output, its units of (4 planes, a K block, rows) split
+over chunks for a full wave. ref.c emulates it bit for bit (test wg_mx). convbench -g 128 64 mx4 + SR: 3.06 ms (bf16) ->
+0.82 (rounding) + 0.53 (mma); ultra 128^3 on the 5060 Ti mx4 + SR 135 -> 108 ms, fp8 + SR 141 -> 120. `NWC_WG_MX=0`: off.
 tinyconv's loss at step 60 (5060 Ti): 0.1059 f32, 0.1060 fp8, 0.1075 mx4 (e2m1 on the block-scaled mma, its weights rounded
 to e4m3; `NWC_ACT_SR=1` 0.1061).
 
