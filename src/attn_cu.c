@@ -814,7 +814,7 @@ static void stage32(sbuf *b, const kern *k, int root, const char *dst, int st, i
 
 /* the base-2 log-sum-exp (1e30 for a row with every key hidden) and rowsum(dO o) of queries r0 + r (nrow of them, tpr threads
    a row) into ls[r], ds[r] */
-static void rowstats32(sbuf *b, const kern *k, const splan *c, int nrow, int tpr, const char *r0, int ind)
+static void rowstats32(sbuf *b, const kern *k, const splan *c, int nrow, int tpr, const char *r0, int pf, int ind)
 {
     sb(b, "%*s{\n%*s    const int r = threadIdx.x / %d, h = threadIdx.x %% %d;\n", ind, "", ind, "", tpr, tpr);
     sb(b, "%*s    const int64_t v1 = %s + r;\n%*s    float ls = 1e30f, ds = 0.f;\n%*s    if (v1 < %lldll) {\n", ind, "", r0, ind, "", ind, "",
@@ -826,41 +826,113 @@ static void rowstats32(sbuf *b, const kern *k, const splan *c, int nrow, int tpr
     value(b, k, k->at[5], "lse =", ind + 8);
     sb(b, "%*s        if (lse > -1e30f) ls = lse * 1.44269504f;\n%*s    }\n", ind, "", ind, "");
     for (int d = 1; d < tpr; d *= 2) sb(b, "%*s    ds += __shfl_xor_sync(0xffffffffu, ds, %d);\n", ind, "", d);
-    sb(b, "%*s    if (h == 0 && r < %d) fs_ls[r] = ls, fs_ds[r] = ds;\n%*s}\n", ind, "", nrow, ind, "");
+    if (pf) sb(b, "%*s    rls = ls, rds = ds;\n%*s}\n", ind, "", ind, "");   /* (prefetched: rowput32 stores them) */
+    else sb(b, "%*s    if (h == 0 && r < %d) fs_ls[r] = ls, fs_ds[r] = ds;\n%*s}\n", ind, "", nrow, ind, "");
+}
+static void rowput32(sbuf *b, int tpr, int ind)
+{
+    sb(b, "%*sif (threadIdx.x %% %d == 0) fs_ls[threadIdx.x / %d] = rls, fs_ds[threadIdx.x / %d] = rds;\n", ind, "", tpr, tpr, tpr);
 }
 
-/* acc<i>_<j> (rows ty * 4 + i, columns tx + TX j) += sum over x < c4 of at[x * 68 + row] bt[col * sbt + x] */
+/* the walked tiles prefetched: rows r0 + r (R of them, those past n zero) of an operand's columns (cols, padded to c4), row
+   major, into registers <pf><u> (ld32; their declarations pfdecl32), then into shared memory at dst (row stride st: st32) */
+static int pfn32(int R, int c4, int nt) { return (R * c4 + nt - 1) / nt; }
+static void pfdecl32(sbuf *b, const char *pf, int R, int c4, int nt)
+{
+    sb(b, "    float %s0 = 0.f", pf);
+    for (int u = 1; u < pfn32(R, c4, nt); u++) sb(b, ", %s%d = 0.f", pf, u);
+    sb(b, ";\n");
+}
+static void ld32(sbuf *b, const kern *k, int root, const char *pf, int R, int c4, int cols, const char *r0, int64_t n, const char *rv, const char *cv,
+                 int nt, int ind)
+{
+    for (int u = 0; u < pfn32(R, c4, nt); u++) {
+        sb(b, "%*s{\n%*s    const int e = threadIdx.x + %d, r = e / %d, cc = e %% %d;\n", ind, "", ind, "", nt * u, c4, c4);
+        sb(b, "%*s    const int64_t %s = %s + r, %s = cc;\n%*s    float x = 0.f;\n", ind, "", rv, r0, cv, ind, "");
+        sb(b, "%*s    if (", ind, "");
+        if ((u + 1) * nt > R * c4) sb(b, "e < %d && ", R * c4);
+        sb(b, "%s < %lldll && cc < %d) {\n", rv, (long long)n, cols);
+        value(b, k, root, "x =", ind + 8);
+        sb(b, "%*s    }\n%*s    %s%d = x;\n%*s}\n", ind, "", ind, "", pf, u, ind, "");
+    }
+}
+static void st32(sbuf *b, const char *pf, const char *dst, int st, int R, int c4, int nt, int ind)
+{
+    for (int u = 0; u < pfn32(R, c4, nt); u++) {
+        sb(b, "%*s{ const int e = threadIdx.x + %d; ", ind, "", nt * u);
+        if ((u + 1) * nt > R * c4) sb(b, "if (e < %d) ", R * c4);
+        sb(b, "%s[e / %d * %d + e %% %d] = %s%d; }\n", dst, c4, st, c4, pf, u);
+    }
+}
+
+/* acc<i>_<j> (rows ty * 4 + i, columns tx + TX j) += sum over x < c4 of at[x * 68 + row] bt[col * sbt + x]; unrolled by
+   uf steps of 4, each step's loads first (ptxas schedules within the straight-line body) */
+static int unroll32(int dflt)
+{
+    const char *e = getenv("NWC_ATTN_SIMT_U");
+    return e ? atoi(e) : dflt;
+}
 static void mm_st(sbuf *b, const char *acc, const char *at, const char *bt, int sbt, int c4, int tx)
 {
     static const char xyzw[] = "xyzw";
-    sb(b, "        for (int kk = 0; kk < %d; kk += 4) {\n", c4);
-    for (int j = 0; j < 4; j++) sb(b, "            const float4 b%d = *(const float4 *)(%s + (tx + %d) * %d + kk);\n", j, bt, tx * j, sbt);
-    for (int u = 0; u < 4; u++) {
-        sb(b, "            { const float4 a = *(const float4 *)(%s + (kk + %d) * 68 + ty * 4);\n", at, u);
-        for (int i = 0; i < 4; i++)
-            for (int j = 0; j < 4; j++) sb(b, "              %s%d_%d = fmaf(a.%c, b%d.%c, %s%d_%d);\n", acc, i, j, xyzw[i], j, xyzw[u], acc, i, j);
-        sb(b, "            }\n");
+    int uf = unroll32(4);
+    while (uf > 1 && (c4 / 4) % uf) uf--;
+    sb(b, "        for (int kk = 0; kk < %d; kk += %d) {\n", c4, 4 * uf);
+    for (int s = 0; s < uf; s++) {
+        for (int j = 0; j < 4; j++)
+            sb(b, "            const float4 b%d_%d = *(const float4 *)(%s + (tx + %d) * %d + kk + %d);\n", s, j, bt, tx * j, sbt, 4 * s);
+        for (int u = 0; u < 4; u++) sb(b, "            const float4 a%d_%d = *(const float4 *)(%s + (kk + %d) * 68 + ty * 4);\n", s, u, at, 4 * s + u);
     }
+    for (int s = 0; s < uf; s++)
+        for (int u = 0; u < 4; u++)
+            for (int i = 0; i < 4; i++)
+                for (int j = 0; j < 4; j++)
+                    sb(b, "            %s%d_%d = fmaf(a%d_%d.%c, b%d_%d.%c, %s%d_%d);\n", acc, i, j, s, u, xyzw[i], s, j, xyzw[u], acc, i, j);
     sb(b, "        }\n");
 }
 
-/* acc<i>_<4 g + jj> (rows ty * 4 + i, columns tx * 4 + 4 TX g + jj) += sum over x < w of at[x * 68 + row] bm[x * sbm + col] */
+/* the columns of c4 a thread owns in the contiguous products: G0 full groups (tx * 4 + 4 TX g, 4 each), then where c4 leaves
+   2 TX a half group (4 TX G0 + tx * 2, 2 each), else a guarded group of 4; their accumulators */
+typedef struct { int G0, half, part, nacc; } cgrp;
+static cgrp cgrp_of(int c4, int tx)
+{
+    cgrp g = {.G0 = c4 / (4 * tx)};
+    const int rem = c4 - 4 * tx * g.G0;
+    g.half = rem && rem == 2 * tx, g.part = rem && !g.half;
+    g.nacc = 4 * g.G0 + (g.half ? 2 : g.part ? 4 : 0);
+    return g;
+}
+
+/* acc<i>_<n> (rows ty * 4 + i, the thread's columns n, cgrp_of) += sum over x < w of at[x * 68 + row] bm[x * sbm + col] */
 static void mm_ct(sbuf *b, const char *acc, const char *at, const char *bm, int sbm, int w, int c4, int tx)
 {
     static const char xyzw[] = "xyzw";
-    const int G = (c4 + 4 * tx - 1) / (4 * tx);
-    sb(b, "        for (int x = 0; x < %d; x += 2) {\n", w);
-    for (int u = 0; u < 2; u++) {
-        sb(b, "            { const float4 a = *(const float4 *)(%s + (x + %d) * 68 + ty * 4);\n", at, u);
-        for (int g = 0; g < G; g++) {
-            if ((g + 1) * 4 * tx > c4) sb(b, "              if (tx * 4 + %d < %d)", 4 * tx * g, c4);
-            sb(b, "              { const float4 m = *(const float4 *)(%s + (x + %d) * %d + tx * 4 + %d);\n", bm, u, sbm, 4 * tx * g);
+    const cgrp G = cgrp_of(c4, tx);
+    int uf = unroll32(4);
+    while (uf > 1 && w % uf) uf--;
+    sb(b, "        for (int x = 0; x < %d; x += %d) {\n", w, uf);
+    for (int u = 0; u < uf; u++) {
+        sb(b, "            const float4 a%d = *(const float4 *)(%s + (x + %d) * 68 + ty * 4);\n", u, at, u);
+        for (int g = 0; g < G.G0; g++) sb(b, "            const float4 m%d_%d = *(const float4 *)(%s + (x + %d) * %d + tx * 4 + %d);\n", u, g, bm, u, sbm, 4 * tx * g);
+        if (G.half) sb(b, "            const float2 h%d = *(const float2 *)(%s + (x + %d) * %d + tx * 2 + %d);\n", u, bm, u, sbm, 4 * tx * G.G0);
+    }
+    for (int u = 0; u < uf; u++) {
+        for (int g = 0; g < G.G0; g++)
             for (int i = 0; i < 4; i++)
                 for (int jj = 0; jj < 4; jj++)
-                    sb(b, "                %s%d_%d = fmaf(a.%c, m.%c, %s%d_%d);\n", acc, i, 4 * g + jj, xyzw[i], xyzw[jj], acc, i, 4 * g + jj);
-            sb(b, "              }\n");
+                    sb(b, "            %s%d_%d = fmaf(a%d.%c, m%d_%d.%c, %s%d_%d);\n", acc, i, 4 * g + jj, u, xyzw[i], u, g, xyzw[jj], acc, i, 4 * g + jj);
+        if (G.half)
+            for (int i = 0; i < 4; i++)
+                for (int jj = 0; jj < 2; jj++)
+                    sb(b, "            %s%d_%d = fmaf(a%d.%c, h%d.%c, %s%d_%d);\n", acc, i, 4 * G.G0 + jj, u, xyzw[i], u, xyzw[jj], acc, i, 4 * G.G0 + jj);
+        if (G.part) {
+            sb(b, "            if (tx * 4 + %d < %d) {\n                const float4 m = *(const float4 *)(%s + (x + %d) * %d + tx * 4 + %d);\n", 4 * tx * G.G0, c4, bm,
+               u, sbm, 4 * tx * G.G0);
+            for (int i = 0; i < 4; i++)
+                for (int jj = 0; jj < 4; jj++)
+                    sb(b, "                %s%d_%d = fmaf(a%d.%c, m.%c, %s%d_%d);\n", acc, i, 4 * G.G0 + jj, u, xyzw[i], xyzw[jj], acc, i, 4 * G.G0 + jj);
+            sb(b, "            }\n");
         }
-        sb(b, "            }\n");
     }
     sb(b, "        }\n");
 }
@@ -874,15 +946,18 @@ static void zero32(sbuf *b, const char *nm, int ncol)
     }
 }
 
-/* store acc<i>_<4 g + jj> to dst[(r0 + ty * 4 + i) * rs + tx * 4 + 4 TX g + jj] for rows < nr, columns < cols */
+/* store acc<i>_<n> (the thread's columns, cgrp_of) to dst[(r0 + ty * 4 + i) * rs + col] for rows < nr, columns < cols */
 static void store32(sbuf *b, const char *acc, const char *dst, const char *r0, int64_t rs, int64_t nr, int cols, int c4, int tx)
 {
-    const int G = (c4 + 4 * tx - 1) / (4 * tx);
+    const cgrp G = cgrp_of(c4, tx);
     for (int i = 0; i < 4; i++) {
-        sb(b, "    if (%s + ty * 4 + %d < %lldll) {\n        float *const y = %s + (%s + ty * 4 + %d) * %lldll + tx * 4;\n", r0, i, (long long)nr, dst, r0,
-           i, (long long)rs);
-        for (int g = 0; g < G; g++)
-            for (int jj = 0; jj < 4; jj++) sb(b, "        if (tx * 4 + %d < %d) y[%d] = %s%d_%d;\n", 4 * tx * g + jj, cols, 4 * tx * g + jj, acc, i, 4 * g + jj);
+        sb(b, "    if (%s + ty * 4 + %d < %lldll) {\n        float *const y = %s + (%s + ty * 4 + %d) * %lldll;\n", r0, i, (long long)nr, dst, r0, i,
+           (long long)rs);
+        for (int n = 0; n < G.nacc; n++) {
+            const int g = n / 4, jj = n % 4;
+            if (g < G.G0 || G.part) sb(b, "        if (tx * 4 + %d < %d) y[tx * 4 + %d] = %s%d_%d;\n", 4 * tx * g + jj, cols, 4 * tx * g + jj, acc, i, n);
+            else sb(b, "        if (tx * 2 + %d < %d) y[tx * 2 + %d] = %s%d_%d;\n", 4 * tx * g + jj, cols, 4 * tx * g + jj, acc, i, n);
+        }
         sb(b, "    }\n");
     }
 }
@@ -925,7 +1000,7 @@ static void emit_bwd32(sbuf *b, const jprog *p, int ki, const splan *c)
     int sl[256];
     const int ns = nwc_kslots(p, k, sl);
     const int TX = c->TX, W = c->W, NT = c->NT, D4 = c->D4, Dv4 = c->Dv4;
-    const int GD = 4 * ((D4 + 4 * TX - 1) / (4 * TX)), GV = 4 * ((Dv4 + 4 * TX - 1) / (4 * TX));   /* (accumulator columns) */
+    const int GD = cgrp_of(D4, TX).nacc, GV = cgrp_of(Dv4, TX).nacc;   /* (accumulator columns) */
     const long long Wo = (long long)(c->Sq * c->D + c->Sk * c->D + c->Sk * c->Dv);
     sb(b, "#ifndef NWC_FA32\n#define NWC_FA32\nF float fs_ex2(float x) { float y; asm(\"ex2.approx.ftz.f32 %%0, %%1;\" : \"=f\"(y) : \"f\"(x)); return y; }\n#endif\n");
     sb(b, "extern \"C\" __global__ void __launch_bounds__(%d, %d) k%d(", NT, c->NB, ki);
@@ -945,11 +1020,23 @@ static void emit_bwd32(sbuf *b, const jprog *p, int ki, const splan *c)
     zero32(b, "dk", GD);
     zero32(b, "dv", GV);
     query_range(b, &a, "j0", 4);
+    /* (the next query tile loaded into registers while this one is computed) */
+    pfdecl32(b, "pa", W, D4, NT), pfdecl32(b, "pb", W, Dv4, NT);
+    sb(b, "    float rls = 0.f, rds = 0.f;\n    if (ilo < ihi) {\n        const int64_t i0 = ilo;\n");
+    ld32(b, k, k->at[0], "pa", W, D4, c->D, "i0", c->Sq, "v1", "v3", NT, 8);
+    ld32(b, k, k->at[6], "pb", W, Dv4, c->Dv, "i0", c->Sq, "v1", "v4", NT, 8);
+    rowstats32(b, k, c, W, NT / W, "i0", 1, 8);
+    sb(b, "    }\n");
     sb(b, "    for (int64_t i0 = ilo; i0 < ihi; i0 += %d) {\n        __syncthreads();\n", W);
-    stage32(b, k, k->at[0], "wa", c->SD, W, D4, c->D, "i0", c->Sq, "v1", "v3", 0, NT, 8);
-    stage32(b, k, k->at[6], "wb", c->SV, W, Dv4, c->Dv, "i0", c->Sq, "v1", "v4", 0, NT, 8);
-    rowstats32(b, k, c, W, NT / W, "i0", 8);
+    st32(b, "pa", "wa", c->SD, W, D4, NT, 8);
+    st32(b, "pb", "wb", c->SV, W, Dv4, NT, 8);
+    rowput32(b, NT / W, 8);
     sb(b, "        __syncthreads();\n");
+    sb(b, "        if (i0 + %d < ihi) {\n            const int64_t i1 = i0 + %d;\n", W, W);
+    ld32(b, k, k->at[0], "pa", W, D4, c->D, "i1", c->Sq, "v1", "v3", NT, 12);
+    ld32(b, k, k->at[6], "pb", W, Dv4, c->Dv, "i1", c->Sq, "v1", "v4", NT, 12);
+    rowstats32(b, k, c, W, NT / W, "i1", 1, 12);
+    sb(b, "        }\n");
     for (int i = 0; i < 4; i++) sb(b, "        float s%d_0 = 0.f, s%d_1 = 0.f, s%d_2 = 0.f, s%d_3 = 0.f, dp%d_0 = 0.f, dp%d_1 = 0.f, dp%d_2 = 0.f, dp%d_3 = 0.f;\n", i, i, i, i, i, i, i, i);
     mm_st(b, "s", "ot", "wa", c->SD, D4, TX);
     mm_st(b, "dp", "og", "wb", c->SV, Dv4, TX);
@@ -971,15 +1058,24 @@ static void emit_bwd32(sbuf *b, const jprog *p, int ki, const splan *c)
        (long long)c->nqt);
     stage32(b, k, k->at[0], "ot", 68, 64, D4, c->D, "i0", c->Sq, "v1", "v3", 1, NT, 4);
     stage32(b, k, k->at[6], "og", 68, 64, Dv4, c->Dv, "i0", c->Sq, "v1", "v4", 1, NT, 4);
-    rowstats32(b, k, c, 64, NT / 64, "i0", 4);
+    rowstats32(b, k, c, 64, NT / 64, "i0", 0, 4);
     sb(b, "    __syncthreads();\n");
     for (int i = 0; i < 4; i++) sb(b, "    const float L%d = fs_ls[ty * 4 + %d], E%d = fs_ds[ty * 4 + %d];\n", i, i, i, i);
     zero32(b, "dq", GD);
     key_range(b, &a, "i0", 4);
+    pfdecl32(b, "pa", W, D4, NT), pfdecl32(b, "pb", W, Dv4, NT);
+    sb(b, "    if (jlo < jhi) {\n        const int64_t j0 = jlo;\n");
+    ld32(b, k, k->at[1], "pa", W, D4, c->D, "j0", c->Sk, "v2", "v3", NT, 8);
+    ld32(b, k, k->at[2], "pb", W, Dv4, c->Dv, "j0", c->Sk, "v2", "v4", NT, 8);
+    sb(b, "    }\n");
     sb(b, "    for (int64_t j0 = jlo; j0 < jhi; j0 += %d) {\n        __syncthreads();\n", W);
-    stage32(b, k, k->at[1], "wa", c->SD, W, D4, c->D, "j0", c->Sk, "v2", "v3", 0, NT, 8);
-    stage32(b, k, k->at[2], "wb", c->SV, W, Dv4, c->Dv, "j0", c->Sk, "v2", "v4", 0, NT, 8);
+    st32(b, "pa", "wa", c->SD, W, D4, NT, 8);
+    st32(b, "pb", "wb", c->SV, W, Dv4, NT, 8);
     sb(b, "        __syncthreads();\n");
+    sb(b, "        if (j0 + %d < jhi) {\n            const int64_t j1 = j0 + %d;\n", W, W);
+    ld32(b, k, k->at[1], "pa", W, D4, c->D, "j1", c->Sk, "v2", "v3", NT, 12);
+    ld32(b, k, k->at[2], "pb", W, Dv4, c->Dv, "j1", c->Sk, "v2", "v4", NT, 12);
+    sb(b, "        }\n");
     for (int i = 0; i < 4; i++) sb(b, "        float s%d_0 = 0.f, s%d_1 = 0.f, s%d_2 = 0.f, s%d_3 = 0.f, dp%d_0 = 0.f, dp%d_1 = 0.f, dp%d_2 = 0.f, dp%d_3 = 0.f;\n", i, i, i, i, i, i, i, i);
     mm_st(b, "s", "ot", "wa", c->SD, D4, TX);
     mm_st(b, "dp", "og", "wb", c->SV, Dv4, TX);
