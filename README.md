@@ -303,7 +303,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `src/prec.c` | the precision search (`NWC_PREC`) |
 | `lib/` | `nn.c` layers and norms, `attn.c`, `optim.c`, `losses.c`, `aug.c`, `data.c` (zarr, sampler), `ops.c`; `*_test.c` tests |
 | `src/*_test.c`, `lib/*_test.c` | the tests (`build/nwc test`) |
-| `examples/` | `tinyconv`, `convbench`, `netbench`, `volinfer`, `ultra_train` (ultra's ink training on its real samples, [docs/ultra-compare.md](docs/ultra-compare.md)); `nets/<net>.c` the Vesuvius nets on random data (`build/examples/nets/<net> train\|infer [steps] [patch]`, or `volume` over a real volume); `sparsevol` (spatial sparsity on real volumes); `winding` (scrollprize/winding_surface_model from its PyTorch checkpoint: inference on a 192^3 cube and its joint training step, matched against PyTorch) |
+| `examples/` | `tinyconv`, `convbench`, `netbench`, `volinfer`, `ultra_train` (ultra's ink training on its real samples, [docs/ultra-compare.md](docs/ultra-compare.md)); `nets/<net>.c` the Vesuvius nets on random data (`build/examples/nets/<net> train\|infer [steps] [patch]`, or `volume` over a real volume); `sparsevol` (spatial sparsity on real volumes); `winding` (scrollprize/winding_surface_model from its PyTorch checkpoint: inference on a 192^3 cube and its joint training step, matched against PyTorch; `--discover N` finds the sheets on the host as its discover_windings_in_cube, `--full-loss` trains with the whole surface_decoder_loss) |
 | `scripts/perfcheck.sh` | perf regression check |
 | `scripts/launch.sh` | `nwc launch`: a multi-node run over ssh / RunPod |
 | `docs/` | `nets.md`, `netperf.md`, `convbench.md`, `graphopt.md`, `internals.md`, `perf-baseline.txt` |

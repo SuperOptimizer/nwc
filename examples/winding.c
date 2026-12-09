@@ -20,16 +20,18 @@
    local normals (radii 16 / 6 / 3, caps 24 / 8 / 3).
 
    The sheets come from the source's discover_windings_in_cube (a host-side clustering of the band, normal, embedding and
-   phase: discover(), --discover) or a file; the training step uses band_normal_loss (exact) and a reduced surface_decoder_loss (decomposed
+   phase: discover(), --discover) or a file; the training step uses band_normal_loss (exact) and surface_decoder_loss: by default its vertex and validity terms (decomposed
    normal / tangent vertex loss and BCE + Dice validity on every refinement step, without the curvature / tail / closest-point
-   / grid-regularisation terms), with the config's per-group AdamW learning rates.
+   / grid-regularisation terms; --full-loss all of them), with the config's per-group AdamW learning rates.
 
      build/examples/winding infer|train CKPT.pt [options]
        --ref DIR      input ct.u8 (192^3), sheets.f32 (M x 45: anchor zyx, frame 3x3, phi, emb 32), targets for train;
                       outputs are compared with DIR's *.f32 (ref_winding.py) and written to --out
        --zarr PATH --zyx Z Y X   read the cube from a zarr instead
        --weights model|ema --steps N --out DIR --bench N (timed steps)
-       --discover N   the sheets from discover_windings_in_cube on this run's own encoder outputs (at most N, 0 its default) */
+       --discover N   the sheets from discover_windings_in_cube on this run's own encoder outputs (at most N, 0 its default)
+       --full-loss    train with the whole surface_decoder_loss (curvature weights, tail, closest point, partial-GT masks,
+                      overhang, grid regularisation, winding consistency) instead of its vertex and validity terms */
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -628,6 +630,274 @@ static nt surface_loss(const dec_t *d, nt gtp, nt gtv, nt nfb)
     return l;
 }
 
+/* ---- the full surface_decoder_loss (--full-loss), with the config's options: spacing 4, curvature_weight_alpha 1.5, tail 0.35 /
+   0.15, closest-point fine loss (window 7), tangent 0.2, partial-GT validity masks, overhang 0.25, grid regularisation 0.25
+   (spacing dead zone 0.05), winding consistency 0.35. What depends on the targets alone (their valid-aware normals, curvature
+   weights, overhang masks, 7 x 7 neighbourhoods, tail counts) is made on the host; the rest in the step. Two departures: the
+   top-k tail mean is a bisection for the k-th value (the same value and gradient, ties included), and a closest point tied at
+   the same distance averages the tied neighbours (torch takes the first). ---- */
+typedef struct {
+    float *gn_f, *gp_c, *gv_c, *gn_c, *vw_f, *vw_c, *out_f, *out_c, *nb_p, *nb_n, *nb_v, *has;
+    double ws_f, ws_c, no_f, no_c;
+    int k_f, k_c;
+} floss_t;
+enum { WIN = 7, K2 = WIN * WIN };
+static void gt_normals(const float *p, const float *v, const float *fr, int M, int G, float *out)   /* grid_normals_torch(valid=) */
+{
+#define P_(m, i, j, c) p[(((int64_t)(m) * G + (i)) * G + (j)) * 3 + (c)]
+#define V_(m, i, j) (v[((int64_t)(m) * G + (i)) * G + (j)] > 0.5f)
+    for (int m = 0; m < M; m++) {
+        double fb[3], s = 0;
+        for (int c = 0; c < 3; c++) s += (double)fr[9 * m + 6 + c] * fr[9 * m + 6 + c];
+        s = fmax(sqrt(s), 1e-6);
+        for (int c = 0; c < 3; c++) fb[c] = fr[9 * m + 6 + c] / s;
+        float *nu = malloc(sizeof(float) * 3 * G * G);
+        char *ok = malloc((size_t)G * G);
+        for (int i = 0; i < G; i++)
+            for (int j = 0; j < G; j++) {
+                double du[3] = {0}, dv[3] = {0};
+                int hu = 0, hv = 0;
+                if (i >= 1 && i < G - 1 && V_(m, i + 1, j) && V_(m, i - 1, j))
+                    for (int c = 0; c < 3; c++) du[c] = 0.5 * ((double)P_(m, i + 1, j, c) - P_(m, i - 1, j, c)), hu = 1;
+                if (!hu && i < G - 1 && V_(m, i, j) && V_(m, i + 1, j))
+                    for (int c = 0; c < 3; c++) du[c] = (double)P_(m, i + 1, j, c) - P_(m, i, j, c), hu = 1;
+                if (!hu && i >= 1 && V_(m, i, j) && V_(m, i - 1, j))
+                    for (int c = 0; c < 3; c++) du[c] = (double)P_(m, i, j, c) - P_(m, i - 1, j, c), hu = 1;
+                if (j >= 1 && j < G - 1 && V_(m, i, j + 1) && V_(m, i, j - 1))
+                    for (int c = 0; c < 3; c++) dv[c] = 0.5 * ((double)P_(m, i, j + 1, c) - P_(m, i, j - 1, c)), hv = 1;
+                if (!hv && j < G - 1 && V_(m, i, j) && V_(m, i, j + 1))
+                    for (int c = 0; c < 3; c++) dv[c] = (double)P_(m, i, j + 1, c) - P_(m, i, j, c), hv = 1;
+                if (!hv && j >= 1 && V_(m, i, j) && V_(m, i, j - 1))
+                    for (int c = 0; c < 3; c++) dv[c] = (double)P_(m, i, j, c) - P_(m, i, j - 1, c), hv = 1;
+                const double n[3] = {du[1] * dv[2] - du[2] * dv[1], du[2] * dv[0] - du[0] * dv[2], du[0] * dv[1] - du[1] * dv[0]};
+                const double l = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                const int o = i * G + j;
+                ok[o] = hu && hv && l > 1e-4;
+                for (int c = 0; c < 3; c++) nu[3 * o + c] = (float)(ok[o] ? n[c] / fmax(l, 1e-6) : fb[c]);
+            }
+        const int cg = G / 2, co = cg * G + cg;
+        double ref = 0;
+        if (ok[co] && V_(m, cg, cg))
+            for (int c = 0; c < 3; c++) ref += nu[3 * co + c] * fb[c];
+        else
+            for (int o = 0; o < G * G; o++)
+                if (ok[o] && V_(m, o / G, o % G))
+                    for (int c = 0; c < 3; c++) ref += nu[3 * o + c] * fb[c];
+        const double sg = ref >= 0 ? 1 : -1;
+        for (int o = 0; o < G * G; o++)
+            for (int c = 0; c < 3; c++) out[((int64_t)m * G * G + o) * 3 + c] = (float)(ok[o] ? sg * nu[3 * o + c] : fb[c]);
+        free(nu), free(ok);
+    }
+}
+static double curv_weights(const float *p, const float *v, int M, int G, double spacing, float *w)   /* _gt_curvature_weights, alpha 1.5;
+                                                                                                         -> the valid ones' sum */
+{
+    double ws = 0;
+    for (int m = 0; m < M; m++)
+        for (int i = 0; i < G; i++)
+            for (int j = 0; j < G; j++) {
+                double cu = 0;
+                for (int ax = 0; ax < 2; ax++) {
+                    const int a = ax ? j : i;
+                    if (a < 1 || a > G - 2) continue;
+                    const int i0 = ax ? i : i - 1, j0 = ax ? j - 1 : j, i2 = ax ? i : i + 1, j2 = ax ? j + 1 : j;
+                    if (!(V_(m, i0, j0) && V_(m, i, j) && V_(m, i2, j2))) continue;
+                    double s = 0;
+                    for (int c = 0; c < 3; c++) {
+                        const double l = (double)P_(m, i2, j2, c) - 2.0 * P_(m, i, j, c) + P_(m, i0, j0, c);
+                        s += l * l;
+                    }
+                    cu += sqrt(s + 1e-8) / spacing;
+                }
+                const float x = (float)(1.0 + 1.5 * fmin(fmax(cu, 0), 2));
+                w[((int64_t)m * G + i) * G + j] = V_(m, i, j) ? x : 0;
+                ws += V_(m, i, j) ? x : 0;
+            }
+    return fmax(ws, 1);
+}
+static double out_mask(const float *p, const float *v, int64_t n, float *o)   /* the targets' out-of-cube overhang; -> count */
+{
+    double c = 0;
+    const float s = (float)SIDE;
+    for (int64_t i = 0; i < n; i++) {
+        int out = 0, near = 1;
+        for (int k = 0; k < 3; k++) out |= p[3 * i + k] < -1e-3f || p[3 * i + k] > s - 1.0f + 1e-3f, near &= p[3 * i + k] > -s && p[3 * i + k] < 2.0f * s;
+        o[i] = v[i] <= 0.5f && out && near;
+        c += o[i];
+    }
+    return c;
+}
+static int tail_k(const float *v, int64_t n)
+{
+    int64_t c = 0;
+    for (int64_t i = 0; i < n; i++) c += v[i] > 0.5f;
+    return c >= 4 ? (int)fmax(1, nearbyint((double)c * 0.15)) : 0;
+}
+static floss_t floss_prep(const float *gp, const float *gv, const float *fr, int M)
+{
+    floss_t f = {0};
+    const int64_t nf = (int64_t)M * GF * GF, nc = (int64_t)M * GC * GC;
+    f.gn_f = malloc(sizeof(float) * 3 * nf), f.vw_f = malloc(sizeof(float) * nf), f.out_f = malloc(sizeof(float) * nf);
+    f.gp_c = malloc(sizeof(float) * 3 * nc), f.gn_c = malloc(sizeof(float) * 3 * nc), f.gv_c = malloc(sizeof(float) * nc);
+    f.vw_c = malloc(sizeof(float) * nc), f.out_c = malloc(sizeof(float) * nc);
+    gt_normals(gp, gv, fr, M, GF, f.gn_f);
+    for (int m = 0; m < M; m++)
+        for (int i = 0; i < GC; i++)
+            for (int j = 0; j < GC; j++) {
+                const int64_t c = ((int64_t)m * GC + i) * GC + j, s = ((int64_t)m * GF + 2 * i) * GF + 2 * j;
+                f.gv_c[c] = gv[s];
+                for (int k = 0; k < 3; k++) f.gp_c[3 * c + k] = gp[3 * s + k], f.gn_c[3 * c + k] = f.gn_f[3 * s + k];
+            }
+    f.ws_f = curv_weights(gp, gv, M, GF, SPACING, f.vw_f), f.ws_c = curv_weights(f.gp_c, f.gv_c, M, GC, 2 * SPACING, f.vw_c);
+    f.no_f = out_mask(gp, gv, nf, f.out_f), f.no_c = out_mask(f.gp_c, f.gv_c, nc, f.out_c);
+    f.k_f = tail_k(gv, nf), f.k_c = tail_k(f.gv_c, nc);
+    /* the 7 x 7 neighbourhoods (F.unfold, zero padding): [M][K2][GF][GF][3] points and normals, [M][K2][GF][GF] valid */
+    f.nb_p = calloc((size_t)(nf * K2 * 3), sizeof(float)), f.nb_n = calloc((size_t)(nf * K2 * 3), sizeof(float));
+    f.nb_v = calloc((size_t)(nf * K2), sizeof(float)), f.has = calloc((size_t)nf, sizeof(float));
+    for (int m = 0; m < M; m++)
+        for (int t = 0; t < K2; t++)
+            for (int i = 0; i < GF; i++)
+                for (int j = 0; j < GF; j++) {
+                    const int a = i + t / WIN - WIN / 2, b = j + t % WIN - WIN / 2;
+                    if (a < 0 || a >= GF || b < 0 || b >= GF) continue;
+                    const int64_t o = (((int64_t)m * K2 + t) * GF + i) * GF + j, s = ((int64_t)m * GF + a) * GF + b;
+                    for (int k = 0; k < 3; k++) f.nb_p[3 * o + k] = gp[3 * s + k], f.nb_n[3 * o + k] = f.gn_f[3 * s + k];
+                    f.nb_v[o] = gv[s] > 0.5f;
+                    if (gv[s] > 0.5f) f.has[((int64_t)m * GF + i) * GF + j] = 1;
+                }
+    return f;
+#undef P_
+#undef V_
+}
+static nt f32(nt x) { return nt_cast(x, NT_F32); }
+static nt mmean(nt v, nt m) { return nt_div(nt_sum_all(nt_mul(v, m)), nt_max(nt_sum_all(m), nt_const(1))); }   /* _masked_mean */
+static nt topk_mean(nt x, int k)   /* the mean of x's k largest (x >= 0; -1 where left out) */
+{
+    nt xd = nt_detach(x), lo = nt_const(-0.5), hi = nt_adds(nt_amax(xd, (1u << nt_rank(x)) - 1, 0), 1);
+    for (int it = 0; it < 40; it++) {   /* count(x >= lo) >= k > count(x >= hi) */
+        nt mid = nt_muls(nt_add(lo, hi), 0.5), c = nt_ge(nt_sum_all(f32(nt_ge(xd, mid))), nt_const(k));
+        lo = nt_where(c, mid, lo), hi = nt_where(c, hi, mid);
+    }
+    nt sel = f32(nt_ge(xd, hi)), kth = nt_amax(nt_where(nt_lt(xd, hi), x, nt_const(-1e30)), (1u << nt_rank(x)) - 1, 0);
+    return nt_muls(nt_add(nt_sum_all(nt_mul(x, sel)), nt_mul(nt_sub(nt_const(k), nt_sum_all(sel)), kth)), 1.0 / k);
+}
+/* _decomposed_vertex_loss / _local_closest_surface_loss (nb: the neighbourhoods) with vertex weights vw (0 off valid) */
+static nt vloss(nt pred, nt gt, nt gtn, nt v4, nt vw, double ws, double beta, double tw, double tail, int k, const nt *nb)
+{
+    const int64_t M = nt_dim(pred, 0), G = nt_dim(pred, 1);
+    nt di = nt_mul(nt_sub(pred, gt), v4), ni = nt_mul(gtn, v4), ne;
+    if (nb) {   /* nb: points [M][K2][G][G][3], normals, valid [M][K2][G][G] (U8), has [M][G][G][1] */
+        nt pd = rs(nt_detach(pred), 5, M, (int64_t)1, G, G, (int64_t)3);
+        nt d2 = nt_where(nb[2], nt_sum(nt_square(nt_sub(nb[0], pd)), 16, 0), nt_const(1e12));
+        nt oh = f32(nt_le(d2, nt_neg(nt_amax(nt_neg(d2), 2, 1))));
+        nt w = rs(nt_div(oh, nt_sum(oh, 2, 1)), 5, M, (int64_t)K2, G, G, (int64_t)1);
+        nt gn = nt_sum(nt_mul(nb[0], w), 2, 0), nn = nt_sum(nt_mul(nb[1], w), 2, 0);
+        gn = nt_add(nt_mul(gn, nb[3]), nt_mul(gt, nt_sub(nt_const(1), nb[3])));
+        nn = nt_add(nt_mul(nn, nb[3]), nt_mul(gtn, nt_sub(nt_const(1), nb[3])));
+        ne = dot3(nt_mul(nt_sub(pred, gn), v4), nt_mul(nn, v4));
+    } else ne = dot3(di, ni);
+    nt te = nt_sqrt(nt_adds(dot3(nt_sub(di, nt_mul(dot3(di, ni), ni)), nt_sub(di, nt_mul(dot3(di, ni), ni))), 1e-8));
+    nt en = smooth_l1(ne, beta);
+    nt ln_ = nt_muls(nt_sum_all(nt_mul(en, vw)), 1 / ws), lt = nt_muls(nt_sum_all(nt_mul(smooth_l1(te, 2), vw)), 1 / ws);
+    if (tail > 0 && k > 0) ln_ = nt_add(ln_, nt_muls(topk_mean(nt_where(nt_gt(v4, nt_const(0.5)), en, nt_const(-1)), k), tail));
+    return nt_add(nt_muls(ln_, 2.5), nt_muls(lt, tw));
+}
+static nt dice_bce_sup(nt logits, nt t, nt w)   /* _dice_bce_loss with sup_mask */
+{
+    nt bce = mmean(bce_logits(logits, t), w);
+    nt p = nt_mul(nt_sigmoid(logits), w), tw = nt_mul(t, w);
+    nt inter = nt_sum(nt_mul(p, tw), 6, 0), den = nt_adds(nt_add(nt_sum(p, 6, 0), nt_sum(tw, 6, 0)), 1e-4);
+    return nt_add(bce, nt_sub(nt_const(1), nt_mean_all(nt_div(nt_muls(inter, 2), den))));
+}
+static nt sup_mask(nt pts, nt gv, double spacing)   /* _partial_gt_valid_sup_mask: [M][G][G] 0 / 1 */
+{
+    const int64_t M = nt_dim(pts, 0), G = nt_dim(pts, 1);
+    nt p = nt_detach(pts);
+    nt outc = f32(nt_gt(nt_sum(nt_add(f32(nt_lt(p, nt_const(0))), f32(nt_gt(p, nt_const(SIDE - 1.0)))), 8, 1), nt_const(0)));
+    nt bad = outc;
+    for (int ax = 1; ax <= 2; ax++) {   /* _uncollapsed_grid_mask: short edges, folds */
+        nt d = nt_sub(sl(p, ax, 1, G), sl(p, ax, 0, G - 1));
+        nt l = nt_sqrt(dot3(d, d)), sh = f32(nt_lt(l, nt_const(0.45 * spacing)));
+        int64_t z[4] = {0}, o[4] = {0};
+        o[ax] = 1;
+        bad = nt_max(bad, nt_max(nt_pad(sh, z, o), nt_pad(sh, o, z)));
+        nt u = nt_div(d, nt_max(l, nt_const(1e-4)));
+        nt fo = f32(nt_lt(dot3(sl(u, ax, 0, G - 2), sl(u, ax, 1, G - 1)), nt_const(0.25)));
+        bad = nt_max(bad, nt_concat(3, (nt[]){sl(fo, ax, 0, 1), fo, sl(fo, ax, G - 3, G - 2)}, ax));
+    }
+    return nt_max(gv, rs(bad, 3, M, G, G));
+}
+static nt greg(nt pts, double spacing)   /* _grid_regularization, every vertex valid, dead zone 0.05 */
+{
+    const int64_t G = nt_dim(pts, 1);
+    const double mp = 0.5 * spacing, dz = 0.05 * spacing;
+    nt total = nt_const(0), cnt = nt_const(0), du[2], ln_[2];
+    for (int ax = 1; ax <= 2; ax++) {
+        nt d = du[ax - 1] = nt_sub(sl(pts, ax, 1, G), sl(pts, ax, 0, G - 1));
+        nt l = ln_[ax - 1] = nt_sqrt(nt_adds(dot3(d, d), 1e-8));
+        nt e = nt_relu(nt_adds(nt_abs(nt_adds(l, -spacing)), -dz));
+        total = nt_add(total, nt_add(nt_mean_all(smooth_l1(e, 1)), nt_mean_all(nt_square(nt_relu(nt_sub(nt_const(mp), l))))));
+        cnt = nt_adds(cnt, 2);
+    }
+    for (int ax = 1; ax <= 2; ax++) {
+        nt lap = nt_add(nt_sub(sl(pts, ax, 2, G), nt_muls(sl(pts, ax, 1, G - 1), 2)), sl(pts, ax, 0, G - 2));
+        total = nt_add(total, nt_muls(nt_mean_all(smooth_l1(lap, 0.5)), 0.5));   /* (the mean over xyz, then over the grid) */
+        cnt = nt_adds(cnt, 1);
+        nt d = du[ax - 1], dd = nt_detach(d), ld = nt_sqrt(dot3(dd, dd)), u = nt_div(dd, nt_max(ld, nt_const(1e-4)));
+        for (int dir = 0; dir < 2; dir++) {   /* the outward anti-collapse / anti-foldback barriers */
+            nt ok = f32(nt_gt(sl(ld, ax, dir, G - 2 + dir), nt_const(0.40 * spacing)));
+            nt pr = dot3(sl(d, ax, 1 - dir, G - 1 - dir), sl(u, ax, dir, G - 2 + dir));
+            nt has = f32(nt_gt(nt_sum_all(ok), nt_const(0)));
+            total = nt_add(total, nt_mul(mmean(nt_square(nt_relu(nt_sub(nt_const(mp), pr))), ok), has));
+            cnt = nt_add(cnt, has);
+        }
+    }
+    nt dq = sl(du[0], 2, 0, G - 1), dvq = sl(du[1], 1, 0, G - 1);   /* quad orthogonality */
+    nt c = nt_div(dot3(dq, dvq), nt_max(nt_mul(sl(ln_[0], 2, 0, G - 1), sl(ln_[1], 1, 0, G - 1)), nt_const(1e-4)));
+    total = nt_add(total, nt_muls(nt_mean_all(nt_square(c)), 4));
+    cnt = nt_adds(cnt, 1);
+    return nt_div(total, cnt);
+}
+static nt overhang(nt pred, nt gt, nt o4, double no)
+{
+    nt l = nt_muls(nt_sum(smooth_l1(nt_mul(nt_sub(pred, gt), o4), 2), 8, 1), 1.0 / 3);
+    return nt_muls(nt_sum_all(nt_mul(l, o4)), 1 / fmax(no, 1));
+}
+static nt surface_loss_full(const enc_t *e, const dec_t *d, const floss_t *f, const float *gp, const float *gv, int64_t M, nt phi, nt emb)
+{
+    static const double pw[NREF] = {0.35, 0.55, 1.0}, vwt[NREF] = {0.25, 0.35, 0.8}, be[NREF] = {1.0, 0.75, 0.45};
+    const int64_t c4[4] = {M, GC, GC, 3}, c1[4] = {M, GC, GC, 1}, f4[4] = {M, GF, GF, 3}, f1[4] = {M, GF, GF, 1};
+    nt gpc = fin(4, c4, f->gp_c), gnc = fin(4, c4, f->gn_c), vc4 = fin(4, c1, f->gv_c), vc = rs(vc4, 3, M, (int64_t)GC, (int64_t)GC);
+    nt wc = fin(4, c1, f->vw_c), oc = fin(4, c1, f->out_c);
+    nt gpf = fin(4, f4, gp), gnf = fin(4, f4, f->gn_f), vf4 = fin(4, f1, gv), vf = rs(vf4, 3, M, (int64_t)GF, (int64_t)GF);
+    nt wf = fin(4, f1, f->vw_f), of = fin(4, f1, f->out_f);
+    nt nb[4] = {fin(5, (int64_t[]){M, K2, GF, GF, 3}, f->nb_p), fin(5, (int64_t[]){M, K2, GF, GF, 3}, f->nb_n),
+                nt_gt(fin(4, (int64_t[]){M, K2, GF, GF}, f->nb_v), nt_const(0.5)), fin(4, f1, f->has)};
+    nt l = nt_muls(vloss(d->pts_c, gpc, gnc, vc4, wc, f->ws_c, 1.5, 0.2, 0.175, f->k_c, nullptr), 0.30);
+    l = nt_add(l, nt_muls(dice_bce_sup(d->valid_c, vc, sup_mask(d->pts_c, vc, 2 * SPACING)), 0.25));
+    l = nt_add(l, nt_muls(overhang(d->pts_c, gpc, oc, f->no_c), 0.30 * 0.25));
+    l = nt_add(l, nt_muls(vloss(d->pts_aux, gpc, gnc, vc4, wc, f->ws_c, 1.5, 0.2, 0, 0, nullptr), 0.25 * 0.30));
+    l = nt_add(l, nt_muls(overhang(d->pts_aux, gpc, oc, f->no_c), 0.25 * 0.30 * 0.25));
+    nt sup = nullptr;
+    for (int r = 0; r < NREF; r++) {
+        l = nt_add(l, nt_muls(vloss(d->pts[r], gpf, gnf, vf4, wf, f->ws_f, be[r], 0.2, r == NREF - 1 ? 0.35 : 0.175, f->k_f, nb), pw[r]));
+        sup = sup_mask(d->pts[r], vf, SPACING);
+        l = nt_add(l, nt_muls(dice_bce_sup(d->valid[r], vf, sup), vwt[r]));
+        l = nt_add(l, nt_muls(overhang(d->pts[r], gpf, of, f->no_f), pw[r] * 0.25));
+    }
+    nt reg = nt_add(nt_add(nt_muls(greg(d->pts_c, 2 * SPACING), 0.40), greg(d->pts[NREF - 1], SPACING)), nt_muls(greg(d->pts[0], SPACING), 0.30));
+    /* winding consistency at the final points: band, embedding and phase of the (detached) encoder */
+    nt pf = rs(d->pts[NREF - 1], 3, M, (int64_t)(GF * GF), (int64_t)3), rm = rs(nt_max(vf, nt_sub(nt_const(1), sup)), 2, M, (int64_t)(GF * GF));
+    nt bp = rs(sample_vol(nt_detach(e->band_p), pf, NT_PAD_ZEROS), 2, M, (int64_t)(GF * GF));
+    nt pp = rs(sample_vol(nt_detach(e->phase), pf, NT_PAD_BORDER), 2, M, (int64_t)(GF * GF));
+    nt es = sample_vol(nt_detach(e->embedding), pf, NT_PAD_ZEROS);   /* (normalised by sqrt(max(|e|^2, 1e-12)): no infinite slope at 0, where the zero padding puts it) */
+    nt ep = nt_div(es, nt_sqrt(nt_max(nt_sum(nt_square(es), 2, 1), nt_const(1e-12))));
+    nt cs = nt_sum(nt_mul(ep, rs(emb, 3, M, (int64_t)EDIM, (int64_t)1)), 2, 0);
+    nt dp = nt_abs(nt_sub(pp, rs(phi, 2, M, (int64_t)1)));
+    nt wind = nt_add(nt_add(mmean(nt_sub(nt_const(1), bp), rm), mmean(nt_relu(nt_sub(nt_const(0.92), cs)), rm)), mmean(smooth_l1(dp, 0.15), rm));
+    return nt_add(l, nt_add(nt_muls(reg, 0.25), nt_muls(wind, 0.35)));
+}
+
 /* ---- host side ---- */
 static const char *GRADS[] = {"uv_query", "blocks.9.mlp.2.weight", "blocks.0.cross_kv.weight", "refiners.2.0.weight", "refiners.0.0.weight",
     "winding.atlas.decoder.band.weight", "winding.atlas.decoder.block0.first.weight", "winding.atlas.backbone.blocks.9.attn.qkv.weight",
@@ -915,7 +1185,7 @@ int main(int argc, char **argv)
     const int train = !strcmp(argv[1], "train");
     const char *ckpt = argv[2], *ref = nullptr, *zarr = nullptr, *out = nullptr, *weights = "model";
     int64_t zyx[3] = {0, 0, 0};
-    int steps = 1, bench = 0, disc = -1;
+    int steps = 1, bench = 0, disc = -1, full_loss = 0;
     double lr_scale = 1;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--ref") && i + 1 < argc) ref = argv[++i];
@@ -926,6 +1196,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--side") && i + 1 < argc) SIDE = atoi(argv[++i]), TOK = SIDE / 8;
+        else if (!strcmp(argv[i], "--full-loss")) full_loss = 1;
         else if (!strcmp(argv[i], "--discover") && i + 1 < argc) disc = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--lr-scale") && i + 1 < argc) lr_scale = atof(argv[++i]);
         else { fprintf(stderr, "winding: unknown option %s\n", argv[i]); return 2; }
@@ -1067,6 +1338,8 @@ int main(int argc, char **argv)
     int64_t gn_[NGRADS] = {0};
     const int total = steps + bench;
     double tmin = 1e30, tsum = 0;
+    floss_t fl = {0};
+    if (train && full_loss) fl = floss_prep(gtp, gtv, fr, (int)M);
     for (int s = 0; s < total; s++) {
         const double ts = now();
         nt_step_begin();
@@ -1076,7 +1349,9 @@ int main(int argc, char **argv)
         if (train) {
             nt l = nt_muls(band_normal_loss(&e, fin(5, (int64_t[]){1, 1, SIDE, SIDE, SIDE}, tband), fin(5, (int64_t[]){1, 1, SIDE, SIDE, SIDE}, wcode),
                                             fin(5, (int64_t[]){1, 3, SIDE, SIDE, SIDE}, tnorm)), 0.5);
-            l = nt_add(l, nt_muls(surface_loss(&d, fin(4, (int64_t[]){M, GF, GF, 3}, gtp), fin(3, (int64_t[]){M, GF, GF}, gtv), rs(sl(fin(3, (int64_t[]){M, 3, 3}, fr), 1, 2, 3), 2, M, (int64_t)3)), 0.5));
+            nt sl_ = full_loss ? surface_loss_full(&e, &d, &fl, gtp, gtv, M, fin(1, (int64_t[]){M}, ph), fin(2, (int64_t[]){M, EDIM}, em))
+                               : surface_loss(&d, fin(4, (int64_t[]){M, GF, GF, 3}, gtp), fin(3, (int64_t[]){M, GF, GF}, gtv), rs(sl(fin(3, (int64_t[]){M, 3, 3}, fr), 1, 2, 3), 2, M, (int64_t)3));
+            l = nt_add(l, nt_muls(sl_, 0.5));
             nt_out(l, &loss);
             int off = 0;
             for (int g = 0; g < nopt; g++) off += opt[g].n;
