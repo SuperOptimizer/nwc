@@ -177,6 +177,8 @@ typedef struct glaunch {
     int ns, *sl;             /* the slots of the arguments */
     int zero;                /* slot to clear first, or -1 */
     size_t zbytes;
+    const char *fname;       /* a kernel to run after it on the same buffers (conv_cu.c stats_fin, emit.c emit_cu_gemm_fin), or null */
+    unsigned fgrid[3], fblock[3];   /* its launch shape */
 } glaunch;
 /* plan.c: a copy between the arena and host memory before kernel `at` (dir 0 down, 1 up) */
 typedef struct { int at, dir, slot; size_t hoff, bytes; } jxfer;
@@ -255,9 +257,11 @@ int nwc_conv_variant(const kern *, const int dv[NWC_DV], char *sig, size_t n);  
 int nwc_conv_wino(const kern *);                                  /* CONV: its plan is Winograd F(2,3) */
 void nwc_conv_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem, int *zero);
 void nwc_conv_desc(const kern *, char *buf, size_t n);
+int nwc_conv_fin(const kern *);   /* its statistics finished by a kernel of their own after it, k<i>_f (glaunch fname) */
 int64_t nwc_conv_wgq_bytes(const kern *);   /* the mxf4 weight gradient's CONVW: its rounded operands' bytes */
 int nwc_sms(void);   /* the device's SMs (conv_cu.c) */
 int64_t nwc_gemm_tiles(const kern *, const gcfg *);   /* a GEMM's output tiles under a schedule (emit.c) */
+int nwc_gemm_fin(const kern *, const gcfg *);         /* split-K, deterministic: its sums by a kernel after it, k<i>_f */
 int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weights' elements and type */
 /* attn_cu.c: the flash-attention kernels on the tensor cores (NWC_GEMM=bf16), their launch shape */
 int nwc_attn_tc(const kern *);                                  /* 0: the scalar kernel of emit.c */

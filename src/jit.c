@@ -1376,6 +1376,23 @@ static const char *kname(int i)
     }
     return names[i];
 }
+static const char *kfname(int i)   /* "k<i>_f" likewise (conv_cu.c stats_fin) */
+{
+    static char **names;
+    static int n;
+    if (i >= n) {
+        const int m = i + 64;
+        names = realloc(names, (size_t)m * sizeof *names);
+        if (!names) nwc_fail("out of memory");
+        for (int k = n; k < m; k++) {
+            char b[24];
+            snprintf(b, sizeof b, "k%d_f", k);
+            names[k] = strdup(b);
+        }
+        n = m;
+    }
+    return names[i];
+}
 
 /* ---- the GPU step: one stream; each kernel's launch worked out once per program (plan); the whole step (memsets, kernels,
    output copies to pinned memory, assignments) replayed as a CUDA graph once the buffers it uses are the same as the last
@@ -1406,8 +1423,11 @@ static void plan_gpu(jprog *p)
             work = 0;
         } else if (k->kind == K_GEMM) {
             nwc_gemm_grid(k, &p->cfg[i], l->grid, l->block);
-            if (p->cfg[i].split > 1 && k->part) l->zero = k->part - 1, l->zbytes = (size_t)nwc_gemm_tiles(k, &p->cfg[i]) * 4;   /* (counters: emit.c) */
-            else if (p->cfg[i].split > 1) l->zero = k->out;
+            if (nwc_gemm_fin(k, &p->cfg[i])) {   /* (its splits' sum: emit.c emit_cu_gemm_fin) */
+                l->fname = kfname(i);
+                l->fgrid[0] = (unsigned)((k->gb * k->gm * k->gn + 255) / 256), l->fgrid[1] = l->fgrid[2] = 1;
+                l->fblock[0] = 256, l->fblock[1] = l->fblock[2] = 1;
+            } else if (p->cfg[i].split > 1) l->zero = k->out;
             work = 0;
         } else if (k->kind == K_ATTN && nwc_attn_tc(k)) {
             nwc_attn_grid(k, l->grid, l->block, &l->shm);
@@ -1443,6 +1463,8 @@ static void plan_gpu(jprog *p)
         }
         if (k->hm > 1) l->grid[1] = (unsigned)k->hm;   /* (lower.c hfuse: member m at blockIdx.y m) */
         l->name = kname(i);
+        if (nwc_conv_fin(k))   /* (its statistics: conv_cu.c stats_fin) */
+            l->fname = kfname(i), l->fgrid[0] = l->fgrid[1] = l->fgrid[2] = 1, l->fblock[0] = 256, l->fblock[1] = l->fblock[2] = 1;
     }
 }
 
@@ -1455,6 +1477,10 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
     void *args[256];
     for (int s = 0; s < l->ns; s++) args[s] = &B[l->sl[s]];
     const int e = __mcuda_launch(p->kmod[i], l->name, l->grid, l->block, l->shm, stream, args);
+    if (!e && l->fname) {   /* (its finish: conv_cu.c stats_fin, emit.c emit_cu_gemm_fin) */
+        const int e2 = __mcuda_launch(p->kmod[i], l->fname, l->fgrid, l->fblock, 0, stream, args);
+        if (e2) nwc_fail("launch %s: CUDA error %d (%s)", l->fname, e2, cudaGetErrorString((cudaError_t)e2));
+    }
     if (e)
         nwc_fail("launch %s: CUDA error %d (%s), grid %u %u %u, block %u %u %u, %zu bytes shared", l->name, e, cudaGetErrorString((cudaError_t)e),
                  l->grid[0], l->grid[1], l->grid[2], l->block[0], l->block[1], l->block[2], l->shm);
