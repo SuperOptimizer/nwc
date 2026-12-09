@@ -551,6 +551,10 @@ static void tune(jprog *p, void **scratch)
         }
         if (pick >= 0) {
             p->cfg[i] = cand[pick];
+            if (getenv("NWC_TUNE_VERBOSE"))
+                fprintf(stderr, "nwc tune: kernel %d (%lld x %lld x %lld, batch %lld): cached candidate %d of %d, %dx%dx%d split %d ord %d %d\n", i,
+                        (long long)k->gm, (long long)k->gn, (long long)k->gk, (long long)k->gb, pick, nc, cand[pick].bm, cand[pick].bn, cand[pick].bk,
+                        cand[pick].split, cand[pick].aord, cand[pick].bord);
             continue;
         }
         if (tune_cached) continue;
