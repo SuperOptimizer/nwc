@@ -8,7 +8,7 @@
 # HOST:  gpuN          GPU N of this machine (CUDA_VISIBLE_DEVICES=N); the local hosts share one checkout, build and cache
 #        cpu           this machine's CPU: the CPU-only jobs (cpu, microc); without one they go to any host
 #        pod:NAME      a RunPod pod, through /data/nwc-pods/NAME/ssh (PODS), work directory /root/intgate
-#        ssh:HOST[:DIR] any machine ssh reaches, work directory DIR (default /tmp/intgate)
+#        ssh:HOST[:DIR][@N] any machine ssh reaches, work directory DIR (default /tmp/intgate), its GPU N (CUDA_VISIBLE_DEVICES)
 # Options:
 #   -s SHA   the nwc commit: a sha or HEAD (REPO's), or a ref fetched from origin (int/ultra); archived from REPO, so an
 #            unpushed commit is fine
@@ -92,8 +92,8 @@ costs() {
 kind() { case $1 in gpu[0-9]*) echo local ;; cpu) echo local ;; pod:*) echo pod ;; ssh:*) echo ssh ;; *) echo bad ;; esac; }
 for h in $HOSTS; do [ "$(kind "$h")" != bad ] || { echo "intgate: unknown host $h" >&2; exit 2; }; done
 hascpu=0; for h in $HOSTS; do [ "$h" = cpu ] && hascpu=1; done
-rdir() { case $1 in pod:*) echo /root/intgate ;; ssh:*:*) echo "${1#ssh:*:}" ;; ssh:*) echo /tmp/intgate ;; esac; }
-rhost() { h=${1#ssh:}; echo "${h%%:*}"; }
+rdir() { h=${1%@*}; case $h in pod:*) echo /root/intgate ;; ssh:*:*) echo "${h#ssh:*:}" ;; ssh:*) echo /tmp/intgate ;; esac; }
+rhost() { h=${1%@*}; h=${h#ssh:}; echo "${h%%:*}"; }
 rsh() {   # HOST CMD: CMD on a remote host
     h=$1; shift
     case $h in pod:*) sh "$PODS/${h#pod:}/ssh" "$*" ;; ssh:*) ssh -o BatchMode=yes "$(rhost "$h")" "$*" ;; esac
@@ -173,7 +173,8 @@ henv() {   # HOST: the environment of intgate-host.sh there
         g=${1#gpu}; [ "$1" = cpu ] && g=
         echo "HW=$WORK/h/$1 SRC=$WORK/src CACHE=$WORK/cache NWC_MCC=$MCC RUNID=$RUNID TUNED='$TUNED' MICROC='$MICROC'" \
              "LOCK=/tmp/intgate-$1.lock CUDA_VISIBLE_DEVICES=$g" ;;
-    *)  d=$(rdir "$1"); echo "HW=$d SRC=$d/src CACHE=$d/cache NWC_MCC=$d/mcc/mcc RUNID=$RUNID TUNED='$TUNED'" ;;
+    *)  d=$(rdir "$1"); g=; case $1 in *@*) g="CUDA_VISIBLE_DEVICES=${1##*@}" ;; esac
+        echo "HW=$d SRC=$d/src CACHE=$d/cache NWC_MCC=$d/mcc/mcc RUNID=$RUNID TUNED='$TUNED' $g" ;;
     esac
 }
 hrun() {   # HOST ARGS: intgate-host.sh ARGS on HOST
