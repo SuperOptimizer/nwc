@@ -9,7 +9,8 @@
       the batch; a candidate passes when every output (the loss), averaged over the last half of the steps, is within
       NWC_PREC_TOL (0.01) relative of f32's (a training that does not reproduce itself, from the device's atomics in a
       chaotic net, compares the first half, quarter, ... of the steps, the most whose two f32 runs agree within tol / 2;
-      the bound is then also at least twice their deviation). The fastest passing one is kept (none: f32; a candidate must beat the best so
+      the bound is then also at least twice their deviation; a deviation in the upper half of the bound is measured
+      NWC_PREC_REPEAT (2) more times and the largest counts). The fastest passing one is kept (none: f32; a candidate must beat the best so
       far by 3%, so ties keep the earlier, more precise one), the parameters restored, the choice cached in
       <cache>/prec. NWC_PREC_VERBOSE=1 reports; NWC_PREC_FORCE=<pattern> sets the sites cyclically (tests, any backend).
    A choice is a string, one character a site in site order: f f32, b bf16, 8 fp8, 4 mx4 (a weight operand: 4 e2m1 on the
@@ -467,10 +468,20 @@ void nwc_ptrial_reference(trial *T, jprog *p, nt_node *const *rr, const char *re
     while (Ka > 1 && dev(T, Ka, T->co, T->ro) > tol / 2) Ka /= 2;
     T->Ka = Ka, T->d0 = dev(T, Ka, T->co, T->ro), T->lim = fmax(tol, 2 * T->d0);
 }
+/* a candidate's deviation: a reduced-precision training is noisier than f32's own (a value near a format's rounding boundary
+   flips with the device's nondeterminism, and the flip grows): one run near the limit passes or fails by chance (ift3: all-mx4
+   measured 8.6e-3, 1.18e-2, 1.29e-2 against 1e-2 in three processes). So a run within the upper half of the limit is repeated
+   up to twice (NWC_PREC_REPEAT) and the largest deviation counts: a candidate passes near its limit only when it passes every
+   time (never looser than one run) */
 double nwc_ptrial_dev(trial *T, jprog *p, nt_node *const *rr, const char *as)
 {
     run_rr(T, p, rr, as, T->Ks, T->co);
-    return dev(T, T->Ka, T->co, T->ro);
+    double d = dev(T, T->Ka, T->co, T->ro);
+    for (int k = (int)envf("NWC_PREC_REPEAT", 2); k > 0 && d > T->lim / 2 && d <= T->lim; k--) {
+        run_rr(T, p, rr, as, T->Ks, T->co);
+        d = fmax(d, dev(T, T->Ka, T->co, T->ro));
+    }
+    return d;
 }
 /* the reference outputs: their size in floats; copied out, in; rerun from another program (the same tolerance) */
 size_t nwc_ptrial_ref_size(const trial *T) { return (size_t)(T->Ks * T->olen + 1); }
@@ -623,8 +634,8 @@ nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_nod
     const char *ce = getenv("NWC_PREC_CACHE");
     const int fresh = ce && !strcmp(ce, "0");   /* (the file not read: search again, once a process) */
     char knobs[160];
-    snprintf(knobs, sizeof knobs, ";prec %g %g %d %s %s %s", envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
-             getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
+    snprintf(knobs, sizeof knobs, ";prec %g %g %d r%d %s %s %s", envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
+             (int)envf("NWC_PREC_REPEAT", 2), getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
              getenv("NWC_PREC_PROTECT") ? getenv("NWC_PREC_PROTECT") : "");
     const uint64_t h = fingerprint(nr, roots, kinds, targets, knobs);
     const char *as = nullptr;

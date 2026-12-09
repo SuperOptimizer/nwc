@@ -31,14 +31,22 @@ reuses), `src/joint.h`.
    `NWC_JOINT_TOPK` (4) distinct (graph, precision) pairs, each at its best schedule by the model, are built (cached kernel tiles, as prec.c's trials) and timed, each kernel timed too; after
    each the model is recalibrated and every remaining candidate re-costed. A candidate 3% faster than the best so far runs
    the A/B (prec.c's test, unchanged: each output averaged over the last half of the steps within `NWC_PREC_TOL` relative of
-   f32's, or twice f32's own deviation), against the f32 step of the candidate's own graph (run once per graph, as prec.c
+   f32's, or twice f32's own deviation; a deviation in the upper half of the limit measured twice more, the largest
+   counting: `NWC_PREC_REPEAT`), against the f32 step of the candidate's own graph (run once per graph, as prec.c
    on the graph graphopt chose: what the check bounds is the precisions, the rewrites being exact up to rounding). A (graph, precision) is A/B-checked once whatever its schedule; a precision whose
    every site is at least as coarse as one that failed on the same graph is ruled out without a run. Stops when the model says no candidate
    left can beat the best by more than 10% of its cost.
 5. **Schedule refinement**: from the winner, one schedule bit at a time, on the device: the first round times every bit
    (as the sequential schedule search does: the model ranks schedules worst, Winograd against direct convolution above
    all), the second only those the model puts within 10% of the winner. This replaces the sequential schedule search.
-6. **Cache**: the choice (graph, precision string, schedule) per graph key, knobs and device in `<cache>/joint` (the rewrite
+6. **Tuned finalists**: the trials so far run on the tuner's cached kernel choices and defaults elsewhere, while a step tunes
+   its program. A candidate whose kernels were tuned before (the step's own f32 program, by any earlier run) is timed at its
+   best, one new to the tuner at its defaults: the trial ranks them unfairly (below). So the winner and up to `NWC_JOINT_TUNE`
+   (3) other passing candidates (an A/B-passed precision, or f32) of distinct graph and precision within `NWC_JOINT_TUNE_GAP`
+   (30%) of it, nearest first, are built as a step would build them (their kernels tuned) and timed again; the fastest wins
+   (by 1%). A finalist is skipped when it could not win even if tuning made its untuned kernels (`kern.untuned`, their
+   measured times summed) `NWC_JOINT_TUNE_GAIN` (35%) faster. The winner's tuning is the step's own, done here.
+7. **Cache**: the choice (graph, precision string, schedule) per graph key, knobs and device in `<cache>/joint` (the rewrite
    beside it as graphopt's plan file), and per graph fingerprint in memory. Later steps replay it; the program is lowered under
    its schedule (`nwc_sched_force`, NWC_SEARCH not run) and the tuner tunes the winner's kernels as usual.
 
@@ -71,8 +79,8 @@ lowerings with it, and `NWC_GRAPHOPT_COST=measured` uses it in plain `NWC_GRAPHO
 
 `NWC_JOINT` (`1`; unset: on when `NWC_PREC=search` and `NWC_GRAPHOPT=search`; `0` off), `NWC_JOINT_DIMS` (letters searched:
 `g` graph, `p` precision, `s` schedule; default `gps`), `NWC_JOINT_TOPK` (4), `NWC_JOINT_MS` (300000), `NWC_JOINT_VERBOSE=1`,
-`NWC_JOINT_CACHE=0` (search again), `NWC_JOINT_KT` (the kernel-time table). prec.c's `NWC_PREC_BUDGET`, `_TOL`, `_STEPS`
-and graphopt's knobs apply.
+`NWC_JOINT_CACHE=0` (search again), `NWC_JOINT_KT` (the kernel-time table), `NWC_JOINT_TUNE` (3), `NWC_JOINT_TUNE_GAP` (0.3),
+`NWC_JOINT_TUNE_GAIN` (0.35). prec.c's `NWC_PREC_BUDGET`, `_TOL`, `_STEPS`, `_REPEAT` (2) and graphopt's knobs apply.
 
 Tests: `joint_search` (prec_test.c: the A/B'd choice trains like f32, the cache reproduces it), `joint_gopt` (gopt_test.c:
 both graphs calibrated, lowered and costed; the choice trains like the plain graph).
@@ -83,6 +91,80 @@ Configs (each a fresh search cache, all from one primed compile cache; `NWC_GEMM
 B0 main plain; B1 main `NWC_PREC=search`; B3 main `NWC_PREC=search NWC_GRAPHOPT=search` (the sequential pipeline: graphopt,
 then prec.c, then the schedule search); joint `NWC_JOINT=1`. "best" is the best of B0, B1 and B3 for that net. Search
 seconds are the first run's wall time less B0's warm wall time (compiles included).
+
+### Round 2 (tuned finalists, the A/B repeat, rotary tables memoised)
+
+**RTX PRO 4500 (one RunPod pod, SECURE), the build of wf/joint2.** B0 / B1 / B3 run the same build with `NWC_JOINT=0` (so
+the A/B repeat and the memoised rotary tables are in every column). step_ms: min over the search run and 3 warm runs;
+"device" is `NWC_HOSTTIME`'s wait for the device plus enqueue, a step's mean (min over runs; joint's warm runs count the
+build of its program in that mean, so only B0 / B1 / B3 are shown where it inflates joint's).
+
+| net | mode | B0 | B1 prec | B3 gopt+prec | joint | joint / best | search s: B1 / B3 / joint |
+|---|---|---|---|---|---|---|---|
+| ssl_heads | infer | 62.3 | 54.2 | 62.3 | 62.0 | (1.144) | 1 / 7 / 19 |
+| ssl_heads | train | 70.1 | 70.2 | 70.0 | 67.3 | **0.960** | 2 / 15 / 35 |
+| hybrid21 | infer | 39.4 | 39.7 | 39.6 | 39.7 | 1.007 | 20 / 34 / 74 |
+| reader_v3 | infer | 24.6 | 24.7 | 24.8 | 24.7 | 1.004 | 25 / 38 / 80 |
+| kaggle_surf | infer | 115.4 | 115.6 | 115.4 | 115.4 | 1.000 | 67 / 64 / 129 |
+| fiber | train | 247.8 | 248.8 | 258.5 | 249.0 | 1.005 | 165 / 521 / 238 |
+| resnet3d_ink | train | 36.0 | 34.2 | 32.3 | 32.3 | 0.999 | 186 / 193 / 94 |
+| ift3 | train | 36.1 | 31.9 | 32.2 | 31.2 | **0.980** | 168 / 101 / 159 |
+| dinovol | infer | 51.8 | 51.8 | 52.1 | 52.0 | 1.004 | 38 / 46 / 82 |
+| guided_unet | infer | 17.1 | 17.1 | 17.1 | 17.1 | 1.003 | 23 / 26 / 57 |
+| vwt | infer | 96.7 | 97.1 | 97.1 | 97.1 | 1.004 | 55 / 45 / 51 |
+| gambiarra | train | 85.2 | 85.6 | 84.6 | 84.7 | 1.002 | 93 / 234 / 178 |
+| unet25d | train | 50.3 | 50.8 | 50.9 | 50.7 | 1.009 | 89 / 61 / 51 |
+| hecate96 | train | 65.5 | 60.4 | 58.0 | 57.9 | 0.999 | 509 / 977 / 366 |
+| ink3d | infer | 31.1 | 31.3 | 27.1 | 27.0 | 0.996 | 107 / 146 / 96 |
+| dino_train | infer | fail | fail | fail | fail | NA | (mcuda error 700 loading a kernel, B0 too; runs on the 5060 Ti) |
+
+Geomean joint / best over the 14 rows besides ssl_heads infer: 0.998, the worst 1.009 (unet25d train; device time
+41.52 against 41.50 ms). ssl_heads infer runs one program in every config (below): its 1.144 is the step's spread. Where
+the device times are close the step_ms spread between processes (0.5-1% here, pod-to-pod far more) decides the sign.
+The pod was stopped before lasagna, vesuvius_ps128, mednext and timesformer (credit).
+
+RTX 5060 Ti (forlindesk2, shared, the same build less the rotary memo for the first four): hybrid21 infer 1.000, reader_v3
+infer 0.999, ift3 train 1.018 (device 1.008), ssl_heads train 0.956, kaggle_surf infer 1.001, resnet3d_ink train 0.993,
+ssl_heads infer 1.020 (device 1.011).
+
+What the round found:
+
+- **The device-time objective and the step disagreed because the trials are untuned.** A trial builds its program with the
+  tuner's cached kernel choices and defaults elsewhere (`nwc_jit_trial`). The bench primes the cache with B0 (the original
+  graph at f32), so that program's trial is tuned and every other one is at its defaults. Tuning a rewrite's kernels:
+  hybrid21 infer 95.7 -> 82.3 ms (RTX 5060 Ti; the original 80.9), 39.5 -> 34.1 ms (PRO 4500; 33.4), reader_v3 infer
+  50.7 -> 44.6 ms (44.1), ssl_heads train 70.0 -> 64.8 ms (67.5: the rewrite wins once tuned; round 1 kept the original,
+  1.04 against B3). Host time (graph build, uploads, downloads) is the same for every candidate of a net and does not
+  reorder them; the example's step is the device time plus 4-8 ms of host work on these nets. So the joint search now tunes
+  its finalists (step 6 above): the trial picks the candidates, the tuned time picks the winner. On the current main the
+  rewritten hybrid21 / reader_v3 graphs lose by 1-2% once tuned, and joint keeps the original (round 1's build, before
+  wf/nanfix, had the tuned rewrite ahead: B3's 71.9 against 75.6 ms).
+- **The A/B near its limit**: ift3 train's all-mx4 measured 8.6e-3, 1.18e-2, 1.29e-2 (limit 1e-2) in three processes in
+  round 1. A deviation in the upper half of the limit is now measured three times, the largest counting: B1, B3 and joint
+  then agree run to run (9.05e-3 in both B1 and B3 on the 5060 Ti; on the PRO 4500 B1 / B3 keep fp8 gradients at 7.2e-3,
+  joint all-mx4 at 9.8e-3, both within the limit on every repeat).
+- **ssl_heads infer** has no precision sites and every config runs the same program (graph 0, schedule 0, 11.55 ms on the
+  device); its step is the 1.07 GB output's download (42-56 ms of a 54-67 ms step on the PRO 4500, 79% of the step on the
+  5060 Ti), which varies by 25% between processes of the same program. Round 1's 1.18 was that spread. ssl_heads train: the
+  tuned rewrite wins (0.96).
+- **kaggle_surf infer's spread** was host time: each step rebuilt the ViT's rotary tables (48 `nt_rope3` calls, 2.2M
+  cos / sin / pow), 70-80 ms of graph build on the 5060 Ti's host and more on a pod's shared vCPUs, before the device starts.
+  `nt_rope3` now keeps its last 8 tables: graph build 81 -> 6 ms, the step 312 -> 246 ms (5060 Ti) and 230-260 -> 115 ms
+  (PRO 4500), every config alike.
+
+Search time: joint's includes tuning its finalists (the winner's tuning is the step's own, which B1 / B3 do after their
+search too). Where a rewrite is close it tunes the rewrite as well, 5-90 s. Against B1 / B3 (PRO 4500, table): below or level with the
+cheaper of the two on the large training steps (resnet3d_ink, hecate96, ink3d, unet25d), above both on the small inference
+steps whose rewrite gets tuned (hybrid21 74 s against 20 / 34, reader_v3 80 against 25 / 38, kaggle_surf 129 against 67 /
+64).
+
+Default on: not yet. Joint is level with or ahead of the best flag on the 14 nets measured (geomean 0.998, none above
+1.009), but 12 of the 30 nets x 2 modes were not rerun, dino_train infer fails on main on the PRO 4500, and turning it on
+by default also turns on the precision search (reduced precisions chosen without being asked for) and a first-run search
+of 20-370 s per graph, with the test suites then searching every graph unless they set `NWC_JOINT=0`. The proposal:
+`NWC_JOINT` on by default on the GPU backend with `NWC_JOINT_MS` 120000 once the remaining nets are rerun.
+
+### Round 1 (before the tuned finalists)
 
 **RTX 5060 Ti (forlindesk2, GPU 1, `NWC_JIT_PROCS=4`), the final build.** The nets narrowed to those where the pod
 sweep below showed joint and sequential choices differing. Each step_ms is the min over the search run and 3 warm runs.

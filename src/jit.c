@@ -542,7 +542,10 @@ static void tune(jprog *p, void **scratch)
             p->cfg[i] = cand[pick];
             continue;
         }
-        if (tune_cached) continue;
+        if (tune_cached) {
+            p->k[i].untuned = 1;
+            continue;
+        }
         G = realloc(G, sizeof *G * (size_t)(ng + 1));
         gjob *g = &G[ng];
         g->i = i, g->nc = nc, g->lead = -1, g->pick = -1;
@@ -881,6 +884,7 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
             }
         }
         if (tune_cached) {
+            p->k[i].untuned = 1;
             free(path);
             continue;
         }
@@ -2247,11 +2251,12 @@ jprog *nwc_jit_trial(int nr, nt_node *const *roots, const int *kinds, nt_node *c
 {
     return nwc_jit_trial_sched(nr, roots, kinds, targets, 0);
 }
+int nwc_trial_tune;   /* (the joint search's finalists: built as a step's program is, their kernels tuned) */
 jprog *nwc_jit_trial_sched(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int sched)
 {
     const int bk = nwc_backend(), tc = tune_cached;
     char *key = nwc_graph_key(nr, roots, kinds, targets, bk);
-    tune_cached = 1;
+    tune_cached = !nwc_trial_tune;
     jprog *p = lower_build(nr, roots, kinds, targets, bk, key, fnv(key), sched);
     tune_cached = tc;
     free(key);

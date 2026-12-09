@@ -155,6 +155,7 @@ typedef struct {
     int rbf;
     int hm, *hsl;                     /* GPU, a map: hm > 1 the kernels of hm identical maps fused horizontally (lower.c hfuse), member m
                                          at blockIdx.y m; hsl their buffers, member-major, in the order of the leader's (nwc_kslots) */
+    int untuned;    /* a trial's GEMM / conv the tuner has no choice cached for: at its default schedule (jit.c tune_cached) */
 } kern;
 
 /* a GEMM schedule (emit.c): the GPU tile and the instruction it computes with */
@@ -309,6 +310,7 @@ void nwc_freeze_reset(void);          /* the programs are going away */
 /* prec.c: trial programs (not cached; schedule 0, cached kernel tiles), run as a step or timed (kernels only, seconds) */
 jprog *nwc_jit_trial(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets);
 jprog *nwc_jit_trial_sched(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int sched);
+extern int nwc_trial_tune;   /* nonzero: trials tune their kernels (as a step does), not only the tuner's cached choices */
 void nwc_jit_time_kernels(jprog *, int n, nt_node *const *roots, double *kt, int reps);   /* joint.c: each kernel's time (GPU) */
 void nwc_jit_exec(jprog *, int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
 double nwc_jit_time(jprog *, int n, nt_node *const *roots);
