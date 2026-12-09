@@ -430,9 +430,7 @@ static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *c
     }
     const double t_model = nwc_prec_now() - t_m0;
     /* 4. validation */
-    int ri = -1;
-    for (int i = 0; i < X.L.n && ri < 0; i++)
-        if (X.L.v[i].g == 0 && X.L.v[i].sc == 0 && !strcmp(X.L.v[i].as, ref)) ri = i;
+    int ri = consider(&X, 0, ref, 0);   /* (a listed candidate; -1: listed as not fitting, then timed outside the list) */
     double tr = 0;
     {
         cand tmp = {.g = 0, .sc = 0, .as = ref};
@@ -493,14 +491,16 @@ static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *c
         TRY(bi, "candidate");
         nmeas++;
     }
-    /* 4b. the winner's schedule refined on the device: one bit at a time from its own, those the model does not rule out (its
-       graph and precision passed: a schedule changes how, not in what format, it computes) */
+    /* 4b. the winner's schedule refined on the device, one bit at a time from its own (its graph and precision passed: a schedule
+       changes how, not in what format, it computes). The first round times every bit, as the sequential schedule search does: the
+       model ranks schedules worst (Winograd against direct convolution above all); the second only those the model does not rule
+       out */
     for (int round = 0, better = 1; better && round < 2 && wi >= 0 && gpu && dim('s'); round++) {
         better = 0;
         for (int bit = 0; bit < SC_NBITS; bit++) {
             if (nwc_prec_now() - t0 + cmax > budget) break;
             const int w0 = wi, ci = consider(&X, X.L.v[wi].g, X.L.v[wi].as, X.L.v[wi].sc ^ (1 << bit));
-            if (ci < 0 || X.L.v[ci].done || X.L.v[ci].model > X.L.v[wi].model * 1.10) continue;
+            if (ci < 0 || X.L.v[ci].done || (round && X.L.v[ci].model > X.L.v[wi].model * 1.10)) continue;
             TRY(ci, "schedule");
             nref++, better |= wi != w0;
         }
