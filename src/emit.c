@@ -697,7 +697,7 @@ static void emit_dw(sbuf *b, const jprog *p, int ki)
                 }
         sb(b, "        __syncthreads();\n");
         sb(b, "        if (threadIdx.x < %d) {\n            float s = 0.0f;\n            for (int w = 0; w < 8; w++) s += rs[w][threadIdx.x];\n", T);
-        if (k->part) sb(b, "            b%d[tile * %d + threadIdx.x] = s;\n        }\n    }\n}\n", k->part - 1, T);
+        if (k->wpart) sb(b, "            b%d[tile * %d + threadIdx.x] = s;\n        }\n    }\n}\n", k->wpart - 1, T);
         else sb(b, "            atomicAdd(&b%d[c * %d + threadIdx.x], s);\n        }\n    }\n}\n", k->out, T);
         return;
     }

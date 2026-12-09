@@ -1390,7 +1390,7 @@ static void dw_partials(lw *L, int ki)
     const kern *d = &p->k[ki];
     const int64_t N = d->dc[1], C = d->dc[2], NT = nwc_cu_dw_tiles(d), NS = NT / (N * C), T = d->dc[10] * d->dc[11] * d->dc[12];
     const int out = d->out, ps = new_slot(p, NT_F32, NT * T);
-    p->k[ki].part = ps + 1;
+    p->k[ki].wpart = ps + 1;
     x_load(&p->k[ki].p, ps, x_ci(&p->k[ki].p, 0));   /* (a parameter of the kernel) */
     kern *k = new_kern(L, out);
     xpool *x = &k->p;
@@ -1415,7 +1415,7 @@ static void conv_partials(lw *L, int ki)
     const int64_t ch = nwc_conv_chunks(&p->k[ki]), W = p->slot[out].numel;
     if (ch <= 1) return;
     const int ps = new_slot(p, NT_F32, ch * W);
-    p->k[ki].part = ps + 1, p->k[ki].partn = (int)ch;
+    p->k[ki].wpart = ps + 1, p->k[ki].wpartn = (int)ch;
     x_load(&p->k[ki].p, ps, x_ci(&p->k[ki].p, 0));   /* (a parameter of the kernel) */
     kern *k = new_kern(L, out);
     xpool *x = &k->p;

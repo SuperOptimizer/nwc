@@ -1419,8 +1419,8 @@ static void plan_gpu(jprog *p)
         if (k->kind == K_CONV || k->kind == K_CONVW) {
             int zero;
             nwc_conv_grid(k, l->grid, l->block, &l->shm, &zero);
-            if (k->part) {   /* (its partials: rows past its chunks zeroed for the sum after it) */
-                if (nwc_conv_chunks(k) < k->partn) l->zero = k->part - 1, l->zbytes = (size_t)p->slot[k->part - 1].numel * sizeof(float);
+            if (k->wpart) {   /* (its partials: rows past its chunks zeroed for the sum after it) */
+                if (nwc_conv_chunks(k) < k->wpartn) l->zero = k->wpart - 1, l->zbytes = (size_t)p->slot[k->wpart - 1].numel * sizeof(float);
             } else if (zero) l->zero = k->out;
             work = 0;
         } else if (k->kind == K_GEMM) {
@@ -1443,7 +1443,7 @@ static void plan_gpu(jprog *p)
         if (k->kind == K_GEMM || k->kind == K_CONV || k->kind == K_CONVW || (k->kind == K_ATTN && nwc_attn_tc(k))) {
         } else if (k->dw) {   /* a depthwise conv's tiles (emit.c emit_dw); its weight gradient adds into a zeroed output */
             const int64_t g = nwc_cu_dw_tiles(k);
-            if (k->dw == 2 && !k->part) l->zero = k->out;
+            if (k->dw == 2 && !k->wpart) l->zero = k->out;
             l->grid[0] = (unsigned)(g < 1 ? 1 : g > 65535 ? 65535 : g);
         } else if (nwc_cu_blockred(k)) {
             const int S = nwc_cu_split(p, k);

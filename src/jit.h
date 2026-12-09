@@ -88,10 +88,10 @@ typedef struct {
     int dw;                           /* MAP (GPU): a depthwise conv as a tiled stencil (emit.c emit_dw; geometry dc): 1 the forward
                                          form (input ga at v0..v4, weight gbx at v1 and taps v6..v8), 2 the weight gradient (x ga,
                                          output gradient gbx at v5, v0, v6..v8 = n, c, z, y, x; taps added into a zeroed output) */
-    int part;                         /* dw 2: slot + 1 of its partials [tile][taps], each tile's sums stored there (a MAP after it
+    int wpart;                        /* dw 2: slot + 1 of its partials [tile][taps], each tile's sums stored there (a MAP after it
                                          sums them in order: lower.c dw_partials); 0: added atomically into the output. CONV weight
-                                         gradient: [chunk][weights], partn rows (its chunks at most; lower.c conv_partials) */
-    int partn;
+                                         gradient: [chunk][weights], wpartn rows (its chunks at most; lower.c conv_partials) */
+    int wpartn;
     int nore;                         /* a data-gradient conv: never recomputed by the planner (plan.c: a recomputed copy gave
                                          wrong gradients in plan_budget once wg partials opened a gap after one; not understood) */
     int dv[NWC_DV];                   /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */

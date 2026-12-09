@@ -168,7 +168,7 @@ static void plan(const kern *k, dplan *c)
         while (c->ys > 8 && c->N * c->nzs * c->NP * cdiv(c->O[1], c->ys) < 4 * best) c->ys = (c->ys + 1) / 2;
         c->nys = cdiv(c->O[1], c->ys), c->nu = c->N * c->nzs * c->nys * c->NP;
         c->chunks = best < c->nu ? best : c->nu;
-        if (k->part && c->chunks > k->partn) c->chunks = k->partn;   /* (its partials' rows) */
+        if (k->wpart && c->chunks > k->wpartn) c->chunks = k->wpartn;   /* (its partials' rows) */
         return;
     }
     /* Winograd F(2x2, 3x3) (forward form, bf16, 3^3, not the block-scaled mma): dv[8] 1 direct, 2 Winograd, 0 the default
@@ -307,7 +307,7 @@ static void plan(const kern *k, dplan *c)
         ch = ch < 1 ? 1 : ch > c->ntile ? c->ntile : ch;
         c->tpc = cdiv(c->ntile, ch);
         c->chunks = cdiv(c->ntile, c->tpc);
-        if (k->part && c->chunks > k->partn) c->tpc = cdiv(c->ntile, k->partn), c->chunks = cdiv(c->ntile, c->tpc);   /* (its partials' rows) */
+        if (k->wpart && c->chunks > k->wpartn) c->tpc = cdiv(c->ntile, k->wpartn), c->chunks = cdiv(c->ntile, c->tpc);   /* (its partials' rows) */
     }
     if (k->kind == K_CONV && !c->wg && !c->wino && k->qx && (k->qo == ST_MX4 || k->qo == ST_MX8) && !k->dph[0]) {   /* (fwd_store_qx's tile) */
         const size_t e = qx_et(c) * 4 + stats_smem(k, c);   /* (its staged tile, then the exact sums) */
@@ -2084,9 +2084,9 @@ static void wg_store(sbuf *b, const kern *k, const dplan *c, const char *co, con
     char at[256];
     snprintf(at, sizeof at, "b%d[((%s * %lld + %s) * %lld + wz) * %lld + wy * %lld + %s]", k->out, co, (long long)c->Ci, ci, (long long)c->K[0],
              (long long)(c->K[1] * c->K[2]), (long long)c->K[2], tx);
-    if (k->part)   /* (chunk blockIdx.x's row of the partials) */
+    if (k->wpart)   /* (chunk blockIdx.x's row of the partials) */
         sb(b, "    if (%s < %lld && %s < %lld) b%d[(int64_t)blockIdx.x * %lldll + ((%s * %lld + %s) * %lld + wz) * %lld + wy * %lld + %s] = %s;\n", co,
-           (long long)c->Co, ci, (long long)c->Ci, k->part - 1, (long long)(c->Co * c->Ci * c->K[0] * c->K[1] * c->K[2]), co, (long long)c->Ci, ci,
+           (long long)c->Co, ci, (long long)c->Ci, k->wpart - 1, (long long)(c->Co * c->Ci * c->K[0] * c->K[1] * c->K[2]), co, (long long)c->Ci, ci,
            (long long)c->K[0], (long long)(c->K[1] * c->K[2]), (long long)c->K[2], tx, v);
     else if (c->chunks > 1) sb(b, "    if (%s < %lld && %s < %lld) atomicAdd(&%s, %s);\n", co, (long long)c->Co, ci, (long long)c->Ci, at, v);
     else sb(b, "    if (%s < %lld && %s < %lld) %s = %s;\n", co, (long long)c->Co, ci, (long long)c->Ci, at, v);
@@ -2600,11 +2600,11 @@ static void emit_wgq_mm(sbuf *b, const jprog *p, int ki, const dplan *c)
         for (int m = 0; m < 2; m++)
             for (int j = 0; j < 2; j++)
                 for (int q = 0; q < 4; q++) {
-                    if (k->part) sb(b, "    { float *const o = b%d + (int64_t)blockIdx.x * %lldll + ((int64_t)(cbo * 32 + %d + g) * %lld + cbi * 32 + (2 * nh + %d) * 8 + 2 * t + %d) * 27 + w9 * 3 + %d;",
-                                    k->part - 1, (long long)(c->Co * CI * 27), m * 16 + 8 * (q >> 1), CI, j, q & 1, x);
+                    if (k->wpart) sb(b, "    { float *const o = b%d + (int64_t)blockIdx.x * %lldll + ((int64_t)(cbo * 32 + %d + g) * %lld + cbi * 32 + (2 * nh + %d) * 8 + 2 * t + %d) * 27 + w9 * 3 + %d;",
+                                    k->wpart - 1, (long long)(c->Co * CI * 27), m * 16 + 8 * (q >> 1), CI, j, q & 1, x);
                     else sb(b, "    { float *const o = b%d + ((int64_t)(cbo * 32 + %d + g) * %lld + cbi * 32 + (2 * nh + %d) * 8 + 2 * t + %d) * 27 + w9 * 3 + %d;", k->out,
                        m * 16 + 8 * (q >> 1), CI, j, q & 1, x);
-                    if (k->part) sb(b, " *o = d%d_%d_%d_%d; }\n", x, m, j, q);
+                    if (k->wpart) sb(b, " *o = d%d_%d_%d_%d; }\n", x, m, j, q);
                     else if (c->chunks > 1) sb(b, " atomicAdd(o, d%d_%d_%d_%d); }\n", x, m, j, q);
                     else sb(b, " *o = d%d_%d_%d_%d; }\n", x, m, j, q);
                 }
