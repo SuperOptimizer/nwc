@@ -251,12 +251,21 @@ void nt_init_uniform(nt p, double lo, double hi, uint64_t seed)
     for (int64_t i = 0, n = nwc_numel(p); i < n; i++) p->val[i] = lo + (hi - lo) * unif(seed, (uint64_t)i);
     nwc_param_dirty_val(p);
 }
+/* (each value its own counters: the same values whatever the split; across the cores, a 142M-parameter net's init was
+   2.4 s of every run's wall on one) */
+struct init_normal { double *val, std; uint64_t seed; };
+static void init_normal_range(void *c, int64_t lo, int64_t hi)
+{
+    const struct init_normal *a = c;
+    for (int64_t i = lo; i < hi; i++) {
+        const double u1 = 1.0 - unif(a->seed, 2 * (uint64_t)i), u2 = unif(a->seed, 2 * (uint64_t)i + 1);
+        a->val[i] = a->std * sqrt(-2.0 * log(u1)) * cos(6.283185307179586 * u2);
+    }
+}
 void nt_init_normal(nt p, double std, uint64_t seed)
 {
-    for (int64_t i = 0, n = nwc_numel(p); i < n; i++) {
-        const double u1 = 1.0 - unif(seed, 2 * (uint64_t)i), u2 = unif(seed, 2 * (uint64_t)i + 1);
-        p->val[i] = std * sqrt(-2.0 * log(u1)) * cos(6.283185307179586 * u2);
-    }
+    struct init_normal a = {p->val, std, seed};
+    nwc_pfor(nwc_numel(p), 1 << 16, init_normal_range, &a);
     nwc_param_dirty_val(p);
 }
 void nt_init_he(nt p, int64_t fan_in, uint64_t seed) { nt_init_normal(p, sqrt(2.0 / (double)fan_in), seed); }
