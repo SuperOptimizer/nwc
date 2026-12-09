@@ -177,6 +177,175 @@ PyTorch + cuDNN. On the production nets the gap is 10-15x per voxel: ufsm stores
 `NWC_ACT`), runs patches 3-4x larger per edge in the same 16 GB (its planner recomputes and offloads; nwc keeps the whole step), and
 has a stride-2 direct conv with a parity-decomposed data gradient (item 1 above).
 
+## RTX PRO 6000 Blackwell: before and after the off-floor kernel work
+
+Setup: a RunPod RTX PRO 6000 Blackwell Server Edition (188 SMs, 96 GB, 1598 GB/s measured; bf16 mma 113.4 T multiply-adds/s),
+`NWC_GEMM=bf16 NWC_TUNE=0 NWC_SEARCH=0`, each net at its real patch where it fits in 96 GB (vwt, villawind at 128,
+dinovol at 128 train / 192 infer, fiber at 192 train / 256 infer), the same runs as netbench (`-s 5`, then 3 steps under
+`NWC_PROFILE=1`). Floors as above with this card's bandwidth and rates. Before: main at 4b31473; after: wf/opt1b at bf98f97 (before the merge of main's fusion work)
+(space-to-depth and parity-phase direct convs for stride 2, 2D convs as depth-1 3D ones, a too-few-tiles GEMM fallback,
+depthwise stencils and their weight gradient, batch-folded and tiny GEMMs, a pipelined bf16 GEMM, 32-bit and unrolled
+maps, tiled transposes, warp and column reductions, pipelined downloads, a peak-sized pinned pool, threads capped by the
+cgroup quota: docs/internals.md, "Off-floor kernels").
+
+| net | mode | input | step ms before | after | step / floor before | after | kernel ms after | floor ms after | TFLOP/s after |
+|---|---|---|---|---|---|---|---|---|---|
+| wind96 | train | 1x4x256x256x256 | 1094.3 | 454.2 | 3.6 | 1.4 | 390.8 | 314.08 | 45.2 |
+| ift3 | train | 1x4x320x320x320 | 593.8 | 418.4 | 2.7 | 1.8 | 319.1 | 236.48 | 20.4 |
+| papyrus | train | 1x4x256x256x256 | 343.8 | 297.3 | 2.3 | 1.9 | 199.4 | 154.73 | 25.5 |
+| ufsm_tiny | train | 2x4x96x96x96 | 41.6 | 26.9 | 2.7 | 1.6 | 23.6 | 16.31 | 28.0 |
+| restore | train | 1x1x320x320x320 | 671.8 | 470.0 | 2.3 | 1.5 | 424.5 | 304.87 | 32.7 |
+| dino_train | train | 1x4x256x256x256 | 2762.2 | 609.2 | 7.5 | 1.6 | 465.9 | 374.70 | 43.8 |
+| vwt | train | 1x2x128x128x384 | 469.9 | 347.7 | 1.7 | 1.3 | 337.8 | 268.81 | 23.3 |
+| villawind | train | 1x2x128x128x384 | 649.3 | 487.9 | 1.7 | 1.3 | 481.9 | 380.45 | 19.5 |
+| dinovol | train | 1x1x128x128x128 | 462.1 | 314.0 | 2.6 | 1.8 | 226.8 | 178.04 | 14.4 |
+| surfrecto | train | 1x1x256x256x256 | 926.0 | 599.3 | 2.0 | 1.3 | 613.9 | 478.19 | 57.5 |
+| gambiarra | train | 8x1x64x64x64 | 87.8 | 54.1 | 2.1 | 1.3 | 52.3 | 42.88 | 52.0 |
+| dino3d | train | 1x1x256x256x256 | 895.2 | 554.4 | 2.1 | 1.3 | 553.3 | 439.17 | 62.1 |
+| v8in | train | 1x1x96x256x256 | 127.9 | 87.0 | 2.5 | 1.7 | 88.8 | 51.42 | 32.8 |
+| hecate96 | train | 8x1x16x64x64 | 62.3 | 50.3 | 3.8 | 3.0 | 58.2 | 16.52 | 29.2 |
+| reader_v3 | train | 4x1x17x384x384 | 171.7 | 82.7 | 3.2 | 1.6 | 91.9 | 52.85 | 22.3 |
+| ultra | train | 1x1x256x256x256 | 376.7 | 363.9 | 1.3 | 1.3 | 353.4 | 280.38 | 109.9 |
+| ssl_heads | train | 1x128x64x64x64 | 767.7 | 474.3 | 2.1 | 1.3 | 430.5 | 359.89 | 31.0 |
+| vesuvius_ps128 | train | 2x1x128x128x128 | 217.1 | 146.0 | 2.0 | 1.3 | 147.3 | 112.38 | 58.9 |
+| fiber | train | 2x1x192x192x192 | 795.6 | 528.1 | 2.2 | 1.4 | 517.2 | 373.46 | 55.0 |
+| ink3d | train | 1x1x256x256x256 | 863.7 | 559.6 | 2.0 | 1.3 | 548.4 | 439.17 | 61.5 |
+| hybrid21 | train | 64x1x17x128x128 | 266.6 | 131.0 | 2.8 | 1.4 | 127.3 | 93.02 | 25.0 |
+| unet25d | train | 8x21x256x256 | 112.2 | 41.2 | 4.7 | 1.8 | 46.2 | 22.89 | 30.0 |
+| guided_unet | train | 1x1x128x128x128 | 88.4 | 49.9 | 2.2 | 1.2 | 52.2 | 40.56 | 50.8 |
+| mednext | train | 2x1x128x128x128 | 812.5 | 414.1 | 2.3 | 1.2 | 415.6 | 346.99 | 4.9 |
+| primus | train | 2x1x128x128x128 | 158.3 | 128.4 | 2.2 | 1.8 | 98.9 | 71.38 | 10.0 |
+| dinovol_vit | train | 16x1x96x96x96 | 466.9 | 238.9 | 2.1 | 1.7 | 239.5 | 143.28 | 39.1 |
+| kaggle_surf | train | 1x1x192x192x192 | 322.6 | 273.2 | 2.3 | 2.0 | 176.4 | 139.31 | 35.4 |
+| lasagna | train | 2x1x128x128x128 | 235.0 | 151.3 | 2.1 | 1.3 | 144.3 | 112.90 | 56.9 |
+| resnet3d_ink | train | 32x1x32x64x64 | 34.5 | 27.9 | 2.4 | 2.0 | 27.9 | 14.16 | 23.1 |
+| timesformer | train | 32x1x26x64x64 | 290.3 | 78.0 | 1.8 | 1.6 | 78.9 | 48.80 | 30.4 |
+| wind96 | infer | 1x4x256x256x256 | 279.7 | 121.1 | 3.9 | 1.7 | 90.9 | 71.37 | 57.6 |
+| ift3 | infer | 1x4x320x320x320 | 313.6 | 98.9 | 6.1 | 1.9 | 78.1 | 50.78 | 30.2 |
+| papyrus | infer | 1x4x256x256x256 | 108.3 | 60.6 | 3.1 | 1.7 | 48.9 | 34.94 | 43.5 |
+| ufsm_tiny | infer | 2x4x96x96x96 | 12.8 | 9.8 | 3.5 | 2.7 | 5.8 | 3.67 | 26.3 |
+| restore | infer | 1x1x320x320x320 | 174.5 | 116.6 | 2.5 | 1.7 | 106.2 | 68.99 | 45.9 |
+| dino_train | infer | 1x4x256x256x256 | 724.8 | 210.7 | 8.0 | 2.4 | 113.0 | 89.52 | 43.3 |
+| vwt | infer | 1x2x128x128x384 | 144.9 | 105.0 | 1.7 | 1.2 | 91.4 | 87.55 | 25.9 |
+| villawind | infer | 1x2x128x128x384 | 182.1 | 131.7 | 1.6 | 1.2 | 122.4 | 111.66 | 24.1 |
+| dinovol | infer | 1x1x192x192x192 | 1251.1 | 958.9 | 2.3 | 1.8 | 651.3 | 542.02 | 8.0 |
+| surfrecto | infer | 1x1x256x256x256 | 195.2 | 152.3 | 1.6 | 1.3 | 149.9 | 117.83 | 75.5 |
+| gambiarra | infer | 8x1x64x64x64 | 17.1 | 14.2 | 1.7 | 1.5 | 14.0 | 9.77 | 65.9 |
+| dino3d | infer | 1x1x256x256x256 | 168.2 | 138.6 | 1.6 | 1.3 | 135.4 | 106.12 | 82.9 |
+| v8in | infer | 1x1x96x256x256 | 26.3 | 23.2 | 2.2 | 2.0 | 20.1 | 11.49 | 39.7 |
+| hecate96 | infer | 8x1x16x64x64 | 15.2 | 13.1 | 4.0 | 3.5 | 14.4 | 3.72 | 37.3 |
+| reader_v3 | infer | 4x1x17x384x384 | 50.2 | 22.1 | 3.4 | 1.6 | 20.0 | 13.85 | 27.9 |
+| ultra | infer | 1x1x256x256x256 | 116.4 | 89.6 | 1.7 | 1.3 | 80.9 | 67.26 | 152.2 |
+| ssl_heads | infer | 1x128x64x64x64 | 1592.4 | 336.8 | 39.2 | 8.3 | 56.5 | 40.67 | 11.0 |
+| vesuvius_ps128 | infer | 2x1x128x128x128 | 46.4 | 38.3 | 1.7 | 1.4 | 39.2 | 26.76 | 75.0 |
+| fiber | infer | 2x1x256x256x256 | 397.1 | 279.6 | 1.9 | 1.3 | 261.1 | 212.50 | 82.2 |
+| ink3d | infer | 1x1x256x256x256 | 166.7 | 140.4 | 1.6 | 1.3 | 134.7 | 106.12 | 81.8 |
+| hybrid21 | infer | 64x1x17x128x128 | 83.1 | 33.4 | 3.2 | 1.4 | 30.4 | 24.49 | 32.9 |
+| unet25d | infer | 8x21x256x256 | 40.1 | 13.4 | 5.7 | 2.1 | 10.4 | 6.30 | 30.9 |
+| guided_unet | infer | 1x1x128x128x128 | 22.0 | 14.0 | 2.4 | 1.5 | 12.7 | 9.23 | 60.2 |
+| mednext | infer | 2x1x128x128x128 | 163.5 | 74.5 | 2.9 | 1.3 | 73.2 | 56.00 | 9.0 |
+| primus | infer | 2x1x128x128x128 | 57.4 | 46.4 | 3.9 | 3.2 | 22.0 | 14.67 | 9.3 |
+| dinovol_vit | infer | 16x1x96x96x96 | 58.9 | 46.1 | 2.4 | 1.9 | 28.7 | 24.84 | 34.9 |
+| kaggle_surf | infer | 1x1x192x192x192 | 245.6 | 199.2 | 3.0 | 2.5 | 101.7 | 80.37 | 25.9 |
+| lasagna | infer | 2x1x128x128x128 | 64.4 | 42.3 | 2.4 | 1.6 | 37.4 | 26.95 | 67.9 |
+| resnet3d_ink | infer | 32x1x32x64x64 | 7.9 | 6.9 | 4.6 | 4.2 | 4.9 | 1.63 | 32.2 |
+| timesformer | infer | 32x1x26x64x64 | 43.4 | 15.7 | 3.3 | 1.2 | 16.0 | 13.01 | 50.3 |
+
+All 60 runs faster; the sum of the step times 21937 -> 12013 ms (x1.83).
+
+The 8 biggest movers of step / floor:
+
+| net | mode | step / floor before | after | step ms before | after | what moved it |
+|---|---|---|---|---|---|---|
+| ssl_heads | infer | 39.2 | 8.3 | 1592.4 | 336.8 | host: the pool's threads capped by the cgroup quota (256 -> 40), the download pipelined |
+| dino_train | train | 7.5 | 1.6 | 2762.2 | 609.2 | host: the 3.2 GB pinned target kept (pool budget = peak), copies on the pool |
+| dino_train | infer | 8.0 | 2.4 | 724.8 | 210.7 | host: pipelined download, conversion on the pool; tiled transposes |
+| ift3 | infer | 6.1 | 1.9 | 313.6 | 98.9 | stride-2 convs direct (space-to-depth), host download |
+| unet25d | infer | 5.7 | 2.1 | 40.1 | 13.4 | 2D convs as depth-1 3D direct convs |
+| unet25d | train | 4.7 | 1.8 | 112.2 | 41.2 | 2D convs as depth-1 3D direct convs |
+| wind96 | infer | 3.9 | 1.7 | 279.7 | 121.1 | stride-2 convs direct (space-to-depth) |
+| timesformer | infer | 3.3 | 1.2 | 43.4 | 15.7 | batch-folded and pipelined GEMMs, warp reductions |
+
+Where the remaining time goes (after; kernel time against floor over all 60 runs, by kernel kind):
+
+| kind | kernel runs | ms | floor ms | x | lost ms |
+|---|---|---|---|---|---|
+| dconv-wgrad | 961 | 1186 | 465 | 2.5 | 720 |
+| map | 56630 | 5540 | 4949 | 1.1 | 591 |
+| gemm | 4483 | 1216 | 698 | 1.7 | 517 |
+| dconv | 4276 | 2302 | 1817 | 1.3 | 485 |
+| convw | 4276 | 60 | 13 | 4.7 | 47 |
+| scatter | 6 | 1 | 0 | 47.8 | 1 |
+
+The biggest loser of each run (after):
+
+| net | mode | kernel | ms | floor ms | x |
+|---|---|---|---|---|---|
+| wind96 | train | dconv-wgrad bf16 64x32 256x256x256 n1 | 19.01 | 8.18 | 2.3 |
+| ift3 | train | dconv-wgrad bf16 32x16 320x320x320 n1 | 18.09 | 4.00 | 4.5 |
+| papyrus | train | dconv-wgrad bf16 48x16 256x256x256 n1 | 14.02 | 3.07 | 4.6 |
+| ufsm_tiny | train | dconv-wgrad bf16 48x16 96x96x96 n2 | 0.87 | 0.32 | 2.7 |
+| restore | train | dconv-wgrad bf16 48x16 320x320x320 n1 | 29.20 | 5.99 | 4.9 |
+| dino_train | train | dconv-wgrad bf16 96x32 256x256x256 n1 | 29.39 | 12.27 | 2.4 |
+| vwt | train | dconv bf16 256x96 32x32x384 n1 | 6.05 | 2.30 | 2.6 |
+| villawind | train | gemm 768x192x98304 b1 | 8.09 | 0.24 | 34.1 |
+| dinovol | train | gemm 384x384x262144 b1 | 2.36 | 0.50 | 4.7 |
+| surfrecto | train | dconv-wgrad bf16 32x32 256x256x256 n1 | 18.96 | 4.09 | 4.6 |
+| gambiarra | train | dconv-wgrad bf16 64x32 64x64x64 n8 | 1.73 | 1.02 | 1.7 |
+| dino3d | train | dconv-wgrad bf16 32x32 256x256x256 n1 | 19.05 | 4.09 | 4.7 |
+| v8in | train | gemm 64x343x1572864 b1 | 3.72 | 0.30 | 12.2 |
+| hecate96 | train | dconv bf16 2048x256 4x4x4 n8 | 0.55 | 0.01 | 69.1 |
+| reader_v3 | train | dconv-wgrad bf16 16x16 17x384x384 n4 | 2.30 | 0.80 | 2.9 |
+| ultra | train | dconv-wgrad bf16 64x32 256x256x256 n1 | 19.16 | 8.18 | 2.3 |
+| ssl_heads | train | gemm 256x8192x262144 b1 | 15.05 | 5.55 | 2.7 |
+| vesuvius_ps128 | train | dconv-wgrad bf16 32x32 128x128x128 n2 | 2.73 | 1.02 | 2.7 |
+| fiber | train | dconv-wgrad bf16 32x32 192x192x192 n2 | 15.29 | 3.45 | 4.4 |
+| ink3d | train | dconv-wgrad bf16 32x32 256x256x256 n1 | 19.01 | 4.09 | 4.6 |
+| hybrid21 | train | dconv-wgrad bf16 16x16 17x128x128 n64 | 3.16 | 1.43 | 2.2 |
+| unet25d | train | dconv-wgrad bf16 64x32 1x256x256 n8 | 0.72 | 0.13 | 5.7 |
+| guided_unet | train | dconv-wgrad bf16 32x32 128x128x128 n1 | 1.39 | 0.51 | 2.7 |
+| mednext | train | map out 134217728 red 27 | 3.99 | 0.38 | 10.5 |
+| primus | train | gemm 512x108x524288 b1 | 3.09 | 0.81 | 3.8 |
+| dinovol_vit | train | gemm 3456x2048x256 b1 | 0.78 | 0.02 | 37.3 |
+| kaggle_surf | train | dconv-wgrad bf16 64x32 192x192x192 n1 | 7.44 | 3.45 | 2.2 |
+| lasagna | train | dconv-wgrad bf16 32x32 128x128x128 n2 | 2.74 | 1.02 | 2.7 |
+| resnet3d_ink | train | map out 33554432 red 1 | 1.76 | 0.51 | 3.5 |
+| timesformer | train | gemm 512x1152x13312 b1 | 0.43 | 0.07 | 6.3 |
+| wind96 | infer | dconv bf16 64x32 256x256x256 n1 | 10.60 | 8.18 | 1.3 |
+| ift3 | infer | dconv bf16 32x16 320x320x320 n1 | 8.73 | 4.00 | 2.2 |
+| papyrus | infer | dconv bf16 48x16 256x256x256 n1 | 7.24 | 3.07 | 2.4 |
+| ufsm_tiny | infer | dconv bf16 48x16 96x96x96 n2 | 0.86 | 0.32 | 2.6 |
+| restore | infer | dconv bf16 48x16 320x320x320 n1 | 15.31 | 5.99 | 2.6 |
+| dino_train | infer | gemm 2097152x256x128 b1 | 5.80 | 2.02 | 2.9 |
+| vwt | infer | gemm 2359296x64x32 b1 | 1.06 | 0.57 | 1.9 |
+| villawind | infer | gemm 2359296x64x32 b1 | 1.07 | 0.57 | 1.9 |
+| dinovol | infer | dconv bf16 384x384 96x96x96 n1 | 10.94 | 1.70 | 6.4 |
+| surfrecto | infer | dconv bf16 64x32 256x256x256 n1 | 15.95 | 8.18 | 1.9 |
+| gambiarra | infer | dconv bf16 64x32 64x64x64 n8 | 1.72 | 1.02 | 1.7 |
+| dino3d | infer | dconv bf16 64x32 256x256x256 n1 | 15.88 | 8.18 | 1.9 |
+| v8in | infer | dconv bf16 4096x512 12x8x8 n1 | 1.40 | 0.05 | 29.1 |
+| hecate96 | infer | gemm 64x512x82944 b1 | 0.52 | 0.02 | 21.7 |
+| reader_v3 | infer | dconv bf16 16x16 17x384x384 n4 | 1.82 | 0.80 | 2.3 |
+| ultra | infer | dconv bf16 64x32 256x256x256 n1 | 15.90 | 8.18 | 1.9 |
+| ssl_heads | infer | gemm 262144x2048x2048 b1 | 16.54 | 9.70 | 1.7 |
+| vesuvius_ps128 | infer | dconv bf16 64x32 128x128x128 n2 | 3.51 | 2.05 | 1.7 |
+| fiber | infer | dconv bf16 64x32 256x256x256 n2 | 34.14 | 16.36 | 2.1 |
+| ink3d | infer | dconv bf16 64x32 256x256x256 n1 | 15.88 | 8.18 | 1.9 |
+| hybrid21 | infer | dconv bf16 16x16 17x128x128 n64 | 2.82 | 1.43 | 2.0 |
+| unet25d | infer | dconv bf16 64x32 1x256x256 n8 | 0.26 | 0.13 | 2.1 |
+| guided_unet | infer | dconv bf16 64x32 128x128x128 n1 | 1.65 | 1.02 | 1.6 |
+| mednext | infer | dconv bf16 64x128 128x128x128 n2 | 3.60 | 2.02 | 1.8 |
+| primus | infer | dconv bf16 108x512 64x64x64 n2 | 2.22 | 0.81 | 2.7 |
+| dinovol_vit | infer | gemm 864x3456x4096 b1 | 0.33 | 0.11 | 3.0 |
+| kaggle_surf | infer | dconv bf16 64x32 192x192x192 n1 | 6.11 | 3.45 | 1.8 |
+| lasagna | infer | dconv bf16 64x32 128x128x128 n2 | 3.47 | 2.05 | 1.7 |
+| resnet3d_ink | infer | gemm 64x524288x343 b1 | 0.41 | 0.10 | 4.0 |
+| timesformer | infer | gemm 13312x512x2048 b1 | 0.29 | 0.12 | 2.3 |
+
+The direct conv's weight gradient at small channel counts (16 to 48 output channels over 256^3 to 320^3, x4.5) and its
+forward 64x32 (x2) are what is left of the big nets' kernel time; ssl_heads' and the ViTs' GEMMs at x1.7 to x3. The rows
+of x20 and more are kernels of microseconds.
+
 ## Per net: the 10 kernels losing the most time to their floor
 
 #### wind96, train (1x4x128x128x128): 277.7 ms a step, kernels 242.2 ms, floor 102.03 ms (step x2.7, kernels x2.4), 1416 GMAC, 53.56 GB
