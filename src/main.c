@@ -4,6 +4,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "nwc.h"
+#include "jit.h"
 #include "../third_party/ultra/fp.h"
 #include "net.h"
 
@@ -26,8 +27,10 @@ static int run_tests(int argc, char **argv)
         if (!want) continue;
         printf("%s\n", t[i].name);
         fflush(stdout);
+        const double t0 = nwc_wall();
         const int r = t[i].fn();
         nt_free_all();
+        printf("  (%.2f s)\n", nwc_wall() - t0);
         ran++;
         if (r == NWC_SKIP) skip++, printf("  SKIP\n");
         else if (r) fail++, printf("  FAIL\n");
