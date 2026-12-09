@@ -48,8 +48,11 @@ JOB=$1
 O=$HW/out/$(echo "$JOB" | tr ':/' '__')
 mkdir -p "$O"
 # the host's lock: one job at a time, and only this run's
+# (waited for a while: the jobs of a run come to a host one at a time, but a child that outlives its job - an mcc
+# precompile worker of a net killed by its timeout - inherits the descriptor and holds the lock until it ends: a run
+# reported its own GPU "busy". The holders are named when it does not come free; LOCKWAIT seconds, default 120)
 exec 9> "$LOCK"
-flock -n 9 || { echo "RESULT FAIL host busy: another job holds $LOCK"; exit 1; }
+flock -w "${LOCKWAIT:-120}" 9 || { echo "RESULT FAIL host busy: $LOCK held by run $(cat "$LOCK.owner" 2>/dev/null), processes $(fuser "$LOCK" 2>/dev/null | tr -s ' ' | head -c 200)"; exit 1; }
 [ "$(cat "$LOCK.owner" 2>/dev/null)" = "$RUNID" ] || { echo "RESULT FAIL host taken by run $(cat "$LOCK.owner" 2>/dev/null)"; exit 1; }
 cd "$SRC" || { echo "RESULT FAIL no checkout"; exit 1; }
 

@@ -1838,7 +1838,7 @@ int nwc_cu_split(const jprog *, const kern *);
 /* NWC_PROFILE=1: every kernel synchronised and timed; the totals per kernel print at exit */
 static int prof;
 /* each entry snapshots what the report needs: the program may be freed (nt_free_all) before the atexit dump */
-typedef struct { const jprog *p; int k; double t, mn; long n; char what[96]; double bytes, macs; int bf; } profent;
+typedef struct { const jprog *p; int k; double t, mn; long n; char what[96]; double bytes, macs; int bf; const char *kn; } profent;
 static profent *profs;
 static int nprof, capprof;
 static void prof_desc(const jprog *p, int ki, profent *e)
@@ -1858,7 +1858,7 @@ static void prof_desc(const jprog *p, int ki, profent *e)
         snprintf(what, sz, "%s out %lld red %lld", k->kind == K_MAP ? "map" : k->kind == K_SCATTER ? "scatter" : k->kind == K_MX4 ? "mx4" :
                  (int)p->slot[k->out].dt == ST_BF16 ? "store-bf16" : (int)p->slot[k->out].dt == ST_MX8 ? "store-fp8" : "store-mx4", (long long)w, (long long)r);
     }
-    e->bytes = k->rbytes, e->macs = k->rmacs;
+    e->bytes = k->rbytes, e->macs = k->rmacs, e->kn = p->kn ? p->kn[ki] : nullptr;   /* (interned: lives on) */
     e->bf = k->kind == K_CONV ? k->rbf : k->kind == K_ATTN ? nwc_attn_tc(k) : k->kind == K_GEMM && p->cfg ? (p->cfg[ki].prec == GP_BF16 || p->cfg[ki].prec == GP_TC5) : 0;
 }
 static void prof_note(const jprog *p, int k, double t)
@@ -2025,8 +2025,8 @@ static void prof_dump(void)
             const double fm = profs[i].bytes / bw * 1e3, fc = profs[i].macs / (sms * clk * rate[bf == 2 ? 2 : bf ? 1 : 0]) * 1e3, f = fm > fc ? fm : fc;
             snprintf(fl, sizeof fl, " floor %.3f ms (%s) x%.1f", f, fm > fc ? "mem" : "mac", f > 0 ? ms / f : 0.0);
         }
-        fprintf(stderr, "  %6.1f%% %9.3f ms/run  k%-3d %s  %.1f MB %.2f GMAC%s\n", 100 * profs[i].t / tot, ms, profs[i].k, what,
-                profs[i].bytes / 1e6, profs[i].macs / 1e9, fl);
+        fprintf(stderr, "  %6.1f%% %9.3f ms/run  k%-3d %s  %.1f MB %.2f GMAC%s%s%s\n", 100 * profs[i].t / tot, ms, profs[i].k, what,
+                profs[i].bytes / 1e6, profs[i].macs / 1e9, fl, profs[i].kn ? "  " : "", profs[i].kn ? profs[i].kn : "");
     }
     nprof = 0;   /* printed once: the cleanup's dump and the atexit one must not both print it */
 }
@@ -2211,6 +2211,18 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
     void *args[256];
     for (int s = 0; s < l->ns; s++) args[s] = &B[l->sl[s]];
     const int e = __mcuda_launch(p->kmod[i], l->name, l->grid, l->block, l->shm, stream, args);
+    {   /* NWC_KDUMP=name: that kernel's launch on stderr (grid, block, shared bytes, each argument's buffer bytes), once -
+           what a stand-alone run of its cubin needs (microc's SASS work) */
+        static const char *kd;
+        static int kdone;
+        if (!kd) kd = getenv("NWC_KDUMP") ? getenv("NWC_KDUMP") : "";
+        if (*kd && !kdone && !strcmp(kd, l->name)) {
+            kdone = 1;
+            fprintf(stderr, "KDUMP %s grid %u %u %u block %u %u %u shm %zu args %d", l->name, l->grid[0], l->grid[1], l->grid[2], l->block[0], l->block[1], l->block[2], l->shm, l->ns);
+            for (int s = 0; s < l->ns; s++) fprintf(stderr, " %zu", nwc_slot_bytes(&p->slot[l->sl[s]]));
+            fprintf(stderr, "%s%s\n", l->fname ? " fin " : "", l->fname ? l->fname : "");
+        }
+    }
     if (!e && l->fname) {   /* (its finish: conv_cu.c stats_fin, emit.c emit_cu_gemm_fin) */
         const int e2 = __mcuda_launch(p->kmod[i], l->fname, l->fgrid, l->fblock, 0, stream, args);
         if (e2) nwc_fail("launch %s: CUDA error %d (%s)", l->fname, e2, cudaGetErrorString((cudaError_t)e2));
