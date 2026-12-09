@@ -65,7 +65,7 @@ static int test_prec_search(void)
     unsetenv("NWC_PREC_CACHE");
     const double cc = run(S, lc);   /* (the choice from the cache: no search) */
     nwc_prec_last(&n2);
-    unsetenv("NWC_PREC"), setenv("NWC_PREC_FORCE", as, 1);
+    setenv("NWC_PREC", "f32", 1), setenv("NWC_PREC_FORCE", as, 1);
     const double cb = run(S, lb);
     unsetenv("NWC_PREC_FORCE"), unsetenv("NWC_PREC_STEPS"), unsetenv("NWC_PREC_BUDGET");
     /* the GPU's sums (atomics) are not deterministic: a tolerance there, scaled by the coarsest format chosen (an element on a

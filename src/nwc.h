@@ -135,6 +135,7 @@ nt nwc_quant_store(nt x, int fmt, uint64_t seed);
    NWC_W_E4M3: e4m3 on the block-scaled mma, an e2m1 input widened to e4m3 (as NWC_MXF4=0); bf16 mma; f32 FMA */
 enum { NWC_W_DEF, NWC_W_BF16, NWC_W_F32, NWC_W_E4M3 };
 int nwc_prec_on(void);
+int nwc_prec_auto(void);   /* NWC_PREC=auto, or unset on the GPU with NWC_ACT unset and NWC_GEMM unset or bf16: the table / rules */
 /* the step's graph with each site's format (searched, or cached per graph key); the roots to run (malloc'd) */
 nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets);
 nt_node *const *nwc_step_nodes(size_t *n);   /* the open step's nodes, in creation order */

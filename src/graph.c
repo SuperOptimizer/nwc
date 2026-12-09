@@ -101,6 +101,7 @@ void nt_step_begin(void)
 {
     if (nwc_cur.open) nwc_fail("nt_step_begin: a step is already open");
     nwc_cur.open = 1, qseq = 0, psite = 0;
+    if (nwc_prec_auto() && !getenv("NWC_GEMM")) setenv("NWC_GEMM", "bf16", 1);   /* (NWC_PREC auto: the tensor cores' formats) */
     nt_sparse_end();
     nwc_ht_step_begin();
 }
@@ -409,15 +410,29 @@ static int dim_p(void)
     const char *d = getenv("NWC_JOINT_DIMS");
     return !d || !*d || strchr(d, 'p');
 }
-/* NWC_PREC=search on a compiled backend (or NWC_PREC_FORCE, any), or NWC_JOINT: every place NWC_ACT would store a tensor is a
-   site */
+/* NWC_PREC: search, auto (each site's format from prec.c's table of calibrated nets, else its rules), f32 / off (none: NWC_ACT,
+   NWC_GEMM as they say). Unset: auto on the GPU when NWC_ACT is unset and NWC_GEMM unset or bf16 (auto runs NWC_GEMM=bf16),
+   else f32 */
+int nwc_prec_auto(void)
+{
+    const char *e = getenv("NWC_PREC"), *a = getenv("NWC_ACT"), *g = getenv("NWC_GEMM"), *f = getenv("NWC_PREC_FORCE");
+    if ((f && *f) || nwc_joint_on()) return 0;
+    if (e && *e) {
+        if (!strcmp(e, "auto")) return nwc_backend() != BK_REF;
+        if (strcmp(e, "search") && strcmp(e, "off") && strcmp(e, "f32")) nwc_fail("NWC_PREC=%s: auto, search, f32 or off", e);
+        return 0;
+    }
+    return nwc_backend() == BK_GPU && !(a && *a) && !(g && *g && strcmp(g, "bf16"));
+}
+/* NWC_PREC=search or auto on a compiled backend (or NWC_PREC_FORCE, any), or NWC_JOINT: every place NWC_ACT would store a tensor
+   is a site */
 int nwc_prec_on(void)
 {
     const char *e = getenv("NWC_PREC"), *f = getenv("NWC_PREC_FORCE");
     if (f && *f) return 1;
     if (nwc_joint_on()) return dim_p();   /* (the joint search's sites) */
-    if (!e || !*e || !strcmp(e, "off")) return 0;
-    if (strcmp(e, "search")) nwc_fail("NWC_PREC=%s: search or off", e);
+    if (nwc_prec_auto()) return 1;
+    if (!e || !*e || !strcmp(e, "off") || !strcmp(e, "f32")) return 0;
     return nwc_backend() != BK_REF;
 }
 int nwc_act_hold;

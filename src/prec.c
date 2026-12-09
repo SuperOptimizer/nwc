@@ -607,6 +607,110 @@ const char *nwc_prec_last(int *searches)
     return last;
 }
 
+/* ---- NWC_PREC=auto (the default on the GPU, graph.c nwc_prec_auto): no search. A net calibrated once (NWC_PREC=search over
+   examples/nets, scripts/preccal.sh) is in the table (prectab.inc, NWC_PREC_TABLE=file before it), keyed by its graph's
+   signature: its structure, not its sizes, so one entry serves every patch and batch. Another graph takes the rules derived from
+   that corpus (rules()). ---- */
+static uint64_t signature(int nr, nt_node *const *roots, const int *kinds)
+{
+    size_t n;
+    nt_node *const *v = nwc_step_nodes(&n);
+    uint64_t h = 1469598103934665603ull;
+#define MIX(x) (h = (h ^ (uint64_t)(x)) * 0x100000001b3ull)
+    for (size_t i = 0; i < n; i++) {
+        const nt_node *t = v[i];
+        MIX(t->op | t->dt << 8 | t->rank << 16 | t->nin << 24);
+        for (int k = 0; k < t->nin; k++) {
+            const nt_node *u = t->in[k];
+            if (u->op == OP_PARAM) {   /* (a parameter's shape is the architecture's) */
+                MIX(1ull << 40 | (uint64_t)u->rank);
+                for (int d = 0; d < u->rank; d++) MIX(u->shape[d]);
+            } else MIX(t->id - u->id);
+        }
+        if (t->op >= OP_CONV)
+            for (int d = 0; d < 11; d++) MIX(t->cv[d]);
+    }
+    const uint64_t top = n ? v[n - 1]->id : 0;
+    for (int r = 0; r < nr; r++) MIX(kinds[r]), MIX(roots[r]->op == OP_PARAM ? 0 : top - roots[r]->id);
+#undef MIX
+    return h;
+}
+static const char *const prectab[] = {
+#include "prectab.inc"
+    nullptr};
+/* a table line "name mode signature sites choice": the choice when the signature and the site count match (malloc'd) */
+static char *tab_line(const char *l, uint64_t sig, int ns, char *who, size_t nw)
+{
+    char nm[64], md[16];
+    unsigned long long sg;
+    int k, off = 0;
+    if (sscanf(l, "%63s %15s %llx %d %n", nm, md, &sg, &k, &off) != 4 || !off || sg != sig || k != ns) return nullptr;
+    const char *a = l + off;
+    if ((int)strspn(a, "fb84") < ns) return nullptr;
+    snprintf(who, nw, "%s %s", nm, md);
+    char *as = malloc((size_t)ns + 1);
+    memcpy(as, a, (size_t)ns), as[ns] = 0;
+    return as;
+}
+static char *tab_find(uint64_t sig, int ns, char *who, size_t nw)
+{
+    const char *fn = getenv("NWC_PREC_TABLE");
+    FILE *f = fn && *fn ? fopen(fn, "r") : nullptr;
+    char *as = nullptr, *line = nullptr;
+    size_t cap = 0;
+    while (f && !as && getline(&line, &cap, f) > 0)
+        if (line[0] != '#') as = tab_line(line, sig, ns, who, nw);
+    if (f) fclose(f);
+    free(line);
+    for (int i = 0; !as && prectab[i]; i++) as = tab_line(prectab[i], sig, ns, who, nw);
+    return as;
+}
+/* the rules, from the calibrated corpus (docs/internals.md, "Precision by default"): every site at its kind's format, the heads
+   (mark_heads) f32 with bf16-mma weights */
+static char *rules(int nr, nt_node *const *roots, const int *kinds, const site *S, int ns)
+{
+    static const char kc[5] = {'8', '8', '8', '8', '8'};   /* act, grad, staged act, staged grad, weight */
+    char *head = malloc((size_t)ns + 1), *as = malloc((size_t)ns + 1);
+    mark_heads(nr, roots, kinds, S, ns, head);
+    for (int i = 0; i < ns; i++) as[i] = !S[i].t ? 'f' : head[i] ? (S[i].kind == S_W ? 'b' : 'f') : kc[S[i].kind];
+    as[ns] = 0;
+    free(head);
+    return as;
+}
+static void knobs_of(char *knobs, size_t n)
+{
+    snprintf(knobs, n, ";prec %g %g %d r%d %s %s %s", envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
+             (int)envf("NWC_PREC_REPEAT", 2), getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
+             getenv("NWC_PREC_PROTECT") ? getenv("NWC_PREC_PROTECT") : "");
+}
+/* auto's choice; a table entry also seeds the search's cache (NWC_PREC=search then takes the calibrated choice) */
+static char *auto_choice(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, const site *S, int ns)
+{
+    const uint64_t sig = signature(nr, roots, kinds);
+    char who[96] = "rules";
+    char *as = tab_find(sig, ns, who, sizeof who);
+    if (as && nt_devices() <= 1) {
+        char knobs[160];
+        knobs_of(knobs, sizeof knobs);
+        char *key = nwc_graph_key(nr, roots, kinds, targets, nwc_backend());
+        key = realloc(key, strlen(key) + strlen(knobs) + 1), strcat(key, knobs);
+        char *path = nwc_prec_path(key), tp[1400];
+        FILE *f = fopen(path, "r");
+        if (f) fclose(f);
+        else if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%s\n", as), nwc_cache_wclose(f, tp, path);
+        free(path), free(key);
+    }
+    if (!as) as = rules(nr, roots, kinds, S, ns);
+    if (verbose()) {
+        int cnt[5][4] = {{0}};
+        for (int i = 0; i < ns; i++) cnt[S[i].kind][lvl(as[i])]++;
+        fprintf(stderr, "nwc prec: auto (%s), signature %016llx, %d sites:", who, (unsigned long long)sig, ns);
+        for (int k = 0; k < 5; k++) fprintf(stderr, " %s f%d/b%d/8:%d/4:%d", skn[k], cnt[k][0], cnt[k][1], cnt[k][2], cnt[k][3]);
+        fprintf(stderr, "\n");
+    }
+    return as;
+}
+
 static char *forced(int ns)
 {
     const char *f = getenv("NWC_PREC_FORCE");
@@ -630,18 +734,25 @@ nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_nod
         apply(as, nr, r, nullptr);
         return free(as), free(S), r;
     }
-    const int bk = nwc_backend();
+    const int bk = nwc_backend(), au = nwc_prec_auto();
     const char *ce = getenv("NWC_PREC_CACHE");
     const int fresh = ce && !strcmp(ce, "0");   /* (the file not read: search again, once a process) */
-    char knobs[160];
-    snprintf(knobs, sizeof knobs, ";prec %g %g %d r%d %s %s %s", envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
-             (int)envf("NWC_PREC_REPEAT", 2), getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
-             getenv("NWC_PREC_PROTECT") ? getenv("NWC_PREC_PROTECT") : "");
+    char knobs[168];
+    knobs_of(knobs, sizeof knobs - 8);
+    if (au) strcat(knobs, ";auto");
     const uint64_t h = fingerprint(nr, roots, kinds, targets, knobs);
     const char *as = nullptr;
     for (int i = 0; i < nmemo && !as; i++)
         if (memo[i].h == h && (int)strlen(memo[i].as) == ns) as = memo[i].as;
+    if (!as && au) {
+        char *got = auto_choice(nr, roots, kinds, targets, S, ns);
+        if (nmemo == 64) free(memo[--nmemo].as);
+        memmove(memo + 1, memo, (size_t)nmemo * sizeof *memo);
+        memo[0].h = h, memo[0].as = got, nmemo++;
+        as = got;
+    }
     if (!as) {
+        if (verbose()) fprintf(stderr, "nwc prec: signature %016llx, %d sites\n", (unsigned long long)signature(nr, roots, kinds), ns);
         char *key = nwc_graph_key(nr, roots, kinds, targets, bk);
         key = realloc(key, strlen(key) + strlen(knobs) + 1), strcat(key, knobs);
         char *path = nwc_prec_path(key), *got = nullptr, *line = nullptr;

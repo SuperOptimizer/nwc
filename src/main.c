@@ -94,8 +94,9 @@ static void start(trun *r, tres *x, int jobs, int gpu, int stream, const char *t
         prctl(PR_SET_PDEATHSIG, SIGKILL);   /* (the runner gone: so is the test) */
         signal(SIGINT, SIG_DFL), signal(SIGTERM, SIG_DFL);
         if (r->tmp[0]) setenv("TMPDIR", r->tmp, 1);
+        setenv("NWC_PREC", "f32", 0);   /* (the tests' tolerances are f32's unless a mode says otherwise: not NWC_PREC auto) */
         if (r->t->flags & NWC_T_PLAIN && !getenv("NWC_TEST_NOPLAIN"))   /* (NWC_TEST_NOPLAIN: in the mode anyway) */
-            unsetenv("NWC_ACT"), unsetenv("NWC_ACT_SR"), unsetenv("NWC_ACT_AT");
+            unsetenv("NWC_ACT"), unsetenv("NWC_ACT_SR"), unsetenv("NWC_ACT_AT"), setenv("NWC_PREC", "f32", 1);
         if (!(r->t->flags & NWC_T_TUNE))   /* (no precompile workers either, whatever NWC_JIT_PROCS says (NWC_TEST_JIT_PROCS does): the kernels a test launches compile faster at their first launch than all of a module's by the workers, 45 vs 84 s cold on mx + attn_fused at -j 4) */
             setenv("NWC_TUNE", "0", 0), setenv("NWC_SEARCH", "0", 0), setenv("NWC_JIT_PROCS", getenv("NWC_TEST_JIT_PROCS") ? getenv("NWC_TEST_JIT_PROCS") : "0", 1);
         if (r->out >= 0) dup2(r->out, 1), dup2(r->out, 2), close(r->out);
