@@ -229,9 +229,10 @@ static void pool_open(void)
     if (pool.n || strcmp(mcuda_backend(), "gpu")) return;
     const char *e = getenv("NWC_JIT_PROCS");
     int n = e ? atoi(e) : nwc_cpus() > 2 ? nwc_cpus() - 1 : 1;
-    /* own SASS (sm_120): the workers make no context (no GPU memory, none of the driver's lock), see precompile_child */
+    /* own SASS (sm_120, sm_100 / sm_103): the workers make no context (no GPU memory, none of the driver's lock), see
+       precompile_child */
     const char *ms = getenv("MCUDA_SASS");
-    const int own = ms && !strcmp(ms, "own") && nwc_gpu_arch() >= 1200 && nwc_gpu_arch() < 1300;
+    const int ga = nwc_gpu_arch(), own = ms && !strcmp(ms, "own") && ((ga >= 1200 && ga < 1300) || (ga >= 1000 && ga < 1100));
     size_t fr = 0, tot = 0;
     if (!own && !cudaMemGetInfo(&fr, &tot) && (double)fr < 1e9 + 3e8 * n) n = fr > 1e9 ? (int)(((double)fr - 1e9) / 3e8) : 0;
     if (n > 64) n = 64;
