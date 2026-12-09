@@ -459,11 +459,35 @@ void nwc_prec_cands(const site *S, int ns, const char *head, char *cand[NWC_PREC
 }
 /* 3. the f32 reference, K steps twice: a short training that does not reproduce itself (the device's atomics, a chaotic net)
    compares fewer steps: the most, halving, whose f32 runs agree within tol / 2 (a run's first k steps are the k-step run) */
+/* The second f32 run starts from the parameters rounded to bf16: a deterministic device reproduces its run bit for bit, and a
+   chaotic short training (ultra's random labels: f32's loss 1.099 -> 2.07 by step 8) then compared the steps where any
+   difference explodes, which every format failed (bf16 too, 5e-2). A format-sized perturbation of the start shows the steps
+   whose loss still depends smoothly on the start (NWC_PREC_PERTURB=0: none) */
+static void perturb(trial *T, float **keep)
+{
+    for (int i = 0; i < T->np; i++) {
+        const int64_t n = nwc_numel(T->par[i]);
+        keep[i] = T->saved[i], T->saved[i] = malloc((size_t)n * sizeof(float));
+        for (int64_t j = 0; j < n; j++) {
+            uint32_t b;
+            memcpy(&b, &keep[i][j], 4);
+            if ((b & 0x7f800000u) != 0x7f800000u) b = (b + 0x7fffu + (b >> 16 & 1)) & 0xffff0000u;
+            memcpy(&T->saved[i][j], &b, 4);
+        }
+    }
+}
 void nwc_ptrial_reference(trial *T, jprog *p, nt_node *const *rr, const char *ref)
 {
     const double tol = envf("NWC_PREC_TOL", 0.01);
     run_rr(T, p, rr, ref, T->Ks, T->ro);
-    run_rr(T, p, rr, ref, T->Ks, T->co);   /* (f32 against itself: the device's own nondeterminism, atomics) */
+    const int pt = T->train && envf("NWC_PREC_PERTURB", 1) != 0;
+    float **keep = pt ? calloc((size_t)T->np + 1, sizeof *keep) : nullptr;
+    if (pt) perturb(T, keep);
+    run_rr(T, p, rr, ref, T->Ks, T->co);   /* (f32 against itself: the device's own nondeterminism, atomics; a perturbed start) */
+    if (pt) {
+        for (int i = 0; i < T->np; i++) free(T->saved[i]), T->saved[i] = keep[i];
+        free(keep), restore(T);
+    }
     int Ka = T->Ks;
     while (Ka > 1 && dev(T, Ka, T->co, T->ro) > tol / 2) Ka /= 2;
     T->Ka = Ka, T->d0 = dev(T, Ka, T->co, T->ro), T->lim = fmax(tol, 2 * T->d0);
@@ -679,7 +703,7 @@ static char *rules(int nr, nt_node *const *roots, const int *kinds, const site *
 }
 static void knobs_of(char *knobs, size_t n)
 {
-    snprintf(knobs, n, ";prec %g %g %d r%d %s %s %s", envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
+    snprintf(knobs, n, ";prec2 p%g %g %g %d r%d %s %s %s", envf("NWC_PREC_PERTURB", 1), envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
              (int)envf("NWC_PREC_REPEAT", 2), getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
              getenv("NWC_PREC_PROTECT") ? getenv("NWC_PREC_PROTECT") : "");
 }
