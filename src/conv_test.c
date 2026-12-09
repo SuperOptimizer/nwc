@@ -534,6 +534,10 @@ static int test_conv_wg_determinism(void)
     static const char *const mode[3][2] = {{"f32", nullptr}, {"bf16", nullptr}, {"bf16", "mx4"}};
     int bad = 0;
     for (int m = 0; m < 3; m++) {
+        if (mode[m][1] && !nwc_gpu_has(GPU_MXMMA)) {   /* (NWC_WG_MX=1 would put the mxf4 mma, sm_120a's, on this GPU) */
+            printf("  %s %s: no block-scaled mma on this GPU\n", mode[m][0], mode[m][1]);
+            continue;
+        }
         for (int pass = 0; pass < 4; pass++) {
             o[pass] = malloc(sizeof(float) * nw);
             if (mode[m][1]) setenv("NWC_ACT", mode[m][1], 1), setenv("NWC_WG_MX", "1", 1);   /* (the reference emulates wgq) */

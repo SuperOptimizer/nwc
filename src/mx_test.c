@@ -288,7 +288,7 @@ static int test_wg_mx(void)
     }
     return bad;
 }
-NWC_TEST_F(wg_mx, NWC_T_QUICK);
+NWC_TEST_F(wg_mx, NWC_T_QUICK | NWC_T_HW);   /* (sm_120a only: the block-scaled mma) */
 
 /* run to run, bit for bit: the bias gradient summed by the stored format's writer (find_qsums: per-tile partials summed in
    order, no atomics) in a NWC_ACT=fp8 step on the GPU, three runs; the other gradients' run-to-run differences are reported */
