@@ -540,4 +540,4 @@ static int test_jit_tc5exact(void)
     if (!have_gpu() || !nwc_gpu_has(GPU_TC5)) return printf("  no sm_100a / sm_103a GPU\n"), NWC_SKIP;
     return tc5exact_case("bf16", 64, 96) | tc5exact_case("fp8", 64, 96) | tc5exact_case("mx4", 64, 96);
 }
-NWC_TEST_F(jit_tc5exact, NWC_T_PLAIN);   /* (it sets NWC_ACT itself) */
+NWC_TEST_F(jit_tc5exact, NWC_T_PLAIN | NWC_T_HW);   /* (it sets NWC_ACT itself) */
