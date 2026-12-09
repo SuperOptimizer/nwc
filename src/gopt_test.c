@@ -97,6 +97,7 @@ NWC_TEST_F(gopt_rules, NWC_T_QUICK);
 
 static int test_gopt_infer(void)
 {
+    unsetenv("NWC_ACT");   /* (compared in f32: under NWC_ACT these tolerances do not hold; each test a process of its own) */
     float *a[NO], *b[NO];
     for (int i = 0; i < NO; i++) a[i] = malloc((size_t)osz[i] * sizeof(float)), b[i] = malloc((size_t)osz[i] * sizeof(float));
     unsetenv("NWC_GRAPHOPT");

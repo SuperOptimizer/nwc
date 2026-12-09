@@ -525,6 +525,12 @@ RTX 5060 Ti 16 GB, `NWC_GEMM=bf16 NWC_TUNE=0 NWC_SEARCH=0`, training at the nets
 
 On the unshared card the three fit as before (no remedies, same step times); in all four the planner picked recomputation only,
 no offload.
+Each greedy iteration scores the 64 largest candidates whose gap spans the peak (a full peak evaluation each), applies the
+best and, while the peak is still more than twice their bytes over the target, the next of the best 8; each of the two
+attempts (both remedies, then offload alone) has a minute. Scoring every spanning candidate took 1.5 s an iteration on
+dinovol_vit's training step (5085 kernels, 2131 candidates): the minute ran out with nothing applied and the step failed to
+allocate; now it plans 237 recomputed and 66 offloaded buffers under 10 GB in 5.6 s. A step whose arena still does not fit
+stops with the sizes and exit status 2 (jit.c arena_alloc), not an abort.
 `NWC_PLAN=recompute|offload` allows one remedy only, `NWC_PLAN_VERBOSE=1` reports, `NWC_NO_PLAN=1` gives every buffer its own
 memory; `nt_mem_last()` returns the last plan's numbers.
 

@@ -226,6 +226,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_NS_GRAM=0` | NorMuon: every Newton-Schulz iteration in X space (bf16), none in the Gram space (f32, batched) |
 | `NWC_KDUMP=1` | print each kernel with the slots it writes and reads and their nodes' ops |
 | `NWC_NO_QSUM=1` | `NWC_ACT`: a gradient's channel sums (bias) in their own kernel, not in its stored format's writer |
+| `NWC_QSUM_ATOMIC=1`, `NWC_DW_ATOMIC=1`, `NWC_WG_ATOMIC=1` | GPU: the stored format's channel sums, the depthwise weight gradient, the chunked direct-conv weight gradient added atomically (default: per-tile / per-chunk partials summed in order, the same bit for bit every run) |
 | `NWC_PREC` | `search`: per-tensor precision search (`off` default) |
 | `NWC_PREC_BUDGET`, `NWC_PREC_TOL`, `NWC_PREC_STEPS` | the prune's relative RMS error bound (0.2), the A/B's loss tolerance (0.01), its steps (8) |
 | `NWC_PREC_VERBOSE=1`, `NWC_PREC_CACHE=0` | report the search; search again |

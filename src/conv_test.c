@@ -16,6 +16,9 @@ static int have_gpu(void)
     return !cudaGetDeviceCount(&n) && n > 0;
 }
 
+/* a weight in -4/16 .. 4/16 (on the e2m1 grid of any block), hashed: no period in the taps or channels */
+static float wgrid(int64_t i, int j) { return (float)((int)((((uint32_t)i + 977u * (uint32_t)j) * 2654435761u) >> 13) % 9 - 4) / 16; }
+
 /* one case: X [N][Ci][D][H][W] (a slice of a bigger input), W [Co][Ci][K]^3 with pad P; out: y, dW, dX */
 static int dcase(const char *prec, double tol, int N, int Ci, int Co, int D, int H, int Wd, int K, int P, int S)
 {
@@ -24,7 +27,8 @@ static int dcase(const char *prec, double tol, int N, int Ci, int Co, int D, int
     const int64_t oD = (D + 2 * P - K) / S + 1, oH = (H + 2 * P - K) / S + 1, oW = (Wd + 2 * P - K) / S + 1, ny = N * Co * oD * oH * oW;
     float *x = malloc(sizeof *x * nx), *w = malloc(sizeof *w * nw), *r = malloc(sizeof *r * ny);
     float *o[2];
-    /* values bf16 holds exactly, so every product is exact and the sums nearly so in either format */
+    /* values bf16 holds exactly, so every product is exact and the sums nearly so in either format; the weights on the e2m1
+       grid of any 32-channel block (NWC_ACT=mx4 rounds them so for the kind::mxf4 mma; the reference keeps them) */
     for (int64_t i = 0; i < nx; i++) x[i] = (float)(i * 37 % 17 - 8) / 8;
     for (int64_t i = 0; i < nw; i++) w[i] = nwc_wgrid(i * 13 % 11 - 5);
     for (int64_t i = 0; i < ny; i++) r[i] = (float)(i * 7 % 9 - 4) / 4;
@@ -434,3 +438,106 @@ static int test_sched_variants(void) { return sched_variants_part(0, 5); }   /* 
 NWC_TEST(sched_variants);
 static int test_sched_variants2(void) { return sched_variants_part(5, 100); }
 NWC_TEST_F(sched_variants2, NWC_T_QUICK);
+
+/* the depthwise conv's tiled stencil (emit.c emit_dw; lower.c dw_partials): forward, data and weight gradient against the
+   reference, and the weight gradient bit for bit the same in three runs (per-tile partials summed in order, no atomics) */
+static int test_conv_dw_body(void)
+{
+    if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU (the emulator would take minutes)\n"), NWC_SKIP;
+    enum { N = 2, C = 24, D = 19, H = 17, W = 37 };
+    const int64_t xs[5] = {N, C, D, H, W}, ws[5] = {C, 1, 3, 3, 3}, nx = N * C * D * H * W, nw = C * 27;
+    float *x = malloc(sizeof *x * nx), *r = malloc(sizeof *r * nx), w[C * 27], *o[4];
+    for (int64_t i = 0; i < nx; i++) x[i] = (float)sin(i * 0.37), r[i] = (float)cos(i * 0.011);
+    for (int64_t i = 0; i < nw; i++) w[i] = wgrid(i, 3);
+    for (int pass = 0; pass < 4; pass++) {
+        o[pass] = malloc(sizeof(float) * (2 * nx + nw));
+        nwc_set_backend(pass ? BK_GPU : BK_REF);
+        nt Wt = nt_param("wdw", 5, ws);
+        nt_param_set(Wt, w);
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 5, xs, x), R = nt_input(NT_F32, 5, xs, r), g[2];
+        nt y = nt_conv(X, Wt, nullptr, (int[]){1, 1, 1}, nullptr, C);
+        nt_grad(nt_sum_all(nt_mul(y, R)), 2, (nt[]){Wt, X}, g);
+        nt_out(y, o[pass]), nt_out(g[0], o[pass] + nx), nt_out(g[1], o[pass] + nx + nw);
+        nt_step_end();
+        nt_free_all();
+    }
+    nwc_set_backend(BK_CPU);
+    int bad = 0;
+    const int64_t len[3] = {nx, nw, nx};
+    const char *what[3] = {"fwd", "wgrad", "dgrad"};
+    int64_t off = 0;
+    for (int t = 0; t < 3; t++) {
+        double mx = 0, err = 0;
+        for (int64_t i = 0; i < len[t]; i++) mx = fmax(mx, fabs(o[0][off + i])), err = fmax(err, fabs(o[0][off + i] - o[1][off + i]));
+        printf("  %s %.1e", what[t], err / mx);
+        bad |= !(err <= 1e-5 * mx);
+        off += len[t];
+    }
+    int nd = 0;
+    for (int pass = 2; pass < 4; pass++) nd += memcmp(o[1] + nx, o[pass] + nx, sizeof(float) * nw) != 0;
+    printf(", weight gradient %s run to run\n", nd ? "DIFFERS" : "the same");
+    for (int pass = 0; pass < 4; pass++) free(o[pass]);
+    free(x), free(r);
+    return bad || nd;
+}
+static int test_conv_dw(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends with the test) */
+{
+    const int r = test_conv_dw_body();
+    unsetenv("NWC_DCONV_ANY");
+    return r;
+}
+NWC_TEST(conv_dw);
+
+/* the direct conv's weight gradient split over chunks of voxels (lower.c conv_partials: a row of partials a chunk, summed in
+   order) is the same bit for bit in three runs: f32, bf16, and on the block-scaled mma (NWC_ACT=mx4, wgq); and equals the
+   reference as conv_direct */
+static int test_conv_wg_determinism(void)
+{
+    if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU (the emulator would take minutes)\n"), NWC_SKIP;
+    enum { N = 2, Ci = 32, Co = 64, D = 24, H = 20, W = 40 };
+    const int64_t xs[5] = {N, Ci, D, H, W}, ws[5] = {Co, Ci, 3, 3, 3}, ys[5] = {N, Co, D, H, W};
+    const int64_t nx = N * Ci * D * H * W, nw = Co * Ci * 27, ny = N * Co * D * H * W;
+    float *x = malloc(sizeof *x * nx), *r = malloc(sizeof *r * ny), *w = malloc(sizeof *w * nw), *o[4];
+    for (int64_t i = 0; i < nx; i++) x[i] = (float)(i * 37 % 17 - 8) / 8;
+    for (int64_t i = 0; i < ny; i++) r[i] = (float)sin(i * 0.013);
+    for (int64_t i = 0; i < nw; i++) w[i] = wgrid(i, 5);
+    static const char *const mode[3][2] = {{"f32", nullptr}, {"bf16", nullptr}, {"bf16", "mx4"}};
+    int bad = 0;
+    for (int m = 0; m < 3; m++) {
+        for (int pass = 0; pass < 4; pass++) {
+            o[pass] = malloc(sizeof(float) * nw);
+            if (mode[m][1]) setenv("NWC_ACT", mode[m][1], 1), setenv("NWC_WG_MX", "1", 1);   /* (the reference emulates wgq) */
+            else unsetenv("NWC_ACT");
+            nwc_set_backend(pass ? BK_GPU : BK_REF);
+            setenv("NWC_GEMM", mode[m][0], 1);
+            nt Wt = nt_param("wwg", 5, ws);
+            nt_param_set(Wt, w);
+            nt_step_begin();
+            nt X = nt_input(NT_F32, 5, xs, x), R = nt_input(NT_F32, 5, ys, r), g;
+            nt_grad(nt_sum_all(nt_mul(nt_conv(X, Wt, nullptr, (int[]){1, 1, 1}, nullptr, 1), R)), 1, &Wt, &g);
+            nt_out(g, o[pass]);
+            nt_step_end();
+            nt_free_all();
+            unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_WG_MX");
+        }
+        nwc_set_backend(BK_CPU);
+        double mx = 0, err = 0;
+        for (int64_t i = 0; i < nw; i++) mx = fmax(mx, fabs(o[0][i])), err = fmax(err, fabs(o[0][i] - o[1][i]));
+        int nd = 0;
+        for (int pass = 2; pass < 4; pass++) nd += memcmp(o[1], o[pass], sizeof(float) * nw) != 0;
+        const double tol = m == 0 ? 1e-5 : 3e-2;   /* (bf16: g rounded) */
+        printf("  %s%s%s: error %.1e, %s run to run\n", mode[m][0], mode[m][1] ? " " : "", mode[m][1] ? mode[m][1] : "", err / mx, nd ? "DIFFERS" : "the same");
+        bad |= nd || !(err <= tol * mx);
+        for (int pass = 0; pass < 4; pass++) free(o[pass]);
+    }
+    free(x), free(r), free(w);
+    return bad;
+}
+static int test_conv_wg_det(void)
+{
+    const int r = test_conv_wg_determinism();
+    unsetenv("NWC_DCONV_ANY");
+    return r;
+}
+NWC_TEST_F(conv_wg_det, NWC_T_PLAIN);   /* (graphopt picks the GEMM form or the conv by timing, run to run) */

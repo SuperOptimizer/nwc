@@ -869,6 +869,7 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         k->tmacs = (double)dc[1] * (double)nwc_numel(wg ? t : t->in[1]) * (double)(dc[7] * dc[8] * dc[9]);
     }
     if (wg) k->gbx = expr(L, t->in[1], v + 5, 0);
+    k->nore = bd;   /* (plan.c: not recomputed) */
     if (wg || dph[0]) return;
     /* block sparsity (nt_sparse_begin): the mask's buffer, if it has one, row-major f32, and the conv's one user the masking MUL */
     if (mask_ok(L, t)) {
@@ -1365,6 +1366,87 @@ static void qst_kernel(lw *L, nt_node *t)
     k->dc[0] = t->a[0], k->dc[1] = t->a[2], k->dc[2] = C, k->dc[3] = S;
 }
 
+/* a QST kernel's channel sums (find_qsums) are deterministic: each tile of 32 positions stores its sums in a row of partials
+   [tiles][C] (stg 32: its own row, added once into zeroes), and a kernel after it sums the rows in order into the SUM's
+   buffer ([C], or [N][C] when the batch is kept: a batch entry's tiles are consecutive, its positions a multiple of 32).
+   They were added atomically, so a bias gradient's low bits changed from run to run. NWC_QSUM_ATOMIC=1: as before */
+static void qsum_partials(lw *L, int ki)
+{
+    const char *e = getenv("NWC_QSUM_ATOMIC");
+    if (e && strcmp(e, "0")) return;
+    jprog *p = L->p;
+    const int ss = p->k[ki].sts[0];
+    const int64_t nb = p->k[ki].shape[p->k[ki].rank - 1], PT = nwc_qst_tiles(&p->k[ki]) / nb, C = p->k[ki].dc[2], S = p->k[ki].dc[3];
+    const int64_t Nn = p->k[ki].stg[0] ? p->k[ki].shape[0] : 1, PTn = Nn > 1 ? S / 32 : PT;
+    if ((Nn > 1 && (S % 32 || PTn * Nn != PT)) || p->slot[ss].cl) return;
+    const int ps = new_slot(p, NT_F32, PT * C);
+    kern *q = &p->k[ki];
+    q->sts[0] = ps, q->stg[0] = 32;
+    for (int i = 0; i < q->p.n; i++)
+        if (q->p.x[i].k == X_LOAD && q->p.x[i].a == ss) q->p.x[i].a = ps;
+    kern *k = new_kern(L, ss);
+    xpool *x = &k->p;
+    k->kind = K_MAP, k->redop = R_SUM, k->rank = 2, k->nred = 1;
+    k->shape[0] = Nn, k->shape[1] = C, k->red[0] = PTn;
+    var_ext(k);
+    const int n = x_var(x, 0), c = x_var(x, 1), t = x_var(x, 2);
+    const int row = x_bin(x, B_ADD, x_bin(x, B_MUL, n, x_ci(x, PTn)), t);
+    k->root = x_load(x, ps, x_bin(x, B_ADD, x_bin(x, B_MUL, row, x_ci(x, C)), c));
+}
+
+/* a depthwise weight gradient (dw_setup, emit.c emit_dw) is deterministic: each tile stores its taps' sums in a row of partials
+   [tile][taps] (tiles batch entry, channel, then space), and a map after it sums a channel's rows in order (batch entries,
+   then tiles). They were added atomically. NWC_DW_ATOMIC=1: as before */
+int64_t nwc_cu_dw_tiles(const kern *k);
+static void dw_partials(lw *L, int ki)
+{
+    const char *e = getenv("NWC_DW_ATOMIC");
+    if (e && strcmp(e, "0")) return;
+    jprog *p = L->p;
+    const kern *d = &p->k[ki];
+    const int64_t N = d->dc[1], C = d->dc[2], NT = nwc_cu_dw_tiles(d), NS = NT / (N * C), T = d->dc[10] * d->dc[11] * d->dc[12];
+    const int out = d->out, ps = new_slot(p, NT_F32, NT * T);
+    p->k[ki].wpart = ps + 1;
+    x_load(&p->k[ki].p, ps, x_ci(&p->k[ki].p, 0));   /* (a parameter of the kernel) */
+    kern *k = new_kern(L, out);
+    xpool *x = &k->p;
+    k->kind = K_MAP, k->redop = R_SUM, k->rank = 2, k->nred = 1;
+    k->shape[0] = C, k->shape[1] = T, k->red[0] = N * NS;
+    var_ext(k);
+    const int c = x_var(x, 0), t = x_var(x, 1), r = x_var(x, 2);
+    const int n = x_bin(x, B_DIV, r, x_ci(x, NS)), sp = x_bin(x, B_MOD, r, x_ci(x, NS));
+    const int tile = x_bin(x, B_ADD, x_bin(x, B_MUL, x_bin(x, B_ADD, x_bin(x, B_MUL, n, x_ci(x, C)), c), x_ci(x, NS)), sp);
+    k->root = x_load(x, ps, x_bin(x, B_ADD, x_bin(x, B_MUL, tile, x_ci(x, T)), t));
+}
+
+/* a direct conv weight gradient split over chunks of voxels (conv_cu.c plan) is deterministic: each chunk stores its sums in
+   a row of partials [chunk][weights] (at most its default chunk count: a tuned variant with more is held to it), and a map
+   after it sums the rows in order. They were added atomically into the output. NWC_WG_ATOMIC=1: as before */
+static void conv_partials(lw *L, int ki)
+{
+    const char *e = getenv("NWC_WG_ATOMIC");
+    jprog *p = L->p;
+    const int out = p->k[ki].out;
+    if ((e && strcmp(e, "0")) || p->slot[out].cl || p->slot[out].dt != NT_F32) return;
+    const int64_t ch = nwc_conv_chunks(&p->k[ki]), W = p->slot[out].numel;
+    if (ch <= 1) return;
+    const int ps = new_slot(p, NT_F32, ch * W);
+    p->k[ki].wpart = ps + 1, p->k[ki].wpartn = (int)ch;
+    x_load(&p->k[ki].p, ps, x_ci(&p->k[ki].p, 0));   /* (a parameter of the kernel) */
+    kern *k = new_kern(L, out);
+    xpool *x = &k->p;
+    k->kind = K_MAP, k->redop = R_SUM, k->rank = 1, k->nred = 1;
+    k->shape[0] = W, k->red[0] = ch;
+    var_ext(k);
+    const int i = x_var(x, 0), r = x_var(x, 1);
+    k->root = x_load(x, ps, x_bin(x, B_ADD, x_bin(x, B_MUL, r, x_ci(x, W)), i));
+    if (ki + 2 < p->nk) {   /* right after the conv (a strided one's gather into W reads its output next) */
+        const kern s = *k;
+        memmove(&p->k[ki + 2], &p->k[ki + 1], (size_t)(p->nk - 2 - ki) * sizeof *p->k);
+        p->k[ki + 1] = s, L->k = &p->k[ki + 1];
+    }
+}
+
 /* attention: the operands' expressions at (batch entry, row, column); the batch entry split over the leading axes */
 static void attn_kernel(lw *L, nt_node *t)
 {
@@ -1796,6 +1878,53 @@ static void absorb(lw *L, int *mat, int nr, nt_node *const *roots)
     free(uo), free(ul), free(fill), free(into), free(cnt), free(root);
 }
 
+/* ---- the buffers a kernel touches ----
+   A kernel's arguments are its buffers, at most NWC_KSLOTS (jit.h). An elementwise tree over hundreds of tensors (a sum of
+   every parameter's gradient norm) would fuse into one kernel reading them all: its region (what it reads through nodes
+   without buffers, absorbed roots included) is cut by giving buffers to inner elementwise / movement nodes, each the largest
+   whose own region fits, until every kernel's does. Producers first, so a cut node's region is already final. */
+enum { KG_CAP = NWC_KSLOTS - 16 };   /* (room for extra outputs, statistics, an aux buffer) */
+static int kg_bound(const lw *L, const int *mat, const nt_node *a) { return is_leaf(a) || (mat[a->lix - 1] && !(L->absorb[a->lix - 1] & 1)); }
+static int kg_walk(const lw *L, const int *mat, int *seen, int mark, const nt_node *a, int top, int *in, int *nin)
+{
+    const int i = a->lix - 1;
+    if (seen[i] == mark) return 0;
+    seen[i] = mark;
+    if (!top && kg_bound(L, mat, a)) return 1;
+    if (in && !top) in[(*nin)++] = i;
+    int c = 0;
+    for (int k = 0; k < a->nin; k++) c += kg_walk(L, mat, seen, mark, a->in[k], 0, in, nin);
+    return c;
+}
+static int kg_cut_ok(const lw *L, const nt_node *x)
+{
+    const int i = x->lix - 1;
+    return ((is_elem(x->op) && !is_kernel_op(x)) || is_move(x->op)) && !is_qst(x) && !L->sq[i] && !L->ep[i] && !L->fq[i] && L->qsum[i] < 0;
+}
+static void kslot_guard(lw *L, int *mat)
+{
+    const int n = L->g.n;
+    int *seen = calloc((size_t)n, sizeof *seen), *in = malloc((size_t)n * sizeof *in), mark = 0;
+    for (int i = 0; i < n; i++) {
+        const nt_node *t = L->g.list[i];
+        if (is_leaf(t) || !mat[i] || (L->absorb[i] & 1) || L->ep[i] < 0) continue;
+        for (;;) {
+            int nin = 0;
+            if (kg_walk(L, mat, seen, ++mark, t, 1, in, &nin) <= KG_CAP) break;
+            int best = -1, bc = 1;
+            for (int j = 0; j < nin; j++) {
+                const nt_node *x = L->g.list[in[j]];
+                if (!kg_cut_ok(L, x)) continue;
+                const int c = kg_walk(L, mat, seen, ++mark, x, 1, nullptr, nullptr);
+                if (c <= KG_CAP && c > bc) best = in[j], bc = c;
+            }
+            if (best < 0) break;   /* (nothing to cut: nwc_kslots says so) */
+            mat[best] = 1, L->absorb[best] = 0;
+        }
+    }
+    free(seen), free(in);
+}
+
 /* a direct conv stages its operand's expression a few times an element, unrolled and branch free: a stencil in it (the
    27 shifted reads of a fused trilinear upsample) made a 48 -> 16 conv at 96^3 875x its floor. Such an operand gets a
    buffer (an elementwise kernel evaluates it once) */
@@ -2191,6 +2320,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     stage_guard(&L, mat);
     absorb(&L, mat, nr, roots);
     find_epis(&L, mat, nr, roots);
+    kslot_guard(&L, mat);
     /* slots: leaves in graph order (the binding order of every run), then the buffers */
     for (int i = 0; i < n; i++) {
         nt_node *t = L.g.list[i];
@@ -2213,7 +2343,14 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         const int q = L.qsum[i];
         if (q >= 0 && q < i) continue;   /* (a QST and the SUM it computes: built at the first of the two) */
         const int b = q >= 0 && L.g.list[i]->op == OP_SUM ? q : i;
-        if (L.slot[b] >= 0 && p->slot[L.slot[b]].kind == SB_TEMP && L.stat_of[b] < 0 && !(L.absorb[b] & 1) && L.ep[b] >= 0) build_kernel(&L, L.g.list[b], L.slot[b]);
+        if (L.slot[b] >= 0 && p->slot[L.slot[b]].kind == SB_TEMP && L.stat_of[b] < 0 && !(L.absorb[b] & 1) && L.ep[b] >= 0) {
+            const int nk0 = p->nk;
+            build_kernel(&L, L.g.list[b], L.slot[b]);
+            if (p->nk == nk0 + 1 && p->k[nk0].kind == K_QST && p->k[nk0].nst) qsum_partials(&L, nk0);
+            if (p->nk == nk0 + 1 && p->k[nk0].dw == 2) dw_partials(&L, nk0);
+            for (int j = nk0, n1 = p->nk; j < n1; j++)
+                if (p->k[j].kind == K_CONV && p->k[j].dc[0]) conv_partials(&L, j);
+        }
     }
     if (backend == BK_GPU)   /* a block reduction split over S blocks: their partial sums and counters, summed in a fixed order (emit.c) */
         for (int i = 0; i < p->nk; i++) {

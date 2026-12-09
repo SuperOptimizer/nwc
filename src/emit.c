@@ -702,7 +702,8 @@ static void emit_dw(sbuf *b, const jprog *p, int ki)
                 }
         sb(b, "        __syncthreads();\n");
         sb(b, "        if (threadIdx.x < %d) {\n            float s = 0.0f;\n            for (int w = 0; w < 8; w++) s += rs[w][threadIdx.x];\n", T);
-        sb(b, "            atomicAdd(&b%d[c * %d + threadIdx.x], s);\n        }\n    }\n}\n", k->out, T);
+        if (k->wpart) sb(b, "            b%d[tile * %d + threadIdx.x] = s;\n        }\n    }\n}\n", k->wpart - 1, T);
+        else sb(b, "            atomicAdd(&b%d[c * %d + threadIdx.x], s);\n        }\n    }\n}\n", k->out, T);
         return;
     }
     for (int z = 0; z < TZ; z++) sb(b, "        float a%d = 0.0f;\n", z);
@@ -1797,11 +1798,16 @@ static int ld_vec(const kern *k, const ldop *o, int root, int rvi, int64_t rext)
     if (!vgrp(&k->p, l->b, d, &c, &g) || c != 1 || g % 4) return 0;
     return w;
 }
+/* gridDim.y and .z stop at 65535: rows (m tiles) or batch x split beyond that and the whole grid is folded into x */
+static int gemm_fold(const kern *k, const gcfg *c)
+{
+    return (k->gm + c->bm - 1) / c->bm > 65535 || k->gb * c->split > 65535;
+}
 
 void nwc_gemm_grid(const kern *k, const gcfg *c, unsigned grid[3], unsigned block[3])
 {
     grid[0] = (unsigned)((k->gn + c->bn - 1) / c->bn), grid[1] = (unsigned)((k->gm + c->bm - 1) / c->bm), grid[2] = (unsigned)(k->gb * c->split);
-    if (k->gb * c->split > 65535) grid[0] *= grid[2], grid[2] = 1;   /* (gridDim.z stops at 65535: batch x split folded into x) */
+    if (gemm_fold(k, c)) grid[0] *= grid[1] * grid[2], grid[1] = grid[2] = 1;
     block[0] = c->prec == GP_F32 ? (unsigned)((c->bm / c->tm) * (c->bn / c->tn)) : (unsigned)(32 * c->tm * c->tn), block[1] = block[2] = 1;
 }
 
@@ -1864,9 +1870,12 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     {   /* split-K: blockIdx.z covers batch x split; each split a range of k in whole tiles */
         const int64_t chunk = ((k->gk + c->split - 1) / c->split + BK - 1) / BK * BK;
         const int64_t nx = (k->gn + BN - 1) / BN;
-        if (k->gb * c->split > 65535) sb(b, "    const int64_t bz = blockIdx.x / %lldll, bx = blockIdx.x %% %lldll;\n", (long long)nx, (long long)nx);
-        else sb(b, "    const int64_t bz = blockIdx.z, bx = blockIdx.x;\n");
-        sb(b, "    const int64_t v0 = bz / %d, m0 = (int64_t)blockIdx.y * %d, n0 = bx * %d;\n", c->split, BM, BN);
+        const int64_t ny = (k->gm + BM - 1) / BM;
+        if (gemm_fold(k, c))
+            sb(b, "    const int64_t bx = blockIdx.x %% %lldll, by = blockIdx.x / %lldll %% %lldll, bz = blockIdx.x / %lldll;\n", (long long)nx,
+               (long long)nx, (long long)ny, (long long)(nx * ny));
+        else sb(b, "    const int64_t bz = blockIdx.z, by = blockIdx.y, bx = blockIdx.x;\n");
+        sb(b, "    const int64_t v0 = bz / %d, m0 = by * %d, n0 = bx * %d;\n", c->split, BM, BN);
         sb(b, "    const int64_t kbeg = (int64_t)(bz %% %d) * %lldll, kend = kbeg + %lldll < %lldll ? kbeg + %lldll : %lldll;\n", c->split,
            (long long)chunk, (long long)chunk, (long long)k->gk, (long long)chunk, (long long)k->gk);
         if (k->gsym) sb(b, "    if (m0 >= n0 + %d) return;   /* (symmetric: below the diagonal, stored as the mirror) */\n", BN);

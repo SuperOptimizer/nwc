@@ -289,3 +289,36 @@ static int test_wg_mx(void)
     return bad;
 }
 NWC_TEST_F(wg_mx, NWC_T_QUICK);
+
+/* run to run, bit for bit: the bias gradient summed by the stored format's writer (find_qsums: per-tile partials summed in
+   order, no atomics) in a NWC_ACT=fp8 step on the GPU, three runs; the other gradients' run-to-run differences are reported */
+const char *mcuda_backend(void);
+static int test_qsum_determinism(void)
+{
+    if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU\n"), NWC_SKIP;
+    enum { N = 2, Ci = 32, C1 = 64, C2 = 32, D = 20 };
+    const int64_t V = (int64_t)D * (D + 1) * (D + 2), nin[4] = {N * Ci * V, C1 * Ci * 27, C2 * C1 * 27, N * C2 * V};
+    const int64_t tot = nin[3] + nin[1] + nin[2] + nin[0] + C1;
+    float *in[4], *o[3];
+    uint64_t h = 5;
+    for (int t = 0; t < 4; t++) {
+        in[t] = malloc(sizeof(float) * (size_t)nin[t]);
+        for (int64_t i = 0; i < nin[t]; i++) h = nwc_hash(h, (uint64_t)i), in[t][i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * (t == 0 ? 2 : 0.1));
+    }
+    setenv("NWC_ACT", "fp8", 1), setenv("NWC_GEMM", "f32", 1);   /* (f32: the stored gradient's own QST kernel sums it; bf16 the
+                                                                     data gradient's epilogue does, lower.c dg_epi) */
+    bias_net = 1, gn_net = 0;
+    for (int r = 0; r < 3; r++) o[r] = malloc(sizeof(float) * (size_t)tot), net(BK_GPU, N, Ci, C1, C2, D, in, o[r]);
+    bias_net = 0;
+    unsetenv("NWC_ACT"), unsetenv("NWC_GEMM");
+    nwc_set_backend(BK_CPU);
+    int64_t nb = 0, no = 0;
+    for (int r = 1; r < 3; r++)
+        for (int64_t i = 0; i < tot; i++)
+            if (memcmp(&o[0][i], &o[r][i], sizeof(float))) *(i >= tot - C1 ? &nb : &no) += 1;
+    printf("  bias gradient: %lld values differ between runs; the rest: %lld\n", (long long)nb, (long long)no);
+    for (int t = 0; t < 4; t++) free(in[t]);
+    for (int r = 0; r < 3; r++) free(o[r]);
+    return nb != 0;
+}
+NWC_TEST(qsum_determinism);

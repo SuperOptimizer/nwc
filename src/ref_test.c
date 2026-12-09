@@ -1,3 +1,4 @@
+#include <stdlib.h>
 /* The reference interpreter against hand-computed values and against itself by independent routes. */
 #include <math.h>
 #include <stdio.h>

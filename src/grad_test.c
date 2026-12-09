@@ -1,3 +1,4 @@
+#include <stdlib.h>
 /* nt_grad against central finite differences, in double, for every differentiable op and the library's composites. */
 #include <math.h>
 #include <stdio.h>

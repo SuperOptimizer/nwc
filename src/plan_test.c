@@ -57,6 +57,9 @@ static double maxrel(const float *a, const float *b, int64_t n)
 
 static int test_plan_budget(void)
 {
+    /* (the chunked weight gradients' partials, lower.c conv_partials: 0.44 MB live for a kernel and its sum, which no remedy
+       shrinks, more than these small budgets leave; the atomic form here, the environment restored after the test) */
+    setenv("NWC_WG_ATOMIC", "1", 1);
     if (env_backend() == BK_REF) return NWC_SKIP;
     for (int i = 0; i < NL; i++) {
         char nm[3][16];
@@ -107,6 +110,9 @@ NWC_TEST_F(plan_budget, NWC_T_QUICK);
    The CPU has no automatic budget. */
 static int test_plan_auto(void)
 {
+    /* (the chunked weight gradients' partials, lower.c conv_partials: 0.44 MB live for a kernel and its sum, which no remedy
+       shrinks, more than these small budgets leave; the atomic form here, the environment restored after the test) */
+    setenv("NWC_WG_ATOMIC", "1", 1);
     const int bk = env_backend();
     if (bk == BK_REF) return NWC_SKIP;
     for (int i = 0; i < NL; i++) {

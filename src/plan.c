@@ -72,6 +72,7 @@ int64_t nwc_persist_bytes(void)
     return b;
 }
 
+enum { PL_SCORE = 64, PL_TOP = 8 };   /* candidates scored an iteration (the largest), best kept */
 static size_t al(size_t b) { return (b + 255) & ~(size_t)255; }
 static double T(int i) { return 1000.0 * i + 500; }
 
@@ -380,6 +381,7 @@ void nwc_plan(jprog *p)
         for (int j = 0; j < k->nst; j++) multi[k->sts[j]] = 1;
         if (k->shs1) multi[k->shs1 - 1] = 1;
         if (k->part) multi[k->part - 1] = 1;
+        if (k->wpart) multi[k->wpart - 1] = 1;
         if (k->ar) multi[k->out] = 1;   /* (an all-reduced gradient: neither recomputed nor moved) */
         if (k->hm > 1) multi[k->out] = 1;   /* (lower.c hfuse: its members' outputs are among its buffers) */
         c.kt[i] = k->rbytes / bw + k->rmacs / mac + 3e-6;
@@ -403,7 +405,7 @@ void nwc_plan(jprog *p)
         if (best < 0) continue;
         q->lastb = c.use[s][best], q->cut = c.use[s][best + 1];
         const kern *w = &p->k[c.writer[s]];
-        if (w->kind == K_CONVW) continue;
+        if (w->kind == K_CONVW || w->nore) continue;
         c.cand[s] = 1;
         int sl[256];
         const int n = nwc_kslots(p, w, sl);
@@ -423,17 +425,19 @@ void nwc_plan(jprog *p)
     /* (the budget: the program's, else on the GPU the device's free memory; data-parallel replicas cannot offload: dp.c) */
     const int autob = budget && !vram_is_set() && gpu;
     const int allow_off = (!pm || strcmp(pm, "recompute")) && !(autob && nt_devices() > 1);
-    int nre = 0, noff = 0;
+    int nre = 0, noff = 0, nit = 0, ncand = 0;
+    for (int s = 0; s < ns; s++) ncand += c.cand[s];
     double extra = 0;
     size_t arena = packed(&c, v);
     sv *w = malloc(((size_t)ns + 1) * sizeof *w), *v0 = malloc(((size_t)ns + 1) * sizeof *v0);
     memcpy(v0, v, (size_t)ns * sizeof *v);
-    const double t0 = now_s();
+    double t0 = now_s(), ta = t0;
+    int *sc = malloc(((size_t)ns + 1) * sizeof *sc);
     /* (a greedy mix of both remedies can stall above the budget, its recomputations keeping inputs live: then offload alone) */
     for (int attempt = 0; attempt < 2 && budget && target0 > 0 && (double)arena > target0; attempt++) {
         if (attempt) {
             if (!allow_re || !allow_off) break;
-            allow_re = 0, nre = noff = 0, extra = 0;
+            allow_re = 0, nre = noff = 0, extra = 0, ta = now_s();
             memcpy(v, v0, (size_t)ns * sizeof *v);
         }
         double target = target0;
@@ -442,16 +446,26 @@ void nwc_plan(jprog *p)
                 double ex0, tpk = 0;
                 const double pk0 = peak(&c, v, target, &ex0, E, &tpk);
                 if (pk0 <= target) break;
-                double bs = 0, bc = 0;
-                int bsl = -1, bm = 0;
                 /* scored: the candidates whose gap (freed between their last use before it and the next use) spans the peak, the
-                   only ones that can lower it; all of them when none does. (Scoring every candidate, a full peak() each, is
-                   cubic in the slots: hours on a training step of thousands of buffers.) */
-                int span = 0;
+                   only ones that can lower it; all of them when none does; of those the PL_SCORE largest. (Scoring every
+                   candidate, a full peak() each, is cubic in the slots: hours on a training step of thousands of buffers; scoring
+                   all 2000 spanning ones of dinovol_vit's step took 1.5 s an iteration, and the minute ran out before it fit.) */
+                int span = 0, nsc = 0;
                 for (int s = 0; s < ns; s++) span |= c.cand[s] && !v[s].mode && T(v[s].lastb) < tpk && tpk < T(v[s].cut);
-                for (int s = 0; s < ns; s++) {
-                    if (!c.cand[s] || v[s].mode) continue;
-                    if (span && !(T(v[s].lastb) < tpk && tpk < T(v[s].cut))) continue;
+                for (int s = 0; s < ns; s++)
+                    if (c.cand[s] && !v[s].mode && (!span || (T(v[s].lastb) < tpk && tpk < T(v[s].cut)))) sc[nsc++] = s;
+                if (nsc > PL_SCORE) {   /* (the PL_SCORE largest first: a partial selection) */
+                    for (int i = 0; i < PL_SCORE; i++)
+                        for (int j = i + 1; j < nsc; j++)
+                            if (c.bytes[sc[j]] > c.bytes[sc[i]]) { const int x = sc[i]; sc[i] = sc[j], sc[j] = x; }
+                    nsc = PL_SCORE;
+                }
+                /* the PL_TOP best by gain per second: the best applied, and while the peak is still far over the target the next
+                   ones too (their gains, each scored alone, roughly add while the peak stays where it was) */
+                double bs[PL_TOP], bc[PL_TOP];
+                int bsl[PL_TOP], bm[PL_TOP], nb = 0;
+                for (int q = 0; q < nsc; q++) {
+                    const int s = sc[q];
                     for (int m = PM_RE; m <= PM_OFF; m++) {
                         if ((m == PM_RE && !allow_re) || (m == PM_OFF && !allow_off)) continue;
                         memcpy(w, v, (size_t)ns * sizeof *w);
@@ -460,18 +474,28 @@ void nwc_plan(jprog *p)
                         const double pk1 = peak(&c, w, target, &ex1, E, nullptr);
                         const double gain = (pk0 - pk1) + 0.5 * (ex0 - ex1);
                         const double cost = m == PM_RE ? c.kt[c.writer[s]] : 2.0 * (double)c.bytes[s] / c.bw_pcie;
-                        if (gain > 0 && gain / cost > bs) bs = gain / cost, bsl = s, bm = m, bc = cost;
+                        if (gain <= 0) continue;
+                        int j = nb < PL_TOP ? nb++ : PL_TOP;
+                        if (j == PL_TOP && gain / cost <= bs[PL_TOP - 1]) continue;
+                        if (j == PL_TOP) j = PL_TOP - 1;
+                        for (; j > 0 && bs[j - 1] < gain / cost; j--) bs[j] = bs[j - 1], bc[j] = bc[j - 1], bsl[j] = bsl[j - 1], bm[j] = bm[j - 1];
+                        bs[j] = gain / cost, bc[j] = cost, bsl[j] = s, bm[j] = m;
                     }
                 }
-                if (bsl < 0 || now_s() - t0 > 60) break;
-                apply(&c, v, bsl, bm);
-                extra += bc;
-                if (bm == PM_RE) nre++;
-                else noff++;
+                nit++;
+                double freed = 0;
+                for (int j = 0; j < nb; j++) {
+                    if (v[bsl[j]].mode || (j && freed + (double)c.bytes[bsl[j]] > 0.5 * (pk0 - target))) continue;
+                    apply(&c, v, bsl[j], bm[j]);
+                    freed += (double)c.bytes[bsl[j]], extra += bc[j];
+                    if (bm[j] == PM_RE) nre++;
+                    else noff++;
+                }
+                if (!nb || now_s() - ta > 60) break;
             }
             arena = packed(&c, v);
             target -= (double)arena - peak(&c, v, 0, nullptr, E, nullptr);   /* fragmentation: aim lower */
-            if (now_s() - t0 > 20) break;
+            if (now_s() - ta > 60) break;
         }
     }
     if (nre + noff) rewrite(&c, v);
@@ -502,11 +526,12 @@ void nwc_plan(jprog *p)
     }
     if (getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0"))
         fprintf(stderr, "nwc plan: %d kernels, buffers %.1f MB, live peak %.1f MB, arena %.1f MB (budget %.1f MB%s less %.1f MB parameters): "
-                        "%d recomputed, %d offloaded (%.1f MB host), +%.2f ms estimated\n",
-                nk, naive / 1e6, live / 1e6, p->arena_bytes / 1e6, budget / 1e6, autob ? " free" : "", nwc_persist_bytes() / 1e6, nre, noff, p->host_bytes / 1e6, extra * 1e3);
+                        "%d recomputed, %d offloaded (%.1f MB host), +%.2f ms estimated; %d candidates, %d rounds, %.1f s\n",
+                nk, naive / 1e6, live / 1e6, p->arena_bytes / 1e6, budget / 1e6, autob ? " free" : "", nwc_persist_bytes() / 1e6, nre, noff, p->host_bytes / 1e6, extra * 1e3,
+                ncand, nit, now_s() - t0);
     for (int s = 0; s < ns; s++) free(c.use[s]), free(c.in[s]);
     free(c.inarena), free(c.pinned), free(c.cand), free(c.bytes), free(c.writer), free(c.use), free(c.nuse), free(c.in), free(c.nin), free(c.kt);
-    free(multi), free(isroot), free(v), free(v0), free(w), free(E);
+    free(multi), free(isroot), free(v), free(v0), free(w), free(E), free(sc);
 }
 
 #include <time.h>
