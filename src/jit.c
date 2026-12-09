@@ -1113,7 +1113,7 @@ static void build(jprog *p)
         for (int q = 0; q < np; q++)
             for (int i = k0[q]; i < k0[q + 1]; i++) p->kmod[i] = mods[q];
         free(mods), free(k0);
-        if (p->arena_bytes && pool.n && !pool.own) {   /* (the workers' contexts take GPU memory: closed when the arena needs it) */
+        if (p->arena_bytes && pool.n) {   /* (the workers' contexts take GPU memory - own SASS workers too, cold mednext ran out without this: closed when the arena needs it) */
             size_t fr = 0, tot = 0;
             if (cudaMemGetInfo(&fr, &tot) || (double)fr < (double)p->arena_bytes + 5e8) pool_close();
         }
