@@ -32,17 +32,17 @@ static nt bottleneck(nt x, const char *pre, int64_t planes, int stride, int down
     return nt_relu(nt_add(o, r));
 }
 /* the ResNet3D encoder (Bottleneck, layers[4], widths 64 128 256 512) shared with the other ResNet3D lanes: the four levels */
-static void resnet3d(nt x, const char *pre, const int *layers, nt *f)
+static void resnet3d(nt x, const char *pre, const int *layers, int64_t width, nt *f)
 {
     char nm[96];
     snprintf(nm, sizeof nm, "%s.conv1", pre);
-    nt y = ink_conv(x, nm, 64, (int[]){7, 7, 7}, (int[]){1, 2, 2}, (int[]){3, 3, 3}, 0);
+    nt y = ink_conv(x, nm, width, (int[]){7, 7, 7}, (int[]){1, 2, 2}, (int[]){3, 3, 3}, 0);
     snprintf(nm, sizeof nm, "%s.bn1", pre);
     y = nt_relu(ink_bn(y, nm, 1e-5));
     y = nt_max_pool(y, (int[]){1, 3, 3}, (int[]){1, 2, 2}, (int[]){0, 1, 1});
-    int64_t in = 64;
+    int64_t in = width;
     for (int l = 0; l < 4; l++) {
-        const int64_t planes = 64 << l;
+        const int64_t planes = width << l;
         for (int b = 0; b < layers[l]; b++) {
             snprintf(nm, sizeof nm, "%s.layer%d.%d", pre, l + 1, b);
             const int s = b == 0 && l > 0 ? 2 : 1;
@@ -52,13 +52,16 @@ static void resnet3d(nt x, const char *pre, const int *layers, nt *f)
         f[l] = y;
     }
 }
+/* arch: {layers 1..4, width, upsample depth, upsample side}; default {3, 4, 6, 3, 64, 96, 256} */
+static const int ARCH[7] = {3, 4, 6, 3, 64, 96, 256};
 static nt forward(ink_model *m, nt x)
 {
-    const int64_t B = nt_dim(x, 0);
+    const int64_t B = nt_dim(x, 0), T = nt_dim(x, -1);
+    const int *a = m->p->arch ? m->p->arch : ARCH;
     nt y = nt_group_norm(x, 1, ink_P1(1, -1, "normalization.weight"), ink_P1(1, 0, "normalization.bias"), 1e-5);   /* InstanceNorm3d(1) */
-    y = nt_upsample_linear(y, (int64_t[]){96, 256, 256}, 0);
+    if (a[5] != nt_dim(x, 2) || a[6] != T) y = nt_upsample_linear(y, (int64_t[]){a[5], a[6], a[6]}, 0);
     nt f[4];
-    resnet3d(y, "backbone", (int[]){3, 4, 6, 3}, f);
+    resnet3d(y, "backbone", a, a[4], f);
     for (int l = 0; l < 4; l++) f[l] = nt_amax(f[l], 1u << 2, 0);   /* max over depth */
     for (int i = 3; i > 0; i--) {
         nt up = nt_upsample_linear(f[i], (int64_t[]){2 * nt_dim(f[i], 2), 2 * nt_dim(f[i], 3)}, 0);
@@ -67,9 +70,9 @@ static nt forward(ink_model *m, nt x)
         snprintf(a, sizeof a, "decoder.convs.%d.0", i - 1), snprintf(b, sizeof b, "decoder.convs.%d.1", i - 1);
         f[i - 1] = nt_relu(ink_bn(ink_conv(c, a, nt_dim(f[i - 1], 1), (int[]){3, 3}, nullptr, (int[]){1, 1}, 0), b, 1e-5));
     }
-    nt lg = ink_conv(f[0], "decoder.logit", 1, (int[]){1, 1}, nullptr, nullptr, 1);
-    (void)m;
-    return ink_rs(nt_sigmoid(lg), 3, B, nt_dim(lg, 2), nt_dim(lg, 3));
+    nt pr = nt_sigmoid(ink_conv(f[0], "decoder.logit", 1, (int[]){1, 1}, nullptr, nullptr, 1));
+    if (nt_dim(pr, 2) != T) pr = nt_upsample_linear(pr, (int64_t[]){T, T}, 0);   /* predict_stack: bilinear to the tile */
+    return ink_rs(pr, 3, B, T, T);
 }
 
 /* cv2.getStructuringElement(MORPH_ELLIPSE, (7, 7)) */

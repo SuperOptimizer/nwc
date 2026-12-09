@@ -147,6 +147,40 @@ nt ink_rs(nt x, int rank, ...)
     return nt_reshape(x, rank, s);
 }
 
+/* ---- synthetic weights (the tests'; scripts/inksdk_fixture.py sets the PyTorch model the same way) ---- */
+double ink_synth(const char *name, int64_t i)
+{
+    uint32_t h = 2166136261u;
+    for (const char *c = name; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;
+    uint32_t x = h + (uint32_t)((uint64_t)i * 2654435761u);
+    x ^= x >> 16, x *= 0x45d9f3bu, x ^= x >> 16, x *= 0x45d9f3bu, x ^= x >> 16;
+    return x / 4294967296.0;
+}
+static int ends(const char *s, const char *t)
+{
+    const size_t a = strlen(s), b = strlen(t);
+    return a >= b && !strcmp(s + a - b, t);
+}
+void ink_model_synth(ink_model *m)
+{
+    for (int k = 0; k < NREG; k++) {
+        const char *nm = REG[k].name;
+        if (ends(nm, ".inv_freqs") || ends(nm, ".scales")) continue;   /* architecture constants */
+        nt p = REG[k].p;
+        const int64_t n = nt_numel(p), r = nt_rank(p), fan = r >= 2 ? n / nt_dim(p, 0) : 1;
+        float *v = malloc(sizeof(float) * (size_t)n);
+        for (int64_t i = 0; i < n; i++) {
+            const double u = ink_synth(nm, i), s = 2 * u - 1;
+            v[i] = (float)(ends(nm, ".running_var") ? 0.5 + u : ends(nm, ".running_mean") ? 0.2 * s
+                           : r >= 2 ? s * sqrt(3.0 / (double)fan) : r == 1 && ends(nm, ".weight") ? 1 + 0.2 * s
+                           : ends(nm, ".bias") ? 0.1 * s : 0.5 * s);
+        }
+        nt_param_set(p, v);
+        free(v);
+    }
+    if (OPS[m->p->fam]->loaded) OPS[m->p->fam]->loaded(m);
+}
+
 /* ---- models ---- */
 static int is_safetensors(const char *path)
 {

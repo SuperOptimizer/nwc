@@ -16,7 +16,9 @@
 #include <string.h>
 #include "ink_int.h"
 
-enum { DIM = 512, HD = 64, NF = 26, NP = 16, PS = 16 };
+enum { NF = 26, NP = 16, PS = 16 };
+typedef struct { int dim, depth, heads, hd; } cfg_t;   /* arch: {dim, depth, heads, dim_head}; default 512, profile, profile, 64 */
+#define C(m) ((cfg_t *)(m)->cfg)
 
 static nt rot2(nt t)   /* rotate_every_two: (x0, x1) pairs -> (-x1, x0) */
 {
@@ -32,7 +34,7 @@ static nt rot2(nt t)   /* rotate_every_two: (x0, x1) pairs -> (-x1, x0) */
 /* one divided-attention part: x [B][1 + F N][DIM]; time: sequences over the F frames of each patch, else over the N patches */
 static nt attn(ink_model *m, nt x, int L, int part, int time, nt sn, nt cs)
 {
-    const int H = m->p->b;
+    const int H = C(m)->heads, HD = C(m)->hd, DIM = C(m)->dim;
     const int64_t B = nt_dim(x, 0), I = (int64_t)H * HD;
     char pre[64];
     snprintf(pre, sizeof pre, "backbone.layers.%d.%d", L, part);
@@ -70,6 +72,7 @@ static nt attn(ink_model *m, nt x, int L, int part, int time, nt sn, nt cs)
 static nt forward(ink_model *m, nt x)
 {
     const int64_t B = nt_dim(x, 0);
+    const int HD = C(m)->hd, DIM = C(m)->dim;
     const float *tab = m->tab;   /* frame sin, cos [26][64]; patch sin, cos [16][64] */
     nt fs = nt_input(NT_F32, 2, (int64_t[]){NF, HD}, tab), fc = nt_input(NT_F32, 2, (int64_t[]){NF, HD}, tab + NF * HD);
     nt ps = nt_input(NT_F32, 2, (int64_t[]){NP, HD}, tab + 2 * NF * HD), pc = nt_input(NT_F32, 2, (int64_t[]){NP, HD}, tab + 2 * NF * HD + NP * HD);
@@ -81,7 +84,7 @@ static nt forward(ink_model *m, nt x)
     t = ink_cat2(nt_expand(nt_reshape(cls, 3, (int64_t[]){1, 1, DIM}), 3, (int64_t[]){B, 1, DIM}), t, 1);
     ink_P(1, (int64_t[]){HD / 2}, 0, 1, "backbone.frame_rot_emb.inv_freqs");
     ink_P(1, (int64_t[]){HD / 4}, 0, 1, "backbone.image_rot_emb.scales");
-    for (int L = 0; L < m->p->a; L++) {
+    for (int L = 0; L < C(m)->depth; L++) {
         t = attn(m, t, L, 0, 1, fs, fc);
         t = attn(m, t, L, 1, 0, ps, pc);
         char nm[96];
@@ -102,6 +105,7 @@ static nt forward(ink_model *m, nt x)
 /* the rotary tables from the buffers, in f32 as torch computes them (timesformer_pytorch/rotary.py) */
 static void tables(ink_model *m)
 {
+    const int HD = C(m)->hd;
     float invf[HD / 2], sc[HD / 4];
     nt a = ink_find("backbone.frame_rot_emb.inv_freqs"), b = ink_find("backbone.image_rot_emb.scales");
     nt_param_get(a, invf), nt_param_get(b, sc);
@@ -124,6 +128,7 @@ static void tables(ink_model *m)
 }
 static void loaded(ink_model *m)
 {
+    const int HD = C(m)->hd;
     float invf[HD / 2], sc[HD / 4];
     nt a = ink_find("backbone.frame_rot_emb.inv_freqs"), b = ink_find("backbone.image_rot_emb.scales");
     nt_param_get(a, invf), nt_param_get(b, sc);
@@ -137,7 +142,10 @@ static void loaded(ink_model *m)
 static int open(ink_model *m, const char *ckpt)
 {
     (void)ckpt;
-    m->tab = calloc((size_t)(2 * NF * HD + 2 * NP * HD), sizeof(float));
+    const int *a = m->p->arch;
+    cfg_t *c = m->cfg = malloc(sizeof(cfg_t));
+    *c = a ? (cfg_t){a[0], a[1], a[2], a[3]} : (cfg_t){512, m->p->a, m->p->b, 64};
+    m->tab = calloc((size_t)(2 * NF * c->hd + 2 * NP * c->hd), sizeof(float));
     return 0;
 }
 

@@ -23,6 +23,7 @@ typedef struct {
     double um;              /* the scale the profile expects */
     int depth, tile, stride, batch, direction;
     int a, b;               /* family-specific: timesformer depth, heads; hecate 24 / 96 (2.4 / 9.6 um) */
+    const int *arch;        /* null: the profile's network; else a family's shrunk variant (tests; lib/ink_<family>.c) */
 } ink_profile;
 
 extern const ink_profile ink_profiles[];
@@ -37,6 +38,10 @@ typedef struct ink_model ink_model;
 ink_model *ink_model_open(const ink_profile *, const char *ckpt, int batch);
 void ink_model_free(ink_model *);
 int64_t ink_model_nparams(const ink_model *);
+/* every tensor set from its name (the tests' weights, as scripts/inksdk_fixture.py sets the PyTorch model's): value i of
+   tensor `name` is ink_synth(name, i) scaled by the tensor's role (below); architecture constants (rotary tables) kept */
+void ink_model_synth(ink_model *);
+double ink_synth(const char *name, int64_t i);   /* in [0, 1): a hash of the name and the index */
 int ink_model_batch(const ink_model *);
 /* the net on one batch of prepared tiles x [batch][1][depth][tile][tile] (the profile's normalisation applied): per-pixel
    probabilities [batch][tile][tile] (the sigmoid of the logits, brought to the tile as the SDK does) */
