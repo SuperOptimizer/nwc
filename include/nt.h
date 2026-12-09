@@ -38,6 +38,11 @@ typedef struct nt_node *nt;
 /* ---- steps ---- */
 void nt_step_begin(void);
 void nt_step_end(void);    /* realises every nt_out and nt_assign of the step, then frees the step's tensors */
+/* as nt_step_end, but on the GPU returns once the step is launched (its kernels run while the host builds the next step):
+   its nt_out values land in their dst at the next step's end, a parameter read or nt_sync(). Elsewhere (CPU, a host read
+   in the step, replicas) the same as nt_step_end */
+void nt_step_end_async(void);
+void nt_sync(void);        /* waits for a step in flight and delivers its nt_out values */
 void nt_free_all(void);    /* frees everything, parameters included */
 
 /* ---- leaves ---- */

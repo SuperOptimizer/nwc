@@ -204,12 +204,12 @@ static char *cu_source(const jprog *p, int pi)
     snprintf(pfx, sizeof pfx, "p%d_", pi);
     while ((g = strstr(s, "__global__"))) {
         const char *q = g + 10;
-        for (;; q++) {   /* the kernel's name: " k<digits>(" */
+        for (;; q++) {   /* the kernel's name: " k<digits>(" or " k<digits>_f(" (conv_cu.c stats_fin) */
             if (!*q) break;
             if (*q == 'k' && (q[-1] == ' ' || q[-1] == '\t') && q[1] >= '0' && q[1] <= '9') {
                 const char *d = q + 1;
                 while (*d >= '0' && *d <= '9') d++;
-                if (*d == '(') break;
+                if (*d == '(' || !strncmp(d, "_f(", 3)) break;
             }
         }
         if (!*q) break;
@@ -224,6 +224,11 @@ static char *cu_source(const jprog *p, int pi)
         const glaunch *l = &p->plan[i];
         sp(&b, "    case %d: p%d_k%d<<<dim3(g[0], g[1], g[2]), dim3(b[0], b[1], b[2]), shm, (cudaStream_t)stream>>>(", i, pi, i);
         for (int a = 0; a < l->ns; a++) sp(&b, "%sB[%d]", a ? ", " : "", l->sl[a]);
+        if (l->fname) {   /* (its finish after it: conv_cu.c stats_fin, emit.c emit_cu_gemm_fin) */
+            sp(&b, ");\n        p%d_k%d_f<<<dim3(%u, %u, %u), dim3(%u, %u, %u), 0, (cudaStream_t)stream>>>(", pi, i, l->fgrid[0], l->fgrid[1], l->fgrid[2],
+               l->fblock[0], l->fblock[1], l->fblock[2]);
+            for (int a = 0; a < l->ns; a++) sp(&b, "%sB[%d]", a ? ", " : "", l->sl[a]);
+        }
         sp(&b, "); break;\n");
     }
     sp(&b, "    default: break;\n    }\n}\n");

@@ -72,6 +72,8 @@ typedef struct {
     /* GEMM: out[O(b, m, n)] = sum over k of A(b, m, k) B(b, k, n); variables 0 b, 1 m, 2 n, 3 k */
     int64_t gb, gm, gn, gk;
     int ga, gbx, gout;
+    int gsym;                         /* GEMM (GPU): the product symmetric (X X^T, or A A of such an A): the tiles below the diagonal
+                                         skipped, the others also storing their mirror where it falls in a skipped tile */
     /* CONV (conv_cu.c, the GPU's direct conv): dc the geometry; ga the input X(v0 n, v1 ci, v2 z, v3 y, v4 x), wgrad gbx the
        output gradient g(v5 n, v6 co, v7..v9 z y x), forward form aux the packed weights a CONVW kernel (root: Wt(v0 co, v1 ci,
        v2..v4 taps)) writes */
@@ -144,6 +146,8 @@ typedef struct {
     int s2d;        /* CONV: its input a space-to-depth (lower.c s2d_x), never a plain load of a buffer */
     double tmacs;   /* CONV: the multiply-adds of the conv it stands for, when it does more (a space-to-depth's zero taps) */
     int rbf;
+    int hm, *hsl;                     /* GPU, a map: hm > 1 the kernels of hm identical maps fused horizontally (lower.c hfuse), member m
+                                         at blockIdx.y m; hsl their buffers, member-major, in the order of the leader's (nwc_kslots) */
 } kern;
 
 /* a GEMM schedule (emit.c): the GPU tile and the instruction it computes with */
@@ -173,6 +177,8 @@ typedef struct glaunch {
     int ns, *sl;             /* the slots of the arguments */
     int zero;                /* slot to clear first, or -1 */
     size_t zbytes;
+    const char *fname;       /* a kernel to run after it on the same buffers (conv_cu.c stats_fin, emit.c emit_cu_gemm_fin), or null */
+    unsigned fgrid[3], fblock[3];   /* its launch shape */
 } glaunch;
 /* plan.c: a copy between the arena and host memory before kernel `at` (dir 0 down, 1 up) */
 typedef struct { int at, dir, slot; size_t hoff, bytes; } jxfer;
@@ -239,7 +245,8 @@ int64_t nwc_cu_tmap_tiles(const kern *, int vo, int vi);        /* its blocks */
 int64_t nwc_cu_dw_tiles(const kern *);                          /* a depthwise conv's blocks (emit.c emit_dw) */
 int64_t nwc_ieval(const xpool *, int e, const int64_t *v);     /* an integer expression at the variables v (0 where it cannot) */
 int nwc_first_load(const xpool *, int e, int depth);           /* the first buffer load under e, -1 if none */
-int nwc_cu_split(const jprog *, const kern *);   /* blocks per output of a split block reduction */
+int nwc_cu_split(const jprog *, const kern *);
+char *nwc_emit_cu_one(const jprog *, int ki);   /* one kernel's CUDA source, without the prelude */   /* blocks per output of a split block reduction */
 int64_t nwc_qst_tiles(const kern *);              /* QST on the GPU: its blocks, 32 positions of one channel block each */
 
 /* conv_cu.c: the direct conv kernels (CONV, CONVW) as CUDA C, their launch shape (zero: the runtime zeroes the output
@@ -250,9 +257,11 @@ int nwc_conv_variant(const kern *, const int dv[NWC_DV], char *sig, size_t n);  
 int nwc_conv_wino(const kern *);                                  /* CONV: its plan is Winograd F(2,3) */
 void nwc_conv_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem, int *zero);
 void nwc_conv_desc(const kern *, char *buf, size_t n);
+int nwc_conv_fin(const kern *);   /* its statistics finished by a kernel of their own after it, k<i>_f (glaunch fname) */
 int64_t nwc_conv_wgq_bytes(const kern *);   /* the mxf4 weight gradient's CONVW: its rounded operands' bytes */
 int nwc_sms(void);   /* the device's SMs (conv_cu.c) */
 int64_t nwc_gemm_tiles(const kern *, const gcfg *);   /* a GEMM's output tiles under a schedule (emit.c) */
+int nwc_gemm_fin(const kern *, const gcfg *);         /* split-K, deterministic: its sums by a kernel after it, k<i>_f */
 int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weights' elements and type */
 /* attn_cu.c: the flash-attention kernels on the tensor cores (NWC_GEMM=bf16), their launch shape */
 int nwc_attn_tc(const kern *);                                  /* 0: the scalar kernel of emit.c */

@@ -1226,6 +1226,20 @@ static int mm_bcast(const nt_node *a, int R)
         if (a->in[0]->shape[d] != 1) return 0;
     return 1;
 }
+/* a matmul whose result is symmetric: X X^T (B a transpose of the last two axes of A itself), or A A with A such a product */
+static int mm_sym(const nt_node *t)
+{
+    const int R = t->rank;
+    if (t->op != OP_MATMUL || t->shape[R - 2] != t->shape[R - 1]) return 0;
+    const nt_node *a = t->in[0], *b = t->in[1];
+    if (b->op == OP_PERMUTE && b->in[0] == a) {
+        for (int d = 0; d < R - 2; d++)
+            if (b->a[d] != d) return 0;
+        return b->a[R - 2] == R - 1 && b->a[R - 1] == R - 2;
+    }
+    return a == b && mm_sym(a);
+}
+
 static void gemm_kernel(lw *L, nt_node *t)
 {
     kern *k = L->k;
@@ -1242,6 +1256,8 @@ static void gemm_kernel(lw *L, nt_node *t)
             if (mm_bcast(t->in[1], R)) fold = 1, k->gm *= k->gb, k->gb = 1;
             else if (mm_bcast(t->in[0], R)) fold = 2, k->gn *= k->gb, k->gb = 1;
         }
+        const char *es = getenv("NWC_GEMM_SYM");
+        k->gsym = gpu && !fold && mm_sym(t) && !(es && !strcmp(es, "0"));
     } else {
         const int nd = t->cv[10], G = t->cv[9];
         const nt_node *W = t->op == OP_CONV_BWD_WEIGHT ? t : t->in[1];
@@ -1938,6 +1954,137 @@ static void kdump(const jprog *p)
     free(s);
 }
 
+/* ---- horizontal fusion (GPU): maps whose kernels are the same text but for their buffers, and independent of each other
+   (a parameter's optimiser step and the same-shaped ones of the others: foreach), run as one launch, member m at blockIdx.y m.
+   A later kernel joins an earlier one's launch when nothing in between writes what it reads or touches what it writes, nor
+   does a member already there. Only maps of at most 4 MB of buffers; not maps whose outputs are cleared first (split
+   reductions), nor 2D or 3D grids. NWC_HFUSE=0: off ---- */
+enum { HF_MAXM = 32, HF_MAXS = 192 };
+typedef struct { char *sig; uint64_t h; int no, *sl; int nr, nw, *rd, *wr; } hfk;
+static int hf_id(char c) { return c == '_' || (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z'); }
+/* the text with each buffer b<slot> of the body renamed by its order of appearance; sl the slots in that order */
+static char *hf_norm(const jprog *p, const char *src, int **slp, int *nop)
+{
+    const char *body = strstr(src, ") {\n");
+    if (!body || strstr(src, "blockIdx.y") || strstr(src, "blockIdx.z") || strstr(src, "gridDim.y") || strstr(src, "gridDim.z")) return nullptr;
+    size_t cap = strlen(body) + 64 * 8 + 1, n = 0;
+    char *o = malloc(cap);
+    int *sl = malloc(sizeof *sl * 260), no = 0;
+    for (const char *q = body; *q;) {
+        if (*q == 'b' && (q == body || !hf_id(q[-1])) && q[1] >= '0' && q[1] <= '9') {
+            char *e;
+            const long v = strtol(q + 1, &e, 10);
+            if (!hf_id(*e)) {
+                int i = 0;
+                while (i < no && sl[i] != v) i++;
+                if (i == no) {
+                    if (no == 256) { free(o), free(sl); return nullptr; }
+                    sl[no++] = (int)v;
+                }
+                if (n + 32 > cap) o = realloc(o, cap *= 2);
+                n += (size_t)snprintf(o + n, 32, "b@%d:%d", i, (int)p->slot[v].dt);
+                q = e;
+                continue;
+            }
+        }
+        if (n + 2 > cap) o = realloc(o, cap *= 2);
+        o[n++] = *q++;
+    }
+    o[n] = 0;
+    *slp = sl, *nop = no;
+    return o;
+}
+static void hfuse(jprog *p)
+{
+    const char *e = getenv("NWC_HFUSE");
+    if ((e && !strcmp(e, "0")) || nwc_freeze_on) return;
+    const int nk = p->nk;
+    hfk *H = calloc((size_t)nk + 1, sizeof *H);
+    for (int i = 0; i < nk; i++) {
+        kern *k = &p->k[i];
+        if (k->kind != K_MAP || k->dw || k->ar || (nwc_cu_blockred(k) && nwc_cu_split(p, k) > 1)) continue;
+        {   /* (small ones only: a launch saves ~0.5 us; a large map moved away from its producer loses its reads from L2) */
+            int sl[256];
+            const int n = nwc_kslots(p, k, sl);
+            size_t by = 0;
+            for (int j = 0; j < n; j++) by += nwc_slot_bytes(&p->slot[sl[j]]);
+            if (by > ((size_t)4 << 20)) continue;
+        }
+        char *src = nwc_emit_cu_one(p, i);
+        H[i].sig = hf_norm(p, src, &H[i].sl, &H[i].no);
+        free(src);
+        if (!H[i].sig) continue;
+        uint64_t h = 1469598103934665603ull;
+        for (const char *q = H[i].sig; *q; q++) h = (h ^ (uint8_t)*q) * 1099511628211ull;
+        H[i].h = h;
+    }
+    /* reads and writes of every kernel */
+    for (int i = 0; i < nk; i++) {
+        kern *k = &p->k[i];
+        int sl[256];
+        const int n = nwc_kslots(p, k, sl);
+        H[i].rd = malloc(sizeof(int) * (size_t)(n + 1)), H[i].wr = malloc(sizeof(int) * (size_t)(k->nxo + k->nst + 4));
+        H[i].wr[H[i].nw++] = k->out;
+        for (int j = 0; j < k->nxo; j++) H[i].wr[H[i].nw++] = k->xo[j];
+        for (int j = 0; j < k->nst; j++) H[i].wr[H[i].nw++] = k->sts[j];
+        if (k->kind == K_CONV && k->q2) H[i].wr[H[i].nw++] = k->q2 - 1;
+        for (int j = 0; j < n; j++) {
+            int w = 0;
+            for (int q = 0; q < H[i].nw; q++) w |= H[i].wr[q] == sl[j];
+            if (!w) H[i].rd[H[i].nr++] = sl[j];
+        }
+    }
+    char *mr = calloc((size_t)p->nslot + 1, 1), *mw = calloc((size_t)p->nslot + 1, 1);
+    int *lead = malloc(sizeof *lead * (size_t)(nk + 1)), *mem = malloc(sizeof *mem * HF_MAXM), nf = 0;
+    for (int i = 0; i < nk; i++) lead[i] = -1;
+    for (int i = 0; i < nk; i++) {
+        if (!H[i].sig || lead[i] >= 0) continue;
+        int nm = 1;
+        mem[0] = i;
+        for (int j = i + 1; j < nk && nm < HF_MAXM && (nm + 1) * H[i].no <= HF_MAXS; j++) {
+            if (!H[j].sig || lead[j] >= 0 || H[j].h != H[i].h || strcmp(H[j].sig, H[i].sig)) continue;
+            for (int q = 0; q < H[j].nr; q++) mr[H[j].rd[q]] = 1;
+            for (int q = 0; q < H[j].nw; q++) mw[H[j].wr[q]] = 1;
+            int ok = 1;
+            /* the kernels in between still in place, and the members at i */
+            for (int q = i; q < j && ok; q++) {
+                if (lead[q] >= 0 || (q == i ? 0 : 0)) continue;
+                for (int x = 0; x < H[q].nw && ok; x++) ok = !mr[H[q].wr[x]] && !mw[H[q].wr[x]];
+                for (int x = 0; x < H[q].nr && ok; x++) ok = !mw[H[q].rd[x]];
+            }
+            for (int m = 1; m < nm && ok; m++) {
+                const int q = mem[m];
+                for (int x = 0; x < H[q].nw && ok; x++) ok = !mr[H[q].wr[x]] && !mw[H[q].wr[x]];
+                for (int x = 0; x < H[q].nr && ok; x++) ok = !mw[H[q].rd[x]];
+            }
+            for (int q = 0; q < H[j].nr; q++) mr[H[j].rd[q]] = 0;
+            for (int q = 0; q < H[j].nw; q++) mw[H[j].wr[q]] = 0;
+            if (ok) mem[nm++] = j, lead[j] = i;
+        }
+        if (nm < 2) continue;
+        kern *k = &p->k[i];
+        const int no = H[i].no;
+        int *hs = malloc(sizeof *hs * (size_t)(nm * no + 1));
+        hs[0] = no, k->hsl = hs + 1, k->hm = nm;
+        for (int m = 0; m < nm; m++) memcpy(k->hsl + m * no, H[mem[m]].sl, sizeof *hs * (size_t)no);
+        /* (the members' outputs: kern xo of the leader is not used for them; the planner takes them from nwc_kslots) */
+        nf += nm - 1;
+    }
+    if (nf) {   /* the members go */
+        int w = 0;
+        for (int i = 0; i < nk; i++) {
+            if (lead[i] >= 0) {
+                x_free(&p->k[i].p);
+                continue;
+            }
+            p->k[w++] = p->k[i];
+        }
+        p->nk = w;
+    }
+    for (int i = 0; i < nk; i++) free(H[i].sig), free(H[i].sl), free(H[i].rd), free(H[i].wr);
+    free(H), free(mr), free(mw), free(lead), free(mem);
+}
+
 jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, const char *key, int sched)
 {
     lw L = {.sched = backend == BK_GPU ? sched : 0};
@@ -2092,6 +2239,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         }
     p->root = calloc((size_t)nr, sizeof *p->root), p->nroot = nr;
     for (int i = 0; i < nr; i++) p->root[i] = (jroot){L.slot[roots[i]->lix - 1], kinds[i], targets ? targets[i] : nullptr};
+    if (backend == BK_GPU) hfuse(p);
     if (getenv("NWC_KDUMP")) kdump(p);
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
     free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep);
@@ -2103,6 +2251,6 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
 
 void nwc_prog_free(jprog *p)
 {
-    for (int i = 0; i < p->nk; i++) x_free(&p->k[i].p);
+    for (int i = 0; i < p->nk; i++) x_free(&p->k[i].p), free(p->k[i].hsl ? p->k[i].hsl - 1 : nullptr);
     free(p->k), free(p->slot), free(p->root), free(p->xf), free(p->xfi), free(p->key), free(p->cfn), free(p->ptx), free(p->kmod), free(p->cfg), free(p);
 }

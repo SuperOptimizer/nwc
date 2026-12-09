@@ -1,8 +1,10 @@
 /* ultra_train: ultra's ink training (~/trex-deps/ultra: NETSPEC.md 2-6, src/train.c, src/data.c, src/opt.c kind 1) in nwc, on
    ultra's own sample groups, to compare the two trainers step for step (docs/ultra-compare.md).
 
-     build/examples/ultra_train --win N --steps S [--seed 1] [--loaders 8] [--log FILE] [--lr 1e-3] SAMPLE.zarr ...
+     build/examples/ultra_train --win N --steps S [--seed 1] [--loaders 8] [--log FILE] [--lr 1e-3] [--sync] SAMPLE.zarr ...
 
+   --sync: every step waited for (default: nt_step_end_async, the next step built while the GPU runs this one; a step's loss
+   row is written once its loss is in).
    Data: the same windows as `ultra train` with the same cfg seed, window for window. The sample groups (ct, ink, dep and the
    attributes ultra label / target / audit wrote) are read through nt_arr (lib/data.c); the per-block kind counts come from the
    sampler cache ultra's streaming pass leaves beside each group (X.sampler), so the class weights and the block draw are ultra's.
@@ -514,7 +516,7 @@ static nt forward(nt ct)
 
 int main(int argc, char **argv)
 {
-    int steps = 100, loaders = 8, dump = 0;
+    int async = 1, steps = 100, loaders = 8, dump = 0;
     const char *dumpdir = nullptr;
     double lr = 1e-3;
     const char *logp = nullptr;
@@ -526,8 +528,9 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--loaders") && i + 1 < argc) loaders = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--log") && i + 1 < argc) logp = argv[++i];
         else if (!strcmp(argv[i], "--lr") && i + 1 < argc) lr = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--sync")) async = 0;
         else if (!strcmp(argv[i], "--dump") && i + 2 < argc) dump = atoi(argv[++i]), dumpdir = argv[++i];
-        else if (argv[i][0] == '-' || NS == MAXS) die("usage: ultra_train --win N --steps S [--seed 1] [--loaders 8] [--log FILE] [--lr 1e-3] SAMPLE.zarr ...", nullptr);
+        else if (argv[i][0] == '-' || NS == MAXS) die("usage: ultra_train --win N --steps S [--seed 1] [--loaders 8] [--log FILE] [--lr 1e-3] [--sync] SAMPLE.zarr ...", nullptr);
         else sample_open(&SM[NS++], argv[i]);
     }
     if (!NS || WN[0] < 32 || WN[0] % 32) die("usage: ultra_train --win N (a multiple of 32) --steps S SAMPLE.zarr ...", nullptr);
@@ -562,8 +565,18 @@ int main(int argc, char **argv)
     int64_t np = 0;
     for (int i = 0; i < PR.n; i++) np += nt_numel(PR.p[i]);
     fprintf(stderr, "ultra_train: %d tensors, %.2fM weights, window %dx%dx%d\n", PR.n, (double)np * 1e-6, WN[0], WN[1], WN[2]);
-    double tsum = 0;
+    double tsum = 0, wsum = 0, tprev = 0;
     int tn = 0;
+    float lvs[2] = {0, 0};
+    double sms[2] = {0, 0}, wms[2] = {0, 0};
+    /* a step's loss row once its loss is in (async: after the next step is launched) */
+#define LOGROW(st)                                                                                                       \
+    do {                                                                                                                 \
+        const int q_ = (st) & 1;                                                                                         \
+        fprintf(lf, "%d\t%.6f\t%.1f\t%.1f\n", (st) + 1, (double)lvs[q_], sms[q_], wms[q_]);                              \
+        fflush(lf);                                                                                                      \
+        if (!isfinite(lvs[q_])) die("non-finite loss", nullptr);                                                         \
+    } while (0)
     for (int s = 0; s < steps; s++) {
         const double t0 = now();
         slot *sl = loader_wait();
@@ -588,15 +601,21 @@ int main(int argc, char **argv)
         nt_grad(loss, PR.n, PR.p, g);
         nt_opt_step(&o, g);
         free(g);
-        float lv = 0;
-        nt_out(loss, &lv);
-        nt_step_end();
+        nt_out(loss, &lvs[s & 1]);
+        if (async) nt_step_end_async();
+        else nt_step_end();
         const double t2 = now();
-        if (s >= 5) tsum += t2 - t1, tn++;
-        fprintf(lf, "%d\t%.6f\t%.1f\t%.1f\n", s + 1, (double)lv, (t2 - t1) * 1e3, (t1 - t0) * 1e3);
-        fflush(lf);
-        if (!isfinite(lv)) die("non-finite loss", nullptr);
+        if (s >= 5) tsum += t2 - t1, wsum += t2 - tprev, tn++;
+        tprev = t2;
+        sms[s & 1] = (t2 - t1) * 1e3, wms[s & 1] = (t1 - t0) * 1e3;
+        if (!async) LOGROW(s);
+        else if (s) LOGROW(s - 1);
     }
-    fprintf(stderr, "ultra_train: %d steps, mean step %.1f ms (after 5)\n", steps, tn ? tsum / tn * 1e3 : 0);
+    if (async && steps) {
+        nt_sync();
+        LOGROW(steps - 1);
+    }
+    fprintf(stderr, "ultra_train: %d steps, mean step %.1f ms (after 5; with loader waits %.1f)\n", steps, tn ? tsum / tn * 1e3 : 0,
+            tn ? wsum / tn * 1e3 : 0);
     return 0;
 }
