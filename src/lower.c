@@ -765,10 +765,11 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
     const int dmx = sq ? 3 + (X->a[0] == NT_FMT_MX4)
                     : !fma && !wg && !Q && t->a[5] != NWC_W_BF16 && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) && nwc_gpu_has(GPU_F8MMA) &&
                             (sdt == ST_MX8 || (sdt == ST_MX4 && p->slot[xs].cl % 8 == 0)) ? 1 + (sdt == ST_MX4) : 0;
-    /* weights 2:4 along the input channels (nt_sparse24): the sparse mma (NWC_NO_SPMMA=1: dense). (At 16 input channels or
-       fewer its 32-channel steps would be half padding; the data gradient's weights are 2:4 along its output channels) */
+    /* weights 2:4 (pair-wise 4:8) along the input channels (nt_sparse24, nt_sparse48p; a data gradient's when transposable,
+       nt_sparse24t): the sparse mma (NWC_NO_SPMMA=1: dense); conv_cu.c plan picks the kind the format has one for, the bits
+       NWC_CSP_*. (At 16 input channels or fewer its 32-channel steps would be half padding) */
     const char *ns = getenv("NWC_NO_SPMMA");
-    const int dsp = !wg && !bd && !Q && t->a[0] == 1 && !fma && !dmx && gm && !strcmp(gm, "bf16") && !(ns && strcmp(ns, "0")) && dc[2] > 16;
+    const int dsp = !wg && !Q && !fma && gm && !strcmp(gm, "bf16") && !(ns && strcmp(ns, "0")) && dc[2] > 16 ? (int)(t->a[0] & (NWC_CSP_CI | NWC_CSP_PAIR)) : 0;
     /* SC_DIRECT: a forward-form conv Winograd could take (conv_cu.c: bf16, 3^3, not block-scaled) stays on the direct plans */
     const int dir = !wg && (L->sched & SC_DIRECT) && gm && !strcmp(gm, "bf16") && !fma && !dmx && dc[10] == 3 && dc[11] == 3 && dc[12] == 3;
     if (wg && t->a[6] && !Q && xq < 0 && !fma && gm && !strcmp(gm, "bf16")) {

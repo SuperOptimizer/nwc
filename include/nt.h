@@ -162,6 +162,8 @@ nt nt_weight_std(nt w, nt gain, double eps);      /* scaled weight standardisati
    index kept); the mask is recomputed from w every step and the gradient reaches w dense (straight through). Conv weights
    2:4 along axis 1 (input channels) run the direct conv forward on the sparse tensor cores (GPU, NWC_GEMM=bf16) */
 nt nt_sparse24(nt w, int axis);
+nt nt_sparse24t(nt w);             /* transposable 2:4 of conv weights [Co][Ci][..]: 2:4 along Co and Ci (the data gradient sparse too) */
+nt nt_sparse48p(nt w, int axis);   /* pair-wise 4:8 along axis (the e2m1 sparse mma's pattern) */
 nt nt_attention(nt q, nt k, nt v, nt mask);       /* [..., S, D]; softmax(q k^T / sqrt D + mask) v; mask additive or null */
 
 /* attention variants (lib/attn.c; sources ~/ufsm/src/attn.h, nn_attn*.cu). Weights are [in][out]. */

@@ -184,3 +184,64 @@ nt nt_sparse24(nt w, int axis)
     y->a[0] = NWC_MUL_STE, y->a[1] = a + 1;
     return y;
 }
+
+/* pair-wise 4:8 (the e2m1 sparse mma's pattern, kind::mxf4): of each 8 consecutive entries along axis, the 2 pairs (2i, 2i + 1)
+   of the largest |w_2i| + |w_2i+1| kept (ties to the lower pair); SR-STE as nt_sparse24 */
+nt nt_sparse48p(nt w, int axis)
+{
+    const int r = nt_rank(w), a = axis < 0 ? axis + r : axis;
+    if (a < 0 || a >= r || nt_dim(w, a) % 8) nwc_fail("nt_sparse48p: axis %d of a rank %d tensor (want a multiple of 8)", axis, r);
+    int64_t pre = 1, post = 1, sh[NT_MAXDIM];
+    for (int i = 0; i < r; i++) sh[i] = nt_dim(w, i), pre *= i < a ? sh[i] : 1, post *= i > a ? sh[i] : 1;
+    const int64_t G = sh[a] / 8;
+    nt m = nt_sum(nt_reshape(nt_abs(w), 5, (int64_t[]){pre, G, 4, 2, post}), 1u << 3, 0);   /* [pre][G][4][post] */
+    nt ai = nt_reshape(m, 5, (int64_t[]){pre, G, 4, 1, post}), aj = nt_reshape(m, 5, (int64_t[]){pre, G, 1, 4, post});
+    nt ii = nt_reshape(nt_arange(4), 5, (int64_t[]){1, 1, 4, 1, 1}), jj = nt_reshape(nt_arange(4), 5, (int64_t[]){1, 1, 1, 4, 1});
+    nt beats = nt_add(nt_cast(nt_gt(aj, ai), NT_F32), nt_mul(nt_cast(nt_eq(aj, ai), NT_F32), nt_cast(nt_lt(jj, ii), NT_F32)));
+    nt keep = nt_cast(nt_lt(nt_sum(beats, 1u << 3, 0), nt_const(1.5)), NT_F32);   /* [pre][G][4][post] */
+    keep = nt_expand(nt_reshape(keep, 5, (int64_t[]){pre, G, 4, 1, post}), 5, (int64_t[]){pre, G, 4, 2, post});
+    nt_node *y = nt_mul(w, nt_reshape(keep, r, sh));
+    y->a[0] = NWC_MUL_STE, y->a[1] = a + 1, y->a[2] = NWC_SP_PAIR;
+    return y;
+}
+
+/* transposable 2:4 (w [Co][Ci][...]): of each 4 x 4 block of (output, input) channels at a tap, the 2:4 pattern along both
+   axes (2 kept in each row and each column: 90 of them) of the largest sum of |w| kept (ties: the first in the table), so
+   the data gradient's weights, the transpose, are 2:4 along its input channels as well ("transposable N:M"). The scores
+   are a 16-term product with a 0 / 1 table (exact sums of the kept 8), the best by amax, the first best by a second amax.
+   SR-STE as nt_sparse24 */
+nt nt_sparse24t(nt w)
+{
+    const int r = nt_rank(w);
+    if (r < 2 || nt_dim(w, 0) % 4 || nt_dim(w, 1) % 4) nwc_fail("nt_sparse24t: want a rank >= 2 tensor with axes 0 and 1 multiples of 4");
+    int64_t T = 1, sh[NT_MAXDIM];
+    for (int i = 0; i < r; i++) sh[i] = nt_dim(w, i), T *= i > 1 ? sh[i] : 1;
+    const int64_t G0 = sh[0] / 4, G1 = sh[1] / 4, Bn = G0 * G1 * T;
+    static float pat[16 * 90];   /* pat[e][p]: element e = 4 i + j (row i: output channel) of pattern p */
+    static int np;
+    if (!np) {
+        for (int c = 0; c < 6 * 6 * 6 * 6; c++) {   /* each row one of the 6 pairs; columns twice each */
+            static const int pr[6] = {3, 5, 6, 9, 10, 12};
+            int cnt[4] = {0}, row[4];
+            for (int i = 0, x = c; i < 4; i++, x /= 6) row[i] = pr[x % 6];
+            for (int i = 0; i < 4; i++)
+                for (int j = 0; j < 4; j++) cnt[j] += row[i] >> j & 1;
+            if (cnt[0] != 2 || cnt[1] != 2 || cnt[2] != 2 || cnt[3] != 2) continue;
+            for (int e = 0; e < 16; e++) pat[e * 90 + np] = (float)(row[e / 4] >> (e % 4) & 1);
+            np++;
+        }
+        if (np != 90) nwc_fail("nt_sparse24t: %d patterns", np);
+    }
+    nt P = nt_input(NT_F32, 3, (int64_t[]){1, 16, 90}, pat);
+    nt m = nt_permute(nt_reshape(nt_abs(w), 5, (int64_t[]){G0, 4, G1, 4, T}), (int[]){0, 2, 4, 1, 3});
+    nt S = nt_sum(nt_mul(nt_reshape(m, 3, (int64_t[]){Bn, 16, 1}), P), 1u << 1, 0);   /* [Bn][90] */
+    nt idx = nt_reshape(nt_cast(nt_arange(90), NT_F32), 2, (int64_t[]){1, 90});
+    nt sel = nt_where(nt_eq(S, nt_amax(S, 1u << 1, 1)), idx, nt_const(90));
+    nt first = nt_neg(nt_amax(nt_neg(sel), 1u << 1, 1));   /* [Bn][1]: the lowest best pattern */
+    nt one = nt_reshape(nt_cast(nt_eq(idx, first), NT_F32), 3, (int64_t[]){Bn, 1, 90});
+    nt mk = nt_sum(nt_mul(one, P), 1u << 2, 0);   /* [Bn][16] */
+    mk = nt_permute(nt_reshape(mk, 5, (int64_t[]){G0, G1, T, 4, 4}), (int[]){0, 3, 1, 4, 2});
+    nt_node *y = nt_mul(w, nt_reshape(mk, r, sh));
+    y->a[0] = NWC_MUL_STE, y->a[1] = 2, y->a[2] = NWC_SP_T;
+    return y;
+}
