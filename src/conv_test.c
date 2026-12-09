@@ -573,4 +573,4 @@ static int test_conv_wg_det(void)
     unsetenv("NWC_DCONV_ANY");
     return r;
 }
-NWC_TEST_F(conv_wg_det, NWC_T_PLAIN);   /* (graphopt picks the GEMM form or the conv by timing, run to run) */
+NWC_TEST_F(conv_wg_det, NWC_T_PLAIN);   /* (its modes set NWC_ACT themselves; graphopt's budgets are work, not time: gopt.c) */
