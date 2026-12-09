@@ -536,11 +536,17 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
 
 static int tune_cached;   /* the schedule search's candidates: tuned schedules from the cache only, no new tuning */
 /* NWC_TUNE=cached: tuned schedules from the cache only, the heuristic's where none is (a run that pays no tuning, as the
-   integration gate's smoke: scripts/intgate.sh) */
+   integration gate's smoke: scripts/intgate.sh); NWC_TUNE=fresh: every kernel tuned and every step searched again, the
+   cache's picks and schedules ignored (and replaced): the gate's tuned smoke, which runs the tuner whatever is cached */
 static int tune_cache_only(void)
 {
     const char *e = getenv("NWC_TUNE");
     return tune_cached || (e && !strcmp(e, "cached"));
+}
+static int tune_fresh(void)
+{
+    const char *e = getenv("NWC_TUNE");
+    return !tune_cached && e && !strcmp(e, "fresh");
 }
 /* what a cached pick holds for beyond its kernel's source and the device: the compiler (a variant that launched under one
    mcc may not under another: registers, shared memory, a miscompile the tuner timed instead of the right kernel) and
@@ -625,7 +631,7 @@ static void tune(jprog *p, void **scratch)
         else snprintf(dir, sizeof dir, "%s/.cache/nwc/tune", getenv("HOME") ? getenv("HOME") : "/tmp");
         mkdir(dir, 0755);
         snprintf(path, sizeof path, "%s/%s", dir, key);
-        FILE *f = fopen(path, "r");
+        FILE *f = tune_fresh() ? nullptr : fopen(path, "r");
         int pick = -1;
         if (f) {
             if (fscanf(f, "%d", &pick) != 1 || pick < 0 || pick >= nc || !nwc_gemm_ok(k, &cand[pick])) pick = -1;
@@ -1036,7 +1042,7 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
         snprintf(key, sizeof key, "c%016llx", (unsigned long long)fnv1(dp->name, (fnv1(src0, 1469598103934665603ull) + 2) ^ tune_salt()));
         free(src0);
         char *path = tune_path(key), sig[128];
-        FILE *f = fopen(path, "r");
+        FILE *f = tune_fresh() ? nullptr : fopen(path, "r");
         if (f) {   /* (files from before the ninth parameter hold eight: the rest 0) */
             int d[NWC_DV] = {0}, ok = 1;
             for (int j = 0; j < NWC_DV; j++) ok &= fscanf(f, "%d", &d[j]) == 1 || j >= 8;
@@ -2254,7 +2260,7 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
     if (bk != BK_GPU || fe) return lower_build(nr, roots, kinds, targets, bk, key, h, fe ? atoi(fe) : 0);
     if (se && !strcmp(se, "0")) return lower_build(nr, roots, kinds, targets, bk, key, h, 0);
     char *path = sched_path(key);
-    FILE *f = fopen(path, "r");
+    FILE *f = tune_fresh() ? nullptr : fopen(path, "r");
     int sc = -1;
     if (f) {
         if (fscanf(f, "%d", &sc) != 1) sc = -1;
