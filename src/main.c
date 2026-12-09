@@ -13,6 +13,7 @@
 #include "jit.h"
 #include "../third_party/ultra/fp.h"
 #include "net.h"
+#include <cuda_runtime.h>
 
 int nwc_net_child(int argc, char **argv);   /* net_test.c: a worker of the multi-node tests */
 
@@ -28,7 +29,8 @@ static int cmp_test(const void *a, const void *b) { return strcmp(((const nwc_te
    the time went (nwc_jt: mcc, the precompile workers' ptxas, tuning, the schedule search, first runs). Each test's wall time
    is kept in <cache>/test-times, and the longest start first the next time. */
 typedef struct { int done, rc, sig; double wall; nwc_jt_t jt; } tres;
-typedef struct { const nwc_test *t; double hist, t0; pid_t pid; int out, solo, fin; char tmp[600]; } trun;
+typedef struct { const nwc_test *t; double hist, t0; pid_t pid; int out, solo, fin, tries; char tmp[600]; } trun;
+enum { TRANSIENT = 75 };   /* a child's exit: the GPU probe failed, not for want of a device (the test is run again) */
 
 static void rmtree(const char *d)
 {
@@ -91,11 +93,21 @@ static void start(trun *r, tres *x, int jobs, int gpu, int stream, const char *t
         prctl(PR_SET_PDEATHSIG, SIGKILL);   /* (the runner gone: so is the test) */
         signal(SIGINT, SIG_DFL), signal(SIGTERM, SIG_DFL);
         if (r->tmp[0]) setenv("TMPDIR", r->tmp, 1);
-        if (r->t->flags & NWC_T_PLAIN) unsetenv("NWC_ACT"), unsetenv("NWC_ACT_SR"), unsetenv("NWC_ACT_AT"), unsetenv("NWC_GRAPHOPT");
+        if (r->t->flags & NWC_T_PLAIN && !getenv("NWC_TEST_NOPLAIN"))   /* (NWC_TEST_NOPLAIN: in the mode anyway) */
+            unsetenv("NWC_ACT"), unsetenv("NWC_ACT_SR"), unsetenv("NWC_ACT_AT");
         if (!(r->t->flags & NWC_T_TUNE))   /* (no precompile workers either, whatever NWC_JIT_PROCS says (NWC_TEST_JIT_PROCS does): the kernels a test launches compile faster at their first launch than all of a module's by the workers, 45 vs 84 s cold on mx + attn_fused at -j 4) */
             setenv("NWC_TUNE", "0", 0), setenv("NWC_SEARCH", "0", 0), setenv("NWC_JIT_PROCS", getenv("NWC_TEST_JIT_PROCS") ? getenv("NWC_TEST_JIT_PROCS") : "0", 1);
         if (r->out >= 0) dup2(r->out, 1), dup2(r->out, 2), close(r->out);
         setvbuf(stdout, nullptr, _IONBF, 0);
+        if (gpu) {   /* the GPU probe: no device is the test's to report (a skip); any other failure is transient (4 suites at
+                        once on a busy GPU: its context not created, out of memory; mcuda keeps the error for the process) */
+            int nd = 0;
+            const cudaError_t e = cudaGetDeviceCount(&nd);
+            if (e && e != cudaErrorNoDevice && e != cudaErrorInsufficientDriver) {
+                fprintf(stderr, "nwc test: %s: the GPU probe failed: CUDA error %d (%s)\n", r->t->name, (int)e, cudaGetErrorString(e));
+                _exit(TRANSIENT);
+            }
+        }
         const double t0 = nwc_wall();
         const int rc = r->t->fn();
         nt_free_all();
@@ -137,7 +149,8 @@ static int run_tests(int argc, char **argv)
     memcpy(t, __start_nwc_tests, n * sizeof *t);
     qsort(t, n, sizeof *t, cmp_test);
     const char *bk = getenv("MCUDA_BACKEND"), *nb = getenv("NWC_BACKEND");
-    const int gpu = (bk && !strcmp(bk, "gpu")) || (nb && !strcmp(nb, "gpu"));
+    const char *rg = getenv("NWC_TEST_REQUIRE_GPU");   /* (set: a GPU machine, whatever the backend variables say) */
+    const int gpu = (bk && !strcmp(bk, "gpu")) || (nb && !strcmp(nb, "gpu")) || (rg && strcmp(rg, "0"));
     int jobs = getenv("NWC_TEST_J") ? atoi(getenv("NWC_TEST_J")) : 0, quick = 0, nn = 0;
     char *names[argc + 1];
     const char *areas = nullptr;
@@ -238,6 +251,22 @@ static int run_tests(int argc, char **argv)
                 for (int i = 0; i < nr; i++)
                     if (R[i].pid == p) {
                         kill(-p, SIGKILL);   /* (whatever it left behind: net children, precompile workers) */
+                        if (!X[i].done && WIFEXITED(st) && WEXITSTATUS(st) == TRANSIENT && R[i].tries < 5) {   /* run it again */
+                            const unsigned w = 2u << R[i].tries++;
+                            if (R[i].out >= 0) {   /* (its output, the probe's error, to the runner's stderr) */
+                                char b[4096];
+                                ssize_t k;
+                                lseek(R[i].out, 0, SEEK_SET);
+                                while ((k = read(R[i].out, b, sizeof b)) > 0) fwrite(b, 1, (size_t)k, stderr);
+                                close(R[i].out), R[i].out = -1;
+                            }
+                            fprintf(stderr, "nwc test: %s: the GPU probe failed (above); again in %u s\n", R[i].t->name, w);
+                            if (R[i].tmp[0]) rmtree(R[i].tmp);
+                            sleep(w);
+                            start(&R[i], &X[i], jobs, gpu, stream, td);
+                            if (!R[i].pid) R[i].fin = 1, running--;
+                            continue;
+                        }
                         if (!X[i].done) {
                             X[i].wall = nwc_wall() - R[i].t0;
                             if (X[i].sig != -1) X[i].sig = WIFSIGNALED(st) ? WTERMSIG(st) : 0;
@@ -258,7 +287,10 @@ static int run_tests(int argc, char **argv)
     const int ran = printed;
     nwc_jt_t S = {0};
     double sw = 0;
+    /* NWC_TEST_REQUIRE_GPU=1 (testmodes.sh, podtest.sh): a skip on the GPU is a failure (the GPU suites skip nothing) */
+    const int req = rg && strcmp(rg, "0");
     for (int i = 0; i < ran; i++) {
+        if (req && X[i].done && X[i].rc == NWC_SKIP) printf("%s: skipped under NWC_TEST_REQUIRE_GPU=1: FAIL\n", R[i].t->name), X[i].rc = 1;
         if (!X[i].done || (X[i].rc && X[i].rc != NWC_SKIP)) fail++;
         else if (X[i].rc == NWC_SKIP) skip++;
         const nwc_jt_t *j = &X[i].jt;

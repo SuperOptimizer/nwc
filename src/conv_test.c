@@ -26,7 +26,7 @@ static int dcase(const char *prec, double tol, int N, int Ci, int Co, int D, int
     float *o[2];
     /* values bf16 holds exactly, so every product is exact and the sums nearly so in either format */
     for (int64_t i = 0; i < nx; i++) x[i] = (float)(i * 37 % 17 - 8) / 8;
-    for (int64_t i = 0; i < nw; i++) w[i] = (float)(i * 13 % 11 - 5) / 16;
+    for (int64_t i = 0; i < nw; i++) w[i] = nwc_wgrid(i * 13 % 11 - 5);
     for (int64_t i = 0; i < ny; i++) r[i] = (float)(i * 7 % 9 - 4) / 4;
     const int64_t len[4] = {ny, nw, nx, ny};
     for (int pass = 0; pass < 2; pass++) {
@@ -97,7 +97,7 @@ static int test_conv_direct(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends wit
     unsetenv("NWC_DCONV_ANY");
     return r;
 }
-NWC_TEST_F(conv_direct, NWC_T_PLAIN);
+NWC_TEST(conv_direct);
 /* the tuner's variants (conv_cu.c plan: tiles, warps, channel chunks, two-stage rings, launch bounds, staging batches, voxel
    chunks), forced with NWC_DCV on every conv of a case (a variant that does not fit a kernel leaves it at its default), in bf16,
    f32 and with e4m3 inputs on the block-scaled mma; each against the reference as conv_direct */
@@ -133,11 +133,11 @@ static int conv_variants_a(int a)   /* (NWC_DCONV_ANY, set by have_gpu, ends wit
     return r;
 }
 static int test_conv_variants(void) { return conv_variants_a(0); }
-NWC_TEST_F(conv_variants, NWC_T_PLAIN);
+NWC_TEST(conv_variants);
 static int test_conv_variants_f32(void) { return conv_variants_a(1); }
-NWC_TEST_F(conv_variants_f32, NWC_T_PLAIN);
+NWC_TEST(conv_variants_f32);
 static int test_conv_variants_fp8(void) { return conv_variants_a(2); }
-NWC_TEST_F(conv_variants_fp8, NWC_T_PLAIN);
+NWC_TEST(conv_variants_fp8);
 /* Winograd F(2,3) (conv_cu.c emit_fwd_wino): the forward conv and data gradient of 3^3 convs against the reference as
    conv_direct, at bf16's tolerance (U and V rounded to bf16), under each of its variants (NWC_DCV, [8] = 2) */
 static int test_conv_wino(void)
@@ -157,7 +157,7 @@ static int test_conv_wino(void)
     unsetenv("NWC_DCV"), unsetenv("NWC_SEARCH"), unsetenv("NWC_DCONV_ANY");   /* (set by have_gpu) */
     return bad;
 }
-NWC_TEST_F(conv_wino, NWC_T_PLAIN);
+NWC_TEST(conv_wino);
 /* Winograd's accuracy against the direct conv's, both bf16, on random data (x uniform in [-1, 1], weights He-scaled): the
    relative RMS and max error of the forward conv and the data gradient against the f64 reference, per channel count.
    Winograd rounds V = B^T d B (sums of 8 inputs) and U = G g G^T to bf16 where the direct conv rounds d and g: a few
@@ -208,7 +208,7 @@ static int acase(int Ci, int Co, int S)
             }
         }
         for (int m = 0; m < 2; m++) e[m][0] = sqrt(e[m][0] / e[2][0]), e[m][1] /= e[2][1];
-        const int ok = e[1][0] <= 4 * e[0][0] + 1e-6 && e[1][0] < 1e-2;
+        const int ok = e[1][0] <= 4 * e[0][0] + 1e-6 && e[1][0] < fmax(1e-2, nwc_act_eps());   /* (NWC_ACT: its format's error) */
         printf(" %s rms direct %.1e wino %.1e, max %.1e %.1e%s", t ? "bdata" : "fwd", e[0][0], e[1][0], e[0][1], e[1][1], ok ? "" : " FAIL");
         bad |= !ok;
     }
@@ -227,7 +227,7 @@ static int test_wino_accuracy(void)
     unsetenv("NWC_SEARCH"), unsetenv("NWC_DCONV_ANY");   /* (set by have_gpu) */
     return bad;
 }
-NWC_TEST_F(wino_accuracy, NWC_T_QUICK | NWC_T_PLAIN);
+NWC_TEST_F(wino_accuracy, NWC_T_QUICK);
 /* convs chained the way a net chains them: conv -> group norm -> relu -> conv -> conv, its loss and every gradient against
    the reference. On the GPU the group norm's sums come from the first conv's epilogue, the second conv's output (read only
    by convs, or the elementwise kernel's after it) and the gradients the convs pass back are stored channels-last. */
@@ -242,7 +242,7 @@ static int fcase(const char *prec, double tol, int N, int Ci, int C1, int G, int
     for (int64_t i = 0; i < ny; i++) r[i] = (float)(i * 7 % 9 - 4) / 4;
     for (int j = 0; j < 3; j++) {
         w[j] = malloc(sizeof(float) * nw[j]);
-        for (int64_t i = 0; i < nw[j]; i++) w[j][i] = (float)((i * (13 + 2 * j)) % 11 - 5) / 16;
+        for (int64_t i = 0; i < nw[j]; i++) w[j][i] = nwc_wgrid((i * (13 + 2 * j)) % 11 - 5);
     }
     for (int i = 0; i < 2 * C1; i++) gb[i] = (float)(i % 5) / 4 + (i < C1 ? 0.5f : -0.25f);
     for (int pass = 0; pass < 2; pass++) {
@@ -307,7 +307,7 @@ static int test_conv_fuse(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends with 
     unsetenv("NWC_DCONV_ANY");
     return r;
 }
-NWC_TEST_F(conv_fuse, NWC_T_QUICK | NWC_T_PLAIN);
+NWC_TEST_F(conv_fuse, NWC_T_QUICK);
 
 /* group norm of data with mean 1e3 and std ~1 (a 1e-3 relative spread): E[x^2] - E[x]^2 loses the variance in f32 (x^2 ~ 1e6
    has steps of 0.06), the mean of (x - mean)^2 does not. Either the input directly (every backend), or a conv's output
@@ -360,7 +360,7 @@ static int gn_conv(const char *prec, int N, int Ci, int C, int G, int D, int H, 
     const int64_t xs[5] = {N, Ci, D, H, W}, ws[5] = {C, Ci, 3, 3, 3};
     float *x = malloc(sizeof *x * nx), *w = malloc(sizeof *w * nw), *o = malloc(sizeof *o * ny);
     for (int64_t i = 0; i < nx; i++) x[i] = (float)(i * 37 % 17 - 8) / 8;
-    for (int64_t i = 0; i < nw; i++) w[i] = (float)((i * 13) % 11 - 5) / 16;
+    for (int64_t i = 0; i < nw; i++) w[i] = nwc_wgrid(i * 13 % 11 - 5);
     nwc_set_backend(BK_GPU);
     setenv("NWC_GEMM", prec, 1);
     nt Wt = nt_param("w", 5, ws);
@@ -431,6 +431,6 @@ static int sched_variants_part(int m0, int m1)   /* (NWC_DCONV_ANY, set by have_
     return r;
 }
 static int test_sched_variants(void) { return sched_variants_part(0, 5); }   /* (in two tests, side by side under nwc test -j) */
-NWC_TEST_F(sched_variants, NWC_T_PLAIN);
+NWC_TEST(sched_variants);
 static int test_sched_variants2(void) { return sched_variants_part(5, 100); }
-NWC_TEST_F(sched_variants2, NWC_T_QUICK | NWC_T_PLAIN);
+NWC_TEST_F(sched_variants2, NWC_T_QUICK);

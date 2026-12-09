@@ -101,7 +101,7 @@ static int conv_check(int nd, const int64_t *xs, int64_t ci, int64_t co, const i
        positions picked out by gather */
     int64_t lo[5] = {0}, hi[5] = {0}, full[3], kt[3] = {1, 1, 1};
     for (int i = 0; i < nd; i++) lo[2 + i] = hi[2 + i] = p[i], full[i] = xs[i] + 2 * p[i] - d[i] * (ks[i] - 1), kt[i] = ks[i];
-    nt xp = nt_pad(x, lo, hi), acc = nullptr;
+    nt xp = nt_pad(nwc_act_quant(x, 0), lo, hi), acc = nullptr;   /* (x rounded as the conv reads it: NWC_ACT) */
     const int64_t cig = ci / groups, cog = co / groups;
     nt per[8];
     for (int g = 0; g < groups; g++) {
@@ -155,4 +155,4 @@ static int test_ref_conv(void)
     bad |= conv_check(3, (int64_t[]){5, 4, 6}, 2, 4, (int64_t[]){3, 3, 3}, (int[]){2, 1, 1}, (int[]){1, 1, 1}, (int[]){1, 1, 2}, 2);
     return bad;
 }
-NWC_TEST_F(ref_conv, NWC_T_QUICK | NWC_T_PLAIN);
+NWC_TEST_F(ref_conv, NWC_T_QUICK);

@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 #include "jit.h"
 #include "nt_data.h"
+#include "../third_party/ultra/mx.h"
 
 static int env_backend(void)
 {
@@ -27,6 +28,19 @@ static double reldiff(const float *a, const float *b, int64_t n)
 
 enum { CH = 16 };
 static nt W[6];
+/* a parameter's values rounded onto e2m1's grid under one power of two (closed under any smaller block scale; bf16 and e4m3
+   hold it too): the block-scaled mma's rounding of the weights, which the reference does not emulate, exact in every NWC_ACT */
+static void ongrid(nt w)
+{
+    const int64_t n = nt_numel(w);
+    float *v = malloc((size_t)n * sizeof *v), mx = 0;
+    nt_param_get(w, v);
+    for (int64_t i = 0; i < n; i++) mx = fmaxf(mx, fabsf(v[i]));
+    const float sc = mx > 0 ? exp2f(ceilf(log2f(mx / 6))) : 1;
+    for (int64_t i = 0; i < n; i++) v[i] = e2m1_dec(e2m1_rn(v[i] / sc)) * sc;
+    nt_param_set(w, v);
+    free(v);
+}
 static void params(void)
 {
     const int64_t sh[6][5] = {{CH, 2, 3, 3, 3}, {CH, CH, 3, 3, 3}, {CH, CH, 3, 3, 3}, {CH, 2 * CH, 3, 3, 3}, {2, CH, 1, 1, 1}, {CH, CH, 3, 3, 3}};
@@ -35,6 +49,7 @@ static void params(void)
         snprintf(nm, sizeof nm, "sp_w%d", i);
         W[i] = nt_param(nm, 5, sh[i]);
         nt_init_he(W[i], sh[i][1] * sh[i][2] * sh[i][3] * sh[i][4], 7 + (uint64_t)i);
+        ongrid(W[i]);
     }
 }
 static nt cv(nt x, nt w, int s)
@@ -115,7 +130,7 @@ static int test_sparse_conv(void)
     env_backend();
     return bad;
 }
-NWC_TEST_F(sparse_conv, NWC_T_QUICK | NWC_T_PLAIN);
+NWC_TEST_F(sparse_conv, NWC_T_QUICK);
 
 /* a volume of zeros but a blob; a coarse mask over it at 1/8 */
 static void blob(float *v, const int64_t *s, uint8_t *m, const int64_t *ms)
@@ -231,6 +246,6 @@ static int sparse_tile_part(int part)
     return bad;
 }
 static int test_sparse_tile(void) { return sparse_tile_part(0); }
-NWC_TEST_F(sparse_tile, NWC_T_QUICK | NWC_T_PLAIN);
+NWC_TEST_F(sparse_tile, NWC_T_QUICK);
 static int test_sparse_tile2(void) { return sparse_tile_part(1); }
-NWC_TEST_F(sparse_tile2, NWC_T_QUICK | NWC_T_PLAIN);
+NWC_TEST_F(sparse_tile2, NWC_T_QUICK);

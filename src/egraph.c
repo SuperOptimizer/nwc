@@ -264,6 +264,7 @@ static int make(eg *g, int i)
     uint32_t cax = ones(c), z[4];
     int nz = 0, hf = 0;
     double fv = 0;
+    if (!n->opq)   /* (an opaque node, a sparse conv or a node with its own buffer: no operands, n->nin 0) */
     switch (n->op) {
     case OP_CONST: cax = (uint32_t)full_mask(c), hf = 1, fv = n->c; break;
     case OP_EXPAND:

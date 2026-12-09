@@ -440,7 +440,11 @@ workers did not compile). Where the time went, GPU suite, def mode:
   and pods with the same mcc.
 - The old in-process runner lost the suite's mode: act_quant, gopt_* `unsetenv` `NWC_ACT` / `NWC_GRAPHOPT` at their
   end, so the fp8 / mx4 / graphopt suites ran almost every test in the default mode. Isolated, 20 tests with f32 tolerances
-  fail there; they are flagged `NWC_T_PLAIN` (run with those unset, as before) and the rest now really run in the mode.
+  fail there. wf/modes made 19 of them run in fp8 / mx4 / graphopt: test weights on e2m1's grid (`nwc_wgrid`; the GPU's
+  block-scaled mma rounds weights, the reference does not emulate it), the tolerances of format-error checks from
+  `nwc_act_eps()`, the comparisons against what a stored conv output really holds; and found two bugs (aug's displacement
+  field rounded to fp8, `nwc_act_hold`; graphopt's e-graph segfaulting on block-sparse convs). Only grad stays
+  `NWC_T_PLAIN` (finite differences of a rounded function are 0).
 
 ## Off-floor kernels: strided, depthwise and tiny convs, maps, host time
 

@@ -193,7 +193,7 @@ static int scase(int bk, const char *prec, double tol, int N, int Ci, int Co, in
     const int64_t oD = D + 2 * P - K + 1, oH = H + 2 * P - K + 1, oW = Wd + 2 * P - K + 1, ny = N * Co * oD * oH * oW;
     float *x = malloc(sizeof *x * nx), *w = malloc(sizeof *w * nw), *r = malloc(sizeof *r * ny), *o[2];
     for (int64_t i = 0; i < nx; i++) x[i] = (float)(i * 37 % 17 - 8) / 8;   /* (bf16 exact: the sums nearly exact) */
-    for (int64_t i = 0; i < nw; i++) w[i] = (float)(i * 13 % 11 - 5) / 16;
+    for (int64_t i = 0; i < nw; i++) w[i] = nwc_wgrid(i * 13 % 11 - 5);
     for (int64_t i = 0; i < ny; i++) r[i] = (float)(i * 7 % 9 - 4) / 4;
     const int64_t len[3] = {ny, nw, nx};
     int planned = -1;
@@ -203,7 +203,7 @@ static int scase(int bk, const char *prec, double tol, int N, int Ci, int Co, in
         setenv("NWC_GEMM", prec, 1);
         nt Wt = nt_param("w", 5, ws);
         nt_param_set(Wt, w);
-        if (pass && bk == BK_GPU) {
+        if (pass && bk == BK_GPU && nwc_act_eps() <= 0x1p-8) {   /* (NWC_ACT=fp8 / mx4: the stored formats' sparse kernels, mxcase) */
             nt_step_begin();
             nt X = nt_input(NT_F32, 5, xs, x);
             nt R = nt_input(NT_F32, 5, (int64_t[]){N, Co, oD, oH, oW}, r), g[1];
@@ -278,7 +278,7 @@ static int test_conv_sparse24(void)
     unsetenv("NWC_DCV"), unsetenv("NWC_DCONV_ANY");
     return bad;
 }
-NWC_TEST_F(conv_sparse24, NWC_T_QUICK | NWC_T_PLAIN);
+NWC_TEST_F(conv_sparse24, NWC_T_QUICK);
 
 /* stored formats (NWC_ACT=fp8 / mx4): conv 2 of conv(relu(conv(X, W1) + .1), W2) on sparse weights (fp8: transposable 2:4, the
    forward and the data gradient on the e4m3 sparse mma; mx4: pair-wise 4:8, the forward on the e2m1 one), against the
