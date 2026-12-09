@@ -151,8 +151,13 @@ static const char *numf(double v)   /* a float constant */
 static int lg2(int64_t d) { int l = 0; while ((1ll << l) < d) l++; return l; }
 /* (a power of two lifted as a shift or a mask: the text then says only that it is one, and a runtime shift costs what a
    constant one does, where the general fast division is three instructions; mednext's maps were 13% slower without) */
+static void udiv_ok(int64_t d)   /* (the magic's range: a lifted divisor in [1, 2^31); the dividend's, below 2^31, is the caller's) */
+{
+    if (lift_on && (d < 1 || d >= (1ll << 31))) nwc_fail("emit: a lifted divisor %lld", (long long)d);
+}
 static const char *udiv(const char *x, int64_t d)
 {
+    udiv_ok(d);
     char *s = ring();
     if (lift_on && d > 0 && !(d & (d - 1))) snprintf(s, 160, "(%s >> \001u%x\002)", x, lg2(d));
     else if (lift_on) snprintf(s, 160, "nwc_udiv(%s, \001D%llx\002)", x, (unsigned long long)d);
@@ -161,6 +166,7 @@ static const char *udiv(const char *x, int64_t d)
 }
 static const char *umod(const char *x, int64_t d)
 {
+    udiv_ok(d);
     char *s = ring();
     if (lift_on && d > 0 && !(d & (d - 1))) snprintf(s, 160, "(%s & \001u%llx\002)", x, (unsigned long long)(d - 1));
     else if (lift_on) snprintf(s, 160, "nwc_umod(%s, \001D%llx\002, \001u%llx\002)", x, (unsigned long long)d, (unsigned long long)d);
@@ -280,10 +286,14 @@ static void stmt(sbuf *b, const kern *k, int e, int ind)
             else sb(b, A->lo >= 0 ? "t%d %% %s" : "nwc_fmod(t%d, %s)", a, lit);
             break;
         }
+        /* (an integer whose bounds pass 32 bits from operands whose bounds do not: widened before the operation, or C computes it
+           in 32 bits and it wraps; a flat index into 2^31 or more elements is such a sum) */
+        const int wide = x->ty == TY_I && !(x->lo >= INT32_MIN && x->hi <= INT32_MAX);
+        const char *w = wide ? "(int64_t)" : "";
         switch ((xbin)x->op) {
-        case B_ADD: sb(b, "t%d + t%d", a, c); break;
-        case B_SUB: sb(b, "t%d - t%d", a, c); break;
-        case B_MUL: sb(b, "t%d * t%d", a, c); break;
+        case B_ADD: sb(b, "%st%d + t%d", w, a, c); break;
+        case B_SUB: sb(b, "%st%d - t%d", w, a, c); break;
+        case B_MUL: sb(b, "%st%d * t%d", w, a, c); break;
         case B_DIV:
             if (A->ty == TY_F) sb(b, "t%d / t%d", a, c);
             else if (A->lo >= 0) sb(b, "t%d / t%d", a, c);
@@ -445,6 +455,7 @@ static void unravel_vars(sbuf *b, const kern *k, int v0, int v1, const int64_t *
 static void unravel32(sbuf *b, int v0, int v1, const int64_t *ext, const char *flat, int ind)
 {
     int64_t s = 1, n = prod(ext, 0, v1 - v0);
+    if (n >= (1ll << 31)) nwc_fail("emit: a 32-bit index of %lld elements", (long long)n);   /* (the casts to unsigned below) */
     char x[64];
     snprintf(x, sizeof x, "(unsigned)%s", flat);
     for (int d = v1 - 1; d >= v0; d--) {
