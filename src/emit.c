@@ -2309,7 +2309,12 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     const kern *k = &p->k[ki];
     int sl[256];
     const int ns = kslots(p, k, sl);
-    sb(b, "extern \"C\" __global__ void %s(", name);
+    /* (the block's threads stated: own SASS holds the list scheduler and the allocator to the registers that let as many
+       blocks run as its plain order does - without it ssl_heads' f32 GEMM took 122 registers, two blocks, 30 ms for
+       ptxas's 13; with it 16) */
+    unsigned gg_[3], gb_[3];
+    nwc_gemm_grid(k, c, gg_, gb_);
+    sb(b, "extern \"C\" __global__ void __launch_bounds__(%u) %s(", gb_[0], name);
     for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
     sb(b, ") {\n");
     const int BM = c->bm, BN = c->bn, BK = c->bk;
