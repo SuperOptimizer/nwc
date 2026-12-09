@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include "nwc.h"
@@ -87,6 +88,7 @@ static void start(trun *r, tres *x, int jobs, int gpu, int stream, const char *t
     const pid_t pid = fork();
     if (pid == 0) {
         setpgid(0, 0);
+        prctl(PR_SET_PDEATHSIG, SIGKILL);   /* (the runner gone: so is the test) */
         signal(SIGINT, SIG_DFL), signal(SIGTERM, SIG_DFL);
         if (r->tmp[0]) setenv("TMPDIR", r->tmp, 1);
         if (!(r->t->flags & NWC_T_TUNE)) setenv("NWC_TUNE", "0", 0), setenv("NWC_SEARCH", "0", 0);
