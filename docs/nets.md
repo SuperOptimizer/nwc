@@ -122,6 +122,17 @@ Scope: the 27 net entries in the task list (about 33 distinct networks, counting
 
 ### 12c / 12d. Reader V3 and ink9um (inference)
 - Koine hybrid 3D depth-fusion stem (depth softmax attention + max, 2c channels) + 2D residual U-Net (BasicBlockD, IN). Reader V3: D17 T384 stride 192. ink9um: D17 T128.
+- The LimeGS/ink-sdk "ink9um" lane in nwc's own graph API: lib/ink_ink9um.c (include/nt_ink.h), all 11 SDK profiles (scrollprize
+  seed42 / seed43, reader v2 / v3 / v4, argus v2 / v3, rectina m4, trace v3b, dense-native, jeff 0846a sub8). One architecture:
+  villa `vesuvius_unet_3d_stem_2d` (stem 16; 6 stages 32 64 128 256 320 320 of 1 3 4 6 6 6 BasicBlockD; ConvBlock decoder; 34.5M
+  parameters), built from the checkpoint's own config (read with `nt_pt_json`); tile 128 (seed42 / 43, reader-v2, trace,
+  dense-native) or 384 (the rest; argus's SDK profiles say 256 but upstream runs its crop_size 384). The pipeline is villa
+  infer.py's as the SDK runs it: central 17 layers (reversed for the reverse map), overlap 0.5, per-patch vesuvius
+  normalize_robust (1st / 99th percentile clip, median, 1.4826 MAD), all-zero patches skipped, Hann blend, uint8 maps.
+  Training: `inksdk train` runs the config's train.py recipe (label-smoothed BCE + 0.25 dice, grad clip, SGD nesterov 0.99 or
+  AdamW, warmup cosine); reader-v4 (BrierNNPU term) and jeff (neg_weight BCE) use loss terms not ported. Tests: ink_ink9um,
+  ink_ink9um_train (scripts/inksdk_fixture.py ink9um: villa's own code on a shrunk net); `build/examples/inksdk run` matches
+  scripts/inksdk_ref.py (infer.py in-process).
 
 ### 13. ultra U-Net (54.0M weights, 44 convs; NETSPEC normative)
 - Window 512^3 training (multiples of 32 for smaller). Input expand u8 -> 32 ch (fixed).

@@ -56,19 +56,22 @@ double ink_now(void);   /* seconds, monotonic */
    valid [H][W] (or null): where the SDK marks the map valid. Returns the tiles run, -1 on error. */
 int64_t ink_infer(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid);
 
-/* training (the families whose original training code is ported: timesformer, v8in): one step of the recipe on a batch of
-   prepared tiles x [batch][1][depth][tile][tile] and labels [batch][tile][tile] in [0, 1] (sampled nearest to the net's
-   output): 0.5 Dice + 0.5 soft BCE (smoothing 0.25), gradient norm clipped to 1, AdamW (timesformer lr 3e-5 wd 0.01, v8in
-   lr 2e-5 wd 1e-6), BatchNorm on batch statistics. No dropout or augmentation. Returns the loss before the update. */
-typedef struct ink_trainer ink_trainer;
-ink_trainer *ink_train_new(ink_model *);
-double ink_train_step(ink_trainer *, const float *x, const float *labels);
-void ink_train_lr(ink_trainer *, double lr);
-void ink_train_free(ink_trainer *);
-
 /* timing of the last ink_infer: seconds in the steps, on the host around them; tiles, steps */
 typedef struct { double step_s, host_s; int64_t tiles, steps; } ink_stats;
 ink_stats ink_last_stats(void);
+
+/* training (families with a ported recipe: timesformer, v8in, ink9um): one optimiser step of the family's recipe on x [batch][1]
+   [depth][tile][tile] (prepared tiles), labels y [batch][tile][tile] in [0, 1], mask [batch][tile][tile] (1: supervised; null:
+   all; timesformer / v8in take none) at learning rate lr (< 0: -lr times the recipe's); returns the loss before the step (NAN
+   if the family has no recipe). The optimiser state lives in the model.
+   timesformer, v8in (train_timesformer_og.py, the v8-in trainer): 0.5 Dice + 0.5 soft BCE (smoothing 0.25), labels sampled
+   nearest to the net's output, gradient norm clipped to 1, AdamW (timesformer lr 3e-5 wd 0.01, v8in lr 2e-5 wd 1e-6),
+   BatchNorm on batch statistics; no dropout or augmentation.
+   ink9um: the checkpoint config's train.py recipe (lib/ink_ink9um.c). */
+double ink_train_step(ink_model *, const float *x, const float *y, const float *mask, double lr);
+/* the pipeline's prepared tile at (y0, x0) of a surface volume, direction INK_FORWARD / INK_REVERSE, into out [depth][tile]
+   [tile]: 1, 0 if the pipeline skips it (no scan), -1 if the family has no such hook or the volume is too thin */
+int ink_prepare_tile(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, float *out);
 
 #ifdef __cplusplus
 }

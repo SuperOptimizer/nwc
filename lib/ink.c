@@ -19,6 +19,19 @@ const ink_profile ink_profiles[] = {
     {"v8in@pherc0306b-ahn-s0", INK_V8IN, "pherc0306b-ink-ahn/checkpoints/hn4_s0_final/model.safetensors", 8.64, 24, 64, 21, 8, INK_BOTH, 0, 0},
     {"v8in@pherc0306b-ahn-s1", INK_V8IN, "pherc0306b-ink-ahn/checkpoints/hn4_s1_final/model.safetensors", 8.64, 24, 64, 21, 8, INK_BOTH, 0, 0},
     {"v8in@pherc0306b-ahn-s2", INK_V8IN, "pherc0306b-ink-ahn/checkpoints/hn4_s2_final/model.safetensors", 8.64, 24, 64, 21, 8, INK_BOTH, 0, 0},
+    /* ink9um: tile and depth are the checkpoint config's crop_size (upstream infer.py's roi), stride round(tile / 2); argus's
+       profiles say 256 but their crop_size is 384, which is what upstream runs */
+    {"ink_9um@scrollprize-seed42-step75000", INK_INK9UM, "ink_9um/hybrid_3d2d-seed42/step-075000.pth", 9.6, 17, 128, 64, 1, INK_BOTH, 0, 0},
+    {"ink_9um@scrollprize-seed43-step75000", INK_INK9UM, "ink_9um/hybrid_3d2d-seed43/step-075000.pth", 9.6, 17, 128, 64, 1, INK_BOTH, 0, 0},
+    {"ink_9um@reader-v2-step040000", INK_INK9UM, "reader-v2/reader-v2-step040000.pth", 9.6, 17, 128, 64, 1, INK_BOTH, 0, 0},
+    {"ink_9um@reader-v3", INK_INK9UM, "reader-v3/reader-v3.pth", 9.362, 17, 384, 192, 1, INK_BOTH, 0, 0},
+    {"ink_9um@reader-v4", INK_INK9UM, "reader-v4/reader-v4.pth", 9.362, 17, 384, 192, 1, INK_BOTH, 0, 0},
+    {"ink_9um@argus-v2", INK_INK9UM, "argus-v2/argus-v2.pth", 9.362, 17, 384, 192, 1, INK_BOTH, 0, 0},
+    {"ink_9um@argus-v3", INK_INK9UM, "argus-v3/argus-v3.pth", 9.362, 17, 384, 192, 1, INK_BOTH, 0, 0},
+    {"ink_9um@rectina-m4", INK_INK9UM, "rectina/m4/ckpt_020000.pth", 9.362, 17, 384, 192, 1, INK_BOTH, 0, 0},
+    {"ink_9um@trace-v3b-step5000", INK_INK9UM, "trace/v3B_best.pth", 9.362, 17, 128, 64, 1, INK_BOTH, 0, 0},
+    {"ink_9um@dense-native-step016000", INK_INK9UM, "ink9um-dense-native/dense_native-016000.pth", 9.362, 17, 128, 64, 1, INK_BOTH, 0, 0},
+    {"ink_9um@jeff-0846a-sub8", INK_INK9UM, "jeff-0846a-sub8/readerv3_001000.pth", 9.362, 17, 384, 192, 1, INK_BOTH, 0, 0},
 };
 const int ink_nprofiles = (int)(sizeof ink_profiles / sizeof ink_profiles[0]);
 
@@ -30,10 +43,10 @@ const ink_profile *ink_profile_find(const char *id)
 }
 static const char *FAMN[INK_NFAM] = {"timesformer", "v8in", "canonical2um", "hecate", "ink9um", "studio"};
 const char *ink_family_name(ink_family f) { return f >= 0 && f < INK_NFAM ? FAMN[f] : "?"; }
-static const ink_ops *OPS[INK_NFAM] = {&ink_timesformer_ops, &ink_v8in_ops};
+static const ink_ops *OPS[INK_NFAM] = {[INK_TIMESFORMER] = &ink_timesformer_ops, [INK_V8IN] = &ink_v8in_ops, [INK_INK9UM] = &ink_ink9um_ops};
 
 /* ---- parameter registry ---- */
-static struct { nt p; char *name; } *REG;
+static struct { nt p; char *name; int state; } *REG;
 static int NREG, CREG;
 static int64_t NPAR;
 
@@ -57,7 +70,7 @@ static nt vP(int rank, const int64_t *sh, double init, int state, const char *fm
     if (init > 0) nt_init_normal(p, init, (uint64_t)NREG + 1);
     else if (init < 0) nt_init_uniform(p, -init, -init, 0);
     if (NREG == CREG) REG = realloc(REG, sizeof *REG * (size_t)(CREG = CREG ? 2 * CREG : 512));
-    REG[NREG].p = p, REG[NREG].name = strdup(nm), NREG++;
+    REG[NREG].p = p, REG[NREG].name = strdup(nm), REG[NREG].state = state, NREG++;
     NPAR += nt_numel(p);
     return p;
 }
@@ -83,6 +96,17 @@ void ink_reg_reset(void)
     free(REG), REG = nullptr, NREG = CREG = 0, NPAR = 0;
 }
 int64_t ink_reg_count(void) { return NPAR; }
+int ink_reg_params(nt *p, const char **names)
+{
+    int n = 0;
+    for (int i = 0; i < NREG; i++)
+        if (!REG[i].state) {
+            if (p) p[n] = REG[i].p;
+            if (names) names[n] = REG[i].name;
+            n++;
+        }
+    return n;
+}
 
 /* ---- layers ---- */
 nt ink_chanv(nt v, int rank)
@@ -222,17 +246,19 @@ ink_model *ink_model_open(const ink_profile *p, const char *ckpt, int batch)
         int n;
         if (st) n = nt_load_safetensors(ckpt) == 0 ? 1 : -1;
         else {
-            n = nt_load_pt(ckpt, nullptr, nullptr);
-            if (n <= 0) n = nt_load_pt(ckpt, "state_dict", nullptr);
+            n = nt_load_pt(ckpt, m->ptkey, nullptr);
+            if (n <= 0 && !m->ptkey) n = nt_load_pt(ckpt, "state_dict", nullptr);
         }
         if (n <= 0) { fprintf(stderr, "ink: %s: no tensors loaded\n", ckpt); ink_model_free(m); return nullptr; }
     }
     if (o->loaded) o->loaded(m);
     return m;
 }
+static void dice_trainer_free(ink_model *m);
 void ink_model_free(ink_model *m)
 {
     if (!m) return;
+    dice_trainer_free(m);
     nt_free_all();
     ink_reg_reset();
     free(m->cfg), free(m->tab), free(m);
@@ -295,35 +321,18 @@ int64_t ink_infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_
     return r;
 }
 
-/* ---- training: one step of the family's original recipe ---- */
-struct ink_trainer {
-    ink_model *m;
+/* ---- the timesformer / v8in training recipe ---- */
+typedef struct {
     nt_opt opt;
     nt *ps;
     int n;
-};
-ink_trainer *ink_train_new(ink_model *m)
+} dice_trainer;
+static void dice_trainer_free(ink_model *m)
 {
-    if (!OPS[m->p->fam]->logits) { fprintf(stderr, "ink: no training step for %s\n", ink_family_name(m->p->fam)); return nullptr; }
-    ink_trainer *t = calloc(1, sizeof *t);
-    t->m = m;
-    t->ps = malloc(sizeof(nt) * (size_t)NREG);
-    for (int i = 0; i < NREG; i++)   /* trainable: not buffers or running statistics */
-        if (!ends(REG[i].name, ".running_mean") && !ends(REG[i].name, ".running_var") && !ends(REG[i].name, ".inv_freqs") &&
-            !ends(REG[i].name, ".scales"))
-            t->ps[t->n++] = REG[i].p;
-    nt_opt_init(&t->opt, NT_ADAMW, t->n, t->ps);
-    t->opt.beta1 = 0.9, t->opt.beta2 = 0.999, t->opt.eps = 1e-8;   /* torch.optim.AdamW's defaults */
-    if (m->p->fam == INK_TIMESFORMER) t->opt.lr = 3e-5, t->opt.wd = 0.01;   /* train_timesformer_og.py: AdamW(lr 3e-5) */
-    else t->opt.lr = 2e-5, t->opt.wd = 1e-6;                                  /* training/configs/v8in.json */
-    return t;
-}
-void ink_train_free(ink_trainer *t)
-{
+    dice_trainer *t = m->train;
     if (!t) return;
-    nt_opt_free(&t->opt), free(t->ps), free(t);
+    nt_opt_free(&t->opt), free(t->ps), free(t), m->train = nullptr;
 }
-void ink_train_lr(ink_trainer *t, double lr) { t->opt.lr = lr; }
 /* smp DiceLoss(mode binary, from logits): over the whole batch, 0 without positives; + SoftBCEWithLogitsLoss(smooth 0.25) */
 static nt dice_softbce(nt lg, nt y)
 {
@@ -335,15 +344,26 @@ static nt dice_softbce(nt lg, nt y)
     nt bce = nt_mean_all(nt_add(nt_sub(nt_relu(lg), nt_mul(lg, st)), nt_log(nt_adds(nt_exp(nt_neg(nt_abs(lg))), 1))));
     return nt_add(nt_muls(dice, 0.5), nt_muls(bce, 0.5));
 }
-double ink_train_step(ink_trainer *t, const float *x, const float *labels)
+double ink_train_dice_bce(ink_model *m, nt (*logits)(ink_model *, nt), double lr0, double wd, const float *x, const float *labels,
+                          const float *mask, double lr)
 {
-    ink_model *m = t->m;
+    if (mask) { fprintf(stderr, "ink: %s: the recipe has no loss mask\n", m->p->id); return NAN; }
+    dice_trainer *t = m->train;
+    if (!t) {
+        t = m->train = calloc(1, sizeof *t);
+        t->n = ink_reg_params(nullptr, nullptr);
+        t->ps = malloc(sizeof(nt) * (size_t)t->n);
+        ink_reg_params(t->ps, nullptr);
+        nt_opt_init(&t->opt, NT_ADAMW, t->n, t->ps);
+        t->opt.beta1 = 0.9, t->opt.beta2 = 0.999, t->opt.eps = 1e-8, t->opt.wd = wd;   /* torch.optim.AdamW's defaults */
+    }
+    t->opt.lr = lr > 0 ? lr : -lr * lr0;
     const ink_profile *p = m->p;
     const int64_t B = m->batch, T = p->tile;
     float loss = 0;
     nt_step_begin();
     ink_training = 1;
-    nt lg = OPS[p->fam]->logits(m, nt_input(NT_F32, 5, (int64_t[]){B, 1, p->depth, T, T}, x));
+    nt lg = logits(m, nt_input(NT_F32, 5, (int64_t[]){B, 1, p->depth, T, T}, x));
     ink_training = 0;
     nt y = nt_input(NT_F32, 4, (int64_t[]){B, 1, T, T}, labels);
     const int64_t h = nt_dim(lg, 2), w = nt_dim(lg, 3);
@@ -353,8 +373,15 @@ double ink_train_step(ink_trainer *t, const float *x, const float *labels)
     nt l = dice_softbce(lg, y);
     nt *g = malloc(sizeof(nt) * (size_t)t->n);
     nt_grad(l, t->n, t->ps, g);
-    nt ss = nt_const(0);   /* clip_grad_norm_(1.0): g max_norm / (|g| + 1e-6) when that is under 1 */
-    for (int i = 0; i < t->n; i++) ss = nt_add(ss, nt_sum_all(nt_square(g[i])));
+    /* clip_grad_norm_(1.0): g max_norm / (|g| + 1e-6) when that is under 1; the squared norms gathered 32 at a time (one
+       kernel may touch at most 256 buffers) */
+    nt ss = nt_const(0);
+    for (int i0 = 0; i0 < t->n; i0 += 32) {
+        nt e[32];
+        const int k = t->n - i0 < 32 ? t->n - i0 : 32;
+        for (int i = 0; i < k; i++) e[i] = ink_rs(nt_sum_all(nt_square(g[i0 + i])), 1, (int64_t)1);
+        ss = nt_add(ss, nt_sum_all(nt_concat(k, e, 0)));
+    }
     nt sc = nt_min(nt_div(nt_const(1.0), nt_adds(nt_sqrt(ss), 1e-6)), nt_const(1));
     for (int i = 0; i < t->n; i++) g[i] = nt_mul(g[i], sc);
     nt_opt_step(&t->opt, g);
@@ -362,4 +389,16 @@ double ink_train_step(ink_trainer *t, const float *x, const float *labels)
     nt_step_end();
     free(g);
     return loss;
+}
+
+double ink_train_step(ink_model *m, const float *x, const float *y, const float *mask, double lr)
+{
+    const ink_ops *o = OPS[m->p->fam];
+    if (!o->train) { fprintf(stderr, "ink: no training recipe for the %s family\n", ink_family_name(m->p->fam)); return NAN; }
+    return o->train(m, x, y, mask, lr);
+}
+int ink_prepare_tile(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, float *out)
+{
+    const ink_ops *o = OPS[m->p->fam];
+    return o->prepare ? o->prepare(m, vol, D, H, W, dir, y0, x0, out) : -1;
 }

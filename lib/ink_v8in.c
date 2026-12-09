@@ -160,4 +160,8 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
     return n * (((dir & 1) && fwd) + ((dir & 2) && rev));
 }
 
-const ink_ops ink_v8in_ops = {nullptr, probs, nullptr, infer, forward};
+static double train(ink_model *m, const float *x, const float *y, const float *mask, double lr)
+{
+    return ink_train_dice_bce(m, forward, 2e-5, 1e-6, x, y, mask, lr);   /* training/configs/v8in.json: lr 2e-5, weight_decay 1e-6 */
+}
+const ink_ops ink_v8in_ops = {.forward = probs, .infer = infer, .train = train};

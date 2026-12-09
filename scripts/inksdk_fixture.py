@@ -45,11 +45,14 @@ def synth_array(name, n):
 
 
 def synth_model(model):
-    """ink_model_synth on a PyTorch model: every floating tensor of its state dict by name and role"""
+    """ink_model_synth on a PyTorch model: every floating tensor of its state dict by name and role (a tensor under several
+    names, e.g. vesuvius's ConvDropoutNormReLU conv / all_modules.0, by its first)"""
     sd = model.state_dict()
+    seen = set()
     for name, t in sd.items():
-        if not t.is_floating_point() or name.endswith(".inv_freqs") or name.endswith(".scales"):
+        if not t.is_floating_point() or name.endswith(".inv_freqs") or name.endswith(".scales") or t.data_ptr() in seen:
             continue
+        seen.add(t.data_ptr())
         n, r = t.numel(), t.dim()
         u = synth_array(name, n); s = 2 * u - 1
         if name.endswith(".running_var"): v = 0.5 + u
@@ -147,5 +150,60 @@ with torch.no_grad():
         for rev in (False, True):
             emit("V8IN_MAP_" + ("R" if rev else "F"), predict_stack(m, stack, reverse=rev, stride=21, batch_size=4, num_workers=0, device="cpu"))
         train("V8IN_TRAIN", m, 24, 1e-3, 1e-6)
+    elif a.family == "ink9um":
+        # villa's make_model on a shrunk config (lib/ink_ink9um_test.c's arch {stem 4, 3 stages, 4 8 8, blocks 1 2 1}), saved as
+        # a repo-training payload and run by villa's infer.py as the adapter runs it (CPU, so f32)
+        import os, subprocess, tempfile
+        villa = Path(os.environ.get("VILLA", "/data/inksdk-villa"))
+        sys.path[:0] = [str(villa / "vesuvius" / "src"), str(villa / "ink-detection")]
+        from koine_machines.models.make_model import make_model
+        from koine_machines.inference.infer import normalize_training_config_for_inference
+        from ink_sdk.io import write_zarr
+        from ink_sdk.adapters.ink9um import _read_map
+        cfg = {"model_type": "vesuvius_unet_3d_stem_2d", "mode": "flat", "crop_size": [17, 128, 128], "in_channels": 1,
+               "image_normalization": {"mode": "robust_mad", "percentile_lower": 1.0, "percentile_upper": 99.0},
+               "model_config": {"autoconfigure": True, "basic_encoder_block": "BasicBlockD", "basic_decoder_block": "ConvBlock",
+                                "stem_channels": 4, "z_projection_mode": "none", "features_per_stage": [4, 8, 8],
+                                "n_blocks_per_stage": [1, 2, 1], "n_conv_per_stage_decoder": [1, 1],
+                                "strides": [[1, 1], [2, 2], [2, 2]], "pool_op_kernel_sizes": [[1, 1], [2, 2], [2, 2]]},
+               "targets": {"ink": {"activation": "none", "out_channels": 1, "z_projection_mode": "none"}}}
+        m = synth_model(make_model(normalize_training_config_for_inference(cfg))).eval()
+        emit("INK9_TILES", m(tiles(17, 128))["ink"].sigmoid())
+        work = Path(tempfile.mkdtemp(prefix="inksdk9fx-"))
+        torch.save({"model": m.state_dict(), "config": cfg, "step": 0}, work / "tiny.pth")
+        vol = synth_volume(19, 100, 300)
+        vol[:, :, 172:] = 0   # the last patch column has no scan: skipped, its own pixels 0
+        write_zarr(work / "v.zarr", vol, overwrite=True)
+        env = dict(os.environ, PYTHONPATH=f"{villa / 'ink-detection'}:{villa / 'vesuvius' / 'src'}", CUDA_VISIBLE_DEVICES="")
+        subprocess.run([sys.executable, "-m", "koine_machines.inference.infer", str(work / "v.zarr"), str(work / "tiny.pth"),
+                        str(work / "ink.tif"), "--overlap", "0.5", "--blend-mode", "hann", "--direction", "both", "--batch-size",
+                        "1", "--amp-dtype", "bf16", "--no-compile", "--num-workers", "0"], check=True, env=env, capture_output=True)
+        emit("INK9_MAP_F", _read_map(work / "ink.tif"))
+        emit("INK9_MAP_R", _read_map(work / "ink_reverse.tif"))
+        # training (train.py's step, fp32, constant lr): its loss (create_loss_from_config), clip_grad_norm_, vesuvius
+        # create_optimizer; 3 steps on the 2 tiles, labels synth("y") > 0.5, supervised where synth("mask") > 0.2
+        from koine_machines.training.loss.losses import create_loss_from_config
+        from vesuvius.models.training.optimizers import create_optimizer
+        tc = dict(cfg, optimizer="sgd", learning_rate=0.01, weight_decay=3e-5, grad_clip=1.0,
+                  loss={"bce_label_smoothing": 0.5, "dice_label_smoothing": 0.0})
+        loss_fn = create_loss_from_config(tc)
+        opt = create_optimizer({"name": "sgd", "learning_rate": 0.01, "weight_decay": 3e-5, "betas": (0.9, 0.999), "momentum": 0.99,
+                                "nesterov": True}, m)
+        x = tiles(17, 128)
+        y = torch.from_numpy((synth_array("y", 2 * 128 * 128) > 0.5).astype(np.float32).reshape(2, 1, 128, 128))
+        mk = torch.from_numpy((synth_array("mask", 2 * 128 * 128) > 0.2).astype(np.float32).reshape(2, 1, 128, 128))
+        losses = []
+        with torch.enable_grad():
+            m.train()
+            for _ in range(3):
+                l = loss_fn(m(x)["ink"].float(), torch.cat([y, 1 - mk], dim=1))
+                l = l[0] if isinstance(l, tuple) else l
+                losses.append(float(l))
+                l.backward()
+                torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
+                opt.step(); opt.zero_grad(set_to_none=True)
+        m.eval()
+        print("static const double INK9_TRAIN_LOSS[3] = {" + ", ".join(f"{v:.9g}" for v in losses) + "};")
+        emit("INK9_TRAIN_TILES", m(x)["ink"].sigmoid())
     else:
         raise SystemExit(f"no fixture for {a.family}")

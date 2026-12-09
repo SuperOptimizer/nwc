@@ -28,10 +28,12 @@ static float *synth_tiles(int64_t n)
     for (int64_t i = 0; i < n; i++) x[i] = (float)ink_synth("x", i);
     return x;
 }
+int64_t ink_test_blank_from;   /* > 0: the synthetic volume's columns from this one are 0 too (no CT) */
 static uint8_t *synth_volume(int64_t D, int64_t H, int64_t W)   /* the first 5 columns 0 (no CT) */
 {
     uint8_t *v = malloc((size_t)(D * H * W));
-    for (int64_t i = 0; i < D * H * W; i++) v[i] = i % W < 5 ? 0 : (uint8_t)floor(ink_synth("vol", i) * 256);
+    for (int64_t i = 0; i < D * H * W; i++)
+        v[i] = i % W < 5 || (ink_test_blank_from > 0 && i % W >= ink_test_blank_from) ? 0 : (uint8_t)floor(ink_synth("vol", i) * 256);
     return v;
 }
 /* the shrunk net of profile `id` on two synthetic tiles, and its pipeline on a D x H x W synthetic volume */
@@ -68,16 +70,13 @@ static int train3(const char *id, const int *arch, double lr, const double *e, d
     const int64_t T = p.tile, tv = (int64_t)p.depth * T * T;
     float *x = synth_tiles(2 * tv), *y = malloc(sizeof(float) * (size_t)(2 * T * T));
     for (int64_t i = 0; i < 2 * T * T; i++) y[i] = ink_synth("y", i) > 0.7 ? 1.0f : 0.0f;
-    ink_trainer *t = ink_train_new(m);
-    ink_train_lr(t, lr);
     double worst = 0;
     for (int s = 0; s < 3; s++) {
-        const double l = ink_train_step(t, x, y);
+        const double l = ink_train_step(m, x, y, nullptr, lr);
         if (getenv("INK_TEST_VERBOSE")) printf("  step %d loss %.9g (PyTorch %.9g)\n", s, l, e[s]);
         worst = fmax(worst, fabs(l - e[s]));
     }
     printf("  %-12s max |d| %.2e%s\n", "train loss", worst, worst <= tol ? "" : "  FAIL");
-    ink_train_free(t);
     ink_model_free(m);
     free(x), free(y);
     return worst > tol;

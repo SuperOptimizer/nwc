@@ -217,4 +217,8 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
     return nt_ * ((dir & 1) && fwd ? 1 : 0) + nt_ * ((dir & 2) && rev ? 1 : 0);
 }
 
-const ink_ops ink_timesformer_ops = {open, probs, loaded, infer, forward};
+static double train(ink_model *m, const float *x, const float *y, const float *mask, double lr)
+{
+    return ink_train_dice_bce(m, forward, 3e-5, 0.01, x, y, mask, lr);   /* train_timesformer_og.py: AdamW(lr 3e-5), default decay */
+}
+const ink_ops ink_timesformer_ops = {.open = open, .forward = probs, .loaded = loaded, .infer = infer, .train = train};

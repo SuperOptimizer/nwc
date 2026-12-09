@@ -333,30 +333,123 @@ static void norm_name(const char *in, const char *strip, char *out, size_t cap)
     if (ls && !strncmp(out, strip, ls)) memmove(out, out + ls, strlen(out + ls) + 1);
 }
 
-int nt_load_pt(const char *path, const char *key, const char *strip)
+/* a checkpoint open: its bytes mapped, its zip directory, its pickle run */
+typedef struct {
+    const uint8_t *b;
+    size_t len;
+    zipf z;
+    vm m;
+    pv *root;
+    char dir[512];   /* the archive's folder: "<name>/" before data.pkl */
+} ptf;
+static int pt_open(ptf *f, const char *path)
 {
+    memset(f, 0, sizeof *f);
     const int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) < 0) { close(fd); return -1; }
-    const size_t len = (size_t)st.st_size;
-    const uint8_t *b = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    f->len = (size_t)st.st_size;
+    f->b = mmap(nullptr, f->len, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
-    if (b == MAP_FAILED) return -1;
-    zipf z;
+    if (f->b == MAP_FAILED) return -1;
     const zent *pk = nullptr;
-    if (zip_open(&z, b, len) || !(pk = zip_find(&z, "data.pkl"))) {
+    if (zip_open(&f->z, f->b, f->len) || !(pk = zip_find(&f->z, "data.pkl"))) {
         fprintf(stderr, "nwc: %s: not a torch zip checkpoint\n", path);
-        munmap((void *)b, len);
+        munmap((void *)f->b, f->len);
         return -1;
     }
-    char dir[512];   /* the archive's folder: "<name>/" before data.pkl */
-    snprintf(dir, sizeof dir, "%.*s", (int)(strlen(pk->name) - 8), pk->name);
-    vm m = {0};
-    pv *root = unpickle(&m, b + pk->off, (size_t)pk->size), *d = key ? dict_get(root, key) : root;
+    snprintf(f->dir, sizeof f->dir, "%.*s", (int)(strlen(pk->name) - 8), pk->name);
+    f->root = unpickle(&f->m, f->b + pk->off, (size_t)pk->size);
+    return 0;
+}
+static void pt_close(ptf *f)
+{
+    for (int64_t i = 0; i < f->m.nall; i++) {
+        pv *v = f->m.all[i];
+        if (v->k == PV_STR || v->k == PV_GLOBAL) free(v->s);
+        free(v->it), free(v);
+    }
+    free(f->m.all), free(f->m.stk), free(f->m.memo);
+    for (int i = 0; i < f->z.n; i++) free(f->z.e[i].name);
+    free(f->z.e);
+    munmap((void *)f->b, f->len);
+}
+
+/* ---- a value as JSON (nt_pt_json): opaque objects, storages and tensors as null ---- */
+typedef struct { char *s; size_t n, cap; } sbuf;
+static void sputs(sbuf *o, const char *t)
+{
+    const size_t n = strlen(t);
+    if (o->n + n + 1 > o->cap) o->cap = 2 * (o->n + n + 1) + 64, o->s = realloc(o->s, o->cap);
+    memcpy(o->s + o->n, t, n + 1), o->n += n;
+}
+static void jstr_out(sbuf *o, const char *s)
+{
+    sputs(o, "\"");
+    for (const unsigned char *c = (const unsigned char *)s; *c; c++) {
+        char e[8];
+        if (*c == '"' || *c == '\\') e[0] = '\\', e[1] = (char)*c, e[2] = 0;
+        else if (*c < 0x20) snprintf(e, sizeof e, "\\u%04x", *c);
+        else e[0] = (char)*c, e[1] = 0;
+        sputs(o, e);
+    }
+    sputs(o, "\"");
+}
+static void json_out(sbuf *o, const pv *v, int depth)
+{
+    char t[40];
+    if (!v || depth > 64) { sputs(o, "null"); return; }
+    switch (v->k) {
+    case PV_BOOL: sputs(o, v->i ? "true" : "false"); break;
+    case PV_INT: snprintf(t, sizeof t, "%lld", (long long)v->i), sputs(o, t); break;
+    case PV_FLOAT:
+        if (isfinite(v->f)) snprintf(t, sizeof t, "%.17g", v->f), sputs(o, t);
+        else sputs(o, "null");
+        break;
+    case PV_STR: jstr_out(o, v->s); break;
+    case PV_TUPLE: case PV_LIST:
+        sputs(o, "[");
+        for (int i = 0; i < v->n; i++) { if (i) sputs(o, ","); json_out(o, v->it[i], depth + 1); }
+        sputs(o, "]");
+        break;
+    case PV_DICT:
+        sputs(o, "{");
+        for (int i = 0; i < v->n; i++) {
+            const pv *k = v->it[2 * i];
+            if (i) sputs(o, ",");
+            if (k->k == PV_STR) jstr_out(o, k->s);
+            else { sbuf kb = {0}; json_out(&kb, k, depth + 1); jstr_out(o, kb.s ? kb.s : ""); free(kb.s); }
+            sputs(o, ":");
+            json_out(o, v->it[2 * i + 1], depth + 1);
+        }
+        sputs(o, "}");
+        break;
+    default: sputs(o, "null");
+    }
+}
+char *nt_pt_json(const char *path, const char *key)
+{
+    ptf f;
+    if (pt_open(&f, path)) return nullptr;
+    const pv *v = key ? dict_get(f.root, key) : f.root;
+    sbuf o = {0};
+    if (v) json_out(&o, v, 0);
+    pt_close(&f);
+    return o.s;
+}
+
+int nt_load_pt(const char *path, const char *key, const char *strip)
+{
+    ptf f;
+    if (pt_open(&f, path)) return -1;
+    const uint8_t *b = f.b;
+    const zipf z = f.z;
+    const char *dir = f.dir;
+    pv *d = key ? dict_get(f.root, key) : f.root;
     if (!d || d->k != PV_DICT) {
         fprintf(stderr, "nwc: %s: no dict '%s' at the top level\n", path, key ? key : "");
-        munmap((void *)b, len);
+        pt_close(&f);
         return -1;
     }
     int np = 0;
@@ -418,14 +511,6 @@ int nt_load_pt(const char *path, const char *key, const char *strip)
         fprintf(stderr, "nwc: %s[%s]: %d tensors loaded, %d not in the program, %d parameters not loaded\n", path, key ? key : "", loaded,
                 skipped, missing);
     free(used), free(ps);
-    for (int64_t i = 0; i < m.nall; i++) {
-        pv *v = m.all[i];
-        if (v->k == PV_STR || v->k == PV_GLOBAL) free(v->s);
-        free(v->it), free(v);
-    }
-    free(m.all), free(m.stk), free(m.memo);
-    for (int i = 0; i < z.n; i++) free(z.e[i].name);
-    free(z.e);
-    munmap((void *)b, len);
+    pt_close(&f);
     return loaded;
 }

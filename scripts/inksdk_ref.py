@@ -95,6 +95,38 @@ def run():
         for rev in dirs:
             maps["reverse" if rev else "forward"] = predict_stack(model, stack, reverse=rev, stride=profile.input.stride,
                 batch_size=a.batch or profile.execution.batch, num_workers=0, device=a.device)
+    elif fam == "ink9um":
+        # the adapter's command (ScrollPrize/villa koine_machines.inference.infer) run in this process, so the model can be
+        # hooked / compiled; the interpreter needs vesuvius importable (VILLA=/path/to/villa; vesuvius/src on sys.path)
+        import tempfile
+        villa = Path(os.environ.get("VILLA", "/data/inksdk-villa"))
+        for p in (villa / "vesuvius" / "src", villa / "ink-detection"):
+            if str(p) not in sys.path: sys.path.insert(0, str(p))
+        import koine_machines.inference.infer as I
+        from ink_sdk.io import write_zarr
+        from ink_sdk.adapters.ink9um import _read_map
+        if not hasattr(I, "_nwc_build"):
+            I._nwc_build = I.build_repo_training_model_bundle
+            def build(payload, path):
+                b = I._nwc_build(payload, path)
+                if a.tiles:
+                    hook(lambda y: y.float().sigmoid())(b.model)
+                b.model = compiled(b.model)
+                return b
+            I.build_repo_training_model_bundle = build
+        work = Path(tempfile.mkdtemp(prefix="inksdk9-", dir=a.out))
+        write_zarr(work / "prepared.zarr", vol, attrs={"pixel_um": [profile.input.scale_um] * 3}, overwrite=True)
+        args = [str(work / "prepared.zarr"), str(profile.checkpoint_path(models)), str(work / "ink.tif"),
+                "--overlap", str(profile.input.overlap), "--blend-mode", str(profile.execution.blend),
+                "--direction", str(profile.execution.direction), "--batch-size", str(a.batch or profile.execution.batch),
+                "--amp-dtype", "default" if fp32 else str(profile.execution.amp), "--no-compile", "--num-workers", "0"]
+        if a.device == "cpu": os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        if I.main(args) not in (0, None): raise SystemExit("infer failed")
+        d = profile.execution.direction
+        if d in ("forward", "both"): maps["forward"] = _read_map(work / "ink.tif")
+        if d == "both": maps["reverse"] = _read_map(work / "ink_reverse.tif")
+        if d == "reverse": maps["reverse"] = _read_map(work / "ink.tif")
+        import shutil; shutil.rmtree(work)
     else:
         raise SystemExit(f"no reference for {fam}")
     return maps

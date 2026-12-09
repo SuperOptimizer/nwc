@@ -10,6 +10,8 @@ struct ink_model {
     int64_t nparams;
     void *cfg;   /* family-specific */
     float *tab;  /* family tables (timesformer rotary sin / cos) */
+    const char *ptkey;   /* a torch checkpoint's state dict under this top-level key (the open hook may set it) */
+    void *train;         /* the training recipe's state (ink.c's ink_train_dice_bce) */
 };
 
 typedef struct {
@@ -17,10 +19,16 @@ typedef struct {
     nt (*forward)(ink_model *, nt x);
     void (*loaded)(ink_model *);                  /* after the checkpoint (derived tables) */
     int64_t (*infer)(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid);
-    nt (*logits)(ink_model *, nt x);              /* training: [B][1][h][w] logits (null: no training step) */
+    double (*train)(ink_model *, const float *x, const float *y, const float *mask, double lr);   /* one step (may be null) */
+    int (*prepare)(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, float *out);
 } ink_ops;
-extern int ink_training;   /* set while a training step is built: BatchNorm on batch statistics, running statistics updated */
-extern const ink_ops ink_timesformer_ops, ink_v8in_ops;
+extern const ink_ops ink_timesformer_ops, ink_v8in_ops, ink_ink9um_ops;
+/* the timesformer / v8in training recipe (ink.c): 0.5 smp Dice + 0.5 soft BCE (smoothing 0.25) on logits(m, x) [B][1][h][w],
+   labels nearest-sampled to h x w, gradient norm clipped to 1, AdamW (lr, weight decay as given; lr < 0 in the call: -lr times
+   it), BatchNorm (ink_bn) on batch statistics while ink_training */
+double ink_train_dice_bce(ink_model *m, nt (*logits)(ink_model *, nt), double lr0, double wd, const float *x, const float *y,
+                          const float *mask, double lr);
+extern int ink_training;
 
 /* parameters by state-dict name: the same name gives the same tensor. init > 0: normal with that std, 0: zeros, < 0: the
    constant -init. state: not trainable (running statistics, buffers). */
@@ -29,6 +37,7 @@ nt ink_P1(int64_t n, double init, const char *fmt, ...);
 nt ink_find(const char *name);   /* a registered tensor, or null */
 void ink_reg_reset(void);
 int64_t ink_reg_count(void);
+int ink_reg_params(nt *p, const char **names);   /* the trainable tensors (p, names may be null): their count */
 
 /* layers in torch's layouts; pre is the module's name ("backbone.layer1.0.conv1") */
 nt ink_chanv(nt v, int rank);                                                   /* [C] -> [1][C][1..] */
