@@ -153,6 +153,51 @@ NWC_TEST_F(jit_big_cpu, NWC_T_QUICK);
 static int test_jit_big_gpu(void) { return have_gpu() ? big(BK_GPU) : (printf("  no GPU\n"), NWC_SKIP); }
 NWC_TEST_F(jit_big_gpu, NWC_T_QUICK | NWC_T_PLAIN);   /* (indexing at f32's exactness) */
 
+/* indices near and past 2^31 (emit.c lift_ok: a map's sizes are its arguments, its divisions the 31-bit magic nwc_udiv, only
+   when every index stays below 2^31; past it 64-bit literals). x u8 [3][7][L]; z = pad(reshape(transpose(x, 0, 1), [21, L]),
+   lo {1, 3}, hi {2, 1}): the row decoded by a division and a modulo of 3, its dividend -1 in the pad (floor division of a
+   negative: the literal path); m = the rows' maxima (a reduction of L). L 89478480: z 2^31 - 32 elements, lifted, dividends up
+   to its last; L 102261127: x and z past 2^31 (2.1 and 2.5 GB on the GPU, z 9.8 GB of floats on the host), 64-bit */
+static int wide(int64_t L)
+{
+    const int64_t nx = 21 * L, W = L + 4, nz = 24 * W;
+    uint8_t *x = malloc((size_t)nx);
+    float *z = malloc(sizeof *z * (size_t)nz), m[21];   /* (outputs are floats: nt_out) */
+    if (!x || !z) return free(x), free(z), printf("  no memory\n"), NWC_SKIP;
+    for (int64_t i = 0; i < nx; i++) x[i] = (uint8_t)((uint32_t)((uint64_t)i * 2654435761u) >> 24) % 200;
+    for (int r = 0; r < 21; r++) x[r * L + L - 1 - 37 * r] = (uint8_t)(210 + r);   /* (each row's maximum, near its end) */
+    nwc_set_backend(BK_GPU);
+    nt_step_begin();
+    nt X = nt_input_ref(NT_U8, 3, (int64_t[]){3, 7, L}, x);
+    nt_out(nt_pad(nt_reshape(nt_transpose(X, 0, 1), 2, (int64_t[]){21, L}), (int64_t[]){1, 3}, (int64_t[]){2, 1}), z);
+    nt_out(nt_amax(X, 4, 0), m);
+    nt_step_end();
+    nt_free_all();
+    nwc_set_backend(BK_CPU);
+    int64_t bad = 0, first = -1;
+    for (int64_t r = 0; r < 24; r++)
+        for (int64_t c = 0; c < W; c++) {
+            const int64_t rr = r - 1, cc = c - 3;
+            const float want = rr >= 0 && rr < 21 && cc >= 0 && cc < L ? x[((rr % 3) * 7 + rr / 3) * L + cc] : 0;
+            if (z[r * W + c] != want && !bad++) first = r * W + c;
+            if (z[r * W + c] != want && bad <= 30 && getenv("NWC_WIDE_V"))
+                printf("    z[%lld][%lld] %g, not %g (x %lld)\n", (long long)r, (long long)c, (double)z[r * W + c], (double)want,
+                       rr >= 0 && rr < 21 && cc >= 0 && cc < L ? (long long)(((rr % 3) * 7 + rr / 3) * L + cc) : -1ll);
+        }
+    int mbad = 0;
+    for (int r = 0; r < 21; r++) mbad += m[r] != (float)(210 + r);
+    printf("  L %lld: z %lld elements, %lld wrong (first at %lld); row maxima %d wrong\n", (long long)L, (long long)nz, (long long)bad,
+           (long long)first, mbad);
+    free(x), free(z);
+    return bad || mbad;
+}
+static int test_lift_wide_gpu(void)
+{
+    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    return wide(89478480) | wide(102261127);
+}
+NWC_TEST_F(lift_wide_gpu, NWC_T_SOLO | NWC_T_BIG);
+
 /* training: the same run on the reference and on bk; the loss curves agree and the steps replay one program */
 static int train(int bk)
 {

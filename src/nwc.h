@@ -189,6 +189,8 @@ enum {
                           NWC_TEST_NOPLAIN=1 runs it in the mode anyway */
     NWC_T_HW = 16,     /* needs a GPU feature only some have (tcgen05: sm_100a / sm_103a): its skip elsewhere is not a failure
                           under NWC_TEST_REQUIRE_GPU */
+    NWC_T_BIG = 32,    /* needs about 10 GB of the GPU: runs holding the GPU's big-test lock (/tmp/nwc-bigtest-<CUDA_VISIBLE_DEVICES>.lock),
+                          so concurrent `nwc test` runs on one GPU (scripts/testmodes.sh's modes) take turns at it */
 };
 typedef struct { const char *name; int (*fn)(void); int flags; const char *file; } nwc_test;   /* file: its area (`nwc test --area`) */
 #define NWC_TEST_F(n, f) __attribute__((used, section("nwc_tests"))) static const nwc_test nwc_test_##n = {#n, test_##n, f, __FILE__}

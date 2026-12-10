@@ -254,6 +254,7 @@ int nwc_gemm_ok(const kern *, const gcfg *);
 int nwc_cu_blockred(const kern *);
 int nwc_cu_warpred(const kern *);                               /* a reduction, a warp an output (emit.c) */
 int nwc_cu_colred(const kern *);                                /* a reduction, 32 outputs a block (emit.c) */
+int nwc_cu_chred(const jprog *, const kern *);                   /* a reduction to a channels-last operand's channels, a block all of them (emit.c) */
 int nwc_cu_unrolled(const kern *);                              /* a map 4 elements a thread (emit.c) */
 int nwc_cu_tmap(const kern *, int *vo, int *vi);                /* a layout-changing map, tiled (emit.c) */
 int64_t nwc_cu_tmap_tiles(const kern *, int vo, int vi);        /* its blocks */
@@ -270,6 +271,7 @@ char *nwc_emit_cu_conv(const jprog *, int ki, const char *name);   /* name: null
 int nwc_conv_params(const kern *, int vals[NWC_DV][8]);           /* the tuner's values of each variant parameter (kern dv) */
 int nwc_conv_variant(const kern *, const int dv[NWC_DV], char *sig, size_t n);   /* 0: no such plan; else its signature */
 double nwc_conv_model(const kern *, const int dv[NWC_DV], int sms, int thr_sm, size_t smem_sm, int *fam, double feat[3]);   /* the tuner's cost model (lower: faster) */
+uint64_t nwc_conv_geom(const kern *);   /* its geometry, not its text: the key of the tuner's shipped picks */
 extern int nwc_conv_cands_done;   /* NWC_CONV_CANDS=1: the convs' candidates compiled so far (jit.c nwc_conv_cands_cc) */
 int nwc_conv_pack(const kern *);                                  /* CONV: its weights' packing (1 direct, 2 Winograd, 3 tcgen05) */
 int nwc_conv_wino(const kern *);                                  /* CONV: its plan is Winograd F(2,3) */
@@ -348,7 +350,7 @@ void nwc_raw_free(void *);
 typedef struct { int programs, compiles, runs; } nwc_jit_stats;
 nwc_jit_stats nwc_jit_get_stats(void);
 /* NWC_JIT_TIMES=1: where the compile / tune time goes, printed at exit */
-typedef struct { double mcc, pre, tload, tgemm, tgl, tconv, tcl, srch, build, first; long nwarm, nmcc, nccache, npre, nprek, ngemm, ngl, nconv, ncl, nrounds, nbuild; } nwc_jt_t;
+typedef struct { double mcc, pre, tload, tgemm, tgl, tconv, tcl, srch, build, first; long nwarm, nmcc, nccache, npre, nprek, ngemm, ngl, nconv, ncl, nrounds, nbuild, nship; } nwc_jt_t;
 extern nwc_jt_t nwc_jt;
 void nwc_jit_log(const char *fmt, ...);
 double nwc_wall(void);
