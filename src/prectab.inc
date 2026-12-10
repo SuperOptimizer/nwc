@@ -1,12 +1,13 @@
 /* nwc's precision table, version 1: NWC_PREC=auto's choice per calibrated net (prec.c tab_line).
    One string a net and mode: "name mode signature sites choice", the choice one character a site (f f32, b bf16, 8 fp8, 4 mx4;
    prec.c's header). Made by scripts/preccal.sh (NWC_PREC=search over examples/nets, NET_PRETRAIN=200, untuned, once; RTX PRO
-   4500 Blackwell, 2026-12-09, NWC_PREC_K 10) and scripts/prectab.py --inc; a net whose graph changes, or one not here, falls back
+   4500 Blackwell, 2026-12-09, NWC_PREC_K 10; ufsm_tiny and ift3 the bf16 baseline: their choices were not 3% faster than it,
+   NWC_PREC_CONFIRM) and scripts/prectab.py --inc; a net whose graph changes, or one not here, falls back
    to the rules until it is calibrated again. */
-    "ufsm_tiny infer 667f8caf4d4acf29 50 b8bf8bbbf8bf8bbbf8bf8bbbf8bf8bb8bf8bb8bf8bb8bf8bfb",
-    "ufsm_tiny train abd88a7623192e10 79 444444444444444444444444444444444444444444444444fb44444444444444444444444444444",
-    "ift3 infer 0ac6aac92225845f 89 b8bf8bbbf8bf8bbbf8bf8bbbf8bf8bbbf8bf8bbbf8bf8bbb8b8b8bf8bb8bf8bb8bf8bb8bf8bb8bf8bb8bf8bfb",
-    "ift3 train e8a1e8670b5b140e 140 444444444444444444444444444444444444444444444444444444444444444444444444444444444444444fb444444444444444444444444444444444444444444444444444",
+    "ufsm_tiny infer 667f8caf4d4acf29 50 fbffbffffbffbffffbffbffffbffbffbffbffbffbffbffbffb",
+    "ufsm_tiny train abd88a7623192e10 79 fbffbffffbffbffffbffbffffbffbffbffbffbffbffbffbffbfffffffffffffffffffffffffffff",
+    "ift3 infer 0ac6aac92225845f 89 fbffbffffbffbffffbffbffffbffbffffbffbffffbffbfffbfbfbffbffbffbffbffbffbffbffbffbffbffbffb",
+    "ift3 train e8a1e8670b5b140e 140 fbffbffffbffbffffbffbffffbffbffffbffbffffbffbfffbfbfbffbffbffbffbffbffbffbffbffbffbffbffbfffffffffffffffffffffffffffffffffffffffffffffffffff",
     "papyrus infer bcc9274b8b28ec39 50 b8bf8bbbf8bf8bbbf8bf8bbbf8bf8bb8bf8bb8bf8bb8bf8bfb",
     "papyrus train db5bd786b317ad70 79 444444444444444444444444444444444444444444444444fb44444444444444444444444444444",
     "restore infer 51af350b5d14ee71 78 b8bf8bbbf8bf8bbbf8bf8bbbf8bf8bbbf8bf8bbbf8bf8bb8bf8bb8bf8bb8bf8bb8bf8bb8bf8bfb",
