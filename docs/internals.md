@@ -259,7 +259,12 @@ within 8.4e-5.
 
 Precision by default (`NWC_PREC=auto`, prec.c's table and rules): the GPU's default with `NWC_PREC` unset. `NWC_ACT` set,
 or `NWC_GEMM` f32 / tf32, is never auto. Every step runs at `NWC_GEMM=bf16` with each site's format from a table of calibrated nets (`src/prectab.inc`, version
-1; `NWC_PREC_TABLE=file` is read before it). A line is `name mode signature sites choice`; the signature hashes the step's
+2; `NWC_PREC_TABLE=file` is read before it). A line is `name mode signature sites choice [@device]`: a format's speed is the
+device's (ift3's inference at bf16 storage and e4m3 weights: 9% faster than bf16 alone on an RTX 5060 Ti, 18% slower on an
+RTX PRO 4500), so a line may name a GPU class (`nwc_dev_key`: its name and SM count, the tuner's shipped picks' key) and is then
+taken on that GPU only, over a line naming none. The search's choice is never slower than the bf16 baseline (no site stored
+low, bf16 weight operands): the two are timed alternately, best of 3, and the choice kept only when 3% faster. `NWC_PREC=auto`
+that `NWC_ACT` or an f32 / tf32 `NWC_GEMM` overrides stores no sites (it does not search). The signature hashes the step's
 graph's structure: every node's op, type, rank and inputs (by distance back), a parameter's shape, a conv's geometry, the
 roots' kinds. Shapes are left out, so one entry serves the net at any patch or batch. A graph not in the table takes the
 corpus's rules (prec.c `rules`): a training step stores activations (staged ones too) and runs the weights in mx4, with gradients
