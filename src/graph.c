@@ -955,6 +955,29 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
         nt y = nt_conv(nt_reshape(x, 5, xs), nt_reshape(w, 5, ws), s3, p3, d3, groups);
         return nt_reshape(y, 4, (int64_t[]){y->shape[0], y->shape[1], y->shape[3], y->shape[4]});
     }
+    /* a dilated "same" conv (stride 1, pad d (k - 1) / 2, each extent a multiple of its dilation d) as d^3 undilated convs
+       of the interleaved sub-volumes, side by side in the batch (space to batch): the direct conv takes it, where the
+       dilated one was a GEMM over an im2col gather (winding's token refiner: 480 x 480 at 24^3, d 2: 25.4 ms, as 8 x 12^3
+       Winograd 3.9 ms on an RTX PRO 4500 Blackwell SE; the reorders fuse into the maps around it). NWC_DIL_S2B=0: off */
+    const char *ds = getenv("NWC_DIL_S2B");
+    if (nd == 3 && groups == 1 && dil && !(ds && !strcmp(ds, "0"))) {
+        int ok = 1, any = 0, d[3];
+        for (int i = 0; i < 3; i++) {
+            const int k = (int)w->shape[2 + i];
+            d[i] = dil[i], any |= d[i] > 1;
+            ok &= (!stride || stride[i] == 1) && k % 2 == 1 && (pad ? pad[i] : 0) == d[i] * (k - 1) / 2 && x->shape[2 + i] % d[i] == 0;
+        }
+        if (ok && any) {
+            const int64_t N = x->shape[0], C = x->shape[1], q[3] = {x->shape[2] / d[0], x->shape[3] / d[1], x->shape[4] / d[2]};
+            nt v = nt_reshape(x, 8, (int64_t[]){N, C, q[0], d[0], q[1], d[1], q[2], d[2]});
+            v = nt_reshape(nt_permute(v, (int[]){0, 3, 5, 7, 1, 2, 4, 6}), 5, (int64_t[]){N * d[0] * d[1] * d[2], C, q[0], q[1], q[2]});
+            const int p1[3] = {(int)(w->shape[2] - 1) / 2, (int)(w->shape[3] - 1) / 2, (int)(w->shape[4] - 1) / 2};
+            nt y = nt_conv(v, w, nullptr, p1, nullptr, 1);
+            const int64_t Co = y->shape[1];
+            y = nt_reshape(y, 8, (int64_t[]){N, d[0], d[1], d[2], Co, q[0], q[1], q[2]});
+            return nt_reshape(nt_permute(y, (int[]){0, 4, 5, 1, 6, 2, 7, 3}), 5, (int64_t[]){N, Co, x->shape[2], x->shape[3], x->shape[4]});
+        }
+    }
     /* (else a direct conv's group norm and activation of stored tensors, evaluated in its staging: fp8 / mx4 round it there,
        nwc_act_staged) */
     nt_node shape = {.op = OP_CONV, .in = {x, w}};
