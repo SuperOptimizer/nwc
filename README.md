@@ -13,7 +13,7 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 ## Quick start
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
-time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 4bc3e17 (`~/.local/mcc-4bc3e17`, microc main).
+time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc cfc96d1 (`~/.local/mcc-cfc96d1`, microc main).
 
     make                                     # build/nwc (CLI + tests) and build/libnwc.a
     MCUDA_BACKEND=cpu build/nwc test         # all tests on the CPU (make check: same, default env)
@@ -95,7 +95,7 @@ instead of failing to allocate; one that cannot fit even so says why. Gradients 
 | `NWC_ACT` | `f32` (default), `bf16`, `fp8`, `mx4` | storage format of every conv operand (input and, backward, output gradient); fp8 / mx4 are MX blocks of 32 channels with a ue8m0 scale, e4m3 / e2m1 values |
 | `NWC_ACT_SR=1` | | stochastic rounding for the gradients (keyed by element, same each step) |
 | `NWC_ACT_AT` | unset (default), `in` | where fp8 / mx4 rounding happens: at the producer (the conv epilogue stores it; GN + SiLU feeding a direct conv are rounded in its staging and never written, as in ufsm) or at each consumer's operand |
-| `NWC_PREC` | `off` (default), `search` | the compiler picks each stored tensor's and weight operand's format (f32 / bf16 / fp8 / mx4): an error-budget prune on the step's batch, then a short training A/B against f32 (loss within `NWC_PREC_TOL`), the fastest passing; cached per graph key ([details](docs/internals.md)) |
+| `NWC_PREC` | `auto` (the default on the GPU unless `NWC_ACT`, or `NWC_GEMM` f32 / tf32, is set), `search`, `f32` / `off` (the default elsewhere) | each stored tensor's and weight operand's format (f32 / bf16 / fp8 / mx4). `auto`: under `NWC_GEMM=bf16`, a calibrated net's choice from the precision table (`src/prectab.inc`, keyed by the graph's structure, any patch or batch; `NWC_PREC_TABLE=file` first), another graph the corpus's rules (fp8, the heads f32); no search, nothing timed. `search`: an error-budget prune on the step's batch, then a short training A/B against f32 (loss within `NWC_PREC_TOL`), the fastest passing; cached per graph key. `f32`: none (`NWC_ACT`, `NWC_GEMM` as set; `nwc test` sets it) ([details](docs/internals.md)) |
 | `NWC_GRAPHOPT` | `0` (default), `1`, `search` | graph-level superoptimisation before precision and lowering: generated and verified rewrite rules (`nwc rulegen`) plus domain rules (bias before a norm, parallel-conv merging, 1x1 / affine / pooling folds, concat splits, upsample commuting), equality saturation, extraction by a fusion-aware roofline cost, accepted only if nwc's real lowering costs less (`search`: if it runs faster); cached per graph ([docs/graphopt.md](docs/graphopt.md)) |
 | `NWC_JOINT` | unset (default), `1`, `0` | graph rewrite, per-tensor precision and schedule (fusion, recompute, Winograd, kernels) searched together instead of in sequence: a cost model calibrated on measured kernel times ranks them, the best few are timed and pass prec.c's training A/B; cached per graph. Unset: on when `NWC_PREC=search` and `NWC_GRAPHOPT=search` ([docs/joint.md](docs/joint.md)) |
 
@@ -231,7 +231,14 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_KDUMP=1` | print each kernel with the slots it writes and reads and their nodes' ops |
 | `NWC_NO_QSUM=1` | `NWC_ACT`: a gradient's channel sums (bias) in their own kernel, not in its stored format's writer |
 | `NWC_QSUM_ATOMIC=1`, `NWC_DW_ATOMIC=1`, `NWC_WG_ATOMIC=1` | GPU: the stored format's channel sums, the depthwise weight gradient, the chunked direct-conv weight gradient added atomically (default: per-tile / per-chunk partials summed in order, the same bit for bit every run) |
-| `NWC_PREC` | `search`: per-tensor precision search (`off` default) |
+| `NWC_PREC` | `auto` (the GPU's default: the precision table, else rules), `search` (per-tensor precision search), `f32` / `off` |
+| `NWC_PREC_TABLE` | a precision table file read before `src/prectab.inc` (lines `name mode signature sites choice`) |
+| `NWC_PREC_K` | the A/B's bound anchored to bf16: a candidate may deviate up to max(`NWC_PREC_TOL`, K x the bf16 candidate's deviation) (default 10; 0: `NWC_PREC_TOL` alone) |
+| `NWC_PREC_PICK` | `bits` (default): the cheapest passing candidate (post-norm-only ones over bf16 only when 3% faster); `time`: the fastest passing |
+| `NWC_PREC_CONFIRM`, `NWC_PREC_MARGIN` | the choice timed against the bf16 baseline (no site low, bf16 GEMM operands) alternately, 3 rounds; kept only when 3% faster, else the baseline |
+| `NWC_PREC_ALL=1`, `NWC_PREC_EST=1` | the search A/Bs every candidate; estimates each site's error under better MX scales and a block Hadamard rotation |
+| `NET_PRETRAIN=n` | examples/nets inference: n f32 training steps on a learnable target first (trained weights for NWC_PREC's A/B) |
+| `NWC_PREC_PERTURB=0` | the search's second f32 reference run starts from the same parameters, not bf16-rounded ones |
 | `NWC_PREC_BUDGET`, `NWC_PREC_TOL`, `NWC_PREC_STEPS` | the prune's relative RMS error bound (0.2), the A/B's loss tolerance (0.01), its steps (8) |
 | `NWC_PREC_VERBOSE=1`, `NWC_PREC_CACHE=0` | report the search; search again |
 | `NWC_JOINT`, `NWC_JOINT_DIMS`, `NWC_JOINT_TOPK`, `NWC_JOINT_MS` | joint search: on / off; dimensions (`gps`); candidates timed (4); time bound (300000 ms) |

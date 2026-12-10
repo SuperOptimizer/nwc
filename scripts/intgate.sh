@@ -33,7 +33,8 @@
 # Scheduling: one queue, longest first (costs: -p's measurements, else the table); a host takes the next job it can run (its
 # GPU's memory at least the job's GB) when it is free: LPT list scheduling, which also absorbs wrong costs.
 # Locks: a GPU runs one job at a time and belongs to one run (scripts/intgate-host.sh: flock on the host's lock file, owner
-# file), so a relaunched or second gate cannot double up on it.
+# file), so a relaunched or second gate cannot double up on it: its prep waits until the other run gives the host up
+# (LOCKWAIT seconds, default 3600; the other hosts run the jobs meanwhile), then takes it.
 # Output: WORK/time.log "step|host|start|end|exit|note" (epoch s), WORK/summary.txt; exit 0 when every job passed.
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -170,14 +171,15 @@ pop() {   # HOST MEM: the next job for it, removed from the queue (none: nothing
         done < "$WORK/queue"
     ) 8> "$WORK/queue.lock"
 }
+WAITS="RUNHOST=$(hostname) LOCKWAIT=${LOCKWAIT:-3600} JOBWAIT=${JOBWAIT:-120}"
 henv() {   # HOST: the environment of intgate-host.sh there
     case $(kind "$1") in
     local)
         g=${1#gpu}; [ "$1" = cpu ] && g=
-        echo "HW=$WORK/h/$1 SRC=$WORK/src CACHE=$WORK/cache NWC_MCC=$MCC RUNID=$RUNID TUNED='$TUNED' MICROC='$MICROC'" \
+        echo "HW=$WORK/h/$1 SRC=$WORK/src CACHE=$WORK/cache NWC_MCC=$MCC RUNID=$RUNID TUNED='$TUNED' MICROC='$MICROC' $WAITS" \
              "LOCK=/tmp/intgate-$1.lock CUDA_VISIBLE_DEVICES=$g" ;;
     *)  d=$(rdir "$1"); g=; case $1 in *@*) g="CUDA_VISIBLE_DEVICES=${1##*@}" ;; esac
-        echo "HW=$d SRC=$d/src CACHE=$d/cache NWC_MCC=$d/mcc/mcc RUNID=$RUNID TUNED='$TUNED' $g" ;;
+        echo "HW=$d SRC=$d/src CACHE=$d/cache NWC_MCC=$d/mcc/mcc RUNID=$RUNID TUNED='$TUNED' $WAITS $g" ;;
     esac
 }
 hrun() {   # HOST ARGS: intgate-host.sh ARGS on HOST
@@ -228,6 +230,7 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
         echo "$j|$h|$st|$((b - a))|$1|$d" >> "$WORK/results"
         echo "  $(date +%H:%M:%S) $h $j: $st $((b - a)) s (predicted $1)$( [ $st = OK ] || echo ":$d")"
     done
+    hrun "$h" release > /dev/null 2>&1   # (the host is the next run's)
 }
 
 trap 'trap - INT TERM; kill 0' INT TERM   # (stopped: its jobs on this machine with it)

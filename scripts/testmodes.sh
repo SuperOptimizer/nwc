@@ -3,7 +3,8 @@
 # a process of its own (its tests forked, own TMPDIR each; the multinode tests use pre-bound ports and tokens, so the
 # suites do not cross-talk), all sharing NWC_CACHE (safe with concurrent writers). Logs: $OUT/t-<mode>.log.
 #   NWC_TEST_MODES  modes, comma separated (default def,fp8,mx4,go): def, fp8 (NWC_ACT=fp8), mx4 (NWC_ACT=mx4),
-#                   go (NWC_GRAPHOPT=1), bf16 (NWC_GEMM=bf16), cpu (MCUDA_BACKEND=cpu NWC_BACKEND=cpu)
+#                   go (NWC_GRAPHOPT=1), bf16 (NWC_GEMM=bf16), auto (NWC_PREC=auto: the GPU's default outside the tests,
+#                   NWC_GEMM=bf16 and the precision table / rules), cpu (MCUDA_BACKEND=cpu NWC_BACKEND=cpu)
 #   NWC_TEST_J      tests at once in each mode (default 2 per GPU mode)
 #   OUT             the logs' directory (default .)
 #   NWC_TEST_REQUIRE_GPU  default 1: a test skipped in a GPU mode fails (no silent "no GPU")
@@ -21,6 +22,7 @@ for m in $(echo "$modes" | tr , ' '); do
     mx4) e=NWC_ACT=mx4 ;;
     go) e=NWC_GRAPHOPT=1 ;;
     bf16) e=NWC_GEMM=bf16 ;;
+    auto) e=NWC_PREC=auto ;;
     cpu) e="MCUDA_BACKEND=cpu NWC_BACKEND=cpu NWC_TEST_REQUIRE_GPU=0" ;;
     *) echo "testmodes: unknown mode $m" >&2; exit 2 ;;
     esac

@@ -174,7 +174,7 @@ static int test_act_quant(void)
     bad |= act_case("mx4", 1, 2, 8, 40, 16, 5, 0.3, 0);
     return bad;
 }
-NWC_TEST_F(act_quant, NWC_T_QUICK);
+NWC_TEST_F(act_quant, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_ACT / NWC_GEMM itself, f32 the unset baseline) */
 static int test_act_quant_epi(void)   /* (act_quant in three tests, side by side under nwc test -j) */
 {
     int bad = 0;
@@ -188,7 +188,7 @@ static int test_act_quant_epi(void)   /* (act_quant in three tests, side by side
     bad |= act_case("fp8", 1, 1, 3, 8, 16, 5, 8e-2, 4);   /* (8 channels staged: a lane a position) */
     return bad;
 }
-NWC_TEST(act_quant_epi);
+NWC_TEST_F(act_quant_epi, NWC_T_PLAIN);
 static int test_act_quant_tp(void)
 {
     int bad = 0;
@@ -209,7 +209,7 @@ static int test_act_quant_tp(void)
     bias_net = 0;
     return bad;
 }
-NWC_TEST(act_quant_tp);
+NWC_TEST_F(act_quant_tp, NWC_T_PLAIN);
 
 /* NWC_PREC's mixed formats (a pattern over the sites: activations, gradients, staged ones, weight operands) */
 static int test_prec_mixed(void)
@@ -288,7 +288,7 @@ static int test_wg_mx(void)
     }
     return bad;
 }
-NWC_TEST_F(wg_mx, NWC_T_QUICK | NWC_T_HW);   /* (sm_120a only: the block-scaled mma) */
+NWC_TEST_F(wg_mx, NWC_T_QUICK | NWC_T_HW | NWC_T_PLAIN);   /* (sm_120a only: the block-scaled mma) */
 
 /* run to run, bit for bit: the bias gradient summed by the stored format's writer (find_qsums: per-tile partials summed in
    order, no atomics) in a NWC_ACT=fp8 step on the GPU, three runs; the other gradients' run-to-run differences are reported */

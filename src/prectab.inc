@@ -1,0 +1,21 @@
+/* nwc's precision table, version 1: NWC_PREC=auto's choice per calibrated net (prec.c tab_line).
+   One string a net and mode: "name mode signature sites choice", the choice one character a site (f f32, b bf16, 8 fp8, 4 mx4;
+   prec.c's header). Made by scripts/preccal.sh (NWC_PREC=search over examples/nets, NET_PRETRAIN=200, untuned, once; RTX PRO
+   4500 Blackwell, 2026-12-09, NWC_PREC_K 10; ufsm_tiny and ift3 the bf16 baseline: their choices were not 3% faster than it,
+   NWC_PREC_CONFIRM) and scripts/prectab.py --inc; a net whose graph changes, or one not here, falls back
+   to the rules until it is calibrated again. */
+    "ufsm_tiny infer 667f8caf4d4acf29 50 fbffbffffbffbffffbffbffffbffbffbffbffbffbffbffbffb",
+    "ufsm_tiny train abd88a7623192e10 79 fbffbffffbffbffffbffbffffbffbffbffbffbffbffbffbffbfffffffffffffffffffffffffffff",
+    "ift3 infer 0ac6aac92225845f 89 fbffbffffbffbffffbffbffffbffbffffbffbffffbffbfffbfbfbffbffbffbffbffbffbffbffbffbffbffbffb",
+    "ift3 train e8a1e8670b5b140e 140 fbffbffffbffbffffbffbffffbffbffffbffbffffbffbfffbfbfbffbffbffbffbffbffbffbffbffbffbffbffbfffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "papyrus infer bcc9274b8b28ec39 50 b8bf8bbbf8bf8bbbf8bf8bbbf8bf8bb8bf8bb8bf8bb8bf8bfb",
+    "papyrus train db5bd786b317ad70 79 444444444444444444444444444444444444444444444444fb44444444444444444444444444444",
+    "restore infer 51af350b5d14ee71 78 b8bf8bbbf8bf8bbbf8bf8bbbf8bf8bbbf8bf8bbbf8bf8bb8bf8bb8bf8bb8bf8bb8bf8bb8bf8bfb",
+    "restore train a6860b9c022f8fee 123 4444444444444444444444444444444444444444444444444444444444444444444444444444fb444444444444444444444444444444444444444444444",
+    "wind96 infer 23acafdf009f1b2c 78 b8bf8bbbf8bf8bbbf8bf8bbbf8bf8bbbf8bf8bbbf8bf8bb8bf8bb8bf8bb8bf8bb8bf8bb8bf8bfb",
+    "wind96 train 93affa61df030b33 123 4444444444444444444444444444444444444444444444444444444444444444444444444444fb444444444444444444444444444444444444444444444",
+    "dino_train infer ade695f088d9a820 78 b8bf8bbbf8bf8bbbf8bf8bbbf8bf8bbbf8bf8bbbf8bf8bb8bf8bb8bf8bb8bf8bb8bf8bb8bf8bfb",
+    "dino_train train e32bd504dd597e31 123 4444444444444444444444444444444444444444444444444444444444444444444444444444fb444444444444444444444444444444444444444444444",
+    "ultra infer 801eda62d0aa6a20 90 8888888888888888888888888888888888888888888888888888888888888888888888888888888888888888fb",
+    "ultra train 7120052e3c5f5b66 134 4444444444444444444444444444444444444444444444444444444444444444444444444444444444444444fb44444444444444444444444444444444444444444444",
+    "vwt train b06d73cda5616e5b 42 444444444444444444444444444444444444444444",

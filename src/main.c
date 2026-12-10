@@ -96,8 +96,9 @@ static void start(trun *r, tres *x, int jobs, int gpu, int stream, const char *t
         prctl(PR_SET_PDEATHSIG, SIGKILL);   /* (the runner gone: so is the test) */
         signal(SIGINT, SIG_DFL), signal(SIGTERM, SIG_DFL);
         if (r->tmp[0]) setenv("TMPDIR", r->tmp, 1);
+        setenv("NWC_PREC", "f32", 0);   /* (the tests' tolerances are f32's unless a mode says otherwise: not NWC_PREC auto) */
         if (r->t->flags & NWC_T_PLAIN && !getenv("NWC_TEST_NOPLAIN"))   /* (NWC_TEST_NOPLAIN: in the mode anyway) */
-            unsetenv("NWC_ACT"), unsetenv("NWC_ACT_SR"), unsetenv("NWC_ACT_AT");
+            unsetenv("NWC_ACT"), unsetenv("NWC_ACT_SR"), unsetenv("NWC_ACT_AT"), unsetenv("NWC_GEMM"), setenv("NWC_PREC", "f32", 1);
         if (!(r->t->flags & NWC_T_TUNE))   /* (no precompile workers either, whatever NWC_JIT_PROCS says (NWC_TEST_JIT_PROCS does): the kernels a test launches compile faster at their first launch than all of a module's by the workers, 45 vs 84 s cold on mx + attn_fused at -j 4) */
             setenv("NWC_TUNE", "0", 0), setenv("NWC_SEARCH", "0", 0), setenv("NWC_JIT_PROCS", getenv("NWC_TEST_JIT_PROCS") ? getenv("NWC_TEST_JIT_PROCS") : "0", 1);
         if (r->out >= 0) dup2(r->out, 1), dup2(r->out, 2), close(r->out);
@@ -163,6 +164,9 @@ static int area_in(const char *areas, const char *file)   /* areas: "conv,mx" */
 static int run_tests(int argc, char **argv)
 {
     const size_t n = (size_t)(__stop_nwc_tests - __start_nwc_tests);
+    /* (own SASS under PX_FAST weighs its two scheduler orders, a second selection and allocation per kernel: tests want
+       the code right, not fastest - each kernel made once, as before microc's pick under PX_FAST; mcuda keys it apart) */
+    setenv("PX_FAST_NOPICK", "1", 0);
     nwc_test t[n ? n : 1];
     memcpy(t, __start_nwc_tests, n * sizeof *t);
     qsort(t, n, sizeof *t, cmp_test);
