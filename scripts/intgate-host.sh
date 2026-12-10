@@ -54,6 +54,7 @@ prep)
         fi
         [ "$(date +%s)" -lt "$end" ] || { echo "RESULT FAIL host busy: $LOCK owned by run $(cat "$LOCK.owner" 2>/dev/null) for ${LOCKWAIT:-3600} s"; exit 1; }
         [ -n "$said" ] || { echo "waiting for $LOCK: run $(cat "$LOCK.owner" 2>/dev/null) has it" >&2; said=1; }
+        touch /tmp/intgate-wait 2>/dev/null   # (GPU workers that yield to gates, winding volume, give their locks up)
         sleep 10
     done
     echo "$RUNID" > "$LOCK.owner"; echo "${RUNHOST:-}" > "$LOCK.run"

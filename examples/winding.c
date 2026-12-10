@@ -1359,10 +1359,18 @@ static void wmeta(const char *name, const char *dtype, int ch, const int64_t *sh
     snprintf(p, sizeof p, "%s/.zattrs", d), wfile(p, b, strlen(b));
 }
 
-/* the GPU's gate lock (scripts/intgate-host.sh): taken only while no live gate run owns the GPU, given up every --hold s */
+/* the GPU's gate lock (scripts/intgate-host.sh): taken only while no live gate run owns the GPU, given up every --hold s and
+   whenever /tmp/intgate-wait is fresh (touched by a gate, or anything else, waiting for GPUs: flock is not fair, and a
+   waiter needing several locks at once would wait for the workers' gaps to line up) */
+static int vwaiting(void)
+{
+    struct stat st;
+    return !stat("/tmp/intgate-wait", &st) && time(nullptr) - st.st_mtime < 90;
+}
 static int vlock_take(const char *path)
 {
     for (;;) {
+        while (vwaiting()) sleep(15);
         const int fd = open(path, O_WRONLY | O_CREAT, 0666);
         if (fd < 0) return -1;
         flock(fd, LOCK_EX);
@@ -1533,8 +1541,8 @@ static int volume_main(int argc, char **argv)
     int lfd = -1;
     double t0 = now(), held = 0, gpu = 0, first = 0;
     for (int64_t k = 0; k < VV.n && !VV.failed; k++) {
-        if (lock && lfd >= 0 && now() - held > hold) {   /* (the GPU free for a waiting gate: the arena too) */
-            nwc_jit_reset(), close(lfd), lfd = -1, sleep(20);
+        if (lock && lfd >= 0 && (now() - held > hold || vwaiting())) {   /* (the GPU free for a waiting gate: the arena too) */
+            nwc_jit_reset(), close(lfd), lfd = -1, sleep(60);
         }
         if (lock && lfd < 0) lfd = vlock_take(lock), held = now();
         vslot *s = &VV.s[k % VQ];
