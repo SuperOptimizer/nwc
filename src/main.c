@@ -164,6 +164,9 @@ static int area_in(const char *areas, const char *file)   /* areas: "conv,mx" */
 static int run_tests(int argc, char **argv)
 {
     const size_t n = (size_t)(__stop_nwc_tests - __start_nwc_tests);
+    /* (own SASS under PX_FAST weighs its two scheduler orders, a second selection and allocation per kernel: tests want
+       the code right, not fastest - each kernel made once, as before microc's pick under PX_FAST; mcuda keys it apart) */
+    setenv("PX_FAST_NOPICK", "1", 0);
     nwc_test t[n ? n : 1];
     memcpy(t, __start_nwc_tests, n * sizeof *t);
     qsort(t, n, sizeof *t, cmp_test);
