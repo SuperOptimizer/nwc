@@ -1480,7 +1480,7 @@ static void attn_kernel(lw *L, nt_node *t)
     split(x, v[0], f->shape, r - 2, bi);
     memcpy(ix, bi, sizeof ix);
 #define AT(n, node, a, b) (ix[r - 2] = (a), ix[r - 1] = (b), k->at[n] = expr(L, (node), ix, 0))
-    for (int i = 0; i < 7; i++) k->at[i] = -1;
+    for (int i = 0; i < 8; i++) k->at[i] = -1;
     AT(0, f->in[0], v[1], v[3]);
     AT(1, f->in[1], v[2], v[3]);
     AT(2, f->in[2], v[2], v[4]);
@@ -1489,6 +1489,7 @@ static void attn_kernel(lw *L, nt_node *t)
         AT(4, f, v[1], v[4]);
         AT(5, f, v[1], x_ci(x, Dv));
         AT(6, t->in[4], v[1], v[4]);
+        if (t->nin > (f->a[2] ? 6 : 5)) AT(7, t->in[t->nin - 1], v[1], x_ci(x, 0));
     }
 #undef AT
 }
