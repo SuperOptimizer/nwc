@@ -1,6 +1,6 @@
-/* nwc's precision table, version 1: NWC_PREC=auto's choice per calibrated net (prec.c tab_line).
-   One string a net and mode: "name mode signature sites choice", the choice one character a site (f f32, b bf16, 8 fp8, 4 mx4;
-   prec.c's header). Made by scripts/preccal.sh (NWC_PREC=search over examples/nets, NET_PRETRAIN=200, untuned, once; RTX PRO
+/* nwc's precision table, version 2: NWC_PREC=auto's choice per calibrated net (prec.c tab_line).
+   One string a net and mode: "name mode signature sites choice [@device]", the choice one character a site (f f32, b bf16, 8
+   fp8, 4 mx4; prec.c's header); @device (nwc_dev_key) for that GPU only, taken over a line naming none. The lines naming none were made by scripts/preccal.sh (NWC_PREC=search over examples/nets, NET_PRETRAIN=200, untuned, once; RTX PRO
    4500 Blackwell, 2026-12-09, NWC_PREC_K 10; ufsm_tiny and ift3 the bf16 baseline: their choices were not 3% faster than it,
    NWC_PREC_CONFIRM) and scripts/prectab.py --inc; a net whose graph changes, or one not here, falls back
    to the rules until it is calibrated again. */

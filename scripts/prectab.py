@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""scripts/prectab.py OUT [--inc]: scripts/preccal.sh's logs (OUT/NET-CFG/) as a markdown report (net, mode, choice, step ms at
+"""scripts/prectab.py OUT [--inc [--any-device]]: scripts/preccal.sh's logs (OUT/NET-CFG/) as a markdown report (net, mode, choice, step ms at
 f32 / bf16 / chosen, % of the roofline floor at the chosen precision, A/B deviation, the sites that stay f32 / bf16 and their
 errors) or, with --inc, as src/prectab.inc's lines."""
 import glob, os, re, sys
 
 out = sys.argv[1]
 inc = '--inc' in sys.argv
+anydev = '--any-device' in sys.argv   # (--inc: lines naming no device, for every GPU)
 
 
 def bench(n, c):
@@ -34,9 +35,9 @@ def searches(n):
         mode = os.path.basename(e)[len(n) + 1:-4]
         blocks, cur = [], None
         for l in open(e, errors='replace'):
-            m = re.match(r'nwc prec: signature ([0-9a-f]+), (\d+) sites', l)
+            m = re.match(r'nwc prec: signature ([0-9a-f]+), (\d+) sites(?:, device ([0-9a-f]+))?', l)
             if m:
-                cur = {'sig': m.group(1), 'ns': int(m.group(2)), 'sites': [], 'cands': []}
+                cur = {'sig': m.group(1), 'ns': int(m.group(2)), 'device': m.group(3), 'sites': [], 'cands': []}
                 continue
             if cur is None:
                 continue
@@ -77,7 +78,8 @@ if inc:
                 if b['sig'] in seen:
                     continue
                 seen.add(b['sig'])
-                print(f'    "{n} {mode} {b["sig"]} {b["ns"]} ' + ''.join(s[5] for s in b['sites']) + '",')
+                d = f' @{b["device"]}' if b.get('device') and b['device'] != '0' * 16 and not anydev else ''
+                print(f'    "{n} {mode} {b["sig"]} {b["ns"]} ' + ''.join(s[5] for s in b['sites']) + d + '",')
     sys.exit(0)
 
 

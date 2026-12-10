@@ -797,32 +797,51 @@ uint64_t nwc_prec_last_sig(void) { return last_sig; }
 static const char *const prectab[] = {
 #include "prectab.inc"
     nullptr};
-/* a table line "name mode signature sites choice": the choice when the signature and the site count match (malloc'd) */
-static char *tab_line(const char *l, uint64_t sig, int ns, char *who, size_t nw)
+/* a table line "name mode signature sites choice [@device]": the choice when the signature and the site count match, and the
+   device (nwc_dev_key: the GPU's name and SMs) when the line names one (malloc'd; *exact 1 then). A format's speed is the
+   device's: ift3's inference at bf16 storage and e4m3 weights ran 9% faster than bf16 alone on an RTX 5060 Ti, 18% slower on
+   an RTX PRO 4500; a line of this device first, else one naming none */
+static char *tab_line(const char *l, uint64_t sig, int ns, char *who, size_t nw, int *exact)
 {
     char nm[64], md[16];
-    unsigned long long sg;
+    unsigned long long sg, dv;
     int k, off = 0;
     if (sscanf(l, "%63s %15s %llx %d %n", nm, md, &sg, &k, &off) != 4 || !off || sg != sig || k != ns) return nullptr;
     const char *a = l + off;
     if ((int)strspn(a, "fb84") < ns) return nullptr;
-    snprintf(who, nw, "%s %s", nm, md);
+    const char *d = strchr(a + ns, '@');
+    *exact = 0;
+    if (d) {
+        if (sscanf(d + 1, "%llx", &dv) != 1 || nwc_backend() != BK_GPU || dv != nwc_dev_key()) return nullptr;
+        *exact = 1;
+    }
+    snprintf(who, nw, "%s %s%s", nm, md, d ? " (this device)" : "");
     char *as = malloc((size_t)ns + 1);
     memcpy(as, a, (size_t)ns), as[ns] = 0;
     return as;
 }
 static char *tab_find(uint64_t sig, int ns, char *who, size_t nw)
 {
+    char *best = nullptr, w[96];
+    int bx = -1, x;
+    /* (the file's lines before the shipped table's; a line of this device over one naming none, else the first) */
     const char *fn = getenv("NWC_PREC_TABLE");
     FILE *f = fn && *fn ? fopen(fn, "r") : nullptr;
-    char *as = nullptr, *line = nullptr;
+    char *line = nullptr;
     size_t cap = 0;
-    while (f && !as && getline(&line, &cap, f) > 0)
-        if (line[0] != '#') as = tab_line(line, sig, ns, who, nw);
+    while (f && bx < 1 && getline(&line, &cap, f) > 0) {
+        char *as = line[0] != '#' ? tab_line(line, sig, ns, w, sizeof w, &x) : nullptr;
+        if (as && x > bx) free(best), best = as, bx = x, snprintf(who, nw, "%s", w);
+        else free(as);
+    }
     if (f) fclose(f);
     free(line);
-    for (int i = 0; !as && prectab[i]; i++) as = tab_line(prectab[i], sig, ns, who, nw);
-    return as;
+    for (int i = 0; bx < 1 && prectab[i]; i++) {
+        char *as = tab_line(prectab[i], sig, ns, w, sizeof w, &x);
+        if (as && x > bx) free(best), best = as, bx = x, snprintf(who, nw, "%s", w);
+        else free(as);
+    }
+    return best;
 }
 /* the rules, from the calibrated corpus (docs/internals.md, "Precision by default"; 2026-12, 30 nets, RTX PRO 4500): a training
    step stores activations (and the staged ones) and runs the weights in mx4 (every trained net passed its A/B at mx4 activations),
@@ -922,7 +941,7 @@ nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_nod
         as = got;
     }
     if (!as) {
-        if (verbose()) fprintf(stderr, "nwc prec: signature %016llx, %d sites\n", (unsigned long long)signature(nr, roots, kinds), ns);
+        if (verbose()) fprintf(stderr, "nwc prec: signature %016llx, %d sites, device %016llx\n", (unsigned long long)signature(nr, roots, kinds), ns, (unsigned long long)(nwc_backend() == BK_GPU ? nwc_dev_key() : 0));
         char *key = nwc_graph_key(nr, roots, kinds, targets, bk);
         key = realloc(key, strlen(key) + strlen(knobs) + 1), strcat(key, knobs);
         char *path = nwc_prec_path(key), *got = nullptr, *line = nullptr;
