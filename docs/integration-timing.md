@@ -84,3 +84,17 @@ Gate wall time, merges to push: 12:04 → 13:19, 75 minutes, of which the tuned 
    and nancheck runs across two pods.
 5. Fix-and-rerun rounds (ink, sm_103, api), about 30 minutes: Cut: run the branch's own tests under NWC_TEST_REQUIRE_GPU in
    all four modes and on sm_103 before READY, so skips that become failures show up on the branch.
+
+## Own SASS vs ptxas on sm_120: open items (2026-12-09, mcc 3e09c02)
+
+Step ms on an RTX PRO 4500, own / ptxas: ssl_heads bf16 GEMM 87.0 / 68; fp8 ultra 355 / 257, ssl_heads 191 / 150,
+resnet3d_ink 195 / 109, ink3d 492 / 356, lasagna 845 / 677 (ran into CUDA error 700 before 3e09c02); mx4 papyrus 309 / 247.
+- Long-K GEMMs (ssl_heads bf16): k137 2048x2048x32768 10.8 ms (ptxas 4.13), k123 256x8192x32768 7.1 ms (ptxas 2.49), k2
+  32768x2048x2048 4.9 ms (ptxas 3.45). The 64-bit ISETP AND fold (c8cde77, PX_NOPAND) took k137 from 23.6 ms; what is left
+  is register pressure (206 regs vs ptxas's) and the main loop's schedule.
+- bf16 dconv weight-gradient convs: the list scheduler blows up on them; not started.
+- mxf4 dconv (papyrus mx4) and isel hoisting of loop-invariant address math: not started.
+- The 3e09c02 gate ran 24 of 39 jobs, all OK (def, go, ref, mx4, fp8, det, 18 smoke). The pod was stopped for credit
+  before the rest ran; the cpu suite was run on the laptop instead. Smoke not run: ultra, gambiarra, dino_train, unet25d,
+  primus, resnet3d_ink, ssl_heads, guided_unet, ift3, timesformer, wind96, restore, ufsm_tiny (ultra, ssl_heads,
+  resnet3d_ink and ufsm_tiny ran clean in the timing runs).
