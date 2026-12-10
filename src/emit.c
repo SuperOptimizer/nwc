@@ -517,6 +517,14 @@ static int qst_cl(const kern *k)
     v[k->rank] = 1;
     return nwc_ieval(&k->p, ix, v) - i0 == 1;
 }
+/* the GPU writer's other form (not qst_cl): a thread one position of the tile throughout, what depends on the position alone
+   (the unravelled index, each operand's offset) once, the channels in a loop: it was all evaluated for every value (winding's
+   decoder writers 5x their floor, instruction bound). NWC_QST_POS=0: not */
+static int qst_pf(const kern *k)
+{
+    const char *e = getenv("NWC_QST_POS");
+    return !(e && !strcmp(e, "0")) && k->red[0] <= 32;
+}
 static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
 {
     const kern *k = &p->k[ki];
@@ -535,9 +543,9 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
     }
     lv L;
     lv_init(&L, k);
-    const int cl = cu && qst_cl(k);
+    const int cl = cu && qst_cl(k), pf = cu && !cl && qst_pf(k);
     for (int d = 0; d < r; d++) L.varlvl[d] = cl ? 2 : 1;
-    L.varlvl[r] = cl ? 1 : cu ? 1 : 2;
+    L.varlvl[r] = cl ? 1 : cu && !pf ? 1 : 2;
     lv_place(&L);
     emit_level(b, &L, 0, 4);
     if (!cu) {   /* a block a thread: its values, then the codec */
@@ -569,6 +577,15 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
     }
     sb(b, "    for (int64_t tb = blockIdx.x; tb < %s; tb += gridDim.x) {\n", num('l', nwc_qst_tiles(k)));
     sb(b, "        const int64_t blk = (int64_t)%s, pos0 = (int64_t)%s * 32;\n", umod("(unsigned)tb", nb), udiv("(unsigned)tb", nb));
+    if (pf) {   /* (qst_pf: a thread one position of the tile, its index terms once, then the channels 8 apart) */
+        sb(b, "        {\n            const int pl = threadIdx.x & 31, ok = pos0 + pl < %s;\n", num('l', np));
+        sb(b, "            const int64_t p = (ok ? pos0 + pl : %s) * %s + blk;\n", num('l', np - 1), num('l', nb));
+        unravel_vars(b, k, 0, r, k->shape, "p", 12);
+        emit_level(b, &L, 1, 12);
+        sb(b, "            #pragma unroll\n            for (int c = threadIdx.x >> 5; c < %d; c += 8) {\n                const int64_t v%d = c;\n", bw, r);
+        emit_level(b, &L, 2, 16);
+        sb(b, "                qt[c * 33 + pl] = ok ? t%d : 0.0f;\n            }\n        }\n        __syncthreads();\n", k->root);
+    } else {
     sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", 32 * bw);
     if (cl) sb(b, "            const int pl = e / %d;\n            float val = 0.0f;\n", bw);
     else sb(b, "            const int pl = e & 31;\n            float val = 0.0f;\n");
@@ -580,6 +597,7 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
     unravel_vars(b, k, 0, r, k->shape, "p", 16);
     emit_level(b, &L, cl ? 2 : 1, 16);
     sb(b, "                val = t%d;\n            }\n            qt[%s * 33 + pl] = val;\n        }\n        __syncthreads();\n", k->root, cl ? vch : "(e >> 5)");
+    }
     if (k->nst)   /* the value's channel sums (lower.c find_qsums), into a zeroed buffer: [C], or [N][C] (stg[0] positions an entry) */
         sb(b, "        if (threadIdx.x < %d && blk * %d + threadIdx.x < %s) {\n            float s = 0.0f;\n"
               "            for (int j = 0; j < 32; j++) s += qt[threadIdx.x * 33 + j];\n"
