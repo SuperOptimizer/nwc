@@ -265,7 +265,7 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
             /* the weight gradient on the block-scaled mma (graph.c wg_mx, NWC_ACT's without NWC_PREC; its kernel rounds x and g
                itself, x need not be stored): the weight site at 4 e2m1, at 8 e4m3 when its input is stored MX (8 with an f32 input is
                the reference's bf16 operand), where the mma takes the geometry (nwc_wg_mx_ok); g rounded stochastically under
-               NWC_ACT_SR. Else bf16 (the winding decoder's 32-channel wgrads at 192^3: about 27 ms a step on the PRO 4500) */
+               NWC_ACT_SR, seeded by the site's number (a node id differs run to run: joint_search's cached run). Else bf16 (the winding decoder's 32-channel wgrads at 192^3: about 27 ms a step on the PRO 4500) */
             if (t->op == OP_CONV_BWD_WEIGHT) {
                 const nt_node *x = t->in[0];
                 const int64_t fx = x->op == OP_QUANT && x->a[4] > 0 && !dropped(x, as) ? x->a[0] : 0;
@@ -273,7 +273,7 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
                 if (wf && !nwc_wg_mx_ok(t)) wf = 0;
                 const char *sr = getenv("NWC_ACT_SR");
                 seti(u, &t->a[6], wf);
-                seti(u, &t->a[7], wf && sr && strcmp(sr, "0") ? (int64_t)(nwc_hash(0x3a6f00d5ull, (uint64_t)t->id) | 1) : 0);
+                seti(u, &t->a[7], wf && sr && strcmp(sr, "0") ? (int64_t)(nwc_hash(0x3a6f00d5ull, (uint64_t)t->a[4]) | 1) : 0);
             }
         }
     }
