@@ -366,4 +366,4 @@ static int test_conv_sparse_mx(void)
     unsetenv("NWC_DCONV_ANY");
     return bad;
 }
-NWC_TEST_F(conv_sparse_mx, NWC_T_QUICK);
+NWC_TEST_F(conv_sparse_mx, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_ACT itself) */

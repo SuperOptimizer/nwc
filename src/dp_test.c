@@ -97,4 +97,4 @@ static int test_dp_gpu(void)
     if (cudaGetDeviceCount(&n) || n < 1) return printf("  no GPU\n"), NWC_SKIP;
     return dp(BK_GPU);
 }
-NWC_TEST_F(dp_gpu, NWC_T_QUICK);
+NWC_TEST_F(dp_gpu, NWC_T_QUICK | NWC_T_PLAIN);   /* (replicas against one to 2e-4: an mx4 rounding flip is more) */

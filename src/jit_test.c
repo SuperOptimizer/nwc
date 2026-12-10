@@ -165,10 +165,10 @@ static int train(int bk)
     const double aa = nwc_train_spirals(NT_ADAMW, 60, 0.01, &a0, &a1);
     const nwc_jit_stats s1 = nwc_jit_get_stats();
     nt_free_all();
+    const double ge = bk == BK_GPU ? nwc_gemm_eps() : 0;   /* (bf16 operands: the first loss to their unit, 60 steps' drift x4) */
     nwc_set_backend(BK_CPU);
     printf("  reference loss %.5f -> %.5f (accuracy %.3f); compiled %.5f -> %.5f (%.3f); %d runs, %d new programs\n", r0, r1, ra, a0, a1, aa,
            s1.runs - s0.runs, s1.programs - s0.programs);
-    const double ge = bk == BK_GPU ? nwc_gemm_eps() : 0;   /* (bf16 operands: the first loss to their unit, 60 steps' drift x4) */
     return !(fp_le(fabs(a1 - r1), 1e-3 + (ge > 0 ? 0.25 : 0.02) * r1) && fp_le(fabs(a0 - r0), 1e-5 + ge * r0) && s1.programs - s0.programs <= 2 && s1.runs - s0.runs == 60);
 }
 static int test_jit_train_cpu(void) { return train(BK_CPU); }

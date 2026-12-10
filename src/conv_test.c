@@ -141,7 +141,7 @@ NWC_TEST(conv_variants);
 static int test_conv_variants_f32(void) { return conv_variants_a(1); }
 NWC_TEST(conv_variants_f32);
 static int test_conv_variants_fp8(void) { return conv_variants_a(2); }
-NWC_TEST(conv_variants_fp8);
+NWC_TEST_F(conv_variants_fp8, NWC_T_PLAIN);   /* (it sets NWC_GEMM / NWC_ACT itself) */
 /* the candidates the conv tuner could pick (from the whole product of its parameters' values, one per plan signature: 64 of
    each conv's ~1000 spread over it; NWC_CONV_CANDS=all for every one, ~2.5 min a conv) for the forward, data gradient and
    weight gradient convs of a few cases, in bf16, f32 and with e4m3 inputs, compiled (jit.c nwc_conv_cands_cc; mcc's error
@@ -170,7 +170,7 @@ static int test_conv_cands(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends with
     unsetenv("NWC_DCONV_ANY");
     return r;
 }
-NWC_TEST(conv_cands);
+NWC_TEST_F(conv_cands, NWC_T_PLAIN);   /* (it sets NWC_GEMM / NWC_ACT itself) */
 /* Winograd F(2,3) (conv_cu.c emit_fwd_wino): the forward conv and data gradient of 3^3 convs against the reference as
    conv_direct, at bf16's tolerance (U and V rounded to bf16), under each of its variants (NWC_DCV, [8] = 2) */
 static int test_conv_wino(void)

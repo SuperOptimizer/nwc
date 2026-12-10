@@ -411,12 +411,12 @@ static int dim_p(void)
     return !d || !*d || strchr(d, 'p');
 }
 /* NWC_PREC: search, auto (each site's format from prec.c's table of calibrated nets, else its rules), f32 / off (none: NWC_ACT,
-   NWC_GEMM as they say). Unset: auto on the GPU when NWC_ACT is unset and NWC_GEMM unset or bf16 (auto runs NWC_GEMM=bf16),
-   else f32 */
+   NWC_GEMM as they say). Unset: auto on the GPU (auto runs NWC_GEMM=bf16), else f32. NWC_ACT set, or NWC_GEMM f32 / tf32, is
+   never auto */
 int nwc_prec_auto(void)
 {
     const char *e = getenv("NWC_PREC"), *a = getenv("NWC_ACT"), *g = getenv("NWC_GEMM"), *f = getenv("NWC_PREC_FORCE");
-    if ((f && *f) || nwc_joint_on()) return 0;
+    if ((f && *f) || nwc_joint_on() || (a && *a) || (g && *g && strcmp(g, "bf16"))) return 0;   /* (NWC_ACT, NWC_GEMM f32 / tf32 set: theirs) */
     if (e && *e) {
         if (!strcmp(e, "auto")) return nwc_backend() != BK_REF;
         if (strcmp(e, "search") && strcmp(e, "off") && strcmp(e, "f32")) nwc_fail("NWC_PREC=%s: auto, search, f32 or off", e);
