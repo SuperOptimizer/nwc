@@ -717,7 +717,8 @@ static void pick_cache(const char *path, const int *v, int n)   /* (a pick into 
 static int tune_cached;   /* the schedule search's candidates: tuned schedules from the cache only, no new tuning */
 /* NWC_TUNE=cached: tuned schedules from the cache only, the heuristic's where none is (a run that pays no tuning, as the
    integration gate's smoke: scripts/intgate.sh); NWC_TUNE=fresh: every kernel tuned and every step searched again, the
-   cache's picks and schedules ignored (and replaced): the gate's tuned smoke, which runs the tuner whatever is cached */
+   cache's picks and schedules ignored (and replaced): the gate's tuned smoke, which runs the tuner whatever is cached;
+   NWC_TUNE=gemm / conv: those kernels alone tuned (the others the heuristic's, as NWC_TUNE=0) */
 static int tune_cache_only(void)
 {
     const char *e = getenv("NWC_TUNE");
@@ -778,7 +779,7 @@ static void scr_drop(void **scr, const int *sl, int ns)
 static void tune(jprog *p, void **scratch)
 {
     const gprec prec = gemm_prec();
-    const int tuning = !getenv("NWC_TUNE") || strcmp(getenv("NWC_TUNE"), "0");
+    const int tuning = !getenv("NWC_TUNE") || (strcmp(getenv("NWC_TUNE"), "0") && strcmp(getenv("NWC_TUNE"), "conv"));
     struct cudaDeviceProp dp;
     cudaGetDeviceProperties(&dp, 0);
     typedef struct {
@@ -2072,6 +2073,14 @@ static void build(jprog *p)
             }
             if (kl) fclose(kl);
         }
+        if (getenv("NWC_KSRC"))   /* (reading: each distinct kernel's text as <dir>/<its name>.cu) */
+            for (int i = 0; i < p->nk; i++) {
+                if (home[i] != i) continue;
+                char fn[1200];
+                snprintf(fn, sizeof fn, "%s/%s.cu", getenv("NWC_KSRC"), p->kn[i]);
+                FILE *f = fopen(fn, "w");
+                if (f) fputs(body[i], f), fclose(f);
+            }
         int np = 0, *k0 = malloc(sizeof *k0 * (size_t)(p->nk + 1)), *kpart = malloc(sizeof *kpart * (size_t)p->nk);
         char **srcs = malloc(sizeof *srcs * (size_t)(p->nk ? p->nk : 1));
         int cached = 1;

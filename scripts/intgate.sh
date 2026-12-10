@@ -202,10 +202,17 @@ rprep() {
     fi
     wid=$(cat "$WARM/.warm-id" 2>/dev/null)
     if [ -n "$wid" ] && [ "$(rsh "$h" "cat $d/cache/.warm-id 2>/dev/null")" != "$wid" ]; then
-        t1=$(date +%s)
-        tar -C "$WARM" --exclude=./mcudahw/driver --exclude=./mcudahw-ptxas/driver --exclude='*.lock' --exclude='*.log' -cf - . | gzip -1 |
+        # only the files the host lacks: cache entries are named by content and never rewritten, and a pod's uplink from
+        # here is slow (a whole 7 GB cache at ~0.5 MB/s took hours on every warm refresh)
+        t1=$(date +%s) lw=$WORK/warm-$(echo "$h" | tr -c "a-zA-Z0-9\n" _).l; rw=${lw%.l}.r
+        (cd "$WARM" && find . -type f ! -path './mcudahw/driver/*' ! -path './mcudahw-ptxas/driver/*' ! -name '*.lock' \
+            ! -name '*.log' ! -name .warm-id ! -name .seeded | LC_ALL=C sort) > "$lw" &&
+            rsh "$h" "cd $d/cache && find . -type f | LC_ALL=C sort" > "$rw" || return 1
+        LC_ALL=C comm -23 "$lw" "$rw" > "$lw.new"
+        tar -C "$WARM" -cf - -T "$lw.new" | gzip -1 |
             rsh "$h" "gzip -dc | tar -C $d/cache -xf - && echo $wid > $d/cache/.warm-id" || return 1
-        tline "ship warm cache" "$h" "$t1" "$(date +%s)" 0 "$(du -sh "$WARM" | cut -f1)"
+        tline "ship warm cache" "$h" "$t1" "$(date +%s)" 0 "$(wc -l < "$lw.new") new of $(wc -l < "$lw") files"
+        rm -f "$lw" "$rw" "$lw.new"
     fi
     rsh "$h" "touch $d/cache/.seeded"
 }
