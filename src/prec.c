@@ -565,10 +565,12 @@ void nwc_prec_cands(const site *S, int ns, const char *head, char *cand[NWC_PREC
             const site *s = &S[i];
             const int g = s->kind == S_GRAD || s->kind == S_SGRAD;
             if (head && head[i]) { cand[c][i] = s->kind == S_W ? 'b' : 'f'; continue; }
-            if (c >= 5) {   /* the post-norm operands only: stored tensors f32, the staged norm + activation fp8 (5) or mx4 (6) */
-                const int l = s->kind == S_ACT || s->kind == S_GRAD ? 0 : s->kind == S_SGRAD ? 2 : c == 5 ? 2 : 3;
+            if (c >= 5) {   /* the post-norm operands: stored tensors bf16, the staged norm + activation fp8 (5) or mx4 (6) */
+                /* (stored f32 they cost 4 bytes where bf16 storage costs 2: k:ff8f8 12-19% slower than bf16 alone on ift3, ufsm_tiny,
+                   restore, PRO 4500; the convs there are bound by the bytes staged) */
+                const int l = s->kind == S_ACT || s->kind == S_GRAD ? 1 : s->kind == S_SGRAD ? 2 : c == 5 ? 2 : 3;
                 const int m = lvl(s->kind == S_W && s->p == 'b' ? 'b' : s->p) < l ? lvl(s->p) : l;
-                cand[c][i] = s->kind == S_W ? (m >= 3 ? '4' : m == 2 ? '8' : 'b') : m == 1 ? 'f' : lvc[m];
+                cand[c][i] = s->kind == S_W ? (m >= 3 ? '4' : m == 2 ? '8' : 'b') : m == 1 && (s->kind == S_SACT || s->kind == S_SGRAD) ? 'f' : lvc[m];
                 continue;
             }
             if (s->kind == S_W) { cand[c][i] = c == 2 ? 'b' : c < 2 && s->p == '4' ? '8' : s->p; continue; }   /* (fp4 uncapped) */
@@ -718,7 +720,7 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
             if (bits || all || t < 0.97 * best) d = nwc_ptrial_dev(T, p, nullptr, cs);
             nwc_jit_drop(p);
         }
-        /* (bits: the post-norm-only candidates store f32, more bits than bf16's storage: taken over bf16 only when 3% faster) */
+        /* (bits: the post-norm candidates store bf16 as the bf16 candidate does, and stage fp8 / mx4 too: taken over it only when 3% faster) */
         const int ok = d >= 0 && d <= lim && !(bits && (c == 5 || c == 6) && tb >= 0 && !(t < 0.97 * tb));
         if (ok && (bits ? !won : t < 0.97 * best)) best = t, bdev = d, free(win), win = dupas(cs), won = 1;
         if (vb) {
@@ -949,8 +951,8 @@ static char *auto_choice(int nr, nt_node *const *roots, const int *kinds, nt_nod
     return as;
 }
 
-/* (k:abcde: a format a site kind, S_ACT S_GRAD S_SACT S_SGRAD S_W: k:ff8f8 post-norm fp8, stored f32 and the staged norm +
-   activation and the weights e4m3) */
+/* (k:abcde: a format a site kind, S_ACT S_GRAD S_SACT S_SGRAD S_W: k:bb8f8 post-norm fp8, stored bf16 and the staged norm +
+   activation and the weights e4m3; k:ff8f8 stores f32, 4 bytes a value) */
 static char *forced(int ns, const site *S)
 {
     const char *f = getenv("NWC_PREC_FORCE");

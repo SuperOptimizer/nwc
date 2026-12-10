@@ -102,6 +102,11 @@ void nt_step_begin(void)
     if (nwc_cur.open) nwc_fail("nt_step_begin: a step is already open");
     nwc_cur.open = 1, qseq = 0, psite = 0;
     if (nwc_prec_auto() && !getenv("NWC_GEMM")) setenv("NWC_GEMM", "bf16", 1);   /* (NWC_PREC auto: the tensor cores' formats) */
+    /* (NWC_PREC_FORCE or NWC_PREC=search without NWC_GEMM: the GPU's convs run f32 FMA, where a site's format means little and
+       costs the f32 time - ift3 22 ms against 10 on a PRO 4500: warned, not set, the tests' modes being their own) */
+    static int gw;
+    if (!gw && nwc_prec_on() && !nwc_prec_auto() && !getenv("NWC_GEMM") && nwc_backend() == BK_GPU)
+        gw = 1, fprintf(stderr, "nwc: NWC_PREC_FORCE / NWC_PREC=search without NWC_GEMM: the convs run f32; set NWC_GEMM=bf16 to time the formats\n");
     nt_sparse_end();
     nwc_ht_step_begin();
 }

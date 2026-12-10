@@ -291,7 +291,7 @@ The table comes from one calibration over examples/nets (`scripts/preccal.sh OUT
 [--inc]` for the report and the lines). Each net runs `NWC_PREC=search` once per mode, untuned, with every candidate A/B'd
 (`NWC_PREC_ALL=1`). The choice is the cheapest passing candidate (`NWC_PREC_PICK=bits`, the search's default since; `time`
 is the old fastest-passing rule): a net is judged at the fewest bits within accuracy, whatever today's kernels make of them.
-Bits order: mx4 everywhere, mx4 activations with fp8 gradients, fp8, post-norm-only mx4 (the stored tensors f32, the staged
+Bits order: mx4 everywhere, mx4 activations with fp8 gradients, fp8, post-norm-only mx4 (the stored tensors bf16, the staged
 norm + activation operands mx4), fp8 with bf16-mma weights, post-norm-only fp8, bf16. Inference is A/B'd on weights trained for
 200 f32 steps (`NET_PRETRAIN`) on a learnable target (the input's sign at the output's position): random-init GroupNorm U-Nets
 amplify any rounding, and random labels collapse the output to a constant. Two A/B changes came with the calibration:
