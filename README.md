@@ -235,6 +235,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_PREC_TABLE` | a precision table file read before `src/prectab.inc` (lines `name mode signature sites choice`) |
 | `NWC_PREC_K` | the A/B's bound anchored to bf16: a candidate may deviate up to max(`NWC_PREC_TOL`, K x the bf16 candidate's deviation) (default 10; 0: `NWC_PREC_TOL` alone) |
 | `NWC_PREC_PICK` | `bits` (default): the cheapest passing candidate (post-norm-only ones over bf16 only when 3% faster); `time`: the fastest passing |
+| `NWC_PREC_CONFIRM`, `NWC_PREC_MARGIN` | the choice timed against the bf16 baseline (no site low, bf16 GEMM operands) alternately, 3 rounds; kept only when 3% faster, else the baseline |
 | `NWC_PREC_ALL=1`, `NWC_PREC_EST=1` | the search A/Bs every candidate; estimates each site's error under better MX scales and a block Hadamard rotation |
 | `NET_PRETRAIN=n` | examples/nets inference: n f32 training steps on a learnable target first (trained weights for NWC_PREC's A/B) |
 | `NWC_PREC_PERTURB=0` | the search's second f32 reference run starts from the same parameters, not bf16-rounded ones |

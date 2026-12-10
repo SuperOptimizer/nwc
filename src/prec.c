@@ -675,6 +675,33 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
             fprintf(stderr, "\n");
         }
     }
+    /* never slower than the bf16 baseline (no site stored low, the weights bf16 operands: NWC_GEMM=bf16 alone, what auto runs
+       besides its sites): the choice and the baseline timed alternately, NWC_PREC_CONFIRM (3) rounds each, best of each; the
+       choice kept only when NWC_PREC_MARGIN (3%) faster, else the baseline (a tie, or within noise). The search's other times are
+       one program each, in turn: ift3's inference chose bf16 storage with e4m3 weights at 8.77 ms against the f32 storage's
+       8.43 (bits: the cheapest passing, unchecked against time), the benchmark 13.6 against 11.5 ms (NWC_PREC=f32) */
+    char *base = malloc((size_t)ns + 1);
+    for (int i = 0; i < ns; i++) base[i] = S[i].kind == S_W ? 'b' : 'f';
+    base[ns] = 0;
+    if (strcmp(win, base)) {
+        const int R = (int)envf("NWC_PREC_CONFIRM", 3);
+        const double mg = envf("NWC_PREC_MARGIN", 0.03);
+        double tw = 1e30, tz = 1e30;
+        for (int r = 0; r < 2 * R; r++) {
+            const int w = (r & 1) ^ (r >> 1 & 1);   /* (base, win, win, base, ...: neither always first) */
+            const char *as = w ? win : base;
+            p = build_as(T, as);
+            const double t = time_as(T, p, as);
+            nwc_jit_drop(p);
+            if (w) tw = fmin(tw, t);
+            else tz = fmin(tz, t);
+        }
+        const int keep = tw < (1 - mg) * tz;
+        if (vb) fprintf(stderr, "nwc prec: the choice %.3f ms against the bf16 baseline %.3f ms (best of %d, alternating): %s\n", tw * 1e3, tz * 1e3, R,
+                        keep ? "kept" : "the baseline");
+        if (!keep) free(win), win = dupas(base), best = tz, bdev = -1;
+    }
+    free(base);
     if (vb) {
         for (int i = 0; i < ns; i++) {
             char sh[64];
@@ -815,7 +842,7 @@ static char *rules(int nr, nt_node *const *roots, const int *kinds, const site *
 }
 static void knobs_of(char *knobs, size_t n)
 {
-    snprintf(knobs, n, ";prec4 k%g %c%g %g %g %d r%d %s %s %s", envf("NWC_PREC_K", 10), pick_bits() ? 'b' : 't', envf("NWC_PREC_PERTURB", 1), envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
+    snprintf(knobs, n, ";prec5 k%g %c%g %g %g %d r%d %s %s %s", envf("NWC_PREC_K", 10), pick_bits() ? 'b' : 't', envf("NWC_PREC_PERTURB", 1), envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
              (int)envf("NWC_PREC_REPEAT", 2), getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
              getenv("NWC_PREC_PROTECT") ? getenv("NWC_PREC_PROTECT") : "");
 }
