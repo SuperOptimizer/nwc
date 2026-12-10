@@ -200,6 +200,7 @@ static void plan(const kern *k, dplan *c)
     if (c->wg && (k->dmx == 1 || k->dmx == 2)) {   /* the weight gradient on the block-scaled mma (emit_wgq_*): its own plan */
         c->mx = k->dmx, c->wgq = 1, c->bf = 1;
         c->NP = cdiv(c->O[2], 32 * c->mx);
+        c->Cip = rup(c->Ci, 32), c->Cop = rup(c->Co, 32);   /* (graph.c wg_mx: multiples of 8 padded to 32 with zero channels) */
         if (k->kind == K_CONVW) {
             c->nthr = 128, c->smem = (size_t)(WQ_ZS + 32) * 4;
             return;
@@ -207,7 +208,7 @@ static void plan(const kern *k, dplan *c)
         c->nthr = 576, c->MB = 1, c->smem = (size_t)(4 * 18 + 2 * 4) * (1024 + 32 * c->mx);   /* (rings of x and g rows) */
         /* chunks: the count whose blocks (pairs of 32-channel blocks each) fill their waves best within three waves (ultra
            nchunk: one block an SM); a unit is 4 planes x a pair x ys rows, ys halved while a chunk has fewer than 4 units */
-        const int64_t pr = c->Ci / 32 * (c->Co / 32), n = sms(), km = 512 / pr < 1 ? 1 : 512 / pr;
+        const int64_t pr = c->Cip / 32 * (c->Cop / 32), n = sms(), km = 512 / pr < 1 ? 1 : 512 / pr;
         int64_t best = 1;
         double be = 0;
         for (int64_t q = 1; q <= km && (q == 1 || pr * q <= 3 * n); q++) {
@@ -476,8 +477,8 @@ void nwc_conv_grid(const kern *k, unsigned grid[3], unsigned block[3], size_t *s
     grid[1] = grid[2] = 1, block[1] = block[2] = 1, *smem = 0, *zero = 0;
     if (c.wgq) {
         block[0] = (unsigned)c.nthr, *smem = c.smem;
-        if (k->kind == K_CONVW) grid[0] = (unsigned)(c.N * c.O[0] * c.O[1] * cdiv(c.O[2], 64)), grid[1] = (unsigned)((c.Co > c.Ci ? c.Co : c.Ci) / 32);
-        else grid[0] = (unsigned)c.chunks, grid[1] = (unsigned)(c.Ci / 32), grid[2] = (unsigned)(c.Co / 32), *zero = c.chunks > 1;
+        if (k->kind == K_CONVW) grid[0] = (unsigned)(c.N * c.O[0] * c.O[1] * cdiv(c.O[2], 64)), grid[1] = (unsigned)((c.Cop > c.Cip ? c.Cop : c.Cip) / 32);
+        else grid[0] = (unsigned)c.chunks, grid[1] = (unsigned)(c.Cip / 32), grid[2] = (unsigned)(c.Cop / 32), *zero = c.chunks > 1;
         return;
     }
     if (k->kind == K_CONVW) {
@@ -2585,7 +2586,7 @@ static void emit_fwd_wino2(sbuf *b, const jprog *p, int ki, const dplan *c)
 }
 
 /* ---- the weight gradient on the block-scaled mma (graph.c wg_mx, after ultra's wgrad.cu) ----
-   3^3, stride and pad 1, channels in and out multiples of 32; mx 2: e2m1 on kind::mxf4 m16n8k64, mx 1: e4m3 on kind::mxf8f6f4
+   3^3, stride and pad 1, channels in and out multiples of 8 (padded to 32 with zeros); mx 2: e2m1 on kind::mxf4 m16n8k64, mx 1: e4m3 on kind::mxf8f6f4
    m16n8k32. The CONVW kernel (emit_wgq_prep) evaluates g and x (their expressions) for a row (n, z, y), a segment of 64 x and a
    block of 32 channels into shared memory, then re-blocks them along the voxels: g rounded per (channel, 32 x) (stochastically
    under the node's seed: ref.c wg_mx), and the three views v_k[x] = x[x + k - 1] of x likewise, nearest. The reduction runs in
@@ -2597,12 +2598,12 @@ static void emit_fwd_wino2(sbuf *b, const jprog *p, int ki, const dplan *c)
 static int wq_sb(const dplan *c) { return c->mx == 2 ? 2 : 1; }   /* scale bytes a unit and channel */
 static int wq_blk(const dplan *c) { return 1024 + 32 * wq_sb(c); }
 static int64_t wq_ku(const dplan *c) { return c->N * c->O[0] * c->O[1] * c->NP; }
-static int64_t wgq_xoff(const dplan *c) { return wq_ku(c) * c->Co * (32 + wq_sb(c)); }
+static int64_t wgq_xoff(const dplan *c) { return wq_ku(c) * c->Cop * (32 + wq_sb(c)); }
 int64_t nwc_conv_wgq_bytes(const kern *k)
 {
     dplan c;
     plan(k, &c);
-    return wgq_xoff(&c) + 3 * wq_ku(&c) * c.Ci * (32 + wq_sb(&c));
+    return wgq_xoff(&c) + 3 * wq_ku(&c) * c.Cip * (32 + wq_sb(&c));
 }
 /* the prep's operand (x: ga at v0..v4, else g: gbx at v5..v9) a plain load of a channels-last e2m1 slot whose 32-channel
    blocks are 16 aligned bytes (index c + 32-aligned base, the block's scale one byte): the load node, else -1. Such an operand is
@@ -2651,7 +2652,7 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
 {
     const kern *k = &p->k[ki];
     const int f4 = c->mx == 2, SB = wq_sb(c);
-    const long long CO = c->Co, CI = c->Ci, D = c->O[0], H = c->O[1], W = c->O[2], NP = c->NP, NS = cdiv(c->O[2], 64), KU = wq_ku(c);
+    const long long CO = c->Co, CI = c->Ci, COP = c->Cop, CIP = c->Cip, D = c->O[0], H = c->O[1], W = c->O[2], NP = c->NP, NS = cdiv(c->O[2], 64), KU = wq_ku(c);
     header(b, p, ki, 128, 4);
     sb(b, "    extern __shared__ float fs[];\n");
     if (clift) {
@@ -2666,38 +2667,48 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    if (threadIdx.x < 32) fs[%d + threadIdx.x] = 0.f;\n", WQ_ZS);
     /* slots of 33 floats: g at x0 + i in slot i (64), x at x0 - 1 + i in slot 64 + i (66), then a zero slot; consecutive threads
        along the channels of a channels-last operand, else along x */
-    const int fg = wq_fast(p, k, 0) >= 0, fx = wq_fast(p, k, 1) >= 0;
+    const int fg = CO % 32 == 0 && wq_fast(p, k, 0) >= 0, fx = CI % 32 == 0 && wq_fast(p, k, 1) >= 0;
     if (fg && fx) {   /* both fast: g's 64 positions and x's 66 over the 128 threads */
         sb(b, "    for (int i = threadIdx.x; i < 130; i += 128) {\n");
-        sb(b, "        if (i < 64) {\n            if (j < %lld) {\n", CO / 32);
+        sb(b, "        if (i < 64) {\n            if (j < %lld) {\n", COP / 32);
         wq_vload(b, p, k, 0, "i", 0, 16);
-        sb(b, "            }\n        } else if (j < %lld) {\n            const int i1 = i - 64;\n", CI / 32);
+        sb(b, "            }\n        } else if (j < %lld) {\n            const int i1 = i - 64;\n", CIP / 32);
         wq_vload(b, p, k, 1, "i1", 64, 12);
         sb(b, "        }\n    }\n");
     }
     for (int x = 0; x < 2; x++) {   /* (unrolled, 8 elements' loads in flight before their stores) */
         if (fg && fx) break;
         if (x ? fx : fg) {
-            sb(b, "    if (j < %lld)\n        for (int i = threadIdx.x; i < %d; i += 128)\n", (x ? CI : CO) / 32, x ? 66 : 64);
+            sb(b, "    if (j < %lld)\n        for (int i = threadIdx.x; i < %d; i += 128)\n", (x ? CIP : COP) / 32, x ? 66 : 64);
             wq_vload(b, p, k, x, "i", x ? 64 : 0, 12);
             continue;
         }
         const int cl = reads_cl(p, k, x ? k->ga : k->gbx), nv = x ? 66 : 64, ne = nv * 32, ni = (ne + 127) / 128;
-        sb(b, "    if (j < %lld) {\n", (x ? CI : CO) / 32);
+        const long long CR = x ? CI : CO, CM = CR % 32;   /* (a last block of CM < 32 real channels: only those evaluated) */
+        sb(b, "    if (j < %lld) {\n", (x ? CIP : COP) / 32);
+        if (CM) sb(b, "        const int cj = j < %lld ? 32 : %lld, nej = %d * cj;\n", CR / 32, CM, nv);
         for (int j0 = 0; j0 < ni; j0 += 8) {
             sb(b, "        {\n");
             for (int jj = j0; jj < ni && jj < j0 + 8; jj++) {
-                sb(b, "            float val%d;\n            int sl%d;\n            {\n", jj, jj);
-                sb(b, "                const int e0 = threadIdx.x + %d, e = e0 < %d ? e0 : %d;\n", 128 * jj, ne, ne - 1);
-                if (cl) sb(b, "                const int i = e >> 5, c = e & 31;\n");
-                else sb(b, "                const int i = e %% %d, c = e / %d;\n", nv, nv);
-                sb(b, "                const int xx = x0 %s+ i, ok = xx >= 0 && xx < %lld;\n", x ? "- 1 " : "", W);
-                if (x) sb(b, "                const int64_t v0 = n, v1 = j * 32 + c, v2 = z, v3 = y, v4 = xx < 0 ? 0 : xx < %lld ? xx : %lld;\n", W, W - 1);
-                else sb(b, "                const int64_t v5 = n, v6 = j * 32 + c, v7 = z, v8 = y, v9 = xx < %lld ? xx : %lld;\n", W, W - 1);
+                if (CM) {   /* (the iteration skipped by the whole block past nej; the padding's slots read as zero: below) */
+                    sb(b, "            float val%d = 0.0f;\n            int sl%d = -1;\n            if (%d < nej) {\n", jj, jj, 128 * jj);
+                    sb(b, "                const int e0 = threadIdx.x + %d, e = e0 < nej ? e0 : nej - 1;\n", 128 * jj);
+                    if (cl) sb(b, "                const int i = cj == 32 ? e >> 5 : e / %lld, c = cj == 32 ? e & 31 : e %% %lld;\n", CM, CM);
+                    else sb(b, "                const int i = e %% %d, c = e / %d;\n", nv, nv);
+                } else {
+                    sb(b, "            float val%d;\n            int sl%d;\n            {\n", jj, jj);
+                    sb(b, "                const int e0 = threadIdx.x + %d, e = e0 < %d ? e0 : %d;\n", 128 * jj, ne, ne - 1);
+                    if (cl) sb(b, "                const int i = e >> 5, c = e & 31;\n");
+                    else sb(b, "                const int i = e %% %d, c = e / %d;\n", nv, nv);
+                }
+                sb(b, "                const int cc = j * 32 + c, xx = x0 %s+ i, ok = xx >= 0 && xx < %lld;\n", x ? "- 1 " : "", W);
+                if (x) sb(b, "                const int64_t v0 = n, v1 = cc, v2 = z, v3 = y, v4 = xx < 0 ? 0 : xx < %lld ? xx : %lld;\n", W, W - 1);
+                else sb(b, "                const int64_t v5 = n, v6 = cc, v7 = z, v8 = y, v9 = xx < %lld ? xx : %lld;\n", W, W - 1);
                 char dst[16];
                 snprintf(dst, sizeof dst, "val%d", jj);
                 value(b, k, x ? k->ga : k->gbx, dst, 16);
-                sb(b, "                val%d = ok ? val%d : 0.0f, sl%d = e0 < %d ? (%si) * 33 + c : -1;\n            }\n", jj, jj, jj, ne, x ? "64 + " : "");
+                if (CM) sb(b, "                val%d = ok ? val%d : 0.0f, sl%d = e0 < nej ? (%si) * 33 + c : -1;\n            }\n", jj, jj, jj, x ? "64 + " : "");
+                else sb(b, "                val%d = ok ? val%d : 0.0f, sl%d = e0 < %d ? (%si) * 33 + c : -1;\n            }\n", jj, jj, jj, ne, x ? "64 + " : "");
             }
             for (int jj = j0; jj < ni && jj < j0 + 8; jj++) sb(b, "            if (sl%d >= 0) fs[sl%d] = val%d;\n", jj, jj, jj);
             sb(b, "        }\n");
@@ -2705,11 +2716,13 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
         sb(b, "    }\n");
     }
     sb(b, "    __syncthreads();\n");
-    sb(b, "    if (warp == 0 ? j >= %lld : j >= %lld) return;\n", CO / 32, CI / 32);
+    sb(b, "    if (warp == 0 ? j >= %lld : j >= %lld) return;\n", COP / 32, CIP / 32);
     sb(b, "    const int isg = warp == 0, kx = warp - 1, q = lane >> 3;\n");
+    /* (a lane past the block's real channels reads the zero slot) */
+    if (CO % 32 || CI % 32) sb(b, "    const int lz = lane >= (isg ? (j < %lld ? 32 : %lld) : (j < %lld ? 32 : %lld));\n", CO / 32, CO % 32 ? CO % 32 : 32, CI / 32, CI % 32 ? CI % 32 : 32);
     if (f4) sb(b, "    uint32_t pk0_0, pk0_1, pk0_2, pk0_3, pk1_0, pk1_1, pk1_2, pk1_3;\n");
-    sb(b, "    const int64_t C = isg ? %lld : %lld;\n", CO, CI);
-    sb(b, "    uint8_t *const o = (uint8_t *)b%d + (isg ? 0 : %lldll + (int64_t)kx * %lldll);\n", k->out, (long long)wgq_xoff(c), KU * CI * (32 + SB));
+    sb(b, "    const int64_t C = isg ? %lld : %lld;\n", COP, CIP);
+    sb(b, "    uint8_t *const o = (uint8_t *)b%d + (isg ? 0 : %lldll + (int64_t)kx * %lldll);\n", k->out, (long long)wgq_xoff(c), KU * CIP * (32 + SB));
     for (int h = 0; h < 2; h++) {
         /* the unit: e2m1 the segment's pair (block h its half), e4m3 block 2 sg + h (none past the row) */
         char cond[64] = "1";
@@ -2719,7 +2732,7 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
         sb(b, "        uint32_t *const ow = (uint32_t *)(o + (pq * C + j * 32) * 32) + (q >> 1) * 128 + (lane & 7) * 16;\n");
         sb(b, "        const int lim = %lld - 32 * (2 * sg + %d);\n        uint32_t am = 0;\n", W, h);
         for (int i = 0; i < 32; i++) {
-            sb(b, "        const float f%d = nwc_mx_ftz(fs[(%d < lim ? (isg ? %d : %d + kx) : %d) * 33 + lane]);\n", i, i, 32 * h + i, 64 + 32 * h + i, 130);
+            sb(b, "        const float f%d = nwc_mx_ftz(fs[(%d < lim%s ? (isg ? %d : %d + kx) : %d) * 33 + lane]);\n", i, i, CO % 32 || CI % 32 ? " && !lz" : "", 32 * h + i, 64 + 32 * h + i, 130);
             sb(b, "        { const uint32_t a = nwc_bits(f%d) & 0x7fffffffu; am = a > am ? a : am; }\n", i);
         }
         sb(b, "        const int qe = nwc_mx_e(am, %d);\n        const float qm = nwc_float((uint32_t)(127 - qe) << 23);\n", f4);
@@ -2768,7 +2781,7 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
 static void wgq_load(sbuf *b, const dplan *c, const char *r)
 {
     const int SB = wq_sb(c), BLK = wq_blk(c), XROW = 18 * BLK, GROW = 4 * BLK, NC = BLK / 16;
-    const long long CO = c->Co, CI = c->Ci, D = c->O[0], H = c->O[1], NP = c->NP, VST = wq_ku(c) * c->Ci * (32 + SB);
+    const long long CO = c->Cop, CI = c->Cip, D = c->O[0], H = c->O[1], NP = c->NP, VST = wq_ku(c) * c->Cip * (32 + SB);
     sb(b, "        {\n            const int r = %s, lx = r <= y1, lg = r - 1 >= y0 && r - 1 < y1;\n", r);
     sb(b, "            const uint32_t xr = xs0 + (uint32_t)((r + 4) & 3) * %du, gr = xs0 + %du + (uint32_t)((r + 1) & 1) * %du;\n", XROW, 4 * XROW, GROW);
     sb(b, "            for (int i = threadIdx.x; i < %d; i += 576) {\n", XROW / 16 + GROW / 16);
@@ -2789,7 +2802,7 @@ static void emit_wgq_mm(sbuf *b, const jprog *p, int ki, const dplan *c)
 {
     const kern *k = &p->k[ki];
     const int f4 = c->mx == 2, SB = wq_sb(c), BLK = wq_blk(c), XROW = 18 * BLK, GROW = 4 * BLK;
-    const long long CO = c->Co, CI = c->Ci, H = c->O[1], NP = c->NP, KU = wq_ku(c);
+    const long long CO = c->Cop, CI = c->Cip, CR = c->Ci, H = c->O[1], NP = c->NP, KU = wq_ku(c);   /* (CO, CI: 32-padded; CR the real Ci) */
     header(b, p, ki, 576, 1);
     sb(b, "    extern __shared__ __align__(16) uint8_t wsm[];\n");
     sb(b, "    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;\n");
@@ -2850,10 +2863,12 @@ static void emit_wgq_mm(sbuf *b, const jprog *p, int ki, const dplan *c)
         for (int m = 0; m < 2; m++)
             for (int j = 0; j < 2; j++)
                 for (int q = 0; q < 4; q++) {
+                    if (c->Co % 32 || c->Ci % 32)   /* (a padded channel's sum: not stored) */
+                        sb(b, "    if (cbo * 32 + %d + g < %lld && cbi * 32 + (2 * nh + %d) * 8 + 2 * t + %d < %lld)", m * 16 + 8 * (q >> 1), (long long)c->Co, j, q & 1, CR);
                     if (k->wpart) sb(b, "    { float *const o = b%d + (int64_t)blockIdx.x * %lldll + ((int64_t)(cbo * 32 + %d + g) * %lld + cbi * 32 + (2 * nh + %d) * 8 + 2 * t + %d) * 27 + w9 * 3 + %d;",
-                                    k->wpart - 1, (long long)(c->Co * CI * 27), m * 16 + 8 * (q >> 1), CI, j, q & 1, x);
+                                    k->wpart - 1, (long long)(c->Co * CR * 27), m * 16 + 8 * (q >> 1), CR, j, q & 1, x);
                     else sb(b, "    { float *const o = b%d + ((int64_t)(cbo * 32 + %d + g) * %lld + cbi * 32 + (2 * nh + %d) * 8 + 2 * t + %d) * 27 + w9 * 3 + %d;", k->out,
-                       m * 16 + 8 * (q >> 1), CI, j, q & 1, x);
+                       m * 16 + 8 * (q >> 1), CR, j, q & 1, x);
                     if (k->wpart) sb(b, " *o = d%d_%d_%d_%d; }\n", x, m, j, q);
                     else if (c->chunks > 1) sb(b, " atomicAdd(o, d%d_%d_%d_%d); }\n", x, m, j, q);
                     else sb(b, " *o = d%d_%d_%d_%d; }\n", x, m, j, q);
