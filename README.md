@@ -13,7 +13,7 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 ## Quick start
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
-time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 23fe540 (`~/.local/mcc-23fe540`, microc main).
+time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc a8e5745 (`~/.local/mcc-a8e5745`, microc main).
 
     make                                     # build/nwc (CLI + tests) and build/libnwc.a
     MCUDA_BACKEND=cpu build/nwc test         # all tests on the CPU (make check: same, default env)
@@ -261,6 +261,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_NO_MULTI=1` | no multi-output maps (an AdamW update three kernels a parameter) |
 | `NWC_ATTN` | `0`: attention as its composite ops; `1`: the fused node on any backend (default: GPU with `NWC_GEMM=bf16`, or any precision from 2^24 scores up, 2^26 past head dim 96: f32 tiled FMA forward and backward) |
 | `NWC_ATTN_FP8` | GPU: the fp8 (e4m3, block-scaled mma) flash-attention forward, default under `NWC_ACT=fp8` (`0`: bf16; `1`: fp8 even for small ones) |
+| `NWC_ATTN_PF` | GPU bf16 flash-attention forward: `0` stages each key tile after the previous one's products (default: the next tile's k and v loaded into registers during this one's, ptxas 947 -> 908 ms a winding cube) |
 | `NWC_ATTN_SIMT` | GPU f32 fused attention: `0` the scalar kernels (a thread a row), `fwd` the tiled forward with the scalar backward; `NWC_ATTN_SIMT_W=32\|64` the backward's walked tile, `NWC_ATTN_SIMT_U` its products' unroll (default 4) |
 | `NWC_MXF4=0` | GPU: an mx4 conv input widened to e4m3 onto the fp8 block-scaled mma (weights e4m3) instead of the fp4 `kind::mxf4` mma |
 | `NWC_NO_SPMMA=1` | GPU: sparse conv weights (`nt_sparse24` / `24t` / `48p`) on the dense mma instead of the sparse one |
