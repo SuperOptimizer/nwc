@@ -271,7 +271,9 @@ char *nwc_emit_cu_conv(const jprog *, int ki, const char *name);   /* name: null
 int nwc_conv_params(const kern *, int vals[NWC_DV][8]);           /* the tuner's values of each variant parameter (kern dv) */
 int nwc_conv_variant(const kern *, const int dv[NWC_DV], char *sig, size_t n);   /* 0: no such plan; else its signature */
 double nwc_conv_model(const kern *, const int dv[NWC_DV], int sms, int thr_sm, size_t smem_sm, int *fam, double feat[3]);   /* the tuner's cost model (lower: faster) */
-uint64_t nwc_conv_geom(const kern *);   /* its geometry, not its text: the key of the tuner's shipped picks */
+uint64_t nwc_conv_geom(const kern *, int sp);   /* its geometry, not its text (sp 0: nor its batch and extents): the key of the tuner's shipped picks */
+int nwc_emit_lift(int on);   /* emit.c: its sizes as markers (lift_on), the old value */
+int nwc_cu_load_text(char *buf, size_t n, const jprog *p, int s, int i);   /* emit.c: slot s's load at t<i> as an expression writes it */
 extern int nwc_conv_cands_done;   /* NWC_CONV_CANDS=1: the convs' candidates compiled so far (jit.c nwc_conv_cands_cc) */
 int nwc_conv_pack(const kern *);                                  /* CONV: its weights' packing (1 direct, 2 Winograd, 3 tcgen05) */
 int nwc_conv_wino(const kern *);                                  /* CONV: its plan is Winograd F(2,3) */
