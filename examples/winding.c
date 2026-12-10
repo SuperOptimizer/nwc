@@ -1197,7 +1197,11 @@ static double now(void)
    A chunk no cube wrote reads as 0 (band 0: no sheet). OUT/cubes.txt is the run's cube list, OUT/done.txt the cubes
    written (appended after their chunks are renamed into place): a run killed and started again skips them.
      build/examples/winding volume CKPT.pt --zarr SCAN.zarr/0 --mask SCAN.zarr/5 --out OUT.zarr
-       [--box Z Y X D H W] (voxels) [--limit N] [--lock FILE --hold S] [--dump DIR] [--um U] */
+       [--box Z Y X D H W] (voxels) [--limit N] [--lock FILE --hold S] [--dump DIR] [--um U] [--shard I/N] [--band-min B]
+   --shard I/N: this worker takes every Nth cube of the list from the Ith (workers on other GPUs share the output: their
+   chunks differ, done.txt lines are single appends). --band-min B (default 0.1; 0 keeps everything): band below B is
+   stored as 0, and normal and phase as 0 (phase -4) where the band's 2^3 max is below B; values where the band reaches B
+   are unchanged (sheet discovery thresholds the band at 0.5). */
 enum { VCORE = 160, VQ = 4 };
 typedef struct {
     int64_t c[3];   /* cube index */
@@ -1216,6 +1220,7 @@ static struct {
     FILE *done;
     int64_t bytes[4], wrote;
     int failed;
+    double band_min;   /* band below it stored as 0; normal and phase 0 where the band's 2^3 max is below it */
 } VV = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
 
 static void vwait(vslot *s, int st)
@@ -1256,7 +1261,7 @@ static int mkdirs(const char *p)
 static void wfile(const char *path, const void *d, size_t n)
 {
     char t[1100];
-    snprintf(t, sizeof t, "%s.tmp", path);
+    snprintf(t, sizeof t, "%s.tmp%d", path, (int)getpid());   /* (two workers on one output) */
     FILE *f = fopen(t, "wb");
     if (!f || fwrite(d, 1, n, f) != n || fclose(f)) { fprintf(stderr, "winding: cannot write %s\n", t), VV.failed = 1; return; }
     if (rename(t, path)) fprintf(stderr, "winding: cannot rename %s\n", t), VV.failed = 1;
@@ -1280,6 +1285,18 @@ static int64_t wchunk(const char *arr, const char *key, const float *v, int64_t 
     free(q), free(z);
     return (int64_t)zn;
 }
+static void dumpc(const vslot *s, const char *key)   /* the floats and the cube's input, for comparisons */
+{
+    const int64_t C = VCORE, C2 = C / 2, C8 = C / 8;
+    char d[1024];
+    snprintf(d, sizeof d, "%s/%s", VV.dump, key);
+    mkdirs(d);
+    writef(d, "band.f32", s->band, C * C * C), writef(d, "normal.f32", s->nrm, 3 * C2 * C2 * C2);
+    writef(d, "phase.f32", s->pha, C2 * C2 * C2), writef(d, "embedding.f32", s->emb, EDIM * C8 * C8 * C8);
+    char p[1100];
+    snprintf(p, sizeof p, "%s/ct.u8", d);
+    wfile(p, s->ct, (size_t)SIDE * SIDE * SIDE);
+}
 static void *vwriter(void *arg)
 {
     (void)arg;
@@ -1290,22 +1307,30 @@ static void *vwriter(void *arg)
         if (VV.failed) break;
         char key[96];
         snprintf(key, sizeof key, "%lld.%lld.%lld", (long long)s->c[0], (long long)s->c[1], (long long)s->c[2]);
+        if (VV.dump) dumpc(s, key);   /* (before the masking) */
+        if (VV.band_min > 0) {   /* the band's 2^3 max, then the masks */
+            for (int64_t z = 0; z < C2; z++)
+                for (int64_t y = 0; y < C2; y++)
+                    for (int64_t x = 0; x < C2; x++) {
+                        float b = 0;
+                        for (int d = 0; d < 8; d++) {
+                            const float v = s->band[((2 * z + (d >> 2)) * C + 2 * y + (d >> 1 & 1)) * C + 2 * x + (d & 1)];
+                            b = v > b ? v : b;
+                        }
+                        if (b < VV.band_min) {
+                            const int64_t i = (z * C2 + y) * C2 + x;
+                            s->pha[i] = -4;
+                            for (int c = 0; c < 3; c++) s->nrm[c * C2 * C2 * C2 + i] = 0;
+                        }
+                    }
+            for (int64_t i = 0; i < C * C * C; i++) s->band[i] = s->band[i] < VV.band_min ? 0 : s->band[i];
+        }
         VV.bytes[0] += wchunk("band", key, s->band, C * C * C, 0, 255, 0);
         char ck[100];
         snprintf(ck, sizeof ck, "0.%s", key);
         VV.bytes[1] += wchunk("normal", ck, s->nrm, 3 * C2 * C2 * C2, 1, 127, 0);
         VV.bytes[2] += wchunk("phase", key, s->pha, C2 * C2 * C2, 0, 16, 4);
         VV.bytes[3] += wchunk("embedding", ck, s->emb, EDIM * C8 * C8 * C8, 1, 127, 0);
-        if (VV.dump) {   /* the floats and the cube's input, for comparisons */
-            char d[1024];
-            snprintf(d, sizeof d, "%s/%s", VV.dump, key);
-            mkdirs(d);
-            writef(d, "band.f32", s->band, C * C * C), writef(d, "normal.f32", s->nrm, 3 * C2 * C2 * C2);
-            writef(d, "phase.f32", s->pha, C2 * C2 * C2), writef(d, "embedding.f32", s->emb, EDIM * C8 * C8 * C8);
-            char p[1100];
-            snprintf(p, sizeof p, "%s/ct.u8", d);
-            wfile(p, s->ct, (size_t)SIDE * SIDE * SIDE);
-        }
         if (!VV.failed) fprintf(VV.done, "%s\n", key), fflush(VV.done), fsync(fileno(VV.done)), VV.wrote++;
         vset(s, 0);
     }
@@ -1370,6 +1395,8 @@ static int volume_main(int argc, char **argv)
     const char *ckpt = argv[2], *zarr = nullptr, *mask = nullptr, *lock = nullptr;
     int64_t box[6] = {0, 0, 0, 0, 0, 0}, limit = -1;
     double hold = 600, um = 0;
+    int shard = 0, nshard = 1;
+    VV.band_min = 0.1;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--zarr") && i + 1 < argc) zarr = argv[++i];
         else if (!strcmp(argv[i], "--mask") && i + 1 < argc) mask = argv[++i];
@@ -1380,6 +1407,8 @@ static int volume_main(int argc, char **argv)
         else if (!strcmp(argv[i], "--hold") && i + 1 < argc) hold = atof(argv[++i]);
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) VV.dump = argv[++i];
         else if (!strcmp(argv[i], "--um") && i + 1 < argc) um = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--shard") && i + 1 < argc) sscanf(argv[++i], "%d/%d", &shard, &nshard);
+        else if (!strcmp(argv[i], "--band-min") && i + 1 < argc) VV.band_min = atof(argv[++i]);
         else { fprintf(stderr, "winding: unknown option %s\n", argv[i]); return 2; }
     }
     if (!zarr || !VV.out) { fprintf(stderr, "usage: winding volume CKPT.pt --zarr SCAN/0 --mask SCAN/5 --out OUT.zarr [--box Z Y X D H W] [--limit N] [--lock F --hold S] [--dump DIR] [--um U]\n"); return 2; }
@@ -1459,22 +1488,20 @@ static int volume_main(int argc, char **argv)
     snprintf(p, sizeof p, "%s/done.txt", VV.out);
     f = fopen(p, "r");
     int64_t ndone = 0;
+    uint8_t *isdone = calloc((size_t)(g[0] * g[1] * g[2]), 1);
     if (f) {
         char line[128];
-        int64_t (*dn)[3] = malloc(sizeof *dn * (size_t)(n + 1));
         long long z, y, x;
         while (fgets(line, sizeof line, f))
-            if (sscanf(line, "%lld.%lld.%lld", &z, &y, &x) == 3 && ndone < n) dn[ndone][0] = z, dn[ndone][1] = y, dn[ndone][2] = x, ndone++;
+            if (sscanf(line, "%lld.%lld.%lld", &z, &y, &x) == 3 && z >= 0 && z < g[0] && y >= 0 && y < g[1] && x >= 0 && x < g[2])
+                ndone += !isdone[(z * g[1] + y) * g[2] + x], isdone[(z * g[1] + y) * g[2] + x] = 1;
         fclose(f);
-        int64_t k = 0;
-        for (int64_t i = 0; i < n; i++) {
-            int d = 0;
-            for (int64_t j = 0; j < ndone && !d; j++) d = !memcmp(dn[j], VV.cubes[i], sizeof dn[j]);   /* (fine for the pilot's lists) */
-            if (!d) memcpy(VV.cubes[k++], VV.cubes[i], sizeof VV.cubes[i]);
-        }
-        free(dn);
-        n = k;
     }
+    int64_t k = 0;
+    for (int64_t i = 0; i < n; i++)   /* (not done, and this worker's: --shard I/N takes every Nth of the list) */
+        if (!isdone[(VV.cubes[i][0] * g[1] + VV.cubes[i][1]) * g[2] + VV.cubes[i][2]] && i % nshard == shard) memcpy(VV.cubes[k++], VV.cubes[i], sizeof VV.cubes[i]);
+    free(isdone);
+    n = k;
     VV.n = limit >= 0 && limit < n ? limit : n;
     printf("winding: %s (%lld x %lld x %lld, %g um): %lld cubes to run (%lld done before)\n", zarr, (long long)sh[0], (long long)sh[1], (long long)sh[2], um,
            (long long)VV.n, (long long)ndone);
