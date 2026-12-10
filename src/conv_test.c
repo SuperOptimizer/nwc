@@ -340,7 +340,7 @@ static int test_conv_fuse(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends with 
     unsetenv("NWC_DCONV_ANY");
     return r;
 }
-NWC_TEST_F(conv_fuse, NWC_T_QUICK);
+NWC_TEST_F(conv_fuse, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_GEMM itself, f32 the unset one) */
 
 /* group norm of data with mean 1e3 and std ~1 (a 1e-3 relative spread): E[x^2] - E[x]^2 loses the variance in f32 (x^2 ~ 1e6
    has steps of 0.06), the mean of (x - mean)^2 does not. Either the input directly (every backend), or a conv's output
@@ -464,9 +464,9 @@ static int sched_variants_part(int m0, int m1)   /* (NWC_DCONV_ANY, set by have_
     return r;
 }
 static int test_sched_variants(void) { return sched_variants_part(0, 5); }   /* (in two tests, side by side under nwc test -j) */
-NWC_TEST(sched_variants);
+NWC_TEST_F(sched_variants, NWC_T_PLAIN);   /* (it sets NWC_GEMM itself) */
 static int test_sched_variants2(void) { return sched_variants_part(5, 100); }
-NWC_TEST_F(sched_variants2, NWC_T_QUICK);
+NWC_TEST_F(sched_variants2, NWC_T_QUICK | NWC_T_PLAIN);
 
 /* the depthwise conv's tiled stencil (emit.c emit_dw; lower.c dw_partials): forward, data and weight gradient against the
    reference, and the weight gradient bit for bit the same in three runs (per-tile partials summed in order, no atomics) */
