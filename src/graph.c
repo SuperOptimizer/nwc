@@ -996,7 +996,7 @@ nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w)
     if (f->a[0] & NWC_CSP_CO) t->a[0] = NWC_CSP_CI;   /* (transposable 2:4: its weights 2:4 along its input channels) */
     return t;
 }
-/* NWC_ACT=mx4 (fp8): the weight gradient of a 3^3 stride-1 pad-1 conv of 8k channels in and out (32 or padded to it, below) (x 32 voxels or more) on the
+/* NWC_ACT=mx4 (fp8): the weight gradient of a 3^3 stride-1 pad-1 conv (channels 32k, or padded to it: below) (x 32 voxels or more) on the
    block-scaled mma, its operands rounded to e2m1 (e4m3) blocks of 32 voxels along x (ultra's wgrad.cu): g stochastically under
    NWC_ACT_SR (a 16-bit uniform per value, from the hash of its block and value / 4), x as three views shifted by the x taps,
    nearest (conv_cu.c emit_wgq_*). Where the GPU runs it (NWC_GEMM=bf16, sm_120a); the reference emulates it (ref.c wg_mx) on
@@ -1009,13 +1009,14 @@ static int wg_mx(const nt_node *f, const nt_node *x, const nt_node *g)
     if (!fmt || f->cv[10] != 3 || f->cv[9] != 1 || x->rank != 5) return 0;
     for (int i = 0; i < 3; i++)
         if (f->cv[i] != 1 || f->cv[3 + i] != 1 || f->cv[6 + i] != 1 || f->in[1]->shape[2 + i] != 3) return 0;
-    /* channels a multiple of 8 are padded to 32 with zero channels (conv_cu.c) where the padding costs at most a third of the
-       products (winding's 112 x 56, 176 x 88 decoder levels; papyrus' 16-channel ones, 2-4x, stay bf16: the rounding prep is
-       instruction bound on the padding there, 312 -> 321 ms a step). NWC_WG_MXPAD=0: multiples of 32 only, =1: any multiple of 8 */
+    /* other channel counts are padded to 32 with zero channels (conv_cu.c) where at least 60% of the products are real
+       (winding's 112 x 56, 176 x 88 decoder levels, its 65 -> 32 head conv; papyrus' 16-channel ones, 25-37%, stay bf16: the
+       rounding prep is instruction bound on the padding there, 312 -> 321 ms a step). NWC_WG_MXPAD=0: multiples of 32 only,
+       =1: any count */
     const char *mp = getenv("NWC_WG_MXPAD");
     const int64_t ci = x->shape[1], co = g->shape[1], cip = (ci + 31) / 32 * 32, cop = (co + 31) / 32 * 32;
     const int pad = !(mp && !strcmp(mp, "0")), any = mp && !strcmp(mp, "1");
-    if (x->shape[4] < 32 || ((ci % 32 || co % 32) && (!pad || ci % 8 || co % 8 || (!any && 4 * ci * co < 3 * cip * cop)))) return 0;
+    if (x->shape[4] < 32 || ((ci % 32 || co % 32) && (!pad || (!any && 5 * ci * co < 3 * cip * cop)))) return 0;
     if (m && !strcmp(m, "1")) return fmt;
     return nwc_backend() == BK_GPU && gm && !strcmp(gm, "bf16") && !(nd && strcmp(nd, "0")) && nwc_gpu_has(GPU_MXMMA) ? fmt : 0;
 }
