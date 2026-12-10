@@ -46,7 +46,7 @@ typedef struct nt_node {
     int rank;
     int64_t shape[NT_MAXDIM];
     int nin;
-    struct nt_node *in[6];
+    struct nt_node *in[7];
     /* attributes by op: axes mask (SUM, AMAX, FLIP), perm (PERMUTE), start / lo in a, stop / hi in b (SLICE, PAD),
        format (QUANT a[0]; a[1] axis + 1 of a stored format, a[2] its rounding seed), n (SCATTER_ADD a[0]), seed (RAND a[0]),
        ATTN*: a[0] 1 causal (key j <= query i), a[1] window radius + 1 (|i - j| <= radius; 0 none), a[2] 1 a mask */

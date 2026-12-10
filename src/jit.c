@@ -2497,6 +2497,7 @@ static void plan_gpu(jprog *p)
             work = 0;
         } else if (k->kind == K_ATTN && (nwc_attn_tc(k) || nwc_attn_simt(k))) {
             nwc_attn_grid(k, l->grid, l->block, &l->shm);
+            if (nwc_attn_zero(k)) l->zero = k->out;   /* (dq added by atomics) */
             work = 0;
         } else if (k->kind == K_MX4) work = p->slot[k->out].numel / 32;
         else if (k->kind == K_QST) {

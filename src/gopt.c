@@ -972,7 +972,7 @@ typedef struct {
     int64_t shape[NT_MAXDIM], a[NT_MAXDIM], b[NT_MAXDIM];
     int cv[11], sb;
     double c;
-    gref in[6];
+    gref in[7];
 } pnode;
 typedef struct { pnode *n; int nn; gref *root; int nr; int rules[64], nrules; int hfired[H_N]; } plan;
 static void plan_free(plan *p)
@@ -1097,7 +1097,7 @@ static void replay(const plan *p, int nr, nt_node **roots)
 #define RES(r) ((r).kind == 0 ? snap[(r).i] : (r).kind == 1 ? persist_by_id((r).i) : mine[(r).i])
     for (int i = 0; i < p->nn; i++) {
         const pnode *q = &p->n[i];
-        nt_node *in[6];
+        nt_node *in[7];
         for (int k = 0; k < q->nin; k++) in[k] = RES(q->in[k]);
         nt_node *t = nwc_node((nwc_op)q->op, (nt_dtype)q->dt, q->rank, q->shape, q->nin, in);
         memcpy(t->a, q->a, sizeof t->a), memcpy(t->b, q->b, sizeof t->b), memcpy(t->cv, q->cv, sizeof t->cv);
