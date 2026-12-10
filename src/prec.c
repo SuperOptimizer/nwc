@@ -108,14 +108,15 @@ int nwc_psites(int nr, nt_node *const *roots, site **out)
     nt_node *const *v = nwc_step_nodes(&n);
     int ns = 0;
     for (size_t i = 0; i < n; i++)
-        if ((v[i]->op == OP_QUANT || v[i]->op == OP_CONV || v[i]->op == OP_ATTN) && v[i]->a[4] > ns) ns = (int)v[i]->a[4];
+        if ((v[i]->op == OP_QUANT || v[i]->op == OP_CONV || v[i]->op == OP_ATTN || v[i]->op == OP_MATMUL) && v[i]->a[4] > ns) ns = (int)v[i]->a[4];
     site *s = calloc((size_t)ns + 1, sizeof *s);
     pset R = roots ? reach(nr, roots) : (pset){0};
     for (size_t i = 0; i < n; i++) {
         nt_node *t = v[i];
         if (roots && !pset_has(&R, t)) continue;
         if (t->op == OP_QUANT && t->a[4] > 0) s[t->a[4] - 1] = (site){t->a[3] == 2 ? S_SACT + (int)t->a[5] : (int)t->a[5], t, {0}, 'f'};
-        else if ((t->op == OP_CONV || t->op == OP_ATTN) && t->a[4] > 0) s[t->a[4] - 1] = (site){S_W, t, {0}, '8'};   /* (attention: its k calibrated) */
+        else if ((t->op == OP_CONV || t->op == OP_ATTN || t->op == OP_MATMUL) && t->a[4] > 0)
+            s[t->a[4] - 1] = (site){S_W, t, {0}, '8'};   /* (attention: its k calibrated; a GEMM its B) */
     }
     free(R.k);
     for (int i = 0; i < ns; i++)
@@ -252,12 +253,16 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
         nt_node *t = v[i];
         for (int k = 0; k < t->nin; k++)
             if (dropped(t->in[k], as)) setp(u, &t->in[k], through(t->in[k], as));
-        if (t->a[4] <= 0 || t->a[4] > (int64_t)nas || !(t->op == OP_QUANT || t->op >= OP_CONV)) continue;
+        if (t->a[4] <= 0 || t->a[4] > (int64_t)nas || !(t->op == OP_QUANT || t->op >= OP_CONV || t->op == OP_MATMUL)) continue;
         const char c = as[t->a[4] - 1];
         if (t->op == OP_QUANT && !dropped(t, as)) {
             const int f = c == 'b' ? NT_FMT_BF16 : c == '4' ? NT_FMT_MX4 : NT_FMT_MX8;
             seti(u, &t->a[0], f);
             if (f == NT_FMT_BF16) seti(u, &t->a[2], 0);
+        } else if (t->op == OP_MATMUL) {   /* the block-scaled GEMM: 8 e4m3, 4 e2m1, else bf16 (lower.c gmx); a[6] its SR seed */
+            const char *sr = getenv("NWC_ACT_SR");
+            seti(u, &t->a[5], c == '8' ? NWC_W_E4M3 : c == '4' ? NWC_W_DEF : NWC_W_BF16);
+            seti(u, &t->a[6], (c == '8' || c == '4') && sr && strcmp(sr, "0") ? (int64_t)(nwc_hash(0x6e3d1a77ull, (uint64_t)t->a[4]) | 1) : 0);
         } else if (t->op == OP_ATTN)   /* the fp8 flash-attention forward at 4 (q, k e4m3 a row's 32; p e4m3), else bf16 */
             seti(u, &t->a[5], c == '4');
         else if (t->op == OP_CONV || t->op == OP_CONV_BWD_DATA || t->op == OP_CONV_BWD_WEIGHT) {
@@ -911,7 +916,7 @@ static char *rules(int nr, nt_node *const *roots, const int *kinds, const site *
     mark_heads(nr, roots, kinds, S, ns, head);
     for (int i = 0; i < ns; i++) as[i] = !S[i].t ? 'f' : head[i] ? (S[i].kind == S_W ? 'b' : 'f') : (train ? kt : ki)[S[i].kind];
     for (int i = 0; i < ns; i++)
-        if (S[i].t && S[i].t->op == OP_ATTN) as[i] = 'b';   /* (rules are unchecked: the attention bf16 until a search or the table says) */
+        if (S[i].t && (S[i].t->op == OP_ATTN || S[i].t->op == OP_MATMUL)) as[i] = 'b';   /* (rules are unchecked: the attention bf16 until a search or the table says) */
     as[ns] = 0;
     free(head);
     return as;

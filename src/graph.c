@@ -781,6 +781,14 @@ nt nt_scatter_add(nt idx, nt val, int64_t n)
 }
 
 /* ---- compute ---- */
+/* a GEMM's operands as a precision site (prec.c: 8 e4m3, 4 e2m1 on the block-scaled mma, lower.c jit.h gmx): only once the
+   block-scaled GEMM runs them (until then a site would pass any A/B at its formats unrun, and a table keep the choice);
+   NWC_GEMM_SITES=1 makes them sites before (development) */
+int nwc_gemm_mx_ok(void)
+{
+    const char *e = getenv("NWC_GEMM_SITES");
+    return e && !strcmp(e, "1");
+}
 static int mm_f32;   /* nt_matmul_f32: the node's a[0] (lower.c: an f32 GEMM whatever NWC_GEMM says) */
 nt nt_matmul(nt a, nt b)
 {
@@ -813,6 +821,7 @@ nt nt_matmul(nt a, nt b)
     nt in[2] = {a, b};
     nt t = nwc_node(OP_MATMUL, dt, br + 2, bs, 2, in);
     t->a[0] = mm_f32;
+    if (!mm_f32 && nwc_prec_on() && nwc_gemm_mx_ok()) t->a[4] = ++psite, t->a[5] = NWC_W_BF16;   /* NWC_PREC: a site (kind weight; prec.c) */
     if (va || vb) {   /* drop the axes the vectors had added */
         int64_t s[NT_MAXDIM];
         int r = 0;

@@ -88,6 +88,10 @@ typedef struct {
                                          (q % F) (R / F) + q / F, F = rperm (0: q), so consecutive threads read adjacent bytes of a
                                          channels-last operand whose channels are the axis' outer factor (a group norm's sums) */
     int dfma;                         /* CONV, CONVW: f32 FMA under NWC_GEMM=bf16 (a tiny channel count, schedule SC_FMA) */
+    int gmx;                          /* GEMM: its operands on the block-scaled mma, 1 e4m3, 2 e2m1 (MX: ue8m0 per 32 along K, K
+                                         innermost; an operand stored ST_MX8 / ST_MX4 read as it is, else rounded in staging, nearest,
+                                         a gradient operand stochastically under sqseed); 0 bf16 / NWC_GEMM's. From the GEMM's site
+                                         (graph.c nwc_gemm_mx_ok, prec.c) or NWC_GEMM_MX=8|4 (every GEMM) */
     int dw;                           /* MAP (GPU): a depthwise conv as a tiled stencil (emit.c emit_dw; geometry dc): 1 the forward
                                          form (input ga at v0..v4, weight gbx at v1 and taps v6..v8), 2 the weight gradient (x ga,
                                          output gradient gbx at v5, v0, v6..v8 = n, c, z, y, x; taps added into a zeroed output) */

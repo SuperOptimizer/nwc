@@ -1270,6 +1270,11 @@ static void gemm_kernel(lw *L, nt_node *t)
     if (t->op == OP_MATMUL) {
         const int R = t->rank;
         k->dfma = (int)t->a[0];   /* (nt_matmul_f32) */
+        /* the block-scaled GEMM (jit.h gmx): the site's choice (a[5]: NWC_W_E4M3 e4m3, NWC_W_DEF e2m1), or NWC_GEMM_MX=8|4 */
+        const char *gx = getenv("NWC_GEMM_MX");
+        if (gpu && !k->dfma && gx && *gx) k->gmx = !strcmp(gx, "4") ? 2 : !strcmp(gx, "8") ? 1 : 0;
+        else if (gpu && !k->dfma && t->a[4] > 0) k->gmx = t->a[5] == NWC_W_E4M3 ? 1 : t->a[5] == NWC_W_DEF ? 2 : 0;
+        if (k->gmx && t->a[6]) k->sqseed = (uint64_t)t->a[6];
         k->gb = prodd(t->shape, 0, R - 2), k->gm = t->shape[R - 2], k->gn = t->shape[R - 1], k->gk = t->in[0]->shape[R - 1];
         const char *ef = getenv("NWC_NO_BFOLD");
         if (k->gb > 1 && !(ef && strcmp(ef, "0"))) {
