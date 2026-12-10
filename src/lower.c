@@ -570,7 +570,8 @@ static int is_elem(nwc_op op);
 /* (an inference graph's elementwise maps read channels-last buffers too: a full-resolution chain of a conv's group norm,
    activation and residual add then stays channels-last between its convs instead of being transposed to row-major and back.
    winding's encoder 1225 -> 1180 ms, ufsm_tiny infer 23.4 -> 22.3 ms; not in training graphs: ufsm_tiny's train step went
-   74.7 -> 97.4 ms. NWC_CL_MAPS=0: off) */
+   74.7 -> 97.4 ms (73.1 -> 81.4 with the rule below for maps computed again: forward activations and their
+   gradients still meet in one map in two layouts). NWC_CL_MAPS=0: off, =2: training graphs too) */
 static int cl_maps;
 static int cl_reader(const lw *L, const nt_node *u, int k)
 {
@@ -586,19 +587,28 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
     char *ok = calloc((size_t)n, 1);
     const char *cm = getenv("NWC_CL_MAPS");
     cl_maps = !cm || atoi(cm);
-    for (int i = 0; i < n && cl_maps; i++) cl_maps = L->g.list[i]->op != OP_CONV_BWD_WEIGHT && L->g.list[i]->op != OP_CONV_BWD_DATA;
+    for (int i = 0; i < n && cl_maps == 1; i++) cl_maps = L->g.list[i]->op != OP_CONV_BWD_WEIGHT && L->g.list[i]->op != OP_CONV_BWD_DATA;
     for (int i = 0; i < n; i++) {
         const nt_node *t = L->g.list[i];
         if (L->slot[i] < 0 || L->p->slot[L->slot[i]].kind != SB_TEMP || t->rank != 5 || t->dt != NT_F32 || L->stat_of[i] >= 0) continue;
         ok[i] = dconv_fwd(L, t) || (!is_kernel_op(t) && t->op != OP_GATHER && !L->absorb[i]);
     }
     for (int i = 0; i < nr; i++) ok[roots[i]->lix - 1] = 0;
-    for (int i = 0; i < n; i++) {
+    /* (a map that is not stored is computed again in each kernel that reads it: it reads channels-last only if all of those
+       do. A norm's gradient computed again in the reduction of its statistics walked a channels-last operand along x: with
+       NWC_CL_MAPS=2 ufsm_tiny's train step 98 ms, 81 with this rule; winding's encoder 1004 -> 970 ms a cube) */
+    char *cap = malloc((size_t)n);
+    memset(cap, 1, (size_t)n);
+    for (int i = n - 1; i >= 0; i--) {
         const nt_node *u = L->g.list[i];
         if (is_leaf(u)) continue;
-        for (int k = 0; k < u->nin; k++)
-            if (!cl_reader(L, u, k)) ok[u->in[k]->lix - 1] = 0;
+        const int inl = L->slot[i] < 0 && is_elem(u->op) && !is_kernel_op(u);
+        for (int k = 0; k < u->nin; k++) {
+            const int j = u->in[k]->lix - 1;
+            if (!cl_reader(L, u, k) || (inl && !cap[i])) ok[j] = 0, cap[j] = 0;
+        }
     }
+    free(cap);
     for (int i = 0; i < n; i++)
         if (ok[i] && L->g.users[i]) {
             jslot *q = &L->p->slot[L->slot[i]];
