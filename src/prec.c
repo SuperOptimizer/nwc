@@ -683,8 +683,8 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
     char *base = malloc((size_t)ns + 1);
     for (int i = 0; i < ns; i++) base[i] = S[i].kind == S_W ? 'b' : 'f';
     base[ns] = 0;
-    if (strcmp(win, base)) {
-        const int R = (int)envf("NWC_PREC_CONFIRM", 3);
+    const int R = (int)envf("NWC_PREC_CONFIRM", 3);   /* (0: no confirmation) */
+    if (R > 0 && strcmp(win, base)) {
         const double mg = envf("NWC_PREC_MARGIN", 0.03);
         double tw = 1e30, tz = 1e30;
         for (int r = 0; r < 2 * R; r++) {
