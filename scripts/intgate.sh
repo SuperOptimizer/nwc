@@ -193,6 +193,13 @@ hrun() {   # HOST ARGS: intgate-host.sh ARGS on HOST
 rprep() {
     h=$1 d=$(rdir "$1")
     t0=$(date +%s)
+    # a run of this machine that holds the host's lock but is gone (stopped by its pgid or KILL: no release) frees it
+    # here, where its pid can be checked; the host's own check cannot see this machine's processes (else: 4 h)
+    o=$(rsh "$h" "[ \"\$(cat $d/lock.run 2>/dev/null)\" = $(hostname) ] && cat $d/lock.owner 2>/dev/null")
+    if [ -n "$o" ] && ! grep -qs intgate "/proc/${o##*-}/cmdline"; then
+        rsh "$h" "[ \"\$(cat $d/lock.owner 2>/dev/null)\" = $o ] && : > $d/lock.owner"
+        echo "intgate: $h: freed the lock of run $o (gone)"
+    fi
     rsh "$h" "rm -rf $d/src.new && mkdir -p $d/src.new $d/cache" &&
         git -C "$REPO" archive "$FULL" | rsh "$h" "tar -C $d/src.new -xf - && echo $FULL > $d/src.new/.sha && rm -rf $d/src && mv $d/src.new $d/src" &&
         rsh "$h" "cat > $d/intgate-host.sh" < "$here/scripts/intgate-host.sh" || return 1

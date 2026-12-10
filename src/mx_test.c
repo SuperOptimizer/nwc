@@ -285,8 +285,8 @@ static int test_wg_mx(void)
         bad |= wg_case(fmt, 0, 1, 32, 32, 5, 6, 40, 0);
         bad |= wg_case(fmt, 1, 2, 64, 32, 6, 5, 70, 0);
         bad |= wg_case(fmt, 1, 1, 32, 64, 9, 3, 128, 1);
-        bad |= wg_case(fmt, 1, 1, 16, 48, 5, 4, 64, 1);   /* (multiples of 8: padded to 32) */
-        bad |= wg_case(fmt, 0, 1, 56, 24, 4, 5, 40, 0);
+        bad |= wg_case(fmt, 1, 1, 16, 48, 5, 4, 64, 1);   /* (other counts: padded to 32) */
+        bad |= wg_case(fmt, 0, 1, 65, 24, 4, 5, 40, 0);
     }
     return bad;
 }

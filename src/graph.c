@@ -955,6 +955,29 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
         nt y = nt_conv(nt_reshape(x, 5, xs), nt_reshape(w, 5, ws), s3, p3, d3, groups);
         return nt_reshape(y, 4, (int64_t[]){y->shape[0], y->shape[1], y->shape[3], y->shape[4]});
     }
+    /* a dilated "same" conv (stride 1, pad d (k - 1) / 2, each extent a multiple of its dilation d) as d^3 undilated convs
+       of the interleaved sub-volumes, side by side in the batch (space to batch): the direct conv takes it, where the
+       dilated one was a GEMM over an im2col gather (winding's token refiner: 480 x 480 at 24^3, d 2: 25.4 ms, as 8 x 12^3
+       Winograd 3.9 ms on an RTX PRO 4500 Blackwell SE; the reorders fuse into the maps around it). NWC_DIL_S2B=0: off */
+    const char *ds = getenv("NWC_DIL_S2B");
+    if (nd == 3 && groups == 1 && dil && !(ds && !strcmp(ds, "0"))) {
+        int ok = 1, any = 0, d[3];
+        for (int i = 0; i < 3; i++) {
+            const int k = (int)w->shape[2 + i];
+            d[i] = dil[i], any |= d[i] > 1;
+            ok &= (!stride || stride[i] == 1) && k % 2 == 1 && (pad ? pad[i] : 0) == d[i] * (k - 1) / 2 && x->shape[2 + i] % d[i] == 0;
+        }
+        if (ok && any) {
+            const int64_t N = x->shape[0], C = x->shape[1], q[3] = {x->shape[2] / d[0], x->shape[3] / d[1], x->shape[4] / d[2]};
+            nt v = nt_reshape(x, 8, (int64_t[]){N, C, q[0], d[0], q[1], d[1], q[2], d[2]});
+            v = nt_reshape(nt_permute(v, (int[]){0, 3, 5, 7, 1, 2, 4, 6}), 5, (int64_t[]){N * d[0] * d[1] * d[2], C, q[0], q[1], q[2]});
+            const int p1[3] = {(int)(w->shape[2] - 1) / 2, (int)(w->shape[3] - 1) / 2, (int)(w->shape[4] - 1) / 2};
+            nt y = nt_conv(v, w, nullptr, p1, nullptr, 1);
+            const int64_t Co = y->shape[1];
+            y = nt_reshape(y, 8, (int64_t[]){N, d[0], d[1], d[2], Co, q[0], q[1], q[2]});
+            return nt_reshape(nt_permute(y, (int[]){0, 4, 5, 1, 6, 2, 7, 3}), 5, (int64_t[]){N, Co, x->shape[2], x->shape[3], x->shape[4]});
+        }
+    }
     /* (else a direct conv's group norm and activation of stored tensors, evaluated in its staging: fp8 / mx4 round it there,
        nwc_act_staged) */
     nt_node shape = {.op = OP_CONV, .in = {x, w}};
@@ -996,7 +1019,7 @@ nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w)
     if (f->a[0] & NWC_CSP_CO) t->a[0] = NWC_CSP_CI;   /* (transposable 2:4: its weights 2:4 along its input channels) */
     return t;
 }
-/* NWC_ACT=mx4 (fp8): the weight gradient of a 3^3 stride-1 pad-1 conv of 8k channels in and out (32 or padded to it, below) (x 32 voxels or more) on the
+/* NWC_ACT=mx4 (fp8): the weight gradient of a 3^3 stride-1 pad-1 conv (channels 32k, or padded to it: below) (x 32 voxels or more) on the
    block-scaled mma, its operands rounded to e2m1 (e4m3) blocks of 32 voxels along x (ultra's wgrad.cu): g stochastically under
    NWC_ACT_SR (a 16-bit uniform per value, from the hash of its block and value / 4), x as three views shifted by the x taps,
    nearest (conv_cu.c emit_wgq_*). Where the GPU runs it (NWC_GEMM=bf16, sm_120a); the reference emulates it (ref.c wg_mx) on
@@ -1008,13 +1031,14 @@ static int wg_mx_ok(const int64_t *cv, const int64_t *ws, const nt_node *x, cons
     if ((m && !strcmp(m, "0")) || cv[10] != 3 || cv[9] != 1 || x->rank != 5) return 0;
     for (int i = 0; i < 3; i++)
         if (cv[i] != 1 || cv[3 + i] != 1 || cv[6 + i] != 1 || ws[2 + i] != 3) return 0;
-    /* channels a multiple of 8 are padded to 32 with zero channels (conv_cu.c) where the padding costs at most a third of the
-       products (winding's 112 x 56, 176 x 88 decoder levels; papyrus' 16-channel ones, 2-4x, stay bf16: the rounding prep is
-       instruction bound on the padding there, 312 -> 321 ms a step). NWC_WG_MXPAD=0: multiples of 32 only, =1: any multiple of 8 */
+    /* other channel counts are padded to 32 with zero channels (conv_cu.c) where at least 60% of the products are real
+       (winding's 112 x 56, 176 x 88 decoder levels, its 65 -> 32 head conv; papyrus' 16-channel ones, 25-37%, stay bf16: the
+       rounding prep is instruction bound on the padding there, 312 -> 321 ms a step). NWC_WG_MXPAD=0: multiples of 32 only,
+       =1: any count */
     const char *mp = getenv("NWC_WG_MXPAD");
     const int64_t ci = x->shape[1], co = g->shape[1], cip = (ci + 31) / 32 * 32, cop = (co + 31) / 32 * 32;
     const int pad = !(mp && !strcmp(mp, "0")), any = mp && !strcmp(mp, "1");
-    if (x->shape[4] < 32 || ((ci % 32 || co % 32) && (!pad || ci % 8 || co % 8 || (!any && 4 * ci * co < 3 * cip * cop)))) return 0;
+    if (x->shape[4] < 32 || ((ci % 32 || co % 32) && (!pad || (!any && 5 * ci * co < 3 * cip * cop)))) return 0;
     if (m && !strcmp(m, "1")) return 1;
     return nwc_backend() == BK_GPU && gm && !strcmp(gm, "bf16") && !(nd && strcmp(nd, "0")) && nwc_gpu_has(GPU_MXMMA);
 }

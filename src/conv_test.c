@@ -86,7 +86,7 @@ static int conv_direct_body(void)
                                {1, 64, 16, 5, 8, 8, 3, 1, 1},   {1, 64, 64, 9, 10, 11, 3, 1, 1}, {1, 16, 3, 10, 9, 8, 3, 0, 1},
                                {2, 16, 16, 5, 6, 7, 1, 0, 1},   {1, 32, 32, 4, 5, 6, 3, 2, 1},   {2, 16, 32, 9, 11, 10, 3, 1, 2},
                                {1, 64, 32, 10, 9, 12, 3, 1, 2}, {1, 16, 16, 7, 6, 9, 2, 0, 2},   {1, 3, 16, 8, 8, 8, 3, 0, 2},
-                               {1, 16, 32, 6, 7, 8, 1, 0, 2}};
+                               {1, 16, 32, 6, 7, 8, 1, 0, 2},   {1, 48, 32, 6, 9, 10, 3, 1, 1}, {1, 65, 48, 5, 8, 9, 3, 1, 1}};
     int bad = 0;
     setenv("NWC_WINO", "0", 1);   /* (the direct conv: Winograd has its own tests) */
     for (int p = 0; p < 2; p++)
@@ -113,7 +113,7 @@ static int conv_variants_body(int a)
                                      "2,2,32,2,2,8,32,16", "4,1,4,2,1,8,16,1",  "0,0,0,0,3,0,0,8"};
     static const char *const vf[] = {"1,0,4,2,1,4,0,1", "4,0,16,1,1,8,0,8", "2,0,8,2,2,2,0,2"};
     static const int c[][9] = {{1, 32, 64, 6, 9, 17, 3, 1, 1}, {2, 16, 16, 5, 6, 7, 1, 0, 1}, {1, 64, 48, 9, 10, 11, 3, 1, 1},
-                               {1, 32, 64, 9, 10, 11, 3, 1, 2}};
+                               {1, 32, 64, 9, 10, 11, 3, 1, 2}, {1, 80, 48, 6, 9, 10, 3, 1, 1}};   /* (80: a last chunk of 16 channels) */
     int bad = 0;
     setenv("NWC_WINO", "0", 1);
     {   /* (a: bf16, f32, fp8; three tests, run side by side by nwc test -j) */
@@ -620,3 +620,50 @@ static int test_conv_wide_gpu(void)
     return bad != 0;
 }
 NWC_TEST_F(conv_wide_gpu, NWC_T_SOLO | NWC_T_BIG);
+
+/* a dilated "same" conv as space to batch (graph.c nt_conv, NWC_DIL_S2B): its output and gradients against the dilated
+   conv's own lowering (NWC_DIL_S2B=0), on the CPU (the reference) and where there is one the GPU */
+static int dil_case(int backend, const int *dil)
+{
+    const int N = 2, Ci = 6, Co = 5, D = 8, H = 6, W = 4;
+    const int64_t xs[5] = {N, Ci, D, H, W}, ws[5] = {Co, Ci, 3, 3, 3}, nx = (int64_t)N * Ci * D * H * W, nw = (int64_t)Co * Ci * 27,
+                  ny = (int64_t)N * Co * D * H * W;
+    float *x = malloc(sizeof *x * nx), *w = malloc(sizeof *w * nw), *r = malloc(sizeof *r * ny), *o[2];
+    for (int64_t i = 0; i < nx; i++) x[i] = (float)(i * 37 % 17 - 8) / 8;
+    for (int64_t i = 0; i < nw; i++) w[i] = nwc_wgrid(i * 13 % 11 - 5);
+    for (int64_t i = 0; i < ny; i++) r[i] = (float)(i * 7 % 9 - 4) / 4;
+    const int pad[3] = {dil[0], dil[1], dil[2]};
+    for (int pass = 0; pass < 2; pass++) {
+        o[pass] = malloc(sizeof(float) * (ny + nw + nx));
+        nwc_set_backend(pass ? backend : BK_REF);
+        if (!pass) setenv("NWC_DIL_S2B", "0", 1);
+        nt Wt = nt_param("w", 5, ws);
+        nt_param_set(Wt, w);
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 5, xs, x), R = nt_input(NT_F32, 5, (int64_t[]){N, Co, D, H, W}, r), g[2];
+        nt y = nt_conv(nt_relu(X), Wt, nullptr, pad, dil, 1);
+        nt_grad(nt_sum_all(nt_mul(y, R)), 2, (nt[]){Wt, X}, g);
+        nt_out(y, o[pass]), nt_out(g[0], o[pass] + ny), nt_out(g[1], o[pass] + ny + nw);
+        nt_step_end();
+        nt_free_all();
+        unsetenv("NWC_DIL_S2B");
+    }
+    nwc_set_backend(BK_CPU);
+    double mx = 0, err = 0;
+    for (int64_t i = 0; i < ny + nw + nx; i++) {
+        mx = fabs(o[0][i]) > mx ? fabs(o[0][i]) : mx;
+        err = fabs(o[0][i] - o[1][i]) > err ? fabs(o[0][i] - o[1][i]) : err;
+    }
+    const int bad = !(err <= 1e-5 * mx);
+    printf("  %s dilation %d %d %d: %.1e%s\n", backend == BK_GPU ? "gpu" : "cpu", dil[0], dil[1], dil[2], err / mx, bad ? " FAIL" : "");
+    free(x), free(w), free(r), free(o[0]), free(o[1]);
+    return bad;
+}
+static int test_dil_s2b(void)
+{
+    int bad = dil_case(BK_CPU, (int[]){2, 2, 1}) | dil_case(BK_CPU, (int[]){2, 2, 2});
+    if (have_gpu()) bad |= dil_case(BK_GPU, (int[]){2, 2, 2});
+    unsetenv("NWC_DCONV_ANY");
+    return bad;
+}
+NWC_TEST_F(dil_s2b, NWC_T_QUICK | NWC_T_PLAIN);
