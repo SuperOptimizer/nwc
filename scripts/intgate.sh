@@ -276,11 +276,13 @@ if { [ $ok = 1 ] && [ $UPDATE = 1 ]; } || [ $UPDATE = 2 ]; then
     done
     find "$WORK/cache" -type f -mtime +14 ! -path '*/driver/*' -delete 2>/dev/null   # (what no run used in two weeks)
     find "$WORK/cache" \( -name '*.lock' -o -name '*.tmp' -o -name '.seeded' -o -name '.warm-id' \) -type f -delete 2>/dev/null
-    rm -rf "$WARM.new" && mkdir -p "$WARM.new" && cp -al "$WORK/cache/." "$WARM.new/" &&
-        for d in mcudahw/driver mcudahw-ptxas/driver; do [ -d "$WORK/cache/$d" ] && rm -rf "${WARM:?}.new/$d" && cp -a "$WORK/cache/$d" "$WARM.new/$d"; done
-    echo "$RUNID" > "$WARM.new/.warm-id"
-    [ -d "$WARM" ] && mv "$WARM" "$WARM.old"
-    mv "$WARM.new" "$WARM" && rm -rf "$WARM.old"
+    # new and old under this run's id: two runs swapping at once (or a leftover .old) never nest one cache in another
+    wn="$WARM.new.$RUNID" wo="$WARM.old.$RUNID"
+    rm -rf "$wn" && mkdir -p "$wn" && cp -al "$WORK/cache/." "$wn/" &&
+        for d in mcudahw/driver mcudahw-ptxas/driver; do [ -d "$WORK/cache/$d" ] && rm -rf "${wn:?}/$d" && cp -a "$WORK/cache/$d" "$wn/$d"; done
+    echo "$RUNID" > "$wn/.warm-id"
+    if [ ! -d "$WARM" ] || mv -T "$WARM" "$wo"; then mv -T "$wn" "$WARM" || mv -T "$wo" "$WARM"; fi
+    rm -rf "$wo" "$wn"
     t1=$(date +%s); tline "update warm cache" local "$t0" "$t1" 0 "$WARM $(du -sh "$WARM" | cut -f1)"
     echo "intgate: warm cache $WARM updated ($(du -sh "$WARM" | cut -f1), $((t1 - t0)) s)"
 fi
