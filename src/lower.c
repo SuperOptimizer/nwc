@@ -1499,7 +1499,7 @@ static void attn_kernel(lw *L, nt_node *t)
         AT(4, f, v[1], v[4]);
         AT(5, f, v[1], x_ci(x, Dv));
         AT(6, t->in[4], v[1], v[4]);
-        if (t->nin > (f->a[2] ? 6 : 5)) AT(7, t->in[t->nin - 1], v[1], x_ci(x, 0));
+        if (t->nin > (f->a[2] ? 6 : 5)) AT(7, t->in[t->nin - 1], v[1], v[3]);   /* (v3 0: rowsum(dO o); 1: dq's bound) */
     }
 #undef AT
 }
@@ -2469,6 +2469,10 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     if (backend == BK_GPU)   /* a block reduction split over S blocks: their partial sums and counters, summed in a fixed order (emit.c) */
         for (int i = 0; i < p->nk; i++) {
             kern *k = &p->k[i];
+            if (nwc_attn_fixed(k)) {   /* the attention backward's dq in fixed point and a flag a query (attn_cu.c emit_bwd2) */
+                k->part = new_slot(p, NT_F32, k->dc[0] * k->dc[1] * (2 * k->dc[3] + 1)) + 1;
+                continue;
+            }
             if (k->kind == K_GEMM && p->slot[k->out].dt == NT_F32) {   /* split-K's partials (emit.c gemm_finish) */
                 const int64_t n = nwc_gemm_part_floats(p, k);
                 if (n) k->part = new_slot(p, NT_F32, n) + 1;
