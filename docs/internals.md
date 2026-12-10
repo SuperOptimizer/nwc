@@ -512,6 +512,31 @@ Measured on an RTX PRO 6000 Blackwell (188 SMs, 1.6 TB/s) at the nets' real patc
   step: 2.4 s -> 0.7 s); the pool's thread count respects a cgroup CPU quota (`/sys/fs/cgroup/cpu.max`: a RunPod pod
   shows 384 CPUs and allows 40; 256 threads were throttled for most of each period: ssl_heads inference 806 -> 330 ms).
 
+### Low-precision training kernels (RTX PRO 4500, 2026-12-09)
+
+The mx4 training of the small-channel GroupNorm U-Nets (papyrus, ufsm_tiny, ift3, restore, wind96, dino_train) at
+`NWC_GEMM=bf16 NWC_ACT=mx4`, untuned, step ms before -> after: papyrus 368.9 -> 305.0, dino_train 109.6 -> 96.5, wind96
+89.0 -> 79.3, restore 52.6 -> 48.0, ift3 47.7 -> 43.6, ufsm_tiny 44.2 -> 41.6. What did it:
+- Channel reductions (`emit.c` `nwc_cu_chred`; `NWC_NO_CHRED=1`): a norm's statistics or a bias gradient of a channels-last
+  operand, at most 256 outputs, one block over all of them (it was a block an output, every sector read T times), 4 positions
+  a trip (latency bound: a nibble load in flight a thread); siblings over the same domain one kernel (`lower.c` `redfuse`,
+  `kern xo / xr` on a reduction; `NWC_NO_REDFUSE=1`). A 1x1 weight gradient to at most 256 weights is such a reduction, not a
+  GEMV-shaped GEMM (`lower.c` `wg_tiny`).
+- bf16 weight gradient: the staged operand in fast math (`conv_cu.c` `value_fast`, it is rounded to bf16 anyway;
+  `NWC_WG_FAST=0`), voxel chunks rounded to whole waves of blocks.
+- Stored-format writers on a channels-last operand: a thread one channel, the per-channel terms out of the tile loop
+  (`emit.c` `qst_cl`; `NWC_QST_CL=0`).
+
+Open:
+- These kernels are instruction bound on recomputing a norm + activation from mx4 (the reductions 7x their DRAM floor,
+  the writers 6x); own SASS runs them 1.4-2.9x slower than ptxas (papyrus 312 vs 234 ms a step): the largest remaining gap.
+- Post-norm fp8 inference (stored f32, the staged norm + activation and the weights e4m3: `NWC_PREC_FORCE=k:ff8f8`, the site
+  kinds' formats) passes accuracy on the GN nets but is not 3% faster than bf16 activations with e4m3 weights (ift3 infer at
+  23% of its floor); the fp8 forward conv's fused norm + activation staging has to get cheaper before the table picks it.
+  ultra infer at fp8: 18.6 ms, 42% of floor.
+- Long-k GEMMs: ssl_heads' bf16 2048 x 2048 x 32768 is 4.13 ms under ptxas against a 2.35 ms floor (split-k already fills
+  the waves, `ksplit`): the mma loop's efficiency; own SASS 23.6 ms.
+
 ## Step replay (GPU)
 
 A step's work goes on one stream: input uploads are async copies from pinned memory, each kernel's launch (grid, block,

@@ -607,11 +607,18 @@ const char *nwc_prec_last(int *searches)
     return last;
 }
 
-static char *forced(int ns)
+/* (k:abcde: a format a site kind, S_ACT S_GRAD S_SACT S_SGRAD S_W: k:ff8f8 post-norm fp8, stored f32 and the staged norm +
+   activation and the weights e4m3) */
+static char *forced(int ns, const site *S)
 {
     const char *f = getenv("NWC_PREC_FORCE");
     char *as = malloc((size_t)ns + 1);
     const size_t m = strlen(f);
+    if (!strncmp(f, "k:", 2) && m == 7) {
+        for (int i = 0; i < ns; i++) as[i] = f[2 + S[i].kind];
+        as[ns] = 0;
+        return as;
+    }
     for (int i = 0; i < ns; i++) as[i] = f[(size_t)i % m];
     as[ns] = 0;
     return as;
@@ -626,7 +633,7 @@ nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_nod
     if (!ns) return free(S), r;
     const char *fe = getenv("NWC_PREC_FORCE");
     if (fe && *fe) {
-        char *as = forced(ns);
+        char *as = forced(ns, S);
         apply(as, nr, r, nullptr);
         return free(as), free(S), r;
     }
