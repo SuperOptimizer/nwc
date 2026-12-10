@@ -124,6 +124,36 @@ int nwc_psites(int nr, nt_node *const *roots, site **out)
     return ns;
 }
 static int sites_of(site **out) { return nwc_psites(0, nullptr, out); }
+/* the training's precision: the format most of its stored activation sites took (NWC_PREC), else NWC_ACT's; saved with a
+   checkpoint (ckpt.c, nwc.prec.train) */
+static char trained[8];
+const char *nwc_prec_train_fmt(void)
+{
+    const char *a = getenv("NWC_ACT");
+    if (a && *a && !nwc_prec_on() && (!strcmp(a, "bf16") || !strcmp(a, "fp8") || !strcmp(a, "mx4"))) return a;
+    return *trained ? trained : nullptr;
+}
+static void note_trained(int nr, const int *kinds, const site *S, int ns, const char *as)
+{
+    int tr = 0, c[4] = {0};
+    for (int r = 0; r < nr; r++) tr |= kinds[r] == 1;
+    if (!tr) return;
+    for (int i = 0; i < ns; i++)
+        if (S[i].t && S[i].kind == S_ACT) c[lvl(as[i])]++;
+    int m = 0;
+    for (int l = 1; l < 4; l++) m = c[l] > c[m] ? l : m;
+    static const char *const nm[4] = {"f32", "bf16", "fp8", "mx4"};
+    snprintf(trained, sizeof trained, "%s", nm[m]);
+}
+/* an inference search's reference: inference at the precision the loaded weights were trained in (ckpt.c nwc_ckpt_trained;
+   f32 for an untagged checkpoint): an mx4-trained net is judged against itself at mx4, not against f32 */
+static void trained_ref(char *ref, const site *S, int ns)
+{
+    const char *t = nwc_ckpt_trained();
+    const char c = !strcmp(t, "bf16") ? 'b' : !strcmp(t, "fp8") ? '8' : !strcmp(t, "mx4") ? '4' : 0;
+    for (int i = 0; c && i < ns; i++)
+        if (S[i].t) ref[i] = c == 'b' && S[i].kind != S_W && S[i].kind != S_ACT && S[i].kind != S_GRAD ? 'f' : c;
+}
 char *nwc_prec_ref(const site *S, int ns)
 {
     char *ref = malloc((size_t)ns + 1);
@@ -632,6 +662,7 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
     const int64_t olen = T->olen;
     char *ref = nwc_prec_ref(S, ns);
     nwc_prec_calibrate(T, nullptr, S, ns);
+    if (!T->train) trained_ref(ref, S, ns);   /* (the calibration's errors against f32 values; the A/B against the training's precision) */
     char *head = malloc((size_t)ns + 1);
     const int nh = mark_heads(nr, roots, kinds, S, ns, head);
     char *cand[NWC_PREC_NC], *candu[NWC_PREC_NC];
@@ -887,6 +918,7 @@ static void knobs_of(char *knobs, size_t n)
     snprintf(knobs, n, ";prec6 k%g %c%g %g %g %d r%d %s %s %s", envf("NWC_PREC_K", 10), pick_bits() ? 'b' : 't', envf("NWC_PREC_PERTURB", 1), envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
              (int)envf("NWC_PREC_REPEAT", 2), getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
              getenv("NWC_PREC_PROTECT") ? getenv("NWC_PREC_PROTECT") : "");
+    if (strcmp(nwc_ckpt_trained(), "f32")) snprintf(knobs + strlen(knobs), n - strlen(knobs), " t%s", nwc_ckpt_trained());
 }
 /* auto's choice; a table entry also seeds the search's cache (NWC_PREC=search then takes the calibrated choice) */
 static char *auto_choice(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, const site *S, int ns)
@@ -995,6 +1027,7 @@ nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_nod
         free(key);
     }
     snprintf(last, sizeof last, "%s", as);
+    note_trained(nr, kinds, S, ns, as);
     apply(as, nr, r, nullptr);
     free(S);
     return r;

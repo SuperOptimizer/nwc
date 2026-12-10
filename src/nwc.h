@@ -164,6 +164,9 @@ typedef struct { const char *name; int64_t n; float *data; } nwc_ckpt_extra;
 void nwc_ckpt_extras(int n, const nwc_ckpt_extra *x);   /* saved as rank-1 tensors; loaded back into data */
 void nwc_ckpt_meta_set(const char *k, const char *v);   /* saved key / value (v null: removed) */
 const char *nwc_ckpt_meta_get(const char *k);           /* from the last load */
+const char *nwc_ckpt_trained(void);                     /* the last loaded checkpoint's training precision (f32 untagged) */
+void nwc_ckpt_loaded_prec(const char *p);               /* (set it: null or unknown f32) */
+const char *nwc_prec_train_fmt(void);                   /* prec.c: this process's training precision (null: none trained) */
 void *nwc_ckpt_blob(const nt_opt *o, size_t *len);      /* nt_save_opt's bytes */
 int nwc_ckpt_load_blob(const void *b, size_t len, nt_opt *o, const char *what);
 

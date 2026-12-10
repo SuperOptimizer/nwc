@@ -443,6 +443,7 @@ int nt_load_pt(const char *path, const char *key, const char *strip)
 {
     ptf f;
     if (pt_open(&f, path)) return -1;
+    nwc_ckpt_loaded_prec(nullptr);   /* (a torch checkpoint carries no training precision: f32) */
     const uint8_t *b = f.b;
     const zipf z = f.z;
     const char *dir = f.dir;
