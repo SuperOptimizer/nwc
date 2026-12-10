@@ -432,7 +432,10 @@ int nwc_prec_on(void)
     if (f && *f) return 1;
     if (nwc_joint_on()) return dim_p();   /* (the joint search's sites) */
     if (nwc_prec_auto()) return 1;
-    if (!e || !*e || !strcmp(e, "off") || !strcmp(e, "f32")) return 0;
+    /* (NWC_PREC=auto that NWC_ACT or an f32 / tf32 NWC_GEMM overrides: no sites. It searched: sparse_tile2's block-sparse part
+       sets NWC_GEMM=f32 under mode:auto, and each probe of nt_infer_volume's field analysis ran a precision search, whose fp8 /
+       mx4 candidates at a probe's sizes did not build on the B300: "the net does not build at any probe size") */
+    if (!e || !*e || !strcmp(e, "off") || !strcmp(e, "f32") || !strcmp(e, "auto")) return 0;
     return nwc_backend() != BK_REF;
 }
 int nwc_act_hold;

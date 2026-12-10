@@ -1,6 +1,6 @@
-/* nwc's precision table, version 1: NWC_PREC=auto's choice per calibrated net (prec.c tab_line).
-   One string a net and mode: "name mode signature sites choice", the choice one character a site (f f32, b bf16, 8 fp8, 4 mx4;
-   prec.c's header). Made by scripts/preccal.sh (NWC_PREC=search over examples/nets, NET_PRETRAIN=200, untuned, once; RTX PRO
+/* nwc's precision table, version 2: NWC_PREC=auto's choice per calibrated net (prec.c tab_line).
+   One string a net and mode: "name mode signature sites choice [@device]", the choice one character a site (f f32, b bf16, 8
+   fp8, 4 mx4; prec.c's header); @device (nwc_dev_key) for that GPU only, taken over a line naming none. The lines naming none were made by scripts/preccal.sh (NWC_PREC=search over examples/nets, NET_PRETRAIN=200, untuned, once; RTX PRO
    4500 Blackwell, 2026-12-09, NWC_PREC_K 10; ufsm_tiny and ift3 the bf16 baseline: their choices were not 3% faster than it,
    NWC_PREC_CONFIRM) and scripts/prectab.py --inc; a net whose graph changes, or one not here, falls back
    to the rules until it is calibrated again. */
@@ -19,3 +19,8 @@
     "ultra infer 801eda62d0aa6a20 90 8888888888888888888888888888888888888888888888888888888888888888888888888888888888888888fb",
     "ultra train 7120052e3c5f5b66 134 4444444444444444444444444444444444444444444444444444444444444444444444444444444444444444fb44444444444444444444444444444444444444444444",
     "vwt train b06d73cda5616e5b 42 444444444444444444444444444444444444444444",
+    /* RTX 5060 Ti (forlindesk2, 2026-12-10, mcc 23fe540): the training choices 9% faster than bf16 alone there; inference bf16 */
+    "ift3 infer 0ac6aac92225845f 89 fbffbffffbffbffffbffbffffbffbffffbffbffffbffbfffbfbfbffbffbffbffbffbffbffbffbffbffbffbffb @a30eb6911fe35ea3",
+    "ift3 train e8a1e8670b5b140e 140 444444444444444444444444444444444444444444444444444444444444444444444444444444444444444fb444444444444444444444444444444444444444444444444444 @a30eb6911fe35ea3",
+    "ufsm_tiny infer 667f8caf4d4acf29 50 fbffbffffbffbffffbffbffffbffbffbffbffbffbffbffbffb @a30eb6911fe35ea3",
+    "ufsm_tiny train abd88a7623192e10 79 444444444444444444444444444444444444444444444444fb44444444444444444444444444444 @a30eb6911fe35ea3",

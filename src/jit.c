@@ -673,6 +673,7 @@ static uint64_t dev_key(void)
     if (!h && !cudaGetDeviceProperties(&dp, 0)) h = fnv1(dp.name, 1469598103934665603ull + (uint64_t)dp.multiProcessorCount);
     return h;
 }
+uint64_t nwc_dev_key(void) { return dev_key(); }
 static const int *picks_find(char kind, uint64_t geom)
 {
     static tpick *a;

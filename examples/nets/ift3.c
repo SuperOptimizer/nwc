@@ -11,5 +11,8 @@ static nt net_forward(nt x, int train)
 {
     (void)train;
     static const int w[7] = {16, 16, 32, 64, 128, 192, 256};
+    /* NET_CKPT (a ufsm checkpoint: ift3's best.ckpt) or NET_UFSM=1: ufsm's own U-Net (downs without norm, its
+       2 logits), the checkpoint's weights */
+    if ((getenv("NET_CKPT") && *getenv("NET_CKPT")) || (getenv("NET_UFSM") && atoi(getenv("NET_UFSM")))) return ufsm_unet(x, 7, w, 2);
     return gn_unet(x, 7, w, nullptr, 1, nullptr);
 }
