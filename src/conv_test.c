@@ -141,7 +141,7 @@ NWC_TEST(conv_variants);
 static int test_conv_variants_f32(void) { return conv_variants_a(1); }
 NWC_TEST(conv_variants_f32);
 static int test_conv_variants_fp8(void) { return conv_variants_a(2); }
-NWC_TEST(conv_variants_fp8);
+NWC_TEST_F(conv_variants_fp8, NWC_T_PLAIN);   /* (it sets NWC_GEMM / NWC_ACT itself) */
 /* the candidates the conv tuner could pick (from the whole product of its parameters' values, one per plan signature: 64 of
    each conv's ~1000 spread over it; NWC_CONV_CANDS=all for every one, ~2.5 min a conv) for the forward, data gradient and
    weight gradient convs of a few cases, in bf16, f32 and with e4m3 inputs, compiled (jit.c nwc_conv_cands_cc; mcc's error
@@ -170,7 +170,7 @@ static int test_conv_cands(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends with
     unsetenv("NWC_DCONV_ANY");
     return r;
 }
-NWC_TEST(conv_cands);
+NWC_TEST_F(conv_cands, NWC_T_PLAIN);   /* (it sets NWC_GEMM / NWC_ACT itself) */
 /* Winograd F(2,3) (conv_cu.c emit_fwd_wino): the forward conv and data gradient of 3^3 convs against the reference as
    conv_direct, at bf16's tolerance (U and V rounded to bf16), under each of its variants (NWC_DCV, [8] = 2) */
 static int test_conv_wino(void)
@@ -340,7 +340,7 @@ static int test_conv_fuse(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends with 
     unsetenv("NWC_DCONV_ANY");
     return r;
 }
-NWC_TEST_F(conv_fuse, NWC_T_QUICK);
+NWC_TEST_F(conv_fuse, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_GEMM itself, f32 the unset one) */
 
 /* group norm of data with mean 1e3 and std ~1 (a 1e-3 relative spread): E[x^2] - E[x]^2 loses the variance in f32 (x^2 ~ 1e6
    has steps of 0.06), the mean of (x - mean)^2 does not. Either the input directly (every backend), or a conv's output
@@ -464,9 +464,9 @@ static int sched_variants_part(int m0, int m1)   /* (NWC_DCONV_ANY, set by have_
     return r;
 }
 static int test_sched_variants(void) { return sched_variants_part(0, 5); }   /* (in two tests, side by side under nwc test -j) */
-NWC_TEST(sched_variants);
+NWC_TEST_F(sched_variants, NWC_T_PLAIN);   /* (it sets NWC_GEMM itself) */
 static int test_sched_variants2(void) { return sched_variants_part(5, 100); }
-NWC_TEST_F(sched_variants2, NWC_T_QUICK);
+NWC_TEST_F(sched_variants2, NWC_T_QUICK | NWC_T_PLAIN);
 
 /* the depthwise conv's tiled stencil (emit.c emit_dw; lower.c dw_partials): forward, data and weight gradient against the
    reference, and the weight gradient bit for bit the same in three runs (per-tile partials summed in order, no atomics) */

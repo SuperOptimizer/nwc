@@ -8,6 +8,8 @@ typedef struct {
     int kind;
     nt_node *t;       /* the OP_QUANT (the conv for a weight); null: not in the graph the sites were taken from */
     double err[4];    /* relative RMS error at f b 8 4 */
+    double alt[8];    /* estimates (prec.c mx_est): fp8 / mx4 x the ceil scale, the better of ceil and ceil - 1, a 32-channel
+                         Hadamard rotation, both */
     char p;           /* the cheapest format within the budget */
 } psite;
 
@@ -18,7 +20,7 @@ char *nwc_prec_ref(const psite *S, int ns);   /* the all-f32 choice (weights NWC
 void nwc_prec_apply(const char *as, int nr, nt_node **roots, void *undo);
 void *nwc_prec_log(void);   /* an empty undo log */
 /* prec.c's candidate choices from the pruned sites (cand[c] malloc'd) */
-enum { NWC_PREC_NC = 5 };
+enum { NWC_PREC_NC = 7 };
 void nwc_prec_cands(const psite *S, int ns, const char *head, char *cand[NWC_PREC_NC]);   /* (head: sites kept f32, or nullptr) */
 
 /* a trial: the step's outputs first, then its assignments; the parameters saved, restored after every run */

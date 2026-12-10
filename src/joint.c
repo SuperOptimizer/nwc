@@ -623,7 +623,7 @@ nt_node **nwc_joint_roots(int nr, nt_node *const *roots, const int *kinds, nt_no
     const int ns = nwc_psites(0, nullptr, &S);
     free(S);
     char knobs[256];
-    snprintf(knobs, sizeof knobs, ";joint 1 %s %g %g %d r%d %s %s %s", getenv("NWC_JOINT_DIMS") ? getenv("NWC_JOINT_DIMS") : "gps", envf("NWC_PREC_BUDGET", 0.2),
+    snprintf(knobs, sizeof knobs, ";joint 2 %s %g %g %d r%d %s %s %s", getenv("NWC_JOINT_DIMS") ? getenv("NWC_JOINT_DIMS") : "gps", envf("NWC_PREC_BUDGET", 0.2),
              envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8), (int)envf("NWC_PREC_REPEAT", 2), getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
              getenv("NWC_GRAPHOPT_EXACT") ? getenv("NWC_GRAPHOPT_EXACT") : "");
     const uint64_t h = nwc_prec_fingerprint(nr, roots, kinds, targets, knobs);

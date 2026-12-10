@@ -362,6 +362,13 @@ static float *host_copy(nt_node *p)
 }
 static void *dev_copy(nt_node *p)
 {
+    if (!p->dbuf && pool.n && cudaMalloc(&p->dbuf, pbytes(p) ? pbytes(p) : 4) != cudaSuccess) {
+        /* (the precompile workers' contexts hold GPU memory - the build's check counts only the arena: a cold primus step on a
+           16 GB card, its parameters short. Closed, then once more) */
+        p->dbuf = nullptr;
+        cudaGetLastError();
+        pool_close();
+    }
     if (!p->dbuf) ck(cudaMalloc(&p->dbuf, pbytes(p) ? pbytes(p) : 4), "parameter alloc");
     if (!(p->fresh & NWC_F_D)) {
         retire();
@@ -2187,6 +2194,7 @@ static void prof_note(const jprog *p, int k, double t)
     profs[nprof] = (profent){.p = p, .k = k, .n = -1};
     prof_desc(p, k, &profs[nprof++]);
 }
+void nt_profile_reset(void) { nprof = 0; }   /* NWC_PROFILE: what ran so far not reported (a net's pretraining) */
 static void prof_forget(const jprog *p)   /* the program is freed: its entries stay (snapshotted) but no longer match */
 {
     for (int i = 0; i < nprof; i++)

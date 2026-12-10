@@ -5,13 +5,14 @@
       (the reference's codecs) prunes the formats over NWC_PREC_BUDGET (default 0.2);
    2. candidates: each site at the cheapest format the prune allows, capped at bf16, fp8, or not (mx4), and acts as pruned
       with gradients capped at fp8; each is built (schedule 0, cached tiles) and timed against the all-f32 program;
-   3. training A/B: from the same parameters, the f32 program and every faster candidate take NWC_PREC_STEPS (8) steps on
+   3. training A/B (NWC_PREC_PICK=bits, the default: the candidates cheapest first, mx4, until one passes; time: every
+      candidate 3% faster than the best so far): from the same parameters, the f32 program and the candidate take NWC_PREC_STEPS (8) steps on
       the batch; a candidate passes when every output (the loss), averaged over the last half of the steps, is within
       NWC_PREC_TOL (0.01) relative of f32's (a training that does not reproduce itself, from the device's atomics in a
       chaotic net, compares the first half, quarter, ... of the steps, the most whose two f32 runs agree within tol / 2;
       the bound is then also at least twice their deviation; a deviation in the upper half of the bound is measured
-      NWC_PREC_REPEAT (2) more times and the largest counts). The fastest passing one is kept (none: f32; a candidate must beat the best so
-      far by 3%, so ties keep the earlier, more precise one), the parameters restored, the choice cached in
+      NWC_PREC_REPEAT (2) more times and the largest counts). bits keeps the first passing; time the fastest passing one (none: f32; a candidate must beat the best so
+      far by 3%, so ties keep the earlier, more precise one); the parameters restored, the choice cached in
       <cache>/prec. NWC_PREC_VERBOSE=1 reports; NWC_PREC_FORCE=<pattern> sets the sites cyclically (tests, any backend).
    A choice is a string, one character a site in site order: f f32, b bf16, 8 fp8, 4 mx4 (a weight operand: 4 e2m1 on the
    kind::mxf4 mma when its input is mx4 (e4m3 when fp8), 8 e4m3 on the block-scaled mma when its input is MX (an mx4 one
@@ -350,6 +351,74 @@ static double qerr(const nt_node *s, const float *x, int fmt, int sr)
     return m > 0 ? sqrt(e / m) : 0;
 }
 
+/* ---- estimates of better MX quantisers, from a site's calibration sample (blocks of 32 along axis 1; round to nearest, saturating):
+   the ceil scale (the codecs' rule), the better of the ceil scale and half of it (each block's, by its squared error), a
+   normalised 32-point Walsh-Hadamard rotation of each whole block first (QuaRot-style: folded into a conv's weights, it spreads a
+   block's outliers), and both. Errors relative RMS, as qerr's (the rotation is orthonormal: the same in either domain) ---- */
+static double grid_round(double y, int f4)
+{
+    const double a = fabs(y), sg = y < 0 ? -1 : 1;
+    if (f4) {
+        static const double g[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
+        double b = 0;
+        for (int i = 0; i < 8; i++)
+            if (fabs(a - g[i]) < fabs(a - b)) b = g[i];
+        return sg * b;
+    }
+    if (a >= 448) return sg * 448;
+    int e;
+    frexp(a, &e);
+    e = e - 1 < -6 ? -6 : e - 1;
+    const double st = ldexp(1, e - 3);
+    return sg * fmin(448, nearbyint(a / st) * st);
+}
+static double blk_err(const double *v, int n, int f4, int best, double *out)
+{
+    double am = 0;
+    for (int i = 0; i < n; i++) am = fmax(am, fabs(v[i]));
+    if (am == 0) return 0;
+    const int e = (int)ceil(log2(am / (f4 ? 6.0 : 448.0)));
+    double be = INFINITY;
+    for (int k = 0; k <= best; k++) {
+        const double sc = ldexp(1, e - k);
+        double er = 0;
+        for (int i = 0; i < n; i++) {
+            const double q = grid_round(v[i] / sc, f4) * sc;
+            er += (q - v[i]) * (q - v[i]);
+        }
+        be = fmin(be, er);
+    }
+    (void)out;
+    return be;
+}
+static void fwht32(double *v)
+{
+    for (int h = 1; h < 32; h *= 2)
+        for (int i = 0; i < 32; i += 2 * h)
+            for (int j = i; j < i + h; j++) {
+                const double a = v[j], b = v[j + h];
+                v[j] = a + b, v[j + h] = a - b;
+            }
+    for (int i = 0; i < 32; i++) v[i] *= 0.17677669529663687;   /* 1 / sqrt(32) */
+}
+static void mx_est(const nt_node *s, const float *x, double alt[8])
+{
+    const int64_t C = s->rank > 1 ? s->shape[1] : 1, outer = s->shape[0];
+    int64_t in = 1;
+    for (int i = 2; i < s->rank; i++) in *= s->shape[i];
+    double e[8] = {0}, m = 0, v[32];
+    for (int64_t o = 0; o < outer; o++)
+        for (int64_t p = 0; p < in; p++)
+            for (int64_t c0 = 0; c0 < C; c0 += 32) {
+                const int n = C - c0 < 32 ? (int)(C - c0) : 32;
+                for (int i = 0; i < n; i++) v[i] = x[(o * C + c0 + i) * in + p], m += v[i] * v[i];
+                for (int f = 0; f < 2; f++) e[4 * f] += blk_err(v, n, f, 0, nullptr), e[4 * f + 1] += blk_err(v, n, f, 1, nullptr);
+                if (n == 32) fwht32(v);
+                for (int f = 0; f < 2; f++) e[4 * f + 2] += blk_err(v, n, f, 0, nullptr), e[4 * f + 3] += blk_err(v, n, f, 1, nullptr);
+            }
+    for (int i = 0; i < 8; i++) alt[i] = m > 0 ? sqrt(e[i] / m) : 0;
+}
+
 static char *dupas(const char *s) { return strcpy(malloc(strlen(s) + 1), s); }
 
 /* the trial graph: kind 2 (nt_read) as plain outputs, every output into a buffer of its own; outputs first (the A/B compares
@@ -424,6 +493,7 @@ void nwc_prec_calibrate(trial *T, nt_node *const *rr, site *S, int ns)
         const float *x = sv[i];
         site *s = &S[i];
         if (!s->t) continue;
+        if (getenv("NWC_PREC_EST") && strcmp(getenv("NWC_PREC_EST"), "0")) mx_est(smp[i], x, s->alt);   /* (the estimates: NWC_PREC_EST=1) */
         if (s->kind == S_W) {   /* e4m3 / e2m1 per 32 input channels (the block-scaled mma's) */
             s->err[1] = qerr(smp[i], x, NT_FMT_BF16, 0), s->err[2] = qerr(smp[i], x, NT_FMT_MX8, 0);
             s->err[3] = qerr(smp[i], x, NT_FMT_MX4, 0);
@@ -449,8 +519,14 @@ void nwc_prec_cands(const site *S, int ns, const char *head, char *cand[NWC_PREC
             const site *s = &S[i];
             const int g = s->kind == S_GRAD || s->kind == S_SGRAD;
             if (head && head[i]) { cand[c][i] = s->kind == S_W ? 'b' : 'f'; continue; }
+            if (c >= 5) {   /* the post-norm operands only: stored tensors f32, the staged norm + activation fp8 (5) or mx4 (6) */
+                const int l = s->kind == S_ACT || s->kind == S_GRAD ? 0 : s->kind == S_SGRAD ? 2 : c == 5 ? 2 : 3;
+                const int m = lvl(s->kind == S_W && s->p == 'b' ? 'b' : s->p) < l ? lvl(s->p) : l;
+                cand[c][i] = s->kind == S_W ? (m >= 3 ? '4' : m == 2 ? '8' : 'b') : m == 1 ? 'f' : lvc[m];
+                continue;
+            }
             if (s->kind == S_W) { cand[c][i] = c == 2 ? 'b' : c < 2 && s->p == '4' ? '8' : s->p; continue; }   /* (fp4 uncapped) */
-            /* caps: 0 bf16, 1 fp8, 2 fp8 with bf16 weights, 3 gradients at fp8, 4 none */
+            /* caps: 0 bf16, 1 fp8, 2 fp8 with bf16 weights, 3 gradients at fp8, 4 none; 5, 6 above */
             const int cap = c == 0 ? 1 : c <= 2 ? 2 : c == 3 && g ? 2 : 3;
             const int l = lvl(s->p) < cap ? lvl(s->p) : cap;
             cand[c][i] = (s->kind == S_SACT || s->kind == S_SGRAD) && l == 1 ? 'f' : lvc[l];
@@ -459,11 +535,35 @@ void nwc_prec_cands(const site *S, int ns, const char *head, char *cand[NWC_PREC
 }
 /* 3. the f32 reference, K steps twice: a short training that does not reproduce itself (the device's atomics, a chaotic net)
    compares fewer steps: the most, halving, whose f32 runs agree within tol / 2 (a run's first k steps are the k-step run) */
+/* The second f32 run starts from the parameters rounded to bf16: a deterministic device reproduces its run bit for bit, and a
+   chaotic short training (ultra's random labels: f32's loss 1.099 -> 2.07 by step 8) then compared the steps where any
+   difference explodes, which every format failed (bf16 too, 5e-2). A format-sized perturbation of the start shows the steps
+   whose loss still depends smoothly on the start (NWC_PREC_PERTURB=0: none) */
+static void perturb(trial *T, float **keep)
+{
+    for (int i = 0; i < T->np; i++) {
+        const int64_t n = nwc_numel(T->par[i]);
+        keep[i] = T->saved[i], T->saved[i] = malloc((size_t)n * sizeof(float));
+        for (int64_t j = 0; j < n; j++) {
+            uint32_t b;
+            memcpy(&b, &keep[i][j], 4);
+            if ((b & 0x7f800000u) != 0x7f800000u) b = (b + 0x7fffu + (b >> 16 & 1)) & 0xffff0000u;
+            memcpy(&T->saved[i][j], &b, 4);
+        }
+    }
+}
 void nwc_ptrial_reference(trial *T, jprog *p, nt_node *const *rr, const char *ref)
 {
     const double tol = envf("NWC_PREC_TOL", 0.01);
     run_rr(T, p, rr, ref, T->Ks, T->ro);
-    run_rr(T, p, rr, ref, T->Ks, T->co);   /* (f32 against itself: the device's own nondeterminism, atomics) */
+    const int pt = T->train && envf("NWC_PREC_PERTURB", 1) != 0;
+    float **keep = pt ? calloc((size_t)T->np + 1, sizeof *keep) : nullptr;
+    if (pt) perturb(T, keep);
+    run_rr(T, p, rr, ref, T->Ks, T->co);   /* (f32 against itself: the device's own nondeterminism, atomics; a perturbed start) */
+    if (pt) {
+        for (int i = 0; i < T->np; i++) free(T->saved[i]), T->saved[i] = keep[i];
+        free(keep), restore(T);
+    }
     int Ka = T->Ks;
     while (Ka > 1 && dev(T, Ka, T->co, T->ro) > tol / 2) Ka /= 2;
     T->Ka = Ka, T->d0 = dev(T, Ka, T->co, T->ro), T->lim = fmax(tol, 2 * T->d0);
@@ -502,6 +602,12 @@ const float *nwc_ptrial_losses(const trial *T, int ref, int *ks)
     return T->nout && T->len[0] == 1 ? ref ? T->ro : T->co : nullptr;
 }
 
+static int pick_bits(void)
+{
+    const char *e = getenv("NWC_PREC_PICK");
+    if (e && *e && strcmp(e, "bits") && strcmp(e, "time")) nwc_fail("NWC_PREC_PICK=%s: bits or time", e);
+    return !(e && !strcmp(e, "time"));
+}
 static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, site *S, int ns)
 {
     const double t0 = now();
@@ -518,7 +624,7 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
     jprog *p = build_as(T, ref);
     const double tr = time_as(T, p, ref);
     nwc_ptrial_reference(T, p, nullptr, ref);
-    const double lim = T->lim;
+    double lim = T->lim;
     nwc_jit_drop(p);
     double best = tr, bdev = 0;
     char *win = dupas(ref);
@@ -527,30 +633,81 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
         for (int s = 0; s < Ks && T->nout && T->len[0] == 1; s++) fprintf(stderr, " %.5f", T->ro[s * olen]);
         fprintf(stderr, "\n");
     }
-    for (int c = 0; c < NWC_PREC_NC; c++) {
-        int dup = !strcmp(cand[c], ref);
-        for (int d = 0; d < c; d++) dup |= !strcmp(cand[c], cand[d]);
-        if (dup) continue;
-        p = build_as(T, cand[c]);
-        const double t = time_as(T, p, cand[c]);
-        double d = -1;
-        if (t < 0.97 * best) {
-            d = nwc_ptrial_dev(T, p, nullptr, cand[c]);
-            if (d <= lim) best = t, bdev = d, free(win), win = dupas(cand[c]);
-        }
+    /* NWC_PREC_PICK=bits (default): the cheapest candidate that passes the A/B, mx4 first (the user's rule: a net is judged at the
+       fewest bits within accuracy, whatever today's kernels make of them); time: the fastest passing, a candidate A/B'd only
+       when 3% faster than the best so far */
+    const int bits = pick_bits();
+    static const int ob[NWC_PREC_NC] = {4, 3, 1, 6, 2, 5, 0};
+    const char *ae = getenv("NWC_PREC_ALL");   /* (1: every candidate A/B'd, bf16's deviation reported beside the choice) */
+    const int all = ae && *ae && strcmp(ae, "0");
+    /* the bound anchored to bf16: a candidate may deviate up to NWC_PREC_K (10) x the bf16 candidate's deviation (bf16's own
+       deviation measures how far this net's output moves under a rounding at all: the GroupNorm U-Nets' inference moves 2.6e-3
+       to 4.5e-3 at bf16, post-norm fp8 6-9x that, fp8 14-15x, the per-tensor error ratio of the formats) */
+    const double K = envf("NWC_PREC_K", 10);
+    double tb = -1, db = -1;   /* (the bf16 candidate's time and deviation, measured first) */
+    if (strcmp(cand[0], ref)) {
+        p = build_as(T, cand[0]);
+        tb = time_as(T, p, cand[0]), db = nwc_ptrial_dev(T, p, nullptr, cand[0]);
         nwc_jit_drop(p);
+        if (K > 0 && db >= 0) lim = fmax(lim, K * db);
+    }
+    int won = 0;
+    for (int ci = 0; ci < NWC_PREC_NC && !(bits && won && !all); ci++) {
+        const int c = bits ? ob[ci] : ci;
+        int dup = !strcmp(cand[c], ref);
+        for (int dj = 0; dj < ci; dj++) dup |= !strcmp(cand[c], cand[bits ? ob[dj] : dj]);
+        if (dup) continue;
+        double t, d = -1;
+        if (c == 0 && tb >= 0) t = tb, d = bits || all || t < 0.97 * best ? db : -1;
+        else {
+            p = build_as(T, cand[c]);
+            t = time_as(T, p, cand[c]);
+            if (bits || all || t < 0.97 * best) d = nwc_ptrial_dev(T, p, nullptr, cand[c]);
+            nwc_jit_drop(p);
+        }
+        /* (bits: the post-norm-only candidates store f32, more bits than bf16's storage: taken over bf16 only when 3% faster) */
+        const int ok = d >= 0 && d <= lim && !(bits && (c == 5 || c == 6) && tb >= 0 && !(t < 0.97 * tb));
+        if (ok && (bits ? !won : t < 0.97 * best)) best = t, bdev = d, free(win), win = dupas(cand[c]), won = 1;
         if (vb) {
             if (d < 0) fprintf(stderr, "nwc prec: candidate %d %s %.3f ms, not 3%% faster", c, cand[c], t * 1e3);
-            else fprintf(stderr, "nwc prec: candidate %d %s %.3f ms, deviation %.2e%s:", c, cand[c], t * 1e3, d, d <= lim ? "" : " (over)");
+            else fprintf(stderr, "nwc prec: candidate %d %s %.3f ms, deviation %.2e%s:", c, cand[c], t * 1e3, d, d <= lim ? ok ? "" : " (not 3% faster than bf16)" : " (over)");
             for (int s = 0; d >= 0 && s < Ks && T->nout && T->len[0] == 1; s++) fprintf(stderr, " %.5f", T->co[s * olen]);
             fprintf(stderr, "\n");
         }
     }
+    /* never slower than the bf16 baseline (no site stored low, the weights bf16 operands: NWC_GEMM=bf16 alone, what auto runs
+       besides its sites): the choice and the baseline timed alternately, NWC_PREC_CONFIRM (3) rounds each, best of each; the
+       choice kept only when NWC_PREC_MARGIN (3%) faster, else the baseline (a tie, or within noise). The search's other times are
+       one program each, in turn: ift3's inference chose bf16 storage with e4m3 weights at 8.77 ms against the f32 storage's
+       8.43 (bits: the cheapest passing, unchecked against time), the benchmark 13.6 against 11.5 ms (NWC_PREC=f32) */
+    char *base = malloc((size_t)ns + 1);
+    for (int i = 0; i < ns; i++) base[i] = S[i].kind == S_W ? 'b' : 'f';
+    base[ns] = 0;
+    const int R = (int)envf("NWC_PREC_CONFIRM", 3);   /* (0: no confirmation) */
+    if (R > 0 && strcmp(win, base)) {
+        const double mg = envf("NWC_PREC_MARGIN", 0.03);
+        double tw = 1e30, tz = 1e30;
+        for (int r = 0; r < 2 * R; r++) {
+            const int w = (r & 1) ^ (r >> 1 & 1);   /* (base, win, win, base, ...: neither always first) */
+            const char *as = w ? win : base;
+            p = build_as(T, as);
+            const double t = time_as(T, p, as);
+            nwc_jit_drop(p);
+            if (w) tw = fmin(tw, t);
+            else tz = fmin(tz, t);
+        }
+        const int keep = tw < (1 - mg) * tz;
+        if (vb) fprintf(stderr, "nwc prec: the choice %.3f ms against the bf16 baseline %.3f ms (best of %d, alternating): %s\n", tw * 1e3, tz * 1e3, R,
+                        keep ? "kept" : "the baseline");
+        if (!keep) free(win), win = dupas(base), best = tz, bdev = -1;
+    }
+    free(base);
     if (vb) {
         for (int i = 0; i < ns; i++) {
             char sh[64];
-            fprintf(stderr, "nwc prec: site %d %-6s %-16s err bf16 %.4f fp8 %.4f mx4 %.4f -> %c%s\n", i + 1, skn[S[i].kind],
-                    nwc_shape_str(S[i].kind == S_W ? S[i].t->in[1] : S[i].t, sh, sizeof sh), S[i].err[1], S[i].err[2], S[i].err[3], win[i], head[i] ? " (head)" : "");
+            fprintf(stderr, "nwc prec: site %d %-6s %-16s err bf16 %.4f fp8 %.4f mx4 %.4f -> %c%s est fp8 %.4f %.4f %.4f %.4f mx4 %.4f %.4f %.4f %.4f\n", i + 1, skn[S[i].kind],
+                    nwc_shape_str(S[i].kind == S_W ? S[i].t->in[1] : S[i].t, sh, sizeof sh), S[i].err[1], S[i].err[2], S[i].err[3], win[i], head[i] ? " (head)" : "",
+                    S[i].alt[0], S[i].alt[1], S[i].alt[2], S[i].alt[3], S[i].alt[4], S[i].alt[5], S[i].alt[6], S[i].alt[7]);
         }
         int cnt[5][4] = {{0}};
         for (int i = 0; i < ns; i++) cnt[S[i].kind][lvl(win[i])]++;
@@ -607,11 +764,128 @@ const char *nwc_prec_last(int *searches)
     return last;
 }
 
-static char *forced(int ns)
+/* ---- NWC_PREC=auto (the default on the GPU, graph.c nwc_prec_auto): no search. A net calibrated once (NWC_PREC=search over
+   examples/nets, scripts/preccal.sh) is in the table (prectab.inc, NWC_PREC_TABLE=file before it), keyed by its graph's
+   signature: its structure, not its sizes, so one entry serves every patch and batch. Another graph takes the rules derived from
+   that corpus (rules()). ---- */
+static uint64_t signature(int nr, nt_node *const *roots, const int *kinds)
+{
+    size_t n;
+    nt_node *const *v = nwc_step_nodes(&n);
+    uint64_t h = 1469598103934665603ull;
+#define MIX(x) (h = (h ^ (uint64_t)(x)) * 0x100000001b3ull)
+    for (size_t i = 0; i < n; i++) {
+        const nt_node *t = v[i];
+        MIX(t->op | t->dt << 8 | t->rank << 16 | t->nin << 24);
+        for (int k = 0; k < t->nin; k++) {
+            const nt_node *u = t->in[k];
+            if (u->op == OP_PARAM) {   /* (a parameter's shape is the architecture's) */
+                MIX(1ull << 40 | (uint64_t)u->rank);
+                for (int d = 0; d < u->rank; d++) MIX(u->shape[d]);
+            } else MIX(t->id - u->id);
+        }
+        if (t->op >= OP_CONV)
+            for (int d = 0; d < 11; d++) MIX(t->cv[d]);
+    }
+    const uint64_t top = n ? v[n - 1]->id : 0;
+    for (int r = 0; r < nr; r++) MIX(kinds[r]), MIX(roots[r]->op == OP_PARAM ? 0 : top - roots[r]->id);
+#undef MIX
+    return h;
+}
+static uint64_t last_sig;
+uint64_t nwc_prec_last_sig(void) { return last_sig; }
+static const char *const prectab[] = {
+#include "prectab.inc"
+    nullptr};
+/* a table line "name mode signature sites choice": the choice when the signature and the site count match (malloc'd) */
+static char *tab_line(const char *l, uint64_t sig, int ns, char *who, size_t nw)
+{
+    char nm[64], md[16];
+    unsigned long long sg;
+    int k, off = 0;
+    if (sscanf(l, "%63s %15s %llx %d %n", nm, md, &sg, &k, &off) != 4 || !off || sg != sig || k != ns) return nullptr;
+    const char *a = l + off;
+    if ((int)strspn(a, "fb84") < ns) return nullptr;
+    snprintf(who, nw, "%s %s", nm, md);
+    char *as = malloc((size_t)ns + 1);
+    memcpy(as, a, (size_t)ns), as[ns] = 0;
+    return as;
+}
+static char *tab_find(uint64_t sig, int ns, char *who, size_t nw)
+{
+    const char *fn = getenv("NWC_PREC_TABLE");
+    FILE *f = fn && *fn ? fopen(fn, "r") : nullptr;
+    char *as = nullptr, *line = nullptr;
+    size_t cap = 0;
+    while (f && !as && getline(&line, &cap, f) > 0)
+        if (line[0] != '#') as = tab_line(line, sig, ns, who, nw);
+    if (f) fclose(f);
+    free(line);
+    for (int i = 0; !as && prectab[i]; i++) as = tab_line(prectab[i], sig, ns, who, nw);
+    return as;
+}
+/* the rules, from the calibrated corpus (docs/internals.md, "Precision by default"; 2026-12, 30 nets, RTX PRO 4500): a training
+   step stores activations (and the staged ones) and runs the weights in mx4 (every trained net passed its A/B at mx4 activations),
+   the gradients in fp8 (dino_train's failed at mx4); an inference step keeps f32 sites on the bf16 mma (fp8 moved the GroupNorm
+   U-Nets' random-init outputs 17-22%, bf16 storage 1.5-1.8%, over the A/B's 1%). The heads (mark_heads) f32, bf16-mma weights */
+static char *rules(int nr, nt_node *const *roots, const int *kinds, const site *S, int ns)
+{
+    int train = 0;
+    for (int r = 0; r < nr; r++) train |= kinds[r] == 1;
+    static const char kt[5] = {'4', '8', '4', '8', '4'}, ki[5] = {'f', 'f', 'f', 'f', '8'};   /* act, grad, staged act, staged grad, weight */
+    char *head = malloc((size_t)ns + 1), *as = malloc((size_t)ns + 1);
+    mark_heads(nr, roots, kinds, S, ns, head);
+    for (int i = 0; i < ns; i++) as[i] = !S[i].t ? 'f' : head[i] ? (S[i].kind == S_W ? 'b' : 'f') : (train ? kt : ki)[S[i].kind];
+    as[ns] = 0;
+    free(head);
+    return as;
+}
+static void knobs_of(char *knobs, size_t n)
+{
+    snprintf(knobs, n, ";prec5 k%g %c%g %g %g %d r%d %s %s %s", envf("NWC_PREC_K", 10), pick_bits() ? 'b' : 't', envf("NWC_PREC_PERTURB", 1), envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
+             (int)envf("NWC_PREC_REPEAT", 2), getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
+             getenv("NWC_PREC_PROTECT") ? getenv("NWC_PREC_PROTECT") : "");
+}
+/* auto's choice; a table entry also seeds the search's cache (NWC_PREC=search then takes the calibrated choice) */
+static char *auto_choice(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, const site *S, int ns)
+{
+    const uint64_t sig = last_sig = signature(nr, roots, kinds);
+    char who[96] = "rules";
+    char *as = tab_find(sig, ns, who, sizeof who);
+    if (as && nt_devices() <= 1) {
+        char knobs[160];
+        knobs_of(knobs, sizeof knobs);
+        char *key = nwc_graph_key(nr, roots, kinds, targets, nwc_backend());
+        key = realloc(key, strlen(key) + strlen(knobs) + 1), strcat(key, knobs);
+        char *path = nwc_prec_path(key), tp[1400];
+        FILE *f = fopen(path, "r");
+        if (f) fclose(f);
+        else if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%s\n", as), nwc_cache_wclose(f, tp, path);
+        free(path), free(key);
+    }
+    if (!as) as = rules(nr, roots, kinds, S, ns);
+    if (verbose()) {
+        int cnt[5][4] = {{0}};
+        for (int i = 0; i < ns; i++) cnt[S[i].kind][lvl(as[i])]++;
+        fprintf(stderr, "nwc prec: auto (%s), signature %016llx, %d sites:", who, (unsigned long long)sig, ns);
+        for (int k = 0; k < 5; k++) fprintf(stderr, " %s f%d/b%d/8:%d/4:%d", skn[k], cnt[k][0], cnt[k][1], cnt[k][2], cnt[k][3]);
+        fprintf(stderr, "\n");
+    }
+    return as;
+}
+
+/* (k:abcde: a format a site kind, S_ACT S_GRAD S_SACT S_SGRAD S_W: k:ff8f8 post-norm fp8, stored f32 and the staged norm +
+   activation and the weights e4m3) */
+static char *forced(int ns, const site *S)
 {
     const char *f = getenv("NWC_PREC_FORCE");
     char *as = malloc((size_t)ns + 1);
     const size_t m = strlen(f);
+    if (!strncmp(f, "k:", 2) && m == 7) {
+        for (int i = 0; i < ns; i++) as[i] = f[2 + S[i].kind];
+        as[ns] = 0;
+        return as;
+    }
     for (int i = 0; i < ns; i++) as[i] = f[(size_t)i % m];
     as[ns] = 0;
     return as;
@@ -626,22 +900,29 @@ nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_nod
     if (!ns) return free(S), r;
     const char *fe = getenv("NWC_PREC_FORCE");
     if (fe && *fe) {
-        char *as = forced(ns);
+        char *as = forced(ns, S);
         apply(as, nr, r, nullptr);
         return free(as), free(S), r;
     }
-    const int bk = nwc_backend();
+    const int bk = nwc_backend(), au = nwc_prec_auto();
     const char *ce = getenv("NWC_PREC_CACHE");
     const int fresh = ce && !strcmp(ce, "0");   /* (the file not read: search again, once a process) */
-    char knobs[160];
-    snprintf(knobs, sizeof knobs, ";prec %g %g %d r%d %s %s %s", envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
-             (int)envf("NWC_PREC_REPEAT", 2), getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
-             getenv("NWC_PREC_PROTECT") ? getenv("NWC_PREC_PROTECT") : "");
+    char knobs[168];
+    knobs_of(knobs, sizeof knobs - 8);
+    if (au) strcat(knobs, ";auto");
     const uint64_t h = fingerprint(nr, roots, kinds, targets, knobs);
     const char *as = nullptr;
     for (int i = 0; i < nmemo && !as; i++)
         if (memo[i].h == h && (int)strlen(memo[i].as) == ns) as = memo[i].as;
+    if (!as && au) {
+        char *got = auto_choice(nr, roots, kinds, targets, S, ns);
+        if (nmemo == 64) free(memo[--nmemo].as);
+        memmove(memo + 1, memo, (size_t)nmemo * sizeof *memo);
+        memo[0].h = h, memo[0].as = got, nmemo++;
+        as = got;
+    }
     if (!as) {
+        if (verbose()) fprintf(stderr, "nwc prec: signature %016llx, %d sites\n", (unsigned long long)signature(nr, roots, kinds), ns);
         char *key = nwc_graph_key(nr, roots, kinds, targets, bk);
         key = realloc(key, strlen(key) + strlen(knobs) + 1), strcat(key, knobs);
         char *path = nwc_prec_path(key), *got = nullptr, *line = nullptr;

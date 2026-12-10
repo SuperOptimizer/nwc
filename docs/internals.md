@@ -254,6 +254,37 @@ measurement, per graph; the search itself costs 25-35 s once (plus compiling the
 chaotic random-label training (f32 itself jumps to 2.28 at step 6), not the format: over the 4 reproducible steps fp8 is
 within 8.4e-5.
 
+Precision by default (`NWC_PREC=auto`, prec.c's table and rules): the GPU's default with `NWC_PREC` unset. `NWC_ACT` set,
+or `NWC_GEMM` f32 / tf32, is never auto. Every step runs at `NWC_GEMM=bf16` with each site's format from a table of calibrated nets (`src/prectab.inc`, version
+1; `NWC_PREC_TABLE=file` is read before it). A line is `name mode signature sites choice`; the signature hashes the step's
+graph's structure: every node's op, type, rank and inputs (by distance back), a parameter's shape, a conv's geometry, the
+roots' kinds. Shapes are left out, so one entry serves the net at any patch or batch. A graph not in the table takes the
+corpus's rules (prec.c `rules`): a training step stores activations (staged ones too) and runs the weights in mx4, with gradients
+in fp8; an inference step keeps f32 sites on the bf16 mma; the heads (`mark_heads`) stay f32 with bf16-mma weights. Nothing is
+searched or timed. A table hit also seeds `<cache>/prec`, so `NWC_PREC=search` takes the calibrated choice. `NWC_PREC=f32`
+(or `off`) is the old default: no sites, `NWC_ACT` / `NWC_GEMM` as set. `nwc test` sets it unless the mode says otherwise
+(testmodes `auto` runs the suite at `NWC_PREC=auto`; `NWC_T_PLAIN` tests unset `NWC_ACT*` and `NWC_GEMM`).
+
+The table comes from one calibration over examples/nets (`scripts/preccal.sh OUT NET...` on one GPU, `scripts/prectab.py OUT
+[--inc]` for the report and the lines). Each net runs `NWC_PREC=search` once per mode, untuned, with every candidate A/B'd
+(`NWC_PREC_ALL=1`). The choice is the cheapest passing candidate (`NWC_PREC_PICK=bits`, the search's default since; `time`
+is the old fastest-passing rule): a net is judged at the fewest bits within accuracy, whatever today's kernels make of them.
+Bits order: mx4 everywhere, mx4 activations with fp8 gradients, fp8, post-norm-only mx4 (the stored tensors f32, the staged
+norm + activation operands mx4), fp8 with bf16-mma weights, post-norm-only fp8, bf16. Inference is A/B'd on weights trained for
+200 f32 steps (`NET_PRETRAIN`) on a learnable target (the input's sign at the output's position): random-init GroupNorm U-Nets
+amplify any rounding, and random labels collapse the output to a constant. Two A/B changes came with the calibration:
+- The reference's second f32 run starts from bf16-rounded parameters (`NWC_PREC_PERTURB=0`: not). The device is
+  deterministic now, so f32 matched itself bit for bit, and ultra's chaotic random-label training (loss 1.099 -> 2.07 by step
+  8) was compared over all 8 steps. Every format failed there, bf16 too, at 5e-2. Perturbed, the A/B compares the first 4 steps.
+- The bound is anchored to bf16: a candidate passes within max(`NWC_PREC_TOL`, `NWC_PREC_K` (10) x the bf16 candidate's
+  deviation), the bf16 candidate A/B'd first. How far a net's output moves under any rounding is the net's, not the
+  format's: the GroupNorm U-Nets' inference moves 2.6e-3 to 4.5e-3 at bf16. Post-norm-only fp8 moves 6-9x that, fp8 14-15x
+  (the formats' per-tensor error ratio, 0.0265 / 0.0017). So K = 10 admits post-norm fp8 and keeps plain fp8 out. Post-norm
+  candidates store f32, more bits than bf16's storage, so bits takes them over bf16 only when 3% faster.
+- `NWC_PREC_EST=1` adds per-site error estimates of two better MX quantisers: each block's scale chosen as the better of the
+  codecs' ceil rule and one below it, and a 32-channel Walsh-Hadamard rotation of each block (QuaRot-style, folded into the
+  conv's weights).
+
 Block-scaled fp4 (wf/lowprec2): an mx4 input (cl a multiple of 8, so a position's codes are 4-byte aligned for the copies)
 runs `mma.m16n8k64.kind::mxf4.block_scale.scale_vec::2X` (e2m1 x e2m1, two ue8m0 scales a row / column for the 64-channel
 chunk, bytes 0 / 1 for channels 0-31 / 32-63), where it used to be widened onto the e4m3 path. The stored nibbles and both
@@ -511,6 +542,31 @@ Measured on an RTX PRO 6000 Blackwell (188 SMs, 1.6 TB/s) at the nets' real patc
   idle pinned input buffers are kept up to the most ever live at once (dino_train's 3.2 GB target was pinned afresh every
   step: 2.4 s -> 0.7 s); the pool's thread count respects a cgroup CPU quota (`/sys/fs/cgroup/cpu.max`: a RunPod pod
   shows 384 CPUs and allows 40; 256 threads were throttled for most of each period: ssl_heads inference 806 -> 330 ms).
+
+### Low-precision training kernels (RTX PRO 4500, 2026-12-09)
+
+The mx4 training of the small-channel GroupNorm U-Nets (papyrus, ufsm_tiny, ift3, restore, wind96, dino_train) at
+`NWC_GEMM=bf16 NWC_ACT=mx4`, untuned, step ms before -> after: papyrus 368.9 -> 305.0, dino_train 109.6 -> 96.5, wind96
+89.0 -> 79.3, restore 52.6 -> 48.0, ift3 47.7 -> 43.6, ufsm_tiny 44.2 -> 41.6. What did it:
+- Channel reductions (`emit.c` `nwc_cu_chred`; `NWC_NO_CHRED=1`): a norm's statistics or a bias gradient of a channels-last
+  operand, at most 256 outputs, one block over all of them (it was a block an output, every sector read T times), 4 positions
+  a trip (latency bound: a nibble load in flight a thread); siblings over the same domain one kernel (`lower.c` `redfuse`,
+  `kern xo / xr` on a reduction; `NWC_NO_REDFUSE=1`). A 1x1 weight gradient to at most 256 weights is such a reduction, not a
+  GEMV-shaped GEMM (`lower.c` `wg_tiny`).
+- bf16 weight gradient: the staged operand in fast math (`conv_cu.c` `value_fast`, it is rounded to bf16 anyway;
+  `NWC_WG_FAST=0`), voxel chunks rounded to whole waves of blocks.
+- Stored-format writers on a channels-last operand: a thread one channel, the per-channel terms out of the tile loop
+  (`emit.c` `qst_cl`; `NWC_QST_CL=0`).
+
+Open:
+- These kernels are instruction bound on recomputing a norm + activation from mx4 (the reductions 7x their DRAM floor,
+  the writers 6x); own SASS runs them 1.4-2.9x slower than ptxas (papyrus 312 vs 234 ms a step): the largest remaining gap.
+- Post-norm fp8 inference (stored f32, the staged norm + activation and the weights e4m3: `NWC_PREC_FORCE=k:ff8f8`, the site
+  kinds' formats) passes accuracy on the GN nets but is not 3% faster than bf16 activations with e4m3 weights (ift3 infer at
+  23% of its floor); the fp8 forward conv's fused norm + activation staging has to get cheaper before the table picks it.
+  ultra infer at fp8: 18.6 ms, 42% of floor.
+- Long-k GEMMs: ssl_heads' bf16 2048 x 2048 x 32768 is 4.13 ms under ptxas against a 2.35 ms floor (split-k already fills
+  the waves, `ksplit`): the mma loop's efficiency; own SASS 23.6 ms.
 
 ## Step replay (GPU)
 

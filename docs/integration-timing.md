@@ -85,7 +85,7 @@ Gate wall time, merges to push: 12:04 → 13:19, 75 minutes, of which the tuned 
 5. Fix-and-rerun rounds (ink, sm_103, api), about 30 minutes: Cut: run the branch's own tests under NWC_TEST_REQUIRE_GPU in
    all four modes and on sm_103 before READY, so skips that become failures show up on the branch.
 
-## Own SASS vs ptxas on sm_120: open items (2026-12-09, mcc 3e09c02)
+## Own SASS vs ptxas on sm_120: open items (2026-12-09, mcc 3e09c02; merged with cfc96d1 as 23fe540)
 
 Step ms on an RTX PRO 4500, own / ptxas: ssl_heads bf16 GEMM 87.0 / 68; fp8 ultra 355 / 257, ssl_heads 191 / 150,
 resnet3d_ink 195 / 109, ink3d 492 / 356, lasagna 845 / 677 (ran into CUDA error 700 before 3e09c02); mx4 papyrus 309 / 247.

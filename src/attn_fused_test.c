@@ -95,6 +95,8 @@ static int test_attn_fused(void)
 {
     int bad = 0, ngpu = 0;
     const int gpu = !cudaGetDeviceCount(&ngpu) && ngpu > 0;
+    char gm[16] = "";
+    if (getenv("NWC_GEMM")) snprintf(gm, sizeof gm, "%s", getenv("NWC_GEMM"));
     const int was = nwc_backend();
     for (int i = 0; i < NCASE; i++) {
         const acase *c = &cases[i];
@@ -105,6 +107,7 @@ static int test_attn_fused(void)
         run(c, BK_CPU, 1, o);
         bad |= cmp("cpu", c, ref, o, 1e-4);
         if (gpu) {
+            setenv("NWC_GEMM", "f32", 1);   /* (the f32 variants f32 whatever the suite's mode: NWC_GEMM=bf16, NWC_PREC=auto) */
             run(c, BK_GPU, 1, o);
             bad |= cmp("gpu f32", c, ref, o, 1e-4);
             {   /* the tiled f32 backward: the same bits twice; walked tiles of 64 (forced); against the scalar backward */
@@ -145,7 +148,9 @@ static int test_attn_fused(void)
             setenv("NWC_ATTN_FP8_RES", "0", 1);   /* (a key tile at a time) */
             run(c, BK_GPU, 1, o);
             bad |= cmp("gpu fp8 tile", c, ref, o, 0.2);
-            unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_ATTN_FP8"), unsetenv("NWC_ATTN_FP8_RES");
+            unsetenv("NWC_ACT"), unsetenv("NWC_ATTN_FP8"), unsetenv("NWC_ATTN_FP8_RES");
+            if (gm[0]) setenv("NWC_GEMM", gm, 1);
+            else unsetenv("NWC_GEMM");
         }
         free(ref), free(o);
     }

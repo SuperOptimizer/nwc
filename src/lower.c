@@ -1537,6 +1537,17 @@ static int mm_tiny(const nt_node *t)
     return (M <= 16 && N <= 16 && (K <= 256 || nwc_numel(t) <= 4096)) || K <= 8;   /* (a long k over many outputs: the GEMM) */
 }
 
+/* a 1x1 conv's weight gradient to at most 256 weights (papyrus' 16 -> 1 head: a GEMM 1 x 16 x 16.7M, 8.1 ms on 64-row tiles
+   for 0.6 ms of reads): a reduction over the voxels, a block all its outputs (emit.c nwc_cu_chred). NWC_TINY_GEMM=1: the GEMM */
+static int wg_tiny(const nt_node *t)
+{
+    const char *e = getenv("NWC_TINY_GEMM");
+    if (t->op != OP_CONV_BWD_WEIGHT || (e && strcmp(e, "0")) || nwc_numel(t) > 256) return 0;
+    for (int d = 2; d < t->rank; d++)
+        if (t->shape[d] != 1) return 0;
+    return 1;
+}
+
 static void build_kernel(lw *L, nt_node *t, int out)
 {
     jprog *p = L->p;
@@ -1573,7 +1584,7 @@ static void build_kernel(lw *L, nt_node *t, int out)
             dconv_kernel(L, t, t);
             break;
         }
-        if (t->dt == NT_F32 && !getenv("NWC_NO_GEMM") && !conv_depthwise(t) && !mm_tiny(t)) {
+        if (t->dt == NT_F32 && !getenv("NWC_NO_GEMM") && !conv_depthwise(t) && !mm_tiny(t) && !(p->backend == BK_GPU && wg_tiny(t))) {
             gemm_kernel(L, t);
             break;
         }

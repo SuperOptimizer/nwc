@@ -284,7 +284,7 @@ static pid_t worker(const char *name, int steps, int batch, const char *const *e
 }
 
 /* results: the last parameters line, the last loss, the steps seen (with their sample lists) */
-typedef struct { float p[256]; int np; double loss[256]; char *idx[256]; int nst; } res;
+typedef struct { float p[256]; int np; double loss[256]; char *idx[256]; int nst; } res;   /* (declared zeroed: a load the && of a CHECK skips leaves nothing for unload to free) */
 static int load(const char *name, res *r)
 {
     char p[512];
@@ -437,7 +437,7 @@ static int sync_case(const char *bk)
     const pid_t r = worker("ref", 12, 0, (const char *[]){"NWC_TEST_REF=2,6", "NWC_NET=", bk, nullptr});
     CHECK(!reap(a, 230) && !reap(b, 230) && !reap(r, 230), "a worker failed");
     coord_stop(c);
-    res A, B, R;
+    res A = {0}, B = {0}, R = {0};
     CHECK(!load("a", &A) && !load("b", &B) && !load("ref", &R), "results missing");
     CHECK(pdiff(&A, &B) == 0, "the workers differ: %g", pdiff(&A, &B));
     CHECK(pdiff(&A, &R) < 1e-5, "sync DP vs one process at the whole batch: %g", pdiff(&A, &R));
@@ -476,7 +476,7 @@ static int test_net_diloco_h1(void)
     a = worker("sa", 10, 4, (const char *[]){"NWC_NET_SLOT=0", nullptr}), b = worker("sb", 10, 4, (const char *[]){"NWC_NET_SLOT=1", nullptr});
     CHECK(!reap(a, 230) && !reap(b, 230), "a sync worker failed");
     coord_stop(c);
-    res DA, DB, SA;
+    res DA = {0}, DB = {0}, SA = {0};
     CHECK(!load("da", &DA) && !load("db", &DB) && !load("sa", &SA), "results missing");
     CHECK(pdiff(&DA, &DB) < 1e-6, "DiLoCo workers differ: %g", pdiff(&DA, &DB));
     CHECK(pdiff(&DA, &SA) < 1e-5, "DiLoCo H=1 vs sync: %g", pdiff(&DA, &SA));
@@ -520,7 +520,7 @@ static int test_net_hetero(void)
     coord_stop(c);
     const pid_t r = worker("ref", 40, 8, (const char *[]){"NWC_NET=", nullptr});
     CHECK(!reap(r, 230), "the reference failed");
-    res FA, FB, QA, QB, SA, SB, R;
+    res FA = {0}, FB = {0}, QA = {0}, QB = {0}, SA = {0}, SB = {0}, R = {0};
     CHECK(!load("fa", &FA) && !load("fb", &FB) && !load("qa", &QA) && !load("qb", &QB) && !load("sa", &SA) && !load("sb", &SB) && !load("ref", &R), "results missing");
     const double lf = final_loss(&FA, 4), lr = final_loss(&R, 4);
     CHECK(lf < 3 * lr + 0.01 && lf < 0.5 * FA.loss[0], "streaming DiLoCo: loss %g (sync reference %g, first %g)", lf, lr, FA.loss[0]);
@@ -546,6 +546,20 @@ static int steps_done(const char *name)
     unload(&r);
     return n;
 }
+/* waits (up to timeout s) until coord.log has the line part: 0 when it does */
+static int coord_logged(const char *part, double timeout)
+{
+    char p[512], line[512];
+    snprintf(p, sizeof p, "%s/coord.log", dir);
+    for (const double t0 = nn_now(); !expired && nn_now() < t0 + timeout; usleep(20000)) {
+        FILE *f = fopen(p, "r");
+        int got = 0;
+        while (f && !got && fgets(line, sizeof line, f)) got = strstr(line, part) != nullptr;
+        if (f) fclose(f);
+        if (got) return 0;
+    }
+    return -1;
+}
 /* three workers; one killed (SIGKILL) mid-run: the others go on, end equal to each other, and the loss is that of one
    process within tolerance; then a fourth joins late, fetches the state and ends equal to them */
 static int test_net_kill_join(void)
@@ -566,7 +580,7 @@ static int test_net_kill_join(void)
     coord_stop(c);
     const pid_t r = worker("ref", 60, 8, (const char *[]){"NWC_NET=", nullptr});
     CHECK(!reap(r, 230), "the reference failed");
-    res A, B, J, R;
+    res A = {0}, B = {0}, J = {0}, R = {0};
     CHECK(!load("a", &A) && !load("b", &B) && !load("j", &J) && !load("ref", &R), "results missing");
     CHECK(pdiff(&A, &B) == 0 && pdiff(&A, &J) == 0, "survivors / joiner differ: %g %g", pdiff(&A, &B), pdiff(&A, &J));
     const double la = final_loss(&A, 10), lr = final_loss(&R, 10);
@@ -607,7 +621,7 @@ static int test_net_coord_restart(void)
     a = worker("ra", 40, 4, (const char *[]){"NWC_NET_SLOT=0", nullptr}), b = worker("rb", 40, 4, (const char *[]){"NWC_NET_SLOT=1", nullptr});
     CHECK(!reap(a, 180) && !reap(b, 180), "a reference worker failed");
     coord_stop(c);
-    res A, B, XA, RA;
+    res A = {0}, B = {0}, XA = {0}, RA = {0};
     CHECK(!load("a", &A) && !load("b", &B) && !load("xa", &XA) && !load("ra", &RA), "results missing");
     CHECK(pdiff(&A, &B) == 0, "workers differ after the restart: %g", pdiff(&A, &B));
     CHECK(pdiff(&A, &RA) == 0, "restart vs undisturbed: %g", pdiff(&A, &RA));
@@ -635,7 +649,7 @@ static int test_net_resume(void)
     CHECK(!reap(p, 230), "the resumed run failed");
     p = worker("one", 12, 4, (const char *[]){"NWC_NET=", "NWC_TEST_DATASET=50", nullptr});
     CHECK(!reap(p, 230), "the undisturbed run failed");
-    res R, O;
+    res R = {0}, O = {0};
     CHECK(!load("res", &R) && !load("one", &O), "results missing");
     CHECK(R.nst == 12 && O.nst == 12, "steps %d %d", R.nst, O.nst);
     for (int s = 0; s < 12 && !bad; s++) CHECK(R.idx[s] && O.idx[s] && !strcmp(R.idx[s], O.idx[s]), "step %d reads other samples", s);
@@ -648,7 +662,9 @@ static int test_net_resume(void)
     const char *d1[] = {"NWC_NET_SLOT=1", "NWC_NET_MODE=diloco", "NWC_DILOCO_H=2", "NWC_DILOCO_ADAPT=0", "NWC_TEST_DATASET=50", "NWC_CKPT_EVERY=1", ce2, "NWC_TEST_DIE_AT=7", nullptr};
     pid_t a = worker("da", 12, 4, d0), b = worker("db", 12, 4, d1);
     reap(a, 230), reap(b, 230);
-    usleep(1500000);   /* (their slots free again) */
+    /* (their slots free again before they come back for them: the slot orders the data. A fixed 1.5 s was not enough
+       when the coordinator stalled: the restarted workers took slots 2 and 3 and read other samples) */
+    CHECK(!coord_logged("slot 0 (da) gone", 60) && !coord_logged("slot 1 (db) gone", 60), "the killed workers' slots stay taken");
     d0[7] = d1[7] = nullptr;
     a = worker("da", 12, 4, d0), b = worker("db", 12, 4, d1);
     CHECK(!reap(a, 230) && !reap(b, 230), "resumed DiLoCo workers failed");
@@ -658,7 +674,7 @@ static int test_net_resume(void)
     a = worker("ua", 12, 4, d0), b = worker("ub", 12, 4, d1);
     CHECK(!reap(a, 230) && !reap(b, 230), "undisturbed DiLoCo workers failed");
     coord_stop(c);
-    res DA, UA;
+    res DA = {0}, UA = {0};
     CHECK(!load("da", &DA) && !load("ua", &UA), "DiLoCo results missing");
     for (int s = 0; s < 12 && !bad; s++) CHECK(DA.idx[s] && UA.idx[s] && !strcmp(DA.idx[s], UA.idx[s]), "DiLoCo step %d reads other samples", s);
     CHECK(pdiff(&DA, &UA) < 1e-6, "DiLoCo resumed vs undisturbed: %g", pdiff(&DA, &UA));
@@ -683,7 +699,7 @@ static int test_net_ef(void)
         const pid_t a = worker(na, 60, 4, (const char *[]){cod, "NWC_TEST_OPT=adamw", nullptr}), b = worker(nb, 60, 4, (const char *[]){cod, "NWC_TEST_OPT=adamw", nullptr});
         CHECK(!reap(a, 230) && !reap(b, 230), "worker failed (%s)", cod);
         coord_stop(co);
-        res A, B;
+        res A = {0}, B = {0};
         CHECK(!load(na, &A) && !load(nb, &B), "results missing");
         CHECK(pdiff(&A, &B) == 0, "%s: the workers differ", cod);
         l[c] = 0.5 * (final_loss(&A, 10) + final_loss(&B, 10));
@@ -819,7 +835,7 @@ static int test_net_foreign(void)
           rb = worker("rb", 30, 4, (const char *[]){"NWC_NET_SLOT=1", "NWC_TEST_SLEEP_MS=60", nullptr});
     CHECK(!reap(ra, 100) && !reap(rb, 100), "a reference worker failed");
     coord_stop(c);
-    res A, B, R;
+    res A = {0}, B = {0}, R = {0};
     CHECK(!load("a", &A) && !load("b", &B) && !load("ra", &R), "results missing");
     CHECK(pdiff(&A, &B) == 0, "workers differ: %g", pdiff(&A, &B));
     CHECK(pdiff(&A, &R) == 0, "strays vs none: %g", pdiff(&A, &R));
