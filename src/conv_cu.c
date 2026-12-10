@@ -35,6 +35,17 @@ static void sb(sbuf *b, const char *fmt, ...)
 }
 static int64_t rup(int64_t a, int64_t m) { return (a + m - 1) / m * m; }
 static int64_t cdiv(int64_t a, int64_t m) { return (a + m - 1) / m; }
+/* sizes lifted (nwc_emit_cu_conv): the text emitted with markers where a size divides (nwc_udiv's magic, a 'D' marker) */
+static _Thread_local int clift;
+static const char *cq(const char *x, int64_t d, int mod)   /* x / d (mod: x % d), x unsigned below 2^31 */
+{
+    static _Thread_local char r[16][128];
+    static _Thread_local unsigned n;
+    char *s = r[n++ & 15];
+    if (mod) snprintf(s, 128, "nwc_umod(%s, \001D%llx\002, \001u%llx\002)", x, (unsigned long long)d, (unsigned long long)d);
+    else snprintf(s, 128, "nwc_udiv(%s, \001D%llx\002)", x, (unsigned long long)d);
+    return s;
+}
 
 static int sms(void)
 {
@@ -716,15 +727,9 @@ static void cl_load4(sbuf *b, const jprog *p, const kern *k, const dplan *c, int
 static int idch(char c) { return c == '_' || (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z'); }
 static char *stat_text(const kern *k, int root, int ind)
 {
-    char *s = nwc_cu_sub(k, root, ind), tok[2][48];
-    const jslot *q = &k->p.prog->slot[k->out];   /* (the output's load as emit.c writes it: decoded when stored) */
-    const int e = k->p.x[k->epi].b;
-    const int tl[2] = {(int)q->dt == ST_BF16 ? snprintf(tok[0], sizeof tok[0], "nwc_ldbf(b%d, t%d)", k->out, e)
-                       : (int)q->dt == ST_MX8 || (int)q->dt == ST_MX4
-                           ? snprintf(tok[0], sizeof tok[0], "nwc_ld%c(b%d, t%d, %lldll, %d)", (int)q->dt == ST_MX8 ? '8' : '4', k->out, e,
-                                      (long long)nwc_slot_so(q), nwc_slot_bw(q))
-                           : snprintf(tok[0], sizeof tok[0], "b%d[t%d]", k->out, e),
-                       k->shs1 ? snprintf(tok[1], sizeof tok[1], "b%d[t%d]", k->shs1 - 1, k->shx) : 0};
+    char *s = nwc_cu_sub(k, root, ind), tok[2][64];
+    const int e = k->p.x[k->epi].b;   /* (the output's load as emit.c writes it: decoded when stored) */
+    const int tl[2] = {nwc_cu_load_text(tok[0], sizeof tok[0], k->p.prog, k->out, e), k->shs1 ? snprintf(tok[1], sizeof tok[1], "b%d[t%d]", k->shs1 - 1, k->shx) : 0};
     sbuf o = {0};
     sb(&o, "%s", "");
     for (const char *q = s; *q;) {
@@ -887,8 +892,20 @@ static void stats_fin(sbuf *b, const jprog *p, int ki, const char *name)
 int nwc_conv_fin(const kern *k) { return k->kind == K_CONV && k->nst && k->part; }
 
 /* the block's voxel tile from t (an int64_t expression): n, z0, y0, x0 */
+static void tile_lift(sbuf *b, const dplan *c, const char *t, int ind)   /* (lifted: 32 bits, the counts' magic) */
+{
+    sb(b, "%*sunsigned bt = (unsigned)(%s);\n", ind, "", t);
+    sb(b, "%*sconst int x0 = (int)%s * %d; bt = %s;\n", ind, "", cq("bt", c->nt[2], 1), c->TX, cq("bt", c->nt[2], 0));
+    sb(b, "%*sconst int y0 = (int)%s * %d; bt = %s;\n", ind, "", cq("bt", c->nt[1], 1), c->TY, cq("bt", c->nt[1], 0));
+    sb(b, "%*sconst int z0 = (int)%s * %d; bt = %s;\n", ind, "", cq("bt", c->nt[0], 1), c->TZ, cq("bt", c->nt[0], 0));
+    sb(b, "%*sconst int64_t n = bt;\n", ind, "");
+}
 static void tile_of(sbuf *b, const dplan *c, const char *t)
 {
+    if (clift && c->ntile < (1ll << 31)) {
+        tile_lift(b, c, t, 4);
+        return;
+    }
     sb(b, "    int64_t bt = %s;\n", t);
     sb(b, "    const int x0 = (int)(bt %% %lld) * %d; bt /= %lld;\n", (long long)c->nt[2], c->TX, (long long)c->nt[2]);
     sb(b, "    const int y0 = (int)(bt %% %lld) * %d; bt /= %lld;\n", (long long)c->nt[1], c->TY, (long long)c->nt[1]);
@@ -1612,7 +1629,7 @@ static void mxq_stage(sbuf *b, const kern *k, const dplan *c, const char *cc, co
         const jslot *q = &k->p.prog->slot[ld->a];
         const int f4 = (int)q->dt == ST_MX4, s = ld->a, bw = nwc_slot_bw(q);
         const long long so = (long long)nwc_slot_so(q), cl = (long long)q->cl;
-        snprintf(tok, sizeof tok, "nwc_ld%c(b%d, t%d, %lldll, %d)", f4 ? '4' : '8', s, ld->b, so, bw);
+        nwc_cu_load_text(tok, sizeof tok, k->p.prog, s, ld->b);
         sb(b, "%*s    const int c8 = %s + 8 * part, o8 = c8 < %lld;\n", ind, "", cc, cl);
         sb(b, "%*s    const int64_t i8 = (((v0 * %lld + v2) * %lld + v3) * %lld + v4) * %lld + (o8 ? c8 : 0);\n", ind, "", (long long)c->X[0],
            (long long)c->X[1], (long long)c->X[2], cl);
@@ -2154,6 +2171,10 @@ static void wg_stage(sbuf *b, const jprog *p, const kern *k, const dplan *c, con
 /* tile t's coordinates n, z0, y0, x0 */
 static void wg_tile(sbuf *b, const dplan *c, const char *t, int ind)
 {
+    if (clift && c->ntile < (1ll << 31)) {
+        tile_lift(b, c, t, ind);
+        return;
+    }
     sb(b, "%*sint64_t bt = %s;\n", ind, "", t);
     sb(b, "%*sconst int x0 = (int)(bt %% %lld) * %d; bt /= %lld;\n", ind, "", (long long)c->nt[2], c->TX, (long long)c->nt[2]);
     sb(b, "%*sconst int y0 = (int)(bt %% %lld) * %d; bt /= %lld;\n", ind, "", (long long)c->nt[1], c->TY, (long long)c->nt[1]);
@@ -2605,9 +2626,15 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
     const long long CO = c->Co, CI = c->Ci, D = c->O[0], H = c->O[1], W = c->O[2], NP = c->NP, NS = cdiv(c->O[2], 64), KU = wq_ku(c);
     header(b, p, ki, 128, 4);
     sb(b, "    extern __shared__ float fs[];\n");
-    sb(b, "    const int64_t R = blockIdx.x / %lld;\n", NS);
-    sb(b, "    const int sg = (int)(blockIdx.x %% %lld), x0 = sg * 64, j = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;\n", NS);
-    sb(b, "    const int64_t n = R / %lld;\n    const int z = (int)(R / %lld %% %lld), y = (int)(R %% %lld);\n", D * H, H, D, H);
+    if (clift) {
+        sb(b, "    const int64_t R = %s;\n", cq("blockIdx.x", NS, 0));
+        sb(b, "    const int sg = (int)%s, x0 = sg * 64, j = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;\n", cq("blockIdx.x", NS, 1));
+        sb(b, "    const int64_t n = %s;\n    const int z = (int)%s, y = (int)%s;\n", cq("(unsigned)R", D * H, 0), cq(cq("(unsigned)R", H, 0), D, 1), cq("(unsigned)R", H, 1));
+    } else {
+        sb(b, "    const int64_t R = blockIdx.x / %lld;\n", NS);
+        sb(b, "    const int sg = (int)(blockIdx.x %% %lld), x0 = sg * 64, j = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;\n", NS);
+        sb(b, "    const int64_t n = R / %lld;\n    const int z = (int)(R / %lld %% %lld), y = (int)(R %% %lld);\n", D * H, H, D, H);
+    }
     sb(b, "    if (threadIdx.x < 32) fs[%d + threadIdx.x] = 0.f;\n", WQ_ZS);
     /* slots of 33 floats: g at x0 + i in slot i (64), x at x0 - 1 + i in slot 64 + i (66), then a zero slot; consecutive threads
        along the channels of a channels-last operand, else along x */
@@ -2747,8 +2774,14 @@ static void emit_wgq_mm(sbuf *b, const jprog *p, int ki, const dplan *c)
         for (int m = 0; m < 2; m++)
             for (int j = 0; j < 2; j++) sb(b, "    float d%d_%d_%d_0 = 0.f, d%d_%d_%d_1 = 0.f, d%d_%d_%d_2 = 0.f, d%d_%d_%d_3 = 0.f;\n", x, m, j, x, m, j, x, m, j, x, m, j);
     sb(b, "    for (int u = blockIdx.x; u < %lld; u += %lld) {\n", (long long)c->nu, (long long)c->chunks);
-    sb(b, "        const int p = u %% %lld, ysg = u / %lld %% %lld, zsg = u / %lld %% %lld;\n", NP, NP, (long long)c->nys, NP * c->nys, (long long)c->nzs);
-    sb(b, "        const int64_t n = u / %lld;\n", NP * c->nys * c->nzs);
+    if (clift) {
+        sb(b, "        const int p = (int)%s, ysg = (int)%s, zsg = (int)%s;\n", cq("(unsigned)u", NP, 1), cq(cq("(unsigned)u", NP, 0), c->nys, 1),
+           cq(cq("(unsigned)u", NP * c->nys, 0), c->nzs, 1));
+        sb(b, "        const int64_t n = %s;\n", cq("(unsigned)u", NP * c->nys * c->nzs, 0));
+    } else {
+        sb(b, "        const int p = u %% %lld, ysg = u / %lld %% %lld, zsg = u / %lld %% %lld;\n", NP, NP, (long long)c->nys, NP * c->nys, (long long)c->nzs);
+        sb(b, "        const int64_t n = u / %lld;\n", NP * c->nys * c->nzs);
+    }
     sb(b, "        const int z0 = zsg * 4, y0 = ysg * %lld, y1 = y0 + %lld < %lld ? y0 + %lld : %lld;\n", (long long)c->ys, (long long)c->ys, H, (long long)c->ys, H);
     sb(b, "        __syncthreads();\n        for (int r0 = y0 - 1; r0 <= y0 + 1; r0++)\n");
     wgq_load(b, c, "r0");
@@ -3027,7 +3060,177 @@ static void emit_fwd_t5(sbuf *b, const jprog *p, int ki, const dplan *c)
     fwd_epilogue(b, p, k, c);
 }
 
+/* ---- sizes as arguments (as emit.c's maps: jit.c klift). A conv's text is emitted twice, for its kern and for a shadow of it
+   whose batch and spatial extents differ (conv_shadow), and compared token by token: where the two have the same tokens but
+   numbers, each number that differs is a size (an extent, a bound, a tile count, a stride or offset of them, a statistic's
+   count) and becomes a marker of its literal's type (int, unsigned, long long, float). The kernel with its own values passed is
+   then its literal text exactly, whatever generator wrote it; kernels that differ only in those numbers are one text, compiled
+   once. Kept literal: divisors (the spatial ones are written as nwc_udiv's magic: tile_lift, cq), array extents, shared
+   memory, launch bounds, preprocessor lines, case labels, an unrolled loop's header, doubles. Texts whose structure differs
+   (a size that changes the plan) are tried with the batch kept, then keep their numbers. The operands' expressions are emitted
+   with emit.c's lifting on (their strides and constants as markers). NWC_CONV_LIFT=0 (or NWC_NO_LIFT=1): literals as before;
+   NWC_CONV_LIFT_V=1: the numbers kept and the texts whose structure differs, NWC_CONV_LIFT_CHECK=1: each lifted text checked
+   against the one it was lifted from */
+enum { CT_SP, CT_NUM, CT_MARK, CT_STR, CT_ID, CT_PUN };
+static size_t ctok(const char *s, int *kind)
+{
+    const char *q = s;
+    if (*q == '\001') {
+        while (*q && *q != '\002') q++;
+        return *kind = CT_MARK, (size_t)(q - s) + (*q ? 1 : 0);
+    }
+    if (*q == ' ' || *q == '\n' || *q == '\t') {
+        while (*q == ' ' || *q == '\n' || *q == '\t') q++;
+        return *kind = CT_SP, (size_t)(q - s);
+    }
+    if (*q == '"' || *q == '\'') {
+        const char e = *q++;
+        while (*q && *q != e) q += *q == '\\' && q[1] ? 2 : 1;
+        return *kind = CT_STR, (size_t)(q - s) + (*q ? 1 : 0);
+    }
+    if ((*q >= '0' && *q <= '9') || (*q == '.' && q[1] >= '0' && q[1] <= '9')) {
+        const int hex = q[0] == '0' && (q[1] | 32) == 'x';
+        while (idch(*q) || *q == '.' || ((*q == '+' || *q == '-') && ((q[-1] | 32) == (hex ? 'p' : 'e')))) q++;
+        return *kind = CT_NUM, (size_t)(q - s);
+    }
+    if (idch(*q)) {
+        while (idch(*q)) q++;
+        return *kind = CT_ID, (size_t)(q - s);
+    }
+    return *kind = CT_PUN, 1;
+}
+/* a number's marker (its type and value), 0 if it stays literal (a double, an octal) */
+static int num_marker(const char *t, size_t n, char *m, size_t mn)
+{
+    char buf[64];
+    if (n >= sizeof buf) return 0;
+    memcpy(buf, t, n), buf[n] = 0;
+    const int hex = n > 1 && buf[0] == '0' && (buf[1] | 32) == 'x';
+    if (strchr(buf, '.') || (hex ? strpbrk(buf, "pP") != nullptr : strpbrk(buf, "eE") != nullptr)) {
+        if ((buf[n - 1] | 32) != 'f') return 0;
+        buf[n - 1] = 0;
+        const float f = strtof(buf, nullptr);
+        uint32_t u;
+        memcpy(&u, &f, 4);
+        return snprintf(m, mn, "\001f%x\002", u), 1;
+    }
+    if (buf[0] == '0' && n > 1 && !hex) return 0;
+    char *e;
+    const unsigned long long v = strtoull(buf, &e, 0);
+    int nu = 0, nl = 0;
+    for (; *e; e++) nu += (*e | 32) == 'u', nl += (*e | 32) == 'l';
+    const char ty = nu && nl ? 'L' : nl ? 'l' : nu ? 'u' : v <= 0x7fffffffull ? 'i' : hex && v <= 0xffffffffull ? 'u' : 'l';
+    return snprintf(m, mn, "\001%c%llx\002", ty, v), 1;
+}
+static _Thread_local int clift_refused;   /* (NWC_CONV_LIFT_V: the numbers that differ but stay literal) */
+static char *clift_diff(const char *a, const char *b)
+{
+    sbuf o = {0};
+    sb(&o, "%s", "");
+    char p1 = 0, p2 = 0, pid[32] = "";   /* the last two punctuation marks, the last identifier (significant tokens) */
+    int last = CT_SP, lb = 0, shared = 0, pre = 0, unroll = 0, fordepth = 0, bol = 1;
+    const char *v = getenv("NWC_CONV_LIFT_V");
+    while (*a || *b) {
+        int ka, kb;
+        const size_t la = ctok(a, &ka), lb2 = ctok(b, &kb);
+        if (ka != kb || (ka != CT_NUM && ka != CT_MARK && (la != lb2 || memcmp(a, b, la)))) {
+            if (v) fprintf(stderr, "conv lift: the texts part at\n  %.160s\n  %.160s\n", a, b);
+            return free(o.s), nullptr;
+        }
+        if (bol && ka == CT_PUN && *a == '#') pre = 1;
+        if (ka == CT_NUM && (la != lb2 || memcmp(a, b, la))) {
+            const char *nx = a + la;
+            while (*nx == ' ') nx++;
+            const int keep = pre || lb || shared || (fordepth > 0) || (last == CT_PUN && (p1 == '/' || p1 == '%' || (p1 == '[' && *nx == ']') || (p1 == '=' && (p2 == '/' || p2 == '%')))) ||
+                             (last == CT_ID && !strcmp(pid, "case"));
+            char m[48];
+            if (!keep && num_marker(a, la, m, sizeof m)) sb(&o, "%s", m);
+            else {
+                sb(&o, "%.*s", (int)la, a);
+                clift_refused++;
+                if (v) fprintf(stderr, "conv lift: kept %.*s (shadow %.*s): %.80s\n", (int)la, a, (int)lb2, b, a);
+            }
+        } else sb(&o, "%.*s", (int)la, a);
+        /* the context */
+        if (ka == CT_SP) {
+            for (size_t i = 0; i < la; i++)
+                if (a[i] == '\n') pre = 0, bol = 1;
+        } else bol = 0;
+        if (ka == CT_ID) {
+            snprintf(pid, sizeof pid, "%.*s", (int)(la < 31 ? la : 31), a);
+            if (!strcmp(pid, "__launch_bounds__")) lb = -1;
+            if (!strcmp(pid, "__shared__")) shared = 1;
+            if (pre && !strcmp(pid, "unroll")) unroll = 1;   /* (#pragma unroll: the next for's header) */
+            if (!strcmp(pid, "for") && unroll == 1) unroll = 2;
+        }
+        if (ka == CT_PUN) {
+            if (*a == '(' && lb) lb = lb < 0 ? 1 : lb + 1;
+            else if (*a == ')' && lb > 0) lb--;
+            if (*a == '(' && unroll == 2) fordepth = 1, unroll = 3;
+            else if (*a == '(' && fordepth) fordepth++;
+            else if (*a == ')' && fordepth && !--fordepth) unroll = 0;
+            if (*a == ';' && !fordepth) shared = 0;
+            p2 = last == CT_PUN ? p1 : 0, p1 = *a;
+        }
+        if (ka != CT_SP) last = ka;
+        a += la, b += lb2;
+    }
+    return o.s;
+}
+/* the shadow: one more batch entry (nb), each spatial axis longer than one voxel 32 longer (a phase's full output 32 of its
+   steps longer) */
+static void conv_shadow(kern *t, int nb)
+{
+    int64_t *d = t->dc;
+    if (nb) d[1]++;
+    for (int i = 0; i < 3; i++)
+        if (d[7 + i] > 1) {
+            d[4 + i] += 32, d[7 + i] += 32;
+            if (t->dph[0]) t->dph[6 + i] += 32 * t->dph[i];
+        }
+}
+static char *emit_conv(const jprog *p, int ki, const char *name);
 char *nwc_emit_cu_conv(const jprog *p, int ki, const char *name)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NWC_CONV_LIFT"), *n = getenv("NWC_NO_LIFT");
+        on = !(e && !strcmp(e, "0")) && !(n && strcmp(n, "0"));
+    }
+    /* (a weight gradient keeps its sizes: lifted, its tiles' loop ran 4-8 % slower on wind96, ufsm_tiny, papyrus and dino_train) */
+    if (!on || (p->k[ki].kind == K_CONV && p->k[ki].dc[0])) return emit_conv(p, ki, name);
+    const int l0 = nwc_emit_lift(1), c0 = clift;
+    clift = 1;
+    char *a = emit_conv(p, ki, name), *r = nullptr;
+    kern *kk = malloc(sizeof *kk * (size_t)(ki + 1));   /* (only k[ki] read: the emitters see their own kernel) */
+    jprog q = *p;
+    q.k = kk;
+    for (int nb = 1; nb >= 0 && !r; nb--) {
+        kk[ki] = p->k[ki];
+        conv_shadow(&kk[ki], nb);
+        char *b = emit_conv(&q, ki, name);
+        r = clift_diff(a, b);
+        free(b);
+    }
+    free(kk);
+    clift = c0, nwc_emit_lift(l0);
+    if (!r) {
+        if (getenv("NWC_CONV_LIFT_V")) fprintf(stderr, "conv lift: kernel %d kind %d: the shadow's structure differs\n", ki, p->k[ki].kind);
+        return a;
+    }
+    if (getenv("NWC_CONV_LIFT_CHECK")) {   /* (the lifted text with its values is the text it was lifted from) */
+        char *x = nwc_kc_lits(strdup(r)), *y = nwc_kc_lits(strdup(a));
+        if (strcmp(x, y)) {
+            size_t i = 0;
+            while (x[i] == y[i]) i++;
+            fprintf(stderr, "conv lift check: kernel %d differs at %zu:\n  %.120s\n  %.120s\n", ki, i, x + (i > 60 ? i - 60 : 0), y + (i > 60 ? i - 60 : 0));
+        }
+        free(x), free(y);
+    }
+    free(a);
+    return r;
+}
+static char *emit_conv(const jprog *p, int ki, const char *name)
 {
     const kern *k = &p->k[ki];
     dplan c;
@@ -3092,7 +3295,7 @@ int nwc_conv_variant(const kern *k, const int dv[NWC_DV], char *sig, size_t n)
 /* a conv's geometry, for the tuner's shipped picks (jit.c "shipped picks"): what its plans depend on - its kind and dimensions
    (dc), precisions, stored formats, sparsity, the weights' packing - and not its text, so a pick serves the conv in another
    net, with another epilogue or input expression, under another compiler or emitter */
-uint64_t nwc_conv_geom(const kern *k)
+uint64_t nwc_conv_geom(const kern *k, int sp)   /* sp 0: without its batch and spatial extents (but which axes are longer than one) */
 {
     kern t = *k;
     memset(t.dv, 0, sizeof t.dv);
@@ -3101,7 +3304,8 @@ uint64_t nwc_conv_geom(const kern *k)
     const int64_t f[] = {k->kind, c.wg, c.bf, c.mx, c.sp, c.qo, c.msk, c.mblk, c.sq, c.w4, c.f8, k->dfma, k->wino, k->s2d, k->dsp, k->w8, k->dmx};
     uint64_t h = 1469598103934665603ull;
     for (size_t i = 0; i < sizeof f / sizeof *f; i++) h = (h ^ (uint64_t)f[i]) * 1099511628211ull;
-    for (int i = 0; i < 16; i++) h = (h ^ (uint64_t)k->dc[i]) * 1099511628211ull;
+    for (int i = 0; i < 16; i++) h = (h ^ (uint64_t)(!sp && (i == 1 || (i >= 4 && i <= 9)) ? 0 : k->dc[i])) * 1099511628211ull;
+    if (!sp) h = (h ^ (uint64_t)(0x100 | (k->dc[7] > 1) | (k->dc[8] > 1) << 1 | (k->dc[9] > 1) << 2)) * 1099511628211ull;
     return h;
 }
 

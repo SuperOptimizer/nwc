@@ -110,6 +110,12 @@ static const char *ctype(nt_dtype dt)
    unsigned value below 2^31 (nwc_udiv). Outside the maps (lift_on 0: the convs, GEMMs, attention and the CPU's kernels) the
    numbers are printed as before. */
 static _Thread_local int lift_on;   /* (per thread, as the ring: jit.c build emits side by side) */
+int nwc_emit_lift(int on)   /* lift_on set for the expressions a conv's text holds (conv_cu.c conv_lift), the old value */
+{
+    const int o = lift_on;
+    lift_on = on;
+    return o;
+}
 static char *ring(void)
 {
     static _Thread_local char r[256][160];
@@ -185,6 +191,16 @@ static void load(sbuf *b, const jprog *p, int s, int i)
         break;
     default: sb(b, "b%d[t%d]", s, i);
     }
+}
+
+/* the load of slot s at t<i> as an expression's text writes it (conv_cu.c finds it there and puts a value in its place) */
+int nwc_cu_load_text(char *buf, size_t n, const jprog *p, int s, int i)
+{
+    sbuf t = {0};
+    load(&t, p, s, i);
+    const int l = snprintf(buf, n, "%s", t.s);
+    free(t.s);
+    return l;
 }
 
 /* ---- levels: the loop each expression node belongs in ---- */

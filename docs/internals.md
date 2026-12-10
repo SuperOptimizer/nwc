@@ -23,8 +23,20 @@ reduction's loop (32-bit), and stencils (a depthwise conv's weight gradient, red
 per-element index arithmetic folds; lifted, mednext was 16% slower). An unrolled map whose domain is its output's shape
 stores at its flat index. One
 kernel then serves every shape of its op pattern: ink3d's cold run compiles 410 kernels where it compiled 1829. Kernels of
-2^31 elements or more, and `NWC_NO_LIFT=1`, keep their sizes as literals. Convs, GEMMs and attention keep theirs (their
-tiles and loop bounds are specialised: each of ink3d's convs is about 3% of its step). `NWC_KLIST=file` appends each
+2^31 elements or more, and `NWC_NO_LIFT=1`, keep their sizes as literals. GEMMs and attention keep theirs (their tiles and
+loop bounds are specialised). Forward and data-gradient convs lift their batch, spatial extents, padding and tile counts
+(`nwc_emit_cu_conv`): the generator emits each conv twice, the second time with a shadow geometry (the batch + 1, each axis
+of more than one output 32 larger), and every number the two texts differ in becomes a marker; numbers in preprocessor
+lines, shared-memory sizes, unrolled loop headers, divisors and array bounds stay literal, and a conv whose two texts differ
+in structure keeps its literals. Channels, kernel size, stride, dilation, tile shape and format stay compiled in. The tuner
+keys a conv by its text with the markers lifted, and shipped picks by the geometry without its spatial sizes (falling back
+to the spatial one). Measured on a PRO 4500 (wind96, papyrus, ultra; 3 alternating runs each): step time flat (within
+0.3%); a net's cold run compiles 2-4% fewer kernels (its convs at different resolutions differ in channels too), and the
+same net at a second patch size (3/4) then compiles 16-28% fewer (wind96 253 -> 196, papyrus 165 -> 119, ultra 175 -> 147),
+inference at that size after training 20 -> 2 (wind96). Weight gradients keep their literals: lifted, they ran 4-8% slower
+(wind96, ufsm_tiny, papyrus, dino_train: papyrus's 48x16 256^3 weight gradient 125 -> 142 ms), which is not the tile
+decode's magic division (literal again, no change); steps lost 1.5-3%. `NWC_CONV_LIFT=0` keeps every conv's literals.
+`NWC_KLIST=file` appends each
 distinct kernel of a build (name, kind, source bytes, arguments, description) to file.
 
 Matmul and the convolutions (forward, data and weight gradients) are one implicit GEMM each, their operands fused
