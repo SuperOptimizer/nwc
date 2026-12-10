@@ -241,7 +241,7 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
     if (sr) setenv("NWC_ACT_SR", "1", 1);
     for (int c = 0; c < 3; c++) {   /* the reference emulating it, the GPU, the reference in f32 */
         o[c] = malloc(sizeof(float) * (size_t)nw);
-        if (c < 2) setenv("NWC_ACT", fmt, 1);
+        if (c < 2) setenv("NWC_ACT", fmt, 1), setenv("NWC_WG_MXPAD", "1", 1);
         if (c == 0) setenv("NWC_WG_MX", "1", 1);
         if (c == 1) setenv("NWC_GEMM", "bf16", 1);
         nwc_set_backend(c == 1 ? BK_GPU : BK_REF);
@@ -255,7 +255,7 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
         nt_out(g, o[c]);
         nt_step_end();
         nt_free_all();
-        unsetenv("NWC_WG_MX"), unsetenv("NWC_GEMM"), unsetenv("NWC_ACT");
+        unsetenv("NWC_WG_MX"), unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_WG_MXPAD");
     }
     unsetenv("NWC_ACT_SR");
     nwc_set_backend(BK_CPU);
@@ -285,6 +285,8 @@ static int test_wg_mx(void)
         bad |= wg_case(fmt, 0, 1, 32, 32, 5, 6, 40, 0);
         bad |= wg_case(fmt, 1, 2, 64, 32, 6, 5, 70, 0);
         bad |= wg_case(fmt, 1, 1, 32, 64, 9, 3, 128, 1);
+        bad |= wg_case(fmt, 1, 1, 16, 48, 5, 4, 64, 1);   /* (multiples of 8: padded to 32) */
+        bad |= wg_case(fmt, 0, 1, 56, 24, 4, 5, 40, 0);
     }
     return bad;
 }

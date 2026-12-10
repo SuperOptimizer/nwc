@@ -2073,6 +2073,14 @@ static void build(jprog *p)
             }
             if (kl) fclose(kl);
         }
+        if (getenv("NWC_KSRC"))   /* (reading: each distinct kernel's text as <dir>/<its name>.cu) */
+            for (int i = 0; i < p->nk; i++) {
+                if (home[i] != i) continue;
+                char fn[1200];
+                snprintf(fn, sizeof fn, "%s/%s.cu", getenv("NWC_KSRC"), p->kn[i]);
+                FILE *f = fopen(fn, "w");
+                if (f) fputs(body[i], f), fclose(f);
+            }
         int np = 0, *k0 = malloc(sizeof *k0 * (size_t)(p->nk + 1)), *kpart = malloc(sizeof *kpart * (size_t)p->nk);
         char **srcs = malloc(sizeof *srcs * (size_t)(p->nk ? p->nk : 1));
         int cached = 1;
