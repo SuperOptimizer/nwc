@@ -200,7 +200,7 @@ static void plan(const kern *k, dplan *c)
     if (c->wg && (k->dmx == 1 || k->dmx == 2)) {   /* the weight gradient on the block-scaled mma (emit_wgq_*): its own plan */
         c->mx = k->dmx, c->wgq = 1, c->bf = 1;
         c->NP = cdiv(c->O[2], 32 * c->mx);
-        c->Cip = rup(c->Ci, 32), c->Cop = rup(c->Co, 32);   /* (graph.c wg_mx: multiples of 8 padded to 32 with zero channels) */
+        c->Cip = rup(c->Ci, 32), c->Cop = rup(c->Co, 32);   /* (graph.c wg_mx: padded to 32 with zero channels) */
         if (k->kind == K_CONVW) {
             c->nthr = 128, c->smem = (size_t)(WQ_ZS + 32) * 4;
             return;
@@ -2656,7 +2656,7 @@ static void emit_fwd_wino2(sbuf *b, const jprog *p, int ki, const dplan *c)
 }
 
 /* ---- the weight gradient on the block-scaled mma (graph.c wg_mx, after ultra's wgrad.cu) ----
-   3^3, stride and pad 1, channels in and out multiples of 8 (padded to 32 with zeros); mx 2: e2m1 on kind::mxf4 m16n8k64, mx 1: e4m3 on kind::mxf8f6f4
+   3^3, stride and pad 1, channels in and out multiples of 32 or padded to them with zeros; mx 2: e2m1 on kind::mxf4 m16n8k64, mx 1: e4m3 on kind::mxf8f6f4
    m16n8k32. The CONVW kernel (emit_wgq_prep) evaluates g and x (their expressions) for a row (n, z, y), a segment of 64 x and a
    block of 32 channels into shared memory, then re-blocks them along the voxels: g rounded per (channel, 32 x) (stochastically
    under the node's seed: ref.c wg_mx), and the three views v_k[x] = x[x + k - 1] of x likewise, nearest. The reduction runs in
@@ -2776,7 +2776,7 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
                 else sb(b, "                const int64_t v5 = n, v6 = cc, v7 = z, v8 = y, v9 = xx < %lld ? xx : %lld;\n", W, W - 1);
                 char dst[16];
                 snprintf(dst, sizeof dst, "val%d", jj);
-                value(b, k, x ? k->ga : k->gbx, dst, 16);
+                value_fast(b, k, x ? k->ga : k->gbx, dst, 16);   /* (rounded to e2m1 / e4m3 after: value_fast's 2 ulp rarely move it) */
                 if (CM) sb(b, "                val%d = ok ? val%d : 0.0f, sl%d = e0 < nej ? (%si) * 33 + c : -1;\n            }\n", jj, jj, jj, x ? "64 + " : "");
                 else sb(b, "                val%d = ok ? val%d : 0.0f, sl%d = e0 < %d ? (%si) * 33 + c : -1;\n            }\n", jj, jj, jj, ne, x ? "64 + " : "");
             }

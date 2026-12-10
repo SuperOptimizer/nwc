@@ -49,6 +49,7 @@ typedef struct {
        G query tiles of a batch entry (NG groups); the shared offsets */
     int f8, KC, half, KB, KR, VB, res, G, NG;
     int NW, QT;   /* warps a block, queries a tile (16 a warp) */
+    int fa2;      /* backward: key blocks only, rowsum(dO o) an input (at[7]), dq added by atomics (emit_bwd2) */
     size_t oksc, ovt, ovsc, oqs, oqsc;
 } aplan;
 
@@ -109,10 +110,32 @@ static void plan(const kern *k, aplan *c)
     /* forward: q, k, v tiles; backward: q, dO, k, v tiles and per query its log-sum-exp and rowsum(dO o) */
     c->smem = (size_t)64 * 2 * (c->QS + c->KS + c->VS);
     if (c->bwd) c->smem = (size_t)64 * 2 * (c->QS + c->KS + 2 * c->VS) + 64 * 8;
+    if (c->bwd && k->at[7] >= 0) {
+        const char *e = getenv("NWC_ATTN_FA2");
+        c->fa2 = e && !strcmp(e, "atomic") ? 2 : 1;
+        if (c->fa2 == 2) c->smem += 64 * 72 * 2;   /* (dS of a tile, keys x queries, for dq) */
+    }
     c->f8 = !c->bwd && (int)k->dc[8] && nwc_gpu_has(GPU_MXMMA);   /* (block-scaled mma: sm_120a only; else bf16) */
     /* (fewer 64-query tiles than 2 an SM: bf16, its blocks smaller; dinovol's 517 x 517 x 10: 0.026 ms against fp8's 0.048) */
     if (k->dc[8] == 1 && c->B * c->nqt < 2 * sms()) c->f8 = 0;   /* (dc[8] 2: NWC_ATTN_FP8=1, fp8 regardless) */
     if (c->f8) f8_plan(c);
+}
+
+/* the tensor-core backward with rowsum(dO o) computed once (a reduction before it, graph.c nwc_attn_bwd), not by every key
+   block for every query tile it sees (its O tile loaded and summed each time: the winding encoder's backward 23.6 -> 18.8
+   ms own SASS, 20.2 -> 15.8 ptxas, RTX PRO 4500). NWC_ATTN_FA2=0: summed in the kernel; NWC_ATTN_FA2=atomic: key blocks
+   only, each adding its share of dq by atomics (FlashAttention-2's: 16.4 ms own, but not the same bits run to run) */
+int nwc_attn_fa2(int64_t D, int64_t Dv)
+{
+    const char *g = getenv("NWC_GEMM"), *e = getenv("NWC_ATTN_FA2");
+    return g && !strcmp(g, "bf16") && D <= 128 && Dv <= 128 && !(e && !strcmp(e, "0"));
+}
+int nwc_attn_zero(const kern *k)
+{
+    if (k->kind != K_ATTN || !k->dc[7] || k->at[7] < 0 || !nwc_attn_tc(k)) return 0;
+    aplan c;
+    plan(k, &c);
+    return c.fa2 == 2;
 }
 
 int nwc_attn_tc(const kern *k)
@@ -187,7 +210,7 @@ void nwc_attn_grid(const kern *k, unsigned grid[3], unsigned block[3], size_t *s
     }
     aplan c;
     plan(k, &c);
-    const int64_t n = c.B * (c.bwd ? c.nqt + c.nkt : c.f8 ? c.NG : c.nqt);
+    const int64_t n = c.B * (c.fa2 == 2 ? c.nkt : c.bwd ? c.nqt + c.nkt : c.f8 ? c.NG : c.nqt);
     grid[0] = (unsigned)n, grid[1] = grid[2] = 1, block[0] = 32 * c.NW, block[1] = block[2] = 1, *smem = c.smem;
 }
 
@@ -531,6 +554,55 @@ static void bwd_qtile(sbuf *b, const kern *k, const aplan *c, int ind)
     sb(b, "%*s    if (!(threadIdx.x & 1)) lse2[r] = ls, dsum[r] = ds;\n%*s}\n", ind, "", ind, "");
 }
 
+/* bwd_qtile with rowsum(dO o) an input (at[7]): a query's log-sum-exp in base 2 (threads 0..63) and its rowsum (64..127);
+   past the queries 1e30 (P 0) and 0 */
+static void bwd_qtile2(sbuf *b, const kern *k, const aplan *c, int ind)
+{
+    stage(b, k, k->at[0], "qs", c->QS, c->Dp, c->D, "i0", c->Sq, "v1", "v3", ind);
+    stage(b, k, k->at[6], "gs", c->VS, c->Dvp, c->Dv, "i0", c->Sq, "v1", "v4", ind);
+    sb(b, "%*s{\n%*s    const int r = threadIdx.x & 63;\n%*s    const int64_t v1 = i0 + r;\n%*s    float x = threadIdx.x < 64 ? 1e30f : 0.f;\n", ind, "",
+       ind, "", ind, "", ind, "");
+    sb(b, "%*s    if (v1 < %lldll) {\n%*s        if (threadIdx.x < 64) {\n%*s            float lse;\n", ind, "", (long long)c->Sq, ind, "", ind, "");
+    value(b, k, k->at[5], "lse =", ind + 12);
+    sb(b, "%*s            if (lse > -1e30f) x = lse * 1.44269504f;\n%*s        } else {\n", ind, "", ind, "");
+    value(b, k, k->at[7], "x =", ind + 12);
+    sb(b, "%*s        }\n%*s    }\n%*s    (threadIdx.x < 64 ? lse2 : dsum)[r] = x;\n%*s}\n", ind, "", ind, "", ind, "", ind, "");
+}
+
+/* the backward's query blocks (after the B nkt key blocks): a 64-query tile's dq over the key tiles it sees */
+static void bwd_qblocks(sbuf *b, const kern *k, const aplan *c)
+{
+    const int NQ = c->Dp / 8;
+    const double sc = 1 / sqrt((double)c->D);
+    const long long W = (long long)(c->Sq * c->D + c->Sk * c->D + c->Sk * c->Dv);
+    sb(b, "    const int64_t bq = blockIdx.x - %lldll, v0 = bq / %lldll, i0 = bq %% %lldll * 64;\n", (long long)(c->B * c->nkt), (long long)c->nqt,
+       (long long)c->nqt);
+    if (c->fa2) bwd_qtile2(b, k, c, 4);
+    else bwd_qtile(b, k, c, 4);
+    sb(b, "    __syncthreads();\n");
+    a_frags(b, "qf", "qa", "w * 16", c->QS, c->Dp, 4);
+    a_frags(b, "gf", "ga", "w * 16", c->VS, c->Dvp, 4);
+    sb(b, "    const float L0 = lse2[w * 16 + g], L1 = lse2[w * 16 + g + 8], D0 = dsum[w * 16 + g], D1 = dsum[w * 16 + g + 8];\n");
+    zero_acc(b, "dq", NQ, 4);
+    key_range(b, c, "i0", 4);
+    sb(b, "    for (int64_t j0 = jlo; j0 < jhi; j0 += 64) {\n        __syncthreads();\n");
+    stage(b, k, k->at[1], "ks", c->KS, c->Dp, c->D, "j0", c->Sk, "v2", "v3", 8);
+    stage(b, k, k->at[2], "vs", c->VS, c->Dvp, c->Dv, "j0", c->Sk, "v2", "v4", 8);
+    sb(b, "        __syncthreads();\n");
+    s_tile(b, "s", "qf", "ka", c->KS, c->Dp);
+    s_mask(b, k, c, "i0 + w * 16", "j0", 0);
+    for (int n = 0; n < 8; n++)
+        sb(b, "        s%d_0 = fa_ex2(s%d_0 - L0), s%d_1 = fa_ex2(s%d_1 - L0), s%d_2 = fa_ex2(s%d_2 - L1), s%d_3 = fa_ex2(s%d_3 - L1);\n", n, n, n, n, n, n, n, n);
+    s_tile(b, "dp", "gf", "va", c->VS, c->Dvp);
+    for (int n = 0; n < 8; n++)
+        for (int e = 0; e < 4; e++) sb(b, "        dp%d_%d = s%d_%d * (dp%d_%d - %s) * %af;\n", n, e, n, e, n, e, e >> 1 ? "D1" : "D0", sc);
+    s_to_a(b, "dp", "da");
+    pv_tile(b, "dq", "da", "ka", c->KS, NQ);
+    sb(b, "    }\n");
+    sb(b, "    const int64_t ia = i0 + w * 16 + g;\n    float *const dq = out + v0 * %lldll;\n", W);
+    store_acc(b, "dq", NQ, "dq", "ia", c->D, c->Sq, c->D, "1.f", "1.f");
+}
+
 static void emit_bwd(sbuf *b, const jprog *p, int ki, const aplan *c)
 {
     const kern *k = &p->k[ki];
@@ -573,34 +645,89 @@ static void emit_bwd(sbuf *b, const jprog *p, int ki, const aplan *c)
     sb(b, "    float *const dk = out + v0 * %lldll + %lldll, *const dv = dk + %lldll;\n", W, (long long)(c->Sq * c->D), (long long)(c->Sk * c->D));
     store_acc(b, "dk", NQ, "dk", "ja", c->D, c->Sk, c->D, "1.f", "1.f");
     store_acc(b, "dv", NO, "dv", "ja", c->Dv, c->Sk, c->Dv, "1.f", "1.f");
-    /* ---- query blocks ---- */
     sb(b, "    } else {\n");
-    sb(b, "    const int64_t bq = blockIdx.x - %lldll, v0 = bq / %lldll, i0 = bq %% %lldll * 64;\n", (long long)(c->B * c->nkt), (long long)c->nqt,
-       (long long)c->nqt);
-    bwd_qtile(b, k, c, 4);
-    sb(b, "    __syncthreads();\n");
-    a_frags(b, "qf", "qa", "w * 16", c->QS, c->Dp, 4);
-    a_frags(b, "gf", "ga", "w * 16", c->VS, c->Dvp, 4);
-    sb(b, "    const float L0 = lse2[w * 16 + g], L1 = lse2[w * 16 + g + 8], D0 = dsum[w * 16 + g], D1 = dsum[w * 16 + g + 8];\n");
-    zero_acc(b, "dq", NQ, 4);
-    key_range(b, c, "i0", 4);
-    sb(b, "    for (int64_t j0 = jlo; j0 < jhi; j0 += 64) {\n        __syncthreads();\n");
-    stage(b, k, k->at[1], "ks", c->KS, c->Dp, c->D, "j0", c->Sk, "v2", "v3", 8);
-    stage(b, k, k->at[2], "vs", c->VS, c->Dvp, c->Dv, "j0", c->Sk, "v2", "v4", 8);
-    sb(b, "        __syncthreads();\n");
-    s_tile(b, "s", "qf", "ka", c->KS, c->Dp);
-    s_mask(b, k, c, "i0 + w * 16", "j0", 0);
-    for (int n = 0; n < 8; n++)
-        sb(b, "        s%d_0 = fa_ex2(s%d_0 - L0), s%d_1 = fa_ex2(s%d_1 - L0), s%d_2 = fa_ex2(s%d_2 - L1), s%d_3 = fa_ex2(s%d_3 - L1);\n", n, n, n, n, n, n, n, n);
-    s_tile(b, "dp", "gf", "va", c->VS, c->Dvp);
-    for (int n = 0; n < 8; n++)
-        for (int e = 0; e < 4; e++) sb(b, "        dp%d_%d = s%d_%d * (dp%d_%d - %s) * %af;\n", n, e, n, e, n, e, e >> 1 ? "D1" : "D0", sc);
-    s_to_a(b, "dp", "da");
-    pv_tile(b, "dq", "da", "ka", c->KS, NQ);
-    sb(b, "    }\n");
-    sb(b, "    const int64_t ia = i0 + w * 16 + g;\n    float *const dq = out + v0 * %lldll;\n", W);
-    store_acc(b, "dq", NQ, "dq", "ia", c->D, c->Sq, c->D, "1.f", "1.f");
+    bwd_qblocks(b, k, c);
     sb(b, "    }\n}\n");
+}
+
+/* the backward with rowsum(dO o) an input (nwc_attn_fa2): a key block a key tile of 64 (a warp 16 keys), walking the query
+   tiles that see it: S = K Q^T, P, dV += P dO, dP = V dO^T, dS = P (dP - D), dK += dS Q; then the query blocks' dq
+   (bwd_qblocks). fa2 2 (atomic): key blocks only, adding dQ = dS^T K of the tile's queries (a warp 16 of them, dS through
+   shared memory) to the output by atomics, the output zeroed before it (nwc_attn_zero) */
+static void emit_bwd2(sbuf *b, const jprog *p, int ki, const aplan *c)
+{
+    const kern *k = &p->k[ki];
+    const int NO = c->Dvp / 8, NQ = c->Dp / 8;
+    const double sc = 1 / sqrt((double)c->D);
+    const long long W = (long long)(c->Sq * c->D + c->Sk * c->D + c->Sk * c->Dv);
+    header(b, p, ki, 128);
+    sb(b, "    uint16_t *const qs = fa_sm, *const gs = qs + %d, *const ks = gs + %d, *const vs = ks + %d;\n", 64 * c->QS, 64 * c->VS, 64 * c->KS);
+    sb(b, "    float *const lse2 = (float *)(vs + %d), *const dsum = lse2 + 64;\n    uint16_t *const dss = (uint16_t *)(dsum + 64);\n", 64 * c->VS);
+    sb(b, "    const uint32_t qa = (uint32_t)__cvta_generic_to_shared(qs), ga = qa + %du, ka = ga + %du, va = ka + %du;\n", 128 * c->QS, 128 * c->VS,
+       128 * c->KS);
+    sb(b, "    const uint32_t dsa_ = (uint32_t)__cvta_generic_to_shared(dss);\n");
+    sb(b, "    float *const out = b%d;\n", k->out);
+    const int at = c->fa2 == 2;
+    if (!at) sb(b, "    if (blockIdx.x < %lldu) {\n", (long long)(c->B * c->nkt));
+    sb(b, "    const int64_t v0 = blockIdx.x / %lldll, j0 = blockIdx.x %% %lldll * 64;\n", (long long)c->nkt, (long long)c->nkt);
+    sb(b, "    float *const dqp = out + v0 * %lldll;\n", W);
+    stage(b, k, k->at[1], "ks", c->KS, c->Dp, c->D, "j0", c->Sk, "v2", "v3", 4);
+    stage(b, k, k->at[2], "vs", c->VS, c->Dvp, c->Dv, "j0", c->Sk, "v2", "v4", 4);
+    sb(b, "    __syncthreads();\n");
+    a_frags(b, "kf", "ka", "w * 16", c->KS, c->Dp, 4);
+    a_frags(b, "vf", "va", "w * 16", c->VS, c->Dvp, 4);
+    zero_acc(b, "dv", NO, 4);
+    zero_acc(b, "dk", NQ, 4);
+    query_range(b, c, "j0", 4);
+    sb(b, "    for (int64_t i0 = ilo; i0 < ihi; i0 += 64) {\n        __syncthreads();\n");
+    bwd_qtile2(b, k, c, 8);
+    sb(b, "        __syncthreads();\n");
+    s_tile(b, "s", "kf", "qa", c->QS, c->Dp);
+    s_mask(b, k, c, "j0 + w * 16", "i0", 1);
+    for (int n = 0; n < 8; n++)
+        for (int e = 0; e < 4; e++) sb(b, "        s%d_%d = fa_ex2(s%d_%d - lse2[%d + 2 * t]);\n", n, e, n, e, n * 8 + (e & 1));
+    s_to_a(b, "s", "pa");
+    pv_tile(b, "dv", "pa", "ga", c->VS, NO);
+    s_tile(b, "dp", "vf", "ga", c->VS, c->Dvp);
+    for (int n = 0; n < 8; n++)
+        for (int e = 0; e < 4; e++) sb(b, "        dp%d_%d = s%d_%d * (dp%d_%d - dsum[%d + 2 * t]) * %af;\n", n, e, n, e, n, e, n * 8 + (e & 1), sc);
+    s_to_a(b, "dp", "da");
+    pv_tile(b, "dk", "da", "qa", c->QS, NQ);
+    if (!at) goto kend;
+    /* dS (keys x queries, 72 apart) into shared memory; a warp's 16 queries of it as transposed A fragments */
+    for (int kk = 0; kk < 4; kk++)
+        sb(b, "        *(uint32_t *)(dss + (w * 16 + g) * 72 + %d + 2 * t) = da%d_0, *(uint32_t *)(dss + (w * 16 + g + 8) * 72 + %d + 2 * t) = da%d_1, "
+              "*(uint32_t *)(dss + (w * 16 + g) * 72 + %d + 2 * t) = da%d_2, *(uint32_t *)(dss + (w * 16 + g + 8) * 72 + %d + 2 * t) = da%d_3;\n",
+           16 * kk, kk, 16 * kk, kk, 16 * kk + 8, kk, 16 * kk + 8, kk);
+    sb(b, "        __syncthreads();\n");
+    for (int kk = 0; kk < 4; kk++)
+        sb(b, "        uint32_t ta%d_0, ta%d_1, ta%d_2, ta%d_3;\n        FA_LDM4T(ta%d_0, ta%d_1, ta%d_2, ta%d_3, dsa_ + (uint32_t)(((%d + (l >> 4) * 8 + (l & 7)) * 72 + "
+              "w * 16 + (l >> 3 & 1) * 8) * 2));\n",
+           kk, kk, kk, kk, kk, kk, kk, kk, 16 * kk);
+    for (int n = 0; n < NQ; n++) sb(b, "        float dq%d_0 = 0.f, dq%d_1 = 0.f, dq%d_2 = 0.f, dq%d_3 = 0.f;\n", n, n, n, n);
+    pv_tile(b, "dq", "ta", "ka", c->KS, NQ);
+    sb(b, "        {\n            const int64_t ia = i0 + w * 16 + g;\n            float *const d0 = dqp + ia * %lldll, *const d1 = d0 + %lldll;\n",
+       (long long)c->D, 8 * (long long)c->D);
+    for (int n = 0; n < NQ; n++)
+        for (int e = 0; e < 4; e++) {
+            const int col = n * 8 + (e & 1);
+            sb(b, "            if (ia + %d < %lldll", (e >> 1) * 8, (long long)c->Sq);
+            if (col + 7 >= c->D) sb(b, " && %d + 2 * t < %lld", col, (long long)c->D);
+            sb(b, ") atomicAdd(d%d + %d + 2 * t, dq%d_%d);\n", e >> 1, col, n, e);
+        }
+    sb(b, "        }\n");
+kend:
+    sb(b, "    }\n");
+    sb(b, "    const int64_t ja = j0 + w * 16 + g;\n");
+    sb(b, "    float *const dk = out + v0 * %lldll + %lldll, *const dv = dk + %lldll;\n", W, (long long)(c->Sq * c->D), (long long)(c->Sk * c->D));
+    store_acc(b, "dk", NQ, "dk", "ja", c->D, c->Sk, c->D, "1.f", "1.f");
+    store_acc(b, "dv", NO, "dv", "ja", c->Dv, c->Sk, c->Dv, "1.f", "1.f");
+    if (at) sb(b, "}\n");
+    else {
+        sb(b, "    } else {\n");
+        bwd_qblocks(b, k, c);
+        sb(b, "    }\n}\n");
+    }
 }
 
 /* fp8: the block scale of xq0..7 and the 3 lanes beside (their largest magnitude): qe, the multiplier m */
@@ -1185,7 +1312,8 @@ char *nwc_emit_cu_attn(const jprog *p, int ki)
     aplan c;
     plan(&p->k[ki], &c);
     sbuf b = {0};
-    if (c.bwd) emit_bwd(&b, p, ki, &c);
+    if (c.fa2) emit_bwd2(&b, p, ki, &c);
+    else if (c.bwd) emit_bwd(&b, p, ki, &c);
     else if (c.f8) emit_fwd8(&b, p, ki, &c);
     else emit_fwd(&b, p, ki, &c);
     return b.s;

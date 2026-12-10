@@ -242,6 +242,10 @@ static void lit_f(sbuf *b, double v)
     else sb(b, "%af", (double)f);
 }
 
+/* loads whose text is given (emit.c's channel reductions: an index affine in the position, not unravelled): node xov_n[i] is
+   the text xov_t[i] (per thread) */
+static _Thread_local int xov_c, xov_n[8], fast_on;   /* (fast_on: exp, the sigmoid in fast math: __expf, __fdividef) */
+static _Thread_local const char *xov_t[8];
 static void stmt(sbuf *b, const kern *k, int e, int ind)
 {
     const xn *x = &k->p.x[e];
@@ -253,6 +257,11 @@ static void stmt(sbuf *b, const kern *k, int e, int ind)
     case X_CI: sb(b, "%s", num('l', x->i)); break;
     case X_VAR: sb(b, "v%d", x->a); break;
     case X_LOAD:
+        for (int i = 0; i < xov_c; i++)
+            if (xov_n[i] == e) {
+                sb(b, "%s;\n", xov_t[i]);
+                return;
+            }
         if (x->ty == TY_F) load(b, k->p.prog, x->a, x->b);
         else sb(b, "(int64_t)b%d[t%d]", x->a, x->b);
         break;
@@ -265,12 +274,12 @@ static void stmt(sbuf *b, const kern *k, int e, int ind)
         }
         switch ((xun)x->op) {
         case U_NEG: sb(b, "-t%d", x->a); break;
-        case U_EXP: sb(b, "expf(t%d)", x->a); break;
+        case U_EXP: sb(b, fast_on ? "__expf(t%d)" : "expf(t%d)", x->a); break;
         case U_LOG: sb(b, "logf(t%d)", x->a); break;
         case U_SQRT: sb(b, "sqrtf(t%d)", x->a); break;
         case U_RECIP: sb(b, "1.0f / t%d", x->a); break;
         case U_RELU: sb(b, "t%d > 0.0f ? t%d : 0.0f", x->a, x->a); break;
-        case U_SIGMOID: sb(b, "1.0f / (1.0f + expf(-t%d))", x->a); break;
+        case U_SIGMOID: sb(b, fast_on ? "__fdividef(1.0f, 1.0f + __expf(-t%d))" : "1.0f / (1.0f + expf(-t%d))", x->a); break;
         case U_TANH: sb(b, "tanhf(t%d)", x->a); break;
         case U_ABS: sb(b, "fabsf(t%d)", x->a); break;
         case U_SIN: sb(b, "sinf(t%d)", x->a); break;
@@ -1100,6 +1109,37 @@ int nwc_cu_blockred(const kern *k)
    positions and no block reads what another does. Each block's sums a row of partials, the last block adds the rows in a fixed
    order. Before, a block an output (and part) read each sector T times over for one value of it (papyrus' 16-channel
    statistics at 256^3: 14x their floor). NWC_NO_CHRED=1: not */
+/* a channel reduction's load whose index is affine in the position s of its loop (q = s G + f, lower.c red_perm's permutation,
+   the reduction's variables unravelled from it): idx(o, s, f) = idx(o, 0, f) + s S at sampled o, f, s. Its S, else 0 */
+static void chred_vars(const kern *k, int64_t q, int64_t *v)
+{
+    if (k->rperm) q = q % k->rperm * (k->red[0] / k->rperm) + q / k->rperm;
+    for (int d = k->nred - 1; d >= 0; d--) v[k->rank + d] = q % k->red[d], q /= k->red[d];
+}
+static int64_t chred_lin(const kern *k, int ix)
+{
+    const int64_t T = prod(k->shape, 0, k->rank), G = k->rperm ? k->rperm : 1, NS = prod(k->red, 0, k->nred) / G, R = k->red[k->nred - 1];
+    if (NS < 4) return 0;
+    const int64_t ss[] = {1, 2, R - 1, R, R + 1, NS / 2 + 3, NS - 1};
+    int64_t S = 0;
+    for (int64_t oi = 0; oi < 2; oi++)
+        for (int64_t fi = 0; fi < 2; fi++) {
+            int64_t v[2 * NT_MAXDIM + 4] = {0};
+            int64_t o = oi ? T - 1 : 0;
+            for (int d = k->rank - 1; d >= 0; d--) v[d] = o % k->shape[d], o /= k->shape[d];
+            const int64_t f = fi ? G - 1 : 0;
+            chred_vars(k, f, v);
+            const int64_t i0 = nwc_ieval(&k->p, ix, v);
+            for (size_t j = 0; j < sizeof ss / sizeof *ss; j++) {
+                if (ss[j] < 1 || ss[j] >= NS) continue;
+                chred_vars(k, ss[j] * G + f, v);
+                const int64_t d = nwc_ieval(&k->p, ix, v) - i0;
+                if (!S && j == 0) S = d;
+                if (!S || d != ss[j] * S) return 0;
+            }
+        }
+    return S;
+}
 int nwc_cu_chred(const jprog *p, const kern *k)
 {
     static int off = -1;
@@ -1311,17 +1351,56 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         sb(b, "    if (j < J) {\n        const int64_t p = o;\n");
         unravel_vars(b, k, 0, k->rank, k->shape, "p", 8);
         emit_level(b, &L, 1, 8);
+        /* loads at an index affine in the position: their offset at s = 0 once, then lb + s S, not the variables unravelled
+           from q each time (the reduction's index arithmetic; NWC_CHRED_LIN=0: not) */
+        int nlin = 0;
+        /* (the summands in fast math: a norm's backward sums of a recomputed activation's gradient, exp and the sigmoid most of
+           the instructions; NWC_CHRED_FAST=0: exact) */
+        const char *cfe = getenv("NWC_CHRED_FAST");
+        const int cfast = !(cfe && !strcmp(cfe, "0"));
+        static _Thread_local char lint[8][160];
+        {
+            const char *le = getenv("NWC_CHRED_LIN");
+            int ls[64], nl = 0;
+            if (!(le && !strcmp(le, "0"))) loads_of(k, k->root, ls, &nl, 64, 0);
+            for (int r = 1; r < NR; r++) loads_of(k, roots[r], ls, &nl, 64, 0);
+            for (int i = 0; i < nl && nlin < 8; i++) {
+                const xn *x = &k->p.x[ls[i]];
+                if (L.lvl[ls[i]] != 2 || x->ty != TY_F) continue;
+                const int64_t S = chred_lin(k, x->b);
+                if (!S) continue;
+                sb(b, "        int64_t lb%d;\n        {\n            const int64_t q = f;\n", nlin);
+                if (k->rperm) sb(b, "            const int64_t qp = (int64_t)%s * %s + (int64_t)%s;\n", umod("(unsigned)q", k->rperm), num('l', k->red[0] / k->rperm),
+                                 udiv("(unsigned)q", k->rperm));
+                unravel_vars(b, k, k->rank, k->rank + k->nred, k->red, k->rperm ? "qp" : "q", 12);
+                char *t = nwc_cu_sub(k, x->b, 12);
+                sb(b, "%s            lb%d = t%d;\n        }\n", t, nlin, x->b);
+                free(t);
+                sbuf lt = {0};
+                load(&lt, p, x->a, x->b);
+                char ti[24], *h;
+                snprintf(ti, sizeof ti, "t%d,", x->b);
+                if (!(h = strstr(lt.s, ti))) snprintf(ti, sizeof ti, "t%d]", x->b), h = strstr(lt.s, ti);
+                if (!h) snprintf(ti, sizeof ti, "t%d)", x->b), h = strstr(lt.s, ti);
+                if (!h) { free(lt.s); continue; }
+                snprintf(lint[nlin], sizeof lint[nlin], "%.*s(lb%d + s * %s)%s", (int)(h - lt.s), lt.s, nlin, num('l', S), h + strlen(ti) - 1);
+                free(lt.s);
+                xov_n[nlin] = ls[i], xov_t[nlin] = lint[nlin], nlin++;
+            }
+        }
         /* (4 positions a trip, each in its own scope, in order: their loads in flight together; the same sums as one at a time) */
         sb(b, "        const int64_t st = (int64_t)J * gridDim.x, se = %s;\n        int64_t s0 = (int64_t)blockIdx.x * J + j;\n", num('l', R / F));
         for (int pass = 0; pass < 2; pass++) {
             const int U = pass ? 1 : 4;
             sb(b, "        for (; s0 + %d * st < se; s0 += %d * st) {\n", U - 1, U);
             for (int u = 0; u < U; u++) {
-                sb(b, "          {\n            const int64_t q = (s0 + %d * st) * G + f;\n", u);
+                sb(b, "          {\n            const int64_t s = s0 + %d * st, q = s * G + f;\n", u);
                 if (k->rperm) sb(b, "            const int64_t qp = (int64_t)%s * %s + (int64_t)%s;\n", umod("(unsigned)q", k->rperm), num('l', k->red[0] / k->rperm),
                                  udiv("(unsigned)q", k->rperm));   /* (lower.c red_perm) */
                 unravel_vars(b, k, k->rank, k->rank + k->nred, k->red, k->rperm ? "qp" : "q", 12);
+                xov_c = nlin, fast_on = cfast;
                 emit_level(b, &L, 2, 12);
+                xov_c = 0, fast_on = 0;
                 for (int r = 0; r < NR; r++)
                     if (k->redop == R_SUM) sb(b, "            acc%d += t%d;\n", r, roots[r]);
                     else sb(b, "            acc%d = t%d > acc%d ? t%d : acc%d;\n", r, roots[r], r, roots[r], r);
