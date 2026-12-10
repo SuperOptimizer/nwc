@@ -1126,7 +1126,9 @@ typedef struct {
     size_t shm[64];
     double tm[64];
     int ns, sl[256], oom;   /* (oom: no room for its buffers, not timed) */
-    void *args[256];
+    void *args[512];
+    uint64_t *pv[64], *wpv;   /* each candidate's sizes, the arguments after its buffers (conv_cu.c lifts them: jit.c klift), the warm one's */
+    int npv[64], wnpv;
     /* the fastest candidate as timed, to keep the GPU warm with (its own copy: the next round's modules replace m[]) */
     struct __mcuda_module *wm;
     unsigned wgrid[3], wblock[3];
@@ -1264,7 +1266,8 @@ static int next_round(tctx *X, ctune *t)
         memcpy(k->dv, t->cand[c], sizeof k->dv);
         char *body0 = nwc_emit_cu_conv(p, t->i, nullptr), old[24];
         snprintf(old, sizeof old, "k%d", t->i);
-        char *body = nwc_kcanon(body0, old, &t->cn[c], nullptr, nullptr);   /* (named as the program will name it: the winner's code is found again) */
+        free(t->pv[c]), t->pv[c] = nullptr, t->npv[c] = 0;
+        char *body = nwc_kcanon(body0, old, &t->cn[c], &t->pv[c], &t->npv[c]);   /* (named as the program will name it: the winner's code is found again) */
         free(body0);
         const size_t bl = strlen(body);
         char *src = malloc(X->pl + bl + 1);
@@ -1316,6 +1319,25 @@ static int tune_ready(const ctune *T, int nt, int except)
         }
     return -1;
 }
+/* a text as the tuner's caches key it: its sizes' markers as parameters (their values not in it), names renumbered; s freed */
+static char *klift(const char *s, uint64_t **pv, int *npv);
+static char *kc_key_text(char *s)
+{
+    uint64_t *v;
+    int n;
+    char *l = klift(s, &v, &n);
+    free(v), free(s);
+    return nwc_kc_ids_free(l);
+}
+/* candidate c's arguments: its buffers, then its sizes (-1: the warm-keeping one's) */
+static void **cargs(ctune *t, int c)
+{
+    const int n = c < 0 ? t->wnpv : t->npv[c];
+    uint64_t *v = c < 0 ? t->wpv : t->pv[c];
+    if (t->ns + n > 512) nwc_fail("tune: conv kernel %d: %d arguments", t->i, t->ns + n);
+    for (int j = 0; j < n; j++) t->args[t->ns + j] = &v[j];
+    return t->args;
+}
 /* its buffers allocated and each candidate loaded, by a launch of one block (that costs nothing to run) */
 static void tune_prep(jprog *p, void **scratch, ctune *t)
 {
@@ -1333,7 +1355,7 @@ static void tune_prep(jprog *p, void **scratch, ctune *t)
         memcpy(tk.dv, t->cand[c], sizeof tk.dv);
         int zero;
         nwc_conv_grid(&tk, t->grid[c], t->block[c], &t->shm[c], &zero);
-        t->tm[c] = __mcuda_launch(t->m[c], t->cn[c], (unsigned[]){1, 1, 1}, t->block[c], t->shm[c], nullptr, t->args) ? -1 : 1e30;
+        t->tm[c] = __mcuda_launch(t->m[c], t->cn[c], (unsigned[]){1, 1, 1}, t->block[c], t->shm[c], nullptr, cargs(t, c)) ? -1 : 1e30;
         cudaGetLastError();
         const char *tv = getenv("NWC_TUNE_VERBOSE");
         if (tv && !strcmp(tv, "2") && cudaDeviceSynchronize())
@@ -1395,7 +1417,7 @@ int nwc_conv_cands_cc(jprog *p)
             memcpy(k->dv, cd[(int64_t)q * ns / nsel], sizeof k->dv);
             char nm[32];
             snprintf(nm, sizeof nm, "c%d", q);
-            char *body = nwc_emit_cu_conv(p, i, nm);
+            char *body = nwc_kc_lits(nwc_emit_cu_conv(p, i, nm));
             const size_t l = strlen(body);
             if (!b) b = malloc(pl + 1), memcpy(b, pre, pl + 1), bl = pl;
             b = realloc(b, bl + l + 1), memcpy(b + bl, body, l + 1), bl += l;
@@ -1431,7 +1453,7 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
         kern *k = &p->k[i];
         int vals[NWC_DV][8];
         if (k->kind != K_CONV || !nwc_conv_params(k, vals) || k->rmacs < CONV_TUNE_MACS) continue;
-        char *src0 = nwc_kc_ids_free(nwc_emit_cu_conv(p, i, "g"));
+        char *src0 = kc_key_text(nwc_emit_cu_conv(p, i, "g"));   /* (its sizes lifted: one pick for every resolution) */
         char key[64];
         snprintf(key, sizeof key, "c%016llx", (unsigned long long)fnv1(dp->name, (fnv1(src0, 1469598103934665603ull) + 2) ^ tune_salt()));
         free(src0);
@@ -1452,8 +1474,9 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
             free(path);
             continue;
         }
-        const uint64_t geom = nwc_conv_geom(k);
+        const uint64_t geom = nwc_conv_geom(k, 0);
         const int *sv = picks_find('c', geom);
+        if (!sv) sv = picks_find('c', nwc_conv_geom(k, 1));   /* (tables from before: keyed with the extents) */
         if (sv && nwc_conv_variant(k, sv, sig, sizeof sig)) {   /* (a shipped pick: taken untimed) */
             memcpy(k->dv, sv, sizeof k->dv), nwc_jt.nship++;
             pick_cache(path, sv, NWC_DV);
@@ -1539,7 +1562,7 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
         if (cur < 0) {
             if (last >= 0 && !T[last].oom && wall() > idle + 0.05) {   /* (about every 50 ms: the GPU is kept warm, the workers barely shared) */
                 ctune *w = &T[last];
-                __mcuda_launch(w->wm, w->wkn, w->wgrid, w->wblock, w->wshm, nullptr, w->args);
+                __mcuda_launch(w->wm, w->wkn, w->wgrid, w->wblock, w->wshm, nullptr, cargs(w, -1));
                 cudaDeviceSynchronize();
                 idle = wall();
             }
@@ -1553,7 +1576,7 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
         if (!t->oom && wall() > idle + 0.2) {
             nwc_jt.nwarm++;
             for (const double w1 = wall() + 0.3; wall() < w1;) {
-                __mcuda_launch(t->m[0], t->cn[0], t->grid[0], t->block[0], t->shm[0], nullptr, t->args);
+                __mcuda_launch(t->m[0], t->cn[0], t->grid[0], t->block[0], t->shm[0], nullptr, cargs(t, 0));
                 cudaDeviceSynchronize();
             }
         }
@@ -1566,7 +1589,7 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
                 /* (one run each, then again those within 1.3 x the best, then within 1.1 x: a slow candidate - two to
                    four times the default's time, vesuvius_ps128's half of the timing - runs once) */
                 for (int r = 0; r < 1 && t->tm[c] > 0 && (!pass || t->tm[c] < (pass == 1 ? 1.3 : 1.1) * tb); r++) {
-                    __mcuda_launch(t->m[c], t->cn[c], t->grid[c], t->block[c], t->shm[c], nullptr, t->args);
+                    __mcuda_launch(t->m[c], t->cn[c], t->grid[c], t->block[c], t->shm[c], nullptr, cargs(t, c));
                     if (verbose && !strcmp(verbose, "2") && cudaDeviceSynchronize())
                         fprintf(stderr, "nwc tune: conv kernel %d round %d [%s] failed: %s\n", t->i, t->round, t->seen[c], cudaGetErrorString(cudaGetLastError())), exit(1);
                     cudaEventRecord(ev[n + 1], nullptr);
@@ -1599,6 +1622,8 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
         {
             const int f = pick < 0 ? 0 : pick;
             t->wm = t->m[f], t->wkn = t->cn[f], t->wshm = t->shm[f];
+            free(t->wpv), t->wnpv = t->npv[f], t->wpv = malloc(sizeof *t->wpv * (size_t)(t->wnpv + 1));
+            if (t->wnpv) memcpy(t->wpv, t->pv[f], sizeof *t->wpv * (size_t)t->wnpv);
             memcpy(t->wgrid, t->grid[f], sizeof t->wgrid), memcpy(t->wblock, t->block[f], sizeof t->wblock);
         }
         if (t->round == 0) t->bt = t0c, t->t0 = t0c;
@@ -1653,7 +1678,8 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
             }
         }
         memcpy(p->k[t->i].dv, best, sizeof t->best);
-        free(t->path);
+        free(t->path), free(t->wpv);
+        for (int c = 0; c < 64; c++) free(t->pv[c]);
     }
     free(T);
     pri_save();
