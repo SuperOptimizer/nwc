@@ -262,13 +262,14 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
             seti(u, &t->a[5], c == '4');
         else if (t->op == OP_CONV || t->op == OP_CONV_BWD_DATA || t->op == OP_CONV_BWD_WEIGHT) {
             seti(u, &t->a[5], c == 'b' ? NWC_W_BF16 : c == 'f' ? NWC_W_F32 : c == '8' ? NWC_W_E4M3 : NWC_W_DEF);
-            /* the weight gradient on the block-scaled mma (graph.c wg_mx, NWC_ACT's without NWC_PREC): the weight site at 4 or 8 with
-               its input stored MX (mx4: e2m1 operands when both are 4, else e4m3), the geometry the mma takes (nwc_wg_mx_ok); g
-               rounded stochastically under NWC_ACT_SR. Else bf16 (the winding decoder's 32-channel wgrads at 192^3: about 65 ms a step) */
+            /* the weight gradient on the block-scaled mma (graph.c wg_mx, NWC_ACT's without NWC_PREC; its kernel rounds x and g
+               itself, x need not be stored): the weight site at 4 e2m1, at 8 e4m3 when its input is stored MX (8 with an f32 input is
+               the reference's bf16 operand), where the mma takes the geometry (nwc_wg_mx_ok); g rounded stochastically under
+               NWC_ACT_SR. Else bf16 (the winding decoder's 32-channel wgrads at 192^3: about 27 ms a step on the PRO 4500) */
             if (t->op == OP_CONV_BWD_WEIGHT) {
                 const nt_node *x = t->in[0];
                 const int64_t fx = x->op == OP_QUANT && x->a[4] > 0 && !dropped(x, as) ? x->a[0] : 0;
-                int64_t wf = (c == '4' || c == '8') && (fx == NT_FMT_MX4 || fx == NT_FMT_MX8) ? (c == '4' && fx == NT_FMT_MX4 ? NT_FMT_MX4 : NT_FMT_MX8) : 0;
+                int64_t wf = c == '4' ? NT_FMT_MX4 : c == '8' && (fx == NT_FMT_MX4 || fx == NT_FMT_MX8) ? NT_FMT_MX8 : 0;
                 if (wf && !nwc_wg_mx_ok(t)) wf = 0;
                 const char *sr = getenv("NWC_ACT_SR");
                 seti(u, &t->a[6], wf);
