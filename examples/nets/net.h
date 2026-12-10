@@ -279,6 +279,97 @@ static nt gn_unet(nt x, int L, const int *w, const int *dw, int out, nt (*bott)(
     return conv(h, out, 1, 1, 1);
 }
 
+/* ufsm's GN U-Net as its checkpoints hold it (ufsm src/unet.c unet_create, cfg down_norm 0, no extras): level i two conv3 + GN +
+   SiLU (enc[i].c1 from the level above's width), between levels a stride-2 conv3 of w[i] channels without norm or activation
+   (down[i]), the decoder levels L-2 .. 0 trilinear 2x up (align_corners false) of the coarser output, then the skip, two conv3 + GN
+   + SiLU, a 1^3 head to cout. Its parameters (NP's indices) noted in the checkpoint's order: per encoder level c1 w b, n1 gamma
+   beta, c2 w b, n2 gamma beta; the downs' w b; the decoder levels L-2 .. 0 as the encoder's; the head's w b */
+static struct { int ix[512], n, L, cout; const int *w; } UF;
+static int uf_mark(void) { return NP.n; }   /* (the first build: the next parameter's index) */
+static nt uf_cbs(nt h, int64_t co, int *at)   /* conv3 + GN + SiLU, its 4 parameters' indices into at */
+{
+    const int a = uf_mark();
+    nt c = conv(h, co, 3, 1, 1);
+    const int b = uf_mark();
+    nt y = nt_silu(gn8(c));
+    at[0] = a, at[1] = a + 1, at[2] = b, at[3] = b + 1;
+    return y;
+}
+static nt ufsm_unet(nt x, int L, const int *w, int cout)
+{
+    nt skip[8], h = x;
+    int enc[8][8], dn[8][2], dec[8][8], hd[2];
+    for (int i = 0; i < L; i++) {
+        if (i > 0) dn[i - 1][0] = uf_mark(), dn[i - 1][1] = dn[i - 1][0] + 1, h = conv(h, w[i - 1], 3, 2, 1);
+        h = uf_cbs(h, w[i], enc[i]);
+        h = uf_cbs(h, w[i], enc[i] + 4);
+        skip[i] = h;
+    }
+    for (int i = L - 2; i >= 0; i--) {
+        int64_t sz[3];
+        for (int d = 0; d < nsp(h); d++) sz[d] = nt_dim(skip[i], 2 + d);
+        h = nt_concat(2, (nt[]){nt_upsample_linear(h, sz, 0), skip[i]}, 1);
+        h = uf_cbs(h, w[i], dec[i]);
+        h = uf_cbs(h, w[i], dec[i] + 4);
+    }
+    hd[0] = uf_mark(), hd[1] = hd[0] + 1;
+    nt y = conv(h, cout, 1, 1, 1);
+    if (!UF.n) {   /* (the first build) */
+        for (int i = 0; i < L; i++) for (int k = 0; k < 8; k++) UF.ix[UF.n++] = enc[i][k];
+        for (int i = 0; i < L - 1; i++) for (int k = 0; k < 2; k++) UF.ix[UF.n++] = dn[i][k];
+        for (int i = L - 2; i >= 0; i--) for (int k = 0; k < 8; k++) UF.ix[UF.n++] = dec[i][k];
+        UF.ix[UF.n++] = hd[0], UF.ix[UF.n++] = hd[1];
+        UF.L = L, UF.w = w, UF.cout = cout;
+    }
+    return y;
+}
+/* NET_CKPT=file.ckpt: a ufsm checkpoint ("UFSM", a JSON header line, then float32 params, ema, adam m, v) into a ufsm_unet net's
+   parameters (NET_CKPT_EMA=1: the EMA weights); its nlev, widths, cin, cout must be the net's. 0, else a message and -1 */
+static int ufsm_load(const char *path)
+{
+    if (!UF.n) return fprintf(stderr, "net %s: NET_CKPT: not a ufsm U-Net\n", NET_NAME), -1;
+    FILE *f = fopen(path, "rb");
+    char mg[4], *hl = nullptr;
+    size_t cap = 0;
+    if (!f || fread(mg, 1, 4, f) != 4 || memcmp(mg, "UFSM", 4) || getline(&hl, &cap, f) <= 0) {
+        if (f) fclose(f);
+        free(hl);
+        return fprintf(stderr, "net %s: %s: not a ufsm checkpoint\n", NET_NAME, path), -1;
+    }
+    const char *q = strstr(hl, "\"nlev\":"), *wq = strstr(hl, "\"widths\":["), *cq = strstr(hl, "\"cout\":"), *dq = strstr(hl, "\"down_norm\":");
+    long long npar = 0;
+    const char *nq = strstr(hl, "\"nparams\":");
+    int bad = !q || atoi(q + 7) != UF.L || !wq || !cq || atoi(cq + 7) != UF.cout || (dq && atoi(dq + 12)) || !nq;
+    if (nq) npar = atoll(nq + 10);
+    if (!bad) {   /* "widths":[a,b,...] */
+        const char *wp = wq + 10;
+        char *e;
+        for (int i = 0; !bad && i < UF.L; i++, wp = e + 1) bad |= strtol(wp, &e, 10) != UF.w[i] || *e != (i == UF.L - 1 ? ']' : ',');
+    }
+    int64_t tot = 0;
+    for (int i = 0; i < UF.n; i++) tot += nt_numel(NP.p[UF.ix[i]]);
+    if (bad || tot != npar) {
+        fprintf(stderr, "net %s: %s: another net (%lld parameters against the net's %lld; nlev, widths, cout, down_norm 0 checked): %.200s\n", NET_NAME, path, npar,
+                (long long)tot, hl);
+        fclose(f), free(hl);
+        return -1;
+    }
+    const int ema = getenv("NET_CKPT_EMA") && atoi(getenv("NET_CKPT_EMA"));
+    if (ema && fseek(f, (long)(npar * 4), SEEK_CUR)) bad = 1;
+    for (int i = 0; !bad && i < UF.n; i++) {
+        nt p = NP.p[UF.ix[i]];
+        const int64_t n = nt_numel(p);
+        float *v = malloc((size_t)n * sizeof *v);
+        bad |= fread(v, sizeof *v, (size_t)n, f) != (size_t)n;
+        if (!bad) nt_param_set(p, v);
+        free(v);
+    }
+    fclose(f), free(hl);
+    if (bad) return fprintf(stderr, "net %s: %s: short\n", NET_NAME, path), -1;
+    fprintf(stderr, "net %s: %s: %lld parameters (%s)\n", NET_NAME, path, npar, ema ? "ema" : "model");
+    return 0;
+}
+
 /* the hybrid depth-fusion stem (vesuvius hybrid_3d2d.py, Koine): [N][1][Z][H][W] -> conv3 IN LReLU x 2 to c, 1^3 attention
    logits, softmax over Z, the attention-weighted sum and the max over Z -> [N][2c][H][W] */
 static nt depth_stem(nt x, int64_t c)
@@ -604,6 +695,7 @@ int main(int argc, char **argv)
         nt_opt_init(&o, NT_ADAMW, NP.ntr, NP.tr);
         o.lr = cfg.lr > 0 ? cfg.lr : 1e-4;
     }
+    if (getenv("NET_CKPT") && *getenv("NET_CKPT") && ufsm_load(getenv("NET_CKPT"))) return 1;   /* (weights: a real checkpoint) */
     /* NET_PRETRAIN=n (inference): n f32 training steps of the net on its random data first, so that the weights inferred with
        (and NWC_PREC's A/B against f32) are trained ones, not a random init's (whose GroupNorm U-Nets amplify any rounding) */
     const int pre = !train && getenv("NET_PRETRAIN") ? atoi(getenv("NET_PRETRAIN")) : 0;
