@@ -196,7 +196,7 @@ static int test_lift_wide_gpu(void)
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
     return wide(89478480) | wide(102261127);
 }
-NWC_TEST_F(lift_wide_gpu, NWC_T_SOLO);
+NWC_TEST_F(lift_wide_gpu, NWC_T_SOLO | NWC_T_BIG);
 
 /* training: the same run on the reference and on bk; the loss curves agree and the steps replay one program */
 static int train(int bk)

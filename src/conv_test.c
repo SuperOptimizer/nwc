@@ -619,4 +619,4 @@ static int test_conv_wide_gpu(void)
     free(x), free(y);
     return bad != 0;
 }
-NWC_TEST_F(conv_wide_gpu, NWC_T_SOLO);
+NWC_TEST_F(conv_wide_gpu, NWC_T_SOLO | NWC_T_BIG);

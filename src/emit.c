@@ -2344,7 +2344,12 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     const kern *k = &p->k[ki];
     int sl[256];
     const int ns = kslots(p, k, sl);
-    sb(b, "extern \"C\" __global__ void %s(", name);
+    /* (the block's threads stated: own SASS holds the list scheduler and the allocator to the registers that let as many
+       blocks run as its plain order does - without it ssl_heads' f32 GEMM took 122 registers, two blocks, 30 ms for
+       ptxas's 13; with it 16) */
+    unsigned gg_[3], gb_[3];
+    nwc_gemm_grid(k, c, gg_, gb_);
+    sb(b, "extern \"C\" __global__ void __launch_bounds__(%u) %s(", gb_[0], name);
     for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
     sb(b, ") {\n");
     const int BM = c->bm, BN = c->bn, BK = c->bk;
@@ -2512,7 +2517,9 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
         }
         for (int i = 0; i < MT; i++)
             for (int j = 0; j < NTL; j++)
-                sb(b, "            asm volatile(\"mma.sync.aligned.%s.row.col.f32.%s.%s.f32 {%%0,%%1,%%2,%%3}, {%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3};\"\n"
+                /* (not volatile: a product whose sums nothing stores - a tile's rows past M - is dropped by mcc as by ptxas;
+                   papyrus' GEMM of one row ran 32 mma.sync a step where 4 count) */
+                sb(b, "            asm(\"mma.sync.aligned.%s.row.col.f32.%s.%s.f32 {%%0,%%1,%%2,%%3}, {%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3};\"\n"
                       "                : \"+f\"(d%d_%d_0), \"+f\"(d%d_%d_1), \"+f\"(d%d_%d_2), \"+f\"(d%d_%d_3)\n"
                       "                : \"r\"(a%d_0), \"r\"(a%d_1), \"r\"(a%d_2), \"r\"(a%d_3), \"r\"(b%d_0), \"r\"(b%d_1));\n",
                    bf ? "m16n8k16" : "m16n8k8", bf ? "bf16" : "tf32", bf ? "bf16" : "tf32", i, j, i, j, i, j, i, j, i, i, i, i, j, j);

@@ -9,6 +9,8 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/file.h>
+#include <fcntl.h>
 #include "nwc.h"
 #include "jit.h"
 #include "../third_party/ultra/fp.h"
@@ -115,6 +117,15 @@ static void start(trun *r, tres *x, int jobs, int gpu, int stream, const char *t
                 _exit(TRANSIENT);
             }
         }
+        if (r->t->flags & NWC_T_BIG) {   /* (one big test at a time on a GPU, whichever run it is in: held until this process exits) */
+            const char *v = getenv("CUDA_VISIBLE_DEVICES");
+            char lp[160];
+            snprintf(lp, sizeof lp, "/tmp/nwc-bigtest-%.100s.lock", v && *v ? v : "all");
+            for (char *c = lp + 16; *c; c++)
+                if (*c == '/' || *c == ',') *c = '_';
+            const int fd = open(lp, O_RDWR | O_CREAT, 0666);
+            if (fd >= 0) flock(fd, LOCK_EX);
+        }
         const double t0 = nwc_wall();
         const int rc = r->t->fn();
         nt_free_all();
@@ -190,8 +201,8 @@ static int run_tests(int argc, char **argv)
     if (list) {
         for (int i = 0; i < nr; i++) {
             char a[64];
-            printf("%-24s %-8s%s%s%s%s%s\n", R[i].t->name, area_of(R[i].t->file, a, sizeof a), R[i].t->flags & NWC_T_QUICK ? " quick" : "",
-                   R[i].t->flags & NWC_T_SOLO ? " solo" : "", R[i].t->flags & NWC_T_TUNE ? " tune" : "", R[i].t->flags & NWC_T_PLAIN ? " plain" : "", R[i].t->flags & NWC_T_HW ? " hw" : "");
+            printf("%-24s %-8s%s%s%s%s%s%s\n", R[i].t->name, area_of(R[i].t->file, a, sizeof a), R[i].t->flags & NWC_T_QUICK ? " quick" : "",
+                   R[i].t->flags & NWC_T_SOLO ? " solo" : "", R[i].t->flags & NWC_T_TUNE ? " tune" : "", R[i].t->flags & NWC_T_PLAIN ? " plain" : "", R[i].t->flags & NWC_T_HW ? " hw" : "", R[i].t->flags & NWC_T_BIG ? " big" : "");
         }
         return 0;
     }
