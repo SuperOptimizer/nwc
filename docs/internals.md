@@ -264,6 +264,11 @@ amplify any rounding, and random labels collapse the output to a constant. Two A
 - The reference's second f32 run starts from bf16-rounded parameters (`NWC_PREC_PERTURB=0`: not). The device is
   deterministic now, so f32 matched itself bit for bit, and ultra's chaotic random-label training (loss 1.099 -> 2.07 by step
   8) was compared over all 8 steps. Every format failed there, bf16 too, at 5e-2. Perturbed, the A/B compares the first 4 steps.
+- The bound is anchored to bf16: a candidate passes within max(`NWC_PREC_TOL`, `NWC_PREC_K` (10) x the bf16 candidate's
+  deviation), the bf16 candidate A/B'd first. How far a net's output moves under any rounding is the net's, not the
+  format's: the GroupNorm U-Nets' inference moves 2.6e-3 to 4.5e-3 at bf16. Post-norm-only fp8 moves 6-9x that, fp8 14-15x
+  (the formats' per-tensor error ratio, 0.0265 / 0.0017). So K = 10 admits post-norm fp8 and keeps plain fp8 out. Post-norm
+  candidates store f32, more bits than bf16's storage, so bits takes them over bf16 only when 3% faster.
 - `NWC_PREC_EST=1` adds per-site error estimates of two better MX quantisers: each block's scale chosen as the better of the
   codecs' ceil rule and one below it, and a 32-channel Walsh-Hadamard rotation of each block (QuaRot-style, folded into the
   conv's weights).

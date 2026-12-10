@@ -233,6 +233,10 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_QSUM_ATOMIC=1`, `NWC_DW_ATOMIC=1`, `NWC_WG_ATOMIC=1` | GPU: the stored format's channel sums, the depthwise weight gradient, the chunked direct-conv weight gradient added atomically (default: per-tile / per-chunk partials summed in order, the same bit for bit every run) |
 | `NWC_PREC` | `auto` (the GPU's default: the precision table, else rules), `search` (per-tensor precision search), `f32` / `off` |
 | `NWC_PREC_TABLE` | a precision table file read before `src/prectab.inc` (lines `name mode signature sites choice`) |
+| `NWC_PREC_K` | the A/B's bound anchored to bf16: a candidate may deviate up to max(`NWC_PREC_TOL`, K x the bf16 candidate's deviation) (default 10; 0: `NWC_PREC_TOL` alone) |
+| `NWC_PREC_PICK` | `bits` (default): the cheapest passing candidate (post-norm-only ones over bf16 only when 3% faster); `time`: the fastest passing |
+| `NWC_PREC_ALL=1`, `NWC_PREC_EST=1` | the search A/Bs every candidate; estimates each site's error under better MX scales and a block Hadamard rotation |
+| `NET_PRETRAIN=n` | examples/nets inference: n f32 training steps on a learnable target first (trained weights for NWC_PREC's A/B) |
 | `NWC_PREC_PERTURB=0` | the search's second f32 reference run starts from the same parameters, not bf16-rounded ones |
 | `NWC_PREC_BUDGET`, `NWC_PREC_TOL`, `NWC_PREC_STEPS` | the prune's relative RMS error bound (0.2), the A/B's loss tolerance (0.01), its steps (8) |
 | `NWC_PREC_VERBOSE=1`, `NWC_PREC_CACHE=0` | report the search; search again |

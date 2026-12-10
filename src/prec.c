@@ -624,7 +624,7 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
     jprog *p = build_as(T, ref);
     const double tr = time_as(T, p, ref);
     nwc_ptrial_reference(T, p, nullptr, ref);
-    const double lim = T->lim;
+    double lim = T->lim;
     nwc_jit_drop(p);
     double best = tr, bdev = 0;
     char *win = dupas(ref);
@@ -640,23 +640,37 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
     static const int ob[NWC_PREC_NC] = {4, 3, 1, 6, 2, 5, 0};
     const char *ae = getenv("NWC_PREC_ALL");   /* (1: every candidate A/B'd, bf16's deviation reported beside the choice) */
     const int all = ae && *ae && strcmp(ae, "0");
+    /* the bound anchored to bf16: a candidate may deviate up to NWC_PREC_K (10) x the bf16 candidate's deviation (bf16's own
+       deviation measures how far this net's output moves under a rounding at all: the GroupNorm U-Nets' inference moves 2.6e-3
+       to 4.5e-3 at bf16, post-norm fp8 6-9x that, fp8 14-15x, the per-tensor error ratio of the formats) */
+    const double K = envf("NWC_PREC_K", 10);
+    double tb = -1, db = -1;   /* (the bf16 candidate's time and deviation, measured first) */
+    if (strcmp(cand[0], ref)) {
+        p = build_as(T, cand[0]);
+        tb = time_as(T, p, cand[0]), db = nwc_ptrial_dev(T, p, nullptr, cand[0]);
+        nwc_jit_drop(p);
+        if (K > 0 && db >= 0) lim = fmax(lim, K * db);
+    }
     int won = 0;
     for (int ci = 0; ci < NWC_PREC_NC && !(bits && won && !all); ci++) {
         const int c = bits ? ob[ci] : ci;
         int dup = !strcmp(cand[c], ref);
         for (int dj = 0; dj < ci; dj++) dup |= !strcmp(cand[c], cand[bits ? ob[dj] : dj]);
         if (dup) continue;
-        p = build_as(T, cand[c]);
-        const double t = time_as(T, p, cand[c]);
-        double d = -1;
-        if (bits || all || t < 0.97 * best) {
-            d = nwc_ptrial_dev(T, p, nullptr, cand[c]);
-            if (d <= lim && (bits ? !won : t < 0.97 * best)) best = t, bdev = d, free(win), win = dupas(cand[c]), won = 1;
+        double t, d = -1;
+        if (c == 0 && tb >= 0) t = tb, d = bits || all || t < 0.97 * best ? db : -1;
+        else {
+            p = build_as(T, cand[c]);
+            t = time_as(T, p, cand[c]);
+            if (bits || all || t < 0.97 * best) d = nwc_ptrial_dev(T, p, nullptr, cand[c]);
+            nwc_jit_drop(p);
         }
-        nwc_jit_drop(p);
+        /* (bits: the post-norm-only candidates store f32, more bits than bf16's storage: taken over bf16 only when 3% faster) */
+        const int ok = d >= 0 && d <= lim && !(bits && (c == 5 || c == 6) && tb >= 0 && !(t < 0.97 * tb));
+        if (ok && (bits ? !won : t < 0.97 * best)) best = t, bdev = d, free(win), win = dupas(cand[c]), won = 1;
         if (vb) {
             if (d < 0) fprintf(stderr, "nwc prec: candidate %d %s %.3f ms, not 3%% faster", c, cand[c], t * 1e3);
-            else fprintf(stderr, "nwc prec: candidate %d %s %.3f ms, deviation %.2e%s:", c, cand[c], t * 1e3, d, d <= lim ? "" : " (over)");
+            else fprintf(stderr, "nwc prec: candidate %d %s %.3f ms, deviation %.2e%s:", c, cand[c], t * 1e3, d, d <= lim ? ok ? "" : " (not 3% faster than bf16)" : " (over)");
             for (int s = 0; d >= 0 && s < Ks && T->nout && T->len[0] == 1; s++) fprintf(stderr, " %.5f", T->co[s * olen]);
             fprintf(stderr, "\n");
         }
@@ -801,7 +815,7 @@ static char *rules(int nr, nt_node *const *roots, const int *kinds, const site *
 }
 static void knobs_of(char *knobs, size_t n)
 {
-    snprintf(knobs, n, ";prec3 %c%g %g %g %d r%d %s %s %s", pick_bits() ? 'b' : 't', envf("NWC_PREC_PERTURB", 1), envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
+    snprintf(knobs, n, ";prec4 k%g %c%g %g %g %d r%d %s %s %s", envf("NWC_PREC_K", 10), pick_bits() ? 'b' : 't', envf("NWC_PREC_PERTURB", 1), envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
              (int)envf("NWC_PREC_REPEAT", 2), getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
              getenv("NWC_PREC_PROTECT") ? getenv("NWC_PREC_PROTECT") : "");
 }

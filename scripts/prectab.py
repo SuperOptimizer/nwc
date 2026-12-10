@@ -96,6 +96,7 @@ notes = []
 for n in nets:
     S, B, F = searches(n), bench(n, 'bf16'), bench(n, 'f32')
     C = bench(n, 'search')
+    C.update(bench(n, 'floor'))   # (a later floor pass: the cached choice without pretraining's kernels in the profile)
     for mode in ('train', 'infer'):
         bl = S.get(mode, [])
         if not bl:

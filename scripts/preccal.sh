@@ -14,6 +14,7 @@ for n in "$@"; do
         search) e="NWC_GEMM=bf16 NWC_PREC=search NWC_PREC_VERBOSE=1 NET_PRETRAIN=${NET_PRETRAIN:-200}" ;;   # (inference on 200 f32-trained steps)
         bf16) e="NWC_GEMM=bf16 NWC_PREC=f32" ;;
         f32) e="NWC_GEMM=f32 NWC_PREC=f32" ;;
+        floor) e="NWC_GEMM=bf16 NWC_PREC=search" ;;   # (after search: the cached choice's step and floor, no pretraining)
         auto) e="NWC_PREC= NWC_PREC_VERBOSE=1" ;;   # (the default: unset)
         esac
         d=$O/$n-$c; mkdir -p "$d"
