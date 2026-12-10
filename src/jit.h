@@ -143,7 +143,7 @@ typedef struct {
        [1] Sq, [2] Sk, [3] D, [4] Dv, [5] causal, [6] window radius + 1, [7] 1 backward, [8] the fp8 kernel; at[] the operands'
        expressions at v0 the batch entry, v1 query i, v2 key j, v3 q / k column d, v4 v column e: at[0] q(v0, v1, v3),
        [1] k(v0, v2, v3), [2] v(v0, v2, v4), [3] mask(v0, v1, v2) or -1, backward [4] o(v0, v1, v4), [5] its log-sum-exp
-       (v0, v1), [6] dO(v0, v1, v4), [7] rowsum(dO o) (v0, v1, v3 0) and a bound on dq's row (v3 1), or -1 (nwc_attn_fa2); the kernel's tasks: shape[0] (rank 1) */
+       (v0, v1), [6] dO(v0, v1, v4), [7] rowsum(dO o)(v0, v1) or -1 (nwc_attn_fa2: the q and atomic modes); the kernel's tasks: shape[0] (rank 1) */
     int at[8];
     /* roofline accounting (lower.c, at lowering): DRAM bytes (every slot the kernel reads or writes, once, by dtype), multiply-adds,
        and whether a conv runs on the bf16 tensor cores */

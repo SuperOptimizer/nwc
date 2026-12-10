@@ -1113,20 +1113,11 @@ nt nwc_attn_bwd(const nt_node *f, nt dO)
     s[r - 2] = Sq * D + Sk * D + Sk * Dv;
     nt in[7] = {f->in[0], f->in[1], f->in[2], (nt)f, dO, f->a[2] ? f->in[3] : nullptr};
     int nin = f->a[2] ? 6 : 5;
-    if (nwc_attn_fa2(D, Dv)) {
-        /* the tensor-core backward's (attn_cu.c emit_bwd2) [.., Sq, 2]: a query's rowsum(dO o), and a bound on its dq's
-           magnitude, its fixed-point scale: |dq_i| <= sc max|k| sum_j P_ij |dP_ij - D_i| <= sc max|k| (|dO_i| max_j |v_j| +
-           |D_i|) (sum_j P_ij = 1, Cauchy-Schwarz) */
-        int64_t lo[NT_MAXDIM] = {0}, hi[NT_MAXDIM], rs[NT_MAXDIM];
+    if (nwc_attn_fa2(D, Dv)) {   /* (the tensor-core backward's rowsum(dO o), its own kernel: attn_cu.c emit_bwd2) */
+        int64_t lo[NT_MAXDIM] = {0}, hi[NT_MAXDIM];
         memcpy(hi, f->shape, sizeof hi);
         hi[r - 1] = Dv;
-        nt v = f->in[2], k = f->in[1], Di = nt_sum(nt_mul(dO, nt_slice((nt)f, lo, hi)), 1u << (r - 1), 1);
-        memcpy(rs, f->shape, sizeof rs);
-        rs[r - 1] = 1;
-        const unsigned two = 3u << (r - 2);
-        nt mk = nt_expand(nt_amax(nt_abs(k), two, 1), r, rs), mv = nt_expand(nt_sqrt(nt_amax(nt_sum(nt_mul(v, v), 1u << (r - 1), 1), 1u << (r - 2), 1)), r, rs);
-        nt bd = nt_muls(nt_mul(mk, nt_add(nt_mul(nt_sqrt(nt_sum(nt_mul(dO, dO), 1u << (r - 1), 1)), mv), nt_abs(Di))), 1 / sqrt((double)D));
-        in[nin++] = nt_concat(2, (nt[]){Di, bd}, r - 1);
+        in[nin++] = nt_sum(nt_mul(dO, nt_slice((nt)f, lo, hi)), 1u << (r - 1), 1);
     }
     nt_node *t = nwc_node(OP_ATTN_BWD, NT_F32, r - 1, s, nin, in);
     t->a[0] = f->a[0], t->a[1] = f->a[1], t->a[2] = f->a[2];

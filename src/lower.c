@@ -1499,7 +1499,7 @@ static void attn_kernel(lw *L, nt_node *t)
         AT(4, f, v[1], v[4]);
         AT(5, f, v[1], x_ci(x, Dv));
         AT(6, t->in[4], v[1], v[4]);
-        if (t->nin > (f->a[2] ? 6 : 5)) AT(7, t->in[t->nin - 1], v[1], v[3]);   /* (v3 0: rowsum(dO o); 1: dq's bound) */
+        if (t->nin > (f->a[2] ? 6 : 5)) AT(7, t->in[t->nin - 1], v[1], x_ci(x, 0));
     }
 #undef AT
 }
