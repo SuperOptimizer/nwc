@@ -211,25 +211,38 @@ static int stage_n(int cp) { return (64 * cp / 2 + 127) / 128; }
 static void stage_ld(sbuf *b, const kern *k, int root, int cp, int64_t cols, const char *r0, int64_t n, const char *rv, const char *cv, int ind,
                      const char *px, int decl)
 {
-    /* unrolled, every value loaded before any is stored (the loads' latencies overlap) */
-    const int N = 64 * cp / 2, U = stage_n(cp);
-    for (int u = 0; u < U; u++) {
-        sb(b, "%*s%s%s%d_0 = 0.0f, %s%d_1 = 0.0f;\n%*s{\n", ind, "", decl ? "float " : "", px, u, px, u, ind, "");
-        sb(b, "%*s    const int e = threadIdx.x + %d, r = e / %d, c = e %% %d * 2;\n%*s    const int64_t %s = %s + r;\n", ind, "", 128 * u, cp / 2,
-           cp / 2, ind, "", rv, r0);
-        sb(b, "%*s    if (", ind, "");
-        if ((u + 1) * 128 > N) sb(b, "e < %d && ", N);
-        sb(b, "%s < %lldll) {\n", rv, (long long)n);
-        sb(b, "%*s        if (c < %lld) {\n%*s            const int64_t %s = c;\n", ind, "", (long long)cols, ind, "", cv);
-        char d[32];
-        snprintf(d, sizeof d, "%s%d_0 =", px, u);
-        value(b, k, root, d, ind + 12);
-        sb(b, "%*s        }\n%*s        if (c + 1 < %lld) {\n%*s            const int64_t %s = c + 1;\n", ind, "", ind, "", (long long)cols, ind, "",
-           cv);
-        snprintf(d, sizeof d, "%s%d_1 =", px, u);
-        value(b, k, root, d, ind + 12);
-        sb(b, "%*s        }\n%*s    }\n%*s}\n", ind, "", ind, "", ind, "");
+    /* unrolled, every value loaded before any is stored (the loads' latencies overlap). A tile wholly inside the rows
+       loads without the row tests (and without the column tests where the padded width is the width): own SASS kept the
+       64-bit tests and their predicates between the loads, each new one waiting for loads in flight (the winding
+       encoder's attention, 19.9 -> 13.5 ms with mcc 23fe540). NWC_ATTN_STAGEALL=1: every tile tested */
+    const int N = 64 * cp / 2, U = stage_n(cp), full = !getenv("NWC_ATTN_STAGEALL");
+    for (int u = 0; u < U; u++) sb(b, "%*s%s%s%d_0 = 0.0f, %s%d_1 = 0.0f;\n", ind, "", decl ? "float " : "", px, u, px, u);
+    for (int f = full ? 1 : 0; f >= 0; f--) {
+        if (full) sb(b, f ? "%*sif (%s + 64 <= %lldll) {\n" : "%*s} else {\n", ind, "", r0, (long long)n);
+        const int in = ind + (full ? 4 : 0);
+        for (int u = 0; u < U; u++) {
+            sb(b, "%*s{\n%*s    const int e = threadIdx.x + %d, r = e / %d, c = e %% %d * 2;\n%*s    const int64_t %s = %s + r;\n", in, "", in, "", 128 * u,
+               cp / 2, cp / 2, in, "", rv, r0);
+            sb(b, "%*s    if (", in, "");
+            if ((u + 1) * 128 > N) sb(b, "e < %d && ", N);
+            if (f) sb(b, "1) {\n");
+            else sb(b, "%s < %lldll) {\n", rv, (long long)n);
+            const int ct = !f || cols < cp;   /* (the column tests) */
+            char d[32];
+            if (ct) sb(b, "%*s        if (c < %lld) {\n", in, "", (long long)cols);
+            else sb(b, "%*s        {\n", in, "");
+            sb(b, "%*s            const int64_t %s = c;\n", in, "", cv);
+            snprintf(d, sizeof d, "%s%d_0 =", px, u);
+            value(b, k, root, d, in + 12);
+            if (ct) sb(b, "%*s        }\n%*s        if (c + 1 < %lld) {\n", in, "", in, "", (long long)cols);
+            else sb(b, "%*s        }\n%*s        {\n", in, "", in, "");
+            sb(b, "%*s            const int64_t %s = c + 1;\n", in, "", cv);
+            snprintf(d, sizeof d, "%s%d_1 =", px, u);
+            value(b, k, root, d, in + 12);
+            sb(b, "%*s        }\n%*s    }\n%*s}\n", in, "", in, "", in, "");
+        }
     }
+    if (full) sb(b, "%*s}\n", ind, "");
 }
 static void stage_st(sbuf *b, const char *sm, int st, int cp, const char *px, int ind)
 {
@@ -372,6 +385,16 @@ static void s_to_a(sbuf *b, const char *s, const char *pa)
 static void s_mask(sbuf *b, const kern *k, const aplan *c, const char *rb, const char *cb, int tr)
 {
     const double sc = 1 / sqrt((double)c->D) * 1.4426950408889634;
+    /* (rows are queries, no causal or window limit and no added mask: a key tile wholly inside the keys hides nothing and
+       is only scaled - a query row past the end scores zero against every key, its tile staged as zeros, and is not
+       stored. The masks are 32 64-bit compares a tile, kept in the loop by own SASS: the winding encoder's attention
+       22.0 -> 19.9 ms with mcc 23fe540. NWC_ATTN_MASKALL=1: every tile masked) */
+    const int fast = !tr && !c->causal && !c->win && k->at[3] < 0 && !getenv("NWC_ATTN_MASKALL");
+    if (fast) {
+        sb(b, "        if (%s + 64 <= %lldll) {\n", cb, (long long)c->Sk);
+        for (int n = 0; n < 8; n++) sb(b, "            s%d_0 *= %af, s%d_1 *= %af, s%d_2 *= %af, s%d_3 *= %af;\n", n, sc, n, sc, n, sc, n, sc);
+        sb(b, "        } else {\n");
+    }
     for (int n = 0; n < 8; n++)
         for (int e = 0; e < 4; e++) {
             sb(b, "        {\n            const int64_t rr = %s + g + %d, cc = %s + %d + 2 * t;\n", rb, (e >> 1) * 8, cb, n * 8 + (e & 1));
@@ -386,6 +409,7 @@ static void s_mask(sbuf *b, const kern *k, const aplan *c, const char *rb, const
             }
             sb(b, "            } else x = -1e30f;\n            s%d_%d = x;\n        }\n", n, e);
         }
+    if (fast) sb(b, "        }\n");
 }
 
 static void zero_acc(sbuf *b, const char *nm, int nn, int ind)

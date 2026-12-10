@@ -1984,10 +1984,28 @@ static void ld_rk(sbuf *b, const ldop *o, int j, int ind)
     else sb(b, "%*sconst int rr = e %% %d, kk = e / %d;\n", ind, "", o->rows, o->rows);
 }
 
+/* whether ld_loop tests a row against the end with the bits ok<tag> (bit j: element j's row is inside) taken before the
+   k loop: the 64-bit rows were otherwise kept through it (own SASS spilled them: the winding encoder's 480-row GEMM, 19
+   reloads a k step), as ptxas keeps such tests in one register. NWC_GEMM_ROWBITS=0: compared each k step */
+static int ld_bits(const ldop *o)
+{
+    const char *e = getenv("NWC_GEMM_ROWBITS");
+    return o->cnt && o->cnt <= 32 && !(e && !strcmp(e, "0"));
+}
+
 static void ld_pre(sbuf *b, const ldop *o)
 {
     if (!o->cnt) return;
     const kern *k = o->k;
+    if (ld_bits(o)) {
+        sb(b, "    uint32_t ok%s = 0u;\n", o->tag);
+        for (int j = 0; j < o->cnt; j++) {
+            if (o->vec && (o->vec == 4 ? j % 4 : j % 8 > 1)) continue;
+            sb(b, "    {\n");
+            ld_rk(b, o, j, 8);
+            sb(b, "        if (%s + rr < %lldll) ok%s |= %uu;\n    }\n", o->row0, (long long)o->rext, o->tag, 1u << j);
+        }
+    }
     for (int e = 0; e < o->n; e++)
         if (o->fr[e])
             for (int j = 0; j < (o->lit ? 1 : o->cnt); j++) sb(b, "    %s h%s%d_%d;\n", ld_ty(&k->p.x[e]), o->tag, e, j);
@@ -2029,7 +2047,8 @@ static void ld_loop(sbuf *b, const ldop *o, const char *store, int jst)
         ld_rk(b, o, j, 12);
         sb(b, "            const int64_t %s = %s + rr, v3 = k0 + kk, v%d = kk;\n            %s;\n", o->rv, o->row0, o->vk,
            o->vec ? "float4 q4 = make_float4(0.f, 0.f, 0.f, 0.f)" : "float val = 0.0f");
-        sb(b, "            if (%s < %lldll && v3 < kend) {\n", o->rv, (long long)o->rext);
+        if (ld_bits(o)) sb(b, "            if ((ok%s & %uu) && v3 < kend) {\n", o->tag, 1u << j);
+        else sb(b, "            if (%s < %lldll && v3 < kend) {\n", o->rv, (long long)o->rext);
         for (int e = 0; e < o->n; e++)
             if (o->fr[e]) sb(b, "                const %s t%d = h%s%d_%d;\n", ld_ty(&k->p.x[e]), e, o->tag, e, o->lit ? 0 : j);
         for (int e = 0; e < o->n; e++) {
