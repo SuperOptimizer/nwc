@@ -8,13 +8,17 @@
 #   NWC_MCC the compiler;  CACHE  NWC_CACHE (shared by the jobs of a host; local hosts share one)
 #   LOCK    the GPU's lock file (default $HW/lock; a local GPU's is /tmp/intgate-gpuN.lock, whatever the work directory),
 #           LOCK.owner the run that holds the host
-#   RUNID   the gate run's id: prep takes the host (flock -n LOCK, then LOCK.owner = RUNID; refused while another run's job
-#           holds LOCK); a job takes LOCK for its time and runs only while LOCK.owner is its run's. No second runner on a
-#           GPU: two at once OOM each other and time each other's kernels (the ultra batch lost 20 min to a relaunched waiter)
+#   RUNID   the gate run's id: prep takes the host (LOCK free and no live run owning it, then LOCK.owner = RUNID); a job
+#           takes LOCK for its time and runs only while LOCK.owner is its run's; release (the run's end) gives the host up.
+#           No second runner on a GPU: two at once OOM each other and time each other's kernels (the ultra batch lost 20 min
+#           to a relaunched waiter)
+#   RUNHOST the machine the run's intgate.sh runs on (its pid ends RUNID): an owner whose run died there is stale
+#   LOCKWAIT seconds prep waits for another run to give the host up (default 3600; then "host busy");  JOBWAIT  seconds a
+#           job waits for LOCK (default 120)
 #   TUNED   nets whose smoke tunes (NWC_TUNE=fresh: the tuner and the schedule search run whatever is cached); the others run
 #           NWC_TUNE=cached NWC_SEARCH=cached (cached picks and schedules, no tuning), the way a net runs after its first time
 # Jobs:
-#   mode:M          the GPU suite in mode M (testmodes.sh: def fp8 mx4 go bf16 auto), NWC_TEST_REQUIRE_GPU=1: a skip fails
+#   mode:M          the GPU suite in mode M (testmodes.sh: def fp8 mx4 go bf16), NWC_TEST_REQUIRE_GPU=1: a skip fails
 #                   unless the test is NWC_T_HW (a GPU feature this one lacks)
 #   ref             mode def under NWC_SASS=ptxas (NVIDIA's assembler: the reference for our own SASS), its own mcuda cache
 #   det             determinism: norm_repeat, ufsm_tiny's train losses twice equal, its inference output bitwise equal
@@ -30,10 +34,29 @@ export NWC_MCC NWC_CACHE=$CACHE
 unset NWC_ACT NWC_GRAPHOPT NWC_GEMM NWC_TUNE NWC_SEARCH NWC_SASS MCUDA_CACHE
 
 case $cmd in
-prep)
+release)
     exec 9> "$LOCK"
-    flock -n 9 || { echo "RESULT FAIL host busy: a job of run $(cat "$LOCK.owner" 2>/dev/null) holds $LOCK"; exit 1; }
-    echo "$RUNID" > "$LOCK.owner"
+    flock -w "${JOBWAIT:-120}" 9 && [ "$(cat "$LOCK.owner" 2>/dev/null)" = "$RUNID" ] && : > "$LOCK.owner"
+    exit 0 ;;
+prep)
+    # (waited for: a gate started while another holds the host queues behind it instead of failing. Between that run's
+    # jobs LOCK is free, so the owner file says whether its run still lives: given up (release), its intgate.sh gone
+    # (RUNHOST is this machine, or not written by an older run, and its pid runs no intgate), or untouched for 4 h (a remote host's crashed run))
+    exec 9> "$LOCK"
+    end=$(($(date +%s) + ${LOCKWAIT:-3600})) said=
+    while :; do
+        if flock -n 9; then
+            o=$(cat "$LOCK.owner" 2>/dev/null); oh=$(cat "$LOCK.run" 2>/dev/null)
+            [ -z "$o" ] && break
+            [ "${oh:-$(hostname)}" = "$(hostname)" ] && ! grep -qs intgate "/proc/${o##*-}/cmdline" && break
+            [ -n "$(find "$LOCK.owner" -mmin +240 2>/dev/null)" ] && break
+            flock -u 9
+        fi
+        [ "$(date +%s)" -lt "$end" ] || { echo "RESULT FAIL host busy: $LOCK owned by run $(cat "$LOCK.owner" 2>/dev/null) for ${LOCKWAIT:-3600} s"; exit 1; }
+        [ -n "$said" ] || { echo "waiting for $LOCK: run $(cat "$LOCK.owner" 2>/dev/null) has it" >&2; said=1; }
+        sleep 10
+    done
+    echo "$RUNID" > "$LOCK.owner"; echo "${RUNHOST:-}" > "$LOCK.run"
     cd "$SRC" || { echo "RESULT FAIL no checkout at $SRC"; exit 1; }
     out=; [ "${NOBUILD:-0}" = 1 ] || out=$(make -s -j"$(nproc)" MCC="$NWC_MCC" all examples 2>&1)
     if [ $? -ne 0 ] || [ ! -x build/nwc ] || [ ! -x build/examples/nets/ufsm_tiny ]; then printf '%s\n' "$out" | grep -i -m5 error; echo "RESULT FAIL build"; exit 1; fi
@@ -41,7 +64,7 @@ prep)
     echo "RESULT OK built $(git rev-parse --short HEAD 2>/dev/null || cat .sha 2>/dev/null) gpumem ${mem:+$((mem / 1024))}"
     exit 0 ;;
 job) ;;
-*) echo "usage: intgate-host.sh prep | job JOB" >&2; exit 2 ;;
+*) echo "usage: intgate-host.sh prep | job JOB | release" >&2; exit 2 ;;
 esac
 
 JOB=$1
@@ -50,9 +73,10 @@ mkdir -p "$O"
 # the host's lock: one job at a time, and only this run's
 # (waited for a while: the jobs of a run come to a host one at a time, but a child that outlives its job - an mcc
 # precompile worker of a net killed by its timeout - inherits the descriptor and holds the lock until it ends: a run
-# reported its own GPU "busy". The holders are named when it does not come free; LOCKWAIT seconds, default 120)
+# reported its own GPU "busy". The holders are named when it does not come free; JOBWAIT seconds, default 120)
 exec 9> "$LOCK"
-flock -w "${LOCKWAIT:-120}" 9 || { echo "RESULT FAIL host busy: $LOCK held by run $(cat "$LOCK.owner" 2>/dev/null), processes $(fuser "$LOCK" 2>/dev/null | tr -s ' ' | head -c 200)"; exit 1; }
+touch "$LOCK.owner"
+flock -w "${JOBWAIT:-120}" 9 || { echo "RESULT FAIL host busy: $LOCK held by run $(cat "$LOCK.owner" 2>/dev/null), processes $(fuser "$LOCK" 2>/dev/null | tr -s ' ' | head -c 200)"; exit 1; }
 [ "$(cat "$LOCK.owner" 2>/dev/null)" = "$RUNID" ] || { echo "RESULT FAIL host taken by run $(cat "$LOCK.owner" 2>/dev/null)"; exit 1; }
 cd "$SRC" || { echo "RESULT FAIL no checkout"; exit 1; }
 

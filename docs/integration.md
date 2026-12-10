@@ -49,9 +49,11 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
   Costs come from the last run's measurements (`<warm>.times`, appended by every run) and else from
   scripts/intgate-costs.txt, which also gives a job's least GPU memory (dinovol_vit's train step does not fit 16 GB: it
   needs a pod). A job no host can run is reported "not run", and the gate fails.
-- **Locks:** a host's prep takes it for its run (flock -n on its lock file, then an owner file); every job takes the lock
-  for its time and runs only while its run owns the host. A relaunched gate, or a second one, gets "host busy" instead of
-  doubling up (the ultra batch's duplicate waiters: 20 min and false OOMs).
+- **Locks:** a host's prep takes it for its run (its lock file free and no live run in its owner file, then the owner
+  file), every job takes the lock for its time and runs only while its run owns the host, and the run gives the host up
+  when its queue is done. A relaunched gate, or a second one, waits for the host (`LOCKWAIT` s, default 3600, then "host
+  busy") instead of doubling up (the ultra batch's duplicate waiters: 20 min and false OOMs); a dead run's ownership is
+  stale (its intgate.sh gone, or 4 h without a job on a remote host). No wrapper loops around the gate are needed.
 - **Output:** `WORK/time.log` (`step|host|start|end|exit|note`, epoch s: prep, seeding, build, every job),
   `WORK/jobs/<job>.out`, the logs on the host (`out/<job>/`), and `WORK/summary.txt`: every job's host, result, wall and
   predicted seconds, each host's busy and idle time, the wall time, PASS / FAIL. Exit 0 on PASS.
