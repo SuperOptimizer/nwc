@@ -254,8 +254,7 @@ measurement, per graph; the search itself costs 25-35 s once (plus compiling the
 chaotic random-label training (f32 itself jumps to 2.28 at step 6), not the format: over the 4 reproducible steps fp8 is
 within 8.4e-5.
 
-Precision by default (`NWC_PREC=auto`, prec.c's table and rules; opt-in until the bf16 direct conv's outputs past 306M elements
-are right (conv_wide_gpu), then the GPU's default with `NWC_PREC` unset, which `NWC_PREC_DEFAULT=auto` tries now). `NWC_ACT` set,
+Precision by default (`NWC_PREC=auto`, prec.c's table and rules): the GPU's default with `NWC_PREC` unset. `NWC_ACT` set,
 or `NWC_GEMM` f32 / tf32, is never auto. Every step runs at `NWC_GEMM=bf16` with each site's format from a table of calibrated nets (`src/prectab.inc`, version
 1; `NWC_PREC_TABLE=file` is read before it). A line is `name mode signature sites choice`; the signature hashes the step's
 graph's structure: every node's op, type, rank and inputs (by distance back), a parameter's shape, a conv's geometry, the
