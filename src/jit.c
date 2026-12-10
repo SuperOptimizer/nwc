@@ -1959,6 +1959,12 @@ static const char *kc_fin(const char *name)   /* <name>_f, interned */
     snprintf(b, sizeof b, "%s_f", name);
     return kc_intern(b);
 }
+static const char *kc_pre(const char *name)   /* <name>_p likewise (a kernel before it) */
+{
+    char b[48];
+    snprintf(b, sizeof b, "%s_p", name);
+    return kc_intern(b);
+}
 
 /* each kernel's text emitted and renamed (nwc_kcanon), side by side: the emitters keep no state but idempotent lazy
    lookups (0.6 s of a warm ink3d run on one core) */
@@ -2497,8 +2503,11 @@ static void plan_gpu(jprog *p)
             work = 0;
         } else if (k->kind == K_ATTN && (nwc_attn_tc(k) || nwc_attn_simt(k))) {
             nwc_attn_grid(k, l->grid, l->block, &l->shm);
-            if (k->part) {   /* (dq in fixed point, its sums and flags cleared; k<i>_f converts: attn_cu.c attn_fin) */
-                l->zero = k->part - 1, l->zbytes = (size_t)p->slot[k->part - 1].numel * sizeof(float);
+            if (k->part) {   /* (the backward v3: its sums, flags and maxima cleared, k<i>_p, k<i>, k<i>_f: attn_cu.c emit_bwd3) */
+                l->zero = k->part - 1;
+                nwc_attn_part_bytes(k, &l->zbytes);
+                l->pname = p->kn ? kc_pre(p->kn[i]) : kc_pre(kname(i)), l->pblock[0] = 256, l->pblock[1] = l->pblock[2] = 1;
+                nwc_attn_prep_grid(k, l->pgrid);
                 l->fname = p->kn ? kc_fin(p->kn[i]) : kfname(i), l->fgrid[0] = (unsigned)((k->dc[0] * k->dc[1] * k->dc[3] + 255) / 256);
                 l->fgrid[1] = l->fgrid[2] = 1, l->fblock[0] = 256, l->fblock[1] = l->fblock[2] = 1;
             } else if (nwc_attn_zero(k) == 2) l->zero = k->out;   /* (dq added by float atomics) */
@@ -2550,6 +2559,10 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
     const kern *k = &p->k[i];   /* (then its sizes: emit.c lift_on) */
     if (l->ns + k->npv > 512) nwc_fail("launch %s: %d arguments", l->name, l->ns + k->npv);
     for (int j = 0; j < k->npv; j++) args[l->ns + j] = (void *)&k->pv[j];
+    if (l->pname) {   /* (its preparation: attn_cu.c attn_prep) */
+        const int e0 = __mcuda_launch(p->kmod[i], l->pname, l->pgrid, l->pblock, 0, stream, args);
+        if (e0) nwc_fail("launch %s: CUDA error %d (%s)", l->pname, e0, cudaGetErrorString((cudaError_t)e0));
+    }
     const int e = __mcuda_launch(p->kmod[i], l->name, l->grid, l->block, l->shm, stream, args);
     {   /* NWC_KDUMP=name: that kernel's launch on stderr (grid, block, shared bytes, each argument's buffer bytes), once -
            what a stand-alone run of its cubin needs (microc's SASS work) */
@@ -2560,7 +2573,7 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
             kdone = 1;
             fprintf(stderr, "KDUMP %s grid %u %u %u block %u %u %u shm %zu args %d", l->name, l->grid[0], l->grid[1], l->grid[2], l->block[0], l->block[1], l->block[2], l->shm, l->ns);
             for (int s = 0; s < l->ns; s++) fprintf(stderr, " %zu", nwc_slot_bytes(&p->slot[l->sl[s]]));
-            fprintf(stderr, "%s%s\n", l->fname ? " fin " : "", l->fname ? l->fname : "");
+            fprintf(stderr, "%s%s%s%s\n", l->fname ? " fin " : "", l->fname ? l->fname : "", l->pname ? " pre " : "", l->pname ? l->pname : "");
         }
     }
     if (!e && l->fname) {   /* (its finish: conv_cu.c stats_fin, emit.c emit_cu_gemm_fin) */

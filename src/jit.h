@@ -187,6 +187,8 @@ typedef struct glaunch {
     size_t zbytes;
     const char *fname;       /* a kernel to run after it on the same buffers (conv_cu.c stats_fin, emit.c emit_cu_gemm_fin), or null */
     unsigned fgrid[3], fblock[3];   /* its launch shape */
+    const char *pname;       /* a kernel to run before it (after the clearing) on the same buffers (attn_cu.c attn_prep), or null */
+    unsigned pgrid[3], pblock[3];
 } glaunch;
 /* plan.c: a copy between the arena and host memory before kernel `at` (dir 0 down, 1 up) */
 typedef struct { int at, dir, slot; size_t hoff, bytes; } jxfer;
@@ -293,7 +295,9 @@ int nwc_attn_tc(const kern *);                                  /* 0: the scalar
 int nwc_attn_simt(const kern *);                                /* the f32 tiled forward (attn_cu.c) */
 int nwc_attn_fa2(int64_t D, int64_t Dv);                       /* the backward with rowsum(dO o) an input, dq by atomics */
 int nwc_attn_zero(const kern *);                                /* its mode: 2 float atomics (its output zeroed before it), 3 fixed point */
-int nwc_attn_fixed(const kern *);                               /* its dq in fixed point (k->part; k<i>_f converts) */
+int nwc_attn_fixed(const kern *);                               /* the backward v3: k<i>_p, k<i>, k<i>_f on k->part (attn_cu.c emit_bwd3) */
+size_t nwc_attn_part_bytes(const kern *, size_t *zb);           /* its scratch bytes, the first zb of them cleared */
+void nwc_attn_prep_grid(const kern *, unsigned g[3]);           /* k<i>_p's grid (256 threads a block) */
 int nwc_attn_f8(const kern *);                                  /* the fp8 forward kernel */
 char *nwc_emit_cu_attn(const jprog *, int ki);
 void nwc_attn_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem);
