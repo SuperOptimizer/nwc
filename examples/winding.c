@@ -32,12 +32,19 @@
        --discover N   the sheets from discover_windings_in_cube on this run's own encoder outputs (at most N, 0 its default)
        --full-loss    train with the whole surface_decoder_loss (curvature weights, tail, closest point, partial-GT masks,
                       overhang, grid regularisation, winding consistency) instead of its vertex and validity terms */
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
+#include <zstd.h>
 #include "nt.h"
 #include "nt_data.h"
 
@@ -1177,8 +1184,371 @@ static double now(void)
     return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
 }
 
+/* ---- volume: the encoder's dense heads over a whole scan (stage 1 of running the model on the corpus) ----
+   Cubes of SIDE (192) at a stride of CORE (160): each cube's centre CORE^3 is kept (a margin of 16 voxels each side: the
+   cube's standardisation and attention are its own, so its borders see less context) and is exactly one chunk of every
+   output array, so a cube is written once, without reading back, and a finished chunk is never touched again. A cube is
+   run when the scan's coarse level (the mask) has a nonzero voxel within its input. Outputs, an OME-zarr (v0.4, zarr v2,
+   zstd) group of four images:
+     band/0       u8   [Z][Y][X]          round(255 sigmoid(band logit))
+     normal/0     i8   [3][Z/2][Y/2][X/2] round(127 n), n (z y x) the 2^3 mean of the unit normal, normalised
+     phase/0      u8   [Z/2][Y/2][X/2]    round(16 (phi + 4)), phi the 2^3 mean of the phase head (phi = v / 16 - 4)
+     embedding/0  i8   [32][Z/8][Y/8][X/8] round(127 e), e the 8^3 mean of the unit embedding, normalised
+   A chunk no cube wrote reads as 0 (band 0: no sheet). OUT/cubes.txt is the run's cube list, OUT/done.txt the cubes
+   written (appended after their chunks are renamed into place): a run killed and started again skips them.
+     build/examples/winding volume CKPT.pt --zarr SCAN.zarr/0 --mask SCAN.zarr/5 --out OUT.zarr
+       [--box Z Y X D H W] (voxels) [--limit N] [--lock FILE --hold S] [--dump DIR] [--um U] */
+enum { VCORE = 160, VQ = 4 };
+typedef struct {
+    int64_t c[3];   /* cube index */
+    int st;         /* 0 free, 1 read, 2 computed */
+    uint8_t *ct;
+    float *band, *nrm, *pha, *emb;
+} vslot;
+static struct {
+    nt_arr *a;
+    int64_t (*cubes)[3];
+    int64_t n, next_read, next_write;
+    vslot s[VQ];
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    const char *out, *dump;
+    FILE *done;
+    int64_t bytes[4], wrote;
+    int failed;
+} VV = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+
+static void vwait(vslot *s, int st)
+{
+    pthread_mutex_lock(&VV.mu);
+    while (s->st != st && !VV.failed) pthread_cond_wait(&VV.cv, &VV.mu);
+    pthread_mutex_unlock(&VV.mu);
+}
+static void vset(vslot *s, int st)
+{
+    pthread_mutex_lock(&VV.mu);
+    s->st = st;
+    pthread_cond_broadcast(&VV.cv);
+    pthread_mutex_unlock(&VV.mu);
+}
+static void *vreader(void *arg)
+{
+    (void)arg;
+    const int64_t m = (SIDE - VCORE) / 2;
+    for (int64_t k = 0; k < VV.n && !VV.failed; k++) {
+        vslot *s = &VV.s[k % VQ];
+        vwait(s, 0);
+        memcpy(s->c, VV.cubes[k], sizeof s->c);
+        const int64_t crop[6] = {s->c[0] * VCORE - m, s->c[1] * VCORE - m, s->c[2] * VCORE - m, SIDE, SIDE, SIDE};
+        if (nt_arr_read(VV.a, crop, NT_D_U8, s->ct)) { fprintf(stderr, "winding: read: %s\n", nt_data_error()), VV.failed = 1; break; }
+        vset(s, 1);
+    }
+    return nullptr;
+}
+static int mkdirs(const char *p)
+{
+    char b[1024];
+    snprintf(b, sizeof b, "%s", p);
+    for (char *q = b + 1; *q; q++)
+        if (*q == '/') *q = 0, mkdir(b, 0775), *q = '/';
+    return mkdir(b, 0775) && errno != EEXIST ? -1 : 0;
+}
+static void wfile(const char *path, const void *d, size_t n)
+{
+    char t[1100];
+    snprintf(t, sizeof t, "%s.tmp", path);
+    FILE *f = fopen(t, "wb");
+    if (!f || fwrite(d, 1, n, f) != n || fclose(f)) { fprintf(stderr, "winding: cannot write %s\n", t), VV.failed = 1; return; }
+    if (rename(t, path)) fprintf(stderr, "winding: cannot rename %s\n", t), VV.failed = 1;
+}
+/* one chunk: quantised to 1-byte values (q(v)), zstd */
+static int64_t wchunk(const char *arr, const char *key, const float *v, int64_t n, int sgn, double scale, double shift)
+{
+    uint8_t *q = malloc((size_t)n);
+    for (int64_t i = 0; i < n; i++) {
+        double x = rint((v[i] + shift) * scale);
+        if (sgn) x = x < -127 ? -127 : x > 127 ? 127 : x, q[i] = (uint8_t)(int8_t)x;
+        else q[i] = (uint8_t)(x < 0 ? 0 : x > 255 ? 255 : x);
+    }
+    const size_t cap = ZSTD_compressBound((size_t)n);
+    void *z = malloc(cap);
+    const size_t zn = ZSTD_compress(z, cap, q, (size_t)n, 3);
+    char p[1024];
+    snprintf(p, sizeof p, "%s/%s/0/%s", VV.out, arr, key);
+    if (ZSTD_isError(zn)) fprintf(stderr, "winding: zstd: %s\n", ZSTD_getErrorName(zn)), VV.failed = 1;
+    else wfile(p, z, zn);
+    free(q), free(z);
+    return (int64_t)zn;
+}
+static void *vwriter(void *arg)
+{
+    (void)arg;
+    const int64_t C = VCORE, C2 = C / 2, C8 = C / 8;
+    for (int64_t k = 0; k < VV.n && !VV.failed; k++) {
+        vslot *s = &VV.s[k % VQ];
+        vwait(s, 2);
+        if (VV.failed) break;
+        char key[96];
+        snprintf(key, sizeof key, "%lld.%lld.%lld", (long long)s->c[0], (long long)s->c[1], (long long)s->c[2]);
+        VV.bytes[0] += wchunk("band", key, s->band, C * C * C, 0, 255, 0);
+        char ck[100];
+        snprintf(ck, sizeof ck, "0.%s", key);
+        VV.bytes[1] += wchunk("normal", ck, s->nrm, 3 * C2 * C2 * C2, 1, 127, 0);
+        VV.bytes[2] += wchunk("phase", key, s->pha, C2 * C2 * C2, 0, 16, 4);
+        VV.bytes[3] += wchunk("embedding", ck, s->emb, EDIM * C8 * C8 * C8, 1, 127, 0);
+        if (VV.dump) {   /* the floats and the cube's input, for comparisons */
+            char d[1024];
+            snprintf(d, sizeof d, "%s/%s", VV.dump, key);
+            mkdirs(d);
+            writef(d, "band.f32", s->band, C * C * C), writef(d, "normal.f32", s->nrm, 3 * C2 * C2 * C2);
+            writef(d, "phase.f32", s->pha, C2 * C2 * C2), writef(d, "embedding.f32", s->emb, EDIM * C8 * C8 * C8);
+            char p[1100];
+            snprintf(p, sizeof p, "%s/ct.u8", d);
+            wfile(p, s->ct, (size_t)SIDE * SIDE * SIDE);
+        }
+        if (!VV.failed) fprintf(VV.done, "%s\n", key), fflush(VV.done), fsync(fileno(VV.done)), VV.wrote++;
+        vset(s, 0);
+    }
+    return nullptr;
+}
+static void wmeta(const char *name, const char *dtype, int ch, const int64_t *shape, int f, double um)
+{
+    char d[1024], p[1100], b[4096];
+    snprintf(d, sizeof d, "%s/%s/0", VV.out, name);
+    mkdirs(d);
+    const int64_t c = VCORE / f;
+    if (ch) snprintf(b, sizeof b, "{\"zarr_format\": 2, \"shape\": [%d, %lld, %lld, %lld], \"chunks\": [%d, %lld, %lld, %lld], \"dtype\": \"%s\", "
+                                  "\"compressor\": {\"id\": \"zstd\", \"level\": 3}, \"fill_value\": 0, \"order\": \"C\", \"filters\": null, \"dimension_separator\": \".\"}\n",
+                     ch, (long long)((shape[0] + f - 1) / f), (long long)((shape[1] + f - 1) / f), (long long)((shape[2] + f - 1) / f), ch, (long long)c, (long long)c, (long long)c, dtype);
+    else snprintf(b, sizeof b, "{\"zarr_format\": 2, \"shape\": [%lld, %lld, %lld], \"chunks\": [%lld, %lld, %lld], \"dtype\": \"%s\", "
+                               "\"compressor\": {\"id\": \"zstd\", \"level\": 3}, \"fill_value\": 0, \"order\": \"C\", \"filters\": null, \"dimension_separator\": \".\"}\n",
+                  (long long)((shape[0] + f - 1) / f), (long long)((shape[1] + f - 1) / f), (long long)((shape[2] + f - 1) / f), (long long)c, (long long)c, (long long)c, dtype);
+    snprintf(p, sizeof p, "%s/.zarray", d), wfile(p, b, strlen(b));
+    snprintf(d, sizeof d, "%s/%s", VV.out, name);
+    snprintf(p, sizeof p, "%s/.zgroup", d), wfile(p, "{\"zarr_format\": 2}\n", 18);
+    const double sc = um * f;
+    snprintf(b, sizeof b, "{\"multiscales\": [{\"version\": \"0.4\", \"name\": \"%s\", \"axes\": [%s{\"name\": \"z\", \"type\": \"space\", \"unit\": \"micrometer\"}, "
+                          "{\"name\": \"y\", \"type\": \"space\", \"unit\": \"micrometer\"}, {\"name\": \"x\", \"type\": \"space\", \"unit\": \"micrometer\"}], "
+                          "\"datasets\": [{\"path\": \"0\", \"coordinateTransformations\": [{\"type\": \"scale\", \"scale\": [%s%g, %g, %g]}]}]}]}\n",
+             name, ch ? "{\"name\": \"c\", \"type\": \"channel\"}, " : "", ch ? "1, " : "", sc, sc, sc);
+    snprintf(p, sizeof p, "%s/.zattrs", d), wfile(p, b, strlen(b));
+}
+
+/* the GPU's gate lock (scripts/intgate-host.sh): taken only while no live gate run owns the GPU, given up every --hold s */
+static int vlock_take(const char *path)
+{
+    for (;;) {
+        const int fd = open(path, O_WRONLY | O_CREAT, 0666);
+        if (fd < 0) return -1;
+        flock(fd, LOCK_EX);
+        char o[256] = "", op[1100], pp[64], cmd[4096];
+        snprintf(op, sizeof op, "%s.owner", path);
+        FILE *f = fopen(op, "r");
+        if (f) { if (!fgets(o, sizeof o, f)) o[0] = 0; fclose(f); }
+        o[strcspn(o, "\n")] = 0;
+        int live = 0;
+        if (o[0]) {
+            const char *d = strrchr(o, '-');
+            snprintf(pp, sizeof pp, "/proc/%s/cmdline", d ? d + 1 : "0");
+            f = fopen(pp, "r");
+            if (f) {
+                const size_t n = fread(cmd, 1, sizeof cmd - 1, f);
+                fclose(f);
+                for (size_t i = 0; i < n; i++) cmd[i] = cmd[i] ? cmd[i] : ' ';
+                cmd[n] = 0;
+                live = strstr(cmd, "intgate") != nullptr;
+            }
+        }
+        if (!live) return fd;
+        close(fd);
+        sleep(15);
+    }
+}
+
+static int volume_main(int argc, char **argv)
+{
+    const char *ckpt = argv[2], *zarr = nullptr, *mask = nullptr, *lock = nullptr;
+    int64_t box[6] = {0, 0, 0, 0, 0, 0}, limit = -1;
+    double hold = 600, um = 0;
+    for (int i = 3; i < argc; i++) {
+        if (!strcmp(argv[i], "--zarr") && i + 1 < argc) zarr = argv[++i];
+        else if (!strcmp(argv[i], "--mask") && i + 1 < argc) mask = argv[++i];
+        else if (!strcmp(argv[i], "--out") && i + 1 < argc) VV.out = argv[++i];
+        else if (!strcmp(argv[i], "--box") && i + 6 < argc) for (int a = 0; a < 6; a++) box[a] = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--limit") && i + 1 < argc) limit = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--lock") && i + 1 < argc) lock = argv[++i];
+        else if (!strcmp(argv[i], "--hold") && i + 1 < argc) hold = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--dump") && i + 1 < argc) VV.dump = argv[++i];
+        else if (!strcmp(argv[i], "--um") && i + 1 < argc) um = atof(argv[++i]);
+        else { fprintf(stderr, "winding: unknown option %s\n", argv[i]); return 2; }
+    }
+    if (!zarr || !VV.out) { fprintf(stderr, "usage: winding volume CKPT.pt --zarr SCAN/0 --mask SCAN/5 --out OUT.zarr [--box Z Y X D H W] [--limit N] [--lock F --hold S] [--dump DIR] [--um U]\n"); return 2; }
+    if (um <= 0) {   /* the voxel size from a name like ...-9.362um-... */
+        for (const char *p = zarr; *p; p++)
+            if (p[0] == 'u' && p[1] == 'm' && p > zarr && (p[-1] >= '0' && p[-1] <= '9')) {
+                const char *q = p;
+                while (q > zarr && ((q[-1] >= '0' && q[-1] <= '9') || q[-1] == '.')) q--;
+                um = atof(q);
+            }
+        if (um <= 0) um = 1;
+    }
+    VV.a = nt_arr_open(zarr);
+    if (!VV.a) { fprintf(stderr, "winding: %s: %s\n", zarr, nt_data_error()); return 1; }
+    int64_t sh[3], g[3];
+    nt_arr_shape(VV.a, sh);
+    for (int a = 0; a < 3; a++) g[a] = (sh[a] + VCORE - 1) / VCORE;
+    if (!box[3]) box[3] = sh[0], box[4] = sh[1], box[5] = sh[2];
+    /* the mask: the coarse level, whole */
+    uint8_t *mk = nullptr;
+    int64_t ms[3] = {0, 0, 0};
+    double mf[3] = {1, 1, 1};
+    if (mask) {
+        nt_arr *m = nt_arr_open(mask);
+        if (!m) { fprintf(stderr, "winding: %s: %s\n", mask, nt_data_error()); return 1; }
+        nt_arr_shape(m, ms);
+        mk = malloc((size_t)(ms[0] * ms[1] * ms[2]));
+        if (nt_arr_read(m, (int64_t[]){0, 0, 0, ms[0], ms[1], ms[2]}, NT_D_U8, mk)) { fprintf(stderr, "winding: %s: %s\n", mask, nt_data_error()); return 1; }
+        nt_arr_close(m);
+        for (int a = 0; a < 3; a++) mf[a] = (double)sh[a] / (double)ms[a];
+    }
+    /* the cube list: OUT/cubes.txt, else made (cubes whose core meets the box and whose input has a masked-in voxel) */
+    mkdirs(VV.out);
+    char p[1100];
+    snprintf(p, sizeof p, "%s/cubes.txt", VV.out);
+    FILE *f = fopen(p, "r");
+    int64_t cap = 1024, n = 0, all = 0;
+    VV.cubes = malloc(sizeof *VV.cubes * (size_t)cap);
+    if (f) {
+        long long z, y, x;
+        while (fscanf(f, "%lld %lld %lld", &z, &y, &x) == 3) {
+            if (n == cap) cap *= 2, VV.cubes = realloc(VV.cubes, sizeof *VV.cubes * (size_t)cap);
+            VV.cubes[n][0] = z, VV.cubes[n][1] = y, VV.cubes[n][2] = x, n++;
+        }
+        fclose(f);
+    } else {
+        const int64_t m = (SIDE - VCORE) / 2;
+        for (int64_t z = 0; z < g[0]; z++)
+            for (int64_t y = 0; y < g[1]; y++)
+                for (int64_t x = 0; x < g[2]; x++) {
+                    const int64_t c[3] = {z, y, x};
+                    int in = 1;
+                    for (int a = 0; a < 3; a++) in &= c[a] * VCORE < box[a] + box[a + 3] && (c[a] + 1) * VCORE > box[a];
+                    if (!in) continue;
+                    all++;
+                    int occ = !mk;
+                    if (mk) {
+                        int64_t lo[3], hi[3];
+                        for (int a = 0; a < 3; a++) {
+                            lo[a] = (int64_t)floor((double)(c[a] * VCORE - m) / mf[a]), hi[a] = (int64_t)ceil((double)(c[a] * VCORE - m + SIDE) / mf[a]);
+                            lo[a] = lo[a] < 0 ? 0 : lo[a], hi[a] = hi[a] > ms[a] ? ms[a] : hi[a];
+                        }
+                        for (int64_t i = lo[0]; i < hi[0] && !occ; i++)
+                            for (int64_t j = lo[1]; j < hi[1] && !occ; j++)
+                                for (int64_t k = lo[2]; k < hi[2] && !occ; k++) occ = mk[(i * ms[1] + j) * ms[2] + k] != 0;
+                    }
+                    if (!occ) continue;
+                    if (n == cap) cap *= 2, VV.cubes = realloc(VV.cubes, sizeof *VV.cubes * (size_t)cap);
+                    memcpy(VV.cubes[n++], c, sizeof c);
+                }
+        f = fopen(p, "w");
+        for (int64_t i = 0; i < n; i++) fprintf(f, "%lld %lld %lld\n", (long long)VV.cubes[i][0], (long long)VV.cubes[i][1], (long long)VV.cubes[i][2]);
+        fclose(f);
+        printf("winding: %lld of %lld cubes in the box are masked in\n", (long long)n, (long long)all);
+    }
+    /* less the done ones */
+    snprintf(p, sizeof p, "%s/done.txt", VV.out);
+    f = fopen(p, "r");
+    int64_t ndone = 0;
+    if (f) {
+        char line[128];
+        int64_t (*dn)[3] = malloc(sizeof *dn * (size_t)(n + 1));
+        long long z, y, x;
+        while (fgets(line, sizeof line, f))
+            if (sscanf(line, "%lld.%lld.%lld", &z, &y, &x) == 3 && ndone < n) dn[ndone][0] = z, dn[ndone][1] = y, dn[ndone][2] = x, ndone++;
+        fclose(f);
+        int64_t k = 0;
+        for (int64_t i = 0; i < n; i++) {
+            int d = 0;
+            for (int64_t j = 0; j < ndone && !d; j++) d = !memcmp(dn[j], VV.cubes[i], sizeof dn[j]);   /* (fine for the pilot's lists) */
+            if (!d) memcpy(VV.cubes[k++], VV.cubes[i], sizeof VV.cubes[i]);
+        }
+        free(dn);
+        n = k;
+    }
+    VV.n = limit >= 0 && limit < n ? limit : n;
+    printf("winding: %s (%lld x %lld x %lld, %g um): %lld cubes to run (%lld done before)\n", zarr, (long long)sh[0], (long long)sh[1], (long long)sh[2], um,
+           (long long)VV.n, (long long)ndone);
+    wmeta("band", "|u1", 0, sh, 1, um), wmeta("normal", "|i1", 3, sh, 2, um), wmeta("phase", "|u1", 0, sh, 2, um), wmeta("embedding", "|i1", EDIM, sh, 8, um);
+    snprintf(p, sizeof p, "%s/.zgroup", VV.out), wfile(p, "{\"zarr_format\": 2}\n", 18);
+    snprintf(p, sizeof p, "%s/done.txt", VV.out);
+    VV.done = fopen(p, "a");
+    if (!VV.done || !VV.n) return VV.done ? 0 : 1;
+
+    /* the parameters (a dry build of encode and decode), the checkpoint */
+    float *zero = calloc((size_t)SIDE * SIDE * SIDE, sizeof(float));
+    nt_step_begin();
+    {
+        enc_t e = encode(fin(5, (int64_t[]){1, 1, SIDE, SIDE, SIDE}, zero));
+        float sh0[45] = {96, 96, 96, 0, 1, 0, -1, 0, 0, 0, 0, 1};
+        decode(&e, fin(2, (int64_t[]){1, 3}, sh0), fin(3, (int64_t[]){1, 3, 3}, sh0 + 3), fin(1, (int64_t[]){1}, sh0 + 12), fin(2, (int64_t[]){1, EDIM}, sh0 + 13));
+    }
+    nt_step_end();
+    free(zero);
+    if (nt_load_pt(ckpt, "model", nullptr) <= 0) { fprintf(stderr, "winding: cannot load %s\n", ckpt); return 1; }
+    const int64_t C = VCORE, C2 = C / 2, C8 = C / 8, m = (SIDE - C) / 2;
+    for (int i = 0; i < VQ; i++) {
+        VV.s[i].ct = malloc((size_t)SIDE * SIDE * SIDE);
+        VV.s[i].band = malloc(4 * (size_t)(C * C * C)), VV.s[i].nrm = malloc(12 * (size_t)(C2 * C2 * C2));
+        VV.s[i].pha = malloc(4 * (size_t)(C2 * C2 * C2)), VV.s[i].emb = malloc(4 * (size_t)(EDIM * C8 * C8 * C8));
+    }
+    pthread_t rt, wt;
+    pthread_create(&rt, nullptr, vreader, nullptr), pthread_create(&wt, nullptr, vwriter, nullptr);
+    int lfd = -1;
+    double t0 = now(), held = 0, gpu = 0, first = 0;
+    for (int64_t k = 0; k < VV.n && !VV.failed; k++) {
+        if (lock && lfd >= 0 && now() - held > hold) {   /* (the GPU free for a waiting gate: the arena too) */
+            nwc_jit_reset(), close(lfd), lfd = -1, sleep(20);
+        }
+        if (lock && lfd < 0) lfd = vlock_take(lock), held = now();
+        vslot *s = &VV.s[k % VQ];
+        vwait(s, 1);
+        if (VV.failed) break;
+        const double ts = now();
+        nt_step_begin();
+        nt x = nt_cast(nt_input(NT_U8, 5, (int64_t[]){1, 1, SIDE, SIDE, SIDE}, s->ct), NT_F32);
+        enc_t e = encode(x);
+        nt band = sl(sl(sl(e.band_p, 2, m, m + C), 3, m, m + C), 4, m, m + C);
+        nt nrm = l2norm(pool(e.normal_zyx, 2, 0), 1);
+        nrm = sl(sl(sl(nrm, 2, m / 2, m / 2 + C2), 3, m / 2, m / 2 + C2), 4, m / 2, m / 2 + C2);
+        nt pha = pool(e.phase, 2, 0);
+        pha = sl(sl(sl(pha, 2, m / 2, m / 2 + C2), 3, m / 2, m / 2 + C2), 4, m / 2, m / 2 + C2);
+        nt emb = l2norm(pool(e.embedding, 8, 0), 1);
+        emb = sl(sl(sl(emb, 2, m / 8, m / 8 + C8), 3, m / 8, m / 8 + C8), 4, m / 8, m / 8 + C8);
+        nt_out(band, s->band), nt_out(nrm, s->nrm), nt_out(pha, s->pha), nt_out(emb, s->emb);
+        nt_step_end();
+        const double dt = now() - ts;
+        if (k == 0) first = dt;
+        else gpu += dt;
+        vset(s, 2);
+        if (k % 50 == 0 || k == VV.n - 1)
+            printf("winding: cube %lld / %lld (%lld %lld %lld): %.0f ms; %.2f cubes/s after the first; out %.1f MB\n", (long long)k + 1, (long long)VV.n, (long long)s->c[0],
+                   (long long)s->c[1], (long long)s->c[2], 1e3 * dt, k ? (double)k / (now() - t0 - first) : 0.0,
+                   (double)(VV.bytes[0] + VV.bytes[1] + VV.bytes[2] + VV.bytes[3]) / 1e6), fflush(stdout);
+    }
+    pthread_join(rt, nullptr), pthread_join(wt, nullptr);
+    if (lfd >= 0) close(lfd);
+    const double wall = now() - t0;
+    printf("winding: %lld cubes in %.1f s (first %.1f s): %.3f cubes/s, GPU step %.0f ms mean; written band %.1f MB, normal %.1f MB, phase %.1f MB, embedding %.1f MB "
+           "(%.3f bytes per kept voxel)\n", (long long)VV.wrote, wall, first, VV.wrote > 1 ? (double)(VV.wrote - 1) / (wall - first) : 0.0,
+           VV.wrote > 1 ? 1e3 * gpu / (double)(VV.wrote - 1) : 0.0, VV.bytes[0] / 1e6, VV.bytes[1] / 1e6, VV.bytes[2] / 1e6, VV.bytes[3] / 1e6,
+           (double)(VV.bytes[0] + VV.bytes[1] + VV.bytes[2] + VV.bytes[3]) / ((double)(VV.wrote ? VV.wrote : 1) * C * C * C));
+    fclose(VV.done);
+    return VV.failed;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc >= 3 && !strcmp(argv[1], "volume")) return volume_main(argc, argv);
     if (argc < 3) {
         fprintf(stderr, "usage: winding infer|train CKPT.pt [--ref DIR] [--zarr PATH --zyx Z Y X] [--weights model|ema] [--steps N] [--out DIR] [--bench N]\n");
         return 2;
