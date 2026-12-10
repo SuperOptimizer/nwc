@@ -1471,7 +1471,7 @@ static void attn_kernel(lw *L, nt_node *t)
     /* the fp8 forward: NWC_ATTN_FP8=1, or by default under NWC_ACT=fp8 (NWC_ATTN_FP8=0: bf16) */
     const char *a8 = getenv("NWC_ATTN_FP8");
     const char *act = getenv("NWC_ACT");
-    const int f8 = bwd ? 0 : a8 && *a8 ? 2 * !strcmp(a8, "1") : act && !strcmp(act, "fp8") && !nwc_prec_on();   /* (NWC_PREC: the softmax stays bf16) */
+    const int f8 = bwd ? 0 : a8 && *a8 ? 2 * !strcmp(a8, "1") : nwc_prec_on() ? f->a[4] > 0 && f->a[5] == 1 : act && !strcmp(act, "fp8");   /* (NWC_PREC: the site's choice, prec.c) */
     const int64_t dc[9] = {B, Sq, Sk, D, Dv, f->a[0], f->a[1], bwd, f8};
     memcpy(k->dc, dc, sizeof dc);
     const int64_t ext[5] = {B, Sq, Sk, D, Dv};

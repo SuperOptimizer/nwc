@@ -137,6 +137,7 @@ enum { NWC_W_DEF, NWC_W_BF16, NWC_W_F32, NWC_W_E4M3 };
 int nwc_prec_on(void);
 int nwc_prec_auto(void);
 uint64_t nwc_dev_key(void);   /* the GPU's class: its name and SM count hashed (the tuner's shipped picks, the precision table) */
+int nwc_wg_mx_ok(const nt_node *wgrad);   /* graph.c: an OP_CONV_BWD_WEIGHT the block-scaled mma may run (NWC_PREC's sites decide it) */
 double nwc_gemm_eps(void);   /* tests: the GPU GEMM operands' rounding unit in this mode (bf16 2^-8, tf32 2^-11, f32 0) */   /* NWC_PREC=auto, or unset on the GPU with NWC_ACT unset and NWC_GEMM unset or bf16: the table / rules */
 /* the step's graph with each site's format (searched, or cached per graph key); the roots to run (malloc'd) */
 nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets);

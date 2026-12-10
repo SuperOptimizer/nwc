@@ -1001,17 +1001,25 @@ nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w)
    NWC_ACT_SR (a 16-bit uniform per value, from the hash of its block and value / 4), x as three views shifted by the x taps,
    nearest (conv_cu.c emit_wgq_*). Where the GPU runs it (NWC_GEMM=bf16, sm_120a); the reference emulates it (ref.c wg_mx) on
    the GPU's graphs, or anywhere under NWC_WG_MX=1 (the tests); NWC_WG_MX=0: off. Returns the format (0: none) */
+/* (a weight gradient of these conv geometry, weight shape ws, input x, gradient g: 1 where it may run on the block-scaled mma) */
+static int wg_mx_ok(const int64_t *cv, const int64_t *ws, const nt_node *x, const nt_node *g)
+{
+    const char *m = getenv("NWC_WG_MX"), *gm = getenv("NWC_GEMM"), *nd = getenv("NWC_NO_DCONV");
+    if ((m && !strcmp(m, "0")) || cv[10] != 3 || cv[9] != 1 || x->rank != 5) return 0;
+    for (int i = 0; i < 3; i++)
+        if (cv[i] != 1 || cv[3 + i] != 1 || cv[6 + i] != 1 || ws[2 + i] != 3) return 0;
+    if (x->shape[1] % 32 || g->shape[1] % 32 || x->shape[4] < 32) return 0;
+    if (m && !strcmp(m, "1")) return 1;
+    return nwc_backend() == BK_GPU && gm && !strcmp(gm, "bf16") && !(nd && strcmp(nd, "0")) && nwc_gpu_has(GPU_MXMMA);
+}
+/* NWC_PREC (search, auto): a site's choice decides it (prec.c apply: the weight site 4 or 8 with its input stored MX) */
+int nwc_wg_mx_ok(const nt_node *t) { return t->op == OP_CONV_BWD_WEIGHT && wg_mx_ok(t->cv, t->shape, t->in[0], t->in[1]); }
 static int wg_mx(const nt_node *f, const nt_node *x, const nt_node *g)
 {
-    const char *e = getenv("NWC_ACT"), *m = getenv("NWC_WG_MX"), *gm = getenv("NWC_GEMM"), *nd = getenv("NWC_NO_DCONV");
-    if (!e || nwc_prec_on() || (m && !strcmp(m, "0"))) return 0;
+    const char *e = getenv("NWC_ACT");
+    if (!e || nwc_prec_on()) return 0;
     const int fmt = !strcmp(e, "mx4") ? NT_FMT_MX4 : !strcmp(e, "fp8") ? NT_FMT_MX8 : 0;
-    if (!fmt || f->cv[10] != 3 || f->cv[9] != 1 || x->rank != 5) return 0;
-    for (int i = 0; i < 3; i++)
-        if (f->cv[i] != 1 || f->cv[3 + i] != 1 || f->cv[6 + i] != 1 || f->in[1]->shape[2 + i] != 3) return 0;
-    if (x->shape[1] % 32 || g->shape[1] % 32 || x->shape[4] < 32) return 0;
-    if (m && !strcmp(m, "1")) return fmt;
-    return nwc_backend() == BK_GPU && gm && !strcmp(gm, "bf16") && !(nd && strcmp(nd, "0")) && nwc_gpu_has(GPU_MXMMA) ? fmt : 0;
+    return fmt && wg_mx_ok(f->cv, f->in[1]->shape, x, g) ? fmt : 0;
 }
 nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g)
 {
@@ -1068,6 +1076,7 @@ nt nwc_attention(nt q, nt k, nt v, nt mask, int causal, int64_t win)
     bs[r - 2] = Sq, bs[r - 1] = Dv + 1;
     nt_node *t = nwc_node(OP_ATTN, NT_F32, r, bs, mask ? 4 : 3, in);
     t->a[0] = causal ? 1 : 0, t->a[1] = win > 0 ? win : 0, t->a[2] = mask ? 1 : 0;
+    if (nwc_prec_on()) t->a[4] = ++psite;   /* NWC_PREC: a site (kind weight): 4 the fp8 forward (a[5] 1, lower.c), else bf16 */
     int64_t lo[NT_MAXDIM] = {0}, hi[NT_MAXDIM];
     for (int d = 0; d < r; d++) hi[d] = bs[d];
     hi[r - 1] = Dv;
