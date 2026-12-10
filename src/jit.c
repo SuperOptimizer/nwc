@@ -716,7 +716,8 @@ static void pick_cache(const char *path, const int *v, int n)   /* (a pick into 
 static int tune_cached;   /* the schedule search's candidates: tuned schedules from the cache only, no new tuning */
 /* NWC_TUNE=cached: tuned schedules from the cache only, the heuristic's where none is (a run that pays no tuning, as the
    integration gate's smoke: scripts/intgate.sh); NWC_TUNE=fresh: every kernel tuned and every step searched again, the
-   cache's picks and schedules ignored (and replaced): the gate's tuned smoke, which runs the tuner whatever is cached */
+   cache's picks and schedules ignored (and replaced): the gate's tuned smoke, which runs the tuner whatever is cached;
+   NWC_TUNE=gemm / conv: those kernels alone tuned (the others the heuristic's, as NWC_TUNE=0) */
 static int tune_cache_only(void)
 {
     const char *e = getenv("NWC_TUNE");
@@ -777,7 +778,7 @@ static void scr_drop(void **scr, const int *sl, int ns)
 static void tune(jprog *p, void **scratch)
 {
     const gprec prec = gemm_prec();
-    const int tuning = !getenv("NWC_TUNE") || strcmp(getenv("NWC_TUNE"), "0");
+    const int tuning = !getenv("NWC_TUNE") || (strcmp(getenv("NWC_TUNE"), "0") && strcmp(getenv("NWC_TUNE"), "conv"));
     struct cudaDeviceProp dp;
     cudaGetDeviceProperties(&dp, 0);
     typedef struct {
