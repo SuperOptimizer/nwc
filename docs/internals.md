@@ -61,7 +61,10 @@ bf16 mma with the weights packed into fragment order by a kernel of their own, o
 same kernel on the flipped, transposed weights; the weight gradient reduces chunks of voxel tiles per block and adds
 them atomically. A buffer only these convs read, written by an elementwise kernel or a direct conv, is stored
 channels-last with its channels padded to 4 (`NWC_NO_CL=1`: row-major): its loads go through that layout, its writer's
-domain is permuted, and a conv stages a plain one 16 bytes a load. When a direct conv's output feeds a group norm (`lib/nn.c`:
+domain is permuted, and a conv stages a plain one 16 bytes a load. In an inference graph (no conv gradients) a buffer elementwise maps read (not
+reductions) may be channels-last too, so a full-resolution chain of group norm, activation and residual add between two convs
+is not transposed to row-major and back (winding's encoder 1225 -> 1180 ms a 192^3 cube, ufsm_tiny's inference 23.4 -> 22.3
+ms; in training graphs ufsm_tiny's step went 74.7 -> 97.4 ms, so not there; `NWC_CL_MAPS=0`: off). When a direct conv's output feeds a group norm (`lib/nn.c`:
 mean x, then mean (x - mean)^2, precise when |mean| >> std), the conv's epilogue adds up the group's sums, the same bits in
 every run: a thread sums its values of a channel in floats about its own first value c (x - c, (x - c)^2, their count: nothing
 cancels when |mean| >> std), turns them into doubles (sums of x and x^2; plain sums stay floats), adds them with its lanes in a

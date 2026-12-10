@@ -566,8 +566,15 @@ static int conv_fma(const lw *L, const nt_node *t)
 /* ---- layout: a buffer only direct convs read, written by a kernel that handles it (an elementwise map, a direct conv's
    forward form), is stored channels-last with its channels padded to a multiple of 4: a conv stages it a channel run at a
    time. Everything else (inputs, outputs, what the host or other kernels read) stays row-major. ---- */
+static int is_elem(nwc_op op);
+/* (an inference graph's elementwise maps read channels-last buffers too: a full-resolution chain of a conv's group norm,
+   activation and residual add then stays channels-last between its convs instead of being transposed to row-major and back.
+   winding's encoder 1225 -> 1180 ms, ufsm_tiny infer 23.4 -> 22.3 ms; not in training graphs: ufsm_tiny's train step went
+   74.7 -> 97.4 ms. NWC_CL_MAPS=0: off) */
+static int cl_maps;
 static int cl_reader(const lw *L, const nt_node *u, int k)
 {
+    if (cl_maps && is_elem(u->op) && !is_kernel_op(u) && u->rank == 5 && nwc_numel(u) >= nwc_numel(u->in[k])) return 1;   /* (not a reduction: a pool) */
     if (!dconv_ok(L, u)) return 0;
     return u->op == OP_CONV_BWD_WEIGHT ? k < 2 : k == 0;
 }
@@ -577,6 +584,9 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
     if (L->p->backend != BK_GPU || (e && strcmp(e, "0")) || (L->sched & SC_ROWMAJOR)) return;
     const int n = L->g.n;
     char *ok = calloc((size_t)n, 1);
+    const char *cm = getenv("NWC_CL_MAPS");
+    cl_maps = !cm || atoi(cm);
+    for (int i = 0; i < n && cl_maps; i++) cl_maps = L->g.list[i]->op != OP_CONV_BWD_WEIGHT && L->g.list[i]->op != OP_CONV_BWD_DATA;
     for (int i = 0; i < n; i++) {
         const nt_node *t = L->g.list[i];
         if (L->slot[i] < 0 || L->p->slot[L->slot[i]].kind != SB_TEMP || t->rank != 5 || t->dt != NT_F32 || L->stat_of[i] >= 0) continue;
