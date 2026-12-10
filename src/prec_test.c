@@ -145,4 +145,4 @@ static int test_prec_auto(void)
            bad ? " FAIL" : "");
     return bad;
 }
-NWC_TEST_F(prec_auto, NWC_T_QUICK);
+NWC_TEST_F(prec_auto, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_PREC itself; a mode's NWC_ACT would override auto) */
