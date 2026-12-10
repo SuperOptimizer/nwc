@@ -122,9 +122,9 @@ static void plan(const kern *k, aplan *c)
 }
 
 /* the tensor-core backward with rowsum(dO o) computed once (a reduction before it, graph.c nwc_attn_bwd), not by every key
-   block for every query tile it sees (its O tile loaded and summed each time: the winding encoder's backward 23.6 -> 16.3
-   ms own SASS, 20.2 -> 14.1 ptxas, RTX PRO 4500). NWC_ATTN_FA2=0: summed in the kernel; NWC_ATTN_FA2=atomic: key blocks
-   only, each adding its share of dq by atomics (FlashAttention-2's; not the same bits run to run, so not the default) */
+   block for every query tile it sees (its O tile loaded and summed each time: the winding encoder's backward 23.6 -> 18.8
+   ms own SASS, 20.2 -> 15.8 ptxas, RTX PRO 4500). NWC_ATTN_FA2=0: summed in the kernel; NWC_ATTN_FA2=atomic: key blocks
+   only, each adding its share of dq by atomics (FlashAttention-2's: 16.4 ms own, but not the same bits run to run) */
 int nwc_attn_fa2(int64_t D, int64_t Dv)
 {
     const char *g = getenv("NWC_GEMM"), *e = getenv("NWC_ATTN_FA2");
