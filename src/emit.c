@@ -2012,8 +2012,21 @@ static void ld_loop(sbuf *b, const ldop *o, const char *store, int jst)
     sb(b, "        }\n");
 }
 /* the pipelined bf16 GEMM: the registers r<tag>_<j> of a k tile into shared buffer buf, two bf16 a 32-bit store */
-static void ld_store2(sbuf *b, const ldop *o, const char *dst)
+static void ld_store2(sbuf *b, const ldop *o, const char *dst, int row)
 {
+    /* (a thread's own row, its k consecutive - o->lit - eight a 16-byte store where the row's start allows: ptxas joined the
+       32-bit ones itself, own SASS did not, 24 STS for 8) */
+    if (o->lit && o->cnt % 8 == 0 && row % 8 == 0) {
+        for (int j = 0; j < o->cnt; j += 8) {
+            sb(b, "        {\n");
+            ld_rk(b, o, j, 12);
+            for (int i = 0; i < 4; i++)
+                sb(b, "            uint32_t u%d; asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(u%d) : \"f\"(r%s_%d), \"f\"(r%s_%d));\n", i, i, o->tag,
+                   j + 2 * i + 1, o->tag, j + 2 * i);
+            sb(b, "            *(uint4 *)&%s[rr][kk] = make_uint4(u0, u1, u2, u3);\n        }\n", dst);
+        }
+        return;
+    }
     for (int j = 0; j < o->cnt; j += 2) {
         sb(b, "        {\n");
         ld_rk(b, o, j, 12);
@@ -2415,7 +2428,7 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     if (!pipe && bf) sb(b, "    __shared__ uint16_t As[%d][%d], Bs[%d][%d];\n", BM, BK + pad, BN, BK + pad);
     if (pipe) {
         la.pr = !la.lit, lb.pr = !lb.lit;
-        sb(b, "    __shared__ uint16_t As2[2][%d][%d], Bs2[2][%d][%d];\n", BM, BK + pad, BN, BK + pad);
+        sb(b, "    __shared__ __align__(16) uint16_t As2[2][%d][%d], Bs2[2][%d][%d];\n", BM, BK + pad, BN, BK + pad);
         for (int j = 0; j < la.cnt; j++) sb(b, "    float ra_%d;\n", j);
         for (int j = 0; j < lb.cnt; j++) sb(b, "    float rb_%d;\n", j);
     }
@@ -2425,7 +2438,7 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
         ld_loop(b, &la, "            ra_%d = val;\n", 1);
         ld_loop(b, &lb, "            rb_%d = val;\n", 1);
         sb(b, "    }\n");
-        ld_store2(b, &la, "As2[0]"), ld_store2(b, &lb, "Bs2[0]");
+        ld_store2(b, &la, "As2[0]", BK + pad), ld_store2(b, &lb, "Bs2[0]", BK + pad);
         sb(b, "    __syncthreads();\n    int buf = 0;\n");
         sb(b, "    for (int64_t k0 = kbeg; k0 < kend; k0 += %d) {\n", BK);
         sb(b, "        const int more = k0 + %d < kend;\n", BK);
@@ -2492,7 +2505,7 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     }
     if (pipe) {
         sb(b, "        if (more) {\n");
-        ld_store2(b, &la, "As2[buf ^ 1]"), ld_store2(b, &lb, "Bs2[buf ^ 1]");
+        ld_store2(b, &la, "As2[buf ^ 1]", BK + pad), ld_store2(b, &lb, "Bs2[buf ^ 1]", BK + pad);
         sb(b, "        }\n        buf ^= 1;\n");
     }
     ld_free(&la), ld_free(&lb);
