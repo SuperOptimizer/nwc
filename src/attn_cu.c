@@ -205,35 +205,47 @@ static void value(sbuf *b, const kern *k, int root, const char *dst, int ind)
 }
 
 /* stage rows r0.. (64 of them, those past n zero) of an operand's columns (cols, padded to cp) into shared tile sm (row
-   stride st) as bf16 pairs: row variable rv, column variable cv */
+   stride st) as bf16 pairs: row variable rv, column variable cv. In two halves for a prefetch: stage_ld the values into
+   registers <px><u>_0/1 (declared there when decl, else by the caller), stage_st them into shared memory. */
+static int stage_n(int cp) { return (64 * cp / 2 + 127) / 128; }
+static void stage_ld(sbuf *b, const kern *k, int root, int cp, int64_t cols, const char *r0, int64_t n, const char *rv, const char *cv, int ind,
+                     const char *px, int decl)
+{
+    /* unrolled, every value loaded before any is stored (the loads' latencies overlap) */
+    const int N = 64 * cp / 2, U = stage_n(cp);
+    for (int u = 0; u < U; u++) {
+        sb(b, "%*s%s%s%d_0 = 0.0f, %s%d_1 = 0.0f;\n%*s{\n", ind, "", decl ? "float " : "", px, u, px, u, ind, "");
+        sb(b, "%*s    const int e = threadIdx.x + %d, r = e / %d, c = e %% %d * 2;\n%*s    const int64_t %s = %s + r;\n", ind, "", 128 * u, cp / 2,
+           cp / 2, ind, "", rv, r0);
+        sb(b, "%*s    if (", ind, "");
+        if ((u + 1) * 128 > N) sb(b, "e < %d && ", N);
+        sb(b, "%s < %lldll) {\n", rv, (long long)n);
+        sb(b, "%*s        if (c < %lld) {\n%*s            const int64_t %s = c;\n", ind, "", (long long)cols, ind, "", cv);
+        char d[32];
+        snprintf(d, sizeof d, "%s%d_0 =", px, u);
+        value(b, k, root, d, ind + 12);
+        sb(b, "%*s        }\n%*s        if (c + 1 < %lld) {\n%*s            const int64_t %s = c + 1;\n", ind, "", ind, "", (long long)cols, ind, "",
+           cv);
+        snprintf(d, sizeof d, "%s%d_1 =", px, u);
+        value(b, k, root, d, ind + 12);
+        sb(b, "%*s        }\n%*s    }\n%*s}\n", ind, "", ind, "", ind, "");
+    }
+}
+static void stage_st(sbuf *b, const char *sm, int st, int cp, const char *px, int ind)
+{
+    const int N = 64 * cp / 2, U = stage_n(cp);
+    for (int u = 0; u < U; u++) {
+        sb(b, "%*s{ const int e = threadIdx.x + %d; ", ind, "", 128 * u);
+        if ((u + 1) * 128 > N) sb(b, "if (e < %d) ", N);
+        sb(b, "*(uint32_t *)(%s + e / %d * %d + e %% %d * 2) = fa_pk(%s%d_0, %s%d_1); }\n", sm, cp / 2, st, cp / 2, px, u, px, u);
+    }
+}
 static void stage(sbuf *b, const kern *k, int root, const char *sm, int st, int cp, int64_t cols, const char *r0, int64_t n, const char *rv,
                   const char *cv, int ind)
 {
-    /* unrolled, every value loaded before any is stored (the loads' latencies overlap) */
-    const int N = 64 * cp / 2, U = (N + 127) / 128;
     sb(b, "%*s{\n", ind, "");
-    for (int u = 0; u < U; u++) {
-        sb(b, "%*s    float sx%d_0 = 0.0f, sx%d_1 = 0.0f;\n%*s    {\n", ind, "", u, u, ind, "");
-        sb(b, "%*s        const int e = threadIdx.x + %d, r = e / %d, c = e %% %d * 2;\n%*s        const int64_t %s = %s + r;\n", ind, "", 128 * u, cp / 2,
-           cp / 2, ind, "", rv, r0);
-        sb(b, "%*s        if (", ind, "");
-        if ((u + 1) * 128 > N) sb(b, "e < %d && ", N);
-        sb(b, "%s < %lldll) {\n", rv, (long long)n);
-        sb(b, "%*s            if (c < %lld) {\n%*s                const int64_t %s = c;\n", ind, "", (long long)cols, ind, "", cv);
-        char d[32];
-        snprintf(d, sizeof d, "sx%d_0 =", u);
-        value(b, k, root, d, ind + 16);
-        sb(b, "%*s            }\n%*s            if (c + 1 < %lld) {\n%*s                const int64_t %s = c + 1;\n", ind, "", ind, "", (long long)cols, ind, "",
-           cv);
-        snprintf(d, sizeof d, "sx%d_1 =", u);
-        value(b, k, root, d, ind + 16);
-        sb(b, "%*s            }\n%*s        }\n%*s    }\n", ind, "", ind, "", ind, "");
-    }
-    for (int u = 0; u < U; u++) {
-        sb(b, "%*s    { const int e = threadIdx.x + %d; ", ind, "", 128 * u);
-        if ((u + 1) * 128 > N) sb(b, "if (e < %d) ", N);
-        sb(b, "*(uint32_t *)(%s + e / %d * %d + e %% %d * 2) = fa_pk(sx%d_0, sx%d_1); }\n", sm, cp / 2, st, cp / 2, u, u);
-    }
+    stage_ld(b, k, root, cp, cols, r0, n, rv, cv, ind + 4, "sx", 1);
+    stage_st(b, sm, st, cp, "sx", ind + 4);
     sb(b, "%*s}\n", ind, "");
 }
 
@@ -394,6 +406,14 @@ static void store_acc(sbuf *b, const char *acc, int nn, const char *base, const 
         }
 }
 
+/* NWC_ATTN_PF=0: the forward stages each key tile after the previous one's products (no prefetch into registers) */
+static int attn_pf(void)
+{
+    static int v = -1;
+    if (v < 0) v = !getenv("NWC_ATTN_PF") || atoi(getenv("NWC_ATTN_PF"));
+    return v;
+}
+
 static void emit_fwd(sbuf *b, const jprog *p, int ki, const aplan *c)
 {
     const kern *k = &p->k[ki];
@@ -408,10 +428,24 @@ static void emit_fwd(sbuf *b, const jprog *p, int ki, const aplan *c)
     zero_acc(b, "o", NO, 4);
     sb(b, "    float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;\n");
     key_range(b, c, "i0", 4);
-    sb(b, "    for (int64_t j0 = jlo; j0 < jhi; j0 += 64) {\n        __syncthreads();\n");
-    stage(b, k, k->at[1], "ks", c->KS, c->Dp, c->D, "j0", c->Sk, "v2", "v3", 8);
-    stage(b, k, k->at[2], "vs", c->VS, c->Dvp, c->Dv, "j0", c->Sk, "v2", "v4", 8);
-    sb(b, "        __syncthreads();\n");
+    if (attn_pf()) {
+        /* the next key tile's k and v loaded into registers while this one's products run (their latency behind the tile's
+           mma and softmax), stored to shared memory at the top of the next iteration */
+        stage_ld(b, k, k->at[1], c->Dp, c->D, "jlo", c->Sk, "v2", "v3", 4, "kx", 1);
+        stage_ld(b, k, k->at[2], c->Dvp, c->Dv, "jlo", c->Sk, "v2", "v4", 4, "vx", 1);
+        sb(b, "    for (int64_t j0 = jlo; j0 < jhi; j0 += 64) {\n        __syncthreads();\n");
+        stage_st(b, "ks", c->KS, c->Dp, "kx", 8);
+        stage_st(b, "vs", c->VS, c->Dvp, "vx", 8);
+        sb(b, "        __syncthreads();\n        if (j0 + 64 < jhi) {\n            const int64_t jn = j0 + 64;\n");
+        stage_ld(b, k, k->at[1], c->Dp, c->D, "jn", c->Sk, "v2", "v3", 12, "kx", 0);
+        stage_ld(b, k, k->at[2], c->Dvp, c->Dv, "jn", c->Sk, "v2", "v4", 12, "vx", 0);
+        sb(b, "        }\n");
+    } else {
+        sb(b, "    for (int64_t j0 = jlo; j0 < jhi; j0 += 64) {\n        __syncthreads();\n");
+        stage(b, k, k->at[1], "ks", c->KS, c->Dp, c->D, "j0", c->Sk, "v2", "v3", 8);
+        stage(b, k, k->at[2], "vs", c->VS, c->Dvp, c->Dv, "j0", c->Sk, "v2", "v4", 8);
+        sb(b, "        __syncthreads();\n");
+    }
     s_tile(b, "s", "qf", "ka", c->KS, c->Dp);
     s_mask(b, k, c, "i0 + w * 16", "j0", 0);
     sb(b, "        float x0 = s0_0, x1 = s0_2;\n");
