@@ -108,7 +108,7 @@ int nwc_psites(int nr, nt_node *const *roots, site **out)
     nt_node *const *v = nwc_step_nodes(&n);
     int ns = 0;
     for (size_t i = 0; i < n; i++)
-        if ((v[i]->op == OP_QUANT || v[i]->op == OP_CONV) && v[i]->a[4] > ns) ns = (int)v[i]->a[4];
+        if ((v[i]->op == OP_QUANT || v[i]->op == OP_CONV || v[i]->op == OP_ATTN) && v[i]->a[4] > ns) ns = (int)v[i]->a[4];
     site *s = calloc((size_t)ns + 1, sizeof *s);
     pset R = roots ? reach(nr, roots) : (pset){0};
     for (size_t i = 0; i < n; i++) {
@@ -246,13 +246,13 @@ static nt_node *through(nt_node *t, const char *as)
 /* the graph as the choice has it (u: logged, to be undone); roots rewritten in place */
 static void apply(const char *as, int nr, nt_node **roots, ulog *u)
 {
-    size_t n;
+    size_t n, nas = strlen(as);
     nt_node *const *v = nwc_step_nodes(&n);
     for (size_t i = 0; i < n; i++) {
         nt_node *t = v[i];
         for (int k = 0; k < t->nin; k++)
             if (dropped(t->in[k], as)) setp(u, &t->in[k], through(t->in[k], as));
-        if (t->a[4] <= 0 || !(t->op == OP_QUANT || t->op >= OP_CONV)) continue;
+        if (t->a[4] <= 0 || t->a[4] > (int64_t)nas || !(t->op == OP_QUANT || t->op >= OP_CONV)) continue;
         const char c = as[t->a[4] - 1];
         if (t->op == OP_QUANT && !dropped(t, as)) {
             const int f = c == 'b' ? NT_FMT_BF16 : c == '4' ? NT_FMT_MX4 : NT_FMT_MX8;
