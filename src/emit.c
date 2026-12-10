@@ -484,6 +484,23 @@ static void emit_c_gemm(sbuf *b, const jprog *p, int ki);
 
 /* a stored format's writer (lower.c qst_kernel): blocks p (bw channels at one position) of the domain [N][spatial...][nb] */
 int64_t nwc_qst_tiles(const kern *k) { const int64_t nb = k->shape[k->rank - 1]; return (prod(k->shape, 0, k->rank) / nb + 31) / 32 * nb; }
+static int big_load(const kern *k, int e, int64_t *best, int depth);
+/* a stored format's writer whose largest operand is contiguous along the block's channels (channels-last), 256 a multiple of
+   its channels: a thread one channel throughout (its tile read along the channels), what depends on the channel alone (a
+   norm's scale, shift, mean; the activation's constants) computed once, out of the loop over the tiles */
+static int qst_cl(const kern *k)
+{
+    const char *e = getenv("NWC_QST_CL");
+    if ((e && !strcmp(e, "0")) || 256 % k->red[0]) return 0;
+    int64_t best = 0;
+    const int l = big_load(k, k->root, &best, 0);
+    if (l < 0) return 0;
+    int64_t v[2 * NT_MAXDIM + 4] = {0};
+    const int ix = k->p.x[l].b;
+    const int64_t i0 = nwc_ieval(&k->p, ix, v);
+    v[k->rank] = 1;
+    return nwc_ieval(&k->p, ix, v) - i0 == 1;
+}
 static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
 {
     const kern *k = &p->k[ki];
@@ -502,8 +519,9 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
     }
     lv L;
     lv_init(&L, k);
-    for (int d = 0; d < r; d++) L.varlvl[d] = 1;
-    L.varlvl[r] = cu ? 1 : 2;
+    const int cl = cu && qst_cl(k);
+    for (int d = 0; d < r; d++) L.varlvl[d] = cl ? 2 : 1;
+    L.varlvl[r] = cl ? 1 : cu ? 1 : 2;
     lv_place(&L);
     emit_level(b, &L, 0, 4);
     if (!cu) {   /* a block a thread: its values, then the codec */
@@ -528,24 +546,32 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
        positions (coalesced for a row-major source); then 8 threads a position, cpt channels each, find the block's scale with
        shuffles and store their run of codes. */
     const int cpt = (bw + 15) / 16 * 2;
-    sb(b, "    __shared__ float qt[%d];\n", 32 * bw);
+    sb(b, "    __shared__ float qt[%d];\n", 33 * bw);   /* ([channel][33 positions]: conflict-free along either) */
+    if (cl) {
+        sb(b, "    const int64_t v%d = (int)threadIdx.x %% %d;\n", r, bw);
+        emit_level(b, &L, 1, 4);
+    }
     sb(b, "    for (int64_t tb = blockIdx.x; tb < %s; tb += gridDim.x) {\n", num('l', nwc_qst_tiles(k)));
     sb(b, "        const int64_t blk = (int64_t)%s, pos0 = (int64_t)%s * 32;\n", umod("(unsigned)tb", nb), udiv("(unsigned)tb", nb));
     sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", 32 * bw);
-    sb(b, "            const int pl = e & 31;\n            float val = 0.0f;\n");
+    if (cl) sb(b, "            const int pl = e / %d;\n            float val = 0.0f;\n", bw);
+    else sb(b, "            const int pl = e & 31;\n            float val = 0.0f;\n");
     sb(b, "            if (pos0 + pl < %s) {\n", num('l', np));
-    sb(b, "                const int64_t p = (pos0 + pl) * %s + blk, v%d = e >> 5;\n", num('l', nb), r);
+    char vch[16];
+    snprintf(vch, sizeof vch, "v%d", r);
+    if (cl) sb(b, "                const int64_t p = (pos0 + pl) * %s + blk;\n", num('l', nb));
+    else sb(b, "                const int64_t p = (pos0 + pl) * %s + blk, v%d = e >> 5;\n", num('l', nb), r);
     unravel_vars(b, k, 0, r, k->shape, "p", 16);
-    emit_level(b, &L, 1, 16);
-    sb(b, "                val = t%d;\n            }\n            qt[e] = val;\n        }\n        __syncthreads();\n", k->root);
+    emit_level(b, &L, cl ? 2 : 1, 16);
+    sb(b, "                val = t%d;\n            }\n            qt[%s * 33 + pl] = val;\n        }\n        __syncthreads();\n", k->root, cl ? vch : "(e >> 5)");
     if (k->nst)   /* the value's channel sums (lower.c find_qsums), into a zeroed buffer: [C], or [N][C] (stg[0] positions an entry) */
         sb(b, "        if (threadIdx.x < %d && blk * %d + threadIdx.x < %s) {\n            float s = 0.0f;\n"
-              "            for (int j = 0; j < 32; j++) s += qt[threadIdx.x * 32 + j];\n"
+              "            for (int j = 0; j < 32; j++) s += qt[threadIdx.x * 33 + j];\n"
               "            atomicAdd(&b%d[(int64_t)%s * %s + blk * %d + threadIdx.x], s);\n        }\n",
            bw, bw, num('l', C), k->sts[0], udiv("(unsigned)pos0", k->stg[0] ? k->stg[0] : np + 32), num('l', C), bw);
     sb(b, "        {\n            const int pl = threadIdx.x >> 3, j0 = (threadIdx.x & 7) * %d;\n", cpt);
     sb(b, "            const int64_t pos = pos0 + pl, p = pos * %s + blk;\n", num('l', nb));
-    for (int i = 0; i < cpt; i++) sb(b, "            float w%d = j0 + %d < %d ? qt[(j0 + %d) * 32 + pl] : 0.0f;\n", i, i, bw, i);
+    for (int i = 0; i < cpt; i++) sb(b, "            float w%d = j0 + %d < %d ? qt[(j0 + %d) * 33 + pl] : 0.0f;\n", i, i, bw, i);
     if (dt != ST_BF16) {
         sb(b, "            uint32_t am = 0;\n");
         for (int i = 0; i < cpt; i++) sb(b, "            w%d = nwc_mx_ftz(w%d);\n            am = (nwc_bits(w%d) & 0x7fffffffu) > am ? nwc_bits(w%d) & 0x7fffffffu : am;\n", i, i, i, i);
