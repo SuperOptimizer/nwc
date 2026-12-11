@@ -20,7 +20,7 @@ static nt assign(nt d)
 {
     const int64_t K = nt_dim(d, 1);
     nt m = nt_amax(d, 2u, 1);                                     /* [S][1] */
-    nt p = nt_exp(nt_sub(m, nt_logsumexp(d, 1, 1)));              /* [S][1]: the max's probability */
+    nt p = nt_recip(nt_sum(nt_exp(nt_sub(d, m)), 2u, 1));   /* [S][1]: the max's probability (m reused: one pass less than logsumexp) */
     nt ix = nt_cast(nt_arange(K), NT_F32);                       /* [K] */
     nt big = nt_const((double)K);
     nt a = nt_neg(nt_amax(nt_neg(nt_where(nt_ge(d, m), ix, big)), 2u, 1));   /* [S][1]: the lowest index at the max */
