@@ -18,7 +18,7 @@ cd "$T" || exit 2
 nice -n 10 make -s -j"$J" MCC="$M" all examples > "$O/make.log" 2>&1 || { tail -5 "$O/make.log"; echo "drycheck: the tree does not build ($O/make.log)"; exit 2; }
 t1=$(date +%s)
 export MCUDA_DRY=1 MCUDA_BACKEND=gpu NWC_BACKEND=gpu NWC_MCC="$M" NWC_CACHE="${DRYCHECK_CACHE:-/data/nwc-warm}" NWC_TUNE=cached NWC_SEARCH=cached
-export CUDA_VISIBLE_DEVICES=${DRYCHECK_GPU:-1} NWC_TEST_REQUIRE_GPU=0
+export CUDA_VISIBLE_DEVICES=${DRYCHECK_GPU:-0} NWC_TEST_REQUIRE_GPU=0   # (dry: the device only named, its attributes read; nothing runs on it)
 # (lift_wide_gpu: 10 GB of host work around two kernels, alone - 977 of the dry def suite's 1121 s)
 export NWC_TEST_SKIP=${DRYCHECK_SKIP:-lift_wide_gpu}
 # (the suites: 4 at once, J/4 tests each; then the smokes, J at once - every net's two runs a job)
