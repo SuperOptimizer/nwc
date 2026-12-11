@@ -93,6 +93,9 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
   - Don't submit a branch that another of your queued branches already contains: withdraw the older request
     instead, by killing its submitter's PID (the number after the `-` in its `/data/nwc-gateq/req` name, a
     `gateq.sh submit` of yours; its TERM trap removes the request).
+  - A fix to the gate itself, when main's gate fails every request: `GATEQ_FRONT=1 sh scripts/intgate.sh --land ...`
+    puts it ahead of the queue (one-shot; not for ordinary changes). Requests the same bug dooms can be stopped with a
+    FAIL verdict naming it (write `res/ID`, then remove `req/ID`): their waiters exit, to resubmit after the fix.
   - Keep a microc change and its nwc side together in one mcc bump, so that no branch gates alone on a different mcc
     than README's. (2026-12-11: three of one agent's branches, each containing the one before, queued separately.)
 - **GPU use on forlindesk2:** gpu0 is the gates' alone. Agents' own runs (timing, profiles, surveys, tests) take
