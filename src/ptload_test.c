@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "nwc.h"
 
 static const unsigned char fixture[] = {
@@ -314,3 +315,51 @@ static int test_pt_load(void)
     return bad;
 }
 NWC_TEST_F(pt_load, NWC_T_QUICK);
+
+/* nt_save_pt read back by nt_load_pt: the trainable parameters under a key, a scalar and a rank-3 tensor; state not written */
+static int test_pt_save(void)
+{
+    const char *d = getenv("TMPDIR");
+    char path[512];
+    snprintf(path, sizeof path, "%s/nwc_pt_save_%d.pt", d && *d ? d : "/tmp", (int)getpid());
+    nt a = nt_param("enc.w", 3, (int64_t[]){2, 3, 4}), b = nt_param("enc.b", 0, nullptr);
+    nt st = nt_state("enc.w.m", 3, (int64_t[]){2, 3, 4});
+    float va[24], vb = -7.5f, back[24];
+    for (int i = 0; i < 24; i++) va[i] = 0.125f * (float)i - 1.0f;
+    nt_param_set(a, va), nt_param_set(b, &vb), nt_param_set(st, va);
+    int bad = nt_save_pt(path, "model", nullptr) != 0;
+    float z[24] = {0};
+    nt_param_set(a, z), nt_param_set(b, z);
+    bad |= nt_load_pt(path, "model", nullptr) != 2;
+    nt_param_get(a, back);
+    for (int i = 0; i < 24; i++) bad |= back[i] != va[i];
+    nt_param_get(b, back);
+    bad |= back[0] != vb;
+    char *js = nt_pt_json(path, nullptr);
+    bad |= !js || strcmp(js, "{\"model\":{\"enc.w\":null,\"enc.b\":null}}") != 0;
+    if (bad) printf("  %s\n", js ? js : "(null)");
+    free(js);
+    nt_free_all();
+    /* with a base: a program of enc.b alone keeps the base's enc.w */
+    char p2[600];
+    snprintf(p2, sizeof p2, "%s.2", path);
+    b = nt_param("enc.b", 0, nullptr);
+    const float nb = 3.0f;
+    nt_param_set(b, &nb);
+    bad |= nt_save_pt(p2, "model", path) != 0;
+    js = nt_pt_json(p2, nullptr);
+    bad |= !js || strcmp(js, "{\"model\":{\"enc.b\":null,\"enc.w\":null}}") != 0;
+    free(js);
+    nt_free_all();
+    a = nt_param("enc.w", 3, (int64_t[]){2, 3, 4}), b = nt_param("enc.b", 0, nullptr);
+    bad |= nt_load_pt(p2, "model", nullptr) != 2;
+    nt_param_get(a, back);
+    for (int i = 0; i < 24; i++) bad |= back[i] != va[i];
+    nt_param_get(b, back);
+    bad |= back[0] != nb;
+    nt_free_all();
+    remove(path), remove(p2);
+    printf("  %s\n", bad ? "FAIL" : "ok (2 parameters round trip, state left out; a base's tensor carried)");
+    return bad;
+}
+NWC_TEST_F(pt_save, NWC_T_QUICK);

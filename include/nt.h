@@ -317,6 +317,10 @@ int nt_load_pt(const char *path, const char *key, const char *strip);
 /* the top-level value `key` of a PyTorch checkpoint (null: the whole pickle) as JSON text (malloc'd; free it): dicts, lists,
    tuples, strings, numbers, booleans; tensors and opaque objects as null. Null if the file is not a torch checkpoint. */
 char *nt_pt_json(const char *path, const char *key);
+/* the trainable parameters as a PyTorch checkpoint torch.load reads (weights_only too): {key: {name: f32 tensor}}, key null:
+   the state dict itself; base (a .pt, or null): its tensors under the same key that the program has no parameter for come
+   along (buffers, modules not built), as f32. 0, or -1 (cannot write or read base, or 4 GB and more: no zip64) */
+int nt_save_pt(const char *path, const char *key, const char *base);
 void nt_ema(int n, const nt *params, const nt *avg, double decay);
 
 #ifdef __cplusplus
