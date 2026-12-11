@@ -515,15 +515,18 @@ if { [ $ok = 1 ] && [ $UPDATE = 1 ]; } || [ $UPDATE = 2 ]; then
         rsh "$h" "cd $d/cache && find . -type f -newer .seeded ! -name '*.lock' ! -name '*.tmp' ! -name '*.log' ! -path './mcudahw*/driver/*' | tar -cf - -T - | gzip -1" |
             gzip -dc | tar -C "$WORK/cache" -xf -
     done
-    find "$WORK/cache" -type f -mtime +14 ! -path '*/driver/*' -delete 2>/dev/null   # (what no run used in two weeks)
     find "$WORK/cache" \( -name '*.lock' -o -name '*.tmp' -o -name '.seeded' -o -name '.warm-id' \) -type f -delete 2>/dev/null
-    # new and old under this run's id: two runs swapping at once (or a leftover .old) never nest one cache in another
-    wn="$WARM.new.$RUNID" wo="$WARM.old.$RUNID"
-    rm -rf "$wn" && mkdir -p "$wn" && cp -al "$WORK/cache/." "$wn/" &&
-        for d in mcudahw/driver mcudahw-ptxas/driver; do [ -d "$WORK/cache/$d" ] && rm -rf "${wn:?}/$d" && cp -a "$WORK/cache/$d" "$wn/$d"; done
-    echo "$RUNID" > "$wn/.warm-id"
-    if [ ! -d "$WARM" ] || mv -T "$WARM" "$wo"; then mv -T "$wn" "$WARM" || mv -T "$wo" "$WARM"; fi
-    rm -rf "$wo" "$wn"
+    # merged into it in place, not swapped for it: entries it lacks or holds older are linked in, and nothing it has newer
+    # is replaced - scripts/tunewarm.sh tunes into it meanwhile (a swap lost the picks written after this run seeded, and
+    # those written into the old directory during the swap). The drivers' caches are copies (the driver rewrites its files
+    # in place). Only entries older than two weeks are deleted, where they are
+    mkdir -p "$WARM"
+    for d in mcudahw/driver mcudahw-ptxas/driver; do
+        [ -d "$WORK/cache/$d" ] && mkdir -p "$WARM/$d" && cp -au "$WORK/cache/$d/." "$WARM/$d/" && rm -rf "${WORK:?}/cache/$d"
+    done
+    cp -alu --remove-destination "$WORK/cache/." "$WARM/" 2>/dev/null
+    find "$WARM" -type f -mtime +14 ! -path '*/driver/*' ! -name '*.lock' -delete 2>/dev/null
+    echo "$RUNID" > "$WARM/.warm-id.t" && mv "$WARM/.warm-id.t" "$WARM/.warm-id"
     t1=$(date +%s); tline "update warm cache" local "$t0" "$t1" 0 "$WARM $(du -sh "$WARM" | cut -f1)"
     echo "intgate: warm cache $WARM updated ($(du -sh "$WARM" | cut -f1), $((t1 - t0)) s)"
 fi
