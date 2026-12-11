@@ -1940,7 +1940,10 @@ static void mark_reach(const kern *k, int e, char *u);
 static int inv_levels(const kern *k, int root, unsigned inv, lv *L, char **u)
 {
     lv_init(L, k);
-    for (int d = 0; d < k->rank + k->nred + 1; d++) L->varlvl[d] = d < 32 && (inv >> d & 1) ? 1 : 2;
+    const int nv = k->rank + k->nred + 1 > 32 ? k->rank + k->nred + 1 : 32;   /* (a conv's staging names v0..v4 beyond its rank) */
+    free(L->varlvl);
+    L->varlvl = malloc((size_t)nv * sizeof *L->varlvl);
+    for (int d = 0; d < nv; d++) L->varlvl[d] = d < 32 && (inv >> d & 1) ? 1 : 2;
     for (int e = 0; e < k->p.n; e++) L->lvl[e] = -1;
     mark(L, root);
     lv_place(L);
