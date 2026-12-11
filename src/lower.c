@@ -2220,6 +2220,10 @@ static int x_import(xpool *d, const xpool *s, int e, int *memo)
 static int kwrites(const jprog *p, const kern *k, int s)
 {
     if (s == k->out) return 1;
+    for (int j = 0; j < k->nxo; j++)
+        if (k->xo[j] == s) return 1;
+    for (int j = 0; j < k->nst; j++)   /* (its statistics: written though it may load them too - a conv adding into its sums) */
+        if (k->sts[j] == s) return 1;
     for (int e = 0; e < k->p.n; e++)
         if (k->p.x[e].k == X_LOAD && k->p.x[e].a == s) return 0;
     int sl[256];
@@ -2233,6 +2237,38 @@ static int kloads(const kern *k, int s)
     for (int e = 0; e < k->p.n; e++)
         if (k->p.x[e].k == X_LOAD && k->p.x[e].a == s) return 1;
     return 0;
+}
+/* the kernels' order (after redfuse and hfuse moved them): a kernel that loads a temporary nothing before it writes, while a
+   later kernel does, reads the last step's bytes or another tensor's (redfuse once moved a norm's backward sums above the conv
+   adding into the statistics they read: vwt's train finite by luck, NaN once the attention backward's scratch had those
+   bytes). NWC_ORDER_CHECK=0: not checked; warn: reported, not fatal */
+static void order_check(const jprog *p)
+{
+    const char *e = getenv("NWC_ORDER_CHECK");
+    if (e && !strcmp(e, "0")) return;
+    int *fw = malloc(sizeof *fw * (size_t)(p->nslot + 1));
+    for (int s = 0; s < p->nslot; s++) fw[s] = p->nk;
+    for (int i = p->nk - 1; i >= 0; i--) {
+        int sl[256];
+        const int n = nwc_kslots(p, &p->k[i], sl);
+        for (int j = 0; j < n; j++)
+            if (kwrites(p, &p->k[i], sl[j])) fw[sl[j]] = i;
+        for (int j = 0; j < p->k[i].nst; j++) fw[p->k[i].sts[j]] = i;
+    }
+    for (int i = 0; i < p->nk; i++) {
+        const kern *k = &p->k[i];
+        for (int x = 0; x < k->p.n; x++) {
+            const int s = k->p.x[x].a;
+            if (k->p.x[x].k == X_LOAD && s >= 0 && s < p->nslot && p->slot[s].kind == SB_TEMP && fw[s] > i && fw[s] < p->nk)
+            {
+                if (!(e && !strcmp(e, "warn")))
+                    nwc_fail("kernel %d (kind %d) loads temporary s%d before kernel %d (kind %d) writes it", i, k->kind, s, fw[s], p->k[fw[s]].kind);
+                fprintf(stderr, "nwc: order: kernel %d (kind %d) loads temporary s%d before kernel %d (kind %d) writes it\n", i, k->kind, s, fw[s],
+                        p->k[fw[s]].kind);
+            }
+        }
+    }
+    free(fw);
 }
 /* sibling channel reductions (emit.c nwc_cu_chred: a norm's backward sums dy, dy x^ of the same recomputed dy; a bias gradient
    with them) are one kernel: the later one's value another output (kern xo, xr) of the earlier, moved up to it when nothing
@@ -2786,6 +2822,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     p->root = calloc((size_t)nr, sizeof *p->root), p->nroot = nr;
     for (int i = 0; i < nr; i++) p->root[i] = (jroot){L.slot[roots[i]->lix - 1], kinds[i], targets ? targets[i] : nullptr};
     if (backend == BK_GPU) hfuse(p);
+    order_check(p);
     if (L.matw && L.epw) {   /* NWC_PERFLINT: fusions blocked (after redfuse and hfuse moved the kernels: found by their node, kern lid) */
         int *ord = malloc(sizeof *ord * (size_t)(n + 1));
         for (int i = 0; i < n; i++) ord[i] = i;
