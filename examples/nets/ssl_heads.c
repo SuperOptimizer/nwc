@@ -11,10 +11,29 @@ static net_cfg net_main(void)
     const int64_t P = patch(32);
     return (net_cfg){5, {1, 128, P, P, P}, 3, "64^3 cells (512^3 window)", 1e-4, ident};
 }
-static nt heads(nt x)   /* -> dense logits [S][8192], global logits [1][4096] packed as a pair through out */
+/* what inference reads back of the dense logits [S][8192]: per cell its prototype assignment (the argmax, the lowest index
+   of the maximum) and that prototype's softmax probability - what ultra's SSL watch reads of the teacher (argmax
+   agreement, usage entropy; docs/SSL.md); the heads are not used at inference otherwise (ultra feat taps the backbone).
+   [S][2]: 2 floats a cell instead of 8192, so the step downloads 2 MB, not 8.6 GB, at 64^3 cells (PCIe-bound: 300 of a
+   337 ms step). NET_SSL_LOGITS=1: the whole logits, as before (the reference's view) */
+static nt assign(nt d)
+{
+    const int64_t K = nt_dim(d, 1);
+    nt m = nt_amax(d, 2u, 1);                                     /* [S][1] */
+    nt p = nt_exp(nt_sub(m, nt_logsumexp(d, 1, 1)));              /* [S][1]: the max's probability */
+    nt ix = nt_cast(nt_arange(K), NT_F32);                       /* [K] */
+    nt big = nt_const((double)K);
+    nt a = nt_neg(nt_amax(nt_neg(nt_where(nt_ge(d, m), ix, big)), 2u, 1));   /* [S][1]: the lowest index at the max */
+    return nt_concat(2, (nt[]){a, p}, 1);
+}
+static int full_logits(void) { const char *e = getenv("NET_SSL_LOGITS"); return e && strcmp(e, "0"); }
+static nt heads_out(nt x, int train);
+static nt heads(nt x) { return heads_out(x, 1); }
+static nt heads_out(nt x, int train)   /* -> dense logits [S][8192] (inference: assign's [S][2]), global logits [1][4096], packed as a pair through out */
 {
     nt t = nt_reshape(tokens(x), 2, (int64_t[]){-1, 128});
     nt d = dino_head(t, 8192);
+    if (!train && !full_logits()) d = assign(d);
     const int64_t c = nt_dim(x, 2) / 4;
     /* the bottleneck: the 4^3-pooled features through a fixed 128 -> 192 map stand in for it */
     nt b = nt_avg_pool(x, (int[]){4, 4, 4}, nullptr, nullptr);
@@ -30,7 +49,7 @@ static nt net_forward(nt x, int train)
 {
     const int64_t S = nt_numel(x) / 128;
     const int s0 = NP.k;
-    nt sv = heads(x);
+    nt sv = heads_out(x, train);
     if (!train) return sv;
     const int s1 = NP.k;
     NP.frozen = 1;
