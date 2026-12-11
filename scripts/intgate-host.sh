@@ -98,6 +98,8 @@ until flock -n 9; do
     [ -n "$said" ] || { echo "job: waiting for $LOCK (processes$hs)" >&2; said=1; }
     sleep 5
 done
+lw=$(($(date +%s) - end + ${JOBWAIT:-${LOCKWAIT:-3600}}))
+echo "job: lock wait $lw s"   # (the queue wait in the job's time: scripts/gatestats.sh)
 [ "$(cat "$LOCK.owner" 2>/dev/null)" = "$RUNID" ] || { echo "RESULT FAIL host taken by run $(cat "$LOCK.owner" 2>/dev/null)"; exit 1; }
 cd "$SRC" || { echo "RESULT FAIL no checkout"; exit 1; }
 
