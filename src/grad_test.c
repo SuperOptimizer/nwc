@@ -109,6 +109,12 @@ static nt f_conv1(const nt *p) { return nt_conv(p[0], p[1], (int[]){2}, (int[]){
 static nt f_conv2(const nt *p) { return nt_conv(p[0], p[1], (int[]){1, 2}, (int[]){1, 1}, nullptr, 1); }
 static nt f_conv3(const nt *p) { return nt_relu(nt_conv(p[0], p[1], nullptr, (int[]){1, 1, 1}, nullptr, 1)); }
 static nt f_conv3s(const nt *p) { return nt_conv(p[0], p[1], (int[]){1, 2, 2}, (int[]){1, 0, 1}, nullptr, 1); }   /* lower.c s2d_x, conv_phase */
+/* a conv over a concat whose first channel needs no gradient (grad.c dg_cat: the data gradient over the other 5 only) */
+static nt f_convcat(const nt *p)
+{
+    nt c = nt_concat(3, (nt[]){nt_rand(5, (int64_t[]){1, 1, 3, 4, 3}, 7), p[0], p[1]}, 1);
+    return nt_conv(c, p[2], nullptr, (int[]){1, 1, 1}, nullptr, 1);
+}
 static nt f_dwconv(const nt *p) { return nt_conv(p[0], p[1], nullptr, (int[]){1, 1, 1}, nullptr, 3); }   /* depthwise (lower.c conv_depthwise) */
 static nt f_ce(const nt *p)
 {
@@ -191,6 +197,7 @@ static int test_grad(void)
     bad |= check("conv2d", f_conv2, 2, (const int64_t[][9]){S4(1, 2, 5, 6), S4(3, 2, 3, 2)}, 0);
     bad |= check("conv3d", f_conv3, 2, (const int64_t[][9]){S5(1, 2, 4, 3, 4), S5(2, 2, 3, 3, 3)}, 0);
     bad |= check("conv3d_s", f_conv3s, 2, (const int64_t[][9]){S5(1, 2, 5, 6, 7), S5(3, 2, 3, 2, 3)}, 0);
+    bad |= check("convcat", f_convcat, 3, (const int64_t[][9]){S5(1, 2, 3, 4, 3), S5(1, 3, 3, 4, 3), S5(4, 6, 3, 3, 3)}, 0);
     bad |= check("dwconv", f_dwconv, 2, (const int64_t[][9]){S5(2, 3, 4, 3, 4), S5(3, 1, 3, 3, 3)}, 0);
     bad |= check("cross_entropy", f_ce, 1, (const int64_t[][9]){S2(4, 3)}, 0);
     bad |= check("norms", f_norms, 3, (const int64_t[][9]){S3(2, 3, 4), S1(4), S1(4)}, 0);
@@ -225,6 +232,7 @@ static const jcase cases[] = {
     {"conv2d", f_conv2, 2, {S4(1, 2, 5, 6), S4(3, 2, 3, 2)}, 0},
     {"conv3d", f_conv3, 2, {S5(1, 2, 4, 3, 4), S5(2, 2, 3, 3, 3)}, 0},
     {"conv3d_s", f_conv3s, 2, {S5(1, 2, 5, 6, 7), S5(3, 2, 3, 2, 3)}, 0},
+    {"convcat", f_convcat, 3, {S5(1, 2, 3, 4, 3), S5(1, 3, 3, 4, 3), S5(4, 6, 3, 3, 3)}, 0},
     {"dwconv", f_dwconv, 2, {S5(2, 3, 4, 3, 4), S5(3, 1, 3, 3, 3)}, 0},
     {"cross_entropy", f_ce, 1, {S2(4, 3)}, 0},
     {"norms", f_norms, 3, {S3(2, 3, 4), S1(4), S1(4)}, 0},
