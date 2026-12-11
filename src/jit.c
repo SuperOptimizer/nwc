@@ -115,19 +115,8 @@ __attribute__((constructor)) static void precompile_child(void)
         for (int i = 0; i < 8 && !m; i++)
             if (mc[i].path && !strcmp(mc[i].path, path)) m = mc[i].m;
         if (!m) {
-            FILE *f = fopen(path, "rb");
-            char *ptx = nullptr;
-            long sz = 0;
-            if (f) {
-                fseek(f, 0, SEEK_END);
-                sz = ftell(f);
-                fseek(f, 0, SEEK_SET);
-                ptx = malloc((size_t)sz + 1);
-                if (ptx && fread(ptx, 1, (size_t)sz, f) != (size_t)sz) free(ptx), ptx = nullptr;
-                fclose(f);
-            }
+            char *ptx = nwc_read_ptx(path, nullptr);
             if (ptx) {
-                ptx[sz] = 0;
                 m = calloc(1, sizeof *m);
                 m->ptx = ptx, m->name = "nwc";
                 const int s = nm++ % 8;   /* (mcuda keeps the records: an old one is not freed) */
@@ -1168,16 +1157,8 @@ static void tune(jprog *p, void **scratch)
 #define CONV_TUNE_MACS 5e8   /* smaller convs keep the default: the search would cost more than it saves */
 static struct __mcuda_module *tune_module(char *src)
 {
-    char *ptxp = nwc_cc(src, 1);
-    FILE *pf = fopen(ptxp, "rb");
-    if (!pf) nwc_fail("cannot read %s", ptxp);
-    fseek(pf, 0, SEEK_END);
-    const long n = ftell(pf);
-    fseek(pf, 0, SEEK_SET);
-    char *ptx = malloc((size_t)n + 1);   /* kept: mcuda holds on to it */
-    if (fread(ptx, 1, (size_t)n, pf) != (size_t)n) nwc_fail("cannot read %s", ptxp);
-    ptx[n] = 0;
-    fclose(pf);
+    char *ptxp = nwc_cc(src, 1), *ptx = nwc_read_ptx(ptxp, nullptr);   /* (kept: mcuda holds on to it) */
+    if (!ptx) nwc_fail("cannot read %s", ptxp);
     int nk = 0;
     nk = ptx_nkern(ptx);
     struct __mcuda_module *m = calloc(1, sizeof *m);
@@ -1202,15 +1183,8 @@ static char *tune_path(const char *key)
 /* the PTX of a compiled module, as mcuda's record (kept: mcuda holds on to it) */
 static struct __mcuda_module *ptx_module(const char *ptxp)
 {
-    FILE *pf = fopen(ptxp, "rb");
-    if (!pf) nwc_fail("cannot read %s", ptxp);
-    fseek(pf, 0, SEEK_END);
-    const long n = ftell(pf);
-    fseek(pf, 0, SEEK_SET);
-    char *ptx = malloc((size_t)n + 1);
-    if (fread(ptx, 1, (size_t)n, pf) != (size_t)n) nwc_fail("cannot read %s", ptxp);
-    ptx[n] = 0;
-    fclose(pf);
+    char *ptx = nwc_read_ptx(ptxp, nullptr);
+    if (!ptx) nwc_fail("cannot read %s", ptxp);
     struct __mcuda_module *m = calloc(1, sizeof *m);
     m->ptx = ptx, m->name = "nwc-tune";
     return m;

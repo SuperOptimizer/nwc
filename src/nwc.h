@@ -174,7 +174,8 @@ const char *nwc_ckpt_meta_get(const char *k);           /* from the last load */
 const char *nwc_ckpt_trained(void);                     /* the last loaded checkpoint's training precision (f32 untagged) */
 void nwc_ckpt_loaded_prec(const char *p);               /* (set it: null or unknown f32) */
 const char *nwc_prec_train_fmt(void);                   /* prec.c: this process's training precision (null: none trained) */
-void *nwc_ckpt_blob(const nt_opt *o, size_t *len);      /* nt_save_opt's bytes */
+void *nwc_ckpt_blob(const nt_opt *o, size_t *len);      /* nt_save_opt's bytes, uncompressed */
+void *nwc_ckpt_pack(const void *blob, size_t len, size_t *zlen);   /* its file form: shuffled + zstd (NWC_CKPT_RAW=1: as it is) */
 int nwc_pt_each(const char *path, const char *key, void (*fn)(void *u, const char *name, int rank, const int64_t *shape, const float *v), void *u);   /* each float tensor of a .pt dict, as f32; -1: not a checkpoint */
 int nwc_ckpt_load_blob(const void *b, size_t len, nt_opt *o, const char *what);
 
