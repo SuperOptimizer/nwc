@@ -589,8 +589,31 @@ static int is_elem(nwc_op op);
    74.7 -> 97.4 ms (73.1 -> 81.4 with the rule below for maps computed again: forward activations and their
    gradients still meet in one map in two layouts). NWC_CL_MAPS=0: off, =2: training graphs too) */
 static int cl_maps;
+static int cl_reader(const lw *L, const nt_node *u, int k);
+/* a view (reshape, permute, ..) of a channels-last tensor: its readers' expressions index it through the view (sflat), so it
+   reads channels-last where they all would, or are reductions (a pool: reshape then sum; winding's BasicBlockD skip, whose
+   reshape kept the block's output row-major and its stride-2 conv on the space-to-depth's expression). NWC_CL_VIEWS=0: off */
+static int cl_view(const lw *L, const nt_node *v, int depth)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_CL_VIEWS") && !strcmp(getenv("NWC_CL_VIEWS"), "0"));
+    if (!on || depth > 3) return 0;
+    int nu = 0;
+    for (int j = v->lix; j < L->g.n; j++) {
+        const nt_node *w = L->g.list[j];
+        for (int k = 0; k < w->nin; k++) {
+            if (w->in[k] != v) continue;
+            nu++;
+            const int ok = is_move(w->op) ? L->slot[j] < 0 && cl_view(L, w, depth + 1)
+                                          : w->op == OP_SUM || w->op == OP_AMAX || cl_reader(L, w, k);
+            if (!ok) return 0;
+        }
+    }
+    return nu > 0;
+}
 static int cl_reader(const lw *L, const nt_node *u, int k)
 {
+    if (is_move(u->op) && L->slot[u->lix - 1] < 0) return cl_view(L, u, 0);
     if (cl_maps && is_elem(u->op) && !is_kernel_op(u) && u->rank == 5 && nwc_numel(u) >= nwc_numel(u->in[k])) return 1;   /* (not a reduction: a pool) */
     if (!dconv_ok(L, u)) return 0;
     return u->op == OP_CONV_BWD_WEIGHT ? k < 2 : k == 0;
