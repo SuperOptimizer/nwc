@@ -18,7 +18,8 @@ if [ -f $P ] && read opg osha < $P && [ -n "$opg" ] && kill -0 -"$opg" 2>/dev/nu
     echo "warmmain: replacing the run for $osha"; kill -TERM -"$opg" 2>/dev/null || :
     # its host jobs (testmodes, nwc test) run in process groups of their own and would hold the GPU locks: stop them too
     o8=$(echo "$osha" | cut -c1-8)
-    for g in $(ps -eo pgid=,args= | awk -v d="/data/intgate-$o8-" 'index($0, d) { print $1 }' | sort -u); do
+    me=$(ps -o pgid= -p $$ | tr -d ' ')
+    for g in $(ps -eo pgid=,args= | awk -v d="/data/intgate-$o8-" -v me="$me" '$1 != me && index($0, d) { print $1 }' | sort -u); do
         kill -TERM -"$g" 2>/dev/null || :
     done
 fi
