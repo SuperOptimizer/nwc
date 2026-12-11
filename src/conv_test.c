@@ -2,6 +2,7 @@
    channel counts, in bf16 and f32; the input read through a slice and an elementwise prologue (expressions the staging
    evaluates, not a plain buffer). */
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -578,15 +579,55 @@ NWC_TEST_F(conv_wg_det, NWC_T_PLAIN);   /* (its modes set NWC_ACT themselves; gr
 /* a conv whose output passes 2^31 elements (16 -> 64 channels at 324^3: 2.18e9), its indices 64-bit where they must be: x and w
    small integers (exact in bf16, e4m3 and e2m1 under any power-of-two block scale, their sums in f32), so every mode's result
    is the reference's exactly. Checked: the last plane and plane D - 3 whole, 200000 positions at random */
+typedef struct { float *x; const float *y, *w; const int64_t *rnd; int64_t nr; _Atomic int64_t bad, first; } cwide_t;
+enum { CW_Ci = 16, CW_Co = 64, CW_D = 324 };
+static void cwide_fill(void *c, int64_t a, int64_t e)
+{
+    cwide_t *t = c;
+    for (int64_t i = a; i < e; i++) t->x[i] = (float)((uint32_t)((uint64_t)i * 2654435761u) >> 30);
+}
+static void cwide_check(void *c, int64_t a, int64_t e)   /* checks [a, e) of the positions: two planes, then the random ones */
+{
+    cwide_t *t = c;
+    const int64_t D = CW_D, V = D * D * D, pl = D * D;
+    int64_t bad = 0, first = -1;
+    for (int64_t s = a; s < e; s++) {
+        int64_t o, z, yy, xx;
+        if (s < 2 * CW_Co * pl) o = s / pl % CW_Co, z = s < CW_Co * pl ? D - 1 : D - 3, yy = s % pl / D, xx = s % D;
+        else {
+            const int64_t f = t->rnd[s - 2 * CW_Co * pl];
+            o = f / V, z = f / pl % D, yy = f / D % D, xx = f % D;
+        }
+        float ref = 0;
+        for (int ci = 0; ci < CW_Ci; ci++)
+            for (int k = 0; k < 27; k++) {
+                const int64_t iz = z + k / 9 - 1, iy = yy + k / 3 % 3 - 1, ix = xx + k % 3 - 1;
+                if (iz >= 0 && iz < D && iy >= 0 && iy < D && ix >= 0 && ix < D) ref += t->w[(o * CW_Ci + ci) * 27 + k] * t->x[((ci * D + iz) * D + iy) * D + ix];
+            }
+        const int64_t at = ((o * D + z) * D + yy) * D + xx;
+        if (t->y[at] != ref && !bad++) first = at;
+    }
+    if (bad) {
+        atomic_fetch_add(&t->bad, bad);
+        for (int64_t f = atomic_load(&t->first); f < 0 || first < f;)
+            if (atomic_compare_exchange_weak(&t->first, &f, first)) break;
+    }
+}
+/* (the host's side - x's fill and the reference at 13.6e6 positions - on every core: single-threaded it was most of the test's
+   18 s, the test runs alone, and it runs in every GPU mode) */
 static int test_conv_wide_gpu(void)
 {
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
-    enum { Ci = 16, Co = 64, D = 324 };
-    const int64_t V = (int64_t)D * D * D, ny = Co * V;
+    enum { Ci = CW_Ci, Co = CW_Co, D = CW_D };
+    const int64_t V = (int64_t)D * D * D, ny = Co * V, pl = (int64_t)D * D, NR = 200000;
     float *x = malloc(sizeof *x * (size_t)(Ci * V)), *y = malloc(sizeof *y * (size_t)ny), w[Co * Ci * 27];
-    if (!x || !y) return free(x), free(y), printf("  no memory\n"), NWC_SKIP;
-    for (int64_t i = 0; i < Ci * V; i++) x[i] = (float)((uint32_t)((uint64_t)i * 2654435761u) >> 30);
+    int64_t *rnd = malloc(sizeof *rnd * (size_t)NR);
+    if (!x || !y || !rnd) return free(x), free(y), free(rnd), printf("  no memory\n"), NWC_SKIP;
+    cwide_t t = {.x = x, .y = y, .w = w, .rnd = rnd, .nr = NR, .bad = 0, .first = -1};
+    nwc_pfor(Ci * V, 1 << 22, cwide_fill, &t);
     for (int i = 0; i < Co * Ci * 27; i++) w[i] = (float)((uint32_t)((uint64_t)(i + 7) * 2246822519u) >> 30);
+    uint64_t r = 88172645463325252ull;
+    for (int64_t i = 0; i < NR; i++) r ^= r << 13, r ^= r >> 7, r ^= r << 17, rnd[i] = (int64_t)(r % (uint64_t)ny);
     nwc_set_backend(BK_GPU);
     nt_step_begin();
     nt X = nt_input_ref(NT_F32, 5, (int64_t[]){1, Ci, D, D, D}, x), W = nt_input(NT_F32, 5, (int64_t[]){Co, Ci, 3, 3, 3}, w);
@@ -594,29 +635,11 @@ static int test_conv_wide_gpu(void)
     nt_step_end();
     nt_free_all();
     nwc_set_backend(BK_CPU);
-    int64_t bad = 0, n = 0, first = -1;
-    uint64_t r = 88172645463325252ull;
-    for (int64_t s = 0;; s++) {   /* positions: plane D - 1, plane D - 3, then random */
-        const int64_t pl = (int64_t)D * D;
-        int64_t o, z, yy, xx;
-        if (s < 2 * Co * pl) o = s / pl % Co, z = s < Co * pl ? D - 1 : D - 3, yy = s % pl / D, xx = s % D;
-        else if (s < 2 * Co * pl + 200000) {
-            r ^= r << 13, r ^= r >> 7, r ^= r << 17;
-            const int64_t f = (int64_t)(r % (uint64_t)ny);
-            o = f / V, z = f / pl % D, yy = f / D % D, xx = f % D;
-        } else break;
-        float ref = 0;
-        for (int c = 0; c < Ci; c++)
-            for (int t = 0; t < 27; t++) {
-                const int64_t iz = z + t / 9 - 1, iy = yy + t / 3 % 3 - 1, ix = xx + t % 3 - 1;
-                if (iz >= 0 && iz < D && iy >= 0 && iy < D && ix >= 0 && ix < D) ref += w[(o * Ci + c) * 27 + t] * x[((c * D + iz) * D + iy) * D + ix];
-            }
-        const int64_t at = ((o * D + z) * D + yy) * D + xx;
-        n++;
-        if (y[at] != ref && !bad++) first = at;
-    }
+    const int64_t n = 2 * Co * pl + NR;   /* positions: plane D - 1, plane D - 3, then random */
+    nwc_pfor(n, 4096, cwide_check, &t);
+    const int64_t bad = atomic_load(&t.bad), first = atomic_load(&t.first);
     printf("  %lld outputs: %lld of %lld checked wrong (first at %lld)\n", (long long)ny, (long long)bad, (long long)n, (long long)first);
-    free(x), free(y);
+    free(x), free(y), free(rnd);
     return bad != 0;
 }
 NWC_TEST_F(conv_wide_gpu, NWC_T_SOLO | NWC_T_BIG);

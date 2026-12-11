@@ -1145,7 +1145,7 @@ nt nwc_attn_bwd(const nt_node *f, nt dO)
     s[r - 2] = Sq * D + Sk * D + Sk * Dv;
     nt in[7] = {f->in[0], f->in[1], f->in[2], (nt)f, dO, f->a[2] ? f->in[3] : nullptr};
     int nin = f->a[2] ? 6 : 5;
-    if (nwc_attn_fa2(D, Dv)) {   /* (the tensor-core backward's rowsum(dO o), its own kernel: attn_cu.c emit_bwd2) */
+    if (nwc_attn_fa2(Sk, D, Dv)) {   /* (the tensor-core backward's rowsum(dO o), its own kernel: attn_cu.c emit_bwd2) */
         int64_t lo[NT_MAXDIM] = {0}, hi[NT_MAXDIM];
         memcpy(hi, f->shape, sizeof hi);
         hi[r - 1] = Dv;

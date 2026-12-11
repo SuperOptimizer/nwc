@@ -569,6 +569,44 @@ static int xdiff(const char *pa, const char *pb)
     return 0;
 }
 
+/* mcuda-prof v1 (kernel launches total_ms min_us grid block regs smem_static smem_dyn occ_theory occ_achieved bytes sass) joined
+   to the run's remarks: a kernel of 1 ms or more a run whose theoretical occupancy is a third or less gets a tier-2 remark
+   (measured: the launch's own registers and shared memory), and the human report a line for it */
+void nwc_prof_join(const char *pf, const char *out)
+{
+    FILE *f = fopen(pf, "r"), *o = f ? fopen(out, "a") : nullptr;
+    if (!o) {
+        if (f) fclose(f);
+        return;
+    }
+    char line[1024];
+    int said = 0;
+    while (fgets(line, sizeof line, f)) {
+        char kn[64], grid[48], block[48];
+        int launches = 0, regs = 0;
+        double tot = 0, minus = 0, occ = 0;
+        long sst = 0, sdy = 0;
+        if (strncmp(line, "mcuda-prof\t", 11) ||
+            sscanf(line + 11, "%63s %d %lf %lf %47s %47s %d %ld %ld %lf", kn, &launches, &tot, &minus, grid, block, &regs, &sst, &sdy, &occ) != 10)
+            continue;
+        if (launches < 1 || tot / launches < 1.0 || occ > 0.34) continue;
+        int thr = 0, bx = 1, by = 1, bz = 1;
+        if (sscanf(block, "%dx%dx%d", &bx, &by, &bz) == 3) thr = bx * by * bz;
+        const long rpb = (long)regs * thr, smb = sst + sdy;
+        const char *by_what = rpb >= 32768 && rpb * 2 > 65536 ? "registers" : smb > 50000 ? "shared memory" : "registers and shared memory";
+        char kb[64];
+        snprintf(kb, sizeof kb, "%s", kn);
+        const size_t kl = strlen(kb);
+        if (kl > 2 && kb[kl - 2] == '_') kb[kl - 2] = 0;
+        fprintf(o, "nwc-remark v1\tprof\t2\t%s\t-\t-\t-\treal\toccupancy-low\ttheoretical occupancy %.3f: %d registers x %d threads, %ld bytes shared "
+                   "(grid %s, %.2f ms a launch x %d): bound by %s\tfewer registers a thread (a smaller tile, less unrolled) or a block shape that fits more blocks an SM\n",
+                kb, occ, regs, thr, smb, grid, tot / launches, launches, by_what);
+        if (!said++) fprintf(stderr, "nwc explain: kernels at a third of the SM's warps or less (mcuda's launch profile):\n");
+        fprintf(stderr, "  %8.3f ms x %-4d %s  occupancy %.3f, %d regs x %d threads, %ld B shared, grid %s\n", tot / launches, launches, kb, occ, regs, thr, smb, grid);
+    }
+    fclose(f), fclose(o);
+}
+
 int nwc_explain_main(int argc, char **argv)
 {
     if (argc >= 3 && !strcmp(argv[0], "--diff")) return xdiff(argv[1], argv[2]);
@@ -605,12 +643,16 @@ int nwc_explain_main(int argc, char **argv)
         out = rp;
     }
     unlink(out);
+    /* mcuda's launch profile (MCUDA_PROF: each kernel's registers, shared memory, theoretical occupancy), joined below */
+    char pp[1200] = "";
+    if (!getenv("MCUDA_PROF")) snprintf(pp, sizeof pp, "%s.prof", out), unlink(pp), setenv("MCUDA_PROF", pp, 1);
     setenv("NWC_EXPLAIN", "1", 1), setenv("NWC_REMARKS", out, 1);
     if (!getenv("NWC_KEEP_SOURCE")) setenv("NWC_KEEP_SOURCE", "1", 1);   /* (mcc's remarks name lines of the kernels' source) */
     extern char **environ;
     const pid_t pid = nwc_spawn(prog, args, environ, 0);
     int st = 0;
     if (pid <= 0 || waitpid(pid, &st, 0) < 0) return fprintf(stderr, "nwc explain: cannot run %s\n", prog), 1;
+    if (pp[0]) nwc_prof_join(pp, out);
     fprintf(stderr, "nwc explain: remarks in %s (nwc explain --diff %s <another run's>)%s\n", out, out,
             getenv("NWC_CACHE") ? "" : "; mcc's remarks only for kernels compiled in this run: a fresh NWC_CACHE sees them all");
     return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
