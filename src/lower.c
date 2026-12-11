@@ -3188,6 +3188,10 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             /* (or a function of the conv's output alone and of small things, the bias, the ReLU: the epilogue evaluates it,
                find_epis' rule; NWC_NO_QEPIX=1: not so) */
             if (!dconv_fwd(&L, y) && !(fx && strcmp(fx, "0")) && y->rank == 5) y = fq_conv(&L, mat, y, nwc_numel(y), 0);
+            if (getenv("NWC_SQ_LOG"))
+                fprintf(stderr, "fq: site %d a3 %d in %s y %s fwd %d str %d users %d fma %d\n", (int)t->a[4], (int)t->a[3], nwc_op_name[t->in[0]->op],
+                        y ? nwc_op_name[y->op] : "-", y && !is_leaf(y) ? dconv_fwd(&L, y) : -1, y && !is_leaf(y) && y->op == OP_CONV ? conv_strided(y) : -1,
+                        y ? L.g.users[y->lix - 1] : -1, y && !is_leaf(y) && y->op == OP_CONV ? conv_fma(&L, y) : -1);
             if (!y || is_leaf(y) || !dconv_fwd(&L, y) || conv_strided(y) || L.g.users[y->lix - 1] != 1 || y->rank != 5) continue;
             int root = 0;
             for (int r = 0; r < nr; r++) root |= roots[r] == y;
