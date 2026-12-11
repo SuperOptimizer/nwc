@@ -61,7 +61,7 @@ nt nt_full(nt_dtype, int rank, const int64_t *shape, double v);
 nt nt_arange(int64_t n);                                                   /* I32 [n]: 0 .. n-1 */
 nt nt_rand(int rank, const int64_t *shape, uint64_t seed);                 /* real uniform [0, 1), a pure function of seed and index */
 
-/* initialisers for parameters, on the host, from a seed */
+/* initialisers for parameters, on the host, from a seed: made when the value is first read (a checkpoint loaded over one skips it) */
 void nt_init_normal(nt p, double std, uint64_t seed);
 void nt_init_uniform(nt p, double lo, double hi, uint64_t seed);
 void nt_init_he(nt p, int64_t fan_in, uint64_t seed);                      /* normal, std sqrt(2 / fan_in) */
