@@ -442,6 +442,30 @@ The direct conv's weight gradient at small channel counts (16 to 48 output chann
 forward 64x32 (x2) are what is left of the big nets' kernel time; ssl_heads' and the ViTs' GEMMs at x1.7 to x3. The rows
 of x20 and more are kernels of microseconds.
 
+## ssl_heads inference: the output reduced on the device (wf/sslout)
+
+ssl_heads' 8.3x on the RTX PRO 6000 (336.8 ms at 64^3 against 40.7 ms of floor, 56.5 ms of kernels) was not its kernels: an
+inference step downloaded its dense head logits, [S][8192] f32, 8.6 GB at 64^3, and a 1.07 GB concat copy built them. What the
+head's logits are used for at inference is the prototype assignment, so the example now reduces them on the device to, per
+position, the argmax and its softmax probability ([S][2], `assign` in examples/nets/ssl_heads.c; `NET_SSL_LOGITS=1` keeps the
+dense logits, for --ref and anyone who wants them). netbench now counts host transfers in a step's floor: the floor is the
+larger of the kernels' floors and the bytes up and down at `NETBENCH_PCIE_GBS` (28, measured: main downloads 1.07 GB at 32^3
+in 38.3 ms on a 5060 Ti's PCIe 5.0 x8), so an output-bound step no longer reads as slow kernels.
+
+RTX 5060 Ti (gpu1), `NWC_GEMM=bf16`, cached tune, ms a step (min):
+
+| build | 32^3 step | kernels | host MB | 64^3 step |
+|---|---|---|---|---|
+| main ef88066 | 59.6 | 21.3 | 1090 | does not fit (17.2 GB live) |
+| wf/sslout, `NET_SSL_LOGITS=1` | 59.2 | 21.2 | 1090 | |
+| wf/sslout, four passes over the logits | 26.6 | 25.9 | 17 | 209.8 |
+| wf/sslout, three (the row max taken once) | 24.0 | 23.4 | 17 | |
+
+What is left: the 32768x8192x256 logits GEMM writes 1.07 GB (at 32^3) that three reductions read back, ~10 ms against the
+GEMM's own 2.6 ms MAC floor: the row statistics belong in that GEMM's epilogue (or at least sibling reductions of different
+ops in one kernel: `redfuse` takes only same-op channel reductions). The GEMMs are 1.3-1.8x their floor (the 8192-wide K 256
+one the worst).
+
 ## Per net: the 10 kernels losing the most time to their floor
 
 #### wind96, train (1x4x128x128x128): 277.7 ms a step, kernels 242.2 ms, floor 102.03 ms (step x2.7, kernels x2.4), 1416 GMAC, 53.56 GB
