@@ -164,11 +164,12 @@ static void plan(const kern *k, aplan *c)
    the query blocks' 7). NWC_ATTN_FA2: 1 dq in 64-bit fixed point, a query's scale from a bound on its row (graph.c),
    the same bits in every run; unset or q the query blocks' dq; atomic float atomics (not the same bits run to run); 0 summed in
    the kernel, the query blocks' dq */
+static int attn_tc_off(void);
 int nwc_attn_fa2(int64_t Sk, int64_t D, int64_t Dv)   /* (the q and atomic modes' rowsum(dO o) input; v3 computes its own: attn_prep) */
 {
     const char *g = getenv("NWC_GEMM");
     const int m = attn_bmode(Sk);
-    return g && !strcmp(g, "bf16") && D <= 128 && Dv <= 128 && (m == 1 || m == 2);
+    return g && !strcmp(g, "bf16") && !attn_tc_off() && D <= 128 && Dv <= 128 && (m == 1 || m == 2);
 }
 int nwc_attn_fixed(const kern *k) { return k->kind == K_ATTN && k->dc[7] && nwc_attn_tc(k) && attn_bmode(k->dc[2]) == 3; }
 int nwc_attn_zero(const kern *k)
@@ -179,10 +180,16 @@ int nwc_attn_zero(const kern *k)
     return c.fa2;
 }
 
+/* NWC_ATTN_TC=0: the attention on the f32 kernels whatever NWC_GEMM says (the reference a bf16 run's attention is checked against) */
+static int attn_tc_off(void)
+{
+    const char *t = getenv("NWC_ATTN_TC");
+    return t && !strcmp(t, "0");
+}
 int nwc_attn_tc(const kern *k)
 {
     const char *g = getenv("NWC_GEMM");
-    return k->kind == K_ATTN && g && !strcmp(g, "bf16") && k->dc[3] <= 128 && k->dc[4] <= 128;
+    return k->kind == K_ATTN && g && !strcmp(g, "bf16") && !attn_tc_off() && k->dc[3] <= 128 && k->dc[4] <= 128;
 }
 
 int nwc_attn_f8(const kern *k)
