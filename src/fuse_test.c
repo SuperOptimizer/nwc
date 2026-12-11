@@ -373,3 +373,49 @@ static int test_fuse_gacc(void)
     return e > 1e-2;
 }
 NWC_TEST(fuse_gacc);
+
+/* a map reading a node of its expression twice - silu(s) = s * sigmoid(s) of two convs' sum, and in the backward a data
+   gradient read by both factors of silu's derivative: the conv's epilogue computes it all the same (lower.c ep_count),
+   against NWC_EPI_DAG=0 (those maps their own kernels) */
+static int edag_run(int64_t *nk, float *out)
+{
+    enum { C = 32, D = 24 };
+    static float x[C * D * D * D];
+    for (int i = 0; i < C * D * D * D; i++) x[i] = (float)sin(i * 0.29) + 0.2f * (float)cos(i * 0.017);
+    nt W[3];
+    for (int i = 0; i < 3; i++) {
+        char nm[4] = {'v', (char)('0' + i), 0};
+        W[i] = nt_param(nm, 5, (int64_t[]){C, C, 3, 3, 3}), nt_init_he(W[i], C * 27, 7 + i);
+    }
+    const int pad[3] = {1, 1, 1};
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){1, C, D, D, D}, x);
+    nt a = nt_silu(nt_conv(X, W[0], nullptr, pad, nullptr, 1));
+    nt s = nt_silu(nt_add(nt_conv(a, W[1], nullptr, pad, nullptr, 1), nt_conv(a, W[2], nullptr, pad, nullptr, 1)));
+    nt l = nt_mean_all(nt_square(nt_conv(s, W[1], nullptr, pad, nullptr, 1))), g[3];
+    nt_grad(l, 3, W, g);
+    nt_out(g[0], out);
+    nt_step_end();
+    *nk = nt_mem_last().kernels;
+    nt_free_all();
+    return C * C * 27;
+}
+static int test_fuse_epidag(void)
+{
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    static float a[32 * 32 * 27], b[32 * 32 * 27];
+    int64_t k0, k1;
+    setenv("NWC_EPI_DAG", "0", 1);
+    nwc_jit_reset();
+    const int n = edag_run(&k0, a);
+    unsetenv("NWC_EPI_DAG");
+    nwc_jit_reset();
+    edag_run(&k1, b);
+    nwc_jit_reset();
+    double e = 0, mx = 0;
+    for (int i = 0; i < n; i++) mx = fmax(mx, fabs(a[i]));
+    for (int i = 0; i < n; i++) e = fmax(e, fabs(a[i] - b[i]) / mx);
+    printf("  kernels %lld -> %lld, max rel diff %.1e\n", (long long)k0, (long long)k1, e);
+    return e > 1e-2;
+}
+NWC_TEST(fuse_epidag);
