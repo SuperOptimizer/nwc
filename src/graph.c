@@ -102,6 +102,13 @@ void nt_step_begin(void)
     if (nwc_cur.open) nwc_fail("nt_step_begin: a step is already open");
     nwc_cur.open = 1, qseq = 0, psite = 0;
     if (nwc_prec_auto() && !getenv("NWC_GEMM")) setenv("NWC_GEMM", "bf16", 1);   /* (NWC_PREC auto: the tensor cores' formats) */
+    /* (NWC_ACT bf16 / fp8 / mx4 on the GPU: the tensor cores too, unless NWC_GEMM says otherwise. Without it the convs ran f32
+       FMA on operands stored in the format, the block-scaled mma never used: NWC_ACT=mx4 trained the full winding net at 7.1 s a
+       step on a 5060 Ti against auto's 2.2, and the tests' mx4 mode tested f32 convs) */
+    {
+        const char *a = getenv("NWC_ACT");
+        if (a && (!strcmp(a, "bf16") || !strcmp(a, "fp8") || !strcmp(a, "mx4")) && !getenv("NWC_GEMM") && nwc_backend() == BK_GPU) setenv("NWC_GEMM", "bf16", 1);
+    }
     /* (NWC_PREC_FORCE or NWC_PREC=search without NWC_GEMM: the GPU's convs run f32 FMA, where a site's format means little and
        costs the f32 time - ift3 22 ms against 10 on a PRO 4500: warned, not set, the tests' modes being their own) */
     static int gw;
