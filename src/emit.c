@@ -508,7 +508,12 @@ static void acc_add(sbuf *b, const kern *k, int root, int ind)
 static void emit_c_gemm(sbuf *b, const jprog *p, int ki);
 
 /* a stored format's writer (lower.c qst_kernel): blocks p (bw channels at one position) of the domain [N][spatial...][nb] */
-int64_t nwc_qst_tiles(const kern *k) { const int64_t nb = k->shape[k->rank - 1]; return (prod(k->shape, 0, k->rank) / nb + 31) / 32 * nb; }
+static int qst_wide(const kern *k);
+int64_t nwc_qst_tiles(const kern *k)
+{
+    const int64_t nb = k->shape[k->rank - 1], G = qst_wide(k);
+    return (prod(k->shape, 0, k->rank) / nb + 31) / 32 * (G ? (nb + G - 1) / G : nb);
+}
 static int big_load(const kern *k, int e, int64_t *best, int depth);
 /* a stored format's writer whose largest operand is contiguous along the block's channels (channels-last), 256 a multiple of
    its channels: a thread one channel throughout (its tile read along the channels), what depends on the channel alone (a
@@ -533,6 +538,27 @@ static int qst_pf(const kern *k)
 {
     const char *e = getenv("NWC_QST_POS");
     return !(e && !strcmp(e, "0")) && k->red[0] <= 32;
+}
+/* a bf16 writer of narrow channel blocks (a channels-last tensor padded to 4: 4 channels a block): a tile G blocks of its 32
+   positions (G * bw = 32 channels) instead of one, so that a position's run of 64 bytes is stored by 8 neighbouring threads
+   - one block a tile left half the threads idle and stored 8 bytes a position, 136 apart. A warp a block: its position's
+   terms once, then its channels, each select's arms as branches. winding's 65-channel concat writers 22.2 -> 8.7 ms
+   (floor 3.5). G (0: not). NWC_QST_WIDE=0: not */
+static int qst_cl(const kern *k);
+static int qst_pf(const kern *k);
+static void emit_sub(sbuf *b, const kern *k, int root, int ind);
+static _Thread_local const int *sub_lvl;
+static int qst_wide(const kern *k)
+{
+    static int off = -1;
+    if (off < 0) off = getenv("NWC_QST_WIDE") && !atoi(getenv("NWC_QST_WIDE"));
+    if (off || k->kind != K_QST || !k->p.prog || k->p.prog->backend != BK_GPU || (int)k->p.prog->slot[k->out].dt != ST_BF16 || k->nst ||
+        k->red[0] > 4 || 32 % k->red[0] || qst_cl(k) || !qst_pf(k))   /* (a warp a block: 16-channel blocks, two a tile, left six
+                                                                              warps idle - papyrus' writer 9.8 -> 18.7 ms) */
+        return 0;
+    const int64_t nb = k->shape[k->rank - 1];
+    const int G = 32 / (int)k->red[0];
+    return nb > 1 ? (int)(nb < G ? nb : G) : 0;
 }
 static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
 {
@@ -572,6 +598,40 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
                (long long)S);
         }
         sb(b, "    }\n}\n");
+        lv_free(&L);
+        return;
+    }
+    const int G = cu ? qst_wide(k) : 0;
+    if (G) {
+        const int CW = G * bw;   /* (channels a tile; a lane of 8 a position stores CW / 8) */
+        sb(b, "    __shared__ float qt[%d];\n", 33 * CW);
+        sb(b, "    for (int64_t tb = blockIdx.x; tb < %s; tb += gridDim.x) {\n", num('l', nwc_qst_tiles(k)));
+        sb(b, "        const int64_t blk0 = (int64_t)%s * %d, pos0 = (int64_t)%s * 32;\n", umod("(unsigned)tb", (nb + G - 1) / G), G,
+           udiv("(unsigned)tb", (nb + G - 1) / G));
+        sb(b, "        const int pl = threadIdx.x & 31, ok = pos0 + pl < %s;\n", num('l', np));
+        /* (the warps take the tile's (block, channel) pairs in turn: one block's few channels a loop left half of them idle) */
+        sb(b, "        for (int g = (int)(threadIdx.x >> 5); g < %d; g += 8) {\n", G);
+        sb(b, "            const int64_t blk = blk0 + g;\n");
+        sb(b, "            const int64_t p = (ok && blk < %s ? pos0 + pl : %s) * %s + (blk < %s ? blk : %s);\n", num('l', nb), num('l', np - 1),
+           num('l', nb), num('l', nb), num('l', nb - 1));
+        unravel_vars(b, k, 0, r, k->shape, "p", 12);
+        emit_level(b, &L, 1, 12);
+        sb(b, "            #pragma unroll\n            for (int c = 0; c < %d; c++) {\n                const int64_t v%d = c;\n", bw, r);
+        if (!(getenv("NWC_QST_LAZY") && !atoi(getenv("NWC_QST_LAZY")))) {   /* (a select's arms as branches: a concat's three
+                                                                               pieces each loaded for every channel. NWC_QST_LAZY=0: not) */
+            sub_lvl = L.lvl;
+            emit_sub(b, k, k->root, 16);
+            sub_lvl = nullptr;
+        } else emit_level(b, &L, 2, 16);
+        sb(b, "                qt[(g * %d + c) * 33 + pl] = ok && blk < %s ? t%d : 0.0f;\n            }\n        }\n        __syncthreads();\n", bw,
+           num('l', nb), k->root);
+        sb(b, "        {\n            const int ql = threadIdx.x >> 3, j0 = (threadIdx.x & 7) * %d;\n", CW / 8);
+        sb(b, "            const int64_t pos = pos0 + ql;\n");
+        sb(b, "            if (pos < %s) {\n", num('l', np));
+        for (int i = 0; i < CW / 8; i++)
+            sb(b, "                if (blk0 * %d + j0 + %d < %s) b%d[(pos * %s + blk0) * %d + j0 + %d] = nwc_stbf(qt[(j0 + %d) * 33 + ql]);\n", bw, i,
+               num('l', nb * bw), o, num('l', nb), bw, i, i);
+        sb(b, "            }\n        }\n        __syncthreads();\n    }\n}\n");
         lv_free(&L);
         return;
     }
@@ -1749,11 +1809,15 @@ static void emit_owned(sbuf *b, const kern *k, const char *u, const int *own, in
         sb(b, "%*s    t%d = t%d;\n%*s}\n", ind, "", e, x->c, ind, "");
     }
 }
+static _Thread_local const int *sub_lvl;   /* (set: the nodes of a level below 2 are there already, not emitted again) */
 static void emit_sub(sbuf *b, const kern *k, int root, int ind)
 {
     const int n = k->p.n;
     char *u = calloc((size_t)n + 1, 1);
     mark_reach(k, root, u);
+    if (sub_lvl)
+        for (int e = 0; e < n; e++)
+            if (u[e] && sub_lvl[e] >= 0 && sub_lvl[e] < 2) u[e] = 0;
     int nsel = 0;
     for (int e = 0; e < n; e++) nsel += u[e] && k->p.x[e].k == X_SEL;
     if (!nsel || !lazy_sel()) {
