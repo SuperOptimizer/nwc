@@ -11,8 +11,12 @@
 # from a request's arrival until the queue is empty), and a gate that arrives waits only for the jobs on gpu0 then, at
 # most GATEQ_GPU0_CAP seconds (1800) from each one's start: a job past that when a gate waits is stopped (its process
 # group, TERM then KILL; the job's output says so, exit 143). -e SECONDS: the job's expected time; above the cap, it
-# never takes gpu0. The GPU the job got is the first line under the lock: "gpurun: gpuN ...".
+# takes gpu0 only while no gate is queued, and is stopped as any other past the cap when one comes. The GPU the job got is the first line under the lock: "gpurun: gpuN ...".
 # Waiters are served first come first served (/tmp/gpurun-wait: a waiter takes a GPU only when no older waiter could).
+# A reserved GPU (/data/nwc-gateq/reserve-gpuN, its first word the owner's tag: gpu1 is "mega"'s, the 3D-ink project's long
+# training runs, 2026-12-11) is its owner's alone: -g any leaves it out, -g N of it refuses, and its owner's jobs take it
+# with -g TAG (the GPUs reserved for TAG) or GPURUN_OWNER=TAG. With gpu1 reserved, everyone else's jobs share gpu0 with the
+# gate queue: a timing job fits between gates (the 30-minute stop below); -e past the cap waits for an idle queue.
 #
 # Exclusive or shared (-c): a timing job (a bench, an A/B, a profile, tuning) is exclusive, as before: the GPU is its
 # alone. A job whose result does not depend on timing (a --ref check, a test, a determinism or fit check) passes -c:
@@ -44,7 +48,7 @@
 #   sh scripts/gpurun.sh build/examples/winding train ckpt.pt --bench 5
 #   sh scripts/gpurun.sh -c build/examples/winding infer ckpt.pt --ref DIR
 G=any T=1800 DRYONLY=0 SH=0 EST=0
-use() { echo "usage: gpurun.sh [-g any|0|1|same:KEY] [-c] [-e SECONDS] [-t SECONDS] [-n] COMMAND [ARGS...]" >&2; exit 2; }
+use() { echo "usage: gpurun.sh [-g any|0|1|same:KEY|TAG] [-c] [-e SECONDS] [-t SECONDS] [-n] COMMAND [ARGS...]" >&2; exit 2; }
 while getopts g:t:e:nc o; do
     case $o in g) G=$OPTARG ;; t) T=$OPTARG ;; e) EST=$OPTARG ;; n) DRYONLY=1 ;; c) SH=1 ;; *) use ;; esac
 done
@@ -52,9 +56,21 @@ shift $((OPTIND - 1))
 [ $# -ge 1 ] || use
 # (same:KEY: the GPU the first call with KEY got, recorded in /tmp/gpurun-same/KEY; the first one takes any)
 SK=
-case $G in same:?*) SK=${GPURUN_DIR:-/tmp}/gpurun-same/${G#same:}; mkdir -p "${SK%/*}" 2>/dev/null; G=any; [ -s "$SK" ] && G=$(cat "$SK") ;; esac
-case $G in any) GS="1 0" ;; 0|1) GS=$G ;; *) use ;; esac
 Q=${GATEQ:-/data/nwc-gateq} CAP=${GATEQ_GPU0_CAP:-1800}
+# (reservations: GPU N's owner, the first word of GATEQ/reserve-gpuN, or nothing)
+resv() { r=; [ -s "$Q/reserve-gpu$1" ] && read -r r _ < "$Q/reserve-gpu$1"; echo "$r"; }
+OWN=${GPURUN_OWNER:-}
+case $G in same:?*) SK=${GPURUN_DIR:-/tmp}/gpurun-same/${G#same:}; mkdir -p "${SK%/*}" 2>/dev/null; G=any; [ -s "$SK" ] && G=$(cat "$SK")
+    [ -n "$(resv "$G")" ] && [ "$(resv "$G")" != "$OWN" ] && G=any ;; esac   # (a key bound to a GPU reserved since: any)
+case $G in
+any) GS= ; for g in 1 0; do r=$(resv $g); [ -z "$r" ] || [ "$r" = "$OWN" ] && GS="$GS $g"; done; GS=${GS# } ;;
+0|1) r=$(resv "$G"); [ -z "$r" ] || [ "$r" = "$OWN" ] || { echo "gpurun: gpu$G is reserved for $r ($Q/reserve-gpu$G): -g any (or -g $r, its owner's)" >&2; exit 2; }
+     GS=$G ;;
+[a-z]*) OWN=$G GS=; for g in 0 1; do [ "$(resv $g)" = "$G" ] && GS="$GS $g"; done; GS=${GS# }
+     [ -n "$GS" ] || { echo "gpurun: no GPU is reserved for $G ($Q/reserve-gpuN)" >&2; exit 2; } ;;
+*) use ;;
+esac
+[ -n "$GS" ] || { echo "gpurun: every GPU is reserved ($Q/reserve-gpu*)" >&2; exit 2; }
 L=${GPURUN_LOG:-./gpurun-dry.log}
 # GPU G's memory in MiB, FIELD total or free (scripts/gpumem.sh: mcuda-smi, on the NVIDIA driver's own interface)
 gpumem() { sh "$(dirname "$0")/gpumem.sh" "$1" "memory.$2"; }
@@ -98,7 +114,9 @@ me=$WL/$(date +%s%N)-$$
 echo "v2 $(echo $GS | tr ' ' ,) $SH $EST $*" | tr '\n' ' ' > "$me"
 trap 'rm -f "$me"' EXIT
 trap 'exit 130' INT TERM HUP
-gated() { grep -qsw gpu0 "$Q/gpus" && [ -n "$(ls -A "$Q/req" 2>/dev/null)" ]; }   # (gpu0's queue has a gate)
+# (gpu0's queue has a gate: a request queued and a runner gating - a request left without a runner, the runner's lock free,
+# holds nobody off gpu0)
+gated() { grep -qsw gpu0 "$Q/gpus" && [ -n "$(ls -A "$Q/req" 2>/dev/null)" ] && ! flock -n "$Q/runner.lock" true 2>/dev/null; }
 older() {   # G: a live waiter that came before this one and could take G now (gpu0: none past the cap while gates use it)
     for w in $(ls "$WL" | sort); do
         [ "$WL/$w" = "$me" ] && return 1
@@ -110,7 +128,7 @@ older() {   # G: a live waiter that came before this one and could take G now (g
             we=0
         fi
         case " $wg " in *" $1 "*) ;; *) continue ;; esac
-        [ "$1" = 0 ] && [ "${we:-0}" -gt "$CAP" ] 2>/dev/null && grep -qsw gpu0 "$Q/gpus" && continue
+        [ "$1" = 0 ] && gated && continue   # (gpu0 while a gate waits: nobody's)
         return 0
     done
     return 1
@@ -126,7 +144,7 @@ used() {   # G: the MiB the live shared jobs on G hold (their /tmp/gpurun-jobs f
 GOT= said=
 while [ -z "$GOT" ]; do
     for g in $GS; do
-        [ "$g" = 0 ] && { gated || { [ "$EST" -gt "$CAP" ] && grep -qsw gpu0 "$Q/gpus"; }; } && continue
+        [ "$g" = 0 ] && gated && continue
         older "$g" && continue
         exec 9> "$LD/intgate-gpu$g.lock"
         if [ $SH = 1 ]; then
