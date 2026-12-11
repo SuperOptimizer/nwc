@@ -2821,7 +2821,8 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             if (!k->lid) continue;
             int lo = 0, hi = n - 1, b = -1;
             while (lo <= hi) {
-                const int m = (lo + hi) / 2, id = L.g.list[ord[m]]->id;
+                const int m = (lo + hi) / 2;
+                const uint64_t id = L.g.list[ord[m]]->id;
                 if (id == k->lid - 1) { b = ord[m]; break; }
                 if (id < k->lid - 1) lo = m + 1; else hi = m - 1;
             }
