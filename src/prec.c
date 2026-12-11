@@ -902,15 +902,16 @@ static uint64_t signature(int nr, nt_node *const *roots, const int *kinds)
     return h;
 }
 /* the sites' signature: each site's kind, its node's op and rank, a weight's shape (a conv's, an attention's head dims), in site
-   order, and the roots' kinds - not the graph between them, so a batch of 4 sheets keys as one of 3 (the winding surface
-   model's per-sheet ops made its graph signature differ, and auto fell to the rules) */
+   order, and the roots' kinds - not the graph between them (a change elsewhere in the graph - attention v3's backward
+   inputs - re-keyed the winding model's graph signature, and auto fell to the rules), nor the GEMM sites (nwc_gemm_mx_ok:
+   on or off, one key; a line read over the other sites, the GEMMs bf16) */
 static uint64_t site_sig(int nr, const int *kinds, const site *S, int ns)
 {
     uint64_t h = 0x9e3779b97f4a7c15ull;
 #define MIX(x) (h = (h ^ (uint64_t)(x)) * 0x100000001b3ull)
-    MIX(ns);
     for (int i = 0; i < ns; i++) {
         const nt_node *t = S[i].t;
+        if (t && t->op == OP_MATMUL) continue;
         MIX(S[i].kind);
         if (!t) { MIX(0xff); continue; }
         MIX(t->op | t->rank << 8);
@@ -1015,7 +1016,7 @@ static char *auto_choice(int nr, nt_node *const *roots, const int *kinds, nt_nod
     if (!as) {   /* (a line from before the GEMMs were sites, nwc_gemm_mx_ok: its choice for the other sites, the GEMMs bf16) */
         int ng = 0;
         for (int i = 0; i < ns; i++) ng += !(S[i].t && S[i].t->op == OP_MATMUL);
-        char *a0 = ng < ns ? tab_find(sig, 0, ng, who, sizeof who) : nullptr;
+        char *a0 = ng < ns ? tab_find(sig, ssig, ng, who, sizeof who) : nullptr;
         if (a0) {
             as = malloc((size_t)ns + 1);
             for (int i = 0, j = 0; i < ns; i++) as[i] = S[i].t && S[i].t->op == OP_MATMUL ? 'b' : a0[j++];
