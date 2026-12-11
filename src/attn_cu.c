@@ -183,7 +183,7 @@ static void splan_of(const kern *k, splan *c)
         c->QS = c->QT + 4, c->PS = c->QT + 4, c->NT = c->QT / 4 * 16;
         const size_t kp = c->KS > c->PS ? (size_t)c->KS : (size_t)c->PS;   /* (P over k: 2 blocks an SM) */
         c->smem = sizeof(float) * ((size_t)c->D4 * c->QS + 64 * kp + 16 * (size_t)c->NJ * c->VS);
-        if (c->smem <= 99 * 1024) break;
+        if (c->smem <= (size_t)nwc_gpu_smem()) break;
     }
     c->NB = (int)(100 * 1024 / (c->smem + 1024));   /* blocks an SM (the register cap) */
     c->NB = c->NB < 1 ? 1 : c->NB > 1536 / c->NT ? 1536 / c->NT : c->NB;
@@ -198,7 +198,7 @@ int nwc_attn_simt(const kern *k)
     if (k->dc[7] && e && !strcmp(e, "fwd")) return 0;   /* (the backward on the scalar kernel) */
     splan c;
     splan_of(k, &c);
-    return c.smem <= 99 * 1024;
+    return c.smem <= (size_t)nwc_gpu_smem();   /* (an AMD GPU: 64 KB) */
 }
 void nwc_attn_grid(const kern *k, unsigned grid[3], unsigned block[3], size_t *smem)
 {
