@@ -236,3 +236,140 @@ static int test_fuse_headstats(void)
     return fail;
 }
 NWC_TEST_F(fuse_headstats, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* a GN U-Net layer's backward at one sample, 32 channels in 8 groups (winding's decoder): the norm's reductions - per channel
+   dy and dy x^ (the gain and bias gradients), per group the sums its input gradient needs: on the GPU one pass for the
+   first three (lower.c gsplit, redfuse), the same gradients as without (NWC_NO_GSPLIT=1 NWC_NO_REDFUSE=1) in fewer kernels */
+static int gnb_run(int64_t *nk, double *out, int n)
+{
+    enum { C = 32, D = 40 };   /* (40^3 positions: the sums split over blocks, their partials) */
+    static float x[C * D * D * D], r[C * D * D * D];
+    for (int i = 0; i < C * D * D * D; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011), r[i] = (float)cos(i * 0.13);
+    nt W0 = nt_param("w0", 5, (int64_t[]){C, C, 3, 3, 3}), W1 = nt_param("w1", 5, (int64_t[]){C, C, 3, 3, 3});
+    nt G = nt_param("g", 1, (int64_t[]){C}), B = nt_param("b", 1, (int64_t[]){C});
+    nt_init_he(W0, C * 27, 1), nt_init_he(W1, C * 27, 2), nt_init_uniform(G, 0.8, 1.2, 3), nt_init_uniform(B, -0.1, 0.1, 4);
+    const int pad[3] = {1, 1, 1};
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){1, C, D, D, D}, x), R = nt_input(NT_F32, 5, (int64_t[]){1, C, D, D, D}, r);
+    nt h = nt_silu(nt_group_norm(nt_conv(X, W0, nullptr, pad, nullptr, 1), 8, G, B, 1e-5));
+    nt l = nt_mean_all(nt_square(nt_sub(nt_conv(h, W1, nullptr, pad, nullptr, 1), R))), g[4];
+    nt_grad(l, 4, (nt[]){W0, W1, G, B}, g);
+    float *o[4];
+    int64_t off = 0;
+    for (int i = 0; i < 4; i++) o[i] = malloc(4 * (size_t)nwc_numel(g[i])), nt_out(g[i], o[i]);
+    nt_step_end();
+    *nk = nt_mem_last().kernels;
+    for (int i = 0; i < 4; i++) {
+        for (int64_t j = 0; j < nwc_numel(g[i]) && off < n; j++) out[off++] = o[i][j];
+        free(o[i]);
+    }
+    nt_free_all();
+    return (int)off;
+}
+static int test_fuse_gnbwd(void)
+{
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    static double a[80000], b[80000];   /* (the weight gradients, the gain and bias ones) */
+    int64_t k0, k1;
+    setenv("NWC_NO_GSPLIT", "1", 1), setenv("NWC_NO_REDFUSE", "1", 1);
+    nwc_jit_reset();
+    const int n = gnb_run(&k0, a, 80000);
+    unsetenv("NWC_NO_GSPLIT"), unsetenv("NWC_NO_REDFUSE");
+    nwc_jit_reset();
+    gnb_run(&k1, b, 80000);
+    nwc_jit_reset();
+    double e = 0, mx = 0;
+    for (int i = 0; i < n; i++) mx = fmax(mx, fabs(a[i]));
+    for (int i = 0; i < n; i++) e = fmax(e, fabs(a[i] - b[i]) / mx);
+    printf("  kernels %lld -> %lld, max rel diff %.1e\n", (long long)k0, (long long)k1, e);
+    return e > 1e-5 || (env_backend() == BK_GPU && k1 >= k0);
+}
+NWC_TEST_F(fuse_gnbwd, NWC_T_PLAIN);
+
+/* a LayerNormNd over the channels (dinovol's, winding's stem: x - mean read by the variance's sum and the scaling) after a
+   conv: x - mean recomputed by its readers, not stored (lower.c recompute; NWC_RECOMP_SHORT=0: stored), the same output */
+static int cln_run(int64_t *nk, float *out)
+{
+    enum { C = 32, D = 40 };   /* (2M elements: a large tensor, recompute's cost rule) */
+    static float x[2 * D * D * D];
+    for (int i = 0; i < 2 * D * D * D; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    nt W = nt_param("w", 5, (int64_t[]){C, 2, 3, 3, 3}), G = nt_param("g", 1, (int64_t[]){C}), B = nt_param("b", 1, (int64_t[]){C});
+    nt_init_he(W, 2 * 27, 1), nt_init_uniform(G, 0.8, 1.2, 3), nt_init_uniform(B, -0.1, 0.1, 4);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){1, 2, D, D, D}, x);
+    nt h = nt_conv(X, W, nullptr, (int[]){1, 1, 1}, nullptr, 1);
+    nt c = nt_sub(h, nt_mean(h, 2, 1));
+    nt y = nt_mul(c, nt_rsqrt(nt_adds(nt_mean(nt_square(c), 2, 1), 1e-5)));
+    y = nt_relu(nt_add(nt_mul(y, nt_reshape(G, 5, (int64_t[]){1, C, 1, 1, 1})), nt_reshape(B, 5, (int64_t[]){1, C, 1, 1, 1})));
+    nt_out(y, out);
+    nt_step_end();
+    *nk = nt_mem_last().kernels;
+    nt_free_all();
+    return C * D * D * D;
+}
+static int test_fuse_cln(void)
+{
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    static float a[32 * 40 * 40 * 40], b[32 * 40 * 40 * 40];
+    int64_t k0, k1;
+    setenv("NWC_RECOMP_SHORT", "0", 1);
+    nwc_jit_reset();
+    const int n = cln_run(&k0, a);
+    unsetenv("NWC_RECOMP_SHORT");
+    nwc_jit_reset();
+    cln_run(&k1, b);
+    nwc_jit_reset();
+    double e = 0, mx = 0;
+    for (int i = 0; i < n; i++) mx = fmax(mx, fabs(a[i]));
+    for (int i = 0; i < n; i++) e = fmax(e, fabs(a[i] - b[i]) / mx);
+    printf("  kernels %lld -> %lld, max rel diff %.1e\n", (long long)k0, (long long)k1, e);
+    return e > 1e-5;
+}
+NWC_TEST_F(fuse_cln, NWC_T_PLAIN);
+
+/* two branches' data gradients summed (a residual's, a skip's, a group norm's): the later data-gradient conv's epilogue
+   adds the other's (lower.c find_epis), the sum not a map of its own; the same gradients as without (NWC_NO_EPI=1) */
+static int gacc_run(int64_t *nk, float *out)
+{
+    enum { C = 32, D = 24 };
+    static float x[C * D * D * D];
+    for (int i = 0; i < C * D * D * D; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    nt W[3];
+    for (int i = 0; i < 3; i++) {
+        char nm[4] = {'w', (char)('0' + i), 0};
+        W[i] = nt_param(nm, 5, (int64_t[]){C, C, 3, 3, 3}), nt_init_he(W[i], C * 27, 1 + i);
+    }
+    const int pad[3] = {1, 1, 1};
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){1, C, D, D, D}, x);
+    nt a = nt_relu(nt_conv(X, W[0], nullptr, pad, nullptr, 1));
+    nt b = nt_add(nt_conv(a, W[1], nullptr, pad, nullptr, 1), nt_conv(nt_relu(nt_conv(a, W[2], nullptr, pad, nullptr, 1)), W[1], nullptr, pad, nullptr, 1));
+    /* (and a group norm's input gradient, computed [N][G][C/G x S], read through a reshape by the sum: lower.c ep_walk) */
+    b = nt_add(nt_silu(nt_group_norm(b, 8, nullptr, nullptr, 1e-5)), nt_conv(b, W[2], nullptr, pad, nullptr, 1));
+    nt l = nt_mean_all(nt_square(b)), g[3];
+    nt_grad(l, 3, W, g);
+    nt_out(g[0], out);
+    nt_step_end();
+    *nk = nt_mem_last().kernels;
+    nt_free_all();
+    return C * C * 27;
+}
+static int test_fuse_gacc(void)
+{
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    static float a[32 * 32 * 27], b[32 * 32 * 27];
+    int64_t k0, k1;
+    setenv("NWC_NO_EPI", "1", 1);
+    nwc_jit_reset();
+    const int n = gacc_run(&k0, a);
+    unsetenv("NWC_NO_EPI");
+    nwc_jit_reset();
+    gacc_run(&k1, b);
+    nwc_jit_reset();
+    double e = 0, mx = 0;
+    for (int i = 0; i < n; i++) mx = fmax(mx, fabs(a[i]));
+    for (int i = 0; i < n; i++) e = fmax(e, fabs(a[i] - b[i]) / mx);
+    printf("  kernels %lld -> %lld, max rel diff %.1e\n", (long long)k0, (long long)k1, e);
+    return e > 1e-2;
+}
+NWC_TEST(fuse_gacc);

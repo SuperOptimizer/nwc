@@ -31,7 +31,8 @@ for g in "$@"; do
 done
 for f in $(ls "$D/gpurun-wait" 2>/dev/null | sort); do
     p=${f##*-}; kill -0 "$p" 2>/dev/null || continue
-    read -r gs sh c < "$D/gpurun-wait/$f" 2>/dev/null
-    gg=; for x in $gs; do gg="$gg${gg:+/}$x"; done
+    read -r v gs sh est c < "$D/gpurun-wait/$f" 2>/dev/null
+    [ "$v" = v2 ] || { read -r gs sh c < "$D/gpurun-wait/$f" 2>/dev/null; est=; }   # (an older gpurun.sh's line)
+    gg=$(echo "$gs" | tr , /); [ "${est:-0}" != 0 ] && c="(-e $est) $c"
     printf '%-5s %-6s %7s %8s  %s\n' "gpu$gg" "$([ "$sh" = 1 ] && echo wait-c || echo wait)" "$(age $((now - ${f%%[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-*})))" "$p" "$c" | cut -c1-"$w"
 done
