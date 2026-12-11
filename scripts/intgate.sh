@@ -294,6 +294,8 @@ rprep() {
             git fetch -q --depth 1 ${NWC_REPO:-https://github.com/SuperOptimizer/nwc} $FULL && git checkout -q FETCH_HEAD && echo $FULL > .sha" ||
             { echo "intgate: $h: cannot fetch nwc $FULL from GitHub: is it pushed?" >&2; return 1; }
         tline "fetch nwc" "$h" "$t0" "$(date +%s)" 0 "$S8"
+    elif rsh "$h" "test -x /usr/bin/podsync.sh"; then
+        echo "intgate: $h is a pod (its image has podsync.sh): name it pod:NAME; nothing is uploaded to pods" >&2; return 1
     else
         rsh "$h" "rm -rf $d/src.new && mkdir -p $d/src.new $d/cache" &&
             git -C "$REPO" archive "$FULL" | rsh "$h" "tar -C $d/src.new -xf - && echo $FULL > $d/src.new/.sha && rm -rf $d/src && mv $d/src.new $d/src" || return 1
@@ -314,6 +316,9 @@ rprep() {
                 rsh "$h" "sh $d/podmcc.sh $MCCREV $d/mcc && echo $MCCID > $d/mcc/.id"; } ||
                 { echo "intgate: $h: cannot build microc $MCCREV from GitHub: is it pushed?" >&2; return 1; }
             tline "build mcc" "$h" "$t1" "$(date +%s)" 0 "$MCCREV"
+        elif rsh "$h" "test -x /usr/bin/podsync.sh"; then
+            # (a pod reached as ssh:HOST: nothing is uploaded to a pod; name it pod:NAME)
+            echo "intgate: $h is a pod (its image has podsync.sh): name it pod:NAME; nothing is uploaded to pods" >&2; return 1
         else
             tar -C "$MCCDIR" -czf - . | rsh "$h" "rm -rf $d/mcc && mkdir -p $d/mcc && tar -C $d/mcc -xzf - && echo $MCCID > $d/mcc/.id" || return 1
             tline "ship mcc" "$h" "$t1" "$(date +%s)" 0 "$(du -sh "$MCCDIR" | cut -f1)"
