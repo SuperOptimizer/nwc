@@ -231,8 +231,10 @@ acc:winding|acc:winding-untuned)
     # error relative to its max under ACC_MAXREL (3e-2); good builds give 1.56e-2 on every mcc tried (rms rel 2.4e-3), and
     # mcc 0e9abf8's miscompile 1.60e-1 when every other job passed. Train (refcpu, one step against f32 torch on the CPU):
     # the loss's relative error under ACC_LOSSREL (3e-2; good 9.9e-3) and every probed gradient's rms rel under
-    # ACC_GRADREL (0.3; good at most 0.13)
+    # ACC_GRADREL (0.3; good at most 0.13). Each graph has to match winding's calibrated precision table line
+    # (NWC_PREC_STRICT=1: a graph change re-keys it and auto would silently run the unchecked rules)
     gpu_env
+    export NWC_PREC_STRICT=1
     # (untuned, at the budget a950 found it miscompiles in, 7936M, ACC_VRAM: at 15104M the same build passed - a plan,
     # not chance, 2026-12-11)
     [ "$JOB" = acc:winding-untuned ] && [ -z "${NWC_VRAM:-}" ] && export NWC_VRAM=${ACC_VRAM:-7936M}
@@ -247,12 +249,15 @@ acc:winding|acc:winding-untuned)
     rel=$(printf '%s\n' "$l" | sed -n 's/.*(rel \([^)]*\)).*/\1/p')
     [ $r = 0 ] && [ -n "$rel" ] || why="infer: exit $r, no pts_r2 line ($(grep -m2 -i -E 'error|nwc:|fail' "$O/infer.log" | tr '\n' ' '));"
     [ -n "$why" ] || num "$rel" "${ACC_MAXREL:-3e-2}" || why="infer pts_r2 rel $rel over ${ACC_MAXREL:-3e-2};"
+    nomatch() { grep -m1 -E 'nwc prec: WARNING|its table line matched no graph' "$1" | cut -c1-200; }
+    [ -z "$(nomatch "$O/infer.log")" ] || why="$why infer: no precision table line: $(nomatch "$O/infer.log");"
     t1=$(date +%s)
     timeout 1200 build/examples/winding train "$CK" --ref "$DT" > "$O/train.log" 2>&1; r=$?
     lr=$(sed -n 's/^  loss: torch [^,]*, rel err \([^ ]*\).*/\1/p' "$O/train.log" | head -1)
     gw=$(awk '$1 ~ /^grad_/ { for (i = 1; i < NF; i++) if ($i == "rms" && $(i + 1) == "rel") { v = $(i + 2); if (v !~ /^[0-9.]+(e[-+]?[0-9]+)?$/ || v + 0 > m + 0) { m = v; n = $1 } } } END { print m, n }' "$O/train.log")
     [ $r = 0 ] && [ -n "$lr" ] || why="$why train: exit $r, no loss line ($(grep -m2 -i -E 'error|nwc:|fail' "$O/train.log" | tr '\n' ' '));"
     [ -z "$lr" ] || num "$lr" "${ACC_LOSSREL:-3e-2}" || why="$why train loss rel $lr over ${ACC_LOSSREL:-3e-2};"
+    [ -z "$(nomatch "$O/train.log")" ] || why="$why train: no precision table line: $(nomatch "$O/train.log");"
     [ -z "$lr" ] || num "${gw%% *}" "${ACC_GRADREL:-0.3}" || why="$why train ${gw#* } rms rel ${gw%% *} over ${ACC_GRADREL:-0.3};"
     w="infer $((t1 - t0)) s, train $(( $(date +%s) - t1 )) s"
     [ -z "$why" ] && echo "RESULT OK infer pts_r2 rel $rel, train loss rel $lr, worst grad rms rel ${gw%% *} ($w, NWC_VRAM=$NWC_VRAM)" ||

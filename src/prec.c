@@ -1057,6 +1057,38 @@ static int table_names(const char *md)
         if (line_names(prectab[i], net_name, md)) return 1;
     return 0;
 }
+/* a graph of a net that has calibrated lines for its mode, matching none of them: a graph change (a new op, a fused or split site)
+   re-keys it, and auto silently falls back to the unchecked rules (winding --discover's decoder ran on them, one site more than its
+   line). Loud, once a graph, naming the nearest line (the closest site count); NWC_PREC_STRICT=1 fails the run at exit */
+static int unmatched;
+static void unmatched_graph(int nr, const int *kinds, uint64_t sig, uint64_t ssig, int ns)
+{
+    int train = 0;
+    for (int r = 0; r < nr; r++) train |= kinds[r] == 1;
+    const char *md = train ? "train" : "infer";
+    if (!*net_name || !table_names(md)) return;
+    static uint64_t said[64];
+    static int nsaid;
+    for (int i = 0; i < nsaid; i++)
+        if (said[i] == ssig) return;
+    if (nsaid < 64) said[nsaid++] = ssig;
+    unmatched = 1;
+    const char *near = nullptr;
+    int nd = 1 << 30, nc = 0;
+    for (int i = 0; prectab[i]; i++) {
+        char n[64], m[16];
+        unsigned long long k;
+        int c;
+        if (sscanf(prectab[i], "%63s %15s %llx %d", n, m, &k, &c) == 4 && !strcmp(n, net_name) && !strcmp(m, md) && abs(c - ns) < nd) nd = abs(c - ns), nc = c, near = prectab[i];
+    }
+    char nk[64] = "";
+    if (near) sscanf(near, "%*s %*s %63s", nk);
+    fprintf(stderr, "nwc prec: WARNING: %s %s: this graph (signature %016llx, sites %016llx, %d sites) matches none of the net's calibrated table "
+                    "lines (nearest: %s, %d sites): it runs on the unchecked rules. Re-key or recalibrate its line (NWC_PREC_SITES dumps its sites)\n",
+            net_name, md, (unsigned long long)sig, (unsigned long long)ssig, ns, nk, nc);
+    nwc_remark("prec", 1, nullptr, -1, nullptr, "prec-graph-unmatched", -1, "re-key the net's table line by this graph's site signature, or calibrate it",
+               "%s %s: graph %016llx (%d sites) matches none of the net's table lines", net_name, md, (unsigned long long)ssig, ns);
+}
 static void net_check(void)
 {
     if (getenv("NWC_PREC_TABLE")) return;   /* (a test's own table) */
@@ -1071,7 +1103,7 @@ static void net_check(void)
             bad = 1;
         }
     const char *st = getenv("NWC_PREC_STRICT");
-    if (bad && st && strcmp(st, "0")) fflush(stderr), _exit(3);
+    if ((bad || unmatched) && st && strcmp(st, "0")) fflush(stderr), _exit(3);
 }
 void nt_prec_net(const char *name)
 {
@@ -1167,6 +1199,7 @@ static char *auto_choice(int nr, nt_node *const *roots, const int *kinds, nt_nod
         char n[64], m[16];
         if (as && sscanf(who, "%63s %15s", n, m) == 2 && !strcmp(n, net_name)) net_hit |= !strcmp(m, "train") ? 1 : 2;
     }
+    if (!as) unmatched_graph(nr, kinds, sig, ssig, ns);
     if (!as) {
         as = rules(nr, roots, kinds, S, ns);
         /* (loud, once a signature: a net the table should know that misses its line runs unchecked rules) */
@@ -1249,7 +1282,14 @@ static char *site_set(int nr, nt_node *const *roots, const int *kinds, const sit
     if (f) fclose(f);
     free(line);
     if (fs && *fs) fprintf(stderr, "nwc prec: NWC_PREC_SET %s: %d site formats set\n", fs, nset);
-    FILE *d = fd && *fd ? fopen(fd, "w") : nullptr;
+    static int dumped;   /* (every graph of the run, each under its header: a run of several graphs, winding --discover's encoder and decoder) */
+    FILE *d = fd && *fd ? fopen(fd, dumped++ ? "a" : "w") : nullptr;
+    if (d) {
+        int train = 0;
+        for (int r = 0; r < nr; r++) train |= kinds[r] == 1;
+        fprintf(d, "# %s %s graph, signature %016llx, sites %016llx, %d sites\n", *net_name ? net_name : "-", train ? "train" : "infer",
+                (unsigned long long)signature(nr, roots, kinds), (unsigned long long)site_sig(nr, kinds, S, ns), ns);
+    }
     for (int i = 0; d && i < ns; i++)
         fprintf(d, "%d %s %c %lld%s %s\n", i, skn[S[i].kind], o[i], (long long)site_vox(&S[i]), head[i] ? " head" : "", S[i].t ? site_op(&S[i], op, sizeof op) : "-");
     if (d) fclose(d);

@@ -258,7 +258,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_PREC_FORCE=<pattern>` | the sites' formats, cyclic: `f` `b` `8` `4` (tests) |
 | `NWC_PREC_SET=file` | an A/B over auto's or the search's choice: lines `text formats`, the sites whose net op contains `text` (`*` all, `#i-j` by index) take `formats`, 5 of `f b 8 4 .` for act, grad, staged act, staged grad, weight (`.` keeps); the heads kept |
 | `NWC_PREC_GROUPS=8` / `4` | `NWC_PREC=search`: the choice refined by groups of sites (a region of the net at one resolution) at fp8 / mx4, admitted greedily, the most time saved first, while the A/B stays within the bound (opt-in; its own cache key) |
-| `NWC_PREC_SITES=file` | writes the sites, a line each: index, kind, format, voxels, net op (the input to `NWC_PREC_SET`) |
+| `NWC_PREC_SITES=file` | writes the sites, a line each: index, kind, format, voxels, net op (the input to `NWC_PREC_SET`), every graph of the run under a header with its signatures and site count (a table line's key) |
+| `NWC_PREC_STRICT=1` | fail the run (exit 3) when a net with calibrated precision table lines compiles a graph none of them matches, or a line of it matched no graph; without it, a warning naming the graph and the nearest line (the gate's acc:winding sets it) |
 | `NWC_NO_GEMM` | f32 convs / matmuls not lowered to the GEMM kernel (tests) |
 | `NWC_NO_DCONV=1` | GPU: implicit GEMM instead of the direct conv |
 | `NWC_NO_DCONV_STRIDE=1`, `NWC_CONV2D_GEMM=1`, `NWC_NO_DW=1`, `NWC_DW_GEMM=1` | GPU: stride-2 convs, 2D convs, depthwise convs on the GEMM / plain maps |

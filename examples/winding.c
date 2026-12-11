@@ -28,7 +28,9 @@
        --ref DIR      input ct.u8 (192^3), sheets.f32 (M x 45: anchor zyx, frame 3x3, phi, emb 32), targets for train;
                       outputs are compared with DIR's *.f32 (ref_winding.py) and written to --out
        --zarr PATH --zyx Z Y X   read the cube from a zarr instead
-       --weights model|ema --steps N --out DIR --bench N (timed steps)
+       --weights model|ema --steps N --bench N (timed steps)
+       --out DIR      infer: the decoded surfaces (pts_r*, valid_r*), sheets.f32 and the encoder's band, phase and normal
+                      (scripts/sheetcmp.py, scripts/normflip.py compare two runs' as sheet discovery sees them)
        --save F.nwck  train: the weights and AdamW's state; winding train F.nwck resumes from it (moments, step count)
        --export F.pt  the weights as a PyTorch checkpoint, {"model": state dict} (train --steps 0: a conversion); the tensors
                       nwc does not build (buffers, unused modules) from CKPT.pt, or --export-base F.pt (resuming a .nwck)
@@ -2725,7 +2727,7 @@ int main(int argc, char **argv)
                 writef(out, fa, o_p[r], M * GF * GF * 3), writef(out, fb, o_v[r], M * GF * GF);
             }
         }
-        writef(out, "enc_band.f32", o_band, V), writef(out, "enc_phase.f32", o_phase, V);
+        writef(out, "enc_band.f32", o_band, V), writef(out, "enc_phase.f32", o_phase, V), writef(out, "enc_normal.f32", o_normal, 3 * V);
     }
     if (train && save) {   /* (the optimiser's step count with it: a resume continues AdamW's bias correction) */
         if (nt_save_opt(save, nopt ? &opt[0] : nullptr)) { fprintf(stderr, "winding: cannot save %s\n", save); return 1; }
