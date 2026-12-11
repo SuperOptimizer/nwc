@@ -331,6 +331,7 @@ henv() {   # HOST: the environment of intgate-host.sh there (PLAINDONE=1: the ru
         echo "HW=$d SRC=$d/src CACHE=$d/cache NWC_MCC=$d/mcc/mcc RUNID=$RUNID TUNED='$TUNED' PLAINDONE=$pd TESTJ=8 $WAITS $g" ;;
     esac
 }
+HOSTHELPERS="gpumem.sh"   # (the scripts intgate-host.sh calls from its own directory: shipped with it to a remote host)
 hrun() {   # HOST ARGS: intgate-host.sh ARGS on HOST
     h=$1; shift
     case $(kind "$h") in
@@ -363,6 +364,9 @@ rprep() {
             git -C "$REPO" archive "$FULL" | rsh "$h" "tar -C $d/src.new -xf - && echo $FULL > $d/src.new/.sha && rm -rf $d/src && mv $d/src.new $d/src" || return 1
     fi
     rsh "$h" "cat > $d/intgate-host.sh" < "$here/scripts/intgate-host.sh" || return 1
+    # its helpers beside it (intgate-host.sh calls them as "$HS/NAME.sh"; scripts/gatecheck.sh keeps HOSTHELPERS whole:
+    # shipping intgate-host.sh alone failed every pod job of every gate from ef88066 on, "gpu0's total memory unknown")
+    for f in $HOSTHELPERS; do rsh "$h" "cat > $d/$f" < "$here/scripts/$f" || return 1; done
     if [ "$(rsh "$h" "cat $d/mcc/.id 2>/dev/null")" != "$MCCID" ]; then
         t1=$(date +%s)
         if [ "$(kind "$h")" = pod ] && [ -z "$MCCREV" ]; then
@@ -370,7 +374,7 @@ rprep() {
         elif [ "$(kind "$h")" = pod ] && [ "$(rsh "$h" "cat /usr/VERSION 2>/dev/null")" = "$MCCREV" ] &&
             rsh "$h" "test -x /usr/mcc"; then
             # the image's own (the pod image: /usr/mcc, /usr/linux-x64, /usr/cuda, the layout of an install)
-            rsh "$h" "rm -rf $d/mcc && mkdir -p $d/mcc && for f in mcc linux-x64 cuda VERSION; do ln -s /usr/\$f $d/mcc/\$f; done && echo $MCCID > $d/mcc/.id" || return 1
+            rsh "$h" "rm -rf $d/mcc && mkdir -p $d/mcc && for f in mcc linux-x64 cuda VERSION; do ln -s /usr/\$f $d/mcc/\$f; done && { ! [ -x /usr/bin/mcuda-smi ] || ln -s /usr/bin/mcuda-smi $d/mcc/mcuda-smi; } && echo $MCCID > $d/mcc/.id" || return 1
             tline "image mcc" "$h" "$t1" "$(date +%s)" 0 "$MCCREV"
         elif [ "$(kind "$h")" = pod ]; then
             # microc at that revision from GitHub, built on the pod (scripts/podmcc.sh; the image's ext reused)
