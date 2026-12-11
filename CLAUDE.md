@@ -9,7 +9,8 @@ net in examples/nets/.
 ## Machines
 - **Laptop (WSL, RTX 5080 Laptop): no GPU jobs.** Edit, build, CPU tests only (`MCUDA_BACKEND=cpu build/nwc test`).
 - **forlindesk2** (ssh; 32 cores, 2x RTX 5060 Ti 16 GB, sm_120): all GPU work, the gate, warm caches. Work dirs under /data.
-- **Pods** (RunPod, /data/nwc-pods on forlindesk2: deploy.sh, podprep.sh, podsync.sh, status.sh): none for now; only when the user
+- **Pods** (RunPod, /data/nwc-pods on forlindesk2: deploy.sh, podprep.sh, podsync.sh, status.sh; vast.ai, interruptible,
+  scripts/vast/ into /data/nwc-vast, the same interface): none for now; only when the user
   asks. Never print the RunPod API key. Terminate pods when done.
 - Never modify or delete scroll data: /data/ultra-corpus, /vesuvius, ~/nas. Delete only dirs nwc work created, by name
   (no `rm` with globs, no `cd x && rm`).
