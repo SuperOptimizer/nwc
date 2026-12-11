@@ -229,10 +229,22 @@ static void remap_pool(xpool *x, const int *map, int own)
     if (own) x_free(x);
     *x = q;
 }
+int nwc_plan_hf_remaps;
 static void remap_kern(kern *k, const int *map, int own)
 {
     remap_pool(&k->p, map, own);
     if ((k->kind == K_MX4 || k->kind == K_CONV) && k->aux >= 0 && map[k->aux] >= 0) k->aux = map[k->aux];
+    if (k->hm > 1) {   /* (lower.c hfuse: the members' buffers, the parameters emit_cu_kernel declares, a copy remapped (the original
+                          freed with the pool). Left alone, the leader's body read a recomputed / uploaded version its parameters
+                          did not declare: the full winding net's training, "'b6' undeclared") */
+        const int n = k->hm * k->hsl[-1];
+        int *h = malloc(sizeof *h * (size_t)(n + 1));
+        if (!h) nwc_fail("out of memory");
+        h[0] = k->hsl[-1];
+        for (int i = 0; i < n; i++) h[i + 1] = map[k->hsl[i]] >= 0 ? map[k->hsl[i]] : k->hsl[i];
+        nwc_plan_hf_remaps += memcmp(h + 1, k->hsl, sizeof *h * (size_t)n) != 0;
+        k->hsl = h + 1;
+    }
 }
 
 typedef struct { double t; int type, a; } op;   /* type 0 a kernel (a its index), 1 recompute of slot a, 2 download, 3 upload */
@@ -320,7 +332,7 @@ static void rewrite(pctx *c, sv *v)
        such recomputes, a chain every 12 kernels): an expression half another kernel's, integer sums of floats, the likely
        cause of a conv source's "'v0' undeclared" seen once under a recomputing plan) */
     for (int i = 0; i < nk; i++)
-        if (remapped[i]) x_free(&p->k[i].p);
+        if (remapped[i]) x_free(&p->k[i].p), free(p->k[i].hm > 1 ? p->k[i].hsl - 1 : nullptr);
     free(remapped);
     free(p->k);
     p->k = nk2, p->nk = nkn;

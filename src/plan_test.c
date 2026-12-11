@@ -10,6 +10,8 @@
 enum { NL = 5, C = 8, S = 16, NB = 2 };
 
 static nt W[NL], G[NL], Bi[NL];
+static int tails;   /* (plan_hfuse: every layer's activation out again at the step's end, alike small maps lower.c hfuse merges) */
+static float ys[2][NL][NB * C * S * S * S], (*ycur)[NB * C * S * S * S];
 
 /* a conv - GN - relu stack and a loss; loss into *l, the gradients into g */
 static void step(float *l, float **g)
@@ -18,10 +20,11 @@ static void step(float *l, float **g)
     for (int i = 0; i < NB * S * S * S; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
     const int pad[3] = {1, 1, 1};
     nt_step_begin();
-    nt h = nt_input(NT_F32, 5, (int64_t[]){NB, 1, S, S, S}, x);
+    nt h = nt_input(NT_F32, 5, (int64_t[]){NB, 1, S, S, S}, x), hs[NL];
     for (int i = 0; i < NL; i++) {
         h = nt_conv(h, W[i], nullptr, pad, nullptr, 1);
         h = nt_relu(nt_group_norm(h, 2, G[i], Bi[i], 1e-5));
+        hs[i] = h;
     }
     nt loss = nt_mean_all(nt_square(nt_sub(h, nt_const(0.5))));
     nt ps[3 * NL], gs[3 * NL];
@@ -29,6 +32,7 @@ static void step(float *l, float **g)
     nt_grad(loss, 3 * NL, ps, gs);
     nt_out(loss, l);
     for (int i = 0; i < 3 * NL; i++) nt_out(gs[i], g[i]);
+    for (int i = 0; i < tails; i++) nt_out(nt_tanh(hs[i]), ycur[i]);
     nt_step_end();
 }
 
@@ -54,7 +58,7 @@ static double maxrel(const float *a, const float *b, int64_t n)
     return m;
 }
 
-static int test_plan_budget(void)
+static int budget_run(void)
 {
     /* (the chunked weight gradients' partials, lower.c conv_partials: 0.44 MB live for a kernel and its sum, which no remedy
        shrinks, more than these small budgets leave; the atomic form here, the environment restored after the test) */
@@ -75,7 +79,9 @@ static int test_plan_budget(void)
         ref[i] = malloc((size_t)n[i] * sizeof(float)), got[i] = malloc((size_t)n[i] * sizeof(float));
     }
     nt_set_vram(0);
+    ycur = ys[0];
     step(&l0, ref);
+    ycur = ys[1];
     const nt_mem_info m0 = nt_mem_last();
     printf("  unplanned: buffers %.2f MB, live peak %.2f MB, arena %.2f MB\n", m0.naive / 1e6, m0.live / 1e6, m0.arena / 1e6);
     int bad = m0.arena > m0.naive || m0.arena < m0.live;
@@ -90,9 +96,12 @@ static int test_plan_budget(void)
         const nt_mem_info m = nt_mem_last();
         double e = fabs(l1 - l0) / fabs(l0);
         for (int i = 0; i < 3 * NL; i++) e = fmax(e, maxrel(ref[i], got[i], n[i]));
+        for (int i = 0; i < tails; i++) e = fmax(e, maxrel(ys[0][i], ys[1][i], NB * C * S * S * S));
         printf("  %-9s budget %.2f MB: arena %.2f MB, %d recomputed, %d offloaded (%.2f MB host); max rel diff %.1e\n", modes[md] ? modes[md] : "both",
                arena_budget / 1e6, m.arena / 1e6, m.recompute, m.offload, m.host / 1e6, e);
-        bad |= e > 1e-5 || (m.arena > arena_budget && !(md == 1 && stored())) || (md == 1 && (!m.recompute || m.offload)) || (md == 2 && (!m.offload || m.recompute)) ||
+        bad |= e > 1e-5;
+        if (!tails)   /* (plan_hfuse: the outputs at the end hold the arena up; checked are the values) */
+            bad |= (m.arena > arena_budget && !(md == 1 && stored())) || (md == 1 && (!m.recompute || m.offload)) || (md == 2 && (!m.offload || m.recompute)) ||
                !(m.recompute + m.offload);
     }
     unsetenv("NWC_PLAN");
@@ -101,7 +110,22 @@ static int test_plan_budget(void)
     for (int i = 0; i < 3 * NL; i++) free(ref[i]), free(got[i]);
     return bad;
 }
+static int test_plan_budget(void) { return tails = 0, budget_run(); }
 NWC_TEST_F(plan_budget, NWC_T_QUICK | NWC_T_PLAIN);   /* (the planner's budgets and bits, in f32) */
+
+/* every layer's activation out again at the step's end: alike small maps hfuse merges (lower.c) reading buffers the plan
+   recomputes or uploads, versions it renames - in the merged kernel's parameter list too (the full winding net's
+   training, 192^3 under its budget: "'b6' undeclared") */
+static int test_plan_hfuse(void)
+{
+    if (nwc_backend_default() != BK_GPU) return NWC_SKIP;
+    tails = NL;
+    const int r0 = nwc_plan_hf_remaps, bad = budget_run();
+    tails = 0;
+    printf("  hfused kernels remapped: %d\n", nwc_plan_hf_remaps - r0);
+    return bad || nwc_plan_hf_remaps == r0;
+}
+NWC_TEST_F(plan_hfuse, NWC_T_QUICK | NWC_T_PLAIN);
 
 /* No budget set: on the GPU the plan takes the device's free memory less a reserve (as the device reports it; then, through
    nwc_vram_free_test, as if another job held all but 60% of the step's live peak) and recomputes or offloads to fit it, with

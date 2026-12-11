@@ -336,6 +336,7 @@ int nwc_gpu_smem(void);
 enum { BK_REF, BK_CPU, BK_GPU };
 int nwc_backend(void);
 int nwc_backend_default(void);
+extern int nwc_plan_hf_remaps;   /* hfused kernels whose buffers a plan remapped, since the start (plan.c; tests) */
 extern int nwc_plan_last_bd;   /* the last plan's recomputed data-gradient convs (plan.c; tests) */   /* NWC_BACKEND, else gpu when there is one, else cpu */
 void nwc_set_backend(int);
 void nwc_ht_step_begin(void);
