@@ -280,13 +280,41 @@ static int tc_case(const char *prec, double tol)
     }
     return bad;
 }
+/* a batched matmul whose B is a broadcast (lower.c folds the batch into m) that is also stored expanded (an output here; a GEMM
+   site's operand under NWC_PREC in winding's attention): the fold then read B through the batch, m / 12, which the GEMM's
+   staging never declares ('v1' / 'v3' undeclared at compile) */
+static int fold_case(const char *tag, double tol)
+{
+    enum { G = 96, R = 12, N = 96 };
+    static float a[G * R * R], bm[R * N], o[2][G * R * N + G * R * N];
+    for (int i = 0; i < G * R * R; i++) a[i] = (float)sin(i * 0.731);
+    for (int i = 0; i < R * N; i++) bm[i] = (float)cos(i * 0.377);
+    setenv("NWC_GEMM", "bf16", 1);
+    for (int pass = 0; pass < 2; pass++) {
+        nwc_set_backend(pass ? BK_GPU : BK_REF);
+        nt_step_begin();
+        nt A = nt_input(NT_F32, 3, (int64_t[]){G, R, R}, a), B0 = nt_input(NT_F32, 3, (int64_t[]){1, R, N}, bm);
+        nt Bx = nt_expand(nt_mul(B0, nt_const(2.0)), 3, (int64_t[]){G, R, N});
+        nt_out(nt_matmul(nt_permute(A, (int[]){0, 2, 1}), Bx), o[pass]);
+        nt_out(Bx, o[pass] + G * R * N);
+        nt_step_end();
+        nt_free_all();
+    }
+    unsetenv("NWC_GEMM");
+    nwc_set_backend(BK_CPU);
+    double err = 0;
+    for (int i = 0; i < 2 * G * R * N; i++) err = fmax(err, fabs(o[0][i] - o[1][i]));
+    const int ok = fp_le(err, tol * 2 * R);   /* (|a| <= 1, |b| <= 2: sum |a| |b| <= 24) */
+    printf("  %s matmul of a stored broadcast max error %.1e %s\n", tag, err, ok ? "ok" : "FAIL");
+    return !ok;
+}
 static int test_jit_tensorcore(void)
 {
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
-    int r = tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2);
+    int r = tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2) | fold_case("bf16", 1.5e-2);
     if (nwc_gpu_has(GPU_MXMMA)) {   /* the e4m3 block-scaled GEMM (NWC_GEMM_MX=8): 3 mantissa bits, 2^-4 an operand */
         setenv("NWC_GEMM_MX", "8", 1);
-        r |= tc_case("bf16", 1.3e-1);
+        r |= tc_case("bf16", 1.3e-1) | fold_case("mx8", 1.3e-1);
         setenv("NWC_GEMM_MX", "4", 1);   /* e2m1: 1 mantissa bit */
         r |= tc_case("bf16", 5e-1);
         unsetenv("NWC_GEMM_MX");
