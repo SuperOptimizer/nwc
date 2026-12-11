@@ -397,6 +397,7 @@ static void lv_place(lv *L)
 }
 static void lv_free(lv *L) { free(L->lvl), free(L->varlvl); }
 
+static int cmp_int_ks(const void *a, const void *b) { return (*(const int *)a > *(const int *)b) - (*(const int *)a < *(const int *)b); }
 /* the slots a kernel reads or writes, ascending */
 static int kslots(const jprog *p, const kern *k, int *s)
 {
@@ -405,21 +406,28 @@ static int kslots(const jprog *p, const kern *k, int *s)
         memcpy(s, k->hsl, sizeof *s * (size_t)n);
         return n;
     }
-    char *u = calloc((size_t)p->nslot, 1);
-    u[k->out] = 1;
-    for (int j = 0; j < k->nxo; j++) u[k->xo[j]] = 1;
-    if (k->kind == K_MX4 || (k->kind == K_CONV && k->aux >= 0)) u[k->aux] = 1;
-    if (k->kind == K_CONV && k->q2) u[k->q2 - 1] = 1;
-    if (k->part) u[k->part - 1] = 1;
+    /* (the kernel's own slots gathered, sorted and made unique: not a mark per slot of the program - with ~4600 kernels
+       and the planner asking again for each of its mixes, that scan was 57 % of a dry winding train's first step) */
+    int m = 0, cap = 8 + k->nxo + k->p.n, sm[256], *t = cap <= 256 ? sm : malloc(sizeof *t * (size_t)cap);
+    t[m++] = k->out;
+    for (int j = 0; j < k->nxo; j++) t[m++] = k->xo[j];
+    if (k->kind == K_MX4 || (k->kind == K_CONV && k->aux >= 0)) t[m++] = k->aux;
+    if (k->kind == K_CONV && k->q2) t[m++] = k->q2 - 1;
+    if (k->part) t[m++] = k->part - 1;
     for (int e = 0; e < k->p.n; e++)
-        if (k->p.x[e].k == X_LOAD) u[k->p.x[e].a] = 1;
+        if (k->p.x[e].k == X_LOAD) t[m++] = k->p.x[e].a;
+    if (m > 48) qsort(t, (size_t)m, sizeof *t, cmp_int_ks);
+    else
+        for (int i = 1; i < m; i++)   /* (insertion: a kernel's few dozen) */
+            for (int j = i; j > 0 && t[j - 1] > t[j]; j--) { const int x = t[j]; t[j] = t[j - 1], t[j - 1] = x; }
     int n = 0;
-    for (int i = 0; i < p->nslot; i++)
-        if (u[i]) {
+    for (int i = 0; i < m; i++)
+        if (!i || t[i] != t[i - 1]) {
             if (n == NWC_KSLOTS) nwc_fail("a kernel (kind %d, %d expressions, %d extra outputs) touches over %d buffers", k->kind, k->p.n, k->nxo, NWC_KSLOTS);
-            s[n++] = i;
+            s[n++] = t[i];
         }
-    free(u);
+    if (t != sm) free(t);
+    (void)p;
     return n;
 }
 
