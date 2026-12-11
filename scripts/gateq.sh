@@ -15,7 +15,8 @@
 # (WARM.gated) passes without running. One commit alone is gated as it is (not merged); a batch is main + each commit, in
 # the order they came. Env: GATEQ (the queue's directory, default /data/nwc-gateq), GATEQ_MAX (commits in a batch, 4),
 # GATEQ_REPO (the runner's clone, GATEQ/repo; its origin is fetched for main). GATEQ/pods: the pod:auto hosts each
-# gate adds (a number, default 0). GATEQ/gpus: the local GPUs gates may use (default: those asked for).
+# gate adds (a number, default 0). GATEQ/gpus: the local GPUs gates may use (default: those asked for). GATEQ_PIN=1: the
+# runner keeps its own script (else it restarts with main's when that changed: testing a branch's gateq.sh, pin it).
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 Q=${GATEQ:-/data/nwc-gateq}
@@ -195,7 +196,7 @@ run() {
         first=$(ls "$Q/req" | sort | head -1)
         [ -n "$first" ] || break
         # (main's gateq.sh, when it changed: a runner busy for hours would otherwise keep its own old code)
-        if git -C "$QR" fetch -q origin main 2>/dev/null && git -C "$QR" show FETCH_HEAD:scripts/gateq.sh > "$Q/runner-next.sh" 2>/dev/null &&
+        if [ "${GATEQ_PIN:-0}" != 1 ] && git -C "$QR" fetch -q origin main 2>/dev/null && git -C "$QR" show FETCH_HEAD:scripts/gateq.sh > "$Q/runner-next.sh" 2>/dev/null &&
             [ -s "$Q/runner-next.sh" ] && ! cmp -s "$0" "$Q/runner-next.sh"; then
             mv "$Q/runner-next.sh" "$Q/intgate-queue-$$-$(date +%s).sh"; log "runner $$: main's gateq.sh changed: restarting with it"
             trap - EXIT; case $0 in "$Q"/intgate-queue-*.sh) rm -f "$0" ;; esac
