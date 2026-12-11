@@ -484,7 +484,8 @@ static int bench(int argc, char **argv)
    sinkhorn_knopp, 131072 prototypes, student temperature 0.1, teacher 0.04 -> 0.07, KoLeo, no gram), plus mega's terms: masked
    reconstruction and the up-res pretext. One program a run: every view shape, the masked-token count and the window size are
    fixed; masks, gather indices, weights, temperatures and the EMA momentum are inputs. */
-static int64_t KD = 131072, KI = 131072;   /* the DINO and iBOT heads' prototypes (--dproto, --iproto; the checkpoint's 131072) */
+static int64_t KD = 65536, KI = 16384;   /* the DINO and iBOT heads' prototypes (--dproto, --iproto; the checkpoint's are 131072: mega's
+                                            step uses fewer, initialised from a subset of them) */
 /* DINOHead: Linear-GELU-Linear-GELU-Linear to the bottleneck, L2-normalised, then the weight-normed last layer (W = g v / |v|
    a row: parametrizations.weight.original0 g [K][1], original1 v [K][bott]) -> logits [N][K] */
 static nt dhead(nt x, const char *pre, int64_t bott)
@@ -626,7 +627,7 @@ static int ssl(int argc, char **argv)
     const char *ckpt = argv[2];
     sslc c = {.B = 1, .S = 192, .s = 96, .L = 4, .dino = 1, .ibot = 1, .kol = 1, .rec = 1, .up = 1, .loc = 1, .tea = 1};
     double mr = 0.5;
-    int64_t cap = 0;   /* (--icap N: at most N masked tokens a step, the iBOT loss on a random subset of them) */
+    int64_t cap = 4096;   /* (--icap N: at most N masked tokens a step, the iBOT loss on a random subset of them; 0: all) */
     int steps = 6, warm = 2;
     const char *tr = "full";
     for (int i = 3; i + 1 < argc; i++) {
