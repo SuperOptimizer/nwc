@@ -402,12 +402,47 @@ static int gsplit_case(int alsoy, double tol)
     printf("  bf16 gate backward in a GEMM's epilogue%s max error / scale %.1e, %d kernels %s\n", alsoy ? " (and the GEMM itself)" : "", err / mx, nk, ok ? "ok" : "FAIL");
     return !ok;
 }
+/* f32 operands staged by cp.async (emit.c gemm_direct) under every schedule (NWC_GEMM_CAND): on a 64 x 128 tile A's f32 tile
+   and B's transposed one pass the 48 KB of static shared memory, so B goes through registers in bf16, its array then B's bf16
+   shape, not the f32 direct one (winding train's 13829 x 480 x 3456 wrote 67 KB into a 34 KB array: Xid 13 on the RTX 5060 Ti;
+   no test's heuristic tile reached it). Against the reference: bf16 operands, 4.5e-2 of the scale at K = 64 in every staging */
+static int cpa_cand_case(double tol)
+{
+    enum { M = 200, K = 64, N = 264 };
+    static float a[M * K], bm[K * N], ref[M * N], o[M * N];
+    for (int i = 0; i < M * K; i++) a[i] = (float)sin(i * 0.731);
+    for (int i = 0; i < K * N; i++) bm[i] = (float)cos(i * 0.377);
+    setenv("NWC_GEMM", "bf16", 1);
+    double worst = 0;
+    int bad = 0;
+    for (int f = -1; f < 64; f++) {
+        char cs[16];
+        snprintf(cs, sizeof cs, "%d", f);
+        if (f >= 0) setenv("NWC_GEMM_CAND", cs, 1);
+        nwc_set_backend(f < 0 ? BK_REF : BK_GPU);
+        nt_step_begin();
+        nt A = nt_input(NT_F32, 2, (int64_t[]){M, K}, a), Bm = nt_input(NT_F32, 2, (int64_t[]){K, N}, bm);
+        nt_out(nt_matmul(A, Bm), f < 0 ? ref : o);
+        nt_step_end();
+        nt_free_all();
+        if (f < 0) continue;
+        double err = 0, mx = 0;
+        for (int i = 0; i < M * N; i++) err = fmax(err, fabs(ref[i] - o[i])), mx = fmax(mx, fabs(ref[i]));
+        worst = fmax(worst, err / mx);
+        if (!fp_le(err, tol * mx)) printf("  FAIL candidate %d: max error / scale %.1e\n", f, err / mx), bad++;
+    }
+    unsetenv("NWC_GEMM_CAND"), unsetenv("NWC_GEMM");
+    nwc_set_backend(BK_CPU);
+    printf("  bf16 GEMM of f32 operands under every schedule: worst max error / scale %.1e %s\n", worst, bad ? "FAIL" : "ok");
+    return bad != 0;
+}
 static int test_jit_tensorcore(void)
 {
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
     int r = tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2) | fold_case("bf16", 1.5e-2);
     r |= gpair_case(0, 2e-2) | gpair_case(1, 2e-2);   /* (bf16 operands, a SwiGLU of K = 96 sums: 1.5e-2 paired or not) */
     r |= gsplit_case(0, 5e-2) | gsplit_case(1, 5e-2);   /* (|dz| |b| up to 4x the scale's typical term: 3.4e-2 split or not) */
+    r |= cpa_cand_case(6e-2);
     if (nwc_gpu_has(GPU_MXMMA)) {   /* the e4m3 block-scaled GEMM (NWC_GEMM_MX=8): 3 mantissa bits, 2^-4 an operand */
         setenv("NWC_GEMM_MX", "8", 1);
         r |= tc_case("bf16", 1.3e-1) | fold_case("mx8", 1.3e-1);
