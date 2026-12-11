@@ -19,6 +19,14 @@
     "ultra infer 801eda62d0aa6a20 90 8888888888888888888888888888888888888888888888888888888888888888888888888888888888888888fb",
     "ultra train 7120052e3c5f5b66 134 4444444444444444444444444444444444444444444444444444444444444444444444444444444444444444fb44444444444444444444444444444444444444444444",
     "vwt train b06d73cda5616e5b 42 444444444444444444444444444444444444444444",
+    /* the winding surface model (examples/winding.c, atlas.pt, 96^3; RTX 5060 Ti, 2026-12-10): the bf16 baseline, any device.
+       Training: no candidate both within k=10 and 3% faster (post-norm fp8 passed, 453 against 459 ms); the rules' mx4 ran no
+       faster (492 against 495 ms) and lost the loss trajectory (step 32: 1.44 against f32's 0.83, bf16's 0.82). Inference: fp8
+       deviates 25x bf16's 8.2e-3, mx4 88x; post-norm fp8 passes (4.2e-2) but is 1.2% faster (the backbone's GEMMs are
+       not sites: there is no block-scaled GEMM). Again at mcc 6465f26 with the attention sites counted (new signatures):
+       training bf16 321 ms, mx4 312 (deviation 1.8, over); inference bf16 121 ms, fp8 109 (25x), mx4 103 (89x), both over */
+    "winding train de6c32e5e0ccdd38 313 fbfbfbfbffbfbfbfbffbfbfbfbffbfbbbbbbbbbbbfbffbfbfbfbffbffbffbfbffbffbffbfbfbffbffbffbfbfbffbffbffbfbffbffbfbffbfbffbffbffbfbfbffbffbfbffbffbfbfbffbffbfbbbbbbbbbbbbbbbbbbbbbbbbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "winding infer bbdbc39680fc0bf6 237 fbfbfbfbffbfbfbfbffbfbfbfbffbfbbbbbbbbbbbfbffbfbfbfbffbffbffbfbffbffbffbfbfbffbffbffbfbfbffbffbffbfbffbffbfbffbfbffbffbffbfbfbffbffbfbffbffbfbfbffbffbfbbbbbbbbbbbbbbbbbbbbbbbbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfb",
     /* RTX 5060 Ti (forlindesk2, 2026-12-10, mcc 23fe540): the training choices 9% faster than bf16 alone there; inference bf16 */
     "ift3 infer 0ac6aac92225845f 89 fbffbffffbffbffffbffbffffbffbffffbffbffffbffbfffbfbfbffbffbffbffbffbffbffbffbffbffbffbffb @a30eb6911fe35ea3",
     "ift3 train e8a1e8670b5b140e 140 444444444444444444444444444444444444444444444444444444444444444444444444444444444444444fb444444444444444444444444444444444444444444444444444 @a30eb6911fe35ea3",

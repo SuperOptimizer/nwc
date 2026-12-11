@@ -137,6 +137,8 @@ enum { NWC_W_DEF, NWC_W_BF16, NWC_W_F32, NWC_W_E4M3 };
 int nwc_prec_on(void);
 int nwc_prec_auto(void);
 uint64_t nwc_dev_key(void);   /* the GPU's class: its name and SM count hashed (the tuner's shipped picks, the precision table) */
+int nwc_wg_mx_ok(const nt_node *wgrad);
+int nwc_gemm_mx_ok(void);   /* graph.c: OP_MATMULs are precision sites (the block-scaled GEMM runs their formats) */   /* graph.c: an OP_CONV_BWD_WEIGHT the block-scaled mma may run (NWC_PREC's sites decide it) */
 double nwc_gemm_eps(void);   /* tests: the GPU GEMM operands' rounding unit in this mode (bf16 2^-8, tf32 2^-11, f32 0) */   /* NWC_PREC=auto, or unset on the GPU with NWC_ACT unset and NWC_GEMM unset or bf16: the table / rules */
 /* the step's graph with each site's format (searched, or cached per graph key); the roots to run (malloc'd) */
 nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets);
@@ -163,6 +165,9 @@ typedef struct { const char *name; int64_t n; float *data; } nwc_ckpt_extra;
 void nwc_ckpt_extras(int n, const nwc_ckpt_extra *x);   /* saved as rank-1 tensors; loaded back into data */
 void nwc_ckpt_meta_set(const char *k, const char *v);   /* saved key / value (v null: removed) */
 const char *nwc_ckpt_meta_get(const char *k);           /* from the last load */
+const char *nwc_ckpt_trained(void);                     /* the last loaded checkpoint's training precision (f32 untagged) */
+void nwc_ckpt_loaded_prec(const char *p);               /* (set it: null or unknown f32) */
+const char *nwc_prec_train_fmt(void);                   /* prec.c: this process's training precision (null: none trained) */
 void *nwc_ckpt_blob(const nt_opt *o, size_t *len);      /* nt_save_opt's bytes */
 int nwc_ckpt_load_blob(const void *b, size_t len, nt_opt *o, const char *what);
 

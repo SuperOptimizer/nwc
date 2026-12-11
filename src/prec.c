@@ -108,14 +108,15 @@ int nwc_psites(int nr, nt_node *const *roots, site **out)
     nt_node *const *v = nwc_step_nodes(&n);
     int ns = 0;
     for (size_t i = 0; i < n; i++)
-        if ((v[i]->op == OP_QUANT || v[i]->op == OP_CONV) && v[i]->a[4] > ns) ns = (int)v[i]->a[4];
+        if ((v[i]->op == OP_QUANT || v[i]->op == OP_CONV || v[i]->op == OP_ATTN || v[i]->op == OP_MATMUL) && v[i]->a[4] > ns) ns = (int)v[i]->a[4];
     site *s = calloc((size_t)ns + 1, sizeof *s);
     pset R = roots ? reach(nr, roots) : (pset){0};
     for (size_t i = 0; i < n; i++) {
         nt_node *t = v[i];
         if (roots && !pset_has(&R, t)) continue;
         if (t->op == OP_QUANT && t->a[4] > 0) s[t->a[4] - 1] = (site){t->a[3] == 2 ? S_SACT + (int)t->a[5] : (int)t->a[5], t, {0}, 'f'};
-        else if (t->op == OP_CONV && t->a[4] > 0) s[t->a[4] - 1] = (site){S_W, t, {0}, '8'};
+        else if ((t->op == OP_CONV || t->op == OP_ATTN || t->op == OP_MATMUL) && t->a[4] > 0)
+            s[t->a[4] - 1] = (site){S_W, t, {0}, '8'};   /* (attention: its k calibrated; a GEMM its B) */
     }
     free(R.k);
     for (int i = 0; i < ns; i++)
@@ -124,6 +125,36 @@ int nwc_psites(int nr, nt_node *const *roots, site **out)
     return ns;
 }
 static int sites_of(site **out) { return nwc_psites(0, nullptr, out); }
+/* the training's precision: the format most of its stored activation sites took (NWC_PREC), else NWC_ACT's; saved with a
+   checkpoint (ckpt.c, nwc.prec.train) */
+static char trained[8];
+const char *nwc_prec_train_fmt(void)
+{
+    const char *a = getenv("NWC_ACT");
+    if (a && *a && !nwc_prec_on() && (!strcmp(a, "bf16") || !strcmp(a, "fp8") || !strcmp(a, "mx4"))) return a;
+    return *trained ? trained : nullptr;
+}
+static void note_trained(int nr, const int *kinds, const site *S, int ns, const char *as)
+{
+    int tr = 0, c[4] = {0};
+    for (int r = 0; r < nr; r++) tr |= kinds[r] == 1;
+    if (!tr) return;
+    for (int i = 0; i < ns; i++)
+        if (S[i].t && S[i].kind == S_ACT) c[lvl(as[i])]++;
+    int m = 0;
+    for (int l = 1; l < 4; l++) m = c[l] > c[m] ? l : m;
+    static const char *const nm[4] = {"f32", "bf16", "fp8", "mx4"};
+    snprintf(trained, sizeof trained, "%s", nm[m]);
+}
+/* an inference search's reference: inference at the precision the loaded weights were trained in (ckpt.c nwc_ckpt_trained;
+   f32 for an untagged checkpoint): an mx4-trained net is judged against itself at mx4, not against f32 */
+static void trained_ref(char *ref, const site *S, int ns)
+{
+    const char *t = nwc_ckpt_trained();
+    const char c = !strcmp(t, "bf16") ? 'b' : !strcmp(t, "fp8") ? '8' : !strcmp(t, "mx4") ? '4' : 0;
+    for (int i = 0; c && i < ns; i++)
+        if (S[i].t) ref[i] = c == 'b' && S[i].kind != S_W && S[i].kind != S_ACT && S[i].kind != S_GRAD ? 'f' : c;
+}
 char *nwc_prec_ref(const site *S, int ns)
 {
     char *ref = malloc((size_t)ns + 1);
@@ -216,20 +247,40 @@ static nt_node *through(nt_node *t, const char *as)
 /* the graph as the choice has it (u: logged, to be undone); roots rewritten in place */
 static void apply(const char *as, int nr, nt_node **roots, ulog *u)
 {
-    size_t n;
+    size_t n, nas = strlen(as);
     nt_node *const *v = nwc_step_nodes(&n);
     for (size_t i = 0; i < n; i++) {
         nt_node *t = v[i];
         for (int k = 0; k < t->nin; k++)
             if (dropped(t->in[k], as)) setp(u, &t->in[k], through(t->in[k], as));
-        if (t->a[4] <= 0 || !(t->op == OP_QUANT || t->op >= OP_CONV)) continue;
+        if (t->a[4] <= 0 || t->a[4] > (int64_t)nas || !(t->op == OP_QUANT || t->op >= OP_CONV || t->op == OP_MATMUL)) continue;
         const char c = as[t->a[4] - 1];
         if (t->op == OP_QUANT && !dropped(t, as)) {
             const int f = c == 'b' ? NT_FMT_BF16 : c == '4' ? NT_FMT_MX4 : NT_FMT_MX8;
             seti(u, &t->a[0], f);
             if (f == NT_FMT_BF16) seti(u, &t->a[2], 0);
-        } else if (t->op == OP_CONV || t->op == OP_CONV_BWD_DATA || t->op == OP_CONV_BWD_WEIGHT)
+        } else if (t->op == OP_MATMUL) {   /* the block-scaled GEMM: 8 e4m3, 4 e2m1, else bf16 (lower.c gmx); a[6] its SR seed */
+            const char *sr = getenv("NWC_ACT_SR");
+            seti(u, &t->a[5], c == '8' ? NWC_W_E4M3 : c == '4' ? NWC_W_DEF : NWC_W_BF16);
+            seti(u, &t->a[6], (c == '8' || c == '4') && sr && strcmp(sr, "0") ? (int64_t)(nwc_hash(0x6e3d1a77ull, (uint64_t)t->a[4]) | 1) : 0);
+        } else if (t->op == OP_ATTN)   /* the fp8 flash-attention forward at 4 (q, k e4m3 a row's 32; p e4m3), else bf16 */
+            seti(u, &t->a[5], c == '4');
+        else if (t->op == OP_CONV || t->op == OP_CONV_BWD_DATA || t->op == OP_CONV_BWD_WEIGHT) {
             seti(u, &t->a[5], c == 'b' ? NWC_W_BF16 : c == 'f' ? NWC_W_F32 : c == '8' ? NWC_W_E4M3 : NWC_W_DEF);
+            /* the weight gradient on the block-scaled mma (graph.c wg_mx, NWC_ACT's without NWC_PREC; its kernel rounds x and g
+               itself, x need not be stored): the weight site at 4 e2m1, at 8 e4m3 when its input is stored MX (8 with an f32 input is
+               the reference's bf16 operand), where the mma takes the geometry (nwc_wg_mx_ok); g rounded stochastically under
+               NWC_ACT_SR, seeded by the site's number (a node id differs run to run: joint_search's cached run). Else bf16 (the winding decoder's 32-channel wgrads at 192^3: about 27 ms a step on the PRO 4500) */
+            if (t->op == OP_CONV_BWD_WEIGHT) {
+                const nt_node *x = t->in[0];
+                const int64_t fx = x->op == OP_QUANT && x->a[4] > 0 && !dropped(x, as) ? x->a[0] : 0;
+                int64_t wf = c == '4' ? NT_FMT_MX4 : c == '8' && (fx == NT_FMT_MX4 || fx == NT_FMT_MX8) ? NT_FMT_MX8 : 0;
+                if (wf && !nwc_wg_mx_ok(t)) wf = 0;
+                const char *sr = getenv("NWC_ACT_SR");
+                seti(u, &t->a[6], wf);
+                seti(u, &t->a[7], wf && sr && strcmp(sr, "0") ? (int64_t)(nwc_hash(0x3a6f00d5ull, (uint64_t)t->a[4]) | 1) : 0);
+            }
+        }
     }
     for (int r = 0; r < nr; r++)
         if (dropped(roots[r], as)) setp(u, &roots[r], through(roots[r], as));
@@ -519,10 +570,12 @@ void nwc_prec_cands(const site *S, int ns, const char *head, char *cand[NWC_PREC
             const site *s = &S[i];
             const int g = s->kind == S_GRAD || s->kind == S_SGRAD;
             if (head && head[i]) { cand[c][i] = s->kind == S_W ? 'b' : 'f'; continue; }
-            if (c >= 5) {   /* the post-norm operands only: stored tensors f32, the staged norm + activation fp8 (5) or mx4 (6) */
-                const int l = s->kind == S_ACT || s->kind == S_GRAD ? 0 : s->kind == S_SGRAD ? 2 : c == 5 ? 2 : 3;
+            if (c >= 5) {   /* the post-norm operands: stored tensors bf16, the staged norm + activation fp8 (5) or mx4 (6) */
+                /* (stored f32 they cost 4 bytes where bf16 storage costs 2: k:ff8f8 12-19% slower than bf16 alone on ift3, ufsm_tiny,
+                   restore, PRO 4500; the convs there are bound by the bytes staged) */
+                const int l = s->kind == S_ACT || s->kind == S_GRAD ? 1 : s->kind == S_SGRAD ? 2 : c == 5 ? 2 : 3;
                 const int m = lvl(s->kind == S_W && s->p == 'b' ? 'b' : s->p) < l ? lvl(s->p) : l;
-                cand[c][i] = s->kind == S_W ? (m >= 3 ? '4' : m == 2 ? '8' : 'b') : m == 1 ? 'f' : lvc[m];
+                cand[c][i] = s->kind == S_W ? (m >= 3 ? '4' : m == 2 ? '8' : 'b') : m == 1 && (s->kind == S_SACT || s->kind == S_SGRAD) ? 'f' : lvc[m];
                 continue;
             }
             if (s->kind == S_W) { cand[c][i] = c == 2 ? 'b' : c < 2 && s->p == '4' ? '8' : s->p; continue; }   /* (fp4 uncapped) */
@@ -617,10 +670,12 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
     const int64_t olen = T->olen;
     char *ref = nwc_prec_ref(S, ns);
     nwc_prec_calibrate(T, nullptr, S, ns);
+    if (!T->train) trained_ref(ref, S, ns);   /* (the calibration's errors against f32 values; the A/B against the training's precision) */
     char *head = malloc((size_t)ns + 1);
     const int nh = mark_heads(nr, roots, kinds, S, ns, head);
-    char *cand[NWC_PREC_NC];
+    char *cand[NWC_PREC_NC], *candu[NWC_PREC_NC];
     nwc_prec_cands(S, ns, head, cand);
+    nwc_prec_cands(S, ns, nullptr, candu);   /* (the heads searched too: each candidate tried with them at its formats first) */
     jprog *p = build_as(T, ref);
     const double tr = time_as(T, p, ref);
     nwc_ptrial_reference(T, p, nullptr, ref);
@@ -629,7 +684,7 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
     double best = tr, bdev = 0;
     char *win = dupas(ref);
     if (vb) {
-        fprintf(stderr, "nwc prec: %d sites (%d at heads, kept f32), f32 %.3f ms, deviation from itself %.2e over %d of %d steps, losses", ns, nh, tr * 1e3, T->d0, T->Ka, Ks);
+        fprintf(stderr, "nwc prec: %d sites (%d at heads, tried quantized first), f32 %.3f ms, deviation from itself %.2e over %d of %d steps, losses", ns, nh, tr * 1e3, T->d0, T->Ka, Ks);
         for (int s = 0; s < Ks && T->nout && T->len[0] == 1; s++) fprintf(stderr, " %.5f", T->ro[s * olen]);
         fprintf(stderr, "\n");
     }
@@ -652,25 +707,30 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
         if (K > 0 && db >= 0) lim = fmax(lim, K * db);
     }
     int won = 0;
-    for (int ci = 0; ci < NWC_PREC_NC && !(bits && won && !all); ci++) {
-        const int c = bits ? ob[ci] : ci;
-        int dup = !strcmp(cand[c], ref);
-        for (int dj = 0; dj < ci; dj++) dup |= !strcmp(cand[c], cand[bits ? ob[dj] : dj]);
+    /* every site eligible: each candidate first with the heads at its formats (candu), then with them kept f32 / bf16 (cand,
+       mark_heads); bits takes the first passing, so a head is quantized wherever that passes */
+    const char *tried[2 * NWC_PREC_NC];
+    for (int ei = 0; ei < 2 * NWC_PREC_NC && !(bits && won && !all); ei++) {
+        const int ci = ei / 2, c = bits ? ob[ci] : ci;
+        const char *cs = ei & 1 ? cand[c] : candu[c];
+        tried[ei] = cs;
+        int dup = !strcmp(cs, ref);
+        for (int dj = 0; dj < ei; dj++) dup |= !strcmp(cs, tried[dj]);
         if (dup) continue;
         double t, d = -1;
-        if (c == 0 && tb >= 0) t = tb, d = bits || all || t < 0.97 * best ? db : -1;
+        if (cs == cand[0] && tb >= 0) t = tb, d = bits || all || t < 0.97 * best ? db : -1;
         else {
-            p = build_as(T, cand[c]);
-            t = time_as(T, p, cand[c]);
-            if (bits || all || t < 0.97 * best) d = nwc_ptrial_dev(T, p, nullptr, cand[c]);
+            p = build_as(T, cs);
+            t = time_as(T, p, cs);
+            if (bits || all || t < 0.97 * best) d = nwc_ptrial_dev(T, p, nullptr, cs);
             nwc_jit_drop(p);
         }
-        /* (bits: the post-norm-only candidates store f32, more bits than bf16's storage: taken over bf16 only when 3% faster) */
+        /* (bits: the post-norm candidates store bf16 as the bf16 candidate does, and stage fp8 / mx4 too: taken over it only when 3% faster) */
         const int ok = d >= 0 && d <= lim && !(bits && (c == 5 || c == 6) && tb >= 0 && !(t < 0.97 * tb));
-        if (ok && (bits ? !won : t < 0.97 * best)) best = t, bdev = d, free(win), win = dupas(cand[c]), won = 1;
+        if (ok && (bits ? !won : t < 0.97 * best)) best = t, bdev = d, free(win), win = dupas(cs), won = 1;
         if (vb) {
-            if (d < 0) fprintf(stderr, "nwc prec: candidate %d %s %.3f ms, not 3%% faster", c, cand[c], t * 1e3);
-            else fprintf(stderr, "nwc prec: candidate %d %s %.3f ms, deviation %.2e%s:", c, cand[c], t * 1e3, d, d <= lim ? ok ? "" : " (not 3% faster than bf16)" : " (over)");
+            if (d < 0) fprintf(stderr, "nwc prec: candidate %d%s %s %.3f ms, not 3%% faster", c, ei & 1 ? "" : "h", cs, t * 1e3);
+            else fprintf(stderr, "nwc prec: candidate %d%s %s %.3f ms, deviation %.2e%s:", c, ei & 1 ? "" : "h", cs, t * 1e3, d, d <= lim ? ok ? "" : " (not 3% faster than bf16)" : " (over)");
             for (int s = 0; d >= 0 && s < Ks && T->nout && T->len[0] == 1; s++) fprintf(stderr, " %.5f", T->co[s * olen]);
             fprintf(stderr, "\n");
         }
@@ -715,7 +775,7 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
         for (int k = 0; k < 5; k++) fprintf(stderr, " %s f%d/b%d/8:%d/4:%d", skn[k], cnt[k][0], cnt[k][1], cnt[k][2], cnt[k][3]);
         fprintf(stderr, "; %.3f -> %.3f ms (x%.2f), deviation %.2e, search %.1f s\n", tr * 1e3, best * 1e3, tr / best, bdev, now() - t0);
     }
-    for (int c = 0; c < NWC_PREC_NC; c++) free(cand[c]);
+    for (int c = 0; c < NWC_PREC_NC; c++) free(cand[c]), free(candu[c]);
     free(ref), free(head);
     nwc_ptrial_free(T);
     return win;
@@ -855,15 +915,18 @@ static char *rules(int nr, nt_node *const *roots, const int *kinds, const site *
     char *head = malloc((size_t)ns + 1), *as = malloc((size_t)ns + 1);
     mark_heads(nr, roots, kinds, S, ns, head);
     for (int i = 0; i < ns; i++) as[i] = !S[i].t ? 'f' : head[i] ? (S[i].kind == S_W ? 'b' : 'f') : (train ? kt : ki)[S[i].kind];
+    for (int i = 0; i < ns; i++)
+        if (S[i].t && (S[i].t->op == OP_ATTN || S[i].t->op == OP_MATMUL)) as[i] = 'b';   /* (rules are unchecked: the attention bf16 until a search or the table says) */
     as[ns] = 0;
     free(head);
     return as;
 }
 static void knobs_of(char *knobs, size_t n)
 {
-    snprintf(knobs, n, ";prec5 k%g %c%g %g %g %d r%d %s %s %s", envf("NWC_PREC_K", 10), pick_bits() ? 'b' : 't', envf("NWC_PREC_PERTURB", 1), envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
+    snprintf(knobs, n, ";prec6 k%g %c%g %g %g %d r%d %s %s %s", envf("NWC_PREC_K", 10), pick_bits() ? 'b' : 't', envf("NWC_PREC_PERTURB", 1), envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
              (int)envf("NWC_PREC_REPEAT", 2), getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
              getenv("NWC_PREC_PROTECT") ? getenv("NWC_PREC_PROTECT") : "");
+    if (strcmp(nwc_ckpt_trained(), "f32")) snprintf(knobs + strlen(knobs), n - strlen(knobs), " t%s", nwc_ckpt_trained());
 }
 /* auto's choice; a table entry also seeds the search's cache (NWC_PREC=search then takes the calibrated choice) */
 static char *auto_choice(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, const site *S, int ns)
@@ -893,8 +956,8 @@ static char *auto_choice(int nr, nt_node *const *roots, const int *kinds, nt_nod
     return as;
 }
 
-/* (k:abcde: a format a site kind, S_ACT S_GRAD S_SACT S_SGRAD S_W: k:ff8f8 post-norm fp8, stored f32 and the staged norm +
-   activation and the weights e4m3) */
+/* (k:abcde: a format a site kind, S_ACT S_GRAD S_SACT S_SGRAD S_W: k:bb8f8 post-norm fp8, stored bf16 and the staged norm +
+   activation and the weights e4m3; k:ff8f8 stores f32, 4 bytes a value) */
 static char *forced(int ns, const site *S)
 {
     const char *f = getenv("NWC_PREC_FORCE");
@@ -972,6 +1035,7 @@ nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_nod
         free(key);
     }
     snprintf(last, sizeof last, "%s", as);
+    note_trained(nr, kinds, S, ns, as);
     apply(as, nr, r, nullptr);
     free(S);
     return r;
