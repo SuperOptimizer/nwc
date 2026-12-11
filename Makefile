@@ -34,7 +34,7 @@ $(B)/examples/%: examples/%.c $(B)/libnwc.a
 	@mkdir -p $(dir $@)
 	$(MCC) $(CFLAGS) -o $@ $< $(B)/libnwc.a $(LIBS)
 $(B)/src/emit.o $(B)/src/ref.o: src/mxq.inc
-$(B)/lib/sfc.o $(B)/lib/wds.o: CFLAGS += -fno-finite-math-only   # (surfcomp checks NaNs; wds matches numpy bit for bit)
+$(B)/lib/sfc.o $(B)/lib/wds.o $(B)/lib/wds_item.o: CFLAGS += -fno-finite-math-only   # (surfcomp checks NaNs; wds matches numpy bit for bit)
 $(B)/src/freeze_files.o: frozen/rt.h frozen/rt.c frozen/main.c src/pool.c lib/data.c include/nt.h include/nt_data.h third_party/volcomp/volcomp.h
 examples: $(EXAMPLES)
 check: $(B)/nwc

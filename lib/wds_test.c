@@ -132,3 +132,30 @@ static int test_wds_surface(void)
     return bad ? fprintf(stderr, "index wrong (%d windows)\n", tot), 1 : 0;
 }
 NWC_TEST_F(wds_surface, NWC_T_QUICK);
+
+/* the feature transform: the nearest mask voxel's distance, against brute force, on a random sparse mask */
+static int test_wds_edt(void)
+{
+    enum { D = 13, H = 17, W = 11 };
+    uint8_t m[D * H * W] = {0};
+    uint32_t r = 12345;
+    for (int i = 0; i < D * H * W; i++) r = r * 1664525u + 1013904223u, m[i] = (r >> 24) < 6;
+    int32_t ft[3 * D * H * W];
+    nt_wds_feature_transform(m, D, H, W, ft);
+    int bad = 0;
+    for (int z = 0; z < D; z++)
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                int best = 1 << 30;
+                for (int i = 0; i < D * H * W; i++)
+                    if (m[i]) {
+                        const int dz = i / (H * W) - z, dy = i / W % H - y, dx = i % W - x, d = dz * dz + dy * dy + dx * dx;
+                        best = d < best ? d : best;
+                    }
+                const int32_t *f = ft + 3 * ((z * H + y) * W + x);
+                const int d = (f[0] - z) * (f[0] - z) + (f[1] - y) * (f[1] - y) + (f[2] - x) * (f[2] - x);
+                bad += d != best || !m[(f[0] * H + f[1]) * W + f[2]];
+            }
+    return bad ? fprintf(stderr, "%d voxels' features are not nearest\n", bad), 1 : 0;
+}
+NWC_TEST_F(wds_edt, NWC_T_QUICK);

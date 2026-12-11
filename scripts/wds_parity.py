@@ -4,6 +4,9 @@
   wds_parity.py --villa DIR --nwc BUILD/examples/winding index SHEETS.json WORK [--side 192]
       villa's build_or_load_window_index over the same .sfc surfaces (their meta.json, dumped by `winding dumpsurf --meta`)
       against `winding index`: the same scrolls, patches, bboxes, areas and windows in the same order.
+  wds_parity.py --villa DIR --nwc BUILD/examples/winding item INDEX.json WORK IDX...
+      JointAtlasDataset(index, "val")[IDX] (joint_train's settings) against `winding item INDEX val IDX`: villa reads the
+      cubes and the (upsampled) surface windows nwc read, then every output is compared.
 
 DIR is a copy of villa 514d256b8's vesuvius/src/vesuvius/neural_tracing/winding_models: atlas_winding/ and atlas_surface's
 files (at DIR's top, or in DIR/atlas_surface). vc_reader (a C++ extension) is stubbed: tifxyz.read gives the grids
@@ -103,6 +106,115 @@ def cmd_index(a, wd):
     sys.exit(1 if bad else 0)
 
 
+class VolStub:
+    """A volume that serves the cubes `winding item` read (its a<k>/ attempts), and says which attempt is current."""
+
+    def __init__(self, shape, attempts, on_read):
+        self.shape, self.attempts, self.on_read = shape, attempts, on_read
+
+    def __getitem__(self, sl):
+        z, y, x = (s.start for s in sl)
+        for a in self.attempts:
+            if a["low"] == (x, y, z):
+                self.on_read(a)
+                return a["ct"]
+        raise RuntimeError(f"villa read a cube nwc did not: x y z {x} {y} {z}")
+
+
+def cmp(name, a, b, out):
+    a, b = np.asarray(a), np.asarray(b)
+    if a.shape != b.shape:
+        out.append(f"{name}: shape {a.shape} vs {b.shape}")
+        return False
+    if a.dtype.kind == "f":
+        d = np.abs(a.astype(np.float64) - b.astype(np.float64))
+        ne = int((a != b).sum())
+        out.append(f"{name}: {a.size - ne}/{a.size} identical" + (f", max |diff| {d.max():.3g}" if ne else ""))
+    else:
+        ne = int((a != b).sum())
+        out.append(f"{name}: {a.size - ne}/{a.size} identical")
+    return ne == 0
+
+
+def cmd_item(a, wd):
+    import vesuvius.neural_tracing.winding_models.atlas_surface.dataset as sd
+    work = os.path.abspath(a.work)
+    ix = json.load(open(a.index))
+    bad = 0
+    for idx in a.idx:
+        o = os.path.join(work, f"val{idx}")
+        r = subprocess.run([a.nwc, "item", a.index, "val", str(idx), o], capture_output=True, text=True)
+        print(r.stdout.strip() or r.stderr.strip())
+        if r.returncode:
+            bad += 1
+            continue
+        S = a.side
+        atts = []
+        k = 0
+        while os.path.isdir(os.path.join(o, f"a{k}")):
+            ad = os.path.join(o, f"a{k}")
+            low = tuple(map(int, open(os.path.join(ad, "low.txt")).read().split()))
+            surfs = {}
+            j = 0
+            while os.path.isdir(os.path.join(ad, f"s{j}")):
+                sdir = os.path.join(ad, f"s{j}")
+                surfs[open(os.path.join(sdir, "path.txt")).read()] = sdir
+                j += 1
+            atts.append({"low": low, "ct": np.fromfile(os.path.join(ad, "ct.u8"), np.uint8).reshape(S, S, S), "surfs": surfs})
+            k += 1
+        ds = sd.JointAtlasDataset(ix, "val", cache_dir=None, side=S, grid_size=49, spacing=5.0, max_surface_sheets=7, multiview_fraction=0.0,
+                                  unlabeled_manifest=None, unlabeled_fraction=0.0, pseudo_manifest=None, pseudo_fraction=0.0)
+        cur = {}
+
+        def on_read(at):
+            cur["a"] = at
+            ds._patch_cache.clear()
+
+        vols = {}
+
+        def get_volume(s_idx):
+            if s_idx not in vols:
+                zj = json.load(open(os.path.join(ix["scrolls"][s_idx]["volume"], "zarr.json")))
+                vols[s_idx] = VolStub(tuple(zj["shape"]), atts, on_read)
+            return vols[s_idx]
+
+        ds._get_volume = get_volume
+        sys.modules["vc_reader.tifxyz"].read = lambda path, **kw: SurfDir(cur["a"]["surfs"][path])
+        sd.tifxyz.read = sys.modules["vc_reader.tifxyz"].read
+        it = ds[idx]
+        f = lambda n, t, sh=None: np.fromfile(os.path.join(o, n), t).reshape(sh) if sh else np.fromfile(os.path.join(o, n), t)
+        M = it["anchor_zyx"].shape[0]
+        out = []
+        ok = all([
+            cmp("low_xyz", it["low_xyz"].numpy(), np.array(tuple(map(int, open(os.path.join(o, "info.txt")).readline().split()[1:])))[:3], out),
+            cmp("ct", it["ct"].numpy(), f("ct.u8", np.uint8, (S, S, S)), out),
+            cmp("target_band", it["target_band"].numpy(), f("band.u8", np.uint8, (S, S, S)), out),
+            cmp("code", it["code"].numpy(), f("code.u8", np.uint8, (S, S, S)), out),
+            cmp("target_normal", it["target_normal"].numpy(), f("normal.i8", np.int8, (3, S, S, S)), out),
+            cmp("pts_zyx", it["pts_zyx"].numpy(), f("pts.f32", np.float32, (-1, 3)), out),
+            cmp("pts_sid", it["pts_sid"].numpy(), f("sid.i64", np.int64), out),
+            cmp("pts_valid", it["pts_valid"].numpy(), f("pvalid.u8", np.uint8).astype(bool), out),
+            cmp("anchor_zyx", it["anchor_zyx"].numpy(), f("anchor.f32", np.float32, (-1, 3)), out),
+            cmp("frame_zyx", it["frame_zyx"].numpy(), f("frame.f32", np.float32, (-1, 3, 3)), out),
+            cmp("gt_pts", it["gt_pts_33"].numpy(), f("gtp.f32", np.float32, (-1, 49, 49, 3)), out),
+            cmp("gt_valid", it["gt_valid_33"].numpy(), f("gtv.u8", np.uint8, (-1, 49, 49)).astype(bool), out),
+        ])
+        info = dict(l.split(None, 1) for l in open(os.path.join(o, "info.txt")).read().splitlines())
+        ok &= int(info["dominant_axis"]) == int(it["dominant_axis"]) and int(info["num_sheets"]) == int(it["num_sheets"])
+        out.append(f"dominant_axis {int(it['dominant_axis'])} / {info['dominant_axis']}, num_sheets {int(it['num_sheets'])} / {info['num_sheets']}, "
+                   f"{M} surface sheets, {int(it['pts_valid'].sum())} points")
+        print(f"val {idx}: {'IDENTICAL' if ok else 'DIFFERS'}\n  " + "\n  ".join(out))
+        bad += not ok
+    sys.exit(1 if bad else 0)
+
+
+class SurfDir:
+    def __init__(self, d):
+        r, c = map(int, open(os.path.join(d, "shape.txt")).read().split())
+        self.xyz = np.fromfile(os.path.join(d, "xyz.f32"), np.float32).reshape(r, c, 3)
+        self.valid = np.fromfile(os.path.join(d, "valid.u8"), np.uint8).reshape(r, c).astype(bool)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--villa", required=True)
@@ -113,10 +225,15 @@ def main():
     p.add_argument("work")
     p.add_argument("--side", type=int, default=192)
     p.add_argument("--max-val", type=int, default=300)
+    p = sp.add_parser("item")
+    p.add_argument("index")
+    p.add_argument("work")
+    p.add_argument("idx", type=int, nargs="+")
+    p.add_argument("--side", type=int, default=192)
     a = ap.parse_args()
     a.nwc = os.path.abspath(a.nwc)
     wd = villa_package(os.path.abspath(a.villa))
-    {"index": cmd_index}[a.cmd](a, wd)
+    {"index": cmd_index, "item": cmd_item}[a.cmd](a, wd)
 
 
 if __name__ == "__main__":

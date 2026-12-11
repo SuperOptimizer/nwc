@@ -1623,9 +1623,106 @@ static int data_main(int argc, char **argv)
     return 0;
 }
 
+/* winding item INDEX.json train|val IDX OUTDIR [--seed N] [--upsample K]: JointAtlasDataset's item IDX as files (ct.u8, band.u8,
+   code.u8, normal.i8, pts.f32, sid.i64, pvalid.u8, anchor.f32, frame.f32, gtp.f32, gtv.u8, info.txt) and, for
+   scripts/wds_parity.py, each attempt's cube and surface windows (a<k>/) */
+static int item_main(int argc, char **argv)
+{
+    if (argc < 6) return 2;
+    nt_wds_cfg cfg;
+    nt_wds_cfg_default(&cfg);
+    uint64_t seed = 1;
+    for (int i = 6; i + 1 < argc; i += 2)
+        if (!strcmp(argv[i], "--seed")) seed = strtoull(argv[i + 1], nullptr, 10);
+        else if (!strcmp(argv[i], "--upsample")) cfg.upsample = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--side")) cfg.side = atoi(argv[i + 1]);
+    nt_wds_index ix;
+    if (nt_wds_index_load(argv[2], &ix)) { fprintf(stderr, "winding item: %s\n", nt_wds_error()); return 1; }
+    nt_wds *d = nt_wds_open(&ix, !strcmp(argv[3], "val"), &cfg);
+    nt_wds_item it;
+    const double t0 = now();
+    if (nt_wds_get(d, atoll(argv[4]), seed, 1, &it)) { fprintf(stderr, "winding item: no valid cube\n"); return 1; }
+    const double dt = now() - t0;
+    const char *o = argv[5];
+    if (mkdirs(o)) return 1;
+    char p[4096];
+    const size_t S3 = (size_t)it.side * it.side * it.side, G2 = (size_t)it.grid * it.grid;
+#define W(name, ptr, bytes) (snprintf(p, sizeof p, "%s/%s", o, name), wfile(p, ptr, bytes))
+    W("ct.u8", it.ct, S3), W("band.u8", it.band, S3), W("code.u8", it.code, S3), W("normal.i8", it.normal, 3 * S3);
+    W("pts.f32", it.pts_zyx, 12 * (size_t)it.npts), W("sid.i64", it.pts_sid, 8 * (size_t)it.npts), W("pvalid.u8", it.pts_valid, (size_t)it.npts);
+    W("anchor.f32", it.anchor, 12 * (size_t)it.M), W("frame.f32", it.frame, 36 * (size_t)it.M), W("gtp.f32", it.gt_pts, 12 * G2 * (size_t)it.M);
+    W("gtv.u8", it.gt_valid, G2 * (size_t)it.M);
+    char info[512];
+    int n = snprintf(info, sizeof info, "low %lld %lld %lld\nscroll %d\nM %d\ndominant_axis %d\nnum_sheets %d\nattempts %d\n", (long long)it.low[0],
+                     (long long)it.low[1], (long long)it.low[2], it.scroll, it.M, it.dominant_axis, it.num_sheets, it.nattempt);
+    W("info.txt", info, (size_t)n);
+    for (int a = 0; a < it.nattempt; a++) {
+        const struct nt_wds_attempt *at = &it.attempt[a];
+        char ad[4096];
+        snprintf(ad, sizeof ad, "%s/a%d", o, a), mkdirs(ad);
+        snprintf(p, sizeof p, "%s/ct.u8", ad), wfile(p, at->ct, S3);
+        n = snprintf(info, sizeof info, "%lld %lld %lld\n", (long long)at->low[0], (long long)at->low[1], (long long)at->low[2]);
+        snprintf(p, sizeof p, "%s/low.txt", ad), wfile(p, info, (size_t)n);
+        for (int s = 0; s < at->nsurf; s++) {
+            const nt_surf *g = &at->grid[s];
+            snprintf(p, sizeof p, "%s/s%d", ad, s), mkdirs(p);
+            snprintf(p, sizeof p, "%s/s%d/path.txt", ad, s), wfile(p, at->path[s], strlen(at->path[s]));
+            snprintf(p, sizeof p, "%s/s%d/xyz.f32", ad, s), wfile(p, g->xyz, 12 * (size_t)(g->rows * g->cols));
+            snprintf(p, sizeof p, "%s/s%d/valid.u8", ad, s), wfile(p, g->valid, (size_t)(g->rows * g->cols));
+            n = snprintf(info, sizeof info, "%lld %lld\n", (long long)g->rows, (long long)g->cols);
+            snprintf(p, sizeof p, "%s/s%d/shape.txt", ad, s), wfile(p, info, (size_t)n);
+        }
+    }
+#undef W
+    printf("winding item: %s %s: scroll %d low %lld %lld %lld, %d sheets of points, %d surface sheets, %d attempts, %.2f s\n", argv[3], argv[4], it.scroll,
+           (long long)it.low[0], (long long)it.low[1], (long long)it.low[2], it.num_sheets, it.M, it.nattempt, dt);
+    nt_wds_item_free(&it), nt_wds_close(d), nt_wds_index_free(&ix);
+    return 0;
+}
+
+/* winding shards INDEX.json [--split train|val|all] [--first N] [--pad P] [--shard S]: the volume shards (S^3, default 1024) the
+   windows' cubes can reach (pad: jitter + margin, default 40), one "VOLUME c/z/y/x" per line, for scripts/windvol.sh */
+static int shards_main(int argc, char **argv)
+{
+    nt_wds_index ix;
+    if (nt_wds_index_load(argv[2], &ix)) { fprintf(stderr, "winding shards: %s\n", nt_wds_error()); return 1; }
+    const char *split = "all";
+    int first = -1, pad = 40, sh = 1024;
+    for (int i = 3; i + 1 < argc; i += 2)
+        if (!strcmp(argv[i], "--split")) split = argv[i + 1];
+        else if (!strcmp(argv[i], "--first")) first = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--pad")) pad = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--shard")) sh = atoi(argv[i + 1]);
+    int nk = 0, cap = 0;
+    int64_t (*k)[4] = nullptr;
+    for (int sp = 0; sp < 2; sp++) {
+        if ((sp == 0 && !strcmp(split, "val")) || (sp == 1 && !strcmp(split, "train"))) continue;
+        const nt_wds_window *w = sp ? ix.val : ix.train;
+        const int n = sp ? ix.nval : ix.ntrain;
+        for (int i = 0; i < n && (first < 0 || i < first); i++) {
+            int64_t lo[3], hi[3];   /* z y x */
+            for (int a = 0; a < 3; a++) lo[a] = (w[i].low[2 - a] - pad) / sh, hi[a] = (w[i].low[2 - a] + ix.side + pad) / sh;
+            for (int64_t z = lo[0] < 0 ? 0 : lo[0]; z <= hi[0]; z++)
+                for (int64_t y = lo[1] < 0 ? 0 : lo[1]; y <= hi[1]; y++)
+                    for (int64_t x = lo[2] < 0 ? 0 : lo[2]; x <= hi[2]; x++) {
+                        int dup = 0;
+                        for (int j = 0; j < nk && !dup; j++) dup = k[j][0] == w[i].scroll && k[j][1] == z && k[j][2] == y && k[j][3] == x;
+                        if (dup) continue;
+                        if (nk == cap) k = realloc(k, sizeof *k * (size_t)(cap = cap ? 2 * cap : 64));
+                        k[nk][0] = w[i].scroll, k[nk][1] = z, k[nk][2] = y, k[nk][3] = x, nk++;
+                    }
+        }
+    }
+    for (int j = 0; j < nk; j++) printf("%s c/%lld/%lld/%lld\n", ix.scroll[k[j][0]].volume, (long long)k[j][1], (long long)k[j][2], (long long)k[j][3]);
+    free(k), nt_wds_index_free(&ix);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 3 && !strcmp(argv[1], "volume")) return volume_main(argc, argv);
+    if (argc >= 3 && !strcmp(argv[1], "shards")) return shards_main(argc, argv);
+    if (argc >= 3 && !strcmp(argv[1], "item")) return item_main(argc, argv);
     if (argc >= 3 && (!strcmp(argv[1], "index") || !strcmp(argv[1], "dumpsurf"))) return data_main(argc, argv);
     if (argc < 3) {
         fprintf(stderr, "usage: winding infer|train CKPT.pt [--ref DIR] [--zarr PATH --zyx Z Y X] [--weights model|ema] [--steps N] [--out DIR] [--bench N] [--save F.nwck] [--export F.pt]\n");

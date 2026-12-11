@@ -52,7 +52,43 @@ int nt_wds_index_build(const char *sheets_config, const char *index_path, int si
 int nt_wds_index_load(const char *index_path, nt_wds_index *ix);
 void nt_wds_index_free(nt_wds_index *ix);
 
+/* JointAtlasDataset (atlas_surface/dataset.py): a side^3 cube with the winding targets (_build_crop_targets: band, code,
+ * normal, stratified sheet points) and up to max_ssheets canonical grid x grid surface sheets. The defaults are joint_train's
+ * with configs/atlas_joint_192_v4.json. split 0 = train (augmented: jitter, flips and transposes, random points; seeded by
+ * the caller), 1 = val (villa's own: no randomness, bit for bit). Thread safe: one dataset serves several workers. */
+typedef struct {
+    int side, grid, max_wsheets, pts_per_sheet, max_ssheets, min_valid_verts;
+    int upsample;   /* the surfaces' grid refinement: 0 nt_surf_upsample_for(scale), else this factor (1: as stored) */
+    double spacing, anchor_jitter_vx, normal_jitter_deg, anchor_center_frac;
+} nt_wds_cfg;
+void nt_wds_cfg_default(nt_wds_cfg *c);
+typedef struct nt_wds nt_wds;
+typedef struct {
+    int side, npts, M, grid;
+    uint8_t *ct, *band, *code;   /* [S][S][S] (z y x) */
+    int8_t *normal;              /* [3][S][S][S]: x y z, 127 = 1 */
+    float *pts_zyx;              /* [npts][3] */
+    int64_t *pts_sid;            /* [npts], -1 unused */
+    uint8_t *pts_valid;          /* [npts] */
+    int dominant_axis, num_sheets;
+    float *anchor, *frame, *gt_pts;   /* [M][3], [M][3][3] (rows t_u, t_v, n; z y x), [M][grid][grid][3] */
+    uint8_t *gt_valid;                /* [M][grid][grid] */
+    int64_t low[3];                   /* x y z */
+    int scroll, window;
+    /* parity checks (nt_wds_get with keep set): every attempt's cube read and the surface windows it drew */
+    int nattempt;
+    struct nt_wds_attempt { int64_t low[3]; uint8_t *ct; int nsurf; char **path; nt_surf *grid; } *attempt;
+} nt_wds_item;
+nt_wds *nt_wds_open(const nt_wds_index *ix, int split, const nt_wds_cfg *cfg);
+int nt_wds_len(const nt_wds *d);
+int nt_wds_get(nt_wds *d, int64_t idx, uint64_t seed, int keep, nt_wds_item *out);   /* 0, or -1 (no valid cube in 20 tries) */
+void nt_wds_item_free(nt_wds_item *it);
+void nt_wds_close(nt_wds *d);
+
 /* pieces, exposed for tests and parity checks */
+/* scipy.ndimage.distance_transform_edt(~mask, return_indices=True)'s feature transform (its Voronoi algorithm, so its ties):
+   ft[(z * H + y) * W + x][3] = the nearest mask voxel (z y x), -1 when there is none */
+void nt_wds_feature_transform(const uint8_t *mask, int D, int H, int W, int32_t *ft);
 int nt_wds_tile_held(const char *scroll, int64_t tx, int64_t ty, int64_t tz);
 void nt_blake2s(const void *in, size_t n, uint8_t *out, int outlen);
 void nt_wds_pyshuffle(uint32_t seed, int *v, int n);          /* random.Random(seed).shuffle(v) */
