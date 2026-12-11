@@ -535,7 +535,15 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
     int best = -1;
     double area = 0;
     const char *eo = getenv("NWC_GEMM_ORD");
-    const int ao = eo && !strcmp(eo, "0") ? 1 : op_ord(k, k->ga, 1, k->gm, 1), bo = eo && !strcmp(eo, "0") ? 0 : op_ord(k, k->gbx, 2, k->gn, 0);
+    int ao = eo && !strcmp(eo, "0") ? 1 : op_ord(k, k->ga, 1, k->gm, 1), bo = eo && !strcmp(eo, "0") ? 0 : op_ord(k, k->gbx, 2, k->gn, 0);
+    /* a long-K product of small sides (a 1^3 conv's weight gradient over the voxels: 32 x 65 x 7M, 256 x 56 x 885K) loads both
+       operands k fastest, whatever their layout, and takes the tile that pads least among equal areas: winding's eight at 192^3
+       44 -> 17 ms a step on the RTX PRO 4500 (32 x 65: 23.1 -> 7.9 ms; the row-fastest load leaves its warps waiting on
+       memory one k-step at a time). NWC_GEMM_LONGK=0: off */
+    const char *el = getenv("NWC_GEMM_LONGK");
+    const int lk = !(el && !strcmp(el, "0")) && k->gk >= 64 * (k->gm > k->gn ? k->gm : k->gn);
+    if (lk) ao = bo = 1;
+    if (eo && strlen(eo) == 2) ao = eo[0] == '1', bo = eo[1] == '1';   /* (debugging: NWC_GEMM_ORD=ab forces both) */
     /* the tile's area within the matrix, among tiles at most half empty (a 13-row product: 16-row tiles, not 128), counting the
        blocks of split-K (ksplit): a long-K product with few output tiles takes big tiles split along K, not small ones */
     /* Ada (bf16): tiles of at most 64 x 128 where both sides pass 128, the tuner's pick on an RTX 4090 for every large GEMM
@@ -548,7 +556,8 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
         if (c[i].aord != ao || c[i].bord != bo || c[i].bm * c[i].bn > gcap(&c[i]) || !nwc_gemm_ok(k, &c[i]) || (double)c[i].bm * c[i].bn > amax) continue;
         const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb * c[i].split;
         const double a = (double)(c[i].bm < k->gm ? c[i].bm : k->gm) * (double)(c[i].bn < k->gn ? c[i].bn : k->gn);
-        if (blocks >= 2.0 * sms && 2 * a >= (double)c[i].bm * c[i].bn && (a > area || (amax < 1e30 && a == area && c[i].bn > c[best].bn)))
+        if (blocks >= 2.0 * sms && 2 * a >= (double)c[i].bm * c[i].bn &&
+            (a > area || (amax < 1e30 && a == area && c[i].bn > c[best].bn) || (lk && a == area && c[i].bm * c[i].bn < c[best].bm * c[best].bn)))
             best = i, area = a;   /* (sm_8x: 64 x 128 before 128 x 64) */
     }
     if (best >= 0) return best;

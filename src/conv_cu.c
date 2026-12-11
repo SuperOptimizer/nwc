@@ -1614,15 +1614,71 @@ static void fst_all(sbuf *b, const jprog *p, const kern *k, const dplan *c, cons
     }
 }
 
-/* the forward form's compute on one chunk: groups (16-channel step kc, tap) of mma, the ldmatrix base lb; between groups, the
-   pieces of the next chunk's staging (stages 2): piece i's loads before group gl[i], its stores after group gs[i] */
+/* the tail chunk (a 16-channel last step: 65 channels in 32-channel chunks pad to 96, the last chunk's upper 16 all zeros): its
+   upper step's groups skipped at run time (a uniform branch: a peeled copy of the unrolled chunk slowed the 48 x 48 3^3 at 192^3
+   25 %, the instruction cache), the packed weights' layout unchanged. Two or three chunks only: winding's 48 x 48, 48 x 32 at
+   192^3 11-13 % faster, 65 x 32 4 %; its 112 x 56 at 96^3 (four chunks) 14 % slower (RTX PRO 4500). NWC_FWD_TAIL=0 off */
+static int fwd_tail(const dplan *c)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_FWD_TAIL") && !strcmp(getenv("NWC_FWD_TAIL"), "0"));
+    return on && c->ST == 1 && !c->sp && c->CK == 32 && c->Cip > 32 && c->Cip <= 96 && rup(c->Ci, 16) % 32 == 16;
+}
+/* the bf16 forward form's compute on one chunk (staged at c0): groups (16-channel step kc, tap) of
+   mma, the ldmatrix base lb; between groups, the pieces of the next chunk's staging (stages 2): piece i's loads before group
+   i * G / NI, its stores lag groups after (the last group at the latest) */
+static void fwd_chunk(sbuf *b, const jprog *p, const kern *k, const dplan *c, int64_t KC, int ind)
+{
+    const int KH = (int)c->K[1], KW = (int)c->K[2], KS = c->sp ? 32 : 16, G = c->CK / KS * c->T, tail = fwd_tail(c);
+    const int NI = (fst_total(p, k, c) + c->nthr - 1) / c->nthr;
+    sb(b, "%*s__syncthreads();\n", ind, "");
+    if (c->ST == 1) {
+        fst_all(b, p, k, c, "c0", "xs", ind);
+        sb(b, "%*s__syncthreads();\n%*sconst uint32_t lb = lb0;\n", ind, "", ind, "");
+    } else {
+        sb(b, "%*sconst uint32_t lb = lb0 + (uint32_t)(it & 1) * %zuu;\n", ind, "", c->sbuf);
+        sb(b, "%*suint32_t *const xn = xs + ((it + 1) & 1) * %zu;\n%*sconst int nx = c0 + %d < %lld, c1 = c0 + %d;\n", ind, "", c->sbuf / 4, ind,
+           "", c->CK, (long long)c->Cip, c->CK);
+    }
+    sb(b, "%*sconst uint4 *wc = wa + (c0 >> %d) * 32;\n", ind, "", c->sp ? 5 : 4);
+    if (c->sp) sb(b, "%*sconst uint32_t *ec = we + (c0 >> 5) * 32;\n", ind, "");
+    const int lag = 2;
+    for (int gi = 0, pl = 0, ps = 0; gi < G; gi++) {
+        const int kc = gi / c->T, tap = gi % c->T, tz = tap / (KH * KW), ty = tap / KW % KH, tx = tap % KW;
+        for (; c->ST == 2 && pl < NI && pl * G / NI <= gi; pl++) fst_piece(b, p, k, c, "c1", pl, pl * c->nthr, "nx", ind);
+        if (tail && gi == c->T) sb(b, "%*sif (c0 < %lld) {\n", ind, "", (long long)(c->Cip - c->CK));
+        sb(b, "%*s{\n", ind, "");
+        for (int i = 0; i < c->MT; i++)
+            sb(b, "%*s    const uint4 a%d = __ldg(wc + %lld);\n", ind, "", i, (long long)(((int64_t)i * c->T + tap) * KC + kc) * 32);
+        for (int i = 0; c->sp && i < c->MT; i++)
+            sb(b, "%*s    const uint32_t e%d = __ldg(ec + %lld);\n", ind, "", i, (long long)(((int64_t)i * c->T + tap) * KC + kc) * 32);
+        for (int j = 0; c->sp && j < c->NT; j += 2) {   /* B: channels 0..15 then 16..31 of the step, two ldmatrix */
+            const int off = (((tz * c->PY + ty + j) * c->PX + tx) * c->SW + kc * 16) * 4;
+            sb(b, "%*s    { uint32_t b0, b1, b2, b3, h0, h1, h2, h3;\n", ind, "");
+            sb(b, "%*s      asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lb));\n", ind, "", off);
+            sb(b, "%*s      asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(h0), \"=r\"(h1), \"=r\"(h2), \"=r\"(h3) : \"r\"(lb));\n", ind, "", off + 32);
+            for (int i = 0; i < c->MT; i++)
+                sb(b, "%*s      DC_SPMMA(d%d_%d, a%d, b0, b1, h0, h1, e%d); DC_SPMMA(d%d_%d, a%d, b2, b3, h2, h3, e%d);\n", ind, "", i, j, i, i, i, j + 1, i, i);
+            sb(b, "%*s    }\n", ind, "");
+        }
+        for (int j = 0; !c->sp && j < c->NT; j += 2) {
+            const int off = (((tz * c->PY + ty + j) * c->PX + tx) * c->SW + kc * 8) * 4;
+            sb(b, "%*s    { uint32_t b0, b1, b2, b3;\n", ind, "");
+            sb(b, "%*s      asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lb));\n", ind, "", off);
+            for (int i = 0; i < c->MT; i++)
+                sb(b, "%*s      DC_MMA(d%d_%d, a%d, b0, b1); DC_MMA(d%d_%d, a%d, b2, b3);\n", ind, "", i, j, i, i, j + 1, i);
+            sb(b, "%*s    }\n", ind, "");
+        }
+        sb(b, "%*s}\n", ind, "");
+        for (; c->ST == 2 && ps < pl && (ps * G / NI + lag <= gi || gi == G - 1); ps++) fst_el(b, p, k, c, "c1", "xn", ps, 2, ind);
+        if (tail && gi == G - 1) sb(b, "%*s}\n", ind, "");
+    }
+}
 static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
 {
     const kern *k = &p->k[ki];
-    const int KH = (int)c->K[1], KW = (int)c->K[2], KD = (int)c->K[0];
     const int KS = c->sp ? 32 : 16;   /* channels an mma step (sp: m16n8k32 on 2:4 weights) */
     const int64_t KC = c->Cip / KS;
-    const int plain = cl_plain(p, k) >= 0, total = fst_total(p, k, c), NI = (total + c->nthr - 1) / c->nthr, G = c->CK / KS * c->T;
     header(b, p, ki, c->nthr, c->MB);
     sb(b, "    extern __shared__ uint32_t xs[];\n");
     sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, g = l >> 2, t = l & 3, wm = w %% %d, wn = w / %d;\n", c->WM, c->WM);
@@ -1642,47 +1698,7 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    if (act) {\n");
     if (c->ST == 2) fst_all(b, p, k, c, "0", "xs", 4);
     sb(b, "    for (int c0 = 0, it = 0; c0 < %lld; c0 += %d, it++) {\n", (long long)c->Cip, c->CK);
-    sb(b, "        __syncthreads();\n");
-    if (c->ST == 1) {
-        fst_all(b, p, k, c, "c0", "xs", 8);
-        sb(b, "        __syncthreads();\n        const uint32_t lb = lb0;\n");
-    } else {
-        sb(b, "        const uint32_t lb = lb0 + (uint32_t)(it & 1) * %zuu;\n", c->sbuf);
-        sb(b, "        uint32_t *const xn = xs + ((it + 1) & 1) * %zu;\n        const int nx = c0 + %d < %lld, c1 = c0 + %d;\n", c->sbuf / 4, c->CK,
-           (long long)c->Cip, c->CK);
-    }
-    sb(b, "        const uint4 *wc = wa + (c0 >> %d) * 32;\n", c->sp ? 5 : 4);
-    if (c->sp) sb(b, "        const uint32_t *ec = we + (c0 >> 5) * 32;\n");
-    const int lag = 2;
-    for (int gi = 0, pl = 0, ps = 0; gi < G; gi++) {
-        const int kc = gi / c->T, tap = gi % c->T, tz = tap / (KH * KW), ty = tap / KW % KH, tx = tap % KW;
-        /* piece i loads before group i * G / NI, stores after lag groups more (the last group at the latest) */
-        for (; c->ST == 2 && pl < NI && pl * G / NI <= gi; pl++) fst_piece(b, p, k, c, "c1", pl, pl * c->nthr, "nx", 8);
-        sb(b, "        {\n");
-        for (int i = 0; i < c->MT; i++)
-            sb(b, "            const uint4 a%d = __ldg(wc + %lld);\n", i, (long long)(((int64_t)i * c->T + tap) * KC + kc) * 32);
-        for (int i = 0; c->sp && i < c->MT; i++)
-            sb(b, "            const uint32_t e%d = __ldg(ec + %lld);\n", i, (long long)(((int64_t)i * c->T + tap) * KC + kc) * 32);
-        for (int j = 0; c->sp && j < c->NT; j += 2) {   /* B: channels 0..15 then 16..31 of the step, two ldmatrix */
-            const int off = (((tz * c->PY + ty + j) * c->PX + tx) * c->SW + kc * 16) * 4;
-            sb(b, "            { uint32_t b0, b1, b2, b3, h0, h1, h2, h3;\n");
-            sb(b, "              asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lb));\n", off);
-            sb(b, "              asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(h0), \"=r\"(h1), \"=r\"(h2), \"=r\"(h3) : \"r\"(lb));\n", off + 32);
-            for (int i = 0; i < c->MT; i++)
-                sb(b, "              DC_SPMMA(d%d_%d, a%d, b0, b1, h0, h1, e%d); DC_SPMMA(d%d_%d, a%d, b2, b3, h2, h3, e%d);\n", i, j, i, i, i, j + 1, i, i);
-            sb(b, "            }\n");
-        }
-        for (int j = 0; !c->sp && j < c->NT; j += 2) {
-            const int off = (((tz * c->PY + ty + j) * c->PX + tx) * c->SW + kc * 8) * 4;
-            sb(b, "            { uint32_t b0, b1, b2, b3;\n");
-            sb(b, "              asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lb));\n", off);
-            for (int i = 0; i < c->MT; i++)
-                sb(b, "              DC_MMA(d%d_%d, a%d, b0, b1); DC_MMA(d%d_%d, a%d, b2, b3);\n", i, j, i, i, j + 1, i);
-            sb(b, "            }\n");
-        }
-        sb(b, "        }\n");
-        for (; c->ST == 2 && ps < pl && (ps * G / NI + lag <= gi || gi == G - 1); ps++) fst_el(b, p, k, c, "c1", "xn", ps, 2, 8);
-    }
+    fwd_chunk(b, p, k, c, KC, 8);
     sb(b, "    }\n    }\n");
     fwd_epilogue(b, p, k, c);
 }
