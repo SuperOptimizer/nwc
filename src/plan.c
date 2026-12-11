@@ -1205,7 +1205,9 @@ void nwc_plan(jprog *p)
     ev *E = malloc((size_t)(8 * ns + 4) * sizeof *E);
     const double live = peak(&c, v, 0, nullptr, E, nullptr);
     const int64_t budget = nwc_plan_nobudget ? 0 : nwc_vram_budget();
-    const double target0 = budget ? (double)budget - (double)nwc_persist_bytes() : 0;
+    /* (less the device copies of its big outputs, outside the arena: jit.c big_launch. The precision search's calibration program
+       at winding 192^3 planned 14.7 GB for a 15.2 GB budget, then its 1.5 GB of output copies ran out of memory) */
+    const double target0 = budget ? (double)budget - (double)nwc_persist_bytes() - (double)nwc_out_side_bytes(p) : 0;
     const char *pm = getenv("NWC_PLAN");   /* recompute | offload: one remedy only (tests) */
     /* (compress: a lossy remedy: NWC_MEM_COMPRESS=bf16 on, 0 off; unset on when the step stores activations in a lower precision
        already (NWC_ACT bf16 / fp8 / mx4 set; not NWC_PREC auto, whose training rule stores f32); NWC_PLAN=compress that alone) */

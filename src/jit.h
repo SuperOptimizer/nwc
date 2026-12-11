@@ -352,6 +352,7 @@ extern int nwc_plan_last_rp, nwc_plan_last_rpg;
 extern int nwc_gemm_bf16_last;   /* lower.c gemm_bf16_store: the last lowering's tensors stored bf16 for bf16 GEMMs */   /* the last plan's recomputes given partials of their own, of them GEMMs (plan.c re_part; tests) */
 extern int nwc_plan_hf_remaps;   /* hfused kernels whose buffers a plan remapped, since the start (plan.c; tests) */
 void nwc_dev_held(char *buf, size_t n);   /* (jit.c: the device memory held besides the persistent tensors, a line) */
+int64_t nwc_out_side_bytes(const jprog *p);   /* (jit.c: a GPU step's big outputs' device copies, beside its arena) */
 int64_t nwc_shared_arena_bytes(void);   /* (jit.c: the arena the GPU programs share, its bytes: reused by the next program) */
 void nwc_dev_calib_reset(void);   /* tests: the device's clock and bandwidth measured again (from NWC_CACHE, else the device) */
 extern int nwc_plan_last_bd, nwc_plan_last_rsplit, nwc_plan_last_written;   /* the last plan's recomputed data-gradient convs, block-split reductions, candidates refused as written again (plan.c; tests) */

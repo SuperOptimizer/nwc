@@ -2971,6 +2971,15 @@ static int out_big(const jprog *p, const jroot *r)
     const jslot *q = &p->slot[r->slot];
     return !whole && r->kind == 0 && q->kind == SB_TEMP && (size_t)q->numel * esize(q->dt) > OUT_BIG;
 }
+static int out_overlap(void);
+int64_t nwc_out_side_bytes(const jprog *p)   /* (the planner: device memory a step's big outputs take beside the arena) */
+{
+    int64_t b = 0;
+    if (p->backend != BK_GPU || !out_overlap()) return 0;
+    for (int i = 0; i < p->nroot; i++)
+        if (out_big(p, &p->root[i])) b += (int64_t)p->slot[p->root[i].slot].numel * (int64_t)esize(p->slot[p->root[i].slot].dt);
+    return b;
+}
 static void enqueue_tail(jprog *p, void **B, nt_node *const *roots, nt_node *const *targets, void *const *dstp)
 {
     for (int i = 0; i < p->nroot; i++) {

@@ -521,10 +521,13 @@ void nwc_prec_calibrate(trial *T, nt_node *const *rr, site *S, int ns)
     trial C = *T;
     C.roots = malloc((size_t)(nr + ns) * sizeof *C.roots), C.targets = calloc((size_t)(nr + ns), sizeof *C.targets);
     C.kinds = calloc((size_t)(nr + ns), sizeof *C.kinds), C.dst = calloc((size_t)(nr + ns), sizeof *C.dst);
-    memcpy(C.roots, rr ? rr : T->roots, (size_t)nr * sizeof *C.roots), memcpy(C.targets, T->targets, (size_t)nr * sizeof *C.targets);
-    memcpy(C.kinds, T->kinds, (size_t)nr * sizeof *C.kinds), memcpy(C.dst, T->dst, (size_t)nr * sizeof *C.dst);
+    /* (the samples are the first roots, in the sites' order, the step's after them: each slice taken right after its tensor.
+       After the step's roots, the lowering took them at the end, every sampled tensor stashed until then: winding infer at
+       192^3, 34.4 GB stashed, a live peak of 35.9 GB, out of memory on 16 GB) */
+    nt_node **sr = malloc((size_t)nr * sizeof *sr);
+    memcpy(sr, rr ? rr : T->roots, (size_t)nr * sizeof *sr);
     ulog u = {0};
-    apply(ref, nr, C.roots, &u);
+    apply(ref, nr, sr, &u);
     nt_node **smp = calloc((size_t)ns, sizeof *smp);
     float **sv = calloc((size_t)ns, sizeof *sv);
     for (int i = 0; i < ns; i++) {
@@ -535,6 +538,12 @@ void nwc_prec_calibrate(trial *T, nt_node *const *rr, site *S, int ns)
         else if (smp[i]->op == OP_INPUT && smp[i]->dt == NT_F32) sv[i] = smp[i]->raw;
         else C.roots[C.nr] = smp[i], C.dst[C.nr] = sv[i] = malloc((size_t)nwc_numel(smp[i]) * sizeof(float)), C.nr++;
     }
+    const int nsm = C.nr - nr;   /* (C.nr started at nr: the samples counted from there) */
+    memmove(C.roots, C.roots + nr, (size_t)nsm * sizeof *C.roots), memmove(C.dst, C.dst + nr, (size_t)nsm * sizeof *C.dst);
+    memcpy(C.roots + nsm, sr, (size_t)nr * sizeof *C.roots), memcpy(C.dst + nsm, T->dst, (size_t)nr * sizeof *C.dst);
+    memset(C.kinds, 0, (size_t)nsm * sizeof *C.kinds), memcpy(C.kinds + nsm, T->kinds, (size_t)nr * sizeof *C.kinds);
+    memset(C.targets, 0, (size_t)nsm * sizeof *C.targets), memcpy(C.targets + nsm, T->targets, (size_t)nr * sizeof *C.targets);
+    free(sr);
     jprog *p = nwc_jit_trial(C.nr, C.roots, C.kinds, C.targets);
     restore(T);
     nwc_jit_exec(p, C.nr, C.roots, C.kinds, C.targets, C.dst);
