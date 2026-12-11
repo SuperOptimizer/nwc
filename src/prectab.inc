@@ -1,5 +1,6 @@
 /* nwc's precision table, version 2: NWC_PREC=auto's choice per calibrated net (prec.c tab_line).
-   One string a net and mode: "name mode signature sites choice [@device]", the choice one character a site (f f32, b bf16, 8
+   One string a net and mode: "name mode signature sites choice [@device]", the signature the graph's or (batch-invariant, the
+   GEMM sites left out) the sites' (prec.c site_sig), the choice one character a site (f f32, b bf16, 8
    fp8, 4 mx4; prec.c's header); @device (nwc_dev_key) for that GPU only, taken over a line naming none. The lines naming none were made by scripts/preccal.sh (NWC_PREC=search over examples/nets, NET_PRETRAIN=200, untuned, once; RTX PRO
    4500 Blackwell, 2026-12-09, NWC_PREC_K 10; ufsm_tiny and ift3 the bf16 baseline: their choices were not 3% faster than it,
    NWC_PREC_CONFIRM) and scripts/prectab.py --inc; a net whose graph changes, or one not here, falls back
@@ -26,15 +27,15 @@
        not sites: there is no block-scaled GEMM). Again at mcc 6465f26 with the attention sites counted (new signatures):
        training bf16 321 ms, mx4 312 (deviation 1.8, over); inference bf16 121 ms, fp8 109 (25x), mx4 103 (89x), both over.
        Training again (mcc 061c092, the block-scaled wgrad firing, a new signature): bf16 329 ms, mx4 297 (deviation 1.8, over) */
-    "winding train 0524d60dbe1f6a56 313 fbfbfbfbffbfbfbfbffbfbfbfbffbfbbbbbbbbbbbfbffbfbfbfbffbffbffbfbffbffbffbfbfbffbffbffbfbfbffbffbffbfbffbffbfbffbfbffbffbffbfbfbffbffbfbffbffbfbfbffbffbfbbbbbbbbbbbbbbbbbbbbbbbbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-    "winding infer bbdbc39680fc0bf6 237 fbfbfbfbffbfbfbfbffbfbfbfbffbfbbbbbbbbbbbfbffbfbfbfbffbffbffbfbffbffbffbfbfbffbffbffbfbfbffbffbffbfbffbffbfbffbfbffbffbffbfbfbffbffbfbffbffbfbfbffbffbfbbbbbbbbbbbbbbbbbbbbbbbbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfb",
+    "winding train ccbb175cc11f5d5f 313 fbfbfbfbffbfbfbfbffbfbfbfbffbfbbbbbbbbbbbfbffbfbfbfbffbffbffbfbffbffbffbfbfbffbffbffbfbfbffbffbffbfbffbffbfbffbfbffbffbffbfbfbffbffbfbffbffbfbfbffbffbfbbbbbbbbbbbbbbbbbbbbbbbbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "winding infer ba416522144f60ca 237 fbfbfbfbffbfbfbfbffbfbfbfbffbfbbbbbbbbbbbfbffbfbfbfbffbffbffbfbffbffbffbfbfbffbffbffbfbfbffbffbffbfbffbffbfbffbfbffbffbffbfbfbffbffbfbffbffbfbfbffbffbfbbbbbbbbbbbbbbbbbbbbbbbbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfb",
     /* dinovol and dinovol_vit (RTX 5060 Ti): dinovol's training mx4 throughout (mcc 061c092, the block-scaled wgrad firing
        again: 363 against bf16's 408 ms, x1.12, within the bound); dinovol_vit's training the bf16 baseline (mx4 within the
        bound, 2.9e-4, but 702 against 683 ms: GEMM-bound, its GEMMs not yet searched). dinovol inference: fp8 storage with bf16 weights passes (0.196) but 117 against 112 ms */
-    "dinovol infer 68ff6fbdefa1c03d 72 fbfbffbffffbffbffbffbffffbffbffbffbffffbffbffbbbbbbbbbbbfbffbffbfbfbfbfb @a30eb6911fe35ea3",
-    "dinovol train 1b8b4eddfa0a67a6 107 44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444 @a30eb6911fe35ea3",
-    "dinovol_vit infer 31cc6ca9cc5d7401 75 fbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbb @a30eb6911fe35ea3",
-    "dinovol_vit train 3c71d5a1eeb67535 77 fbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbbff @a30eb6911fe35ea3",
+    "dinovol infer 7ad81c5b28850a8f 72 fbfbffbffffbffbffbffbffffbffbffbffbffffbffbffbbbbbbbbbbbfbffbffbfbfbfbfb @a30eb6911fe35ea3",
+    "dinovol train 724f072d2f92756e 107 44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444 @a30eb6911fe35ea3",
+    "dinovol_vit infer 43ba2fc8f8ef6707 75 fbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbb @a30eb6911fe35ea3",
+    "dinovol_vit train 6a84c6c6e53e93c7 77 fbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbbff @a30eb6911fe35ea3",
     /* RTX 5060 Ti (forlindesk2, 2026-12-10, mcc 23fe540): the training choices 9% faster than bf16 alone there; inference bf16 */
     "ift3 infer 0ac6aac92225845f 89 fbffbffffbffbffffbffbffffbffbffffbffbffffbffbfffbfbfbffbffbffbffbffbffbffbffbffbffbffbffb @a30eb6911fe35ea3",
     "ift3 train e8a1e8670b5b140e 140 444444444444444444444444444444444444444444444444444444444444444444444444444444444444444fb444444444444444444444444444444444444444444444444444 @a30eb6911fe35ea3",
