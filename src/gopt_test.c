@@ -171,4 +171,5 @@ static int test_joint_gopt(void)
     printf("  %.200s\n  losses %.6f %.6f %.6f / joint %.6f %.6f %.6f%s\n", rep, la[0], la[1], la[2], lb[0], lb[1], lb[2], bad ? " FAIL" : "");
     return bad;
 }
-NWC_TEST(joint_gopt);
+NWC_TEST_F(joint_gopt, NWC_T_PLAIN);   /* (the joint search's sites drop NWC_ACT: its run is against the plain graph's f32. Under
+                                           NWC_ACT=mx4 on the block-scaled mma this tiny net's plain run trains to 3.36 in 3 steps, the joint 2.0) */

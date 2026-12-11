@@ -20,6 +20,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 #include <time.h>
 #include "prec.h"
@@ -901,7 +902,31 @@ static uint64_t signature(int nr, nt_node *const *roots, const int *kinds)
 #undef MIX
     return h;
 }
-static uint64_t last_sig;
+/* the sites' signature: each site's kind, its node's op and rank, a weight's shape (a conv's, an attention's head dims), in site
+   order, and the roots' kinds - not the graph between them (a change elsewhere in the graph - attention v3's backward
+   inputs - re-keyed the winding model's graph signature, and auto fell to the rules), nor the GEMM sites (nwc_gemm_mx_ok:
+   on or off, one key; a line read over the other sites, the GEMMs bf16) */
+static uint64_t site_sig(int nr, const int *kinds, const site *S, int ns)
+{
+    uint64_t h = 0x9e3779b97f4a7c15ull;
+#define MIX(x) (h = (h ^ (uint64_t)(x)) * 0x100000001b3ull)
+    for (int i = 0; i < ns; i++) {
+        const nt_node *t = S[i].t;
+        if (t && t->op == OP_MATMUL) continue;
+        MIX(S[i].kind);
+        if (!t) { MIX(0xff); continue; }
+        MIX(t->op | t->rank << 8);
+        if (S[i].kind == S_W && t->nin > 1)
+            for (int d = 0; d < t->in[1]->rank; d++) MIX(t->op == OP_CONV ? t->in[1]->shape[d] : t->in[1]->shape[d] * (d >= t->in[1]->rank - 1));
+    }
+    int tr = 0;
+    for (int r = 0; r < nr; r++) tr |= kinds[r] == 1;
+    MIX(tr);
+#undef MIX
+    return h;
+}
+static uint64_t last_sig, last_ssig;
+uint64_t nwc_prec_last_ssig(void) { return last_ssig; }
 uint64_t nwc_prec_last_sig(void) { return last_sig; }
 static const char *const prectab[] = {
 #include "prectab.inc"
@@ -910,12 +935,12 @@ static const char *const prectab[] = {
    device (nwc_dev_key: the GPU's name and SMs) when the line names one (malloc'd; *exact 1 then). A format's speed is the
    device's: ift3's inference at bf16 storage and e4m3 weights ran 9% faster than bf16 alone on an RTX 5060 Ti, 18% slower on
    an RTX PRO 4500; a line of this device first, else one naming none */
-static char *tab_line(const char *l, uint64_t sig, int ns, char *who, size_t nw, int *exact)
+static char *tab_line(const char *l, uint64_t sig, uint64_t ssig, int ns, char *who, size_t nw, int *exact)
 {
     char nm[64], md[16];
     unsigned long long sg, dv;
     int k, off = 0;
-    if (sscanf(l, "%63s %15s %llx %d %n", nm, md, &sg, &k, &off) != 4 || !off || sg != sig || k != ns) return nullptr;
+    if (sscanf(l, "%63s %15s %llx %d %n", nm, md, &sg, &k, &off) != 4 || !off || (sg != sig && sg != ssig) || k != ns) return nullptr;
     const char *a = l + off;
     if ((int)strspn(a, "fb84") < ns) return nullptr;
     const char *d = strchr(a + ns, '@');
@@ -929,7 +954,45 @@ static char *tab_line(const char *l, uint64_t sig, int ns, char *who, size_t nw,
     memcpy(as, a, (size_t)ns), as[ns] = 0;
     return as;
 }
-static char *tab_find(uint64_t sig, int ns, char *who, size_t nw)
+/* nt_prec_net: the net's name; the modes auto ran (1 train, 2 infer) and those a line of its name matched */
+static char net_name[64];
+static int net_ran, net_hit;
+static int line_names(const char *l, const char *nm, const char *md)
+{
+    char n[64], m[16];
+    if (sscanf(l, "%63s %15s", n, m) != 2 || strcmp(n, nm) || strcmp(m, md)) return 0;
+    const char *d = strchr(l, '@');
+    unsigned long long dv;
+    return !d || (sscanf(d + 1, "%llx", &dv) == 1 && nwc_backend() == BK_GPU && dv == nwc_dev_key());
+}
+static int table_names(const char *md)
+{
+    for (int i = 0; prectab[i]; i++)
+        if (line_names(prectab[i], net_name, md)) return 1;
+    return 0;
+}
+static void net_check(void)
+{
+    if (getenv("NWC_PREC_TABLE")) return;   /* (a test's own table) */
+    static const char *const md[2] = {"train", "infer"};
+    int bad = 0;
+    for (int m = 0; m < 2; m++)
+        if (net_ran & (1 << m) && !(net_hit & (1 << m)) && table_names(md[m])) {
+            fprintf(stderr, "nwc prec: %s %s: its table line matched no graph of this run (orphaned by a graph change: re-key it by the site "
+                            "signature, or calibrate it again)\n", net_name, md[m]);
+            nwc_remark("prec", 1, nullptr, -1, nullptr, "prec-table-orphan", -1, "re-key the line (NWC_PREC_VERBOSE prints the site signature) or NWC_PREC=search",
+                       "%s %s: a table line names this net, none matched its graph", net_name, md[m]);
+            bad = 1;
+        }
+    const char *st = getenv("NWC_PREC_STRICT");
+    if (bad && st && strcmp(st, "0")) fflush(stderr), _exit(3);
+}
+void nt_prec_net(const char *name)
+{
+    if (!*net_name) atexit(net_check);
+    snprintf(net_name, sizeof net_name, "%s", name ? name : "");
+}
+static char *tab_find(uint64_t sig, uint64_t ssig, int ns, char *who, size_t nw)
 {
     char *best = nullptr, w[96];
     int bx = -1, x;
@@ -939,14 +1002,14 @@ static char *tab_find(uint64_t sig, int ns, char *who, size_t nw)
     char *line = nullptr;
     size_t cap = 0;
     while (f && bx < 1 && getline(&line, &cap, f) > 0) {
-        char *as = line[0] != '#' ? tab_line(line, sig, ns, w, sizeof w, &x) : nullptr;
+        char *as = line[0] != '#' ? tab_line(line, sig, ssig, ns, w, sizeof w, &x) : nullptr;
         if (as && x > bx) free(best), best = as, bx = x, snprintf(who, nw, "%s", w);
         else free(as);
     }
     if (f) fclose(f);
     free(line);
     for (int i = 0; bx < 1 && prectab[i]; i++) {
-        char *as = tab_line(prectab[i], sig, ns, w, sizeof w, &x);
+        char *as = tab_line(prectab[i], sig, ssig, ns, w, sizeof w, &x);
         if (as && x > bx) free(best), best = as, bx = x, snprintf(who, nw, "%s", w);
         else free(as);
     }
@@ -966,6 +1029,12 @@ static char *rules(int nr, nt_node *const *roots, const int *kinds, const site *
     for (int i = 0; i < ns; i++) as[i] = !S[i].t ? 'f' : head[i] ? (S[i].kind == S_W ? 'b' : 'f') : (train ? kt : ki)[S[i].kind];
     for (int i = 0; i < ns; i++)
         if (S[i].t && (S[i].t->op == OP_ATTN || S[i].t->op == OP_MATMUL)) as[i] = 'b';   /* (rules are unchecked: the attention bf16 until a search or the table says) */
+    /* a training step: the bf16 baseline (stored f32, bf16 weights) - only a table line or a search, both checked against f32,
+       choose MX / fp8 for training. The corpus' mx4 training rule, unchecked on a net outside it, moved the winding surface
+       model's step-0 loss 26% from f32 / PyTorch (2.025 against 1.602; bf16 1.8e-3) and its gradients 30-140%, and lost the
+       33-step trajectory (1.11 against 0.85); on conv nets its step-0 gradients move ~8% */
+    if (train)
+        for (int i = 0; i < ns; i++) as[i] = S[i].kind == S_W ? 'b' : 'f';
     as[ns] = 0;
     free(head);
     return as;
@@ -980,9 +1049,19 @@ static void knobs_of(char *knobs, size_t n)
 /* auto's choice; a table entry also seeds the search's cache (NWC_PREC=search then takes the calibrated choice) */
 static char *auto_choice(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, const site *S, int ns)
 {
-    const uint64_t sig = last_sig = signature(nr, roots, kinds);
+    const uint64_t sig = last_sig = signature(nr, roots, kinds), ssig = last_ssig = site_sig(nr, kinds, S, ns);
     char who[96] = "rules";
-    char *as = tab_find(sig, ns, who, sizeof who);
+    char *as = tab_find(sig, ssig, ns, who, sizeof who);
+    if (!as) {   /* (a line from before the GEMMs were sites, nwc_gemm_mx_ok: its choice for the other sites, the GEMMs bf16) */
+        int ng = 0;
+        for (int i = 0; i < ns; i++) ng += !(S[i].t && S[i].t->op == OP_MATMUL);
+        char *a0 = ng < ns ? tab_find(sig, ssig, ng, who, sizeof who) : nullptr;
+        if (a0) {
+            as = malloc((size_t)ns + 1);
+            for (int i = 0, j = 0; i < ns; i++) as[i] = S[i].t && S[i].t->op == OP_MATMUL ? 'b' : a0[j++];
+            as[ns] = 0, free(a0);
+        }
+    }
     if (as && nt_devices() <= 1) {
         char knobs[160];
         knobs_of(knobs, sizeof knobs);
@@ -994,11 +1073,35 @@ static char *auto_choice(int nr, nt_node *const *roots, const int *kinds, nt_nod
         else if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%s\n", as), nwc_cache_wclose(f, tp, path);
         free(path), free(key);
     }
-    if (!as) as = rules(nr, roots, kinds, S, ns);
+    {
+        int tr = 0;
+        for (int r = 0; r < nr; r++) tr |= kinds[r] == 1;
+        net_ran |= tr ? 1 : 2;
+        char n[64], m[16];
+        if (as && sscanf(who, "%63s %15s", n, m) == 2 && !strcmp(n, net_name)) net_hit |= !strcmp(m, "train") ? 1 : 2;
+    }
+    if (!as) {
+        as = rules(nr, roots, kinds, S, ns);
+        /* (loud, once a signature: a net the table should know that misses its line runs unchecked rules) */
+        static uint64_t said[64];
+        static int nsaid;
+        int seen = 0;
+        for (int i = 0; i < nsaid; i++) seen |= said[i] == ssig;
+        if (!seen) {
+            if (nsaid < 64) said[nsaid++] = ssig;
+            int train = 0;
+            for (int r = 0; r < nr; r++) train |= kinds[r] == 1;
+            fprintf(stderr, "nwc prec: auto: no table line for this %s graph (signature %016llx, sites %016llx, %d sites): the rules (%s)\n",
+                    train ? "training" : "inference", (unsigned long long)sig, (unsigned long long)ssig, ns, train ? "the bf16 baseline" : "checked formats");
+            nwc_remark("prec", 1, nullptr, -1, nullptr, "prec-rules-fallback", -1, "NWC_PREC=search on this net, and its line in src/prectab.inc",
+                       "auto found no table line for signature %016llx / sites %016llx (%d sites, %s): unchecked rules", (unsigned long long)sig,
+                       (unsigned long long)ssig, ns, train ? "training: the bf16 baseline" : "inference");
+        }
+    }
     if (verbose()) {
         int cnt[5][4] = {{0}};
         for (int i = 0; i < ns; i++) cnt[S[i].kind][lvl(as[i])]++;
-        fprintf(stderr, "nwc prec: auto (%s), signature %016llx, %d sites:", who, (unsigned long long)sig, ns);
+        fprintf(stderr, "nwc prec: auto (%s), signature %016llx, sites %016llx, %d sites:", who, (unsigned long long)sig, (unsigned long long)ssig, ns);
         for (int k = 0; k < 5; k++) fprintf(stderr, " %s f%d/b%d/8:%d/4:%d", skn[k], cnt[k][0], cnt[k][1], cnt[k][2], cnt[k][3]);
         fprintf(stderr, "\n");
     }
@@ -1053,7 +1156,7 @@ nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_nod
         as = got;
     }
     if (!as) {
-        if (verbose()) fprintf(stderr, "nwc prec: signature %016llx, %d sites, device %016llx\n", (unsigned long long)signature(nr, roots, kinds), ns, (unsigned long long)(nwc_backend() == BK_GPU ? nwc_dev_key() : 0));
+        if (verbose()) fprintf(stderr, "nwc prec: signature %016llx, sites %016llx, %d sites, device %016llx\n", (unsigned long long)signature(nr, roots, kinds), (unsigned long long)site_sig(nr, kinds, S, ns), ns, (unsigned long long)(nwc_backend() == BK_GPU ? nwc_dev_key() : 0));
         char *key = nwc_graph_key(nr, roots, kinds, targets, bk);
         key = realloc(key, strlen(key) + strlen(knobs) + 1), strcat(key, knobs);
         char *path = nwc_prec_path(key), *got = nullptr, *line = nullptr;
