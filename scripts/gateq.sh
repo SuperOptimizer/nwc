@@ -442,6 +442,7 @@ run() {
         podsweep
         gate $(nextbatch)
     done
+    podsweep   # (also when the queue empties: a gate stopped last left its pods with no batch after it to sweep them)
     log "runner $$: queue empty"
 }
 

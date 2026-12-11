@@ -131,3 +131,108 @@ static int test_fuse_kslots(void)
     return !(err < 1e-5);
 }
 NWC_TEST(fuse_kslots);
+
+/* sibling row reductions of different ops in one kernel (lower.c redfuse on warp reductions): a row's max, then its
+   sum of exp(x - max) and its argmax (the lowest index at the max, a max of -index) read the row once together. Against the
+   reference, and in fewer kernels than with NWC_NO_REDFUSE=1 */
+static int rowstats(int bk, float *o)
+{
+    enum { R = 5000, C = 1000 };   /* (over 4096 rows: a warp a row, emit.c nwc_cu_warpred) */
+    static float x[R * C];
+    for (int i = 0; i < R * C; i++) x[i] = (float)sin(i * 0.37) * 3 + (float)cos(i * 0.0011);
+    nwc_set_backend(bk);
+    nt_step_begin();
+    nt d = nt_input(NT_F32, 2, (int64_t[]){R, C}, x), m = nt_amax(d, 2u, 1);
+    nt p = nt_recip(nt_sum(nt_exp(nt_sub(d, m)), 2u, 1));
+    nt ix = nt_cast(nt_arange(C), NT_F32), big = nt_const((double)C);
+    nt a = nt_neg(nt_amax(nt_neg(nt_where(nt_ge(d, m), ix, big)), 2u, 1));
+    nt_out(nt_concat(3, (nt[]){a, p, m}, 1), o);
+    nt_step_end();
+    const int nk = nt_mem_last().kernels;
+    nt_free_all();
+    return nk;
+}
+static int test_fuse_rowstats(void)
+{
+    static float o[3][5000 * 3];
+    const int bk = env_backend();
+    rowstats(BK_REF, o[0]);
+    setenv("NWC_NO_REDFUSE", "1", 1);
+    nwc_jit_reset();
+    const int k0 = rowstats(bk, o[1]);
+    unsetenv("NWC_NO_REDFUSE");
+    nwc_jit_reset();
+    const int k1 = rowstats(bk, o[2]);
+    nwc_jit_reset();
+    nwc_set_backend(bk);
+    double err = 0;
+    int bad = 0;
+    for (int i = 0; i < 5000; i++) {
+        if ((o[0][3 * i] != o[1][3 * i] || o[0][3 * i] != o[2][3 * i]) && bad++ < 3) printf("  row %d: %g %g %g\n", i, o[0][3 * i], o[1][3 * i], o[2][3 * i]);
+        for (int j = 1; j < 3; j++) err = fmax(err, fmax(fabs(o[1][3 * i + j] - o[0][3 * i + j]), fabs(o[2][3 * i + j] - o[0][3 * i + j])) / (1 + fabs(o[0][3 * i + j])));
+    }
+    printf("  kernels %d -> %d, argmax mismatches %d, max relative error %.1e\n", k0, k1, bad, err);
+    return bad || !(err < 1e-5) || (bk == BK_GPU && k1 >= k0);
+}
+NWC_TEST_F(fuse_rowstats, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* a GEMM read only by row statistics (lower.c gemm_rowstats): its epilogue reduces each tile's rows, the logits never
+   stored - a head's argmax and its probability, logsumexp, cross entropy against labels. Against the reference and against
+   the unfused path (NWC_ROWSTATS=0) */
+static int headstats(int bk, float *o, int f32)
+{
+    enum { S = 300, D = 64, C = 1000 };
+    static float x[S * D], w[D * C];
+    static int32_t lab[S];
+    for (int i = 0; i < S * D; i++) x[i] = (float)sin(i * 0.37) + 0.2f * (float)cos(i * 0.011);
+    for (int i = 0; i < D * C; i++) w[i] = 0.3f * (float)cos(i * 0.71) + 0.05f * (float)sin(i * 0.0007);
+    for (int i = 0; i < S; i++) lab[i] = (i * 37) % C;
+    nwc_set_backend(bk);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 2, (int64_t[]){S, D}, x), W = nt_input(NT_F32, 2, (int64_t[]){D, C}, w);
+    nt L = nt_input(NT_I32, 1, (int64_t[]){S}, lab);
+    nt d = f32 ? nt_matmul_f32(X, W) : nt_matmul(X, W), m = nt_amax(d, 2u, 1);   /* (f32: the FMA epilogue; else NWC_GEMM's, the mma's) */
+    nt p = nt_recip(nt_sum(nt_exp(nt_sub(d, m)), 2u, 1));
+    nt ix = nt_cast(nt_arange(C), NT_F32), big = nt_const((double)C);
+    nt a = nt_neg(nt_amax(nt_neg(nt_where(nt_ge(d, m), ix, big)), 2u, 1));
+    nt lse = nt_logsumexp(d, 1, 1), ce = nt_reshape(nt_cross_entropy(d, L), 2, (int64_t[]){S, 1});
+    nt_out(nt_concat(5, (nt[]){a, p, m, lse, ce}, 1), o);
+    nt_step_end();
+    const int nk = nt_mem_last().kernels;
+    nt_free_all();
+    return nk;
+}
+static int test_fuse_headstats(void)
+{
+    enum { S = 300, F = 5 };
+    static float o[3][S * F];
+    const int bk = env_backend();
+    int fail = 0;
+    for (int f32 = 1; f32 >= 0; f32--) {
+        headstats(BK_REF, o[0], f32);
+        setenv("NWC_ROWSTATS", "0", 1);
+        nwc_jit_reset();
+        const int k0 = headstats(bk, o[1], f32);
+        unsetenv("NWC_ROWSTATS");
+        nwc_jit_reset();
+        const int k1 = headstats(bk, o[2], f32);
+        nwc_jit_reset();
+        nwc_set_backend(bk);
+        double err = 0, ef = 0;   /* (against the reference; fused against unfused: the same products) */
+        int bad = 0;
+        for (int i = 0; i < S; i++) {
+            if (o[1][F * i] != o[2][F * i] || (f32 && o[0][F * i] != o[1][F * i])) {
+                if (bad++ < 3) printf("  row %d: argmax %g %g %g\n", i, o[0][F * i], o[1][F * i], o[2][F * i]);
+            }
+            for (int j = 1; j < F; j++) {
+                err = fmax(err, fmax(fabs(o[1][F * i + j] - o[0][F * i + j]), fabs(o[2][F * i + j] - o[0][F * i + j])) / (1 + fabs(o[0][F * i + j])));
+                ef = fmax(ef, fabs(o[2][F * i + j] - o[1][F * i + j]) / (1 + fabs(o[1][F * i + j])));
+            }
+        }
+        printf("  %s: kernels %d -> %d, argmax mismatches %d, max relative error %.1e (fused against unfused %.1e)\n", f32 ? "f32" : "NWC_GEMM's", k0, k1, bad,
+               err, ef);
+        fail |= bad || !(ef < 1e-5) || !(err < (f32 ? 1e-4 : 3e-2)) || (bk == BK_GPU && k1 >= k0);
+    }
+    return fail;
+}
+NWC_TEST_F(fuse_headstats, NWC_T_QUICK | NWC_T_PLAIN);
