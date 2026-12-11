@@ -3222,6 +3222,13 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
                               u->a[5] != NWC_W_BF16;
                     }
             }
+            if (getenv("NWC_SQ_LOG")) {
+                fprintf(stderr, "sq: site %d a3 %d numel %lld big %d ok %d nu %d users %d readers:", (int)t->a[4], (int)t->a[3], (long long)nwc_numel(t), nb, ok, nu, L.g.users[i]);
+                for (int j = i + 1; j < n; j++)
+                    for (int k = 0; k < L.g.list[j]->nin; k++)
+                        if (L.g.list[j]->in[k] == t) fprintf(stderr, " %s/%d%s", nwc_op_name[L.g.list[j]->op], k, L.g.list[j]->op == OP_CONV ? (dconv_ok(&L, L.g.list[j]) ? (conv_strided(L.g.list[j]) ? "s" : "") : "!") : "");
+                fprintf(stderr, "\n");
+            }
             if (ok && nu == L.g.users[i]) L.sq[i] = 1, mat[i] = 0;
         }
     }
