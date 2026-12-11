@@ -62,7 +62,7 @@ Q=${GATEQ:-/data/nwc-gateq} CAP=${GATEQ_GPU0_CAP:-1800}
 # scaling test; the commit as pushed to GitHub, built there; the GPU the job's alone)
 case $G in vast) exec sh "$(dirname "$0")/vast/run.sh" "$@" ;; vast:?*) exec sh "$(dirname "$0")/vast/run.sh" -t "${G#vast:}" "$@" ;; esac
 # (reservations: GATEQ/reserve-gpuN, "TAG [MEMBER...]": the GPU is TAG's - its own jobs, -g TAG - and, a shared pool,
-# its MEMBERs', the first of them served first: gpu1 "mega" is mega's alone; gpu0 "desk mega recon" is the desk pool,
+# its MEMBERs', the first of them served first: gpu1 "mega" is mega's alone; gpu0 "recon mega" is the desk pool,
 # mega's and recon's, mega's jobs ahead of recon's (2026-12-11). No file: anyone's)
 resv() { r=; [ -s "$Q/reserve-gpu$1" ] && read -r r _ < "$Q/reserve-gpu$1"; echo "$r"; }
 mayuse() {   # G OWNER: may OWNER's job take GPU G
@@ -83,7 +83,9 @@ any) GS= ; for g in 1 0; do mayuse $g "$OWN" && GS="$GS $g"; done; GS=${GS# } ;;
      [ -n "$GS" ] || { echo "gpurun: no GPU is reserved for $G ($Q/reserve-gpuN)" >&2; exit 2; } ;;
 *) use ;;
 esac
-[ -n "$GS" ] || { echo "gpurun: every GPU is reserved ($Q/reserve-gpu*): the desk pool is mega's and recon's (-g desk with GPURUN_OWNER, -g mega, -g recon); others' jobs go to vast" >&2; exit 2; }
+# (no desk GPU for this caller - forlindesk2 is mega's and recon's: -g any goes to vast)
+if [ -z "$GS" ] && [ "$G" = any ]; then echo "gpurun: the desk GPUs are reserved (mega, recon): on vast instead (-g vast)" >&2; exec sh "$(dirname "$0")/vast/run.sh" "$@"; fi
+[ -n "$GS" ] || { echo "gpurun: every GPU is reserved ($Q/reserve-gpu*): the desk is mega's and recon's (-g mega, -g recon); others: -g vast" >&2; exit 2; }
 L=${GPURUN_LOG:-./gpurun-dry.log}
 # GPU G's memory in MiB, FIELD total or free (scripts/gpumem.sh: mcuda-smi, on the NVIDIA driver's own interface)
 gpumem() { sh "$(dirname "$0")/gpumem.sh" "$1" "memory.$2"; }

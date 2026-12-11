@@ -170,7 +170,8 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
   A reserved GPU (/data/nwc-gateq/reserve-gpuN, "TAG [MEMBER...]") is its tag's and, a pool, its members', the
   first member's jobs served ahead of the others' whatever their age: `-g TAG` or `-g MEMBER` (or GPURUN_OWNER) takes
   it, `-g N` of it refuses others, `-g any` leaves it out. Since 2026-12-11 forlindesk2 is mega's and recon's: gpu1
-  "mega", gpu0 "desk mega recon" (`-g mega`: gpu1 then gpu0; `-g recon`: gpu0), and gates run on vast pods.
+  "mega", gpu0 "recon mega" (`-g mega`: gpu1 then gpu0, ahead of recon's; `-g recon`: gpu0), gates run on vast pods, and
+  anyone else's `-g any` runs on vast (`-g vast`).
   An A/B's arms share a GPU: run them all in one call (`gpurun.sh sh ab.sh`), or give each call
   `-g same:KEY` (the first takes any GPU, the rest wait for it). A timing run has its GPU alone; `-c` marks a run whose result does not depend on timing: such runs
   share a GPU (never with a timing run) within its memory, each with its NWC_VRAM (default 4096M). `sh scripts/gpuq.sh`

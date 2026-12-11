@@ -9,8 +9,8 @@ net in examples/nets/.
 ## Machines
 - **Laptop (WSL, RTX 5080 Laptop): no GPU jobs.** Edit, build, CPU tests only (`MCUDA_BACKEND=cpu build/nwc test`).
 - **forlindesk2** (ssh; 32 cores, 2x RTX 5060 Ti 16 GB, sm_120): mega's and recon's (2026-12-11). gpu1 is mega's
-  (/data/nwc-gateq/reserve-gpu1); gpu0 is the desk pool, mega's and recon's with mega's jobs first (reserve-gpu0
-  "desk mega recon"); its CPU is for mega's data and labels and recon. No gates there; the warm cache, the gate queue's
+  (/data/nwc-gateq/reserve-gpu1); gpu0 is the desk pool, recon's and mega's with mega's jobs first (reserve-gpu0
+  "recon mega"); its CPU is for mega's data and labels and recon. No gates there; the warm cache, the gate queue's
   runner and the vast backend (/data/nwc-vast) live there. Work dirs under /data.
 - **vast.ai** (scripts/vast/, installed in /data/nwc-vast; key ~/vastai, never printed): gates, perf and timing run on
   short interruptible Blackwell instances sized to the job, destroyed when done (sweep.sh destroys unowned ones).
@@ -53,8 +53,9 @@ net in examples/nets/.
   CPU tests pass, submit; the queue batches everyone's branches and bisects a failure. Your own GPU runs are timing A/Bs
   and profiles: `sh scripts/gpurun.sh -g TAG CMD...` (compiles dry outside the lock first; an A/B's arms in one call,
   `gpurun.sh sh ab.sh`, or each call `-g same:KEY`; `-c` shares the GPU, for a run that times nothing). TAG: `mega`
-  (gpu1, then gpu0), `recon` (gpu0), `desk` with GPURUN_OWNER; the desk GPUs are mega's and recon's only, others' timing
-  goes to vast (`-g vast`, next). `sh scripts/gpuq.sh`: who holds and waits on each GPU.
+  (gpu1, then gpu0), `recon` (gpu0); the desk GPUs are mega's and recon's only: everyone else's GPU work - timing
+  A/Bs, profiles, the nvrm repro, multi-GPU tests (`-g vast:4x5090`) - runs on vast, `-g vast[:TYPE]` (`-g any` does it
+  for them), and heavy CPU work too. `sh scripts/gpuq.sh`: who holds and waits on each GPU.
 - A microc change: build and install a new mcc (`make && make x64 && make cuda && make desk-install
   DEST=~/.local/mcc-<rev>`), test nwc against it, push microc main and nwc main together, update README's tested rev.
   Right after installing it on forlindesk2: `sh scripts/warmmain.sh ~/.local/mcc-<rev>/mcc` from a main checkout (main's
