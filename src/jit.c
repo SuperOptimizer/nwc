@@ -696,7 +696,10 @@ static int nbr_near(const tnbr *a, int n, int fam, const double f[3])
    changes. A kernel the tune cache lacks takes its shipped pick untimed (the cache keeps it) when that is a plan of the
    kernel; the rest are searched. A cold run on such a device so costs about what an untuned one does and runs at the full
    search's speed. NWC_TUNE_SHIPPED=0: none taken (the script's own runs); NWC_TUNE_PICKS=file: each searched kernel's pick
-   appended there as the table's lines. Not under NWC_TUNE=cached (the gates) or fresh. ---- */
+   appended there as the table's lines. Under NWC_TUNE=cached (the gates, warm runs) taken too, the cache not written: the tune
+   cache is keyed by the compiler (a winner can be wrong under another: an own-SASS miscompile faulted one), so after each mcc
+   bump it is empty until scripts/tunewarm.sh refills it, and without them a cached run took every kernel's default (72 of
+   winding infer's 87 convs). Not under fresh. ---- */
 static int tune_cache_only(void), tune_fresh(void);
 static const char tune_picks_txt[] =
 #include "tune_picks.inc"
@@ -715,7 +718,7 @@ static const int *picks_find(char kind, uint64_t geom)
     static tpick *a;
     static int n = -1;
     const char *e = getenv("NWC_TUNE_SHIPPED");
-    if ((e && !strcmp(e, "0")) || tune_fresh() || tune_cache_only()) return nullptr;
+    if ((e && !strcmp(e, "0")) || tune_fresh()) return nullptr;
     if (n < 0) {
         n = 0;
         const uint64_t dev = dev_key();
@@ -897,10 +900,6 @@ static void tune(jprog *p, void **scratch)
                         cand[pick].split, cand[pick].aord, cand[pick].bord);
             continue;
         }
-        if (tune_cache_only()) {
-            p->k[i].untuned = 1;
-            continue;
-        }
         const int ao = op_ord(k, k->ga, 1, k->gm, 1), bo = op_ord(k, k->gbx, 2, k->gn, 0);
         uint64_t geom = 1469598103934665603ull;
         {
@@ -915,7 +914,11 @@ static void tune(jprog *p, void **scratch)
                 sc = c;
         if (sc >= 0) {   /* (a shipped pick: taken untimed) */
             p->cfg[i] = cand[sc], nwc_jt.nship++;
-            pick_cache(path, &sc, 1);
+            if (!tune_cache_only()) pick_cache(path, &sc, 1);
+            continue;
+        }
+        if (tune_cache_only()) {
+            p->k[i].untuned = 1;
             continue;
         }
         G = realloc(G, sizeof *G * (size_t)(ng + 1));
@@ -1549,17 +1552,17 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
                 continue;
             }
         }
-        if (tune_cache_only()) {
-            p->k[i].untuned = 1;
-            free(path);
-            continue;
-        }
         const uint64_t geom = nwc_conv_geom(k, 0);
         const int *sv = picks_find('c', geom);
         if (!sv) sv = picks_find('c', nwc_conv_geom(k, 1));   /* (tables from before: keyed with the extents) */
         if (sv && nwc_conv_variant(k, sv, sig, sizeof sig)) {   /* (a shipped pick: taken untimed) */
             memcpy(k->dv, sv, sizeof k->dv), nwc_jt.nship++;
-            pick_cache(path, sv, NWC_DV);
+            if (!tune_cache_only()) pick_cache(path, sv, NWC_DV);
+            free(path);
+            continue;
+        }
+        if (tune_cache_only()) {
+            p->k[i].untuned = 1;
             free(path);
             continue;
         }
