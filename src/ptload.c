@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "nwc.h"
+#include "jit.h"
 
 typedef enum { PV_NONE, PV_BOOL, PV_INT, PV_FLOAT, PV_STR, PV_TUPLE, PV_LIST, PV_DICT, PV_GLOBAL, PV_OBJ, PV_STORAGE, PV_TENSOR, PV_MARK } pvk;
 
@@ -452,6 +453,17 @@ static float *pt_f32(const ptf *f, const char *path, const pv *t, const char *nm
     for (int a = 0; a < t->rank; a++) n *= t->shape[a];
     float *o = malloc(sizeof(float) * (size_t)(n ? n : 1));
     const uint8_t *base = f->b + ze->off;
+    int64_t want = 1, dense = 1;   /* (row-major and whole: read straight through, not an index per element) */
+    for (int a = t->rank - 1; a >= 0; a--) dense &= t->shape[a] == 1 || t->stride[a] == want, want *= t->shape[a];
+    if (dense && n > 0) {
+        if ((uint64_t)(t->off + n) * (uint64_t)esz > ze->size) nwc_fail("%s: tensor '%s' reads past its storage", path, nm);
+        const uint8_t *q = base + t->off * esz;
+        if (t->st->dt == 0) memcpy(o, q, (size_t)n * 4);
+        else if (t->st->dt == 3) for (int64_t e = 0; e < n; e++) { double x; memcpy(&x, q + 8 * e, 8); o[e] = (float)x; }
+        else if (t->st->dt == 1) for (int64_t e = 0; e < n; e++) o[e] = bf16f((uint16_t)rd(q + 2 * e, 2));
+        else for (int64_t e = 0; e < n; e++) o[e] = f16f((uint16_t)rd(q + 2 * e, 2));
+        return o;
+    }
     for (int64_t e = 0; e < n; e++) {
         int64_t r = e, src = t->off;
         for (int a = t->rank - 1; a >= 0; a--) src += (r % t->shape[a]) * t->stride[a], r /= t->shape[a];
@@ -526,8 +538,7 @@ int nt_load_pt(const char *path, const char *key, const char *strip)
         }
         float *o = pt_f32(&f, path, t, nm);
         if (!o) nwc_fail("%s: tensor '%s' is not floating point", path, nm);
-        nt_param_set(p, o);
-        free(o);
+        nwc_param_take(p, o);   /* (o is its value now: not copied, nor made doubles) */
         used[hit] = 1, loaded++;
     }
     int missing = 0;

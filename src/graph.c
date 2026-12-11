@@ -221,9 +221,11 @@ nt nt_state(const char *name, int rank, const int64_t *shape) { return persist_n
 void nt_param_set(nt p, const float *data)
 {
     if (p->op != OP_PARAM) nwc_fail("nt_param_set: not a parameter");
-    for (int64_t i = 0, n = nwc_numel(p); i < n; i++) p->val[i] = data[i];
-    p->pinit = 0;
-    nwc_param_dirty_val(p);
+    const size_t b = (size_t)nwc_numel(p) * sizeof(float);
+    float *h = malloc(b ? b : 4);
+    if (!h) nwc_fail("out of memory");
+    memcpy(h, data, b);
+    nwc_param_take(p, h);   /* (floats: the double value made from them when read) */
 }
 void nt_param_get(nt p, float *data)
 {

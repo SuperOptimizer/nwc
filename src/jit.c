@@ -407,6 +407,13 @@ void nwc_sync_val(nt_node *p)
     p->fresh |= NWC_F_VAL;
 }
 void nwc_param_dirty_val(nt_node *p) { p->fresh = NWC_F_VAL; }
+void nwc_param_take(nt_node *p, float *h)
+{
+    if (p->op != OP_PARAM) nwc_fail("nwc_param_take: not a parameter");
+    retire();
+    free(p->hbuf);
+    p->hbuf = h, p->fresh = NWC_F_H, p->pinit = 0;
+}
 
 void nwc_jit_free_node(nt_node *t)
 {
