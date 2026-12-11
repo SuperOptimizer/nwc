@@ -15,7 +15,8 @@
 # (WARM.gated) passes without running. One commit alone is gated as it is (not merged); a batch is main + each commit, in
 # the order they came. Env: GATEQ (the queue's directory, default /data/nwc-gateq), GATEQ_MAX (commits in a batch, 4),
 # GATEQ_REPO (the runner's clone, GATEQ/repo; its origin is fetched for main). GATEQ/pods: the pod:auto hosts each
-# gate adds (a number, default 0). GATEQ/gpus: the local GPUs gates may use (default: those asked for).
+# gate adds (a number, default 0). GATEQ/gpus: the local GPUs gates may use (default: those asked for). GATEQ_PIN=1: the
+# runner keeps its own script (else it restarts with main's when that changed: testing a branch's gateq.sh, pin it).
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 Q=${GATEQ:-/data/nwc-gateq}
@@ -32,7 +33,8 @@ submit() {
     while getopts s:m:w:W:c:p:t:j:x:M:r:nNUPh o; do
         case $o in
         s) SHA=$OPTARG ;; m) MCC=$OPTARG ;; w) WORK=$OPTARG ;; r) REPO=$OPTARG ;;
-        M) d=$(cd "$OPTARG" && pwd) || exit 2
+        M) case $OPTARG in rev:*) key="$key -M $OPTARG" args="$args -M $OPTARG"; continue ;; esac
+           d=$(cd "$OPTARG" && pwd) || exit 2
            # (the same microc revision from any checkout batches together; one with local changes only with itself)
            if [ -z "$(git -C "$d" status --porcelain -uno 2>/dev/null)" ]; then key="$key -M rev:$(git -C "$d" rev-parse HEAD)"; else key="$key -M $d"; fi
            args="$args -M $d" ;;
@@ -67,8 +69,8 @@ submit() {
     while [ ! -f "$Q/res/$id" ]; do
         # a runner when there is none (it runs detached: one waiter going away does not stop the others' gate)
         # (from a copy: a checkout updated under a running sh script breaks it)
-        if flock -n "$Q/runner.lock" true 2>/dev/null && cp "$0" "$Q/runner-$$.sh"; then
-            setsid sh "$Q/runner-$$.sh" run >> "$Q/log/runner.log" 2>&1 < /dev/null &
+        if flock -n "$Q/runner.lock" true 2>/dev/null && cp "$0" "$Q/intgate-queue-$$.sh"; then
+            setsid sh "$Q/intgate-queue-$$.sh" run >> "$Q/log/runner.log" 2>&1 < /dev/null &
         fi
         if [ -f "$Q/run/$id" ] && { read -r lg < "$Q/run/$id"; [ "$lg" != "$shown" ]; }; then
             [ -n "$tp" ] && kill $tp 2>/dev/null
@@ -138,13 +140,14 @@ gate() {   # ID...: gate them as one, bisecting a failure
     [ $# = 1 ] && [ -n "$w" ] && wa="-w $w" || wa=
     for i in "$@"; do printf '%s\n%s\n' "$lg" "$what" > "$Q/run/$i"; done
     log "gate $what ($*): $lg"
-    INTGATE_DIRECT=1 setsid sh "$QR/scripts/intgate.sh" -s "$M" -r "$QR" $a $wa $h > "$lg" 2>&1 < /dev/null &
+    INTGATE_DIRECT=1 GATEQ_OWNER=$RES setsid sh "$QR/scripts/intgate.sh" -s "$M" -r "$QR" $a $wa $h > "$lg" 2>&1 < /dev/null &
     p=$!
     while kill -0 $p 2>/dev/null; do
         if ! alive "$@"; then log "every waiter of $what is gone: gate stopped"; kill -TERM -$p 2>/dev/null; fi
         sleep 10
     done
     wait $p; rc=$?
+    reserve
     for i in "$@"; do rm -f "$Q/run/$i"; done
     log "$what: exit $rc"
     if [ $rc = 0 ]; then for i in "$@"; do verdict "$i" PASS "(as $what)"; done
@@ -158,22 +161,46 @@ gate() {   # ID...: gate them as one, bisecting a failure
         gate $r
     fi
 }
+# The queue's GPUs (GATEQ/gpus) are held for it while it runs: their owner file names the runner (gateq-PID; its script is
+# named intgate-queue-*, which intgate-host.sh's liveness check counts as a live run), so a gate started directly - from an
+# old checkout without the queue - waits for them like for any other run instead of taking one between two batches; the
+# queue's own gates are let in (GATEQ_OWNER). Agents' own runs (flock on gpu1) are not affected.
+RES=gateq-$$
+reserve() {
+    for g in $(cat "$Q/gpus" 2>/dev/null); do
+        L=/tmp/intgate-$g.lock
+        (
+            flock -n 9 || exit 0
+            o=$(cat "$L.owner" 2>/dev/null)
+            if [ -z "$o" ] || { [ "$o" != "$RES" ] && ! grep -qs intgate "/proc/${o##*-}/cmdline"; }; then
+                echo "$RES" > "$L.owner"; hostname > "$L.run"
+            fi
+        ) 9> "$L"
+    done
+}
+unreserve() {
+    for g in $(cat "$Q/gpus" 2>/dev/null); do
+        L=/tmp/intgate-$g.lock
+        ( flock -w 60 9 && [ "$(cat "$L.owner" 2>/dev/null)" = "$RES" ] && : > "$L.owner" ) 9> "$L"
+    done
+}
 run() {
     mkdir -p "$Q/req" "$Q/res" "$Q/log" "$Q/run"
-    case $0 in "$Q"/runner-*.sh) trap 'rm -f "$0"' EXIT ;; esac
+    case $0 in "$Q"/intgate-queue-*.sh) trap 'unreserve; rm -f "$0"' EXIT ;; *) trap unreserve EXIT ;; esac
     exec 9> "$Q/runner.lock"
     flock -n 9 || exit 0
     [ -d "$QR/.git" ] || git clone -q "${NWC_REPO:-https://github.com/SuperOptimizer/nwc}" "$QR" || { log "no clone at $QR"; exit 1; }
     log "runner $$"
+    reserve
     while :; do
         first=$(ls "$Q/req" | sort | head -1)
         [ -n "$first" ] || break
         # (main's gateq.sh, when it changed: a runner busy for hours would otherwise keep its own old code)
-        if git -C "$QR" fetch -q origin main 2>/dev/null && git -C "$QR" show FETCH_HEAD:scripts/gateq.sh > "$Q/runner-next.sh" 2>/dev/null &&
+        if [ "${GATEQ_PIN:-0}" != 1 ] && git -C "$QR" fetch -q origin main 2>/dev/null && git -C "$QR" show FETCH_HEAD:scripts/gateq.sh > "$Q/runner-next.sh" 2>/dev/null &&
             [ -s "$Q/runner-next.sh" ] && ! cmp -s "$0" "$Q/runner-next.sh"; then
-            mv "$Q/runner-next.sh" "$Q/runner-$$-next.sh"; log "runner $$: main's gateq.sh changed: restarting with it"
-            trap - EXIT; case $0 in "$Q"/runner-*.sh) rm -f "$0" ;; esac
-            exec sh "$Q/runner-$$-next.sh" run
+            mv "$Q/runner-next.sh" "$Q/intgate-queue-$$-$(date +%s).sh"; log "runner $$: main's gateq.sh changed: restarting with it"
+            trap - EXIT; case $0 in "$Q"/intgate-queue-*.sh) rm -f "$0" ;; esac
+            exec sh "$(ls -t "$Q"/intgate-queue-$$-*.sh | head -1)" run
         fi
         k=$(field key "$first")
         ids=$(for i in $(ls "$Q/req" | sort); do [ "$(field key "$i")" = "$k" ] && echo "$i"; done | head -n "$MAXB")

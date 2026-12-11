@@ -262,6 +262,7 @@ void nwc_gemm_grid(const kern *, const gcfg *, unsigned grid[3], unsigned block[
 int nwc_gemm_ok(const kern *, const gcfg *);
 /* the GPU launch shape of kernel i: block-per-output reduction or thread-per-output */
 int nwc_cu_blockred(const kern *);
+extern int nwc_q8_requant;   /* (mx_test: the fp8 stores quantize then encode, as before enc(q(y)) = enc(y) was used) */
 int nwc_cu_warpred(const kern *);                               /* a reduction, a warp an output (emit.c) */
 int nwc_cu_colred(const kern *);                                /* a reduction, 32 outputs a block (emit.c) */
 int nwc_cu_chred(const jprog *, const kern *);                   /* a reduction to a channels-last operand's channels, a block all of them (emit.c) */
