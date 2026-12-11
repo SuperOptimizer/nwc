@@ -75,11 +75,12 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
 - **Queue** (scripts/gateq.sh): a gate on this machine's own hosts (`gpuN`, `cpu`; no pod or ssh host) is queued, not
   run: one runner gates the queued commits that ask for the same options and compiler as one run (first come, first
   served; warm runs last), merged onto origin/main (up to `GATEQ_MAX`, 6), and bisects a failing batch until each commit
-  has its own verdict. Before a gate takes gpu0 and rents pods, its merged tree is **prechecked on the CPU**
-  (scripts/drycheck.sh: 2-3 min past its build): built, then every kernel of the GPU suites (def fp8 mx4 go) and of every
+  has its own verdict. Opt-in (`GATEQ_PRECHECK=1` in the runner's environment, or a file `/data/nwc-gateq/precheck`), off by
+  default: before a gate takes gpu0, its merged tree is **prechecked on the CPU** (scripts/drycheck.sh: 2-3 min past its
+  build on a quiet host, 1417 s under a load of ~117 - longer than a gate, so not every gate pays for it): built, then every kernel of the GPU suites (def fp8 mx4 go) and of every
   smoke dry-compiled (`MCUDA_DRY=1`, the warm cache, `-j 16`, niced). A kernel mcc refuses fails it at once: a batch's
   failure prechecks each commit merged onto main alone, fails those that do not compile and prechecks the rest again as a
-  batch (each passing alone: its halves). Logs in `/data/nwc-gateq/log/pre`; `GATEQ_PRECHECK=0`: none (4cdfb2c's undeclared
+  batch (each passing alone: its halves). Logs in `/data/nwc-gateq/log/pre` (4cdfb2c's undeclared
   `v4` took a batch's gate, gpu0 and two pods 11 min to find; dry, the CPU finds it alone). `--land` (first argument, or
   `GATEQ_LAND=1`) makes it a merge queue: a passing commit is pushed to
   main by the queue - the gated commit itself when main has not moved, else merged onto the newest main when no file it

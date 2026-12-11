@@ -194,10 +194,12 @@ podsweep() {
 alive() { for i in "$@"; do [ -f "$Q/req/$i" ] && return 0; done; return 1; }
 # precheck BASE COMMIT MCC: scripts/drycheck.sh (main's, BASE's) on COMMIT's tree, built in GATEQ/pre: every kernel of the GPU
 # suites and the smokes dry-compiled on the CPU (minutes, the warm cache) before a gate takes gpu0 and rents pods. 0: they
-# compile (or no drycheck.sh, or no mcc to build with); 1: some do not (PREW: the first lines); GATEQ_PRECHECK=0: off
+# compile (or no drycheck.sh, or no mcc to build with); 1: some do not (PREW: the first lines). Opt-in (GATEQ_PRECHECK=1 or a
+# file GATEQ/precheck): it runs before the gate, serially, and under the host's load (~117) took 1417 s, more than a whole
+# gate, and with no pods rented it saves no money - off until it runs alongside the gate's build and aborts it
 precheck() {
     PREW=
-    [ "${GATEQ_PRECHECK:-1}" != 0 ] && [ -x "$3" ] || return 0
+    { [ "${GATEQ_PRECHECK:-0}" = 1 ] || [ -e "$Q/precheck" ]; } && [ -x "$3" ] || return 0
     pd=$Q/pre
     rm -rf "$pd" && mkdir -p "$pd/src" || return 0
     git -C "$QR" show "$1:scripts/drycheck.sh" > "$pd/drycheck.sh" 2>/dev/null && [ -s "$pd/drycheck.sh" ] || return 0
