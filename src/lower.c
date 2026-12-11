@@ -3171,7 +3171,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
                 k->part = new_slot(p, NT_F32, (int64_t)(nwc_attn_part_bytes(k, nullptr) / 4)) + 1;
                 continue;
             }
-            if (k->kind == K_GEMM && p->slot[k->out].dt == NT_F32) {   /* split-K's partials (emit.c gemm_finish) */
+            if (k->kind == K_GEMM && (p->slot[k->out].dt == NT_F32 || (int)p->slot[k->out].dt == ST_BF16)) {   /* split-K's partials (emit.c gemm_finish; a bf16 output rounds there) */
                 const int64_t n = nwc_gemm_part_floats(p, k);
                 if (n) k->part = new_slot(p, NT_F32, n) + 1;
                 continue;

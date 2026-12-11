@@ -2722,7 +2722,6 @@ void nwc_gemm_grid(const kern *k, const gcfg *c, unsigned grid[3], unsigned bloc
 int nwc_gemm_ok(const kern *k, const gcfg *c)
 {
     const int64_t gx = (k->gn + c->bn - 1) / c->bn, gy = (k->gm + c->bm - 1) / c->bm, gz = k->gb * c->split;
-    if (c->split > 1 && !k->part && k->p.prog && (int)k->p.prog->slot[k->out].dt == ST_BF16) return 0;   /* (a bf16 output sums no atomics) */
     return (gemm_fold(k, c) ? gx * gy * gz : gx) < (1ll << 31);   /* (folded: the whole grid in x) */
 }
 
