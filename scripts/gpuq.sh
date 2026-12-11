@@ -8,7 +8,9 @@ w=$(tput cols 2>/dev/null || echo 160)
 D=${GPURUN_DIR:-/tmp}
 age() { s=$1; [ "$s" -ge 3600 ] && printf '%dh%02dm' $((s / 3600)) $((s % 3600 / 60)) || printf '%dm%02ds' $((s / 60)) $((s % 60)); }
 now=$(date +%s)
+Q=${GATEQ:-/data/nwc-gateq}
 for g in "$@"; do
+    [ -s "$Q/reserve-gpu$g" ] && printf '%-5s %-6s  %s\n' "gpu$g" reserv "$(head -1 "$Q/reserve-gpu$g") (gpurun -g $(awk '{print $1; exit}' "$Q/reserve-gpu$g") only)"
     for L in "$D/intgate-gpu$g.lock" "$D/intgate-q-gpu$g.lock"; do
         [ -e "$L" ] || continue
         q=; [ "$L" = "$D/intgate-q-gpu$g.lock" ] && q=q

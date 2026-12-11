@@ -41,6 +41,7 @@ ONMAIN= MMAIN=   # (mccmain's; parse reads them, also before any mccmain: set -u
 
 log() { echo "gateq $(date +%H:%M:%S): $*"; }
 queued() { [ -n "$(ls -A "$Q/req" 2>/dev/null)" ]; }   # (a gate queued or running)
+live() { queued && ! flock -n "$Q/runner.lock" true 2>/dev/null; }   # (and a runner gating: a holder holds gpu0 for nothing else)
 
 # ---- hold: the old lock of each queue GPU held while a gate is queued or running (see above). Not while a run of an
 # older intgate.sh owns it (a holder taking it between that run's jobs would stall it): tried again at the next call ----
@@ -82,7 +83,7 @@ holder() {
     L=$1 g=$2 cap=${GATEQ_GPU0_CAP:-1800} n=${2#gpu} JD=${GPURUN_DIR:-/tmp}/gpurun-jobs
     exec 8> "$L"
     until flock -x -n 8; do
-        queued || exit 0
+        live || exit 0
         now=$(date +%s)
         for j in $(ls "$JD" 2>/dev/null | grep "^gpu$n-[0-9]*$"); do
             pg=${j##*-}; read -r js _ < "$JD/$j" 2>/dev/null || continue
@@ -95,7 +96,7 @@ holder() {
     done
     echo "the gate queue ($g: gate from a checkout merged with origin/main)" > "$L.owner"
     e=0
-    while grep -qsw "$g" "$Q/gpus" && [ $e -lt 3 ]; do queued && e=0 || e=$((e + 1)); sleep 10; done
+    while grep -qsw "$g" "$Q/gpus" && [ $e -lt 3 ]; do live && e=0 || e=$((e + 1)); sleep 10; done
     : > "$L.owner"
 }
 # held: wait until each queue GPU's holder has its lock (the jobs on it done), before a batch's gate takes it
