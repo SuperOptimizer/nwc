@@ -59,6 +59,10 @@ int64_t ink_infer(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t
 /* timing of the last ink_infer: seconds in the steps, on the host around them; tiles, steps */
 typedef struct { double step_s, host_s; int64_t tiles, steps; } ink_stats;
 ink_stats ink_last_stats(void);
+/* on: ink_infer's maps as the floats before the SDK's 8-bit write (hecate, ink9um round or truncate p to uint8 / 255); for
+   comparing precisions without the quantisation step. Off by default (the SDK's maps). */
+void ink_set_float_maps(int on);
+int ink_float_maps(void);
 
 /* training (families with a ported recipe: timesformer, v8in, ink9um, studio): one optimiser step of the family's recipe on x [batch][1]
    [depth][tile][tile] (prepared tiles), labels y [batch][tile][tile] in [0, 1], mask [batch][tile][tile] (1: supervised; null:
