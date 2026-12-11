@@ -1,14 +1,20 @@
 #!/bin/sh
 # scripts/gateq.sh: the gate queue. On a machine whose GPUs several agents gate on at once (forlindesk2), intgate.sh hands
 # a gate on this machine's own hosts (gpuN, cpu) to the queue instead of running it: one runner takes the queued gates
-# that share a compiler (their job selections merged: the union, the exclusions any makes; on the queue's hosts), the oldest
-# compiler's first, merges their commits onto origin/main, and gates the merge once;
+# that share a compiler (their job selections merged: the union, the exclusions any makes; on the queue's hosts), first
+# come first served (warm runs, -U, last), merges their commits onto origin/main, and gates the merge once;
 # when that fails with more than one commit in it, it gates each half again (bisection) until each commit has a verdict of
 # its own. Nine gates waiting on two GPUs (each building, seeding and taking the hosts in turn while the GPUs sat idle) become
 # one gate run after another.
 #
 #   intgate.sh ARGS          (as before: queued unless a host is a pod or ssh host, or -n, or GATEQ=0 / INTGATE_DIRECT=1)
 #   scripts/gateq.sh submit ARGS   the same, directly;   scripts/gateq.sh list   the queue and the running batch
+#   --land (first; or GATEQ_LAND=1): a merge queue - when the gate passes, the queue pushes the commit to main itself:
+#            main unchanged and the whole batch landing: the gated commit, exactly what passed; else the landing commits
+#            merged onto the newest main, pushed unless a file they change is one main changed since (or a batch-mate
+#            not landing changed), in which case they are gated again on the newest main (twice at most). Then warmmain
+#            for a main the gate did not warm. (Branches passed, main moved before their authors pushed, and they queued
+#            again: mlp, tunechk, prec8.)
 #
 # The waiting intgate prints the queue, then the gate's own output as it runs, and exits as the gate did for its commit:
 # 0 pass, 1 fail. A commit already contained in a queued newer one is gated with it (a branch pushed twice gates once).
@@ -28,6 +34,7 @@ Q=${GATEQ:-/data/nwc-gateq}
 MAXB=${GATEQ_MAX:-6}
 QR=${GATEQ_REPO:-$Q/repo}
 WARMG=${INTGATE_WARM:-/data/nwc-warm}.gated
+ONMAIN= MMAIN=   # (mccmain's; parse reads them, also before any mccmain: set -u)
 
 log() { echo "gateq $(date +%H:%M:%S): $*"; }
 
@@ -60,7 +67,8 @@ hold() {
 
 # ---- submit ARGS: queue a gate, wait for its verdict ----
 submit() {
-    SHA= MCC=${NWC_MCC:-$HOME/.local/mcc/mcc} WORK= REPO=$here key= args=
+    SHA= MCC=${NWC_MCC:-$HOME/.local/mcc/mcc} WORK= REPO=$here key= args= land=${GATEQ_LAND:-0}
+    [ "${1:-}" = --land ] && { land=1; shift; }
     OPTIND=1
     while getopts s:m:w:W:c:p:t:j:x:M:r:nNUPh o; do
         case $o in
@@ -91,7 +99,7 @@ submit() {
     key="-m $MCC$key :: $hosts" args="-m $MCC$args"
     mkdir -p "$Q/req" "$Q/res" "$Q/log" || exit 2
     id=$(date +%s)-$$
-    printf 'sha %s\nrepo %s\nkey %s\nargs %s\nhosts %s\nwork %s\n' "$FULL" "$REPO" "$key" "$args" "$hosts" "$WORK" > "$Q/req/.$id"
+    printf 'sha %s\nrepo %s\nkey %s\nargs %s\nhosts %s\nwork %s\nland %s\n' "$FULL" "$REPO" "$key" "$args" "$hosts" "$WORK" "$land" > "$Q/req/.$id"
     mv "$Q/req/.$id" "$Q/req/$id"
     tp=
     trap 'rm -f "$Q/req/$id"; [ -n "$tp" ] && kill $tp 2>/dev/null; exit 130' INT TERM HUP
@@ -180,7 +188,12 @@ gate() {   # ID...: gate them as one, bisecting a failure
     [ $# = 1 ] && [ -n "$w" ] && wa="-w $w" || wa=
     for i in "$@"; do printf '%s\n%s\n' "$lg" "$what" > "$Q/run/$i"; done
     log "gate $what ($*): $lg"
-    INTGATE_DIRECT=1 GATEQ_OWNER=$RES setsid sh "$QR/scripts/intgate.sh" -s "$M" -r "$QR" $a $wa $h > "$lg" 2>&1 < /dev/null &
+    # (the gate's own scripts are main's, not the tested tree's: a commit gated alone that predates a gate change ran its old
+    # intgate-host.sh, which waited an hour for gpu0's old lock - held by the queue since 777dcdf - f13b10e's, after 4 h queued)
+    G=$Q/gatescripts
+    rm -rf "$G.new" && mkdir -p "$G.new" && git -C "$QR" archive "$base" scripts | tar -x -C "$G.new" && rm -rf "$G" && mv "$G.new" "$G" ||
+        { log "could not take main's gate scripts"; G=$QR; }
+    INTGATE_DIRECT=1 GATEQ_OWNER=$RES setsid sh "$G/scripts/intgate.sh" -s "$M" -r "$QR" $a $wa $h > "$lg" 2>&1 < /dev/null &
     p=$!
     while kill -0 $p 2>/dev/null; do
         if ! alive "$@"; then log "every waiter of $what is gone: gate stopped"; kill -TERM -$p 2>/dev/null; fi
@@ -191,7 +204,11 @@ gate() {   # ID...: gate them as one, bisecting a failure
     reserve
     for i in "$@"; do rm -f "$Q/run/$i"; done
     log "$what: exit $rc"
-    if [ $rc = 0 ]; then for i in "$@"; do verdict "$i" PASS "(as $what)"; done
+    if [ $rc = 0 ]; then
+        REGATE=
+        landreq "$base" "$M" "$what" "$@"
+        for i in "$@"; do [ "$(field land "$i")" = 1 ] || verdict "$i" PASS "(as $what)"; done
+        [ -z "$REGATE" ] || gate $REGATE
     elif [ $# = 1 ]; then verdict "$1" FAIL "(as $what; $lg)"
     else
         # bisect: each half alone (a commit the other half needs fails with it again, and is then gated alone)
@@ -202,6 +219,64 @@ gate() {   # ID...: gate them as one, bisecting a failure
         gate $r
     fi
 }
+# ---- landing (submit --land): BASE M WHAT ID...: a passing gate's landing commits pushed to main (see the top);
+# verdicts for them, or REGATE: those to gate again on the newest main ----
+lfiles() { git -C "$QR" diff --name-only "$1" "$2" 2>/dev/null | sort -u; }
+landreq() {
+    b=$1 m=$2 wh=$3; shift 3
+    L= N= ls_= ns_=
+    for i in "$@"; do
+        if [ "$(field land "$i")" = 1 ]; then L="$L $i" ls_="$ls_ $(field sha "$i")"; else N="$N $i" ns_="$ns_ $(field sha "$i")"; fi
+    done
+    [ -n "$L" ] || return 0
+    pu=${GATEQ_PUSH:-git@github.com:SuperOptimizer/nwc.git}
+    for try in 1 2 3; do
+        timeout 120 git -C "$QR" fetch -q origin main || { for i in $L; do verdict "$i" PASS "(as $wh; not landed: could not fetch main)"; done; return; }
+        nm=$(git -C "$QR" rev-parse FETCH_HEAD)
+        tb=$b; [ $# = 1 ] && tb=$(git -C "$QR" merge-base "$m" "$nm")   # (a commit gated alone: the main it contains)
+        if [ -z "$N" ] && git -C "$QR" merge-base --is-ancestor "$nm" "$m"; then
+            P=$m how="the gated commit"
+        else
+            # the files main changed since the tested tree's, and those of batch-mates not landing, against the landing ones'
+            { lfiles "$tb" "$nm"; for x in $ns_; do lfiles "$(git -C "$QR" merge-base "$tb" "$x")" "$x"; done; } | sort -u > "$Q/land.other"
+            c=$(for x in $ls_; do lfiles "$(git -C "$QR" merge-base "$tb" "$x")" "$x"; done | sort -u | grep -Fx -f "$Q/land.other")
+            if [ -n "$c" ]; then
+                log "$wh: main moved (or a batch-mate stays out) and touches $(echo "$c" | head -3 | tr '\n' ' '): gating the landing commits again"
+                for i in $L; do
+                    t=$(field landtry "$i"); t=${t:-0}
+                    if [ "$t" -ge 2 ]; then verdict "$i" PASS "(as $wh; not landed: main kept changing the same files - merge origin/main and push)"
+                    else echo "landtry $((t + 1))" >> "$Q/req/$i"; REGATE="$REGATE $i"; fi
+                done
+                return
+            fi
+            git -C "$QR" reset -q --hard && git -C "$QR" checkout -q --detach "$nm" || return
+            ok=1
+            for x in $ls_; do
+                git -C "$QR" -c user.name=gateq -c user.email=gateq@localhost merge -q --no-edit -m "gateq: land $(echo "$x" | cut -c1-8) (gated as $wh)" "$x" > /dev/null 2>&1 ||
+                    { git -C "$QR" merge --abort 2>/dev/null; ok=0; break; }
+            done
+            if [ $ok = 0 ]; then for i in $L; do verdict "$i" PASS "(as $wh; not landed: does not merge with main now - merge origin/main and gate again)"; done; return; fi
+            P=$(git -C "$QR" rev-parse HEAD) how="merged onto main $(echo "$nm" | cut -c1-8) (no file in common with what changed)"
+        fi
+        if timeout 120 git -C "$QR" push -q "$pu" "$P:refs/heads/main" 2>/dev/null; then
+            log "$wh: landed on main as $(echo "$P" | cut -c1-8): $how"
+            for i in $L; do verdict "$i" PASS "(as $wh; landed on main as $(echo "$P" | cut -c1-8): $how)"; done
+            # (the gate warmed the tree it ran; another tree on main gets warmmain, behind the branch gates)
+            [ "$P" = "$m" ] || warm "$(field args "$(echo $L | cut -d' ' -f1)")"
+            return
+        fi
+        log "$wh: the push to main was refused (main moved): trying again"
+    done
+    for i in $L; do verdict "$i" PASS "(as $wh; not landed: main kept moving - merge origin/main and push)"; done
+}
+warm() {   # ARGS: warmmain.sh on the newest main (its own clone: the runner's is busy), with the args' compiler
+    mc=$(echo "$1" | sed -n 's/.*-m \([^ ]*\).*/\1/p')
+    W=$Q/warmrepo
+    [ -d "$W/.git" ] || timeout 900 git clone -q "${NWC_REPO:-https://github.com/SuperOptimizer/nwc}" "$W" || return 0
+    timeout 120 git -C "$W" fetch -q origin main && git -C "$W" checkout -q -f --detach FETCH_HEAD || return 0
+    (cd "$W" && setsid sh scripts/warmmain.sh "$mc" < /dev/null >> "$Q/log/warmmain.log" 2>&1 &)
+}
+
 # The queue's GPUs (GATEQ/gpus) are held for it while it runs: their owner file names the runner (gateq-PID; its script is
 # named intgate-queue-*, which intgate-host.sh's liveness check counts as a live run), so a gate started directly - from an
 # old checkout without the queue - waits for them like for any other run instead of taking one between two batches; the
@@ -262,10 +337,25 @@ mccmain() {
         t=$(git -C "$QM" log -1 --format=%ct "$r" 2>/dev/null); [ "${t:-0}" -gt $bt ] && bt=$t MMAIN=$m
     done
 }
+# Order: first come, first served by a batch's oldest request (ids start with the time queued); warm-cache runs (-U,
+# warmmain.sh) after every branch gate. (The oldest compiler went first: f13b10e's batch waited 4 h behind the newer
+# requests of an older mcc, and warmmain of a superseded main ran ahead of it.)
 nextbatch() {
     mccmain
-    for i in $(ls "$Q/req" | sort); do parse "$i"; echo "$(stat -c %Y "$P_MCC" 2>/dev/null || echo 0) $i $(gkey "$i" | tr ' ' '\001')"; done |
-        sort -k1,1n -k2,2 | awk -v max="$MAXB" 'NR == 1 { k = $3 } $3 == k && n < max { print $2; n++ }'
+    for i in $(ls "$Q/req" | sort); do parse "$i"; u=0; case " $P_REST " in *" -U "*) u=1 ;; esac; echo "$u $i $(gkey "$i" | tr ' ' '\001')"; done |
+        sort -k1,1n -k2,2n | awk -v max="$MAXB" 'NR == 1 { k = $3 } $3 == k && n < max { print $2; n++ }'
+}
+# a warm run (-U) queued for a commit that is no longer main: done without running (a gate on main, or a later warmmain,
+# warms the main that replaced it)
+supersede() {
+    timeout 120 git -C "$QR" fetch -q origin main 2>/dev/null && m=$(git -C "$QR" rev-parse -q --verify FETCH_HEAD) || return 0
+    for i in $(ls "$Q/req" 2>/dev/null); do
+        [ -f "$Q/run/$i" ] && continue
+        parse "$i"; case " $P_REST " in *" -U "*) ;; *) continue ;; esac
+        s=$(field sha "$i")
+        [ "$s" = "$m" ] || { log "$(echo "$s" | cut -c1-8): a warm run of a superseded main (main is $(echo "$m" | cut -c1-8)): not run"
+                             verdict "$i" PASS "(not run: main moved on to $(echo "$m" | cut -c1-8); the newer main is warmed instead)"; }
+    done
 }
 # the options of a batch: -j the union (all when any wants all), -x every exclusion (but jobs another names), -M the first given
 bargs() {   # ID...
@@ -306,6 +396,7 @@ run() {
             trap - EXIT; case $0 in "$Q"/intgate-queue-*.sh) rm -f "$0" ;; esac
             exec sh "$(ls -t "$Q"/intgate-queue-$$-*.sh | head -1)" run
         fi
+        supersede
         gate $(nextbatch)
     done
     log "runner $$: queue empty"
