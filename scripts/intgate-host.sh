@@ -33,6 +33,11 @@
 #   cpu             scripts/lint.sh (gcc diagnostics, check only), then the suite on the CPU (MCUDA_BACKEND=cpu NWC_BACKEND=cpu)
 #   microc          microc's make test (MICROC: its checkout, built), in parallel (MU_J)
 set -u
+# (this script's own directory: the gate queue runs main's gate scripts, $Q/gatescripts, against the gated tree, which may
+# be older and lack a helper main added - warmmain on b45f100 had no scripts/gpumem.sh, and every net job failed in 0 s.
+# Gate helpers come from here; scripts that test the tree's own state (testmodes, lint, mkcheck, nancheck) from the tree.
+# scripts/gatecheck.sh keeps it so)
+HS=$(cd "$(dirname "$0")" && pwd)
 cmd=$1; shift
 SRC=${SRC:-$HW/src} LOCK=${LOCK:-$HW/lock}
 mkdir -p "$HW"
@@ -68,7 +73,7 @@ prep)
     cd "$SRC" || { echo "RESULT FAIL no checkout at $SRC"; exit 1; }
     out=; [ "${NOBUILD:-0}" = 1 ] || out=$(make -s -j"$(nproc)" MCC="$NWC_MCC" all examples 2>&1)
     if [ $? -ne 0 ] || [ ! -x build/nwc ] || [ ! -x build/examples/nets/ufsm_tiny ]; then printf '%s\n' "$out" | grep -i -m5 error; echo "RESULT FAIL build"; exit 1; fi
-    mem=$(sh scripts/gpumem.sh "${CUDA_VISIBLE_DEVICES:-0}" memory.total)   # (mcuda-smi: no NVML, no nvidia-smi)
+    mem=$(sh "$HS/gpumem.sh" "${CUDA_VISIBLE_DEVICES:-0}" memory.total)   # (mcuda-smi: no NVML, no nvidia-smi)
     echo "RESULT OK built $(git rev-parse --short HEAD 2>/dev/null || cat .sha 2>/dev/null) gpumem ${mem:+$((mem / 1024))}"
     exit 0 ;;
 job) ;;
@@ -140,15 +145,15 @@ gpu_env() { export MCUDA_BACKEND=gpu NWC_BACKEND=gpu; }
 fixvram() {
     g=${CUDA_VISIBLE_DEVICES:-0}
     if [ -z "${NWC_VRAM:-}" ]; then
-        t=$(sh scripts/gpumem.sh "$g" memory.total)
+        t=$(sh "$HS/gpumem.sh" "$g" memory.total)
         [ -n "$t" ] && [ "$t" -gt 2048 ] || { echo "RESULT FAIL gpu$g's total memory unknown (scripts/gpumem.sh): no fixed budget"; exit 0; }
         export NWC_VRAM=$(( (t - 1024) / 256 * 256 ))M
     fi
     case $NWC_VRAM in *[Gg]) need=$(( ${NWC_VRAM%[Gg]} * 1024 )) ;; *[Mm]) need=${NWC_VRAM%[Mm]} ;; *) need=0 ;; esac
     [ $SHARED = 1 ] && return 0   # (beside this run's other jobs: their sum is what the scheduler checked)
     w0=$(date +%s)
-    while f=$(sh scripts/gpumem.sh "$g" memory.free); [ -n "$f" ] && [ "$f" -lt "$need" ]; do
-        [ $(( $(date +%s) - w0 )) -lt "${GATE_MEMWAIT:-600}" ] || { echo "RESULT FAIL gpu$g has $f MiB free under the lock, NWC_VRAM=$NWC_VRAM needs $need, for ${GATE_MEMWAIT:-600} s: held by $(sh scripts/gpumem.sh "$g" procs | tr -s ' \n' ' ' | cut -c1-300)"; exit 0; }
+    while f=$(sh "$HS/gpumem.sh" "$g" memory.free); [ -n "$f" ] && [ "$f" -lt "$need" ]; do
+        [ $(( $(date +%s) - w0 )) -lt "${GATE_MEMWAIT:-600}" ] || { echo "RESULT FAIL gpu$g has $f MiB free under the lock, NWC_VRAM=$NWC_VRAM needs $need, for ${GATE_MEMWAIT:-600} s: held by $(sh "$HS/gpumem.sh" "$g" procs | tr -s ' \n' ' ' | cut -c1-300)"; exit 0; }
         sleep 10
     done
     echo "intgate-host: NWC_VRAM=$NWC_VRAM (fixed; ${f:-?} MiB free)" >&2
@@ -169,6 +174,8 @@ cpu)
     # (a second compiler's diagnostics first, scripts/lint.sh: a C23 constraint mcc misses fails the job)
     MCC=$NWC_MCC sh scripts/lint.sh > "$O/lint.log" 2>&1 || { tail -20 "$O/lint.log"; echo "cpu: lint failed ($O/lint.log)"; exit 1; }
     # (an incremental build is a clean one: a header, another mcc or other flags rebuild what they touch; scripts/mkcheck.sh)
+    # (the gated tree's own gate script, the one that lands, checked: scripts/gatecheck.sh)
+    [ ! -f scripts/gatecheck.sh ] || sh scripts/gatecheck.sh > "$O/gatecheck.log" 2>&1 || { echo "RESULT FAIL $(cat "$O/gatecheck.log")"; exit 1; }
     sh scripts/mkcheck.sh "$NWC_MCC" > "$O/mkcheck.log" 2>&1 || { cat "$O/mkcheck.log"; echo "RESULT FAIL $(head -1 "$O/mkcheck.log")"; exit 1; }
     # (half the cores: the cpu host shares the machine with gpu0's suites, 8 tests at once each, and a gate's critical path is
     # gpu0's: with -j 32 here and microc's make test at 32 alongside, gpu0's def suite took 645 test-seconds against ~270)
