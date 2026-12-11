@@ -223,6 +223,12 @@ static void mat_below(lw *L, nt_node *t, int *mat)
     if (!is_leaf(t) && t->op != OP_CONST && t->op != OP_ARANGE) mat[t->lix - 1] = 1;
 }
 
+/* (NWC_INF_MAT: not an operand stored in a format, or rounded by the staging as stored: NWC_ACT's, written or not by its own rule) */
+static int below_quant(const nt_node *t)
+{
+    while (is_move(t->op) && !is_leaf(t)) t = t->in[0];
+    return t->op == OP_QUANT;
+}
 static int flat(xpool *x, const int *idx, const nt_node *t)
 {
     int f = x_ci(x, 0);
@@ -2497,6 +2503,20 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             else if (sfed[t->in[k]->lix - 1] != 2 && nwc_numel(t->in[k]) * 8 >= nwc_numel(t)) ok = 0;
         sfed[i] = ok ? (any ? 1 : 2) : 0;   /* (2: from small tensors only, a broadcast statistic) */
     }
+    /* an inference graph's forward direct convs read their operands from a buffer too: the operand of a 192^3 decoder conv, a
+       concat of row-major tensors or a group norm's apply, staged 2.3x an element with scalar strided loads, cost more than an
+       elementwise kernel writing it channels-last once. Convs of 32 or more output channels (NWC_INF_MAT=n: n or more; 0 off):
+       below, mem bound, the buffer is traffic added (ufsm_tiny's 16-channel convs at 96^3 +6% with all). RTX PRO 4500, untuned,
+       infer: winding 485 -> 456 ms, primus 33.4 -> 28.0, villawind 123.2 -> 118.2, lasagna 69.5 -> 67.0, wind96 27.3 -> 26.2,
+       ufsm_tiny 11.9 -> 11.8, hecate96 20.5 -> 20.6; arenas up to 1.4x. Not in training graphs (SC_MAT, the search's, decides
+       there: the buffers live until the backward pass) */
+    int inf_mat = 0;
+    {
+        const char *im = getenv("NWC_INF_MAT");
+        inf_mat = backend == BK_GPU && !(im && !strcmp(im, "0")) ? im ? atoi(im) : 32 : 0;
+        for (int i = 0; i < n && inf_mat; i++)
+            if (L.g.list[i]->op == OP_CONV_BWD_WEIGHT || L.g.list[i]->op == OP_CONV_BWD_DATA) inf_mat = 0;
+    }
     /* consumers before producers: what each node's users need decides it */
     for (int i = n - 1; i >= 0; i--) {
         nt_node *t = L.g.list[i];
@@ -2507,7 +2527,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         if ((t->op == OP_MATMUL || t->op >= OP_CONV) && !dconv_ok(&L, t)) for (int k = 0; k < t->nin; k++) mat_below(&L, t->in[k], mat);
         /* (SC_MAT: they get a buffer instead, an elementwise kernel computing each element once; the forward weights are
            packed anyway) */
-        else if (t->op >= OP_CONV && (L.sched & SC_MAT))
+        else if (t->op >= OP_CONV && ((L.sched & SC_MAT) || (inf_mat && t->op == OP_CONV && t->shape[1] >= inf_mat && !below_quant(t->in[0]))))
             for (int k = 0; k < t->nin; k++)
                 if (k == 0 || t->op == OP_CONV_BWD_WEIGHT) mat_below(&L, t->in[k], mat);
         if (t->op == OP_GATHER) mat_below(&L, t->in[0], mat);
