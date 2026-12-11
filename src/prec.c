@@ -966,6 +966,14 @@ static char *rules(int nr, nt_node *const *roots, const int *kinds, const site *
     for (int i = 0; i < ns; i++) as[i] = !S[i].t ? 'f' : head[i] ? (S[i].kind == S_W ? 'b' : 'f') : (train ? kt : ki)[S[i].kind];
     for (int i = 0; i < ns; i++)
         if (S[i].t && (S[i].t->op == OP_ATTN || S[i].t->op == OP_MATMUL)) as[i] = 'b';   /* (rules are unchecked: the attention bf16 until a search or the table says) */
+    /* a training step with attention: the bf16 baseline (stored f32, bf16 weights). The corpus' mx4 training rule came from conv
+       nets; on the winding surface model (attention, tokens, a conv decoder) it moved step 0's loss 26% from f32 / PyTorch
+       (2.025 against 1.602; bf16 1.8e-3) and its gradients 30-140%, and lost the 33-step trajectory (1.11 against 0.85) - its
+       table line keyed by a graph of 3 sheets, a batch of 4 another graph. vwt's NaN'd under attention v3 */
+    int attn = 0;
+    for (int i = 0; i < ns; i++) attn |= S[i].t && S[i].t->op == OP_ATTN;
+    if (train && attn)
+        for (int i = 0; i < ns; i++) as[i] = S[i].kind == S_W ? 'b' : 'f';
     as[ns] = 0;
     free(head);
     return as;
