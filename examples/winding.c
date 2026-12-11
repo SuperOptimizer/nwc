@@ -50,6 +50,7 @@
 #include <zstd.h>
 #include "nt.h"
 #include "nt_data.h"
+#include "nt_wds.h"
 
 /* ---- configuration (atlas_joint_192_v4.json; AtlasMiniH / dinovol backbone constants) ---- */
 static int SIDE = 192, TOK = 24;   /* the cube (--side, a multiple of 16; the model is trained at 192) and its token grid */
@@ -781,17 +782,19 @@ static floss_t floss_prep(const float *gp, const float *gv, const float *fr, int
 }
 static nt f32(nt x) { return nt_cast(x, NT_F32); }
 static nt mmean(nt v, nt m) { return nt_div(nt_sum_all(nt_mul(v, m)), nt_max(nt_sum_all(m), nt_const(1))); }   /* _masked_mean */
-static nt topk_mean(nt x, int k)   /* the mean of x's k largest (x >= 0; -1 where left out) */
+static nt hsc(double v) { const float f = (float)v; return nt_input(NT_F32, 0, nullptr, &f); }   /* a host scalar as a step input */
+static nt topk_mean(nt x, nt k)   /* the mean of x's k largest (x >= 0; -1 where left out); k a step input (>= 1) */
 {
     nt xd = nt_detach(x), lo = nt_const(-0.5), hi = nt_adds(nt_amax(xd, (1u << nt_rank(x)) - 1, 0), 1);
     for (int it = 0; it < 40; it++) {   /* count(x >= lo) >= k > count(x >= hi) */
-        nt mid = nt_muls(nt_add(lo, hi), 0.5), c = nt_ge(nt_sum_all(f32(nt_ge(xd, mid))), nt_const(k));
+        nt mid = nt_muls(nt_add(lo, hi), 0.5), c = nt_ge(nt_sum_all(f32(nt_ge(xd, mid))), k);
         lo = nt_where(c, mid, lo), hi = nt_where(c, hi, mid);
     }
     nt sel = f32(nt_ge(xd, hi)), kth = nt_amax(nt_where(nt_lt(xd, hi), x, nt_const(-1e30)), (1u << nt_rank(x)) - 1, 0);
-    return nt_muls(nt_add(nt_sum_all(nt_mul(x, sel)), nt_mul(nt_sub(nt_const(k), nt_sum_all(sel)), kth)), 1.0 / k);
+    return nt_div(nt_add(nt_sum_all(nt_mul(x, sel)), nt_mul(nt_sub(k, nt_sum_all(sel)), kth)), k);
 }
-/* _decomposed_vertex_loss / _local_closest_surface_loss (nb: the neighbourhoods) with vertex weights vw (0 off valid) */
+/* _decomposed_vertex_loss / _local_closest_surface_loss (nb: the neighbourhoods) with vertex weights vw (0 off valid); the
+   item's numbers are step inputs (one program for every item of M sheets): ws the weights' sum, k the tail's count (0: none) */
 static nt vloss(nt pred, nt gt, nt gtn, nt v4, nt vw, double ws, double beta, double tw, double tail, int k, const nt *nb)
 {
     const int64_t M = nt_dim(pred, 0), G = nt_dim(pred, 1);
@@ -808,8 +811,9 @@ static nt vloss(nt pred, nt gt, nt gtn, nt v4, nt vw, double ws, double beta, do
     } else ne = dot3(di, ni);
     nt te = nt_sqrt(nt_adds(dot3(nt_sub(di, nt_mul(dot3(di, ni), ni)), nt_sub(di, nt_mul(dot3(di, ni), ni))), 1e-8));
     nt en = smooth_l1(ne, beta);
-    nt ln_ = nt_muls(nt_sum_all(nt_mul(en, vw)), 1 / ws), lt = nt_muls(nt_sum_all(nt_mul(smooth_l1(te, 2), vw)), 1 / ws);
-    if (tail > 0 && k > 0) ln_ = nt_add(ln_, nt_muls(topk_mean(nt_where(nt_gt(v4, nt_const(0.5)), en, nt_const(-1)), k), tail));
+    nt iws = hsc(1 / ws);
+    nt ln_ = nt_mul(nt_sum_all(nt_mul(en, vw)), iws), lt = nt_mul(nt_sum_all(nt_mul(smooth_l1(te, 2), vw)), iws);
+    if (tail > 0) ln_ = nt_add(ln_, nt_mul(topk_mean(nt_where(nt_gt(v4, nt_const(0.5)), en, nt_const(-1)), hsc(k > 0 ? k : 1)), hsc(k > 0 ? tail : 0)));
     return nt_add(nt_muls(ln_, 2.5), nt_muls(lt, tw));
 }
 static nt dice_bce_sup(nt logits, nt t, nt w)   /* _dice_bce_loss with sup_mask */
@@ -871,7 +875,7 @@ static nt greg(nt pts, double spacing)   /* _grid_regularization, every vertex v
 static nt overhang(nt pred, nt gt, nt o4, double no)
 {
     nt l = nt_muls(nt_sum(smooth_l1(nt_mul(nt_sub(pred, gt), o4), 2), 8, 1), 1.0 / 3);
-    return nt_muls(nt_sum_all(nt_mul(l, o4)), 1 / fmax(no, 1));
+    return nt_mul(nt_sum_all(nt_mul(l, o4)), hsc(1 / fmax(no, 1)));
 }
 static nt surface_loss_full(const enc_t *e, const dec_t *d, const floss_t *f, const float *gp, const float *gv, int64_t M, nt phi, nt emb)
 {
@@ -1593,9 +1597,760 @@ static int volume_main(int argc, char **argv)
     return VV.failed;
 }
 
+/* winding index SHEETS_CONFIG INDEX.json [--side N] [--max-val N] [--big]: the window index (villa's build_or_load_window_index;
+   --big: patches over 512 cells add the cells of their vertices instead of being left out)
+   winding dumpsurf F.sfc DIR [--meta]: DIR/meta.json, and the grid as xyz.f32 (rows x cols x 3) + valid.u8 + shape.txt */
+static int data_main(int argc, char **argv)
+{
+    if (!strcmp(argv[1], "index")) {
+        int side = 192, max_val = 300, flags = 0;
+        for (int i = 4; i < argc; i++)
+            if (!strcmp(argv[i], "--side") && i + 1 < argc) side = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--max-val") && i + 1 < argc) max_val = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--big")) flags |= NT_WDS_BIG_PATCHES;
+        nt_wds_index ix;
+        const double t0 = now();
+        if (argc < 4 || nt_wds_index_build(argv[2], argv[3], side, max_val, flags, &ix)) { fprintf(stderr, "winding index: %s\n", nt_wds_error()); return 1; }
+        int np = 0;
+        for (int s = 0; s < ix.nscroll; s++) np += ix.scroll[s].npatch;
+        printf("winding index: %d scrolls, %d patches, %d train / %d val windows of %d^3 (%.2f s)\n", ix.nscroll, np, ix.ntrain, ix.nval, ix.side, now() - t0);
+        nt_wds_index_free(&ix);
+        return 0;
+    }
+    if (argc < 4) return 2;
+    const int meta_only = argc > 4 && !strcmp(argv[4], "--meta");
+    nt_surf s;
+    if ((meta_only ? nt_surf_meta : nt_surf_read)(argv[2], &s) || mkdirs(argv[3])) { fprintf(stderr, "winding dumpsurf: %s\n", nt_wds_error()); return 1; }
+    char p[4096];
+    snprintf(p, sizeof p, "%s/meta.json", argv[3]);
+    wfile(p, s.meta, strlen(s.meta));
+    if (!meta_only) {
+        snprintf(p, sizeof p, "%s/xyz.f32", argv[3]), wfile(p, s.xyz, sizeof(float) * 3 * (size_t)(s.rows * s.cols));
+        snprintf(p, sizeof p, "%s/valid.u8", argv[3]), wfile(p, s.valid, (size_t)(s.rows * s.cols));
+        char sh[64];
+        const int n = snprintf(sh, sizeof sh, "%lld %lld\n", (long long)s.rows, (long long)s.cols);
+        snprintf(p, sizeof p, "%s/shape.txt", argv[3]), wfile(p, sh, (size_t)n);
+    }
+    nt_surf_free(&s);
+    return 0;
+}
+
+/* winding item INDEX.json train|val IDX OUTDIR [--seed N] [--upsample K] [--aug FZ FY FX P0 P1 P2] [--pseudo MANIFEST FRAC]
+   [--unlabeled MANIFEST FRAC]: JointAtlasDataset's item IDX as files (ct.u8, band.u8,
+   code.u8, normal.i8, pts.f32, sid.i64, pvalid.u8, anchor.f32, frame.f32, gtp.f32, gtv.u8, info.txt) and, for
+   scripts/wds_parity.py, each attempt's cube and surface windows (a<k>/) */
+static int item_main(int argc, char **argv)
+{
+    if (argc < 6) return 2;
+    nt_wds_cfg cfg;
+    nt_wds_cfg_default(&cfg);
+    uint64_t seed = 1;
+    for (int i = 6; i < argc; i++)
+        if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed = strtoull(argv[++i], nullptr, 10);
+        else if (!strcmp(argv[i], "--upsample") && i + 1 < argc) cfg.upsample = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--side") && i + 1 < argc) cfg.side = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--pseudo") && i + 2 < argc) cfg.pseudo_manifest = argv[++i], cfg.pseudo_fraction = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--unlabeled") && i + 2 < argc) cfg.unlabeled_manifest = argv[++i], cfg.unlabeled_fraction = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--aug") && i + 6 < argc) {   /* flips z y x, then the transpose */
+            cfg.force_aug = 1;
+            for (int a = 0; a < 3; a++) cfg.aug_flip[a] = atoi(argv[++i]);
+            for (int a = 0; a < 3; a++) cfg.aug_perm[a] = atoi(argv[++i]);
+        }
+    nt_wds_index ix;
+    if (nt_wds_index_load(argv[2], &ix)) { fprintf(stderr, "winding item: %s\n", nt_wds_error()); return 1; }
+    nt_wds *d = nt_wds_open(&ix, !strcmp(argv[3], "val"), &cfg);
+    nt_wds_item it;
+    const double t0 = now();
+    if (nt_wds_get(d, atoll(argv[4]), seed, 1, &it)) { fprintf(stderr, "winding item: no valid cube\n"); return 1; }
+    const double dt = now() - t0;
+    const char *o = argv[5];
+    if (mkdirs(o)) return 1;
+    char p[4096];
+    const size_t S3 = (size_t)it.side * it.side * it.side, G2 = (size_t)it.grid * it.grid;
+#define W(name, ptr, bytes) (snprintf(p, sizeof p, "%s/%s", o, name), wfile(p, ptr, bytes))
+    W("ct.u8", it.ct, S3), W("band.u8", it.band, S3), W("code.u8", it.code, S3), W("normal.i8", it.normal, 3 * S3);
+    W("pts.f32", it.pts_zyx, 12 * (size_t)it.npts), W("sid.i64", it.pts_sid, 8 * (size_t)it.npts), W("pvalid.u8", it.pts_valid, (size_t)it.npts);
+    W("anchor.f32", it.anchor, 12 * (size_t)it.M), W("frame.f32", it.frame, 36 * (size_t)it.M), W("gtp.f32", it.gt_pts, 12 * G2 * (size_t)it.M);
+    W("gtv.u8", it.gt_valid, G2 * (size_t)it.M);
+    char info[512];
+    int n = snprintf(info, sizeof info, "low %lld %lld %lld\nscroll %d\nM %d\ndominant_axis %d\nnum_sheets %d\nattempts %d\nkind %d\n", (long long)it.low[0],
+                     (long long)it.low[1], (long long)it.low[2], it.scroll, it.M, it.dominant_axis, it.num_sheets, it.nattempt, it.kind);
+    W("info.txt", info, (size_t)n);
+    for (int a = 0; a < it.nattempt; a++) {
+        const struct nt_wds_attempt *at = &it.attempt[a];
+        char ad[4096];
+        snprintf(ad, sizeof ad, "%s/a%d", o, a), mkdirs(ad);
+        snprintf(p, sizeof p, "%s/ct.u8", ad), wfile(p, at->ct, S3);
+        n = snprintf(info, sizeof info, "%lld %lld %lld\n", (long long)at->low[0], (long long)at->low[1], (long long)at->low[2]);
+        snprintf(p, sizeof p, "%s/low.txt", ad), wfile(p, info, (size_t)n);
+        for (int s = 0; s < at->nsurf; s++) {
+            const nt_surf *g = &at->grid[s];
+            snprintf(p, sizeof p, "%s/s%d", ad, s), mkdirs(p);
+            snprintf(p, sizeof p, "%s/s%d/path.txt", ad, s), wfile(p, at->path[s], strlen(at->path[s]));
+            snprintf(p, sizeof p, "%s/s%d/xyz.f32", ad, s), wfile(p, g->xyz, 12 * (size_t)(g->rows * g->cols));
+            snprintf(p, sizeof p, "%s/s%d/valid.u8", ad, s), wfile(p, g->valid, (size_t)(g->rows * g->cols));
+            n = snprintf(info, sizeof info, "%lld %lld\n", (long long)g->rows, (long long)g->cols);
+            snprintf(p, sizeof p, "%s/s%d/shape.txt", ad, s), wfile(p, info, (size_t)n);
+        }
+    }
+#undef W
+    printf("winding item: %s %s: scroll %d low %lld %lld %lld, %d sheets of points, %d surface sheets, %d attempts, %.2f s\n", argv[3], argv[4], it.scroll,
+           (long long)it.low[0], (long long)it.low[1], (long long)it.low[2], it.num_sheets, it.M, it.nattempt, dt);
+    nt_wds_item_free(&it), nt_wds_close(d), nt_wds_index_free(&ix);
+    return 0;
+}
+
+/* winding shards INDEX.json [--split train|val|all] [--first N] [--pad P] [--shard S]: the volume shards (S^3, default 1024) the
+   windows' cubes can reach (pad: jitter + margin, default 40), one "VOLUME c/z/y/x" per line, for scripts/windvol.sh */
+static int shards_main(int argc, char **argv)
+{
+    nt_wds_index ix;
+    if (nt_wds_index_load(argv[2], &ix)) { fprintf(stderr, "winding shards: %s\n", nt_wds_error()); return 1; }
+    const char *split = "all";
+    int first = -1, pad = 40, sh = 1024;
+    for (int i = 3; i + 1 < argc; i += 2)
+        if (!strcmp(argv[i], "--split")) split = argv[i + 1];
+        else if (!strcmp(argv[i], "--first")) first = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--pad")) pad = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--shard")) sh = atoi(argv[i + 1]);
+    int nk = 0, cap = 0;
+    int64_t (*k)[4] = nullptr;
+    for (int sp = 0; sp < 2; sp++) {
+        if ((sp == 0 && !strcmp(split, "val")) || (sp == 1 && !strcmp(split, "train"))) continue;
+        const nt_wds_window *w = sp ? ix.val : ix.train;
+        const int n = sp ? ix.nval : ix.ntrain;
+        for (int i = 0; i < n && (first < 0 || i < first); i++) {
+            int64_t lo[3], hi[3];   /* z y x */
+            for (int a = 0; a < 3; a++) lo[a] = (w[i].low[2 - a] - pad) / sh, hi[a] = (w[i].low[2 - a] + ix.side + pad) / sh;
+            for (int64_t z = lo[0] < 0 ? 0 : lo[0]; z <= hi[0]; z++)
+                for (int64_t y = lo[1] < 0 ? 0 : lo[1]; y <= hi[1]; y++)
+                    for (int64_t x = lo[2] < 0 ? 0 : lo[2]; x <= hi[2]; x++) {
+                        int dup = 0;
+                        for (int j = 0; j < nk && !dup; j++) dup = k[j][0] == w[i].scroll && k[j][1] == z && k[j][2] == y && k[j][3] == x;
+                        if (dup) continue;
+                        if (nk == cap) k = realloc(k, sizeof *k * (size_t)(cap = cap ? 2 * cap : 64));
+                        k[nk][0] = w[i].scroll, k[nk][1] = z, k[nk][2] = y, k[nk][3] = x, nk++;
+                    }
+        }
+    }
+    for (int j = 0; j < nk; j++) printf("%s c/%lld/%lld/%lld\n", ix.scroll[k[j][0]].volume, (long long)k[j][1], (long long)k[j][2], (long long)k[j][3]);
+    free(k), nt_wds_index_free(&ix);
+    return 0;
+}
+
+/* ---- winding fit: fine-tuning on published segments (villa joint_train.py's loop over nt_wds) ----
+   winding fit CKPT INDEX.json OUTDIR [--steps N] [--accum K] [--warmup W] [--lr-scale S] [--ema D] [--val-every N] [--val-items N]
+   [--log-every N] [--ckpt-every N] [--workers N] [--seed N] [--weights model|ema] [--side S]
+   CKPT: a villa .pt (--weights picks model or ema), an nwc .nwck (a resume: the parameters, AdamW's moments and step, the EMA), or
+   none. Each step: K items (accumulation, the mean of their gradients), the gradients clipped to norm 1, AdamW (the per-group
+   learning rates of `train`, times warmup then cosine to 0.05: joint_train.py's), the EMA (decay D) of the trained parameters.
+   Every N steps OUTDIR/last.nwck (a resume) and the validation with the EMA weights: the loss and joint_train's err_n (the mean
+   |(final points - GT) . GT normal| over valid GT vertices), its median and p90, and valid_f1. At the end OUTDIR/model.pt and
+   OUTDIR/ema.pt ({"model": state dict}, CKPT's other tensors along if it is a .pt).
+   The loss: `train`'s, joint_train's band / normal (x 0.5) and surface decoder (x 0.5, the full one) terms; the decoder's
+   per-sheet phase and embedding are the encoder's (detached) over the GT vertices at stride 4, the phase's mean where
+   joint_train takes the median. Not ported: the embedding, isophase, winding-count, unlabelled, multiview, discovered-sheet and
+   repulsion losses (so unlabelled and pseudo-sheet crops are off). Step remarks (NWC_REMARKS / NWC_PERFLINT): the loader's stall,
+   the host's item preparation, checkpoint and validation time, the programs (and syncs) a step and the device's idle time. */
+void nwc_remark_ms(const char *layer, int tier, const char *cat, double ms, const char *fix, const char *fmt, ...);
+
+typedef struct {
+    nt_wds *d;
+    int64_t n;
+    uint64_t seed, next;
+    int q, head, cnt, stop;
+    nt_wds_item *ring;
+    pthread_mutex_t mu;
+    pthread_cond_t ne, nf;
+    double get_s;
+    int64_t got, failed;
+} feed_t;
+static uint64_t mix64(uint64_t z)
+{
+    z += 0x9e3779b97f4a7c15ull;
+    z = (z ^ z >> 30) * 0xbf58476d1ce4e5b9ull, z = (z ^ z >> 27) * 0x94d049bb133111ebull;
+    return z ^ z >> 31;
+}
+static void rss_gb(double *rss, double *hwm)   /* the process's resident and peak resident memory (GB) */
+{
+    char l[256];
+    FILE *f = fopen("/proc/self/status", "r");
+    *rss = *hwm = 0;
+    while (f && fgets(l, sizeof l, f))
+        if (!strncmp(l, "VmRSS:", 6)) *rss = atof(l + 6) / 1048576;
+        else if (!strncmp(l, "VmHWM:", 6)) *hwm = atof(l + 6) / 1048576;
+    if (f) fclose(f);
+}
+static volatile int MEMLOG_STOP;
+/* where a fit run is (a SIGSEGV says it: no debugger on the pods) */
+static volatile const char *FIT_STAGE = "start";
+static volatile int FIT_M = -1;
+static volatile long FIT_STEP = -1;
+#include <signal.h>
+static void fit_segv(int sig)
+{
+    char b[200];
+    const char *st = (const char *)FIT_STAGE;
+    int n = snprintf(b, sizeof b, "winding fit: signal %d at step %ld, stage %s, item of %d sheets\n", sig, FIT_STEP, st, FIT_M);
+    if (n > 0 && write(2, b, (size_t)n) < 0) n = 0;
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+static void *memlog(void *arg)   /* every minute: the process's memory and the container's (cgroup v2), for a run killed by the OOM */
+{
+    const double t0 = now();
+    (void)arg;
+    while (!MEMLOG_STOP) {
+        double rss, hwm, cur = 0, mx = 0;
+        rss_gb(&rss, &hwm);
+        FILE *f = fopen("/sys/fs/cgroup/memory.current", "r");
+        if (f) { if (fscanf(f, "%lf", &cur) != 1) cur = 0; fclose(f); }
+        f = fopen("/sys/fs/cgroup/memory.max", "r");
+        if (f) { if (fscanf(f, "%lf", &mx) != 1) mx = 0; fclose(f); }
+        printf("[MEM %6.0f s] host RSS %.1f GB (peak %.1f), container %.1f of %.1f GB\n", now() - t0, rss, hwm, cur / 1073741824, mx / 1073741824);
+        fflush(stdout);
+        for (int i = 0; i < 60 && !MEMLOG_STOP; i++) sleep(1);
+    }
+    return nullptr;
+}
+static void *feed_worker(void *arg)
+{
+    feed_t *f = arg;
+    for (;;) {
+        pthread_mutex_lock(&f->mu);
+        const uint64_t k = f->next++;
+        const int stop = f->stop;
+        pthread_mutex_unlock(&f->mu);
+        if (stop) break;
+        const uint64_t sd = mix64(f->seed * 0x100000001b3ull + k);
+        nt_wds_item it;
+        const double t = now();
+        const int r = nt_wds_get(f->d, (int64_t)(sd % (uint64_t)f->n), sd, 0, &it);
+        pthread_mutex_lock(&f->mu);
+        f->get_s += now() - t;
+        if (r) { f->failed++, pthread_mutex_unlock(&f->mu); continue; }
+        while (f->cnt == f->q && !f->stop) pthread_cond_wait(&f->nf, &f->mu);
+        if (f->stop) { pthread_mutex_unlock(&f->mu), nt_wds_item_free(&it); break; }
+        f->ring[(f->head + f->cnt) % f->q] = it, f->cnt++, f->got++;
+        pthread_cond_signal(&f->ne);
+        pthread_mutex_unlock(&f->mu);
+    }
+    return nullptr;
+}
+static void feed_pop(feed_t *f, nt_wds_item *it, int prefer_M)   /* the oldest item, one of prefer_M sheets if the ring has one */
+{
+    pthread_mutex_lock(&f->mu);
+    while (!f->cnt) pthread_cond_wait(&f->ne, &f->mu);
+    for (int i = 0; i < f->cnt; i++) {
+        const int j = (f->head + i) % f->q;
+        if (f->ring[j].M != prefer_M) continue;
+        const nt_wds_item t = f->ring[j];
+        f->ring[j] = f->ring[f->head], f->ring[f->head] = t;
+        break;
+    }
+    *it = f->ring[f->head], f->head = (f->head + 1) % f->q, f->cnt--;
+    pthread_cond_signal(&f->nf);
+    pthread_mutex_unlock(&f->mu);
+}
+
+/* an item as the step's host inputs */
+typedef struct {
+    int64_t M;
+    float *ct, *tband, *wcode, *tnorm, *an, *fr, *gtp, *gtv, *sub, *subv;
+} fitem_t;
+enum { SUBS = 4, NSUB = (GF + SUBS - 1) / SUBS };   /* _sample_sheet_winding_identity's stride: 13 x 13 vertices */
+static void fitem_make(const nt_wds_item *it, fitem_t *x)
+{
+    const int64_t V = (int64_t)SIDE * SIDE * SIDE, M = it->M;
+    static const float W[4] = {0, 1, 10, 0.05f};
+    x->M = M;
+    x->ct = malloc(4 * (size_t)V), x->tband = malloc(4 * (size_t)V), x->wcode = malloc(4 * (size_t)V), x->tnorm = malloc(12 * (size_t)V);
+    for (int64_t i = 0; i < V; i++) x->ct[i] = it->ct[i], x->tband[i] = (float)it->band[i] / 255.0f, x->wcode[i] = W[it->code[i] & 3];
+    for (int64_t i = 0; i < 3 * V; i++) x->tnorm[i] = (float)it->normal[i] / 127.0f;
+    const int64_t m1 = M ? M : 1;
+    x->an = malloc(12 * (size_t)m1), x->fr = malloc(36 * (size_t)m1), x->gtp = malloc(12 * (size_t)(m1 * GF * GF)), x->gtv = malloc(4 * (size_t)(m1 * GF * GF));
+    x->sub = malloc(12 * (size_t)(m1 * NSUB * NSUB)), x->subv = malloc(4 * (size_t)(m1 * NSUB * NSUB));
+    if (M) memcpy(x->an, it->anchor, 12 * (size_t)M), memcpy(x->fr, it->frame, 36 * (size_t)M), memcpy(x->gtp, it->gt_pts, 12 * (size_t)(M * GF * GF));
+    for (int64_t i = 0; i < M * GF * GF; i++) x->gtv[i] = it->gt_valid[i] ? 1.0f : 0.0f;
+    for (int64_t m = 0; m < M; m++)
+        for (int i = 0; i < NSUB; i++)
+            for (int j = 0; j < NSUB; j++) {
+                const int64_t s = (m * GF + SUBS * i) * GF + SUBS * j, o = (m * NSUB + i) * NSUB + j;
+                memcpy(x->sub + 3 * o, x->gtp + 3 * s, 12), x->subv[o] = x->gtv[s];
+            }
+}
+static void fitem_free(fitem_t *x)
+{
+    free(x->ct), free(x->tband), free(x->wcode), free(x->tnorm), free(x->an), free(x->fr), free(x->gtp), free(x->gtv), free(x->sub), free(x->subv);
+}
+static void floss_free(floss_t *f)
+{
+    free(f->gn_f), free(f->gp_c), free(f->gv_c), free(f->gn_c), free(f->vw_f), free(f->vw_c), free(f->out_f), free(f->out_c);
+    free(f->nb_p), free(f->nb_n), free(f->nb_v), free(f->has);
+}
+
+/* the step's loss (and, for the validation, the decoder's final points and validity logits) */
+static nt fit_loss(const fitem_t *x, nt *bn_out, nt *sf_out, dec_t *dout, floss_t *fl)
+{
+    const int64_t M = x->M;
+    nt x0 = fin(5, (int64_t[]){1, 1, SIDE, SIDE, SIDE}, x->ct);
+    enc_t e = encode(x0);
+    nt bn = band_normal_loss(&e, fin(5, (int64_t[]){1, 1, SIDE, SIDE, SIDE}, x->tband), fin(5, (int64_t[]){1, 1, SIDE, SIDE, SIDE}, x->wcode),
+                             fin(5, (int64_t[]){1, 3, SIDE, SIDE, SIDE}, x->tnorm));
+    nt l = nt_muls(bn, 0.5);
+    *bn_out = bn, *sf_out = nullptr;
+    if (!M) return l;
+    /* the sheets' phase and embedding: over the valid GT vertices at stride 4, else at the anchor */
+    nt an = fin(2, (int64_t[]){M, 3}, x->an), fr = fin(3, (int64_t[]){M, 3, 3}, x->fr);
+    nt sp = fin(3, (int64_t[]){M, NSUB * NSUB, 3}, x->sub), sv = fin(3, (int64_t[]){M, 1, NSUB * NSUB}, x->subv);
+    nt ap = rs(an, 3, M, (int64_t)1, (int64_t)3);
+    nt ph = sample_vol(nt_detach(e.phase), sp, NT_PAD_BORDER), ph0 = sample_vol(nt_detach(e.phase), ap, NT_PAD_BORDER);   /* [M][1][N] */
+    nt es = sample_vol(nt_detach(e.embedding), sp, NT_PAD_BORDER), es0 = sample_vol(nt_detach(e.embedding), ap, NT_PAD_BORDER);
+    es = nt_div(es, nt_max(nt_sqrt(nt_sum(nt_square(es), 2, 1)), nt_const(1e-6)));
+    nt cnt = nt_sum(sv, 4, 1), has = nt_gt(cnt, nt_const(0.5));   /* [M][1][1] */
+    nt phi = nt_where(has, nt_div(nt_sum(nt_mul(ph, sv), 4, 1), nt_max(cnt, nt_const(1))), ph0);
+    nt em = nt_sum(nt_mul(es, sv), 4, 1);   /* [M][E][1] */
+    em = nt_div(em, nt_max(nt_sqrt(nt_sum(nt_square(em), 2, 1)), nt_const(1e-6)));
+    nt e0 = nt_div(es0, nt_max(nt_sqrt(nt_sum(nt_square(es0), 2, 1)), nt_const(1e-6)));
+    em = nt_where(has, em, e0);
+    phi = rs(phi, 1, M), em = rs(em, 2, M, (int64_t)EDIM);
+    dec_t d = decode(&e, an, fr, phi, em);
+    *fl = floss_prep(x->gtp, x->gtv, x->fr, (int)M);
+    nt sf = surface_loss_full(&e, &d, fl, x->gtp, x->gtv, M, phi, em);
+    *sf_out = sf;
+    if (dout) *dout = d;
+    return nt_add(l, nt_muls(sf, 0.5));
+}
+
+/* the update in the current step: the gradients g (by group, the sum over `accum` items) averaged and clipped to norm 1
+   (clip_grad_norm_), AdamW at lr x sc, then the EMA (of the parameters as the step reads them: with the update in the same
+   program, the values before it, one step behind joint_train's) */
+static void fit_update(nt_opt *opt, nt **ema, nt **g, int accum, double sc, double decay, float *gnv)
+{
+    nt ss = nullptr;
+    for (int k = 0; k < NGROUP; k++)
+        for (int j = 0; j < opt[k].n; j++) {
+            nt q = nt_sum_all(nt_square(g[k][j]));
+            ss = ss ? nt_add(ss, q) : q;
+        }
+    nt norm = nt_muls(nt_sqrt(ss), 1.0 / accum), coef = nt_muls(nt_min(nt_const(1), nt_div(nt_const(1), nt_adds(norm, 1e-6))), 1.0 / accum);
+    nt_out(norm, gnv);
+    for (int k = 0; k < NGROUP; k++) {
+        nt *gr = malloc(sizeof(nt) * (size_t)(opt[k].n ? opt[k].n : 1));
+        for (int j = 0; j < opt[k].n; j++) gr[j] = nt_mul(g[k][j], coef);
+        const double lr0 = opt[k].lr;
+        opt[k].lr = lr0 * sc;
+        if (opt[k].n) nt_ema(opt[k].n, opt[k].p, ema[k], decay), nt_opt_step(&opt[k], gr);
+        else opt[k].t++;
+        opt[k].lr = lr0;
+        free(gr);
+    }
+}
+
+static int fit_main(int argc, char **argv)
+{
+    if (argc < 5) {
+        fprintf(stderr, "usage: winding fit CKPT INDEX.json OUTDIR [--steps N] [--accum K] [--warmup W] [--lr-scale S] [--ema D] [--val-every N]\n"
+                        "       [--val-items N] [--log-every N] [--ckpt-every N] [--workers N] [--seed N] [--weights model|ema] [--side S]\n");
+        return 2;
+    }
+    const char *ckpt = argv[2], *ixp = argv[3], *out = argv[4], *weights = "model";
+    int steps = 1000, accum = 4, warm = 200, val_every = 250, nval = 16, log_every = 10, ckpt_every = 1000, workers = 8;
+    uint64_t seed = 1;
+    double lr_scale = 1, decay = 0.999;
+    for (int i = 5; i < argc; i++) {
+        const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : nullptr;
+        if (!v) { fprintf(stderr, "winding fit: %s needs a value\n", a); return 2; }
+        if (!strcmp(a, "--steps")) steps = atoi(v);
+        else if (!strcmp(a, "--accum")) accum = atoi(v);
+        else if (!strcmp(a, "--warmup")) warm = atoi(v);
+        else if (!strcmp(a, "--lr-scale")) lr_scale = atof(v);
+        else if (!strcmp(a, "--ema")) decay = atof(v);
+        else if (!strcmp(a, "--val-every")) val_every = atoi(v);
+        else if (!strcmp(a, "--val-items")) nval = atoi(v);
+        else if (!strcmp(a, "--log-every")) log_every = atoi(v);
+        else if (!strcmp(a, "--ckpt-every")) ckpt_every = atoi(v);
+        else if (!strcmp(a, "--workers")) workers = atoi(v);
+        else if (!strcmp(a, "--seed")) seed = strtoull(v, nullptr, 10);
+        else if (!strcmp(a, "--weights")) weights = v;
+        else if (!strcmp(a, "--side")) SIDE = atoi(v), TOK = SIDE / 8;   /* (the crops' side: the index's windows hold their corner) */
+        else { fprintf(stderr, "winding fit: unknown option %s\n", a); return 2; }
+        i++;
+    }
+    accum = accum < 1 ? 1 : accum, workers = workers < 1 ? 1 : workers;
+    signal(SIGSEGV, fit_segv), signal(SIGBUS, fit_segv), signal(SIGABRT, fit_segv);
+    mkdir(out, 0755);
+    nt_wds_index ix;
+    if (nt_wds_index_load(ixp, &ix)) { fprintf(stderr, "winding fit: %s: %s\n", ixp, nt_wds_error()); return 1; }
+    nt_wds_cfg cfg;
+    nt_wds_cfg_default(&cfg);
+    cfg.side = SIDE;
+    nt_wds *dtr = nt_wds_open(&ix, 0, &cfg), *dva = nt_wds_open(&ix, 1, &cfg);
+    if (!dtr || !dva || nt_wds_len(dtr) < 1) { fprintf(stderr, "winding fit: %s: no training windows\n", ixp); return 1; }
+    nval = nval > nt_wds_len(dva) ? nt_wds_len(dva) : nval;
+    printf("winding fit: %d training windows, %d validation items\n", nt_wds_len(dtr), nval);
+
+    /* the parameters (a dry build at 32^3 with one sheet: the parameters' shapes do not depend on the cube's side, and a dry
+       build at the training side held its device memory into the training step: 17 GB of a 24 GB card at 144^3), the
+       checkpoint, the optimisers and the EMA */
+    {
+        const int side = SIDE, tok = TOK;
+        SIDE = 32, TOK = 4;
+        float *z = calloc((size_t)(32 * 32 * 32 + 16 + EDIM), 4);
+        nt_step_begin();
+        enc_t e = encode(fin(5, (int64_t[]){1, 1, 32, 32, 32}, z));
+        decode(&e, fin(2, (int64_t[]){1, 3}, z), fin(3, (int64_t[]){1, 3, 3}, z), fin(1, (int64_t[]){1}, z), fin(2, (int64_t[]){1, EDIM}, z));
+        nt_step_end();
+        free(z);
+        SIDE = side, TOK = tok;
+    }
+    nwc_jit_reset();   /* (each program keeps its device arena: at 192^3 one training step's fills the card) */
+    const size_t cl = strlen(ckpt);
+    const int nwck = cl > 5 && !strcmp(ckpt + cl - 5, ".nwck");
+    nt_opt opt[NGROUP];
+    nt *acc[NGROUP], *ema[NGROUP];
+    int ntr = 0;
+    for (int g = 0; g < NGROUP; g++) {
+        nt ps[1024];
+        int n = 0;
+        for (int i = 0; i < NPS; i++)
+            if ((int)PS[i].g == g && trainable(PS[i].name)) ps[n++] = PS[i].p;
+        nt_opt_init(&opt[g], NT_ADAMW, n, ps);
+        opt[g].lr = GROUP_LR[g] * lr_scale, opt[g].wd = 1e-4;
+        acc[g] = malloc(sizeof(nt) * (size_t)(n ? n : 1)), ema[g] = malloc(sizeof(nt) * (size_t)(n ? n : 1));
+        for (int j = 0; j < n; j++) {
+            char nm[300];
+            for (int i = 0; i < NPS; i++)
+                if (PS[i].p == ps[j]) snprintf(nm, sizeof nm, "fit.acc.%s", PS[i].name);
+            int64_t shp[8];
+            for (int a = 0; a < nt_rank(ps[j]); a++) shp[a] = nt_dim(ps[j], a);
+            acc[g][j] = nt_state(nm, nt_rank(ps[j]), shp);
+            memcpy(nm + 4, "ema", 3);   /* fit.ema.<name> */
+            ema[g][j] = nt_state(nm, nt_rank(ps[j]), shp);
+        }
+        ntr += n;
+    }
+    const double tl = now();
+    int nl = 0;
+    if (nwck) nl = nt_load_opt(ckpt, &opt[0]) ? -1 : 1;
+    else if (strcmp(ckpt, "none")) {
+        nl = nt_load_pt(ckpt, weights, nullptr);
+        if (nl > 0 && !strcmp(weights, "ema")) nt_load_pt(ckpt, "model", nullptr), nt_load_pt(ckpt, "ema", nullptr);
+    }
+    if (nl < 0) { fprintf(stderr, "winding fit: cannot load %s\n", ckpt); return 1; }
+    int64_t step0 = 0;
+    if (nwck) {
+        for (int g = 0; g < NGROUP; g++) opt[g].lr = GROUP_LR[g] * lr_scale, opt[g].t = opt[0].t;
+        step0 = opt[0].t;
+    }
+    size_t maxn = 0;
+    for (int g = 0; g < NGROUP; g++)
+        for (int j = 0; j < opt[g].n; j++) maxn = (size_t)nt_numel(opt[g].p[j]) > maxn ? (size_t)nt_numel(opt[g].p[j]) : maxn;
+    float *hb = malloc(4 * maxn);
+    if (!nwck)   /* the EMA starts at the loaded weights */
+        for (int g = 0; g < NGROUP; g++)
+            for (int j = 0; j < opt[g].n; j++) nt_param_get(opt[g].p[j], hb), nt_param_set(ema[g][j], hb);
+    printf("winding fit: %s[%s] in %.1f s, %d trained tensors%s\n", ckpt, nwck ? "nwck" : weights, now() - tl, ntr,
+           nwck ? "" : ", EMA from it");
+    if (nwck) printf("winding fit: resumed at step %lld\n", (long long)step0);
+
+    /* the validation items (fixed: the val split has no randomness) */
+    fitem_t *vx = calloc((size_t)(nval ? nval : 1), sizeof *vx);
+    for (int i = 0; i < nval; i++) {
+        nt_wds_item it;
+        if (nt_wds_get(dva, i, seed, 0, &it)) { vx[i].ct = nullptr; continue; }
+        fitem_make(&it, &vx[i]);
+        nt_wds_item_free(&it);
+    }
+
+    int *vord = malloc(sizeof(int) * (size_t)(nval + 1));   /* the validation items by sheet count (fewer program switches) */
+    for (int i = 0; i < nval; i++) vord[i] = i;
+    for (int a = 1; a < nval; a++)
+        for (int b = a; b > 0 && (vx[vord[b - 1]].ct ? vx[vord[b - 1]].M : -1) > (vx[vord[b]].ct ? vx[vord[b]].M : -1); b--) {
+            const int t = vord[b];
+            vord[b] = vord[b - 1], vord[b - 1] = t;
+        }
+    feed_t fd = {.d = dtr, .n = nt_wds_len(dtr), .seed = seed * 1000003u + (uint64_t)step0, .q = 2 * accum + workers};
+    fd.ring = calloc((size_t)fd.q, sizeof *fd.ring);
+    pthread_mutex_init(&fd.mu, nullptr), pthread_cond_init(&fd.ne, nullptr), pthread_cond_init(&fd.nf, nullptr);
+    pthread_t *th = malloc(sizeof *th * (size_t)workers), mth;
+    pthread_create(&mth, nullptr, memlog, nullptr);
+    for (int w = 0; w < workers; w++) pthread_create(&th[w], nullptr, feed_worker, &fd);
+
+    const int64_t sched = steps > 1 ? steps : 1, warmup = warm < (sched / 4 > 1 ? sched / 4 : 1) ? warm : (sched / 4 > 1 ? sched / 4 : 1);
+    double t_stall = 0, t_prep = 0, t_prog = 0, t_ckpt = 0, t_val = 0, t_wall0 = now(), t_log = now();
+    int64_t nprog = 0, nst = 0, crops = 0, nreplan = 0;
+
+    int curM = -2;   /* the sheet count of the programs held (a program a count: switching drops them, nwc_jit_reset) */
+    double sl = 0, sbn = 0, ssf = 0;
+    int nsl = 0, nsf = 0;
+    char path[1200];
+    for (int64_t step = step0 + 1; step <= steps; step++) {
+        const int64_t gs = step - 1;
+        const double sc = gs < warmup ? (double)(gs + 1) / (double)warmup
+                                      : 0.05 + 0.95 * 0.5 * (1 + cos(M_PI * fmin(1.0, (double)(gs - warmup) / (double)(sched - warmup > 1 ? sched - warmup : 1))));
+        float gnv = 0;
+        for (int k = 0; k < accum; k++) {
+            double t = now();
+            nt_wds_item it;
+            feed_pop(&fd, &it, curM);
+            t_stall += now() - t, t = now();
+            if (it.M != curM) {
+                if (curM != -2) nwc_jit_reset(), nreplan++;
+                curM = it.M;
+            }
+            fitem_t x;
+            fitem_make(&it, &x);
+            nt_wds_item_free(&it);
+            t_prep += now() - t, t = now();
+            float lv = 0, bv = 0, sv = 0;
+            floss_t fl = {0};
+            FIT_STEP = step, FIT_M = (int)x.M, FIT_STAGE = "building the step";
+            nt_step_begin();
+            nt bn, sf;
+            nt l = fit_loss(&x, &bn, &sf, nullptr, &fl);
+            nt_out(l, &lv), nt_out(bn, &bv);
+            if (sf) nt_out(sf, &sv);
+            nt *pall = malloc(sizeof(nt) * (size_t)ntr), *gall = malloc(sizeof(nt) * (size_t)ntr);
+            for (int g = 0, o = 0; g < NGROUP; g++) memcpy(pall + o, opt[g].p, sizeof(nt) * (size_t)opt[g].n), o += opt[g].n;
+            nt_grad(l, ntr, pall, gall);
+            if (accum == 1) {   /* one program a step: the update with the gradients (no second arena held beside the step's) */
+                nt *gg[NGROUP];
+                for (int g = 0, o = 0; g < NGROUP; g++) gg[g] = gall + o, o += opt[g].n;
+                fit_update(opt, ema, gg, 1, sc, decay, &gnv);
+            } else
+                for (int g = 0, o = 0; g < NGROUP; g++)
+                    for (int j = 0; j < opt[g].n; j++, o++) nt_assign(acc[g][j], k ? nt_add(acc[g][j], gall[o]) : gall[o]);
+            FIT_STAGE = "compiling and running the step (nt_step_end)";
+            nt_step_end();
+            FIT_STAGE = "after the step";
+            free(pall), free(gall), fitem_free(&x);
+            if (fl.gn_f) floss_free(&fl);
+            t_prog += now() - t, nprog++, crops++;
+            sl += lv, sbn += bv, nsl++;
+            if (x.M) ssf += sv, nsf++;
+        }
+        /* the update (accum > 1: its own program over the summed gradients) */
+        double t = now();
+        if (accum > 1) {
+            nt_step_begin();
+            fit_update(opt, ema, acc, accum, sc, decay, &gnv);
+            nt_step_end();
+            nprog++;
+        }
+        t_prog += now() - t, nst++;
+        if (step % log_every == 0 || step == steps) {
+            const double dt = now() - t_log;
+            double rss, hwm;
+            rss_gb(&rss, &hwm);
+            printf("[IT %6lld] loss=%.4f band_normal=%.4f surface=%.4f (%d of %d crops with sheets) |g|=%.3f lr x%.3f | %.2f crops/s, loader stall %.0f %%, "
+                   "host RSS %.1f GB (peak %.1f)\n", (long long)step, sl / nsl, sbn / nsl, nsf ? ssf / nsf : 0.0, nsf, nsl, gnv, sc, crops / dt,
+                   100 * t_stall / fmax(now() - t_wall0, 1e-9), rss, hwm);
+            fflush(stdout);
+            sl = sbn = ssf = 0, nsl = nsf = 0, crops = 0, t_log = now();
+        }
+        const int last = step == steps, dock = step % ckpt_every == 0 || step % val_every == 0 || last;
+        if (dock) {   /* the resume point first, as joint_train (nothing lost to a failed validation) */
+            t = now();
+            snprintf(path, sizeof path, "%s/last.nwck", out);
+            if (nt_save_opt(path, &opt[0])) fprintf(stderr, "winding fit: cannot save %s\n", path);
+            t_ckpt += now() - t;
+        }
+        if (nval && (step % val_every == 0 || last)) {   /* with the EMA weights */
+            t = now();
+            nwc_jit_reset(), nreplan++;
+            int vM = -2;
+            float **keep = malloc(sizeof(float *) * (size_t)ntr);
+            for (int g = 0, o = 0; g < NGROUP; g++)
+                for (int j = 0; j < opt[g].n; j++, o++) {
+                    keep[o] = malloc(4 * (size_t)nt_numel(opt[g].p[j]));
+                    nt_param_get(opt[g].p[j], keep[o]), nt_param_get(ema[g][j], hb), nt_param_set(opt[g].p[j], hb);
+                }
+            double vl = 0, vb = 0, vs = 0, ens = 0, tp = 0, fp = 0, fn = 0;
+            int nv = 0, nvs = 0;
+            int64_t nerr = 0, cap = 0;
+            float *errs = nullptr;
+            for (int ii = 0; ii < nval; ii++) {
+                const int i = vord[ii];
+                if (!vx[i].ct) continue;
+                const int64_t M = vx[i].M, nf = M * GF * GF;
+                if (M != vM) {
+                    if (vM != -2) nwc_jit_reset(), nreplan++;
+                    vM = (int)M;
+                }
+                float lv = 0, bv = 0, sv = 0, *pp = malloc(12 * (size_t)(nf ? nf : 1)), *pv = malloc(4 * (size_t)(nf ? nf : 1));
+                floss_t fl = {0};
+                dec_t d;
+                FIT_M = (int)M, FIT_STAGE = "validation";
+                nt_step_begin();
+                nt bn, sf;
+                nt l = fit_loss(&vx[i], &bn, &sf, &d, &fl);
+                nt_out(l, &lv), nt_out(bn, &bv);
+                if (sf) nt_out(sf, &sv), nt_out(d.pts[NREF - 1], pp), nt_out(d.valid[NREF - 1], pv);
+                nt_step_end();
+                nprog++;
+                vl += lv, vb += bv, nv++;
+                if (M) {
+                    vs += sv, nvs++;
+                    float *gn = malloc(12 * (size_t)nf);
+                    gt_normals(vx[i].gtp, vx[i].gtv, vx[i].fr, (int)M, GF, gn);
+                    for (int64_t q = 0; q < nf; q++) {
+                        const int g = vx[i].gtv[q] > 0.5f, p = pv[q] > 0;
+                        tp += p && g, fp += p && !g, fn += !p && g;
+                        if (!g) continue;
+                        double e = 0;
+                        for (int a = 0; a < 3; a++) e += (double)(pp[3 * q + a] - vx[i].gtp[3 * q + a]) * gn[3 * q + a];
+                        if (nerr == cap) cap = cap ? 2 * cap : 4096, errs = realloc(errs, 4 * (size_t)cap);
+                        errs[nerr++] = (float)fabs(e), ens += fabs(e);
+                    }
+                    free(gn);
+                }
+                if (fl.gn_f) floss_free(&fl);
+                free(pp), free(pv);
+            }
+            for (int g = 0, o = 0; g < NGROUP; g++)
+                for (int j = 0; j < opt[g].n; j++, o++) nt_param_set(opt[g].p[j], keep[o]), free(keep[o]);
+            free(keep);
+            double p50 = 0, p90 = 0;
+            if (nerr) {
+                for (int64_t a = 1; a < nerr; a++)   /* (insertion sort of a few 10^4) */
+                    for (int64_t b = a; b > 0 && errs[b - 1] > errs[b]; b--) { const float tmp = errs[b]; errs[b] = errs[b - 1], errs[b - 1] = tmp; }
+                p50 = errs[(nerr - 1) / 2], p90 = errs[(int64_t)floor(0.9 * (double)(nerr - 1))];
+            }
+            free(errs);
+            nwc_jit_reset(), nreplan++, curM = -2;
+            t_val += now() - t;
+            printf("[VAL %6lld] ema: loss=%.4f band_normal=%.4f surface=%.4f err_n=%.3f p50=%.3f p90=%.3f f1=%.3f (%d items, %d with sheets, %lld vertices) %.1f s\n",
+                   (long long)step, vl / fmax(nv, 1), vb / fmax(nv, 1), vs / fmax(nvs, 1), nerr ? ens / (double)nerr : 0.0, p50, p90,
+                   2 * tp / fmax(2 * tp + fp + fn, 1), nv, nvs, (long long)nerr, now() - t);
+            fflush(stdout);
+        }
+    }
+    pthread_mutex_lock(&fd.mu);
+    fd.stop = 1;
+    pthread_cond_broadcast(&fd.nf);
+    pthread_mutex_unlock(&fd.mu);
+    for (int w = 0; w < workers; w++) pthread_join(th[w], nullptr);
+    MEMLOG_STOP = 1;
+    pthread_join(mth, nullptr);
+    for (int i = 0; i < fd.cnt; i++) nt_wds_item_free(&fd.ring[(fd.head + i) % fd.q]);
+    const double wall = now() - t_wall0;
+    const char *base = nwck || !strcmp(ckpt, "none") ? nullptr : ckpt;
+    double t = now();
+    snprintf(path, sizeof path, "%s/model.pt", out);
+    int bad = nt_save_pt(path, "model", base);
+    for (int g = 0; g < NGROUP; g++)   /* ema.pt: the EMA as the model's weights */
+        for (int j = 0; j < opt[g].n; j++) nt_param_get(ema[g][j], hb), nt_param_set(opt[g].p[j], hb);
+    snprintf(path, sizeof path, "%s/ema.pt", out);
+    bad |= nt_save_pt(path, "model", base);
+    t_ckpt += now() - t;
+    printf("winding fit: %s/model.pt, %s/ema.pt%s\n", out, out, bad ? " NOT WRITTEN" : "");
+    if (nst) {   /* the step's remarks: does the dataset path starve the device? */
+        const double n = (double)nst, step_ms = 1e3 * wall / n, dev_ms = 1e3 * t_prog / n;
+        printf("winding fit: %lld steps, %.0f ms a step: programs %.0f ms (%.1f a step, each a sync), loader stall %.0f ms, item prep %.0f ms, "
+               "checkpoints %.0f ms, validation %.0f ms; loader: %lld items, %lld windows rejected, %.0f ms an item on one worker\n",
+               (long long)nst, step_ms, dev_ms, (double)nprog / n, 1e3 * t_stall / n, 1e3 * t_prep / n, 1e3 * t_ckpt / n, 1e3 * t_val / n,
+               (long long)fd.got, (long long)fd.failed, 1e3 * fd.get_s / fmax((double)(fd.got + fd.failed), 1));
+        nwc_remark_ms("run", 2, "fit-loader-stall", 1e3 * t_stall / n, "more --workers (each item ~2-4 s on one core), or a faster nt_wds_get",
+                      "winding fit: %.1f ms a step waiting for the loader's items (%d workers, %.0f ms an item)", 1e3 * t_stall / n, workers,
+                      1e3 * fd.get_s / fmax((double)(fd.got + fd.failed), 1));
+        nwc_remark_ms("run", 2, "fit-item-prep", 1e3 * t_prep / n, "convert items in the loader's threads",
+                      "winding fit: %.1f ms a step making the step's inputs from the items on the main thread", 1e3 * t_prep / n);
+        nwc_remark_ms("run", 2, "fit-ckpt-io", 1e3 * t_ckpt / n, "a larger --ckpt-every / --val-every",
+                      "winding fit: %.1f ms a step writing checkpoints and exports", 1e3 * t_ckpt / n);
+        nwc_remark_ms("run", 2, "fit-validation", 1e3 * t_val / n, "a larger --val-every or fewer --val-items",
+                      "winding fit: %.1f ms a step validating (EMA swap, %d items)", 1e3 * t_val / n, nval);
+        nwc_remark_ms("run", 2, "fit-replan", 0, "one program for every sheet count (sheets padded and masked), or several arenas in one budget",
+                      "winding fit: %lld program switches in %lld steps (a program a sheet count; each switch replans and reloads the step)",
+                      (long long)nreplan, (long long)nst);
+        nwc_remark_ms("run", 2, "fit-syncs", 0, "one program a step (the accumulation, AdamW and the EMA together)",
+                      "winding fit: %.1f programs a step (%d accumulated items, AdamW, the EMA), each ending in a host sync", (double)nprog / n, accum);
+        nwc_remark_ms("run", 2, "fit-device-idle", step_ms - dev_ms - 1e3 * (t_val + t_ckpt) / n, "prefetch deeper; overlap the host's work with the programs",
+                      "winding fit: %.1f ms a step outside the programs (the device idle): %.0f %% of the step", step_ms - dev_ms - 1e3 * (t_val + t_ckpt) / n,
+                      100 * (step_ms - dev_ms - 1e3 * (t_val + t_ckpt) / n) / step_ms);
+    }
+    return bad ? 1 : 0;
+}
+
+/* winding subset INDEX.json OUT.json [--shards K] [--val N] [--pad P] [--shard S]: the training windows whose cube (side, plus
+   P voxels of jitter and margin each way) lies inside one S^3 shard, of the K shards with the most of them, and the first N
+   validation windows: a fine-tune on few fetched shards (scripts/windvol.sh OUT.json) */
+static int subset_main(int argc, char **argv)
+{
+    if (argc < 4) return 2;
+    int K = 8, N = 16;
+    int64_t pad = 34, S = 1024;
+    for (int i = 4; i + 1 < argc; i += 2)
+        if (!strcmp(argv[i], "--shards")) K = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--val")) N = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--pad")) pad = atoll(argv[i + 1]);
+        else if (!strcmp(argv[i], "--shard")) S = atoll(argv[i + 1]);
+        else { fprintf(stderr, "winding subset: unknown option %s\n", argv[i]); return 2; }
+    nt_wds_index ix;
+    if (nt_wds_index_load(argv[2], &ix)) { fprintf(stderr, "winding subset: %s: %s\n", argv[2], nt_wds_error()); return 1; }
+    typedef struct { int64_t key[4], n; } shard_t;
+    shard_t *sh = calloc((size_t)ix.ntrain + 1, sizeof *sh);
+    int64_t *wk = malloc(sizeof(int64_t) * 4 * ((size_t)ix.ntrain + 1));
+    int ns = 0;
+    for (int w = 0; w < ix.ntrain; w++) {
+        const nt_wds_window *t = &ix.train[w];
+        int in = 1;
+        int64_t k[4] = {t->scroll, 0, 0, 0};
+        for (int a = 0; a < 3; a++) {
+            const int64_t lo = t->low[a] - pad, hi = t->low[a] + ix.side + pad;
+            k[1 + a] = lo < 0 ? -1 : lo / S;
+            in &= lo >= 0 && lo / S == hi / S;
+        }
+        memcpy(wk + 4 * w, k, sizeof k);
+        if (!in) { wk[4 * w] = -1; continue; }
+        int s = 0;
+        while (s < ns && memcmp(sh[s].key, k, sizeof k)) s++;
+        if (s == ns) memcpy(sh[ns++].key, k, sizeof k);
+        sh[s].n++;
+    }
+    for (int a = 1; a < ns; a++)   /* by count, most first (stable) */
+        for (int b = a; b > 0 && sh[b - 1].n < sh[b].n; b--) { const shard_t t = sh[b]; sh[b] = sh[b - 1], sh[b - 1] = t; }
+    K = K < ns ? K : ns;
+    int nt_ = 0;
+    for (int w = 0; w < ix.ntrain; w++) {
+        int keep = 0;
+        for (int s = 0; s < K && !keep; s++) keep = wk[4 * w] >= 0 && !memcmp(sh[s].key, wk + 4 * w, sizeof sh[s].key);
+        if (keep) ix.train[nt_++] = ix.train[w];
+    }
+    printf("winding subset: %d of %d training windows in %d shards (of %d holding whole windows), %d validation windows\n", nt_,
+           ix.ntrain, K, ns, N < ix.nval ? N : ix.nval);
+    ix.ntrain = nt_, ix.nval = N < ix.nval ? N : ix.nval;
+    const int r = nt_wds_index_save(argv[3], &ix);
+    free(sh), free(wk);
+    if (r) fprintf(stderr, "winding subset: cannot write %s\n", argv[3]);
+    return r ? 1 : 0;
+}
+
+/* winding crop ZARR Z Y X D H W OUT.u8: a region of a volume as raw u8 (for scripts/wds_parity.py) */
+static int crop_main(int argc, char **argv)
+{
+    if (argc < 10) return 2;
+    int64_t c[6];
+    for (int i = 0; i < 6; i++) c[i] = atoll(argv[3 + i]);
+    nt_arr *a = nt_arr_open(argv[2]);
+    uint8_t *b = malloc((size_t)(c[3] * c[4] * c[5]));
+    if (!a || nt_arr_read(a, c, NT_D_U8, b)) { fprintf(stderr, "winding crop: %s\n", nt_data_error()); return 1; }
+    FILE *f = fopen(argv[9], "wb");
+    const int ok = f && fwrite(b, 1, (size_t)(c[3] * c[4] * c[5]), f) == (size_t)(c[3] * c[4] * c[5]);
+    if (f) fclose(f);
+    free(b), nt_arr_close(a);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 3 && !strcmp(argv[1], "volume")) return volume_main(argc, argv);
+    if (argc >= 3 && !strcmp(argv[1], "crop")) return crop_main(argc, argv);
+    if (argc >= 3 && !strcmp(argv[1], "fit")) return fit_main(argc, argv);
+    if (argc >= 3 && !strcmp(argv[1], "subset")) return subset_main(argc, argv);
+    if (argc >= 3 && !strcmp(argv[1], "shards")) return shards_main(argc, argv);
+    if (argc >= 3 && !strcmp(argv[1], "item")) return item_main(argc, argv);
+    if (argc >= 3 && (!strcmp(argv[1], "index") || !strcmp(argv[1], "dumpsurf"))) return data_main(argc, argv);
     if (argc < 3) {
         fprintf(stderr, "usage: winding infer|train CKPT.pt [--ref DIR] [--zarr PATH --zyx Z Y X] [--weights model|ema] [--steps N] [--out DIR] [--bench N] [--save F.nwck] [--export F.pt]\n");
         return 2;
