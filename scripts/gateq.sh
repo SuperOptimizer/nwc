@@ -168,6 +168,13 @@ run() {
     while :; do
         first=$(ls "$Q/req" | sort | head -1)
         [ -n "$first" ] || break
+        # (main's gateq.sh, when it changed: a runner busy for hours would otherwise keep its own old code)
+        if git -C "$QR" fetch -q origin main 2>/dev/null && git -C "$QR" show FETCH_HEAD:scripts/gateq.sh > "$Q/runner-next.sh" 2>/dev/null &&
+            [ -s "$Q/runner-next.sh" ] && ! cmp -s "$0" "$Q/runner-next.sh"; then
+            mv "$Q/runner-next.sh" "$Q/runner-$$-next.sh"; log "runner $$: main's gateq.sh changed: restarting with it"
+            trap - EXIT; case $0 in "$Q"/runner-*.sh) rm -f "$0" ;; esac
+            exec sh "$Q/runner-$$-next.sh" run
+        fi
         k=$(field key "$first")
         ids=$(for i in $(ls "$Q/req" | sort); do [ "$(field key "$i")" = "$k" ] && echo "$i"; done | head -n "$MAXB")
         gate $ids
