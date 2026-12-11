@@ -226,6 +226,7 @@ static void pool_open(void)
 {
     static int jt_on = -1;
     if (jt_on < 0 && (jt_on = getenv("NWC_JIT_TIMES") != nullptr)) atexit(jt_dump);
+    nwc_perflint();   /* (NWC_PERFLINT sets MCC_PERF_REMARKS for the workers to inherit) */
     if (pool.n || strcmp(mcuda_backend(), "gpu")) return;
     const char *e = getenv("NWC_JIT_PROCS");
     int n = e ? atoi(e) : nwc_cpus() > 2 ? nwc_cpus() - 1 : 1;
@@ -2041,6 +2042,14 @@ static void build(jprog *p)
             if (p->k[i].kind == K_CONV && !p->k[i].dc[0])
                 for (int j = 0; j < p->nk; j++)
                     if (p->k[j].kind == K_CONVW && p->k[j].out == p->k[i].aux) p->k[j].wino = nwc_conv_pack(&p->k[i]);
+        if (nwc_perflint())   /* (the schedules as tuned) */
+            for (int i = 0; i < p->nk; i++) {
+                if (p->k[i].kind == K_CONV) nwc_conv_lint(p, i);
+                if (p->k[i].kind == K_GEMM) nwc_gemm_lint(p, i);
+                if (p->k[i].untuned)
+                    nwc_lint(p, i, "untuned", 0.05, nullptr, "a run with NWC_TUNE=1 (once a GPU and mcc: the choice is cached)",
+                             "at its default schedule: the tuner has no choice cached (NWC_TUNE=0 / cached)");
+            }
         /* in parts, each a module of its own: mcc (one core) runs on them side by side. A part ends at 64 kernels or 128 KB of
            kernel source (a fixed size, so that the parts and their place in mcc's cache do not depend on the machine) */
         const double je0 = nwc_wall();
@@ -2187,7 +2196,8 @@ int nwc_cu_split(const jprog *, const kern *);
 /* NWC_PROFILE=1: every kernel synchronised and timed; the totals per kernel print at exit */
 static int prof;
 /* each entry snapshots what the report needs: the program may be freed (nt_free_all) before the atexit dump */
-typedef struct { const jprog *p; int k; double t, mn; long n; char what[96]; double bytes, macs; int bf; const char *kn; } profent;
+typedef struct { const jprog *p; int k; double t, mn; long n; char what[96]; double bytes, macs; int bf; const char *kn; int id; } profent;
+static int profid;   /* (NWC_PERFLINT: an entry's remarks name it by id) */
 static profent *profs;
 static int nprof, capprof;
 static void prof_desc(const jprog *p, int ki, profent *e)
@@ -2219,8 +2229,10 @@ static void prof_note(const jprog *p, int k, double t)
             return;
         }
     if (nprof == capprof) profs = realloc(profs, (size_t)(capprof = capprof ? 2 * capprof : 64) * sizeof *profs);
-    profs[nprof] = (profent){.p = p, .k = k, .n = -1};
-    prof_desc(p, k, &profs[nprof++]);
+    profs[nprof] = (profent){.p = p, .k = k, .n = -1, .id = profid++};
+    prof_desc(p, k, &profs[nprof]);
+    nwc_lint_link(p, k, profs[nprof].id, profs[nprof].kn);
+    nprof++;
 }
 void nt_profile_reset(void) { nprof = 0; }   /* NWC_PROFILE: what ran so far not reported (a net's pretraining) */
 static void prof_forget(const jprog *p)   /* the program is freed: its entries stay (snapshotted) but no longer match */
@@ -2333,14 +2345,16 @@ static void prof_dump(void)
     static int done;   /* (microc's exit can run an atexit handler twice) */
     if (!nprof || done) return;
     done = 1;
-    if (!strcmp(getenv("NWC_PROFILE"), "min"))   /* NWC_PROFILE=min: each kernel's fastest run (a shared GPU), as if every run took it */
+    const char *pe = getenv("NWC_PROFILE");
+    const int show = pe && strcmp(pe, "0");   /* (NWC_PERFLINT alone: the report only, the kernels' fastest runs) */
+    if (!show || !strcmp(pe, "min"))   /* NWC_PROFILE=min: each kernel's fastest run (a shared GPU), as if every run took it */
         for (int i = 0; i < nprof; i++) profs[i].t = profs[i].mn * (double)profs[i].n;
     double tot = 0;
     for (int i = 0; i < nprof; i++) tot += profs[i].n > 0 ? profs[i].t : 0;
     for (int a = 0; a < nprof; a++)   /* largest first */
         for (int b = a + 1; b < nprof; b++)
             if (profs[b].t > profs[a].t) { const profent x = profs[a]; profs[a] = profs[b], profs[b] = x; }
-    fprintf(stderr, "nwc profile: %.1f ms in kernels\n", tot * 1e3);
+    if (show) fprintf(stderr, "nwc profile: %.1f ms in kernels\n", tot * 1e3);
     /* the device's limits: DRAM bandwidth = memory clock x 2 (DDR) x bus width; multiply-adds per second = SMs x clock x the
        per-SM rate of the instruction (dense, sm_120: bf16 / f16 mma with f32 accumulate 256 a clock, tf32 128, f32 FMA 128; fp8
        512, fp4 1024 - unused so far) */
@@ -2360,13 +2374,13 @@ static void prof_dump(void)
             if (eb && atof(eb) > 0) gbs = atof(eb);
             bw = gbs * 1e9, sms = dp.multiProcessorCount, clk = mhz * 1e6;
             for (int i = 0; i < 3; i++) rate[i] = mac_rate(i, dp.name);
-            fprintf(stderr, "  device %s (sm_%d): %.0f GB/s (spec %.0f), %.0f SMs at %.0f MHz (driver %.0f): fp8 %.1f, bf16 %.1f, tf32 / f32 %.1f TMAC/s\n",
+            if (show) fprintf(stderr, "  device %s (sm_%d): %.0f GB/s (spec %.0f), %.0f SMs at %.0f MHz (driver %.0f): fp8 %.1f, bf16 %.1f, tf32 / f32 %.1f TMAC/s\n",
                     dp.name, nwc_gpu_arch() / 10, gbs, (double)dp.memoryClockRate * 1e3 * 2 * bus / 8 / 1e9, sms, mhz, dp.clockRate / 1e3,
                     sms * clk * rate[2] / 1e12, sms * clk * rate[1] / 1e12, sms * clk * rate[0] / 1e12);
         }
     }
     const int top = getenv("NWC_PROFILE_TOP") ? atoi(getenv("NWC_PROFILE_TOP")) : 25;   /* (the kernels listed) */
-    for (int i = 0; i < nprof && i < top; i++) {
+    for (int i = 0; i < nprof; i++) {
         const char *what = profs[i].what;
         const double ms = profs[i].n > 0 ? profs[i].t * 1e3 / profs[i].n : 0.0;
         char fl[80] = "";
@@ -2375,9 +2389,20 @@ static void prof_dump(void)
             const double fm = profs[i].bytes / bw * 1e3, fc = profs[i].macs / (sms * clk * rate[bf == 2 ? 2 : bf ? 1 : 0]) * 1e3, f = fm > fc ? fm : fc;
             snprintf(fl, sizeof fl, " floor %.3f ms (%s) x%.1f", f, fm > fc ? "mem" : "mac", f > 0 ? ms / f : 0.0);
         }
-        fprintf(stderr, "  %6.1f%% %9.3f ms/run  k%-3d %s  %.1f MB %.2f GMAC%s%s%s\n", 100 * profs[i].t / tot, ms, profs[i].k, what,
-                profs[i].bytes / 1e6, profs[i].macs / 1e9, fl, profs[i].kn ? "  " : "", profs[i].kn ? profs[i].kn : "");
+        if (show && i < top)
+            fprintf(stderr, "  %6.1f%% %9.3f ms/run  k%-3d %s  %.1f MB %.2f GMAC%s%s%s\n", 100 * profs[i].t / tot, ms, profs[i].k, what,
+                    profs[i].bytes / 1e6, profs[i].macs / 1e9, fl, profs[i].kn ? "  " : "", profs[i].kn ? profs[i].kn : "");
+        if (profs[i].n > 0) {
+            double f = 0;
+            if (bw > 0) {
+                const int bf = profs[i].bf;
+                const double fm = profs[i].bytes / bw, fc = profs[i].macs / (sms * clk * rate[bf == 2 ? 2 : bf ? 1 : 0]);
+                f = fm > fc ? fm : fc;
+            }
+            nwc_lint_kernel(profs[i].id, what, profs[i].kn, profs[i].t, f, profs[i].n);
+        }
     }
+    nwc_lint_report();
     nprof = 0;   /* printed once: the cleanup's dump and the atexit one must not both print it */
 }
 
@@ -2392,8 +2417,8 @@ static void prof_init(void)
     static int pinit;
     if (!pinit) {
         pinit = 1;
-        if ((prof = getenv("NWC_PROFILE") && strcmp(getenv("NWC_PROFILE"), "0"))) atexit(prof_dump);
-        profg = prof && !strcmp(getenv("NWC_PROFILE"), "graph");
+        if ((prof = (getenv("NWC_PROFILE") && strcmp(getenv("NWC_PROFILE"), "0")) || nwc_perflint())) atexit(prof_dump);
+        profg = prof && getenv("NWC_PROFILE") && !strcmp(getenv("NWC_PROFILE"), "graph");
     }
 }
 
@@ -3142,7 +3167,11 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
     const char *fe = getenv("NWC_SCHED"), *se = getenv("NWC_SEARCH");
     if (nwc_sched_force >= 0 && !fe) return lower_build(nr, roots, kinds, targets, bk, key, h, nwc_sched_force);   /* (the joint search's) */
     if (bk != BK_GPU || fe) return lower_build(nr, roots, kinds, targets, bk, key, h, fe ? atoi(fe) : 0);
-    if (se && !strcmp(se, "0")) return lower_build(nr, roots, kinds, targets, bk, key, h, 0);
+    if (se && !strcmp(se, "0")) {
+        nwc_lint(nullptr, -1, "search-off", -1, nullptr, "NWC_SEARCH unset (searched once a step graph, cached)",
+                 "a step at schedule 0: the schedule search is off (NWC_SEARCH=0)");
+        return lower_build(nr, roots, kinds, targets, bk, key, h, 0);
+    }
     char *path = sched_path(key);
     FILE *f = tune_fresh() ? nullptr : fopen(path, "r");
     int sc = -1;
@@ -3151,7 +3180,11 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
         fclose(f);
     }
     if (sc >= 0) return free(path), lower_build(nr, roots, kinds, targets, bk, key, h, sc);
-    if (se && !strcmp(se, "cached")) return free(path), lower_build(nr, roots, kinds, targets, bk, key, h, 0);   /* (no search) */
+    if (se && !strcmp(se, "cached")) {   /* (no search) */
+        nwc_lint(nullptr, -1, "search-off", -1, nullptr, "a run with NWC_SEARCH unset (searched once a step graph, cached)",
+                 "a step at schedule 0: no schedule cached and NWC_SEARCH=cached");
+        return free(path), lower_build(nr, roots, kinds, targets, bk, key, h, 0);
+    }
     jprog *best = nwc_lower(nr, roots, kinds, targets, bk, key, 0);
     best->hash = h;
     double flops = 0;
