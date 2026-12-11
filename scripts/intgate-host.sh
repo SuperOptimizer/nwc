@@ -27,6 +27,7 @@
 #   smoke:NET       NET train 1 and infer 1 (examples/nets), exit 0, a result line, finite loss
 #   acc:winding     winding infer and a train step against their PyTorch references (WIND_REF, WIND_REFT, WIND_CKPT):
 #                   pts_r2's error, the loss's and the gradients' under ACC_MAXREL, ACC_LOSSREL, ACC_GRADREL
+#   acc:winding-untuned  the same untuned (NWC_TUNE=0 NWC_SEARCH=0): the tests' and a fresh cache's kernels
 # `job JOB SHARED=1`: the lock taken shared (intgate.sh runs jobs whose memory it knows side by side on one GPU); an agent's
 # own run under the lock (exclusive) still waits for them all
 #   cpu             scripts/lint.sh (gcc diagnostics, check only), then the suite on the CPU (MCUDA_BACKEND=cpu NWC_BACKEND=cpu)
@@ -212,14 +213,20 @@ smoke:*)
         res="$res $m $((t1 - t0)) s step_ms ${ms:-?} $st;"
     done
     [ $ok = 1 ] && echo "RESULT OK$( [ $tuned = 1 ] && echo ' tuned'):$res" || echo "RESULT FAIL$( [ $tuned = 1 ] && echo ' tuned'):$res" ;;
-acc:winding)
-    # winding against its PyTorch reference, untuned (cached picks). Infer (ref32: ct and 4 sheets at 192^3): pts_r2's max
+acc:winding|acc:winding-untuned)
+    # winding against its PyTorch reference, with the cached picks (acc:winding: as a net runs after its first time) or
+    # none (acc:winding-untuned: NWC_TUNE=0 NWC_SEARCH=0, what the tests and a fresh cache get; a031 found it drifting,
+    # 2.8e-2 to 1.4e-1, 2026-12-11). Infer (ref32: ct and 4 sheets at 192^3): pts_r2's max
     # error relative to its max under ACC_MAXREL (3e-2); good builds give 1.56e-2 on every mcc tried (rms rel 2.4e-3), and
     # mcc 0e9abf8's miscompile 1.60e-1 when every other job passed. Train (refcpu, one step against f32 torch on the CPU):
     # the loss's relative error under ACC_LOSSREL (3e-2; good 9.9e-3) and every probed gradient's rms rel under
     # ACC_GRADREL (0.3; good at most 0.13)
-    gpu_env; fixvram
-    export NWC_TUNE=cached NWC_SEARCH=cached
+    gpu_env
+    # (untuned, at the budget a950 found it miscompiles in, 7936M, ACC_VRAM: at 15104M the same build passed - a plan,
+    # not chance, 2026-12-11)
+    [ "$JOB" = acc:winding-untuned ] && [ -z "${NWC_VRAM:-}" ] && export NWC_VRAM=${ACC_VRAM:-7936M}
+    fixvram
+    if [ "$JOB" = acc:winding-untuned ]; then export NWC_TUNE=0 NWC_SEARCH=0; else export NWC_TUNE=cached NWC_SEARCH=cached; fi
     D=${WIND_REF:-/data/winding-nwc/ref32} DT=${WIND_REFT:-/data/winding-nwc/refcpu} CK=${WIND_CKPT:-/data/hfmodels/winding_surface_model/atlas.pt}
     [ -r "$D/pts_r2.f32" ] && [ -r "$DT/train_loss.f32" ] && [ -r "$CK" ] || { echo "RESULT FAIL no reference here ($D, $DT, $CK)"; exit 0; }
     num() { echo "$1" | grep -qE '^[0-9.]+(e[-+]?[0-9]+)?$' && awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 <= b + 0) }'; }   # (awk takes "nan" for 0)
@@ -237,8 +244,8 @@ acc:winding)
     [ -z "$lr" ] || num "$lr" "${ACC_LOSSREL:-3e-2}" || why="$why train loss rel $lr over ${ACC_LOSSREL:-3e-2};"
     [ -z "$lr" ] || num "${gw%% *}" "${ACC_GRADREL:-0.3}" || why="$why train ${gw#* } rms rel ${gw%% *} over ${ACC_GRADREL:-0.3};"
     w="infer $((t1 - t0)) s, train $(( $(date +%s) - t1 )) s"
-    [ -z "$why" ] && echo "RESULT OK infer pts_r2 rel $rel, train loss rel $lr, worst grad rms rel ${gw%% *} ($w)" ||
-        echo "RESULT FAIL $why a miscompile? ($w)" ;;
+    [ -z "$why" ] && echo "RESULT OK infer pts_r2 rel $rel, train loss rel $lr, worst grad rms rel ${gw%% *} ($w, NWC_VRAM=$NWC_VRAM)" ||
+        echo "RESULT FAIL $why a miscompile? ($w, NWC_VRAM=$NWC_VRAM)" ;;
 microc)
     [ -n "${MICROC:-}" ] && [ -d "$MICROC" ] || { echo "RESULT FAIL MICROC unset"; exit 1; }
     # (CUDA_VISIBLE_DEVICES unset: the cpu host's empty value hides mcuda's CPU device too, and tc5 runs on it; half the
