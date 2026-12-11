@@ -157,6 +157,7 @@ uint64_t nwc_prec_last_ssig(void);                /* tests: its site signature (
 
 enum { NWC_F_VAL = 1, NWC_F_H = 2, NWC_F_D = 4, NWC_F_R = 8 };   /* F_R: the replicas' copies equal replica 0's (dp.c) */
 /* dp.c: data parallel replicas */
+nt nwc_slice_dyn_grad(const nt_node *t, nt g);   /* graph.c: the gradient of an nt_slice_dyn */
 nt nwc_allreduce(nt g);   /* the mean over the replicas (identity with one) */
 void nwc_dp_free_node(nt_node *);
 /* mnode.c: multi-node sync data parallel: gradients get an all-reduce node even with one local replica, and the runtime

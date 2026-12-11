@@ -106,6 +106,9 @@ nt nt_pad(nt, const int64_t *lo, const int64_t *hi);  /* zeros */
 nt nt_flip(nt, unsigned axes);
 nt nt_concat(int n, const nt *ts, int axis);
 nt nt_gather(nt src, nt idx);                         /* out[i] = src.flat[idx[i]], shape of idx (I32) */
+/* a window of x of the given shape at runtime offsets off (I32 [rank], each 0 .. x's dim - shape; data, not part of the
+   graph's text: one program for every offset), differentiable to x (its gradient: zero outside the window) */
+nt nt_slice_dyn(nt x, nt off, const int64_t *shape);
 nt nt_scatter_add(nt idx, nt val, int64_t n);         /* real [n]: out[idx[i]] += val[i] */
 
 /* ---- compute ---- */

@@ -164,7 +164,10 @@ static void back(nt_node *t, nt g)
         break;
     }
     case OP_FLIP: acc(x, nt_flip(g, (unsigned)t->a[0])); break;
-    case OP_GATHER: acc(x, nt_reshape(nt_scatter_add(y, g, nwc_numel(x)), x->rank, x->shape)); break;
+    case OP_GATHER:
+        if (t->a[0] == 1 && t->in[2]) acc(x, nwc_slice_dyn_grad(t, g));   /* nt_slice_dyn */
+        else acc(x, nt_reshape(nt_scatter_add(y, g, nwc_numel(x)), x->rank, x->shape));
+        break;
     case OP_SCATTER_ADD: acc(y, nt_gather(g, x)); break;
     case OP_ALLREDUCE: acc(x, nwc_allreduce(g)); break;
     case OP_MATMUL: {

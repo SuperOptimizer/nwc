@@ -17,7 +17,7 @@
    Decoder (mega docs/plan.md, arm B v0): the tokens [480] concatenated with the stride-8 stage output [256], 1^3 to 256; at
    strides 4 2 1 a transposed 2^3 conv up, concat the stage output there, 2 x (conv3 + instance norm + LeakyReLU), widths 128 64
    32; 1^3 heads at stride 1: ink and surface logits. The up-res branch (--uphr): a 64^3 window of the stride-1 features, 2 x
-   (transposed 2^3 conv + 2 x conv3 IN LReLU) at 32 then 16 channels to 256^3, 1^3 heads: SR intensity and ink at 4x. The
+   (transposed 2^3 conv + 2 x conv3 IN LReLU) at 32 then 16 channels, the window at random offsets each step (nt_slice_dyn: one program) to 256^3, 1^3 heads: SR intensity and ink at 4x. The
    losses are stand-ins (BCE on the logits, MSE on SR) on random targets: the timing is the point.
 
      build/examples/megadv ref CKPT DIR
@@ -232,9 +232,11 @@ static nt decode(const enc_t *e, nt *s1)   /* -> heads [B][2][S][S][S]; s1: the 
     *s1 = h;
     return conv(h, "dec.head", 2, 1, 1, 0, 1);
 }
-static nt uphr(nt s1, int64_t z0)   /* a 64^3 window of the stride-1 features at (z0, z0, z0) -> heads [B][2][256]^3 */
+/* a 64^3 window of the stride-1 features at the runtime offsets zyx [3] (data: every window one program) -> heads [B][2][256]^3 */
+static nt uphr(nt s1, const int32_t *zyx)
 {
-    nt w = sl(sl(sl(s1, 2, z0, z0 + 64), 3, z0, z0 + 64), 4, z0, z0 + 64);
+    const int32_t o[5] = {0, 0, zyx[0], zyx[1], zyx[2]};
+    nt w = nt_slice_dyn(s1, nt_input(NT_I32, 1, (int64_t[]){5}, o), (int64_t[]){nt_dim(s1, 0), nt_dim(s1, 1), 64, 64, 64});
     w = dec_stage(dec_stage(w, nullptr, "up.s0", 32), nullptr, "up.s1", 16);
     return conv(w, "up.head", 2, 1, 1, 0, 1);
 }
@@ -404,13 +406,12 @@ static int bench(int argc, char **argv)
     }
     for (int64_t i = 0; i < 2 * B * n; i++) tg[i] = (uint8_t)(RNG() >> 63);
     for (int64_t i = 0; up && i < 2 * B * 256 * 256 * 256; i++) tu[i] = (uint8_t)(RNG() >> 56);
-#undef RNG
     nt_step_begin();   /* (every parameter exists before the checkpoint loads and the optimiser starts) */
     {
         enc_t e = encode(nt_input(NT_U8, 5, sh, ct[0]), nt_input(NT_F32, 2, (int64_t[]){B, 4}, nrm[0]), from);
         nt s1, hd = decode(&e, &s1);
         (void)hd;
-        if (up) (void)uphr(s1, S / 2 - 32);
+        if (up) (void)uphr(s1, (int32_t[]){0, 0, 0});
     }
     nt_step_end();
     if (load(ckpt)) return 1;
@@ -442,7 +443,8 @@ static int bench(int argc, char **argv)
         else {
             nt l = bce(hd, nt_cast(nt_input_ref(NT_U8, 5, th, tg), NT_F32));
             if (up) {
-                nt uo = uphr(s1, S / 2 - 32), t = nt_cast(nt_input_ref(NT_U8, 5, uh, tu), NT_F32);
+                const int32_t zyx[3] = {(int32_t)(RNG() % (uint64_t)(S - 63)), (int32_t)(RNG() % (uint64_t)(S - 63)), (int32_t)(RNG() % (uint64_t)(S - 63))};
+                nt uo = uphr(s1, zyx), t = nt_cast(nt_input_ref(NT_U8, 5, uh, tu), NT_F32);
                 l = nt_add(l, nt_add(nt_mse(sl(uo, 1, 0, 1), nt_muls(sl(t, 1, 0, 1), 1.0 / 255)), bce(sl(uo, 1, 1, 2), nt_cast(nt_gt(sl(t, 1, 1, 2), nt_const(127)), NT_F32))));
             }
             nt g[1024];
@@ -461,6 +463,7 @@ static int bench(int argc, char **argv)
         for (int j = i + 1; j < steps + warm; j++)
             if (ts[j] < ts[i]) { const double t = ts[i]; ts[i] = ts[j], ts[j] = t; }
     const double med = ts[warm + steps / 2], mvox = (double)(B * n) / (med * 1e-3) / 1e6;
+#undef RNG
     printf("megadv bench %s B %lld side %lld%s: params %.1fM (trained %.1fM) step ms min %.1f med %.1f mean %.1f  %.2f Mvox/s",
            tr, (long long)B, (long long)S, up ? " +uphr" : "", (double)np / 1e6, infer ? 0.0 : (double)nptr / 1e6, mn, med, wall, mvox);
     if (infer) printf("  volume (50%% overlap) %.2f Mvox/s", mvox / 8);
