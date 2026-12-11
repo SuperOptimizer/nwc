@@ -328,7 +328,12 @@ int nwc_attn_simt(const kern *);                                /* the f32 tiled
 int nwc_attn_fa2(int64_t Sk, int64_t D, int64_t Dv);                       /* the backward with rowsum(dO o) an input, dq by atomics */
 int nwc_attn_zero(const kern *);                                /* its mode: 2 float atomics (its output zeroed before it), 3 fixed point */
 int nwc_attn_fixed(const kern *);                               /* the backward v3: k<i>_p, k<i>, k<i>_f on k->part (attn_cu.c emit_bwd3) */
-size_t nwc_attn_part_bytes(const kern *, size_t *zb);           /* its scratch bytes, the first zb of them cleared */
+size_t nwc_attn_part_bytes(const kern *, size_t *zb);
+/* staging helpers (emit.c), for the GEMM and conv emitters: a 16-byte cp.async (bytes read of it, the rest zeros), the
+   commit / wait (pending >= 0: wait_group pending), an ldmatrix x4 (trans: .trans) at base + off; b an emitter's sbuf */
+void nwc_cu_cpasync(void *b, const char *dst, const char *src, const char *bytes, const char *ind);
+void nwc_cu_cpasync_wait(void *b, int commit, int pending, const char *ind);
+void nwc_cu_ldsm4(void *b, int trans, const char *r0, const char *r1, const char *r2, const char *r3, const char *base, int off, const char *ind);           /* its scratch bytes, the first zb of them cleared */
 void nwc_attn_prep_grid(const kern *, unsigned g[3]);           /* k<i>_p's grid (256 threads a block) */
 int nwc_attn_f8(const kern *);                                  /* the fp8 forward kernel */
 char *nwc_emit_cu_attn(const jprog *, int ki);
