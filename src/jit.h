@@ -85,6 +85,8 @@ typedef struct {
     int64_t dph[9];
     int bd;                           /* CONV forward form: a data gradient (the profile's name) */
     int fast;                         /* MAP (GPU, no reduction): the domain variable + 1 consecutive threads step along (0: the last) */
+    int fastf;                        /* MAP (GPU, a short reduction a thread): with fast, consecutive threads step along fastf of
+                                         that variable's values, then the others (x fastest), then its fastf-groups (lower.c cl_fast) */
     int rperm;                        /* MAP, one reduction axis of extent R (GPU block reduction): its index q taken in the order
                                          (q % F) (R / F) + q / F, F = rperm (0: q), so consecutive threads read adjacent bytes of a
                                          channels-last operand whose channels are the axis' outer factor (a group norm's sums) */

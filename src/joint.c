@@ -89,7 +89,7 @@ static uint64_t ksig(const jprog *p, const kern *k)
     for (int d = 0; d < 16; d++) MIX(k->dc[d]);
     for (int d = 0; d < 9; d++) MIX(k->dph[d]);
     MIX(k->dfma), MIX(k->dw), MIX(k->wino), MIX(k->nxo), MIX(k->nst), MIX(k->dmx), MIX(k->w8), MIX(k->dsp), MIX(k->qo);
-    MIX(!!k->qseed), MIX(!!k->sqseed), MIX(!!k->sxl), MIX(!!k->msk), MIX(k->s2d), MIX(k->rbf), MIX(k->fast), MIX(k->rperm);
+    MIX(!!k->qseed), MIX(!!k->sqseed), MIX(!!k->sxl), MIX(!!k->msk), MIX(k->s2d), MIX(k->rbf), MIX(k->fast), MIX(k->rperm), MIX(k->fastf);
     MIX((int64_t)k->rbytes), MIX((int64_t)k->rmacs);
     const jslot *o = &p->slot[k->out];
     MIX(o->dt), MIX(o->cl), MIX(o->numel);

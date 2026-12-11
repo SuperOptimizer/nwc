@@ -1390,7 +1390,10 @@ int nwc_cu_split(const jprog *p, const kern *k)
 static void unravel_i32(sbuf *b, const kern *k, int64_t total, int f, int ind)
 {
     int64_t s = 1;
-    if (f >= 0) {
+    if (f >= 0 && k->fastf > 1) {   /* (lower.c cl_fast: fastf of v_f, the others, then v_f's groups) */
+        sb(b, "%*sconst int f_ = (int)%s;\n", ind, "", umod("(unsigned)p", k->fastf));
+        s = k->fastf;
+    } else if (f >= 0) {
         sb(b, "%*sconst int v%d = (int)%s;\n", ind, "", f, umod("(unsigned)p", k->shape[f]));
         s = k->shape[f];
     }
@@ -1401,6 +1404,8 @@ static void unravel_i32(sbuf *b, const kern *k, int64_t total, int f, int ind)
         else sb(b, "%*sconst int v%d = (int)%s;\n", ind, "", d, umod(udiv("(unsigned)p", s), k->shape[d]));
         s *= k->shape[d];
     }
+    if (f >= 0 && k->fastf > 1)
+        sb(b, "%*sconst int v%d = (int)%s * %d + f_;\n", ind, "", f, s * (k->shape[f] / k->fastf) == total ? udiv("(unsigned)p", s) : umod(udiv("(unsigned)p", s), k->shape[f] / k->fastf), k->fastf);
 }
 /* an elementwise map unrolled 4 times (emit_cu_kernel; NWC_NO_MAP_UNROLL=1: not) */
 int nwc_cu_unrolled(const kern *k)
@@ -1794,7 +1799,7 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
     }
     /* 32-bit indices where they fit (64-bit division by a constant is a multi-word multiply on the GPU) */
     const int i32 = total < (1ll << 30) && !getenv("NWC_MAP_I64");
-    const int f32 = k->fast && k->redop == R_NONE && k->kind == K_MAP ? k->fast - 1 : -1;
+    const int f32 = k->fast && (k->redop == R_NONE || k->fastf) && k->kind == K_MAP ? k->fast - 1 : -1;
     /* an elementwise map of a large domain: a thread 4 elements a grid stride apart, all 4 values computed before any store
        (their loads in flight together: one load a thread at a time left a streaming map at half the bandwidth) */
     if (nwc_cu_unrolled(k)) {
