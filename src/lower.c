@@ -2352,6 +2352,175 @@ static void order_check(const jprog *p)
     }
     free(fw);
 }
+/* ---- a scatter's exact sums in chunks ----
+   A GPU scatter (a gather's gradient) adds into 24 bytes of 128-bit fixed point a target (emit.c), the whole output's at once:
+   6x the output, live at the backward's peak. The full winding net's training at 192^3: one [1,32,192^3] scatter's 5.4 GB of its
+   37.5 GB live peak. Over NWC_MEM_SCATTER_MB (default 256; 0: never) of scratch it runs in chunks of targets, each a kernel
+   adding the sources whose target falls in its range and finishing those (the sources evaluated once a chunk), each chunk's
+   scratch its own slot: the planner shares their bytes, one chunk's live at a time. The sums are the same integers. */
+static int scatter_exact(const kern *k)
+{
+    const char *e = getenv("NWC_SCATTER_ATOMIC");
+    return !(e && strcmp(e, "0")) && k->hm <= 1;
+}
+static void scatter_chunks(jprog *p)
+{
+    const char *e = getenv("NWC_MEM_SCATTER_MB");
+    const double lim = (e ? atof(e) : 256) * 1e6;
+    if (lim <= 0) return;
+    int nk2 = 0;
+    for (int i = 0; i < p->nk; i++) {
+        const kern *k = &p->k[i];
+        const int64_t n = p->slot[k->out].numel;
+        nk2 += k->kind == K_SCATTER && scatter_exact(k) && 24.0 * (double)n > lim ? (int)((24.0 * (double)n + lim - 1) / lim) + 1 : 1;
+    }
+    if (nk2 == p->nk) return;
+    kern *K = calloc((size_t)nk2 + 1, sizeof *K);
+    int w = 0;
+    for (int i = 0; i < p->nk; i++) {
+        kern *k = &p->k[i];
+        const int64_t n = p->slot[k->out].numel;
+        if (!(k->kind == K_SCATTER && scatter_exact(k) && 24.0 * (double)n > lim)) { K[w++] = *k; continue; }
+        const int nc = (int)((24.0 * (double)n + lim - 1) / lim);
+        const int64_t step = (n + nc - 1) / nc;
+        int64_t dn = 1;
+        for (int d = 0; d < k->rank; d++) dn *= k->shape[d];
+        /* (sources few against the scratch (8 bytes each under the chunk's): their values and targets evaluated once, a map
+           storing them, each chunk reading them back. Winding's at 128^3, 7 chunks each evaluating the sources: +18 ms a step) */
+        const char *pe = getenv("NWC_MEM_SCATTER_PRE");
+        const int pre = !(pe && !strcmp(pe, "0")) && 8.0 * (double)dn <= lim && n < ((int64_t)1 << 31) && k->rank <= NT_MAXDIM;
+        int vs = -1, is = -1;
+        if (pre) {
+            vs = new_slot(p, NT_F32, dn), is = new_slot(p, NT_I32, dn);
+            kern m = *k;
+            x_clone(&m.p, &k->p);
+            m.kind = K_MAP, m.out = vs, m.aux = -1, m.nxo = 1, m.xo[0] = is, m.xr[0] = k->aux, m.part = 0;
+            m.lop = k->lop ? strdup(k->lop) : nullptr;
+            m.rbytes = k->rbytes - 4.0 * (double)n + 8.0 * (double)dn;
+            K[w++] = m;
+        }
+        for (int c = 0; c < nc; c++) {
+            kern q = *k;
+            if (pre) {   /* (a pool of its own: the value and the target loaded at the domain's flat index) */
+                if (c) q.lop = k->lop ? strdup(k->lop) : nullptr;
+                else x_free(&k->p);
+                q.p = (xpool){0};
+                memcpy(q.p.vext, k->p.vext, sizeof q.p.vext);
+                q.p.prog = p;
+                int f = x_ci(&q.p, 0);
+                for (int d = 0; d < q.rank; d++) f = x_bin(&q.p, B_ADD, x_bin(&q.p, B_MUL, f, x_ci(&q.p, q.shape[d])), x_var(&q.p, d));
+                q.root = x_load(&q.p, vs, f), q.aux = x_load(&q.p, is, f);
+                q.rbytes = 8.0 * (double)dn + 4.0 * (double)n / nc;
+            } else {
+                if (c) x_clone(&q.p, &k->p), q.lop = k->lop ? strdup(k->lop) : nullptr;
+                q.rbytes = k->rbytes / nc + (double)n / nc * 4;   /* (roofline: the sources each chunk, its share of the targets) */
+            }
+            q.slo = (int64_t)c * step, q.sn = n - q.slo < step ? n - q.slo : step;
+            K[w++] = q;
+        }
+    }
+    free(p->k);
+    p->k = K, p->nk = w;
+}
+
+/* ---- assignments in place ----
+   An assignment's value (nt_assign: the optimiser's new parameter and moments) was a temporary kept in the arena to the end of
+   the step and then copied over the parameter: AdamW's three per parameter, 12 bytes a parameter of arena at the step's end and
+   as many bytes copied. Its writer stores it into the parameter itself instead when that is the same: a map without a
+   reduction, row-major, of the parameter's f32 elements, the last kernel to read the parameter, and reading it (if at all)
+   only at the element it writes (checked by evaluating each load's index at the domain's corners and at pseudo-random points:
+   the indices are affine in the variables, or divisions and remainders of them). Kernels after it read the new value where
+   they read the assignment's temporary; the root names the parameter's slot, so the runtime copies nothing (jit.c dstp). Not
+   for data-parallel steps, nor a parameter that is also an output or read. Timed runs (the schedule search, joint.c's
+   calibration) bind such a parameter to a scratch copy (jslot wr). NWC_MEM_INPLACE=0: not */
+int nwc_mem_inplace_last;   /* (tests: the assignments the last program makes in place) */
+static uint64_t ip_rng(uint64_t *s)
+{
+    uint64_t z = (*s += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull, z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+static int ip_same_index(const kern *k, int ps)
+{
+    uint64_t seed = 12345;
+    for (int t = 0; t < 40; t++) {
+        int64_t var[NT_MAXDIM + 8] = {0}, flat = 0;
+        for (int d = 0; d < k->rank; d++) {
+            const int64_t n = k->shape[d];
+            var[d] = t == 0 ? 0 : t == 1 ? n - 1 : t < 2 + k->rank ? (d == t - 2 ? n - 1 : 0) : (int64_t)(ip_rng(&seed) % (uint64_t)n);
+            flat = flat * n + var[d];
+        }
+        for (int e = 0; e < k->p.n; e++) {
+            const xn *x = &k->p.x[e];
+            if (x->k != X_LOAD || x->a != ps) continue;
+            int ok = 1;
+            if (ieval(&k->p, x->b, var, &ok) != flat || !ok) return 0;
+        }
+    }
+    return 1;
+}
+static void assign_inplace(jprog *p)
+{
+    const char *e = getenv("NWC_MEM_INPLACE");
+    nwc_mem_inplace_last = 0;
+    if ((e && !strcmp(e, "0")) || p->nrep > 1) return;
+    const int nk = p->nk;
+    int *map = malloc(sizeof *map * (size_t)(p->nslot + 1)), done = 0;
+    for (int s = 0; s < p->nslot; s++) map[s] = -1;
+    for (int r = 0; r < p->nroot; r++) {
+        jroot *ro = &p->root[r];
+        const int rs = ro->slot;
+        const jslot *q = &p->slot[rs];
+        if (ro->kind != 1 || !ro->target || q->kind != SB_TEMP || q->dt != NT_F32 || q->cl || q->numel != nwc_numel(ro->target)) continue;
+        int ps = -1;
+        for (int s = 0; s < p->nslot && ps < 0; s++)
+            if (p->slot[s].kind == SB_PARAM && p->slot[s].node == ro->target && !p->slot[s].wr) ps = s;
+        if (ps < 0 || p->slot[ps].numel != q->numel) continue;
+        int ok = 1;
+        for (int j = 0; j < p->nroot && ok; j++) ok = j == r || (p->root[j].slot != ps && p->root[j].slot != rs);
+        int w = -1, nw = 0;
+        for (int i = 0; i < nk && ok; i++)
+            if (kouts(&p->k[i], rs)) w = i, nw++;
+        if (!ok || nw != 1) continue;
+        const kern *k = &p->k[w];
+        int64_t dn = 1;
+        for (int d = 0; d < k->rank; d++) dn *= k->shape[d];
+        if (k->kind != K_MAP || k->redop != R_NONE || k->nred || k->part || k->wpart || k->nst || k->hm > 1 || k->ar || k->dw || dn != q->numel) continue;
+        for (int i = 0; i < nk && ok; i++) {
+            int sl[256];
+            const int n = nwc_kslots(p, &p->k[i], sl);
+            for (int j = 0; j < n && ok; j++) {
+                if (sl[j] == ps) ok = i < w || (i == w && ip_same_index(k, ps));
+                if (sl[j] == rs) ok = i >= w && p->k[i].kind == K_MAP && p->k[i].hm <= 1;
+            }
+        }
+        if (!ok) continue;
+        map[rs] = ps, ro->slot = ps, p->slot[ps].wr = 1, done++;
+    }
+    if (done)
+        for (int i = 0; i < nk; i++) {
+            kern *k = &p->k[i];
+            int sl[256], any = 0;
+            const int n = nwc_kslots(p, k, sl);
+            for (int j = 0; j < n; j++) any |= map[sl[j]] >= 0;
+            if (!any) continue;
+            xpool q = {0};   /* (the pool rebuilt, as plan.c remap_pool: nodes are looked up by their contents) */
+            memcpy(q.vext, k->p.vext, sizeof q.vext);
+            q.prog = k->p.prog;
+            for (int a = 0; a < k->p.n; a++) {
+                xn x = k->p.x[a];
+                if (x.k == X_LOAD && map[x.a] >= 0) x.a = map[x.a];
+                if (x_node(&q, x) != a) nwc_fail("assign_inplace: a kernel's expressions do not copy");
+            }
+            x_free(&k->p);
+            k->p = q;
+            if (map[k->out] >= 0) k->out = map[k->out];
+            for (int j = 0; j < k->nxo; j++)
+                if (map[k->xo[j]] >= 0) k->xo[j] = map[k->xo[j]];
+        }
+    nwc_mem_inplace_last = done;
+    free(map);
+}
 /* sibling channel reductions (emit.c nwc_cu_chred: a norm's backward sums dy, dy x^ of the same recomputed dy; a bias gradient
    with them) are one kernel: the later one's value another output (kern xo, xr) of the earlier, moved up to it when nothing
    between them writes what it reads or touches its output. Each was compute bound on recomputing the same operand (a stored
@@ -2889,7 +3058,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             if (p->nk == nk0 + 1 && p->k[nk0].dw == 2) dw_partials(&L, nk0);
             for (int j = nk0, n1 = p->nk; j < n1; j++)
                 if (p->k[j].kind == K_CONV && p->k[j].dc[0]) conv_partials(&L, j);
-            if (nwc_perflint()) {
+            if (nwc_perflint() || nwc_mem_report()) {
                 char op[256];
                 const nt_node *on = L.ep[b] > 0 ? L.g.list[L.ep[b] - 1] : L.g.list[b];   /* (a conv's epilogue: the conv) */
                 if (on->op == OP_QUANT && on->in[0]->op >= OP_CONV && on->in[0]->op <= OP_CONV_BWD_WEIGHT) on = on->in[0];   /* (its stored format) */
@@ -2902,6 +3071,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     if (backend == BK_GPU) redfuse(p);
     if (backend == BK_GPU)
         for (int i = 0; i < p->nk; i++) tmap_split(p, &p->k[i]);
+    if (backend == BK_GPU) scatter_chunks(p);
     if (backend == BK_GPU)   /* a block reduction split over S blocks: their partial sums and counters, summed in a fixed order (emit.c) */
         for (int i = 0; i < p->nk; i++) {
             kern *k = &p->k[i];
@@ -2915,8 +3085,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
                 continue;
             }
             if (k->kind == K_SCATTER) {   /* exact sums (emit.c): 128-bit fixed point + a float for the rest, an output each */
-                const char *e = getenv("NWC_SCATTER_ATOMIC");
-                if (!(e && strcmp(e, "0")) && k->hm <= 1) k->part = new_slot(p, NT_F32, 6 * p->slot[k->out].numel) + 1;
+                if (scatter_exact(k)) k->part = new_slot(p, NT_F32, 6 * (k->sn ? k->sn : p->slot[k->out].numel)) + 1;
                 continue;
             }
             const int S = k->kind == K_MAP && p->slot[k->out].dt == NT_F32 ? nwc_cu_split(p, k) : 1;
@@ -2935,6 +3104,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         }
     p->root = calloc((size_t)nr, sizeof *p->root), p->nroot = nr;
     for (int i = 0; i < nr; i++) p->root[i] = (jroot){L.slot[roots[i]->lix - 1], kinds[i], targets ? targets[i] : nullptr};
+    assign_inplace(p);
     if (backend == BK_GPU) hfuse(p);
     order_check(p);
     if (L.matw && L.epw) {   /* NWC_PERFLINT: fusions blocked (after redfuse and hfuse moved the kernels: found by their node, kern lid) */
