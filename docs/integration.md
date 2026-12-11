@@ -83,11 +83,19 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
   merge whose tree a full gate passed passes at once; a gate whose waiters were all killed is stopped. `scripts/gateq.sh
   list` shows the queue; `GATEQ=0` (or `INTGATE_DIRECT=1`) runs the gate directly. A `pod:auto` gate whose pods
   cannot be rented (the gate pods' budget) queues as well. `/data/nwc-gateq/gpus` holds the local GPUs the gates use
-  (gpu0) and `/data/nwc-gateq/pods` the pods each adds (2). A queue GPU's lock is `/tmp/intgate-q-gpuN.lock`, and the
-  old one, `/tmp/intgate-gpuN.lock`, is held for good (`gateq.sh hold`, one process per listed GPU), so an intgate.sh from
-  an old or foreign checkout (no queue, only the old lock) finds gpu0 busy instead of gating outside the queue (2026-12-11:
-  one from /data/perf-repo did). While the runner lives it also holds gpu0's new owner file, so a direct gate
-  (INTGATE_DIRECT=1) waits for gpu0 instead of taking it between batches.
+  (gpu0) and `/data/nwc-gateq/pods` the pods each adds (2). A queue GPU's lock is `/tmp/intgate-q-gpuN.lock`; the old
+  one, `/tmp/intgate-gpuN.lock` (the agents' gpurun.sh lock), is held for the queue while a gate is queued or running
+  (`gateq.sh hold`: a holder per listed GPU, which waits for the agents' jobs already on it, stops any past
+  `GATEQ_GPU0_CAP` seconds (1800) from its start, and gives the GPU back once the queue has been empty for 30 s), so an
+  intgate.sh from an old or foreign checkout (no queue, only the old lock) finds gpu0 busy instead of gating outside the
+  queue (2026-12-11: one from /data/perf-repo did), and the runner starts a batch only once the holder has it. While the
+  runner lives it also holds gpu0's new owner file, so a direct gate (INTGATE_DIRECT=1) waits for gpu0 instead of taking
+  it between batches.
+  Batches: every queued request that shares a compiler and options is one gate (up to `GATEQ_MAX`, 6); a request that
+  arrives while a gate runs joins the next. One that merges with main but conflicts with a batch-mate waits for the next
+  batch (once, then first in it); one that does not merge with main fails at once. A landing commit gated again because
+  main moved is merged onto the newest main (2026-12-11: 845a3730, gated alone twice, passed on its cached tree and
+  never landed).
 - **Submitting (keep the queue short):**
   - Batch your own finished changes into one branch per submission.
   - Don't submit a branch that another of your queued branches already contains: withdraw the older request
@@ -98,11 +106,16 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
     FAIL verdict naming it (write `res/ID`, then remove `req/ID`): their waiters exit, to resubmit after the fix.
   - Keep a microc change and its nwc side together in one mcc bump, so that no branch gates alone on a different mcc
     than README's. (2026-12-11: three of one agent's branches, each containing the one before, queued separately.)
-- **GPU use on forlindesk2:** gpu0 is the gates' alone. Agents' own runs (timing, profiles, surveys, tests) take
-  `sh scripts/gpurun.sh CMD...` on gpu1 (a dry run first, MCUDA_DRY: its kernels compiled into the cache outside the
-  lock; then CMD under `/tmp/intgate-gpu1.lock`, CUDA_VISIBLE_DEVICES=1, with nothing left to compile), or a pod. 2026-12-11: a gate (2240 s of jobs) took
-  57 min, 20 of them waiting for gpu0 and never getting gpu1 behind five agents' runs. Nine gates queueing on two GPUs while
-  both sat idle (2026-12-10) are the reason.
+- **GPU use on forlindesk2:** correctness goes through the gate - every test mode, the smokes, acc:winding and
+  acc:winding-untuned run there, so an agent's own --ref, det or test runs before a gate are duplicate work: once CPU
+  tests pass, submit (the queue batches and bisects). Agents' own GPU runs are timing A/Bs and profiles:
+  `sh scripts/gpurun.sh CMD...` (a dry run first, MCUDA_DRY: its kernels compiled into the cache outside the lock; then
+  CMD under the GPU's lock with nothing left to compile). `-g any` (the default) takes whichever of gpu0 and gpu1 frees
+  first, waiters first come first served; gpu0 only while no gate is queued or running, and a job on gpu0 is stopped
+  (exit 143, its output says so) once it has run 30 min and a gate is waiting: a longer job passes `-g 1`, or `-e SECONDS`
+  to keep off gpu0. A timing run has its GPU alone; `-c` marks a run whose result does not depend on timing: such runs
+  share a GPU (never with a timing run) within its memory, each with its NWC_VRAM (default 4096M). `sh scripts/gpuq.sh`
+  shows both GPUs: holders, shared jobs, waiters. 2026-12-11: gpu1 had 9 waiters while gpu0 sat idle between gates.
 - **Output:** `WORK/time.log` (`step|host|start|end|exit|note`, epoch s: prep, seeding, build, every job),
   `WORK/jobs/<job>.out`, the logs on the host (`out/<job>/`), and `WORK/summary.txt`: every job's host, result, wall and
   predicted seconds, each host's busy and idle time, the wall time, PASS / FAIL. Exit 0 on PASS.

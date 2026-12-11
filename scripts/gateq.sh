@@ -40,17 +40,23 @@ WARMG=${INTGATE_WARM:-/data/nwc-warm}.gated
 ONMAIN= MMAIN=   # (mccmain's; parse reads them, also before any mccmain: set -u)
 
 log() { echo "gateq $(date +%H:%M:%S): $*"; }
+queued() { [ -n "$(ls -A "$Q/req" 2>/dev/null)" ]; }   # (a gate queued or running)
 
-# ---- hold: the old lock of each queue GPU held (see above). Not while a run of an older intgate.sh owns it (a holder
-# taking it between that run's jobs would stall it): tried again at the next call ----
+# ---- hold: the old lock of each queue GPU held while a gate is queued or running (see above). Not while a run of an
+# older intgate.sh owns it (a holder taking it between that run's jobs would stall it): tried again at the next call ----
 hold() {
     [ -w "$Q" ] || return 0
     (
         flock -w 30 7 || exit 0
         for g in $(cat "$Q/gpus" 2>/dev/null); do
             p=$(cat "$Q/hold-$g" 2>/dev/null)
-            [ -n "$p" ] && grep -qs gateq-hold "/proc/$p/cmdline" && continue
-            L=/tmp/intgate-$g.lock
+            if [ -n "$p" ] && grep -qs gateq-hold "/proc/$p/cmdline"; then
+                # (a holder from before gpu sharing - flock's, held for good - started by an old checkout's submit: its
+                # process group stopped once the queue is empty, so gpu0 goes back to the agents)
+                [ "$(tr '\0' '\n' < "/proc/$p/cmdline" | head -1)" = flock ] && ! queued && kill -TERM "-$p" 2>/dev/null
+                continue
+            fi
+            L=${GPURUN_DIR:-/tmp}/intgate-$g.lock
             o=$(cat "$L.owner" 2>/dev/null)
             case $o in
             ""|"the gate queue"*) ;;
@@ -59,13 +65,50 @@ hold() {
                 [ -n "$s" ] && ! grep -qs '^hold()' "$s" && continue ;;
             *) grep -qs intgate "/proc/${o##*-}/cmdline" && continue ;;
             esac
-            # (busy: the holder exits, and the next call tries again)
-            nohup setsid flock -n "$L" sh -c 'echo "the gate queue ($2: gate from a checkout merged with origin/main)" > "$1.owner"
-                while grep -qsw "$2" "$3/gpus"; do sleep 10; done; : > "$1.owner"' gateq-hold "$L" "$g" "$Q" \
-                < /dev/null > /dev/null 2>&1 7>&- 8>&- 9>&- &
+            # (the holder waits for gpu0's agent jobs - stopping one past its cap - and holds the lock while a gate is queued)
+            queued || continue
+            # (gateq-hold: its name for an older checkout's hold(), which then starts none of its own)
+            nohup setsid sh "$0" holder "$L" "$g" gateq-hold < /dev/null > /dev/null 2>&1 7>&- 8>&- 9>&- &
             echo $! > "$Q/hold-$g"
         done
     ) 7> "$Q/hold.lock"
+}
+
+# holder LOCK GPU: the holder's process. It takes LOCK (-x) once the jobs on it are done - agents' scripts/gpurun.sh jobs,
+# which take no queue GPU while a request is queued, so a gate waits only for those already running - stopping each one
+# past GATEQ_GPU0_CAP seconds (1800) from its start (its process group, recorded in /tmp/gpurun-jobs/gpuN-PGID; .killed
+# tells its gpurun why); then holds LOCK until the queue has been empty for 30 s, and gives the GPU back to the agents
+holder() {
+    L=$1 g=$2 cap=${GATEQ_GPU0_CAP:-1800} n=${2#gpu} JD=${GPURUN_DIR:-/tmp}/gpurun-jobs
+    exec 8> "$L"
+    until flock -x -n 8; do
+        queued || exit 0
+        now=$(date +%s)
+        for j in $(ls "$JD" 2>/dev/null | grep "^gpu$n-[0-9]*$"); do
+            pg=${j##*-}; read -r js _ < "$JD/$j" 2>/dev/null || continue
+            [ $((now - ${js:-now})) -ge "$cap" ] && [ ! -f "$JD/$j.killed" ] && kill -0 "-$pg" 2>/dev/null || continue
+            echo "at $(date +%H:%M:%S), after $((now - js)) s" > "$JD/$j.killed"
+            kill -TERM "-$pg" 2>/dev/null
+            ( sleep 30; kill -KILL "-$pg" 2>/dev/null ) &
+        done
+        sleep 5
+    done
+    echo "the gate queue ($g: gate from a checkout merged with origin/main)" > "$L.owner"
+    e=0
+    while grep -qsw "$g" "$Q/gpus" && [ $e -lt 3 ]; do queued && e=0 || e=$((e + 1)); sleep 10; done
+    : > "$L.owner"
+}
+# held: wait until each queue GPU's holder has its lock (the jobs on it done), before a batch's gate takes it
+held() {
+    s=$(date +%s) said=
+    for g in $(cat "$Q/gpus" 2>/dev/null); do
+        until p=$(cat "$Q/hold-$g" 2>/dev/null) && grep -qs gateq "/proc/$p/cmdline" && case $(cat "${GPURUN_DIR:-/tmp}/intgate-$g.lock.owner" 2>/dev/null) in "the gate queue"*) true ;; *) false ;; esac; do
+            queued || return 0
+            [ -n "$said" ] || { log "waiting for the agents' jobs on $g (sh scripts/gpuq.sh)"; said=1; }
+            sleep 5; hold
+        done
+    done
+    [ -z "$said" ] || log "the queue's GPUs held after $(($(date +%s) - s)) s"
 }
 
 # ---- submit ARGS: queue a gate, wait for its verdict ----
@@ -174,7 +217,9 @@ gate() {   # ID...: gate them as one, bisecting a failure
     set -- $(for i in "$@"; do [ -f "$Q/req/$i" ] && echo "$i"; done)
     [ $# -gt 0 ] || return 0
     git -C "$QR" reset -q --hard && git -C "$QR" clean -qfdx
-    if [ $# = 1 ]; then
+    # (a landing commit gated again, landtry: merged onto the newest main - alone it would be the same tree again, and its
+    # verdict "passed a full gate already" without landing: 845a3730, 2026-12-11)
+    if [ $# = 1 ] && [ -z "$(field landtry "$1")" ]; then
         M=$(field sha "$1") what="$(echo "$M" | cut -c1-8) alone"
         git -C "$QR" checkout -q --detach "$M"
     else
@@ -183,7 +228,13 @@ gate() {   # ID...: gate them as one, bisecting a failure
             s=$(field sha "$i")
             if git -C "$QR" -c user.name=gateq -c user.email=gateq@localhost merge -q --no-edit "$s" > /dev/null 2>&1; then echo "$i"
             else git -C "$QR" merge --abort 2>/dev/null; git -C "$QR" reset -q --hard
-                 verdict "$i" FAIL "does not merge with origin/main and the commits queued before it: merge origin/main and gate again" >&2; fi
+                 # (one that merges with main but not with a batch-mate waits for the next batch, once - the batch goes on
+                 # without it; one that does not merge with main fails now)
+                 if git -C "$QR" merge-tree --write-tree "$base" "$s" > /dev/null 2>&1 && [ -z "$(field deferred "$i")" ]; then
+                     echo "deferred 1" >> "$Q/req/$i"
+                     log "$(echo "$s" | cut -c1-8) conflicts with a batch-mate (not with main): left for the next batch" >&2
+                 else verdict "$i" FAIL "does not merge with origin/main$([ -n "$(field deferred "$i")" ] && echo " and the commits queued before it, twice"): merge origin/main and gate again" >&2; fi
+            fi
         done)
         [ $# -gt 0 ] || return 0
         M=$(git -C "$QR" rev-parse HEAD)
@@ -197,7 +248,11 @@ gate() {   # ID...: gate them as one, bisecting a failure
     mi=$(field args "$1" | sed -n 's/.*-m \([^ ]*\).*/\1/p'); mi=$(cksum < "$(readlink -f "$mi")" 2>/dev/null | cut -d' ' -f1)
     if awk -v t="$(git -C "$QR" rev-parse "$M^{tree}")" -v i="$mi" '$1 == t && $4 == i { f = 1 } END { exit !f }' "$WARMG" 2>/dev/null; then
         log "$what: its tree passed a full gate already (this mcc)"
-        for i in "$@"; do verdict "$i" PASS "(as $what: this tree passed a full gate already)"; done; return
+        REGATE=
+        landreq "$base" "$M" "$what (its tree passed a full gate already)" "$@"
+        for i in "$@"; do [ "$(field land "$i")" = 1 ] || verdict "$i" PASS "(as $what: this tree passed a full gate already)"; done
+        [ -z "$REGATE" ] || gate $REGATE
+        return
     fi
     b=$(date +%m%d%H%M%S)-$$ lg=$Q/log/batch-$(date +%m%d%H%M%S)-$(echo "$M" | cut -c1-8).log
     [ $# = 1 ] && [ -n "$w" ] && wa="-w $w" || wa=
@@ -383,6 +438,7 @@ nextbatch() {
     mccmain
     for i in $(ls "$Q/req" | sort); do parse "$i"; u=0; case " $P_REST " in *" -U "*) u=2; coldmcc "$i" && u=0 ;; *) u=1 ;; esac
         grep -q '^front 1$' "$Q/req/$i" && u=-1   # (GATEQ_FRONT=1: a fix to the gate itself, ahead of everything)
+        [ $u = 1 ] && grep -q '^deferred 1$' "$Q/req/$i" && u=0   # (one a batch-mate's conflict left out: next, first in its batch)
         echo "$u $i $(gkey "$i" | tr ' ' '\001')"; done |
         sort -k1,1n -k2,2n | awk -v max="$MAXB" 'NR == 1 { k = $3 } $3 == k && n < max { print $2; n++ }'
 }
@@ -440,6 +496,7 @@ run() {
         fi
         supersede
         podsweep
+        held
         gate $(nextbatch)
     done
     podsweep   # (also when the queue empties: a gate stopped last left its pods with no batch after it to sweep them)
@@ -458,4 +515,4 @@ list() {   # (read-only and never blocking: no fetch, no lock)
 }
 
 cmd=${1:-}; [ $# -gt 0 ] && shift
-case $cmd in submit) hold; submit "$@" ;; run) run ;; list) list ;; hold) hold ;; *) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2 ;; esac
+case $cmd in submit) hold; submit "$@" ;; run) run ;; list) list ;; hold) hold ;; holder) holder "$@" ;; *) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2 ;; esac
