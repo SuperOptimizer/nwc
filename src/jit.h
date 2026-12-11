@@ -336,8 +336,6 @@ void nwc_attn_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *sm
 
 /* emit.c, for conv_cu.c: the statements of the subexpression at root (names t<id>, variables v<i>) */
 char *nwc_cu_sub(const kern *, int root, int ind);
-int nwc_cu_frontier(const kern *, int root, unsigned inv, int *fr, int max);
-char *nwc_cu_sub_split(const kern *, int root, unsigned inv, int var, int ind);
 enum { NWC_KSLOTS = 256 };   /* the most buffers a kernel touches (callers' int sl[NWC_KSLOTS]) */
 int nwc_kslots(const jprog *, const kern *, int *s);
 

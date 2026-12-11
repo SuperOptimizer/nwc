@@ -97,8 +97,6 @@ typedef struct {
     int wgq;                     /* the weight gradient on kind::mxf4 (kern dmx 2 on a weight gradient: emit_wgq_*) */
     int64_t NP, nu, nys, nzs, ys;   /* ... K-units (64 voxels e2m1, 32 e4m3) a row; the conv's units, along y, z; rows a unit */
     int t5;                      /* bf16 on tcgen05 (sm_100a / sm_103a; emit_fwd_t5, emit_pack_t5) */
-    int hf, hfr[16];             /* bf16 staging: the operand's channel-invariant values a chunk's table holds (fst_table), their nodes */
-    size_t hoff;                 /* ... the table's byte offset in shared memory */
     int tp, TU;                  /* mx 2, input channels an odd number of 32-blocks: K 64 = a pair of taps x 32 channels (ultra's conv.cu),
                                     chunks of 32 channels, 16 bytes a position; TU the K units a chunk (tap pairs; else the taps) */
 } dplan;
@@ -181,18 +179,6 @@ static int t5_elig(const kern *k, const int *dv, int mx)
     }
     return wd ? wd == 3 : (t5e && !strcmp(t5e, "1")) || (d[2] >= 64 && d[3] >= 64);
 }
-static int cl_plain(const jprog *p, const kern *k);
-/* the bf16 forward form's staged operand an expression of the channel and the voxel (fst_el, ST 1): its values that depend on
-   the channel only (a group norm's mean, rstd, gain, bias; their index arithmetic) evaluated once a chunk into a table in
-   shared memory, read per element (fst_table). Winding's 192^3 data gradients: 7 loads an element, 5 of them per channel, each
-   with its index; the halo evaluates 2.3 times a voxel. NWC_FST_HOIST=0: not */
-static int fst_hoist_ok(const kern *k, const dplan *c)
-{
-    static int off = -1;
-    if (off < 0) off = getenv("NWC_FST_HOIST") && !strcmp(getenv("NWC_FST_HOIST"), "0");
-    return !off && k->kind == K_CONV && c->ST == 1 && !c->mx && !c->sp && !c->t5 && k->ga >= 0 && k->p.prog && cl_plain(k->p.prog, k) < 0;
-}
-
 static void plan(const kern *k, dplan *c)
 {
     memset(c, 0, sizeof *c);
@@ -388,11 +374,6 @@ static void plan(const kern *k, dplan *c)
     } else if (!c->wg && c->bf) {
         c->sbuf = (size_t)c->PZ * c->PY * c->PX * c->SW * 4;
         c->smem = c->sbuf * (size_t)c->ST;
-        if (fst_hoist_ok(k, c)) {
-            c->hf = nwc_cu_frontier(k, k->ga, 3u, c->hfr, 16);
-            if (c->hf > 0) c->hoff = c->smem, c->smem += (size_t)c->hf * c->CK * 4;
-            else c->hf = 0;
-        }
     } else if (!c->wg) {
         c->PS = c->PX * c->PY;
         while (c->PS % 32 != 8) c->PS++;
@@ -1710,38 +1691,12 @@ static void fst_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, const
     sb(b, "%*s    float lo, hi;\n", ind, "");
     for (int h = 0; h < 2; h++) {
         sb(b, "%*s    {\n%*s        const int64_t v1 = ch + %d < %lld ? ch + %d : %lld;\n", ind, "", ind, "", h, (long long)c->Ci, h, (long long)c->Ci - 1);
-        if (c->hf > 0) {   /* (the channel's invariant values from the chunk's table, fst_table) */
-            sb(b, "%*s        const int hc = ch + %d - (%s);\n", ind, "", h, c0);
-            for (int f = 0; f < c->hf; f++) {
-                const int e = c->hfr[f];
-                if (k->p.x[e].ty == TY_F) sb(b, "%*s        const float t%d = nwc_float(xs[%lld + %d + hc]);\n", ind, "", e, (long long)(c->hoff / 4), f * c->CK);
-                else sb(b, "%*s        const int t%d = (int)xs[%lld + %d + hc];\n", ind, "", e, (long long)(c->hoff / 4), f * c->CK);
-            }
-            char *v = nwc_cu_sub_split(k, k->ga, 3u, 1, ind + 12);
-            sb(b, "%*s        {\n%s%*s            %s = t%d;\n%*s        }\n", ind, "", v, ind, "", h ? "hi" : "lo", k->ga, ind, "");
-            free(v);
-        } else value(b, k, k->ga, h ? "hi" : "lo", ind + 8);
+        value(b, k, k->ga, h ? "hi" : "lo", ind + 8);
         sb(b, "%*s    }\n%*s    %s = inb && ch + %d < %lld ? %s : 0.0f;\n", ind, "", ind, "", h ? "hi" : "lo", h, (long long)c->Ci, h ? "hi" : "lo");
     }
     if (mode == 0) sb(b, "%*s    %s[q * %d + cp] = dc_pk(lo, hi);\n", ind, "", dst, c->SW);
     else sb(b, "%*s    lo%d = lo, hi%d = hi, s%d = q * %d + cp;\n", ind, "", j, j, j, c->SW);
     sb(b, "%*s}\n", ind, "");
-}
-/* the chunk at c0's table (fst_hoist_ok): a thread a channel evaluates the operand's channel-invariant values, then a barrier */
-static void fst_table(sbuf *b, const kern *k, const dplan *c, const char *c0, int ind)
-{
-    if (c->hf <= 0) return;
-    sb(b, "%*sfor (int ce = threadIdx.x; ce < %d; ce += %d) {\n", ind, "", c->CK, c->nthr);
-    sb(b, "%*s    const int64_t v0 = n, v1 = %s + ce < %lld ? %s + ce : %lld;\n", ind, "", c0, (long long)c->Ci, c0, (long long)c->Ci - 1);
-    char *v = nwc_cu_sub_split(k, k->ga, 3u, 0, ind + 4);
-    sb(b, "%s", v);
-    free(v);
-    for (int f = 0; f < c->hf; f++) {
-        const int e = c->hfr[f];
-        if (k->p.x[e].ty == TY_F) sb(b, "%*s    xs[%lld + %d + ce] = nwc_bits(t%d);\n", ind, "", (long long)(c->hoff / 4), f * c->CK, e);
-        else sb(b, "%*s    xs[%lld + %d + ce] = (uint32_t)(int)t%d;\n", ind, "", (long long)(c->hoff / 4), f * c->CK, e);
-    }
-    sb(b, "%*s}\n%*s__syncthreads();\n", ind, "", ind, "");
 }
 static int fst_total(const jprog *p, const kern *k, const dplan *c)
 {
@@ -1793,7 +1748,6 @@ static void fwd_chunk(sbuf *b, const jprog *p, const kern *k, const dplan *c, in
     const int NI = (fst_total(p, k, c) + c->nthr - 1) / c->nthr;
     sb(b, "%*s__syncthreads();\n", ind, "");
     if (c->ST == 1) {
-        fst_table(b, k, c, "c0", ind);
         fst_all(b, p, k, c, "c0", "xs", ind);
         sb(b, "%*s__syncthreads();\n%*sconst uint32_t lb = lb0;\n", ind, "", ind, "");
     } else {
