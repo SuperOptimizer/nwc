@@ -1293,8 +1293,10 @@ static void gemm_kernel(lw *L, nt_node *t)
         k->gb = prodd(t->shape, 0, R - 2), k->gm = t->shape[R - 2], k->gn = t->shape[R - 1], k->gk = t->in[0]->shape[R - 1];
         const char *ef = getenv("NWC_NO_BFOLD");
         if (k->gb > 1 && !(ef && strcmp(ef, "0"))) {
-            if (mm_bcast(t->in[1], R)) fold = 1, k->gm *= k->gb, k->gb = 1;
-            else if (mm_bcast(t->in[0], R)) fold = 2, k->gn *= k->gb, k->gb = 1;
+            /* (not when the broadcast is stored, expanded (a GEMM site's operand under NWC_PREC): its index then has the
+               batch, which the GEMM's staging, hoisting B along n and A along m, cannot take) */
+            if (mm_bcast(t->in[1], R) && L->slot[t->in[1]->lix - 1] < 0) fold = 1, k->gm *= k->gb, k->gb = 1;
+            else if (mm_bcast(t->in[0], R) && L->slot[t->in[0]->lix - 1] < 0) fold = 2, k->gn *= k->gb, k->gb = 1;
         }
         const char *es = getenv("NWC_GEMM_SYM");
         k->gsym = gpu && !fold && mm_sym(t) && !(es && !strcmp(es, "0"));
@@ -2603,6 +2605,10 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     if (backend == BK_GPU)   /* a block reduction split over S blocks: their partial sums and counters, summed in a fixed order (emit.c) */
         for (int i = 0; i < p->nk; i++) {
             kern *k = &p->k[i];
+            if (nwc_attn_fixed(k)) {   /* the attention backward's dq in fixed point and a flag a query (attn_cu.c emit_bwd2) */
+                k->part = new_slot(p, NT_F32, (int64_t)(nwc_attn_part_bytes(k, nullptr) / 4)) + 1;
+                continue;
+            }
             if (k->kind == K_GEMM && p->slot[k->out].dt == NT_F32) {   /* split-K's partials (emit.c gemm_finish) */
                 const int64_t n = nwc_gemm_part_floats(p, k);
                 if (n) k->part = new_slot(p, NT_F32, n) + 1;
