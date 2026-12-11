@@ -7,6 +7,7 @@
    Time: kernel i runs at T(i) = 1000 i + 500; what is inserted before kernel i (recomputations, uploads) runs in
    (1000 i, 1000 i + 500), what is inserted after it (downloads) at 1000 i + 501. A buffer lives from its first to its last
    use, inclusive; the GPU's inputs (uploaded before the step) from the start, outputs to the end. */
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -108,7 +109,10 @@ static void require(const pctx *c, sv *v, int s, double t, int depth)
     if (!c->inarena[s] || c->pinned[s] || depth > 64) return;
     sv *q = &v[s];
     if (t >= q->s0 && t <= q->e0) return;
-    if (q->mode && t >= q->s1 && t <= q->e1) return;
+    /* (live from s1 means made at s1: a reader at s1 itself, a recompute's copy at the same T(cut) - 100, ran before it - the
+       ops' order at one time puts kernels and copies before uploads, and copies by slot. The full winding net's mx4 training at
+       192^3 on 16 GB read an offloaded f32 tensor one kernel before its upload, random host bytes: NaN from step 1) */
+    if (q->mode && t > q->s1 && t <= q->e1) return;
     if (q->mode && t - 1 < q->s1 && t - 1 > q->e0) {
         q->s1 = t - 1;
         if (q->mode == PM_RE)
@@ -367,6 +371,32 @@ static void rewrite(pctx *c, sv *v)
         p->xfi[i] = j;
     }
     p->xfi[nkn + 1] = nxf;
+    /* every kernel reading a second version reads it made: by a kernel before it (or itself: a copy, its partials) or uploaded */
+    {
+        int *fw = malloc((size_t)(ns + nv + np + 1) * sizeof *fw);
+        for (int s = ns; s < ns + nv + np; s++) fw[s] = INT_MAX;
+        for (int j = 0; j < nxf; j++)
+            if (xf[j].dir && xf[j].at < fw[xf[j].slot]) fw[xf[j].slot] = xf[j].at;
+        for (int i = nkn - 1; i >= 0; i--) {
+            const kern *k = &nk2[i];
+            const int w[4] = {k->out, k->part - 1, k->wpart - 1, k->shs1 - 1};
+            for (int j = 0; j < 4; j++)
+                if (w[j] >= ns && i < fw[w[j]]) fw[w[j]] = i;
+            for (int j = 0; j < k->nxo; j++)
+                if (k->xo[j] >= ns && i < fw[k->xo[j]]) fw[k->xo[j]] = i;
+            for (int j = 0; j < k->nst; j++)
+                if (k->sts[j] >= ns && i < fw[k->sts[j]]) fw[k->sts[j]] = i;
+        }
+        for (int i = 0; i < nkn; i++) {
+            int sl[256];
+            const int n = nwc_kslots(p, &nk2[i], sl);
+            for (int j = 0; j < n; j++)
+                if (sl[j] >= ns && fw[sl[j]] > i)
+                    nwc_fail("plan: kernel %d (kind %d) reads slot %d's second version before %s", i, (int)nk2[i].kind, sl[j],
+                             fw[sl[j]] == INT_MAX ? "anything makes it" : "it is made");
+        }
+        free(fw);
+    }
     /* offsets: the versions' live ranges in the new order */
     item *it = calloc((size_t)(ns + nv + np + 1), sizeof *it);
     for (int s = 0; s < ns; s++) {
