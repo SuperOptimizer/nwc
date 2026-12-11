@@ -562,14 +562,29 @@ void nwc_prec_calibrate(trial *T, nt_node *const *rr, site *S, int ns)
     free(sv), free(smp), free(C.roots), free(C.targets), free(C.kinds), free(C.dst), free(ref);
 }
 /* 2. candidates */
+/* a site's voxels: its tensor's (a weight site: its conv's output) extent past the batch and channel axes */
+static int64_t site_vox(const site *s)
+{
+    const nt_node *t = s->t;
+    if (!t || t->rank < 3 || t->op == OP_ATTN || t->op == OP_MATMUL) return 0;
+    int64_t v = 1;
+    for (int d = 2; d < t->rank; d++) v *= t->shape[d];
+    return v;
+}
 void nwc_prec_cands(const site *S, int ns, const char *head, char *cand[NWC_PREC_NC])
 {
+    int64_t full = 0;   /* (the full resolution: candidate 7 keeps its sites) */
+    for (int i = 0; i < ns; i++) full = site_vox(&S[i]) > full ? site_vox(&S[i]) : full;
     for (int c = 0; c < NWC_PREC_NC; c++) {
         cand[c] = malloc((size_t)ns + 1), cand[c][ns] = 0;
         for (int i = 0; i < ns; i++) {
             const site *s = &S[i];
             const int g = s->kind == S_GRAD || s->kind == S_SGRAD;
             if (head && head[i]) { cand[c][i] = s->kind == S_W ? 'b' : 'f'; continue; }
+            /* 7: fp8 (as 1) but the sites at the full resolution kept (the winding model: its 96^3 stem level and decoder levels
+               took fp8's deviation from 25x bf16's to 3-7x on band, normal, embedding, phase; the coarse levels, tokens and
+               refiners fp8 changed little) */
+            if (c == 7 && full > 0 && site_vox(s) == full) { cand[c][i] = s->kind == S_W ? 'b' : 'f'; continue; }
             if (c >= 5) {   /* the post-norm operands: stored tensors bf16, the staged norm + activation fp8 (5) or mx4 (6) */
                 /* (stored f32 they cost 4 bytes where bf16 storage costs 2: k:ff8f8 12-19% slower than bf16 alone on ift3, ufsm_tiny,
                    restore, PRO 4500; the convs there are bound by the bytes staged) */
@@ -578,9 +593,9 @@ void nwc_prec_cands(const site *S, int ns, const char *head, char *cand[NWC_PREC
                 cand[c][i] = s->kind == S_W ? (m >= 3 ? '4' : m == 2 ? '8' : 'b') : m == 1 && (s->kind == S_SACT || s->kind == S_SGRAD) ? 'f' : lvc[m];
                 continue;
             }
-            if (s->kind == S_W) { cand[c][i] = c == 2 ? 'b' : c < 2 && s->p == '4' ? '8' : s->p; continue; }   /* (fp4 uncapped) */
-            /* caps: 0 bf16, 1 fp8, 2 fp8 with bf16 weights, 3 gradients at fp8, 4 none; 5, 6 above */
-            const int cap = c == 0 ? 1 : c <= 2 ? 2 : c == 3 && g ? 2 : 3;
+            if (s->kind == S_W) { cand[c][i] = c == 2 ? 'b' : (c < 2 || c == 7) && s->p == '4' ? '8' : s->p; continue; }   /* (fp4 uncapped) */
+            /* caps: 0 bf16, 1 fp8, 2 fp8 with bf16 weights, 3 gradients at fp8, 4 none; 5, 6 above; 7 as 1 */
+            const int cap = c == 0 ? 1 : c <= 2 || c == 7 ? 2 : c == 3 && g ? 2 : 3;
             const int l = lvl(s->p) < cap ? lvl(s->p) : cap;
             cand[c][i] = (s->kind == S_SACT || s->kind == S_SGRAD) && l == 1 ? 'f' : lvc[l];
         }
@@ -727,7 +742,7 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
        fewest bits within accuracy, whatever today's kernels make of them); time: the fastest passing, a candidate A/B'd only
        when 3% faster than the best so far */
     const int bits = pick_bits();
-    static const int ob[NWC_PREC_NC] = {4, 3, 1, 6, 2, 5, 0};
+    static const int ob[NWC_PREC_NC] = {4, 3, 1, 7, 6, 2, 5, 0};
     const char *ae = getenv("NWC_PREC_ALL");   /* (1: every candidate A/B'd, bf16's deviation reported beside the choice) */
     const int all = ae && *ae && strcmp(ae, "0");
     /* the bound anchored to bf16: a candidate may deviate up to NWC_PREC_K (10) x the bf16 candidate's deviation (bf16's own
@@ -957,7 +972,7 @@ static char *rules(int nr, nt_node *const *roots, const int *kinds, const site *
 }
 static void knobs_of(char *knobs, size_t n)
 {
-    snprintf(knobs, n, ";prec6 k%g %c%g %g %g %d r%d %s %s %s", envf("NWC_PREC_K", 10), pick_bits() ? 'b' : 't', envf("NWC_PREC_PERTURB", 1), envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
+    snprintf(knobs, n, ";prec7 k%g %c%g %g %g %d r%d %s %s %s", envf("NWC_PREC_K", 10), pick_bits() ? 'b' : 't', envf("NWC_PREC_PERTURB", 1), envf("NWC_PREC_BUDGET", 0.2), envf("NWC_PREC_TOL", 0.01), (int)envf("NWC_PREC_STEPS", 8),
              (int)envf("NWC_PREC_REPEAT", 2), getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
              getenv("NWC_PREC_PROTECT") ? getenv("NWC_PREC_PROTECT") : "");
     if (strcmp(nwc_ckpt_trained(), "f32")) snprintf(knobs + strlen(knobs), n - strlen(knobs), " t%s", nwc_ckpt_trained());
