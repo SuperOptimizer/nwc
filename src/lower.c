@@ -787,6 +787,7 @@ static int red_perm(const jprog *p, const kern *k)
 static void cl_fast(const jprog *p, kern *k)
 {
     const char *e = getenv("NWC_CL_FAST");
+    if (getenv("NWC_CL_FAST_LOG")) fprintf(stderr, "cl_fast? out cl %lld br %d wr %d\n", (long long)p->slot[k->out].cl, nwc_cu_blockred(k), nwc_cu_warpred(k));
     if ((e && !strcmp(e, "0")) || k->kind != K_MAP || k->redop == R_NONE || p->slot[k->out].cl || nwc_cu_blockred(k) || nwc_cu_warpred(k)) return;
     const xpool *x = &k->p;
     int64_t T = 1, R = 1;
@@ -796,6 +797,7 @@ static void cl_fast(const jprog *p, kern *k)
     int ld = -1;
     for (int i = 0; i < x->n; i++)
         if (x->x[i].k == X_LOAD && (ld < 0 || nwc_slot_bytes(&p->slot[x->x[i].a]) > nwc_slot_bytes(&p->slot[x->x[ld].a]))) ld = i;
+    if (getenv("NWC_CL_FAST_LOG")) fprintf(stderr, "cl_fast: rank %d R %lld ld %d cl %lld\n", k->rank, (long long)R, ld, ld >= 0 ? (long long)p->slot[x->x[ld].a].cl : -1ll);
     if (ld < 0 || !p->slot[x->x[ld].a].cl) return;
     for (int d = 0; d < k->rank; d++) {
         if (k->shape[d] % 8 || k->shape[d] == 8) continue;
