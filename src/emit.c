@@ -1146,6 +1146,17 @@ static int tmap_cls(const kern *k, int o, int e, int *ax)
     }
     return 0;
 }
+static int tmap_cut(const kern *k, int o);
+/* (more large operands read along the output than across it, tiled all the same when tmap_cut finds the subexpression of the
+   loads across it: the others read in the store pass, coalesced. winding's SiLU gradient after a group norm, an fp8 channels-last
+   activation and two row-major gradients, was strided, its activation's 32 channels each a pass over the volume: 2.3x its floor.
+   NWC_TMAP_CUTMIX=0: not) */
+static int tmap_cutmix(void)
+{
+    static int v = -1;
+    if (v < 0) v = !getenv("NWC_TMAP_CUTMIX") || atoi(getenv("NWC_TMAP_CUTMIX"));
+    return v;
+}
 int nwc_cu_tmap(const kern *k, int *vo, int *vi)
 {
     static int off = -1;
@@ -1173,7 +1184,7 @@ int nwc_cu_tmap(const kern *k, int *vo, int *vi)
     int bi = -1;
     for (int d = 0; d < k->rank; d++)
         if (cnt[d] && (bi < 0 || cnt[d] > cnt[bi])) bi = d;
-    if (bi < 0 || cnt[bi] < co) return 0;
+    if (bi < 0 || (cnt[bi] < co && !(tmap_cutmix() && tmap_cut(k, o) >= 0))) return 0;
     *vo = o, *vi = bi;
     return 1;
 }
