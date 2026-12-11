@@ -111,6 +111,9 @@ gate() {   # ID...: gate them as one, bisecting a failure
         for x in $h; do case $x in gpu*) case " $ok " in *" $x "*) hh="$hh $x" ;; esac ;; *) hh="$hh $x" ;; esac; done
         h=${hh# }
     fi
+    # (not for a gate of a few jobs, -j: a bisection's 1-job half rented two pods, and the 5-min spend ledger then
+    # refused the next full gate its pods)
+    case " $a " in *" -j "*) np=0 ;; esac
     case " $h " in *" gpu"*) while [ "$np" -gt 0 ]; do h="$h pod:auto" np=$((np - 1)); done ;; esac
     git -C "$QR" fetch -q origin main || { log "fetch of main failed"; for i in "$@"; do verdict "$i" FAIL "the gate queue could not fetch origin/main"; done; return; }
     base=$(git -C "$QR" rev-parse FETCH_HEAD)
