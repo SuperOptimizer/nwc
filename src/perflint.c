@@ -6,6 +6,7 @@
    A kernel above 2x its floor with no remark gets one ("unexplained"). mcc's remarks (MCC_PERF_REMARKS, set to a file of the
    run's when unset) join the same report, by kernel name. NWC_PERFLINT_TOP: the remarks listed (default 40). */
 #include "jit.h"
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +21,7 @@ typedef struct {
     int tier;         /* 1 a fallback (nwc's own, mcc's), 3 static advice (mcc's); the measured ones (2) are made by the report */
     double frac;      /* the fraction of the kernel's time it costs; < 0: its gap to the floor */
     int cnt;          /* mcc's: the sites of the category in the kernel (one remark for all) */
+    double ams;       /* a step's remark (no kernel): the ms a step it costs, measured; < 0 unknown */
     char *op, *msg, *fix, *kn, *loc;
 } lrem;
 static lrem *rem;
@@ -68,7 +70,7 @@ static void add(const char *layer, int tier, const jprog *p, int k, const nt_nod
     if (nrem == caprem) rem = realloc(rem, (size_t)(caprem = caprem ? 2 * caprem : 64) * sizeof *rem);
     lrem *r = &rem[nrem++];
     memset(r, 0, sizeof *r);
-    r->p = k < 0 ? nullptr : p, r->k = k, r->frac = frac, r->tier = tier;
+    r->p = k < 0 ? nullptr : p, r->k = k, r->frac = frac, r->tier = tier, r->ams = -1;
     snprintf(r->conf, sizeof r->conf, "real");
     snprintf(r->cat, sizeof r->cat, "%s", cat);
     snprintf(r->layer, sizeof r->layer, "%s", layer);
@@ -101,6 +103,24 @@ void nwc_remark(const char *layer, int tier, const jprog *p, int k, const nt_nod
     vsnprintf(m, sizeof m, fmt, ap);
     va_end(ap);
     add(layer, tier, p, p ? k : -1, t, cat, frac, nullptr, fix, m);
+}
+
+void nwc_remark_ms(const char *layer, int tier, const char *cat, double ms, const char *fix, const char *fmt, ...)
+{
+    if (!nwc_perflint()) return;
+    char m[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(m, sizeof m, fmt, ap);
+    va_end(ap);
+    const size_t hl = strcspn(m, ":");   /* (the same step remark again, a later report: updated, not added) */
+    for (int i = 0; i < nrem; i++)
+        if (rem[i].k < 0 && !rem[i].pid && rem[i].ams >= 0 && !strcmp(rem[i].cat, cat) && !strncmp(rem[i].msg, m, hl) && rem[i].msg[hl] == m[hl]) {
+            free(rem[i].msg), rem[i].msg = strdup(m), rem[i].ams = ms;
+            return;
+        }
+    add(layer, tier, nullptr, -1, nullptr, cat, -1, nullptr, fix, m);
+    rem[nrem - 1].ams = ms;
 }
 
 int nwc_lint_count(const char *cat)
@@ -258,6 +278,7 @@ static void read_mcc(void)
 static double est_ms(const lrem *r, const int *nun, const int *tmin)
 {
     const int id = r->pid - 1;
+    if (id < 0 && r->k < 0) return r->ams;
     if (id < 0 || id >= nlk || !lk[id].n) return -1;
     const lker *e = &lk[id];
     if (r->frac >= 0) return lost(e, r->frac) * 1e3 / (double)e->n;
@@ -306,6 +327,22 @@ void nwc_lint_report(void)
     if (human) {
         fprintf(stderr, "nwc perflint: %.1f ms a step above the kernels' floors, the kernels ranked by it (ms lost a run, the kernel, x its floor, the net op); "
                         "under each its remarks: tier (1 a fallback, 2 measured, 3 advice), category, what, the fix, est. ms\n", tot);
+        {   /* the step's own remarks (host time, ...): no kernel, their measured ms a step, largest first */
+            int done[64] = {0}, nd = 0;
+            for (;;) {
+                int b = -1;
+                for (int i = 0; i < nrem; i++)
+                    if (rem[i].k < 0 && !rem[i].pid && rem[i].ams >= 0 && (b < 0 || rem[i].ams > rem[b].ams)) {
+                        int seen = 0;
+                        for (int q = 0; q < nd && !seen; q++) seen = done[q] == i;
+                        if (!seen) b = i;
+                    }
+                if (b < 0 || nd == 64) break;
+                done[nd++] = b;
+                fprintf(stderr, "  %8.3f ms  (the step) t%d %s: %s\n%s%s%s", rem[b].ams, rem[b].tier, rem[b].cat, rem[b].msg, rem[b].fix[0] ? "         fix: " : "",
+                        rem[b].fix, rem[b].fix[0] ? "\n" : "");
+            }
+        }
         for (int j = 0; j < ng && j < top; j++) {
             const lker *e = &lk[g[j].id];
             const double x = e->floor > 0 ? e->t / (e->floor * (double)e->n) : 0;
@@ -337,7 +374,8 @@ void nwc_lint_report(void)
             }
         }
         for (int i = 0; i < nrem; i++)   /* the program's remarks: no kernel's time to rank them by */
-            if (rem[i].k < 0 && !rem[i].pid) fprintf(stderr, "  (a step) t%d %s: %s\n         fix: %s\n", rem[i].tier, rem[i].cat, rem[i].msg, rem[i].fix);
+            if (rem[i].k < 0 && !rem[i].pid && rem[i].ams < 0)
+                fprintf(stderr, "  (the step) t%d %s: %s\n%s%s%s", rem[i].tier, rem[i].cat, rem[i].msg, rem[i].fix[0] ? "         fix: " : "", rem[i].fix, rem[i].fix[0] ? "\n" : "");
     }
     const char *mo = getenv("NWC_REMARKS");
     FILE *mf = !mo || !*mo || !strcmp(mo, "0") ? nullptr : !strcmp(mo, "1") || !strcmp(mo, "-") ? stderr : fopen(mo, "a");
@@ -356,6 +394,14 @@ void nwc_lint_report(void)
             fprintf(mf, "nwc-remark v1\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r->layer[0] ? r->layer : "nwc", r->tier, e && e->kn[0] ? e->kn : r->kn ? r->kn : "-", op,
                     prov, est, r->conf, r->cat, msg, r->fix[0] ? r->fix : "-");
         }
+        for (int j = 0; j < ng; j++) {   /* nwc-kernel v1: each kernel name's measured time a step (nwc explain --diff joins on these) */
+            const lker *e = &lk[g[j].id];
+            double ms = 0, fl = 0;
+            for (int id = 0; id < nlk; id++)
+                if (grp[id] == j && lk[id].n) ms += lk[id].t * 1e3 / (double)lk[id].n, fl += lk[id].floor * 1e3;
+            const char *op = g[j].id < nlkop && lkop[g[j].id] ? lkop[g[j].id] : "-";
+            fprintf(mf, "nwc-kernel v1\t%s\t%d\t%.4f\t%.4f\t%.4f\t%s\t%s\n", e->kn[0] ? e->kn : "-", g[j].cnt, ms, fl, g[j].ms, e->what, op);
+        }
         for (int id = 0; id < nlk; id++) {
             int has = 0;
             for (int i = 0; i < nrem && !has; i++) has = rem[i].pid == id + 1;
@@ -367,4 +413,185 @@ void nwc_lint_report(void)
         if (mf != stderr) fclose(mf);
     }
     free(g), free(nun), free(tmin), free(grp);
+}
+
+/* ---- `nwc explain`: a run's kernels ranked by their time above the floor, each with its net op, every layer's remarks on it
+   (lowering, emitters, tuner, mcc), its time against its floor; the step's own remarks first. `--diff A B`: two runs' remark
+   files (NWC_REMARKS), kernel by kernel ---- */
+#include <sys/wait.h>
+typedef struct { char kn[40], what[96], op[256]; int cnt; double ms, fl, lost; int used; } xker;
+typedef struct { char layer[16], kn[40], prov[256], cat[40], msg[512]; int tier; double est; int used; } xrem;
+typedef struct { xker *k; int nk; xrem *r; int nr; double ms, lost; } xrun;
+static int xsplit(char *line, char **f, int max)
+{
+    int n = 0;
+    for (char *s = line; n < max;) {
+        f[n++] = s;
+        char *t = strchr(s, '\t');
+        if (!t) break;
+        *t = 0, s = t + 1;
+    }
+    return n;
+}
+static int xload(const char *path, xrun *x)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return fprintf(stderr, "nwc explain: %s: cannot read\n", path), -1;
+    memset(x, 0, sizeof *x);
+    int ck = 0, cr = 0;
+    char line[4096], *fl[16];
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\n")] = 0;
+        const int n = xsplit(line, fl, 16);
+        if (!strcmp(fl[0], "nwc-kernel v1") && n >= 8) {
+            if (x->nk == ck) x->k = realloc(x->k, (size_t)(ck = 2 * ck + 64) * sizeof *x->k);
+            xker *k = &x->k[x->nk++];
+            memset(k, 0, sizeof *k);
+            snprintf(k->kn, sizeof k->kn, "%s", fl[1]), k->cnt = atoi(fl[2]), k->ms = atof(fl[3]), k->fl = atof(fl[4]), k->lost = atof(fl[5]);
+            snprintf(k->what, sizeof k->what, "%s", fl[6]), snprintf(k->op, sizeof k->op, "%s", fl[7]);
+            x->ms += k->ms, x->lost += k->lost;
+        } else if (!strcmp(fl[0], "nwc-remark v1") && n >= 11) {
+            if (x->nr == cr) x->r = realloc(x->r, (size_t)(cr = 2 * cr + 64) * sizeof *x->r);
+            xrem *r = &x->r[x->nr++];
+            memset(r, 0, sizeof *r);
+            snprintf(r->layer, sizeof r->layer, "%s", fl[1]), r->tier = atoi(fl[2]), snprintf(r->kn, sizeof r->kn, "%s", fl[3]);
+            snprintf(r->prov, sizeof r->prov, "%s", fl[5]), r->est = strcmp(fl[6], "-") ? atof(fl[6]) : -1;
+            snprintf(r->cat, sizeof r->cat, "%s", fl[8]), snprintf(r->msg, sizeof r->msg, "%s", fl[9]);
+        }
+    }
+    fclose(f);
+    if (!x->nk) fprintf(stderr, "nwc explain: %s: no kernel records (a run under NWC_REMARKS=%s that profiled its kernels?)\n", path, path);
+    return 0;
+}
+typedef struct { const xker *a, *b; double d; } xpair;
+static int by_absd(const void *p, const void *q)
+{
+    const double x = fabs(((const xpair *)p)->d), y = fabs(((const xpair *)q)->d);
+    return (x < y) - (x > y);
+}
+/* a remark's identity across runs: its kernel's net op (the key changes with the kernel's text), category and what, numbers dropped */
+static void xrid(const xrem *r, char *o, size_t n)
+{
+    size_t j = 0;
+    const char *parts[3] = {r->kn[0] == 'q' && r->prov[0] != '/' ? r->prov : r->kn, r->cat, r->msg};
+    for (int p = 0; p < 3; p++) {
+        for (const char *s = parts[p]; *s && j + 2 < n; s++)
+            if (!(*s >= '0' && *s <= '9') && *s != '.') o[j++] = *s;
+        if (j + 2 < n) o[j++] = '|';
+    }
+    o[j] = 0;
+}
+static int xdiff(const char *pa, const char *pb)
+{
+    xrun A, B;
+    if (xload(pa, &A) || xload(pb, &B)) return 1;
+    const int top = getenv("NWC_PERFLINT_TOP") ? atoi(getenv("NWC_PERFLINT_TOP")) : 30;
+    printf("nwc explain --diff\n  A %s: kernels %.3f ms a step, %.3f ms above their floors\n  B %s: kernels %.3f ms a step, %.3f ms above their floors\n"
+           "  B - A: %+.3f ms in kernels, %+.3f ms above the floors\n\n", pa, A.ms, A.lost, pb, B.ms, B.lost, B.ms - A.ms, B.lost - A.lost);
+    /* the kernels: by key, then (a kernel whose text changed: a new key) by its net op and kind */
+    xpair *pr = calloc((size_t)(A.nk + B.nk) + 1, sizeof *pr);
+    int np = 0;
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < A.nk; i++) {
+            if (A.k[i].used) continue;
+            for (int j = 0; j < B.nk; j++) {
+                if (B.k[j].used) continue;
+                if (pass ? strcmp(A.k[i].op, "-") && !strcmp(A.k[i].op, B.k[j].op) && !strncmp(A.k[i].what, B.k[j].what, strcspn(A.k[i].what, " "))
+                         : strcmp(A.k[i].kn, "-") && !strcmp(A.k[i].kn, B.k[j].kn)) {
+                    A.k[i].used = B.k[j].used = 1 + pass;
+                    pr[np++] = (xpair){&A.k[i], &B.k[j], B.k[j].ms - A.k[i].ms};
+                    break;
+                }
+            }
+        }
+    for (int i = 0; i < A.nk; i++)
+        if (!A.k[i].used) pr[np++] = (xpair){&A.k[i], nullptr, -A.k[i].ms};
+    for (int j = 0; j < B.nk; j++)
+        if (!B.k[j].used) pr[np++] = (xpair){nullptr, &B.k[j], B.k[j].ms};
+    qsort(pr, (size_t)np, sizeof *pr, by_absd);
+    printf("kernels by the change in their ms a step (A ms -> B ms, x floor; '~' the key changed, matched by the net op):\n");
+    for (int i = 0; i < np && i < top; i++) {
+        const xker *a = pr[i].a, *b = pr[i].b, *e = b ? b : a;
+        if (fabs(pr[i].d) < 1e-3) break;
+        char sa[48] = "     -", sb[48] = "     -";
+        if (a) snprintf(sa, sizeof sa, "%8.3f x%.1f", a->ms, a->fl > 0 ? a->ms / a->fl : 0);
+        if (b) snprintf(sb, sizeof sb, "%8.3f x%.1f", b->ms, b->fl > 0 ? b->ms / b->fl : 0);
+        printf("  %+9.3f ms  %s -> %s  %s%s [%s]  %s\n", pr[i].d, sa, sb, a && b && a->used == 2 ? "~" : "", e->what, e->kn, strcmp(e->op, "-") ? e->op : "");
+    }
+    /* the remarks: gone in B (fixed, or the path no longer taken) and new in B */
+    char ia[1024], ib[1024];
+    for (int i = 0; i < A.nr; i++) {
+        xrid(&A.r[i], ia, sizeof ia);
+        for (int j = 0; j < B.nr && !A.r[i].used; j++) {
+            if (B.r[j].used) continue;
+            xrid(&B.r[j], ib, sizeof ib);
+            if (!strcmp(ia, ib)) A.r[i].used = B.r[j].used = 1;
+        }
+    }
+    for (int side = 0; side < 2; side++) {
+        const xrun *x = side ? &B : &A;
+        int n = 0;
+        double sum = 0;
+        for (int i = 0; i < x->nr; i++)
+            if (!x->r[i].used && x->r[i].tier != 3) n++, sum += x->r[i].est > 0 ? x->r[i].est : 0;
+        printf("\n%s (%d, est. %.3f ms; tier 3 advice left out):\n", side ? "remarks new in B" : "remarks gone in B", n, sum);
+        for (int shown = 0; shown < top;) {   /* largest estimate first */
+            int b = -1;
+            for (int i = 0; i < x->nr; i++)
+                if (!x->r[i].used && x->r[i].tier != 3 && (b < 0 || x->r[i].est > x->r[b].est)) b = i;
+            if (b < 0) break;
+            x->r[b].used = 2, shown++;
+            printf("  %8s  t%d %s %s [%s] %s: %s\n", x->r[b].est >= 0 ? (snprintf(ia, 16, "%.3f", x->r[b].est), ia) : "-", x->r[b].tier, x->r[b].layer, x->r[b].cat,
+                   x->r[b].kn, x->r[b].prov, x->r[b].msg);
+        }
+    }
+    free(pr), free(A.k), free(A.r), free(B.k), free(B.r);
+    return 0;
+}
+
+int nwc_explain_main(int argc, char **argv)
+{
+    if (argc >= 3 && !strcmp(argv[0], "--diff")) return xdiff(argv[1], argv[2]);
+    int steps = 3, i = 0;
+    const char *out = nullptr;
+    for (; i + 1 < argc && argv[i][0] == '-'; i += 2)
+        if (!strcmp(argv[i], "-s")) steps = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "-o")) out = argv[i + 1];
+    if (i >= argc) {
+        fprintf(stderr, "usage: nwc explain [-s steps] [-o remarks] <net> [infer|train]   (a net of examples/nets; 3 steps)\n"
+                        "       nwc explain [-o remarks] <program> [args...]            (a path: run as given)\n"
+                        "       nwc explain --diff A B                                  (two runs' remark files)\n");
+        return 2;
+    }
+    char self[1024], prog[1200], sb[16], rp[600];
+    const ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+    self[sl > 0 ? sl : 0] = 0;
+    char *d = strrchr(self, '/');
+    if (d) *d = 0;
+    char *args[64];
+    int na = 0;
+    if (strchr(argv[i], '/')) {
+        snprintf(prog, sizeof prog, "%s", argv[i]);
+        for (int j = i; j < argc && na < 62; j++) args[na++] = argv[j];
+    } else {
+        snprintf(prog, sizeof prog, "%s/examples/nets/%s", d ? self : ".", argv[i]);
+        snprintf(sb, sizeof sb, "%d", steps);
+        args[na++] = prog, args[na++] = i + 1 < argc ? argv[i + 1] : "infer", args[na++] = sb;
+    }
+    args[na] = nullptr;
+    if (!out) {
+        const char *td = getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+        snprintf(rp, sizeof rp, "%s/nwc-explain-%d.remarks", td, (int)getpid());
+        out = rp;
+    }
+    unlink(out);
+    setenv("NWC_EXPLAIN", "1", 1), setenv("NWC_REMARKS", out, 1);
+    if (!getenv("NWC_KEEP_SOURCE")) setenv("NWC_KEEP_SOURCE", "1", 1);   /* (mcc's remarks name lines of the kernels' source) */
+    extern char **environ;
+    const pid_t pid = nwc_spawn(prog, args, environ, 0);
+    int st = 0;
+    if (pid <= 0 || waitpid(pid, &st, 0) < 0) return fprintf(stderr, "nwc explain: cannot run %s\n", prog), 1;
+    fprintf(stderr, "nwc explain: remarks in %s (nwc explain --diff %s <another run's>)%s\n", out, out,
+            getenv("NWC_CACHE") ? "" : "; mcc's remarks only for kernels compiled in this run: a fresh NWC_CACHE sees them all");
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
 }

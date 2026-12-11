@@ -2515,7 +2515,8 @@ static void lint_convs(const jprog *p)
             /* (the path it takes: tiled through shared memory, both sides coalesced, or strided) */
             char path[200];
             int vo, vi;
-            if (nwc_cu_tmap(k, &vo, &vi)) {
+            const int tiled = nwc_cu_tmap(k, &vo, &vi);
+            if (tiled) {
                 const int cut = nwc_cu_tmap_cut(k, vo);
                 snprintf(path, sizeof path, "tiled 32 x 32 through shared memory (axes %d x %d of %lld x %lld%s%s)", vi, vo, (long long)k->shape[vi],
                          (long long)k->shape[vo], k->tsplit ? ", its reshape's domain refactored" : "",
@@ -2525,6 +2526,11 @@ static void lint_convs(const jprog *p)
                          k->kind != K_MAP || k->redop != R_NONE ? "a reduction" : k->fast ? "its threads along another axis (lower.c fast)" :
                          k->nxo ? "several outputs" : "no axis of 8 or more the large operands are contiguous along, or whole 32-wide tiles only after a refactor");
             const double mb = (double)nwc_slot_bytes(&p->slot[k->out]) / 1e6;
+            if (tiled && (ncl || ocl) && nrm) {   /* (a tiled map: the transpose through shared memory, both sides coalesced - said, at no cost) */
+                nwc_remark("lower", 3, p, i, nullptr, "map-mixed-layout", 0, nullptr, "an elementwise map changes the layout (%d channels-last, %d row-major operands, %s out, %.1f MB), %s",
+                           ncl, nrm, ocl ? "channels-last" : "row-major", mb, path);
+                continue;
+            }
             if (nl == 1 && !ops && (ncl + nrm) == 1 && (ncl == 1) != ocl)
                 nwc_lint(p, i, "layout-copy", -1, nullptr, "its readers and its producer in one layout (a conv's operand read by a map too: NWC_CL_MAPS)",
                          "a copy that only changes the layout (%s -> %s, %.1f MB written), %s", ncl ? "channels-last" : "row-major",

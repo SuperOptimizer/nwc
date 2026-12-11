@@ -24,5 +24,7 @@ if [ -f $P ] && read opg osha < $P && [ -n "$opg" ] && kill -0 -"$opg" 2>/dev/nu
     done
 fi
 # in a session of its own, so that stopping it stops only the gate and not whatever started it
-exec setsid -w sh -c 'echo "$$ $2" > "$1"; exec sh "$3/scripts/intgate.sh" -s "$2" -m "$4" -U -x smoke:dinovol_vit gpu0 gpu1 cpu' \
+# then main's perf report (scripts/mainreport.sh: nwc explain on a few nets, diffed against the previous main's)
+exec setsid -w sh -c 'echo "$$ $2" > "$1"; sh "$3/scripts/intgate.sh" -s "$2" -m "$4" -U -x smoke:dinovol_vit gpu0 gpu1 cpu; r=$?
+    [ "${MAINREPORT:-1}" = 0 ] || sh "$3/scripts/mainreport.sh" "$2" "$4"; exit $r' \
     sh "$P" "$sha" "$here" "$MCC"
