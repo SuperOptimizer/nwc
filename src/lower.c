@@ -503,17 +503,19 @@ static int s2d_ok(const nt_node *t, const nt_node *W)
 /* x' at the variables v (n, ci', z, y, x) of the kernel being built: the input of conv t through its space-to-depth */
 /* ci' = ci Q + q as (ci, q): the phases of a channel next to each other (a block's channels read whole lines of x; measured a
    little faster than q Ci + ci) */
-static void s2d_split(xpool *x, int c, const int64_t Q[3], int *ci, int *q)
+static int s2d_qmajor(void) { const char *e = getenv("NWC_S2D_QMAJOR"); return e && strcmp(e, "0"); }
+static void s2d_split(xpool *x, int c, const int64_t Q[3], int64_t Ci, int *ci, int *q)
 {
     const int64_t Qt = Q[0] * Q[1] * Q[2];
-    *ci = x_bin(x, B_DIV, c, x_ci(x, Qt)), *q = x_bin(x, B_MOD, c, x_ci(x, Qt));
+    if (s2d_qmajor()) *ci = x_bin(x, B_MOD, c, x_ci(x, Ci)), *q = x_bin(x, B_DIV, c, x_ci(x, Ci));
+    else *ci = x_bin(x, B_DIV, c, x_ci(x, Qt)), *q = x_bin(x, B_MOD, c, x_ci(x, Qt));
 }
 static int s2d_x(lw *L, nt_node *t, const int *v, const int64_t Q[3])
 {
     xpool *x = &L->k->p;
     nt_node *X = t->in[0];
     int j[5] = {v[0]}, q, ok = x_ci(x, 1);
-    s2d_split(x, v[1], Q, &j[1], &q);
+    s2d_split(x, v[1], Q, X->shape[1], &j[1], &q);
     for (int d = 2; d >= 0; d--) {
         if (t->cv[d] == 1) { j[2 + d] = v[2 + d]; continue; }
         const int qd = Q[d] > 1 ? x_bin(x, B_MOD, q, x_ci(x, Q[d])) : x_ci(x, 0);
@@ -860,7 +862,7 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         if (Q) {   /* W'[co][q Ci + ci][j] = W[co][ci][2 j + q], zero past the taps */
             xpool *x = &k->p;
             int q;
-            s2d_split(x, v[1], Q, &iw[1], &q);
+            s2d_split(x, v[1], Q, t->in[0]->shape[1], &iw[1], &q);
             for (int d = 2; d >= 0; d--) {
                 if (t->cv[d] == 1) continue;
                 const int qd = Q[d] > 1 ? x_bin(x, B_MOD, q, x_ci(x, Q[d])) : x_ci(x, 0);
@@ -984,7 +986,9 @@ static void dconv_kernel(lw *L, nt_node *t, nt_node *sy)
             j[d] = S == 1 ? v[2 + d] : x_bin(x, B_DIV, v[2 + d], x_ci(x, S));
             if (S > 1 && Q[d] > 1) q = x_bin(x, B_ADD, x_bin(x, B_MUL, q, x_ci(x, Q[d])), x_bin(x, B_MOD, v[2 + d], x_ci(x, S)));
         }
-        int f = x_bin(x, B_ADD, x_bin(x, B_MUL, v[0], x_ci(x, dc[2])), x_bin(x, B_ADD, x_bin(x, B_MUL, v[1], x_ci(x, Q[0] * Q[1] * Q[2])), q));
+        const int cq = s2d_qmajor() ? x_bin(x, B_ADD, x_bin(x, B_MUL, q, x_ci(x, X->shape[1])), v[1])
+                                    : x_bin(x, B_ADD, x_bin(x, B_MUL, v[1], x_ci(x, Q[0] * Q[1] * Q[2])), q);
+        int f = x_bin(x, B_ADD, x_bin(x, B_MUL, v[0], x_ci(x, dc[2])), cq);
         for (int d = 0; d < 3; d++) f = x_bin(x, B_ADD, x_bin(x, B_MUL, f, x_ci(x, dc[10 + d])), j[d]);
         g->root = x_load(x, ws, f);
         return;
