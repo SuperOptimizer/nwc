@@ -26,6 +26,10 @@
        (+0.90, +0.18, +0.14, -0.49, +0.11%) exceed auto's (-0.25, +0.12, -0.17, -0.20, -0.40%) in blocks 1, 2 and 4: out.
        At 33 steps, its activations alone (8....) save 6.3% and drift 1.4x auto; its gradients alone (.8...) drift within
        auto's but save 4.1% */
+    /* ink (examples/inksdk, RTX 5060 Ti, 2026-12-11): no lines; auto runs the rules. hecate@2.4um (109x768x768 crop) with fp8
+       activations per level over auto, float maps against f32: no level within max |dp| 0.05 (62x64x64 0.151, 31x32x32 0.166,
+       16^3 0.148, 8^3 0.062; auto 0.022), mask@0.5 flips 0.18-0.65% against auto's 0.10%; kernel time -5.4, -5.9, -3.7,
+       -0.1%, all levels -15.0% (auto 5972 ms). reader-v3 (27x512x512): no level 5% faster (the 2.5M-voxel level 19% slower) */
     /* vwt train (RTX PRO 4500 32 GB, 2026-12-10, wf/prec7 40980b3; its graph grew to 208 sites, the old 42-site line
        orphaned): mx4 throughout, the search's 335.6 ms against its f32 397.2, deviation 5.8e-3 (f32 against itself 7.1e-4,
        k=10); benched 348.9 ms a step against the bf16 baseline's 370.0 */
