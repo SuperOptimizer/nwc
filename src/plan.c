@@ -183,19 +183,57 @@ static int cmpev(const void *a, const void *b)
     if (x->t != y->t) return x->t < y->t ? -1 : 1;
     return (y->d > 0) - (x->d > 0);   /* additions first: inclusive ends overlap */
 }
-/* peak bytes live (at time *tpk), and the excess over target integrated over time (normalised) */
-static double peak(const pctx *c, const sv *v, double target, double *excess, ev *E, double *tpk)
+/* (cmpev's order, by a sort of its own: qsort - a call through cmpev and a byte swap per step - was 61 % of a dry winding
+   train's first step, peak() run for every candidate of every mix. What peak() computes does not depend on the order of
+   equal events: equal times add up before the peak's next test, additions first) */
+static inline int ev_lt(const ev *x, const ev *y) { return x->t != y->t ? x->t < y->t : (x->d > 0) > (y->d > 0); }
+static void ev_sort(ev *E, int n)
+{
+    while (n > 24) {   /* (quicksort, median of three, the smaller side recursed) */
+        ev *a = &E[0], *m = &E[n / 2], *b = &E[n - 1], t;
+        if (ev_lt(m, a)) t = *a, *a = *m, *m = t;
+        if (ev_lt(b, m)) {
+            t = *m, *m = *b, *b = t;
+            if (ev_lt(m, a)) t = *a, *a = *m, *m = t;
+        }
+        const ev pv = *m;
+        int i = 0, j = n - 1;
+        for (;;) {
+            while (ev_lt(&E[i], &pv)) i++;
+            while (ev_lt(&pv, &E[j])) j--;
+            if (i >= j) break;
+            t = E[i], E[i] = E[j], E[j] = t;
+            i++, j--;
+        }
+        if (j + 1 < n - j - 1) ev_sort(E, j + 1), E += j + 1, n -= j + 1;
+        else ev_sort(E + j + 1, n - j - 1), n = j + 1;
+    }
+    for (int i = 1; i < n; i++) {
+        const ev x = E[i];
+        int j = i;
+        for (; j > 0 && ev_lt(&x, &E[j - 1]); j--) E[j] = E[j - 1];
+        E[j] = x;
+    }
+}
+/* a slot's events (at most 8): its live ranges' starts and ends */
+static int slot_events(const pctx *c, const sv *v, int s, ev *E)
 {
     int n = 0;
-    for (int s = 0; s < c->ns; s++) {
-        if (!c->inarena[s]) continue;
-        E[n++] = (ev){v[s].s0, (int64_t)c->bytes[s]}, E[n++] = (ev){v[s].e0 + 1e-6, -(int64_t)c->bytes[s]};
-        if (v[s].mode) E[n++] = (ev){v[s].s1, (int64_t)c->bytes[s]}, E[n++] = (ev){v[s].e1 + 1e-6, -(int64_t)c->bytes[s]};
-        const int ps = re_part(c, v, s);
-        if (ps >= 0) E[n++] = (ev){v[s].s1, (int64_t)c->bytes[ps]}, E[n++] = (ev){v[s].s1 + 1e-6, -(int64_t)c->bytes[ps]};
-        if (v[s].mode == PM_CMP) E[n++] = (ev){v[s].e0 + 1, (int64_t)cmp_bytes(c, s)}, E[n++] = (ev){v[s].s1 + 1e-6, -(int64_t)cmp_bytes(c, s)};
-    }
-    qsort(E, (size_t)n, sizeof *E, cmpev);
+    if (!c->inarena[s]) return 0;
+    E[n++] = (ev){v[s].s0, (int64_t)c->bytes[s]}, E[n++] = (ev){v[s].e0 + 1e-6, -(int64_t)c->bytes[s]};
+    if (v[s].mode) E[n++] = (ev){v[s].s1, (int64_t)c->bytes[s]}, E[n++] = (ev){v[s].e1 + 1e-6, -(int64_t)c->bytes[s]};
+    const int ps = re_part(c, v, s);
+    if (ps >= 0) E[n++] = (ev){v[s].s1, (int64_t)c->bytes[ps]}, E[n++] = (ev){v[s].s1 + 1e-6, -(int64_t)c->bytes[ps]};
+    if (v[s].mode == PM_CMP) E[n++] = (ev){v[s].e0 + 1, (int64_t)cmp_bytes(c, s)}, E[n++] = (ev){v[s].s1 + 1e-6, -(int64_t)cmp_bytes(c, s)};
+    return n;
+}
+/* peak bytes live (at time *tpk), and the excess over target integrated over time (normalised); *nev: E's events, sorted */
+static double peak_n(const pctx *c, const sv *v, double target, double *excess, ev *E, double *tpk, int *nev)
+{
+    int n = 0;
+    for (int s = 0; s < c->ns; s++) n += slot_events(c, v, s, E + n);
+    ev_sort(E, n);
+    if (nev) *nev = n;
     double cur = 0, pk = 0, ex = 0;
     for (int i = 0; i < n; i++) {
         if (i && cur > target) ex += (cur - target) * (E[i].t - E[i - 1].t);
@@ -208,7 +246,85 @@ static double peak(const pctx *c, const sv *v, double target, double *excess, ev
     if (excess) *excess = ex / (1000.0 * (c->nk + 1));
     return pk;
 }
+static double peak(const pctx *c, const sv *v, double target, double *excess, ev *E, double *tpk) { return peak_n(c, v, target, excess, E, tpk, nullptr); }
 
+/* peak() of w, a copy of v with some slots changed (a candidate), from v's sorted events B: the changed slots' events of v
+   taken out and of w put in, merged by time - not all of w's sorted again (that was most of a planned step's build: a
+   full sort for each of the ~270 candidates an iteration). The same numbers as peak(c, w, ...): at a time the additions
+   come first, so the peak there is the level before it plus its additions; the excess is summed over the same intervals
+   between the times that have events, in the same order (NWC_PLAN_CHECKDELTA=1 checks it against peak) */
+typedef struct { double t; int64_t d; int add, cnt; } dv;
+static int cmpdv(const void *a, const void *b)
+{
+    const double x = ((const dv *)a)->t, y = ((const dv *)b)->t;
+    return (x > y) - (x < y);
+}
+static double peak_delta(const pctx *c, const sv *v, const sv *w, double target, double *excess, const ev *B, int nb, dv *D)
+{
+    int nd = 0;
+    ev t8[8];
+    for (int s = 0; s < c->ns; s++) {
+        if (!c->inarena[s] || !memcmp(&v[s], &w[s], sizeof *v)) continue;
+        int k = slot_events(c, v, s, t8);
+        for (int i = 0; i < k; i++) D[nd++] = (dv){t8[i].t, -t8[i].d, t8[i].d > 0, -1};
+        k = slot_events(c, w, s, t8);
+        for (int i = 0; i < k; i++) D[nd++] = (dv){t8[i].t, t8[i].d, t8[i].d > 0, 1};
+    }
+    if (nd > 1) qsort(D, (size_t)nd, sizeof *D, cmpdv);
+    double cur = 0, pk = 0, ex = 0, tprev = 0;
+    int i = 0, j = 0, first = 1;
+    while (i < nb || j < nd) {
+        const double t = j >= nd || (i < nb && B[i].t <= D[j].t) ? B[i].t : D[j].t;
+        double a = 0, r = 0;
+        int cnt = 0;
+        for (; i < nb && B[i].t == t; i++, cnt++)
+            if (B[i].d > 0) a += (double)B[i].d;
+            else r += (double)B[i].d;
+        for (; j < nd && D[j].t == t; j++) {
+            cnt += D[j].cnt;
+            if (D[j].add) a += (double)D[j].d;
+            else r += (double)D[j].d;
+        }
+        if (!cnt) continue;   /* (a time only v had: none of w's events there) */
+        if (!first && cur > target) ex += (cur - target) * (t - tprev);
+        first = 0, tprev = t;
+        if (cur + a > pk) pk = cur + a;
+        cur += a + r;
+    }
+    if (excess) *excess = ex / (1000.0 * (c->nk + 1));
+    return pk;
+}
+/* a candidate's peak: peak_delta (NWC_PLAN_CHECKDELTA=1: and peak() of w, which must give the same numbers) */
+static double cand_peak(const pctx *c, const sv *v, const sv *w, double target, double *ex, const ev *B, int nb, dv *D)
+{
+    static int chk = -1;
+    if (chk < 0) chk = getenv("NWC_PLAN_CHECKDELTA") && atoi(getenv("NWC_PLAN_CHECKDELTA"));
+    const double pk = peak_delta(c, v, w, target, ex, B, nb, D);
+    if (chk) {
+        double ex2;
+        ev *F = malloc((size_t)(8 * c->ns + 4) * sizeof *F);
+        const double pk2 = peak(c, w, target, &ex2, F, nullptr);
+        free(F);
+        if (pk2 != pk || ex2 != *ex) nwc_fail("plan: peak_delta %.17g %.17g, peak %.17g %.17g", pk, *ex, pk2, ex2);
+    }
+    return pk;
+}
+
+/* every recomputation's inputs at its time, three passes (require changes no slot's mode: the recomputed slots are found
+   once, not by three scans of every slot - the scans were 11% of winding train's step-0 host time) */
+static void require_res(const pctx *c, sv *v)
+{
+    static thread_local int *re, cap;
+    if (cap < c->ns) free(re), cap = c->ns, re = malloc((size_t)cap * sizeof *re);
+    int n = 0;
+    for (int r = 0; r < c->ns; r++)
+        if (v[r].mode == PM_RE) re[n++] = r;
+    for (int pass = 0; pass < 3; pass++)
+        for (int i = 0; i < n; i++) {
+            const int r = re[i];
+            for (int j = 0; j < c->nin[r]; j++) require(c, v, c->in[r][j], v[r].s1, 0);
+        }
+}
 static void apply(const pctx *c, sv *v, int s, int mode)
 {
     sv *q = &v[s];
@@ -217,10 +333,7 @@ static void apply(const pctx *c, sv *v, int s, int mode)
     q->e0 = T(q->lastb);
     q->s1 = T(q->cut) - 100;
     /* every recomputation's inputs at its time (this one's, and those an earlier one needed of s) */
-    for (int pass = 0; pass < 3; pass++)
-        for (int r = 0; r < c->ns; r++)
-            if (v[r].mode == PM_RE)
-                for (int j = 0; j < c->nin[r]; j++) require(c, v, c->in[r][j], v[r].s1, 0);
+    require_res(c, v);
 }
 
 /* PM_OFFA (NWC_MEM_OVERLAP): the round trip on a copy stream while the kernels run. The download starts after the last use
@@ -244,10 +357,7 @@ static void apply_m(const pctx *c, sv *v, int s, int mode)
     if (jd - 1 > q->lastb) q->e0 = T(jd - 1);
     if (T(u) - 100 < q->s1) q->s1 = T(u) - 100;
     /* (the recomputes' inputs again: one at the moved upload's own time, a copy at T(u) - 100, sorts before the upload, cmpop) */
-    for (int pass = 0; pass < 3; pass++)
-        for (int r = 0; r < c->ns; r++)
-            if (v[r].mode == PM_RE)
-                for (int j = 0; j < c->nin[r]; j++) require(c, v, c->in[r][j], v[r].s1, 0);
+    require_res(c, v);
 }
 /* its estimated cost: the copies' time the kernels in its gap do not cover, each way, less what the other overlapped copies
    already take of that direction's stream in the gap (a download from the gap's start, an upload ending at its end: the
@@ -301,7 +411,7 @@ static int cmpoff(const void *a, const void *b)
 }
 static size_t pack1(item *it, int n, int order, int best)
 {
-    item **o = malloc((size_t)(n + 1) * sizeof *o), **pl = malloc((size_t)(n + 1) * sizeof *pl), **ov = malloc((size_t)(n + 1) * sizeof *ov);
+    item **o = malloc((size_t)(n + 1) * sizeof *o), **pl = malloc((size_t)(n + 1) * sizeof *pl);
     for (int i = 0; i < n; i++) o[i] = &it[i];
     pk_order = order;
     qsort(o, (size_t)n, sizeof *o, cmpitem);
@@ -309,23 +419,27 @@ static size_t pack1(item *it, int n, int order, int best)
     int np = 0;
     for (int i = 0; i < n; i++) {
         item *a = o[i];
-        int no = 0;
-        for (int j = 0; j < np; j++)
-            if (pl[j]->s <= a->e && a->s <= pl[j]->e) ov[no++] = pl[j];
-        qsort(ov, (size_t)no, sizeof *ov, cmpoff);
+        /* (pl is kept in offset order, so the items overlapping a in time come in offset order without a sort of
+           their own: that sort was 41% of winding train's step-0 host time. The order of equal offsets does not
+           change the result: the first of them that fits breaks or records the same gap, the rest end at or past it) */
         size_t at = 0, bat = (size_t)-1, bgap = (size_t)-1;
-        for (int j = 0; j < no; j++) {
-            if (ov[j]->off >= at + a->b) {
+        for (int j = 0; j < np; j++) {
+            const item *q = pl[j];
+            if (!(q->s <= a->e && a->s <= q->e)) continue;
+            if (q->off >= at + a->b) {
                 if (!best) break;
-                if (ov[j]->off - at < bgap) bgap = ov[j]->off - at, bat = at;
+                if (q->off - at < bgap) bgap = q->off - at, bat = at;
             }
-            if (ov[j]->off + ov[j]->b > at) at = ov[j]->off + ov[j]->b;
+            if (q->off + q->b > at) at = q->off + q->b;
         }
         if (best && bat != (size_t)-1) at = bat;
-        a->off = at, pl[np++] = a;
+        a->off = at;
+        int lo = 0, hi = np;   /* (after the equal offsets) */
+        while (lo < hi) { const int m = (lo + hi) / 2; if (pl[m]->off <= at) lo = m + 1; else hi = m; }
+        memmove(pl + lo + 1, pl + lo, (size_t)(np - lo) * sizeof *pl), pl[lo] = a, np++;
         if (at + a->b > top) top = at + a->b;
     }
-    free(o), free(pl), free(ov);
+    free(o), free(pl);
     return top;
 }
 static size_t pack(item *it, int n)
@@ -847,6 +961,7 @@ static void *mix_run(void *arg)
     sv *v = j->v, *w = malloc(((size_t)ns + 1) * sizeof *w);
     const sv *v0 = j->v0;
     ev *E = malloc((size_t)(8 * ns + 4) * sizeof *E);
+    dv *D = malloc((size_t)(16 * ns + 4) * sizeof *D);
     int *sc = malloc(((size_t)ns + 1) * sizeof *sc);
     int nre = 0, noff = 0, ncmp = 0, nwin = 0, nit = 0;
     double extra = 0, ta;
@@ -858,7 +973,8 @@ static void *mix_run(void *arg)
     for (int round = 0; round < 6 && (double)arena > target0; round++) {
         for (int it = 0; it < 4 * ns; it++) {
             double ex0, tpk = 0;
-            const double pk0 = peak(c, v, target, &ex0, E, &tpk);
+            int nE = 0;
+            const double pk0 = peak_n(c, v, target, &ex0, E, &tpk, &nE);
             if (pk0 <= target) break;
             /* scored: the candidates whose gap (freed between their last use before it and the next use) spans the peak, the
                only ones that can lower it; all of them when none does; of those the PL_SCORE largest. (Scoring every
@@ -887,7 +1003,7 @@ static void *mix_run(void *arg)
                     memcpy(w, v, (size_t)ns * sizeof *w);
                     apply_m(c, w, s, m);
                     double ex1;
-                    const double pk1 = peak(c, w, target, &ex1, E, nullptr);
+                    const double pk1 = cand_peak(c, v, w, target, &ex1, E, nE, D);
                     const double gain = (pk0 - pk1) + 0.5 * (ex0 - ex1);
                     const double cost = m == PM_RE    ? c->kt[c->writer[s]]
                                         : m == PM_CMP ? 3.0 * (double)c->bytes[s] / (gpu ? 700e9 : 40e9) + 6e-6
@@ -924,7 +1040,7 @@ static void *mix_run(void *arg)
                     double cost = 0;
                     for (int i = 0; i < n; i++) apply(c, w, sc[i], PM_RE), cost += c->kt[c->writer[sc[i]]];
                     double ex1;
-                    const double pk1 = peak(c, w, target, &ex1, E, nullptr), gain = (pk0 - pk1) + 0.5 * (ex0 - ex1);
+                    const double pk1 = cand_peak(c, v, w, target, &ex1, E, nE, D), gain = (pk0 - pk1) + 0.5 * (ex0 - ex1);
                     if (gain <= 0 || cost <= 0) continue;
                     int j = nb < PL_TOP ? nb++ : PL_TOP;
                     if (j == PL_TOP && gain / cost <= bs[PL_TOP - 1]) continue;
@@ -959,7 +1075,7 @@ static void *mix_run(void *arg)
         if (now_s() - ta > 60) break;
     }
     j->nre = nre, j->noff = noff, j->ncmp = ncmp, j->nwin = nwin, j->nit = nit, j->extra = extra, j->arena = arena;
-    free(w), free(E), free(sc);
+    free(w), free(E), free(D), free(sc);
     return nullptr;
 }
 

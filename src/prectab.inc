@@ -31,6 +31,14 @@
        training bf16 321 ms, mx4 312 (deviation 1.8, over); inference bf16 121 ms, fp8 109 (25x), mx4 103 (89x), both over.
        Training again (mcc 061c092, the block-scaled wgrad firing, a new signature): bf16 329 ms, mx4 297 (deviation 1.8, over) */
     "winding train ccbb175cc11f5d5f 313 fbfbfbfbffbfbfbfbffbfbfbfbffbfbbbbbbbbbbbfbffbfbfbfbffbffbffbfbffbffbffbfbfbffbffbffbfbfbffbffbffbfbffbffbfbffbfbffbffbffbfbfbffbffbfbffbffbfbfbffbffbfbbbbbbbbbbbbbbbbbbbbbbbbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    /* winding train at 192^3 (RTX 5060 Ti, 2026-12-11, mcc 67938e1, 866 sites): the bf16 baseline with the decoder's 192^3
+       level (decoder.block0, skip0, up0: 16 sites, its activations, gradients and weights) fp8. A per-site search
+       (NWC_PREC_SET, NWC_PREC_SITES): fp8 by region and level over the baseline, 6 steps each, ranked by time saved; only
+       this level saved (170 ms a step; the 48^3-and-coarser and 96^3 levels none, the encoder's 192^3 30 ms, the heads' none).
+       33 steps on real data (/data/ct-det/par) against f32: mean deviation over steps 12-32 0.020 (the baseline's own 0.027),
+       step 32 1.121 against f32's 1.101; with the encoder's 192^3 level as well 0.064, out. Kernel time 6585 against
+       7062 ms (-6.7%). fp8 throughout (88888): 0.080; the old corpus rule (48484): 0.55 */
+    "winding train ccbb175cc11f5d5f 866 fbfbfbfbffbfbfbfbffbfbfbfbffbfbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbfbffbfbfbfbffbffbffbfbffbffbffbfbfbffbffbffbfbf8888888888888fbffbfbffbfbfbbbfbffbffbfbfbffbffbfbffbffbfbfbfbbbfbffbfbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbfbfbfbffbffbfbfbfbfbbbfbfbfbffbffbfbfbfbfbbbfbfbfbffbffbfbfbfbfbfffffffffffffffffffffffffffffffffbbfbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbfffffffffffffff888ffffffffffffffffffffffffbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     "winding infer ba416522144f60ca 237 fbfbfbfbffbfbfbfbffbfbfbfbffbfbbbbbbbbbbbfbffbfbfbfbffbffbffbfbffbffbffbfbfbffbffbffbfbfbffbffbffbfbffbffbfbffbfbffbffbffbfbfbffbffbfbffbffbfbfbffbffbfbbbbbbbbbbbbbbbbbbbbbbbbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfb",
     /* dinovol and dinovol_vit (RTX 5060 Ti): dinovol's training mx4 throughout (mcc 061c092, the block-scaled wgrad firing
        again: 363 against bf16's 408 ms, x1.12, within the bound); dinovol_vit's training the bf16 baseline (mx4 within the
