@@ -398,8 +398,8 @@ rprep() {
     fi
     rsh "$h" "touch $d/cache/.seeded"
 }
-hasjob() {   # HOST: does the queue hold a job it could run (its memory unknown yet: any GPU job)
-    while read -r c gb j; do canrun "$1" 0 "$gb" "$j" && return 0; done < "$WORK/queue"
+hasjob() {   # HOST [MEM]: does the queue hold a job it could run (MEM unknown or not given: any GPU job)
+    while read -r c gb j; do canrun "$1" "${2:-0}" "$gb" "$j" && return 0; done < "$WORK/queue"
     return 1
 }
 worker() {   # HOST: prep, then jobs until the queue has none for it
@@ -442,7 +442,9 @@ slot() {   # HOST MEM: jobs until the queue has none for the host
     h=$1 mem=$2
     while :; do
         n=$(pop "$h" "$mem")
-        if [ -z "$n" ]; then hasjob "$h" || break; sleep 3; continue; fi
+        # (its own memory: asked as unknown, a 24 GB job no GPU here could run kept every slot waiting, and the gate never
+        # reached its end to skip it - c292489's, 50 min)
+        if [ -z "$n" ]; then hasjob "$h" "$mem" || break; sleep 3; continue; fi
         set -- $n; j=$3 sh_=$2
         f=$WORK/jobs/$(echo "$j" | tr ':/' '__').out
         a=$(date +%s); hrun "$h" job "$j" SHARED=$sh_ > "$f" 2>&1; b=$(date +%s)
