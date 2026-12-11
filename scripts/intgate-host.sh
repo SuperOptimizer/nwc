@@ -141,10 +141,10 @@ mode:*)
     m=${JOB#mode:} np=0
     # (fp8 and mx4 leave out the plain tests when the gate runs def, PLAINDONE: they run the same there; NWC_T_PLAIN)
     case $m in fp8|mx4) [ "${PLAINDONE:-0}" = 1 ] && np=1 ;; esac
-    NWC_TEST_NOPLAINS=$np NWC_TEST_MODES=$m NWC_TEST_J=${NWC_TEST_J:-8} NWC_TEST_REQUIRE_GPU=1 OUT=$O timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
+    NWC_TEST_NOPLAINS=$np NWC_TEST_MODES=$m NWC_TEST_J=${NWC_TEST_J:-${TESTJ:-8}} NWC_TEST_REQUIRE_GPU=1 OUT=$O timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
     suite_check "$O/t-$m.log" ;;
 ref)
-    NWC_SASS=ptxas MCUDA_CACHE=$CACHE/mcudahw-ptxas NWC_TEST_MODES=def NWC_TEST_J=${NWC_TEST_J:-8} NWC_TEST_REQUIRE_GPU=1 OUT=$O \
+    NWC_SASS=ptxas MCUDA_CACHE=$CACHE/mcudahw-ptxas NWC_TEST_MODES=def NWC_TEST_J=${NWC_TEST_J:-${TESTJ:-8}} NWC_TEST_REQUIRE_GPU=1 OUT=$O \
         timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
     suite_check "$O/t-def.log" ;;
 cpu)
