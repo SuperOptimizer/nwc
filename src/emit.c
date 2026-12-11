@@ -3152,9 +3152,17 @@ static void rs_add(const char *e1, const char *e2, const char *v)
 }
 /* the per-thread values rq<g>_<f> of field f (op max or sum) of each row group into rs_res[f]: through rs_sh, the row's
    threads in order */
-static void rs_combine(sbuf *b, int ng, const int *grow, int f, int mx, int BM, int ncid, const char *cid)
+static void rs_combine(sbuf *b, int ng, const int *grow, int f, int mx, int BM, int ncid, const char *cid, int quad)
 {
-    for (int g = 0; g < ng; g++) sb(b, "        rs_sh[(int)((%s) - m0)][%s] = rq%d_%d;\n", rs_e1[grow[g]], cid, g, f);
+    for (int g = 0; g < ng; g++) {
+        if (quad) {   /* (the mma's 4 lanes of a row first, by shuffles in a fixed pattern: then a warp column one value a row) */
+            for (int o = 1; o <= 2; o <<= 1)
+                if (mx) sb(b, "        { const float u = __shfl_xor_sync(0xffffffffu, rq%d_%d, %d); rq%d_%d = u > rq%d_%d ? u : rq%d_%d; }\n", g, f, o, g, f, g, f, g, f);
+                else sb(b, "        rq%d_%d += __shfl_xor_sync(0xffffffffu, rq%d_%d, %d);\n", g, f, g, f, o);
+            sb(b, "        if (t == 0) ");
+        } else sb(b, "        ");
+        sb(b, "rs_sh[(int)((%s) - m0)][%s] = rq%d_%d;\n", rs_e1[grow[g]], cid, g, f);
+    }
     sb(b, "        __syncthreads();\n        for (int r = threadIdx.x; r < %d; r += blockDim.x) {\n            float a = rs_sh[r][0];\n", BM);
     sb(b, "            for (int i = 1; i < %d; i++) a = %s;\n", ncid, mx ? "rs_sh[r][i] > a ? rs_sh[r][i] : a" : "a + rs_sh[r][i]");
     sb(b, "            rs_res[%d][r] = a;\n        }\n        __syncthreads();\n", f);
@@ -3170,7 +3178,7 @@ static void rs_term(sbuf *b, const kern *k, int j, int h, int g)
     else sb(b, "                rq%d_%d += t%d;\n", g, f, k->xr[j]);
     sb(b, "                }\n");
 }
-static void emit_rs(sbuf *b, const jprog *p, const kern *k, const gcfg *c, const char *cid, int ncid)
+static void emit_rs(sbuf *b, const jprog *p, const kern *k, const gcfg *c, const char *cid, int ncid, int quad)
 {
     const int BM = c->bm, BN = c->bn, F = k->rspf;
     const int64_t T = (k->gn + BN - 1) / BN;
@@ -3214,7 +3222,7 @@ static void emit_rs(sbuf *b, const jprog *p, const kern *k, const gcfg *c, const
         for (int j = 0; j < k->rs; j++) {
             if ((pass == 1) != (k->rsk[j] == RS_MAX)) continue;
             const int mx = k->rsk[j] == RS_MAX || k->rsk[j] == RS_SELMAX;
-            for (int h = 0; h <= (k->rsk[j] == RS_SELMAX); h++) rs_combine(b, ng, grow, k->rsf[j] + h, mx, BM, ncid, cid);
+            for (int h = 0; h <= (k->rsk[j] == RS_SELMAX); h++) rs_combine(b, ng, grow, k->rsf[j] + h, mx, BM, ncid, cid, quad);
         }
         sb(b, "        }\n");
     }
@@ -3350,7 +3358,7 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                 } else if (k->rs) rs_add(e1, e2, v);
                 else gemm_store(b, k, c, stor, e1, e2, v, dsplit);
             }
-        if (k->rs) emit_rs(b, p, k, c, "tc", RX);
+        if (k->rs) emit_rs(b, p, k, c, "tc", RX, 0);
         sb(b, "}\n");
         return;
     }
@@ -3384,8 +3392,8 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                 }
         if (k->rs) {
             char cid[48];
-            snprintf(cid, sizeof cid, "((w %% %d) * 4 + t)", WX);
-            emit_rs(b, p, k, c, cid, 4 * WX);
+            snprintf(cid, sizeof cid, "(w %% %d)", WX);
+            emit_rs(b, p, k, c, cid, WX, 1);
         }
         sb(b, "}\n");
         return;
@@ -3529,8 +3537,8 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
             }
     if (k->rs) {
         char cid[48];
-        snprintf(cid, sizeof cid, "((w %% %d) * 4 + t)", WX);
-        emit_rs(b, p, k, c, cid, 4 * WX);
+        snprintf(cid, sizeof cid, "(w %% %d)", WX);
+        emit_rs(b, p, k, c, cid, WX, 1);
     }
     sb(b, "}\n");
     unroll_note(b);
@@ -3642,15 +3650,16 @@ static int ksplit(const kern *k, const gcfg *c, int sms)
     return s < 1 ? 1 : (int)s;
 }
 static int gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int max);
-/* (row statistics, kern rs: tiles of 64 columns or more - the partials' n tiles - and at most 64 x 128, their shared arrays
-   beside the operands'; no split-K, no tcgen05 tile: emit_rs is in the mma and FMA epilogues) */
+/* (row statistics, kern rs: tiles of 64 columns or more - the partials' n tiles; no split-K, no tcgen05 tile: emit_rs is in
+   the mma and FMA epilogues. Up to 128 x 128: its shared arrays are a row's warp columns (the mma's lanes shuffled first),
+   a few KB beside the operands' - capped at 64 x 128 with a slot a lane, the logits GEMM ran 6.3 ms, 2.5x its floor) */
 int nwc_gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int max)
 {
     int n = gemm_candidates(k, prec, sms, out, max);
     if (!k->rs) return n;
     int m = 0;
     for (int i = 0; i < n; i++)
-        if (out[i].bn >= 64 && out[i].bm * out[i].bn <= 64 * 128 && out[i].prec != GP_TC5) out[m] = out[i], out[m++].split = 1;
+        if (out[i].bn >= 64 && out[i].prec != GP_TC5) out[m] = out[i], out[m++].split = 1;
     return m;
 }
 static int gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int max)
