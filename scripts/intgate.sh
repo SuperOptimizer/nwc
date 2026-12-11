@@ -245,11 +245,27 @@ rprep() {
     fi
     rsh "$h" "touch $d/cache/.seeded"
 }
+hasjob() {   # HOST: does the queue hold a job it could run (its memory unknown yet: any GPU job)
+    while read -r c gb j; do canrun "$1" 0 "$gb" "$j" && return 0; done < "$WORK/queue"
+    return 1
+}
 worker() {   # HOST: prep, then jobs until the queue has none for it
     h=$1
     t0=$(date +%s)
-    if [ "$(kind "$h")" = local ]; then mkdir -p "$WORK/h/$h"; r=$(NOBUILD=1 hrun "$h" prep 2>&1 | tail -1)
-    else r=$(rprep "$h" >/dev/null 2>&1 && hrun "$h" prep 2>&1 | tail -1); fi
+    # (in the background, given up once the queue holds nothing this host could run: a GPU host waiting up to an hour for
+    # another run to release it kept a gate open after the other hosts had run every job)
+    pf=$WORK/prep-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)
+    if [ "$(kind "$h")" = local ]; then mkdir -p "$WORK/h/$h"; (NOBUILD=1 hrun "$h" prep > "$pf" 2>&1) &
+    else (rprep "$h" >/dev/null 2>&1 && hrun "$h" prep > "$pf" 2>&1) & fi
+    pp=$!
+    while kill -0 $pp 2>/dev/null; do
+        if ! hasjob "$h"; then
+            pkill -TERM -P $pp 2>/dev/null; kill -TERM $pp 2>/dev/null
+            tline "prep" "$h" "$t0" "$(date +%s)" 0 "given up: no job left for it"; return
+        fi
+        sleep 5
+    done
+    r=$(tail -1 "$pf" 2>/dev/null)
     t1=$(date +%s)
     case $r in "RESULT OK"*) tline "prep" "$h" "$t0" "$t1" 0 "${r#RESULT OK }" ;;
     *) tline "prep" "$h" "$t0" "$t1" 1 "${r:-no answer}"; echo "prep|$h|FAIL|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"; return ;; esac
