@@ -689,6 +689,88 @@ static int pick_bits(void)
     if (e && *e && strcmp(e, "bits") && strcmp(e, "time")) nwc_fail("NWC_PREC_PICK=%s: bits or time", e);
     return !(e && !strcmp(e, "time"));
 }
+/* NWC_PREC_GROUPS=8|4 (search): after the candidates, the choice refined by groups of sites - a region of the net (the nearest
+   parameter's name, its first three parts up to a numbered one: winding.atlas.decoder, refiners) at one resolution (a site's
+   voxels) - each group's sites at fp8 (8) or mx4 (4), every group timed over the choice, then admitted greedily, the most time
+   saved first, while the A/B stays within the bound and the step gets 1% faster (the winding model's training: its decoder's
+   192^3 level fp8, -6.7% kernel time within bf16's drift; fp8 everywhere drifted 3x). Groups under 2% of the sites' voxels skipped */
+static int groups_on(void)
+{
+    const char *e = getenv("NWC_PREC_GROUPS");
+    return e && (!strcmp(e, "8") || !strcmp(e, "4")) ? e[0] : 0;
+}
+static const char *site_op(const site *s, char *buf, size_t n);
+static void site_region(const site *s, char *out, size_t n)
+{
+    char op[256];
+    site_op(s, op, sizeof op);
+    const char *at = strstr(op, " of ");
+    if (!at) at = strstr(op, " near ");
+    out[0] = 0;
+    if (!at) return;
+    const char *m = strchr(at + 1, ' ') + 1;
+    size_t k = 0;
+    for (int part = 0; part < 3 && *m && *m != ' '; part++) {
+        const char *e = m;
+        while (*e && *e != '.' && *e != ' ') e++;
+        int num = e > m;
+        for (const char *c = m; c < e; c++) num &= *c >= '0' && *c <= '9';
+        if (num) break;
+        if (k + (size_t)(e - m) + 2 >= n) break;
+        if (k) out[k++] = '.';
+        memcpy(out + k, m, (size_t)(e - m)), k += (size_t)(e - m), out[k] = 0;
+        if (*e != '.') break;
+        m = e + 1;
+    }
+}
+static void refine_groups(trial *T, const site *S, int ns, const char *head, double lim, char **win, double *best, double *bdev, int vb)
+{
+    const char f = (char)groups_on();
+    int *g = malloc((size_t)ns * sizeof *g), ng = 0;
+    char (*reg)[96] = malloc((size_t)ns * sizeof *reg), last[96] = "";
+    int64_t *gv = calloc((size_t)ns, sizeof *gv), *gvox = calloc((size_t)ns, sizeof *gvox), tot = 0;
+    for (int i = 0; i < ns; i++) {
+        g[i] = -1;
+        const int64_t v = site_vox(&S[i]);
+        if (!S[i].t || head[i] || !v || lvl((*win)[i]) >= lvl(f)) continue;
+        char r[96];
+        site_region(&S[i], r, sizeof r);
+        if (!r[0]) snprintf(r, sizeof r, "%s", last);   /* (unnamed: the region of the site before it) */
+        snprintf(last, sizeof last, "%s", r);
+        int j = 0;
+        while (j < ng && !(gv[j] == v && !strcmp(reg[j], r))) j++;
+        if (j == ng) gv[ng] = v, snprintf(reg[ng], sizeof reg[ng], "%s", r), ng++;
+        g[i] = j, gvox[j] += v, tot += v;
+    }
+    double *tg = malloc((size_t)(ng + 1) * sizeof *tg);
+    int *ord = malloc((size_t)(ng + 1) * sizeof *ord), no = 0;
+    char *cs = malloc((size_t)ns + 1);
+    for (int j = 0; j < ng; j++) {
+        tg[j] = 1e30;
+        if (gvox[j] * 50 < tot) continue;
+        for (int i = 0; i < ns; i++) cs[i] = g[i] == j ? f : (*win)[i];
+        cs[ns] = 0;
+        jprog *p = build_as(T, cs);
+        tg[j] = time_as(T, p, cs);
+        nwc_jit_drop(p);
+        if (vb) fprintf(stderr, "nwc prec: group %s at %lld voxels (%lld sites' voxels) %c: %.3f ms against %.3f\n", reg[j][0] ? reg[j] : "?", (long long)gv[j], (long long)gvox[j], f, tg[j] * 1e3, *best * 1e3);
+        if (tg[j] < 0.99 * *best) ord[no++] = j;
+    }
+    for (int a = 1; a < no; a++)
+        for (int b = a; b > 0 && tg[ord[b]] < tg[ord[b - 1]]; b--) { const int x = ord[b]; ord[b] = ord[b - 1], ord[b - 1] = x; }
+    for (int o = 0; o < no; o++) {
+        const int j = ord[o];
+        for (int i = 0; i < ns; i++) cs[i] = g[i] == j ? f : (*win)[i];
+        cs[ns] = 0;
+        jprog *p = build_as(T, cs);
+        const double t = time_as(T, p, cs), d = t < 0.99 * *best ? nwc_ptrial_dev(T, p, nullptr, cs) : -1;
+        nwc_jit_drop(p);
+        const int ok = d >= 0 && d <= lim;
+        if (vb) fprintf(stderr, "nwc prec: group %s at %lld voxels admitted? %.3f ms, deviation %.2e (bound %.2e): %s\n", reg[j][0] ? reg[j] : "?", (long long)gv[j], t * 1e3, d, lim, ok ? "yes" : d < 0 ? "no (not 1% faster)" : "no (over)");
+        if (ok) free(*win), *win = dupas(cs), *best = t, *bdev = d;
+    }
+    free(g), free(reg), free(gv), free(gvox), free(tg), free(ord), free(cs);
+}
 static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, site *S, int ns)
 {
     const double t0 = now();
@@ -790,6 +872,7 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
        choice kept only when NWC_PREC_MARGIN (3%) faster, else the baseline (a tie, or within noise). The search's other times are
        one program each, in turn: ift3's inference chose bf16 storage with e4m3 weights at 8.77 ms against the f32 storage's
        8.43 (bits: the cheapest passing, unchecked against time), the benchmark 13.6 against 11.5 ms (NWC_PREC=f32) */
+    if (groups_on()) refine_groups(T, S, ns, head, lim, &win, &best, &bdev, vb);
     char *base = malloc((size_t)ns + 1);
     for (int i = 0; i < ns; i++) base[i] = S[i].kind == S_W ? 'b' : 'f';
     base[ns] = 0;
@@ -1045,6 +1128,7 @@ static void knobs_of(char *knobs, size_t n)
              (int)envf("NWC_PREC_REPEAT", 2), getenv("NWC_ACT_SR") ? getenv("NWC_ACT_SR") : "", getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "",
              getenv("NWC_PREC_PROTECT") ? getenv("NWC_PREC_PROTECT") : "");
     if (strcmp(nwc_ckpt_trained(), "f32")) snprintf(knobs + strlen(knobs), n - strlen(knobs), " t%s", nwc_ckpt_trained());
+    if (groups_on()) snprintf(knobs + strlen(knobs), n - strlen(knobs), " g%c", groups_on());
 }
 /* auto's choice; a table entry also seeds the search's cache (NWC_PREC=search then takes the calibrated choice) */
 static char *auto_choice(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, const site *S, int ns)
