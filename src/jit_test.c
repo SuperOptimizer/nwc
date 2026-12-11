@@ -62,10 +62,11 @@ static int big(int bk)
         nt_step_end();
         nt_free_all();
     }
-    double ew = 0;
+    double esu = 0, em = 0, ec = 0;
     for (int i = 0; i < NR; i++)
-        ew = fmax(ew, fmax(fmax(fabs(ys[1][i] - ys[0][i]) / (1 + fabs(ys[0][i])), fabs(ym[1][i] - ym[0][i])), fabs(yc[1][i] - yc[0][i]) / (1 + fabs(yc[0][i]))));
-    printf("  %d row sums, maxima and column sums of %d: worst error %.2g\n", NR, NC, ew);
+        esu = fmax(esu, fabs(ys[1][i] - ys[0][i]) / (1 + fabs(ys[0][i]))), em = fmax(em, fabs(ym[1][i] - ym[0][i])), ec = fmax(ec, fabs(yc[1][i] - yc[0][i]) / (1 + fabs(yc[0][i])));
+    const double ew = fmax(esu, fmax(em, ec));
+    printf("  %d row sums, maxima and column sums of %d: worst error %.2g (sums %.2g, maxima %.2g, column sums %.2g)\n", NR, NC, ew, esu, em, ec);
     bad |= !fp_le(ew, 1e-5);
     free(y), free(ys[0]), free(ys[1]), free(ym[0]), free(ym[1]), free(yc[0]), free(yc[1]);
     /* a permute with arithmetic, odd sizes: a tiled transpose on the GPU (emit.c nwc_cu_tmap) */
