@@ -2510,7 +2510,11 @@ static void ld_loop(sbuf *b, const ldop *o, const char *store, int jst)
         }
         if (o->vec) {
             const xn *l = &k->p.x[o->root];
-            sb(b, "                q4 = *(const float4 *)&b%d[t%d];\n            }\n", l->a, l->b);
+            if ((int)k->p.prog->slot[l->a].dt == ST_BF16) {
+                sb(b, "                const uint2 u4 = *(const uint2 *)&b%d[t%d];\n", l->a, l->b);
+                sb(b, "                q4 = make_float4(__uint_as_float(u4.x << 16), __uint_as_float(u4.x & 0xffff0000u), __uint_as_float(u4.y << 16), "
+                      "__uint_as_float(u4.y & 0xffff0000u));\n            }\n");
+            } else sb(b, "                q4 = *(const float4 *)&b%d[t%d];\n            }\n", l->a, l->b);
             static const char *const qc[4] = {"x", "y", "z", "w"};
             for (int i = 0; i < 4; i++) sb(b, "            r%s_%d = q4.%s;\n", o->tag, o->vec == 4 ? j + i : j + 2 * i, qc[i]);
             sb(b, "        }\n");
@@ -2655,7 +2659,7 @@ static int vgrp(const xpool *p, int e, int d, int64_t *c, int64_t *g)
         return 0;
     }
 }
-/* the vector width an operand's loads take (ldop vec): its root a plain load of an f32 buffer whose index, over 4 consecutive
+/* the vector width an operand's loads take (ldop vec): its root a plain load of an f32 or bf16 buffer whose index, over 4 consecutive
    values of k (order 1) or of the row (order 0) from a multiple of 4, is 4 consecutive 16-byte-aligned elements (vgrp); else
    0. NWC_GEMM_VEC=0: none */
 static int ld_vec(const kern *k, const ldop *o, int root, int rvi, int64_t rext)
@@ -2665,7 +2669,8 @@ static int ld_vec(const kern *k, const ldop *o, int root, int rvi, int64_t rext)
        encoder's 13829-row GEMMs loaded A a float at a time) */
     if ((e && !strcmp(e, "0")) || o->lit || !o->cnt || o->bk % 4 || (!o->ord && rext % 4) || o->rows % 4) return 0;
     const xn *l = &k->p.x[root];
-    if (l->k != X_LOAD || k->p.prog->slot[l->a].dt != NT_F32 || k->p.prog->slot[l->a].cl) return 0;
+    if (l->k != X_LOAD || (k->p.prog->slot[l->a].dt != NT_F32 && (int)k->p.prog->slot[l->a].dt != ST_BF16) || k->p.prog->slot[l->a].cl)
+        return 0;   /* (bf16: 4 values an 8-byte load, lower.c gemm_bf16_store's operands) */
     const int w = o->ord ? 4 : 8, d = o->ord ? 3 : rvi;
     if (o->cnt % w || (o->rows * o->bk / w) % o->nthr) return 0;
     if (o->ord && k->gk % 4) return 0;
