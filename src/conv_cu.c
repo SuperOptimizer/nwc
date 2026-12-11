@@ -292,7 +292,7 @@ static void plan(const kern *k, dplan *c)
            64 x 48 15.1 -> 10.1 ms, 65 x 32 14.4 -> 10.2), else 8 z planes (32 x 32 5.8 -> 4.0, 48 x 32 9.7 -> 6.1, staged
            32 x 32 8.5 -> 7.3); a staged 48 x 48 stays (20.0; 21.8 and 22.2 so). NWC_MX_SHAPE=0: not) */
         const char *mse = getenv("NWC_MX_SHAPE");
-        if (c->mx == 1 && !c->tp && !c->sp && !c->w4 && KD * KH * KW == 27 && !any_dv(dv) && c->O[0] % 8 == 0 && c->O[1] % 8 == 0 && c->O[2] % 8 == 0 &&
+        if (c->mx == 1 && !c->tp && !c->sp && !c->w4 && KD * KH * KW == 27 && !k->bd && !k->dph[0] && !any_dv(dv) && c->O[0] % 8 == 0 && c->O[1] % 8 == 0 && c->O[2] % 8 == 0 &&
             nwc_gpu_has(GPU_MXMMA) && !(mse && !strcmp(mse, "0"))) {   /* (whole tiles: 4 warps on a partial one went wrong, act_quant_tp) */
             if (!c->sq && (c->Ci > 48 || c->BM >= 48)) nw = 4;
             else if (c->BM <= 32) c->TZ = 8;
