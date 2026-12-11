@@ -2616,10 +2616,15 @@ int main(int argc, char **argv)
     const int total = steps + bench;
     double tmin = 1e30, tsum = 0, tb0 = 0;
     const int async = !train && !getenv("WINDING_SYNC");
+    /* train --bench: the timed steps launched async too (the next step's trace, gradient and graph key built on the host while
+       the device runs this one: synchronous, the host's ~107 ms a step left the device idle, and a loaded host stretched it - the
+       same commit 1970 ms a step quiet, 2215 at load 80). Not with --ref or the per-step debug checks, which read each step's
+       values; a step's printed loss is the one before it (landed at this step's end). WINDING_SYNC=1: each step waited */
+    const int tasync = train && bench && !ref && !getenv("WINDING_SYNC") && !getenv("WINDING_GRADCHECK") && !getenv("WINDING_PCHECK");
     floss_t fl = {0};
     if (train && full_loss) fl = floss_prep(gtp, gtv, fr, (int)M);
     for (int s = 0; s < total; s++) {
-        if (s == steps && async) nt_sync(), tb0 = now();   /* (async: the bench's steps timed together, from here to the last's outputs) */
+        if (s == steps && (async || tasync)) nt_sync(), tb0 = now();   /* (async: the bench's steps timed together, from here to the last's outputs) */
         const double ts = now();
         nt_step_begin();
         nt x = fin(5, (int64_t[]){1, 1, SIDE, SIDE, SIDE}, ct);
@@ -2658,11 +2663,13 @@ int main(int argc, char **argv)
         }
         /* inference: each step launched and the next one built while it runs, its outputs landing during the next
            (nt_step_end_async: a cube's 1 GB of fields on the bus while the next one computes); WINDING_SYNC=1 waits for each */
-        if (async) nt_step_end_async();
+        const int sa = async || (tasync && s >= steps);
+        if (sa) nt_step_end_async();
         else nt_step_end();
         const double dt = now() - ts;
         if (s >= steps) tmin = dt < tmin ? dt : tmin, tsum += dt;
-        if (train) printf("step %d loss %.8f %.1f ms\n", s, loss, 1e3 * dt);
+        if (train && sa) printf("step %d launched %.1f ms (step %d loss %.8f)\n", s, 1e3 * dt, s - 1, loss);
+        else if (train) printf("step %d loss %.8f %.1f ms\n", s, loss, 1e3 * dt);
         if (getenv("WINDING_PCHECK"))   /* debug: parameters gone non-finite */
             for (int g = 0; g < nopt; g++)
                 for (int j = 0; j < opt[g].n; j++) {
@@ -2711,7 +2718,8 @@ int main(int argc, char **argv)
         if (!train && s < steps) printf("step %d %.1f ms\n", s, 1e3 * dt);
     }
     nt_sync();   /* (the last step's outputs) */
-    if (async && bench) tmin = tsum / bench > 0 ? (now() - tb0) / bench : tmin, tsum = tmin * bench;   /* (a step's own time is its launch: the throughput) */
+    if (tasync) printf("step %d loss %.8f\n", total - 1, loss);
+    if ((async || tasync) && bench) tmin = tsum / bench > 0 ? (now() - tb0) / bench : tmin, tsum = tmin * bench;   /* (a step's own time is its launch: the throughput) */
     if (bench) printf("winding: %s step min %.1f ms, mean %.1f ms over %d\n", train ? "train" : "infer", 1e3 * tmin, 1e3 * tsum / bench, bench);
     if (!train) {
         compare(ref, "enc_band", o_band, V, 1), compare(ref, "enc_normal", o_normal, 3 * V, 3), compare(ref, "enc_embedding", o_emb, EDIM * V, EDIM);

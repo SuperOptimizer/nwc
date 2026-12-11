@@ -286,6 +286,9 @@ double ink_now(void)
 void ink_stats_reset(void) { memset(&ST, 0, sizeof ST); }
 void ink_stats_add(double step_s, int64_t tiles) { ST.step_s += step_s, ST.tiles += tiles, ST.steps++; }
 ink_stats ink_last_stats(void) { return ST; }
+static int FLOATMAPS;
+void ink_set_float_maps(int on) { FLOATMAPS = on; }
+int ink_float_maps(void) { return FLOATMAPS; }
 
 void ink_run_tiles(ink_model *m, const float *x, int64_t n, float *y)
 {

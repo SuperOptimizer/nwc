@@ -572,8 +572,60 @@ static int64_t site_vox(const site *s)
     for (int d = 2; d < t->rank; d++) v *= t->shape[d];
     return v;
 }
+static int64_t numel(const nt_node *t)
+{
+    int64_t v = 1;
+    for (int d = 0; d < t->rank; d++) v *= t->shape[d];
+    return v;
+}
+/* the stored sites (activations, gradients) read mostly by map-sized reductions (keep[i] 1): the reductions whose output is at
+   least 1/256 of what they read (a reduction over one spatial axis, ink9um's depth fusion: sum and amax over z), reached from
+   the site through movement and elementwise ops (a staged operand counts as its conv), as many as the convs, GEMMs and
+   attentions so reached or more. Such a reduction
+   decodes a low-precision site one element at a time (13x its memory floor at fp8 on reader-v3's 2.5M-voxel stem, plus the
+   quantise kernel: that level 19% slower at fp8 though its conv ran faster). bf16 there is no cure: that site alone at bf16
+   ran 38% slower than auto (722 against 523 ms in kernels), the level at fp8 without it 3% (539). So the search's candidates
+   keep such a site f32, auto's inference format and the baseline's (NWC_PREC_MAPRED=0: not).
+   A norm's statistics (output a value per channel or group) are no such reduction. Returns the sites kept. */
+static int map_read(const site *S, int ns, char *keep)
+{
+    memset(keep, 0, (size_t)ns);
+    const char *e = getenv("NWC_PREC_MAPRED");
+    if (e && !strcmp(e, "0")) return 0;
+    size_t n;
+    nt_node *const *v = nwc_step_nodes(&n);
+    if (!n || !ns) return 0;
+    uint64_t lo = UINT64_MAX, top = 0;
+    for (size_t i = 0; i < n; i++) top = v[i]->id > top ? v[i]->id : top, lo = v[i]->id < lo ? v[i]->id : lo;
+    int *from = malloc(((size_t)(top - lo) + 1) * sizeof *from), *R = calloc((size_t)ns, sizeof *R), *G = calloc((size_t)ns, sizeof *G);
+    for (size_t i = 0; i <= top - lo; i++) from[i] = -1;
+#define FROM(u) ((u)->id >= lo && (u)->id <= top ? from[(u)->id - lo] : -1)
+    for (size_t i = 0; i < n; i++) {   /* (creation order: a node's inputs first) */
+        nt_node *t = v[i];
+        int s = -1;
+        for (int k = 0; k < t->nin && s < 0; k++) s = FROM(t->in[k]);
+        if (t->op == OP_QUANT && t->a[4] > 0 && t->a[4] <= ns && S[t->a[4] - 1].kind != S_W) {
+            const int k = S[t->a[4] - 1].kind;
+            if (s >= 0 && (k == S_SACT || k == S_SGRAD)) G[s]++;   /* (a staged operand: its conv reads the stored site) */
+            from[t->id - lo] = (int)t->a[4] - 1;
+            continue;
+        }
+        if (s < 0) continue;
+        if ((t->op >= OP_NEG && t->op <= OP_WHERE && t->op != OP_QUANT) || (t->op >= OP_RESHAPE && t->op <= OP_FLIP)) from[t->id - lo] = s;
+        else if (t->op == OP_SUM || t->op == OP_AMAX) R[s] += numel(t) * 256 >= numel(t->in[0]);
+        else if (t->op >= OP_MATMUL) G[s]++;
+    }
+#undef FROM
+    int nk = 0;
+    for (int i = 0; i < ns; i++)
+        if (R[i] && R[i] >= G[i]) keep[i] = 1, nk++;
+    free(from), free(R), free(G);
+    return nk;
+}
 void nwc_prec_cands(const site *S, int ns, const char *head, char *cand[NWC_PREC_NC])
 {
+    char *mr = malloc((size_t)ns + 1);
+    map_read(S, ns, mr);
     int64_t full = 0;   /* (the full resolution: candidate 7 keeps its sites) */
     for (int i = 0; i < ns; i++) full = site_vox(&S[i]) > full ? site_vox(&S[i]) : full;
     for (int c = 0; c < NWC_PREC_NC; c++) {
@@ -600,7 +652,10 @@ void nwc_prec_cands(const site *S, int ns, const char *head, char *cand[NWC_PREC
             const int l = lvl(s->p) < cap ? lvl(s->p) : cap;
             cand[c][i] = (s->kind == S_SACT || s->kind == S_SGRAD) && l == 1 ? 'f' : lvc[l];
         }
+    for (int i = 0; i < ns; i++)   /* (read by map-sized reductions: the baseline's f32, auto's inference format) */
+        if (mr[i]) cand[c][i] = 'f';
     }
+    free(mr);
 }
 /* 3. the f32 reference, K steps twice: a short training that does not reproduce itself (the device's atomics, a chaotic net)
    compares fewer steps: the most, halving, whose f32 runs agree within tol / 2 (a run's first k steps are the k-step run) */
@@ -694,9 +749,10 @@ static int pick_bits(void)
    voxels) - each group's sites at fp8 (8) or mx4 (4), every group timed over the choice, then admitted greedily, the most time
    saved first, while the A/B stays within the bound and the step gets 1% faster (the winding model's training: its decoder's
    192^3 level fp8, -6.7% kernel time within bf16's drift; fp8 everywhere drifted 3x). Groups under 2% of the sites' voxels skipped.
-   A screen only: a training line goes into prectab.inc after a 33-step real-data loss curve within the baseline's own drift
-   from f32 (the corpus' 48484 rule passed loose screens and lost winding's trajectory); an inference line after its output
-   error against f32 on real data within the net's tolerance */
+   A screen only: a line goes into prectab.inc after the net's real-data accept rule (docs/internals.md, "Accept rules":
+   winding training a 33-step loss curve within the baseline's own drift from f32, ultra 500-step block means, inference
+   the net's downstream output against f32; the corpus' 48484 rule passed loose screens and lost winding's trajectory) and
+   a 5% kernel-time saving */
 static int groups_on(void)
 {
     const char *e = getenv("NWC_PREC_GROUPS");
@@ -732,10 +788,12 @@ static void refine_groups(trial *T, const site *S, int ns, const char *head, dou
     int *g = malloc((size_t)ns * sizeof *g), ng = 0;
     char (*reg)[96] = malloc((size_t)ns * sizeof *reg), last[96] = "";
     int64_t *gv = calloc((size_t)ns, sizeof *gv), *gvox = calloc((size_t)ns, sizeof *gvox), tot = 0;
+    char *mr = malloc((size_t)ns + 1);
+    map_read(S, ns, mr);   /* (read by map-sized reductions: kept f32) */
     for (int i = 0; i < ns; i++) {
         g[i] = -1;
         const int64_t v = site_vox(&S[i]);
-        if (!S[i].t || head[i] || !v || lvl((*win)[i]) >= lvl(f)) continue;
+        if (!S[i].t || head[i] || mr[i] || !v || lvl((*win)[i]) >= lvl(f)) continue;
         char r[96];
         site_region(&S[i], r, sizeof r);
         if (!r[0]) snprintf(r, sizeof r, "%s", last);   /* (unnamed: the region of the site before it) */
@@ -772,7 +830,7 @@ static void refine_groups(trial *T, const site *S, int ns, const char *head, dou
         if (vb) fprintf(stderr, "nwc prec: group %s at %lld voxels admitted? %.3f ms, deviation %.2e (bound %.2e): %s\n", reg[j][0] ? reg[j] : "?", (long long)gv[j], t * 1e3, d, lim, ok ? "yes" : d < 0 ? "no (not 1% faster)" : "no (over)");
         if (ok) free(*win), *win = dupas(cs), *best = t, *bdev = d;
     }
-    free(g), free(reg), free(gv), free(gvox), free(tg), free(ord), free(cs);
+    free(g), free(reg), free(gv), free(gvox), free(tg), free(ord), free(cs), free(mr);
 }
 static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, site *S, int ns)
 {
@@ -1290,9 +1348,13 @@ static char *site_set(int nr, nt_node *const *roots, const int *kinds, const sit
         fprintf(d, "# %s %s graph, signature %016llx, sites %016llx, %d sites\n", *net_name ? net_name : "-", train ? "train" : "infer",
                 (unsigned long long)signature(nr, roots, kinds), (unsigned long long)site_sig(nr, kinds, S, ns), ns);
     }
-    for (int i = 0; d && i < ns; i++)
-        fprintf(d, "%d %s %c %lld%s %s\n", i, skn[S[i].kind], o[i], (long long)site_vox(&S[i]), head[i] ? " head" : "", S[i].t ? site_op(&S[i], op, sizeof op) : "-");
+    char *mr = malloc((size_t)ns + 1);
+    if (d) map_read(S, ns, mr);
+    for (int i = 0; d && i < ns; i++)   /* (mapred: read by map-sized reductions, kept f32 by the search) */
+        fprintf(d, "%d %s %c %lld%s%s %s\n", i, skn[S[i].kind], o[i], (long long)site_vox(&S[i]), head[i] ? " head" : "", mr[i] ? " mapred" : "",
+                S[i].t ? site_op(&S[i], op, sizeof op) : "-");
     if (d) fclose(d);
+    free(mr);
     free(head);
     return o;
 }
