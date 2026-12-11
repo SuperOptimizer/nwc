@@ -983,6 +983,22 @@ the fourth in a register (conv_direct and conv_fuse fail on the CPU run time; `M
 - mcuda's CPU run time computes the f32 direct conv kernels wrong (its x86-64 translation of their loops; `MCUDA_JIT=0`,
   `MCUDA_JIT_NOLOOP=1` or `MCUDA_JIT_NOCACHE=1` get them right), so without a GPU f32 convs keep the GEMM.
 
+### NVIDIA compute-sanitizer on our kernels (forlindesk2, /data/nwc-san)
+compute-sanitizer (memcheck, racecheck, initcheck, synccheck; /usr/local/cuda-13/bin) checks the cubins our own SASS
+makes: mcudahw loads them through libcuda, which the tool instruments. It injects through LD_PRELOAD, which the usual
+static nwc ignores ("terminated before first instrumented API call"), so it needs nwc built against glibc,
+dynamically:
+- `sh /data/nwc-san/csbuild.sh ~/.local/mcc-<rev> MICROC [NWC]` (MICROC: a microc checkout at that rev) builds
+  mcudahw on glibc (NWC/cs-hw), `NWC/build-glibc/nwc` and `build-glibc/examples/winding`, and `NWC/mccg-dir/mcc`, the
+  compiler nwc's JIT must call (`NWC_MCC`): C against glibc, its CPU kernels' .so linked `-nostdlib` (glibc's dlopen
+  refuses mcc's libc.so). Give it a cache of its own (`NWC_CACHE`): its .so files differ; GPU entries can be copied.
+- `sh /data/nwc-san/csan.sh TOOL OUT build-glibc/nwc test NAME`: the test dry (compiles, no lock), then under the
+  tool on gpu1 through scripts/gpurun.sh; `csw.sh`: winding infer on the f32 reference (`KERNELS`, `TOOLS`, `BISECT`).
+- `--kernel-name kns=NAME` (repeatable) keeps the slow instrumentation to the kernels in question.
+- `MCUDA_SASS_BISECT` hashes the module's PTX, which is mcc's: a value found with one mcc selects nothing with another.
+First findings (mcc cc8e81e, untuned): attn_fused clean on all four tools; the winding attention drift was a stale
+zero-register table in px (deterministic, so nothing for the sanitizers), not a race.
+
 ### Freezing: a standalone program from a run
 
 `nt_freeze_begin()` before the steps, `nt_freeze_write(dir, &opts)` after (`include/nt_data.h`, `src/freeze.c`): the programs the run
