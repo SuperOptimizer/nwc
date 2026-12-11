@@ -332,8 +332,9 @@ static double pdiff(const res *a, const res *b)
 static double final_loss(const res *r, int k)   /* mean of the last k steps' losses */
 {
     double s = 0;
-    for (int i = r->nst - k; i < r->nst; i++) s += r->loss[i];
-    return s / k;
+    const int i0 = r->nst > k ? r->nst - k : 0;   /* (a run of fewer than k steps: all of them) */
+    for (int i = i0; i < r->nst; i++) s += r->loss[i];
+    return r->nst > i0 ? s / (r->nst - i0) : NAN;
 }
 
 #define CHECK(c, ...) do { if (!(c)) { fprintf(stderr, "  FAIL %s:%d: ", __FILE__, __LINE__), fprintf(stderr, __VA_ARGS__), fputc('\n', stderr); bad = 1; } } while (0)

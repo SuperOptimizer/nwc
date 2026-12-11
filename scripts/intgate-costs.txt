@@ -13,34 +13,37 @@ nan:vesuvius_ps128 190
 nan:fiber 190
 cpu 140
 microc 120
-# smoke (train 1 + infer 1): the tuned ones (scripts/intgate.sh -t) cost their tuning
+# smoke (train 1 + infer 1): the tuned ones (scripts/intgate.sh -t) cost their tuning. GB: a smoke that runs beside others
+# (scripts/intgate.sh job slots; planned for GB, NWC_VRAM): its train step's peak on the whole card (2026-12-10, the VRAM
+# agent's netpeaks: process MiB, train >= infer) + 1 GB for the precompile workers' contexts, for the nets under ~7 GB;
+# the rest (their planner fills the card) take a GPU alone
 smoke:dinovol_vit 600 24
-smoke:dino_train 420
-smoke:papyrus 360
-smoke:ift3 300
-smoke:restore 300
-smoke:wind96 300
+smoke:dino_train 420 4
+smoke:papyrus 360 7
+smoke:ift3 300 2
+smoke:restore 300 2
+smoke:wind96 300 3
 smoke:dinovol 240
-smoke:dino3d 240
-smoke:timesformer 200
-smoke:ultra 200
+smoke:dino3d 240 8
+smoke:timesformer 200 6
+smoke:ultra 200 3
 smoke:vesuvius_ps128 180
 smoke:fiber 180
-smoke:hecate96 180
+smoke:hecate96 180 5
 smoke:mednext 180
 smoke:primus 180
-smoke:v8in 150
+smoke:v8in 150 7
 smoke:villawind 150
 smoke:vwt 150
 smoke:hybrid21 150
-smoke:guided_unet 120
-smoke:unet25d 120
-smoke:resnet3d_ink 120
-smoke:ink3d 120
-smoke:reader_v3 120
-smoke:ssl_heads 120
+smoke:guided_unet 120 6
+smoke:unet25d 120 4
+smoke:resnet3d_ink 120 4
+smoke:ink3d 120 8
+smoke:reader_v3 120 7
+smoke:ssl_heads 120 7
 smoke:surfrecto 120
 smoke:lasagna 100
 smoke:kaggle_surf 100
-smoke:gambiarra 100
-smoke:ufsm_tiny 60
+smoke:gambiarra 100 5
+smoke:ufsm_tiny 60 2
