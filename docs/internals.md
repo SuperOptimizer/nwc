@@ -612,6 +612,7 @@ joined to its kernel by name. `NWC_PERFLINT=1` prints them ranked by that cost (
   kernel's other unknown-cost remarks); `fix`: what to change, in the net or in nwc; `fmt`: what was done and why.
 - `nwc_lint(p, k, cat, frac, op, fix, fmt, ...)` is the same with the layer taken from the category and tier 1.
 
+The tuner and the schedule search remark their decisions (`tune-gemm`, `tune-conv`, `search`, tier 3, no cost of their own): the schedule picked, the candidates timed and illegal, why the search stopped, and the tuned time against the floor.
 Remarks are kept once a kernel and category; a program freed before it ran (a schedule-search candidate) drops its own.
 
 **Line format** (one line a remark, tab-separated, no tabs inside a field; `-` for an empty field):

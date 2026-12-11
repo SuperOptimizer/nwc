@@ -1051,6 +1051,16 @@ static void tune(jprog *p, void **scratch)
             const int sv[NWC_DV] = {c->bm, c->bn, c->bk, c->tm, c->tn, c->aord, c->bord, c->split, (int)c->prec};
             if (g->fol == -1) picks_note('g', g->geom, sv);   /* (searched: not a follower's two) */
         }
+        if (nwc_perflint() && g->best < 1e29) {   /* (the tuner's decision: what it picked, what it timed, why it stopped) */
+            int bad = 0;
+            for (int c = 0; c < g->nc; c++) bad += !nwc_gemm_ok(k, &g->cand[c]);
+            const gcfg *c = &g->cand[g->pick];
+            const char *why = g->bound > 0 && g->best <= roof * g->bound ? "within the roof of the floor" : g->miss >= pat ? "patience (NWC_TUNE_PATIENCE in a row without a 2 % win)"
+                              : g->next >= g->nord ? "every ranked candidate timed" : "the cap (NWC_TUNE_CAP)";
+            nwc_remark("tune", 3, p, g->i, nullptr, "tune-gemm", 0, g->bound > 0 && g->best > 1.5 * g->bound ? "over 1.5x its floor tuned: a schedule beyond the tuner's candidates (emit.c nwc_gemm_candidates), or the kernel's own remarks" : "",
+                       "tuned: %dx%dx%d split %d ord %d/%d, candidate %d of %d (%d timed, %d illegal here, the heuristic's %d), %.3f ms, %.2fx the floor; stopped: %s",
+                       c->bm, c->bn, c->bk, c->split, c->aord, c->bord, g->pick, g->nc, g->next, bad, g->h0, g->best * 1e3, g->bound > 0 ? g->best / g->bound : 0, why);
+        }
         if (getenv("NWC_TUNE_VERBOSE"))
             fprintf(stderr, "nwc tune: kernel %d (%lld x %lld x %lld, batch %lld): candidate %d of %d (%d timed), %.3f ms\n", g->i, (long long)k->gm,
                     (long long)k->gn, (long long)k->gk, (long long)k->gb, g->pick, g->nc, g->next, g->best * 1e3);
@@ -1680,6 +1690,11 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
                         best[5], best[6], best[7], best[8], t->bt * 1e3);
             if (t->bt < 1e29) {
                 nwc_kt_note(p, t->i, t->bt, 1);
+                if (nwc_perflint())
+                    nwc_remark("tune", 3, p, t->i, nullptr, "tune-conv", 0, t->bound > 0 && t->bt > 1.5 * t->bound ? "over 1.5x its floor tuned: a variant beyond the conv tuner's (conv_cu.c nwc_conv_variant), or the kernel's own remarks" : "",
+                               "tuned: [%d %d %d %d %d %d %d %d %d] after %d rounds, the default %.3f ms -> %.3f ms (%.0f %%), %.2fx the floor", best[0], best[1], best[2],
+                               best[3], best[4], best[5], best[6], best[7], best[8], t->round, t->t0 * 1e3, t->bt * 1e3, t->t0 > 0 ? 100 * (1 - t->bt / t->t0) : 0,
+                               t->bound > 0 ? t->bt / t->bound : 0);
                 int sms, thr, fam;
                 size_t smem;
                 double ft[3];
@@ -3291,6 +3306,8 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
     pool.hold = 0;
     if (!pool.own) pool_close();
     if (verbose) fprintf(stderr, "nwc search: schedule %d of %d candidates, %.3f ms, %.1f s (tuned: %.1f s)\n", win, ncand, bt * 1e3, t1 - t0, wall() - t0);
+    nwc_remark("search", 3, nullptr, -1, nullptr, "search", 0, "", "schedule search: schedule %d of %d built and timed, %.3f ms a step, %.1f s searching", win, ncand,
+               bt * 1e3, t1 - t0);
     char tp[1400];
     if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%d\n", win), nwc_cache_wclose(f, tp, path);
     free(path);
