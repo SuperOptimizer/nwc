@@ -570,7 +570,12 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
     const int64_t total = prod(k->shape, 0, r), nb = k->shape[r - 1], C = k->dc[2], S = k->dc[3], np = total / nb, so = nwc_slot_so(q);
     const unsigned long long seed = (unsigned long long)k->dc[1];
     if (cu) {
-        sb(b, "extern \"C\" __global__ void __launch_bounds__(256) k%d(", ki);
+        /* (the wide writer: 4 blocks an SM asked, 64 registers - at 78, 3 blocks, its loads too few in flight: winding's 65-channel
+           writers 7.8 -> 6.6 ms; 6 and 8 blocks slower. NWC_QST_MINB=n: n, 0 none) */
+        static int mb = -1;
+        if (mb < 0) mb = getenv("NWC_QST_MINB") ? atoi(getenv("NWC_QST_MINB")) : 4;
+        if (mb > 0 && qst_wide(k)) sb(b, "extern \"C\" __global__ void __launch_bounds__(256, %d) k%d(", mb, ki);
+        else sb(b, "extern \"C\" __global__ void __launch_bounds__(256) k%d(", ki);
         for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
         sb(b, ") {\n");
     } else {
@@ -629,6 +634,14 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         sb(b, "        {\n            const int ql = threadIdx.x >> 3, j0 = (threadIdx.x & 7) * %d;\n", CW / 8);
         sb(b, "            const int64_t pos = pos0 + ql;\n");
         sb(b, "            if (pos < %s) {\n", num('l', np));
+        if (CW / 8 == 4 && nb * bw % 4 == 0 && !(getenv("NWC_QST_PACK") && !atoi(getenv("NWC_QST_PACK")))) {   /* (a thread's 4 values, 8 bytes
+                                                                    aligned: one store, not four of 2 bytes. winding's 8.6 -> 7.8 ms) */
+            sb(b, "                if (blk0 * %d + j0 + 3 < %s) *(uint2 *)&b%d[(pos * %s + blk0) * %d + j0] = make_uint2((uint32_t)nwc_stbf(qt[j0 * 33 + ql]) | "
+                  "(uint32_t)nwc_stbf(qt[(j0 + 1) * 33 + ql]) << 16, (uint32_t)nwc_stbf(qt[(j0 + 2) * 33 + ql]) | (uint32_t)nwc_stbf(qt[(j0 + 3) * 33 + ql]) << 16);\n"
+                  "                else\n", bw, num('l', nb * bw), o, num('l', nb), bw);
+            sb(b, "                for (int i = 0; i < 4; i++) if (blk0 * %d + j0 + i < %s) b%d[(pos * %s + blk0) * %d + j0 + i] = nwc_stbf(qt[(j0 + i) * 33 + ql]);\n",
+               bw, num('l', nb * bw), o, num('l', nb), bw);
+        } else
         for (int i = 0; i < CW / 8; i++)
             sb(b, "                if (blk0 * %d + j0 + %d < %s) b%d[(pos * %s + blk0) * %d + j0 + %d] = nwc_stbf(qt[(j0 + %d) * 33 + ql]);\n", bw, i,
                num('l', nb * bw), o, num('l', nb), bw, i, i);
@@ -3274,6 +3287,46 @@ static void emit_cu_gemm_fin(sbuf *b, const jprog *p, int ki, const gcfg *c, con
     sb(b, "        b%d[t%d] = a;\n    }\n}\n", k->out, k->gout);
 }
 int nwc_gemm_fin(const kern *k, const gcfg *c) { return c->split > 1 && k->part; }
+/* NWC_PERFLINT: a built GEMM's slower paths, as emit_cu_gemm_main takes them under its schedule */
+void nwc_gemm_lint(const jprog *p, int ki)
+{
+    const kern *k = &p->k[ki];
+    const gcfg *c = &p->cfg[ki];
+    const char *gm = getenv("NWC_GEMM");
+    char d[64];
+    snprintf(d, sizeof d, "%lld x %lld x %lld", (long long)k->gm, (long long)k->gn, (long long)k->gk);
+    if (c->prec == GP_F32 && gm && strcmp(gm, "f32"))
+        nwc_lint(p, ki, "gemm-f32", -1, nullptr, k->dfma ? "nt_matmul, not nt_matmul_f32, where bf16 products suffice" : "a tile the tensor cores take (the tuner's choice; NWC_TUNE=1)",
+                 "GEMM %s on f32 FMA, not the tensor cores%s", d, k->dfma ? " (nt_matmul_f32)" : "");
+    if (c->prec != GP_BF16) return;
+    const int WY = c->tm, WX = c->tn, NW = WY * WX, BM = c->bm, BN = c->bn, BK = c->bk, NTL = BN / WX / 8;
+    if (k->gmx && !gemm_mqok(k, c)) {
+        const char *why = !nwc_gpu_has(GPU_MXMMA) ? "no block-scaled mma on this GPU" : k->gsym ? "a symmetric product (X X^T)" : !gemm_q(k) ? "NWC_GEMM_MXQ=0"
+                        : !k->part ? "no scratch slot for the rounded operands" : "its tile (BN / warps not a multiple of 16, or over 48 KB of stages)";
+        nwc_lint(p, ki, "gemm-mx-staged", -1, nullptr, "a tile of multiples of 16 a warp (the tuner's), or bf16 for this GEMM's site",
+                 "MX GEMM %s rounds its operands each k step in staging (the slow form), not once: %s", d, why);
+    }
+    if (k->gmx && !nwc_gpu_has(GPU_MXMMA))
+        nwc_lint(p, ki, "prec-site", -1, nullptr, "the site's format bf16 on this GPU", "GEMM %s's MX site runs as bf16: no block-scaled mma", d);
+    if (gemm_mqok(k, c)) return;
+    ldop la, lb;
+    ld_init(&la, k, k->ga, BM, BK, c->aord, 32 * NW, 1, "v1", "m0", k->gm, "a");
+    ld_init(&lb, k, k->gbx, BN, BK, c->bord, 32 * NW, 2, "v2", "n0", k->gn, "b");
+    const char *ep = getenv("NWC_GEMM_PIPE");
+    const int pipe = la.cnt && lb.cnt && la.cnt % 2 == 0 && lb.cnt % 2 == 0 && !(ep && !strcmp(ep, "0"));
+    if (!pipe)
+        nwc_lint(p, ki, "gemm-nopipe", -1, nullptr, "operands that are plain loads or short expressions (materialise the operand: a buffer)",
+                 "GEMM %s not software pipelined: an operand's per-thread elements are not fixed (%s)", d, !la.cnt ? "A" : !lb.cnt ? "B" : "odd count");
+    else {
+        const int va = ld_vec(k, &la, k->ga, 1, k->gm), vb = ld_vec(k, &lb, k->gbx, 2, k->gn);
+        if (!va || !vb)
+            nwc_lint(p, ki, "gemm-scalar-load", -1, nullptr, "the operand contiguous along k (or along its rows, 4 at a time), K and the row count multiples of 4",
+                     "GEMM %s loads operand %s a float at a time (no float4: not contiguous, or a size not a multiple of 4)", d, !va && !vb ? "A and B" : !va ? "A" : "B");
+        if (k->gmx && !(BK == 32 && NTL % 2 == 0 && (va == 4 || BM * 8 % (32 * NW) == 0) && (vb == 4 || BN * 8 % (32 * NW) == 0)))
+            nwc_lint(p, ki, "prec-site", -1, nullptr, "a tile with BK 32 and an even count of n tiles a warp (the tuner's)", "GEMM %s's MX site runs as bf16: its tile has no MX form", d);
+    }
+    ld_free(&la), ld_free(&lb);
+}
 static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, const char *name)
 {
     emit_cu_gemm_main(b, p, ki, c, name);

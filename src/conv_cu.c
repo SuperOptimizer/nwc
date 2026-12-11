@@ -3465,6 +3465,27 @@ static void conv_shadow(kern *t, int nb)
             if (t->dph[0]) t->dph[6 + i] += 32 * t->dph[i];
         }
 }
+/* NWC_PERFLINT: the remarks on a built conv kernel (its plan as tuned) */
+void nwc_conv_lint(const jprog *p, int ki)
+{
+    const kern *k = &p->k[ki];
+    dplan c;
+    plan(k, &c);
+    if (k->kind == K_CONV && !c.wg) {
+        const int64_t ci = c.wino ? c.Cipw : c.Cip, co = c.wino ? c.Copw : c.Cop;
+        const double fr = ci > 0 && co > 0 ? 1 - (double)(c.Ci * c.Co) / (double)(ci * co) : 0;
+        if (fr > 0.05)
+            nwc_lint(p, ki, "conv-pad", fr, nullptr,
+                     c.Ci % 32 ? "in channels a multiple of 32 in the net (the staging's channel chunk), e.g. a concat's extra channel folded into a bias or dropped"
+                               : "out channels a multiple of the tile (16 / 32 / 64)",
+                     "%lld -> %lld channels run as %lld -> %lld (zero channels: %.0f%% of the multiply-adds)", (long long)c.Ci, (long long)c.Co, (long long)ci,
+                     (long long)co, 100 * fr);
+        const char *gm = getenv("NWC_GEMM");
+        if (!c.bf && !c.mx && !c.t5 && gm && !strcmp(gm, "bf16"))
+            nwc_lint(p, ki, "conv-fma", -1, nullptr, k->dfma ? "more than 8 in and out channels, or the search's SC_FMA off; NWC_PREC: its weights' site not f32" : "",
+                     "on f32 FMA, not the tensor cores (%s)", k->dfma ? "a tiny channel count under SC_FMA, or f32 weights (NWC_PREC)" : "f32");
+    }
+}
 static char *emit_conv(const jprog *p, int ki, const char *name);
 char *nwc_emit_cu_conv(const jprog *p, int ki, const char *name)
 {
