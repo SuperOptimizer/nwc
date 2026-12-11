@@ -1039,7 +1039,7 @@ nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w)
    nearest (conv_cu.c emit_wgq_*). Where the GPU runs it (NWC_GEMM=bf16, sm_120a); the reference emulates it (ref.c wg_mx) on
    the GPU's graphs, or anywhere under NWC_WG_MX=1 (the tests); NWC_WG_MX=0: off. Returns the format (0: none) */
 /* (a weight gradient of these conv geometry, weight shape ws, input x, gradient g: 1 where it may run on the block-scaled mma) */
-static int wg_mx_ok(const int64_t *cv, const int64_t *ws, const nt_node *x, const nt_node *g)
+static int wg_mx_ok(const int *cv, const int64_t *ws, const nt_node *x, const nt_node *g)
 {
     const char *m = getenv("NWC_WG_MX"), *gm = getenv("NWC_GEMM"), *nd = getenv("NWC_NO_DCONV");
     if ((m && !strcmp(m, "0")) || cv[10] != 3 || cv[9] != 1 || x->rank != 5) return 0;
