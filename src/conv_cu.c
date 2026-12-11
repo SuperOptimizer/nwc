@@ -1099,7 +1099,7 @@ static void tile_of(sbuf *b, const dplan *c, const char *t)
         tile_lift(b, c, t, 4);
         return;
     }
-    sb(b, "    int64_t bt = %s;\n", t);
+    sb(b, c->ntile < (1ll << 31) ? "    unsigned bt = (unsigned)(%s);\n" : "    int64_t bt = %s;\n", t);   /* (as wg_tile) */
     sb(b, "    const int x0 = (int)(bt %% %lld) * %d; bt /= %lld;\n", (long long)c->nt[2], c->TX, (long long)c->nt[2]);
     sb(b, "    const int y0 = (int)(bt %% %lld) * %d; bt /= %lld;\n", (long long)c->nt[1], c->TY, (long long)c->nt[1]);
     sb(b, "    const int z0 = (int)(bt %% %lld) * %d; bt /= %lld;\n", (long long)c->nt[0], c->TZ, (long long)c->nt[0]);
@@ -2537,7 +2537,9 @@ static void wg_tile(sbuf *b, const dplan *c, const char *t, int ind)
         tile_lift(b, c, t, ind);
         return;
     }
-    sb(b, "%*sint64_t bt = %s;\n", ind, "", t);
+    /* (sizes written in: a tile count below 2^31 is divided in 32 bits - each 64-bit division by a constant is a 64-bit
+       multiply-high, about ten instructions, three a tile in the loop of winding's weight-gradient kernels) */
+    sb(b, c->ntile < (1ll << 31) ? "%*sunsigned bt = (unsigned)(%s);\n" : "%*sint64_t bt = %s;\n", ind, "", t);
     sb(b, "%*sconst int x0 = (int)(bt %% %lld) * %d; bt /= %lld;\n", ind, "", (long long)c->nt[2], c->TX, (long long)c->nt[2]);
     sb(b, "%*sconst int y0 = (int)(bt %% %lld) * %d; bt /= %lld;\n", ind, "", (long long)c->nt[1], c->TY, (long long)c->nt[1]);
     sb(b, "%*sconst int z0 = (int)(bt %% %lld) * %d; bt /= %lld;\n", ind, "", (long long)c->nt[0], c->TZ, (long long)c->nt[0]);
