@@ -304,7 +304,12 @@ static void plan(const kern *k, dplan *c)
         c->f8 = c->mx && !nwc_gpu_has(GPU_MXMMA);
         /* the block-scaled kernel at 128 registers spills (2x slower); tap pairs do not (32x32 at 128^3 with a stored output and its
            statistics: 1.77 -> 1.21 ms on the RTX 5060 Ti) */
-        if (c->mx && !dv[4]) c->MB = c->tp ? 2 : 1;
+        /* (two blocks an SM at 48 channels or fewer each side: their main loop is short, so one block's epilogue - its stored
+           formats, its GN statistics - left the SM idle. Winding at 192^3 on the RTX 5060 Ti: 48 x 48 53.7 -> 40.9 ms, the
+           32 x 32 data gradient 18.4 -> 14.6; at 56 channels and more, or 65, the second block lost (32 x 65 +11 ms, 480 x 480
+           +6). NWC_MX_MB2=0: one) */
+        const char *mb2 = getenv("NWC_MX_MB2");
+        if (c->mx && !dv[4]) c->MB = c->tp || (c->Ci <= 48 && c->Co <= 48 && !(mb2 && !strcmp(mb2, "0"))) ? 2 : 1;
     } else if (!c->wg) {
         c->BM = c->Co <= 16 ? 16 : c->Co <= 32 ? 32 : 64;
         c->CPT = c->BM == 64 ? 8 : 4;
