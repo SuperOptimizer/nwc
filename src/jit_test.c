@@ -402,6 +402,44 @@ static int gsplit_case(int alsoy, double tol)
     printf("  bf16 gate backward in a GEMM's epilogue%s max error / scale %.1e, %d kernels %s\n", alsoy ? " (and the GEMM itself)" : "", err / mx, nk, ok ? "ok" : "FAIL");
     return !ok;
 }
+/* the same through autograd, an MLP's sum of squares: x [1, M, C] -> linear 2H -> SwiGLU (nt_swiglu) -> linear C, the gradients of
+   both weights and the input. fc2's data gradient takes the gate's backward in its epilogue (one kernel fewer than with
+   NWC_NO_GSPLIT=1), the gradients those of the reference */
+static int gsplit_grad_case(double tol)
+{
+    enum { M = 150, C = 48, H = 40 };
+    static float x[M * C], w1[C * 2 * H], w2[H * C], o[3][C * 2 * H + H * C + M * C];
+    int nk[2] = {0};
+    for (int i = 0; i < M * C; i++) x[i] = (float)sin(i * 0.731);
+    for (int i = 0; i < C * 2 * H; i++) w1[i] = (float)cos(i * 0.377) * 0.2f;
+    for (int i = 0; i < H * C; i++) w2[i] = (float)sin(i * 0.291) * 0.2f;
+    setenv("NWC_GEMM", "bf16", 1);
+    for (int pass = 0; pass < 3; pass++) {
+        nwc_set_backend(pass ? BK_GPU : BK_REF);
+        if (pass == 2) setenv("NWC_NO_GSPLIT", "1", 1);
+        nt W1 = nt_param("gs_w1", 2, (int64_t[]){C, 2 * H}), W2 = nt_param("gs_w2", 2, (int64_t[]){H, C});
+        nt_param_set(W1, w1), nt_param_set(W2, w2);
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 3, (int64_t[]){1, M, C}, x), g[3];
+        nt y = nt_linear(nt_swiglu(nt_linear(X, W1, nullptr)), W2, nullptr);
+        nt_grad(nt_sum_all(nt_square(y)), 3, (nt[]){W1, W2, X}, g);
+        nt_out(g[0], o[pass]), nt_out(g[1], o[pass] + C * 2 * H), nt_out(g[2], o[pass] + C * 2 * H + H * C);
+        nt_step_end();
+        if (pass) nk[pass - 1] = nt_mem_last().kernels;
+        nt_free_all();
+        unsetenv("NWC_NO_GSPLIT");
+    }
+    unsetenv("NWC_GEMM");
+    nwc_set_backend(BK_CPU);
+    double err = 0, du = 0, mx = 0;
+    for (int i = 0; i < C * 2 * H + H * C + M * C; i++)
+        err = fmax(err, fabs(o[0][i] - o[1][i])), du = fmax(du, fabs(o[1][i] - o[2][i])), mx = fmax(mx, fabs(o[0][i]));
+    /* (against the reference: bf16 operands, 1.4e-1 split or not; against the unsplit run: the same products, only fc2's
+       f32 dz kept in registers rather than stored) */
+    const int ok = fp_le(err, tol * mx) && fp_le(du, 1e-3 * mx) && nk[0] < nk[1];
+    printf("  bf16 MLP gradients, gate backward in fc2's epilogue: max error / scale %.1e (from the unsplit run's %.1e), %d kernels (%d unsplit) %s\n", err / mx, du / mx, nk[0], nk[1], ok ? "ok" : "FAIL");
+    return !ok;
+}
 /* f32 operands staged by cp.async (emit.c gemm_direct) under every schedule (NWC_GEMM_CAND): on a 64 x 128 tile A's f32 tile
    and B's transposed one pass the 48 KB of static shared memory, so B goes through registers in bf16, its array then B's bf16
    shape, not the f32 direct one (winding train's 13829 x 480 x 3456 wrote 67 KB into a 34 KB array: Xid 13 on the RTX 5060 Ti;
@@ -443,6 +481,7 @@ static int test_jit_tensorcore(void)
     r |= gpair_case(0, 2e-2) | gpair_case(1, 2e-2);   /* (bf16 operands, a SwiGLU of K = 96 sums: 1.5e-2 paired or not) */
     r |= gsplit_case(0, 5e-2) | gsplit_case(1, 5e-2);   /* (|dz| |b| up to 4x the scale's typical term: 3.4e-2 split or not) */
     r |= cpa_cand_case(6e-2);
+    r |= gsplit_grad_case(2e-1);
     if (nwc_gpu_has(GPU_MXMMA)) {   /* the e4m3 block-scaled GEMM (NWC_GEMM_MX=8): 3 mantissa bits, 2^-4 an operand */
         setenv("NWC_GEMM_MX", "8", 1);
         r |= tc_case("bf16", 1.3e-1) | fold_case("mx8", 1.3e-1);

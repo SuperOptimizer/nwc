@@ -2370,13 +2370,32 @@ static void find_gpairs(lw *L, int *mat, int nr, nt_node *const *roots)
    pad(dz silu(a)) of fc2's data gradient dz and fc1's output h = [a b] (winding: 13829 x 3456, a 3.85 ms map a block that
    reads dz back). The GEMM's epilogue computes z at columns v2 and v2 + H from its accumulator at v2 and stores both; y is never
    written. GPU, NWC_GEMM=bf16; NWC_NO_GSPLIT=1: off ---- */
+/* whether a GEMM of z's rows and H columns is under t through elementwise maps and pads / slices of the last axis */
+static int gs_reach(const nt_node *t, const nt_node *z, int64_t H, int depth)
+{
+    const int R = z->rank;
+    if (depth > 24 || is_leaf(t) || t->rank != R) return 0;
+    if (t->op == OP_MATMUL) {
+        for (int d = 0; d < R - 1; d++)
+            if (t->shape[d] != z->shape[d]) return 0;
+        return t->shape[R - 1] == H;
+    }
+    if (!(is_elem(t->op) && !is_kernel_op(t)) && t->op != OP_PAD && t->op != OP_SLICE) return 0;
+    for (int k = 0; k < t->nin; k++)
+        if (gs_reach(t->in[k], z, H, depth + 1)) return 1;
+    return 0;
+}
 static int gs_walk(const lw *L, const int *mat, const nt_node *t, const nt_node *z, int64_t n, int64_t H, int pads, int sl, nt_node **y,
                    int *halves, const nt_node **seen, int *ns, int depth)
 {
     if (depth > 48 || *ns >= 64) return -1;
     if (t->op == OP_CONST) return 0;
     const int R = z->rank;
-    if (t != z && (mat[t->lix - 1] || is_leaf(t))) {
+    /* (a map between z and the GEMM stored for its several readers there - dz b, read twice by silu's backward: computed in
+       the epilogue instead, find_gsplits unstoring it when nothing else reads it) */
+    const int inl = t != z && mat[t->lix - 1] && !is_leaf(t) && is_elem(t->op) && !is_kernel_op(t) && t->op != OP_QUANT && t->op != OP_RAND &&
+                    t->rank == R && t->dt == NT_F32 && !L->absorb[t->lix - 1] && !L->ep[t->lix - 1] && !L->gp[t->lix - 1] && gs_reach(t, z, H, 0);
+    if (t != z && !inl && (mat[t->lix - 1] || is_leaf(t))) {
         if (nwc_numel(t) * 8 < n) return 0;   /* (small: a bias) */
         if (t->rank != R) return -1;
         for (int d = 0; d < R - 1; d++)
@@ -2428,11 +2447,16 @@ static void find_gsplits(lw *L, int *mat, int nr, nt_node *const *roots)
         const int w = H < 8 ? -2 : gs_walk(L, mat, z, z, nwc_numel(z), H, 0, 0, &y, &halves, seen, &ns, 0);
         if (!y || w < 0 || (halves & 3) != 3) continue;
         const int c = y->lix - 1;
+        int inr = 0;   /* (the stored maps it would compute: none a step output) */
+        for (int s = 0; s < ns; s++)
+            for (int r = 0; r < nr; r++) inr |= mat[seen[s]->lix - 1] && roots[r] == seen[s];
+        if (inr) continue;
         int ok = !L->absorb[c] && !L->ep[c] && !L->gs[c] && y->dt == NT_F32 && !y->a[0] && !(y->a[4] > 0 && y->a[5] != NWC_W_BF16) && !getenv("NWC_NO_GEMM") &&
                  !getenv("NWC_GEMM_MX") && !mm_tiny(y) && !dconv_ok(L, y) && !mm_sym(y) && !mm_bcast(y->in[0], R);
         for (int j = 0; j < n && ok; j++) ok = L->gp[j] != c + 1 && L->gs[j] != c + 1;
         for (int r = 0; r < nr && ok; r++) ok = roots[r] != y;
-        /* (nothing outside z's expression reads y or the nodes between) */
+        /* (nothing outside z's expression reads y or the nodes between that depend on it: a map of h alone, sigmoid(a), is
+           shared with the forward's SwiGLU, each computing it) */
         for (int j = 0; j < n && ok; j++) {
             const nt_node *u = L->g.list[j];
             if (u == z || is_leaf(u)) continue;
@@ -2441,12 +2465,15 @@ static void find_gsplits(lw *L, int *mat, int nr, nt_node *const *roots)
             if (inside) continue;
             for (int k = 0; k < u->nin && ok; k++) {
                 ok = u->in[k] != y;
-                for (int s = 0; s < ns && ok; s++) ok = u->in[k] != seen[s];
+                for (int s = 0; s < ns && ok; s++) ok = u->in[k] != seen[s] || !gs_reach(seen[s], z, H, 0);
             }
         }
-        if (lg) fprintf(stderr, "nwc gsplit: node %d (%lld x %lld) of GEMM %d: %s\n", i, (long long)(nwc_numel(z) / (2 * H)), (long long)(2 * H), c, ok ? "split" : "not eligible");
+        if (lg) fprintf(stderr, "nwc gsplit: node %d (%lld x %lld) of GEMM %d: %s (absorb %d ep %d dt %d a0 %lld tiny %d dconv %d sym %d bcast %d)\n", i,
+                        (long long)(nwc_numel(z) / (2 * H)), (long long)(2 * H), c, ok ? "split" : "not eligible", L->absorb[c], L->ep[c], (int)y->dt, (long long)y->a[0],
+                        mm_tiny(y), dconv_ok(L, y), mm_sym(y), mm_bcast(y->in[0], R));
         if (!ok) continue;
         L->gs[i] = c + 1, mat[c] = 0;
+        for (int s = 0; s < ns; s++) mat[seen[s]->lix - 1] = 0;
     }
 }
 
