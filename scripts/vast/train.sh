@@ -2,7 +2,7 @@
 # train.sh NAME CMD: a long training run on an interruptible vast.ai instance, kept going across preemptions; run on
 # forlindesk2, in a session of its own (setsid nohup), from the PODS directory (install.sh):
 #   cd /data/nwc-vast && setsid nohup sh train.sh mega1 'sh scripts/train.sh run1' > mega1.log 2>&1 &
-# The instance nwc-NAME (VAST_JOB=heavy ranking: nearly free bandwidth, fast downloads; TRAIN_DISK GB, 150) gets the
+# The instance nwc-NAME (VAST_JOB=TRAIN_JOB ranking, mega-b: nearly free bandwidth, fast downloads; TRAIN_DISK GB, 150) gets the
 # training repo at TRAIN_REF from GitHub (TRAIN_REPO, default SuperOptimizer/mega, with its submodules - nwc), an mcc of
 # TRAIN_MCC's revision (the image's, else built from GitHub: boot.sh's podmcc.sh), and runs CMD in it with
 # NWC_CKPT_DIR=/root/ckpt: CMD must resume from the newest checkpoint there and fetch its own data (nothing is uploaded
@@ -55,7 +55,7 @@ while :; do
     case $s in
     "")
         [ $fresh = 1 ] || log "nwc-$N is gone: a new instance$( [ -n "${TRAIN_RESUME_URL:-}" ] && echo ", resuming from $TRAIN_RESUME_URL" || echo ": the run starts again from scratch (no TRAIN_RESUME_URL)")"
-        VAST_JOB=heavy VAST_DISK=${TRAIN_DISK:-150} VAST_RAM_GB=${TRAIN_RAM_GB:-30} sh "$P/deploy.sh" "$N" >> "$P/$N/deploy.log" 2>&1 ||
+        VAST_JOB=${TRAIN_JOB:-mega-b} VAST_DISK=${TRAIN_DISK:-150} VAST_RAM_GB=${TRAIN_RAM_GB:-30} sh "$P/deploy.sh" "$N" >> "$P/$N/deploy.log" 2>&1 ||
             { log "no instance to be had (deploy.log): again in 5 min"; sleep 300; continue; }
         fresh=0 up=0 down=0
         log "rented: $(tail -2 "$P/$N/deploy.log" | head -1 | cut -c1-200)" ;;

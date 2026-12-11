@@ -232,11 +232,23 @@ gate() {   # ID...: gate them as one, bisecting a failure
     fi
     # (a GPU reserved for someone, GATEQ/reserve-gpuN - gpu1, mega's since 2026-12-11 - never, whatever was asked)
     h=$(for x in $h; do [ -s "$Q/reserve-$x" ] || echo "$x"; done)
-    h="$(echo $h) cpu"
-    # (not for a gate of a few jobs, -j: a bisection's 1-job half rented two pods, and the 5-min spend ledger then
-    # refused the next full gate its pods)
-    case " $a " in *" -j "*) np=0 ;; esac
-    case " $h " in *" gpu"*) while [ "$np" -gt 0 ]; do h="$h pod:auto" np=$((np - 1)); done ;; esac
+    h=$(echo $h)
+    if [ -z "$h" ] && [ "$np" -gt 0 ]; then
+        # (no GPU of this machine for gates - both are mega's and recon's since 2026-12-11 - so every job, the CPU suite
+        # too, runs on rented instances: GATEQ/pods of them, the first big enough for a job over 16 GB (pod:auto=big,
+        # dinovol_vit's 24 GB train); a gate of a few jobs (-j: a bisection's halves) one. scripts/intgate.sh rents them,
+        # waits up to 30 min for one, and then borrows gpu0 once)
+        case " $a " in *" -j "*) np=1 ;; esac
+        h=pod:auto=big; np=$((np - 1))
+        case " $a " in *" -j "*) h=pod:auto ;; esac
+        while [ "$np" -gt 0 ]; do h="$h pod:auto" np=$((np - 1)); done
+    else
+        h="$h cpu"
+        # (not for a gate of a few jobs, -j: a bisection's 1-job half rented two pods, and the 5-min spend ledger then
+        # refused the next full gate its pods)
+        case " $a " in *" -j "*) np=0 ;; esac
+        case " $h " in *" gpu"*) while [ "$np" -gt 0 ]; do h="$h pod:auto" np=$((np - 1)); done ;; esac
+    fi
     timeout 300 git -C "$QR" fetch -q origin main || { log "fetch of main failed"; for i in "$@"; do verdict "$i" FAIL "the gate queue could not fetch origin/main"; done; return; }
     base=$(git -C "$QR" rev-parse FETCH_HEAD)
     for i in "$@"; do timeout 300 git -C "$QR" fetch -q "$(field repo "$i")" "$(field sha "$i")" || verdict "$i" FAIL "the gate queue could not fetch $(field sha "$i") from $(field repo "$i")"; done
