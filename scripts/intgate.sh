@@ -81,7 +81,7 @@ podup() {   # NAME: wait (up to 10 min) until its ssh answers
     return 1
 }
 rent() {   # NAME TYPE RATE: rent one pod when the spend allows
-    sh "$PODS/spend.sh" "$3" gate > /dev/null 2>&1 || { echo "intgate: renting $2 (\$$3/h) would pass the gate pods' budget"; return 1; }
+    sh "$PODS/spend.sh" "$3" gate "$1" > /dev/null 2>&1 || { echo "intgate: renting $2 (\$$3/h) would pass the gate pods' budget"; return 1; }
     # (deploy.sh waits for ssh, and terminates a pod that exits or has none in 2 min)
     sh "$PODS/deploy.sh" "$1" "$2" > /dev/null 2>&1 || { echo "intgate: no $2 to rent, or it did not come up"; return 1; }
     AUTOPODS="$AUTOPODS $1"
