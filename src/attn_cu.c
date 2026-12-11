@@ -142,7 +142,10 @@ static void plan(const kern *k, aplan *c)
         }
     } else if (c->bwd && k->at[7] >= 0) {
         c->fa2 = attn_bmode(c->Sk) == 2 ? 2 : 1;
-        if (c->fa2 == 2) c->smem += 64 * 72 * 2 + 64 * 4;   /* (dS of a tile, keys x queries, for dq) */
+        /* (dS of a tile, keys x queries, for dq; where that passes the device's shared memory, dq by query blocks: the
+           gfx1036's 64 KB refused attn_fused's 60672 + 9472 bytes at launch) */
+        if (c->fa2 == 2 && c->smem + 64 * 72 * 2 + 64 * 4 > (size_t)nwc_gpu_smem()) c->fa2 = 1;
+        if (c->fa2 == 2) c->smem += 64 * 72 * 2 + 64 * 4;
     }
     c->f8 = !c->bwd && (int)k->dc[8] && nwc_gpu_has(GPU_MXMMA);   /* (block-scaled mma: sm_120a only; else bf16) */
     /* (fewer 64-query tiles than 2 an SM: bf16, its blocks smaller; dinovol's 517 x 517 x 10: 0.026 ms against fp8's 0.048) */
