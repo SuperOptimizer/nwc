@@ -157,6 +157,7 @@ uint64_t nwc_prec_last_ssig(void);                /* tests: its site signature (
 
 enum { NWC_F_VAL = 1, NWC_F_H = 2, NWC_F_D = 4, NWC_F_R = 8 };   /* F_R: the replicas' copies equal replica 0's (dp.c) */
 /* dp.c: data parallel replicas */
+nt nwc_slice_dyn_grad(const nt_node *t, nt g);   /* graph.c: the gradient of an nt_slice_dyn */
 nt nwc_allreduce(nt g);   /* the mean over the replicas (identity with one) */
 void nwc_dp_free_node(nt_node *);
 /* mnode.c: multi-node sync data parallel: gradients get an all-reduce node even with one local replica, and the runtime
@@ -174,7 +175,8 @@ const char *nwc_ckpt_meta_get(const char *k);           /* from the last load */
 const char *nwc_ckpt_trained(void);                     /* the last loaded checkpoint's training precision (f32 untagged) */
 void nwc_ckpt_loaded_prec(const char *p);               /* (set it: null or unknown f32) */
 const char *nwc_prec_train_fmt(void);                   /* prec.c: this process's training precision (null: none trained) */
-void *nwc_ckpt_blob(const nt_opt *o, size_t *len);      /* nt_save_opt's bytes */
+void *nwc_ckpt_blob(const nt_opt *o, size_t *len);      /* nt_save_opt's bytes, uncompressed */
+void *nwc_ckpt_pack(const void *blob, size_t len, size_t *zlen);   /* its file form: shuffled + zstd (NWC_CKPT_RAW=1: as it is) */
 int nwc_pt_each(const char *path, const char *key, void (*fn)(void *u, const char *name, int rank, const int64_t *shape, const float *v), void *u);   /* each float tensor of a .pt dict, as f32; -1: not a checkpoint */
 int nwc_ckpt_load_blob(const void *b, size_t len, nt_opt *o, const char *what);
 

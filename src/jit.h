@@ -350,6 +350,7 @@ int nwc_kslots(const jprog *, const kern *, int *s);
 
 /* cc.c: compile source text through the cache; returns the path of the built artefact (.so or .ptx), malloc'd */
 char *nwc_cc(const char *src, int cuda);
+char *nwc_read_ptx(const char *path, long *len);   /* a cached PTX, zstd or plain, NUL-terminated (malloc'd); null if unreadable */
 char **nwc_cc_many(char *const *srcs, int n, int cuda);   /* side by side; each result malloc'd */
 const char *nwc_mcc_path(void);
 /* the GPU code is made for, ten times its compute capability (1200 Blackwell RTX 50xx, 890 Ada, 860 / 800 Ampere): NWC_CUDA_ARCH's

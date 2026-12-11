@@ -104,6 +104,12 @@ static nt f_gather(const nt *p)
     nt g = nt_gather(p[0], I);
     return nt_concat(2, (nt[]){g, nt_slice(nt_scatter_add(I, nt_mul(g, g), 7), (int64_t[]){0}, (int64_t[]){7})}, 0);
 }
+static nt f_slicedyn(const nt *p)   /* [2][3][4]: a [1][2][2] window at runtime offsets, and one of x squared */
+{
+    nt o = nt_input(NT_I32, 1, (int64_t[]){3}, (int32_t[]){1, 1, 2}), o2 = nt_input(NT_I32, 1, (int64_t[]){3}, (int32_t[]){0, 0, 1});
+    nt a = nt_slice_dyn(p[0], o, (int64_t[]){1, 2, 2}), b = nt_slice_dyn(nt_square(p[0]), o2, (int64_t[]){2, 3, 2});
+    return nt_concat(2, (nt[]){nt_reshape(a, 1, (int64_t[]){4}), nt_reshape(b, 1, (int64_t[]){12})}, 0);
+}
 static nt f_matmul(const nt *p) { return nt_matmul(p[0], p[1]); }   /* [2][1][3][4] x [3][4][2]: batch broadcast */
 static nt f_conv1(const nt *p) { return nt_conv(p[0], p[1], (int[]){2}, (int[]){1}, (int[]){2}, 2); }
 static nt f_conv2(const nt *p) { return nt_conv(p[0], p[1], (int[]){1, 2}, (int[]){1, 1}, nullptr, 1); }
@@ -191,6 +197,7 @@ static int test_grad(void)
     bad |= check("reduce", f_reduce, 1, (const int64_t[][9]){S3(2, 3, 4)}, 0);
     bad |= check("movement", f_move, 1, (const int64_t[][9]){S3(2, 3, 4)}, 0);
     bad |= check("gather", f_gather, 1, (const int64_t[][9]){S2(2, 3)}, 0);
+    bad |= check("slice_dyn", f_slicedyn, 1, (const int64_t[][9]){S3(2, 3, 4)}, 0);
     bad |= check("matmul", f_matmul, 2, (const int64_t[][9]){S4(2, 1, 3, 4), S3(3, 4, 2)}, 0);
     bad |= check("linear", f_matmul, 2, (const int64_t[][9]){S4(2, 3, 2, 4), S2(4, 5)}, 0);   /* shared weights: grad.c folds the batch */
     bad |= check("conv1d", f_conv1, 2, (const int64_t[][9]){S3(2, 4, 9), S3(6, 2, 3)}, 0);
@@ -340,3 +347,37 @@ static int test_detach(void)
     return bad;
 }
 NWC_TEST_F(detach, NWC_T_QUICK);
+
+/* nt_slice_dyn on the backend: the window and x's gradient against nt_slice's at three offsets, and one program for all of
+   them (the offsets are data) */
+static int test_slice_dyn(void)
+{
+    enum { D = 5, H = 6, W = 7 };
+    const int64_t sh[4] = {2, D, H, W}, win[4] = {2, 3, 2, 4};
+    static const int32_t offs[3][4] = {{0, 1, 3, 2}, {0, 2, 0, 3}, {0, 0, 4, 0}};
+    nt x = nt_param("x", 4, sh);
+    nt_init_uniform(x, -1, 1, 5);
+    int bad = 0;
+    for (int k = 0; k < 3; k++) {
+        float y[48], g[2 * D * H * W], yr[48], gr[2 * D * H * W];
+        for (int pass = 0; pass < 2; pass++) {
+            const int p0 = nwc_jit_get_stats().programs;
+            nt_step_begin();
+            int64_t lo[4], hi[4];
+            for (int d = 0; d < 4; d++) lo[d] = offs[k][d], hi[d] = offs[k][d] + win[d];
+            nt w = pass ? nt_slice(x, lo, hi) : nt_slice_dyn(x, nt_input(NT_I32, 1, (int64_t[]){4}, offs[k]), win), gx;
+            nt_grad(nt_sum_all(nt_mul(nt_square(w), nt_rand(4, win, 3))), 1, &x, &gx);
+            nt_out(w, pass ? yr : y), nt_out(gx, pass ? gr : g);
+            nt_step_end();
+            if (!pass && k && nwc_jit_get_stats().programs != p0) printf("  offsets %d: a new program\n", k), bad = 1;
+        }
+        double e = 0;
+        for (int i = 0; i < 48; i++) e = fmax(e, fabs((double)y[i] - yr[i]));
+        for (int i = 0; i < 2 * D * H * W; i++) e = fmax(e, fabs((double)g[i] - gr[i]));
+        if (e > 1e-6) printf("  offsets %d %d %d: max difference %.3g\n", offs[k][1], offs[k][2], offs[k][3], e), bad = 1;
+    }
+    nt_free_all();
+    printf("  %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+NWC_TEST_F(slice_dyn, NWC_T_QUICK);

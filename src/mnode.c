@@ -550,8 +550,11 @@ static void *ck_write(void *arg)
     nt_net *n = arg;
     char p[1024], q[1040], o[1040];
     snprintf(p, sizeof p, "%s/latest.ckpt", n->c.ckpt_dir), snprintf(q, sizeof q, "%s.tmp", p), snprintf(o, sizeof o, "%s/prev.ckpt", n->c.ckpt_dir);
+    size_t zl;
+    void *z = nwc_ckpt_pack(n->ckblob, n->cklen, &zl);   /* (compressed here, off the step) */
     FILE *f = fopen(q, "wb");
-    int ok = f && fwrite(n->ckblob, 1, n->cklen, f) == n->cklen;
+    int ok = f && fwrite(z, 1, zl, f) == zl;
+    free(z);
     if (f) ok &= !fflush(f) && !fsync(fileno(f)), fclose(f);
     if (ok) rename(p, o), rename(q, p);
     else fprintf(stderr, "nwc net: checkpoint %s: write failed\n", q);

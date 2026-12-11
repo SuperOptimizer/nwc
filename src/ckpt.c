@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zstd.h>
 #include "nwc.h"
 
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "checkpoints are little-endian on disk");
@@ -212,10 +213,70 @@ void *nwc_ckpt_blob(const nt_opt *o, size_t *len)
     return f.b;
 }
 
+/* the compressed form of a checkpoint blob (vast instances pay for the bytes they download): "NWCKPTZ1", the raw length (u64),
+   the shuffle stride (u32: 4, the bytes of an f32 value; the raw blob byte-transposed in lanes of 4, so the values' exponent
+   and high mantissa bytes sit together and a bf16-trained weight's zero low bytes become long runs), then one zstd frame of
+   the shuffled bytes. Lossless. NWC_CKPT_ZLEVEL (default 3), NWC_CKPT_RAW=1: the plain blob. */
+static const char zmagic[8] = {'N', 'W', 'C', 'K', 'P', 'T', 'Z', '1'};
+static void shuffle(uint8_t *dst, const uint8_t *src, size_t n, int inv)
+{
+    const size_t m = n / 4;
+    for (size_t i = 0; i < m; i++)
+        for (int k = 0; k < 4; k++) {
+            if (inv) dst[4 * i + (size_t)k] = src[(size_t)k * m + i];
+            else dst[(size_t)k * m + i] = src[4 * i + (size_t)k];
+        }
+    memcpy(dst + 4 * m, src + 4 * m, n - 4 * m);   /* (the tail as it is) */
+}
+void *nwc_ckpt_pack(const void *blob, size_t len, size_t *zlen)
+{
+    const char *e = getenv("NWC_CKPT_RAW");
+    if (e && atoi(e)) {
+        void *c = malloc(len ? len : 1);
+        memcpy(c, blob, len);
+        *zlen = len;
+        return c;
+    }
+    uint8_t *sh = malloc(len ? len : 1);
+    shuffle(sh, blob, len, 0);
+    const size_t cap = 20 + ZSTD_compressBound(len);
+    uint8_t *z = malloc(cap);
+    memcpy(z, zmagic, 8);
+    const uint64_t rl = len;
+    const uint32_t st = 4;
+    memcpy(z + 8, &rl, 8), memcpy(z + 16, &st, 4);
+    ZSTD_CCtx *cx = ZSTD_createCCtx();
+    const char *zl = getenv("NWC_CKPT_ZLEVEL");
+    ZSTD_CCtx_setParameter(cx, ZSTD_c_compressionLevel, zl ? atoi(zl) : 3);
+    ZSTD_CCtx_setParameter(cx, ZSTD_c_nbWorkers, 4);   /* (fails quietly in a single-threaded libzstd) */
+    const size_t r = ZSTD_compress2(cx, z + 20, cap - 20, sh, len);
+    ZSTD_freeCCtx(cx), free(sh);
+    if (ZSTD_isError(r)) nwc_fail("checkpoint: zstd: %s", ZSTD_getErrorName(r));
+    *zlen = 20 + r;
+    return z;
+}
+/* a compressed blob's raw bytes (malloc'd), null if b is not one (an old, plain checkpoint) */
+static void *ckpt_unpack(const void *b, size_t len, size_t *rlen)
+{
+    if (len < 20 || memcmp(b, zmagic, 8)) return nullptr;
+    uint64_t rl;
+    uint32_t st;
+    memcpy(&rl, (const uint8_t *)b + 8, 8), memcpy(&st, (const uint8_t *)b + 16, 4);
+    if (st != 4 || rl > ((uint64_t)1 << 40)) return nullptr;
+    uint8_t *sh = malloc(rl ? rl : 1), *raw = malloc(rl ? rl : 1);
+    const size_t r = ZSTD_decompress(sh, rl, (const uint8_t *)b + 20, len - 20);
+    if (ZSTD_isError(r) || r != rl) { free(sh), free(raw); return nullptr; }
+    shuffle(raw, sh, rl, 1);
+    free(sh);
+    *rlen = rl;
+    return raw;
+}
+
 int nt_save_opt(const char *path, const nt_opt *o)
 {
-    size_t n;
-    void *b = nwc_ckpt_blob(o, &n);
+    size_t n0, n;
+    void *b0 = nwc_ckpt_blob(o, &n0), *b = nwc_ckpt_pack(b0, n0, &n);
+    free(b0);
     FILE *f = fopen(path, "wb");
     if (!f) { free(b); return -1; }
     const int ok = fwrite(b, 1, n, f) == n;
@@ -225,6 +286,14 @@ int nt_save_opt(const char *path, const nt_opt *o)
 
 int nwc_ckpt_load_blob(const void *blob, size_t len, nt_opt *o, const char *path)
 {
+    if (len >= 8 && !memcmp(blob, zmagic, 8)) {   /* (compressed: nwc_ckpt_pack) */
+        size_t rl;
+        void *raw = ckpt_unpack(blob, len, &rl);
+        if (!raw) return fprintf(stderr, "nwc: %s: a damaged compressed checkpoint\n", path), -1;
+        const int r = nwc_ckpt_load_blob(raw, rl, o, path);
+        free(raw);
+        return r;
+    }
     const char *b = blob;
     entry *e = nullptr;
     uint32_t cnt = 0, ver;
