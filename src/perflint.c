@@ -19,7 +19,8 @@ typedef struct {
     uint64_t opid;    /* the trace node's id (nt_node id) + 1, 0 none */
     int tier;         /* 1 a fallback (nwc's own, mcc's), 3 static advice (mcc's); the measured ones (2) are made by the report */
     double frac;      /* the fraction of the kernel's time it costs; < 0: its gap to the floor */
-    char *op, *msg, *fix, *kn;
+    int cnt;          /* mcc's: the sites of the category in the kernel (one remark for all) */
+    char *op, *msg, *fix, *kn, *loc;
 } lrem;
 static lrem *rem;
 static int nrem, caprem;
@@ -115,8 +116,17 @@ void nwc_lint_clear(void)
 }
 
 /* jit.c's profile: kernel k of p first ran, its entry id (>= 0) and name */
+static char **lkop;   /* by profile id: the kernel's net op */
+static int nlkop;
 void nwc_lint_link(const jprog *p, int k, int id, const char *kn)
 {
+    if (id >= nlkop) {
+        const int n = id + 64;
+        lkop = realloc(lkop, (size_t)n * sizeof *lkop);
+        memset(lkop + nlkop, 0, (size_t)(n - nlkop) * sizeof *lkop);
+        nlkop = n;
+    }
+    if (p && k >= 0 && k < p->nk && p->k[k].lop && !lkop[id]) lkop[id] = strdup(p->k[k].lop);
     for (int i = 0; i < nrem; i++)
         if (rem[i].p == p && rem[i].k == k) rem[i].p = nullptr, rem[i].pid = id + 1, rem[i].kn = kn ? strdup(kn) : nullptr;
 }
@@ -160,7 +170,7 @@ const char *nwc_lint_op(const nt_node *t, char *buf, size_t n)
 }
 
 /* the report: per profile entry (id) its total time, floor a run and runs, from jit.c's prof_dump */
-typedef struct { double t, floor; long n; char what[96]; char kn[40]; int has; } lker;
+typedef struct { double t, floor; long n; char what[96]; char kn[40]; } lker;
 static lker *lk;
 static int nlk;
 void nwc_lint_kernel(int id, const char *what, const char *kn, double t, double floor, long n)
@@ -176,12 +186,6 @@ void nwc_lint_kernel(int id, const char *what, const char *kn, double t, double 
     snprintf(e->kn, sizeof e->kn, "%s", kn ? kn : "");
 }
 
-typedef struct { double ms; const lrem *r; int id, cnt; } lrow;
-static int by_ms(const void *a, const void *b)
-{
-    const double x = ((const lrow *)a)->ms, y = ((const lrow *)b)->ms;
-    return (x < y) - (x > y);
-}
 static double lost(const lker *e, double frac)
 {
     const double gap = e->t - e->floor * (double)e->n;
@@ -227,9 +231,13 @@ static void read_mcc(void)
         if (!tier) tier = !strncmp(fld[1], "sass-", 5) || !strncmp(fld[1], "occupancy-", 10) || !strcmp(fld[1], "local-mem") || !strcmp(fld[1], "spill") ? 1 : 3;
         for (int id = 0; id < nlk; id++) {
             if (strcmp(lk[id].kn, kn)) continue;
-            int dup = 0;   /* (a kernel compiled more than once: its remarks once) */
-            for (int q = n0; q < nrem && !dup; q++) dup = rem[q].pid == id + 1 && !strcmp(rem[q].cat, cat) && !strcmp(rem[q].msg, fld[4]);
-            if (dup) continue;
+            int dup = -1;   /* (a category's sites in a kernel, or a kernel compiled more than once: one remark) */
+            for (int q = n0; q < nrem && dup < 0; q++)
+                if (rem[q].pid == id + 1 && !strcmp(rem[q].cat, cat)) dup = q;
+            if (dup >= 0) {
+                rem[dup].cnt++;
+                continue;
+            }
             if (nrem == caprem) rem = realloc(rem, (size_t)(caprem = caprem ? 2 * caprem : 64) * sizeof *rem);
             lrem *r = &rem[nrem++];
             memset(r, 0, sizeof *r);
@@ -237,58 +245,99 @@ static void read_mcc(void)
             r->pid = id + 1, r->frac = strcmp(fld[2], "-") ? atof(fld[2]) : -1, r->tier = tier;
             snprintf(r->layer, sizeof r->layer, "%s", !strncmp(fld[1], "sass-", 5) ? "sass" : "mcc");
             snprintf(r->conf, sizeof r->conf, "%s", nf >= 6 && fld[5] && !strcmp(fld[5], "standalone") ? "standalone" : "real");
-            r->op = strdup(strcmp(fld[3], "-") ? fld[3] : "");
+            r->op = strdup(""), r->loc = strdup(strcmp(fld[3], "-") ? fld[3] : ""), r->cnt = 1;
             r->msg = strdup(fld[4]), r->fix = strdup(fix ? fix : ""), r->kn = strdup(kn);
         }
     }
     fclose(f);
 }
 
+/* a remark's estimate, ms a run of its kernel: its fraction of the kernel's time, at most the kernel's gap to the floor; of unknown
+   cost (frac < 0), a share of the gap among the kernel's remarks of unknown cost in its lowest tier (a fallback explains the gap
+   before static advice does: advice of a kernel with a fallback gets none) */
+static double est_ms(const lrem *r, const int *nun, const int *tmin)
+{
+    const int id = r->pid - 1;
+    if (id < 0 || id >= nlk || !lk[id].n) return -1;
+    const lker *e = &lk[id];
+    if (r->frac >= 0) return lost(e, r->frac) * 1e3 / (double)e->n;
+    if (r->tier != tmin[id]) return 0;
+    return lost(e, -1) * 1e3 / (double)e->n / (nun[id] > 1 ? nun[id] : 1);
+}
+typedef struct { double ms; int id, cnt; } kgrp;
+static int by_kms(const void *a, const void *b)
+{
+    const double x = ((const kgrp *)a)->ms, y = ((const kgrp *)b)->ms;
+    return (x < y) - (x > y);
+}
+
 void nwc_lint_report(void)
 {
     if (!nwc_perflint() || !nlk) return;
     read_mcc();
-    lrow *rows = calloc((size_t)(nrem + nlk) + 1, sizeof *rows);
-    int nr = 0;
-    /* (a kernel's remarks of unknown cost share its gap: mcc's, a dozen on one kernel, would each claim all of it) */
-    int *nun = calloc((size_t)nlk + 1, sizeof *nun);
-    for (int i = 0; i < nrem; i++)
-        if (rem[i].pid > 0 && rem[i].pid <= nlk && rem[i].frac < 0) nun[rem[i].pid - 1]++;
+    int *nun = calloc((size_t)nlk + 1, sizeof *nun), *tmin = calloc((size_t)nlk + 1, sizeof *tmin), *grp = malloc(((size_t)nlk + 1) * sizeof *grp);
+    for (int i = 0; i < nlk; i++) tmin[i] = 9;
     for (int i = 0; i < nrem; i++) {
         const int id = rem[i].pid - 1;
-        if (id < 0 || id >= nlk || !lk[id].n) continue;
-        lk[id].has = 1;
-        /* (the same remark on kernels of one text, a net's repeated blocks: one row, their sum) */
-        int j = 0;
-        while (j < nr && !(rows[j].r && !strcmp(rows[j].r->cat, rem[i].cat) && !strcmp(rows[j].r->msg, rem[i].msg) && !strcmp(lk[rows[j].id].kn, lk[id].kn) &&
-                           lk[id].kn[0]))
-            j++;
-        if (j == nr) rows[nr++] = (lrow){.r = &rem[i], .id = id};
-        rows[j].ms += lost(&lk[id], rem[i].frac) * 1e3 / (double)lk[id].n / (rem[i].frac < 0 && nun[id] > 1 ? nun[id] : 1), rows[j].cnt++;
+        if (id >= 0 && id < nlk && rem[i].frac < 0 && rem[i].tier < tmin[id]) tmin[id] = rem[i].tier;
     }
-    for (int id = 0; id < nlk; id++)
-        if (!lk[id].has && lk[id].n && lk[id].floor > 0 && lk[id].t > 2 * lk[id].floor * (double)lk[id].n)
-            rows[nr++] = (lrow){.id = id, .ms = lost(&lk[id], -1) * 1e3 / (double)lk[id].n, .cnt = 1};
-    qsort(rows, (size_t)nr, sizeof *rows, by_ms);
+    for (int i = 0; i < nrem; i++) {
+        const int id = rem[i].pid - 1;
+        if (id >= 0 && id < nlk && rem[i].frac < 0 && rem[i].tier == tmin[id]) nun[id]++;
+    }
+    /* kernels of one name (a net's repeated blocks) one group, ranked by their gap to the floor a run */
+    kgrp *g = calloc((size_t)nlk + 1, sizeof *g);
+    int ng = 0;
     double tot = 0;
-    for (int i = 0; i < nr; i++) tot += rows[i].ms;
+    for (int id = 0; id < nlk; id++) {
+        grp[id] = -1;
+        if (!lk[id].n) continue;
+        int j = 0;
+        while (j < ng && !(lk[id].kn[0] && !strcmp(lk[g[j].id].kn, lk[id].kn))) j++;
+        if (j == ng) g[ng++] = (kgrp){.id = id};
+        const double l = lost(&lk[id], -1) * 1e3 / (double)lk[id].n;
+        g[j].ms += l, g[j].cnt++, grp[id] = j, tot += l;
+    }
+    qsort(g, (size_t)ng, sizeof *g, by_kms);
+    for (int j = 0; j < ng; j++)   /* (grp: the sorted index) */
+        for (int id = 0; id < nlk; id++)
+            if (lk[id].n && lk[id].kn[0] && !strcmp(lk[id].kn, lk[g[j].id].kn)) grp[id] = j;
     const int top = getenv("NWC_PERFLINT_TOP") ? atoi(getenv("NWC_PERFLINT_TOP")) : 40, human = on_env("NWC_PERFLINT") || on_env("NWC_EXPLAIN");
-    if (human) fprintf(stderr, "nwc perflint: %d remarks, %.1f ms a run of each kernel estimated lost in all (each: ms lost a run, the kernel, its x floor; tier (1 a fallback, 2 measured, 3 advice) category: what; fix)\n", nr, tot);
-    for (int i = 0; i < nr && i < top && human; i++) {
-        const lker *e = &lk[rows[i].id];
-        const lrem *r = rows[i].r;
-        char kx[16] = "";
-        if (rows[i].cnt > 1) snprintf(kx, sizeof kx, " x%d", rows[i].cnt);
-        const double x = e->floor > 0 ? e->t / (e->floor * (double)e->n) : 0;
-        fprintf(stderr, "  %8.3f ms  %s%s [%s] x%.1f\n", rows[i].ms, e->what, kx, e->kn, x);
-        if (r) {
-            fprintf(stderr, "      t%d %s: %s\n", r->tier, r->cat, r->msg);
-            if (r->op[0]) fprintf(stderr, "      op: %s\n", r->op);
-            if (r->fix[0]) fprintf(stderr, "      fix: %s\n", r->fix);
-        } else if (e->t / (double)e->n < 20e-6)
-            fprintf(stderr, "      t2 launch-bound: %.1f us a run, too little work to fill the GPU (its floor %.2f us)\n      fix: fused with its neighbours, or more work a launch (a larger batch or patch)\n",
-                    e->t / (double)e->n * 1e6, e->floor * 1e6);
-        else fprintf(stderr, "      t2 unexplained: %.1fx its floor, no remark names a cause\n      fix: profile the kernel (NWC_KEEP_SOURCE=1, ncu); add the remark where nwc takes the path\n", x);
+    if (human) {
+        fprintf(stderr, "nwc perflint: %.1f ms a step above the kernels' floors, the kernels ranked by it (ms lost a run, the kernel, x its floor, the net op); "
+                        "under each its remarks: tier (1 a fallback, 2 measured, 3 advice), category, what, the fix, est. ms\n", tot);
+        for (int j = 0; j < ng && j < top; j++) {
+            const lker *e = &lk[g[j].id];
+            const double x = e->floor > 0 ? e->t / (e->floor * (double)e->n) : 0;
+            char kx[16] = "";
+            if (g[j].cnt > 1) snprintf(kx, sizeof kx, " x%d", g[j].cnt);
+            const char *op = g[j].id < nlkop && lkop[g[j].id] ? lkop[g[j].id] : "";
+            fprintf(stderr, "  %8.3f ms  %s%s [%s] x%.1f%s%s\n", g[j].ms, e->what, kx, e->kn, x, op[0] ? "  " : "", op);
+            int any = 0;
+            for (int t = 1; t <= 3; t++)
+                for (int i = 0; i < nrem; i++) {
+                    const lrem *r = &rem[i];
+                    const int id = r->pid - 1;
+                    if (r->tier != t || id != g[j].id) continue;
+                    const double m = est_ms(r, nun, tmin);
+                    char sites[24] = "";
+                    if (r->cnt > 1) snprintf(sites, sizeof sites, " (%d sites)", r->cnt);
+                    fprintf(stderr, "      t%d %s%s: %s", r->tier, r->cat, sites, r->msg);
+                    if (m > 0) fprintf(stderr, "  [~%.3f ms]", m * g[j].cnt);
+                    fprintf(stderr, "\n");
+                    if (r->loc && r->loc[0]) fprintf(stderr, "         at %s\n", r->loc);
+                    if (r->fix[0]) fprintf(stderr, "         fix: %s\n", r->fix);
+                    any = 1;
+                }
+            if (!any && e->floor > 0 && e->t > 2 * e->floor * (double)e->n) {
+                if (e->t / (double)e->n < 20e-6)
+                    fprintf(stderr, "      t2 launch-bound: %.1f us a run, too little work to fill the GPU\n         fix: fused with its neighbours, or more work a launch (a larger batch or patch)\n",
+                            e->t / (double)e->n * 1e6);
+                else fprintf(stderr, "      t2 unexplained: %.1fx its floor, no remark names a cause\n         fix: profile it (NWC_KEEP_SOURCE=1, ncu); a remark where nwc takes the path\n", x);
+            }
+        }
+        for (int i = 0; i < nrem; i++)   /* the program's remarks: no kernel's time to rank them by */
+            if (rem[i].k < 0 && !rem[i].pid) fprintf(stderr, "  (a step) t%d %s: %s\n         fix: %s\n", rem[i].tier, rem[i].cat, rem[i].msg, rem[i].fix);
     }
     const char *mo = getenv("NWC_REMARKS");
     FILE *mf = !mo || !*mo || !strcmp(mo, "0") ? nullptr : !strcmp(mo, "1") || !strcmp(mo, "-") ? stderr : fopen(mo, "a");
@@ -298,19 +347,24 @@ void nwc_lint_report(void)
             const int id = r->pid - 1;
             const lker *e = id >= 0 && id < nlk && lk[id].n ? &lk[id] : nullptr;
             char est[32] = "-", op[24] = "-";
-            if (e) snprintf(est, sizeof est, "%.4f", lost(e, r->frac) * 1e3 / (double)e->n / (r->frac < 0 && nun[id] > 1 ? nun[id] : 1));
+            const double m = est_ms(r, nun, tmin);
+            if (m >= 0) snprintf(est, sizeof est, "%.4f", m);
             if (r->opid) snprintf(op, sizeof op, "n%llu", (unsigned long long)(r->opid - 1));
+            const char *prov = r->loc && r->loc[0] ? r->loc : r->op[0] ? r->op : e && id < nlkop && lkop[id] ? lkop[id] : "-";
+            char msg[1100];
+            snprintf(msg, sizeof msg, r->cnt > 1 ? "%s (%d sites)" : "%s", r->msg, r->cnt);
             fprintf(mf, "nwc-remark v1\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r->layer[0] ? r->layer : "nwc", r->tier, e && e->kn[0] ? e->kn : r->kn ? r->kn : "-", op,
-                    r->op[0] ? r->op : "-", est, r->conf, r->cat, r->msg, r->fix[0] ? r->fix : "-");
+                    prov, est, r->conf, r->cat, msg, r->fix[0] ? r->fix : "-");
         }
-        for (int id = 0; id < nlk; id++)
-            if (!lk[id].has && lk[id].n && lk[id].floor > 0 && lk[id].t > 2 * lk[id].floor * (double)lk[id].n)
-                fprintf(mf, "nwc-remark v1\tprof\t2\t%s\t-\t%s\t%.4f\treal\t%s\t%.1fx its floor (%.3f ms a run)\t-\n", lk[id].kn[0] ? lk[id].kn : "-", lk[id].what,
-                        lost(&lk[id], -1) * 1e3 / (double)lk[id].n, lk[id].t / (double)lk[id].n < 20e-6 ? "launch-bound" : "unexplained",
-                        lk[id].t / (lk[id].floor * (double)lk[id].n), lk[id].t * 1e3 / (double)lk[id].n);
+        for (int id = 0; id < nlk; id++) {
+            int has = 0;
+            for (int i = 0; i < nrem && !has; i++) has = rem[i].pid == id + 1;
+            if (!has && lk[id].n && lk[id].floor > 0 && lk[id].t > 2 * lk[id].floor * (double)lk[id].n)
+                fprintf(mf, "nwc-remark v1\tprof\t2\t%s\t-\t%s\t%.4f\treal\t%s\t%.1fx its floor (%.3f ms a run)\t-\n", lk[id].kn[0] ? lk[id].kn : "-",
+                        id < nlkop && lkop[id] ? lkop[id] : lk[id].what, lost(&lk[id], -1) * 1e3 / (double)lk[id].n,
+                        lk[id].t / (double)lk[id].n < 20e-6 ? "launch-bound" : "unexplained", lk[id].t / (lk[id].floor * (double)lk[id].n), lk[id].t * 1e3 / (double)lk[id].n);
+        }
         if (mf != stderr) fclose(mf);
     }
-    for (int i = 0; i < nrem; i++)   /* the program's remarks: no kernel's time to rank them by */
-        if (rem[i].k < 0 && human) fprintf(stderr, "  (a step) %s: %s\n      fix: %s\n", rem[i].cat, rem[i].msg, rem[i].fix);
-    free(rows), free(nun);
+    free(g), free(nun), free(tmin), free(grp);
 }
