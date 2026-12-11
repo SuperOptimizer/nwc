@@ -3132,8 +3132,10 @@ static void insert(jprog *p)
     tab[i] = p, tabn++;
 }
 
+static void retire_of(const jprog *p);
 static void prog_drop(jprog *p)
 {
+    retire_of(p);   /* (its step in flight, if any: finished before its buffers go) */
     prof_forget(p);
     nwc_dp_free_prog(p);
             if (p->backend == BK_GPU) {
@@ -3715,6 +3717,8 @@ jprog *nwc_jit_trial_sched(int nr, nt_node *const *roots, const int *kinds, nt_n
 void nwc_jit_exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst)
 {
     exec(p, nr, roots, kinds, targets, dst);
+    retire();   /* (a trial's outputs read as soon as it returns: under nt_step_end_async exec left them in flight, and the program
+                   dropped next, its stages freed: the next retire read them - winding infer's precision search, a segfault) */
 }
 double nwc_jit_time(jprog *p, int nr, nt_node *const *roots)
 {
@@ -3799,6 +3803,10 @@ static void retire_k(void)
         if (raws[i].held) raws[i].held = 0, nwc_raw_free(raws[i].p), i = -1;   /* (nwc_raw_free may reorder raws) */
 }
 static void retire(void) { retire_k(), big_retire(); }
+static void retire_of(const jprog *p)
+{
+    if (pend.p == p || bigp.p == p) retire();
+}
 void nt_sync(void) { retire(); }
 /* after an async step's launch: its big outputs to their device copies (gstream), then down on the copy stream */
 static void big_launch(jprog *p, void **B, float *const *dst)
