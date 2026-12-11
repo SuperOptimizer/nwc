@@ -477,7 +477,8 @@ would not hold their contexts, ~300 MB each; 1: off), which take the kernels one
 search from the start of a 57 MB module, which alone cost 70 s); `CUDA_CACHE_MAXSIZE` defaults to 4 GB. The workers are
 started before mcc runs on a module it has not compiled before (a context takes the driver ~0.1 s of one lock, 3.3 s for 26
 at once) and kept until the program is built (through a schedule search: every candidate's build), not started again per
-module. A program's untuned GEMMs are tuned together (each one's candidates a module, all
+module. A warm start loads a program's kernels before its first launch (`__mcuda_load`): the driver loads a module in ~35 us
+on an idle GPU but ~1.8 ms behind running kernels (winding infer: 423 loads, 0.77 s at the launches, 0.012 s ahead). A program's untuned GEMMs are tuned together (each one's candidates a module, all
 compiled side by side and by the workers, then timed in turn; identical kernels once). A step's program is compiled in parts of up to 64 kernels or 128 KB of source, the workers started as
 its lowering begins, mcc on them side by side (`nwc_cc_many`); children are started
 with `clone(CLONE_VM | CLONE_VFORK)` (a fork of a process holding a CUDA context copied gigabytes of page tables: tens of ms
@@ -657,7 +658,7 @@ a single stream sync. From the second run of a program the whole step (memsets, 
 assignments) is captured as a CUDA graph and replayed with one `cudaGraphLaunch` while the buffers it was captured with are
 the ones bound (a program with `nt_read` roots, or whose buffers keep changing, launches kernel by kernel; `NWC_GRAPH=0`
 turns graphs off; the CPU run time has none and answers not-supported, so the same code runs there). Needs mcuda's graph
-functions (microc branch `nwc/graph`). `NWC_HOSTTIME=1` prints where a step's host time goes (user code, graph build, key +
+functions (microc branch `nwc/graph`). `NWC_HOSTTIME=1` (`=all`: the first runs too) prints where a step's host time goes (user code, graph build, key +
 lookup, bind + upload, enqueue, wait for the device, output copies), averaged over the runs after the third. tinyconv
 (2 x 16^3, 3 convs, 47 kernels a step, GPU): 1.75 ms a step (570 steps/s) before, 0.85 ms (1180 steps/s) after: bind and
 upload 294 -> 64 us, enqueue 516 -> 102 us, outputs and assignments 337 -> 20 us; what is left is the device (390 us, 47 small
