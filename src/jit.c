@@ -2586,8 +2586,25 @@ static const char *kfname(int i)   /* "k<i>_f" likewise (conv_cu.c stats_fin) */
 static cudaStream_t gstream;
 static void htp(int);
 
+/* a direct conv's schedule (nwc_conv_variant's signature) and geometry, 0 for another kernel */
+static int conv_desc(const kern *k, char *sg, size_t n)
+{
+    if (k->kind != K_CONV || !nwc_conv_variant(k, k->dv, sg, n)) return 0;
+    const int64_t *d = k->dc;
+    const size_t l = strlen(sg);
+    snprintf(sg + l, n - l, " [wg %lld N %lld Ci %lld Co %lld in %lldx%lldx%lld out %lldx%lldx%lld k %lldx%lldx%lld pad %lld %lld %lld, msk %d qo %d q2 %d oex %d dmx %d]",
+             (long long)d[0], (long long)d[1], (long long)d[2], (long long)d[3], (long long)d[4], (long long)d[5], (long long)d[6], (long long)d[7], (long long)d[8],
+             (long long)d[9], (long long)d[10], (long long)d[11], (long long)d[12], (long long)d[13], (long long)d[14], (long long)d[15], k->msk, k->qo, k->q2, k->oex,
+             k->dmx);
+    return 1;
+}
 static void plan_gpu(jprog *p)
 {
+    if (getenv("NWC_CONV_PICKS"))   /* (debugging: each direct conv's schedule, tuned or default, as its kernels run) */
+        for (int i = 0; i < p->nk; i++) {
+            char sg[400];
+            if (conv_desc(&p->k[i], sg, sizeof sg)) fprintf(stderr, "nwc conv k%d%s: %s\n", i, p->k[i].untuned ? " (untuned)" : "", sg);
+        }
     p->plan = calloc((size_t)p->nk + 1, sizeof *p->plan);
     if (!p->plan) nwc_fail("out of memory");
     for (int i = 0; i < p->nk; i++) {
@@ -2714,15 +2731,7 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
     }
     if (e) {
         char sg[400] = "";
-        const kern *kk = &p->k[i];
-        if (kk->kind == K_CONV && nwc_conv_variant(kk, kk->dv, sg, sizeof sg)) {   /* (its schedule and geometry: which one faulted) */
-            const int64_t *d = kk->dc;
-            const size_t l = strlen(sg);
-            snprintf(sg + l, sizeof sg - l, " [wg %lld N %lld Ci %lld Co %lld in %lldx%lldx%lld out %lldx%lldx%lld k %lldx%lldx%lld pad %lld %lld %lld, msk %d qo %d q2 %d oex %d dmx %d]",
-                     (long long)d[0], (long long)d[1], (long long)d[2], (long long)d[3], (long long)d[4], (long long)d[5], (long long)d[6], (long long)d[7], (long long)d[8],
-                     (long long)d[9], (long long)d[10], (long long)d[11], (long long)d[12], (long long)d[13], (long long)d[14], (long long)d[15], kk->msk, kk->qo, kk->q2,
-                     kk->oex, kk->dmx);
-        } else sg[0] = 0;
+        if (!conv_desc(&p->k[i], sg, sizeof sg)) sg[0] = 0;   /* (a conv's schedule and geometry: which one faulted) */
         nwc_fail("launch %s (kernel %d, kind %d%s%s): CUDA error %d (%s), grid %u %u %u, block %u %u %u, %zu bytes shared", l->name, i, p->k[i].kind, sg[0] ? ", schedule " : "", sg,
                  e, cudaGetErrorString((cudaError_t)e), l->grid[0], l->grid[1], l->grid[2], l->block[0], l->block[1], l->block[2], l->shm);
     }
