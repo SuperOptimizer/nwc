@@ -13,7 +13,7 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 ## Quick start
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
-time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc f13b10e (`~/.local/mcc-f13b10e`, microc main).
+time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc fb88cab (`~/.local/mcc-fb88cab`, microc main).
 
     make                                     # build/nwc (CLI + tests) and build/libnwc.a
     MCUDA_BACKEND=cpu build/nwc test         # all tests on the CPU (make check: same, default env)
@@ -33,7 +33,7 @@ its CPU emulator. `MCUDA_BACKEND=gpu` makes that an error.
 Tests register with `NWC_TEST(name)` after `static int test_name(void)` (0 pass, `NWC_SKIP` skip) in any `*_test.c`,
 or `NWC_TEST_F(name, flags)`: `NWC_T_QUICK` (in `--quick`), `NWC_T_SOLO` (runs alone), `NWC_T_TUNE` (keeps the tuner,
 the schedule search and the precompile workers on), `NWC_T_PLAIN` (runs with `NWC_ACT*` unset: inherently f32, as
-grad's finite differences; `NWC_TEST_NOPLAIN=1` runs it in the mode anyway). `nwc test` runs each test in a process of its own (own TMPDIR, process group and deadline,
+grad's finite differences; `NWC_TEST_NOPLAIN=1` runs it in the mode anyway; `NWC_TEST_NOPLAINS=1` leaves these tests out unless named, as a gate's fp8 and mx4 suites do: they run the same in its def suite). `nwc test` runs each test in a process of its own (own TMPDIR, process group and deadline,
 `NWC_TEST_TIMEOUT` s, default 1200), `-j N` at once (default: the cores on the CPU, 4 on the GPU; `NWC_TEST_J`), the
 longest first (`<cache>/test-times`), output printed whole in name order; others run with `NWC_TUNE=0 NWC_SEARCH=0` unless
 set, and without precompile workers (`NWC_TEST_JIT_PROCS`, default 0: a test's kernels compile faster at first launch). At the end: the 10 slowest tests and the time in mcc, ptxas (the precompile workers), tuning, the search and first

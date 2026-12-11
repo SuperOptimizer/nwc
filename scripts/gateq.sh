@@ -180,8 +180,9 @@ gate() {   # ID...: gate them as one, bisecting a failure
     pushed=
     case " $h " in *" pod:"*) timeout 120 git -C "$QR" push -q "${GATEQ_PUSH:-git@github.com:SuperOptimizer/nwc.git}" "$M:refs/heads/gateq/$(echo "$M" | cut -c1-12)" 2>/dev/null &&
         pushed=gateq/$(echo "$M" | cut -c1-12) || log "could not push $M to GitHub: its pods will fail prep" ;; esac
-    if grep -q "^$(git -C "$QR" rev-parse "$M^{tree}") " "$WARMG" 2>/dev/null; then
-        log "$what: its tree passed a full gate already"
+    mi=$(field args "$1" | sed -n 's/.*-m \([^ ]*\).*/\1/p'); mi=$(cksum < "$(readlink -f "$mi")" 2>/dev/null | cut -d' ' -f1)
+    if awk -v t="$(git -C "$QR" rev-parse "$M^{tree}")" -v i="$mi" '$1 == t && $4 == i { f = 1 } END { exit !f }' "$WARMG" 2>/dev/null; then
+        log "$what: its tree passed a full gate already (this mcc)"
         for i in "$@"; do verdict "$i" PASS "(as $what: this tree passed a full gate already)"; done; return
     fi
     b=$(date +%m%d%H%M%S)-$$ lg=$Q/log/batch-$(date +%m%d%H%M%S)-$(echo "$M" | cut -c1-8).log
@@ -274,7 +275,9 @@ warm() {   # ARGS: warmmain.sh on the newest main (its own clone: the runner's i
     W=$Q/warmrepo
     [ -d "$W/.git" ] || timeout 900 git clone -q "${NWC_REPO:-https://github.com/SuperOptimizer/nwc}" "$W" || return 0
     timeout 120 git -C "$W" fetch -q origin main && git -C "$W" checkout -q -f --detach FETCH_HEAD || return 0
-    (cd "$W" && setsid sh scripts/warmmain.sh "$mc" < /dev/null >> "$Q/log/warmmain.log" 2>&1 &)
+    # (9>&-: not with the runner's lock: warmmain's queued gate waited for a runner that its own copy of the lock kept
+    # from starting - e6ebb36's warm, 07:18, and every request behind it)
+    (cd "$W" && setsid sh scripts/warmmain.sh "$mc" < /dev/null >> "$Q/log/warmmain.log" 2>&1 9>&- &)
 }
 
 # The queue's GPUs (GATEQ/gpus) are held for it while it runs: their owner file names the runner (gateq-PID; its script is
@@ -338,11 +341,19 @@ mccmain() {
     done
 }
 # Order: first come, first served by a batch's oldest request (ids start with the time queued); warm-cache runs (-U,
-# warmmain.sh) after every branch gate. (The oldest compiler went first: f13b10e's batch waited 4 h behind the newer
+# warmmain.sh) after every branch gate, except a new mcc's first (below). (The oldest compiler went first: f13b10e's batch waited 4 h behind the newer
 # requests of an older mcc, and warmmain of a superseded main ran ahead of it.)
+# A warm run on a compiler no gate has warmed yet (no WARM.gated line with its cksum: a new mcc's pre-warm, warmmain.sh
+# right after the install) goes first instead, ahead of the gates: the gates on that mcc then run warm. (cc8e81e's
+# README-bump gate ran ahead of its pre-warm, cold: ~13 min against ~6.)
+coldmcc() {
+    mi=$(field args "$1" | sed -n 's/.*-m \([^ ]*\).*/\1/p'); [ -n "$mi" ] || return 1
+    mi=$(cksum < "$(readlink -f "$mi")" 2>/dev/null | cut -d' ' -f1); [ -n "$mi" ] || return 1
+    ! awk -v i="$mi" '$4 == i { f = 1 } END { exit !f }' "$WARMG" 2>/dev/null
+}
 nextbatch() {
     mccmain
-    for i in $(ls "$Q/req" | sort); do parse "$i"; u=0; case " $P_REST " in *" -U "*) u=1 ;; esac; echo "$u $i $(gkey "$i" | tr ' ' '\001')"; done |
+    for i in $(ls "$Q/req" | sort); do parse "$i"; u=0; case " $P_REST " in *" -U "*) u=2; coldmcc "$i" && u=0 ;; *) u=1 ;; esac; echo "$u $i $(gkey "$i" | tr ' ' '\001')"; done |
         sort -k1,1n -k2,2n | awk -v max="$MAXB" 'NR == 1 { k = $3 } $3 == k && n < max { print $2; n++ }'
 }
 # a warm run (-U) queued for a commit that is no longer main: done without running (a gate on main, or a later warmmain,
@@ -352,6 +363,7 @@ supersede() {
     for i in $(ls "$Q/req" 2>/dev/null); do
         [ -f "$Q/run/$i" ] && continue
         parse "$i"; case " $P_REST " in *" -U "*) ;; *) continue ;; esac
+        coldmcc "$i" && continue   # (a new mcc's pre-warm: an older main warms nearly every kernel of the newer one)
         s=$(field sha "$i")
         [ "$s" = "$m" ] || { log "$(echo "$s" | cut -c1-8): a warm run of a superseded main (main is $(echo "$m" | cut -c1-8)): not run"
                              verdict "$i" PASS "(not run: main moved on to $(echo "$m" | cut -c1-8); the newer main is warmed instead)"; }

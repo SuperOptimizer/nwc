@@ -14,7 +14,10 @@ sha=$(git -C "$here" rev-parse FETCH_HEAD)
 # starts the newest main when the run has ended and the gap has passed.
 P=/tmp/nwc-warmmain.pid Wt=/tmp/nwc-warmmain.waiter GAP=${WARMMAIN_GAP:-1800}
 now=$(date +%s) busy=0 last=0
-if [ -f $P ] && read opg osha ost < $P && [ -n "$opg" ]; then
+# (the compiler's id, as intgate.sh's MCCID: a new mcc's warm run - right after its install, before the gate of the bump, so
+# that gate runs warm - is not the running one's, nor held by the gap)
+MCCID=$(cksum < "$(readlink -f "$MCC")" | cut -d' ' -f1)
+if [ -f $P ] && read opg osha ost omcc < $P && [ -n "$opg" ] && [ "${omcc:-$MCCID}" = "$MCCID" ]; then
     last=${ost:-0}
     if kill -0 -"$opg" 2>/dev/null; then
         busy=1
@@ -40,15 +43,17 @@ if [ $busy = 1 ] || [ $((now - last)) -lt "$GAP" ]; then
     echo "warmmain: $sha queued: the newest main starts when the running one ends and ${GAP} s have passed since the last start"
     exit 0
 fi
-# what a passing gate already covered ($WARM.gated: "tree commit" of each passing run, intgate.sh): the same tree needs
+# what a passing gate already covered with this mcc ($WARM.gated: "tree commit runid mccid" of each passing run, intgate.sh;
+# gated() matches tree and mcc): the same tree needs
 # nothing (its kernels are in the warm cache already); a merge of covered parents only the nets' kernels (-j smoke: the
 # tests' kernels are the parents', in the warm cache that run is seeded from)
 WARM=${INTGATE_WARM:-/data/nwc-warm} JOBS=
 tree=$(git -C "$here" rev-parse "$sha^{tree}")
-if grep -qs "^$tree " "$WARM.gated"; then echo "warmmain: $sha's tree passed a gate already; nothing to do"; exit 0; fi
+gated() { awk -v t="$1" -v i="$MCCID" '$1 == t && $4 == i { f = 1 } END { exit !f }' "$WARM.gated" 2>/dev/null; }
+if gated "$tree"; then echo "warmmain: $sha's tree passed a gate already; nothing to do"; exit 0; fi
 cov=1 np=0
 for pa in $(git -C "$here" rev-list --parents -n 1 "$sha" | cut -d' ' -f2-); do
-    np=$((np + 1)); grep -qs "^$(git -C "$here" rev-parse "$pa^{tree}") " "$WARM.gated" || cov=0
+    np=$((np + 1)); gated "$(git -C "$here" rev-parse "$pa^{tree}")" || cov=0
 done
 [ $cov = 1 ] && [ $np -ge 2 ] && JOBS="-j smoke" && echo "warmmain: $sha merges gated parents: the nets' smoke only"
 # in a session of its own, so that stopping it stops only the gate and not whatever started it
@@ -59,5 +64,5 @@ if [ "${MAINREPORT:-1}" != 0 ]; then
     mkdir -p "$L" && cp "$here/scripts/mainreport.sh" "$L/mainreport-$s12.sh"   # (a copy: this checkout moves on with the next main)
     MAINREPORT_REPO=$here setsid nohup sh "$L/mainreport-$s12.sh" "$sha" "$MCC" < /dev/null > "$L/$s12.log" 2>&1 &
 fi
-exec setsid -w sh -c 'echo "$$ $2 $(date +%s)" > "$1"; exec sh "$3/scripts/intgate.sh" -s "$2" -m "$4" -U $5 -x smoke:dinovol_vit gpu0 gpu1 cpu' \
-    sh "$P" "$sha" "$here" "$MCC" "$JOBS"
+exec setsid -w sh -c 'echo "$$ $2 $(date +%s) $6" > "$1"; exec sh "$3/scripts/intgate.sh" -s "$2" -m "$4" -U $5 -x smoke:dinovol_vit gpu0 gpu1 cpu' \
+    sh "$P" "$sha" "$here" "$MCC" "$JOBS" "$MCCID"

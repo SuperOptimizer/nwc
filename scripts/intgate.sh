@@ -309,14 +309,17 @@ glock() {
 # (not in the queue's own gates: the holders start from main's gateq.sh, so a branch gating this never holds the old lock
 # while main's gates still use it)
 [ -z "${GATEQ_OWNER:-}" ] && [ -w "$QD" ] && sh "$here/scripts/gateq.sh" hold 2>/dev/null
-henv() {   # HOST: the environment of intgate-host.sh there
+henv() {   # HOST: the environment of intgate-host.sh there (PLAINDONE=1: the run has mode:def, so fp8 / mx4 skip its plain tests;
+          # TESTJ: a GPU suite's tests at once - 8 on a pod, its cores its own; 4 here, where the agents' builds keep the 32
+          # cores loaded (load 45-51: -j 8 took go's suite from 185 to 380 test-seconds, 68 to 91 s))
+    pd=0; selected mode:def && pd=1
     case $(kind "$1") in
     local)
         g=${1#gpu}; [ "$1" = cpu ] && g=
-        echo "HW=$WORK/h/$1 SRC=$WORK/src CACHE=$WORK/cache NWC_MCC=$MCC RUNID=$RUNID TUNED='$TUNED' MICROC='$MICROC' $WAITS" \
+        echo "HW=$WORK/h/$1 SRC=$WORK/src CACHE=$WORK/cache NWC_MCC=$MCC RUNID=$RUNID TUNED='$TUNED' MICROC='$MICROC' PLAINDONE=$pd TESTJ=4 $WAITS" \
              "LOCK=$(glock "$1") CUDA_VISIBLE_DEVICES=$g" ;;
     *)  d=$(rdir "$1"); g=; case $1 in *@*) g="CUDA_VISIBLE_DEVICES=${1##*@}" ;; esac
-        echo "HW=$d SRC=$d/src CACHE=$d/cache NWC_MCC=$d/mcc/mcc RUNID=$RUNID TUNED='$TUNED' $WAITS $g" ;;
+        echo "HW=$d SRC=$d/src CACHE=$d/cache NWC_MCC=$d/mcc/mcc RUNID=$RUNID TUNED='$TUNED' PLAINDONE=$pd TESTJ=8 $WAITS $g" ;;
     esac
 }
 hrun() {   # HOST ARGS: intgate-host.sh ARGS on HOST
@@ -492,8 +495,8 @@ tline gate all "$T0" "$T1" "$(grep -c '|FAIL|' "$WORK/results")" "$left jobs no 
 } > "$WORK/summary.txt"
 cat "$WORK/summary.txt"
 ok=0; [ "$(grep -c '|FAIL|' "$WORK/results")" = 0 ] && [ "$left" = 0 ] && ok=1
-# a passing full run's tree, for warmmain.sh (what a gate covered needs no second one)
-[ $ok = 1 ] && [ "$SEL" = all ] && [ -d "$(dirname "$WARM")" ] && echo "$(git -C "$REPO" rev-parse "$FULL^{tree}") $FULL $RUNID" >> "$WARM.gated"
+# a passing full run's tree and mcc, for warmmain.sh and gateq.sh (what a gate covered needs no second one)
+[ $ok = 1 ] && [ "$SEL" = all ] && [ -d "$(dirname "$WARM")" ] && echo "$(git -C "$REPO" rev-parse "$FULL^{tree}") $FULL $RUNID $MCCID" >> "$WARM.gated"
 
 # the measured times, for the next run's order (appended: the newest line of a job counts)
 if [ -d "$(dirname "$WARM")" ]; then
