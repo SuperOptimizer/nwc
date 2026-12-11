@@ -38,6 +38,7 @@ for n in $NETS; do
         [ -n "$prev" ] && [ "$prev" != "$s12" ] && [ -s "$OUT/$prev/$n-$m.remarks" ] && [ -s "$d/$n-$m.remarks" ] &&
             build/nwc explain --diff "$OUT/$prev/$n-$m.remarks" "$d/$n-$m.remarks" > "$d/$n-$m.diff" 2>&1
         printf '%s %s: ' "$n" "$m"; grep -m1 'step_ms' "$d/$n-$m.txt" | sed 's/.*step_ms/step_ms/' || echo
+        [ -s "$d/$n-$m.diff" ] && grep -m1 '^regressions' "$d/$n-$m.diff" | sed 's/^/    /'
     done
 done
 echo "$s12" > "$OUT/latest"
