@@ -333,7 +333,7 @@ static const struct nwc_libm libm = {expf, logf, sqrtf, tanhf, sinf, cosf, floor
 static int backend = -1;
 static jprog **tab;
 static size_t tabcap, tabn;
-static struct { void *ptr; size_t bytes; int users; } sharena;   /* (the arena the GPU programs share: arena_alloc) */
+static struct { void *ptr; size_t bytes; int users, cap; struct jprog **u; } sharena;   /* (the arena the GPU programs share: arena_alloc) */
 static size_t esize(nt_dtype dt);
 static int64_t dev_reads, dev_nreads;   /* step results kept on the device (nt_read's: a root of kind 2) */
 /* what this process holds on the device besides the persistent tensors, for a step that does not fit (plan.c): the arenas
@@ -1853,11 +1853,11 @@ static void arena_alloc(jprog *p)
         sharena.bytes = 0;
         arena_alloc_own(p);   /* (out of memory: says so and stops) */
         sharena.ptr = p->arena, sharena.bytes = p->arena_bytes;
-        for (size_t i = 0; i < tabcap; i++)
-            if (tab && tab[i] && tab[i]->ashared) tab[i]->arena = sharena.ptr;
+        for (int i = 0; i < sharena.users; i++) sharena.u[i]->arena = sharena.ptr;   /* (every sharer: cached programs, trials) */
         if (getenv("NWC_MEM_SHARE_LOG")) fprintf(stderr, "nwc: the shared arena %.1f -> %.1f MB (%d programs)\n", was / 1e6, sharena.bytes / 1e6, sharena.users + 1);
     }
-    p->arena = sharena.ptr, p->ashared = 1, sharena.users++;
+    if (sharena.users == sharena.cap) sharena.u = realloc(sharena.u, (size_t)(sharena.cap = sharena.cap ? 2 * sharena.cap : 16) * sizeof *sharena.u);
+    p->arena = sharena.ptr, p->ashared = 1, sharena.u[sharena.users++] = p;
 }
 static void arena_alloc_own(jprog *p)
 {
@@ -3129,7 +3129,9 @@ static void prog_drop(jprog *p)
     nwc_dp_free_prog(p);
             if (p->backend == BK_GPU) {
                 if (p->ashared) {
-                    if (!--sharena.users) cudaFree(sharena.ptr), sharena.ptr = nullptr, sharena.bytes = 0;
+                    for (int i = 0; i < sharena.users; i++)
+                        if (sharena.u[i] == p) sharena.u[i] = sharena.u[--sharena.users];
+                    if (!sharena.users) cudaFree(sharena.ptr), sharena.ptr = nullptr, sharena.bytes = 0;
                 } else if (p->arena) cudaFree(p->arena);
                 if (p->gexec) cudaGraphExecDestroy((cudaGraphExec_t)p->gexec);
                 for (int r = 0; p->ostage && r < p->nroot; r++)
