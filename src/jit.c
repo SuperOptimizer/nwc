@@ -2867,7 +2867,10 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
 done:
     p->gruns++;
     htp(4);
-    if (async) return;
+    if (async) {   /* (an async first run: its enqueue - the kernels loaded at their first launches - counted) */
+        if (jfirst) nwc_jt.first += nwc_wall() - jf0;
+        return;
+    }
     ck(cudaStreamSynchronize(gstream), "kernels");
     gdt_take();
     if (profg && p->gruns > 2)   /* (the first runs compile and tune) */
