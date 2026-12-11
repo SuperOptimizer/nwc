@@ -503,11 +503,23 @@ static int s2d_ok(const nt_node *t, const nt_node *W)
 /* x' at the variables v (n, ci', z, y, x) of the kernel being built: the input of conv t through its space-to-depth */
 /* ci' = ci Q + q as (ci, q): the phases of a channel next to each other (a block's channels read whole lines of x; measured a
    little faster than q Ci + ci) */
-static int s2d_qmajor(void) { const char *e = getenv("NWC_S2D_QMAJOR"); return e && strcmp(e, "0"); }
-static void s2d_split(xpool *x, int c, const int64_t Q[3], int64_t Ci, int *ci, int *q)
+/* ci' phase-major, q Ci + ci, instead: where the forward conv's input is a channels-last f32 buffer, each 4 channels of a
+   phase are 4 of a voxel, staged as the plain input at the phase's positions (conv_cu.c cl_src): winding infer's strided convs
+   256 x 64 at 96^3 7.68 -> 5.49 ms, 512 x 128 at 48^3 3.43 -> 2.76, 1024 x 256 at 24^3 1.69 -> 1.39 (5060 Ti).
+   NWC_S2D_QMAJOR=0 / 1: never / always (a weight gradient only then) */
+static int s2d_qmajor(const lw *L, const nt_node *t)
+{
+    const char *e = getenv("NWC_S2D_QMAJOR");
+    if (e) return strcmp(e, "0") != 0;
+    const nt_node *X = t->in[0];
+    if (t->op != OP_CONV || is_leaf(X) || X->shape[1] % 4) return 0;
+    const int s = L->slot[X->lix - 1];
+    return s >= 0 && L->p->slot[s].cl && L->p->slot[s].dt == NT_F32;
+}
+static void s2d_split(xpool *x, int c, const int64_t Q[3], int64_t Ci, int qm, int *ci, int *q)
 {
     const int64_t Qt = Q[0] * Q[1] * Q[2];
-    if (s2d_qmajor()) *ci = x_bin(x, B_MOD, c, x_ci(x, Ci)), *q = x_bin(x, B_DIV, c, x_ci(x, Ci));
+    if (qm) *ci = x_bin(x, B_MOD, c, x_ci(x, Ci)), *q = x_bin(x, B_DIV, c, x_ci(x, Ci));
     else *ci = x_bin(x, B_DIV, c, x_ci(x, Qt)), *q = x_bin(x, B_MOD, c, x_ci(x, Qt));
 }
 static int s2d_x(lw *L, nt_node *t, const int *v, const int64_t Q[3])
@@ -515,7 +527,7 @@ static int s2d_x(lw *L, nt_node *t, const int *v, const int64_t Q[3])
     xpool *x = &L->k->p;
     nt_node *X = t->in[0];
     int j[5] = {v[0]}, q, ok = x_ci(x, 1);
-    s2d_split(x, v[1], Q, X->shape[1], &j[1], &q);
+    s2d_split(x, v[1], Q, X->shape[1], s2d_qmajor(L, t), &j[1], &q);
     for (int d = 2; d >= 0; d--) {
         if (t->cv[d] == 1) { j[2 + d] = v[2 + d]; continue; }
         const int qd = Q[d] > 1 ? x_bin(x, B_MOD, q, x_ci(x, Q[d])) : x_ci(x, 0);
@@ -590,8 +602,8 @@ static int is_elem(nwc_op op);
    gradients still meet in one map in two layouts). NWC_CL_MAPS=0: off, =2: training graphs too) */
 static int cl_maps;
 static int cl_reader(const lw *L, const nt_node *u, int k);
-/* a view (reshape, permute, ..) of a channels-last tensor: its readers' expressions index it through the view (sflat), so it
-   reads channels-last where they all would, or are reductions (a pool: reshape then sum; winding's BasicBlockD skip, whose
+/* a view (reshape, permute, ..) of a strided conv's channels-last input: its readers' expressions index it through the view
+   (sflat), so it reads channels-last where they all would, or are reductions (a pool: reshape then sum; winding's BasicBlockD skip, whose
    reshape kept the block's output row-major and its stride-2 conv on the space-to-depth's expression). NWC_CL_VIEWS=0: off */
 static int cl_view(const lw *L, const nt_node *v, int depth)
 {
@@ -611,9 +623,20 @@ static int cl_view(const lw *L, const nt_node *v, int depth)
     }
     return nu > 0;
 }
+static int conv_strided(const nt_node *t);
+static int dconv_ok(const lw *L, const nt_node *t);
+static int s2d_read(const lw *L, const nt_node *t)   /* (a strided direct conv reads t: its space-to-depth stages it plainly if channels-last) */
+{
+    for (int j = t->lix; j < L->g.n; j++) {
+        const nt_node *w = L->g.list[j];
+        if (w->op == OP_CONV && w->in[0] == t && conv_strided(w) && dconv_ok(L, w)) return 1;
+    }
+    return 0;
+}
 static int cl_reader(const lw *L, const nt_node *u, int k)
 {
-    if (is_move(u->op) && L->slot[u->lix - 1] < 0) return cl_view(L, u, 0);
+    /* (only for a strided conv's input: views made channels-last everywhere slowed winding's maps 252 -> 315 ms) */
+    if (is_move(u->op) && L->slot[u->lix - 1] < 0) return s2d_read(L, u->in[k]) && cl_view(L, u, 0);
     if (cl_maps && is_elem(u->op) && !is_kernel_op(u) && u->rank == 5 && nwc_numel(u) >= nwc_numel(u->in[k])) return 1;   /* (not a reduction: a pool) */
     if (!dconv_ok(L, u)) return 0;
     return u->op == OP_CONV_BWD_WEIGHT ? k < 2 : k == 0;
@@ -629,14 +652,8 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
     for (int i = 0; i < n && cl_maps == 1; i++) cl_maps = L->g.list[i]->op != OP_CONV_BWD_WEIGHT && L->g.list[i]->op != OP_CONV_BWD_DATA;
     for (int i = 0; i < n; i++) {
         const nt_node *t = L->g.list[i];
-        if (getenv("NWC_S2D_LOG") && L->slot[i] >= 0 && t->rank == 5 && nwc_numel(t) >= 20000000 &&
-            (L->p->slot[L->slot[i]].kind != SB_TEMP || t->dt != NT_F32 || L->stat_of[i] >= 0))
-            fprintf(stderr, "nwc layout: node %d (op %d, slot %d) row-major: kind %d dt %d stat_of %d\n", i, t->op, L->slot[i], (int)L->p->slot[L->slot[i]].kind,
-                    (int)t->dt, L->stat_of[i]);
         if (L->slot[i] < 0 || L->p->slot[L->slot[i]].kind != SB_TEMP || t->rank != 5 || t->dt != NT_F32 || L->stat_of[i] >= 0) continue;
         ok[i] = dconv_fwd(L, t) || (!is_kernel_op(t) && t->op != OP_GATHER && !L->absorb[i]);
-        if (getenv("NWC_S2D_LOG") && !ok[i] && nwc_numel(t) >= 20000000)
-            fprintf(stderr, "nwc layout: node %d (op %d, slot %d) row-major: kernel op %d absorbed %d\n", i, t->op, L->slot[i], is_kernel_op(t), L->absorb[i]);
     }
     for (int i = 0; i < nr; i++) ok[roots[i]->lix - 1] = 0;
     /* (a map that is not stored is computed again in each kernel that reads it: it reads channels-last only if all of those
@@ -650,9 +667,6 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
         const int inl = L->slot[i] < 0 && is_elem(u->op) && !is_kernel_op(u);
         for (int k = 0; k < u->nin; k++) {
             const int j = u->in[k]->lix - 1;
-            if (getenv("NWC_S2D_LOG") && ok[j] && (!cl_reader(L, u, k) || (inl && !cap[i])) && nwc_numel(u->in[k]) >= 20000000)
-                fprintf(stderr, "nwc layout: node %d (op %d, slot %d) row-major for reader %d op %d arg %d (cl_reader %d, inline %d cap %d)\n", j,
-                        u->in[k]->op, L->slot[j], i, u->op, k, cl_reader(L, u, k), inl, cap[i]);
             if (!cl_reader(L, u, k) || (inl && !cap[i])) ok[j] = 0, cap[j] = 0;
         }
     }
@@ -894,7 +908,7 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         if (Q) {   /* W'[co][q Ci + ci][j] = W[co][ci][2 j + q], zero past the taps */
             xpool *x = &k->p;
             int q;
-            s2d_split(x, v[1], Q, t->in[0]->shape[1], &iw[1], &q);
+            s2d_split(x, v[1], Q, t->in[0]->shape[1], s2d_qmajor(L, t), &iw[1], &q);
             for (int d = 2; d >= 0; d--) {
                 if (t->cv[d] == 1) continue;
                 const int qd = Q[d] > 1 ? x_bin(x, B_MOD, q, x_ci(x, Q[d])) : x_ci(x, 0);
@@ -949,10 +963,7 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
     }
     if (Q) {   /* the roofline's multiply-adds: the strided conv's own (not the space-to-depth's zero taps) */
         k->s2d = 1;
-        if (getenv("NWC_S2D_LOG"))
-            fprintf(stderr, "nwc s2d: conv %d wg %d qmajor %d leaf %d slot %d op %d\n", t->lix - 1, wg, s2d_qmajor(), is_leaf(t->in[0]),
-                    is_leaf(t->in[0]) ? -9 : L->slot[t->in[0]->lix - 1], t->in[0]->op);
-        if (!wg && s2d_qmajor() && !is_leaf(t->in[0]) && L->slot[t->in[0]->lix - 1] >= 0) {
+        if (!wg && s2d_qmajor(L, t) && !is_leaf(t->in[0]) && L->slot[t->in[0]->lix - 1] >= 0) {
             const nt_node *X = t->in[0];
             k->s2dx = L->slot[X->lix - 1] + 1;
             for (int d = 0; d < 3; d++)
@@ -1028,7 +1039,7 @@ static void dconv_kernel(lw *L, nt_node *t, nt_node *sy)
             j[d] = S == 1 ? v[2 + d] : x_bin(x, B_DIV, v[2 + d], x_ci(x, S));
             if (S > 1 && Q[d] > 1) q = x_bin(x, B_ADD, x_bin(x, B_MUL, q, x_ci(x, Q[d])), x_bin(x, B_MOD, v[2 + d], x_ci(x, S)));
         }
-        const int cq = s2d_qmajor() ? x_bin(x, B_ADD, x_bin(x, B_MUL, q, x_ci(x, X->shape[1])), v[1])
+        const int cq = s2d_qmajor(L, t) ? x_bin(x, B_ADD, x_bin(x, B_MUL, q, x_ci(x, X->shape[1])), v[1])
                                     : x_bin(x, B_ADD, x_bin(x, B_MUL, v[1], x_ci(x, Q[0] * Q[1] * Q[2])), q);
         int f = x_bin(x, B_ADD, x_bin(x, B_MUL, v[0], x_ci(x, dc[2])), cq);
         for (int d = 0; d < 3; d++) f = x_bin(x, B_ADD, x_bin(x, B_MUL, f, x_ci(x, dc[10 + d])), j[d]);

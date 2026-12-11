@@ -104,7 +104,7 @@ static int test_conv_direct(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends wit
 }
 NWC_TEST(conv_direct);
 /* a strided conv (stride 2 along z and x, 1 along y) in inference on a conv's channels-last output, its space-to-depth phase-major
-   (NWC_S2D_QMAJOR=1): staged as that buffer at each phase's positions, 4 channels a load (conv_cu.c cl_src); against the reference */
+   (lower.c s2d_qmajor): staged as that buffer at each phase's positions, 4 channels a load (conv_cu.c cl_src); against the reference */
 extern _Atomic int nwc_s2d_plain_n;
 static int test_conv_s2d_plain(void)
 {
@@ -115,7 +115,6 @@ static int test_conv_s2d_plain(void)
     for (int64_t i = 0; i < nx; i++) x[i] = (float)(i * 37 % 17 - 8) / 8;
     for (int64_t i = 0; i < n0; i++) w0[i] = nwc_wgrid(i * 13 % 11 - 5);
     for (int64_t i = 0; i < n1; i++) w1[i] = nwc_wgrid(i * 7 % 13 - 6);
-    setenv("NWC_S2D_QMAJOR", "1", 1);
     int used = 0;
     for (int pass = 0; pass < 2; pass++) {
         o[pass] = malloc(sizeof(float) * ny);
@@ -133,7 +132,7 @@ static int test_conv_s2d_plain(void)
         if (pass) used = nwc_s2d_plain_n > n0p;
         nt_free_all();
     }
-    unsetenv("NWC_GEMM"), unsetenv("NWC_S2D_QMAJOR");
+    unsetenv("NWC_GEMM");
     nwc_set_backend(BK_CPU);
     double mx = 0, err = 0;
     for (int64_t i = 0; i < ny; i++) {

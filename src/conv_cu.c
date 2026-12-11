@@ -735,8 +735,6 @@ static int cl_plain(const jprog *p, const kern *k)
     if (k->s2d) {   /* a space-to-depth, phase-major (lower.c NWC_S2D_QMAJOR), of a plain channels-last buffer: staged as that buffer
                        at each channel's phase's positions (cl_src), 4 channels a load (never two phases: channels a multiple of 4) */
         const int s = k->s2dx - 1;
-        if (getenv("NWC_S2D_LOG"))
-            fprintf(stderr, "nwc s2d: slot %d cl %d dt %d Ci %lld\n", s, s >= 0 ? (int)p->slot[s].cl : -1, s >= 0 ? (int)p->slot[s].dt : -1, (long long)k->s2dg[12]);
         return s >= 0 && p->slot[s].cl && p->slot[s].dt == NT_F32 && p->slot[s].cl % 4 == 0 && k->s2dg[12] % 4 == 0 ? s : -1;
     }
     const xn *x = &k->p.x[k->ga];
