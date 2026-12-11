@@ -2703,8 +2703,16 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
         if (e2) nwc_fail("launch %s: CUDA error %d (%s)", l->fname, e2, cudaGetErrorString((cudaError_t)e2));
     }
     if (e) {
-        char sg[160] = "";
-        if (p->k[i].kind == K_CONV && !nwc_conv_variant(&p->k[i], p->k[i].dv, sg, sizeof sg)) sg[0] = 0;   /* (its schedule: which one faulted) */
+        char sg[400] = "";
+        const kern *kk = &p->k[i];
+        if (kk->kind == K_CONV && nwc_conv_variant(kk, kk->dv, sg, sizeof sg)) {   /* (its schedule and geometry: which one faulted) */
+            const int64_t *d = kk->dc;
+            const size_t l = strlen(sg);
+            snprintf(sg + l, sizeof sg - l, " [wg %lld N %lld Ci %lld Co %lld in %lldx%lldx%lld out %lldx%lldx%lld k %lldx%lldx%lld pad %lld %lld %lld, msk %d qo %d q2 %d oex %d dmx %d]",
+                     (long long)d[0], (long long)d[1], (long long)d[2], (long long)d[3], (long long)d[4], (long long)d[5], (long long)d[6], (long long)d[7], (long long)d[8],
+                     (long long)d[9], (long long)d[10], (long long)d[11], (long long)d[12], (long long)d[13], (long long)d[14], (long long)d[15], kk->msk, kk->qo, kk->q2,
+                     kk->oex, kk->dmx);
+        } else sg[0] = 0;
         nwc_fail("launch %s (kernel %d, kind %d%s%s): CUDA error %d (%s), grid %u %u %u, block %u %u %u, %zu bytes shared", l->name, i, p->k[i].kind, sg[0] ? ", schedule " : "", sg,
                  e, cudaGetErrorString((cudaError_t)e), l->grid[0], l->grid[1], l->grid[2], l->block[0], l->block[1], l->block[2], l->shm);
     }
