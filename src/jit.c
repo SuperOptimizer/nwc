@@ -3426,6 +3426,7 @@ static void ht_start(void)
     const int dump = getenv("NWC_HOSTTIME") && strcmp(getenv("NWC_HOSTTIME"), "0");
     if (!dump && !nwc_perflint()) return;
     ht.on = 1, htl = wall();
+    if (dump && !strcmp(getenv("NWC_HOSTTIME"), "all")) ht.warm = 2;   /* (=all: the first runs too, which build, load and tune) */
     if (dump) atexit(ht_dump);
 }
 /* the step's host time as remarks: each phase the host spends on its own (not enqueueing or waiting for the device: a profiled

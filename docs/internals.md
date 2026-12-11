@@ -657,7 +657,7 @@ a single stream sync. From the second run of a program the whole step (memsets, 
 assignments) is captured as a CUDA graph and replayed with one `cudaGraphLaunch` while the buffers it was captured with are
 the ones bound (a program with `nt_read` roots, or whose buffers keep changing, launches kernel by kernel; `NWC_GRAPH=0`
 turns graphs off; the CPU run time has none and answers not-supported, so the same code runs there). Needs mcuda's graph
-functions (microc branch `nwc/graph`). `NWC_HOSTTIME=1` prints where a step's host time goes (user code, graph build, key +
+functions (microc branch `nwc/graph`). `NWC_HOSTTIME=1` (`=all`: the first runs too) prints where a step's host time goes (user code, graph build, key +
 lookup, bind + upload, enqueue, wait for the device, output copies), averaged over the runs after the third. tinyconv
 (2 x 16^3, 3 convs, 47 kernels a step, GPU): 1.75 ms a step (570 steps/s) before, 0.85 ms (1180 steps/s) after: bind and
 upload 294 -> 64 us, enqueue 516 -> 102 us, outputs and assignments 337 -> 20 us; what is left is the device (390 us, 47 small
