@@ -158,6 +158,8 @@ typedef struct {
     int hm, *hsl;                     /* GPU, a map: hm > 1 the kernels of hm identical maps fused horizontally (lower.c hfuse), member m
                                          at blockIdx.y m; hsl their buffers, member-major, in the order of the leader's (nwc_kslots) */
     int untuned;    /* a trial's GEMM / conv the tuner has no choice cached for: at its default schedule (jit.c tune_cached) */
+    char *lop;      /* NWC_PERFLINT: the net op it computes (perflint.c nwc_lint_op), malloc'd */
+    uint64_t lid;   /* ... its trace node's id + 1 */
     uint64_t *pv;   /* GPU: the values of its sizes, the arguments after its buffers (emit.c lift_on, jit.c klift), npv of them */
     int npv;
 } kern;
@@ -405,3 +407,26 @@ extern int64_t nwc_vram_free_test;   /* tests: the free device memory the automa
 int nwc_threads(void);
 void nwc_pfor(int64_t n, int64_t grain, void (*fn)(void *, int64_t, int64_t), void *ctx);
 void nwc_copy(void *dst, const void *src, size_t n);   /* memcpy, on the pool when large */
+
+/* perflint.c: NWC_PERFLINT=1, remarks on slower paths taken, ranked by the time they cost at exit (from the profile) */
+int nwc_perflint(void);
+void nwc_perflint_set(int on);   /* (tests: on or off whatever NWC_PERFLINT says) */
+/* nwc-remark v1 (docs/internals.md#remarks): a remark from any layer. layer: a token (lower, emit, conv, gemm, attn, prec, tune,
+   search, plan, mem, dp, arch, run, ...); tier 1 a fallback (a slower path taken), 2 measured, 3 static advice; p, k the kernel
+   (k < 0 or p null: none yet), t the trace node it is about (or null: the kernel's); cat a fixed token naming the case; frac the
+   fraction of the kernel's time it costs (< 0 unknown: its share of the kernel's gap to the floor); fix what to change, in the
+   net or in nwc. Costs nothing unless NWC_PERFLINT, NWC_REMARKS or NWC_EXPLAIN is set */
+void nwc_remark(const char *layer, int tier, const jprog *p, int k, const nt_node *t, const char *cat, double frac, const char *fix, const char *fmt, ...)
+    __attribute__((format(printf, 9, 10)));
+/* a remark on kernel k of p: its category (a fixed token), the fraction of the kernel's time it costs (< 0: unknown, its gap to the
+   floor), the net op (nwc_lint_op), the fix, and what (printf) */
+void nwc_lint(const jprog *p, int k, const char *cat, double frac, const char *op, const char *fix, const char *fmt, ...) __attribute__((format(printf, 7, 8)));
+const char *nwc_lint_op(const nt_node *t, char *buf, size_t n);
+int nwc_lint_count(const char *cat);   /* the remarks recorded (cat null: all) */
+void nwc_lint_clear(void);
+void nwc_lint_link(const jprog *p, int k, int id, const char *kn);
+void nwc_lint_forget(const jprog *p);
+void nwc_lint_kernel(int id, const char *what, const char *kn, double t, double floor, long n);
+void nwc_lint_report(void);
+void nwc_conv_lint(const jprog *p, int ki);   /* conv_cu.c: a built conv's remarks */
+void nwc_gemm_lint(const jprog *p, int ki);   /* emit.c: a built GEMM's remarks (its schedule p->cfg[ki]) */

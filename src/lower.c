@@ -162,6 +162,7 @@ typedef struct {
     int epi_load;
     int sched;        /* SC_* (jit.h) */
     char *absorb;     /* by list index: 1 a root computed and stored by the kernel of the node it flows into, 2 that kernel (absorb) */
+    const char **epw; /* NWC_PERFLINT, by list index: why a map reading a direct conv's output is not its epilogue (find_epis) */
     int *ep;          /* by list index: an elementwise node a direct conv's epilogue computes from its output (find_epis), the conv's
                          list index + 1 (the conv gets no buffer); else 0 */
 } lw;
@@ -2000,6 +2001,7 @@ static void stage_guard(lw *L, int *mat)
    the conv's epilogue computes z from its accumulators (kern oex) and stores it, y is never written (one f32 pass over the
    output instead of three: y written, read back with the rest, z written). GPU, bf16 forward form; NWC_NO_EPI=1: off ---- */
 /* -1: not so; 1: the conv is below t (every node between read by one user only, so nothing else needs y); 0: it is not */
+static const char *ep_why;
 static int ep_walk(const lw *L, const int *mat, const nt_node *t, const nt_node *z, int64_t n, int same, int *nbig, int *conv, int depth)
 {
     if (depth > 48) return -1;
@@ -2012,6 +2014,9 @@ static int ep_walk(const lw *L, const int *mat, const nt_node *t, const nt_node 
             *conv = i;
             return 1;
         }
+        if (!is_leaf(t) && dconv_fwd(L, t) && !ep_why)   /* (NWC_PERFLINT: why a conv below is not the epilogue's) */
+            ep_why = conv_strided(t) ? "the conv is strided" : L->g.users[i] != 1 ? "the conv's output has other readers (so it is written anyway)"
+                   : L->fq[i] ? "the conv's output is stored in a format (NWC_ACT) its epilogue writes" : "another conv already feeds this map";
         return ++*nbig <= 2 ? 0 : -1;
     }
     if (t->op == OP_EXPAND || t->op == OP_RESHAPE) {
@@ -2071,11 +2076,18 @@ static void find_epis(lw *L, int *mat, int nr, nt_node *const *roots)
         nt_node *z = L->g.list[i];
         if (!mat[i] || L->absorb[i] || is_leaf(z) || is_kernel_op(z) || !is_elem(z->op) || z->op == OP_QUANT || z->rank != 5 || z->dt != NT_F32) continue;
         int nbig = 0, c = -1;
-        if (ep_walk(L, mat, z, z, nwc_numel(z), 1, &nbig, &c, 0) != 1) continue;
+        ep_why = nullptr;
+        if (ep_walk(L, mat, z, z, nwc_numel(z), 1, &nbig, &c, 0) != 1) {
+            if (ep_why && L->epw) L->epw[i] = ep_why;
+            continue;
+        }
         nt_node *y = L->g.list[c];
         int root = 0;
         for (int r = 0; r < nr; r++) root |= roots[r] == y;
-        if (root || conv_fma(L, y) || y->rank != 5 || L->ep[c]) continue;
+        if (root || conv_fma(L, y) || y->rank != 5 || L->ep[c]) {
+            if (L->epw) L->epw[i] = root ? "the conv's output is also a step output" : conv_fma(L, y) ? "the conv runs on f32 FMA" : L->ep[c] ? "the conv's epilogue computes another map" : "not 3D";
+            continue;
+        }
         L->ep[i] = c + 1, mat[c] = 0;
         /* a stored format of a function of z alone (and small things: a ReLU) written by a QST kernel of its own: the same
            epilogue writes it too (kern q2), z is not read back for it */
@@ -2341,6 +2353,79 @@ static void hfuse(jprog *p)
     free(H), free(mr), free(mw), free(lead), free(mem);
 }
 
+/* NWC_PERFLINT: a direct conv's operand as its staging reads it: a row-major buffer (a channel at a time, scalar loads strided
+   by the volume) or an expression of several buffers and transcendentals evaluated for every staged element (2.3x an element
+   with the halo, once per block of output channels) */
+static void lint_convs(const jprog *p)
+{
+    for (int i = 0; i < p->nk; i++) {
+        const kern *k = &p->k[i];
+        if (k->kind == K_MAP && !k->nred && !k->dw && k->root >= 0 && p->slot[k->out].numel >= (1 << 20)) {   /* layouts */
+            const xpool *x = &k->p;
+            char *r = calloc((size_t)k->root + 1, 1);
+            r[k->root] = 1;
+            int ncl = 0, nrm = 0, nl = 0, ops = 0;
+            for (int e = k->root; e >= 0; e--) {
+                if (!r[e]) continue;
+                const xn *n = &x->x[e];
+                ops += n->k == X_UN || (n->k == X_BIN && n->ty == TY_F);
+                if (n->k == X_LOAD) {
+                    const jslot *q = &p->slot[n->a];
+                    r[n->b] = 1, nl++;
+                    if (q->numel * 4 >= p->slot[k->out].numel) q->cl ? ncl++ : nrm++;
+                } else if (n->k == X_UN || n->k == X_CAST || n->k == X_QUANT) r[n->a] = 1;
+                else if (n->k == X_BIN) r[n->a] = r[n->b] = 1;
+                else if (n->k == X_SEL) r[n->a] = r[n->b] = r[n->c] = 1;
+                else if (n->k == X_RAND) r[n->b] = 1;
+            }
+            free(r);
+            const int ocl = p->slot[k->out].cl != 0;
+            if (nl == 1 && !ops && (ncl + nrm) == 1 && (ncl == 1) != ocl)
+                nwc_lint(p, i, "layout-copy", -1, nullptr, "its readers and its producer in one layout (a conv's operand read by a map too: NWC_CL_MAPS)",
+                         "a copy that only changes the layout (%s -> %s)", ncl ? "channels-last" : "row-major", ocl ? "channels-last" : "row-major");
+            else if (ncl && nrm)
+                nwc_lint(p, i, "map-mixed-layout", -1, nullptr, "its operands in one layout (NWC_CL_MAPS; the producers' other readers)",
+                         "an elementwise map reads %d channels-last and %d row-major operands: one of them strided (uncoalesced)", ncl, nrm);
+            else if (!ncl && nrm && ocl)
+                nwc_lint(p, i, "map-mixed-layout", -1, nullptr, "its operands in one layout (NWC_CL_MAPS; the producers' other readers)",
+                         "an elementwise map reads row-major operands and writes channels-last: one side strided (uncoalesced)");
+            continue;
+        }
+        if (k->kind != K_CONV || k->dc[0] || k->ga < 0) continue;
+        const xpool *x = &k->p;
+        char *r = calloc((size_t)k->ga + 1, 1);
+        r[k->ga] = 1;
+        int nl = 0, nu = 0, rm = -1;
+        for (int e = k->ga; e >= 0; e--) {
+            if (!r[e]) continue;
+            const xn *n = &x->x[e];
+            switch (n->k) {
+            case X_LOAD: {
+                nl++, r[n->b] = 1;
+                const jslot *q = &p->slot[n->a];
+                if (q->kind != SB_PARAM && !q->cl && (int)q->dt < ST_BF16 && q->numel >= (1 << 20)) rm = n->a;
+                break;
+            }
+            case X_UN: nu += n->op != U_NEG && n->op != U_ABS && n->op != U_RELU, r[n->a] = 1; break;
+            case X_CAST: case X_QUANT: r[n->a] = 1; break;
+            case X_RAND: r[n->b] = 1; break;
+            case X_BIN: r[n->a] = r[n->b] = 1; break;
+            case X_SEL: r[n->a] = r[n->b] = r[n->c] = 1; break;
+            default: break;
+            }
+        }
+        free(r);
+        if (rm >= 0)
+            nwc_lint(p, i, "conv-rowmajor", -1, nullptr,
+                     "its producer's other readers channels-last too (a map: NWC_CL_MAPS), or the operand materialised (NWC_INF_MAT, schedule SC_MAT)",
+                     "the direct conv stages a row-major buffer (%lld floats): scalar loads a channel at a time, not channel runs", (long long)p->slot[rm].numel);
+        if (nl >= 3 || nu >= 1)
+            nwc_lint(p, i, "conv-staging", -1, nullptr,
+                     "the operand materialised by an elementwise kernel (inference: NWC_INF_MAT, on by default above 32 out channels; training: schedule SC_MAT)",
+                     "the direct conv's staging evaluates its operand, %d loads and %d transcendentals, for each staged element (about 2.3x an element with the halo, once a block of output channels)",
+                     nl, nu);
+    }
+}
 jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, const char *key, int sched)
 {
     lw L = {.sched = backend == BK_GPU ? sched : 0};
@@ -2460,6 +2545,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     L.absorb = calloc((size_t)n, 1);
     stage_guard(&L, mat);
     absorb(&L, mat, nr, roots);
+    if (nwc_perflint()) L.epw = calloc((size_t)n, sizeof *L.epw);
     find_epis(&L, mat, nr, roots);
     kslot_guard(&L, mat);
     /* slots: leaves in graph order (the binding order of every run), then the buffers */
@@ -2491,6 +2577,17 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             if (p->nk == nk0 + 1 && p->k[nk0].dw == 2) dw_partials(&L, nk0);
             for (int j = nk0, n1 = p->nk; j < n1; j++)
                 if (p->k[j].kind == K_CONV && p->k[j].dc[0]) conv_partials(&L, j);
+            if (nwc_perflint()) {
+                char op[256];
+                const nt_node *on = L.ep[b] > 0 ? L.g.list[L.ep[b] - 1] : L.g.list[b];   /* (a conv's epilogue: the conv) */
+                if (on->op == OP_QUANT && on->in[0]->op >= OP_CONV && on->in[0]->op <= OP_CONV_BWD_WEIGHT) on = on->in[0];   /* (its stored format) */
+                nwc_lint_op(on, op, sizeof op);
+                for (int j = nk0; j < p->nk; j++)
+                    if (!p->k[j].lop) p->k[j].lop = strdup(op), p->k[j].lid = on->id + 1;
+                if (L.epw && L.epw[b] && p->nk > nk0)
+                    nwc_lint(p, nk0, "fusion-blocked", 1, nullptr, "a conv's output read by this elementwise chain alone (its epilogue then computes it, one f32 pass instead of three)",
+                             "an elementwise map over a conv's output is a kernel of its own, not the conv's epilogue: %s", L.epw[b]);
+            }
         }
     }
     if (backend == BK_GPU) redfuse(p);
@@ -2526,15 +2623,17 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     if (backend == BK_GPU) hfuse(p);
     if (getenv("NWC_KDUMP")) kdump(p);
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep);
+    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.epw);
     release(&L.g);
     roofline(p);
     nwc_plan(p);   /* the arena: temporaries, and on the GPU the inputs too (plan.c) */
+    if (backend == BK_GPU && nwc_perflint()) lint_convs(p);
     return p;
 }
 
 void nwc_prog_free(jprog *p)
 {
-    for (int i = 0; i < p->nk; i++) x_free(&p->k[i].p), free(p->k[i].hsl ? p->k[i].hsl - 1 : nullptr), free(p->k[i].pv);
+    nwc_lint_forget(p);
+    for (int i = 0; i < p->nk; i++) x_free(&p->k[i].p), free(p->k[i].hsl ? p->k[i].hsl - 1 : nullptr), free(p->k[i].pv), free(p->k[i].lop);
     free(p->k), free(p->slot), free(p->root), free(p->xf), free(p->xfi), free(p->key), free(p->cfn), free(p->ptx), free(p->kn), free(p->kmod), free(p->cfg), free(p);
 }
