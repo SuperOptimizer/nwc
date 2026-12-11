@@ -262,6 +262,7 @@ void nwc_gemm_grid(const kern *, const gcfg *, unsigned grid[3], unsigned block[
 int nwc_gemm_ok(const kern *, const gcfg *);
 /* the GPU launch shape of kernel i: block-per-output reduction or thread-per-output */
 int nwc_cu_blockred(const kern *);
+extern int nwc_q8_requant;   /* (mx_test: the fp8 stores quantize then encode, as before enc(q(y)) = enc(y) was used) */
 int nwc_cu_warpred(const kern *);                               /* a reduction, a warp an output (emit.c) */
 int nwc_cu_colred(const kern *);                                /* a reduction, 32 outputs a block (emit.c) */
 int nwc_cu_chred(const jprog *, const kern *);                   /* a reduction to a channels-last operand's channels, a block all of them (emit.c) */
@@ -304,7 +305,7 @@ int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weigh
 /* attn_cu.c: the flash-attention kernels on the tensor cores (NWC_GEMM=bf16), their launch shape */
 int nwc_attn_tc(const kern *);                                  /* 0: the scalar kernel of emit.c */
 int nwc_attn_simt(const kern *);                                /* the f32 tiled forward (attn_cu.c) */
-int nwc_attn_fa2(int64_t D, int64_t Dv);                       /* the backward with rowsum(dO o) an input, dq by atomics */
+int nwc_attn_fa2(int64_t Sk, int64_t D, int64_t Dv);                       /* the backward with rowsum(dO o) an input, dq by atomics */
 int nwc_attn_zero(const kern *);                                /* its mode: 2 float atomics (its output zeroed before it), 3 fixed point */
 int nwc_attn_fixed(const kern *);                               /* the backward v3: k<i>_p, k<i>, k<i>_f on k->part (attn_cu.c emit_bwd3) */
 size_t nwc_attn_part_bytes(const kern *, size_t *zb);           /* its scratch bytes, the first zb of them cleared */
@@ -427,6 +428,7 @@ void nwc_remark(const char *layer, int tier, const jprog *p, int k, const nt_nod
 /* a step's remark, not a kernel's: ms, its measured cost a step */
 void nwc_remark_ms(const char *layer, int tier, const char *cat, double ms, const char *fix, const char *fmt, ...);
 int nwc_explain_main(int argc, char **argv);   /* `nwc explain` */
+void nwc_prof_join(const char *prof, const char *remarks);   /* mcuda-prof v1's low-occupancy kernels appended to a remarks file */
 /* a remark on kernel k of p: its category (a fixed token), the fraction of the kernel's time it costs (< 0: unknown, its gap to the
    floor), the net op (nwc_lint_op), the fix, and what (printf) */
 void nwc_lint(const jprog *p, int k, const char *cat, double frac, const char *op, const char *fix, const char *fmt, ...) __attribute__((format(printf, 7, 8)));

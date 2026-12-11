@@ -146,7 +146,7 @@ static void blob(float *v, const int64_t *s, uint8_t *m, const int64_t *ms)
             }
 }
 
-/* part 0: the dense run and the masks, thresholds, batches; part 1: small tiles and block-sparse tiles (two tests, side
+/* part 0: the dense run and the masks, thresholds, batches; part 1: small tiles; part 2: block-sparse tiles (three tests, side
    by side under nwc test -j) */
 static int sparse_tile_part(int part)
 {
@@ -195,7 +195,7 @@ static int sparse_tile_part(int part)
                o.stored ? ", stored" : "", e);
         bad |= !(e <= 1e-5) || o.tiles_skipped < o.ntiles / 2 || o.tiles_skipped == o.ntiles || !o.stored;
     }
-    if (part) {   /* small tiles (28), in batches of 4: against dense at the same tile */
+    if (part == 1) {   /* small tiles (28), in batches of 4: against dense at the same tile */
         float *d24 = malloc((size_t)(2 * V) * sizeof *d24);
         nt_vol_opts o = d;
         o.tile[0] = o.tile[1] = o.tile[2] = 28, o.dst = d24;
@@ -209,7 +209,7 @@ static int sparse_tile_part(int part)
         free(d24);
     }
     /* block-sparse tiles: the same on the reference */
-    if (part && bk != BK_REF) {   /* (on a 32x32x48 crop around the blob: the reference is slow) */
+    if (part == 2 && bk != BK_REF) {   /* (on a 32x32x48 crop around the blob: the reference is slow) */
         const int64_t cs[3] = {32, 32, 48}, c0[3] = {4, 14, 0}, CV = cs[0] * cs[1] * cs[2];
         float *cv_ = malloc((size_t)(2 * CV) * sizeof *cv_), *rf = malloc((size_t)(2 * CV) * sizeof *rf);
         for (int64_t c = 0; c < 2; c++)
@@ -248,3 +248,5 @@ static int test_sparse_tile(void) { return sparse_tile_part(0); }
 NWC_TEST_F(sparse_tile, NWC_T_QUICK);
 static int test_sparse_tile2(void) { return sparse_tile_part(1); }
 NWC_TEST_F(sparse_tile2, NWC_T_QUICK);
+static int test_sparse_tile3(void) { return sparse_tile_part(2); }   /* (its own test: sparse_tile2 was the quick suite's longest) */
+NWC_TEST_F(sparse_tile3, NWC_T_QUICK);

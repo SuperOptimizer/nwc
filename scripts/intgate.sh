@@ -29,7 +29,8 @@
 #            cold net's wall for 2.7% of its step; "all": every net); the others run on cached picks, untuned
 #   -j SEL   the jobs, comma separated kinds or names (default all): mode, ref, det, nan, cpu, smoke, microc, smoke:ufsm_tiny ...
 #   -x SEL   jobs left out, named the same way (e.g. -x smoke:dinovol_vit when no host has the GPU memory; the summary says so)
-#   -M DIR   a built microc checkout: its make test as a job (on the cpu host)
+#   -M DIR   a built microc checkout: its make test as a job (on the cpu host); -M rev:SHA: microc at SHA, cloned from GitHub
+#            and built here once (/data/nwc-microc/SHA)
 #   -r REPO  the nwc repository the commit comes from (default this checkout)
 #   -P       no pre-flight (lint and the quick CPU suite on the local build, before any job: scripts/precheck.sh's checks)
 #   -n       print the plan (jobs, costs, the longest-first assignment) and stop;  -N  do not update WARM;  -U  update it even
@@ -53,7 +54,9 @@ if [ "${INTGATE_DIRECT:-0}" != 1 ] && [ "${GATEQ:-}" != 0 ] && [ -w "$(dirname "
 fi
 SHA= MCC=${NWC_MCC:-$HOME/.local/mcc/mcc} WORK= WARM=${INTGATE_WARM:-/data/nwc-warm} COSTS=$here/scripts/intgate-costs.txt PREV=
 TUNED=${INTGATE_TUNED:-} SEL=all EXCL= MICROC= REPO=$here DRY=0 UPDATE=1 PODS=${PODS:-/data/nwc-pods} PRE=1
+OPTS=
 while getopts s:m:w:W:c:p:t:j:x:M:r:nNUPh o; do
+    case $o in s|m|w|W|c|p|t|j|x|M|r) OPTS="$OPTS -$o $OPTARG" ;; *) OPTS="$OPTS -$o" ;; esac
     case $o in
     s) SHA=$OPTARG ;; m) MCC=$OPTARG ;; w) WORK=$OPTARG ;; W) WARM=$OPTARG ;; c) COSTS=$OPTARG ;; p) PREV=$OPTARG ;;
     t) TUNED=$OPTARG ;; j) SEL=$OPTARG ;; x) EXCL=$OPTARG ;; M) MICROC=$OPTARG ;; r) REPO=$OPTARG ;; n) DRY=1 ;; N) UPDATE=0 ;; U) UPDATE=2 ;; P) PRE=0 ;; *) usage ;;
@@ -65,10 +68,12 @@ HOSTS=$*
 [ -z "$PREV" ] && [ -f "$WARM.times" ] && PREV=$WARM.times
 
 # ---- pod:auto[=GPU_TYPE]: a pod rented for this gate alone (PODS: deploy.sh, status.sh, spend.sh, terminate.sh) ----
-# Each one is a fresh pod of the pod image (ufsm-hostfs:mcc-<rev>): its code comes from GitHub (rprep), and it is terminated when the gate
-# ends, however it ends (EXIT, INT, TERM). Before renting, spend.sh checks the type's rate against the cap; over it, or
-# no pod to be had, the gate queues for this machine's GPUs instead (gpu0, gpu1: the one not named yet, whose lock it
-# waits for), else it goes without. GPU_TYPE: a RunPod GPU type id (default: the cheapest that passes the suite with
+# Each one is a fresh pod of the pod image (ufsm-hostfs:mcc-<rev>), named nwc-gate<pid>-<n>: its code comes from GitHub
+# (rprep), and it is terminated when the gate ends, however it ends (EXIT, INT, TERM; status.sh flags a gate pod up for
+# more than an hour as leaked). Before renting, `spend.sh RATE gate` checks the gate pods' own budget ($1.50/h: two
+# PRO 4000s, or a 4000 and a 4500; the general $2.50/h is apart, neither borrows); over it, or no pod to be had, the
+# gate queues for this machine's GPUs instead (gpu0, gpu1: the one not named yet, whose lock it waits for), else it
+# goes without. The usual gate: `pod:auto pod:auto cpu` (two pods, the CPU jobs here). GPU_TYPE: a RunPod GPU type id (default: the cheapest that passes the suite with
 # 16 GB or more, the RTX PRO 4000, then the 4500).
 AUTOTYPES="NVIDIA RTX PRO 4000 Blackwell|0.60
 NVIDIA RTX PRO 4500 Blackwell|0.75" AUTOPODS=
@@ -85,7 +90,7 @@ podup() {   # NAME: wait (up to 10 min) until its ssh answers
     return 1
 }
 rent() {   # NAME TYPE RATE: rent one pod when the spend allows
-    sh "$PODS/spend.sh" "$3" > /dev/null 2>&1 || { echo "intgate: renting $2 (\$$3/h) would pass the spend cap"; return 1; }
+    sh "$PODS/spend.sh" "$3" gate "$1" > /dev/null 2>&1 || { echo "intgate: renting $2 (\$$3/h) would pass the gate pods' budget"; return 1; }
     # (deploy.sh waits for ssh, and terminates a pod that exits or has none in 2 min)
     sh "$PODS/deploy.sh" "$1" "$2" > /dev/null 2>&1 || { echo "intgate: no $2 to rent, or it did not come up"; return 1; }
     AUTOPODS="$AUTOPODS $1"
@@ -111,6 +116,8 @@ case " $HOSTS " in *" pod:auto"*)
         fi
         if [ $ok = 1 ]; then
             hs="$hs pod:$n"
+        elif [ -n "${GATEQ_OWNER:-}" ]; then
+            echo "intgate: $h: no pod: the queue's gate runs without it"   # (the queue's GPUs only: GATEQ/gpus)
         else
             for g in gpu0 gpu1; do
                 case " $HOSTS $hs " in *" $g "*) ;; *) hs="$hs $g"; echo "intgate: $h queues for $g instead"; ok=1; break ;; esac
@@ -119,6 +126,10 @@ case " $HOSTS " in *" pod:auto"*)
         fi
     done
     HOSTS=${hs# }
+    # (no pod after all, only this machine's hosts: the gate queue's, like any local gate - its pods returned first)
+    if [ "${INTGATE_DIRECT:-0}" != 1 ] && [ "${GATEQ:-}" != 0 ] && [ $DRY = 0 ] && [ -z "$AUTOPODS" ] && [ -w "$(dirname "${GATEQ:-/data/nwc-gateq}")" ]; then
+        case " $HOSTS " in *" pod:"*|*" ssh:"*) ;; *) trap - EXIT; echo "intgate: no pod: queued instead"; exec sh "$here/scripts/gateq.sh" submit $OPTS $HOSTS ;; esac
+    fi
     for n in $AUTOPODS; do podup "$n" || echo "intgate: pod $n did not come up (its prep will fail; it is terminated at the end)"; done ;;
 esac
 
@@ -137,6 +148,20 @@ MCCDIR=$(dirname "$MCC") MCCID=$(cksum < "$MCC" | cut -d' ' -f1)
 MCCREV=$(cat "$MCCDIR/VERSION" 2>/dev/null)
 RUNID=$S8-$(date +%m%d%H%M%S)-$$
 WORK=${WORK:-/data/intgate-$RUNID}
+
+# -M rev:SHA: microc at that revision, a checkout of its own here (MICROCS, default /data/nwc-microc/SHA), cloned and built
+# once (the cpu host runs its make test)
+case $MICROC in rev:*)
+    r=${MICROC#rev:} d=${MICROCS:-/data/nwc-microc}/${MICROC#rev:}
+    mkdir -p "$(dirname "$d")"
+    (
+        flock 7
+        [ -f "$d/.built" ] && exit 0
+        rm -rf "$d.tmp" && git clone -q "${MICROC_REPO:-https://github.com/SuperOptimizer/microc}" "$d.tmp" && git -C "$d.tmp" checkout -q "$r" &&
+            make -C "$d.tmp" -s -j"$(nproc)" > "$d.tmp.log" 2>&1 && touch "$d.tmp/.built" && rm -rf "$d" && mv "$d.tmp" "$d"
+    ) 7> "$d.lock" || { echo "intgate: cannot clone and build microc $r ($d.tmp.log)" >&2; exit 2; }
+    MICROC=$d ;;
+esac
 
 # ---- the jobs and their costs ----
 alljobs() {
@@ -271,7 +296,7 @@ pop() {   # HOST MEM: the next job for it, removed from the queue, its GB taken 
 unpop() {   # HOST GB: a job's memory back
     ( flock 8; u=$(cat "$WORK/used-$1" 2>/dev/null); echo $(( ${u:-0} - $2 )) > "$WORK/used-$1" ) 8> "$WORK/queue.lock"
 }
-WAITS="RUNHOST=$(hostname) LOCKWAIT=${LOCKWAIT:-3600} JOBWAIT=${JOBWAIT:-${LOCKWAIT:-3600}}"
+WAITS="RUNHOST=$(hostname) GATEQ_OWNER=${GATEQ_OWNER:-} LOCKWAIT=${LOCKWAIT:-3600} JOBWAIT=${JOBWAIT:-${LOCKWAIT:-3600}}"
 henv() {   # HOST: the environment of intgate-host.sh there
     case $(kind "$1") in
     local)
@@ -307,6 +332,8 @@ rprep() {
             git fetch -q --depth 1 ${NWC_REPO:-https://github.com/SuperOptimizer/nwc} $FULL && git checkout -q FETCH_HEAD && echo $FULL > .sha" ||
             { echo "intgate: $h: cannot fetch nwc $FULL from GitHub: is it pushed?" >&2; return 1; }
         tline "fetch nwc" "$h" "$t0" "$(date +%s)" 0 "$S8"
+    elif rsh "$h" "test -x /usr/bin/podsync.sh"; then
+        echo "intgate: $h is a pod (its image has podsync.sh): name it pod:NAME; nothing is uploaded to pods" >&2; return 1
     else
         rsh "$h" "rm -rf $d/src.new && mkdir -p $d/src.new $d/cache" &&
             git -C "$REPO" archive "$FULL" | rsh "$h" "tar -C $d/src.new -xf - && echo $FULL > $d/src.new/.sha && rm -rf $d/src && mv $d/src.new $d/src" || return 1
@@ -327,6 +354,9 @@ rprep() {
                 rsh "$h" "sh $d/podmcc.sh $MCCREV $d/mcc && echo $MCCID > $d/mcc/.id"; } ||
                 { echo "intgate: $h: cannot build microc $MCCREV from GitHub: is it pushed?" >&2; return 1; }
             tline "build mcc" "$h" "$t1" "$(date +%s)" 0 "$MCCREV"
+        elif rsh "$h" "test -x /usr/bin/podsync.sh"; then
+            # (a pod reached as ssh:HOST: nothing is uploaded to a pod; name it pod:NAME)
+            echo "intgate: $h is a pod (its image has podsync.sh): name it pod:NAME; nothing is uploaded to pods" >&2; return 1
         else
             tar -C "$MCCDIR" -czf - . | rsh "$h" "rm -rf $d/mcc && mkdir -p $d/mcc && tar -C $d/mcc -xzf - && echo $MCCID > $d/mcc/.id" || return 1
             tline "ship mcc" "$h" "$t1" "$(date +%s)" 0 "$(du -sh "$MCCDIR" | cut -f1)"
