@@ -50,6 +50,7 @@ enum { NT_WDS_BIG_PATCHES = 1 };   /* flags: a patch whose bbox spans over 512 c
                                       valid vertices are in (published segments are large) */
 int nt_wds_index_build(const char *sheets_config, const char *index_path, int side, int max_val, int flags, nt_wds_index *ix);
 int nt_wds_index_load(const char *index_path, nt_wds_index *ix);
+int nt_wds_index_save(const char *index_path, const nt_wds_index *ix);   /* villa's JSON (a temporary file, then renamed) */
 void nt_wds_index_free(nt_wds_index *ix);
 
 /* JointAtlasDataset (atlas_surface/dataset.py): a side^3 cube with the winding targets (_build_crop_targets: band, code,

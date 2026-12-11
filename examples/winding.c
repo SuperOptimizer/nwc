@@ -2176,6 +2176,60 @@ static int fit_main(int argc, char **argv)
     return bad ? 1 : 0;
 }
 
+/* winding subset INDEX.json OUT.json [--shards K] [--val N] [--pad P] [--shard S]: the training windows whose cube (side, plus
+   P voxels of jitter and margin each way) lies inside one S^3 shard, of the K shards with the most of them, and the first N
+   validation windows: a fine-tune on few fetched shards (scripts/windvol.sh OUT.json) */
+static int subset_main(int argc, char **argv)
+{
+    if (argc < 4) return 2;
+    int K = 8, N = 16;
+    int64_t pad = 34, S = 1024;
+    for (int i = 4; i + 1 < argc; i += 2)
+        if (!strcmp(argv[i], "--shards")) K = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--val")) N = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--pad")) pad = atoll(argv[i + 1]);
+        else if (!strcmp(argv[i], "--shard")) S = atoll(argv[i + 1]);
+        else { fprintf(stderr, "winding subset: unknown option %s\n", argv[i]); return 2; }
+    nt_wds_index ix;
+    if (nt_wds_index_load(argv[2], &ix)) { fprintf(stderr, "winding subset: %s: %s\n", argv[2], nt_wds_error()); return 1; }
+    typedef struct { int64_t key[4], n; } shard_t;
+    shard_t *sh = calloc((size_t)ix.ntrain + 1, sizeof *sh);
+    int64_t *wk = malloc(sizeof(int64_t) * 4 * ((size_t)ix.ntrain + 1));
+    int ns = 0;
+    for (int w = 0; w < ix.ntrain; w++) {
+        const nt_wds_window *t = &ix.train[w];
+        int in = 1;
+        int64_t k[4] = {t->scroll, 0, 0, 0};
+        for (int a = 0; a < 3; a++) {
+            const int64_t lo = t->low[a] - pad, hi = t->low[a] + ix.side + pad;
+            k[1 + a] = lo < 0 ? -1 : lo / S;
+            in &= lo >= 0 && lo / S == hi / S;
+        }
+        memcpy(wk + 4 * w, k, sizeof k);
+        if (!in) { wk[4 * w] = -1; continue; }
+        int s = 0;
+        while (s < ns && memcmp(sh[s].key, k, sizeof k)) s++;
+        if (s == ns) memcpy(sh[ns++].key, k, sizeof k);
+        sh[s].n++;
+    }
+    for (int a = 1; a < ns; a++)   /* by count, most first (stable) */
+        for (int b = a; b > 0 && sh[b - 1].n < sh[b].n; b--) { const shard_t t = sh[b]; sh[b] = sh[b - 1], sh[b - 1] = t; }
+    K = K < ns ? K : ns;
+    int nt_ = 0;
+    for (int w = 0; w < ix.ntrain; w++) {
+        int keep = 0;
+        for (int s = 0; s < K && !keep; s++) keep = wk[4 * w] >= 0 && !memcmp(sh[s].key, wk + 4 * w, sizeof sh[s].key);
+        if (keep) ix.train[nt_++] = ix.train[w];
+    }
+    printf("winding subset: %d of %d training windows in %d shards (of %d holding whole windows), %d validation windows\n", nt_,
+           ix.ntrain, K, ns, N < ix.nval ? N : ix.nval);
+    ix.ntrain = nt_, ix.nval = N < ix.nval ? N : ix.nval;
+    const int r = nt_wds_index_save(argv[3], &ix);
+    free(sh), free(wk);
+    if (r) fprintf(stderr, "winding subset: cannot write %s\n", argv[3]);
+    return r ? 1 : 0;
+}
+
 /* winding crop ZARR Z Y X D H W OUT.u8: a region of a volume as raw u8 (for scripts/wds_parity.py) */
 static int crop_main(int argc, char **argv)
 {
@@ -2197,6 +2251,7 @@ int main(int argc, char **argv)
     if (argc >= 3 && !strcmp(argv[1], "volume")) return volume_main(argc, argv);
     if (argc >= 3 && !strcmp(argv[1], "crop")) return crop_main(argc, argv);
     if (argc >= 3 && !strcmp(argv[1], "fit")) return fit_main(argc, argv);
+    if (argc >= 3 && !strcmp(argv[1], "subset")) return subset_main(argc, argv);
     if (argc >= 3 && !strcmp(argv[1], "shards")) return shards_main(argc, argv);
     if (argc >= 3 && !strcmp(argv[1], "item")) return item_main(argc, argv);
     if (argc >= 3 && (!strcmp(argv[1], "index") || !strcmp(argv[1], "dumpsurf"))) return data_main(argc, argv);

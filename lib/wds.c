@@ -448,7 +448,7 @@ static void push_win(nt_wds_window **w, int *n, int *cap, nt_wds_window v)
     if (*n == *cap) *w = realloc(*w, sizeof **w * (size_t)(*cap = *cap ? 2 * *cap : 256));
     (*w)[(*n)++] = v;
 }
-static int write_index(const char *path, const nt_wds_index *ix)
+int nt_wds_index_save(const char *path, const nt_wds_index *ix)
 {
     char tmp[4096];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
@@ -581,7 +581,7 @@ int nt_wds_index_build(const char *sheets_config, const char *index_path, int si
     for (int i = 0; i < km; i++) ix->val[ix->nval++] = multi[i];
     for (int i = 0; i < ks && ix->nval < max_val; i++) ix->val[ix->nval++] = single[i];
     free(multi), free(single), free(val);
-    return index_path ? write_index(index_path, ix) : 0;
+    return index_path ? nt_wds_index_save(index_path, ix) : 0;
 }
 int nt_wds_index_load(const char *index_path, nt_wds_index *ix)
 {
