@@ -2120,6 +2120,14 @@ static int fit_main(int argc, char **argv)
     double sl = 0, sbn = 0, ssf = 0;
     int nsl = 0, nsf = 0;
     char path[1200];
+    /* accum 1: each step launched with nt_step_end_async (the next item's host work and graph build while the GPU runs it), its
+       values landing at the next step's end, or at nt_sync before a log line, a checkpoint or a validation. NWC_FIT_SYNC=1: waited */
+    const int fasync = accum == 1 && !(getenv("NWC_FIT_SYNC") && !strcmp(getenv("NWC_FIT_SYNC"), "1"));
+    struct { float lv, bv, sv, gnv; int sf, on; } pd[2] = {0};
+    int pc = 0;
+    float gnv_last = 0;
+#define FIT_TAKE(q) do { if ((q).on) { sl += (q).lv, sbn += (q).bv, nsl++; if ((q).sf) ssf += (q).sv, nsf++; gnv_last = (q).gnv, (q).on = 0; } } while (0)
+#define FIT_SYNC() do { if (fasync) { nt_sync(); FIT_TAKE(pd[pc ^ 1]); FIT_TAKE(pd[pc]); } } while (0)
     for (int64_t step = step0 + 1; step <= steps; step++) {
         const int64_t gs = step - 1;
         const double sc = gs < warmup ? (double)(gs + 1) / (double)warmup
@@ -2141,26 +2149,33 @@ static int fit_main(int argc, char **argv)
             fitem_make(&it, &x);
             nt_wds_item_free(&it);
             t_prep += now() - t, t = now();
-            float lv = 0, bv = 0, sv = 0;
+            pd[pc].lv = pd[pc].bv = pd[pc].sv = pd[pc].gnv = 0, pd[pc].sf = x.M != 0, pd[pc].on = 1;
             floss_t fl = {0};
             FIT_STEP = step, FIT_M = (int)x.M, FIT_STAGE = "building the step";
             nt_step_begin();
             nt bn, sf;
             nt l = fit_loss(&x, &bn, &sf, nullptr, &fl);
-            nt_out(l, &lv), nt_out(bn, &bv);
-            if (sf) nt_out(sf, &sv);
+            nt_out(l, &pd[pc].lv), nt_out(bn, &pd[pc].bv);
+            if (sf) nt_out(sf, &pd[pc].sv);
             nt *pall = malloc(sizeof(nt) * (size_t)ntr), *gall = malloc(sizeof(nt) * (size_t)ntr);
             for (int g = 0, o = 0; g < NGROUP; g++) memcpy(pall + o, opt[g].p, sizeof(nt) * (size_t)opt[g].n), o += opt[g].n;
             nt_grad(l, ntr, pall, gall);
             if (accum == 1) {   /* one program a step: the update with the gradients (no second arena held beside the step's) */
                 nt *gg[NGROUP];
                 for (int g = 0, o = 0; g < NGROUP; g++) gg[g] = gall + o, o += opt[g].n;
-                fit_update(opt, ema, gg, 1, sc, decay, &gnv);
+                fit_update(opt, ema, gg, 1, sc, decay, &pd[pc].gnv);
             } else
                 for (int g = 0, o = 0; g < NGROUP; g++)
                     for (int j = 0; j < opt[g].n; j++, o++) nt_assign(acc[g][j], k ? nt_add(acc[g][j], gall[o]) : gall[o]);
             FIT_STAGE = "compiling and running the step (nt_step_end)";
-            nt_step_end();
+            if (fasync) {
+                nt_step_end_async();
+                FIT_TAKE(pd[pc ^ 1]);   /* (the step before's values, landed at this one's end) */
+                pc ^= 1;
+            } else {
+                nt_step_end();
+                FIT_TAKE(pd[pc]);
+            }
             FIT_STAGE = "after the step";
             free(pall), free(gall), fitem_free(&x);
             if (fl.gn_f) floss_free(&fl);
@@ -2169,8 +2184,6 @@ static int fit_main(int argc, char **argv)
             if (fresh) t_new += dtp, nnew++;
             else if (sw) t_sw += dtp, nsw++;
             else t_same += dtp, nsame++;
-            sl += lv, sbn += bv, nsl++;
-            if (x.M) ssf += sv, nsf++;
         }
         /* the update (accum > 1: its own program over the summed gradients) */
         double t = now();
@@ -2179,19 +2192,21 @@ static int fit_main(int argc, char **argv)
             fit_update(opt, ema, acc, accum, sc, decay, &gnv);
             nt_step_end();
             nprog++;
+            gnv_last = gnv;
         }
+        const int last = step == steps, dock = step % ckpt_every == 0 || step % val_every == 0 || last;
+        if (step % log_every == 0 || dock) FIT_SYNC();
         t_prog += now() - t, nst++;
         if (step % log_every == 0 || step == steps) {
             const double dt = now() - t_log;
             double rss, hwm;
             rss_gb(&rss, &hwm);
             printf("[IT %6lld] loss=%.4f band_normal=%.4f surface=%.4f (%d of %d crops with sheets) |g|=%.3f lr x%.3f | %.2f crops/s, loader stall %.0f %%, "
-                   "host RSS %.1f GB (peak %.1f)\n", (long long)step, sl / nsl, sbn / nsl, nsf ? ssf / nsf : 0.0, nsf, nsl, gnv, sc, crops / dt,
+                   "host RSS %.1f GB (peak %.1f)\n", (long long)step, sl / nsl, sbn / nsl, nsf ? ssf / nsf : 0.0, nsf, nsl, gnv_last, sc, crops / dt,
                    100 * t_stall / fmax(now() - t_wall0, 1e-9), rss, hwm);
             fflush(stdout);
             sl = sbn = ssf = 0, nsl = nsf = 0, crops = 0, t_log = now();
         }
-        const int last = step == steps, dock = step % ckpt_every == 0 || step % val_every == 0 || last;
         if (dock) {   /* the resume point first, as joint_train (nothing lost to a failed validation) */
             t = now();
             snprintf(path, sizeof path, "%s/last.nwck", out);
