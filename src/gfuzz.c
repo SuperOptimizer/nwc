@@ -621,6 +621,13 @@ int nwc_fuzz_main(int argc, char **argv)
                r ? ": " : "", r ? why : "");
         return r == FZ_AGREE ? 0 : r == FZ_INVALID ? 2 : 1;
     }
+    {
+        /* the backend must run the least program (one input, its neg): else every program would "fail" the same way
+           (no JIT compiler: NWC_MCC unset; no GPU), and be reduced to one op, a thousand times */
+        fz_prog t = {.nin = 1, .nop = 1, .inr = {2}, .ind = {{2, 3}}, .ops = {{.op = FZ_neg, .a = 0, .b = -1}}};
+        const int r = judge(&t, 0);
+        if (r != FZ_AGREE) return fprintf(stderr, "nwc fuzz: the backend cannot run one neg: %s\n", why), 2;
+    }
     int cnt[4] = {0};
     for (int i = 0; i < n; i++) {
         fz_prog p;
