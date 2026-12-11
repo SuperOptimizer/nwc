@@ -176,6 +176,7 @@ int nwc_ckpt_load_blob(const void *b, size_t len, nt_opt *o, const char *what);
 /* ref.c: realise the given nodes (and everything they need) with the reference interpreter, in double */
 void nwc_ref_run(int n, nt_node *const *roots);
 int nwc_rulegen(int argc, char **argv);   /* gopt_gen.c: `nwc rulegen` */
+int nwc_fuzz_main(int argc, char **argv);   /* gfuzz.c: `nwc fuzz` */
 /* NWC_GRAPHOPT=0|1|search (gopt.c, docs/graphopt.md): the step's graph rewritten by equality saturation and extraction by
    cost, before the precision search and lowering; a plan cached per graph */
 int nwc_graphopt_mode(void);
