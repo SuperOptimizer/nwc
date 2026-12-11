@@ -38,7 +38,9 @@ $(B)/src/freeze_files.o: frozen/rt.h frozen/rt.c frozen/main.c src/pool.c lib/da
 examples: $(EXAMPLES)
 check: $(B)/nwc
 	$(B)/nwc test
+lint:
+	sh scripts/lint.sh
 clean:
 	rm -rf $(B)
-.PHONY: all examples check clean
+.PHONY: lint all examples check clean
 -include $(shell find $(B) -name '*.d' 2>/dev/null)

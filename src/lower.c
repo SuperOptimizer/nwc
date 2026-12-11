@@ -2091,7 +2091,8 @@ static void kdump_slot(const jprog *p, int s)
     static const char *const kn[] = {"temp", "in", "param", "ext"};
     const jslot *q = &p->slot[s];
     const nt_node *t = q->node;
-    const char *dt = q->dt == ST_BF16 ? "bf16" : q->dt == ST_MX8 ? "mx8" : q->dt == ST_MX4 ? "mx4" : q->dt == NT_F32 ? "f32" : "i";
+    const int qd = (int)q->dt;   /* (an nt_dtype or a stored format, ST_*) */
+    const char *dt = qd == ST_BF16 ? "bf16" : qd == ST_MX8 ? "mx8" : qd == ST_MX4 ? "mx4" : qd == NT_F32 ? "f32" : "i";
     fprintf(stderr, " s%d:%s:%s:%s%s:%lld", s, kn[q->kind], t ? nwc_op_name[t->op] : "?", dt, q->cl ? "cl" : "", (long long)q->numel);
     if (t && t->nin) {
         fprintf(stderr, "(");
