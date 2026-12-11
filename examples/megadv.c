@@ -377,6 +377,7 @@ static int ref(const char *ckpt, const char *dir)
     return !ok;
 }
 
+static uint64_t xs(uint64_t *r) { return *r ^= *r << 13, *r ^= *r >> 7, *r ^= *r << 17; }   /* xorshift64 */
 static int bench(int argc, char **argv)
 {
     const char *ckpt = argv[2], *tr = "frozen";
@@ -398,7 +399,7 @@ static int bench(int argc, char **argv)
     uint8_t *ct[2], *tg = nt_host_alloc((size_t)(2 * B * n)), *tu = up ? nt_host_alloc((size_t)(2 * B * 256 * 256 * 256)) : nullptr;
     float *nrm[2];
     uint64_t r = 0x9e3779b97f4a7c15ull;
-#define RNG() (r ^= r << 13, r ^= r >> 7, r ^= r << 17)
+#define RNG() xs(&r)
     for (int v = 0; v < 2; v++) {
         ct[v] = nt_host_alloc((size_t)(B * n)), nrm[v] = malloc(sizeof(float) * 4 * (size_t)B);
         for (int64_t i = 0; i < B * n; i++) ct[v][i] = (uint8_t)(64 + (RNG() >> 58) + (RNG() >> 58));
