@@ -79,6 +79,13 @@ __attribute__((constructor)) static void precompile_child(void)
         snprintf(fp, sizeof fp, "%s%s/sass-fallbacks.log", getenv("NWC_CACHE") ? getenv("NWC_CACHE") : getenv("HOME") ? getenv("HOME") : "/tmp", getenv("NWC_CACHE") ? "" : "/.cache/nwc");   /* (not made here: a constructor does not fail; mcuda writes it only when the directory is there) */
         setenv("MCUDA_SASS_FALLBACKS", fp, 0);
     }
+    /* mcuda's thread pools (MCUDA_THREADS: its default the machine's online cores, a pod's 256 under a 31-core quota): this
+       process's sized to the cores it may use (nwc_cpus); a precompile worker's set by its parent (pool_open) */
+    if (!getenv("MCUDA_THREADS")) {
+        char nt[16];
+        snprintf(nt, sizeof nt, "%d", nwc_cpus());
+        setenv("MCUDA_THREADS", nt, 0);
+    }
     if (!getenv("NWC_PRECOMPILE_WORKER")) return;
     const int verbose = getenv("NWC_JIT_VERBOSE") != nullptr;
     const double c0 = nwc_wall();
@@ -246,11 +253,15 @@ static void pool_open(void)
     }
     int cnt = 0;
     for (char **v = environ; *v; v++) cnt++;
-    char **env = malloc(sizeof *env * (size_t)(cnt + 3));
+    char **env = malloc(sizeof *env * (size_t)(cnt + 4));
     int j = 0;
     for (char **v = environ; *v; v++)
-        if (strncmp(*v, "NWC_PRECOMPILE", 14)) env[j++] = *v;
+        if (strncmp(*v, "NWC_PRECOMPILE", 14) && strncmp(*v, "MCUDA_THREADS=", 14)) env[j++] = *v;
     env[j++] = (char *)"NWC_PRECOMPILE_WORKER=1";
+    /* (each worker's mcuda threads: the workers are the parallelism, one a core; NWC_JIT_WTHREADS=n: n each) */
+    static char wt[48];
+    snprintf(wt, sizeof wt, "MCUDA_THREADS=%d", getenv("NWC_JIT_WTHREADS") ? atoi(getenv("NWC_JIT_WTHREADS")) : 1);
+    env[j++] = wt;
     if (own) env[j++] = (char *)"NWC_PRECOMPILE_OWN=1";
     env[j] = nullptr;
     char *argv[] = {(char *)"nwc-precompile", nullptr};
