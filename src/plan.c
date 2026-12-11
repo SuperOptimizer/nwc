@@ -310,6 +310,21 @@ static double cand_peak(const pctx *c, const sv *v, const sv *w, double target, 
     return pk;
 }
 
+/* every recomputation's inputs at its time, three passes (require changes no slot's mode: the recomputed slots are found
+   once, not by three scans of every slot - the scans were 11% of winding train's step-0 host time) */
+static void require_res(const pctx *c, sv *v)
+{
+    static thread_local int *re, cap;
+    if (cap < c->ns) free(re), cap = c->ns, re = malloc((size_t)cap * sizeof *re);
+    int n = 0;
+    for (int r = 0; r < c->ns; r++)
+        if (v[r].mode == PM_RE) re[n++] = r;
+    for (int pass = 0; pass < 3; pass++)
+        for (int i = 0; i < n; i++) {
+            const int r = re[i];
+            for (int j = 0; j < c->nin[r]; j++) require(c, v, c->in[r][j], v[r].s1, 0);
+        }
+}
 static void apply(const pctx *c, sv *v, int s, int mode)
 {
     sv *q = &v[s];
@@ -318,10 +333,7 @@ static void apply(const pctx *c, sv *v, int s, int mode)
     q->e0 = T(q->lastb);
     q->s1 = T(q->cut) - 100;
     /* every recomputation's inputs at its time (this one's, and those an earlier one needed of s) */
-    for (int pass = 0; pass < 3; pass++)
-        for (int r = 0; r < c->ns; r++)
-            if (v[r].mode == PM_RE)
-                for (int j = 0; j < c->nin[r]; j++) require(c, v, c->in[r][j], v[r].s1, 0);
+    require_res(c, v);
 }
 
 /* PM_OFFA (NWC_MEM_OVERLAP): the round trip on a copy stream while the kernels run. The download starts after the last use
@@ -345,10 +357,7 @@ static void apply_m(const pctx *c, sv *v, int s, int mode)
     if (jd - 1 > q->lastb) q->e0 = T(jd - 1);
     if (T(u) - 100 < q->s1) q->s1 = T(u) - 100;
     /* (the recomputes' inputs again: one at the moved upload's own time, a copy at T(u) - 100, sorts before the upload, cmpop) */
-    for (int pass = 0; pass < 3; pass++)
-        for (int r = 0; r < c->ns; r++)
-            if (v[r].mode == PM_RE)
-                for (int j = 0; j < c->nin[r]; j++) require(c, v, c->in[r][j], v[r].s1, 0);
+    require_res(c, v);
 }
 /* its estimated cost: the copies' time the kernels in its gap do not cover, each way, less what the other overlapped copies
    already take of that direction's stream in the gap (a download from the gap's start, an upload ending at its end: the
