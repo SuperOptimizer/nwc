@@ -2190,7 +2190,6 @@ static void find_epis(lw *L, int *mat, int nr, nt_node *const *roots)
 {
     const char *e = getenv("NWC_NO_EPI"), *gm = getenv("NWC_GEMM");
     L->ep = calloc((size_t)L->g.n, sizeof *L->ep);
-    const int lg = getenv("NWC_GPAIR_LOG") != nullptr;   /* (debugging: each candidate and why it was or was not paired) */
     if (L->p->backend != BK_GPU || (e && strcmp(e, "0")) || !gm || strcmp(gm, "bf16")) return;
     for (int i = 0; i < L->g.n; i++) {
         nt_node *z = L->g.list[i];
@@ -2315,7 +2314,7 @@ static void find_gpairs(lw *L, int *mat, int nr, nt_node *const *roots)
                     }
             fprintf(stderr, "nwc gpair: node %d of GEMM %d (%lld x %lld): %s (absorb %d ep %d dt %d a0 %lld site %lld fmt %lld tiny %d dconv %d sym %d bcast %d root %d other reader %d op %d)\n", i, c,
                     (long long)nwc_numel(y) / y->shape[R - 1], (long long)y->shape[R - 1], ok ? "paired" : "not eligible", L->absorb[c], L->ep[c], (int)y->dt,
-                    (long long)y->a[0], (long long)y->a[4], (long long)y->a[5], mm_tiny(y), dconv_ok(L, y), mm_sym(y), mm_bcast(y->in[0], R), rt, rd, rd >= 0 ? L->g.list[rd]->op : -1);
+                    (long long)y->a[0], (long long)y->a[4], (long long)y->a[5], mm_tiny(y), dconv_ok(L, y), mm_sym(y), mm_bcast(y->in[0], R), rt, rd, rd >= 0 ? (int)L->g.list[rd]->op : -1);
         }
         if (!ok) continue;
         L->gp[i] = c + 1, mat[c] = 0;
