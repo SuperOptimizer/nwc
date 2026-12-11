@@ -1740,7 +1740,9 @@ static int shards_main(int argc, char **argv)
 
 /* ---- winding fit: fine-tuning on published segments (villa joint_train.py's loop over nt_wds) ----
    winding fit CKPT INDEX.json OUTDIR [--steps N] [--accum K] [--warmup W] [--lr-scale S] [--ema D] [--val-every N] [--val-items N]
-   [--log-every N] [--ckpt-every N] [--workers N] [--seed N] [--weights model|ema] [--side S]
+   [--log-every N] [--ckpt-every N] [--workers N] [--seed N] [--det 0|1] [--weights model|ema] [--side S]
+   --det 1: the items in the seed's order whatever the loader threads' timing (A/Bs, tests); 0 (default): the first ready, one of
+   the held program's sheet count first.
    CKPT: a villa .pt (--weights picks model or ema), an nwc .nwck (a resume: the parameters, AdamW's moments and step, the EMA), or
    none. Each step: K items (accumulation, the mean of their gradients), the gradients clipped to norm 1, AdamW (the per-group
    learning rates of `train`, times warmup then cosine to 0.05: joint_train.py's), the EMA (decay D) of the trained parameters.
@@ -1760,6 +1762,10 @@ typedef struct {
     uint64_t seed, next;
     int q, head, cnt, stop;
     nt_wds_item *ring;
+    int det;          /* deterministic order (--det): item k in slot k % q, popped in k order whatever the workers' timing */
+    int64_t want;     /* (det) the next item popped */
+    int64_t *rk;      /* (det) a slot's item number, -1 empty */
+    char *rok;        /* (det) its item was made (0: nt_wds_get failed, skipped) */
     pthread_mutex_t mu;
     pthread_cond_t ne, nf;
     double get_s;
@@ -1828,6 +1834,17 @@ static void *feed_worker(void *arg)
         const int r = nt_wds_get(f->d, (int64_t)(sd % (uint64_t)f->n), sd, 0, &it);
         pthread_mutex_lock(&f->mu);
         f->get_s += now() - t;
+        if (f->det) {   /* (its own slot, once the consumer is within q items of it) */
+            while ((int64_t)k >= f->want + f->q && !f->stop) pthread_cond_wait(&f->nf, &f->mu);
+            if (f->stop) { pthread_mutex_unlock(&f->mu); if (!r) nt_wds_item_free(&it); break; }
+            const int j = (int)(k % (uint64_t)f->q);
+            if (r) f->failed++, f->rok[j] = 0;
+            else f->ring[j] = it, f->rok[j] = 1, f->got++, f->cnt++;
+            f->rk[j] = (int64_t)k;
+            pthread_cond_broadcast(&f->ne);
+            pthread_mutex_unlock(&f->mu);
+            continue;
+        }
         if (r) { f->failed++, pthread_mutex_unlock(&f->mu); continue; }
         while (f->cnt == f->q && !f->stop) pthread_cond_wait(&f->nf, &f->mu);
         if (f->stop) { pthread_mutex_unlock(&f->mu), nt_wds_item_free(&it); break; }
@@ -1840,6 +1857,18 @@ static void *feed_worker(void *arg)
 static void feed_pop(feed_t *f, nt_wds_item *it, int prefer_M)   /* the oldest item, one of prefer_M sheets if the ring has one */
 {
     pthread_mutex_lock(&f->mu);
+    if (f->det) {   /* item want, then want+1, ...: the order the seed gives, not the workers' */
+        for (;;) {
+            const int j = (int)(f->want % f->q);
+            while (f->rk[j] != f->want) pthread_cond_wait(&f->ne, &f->mu);
+            f->rk[j] = -1, f->want++;
+            pthread_cond_broadcast(&f->nf);
+            if (!f->rok[j]) continue;
+            *it = f->ring[j], f->cnt--;
+            pthread_mutex_unlock(&f->mu);
+            return;
+        }
+    }
     while (!f->cnt) pthread_cond_wait(&f->ne, &f->mu);
     for (int i = 0; i < f->cnt; i++) {
         const int j = (f->head + i) % f->q;
@@ -1951,11 +1980,11 @@ static int fit_main(int argc, char **argv)
 {
     if (argc < 5) {
         fprintf(stderr, "usage: winding fit CKPT INDEX.json OUTDIR [--steps N] [--accum K] [--warmup W] [--lr-scale S] [--ema D] [--val-every N]\n"
-                        "       [--val-items N] [--log-every N] [--ckpt-every N] [--workers N] [--seed N] [--weights model|ema] [--side S]\n");
+                        "       [--val-items N] [--log-every N] [--ckpt-every N] [--workers N] [--seed N] [--det 0|1] [--weights model|ema] [--side S]\n");
         return 2;
     }
     const char *ckpt = argv[2], *ixp = argv[3], *out = argv[4], *weights = "model";
-    int steps = 1000, accum = 4, warm = 200, val_every = 250, nval = 16, log_every = 10, ckpt_every = 1000, workers = 8;
+    int steps = 1000, accum = 4, warm = 200, val_every = 250, nval = 16, log_every = 10, ckpt_every = 1000, workers = 8, det = 0;
     uint64_t seed = 1;
     double lr_scale = 1, decay = 0.999;
     for (int i = 5; i < argc; i++) {
@@ -1972,6 +2001,7 @@ static int fit_main(int argc, char **argv)
         else if (!strcmp(a, "--ckpt-every")) ckpt_every = atoi(v);
         else if (!strcmp(a, "--workers")) workers = atoi(v);
         else if (!strcmp(a, "--seed")) seed = strtoull(v, nullptr, 10);
+        else if (!strcmp(a, "--det")) det = atoi(v);
         else if (!strcmp(a, "--weights")) weights = v;
         else if (!strcmp(a, "--side")) SIDE = atoi(v), TOK = SIDE / 8;   /* (the crops' side: the index's windows hold their corner) */
         else { fprintf(stderr, "winding fit: unknown option %s\n", a); return 2; }
@@ -2072,6 +2102,8 @@ static int fit_main(int argc, char **argv)
         }
     feed_t fd = {.d = dtr, .n = nt_wds_len(dtr), .seed = seed * 1000003u + (uint64_t)step0, .q = 2 * accum + workers};
     fd.ring = calloc((size_t)fd.q, sizeof *fd.ring);
+    fd.det = det, fd.rk = malloc(sizeof(int64_t) * (size_t)fd.q), fd.rok = calloc((size_t)fd.q, 1);
+    for (int i = 0; i < fd.q; i++) fd.rk[i] = -1;
     pthread_mutex_init(&fd.mu, nullptr), pthread_cond_init(&fd.ne, nullptr), pthread_cond_init(&fd.nf, nullptr);
     pthread_t *th = malloc(sizeof *th * (size_t)workers), mth;
     pthread_create(&mth, nullptr, memlog, nullptr);
@@ -2079,12 +2111,23 @@ static int fit_main(int argc, char **argv)
 
     const int64_t sched = steps > 1 ? steps : 1, warmup = warm < (sched / 4 > 1 ? sched / 4 : 1) ? warm : (sched / 4 > 1 ? sched / 4 : 1);
     double t_stall = 0, t_prep = 0, t_prog = 0, t_ckpt = 0, t_val = 0, t_wall0 = now(), t_log = now();
-    int64_t nprog = 0, nst = 0, crops = 0, nreplan = 0;
+    int64_t nprog = 0, nst = 0, crops = 0, nreplan = 0, nsw = 0, nsame = 0, nnew = 0;
+    double t_sw = 0, t_same = 0, t_new = 0;   /* (t_new, nnew: the switches to a sheet count not seen before) */
+    unsigned char seenM[1024] = {0};   /* the programs' time on a step that switched sheet count (replan, reload) and on one that did not */
 
-    int curM = -2;   /* the sheet count of the programs held (a program a count: switching drops them, nwc_jit_reset) */
+    int curM = -2;   /* the sheet count of the last item (a program a count) */
+    const int fit_reset = getenv("NWC_FIT_RESET") && !strcmp(getenv("NWC_FIT_RESET"), "1");
     double sl = 0, sbn = 0, ssf = 0;
     int nsl = 0, nsf = 0;
     char path[1200];
+    /* accum 1: each step launched with nt_step_end_async (the next item's host work and graph build while the GPU runs it), its
+       values landing at the next step's end, or at nt_sync before a log line, a checkpoint or a validation. NWC_FIT_SYNC=1: waited */
+    const int fasync = accum == 1 && !(getenv("NWC_FIT_SYNC") && !strcmp(getenv("NWC_FIT_SYNC"), "1"));
+    struct { float lv, bv, sv, gnv; int sf, on; } pd[2] = {0};
+    int pc = 0;
+    float gnv_last = 0;
+#define FIT_TAKE(q) do { if ((q).on) { sl += (q).lv, sbn += (q).bv, nsl++; if ((q).sf) ssf += (q).sv, nsf++; gnv_last = (q).gnv, (q).on = 0; } } while (0)
+#define FIT_SYNC() do { if (fasync) { nt_sync(); FIT_TAKE(pd[pc ^ 1]); FIT_TAKE(pd[pc]); } } while (0)
     for (int64_t step = step0 + 1; step <= steps; step++) {
         const int64_t gs = step - 1;
         const double sc = gs < warmup ? (double)(gs + 1) / (double)warmup
@@ -2095,40 +2138,52 @@ static int fit_main(int argc, char **argv)
             nt_wds_item it;
             feed_pop(&fd, &it, curM);
             t_stall += now() - t, t = now();
-            if (it.M != curM) {
-                if (curM != -2) nwc_jit_reset(), nreplan++;
+            const int sw = it.M != curM, fresh = it.M >= 0 && it.M < 1024 && !seenM[it.M];
+            if (fresh) seenM[it.M] = 1;
+            if (sw) {   /* (the programs of every sheet count are kept, their arena the shared one; NWC_FIT_RESET=1: dropped at each switch) */
+                if (curM != -2 && fit_reset) nwc_jit_reset();
+                if (curM != -2) nreplan++;
                 curM = it.M;
             }
             fitem_t x;
             fitem_make(&it, &x);
             nt_wds_item_free(&it);
             t_prep += now() - t, t = now();
-            float lv = 0, bv = 0, sv = 0;
+            pd[pc].lv = pd[pc].bv = pd[pc].sv = pd[pc].gnv = 0, pd[pc].sf = x.M != 0, pd[pc].on = 1;
             floss_t fl = {0};
             FIT_STEP = step, FIT_M = (int)x.M, FIT_STAGE = "building the step";
             nt_step_begin();
             nt bn, sf;
             nt l = fit_loss(&x, &bn, &sf, nullptr, &fl);
-            nt_out(l, &lv), nt_out(bn, &bv);
-            if (sf) nt_out(sf, &sv);
+            nt_out(l, &pd[pc].lv), nt_out(bn, &pd[pc].bv);
+            if (sf) nt_out(sf, &pd[pc].sv);
             nt *pall = malloc(sizeof(nt) * (size_t)ntr), *gall = malloc(sizeof(nt) * (size_t)ntr);
             for (int g = 0, o = 0; g < NGROUP; g++) memcpy(pall + o, opt[g].p, sizeof(nt) * (size_t)opt[g].n), o += opt[g].n;
             nt_grad(l, ntr, pall, gall);
             if (accum == 1) {   /* one program a step: the update with the gradients (no second arena held beside the step's) */
                 nt *gg[NGROUP];
                 for (int g = 0, o = 0; g < NGROUP; g++) gg[g] = gall + o, o += opt[g].n;
-                fit_update(opt, ema, gg, 1, sc, decay, &gnv);
+                fit_update(opt, ema, gg, 1, sc, decay, &pd[pc].gnv);
             } else
                 for (int g = 0, o = 0; g < NGROUP; g++)
                     for (int j = 0; j < opt[g].n; j++, o++) nt_assign(acc[g][j], k ? nt_add(acc[g][j], gall[o]) : gall[o]);
             FIT_STAGE = "compiling and running the step (nt_step_end)";
-            nt_step_end();
+            if (fasync) {
+                nt_step_end_async();
+                FIT_TAKE(pd[pc ^ 1]);   /* (the step before's values, landed at this one's end) */
+                pc ^= 1;
+            } else {
+                nt_step_end();
+                FIT_TAKE(pd[pc]);
+            }
             FIT_STAGE = "after the step";
             free(pall), free(gall), fitem_free(&x);
             if (fl.gn_f) floss_free(&fl);
-            t_prog += now() - t, nprog++, crops++;
-            sl += lv, sbn += bv, nsl++;
-            if (x.M) ssf += sv, nsf++;
+            const double dtp = now() - t;
+            t_prog += dtp, nprog++, crops++;
+            if (fresh) t_new += dtp, nnew++;
+            else if (sw) t_sw += dtp, nsw++;
+            else t_same += dtp, nsame++;
         }
         /* the update (accum > 1: its own program over the summed gradients) */
         double t = now();
@@ -2137,19 +2192,21 @@ static int fit_main(int argc, char **argv)
             fit_update(opt, ema, acc, accum, sc, decay, &gnv);
             nt_step_end();
             nprog++;
+            gnv_last = gnv;
         }
+        const int last = step == steps, dock = step % ckpt_every == 0 || step % val_every == 0 || last;
+        if (step % log_every == 0 || dock) FIT_SYNC();
         t_prog += now() - t, nst++;
         if (step % log_every == 0 || step == steps) {
             const double dt = now() - t_log;
             double rss, hwm;
             rss_gb(&rss, &hwm);
             printf("[IT %6lld] loss=%.4f band_normal=%.4f surface=%.4f (%d of %d crops with sheets) |g|=%.3f lr x%.3f | %.2f crops/s, loader stall %.0f %%, "
-                   "host RSS %.1f GB (peak %.1f)\n", (long long)step, sl / nsl, sbn / nsl, nsf ? ssf / nsf : 0.0, nsf, nsl, gnv, sc, crops / dt,
+                   "host RSS %.1f GB (peak %.1f)\n", (long long)step, sl / nsl, sbn / nsl, nsf ? ssf / nsf : 0.0, nsf, nsl, gnv_last, sc, crops / dt,
                    100 * t_stall / fmax(now() - t_wall0, 1e-9), rss, hwm);
             fflush(stdout);
             sl = sbn = ssf = 0, nsl = nsf = 0, crops = 0, t_log = now();
         }
-        const int last = step == steps, dock = step % ckpt_every == 0 || step % val_every == 0 || last;
         if (dock) {   /* the resume point first, as joint_train (nothing lost to a failed validation) */
             t = now();
             snprintf(path, sizeof path, "%s/last.nwck", out);
@@ -2158,7 +2215,8 @@ static int fit_main(int argc, char **argv)
         }
         if (nval && (step % val_every == 0 || last)) {   /* with the EMA weights */
             t = now();
-            nwc_jit_reset(), nreplan++;
+            if (fit_reset) nwc_jit_reset();
+            nreplan++;
             int vM = -2;
             float **keep = malloc(sizeof(float *) * (size_t)ntr);
             for (int g = 0, o = 0; g < NGROUP; g++)
@@ -2175,7 +2233,8 @@ static int fit_main(int argc, char **argv)
                 if (!vx[i].ct) continue;
                 const int64_t M = vx[i].M, nf = M * GF * GF;
                 if (M != vM) {
-                    if (vM != -2) nwc_jit_reset(), nreplan++;
+                    if (vM != -2 && fit_reset) nwc_jit_reset();
+                    if (vM != -2) nreplan++;
                     vM = (int)M;
                 }
                 float lv = 0, bv = 0, sv = 0, *pp = malloc(12 * (size_t)(nf ? nf : 1)), *pv = malloc(4 * (size_t)(nf ? nf : 1));
@@ -2218,7 +2277,8 @@ static int fit_main(int argc, char **argv)
                 p50 = errs[(nerr - 1) / 2], p90 = errs[(int64_t)floor(0.9 * (double)(nerr - 1))];
             }
             free(errs);
-            nwc_jit_reset(), nreplan++, curM = -2;
+            if (fit_reset) nwc_jit_reset(), curM = -2;
+            nreplan++;
             t_val += now() - t;
             printf("[VAL %6lld] ema: loss=%.4f band_normal=%.4f surface=%.4f err_n=%.3f p50=%.3f p90=%.3f f1=%.3f (%d items, %d with sheets, %lld vertices) %.1f s\n",
                    (long long)step, vl / fmax(nv, 1), vb / fmax(nv, 1), vs / fmax(nvs, 1), nerr ? ens / (double)nerr : 0.0, p50, p90,
@@ -2233,7 +2293,13 @@ static int fit_main(int argc, char **argv)
     for (int w = 0; w < workers; w++) pthread_join(th[w], nullptr);
     MEMLOG_STOP = 1;
     pthread_join(mth, nullptr);
-    for (int i = 0; i < fd.cnt; i++) nt_wds_item_free(&fd.ring[(fd.head + i) % fd.q]);
+    if (det)
+        for (int i = 0; i < fd.q; i++) {
+            if (fd.rk[i] >= 0 && fd.rok[i]) nt_wds_item_free(&fd.ring[i]);
+        }
+    else
+        for (int i = 0; i < fd.cnt; i++) nt_wds_item_free(&fd.ring[(fd.head + i) % fd.q]);
+    free(fd.rk), free(fd.rok);
     const double wall = now() - t_wall0;
     const char *base = nwck || !strcmp(ckpt, "none") ? nullptr : ckpt;
     double t = now();
@@ -2251,6 +2317,9 @@ static int fit_main(int argc, char **argv)
                "checkpoints %.0f ms, validation %.0f ms; loader: %lld items, %lld windows rejected, %.0f ms an item on one worker\n",
                (long long)nst, step_ms, dev_ms, (double)nprog / n, 1e3 * t_stall / n, 1e3 * t_prep / n, 1e3 * t_ckpt / n, 1e3 * t_val / n,
                (long long)fd.got, (long long)fd.failed, 1e3 * fd.get_s / fmax((double)(fd.got + fd.failed), 1));
+        printf("winding fit: %lld program switches; a step's programs: %.0f ms at a sheet count's first item (%lld), %.0f ms switching back to "
+               "one seen before (%lld), %.0f ms on the held program (%lld)\n", (long long)nreplan, nnew ? 1e3 * t_new / (double)nnew : 0.0,
+               (long long)nnew, nsw ? 1e3 * t_sw / (double)nsw : 0.0, (long long)nsw, nsame ? 1e3 * t_same / (double)nsame : 0.0, (long long)nsame);
         nwc_remark_ms("run", 2, "fit-loader-stall", 1e3 * t_stall / n, "more --workers (each item ~2-4 s on one core), or a faster nt_wds_get",
                       "winding fit: %.1f ms a step waiting for the loader's items (%d workers, %.0f ms an item)", 1e3 * t_stall / n, workers,
                       1e3 * fd.get_s / fmax((double)(fd.got + fd.failed), 1));

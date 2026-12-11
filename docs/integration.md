@@ -88,6 +88,16 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
   an old or foreign checkout (no queue, only the old lock) finds gpu0 busy instead of gating outside the queue (2026-12-11:
   one from /data/perf-repo did). While the runner lives it also holds gpu0's new owner file, so a direct gate
   (INTGATE_DIRECT=1) waits for gpu0 instead of taking it between batches.
+- **Submitting (keep the queue short):**
+  - Batch your own finished changes into one branch per submission.
+  - Don't submit a branch that another of your queued branches already contains: withdraw the older request
+    instead, by killing its submitter's PID (the number after the `-` in its `/data/nwc-gateq/req` name, a
+    `gateq.sh submit` of yours; its TERM trap removes the request).
+  - A fix to the gate itself, when main's gate fails every request: `GATEQ_FRONT=1 sh scripts/intgate.sh --land ...`
+    puts it ahead of the queue (one-shot; not for ordinary changes). Requests the same bug dooms can be stopped with a
+    FAIL verdict naming it (write `res/ID`, then remove `req/ID`): their waiters exit, to resubmit after the fix.
+  - Keep a microc change and its nwc side together in one mcc bump, so that no branch gates alone on a different mcc
+    than README's. (2026-12-11: three of one agent's branches, each containing the one before, queued separately.)
 - **GPU use on forlindesk2:** gpu0 is the gates' alone. Agents' own runs (timing, profiles, surveys, tests) take
   `sh scripts/gpurun.sh CMD...` on gpu1 (a dry run first, MCUDA_DRY: its kernels compiled into the cache outside the
   lock; then CMD under `/tmp/intgate-gpu1.lock`, CUDA_VISIBLE_DEVICES=1, with nothing left to compile), or a pod. 2026-12-11: a gate (2240 s of jobs) took
