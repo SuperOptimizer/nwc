@@ -1647,6 +1647,64 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
     sb(b, "}\n");
 }
 
+/* nwc_cu_sub's text s (a "const T tN = ...;" statement a line), its names t<i> and v<i> suffixed suf, split: the integer and
+   load statements into pre, the float arithmetic into post (fst_all's loads of a batch before any of their uses: mcc's
+   scheduler, as ptxas, does not hoist a load above the previous element's arithmetic). 0, nothing usable, where a line is of
+   another form or an integer statement reads a float result */
+static void sub_ren(sbuf *o, const char *p, const char *e, const char *suf)
+{
+    for (const char *q = p; q < e;) {
+        if ((*q == 't' || *q == 'v') && q + 1 < e && q[1] >= '0' && q[1] <= '9' &&
+            (q == p || !(q[-1] == '_' || (q[-1] >= '0' && q[-1] <= '9') || ((q[-1] | 32) >= 'a' && (q[-1] | 32) <= 'z')))) {
+            const char *r = q + 1;
+            while (r < e && *r >= '0' && *r <= '9') r++;
+            if (r < e && (*r == '_' || ((*r | 32) >= 'a' && (*r | 32) <= 'z'))) {
+                sb(o, "%.*s", (int)(r - q), q), q = r;
+                continue;
+            }
+            sb(o, "%.*s%s", (int)(r - q), q, suf), q = r;
+            continue;
+        }
+        sb(o, "%c", *q++);
+    }
+}
+static int sub_split(const char *s, const char *suf, int ind, sbuf *pre, sbuf *post)
+{
+    enum { NF = 1 << 16 };
+    char *fl = calloc(NF, 1);
+    int ok = 1;
+    for (const char *l = s; *l && ok;) {
+        const char *e = strchr(l, '\n');
+        if (!e) e = l + strlen(l);
+        const char *q = l;
+        while (q < e && *q == ' ') q++;
+        if (q < e) {
+            char ty[32];
+            int id, n = 0;
+            if (strncmp(q, "const ", 6) || sscanf(q + 6, "%31s t%d = %n", ty, &id, &n) != 2 || !n || id < 0 || id >= NF || e[-1] != ';') {
+                ok = 0;
+                break;
+            }
+            const char *rhs = q + 6 + n;
+            const int ld = memchr(rhs, '[', (size_t)(e - rhs)) != nullptr, fp = !strcmp(ty, "float") && !ld;
+            if (!fp)
+                for (const char *r = rhs; r < e; r++)
+                    if (*r == 't' && r[1] >= '0' && r[1] <= '9' && !(r[-1] == '_' || ((r[-1] | 32) >= 'a' && (r[-1] | 32) <= 'z') || (r[-1] >= '0' && r[-1] <= '9'))) {
+                        const int u = atoi(r + 1);
+                        if (u >= 0 && u < NF && fl[u]) ok = 0;
+                    }
+            if (fp) fl[id] = 1;
+            sbuf *o = fp ? post : pre;
+            sb(o, "%*s", ind, "");
+            sub_ren(o, q, e, suf);
+            sb(o, "\n");
+        }
+        l = *e ? e + 1 : e;
+    }
+    free(fl);
+    return ok;
+}
+
 /* the bf16 forward form's staging: element e of the chunk at channel c0 (an expression) into the words at dst. Mode 0 loads and
    stores; 1 loads into registers suffixed j (declared before, s<j> the word to store or -1); 2 stores them. A plain channels-last
    f32 input goes 4 channels a load (u: 2 words), any other 2 channels (lo, hi: a word) */
@@ -1704,12 +1762,64 @@ static void fst_piece(sbuf *b, const jprog *p, const kern *k, const dplan *c, co
     if (ok) sb(b, "%*s    if (!(%s)) s%d = -1;\n", ind, "", ok, j);
     sb(b, "%*s}\n", ind, "");
 }
+/* a batch's pieces j0 .. j1 - 1 (fst_piece's, no ok) with every load of the batch before any arithmetic (sub_split); 0 (nothing
+   written) where the expression's text does not split. NWC_FST_SPLIT=0: never */
+static int fst_split(sbuf *b, const jprog *p, const kern *k, const dplan *c, const char *c0, int j0, int j1, int ind)
+{
+    static int off = -1;
+    if (off < 0) off = getenv("NWC_FST_SPLIT") && !strcmp(getenv("NWC_FST_SPLIT"), "0");
+    if (off || cl_plain(p, k) >= 0) return 0;
+    const int tot = fst_total(p, k, c), NPOS = c->PZ * c->PY * c->PX;
+    const long long Ci = (long long)c->Ci;
+    char *s = nwc_cu_sub(k, k->ga, 0), suf[24];
+    sbuf pre = {0}, post = {0};
+    sb(&pre, "%s", ""), sb(&post, "%s", "");
+    int ok = 1;
+    for (int j = j0; j < j1 && ok; j++)
+        for (int h = 0; h < 2 && ok; h++) {
+            snprintf(suf, sizeof suf, "_%d_%d", j, h);
+            sbuf a = {0}, z = {0};
+            sb(&a, "%s", ""), sb(&z, "%s", "");
+            ok = sub_split(s, suf, ind, &a, &z);
+            if (ok) {
+                const int off2 = j * c->nthr;
+                if (!h) {   /* the piece's position, once */
+                    sb(&pre, "%*sfloat lo%d, hi%d;\n%*sint s%d, ok%d, ch%d;\n%*sint64_t w0_%d, w2_%d, w3_%d, w4_%d;\n%*s{\n", ind, "", j, j, ind, "", j, j, j, ind, "",
+                       j, j, j, j, ind, "");
+                    if (off2 + c->nthr <= tot) sb(&pre, "%*s    const int e = threadIdx.x + %d;\n", ind, "", off2);
+                    else sb(&pre, "%*s    const int e0 = threadIdx.x + %d, e = e0 < %d ? e0 : %d;\n", ind, "", off2, tot, tot - 1);
+                    split_e(&pre, reads_cl(p, k, k->ga), NPOS, c->CK / 2, "q", "cp", ind + 4);
+                    halo_pos(&pre, c, "q", ind + 4);
+                    sb(&pre, "%*s    ch%d = %s + 2 * cp, ok%d = inb, s%d = q * %d + cp;\n", ind, "", j, c0, j, j, c->SW);
+                    sb(&pre, "%*s    w0_%d = n, w2_%d = iz < 0 ? 0 : iz < %lld ? iz : %lld, w3_%d = iy < 0 ? 0 : iy < %lld ? iy : %lld, w4_%d = ix < 0 ? 0 : ix < %lld ? ix : %lld;\n",
+                       ind, "", j, j, (long long)c->X[0], (long long)c->X[0] - 1, j, (long long)c->X[1], (long long)c->X[1] - 1, j, (long long)c->X[2],
+                       (long long)c->X[2] - 1);
+                    if (off2 + c->nthr > tot) sb(&pre, "%*s    if (e0 >= %d) s%d = -1;\n", ind, "", tot, j);
+                    sb(&pre, "%*s}\n", ind, "");
+                }
+                sb(&pre, "%*sconst int64_t v0%s = w0_%d, v1%s = ch%d + %d < %lld ? ch%d + %d : %lld, v2%s = w2_%d, v3%s = w3_%d, v4%s = w4_%d;\n", ind, "", suf, j,
+                   suf, j, h, Ci, j, h, Ci - 1, suf, j, suf, j, suf, j);
+                sb(&pre, "%s", a.s);
+                sb(&post, "%s", z.s);
+                sb(&post, "%*s%s%d = ok%d && ch%d + %d < %lld ? t%d%s : 0.0f;\n", ind, "", h ? "hi" : "lo", j, j, j, h, Ci, k->ga, suf);
+            }
+            free(a.s), free(z.s);
+        }
+    if (ok) sb(b, "%s%s", pre.s, post.s);
+    free(pre.s), free(post.s), free(s);
+    return ok;
+}
 /* the whole chunk at c0 into dst: unrolled, the loads of a batch of U elements, then their stores */
 static void fst_all(sbuf *b, const jprog *p, const kern *k, const dplan *c, const char *c0, const char *dst, int ind)
 {
     const int tot = fst_total(p, k, c), ni = (tot + c->nthr - 1) / c->nthr, U = c->U;
     for (int j0 = 0; j0 < ni; j0 += U) {
         sb(b, "%*s{\n", ind, "");
+        if (fst_split(b, p, k, c, c0, j0, ni < j0 + U ? ni : j0 + U, ind + 4)) {
+            for (int j = j0; j < ni && j < j0 + U; j++) fst_el(b, p, k, c, c0, dst, j, 2, ind + 4);
+            sb(b, "%*s}\n", ind, "");
+            continue;
+        }
         for (int j = j0; j < ni && j < j0 + U; j++) fst_piece(b, p, k, c, c0, j, j * c->nthr, nullptr, ind + 4);
         for (int j = j0; j < ni && j < j0 + U; j++) fst_el(b, p, k, c, c0, dst, j, 2, ind + 4);
         sb(b, "%*s}\n", ind, "");
