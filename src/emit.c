@@ -3269,6 +3269,81 @@ static void emit_cu_gemm_rsfin(sbuf *b, const jprog *p, int ki, const gcfg *c, c
     sb(b, "}\n");
 }
 
+/* staging helpers shared by the GEMM and conv emitters (jit.h): a 16-byte cp.async of global src to the shared address dst
+   (a uint32 expression), bytes of it read (the rest zeros: 0..16, an expression), and the group commit / wait */
+void nwc_cu_cpasync(void *b_, const char *dst, const char *src, const char *bytes, const char *ind)
+{
+    sbuf *const b = b_;
+    sb(b, "%sasm volatile(\"cp.async.cg.shared.global [%%0], [%%1], 16, %%2;\" :: \"r\"(%s), \"l\"(%s), \"r\"(%s) : \"memory\");\n", ind, dst, src, bytes);
+}
+void nwc_cu_cpasync_wait(void *b_, int commit, int pending, const char *ind)
+{
+    sbuf *const b = b_;
+    if (commit) sb(b, "%sasm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n", ind);
+    if (pending >= 0) sb(b, "%sasm volatile(\"cp.async.wait_group %d;\" ::: \"memory\");\n", ind, pending);
+}
+/* ldmatrix x4 (trans: .trans) of the shared address base + off bytes into r0..r3 */
+void nwc_cu_ldsm4(void *b_, int trans, const char *r0, const char *r1, const char *r2, const char *r3, const char *base, int off, const char *ind)
+{
+    sbuf *const b = b_;
+    sb(b, "%sasm volatile(\"ldmatrix.sync.aligned.m8n8.x4%s.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(%s), \"=r\"(%s), \"=r\"(%s), \"=r\"(%s) : \"r\"(%s));\n",
+       ind, trans ? ".trans" : "", off, r0, r1, r2, r3, base);
+}
+
+/* NWC_GEMM_CPASYNC=0: bf16 GEMM operands always staged through registers (ld_loop / ld_store2), never by cp.async */
+static int gemm_cpasync(void)
+{
+    static int v = -1;
+    if (v < 0) v = !(getenv("NWC_GEMM_CPASYNC") && !strcmp(getenv("NWC_GEMM_CPASYNC"), "0"));
+    return v;
+}
+/* a direct bf16 operand of the mma.sync GEMM: a load of a bf16 slot at c0 + bs v0 + ld row + kst k. tr 0: k contiguous (kst 1),
+   staged as rows of k ([row][k], as the register path stores it); tr 1: rows contiguous (ld 1, the operand transposed - a weight
+   gradient's activations), staged as [k][row] and read by ldmatrix .trans. Every 16-byte chunk aligned; the tile's chunks
+   a whole number a thread */
+typedef struct { int on, tr, s; int64_t c0, bs, ld; } gdir;
+static gdir gemm_direct(const jprog *p, const kern *k, int root, int rv, int rows, int bk, int nthr)
+{
+    gdir d = {0};
+    const xn *x = &k->p.x[root];
+    if (x->k != X_LOAD || (rows * bk / 8) % nthr) return d;
+    const jslot *q = &p->slot[x->a];
+    if ((int)q->dt != ST_BF16 || q->cl) return d;
+    int64_t co[4] = {0, 0, 0, 0}, c = 0;
+    if (!t5_lin(&k->p, x->b, 1, co, &c) || co[3 - rv] || c < 0 || co[0] < 0 || co[rv] < 0 || co[3] < 0 || c % 8 || co[0] % 8) return d;
+    const int64_t R = rv == 1 ? k->gm : k->gn;
+    if (co[3] == 1 && co[rv] % 8 == 0) d = (gdir){1, 0, x->a, c, co[0], co[rv]};
+    else if (co[rv] == 1 && co[3] % 8 == 0 && R % 8 == 0) d = (gdir){1, 1, x->a, c, co[0], co[3]};
+    else return d;
+    /* every chunk read in the slot */
+    if (c + co[0] * (k->gb - 1) + co[rv] * (R - 1) + co[3] * (k->gk - 1) >= q->numel) d.on = 0;
+    return d;
+}
+/* the cp.async copies of a direct operand's k tile at k0 into stage buffer buf of smem array sm (tr 0: [rows][bk + 8], tr 1:
+   [bk][rows + 8]) */
+static void gemm_dload(sbuf *b, const gdir *d, int rows, int bk, int nthr, const char *row0, int64_t rext, const char *sm, const char *buf)
+{
+    const int n = rows * bk / 8 / nthr, cr = d->tr ? rows / 8 : bk / 8;   /* (chunks along a stored row) */
+    sb(b, "            for (int i_ = 0; i_ < %d; i_++) {\n", n);
+    sb(b, "                const int c_ = threadIdx.x + i_ * %d, r_ = c_ / %d, q_ = c_ %% %d;\n", nthr, cr, cr);
+    if (!d->tr) {
+        sb(b, "                const int64_t row_ = %s + r_, kk_ = k0 + q_ * 8;\n", row0);
+        sb(b, "                const int64_t nb_ = row_ < %lldll ? (kend - kk_) * 2 : 0;\n", (long long)rext);
+        sb(b, "                const int ok_ = nb_ > 0;\n");
+        sb(b, "                const int64_t o_ = ok_ ? %lldll + v0 * %lldll + row_ * %lldll + kk_ : 0;\n", (long long)d->c0, (long long)d->bs, (long long)d->ld);
+    } else {
+        sb(b, "                const int64_t kk_ = k0 + r_, row_ = %s + q_ * 8;\n", row0);
+        sb(b, "                const int64_t nb_ = kk_ < kend ? (%lldll - row_) * 2 : 0;\n", (long long)rext);
+        sb(b, "                const int ok_ = nb_ > 0;\n");
+        sb(b, "                const int64_t o_ = ok_ ? %lldll + v0 * %lldll + kk_ * %lldll + row_ : 0;\n", (long long)d->c0, (long long)d->bs, (long long)d->ld);
+    }
+    sb(b, "                const uint32_t d_ = (uint32_t)__cvta_generic_to_shared(&%s[%s][r_][q_ * 8]);\n", sm, buf);
+    char src[64];
+    snprintf(src, sizeof src, "(const uint16_t *)b%d + o_", d->s);
+    nwc_cu_cpasync(b, "d_", src, "(int)(nb_ > 16 ? 16 : nb_ < 0 ? 0 : nb_)", "                ");
+    sb(b, "            }\n");
+}
+
 static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, const char *name)
 {
     const kern *k = &p->k[ki];
@@ -3407,11 +3482,18 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     /* bf16 with both operands' elements fixed per thread: software pipelined. The next k tile's values load into registers
        while the tensor cores work on this one, then go to the other of two shared buffers in bf16 pairs; one barrier a tile */
     const char *ep = getenv("NWC_GEMM_PIPE");
-    const int pipe = bf && la.cnt && lb.cnt && la.cnt % 2 == 0 && lb.cnt % 2 == 0 && !(ep && !strcmp(ep, "0"));
-    if (pipe) la.vec = ld_vec(k, &la, k->ga, 1, k->gm), lb.vec = ld_vec(k, &lb, k->gbx, 2, k->gn);
+    /* direct operands (gemm_direct): by cp.async into the other stage while the tensor cores work, not through registers */
+    gdir da = {0}, db = {0};
+    if (bf && gemm_cpasync() && NTL % 2 == 0 && !gemm_mx(k) && !(ep && !strcmp(ep, "0")))
+        da = gemm_direct(p, k, k->ga, 1, BM, BK, 32 * NW), db = gemm_direct(p, k, k->gbx, 2, BN, BK, 32 * NW);
+    if (da.on) la.cnt = 0;
+    if (db.on) lb.cnt = 0;
+    const int pipe = bf && (la.cnt || da.on) && (lb.cnt || db.on) && la.cnt % 2 == 0 && lb.cnt % 2 == 0 && !(ep && !strcmp(ep, "0"));
+    if (pipe && !da.on) la.vec = ld_vec(k, &la, k->ga, 1, k->gm);
+    if (pipe && !db.on) lb.vec = ld_vec(k, &lb, k->gbx, 2, k->gn);
     la.bfv = la.vec && (int)p->slot[k->p.x[k->ga].a].dt == ST_BF16, lb.bfv = lb.vec && (int)p->slot[k->p.x[k->gbx].a].dt == ST_BF16;
     /* (mx 2, e2m1: rounded to its grid, staged as the e4m3 codes of those values, on the e4m3 mma; kind::mxf4's k 64 not yet) */
-    const int mx = pipe && BK == 32 && NTL % 2 == 0 && (la.vec == 4 || BM * 8 % (32 * NW) == 0) && (lb.vec == 4 || BN * 8 % (32 * NW) == 0) ? gemm_mx(k) : 0;
+    const int mx = pipe && !da.on && !db.on && BK == 32 && NTL % 2 == 0 && (la.vec == 4 || BM * 8 % (32 * NW) == 0) && (lb.vec == 4 || BN * 8 % (32 * NW) == 0) ? gemm_mx(k) : 0;
     if (!pipe && bf) sb(b, "    __shared__ uint16_t As[%d][%d], Bs[%d][%d];\n", BM, BK + pad, BN, BK + pad);
     if (mx) {   /* (rows of 32 codes and 16 bytes: ldmatrix conflict free) */
         la.pr = lb.pr = 0;
@@ -3422,28 +3504,45 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
         for (int j = 0; j < lb.cnt; j++) sb(b, "    float rb_%d;\n", j);
     } else if (pipe) {
         la.pr = !la.lit, lb.pr = !lb.lit;
-        sb(b, "    __shared__ __align__(16) uint16_t As2[2][%d][%d], Bs2[2][%d][%d];\n", BM, BK + pad, BN, BK + pad);
+        if (da.tr) sb(b, "    __shared__ __align__(16) uint16_t As2[2][%d][%d];\n", BK, BM + 8);
+        else sb(b, "    __shared__ __align__(16) uint16_t As2[2][%d][%d];\n", BM, BK + pad);
+        if (db.tr) sb(b, "    __shared__ __align__(16) uint16_t Bs2[2][%d][%d];\n", BK, BN + 8);
+        else sb(b, "    __shared__ __align__(16) uint16_t Bs2[2][%d][%d];\n", BN, BK + pad);
         for (int j = 0; j < la.cnt; j++) sb(b, "    float ra_%d;\n", j);
         for (int j = 0; j < lb.cnt; j++) sb(b, "    float rb_%d;\n", j);
     }
     ld_pre(b, &la), ld_pre(b, &lb);
     if (pipe) {
         sb(b, "    {\n        const int64_t k0 = kbeg;\n");
-        ld_loop(b, &la, "            ra_%d = val;\n", 1);
-        ld_loop(b, &lb, "            rb_%d = val;\n", 1);
+        if (da.on) gemm_dload(b, &da, BM, BK, 32 * NW, "m0", k->gm, "As2", "0");
+        if (db.on) gemm_dload(b, &db, BN, BK, 32 * NW, "n0", k->gn, "Bs2", "0");
+        if (da.on || db.on) nwc_cu_cpasync_wait(b, 1, -1, "        ");
+        if (!da.on) ld_loop(b, &la, "            ra_%d = val;\n", 1);
+        if (!db.on) ld_loop(b, &lb, "            rb_%d = val;\n", 1);
         sb(b, "    }\n");
         if (mx) mx_store(b, &la, &lb, BM, BN, 32 * NW, "0", mx == 2);
-        else ld_store2(b, &la, "As2[0]", BK + pad), ld_store2(b, &lb, "Bs2[0]", BK + pad);
+        else {
+            if (!da.on) ld_store2(b, &la, "As2[0]", BK + pad);
+            if (!db.on) ld_store2(b, &lb, "Bs2[0]", BK + pad);
+        }
+        if (da.on || db.on) nwc_cu_cpasync_wait(b, 0, 0, "    ");
         sb(b, "    __syncthreads();\n    int buf = 0;\n");
         sb(b, "    for (int64_t k0 = kbeg; k0 < kend; k0 += %d) {\n", BK);
         sb(b, "        const int more = k0 + %d < kend;\n", BK);
         sb(b, "        if (more) {\n            const int64_t k1 = k0 + %d;\n            {\n            const int64_t k0 = k1;\n", BK);
-        ld_loop(b, &la, "            ra_%d = val;\n", 1);
-        ld_loop(b, &lb, "            rb_%d = val;\n", 1);
+        if (da.on) gemm_dload(b, &da, BM, BK, 32 * NW, "m0", k->gm, "As2", "buf ^ 1");
+        if (db.on) gemm_dload(b, &db, BN, BK, 32 * NW, "n0", k->gn, "Bs2", "buf ^ 1");
+        if (da.on || db.on) nwc_cu_cpasync_wait(b, 1, -1, "            ");
+        if (!da.on) ld_loop(b, &la, "            ra_%d = val;\n", 1);
+        if (!db.on) ld_loop(b, &lb, "            rb_%d = val;\n", 1);
         sb(b, "            }\n        }\n");
-        /* fragments by ldmatrix x4: A lane l row l & 15, k half l >> 4; B two n tiles, lane row (l & 7) + 8 (l >> 4), k half l >> 3 & 1 */
-        sb(b, "        const uint32_t sa = (uint32_t)__cvta_generic_to_shared(&As2[buf][wm + (l & 15)][(l >> 4) * %d]);\n", mx ? 16 : 8);
-        sb(b, "        const uint32_t sbb = (uint32_t)__cvta_generic_to_shared(&Bs2[buf][wn + (l & 7) + (l >> 4) * 8][(l >> 3 & 1) * %d]);\n", mx ? 16 : 8);
+        /* fragments by ldmatrix x4: A lane l row l & 15, k half l >> 4; B two n tiles, lane row (l & 7) + 8 (l >> 4), k half l >> 3 & 1.
+           Transposed ([k][row]), by .trans: A lane l k row (l & 7) + 8 (l >> 4 & 1), m half l >> 3 & 1; B k row (l & 7) + 8 (l >> 3 & 1),
+           n tile l >> 4 */
+        if (da.tr) sb(b, "        const uint32_t sa = (uint32_t)__cvta_generic_to_shared(&As2[buf][(l & 7) + (l >> 4 & 1) * 8][wm + (l >> 3 & 1) * 8]);\n");
+        else sb(b, "        const uint32_t sa = (uint32_t)__cvta_generic_to_shared(&As2[buf][wm + (l & 15)][(l >> 4) * %d]);\n", mx ? 16 : 8);
+        if (db.tr) sb(b, "        const uint32_t sbb = (uint32_t)__cvta_generic_to_shared(&Bs2[buf][(l & 7) + (l >> 3 & 1) * 8][wn + (l >> 4) * 8]);\n");
+        else sb(b, "        const uint32_t sbb = (uint32_t)__cvta_generic_to_shared(&Bs2[buf][wn + (l & 7) + (l >> 4) * 8][(l >> 3 & 1) * %d]);\n", mx ? 16 : 8);
     } else
     sb(b, "    for (int64_t k0 = kbeg; k0 < kend; k0 += %d) {\n", BK);
     const char *cv = bf ? "            { uint32_t u; asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%1;\" : \"=r\"(u) : \"f\"(val)); %s[rr][kk] = (uint16_t)u; }\n"
@@ -3479,12 +3578,19 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     for (int kk = 0; kk < BK && !mx; kk += ks) {
         sb(b, "        {\n");
         if (ldm) {
-            for (int i = 0; i < MT; i++)
-                sb(b, "            uint32_t a%d_0, a%d_1, a%d_2, a%d_3;\n            asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(a%d_0), \"=r\"(a%d_1), \"=r\"(a%d_2), \"=r\"(a%d_3) : \"r\"(sa));\n",
-                   i, i, i, i, (i * 16 * (BK + pad) + kk) * 2, i, i, i, i);
-            for (int j = 0; j < NTL; j += 2)
-                sb(b, "            uint32_t b%d_0, b%d_1, b%d_0, b%d_1;\n            asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(b%d_0), \"=r\"(b%d_1), \"=r\"(b%d_0), \"=r\"(b%d_1) : \"r\"(sbb));\n",
-                   j, j, j + 1, j + 1, (j * 8 * (BK + pad) + kk) * 2, j, j, j + 1, j + 1);
+            for (int i = 0; i < MT; i++) {
+                char r[4][16];
+                for (int q = 0; q < 4; q++) snprintf(r[q], sizeof r[q], "a%d_%d", i, q);
+                sb(b, "            uint32_t a%d_0, a%d_1, a%d_2, a%d_3;\n", i, i, i, i);
+                nwc_cu_ldsm4(b, da.tr, r[0], r[1], r[2], r[3], "sa", da.tr ? (kk * (BM + 8) + i * 16) * 2 : (i * 16 * (BK + pad) + kk) * 2, "            ");
+            }
+            for (int j = 0; j < NTL; j += 2) {
+                char r[4][16];
+                snprintf(r[0], sizeof r[0], "b%d_0", j), snprintf(r[1], sizeof r[1], "b%d_1", j), snprintf(r[2], sizeof r[2], "b%d_0", j + 1),
+                    snprintf(r[3], sizeof r[3], "b%d_1", j + 1);
+                sb(b, "            uint32_t b%d_0, b%d_1, b%d_0, b%d_1;\n", j, j, j + 1, j + 1);
+                nwc_cu_ldsm4(b, db.tr, r[0], r[1], r[2], r[3], "sbb", db.tr ? (kk * (BN + 8) + j * 8) * 2 : (j * 8 * (BK + pad) + kk) * 2, "            ");
+            }
         }
         for (int i = 0; i < MT && !ldm; i++) {
             const int r = i * 16;
@@ -3520,8 +3626,12 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     if (pipe) {
         sb(b, "        if (more) {\n");
         if (mx) mx_store(b, &la, &lb, BM, BN, 32 * NW, "buf ^ 1", mx == 2);
-        else ld_store2(b, &la, "As2[buf ^ 1]", BK + pad), ld_store2(b, &lb, "Bs2[buf ^ 1]", BK + pad);
+        else {
+            if (!da.on) ld_store2(b, &la, "As2[buf ^ 1]", BK + pad);
+            if (!db.on) ld_store2(b, &lb, "Bs2[buf ^ 1]", BK + pad);
+        }
         sb(b, "        }\n        buf ^= 1;\n");
+        if (da.on || db.on) nwc_cu_cpasync_wait(b, 0, 0, "        ");
     }
     ld_free(&la), ld_free(&lb);
     sb(b, "        __syncthreads();\n    }\n");
