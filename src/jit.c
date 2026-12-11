@@ -43,9 +43,9 @@ double nwc_wall(void)
 static void jt_dump(void)
 {
     const nwc_jt_t *j = &nwc_jt;
-    fprintf(stderr, "nwc jit times: mcc %.1f s (%ld runs, %ld cached) | precompile (ptxas) %.1f s (%ld modules, %ld kernels) | gemm tune %.1f s (%ld kernels, launches %.1f s / %ld) | "
+    fprintf(stderr, "nwc jit times: mcc %.1f s (%ld runs, %ld cached) | precompile (ptxas) %.1f s (%ld modules, %ld kernels) | gemm tune %.1f s (%ld kernels, mcc %.1f s, SASS %.1f s, launches %.1f s / %ld) | "
             "conv tune %.1f s (%ld kernels, %ld rounds, launches %.1f s / %ld, loads %.1f s, warm-ups %ld) | shipped picks %ld | search %.1f s | builds %ld, %.1f s | first runs %.1f s\n",
-            j->mcc, j->nmcc, j->nccache, j->pre, j->npre, j->nprek, j->tgemm, j->ngemm, j->tgl, j->ngl, j->tconv, j->nconv, j->nrounds, j->tcl, j->ncl, j->tload, j->nwarm, j->nship, j->srch, j->nbuild, j->build, j->first);
+            j->mcc, j->nmcc, j->nccache, j->pre, j->npre, j->nprek, j->tgemm, j->ngemm, j->tgcc, j->tgpre, j->tgl, j->ngl, j->tconv, j->nconv, j->nrounds, j->tcl, j->ncl, j->tload, j->nwarm, j->nship, j->srch, j->nbuild, j->build, j->first);
 }
 /* A worker (NWC_PRECOMPILE_WORKER): its context made at once (while the parent still runs mcc), then work from stdin, a
    record a kernel ("item items path", PRE_REC bytes: written whole, read whole), and a byte down stdout for each done. */
@@ -78,6 +78,13 @@ __attribute__((constructor)) static void precompile_child(void)
         char fp[1200];
         snprintf(fp, sizeof fp, "%s%s/sass-fallbacks.log", getenv("NWC_CACHE") ? getenv("NWC_CACHE") : getenv("HOME") ? getenv("HOME") : "/tmp", getenv("NWC_CACHE") ? "" : "/.cache/nwc");   /* (not made here: a constructor does not fail; mcuda writes it only when the directory is there) */
         setenv("MCUDA_SASS_FALLBACKS", fp, 0);
+    }
+    /* mcuda's thread pools (MCUDA_THREADS: its default the machine's online cores, a pod's 256 under a 31-core quota): this
+       process's sized to the cores it may use (nwc_cpus); a precompile worker's set by its parent (pool_open) */
+    if (!getenv("MCUDA_THREADS")) {
+        char nt[16];
+        snprintf(nt, sizeof nt, "%d", nwc_cpus());
+        setenv("MCUDA_THREADS", nt, 0);
     }
     if (!getenv("NWC_PRECOMPILE_WORKER")) return;
     const int verbose = getenv("NWC_JIT_VERBOSE") != nullptr;
@@ -229,7 +236,11 @@ static void pool_open(void)
     nwc_perflint();   /* (NWC_PERFLINT sets MCC_PERF_REMARKS for the workers to inherit) */
     if (pool.n || strcmp(mcuda_backend(), "gpu")) return;
     const char *e = getenv("NWC_JIT_PROCS");
+    /* (at most 12 by default: more ran slower - each worker slower as they were added, their CPU time growing with them.
+       Cold, untuned, RTX PRO 4500 pod with 31 cores, precompile: vwt infer (95 kernels) 4 workers 2.0 s, 8 1.7 s, 30 4.3 s;
+       papyrus train (243) 8 3.0 s, 16 3.1 s, 30 4.4 s; winding train (944) 8 6.0 s, 16 4.8 s, 30 5.4 s) */
     int n = e ? atoi(e) : nwc_cpus() > 2 ? nwc_cpus() - 1 : 1;
+    if (!e && n > 12) n = 12;
     /* own SASS (sm_120, sm_100 / sm_103): the workers make no context (no GPU memory, none of the driver's lock), see
        precompile_child */
     const char *ms = getenv("MCUDA_SASS");
@@ -246,11 +257,15 @@ static void pool_open(void)
     }
     int cnt = 0;
     for (char **v = environ; *v; v++) cnt++;
-    char **env = malloc(sizeof *env * (size_t)(cnt + 3));
+    char **env = malloc(sizeof *env * (size_t)(cnt + 4));
     int j = 0;
     for (char **v = environ; *v; v++)
-        if (strncmp(*v, "NWC_PRECOMPILE", 14)) env[j++] = *v;
+        if (strncmp(*v, "NWC_PRECOMPILE", 14) && strncmp(*v, "MCUDA_THREADS=", 14)) env[j++] = *v;
     env[j++] = (char *)"NWC_PRECOMPILE_WORKER=1";
+    /* (each worker's mcuda threads: the workers are the parallelism, one a core; NWC_JIT_WTHREADS=n: n each) */
+    static char wt[48];
+    snprintf(wt, sizeof wt, "MCUDA_THREADS=%d", getenv("NWC_JIT_WTHREADS") ? atoi(getenv("NWC_JIT_WTHREADS")) : 1);
+    env[j++] = wt;
     if (own) env[j++] = (char *)"NWC_PRECOMPILE_OWN=1";
     env[j] = nullptr;
     char *argv[] = {(char *)"nwc-precompile", nullptr};
@@ -973,9 +988,12 @@ static void tune(jprog *p, void **scratch)
         }
         for (int q = 0; q < nl; q++) cached &= nwc_cc_cached(srcs[q], 1);
         if (!cached) pool_open();
+        const double tc0 = nwc_wall();
         char **paths = nwc_cc_many(srcs, nl, 1);
+        const double tc1 = nwc_wall();
         for (int q = 0; q < nl; q++) mods[q] = ptx_module(paths[q]), free(srcs[q]);
         cu_precompile_many(paths, mods, nl, nkern);
+        nwc_jt.tgcc += tc1 - tc0, nwc_jt.tgpre += nwc_wall() - tc1;
         for (int q = 0; q < nl; q++) free(paths[q]);
         free(paths);
         const double jl0 = nwc_wall();
