@@ -49,7 +49,7 @@ typedef struct {
        G query tiles of a batch entry (NG groups); the shared offsets */
     int f8, KC, half, KB, KR, VB, res, G, NG;
     int NW, QT;   /* warps a block, queries a tile (16 a warp) */
-    int BK, DB;   /* emit_bwd3: keys a block (64 or 128: 4 or 8 warps), q and dO double-buffered */
+    int BK, DB;   /* emit_bwd3: keys a block (64, or 128 NWC_ATTN_BK: 4 or 8 warps), q and dO double-buffered (NWC_ATTN_DB=1) */
     int fa2;      /* backward with rowsum(dO o) an input (at[7]; emit_bwd2): 1 dq by query blocks, 2 key blocks only, dq added
                      by float atomics, 3 likewise in fixed point (k->part; k<i>_f converts) */
     size_t oksc, ovt, ovsc, oqs, oqsc;
@@ -122,7 +122,9 @@ static void plan(const kern *k, aplan *c)
     if (c->bwd) c->smem = (size_t)64 * 2 * (c->QS + c->KS + 2 * c->VS) + 64 * 8;
     if (c->bwd && k->part && attn_bmode() == 3) {   /* (emit_bwd3: 8 warps, a key tile of 128) */
         const char *ek = getenv("NWC_ATTN_BK"), *ed = getenv("NWC_ATTN_DB");
-        c->fa2 = 3, c->BK = ek && atoi(ek) == 64 ? 64 : 128, c->NW = c->BK / 16, c->DB = !(ed && !strcmp(ed, "0"));
+        c->fa2 = 3, c->BK = ek && atoi(ek) == 128 ? 128 : 64, c->NW = c->BK / 16, c->DB = ed && !strcmp(ed, "1");
+        /* (64 keys single-buffered the fastest on sm_120, winding's 13829 x 13829 d48 b10: own 28.0 ms, ptxas 24.9; 128
+           double-buffered 29.6 / 25.0; 128 single 31.5 / 25.2; 64 double 41.9 / 35.6) */
         c->smem = (size_t)b3_smem(c, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     } else if (c->bwd && k->at[7] >= 0) {
         c->fa2 = attn_bmode() == 2 ? 2 : 1;
