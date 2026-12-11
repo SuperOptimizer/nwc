@@ -29,7 +29,8 @@
 #            cold net's wall for 2.7% of its step; "all": every net); the others run on cached picks, untuned
 #   -j SEL   the jobs, comma separated kinds or names (default all): mode, ref, det, nan, cpu, smoke, microc, smoke:ufsm_tiny ...
 #   -x SEL   jobs left out, named the same way (e.g. -x smoke:dinovol_vit when no host has the GPU memory; the summary says so)
-#   -M DIR   a built microc checkout: its make test as a job (on the cpu host)
+#   -M DIR   a built microc checkout: its make test as a job (on the cpu host); -M rev:SHA: microc at SHA, cloned from GitHub
+#            and built here once (/data/nwc-microc/SHA)
 #   -r REPO  the nwc repository the commit comes from (default this checkout)
 #   -P       no pre-flight (lint and the quick CPU suite on the local build, before any job: scripts/precheck.sh's checks)
 #   -n       print the plan (jobs, costs, the longest-first assignment) and stop;  -N  do not update WARM;  -U  update it even
@@ -53,7 +54,9 @@ if [ "${INTGATE_DIRECT:-0}" != 1 ] && [ "${GATEQ:-}" != 0 ] && [ -w "$(dirname "
 fi
 SHA= MCC=${NWC_MCC:-$HOME/.local/mcc/mcc} WORK= WARM=${INTGATE_WARM:-/data/nwc-warm} COSTS=$here/scripts/intgate-costs.txt PREV=
 TUNED=${INTGATE_TUNED:-} SEL=all EXCL= MICROC= REPO=$here DRY=0 UPDATE=1 PODS=${PODS:-/data/nwc-pods} PRE=1
+OPTS=
 while getopts s:m:w:W:c:p:t:j:x:M:r:nNUPh o; do
+    case $o in s|m|w|W|c|p|t|j|x|M|r) OPTS="$OPTS -$o $OPTARG" ;; *) OPTS="$OPTS -$o" ;; esac
     case $o in
     s) SHA=$OPTARG ;; m) MCC=$OPTARG ;; w) WORK=$OPTARG ;; W) WARM=$OPTARG ;; c) COSTS=$OPTARG ;; p) PREV=$OPTARG ;;
     t) TUNED=$OPTARG ;; j) SEL=$OPTARG ;; x) EXCL=$OPTARG ;; M) MICROC=$OPTARG ;; r) REPO=$OPTARG ;; n) DRY=1 ;; N) UPDATE=0 ;; U) UPDATE=2 ;; P) PRE=0 ;; *) usage ;;
@@ -113,6 +116,8 @@ case " $HOSTS " in *" pod:auto"*)
         fi
         if [ $ok = 1 ]; then
             hs="$hs pod:$n"
+        elif [ -n "${GATEQ_OWNER:-}" ]; then
+            echo "intgate: $h: no pod: the queue's gate runs without it"   # (the queue's GPUs only: GATEQ/gpus)
         else
             for g in gpu0 gpu1; do
                 case " $HOSTS $hs " in *" $g "*) ;; *) hs="$hs $g"; echo "intgate: $h queues for $g instead"; ok=1; break ;; esac
@@ -121,6 +126,10 @@ case " $HOSTS " in *" pod:auto"*)
         fi
     done
     HOSTS=${hs# }
+    # (no pod after all, only this machine's hosts: the gate queue's, like any local gate - its pods returned first)
+    if [ "${INTGATE_DIRECT:-0}" != 1 ] && [ "${GATEQ:-}" != 0 ] && [ $DRY = 0 ] && [ -z "$AUTOPODS" ] && [ -w "$(dirname "${GATEQ:-/data/nwc-gateq}")" ]; then
+        case " $HOSTS " in *" pod:"*|*" ssh:"*) ;; *) trap - EXIT; echo "intgate: no pod: queued instead"; exec sh "$here/scripts/gateq.sh" submit $OPTS $HOSTS ;; esac
+    fi
     for n in $AUTOPODS; do podup "$n" || echo "intgate: pod $n did not come up (its prep will fail; it is terminated at the end)"; done ;;
 esac
 
@@ -139,6 +148,20 @@ MCCDIR=$(dirname "$MCC") MCCID=$(cksum < "$MCC" | cut -d' ' -f1)
 MCCREV=$(cat "$MCCDIR/VERSION" 2>/dev/null)
 RUNID=$S8-$(date +%m%d%H%M%S)-$$
 WORK=${WORK:-/data/intgate-$RUNID}
+
+# -M rev:SHA: microc at that revision, a checkout of its own here (MICROCS, default /data/nwc-microc/SHA), cloned and built
+# once (make, make x64, make cuda: the cpu host runs its make test)
+case $MICROC in rev:*)
+    r=${MICROC#rev:} d=${MICROCS:-/data/nwc-microc}/${MICROC#rev:}
+    mkdir -p "$(dirname "$d")"
+    (
+        flock 7
+        [ -f "$d/.built" ] && exit 0
+        rm -rf "$d.tmp" && git clone -q "${MICROC_REPO:-https://github.com/SuperOptimizer/microc}" "$d.tmp" && git -C "$d.tmp" checkout -q "$r" &&
+            { make -C "$d.tmp" -s -j"$(nproc)" && make -C "$d.tmp" -s x64 && make -C "$d.tmp" -s cuda; } > "$d.tmp.log" 2>&1 && touch "$d.tmp/.built" && rm -rf "$d" && mv "$d.tmp" "$d"
+    ) 7> "$d.lock" || { echo "intgate: cannot clone and build microc $r ($d.tmp.log)" >&2; exit 2; }
+    MICROC=$d ;;
+esac
 
 # ---- the jobs and their costs ----
 alljobs() {
@@ -258,7 +281,7 @@ pop() {   # HOST MEM: the next job for it, removed from the queue (none: nothing
         done < "$WORK/queue"
     ) 8> "$WORK/queue.lock"
 }
-WAITS="RUNHOST=$(hostname) LOCKWAIT=${LOCKWAIT:-3600} JOBWAIT=${JOBWAIT:-${LOCKWAIT:-3600}}"
+WAITS="RUNHOST=$(hostname) GATEQ_OWNER=${GATEQ_OWNER:-} LOCKWAIT=${LOCKWAIT:-3600} JOBWAIT=${JOBWAIT:-${LOCKWAIT:-3600}}"
 henv() {   # HOST: the environment of intgate-host.sh there
     case $(kind "$1") in
     local)
@@ -358,20 +381,28 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
     # (in the background, given up once the queue holds nothing this host could run: a GPU host waiting up to an hour for
     # another run to release it kept a gate open after the other hosts had run every job)
     pf=$WORK/prep-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)
-    if [ "$(kind "$h")" = local ]; then mkdir -p "$WORK/h/$h"; (NOBUILD=1 hrun "$h" prep > "$pf" 2>&1) &
-    else (rprep "$h" >/dev/null 2>&1 && hrun "$h" prep > "$pf" 2>&1) & fi
-    pp=$!
-    while kill -0 $pp 2>/dev/null; do
-        if ! hasjob "$h"; then
-            pkill -TERM -P $pp 2>/dev/null; kill -TERM $pp 2>/dev/null
-            tline "prep" "$h" "$t0" "$(date +%s)" 0 "given up: no job left for it"; return
-        fi
-        sleep 5
+    # (a remote host's prep tried twice, 20 s apart: a fresh pod's first ssh or GitHub fetch can fail; its reason kept)
+    for try in 1 2; do
+        if [ "$(kind "$h")" = local ]; then mkdir -p "$WORK/h/$h"; (NOBUILD=1 hrun "$h" prep > "$pf" 2>&1) &
+        else (rprep "$h" > "$pf.rprep" 2>&1 || { echo "RESULT FAIL remote prep: $(grep -v '^$' "$pf.rprep" | tail -1)"; exit 1; }
+              hrun "$h" prep 2>&1) > "$pf" 2>&1 & fi
+        pp=$!
+        while kill -0 $pp 2>/dev/null; do
+            if ! hasjob "$h"; then
+                pkill -TERM -P $pp 2>/dev/null; kill -TERM $pp 2>/dev/null
+                tline "prep" "$h" "$t0" "$(date +%s)" 0 "given up: no job left for it"; return
+            fi
+            sleep 5
+        done
+        r=$(tail -1 "$pf" 2>/dev/null)
+        case $r in "RESULT OK"*) break ;; esac
+        [ "$(kind "$h")" != local ] && [ $try = 1 ] && hasjob "$h" || break
+        echo "intgate: $h: prep failed (${r:-no answer}): trying again"; sleep 20
     done
-    r=$(tail -1 "$pf" 2>/dev/null)
     t1=$(date +%s)
     case $r in "RESULT OK"*) tline "prep" "$h" "$t0" "$t1" 0 "${r#RESULT OK }" ;;
-    *) tline "prep" "$h" "$t0" "$t1" 1 "${r:-no answer}"; echo "prep|$h|FAIL|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"; return ;; esac
+    *) tline "prep" "$h" "$t0" "$t1" 1 "${r:-no answer}"; echo "prep|$h|FAIL|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"
+       echo "intgate: $h: prep failed: ${r:-no answer}: its jobs go to the other hosts"; return ;; esac
     mem=$(echo "$r" | sed -n 's/.*gpumem \([0-9][0-9]*\).*/\1/p'); mem=${mem:-0}
     while :; do
         n=$(pop "$h" "$mem"); [ -n "$n" ] || break

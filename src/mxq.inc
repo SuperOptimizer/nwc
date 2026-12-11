@@ -4,6 +4,12 @@
    A block is n <= 32 consecutive channels with one ue8m0 scale 2^e, e = ceil(log2(amax / qmax)) clamped to [-126, 126]
    (ultra mx.h, ufsm lp_common.cuh: qmax 448 for e4m3, 6 for e2m1); inputs below FLT_MIN are flushed to zero first. */
 
+/* FI: the small codecs and loads, inlined at every use (the generated kernels define it __forceinline__: left to the compiler a
+   kernel's load sites stayed calls, each with a 64-bit division by its block width; inlined that is a shift) */
+#ifndef FI
+#define FI F
+#endif
+
 /* = cvt.rn.satfinite.e4m3x2.f32 (ufsm mx_sw.cuh mxsw_enc_e4m3): nearest even, saturating to +-448, NaN -> 0x7f. The generated GPU
    code (NWC_HW_CODEC) runs the instructions themselves where the GPU has them (sm_89 on), branch free (the decode through f16,
    exact; NaN a NaN) */
@@ -13,7 +19,7 @@ F unsigned nwc_enc_e4m3(float x) {
     asm("{ .reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, %1, %2; cvt.u32.u16 %0, t; }" : "=r"(d) : "f"(0.0f), "f"(x));
     return d & 0xffu;
 }
-F float nwc_dec_e4m3(unsigned b) {
+FI float nwc_dec_e4m3(unsigned b) {
     float r;
     asm("{ .reg .b16 t, l; .reg .b32 f; cvt.u16.u32 t, %1; cvt.rn.f16x2.e4m3x2 f, t; cvt.u16.u32 l, f; cvt.f32.f16 %0, l; }" : "=f"(r) : "r"(b & 0xffu));
     return r;
@@ -33,14 +39,14 @@ F unsigned nwc_enc_e4m3(float x) {
 }
 #if defined(NWC_HW_CODEC) && defined(__CUDA_ARCH__)
 /* (sm_80 / sm_86: the code's bits as an f16's, exponent bias 15 against 7, so times 2^8: exact, subnormals too; branch free) */
-F float nwc_dec_e4m3(unsigned b) {
+FI float nwc_dec_e4m3(unsigned b) {
     float r;
     asm("{ .reg .b16 t; cvt.u16.u32 t, %1; cvt.f32.f16 %0, t; }" : "=f"(r) : "r"((b & 0x80u) << 8 | (b & 0x7fu) << 7));
     r *= 256.0f;
     return (b & 0x7fu) == 0x7fu ? nwc_float(0x7fc00000u | (b & 0x80u) << 24) : r;
 }
 #else
-F float nwc_dec_e4m3(unsigned b) {
+FI float nwc_dec_e4m3(unsigned b) {
     const uint32_t e = (b >> 3) & 15u, m = b & 7u, s = (b & 0x80u) << 24;
     if ((b & 0x7fu) == 0x7fu) return nwc_float(0x7fc00000u | s);
     if (e) return nwc_float(s | (e + 120u) << 23 | m << 20);
@@ -98,7 +104,7 @@ F unsigned nwc_mxq(float *v, int n, int f4, uint64_t seed, uint64_t i0, uint64_t
     }
     return (unsigned)(e + 127);
 }
-F float nwc_mx_scale(unsigned s) { return nwc_float(s << 23); }
+FI float nwc_mx_scale(unsigned s) { return nwc_float(s << 23); }
 
 /* storage (the kernels): a block of bw values at element p bw of a buffer whose scales start at byte so */
 F void nwc_st8(const float *v, int bw, uint8_t *b, int64_t p, int64_t so, uint64_t seed, uint64_t i0, uint64_t is) {
@@ -113,9 +119,9 @@ F void nwc_st4(const float *v, int bw, uint8_t *b, int64_t p, int64_t so, uint64
     b[so + p] = (uint8_t)nwc_mxq(w, bw, 1, seed, i0, is);
     for (int i = 0; i < bw; i += 2) b[(p * bw + i) >> 1] = (uint8_t)(nwc_e2m1(w[i]) | nwc_e2m1(w[i + 1]) << 4);
 }
-F float nwc_ld8(const uint8_t *b, int64_t i, int64_t so, int bw) { return nwc_dec_e4m3(b[i]) * nwc_mx_scale(b[so + i / bw]); }
-F float nwc_ld4(const uint8_t *b, int64_t i, int64_t so, int bw) {
+FI float nwc_ld8(const uint8_t *b, int64_t i, int64_t so, int bw) { return nwc_dec_e4m3(b[i]) * nwc_mx_scale(b[so + i / bw]); }
+FI float nwc_ld4(const uint8_t *b, int64_t i, int64_t so, int bw) {
     return nwc_e2m1_dec((unsigned)(b[i >> 1] >> (4 * (i & 1))) & 15u) * nwc_mx_scale(b[so + i / bw]);
 }
-F float nwc_ldbf(const uint16_t *b, int64_t i) { return nwc_float((uint32_t)b[i] << 16); }
+FI float nwc_ldbf(const uint16_t *b, int64_t i) { return nwc_float((uint32_t)b[i] << 16); }
 F uint16_t nwc_stbf(float v) { return (uint16_t)(nwc_bits(nwc_bf16(v)) >> 16); }

@@ -308,6 +308,10 @@ int nt_load_safetensors_opt(const char *path, nt_opt *o);
    the last loaded checkpoint's (its "nwc.prec.train" metadata, saved by nt_save*; untagged / torch: f32). NWC_PREC's inference
    search compares candidates against inference at the loaded weights' precision */
 const char *nt_prec_trained(void);
+/* the net's name in the precision table (examples/nets' NET_NAME, examples/winding.c): a table line of this name and mode (this
+   device's or any device's) that no graph of the process matched is reported at exit - orphaned by a graph change - and under
+   NWC_PREC_STRICT=1 (the gate's smoke jobs) fails the process */
+void nt_prec_net(const char *name);
 static inline int nt_save(const char *path) { return nt_save_opt(path, nullptr); }
 static inline int nt_load(const char *path) { return nt_load_opt(path, nullptr); }
 static inline int nt_save_safetensors(const char *path) { return nt_save_safetensors_opt(path, nullptr); }

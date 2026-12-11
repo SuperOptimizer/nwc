@@ -13,7 +13,7 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 ## Quick start
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
-time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc f66d50d (`~/.local/mcc-f66d50d`, microc main).
+time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 7826fb3 (`~/.local/mcc-7826fb3`, microc main).
 
     make                                     # build/nwc (CLI + tests) and build/libnwc.a
     MCUDA_BACKEND=cpu build/nwc test         # all tests on the CPU (make check: same, default env)
@@ -92,7 +92,7 @@ instead of failing to allocate; one that cannot fit even so says why. Gradients 
 | setting | values | effect |
 |---|---|---|
 | `NWC_GEMM` | `f32` (default), `tf32`, `bf16` | GPU GEMM / direct-conv operand type (tensor cores for tf32, bf16; f32 accumulation) |
-| `NWC_ACT` | `f32` (default), `bf16`, `fp8`, `mx4` | storage format of every conv operand (input and, backward, output gradient); fp8 / mx4 are MX blocks of 32 channels with a ue8m0 scale, e4m3 / e2m1 values |
+| `NWC_ACT` | `f32` (default), `bf16`, `fp8`, `mx4` | storage format of every conv operand (input and, backward, output gradient); fp8 / mx4 are MX blocks of 32 channels with a ue8m0 scale, e4m3 / e2m1 values. On the GPU it implies `NWC_GEMM=bf16` (the tensor cores, block-scaled for fp8 / mx4) unless `NWC_GEMM` is set |
 | `NWC_ACT_SR=1` | | stochastic rounding for the gradients (keyed by element, same each step) |
 | `NWC_ACT_AT` | unset (default), `in` | where fp8 / mx4 rounding happens: at the producer (the conv epilogue stores it; GN + SiLU feeding a direct conv are rounded in its staging and never written, as in ufsm) or at each consumer's operand |
 | `NWC_PREC` | `auto` (the default on the GPU unless `NWC_ACT`, or `NWC_GEMM` f32 / tf32, is set), `search`, `f32` / `off` (the default elsewhere) | each stored tensor's and weight operand's format (f32 / bf16 / fp8 / mx4). `auto`: under `NWC_GEMM=bf16`, a calibrated net's choice from the precision table (`src/prectab.inc`, keyed by the graph's structure, any patch or batch; `NWC_PREC_TABLE=file` first), another graph the corpus's rules (fp8, the heads f32); no search, nothing timed. Every site (stored tensors, conv weights, weight gradients, the fused attention, the heads) is searched; a GEMM's operands are not sites yet (no block-scaled GEMM). An inference search's reference is the precision the loaded checkpoint was trained in (`nwc.prec.train`, f32 if untagged). `search`: an error-budget prune on the step's batch, then a short training A/B against f32 (loss within `NWC_PREC_TOL`), the fastest passing; cached per graph key. `f32`: none (`NWC_ACT`, `NWC_GEMM` as set; `nwc test` sets it) ([details](docs/internals.md)) |
