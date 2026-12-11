@@ -27,10 +27,10 @@ mkdir -p "$LOG"; : > "$O"
 export NWC_MCC=$MCC NWC_CACHE=$WARM CUDA_VISIBLE_DEVICES=$GPU NWC_TUNE=1 NWC_TUNE_SHIPPED=0 NWC_TUNE_PICKS=$O
 unset NWC_SEARCH
 t00=$(date +%s)
-run() {   # run NAME CMD...: one run under the GPU's lock, its output in build/tunewarm/NAME.txt
-    n=$1; shift; t0=$(date +%s)
-    flock /tmp/intgate-gpu$GPU.lock "$@" > "$LOG/$n.txt" 2>&1 || echo "tunewarm: $n failed ($LOG/$n.txt)"
-    echo "tunewarm: $n $(($(date +%s) - t0)) s, $(wc -l < "$O") picks noted"
+run() {   # run NAME CMD...: one run under the GPU's lock, its output in build/tunewarm/NAME.txt (sh has no locals: not $n)
+    rn=$1; shift; t0=$(date +%s)
+    flock /tmp/intgate-gpu$GPU.lock "$@" > "$LOG/$rn.txt" 2>&1 || echo "tunewarm: $rn failed ($LOG/$rn.txt)"
+    echo "tunewarm: $rn $(($(date +%s) - t0)) s, $(wc -l < "$O") picks noted"
 }
 for n in $NETS; do
     if [ "$n" = winding ]; then
@@ -41,5 +41,5 @@ for n in $NETS; do
         run "$n.infer" build/examples/nets/$n infer 1
     fi
 done
-[ -s "$O" ] && sh scripts/tunepicks.sh -m "$O"
+[ -s "$O" ] && sh scripts/tunepicks.sh -u "$O"   # (-u: the device's other picks kept, the 16 nets tunepicks.sh covers besides)
 echo "tunewarm: $(($(date +%s) - t00)) s"
