@@ -2355,6 +2355,7 @@ static double mac_rate(int bf, const char *name)
     return bf == 2 ? (a >= 890 ? 2 * r : r) : bf ? r : 128;
 }
 
+static void ht_lint(void);
 static void prof_dump(void)
 {
     static int done;   /* (microc's exit can run an atexit handler twice) */
@@ -2417,6 +2418,7 @@ static void prof_dump(void)
             nwc_lint_kernel(profs[i].id, what, profs[i].kn, profs[i].t, f, profs[i].n);
         }
     }
+    ht_lint();
     nwc_lint_report();
     nprof = 0;   /* printed once: the cleanup's dump and the atexit one must not both print it */
 }
@@ -3368,6 +3370,41 @@ static void ht_dump(void)
 }
 static int ht_on(void) { return ht.on; }
 static double htl;
+/* NWC_HOSTTIME, or NWC_PERFLINT (its step remarks: ht_lint, no dump of its own) */
+static void ht_start(void)
+{
+    if (ht.on) return;
+    const int dump = getenv("NWC_HOSTTIME") && strcmp(getenv("NWC_HOSTTIME"), "0");
+    if (!dump && !nwc_perflint()) return;
+    ht.on = 1, htl = wall();
+    if (dump) atexit(ht_dump);
+}
+/* the step's host time as remarks: each phase the host spends on its own (not enqueueing or waiting for the device: a profiled
+   run launches kernel by kernel, so those two are not the step's), its ms a step */
+static void ht_lint(void)
+{
+    if (!ht.on || !ht.runs) return;
+    static const char *const fix[8] = {
+        "the loop's own work (sampling, metrics, logging) overlapped with the device: a prefetching loader, metrics read every n steps",
+        "the trace built again each step: step replay (docs/internals.md: Step replay) or a frozen program (nt_freeze)",
+        "a long graph key hashed each step: step replay",
+        "inputs uploaded each step: pinned and prefetched inputs (nt_input_async), a smaller input dtype (u8 / bf16)",
+        nullptr, nullptr,
+        "fewer or smaller outputs read back each step (losses and metrics every n steps; outputs kept on the device)",
+        "outputs assigned and read on the host each step: fewer reads"};
+    double tot = 0;
+    for (int i = 0; i < 8; i++) tot += ht.t[i];
+    const double n = (double)ht.runs;
+    for (int i = 0; i < 8; i++) {
+        const double ms = 1e3 * ht.t[i] / n;
+        if (!fix[i] || ms < 0.05 || ht.t[i] < 0.02 * tot) continue;
+        nwc_remark_ms("run", 1, "step-host", ms, fix[i], "%s: %.3f ms a step on the host (%.0f %% of the host's step), the device idle unless it overlaps", htn[i], ms,
+                      100 * ht.t[i] / tot);
+    }
+    if (getenv("NWC_GRAPH") && !strcmp(getenv("NWC_GRAPH"), "0"))
+        nwc_remark_ms("run", 1, "step-nograph", 1e3 * ht.t[4] / n, "NWC_GRAPH unset (a step replayed as one CUDA graph)",
+                      "NWC_GRAPH=0: each kernel launched on its own, %.3f ms a step enqueueing", 1e3 * ht.t[4] / n);
+}
 static void htp(int ph)
 {
     if (!ht.on) return;
@@ -3378,7 +3415,7 @@ static void htp(int ph)
 
 void nwc_ht_step_begin(void)
 {
-    if (!ht.on && getenv("NWC_HOSTTIME") && strcmp(getenv("NWC_HOSTTIME"), "0")) ht.on = 1, atexit(ht_dump), htl = wall();
+    ht_start();
     htp(0);
 }
 
@@ -3386,7 +3423,7 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
 void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst)
 {
     const int bk = nwc_backend();
-    if (!ht.on && getenv("NWC_HOSTTIME") && strcmp(getenv("NWC_HOSTTIME"), "0")) ht.on = 1, atexit(ht_dump);
+    ht_start();
     htp(1);
     if (ht.on && stats.runs >= 3 && !ht.warm) ht.warm = 1;   /* (the first runs build and tune: not steady state) */
     ht.runs += ht.warm;

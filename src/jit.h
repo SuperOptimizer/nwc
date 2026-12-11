@@ -421,6 +421,9 @@ void nwc_perflint_set(int on);   /* (tests: on or off whatever NWC_PERFLINT says
    net or in nwc. Costs nothing unless NWC_PERFLINT, NWC_REMARKS or NWC_EXPLAIN is set */
 void nwc_remark(const char *layer, int tier, const jprog *p, int k, const nt_node *t, const char *cat, double frac, const char *fix, const char *fmt, ...)
     __attribute__((format(printf, 9, 10)));
+/* a step's remark, not a kernel's: ms, its measured cost a step */
+void nwc_remark_ms(const char *layer, int tier, const char *cat, double ms, const char *fix, const char *fmt, ...);
+int nwc_explain_main(int argc, char **argv);   /* `nwc explain` */
 /* a remark on kernel k of p: its category (a fixed token), the fraction of the kernel's time it costs (< 0: unknown, its gap to the
    floor), the net op (nwc_lint_op), the fix, and what (printf) */
 void nwc_lint(const jprog *p, int k, const char *cat, double frac, const char *op, const char *fix, const char *fmt, ...) __attribute__((format(printf, 7, 8)));

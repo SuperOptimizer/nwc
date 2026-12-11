@@ -2506,6 +2506,8 @@ static void lint_convs(const jprog *p)
             }
             free(r);
             const int ocl = p->slot[k->out].cl != 0;
+            int tvo, tvi;
+            if ((ncl || ocl) && nrm && nwc_cu_tmap(k, &tvo, &tvi)) continue;   /* (a tiled map: the transpose through shared memory, both sides coalesced) */
             if (nl == 1 && !ops && (ncl + nrm) == 1 && (ncl == 1) != ocl)
                 nwc_lint(p, i, "layout-copy", -1, nullptr, "its readers and its producer in one layout (a conv's operand read by a map too: NWC_CL_MAPS)",
                          "a copy that only changes the layout (%s -> %s)", ncl ? "channels-last" : "row-major", ocl ? "channels-last" : "row-major");

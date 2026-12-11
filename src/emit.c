@@ -548,7 +548,8 @@ static int qst_cl(const kern *k);
 static int qst_pf(const kern *k);
 static void emit_sub(sbuf *b, const kern *k, int root, int ind);
 static _Thread_local const int *sub_lvl;
-static _Thread_local int sub_cut = -1;   /* (>= 0: that node's value there already, its subexpression not emitted; emit_sub) */   /* (set: the nodes of a level below 2 are there already, not emitted again; emit_sub) */
+static _Thread_local int sub_cut = -1;
+static _Thread_local int sub_extra = -1, sub_min = 2;   /* (a second root emitted with it; sub_lvl's nodes below level sub_min skipped) */   /* (>= 0: that node's value there already, its subexpression not emitted; emit_sub) */   /* (set: the nodes of a level below 2 are there already, not emitted again; emit_sub) */
 static int qst_wide(const kern *k)
 {
     static int off = -1;
@@ -668,7 +669,14 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         sb(b, "            #pragma unroll\n            for (int i = 0; i < %d; i++) {\n                const int c = (int)(threadIdx.x >> 5) + 8 * i;\n", (bw + 7) / 8);
         if (bw % 8) sb(b, "                if (c >= %d) break;\n", bw);
         sb(b, "                const int64_t v%d = c;\n", r);
-        emit_level(b, &L, 2, 16);
+        if (!(getenv("NWC_QST_LAZY_POS") && !atoi(getenv("NWC_QST_LAZY_POS")))) {   /* (lazy selects here too: the channel is uniform
+                                                                               in a warp, so is a concat's piece - winding's
+                                                                               decoder writers loaded all three, 4.9x their floor.
+                                                                               NWC_QST_LAZY_POS=0: not) */
+            sub_lvl = L.lvl;
+            emit_sub(b, k, k->root, 16);
+            sub_lvl = nullptr;
+        } else emit_level(b, &L, 2, 16);
         sb(b, "                qt[c * 33 + pl] = ok ? t%d : 0.0f;\n            }\n        }\n        __syncthreads();\n", k->root);
     } else {
     sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", 32 * bw);
@@ -1807,7 +1815,13 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         for (int d = k->rank - 1; d >= 0; d--)
             if (d != f && k->shape[d] > 1) sb(b, "        const int64_t v%d = (p / %s) %% %s;\n", d, num('l', s), num('l', k->shape[d])), s *= k->shape[d];
     } else unravel_vars(b, k, 0, k->rank, k->shape, "p", 8);
-    emit_level(b, &L, 1, 8);
+    if (k->kind == K_SCATTER && !(getenv("NWC_SCATTER_LAZY") && !strcmp(getenv("NWC_SCATTER_LAZY"), "0"))) {
+        /* (a select's arms as branches: a scatter of a 12-piece concat loaded every piece's index and value, 20x its floor.
+           NWC_SCATTER_LAZY=0: not) */
+        sub_lvl = L.lvl, sub_min = 1, sub_extra = k->aux;
+        emit_sub(b, k, k->root, 8);
+        sub_lvl = nullptr, sub_min = 2, sub_extra = -1;
+    } else emit_level(b, &L, 1, 8);
     int ind = 8, l = 2;
     if (k->kind == K_SCATTER && k->part) {
         /* deterministic: the value into its output's 128-bit fixed point (integer part, then 64 bits of fraction: every f32 in
@@ -1958,9 +1972,10 @@ static void emit_sub(sbuf *b, const kern *k, int root, int ind)
         mark_reach_to(k, root, u, c);
         free(c);
     } else mark_reach(k, root, u);
+    if (sub_extra >= 0) mark_reach(k, sub_extra, u);
     if (sub_lvl)
         for (int e = 0; e < n; e++)
-            if (u[e] && sub_lvl[e] >= 0 && sub_lvl[e] < 2) u[e] = 0;
+            if (u[e] && sub_lvl[e] >= 0 && sub_lvl[e] < sub_min) u[e] = 0;
     int nsel = 0;
     for (int e = 0; e < n; e++) nsel += u[e] && k->p.x[e].k == X_SEL;
     if (!nsel || !lazy_sel()) {
@@ -1984,6 +1999,7 @@ static void emit_sub(sbuf *b, const kern *k, int root, int ind)
             memset(ra, 0, (size_t)n + 1), memset(rc, 0, (size_t)n + 1);
             mark_reach(k, a, ra);
             mark_reach_cut(k, root, rc, s, a);
+            if (sub_extra >= 0) mark_reach_cut(k, sub_extra, rc, s, a);
             int ld = 0;   /* (loads, a transcendental 2) */
             for (int e = 0; e < n; e++) {
                 const xn *y = &k->p.x[e];

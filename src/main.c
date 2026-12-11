@@ -383,6 +383,7 @@ int main(int argc, char **argv)
         perror("nwc launch: bash");
         return 1;
     }
+    if (argc >= 2 && !strcmp(argv[1], "explain")) return nwc_explain_main(argc - 2, argv + 2);
     if (argc >= 2 && !strcmp(argv[1], "rulegen")) return nwc_rulegen(argc - 2, argv + 2);
     fprintf(stderr, "usage: nwc test [-j N] [--quick] [--area a,b] [--list] [name...]\n"
                     "       nwc rulegen [k] [out]                     generate + verify graphopt rules\n"
