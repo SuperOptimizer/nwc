@@ -38,6 +38,8 @@ set -u
 # Gate helpers come from here; scripts that test the tree's own state (testmodes, lint, mkcheck, nancheck) from the tree.
 # scripts/gatecheck.sh keeps it so)
 HS=$(cd "$(dirname "$0")" && pwd)
+# (a remote host's copy from an intgate.sh that shipped intgate-host.sh alone: the helper from the tree, which has it since b45f100)
+[ -f "$HS/gpumem.sh" ] || ! [ -f "$HS/src/scripts/gpumem.sh" ] || cp "$HS/src/scripts/gpumem.sh" "$HS/gpumem.sh"
 cmd=$1; shift
 SRC=${SRC:-$HW/src} LOCK=${LOCK:-$HW/lock}
 mkdir -p "$HW"
