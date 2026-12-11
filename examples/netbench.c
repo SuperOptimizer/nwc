@@ -3,7 +3,7 @@
    Per net and mode it runs build/examples/nets/<net> twice: plain (step time: min and median of `steps` after the net's
    warm-up, which compiles, tunes and searches) and with NWC_PROFILE=1 (each kernel's device time, DRAM bytes, multiply-adds
    and roofline floor = max(bytes / bandwidth, MACs / tensor rate)); a step's floor is the larger of its kernels' floors and
-   its host transfers at the link's rate (NETBENCH_PCIE_GBS, 25). It prints markdown: a summary row per net and mode
+   its host transfers at the link's rate (NETBENCH_PCIE_GBS, 28). It prints markdown: a summary row per net and mode
    (step time, the kernels' time, the sum of their floors, step / floor) and per net the 10 kernels losing the most time
    against their floor. The environment passes through (NWC_BACKEND=gpu, NWC_GEMM=bf16, NWC_CACHE, ...). */
 #include <stdio.h>
@@ -113,10 +113,10 @@ static void bench(const char *spec, const char *mode, int steps, result *r)
     free(ks), free(s);
     r->ok = nk > 0;
     /* the host link: a step's input up and output down (or target up) can be no faster than PCIe, NETBENCH_PCIE_GBS (default
-       25: a 5060 Ti's PCIe 5.0 x8, pinned). The floor is the larger of the kernels' floors and that (they may overlap: the
-       download is pipelined with the step's last kernels) - else an output-bound step (ssl_heads' 8.6 GB of logits) reads
+       28: measured on a 5060 Ti, PCIe 5.0 x8 - ssl_heads at 32^3 downloads 1.07 GB in 38.3 ms). The floor is the larger of
+       the kernels' floors and that (they may overlap: the download is pipelined with the step's last kernels) - else an output-bound step (ssl_heads' 8.6 GB of logits) reads
        as a slow kernel set */
-    const double pcie = getenv("NETBENCH_PCIE_GBS") ? atof(getenv("NETBENCH_PCIE_GBS")) : 25.0;
+    const double pcie = getenv("NETBENCH_PCIE_GBS") ? atof(getenv("NETBENCH_PCIE_GBS")) : 28.0;
     r->hms = r->hmb / pcie;   /* MB / (GB/s) = ms */
     r->kfms = r->fms;         /* (the kernels' own floor: "kernels x" is against it) */
     if (r->hms > r->fms) r->fms = r->hms;
