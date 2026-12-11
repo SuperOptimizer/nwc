@@ -3271,30 +3271,33 @@ void nwc_cu_ldsm4(void *b_, int trans, const char *r0, const char *r1, const cha
        ind, trans ? ".trans" : "", off, r0, r1, r2, r3, base);
 }
 
-/* NWC_GEMM_CPASYNC=0: bf16 GEMM operands always staged through registers (ld_loop / ld_store2), never by cp.async */
+/* NWC_GEMM_CPASYNC=0: bf16 GEMM operands always staged through registers (ld_loop / ld_store2), never by cp.async; =bf16: only
+   bf16 operands by cp.async (f32 ones through registers) */
 static int gemm_cpasync(void)
 {
     static int v = -1;
-    if (v < 0) v = !(getenv("NWC_GEMM_CPASYNC") && !strcmp(getenv("NWC_GEMM_CPASYNC"), "0"));
+    const char *e = getenv("NWC_GEMM_CPASYNC");
+    if (v < 0) v = e && !strcmp(e, "0") ? 0 : e && !strcmp(e, "bf16") ? 1 : 2;
     return v;
 }
 /* a direct bf16 operand of the mma.sync GEMM: a load of a bf16 slot at c0 + bs v0 + ld row + kst k. tr 0: k contiguous (kst 1),
    staged as rows of k ([row][k], as the register path stores it); tr 1: rows contiguous (ld 1, the operand transposed - a weight
    gradient's activations), staged as [k][row] and read by ldmatrix .trans. Every 16-byte chunk aligned; the tile's chunks
    a whole number a thread */
-typedef struct { int on, tr, s; int64_t c0, bs, ld; } gdir;
+typedef struct { int on, tr, s, f32; int64_t c0, bs, ld; } gdir;   /* (f32: staged as f32, rounded to bf16 at the fragment) */
 static gdir gemm_direct(const jprog *p, const kern *k, int root, int rv, int rows, int bk, int nthr)
 {
     gdir d = {0};
     const xn *x = &k->p.x[root];
-    if (x->k != X_LOAD || (rows * bk / 8) % nthr) return d;
+    if (x->k != X_LOAD) return d;
     const jslot *q = &p->slot[x->a];
-    if ((int)q->dt != ST_BF16 || q->cl) return d;
+    const int f32 = q->dt == NT_F32, ce = f32 ? 4 : 8;   /* (elements a 16-byte chunk) */
+    if (((int)q->dt != ST_BF16 && !(f32 && gemm_cpasync() == 2)) || q->cl || (rows * bk / ce) % nthr) return d;
     int64_t co[4] = {0, 0, 0, 0}, c = 0;
-    if (!t5_lin(&k->p, x->b, 1, co, &c) || co[3 - rv] || c < 0 || co[0] < 0 || co[rv] < 0 || co[3] < 0 || c % 8 || co[0] % 8) return d;
+    if (!t5_lin(&k->p, x->b, 1, co, &c) || co[3 - rv] || c < 0 || co[0] < 0 || co[rv] < 0 || co[3] < 0 || c % ce || co[0] % ce) return d;
     const int64_t R = rv == 1 ? k->gm : k->gn;
-    if (co[3] == 1 && co[rv] % 8 == 0) d = (gdir){1, 0, x->a, c, co[0], co[rv]};
-    else if (co[rv] == 1 && co[3] % 8 == 0 && R % 8 == 0) d = (gdir){1, 1, x->a, c, co[0], co[3]};
+    if (co[3] == 1 && co[rv] % ce == 0) d = (gdir){1, 0, x->a, f32, c, co[0], co[rv]};
+    else if (co[rv] == 1 && co[3] % ce == 0 && R % ce == 0) d = (gdir){1, 1, x->a, f32, c, co[0], co[3]};
     else return d;
     /* every chunk read in the slot */
     if (c + co[0] * (k->gb - 1) + co[rv] * (R - 1) + co[3] * (k->gk - 1) >= q->numel) d.on = 0;
@@ -3304,23 +3307,23 @@ static gdir gemm_direct(const jprog *p, const kern *k, int root, int rv, int row
    [bk][rows + 8]) */
 static void gemm_dload(sbuf *b, const gdir *d, int rows, int bk, int nthr, const char *row0, int64_t rext, const char *sm, const char *buf)
 {
-    const int n = rows * bk / 8 / nthr, cr = d->tr ? rows / 8 : bk / 8;   /* (chunks along a stored row) */
+    const int ce = d->f32 ? 4 : 8, es = d->f32 ? 4 : 2, n = rows * bk / ce / nthr, cr = d->tr ? rows / ce : bk / ce;   /* (chunks along a stored row) */
     sb(b, "            for (int i_ = 0; i_ < %d; i_++) {\n", n);
     sb(b, "                const int c_ = threadIdx.x + i_ * %d, r_ = c_ / %d, q_ = c_ %% %d;\n", nthr, cr, cr);
     if (!d->tr) {
-        sb(b, "                const int64_t row_ = %s + r_, kk_ = k0 + q_ * 8;\n", row0);
-        sb(b, "                const int64_t nb_ = row_ < %lldll ? (kend - kk_) * 2 : 0;\n", (long long)rext);
+        sb(b, "                const int64_t row_ = %s + r_, kk_ = k0 + q_ * %d;\n", row0, ce);
+        sb(b, "                const int64_t nb_ = row_ < %lldll ? (kend - kk_) * %d : 0;\n", (long long)rext, es);
         sb(b, "                const int ok_ = nb_ > 0;\n");
         sb(b, "                const int64_t o_ = ok_ ? %lldll + v0 * %lldll + row_ * %lldll + kk_ : 0;\n", (long long)d->c0, (long long)d->bs, (long long)d->ld);
     } else {
-        sb(b, "                const int64_t kk_ = k0 + r_, row_ = %s + q_ * 8;\n", row0);
-        sb(b, "                const int64_t nb_ = kk_ < kend ? (%lldll - row_) * 2 : 0;\n", (long long)rext);
+        sb(b, "                const int64_t kk_ = k0 + r_, row_ = %s + q_ * %d;\n", row0, ce);
+        sb(b, "                const int64_t nb_ = kk_ < kend ? (%lldll - row_) * %d : 0;\n", (long long)rext, es);
         sb(b, "                const int ok_ = nb_ > 0;\n");
         sb(b, "                const int64_t o_ = ok_ ? %lldll + v0 * %lldll + kk_ * %lldll + row_ : 0;\n", (long long)d->c0, (long long)d->bs, (long long)d->ld);
     }
-    sb(b, "                const uint32_t d_ = (uint32_t)__cvta_generic_to_shared(&%s[%s][r_][q_ * 8]);\n", sm, buf);
+    sb(b, "                const uint32_t d_ = (uint32_t)__cvta_generic_to_shared(&%s[%s][r_][q_ * %d]);\n", sm, buf, ce);
     char src[64];
-    snprintf(src, sizeof src, "(const uint16_t *)b%d + o_", d->s);
+    snprintf(src, sizeof src, "(const %s *)b%d + o_", d->f32 ? "float" : "uint16_t", d->s);
     nwc_cu_cpasync(b, "d_", src, "(int)(nb_ > 16 ? 16 : nb_ < 0 ? 0 : nb_)", "                ");
     sb(b, "            }\n");
 }
@@ -3467,6 +3470,13 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     gdir da = {0}, db = {0};
     if (bf && gemm_cpasync() && NTL % 2 == 0 && !gemm_mx(k) && !(ep && !strcmp(ep, "0")))
         da = gemm_direct(p, k, k->ga, 1, BM, BK, 32 * NW), db = gemm_direct(p, k, k->gbx, 2, BN, BK, 32 * NW);
+    {   /* (static shared memory within 48 KB: a large f32 tile stays on the register path) */
+        const int sa_ = 2 * BK * (BM + 8) * (da.on && da.f32 ? 4 : 2), sb_ = 2 * BK * (BN + 8) * (db.on && db.f32 ? 4 : 2);
+        if (sa_ + sb_ > 48 * 1024) {
+            if (db.f32) db.on = 0;
+            if (da.f32 && 2 * BK * (BM + 8) * 4 + 2 * BK * (BN + 8) * 2 > 48 * 1024) da.on = 0;
+        }
+    }
     if (da.on) la.cnt = 0;
     if (db.on) lb.cnt = 0;
     const int pipe = bf && (la.cnt || da.on) && (lb.cnt || db.on) && la.cnt % 2 == 0 && lb.cnt % 2 == 0 && !(ep && !strcmp(ep, "0"));
@@ -3485,10 +3495,11 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
         for (int j = 0; j < lb.cnt; j++) sb(b, "    float rb_%d;\n", j);
     } else if (pipe) {
         la.pr = !la.lit, lb.pr = !lb.lit;
-        if (da.tr) sb(b, "    __shared__ __align__(16) uint16_t As2[2][%d][%d];\n", BK, BM + 8);
-        else sb(b, "    __shared__ __align__(16) uint16_t As2[2][%d][%d];\n", BM, BK + pad);
-        if (db.tr) sb(b, "    __shared__ __align__(16) uint16_t Bs2[2][%d][%d];\n", BK, BN + 8);
-        else sb(b, "    __shared__ __align__(16) uint16_t Bs2[2][%d][%d];\n", BN, BK + pad);
+        /* (f32 rows padded by 4 floats: the fragments' scalar loads conflict free) */
+        if (da.tr) sb(b, "    __shared__ __align__(16) %s As2[2][%d][%d];\n", da.f32 ? "float" : "uint16_t", BK, BM + (da.f32 ? 4 : 8));
+        else sb(b, "    __shared__ __align__(16) %s As2[2][%d][%d];\n", da.f32 ? "float" : "uint16_t", BM, BK + (da.f32 ? 4 : pad));
+        if (db.tr) sb(b, "    __shared__ __align__(16) %s Bs2[2][%d][%d];\n", db.f32 ? "float" : "uint16_t", BK, BN + (db.f32 ? 4 : 8));
+        else sb(b, "    __shared__ __align__(16) %s Bs2[2][%d][%d];\n", db.f32 ? "float" : "uint16_t", BN, BK + (db.f32 ? 4 : pad));
         for (int j = 0; j < la.cnt; j++) sb(b, "    float ra_%d;\n", j);
         for (int j = 0; j < lb.cnt; j++) sb(b, "    float rb_%d;\n", j);
     }
@@ -3563,9 +3574,23 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                 char r[4][16];
                 for (int q = 0; q < 4; q++) snprintf(r[q], sizeof r[q], "a%d_%d", i, q);
                 sb(b, "            uint32_t a%d_0, a%d_1, a%d_2, a%d_3;\n", i, i, i, i);
-                nwc_cu_ldsm4(b, da.tr, r[0], r[1], r[2], r[3], "sa", da.tr ? (kk * (BM + 8) + i * 16) * 2 : (i * 16 * (BK + pad) + kk) * 2, "            ");
+                if (da.on && da.f32)   /* (rows g / g + 8, k 2 t (+ 1) / + 8) */
+                    for (int q = 0; q < 4; q++) {
+                        const int ro = i * 16 + (q & 1) * 8, ko = kk + (q >> 1) * 8;
+                        if (da.tr) sb(b, "            asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(%s) : \"f\"(As2[buf][%d + 2 * t + 1][wm + %d + g]), \"f\"(As2[buf][%d + 2 * t][wm + %d + g]));\n", r[q], ko, ro, ko, ro);
+                        else sb(b, "            { const float2 f_ = *(const float2 *)&As2[buf][wm + %d + g][%d + 2 * t]; asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(%s) : \"f\"(f_.y), \"f\"(f_.x)); }\n", ro, ko, r[q]);
+                    }
+                else nwc_cu_ldsm4(b, da.tr, r[0], r[1], r[2], r[3], "sa", da.tr ? (kk * (BM + 8) + i * 16) * 2 : (i * 16 * (BK + pad) + kk) * 2, "            ");
             }
-            for (int j = 0; j < NTL; j += 2) {
+            for (int j = 0; j < NTL && db.on && db.f32; j++) {   /* (column g, k 2 t (+ 1) / + 8) */
+                sb(b, "            uint32_t b%d_0, b%d_1;\n", j, j);
+                for (int q = 0; q < 2; q++) {
+                    const int ko = kk + q * 8;
+                    if (db.tr) sb(b, "            asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(b%d_%d) : \"f\"(Bs2[buf][%d + 2 * t + 1][wn + %d + g]), \"f\"(Bs2[buf][%d + 2 * t][wn + %d + g]));\n", j, q, ko, j * 8, ko, j * 8);
+                    else sb(b, "            { const float2 f_ = *(const float2 *)&Bs2[buf][wn + %d + g][%d + 2 * t]; asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(b%d_%d) : \"f\"(f_.y), \"f\"(f_.x)); }\n", j * 8, ko, j, q);
+                }
+            }
+            for (int j = 0; j < NTL && !(db.on && db.f32); j += 2) {
                 char r[4][16];
                 snprintf(r[0], sizeof r[0], "b%d_0", j), snprintf(r[1], sizeof r[1], "b%d_1", j), snprintf(r[2], sizeof r[2], "b%d_0", j + 1),
                     snprintf(r[3], sizeof r[3], "b%d_1", j + 1);
