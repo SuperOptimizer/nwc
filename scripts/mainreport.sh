@@ -1,6 +1,6 @@
 #!/bin/sh
 # scripts/mainreport.sh SHA MCC: main's perf report (scripts/warmmain.sh starts it, in a session of its own, beside its gate): `nwc explain` on a
-# few nets (MAINREPORT_NETS), infer and train, 3 steps: on a pod rented for it (pod:auto, spend.sh's gate class; untuned, a
+# few nets (MAINREPORT_NETS), infer and train, 3 steps: on a pod rented for it (spend.sh's general class; untuned, a
 # cold compile, its code from GitHub; MAINREPORT_POD=0: not) when one is to be had, else on gpu0 with the tuner's and the
 # search's cached picks (no tuning), built in $NWC_EXPLAIN_DIR/src and kept in $NWC_EXPLAIN_DIR (default /data/nwc-explain)/<sha>/<net>-<mode>.{remarks,txt},
 # with `nwc explain --diff` against the previous main's made the same way (<net>-<mode>.diff; <sha>/where: pod or gpu0) and
@@ -53,14 +53,16 @@ report() {   # WHERE: each net's step time and its regressions against the previ
     echo "mainreport: $d on $1 (previous: ${prev:-none})"
 }
 
-# ---- a pod (named gate-*: spend.sh's gate class), terminated however this ends ----
-PODS=${PODS:-/data/nwc-pods} pn=gate-mr$$ rented=
+# ---- a pod (spend.sh's general class, named mr<pid>: not nwc-gate*, the gates' own), terminated however this ends ----
+# (it ran in the gate class, its approval unnamed: as main moved it rented at the next batch gate's start, its pod and its
+# 5-minute ledger line each counted against the gate cap, and the gate got no pod - 3033938a's batch, 07:45)
+PODS=${PODS:-/data/nwc-pods} pn=mr$$ rented=
 podsdown() { [ -n "$rented" ] && sh "$PODS/terminate.sh" "$pn" > /dev/null 2>&1; rented=; }
 trap podsdown EXIT
 trap 'podsdown; exit 1' INT TERM
 if [ "${MAINREPORT_POD:-1}" != 0 ] && [ -f "$PODS/deploy.sh" ]; then
     for tr in "NVIDIA RTX PRO 4000 Blackwell|0.60" "NVIDIA RTX PRO 4500 Blackwell|0.75"; do
-        sh "$PODS/spend.sh" "${tr##*|}" gate >> "$d/pod.log" 2>&1 || continue
+        sh "$PODS/spend.sh" "${tr##*|}" general "$pn" >> "$d/pod.log" 2>&1 || continue
         sh "$PODS/deploy.sh" "$pn" "${tr%|*}" 2>&1 | grep -v -i "key" >> "$d/pod.log"
         [ -f "$PODS/$pn/create.json" ] && grep -q '"id"' "$PODS/$pn/create.json" && { rented=1; break; }
         echo "mainreport: no ${tr%|*} to rent" >> "$d/pod.log"
@@ -97,7 +99,8 @@ if [ -n "$rented" ]; then
 fi
 
 # ---- gpu0 the gates' way (scripts/intgate-host.sh): its lock taken only while no gate run owns it, then held for the report ----
-LOCK=/tmp/intgate-gpu0.lock
+LOCK=/tmp/intgate-gpu0.lock   # (the gate queue's GPU: its lock is its own, scripts/gateq.sh)
+grep -qsw gpu0 "${GATEQ:-/data/nwc-gateq}/gpus" && LOCK=/tmp/intgate-q-gpu0.lock
 exec 9> "$LOCK"
 end=$(($(date +%s) + 7200))
 while :; do

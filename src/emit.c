@@ -2,6 +2,7 @@
    (a __global__ per kernel). Every expression node is one statement, placed in the innermost loop it depends on. */
 #include <math.h>
 #include <stdarg.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -99,10 +100,15 @@ static const char mxq_src[] = {
     , 0};
 
 static const char cpu_gemm_prelude[];
+static const char *ctype(nt_dtype dt);
+/* a store's conversion, %svalue%s with stend: a bf16 slot's nwc_stbf(value) (nearest even, mxq.inc), else a cast to the slot's type */
+static const char *stcast(nt_dtype dt), *stend(nt_dtype dt);
 static const char *ctype(nt_dtype dt)
 {
     return dt == NT_F32 ? "float" : dt == NT_I32 ? "int32_t" : (int)dt == ST_BF16 ? "uint16_t" : "uint8_t";
 }
+static const char *stcast(nt_dtype dt) { return (int)dt == ST_BF16 ? "nwc_stbf(" : dt == NT_F32 ? "(float)" : dt == NT_I32 ? "(int32_t)" : "(uint8_t)"; }
+static const char *stend(nt_dtype dt) { return (int)dt == ST_BF16 ? ")" : ""; }
 /* ---- shapes as arguments ----
    A GPU map's sizes, strides and counts, and its expressions' constants, are printed as markers \001<type><hex>\002 that the
    build turns into kernel parameters (jit.c klift): kernels that differ only in their shapes are then one text, compiled
@@ -391,6 +397,7 @@ static void lv_place(lv *L)
 }
 static void lv_free(lv *L) { free(L->lvl), free(L->varlvl); }
 
+static int cmp_int_ks(const void *a, const void *b) { return (*(const int *)a > *(const int *)b) - (*(const int *)a < *(const int *)b); }
 /* the slots a kernel reads or writes, ascending */
 static int kslots(const jprog *p, const kern *k, int *s)
 {
@@ -399,21 +406,28 @@ static int kslots(const jprog *p, const kern *k, int *s)
         memcpy(s, k->hsl, sizeof *s * (size_t)n);
         return n;
     }
-    char *u = calloc((size_t)p->nslot, 1);
-    u[k->out] = 1;
-    for (int j = 0; j < k->nxo; j++) u[k->xo[j]] = 1;
-    if (k->kind == K_MX4 || (k->kind == K_CONV && k->aux >= 0)) u[k->aux] = 1;
-    if (k->kind == K_CONV && k->q2) u[k->q2 - 1] = 1;
-    if (k->part) u[k->part - 1] = 1;
+    /* (the kernel's own slots gathered, sorted and made unique: not a mark per slot of the program - with ~4600 kernels
+       and the planner asking again for each of its mixes, that scan was 57 % of a dry winding train's first step) */
+    int m = 0, cap = 8 + k->nxo + k->p.n, sm[256], *t = cap <= 256 ? sm : malloc(sizeof *t * (size_t)cap);
+    t[m++] = k->out;
+    for (int j = 0; j < k->nxo; j++) t[m++] = k->xo[j];
+    if (k->kind == K_MX4 || (k->kind == K_CONV && k->aux >= 0)) t[m++] = k->aux;
+    if (k->kind == K_CONV && k->q2) t[m++] = k->q2 - 1;
+    if (k->part) t[m++] = k->part - 1;
     for (int e = 0; e < k->p.n; e++)
-        if (k->p.x[e].k == X_LOAD) u[k->p.x[e].a] = 1;
+        if (k->p.x[e].k == X_LOAD) t[m++] = k->p.x[e].a;
+    if (m > 48) qsort(t, (size_t)m, sizeof *t, cmp_int_ks);
+    else
+        for (int i = 1; i < m; i++)   /* (insertion: a kernel's few dozen) */
+            for (int j = i; j > 0 && t[j - 1] > t[j]; j--) { const int x = t[j]; t[j] = t[j - 1], t[j - 1] = x; }
     int n = 0;
-    for (int i = 0; i < p->nslot; i++)
-        if (u[i]) {
+    for (int i = 0; i < m; i++)
+        if (!i || t[i] != t[i - 1]) {
             if (n == NWC_KSLOTS) nwc_fail("a kernel (kind %d, %d expressions, %d extra outputs) touches over %d buffers", k->kind, k->p.n, k->nxo, NWC_KSLOTS);
-            s[n++] = i;
+            s[n++] = t[i];
         }
-    free(u);
+    if (t != sm) free(t);
+    (void)p;
     return n;
 }
 
@@ -786,10 +800,10 @@ static void emit_c_kernel(sbuf *b, const jprog *p, int ki)
             }
         acc_add(b, k, k->root, ind);
         while (ind > ind0) ind -= 4, sb(b, "%*s}\n", ind, "");
-        sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = (%s)acc;\n", ctype(p->slot[k->out].dt));
+        sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = %sacc%s;\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
     } else {
-        sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->out].dt), k->root);
-        for (int j = 0; j < k->nxo; j++) sb(b, "%*sb%d[", ind, "", k->xo[j]), out_index(b, k), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->xo[j]].dt), k->xr[j]);
+        sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = %st%d%s;\n", stcast(p->slot[k->out].dt), k->root, stend(p->slot[k->out].dt));
+        for (int j = 0; j < k->nxo; j++) sb(b, "%*sb%d[", ind, "", k->xo[j]), out_index(b, k), sb(b, "] = %st%d%s;\n", stcast(p->slot[k->xo[j]].dt), k->xr[j], stend(p->slot[k->xo[j]].dt));
     }
     while (ind > 8) ind -= 4, sb(b, "%*s}\n", ind, "");
     sb(b, "    }\n}\n");
@@ -1237,8 +1251,8 @@ static void emit_tmap(sbuf *b, const jprog *p, const kern *k, int vo, int vi)
             sub_cut = cut;
             emit_sub(b, k, k->root, 16);
             sub_cut = -1;
-            sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->out].dt), k->root);
-        } else sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = (%s)tl[tx][j];\n", ctype(p->slot[k->out].dt));
+            sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = %st%d%s;\n", stcast(p->slot[k->out].dt), k->root, stend(p->slot[k->out].dt));
+        } else sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = %stl[tx][j]%s;\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
         sb(b, "            }\n        }\n        __syncthreads();\n");
     }
     sb(b, "    }\n}\n");
@@ -1628,7 +1642,7 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             sb(b, "        {\n            %s a = sh[%d][threadIdx.x * G];\n", aty, r);
             sb(b, "            for (int i = 1; i < J * G; i++) { const %s u = sh[%d][i / G * TF + threadIdx.x * G + i %% G]; %s }\n", aty, r, cmb);
             if (part) sb(b, "            ((volatile float *)b%d)[T + ((int64_t)%d * T + threadIdx.x) * gridDim.x + blockIdx.x] = a;\n", k->part - 1, r);
-            else sb(b, "            b%d[", outs[r]), out_index(b, k), sb(b, "] = (%s)a;\n", ctype(p->slot[outs[r]].dt));
+            else sb(b, "            b%d[", outs[r]), out_index(b, k), sb(b, "] = %sa%s;\n", stcast(p->slot[outs[r]].dt), stend(p->slot[outs[r]].dt));
             sb(b, "        }\n");
         }
         sb(b, "    }\n");
@@ -1655,7 +1669,7 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         for (int r = 0; r < NR; r++) {
             sb(b, "        {\n            %s a = sh[%d][threadIdx.x];\n", aty, r);
             sb(b, "            for (int i = 1; i < 256 / T; i++) { const %s u = sh[%d][i * T + threadIdx.x]; %s }\n", aty, r, cmb);
-            sb(b, "            b%d[", outs[r]), out_index(b, k), sb(b, "] = (%s)a;\n        }\n", ctype(p->slot[outs[r]].dt));
+            sb(b, "            b%d[", outs[r]), out_index(b, k), sb(b, "] = %sa%s;\n        }\n", stcast(p->slot[outs[r]].dt), stend(p->slot[outs[r]].dt));
         }
         sb(b, "    }\n}\n");
         lv_free(&L);
@@ -1693,9 +1707,9 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             sb(b, "            __syncthreads();\n            sh[threadIdx.x] = a;\n            __syncthreads();\n");
             sb(b, "            for (int s = 128; s > 0; s >>= 1) {\n                if ((int)threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];\n"
                   "                __syncthreads();\n            }\n");
-            sb(b, "            if (threadIdx.x == 0) b%d[", k->out), out_index(b, k), sb(b, "] = (%s)sh[0];\n        }\n", ctype(p->slot[k->out].dt));
+            sb(b, "            if (threadIdx.x == 0) b%d[", k->out), out_index(b, k), sb(b, "] = %ssh[0]%s;\n        }\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
         } else if (S > 1) sb(b, "        if (threadIdx.x == 0) atomicAdd(&b%d[", k->out), out_index(b, k), sb(b, "], (%s)sh[0]);\n", ctype(p->slot[k->out].dt));
-        else sb(b, "        if (threadIdx.x == 0) b%d[", k->out), out_index(b, k), sb(b, "] = (%s)sh[0];\n", ctype(p->slot[k->out].dt));
+        else sb(b, "        if (threadIdx.x == 0) b%d[", k->out), out_index(b, k), sb(b, "] = %ssh[0]%s;\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
         sb(b, "        __syncthreads();\n    }\n}\n");
         lv_free(&L);
         return;
@@ -1738,11 +1752,11 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             sb(b, "        if (last && w == 0 && p < %s) {\n            __threadfence();\n            float a = 0;\n", num('l', total));
             sb(b, "            for (int j = 0; j < %d; j++) a += ((volatile float *)b%d)[%s + (int64_t)p * %d + j];\n", S, ps, num('l', total), S);
             unravel32(b, 0, k->rank, k->shape, "p", 12);
-            sb(b, "            b%d[", k->out), out_index(b, k), sb(b, "] = (%s)a;\n        }\n", ctype(p->slot[k->out].dt));
+            sb(b, "            b%d[", k->out), out_index(b, k), sb(b, "] = %sa%s;\n        }\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
         } else {
             sb(b, "            }\n            if (p < %s) {\n", num('l', total));
             unravel32(b, 0, k->rank, k->shape, "p", 16);
-            sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = (%s)acc;\n            }\n        }\n", ctype(p->slot[k->out].dt));
+            sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = %sacc%s;\n            }\n        }\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
         }
         sb(b, "        __syncthreads();\n    }\n}\n");
         lv_free(&L);
@@ -1773,7 +1787,7 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         sb(b, "        }\n        for (int o = 16; o > 0; o >>= 1) {\n            const %s u = __shfl_xor_sync(0xffffffffu, acc, o);\n", aty);
         if (k->redop == R_SUM) sb(b, "            acc += u;\n");
         else sb(b, "            acc = u > acc ? u : acc;\n");
-        sb(b, "        }\n        if (lane == 0) b%d[", k->out), out_index(b, k), sb(b, "] = (%s)acc;\n", ctype(p->slot[k->out].dt));
+        sb(b, "        }\n        if (lane == 0) b%d[", k->out), out_index(b, k), sb(b, "] = %sacc%s;\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
         sb(b, "    }\n}\n");
         lv_free(&L);
         return;
@@ -1793,15 +1807,15 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             unravel_i32(b, k, total, f32, 16);
             emit_level(b, &L, 1, 16);
             sb(b, "                r%d = t%d;\n                o%d = ", u, k->root, u), out_index_flat(b, k, "p", f32 < 0 ? total : -1), sb(b, ";\n");
-            for (int j = 0; j < k->nxo; j++) sb(b, "                b%d[o%d] = (%s)t%d;\n", k->xo[j], u, ctype(p->slot[k->xo[j]].dt), k->xr[j]);
+            for (int j = 0; j < k->nxo; j++) sb(b, "                b%d[o%d] = %st%d%s;\n", k->xo[j], u, stcast(p->slot[k->xo[j]].dt), k->xr[j], stend(p->slot[k->xo[j]].dt));
             sb(b, "            }\n");
         }
-        for (int u = 0; u < 4; u++) sb(b, "            b%d[o%d] = (%s)r%d;\n", k->out, u, ctype(p->slot[k->out].dt), u);
+        for (int u = 0; u < 4; u++) sb(b, "            b%d[o%d] = %sr%d%s;\n", k->out, u, stcast(p->slot[k->out].dt), u, stend(p->slot[k->out].dt));
         sb(b, "        } else\n            for (int p = p0; p < %s; p += st) {\n", num('i', total));
         unravel_i32(b, k, total, f32, 16);
         emit_level(b, &L, 1, 16);
-        for (int j = 0; j < k->nxo; j++) sb(b, "                b%d[", k->xo[j]), out_index_flat(b, k, "p", f32 < 0 ? total : -1), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->xo[j]].dt), k->xr[j]);
-        sb(b, "                b%d[", k->out), out_index_flat(b, k, "p", f32 < 0 ? total : -1), sb(b, "] = (%s)t%d;\n            }\n    }\n}\n", ctype(p->slot[k->out].dt), k->root);
+        for (int j = 0; j < k->nxo; j++) sb(b, "                b%d[", k->xo[j]), out_index_flat(b, k, "p", f32 < 0 ? total : -1), sb(b, "] = %st%d%s;\n", stcast(p->slot[k->xo[j]].dt), k->xr[j], stend(p->slot[k->xo[j]].dt));
+        sb(b, "                b%d[", k->out), out_index_flat(b, k, "p", f32 < 0 ? total : -1), sb(b, "] = %st%d%s;\n            }\n    }\n}\n", stcast(p->slot[k->out].dt), k->root, stend(p->slot[k->out].dt));
         lv_free(&L);
         return;
     }
@@ -1856,10 +1870,10 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             }
         acc_add(b, k, k->root, ind);
         while (ind > 8) ind -= 4, sb(b, "%*s}\n", ind, "");
-        sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = (%s)acc;\n", ctype(p->slot[k->out].dt));
+        sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = %sacc%s;\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
     } else {
-        sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->out].dt), k->root);
-        for (int j = 0; j < k->nxo; j++) sb(b, "%*sb%d[", ind, "", k->xo[j]), out_index(b, k), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->xo[j]].dt), k->xr[j]);
+        sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = %st%d%s;\n", stcast(p->slot[k->out].dt), k->root, stend(p->slot[k->out].dt));
+        for (int j = 0; j < k->nxo; j++) sb(b, "%*sb%d[", ind, "", k->xo[j]), out_index(b, k), sb(b, "] = %st%d%s;\n", stcast(p->slot[k->xo[j]].dt), k->xr[j], stend(p->slot[k->xo[j]].dt));
     }
     sb(b, "    }\n}\n");
     lv_free(&L);
@@ -2236,6 +2250,10 @@ typedef struct {
     int vec;                                              /* a plain f32 load read 4 elements a float4 (pipelined bf16 GEMM): 4 along k
                                                              (ord 1: elements 4 g .. 4 g + 3 at kk .. kk + 3), or 8 = 4 rows x 2 k
                                                              (ord 0: element 8 g + 2 r + h at row rr + r, kk + h) */
+    int bfv;                                              /* (vec of a bf16 slot: a register holds its 32-bit word of two values,
+                                                             decoded where it is stored (ld_r), so the load's first use stays
+                                                             after the tile's mma: decoded at the load, own SASS waited for it there,
+                                                             winding's fc1 1.8x slower) */
     const char *rv, *row0, *tag;
     int64_t rext;
     char *u, *lv, *it, *fr, *sp;   /* reached, level (0 pre, 1 per k step, 2 per element), computed per k step, frontier,
@@ -2317,7 +2335,7 @@ static int ld_ra(ldra *R, int e)
 static void ld_init(ldop *o, const kern *k, int root, int rows, int bk, int ord, int nthr, int rvi, const char *rv, const char *row0,
                     int64_t rext, const char *tag)
 {
-    *o = (ldop){k, root, rows, bk, ord, nthr, 0, -1, -1, 0, 0, 0, 0, rv, row0, tag, rext, nullptr, nullptr, nullptr, nullptr, nullptr};
+    *o = (ldop){k, root, rows, bk, ord, nthr, 0, -1, -1, 0, 0, 0, 0, 0, rv, row0, tag, rext, nullptr, nullptr, nullptr, nullptr, nullptr};
     const int per = rows * bk / nthr;
     if (rows * bk % nthr || per > 32) return;
     /* fresh variables per BK, so nodes hash-consed with the bounds of one tile size never meet another's */
@@ -2326,7 +2344,10 @@ static void ld_init(ldop *o, const kern *k, int root, int rows, int bk, int ord,
     xpool *p = (xpool *)&k->p;
     const int vh = 4 + 2 * lg, vk = vh + 1;
     p->vext[vh] = (k->gk + bk - 1) / bk, p->vext[vk] = bk;
-    const int lit = !ord && nthr == rows;
+    /* (not for a plain load of a bf16 slot: a 2-byte load a row a thread, winding's fc1 weight gradient 3.9 -> 10 ms with its
+       input bf16; its rows four a vector instead, ld_vec) */
+    const xn *rx = &k->p.x[root];
+    const int lit = !ord && nthr == rows && !(rx->k == X_LOAD && (int)k->p.prog->slot[rx->a].dt == ST_BF16);
     int r = x_subst(p, root, 3, x_bin(p, B_ADD, x_bin(p, B_MUL, x_var(p, vh), x_ci(p, bk)), x_var(p, vk)));
     {
         const int n1 = p->n;
@@ -2394,6 +2415,15 @@ static void ld_free(ldop *o) { free(o->u), free(o->lv), free(o->it), free(o->fr)
 
 static const char *ld_ty(const xn *x) { return x->ty == TY_F ? "float" : x->lo >= INT32_MIN && x->hi <= INT32_MAX ? "int" : "int64_t"; }
 
+/* element j's value as its register holds it: a bf16 word's half (bfv: ord 1 element 4 g + i in word i / 2, half i % 2; ord 0
+   element 8 g + 2 i + h in word i / 2, half i % 2), else the float */
+static const char *ld_r(char *s, size_t n, const ldop *o, int j)
+{
+    if (!o->bfv) snprintf(s, n, "r%s_%d", o->tag, j);
+    else snprintf(s, n, (o->vec == 4 ? j & 1 : (j >> 1) & 1) ? "__uint_as_float(__float_as_uint(r%s_%d) & 0xffff0000u)" : "__uint_as_float(__float_as_uint(r%s_%d) << 16)",
+                  o->tag, j);
+    return s;
+}
 static void ld_rk(sbuf *b, const ldop *o, int j, int ind)
 {
     if (o->vec == 4) {
@@ -2483,7 +2513,7 @@ static void ld_loop(sbuf *b, const ldop *o, const char *store, int jst)
         sb(b, "        {\n");
         ld_rk(b, o, j, 12);
         sb(b, "            const int64_t %s = %s + rr, v3 = k0 + kk, v%d = kk;\n            %s;\n", o->rv, o->row0, o->vk,
-           o->vec ? "float4 q4 = make_float4(0.f, 0.f, 0.f, 0.f)" : "float val = 0.0f");
+           o->bfv ? "uint2 u4 = make_uint2(0u, 0u)" : o->vec ? "float4 q4 = make_float4(0.f, 0.f, 0.f, 0.f)" : "float val = 0.0f");
         if (ld_bits(o)) sb(b, "            if ((ok%s & %uu) && v3 < kend) {\n", o->tag, 1u << j);
         else sb(b, "            if (%s < %lldll && v3 < kend) {\n", o->rv, (long long)o->rext);
         for (int e = 0; e < o->n; e++)
@@ -2505,9 +2535,14 @@ static void ld_loop(sbuf *b, const ldop *o, const char *store, int jst)
         }
         if (o->vec) {
             const xn *l = &k->p.x[o->root];
-            sb(b, "                q4 = *(const float4 *)&b%d[t%d];\n            }\n", l->a, l->b);
             static const char *const qc[4] = {"x", "y", "z", "w"};
-            for (int i = 0; i < 4; i++) sb(b, "            r%s_%d = q4.%s;\n", o->tag, o->vec == 4 ? j + i : j + 2 * i, qc[i]);
+            if (o->bfv) {
+                sb(b, "                u4 = *(const uint2 *)&b%d[t%d];\n            }\n", l->a, l->b);
+                for (int i = 0; i < 4; i++) sb(b, "            r%s_%d = __uint_as_float(u4.%s);\n", o->tag, o->vec == 4 ? j + i : j + 2 * i, qc[i / 2]);
+            } else {
+                sb(b, "                q4 = *(const float4 *)&b%d[t%d];\n            }\n", l->a, l->b);
+                for (int i = 0; i < 4; i++) sb(b, "            r%s_%d = q4.%s;\n", o->tag, o->vec == 4 ? j + i : j + 2 * i, qc[i]);
+            }
             sb(b, "        }\n");
             continue;
         }
@@ -2527,17 +2562,42 @@ static void ld_store2(sbuf *b, const ldop *o, const char *dst, int row)
         for (int j = 0; j < o->cnt; j += 8) {
             sb(b, "        {\n");
             ld_rk(b, o, j, 12);
-            for (int i = 0; i < 4; i++)
-                sb(b, "            uint32_t u%d; asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(u%d) : \"f\"(r%s_%d), \"f\"(r%s_%d));\n", i, i, o->tag,
-                   j + 2 * i + 1, o->tag, j + 2 * i);
+            for (int i = 0; i < 4; i++) {
+                char r0[96], r1[96];
+                sb(b, "            uint32_t u%d; asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(u%d) : \"f\"(%s), \"f\"(%s));\n", i, i,
+                   ld_r(r1, sizeof r1, o, j + 2 * i + 1), ld_r(r0, sizeof r0, o, j + 2 * i));
+            }
             sb(b, "            *(uint4 *)&%s[rr][kk] = make_uint4(u0, u1, u2, u3);\n        }\n", dst);
+        }
+        return;
+    }
+    /* (a vec 4 operand: a thread's four consecutive k an 8-byte store where the row's start allows: ptxas joined the 32-bit
+       ones itself, own SASS did not - dinovol_vit's bf16 GEMMs, 24 STS a k step for ptxas's 16. NWC_GEMM_ST4=0: 32-bit) */
+    if (o->vec == 4 && o->cnt % 4 == 0 && row % 4 == 0 && !(getenv("NWC_GEMM_ST4") && !atoi(getenv("NWC_GEMM_ST4")))) {
+        for (int j = 0; j < o->cnt; j += 4) {
+            sb(b, "        {\n");
+            ld_rk(b, o, j, 12);
+            for (int i = 0; i < 2; i++) {
+                char r0[96], r1[96];
+                if (o->bfv) /* (the pair one word as loaded) */
+                    sb(b, "            const uint32_t u%d = __float_as_uint(r%s_%d);\n", i, o->tag, j + 2 * i);
+                else
+                    sb(b, "            uint32_t u%d; asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(u%d) : \"f\"(%s), \"f\"(%s));\n", i, i,
+                       ld_r(r1, sizeof r1, o, j + 2 * i + 1), ld_r(r0, sizeof r0, o, j + 2 * i));
+            }
+            sb(b, "            *(uint2 *)&%s[rr][kk] = make_uint2(u0, u1);\n        }\n", dst);
         }
         return;
     }
     for (int j = 0; j < o->cnt; j += 2) {
         sb(b, "        {\n");
         ld_rk(b, o, j, 12);
-        sb(b, "            uint32_t u; asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(u) : \"f\"(r%s_%d), \"f\"(r%s_%d));\n", o->tag, j + 1, o->tag, j);
+        char r0[96], r1[96];
+        if (o->bfv && o->vec == 4)   /* (the pair one word as loaded) */
+            sb(b, "            const uint32_t u = __float_as_uint(r%s_%d);\n", o->tag, j);
+        else
+            sb(b, "            uint32_t u; asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(u) : \"f\"(%s), \"f\"(%s));\n", ld_r(r1, sizeof r1, o, j + 1),
+               ld_r(r0, sizeof r0, o, j));
         sb(b, "            *(uint32_t *)&%s[rr][kk] = u;\n        }\n", dst);
     }
 }
@@ -2550,8 +2610,9 @@ static void ld_store_mx(sbuf *b, const ldop *o, const char *dst, const char *sc,
     for (int j = 0; j < o->cnt; j += 4) {
         sb(b, "        {\n");
         ld_rk(b, o, j, 12);
-        sb(b, "            float x0 = nwc_mx_ftz(r%s_%d), x1 = nwc_mx_ftz(r%s_%d), x2 = nwc_mx_ftz(r%s_%d), x3 = nwc_mx_ftz(r%s_%d);\n", o->tag, j, o->tag,
-           j + 1, o->tag, j + 2, o->tag, j + 3);
+        char r0[96], r1[96], r2[96], r3[96];
+        sb(b, "            float x0 = nwc_mx_ftz(%s), x1 = nwc_mx_ftz(%s), x2 = nwc_mx_ftz(%s), x3 = nwc_mx_ftz(%s);\n", ld_r(r0, sizeof r0, o, j),
+           ld_r(r1, sizeof r1, o, j + 1), ld_r(r2, sizeof r2, o, j + 2), ld_r(r3, sizeof r3, o, j + 3));
         sb(b, "            uint32_t am = max(max(nwc_bits(x0) & 0x7fffffffu, nwc_bits(x1) & 0x7fffffffu), max(nwc_bits(x2) & 0x7fffffffu, nwc_bits(x3) & 0x7fffffffu));\n");
         sb(b, "            am = max(am, __shfl_xor_sync(0xffffffffu, am, 1)); am = max(am, __shfl_xor_sync(0xffffffffu, am, 2)); am = max(am, __shfl_xor_sync(0xffffffffu, am, 4));\n");
         sb(b, "            const int qe = nwc_mx_e(am, %d);\n            const float qm = nwc_float((uint32_t)(127 - qe) << 23);\n", f4);
@@ -2569,7 +2630,8 @@ static void ld_f(sbuf *b, const ldop *o, const char *f)
     for (int j = 0; j < o->cnt; j++) {
         sb(b, "        {\n");
         ld_rk(b, o, j, 12);
-        sb(b, "            %s[rr][kk] = r%s_%d;\n        }\n", f, o->tag, j);
+        char r0[96];
+        sb(b, "            %s[rr][kk] = %s;\n        }\n", f, ld_r(r0, sizeof r0, o, j));
     }
 }
 static void ld_q(sbuf *b, int rows, int nthr, const char *f, const char *dst, const char *sc, int f4)
@@ -2650,7 +2712,7 @@ static int vgrp(const xpool *p, int e, int d, int64_t *c, int64_t *g)
         return 0;
     }
 }
-/* the vector width an operand's loads take (ldop vec): its root a plain load of an f32 buffer whose index, over 4 consecutive
+/* the vector width an operand's loads take (ldop vec): its root a plain load of an f32 or bf16 buffer whose index, over 4 consecutive
    values of k (order 1) or of the row (order 0) from a multiple of 4, is 4 consecutive 16-byte-aligned elements (vgrp); else
    0. NWC_GEMM_VEC=0: none */
 static int ld_vec(const kern *k, const ldop *o, int root, int rvi, int64_t rext)
@@ -2660,7 +2722,8 @@ static int ld_vec(const kern *k, const ldop *o, int root, int rvi, int64_t rext)
        encoder's 13829-row GEMMs loaded A a float at a time) */
     if ((e && !strcmp(e, "0")) || o->lit || !o->cnt || o->bk % 4 || (!o->ord && rext % 4) || o->rows % 4) return 0;
     const xn *l = &k->p.x[root];
-    if (l->k != X_LOAD || k->p.prog->slot[l->a].dt != NT_F32 || k->p.prog->slot[l->a].cl) return 0;
+    if (l->k != X_LOAD || (k->p.prog->slot[l->a].dt != NT_F32 && (int)k->p.prog->slot[l->a].dt != ST_BF16) || k->p.prog->slot[l->a].cl)
+        return 0;   /* (bf16: 4 values an 8-byte load, lower.c gemm_bf16_store's operands) */
     const int w = o->ord ? 4 : 8, d = o->ord ? 3 : rvi;
     if (o->cnt % w || (o->rows * o->bk / w) % o->nthr) return 0;
     if (o->ord && k->gk % 4) return 0;
@@ -2878,6 +2941,35 @@ static void gemm_store(sbuf *b, const kern *k, const gcfg *c, const char *stor, 
     }
     sb(b, "    }\n");
 }
+/* a paired GEMM's epilogue (kern gpair, lower.c find_gpairs): the accumulators v (column e2, even) and vb (e2 + 1) are the
+   original product's columns e2 / 2 and e2 / 2 + gpair; the stored value oex of them (its loads epi / epi2) at column v2 = e2 / 2 */
+static char *gpair_text(const kern *k, int ind)
+{
+    char *s = nwc_cu_sub(k, k->oex, ind), tok[2][64];
+    const int tl[2] = {nwc_cu_load_text(tok[0], sizeof tok[0], k->p.prog, k->out, k->p.x[k->epi].b),
+                       nwc_cu_load_text(tok[1], sizeof tok[1], k->p.prog, k->out, k->p.x[k->epi2].b)};
+    sbuf o = {0};
+    sb(&o, "%s", "");
+    for (const char *q = s; *q;) {
+        int hit = 0;
+        for (int j = 0; j < 2 && !hit; j++)
+            if (tl[j] > 0 && !strncmp(q, tok[j], (size_t)tl[j]) && (q == s || !(isalnum((unsigned char)q[-1]) || q[-1] == '_'))) sb(&o, j ? "ev2" : "ev"), q += tl[j], hit = 1;
+        if (!hit) sb(&o, "%c", *q++);
+    }
+    free(s);
+    return o.s;
+}
+static void gemm_store_pair(sbuf *b, const kern *k, const char *stor, const char *e1, const char *e2, const char *v, const char *vb)
+{
+    sb(b, "    {\n        const int64_t v1 = %s, v2 = (%s) / 2;\n", e1, e2);
+    sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n            float zv;\n            {\n", (long long)k->gm, (long long)k->gpair);
+    char *ot = gpair_text(k, 16);
+    sb(b, "                const float ev = %s, ev2 = %s;\n%s                zv = t%d;\n            }\n", v, vb, ot, k->oex);
+    free(ot);
+    emit_sub(b, k, k->gout, 12);
+    sb(b, stor, k->out, k->gout, "zv");
+    sb(b, "        }\n    }\n");
+}
 /* an operand read straight from its slot (tc5_direct): element (v0, row, k) at c0 + bs v0 + ld row + k of slot s, f32 or bf16 */
 typedef struct { int s, bf; int64_t c0, bs, ld; } t5dir;
 /* e as a sum of integer multiples of variables 0..3 and a constant (co[v], *c); 0 if it is not one */
@@ -3070,7 +3162,9 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     char pstor[160];
     snprintf(pstor, sizeof pstor, "            b%d[%lldll + (bz %%%% %d) * %lldll + t%%d] = %%s;\n", k->part - 1,
              (long long)gemm_ct(k), c->split, (long long)p->slot[k->out].numel);
-    const char *stor = dsplit ? pstor : c->split > 1 ? "            atomicAdd(&b%d[t%d], %s);\n" : "            b%d[t%d] = %s;\n";
+    const int obf = (int)p->slot[k->out].dt == ST_BF16;   /* (lower.c gemm_bf16_store, NWC_BF16_STORE_MLP: rounded as a map's store) */
+    if (obf && !dsplit && c->split > 1) nwc_fail("GEMM kernel %d: a bf16 output split without partials", ki);
+    const char *stor = dsplit ? pstor : c->split > 1 ? "            atomicAdd(&b%d[t%d], %s);\n" : obf ? "            b%d[t%d] = nwc_stbf(%s);\n" : "            b%d[t%d] = %s;\n";
     if (c->prec == GP_F32) {
         const int TM = c->tm, TN = c->tn, RY = BM / TM, RX = BN / TN, NT = RY * RX;
         sb(b, "    __shared__ __align__(16) float As[%d][%d];\n    __shared__ __align__(16) float Bs[%d][%d];\n", BK, BM + 4, BK, BN + 4);
@@ -3116,7 +3210,11 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                 char e1[96], e2[96], v[24];
                 snprintf(e1, sizeof e1, "m0 + tr * %d + %d", TM, i), snprintf(e2, sizeof e2, "n0 + tc * %d + %d", TN, j);
                 snprintf(v, sizeof v, "c%d_%d", i, j);
-                gemm_store(b, k, c, stor, e1, e2, v, dsplit);
+                if (k->gpair) {   /* (TN even: columns j, j + 1 a thread's) */
+                    char vb[24];
+                    snprintf(vb, sizeof vb, "c%d_%d", i, j + 1);
+                    if (!(j & 1)) gemm_store_pair(b, k, stor, e1, e2, v, vb);
+                } else gemm_store(b, k, c, stor, e1, e2, v, dsplit);
             }
         sb(b, "}\n");
         return;
@@ -3142,7 +3240,11 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                     char e1[96], e2[96], v[24];
                     snprintf(e1, sizeof e1, "m0 + wm + %d + g + %d", i * 16, q >= 2 ? 8 : 0), snprintf(e2, sizeof e2, "n0 + wn + %d + 2 * t + %d", j * 8, q & 1);
                     snprintf(v, sizeof v, "d%d_%d_%d", i, j, q);
-                    gemm_store(b, k, c, stor, e1, e2, v, dsplit);
+                    if (k->gpair) {   /* (q, q + 1: columns 2 t, 2 t + 1) */
+                        char vb[24];
+                        snprintf(vb, sizeof vb, "d%d_%d_%d", i, j, q + 1);
+                        if (!(q & 1)) gemm_store_pair(b, k, stor, e1, e2, v, vb);
+                    } else gemm_store(b, k, c, stor, e1, e2, v, dsplit);
                 }
         sb(b, "}\n");
         return;
@@ -3155,6 +3257,7 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     const char *ep = getenv("NWC_GEMM_PIPE");
     const int pipe = bf && la.cnt && lb.cnt && la.cnt % 2 == 0 && lb.cnt % 2 == 0 && !(ep && !strcmp(ep, "0"));
     if (pipe) la.vec = ld_vec(k, &la, k->ga, 1, k->gm), lb.vec = ld_vec(k, &lb, k->gbx, 2, k->gn);
+    la.bfv = la.vec && (int)p->slot[k->p.x[k->ga].a].dt == ST_BF16, lb.bfv = lb.vec && (int)p->slot[k->p.x[k->gbx].a].dt == ST_BF16;
     /* (mx 2, e2m1: rounded to its grid, staged as the e4m3 codes of those values, on the e4m3 mma; kind::mxf4's k 64 not yet) */
     const int mx = pipe && BK == 32 && NTL % 2 == 0 && (la.vec == 4 || BM * 8 % (32 * NW) == 0) && (lb.vec == 4 || BN * 8 % (32 * NW) == 0) ? gemm_mx(k) : 0;
     if (!pipe && bf) sb(b, "    __shared__ uint16_t As[%d][%d], Bs[%d][%d];\n", BM, BK + pad, BN, BK + pad);
@@ -3276,7 +3379,11 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                 char e1[96], e2[96], v[24];
                 snprintf(e1, sizeof e1, "m0 + wm + %d + g + %d", i * 16, q >= 2 ? 8 : 0), snprintf(e2, sizeof e2, "n0 + wn + %d + 2 * t + %d", j * 8, q & 1);
                 snprintf(v, sizeof v, "d%d_%d_%d", i, j, q);
-                gemm_store(b, k, c, stor, e1, e2, v, dsplit);
+                if (k->gpair) {   /* (q, q + 1: columns 2 t, 2 t + 1) */
+                    char vb[24];
+                    snprintf(vb, sizeof vb, "d%d_%d_%d", i, j, q + 1);
+                    if (!(q & 1)) gemm_store_pair(b, k, stor, e1, e2, v, vb);
+                } else gemm_store(b, k, c, stor, e1, e2, v, dsplit);
             }
     sb(b, "}\n");
     unroll_note(b);
@@ -3305,7 +3412,7 @@ static void emit_cu_gemm_fin(sbuf *b, const jprog *p, int ki, const gcfg *c, con
        (long long)p->slot[k->out].numel, k->gout);
     sb(b, "    {\n        const int64_t v1 = w1, v2 = w2;\n");
     emit_sub(b, k, k->gout, 8);
-    sb(b, "        b%d[t%d] = a;\n    }\n}\n", k->out, k->gout);
+    sb(b, (int)p->slot[k->out].dt == ST_BF16 ? "        b%d[t%d] = nwc_stbf(a);\n    }\n}\n" : "        b%d[t%d] = a;\n    }\n}\n", k->out, k->gout);
 }
 int nwc_gemm_fin(const kern *k, const gcfg *c) { return c->split > 1 && k->part; }
 /* NWC_PERFLINT: a built GEMM's slower paths, as emit_cu_gemm_main takes them under its schedule */
@@ -3373,6 +3480,7 @@ static int tc5_cfg_ok(int bn, int np, int st)
 }
 static int ksplit(const kern *k, const gcfg *c, int sms)
 {
+    if (k->gpair) return 1;   /* (a paired epilogue stores the value itself, no partials) */
     int64_t blocks = ((k->gm + c->bm - 1) / c->bm) * ((k->gn + c->bn - 1) / c->bn) * k->gb;
     if (k->gsym) {   /* (the tiles it keeps: m0 < n0 + bn) */
         blocks = 0;
@@ -3401,8 +3509,8 @@ int nwc_gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int max)
         /* sm_100a / sm_103a: the tcgen05 tiles (128 x 64 / 128 / 256; 4 or 8 staging warps, 2 to 4 stages of 64 k within the shared
            memory); NWC_TC5=0 leaves them out, =1 has them alone */
         const char *e5 = getenv("NWC_TC5");
-        if (prec == GP_BF16 && !k->gsym && nwc_gpu_has(GPU_TC5) && e5 && !strcmp(e5, "1")) n = 0;
-        if (prec == GP_BF16 && !k->gsym && nwc_gpu_has(GPU_TC5) && !(e5 && !strcmp(e5, "0")))
+        if (prec == GP_BF16 && !k->gsym && !k->gpair && nwc_gpu_has(GPU_TC5) && e5 && !strcmp(e5, "1")) n = 0;
+        if (prec == GP_BF16 && !k->gsym && !k->gpair && nwc_gpu_has(GPU_TC5) && !(e5 && !strcmp(e5, "0")))
             for (int bn = 64; bn <= 256; bn *= 2)
                 for (int np = 4; np <= 8; np *= 2)
                     for (int st = 2; st <= 4 && n < max; st++)

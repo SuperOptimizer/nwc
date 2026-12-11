@@ -61,7 +61,7 @@ nt nt_full(nt_dtype, int rank, const int64_t *shape, double v);
 nt nt_arange(int64_t n);                                                   /* I32 [n]: 0 .. n-1 */
 nt nt_rand(int rank, const int64_t *shape, uint64_t seed);                 /* real uniform [0, 1), a pure function of seed and index */
 
-/* initialisers for parameters, on the host, from a seed */
+/* initialisers for parameters, on the host, from a seed: made when the value is first read (a checkpoint loaded over one skips it) */
 void nt_init_normal(nt p, double std, uint64_t seed);
 void nt_init_uniform(nt p, double lo, double hi, uint64_t seed);
 void nt_init_he(nt p, int64_t fan_in, uint64_t seed);                      /* normal, std sqrt(2 / fan_in) */
@@ -135,8 +135,15 @@ typedef struct {
     int recompute, offload;                             /* buffers recomputed / offloaded */
     double extra_s;                                     /* estimated cost of those, seconds a step */
     int kernels;                                        /* the program's kernels */
+    int compress;                                       /* buffers held as a bf16 copy across their gap (NWC_MEM_COMPRESS) */
+    double step_s;                                      /* estimated seconds of the program's kernels (roofline) */
 } nt_mem_info;
 nt_mem_info nt_mem_last(void);   /* the plan of the last program compiled */
+/* the chooser's remedies outside one program, from the last plan (a step at `batch` samples; 0: a volume, its tile): the parts to
+   run it in - micro-batches (batch / n samples each, the gradients accumulated) or tiles (1 / n the voxels) - where those fit the
+   budget unplanned at less estimated time than the plan's remedies (their launches and a pass over the parameters a part, against
+   extra_s); 1 when the plan fits as it is or splitting costs more; batch when nothing fits. NWC_MEM_SPLIT=n forces n */
+int nt_mem_split(int batch);
 
 /* ---- data parallel ---- */
 /* replicas of each step (default NWC_DEVICES, else 1; at most 8): a step is built at one replica's batch and runs once per
@@ -271,6 +278,9 @@ typedef struct {
     double noise_std;           /* additive gaussian */
 } nt_aug_cfg;
 nt nt_aug(nt x, nt labels, uint64_t seed, const nt_aug_cfg *cfg, nt *labels_out);
+/* point labels pts [N][P][3] (voxel coordinates d h w of x's [D][H][W] = S) moved as nt_aug moves x's voxels, with the same
+   seed and cfg (flips, permutation, rotation, zoom; not elastic) */
+nt nt_aug_points(nt pts, uint64_t seed, const nt_aug_cfg *cfg, const int64_t S[3]);
 
 typedef struct {
     int kind;   /* NT_SGD, NT_ADAMW, NT_MUON, NT_NORMUON */

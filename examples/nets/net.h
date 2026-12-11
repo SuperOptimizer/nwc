@@ -640,8 +640,9 @@ static int net_volume(net_cfg cfg, int argc, char **argv)
     return 0;
 }
 
-/* a training step's loss of the output Y of X (its gradients and the optimiser's step added) */
-static nt net_loss_step(const net_cfg *cfg, nt_opt *o, nt X, nt Y, int yr, const int64_t *ys, int64_t no, float *t, int32_t **lab, uint64_t *s)
+/* a training step's loss of the output Y of X (its gradients and the optimiser's step added; acc: the gradients summed into
+   those instead, k the micro-batch: 0 assigns) */
+static nt net_loss_step(const net_cfg *cfg, nt_opt *o, nt X, nt Y, int yr, const int64_t *ys, int64_t no, float *t, int32_t **lab, uint64_t *s, nt *acc, int k)
 {
     nt L;
     if (cfg->loss == 3) L = cfg->lossfn(Y, X);
@@ -662,9 +663,59 @@ static nt net_loss_step(const net_cfg *cfg, nt_opt *o, nt X, nt Y, int yr, const
     }
     nt *g = malloc((size_t)NP.ntr * sizeof *g);
     nt_grad(L, NP.ntr, NP.tr, g);
-    nt_opt_step(o, g);
+    if (acc)
+        for (int i = 0; i < NP.ntr; i++) nt_assign(acc[i], k ? nt_add(acc[i], g[i]) : g[i]);
+    else nt_opt_step(o, g);
     free(g);
     return L;
+}
+
+/* NET_MICRO=n|auto (training): the step's batch in n micro-batches, a program each, their gradients summed into persistent
+   accumulators and the optimiser's step a program of its own (the update program shares the step's arena, jit.c sharena);
+   auto: nt_mem_split's choice after the first step, which runs the whole batch planned (the chooser's remedies outside one
+   program: micro-batching where the plan's recompute / offload costs more than the parts' launches) */
+static nt *MICRO_ACC;
+static void micro_step(const net_cfg *cfg, nt_opt *o, float *x, int nm, float *t, int32_t **lab, uint64_t *s, float *l)
+{
+    if (!MICRO_ACC) {
+        MICRO_ACC = malloc((size_t)NP.ntr * sizeof *MICRO_ACC);
+        for (int i = 0; i < NP.ntr; i++) {
+            char nm_[48];
+            int64_t sh[NT_MAXDIM];
+            for (int d = 0; d < nt_rank(NP.tr[i]); d++) sh[d] = nt_dim(NP.tr[i], d);
+            snprintf(nm_, sizeof nm_, "net.micro_acc.%d", i);
+            MICRO_ACC[i] = nt_state(nm_, nt_rank(NP.tr[i]), sh);
+        }
+    }
+    int64_t in[NT_MAXDIM], n = 1;
+    for (int i = 0; i < cfg->rank; i++) in[i] = cfg->in[i];
+    in[0] /= nm;
+    for (int i = 0; i < cfg->rank; i++) n *= in[i];
+    float sum = 0;
+    for (int k = 0; k < nm; k++) {
+        nt_step_begin();
+        NP.k = 0;
+        nt X = nt_input_ref(NT_F32, cfg->rank, in, x + (size_t)k * (size_t)n), Y = net_forward(X, 1);
+        int64_t ys[NT_MAXDIM], no = nt_numel(Y);
+        const int yr = nt_rank(Y);
+        for (int i = 0; i < yr; i++) ys[i] = nt_dim(Y, i);
+        if (cfg->loss == 2 && !*lab) {   /* (the labels of the whole batch: drawn once, each micro-batch its slice) */
+            *lab = nt_host_alloc((size_t)(no * nm / ys[1]) * sizeof **lab);
+            for (int64_t i = 0; i < no * nm / ys[1]; i++) (*lab)[i] = (int32_t)(rng(s) % (uint64_t)ys[1]);
+        }
+        int32_t *lk = *lab ? *lab + (size_t)k * (size_t)(no / ys[1]) : nullptr;
+        float lv = 0;
+        nt_out(net_loss_step(cfg, o, X, Y, yr, ys, no, t + (size_t)k * (size_t)no, &lk, s, MICRO_ACC, k), &lv);
+        nt_step_end();
+        sum += lv;
+    }
+    nt_step_begin();
+    nt *g = malloc((size_t)NP.ntr * sizeof *g);
+    for (int i = 0; i < NP.ntr; i++) g[i] = nt_muls(MICRO_ACC[i], 1.0 / nm);   /* (the batch's mean: each micro-batch's loss a mean) */
+    nt_opt_step(o, g);
+    nt_step_end();
+    free(g);
+    *l = sum / nm;
 }
 
 int main(int argc, char **argv)
@@ -739,7 +790,7 @@ int main(int argc, char **argv)
                     plab[k++] = (int32_t)(pt[q] > 0 ? 1 % C : 0);
                 }
             }
-            nt_out(net_loss_step(&cfg, &o, X, Y, pyr, pys, pno, pt, &plab, &s), &pl);
+            nt_out(net_loss_step(&cfg, &o, X, Y, pyr, pys, pno, pt, &plab, &s, nullptr, 0), &pl);
             nt_step_end();
             if (!it) p0 = pl;
         }
@@ -751,6 +802,9 @@ int main(int argc, char **argv)
     /* NET_SAME=1 (inference): every step the same input, the output's largest difference to the first step's printed
        (repeatability: 0 when every kernel reduces in a fixed order), NET_DUMP=file writes it; NET_XMEAN=m: the input's mean m (uniform in m +- 1) */
     const int same = getenv("NET_SAME") && strcmp(getenv("NET_SAME"), "0") && !train;
+    const char *me = getenv("NET_MICRO");
+    int micro = !train || nt_devices() > 1 || !me ? 1 : !strcmp(me, "auto") ? -1 : atoi(me);
+    if (micro > 1 && cfg.in[0] % micro) { fprintf(stderr, "net %s: NET_MICRO=%d does not divide the batch %lld\n", NET_NAME, micro, (long long)cfg.in[0]); return 2; }
     const double xmean = getenv("NET_XMEAN") ? atof(getenv("NET_XMEAN")) : 0;
     float *y0 = nullptr;
     double drift = 0;
@@ -759,6 +813,15 @@ int main(int argc, char **argv)
         if (!same || !it)
             for (int64_t i = 0; i < n; i++) x[i] = (float)((double)(rng(&s) >> 11) / 9007199254740992.0 * 2 - 1 + xmean);
         const double t0 = now();
+        if (micro > 1 && no) {
+            float l = 0;
+            micro_step(&cfg, &o, x, micro, t, &lab, &s, &l);
+            ts[it] = (now() - t0) * 1e3;
+            if (it == 0) first = l;
+            loss = l, nonfin += !isfinite(l);
+            if (getenv("NET_VERBOSE")) fprintf(stderr, "step %d %.2f ms loss %.5f (%d micro-batches)\n", it, ts[it], l, micro);
+            continue;
+        }
         nt_step_begin();
         NP.k = 0;
         nt X = (train && nt_devices() > 1 ? nt_input_split : nt_input_ref)(NT_F32, cfg.rank, cfg.in, x);
@@ -770,7 +833,7 @@ int main(int argc, char **argv)
             for (int64_t i = 0; i < no; i++) t[i] = (float)(rng(&s) >> 63);
         }
         float l = 0;
-        if (train) nt_out(net_loss_step(&cfg, &o, X, Y, yr, ys, no, t, &lab, &s), &l);
+        if (train) nt_out(net_loss_step(&cfg, &o, X, Y, yr, ys, no, t, &lab, &s, nullptr, 0), &l);
         else nt_out(Y, y);
         if (getenv("NET_DRY")) {   /* the graph builds: report and stop */
             printf("net %s dry: %.2fM params, output", NET_NAME, (double)NP.count / 1e6);
@@ -790,6 +853,13 @@ int main(int argc, char **argv)
         if (it == 0) first = l;
         loss = l;
         nonfin += train && !isfinite(l);
+        if (train && micro < 0 && !it) {   /* (auto: the chooser's split from the whole batch's plan) */
+            const nt_mem_info mi = nt_mem_last();
+            micro = nt_mem_split((int)cfg.in[0]);
+            fprintf(stderr, "net %s: %d micro-batches of %lld (the whole batch's plan: arena %.1f MB, live peak %.1f MB, budget %.1f MB, "
+                            "%d recomputed, %d offloaded, +%.1f ms estimated)\n", NET_NAME, micro, (long long)(cfg.in[0] / micro), mi.arena / 1e6,
+                    mi.live / 1e6, mi.budget / 1e6, mi.recompute, mi.offload, mi.extra_s * 1e3);
+        }
         if (getenv("NET_VERBOSE")) fprintf(stderr, "step %d %.2f ms loss %.5f\n", it, ts[it], l);
     }
     qsort(ts + warm, (size_t)steps, sizeof *ts, cmpd);
@@ -798,6 +868,7 @@ int main(int argc, char **argv)
     printf(" real %s params %.2fM step_ms %.3f %.3f", cfg.real, (double)NP.count / 1e6, ts[warm], ts[warm + steps / 2]);
     if (train) printf(" loss %.4f %.4f", first, loss);
     if (train && nt_devices() > 1) printf(" devices %d", nt_devices());
+    if (micro > 1) printf(" micro %d", micro);
     if (same) printf(" drift %.3g", drift);
     if (nonfin) printf(" non-finite loss in %d steps", nonfin);
     printf("\n");

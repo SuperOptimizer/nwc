@@ -6,7 +6,8 @@
 # Environment (set by intgate.sh):
 #   HW      this host's work directory: out/<job>/ (logs);  SRC  the checkout (default $HW/src; local hosts share one)
 #   NWC_MCC the compiler;  CACHE  NWC_CACHE (shared by the jobs of a host; local hosts share one)
-#   LOCK    the GPU's lock file (default $HW/lock; a local GPU's is /tmp/intgate-gpuN.lock, whatever the work directory),
+#   LOCK    the GPU's lock file (default $HW/lock; a local GPU's is /tmp/intgate-gpuN.lock, whatever the work directory,
+#           or /tmp/intgate-q-gpuN.lock for the gate queue's GPUs: scripts/gateq.sh holds their old one),
 #           LOCK.owner the run that holds the host
 #   RUNID   the gate run's id: prep takes the host (LOCK free and no live run owning it, then LOCK.owner = RUNID); a job
 #           takes LOCK for its time and runs only while LOCK.owner is its run's; release (the run's end) gives the host up.
@@ -24,6 +25,8 @@
 #   det             determinism: norm_repeat, ufsm_tiny's train losses twice equal, its inference output bitwise equal
 #   nan:NET         scripts/nancheck.sh NET (5 train steps, finite loss)
 #   smoke:NET       NET train 1 and infer 1 (examples/nets), exit 0, a result line, finite loss
+#   acc:winding     winding infer and a train step against their PyTorch references (WIND_REF, WIND_REFT, WIND_CKPT):
+#                   pts_r2's error, the loss's and the gradients' under ACC_MAXREL, ACC_LOSSREL, ACC_GRADREL
 # `job JOB SHARED=1`: the lock taken shared (intgate.sh runs jobs whose memory it knows side by side on one GPU); an agent's
 # own run under the lock (exclusive) still waits for them all
 #   cpu             scripts/lint.sh (gcc diagnostics, check only), then the suite on the CPU (MCUDA_BACKEND=cpu NWC_BACKEND=cpu)
@@ -137,17 +140,23 @@ gpu_env() { export MCUDA_BACKEND=gpu NWC_BACKEND=gpu; }
 
 case $JOB in
 mode:*)
-    m=${JOB#mode:}
-    NWC_TEST_MODES=$m NWC_TEST_J=${NWC_TEST_J:-4} NWC_TEST_REQUIRE_GPU=1 OUT=$O timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
+    m=${JOB#mode:} np=0
+    # (fp8 and mx4 leave out the plain tests when the gate runs def, PLAINDONE: they run the same there; NWC_T_PLAIN)
+    case $m in fp8|mx4) [ "${PLAINDONE:-0}" = 1 ] && np=1 ;; esac
+    NWC_TEST_NOPLAINS=$np NWC_TEST_MODES=$m NWC_TEST_J=${NWC_TEST_J:-${TESTJ:-8}} NWC_TEST_REQUIRE_GPU=1 OUT=$O timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
     suite_check "$O/t-$m.log" ;;
 ref)
-    NWC_SASS=ptxas MCUDA_CACHE=$CACHE/mcudahw-ptxas NWC_TEST_MODES=def NWC_TEST_J=${NWC_TEST_J:-4} NWC_TEST_REQUIRE_GPU=1 OUT=$O \
+    NWC_SASS=ptxas MCUDA_CACHE=$CACHE/mcudahw-ptxas NWC_TEST_MODES=def NWC_TEST_J=${NWC_TEST_J:-${TESTJ:-8}} NWC_TEST_REQUIRE_GPU=1 OUT=$O \
         timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
     suite_check "$O/t-def.log" ;;
 cpu)
     # (a second compiler's diagnostics first, scripts/lint.sh: a C23 constraint mcc misses fails the job)
     MCC=$NWC_MCC sh scripts/lint.sh > "$O/lint.log" 2>&1 || { tail -20 "$O/lint.log"; echo "cpu: lint failed ($O/lint.log)"; exit 1; }
-    MCUDA_BACKEND=cpu NWC_BACKEND=cpu timeout 3600 build/nwc test > "$O/t-cpu.log" 2>&1
+    # (an incremental build is a clean one: a header, another mcc or other flags rebuild what they touch; scripts/mkcheck.sh)
+    sh scripts/mkcheck.sh "$NWC_MCC" > "$O/mkcheck.log" 2>&1 || { cat "$O/mkcheck.log"; echo "RESULT FAIL $(head -1 "$O/mkcheck.log")"; exit 1; }
+    # (half the cores: the cpu host shares the machine with gpu0's suites, 8 tests at once each, and a gate's critical path is
+    # gpu0's: with -j 32 here and microc's make test at 32 alongside, gpu0's def suite took 645 test-seconds against ~270)
+    MCUDA_BACKEND=cpu NWC_BACKEND=cpu NWC_TEST_J=${NWC_TEST_J_CPUHOST:-$(( ($(nproc) + 1) / 2 ))} timeout 3600 build/nwc test > "$O/t-cpu.log" 2>&1
     suite_check "$O/t-cpu.log" cpu ;;
 det)
     gpu_env
@@ -188,10 +197,38 @@ smoke:*)
         res="$res $m $((t1 - t0)) s step_ms ${ms:-?} $st;"
     done
     [ $ok = 1 ] && echo "RESULT OK$( [ $tuned = 1 ] && echo ' tuned'):$res" || echo "RESULT FAIL$( [ $tuned = 1 ] && echo ' tuned'):$res" ;;
+acc:winding)
+    # winding against its PyTorch reference, untuned (cached picks). Infer (ref32: ct and 4 sheets at 192^3): pts_r2's max
+    # error relative to its max under ACC_MAXREL (3e-2); good builds give 1.56e-2 on every mcc tried (rms rel 2.4e-3), and
+    # mcc 0e9abf8's miscompile 1.60e-1 when every other job passed. Train (refcpu, one step against f32 torch on the CPU):
+    # the loss's relative error under ACC_LOSSREL (3e-2; good 9.9e-3) and every probed gradient's rms rel under
+    # ACC_GRADREL (0.3; good at most 0.13)
+    gpu_env
+    export NWC_TUNE=cached NWC_SEARCH=cached
+    D=${WIND_REF:-/data/winding-nwc/ref32} DT=${WIND_REFT:-/data/winding-nwc/refcpu} CK=${WIND_CKPT:-/data/hfmodels/winding_surface_model/atlas.pt}
+    [ -r "$D/pts_r2.f32" ] && [ -r "$DT/train_loss.f32" ] && [ -r "$CK" ] || { echo "RESULT FAIL no reference here ($D, $DT, $CK)"; exit 0; }
+    num() { echo "$1" | grep -qE '^[0-9.]+(e[-+]?[0-9]+)?$' && awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 <= b + 0) }'; }   # (awk takes "nan" for 0)
+    t0=$(date +%s) why=
+    timeout 1200 build/examples/winding infer "$CK" --ref "$D" > "$O/infer.log" 2>&1; r=$?
+    l=$(grep -E '^  pts_r2 ' "$O/infer.log" | head -1)
+    rel=$(printf '%s\n' "$l" | sed -n 's/.*(rel \([^)]*\)).*/\1/p')
+    [ $r = 0 ] && [ -n "$rel" ] || why="infer: exit $r, no pts_r2 line ($(grep -m2 -i -E 'error|nwc:|fail' "$O/infer.log" | tr '\n' ' '));"
+    [ -n "$why" ] || num "$rel" "${ACC_MAXREL:-3e-2}" || why="infer pts_r2 rel $rel over ${ACC_MAXREL:-3e-2};"
+    t1=$(date +%s)
+    timeout 1200 build/examples/winding train "$CK" --ref "$DT" > "$O/train.log" 2>&1; r=$?
+    lr=$(sed -n 's/^  loss: torch [^,]*, rel err \([^ ]*\).*/\1/p' "$O/train.log" | head -1)
+    gw=$(awk '$1 ~ /^grad_/ { for (i = 1; i < NF; i++) if ($i == "rms" && $(i + 1) == "rel") { v = $(i + 2); if (v !~ /^[0-9.]+(e[-+]?[0-9]+)?$/ || v + 0 > m + 0) { m = v; n = $1 } } } END { print m, n }' "$O/train.log")
+    [ $r = 0 ] && [ -n "$lr" ] || why="$why train: exit $r, no loss line ($(grep -m2 -i -E 'error|nwc:|fail' "$O/train.log" | tr '\n' ' '));"
+    [ -z "$lr" ] || num "$lr" "${ACC_LOSSREL:-3e-2}" || why="$why train loss rel $lr over ${ACC_LOSSREL:-3e-2};"
+    [ -z "$lr" ] || num "${gw%% *}" "${ACC_GRADREL:-0.3}" || why="$why train ${gw#* } rms rel ${gw%% *} over ${ACC_GRADREL:-0.3};"
+    w="infer $((t1 - t0)) s, train $(( $(date +%s) - t1 )) s"
+    [ -z "$why" ] && echo "RESULT OK infer pts_r2 rel $rel, train loss rel $lr, worst grad rms rel ${gw%% *} ($w)" ||
+        echo "RESULT FAIL $why a miscompile? ($w)" ;;
 microc)
     [ -n "${MICROC:-}" ] && [ -d "$MICROC" ] || { echo "RESULT FAIL MICROC unset"; exit 1; }
-    # (CUDA_VISIBLE_DEVICES unset: the cpu host's empty value hides mcuda's CPU device too, and tc5 runs on it)
-    out=$(unset CUDA_VISIBLE_DEVICES; cd "$MICROC" && make test J="${MU_J:-$(nproc)}" 2>&1); rc=$?
+    # (CUDA_VISIBLE_DEVICES unset: the cpu host's empty value hides mcuda's CPU device too, and tc5 runs on it; half the
+    # cores, as the cpu job's suite)
+    out=$(unset CUDA_VISIBLE_DEVICES; cd "$MICROC" && make test J="${MU_J:-$(( ($(nproc) + 1) / 2 ))}" 2>&1); rc=$?
     printf '%s\n' "$out" > "$O/microc.log"
     s=$(printf '%s\n' "$out" | grep -E 'passed' | tr '\n' ';')
     [ $rc = 0 ] && echo "RESULT OK $s" || echo "RESULT FAIL $s $(printf '%s\n' "$out" | grep -m3 FAIL | tr '\n' ' ')" ;;

@@ -202,12 +202,16 @@ static int run_tests(int argc, char **argv)
     const int forked = !getenv("NWC_TEST_FORK") || strcmp(getenv("NWC_TEST_FORK"), "0");
     const double tmo = getenv("NWC_TEST_TIMEOUT") ? atof(getenv("NWC_TEST_TIMEOUT")) : 1200;
     trun *R = calloc(n ? n : 1, sizeof *R);
-    int nr = 0;
+    int nr = 0, nplain = 0;
     for (size_t i = 0; i < n; i++) {
         int want = nn == 0 && (!quick || t[i].flags & NWC_T_QUICK) && (!areas || area_in(areas, t[i].file));
         for (int k = 0; k < nn; k++) want |= !strcmp(names[k], t[i].name);
+        /* NWC_TEST_NOPLAINS=1: the NWC_T_PLAIN tests left out unless named (a gate's fp8 / mx4 suites: those tests run with
+           NWC_ACT* and NWC_GEMM unset, the same as in its def suite; a third of a mode's time) */
+        if (want && nn == 0 && t[i].flags & NWC_T_PLAIN && getenv("NWC_TEST_NOPLAINS") && strcmp(getenv("NWC_TEST_NOPLAINS"), "0")) want = 0, nplain++;
         if (want) R[nr].t = &t[i], R[nr].out = -1, R[nr].solo = !!(t[i].flags & NWC_T_SOLO), nr++;
     }
+    if (nplain) printf("(%d plain tests left out: NWC_TEST_NOPLAINS)\n", nplain);
     for (int k = 0; k < nn; k++) {
         int found = 0;
         for (size_t i = 0; i < n && !found; i++) found = !strcmp(names[k], t[i].name);

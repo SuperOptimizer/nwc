@@ -126,6 +126,10 @@ typedef struct {
                                          NWC_CSP_PAIR pair-wise 4:8 (nt_sparse48p: e2m1 k128), on the sparse mma; the CONVW
                                          kernel compressing them */
     int qo;                           /* CONV forward form: its output slot a stored format (ST_*) its epilogue writes (lower.c fq) */
+    int64_t gpair;                    /* GEMM: its columns paired (lower.c find_gpairs): B's column n is the original's n / 2 + (n % 2) gpair,
+                                         a thread's even / odd accumulators (the loads epi / epi2 of oex) give the stored value oex at
+                                         column v2 = n / 2 of the gpair-wide output; 0: none */
+    int epi2;
     int oex;                          /* CONV forward form: the value it stores, an expression of its output (the load epi) at v10..v14
                                          (n, co, z, y, x) and of small or same-shaped buffers (lower.c find_epis); 0: the output itself */
     int q2, q2x;                      /* ... and a stored format of a function of that value (q2x: of the load epi, v10..v14), slot q2 + 1
@@ -200,7 +204,8 @@ typedef struct glaunch {
     unsigned pgrid[3], pblock[3];
 } glaunch;
 /* plan.c: a copy between the arena and host memory before kernel `at` (dir 0 down, 1 up) */
-typedef struct { int at, dir, slot; size_t hoff, bytes; } jxfer;
+typedef struct { int at, dir, slot; size_t hoff, bytes; int join; } jxfer;   /* join >= 0 (NWC_MEM_OVERLAP): on the copy stream, the
+                                                                             kernels waiting for it before kernel `join` (nk: the step's end) */
 typedef struct jprog {
     char *key;
     uint64_t hash;
@@ -215,6 +220,8 @@ typedef struct jprog {
     size_t arena_bytes;
     /* plan.c: offloaded buffers' transfers (xfi[i]: the first before kernel i), their host memory, the plan's numbers */
     jxfer *xf;
+    void *xcs[2], **xev;          /* NWC_MEM_OVERLAP: the copy streams (downloads, uploads: both directions at once), each transfer's
+                                     start and done events */
     int nxf, *xfi;
     size_t host_bytes;
     void *xhost;
@@ -226,6 +233,7 @@ typedef struct jprog {
     const char **kn;                  /* GPU: each kernel's name, from its text (nwc_kcanon), interned */
     void **kmod;                      /* GPU: each kernel's module (struct __mcuda_module *: the program in parts, compiled side by side) */
     void *arena;
+    int ashared;                      /* GPU: arena is the shared one (jit.c sharena), not its own */
     gcfg *cfg;                        /* GPU: the schedule of each GEMM kernel */
     /* GPU, replay (jit.c): the launches' arguments worked out once; pinned buffers the outputs are copied to; the step's
        kernels and copies captured as a CUDA graph, valid while the buffers it was captured with are the ones bound */
@@ -339,10 +347,14 @@ int nwc_gpu_smem(void);
 /* jit.c */
 enum { BK_REF, BK_CPU, BK_GPU };
 int nwc_backend(void);
-int nwc_backend_default(void);
-extern int nwc_plan_last_rp, nwc_plan_last_rpg;   /* the last plan's recomputes given partials of their own, of them GEMMs (plan.c re_part; tests) */
+int nwc_backend_default(void);   /* NWC_BACKEND, else gpu when there is one, else cpu */
+extern int nwc_plan_last_rp, nwc_plan_last_rpg;
+extern int nwc_gemm_bf16_last;   /* lower.c gemm_bf16_store: the last lowering's tensors stored bf16 for bf16 GEMMs */   /* the last plan's recomputes given partials of their own, of them GEMMs (plan.c re_part; tests) */
 extern int nwc_plan_hf_remaps;   /* hfused kernels whose buffers a plan remapped, since the start (plan.c; tests) */
-extern int nwc_plan_last_bd;   /* the last plan's recomputed data-gradient convs (plan.c; tests) */   /* NWC_BACKEND, else gpu when there is one, else cpu */
+void nwc_dev_held(char *buf, size_t n);   /* (jit.c: the device memory held besides the persistent tensors, a line) */
+int64_t nwc_shared_arena_bytes(void);   /* (jit.c: the arena the GPU programs share, its bytes: reused by the next program) */
+void nwc_dev_calib_reset(void);   /* tests: the device's clock and bandwidth measured again (from NWC_CACHE, else the device) */
+extern int nwc_plan_last_bd, nwc_plan_last_rsplit, nwc_plan_last_written;   /* the last plan's recomputed data-gradient convs, block-split reductions, candidates refused as written again (plan.c; tests) */
 void nwc_set_backend(int);
 void nwc_ht_step_begin(void);
 void nwc_jit_run(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
@@ -368,6 +380,10 @@ float *nwc_param_host(nt_node *p);         /* a parameter's host copy, current *
 void nwc_param_host_written(nt_node *p);   /* ... written: every other copy is stale */
 void nwc_sync_val(nt_node *p);        /* a parameter's double value current (for the reference) */
 void nwc_param_dirty_val(nt_node *p); /* the double value was written: every other copy is stale */
+void nwc_param_fill(nt_node *p);      /* a parameter's initialisation (nt_init_*: made when first read) made in its double value */
+void nwc_param_fill_all(void);        /* ... of every parameter */
+void nwc_param_take(nt_node *p, float *h); /* h (malloc'd, numel floats) is the parameter's value from now: its host copy, the double
+                                              value made from it when read (nwc_sync_val) */
 void nwc_jit_free_node(nt_node *);
 /* input buffers: reused across steps (no page faults each step), page-locked under the GPU backend (fast uploads) */
 void *nwc_raw_alloc(size_t bytes);

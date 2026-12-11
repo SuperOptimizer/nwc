@@ -28,7 +28,8 @@
 #   -t NETS  the nets whose smoke tunes from scratch (NWC_TUNE=fresh; default $INTGATE_TUNED, else none: tuning was 78% of a
 #            cold net's wall for 2.7% of its step; "all": every net); the others run on cached picks, untuned
 #   -j SEL   the jobs, comma separated kinds or names (default all): mode, ref, det, nan, cpu, smoke, microc, smoke:ufsm_tiny ...
-#   -x SEL   jobs left out, named the same way (e.g. -x smoke:dinovol_vit when no host has the GPU memory; the summary says so)
+#   -x SEL   jobs left out, named the same way (the summary says so; a job needing more GPU memory than every GPU of the run
+#            has is skipped by itself, dinovol_vit on 16 GB cards)
 #   -M DIR   a built microc checkout: its make test as a job (on the cpu host); -M rev:SHA: microc at SHA, cloned from GitHub
 #            and built here once (/data/nwc-microc/SHA)
 #   -r REPO  the nwc repository the commit comes from (default this checkout)
@@ -37,7 +38,8 @@
 #            when the gate failed (its kernels are as good; a tuned net that failed may leave a bad pick: rerun it -t)
 # Jobs (scripts/intgate-host.sh): mode:def mode:fp8 mode:mx4 mode:go (the GPU suite, NWC_TEST_REQUIRE_GPU=1: any skip but an
 # NWC_T_HW test's fails), ref (def under NWC_SASS=ptxas), det (determinism), nan:vesuvius_ps128 nan:fiber (nancheck.sh),
-# cpu (the CPU suite), smoke:NET for every examples/nets/NET.c (train 1 + infer 1), microc (with -M).
+# cpu (the CPU suite), smoke:NET for every examples/nets/NET.c (train 1 + infer 1), microc (with -M), acc:winding
+# (winding infer against its PyTorch reference: a local GPU only).
 # Scheduling: one queue, longest first (costs: -p's measurements, else the table); a host takes the next job it can run (its
 # GPU's memory at least the job's GB) when it is free: LPT list scheduling, which also absorbs wrong costs.
 # Locks: a GPU runs one job at a time and belongs to one run (scripts/intgate-host.sh: flock on the host's lock file, owner
@@ -90,7 +92,7 @@ podup() {   # NAME: wait (up to 10 min) until its ssh answers
     return 1
 }
 rent() {   # NAME TYPE RATE: rent one pod when the spend allows
-    sh "$PODS/spend.sh" "$3" gate "$1" > /dev/null 2>&1 || { echo "intgate: renting $2 (\$$3/h) would pass the gate pods' budget"; return 1; }
+    sp=$(sh "$PODS/spend.sh" "$3" gate "$1" 2>&1) || { echo "intgate: renting $2 (\$$3/h): no: $(echo "$sp" | tail -1)"; return 1; }
     # (deploy.sh waits for ssh, and terminates a pod that exits or has none in 2 min)
     sh "$PODS/deploy.sh" "$1" "$2" > /dev/null 2>&1 || { echo "intgate: no $2 to rent, or it did not come up"; return 1; }
     AUTOPODS="$AUTOPODS $1"
@@ -167,6 +169,8 @@ esac
 alljobs() {
     for m in def fp8 mx4 go; do echo mode:$m; done
     echo ref; echo det; echo nan:vesuvius_ps128; echo nan:fiber; echo cpu
+    # (acc:winding needs forlindesk2's reference data: only with one of its GPUs in the gate)
+    case " $HOSTS " in *" gpu"[0-9]*) git -C "$REPO" cat-file -e "$FULL:examples/winding.c" 2>/dev/null && echo acc:winding ;; esac
     git -C "$REPO" ls-tree --name-only "$FULL" examples/nets/ | sed -n 's|^examples/nets/\(.*\)\.c$|smoke:\1|p'
     [ -z "$MICROC" ] || echo microc
 }
@@ -195,15 +199,17 @@ hascpu=0; for h in $HOSTS; do [ "$h" = cpu ] && hascpu=1; done
 rdir() { h=${1%@*}; case $h in pod:*) echo /root/intgate ;; ssh:*:*) echo "${h#ssh:*:}" ;; ssh:*) echo /tmp/intgate ;; esac; }
 rhost() { h=${1%@*}; h=${h#ssh:}; echo "${h%%:*}"; }
 rsh() {   # HOST CMD: CMD on a remote host
-    h=$1; shift
-    case $h in pod:*) sh "$PODS/${h#pod:}/ssh" "$*" ;; ssh:*) ssh -o BatchMode=yes "$(rhost "$h")" "$*" ;; esac
+    rs_h=$1; shift
+    case $rs_h in pod:*) sh "$PODS/${rs_h#pod:}/ssh" "$*" ;; ssh:*) ssh -o BatchMode=yes "$(rhost "$rs_h")" "$*" ;; esac
 }
 # can HOST (GPU memory MEM GB, 0: unknown or none) run JOB needing GB?
+# (its own variable names: sh has no locals, and hasjob's call, MEM 0, once set slot's mem to 0, which then popped a 24 GB
+# job onto a 16 GB GPU)
 canrun() {
-    h=$1 mem=$2 gb=$3 j=$4
-    case $j in cpu|microc) [ $hascpu = 0 ] || [ "$h" = cpu ]; return ;; esac
-    [ "$h" != cpu ] || return 1
-    [ "$gb" = 0 ] || [ "$mem" = 0 ] || [ "$mem" -ge "$gb" ]
+    cr_h=$1 cr_m=$2 cr_g=$3 cr_j=$4
+    case $cr_j in cpu|microc) [ $hascpu = 0 ] || [ "$cr_h" = cpu ]; return ;; acc:*) case $cr_h in gpu[0-9]*) ;; *) return 1 ;; esac ;; esac
+    [ "$cr_h" != cpu ] || return 1
+    [ "$cr_g" = 0 ] || [ "$cr_m" = 0 ] || [ "$cr_m" -ge "$cr_g" ]
 }
 
 if [ $DRY = 1 ]; then
@@ -297,14 +303,26 @@ unpop() {   # HOST GB: a job's memory back
     ( flock 8; u=$(cat "$WORK/used-$1" 2>/dev/null); echo $(( ${u:-0} - $2 )) > "$WORK/used-$1" ) 8> "$WORK/queue.lock"
 }
 WAITS="RUNHOST=$(hostname) GATEQ_OWNER=${GATEQ_OWNER:-} LOCKWAIT=${LOCKWAIT:-3600} JOBWAIT=${JOBWAIT:-${LOCKWAIT:-3600}}"
-henv() {   # HOST: the environment of intgate-host.sh there
+# a local GPU's lock: the gate queue's GPUs (GATEQ/gpus) have their own, the old one being held by scripts/gateq.sh hold
+# so that older intgate.sh copies (that lock, no queue) cannot gate on them outside the queue
+QD=${GATEQ:-/data/nwc-gateq}; [ "$QD" = 0 ] && QD=/data/nwc-gateq
+glock() {
+    case " $(cat "$QD/gpus" 2>/dev/null | tr '\n' ' ') " in *" $1 "*) echo "/tmp/intgate-q-$1.lock" ;; *) echo "/tmp/intgate-$1.lock" ;; esac
+}
+# (not in the queue's own gates: the holders start from main's gateq.sh, so a branch gating this never holds the old lock
+# while main's gates still use it)
+[ -z "${GATEQ_OWNER:-}" ] && [ -w "$QD" ] && sh "$here/scripts/gateq.sh" hold 2>/dev/null
+henv() {   # HOST: the environment of intgate-host.sh there (PLAINDONE=1: the run has mode:def, so fp8 / mx4 skip its plain tests;
+          # TESTJ: a GPU suite's tests at once - 8 on a pod, its cores its own; 4 here, where the agents' builds keep the 32
+          # cores loaded (load 45-51: -j 8 took go's suite from 185 to 380 test-seconds, 68 to 91 s))
+    pd=0; selected mode:def && pd=1
     case $(kind "$1") in
     local)
         g=${1#gpu}; [ "$1" = cpu ] && g=
-        echo "HW=$WORK/h/$1 SRC=$WORK/src CACHE=$WORK/cache NWC_MCC=$MCC RUNID=$RUNID TUNED='$TUNED' MICROC='$MICROC' $WAITS" \
-             "LOCK=/tmp/intgate-$1.lock CUDA_VISIBLE_DEVICES=$g" ;;
+        echo "HW=$WORK/h/$1 SRC=$WORK/src CACHE=$WORK/cache NWC_MCC=$MCC RUNID=$RUNID TUNED='$TUNED' MICROC='$MICROC' PLAINDONE=$pd TESTJ=4 $WAITS" \
+             "LOCK=$(glock "$1") CUDA_VISIBLE_DEVICES=$g" ;;
     *)  d=$(rdir "$1"); g=; case $1 in *@*) g="CUDA_VISIBLE_DEVICES=${1##*@}" ;; esac
-        echo "HW=$d SRC=$d/src CACHE=$d/cache NWC_MCC=$d/mcc/mcc RUNID=$RUNID TUNED='$TUNED' $WAITS $g" ;;
+        echo "HW=$d SRC=$d/src CACHE=$d/cache NWC_MCC=$d/mcc/mcc RUNID=$RUNID TUNED='$TUNED' PLAINDONE=$pd TESTJ=8 $WAITS $g" ;;
     esac
 }
 hrun() {   # HOST ARGS: intgate-host.sh ARGS on HOST
@@ -386,8 +404,8 @@ rprep() {
     fi
     rsh "$h" "touch $d/cache/.seeded"
 }
-hasjob() {   # HOST: does the queue hold a job it could run (its memory unknown yet: any GPU job)
-    while read -r c gb j; do canrun "$1" 0 "$gb" "$j" && return 0; done < "$WORK/queue"
+hasjob() {   # HOST [MEM]: does the queue hold a job it could run (MEM unknown or not given: any GPU job)
+    while read -r c gb j; do canrun "$1" "${2:-0}" "$gb" "$j" && return 0; done < "$WORK/queue"
     return 1
 }
 worker() {   # HOST: prep, then jobs until the queue has none for it
@@ -419,6 +437,7 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
     *) tline "prep" "$h" "$t0" "$t1" 1 "${r:-no answer}"; echo "prep|$h|FAIL|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"
        echo "intgate: $h: prep failed: ${r:-no answer}: its jobs go to the other hosts"; return ;; esac
     mem=$(echo "$r" | sed -n 's/.*gpumem \([0-9][0-9]*\).*/\1/p'); mem=${mem:-0}
+    [ "$h" = cpu ] || echo "$h $mem" >> "$WORK/hostmem"
     k=1; [ "$h" = cpu ] || [ "$mem" = 0 ] || k=$SLOTS
     while [ $k -gt 1 ]; do slot "$h" "$mem" & k=$((k - 1)); done
     slot "$h" "$mem"
@@ -429,7 +448,9 @@ slot() {   # HOST MEM: jobs until the queue has none for the host
     h=$1 mem=$2
     while :; do
         n=$(pop "$h" "$mem")
-        if [ -z "$n" ]; then hasjob "$h" || break; sleep 3; continue; fi
+        # (its own memory: asked as unknown, a 24 GB job no GPU here could run kept every slot waiting, and the gate never
+        # reached its end to skip it - c292489's, 50 min)
+        if [ -z "$n" ]; then hasjob "$h" "$mem" || break; sleep 3; continue; fi
         set -- $n; j=$3 sh_=$2
         f=$WORK/jobs/$(echo "$j" | tr ':/' '__').out
         a=$(date +%s); hrun "$h" job "$j" SHARED=$sh_ > "$f" 2>&1; b=$(date +%s)
@@ -447,6 +468,14 @@ trap 'trap - INT TERM; podsdown; kill 0' INT TERM   # (stopped: its jobs on this
 for h in $HOSTS; do worker "$h" & done
 wait
 T1=$(date +%s)
+# a job needing more GPU memory than any of the run's GPUs has (all known) is skipped, not failed: dinovol_vit's train
+# needs 24 GB, no 16 GB card runs it (no -x to remember). A host whose prep failed fails the run anyway
+maxmem=$(awk '$2 == 0 { u = 1 } $2 > m { m = $2 } END { print u ? 0 : m + 0 }' "$WORK/hostmem" 2>/dev/null)
+: > "$WORK/skipped"
+if [ "${maxmem:-0}" -gt 0 ]; then
+    awk -v m="$maxmem" '$2 > m' "$WORK/queue" > "$WORK/skipped"
+    awk -v m="$maxmem" '!($2 > m)' "$WORK/queue" > "$WORK/queue.t" && mv "$WORK/queue.t" "$WORK/queue"
+fi
 left=$(wc -l < "$WORK/queue")
 tline gate all "$T0" "$T1" "$(grep -c '|FAIL|' "$WORK/results")" "$left jobs no host could run"
 
@@ -458,6 +487,7 @@ tline gate all "$T0" "$T1" "$(grep -c '|FAIL|' "$WORK/results")" "$left jobs no 
     echo
     printf '%-26s %-12s %-4s %6s %6s  %s\n' job host res wall pred detail
     sort -t'|' -k4,4nr "$WORK/results" | awk -F'|' '{ printf "%-26s %-12s %-4s %6s %6s  %s\n", $1, $2, $3, $4, $5, substr($6, 1, 140) }'
+    awk -v m="${maxmem:-0}" '{ printf "skipped (%s GB; the largest GPU here has %s): %s\n", $2, m, $3 }' "$WORK/skipped"
     awk -F'|' '{ print }' "$WORK/queue" | sed 's/^/not run (no host for it): /'
     echo
     printf '%-12s %6s %5s %6s\n' host busy jobs idle
@@ -468,8 +498,8 @@ tline gate all "$T0" "$T1" "$(grep -c '|FAIL|' "$WORK/results")" "$left jobs no 
 } > "$WORK/summary.txt"
 cat "$WORK/summary.txt"
 ok=0; [ "$(grep -c '|FAIL|' "$WORK/results")" = 0 ] && [ "$left" = 0 ] && ok=1
-# a passing full run's tree, for warmmain.sh (what a gate covered needs no second one)
-[ $ok = 1 ] && [ "$SEL" = all ] && [ -d "$(dirname "$WARM")" ] && echo "$(git -C "$REPO" rev-parse "$FULL^{tree}") $FULL $RUNID" >> "$WARM.gated"
+# a passing full run's tree and mcc, for warmmain.sh and gateq.sh (what a gate covered needs no second one)
+[ $ok = 1 ] && [ "$SEL" = all ] && [ -d "$(dirname "$WARM")" ] && echo "$(git -C "$REPO" rev-parse "$FULL^{tree}") $FULL $RUNID $MCCID" >> "$WARM.gated"
 
 # the measured times, for the next run's order (appended: the newest line of a job counts)
 if [ -d "$(dirname "$WARM")" ]; then
@@ -490,18 +520,24 @@ if { [ $ok = 1 ] && [ $UPDATE = 1 ]; } || [ $UPDATE = 2 ]; then
     for h in $HOSTS; do
         [ "$(kind "$h")" = local ] && continue
         d=$(rdir "$h")
-        rsh "$h" "cd $d/cache && find . -type f -newer .seeded ! -name '*.lock' ! -name '*.tmp' ! -name '*.log' ! -path './mcudahw*/driver/*' | tar -cf - -T - | gzip -1" |
-            gzip -dc | tar -C "$WORK/cache" -xf -
+        # (the pod image's tar has no -T: the list through xargs, which may run tar more than once - concatenated archives,
+        # read here with -i; ./.seeded always in it, so an archive comes even with nothing new, and dropped below. With -T
+        # every pod's new kernels were lost: "tar: unknown option -T")
+        rsh "$h" "cd $d/cache && { echo ./.seeded; find . -type f -newer .seeded ! -name '*.lock' ! -name '*.tmp' ! -name '*.log' ! -path './mcudahw*/driver/*'; } | xargs tar -cf - | gzip -1" |
+            gzip -dc | tar -i -C "$WORK/cache" -xf -
     done
-    find "$WORK/cache" -type f -mtime +14 ! -path '*/driver/*' -delete 2>/dev/null   # (what no run used in two weeks)
     find "$WORK/cache" \( -name '*.lock' -o -name '*.tmp' -o -name '.seeded' -o -name '.warm-id' \) -type f -delete 2>/dev/null
-    # new and old under this run's id: two runs swapping at once (or a leftover .old) never nest one cache in another
-    wn="$WARM.new.$RUNID" wo="$WARM.old.$RUNID"
-    rm -rf "$wn" && mkdir -p "$wn" && cp -al "$WORK/cache/." "$wn/" &&
-        for d in mcudahw/driver mcudahw-ptxas/driver; do [ -d "$WORK/cache/$d" ] && rm -rf "${wn:?}/$d" && cp -a "$WORK/cache/$d" "$wn/$d"; done
-    echo "$RUNID" > "$wn/.warm-id"
-    if [ ! -d "$WARM" ] || mv -T "$WARM" "$wo"; then mv -T "$wn" "$WARM" || mv -T "$wo" "$WARM"; fi
-    rm -rf "$wo" "$wn"
+    # merged into it in place, not swapped for it: entries it lacks or holds older are linked in, and nothing it has newer
+    # is replaced - scripts/tunewarm.sh tunes into it meanwhile (a swap lost the picks written after this run seeded, and
+    # those written into the old directory during the swap). The drivers' caches are copies (the driver rewrites its files
+    # in place). Only entries older than two weeks are deleted, where they are
+    mkdir -p "$WARM"
+    for d in mcudahw/driver mcudahw-ptxas/driver; do
+        [ -d "$WORK/cache/$d" ] && mkdir -p "$WARM/$d" && cp -au "$WORK/cache/$d/." "$WARM/$d/" && rm -rf "${WORK:?}/cache/$d"
+    done
+    cp -alu --remove-destination "$WORK/cache/." "$WARM/" 2>/dev/null
+    find "$WARM" -type f -mtime +14 ! -path '*/driver/*' ! -name '*.lock' -delete 2>/dev/null
+    echo "$RUNID" > "$WARM/.warm-id.t" && mv "$WARM/.warm-id.t" "$WARM/.warm-id"
     t1=$(date +%s); tline "update warm cache" local "$t0" "$t1" 0 "$WARM $(du -sh "$WARM" | cut -f1)"
     echo "intgate: warm cache $WARM updated ($(du -sh "$WARM" | cut -f1), $((t1 - t0)) s)"
 fi

@@ -477,7 +477,8 @@ would not hold their contexts, ~300 MB each; 1: off), which take the kernels one
 search from the start of a 57 MB module, which alone cost 70 s); `CUDA_CACHE_MAXSIZE` defaults to 4 GB. The workers are
 started before mcc runs on a module it has not compiled before (a context takes the driver ~0.1 s of one lock, 3.3 s for 26
 at once) and kept until the program is built (through a schedule search: every candidate's build), not started again per
-module. A program's untuned GEMMs are tuned together (each one's candidates a module, all
+module. A warm start loads a program's kernels before its first launch (`__mcuda_load`): the driver loads a module in ~35 us
+on an idle GPU but ~1.8 ms behind running kernels (winding infer: 423 loads, 0.77 s at the launches, 0.012 s ahead). A program's untuned GEMMs are tuned together (each one's candidates a module, all
 compiled side by side and by the workers, then timed in turn; identical kernels once). A step's program is compiled in parts of up to 64 kernels or 128 KB of source, the workers started as
 its lowering begins, mcc on them side by side (`nwc_cc_many`); children are started
 with `clone(CLONE_VM | CLONE_VFORK)` (a fork of a process holding a CUDA context copied gigabytes of page tables: tens of ms
@@ -657,7 +658,7 @@ a single stream sync. From the second run of a program the whole step (memsets, 
 assignments) is captured as a CUDA graph and replayed with one `cudaGraphLaunch` while the buffers it was captured with are
 the ones bound (a program with `nt_read` roots, or whose buffers keep changing, launches kernel by kernel; `NWC_GRAPH=0`
 turns graphs off; the CPU run time has none and answers not-supported, so the same code runs there). Needs mcuda's graph
-functions (microc branch `nwc/graph`). `NWC_HOSTTIME=1` prints where a step's host time goes (user code, graph build, key +
+functions (microc branch `nwc/graph`). `NWC_HOSTTIME=1` (`=all`: the first runs too) prints where a step's host time goes (user code, graph build, key +
 lookup, bind + upload, enqueue, wait for the device, output copies), averaged over the runs after the third. tinyconv
 (2 x 16^3, 3 convs, 47 kernels a step, GPU): 1.75 ms a step (570 steps/s) before, 0.85 ms (1180 steps/s) after: bind and
 upload 294 -> 64 us, enqueue 516 -> 102 us, outputs and assignments 337 -> 20 us; what is left is the device (390 us, 47 small
@@ -699,6 +700,68 @@ allocate; now it plans 237 recomputed and 66 offloaded buffers under 10 GB in 5.
 stops with the sizes and exit status 2 (jit.c arena_alloc), not an abort.
 `NWC_PLAN=recompute|offload` allows one remedy only, `NWC_PLAN_VERBOSE=1` reports, `NWC_NO_PLAN=1` gives every buffer its own
 memory; `nt_mem_last()` returns the last plan's numbers.
+
+### Remedies, the chooser, exactness (2026-12-11)
+
+The planner's menu, cheapest first (`src/plan.c`; README lists the switches):
+- *Free.* Buffers share the arena by live range (above). Elementwise maps with several consumers are inlined into them when
+  their operands' bytes are no more than their own (`lower.c` recompute(); a slice costs its own bytes, not its buffer's: the
+  SwiGLU gate's sigmoid and silu were stored, 3.8 GB in winding's backbone at 192^3, live peak 34.4 -> 30.6 GB). The GPU
+  programs of a process share one arena (`jit.c` sharena, `NWC_MEM_SHARE=0`: each its own): a step and its optimiser's
+  update program (gradient accumulation above 1), an evaluation, the inference program ran one after another on one stream but
+  each kept its arena until `nwc_jit_reset`. Winding's fit at 192^3, accumulation 2, f32, on a 16 GB card: the step's arena
+  (13.0 GB) held while the update program planned for the 2.6 GB left, under its parameters and optimiser state (2.4 GB) plus
+  its own 1.9 GB peak: out of memory; shared, the update takes the step's bytes and the fit runs. The planner's device budget
+  counts the shared arena as free.
+- *Nearly free.* Recompute (a writer runs again before the next use after a gap; its inputs kept or recomputed in turn) where
+  the kernels are cheap; windows of 6, 24 or 96 forward kernels recomputed together (`NWC_MEM_WINDOW`: checkpointing, a block's
+  stash for its inputs); offload to pinned host memory, on the step's stream, or (`NWC_MEM_OVERLAP=1`) on two copy streams
+  joined where the buffer is next needed.
+- *Lossy.* `NWC_MEM_COMPRESS=bf16`: a stashed f32 buffer held as a bf16 copy across its gap.
+- *Costly.* Recompute of long chains, offload whose copies the kernels in its gap do not cover.
+
+The chooser (`NWC_MEM_CHOOSE`, default on) runs the greedy under four mixes in threads - every remedy, recompute alone,
+single buffers (no windows), offload alone - and keeps the one that fits at the least estimated time (roofline kernel time,
+PCIe 12 GB/s), else the smallest arena. Winding 128^3 at a 5 GB budget (RTX PRO 4000, no checkpoint): every remedy with
+overlap 332 recomputed (6 windows) + 85 offloaded, +3.9 s estimated; recompute alone 355 (10 windows), +51 ms; offload alone 377
+(5.6 GB host), +936 ms.
+
+Overlap (`NWC_MEM_OVERLAP=1`) stays off by default: it wins only where the plan must offload a lot. RTX 5060 Ti 16 GB, ms a
+step (median), budgets the parameters and optimiser state plus a share of the unplanned live peak:
+
+| net (train) | unplanned | + 50%, off / on | + 30%, off / on |
+|---|---|---|---|
+| lasagna 128^3 B2 (live 10.5 GB, persistent 1.2 GB) | 556 | 593 / 603 | 1235 / 610 |
+| dinovol 128^3 B1 (live 6.5 GB, persistent 0.8 GB) | 363 | 382 / 457 | 465 / 504 |
+
+The losses are the unplanned ones in every case. Off, lasagna at 30% recomputes long chains (+120%); on, its copies run under
+the kernels (+10%). dinovol's offloads at either budget cost more on the copy streams (their joins wait) than on the step's.
+
+Outside one program the chooser has two more remedies, the step split in parts: `nt_mem_split(batch)` reads the last plan and
+returns n micro-batches (a divisor of the batch; 0: tiles of a volume, 1 / n of its voxels) whose live peak (live / n) fits the
+budget unplanned, when the plan did not fit or its remedies' estimated time exceeds the parts' own (their launches, a pass over
+the parameters and the gradients' accumulation each), else 1. The nets' driver applies it (`NET_MICRO=auto`; `=n` forces n): n
+programs a step, each summing its gradients into persistent accumulators, then the optimiser's own program (sharing the
+step's arena) over their mean. GroupNorm's statistics are per sample, so the losses match the whole batch's (ufsm_tiny 32^3 B2
+on the CPU: 0.76241 0.72671 0.72090 0.70508 both ways). lasagna 128^3 B2, the budgets above, `NET_MICRO=auto` (it chose 2
+micro-batches of 1 at both), ms a step (median), overlap off / on: + 50% 559 / 546 (the whole batch planned: 593 / 603); + 30%
+633 / 577 (1235 / 610; each micro-batch still planned, at half the peak); unplanned 525 (the whole batch 556). Losses 0.2947
+0.2566 against 0.2947 0.2567 (the gradients' sums in another order).
+
+Exactness: every remedy gives the unplanned step's bits (on the GPU; the CPU's threads add some sums in any order). What broke
+it, each found on winding 128^3 --ref at 5 GB (losses 81.31928253 52.25433350 39.63599777 unplanned):
+- a recompute's copy of a split-K GEMM or a block-split reduction sums through partials of its own (`re_part`), packed at their
+  own slot's size (sized through the rewritten kernel list they were another kernel's, sometimes 0: over a live buffer);
+- a writer is not recomputed when a buffer it reads is written again before the recompute (an hfused AdamW's parameters, whose
+  members have no writer of their own; sums in parts) - `nwc test plan_written`;
+- a conv's weight gradient (atomics into a zeroed output, or shared partials) is not recomputed;
+- an overlapped upload's recompute readers re-required after the upload moved earlier; a reader at a second version's own time
+  ordered after its upload (`require`, cmpop);
+- a data parallel step is not offloaded (dp.c takes no transfers).
+Debugging: `NWC_NANCHECK=1|2` (poison and per-kernel output hashes: diff two runs, or a planned run against `NWC_VRAM=0` by the
+original slots), `NWC_PLAN_CHECK=1 NWC_PLAN_WHO=b|k<i>` (a slot's or a kernel's versions, transfers, the buffers packed into
+its memory), `NWC_NANWATCH=[h]b` (where a slot's non-finite count or hash changes), `NWC_PLAN_VERBOSE=2|3`,
+`NWC_MEM_OVERLAP=cpu` (the overlapped plan on the CPU, its copies in order), `NWC_MEM_RE_ALL=1` (every candidate recomputed).
 
 `nt_infer_volume(net, ctx, &opts)` (`include/nt_data.h`, `src/tile.c`) runs a net over a volume (a zarr per input channel, or a
 host array) tile by tile. The compiler builds the net on probes [P][m][m] (one axis at a time) and propagates, for every element

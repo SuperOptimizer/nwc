@@ -1125,6 +1125,51 @@ static char *forced(int ns, const site *S)
     return as;
 }
 
+/* a site's net op: its conv / GEMM / attention, a stored tensor's producer (perflint.c nwc_lint_op: the nearest parameter's name) */
+static const char *site_op(const site *s, char *buf, size_t n)
+{
+    const nt_node *t = s->t;
+    if (t && t->op == OP_QUANT && t->nin) t = t->in[0];
+    return nwc_lint_op(t, buf, n);
+}
+/* NWC_PREC_SET=<file> (an A/B, any mode): over the choice (auto's, the search's), lines "<text> <5 of f b 8 4 .>": the sites whose
+   net op (NWC_PREC_SITES) contains text ('*' every site; "#i-j" the sites i..j) take the kinds' formats (act, grad, staged act,
+   staged grad, weight; '.' keeps), later lines over earlier; the heads (mark_heads) kept. NWC_PREC_SITES=<file>: the sites,
+   a line each (index, kind, format, voxels, net op) - a per-site search's input */
+static char *site_set(int nr, nt_node *const *roots, const int *kinds, const site *S, int ns, const char *as)
+{
+    const char *fs = getenv("NWC_PREC_SET"), *fd = getenv("NWC_PREC_SITES");
+    if (!(fs && *fs) && !(fd && *fd)) return nullptr;
+    char *o = dupas(as), *head = malloc((size_t)ns + 1), op[256];
+    mark_heads(nr, roots, kinds, S, ns, head);
+    FILE *f = fs && *fs ? fopen(fs, "r") : nullptr;
+    if (fs && *fs && !f) nwc_fail("NWC_PREC_SET: cannot read %s", fs);
+    char *line = nullptr, pat[200], fm[8];
+    size_t cap = 0;
+    int nset = 0;
+    while (f && getline(&line, &cap, f) > 0) {
+        if (line[0] == '\n' || (line[0] == '#' && line[1] != '#' && !(line[1] >= '0' && line[1] <= '9'))) continue;
+        if (sscanf(line, "%199s %7s", pat, fm) != 2 || strlen(fm) != 5 || strspn(fm, "fb84.") != 5) nwc_fail("NWC_PREC_SET: bad line: %s", line);
+        int lo = -1, hi = -1;
+        if (pat[0] == '#' && sscanf(pat + 1, "%d-%d", &lo, &hi) < 1) nwc_fail("NWC_PREC_SET: bad range: %s", pat);
+        if (lo >= 0 && hi < 0) hi = lo;
+        for (int i = 0; i < ns; i++) {
+            if (!S[i].t || head[i] || fm[S[i].kind] == '.') continue;
+            const int hit = lo >= 0 ? i >= lo && i <= hi : !strcmp(pat, "*") || strstr(site_op(&S[i], op, sizeof op), pat);
+            if (hit) o[i] = fm[S[i].kind], nset++;
+        }
+    }
+    if (f) fclose(f);
+    free(line);
+    if (fs && *fs) fprintf(stderr, "nwc prec: NWC_PREC_SET %s: %d site formats set\n", fs, nset);
+    FILE *d = fd && *fd ? fopen(fd, "w") : nullptr;
+    for (int i = 0; d && i < ns; i++)
+        fprintf(d, "%d %s %c %lld%s %s\n", i, skn[S[i].kind], o[i], (long long)site_vox(&S[i]), head[i] ? " head" : "", S[i].t ? site_op(&S[i], op, sizeof op) : "-");
+    if (d) fclose(d);
+    free(head);
+    return o;
+}
+
 nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets)
 {
     nt_node **r = malloc((size_t)nr * sizeof *r);
@@ -1186,10 +1231,12 @@ nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_nod
         as = got;
         free(key);
     }
+    char *ov = site_set(nr, roots, kinds, S, ns, as);
+    if (ov) as = ov;
     snprintf(last, sizeof last, "%s", as);
     note_trained(nr, kinds, S, ns, as);
     apply(as, nr, r, nullptr);
-    free(S);
+    free(ov), free(S);
     return r;
 }
 

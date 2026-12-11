@@ -58,6 +58,9 @@ typedef struct nt_node {
     const char *name;
     uint64_t id;              /* creation order within its lifetime: a topological order of the graph */
     double *val;              /* the reference value (realised), numel doubles; persistent for PARAM */
+    int pinit;                /* PARAM: an initialisation not yet made in val (graph.c nwc_param_fill): 1 normal, 2 uniform */
+    double pin_a, pin_b;      /* ... its std (normal) or its range (uniform) */
+    uint64_t pin_seed;
     struct nt_node *pnext;    /* the list of persistent nodes */
     struct nt_node *gacc;     /* grad.c: the gradient being summed (null outside nt_grad) */
     int gneed;                /* grad.c: 1 when the node depends on a tensor a gradient is asked for */
@@ -69,6 +72,7 @@ typedef struct nt_node {
     int fresh;                /* PARAM: which copies are current: NWC_F_VAL | NWC_F_H | NWC_F_D */
     void *xbuf;               /* a step node realised by a compiled program (nt_read): its buffer */
     int xdev;                 /* xbuf is device memory */
+    size_t xdbytes;           /* (its bytes then: the device accounting, nwc_dev_held) */
     void *rep;                /* PARAM: the copies of replicas 1.. (dp.c) */
     struct nt_node *smask;    /* CONV under nt_sparse_begin: its block mask [N][1][nb][nb][nb] (not an edge: the conv's one user, a
                                  MUL by the mask upsampled, reads it); the direct conv skips the blocks' tiles where it is 0 */
