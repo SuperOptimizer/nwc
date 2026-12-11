@@ -69,7 +69,7 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
   stale (its intgate.sh gone, or 4 h without a job on a remote host). No wrapper loops around the gate are needed.
 - **Queue** (scripts/gateq.sh): a gate on this machine's own hosts (`gpuN`, `cpu`; no pod or ssh host) is queued, not
   run: one runner gates the queued commits that ask for the same options, compiler and hosts as one run, merged onto
-  origin/main (up to `GATEQ_MAX`, 4), and bisects a failing batch until each commit has its own verdict. The waiting
+  origin/main (up to `GATEQ_MAX`, 6), and bisects a failing batch until each commit has its own verdict. The waiting
   intgate.sh prints the gate's output as it runs and exits with its commit's verdict. A commit alone is gated as it is; a
   merge whose tree a full gate passed passes at once; a gate whose waiters were all killed is stopped. `scripts/gateq.sh
   list` shows the queue; `GATEQ=0` (or `INTGATE_DIRECT=1`) runs the gate directly. A `pod:auto` gate whose pods

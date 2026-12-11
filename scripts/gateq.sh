@@ -1,7 +1,8 @@
 #!/bin/sh
 # scripts/gateq.sh: the gate queue. On a machine whose GPUs several agents gate on at once (forlindesk2), intgate.sh hands
 # a gate on this machine's own hosts (gpuN, cpu) to the queue instead of running it: one runner takes the queued gates
-# that ask for the same thing (options, compiler, hosts), merges their commits onto origin/main, and gates the merge once;
+# that share a compiler and hosts (their job selections merged: the union, the exclusions they all make), the oldest
+# compiler's first, merges their commits onto origin/main, and gates the merge once;
 # when that fails with more than one commit in it, it gates each half again (bisection) until each commit has a verdict of
 # its own. Nine gates waiting on two GPUs (each building, seeding and taking the hosts in turn while the GPUs sat idle) become
 # one gate run after another.
@@ -13,14 +14,14 @@
 # 0 pass, 1 fail. A commit already contained in a queued newer one is gated with it (a branch pushed twice gates once).
 # A gate whose waiters are all gone (killed, cancelled) is stopped. A merge whose tree a full gate already passed
 # (WARM.gated) passes without running. One commit alone is gated as it is (not merged); a batch is main + each commit, in
-# the order they came. Env: GATEQ (the queue's directory, default /data/nwc-gateq), GATEQ_MAX (commits in a batch, 4),
+# the order they came. Env: GATEQ (the queue's directory, default /data/nwc-gateq), GATEQ_MAX (commits in a batch, 6),
 # GATEQ_REPO (the runner's clone, GATEQ/repo; its origin is fetched for main). GATEQ/pods: the pod:auto hosts each
 # gate adds (a number, default 0). GATEQ/gpus: the local GPUs gates may use (default: those asked for). GATEQ_PIN=1: the
 # runner keeps its own script (else it restarts with main's when that changed: testing a branch's gateq.sh, pin it).
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 Q=${GATEQ:-/data/nwc-gateq}
-MAXB=${GATEQ_MAX:-4}
+MAXB=${GATEQ_MAX:-6}
 QR=${GATEQ_REPO:-$Q/repo}
 WARMG=${INTGATE_WARM:-/data/nwc-warm}.gated
 
@@ -98,7 +99,7 @@ alive() { for i in "$@"; do [ -f "$Q/req/$i" ] && return 0; done; return 1; }
 gate() {   # ID...: gate them as one, bisecting a failure
     set -- $(for i in "$@"; do [ -f "$Q/req/$i" ] && echo "$i"; done)
     [ $# -gt 0 ] || return 0
-    k=$(field key "$1") a=$(field args "$1") h=$(field hosts "$1") w=$(field work "$1")
+    a=$(bargs "$@") h=$(field hosts "$1") w=$(field work "$1")
     # extra hosts: GATEQ/pods holds how many pod:auto hosts each gate adds to the local ones (rented at its start within the
     # spend cap, else it runs without them; terminated at its end: intgate.sh's pod:auto). Pods compile cold, so a pod
     # pays off on the smokes and modes; 0 or no file: none
@@ -184,6 +185,43 @@ unreserve() {
         ( flock -w 60 9 && [ "$(cat "$L.owner" 2>/dev/null)" = "$RES" ] && : > "$L.owner" ) 9> "$L"
     done
 }
+# a request's options apart (from its args line, older requests too): the compiler, the job selection (-j), the exclusions
+# (-x), microc (-M), and the rest (-N -P -U -c -W -p -t: a batch shares them)
+parse() {   # ID: P_MCC P_SEL P_EXCL P_MIC P_REST
+    P_MCC= P_SEL=all P_EXCL= P_MIC= P_REST=
+    set -- $(field args "$1")
+    OPTIND=1
+    while getopts s:m:w:W:c:p:t:j:x:M:r:nNUPh o; do
+        case $o in
+        m) P_MCC=$OPTARG ;; j) P_SEL=$OPTARG ;; x) P_EXCL=$OPTARG ;; M) P_MIC=$OPTARG ;;
+        W|c|p|t) P_REST="$P_REST -$o $OPTARG" ;; N|U|P) P_REST="$P_REST -$o" ;;
+        esac
+    done
+}
+# the batch key: what queued gates must share to be one run - compiler, the rest, hosts (-j / -x / -M are merged)
+gkey() { parse "$1"; echo "$P_MCC$P_REST :: $(field hosts "$1")"; }
+# the next batch: the requests of one key, the key whose compiler is the oldest first (newest mcc last: a gate on an older
+# mcc does not wait behind a newer compiler's), then by the oldest request
+nextbatch() {
+    for i in $(ls "$Q/req" | sort); do parse "$i"; echo "$(stat -c %Y "$P_MCC" 2>/dev/null || echo 0) $i $(gkey "$i" | tr ' ' '\001')"; done |
+        sort -k1,1n -k2,2 | awk -v max="$MAXB" 'NR == 1 { k = $3 } $3 == k && n < max { print $2; n++ }'
+}
+# the options of a batch: -j the union (all when any wants all), -x the exclusions all of them make, -M the first given
+bargs() {   # ID...
+    sel= ex= mic= all=0 first=1 rest= mcc=
+    for i in "$@"; do
+        parse "$i"; mcc=$P_MCC rest=$P_REST
+        [ "$P_SEL" = all ] && all=1 || sel="$sel,$P_SEL"
+        [ -n "$mic" ] || mic=$P_MIC
+        if [ $first = 1 ]; then ex=$P_EXCL; first=0
+        else ex=$(echo "$ex" | tr , '\n' | while read -r x; do echo ",$P_EXCL," | grep -q ",$x," && echo "$x"; done | paste -sd, -); fi
+    done
+    a="-m $mcc$rest"
+    [ $all = 1 ] || a="$a -j $(echo "${sel#,}" | tr , '\n' | sort -u | paste -sd, -)"
+    [ -z "$ex" ] || a="$a -x $ex"
+    [ -z "$mic" ] || a="$a -M $mic"
+    echo "$a"
+}
 run() {
     mkdir -p "$Q/req" "$Q/res" "$Q/log" "$Q/run"
     case $0 in "$Q"/intgate-queue-*.sh) trap 'unreserve; rm -f "$0"' EXIT ;; *) trap unreserve EXIT ;; esac
@@ -202,9 +240,7 @@ run() {
             trap - EXIT; case $0 in "$Q"/intgate-queue-*.sh) rm -f "$0" ;; esac
             exec sh "$(ls -t "$Q"/intgate-queue-$$-*.sh | head -1)" run
         fi
-        k=$(field key "$first")
-        ids=$(for i in $(ls "$Q/req" | sort); do [ "$(field key "$i")" = "$k" ] && echo "$i"; done | head -n "$MAXB")
-        gate $ids
+        gate $(nextbatch)
     done
     log "runner $$: queue empty"
 }
@@ -213,8 +249,9 @@ list() {
     for i in $(ls "$Q/req" 2>/dev/null | sort); do
         s=$(field sha "$i" | cut -c1-8)
         st=queued; [ -f "$Q/run/$i" ] && st="gating ($(sed -n 2p "$Q/run/$i"))"
-        echo "$i $s $st :: $(field key "$i")"
+        echo "$i $s $st :: $(gkey "$i")"
     done
+    [ -d "$Q/req" ] && [ -n "$(ls "$Q/req")" ] && echo "next batch: $(nextbatch | tr '\n' ' ')"
 }
 
 cmd=${1:-}; [ $# -gt 0 ] && shift
