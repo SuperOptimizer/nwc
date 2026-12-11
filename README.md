@@ -257,6 +257,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_GRAPHOPT_COST=measured` | graphopt's lowered cost from the joint search's measured-time model |
 | `NWC_PREC_FORCE=<pattern>` | the sites' formats, cyclic: `f` `b` `8` `4` (tests) |
 | `NWC_PREC_SET=file` | an A/B over auto's or the search's choice: lines `text formats`, the sites whose net op contains `text` (`*` all, `#i-j` by index) take `formats`, 5 of `f b 8 4 .` for act, grad, staged act, staged grad, weight (`.` keeps); the heads kept |
+| `NWC_PREC_GROUPS=8` / `4` | `NWC_PREC=search`: the choice refined by groups of sites (a region of the net at one resolution) at fp8 / mx4, admitted greedily, the most time saved first, while the A/B stays within the bound (opt-in; its own cache key) |
 | `NWC_PREC_SITES=file` | writes the sites, a line each: index, kind, format, voxels, net op (the input to `NWC_PREC_SET`) |
 | `NWC_NO_GEMM` | f32 convs / matmuls not lowered to the GEMM kernel (tests) |
 | `NWC_NO_DCONV=1` | GPU: implicit GEMM instead of the direct conv |
