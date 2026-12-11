@@ -94,9 +94,11 @@ podup() {   # NAME: wait (up to 10 min) until its ssh answers
 }
 rent() {   # NAME TYPE RATE: rent one pod when the spend allows
     sp=$(sh "$PODS/spend.sh" "$3" gate "$1" 2>&1) || { echo "intgate: renting $2 (\$$3/h): no: $(echo "$sp" | tail -1)"; return 1; }
+    # (listed before it is deployed: a gate stopped while deploy.sh waits for ssh - the queue's TERM reaches both - left its
+    # two pods up, unused, $1.14/h, and holding the gate budget, 2026-12-11; terminate.sh of a pod not there is harmless)
+    AUTOPODS="$AUTOPODS $1"
     # (deploy.sh waits for ssh, and terminates a pod that exits or has none in 2 min)
     sh "$PODS/deploy.sh" "$1" "$2" > /dev/null 2>&1 || { echo "intgate: no $2 to rent, or it did not come up"; return 1; }
-    AUTOPODS="$AUTOPODS $1"
     echo "intgate: rented $2 as $1 (\$$3/h)"
 }
 case " $HOSTS " in *" pod:auto"*)
