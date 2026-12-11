@@ -460,11 +460,17 @@ RTX 5060 Ti (gpu1), `NWC_GEMM=bf16`, cached tune, ms a step (min):
 | wf/sslout, `NET_SSL_LOGITS=1` | 59.2 | 21.2 | 1090 | |
 | wf/sslout, four passes over the logits | 26.6 | 25.9 | 17 | 209.8 |
 | wf/sslout, three (the row max taken once) | 24.0 | 23.4 | 17 | |
+| + redfuse: the sum and the argmax one read (two passes) | 21.5 | | 17 | |
+| + rowstats: the statistics in the GEMM's epilogue (no logits stored) | 19.1 | 18.6 | 17 | |
 
-What is left: the 32768x8192x256 logits GEMM writes 1.07 GB (at 32^3) that three reductions read back, ~10 ms against the
-GEMM's own 2.6 ms MAC floor: the row statistics belong in that GEMM's epilogue (or at least sibling reductions of different
-ops in one kernel: `redfuse` takes only same-op channel reductions). The GEMMs are 1.3-1.8x their floor (the 8192-wide K 256
-one the worst).
+`redfuse` now merges sibling warp reductions of different ops (a row's sum of exp(x - max) and its argmax, after the max:
+one read of the rows). Then `lower.c` `gemm_rowstats`: a GEMM whose product only row statistics read - a max, a sum, the
+sum of exp(x - M), the max of an expression comparing x with M (an argmax), loads ready before it (a label: cross entropy's
+target logit) - reduces each output tile's rows in its epilogue, in a fixed order, to partials per n tile its finish
+combines (online softmax). ssl_heads' logits GEMM: 4.59 ms + 2 x 2.6 ms of reductions -> 7.56 ms (cached tune: its new
+text untuned; 2.9x its MAC floor, the epilogue's passes over the accumulators), argmax equal on all 32768 rows against the
+unfused path, p within 1.2e-10. Left: that GEMM's tile under the epilogue (tuning, an mma epilogue reading the accumulators
+once), and the GEMMs at 1.3-1.5x.
 
 ## Per net: the 10 kernels losing the most time to their floor
 
