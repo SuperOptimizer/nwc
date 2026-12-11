@@ -1036,7 +1036,10 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
 nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w)
 {
     nt in[2] = {g, w};
-    nt_node *t = nwc_node(OP_CONV_BWD_DATA, NT_F32, f->in[0]->rank, f->in[0]->shape, 2, in);
+    int64_t s[NT_MAXDIM];   /* (the input's shape; its channels the weights': grad.c may pass weights sliced to some of them) */
+    memcpy(s, f->in[0]->shape, sizeof s);
+    s[1] = w->shape[1] * f->cv[9];
+    nt_node *t = nwc_node(OP_CONV_BWD_DATA, NT_F32, f->in[0]->rank, s, 2, in);
     memcpy(t->cv, f->cv, sizeof t->cv);
     t->a[4] = f->a[4], t->a[5] = f->a[5];   /* (the forward conv's weight format) */
     if (f->a[0] & NWC_CSP_CO) t->a[0] = NWC_CSP_CI;   /* (transposable 2:4: its weights 2:4 along its input channels) */

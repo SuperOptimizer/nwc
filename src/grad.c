@@ -74,6 +74,37 @@ static void attn_back(nt_node *t, nt g)
     }
 }
 
+/* A conv's input made by a concat along the channels (graph.c nt_concat: pads added; through a straight-through
+   quantisation), some of whose parts need no gradient (winding's 32 + 32 + the 1-channel input volume): the data gradient
+   only over the channels [*lo, *hi) of the parts that need one. Their pads in p[] (at most n); 0 when nothing is saved.
+   NWC_DG_CAT=0: off */
+static int cat_parts(nt_node *x, nt_node **p, int n, int *np, int64_t *lo, int64_t *hi)
+{
+    if (x->op == OP_QUANT) return cat_parts(x->in[0], p, n, np, lo, hi);
+    if (x->op == OP_ADD && x->nin == 2) {
+        for (int i = 0; i < 2; i++)
+            if (memcmp(x->in[i]->shape, x->shape, sizeof(int64_t) * (size_t)x->rank) || !cat_parts(x->in[i], p, n, np, lo, hi)) return 0;
+        return 1;
+    }
+    if (x->op != OP_PAD || x->dt != NT_F32) return 0;
+    for (int d = 0; d < x->rank; d++)
+        if (d != 1 && (x->a[d] || x->b[d])) return 0;
+    if (!x->in[0]->gneed) return 1;   /* (no gradient wanted: its channels are not computed) */
+    if (*np >= n) return 0;
+    p[(*np)++] = x;
+    if (x->a[1] < *lo) *lo = x->a[1];
+    if (x->a[1] + x->in[0]->shape[1] > *hi) *hi = x->a[1] + x->in[0]->shape[1];
+    return 1;
+}
+static int dg_cat(const nt_node *t, nt_node *x, nt_node **p, int *np, int64_t *lo, int64_t *hi)
+{
+    const char *e = getenv("NWC_DG_CAT");
+    if ((e && !strcmp(e, "0")) || t->cv[9] != 1 || x->rank < 3) return 0;
+    *np = 0, *lo = x->shape[1], *hi = 0;
+    if (!cat_parts(x, p, 8, np, lo, hi) || !*np) return 0;
+    return *hi - *lo < x->shape[1];
+}
+
 static void back(nt_node *t, nt g)
 {
     nt_node *x = t->nin ? t->in[0] : nullptr, *y = t->nin > 1 ? t->in[1] : nullptr;
@@ -159,7 +190,22 @@ static void back(nt_node *t, nt g)
         nt gd = g;
         if (!nwc_conv_direct(t) || !nwc_stored_fed(g, 1)) g = gd = nwc_act_quant(g, 1);
         else gd = nwc_act_staged(g, 1);
-        if (x->gneed) {
+        nt_node *cp[8];
+        int ncp = 0;
+        int64_t clo = 0, chi = 0;
+        if (x->gneed && dg_cat(t, x, cp, &ncp, &clo, &chi)) {
+            int64_t a[NT_MAXDIM] = {0}, b[NT_MAXDIM];
+            for (int d = 0; d < y->rank; d++) b[d] = y->shape[d];
+            a[1] = clo, b[1] = chi;
+            nt d = nwc_conv_bwd_data(t, gd, nt_slice(y, a, b));
+            if (!nwc_is_stored(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
+            for (int i = 0; i < ncp; i++) {
+                int64_t u[NT_MAXDIM] = {0}, v[NT_MAXDIM];
+                for (int k = 0; k < d->rank; k++) v[k] = d->shape[k];
+                u[1] = cp[i]->a[1] - clo, v[1] = u[1] + cp[i]->in[0]->shape[1];
+                acc(cp[i]->in[0], u[1] == 0 && v[1] == d->shape[1] ? d : nt_slice(d, u, v));
+            }
+        } else if (x->gneed) {
             nt d = nwc_conv_bwd_data(t, gd, y);
             /* producers' placement: an operand computed from stored activations gets its data gradient stored (its epilogue) */
             if (!nwc_is_stored(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
