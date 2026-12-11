@@ -778,20 +778,40 @@ static uint64_t gcand_hash(const gcfg *c, int nc)
    (a whole program's slots at once, unshared, were tens of GB for a ViT's step) */
 /* (-1: the device has no room for them (its free memory taken by the step's own arena or other processes): the kernel
    keeps its default schedule, untimed and not cached; the step runs, or fails at its own allocation) */
+enum { SCR_GUARD = 256, SCR_FILL = 0xa5 };
 static int scr_take(const jprog *p, void **scr, const int *sl, int ns)
 {
     for (int s = 0; s < ns; s++)
         if (!scr[sl[s]]) {
-            const size_t bytes = nwc_slot_bytes(&p->slot[sl[s]]) + 256;
+            const size_t bytes = nwc_slot_bytes(&p->slot[sl[s]]) + SCR_GUARD;
             if (cudaMalloc(&scr[sl[s]], bytes)) {
                 static int told;
                 cudaGetLastError(), scr[sl[s]] = nullptr;
                 if (!told++) fprintf(stderr, "nwc tune: no device memory for the tuner's scratch (%.1f MB): kernels keep their default schedules\n", bytes / 1e6);
                 return -1;
             }
-            ck(cudaMemset(scr[sl[s]], 0, bytes), "tune memset");
+            ck(cudaMemset(scr[sl[s]], 0, bytes - SCR_GUARD), "tune memset");
+            ck(cudaMemset((char *)scr[sl[s]] + bytes - SCR_GUARD, SCR_FILL, SCR_GUARD), "tune memset");
         }
     return 0;
+}
+/* the first of a kernel's slots whose guard (the SCR_GUARD bytes past its end) a candidate wrote, -1 none: a schedule that
+   writes out of bounds, never to be picked (a cached winner that did so would corrupt the step's neighbouring buffers) */
+static int scr_guard_hit(const jprog *p, void **scr, const int *sl, int ns)
+{
+    unsigned char g[SCR_GUARD];
+    for (int s = 0; s < ns; s++) {
+        if (!scr[sl[s]]) continue;
+        ck(cudaMemcpy(g, (char *)scr[sl[s]] + nwc_slot_bytes(&p->slot[sl[s]]), SCR_GUARD, cudaMemcpyDeviceToHost), "tune guard");
+        for (int j = 0; j < SCR_GUARD; j++)
+            if (g[j] != SCR_FILL) return s;
+    }
+    return -1;
+}
+static void scr_guard_reset(const jprog *p, void **scr, const int *sl, int ns)
+{
+    for (int s = 0; s < ns; s++)
+        if (scr[sl[s]]) ck(cudaMemset((char *)scr[sl[s]] + nwc_slot_bytes(&p->slot[sl[s]]), SCR_FILL, SCR_GUARD), "tune guard");
 }
 static void scr_drop(void **scr, const int *sl, int ns)
 {
@@ -1409,7 +1429,9 @@ static void tune_prep(jprog *p, void **scratch, ctune *t)
         if (tv && !strcmp(tv, "2") && cudaDeviceSynchronize())
             fprintf(stderr, "nwc tune: conv kernel %d candidate %d [%s] (load) failed: %s\n", t->i, c, t->seen[c], cudaGetErrorString(cudaGetLastError())), exit(1);
     }
-    if (cudaDeviceSynchronize()) cudaGetLastError();
+    const cudaError_t e = cudaDeviceSynchronize();
+    if (e) nwc_fail("nwc tune: conv kernel %d: loading its candidates (a launch of one block each) failed: %s (NWC_TUNE_VERBOSE=2 names the candidate)", t->i,
+                    cudaGetErrorString(e));
 }
 /* its buffers freed, but those a and b use */
 static void tune_release(void **scratch, const ctune *t, const ctune *a, const ctune *b)
@@ -1649,7 +1671,10 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
                 tune_prep(p, scratch, &T[nx]);
                 nwc_jt.tload += nwc_wall() - jq0;
             }
-            cudaEventSynchronize(ev[n]);
+            {
+                const cudaError_t e = cudaEventSynchronize(ev[n]);
+                if (e) nwc_fail("nwc tune: conv kernel %d round %d: a candidate failed: %s (NWC_TUNE_VERBOSE=2 names it)", t->i, t->round, cudaGetErrorString(e));
+            }
             for (int q = 0; q < n; q++) {
                 float ms = 0;
                 cudaEventElapsedTime(&ms, ev[q], ev[q + 1]);
@@ -1658,6 +1683,20 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
             for (int c = 0; c < nc; c++)
                 if (t->tm[c] > 0 && t->tm[c] < tb) tb = t->tm[c];
         }
+        if (scr_guard_hit(p, scratch, t->sl, t->ns) >= 0)   /* (someone wrote past a buffer: each run alone to find who) */
+            for (int c = 0; c < nc; c++) {
+                if (!(t->tm[c] > 0)) continue;
+                scr_guard_reset(p, scratch, t->sl, t->ns);
+                __mcuda_launch(t->m[c], t->cn[c], t->grid[c], t->block[c], t->shm[c], nullptr, cargs(t, c));
+                const cudaError_t e = cudaDeviceSynchronize();
+                if (e) nwc_fail("nwc tune: conv kernel %d candidate %d [%s] failed: %s", t->i, c, t->seen[c], cudaGetErrorString(e));
+                const int h = scr_guard_hit(p, scratch, t->sl, t->ns);
+                if (h < 0) continue;
+                fprintf(stderr, "nwc tune: conv kernel %d candidate %d [%s] writes past its buffer %d (slot %d): dropped\n", t->i, c, t->seen[c], h, t->sl[h]);
+                t->tm[c] = 1e30;
+                if (!c) fprintf(stderr, "nwc tune: conv kernel %d: its DEFAULT schedule writes out of bounds (the step runs it untuned)\n", t->i);
+            }
+        scr_guard_reset(p, scratch, t->sl, t->ns);
         idle = wall();
         int pick = -1;
         double rbest = 1e30, t0c = 1e30;
