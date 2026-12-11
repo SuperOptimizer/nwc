@@ -229,6 +229,7 @@ typedef struct jprog {
        kernels and copies captured as a CUDA graph, valid while the buffers it was captured with are the ones bound */
     struct glaunch *plan;
     void **ostage;                    /* per root: pinned host copy of an output (kind 0) */
+    void **oside;                     /* per root: a big output's device copy, downloaded on the copy stream while the next step runs (NWC_OUT_OVERLAP) */
     void *gexec;                      /* cudaGraphExec_t */
     void **gB, **gdst;                /* the bindings it was captured with */
     int gruns, gcaptures, nograph;

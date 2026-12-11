@@ -518,6 +518,26 @@ static int xdiff(const char *pa, const char *pb)
         if (b) snprintf(sb, sizeof sb, "%8.3f x%.1f", b->ms, b->fl > 0 ? b->ms / b->fl : 0);
         printf("  %+9.3f ms  %s -> %s  %s%s [%s]  %s\n", pr[i].d, sa, sb, a && b && a->used == 2 ? "~" : "", e->what, e->kn, strcmp(e->op, "-") ? e->op : "");
     }
+    /* the kernels by their time against their floor (x floor survives a clock or GPU change, raw ms does not): those whose ratio
+       rose by more than NWC_DIFF_RATIO (default 10 %), worth the rise at B's floor */
+    {
+        const double th = getenv("NWC_DIFF_RATIO") ? atof(getenv("NWC_DIFF_RATIO")) : 0.10;
+        xpair *rr = calloc((size_t)np + 1, sizeof *rr);
+        int nrr = 0;
+        double sum = 0;
+        for (int i = 0; i < np; i++) {
+            const xker *a = pr[i].a, *b = pr[i].b;
+            if (!a || !b || a->fl <= 0 || b->fl <= 0) continue;
+            const double ra = a->ms / a->fl, rb = b->ms / b->fl;
+            if (rb > (1 + th) * ra && (rb - ra) * b->fl > 1e-3) rr[nrr++] = (xpair){a, b, (rb - ra) * b->fl}, sum += (rb - ra) * b->fl;
+        }
+        qsort(rr, (size_t)nrr, sizeof *rr, by_absd);
+        printf("\nregressions against the floor (x floor up more than %.0f %%; %d kernels, %.3f ms at B's floors):\n", 100 * th, nrr, sum);
+        for (int i = 0; i < nrr && i < top; i++)
+            printf("  %+9.3f ms  x%.2f -> x%.2f  %s%s [%s]  %s\n", rr[i].d, rr[i].a->ms / rr[i].a->fl, rr[i].b->ms / rr[i].b->fl, rr[i].a->used == 2 ? "~" : "",
+                   rr[i].b->what, rr[i].b->kn, strcmp(rr[i].b->op, "-") ? rr[i].b->op : "");
+        free(rr);
+    }
     /* the remarks: gone in B (fixed, or the path no longer taken) and new in B */
     char ia[1024], ib[1024];
     for (int i = 0; i < A.nr; i++) {

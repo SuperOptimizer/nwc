@@ -663,3 +663,37 @@ static int test_udiv_magic(void)
     return bad != 0;
 }
 NWC_TEST_F(udiv_magic, NWC_T_QUICK);
+
+/* nt_step_end_async with big outputs (jit.c big_launch: past 64 MB each is copied on the device and downloaded on the copy
+   stream while the next step runs): y = 2 x + s (s the step) and a small sum, 4 steps launched back to back, each into its
+   own buffers (one page-locked, one malloc'd), all delivered as a synchronous step computes them */
+static int test_jit_async_big(void)
+{
+    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    nwc_set_backend(BK_GPU);
+    enum { N = 20 << 20, S = 4 };   /* (80 MB a tensor) */
+    float *x = malloc(sizeof(float) * N), *ys[S], *zs[S], sm[S];
+    for (int i = 0; i < N; i++) x[i] = (float)(i % 1000) * 0.25f;
+    for (int s = 0; s < S; s++) ys[s] = nt_host_alloc(sizeof(float) * N), zs[s] = malloc(sizeof(float) * N);
+    for (int s = 0; s < S; s++) {
+        nt_step_begin();
+        nt xi = nt_input(NT_F32, 1, (int64_t[]){N}, x);
+        nt y = nt_add(nt_muls(xi, 2), nt_muls(nt_exp(nt_muls(xi, 0)), (double)s)), z = nt_neg(y);
+        nt_out(y, ys[s]), nt_out(z, zs[s]), nt_out(nt_sum_all(nt_muls(xi, 1e-6)), &sm[s]);
+        nt_step_end_async();
+    }
+    nt_sync();
+    int bad = 0;
+    for (int s = 0; s < S; s++) {
+        int64_t e = 0;
+        for (int i = 0; i < N; i++) e += ys[s][i] != 2 * x[i] + (float)s || zs[s][i] != -(2 * x[i] + (float)s);
+        if (e) printf("  step %d: %lld wrong values\n", s, (long long)e), bad = 1;
+    }
+    printf("  %d async steps of 2 x %d MB outputs: %s (sum %g)\n", S, (int)(sizeof(float) * N >> 20), bad ? "wrong" : "all delivered", sm[S - 1]);
+    for (int s = 0; s < S; s++) nt_host_free(ys[s]), free(zs[s]);
+    free(x);
+    nt_free_all();
+    nwc_set_backend(BK_CPU);
+    return bad;
+}
+NWC_TEST_F(jit_async_big, NWC_T_QUICK | NWC_T_PLAIN);
