@@ -99,22 +99,38 @@ typedef struct {
 
 static int cmpi(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
 
-/* make sure some version of slot s holds its value at time t */
+/* make sure some version of slot s holds its value for a kernel reading it at time t: live through t, or (a second version
+   not yet made) recomputed / uploaded just before it, at t - 1. (Required only until t - 1, an input lost its live range at
+   its consumer's own time: the full winding net's training packed a recompute's output over the packed weights of the conv
+   recomputing it, read at that time) */
 static void require(const pctx *c, sv *v, int s, double t, int depth)
 {
     if (!c->inarena[s] || c->pinned[s] || depth > 64) return;
     sv *q = &v[s];
     if (t >= q->s0 && t <= q->e0) return;
     if (q->mode && t >= q->s1 && t <= q->e1) return;
-    if (q->mode && t < q->s1 && t > q->e0) {
-        q->s1 = t;
+    if (q->mode && t - 1 < q->s1 && t - 1 > q->e0) {
+        q->s1 = t - 1;
         if (q->mode == PM_RE)
-            for (int j = 0; j < c->nin[s]; j++) require(c, v, c->in[s][j], t - 1, depth + 1);
+            for (int j = 0; j < c->nin[s]; j++) require(c, v, c->in[s][j], q->s1, depth + 1);
         return;
     }
     if (q->mode) {
         if (t > q->e1) q->e1 = t;
     } else if (t > q->e0) q->e0 = t;
+}
+
+/* a recomputed slot's writer's split-K partials (a GEMM's k->part) in the arena, else -1: the recompute sums through partials
+   of its own, live at its time (rewrite), in the order the writer did. Recomputed without them (atomic adds into its output)
+   it summed in another order: not the same bits. The full winding net's training at 192^3 on 16 GB recomputed a split-K GEMM's
+   output whose max an argmax gradient compares against (x == max, counted): rows matched none, 0 / 0, NaN gradients from step
+   0 and f32's loss NaN from step 1. (Other writers' partials: a conv's hold its fused statistics too, which the recompute
+   leaves out; without partials its recompute gives the same bits, checked over winding's 405) */
+static int re_part(const pctx *c, const sv *v, int s)
+{
+    if (v[s].mode != PM_RE) return -1;
+    const kern *w = &c->p->k[c->writer[s]];
+    return w->kind == K_GEMM && w->part && c->inarena[w->part - 1] ? w->part - 1 : -1;
 }
 
 typedef struct { double t; int64_t d; } ev;
@@ -132,6 +148,8 @@ static double peak(const pctx *c, const sv *v, double target, double *excess, ev
         if (!c->inarena[s]) continue;
         E[n++] = (ev){v[s].s0, (int64_t)c->bytes[s]}, E[n++] = (ev){v[s].e0 + 1e-6, -(int64_t)c->bytes[s]};
         if (v[s].mode) E[n++] = (ev){v[s].s1, (int64_t)c->bytes[s]}, E[n++] = (ev){v[s].e1 + 1e-6, -(int64_t)c->bytes[s]};
+        const int ps = re_part(c, v, s);
+        if (ps >= 0) E[n++] = (ev){v[s].s1, (int64_t)c->bytes[ps]}, E[n++] = (ev){v[s].s1 + 1e-6, -(int64_t)c->bytes[ps]};
     }
     qsort(E, (size_t)n, sizeof *E, cmpev);
     double cur = 0, pk = 0, ex = 0;
@@ -158,7 +176,7 @@ static void apply(const pctx *c, sv *v, int s, int mode)
     for (int pass = 0; pass < 3; pass++)
         for (int r = 0; r < c->ns; r++)
             if (v[r].mode == PM_RE)
-                for (int j = 0; j < c->nin[r]; j++) require(c, v, c->in[r][j], v[r].s1 - 1, 0);
+                for (int j = 0; j < c->nin[r]; j++) require(c, v, c->in[r][j], v[r].s1, 0);
 }
 
 /* ---- offsets: biggest first, each at the lowest address free over its live range ---- */
@@ -229,7 +247,7 @@ static void remap_pool(xpool *x, const int *map, int own)
     if (own) x_free(x);
     *x = q;
 }
-int nwc_plan_hf_remaps;
+int nwc_plan_hf_remaps, nwc_plan_last_rp, nwc_plan_last_rpg;
 static void remap_kern(kern *k, const int *map, int own)
 {
     remap_pool(&k->p, map, own);
@@ -265,10 +283,16 @@ static void rewrite(pctx *c, sv *v)
     int *nslot = malloc((size_t)ns * sizeof *nslot);   /* the second version's slot */
     int nv = 0;
     for (int s = 0; s < ns; s++) nslot[s] = v[s].mode ? ns + nv++ : -1;
-    p->slot = realloc(p->slot, (size_t)(ns + nv) * sizeof *p->slot);
-    for (int s = 0; s < ns; s++)
+    int *pslot = malloc((size_t)ns * sizeof *pslot), np = 0;   /* (a recompute's own partials: re_part) */
+    for (int s = 0; s < ns; s++) pslot[s] = re_part(c, v, s) >= 0 ? ns + nv + np++ : -1;
+    p->slot = realloc(p->slot, (size_t)(ns + nv + np) * sizeof *p->slot);
+    for (int s = 0; s < ns; s++) {
         if (v[s].mode) p->slot[nslot[s]] = p->slot[s], p->slot[nslot[s]].node = nullptr;
-    p->nslot = ns + nv;
+        if (pslot[s] >= 0) p->slot[pslot[s]] = p->slot[re_part(c, v, s)], p->slot[pslot[s]].node = nullptr;
+    }
+    p->nslot = ns + nv + np;
+    nwc_plan_last_rp = np, nwc_plan_last_rpg = 0;
+    for (int s = 0; s < ns; s++) nwc_plan_last_rpg += pslot[s] >= 0 && p->k[c->writer[s]].kind == K_GEMM;
     /* the operations in time order */
     op *ops = malloc((size_t)(nk + 3 * ns + 1) * sizeof *ops);
     int no = 0;
@@ -279,7 +303,7 @@ static void rewrite(pctx *c, sv *v)
     }
     qsort(ops, (size_t)no, sizeof *ops, cmpop);
     /* every kernel reads the version of each slot live at its time */
-    int *map = malloc((size_t)(ns + nv) * sizeof *map);
+    int *map = malloc((size_t)(ns + nv + np) * sizeof *map);
     kern *nk2 = calloc((size_t)(no + 1), sizeof *nk2);
     double *kt = malloc((size_t)(no + 1) * sizeof *kt);
     int nkn = 0, nxf = 0;
@@ -288,7 +312,7 @@ static void rewrite(pctx *c, sv *v)
     size_t hoff = 0;
     for (int o = 0; o < no; o++) {
         const double t = ops[o].t;
-        for (int s = 0; s < ns + nv; s++) map[s] = -1;
+        for (int s = 0; s < ns + nv + np; s++) map[s] = -1;
         for (int s = 0; s < ns; s++)
             if (v[s].mode && !(t >= v[s].s0 && t <= v[s].e0) && t >= v[s].s1) map[s] = nslot[s];
         if (ops[o].type == 0 || ops[o].type == 1) {
@@ -300,7 +324,7 @@ static void rewrite(pctx *c, sv *v)
                 xpool q;
                 x_clone(&q, &k.p);
                 k.p = q;
-                k.nst = 0, k.shs1 = 0, k.part = 0;
+                k.nst = 0, k.shs1 = 0, k.part = pslot[s] >= 0 ? pslot[s] + 1 : 0;
                 map[s] = nslot[s];
                 k.out = nslot[s];
             }
@@ -344,17 +368,18 @@ static void rewrite(pctx *c, sv *v)
     }
     p->xfi[nkn + 1] = nxf;
     /* offsets: the versions' live ranges in the new order */
-    item *it = calloc((size_t)(ns + nv + 1), sizeof *it);
+    item *it = calloc((size_t)(ns + nv + np + 1), sizeof *it);
     for (int s = 0; s < ns; s++) {
         if (!c->inarena[s]) continue;
         it[s] = (item){c->bytes[s], 0, c->pinned[s] ? -1e300 : v[s].s0, c->pinned[s] ? 1e300 : v[s].e0};
         if (v[s].mode) it[nslot[s]] = (item){c->bytes[s], 0, v[s].s1, v[s].e1};
+        if (pslot[s] >= 0) it[pslot[s]] = (item){c->bytes[re_part(c, v, s)], 0, v[s].s1, v[s].s1};
     }
     /* (slots outside the arena get no item: size 0, never in conflict) */
-    p->arena_bytes = pack(it, ns + nv);
-    for (int s = 0; s < ns + nv; s++)
+    p->arena_bytes = pack(it, ns + nv + np);
+    for (int s = 0; s < ns + nv + np; s++)
         if ((s < ns && c->inarena[s]) || (s >= ns)) p->slot[s].off = it[s].off;
-    free(it), free(map), free(nslot), free(ops), free(kt);
+    free(it), free(map), free(nslot), free(pslot), free(ops), free(kt);
 }
 
 static double now_s(void);
@@ -362,6 +387,7 @@ int nwc_plan_last_bd;
 void nwc_plan(jprog *p)
 {
     const int ns = p->nslot, nk = p->nk, gpu = p->backend == BK_GPU;
+    nwc_plan_last_rp = nwc_plan_last_rpg = 0;
     pctx c = {.p = p, .ns = ns, .nk = nk, .bw_pcie = 12e9};
     c.inarena = calloc((size_t)ns + 1, 1), c.pinned = calloc((size_t)ns + 1, 1), c.cand = calloc((size_t)ns + 1, 1);
     c.bytes = calloc((size_t)ns + 1, sizeof *c.bytes), c.writer = malloc(((size_t)ns + 1) * sizeof *c.writer);
@@ -434,7 +460,7 @@ void nwc_plan(jprog *p)
             if (!skip) c.in[s][c.nin[s]++] = sl[j];
         }
     }
-    ev *E = malloc((size_t)(4 * ns + 4) * sizeof *E);
+    ev *E = malloc((size_t)(6 * ns + 4) * sizeof *E);
     const double live = peak(&c, v, 0, nullptr, E, nullptr);
     const int64_t budget = nwc_plan_nobudget ? 0 : nwc_vram_budget();
     const double target0 = budget ? (double)budget - (double)nwc_persist_bytes() : 0;

@@ -247,3 +247,79 @@ static int test_plan_recompute_dgrad(void)
     return bad;
 }
 NWC_TEST_F(plan_recompute_dgrad, NWC_T_QUICK | NWC_T_PLAIN);   /* (the planner's choices, in f32: under fp8 / mx4 the data-gradient convs are another kind) */
+
+/* recomputes give the original's bits (the same kernels, deterministic here: exact equality). A split-K GEMM's output and a
+   conv stack, recomputed under 30% of the live peak: each recompute's inputs live at its own time (plan.c require: they were
+   kept only until the time before it, and the conv's packed weights shared the arena with the recompute's output, 1e-1
+   off), a GEMM's recompute summing through partials of its own (re_part; the full winding net at 192^3 on 16 GB recomputed
+   one without, in another order, and an argmax gradient comparing x == max found no match in some rows: 0 / 0, NaN) */
+enum { GM = 256, GK = 8192, GN = 256 };   /* (16 output tiles: split-K) */
+static nt GP;
+static void gstep(float *l, float **g, const float *xg)
+{
+    nt_step_begin();
+    nt x = nt_input(NT_F32, 2, (int64_t[]){GM, GK}, xg);
+    nt y = nt_matmul(x, GP), m = nt_amax(y, 1u << 1, 1);   /* (each row's max) */
+    nt s = nt_mean_all(m);
+    static float xin[NB * S * S * S];
+    for (int i = 0; i < NB * S * S * S; i++) xin[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    const int pad[3] = {1, 1, 1};
+    nt h = nt_mul(nt_input(NT_F32, 5, (int64_t[]){NB, 1, S, S, S}, xin), nt_add(nt_const(1), nt_mul(s, nt_const(0.01))));
+    for (int i = 0; i < NL; i++) h = nt_relu(nt_add(nt_conv(h, W[i], nullptr, pad, nullptr, 1), nt_reshape(Bi[i], 5, (int64_t[]){1, C, 1, 1, 1})));   /* (no norm: plan_conv_stats) */
+    nt loss = nt_add(nt_mean_all(nt_square(nt_sub(h, nt_const(0.5)))), s);
+    nt ps[1 + 3 * NL], gs[1 + 3 * NL];
+    ps[0] = GP;
+    for (int i = 0; i < NL; i++) ps[1 + 3 * i] = W[i], ps[2 + 3 * i] = Bi[i], ps[3 + 3 * i] = Bi[i];   /* (G unused) */
+    nt_grad(loss, 1 + 3 * NL, ps, gs);
+    nt_out(loss, l);
+    for (int i = 0; i < 1 + 3 * NL; i++) nt_out(gs[i], g[i]);
+    nt_step_end();
+}
+static int test_plan_recompute_parts(void)
+{
+    unsetenv("NWC_WG_ATOMIC");
+    if (env_backend() != BK_GPU) return NWC_SKIP;
+    for (int i = 0; i < NL; i++) {
+        char nm[3][16];
+        snprintf(nm[0], 16, "w%d", i), snprintf(nm[1], 16, "g%d", i), snprintf(nm[2], 16, "b%d", i);
+        W[i] = nt_param(nm[0], 5, (int64_t[]){C, i ? C : 1, 3, 3, 3});
+        G[i] = nt_param(nm[1], 1, (int64_t[]){C}), Bi[i] = nt_param(nm[2], 1, (int64_t[]){C});
+        nt_init_he(W[i], 27 * (i ? C : 1), 110 + i);
+        nt_init_uniform(G[i], 0.8, 1.2, 120 + i), nt_init_uniform(Bi[i], -0.1, 0.1, 130 + i);
+    }
+    GP = nt_param("gp", 2, (int64_t[]){GK, GN});
+    nt_init_he(GP, GK, 140);
+    float *xg = malloc(sizeof(float) * GM * GK);
+    for (int i = 0; i < GM * GK; i++) xg[i] = (float)sin(i * 0.013) + 0.2f * (float)cos(i * 0.0007);
+    int64_t n[1 + 3 * NL];
+    float *ref[1 + 3 * NL], *got[1 + 3 * NL], l0, l1;
+    n[0] = (int64_t)GK * GN;
+    for (int i = 0; i < 3 * NL; i++) n[1 + i] = i % 3 ? C : C * (i ? C : 1) * 27;
+    for (int i = 0; i < 1 + 3 * NL; i++) ref[i] = malloc((size_t)n[i] * sizeof(float)), got[i] = malloc((size_t)n[i] * sizeof(float));
+    nt_set_vram(0);
+    nwc_jit_reset();
+    gstep(&l0, ref, xg);
+    const nt_mem_info m0 = nt_mem_last();
+    setenv("NWC_PLAN", "recompute", 1);
+    int bad = 0, rp = 0;
+    for (int pct = 90; pct >= 10 && !rp; pct -= 20) {
+        nt_set_vram(m0.live * pct / 100 + m0.params);
+        nwc_jit_reset();
+        gstep(&l1, got, xg);
+        rp = nwc_plan_last_rpg;
+        const int re = nt_mem_last().recompute;
+        for (int rep = 0; rep < 2; rep++) gstep(&l1, got, xg);
+        double e = fabs(l1 - l0) / fabs(l0);
+        for (int i = 0; i < 1 + 3 * NL; i++) e = fmax(e, maxrel(ref[i], got[i], n[i]));
+        printf("  budget %d%% of the live peak: %d recomputed, %d with partials of their own, %d of them GEMMs; max rel diff %.1e%s\n", pct, re,
+               nwc_plan_last_rp, rp, e, e != 0 ? " FAIL" : "");
+        bad |= e != 0;   /* (the same kernels, the same partials: the same bits) */
+    }
+    unsetenv("NWC_PLAN");
+    nt_set_vram(-1);
+    nwc_jit_reset();
+    for (int i = 0; i < 1 + 3 * NL; i++) free(ref[i]), free(got[i]);
+    free(xg);
+    return bad || !rp;
+}
+NWC_TEST_F(plan_recompute_parts, NWC_T_QUICK | NWC_T_PLAIN);
