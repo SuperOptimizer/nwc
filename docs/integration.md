@@ -89,7 +89,8 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
   one from /data/perf-repo did). While the runner lives it also holds gpu0's new owner file, so a direct gate
   (INTGATE_DIRECT=1) waits for gpu0 instead of taking it between batches.
 - **GPU use on forlindesk2:** gpu0 is the gates' alone. Agents' own runs (timing, profiles, surveys, tests) take
-  `flock /tmp/intgate-gpu1.lock` on gpu1 (CUDA_VISIBLE_DEVICES=1), or a pod. 2026-12-11: a gate (2240 s of jobs) took
+  `sh scripts/gpurun.sh CMD...` on gpu1 (a dry run first, MCUDA_DRY: its kernels compiled into the cache outside the
+  lock; then CMD under `/tmp/intgate-gpu1.lock`, CUDA_VISIBLE_DEVICES=1, with nothing left to compile), or a pod. 2026-12-11: a gate (2240 s of jobs) took
   57 min, 20 of them waiting for gpu0 and never getting gpu1 behind five agents' runs. Nine gates queueing on two GPUs while
   both sat idle (2026-12-10) are the reason.
 - **Output:** `WORK/time.log` (`step|host|start|end|exit|note`, epoch s: prep, seeding, build, every job),

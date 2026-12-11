@@ -339,6 +339,20 @@ mccmain() {
         ONMAIN="$ONMAIN $m"
         t=$(git -C "$QM" log -1 --format=%ct "$r" 2>/dev/null); [ "${t:-0}" -gt $bt ] && bt=$t MMAIN=$m
     done
+    # main's README's mcc (installed here, ~/.local/mcc-<rev>) when it is newer: a request on an older one (its VERSION an
+    # ancestor of the README's) gates on it, with the rest, whether or not a request names it or microc's main has it yet.
+    # A bump (a newer mcc than the README's) keeps its own. (Eleven gates on fb88cab, cc8e81e and 0e9abf8 made three batches)
+    rr=$(git -C "$QR" show refs/remotes/origin/main:README.md 2>/dev/null | sed -n 's/.*tested with mcc \([0-9a-f]\{7,\}\).*/\1/p' | head -1)
+    rm_=$(readlink -f "$HOME/.local/mcc-$rr/mcc" 2>/dev/null)
+    [ -n "$rr" ] && [ -x "$rm_" ] || return 0
+    git -C "$QM" cat-file -e "$rr^{commit}" 2>/dev/null || { [ -z "${LISTONLY:-}" ] && timeout 120 git -C "$QM" fetch -q origin 2>/dev/null &&
+        git -C "$QM" cat-file -e "$rr^{commit}" 2>/dev/null; } || return 0   # (a batch branch: microc's main may follow later)
+    [ -n "$MMAIN" ] && ! git -C "$QM" merge-base --is-ancestor "$(cat "$(dirname "$MMAIN")/VERSION" 2>/dev/null)" "$rr" 2>/dev/null && return 0
+    for m in $(for i in $(ls "$Q/req"); do set -- $(field args "$i"); while [ $# -gt 0 ]; do [ "$1" = -m ] && echo "$2"; shift; done; done | sort -u); do
+        r=$(cat "$(dirname "$m")/VERSION" 2>/dev/null) || continue
+        git -C "$QM" merge-base --is-ancestor "$r" "$rr" 2>/dev/null && ONMAIN="$ONMAIN $m"
+    done
+    MMAIN=$rm_
 }
 # Order: first come, first served by a batch's oldest request (ids start with the time queued); warm-cache runs (-U,
 # warmmain.sh) after every branch gate, except a new mcc's first (below). (The oldest compiler went first: f13b10e's batch waited 4 h behind the newer
