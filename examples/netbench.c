@@ -2,7 +2,8 @@
    build/examples/netbench [-s steps] [-m train|infer|both] [net[:patch] ...]   (default: every net, both modes)
    Per net and mode it runs build/examples/nets/<net> twice: plain (step time: min and median of `steps` after the net's
    warm-up, which compiles, tunes and searches) and with NWC_PROFILE=1 (each kernel's device time, DRAM bytes, multiply-adds
-   and roofline floor = max(bytes / bandwidth, MACs / tensor rate)). It prints markdown: a summary row per net and mode
+   and roofline floor = max(bytes / bandwidth, MACs / tensor rate)); a step's floor is the larger of its kernels' floors and
+   its host transfers at the link's rate (NETBENCH_PCIE_GBS, 28). It prints markdown: a summary row per net and mode
    (step time, the kernels' time, the sum of their floors, step / floor) and per net the 10 kernels losing the most time
    against their floor. The environment passes through (NWC_BACKEND=gpu, NWC_GEMM=bf16, NWC_CACHE, ...). */
 #include <stdio.h>
@@ -13,7 +14,7 @@
 typedef struct { double ms, floor, mb, gmac, lost; int k; char bound[4], what[96]; } kline;
 typedef struct {
     char net[64], mode[8], in[64], real[64], params[16];
-    double smin, smed, kms, fms, gmac, mb, arena;
+    double smin, smed, kms, fms, kfms, gmac, mb, arena, hmb, hms;
     int nk, ok;
     kline top[10];
 } result;
@@ -68,6 +69,8 @@ static void bench(const char *spec, const char *mode, int steps, result *r)
     snprintf(r->real, sizeof r->real, "%.*s", (int)(pa - re - 6), re + 6);
     sscanf(pa + 8, "%15s", r->params);
     sscanf(st + 9, "%lf %lf", &r->smin, &r->smed);
+    char *hm = strstr(p, " host_mb ");
+    if (hm) r->hmb = atof(hm + 9);
     free(s);
     s = slurp(err);   /* NWC_PLAN_VERBOSE=1 (set here): the step's device arena (the last program's) */
     for (char *a = s; a && (a = strstr(a, "nwc plan: ")); a++) {
@@ -109,6 +112,14 @@ static void bench(const char *spec, const char *mode, int steps, result *r)
     for (int i = 0; i < nk && i < 10; i++) r->top[i] = ks[i];
     free(ks), free(s);
     r->ok = nk > 0;
+    /* the host link: a step's input up and output down (or target up) can be no faster than PCIe, NETBENCH_PCIE_GBS (default
+       28: measured on a 5060 Ti, PCIe 5.0 x8 - ssl_heads at 32^3 downloads 1.07 GB in 38.3 ms). The floor is the larger of
+       the kernels' floors and that (they may overlap: the download is pipelined with the step's last kernels) - else an output-bound step (ssl_heads' 8.6 GB of logits) reads
+       as a slow kernel set */
+    const double pcie = getenv("NETBENCH_PCIE_GBS") ? atof(getenv("NETBENCH_PCIE_GBS")) : 28.0;
+    r->hms = r->hmb / pcie;   /* MB / (GB/s) = ms */
+    r->kfms = r->fms;         /* (the kernels' own floor: "kernels x" is against it) */
+    if (r->hms > r->fms) r->fms = r->hms;
 }
 
 int main(int argc, char **argv)
@@ -164,8 +175,9 @@ int main(int argc, char **argv)
     for (int j = 0; j < nr; j++) {
         const result *r = &rs[j];
         if (!r->ok) continue;
-        printf("\n### %s, %s (%s): %.1f ms a step, kernels %.1f ms, floor %.2f ms (step x%.1f, kernels x%.1f), %.0f GMAC, %.2f GB\n\n",
-               r->net, r->mode, r->in, r->smin, r->kms, r->fms, r->smin / r->fms, r->kms / r->fms, r->gmac, r->mb / 1e3);
+        printf("\n### %s, %s (%s): %.1f ms a step, kernels %.1f ms, floor %.2f ms (step x%.1f, kernels x%.1f), %.0f GMAC, %.2f GB, "
+               "host %.0f MB (%.1f ms on the link)\n\n",
+               r->net, r->mode, r->in, r->smin, r->kms, r->fms, r->smin / r->fms, r->kms / r->kfms, r->gmac, r->mb / 1e3, r->hmb, r->hms);
         printf("| kernel | ms | floor ms | bound | x | lost ms |\n|---|---|---|---|---|---|\n");
         for (int t = 0; t < 10 && t < r->nk; t++)
             printf("| k%d %s | %.3f | %.3f | %s | %.1f | %.3f |\n", r->top[t].k, r->top[t].what, r->top[t].ms, r->top[t].floor, r->top[t].bound,

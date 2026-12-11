@@ -866,6 +866,9 @@ int main(int argc, char **argv)
     printf("net %s mode %s in", NET_NAME, train ? "train" : "infer");
     for (int i = 0; i < cfg.rank; i++) printf("%c%lld", i ? 'x' : ' ', (long long)cfg.in[i]);
     printf(" real %s params %.2fM step_ms %.3f %.3f", cfg.real, (double)NP.count / 1e6, ts[warm], ts[warm + steps / 2]);
+    /* (the bytes a step moves between host and device: the input up, and the output down (inference) or the target up
+       (training); netbench's floor counts them at the link's rate) */
+    printf(" host_mb %.1f", (double)(n + no) * sizeof(float) / 1e6);
     if (train) printf(" loss %.4f %.4f", first, loss);
     if (train && nt_devices() > 1) printf(" devices %d", nt_devices());
     if (micro > 1) printf(" micro %d", micro);

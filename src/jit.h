@@ -61,6 +61,9 @@ typedef struct {
 
 typedef enum { K_MAP, K_SCATTER, K_MX4, K_GEMM, K_CONV, K_CONVW, K_QST, K_ATTN } kkind;
 typedef enum { R_NONE, R_SUM, R_MAX } kred;
+/* a GEMM epilogue's row statistic (kern rs): the max or sum of an expression of the product (and of the column, loads ready
+   before the GEMM); the sum of exp(g - M) with M the max of g; the max of an expression comparing g with its max M (an argmax) */
+typedef enum { RS_MAX, RS_SUM, RS_SEXP, RS_SELMAX } rskind;
 typedef struct {
     kkind kind;
     int out;                          /* slot */
@@ -107,7 +110,14 @@ typedef struct {
     int ar;                           /* MAP: a copy whose output the replicas all-reduce in place, their number (dp.c) */
     int64_t slo, sn;                  /* SCATTER, exact sums (part): the targets [slo, slo + sn) it adds (lower.c scatter_chunks; sn 0: all) */
     int nxo, xo[8], xr[8];            /* MAP without a reduction, row-major: further outputs, slots xo stored xr at the output's index
-                                         (lower.c absorb: an optimiser's moments with its parameter) */
+                                         (lower.c absorb: an optimiser's moments with its parameter); a reduction (lower.c redfuse):
+                                         sibling reductions over the same domain, xr reduced by xop[j] (R_SUM / R_MAX) */
+    int xop[8];
+    /* GEMM (GPU): row statistics in its epilogue, not its product stored (lower.c gemm_rowstats): its product's only readers were
+       rs reductions along its rows (a large head's max, sum of exp(x - max), argmax, logsumexp, a target's logit), now xo[j] the
+       slot of statistic j, xr[j] its summand in this pool (the product var 4, statistic i's row value var 5 + i), rsk[j] its kind
+       (RS_*), rsd[j] the max it depends on; out the partials [row][n tile][rspf] a finish (<name>_f) combines */
+    int rs, rsk[8], rsd[8], rsf[8], rspf;
     /* QST (a stored format's writer): domain [N][spatial...][blocks], v[rank] the channel in the block (red[0] values); root the
        value; dc[0] the format, dc[1] the rounding seed, dc[2] C, dc[3] the spatial size */
     /* CONV forward form: group statistics its epilogue adds up (lower.c stat_of): st[i] the summand, an expression of the output
