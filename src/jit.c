@@ -333,6 +333,27 @@ static const struct nwc_libm libm = {expf, logf, sqrtf, tanhf, sinf, cosf, floor
 static int backend = -1;
 static jprog **tab;
 static size_t tabcap, tabn;
+static size_t esize(nt_dtype dt);
+static int64_t dev_reads, dev_nreads;   /* step results kept on the device (nt_read's: a root of kind 2) */
+/* what this process holds on the device besides the persistent tensors, for a step that does not fit (plan.c): the arenas
+   and output copies of the programs held (each keeps its arena until nwc_jit_reset or its eviction), results kept on the
+   device, the precompile workers */
+void nwc_dev_held(char *buf, size_t n)
+{
+    int64_t ar = 0, os = 0;
+    int np = 0, npa = 0;
+    for (size_t i = 0; i < tabcap; i++) {
+        const jprog *p = tab ? tab[i] : nullptr;
+        if (!p || p->backend != BK_GPU) continue;
+        np++;
+        if (p->arena) ar += (int64_t)p->arena_bytes, npa++;
+        for (int r = 0; p->oside && r < p->nroot; r++)
+            if (p->oside[r]) os += (int64_t)p->slot[p->root[r].slot].numel * esize(p->slot[p->root[r].slot].dt);
+    }
+    snprintf(buf, n, "%d programs held, %d with arenas of %.2f GB in all, %.2f GB of their output copies, %lld results kept on the device "
+                     "(%.2f GB), %d precompile workers%s",
+             np, npa, ar / 1e9, os / 1e9, (long long)dev_nreads, dev_reads / 1e9, pool.n, pool.n && !pool.own ? " (each with a context)" : "");
+}
 static nwc_jit_stats stats;
 
 /* NWC_BACKEND, else the GPU when mcuda runs on one (a device there and MCUDA_BACKEND not cpu), else the CPU */
@@ -424,7 +445,7 @@ void nwc_jit_free_node(nt_node *t)
         nwc_dp_free_node(t);
     }
     if (t->xbuf) {
-        if (t->xdev) cudaFree(t->xbuf);
+        if (t->xdev) cudaFree(t->xbuf), dev_reads -= (int64_t)t->xdbytes, dev_nreads--, t->xdbytes = 0;
         else free(t->xbuf);
         t->xbuf = nullptr;
     }
@@ -1767,6 +1788,9 @@ static void arena_alloc(jprog *p)
                     "%.2f GB of the device free; try a smaller patch or batch (the nets: argument 3, NWC_NET_BATCH), NWC_ACT=fp8 or mx4, "
                     "NWC_VRAM to plan for less, or a larger GPU\n",
             tot / 1e9, p->arena_bytes / 1e9, nwc_persist_bytes() / 1e9, fr / 1e9);
+    char held[400];
+    nwc_dev_held(held, sizeof held);
+    fprintf(stderr, "nwc: held on the device besides: %s\n", held);
     exit(2);
 }
 /* ---- kernels named by their text ----
@@ -2754,6 +2778,30 @@ static void enqueue_kernels(jprog *p, void **B)
             for (int j = 0; j < k->nxo; j++) nancheck_slot(p, i - 1, B, k->xo[j], "xo");
             for (int j = 0; j < k->nst; j++) nancheck_slot(p, i - 1, B, k->sts[j], "stats");
         }
+        if (getenv("NWC_NANWATCH")) {   /* (debugging: the watched slot's non-finite count after each kernel, when it changes) */
+            static int64_t last = -1;
+            const char *ws = getenv("NWC_NANWATCH");
+            const int w = atoi(ws + (*ws == 'h'));   /* (h<b>: the slot's hash, each change) */
+            if (w < p->nslot && p->slot[w].numel) {
+                const int64_t n = p->slot[w].numel;
+                float *h = malloc((size_t)n * 4);
+                ck(cudaDeviceSynchronize(), "nanwatch");
+                ck(cudaMemcpy(h, B[w], (size_t)n * 4, cudaMemcpyDeviceToHost), "nanwatch");
+                int64_t bad = 0;
+                if (*ws == 'h') {
+                    uint64_t hs = 1469598103934665603ull;
+                    for (int64_t j = 0; j < n; j++) hs = (hs ^ (uint64_t)((const uint32_t *)h)[j]) * 1099511628211ull;
+                    bad = (int64_t)(hs >> 1);
+                } else
+                    for (int64_t j = 0; j < n; j++) bad += !isfinite(h[j]);
+                free(h);
+                if (bad != last) fprintf(stderr, "nanwatch: before kernel %d (out b%d, kind %d): b%d %lld %s\n", i, p->k[i].out, p->k[i].kind, w, (long long)bad, *ws == 'h' ? "(hash)" : "non-finite"), last = bad;
+            }
+        }
+        if (p->nxf) nwc_plan_xfer(p, i, B, gstream);
+        if (seen && p->nxf)   /* (the transfers first: a download's join before a buffer sharing its memory is poisoned; an upload ahead of its first reader, NWC_MEM_OVERLAP: not poisoned over at that reader) */
+            for (int j = p->xfi[i]; j < p->xfi[i + 1]; j++)
+                if (p->xf[j].dir) seen[p->xf[j].slot] = 1;
         if (seen) {   /* each temporary poisoned before the first kernel touching it */
             int sl[256];
             const int m = nwc_kslots(p, &p->k[i], sl);
@@ -2761,10 +2809,16 @@ static void enqueue_kernels(jprog *p, void **B)
                 const int s = j < m ? sl[j] : p->k[i].sts[j - m];
                 if (seen[s] || p->slot[s].kind != SB_TEMP) continue;
                 seen[s] = 1;
+                if (getenv("NWC_NANWATCH")) {
+                    const char *ws = getenv("NWC_NANWATCH");
+                    const int w = atoi(ws + (*ws == 'h'));
+                    const char *a = B[s], *b = B[w];
+                    if (w < p->nslot && a < b + nwc_slot_bytes(&p->slot[w]) && b < a + nwc_slot_bytes(&p->slot[s]))
+                        fprintf(stderr, "nanwatch: kernel %d poisons b%d, sharing b%d's memory\n", i, s, w);
+                }
                 if (nwc_slot_bytes(&p->slot[s])) ck(cudaMemsetAsync(B[s], 0xff, nwc_slot_bytes(&p->slot[s]), gstream), "nancheck");
             }
         }
-        if (p->nxf) nwc_plan_xfer(p, i, B, gstream);
         static cudaEvent_t ev[2];   /* NWC_PROFILE: device time between events either side of the launch */
         if (prof && !profg && !ev[0]) ck(cudaEventCreate(&ev[0]), "event"), ck(cudaEventCreate(&ev[1]), "event");
         if (prof && !profg) ck(cudaEventRecord(ev[0], gstream), "event");
@@ -2779,6 +2833,7 @@ static void enqueue_kernels(jprog *p, void **B)
         }
     }
     free(seen);
+    if (p->nxf) nwc_plan_xfer(p, p->nk, B, gstream);   /* (the copy stream's transfers joined: NWC_MEM_OVERLAP) */
     if (nancheck() && p->nk) {
         const kern *k = &p->k[p->nk - 1];
         nancheck_slot(p, p->nk - 1, B, k->out, "out");
@@ -2806,6 +2861,7 @@ static void enqueue_tail(jprog *p, void **B, nt_node *const *roots, nt_node *con
         if (r->kind == 0 && !out_big(p, r)) ck(cudaMemcpyAsync(p->ostage[i], B[r->slot], bytes, cudaMemcpyDeviceToHost, gstream), "output download");
         else if (r->kind == 2 && !roots[i]->xbuf) {
             ck(cudaMalloc(&roots[i]->xbuf, bytes ? bytes : 1), "read alloc");
+            roots[i]->xdbytes = bytes, dev_reads += (int64_t)bytes, dev_nreads++;
             ck(cudaMemcpyAsync(roots[i]->xbuf, B[r->slot], bytes, cudaMemcpyDeviceToDevice, gstream), "read copy");
             roots[i]->xdev = 1;
         }
@@ -3205,6 +3261,7 @@ void nwc_jit_time_kernels(jprog *p, int nr, nt_node *const *roots, double *kt, i
             ck(cudaEventElapsedTime(&ms, ev[0], ev[1]), "event");
             if (ms * 1e-3 < kt[i]) kt[i] = ms * 1e-3;
         }
+        if (p->nxf) nwc_plan_xfer(p, p->nk, B, gstream);
     }
     prof = pv;
     inputs_free(p, I, B);
