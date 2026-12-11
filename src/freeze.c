@@ -229,7 +229,7 @@ static char *cu_source(const jprog *p, int pi)
             for (int a = 0; a < l->ns; a++) sp(&b, "%sB[%d]", a ? ", " : "", l->sl[a]);
             sp(&b, ");\n        ");
         }
-        sp(&b, "p%d_k%d<<<dim3(g[0], g[1], g[2]), dim3(b[0], b[1], b[2]), shm, (cudaStream_t)stream>>>(", i, pi, i);
+        sp(&b, "p%d_k%d<<<dim3(g[0], g[1], g[2]), dim3(b[0], b[1], b[2]), shm, (cudaStream_t)stream>>>(", pi, i);
         for (int a = 0; a < l->ns; a++) sp(&b, "%sB[%d]", a ? ", " : "", l->sl[a]);
         if (l->fname) {   /* (its finish after it: conv_cu.c stats_fin, emit.c emit_cu_gemm_fin) */
             sp(&b, ");\n        p%d_k%d_f<<<dim3(%u, %u, %u), dim3(%u, %u, %u), 0, (cudaStream_t)stream>>>(", pi, i, l->fgrid[0], l->fgrid[1], l->fgrid[2],
