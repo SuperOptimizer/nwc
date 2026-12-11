@@ -2239,9 +2239,16 @@ static int x_import(xpool *d, const xpool *s, int e, int *memo)
     return memo[e] = x_node(d, n);
 }
 /* the slots kernel k may write (conservative: every slot it touches but does not load) */
+/* (its outputs: out, the further outputs, the epilogue's sums or partials - sts, which it reads as a parameter, so not by the
+   load test below: a QST kernel's channel-sum partials (qsum_partials) were taken as only read, and redfuse moved the kernel
+   summing them above it; villawind's loss was NaN once recompute() changed which sums fused) */
 static int kwrites(const jprog *p, const kern *k, int s)
 {
-    if (s == k->out) return 1;
+    if (s == k->out || (k->wpart && s == k->wpart - 1) || (k->shs1 && s == k->shs1 - 1) || (k->kind == K_CONV && k->q2 && s == k->q2 - 1)) return 1;
+    for (int j = 0; j < k->nxo; j++)
+        if (s == k->xo[j]) return 1;
+    for (int j = 0; j < k->nst; j++)
+        if (s == k->sts[j]) return 1;
     for (int e = 0; e < k->p.n; e++)
         if (k->p.x[e].k == X_LOAD && k->p.x[e].a == s) return 0;
     int sl[256];
