@@ -1823,10 +1823,17 @@ static void *feed_worker(void *arg)
     }
     return nullptr;
 }
-static void feed_pop(feed_t *f, nt_wds_item *it)
+static void feed_pop(feed_t *f, nt_wds_item *it, int prefer_M)   /* the oldest item, one of prefer_M sheets if the ring has one */
 {
     pthread_mutex_lock(&f->mu);
     while (!f->cnt) pthread_cond_wait(&f->ne, &f->mu);
+    for (int i = 0; i < f->cnt; i++) {
+        const int j = (f->head + i) % f->q;
+        if (f->ring[j].M != prefer_M) continue;
+        const nt_wds_item t = f->ring[j];
+        f->ring[j] = f->ring[f->head], f->ring[f->head] = t;
+        break;
+    }
     *it = f->ring[f->head], f->head = (f->head + 1) % f->q, f->cnt--;
     pthread_cond_signal(&f->nf);
     pthread_mutex_unlock(&f->mu);
@@ -1959,6 +1966,7 @@ static int fit_main(int argc, char **argv)
         nt_step_end();
         free(z), fitem_free(&x);
     }
+    nwc_jit_reset();   /* (each program keeps its device arena: at 192^3 one training step's fills the card) */
     const size_t cl = strlen(ckpt);
     const int nwck = cl > 5 && !strcmp(ckpt + cl - 5, ".nwck");
     nt_opt opt[NGROUP];
@@ -2017,6 +2025,13 @@ static int fit_main(int argc, char **argv)
         nt_wds_item_free(&it);
     }
 
+    int *vord = malloc(sizeof(int) * (size_t)(nval + 1));   /* the validation items by sheet count (fewer program switches) */
+    for (int i = 0; i < nval; i++) vord[i] = i;
+    for (int a = 1; a < nval; a++)
+        for (int b = a; b > 0 && (vx[vord[b - 1]].ct ? vx[vord[b - 1]].M : -1) > (vx[vord[b]].ct ? vx[vord[b]].M : -1); b--) {
+            const int t = vord[b];
+            vord[b] = vord[b - 1], vord[b - 1] = t;
+        }
     feed_t fd = {.d = dtr, .n = nt_wds_len(dtr), .seed = seed * 1000003u + (uint64_t)step0, .q = 2 * accum + workers};
     fd.ring = calloc((size_t)fd.q, sizeof *fd.ring);
     pthread_mutex_init(&fd.mu, nullptr), pthread_cond_init(&fd.ne, nullptr), pthread_cond_init(&fd.nf, nullptr);
@@ -2026,7 +2041,9 @@ static int fit_main(int argc, char **argv)
 
     const int64_t sched = steps > 1 ? steps : 1, warmup = warm < (sched / 4 > 1 ? sched / 4 : 1) ? warm : (sched / 4 > 1 ? sched / 4 : 1);
     double t_stall = 0, t_prep = 0, t_prog = 0, t_ckpt = 0, t_val = 0, t_wall0 = now(), t_log = now();
-    int64_t nprog = 0, nst = 0, crops = 0;
+    int64_t nprog = 0, nst = 0, crops = 0, nreplan = 0;
+
+    int curM = -2;   /* the sheet count of the programs held (a program a count: switching drops them, nwc_jit_reset) */
     double sl = 0, sbn = 0, ssf = 0;
     int nsl = 0, nsf = 0;
     char path[1200];
@@ -2037,8 +2054,12 @@ static int fit_main(int argc, char **argv)
         for (int k = 0; k < accum; k++) {
             double t = now();
             nt_wds_item it;
-            feed_pop(&fd, &it);
+            feed_pop(&fd, &it, curM);
             t_stall += now() - t, t = now();
+            if (it.M != curM) {
+                if (curM != -2) nwc_jit_reset(), nreplan++;
+                curM = it.M;
+            }
             fitem_t x;
             fitem_make(&it, &x);
             nt_wds_item_free(&it);
@@ -2108,6 +2129,8 @@ static int fit_main(int argc, char **argv)
         }
         if (nval && (step % val_every == 0 || last)) {   /* with the EMA weights */
             t = now();
+            nwc_jit_reset(), nreplan++;
+            int vM = -2;
             float **keep = malloc(sizeof(float *) * (size_t)ntr);
             for (int g = 0, o = 0; g < NGROUP; g++)
                 for (int j = 0; j < opt[g].n; j++, o++) {
@@ -2118,9 +2141,14 @@ static int fit_main(int argc, char **argv)
             int nv = 0, nvs = 0;
             int64_t nerr = 0, cap = 0;
             float *errs = nullptr;
-            for (int i = 0; i < nval; i++) {
+            for (int ii = 0; ii < nval; ii++) {
+                const int i = vord[ii];
                 if (!vx[i].ct) continue;
                 const int64_t M = vx[i].M, nf = M * GF * GF;
+                if (M != vM) {
+                    if (vM != -2) nwc_jit_reset(), nreplan++;
+                    vM = (int)M;
+                }
                 float lv = 0, bv = 0, sv = 0, *pp = malloc(12 * (size_t)(nf ? nf : 1)), *pv = malloc(4 * (size_t)(nf ? nf : 1));
                 floss_t fl = {0};
                 dec_t d;
@@ -2160,6 +2188,7 @@ static int fit_main(int argc, char **argv)
                 p50 = errs[(nerr - 1) / 2], p90 = errs[(int64_t)floor(0.9 * (double)(nerr - 1))];
             }
             free(errs);
+            nwc_jit_reset(), nreplan++, curM = -2;
             t_val += now() - t;
             printf("[VAL %6lld] ema: loss=%.4f band_normal=%.4f surface=%.4f err_n=%.3f p50=%.3f p90=%.3f f1=%.3f (%d items, %d with sheets, %lld vertices) %.1f s\n",
                    (long long)step, vl / fmax(nv, 1), vb / fmax(nv, 1), vs / fmax(nvs, 1), nerr ? ens / (double)nerr : 0.0, p50, p90,
@@ -2201,6 +2230,9 @@ static int fit_main(int argc, char **argv)
                       "winding fit: %.1f ms a step writing checkpoints and exports", 1e3 * t_ckpt / n);
         nwc_remark_ms("run", 2, "fit-validation", 1e3 * t_val / n, "a larger --val-every or fewer --val-items",
                       "winding fit: %.1f ms a step validating (EMA swap, %d items)", 1e3 * t_val / n, nval);
+        nwc_remark_ms("run", 2, "fit-replan", 0, "one program for every sheet count (sheets padded and masked), or several arenas in one budget",
+                      "winding fit: %lld program switches in %lld steps (a program a sheet count; each switch replans and reloads the step)",
+                      (long long)nreplan, (long long)nst);
         nwc_remark_ms("run", 2, "fit-syncs", 0, "one program a step (the accumulation, AdamW and the EMA together)",
                       "winding fit: %.1f programs a step (%d accumulated items, AdamW, the EMA), each ending in a host sync", (double)nprog / n, accum);
         nwc_remark_ms("run", 2, "fit-device-idle", step_ms - dev_ms - 1e3 * (t_val + t_ckpt) / n, "prefetch deeper; overlap the host's work with the programs",
