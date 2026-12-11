@@ -1041,6 +1041,20 @@ static int stat_ok(const lw *L, const nt_node *t, const nt_node *y, const nt_nod
         return stat_ok(L, t->in[0], y, s, 1);
     return !after(L, t, y);
 }
+/* the operand t of a sum over y's epilogue reads a large buffer other than y (a quarter of y's elements or more): the epilogue
+   would load it an element at a time at the output's places, unstaged. A data gradient's GN-backward sums reloading the
+   forward's 4-bit x and recomputing its norm and SiLU ran 10.2 ms where the conv alone runs 4.5 (winding 32 x 32 at 192^3,
+   RTX 5060 Ti) and a reduction after it reads both once. NWC_STAT_BIGLD=0: fused anyway */
+static int stat_bigld(const lw *L, const nt_node *t, const nt_node *y, int depth)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_STAT_BIGLD") && !strcmp(getenv("NWC_STAT_BIGLD"), "0"));
+    if (!on || t == y || depth > 64) return 0;
+    if (L->slot[t->lix - 1] >= 0 || is_leaf(t)) return nwc_numel(t) * 4 >= nwc_numel(y);
+    for (int k = 0; k < t->nin; k++)
+        if (stat_bigld(L, t->in[k], y, depth + 1)) return 1;
+    return 0;
+}
 /* the direct conv below the operand t, through elementwise ops and reshapes */
 static nt_node *stat_conv(const lw *L, nt_node *t, int depth)
 {
@@ -1074,7 +1088,7 @@ static nt_node *m2_match(const lw *L, const nt_node *s, nt_node **vp, nt_node **
         L->slot[e->lix - 1] >= 0 || v->op != OP_RESHAPE || L->slot[v->lix - 1] >= 0)
         return nullptr;
     nt_node *y = stat_conv(L, v, 0);
-    if (!y || y->rank != 5 || y->shape[0] != s->shape[0] || y->shape[1] % s->shape[1] || !stat_ok(L, v, y, s, 0)) return nullptr;
+    if (!y || y->rank != 5 || y->shape[0] != s->shape[0] || y->shape[1] % s->shape[1] || !stat_ok(L, v, y, s, 0) || stat_bigld(L, v, y, 0)) return nullptr;
     *vp = v, *mp = e->in[0];
     return y;
 }
@@ -1165,7 +1179,7 @@ static void find_stats(lw *L)
             continue;
         nt_node *y = stat_conv(L, s->in[0], 0);
         if (!y || y->rank != 5 || y->shape[0] != s->shape[0] || y->shape[1] % s->shape[1] || cnt[y->lix - 1] == 3) continue;
-        if (!stat_ok(L, s->in[0], y, s, 0)) continue;
+        if (!stat_ok(L, s->in[0], y, s, 0) || stat_bigld(L, s->in[0], y, 0)) continue;
         L->stat_of[i] = y->lix - 1, cnt[y->lix - 1]++;
     }
     free(cnt);

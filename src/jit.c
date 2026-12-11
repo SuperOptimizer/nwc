@@ -86,7 +86,10 @@ __attribute__((constructor)) static void precompile_child(void)
         snprintf(nt, sizeof nt, "%d", nwc_cpus());
         setenv("MCUDA_THREADS", nt, 0);
     }
-    if (!getenv("NWC_PRECOMPILE_WORKER")) return;
+    if (!getenv("NWC_PRECOMPILE_WORKER")) {
+        if (getenv("NWC_JIT_TIMES")) atexit(jt_dump);   /* (warm runs too: their first runs, the kernels loaded) */
+        return;
+    }
     const int verbose = getenv("NWC_JIT_VERBOSE") != nullptr;
     const double c0 = nwc_wall();
     if (!getenv("NWC_PRECOMPILE_OWN")) cudaFree(nullptr);   /* (own SASS needs no context: mcuda makes one if it falls back) */
@@ -231,8 +234,6 @@ static int pool_done(int s0, int s1)   /* whether seq s0 .. s1 - 1 are all done 
 }
 static void pool_open(void)
 {
-    static int jt_on = -1;
-    if (jt_on < 0 && (jt_on = getenv("NWC_JIT_TIMES") != nullptr)) atexit(jt_dump);
     nwc_perflint();   /* (NWC_PERFLINT sets MCC_PERF_REMARKS for the workers to inherit) */
     if (pool.n || strcmp(mcuda_backend(), "gpu")) return;
     const char *e = getenv("NWC_JIT_PROCS");
@@ -2866,7 +2867,10 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
 done:
     p->gruns++;
     htp(4);
-    if (async) return;
+    if (async) {   /* (an async first run: its enqueue - the kernels loaded at their first launches - counted) */
+        if (jfirst) nwc_jt.first += nwc_wall() - jf0;
+        return;
+    }
     ck(cudaStreamSynchronize(gstream), "kernels");
     gdt_take();
     if (profg && p->gruns > 2)   /* (the first runs compile and tune) */
