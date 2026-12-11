@@ -1950,21 +1950,19 @@ static int fit_main(int argc, char **argv)
     nval = nval > nt_wds_len(dva) ? nt_wds_len(dva) : nval;
     printf("winding fit: %d training windows, %d validation items\n", nt_wds_len(dtr), nval);
 
-    /* the parameters (a dry build), the checkpoint, the optimisers and the EMA */
+    /* the parameters (a dry build at 32^3 with one sheet: the parameters' shapes do not depend on the cube's side, and a dry
+       build at the training side held its device memory into the training step: 17 GB of a 24 GB card at 144^3), the
+       checkpoint, the optimisers and the EMA */
     {
-        nt_wds_item it;
-        if (nt_wds_get(nval ? dva : dtr, 0, seed, 0, &it)) { fprintf(stderr, "winding fit: no item\n"); return 1; }
-        fitem_t x;
-        fitem_make(&it, &x);
-        nt_wds_item_free(&it);
-        const int64_t m1 = x.M ? x.M : 1;
-        x.M = m1;
+        const int side = SIDE, tok = TOK;
+        SIDE = 32, TOK = 4;
+        float *z = calloc((size_t)(32 * 32 * 32 + 16 + EDIM), 4);
         nt_step_begin();
-        enc_t e = encode(fin(5, (int64_t[]){1, 1, SIDE, SIDE, SIDE}, x.ct));
-        float *z = calloc((size_t)(m1 * EDIM), 4);
-        decode(&e, fin(2, (int64_t[]){m1, 3}, x.an), fin(3, (int64_t[]){m1, 3, 3}, x.fr), fin(1, (int64_t[]){m1}, z), fin(2, (int64_t[]){m1, EDIM}, z));
+        enc_t e = encode(fin(5, (int64_t[]){1, 1, 32, 32, 32}, z));
+        decode(&e, fin(2, (int64_t[]){1, 3}, z), fin(3, (int64_t[]){1, 3, 3}, z), fin(1, (int64_t[]){1}, z), fin(2, (int64_t[]){1, EDIM}, z));
         nt_step_end();
-        free(z), fitem_free(&x);
+        free(z);
+        SIDE = side, TOK = tok;
     }
     nwc_jit_reset();   /* (each program keeps its device arena: at 192^3 one training step's fills the card) */
     const size_t cl = strlen(ckpt);
