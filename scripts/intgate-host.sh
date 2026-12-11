@@ -24,7 +24,7 @@
 #   det             determinism: norm_repeat, ufsm_tiny's train losses twice equal, its inference output bitwise equal
 #   nan:NET         scripts/nancheck.sh NET (5 train steps, finite loss)
 #   smoke:NET       NET train 1 and infer 1 (examples/nets), exit 0, a result line, finite loss
-#   cpu             the suite on the CPU (MCUDA_BACKEND=cpu NWC_BACKEND=cpu)
+#   cpu             scripts/lint.sh (gcc diagnostics, check only), then the suite on the CPU (MCUDA_BACKEND=cpu NWC_BACKEND=cpu)
 #   microc          microc's make test (MICROC: its checkout, built), in parallel (MU_J)
 set -u
 cmd=$1; shift
@@ -109,6 +109,8 @@ ref)
         timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
     suite_check "$O/t-def.log" ;;
 cpu)
+    # (a second compiler's diagnostics first, scripts/lint.sh: a C23 constraint mcc misses fails the job)
+    MCC=$NWC_MCC sh scripts/lint.sh > "$O/lint.log" 2>&1 || { tail -20 "$O/lint.log"; echo "cpu: lint failed ($O/lint.log)"; exit 1; }
     MCUDA_BACKEND=cpu NWC_BACKEND=cpu timeout 3600 build/nwc test > "$O/t-cpu.log" 2>&1
     suite_check "$O/t-cpu.log" cpu ;;
 det)
