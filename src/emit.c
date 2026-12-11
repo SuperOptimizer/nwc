@@ -1015,6 +1015,15 @@ static void loads_of(const kern *k, int e, int *ls, int *n, int cap, int depth)
                        x->k == X_BIN || x->k == X_SEL ? x->b : -1, x->k == X_SEL ? x->c : -1};
     for (int i = 0; i < 3; i++) loads_of(k, ch[i], ls, n, cap, depth + 1);
 }
+/* (also where some large operands are read along the output, if at least as many are contiguous along another axis: a
+   group norm of a channels-last conv output plus a row-major residual, written row-major - the channels-last loads
+   coalesce through the tile, the row-major ones hit L1 across it. NWC_TMAP_MIX=0: not) */
+static int tmap_mix(void)
+{
+    static int v = -1;
+    if (v < 0) v = !getenv("NWC_TMAP_MIX") || atoi(getenv("NWC_TMAP_MIX"));
+    return v;
+}
 int nwc_cu_tmap(const kern *k, int *vo, int *vi)
 {
     static int off = -1;
@@ -1029,7 +1038,7 @@ int nwc_cu_tmap(const kern *k, int *vo, int *vi)
     if (o < 0 || k->shape[o] < 8) return 0;
     /* the strides of each large operand (a quarter of the output or more) at the middle of the domain (selects such as a
        concat's pick their operand there, not at the origin) */
-    int ls[64], nl = 0, cnt[NT_MAXDIM] = {0};
+    int ls[64], nl = 0, cnt[NT_MAXDIM] = {0}, co = 0;
     loads_of(k, k->root, ls, &nl, 64, 0);
     int64_t v[2 * NT_MAXDIM + 4] = {0};
     for (int d = 0; d < k->rank; d++) v[d] = k->shape[d] / 2;
@@ -1040,7 +1049,11 @@ int nwc_cu_tmap(const kern *k, int *vo, int *vi)
         v[o]++;
         const int64_t so = nwc_ieval(&k->p, x->b, v) - i0;
         v[o]--;
-        if (so == 1) return 0;   /* read along the output already */
+        if (so == 1) {   /* read along the output already */
+            if (!tmap_mix()) return 0;
+            co++;
+            continue;
+        }
         for (int d = 0; d < k->rank; d++) {
             if (d == o || k->shape[d] < 8) continue;
             v[d]++;
@@ -1052,7 +1065,7 @@ int nwc_cu_tmap(const kern *k, int *vo, int *vi)
     int bi = -1;
     for (int d = 0; d < k->rank; d++)
         if (cnt[d] && (bi < 0 || cnt[d] > cnt[bi])) bi = d;
-    if (bi < 0) return 0;
+    if (bi < 0 || cnt[bi] < co) return 0;
     *vo = o, *vi = bi;
     return 1;
 }
