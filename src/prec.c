@@ -114,9 +114,9 @@ int nwc_psites(int nr, nt_node *const *roots, site **out)
     for (size_t i = 0; i < n; i++) {
         nt_node *t = v[i];
         if (roots && !pset_has(&R, t)) continue;
-        if (t->op == OP_QUANT && t->a[4] > 0) s[t->a[4] - 1] = (site){t->a[3] == 2 ? S_SACT + (int)t->a[5] : (int)t->a[5], t, {0}, 'f'};
+        if (t->op == OP_QUANT && t->a[4] > 0) s[t->a[4] - 1] = (site){.kind = t->a[3] == 2 ? S_SACT + (int)t->a[5] : (int)t->a[5], .t = t, .p = 'f'};
         else if ((t->op == OP_CONV || t->op == OP_ATTN || t->op == OP_MATMUL) && t->a[4] > 0)
-            s[t->a[4] - 1] = (site){S_W, t, {0}, '8'};   /* (attention: its k calibrated; a GEMM its B) */
+            s[t->a[4] - 1] = (site){.kind = S_W, .t = t, .p = '8'};   /* (attention: its k calibrated; a GEMM its B) */
     }
     free(R.k);
     for (int i = 0; i < ns; i++)

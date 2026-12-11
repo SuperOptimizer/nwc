@@ -83,7 +83,7 @@ static void f8_plan(aplan *c)
     c->res = 0;
     for (int nw = 16; nw >= 4 && !c->res && !nores; nw /= 2) {
         c->QT = 16 * nw;
-        c->res = f8_smem(c, rup((int)c->Sk, 64)) <= nwc_gpu_smem(), c->NW = nw;
+        c->res = f8_smem(c, rup((int)c->Sk, 64)) <= (size_t)nwc_gpu_smem(), c->NW = nw;
     }
     if (!c->res) c->NW = 8;
     while (c->NW > 1 && 8 * c->NW >= c->Sq) c->NW /= 2;
@@ -91,7 +91,7 @@ static void f8_plan(aplan *c)
     if (ew) c->NW = atoi(ew);
     c->QT = 16 * c->NW, c->nqt = (c->Sq + c->QT - 1) / c->QT;
     c->smem = f8_smem(c, c->res ? rup((int)c->Sk, 64) : 64);
-    if (c->smem > nwc_gpu_smem()) c->res = 0, c->smem = f8_smem(c, 64);
+    if (c->smem > (size_t)nwc_gpu_smem()) c->res = 0, c->smem = f8_smem(c, 64);
     /* resident keys are staged once for G query tiles: as many as leave 2 blocks an SM */
     const char *eg = getenv("NWC_ATTN_FP8_G");
     int64_t G = !c->res ? 1 : eg ? atoi(eg) : c->B * c->nqt / (2 * sms());
@@ -938,7 +938,6 @@ static void emit_fwd32(sbuf *b, const jprog *p, int ki, const splan *c)
     stage32(b, k, k->at[1], "kt", c->KS, 64, c->D4, c->D, "j0", c->Sk, "v2", "v3", 0, c->NT, 8);
     stage32(b, k, k->at[2], "vs", c->VS, 64, 16 * c->NJ, c->Dv, "j0", c->Sk, "v2", "v4", 1, c->NT, 8);   /* (v transposed) */
     sb(b, "        __syncthreads();\n");
-    static const char xyzw[] = "xyzw";
     for (int i = 0; i < 4; i++) sb(b, "        float s%d_0 = 0.f, s%d_1 = 0.f, s%d_2 = 0.f, s%d_3 = 0.f;\n", i, i, i, i);
     /* 4 head columns at a time: q rows ty * 4 + i, keys tx + 16 j */
     mm_stx(b, "s", "qt", c->QS, "kt", c->KS, c->D4, 16, 4);

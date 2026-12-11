@@ -123,7 +123,7 @@ static int aug_full(int bk)
     float lo = 1e9f, hi = -1e9f;
     for (int i = 0; i < V; i++) lo = fminf(lo, x[i]), hi = fmaxf(hi, x[i]);
     for (int i = 0; i < V; i++) bad |= r[i] < lo - 1e-5f || r[i] > hi + 1e-5f;
-    return bad | worst > 2e-3 | lab > L / 100;
+    return bad || worst > 2e-3 || lab > L / 100;
 }
 static int test_aug_full_cpu(void) { return aug_full(BK_CPU); }
 NWC_TEST_F(aug_full_cpu, NWC_T_QUICK);

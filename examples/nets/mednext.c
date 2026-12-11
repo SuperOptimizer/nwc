@@ -1,4 +1,4 @@
-/* 21. MedNeXt v1-B (vesuvius mednext/*.py): stem 1^3 1 -> 32; 4 encoder levels + bottleneck + 4 decoder levels of 2 ConvNeXt
+/* 21. MedNeXt v1-B (vesuvius mednext/NAME.py): stem 1^3 1 -> 32; 4 encoder levels + bottleneck + 4 decoder levels of 2 ConvNeXt
    blocks each (depthwise 3^3 conv, GroupNorm per channel, 1^3 expand x r, GELU, 1^3 project, residual), expansion ratios
    2 3 4 4 4 4 4 3 2; strided depthwise down blocks (1^3 stride-2 residual), up blocks (2x up + depthwise conv; 1^3 residual),
    additive skips, head 1^3 -> 2 (CE). Real: 128 / 192 / 256^3 B2. */

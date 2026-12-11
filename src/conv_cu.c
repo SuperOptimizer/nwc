@@ -107,7 +107,7 @@ static int plan_ok(const dplan *c)
         return c->smem <= 227 * 1024 && c->ST >= 2 && c->ST <= 6 && (c->TZ == 1 || c->TZ == 2 || c->TZ == 4) && (!c->qo || c->qo == ST_BF16 || c->Co > 32);
     if ((c->sq && !c->mx) || (c->tp && (c->mx != 2 || c->CK != 32)) || (c->sp && (c->CK % 32 || c->wg || !c->bf || (c->mx && (c->CK != 64 || c->tp || c->f8 || c->w4))))) return 0;
     if (c->msk && !c->wg && (c->mblk % c->TZ || c->TY != 8 || c->TX != 8)) return 0;   /* (block sparsity: a tile within a block) */
-    if (c->smem > nwc_gpu_smem() || c->nthr > 1024 || c->nthr < 32 || c->ST < 1 || c->ST > 2 || c->MB < 1 || c->MB > 4) return 0;
+    if (c->smem > (size_t)nwc_gpu_smem() || c->nthr > 1024 || c->nthr < 32 || c->ST < 1 || c->ST > 2 || c->MB < 1 || c->MB > 4) return 0;
     /* a stored output: each block of channels (32, or all of them up to 32) within one warp's tiles */
     if (c->qo && c->qo != ST_BF16 && !c->wg && !((c->Co > 32 && c->BM % 32 == 0 && c->MT % 2 == 0) || (c->WM == 1 && c->cbm == 1))) return 0;
     if (c->wino)
@@ -676,7 +676,7 @@ static void value_fast(sbuf *b, const kern *k, int root, const char *dst, int in
     for (const char *q = s; *q;) {
         int hit = 0;
         for (int i = 0; i < 2 && !hit; i++)
-            if (!strncmp(q, from[i], strlen(from[i])) && (q == s || !(q[-1] == '_' || (q[-1] | 32) >= 'a' && (q[-1] | 32) <= 'z'))) sb(b, "%s", to[i]), q += strlen(from[i]), hit = 1;
+            if (!strncmp(q, from[i], strlen(from[i])) && (q == s || !(q[-1] == '_' || ((q[-1] | 32) >= 'a' && (q[-1] | 32) <= 'z')))) sb(b, "%s", to[i]), q += strlen(from[i]), hit = 1;
         if (!hit) sb(b, "%c", *q++);
     }
     sb(b, "%*s%s = t%d;\n%*s}\n", ind + 4, "", dst, root, ind, "");

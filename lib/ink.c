@@ -8,7 +8,7 @@
 #include <time.h>
 #include "ink_int.h"
 
-/* ---- the SDK's profiles (src/ink_sdk/profiles/*.toml): checkpoint path under the models directory, scale, depth, tile,
+/* ---- the SDK's profiles (src/ink_sdk/profiles/NAME.toml): checkpoint path under the models directory, scale, depth, tile,
    stride, batch, direction, family variant ---- */
 const ink_profile ink_profiles[] = {
     {"timesformer@gp-scroll1", INK_TIMESFORMER, "timesformer-gp-scroll1/model.safetensors", 7.91, 26, 64, 16, 16, INK_REVERSE, 8, 6},

@@ -56,7 +56,7 @@ static nt logits(ink_model *m, nt x)   /* [B][1][H][W] */
 {
     const int *a = m->p->arch ? m->p->arch : ARCH;
     const int *w = a, *cnt = a + 5, *dc = a + 10;
-    const int64_t B = nt_dim(x, 0), D = nt_dim(x, 2), H = nt_dim(x, 3), W = nt_dim(x, 4);
+    const int64_t D = nt_dim(x, 2);
     char nm[96];
     nt y = conv3(x, "stem", w[0], nullptr), skip[4];
     for (int i = 0; i < 5; i++) {
