@@ -208,3 +208,49 @@ static int test_scatter_repeat(void)
     return diff || far;
 }
 NWC_TEST_F(scatter_repeat, NWC_T_QUICK);
+
+/* ... in chunks of targets (lower.c scatter_chunks: a chunk's scratch under NWC_MEM_SCATTER_MB; here 3 and 10 chunks): the same
+   exact sums */
+static int test_scatter_chunks(void)
+{
+    setenv("NWC_MEM_SCATTER_MB", "0.01", 1);
+    const int r = test_scatter_repeat();
+    unsetenv("NWC_MEM_SCATTER_MB");
+    return r;
+}
+NWC_TEST_F(scatter_chunks, NWC_T_QUICK);
+
+/* ... few sources into many targets (64K into 1M; 1 MB chunks: 24 of them, the sources' values and targets stored once by a map,
+   lower.c scatter_chunks): the same bits as one unchunked scatter (NWC_MEM_SCATTER_MB=0) */
+static void scatter_few(float *o, const int32_t *ix, const float *v, int m, int no)
+{
+    nt_step_begin();
+    nt I = nt_input(NT_I32, 1, (int64_t[]){m}, ix), V = nt_input(NT_F32, 1, (int64_t[]){m}, v);
+    nt_out(nt_scatter_add(I, nt_mul(V, nt_adds(V, 1.0)), no), o);
+    nt_step_end();
+}
+static int test_scatter_chunks_pre(void)
+{
+    if (!gpu_here()) return printf("  no GPU\n"), NWC_SKIP;
+    enum { M = 1 << 16, NO = 1 << 20 };
+    int32_t *ix = malloc(M * 4);
+    float *v = malloc(M * 4), *o[2] = {malloc(NO * 4), malloc(NO * 4)};
+    unsigned s = 7;
+    for (int i = 0; i < M; i++) ix[i] = (int)(lcg(&s) >> 8) % (NO / 64), v[i] = unif(&s) * (i % 2 ? 1e3f : 1e-5f);   /* (collisions) */
+    for (int i = 0; i < M; i += 3) ix[i] = (int)(lcg(&s) >> 8) % NO;
+    nwc_set_backend(BK_GPU);
+    setenv("NWC_MEM_SCATTER_MB", "0", 1);
+    scatter_few(o[0], ix, v, M, NO);
+    setenv("NWC_MEM_SCATTER_MB", "1", 1);
+    nwc_jit_reset();
+    scatter_few(o[1], ix, v, M, NO);
+    unsetenv("NWC_MEM_SCATTER_MB");
+    nt_free_all();
+    nwc_set_backend(BK_CPU);
+    int diff = 0;
+    for (int j = 0; j < NO; j++) diff += memcmp(&o[0][j], &o[1][j], 4) != 0;
+    printf("  %d of %d outputs differ chunked%s\n", diff, NO, diff ? " FAIL" : "");
+    free(ix), free(v), free(o[0]), free(o[1]);
+    return diff != 0;
+}
+NWC_TEST_F(scatter_chunks_pre, NWC_T_QUICK);
