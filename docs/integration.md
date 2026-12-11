@@ -57,18 +57,29 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
    /data/nwc-gateq/podsdir names it (and /data/nwc-gateq/pods is above 0; both off for now, the user's no-rentals
    decision of 2026-12-11). vast.py: interruptible (bid) instances by default, Blackwell (sm_120) only unless
    VAST_CC=any, verified hosts with reliability >= 0.95, bandwidth <= $3/TB each way, storage <= $0.30/GB/month,
-   8+ cores, 30+ GB RAM; ranked by the hourly rate (bid + storage), or with VAST_JOB=heavy (data fetches, training
-   that streams crops, checkpoint copies) by rate + traffic cost + the rate over the download time at the host's
-   measured speed - the nearly free bandwidth hosts first. Never two of ours on one machine (a second bid there
+   8+ cores, 30+ GB RAM; ranked by the job's cost there: rate x (hours + download time at the host's measured
+   speed) + GB in and out at its $/GB, per job type (VAST_JOB: gate, bench, mega-a, mega-b, ...; vast.py PROFILES,
+   mega's ~35-48 GB of crops a run): the nearly free bandwidth hosts first for anything that downloads. Never two of ours on one machine (a second bid there
    outbid our first). The image's own entry point runs (runtype "args": dropbear on 22 from PUBLIC_KEY; vast's "ssh"
-   runtype replaces it and found no sshd in our FROM-scratch image), port 22 published; ssh in 17-49 s. Spend: the
-   live rate of every nwc-* instance plus the approvals of the last 5 minutes (spend.ledger) within $2.50/h in all
-   and $1.50/h for gate instances, and $5 of credit. An outbid instance is stopped by vast (status PREEMPTED, its
+   runtype replaces it and found no sshd in our FROM-scratch image), port 22 published; ssh in 17-49 s. Spend: by purpose
+   (the name: gate*, perf*/pool*, mega*/train*, else general), the live rate of each class's nwc-* instances plus its
+   approvals of the last 5 minutes (spend.ledger) within its cap and all of them within the total - /data/nwc-vast/caps:
+   gate 1.50, perf 1.00, mega-train 2.50, general 1.00, total 2.50 $/h (the total raised to ~5 for mega's SSL
+   pretraining, M3, Dec 16-27, then back) - so one purpose cannot starve another; and $5 of credit. An outbid instance is stopped by vast (status PREEMPTED, its
    disk kept) and runs again when its bid is the highest.
    **Preemption in a gate**: a remote host lost under a job (its pod listed as not running, or three ssh tries
    20 s apart unanswered) is not the job's failure: the job goes back to the queue's head for another host (twice at
    most), the lost host takes no more jobs, and the other hosts wait while any remote job is running, since it may
    come back.
+   **Gates on vast alone** (GATEQ/gpus empty, GATEQ/podsdir /data/nwc-vast, GATEQ/pods N): N pods, the first
+   `pod:auto=big` (30 GB or more: a 5090 or a PRO 6000, for dinovol_vit's 24 GB train), the CPU suite on them too; a
+   bisection's half one pod. No pod to be had: the gate tries every 2 min for 30 min, then borrows gpu0 once. The
+   summary gives each pod's rate, time up, GB in and out (/proc/net/dev) and cost, and PODS/usage.log keeps them. The
+   first full one (2026-12-11): 39 jobs on a 5090, a 5060 Ti and a PRO 4000, 0 failed, 371 s of jobs, 659 s in all,
+   $0.10, 0.03 GB pulled (code and mcc from GitHub, kernels compiled cold). acc:winding runs on a pod from the
+   private HF copy of its references (verditelabs/nwc-refs, zstd: scripts/vast/hfrefs.py uploaded them once, niced
+   and throttled; scripts/refs.sh fetches them once per instance, the token over ssh's stdin into a 600 header
+   file, deleted after) and the public checkpoint (scrollprize/winding_surface_model).
    **Long training** on interruptible instances: `scripts/vast/train.sh NAME CMD` (in /data/nwc-vast, setsid nohup)
    rents nwc-NAME (heavy ranking, 150 GB disk), sets up the training repo (TRAIN_REPO, SuperOptimizer/mega, with its
    submodules) and mcc from GitHub, and runs CMD with NWC_CKPT_DIR=/root/ckpt, restarting it whenever the instance is

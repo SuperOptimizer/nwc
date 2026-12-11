@@ -8,11 +8,11 @@
   rebid NAME FACTOR MAX              raise an interruptible instance's bid (train.sh, while it is outbid)
   stop NAME / start NAME             stop an instance (its disk kept: what an outbid does) / start it again
   sweep [GRACE]                      destroy the nwc-* instances no live process owns (PODS/NAME/owner), GRACE s old
-  spend                              $/h of every running nwc-* instance, and the account's credit
+  spend [RATE [CLASS [NAME]]]        $/h by purpose against PODS/caps (gate, perf, mega-train, general, total) of every running nwc-* instance, and the account's credit
 
-Ranking: VAST_JOB=light (default) by the hourly rate; heavy (data fetches, training streaming crops, checkpoint copies) by
-rate + traffic cost + the rate over the download time at the host's measured speed (VAST_GB_IN 100, VAST_GB_OUT 10,
-VAST_HOURS 4; hosts under VAST_MIN_DOWN Mbit/s, 200, left out).
+Ranking: by the job's cost on the host - rate x (its hours + its download time at the host's measured speed) + GB in x
+$/GB in + GB out x $/GB out - with VAST_JOB one of PROFILES (light, gate, bench, mega-val, mega-a, mega-b; heavy =
+mega-b); jobs of 5 GB or more leave out hosts under VAST_MIN_DOWN Mbit/s (200).
 Filters (env overrides): verified, reliability2 >= VAST_REL (0.95), inet up and down <= VAST_NET_TB ($3/TB), storage
 <= VAST_STORAGE ($/GB/month, 0.30), GPU RAM >= VAST_GPU_GB (15.5), CPU cores >= VAST_CPUS (8), RAM >= VAST_RAM_GB (30),
 disk >= VAST_DISK (100 GB), sm_120 first (compute_cap 1200; VAST_CC=any for every Blackwell/Ada/Ampere card), driver
@@ -69,26 +69,38 @@ def search(bid=True, n=400):
         else:
             o["_price"] = None
             o["_rate"] = o["dph_total"]
-        # (the score: the hourly rate plus the job's traffic - GB in and out over its hours at the host's $/GB - plus the
-        # rate over the time its downloads take at the host's measured speed: a heavy job, VAST_JOB=heavy, picks the
-        # nearly free bandwidth hosts; a light one only filters at the $/TB cap)
+        # (the score: what the job costs on this host - the rate over its hours, plus the rate over the time its
+        # downloads take at the host's measured speed, plus its GB in and out at the host's $/GB. Download is billed
+        # on many hosts, so a job that pulls tens of GB goes to the near-free bandwidth ones; PROFILES below)
         gi, go, hrs = traffic()
         down = max(o.get("inet_down") or 1, 1)   # Mbit/s
         fetch_h = gi * 8000 / down / 3600
-        o["_score"] = o["_rate"] + (gi * (o.get("inet_down_cost") or 0) + go * (o.get("inet_up_cost") or 0)) / hrs \
-                      + o["_rate"] * fetch_h / hrs
-        if gi and down < env("VAST_MIN_DOWN", 200): continue
+        o["_score"] = o["_rate"] * (hrs + fetch_h) + gi * (o.get("inet_down_cost") or 0) + go * (o.get("inet_up_cost") or 0)
+        if gi >= 5 and down < env("VAST_MIN_DOWN", 200): continue
         out.append(o)
     out.sort(key=lambda o: o["_score"])
     return out
 
-def traffic():   # (GB in, GB out, hours) of the job: VAST_JOB light (none) or heavy (100 GB in, 10 out, over 4 h), or VAST_GB_IN/OUT, VAST_HOURS
-    heavy = os.environ.get("VAST_JOB", "light") == "heavy"
-    return (env("VAST_GB_IN", 100.0 if heavy else 0.0), env("VAST_GB_OUT", 10.0 if heavy else 0.0), max(env("VAST_HOURS", 4.0), 0.1))
+# GB in, GB out and hours of a job type (VAST_JOB), measured where it could be: mega's from aab4's sizes (2026-12-11:
+# S3 CT ~30 GB of 1000 crops, HF crops 17 MB a pair, weights 0.6-0.7 GB, a 1.7 GB checkpoint a resume); a gate's the
+# image (50 MB), the winding refs (zstd) and its kernel cache bundle. VAST_GB_IN / VAST_GB_OUT / VAST_HOURS override;
+# the measured bytes of past instances are in PODS/usage.log.
+PROFILES = {
+    "light": (0.0, 0.0, 1.0),
+    "gate": (3.0, 1.0, 0.5),
+    "bench": (0.5, 0.1, 0.5),
+    "mega-val": (2.0, 0.5, 1.0),
+    "mega-a": (35.0, 4.0, 8.0),
+    "mega-b": (48.0, 4.0, 8.0),
+    "heavy": (48.0, 4.0, 8.0),
+}
+def traffic():
+    gi, go, h = PROFILES.get(os.environ.get("VAST_JOB", "light"), PROFILES["light"])
+    return (env("VAST_GB_IN", gi), env("VAST_GB_OUT", go), max(env("VAST_HOURS", h), 0.05))
 
 def line(o):
     return (f'{o["id"]:>9} {o["gpu_name"]:<16} cc{o.get("compute_cap")} {o["gpu_ram"]/1024:4.1f}GB ${o["_rate"]:.3f}/h '
-            f'score{o["_score"]:.3f} '
+            f'job${o["_score"]:.3f} '
             f'net${o.get("inet_down_cost",0)*1000:.2f}/{o.get("inet_up_cost",0)*1000:.2f}TB dn{o.get("inet_down",0):.0f}Mb '
             f'cpu{o.get("cpu_cores_effective",0):.0f} ram{o.get("cpu_ram",0)/1024:.0f}G disk{o.get("disk_space",0):.0f}G '
             f'${o.get("storage_cost",0):.2f}/GB/mo rel{o.get("reliability2",0):.3f} {o.get("geolocation","")}')
@@ -137,13 +149,13 @@ def deploy(name, bid=True, maxdph=None):
     tried = 0
     # (not on a machine one of ours is on: a second bid there outbid our own first one - 2026-12-11 - and a machine
     # lost takes one instance, not two)
-    mine = {i.get("machine_id") for i in instances()}
+    mine = {i.get("machine_id") for i in instances()} | blacklisted()
     for o in search(bid):
         if o.get("machine_id") in mine: continue
         if maxdph is not None and o["_rate"] > maxdph: break
         tried += 1
         if tried > 4: break
-        if os.environ.get("VAST_NOSPEND") != "1" and spend(o["_rate"], "gate" if name.startswith("gate") else "general", name):
+        if os.environ.get("VAST_NOSPEND") != "1" and spend(o["_rate"], os.environ.get("VAST_CLASS") or klass(name), name):
             raise SystemExit("vast: over the spend cap")
         body = {"client_id": "me", "image": image, "disk": env("VAST_DISK", 100), "label": "nwc-" + name,
                 "runtype": "args", "env": {"PUBLIC_KEY": pk, "-p 22:22": "1"}}
@@ -156,10 +168,19 @@ def deploy(name, bid=True, maxdph=None):
                    "t": int(time.time())}, open(os.path.join(d, "create.json"), "w"))
         print(f"vast: nwc-{name} = instance {r['new_contract']} on offer {o['id']}: {line(o)}")
         if os.environ.get("NOWAIT"): return 0
-        if wait_ssh(name, r["new_contract"], int(os.environ.get("DEPLOYWAIT", 600))): return 0
-        print(f"vast: nwc-{name} did not come up: destroyed, next offer", file=sys.stderr)
+        if wait_ssh(name, r["new_contract"], int(os.environ.get("DEPLOYWAIT", 480))): return 0
+        # (a host that loads for 8 min - a slow image pull: 25 min on one 5060 Ti, 2026-12-11 - is left for a day)
+        print(f"vast: nwc-{name} did not come up in {int(os.environ.get('DEPLOYWAIT', 480))} s: destroyed, machine "
+              f"{o.get('machine_id')} left out for a day, next offer", file=sys.stderr)
         call("DELETE", f"instances/{r['new_contract']}/")
+        open(os.path.join(PODS, "blacklist"), "a").write(f"{int(time.time())} {o.get('machine_id')}\n")
     raise SystemExit("vast: no offer came up" if tried else "vast: no offer passes the filters" + (f" under ${maxdph}/h" if maxdph else ""))
+
+def blacklisted(days=1.0):   # machines that failed to come up within the last day (PODS/blacklist "EPOCH MACHINE")
+    try: ls = open(os.path.join(PODS, "blacklist")).read().split("\n")
+    except FileNotFoundError: return set()
+    now = time.time()
+    return {int(l.split()[1]) for l in ls if len(l.split()) == 2 and l.split()[1].isdigit() and now - int(l.split()[0]) < days * 86400}
 
 def wait_ssh(name, iid, secs):
     t0 = time.time(); f = os.path.join(PODS, name, "ssh")
@@ -217,34 +238,58 @@ def terminate(name):
     call("DELETE", f"instances/{i['id']}/")
     print(f"vast: nwc-{name} ({i['id']}) destroyed"); return 0
 
-def spend(rate=None, cls="general", name=None):
-    """spend [RATE [CLASS [NAME]]]: the live $/h of nwc-* instances (running, or loading: billed from the start), and the
-    credit; with RATE, exit 1 if the live rate + the rentals approved in the last 5 minutes + RATE pass the cap, else record
-    RATE as approved (PODS/spend.ledger "EPOCH RATE CLASS NAME", under PODS/spend.lock: six rentals in one minute once all saw
-    the same live rate). Caps: VAST_CAP for everything ($2.50/h), VAST_GATECAP for the gate class (nwc-gate*, $1.50/h)."""
+def caps():
+    """PODS/caps: "CLASS $/h" lines - gate, perf, mega-train, general - and "total $/h"; each purpose has its own cap so a
+    long training run cannot starve the gates, or the reverse, and the total bounds them all. Defaults: gate 1.50, perf
+    1.00, mega-train 2.50, general 1.00, total 2.50 (the user's cap, 2026-12-11; raised to ~5.00 for mega's SSL
+    pretraining, M3, Dec 16-27, by editing the file, and back after)."""
+    c = {"gate": 1.50, "perf": 1.00, "mega-train": 2.50, "general": 1.00, "total": 2.50}
+    try:
+        for l in open(os.path.join(PODS, "caps")):
+            p = l.split()
+            if len(p) >= 2 and not p[0].startswith("#"): c[p[0]] = float(p[1])
+    except FileNotFoundError: pass
+    return c
+
+def klass(name):   # an instance's purpose, from its name: gate*, perf*/pool*, mega*/train*, else general
+    n = name[4:] if name.startswith("nwc-") else name
+    if n.startswith("gate"): return "gate"
+    if n.startswith(("perf", "pool")): return "perf"
+    if n.startswith(("mega", "train")): return "mega-train"
+    return "general"
+
+def spend(rate=None, cls=None, name=None):
+    """spend [RATE [CLASS [NAME]]]: the live $/h of the nwc-* instances by purpose (running or loading, and stopped
+    bid ones, which still pay their disk, at their rate) and the credit; with RATE, exit 1 if the class's live rate +
+    its approvals of the last 5 minutes + RATE pass its cap, or all classes' pass the total (caps()), else record it
+    (PODS/spend.ledger "EPOCH RATE CLASS NAME", under PODS/spend.lock)."""
     import fcntl
     lk = open(os.path.join(PODS, "spend.lock"), "w"); fcntl.flock(lk, fcntl.LOCK_EX)
     ins = instances()
-    up = [i for i in ins if i.get("actual_status") in ("running", "loading", "created") or i.get("intended_status") == "running"]
-    live = sum(i.get("dph_total", 0) for i in up)
-    live_gate = sum(i.get("dph_total", 0) for i in up if i["label"].startswith("nwc-gate"))
+    live = {}
+    for i in ins:
+        k = klass(i["label"]); live[k] = live.get(k, 0) + (i.get("dph_total") or 0)
     names = {i["label"] for i in ins}
     L = os.path.join(PODS, "spend.ledger"); now = int(time.time()); keep = []
     for ln in (open(L).read().splitlines() if os.path.exists(L) else []):
         p = ln.split()
         if len(p) >= 3 and int(p[0]) > now - 300 and (len(p) < 4 or p[3] not in names): keep.append(ln)
-    pend = sum(float(l.split()[1]) for l in keep)
-    pend_gate = sum(float(l.split()[1]) for l in keep if l.split()[2] == "gate")
-    cap, gcap = env("VAST_CAP", 2.50), env("VAST_GATECAP", 1.50)
-    credit = call("GET", "users/current/").get("credit", 0)
-    print(f"vast spend: live ${live:.3f}/h (gates ${live_gate:.3f}) + ${pend:.3f}/h approved in the last 5 min; caps "
-          f"${cap:.2f}/h, gates ${gcap:.2f}/h; credit ${credit:.2f}")
+    pend = {}
+    for l in keep:
+        p = l.split(); pend[p[2]] = pend.get(p[2], 0) + float(p[1])
+    c = caps(); credit = call("GET", "users/current/").get("credit", 0)
+    tl, tp = sum(live.values()), sum(pend.values())
+    print("vast spend: " + ", ".join(f"{k} ${live.get(k, 0):.3f}+{pend.get(k, 0):.3f}/{c.get(k, c['general']):.2f}"
+                                     for k in ("gate", "perf", "mega-train", "general")) +
+          f"; total ${tl:.3f}+{tp:.3f}/{c['total']:.2f} $/h; credit ${credit:.2f}")
     if rate is None:
         open(L, "w").write("".join(l + "\n" for l in keep)); return 0
-    ok = live + pend + rate <= cap and (cls != "gate" or live_gate + pend_gate + rate <= gcap) and credit > 5
+    cls = cls or (klass(name) if name else "general")
+    if cls not in c: cls = "general"
+    ok = (live.get(cls, 0) + pend.get(cls, 0) + rate <= c[cls]) and tl + tp + rate <= c["total"] and credit > 5
     if ok and os.environ.get("VAST_SPEND_DRY") != "1": keep.append(f"{now} {rate} {cls} {'nwc-' + name if name else ''}".strip())
     open(L, "w").write("".join(l + "\n" for l in keep))
-    if not ok: print(f"vast spend: over the cap (or under $5 of credit): {live:.3f} + {pend:.3f} + {rate:.3f}"); return 1
+    if not ok: print(f"vast spend: over the {cls} cap or the total (or under $5 of credit): +{rate:.3f}"); return 1
     return 0
 
 def main(a):
@@ -270,13 +315,13 @@ def main(a):
         cur = i.get("dph_base") or i.get("min_bid") or 0
         p = round(min(cur * float(r[1]), float(r[2])), 4)
         if p <= cur: print("vast: the bid is at its maximum"); return 1
-        if spend(p - cur, "general", None): return 1
+        if spend(p - cur, klass(i["label"]), None): return 1
         call("PUT", f"instances/bid_price/{i['id']}/", {"client_id": "me", "price": p}); print(f"vast: nwc-{r[0]} bid {cur} -> {p}"); return 0
     if c == "stop":   # (an outbid's effect, to test preemption: the instance stopped, its disk kept)
         i = find(r[0]); call("PUT", f"instances/{i['id']}/", {"state": "stopped"}); print(f"vast: nwc-{r[0]} stopped"); return 0
     if c == "start":
         i = find(r[0]); call("PUT", f"instances/{i['id']}/", {"state": "running"}); print(f"vast: nwc-{r[0]} started"); return 0
-    if c == "spend": return spend(float(r[0]) if r else None, r[1] if len(r) > 1 else "general", r[2] if len(r) > 2 else None)
+    if c == "spend": return spend(float(r[0]) if r else None, r[1] if len(r) > 1 else None, r[2] if len(r) > 2 else None)
     print(__doc__); return 2
 
 if __name__ == "__main__":
