@@ -295,9 +295,6 @@ static void header(sbuf *b, const jprog *p, int ki, int nthr)
           "    uint32_t d;\n"
           "    asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(d) : \"f\"(hi), \"f\"(lo));\n"
           "    return d; }\n"
-          "F uint32_t fa_pkl(float lo, float hi) {\n"   /* (what fa_pk's bf16 pair left out, itself a bf16 pair) */
-          "    const uint32_t h = fa_pk(lo, hi);\n"
-          "    return fa_pk(lo - __uint_as_float(h << 16), hi - __uint_as_float(h & 0xffff0000u)); }\n"
           "#define FA_MMA(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1) asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
           "{%%0,%%1,%%2,%%3}, {%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3};\" : \"+f\"(d0), \"+f\"(d1), \"+f\"(d2), \"+f\"(d3) : "
           "\"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1))\n"
@@ -406,30 +403,6 @@ static void s_to_a(sbuf *b, const char *s, const char *pa)
     }
 }
 
-/* acc += the accumulators <s> (P or dS) as A fragments <pa> times the shared tile at sm (pv_tile). NWC_ATTN_PSPLIT=1: P and dS
-   as two bf16 terms, the rounded value and what rounding left out, a second mma each (16 mantissa bits instead of 8: bf16 P
-   and dS lose much on peaky softmax rows) */
-static int psplit(void)
-{
-    const char *e = getenv("NWC_ATTN_PSPLIT");
-    return e && *e && strcmp(e, "0");
-}
-static void p_mul(sbuf *b, const char *s, const char *pa, const char *acc, const char *sm, int st, int nn)
-{
-    s_to_a(b, s, pa);
-    pv_tile(b, acc, pa, sm, st, nn);
-    if (!psplit()) return;
-    char lo[16];
-    snprintf(lo, sizeof lo, "%sl", pa);
-    for (int kk = 0; kk < 4; kk++) {
-        const int n0 = 2 * kk, n1 = 2 * kk + 1;
-        sb(b, "        const uint32_t %s%d_0 = fa_pkl(%s%d_0, %s%d_1), %s%d_1 = fa_pkl(%s%d_2, %s%d_3), %s%d_2 = fa_pkl(%s%d_0, %s%d_1), "
-              "%s%d_3 = fa_pkl(%s%d_2, %s%d_3);\n",
-           lo, kk, s, n0, s, n0, lo, kk, s, n0, s, n0, lo, kk, s, n1, s, n1, lo, kk, s, n1, s, n1);
-    }
-    pv_tile(b, acc, lo, sm, st, nn);
-}
-
 /* the scores s<n>_<e> of a warp tile (rows rb + g + 8 (e >> 1), columns cb + 8 n + 2 t + (e & 1); tr 0: rows are queries,
    columns keys; 1: rows keys) scaled to base 2 and masked; hidden ones -1e30 */
 static void s_mask(sbuf *b, const kern *k, const aplan *c, const char *rb, const char *cb, int tr)
@@ -535,7 +508,8 @@ static void emit_fwd(sbuf *b, const jprog *p, int ki, const aplan *c)
         sb(b, "        l0 += s%d_0 + s%d_1, l1 += s%d_2 + s%d_3;\n", n, n, n, n);
     }
     for (int n = 0; n < NO; n++) sb(b, "        o%d_0 *= c0, o%d_1 *= c0, o%d_2 *= c1, o%d_3 *= c1;\n", n, n, n, n);
-    p_mul(b, "s", "pa", "o", "va", c->VS, NO);
+    s_to_a(b, "s", "pa");
+    pv_tile(b, "o", "pa", "va", c->VS, NO);
     sb(b, "    }\n");
     sb(b, "    l0 += __shfl_xor_sync(0xffffffffu, l0, 1), l1 += __shfl_xor_sync(0xffffffffu, l1, 1);\n");
     sb(b, "    l0 += __shfl_xor_sync(0xffffffffu, l0, 2), l1 += __shfl_xor_sync(0xffffffffu, l1, 2);\n");
@@ -622,7 +596,8 @@ static void bwd_qblocks(sbuf *b, const kern *k, const aplan *c)
     s_tile(b, "dp", "gf", "va", c->VS, c->Dvp);
     for (int n = 0; n < 8; n++)
         for (int e = 0; e < 4; e++) sb(b, "        dp%d_%d = s%d_%d * (dp%d_%d - %s) * %af;\n", n, e, n, e, n, e, e >> 1 ? "D1" : "D0", sc);
-    p_mul(b, "dp", "da", "dq", "ka", c->KS, NQ);
+    s_to_a(b, "dp", "da");
+    pv_tile(b, "dq", "da", "ka", c->KS, NQ);
     sb(b, "    }\n");
     sb(b, "    const int64_t ia = i0 + w * 16 + g;\n    float *const dq = out + v0 * %lldll;\n", W);
     store_acc(b, "dq", NQ, "dq", "ia", c->D, c->Sq, c->D, "1.f", "1.f");
@@ -658,11 +633,13 @@ static void emit_bwd(sbuf *b, const jprog *p, int ki, const aplan *c)
     s_mask(b, k, c, "j0 + w * 16", "i0", 1);
     for (int n = 0; n < 8; n++)
         for (int e = 0; e < 4; e++) sb(b, "        s%d_%d = fa_ex2(s%d_%d - lse2[%d + 2 * t]);\n", n, e, n, e, n * 8 + (e & 1));
-    p_mul(b, "s", "pa", "dv", "ga", c->VS, NO);
+    s_to_a(b, "s", "pa");
+    pv_tile(b, "dv", "pa", "ga", c->VS, NO);
     s_tile(b, "dp", "vf", "ga", c->VS, c->Dvp);
     for (int n = 0; n < 8; n++)
         for (int e = 0; e < 4; e++) sb(b, "        dp%d_%d = s%d_%d * (dp%d_%d - dsum[%d + 2 * t]) * %af;\n", n, e, n, e, n, e, n * 8 + (e & 1), sc);
-    p_mul(b, "dp", "da", "dk", "qa", c->QS, NQ);
+    s_to_a(b, "dp", "da");
+    pv_tile(b, "dk", "da", "qa", c->QS, NQ);
     sb(b, "    }\n");
     sb(b, "    const int64_t ja = j0 + w * 16 + g;\n");
     sb(b, "    float *const dk = out + v0 * %lldll + %lldll, *const dv = dk + %lldll;\n", W, (long long)(c->Sq * c->D), (long long)(c->Sk * c->D));
@@ -709,11 +686,13 @@ static void emit_bwd2(sbuf *b, const jprog *p, int ki, const aplan *c)
     s_mask(b, k, c, "j0 + w * 16", "i0", 1);
     for (int n = 0; n < 8; n++)
         for (int e = 0; e < 4; e++) sb(b, "        s%d_%d = fa_ex2(s%d_%d - lse2[%d + 2 * t]);\n", n, e, n, e, n * 8 + (e & 1));
-    p_mul(b, "s", "pa", "dv", "ga", c->VS, NO);
+    s_to_a(b, "s", "pa");
+    pv_tile(b, "dv", "pa", "ga", c->VS, NO);
     s_tile(b, "dp", "vf", "ga", c->VS, c->Dvp);
     for (int n = 0; n < 8; n++)
         for (int e = 0; e < 4; e++) sb(b, "        dp%d_%d = s%d_%d * (dp%d_%d - dsum[%d + 2 * t]) * %af;\n", n, e, n, e, n, e, n * 8 + (e & 1), sc);
-    p_mul(b, "dp", "da", "dk", "qa", c->QS, NQ);
+    s_to_a(b, "dp", "da");
+    pv_tile(b, "dk", "da", "qa", c->QS, NQ);
     if (!at) goto kend;
     /* dS (keys x queries, 72 apart) into shared memory; a warp's 16 queries of it as transposed A fragments */
     for (int kk = 0; kk < 4; kk++)
