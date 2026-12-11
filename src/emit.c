@@ -715,6 +715,7 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
                      num('l', C), bw, num('l', S), umod("(unsigned)pos", S));
         for (int i = 0; i < cpt; i++) {
             if (seed) sb(b, "                const float g%d = nwc_q_%s(w%d * m, nwc_sr_u(%s, qi + %dull * %s), 1);\n", i, f4 ? "e2m1" : "e4m3", i, num('L', (int64_t)seed), i, num('L', S));
+            else if (!f4 && !nwc_q8_requant) sb(b, "                const float g%d = w%d * m;\n", i, i); /* (only encoded: enc(q(y)) = enc(y), mx_test.c mx_codec) */
             else sb(b, "                const float g%d = nwc_q_%s(w%d * m, 0.0f, 0);\n", i, f4 ? "e2m1" : "e4m3", i);
         }
         for (int i = 0; i < cpt; i += f4 ? 2 : 1) {
