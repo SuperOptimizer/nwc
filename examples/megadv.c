@@ -562,7 +562,19 @@ typedef struct {   /* one step's host data */
     float *gn, *ln, *w, *uw, it, mom;   /* robust stats [2B][4], [LB][4]; iBOT weights [N]; up-res weights [B]; 1 / temp; EMA */
     int32_t *is, *itk, zyx[3];   /* iBOT gathers [N][480] into the student's and the teacher's patch tokens; the up-res window */
 } sslb;
-typedef struct { nt loss, dino, ibot, kol, rec, up; } ssll;
+typedef struct { nt loss, dino, ibot, kol, rec, up, dent, ient, duse, iuse, sstd, tstd; } ssll;
+static int STATS;   /* MEGADV_STATS=1: collapse statistics (below) each step, a second graph */
+/* the mean entropy of the target rows p [N][K]; the prototypes that are some row's argmax ([K], > 0 used) */
+static nt ent(nt p) { return nt_neg(nt_muls(nt_sum_all(nt_mul(p, nt_log(nt_adds(p, 1e-12)))), 1.0 / (double)nt_dim(p, 0))); }
+static nt used(nt p) { return nt_sum(nt_cast(nt_eq(p, nt_amax(p, 2, 1)), NT_F32), 1, 0); }
+/* tokens x [..][T][D]: the std over the tokens of each feature, averaged over the features (dimensional collapse: towards 0) */
+static nt fstd(nt x)
+{
+    const int64_t D = nt_dim(x, -1), R = nt_numel(x) / D;
+    x = rs(nt_detach(x), 2, R, D);
+    nt c = nt_sub(x, nt_muls(nt_sum(x, 1, 1), 1.0 / (double)R));
+    return nt_muls(nt_sum_all(nt_sqrt(nt_muls(nt_sum(nt_square(c), 1, 1), 1.0 / (double)R))), 1.0 / (double)D);
+}
 /* the step at one replica's batch B (data parallel: NWC_DEVICES; every per-sample input split by nt_input_split). Views are
    sample-major: global row 2 b + v, local row L b + l, iBOT row (2 b + v) M + j; the iBOT gathers index the replica's own rows */
 static ssll ssl_graph(const sslc *c, const sslb *d)
@@ -574,7 +586,9 @@ static ssll ssl_graph(const sslc *c, const sslb *d)
     nt gnr = nt_input_split(NT_F32, 2, (int64_t[]){2 * Bg, 4}, d->gn), gin = nt_input_split(NT_U8, 5, gs, d->g);
     enc_t e = encode(gin, gnr, c->from, c->ibot || c->rec ? mask : nullptr);
     nt zero = nt_const(0);
-    o.loss = o.dino = o.ibot = o.kol = o.rec = o.up = zero;
+    o.loss = o.dino = o.ibot = o.kol = o.rec = o.up = o.dent = o.ient = o.sstd = o.tstd = zero;
+    o.duse = o.iuse = nullptr;
+    if (STATS) o.sstd = fstd(e.pt);
     nt itemp = nt_input(NT_F32, 2, (int64_t[]){1, 1}, &d->it);
     if (c->tea && (c->dino || c->ibot)) {
         PFX = "t.";
@@ -583,6 +597,11 @@ static ssll ssl_graph(const sslc *c, const sslb *d)
         nt pp = c->ibot ? sinkhorn(dhead(rs(nt_gather(rs(te.pt, 1, 2 * B * T * EMB), nt_input_split(NT_I32, 2, (int64_t[]){2 * Bg * c->M, EMB}, d->itk)), 2, N, (int64_t)EMB),
                                          "ibot_head", 256), itemp) : nullptr;   /* [N][K] */
         PFX = "";
+        if (STATS) {
+            o.tstd = fstd(te.pt);
+            if (pc) o.dent = ent(pc), o.duse = used(pc);
+            if (pp) o.ient = ent(pp), o.iuse = used(pp);
+        }
         if (c->dino) {   /* each global against the other's targets; each local against both; over the 2 + 2 L terms */
             nt p3 = rs(pc, 3, B, 2, KD);
             nt sg = dhead(e.cls, "dino_head", 384), psw = rs(cat2(sl(p3, 1, 1, 2), sl(p3, 1, 0, 1), 1), 2, 2 * B, KD);
@@ -629,6 +648,7 @@ static int ssl(int argc, char **argv)
     double mr = 0.5;
     int64_t cap = 4096;   /* (--icap N: at most N masked tokens a step, the iBOT loss on a random subset of them; 0: all) */
     int steps = 6, warm = 2;
+    STATS = getenv("MEGADV_STATS") && strcmp(getenv("MEGADV_STATS"), "0");
     const char *tr = "full";
     for (int i = 3; i + 1 < argc; i++) {
         if (!strcmp(argv[i], "--batch")) c.B = atoll(argv[++i]);
@@ -710,6 +730,8 @@ static int ssl(int argc, char **argv)
     int64_t np = 0, ntrn = 0;
     for (int i = 0; i < NPS; i++) np += nt_numel(PS[i].p);
     for (int i = 0; i < ntr; i++) ntrn += nt_numel(trp[i]);
+    float *du = calloc((size_t)KD, sizeof *du), *iu = calloc((size_t)KI, sizeof *iu), sv[4] = {0};
+    unsigned char *wd = calloc((size_t)KD, 1), *wi = calloc((size_t)KI, 1);   /* the prototypes used in this 100-step window */
     nt_opt o = {0};
     nt_opt_init(&o, NT_ADAMW, ntr, trp), o.lr = 1e-5, o.wd = 0.04;
     double *ts = malloc(sizeof(double) * (size_t)(steps + warm)), tw = 0;
@@ -728,7 +750,20 @@ static int ssl(int argc, char **argv)
         nt m = nt_input(NT_F32, 1, (int64_t[]){1}, &b->mom);
         for (int i = 0; i < ne; i++) nt_assign(tp[i], nt_add(nt_mul(tp[i], m), nt_mul(nt_detach(sp[i]), nt_adds(nt_neg(m), 1))));
         nt_out(l.loss, lv), nt_out(l.dino, lv + 1), nt_out(l.ibot, lv + 2), nt_out(l.kol, lv + 3), nt_out(l.rec, lv + 4), nt_out(l.up, lv + 5);
+        if (STATS) {
+            nt_out(l.dent, sv), nt_out(l.ient, sv + 1), nt_out(l.sstd, sv + 2), nt_out(l.tstd, sv + 3);
+            if (l.duse) nt_out(l.duse, du);
+            if (l.iuse) nt_out(l.iuse, iu);
+        }
         nt_step_end();
+        if (STATS) {   /* step, the six losses, the targets' entropies, prototypes used this step / this window, feature stds */
+            int nd = 0, ni = 0, wnd = 0, wni = 0;
+            if (it % 100 == 0) memset(wd, 0, (size_t)KD), memset(wi, 0, (size_t)KI);
+            for (int64_t k = 0; k < KD; k++) nd += du[k] > 0, wd[k] |= du[k] > 0, wnd += wd[k];
+            for (int64_t k = 0; k < KI; k++) ni += iu[k] > 0, wi[k] |= iu[k] > 0, wni += wi[k];
+            fprintf(stderr, "stats %d loss %.5f dino %.5f ibot %.5f koleo %.5f rec %.5f up %.5f dent %.4f ient %.4f duse %d/%d iuse %d/%d sstd %.5f tstd %.5f\n",
+                    it, lv[0], lv[1], lv[2], lv[3], lv[4], lv[5], sv[0], sv[1], nd, wnd, ni, wni, sv[2], sv[3]);
+        }
         ts[it] = (now() - t0) * 1e3;
         if (getenv("MEGADV_VERBOSE"))
             fprintf(stderr, "step %d %.1f ms loss %.4f dino %.4f ibot %.4f koleo %.4f rec %.4f up %.4f\n", it, ts[it], lv[0], lv[1], lv[2], lv[3], lv[4], lv[5]);
