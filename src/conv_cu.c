@@ -294,7 +294,10 @@ static void plan(const kern *k, dplan *c)
         const char *mse = getenv("NWC_MX_SHAPE");
         if (c->mx == 1 && !c->tp && !c->sp && !c->w4 && KD * KH * KW == 27 && !k->bd && !k->dph[0] && !any_dv(dv) && c->O[0] % 8 == 0 && c->O[1] % 8 == 0 && c->O[2] % 8 == 0 &&
             nwc_gpu_has(GPU_MXMMA) && !(mse && !strcmp(mse, "0"))) {   /* (whole tiles: 4 warps on a partial one went wrong, act_quant_tp) */
-            if (!c->sq && (c->Ci > 48 || c->BM >= 48)) nw = 4;
+            /* (4 warps only where a warp's n tiles stay in one z plane, NT <= TY: the epilogues and ldmatrix rows take row j at
+               (rz, ry + j); at BM 64 (2 warps along m) a warp had 16 rows, two planes - the GN statistics read the shift's operand
+               outside the tile: norm_repeat's runs differed under fp8) */
+            if (!c->sq && (c->Ci > 48 || c->BM >= 48)) { if (c->TZ * c->WM <= 4) nw = 4; }
             else if (c->BM <= 32) c->TZ = 8;
         }
         if (c->O[0] == 1) c->TZ = 1, nw = 4 * c->WM;   /* depth 1 (a 2D conv, graph.c nt_conv): no z rows to waste */
