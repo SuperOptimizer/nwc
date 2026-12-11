@@ -14,7 +14,7 @@
 #           to a relaunched waiter)
 #   RUNHOST the machine the run's intgate.sh runs on (its pid ends RUNID): an owner whose run died there is stale
 #   LOCKWAIT seconds prep waits for another run to give the host up (default 3600; then "host busy");  JOBWAIT  seconds a
-#           job waits for LOCK (default 120)
+#           job waits for LOCK (default LOCKWAIT)
 #   TUNED   nets whose smoke tunes (NWC_TUNE=fresh: the tuner and the schedule search run whatever is cached); the others run
 #           NWC_TUNE=cached NWC_SEARCH=cached (cached picks and schedules, no tuning), the way a net runs after its first time
 # Jobs:
@@ -36,7 +36,7 @@ unset NWC_ACT NWC_GRAPHOPT NWC_GEMM NWC_TUNE NWC_SEARCH NWC_SASS MCUDA_CACHE
 case $cmd in
 release)
     exec 9> "$LOCK"
-    flock -w "${JOBWAIT:-120}" 9 && [ "$(cat "$LOCK.owner" 2>/dev/null)" = "$RUNID" ] && : > "$LOCK.owner"
+    flock -w 120 9 && [ "$(cat "$LOCK.owner" 2>/dev/null)" = "$RUNID" ] && : > "$LOCK.owner"
     exit 0 ;;
 prep)
     # (waited for: a gate started while another holds the host queues behind it instead of failing. Between that run's
@@ -62,6 +62,13 @@ prep)
     out=; [ "${NOBUILD:-0}" = 1 ] || out=$(make -s -j"$(nproc)" MCC="$NWC_MCC" all examples 2>&1)
     if [ $? -ne 0 ] || [ ! -x build/nwc ] || [ ! -x build/examples/nets/ufsm_tiny ]; then printf '%s\n' "$out" | grep -i -m5 error; echo "RESULT FAIL build"; exit 1; fi
     mem=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i "${CUDA_VISIBLE_DEVICES:-0}" 2>/dev/null | head -1)
+    # (the pod image, ufsm-hostfs:mcc-<rev>: no glibc, so the driver's nvidia-smi does not run; microc's gpuinfo reads NVML:
+    # "nvml 0: NAME, memory 0.50 of 25.66 GB used, ...")
+    if [ -z "$mem" ]; then
+        # (10^9 bytes with two decimals, to MiB as nvidia-smi says it: x 0.9537)
+        mem=$(gpuinfo 2>/dev/null | sed -n "s/^nvml ${CUDA_VISIBLE_DEVICES:-0}:.* of \([0-9]*\)\.\([0-9][0-9]\) GB used.*/\1\2/p" | head -1)
+        [ -z "$mem" ] || mem=$((mem * 9537 / 1000))
+    fi
     echo "RESULT OK built $(git rev-parse --short HEAD 2>/dev/null || cat .sha 2>/dev/null) gpumem ${mem:+$((mem / 1024))}"
     exit 0 ;;
 job) ;;
@@ -72,12 +79,34 @@ JOB=$1
 O=$HW/out/$(echo "$JOB" | tr ':/' '__')
 mkdir -p "$O"
 # the host's lock: one job at a time, and only this run's
-# (waited for a while: the jobs of a run come to a host one at a time, but a child that outlives its job - an mcc
-# precompile worker of a net killed by its timeout - inherits the descriptor and holds the lock until it ends: a run
-# reported its own GPU "busy". The holders are named when it does not come free; JOBWAIT seconds, default 120)
+# (queued for: the jobs of a run come to a host one at a time, but others take the GPU between them - an agent's timing
+# run under the same lock, a child that outlives its job (an mcc precompile worker of a net killed by its timeout) holding
+# the inherited descriptor. A wait of 120 s failed ~6 jobs of 16 gates as "host busy" with nothing wrong. So a job waits
+# its turn, JOBWAIT seconds (default LOCKWAIT, 3600). A holder left behind by a run that is gone - every process holding
+# the lock in a process group whose leader has exited, none of them this run's - is stopped by its process group, then
+# the lock is taken. The holders are named when it does not come free)
 exec 9> "$LOCK"
 touch "$LOCK.owner"
-flock -w "${JOBWAIT:-120}" 9 || { echo "RESULT FAIL host busy: $LOCK held by run $(cat "$LOCK.owner" 2>/dev/null), processes $(fuser "$LOCK" 2>/dev/null | tr -s ' ' | head -c 200)"; exit 1; }
+end=$(($(date +%s) + ${JOBWAIT:-${LOCKWAIT:-3600}})) said= me=$(ps -o pgid= -p $$ | tr -d ' ')
+until flock -n 9; do
+    hs=$(fuser "$LOCK" 2>/dev/null | tr -s ' ') orphan=1 gs=
+    for h in $hs; do
+        g=$(ps -o pgid= -p "$h" 2>/dev/null | tr -d ' ')
+        [ -n "$g" ] && [ "$g" != "$me" ] || continue   # (this job itself has the file open)
+        ! kill -0 "$g" 2>/dev/null || { orphan=0; break; }   # (its leader alive: a real holder)
+        gs="$gs $g"
+    done
+    if [ $orphan = 1 ] && [ -n "$gs" ]; then
+        echo "job: $LOCK held by orphaned process groups$gs (their leaders gone): stopped" >&2
+        for g in $(echo "$gs" | tr ' ' '\n' | sort -u); do kill -TERM -"$g" 2>/dev/null; done
+        sleep 5; continue
+    fi
+    [ "$(date +%s)" -lt "$end" ] || { echo "RESULT FAIL host busy: $LOCK held for ${JOBWAIT:-${LOCKWAIT:-3600}} s by run $(cat "$LOCK.owner" 2>/dev/null), processes $(echo "$hs" | head -c 200)"; exit 1; }
+    [ -n "$said" ] || { echo "job: waiting for $LOCK (processes$hs)" >&2; said=1; }
+    sleep 5
+done
+lw=$(($(date +%s) - end + ${JOBWAIT:-${LOCKWAIT:-3600}}))
+echo "job: lock wait $lw s"   # (the queue wait in the job's time: scripts/gatestats.sh)
 [ "$(cat "$LOCK.owner" 2>/dev/null)" = "$RUNID" ] || { echo "RESULT FAIL host taken by run $(cat "$LOCK.owner" 2>/dev/null)"; exit 1; }
 cd "$SRC" || { echo "RESULT FAIL no checkout"; exit 1; }
 
