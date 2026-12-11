@@ -2672,7 +2672,7 @@ static void nancheck_slot(jprog *p, int i, void **B, int s, const char *what)
     if (q->dt != NT_F32 || q->cl || !q->numel) return;
     float *h = malloc((size_t)q->numel * 4);
     const cudaError_t e = cudaStreamSynchronize(gstream);
-    if (e) nwc_fail("nancheck: kernel %d %s (kind %d): CUDA error %d (%s)", i, kname(i), p->k[i].kind, (int)e, cudaGetErrorString(e));
+    if (e) nwc_fail("nancheck: kernel %d %s (kind %d): CUDA error %d (%s)", i, (p->kn ? p->kn[i] : kname(i)), p->k[i].kind, (int)e, cudaGetErrorString(e));
     ck(cudaMemcpy(h, B[s], (size_t)q->numel * 4, cudaMemcpyDeviceToHost), "nancheck");
     int64_t bad = 0, first = -1;
     for (int64_t j = 0; j < q->numel; j++)
@@ -2680,13 +2680,13 @@ static void nancheck_slot(jprog *p, int i, void **B, int s, const char *what)
     if (!strcmp(getenv("NWC_NANCHECK"), "2")) {   /* (2: each output's hash too, to compare runs) */
         uint64_t hs = 1469598103934665603ull;
         for (int64_t j = 0; j < q->numel; j++) hs = (hs ^ (uint64_t)((const uint32_t *)h)[j]) * 1099511628211ull;
-        fprintf(stderr, "nancheck: run %d kernel %d %s kind %d %s slot %d hash %016llx\n", p->gruns, i, kname(i), p->k[i].kind, what, s, (unsigned long long)hs);
+        fprintf(stderr, "nancheck: run %d kernel %d %s kind %d %s slot %d hash %016llx\n", p->gruns, i, (p->kn ? p->kn[i] : kname(i)), p->k[i].kind, what, s, (unsigned long long)hs);
     }
     free(h);
     if (bad) {
         const kern *k = &p->k[i];
         fprintf(stderr, "nancheck: kernel %d %s (kind %d dw %d dph %lld nst %d nxo %d) %s slot %d: %lld of %lld non-finite, first at %lld\n", i,
-                kname(i), k->kind, k->dw, (long long)k->dph[0], k->nst, k->nxo, what, s, (long long)bad, (long long)q->numel, (long long)first);
+                (p->kn ? p->kn[i] : kname(i)), k->kind, k->dw, (long long)k->dph[0], k->nst, k->nxo, what, s, (long long)bad, (long long)q->numel, (long long)first);
         for (int j = 0; j < p->nk; j++)
             if (p->k[j].out == s || (j > i - 12 && j < i + 12))
                 fprintf(stderr, "  k%d: kind %d out %d dph %lld %lld %lld R %lld %lld %lld\n", j, p->k[j].kind, p->k[j].out, (long long)p->k[j].dph[0],
