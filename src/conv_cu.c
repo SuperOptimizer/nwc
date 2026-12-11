@@ -832,12 +832,25 @@ static void stats_fold(sbuf *b, const kern *k, char u[][16], char d[][16], int i
         else sb(b, "%*s%s = %s;\n", ind, "", d[i], u[i]);
     if (k->shs1) sb(b, "%*s%s = nv;\n", ind, "", d[k->nst]);
 }
+/* a variance's block sums in floats (st_bf, set by the lanes4 sites): each warp's slot of a channel holds its float sums about
+   its own shift, its count and that shift; the block merges its warps in order in floats (the shift moved as the lanes' are),
+   then makes doubles and 128-bit fixed point once a channel and sum. Doubles in each lane's slots and the warps' adds, 1/64
+   rate on a GeForce, were the most of the GN statistics' cost in winding's forward convs at 192^3 (64 x 48: 14.5 ms with
+   them, 8.0 without). NWC_ST_BLKF=0: the doubles */
+static _Thread_local int st_bf;
+static int st_blkf(const kern *k)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_ST_BLKF") && !strcmp(getenv("NWC_ST_BLKF"), "0"));
+    return on && k->shs1 != 0;
+}
+static int st_nslot(const kern *k) { return st_nacc(k) + (st_bf ? 1 : 0); }   /* (st_bf: the shift after the count) */
 static _Thread_local int st_stride = 1;   /* (per thread: jit.c build emits side by side)  slot i at ssw[i * st_stride] (fwd_store_qx: 33, in its staged tile's unused column) */
 /* a lane's value v of accumulator a (an expression), channel co (an expression: in this block), into its warp's slot */
 static void stats_add(sbuf *b, const kern *k, const dplan *c, const char *a, const char *co, const char *v, int ind)
 {
-    sb(b, "%*sssw[(((threadIdx.x >> 5) * %d + (%s)) * %d + (int)((%s) - (int64_t)cb * %d)) * %d] += (%s)(%s);\n", ind, "", st_nacc(k), a, c->BM, co,
-       c->BM, st_stride, st_ty(k), v);
+    sb(b, "%*sssw[(((threadIdx.x >> 5) * %d + (%s)) * %d + (int)((%s) - (int64_t)cb * %d)) * %d] += (%s)(%s);\n", ind, "", st_nslot(k), a, c->BM, co,
+       c->BM, st_stride, st_bf ? "float" : st_ty(k), v);
 }
 /* a variance's lanes added in floats about one shift before the doubles (the doubles' adds and shuffles a lane, 1/64 rate on
    a GeForce, were a third of the winding encoder's 32 x 32 conv at 192^3). NWC_ST_LANEF=0: the doubles a lane */
@@ -871,6 +884,16 @@ static void stats_lanes4(sbuf *b, const kern *k, const dplan *c)
         sb(b, "            sc = S;\n        }\n");
         for (int i = 0; i < k->nst; i++) sb(b, "        s%d += __shfl_xor_sync(0xffffffffu, s%d, 1);\n        s%d += __shfl_xor_sync(0xffffffffu, s%d, 2);\n", i, i, i, i);
         sb(b, "        nv += __shfl_xor_sync(0xffffffffu, nv, 1);\n        nv += __shfl_xor_sync(0xffffffffu, nv, 2);\n");
+        if (st_bf) {   /* (the lane's float sums about its shift, its count and the shift: stats_flush merges the warps) */
+            for (int a = 0; a <= k->nst + 1; a++) {
+                char av[8], v[16];
+                snprintf(av, sizeof av, "%d", a);
+                snprintf(v, sizeof v, "%s", a < k->nst ? u[a] : a == k->nst ? "nv" : "sc");
+                sb(b, "        if (t == 0 && co < %lld)\n", (long long)c->Co);
+                stats_add(b, k, c, av, "co", v, 12);
+            }
+            return;
+        }
         stats_fold(b, k, u, d, 8);
         for (int a = 0; a < st_nacc(k); a++) {
             char av[8];
@@ -891,8 +914,9 @@ static void stats_lanes4(sbuf *b, const kern *k, const dplan *c)
 }
 static void stats_init(sbuf *b, const kern *k, const dplan *c)
 {
-    sb(b, "    __syncthreads();\n    %s *const ssw = (%s *)xs;\n", st_ty(k), st_ty(k));
-    sb(b, "    for (int e = threadIdx.x; e < %d; e += %d) ssw[e] = 0;\n    __syncthreads();\n    const int64_t v10 = n;\n", c->nthr / 32 * st_nacc(k) * c->BM,
+    const char *ty = st_bf ? "float" : st_ty(k);
+    sb(b, "    __syncthreads();\n    %s *const ssw = (%s *)xs;\n", ty, ty);
+    sb(b, "    for (int e = threadIdx.x; e < %d; e += %d) ssw[e] = 0;\n    __syncthreads();\n    const int64_t v10 = n;\n", c->nthr / 32 * st_nslot(k) * c->BM,
        c->nthr);
 }
 static void stats_flush(sbuf *b, const kern *k, const dplan *c)
@@ -900,6 +924,65 @@ static void stats_flush(sbuf *b, const kern *k, const dplan *c)
     const int ps = k->part - 1;
     const int64_t E = st_off(k, st_nacc(k));
     const int NA = st_nacc(k), NW = c->nthr / 32;
+    if (st_bf) {
+        /* a thread a channel: its warps' float slots merged in warp order about the first one's shift that has values, the sums
+           then as doubles (stats_fold: of x and x^2, about that shift) and 128-bit fixed point, into xq (after all have read ssw);
+           the group's thread adds those as below */
+        const int NS = st_nslot(k), R = (c->BM + c->nthr - 1) / c->nthr;
+        int i1 = -1, i2 = -1;
+        for (int i = 0; i < k->nst; i++)
+            if (k->stk[i] == 1) i1 = i;
+            else if (k->stk[i] == 2) i2 = i;
+        sb(b, "    __syncthreads();\n    {\n        unsigned long long *const A = (unsigned long long *)b%d, *const xq = (unsigned long long *)ssw;\n", ps);
+        sb(b, "        unsigned long long ql[%d][%d], qh[%d][%d];\n", R, NA, R, NA);
+        sb(b, "        for (int r = 0; r < %d; r++) {\n            const int e = threadIdx.x + r * %d;\n", R, c->nthr);
+        sb(b, "            for (int a = 0; a < %d; a++) ql[r][a] = qh[r][a] = 0ull;\n", NA);
+        sb(b, "            if (e < %d && (int64_t)cb * %d + e < %lld) {\n", c->BM, c->BM, (long long)c->Co);
+        sb(b, "                float S = 0.f, nv = 0.f;\n                int hS = 0;\n");
+        for (int i = 0; i < k->nst; i++) sb(b, "                float s%d = 0.f;\n", i);
+        sb(b, "                for (int w = 0; w < %d; w++) {\n", NW);
+        sb(b, "                    const float *const q = ssw + w * %d * %d + e;\n", NS, c->BM);
+        sb(b, "                    const float nw = q[%d * %d], sw = q[%d * %d];\n", k->nst, c->BM, k->nst + 1, c->BM);
+        sb(b, "                    if (nw == 0.f) continue;\n                    if (!hS) S = sw, hS = 1;\n                    const float dl = sw - S;\n");
+        {   /* (s2 moved with the warp's own s1, q[i1]) */
+            char s1w[32];
+            if (i1 >= 0) snprintf(s1w, sizeof s1w, "q[%d * %d]", i1, c->BM);
+            else snprintf(s1w, sizeof s1w, "0.f");
+            if (i2 >= 0) sb(b, "                    s%d += q[%d * %d] + dl * (2.f * %s + nw * dl);\n", i2, i2, c->BM, s1w);
+        }
+        for (int i = 0; i < k->nst; i++)
+            if (i == i1) sb(b, "                    s%d += q[%d * %d] + nw * dl;\n", i, i, c->BM);
+            else if (i != i2) sb(b, "                    s%d += q[%d * %d];\n", i, i, c->BM);
+        sb(b, "                    nv += nw;\n                }\n");
+        sb(b, "                const float sc = S;\n");
+        char u[3][16], d[4][16];
+        for (int i = 0; i < 3; i++) snprintf(u[i], sizeof u[i], "s%d", i);
+        for (int a = 0; a < 4; a++) snprintf(d[a], sizeof d[a], "d%d", a);
+        sb(b, "                double d0 = 0, d1 = 0, d2 = 0, d3 = 0;\n");
+        stats_fold(b, k, u, d, 16);
+        for (int a = 0; a < NA; a++)
+            sb(b, "                dc_x128(d%d, (float *)b%d + %lldll + %s * %lldll + ((int64_t)cb * %d + e) / %lld, &ql[r][%d], &qh[r][%d]);\n", a, ps,
+               (long long)(8 * E + st_off(k, a)), st_nb(k, a) ? "0" : "n", (long long)st_groups(k, a), c->BM, (long long)(c->Co / st_groups(k, a)), a, a);
+        sb(b, "            }\n        }\n        __syncthreads();\n");
+        sb(b, "        for (int r = 0; r < %d; r++) {\n            const int e = threadIdx.x + r * %d;\n            if (e < %d)\n", R, c->nthr, c->BM);
+        sb(b, "                for (int a = 0; a < %d; a++) xq[2 * (a * %d + e)] = ql[r][a], xq[2 * (a * %d + e) + 1] = qh[r][a];\n        }\n        __syncthreads();\n",
+           NA, c->BM, c->BM);
+        for (int a = 0; a < NA; a++) {
+            const int64_t G = st_groups(k, a), Cg = c->Co / G;
+            sb(b, "        for (int c = threadIdx.x; c < %d; c += %d) {\n", c->BM, c->nthr);
+            sb(b, "            const int64_t co = (int64_t)cb * %d + c;\n", c->BM);
+            sb(b, "            if (co < %lld && (c == 0 || co %% %lld == 0)) {\n", (long long)c->Co, (long long)Cg);
+            sb(b, "                const int64_t gi = co / %lld;\n                unsigned long long lo = 0ull, hi = 0ull;\n", (long long)Cg);
+            sb(b, "                for (int e = c; e < %d && (int64_t)cb * %d + e < %lld && ((int64_t)cb * %d + e) / %lld == gi; e++) {\n", c->BM, c->BM,
+               (long long)c->Co, c->BM, (long long)Cg);
+            sb(b, "                    const unsigned long long l2 = xq[2 * (%d + e)], h2 = xq[2 * (%d + e) + 1];\n", a * c->BM, a * c->BM);
+            sb(b, "                    lo += l2;\n                    hi += h2 + (lo < l2 ? 1ull : 0ull);\n                }\n");
+            sb(b, "                dc_xred(A + 4 * (%lldll + %s * %lldll + gi), lo, hi);\n            }\n        }\n", (long long)st_off(k, a), st_nb(k, a) ? "0" : "n",
+               (long long)G);
+        }
+        sb(b, "    }\n");
+        return;
+    }
     if (st_lane_f() && st_stride == 1 && NW >= (st_dbl(k) ? 2 : 4)) {
         /* a thread a channel and accumulator: its warps' slots added and made fixed point side by side (a group's thread doing
            its channels' one after another, doubles at 1/64 rate, was the conv's tail), then over ssw (read by then) as 128-bit
@@ -1520,6 +1603,7 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
             }
     if (k->q2) fwd_store_q(b, p, k, c, k->q2 - 1, (int)p->slot[k->q2 - 1].dt);
     if (k->nst && !qx_tiled(p, k)) {
+        st_bf = st_lane_f() && st_blkf(k) && c->BM <= c->nthr;
         stats_init(b, k, c);
         for (int i = 0; i < c->MT; i++)
             for (int h = 0; h < 2; h++) {
@@ -1541,6 +1625,7 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
                 sb(b, "    }\n");
             }
         stats_flush(b, k, c);
+        st_bf = 0;
     }
     sb(b, "}\n");
 }
@@ -2687,6 +2772,7 @@ static void wino2_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *
             sb(b, "        }\n    }\n");
         }
     if (k->nst) {
+        st_bf = st_lane_f() && st_blkf(k) && c->BM <= c->nthr;
         stats_init(b, k, c);
         for (int i = 0; i < c->MT; i++)
             for (int h = 0; h < 2; h++) {
@@ -2713,6 +2799,7 @@ static void wino2_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *
                 sb(b, "    }\n");
             }
         stats_flush(b, k, c);
+        st_bf = 0;
     }
     sb(b, "}\n");
 }
