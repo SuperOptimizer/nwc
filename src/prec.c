@@ -20,6 +20,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 #include <time.h>
 #include "prec.h"
@@ -953,6 +954,44 @@ static char *tab_line(const char *l, uint64_t sig, uint64_t ssig, int ns, char *
     memcpy(as, a, (size_t)ns), as[ns] = 0;
     return as;
 }
+/* nt_prec_net: the net's name; the modes auto ran (1 train, 2 infer) and those a line of its name matched */
+static char net_name[64];
+static int net_ran, net_hit;
+static int line_names(const char *l, const char *nm, const char *md)
+{
+    char n[64], m[16];
+    if (sscanf(l, "%63s %15s", n, m) != 2 || strcmp(n, nm) || strcmp(m, md)) return 0;
+    const char *d = strchr(l, '@');
+    unsigned long long dv;
+    return !d || (sscanf(d + 1, "%llx", &dv) == 1 && nwc_backend() == BK_GPU && dv == nwc_dev_key());
+}
+static int table_names(const char *md)
+{
+    for (int i = 0; prectab[i]; i++)
+        if (line_names(prectab[i], net_name, md)) return 1;
+    return 0;
+}
+static void net_check(void)
+{
+    if (getenv("NWC_PREC_TABLE")) return;   /* (a test's own table) */
+    static const char *const md[2] = {"train", "infer"};
+    int bad = 0;
+    for (int m = 0; m < 2; m++)
+        if (net_ran & (1 << m) && !(net_hit & (1 << m)) && table_names(md[m])) {
+            fprintf(stderr, "nwc prec: %s %s: its table line matched no graph of this run (orphaned by a graph change: re-key it by the site "
+                            "signature, or calibrate it again)\n", net_name, md[m]);
+            nwc_remark("prec", 1, nullptr, -1, nullptr, "prec-table-orphan", -1, "re-key the line (NWC_PREC_VERBOSE prints the site signature) or NWC_PREC=search",
+                       "%s %s: a table line names this net, none matched its graph", net_name, md[m]);
+            bad = 1;
+        }
+    const char *st = getenv("NWC_PREC_STRICT");
+    if (bad && st && strcmp(st, "0")) fflush(stderr), _exit(3);
+}
+void nt_prec_net(const char *name)
+{
+    if (!*net_name) atexit(net_check);
+    snprintf(net_name, sizeof net_name, "%s", name ? name : "");
+}
 static char *tab_find(uint64_t sig, uint64_t ssig, int ns, char *who, size_t nw)
 {
     char *best = nullptr, w[96];
@@ -1033,6 +1072,13 @@ static char *auto_choice(int nr, nt_node *const *roots, const int *kinds, nt_nod
         if (f) fclose(f);
         else if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%s\n", as), nwc_cache_wclose(f, tp, path);
         free(path), free(key);
+    }
+    {
+        int tr = 0;
+        for (int r = 0; r < nr; r++) tr |= kinds[r] == 1;
+        net_ran |= tr ? 1 : 2;
+        char n[64], m[16];
+        if (as && sscanf(who, "%63s %15s", n, m) == 2 && !strcmp(n, net_name)) net_hit |= !strcmp(m, "train") ? 1 : 2;
     }
     if (!as) {
         as = rules(nr, roots, kinds, S, ns);

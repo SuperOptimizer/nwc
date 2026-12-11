@@ -2800,8 +2800,8 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             int lo = 0, hi = n - 1, b = -1;
             while (lo <= hi) {
                 const int m = (lo + hi) / 2, id = L.g.list[ord[m]]->id;
-                if (id == k->lid - 1) { b = ord[m]; break; }
-                if (id < k->lid - 1) lo = m + 1; else hi = m - 1;
+                if ((uint64_t)id == k->lid - 1) { b = ord[m]; break; }
+                if ((uint64_t)id < k->lid - 1) lo = m + 1; else hi = m - 1;
             }
             if (b < 0 || L.slot[b] < 0) continue;
             const double mb = (double)nwc_slot_bytes(&p->slot[L.slot[b]]) / 1e6;

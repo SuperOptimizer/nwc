@@ -669,6 +669,7 @@ static nt net_loss_step(const net_cfg *cfg, nt_opt *o, nt X, nt Y, int yr, const
 
 int main(int argc, char **argv)
 {
+    nt_prec_net(NET_NAME);   /* (its precision table lines: one orphaned by a graph change is reported, NWC_PREC_STRICT fails) */
     if (argc > 1 && !strcmp(argv[1], "volume")) return net_volume(net_main(), argc, argv);
     const int train = argc < 2 || strcmp(argv[1], "infer");
     const int steps = argc > 2 ? atoi(argv[2]) : 10, warm = getenv("NET_WARM") ? atoi(getenv("NET_WARM")) : 3;   /* (NET_WARM: untimed steps) */

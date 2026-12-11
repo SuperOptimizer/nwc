@@ -138,7 +138,7 @@ smoke:*)
     res= ok=1
     for m in train infer; do
         t0=$(date +%s)
-        NWC_JIT_TIMES=1 timeout 1800 "build/examples/nets/$n" $m 1 > "$O/$m.log" 2>&1; r=$?
+        NWC_PREC_STRICT=1 NWC_JIT_TIMES=1 timeout 1800 "build/examples/nets/$n" $m 1 > "$O/$m.log" 2>&1; r=$?   # (a precision table line the graph orphaned fails it)
         t1=$(date +%s)
         line=$(grep "^net $n mode" "$O/$m.log")
         ms=$(printf '%s\n' "$line" | grep -o 'step_ms [0-9.]*' | cut -d' ' -f2)
