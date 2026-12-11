@@ -1692,13 +1692,92 @@ static void mark_reach(const kern *k, int e, char *u)
     default: break;
     }
 }
+/* ... reaching from e, not through the edge from node s to its child ch */
+static void mark_reach_cut(const kern *k, int e, char *u, int s, int ch)
+{
+    if (e < 0 || u[e]) return;
+    u[e] = 1;
+    const xn *x = &k->p.x[e];
+    int c[3] = {-1, -1, -1};
+    switch (x->k) {
+    case X_LOAD: case X_RAND: c[0] = x->b; break;
+    case X_UN: case X_CAST: case X_QUANT: c[0] = x->a; break;
+    case X_BIN: c[0] = x->a, c[1] = x->b; break;
+    case X_SEL: c[0] = x->a, c[1] = x->b, c[2] = x->c; break;
+    default: break;
+    }
+    for (int i = 0; i < 3; i++)
+        if (!(e == s && c[i] == ch)) mark_reach_cut(k, c[i], u, s, ch);
+}
+/* lazy selects: an arm's statements no other use needs (own[e] = 2 * select + arm + 1, the innermost) emitted in a branch of
+   their own, so only the taken arm loads (a decoder's concat staged by a conv evaluated its three pieces' loads, a GroupNorm and
+   a SiLU at every channel). NWC_LAZY_SEL=0: every statement, selects as ?: */
+static int lazy_sel(void)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_LAZY_SEL") && !strcmp(getenv("NWC_LAZY_SEL"), "0"));
+    return on;
+}
+static void emit_owned(sbuf *b, const kern *k, const char *u, const int *own, int key, int ind)
+{
+    for (int e = 0; e < k->p.n; e++) {
+        if (!u[e] || own[e] != key) continue;
+        const xn *x = &k->p.x[e];
+        int lz = 0;
+        for (int e2 = 0; x->k == X_SEL && e2 < e && !lz; e2++) lz = u[e2] && (own[e2] == 2 * e + 1 || own[e2] == 2 * e + 2);
+        if (!lz) {
+            stmt(b, k, e, ind);
+            continue;
+        }
+        sb(b, "%*s%s t%d;\n%*sif (t%d) {\n", ind, "", x->ty == TY_F ? "float" : x->lo >= INT32_MIN && x->hi <= INT32_MAX ? "int" : "int64_t", e, ind, "", x->a);
+        emit_owned(b, k, u, own, 2 * e + 1, ind + 4);
+        sb(b, "%*s    t%d = t%d;\n%*s} else {\n", ind, "", e, x->b, ind, "");
+        emit_owned(b, k, u, own, 2 * e + 2, ind + 4);
+        sb(b, "%*s    t%d = t%d;\n%*s}\n", ind, "", e, x->c, ind, "");
+    }
+}
 static void emit_sub(sbuf *b, const kern *k, int root, int ind)
 {
-    char *u = calloc((size_t)k->p.n + 1, 1);
+    const int n = k->p.n;
+    char *u = calloc((size_t)n + 1, 1);
     mark_reach(k, root, u);
-    for (int e = 0; e < k->p.n; e++)
-        if (u[e]) stmt(b, k, e, ind);
-    free(u);
+    int nsel = 0;
+    for (int e = 0; e < n; e++) nsel += u[e] && k->p.x[e].k == X_SEL;
+    if (!nsel || !lazy_sel()) {
+        for (int e = 0; e < n; e++)
+            if (u[e]) stmt(b, k, e, ind);
+        free(u);
+        return;
+    }
+    int *own = calloc((size_t)n + 1, sizeof *own);
+    char *ra = malloc((size_t)n + 1), *rc = malloc((size_t)n + 1);
+    for (int s = n - 1; s >= 0; s--) {   /* (outer selects first: an inner one's arms are within its arm) */
+        const xn *x = &k->p.x[s];
+        if (!u[s] || x->k != X_SEL) continue;
+        memset(ra, 0, (size_t)n + 1);
+        mark_reach(k, x->a, ra);
+        int nv = 0;   /* (the condition's variables) */
+        for (int e = 0; e < n; e++) nv += ra[e] && k->p.x[e].k == X_VAR;
+        for (int arm = 0; arm < 2; arm++) {
+            const int a = arm ? x->c : x->b;
+            if (a == x->a || a == (arm ? x->b : x->c)) continue;
+            memset(ra, 0, (size_t)n + 1), memset(rc, 0, (size_t)n + 1);
+            mark_reach(k, a, ra);
+            mark_reach_cut(k, root, rc, s, a);
+            int ld = 0;   /* (loads, a transcendental 2) */
+            for (int e = 0; e < n; e++) {
+                const xn *y = &k->p.x[e];
+                if (ra[e] && !rc[e]) ld += y->k == X_LOAD ? 1 : y->k == X_UN && y->ty == TY_F && y->op != U_NEG && y->op != U_ABS && y->op != U_RELU ? 2 : 0;
+            }
+            /* (a load alone under a condition of several variables, as a pad's guard on the position: ?:, predicated; a branch made
+               winding's 256 x 64 at 96^3 14 % slower. On one variable, as a concat's on the channel, it pays: its 64 x 48 at 192^3 15 %) */
+            if (ld < 2 && (ld < 1 || nv > 1)) continue;
+            for (int e = 0; e < n; e++)
+                if (ra[e] && !rc[e]) own[e] = 2 * s + 1 + arm;
+        }
+    }
+    emit_owned(b, k, u, own, 0, ind);
+    free(ra), free(rc), free(own), free(u);
 }
 
 /* ---- CPU: tasks of MC x NB outputs; B packed KC x NB, A packed KC x 6, an AVX2 6 x 16 microkernel ---- */

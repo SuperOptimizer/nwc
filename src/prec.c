@@ -605,6 +605,18 @@ static void perturb(trial *T, float **keep)
         }
     }
 }
+/* the reference's deviation from itself on weights rounded to bf16 (a format-sized step: its noise at its precision) */
+static double perturbed_dev(trial *T, jprog *p, const char *as)
+{
+    float **keep = calloc((size_t)T->np + 1, sizeof *keep);
+    perturb(T, keep);
+    restore(T);
+    run_rr(T, p, nullptr, as, T->Ks, T->co);
+    const double d = dev(T, T->Ka, T->co, T->ro);
+    for (int i = 0; i < T->np; i++) free(T->saved[i]), T->saved[i] = keep[i];
+    free(keep), restore(T);
+    return d;
+}
 void nwc_ptrial_reference(trial *T, jprog *p, nt_node *const *rr, const char *ref)
 {
     const double tol = envf("NWC_PREC_TOL", 0.01);
@@ -670,16 +682,39 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
     const int64_t olen = T->olen;
     char *ref = nwc_prec_ref(S, ns);
     nwc_prec_calibrate(T, nullptr, S, ns);
+    char *ref0 = dupas(ref);   /* (the f32 reference) */
     if (!T->train) trained_ref(ref, S, ns);   /* (the calibration's errors against f32 values; the A/B against the training's precision) */
+    const int tagged = strcmp(ref, ref0) != 0;
     char *head = malloc((size_t)ns + 1);
     const int nh = mark_heads(nr, roots, kinds, S, ns, head);
     char *cand[NWC_PREC_NC], *candu[NWC_PREC_NC];
     nwc_prec_cands(S, ns, head, cand);
     nwc_prec_cands(S, ns, nullptr, candu);   /* (the heads searched too: each candidate tried with them at its formats first) */
+    const double K = envf("NWC_PREC_K", 10);
+    /* a reference at a low training precision (an mx4-trained net's mx4 inference): bf16 is itself far from it (0.63 on winding
+       fine-tuned at mx4), so K x bf16's deviation admits anything. The bound is K x the reference's own noise instead: its
+       deviation when the weights move by a format-sized step (rounded to bf16, as the training A/B's second reference run), at
+       least K x the bf16 candidate's deviation from the f32 reference (never looser than an f32-trained net's bound) */
+    double dbf = -1;
+    if (tagged) {
+        jprog *p0 = build_as(T, ref0);
+        nwc_ptrial_reference(T, p0, nullptr, ref0);
+        nwc_jit_drop(p0);
+        if (strcmp(cand[0], ref0)) {
+            p0 = build_as(T, cand[0]);
+            dbf = nwc_ptrial_dev(T, p0, nullptr, cand[0]);
+            nwc_jit_drop(p0);
+        }
+    }
     jprog *p = build_as(T, ref);
     const double tr = time_as(T, p, ref);
     nwc_ptrial_reference(T, p, nullptr, ref);
     double lim = T->lim;
+    if (tagged) {
+        const double dn = perturbed_dev(T, p, ref);
+        lim = fmax(lim, K * fmax(dn, dbf));
+        if (vb) fprintf(stderr, "nwc prec: reference at the training precision (%s): its noise %.2e, bf16 against f32 %.2e, bound %.2e\n", nwc_ckpt_trained(), dn, dbf, lim);
+    }
     nwc_jit_drop(p);
     double best = tr, bdev = 0;
     char *win = dupas(ref);
@@ -698,13 +733,12 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
     /* the bound anchored to bf16: a candidate may deviate up to NWC_PREC_K (10) x the bf16 candidate's deviation (bf16's own
        deviation measures how far this net's output moves under a rounding at all: the GroupNorm U-Nets' inference moves 2.6e-3
        to 4.5e-3 at bf16, post-norm fp8 6-9x that, fp8 14-15x, the per-tensor error ratio of the formats) */
-    const double K = envf("NWC_PREC_K", 10);
     double tb = -1, db = -1;   /* (the bf16 candidate's time and deviation, measured first) */
     if (strcmp(cand[0], ref)) {
         p = build_as(T, cand[0]);
         tb = time_as(T, p, cand[0]), db = nwc_ptrial_dev(T, p, nullptr, cand[0]);
         nwc_jit_drop(p);
-        if (K > 0 && db >= 0) lim = fmax(lim, K * db);
+        if (K > 0 && db >= 0 && !tagged) lim = fmax(lim, K * db);
     }
     int won = 0;
     /* every site eligible: each candidate first with the heads at its formats (candu), then with them kept f32 / bf16 (cand,
@@ -776,7 +810,7 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
         fprintf(stderr, "; %.3f -> %.3f ms (x%.2f), deviation %.2e, search %.1f s\n", tr * 1e3, best * 1e3, tr / best, bdev, now() - t0);
     }
     for (int c = 0; c < NWC_PREC_NC; c++) free(cand[c]), free(candu[c]);
-    free(ref), free(head);
+    free(ref), free(ref0), free(head);
     nwc_ptrial_free(T);
     return win;
 }
