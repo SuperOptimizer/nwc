@@ -24,6 +24,8 @@
 #   det             determinism: norm_repeat, ufsm_tiny's train losses twice equal, its inference output bitwise equal
 #   nan:NET         scripts/nancheck.sh NET (5 train steps, finite loss)
 #   smoke:NET       NET train 1 and infer 1 (examples/nets), exit 0, a result line, finite loss
+# `job JOB SHARED=1`: the lock taken shared (intgate.sh runs jobs whose memory it knows side by side on one GPU); an agent's
+# own run under the lock (exclusive) still waits for them all
 #   cpu             scripts/lint.sh (gcc diagnostics, check only), then the suite on the CPU (MCUDA_BACKEND=cpu NWC_BACKEND=cpu)
 #   microc          microc's make test (MICROC: its checkout, built), in parallel (MU_J)
 set -u
@@ -76,7 +78,10 @@ job) ;;
 *) echo "usage: intgate-host.sh prep | job JOB | release" >&2; exit 2 ;;
 esac
 
-JOB=$1
+JOB=$1 SHARED=0
+# (SHARED=GB: a job whose GPU memory is known, beside other such jobs of this run: the lock shared, and a net's step
+# planned for GB (NWC_VRAM), not for whatever another job left free when it was lowered: the same plan whatever ran beside)
+case ${2:-} in SHARED=[1-9]*) SHARED=1 GB=${2#SHARED=} ;; esac
 O=$HW/out/$(echo "$JOB" | tr ':/' '__')
 mkdir -p "$O"
 # the host's lock: one job at a time, and only this run's
@@ -89,7 +94,8 @@ mkdir -p "$O"
 exec 9> "$LOCK"
 touch "$LOCK.owner"
 end=$(($(date +%s) + ${JOBWAIT:-${LOCKWAIT:-3600}})) said= me=$(ps -o pgid= -p $$ | tr -d ' ')
-until flock -n 9; do
+sf=; [ $SHARED = 1 ] && sf=-s
+until flock $sf -n 9; do
     hs=$(fuser "$LOCK" 2>/dev/null | tr -s ' ') orphan=1 gs=
     for h in $hs; do
         g=$(ps -o pgid= -p "$h" 2>/dev/null | tr -d ' ')
@@ -165,6 +171,7 @@ smoke:*)
     tuned=0
     for t in $TUNED; do [ "$t" = "$n" ] || [ "$t" = all ] && tuned=1; done
     if [ $tuned = 1 ]; then export NWC_TUNE=fresh; else export NWC_TUNE=cached NWC_SEARCH=cached; fi
+    [ $SHARED = 1 ] && [ -z "${NWC_VRAM:-}" ] && export NWC_VRAM=${GB}G
     res= ok=1
     for m in train infer; do
         t0=$(date +%s)
