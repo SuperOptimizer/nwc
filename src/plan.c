@@ -183,6 +183,38 @@ static int cmpev(const void *a, const void *b)
     if (x->t != y->t) return x->t < y->t ? -1 : 1;
     return (y->d > 0) - (x->d > 0);   /* additions first: inclusive ends overlap */
 }
+/* (cmpev's order, by a sort of its own: qsort - a call through cmpev and a byte swap per step - was 61 % of a dry winding
+   train's first step, peak() run for every candidate of every mix. What peak() computes does not depend on the order of
+   equal events: equal times add up before the peak's next test, additions first) */
+static inline int ev_lt(const ev *x, const ev *y) { return x->t != y->t ? x->t < y->t : (x->d > 0) > (y->d > 0); }
+static void ev_sort(ev *E, int n)
+{
+    while (n > 24) {   /* (quicksort, median of three, the smaller side recursed) */
+        ev *a = &E[0], *m = &E[n / 2], *b = &E[n - 1], t;
+        if (ev_lt(m, a)) t = *a, *a = *m, *m = t;
+        if (ev_lt(b, m)) {
+            t = *m, *m = *b, *b = t;
+            if (ev_lt(m, a)) t = *a, *a = *m, *m = t;
+        }
+        const ev pv = *m;
+        int i = 0, j = n - 1;
+        for (;;) {
+            while (ev_lt(&E[i], &pv)) i++;
+            while (ev_lt(&pv, &E[j])) j--;
+            if (i >= j) break;
+            t = E[i], E[i] = E[j], E[j] = t;
+            i++, j--;
+        }
+        if (j + 1 < n - j - 1) ev_sort(E, j + 1), E += j + 1, n -= j + 1;
+        else ev_sort(E + j + 1, n - j - 1), n = j + 1;
+    }
+    for (int i = 1; i < n; i++) {
+        const ev x = E[i];
+        int j = i;
+        for (; j > 0 && ev_lt(&x, &E[j - 1]); j--) E[j] = E[j - 1];
+        E[j] = x;
+    }
+}
 /* peak bytes live (at time *tpk), and the excess over target integrated over time (normalised) */
 static double peak(const pctx *c, const sv *v, double target, double *excess, ev *E, double *tpk)
 {
@@ -195,7 +227,7 @@ static double peak(const pctx *c, const sv *v, double target, double *excess, ev
         if (ps >= 0) E[n++] = (ev){v[s].s1, (int64_t)c->bytes[ps]}, E[n++] = (ev){v[s].s1 + 1e-6, -(int64_t)c->bytes[ps]};
         if (v[s].mode == PM_CMP) E[n++] = (ev){v[s].e0 + 1, (int64_t)cmp_bytes(c, s)}, E[n++] = (ev){v[s].s1 + 1e-6, -(int64_t)cmp_bytes(c, s)};
     }
-    qsort(E, (size_t)n, sizeof *E, cmpev);
+    ev_sort(E, n);
     double cur = 0, pk = 0, ex = 0;
     for (int i = 0; i < n; i++) {
         if (i && cur > target) ex += (cur - target) * (E[i].t - E[i - 1].t);
