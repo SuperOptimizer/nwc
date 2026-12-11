@@ -529,7 +529,8 @@ static void emit_fwd(sbuf *b, const jprog *p, int ki, const aplan *c)
 {
     const kern *k = &p->k[ki];
     const int NO = c->Dvp / 8, NT = 32 * c->NW;
-    /* (128 queries: two blocks an SM where the registers allow it, NWC_ATTN_MINB; else one) */
+    /* (128 queries: NWC_ATTN_MINB=2 asks the registers to allow two blocks an SM - 128 a thread, its 162 spilled: winding's
+       13829^2 d48 b10 5.85 -> 9.12 ms, RTX PRO 4000; one, the default) */
     const char *mb = getenv("NWC_ATTN_MINB");
     hdr_minb = c->QT == 128 && mb ? atoi(mb) > 1 ? atoi(mb) : 1 : 1;
     header(b, p, ki, NT);
