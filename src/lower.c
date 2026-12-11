@@ -2870,6 +2870,26 @@ static int wr_fusable(const kern *k)
     return k->kind == K_MAP && k->nred && (k->redop == R_SUM || k->redop == R_MAX) && nwc_cu_warpred(k) && k->p.x[k->root].ty == TY_F &&
            !k->part && !k->dw && !k->ar && !k->nst;
 }
+/* kernel m may run before kernels i .. m - 1 (but those in hz[0 .. nh), moved too): none of them writes what it reads, nor
+   reads or writes what it writes */
+static int rf_hoistable(const jprog *p, int i, int m, const int *hz, int nh)
+{
+    const kern *c = &p->k[m];
+    int sc[256];
+    const int nc = nwc_kslots(p, c, sc);
+    for (int d = i; d < m; d++) {
+        int skip = 0;
+        for (int h = 0; h < nh; h++) skip |= hz[h] == d;
+        if (skip) continue;
+        const kern *k = &p->k[d];
+        for (int q = 0; q < nc; q++) {
+            const int s = sc[q];
+            if (kwrites(p, c, s) ? kloads(k, s) || kwrites(p, k, s) : kwrites(p, k, s)) return 0;
+        }
+    }
+    return 1;
+}
+static int rf_dbg(void) { const char *e = getenv("NWC_REDFUSE_DEBUG"); return e && strcmp(e, "0"); }
 static void redfuse(jprog *p)
 {
     const char *e = getenv("NWC_NO_REDFUSE");
@@ -2877,23 +2897,39 @@ static void redfuse(jprog *p)
     for (int i = 0; i < p->nk; i++) {
         kern *a = &p->k[i];
         const int ach = a->kind == K_MAP && a->nred && nwc_cu_chred(p, a), awr = !ach && wr_fusable(a);
-        if (!ach && !awr) continue;
+        if (!ach && !awr) {
+            if (rf_dbg() && a->kind == K_MAP && a->nred) fprintf(stderr, "redfuse: kernel %d not a candidate (chred %d warpred %d redop %d part %d)\n", i, nwc_cu_chred(p, a), nwc_cu_warpred(a), a->redop, a->part);
+            continue;
+        }
         for (int j = i + 1; j < p->nk && j <= i + 64 && a->nxo < 4; j++) {
             kern *b = &p->k[j];
             /* (a warp reduction's siblings may reduce by another op: a row's sum of exp(x - max) and its argmax, both after the max) */
             if (b->kind != K_MAP || b->nred != a->nred || b->rank != a->rank || (ach && b->redop != a->redop) || b->rperm != a->rperm || b->nxo ||
                 memcmp(b->shape, a->shape, sizeof a->shape) || memcmp(b->red, a->red, sizeof(int64_t) * (size_t)a->nred) ||
-                (ach ? !nwc_cu_chred(p, b) : !wr_fusable(b) || b->hm != a->hm || b->fast != a->fast))
+                (ach ? !nwc_cu_chred(p, b) : !wr_fusable(b) || b->hm != a->hm || b->fast != a->fast)) {
+                if (rf_dbg() && b->kind == K_MAP && b->nred)
+                    fprintf(stderr, "redfuse: %d + %d: nred %d/%d rank %d/%d redop %d/%d shape0 %lld/%lld red0 %lld/%lld wr %d hm %d/%d fast %d/%d\n", i, j, a->nred, b->nred, a->rank, b->rank, a->redop, b->redop,
+                            (long long)a->shape[0], (long long)b->shape[0], (long long)a->red[0], (long long)b->red[0], wr_fusable(b), a->hm, b->hm, a->fast, b->fast);
                 continue;
-            int ok = !kloads(b, a->out) && !kloads(a, b->out);
+            }
+            int ok = !kloads(b, a->out) && !kloads(a, b->out), hz[8], nh = 0;
             for (int x = 0; ok && x < a->nxo; x++) ok = !kloads(b, a->xo[x]);
             for (int m = i + 1; ok && m < j; m++) {
                 const kern *c = &p->k[m];
-                int sl[256];
+                int sl[256], feeds = 0;
                 const int n = nwc_kslots(p, c, sl);
-                for (int q = 0; ok && q < n; q++) ok = sl[q] != b->out && !(kloads(b, sl[q]) && kwrites(p, c, sl[q]));
+                for (int q = 0; ok && q < n; q++) {
+                    ok = sl[q] != b->out;
+                    feeds |= kloads(b, sl[q]) && kwrites(p, c, sl[q]);
+                }
+                /* (a kernel between them writing what b reads - a broadcast index, nt_arange's cast - moves above a when it
+                   neither reads what a .. it writes nor touches what they read or write: then b may join a) */
+                if (ok && feeds) ok = nh < 8 && rf_hoistable(p, i, m, hz, nh) && (hz[nh++] = m, 1);
             }
-            if (!ok) continue;
+            if (!ok) {
+                if (rf_dbg()) fprintf(stderr, "redfuse: %d + %d: a dependence\n", i, j);
+                continue;
+            }
             {   /* (the merged kernel's buffers within a launch's) */
                 int sa[256], sbb[256], nu = 0;
                 const int na = nwc_kslots(p, a, sa), nb = nwc_kslots(p, b, sbb);
@@ -2904,6 +2940,12 @@ static void redfuse(jprog *p)
                 }
                 if (na + nu > 200) continue;
             }
+            for (int h = 0; h < nh; h++) {   /* (the hoisted, in their order, above a) */
+                const kern t = p->k[hz[h]];
+                memmove(&p->k[i + 1], &p->k[i], sizeof *p->k * (size_t)(hz[h] - i));
+                p->k[i++] = t;
+            }
+            a = &p->k[i];
             int *memo = malloc(sizeof *memo * (size_t)(b->p.n + 1));
             for (int q = 0; q <= b->p.n; q++) memo[q] = -1;
             const int r = x_import(&a->p, &b->p, b->root, memo);

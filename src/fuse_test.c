@@ -137,7 +137,7 @@ NWC_TEST(fuse_kslots);
    reference, and in fewer kernels than with NWC_NO_REDFUSE=1 */
 static int rowstats(int bk, float *o)
 {
-    enum { R = 300, C = 1000 };
+    enum { R = 5000, C = 1000 };   /* (over 4096 rows: a warp a row, emit.c nwc_cu_warpred) */
     static float x[R * C];
     for (int i = 0; i < R * C; i++) x[i] = (float)sin(i * 0.37) * 3 + (float)cos(i * 0.0011);
     nwc_set_backend(bk);
@@ -154,7 +154,7 @@ static int rowstats(int bk, float *o)
 }
 static int test_fuse_rowstats(void)
 {
-    static float o[3][300 * 3];
+    static float o[3][5000 * 3];
     const int bk = env_backend();
     rowstats(BK_REF, o[0]);
     setenv("NWC_NO_REDFUSE", "1", 1);
@@ -167,7 +167,7 @@ static int test_fuse_rowstats(void)
     nwc_set_backend(bk);
     double err = 0;
     int bad = 0;
-    for (int i = 0; i < 300; i++) {
+    for (int i = 0; i < 5000; i++) {
         if ((o[0][3 * i] != o[1][3 * i] || o[0][3 * i] != o[2][3 * i]) && bad++ < 3) printf("  row %d: %g %g %g\n", i, o[0][3 * i], o[1][3 * i], o[2][3 * i]);
         for (int j = 1; j < 3; j++) err = fmax(err, fmax(fabs(o[1][3 * i + j] - o[0][3 * i + j]), fabs(o[2][3 * i + j] - o[0][3 * i + j])) / (1 + fabs(o[0][3 * i + j])));
     }

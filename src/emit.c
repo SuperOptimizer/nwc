@@ -1775,6 +1775,8 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         }
         emit_level(b, &L, 1, 8);
         acc_init(b, k, aty, 8);
+        for (int j = 0; j < k->nxo; j++)   /* (lower.c redfuse: sibling reductions, each by its op) */
+            sb(b, "        %s acc_x%d = %s;\n", aty, j, k->xop[j] == R_SUM ? "0" : "-0x1.fffffep127f");
         if (w32) {
             sb(b, "        for (int q = lane; q < %s; q += 32) {\n", num('i', R));
             unravel32(b, k->rank, k->rank + k->nred, k->red, "q", 12);
@@ -1782,8 +1784,6 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             sb(b, "        for (int64_t q = lane; q < %s; q += 32) {\n", num('l', R));
             unravel_vars(b, k, k->rank, k->rank + k->nred, k->red, "q", 12);
         }
-        for (int j = 0; j < k->nxo; j++)   /* (lower.c redfuse: sibling reductions, each by its op) */
-            sb(b, "        %s acc_x%d = %s;\n", aty, j, k->xop[j] == R_SUM ? "0" : "-0x1.fffffep127f");
         emit_level(b, &L, 2, 12);
         acc_add(b, k, k->root, 12);
         for (int j = 0; j < k->nxo; j++)
