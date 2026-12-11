@@ -59,7 +59,7 @@ HOSTS=$*
 [ -z "$PREV" ] && [ -f "$WARM.times" ] && PREV=$WARM.times
 
 # ---- pod:auto[=GPU_TYPE]: a pod rented for this gate alone (PODS: deploy.sh, status.sh, spend.sh, terminate.sh) ----
-# Each one is a fresh pod of the nwc-pod image: its code comes from GitHub (rprep), and it is terminated when the gate
+# Each one is a fresh pod of the pod image (ufsm-hostfs:mcc-<rev>): its code comes from GitHub (rprep), and it is terminated when the gate
 # ends, however it ends (EXIT, INT, TERM). Before renting, spend.sh checks the type's rate against the cap; over it, or
 # no pod to be had, the gate queues for this machine's GPUs instead (gpu0, gpu1: the one not named yet, whose lock it
 # waits for), else it goes without. GPU_TYPE: a RunPod GPU type id (default: the cheapest that passes the suite with
@@ -80,8 +80,8 @@ podup() {   # NAME: wait (up to 10 min) until its ssh answers
 }
 rent() {   # NAME TYPE RATE: rent one pod when the spend allows
     sh "$PODS/spend.sh" "$3" > /dev/null 2>&1 || { echo "intgate: renting $2 (\$$3/h) would pass the spend cap"; return 1; }
-    sh "$PODS/deploy.sh" "$1" "$2" > /dev/null 2>&1
-    grep -q '"id"' "$PODS/$1/create.json" 2>/dev/null || { echo "intgate: no $2 to rent"; return 1; }
+    # (deploy.sh waits for ssh, and terminates a pod that exits or has none in 2 min)
+    sh "$PODS/deploy.sh" "$1" "$2" > /dev/null 2>&1 || { echo "intgate: no $2 to rent, or it did not come up"; return 1; }
     AUTOPODS="$AUTOPODS $1"
     echo "intgate: rented $2 as $1 (\$$3/h)"
 }
@@ -283,7 +283,7 @@ rprep() {
             echo "intgate: $h: $MCCDIR has no VERSION, and a pod builds mcc from its revision" >&2; return 1
         elif [ "$(kind "$h")" = pod ] && [ "$(rsh "$h" "cat /usr/VERSION 2>/dev/null")" = "$MCCREV" ] &&
             rsh "$h" "test -x /usr/mcc"; then
-            # the image's own (the nwc-pod image: /usr/mcc, /usr/linux-x64, /usr/cuda, the layout of an install)
+            # the image's own (the pod image: /usr/mcc, /usr/linux-x64, /usr/cuda, the layout of an install)
             rsh "$h" "rm -rf $d/mcc && mkdir -p $d/mcc && for f in mcc linux-x64 cuda VERSION; do ln -s /usr/\$f $d/mcc/\$f; done && echo $MCCID > $d/mcc/.id" || return 1
             tline "image mcc" "$h" "$t1" "$(date +%s)" 0 "$MCCREV"
         elif [ "$(kind "$h")" = pod ]; then

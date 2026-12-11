@@ -1,5 +1,5 @@
 #!/bin/sh
-# podmcc.sh REV DEST (runs ON a pod with the nwc-pod image): mcc at microc revision REV, fetched from GitHub (MICROC_REPO)
+# podmcc.sh REV DEST (runs ON a pod with the pod image, ufsm-hostfs:mcc-<rev>): mcc at microc revision REV, fetched from GitHub (MICROC_REPO)
 # and built here, installed in DEST (mcc, linux-x64, cuda, VERSION: an install's layout), with the image's third-party
 # libraries (/usr/linux-x64/ext). For a gate or a pod whose -m rev is not the image's (scripts/intgate.sh, and
 # /data/nwc-pods/boot.sh on forlindesk2). Nothing comes from forlindesk2: GitHub down, this fails.
