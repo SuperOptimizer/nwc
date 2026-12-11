@@ -107,7 +107,9 @@ typedef struct {
     int ar;                           /* MAP: a copy whose output the replicas all-reduce in place, their number (dp.c) */
     int64_t slo, sn;                  /* SCATTER, exact sums (part): the targets [slo, slo + sn) it adds (lower.c scatter_chunks; sn 0: all) */
     int nxo, xo[8], xr[8];            /* MAP without a reduction, row-major: further outputs, slots xo stored xr at the output's index
-                                         (lower.c absorb: an optimiser's moments with its parameter) */
+                                         (lower.c absorb: an optimiser's moments with its parameter); a reduction (lower.c redfuse):
+                                         sibling reductions over the same domain, xr reduced by xop[j] (R_SUM / R_MAX) */
+    int xop[8];
     /* QST (a stored format's writer): domain [N][spatial...][blocks], v[rank] the channel in the block (red[0] values); root the
        value; dc[0] the format, dc[1] the rounding seed, dc[2] C, dc[3] the spatial size */
     /* CONV forward form: group statistics its epilogue adds up (lower.c stat_of): st[i] the summand, an expression of the output

@@ -1782,13 +1782,25 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             sb(b, "        for (int64_t q = lane; q < %s; q += 32) {\n", num('l', R));
             unravel_vars(b, k, k->rank, k->rank + k->nred, k->red, "q", 12);
         }
+        for (int j = 0; j < k->nxo; j++)   /* (lower.c redfuse: sibling reductions, each by its op) */
+            sb(b, "        %s acc_x%d = %s;\n", aty, j, k->xop[j] == R_SUM ? "0" : "-0x1.fffffep127f");
         emit_level(b, &L, 2, 12);
         acc_add(b, k, k->root, 12);
+        for (int j = 0; j < k->nxo; j++)
+            if (k->xop[j] == R_SUM) sb(b, "            acc_x%d += t%d;\n", j, k->xr[j]);
+            else sb(b, "            acc_x%d = t%d > acc_x%d ? t%d : acc_x%d;\n", j, k->xr[j], j, k->xr[j], j);
         sb(b, "        }\n        for (int o = 16; o > 0; o >>= 1) {\n            const %s u = __shfl_xor_sync(0xffffffffu, acc, o);\n", aty);
         if (k->redop == R_SUM) sb(b, "            acc += u;\n");
         else sb(b, "            acc = u > acc ? u : acc;\n");
-        sb(b, "        }\n        if (lane == 0) b%d[", k->out), out_index(b, k), sb(b, "] = %sacc%s;\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
-        sb(b, "    }\n}\n");
+        for (int j = 0; j < k->nxo; j++) {
+            sb(b, "            const %s u%d = __shfl_xor_sync(0xffffffffu, acc_x%d, o);\n", aty, j, j);
+            if (k->xop[j] == R_SUM) sb(b, "            acc_x%d += u%d;\n", j, j);
+            else sb(b, "            acc_x%d = u%d > acc_x%d ? u%d : acc_x%d;\n", j, j, j, j, j);
+        }
+        sb(b, "        }\n        if (lane == 0) {\n            b%d[", k->out), out_index(b, k), sb(b, "] = %sacc%s;\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
+        for (int j = 0; j < k->nxo; j++)
+            sb(b, "            b%d[", k->xo[j]), out_index(b, k), sb(b, "] = %sacc_x%d%s;\n", stcast(p->slot[k->xo[j]].dt), j, stend(p->slot[k->xo[j]].dt));
+        sb(b, "        }\n    }\n}\n");
         lv_free(&L);
         return;
     }

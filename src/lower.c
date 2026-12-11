@@ -2864,17 +2864,26 @@ static void tmap_split(jprog *p, kern *k)
             x_free(&q);
         }
 }
+/* a warp reduction (a warp an output, emit.c nwc_cu_warpred) redfuse may give siblings: a float sum or max, no split */
+static int wr_fusable(const kern *k)
+{
+    return k->kind == K_MAP && k->nred && (k->redop == R_SUM || k->redop == R_MAX) && nwc_cu_warpred(k) && k->p.x[k->root].ty == TY_F &&
+           !k->part && !k->dw && !k->ar && !k->nst;
+}
 static void redfuse(jprog *p)
 {
     const char *e = getenv("NWC_NO_REDFUSE");
     if ((e && strcmp(e, "0")) || nwc_freeze_on) return;
     for (int i = 0; i < p->nk; i++) {
         kern *a = &p->k[i];
-        if (a->kind != K_MAP || !a->nred || !nwc_cu_chred(p, a)) continue;
+        const int ach = a->kind == K_MAP && a->nred && nwc_cu_chred(p, a), awr = !ach && wr_fusable(a);
+        if (!ach && !awr) continue;
         for (int j = i + 1; j < p->nk && j <= i + 64 && a->nxo < 4; j++) {
             kern *b = &p->k[j];
-            if (b->kind != K_MAP || b->nred != a->nred || b->rank != a->rank || b->redop != a->redop || b->rperm != a->rperm || b->nxo ||
-                memcmp(b->shape, a->shape, sizeof a->shape) || memcmp(b->red, a->red, sizeof(int64_t) * (size_t)a->nred) || !nwc_cu_chred(p, b))
+            /* (a warp reduction's siblings may reduce by another op: a row's sum of exp(x - max) and its argmax, both after the max) */
+            if (b->kind != K_MAP || b->nred != a->nred || b->rank != a->rank || (ach && b->redop != a->redop) || b->rperm != a->rperm || b->nxo ||
+                memcmp(b->shape, a->shape, sizeof a->shape) || memcmp(b->red, a->red, sizeof(int64_t) * (size_t)a->nred) ||
+                (ach ? !nwc_cu_chred(p, b) : !wr_fusable(b) || b->hm != a->hm || b->fast != a->fast))
                 continue;
             int ok = !kloads(b, a->out) && !kloads(a, b->out);
             for (int x = 0; ok && x < a->nxo; x++) ok = !kloads(b, a->xo[x]);
@@ -2899,7 +2908,7 @@ static void redfuse(jprog *p)
             for (int q = 0; q <= b->p.n; q++) memo[q] = -1;
             const int r = x_import(&a->p, &b->p, b->root, memo);
             free(memo);
-            a->xo[a->nxo] = b->out, a->xr[a->nxo++] = r;
+            a->xo[a->nxo] = b->out, a->xop[a->nxo] = b->redop, a->xr[a->nxo++] = r;
             x_free(&b->p);
             memmove(b, b + 1, sizeof *b * (size_t)(p->nk - j - 1));
             p->nk--, j--;

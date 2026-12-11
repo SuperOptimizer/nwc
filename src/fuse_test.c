@@ -131,3 +131,47 @@ static int test_fuse_kslots(void)
     return !(err < 1e-5);
 }
 NWC_TEST(fuse_kslots);
+
+/* sibling row reductions of different ops in one kernel (lower.c redfuse on warp reductions): a row's max, then its
+   sum of exp(x - max) and its argmax (the lowest index at the max, a max of -index) read the row once together. Against the
+   reference, and in fewer kernels than with NWC_NO_REDFUSE=1 */
+static int rowstats(int bk, float *o)
+{
+    enum { R = 300, C = 1000 };
+    static float x[R * C];
+    for (int i = 0; i < R * C; i++) x[i] = (float)sin(i * 0.37) * 3 + (float)cos(i * 0.0011);
+    nwc_set_backend(bk);
+    nt_step_begin();
+    nt d = nt_input(NT_F32, 2, (int64_t[]){R, C}, x), m = nt_amax(d, 2u, 1);
+    nt p = nt_recip(nt_sum(nt_exp(nt_sub(d, m)), 2u, 1));
+    nt ix = nt_cast(nt_arange(C), NT_F32), big = nt_const((double)C);
+    nt a = nt_neg(nt_amax(nt_neg(nt_where(nt_ge(d, m), ix, big)), 2u, 1));
+    nt_out(nt_concat(3, (nt[]){a, p, m}, 1), o);
+    nt_step_end();
+    const int nk = nt_mem_last().kernels;
+    nt_free_all();
+    return nk;
+}
+static int test_fuse_rowstats(void)
+{
+    static float o[3][300 * 3];
+    const int bk = env_backend();
+    rowstats(BK_REF, o[0]);
+    setenv("NWC_NO_REDFUSE", "1", 1);
+    nwc_jit_reset();
+    const int k0 = rowstats(bk, o[1]);
+    unsetenv("NWC_NO_REDFUSE");
+    nwc_jit_reset();
+    const int k1 = rowstats(bk, o[2]);
+    nwc_jit_reset();
+    nwc_set_backend(bk);
+    double err = 0;
+    int bad = 0;
+    for (int i = 0; i < 300; i++) {
+        if ((o[0][3 * i] != o[1][3 * i] || o[0][3 * i] != o[2][3 * i]) && bad++ < 3) printf("  row %d: %g %g %g\n", i, o[0][3 * i], o[1][3 * i], o[2][3 * i]);
+        for (int j = 1; j < 3; j++) err = fmax(err, fmax(fabs(o[1][3 * i + j] - o[0][3 * i + j]), fabs(o[2][3 * i + j] - o[0][3 * i + j])) / (1 + fabs(o[0][3 * i + j])));
+    }
+    printf("  kernels %d -> %d, argmax mismatches %d, max relative error %.1e\n", k0, k1, bad, err);
+    return bad || !(err < 1e-5) || (bk == BK_GPU && k1 >= k0);
+}
+NWC_TEST_F(fuse_rowstats, NWC_T_QUICK | NWC_T_PLAIN);
