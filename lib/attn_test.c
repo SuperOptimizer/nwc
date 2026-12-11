@@ -113,7 +113,7 @@ static int test_block(void)
     nt w[14];
     nt_step_begin();
     for (int i = 0; i < 14; i++) {
-        const int r = shp[i][1] ? 2 : 1, n = shp[i][1] ? shp[i][0] * shp[i][1] : shp[i][0];
+        const int r = shp[i][1] ? 2 : 1, n = (int)(shp[i][1] ? shp[i][0] * shp[i][1] : shp[i][0]);
         P[i] = rv(n, 0.5f);
         if (i == 0 || i == 8 || i == 4 || i == 5) for (int k = 0; k < n; k++) P[i][k] += 1;
         w[i] = in(r, shp[i], P[i]);

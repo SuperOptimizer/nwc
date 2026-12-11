@@ -410,7 +410,7 @@ static nt cross_sheet_block(nt q, nt pts, nt phi, int b)
     snprintf(pre, sizeof pre, "cross_sheet_blocks.%d", b);
     const int64_t M = nt_dim(q, 0), NQ = nt_dim(q, 1), C = nt_dim(q, 2), G = nt_dim(pts, 1), K = POOLG * POOLG;
     nt pn = nt_adds(nt_muls(pts, 2.0 / SIDE), -1);   /* [M][G][G][3] in [-1, 1] */
-    const int kp[2] = {G / POOLG, G / POOLG};
+    const int kp[2] = {(int)(G / POOLG), (int)(G / POOLG)};
     nt sfeat = nt_transpose(rs(nt_avg_pool(rs(nt_transpose(q, 1, 2), 4, M, C, G, G), kp, nullptr, nullptr), 3, M, C, K), 1, 2);
     nt spts = nt_transpose(rs(nt_avg_pool(nt_permute(pn, (int[]){0, 3, 1, 2}), kp, nullptr, nullptr), 3, M, (int64_t)3, K), 1, 2);
     nt qpts = rs(pn, 3, M, NQ, (int64_t)3);
