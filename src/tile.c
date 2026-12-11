@@ -1283,7 +1283,7 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
     int64_t job = 0;
     /* the tiles after the first run as async steps (nt_step_end_async): a tile's output lands while the next one computes (the
        download on the copy stream), so it goes to the writer once the next tile is launched (or at the end, nt_sync).
-       NWC_VOL_SYNC=1: each waited for */
+       NWC_VOL_SYNC=1: each waited for. volinfer 512^3, RTX PRO 4500: 2.43e7 -> 2.48e7 voxels/s */
     const int vasync = !(getenv("NWC_VOL_SYNC") && strcmp(getenv("NWC_VOL_SYNC"), "0"));
     struct { int on, b, n, fill; } pj = {0};
     float *pbm[2] = {nullptr, nullptr};   /* (a pending tile's block map: the next tile's tile_blocks writes bm) */

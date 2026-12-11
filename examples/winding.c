@@ -1544,7 +1544,8 @@ static int volume_main(int argc, char **argv)
     int lfd = -1;
     double t0 = now(), held = 0, gpu = 0, first = 0;
     /* the cubes after the first run as async steps: the next cube's graph built (and its input read) while this one computes,
-       a cube's outputs delivered once the next one is launched (then to the writer); WINDING_SYNC=1: each waited for */
+       a cube's outputs delivered once the next one is launched (then to the writer); WINDING_SYNC=1: each waited for. A cube's
+       outputs are cropped and pooled on the device (13 MB), so this is GPU bound: 2.68 cubes/s either way on a PRO 4500 */
     const int vasync = !getenv("WINDING_SYNC");
     vslot *ps = nullptr;   /* (the cube in flight) */
     for (int64_t k = 0; k < VV.n && !VV.failed; k++) {
