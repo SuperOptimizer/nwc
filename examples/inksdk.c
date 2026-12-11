@@ -13,6 +13,7 @@
        --tiles DIR         instead of the pipeline: the net on DIR/tiles_x.f32 ([n][depth][tile][tile], prepared) against
                            DIR/tiles_y.f32 ([n][tile][tile] probabilities)
        --bench N           run the pipeline N more times, report the fastest
+       --float             the maps before the SDK's 8-bit write (precision comparisons: scripts/mapcmp.py)
      build/examples/inksdk train PROFILE [--models DIR | --ckpt PATH] (--vol F D H W | --zarr ..) --labels F [options]
        the checkpoint config's training recipe (families with one: ink9um), forward-direction tiles of the volume at random
        positions (seed 1), prepared as the pipeline prepares them:
@@ -72,7 +73,7 @@ int main(int argc, char **argv)
 {
     if (argc < 2 || ((!strcmp(argv[1], "run") || !strcmp(argv[1], "train")) && argc < 3)) {
         fprintf(stderr, "usage: inksdk list | run PROFILE [--models DIR | --ckpt PATH] (--vol F D H W | --zarr P --box z y x d h w)\n"
-                        "       [--dir f|r|b] [--batch N] [--out DIR] [--ref DIR] [--tiles DIR] [--bench N]\n");
+                        "       [--dir f|r|b] [--batch N] [--out DIR] [--ref DIR] [--tiles DIR] [--bench N] [--float]\n");
         return 2;
     }
     if (!strcmp(argv[1], "list")) {
@@ -105,6 +106,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--ref") && i + 1 < argc) ref = argv[++i];
         else if (!strcmp(argv[i], "--tiles") && i + 1 < argc) tiles = argv[++i];
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--float")) ink_set_float_maps(1);
         else if (!strcmp(argv[i], "--labels") && i + 1 < argc) labf = argv[++i];
         else if (!strcmp(argv[i], "--mask") && i + 1 < argc) maskf = argv[++i];
         else if (!strcmp(argv[i], "--steps") && i + 1 < argc) steps = atoi(argv[++i]);

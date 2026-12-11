@@ -418,10 +418,11 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
             }
             k = 0;
         }
+        const int fl = ink_float_maps();
         for (int64_t i = 0; i < H * W; i++) {   /* write_output_tiff, then the adapter's / 255 */
             float p = den[i] > 1e-6f ? num[i] / den[i] : num[i];
             p = isfinite(p) ? fminf(fmaxf(p, 0), 1) : 0;
-            out[i] = (float)(uint8_t)(p * 255.0f) / 255.0f;
+            out[i] = fl ? p : (float)(uint8_t)(p * 255.0f) / 255.0f;
         }
     }
     if (valid) memset(valid, 1, (size_t)(H * W));   /* the SDK: the prepared validity, else everywhere */

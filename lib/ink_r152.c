@@ -290,9 +290,10 @@ static int64_t hecate_infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t
                 run += k, k = 0;
             }
         }
+        const int fl = ink_float_maps();
         for (int64_t i = 0; i < H * W; i++) {   /* uint8 rint(255 clip(sum / weight)), then / 255 */
-            const float v = num[i] / den[i];
-            out[i] = (float)nearbyintf(fminf(fmaxf(v, 0), 1) * 255.0f) / 255.0f;
+            const float v = fminf(fmaxf(num[i] / den[i], 0), 1);
+            out[i] = fl ? v : (float)nearbyintf(v * 255.0f) / 255.0f;
         }
     }
     if (valid)

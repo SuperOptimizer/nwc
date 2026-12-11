@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include "jit.h"
 #include "joint.h"
+#include "prec.h"
 
 /* conv3 GN SiLU x 2, 1^3 head, MSE; AdamW; the losses of `steps` steps into loss, the final parameters' checksum */
 static int sheets;   /* (> 0: the loss adds a term a sheet, each its own slice - the graph differs, the sites do not) */
@@ -229,3 +230,46 @@ static int test_prec_auto_step0(void)
     return bad;
 }
 NWC_TEST_F(prec_auto_step0, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_PREC and NWC_GEMM itself) */
+
+/* a stored conv output read by two reductions over z (ink9um's depth fusion: sum and amax, map-sized outputs) and one conv
+   stays f32 in the search's candidates (fp8 or bf16 decoded one element at a time by the reductions costs more than the conv
+   saves); with NWC_PREC_MAPRED=0, or read by convs only, it takes the candidate's format (fp8, bf16) */
+static int mapred_cands(int zred, int off, char *fp8, char *bf)
+{
+    enum { N = 1, CI = 4, C = 32, D = 8 };
+    static float x[N * CI * D * D * D];
+    nt W1 = nt_param("w1", 5, (int64_t[]){C, CI, 3, 3, 3}), W2 = nt_param("w2", 5, (int64_t[]){C, C, 3, 3, 3});
+    nt_init_he(W1, CI * 27, 1), nt_init_he(W2, C * 27, 2);
+    if (off) setenv("NWC_PREC_MAPRED", "0", 1);
+    setenv("NWC_PREC_FORCE", "f", 1);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){N, CI, D, D, D}, x);
+    nt f = nt_silu(nt_group_norm(nt_conv(X, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1), 4, nullptr, nullptr, 1e-5));
+    nt y = nt_conv(f, W2, nullptr, (int[]){1, 1, 1}, nullptr, 1);
+    if (zred) y = nt_add(nt_add(y, nt_sum(f, 1u << 2, 1)), nt_amax(f, 1u << 2, 1));
+    static float o[N * C * D * D * D];
+    nt_out(y, o);
+    psite *S;
+    const int ns = nwc_psites(0, nullptr, &S);
+    for (int i = 0; i < ns; i++) S[i].p = '8';   /* (as calibrated: fp8 within the budget everywhere) */
+    char *cand[NWC_PREC_NC];
+    nwc_prec_cands(S, ns, nullptr, cand);
+    int k = ns - 1;   /* (the last stored activation site: conv 1's output, the group norm's input) */
+    while (k >= 0 && S[k].kind != S_ACT) k--;
+    *fp8 = k >= 0 ? cand[1][k] : '?', *bf = k >= 0 ? cand[0][k] : '?';
+    for (int c = 0; c < NWC_PREC_NC; c++) free(cand[c]);
+    free(S);
+    nt_step_end();
+    unsetenv("NWC_PREC_FORCE"), unsetenv("NWC_PREC_MAPRED");
+    nt_free_all();
+    return ns;
+}
+static int test_prec_mapred(void)
+{
+    char a, b, c, a0, b0, c0;
+    mapred_cands(1, 0, &a, &a0), mapred_cands(1, 1, &b, &b0), mapred_cands(0, 0, &c, &c0);
+    const int bad = a != 'f' || b != '8' || c != '8' || a0 != 'f' || b0 != 'b' || c0 != 'b';
+    printf("  the site in the fp8 / bf16 candidates: z-reduced %c %c, rule off %c %c, convs only %c %c%s\n", a, a0, b, b0, c, c0, bad ? " FAIL" : "");
+    return bad;
+}
+NWC_TEST_F(prec_mapred, NWC_T_QUICK | NWC_T_PLAIN);
