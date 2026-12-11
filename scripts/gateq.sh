@@ -192,6 +192,23 @@ podsweep() {
     done
 }
 alive() { for i in "$@"; do [ -f "$Q/req/$i" ] && return 0; done; return 1; }
+# precheck BASE COMMIT MCC: scripts/precheck.sh (main's, BASE's) on COMMIT's tree, built in GATEQ/pre: every kernel of the GPU
+# suites and the smokes dry-compiled on the CPU (minutes, the warm cache) before a gate takes gpu0 and rents pods. 0: they
+# compile (or no precheck.sh, or no mcc to build with); 1: some do not (PREW: the first lines); GATEQ_PRECHECK=0: off
+precheck() {
+    PREW=
+    [ "${GATEQ_PRECHECK:-1}" != 0 ] && [ -x "$3" ] || return 0
+    pd=$Q/pre
+    rm -rf "$pd" && mkdir -p "$pd/src" || return 0
+    git -C "$QR" show "$1:scripts/precheck.sh" > "$pd/precheck.sh" 2>/dev/null && [ -s "$pd/precheck.sh" ] || return 0
+    git -C "$QR" archive "$2" | tar -x -C "$pd/src" || return 0
+    sh "$pd/precheck.sh" "$pd/src" "$3" "$pd/out" > "$pd/precheck.log" 2>&1; prc=$?
+    log "precheck $(echo "$2" | cut -c1-8): $(grep '^precheck:' "$pd/precheck.log" | tr '\n' ' ')"
+    [ $prc = 1 ] || return 0   # (2: it could not build or run - the gate finds out why)
+    mkdir -p "$Q/log/pre" && cp "$pd/precheck.log" "$Q/log/pre/$(date +%m%d%H%M%S)-$(echo "$2" | cut -c1-8).log"
+    PREW="$(sed -n '/do not compile/,$p' "$pd/precheck.log" | head -4 | tr '\n' ' ' | cut -c1-400) ($Q/log/pre)"
+    return 1
+}
 gate() {   # ID...: gate them as one, bisecting a failure
     set -- $(for i in "$@"; do [ -f "$Q/req/$i" ] && echo "$i"; done)
     [ $# -gt 0 ] || return 0
@@ -239,6 +256,34 @@ gate() {   # ID...: gate them as one, bisecting a failure
         [ $# -gt 0 ] || return 0
         M=$(git -C "$QR" rev-parse HEAD)
         what="main $(echo "$base" | cut -c1-8)"; for i in "$@"; do what="$what + $(field sha "$i" | cut -c1-8)"; done
+    fi
+    # (the CPU precheck of the merged tree: a kernel that does not compile fails here, before gpu0 and pods. A batch's
+    # failure: each request merged onto main alone, prechecked - those failing fail, the rest gated on as a batch,
+    # prechecked again)
+    pm=$(echo " $a " | sed -n 's/.* -m \([^ ]*\) .*/\1/p')
+    if ! precheck "$base" "$M" "$pm"; then
+        if [ $# = 1 ]; then verdict "$1" FAIL "(as $what: the CPU precheck: $PREW)"; return; fi
+        log "$what: the precheck failed: each alone"
+        ok= bad=0
+        for i in "$@"; do
+            git -C "$QR" reset -q --hard && git -C "$QR" checkout -q --detach "$base" &&
+                git -C "$QR" -c user.name=gateq -c user.email=gateq@localhost merge -q --no-edit "$(field sha "$i")" > /dev/null 2>&1 || { ok="$ok $i"; continue; }
+            if precheck "$base" "$(git -C "$QR" rev-parse HEAD)" "$pm"; then ok="$ok $i"
+            else verdict "$i" FAIL "(the CPU precheck, merged onto main $(echo "$base" | cut -c1-8) alone: $PREW)"; bad=$((bad + 1)); fi
+        done
+        [ -n "$ok" ] || return
+        # (the reduced batch is prechecked again; when each passes alone the batch's failure is an interaction: its halves,
+        # each prechecked, as a gate's failure bisects)
+        if [ $bad -gt 0 ]; then gate $ok
+        else
+            set -- $ok
+            n=$(($# / 2)) l= r= c=0
+            for i in "$@"; do c=$((c + 1)); [ $c -le $n ] && l="$l $i" || r="$r $i"; done
+            log "$what: each passes the precheck alone: its halves"
+            gate $l
+            gate $r
+        fi
+        return
     fi
     # (pods fetch the commit from GitHub: it goes up as gateq/<sha> - a batch's merge, or a commit only its requester's
     # checkout had - and the ref is deleted when the gate is done)
