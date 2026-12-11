@@ -134,6 +134,17 @@ verdict() {   # ID PASS|FAIL NOTE
     echo "$2 $3" > "$Q/res/.$1" && mv "$Q/res/.$1" "$Q/res/$1"
     rm -f "$Q/req/$1"
 }
+# podsweep: terminate the gate pods (nwc-gate<pid>-<n>, scripts/intgate.sh pod:auto) whose gate process is gone - one
+# stopped or killed before its trap could (PODS: deploy.sh's directory; status.sh lists the pods)
+podsweep() {
+    P=${PODS:-/data/nwc-pods}
+    [ -r "$P/status.sh" ] || return 0
+    sh "$P/status.sh" 2>/dev/null | awk -F'\t' '$1 ~ /^nwc-gate[0-9]+-[0-9]+$/ { print $1 }' | while read -r n; do
+        g=${n#nwc-gate}; g=${g%-*}
+        kill -0 "$g" 2>/dev/null && continue
+        sh "$P/terminate.sh" "${n#nwc-}" > /dev/null 2>&1 && log "pod $n terminated: its gate (pid $g) is gone"
+    done
+}
 alive() { for i in "$@"; do [ -f "$Q/req/$i" ] && return 0; done; return 1; }
 gate() {   # ID...: gate them as one, bisecting a failure
     set -- $(for i in "$@"; do [ -f "$Q/req/$i" ] && echo "$i"; done)
@@ -423,6 +434,7 @@ run() {
             exec sh "$(ls -t "$Q"/intgate-queue-$$-*.sh | head -1)" run
         fi
         supersede
+        podsweep
         gate $(nextbatch)
     done
     log "runner $$: queue empty"
