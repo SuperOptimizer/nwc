@@ -38,7 +38,8 @@
 #            when the gate failed (its kernels are as good; a tuned net that failed may leave a bad pick: rerun it -t)
 # Jobs (scripts/intgate-host.sh): mode:def mode:fp8 mode:mx4 mode:go (the GPU suite, NWC_TEST_REQUIRE_GPU=1: any skip but an
 # NWC_T_HW test's fails), ref (def under NWC_SASS=ptxas), det (determinism), nan:vesuvius_ps128 nan:fiber (nancheck.sh),
-# cpu (the CPU suite), smoke:NET for every examples/nets/NET.c (train 1 + infer 1), microc (with -M).
+# cpu (the CPU suite), smoke:NET for every examples/nets/NET.c (train 1 + infer 1), microc (with -M), acc:winding
+# (winding infer against its PyTorch reference: a local GPU only).
 # Scheduling: one queue, longest first (costs: -p's measurements, else the table); a host takes the next job it can run (its
 # GPU's memory at least the job's GB) when it is free: LPT list scheduling, which also absorbs wrong costs.
 # Locks: a GPU runs one job at a time and belongs to one run (scripts/intgate-host.sh: flock on the host's lock file, owner
@@ -168,6 +169,8 @@ esac
 alljobs() {
     for m in def fp8 mx4 go; do echo mode:$m; done
     echo ref; echo det; echo nan:vesuvius_ps128; echo nan:fiber; echo cpu
+    # (acc:winding needs forlindesk2's reference data: only with one of its GPUs in the gate)
+    case " $HOSTS " in *" gpu"[0-9]*) git -C "$REPO" cat-file -e "$FULL:examples/winding.c" 2>/dev/null && echo acc:winding ;; esac
     git -C "$REPO" ls-tree --name-only "$FULL" examples/nets/ | sed -n 's|^examples/nets/\(.*\)\.c$|smoke:\1|p'
     [ -z "$MICROC" ] || echo microc
 }
@@ -204,7 +207,7 @@ rsh() {   # HOST CMD: CMD on a remote host
 # job onto a 16 GB GPU)
 canrun() {
     cr_h=$1 cr_m=$2 cr_g=$3 cr_j=$4
-    case $cr_j in cpu|microc) [ $hascpu = 0 ] || [ "$cr_h" = cpu ]; return ;; esac
+    case $cr_j in cpu|microc) [ $hascpu = 0 ] || [ "$cr_h" = cpu ]; return ;; acc:*) case $cr_h in gpu[0-9]*) ;; *) return 1 ;; esac ;; esac
     [ "$cr_h" != cpu ] || return 1
     [ "$cr_g" = 0 ] || [ "$cr_m" = 0 ] || [ "$cr_m" -ge "$cr_g" ]
 }
