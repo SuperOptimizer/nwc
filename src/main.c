@@ -118,7 +118,9 @@ static void start(trun *r, tres *x, int jobs, int gpu, int stream, const char *t
                 _exit(TRANSIENT);
             }
         }
-        if (r->t->flags & NWC_T_BIG) {   /* (one big test at a time on a GPU, whichever run it is in: held until this process exits) */
+        /* (one big test at a time on a GPU, whichever run it is in: held until this process exits; not in a dry run, MCUDA_DRY:
+           nothing on the GPU - the gate queue's precheck runs 4 suites' big tests at once) */
+        if ((r->t->flags & NWC_T_BIG) && !(getenv("MCUDA_DRY") && strcmp(getenv("MCUDA_DRY"), "0"))) {
             const char *v = getenv("CUDA_VISIBLE_DEVICES");
             char lp[160];
             snprintf(lp, sizeof lp, "/tmp/nwc-bigtest-%.100s.lock", v && *v ? v : "all");
@@ -209,6 +211,9 @@ static int run_tests(int argc, char **argv)
         /* NWC_TEST_NOPLAINS=1: the NWC_T_PLAIN tests left out unless named (a gate's fp8 / mx4 suites: those tests run with
            NWC_ACT* and NWC_GEMM unset, the same as in its def suite; a third of a mode's time) */
         if (want && nn == 0 && t[i].flags & NWC_T_PLAIN && getenv("NWC_TEST_NOPLAINS") && strcmp(getenv("NWC_TEST_NOPLAINS"), "0")) want = 0, nplain++;
+        /* NWC_TEST_SKIP=a,b: those left out unless named (the gate queue's dry precheck: lift_wide_gpu's 10 GB of host work for
+           two kernels, alone - 977 of a dry def suite's 1121 s) */
+        if (want && nn == 0 && getenv("NWC_TEST_SKIP") && name_in(getenv("NWC_TEST_SKIP"), t[i].name)) want = 0;
         if (want) R[nr].t = &t[i], R[nr].out = -1, R[nr].solo = !!(t[i].flags & NWC_T_SOLO), nr++;
     }
     if (nplain) printf("(%d plain tests left out: NWC_TEST_NOPLAINS)\n", nplain);
@@ -366,7 +371,8 @@ static int run_tests(int argc, char **argv)
         printf("  %.1f s elapsed at -j %d; mcc %ld runs, %ld cached; %ld kernels to ptxas\n", T, forked ? jobs : 1, S.nmcc, S.nccache, S.nprek);
         free(s);
     }
-    if (forked && ran && !stop) {   /* the times, for the next run's order (others' kept) */
+    const int dry = getenv("MCUDA_DRY") && strcmp(getenv("MCUDA_DRY"), "0");
+    if (forked && ran && !stop && !dry) {   /* the times, for the next run's order (others' kept; not a dry run's: its times are not a GPU's) */
         for (int k = 0; k < ran; k++) H[R[k].t - t] = X[k].wall;
         for (int q = 0; q < 2; q++) {
             char tp[1200];

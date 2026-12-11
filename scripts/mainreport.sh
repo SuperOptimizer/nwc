@@ -1,7 +1,7 @@
 #!/bin/sh
 # scripts/mainreport.sh SHA MCC: main's perf report (scripts/warmmain.sh starts it, in a session of its own, beside its gate): `nwc explain` on a
 # few nets (MAINREPORT_NETS), infer and train, 3 steps: on a pod rented for it (spend.sh's general class; untuned, a
-# cold compile, its code from GitHub; MAINREPORT_POD=0: not) when one is to be had, else on gpu0 with the tuner's and the
+# cold compile, its code from GitHub; only while the gate queue rents pods, GATEQ/pods above 0, or MAINREPORT_POD=1) when one is to be had, else on gpu0 with the tuner's and the
 # search's cached picks (no tuning), built in $NWC_EXPLAIN_DIR/src and kept in $NWC_EXPLAIN_DIR (default /data/nwc-explain)/<sha>/<net>-<mode>.{remarks,txt},
 # with `nwc explain --diff` against the previous main's made the same way (<net>-<mode>.diff; <sha>/where: pod or gpu0) and
 # <dir>/latest naming this one. On gpu0 the kernels come from the warm cache: mcc's static remarks only for kernels compiled
@@ -60,7 +60,10 @@ PODS=${PODS:-/data/nwc-pods} pn=mr$$ rented=
 podsdown() { [ -n "$rented" ] && sh "$PODS/terminate.sh" "$pn" > /dev/null 2>&1; rented=; }
 trap podsdown EXIT
 trap 'podsdown; exit 1' INT TERM
-if [ "${MAINREPORT_POD:-1}" != 0 ] && [ -f "$PODS/deploy.sh" ]; then
+# (MAINREPORT_POD: 1 rents, 0 does not; default: as the gates do, a pod only while GATEQ/pods is above 0 - it is 0 since
+# 2026-12-11, the user's "no pod rentals for now", and the report then runs on gpu0 between gates)
+np=$(cat "${GATEQ:-/data/nwc-gateq}/pods" 2>/dev/null | tr -cd 0-9)
+if [ "${MAINREPORT_POD:-$([ "${np:-0}" -gt 0 ] && echo 1 || echo 0)}" != 0 ] && [ -f "$PODS/deploy.sh" ]; then
     for tr in "NVIDIA RTX PRO 4000 Blackwell|0.60" "NVIDIA RTX PRO 4500 Blackwell|0.75"; do
         sh "$PODS/spend.sh" "${tr##*|}" general "$pn" >> "$d/pod.log" 2>&1 || continue
         sh "$PODS/deploy.sh" "$pn" "${tr%|*}" 2>&1 | grep -v -i "key" >> "$d/pod.log"
