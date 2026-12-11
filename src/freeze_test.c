@@ -163,12 +163,8 @@ static int freeze_train(int kind)
     }
     printf("  frozen training (%s, %s): losses %.6f %.6f %.6f, max rel diff of loss %.1e, of the parameters after 3 steps %.1e\n",
            kind == NT_ADAMW ? "adamw" : "normuon", nwc_backend() == BK_GPU ? "gpu" : "cpu", loss[0], loss[1], loss[2], e, ew);
-    /* (it trains: f32 or bf16 convs. NWC_ACT fp8 / mx4's run on the block-scaled mma, e2m1 / e4m3 weights, where NorMuon's
-       first steps on this 1-channel net move no weight across a rounding step: the same loss three times; the replay is exact
-       all the same) */
-    const char *act = getenv("NWC_ACT");
-    const int trains = !act || !*act || !strcmp(act, "f32") || !strcmp(act, "bf16");
-    bad |= !(e <= 1e-5) || !(ew <= 1e-5) || (trains && !(loss[2] < loss[0]));
+    bad |= !(e <= 1e-5) || !(ew <= 1e-5) || !(loss[2] < loss[0]);   /* (it trains: under fp8 / mx4 too, once the conv's epilogue
+                                                                       stopped reading the loss's scale before it was written) */
     if (bad) printf("  (kept: %s)\n", dir);
     else rmtree(dir);
     for (int i = 0; i < 4; i++) free(want[i]);

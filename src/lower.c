@@ -2118,11 +2118,13 @@ static int ep_walk(const lw *L, const int *mat, const nt_node *t, const nt_node 
     return r && t != z && L->g.users[i] != 1 ? -1 : r;
 }
 /* t elementwise in z (read at its own index; 1) and in small things only (0); -1 not so */
+static int ep_lim = 1 << 30;   /* (find_epis' stored format: the conv's node index; a buffer it reads is one written before it) */
 static int ep_fz(const lw *L, const int *mat, const nt_node *t, const nt_node *z, int64_t n, int depth)
 {
     if (t == z) return 1;
     if (depth > 32) return -1;
     if (t->op == OP_CONST) return 0;
+    if (!is_leaf(t) && mat[t->lix - 1] && t->lix - 1 > ep_lim) return -1;
     if (mat[t->lix - 1] || is_leaf(t)) return nwc_numel(t) * 8 < n ? 0 : -1;
     if (t->op == OP_EXPAND || t->op == OP_RESHAPE) return nwc_numel(t->in[0]) * 8 < n && ep_fz(L, mat, t->in[0], z, n, depth + 1) == 0 ? 0 : -1;
     if (!is_elem(t->op) || is_kernel_op(t) || t->op == OP_QUANT || t->op == OP_RAND || t->rank != z->rank) return -1;
@@ -2182,7 +2184,13 @@ static void find_epis(lw *L, int *mat, int nr, nt_node *const *roots)
                 continue;
             int rq = 0;
             for (int r = 0; r < nr; r++) rq |= roots[r] == q;
-            if (!rq && ep_fz(L, mat, q->in[0], z, nwc_numel(z), 0) == 1) {
+            /* (its other operands computed before the conv: a loss's scale, its kernel after the forward conv, was read by the
+               conv's epilogue before it was written - the fp8 / mx4 modes' freeze_train, "loads temporary s26 before kernel 10
+               writes it", its gradient the last step's scale or none: no descent) */
+            ep_lim = c;
+            const int fz = rq ? -1 : ep_fz(L, mat, q->in[0], z, nwc_numel(z), 0);
+            ep_lim = 1 << 30;
+            if (fz == 1) {
                 L->ep[j] = -(i + 1);
                 break;
             }
