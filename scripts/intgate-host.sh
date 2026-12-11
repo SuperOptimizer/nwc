@@ -130,6 +130,28 @@ suite_check() {
 }
 
 gpu_env() { export MCUDA_BACKEND=gpu NWC_BACKEND=gpu; }
+# fixvram: a net job's memory budget fixed, so its plan does not depend on what else is on the GPU (unset, a step plans
+# for the memory free at the time: another process's 7 GB gave one A/B's arms different plans, and a miscompile that
+# showed in one of them only looked like nondeterminism, 2026-12-11). NWC_VRAM: a shared job's GB as set, else the
+# card's total less 1 GB (15104M on a 5060 Ti). That much must be free: the job waits up to GATE_MEMWAIT s (600) for a
+# process outside the lock to let it go, then fails naming them, rather than run a smaller plan. The suites (mode:*,
+# ref) keep the planner's own budget: their tests run 8 at a time and none comes near it
+fixvram() {
+    g=${CUDA_VISIBLE_DEVICES:-0}
+    if [ -z "${NWC_VRAM:-}" ]; then
+        t=$(sh scripts/gpumem.sh "$g" memory.total)
+        [ -n "$t" ] && [ "$t" -gt 2048 ] || { echo "RESULT FAIL gpu$g's total memory unknown (scripts/gpumem.sh): no fixed budget"; exit 0; }
+        export NWC_VRAM=$(( (t - 1024) / 256 * 256 ))M
+    fi
+    case $NWC_VRAM in *[Gg]) need=$(( ${NWC_VRAM%[Gg]} * 1024 )) ;; *[Mm]) need=${NWC_VRAM%[Mm]} ;; *) need=0 ;; esac
+    [ $SHARED = 1 ] && return 0   # (beside this run's other jobs: their sum is what the scheduler checked)
+    w0=$(date +%s)
+    while f=$(sh scripts/gpumem.sh "$g" memory.free); [ -n "$f" ] && [ "$f" -lt "$need" ]; do
+        [ $(( $(date +%s) - w0 )) -lt "${GATE_MEMWAIT:-600}" ] || { echo "RESULT FAIL gpu$g has $f MiB free under the lock, NWC_VRAM=$NWC_VRAM needs $need, for ${GATE_MEMWAIT:-600} s: held by $(sh scripts/gpumem.sh "$g" procs | tr -s ' \n' ' ' | cut -c1-300)"; exit 0; }
+        sleep 10
+    done
+    echo "intgate-host: NWC_VRAM=$NWC_VRAM (fixed; ${f:-?} MiB free)" >&2
+}
 
 case $JOB in
 mode:*)
@@ -150,7 +172,7 @@ cpu)
     MCUDA_BACKEND=cpu NWC_BACKEND=cpu NWC_TEST_J=${NWC_TEST_J_CPUHOST:-$(( ($(nproc) + 1) / 2 ))} timeout 3600 build/nwc test > "$O/t-cpu.log" 2>&1
     suite_check "$O/t-cpu.log" cpu ;;
 det)
-    gpu_env
+    gpu_env; fixvram
     export NWC_TUNE=cached NWC_SEARCH=cached   # (no tuning in the gate: cached picks, else the heuristic's)
     r=$(build/nwc test norm_repeat 2>&1 | tee "$O/norm_repeat.log" | grep -E '^[0-9]+ tests:')
     for i in 1 2; do NET_VERBOSE=1 build/examples/nets/ufsm_tiny train 6 2>&1 | tee "$O/train$i.log" | awk '$1 == "step" { printf "%s ", $NF }' > "$O/l$i"; done
@@ -162,6 +184,7 @@ det)
     [ $ok = 1 ] && echo "RESULT OK norm_repeat, ufsm_tiny train losses $(cat "$O/l1")equal, infer bitwise equal" || echo "RESULT FAIL $why" ;;
 nan:*)
     n=${JOB#nan:}
+    fixvram
     out=$(NWC_TUNE=cached NWC_SEARCH=cached sh scripts/nancheck.sh "$n" 2>&1); rc=$?
     printf '%s\n' "$out" > "$O/nancheck.log"
     [ $rc = 0 ] && echo "RESULT OK $(printf '%s\n' "$out" | tail -1)" || echo "RESULT FAIL $(printf '%s\n' "$out" | tail -2 | tr '\n' ' ')" ;;
@@ -172,6 +195,7 @@ smoke:*)
     for t in $TUNED; do [ "$t" = "$n" ] || [ "$t" = all ] && tuned=1; done
     if [ $tuned = 1 ]; then export NWC_TUNE=fresh; else export NWC_TUNE=cached NWC_SEARCH=cached; fi
     [ $SHARED = 1 ] && [ -z "${NWC_VRAM:-}" ] && export NWC_VRAM=${GB}G
+    fixvram
     res= ok=1
     for m in train infer; do
         t0=$(date +%s)
@@ -194,7 +218,7 @@ acc:winding)
     # mcc 0e9abf8's miscompile 1.60e-1 when every other job passed. Train (refcpu, one step against f32 torch on the CPU):
     # the loss's relative error under ACC_LOSSREL (3e-2; good 9.9e-3) and every probed gradient's rms rel under
     # ACC_GRADREL (0.3; good at most 0.13)
-    gpu_env
+    gpu_env; fixvram
     export NWC_TUNE=cached NWC_SEARCH=cached
     D=${WIND_REF:-/data/winding-nwc/ref32} DT=${WIND_REFT:-/data/winding-nwc/refcpu} CK=${WIND_CKPT:-/data/hfmodels/winding_surface_model/atlas.pt}
     [ -r "$D/pts_r2.f32" ] && [ -r "$DT/train_loss.f32" ] && [ -r "$CK" ] || { echo "RESULT FAIL no reference here ($D, $DT, $CK)"; exit 0; }
