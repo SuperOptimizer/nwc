@@ -1033,7 +1033,13 @@ static char *rules(int nr, nt_node *const *roots, const int *kinds, const site *
        choose MX / fp8 for training. The corpus' mx4 training rule, unchecked on a net outside it, moved the winding surface
        model's step-0 loss 26% from f32 / PyTorch (2.025 against 1.602; bf16 1.8e-3) and its gradients 30-140%, and lost the
        33-step trajectory (1.11 against 0.85); on conv nets its step-0 gradients move ~8% */
-    if (train)
+    /* NWC_PREC_RULES=<5 of f b 8 4> (an A/B, training): the kinds' formats (act, grad, staged act, staged grad, weight) in place
+       of the baseline: 48484 the corpus rule this replaced */
+    const char *rx = getenv("NWC_PREC_RULES");
+    if (train && rx && strlen(rx) == 5 && strspn(rx, "fb84") == 5) {
+        for (int i = 0; i < ns; i++)
+            if (S[i].t && !head[i] && S[i].t->op != OP_ATTN && S[i].t->op != OP_MATMUL) as[i] = rx[S[i].kind];
+    } else if (train)
         for (int i = 0; i < ns; i++) as[i] = S[i].kind == S_W ? 'b' : 'f';
     as[ns] = 0;
     free(head);
@@ -1051,11 +1057,11 @@ static char *auto_choice(int nr, nt_node *const *roots, const int *kinds, nt_nod
 {
     const uint64_t sig = last_sig = signature(nr, roots, kinds), ssig = last_ssig = site_sig(nr, kinds, S, ns);
     char who[96] = "rules";
-    char *as = tab_find(sig, ssig, ns, who, sizeof who);
+    char *as = getenv("NWC_PREC_RULES") ? nullptr : tab_find(sig, ssig, ns, who, sizeof who);   /* (NWC_PREC_RULES: an A/B of the rules) */
     if (!as) {   /* (a line from before the GEMMs were sites, nwc_gemm_mx_ok: its choice for the other sites, the GEMMs bf16) */
         int ng = 0;
         for (int i = 0; i < ns; i++) ng += !(S[i].t && S[i].t->op == OP_MATMUL);
-        char *a0 = ng < ns ? tab_find(sig, ssig, ng, who, sizeof who) : nullptr;
+        char *a0 = ng < ns && !getenv("NWC_PREC_RULES") ? tab_find(sig, ssig, ng, who, sizeof who) : nullptr;
         if (a0) {
             as = malloc((size_t)ns + 1);
             for (int i = 0, j = 0; i < ns; i++) as[i] = S[i].t && S[i].t->op == OP_MATMUL ? 'b' : a0[j++];
