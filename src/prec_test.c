@@ -232,9 +232,9 @@ static int test_prec_auto_step0(void)
 NWC_TEST_F(prec_auto_step0, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_PREC and NWC_GEMM itself) */
 
 /* a stored conv output read by two reductions over z (ink9um's depth fusion: sum and amax, map-sized outputs) and one conv
-   stays f32 in the search's candidates (fp8 decoded one element at a time by the reductions cost more than the conv saves);
-   with NWC_PREC_MAPRED=0, or read by convs only, it takes the candidate's format */
-static int mapred_cands(int zred, int off, char *fp8)
+   is no lower than bf16 in the search's candidates (fp8 decoded one element at a time by the reductions costs more than the
+   conv saves): the fp8 candidate stores it bf16, the bf16 candidate bf16; with NWC_PREC_MAPRED=0, or read by convs only, fp8 */
+static int mapred_cands(int zred, int off, char *fp8, char *bf)
 {
     enum { N = 1, CI = 4, C = 32, D = 8 };
     static float x[N * CI * D * D * D];
@@ -256,7 +256,7 @@ static int mapred_cands(int zred, int off, char *fp8)
     nwc_prec_cands(S, ns, nullptr, cand);
     int k = ns - 1;   /* (the last stored activation site: conv 1's output, the group norm's input) */
     while (k >= 0 && S[k].kind != S_ACT) k--;
-    *fp8 = k >= 0 ? cand[1][k] : '?';
+    *fp8 = k >= 0 ? cand[1][k] : '?', *bf = k >= 0 ? cand[0][k] : '?';
     for (int c = 0; c < NWC_PREC_NC; c++) free(cand[c]);
     free(S);
     nt_step_end();
@@ -266,10 +266,10 @@ static int mapred_cands(int zred, int off, char *fp8)
 }
 static int test_prec_mapred(void)
 {
-    char a, b, c;
-    mapred_cands(1, 0, &a), mapred_cands(1, 1, &b), mapred_cands(0, 0, &c);
-    const int bad = a != 'f' || b != '8' || c != '8';
-    printf("  fp8 candidate's site: z-reduced %c, rule off %c, convs only %c%s\n", a, b, c, bad ? " FAIL" : "");
+    char a, b, c, a0, b0, c0;
+    mapred_cands(1, 0, &a, &a0), mapred_cands(1, 1, &b, &b0), mapred_cands(0, 0, &c, &c0);
+    const int bad = a != 'b' || b != '8' || c != '8' || a0 != 'b' || b0 != 'b' || c0 != 'b';
+    printf("  the site in the fp8 / bf16 candidates: z-reduced %c %c, rule off %c %c, convs only %c %c%s\n", a, a0, b, b0, c, c0, bad ? " FAIL" : "");
     return bad;
 }
 NWC_TEST_F(prec_mapred, NWC_T_QUICK | NWC_T_PLAIN);
