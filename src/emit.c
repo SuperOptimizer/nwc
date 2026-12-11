@@ -2335,7 +2335,10 @@ static void ld_init(ldop *o, const kern *k, int root, int rows, int bk, int ord,
     xpool *p = (xpool *)&k->p;
     const int vh = 4 + 2 * lg, vk = vh + 1;
     p->vext[vh] = (k->gk + bk - 1) / bk, p->vext[vk] = bk;
-    const int lit = !ord && nthr == rows;
+    /* (not for a plain load of a bf16 slot: a 2-byte load a row a thread, winding's fc1 weight gradient 3.9 -> 10 ms with its
+       input bf16; its rows four a vector instead, ld_vec) */
+    const xn *rx = &k->p.x[root];
+    const int lit = !ord && nthr == rows && !(rx->k == X_LOAD && (int)k->p.prog->slot[rx->a].dt == ST_BF16);
     int r = x_subst(p, root, 3, x_bin(p, B_ADD, x_bin(p, B_MUL, x_var(p, vh), x_ci(p, bk)), x_var(p, vk)));
     {
         const int n1 = p->n;
