@@ -2702,9 +2702,12 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
         const int e2 = __mcuda_launch(p->kmod[i], l->fname, l->fgrid, l->fblock, 0, stream, args);
         if (e2) nwc_fail("launch %s: CUDA error %d (%s)", l->fname, e2, cudaGetErrorString((cudaError_t)e2));
     }
-    if (e)
-        nwc_fail("launch %s (kind %d): CUDA error %d (%s), grid %u %u %u, block %u %u %u, %zu bytes shared", l->name, p->k[i].kind, e, cudaGetErrorString((cudaError_t)e),
-                 l->grid[0], l->grid[1], l->grid[2], l->block[0], l->block[1], l->block[2], l->shm);
+    if (e) {
+        char sg[160] = "";
+        if (p->k[i].kind == K_CONV && !nwc_conv_variant(&p->k[i], p->k[i].dv, sg, sizeof sg)) sg[0] = 0;   /* (its schedule: which one faulted) */
+        nwc_fail("launch %s (kernel %d, kind %d%s%s): CUDA error %d (%s), grid %u %u %u, block %u %u %u, %zu bytes shared", l->name, i, p->k[i].kind, sg[0] ? ", schedule " : "", sg,
+                 e, cudaGetErrorString((cudaError_t)e), l->grid[0], l->grid[1], l->grid[2], l->block[0], l->block[1], l->block[2], l->shm);
+    }
 }
 
 void nwc_gpu_plan(jprog *p)
