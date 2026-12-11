@@ -66,7 +66,10 @@ submit() {
     shown=
     while [ ! -f "$Q/res/$id" ]; do
         # a runner when there is none (it runs detached: one waiter going away does not stop the others' gate)
-        if ! flock -n "$Q/runner.lock" true 2>/dev/null; then :; else setsid sh "$0" run >> "$Q/log/runner.log" 2>&1 < /dev/null & fi
+        # (from a copy: a checkout updated under a running sh script breaks it)
+        if flock -n "$Q/runner.lock" true 2>/dev/null && cp "$0" "$Q/runner-$$.sh"; then
+            setsid sh "$Q/runner-$$.sh" run >> "$Q/log/runner.log" 2>&1 < /dev/null &
+        fi
         if [ -f "$Q/run/$id" ] && { read -r lg < "$Q/run/$id"; [ "$lg" != "$shown" ]; }; then
             [ -n "$tp" ] && kill $tp 2>/dev/null
             log "gating now: $(sed -n 2p "$Q/run/$id")"
@@ -150,6 +153,7 @@ gate() {   # ID...: gate them as one, bisecting a failure
 }
 run() {
     mkdir -p "$Q/req" "$Q/res" "$Q/log" "$Q/run"
+    case $0 in "$Q"/runner-*.sh) trap 'rm -f "$0"' EXIT ;; esac
     exec 9> "$Q/runner.lock"
     flock -n 9 || exit 0
     [ -d "$QR/.git" ] || git clone -q "${NWC_REPO:-https://github.com/SuperOptimizer/nwc}" "$QR" || { log "no clone at $QR"; exit 1; }
