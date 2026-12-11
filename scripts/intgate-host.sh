@@ -6,7 +6,8 @@
 # Environment (set by intgate.sh):
 #   HW      this host's work directory: out/<job>/ (logs);  SRC  the checkout (default $HW/src; local hosts share one)
 #   NWC_MCC the compiler;  CACHE  NWC_CACHE (shared by the jobs of a host; local hosts share one)
-#   LOCK    the GPU's lock file (default $HW/lock; a local GPU's is /tmp/intgate-gpuN.lock, whatever the work directory),
+#   LOCK    the GPU's lock file (default $HW/lock; a local GPU's is /tmp/intgate-gpuN.lock, whatever the work directory,
+#           or /tmp/intgate-q-gpuN.lock for the gate queue's GPUs: scripts/gateq.sh holds their old one),
 #           LOCK.owner the run that holds the host
 #   RUNID   the gate run's id: prep takes the host (LOCK free and no live run owning it, then LOCK.owner = RUNID); a job
 #           takes LOCK for its time and runs only while LOCK.owner is its run's; release (the run's end) gives the host up.
@@ -137,17 +138,21 @@ gpu_env() { export MCUDA_BACKEND=gpu NWC_BACKEND=gpu; }
 
 case $JOB in
 mode:*)
-    m=${JOB#mode:}
-    NWC_TEST_MODES=$m NWC_TEST_J=${NWC_TEST_J:-4} NWC_TEST_REQUIRE_GPU=1 OUT=$O timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
+    m=${JOB#mode:} np=0
+    # (fp8 and mx4 leave out the plain tests when the gate runs def, PLAINDONE: they run the same there; NWC_T_PLAIN)
+    case $m in fp8|mx4) [ "${PLAINDONE:-0}" = 1 ] && np=1 ;; esac
+    NWC_TEST_NOPLAINS=$np NWC_TEST_MODES=$m NWC_TEST_J=${NWC_TEST_J:-${TESTJ:-8}} NWC_TEST_REQUIRE_GPU=1 OUT=$O timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
     suite_check "$O/t-$m.log" ;;
 ref)
-    NWC_SASS=ptxas MCUDA_CACHE=$CACHE/mcudahw-ptxas NWC_TEST_MODES=def NWC_TEST_J=${NWC_TEST_J:-4} NWC_TEST_REQUIRE_GPU=1 OUT=$O \
+    NWC_SASS=ptxas MCUDA_CACHE=$CACHE/mcudahw-ptxas NWC_TEST_MODES=def NWC_TEST_J=${NWC_TEST_J:-${TESTJ:-8}} NWC_TEST_REQUIRE_GPU=1 OUT=$O \
         timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
     suite_check "$O/t-def.log" ;;
 cpu)
     # (a second compiler's diagnostics first, scripts/lint.sh: a C23 constraint mcc misses fails the job)
     MCC=$NWC_MCC sh scripts/lint.sh > "$O/lint.log" 2>&1 || { tail -20 "$O/lint.log"; echo "cpu: lint failed ($O/lint.log)"; exit 1; }
-    MCUDA_BACKEND=cpu NWC_BACKEND=cpu timeout 3600 build/nwc test > "$O/t-cpu.log" 2>&1
+    # (half the cores: the cpu host shares the machine with gpu0's suites, 8 tests at once each, and a gate's critical path is
+    # gpu0's: with -j 32 here and microc's make test at 32 alongside, gpu0's def suite took 645 test-seconds against ~270)
+    MCUDA_BACKEND=cpu NWC_BACKEND=cpu NWC_TEST_J=${NWC_TEST_J_CPUHOST:-$(( ($(nproc) + 1) / 2 ))} timeout 3600 build/nwc test > "$O/t-cpu.log" 2>&1
     suite_check "$O/t-cpu.log" cpu ;;
 det)
     gpu_env
@@ -190,8 +195,9 @@ smoke:*)
     [ $ok = 1 ] && echo "RESULT OK$( [ $tuned = 1 ] && echo ' tuned'):$res" || echo "RESULT FAIL$( [ $tuned = 1 ] && echo ' tuned'):$res" ;;
 microc)
     [ -n "${MICROC:-}" ] && [ -d "$MICROC" ] || { echo "RESULT FAIL MICROC unset"; exit 1; }
-    # (CUDA_VISIBLE_DEVICES unset: the cpu host's empty value hides mcuda's CPU device too, and tc5 runs on it)
-    out=$(unset CUDA_VISIBLE_DEVICES; cd "$MICROC" && make test J="${MU_J:-$(nproc)}" 2>&1); rc=$?
+    # (CUDA_VISIBLE_DEVICES unset: the cpu host's empty value hides mcuda's CPU device too, and tc5 runs on it; half the
+    # cores, as the cpu job's suite)
+    out=$(unset CUDA_VISIBLE_DEVICES; cd "$MICROC" && make test J="${MU_J:-$(( ($(nproc) + 1) / 2 ))}" 2>&1); rc=$?
     printf '%s\n' "$out" > "$O/microc.log"
     s=$(printf '%s\n' "$out" | grep -E 'passed' | tr '\n' ';')
     [ $rc = 0 ] && echo "RESULT OK $s" || echo "RESULT FAIL $s $(printf '%s\n' "$out" | grep -m3 FAIL | tr '\n' ' ')" ;;

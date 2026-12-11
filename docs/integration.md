@@ -23,12 +23,16 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
 3. **microc**, if the round has microc branches: stack them the same way in microc (`git merge` each, or intstack.sh's
    loop by hand), `make && make x64 && make cuda`, `make desk-install DEST=~/.local/mcc-<rev>` and copy it to forlindesk2.
    Its `make test` now runs in parallel (below): 35 s on the laptop, 6 s on forlindesk2, as a gate job (`-M`).
+   Then pre-warm: `sh scripts/warmmain.sh ~/.local/mcc-<rev>/mcc` on forlindesk2 from a main checkout. Kernels are cached
+   per mcc, so the first gate on a new mcc compiles everything (the fb88cab bump's took 788 s against ~350 warm); this runs
+   main's gate with the new mcc (-U) into /data/nwc-warm first. WARM.gated records the mcc of each passing tree, so a
+   tree gated with the old mcc is not taken as covered.
 
 4. **Gate** from forlindesk2, on two pods rented for it plus this machine's CPU (no waits for its GPUs):
 
        ssh forlindesk2
        cd /data/<checkout> && git fetch && git checkout <the stack's sha or a branch with scripts/intgate.sh>
-       sh scripts/intgate.sh -s <stack sha> -m ~/.local/mcc-<rev>/mcc -M /data/<microc checkout> -x smoke:dinovol_vit pod:auto pod:auto cpu
+       sh scripts/intgate.sh -s <stack sha> -m ~/.local/mcc-<rev>/mcc -M /data/<microc checkout> pod:auto pod:auto cpu
 
    `-s` takes a sha, HEAD, or a ref fetched from origin. ssh hosts get the source by `git archive` (unpushed is fine);
    pods fetch it from GitHub, so with a pod in the gate the sha must be pushed (the pod's prep fails otherwise).
@@ -61,21 +65,29 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
 - **Scheduling:** one queue, longest first; a host takes the next job it can run when it is free (LPT list scheduling).
   Costs come from the last run's measurements (`<warm>.times`, appended by every run) and else from
   scripts/intgate-costs.txt, which also gives a job's least GPU memory (dinovol_vit's train step does not fit 16 GB: it
-  needs a pod). A job no host can run is reported "not run", and the gate fails.
+  needs a pod). A job needing more than the largest GPU of the run has (every GPU's memory known) is "skipped", and the
+  gate can still pass; any other job no host ran (a host down, its prep failed) is "not run", and the gate fails.
 - **Locks:** a host's prep takes it for its run (its lock file free and no live run in its owner file, then the owner
   file), every job takes the lock for its time and runs only while its run owns the host, and the run gives the host up
   when its queue is done. A relaunched gate, or a second one, waits for the host (`LOCKWAIT` s, default 3600, then "host
   busy") instead of doubling up (the ultra batch's duplicate waiters: 20 min and false OOMs); a dead run's ownership is
   stale (its intgate.sh gone, or 4 h without a job on a remote host). No wrapper loops around the gate are needed.
 - **Queue** (scripts/gateq.sh): a gate on this machine's own hosts (`gpuN`, `cpu`; no pod or ssh host) is queued, not
-  run: one runner gates the queued commits that ask for the same options, compiler and hosts as one run, merged onto
-  origin/main (up to `GATEQ_MAX`, 6), and bisects a failing batch until each commit has its own verdict. The waiting
+  run: one runner gates the queued commits that ask for the same options and compiler as one run (first come, first
+  served; warm runs last), merged onto origin/main (up to `GATEQ_MAX`, 6), and bisects a failing batch until each commit
+  has its own verdict. `--land` (first argument, or `GATEQ_LAND=1`) makes it a merge queue: a passing commit is pushed to
+  main by the queue - the gated commit itself when main has not moved, else merged onto the newest main when no file it
+  changes is one main changed since (otherwise gated again on the newest main, twice at most) - and warmmain runs for a
+  main the gate did not warm. A warm run queued for a main that has moved on is dropped. The waiting
   intgate.sh prints the gate's output as it runs and exits with its commit's verdict. A commit alone is gated as it is; a
   merge whose tree a full gate passed passes at once; a gate whose waiters were all killed is stopped. `scripts/gateq.sh
   list` shows the queue; `GATEQ=0` (or `INTGATE_DIRECT=1`) runs the gate directly. A `pod:auto` gate whose pods
   cannot be rented (the gate pods' budget) queues as well. `/data/nwc-gateq/gpus` holds the local GPUs the gates use
-  (gpu0) and `/data/nwc-gateq/pods` the pods each adds (2); while the runner lives it holds gpu0's owner file, so a gate
-  from an old checkout (no queue) waits for gpu0 instead of taking it between batches.
+  (gpu0) and `/data/nwc-gateq/pods` the pods each adds (2). A queue GPU's lock is `/tmp/intgate-q-gpuN.lock`, and the
+  old one, `/tmp/intgate-gpuN.lock`, is held for good (`gateq.sh hold`, one process per listed GPU), so an intgate.sh from
+  an old or foreign checkout (no queue, only the old lock) finds gpu0 busy instead of gating outside the queue (2026-12-11:
+  one from /data/perf-repo did). While the runner lives it also holds gpu0's new owner file, so a direct gate
+  (INTGATE_DIRECT=1) waits for gpu0 instead of taking it between batches.
 - **GPU use on forlindesk2:** gpu0 is the gates' alone. Agents' own runs (timing, profiles, surveys, tests) take
   `flock /tmp/intgate-gpu1.lock` on gpu1 (CUDA_VISIBLE_DEVICES=1), or a pod. 2026-12-11: a gate (2240 s of jobs) took
   57 min, 20 of them waiting for gpu0 and never getting gpu1 behind five agents' runs. Nine gates queueing on two GPUs while

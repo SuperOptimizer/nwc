@@ -2,6 +2,7 @@
    (a __global__ per kernel). Every expression node is one statement, placed in the innermost loop it depends on. */
 #include <math.h>
 #include <stdarg.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -396,6 +397,7 @@ static void lv_place(lv *L)
 }
 static void lv_free(lv *L) { free(L->lvl), free(L->varlvl); }
 
+static int cmp_int_ks(const void *a, const void *b) { return (*(const int *)a > *(const int *)b) - (*(const int *)a < *(const int *)b); }
 /* the slots a kernel reads or writes, ascending */
 static int kslots(const jprog *p, const kern *k, int *s)
 {
@@ -404,21 +406,28 @@ static int kslots(const jprog *p, const kern *k, int *s)
         memcpy(s, k->hsl, sizeof *s * (size_t)n);
         return n;
     }
-    char *u = calloc((size_t)p->nslot, 1);
-    u[k->out] = 1;
-    for (int j = 0; j < k->nxo; j++) u[k->xo[j]] = 1;
-    if (k->kind == K_MX4 || (k->kind == K_CONV && k->aux >= 0)) u[k->aux] = 1;
-    if (k->kind == K_CONV && k->q2) u[k->q2 - 1] = 1;
-    if (k->part) u[k->part - 1] = 1;
+    /* (the kernel's own slots gathered, sorted and made unique: not a mark per slot of the program - with ~4600 kernels
+       and the planner asking again for each of its mixes, that scan was 57 % of a dry winding train's first step) */
+    int m = 0, cap = 8 + k->nxo + k->p.n, sm[256], *t = cap <= 256 ? sm : malloc(sizeof *t * (size_t)cap);
+    t[m++] = k->out;
+    for (int j = 0; j < k->nxo; j++) t[m++] = k->xo[j];
+    if (k->kind == K_MX4 || (k->kind == K_CONV && k->aux >= 0)) t[m++] = k->aux;
+    if (k->kind == K_CONV && k->q2) t[m++] = k->q2 - 1;
+    if (k->part) t[m++] = k->part - 1;
     for (int e = 0; e < k->p.n; e++)
-        if (k->p.x[e].k == X_LOAD) u[k->p.x[e].a] = 1;
+        if (k->p.x[e].k == X_LOAD) t[m++] = k->p.x[e].a;
+    if (m > 48) qsort(t, (size_t)m, sizeof *t, cmp_int_ks);
+    else
+        for (int i = 1; i < m; i++)   /* (insertion: a kernel's few dozen) */
+            for (int j = i; j > 0 && t[j - 1] > t[j]; j--) { const int x = t[j]; t[j] = t[j - 1], t[j - 1] = x; }
     int n = 0;
-    for (int i = 0; i < p->nslot; i++)
-        if (u[i]) {
+    for (int i = 0; i < m; i++)
+        if (!i || t[i] != t[i - 1]) {
             if (n == NWC_KSLOTS) nwc_fail("a kernel (kind %d, %d expressions, %d extra outputs) touches over %d buffers", k->kind, k->p.n, k->nxo, NWC_KSLOTS);
-            s[n++] = i;
+            s[n++] = t[i];
         }
-    free(u);
+    if (t != sm) free(t);
+    (void)p;
     return n;
 }
 
@@ -2335,7 +2344,10 @@ static void ld_init(ldop *o, const kern *k, int root, int rows, int bk, int ord,
     xpool *p = (xpool *)&k->p;
     const int vh = 4 + 2 * lg, vk = vh + 1;
     p->vext[vh] = (k->gk + bk - 1) / bk, p->vext[vk] = bk;
-    const int lit = !ord && nthr == rows;
+    /* (not for a plain load of a bf16 slot: a 2-byte load a row a thread, winding's fc1 weight gradient 3.9 -> 10 ms with its
+       input bf16; its rows four a vector instead, ld_vec) */
+    const xn *rx = &k->p.x[root];
+    const int lit = !ord && nthr == rows && !(rx->k == X_LOAD && (int)k->p.prog->slot[rx->a].dt == ST_BF16);
     int r = x_subst(p, root, 3, x_bin(p, B_ADD, x_bin(p, B_MUL, x_var(p, vh), x_ci(p, bk)), x_var(p, vk)));
     {
         const int n1 = p->n;
@@ -2911,6 +2923,35 @@ static void gemm_store(sbuf *b, const kern *k, const gcfg *c, const char *stor, 
     }
     sb(b, "    }\n");
 }
+/* a paired GEMM's epilogue (kern gpair, lower.c find_gpairs): the accumulators v (column e2, even) and vb (e2 + 1) are the
+   original product's columns e2 / 2 and e2 / 2 + gpair; the stored value oex of them (its loads epi / epi2) at column v2 = e2 / 2 */
+static char *gpair_text(const kern *k, int ind)
+{
+    char *s = nwc_cu_sub(k, k->oex, ind), tok[2][64];
+    const int tl[2] = {nwc_cu_load_text(tok[0], sizeof tok[0], k->p.prog, k->out, k->p.x[k->epi].b),
+                       nwc_cu_load_text(tok[1], sizeof tok[1], k->p.prog, k->out, k->p.x[k->epi2].b)};
+    sbuf o = {0};
+    sb(&o, "%s", "");
+    for (const char *q = s; *q;) {
+        int hit = 0;
+        for (int j = 0; j < 2 && !hit; j++)
+            if (tl[j] > 0 && !strncmp(q, tok[j], (size_t)tl[j]) && (q == s || !(isalnum((unsigned char)q[-1]) || q[-1] == '_'))) sb(&o, j ? "ev2" : "ev"), q += tl[j], hit = 1;
+        if (!hit) sb(&o, "%c", *q++);
+    }
+    free(s);
+    return o.s;
+}
+static void gemm_store_pair(sbuf *b, const kern *k, const char *stor, const char *e1, const char *e2, const char *v, const char *vb)
+{
+    sb(b, "    {\n        const int64_t v1 = %s, v2 = (%s) / 2;\n", e1, e2);
+    sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n            float zv;\n            {\n", (long long)k->gm, (long long)k->gpair);
+    char *ot = gpair_text(k, 16);
+    sb(b, "                const float ev = %s, ev2 = %s;\n%s                zv = t%d;\n            }\n", v, vb, ot, k->oex);
+    free(ot);
+    emit_sub(b, k, k->gout, 12);
+    sb(b, stor, k->out, k->gout, "zv");
+    sb(b, "        }\n    }\n");
+}
 /* an operand read straight from its slot (tc5_direct): element (v0, row, k) at c0 + bs v0 + ld row + k of slot s, f32 or bf16 */
 typedef struct { int s, bf; int64_t c0, bs, ld; } t5dir;
 /* e as a sum of integer multiples of variables 0..3 and a constant (co[v], *c); 0 if it is not one */
@@ -3149,7 +3190,11 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                 char e1[96], e2[96], v[24];
                 snprintf(e1, sizeof e1, "m0 + tr * %d + %d", TM, i), snprintf(e2, sizeof e2, "n0 + tc * %d + %d", TN, j);
                 snprintf(v, sizeof v, "c%d_%d", i, j);
-                gemm_store(b, k, c, stor, e1, e2, v, dsplit);
+                if (k->gpair) {   /* (TN even: columns j, j + 1 a thread's) */
+                    char vb[24];
+                    snprintf(vb, sizeof vb, "c%d_%d", i, j + 1);
+                    if (!(j & 1)) gemm_store_pair(b, k, stor, e1, e2, v, vb);
+                } else gemm_store(b, k, c, stor, e1, e2, v, dsplit);
             }
         sb(b, "}\n");
         return;
@@ -3175,7 +3220,11 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                     char e1[96], e2[96], v[24];
                     snprintf(e1, sizeof e1, "m0 + wm + %d + g + %d", i * 16, q >= 2 ? 8 : 0), snprintf(e2, sizeof e2, "n0 + wn + %d + 2 * t + %d", j * 8, q & 1);
                     snprintf(v, sizeof v, "d%d_%d_%d", i, j, q);
-                    gemm_store(b, k, c, stor, e1, e2, v, dsplit);
+                    if (k->gpair) {   /* (q, q + 1: columns 2 t, 2 t + 1) */
+                        char vb[24];
+                        snprintf(vb, sizeof vb, "d%d_%d_%d", i, j, q + 1);
+                        if (!(q & 1)) gemm_store_pair(b, k, stor, e1, e2, v, vb);
+                    } else gemm_store(b, k, c, stor, e1, e2, v, dsplit);
                 }
         sb(b, "}\n");
         return;
@@ -3310,7 +3359,11 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                 char e1[96], e2[96], v[24];
                 snprintf(e1, sizeof e1, "m0 + wm + %d + g + %d", i * 16, q >= 2 ? 8 : 0), snprintf(e2, sizeof e2, "n0 + wn + %d + 2 * t + %d", j * 8, q & 1);
                 snprintf(v, sizeof v, "d%d_%d_%d", i, j, q);
-                gemm_store(b, k, c, stor, e1, e2, v, dsplit);
+                if (k->gpair) {   /* (q, q + 1: columns 2 t, 2 t + 1) */
+                    char vb[24];
+                    snprintf(vb, sizeof vb, "d%d_%d_%d", i, j, q + 1);
+                    if (!(q & 1)) gemm_store_pair(b, k, stor, e1, e2, v, vb);
+                } else gemm_store(b, k, c, stor, e1, e2, v, dsplit);
             }
     sb(b, "}\n");
     unroll_note(b);
@@ -3407,6 +3460,7 @@ static int tc5_cfg_ok(int bn, int np, int st)
 }
 static int ksplit(const kern *k, const gcfg *c, int sms)
 {
+    if (k->gpair) return 1;   /* (a paired epilogue stores the value itself, no partials) */
     int64_t blocks = ((k->gm + c->bm - 1) / c->bm) * ((k->gn + c->bn - 1) / c->bn) * k->gb;
     if (k->gsym) {   /* (the tiles it keeps: m0 < n0 + bn) */
         blocks = 0;
@@ -3435,8 +3489,8 @@ int nwc_gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int max)
         /* sm_100a / sm_103a: the tcgen05 tiles (128 x 64 / 128 / 256; 4 or 8 staging warps, 2 to 4 stages of 64 k within the shared
            memory); NWC_TC5=0 leaves them out, =1 has them alone */
         const char *e5 = getenv("NWC_TC5");
-        if (prec == GP_BF16 && !k->gsym && nwc_gpu_has(GPU_TC5) && e5 && !strcmp(e5, "1")) n = 0;
-        if (prec == GP_BF16 && !k->gsym && nwc_gpu_has(GPU_TC5) && !(e5 && !strcmp(e5, "0")))
+        if (prec == GP_BF16 && !k->gsym && !k->gpair && nwc_gpu_has(GPU_TC5) && e5 && !strcmp(e5, "1")) n = 0;
+        if (prec == GP_BF16 && !k->gsym && !k->gpair && nwc_gpu_has(GPU_TC5) && !(e5 && !strcmp(e5, "0")))
             for (int bn = 64; bn <= 256; bn *= 2)
                 for (int np = 4; np <= 8; np *= 2)
                     for (int st = 2; st <= 4 && n < max; st++)

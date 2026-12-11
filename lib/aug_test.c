@@ -127,3 +127,47 @@ static int aug_full(int bk)
 }
 static int test_aug_full_cpu(void) { return aug_full(BK_CPU); }
 NWC_TEST_F(aug_full_cpu, NWC_T_QUICK);
+
+/* points: a bright voxel's place after nt_aug is where nt_aug_points puts it (flips and permutations: exactly; rotation and
+   zoom: a smooth blob's centroid within half a voxel) */
+static int test_aug_points(void)
+{
+    enum { NP = 4, Q = 12 };
+    const int64_t SS[3] = {Q, Q, Q};
+    const int pz[NP] = {2, 9, 5, 3}, py[NP] = {3, 1, 7, 10}, px[NP] = {8, 4, 2, 6};
+    int bad = 0;
+    for (int mode = 0; mode < 2; mode++)
+        for (uint64_t seed = 1; seed <= 6; seed++) {
+            nt_aug_cfg cfg = {.flip_p = 0.5, .permute = 1};
+            if (mode) cfg.rot = 0.3, cfg.scale = 0.1;
+            float x[NP * Q * Q * Q] = {0}, p[NP * 3], o[NP * Q * Q * Q], q[NP * 3];
+            for (int n = 0; n < NP; n++) {
+                for (int z = 0; z < Q; z++)
+                    for (int y = 0; y < Q; y++)
+                        for (int w = 0; w < Q; w++) {
+                            const double d2 = (z - pz[n]) * (z - pz[n]) + (y - py[n]) * (y - py[n]) + (w - px[n]) * (w - px[n]);
+                            x[((n * Q + z) * Q + y) * Q + w] = mode ? (float)exp(-d2 / 2.0) : (float)(d2 == 0);
+                        }
+                p[3 * n] = (float)pz[n], p[3 * n + 1] = (float)py[n], p[3 * n + 2] = (float)px[n];
+            }
+            nt_step_begin();
+            nt a = nt_aug(nt_input(NT_F32, 5, (int64_t[]){NP, 1, Q, Q, Q}, x), nullptr, seed, &cfg, nullptr);
+            nt b = nt_aug_points(nt_input(NT_F32, 3, (int64_t[]){NP, 1, 3}, p), seed, &cfg, SS);
+            nt_out(a, o), nt_out(b, q);
+            nt_step_end();
+            nt_free_all();
+            for (int n = 0; n < NP; n++) {
+                double c[3] = {0, 0, 0}, sw = 0;
+                for (int z = 0; z < Q; z++)
+                    for (int y = 0; y < Q; y++)
+                        for (int w = 0; w < Q; w++) {
+                            double v = o[((n * Q + z) * Q + y) * Q + w];
+                            v = mode ? (v > 0.3 ? v : 0) : v;
+                            c[0] += v * z, c[1] += v * y, c[2] += v * w, sw += v;
+                        }
+                for (int k = 0; k < 3; k++) bad += fabs(c[k] / sw - q[3 * n + k]) > (mode ? 0.5 : 1e-4);
+            }
+        }
+    return bad ? fprintf(stderr, "aug points: %d coordinates off\n", bad), 1 : 0;
+}
+NWC_TEST_F(aug_points, NWC_T_QUICK);

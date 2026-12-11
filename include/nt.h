@@ -135,6 +135,7 @@ typedef struct {
     int recompute, offload;                             /* buffers recomputed / offloaded */
     double extra_s;                                     /* estimated cost of those, seconds a step */
     int kernels;                                        /* the program's kernels */
+    int compress;                                       /* buffers held as a bf16 copy across their gap (NWC_MEM_COMPRESS) */
 } nt_mem_info;
 nt_mem_info nt_mem_last(void);   /* the plan of the last program compiled */
 
@@ -271,6 +272,9 @@ typedef struct {
     double noise_std;           /* additive gaussian */
 } nt_aug_cfg;
 nt nt_aug(nt x, nt labels, uint64_t seed, const nt_aug_cfg *cfg, nt *labels_out);
+/* point labels pts [N][P][3] (voxel coordinates d h w of x's [D][H][W] = S) moved as nt_aug moves x's voxels, with the same
+   seed and cfg (flips, permutation, rotation, zoom; not elastic) */
+nt nt_aug_points(nt pts, uint64_t seed, const nt_aug_cfg *cfg, const int64_t S[3]);
 
 typedef struct {
     int kind;   /* NT_SGD, NT_ADAMW, NT_MUON, NT_NORMUON */

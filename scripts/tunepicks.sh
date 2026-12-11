@@ -8,18 +8,21 @@
 # (-o each its own file, then `scripts/tunepicks.sh -m FILE...` merges them into src/tune_picks.inc without running anything).
 O=build/tunepicks.txt; merge=0
 while [ $# -gt 0 ]; do
-    case $1 in -o) O=$2; shift 2;; -m) merge=1; shift; break;; *) break;; esac
+    case $1 in -o) O=$2; shift 2;; -m) merge=1; shift; break;; -u) merge=2; shift; break;; *) break;; esac
 done
 INC=src/tune_picks.inc
-mk_inc() {   # mk_inc FILE...: src/tune_picks.inc from the old one's other devices and the files' lines
+mk_inc() {   # mk_inc FILE...: src/tune_picks.inc from the old one's other devices (merge 2, -u: all its lines the files do not
+             # replace) and the files' lines
     devs=$(cat "$@" | awk '{print $2}' | sort -u | tr '\n' ' ')
+    [ $merge = 2 ] && devs=
     { sed -n 1,2p $INC
-      { sed -n 's/^"\(.*\)\\n"$/\1/p' $INC | awk -v d="$devs" 'BEGIN {n = split(d, a, " "); for (i = 1; i <= n; i++) skip[a[i]] = 1} !($2 in skip)'
-        cat "$@" | awk 'NF == 12 && !seen[$1 " " $2 " " $3]++'; } | sort -k2,2 -k1,1 -k3,3 | sed 's/^\(.*\)$/"\1\\n"/'
+      { cat "$@" | awk 'NF == 12'
+        sed -n 's/^"\(.*\)\\n"$/\1/p' $INC | awk -v d="$devs" 'BEGIN {n = split(d, a, " "); for (i = 1; i <= n; i++) skip[a[i]] = 1} !($2 in skip)'; } |
+          awk '!seen[$1 " " $2 " " $3]++' | sort -k2,2 -k1,1 -k3,3 | sed 's/^\(.*\)$/"\1\\n"/'
       echo '""'; } > $INC.new && mv $INC.new $INC
     echo "tunepicks: $INC: $(grep -c '^"[cg] ' $INC) picks ($(cat "$@" | awk 'NF == 12' | sort -u -k1,3 | wc -l) of this run's device(s))"
 }
-[ $merge = 1 ] && { mk_inc "$@"; exit; }
+[ $merge != 0 ] && { mk_inc "$@"; exit; }
 NETS=${*:-ultra ssl_heads ufsm_tiny wind96 ift3 papyrus restore dino_train vwt villawind dino3d dinovol dinovol_vit kaggle_surf lasagna ink3d unet25d hybrid21 resnet3d_ink guided_unet timesformer}
 mkdir -p build/tunepicks; : >> $O
 export NWC_TUNE=1 NWC_TUNE_CAP=64 NWC_TUNE_BATCH=16 NWC_TUNE_PATIENCE=99 NWC_TUNE_ROOF=0 NWC_TUNE_NOFOLLOW=1 NWC_TUNE_SHIPPED=0 NWC_TUNE_PICKS=$(pwd)/$O

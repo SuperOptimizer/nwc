@@ -334,10 +334,45 @@ static int fold_case(const char *tag, double tol)
     printf("  %s matmul of a stored broadcast max error %.1e %s\n", tag, err, ok ? "ok" : "FAIL");
     return !ok;
 }
+/* a SwiGLU over a biased GEMM's two halves, silu(y[:, :H]) * y[:, H:] with y = x w + b (winding's MLP): the GEMM's paired
+   epilogue (lower.c find_gpairs: B's columns interleaved, z stored from a thread's even / odd accumulators), a row count and
+   halves no tile divides; and with y also an output (no pairing). Against the reference */
+static int gpair_case(int alsoy, double tol)
+{
+    enum { M = 333, K = 96, H = 72 };
+    int nk = 0;
+    static float x[M * K], w[K * 2 * H], bias[2 * H], o[2][M * H + M * 2 * H];
+    for (int i = 0; i < M * K; i++) x[i] = (float)sin(i * 0.731);
+    for (int i = 0; i < K * 2 * H; i++) w[i] = (float)cos(i * 0.377) * 0.2f;
+    for (int i = 0; i < 2 * H; i++) bias[i] = (float)(i % 9) * 0.1f - 0.4f;
+    setenv("NWC_GEMM", "bf16", 1);
+    for (int pass = 0; pass < 2; pass++) {
+        nwc_set_backend(pass ? BK_GPU : BK_REF);
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 2, (int64_t[]){M, K}, x), W = nt_input(NT_F32, 2, (int64_t[]){K, 2 * H}, w);
+        nt B = nt_expand(nt_input(NT_F32, 2, (int64_t[]){1, 2 * H}, bias), 2, (int64_t[]){M, 2 * H});
+        nt Y = nt_add(nt_matmul(X, W), B);
+        nt a = nt_slice(Y, (int64_t[]){0, 0}, (int64_t[]){M, H}), g = nt_slice(Y, (int64_t[]){0, H}, (int64_t[]){M, 2 * H});
+        nt_out(nt_mul(nt_silu(a), g), o[pass]);
+        if (alsoy) nt_out(Y, o[pass] + M * H);
+        nt_step_end();
+        if (pass) nk = nt_mem_last().kernels;
+        nt_free_all();
+    }
+    unsetenv("NWC_GEMM");
+    nwc_set_backend(BK_CPU);
+    double err = 0, mx = 0;
+    for (int i = 0; i < M * H + (alsoy ? M * 2 * H : 0); i++) err = fmax(err, fabs(o[0][i] - o[1][i])), mx = fmax(mx, fabs(o[0][i]));
+    /* (paired: the GEMM's kernel alone; else the GEMM and the SwiGLU's map) */
+    const int ok = fp_le(err, tol * mx) && (alsoy || nk == 1);
+    printf("  bf16 SwiGLU of a biased GEMM%s max error / scale %.1e, %d kernels %s\n", alsoy ? " (and the GEMM itself)" : "", err / mx, nk, ok ? "ok" : "FAIL");
+    return !ok;
+}
 static int test_jit_tensorcore(void)
 {
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
     int r = tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2) | fold_case("bf16", 1.5e-2);
+    r |= gpair_case(0, 2e-2) | gpair_case(1, 2e-2);   /* (bf16 operands, a SwiGLU of K = 96 sums: 1.5e-2 paired or not) */
     if (nwc_gpu_has(GPU_MXMMA)) {   /* the e4m3 block-scaled GEMM (NWC_GEMM_MX=8): 3 mantissa bits, 2^-4 an operand */
         setenv("NWC_GEMM_MX", "8", 1);
         r |= tc_case("bf16", 1.3e-1) | fold_case("mx8", 1.3e-1);

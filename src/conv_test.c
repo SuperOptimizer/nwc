@@ -185,8 +185,9 @@ static int test_conv_variants_f32(void) { return conv_variants_a(1); }
 NWC_TEST(conv_variants_f32);
 static int test_conv_variants_fp8(void) { return conv_variants_a(2); }
 NWC_TEST_F(conv_variants_fp8, NWC_T_PLAIN);   /* (it sets NWC_GEMM / NWC_ACT itself) */
-/* the candidates the conv tuner could pick (from the whole product of its parameters' values, one per plan signature: 64 of
-   each conv's ~1000 spread over it; NWC_CONV_CANDS=all for every one, ~2.5 min a conv) for the forward, data gradient and
+/* the candidates the conv tuner could pick (from the whole product of its parameters' values, one per plan signature:
+   16 of each conv's ~1000 spread over it, the gates' cost: 64 took 13 s of each mode's run; NWC_CONV_CANDS=64 or =all, every one,
+   ~2.5 min a conv, by hand) for the forward, data gradient and
    weight gradient convs of a few cases, in bf16, f32 and with e4m3 inputs, compiled (jit.c nwc_conv_cands_cc; mcc's error
    fails the test, naming the source); the default ones run against the reference as conv_direct */
 static int conv_cands_body(void)
@@ -194,7 +195,7 @@ static int conv_cands_body(void)
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
     static const int c[][9] = {{1, 32, 64, 6, 9, 17, 3, 1, 1}, {2, 16, 16, 5, 6, 7, 1, 0, 1}, {1, 32, 64, 9, 10, 11, 3, 1, 2}};
     int bad = 0;
-    if (!getenv("NWC_CONV_CANDS")) setenv("NWC_CONV_CANDS", "64", 1);
+    if (!getenv("NWC_CONV_CANDS")) setenv("NWC_CONV_CANDS", "16", 1);
     for (int a = 0; a < 3; a++) {
         if (a == 2) setenv("NWC_ACT", "fp8", 1);
         for (size_t j = 0; j < sizeof c / sizeof *c; j++) {
