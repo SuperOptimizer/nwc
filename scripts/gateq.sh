@@ -180,8 +180,9 @@ gate() {   # ID...: gate them as one, bisecting a failure
     pushed=
     case " $h " in *" pod:"*) timeout 120 git -C "$QR" push -q "${GATEQ_PUSH:-git@github.com:SuperOptimizer/nwc.git}" "$M:refs/heads/gateq/$(echo "$M" | cut -c1-12)" 2>/dev/null &&
         pushed=gateq/$(echo "$M" | cut -c1-12) || log "could not push $M to GitHub: its pods will fail prep" ;; esac
-    if grep -q "^$(git -C "$QR" rev-parse "$M^{tree}") " "$WARMG" 2>/dev/null; then
-        log "$what: its tree passed a full gate already"
+    mi=$(field args "$1" | sed -n 's/.*-m \([^ ]*\).*/\1/p'); mi=$(cksum < "$(readlink -f "$mi")" 2>/dev/null | cut -d' ' -f1)
+    if awk -v t="$(git -C "$QR" rev-parse "$M^{tree}")" -v i="$mi" '$1 == t && $4 == i { f = 1 } END { exit !f }' "$WARMG" 2>/dev/null; then
+        log "$what: its tree passed a full gate already (this mcc)"
         for i in "$@"; do verdict "$i" PASS "(as $what: this tree passed a full gate already)"; done; return
     fi
     b=$(date +%m%d%H%M%S)-$$ lg=$Q/log/batch-$(date +%m%d%H%M%S)-$(echo "$M" | cut -c1-8).log

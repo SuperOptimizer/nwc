@@ -23,6 +23,10 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
 3. **microc**, if the round has microc branches: stack them the same way in microc (`git merge` each, or intstack.sh's
    loop by hand), `make && make x64 && make cuda`, `make desk-install DEST=~/.local/mcc-<rev>` and copy it to forlindesk2.
    Its `make test` now runs in parallel (below): 35 s on the laptop, 6 s on forlindesk2, as a gate job (`-M`).
+   Then pre-warm: `sh scripts/warmmain.sh ~/.local/mcc-<rev>/mcc` on forlindesk2 from a main checkout. Kernels are cached
+   per mcc, so the first gate on a new mcc compiles everything (the fb88cab bump's took 788 s against ~350 warm); this runs
+   main's gate with the new mcc (-U) into /data/nwc-warm first. WARM.gated records the mcc of each passing tree, so a
+   tree gated with the old mcc is not taken as covered.
 
 4. **Gate** from forlindesk2, on two pods rented for it plus this machine's CPU (no waits for its GPUs):
 

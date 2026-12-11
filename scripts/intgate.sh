@@ -493,8 +493,8 @@ tline gate all "$T0" "$T1" "$(grep -c '|FAIL|' "$WORK/results")" "$left jobs no 
 } > "$WORK/summary.txt"
 cat "$WORK/summary.txt"
 ok=0; [ "$(grep -c '|FAIL|' "$WORK/results")" = 0 ] && [ "$left" = 0 ] && ok=1
-# a passing full run's tree, for warmmain.sh (what a gate covered needs no second one)
-[ $ok = 1 ] && [ "$SEL" = all ] && [ -d "$(dirname "$WARM")" ] && echo "$(git -C "$REPO" rev-parse "$FULL^{tree}") $FULL $RUNID" >> "$WARM.gated"
+# a passing full run's tree and mcc, for warmmain.sh and gateq.sh (what a gate covered needs no second one)
+[ $ok = 1 ] && [ "$SEL" = all ] && [ -d "$(dirname "$WARM")" ] && echo "$(git -C "$REPO" rev-parse "$FULL^{tree}") $FULL $RUNID $MCCID" >> "$WARM.gated"
 
 # the measured times, for the next run's order (appended: the newest line of a job counts)
 if [ -d "$(dirname "$WARM")" ]; then
