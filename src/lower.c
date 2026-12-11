@@ -608,6 +608,8 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
         const nt_node *t = L->g.list[i];
         if (L->slot[i] < 0 || L->p->slot[L->slot[i]].kind != SB_TEMP || t->rank != 5 || t->dt != NT_F32 || L->stat_of[i] >= 0) continue;
         ok[i] = dconv_fwd(L, t) || (!is_kernel_op(t) && t->op != OP_GATHER && !L->absorb[i]);
+        if (getenv("NWC_S2D_LOG") && !ok[i] && nwc_numel(t) >= 20000000)
+            fprintf(stderr, "nwc layout: node %d (op %d, slot %d) row-major: kernel op %d absorbed %d\n", i, t->op, L->slot[i], is_kernel_op(t), L->absorb[i]);
     }
     for (int i = 0; i < nr; i++) ok[roots[i]->lix - 1] = 0;
     /* (a map that is not stored is computed again in each kernel that reads it: it reads channels-last only if all of those
