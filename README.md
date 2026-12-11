@@ -230,6 +230,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NT_READ_THREADS` | threads a zarr read decodes its chunks on (default the CPUs, at most 32) |
 | `NT_ZARR_CACHE_MB` | an array's decoded-chunk cache (default 1024; `nt_arr_cache`) |
 | `NWC_GEMM` | `f32`, `tf32`, `bf16`: GPU operand type |
+| `NWC_GEMM_BF16_STORE=1` | under `NWC_GEMM=bf16`: a tensor only bf16 GEMMs read stored bf16 (exact; winding train -1.2 GB, but own SASS's bf16-operand GEMMs are slower) |
 | `NWC_ACT` | `f32`, `bf16`, `fp8`, `mx4`: conv operand storage |
 | `NWC_ACT_SR=1` | stochastic rounding of gradients in `NWC_ACT` formats |
 | `NWC_ACT_AT=in` | round low-precision operands at each consumer instead of at the producer (default) |

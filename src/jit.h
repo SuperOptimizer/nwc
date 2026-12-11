@@ -344,7 +344,8 @@ int nwc_gpu_smem(void);
 enum { BK_REF, BK_CPU, BK_GPU };
 int nwc_backend(void);
 int nwc_backend_default(void);
-extern int nwc_plan_last_rp, nwc_plan_last_rpg;   /* the last plan's recomputes given partials of their own, of them GEMMs (plan.c re_part; tests) */
+extern int nwc_plan_last_rp, nwc_plan_last_rpg;
+extern int nwc_gemm_bf16_last;   /* lower.c gemm_bf16_store: the last lowering's tensors stored bf16 for bf16 GEMMs */   /* the last plan's recomputes given partials of their own, of them GEMMs (plan.c re_part; tests) */
 extern int nwc_plan_hf_remaps;   /* hfused kernels whose buffers a plan remapped, since the start (plan.c; tests) */
 extern int nwc_plan_last_bd;   /* the last plan's recomputed data-gradient convs (plan.c; tests) */   /* NWC_BACKEND, else gpu when there is one, else cpu */
 void nwc_set_backend(int);
