@@ -1839,6 +1839,7 @@ static void mx4_copy(sbuf *b, const dplan *c, int s, int64_t cl, const char *cc,
    mx 2 (e2m1 on the kind::mxf4 mma): 8 lanes a position (64 channels), a word of 8 e2m1 codes each as a stored e2m1 tensor
    lies, the two blocks' scales (lanes 0..3, 4..7) the position's 16-bit word; tp: 4 lanes (32 channels), 16 bytes and a scale
    byte a position */
+static void value_sub_fast(sbuf *b, const kern *k, int root, const char *dst, int ind, const char *tok, const char *rep);
 static void mxq_stage(sbuf *b, const kern *k, const dplan *c, const char *cc, const char *bo, int ind)
 {
     /* (fewer channels than a chunk: LP = 4, 2 or 1 lanes a position, the rest of its 32 bytes zeros) */
@@ -1871,13 +1872,19 @@ static void mxq_stage(sbuf *b, const kern *k, const dplan *c, const char *cc, co
                    j < 4 ? 'x' : 'y', 8 * (j % 4), ind, "", j, j, j + 1, j);
         }
     }
+    /* fast math (__expf, __fdividef: the sigmoid of a GN + SiLU operand) where the value is rounded to e4m3 / e2m1 nearest: 2 ulp
+       of f32 under a 3-bit mantissa's half ulp, as the bf16 weight gradient's staging (value_fast). NWC_SQ_FAST=0: exact */
+    const char *sfe = getenv("NWC_SQ_FAST");
+    const int fast = !k->sqseed && !(sfe && !strcmp(sfe, "0"));
     sb(b, "%*s    if (%s + 8 * part < %lld) {   /* (a block past the channels: zeros, nothing evaluated) */\n", ind, "", cc, Ci);
     for (int j = 0; j < 8; j++) {
         char dst[8], rep[8];
         snprintf(dst, sizeof dst, "x%d", j), snprintf(rep, sizeof rep, "xd%d", j);
         sb(b, "%*s    {\n%*s        const int ch = %s + 8 * part + %d;\n", ind, "", ind, "", cc, j);
         sb(b, "%*s        const int64_t v1 = ch < %lld ? ch : %lld;\n", ind, "", Ci, Ci - 1);
-        value_sub(b, k, k->ga, dst, ind + 8, k->sxl ? tok : nullptr, rep);
+        if (!fast) value_sub(b, k, k->ga, dst, ind + 8, k->sxl ? tok : nullptr, rep);
+        else if (k->sxl) value_sub_fast(b, k, k->ga, dst, ind + 8, tok, rep);
+        else value_fast(b, k, k->ga, dst, ind + 8);
         sb(b, "%*s        x%d = nwc_mx_ftz(inb && ch < %lld ? x%d : 0.0f);\n", ind, "", j, Ci, j);
         sb(b, "%*s        const uint32_t a = nwc_bits(x%d) & 0x7fffffffu;\n%*s        am = a > am ? a : am;\n%*s    }\n", ind, "", j, ind, "", ind, "");
     }
