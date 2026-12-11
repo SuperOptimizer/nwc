@@ -2824,11 +2824,35 @@ static void gdt_take(void)
     ck(cudaEventElapsedTime(&ms, gdt.e[0], gdt.e[1]), "event");
     gdt.sum += ms * 1e-3, gdt.n++, gdt.pend = 0;
 }
+/* a program's kernels loaded before its first launch (mcuda's __mcuda_load): the driver loads a module in about 35 us on an idle
+   GPU but 1.8 ms while kernels run, and a first run's launches loaded each kernel behind the ones before it (winding infer warm:
+   423 kernels, 0.77 s; RTX 5060 Ti). NWC_PRELOAD=0: at the launches, as before. (weak: an mcc without it loads at the launches) */
+extern int __mcuda_load(struct __mcuda_module *m, const char *const *kernels, int n) __attribute__((weak));
+static void preload(jprog *p)
+{
+    static int off = -1;
+    if (off < 0) off = getenv("NWC_PRELOAD") && !strcmp(getenv("NWC_PRELOAD"), "0");
+    if (off || !__mcuda_load || !p->kmod || !p->nk) return;
+    if (!p->plan) plan_gpu(p);
+    const char **nm = malloc(sizeof *nm * 3 * (size_t)p->nk);
+    for (int i = 0, j; i < p->nk; i = j) {
+        int n = 0;
+        for (j = i; j < p->nk && p->kmod[j] == p->kmod[i]; j++) {
+            const glaunch *l = &p->plan[j];
+            if (l->pname) nm[n++] = l->pname;
+            nm[n++] = l->name;
+            if (l->fname) nm[n++] = l->fname;
+        }
+        __mcuda_load(p->kmod[i], nm, n);
+    }
+    free(nm);
+}
 static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *targets, void *const *dstp, int async)
 {
     prof_init();
     const double jf0 = nwc_wall();
     const int jfirst = !p->gruns;
+    if (jfirst) preload(p);
     int reads = 0;
     for (int i = 0; i < p->nroot; i++) reads |= p->root[i].kind == 2;
     const int usable = graphs_on() && !prof && !reads && !p->nograph && p->gruns >= 1;
