@@ -474,7 +474,7 @@ struct nt_wds {
     int *boff;
     pthread_mutex_t mu;
     scache_t *sc;
-    int nsc;
+    int nsc, scap;   /* scap: NWC_WDS_SURF_CACHE surfaces (default 256, villa's) */
     uint64_t clock;
     char **unl, **pse;   /* the train split's unlabelled cubes, pseudo-sheet (cube, sheets) pairs */
     int nunl, npse;
@@ -499,7 +499,9 @@ nt_wds *nt_wds_open(const nt_wds_index *ix, int split, const nt_wds_cfg *cfg)
     for (int s = 0; s < ix->nscroll; s++)
         for (int p = 0; p < ix->scroll[s].npatch; p++)
             for (int a = 0; a < 3; a++) d->blo[d->boff[s] + p][a] = (float)ix->scroll[s].patch[p].lo[a], d->bhi[d->boff[s] + p][a] = (float)ix->scroll[s].patch[p].hi[a];
-    d->sc = calloc(SCACHE, sizeof *d->sc);
+    const char *sce = getenv("NWC_WDS_SURF_CACHE");
+    d->scap = sce && atoi(sce) > 0 ? atoi(sce) : SCACHE;
+    d->sc = calloc((size_t)d->scap, sizeof *d->sc);
     pthread_mutex_init(&d->mu, nullptr);
     if (!split && cfg->unlabeled_manifest && cfg->unlabeled_fraction > 0) d->unl = nt_wds_manifest(cfg->unlabeled_manifest, "path", nullptr, &d->nunl);
     if (!split && cfg->pseudo_manifest && cfg->pseudo_fraction > 0) d->pse = nt_wds_manifest(cfg->pseudo_manifest, "ct_path", "sheets_path", &d->npse);
@@ -531,7 +533,7 @@ static int get_surface(nt_wds *d, const char *path, nt_surf *out)
         nt_surf s;
         if (nt_surf_read(path, &s)) return -1;
         pthread_mutex_lock(&d->mu);
-        if (d->nsc < SCACHE) at = d->nsc++;
+        if (d->nsc < d->scap) at = d->nsc++;
         else {
             at = 0;
             for (int i = 1; i < d->nsc; i++)

@@ -1771,6 +1771,34 @@ static uint64_t mix64(uint64_t z)
     z = (z ^ z >> 30) * 0xbf58476d1ce4e5b9ull, z = (z ^ z >> 27) * 0x94d049bb133111ebull;
     return z ^ z >> 31;
 }
+static void rss_gb(double *rss, double *hwm)   /* the process's resident and peak resident memory (GB) */
+{
+    char l[256];
+    FILE *f = fopen("/proc/self/status", "r");
+    *rss = *hwm = 0;
+    while (f && fgets(l, sizeof l, f))
+        if (!strncmp(l, "VmRSS:", 6)) *rss = atof(l + 6) / 1048576;
+        else if (!strncmp(l, "VmHWM:", 6)) *hwm = atof(l + 6) / 1048576;
+    if (f) fclose(f);
+}
+static volatile int MEMLOG_STOP;
+static void *memlog(void *arg)   /* every minute: the process's memory and the container's (cgroup v2), for a run killed by the OOM */
+{
+    const double t0 = now();
+    (void)arg;
+    while (!MEMLOG_STOP) {
+        double rss, hwm, cur = 0, mx = 0;
+        rss_gb(&rss, &hwm);
+        FILE *f = fopen("/sys/fs/cgroup/memory.current", "r");
+        if (f) { if (fscanf(f, "%lf", &cur) != 1) cur = 0; fclose(f); }
+        f = fopen("/sys/fs/cgroup/memory.max", "r");
+        if (f) { if (fscanf(f, "%lf", &mx) != 1) mx = 0; fclose(f); }
+        printf("[MEM %6.0f s] host RSS %.1f GB (peak %.1f), container %.1f of %.1f GB\n", now() - t0, rss, hwm, cur / 1073741824, mx / 1073741824);
+        fflush(stdout);
+        for (int i = 0; i < 60 && !MEMLOG_STOP; i++) sleep(1);
+    }
+    return nullptr;
+}
 static void *feed_worker(void *arg)
 {
     feed_t *f = arg;
@@ -1992,7 +2020,8 @@ static int fit_main(int argc, char **argv)
     feed_t fd = {.d = dtr, .n = nt_wds_len(dtr), .seed = seed * 1000003u + (uint64_t)step0, .q = 2 * accum + workers};
     fd.ring = calloc((size_t)fd.q, sizeof *fd.ring);
     pthread_mutex_init(&fd.mu, nullptr), pthread_cond_init(&fd.ne, nullptr), pthread_cond_init(&fd.nf, nullptr);
-    pthread_t *th = malloc(sizeof *th * (size_t)workers);
+    pthread_t *th = malloc(sizeof *th * (size_t)workers), mth;
+    pthread_create(&mth, nullptr, memlog, nullptr);
     for (int w = 0; w < workers; w++) pthread_create(&th[w], nullptr, feed_worker, &fd);
 
     const int64_t sched = steps > 1 ? steps : 1, warmup = warm < (sched / 4 > 1 ? sched / 4 : 1) ? warm : (sched / 4 > 1 ? sched / 4 : 1);
@@ -2062,8 +2091,11 @@ static int fit_main(int argc, char **argv)
         t_prog += now() - t, nprog += 2, nst++;
         if (step % log_every == 0 || step == steps) {
             const double dt = now() - t_log;
-            printf("[IT %6lld] loss=%.4f band_normal=%.4f surface=%.4f (%d of %d crops with sheets) |g|=%.3f lr x%.3f | %.2f crops/s, loader stall %.0f %%\n",
-                   (long long)step, sl / nsl, sbn / nsl, nsf ? ssf / nsf : 0.0, nsf, nsl, gnv, sc, crops / dt, 100 * t_stall / fmax(now() - t_wall0, 1e-9));
+            double rss, hwm;
+            rss_gb(&rss, &hwm);
+            printf("[IT %6lld] loss=%.4f band_normal=%.4f surface=%.4f (%d of %d crops with sheets) |g|=%.3f lr x%.3f | %.2f crops/s, loader stall %.0f %%, "
+                   "host RSS %.1f GB (peak %.1f)\n", (long long)step, sl / nsl, sbn / nsl, nsf ? ssf / nsf : 0.0, nsf, nsl, gnv, sc, crops / dt,
+                   100 * t_stall / fmax(now() - t_wall0, 1e-9), rss, hwm);
             fflush(stdout);
             sl = sbn = ssf = 0, nsl = nsf = 0, crops = 0, t_log = now();
         }
@@ -2140,6 +2172,8 @@ static int fit_main(int argc, char **argv)
     pthread_cond_broadcast(&fd.nf);
     pthread_mutex_unlock(&fd.mu);
     for (int w = 0; w < workers; w++) pthread_join(th[w], nullptr);
+    MEMLOG_STOP = 1;
+    pthread_join(mth, nullptr);
     for (int i = 0; i < fd.cnt; i++) nt_wds_item_free(&fd.ring[(fd.head + i) % fd.q]);
     const double wall = now() - t_wall0;
     const char *base = nwck || !strcmp(ckpt, "none") ? nullptr : ckpt;
