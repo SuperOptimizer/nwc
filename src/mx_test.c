@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <cuda_runtime.h>
 #include "jit.h"
 #include "../third_party/ultra/mx.h"
@@ -337,6 +338,61 @@ static int test_qsum_determinism(void)
     return nb != 0;
 }
 NWC_TEST(qsum_determinism);
+
+/* NWC_ACT=mx4 / fp8 alone (NWC_GEMM unset) on a GPU with the block-scaled mma: a conv net's training step runs its convs on it
+   (mxf4 / mxf8 in their description, NWC_KLIST). NWC_ACT without NWC_GEMM once left the convs f32 FMA on operands stored
+   in the format: the full winding net trained at 7.1 s a step on a 5060 Ti against auto's 2.2, and the tests' mx4 mode
+   tested f32 convs */
+static int test_act_mx_convs(void)
+{
+    if (!have_gpu() || !nwc_gpu_has(GPU_MXMMA)) {
+        printf("  skipped: no GPU with the block-scaled mma\n");
+        return NWC_SKIP;
+    }
+    nwc_set_backend(BK_GPU);
+    int bad = 0;
+    for (int f = 0; f < 2; f++) {
+        const char *fmt = f ? "fp8" : "mx4", *want = f ? "mxf8" : "mxf4";
+        char kl[512];
+        snprintf(kl, sizeof kl, "%s/nwc-act-mx-klist-%d-%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid(), f);
+        unlink(kl);
+        setenv("NWC_ACT", fmt, 1), unsetenv("NWC_GEMM"), setenv("NWC_PREC", "f32", 1), setenv("NWC_KLIST", kl, 1);
+        nwc_jit_reset();
+        enum { C = 32, S = 16 };
+        static float x[2 * C * S * S * S];
+        for (int i = 0; i < 2 * C * S * S * S; i++) x[i] = (float)sin(i * 0.37);
+        char nm[2][16];
+        nt w[2];
+        for (int l = 0; l < 2; l++) {
+            snprintf(nm[l], 16, "amx%d_%d", f, l);
+            w[l] = nt_param(nm[l], 5, (int64_t[]){C, C, 3, 3, 3});
+            nt_init_he(w[l], 27 * C, 200 + 2 * f + l);
+        }
+        const int pad[3] = {1, 1, 1};
+        float loss, g[2][C * C * 27];
+        nt_step_begin();
+        nt h = nt_input(NT_F32, 5, (int64_t[]){2, C, S, S, S}, x);
+        for (int l = 0; l < 2; l++) h = nt_relu(nt_conv(h, w[l], nullptr, pad, nullptr, 1));
+        nt ls = nt_mean_all(nt_square(h)), gs[2];
+        nt_grad(ls, 2, w, gs);
+        nt_out(ls, &loss), nt_out(gs[0], g[0]), nt_out(gs[1], g[1]);
+        nt_step_end();
+        int nconv = 0, nmx = 0;
+        FILE *fl = fopen(kl, "r");
+        char line[1024];
+        while (fl && fgets(line, sizeof line, fl))
+            if (strstr(line, "conv") || strstr(line, "dgrad") || strstr(line, "wgrad")) nconv++, nmx += strstr(line, want) != nullptr;
+        if (fl) fclose(fl);
+        unlink(kl);
+        const char *gm = getenv("NWC_GEMM");
+        printf("  NWC_ACT=%s: NWC_GEMM %s, %d conv kernels, %d of them %s; loss %g\n", fmt, gm ? gm : "unset", nconv, nmx, want, loss);
+        bad |= !nmx || !gm || strcmp(gm, "bf16") || !isfinite(loss);
+    }
+    unsetenv("NWC_ACT"), unsetenv("NWC_GEMM"), unsetenv("NWC_KLIST");
+    nwc_jit_reset();
+    return bad;
+}
+NWC_TEST_F(act_mx_convs, NWC_T_QUICK | NWC_T_HW | NWC_T_PLAIN);   /* (it sets NWC_ACT itself; sm_120a: the block-scaled mma) */
 
 /* the fp8 stores encode y itself where they quantized then encoded (enc(q(y)) = enc(y), mx_codec): the same bytes, so the same
    outputs bit for bit, against the kernels with the quantize (nwc_q8_requant); the plain and staged-norm nets, stride 2, a bias,
