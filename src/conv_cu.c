@@ -287,6 +287,15 @@ static void plan(const kern *k, dplan *c)
            channels won 5-15 % in convbench but lost 40 % on ultra's 32 x 32 convs with their fused GN statistics: not taken) */
         if (sm8x() == 2 && !c->mx && !c->sp && c->BM == 16 && c->CK == 16) c->TZ = 2;
         int nw = 8;
+        /* (e4m3 block-scaled 3^3 on sm_120: an mma a quarter of bf16's time left 8 warps of 4 x 8 x 8 voxels at x2.7-3.9 their
+           floor on winding infer 192^3 (RTX 5060 Ti, own SASS). Four warps where the weights are many (Ci > 48 or BM >= 48:
+           64 x 48 15.1 -> 10.1 ms, 65 x 32 14.4 -> 10.2), else 8 z planes (32 x 32 5.8 -> 4.0, 48 x 32 9.7 -> 6.1, staged
+           32 x 32 8.5 -> 7.3); a staged 48 x 48 stays (20.0; 21.8 and 22.2 so). NWC_MX_SHAPE=0: not) */
+        const char *mse = getenv("NWC_MX_SHAPE");
+        if (c->mx == 1 && !c->tp && !c->sp && !c->w4 && KD * KH * KW == 27 && c->O[0] > 1 && nwc_gpu_has(GPU_MXMMA) && !(mse && !strcmp(mse, "0"))) {
+            if (!c->sq && (c->Ci > 48 || c->BM >= 48)) nw = 4;
+            else if (c->BM <= 32) c->TZ = 8;
+        }
         if (c->O[0] == 1) c->TZ = 1, nw = 4 * c->WM;   /* depth 1 (a 2D conv, graph.c nt_conv): no z rows to waste */
         if (dv[6]) c->BM = dv[6];
         if (dv[0]) c->TZ = dv[0];
