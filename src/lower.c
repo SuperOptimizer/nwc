@@ -2294,7 +2294,20 @@ static void find_gpairs(lw *L, int *mat, int nr, nt_node *const *roots)
                 for (int s = 0; s < ns && ok; s++) ok = u->in[k] != seen[s];
             }
         }
-        if (lg) fprintf(stderr, "nwc gpair: node %d of GEMM %d (%lld x %lld): %s\n", i, c, (long long)nwc_numel(y) / y->shape[R - 1], (long long)y->shape[R - 1], ok ? "paired" : "not eligible");
+        if (lg) {
+            int rt = 0, rd = -1;
+            for (int r = 0; r < nr; r++) rt |= roots[r] == y;
+            for (int j = 0; j < n && rd < 0; j++)
+                for (int k = 0; k < L->g.list[j]->nin; k++)
+                    if (L->g.list[j]->in[k] == y && L->g.list[j] != z) {
+                        int inside = 0;
+                        for (int q = 0; q < ns && !inside; q++) inside = seen[q] == L->g.list[j];
+                        if (!inside) rd = j;
+                    }
+            fprintf(stderr, "nwc gpair: node %d of GEMM %d (%lld x %lld): %s (absorb %d ep %d dt %d a0 %lld a4 %lld tiny %d dconv %d sym %d bcast %d root %d other reader %d op %d)\n", i, c,
+                    (long long)nwc_numel(y) / y->shape[R - 1], (long long)y->shape[R - 1], ok ? "paired" : "not eligible", L->absorb[c], L->ep[c], (int)y->dt,
+                    (long long)y->a[0], (long long)y->a[4], mm_tiny(y), dconv_ok(L, y), mm_sym(y), mm_bcast(y->in[0], R), rt, rd, rd >= 0 ? L->g.list[rd]->op : -1);
+        }
         if (!ok) continue;
         L->gp[i] = c + 1, mat[c] = 0;
     }
