@@ -282,7 +282,14 @@ static int jit_vs_ref(int bk)
             const double e = fabs((double)a[k] - b[k]) / (1 + fabs((double)a[k]));
             if (!fp_le(e, worst)) worst = e, at = k;
         }
-        const int ok = n == m && fp_le(worst, fmax(2e-5, 4 * nwc_gemm_eps()));   /* (NWC_GEMM=bf16, NWC_PREC auto: bf16 operands) */
+        /* (a conv whose input NWC_ACT stores MX runs, under NWC_GEMM=bf16 on an fp8-mma GPU, on the block-scaled mma with its weights
+           rounded to e4m3 / e2m1 per 32 input channels (lower.c dconv_one dmx), which the reference keeps f32: conv3d 4.4e-2,
+           conv3d_s 3.1e-2 under NWC_ACT=fp8, 5e-7 with NWC_NO_MXMMA=1) */
+        const char *act = getenv("NWC_ACT"), *nm = getenv("NWC_NO_MXMMA");
+        const int wq = bk == BK_GPU && !strncmp(cases[i].name, "conv", 4) && nwc_gemm_eps() > 0 && act && !(nm && strcmp(nm, "0")) &&
+                       nwc_gpu_has(GPU_F8MMA) && (!strcmp(act, "fp8") || !strcmp(act, "mx4"));
+        const double tol = fmax(fmax(2e-5, 4 * nwc_gemm_eps()), wq ? (!strcmp(act, "fp8") ? 0x1p-3 : 0x1p-1) : 0);
+        const int ok = n == m && fp_le(worst, tol);   /* (NWC_GEMM=bf16, NWC_PREC auto: bf16 operands) */
         printf("  %-14s %s (%lld values, worst relative error %.1e at %lld: %.7g vs %.7g)\n", cases[i].name, ok ? "ok" : "FAIL",
                (long long)n, worst, (long long)at, b[at], a[at]);
         bad |= !ok;

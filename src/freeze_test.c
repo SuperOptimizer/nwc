@@ -163,7 +163,8 @@ static int freeze_train(int kind)
     }
     printf("  frozen training (%s, %s): losses %.6f %.6f %.6f, max rel diff of loss %.1e, of the parameters after 3 steps %.1e\n",
            kind == NT_ADAMW ? "adamw" : "normuon", nwc_backend() == BK_GPU ? "gpu" : "cpu", loss[0], loss[1], loss[2], e, ew);
-    bad |= !(e <= 1e-5) || !(ew <= 1e-5) || !(loss[2] < loss[0]);
+    bad |= !(e <= 1e-5) || !(ew <= 1e-5) || !(loss[2] < loss[0]);   /* (it trains: under fp8 / mx4 too, once the conv's epilogue
+                                                                       stopped reading the loss's scale before it was written) */
     if (bad) printf("  (kept: %s)\n", dir);
     else rmtree(dir);
     for (int i = 0; i < 4; i++) free(want[i]);
