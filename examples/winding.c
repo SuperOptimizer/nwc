@@ -2079,7 +2079,8 @@ static int fit_main(int argc, char **argv)
 
     const int64_t sched = steps > 1 ? steps : 1, warmup = warm < (sched / 4 > 1 ? sched / 4 : 1) ? warm : (sched / 4 > 1 ? sched / 4 : 1);
     double t_stall = 0, t_prep = 0, t_prog = 0, t_ckpt = 0, t_val = 0, t_wall0 = now(), t_log = now();
-    int64_t nprog = 0, nst = 0, crops = 0, nreplan = 0;
+    int64_t nprog = 0, nst = 0, crops = 0, nreplan = 0, nsw = 0, nsame = 0;
+    double t_sw = 0, t_same = 0;   /* the programs' time on a step that switched sheet count (replan, reload) and on one that did not */
 
     int curM = -2;   /* the sheet count of the programs held (a program a count: switching drops them, nwc_jit_reset) */
     double sl = 0, sbn = 0, ssf = 0;
@@ -2095,7 +2096,8 @@ static int fit_main(int argc, char **argv)
             nt_wds_item it;
             feed_pop(&fd, &it, curM);
             t_stall += now() - t, t = now();
-            if (it.M != curM) {
+            const int sw = it.M != curM;
+            if (sw) {
                 if (curM != -2) nwc_jit_reset(), nreplan++;
                 curM = it.M;
             }
@@ -2126,7 +2128,10 @@ static int fit_main(int argc, char **argv)
             FIT_STAGE = "after the step";
             free(pall), free(gall), fitem_free(&x);
             if (fl.gn_f) floss_free(&fl);
-            t_prog += now() - t, nprog++, crops++;
+            const double dtp = now() - t;
+            t_prog += dtp, nprog++, crops++;
+            if (sw) t_sw += dtp, nsw++;
+            else t_same += dtp, nsame++;
             sl += lv, sbn += bv, nsl++;
             if (x.M) ssf += sv, nsf++;
         }
@@ -2251,6 +2256,9 @@ static int fit_main(int argc, char **argv)
                "checkpoints %.0f ms, validation %.0f ms; loader: %lld items, %lld windows rejected, %.0f ms an item on one worker\n",
                (long long)nst, step_ms, dev_ms, (double)nprog / n, 1e3 * t_stall / n, 1e3 * t_prep / n, 1e3 * t_ckpt / n, 1e3 * t_val / n,
                (long long)fd.got, (long long)fd.failed, 1e3 * fd.get_s / fmax((double)(fd.got + fd.failed), 1));
+        printf("winding fit: %lld program switches (%lld at a training item's new sheet count): such a step's programs %.0f ms, a step on the held "
+               "program's %.0f ms (%lld steps)\n", (long long)nreplan, (long long)nsw, nsw ? 1e3 * t_sw / (double)nsw : 0.0,
+               nsame ? 1e3 * t_same / (double)nsame : 0.0, (long long)nsame);
         nwc_remark_ms("run", 2, "fit-loader-stall", 1e3 * t_stall / n, "more --workers (each item ~2-4 s on one core), or a faster nt_wds_get",
                       "winding fit: %.1f ms a step waiting for the loader's items (%d workers, %.0f ms an item)", 1e3 * t_stall / n, workers,
                       1e3 * fd.get_s / fmax((double)(fd.got + fd.failed), 1));
