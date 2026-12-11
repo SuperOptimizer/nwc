@@ -440,7 +440,7 @@ static int gsplit_grad_case(double tol)
     printf("  bf16 MLP gradients, gate backward in fc2's epilogue: max error / scale %.1e (from the unsplit run's %.1e), %d kernels (%d unsplit) %s\n", err / mx, du / mx, nk[0], nk[1], ok ? "ok" : "FAIL");
     return !ok;
 }
-/* f32 operands staged by cp.async (emit.c gemm_direct) under every schedule (NWC_GEMM_CAND): on a 64 x 128 tile A's f32 tile
+/* f32 operands staged by cp.async (emit.c gemm_direct, NWC_GEMM_CPASYNC=f32) under every schedule (NWC_GEMM_CAND): on a 64 x 128 tile A's f32 tile
    and B's transposed one pass the 48 KB of static shared memory, so B goes through registers in bf16, its array then B's bf16
    shape, not the f32 direct one (winding train's 13829 x 480 x 3456 wrote 67 KB into a 34 KB array: Xid 13 on the RTX 5060 Ti;
    no test's heuristic tile reached it). Against the reference: bf16 operands, 4.5e-2 of the scale at K = 64 in every staging */
@@ -450,7 +450,7 @@ static int cpa_cand_case(double tol)
     static float a[M * K], bm[K * N], ref[M * N], o[M * N];
     for (int i = 0; i < M * K; i++) a[i] = (float)sin(i * 0.731);
     for (int i = 0; i < K * N; i++) bm[i] = (float)cos(i * 0.377);
-    setenv("NWC_GEMM", "bf16", 1);
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_GEMM_CPASYNC", "f32", 1);
     double worst = 0;
     int bad = 0;
     for (int f = -1; f < 64; f++) {
@@ -469,7 +469,7 @@ static int cpa_cand_case(double tol)
         worst = fmax(worst, err / mx);
         if (!fp_le(err, tol * mx)) printf("  FAIL candidate %d: max error / scale %.1e\n", f, err / mx), bad++;
     }
-    unsetenv("NWC_GEMM_CAND"), unsetenv("NWC_GEMM");
+    unsetenv("NWC_GEMM_CAND"), unsetenv("NWC_GEMM"), unsetenv("NWC_GEMM_CPASYNC");
     nwc_set_backend(BK_CPU);
     printf("  bf16 GEMM of f32 operands under every schedule: worst max error / scale %.1e %s\n", worst, bad ? "FAIL" : "ok");
     return bad != 0;
