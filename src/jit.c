@@ -1968,7 +1968,7 @@ static const char *kc_fin(const char *name)   /* <name>_f, interned */
     snprintf(b, sizeof b, "%s_f", name);
     return kc_intern(b);
 }
-static const char *kc_pre(const char *name)   /* <name>_p likewise (a kernel before it) */
+static const char *kc_pre(const char *name)   /* <name>_p, interned (a kernel before it) */
 {
     char b[48];
     snprintf(b, sizeof b, "%s_p", name);
@@ -2509,6 +2509,12 @@ static void plan_gpu(jprog *p)
                 l->fgrid[0] = (unsigned)((k->gb * k->gm * k->gn + 255) / 256), l->fgrid[1] = l->fgrid[2] = 1;
                 l->fblock[0] = 256, l->fblock[1] = l->fblock[2] = 1;
             } else if (p->cfg[i].split > 1) l->zero = k->out;
+            if (nwc_gemm_pre(k)) {   /* (its operands rounded once: emit.c emit_cu_gemm_pre) */
+                char b[24];
+                snprintf(b, sizeof b, "k%d_p", i);
+                l->pname = p->kn ? kc_pre(p->kn[i]) : strdup(b);
+                nwc_gemm_pre_grid(k, l->pgrid, l->pblock);
+            }
             work = 0;
         } else if (k->kind == K_ATTN && (nwc_attn_tc(k) || nwc_attn_simt(k))) {
             nwc_attn_grid(k, l->grid, l->block, &l->shm);
@@ -2568,7 +2574,7 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
     const kern *k = &p->k[i];   /* (then its sizes: emit.c lift_on) */
     if (l->ns + k->npv > 512) nwc_fail("launch %s: %d arguments", l->name, l->ns + k->npv);
     for (int j = 0; j < k->npv; j++) args[l->ns + j] = (void *)&k->pv[j];
-    if (l->pname) {   /* (its preparation: attn_cu.c attn_prep) */
+    if (l->pname) {   /* (its preparation: emit.c emit_cu_gemm_pre, attn_cu.c attn_prep) */
         const int e0 = __mcuda_launch(p->kmod[i], l->pname, l->pgrid, l->pblock, 0, stream, args);
         if (e0) nwc_fail("launch %s: CUDA error %d (%s)", l->pname, e0, cudaGetErrorString((cudaError_t)e0));
     }

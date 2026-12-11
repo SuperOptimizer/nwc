@@ -265,7 +265,9 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
         const double a = fabs((double)o[0][i] - o[1][i]), b = fabs((double)o[0][i] - o[2][i]);
         e1 = a > e1 || a != a ? a : e1, e2 = b > e2 ? b : e2;
     }
-    const int ok = e1 <= (gn ? 1e-2 : 1e-4) * mx && e2 <= 0.3 * mx && e2 > 0;
+    /* (the emulation 3-5e-2 from f32 at fp8, 1-2e-1 at mx4; bf16 operands, the wgrad not on the block-scaled mma, about 4e-3:
+       65fdf56 read the conv geometry as int64, every wgrad ran bf16 and this passed against itself) */
+    const int ok = e1 <= (gn ? 1e-2 : 1e-4) * mx && e2 <= 0.3 * mx && e2 > 1e-2 * mx;
     printf("  wgrad %s%s%s %dx%d %dx%dx%dx%d: gpu against the emulation %.1e, the emulation against f32 %.1e%s\n", fmt, sr ? "+sr" : "", gn ? " gn" : "", Ci, Co,
            N, D, H, W, e1 / mx, e2 / mx, ok ? "" : " FAIL");
     for (int c = 0; c < 3; c++) free(o[c]);

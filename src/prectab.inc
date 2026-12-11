@@ -27,6 +27,13 @@
        training bf16 321 ms, mx4 312 (deviation 1.8, over); inference bf16 121 ms, fp8 109 (25x), mx4 103 (89x), both over */
     "winding train de6c32e5e0ccdd38 313 fbfbfbfbffbfbfbfbffbfbfbfbffbfbbbbbbbbbbbfbffbfbfbfbffbffbffbfbffbffbffbfbfbffbffbffbfbfbffbffbffbfbffbffbfbffbfbffbffbffbfbfbffbffbfbffbffbfbfbffbffbfbbbbbbbbbbbbbbbbbbbbbbbbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
     "winding infer bbdbc39680fc0bf6 237 fbfbfbfbffbfbfbfbffbfbfbfbffbfbbbbbbbbbbbfbffbfbfbfbffbffbffbfbffbffbffbfbfbffbffbffbfbfbffbffbffbfbffbffbfbffbfbffbffbffbfbfbffbffbfbffbffbfbfbffbffbfbbbbbbbbbbbbbbbbbbbbbbbbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfb",
+    /* dinovol and dinovol_vit (RTX 5060 Ti, mcc 6465f26): the bf16 baseline. Training at mx4 is within the bound (dinovol 1.4e-4,
+       dinovol_vit 2.9e-4) but slower than bf16 (411 against 373 ms, 702 against 683): these nets are GEMM-bound and their GEMMs
+       are not sites yet. dinovol inference: fp8 storage with bf16 weights passes (0.196) but 117 against 112 ms */
+    "dinovol infer 68ff6fbdefa1c03d 72 fbfbffbffffbffbffbffbffffbffbffbffbffffbffbffbbbbbbbbbbbfbffbffbfbfbfbfb @a30eb6911fe35ea3",
+    "dinovol train b817c6c86cb29397 107 fbfbffbffffbffbffbffbffffbffbffbffbffffbffbffbbbbbbbbbbbfbffbffbfbfbfbfbfffffffffffffffffffffffffffffffffff @a30eb6911fe35ea3",
+    "dinovol_vit infer 31cc6ca9cc5d7401 75 fbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbb @a30eb6911fe35ea3",
+    "dinovol_vit train 3c71d5a1eeb67535 77 fbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbbff @a30eb6911fe35ea3",
     /* RTX 5060 Ti (forlindesk2, 2026-12-10, mcc 23fe540): the training choices 9% faster than bf16 alone there; inference bf16 */
     "ift3 infer 0ac6aac92225845f 89 fbffbffffbffbffffbffbffffbffbffffbffbffffbffbfffbfbfbffbffbffbffbffbffbffbffbffbffbffbffb @a30eb6911fe35ea3",
     "ift3 train e8a1e8670b5b140e 140 444444444444444444444444444444444444444444444444444444444444444444444444444444444444444fb444444444444444444444444444444444444444444444444444 @a30eb6911fe35ea3",

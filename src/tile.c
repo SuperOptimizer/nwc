@@ -153,7 +153,7 @@ static const double *cvals(actx *c, nt_node *t)
 }
 
 /* a constant operand seen through one expand: its values and their strides over t's shape */
-static const double *cexp(actx *c, nt_node *t, int64_t *st)
+static const double *cexpd(actx *c, nt_node *t, int64_t *st)
 {
     nt_node *s = t->op == OP_EXPAND ? t->in[0] : t;
     int64_t ss[NT_MAXDIM];
@@ -266,11 +266,11 @@ static void analyse_node(actx *c, ninfo *f)
     }
     case OP_MATMUL: {
         f->v = nalloc(n);
-        const nt_node *a = t->in[0], *b = t->in[1];
+        const nt_node *a = t->in[0];
         const int r = t->rank;
         const int64_t M = t->shape[r - 2], N = t->shape[r - 1], K = a->shape[r - 1], nb = n / (M * N);
         int64_t sa[NT_MAXDIM], sb[NT_MAXDIM];
-        const double *ca = A ? nullptr : cexp(c, t->in[0], sa), *cb = B ? nullptr : cexp(c, t->in[1], sb);
+        const double *ca = A ? nullptr : cexpd(c, t->in[0], sa), *cb = B ? nullptr : cexpd(c, t->in[1], sb);
         int64_t bidx[NT_MAXDIM] = {0};
         for (int64_t bi = 0; bi < nb; bi++) {
             int64_t oa = 0, ob = 0;

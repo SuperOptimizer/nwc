@@ -786,8 +786,10 @@ nt nt_scatter_add(nt idx, nt val, int64_t n)
    NWC_GEMM_SITES=1 makes them sites before (development) */
 int nwc_gemm_mx_ok(void)
 {
-    const char *e = getenv("NWC_GEMM_SITES");
-    return e && !strcmp(e, "1");
+    /* (emit.c's block-scaled GEMM: sm_120a's mma, the bf16 GEMMs; NWC_GEMM_SITES=0 none) */
+    const char *e = getenv("NWC_GEMM_SITES"), *gm = getenv("NWC_GEMM");
+    if (e) return !strcmp(e, "1");
+    return nwc_backend() == BK_GPU && gm && !strcmp(gm, "bf16") && nwc_gpu_has(GPU_MXMMA);
 }
 static int mm_f32;   /* nt_matmul_f32: the node's a[0] (lower.c: an f32 GEMM whatever NWC_GEMM says) */
 nt nt_matmul(nt a, nt b)
@@ -1039,7 +1041,7 @@ nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w)
    nearest (conv_cu.c emit_wgq_*). Where the GPU runs it (NWC_GEMM=bf16, sm_120a); the reference emulates it (ref.c wg_mx) on
    the GPU's graphs, or anywhere under NWC_WG_MX=1 (the tests); NWC_WG_MX=0: off. Returns the format (0: none) */
 /* (a weight gradient of these conv geometry, weight shape ws, input x, gradient g: 1 where it may run on the block-scaled mma) */
-static int wg_mx_ok(const int64_t *cv, const int64_t *ws, const nt_node *x, const nt_node *g)
+static int wg_mx_ok(const int *cv, const int64_t *ws, const nt_node *x, const nt_node *g)
 {
     const char *m = getenv("NWC_WG_MX"), *gm = getenv("NWC_GEMM"), *nd = getenv("NWC_NO_DCONV");
     if ((m && !strcmp(m, "0")) || cv[10] != 3 || cv[9] != 1 || x->rank != 5) return 0;

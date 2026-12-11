@@ -1732,7 +1732,7 @@ int main(int argc, char **argv)
             nt ps[1024];
             int n = 0;
             for (int i = 0; i < NPS; i++)
-                if (PS[i].g == g && trainable(PS[i].name)) ps[n++] = PS[i].p;
+                if ((int)PS[i].g == g && trainable(PS[i].name)) ps[n++] = PS[i].p;
             nt_opt_init(&opt[g], NT_ADAMW, n, ps);
             opt[g].lr = GROUP_LR[g] * lr_scale, opt[g].wd = 1e-4, opt[g].beta1 = 0.9, opt[g].beta2 = 0.999, opt[g].eps = 1e-8;
             nopt++;
