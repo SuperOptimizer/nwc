@@ -24,14 +24,15 @@
        faster (492 against 495 ms) and lost the loss trajectory (step 32: 1.44 against f32's 0.83, bf16's 0.82). Inference: fp8
        deviates 25x bf16's 8.2e-3, mx4 88x; post-norm fp8 passes (4.2e-2) but is 1.2% faster (the backbone's GEMMs are
        not sites: there is no block-scaled GEMM). Again at mcc 6465f26 with the attention sites counted (new signatures):
-       training bf16 321 ms, mx4 312 (deviation 1.8, over); inference bf16 121 ms, fp8 109 (25x), mx4 103 (89x), both over */
-    "winding train de6c32e5e0ccdd38 313 fbfbfbfbffbfbfbfbffbfbfbfbffbfbbbbbbbbbbbfbffbfbfbfbffbffbffbfbffbffbffbfbfbffbffbffbfbfbffbffbffbfbffbffbfbffbfbffbffbffbfbfbffbffbfbffbffbfbfbffbffbfbbbbbbbbbbbbbbbbbbbbbbbbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+       training bf16 321 ms, mx4 312 (deviation 1.8, over); inference bf16 121 ms, fp8 109 (25x), mx4 103 (89x), both over.
+       Training again (mcc 061c092, the block-scaled wgrad firing, a new signature): bf16 329 ms, mx4 297 (deviation 1.8, over) */
+    "winding train 0524d60dbe1f6a56 313 fbfbfbfbffbfbfbfbffbfbfbfbffbfbbbbbbbbbbbfbffbfbfbfbffbffbffbfbffbffbffbfbfbffbffbffbfbfbffbffbffbfbffbffbfbffbfbffbffbffbfbfbffbffbfbffbffbfbfbffbffbfbbbbbbbbbbbbbbbbbbbbbbbbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
     "winding infer bbdbc39680fc0bf6 237 fbfbfbfbffbfbfbfbffbfbfbfbffbfbbbbbbbbbbbfbffbfbfbfbffbffbffbfbffbffbffbfbfbffbffbffbfbfbffbffbffbfbffbffbfbffbfbffbffbffbfbfbffbffbfbffbffbfbfbffbffbfbbbbbbbbbbbbbbbbbbbbbbbbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfbfbfbfbffbffbfbfbfbfb",
-    /* dinovol and dinovol_vit (RTX 5060 Ti, mcc 6465f26): the bf16 baseline. Training at mx4 is within the bound (dinovol 1.4e-4,
-       dinovol_vit 2.9e-4) but slower than bf16 (411 against 373 ms, 702 against 683): these nets are GEMM-bound and their GEMMs
-       are not sites yet. dinovol inference: fp8 storage with bf16 weights passes (0.196) but 117 against 112 ms */
+    /* dinovol and dinovol_vit (RTX 5060 Ti): dinovol's training mx4 throughout (mcc 061c092, the block-scaled wgrad firing
+       again: 363 against bf16's 408 ms, x1.12, within the bound); dinovol_vit's training the bf16 baseline (mx4 within the
+       bound, 2.9e-4, but 702 against 683 ms: GEMM-bound, its GEMMs not yet searched). dinovol inference: fp8 storage with bf16 weights passes (0.196) but 117 against 112 ms */
     "dinovol infer 68ff6fbdefa1c03d 72 fbfbffbffffbffbffbffbffffbffbffbffbffffbffbffbbbbbbbbbbbfbffbffbfbfbfbfb @a30eb6911fe35ea3",
-    "dinovol train b817c6c86cb29397 107 fbfbffbffffbffbffbffbffffbffbffbffbffffbffbffbbbbbbbbbbbfbffbffbfbfbfbfbfffffffffffffffffffffffffffffffffff @a30eb6911fe35ea3",
+    "dinovol train 1b8b4eddfa0a67a6 107 44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444 @a30eb6911fe35ea3",
     "dinovol_vit infer 31cc6ca9cc5d7401 75 fbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbb @a30eb6911fe35ea3",
     "dinovol_vit train 3c71d5a1eeb67535 77 fbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbbff @a30eb6911fe35ea3",
     /* RTX 5060 Ti (forlindesk2, 2026-12-10, mcc 23fe540): the training choices 9% faster than bf16 alone there; inference bf16 */
