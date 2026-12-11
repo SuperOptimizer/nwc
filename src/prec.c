@@ -983,6 +983,16 @@ static char *auto_choice(int nr, nt_node *const *roots, const int *kinds, nt_nod
     const uint64_t sig = last_sig = signature(nr, roots, kinds);
     char who[96] = "rules";
     char *as = tab_find(sig, ns, who, sizeof who);
+    if (!as) {   /* (a line from before the GEMMs were sites, nwc_gemm_mx_ok: its choice for the other sites, the GEMMs bf16) */
+        int ng = 0;
+        for (int i = 0; i < ns; i++) ng += !(S[i].t && S[i].t->op == OP_MATMUL);
+        char *a0 = ng < ns ? tab_find(sig, ng, who, sizeof who) : nullptr;
+        if (a0) {
+            as = malloc((size_t)ns + 1);
+            for (int i = 0, j = 0; i < ns; i++) as[i] = S[i].t && S[i].t->op == OP_MATMUL ? 'b' : a0[j++];
+            as[ns] = 0, free(a0);
+        }
+    }
     if (as && nt_devices() <= 1) {
         char knobs[160];
         knobs_of(knobs, sizeof knobs);
