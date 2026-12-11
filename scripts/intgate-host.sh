@@ -152,6 +152,8 @@ ref)
 cpu)
     # (a second compiler's diagnostics first, scripts/lint.sh: a C23 constraint mcc misses fails the job)
     MCC=$NWC_MCC sh scripts/lint.sh > "$O/lint.log" 2>&1 || { tail -20 "$O/lint.log"; echo "cpu: lint failed ($O/lint.log)"; exit 1; }
+    # (an incremental build is a clean one: a header, another mcc or other flags rebuild what they touch; scripts/mkcheck.sh)
+    sh scripts/mkcheck.sh "$NWC_MCC" > "$O/mkcheck.log" 2>&1 || { cat "$O/mkcheck.log"; echo "RESULT FAIL $(head -1 "$O/mkcheck.log")"; exit 1; }
     # (half the cores: the cpu host shares the machine with gpu0's suites, 8 tests at once each, and a gate's critical path is
     # gpu0's: with -j 32 here and microc's make test at 32 alongside, gpu0's def suite took 645 test-seconds against ~270)
     MCUDA_BACKEND=cpu NWC_BACKEND=cpu NWC_TEST_J=${NWC_TEST_J_CPUHOST:-$(( ($(nproc) + 1) / 2 ))} timeout 3600 build/nwc test > "$O/t-cpu.log" 2>&1
