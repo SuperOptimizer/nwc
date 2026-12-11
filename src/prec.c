@@ -583,8 +583,9 @@ static int64_t numel(const nt_node *t)
    the site through movement and elementwise ops (a staged operand counts as its conv), as many as the convs, GEMMs and
    attentions so reached or more. Such a reduction
    decodes a low-precision site one element at a time (13x its memory floor at fp8 on reader-v3's 2.5M-voxel stem, plus the
-   quantise kernel: that level 19% slower at fp8 though its conv ran faster), so the search's candidates store it no lower
-   than bf16 (their format where that is bf16 or f32; NWC_PREC_MAPRED=0: not).
+   quantise kernel: that level 19% slower at fp8 though its conv ran faster). bf16 there is no cure: that site alone at bf16
+   ran 38% slower than auto (722 against 523 ms in kernels), the level at fp8 without it 3% (539). So the search's candidates
+   keep such a site f32, auto's inference format and the baseline's (NWC_PREC_MAPRED=0: not).
    A norm's statistics (output a value per channel or group) are no such reduction. Returns the sites kept. */
 static int map_read(const site *S, int ns, char *keep)
 {
@@ -651,8 +652,8 @@ void nwc_prec_cands(const site *S, int ns, const char *head, char *cand[NWC_PREC
             const int l = lvl(s->p) < cap ? lvl(s->p) : cap;
             cand[c][i] = (s->kind == S_SACT || s->kind == S_SGRAD) && l == 1 ? 'f' : lvc[l];
         }
-    for (int i = 0; i < ns; i++)   /* (read by map-sized reductions: never below bf16, the candidate's format otherwise) */
-        if (mr[i] && lvl(cand[c][i]) > 1) cand[c][i] = S[i].kind == S_SACT || S[i].kind == S_SGRAD ? 'f' : 'b';
+    for (int i = 0; i < ns; i++)   /* (read by map-sized reductions: the baseline's f32, auto's inference format) */
+        if (mr[i]) cand[c][i] = 'f';
     }
     free(mr);
 }
@@ -788,7 +789,7 @@ static void refine_groups(trial *T, const site *S, int ns, const char *head, dou
     char (*reg)[96] = malloc((size_t)ns * sizeof *reg), last[96] = "";
     int64_t *gv = calloc((size_t)ns, sizeof *gv), *gvox = calloc((size_t)ns, sizeof *gvox), tot = 0;
     char *mr = malloc((size_t)ns + 1);
-    map_read(S, ns, mr);   /* (read by map-sized reductions: not taken to fp8 / mx4) */
+    map_read(S, ns, mr);   /* (read by map-sized reductions: kept f32) */
     for (int i = 0; i < ns; i++) {
         g[i] = -1;
         const int64_t v = site_vox(&S[i]);
@@ -1349,7 +1350,7 @@ static char *site_set(int nr, nt_node *const *roots, const int *kinds, const sit
     }
     char *mr = malloc((size_t)ns + 1);
     if (d) map_read(S, ns, mr);
-    for (int i = 0; d && i < ns; i++)   /* (mapred: read by map-sized reductions, no lower than bf16 in the search) */
+    for (int i = 0; d && i < ns; i++)   /* (mapred: read by map-sized reductions, kept f32 by the search) */
         fprintf(d, "%d %s %c %lld%s%s %s\n", i, skn[S[i].kind], o[i], (long long)site_vox(&S[i]), head[i] ? " head" : "", mr[i] ? " mapred" : "",
                 S[i].t ? site_op(&S[i], op, sizeof op) : "-");
     if (d) fclose(d);
