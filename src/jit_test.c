@@ -284,6 +284,13 @@ static int test_jit_tensorcore(void)
 {
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
     int r = tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2);
+    if (nwc_gpu_has(GPU_MXMMA)) {   /* the e4m3 block-scaled GEMM (NWC_GEMM_MX=8): 3 mantissa bits, 2^-4 an operand */
+        setenv("NWC_GEMM_MX", "8", 1);
+        r |= tc_case("bf16", 1.3e-1);
+        setenv("NWC_GEMM_MX", "4", 1);   /* e2m1: 1 mantissa bit */
+        r |= tc_case("bf16", 5e-1);
+        unsetenv("NWC_GEMM_MX");
+    }
     if (nwc_gpu_has(GPU_TC5)) {   /* sm_100a / sm_103a: the bf16 GEMMs on tcgen05 alone */
         setenv("NWC_TC5", "1", 1);
         r |= tc_case("bf16", 1.5e-2);

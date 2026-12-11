@@ -591,7 +591,9 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         sb(b, "            const int64_t p = (ok ? pos0 + pl : %s) * %s + blk;\n", num('l', np - 1), num('l', nb));
         unravel_vars(b, k, 0, r, k->shape, "p", 12);
         emit_level(b, &L, 1, 12);
-        sb(b, "            #pragma unroll\n            for (int c = threadIdx.x >> 5; c < %d; c += 8) {\n                const int64_t v%d = c;\n", bw, r);
+        sb(b, "            #pragma unroll\n            for (int i = 0; i < %d; i++) {\n                const int c = (int)(threadIdx.x >> 5) + 8 * i;\n", (bw + 7) / 8);
+        if (bw % 8) sb(b, "                if (c >= %d) break;\n", bw);
+        sb(b, "                const int64_t v%d = c;\n", r);
         emit_level(b, &L, 2, 16);
         sb(b, "                qt[c * 33 + pl] = ok ? t%d : 0.0f;\n            }\n        }\n        __syncthreads();\n", k->root);
     } else {
@@ -1015,6 +1017,15 @@ static void loads_of(const kern *k, int e, int *ls, int *n, int cap, int depth)
                        x->k == X_BIN || x->k == X_SEL ? x->b : -1, x->k == X_SEL ? x->c : -1};
     for (int i = 0; i < 3; i++) loads_of(k, ch[i], ls, n, cap, depth + 1);
 }
+/* (also where some large operands are read along the output, if at least as many are contiguous along another axis: a
+   group norm of a channels-last conv output plus a row-major residual, written row-major - the channels-last loads
+   coalesce through the tile, the row-major ones hit L1 across it. NWC_TMAP_MIX=0: not) */
+static int tmap_mix(void)
+{
+    static int v = -1;
+    if (v < 0) v = !getenv("NWC_TMAP_MIX") || atoi(getenv("NWC_TMAP_MIX"));
+    return v;
+}
 int nwc_cu_tmap(const kern *k, int *vo, int *vi)
 {
     static int off = -1;
@@ -1029,7 +1040,7 @@ int nwc_cu_tmap(const kern *k, int *vo, int *vi)
     if (o < 0 || k->shape[o] < 8) return 0;
     /* the strides of each large operand (a quarter of the output or more) at the middle of the domain (selects such as a
        concat's pick their operand there, not at the origin) */
-    int ls[64], nl = 0, cnt[NT_MAXDIM] = {0};
+    int ls[64], nl = 0, cnt[NT_MAXDIM] = {0}, co = 0;
     loads_of(k, k->root, ls, &nl, 64, 0);
     int64_t v[2 * NT_MAXDIM + 4] = {0};
     for (int d = 0; d < k->rank; d++) v[d] = k->shape[d] / 2;
@@ -1040,7 +1051,11 @@ int nwc_cu_tmap(const kern *k, int *vo, int *vi)
         v[o]++;
         const int64_t so = nwc_ieval(&k->p, x->b, v) - i0;
         v[o]--;
-        if (so == 1) return 0;   /* read along the output already */
+        if (so == 1) {   /* read along the output already */
+            if (!tmap_mix()) return 0;
+            co++;
+            continue;
+        }
         for (int d = 0; d < k->rank; d++) {
             if (d == o || k->shape[d] < 8) continue;
             v[d]++;
@@ -1052,7 +1067,7 @@ int nwc_cu_tmap(const kern *k, int *vo, int *vi)
     int bi = -1;
     for (int d = 0; d < k->rank; d++)
         if (cnt[d] && (bi < 0 || cnt[d] > cnt[bi])) bi = d;
-    if (bi < 0) return 0;
+    if (bi < 0 || cnt[bi] < co) return 0;
     *vo = o, *vi = bi;
     return 1;
 }
@@ -1116,8 +1131,9 @@ static void chred_vars(const kern *k, int64_t q, int64_t *v)
     if (k->rperm) q = q % k->rperm * (k->red[0] / k->rperm) + q / k->rperm;
     for (int d = k->nred - 1; d >= 0; d--) v[k->rank + d] = q % k->red[d], q /= k->red[d];
 }
-static int64_t chred_lin(const kern *k, int ix)
+static int64_t chred_lin(const kern *k, int ix, int *inv)
 {
+    *inv = 0;
     const int64_t T = prod(k->shape, 0, k->rank), G = k->rperm ? k->rperm : 1, NS = prod(k->red, 0, k->nred) / G, R = k->red[k->nred - 1];
     if (NS < 4) return 0;
     const int64_t ss[] = {1, 2, R - 1, R, R + 1, NS / 2 + 3, NS - 1};
@@ -1134,10 +1150,11 @@ static int64_t chred_lin(const kern *k, int ix)
                 if (ss[j] < 1 || ss[j] >= NS) continue;
                 chred_vars(k, ss[j] * G + f, v);
                 const int64_t d = nwc_ieval(&k->p, ix, v) - i0;
-                if (!S && j == 0) S = d;
-                if (!S || d != ss[j] * S) return 0;
+                if (j == 0 && oi == 0 && fi == 0) S = d;
+                if (d != ss[j] * S) return 0;
             }
         }
+    *inv = S == 0;
     return S;
 }
 int nwc_cu_chred(const jprog *p, const kern *k)
@@ -1364,18 +1381,34 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             int ls[64], nl = 0;
             if (!(le && !strcmp(le, "0"))) loads_of(k, k->root, ls, &nl, 64, 0);
             for (int r = 1; r < NR; r++) loads_of(k, roots[r], ls, &nl, 64, 0);
-            for (int i = 0; i < nl && nlin < 8; i++) {
+            for (int i = 0; i < nl && nlin < 8; i++) {   /* (lin: 8 at most) */
                 const xn *x = &k->p.x[ls[i]];
                 if (L.lvl[ls[i]] != 2 || x->ty != TY_F) continue;
-                const int64_t S = chred_lin(k, x->b);
-                if (!S) continue;
-                sb(b, "        int64_t lb%d;\n        {\n            const int64_t q = f;\n", nlin);
+                int inv;
+                const int64_t S = chred_lin(k, x->b, &inv);
+                if (!S && !inv) continue;
+                /* (32-bit where the slot and the steps fit: 64-bit products cost the loop more than the unravelling saved) */
+                const int w32 = p->slot[x->a].numel < (1ll << 31) && (R / F + 1) * (S < 0 ? -S : S) < (1ll << 31);
+                sb(b, "        %s lb%d;\n        {\n            const int64_t q = f;\n", w32 ? "int" : "int64_t", nlin);
                 if (k->rperm) sb(b, "            const int64_t qp = (int64_t)%s * %s + (int64_t)%s;\n", umod("(unsigned)q", k->rperm), num('l', k->red[0] / k->rperm),
                                  udiv("(unsigned)q", k->rperm));
                 unravel_vars(b, k, k->rank, k->rank + k->nred, k->red, k->rperm ? "qp" : "q", 12);
                 char *t = nwc_cu_sub(k, x->b, 12);
-                sb(b, "%s            lb%d = t%d;\n        }\n", t, nlin, x->b);
+                sb(b, "%s            lb%d = (%s)t%d;\n        }\n", t, nlin, w32 ? "int" : "int64_t", x->b);
                 free(t);
+                if (inv) {   /* (the same element every step, a channel's parameter: loaded once) */
+                    sbuf lt = {0};
+                    load(&lt, p, x->a, x->b);
+                    char ti[24], *h;
+                    snprintf(ti, sizeof ti, "t%d", x->b);
+                    h = strstr(lt.s, ti);
+                    if (h) sb(b, "        const float lv%d = %.*slb%d%s;\n", nlin, (int)(h - lt.s), lt.s, nlin, h + strlen(ti));
+                    free(lt.s);
+                    if (!h) continue;
+                    snprintf(lint[nlin], sizeof lint[nlin], "lv%d", nlin);
+                    xov_n[nlin] = ls[i], xov_t[nlin] = lint[nlin], nlin++;
+                    continue;
+                }
                 sbuf lt = {0};
                 load(&lt, p, x->a, x->b);
                 char ti[24], *h;
@@ -1383,7 +1416,7 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
                 if (!(h = strstr(lt.s, ti))) snprintf(ti, sizeof ti, "t%d]", x->b), h = strstr(lt.s, ti);
                 if (!h) snprintf(ti, sizeof ti, "t%d)", x->b), h = strstr(lt.s, ti);
                 if (!h) { free(lt.s); continue; }
-                snprintf(lint[nlin], sizeof lint[nlin], "%.*s(lb%d + s * %s)%s", (int)(h - lt.s), lt.s, nlin, num('l', S), h + strlen(ti) - 1);
+                snprintf(lint[nlin], sizeof lint[nlin], w32 ? "%.*s(lb%d + (int)s * %s)%s" : "%.*s(lb%d + s * %s)%s", (int)(h - lt.s), lt.s, nlin, num(w32 ? 'i' : 'l', S), h + strlen(ti) - 1);
                 free(lt.s);
                 xov_n[nlin] = ls[i], xov_t[nlin] = lint[nlin], nlin++;
             }
@@ -1672,13 +1705,92 @@ static void mark_reach(const kern *k, int e, char *u)
     default: break;
     }
 }
+/* ... reaching from e, not through the edge from node s to its child ch */
+static void mark_reach_cut(const kern *k, int e, char *u, int s, int ch)
+{
+    if (e < 0 || u[e]) return;
+    u[e] = 1;
+    const xn *x = &k->p.x[e];
+    int c[3] = {-1, -1, -1};
+    switch (x->k) {
+    case X_LOAD: case X_RAND: c[0] = x->b; break;
+    case X_UN: case X_CAST: case X_QUANT: c[0] = x->a; break;
+    case X_BIN: c[0] = x->a, c[1] = x->b; break;
+    case X_SEL: c[0] = x->a, c[1] = x->b, c[2] = x->c; break;
+    default: break;
+    }
+    for (int i = 0; i < 3; i++)
+        if (!(e == s && c[i] == ch)) mark_reach_cut(k, c[i], u, s, ch);
+}
+/* lazy selects: an arm's statements no other use needs (own[e] = 2 * select + arm + 1, the innermost) emitted in a branch of
+   their own, so only the taken arm loads (a decoder's concat staged by a conv evaluated its three pieces' loads, a GroupNorm and
+   a SiLU at every channel). NWC_LAZY_SEL=0: every statement, selects as ?: */
+static int lazy_sel(void)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_LAZY_SEL") && !strcmp(getenv("NWC_LAZY_SEL"), "0"));
+    return on;
+}
+static void emit_owned(sbuf *b, const kern *k, const char *u, const int *own, int key, int ind)
+{
+    for (int e = 0; e < k->p.n; e++) {
+        if (!u[e] || own[e] != key) continue;
+        const xn *x = &k->p.x[e];
+        int lz = 0;
+        for (int e2 = 0; x->k == X_SEL && e2 < e && !lz; e2++) lz = u[e2] && (own[e2] == 2 * e + 1 || own[e2] == 2 * e + 2);
+        if (!lz) {
+            stmt(b, k, e, ind);
+            continue;
+        }
+        sb(b, "%*s%s t%d;\n%*sif (t%d) {\n", ind, "", x->ty == TY_F ? "float" : x->lo >= INT32_MIN && x->hi <= INT32_MAX ? "int" : "int64_t", e, ind, "", x->a);
+        emit_owned(b, k, u, own, 2 * e + 1, ind + 4);
+        sb(b, "%*s    t%d = t%d;\n%*s} else {\n", ind, "", e, x->b, ind, "");
+        emit_owned(b, k, u, own, 2 * e + 2, ind + 4);
+        sb(b, "%*s    t%d = t%d;\n%*s}\n", ind, "", e, x->c, ind, "");
+    }
+}
 static void emit_sub(sbuf *b, const kern *k, int root, int ind)
 {
-    char *u = calloc((size_t)k->p.n + 1, 1);
+    const int n = k->p.n;
+    char *u = calloc((size_t)n + 1, 1);
     mark_reach(k, root, u);
-    for (int e = 0; e < k->p.n; e++)
-        if (u[e]) stmt(b, k, e, ind);
-    free(u);
+    int nsel = 0;
+    for (int e = 0; e < n; e++) nsel += u[e] && k->p.x[e].k == X_SEL;
+    if (!nsel || !lazy_sel()) {
+        for (int e = 0; e < n; e++)
+            if (u[e]) stmt(b, k, e, ind);
+        free(u);
+        return;
+    }
+    int *own = calloc((size_t)n + 1, sizeof *own);
+    char *ra = malloc((size_t)n + 1), *rc = malloc((size_t)n + 1);
+    for (int s = n - 1; s >= 0; s--) {   /* (outer selects first: an inner one's arms are within its arm) */
+        const xn *x = &k->p.x[s];
+        if (!u[s] || x->k != X_SEL) continue;
+        memset(ra, 0, (size_t)n + 1);
+        mark_reach(k, x->a, ra);
+        int nv = 0;   /* (the condition's variables) */
+        for (int e = 0; e < n; e++) nv += ra[e] && k->p.x[e].k == X_VAR;
+        for (int arm = 0; arm < 2; arm++) {
+            const int a = arm ? x->c : x->b;
+            if (a == x->a || a == (arm ? x->b : x->c)) continue;
+            memset(ra, 0, (size_t)n + 1), memset(rc, 0, (size_t)n + 1);
+            mark_reach(k, a, ra);
+            mark_reach_cut(k, root, rc, s, a);
+            int ld = 0;   /* (loads, a transcendental 2) */
+            for (int e = 0; e < n; e++) {
+                const xn *y = &k->p.x[e];
+                if (ra[e] && !rc[e]) ld += y->k == X_LOAD ? 1 : y->k == X_UN && y->ty == TY_F && y->op != U_NEG && y->op != U_ABS && y->op != U_RELU ? 2 : 0;
+            }
+            /* (a load alone under a condition of several variables, as a pad's guard on the position: ?:, predicated; a branch made
+               winding's 256 x 64 at 96^3 14 % slower. On one variable, as a concat's on the channel, it pays: its 64 x 48 at 192^3 15 %) */
+            if (ld < 2 && (ld < 1 || nv > 1)) continue;
+            for (int e = 0; e < n; e++)
+                if (ra[e] && !rc[e]) own[e] = 2 * s + 1 + arm;
+        }
+    }
+    emit_owned(b, k, u, own, 0, ind);
+    free(ra), free(rc), free(own), free(u);
 }
 
 /* ---- CPU: tasks of MC x NB outputs; B packed KC x NB, A packed KC x 6, an AVX2 6 x 16 microkernel ---- */
@@ -2202,6 +2314,70 @@ static void ld_store2(sbuf *b, const ldop *o, const char *dst, int row)
     }
 }
 
+/* the block-scaled GEMM (gemm_mx): a k tile of 32 rounded to e4m3 under one ue8m0 scale a row (mxq.inc nwc_mxq, nearest even) into
+   codes dst[rr][kk] and the scale byte sc[rr]; a vec 4 operand: the 8 lanes of a row (e % 8) hold its 32 values, the scale from
+   their shuffled maximum */
+static void ld_store_mx(sbuf *b, const ldop *o, const char *dst, const char *sc, int f4)
+{
+    for (int j = 0; j < o->cnt; j += 4) {
+        sb(b, "        {\n");
+        ld_rk(b, o, j, 12);
+        sb(b, "            float x0 = nwc_mx_ftz(r%s_%d), x1 = nwc_mx_ftz(r%s_%d), x2 = nwc_mx_ftz(r%s_%d), x3 = nwc_mx_ftz(r%s_%d);\n", o->tag, j, o->tag,
+           j + 1, o->tag, j + 2, o->tag, j + 3);
+        sb(b, "            uint32_t am = max(max(nwc_bits(x0) & 0x7fffffffu, nwc_bits(x1) & 0x7fffffffu), max(nwc_bits(x2) & 0x7fffffffu, nwc_bits(x3) & 0x7fffffffu));\n");
+        sb(b, "            am = max(am, __shfl_xor_sync(0xffffffffu, am, 1)); am = max(am, __shfl_xor_sync(0xffffffffu, am, 2)); am = max(am, __shfl_xor_sync(0xffffffffu, am, 4));\n");
+        sb(b, "            const int qe = nwc_mx_e(am, %d);\n            const float qm = nwc_float((uint32_t)(127 - qe) << 23);\n", f4);
+        if (f4) /* (e2m1 values are e4m3 ones: the grid's, its codes widened) */
+            sb(b, "            x0 = nwc_q_e2m1(x0 * qm, 0.f, 0), x1 = nwc_q_e2m1(x1 * qm, 0.f, 0), x2 = nwc_q_e2m1(x2 * qm, 0.f, 0), x3 = nwc_q_e2m1(x3 * qm, 0.f, 0);\n");
+        else sb(b, "            x0 *= qm, x1 *= qm, x2 *= qm, x3 *= qm;\n");
+        sb(b, "            *(uint32_t *)&%s[rr][kk] = nwc_enc_e4m3(x0) | nwc_enc_e4m3(x1) << 8 | nwc_enc_e4m3(x2) << 16 | nwc_enc_e4m3(x3) << 24;\n", dst);
+        sb(b, "            if (!(kk & 31)) %s[rr] = (uint8_t)(qe + 127);\n        }\n", sc);
+    }
+}
+/* ... any other operand: its k tile's floats into the shared f (ld_f), then (after a barrier) rows of 32 from there, 8 lanes a
+   row, as above (ld_q) */
+static void ld_f(sbuf *b, const ldop *o, const char *f)
+{
+    for (int j = 0; j < o->cnt; j++) {
+        sb(b, "        {\n");
+        ld_rk(b, o, j, 12);
+        sb(b, "            %s[rr][kk] = r%s_%d;\n        }\n", f, o->tag, j);
+    }
+}
+static void ld_q(sbuf *b, int rows, int nthr, const char *f, const char *dst, const char *sc, int f4)
+{
+    for (int i = 0; i < rows * 8; i += nthr) {
+        sb(b, "        {\n            const int e = threadIdx.x + %d, rr = e >> 3, kk = (e & 7) * 4;\n", i);
+        sb(b, "            const float4 v = *(const float4 *)&%s[rr][kk];\n", f);
+        sb(b, "            float x0 = nwc_mx_ftz(v.x), x1 = nwc_mx_ftz(v.y), x2 = nwc_mx_ftz(v.z), x3 = nwc_mx_ftz(v.w);\n");
+        sb(b, "            uint32_t am = max(max(nwc_bits(x0) & 0x7fffffffu, nwc_bits(x1) & 0x7fffffffu), max(nwc_bits(x2) & 0x7fffffffu, nwc_bits(x3) & 0x7fffffffu));\n");
+        sb(b, "            am = max(am, __shfl_xor_sync(0xffffffffu, am, 1)); am = max(am, __shfl_xor_sync(0xffffffffu, am, 2)); am = max(am, __shfl_xor_sync(0xffffffffu, am, 4));\n");
+        sb(b, "            const int qe = nwc_mx_e(am, %d);\n            const float qm = nwc_float((uint32_t)(127 - qe) << 23);\n", f4);
+        if (f4) /* (e2m1 values are e4m3 ones: the grid's, its codes widened) */
+            sb(b, "            x0 = nwc_q_e2m1(x0 * qm, 0.f, 0), x1 = nwc_q_e2m1(x1 * qm, 0.f, 0), x2 = nwc_q_e2m1(x2 * qm, 0.f, 0), x3 = nwc_q_e2m1(x3 * qm, 0.f, 0);\n");
+        else sb(b, "            x0 *= qm, x1 *= qm, x2 *= qm, x3 *= qm;\n");
+        sb(b, "            *(uint32_t *)&%s[rr][kk] = nwc_enc_e4m3(x0) | nwc_enc_e4m3(x1) << 8 | nwc_enc_e4m3(x2) << 16 | nwc_enc_e4m3(x3) << 24;\n", dst);
+        sb(b, "            if (!kk) %s[rr] = (uint8_t)(qe + 127);\n        }\n", sc);
+    }
+}
+/* a k tile of both operands into stage s (codes As2 / Bs2, scales Sa / Sb) */
+static void mx_store(sbuf *b, const ldop *la, const ldop *lb, int BM, int BN, int nthr, const char *s, int f4)
+{
+    char d[48], c[48];
+    if (la->vec != 4) ld_f(b, la, "Fa");
+    if (lb->vec != 4) ld_f(b, lb, "Fb");
+    if (la->vec != 4 || lb->vec != 4) sb(b, "        __syncthreads();\n");
+    snprintf(d, sizeof d, "As2[%s]", s), snprintf(c, sizeof c, "Sa[%s]", s);
+    if (la->vec == 4) ld_store_mx(b, la, d, c, f4);
+    else ld_q(b, BM, nthr, "Fa", d, c, f4);
+    snprintf(d, sizeof d, "Bs2[%s]", s), snprintf(c, sizeof c, "Sb[%s]", s);
+    if (lb->vec == 4) ld_store_mx(b, lb, d, c, f4);
+    else ld_q(b, BN, nthr, "Fb", d, c, f4);
+}
+/* the block-scaled GEMM: its operands rounded while staging (k->gmx: 1 e4m3, 2 e2m1; NWC_GEMM_MX=8 / 4), BK 32 (a k tile one
+   scale block); else the bf16 kernel */
+static int gemm_mx(const kern *k) { return nwc_gpu_has(GPU_MXMMA) ? k->gmx : 0; }
+
 /* an integer index e over a group of 4 values of variable d, d = 4 t + i (i 0..3): 1 if it is B + c i there for every t, B a
    multiple of g (0: B 0); else 0. Integers are non-negative (indices). Within a group, a division or modulus stays linear
    when B mod m leaves room for the group's 3 c */
@@ -2252,7 +2428,9 @@ static int vgrp(const xpool *p, int e, int d, int64_t *c, int64_t *g)
 static int ld_vec(const kern *k, const ldop *o, int root, int rvi, int64_t rext)
 {
     const char *e = getenv("NWC_GEMM_VEC");
-    if ((e && !strcmp(e, "0")) || o->lit || !o->cnt || o->bk % 4 || rext % 4 || o->rows % 4) return 0;
+    /* (rows a multiple of 4 only for 4 rows a vector: along k, each vector's row is one, tested as an element's; the winding
+       encoder's 13829-row GEMMs loaded A a float at a time) */
+    if ((e && !strcmp(e, "0")) || o->lit || !o->cnt || o->bk % 4 || (!o->ord && rext % 4) || o->rows % 4) return 0;
     const xn *l = &k->p.x[root];
     if (l->k != X_LOAD || k->p.prog->slot[l->a].dt != NT_F32 || k->p.prog->slot[l->a].cl) return 0;
     const int w = o->ord ? 4 : 8, d = o->ord ? 3 : rvi;
@@ -2592,8 +2770,17 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     const char *ep = getenv("NWC_GEMM_PIPE");
     const int pipe = bf && la.cnt && lb.cnt && la.cnt % 2 == 0 && lb.cnt % 2 == 0 && !(ep && !strcmp(ep, "0"));
     if (pipe) la.vec = ld_vec(k, &la, k->ga, 1, k->gm), lb.vec = ld_vec(k, &lb, k->gbx, 2, k->gn);
+    /* (mx 2, e2m1: rounded to its grid, staged as the e4m3 codes of those values, on the e4m3 mma; kind::mxf4's k 64 not yet) */
+    const int mx = pipe && BK == 32 && NTL % 2 == 0 && (la.vec == 4 || BM * 8 % (32 * NW) == 0) && (lb.vec == 4 || BN * 8 % (32 * NW) == 0) ? gemm_mx(k) : 0;
     if (!pipe && bf) sb(b, "    __shared__ uint16_t As[%d][%d], Bs[%d][%d];\n", BM, BK + pad, BN, BK + pad);
-    if (pipe) {
+    if (mx) {   /* (rows of 32 codes and 16 bytes: ldmatrix conflict free) */
+        la.pr = lb.pr = 0;
+        sb(b, "    __shared__ __align__(16) uint8_t As2[2][%d][48], Bs2[2][%d][48], Sa[2][%d], Sb[2][%d];\n", BM, BN, BM, BN);
+        if (la.vec != 4) sb(b, "    __shared__ __align__(16) float Fa[%d][36];\n", BM);
+        if (lb.vec != 4) sb(b, "    __shared__ __align__(16) float Fb[%d][36];\n", BN);
+        for (int j = 0; j < la.cnt; j++) sb(b, "    float ra_%d;\n", j);
+        for (int j = 0; j < lb.cnt; j++) sb(b, "    float rb_%d;\n", j);
+    } else if (pipe) {
         la.pr = !la.lit, lb.pr = !lb.lit;
         sb(b, "    __shared__ __align__(16) uint16_t As2[2][%d][%d], Bs2[2][%d][%d];\n", BM, BK + pad, BN, BK + pad);
         for (int j = 0; j < la.cnt; j++) sb(b, "    float ra_%d;\n", j);
@@ -2605,7 +2792,8 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
         ld_loop(b, &la, "            ra_%d = val;\n", 1);
         ld_loop(b, &lb, "            rb_%d = val;\n", 1);
         sb(b, "    }\n");
-        ld_store2(b, &la, "As2[0]", BK + pad), ld_store2(b, &lb, "Bs2[0]", BK + pad);
+        if (mx) mx_store(b, &la, &lb, BM, BN, 32 * NW, "0", mx == 2);
+        else ld_store2(b, &la, "As2[0]", BK + pad), ld_store2(b, &lb, "Bs2[0]", BK + pad);
         sb(b, "    __syncthreads();\n    int buf = 0;\n");
         sb(b, "    for (int64_t k0 = kbeg; k0 < kend; k0 += %d) {\n", BK);
         sb(b, "        const int more = k0 + %d < kend;\n", BK);
@@ -2614,8 +2802,8 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
         ld_loop(b, &lb, "            rb_%d = val;\n", 1);
         sb(b, "            }\n        }\n");
         /* fragments by ldmatrix x4: A lane l row l & 15, k half l >> 4; B two n tiles, lane row (l & 7) + 8 (l >> 4), k half l >> 3 & 1 */
-        sb(b, "        const uint32_t sa = (uint32_t)__cvta_generic_to_shared(&As2[buf][wm + (l & 15)][(l >> 4) * 8]);\n");
-        sb(b, "        const uint32_t sbb = (uint32_t)__cvta_generic_to_shared(&Bs2[buf][wn + (l & 7) + (l >> 4) * 8][(l >> 3 & 1) * 8]);\n");
+        sb(b, "        const uint32_t sa = (uint32_t)__cvta_generic_to_shared(&As2[buf][wm + (l & 15)][(l >> 4) * %d]);\n", mx ? 16 : 8);
+        sb(b, "        const uint32_t sbb = (uint32_t)__cvta_generic_to_shared(&Bs2[buf][wn + (l & 7) + (l >> 4) * 8][(l >> 3 & 1) * %d]);\n", mx ? 16 : 8);
     } else
     sb(b, "    for (int64_t k0 = kbeg; k0 < kend; k0 += %d) {\n", BK);
     const char *cv = bf ? "            { uint32_t u; asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%1;\" : \"=r\"(u) : \"f\"(val)); %s[rr][kk] = (uint16_t)u; }\n"
@@ -2629,7 +2817,26 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
         sb(b, "        __syncthreads();\n");
     }
     const int ldm = pipe && NTL % 2 == 0;
-    for (int kk = 0; kk < BK; kk += ks) {
+    if (mx) {   /* m16n8k32 e4m3 block-scaled: A's scale from lanes t 0 / 1 (rows g, g + 8), B's from every lane (column g) */
+        sb(b, "        {\n");
+        for (int i = 0; i < MT; i++) {
+            sb(b, "            uint32_t a%d_0, a%d_1, a%d_2, a%d_3;\n            asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(a%d_0), \"=r\"(a%d_1), \"=r\"(a%d_2), \"=r\"(a%d_3) : \"r\"(sa));\n",
+               i, i, i, i, i * 16 * 48, i, i, i, i);
+            sb(b, "            const uint32_t sa%d = Sa[buf][wm + %d + g + 8 * (t & 1)];\n", i, i * 16);
+        }
+        for (int j = 0; j < NTL; j += 2)
+            sb(b, "            uint32_t b%d_0, b%d_1, b%d_0, b%d_1;\n            asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(b%d_0), \"=r\"(b%d_1), \"=r\"(b%d_0), \"=r\"(b%d_1) : \"r\"(sbb));\n",
+               j, j, j + 1, j + 1, j * 8 * 48, j, j, j + 1, j + 1);
+        for (int j = 0; j < NTL; j++) sb(b, "            const uint32_t sb%d = Sb[buf][wn + %d + g];\n", j, j * 8);
+        for (int i = 0; i < MT; i++)
+            for (int j = 0; j < NTL; j++)
+                sb(b, "            asm(\"mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 {%%0,%%1,%%2,%%3}, {%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3}, %%10, {0, 0}, %%11, {0, 0};\"\n"
+                      "                : \"+f\"(d%d_%d_0), \"+f\"(d%d_%d_1), \"+f\"(d%d_%d_2), \"+f\"(d%d_%d_3)\n"
+                      "                : \"r\"(a%d_0), \"r\"(a%d_1), \"r\"(a%d_2), \"r\"(a%d_3), \"r\"(b%d_0), \"r\"(b%d_1), \"r\"(sa%d), \"r\"(sb%d));\n",
+                   i, j, i, j, i, j, i, j, i, i, i, i, j, j, i, j);
+        sb(b, "        }\n");
+    }
+    for (int kk = 0; kk < BK && !mx; kk += ks) {
         sb(b, "        {\n");
         if (ldm) {
             for (int i = 0; i < MT; i++)
@@ -2672,7 +2879,8 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     }
     if (pipe) {
         sb(b, "        if (more) {\n");
-        ld_store2(b, &la, "As2[buf ^ 1]", BK + pad), ld_store2(b, &lb, "Bs2[buf ^ 1]", BK + pad);
+        if (mx) mx_store(b, &la, &lb, BM, BN, 32 * NW, "buf ^ 1", mx == 2);
+        else ld_store2(b, &la, "As2[buf ^ 1]", BK + pad), ld_store2(b, &lb, "Bs2[buf ^ 1]", BK + pad);
         sb(b, "        }\n        buf ^= 1;\n");
     }
     ld_free(&la), ld_free(&lb);

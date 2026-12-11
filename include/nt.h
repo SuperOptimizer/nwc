@@ -301,6 +301,10 @@ int nt_save_opt(const char *path, const nt_opt *o);
 int nt_load_opt(const char *path, nt_opt *o);
 int nt_save_safetensors_opt(const char *path, const nt_opt *o);
 int nt_load_safetensors_opt(const char *path, nt_opt *o);
+/* the precision the weights were trained in (f32, bf16, fp8, mx4): this process's training (NWC_PREC's choice, NWC_ACT), else
+   the last loaded checkpoint's (its "nwc.prec.train" metadata, saved by nt_save*; untagged / torch: f32). NWC_PREC's inference
+   search compares candidates against inference at the loaded weights' precision */
+const char *nt_prec_trained(void);
 static inline int nt_save(const char *path) { return nt_save_opt(path, nullptr); }
 static inline int nt_load(const char *path) { return nt_load_opt(path, nullptr); }
 static inline int nt_save_safetensors(const char *path) { return nt_save_safetensors_opt(path, nullptr); }

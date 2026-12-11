@@ -1585,11 +1585,11 @@ int main(int argc, char **argv)
 {
     if (argc >= 3 && !strcmp(argv[1], "volume")) return volume_main(argc, argv);
     if (argc < 3) {
-        fprintf(stderr, "usage: winding infer|train CKPT.pt [--ref DIR] [--zarr PATH --zyx Z Y X] [--weights model|ema] [--steps N] [--out DIR] [--bench N]\n");
+        fprintf(stderr, "usage: winding infer|train CKPT.pt [--ref DIR] [--zarr PATH --zyx Z Y X] [--weights model|ema] [--steps N] [--out DIR] [--bench N] [--save F.nwck]\n");
         return 2;
     }
     const int train = !strcmp(argv[1], "train");
-    const char *ckpt = argv[2], *ref = nullptr, *zarr = nullptr, *out = nullptr, *weights = "model";
+    const char *ckpt = argv[2], *ref = nullptr, *zarr = nullptr, *out = nullptr, *weights = "model", *save = nullptr;
     int64_t zyx[3] = {0, 0, 0};
     int steps = 1, bench = 0, disc = -1, full_loss = 0;
     double lr_scale = 1;
@@ -1600,6 +1600,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--weights") && i + 1 < argc) weights = argv[++i];
         else if (!strcmp(argv[i], "--steps") && i + 1 < argc) steps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
+        else if (!strcmp(argv[i], "--save") && i + 1 < argc) save = argv[++i];   /* (train: an nwc checkpoint, tagged with its precision) */
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--side") && i + 1 < argc) SIDE = atoi(argv[++i]), TOK = SIDE / 8;
         else if (!strcmp(argv[i], "--full-loss")) full_loss = 1;
@@ -1659,9 +1660,11 @@ int main(int argc, char **argv)
     for (int i = 0; i < NPS; i++) np += nt_numel(PS[i].p);
     printf("winding: %d tensors, %.1fM parameters\n", NPS, (double)np / 1e6);
     const double t0 = now();
-    const int nl = strcmp(ckpt, "none") ? nt_load_pt(ckpt, weights, nullptr) : 0;   /* none: the initialisation */
+    const size_t cl = strlen(ckpt);
+    const int nwck = cl > 5 && !strcmp(ckpt + cl - 5, ".nwck");   /* (nwc's own checkpoint: a --save, its precision tagged) */
+    const int nl = nwck ? (nt_load(ckpt) ? -1 : 1) : strcmp(ckpt, "none") ? nt_load_pt(ckpt, weights, nullptr) : 0;   /* none: the initialisation */
     if (nl < 0) { fprintf(stderr, "winding: cannot load %s\n", ckpt); return 1; }
-    if (nl > 0 && !strcmp(weights, "ema")) nt_load_pt(ckpt, "model", nullptr), nt_load_pt(ckpt, "ema", nullptr);   /* ema over model (buffers / frozen) */
+    if (nl > 0 && !nwck && !strcmp(weights, "ema")) nt_load_pt(ckpt, "model", nullptr), nt_load_pt(ckpt, "ema", nullptr);   /* ema over model (buffers / frozen) */
     printf("winding: %s[%s]: %d tensors in %.1f s\n", ckpt, weights, nl, now() - t0);
     if (disc >= 0) {   /* the sheets from this cube's own encoding (infer_cube_all_windings' first pass) */
         float *eb = malloc(4 * (size_t)V), *en = malloc(12 * (size_t)V), *ee = malloc(4 * EDIM * (size_t)V), *ep = malloc(4 * (size_t)V);
@@ -1851,6 +1854,10 @@ int main(int argc, char **argv)
             }
         }
         writef(out, "enc_band.f32", o_band, V), writef(out, "enc_phase.f32", o_phase, V);
+    }
+    if (train && save) {
+        if (nt_save(save)) { fprintf(stderr, "winding: cannot save %s\n", save); return 1; }
+        printf("winding: saved %s (trained in %s)\n", save, nt_prec_trained());
     }
     return 0;
 }

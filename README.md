@@ -13,7 +13,7 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 ## Quick start
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
-time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 21c7b19 (`~/.local/mcc-21c7b19`, microc main).
+time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 061c092 (`~/.local/mcc-061c092`, microc main).
 
     make                                     # build/nwc (CLI + tests) and build/libnwc.a
     MCUDA_BACKEND=cpu build/nwc test         # all tests on the CPU (make check: same, default env)
@@ -95,7 +95,7 @@ instead of failing to allocate; one that cannot fit even so says why. Gradients 
 | `NWC_ACT` | `f32` (default), `bf16`, `fp8`, `mx4` | storage format of every conv operand (input and, backward, output gradient); fp8 / mx4 are MX blocks of 32 channels with a ue8m0 scale, e4m3 / e2m1 values |
 | `NWC_ACT_SR=1` | | stochastic rounding for the gradients (keyed by element, same each step) |
 | `NWC_ACT_AT` | unset (default), `in` | where fp8 / mx4 rounding happens: at the producer (the conv epilogue stores it; GN + SiLU feeding a direct conv are rounded in its staging and never written, as in ufsm) or at each consumer's operand |
-| `NWC_PREC` | `auto` (the default on the GPU unless `NWC_ACT`, or `NWC_GEMM` f32 / tf32, is set), `search`, `f32` / `off` (the default elsewhere) | each stored tensor's and weight operand's format (f32 / bf16 / fp8 / mx4). `auto`: under `NWC_GEMM=bf16`, a calibrated net's choice from the precision table (`src/prectab.inc`, keyed by the graph's structure, any patch or batch; `NWC_PREC_TABLE=file` first), another graph the corpus's rules (fp8, the heads f32); no search, nothing timed. `search`: an error-budget prune on the step's batch, then a short training A/B against f32 (loss within `NWC_PREC_TOL`), the fastest passing; cached per graph key. `f32`: none (`NWC_ACT`, `NWC_GEMM` as set; `nwc test` sets it) ([details](docs/internals.md)) |
+| `NWC_PREC` | `auto` (the default on the GPU unless `NWC_ACT`, or `NWC_GEMM` f32 / tf32, is set), `search`, `f32` / `off` (the default elsewhere) | each stored tensor's and weight operand's format (f32 / bf16 / fp8 / mx4). `auto`: under `NWC_GEMM=bf16`, a calibrated net's choice from the precision table (`src/prectab.inc`, keyed by the graph's structure, any patch or batch; `NWC_PREC_TABLE=file` first), another graph the corpus's rules (fp8, the heads f32); no search, nothing timed. Every site (stored tensors, conv weights, weight gradients, the fused attention, the heads) is searched; a GEMM's operands are not sites yet (no block-scaled GEMM). An inference search's reference is the precision the loaded checkpoint was trained in (`nwc.prec.train`, f32 if untagged). `search`: an error-budget prune on the step's batch, then a short training A/B against f32 (loss within `NWC_PREC_TOL`), the fastest passing; cached per graph key. `f32`: none (`NWC_ACT`, `NWC_GEMM` as set; `nwc test` sets it) ([details](docs/internals.md)) |
 | `NWC_GRAPHOPT` | `0` (default), `1`, `search` | graph-level superoptimisation before precision and lowering: generated and verified rewrite rules (`nwc rulegen`) plus domain rules (bias before a norm, parallel-conv merging, 1x1 / affine / pooling folds, concat splits, upsample commuting), equality saturation, extraction by a fusion-aware roofline cost, accepted only if nwc's real lowering costs less (`search`: if it runs faster); cached per graph ([docs/graphopt.md](docs/graphopt.md)) |
 | `NWC_JOINT` | unset (default), `1`, `0` | graph rewrite, per-tensor precision and schedule (fusion, recompute, Winograd, kernels) searched together instead of in sequence: a cost model calibrated on measured kernel times ranks them, the best few are timed and pass prec.c's training A/B; cached per graph. Unset: on when `NWC_PREC=search` and `NWC_GRAPHOPT=search` ([docs/joint.md](docs/joint.md)) |
 
@@ -251,7 +251,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_NO_DCONV_STRIDE=1`, `NWC_CONV2D_GEMM=1`, `NWC_NO_DW=1`, `NWC_DW_GEMM=1` | GPU: stride-2 convs, 2D convs, depthwise convs on the GEMM / plain maps |
 | `NWC_DCONV_MINTILES=n` | GPU: forward / data-gradient convs of fewer voxel x channel tiles take the GEMM (default 8; `NWC_DCONV_ANY=1`: never) |
 | `NWC_GEMM_PIPE=0`, `NWC_GEMM_ORD=0`, `NWC_NO_BFOLD=1`, `NWC_TINY_GEMM=1` | GPU GEMM: no software pipeline, A along k / B along n, no batch folding, tiny matmuls as GEMMs |
-| `NWC_NO_MAP_UNROLL=1`, `NWC_NO_TMAP=1`, `NWC_NO_WARPRED=1`, `NWC_NO_COLRED=1`, `NWC_MAP_I64=1` | GPU maps: no 4-a-thread unroll, tiled transpose, warp / column reductions, 32-bit indices |
+| `NWC_NO_MAP_UNROLL=1`, `NWC_NO_TMAP=1`, `NWC_TMAP_MIX=0`, `NWC_NO_WARPRED=1`, `NWC_NO_COLRED=1`, `NWC_MAP_I64=1` | GPU maps: no 4-a-thread unroll, tiled transpose, tiled transpose of a map whose operands are in mixed layouts, warp / column reductions, 32-bit indices |
 | `NWC_OUT_WHOLE=1` | GPU: outputs over 64 MB download in one copy in the step, not in pieces after it |
 | `NWC_NO_SPARSE=1` | GPU: block-masked convs (`nt_sparse_begin`) computed in full, no tiles skipped |
 | `NWC_NO_CL=1` | GPU: row-major buffers instead of channels-last |
