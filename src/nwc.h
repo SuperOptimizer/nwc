@@ -63,6 +63,7 @@ typedef struct nt_node {
     uint64_t pin_seed;
     struct nt_node *pnext;    /* the list of persistent nodes */
     struct nt_node *gacc;     /* grad.c: the gradient being summed (null outside nt_grad) */
+    struct nt_node *det;      /* nt_detach's node of this one (a step node's: one detach a tensor, not one a call) */
     int gneed;                /* grad.c: 1 when the node depends on a tensor a gradient is asked for */
     int lix;                  /* lower.c: the node's index in the graph being lowered, -1 outside it */
     void *raw;                /* INPUT: the host data in its own type */

@@ -1687,7 +1687,9 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         return;
     }
     if (br) {
-        sb(b, "    __shared__ %s sh[256];\n", aty);
+        /* (lower.c redfuse: NR sums of the same domain, outputs out and xo[]: each its accumulator, its tree, its partials) */
+        const int NR = 1 + k->nxo;
+        sb(b, "    __shared__ %s sh[%d][256];\n", aty, NR);
         const int S = nwc_cu_split(p, k);
         if (S > 1) sb(b, "    for (int64_t p = (int64_t)%s, part = (int64_t)%s; p < %s; p += %s) {\n", udiv("blockIdx.x", S), umod("blockIdx.x", S),
                       num('l', total), num('l', total));
@@ -1695,6 +1697,7 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         unravel_vars(b, k, 0, k->rank, k->shape, "p", 8);
         emit_level(b, &L, 1, 8);
         acc_init(b, k, aty, 8);
+        for (int j = 0; j < k->nxo; j++) sb(b, "        %s acc_x%d = 0;\n", aty, j);
         if (lift_on)   /* (32-bit, its step a literal: a lifted bound and step cost the loop a third of its speed in 64 bits) */
             sb(b, "        for (int q = (int)part * 256 + (int)threadIdx.x; q < %s; q += %d) {\n", num('i', prod(k->red, 0, k->nred)), 256 * S);
         else sb(b, "        for (int64_t q = part * 256 + threadIdx.x; q < %s; q += %s) {\n", num('l', prod(k->red, 0, k->nred)), num('i', 256 * S));
@@ -1703,24 +1706,40 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         unravel_vars(b, k, k->rank, k->rank + k->nred, k->red, k->rperm ? "qp" : "q", 12);
         emit_level(b, &L, 2, 12);
         acc_add(b, k, k->root, 12);
-        sb(b, "        }\n        sh[threadIdx.x] = acc;\n        __syncthreads();\n");
-        sb(b, "        for (int s = 128; s > 0; s >>= 1) {\n            if ((int)threadIdx.x < s) ");
-        if (k->redop == R_SUM) sb(b, "sh[threadIdx.x] += sh[threadIdx.x + s];\n");
-        else sb(b, "sh[threadIdx.x] = sh[threadIdx.x + s] > sh[threadIdx.x] ? sh[threadIdx.x + s] : sh[threadIdx.x];\n");
-        sb(b, "            __syncthreads();\n        }\n");
-        if (S > 1 && k->part) {   /* (lower.c: a counter an output, then the partials [total][S]; the last of its S blocks sums them in order) */
+        for (int j = 0; j < k->nxo; j++) sb(b, "            acc_x%d += t%d;\n", j, k->xr[j]);
+        sb(b, "        }\n        sh[0][threadIdx.x] = acc;\n");
+        for (int j = 0; j < k->nxo; j++) sb(b, "        sh[%d][threadIdx.x] = acc_x%d;\n", j + 1, j);
+        sb(b, "        __syncthreads();\n");
+        sb(b, "        for (int s = 128; s > 0; s >>= 1) {\n            if ((int)threadIdx.x < s) {\n");
+        for (int r = 0; r < NR; r++)
+            if (k->redop == R_SUM) sb(b, "                sh[%d][threadIdx.x] += sh[%d][threadIdx.x + s];\n", r, r);
+            else sb(b, "                sh[%d][threadIdx.x] = sh[%d][threadIdx.x + s] > sh[%d][threadIdx.x] ? sh[%d][threadIdx.x + s] : sh[%d][threadIdx.x];\n", r, r, r, r, r);
+        sb(b, "            }\n            __syncthreads();\n        }\n");
+        if (S > 1 && k->part) {   /* (lower.c: a counter an output, then the partials [NR][total][S]; the last of its S blocks sums them in order) */
             const int ps = k->part - 1;
             sb(b, "        __shared__ int last;\n        if (threadIdx.x == 0) {\n");
-            sb(b, "            ((volatile float *)b%d)[%s + p * %s + part] = sh[0];\n            __threadfence();\n", ps, num('l', total), num('i', S));
+            for (int r = 0; r < NR; r++)
+                sb(b, "            ((volatile float *)b%d)[%s + (%s + p) * %s + part] = sh[%d][0];\n", ps, num('l', total), num('l', (int64_t)r * total), num('i', S), r);
+            sb(b, "            __threadfence();\n");
             sb(b, "            last = atomicAdd((unsigned *)&b%d[p], 1u) == %s;\n        }\n        __syncthreads();\n", ps, num('u', S - 1));
-            sb(b, "        if (last) {\n            __threadfence();\n            %s a = 0;\n", aty);
-            sb(b, "            for (int j = threadIdx.x; j < %s; j += 256) a += ((volatile float *)b%d)[%s + p * %s + j];\n", num('i', S), ps, num('l', total), num('i', S));
-            sb(b, "            __syncthreads();\n            sh[threadIdx.x] = a;\n            __syncthreads();\n");
-            sb(b, "            for (int s = 128; s > 0; s >>= 1) {\n                if ((int)threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];\n"
-                  "                __syncthreads();\n            }\n");
-            sb(b, "            if (threadIdx.x == 0) b%d[", k->out), out_index(b, k), sb(b, "] = %ssh[0]%s;\n        }\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
-        } else if (S > 1) sb(b, "        if (threadIdx.x == 0) atomicAdd(&b%d[", k->out), out_index(b, k), sb(b, "], (%s)sh[0]);\n", ctype(p->slot[k->out].dt));
-        else sb(b, "        if (threadIdx.x == 0) b%d[", k->out), out_index(b, k), sb(b, "] = %ssh[0]%s;\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
+            sb(b, "        if (last) {\n            __threadfence();\n");
+            for (int r = 0; r < NR; r++) {
+                const int o = r ? k->xo[r - 1] : k->out;
+                sb(b, "            {\n                %s a = 0;\n", aty);
+                sb(b, "                for (int j = threadIdx.x; j < %s; j += 256) a += ((volatile float *)b%d)[%s + (%s + p) * %s + j];\n", num('i', S), ps,
+                   num('l', total), num('l', (int64_t)r * total), num('i', S));
+                sb(b, "                __syncthreads();\n                sh[0][threadIdx.x] = a;\n                __syncthreads();\n");
+                sb(b, "                for (int s = 128; s > 0; s >>= 1) {\n                    if ((int)threadIdx.x < s) sh[0][threadIdx.x] += sh[0][threadIdx.x + s];\n"
+                      "                    __syncthreads();\n                }\n");
+                sb(b, "                if (threadIdx.x == 0) b%d[", o), out_index(b, k), sb(b, "] = %ssh[0][0]%s;\n            }\n", stcast(p->slot[o].dt), stend(p->slot[o].dt));
+            }
+            sb(b, "        }\n");
+        } else if (S > 1) sb(b, "        if (threadIdx.x == 0) atomicAdd(&b%d[", k->out), out_index(b, k), sb(b, "], (%s)sh[0][0]);\n", ctype(p->slot[k->out].dt));
+        else
+            for (int r = 0; r < NR; r++) {
+                const int o = r ? k->xo[r - 1] : k->out;
+                sb(b, "        if (threadIdx.x == 0) b%d[", o), out_index(b, k), sb(b, "] = %ssh[%d][0]%s;\n", stcast(p->slot[o].dt), r, stend(p->slot[o].dt));
+            }
         sb(b, "        __syncthreads();\n    }\n}\n");
         lv_free(&L);
         return;

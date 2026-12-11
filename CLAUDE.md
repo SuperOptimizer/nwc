@@ -39,9 +39,14 @@ net in examples/nets/.
 - One branch per submission: batch your finished changes, never queue a branch another queued one contains, and keep
   a microc change and its nwc side in one mcc bump (docs/integration.md).
 - Hosts are flock'd by the gate; never start a second runner on the same GPU (duplicate runners caused false OOMs).
-- **forlindesk2's gpu0 is the gates'** (the gate queue, scripts/gateq.sh: intgate.sh on local hosts queues itself; gates run
-  on gpu0 + pods, /data/nwc-gateq/gpus and pods). Your own GPU runs: `sh scripts/gpurun.sh CMD...` on gpu1 (compiles
-  dry outside the lock, then runs under `/tmp/intgate-gpu1.lock`), or a pod.
+- **forlindesk2's GPUs are shared by the gate queue and the agents** (the gate queue, scripts/gateq.sh: intgate.sh on local
+  hosts queues itself; gates run on gpu0 + pods, /data/nwc-gateq/gpus and pods). Correctness checks (--ref, det, tests)
+  go through the gate, not your own GPU runs: once CPU tests pass, submit; the queue batches everyone's branches into one
+  gated tree and bisects a failure. Your own GPU runs are timing A/Bs and profiles only: `sh scripts/gpurun.sh CMD...`
+  (compiles dry outside the lock, then takes whichever of gpu0 / gpu1 frees first; gpu0 only while no gate is queued, and a
+  job there is stopped past 30 min when a gate waits: `-e SECONDS` for a longer one; an A/B's arms in one call, `gpurun.sh sh ab.sh`, or
+  each call `-g same:KEY`, not `-g 1`; `-c` shares the GPU, for a
+  run that times nothing), or a pod. `sh scripts/gpuq.sh`: who holds and waits on each GPU.
   Gate from a checkout merged with main (an older intgate.sh bypasses the queue, and then waits for gpu0 behind it).
 - A microc change: build and install a new mcc (`make && make x64 && make cuda && make desk-install
   DEST=~/.local/mcc-<rev>`), test nwc against it, push microc main and nwc main together, update README's tested rev.

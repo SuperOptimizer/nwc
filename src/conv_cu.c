@@ -301,6 +301,19 @@ static void plan(const kern *k, dplan *c)
            channels won 5-15 % in convbench but lost 40 % on ultra's 32 x 32 convs with their fused GN statistics: not taken) */
         if (sm8x() == 2 && !c->mx && !c->sp && c->BM == 16 && c->CK == 16) c->TZ = 2;
         int nw = 8;
+        /* (e4m3 block-scaled 3^3 on sm_120: an mma a quarter of bf16's time left 8 warps of 4 x 8 x 8 voxels at x2.7-3.9 their
+           floor on winding infer 192^3 (RTX 5060 Ti, own SASS). Four warps where the weights are many (Ci > 48 or BM >= 48:
+           64 x 48 15.1 -> 10.1 ms, 65 x 32 14.4 -> 10.2), else 8 z planes (32 x 32 5.8 -> 4.0, 48 x 32 9.7 -> 6.1, staged
+           32 x 32 8.5 -> 7.3); a staged 48 x 48 stays (20.0; 21.8 and 22.2 so). NWC_MX_SHAPE=0: not) */
+        const char *mse = getenv("NWC_MX_SHAPE");
+        if (c->mx == 1 && !c->tp && !c->sp && !c->w4 && KD * KH * KW == 27 && !k->bd && !k->dph[0] && !any_dv(dv) && c->O[0] % 8 == 0 && c->O[1] % 8 == 0 && c->O[2] % 8 == 0 &&
+            nwc_gpu_has(GPU_MXMMA) && !(mse && !strcmp(mse, "0"))) {   /* (whole tiles: 4 warps on a partial one went wrong, act_quant_tp) */
+            /* (4 warps only where a warp's n tiles stay in one z plane, NT <= TY: the epilogues and ldmatrix rows take row j at
+               (rz, ry + j); at BM 64 (2 warps along m) a warp had 16 rows, two planes - the GN statistics read the shift's operand
+               outside the tile: norm_repeat's runs differed under fp8) */
+            if (!c->sq && (c->Ci > 48 || c->BM >= 48)) { if (c->TZ * c->WM <= 4) nw = 4; }
+            else if (c->BM <= 32) c->TZ = 8;
+        }
         if (c->O[0] == 1) c->TZ = 1, nw = 4 * c->WM;   /* depth 1 (a 2D conv, graph.c nt_conv): no z rows to waste */
         if (dv[6]) c->BM = dv[6];
         if (dv[0]) c->TZ = dv[0];
@@ -2155,12 +2168,29 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
         }
         sb(b, "        }\n");
     }
+    /* (the weights a tap ahead: each tap's 16-byte weight loads were issued just before its mma, whose latency then stood
+       in every tap - at e4m3 the mma is a quarter of bf16's time and could not cover it: winding's 192^3 convs x2.8 their
+       floor. NWC_MX_WPF=0: not) */
+    const char *wpe = getenv("NWC_MX_WPF");
+    const int wpf = !tp && !c->sp && !c->f8 && !(wpe && !strcmp(wpe, "0"));
+    if (wpf)
+        for (int i = 0; i < c->MT; i++) {
+            const int o = (int)((int64_t)i * c->T * KC);
+            sb(b, "        uint4 an%d = __ldg(wa + ((%d + kc) * 32));\n        uint32_t sn%d = __ldg(wsa + ((%d + kc) * 32));\n", i, o, i, o);
+        }
     for (int tz = 0; !tp && !c->sp && tz < KD; tz++)
         for (int ty = 0; ty < KH; ty++)
             for (int tx = 0; tx < KW; tx++) {
                 const int tap = (tz * KH + ty) * KW + tx;
                 sb(b, "        {\n");
-                for (int i = 0; i < c->MT; i++) {
+                for (int i = 0; wpf && i < c->MT; i++) {
+                    sb(b, "            const uint4 a%d = an%d;\n            const uint32_t sa%d = sn%d;\n", i, i, i, i);
+                    if (tap + 1 < c->T) {
+                        const int o = (int)(((int64_t)i * c->T + tap + 1) * KC);
+                        sb(b, "            an%d = __ldg(wa + ((%d + kc) * 32));\n            sn%d = __ldg(wsa + ((%d + kc) * 32));\n", i, o, i, o);
+                    }
+                }
+                for (int i = 0; !wpf && i < c->MT; i++) {
                     const int o = (int)(((int64_t)i * c->T + tap) * KC);
                     sb(b, "            const uint4 a%d = __ldg(wa + ((%d + kc) * 32));\n", i, o);
                     if (c->f8)
