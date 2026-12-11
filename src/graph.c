@@ -786,8 +786,10 @@ nt nt_scatter_add(nt idx, nt val, int64_t n)
    NWC_GEMM_SITES=1 makes them sites before (development) */
 int nwc_gemm_mx_ok(void)
 {
-    const char *e = getenv("NWC_GEMM_SITES");
-    return e && !strcmp(e, "1");
+    /* (emit.c's block-scaled GEMM: sm_120a's mma, the bf16 GEMMs; NWC_GEMM_SITES=0 none) */
+    const char *e = getenv("NWC_GEMM_SITES"), *gm = getenv("NWC_GEMM");
+    if (e) return !strcmp(e, "1");
+    return nwc_backend() == BK_GPU && gm && !strcmp(gm, "bf16") && nwc_gpu_has(GPU_MXMMA);
 }
 static int mm_f32;   /* nt_matmul_f32: the node's a[0] (lower.c: an f32 GEMM whatever NWC_GEMM says) */
 nt nt_matmul(nt a, nt b)

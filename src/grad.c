@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nwc.h"
+#include "jit.h"
 #include <math.h>
 
 static nt_node *scatter_of(nt g)   /* g a scatter-add (reshaped), else null */
@@ -165,7 +166,17 @@ static void back(nt_node *t, nt g)
             acc(x, d);
         }
         /* (a staged operand: the weight gradient reads the expression, rounded by the mma as without NWC_ACT) */
-        if (y->gneed) acc(y, nwc_conv_bwd_weight(t, x->op == OP_QUANT && x->a[1] && x->a[3] == 2 ? x->in[0] : x, g));
+        if (y->gneed) {
+            nt xw = x->op == OP_QUANT && x->a[1] && x->a[3] == 2 ? x->in[0] : x, w = nwc_conv_bwd_weight(t, xw, g);
+            /* a bf16 direct weight gradient whose g is recomputed from stored tensors (a norm's backward through its activation)
+               evaluates g once per block of 16 input channels: above 16 of them g is stored once as bf16 instead, the rounding
+               its mma applies anyway (winding's 65 -> 32 head conv at 192^3: g five times). NWC_WG_GSTORE=0: off */
+            const char *gs = getenv("NWC_WG_GSTORE");
+            if (!(gs && !strcmp(gs, "0")) && !w->a[6] && nwc_backend() == BK_GPU && nwc_conv_direct(t) && g->op != OP_QUANT && nwc_stored_fed(g, 1) &&
+                xw->rank == 5 && xw->shape[1] > 16)
+                w = nwc_conv_bwd_weight(t, xw, nwc_quant_store(g, NT_FMT_BF16, 0));
+            acc(y, w);
+        }
         break;
     case OP_CONV_BWD_DATA: case OP_CONV_BWD_WEIGHT: nwc_fail("nt_grad: no second derivative of a conv");
     case OP_ATTN: attn_back(t, g); break;

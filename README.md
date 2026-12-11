@@ -13,7 +13,7 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 ## Quick start
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
-time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc b8fa892 (`~/.local/mcc-b8fa892`, microc main).
+time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 32741dc (`~/.local/mcc-32741dc`, microc main).
 
     make                                     # build/nwc (CLI + tests) and build/libnwc.a
     MCUDA_BACKEND=cpu build/nwc test         # all tests on the CPU (make check: same, default env)
@@ -251,7 +251,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_NO_DCONV_STRIDE=1`, `NWC_CONV2D_GEMM=1`, `NWC_NO_DW=1`, `NWC_DW_GEMM=1` | GPU: stride-2 convs, 2D convs, depthwise convs on the GEMM / plain maps |
 | `NWC_DCONV_MINTILES=n` | GPU: forward / data-gradient convs of fewer voxel x channel tiles take the GEMM (default 8; `NWC_DCONV_ANY=1`: never) |
 | `NWC_GEMM_PIPE=0`, `NWC_GEMM_ORD=0`, `NWC_NO_BFOLD=1`, `NWC_TINY_GEMM=1` | GPU GEMM: no software pipeline, A along k / B along n, no batch folding, tiny matmuls as GEMMs |
-| `NWC_NO_MAP_UNROLL=1`, `NWC_NO_TMAP=1`, `NWC_TMAP_MIX=0`, `NWC_NO_WARPRED=1`, `NWC_NO_COLRED=1`, `NWC_MAP_I64=1` | GPU maps: no 4-a-thread unroll, tiled transpose, tiled transpose of a map whose operands are in mixed layouts, warp / column reductions, 32-bit indices |
+| `NWC_NO_MAP_UNROLL=1`, `NWC_NO_TMAP=1`, `NWC_TMAP_MIX=0`, `NWC_QST_WIDE=0`, `NWC_QST_LAZY=0`, `NWC_NO_WARPRED=1`, `NWC_NO_COLRED=1`, `NWC_MAP_I64=1` | GPU maps: no 4-a-thread unroll, tiled transpose, tiled transpose of a map whose operands are in mixed layouts, a bf16 writer of 4-channel blocks 8 blocks a tile, its selects as branches, warp / column reductions, 32-bit indices |
 | `NWC_OUT_WHOLE=1` | GPU: outputs over 64 MB download in one copy in the step, not in pieces after it |
 | `NWC_NO_SPARSE=1` | GPU: block-masked convs (`nt_sparse_begin`) computed in full, no tiles skipped |
 | `NWC_NO_CL=1` | GPU: row-major buffers instead of channels-last |
