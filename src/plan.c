@@ -1097,6 +1097,8 @@ static void *mix_run(void *arg)
     return nullptr;
 }
 
+int64_t nwc_plan_max_live;   /* (tests: the largest live peak, unplanned, of the programs planned since it was zeroed) */
+int nwc_plan_nover;   /* (tests: programs planned since it was zeroed whose arena did not fit their budget) */
 int nwc_plan_last_bd, nwc_plan_last_rsplit, nwc_plan_last_written;   /* (tests: recomputed convs with bd; recomputed reductions with partials of their own; candidates refused, a buffer they read written again) */
 void nwc_plan(jprog *p)
 {
@@ -1330,6 +1332,8 @@ void nwc_plan(jprog *p)
                            .params = nwc_persist_bytes(), .host = (int64_t)p->host_bytes, .recompute = nre, .offload = noff, .compress = ncmp, .extra_s = extra,
                            .kernels = p->nk, .step_s = c.kcum[nk]};
     last = p->mem;
+    if ((int64_t)live > nwc_plan_max_live) nwc_plan_max_live = (int64_t)live;
+    nwc_plan_nover += budget && (double)p->arena_bytes > target0;
     if (budget && (double)p->arena_bytes > target0) {   /* (no plan found within the budget: say why, once a program) */
         fprintf(stderr, "nwc plan: the step does not fit the %s budget of %.1f MB: parameters and optimiser state %.1f MB, live peak %.1f MB, "
                         "arena %.1f MB after %d recomputed and %d offloaded (%s); a smaller patch or batch, NWC_ACT=bf16, or a larger NWC_VRAM\n",

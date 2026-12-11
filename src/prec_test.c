@@ -85,6 +85,62 @@ static int test_prec_search(void)
 }
 NWC_TEST_F(prec_search, NWC_T_QUICK);
 
+/* the search's trials are planned to the budget as the step is (NWC_VRAM / nt_set_vram): an inference chain of 8 convs at a
+   budget of its parameters, 1.5 x its own live peak and room for the calibration's samples. Every program the search builds fits it, and none has a live peak
+   above that (the calibration program took its sites' samples at the end, every sampled tensor stashed until then: winding
+   infer at 192^3, 35.9 GB against the step's 6.9) */
+static double chain_run(float *out)
+{
+    enum { C = 16, D = 64, L = 6 };
+    static float x[C * D * D * D];
+    uint64_t h = 11;
+    for (int i = 0; i < C * D * D * D; i++) h = nwc_hash(h, (uint64_t)i), x[i] = (float)((double)(h >> 11) * 0x1p-53 * 2 - 1);
+    nt W[L];
+    for (int l = 0; l < L; l++) {
+        char nm[16];
+        snprintf(nm, sizeof nm, "cw%d", l);   /* (6 layers of 16 MB activations: each site's sample ~1 MB) */
+        W[l] = nt_param(nm, 5, (int64_t[]){C, C, 3, 3, 3});
+        nt_init_he(W[l], C * 27, 20 + l);
+    }
+    nt_step_begin();
+    nt y = nt_input(NT_F32, 5, (int64_t[]){1, C, D, D, D}, x);
+    for (int l = 0; l < L; l++) y = nt_silu(nt_group_norm(nt_conv(y, W[l], nullptr, (int[]){1, 1, 1}, nullptr, 1), 4, nullptr, nullptr, 1e-5));
+    nt_out(y, out);
+    nt_step_end();
+    double sum = 0;
+    for (int i = 0; i < C * D * D * D; i++) sum += out[i];
+    nt_free_all();
+    return sum;
+}
+static int test_prec_search_vram(void)
+{
+    if (nwc_backend() == BK_REF) return printf("  (a compiled backend's test)\n"), NWC_SKIP;
+    static float o[16 * 64 * 64 * 64];
+    setenv("NWC_PREC", "f32", 1);
+    nwc_plan_max_live = 0;
+    chain_run(o);
+    const int64_t live = nwc_plan_max_live, par = (int64_t)6 * 16 * 16 * 27 * 4;
+    setenv("NWC_PREC", "search", 1), setenv("NWC_PREC_CACHE", "0", 1);
+    char bud[48];   /* (a key of this process's own, as prec_search's) */
+    snprintf(bud, sizeof bud, "0.2%05d", (int)(getpid() % 10000) * 10 + 2);
+    setenv("NWC_PREC_BUDGET", bud, 1);
+    nt_set_vram(par + live * 3 / 2 + (int64_t)(32 << 20));   /* (and room for the calibration's samples, its outputs) */
+    nwc_plan_max_live = 0, nwc_plan_nover = 0;
+    int n0, n1;
+    nwc_prec_last(&n0);
+    chain_run(o);
+    const int64_t smp = (int64_t)strlen(nwc_prec_last(&n1)) * (1 << 20);   /* (the calibration's outputs: a sample a site, 2^18 floats at most) */
+    const int64_t ml = nwc_plan_max_live;
+    const int nover = nwc_plan_nover;
+    nt_set_vram(-1);
+    unsetenv("NWC_PREC"), unsetenv("NWC_PREC_CACHE"), unsetenv("NWC_PREC_BUDGET");
+    const int bad = n1 != n0 + 1 || nover || ml > live * 3 / 2 + smp;
+    printf("  the step's live peak %.2f MB; searched (%d) at a budget of %.2f MB: the largest live peak of its programs %.2f MB (at most %.2f), %d over the budget%s\n",
+           live / 1e6, n1 - n0, (par + live * 3 / 2 + (int64_t)(32 << 20)) / 1e6, ml / 1e6, (live * 3 / 2 + smp) / 1e6, nover, bad ? " FAIL" : "");
+    return bad;
+}
+NWC_TEST_F(prec_search_vram, NWC_T_QUICK);
+
 /* NWC_JOINT=1: the same net under the joint search (rewrite x precision x schedule); its choice trains like f32 within the A/B's
    tolerance, a second run takes it from the cache (no search) and reproduces the first. */
 static int test_joint_search(void)
