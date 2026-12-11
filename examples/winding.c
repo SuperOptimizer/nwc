@@ -1908,6 +1908,31 @@ static nt fit_loss(const fitem_t *x, nt *bn_out, nt *sf_out, dec_t *dout, floss_
     return nt_add(l, nt_muls(sf, 0.5));
 }
 
+/* the update in the current step: the gradients g (by group, the sum over `accum` items) averaged and clipped to norm 1
+   (clip_grad_norm_), AdamW at lr x sc, then the EMA (of the parameters as the step reads them: with the update in the same
+   program, the values before it, one step behind joint_train's) */
+static void fit_update(nt_opt *opt, nt **ema, nt **g, int accum, double sc, double decay, float *gnv)
+{
+    nt ss = nullptr;
+    for (int k = 0; k < NGROUP; k++)
+        for (int j = 0; j < opt[k].n; j++) {
+            nt q = nt_sum_all(nt_square(g[k][j]));
+            ss = ss ? nt_add(ss, q) : q;
+        }
+    nt norm = nt_muls(nt_sqrt(ss), 1.0 / accum), coef = nt_muls(nt_min(nt_const(1), nt_div(nt_const(1), nt_adds(norm, 1e-6))), 1.0 / accum);
+    nt_out(norm, gnv);
+    for (int k = 0; k < NGROUP; k++) {
+        nt *gr = malloc(sizeof(nt) * (size_t)(opt[k].n ? opt[k].n : 1));
+        for (int j = 0; j < opt[k].n; j++) gr[j] = nt_mul(g[k][j], coef);
+        const double lr0 = opt[k].lr;
+        opt[k].lr = lr0 * sc;
+        if (opt[k].n) nt_ema(opt[k].n, opt[k].p, ema[k], decay), nt_opt_step(&opt[k], gr);
+        else opt[k].t++;
+        opt[k].lr = lr0;
+        free(gr);
+    }
+}
+
 static int fit_main(int argc, char **argv)
 {
     if (argc < 5) {
@@ -2049,6 +2074,7 @@ static int fit_main(int argc, char **argv)
         const int64_t gs = step - 1;
         const double sc = gs < warmup ? (double)(gs + 1) / (double)warmup
                                       : 0.05 + 0.95 * 0.5 * (1 + cos(M_PI * fmin(1.0, (double)(gs - warmup) / (double)(sched - warmup > 1 ? sched - warmup : 1))));
+        float gnv = 0;
         for (int k = 0; k < accum; k++) {
             double t = now();
             nt_wds_item it;
@@ -2072,8 +2098,13 @@ static int fit_main(int argc, char **argv)
             nt *pall = malloc(sizeof(nt) * (size_t)ntr), *gall = malloc(sizeof(nt) * (size_t)ntr);
             for (int g = 0, o = 0; g < NGROUP; g++) memcpy(pall + o, opt[g].p, sizeof(nt) * (size_t)opt[g].n), o += opt[g].n;
             nt_grad(l, ntr, pall, gall);
-            for (int g = 0, o = 0; g < NGROUP; g++)
-                for (int j = 0; j < opt[g].n; j++, o++) nt_assign(acc[g][j], k ? nt_add(acc[g][j], gall[o]) : gall[o]);
+            if (accum == 1) {   /* one program a step: the update with the gradients (no second arena held beside the step's) */
+                nt *gg[NGROUP];
+                for (int g = 0, o = 0; g < NGROUP; g++) gg[g] = gall + o, o += opt[g].n;
+                fit_update(opt, ema, gg, 1, sc, decay, &gnv);
+            } else
+                for (int g = 0, o = 0; g < NGROUP; g++)
+                    for (int j = 0; j < opt[g].n; j++, o++) nt_assign(acc[g][j], k ? nt_add(acc[g][j], gall[o]) : gall[o]);
             nt_step_end();
             free(pall), free(gall), fitem_free(&x);
             if (fl.gn_f) floss_free(&fl);
@@ -2081,33 +2112,15 @@ static int fit_main(int argc, char **argv)
             sl += lv, sbn += bv, nsl++;
             if (x.M) ssf += sv, nsf++;
         }
-        /* the update: the mean gradient clipped to norm 1 (clip_grad_norm_), AdamW, then the EMA */
+        /* the update (accum > 1: its own program over the summed gradients) */
         double t = now();
-        nt_step_begin();
-        nt ss = nullptr;
-        for (int g = 0; g < NGROUP; g++)
-            for (int j = 0; j < opt[g].n; j++) {
-                nt q = nt_sum_all(nt_square(acc[g][j]));
-                ss = ss ? nt_add(ss, q) : q;
-            }
-        nt norm = nt_muls(nt_sqrt(ss), 1.0 / accum), coef = nt_muls(nt_min(nt_const(1), nt_div(nt_const(1), nt_adds(norm, 1e-6))), 1.0 / accum);
-        float gnv = 0;
-        nt_out(norm, &gnv);
-        for (int g = 0; g < NGROUP; g++) {
-            nt *gr = malloc(sizeof(nt) * (size_t)(opt[g].n ? opt[g].n : 1));
-            for (int j = 0; j < opt[g].n; j++) gr[j] = nt_mul(acc[g][j], coef);
-            const double lr0 = opt[g].lr;
-            opt[g].lr = lr0 * sc;
-            if (opt[g].n) nt_opt_step(&opt[g], gr);
-            else opt[g].t++;
-            opt[g].lr = lr0;
-            free(gr);
+        if (accum > 1) {
+            nt_step_begin();
+            fit_update(opt, ema, acc, accum, sc, decay, &gnv);
+            nt_step_end();
+            nprog++;
         }
-        nt_step_end();
-        nt_step_begin();
-        for (int g = 0; g < NGROUP; g++) nt_ema(opt[g].n, opt[g].p, ema[g], decay);
-        nt_step_end();
-        t_prog += now() - t, nprog += 2, nst++;
+        t_prog += now() - t, nst++;
         if (step % log_every == 0 || step == steps) {
             const double dt = now() - t_log;
             double rss, hwm;
