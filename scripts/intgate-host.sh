@@ -62,6 +62,13 @@ prep)
     out=; [ "${NOBUILD:-0}" = 1 ] || out=$(make -s -j"$(nproc)" MCC="$NWC_MCC" all examples 2>&1)
     if [ $? -ne 0 ] || [ ! -x build/nwc ] || [ ! -x build/examples/nets/ufsm_tiny ]; then printf '%s\n' "$out" | grep -i -m5 error; echo "RESULT FAIL build"; exit 1; fi
     mem=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i "${CUDA_VISIBLE_DEVICES:-0}" 2>/dev/null | head -1)
+    # (the nwc-pod image: no glibc, so the driver's nvidia-smi does not run; microc's gpuinfo reads NVML:
+    # "nvml 0: NAME, memory 0.50 of 25.66 GB used, ...")
+    if [ -z "$mem" ]; then
+        # (10^9 bytes with two decimals, to MiB as nvidia-smi says it: x 0.9537)
+        mem=$(gpuinfo 2>/dev/null | sed -n "s/^nvml ${CUDA_VISIBLE_DEVICES:-0}:.* of \([0-9]*\)\.\([0-9][0-9]\) GB used.*/\1\2/p" | head -1)
+        [ -z "$mem" ] || mem=$((mem * 9537 / 1000))
+    fi
     echo "RESULT OK built $(git rev-parse --short HEAD 2>/dev/null || cat .sha 2>/dev/null) gpumem ${mem:+$((mem / 1024))}"
     exit 0 ;;
 job) ;;

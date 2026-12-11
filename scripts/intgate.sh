@@ -8,6 +8,8 @@
 # HOST:  gpuN          GPU N of this machine (CUDA_VISIBLE_DEVICES=N); the local hosts share one checkout, build and cache
 #        cpu           this machine's CPU: the CPU-only jobs (cpu, microc); without one they go to any host
 #        pod:NAME      a RunPod pod, through /data/nwc-pods/NAME/ssh (PODS), work directory /root/intgate
+#        pod:auto[=GPU_TYPE]  a pod rented for this gate and terminated at its end (twice: two pods); over the spend cap
+#                      or none to rent: gpu0 / gpu1 instead (below, "pod:auto")
 #        ssh:HOST[:DIR][@N] any machine ssh reaches, work directory DIR (default /tmp/intgate), its GPU N (CUDA_VISIBLE_DEVICES)
 # Options:
 #   -s SHA   the nwc commit: a sha or HEAD (REPO's), or a ref fetched from origin (int/ultra). ssh hosts get it archived
@@ -55,6 +57,64 @@ shift $((OPTIND - 1))
 [ -n "$SHA" ] && [ $# -gt 0 ] || usage
 HOSTS=$*
 [ -z "$PREV" ] && [ -f "$WARM.times" ] && PREV=$WARM.times
+
+# ---- pod:auto[=GPU_TYPE]: a pod rented for this gate alone (PODS: deploy.sh, status.sh, spend.sh, terminate.sh) ----
+# Each one is a fresh pod of the nwc-pod image: its code comes from GitHub (rprep), and it is terminated when the gate
+# ends, however it ends (EXIT, INT, TERM). Before renting, spend.sh checks the type's rate against the cap; over it, or
+# no pod to be had, the gate queues for this machine's GPUs instead (gpu0, gpu1: the one not named yet, whose lock it
+# waits for), else it goes without. GPU_TYPE: a RunPod GPU type id (default: the cheapest that passes the suite with
+# 16 GB or more, the RTX PRO 4000, then the 4500).
+AUTOTYPES="NVIDIA RTX PRO 4000 Blackwell|0.60
+NVIDIA RTX PRO 4500 Blackwell|0.75" AUTOPODS=
+podsdown() {
+    for n in $AUTOPODS; do sh "$PODS/terminate.sh" "$n" > /dev/null 2>&1 && echo "intgate: pod $n terminated"; done
+    AUTOPODS=
+}
+podup() {   # NAME: wait (up to 10 min) until its ssh answers
+    for i in $(seq 1 60); do
+        sh "$PODS/status.sh" > /dev/null 2>&1
+        [ -f "$PODS/$1/ssh" ] && sh "$PODS/$1/ssh" "echo up" 2>/dev/null | grep -q up && return 0
+        sleep 10
+    done
+    return 1
+}
+rent() {   # NAME TYPE RATE: rent one pod when the spend allows
+    sh "$PODS/spend.sh" "$3" > /dev/null 2>&1 || { echo "intgate: renting $2 (\$$3/h) would pass the spend cap"; return 1; }
+    sh "$PODS/deploy.sh" "$1" "$2" > /dev/null 2>&1
+    grep -q '"id"' "$PODS/$1/create.json" 2>/dev/null || { echo "intgate: no $2 to rent"; return 1; }
+    AUTOPODS="$AUTOPODS $1"
+    echo "intgate: rented $2 as $1 (\$$3/h)"
+}
+case " $HOSTS " in *" pod:auto"*)
+    trap podsdown EXIT
+    hs= k=0
+    for h in $HOSTS; do
+        case $h in pod:auto|pod:auto=*) ;; *) hs="$hs $h"; continue ;; esac
+        k=$((k + 1)) n=gate$$-$k t=${h#pod:auto} ok=0
+        if [ $DRY = 1 ]; then hs="$hs pod:$n"; continue; fi
+        if [ -n "$t" ]; then
+            rent "$n" "${t#=}" 0.90 && ok=1
+        else
+            IFS='
+'
+            for tr in $AUTOTYPES; do
+                unset IFS
+                rent "$n" "${tr%|*}" "${tr##*|}" && { ok=1; break; }
+            done
+            unset IFS
+        fi
+        if [ $ok = 1 ]; then
+            hs="$hs pod:$n"
+        else
+            for g in gpu0 gpu1; do
+                case " $HOSTS $hs " in *" $g "*) ;; *) hs="$hs $g"; echo "intgate: $h queues for $g instead"; ok=1; break ;; esac
+            done
+            [ $ok = 1 ] || echo "intgate: $h: no pod, and gpu0 and gpu1 are in the gate already: one host fewer"
+        fi
+    done
+    HOSTS=${hs# }
+    for n in $AUTOPODS; do podup "$n" || echo "intgate: pod $n did not come up (its prep will fail; it is terminated at the end)"; done ;;
+esac
 
 # ---- the commit, the compiler ----
 case $SHA in
@@ -285,7 +345,7 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
     hrun "$h" release > /dev/null 2>&1   # (the host is the next run's)
 }
 
-trap 'trap - INT TERM; kill 0' INT TERM   # (stopped: its jobs on this machine with it)
+trap 'trap - INT TERM; podsdown; kill 0' INT TERM   # (stopped: its jobs on this machine with it, its rented pods)
 for h in $HOSTS; do worker "$h" & done
 wait
 T1=$(date +%s)
