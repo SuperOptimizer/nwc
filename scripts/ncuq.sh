@@ -18,6 +18,8 @@
 #   -n N        kernels to profile (default 1: the first launch of QHASH)
 #   -o OUT      the report's path without extension (default /data/nwc-ncu/QHASH-<sass>)
 # The environment passes through (NWC_TUNE, NWC_PREC_SET, NWC_ACT ...; NWC_TUNE and NWC_SEARCH default to cached).
+# QHASH list: no ncu - one run under gpurun with NWC_PROFILE, printing the kernels' lines (NCUQ_LIST of them, 60) with
+# the q-hashes this build and cache give them (the tune picks, NWC_VRAM and the mcc change the plans, so the names).
 # Example: sh scripts/ncuq.sh q48280af1f18a01e0 examples/winding train /data/hfmodels/winding_surface_model/atlas.pt --steps 1
 set -e
 N=$(cd "$(dirname "$0")/.." && pwd)
@@ -60,6 +62,11 @@ for r in 1 2; do
     dt=$(($(date +%s) - t0)); echo "ncuq: dry run $r: $dt s"
 done
 [ $dt -lt 300 ] || { echo "ncuq: not warm after two dry runs ($dt s): not profiled"; exit 1; }
+if [ "$Q" = list ]; then   # the kernels and their q-hashes, as this build and cache name them (one run, NWC_PROFILE)
+    sh $N/scripts/gpurun.sh -e 1800 env NWC_PROFILE=${NWC_PROFILE:-1} $B/$P "$@" > $O.run.log 2>&1 || { tail -5 $O.run.log; exit 1; }
+    grep -E " q[0-9a-f]{16}" $O.run.log | head -${NCUQ_LIST:-60}
+    exit 0
+fi
 sh $N/scripts/gpurun.sh -e 1800 "$NCU" --target-processes application-only -k "regex:$Q" -c "$CNT" --graph-profiling node \
     --set full --import-source no -o "$O" -f $B/$P "$@" > $O.run.log 2>&1 || { echo "ncuq: ncu failed ($O.run.log)"; tail -5 $O.run.log; exit 1; }
 grep -q "No kernels were profiled" $O.run.log && { echo "ncuq: no kernel $Q ran ($O.run.log)"; exit 1; }
