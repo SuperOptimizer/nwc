@@ -2084,7 +2084,10 @@ static void build(jprog *p)
                 if (k->kind == K_CONV || k->kind == K_CONVW) nwc_conv_desc(k, d, sizeof d);
                 else snprintf(d, sizeof d, "rank %d red %d %s%s%s", k->rank, k->nred, nwc_cu_blockred(k) ? "block" : nwc_cu_warpred(k) ? "warp" : nwc_cu_colred(k) ? "col" : "",
                               k->dw ? " dw" : "", k->hm > 1 ? " hfused" : "");
-                fprintf(kl, "%s %d %zu %d %s\n", p->kn[i], k->kind, strlen(body[i]), k->npv, d);
+                fprintf(kl, "%s %d %zu %d %s shape", p->kn[i], k->kind, strlen(body[i]), k->npv, d);
+                for (int a = 0; a < k->rank; a++) fprintf(kl, " %lld", (long long)k->shape[a]);
+                for (int a = 0; a < k->nred; a++) fprintf(kl, "%s%lld", a ? " " : " red ", (long long)k->red[a]);
+                fprintf(kl, "\n");
             }
             if (kl) fclose(kl);
         }
@@ -2543,7 +2546,11 @@ static void plan_gpu(jprog *p)
         } else {
             int tvo, tvi;
             if (nwc_cu_warpred(k)) work *= 32;
-            else if (nwc_cu_colred(k)) work = (work + 31) / 32 * 256;
+            else if (nwc_cu_colred(k)) {
+                const int S = k->part ? nwc_cu_split(p, k) : 1;   /* (S blocks a column of 32 outputs; their counters zeroed) */
+                if (S > 1) l->zero = k->part - 1, l->zbytes = (size_t)((work + 31) / 32) * sizeof(float);
+                work = (work + 31) / 32 * 256 * S;
+            }
             else if (nwc_cu_unrolled(k)) work = (work + 3) / 4;
             else if (nwc_cu_tmap(k, &tvo, &tvi)) work = 256 * nwc_cu_tmap_tiles(k, tvo, tvi);
             const int64_t g = (work + 255) / 256;
