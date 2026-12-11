@@ -4,7 +4,7 @@
 #   make examples   build/examples/*
 MCC   ?= $(HOME)/.local/mcc/mcc
 B     ?= build
-CFLAGS := -static -std=c23 -Werror=incompatible-pointer-types -O2 -march=native -ffast-math -g -pthread -D_GNU_SOURCE -MMD -Iinclude -Isrc -Ithird_party/volcomp
+CFLAGS := -static -std=c23 -Werror=incompatible-pointer-types -O2 -march=native -ffast-math -g -pthread -D_GNU_SOURCE -MMD -Iinclude -Isrc -Ithird_party/volcomp -Ithird_party/sfc
 CUDA  ?= $(dir $(MCC))cuda
 CFLAGS += -isystem $(CUDA)/include
 # the third-party libraries (blosc, zstd, lz4, z): beside mcc, else in ~/.local/mcc's (a desk-install without them)
@@ -34,6 +34,7 @@ $(B)/examples/%: examples/%.c $(B)/libnwc.a
 	@mkdir -p $(dir $@)
 	$(MCC) $(CFLAGS) -o $@ $< $(B)/libnwc.a $(LIBS)
 $(B)/src/emit.o $(B)/src/ref.o: src/mxq.inc
+$(B)/lib/sfc.o $(B)/lib/wds.o: CFLAGS += -fno-finite-math-only   # (surfcomp checks NaNs; wds matches numpy bit for bit)
 $(B)/src/freeze_files.o: frozen/rt.h frozen/rt.c frozen/main.c src/pool.c lib/data.c include/nt.h include/nt_data.h third_party/volcomp/volcomp.h
 examples: $(EXAMPLES)
 check: $(B)/nwc

@@ -50,6 +50,7 @@
 #include <zstd.h>
 #include "nt.h"
 #include "nt_data.h"
+#include "nt_wds.h"
 
 /* ---- configuration (atlas_joint_192_v4.json; AtlasMiniH / dinovol backbone constants) ---- */
 static int SIDE = 192, TOK = 24;   /* the cube (--side, a multiple of 16; the model is trained at 192) and its token grid */
@@ -1584,9 +1585,48 @@ static int volume_main(int argc, char **argv)
     return VV.failed;
 }
 
+/* winding index SHEETS_CONFIG INDEX.json [--side N] [--max-val N] [--big]: the window index (villa's build_or_load_window_index;
+   --big: patches over 512 cells add the cells of their vertices instead of being left out)
+   winding dumpsurf F.sfc DIR [--meta]: DIR/meta.json, and the grid as xyz.f32 (rows x cols x 3) + valid.u8 + shape.txt */
+static int data_main(int argc, char **argv)
+{
+    if (!strcmp(argv[1], "index")) {
+        int side = 192, max_val = 300, flags = 0;
+        for (int i = 4; i < argc; i++)
+            if (!strcmp(argv[i], "--side") && i + 1 < argc) side = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--max-val") && i + 1 < argc) max_val = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--big")) flags |= NT_WDS_BIG_PATCHES;
+        nt_wds_index ix;
+        const double t0 = now();
+        if (argc < 4 || nt_wds_index_build(argv[2], argv[3], side, max_val, flags, &ix)) { fprintf(stderr, "winding index: %s\n", nt_wds_error()); return 1; }
+        int np = 0;
+        for (int s = 0; s < ix.nscroll; s++) np += ix.scroll[s].npatch;
+        printf("winding index: %d scrolls, %d patches, %d train / %d val windows of %d^3 (%.2f s)\n", ix.nscroll, np, ix.ntrain, ix.nval, ix.side, now() - t0);
+        nt_wds_index_free(&ix);
+        return 0;
+    }
+    if (argc < 4) return 2;
+    const int meta_only = argc > 4 && !strcmp(argv[4], "--meta");
+    nt_surf s;
+    if ((meta_only ? nt_surf_meta : nt_surf_read)(argv[2], &s) || mkdirs(argv[3])) { fprintf(stderr, "winding dumpsurf: %s\n", nt_wds_error()); return 1; }
+    char p[4096];
+    snprintf(p, sizeof p, "%s/meta.json", argv[3]);
+    wfile(p, s.meta, strlen(s.meta));
+    if (!meta_only) {
+        snprintf(p, sizeof p, "%s/xyz.f32", argv[3]), wfile(p, s.xyz, sizeof(float) * 3 * (size_t)(s.rows * s.cols));
+        snprintf(p, sizeof p, "%s/valid.u8", argv[3]), wfile(p, s.valid, (size_t)(s.rows * s.cols));
+        char sh[64];
+        const int n = snprintf(sh, sizeof sh, "%lld %lld\n", (long long)s.rows, (long long)s.cols);
+        snprintf(p, sizeof p, "%s/shape.txt", argv[3]), wfile(p, sh, (size_t)n);
+    }
+    nt_surf_free(&s);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 3 && !strcmp(argv[1], "volume")) return volume_main(argc, argv);
+    if (argc >= 3 && (!strcmp(argv[1], "index") || !strcmp(argv[1], "dumpsurf"))) return data_main(argc, argv);
     if (argc < 3) {
         fprintf(stderr, "usage: winding infer|train CKPT.pt [--ref DIR] [--zarr PATH --zyx Z Y X] [--weights model|ema] [--steps N] [--out DIR] [--bench N] [--save F.nwck] [--export F.pt]\n");
         return 2;
