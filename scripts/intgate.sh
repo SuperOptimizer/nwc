@@ -46,6 +46,11 @@
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 usage() { sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2; }
+# (a gate on this machine's own hosts goes through the gate queue, scripts/gateq.sh: one gate at a time, queued commits
+# merged into one run; GATEQ=0 or INTGATE_DIRECT=1: not)
+if [ "${INTGATE_DIRECT:-0}" != 1 ] && [ "${GATEQ:-}" != 0 ] && [ -w "$(dirname "${GATEQ:-/data/nwc-gateq}")" ]; then
+    case " $* " in *" pod:"*|*" ssh:"*|*" -n "*|*" -h "*) ;; *) exec sh "$here/scripts/gateq.sh" submit "$@" ;; esac
+fi
 SHA= MCC=${NWC_MCC:-$HOME/.local/mcc/mcc} WORK= WARM=${INTGATE_WARM:-/data/nwc-warm} COSTS=$here/scripts/intgate-costs.txt PREV=
 TUNED=${INTGATE_TUNED:-} SEL=all EXCL= MICROC= REPO=$here DRY=0 UPDATE=1 PODS=${PODS:-/data/nwc-pods} PRE=1
 while getopts s:m:w:W:c:p:t:j:x:M:r:nNUPh o; do

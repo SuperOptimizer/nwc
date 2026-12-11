@@ -64,6 +64,13 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
   when its queue is done. A relaunched gate, or a second one, waits for the host (`LOCKWAIT` s, default 3600, then "host
   busy") instead of doubling up (the ultra batch's duplicate waiters: 20 min and false OOMs); a dead run's ownership is
   stale (its intgate.sh gone, or 4 h without a job on a remote host). No wrapper loops around the gate are needed.
+- **Queue** (scripts/gateq.sh): a gate on this machine's own hosts (`gpuN`, `cpu`; no pod or ssh host) is queued, not
+  run: one runner gates the queued commits that ask for the same options, compiler and hosts as one run, merged onto
+  origin/main (up to `GATEQ_MAX`, 4), and bisects a failing batch until each commit has its own verdict. The waiting
+  intgate.sh prints the gate's output as it runs and exits with its commit's verdict. A commit alone is gated as it is; a
+  merge whose tree a full gate passed passes at once; a gate whose waiters were all killed is stopped. `scripts/gateq.sh
+  list` shows the queue; `GATEQ=0` (or `INTGATE_DIRECT=1`) runs the gate directly. Nine gates queueing on two GPUs while
+  both sat idle (2026-12-10) are the reason.
 - **Output:** `WORK/time.log` (`step|host|start|end|exit|note`, epoch s: prep, seeding, build, every job),
   `WORK/jobs/<job>.out`, the logs on the host (`out/<job>/`), and `WORK/summary.txt`: every job's host, result, wall and
   predicted seconds, each host's busy and idle time, the wall time, PASS / FAIL. Exit 0 on PASS.
