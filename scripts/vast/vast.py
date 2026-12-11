@@ -276,7 +276,7 @@ def caps():
     long training run cannot starve the gates, or the reverse, and the total bounds them all. Defaults: gate 1.50, perf
     1.00, mega-train 2.50, general 1.00, total 2.50 (the user's cap, 2026-12-11; raised to ~5.00 for mega's SSL
     pretraining, M3, Dec 16-27, by editing the file, and back after)."""
-    c = {"gate": 1.50, "perf": 1.00, "mega-train": 2.50, "general": 1.00, "total": 2.50}
+    c = {"gate": 1.50, "perf": 2.00, "mega-train": 2.50, "general": 1.00, "total": 2.50}
     try:
         for l in open(os.path.join(PODS, "caps")):
             p = l.split()
