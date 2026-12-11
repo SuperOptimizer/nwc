@@ -32,8 +32,9 @@ net in examples/nets/.
 ## Integration (docs/integration.md is the full procedure)
 - Work goes to **main**. The user wants everything merged; don't park finished or WIP work on side branches.
 - Merge origin/main into your branch often (at least before reporting ready); stale branches cost the integrator.
-- Gate on forlindesk2: `sh scripts/intgate.sh -s <sha> -m ~/.local/mcc-<rev>/mcc -M <microc dir> -x smoke:dinovol_vit gpu0 gpu1 cpu`
-  (`-n` prints the plan). dinovol_vit's train needs 24 GB: not on a 16 GB card.
+- Gate on forlindesk2: `sh scripts/intgate.sh -s <sha> -m ~/.local/mcc-<rev>/mcc -M <microc dir> gpu0 gpu1 cpu`
+  (`-n` prints the plan). A job needing more GPU memory than every GPU of the gate has (dinovol_vit's train: 24 GB) is
+  skipped and listed as such, not failed; no -x needed.
 - Hosts are flock'd by the gate; never start a second runner on the same GPU (duplicate runners caused false OOMs).
 - **forlindesk2's gpu0 is the gates'** (the gate queue, scripts/gateq.sh: intgate.sh on local hosts queues itself; gates run
   on gpu0 + pods, /data/nwc-gateq/gpus and pods). Your own GPU runs: `flock /tmp/intgate-gpu1.lock ...` on gpu1, or a pod.

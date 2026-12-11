@@ -28,7 +28,8 @@
 #   -t NETS  the nets whose smoke tunes from scratch (NWC_TUNE=fresh; default $INTGATE_TUNED, else none: tuning was 78% of a
 #            cold net's wall for 2.7% of its step; "all": every net); the others run on cached picks, untuned
 #   -j SEL   the jobs, comma separated kinds or names (default all): mode, ref, det, nan, cpu, smoke, microc, smoke:ufsm_tiny ...
-#   -x SEL   jobs left out, named the same way (e.g. -x smoke:dinovol_vit when no host has the GPU memory; the summary says so)
+#   -x SEL   jobs left out, named the same way (the summary says so; a job needing more GPU memory than every GPU of the run
+#            has is skipped by itself, dinovol_vit on 16 GB cards)
 #   -M DIR   a built microc checkout: its make test as a job (on the cpu host); -M rev:SHA: microc at SHA, cloned from GitHub
 #            and built here once (/data/nwc-microc/SHA)
 #   -r REPO  the nwc repository the commit comes from (default this checkout)
@@ -428,6 +429,7 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
     *) tline "prep" "$h" "$t0" "$t1" 1 "${r:-no answer}"; echo "prep|$h|FAIL|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"
        echo "intgate: $h: prep failed: ${r:-no answer}: its jobs go to the other hosts"; return ;; esac
     mem=$(echo "$r" | sed -n 's/.*gpumem \([0-9][0-9]*\).*/\1/p'); mem=${mem:-0}
+    [ "$h" = cpu ] || echo "$h $mem" >> "$WORK/hostmem"
     k=1; [ "$h" = cpu ] || [ "$mem" = 0 ] || k=$SLOTS
     while [ $k -gt 1 ]; do slot "$h" "$mem" & k=$((k - 1)); done
     slot "$h" "$mem"
@@ -456,6 +458,14 @@ trap 'trap - INT TERM; podsdown; kill 0' INT TERM   # (stopped: its jobs on this
 for h in $HOSTS; do worker "$h" & done
 wait
 T1=$(date +%s)
+# a job needing more GPU memory than any of the run's GPUs has (all known) is skipped, not failed: dinovol_vit's train
+# needs 24 GB, no 16 GB card runs it (no -x to remember). A host whose prep failed fails the run anyway
+maxmem=$(awk '$2 == 0 { u = 1 } $2 > m { m = $2 } END { print u ? 0 : m + 0 }' "$WORK/hostmem" 2>/dev/null)
+: > "$WORK/skipped"
+if [ "${maxmem:-0}" -gt 0 ]; then
+    awk -v m="$maxmem" '$2 > m' "$WORK/queue" > "$WORK/skipped"
+    awk -v m="$maxmem" '!($2 > m)' "$WORK/queue" > "$WORK/queue.t" && mv "$WORK/queue.t" "$WORK/queue"
+fi
 left=$(wc -l < "$WORK/queue")
 tline gate all "$T0" "$T1" "$(grep -c '|FAIL|' "$WORK/results")" "$left jobs no host could run"
 
@@ -467,6 +477,7 @@ tline gate all "$T0" "$T1" "$(grep -c '|FAIL|' "$WORK/results")" "$left jobs no 
     echo
     printf '%-26s %-12s %-4s %6s %6s  %s\n' job host res wall pred detail
     sort -t'|' -k4,4nr "$WORK/results" | awk -F'|' '{ printf "%-26s %-12s %-4s %6s %6s  %s\n", $1, $2, $3, $4, $5, substr($6, 1, 140) }'
+    awk -v m="${maxmem:-0}" '{ printf "skipped (%s GB; the largest GPU here has %s): %s\n", $2, m, $3 }' "$WORK/skipped"
     awk -F'|' '{ print }' "$WORK/queue" | sed 's/^/not run (no host for it): /'
     echo
     printf '%-12s %6s %5s %6s\n' host busy jobs idle

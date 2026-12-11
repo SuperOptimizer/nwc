@@ -28,7 +28,7 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
 
        ssh forlindesk2
        cd /data/<checkout> && git fetch && git checkout <the stack's sha or a branch with scripts/intgate.sh>
-       sh scripts/intgate.sh -s <stack sha> -m ~/.local/mcc-<rev>/mcc -M /data/<microc checkout> -x smoke:dinovol_vit pod:auto pod:auto cpu
+       sh scripts/intgate.sh -s <stack sha> -m ~/.local/mcc-<rev>/mcc -M /data/<microc checkout> pod:auto pod:auto cpu
 
    `-s` takes a sha, HEAD, or a ref fetched from origin. ssh hosts get the source by `git archive` (unpushed is fine);
    pods fetch it from GitHub, so with a pod in the gate the sha must be pushed (the pod's prep fails otherwise).
@@ -61,7 +61,8 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
 - **Scheduling:** one queue, longest first; a host takes the next job it can run when it is free (LPT list scheduling).
   Costs come from the last run's measurements (`<warm>.times`, appended by every run) and else from
   scripts/intgate-costs.txt, which also gives a job's least GPU memory (dinovol_vit's train step does not fit 16 GB: it
-  needs a pod). A job no host can run is reported "not run", and the gate fails.
+  needs a pod). A job needing more than the largest GPU of the run has (every GPU's memory known) is "skipped", and the
+  gate can still pass; any other job no host ran (a host down, its prep failed) is "not run", and the gate fails.
 - **Locks:** a host's prep takes it for its run (its lock file free and no live run in its owner file, then the owner
   file), every job takes the lock for its time and runs only while its run owns the host, and the run gives the host up
   when its queue is done. A relaunched gate, or a second one, waits for the host (`LOCKWAIT` s, default 3600, then "host
