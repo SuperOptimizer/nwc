@@ -2617,7 +2617,7 @@ int main(int argc, char **argv)
     double tmin = 1e30, tsum = 0, tb0 = 0;
     const int async = !train && !getenv("WINDING_SYNC");
     /* train --bench: the timed steps launched async too (the next step's trace, gradient and graph key built on the host while
-       the device runs this one: synchronous, the host's ~N ms a step left the device idle, and a loaded host stretched it - the
+       the device runs this one: synchronous, the host's ~107 ms a step left the device idle, and a loaded host stretched it - the
        same commit 1970 ms a step quiet, 2215 at load 80). Not with --ref or the per-step debug checks, which read each step's
        values; a step's printed loss is the one before it (landed at this step's end). WINDING_SYNC=1: each step waited */
     const int tasync = train && bench && !ref && !getenv("WINDING_SYNC") && !getenv("WINDING_GRADCHECK") && !getenv("WINDING_PCHECK");
