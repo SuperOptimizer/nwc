@@ -638,7 +638,7 @@ from the 4th run on, as NWC_HOSTTIME), `step-nograph` under NWC_GRAPH=0.
 NWC_EXPLAIN=1, NWC_KEEP_SOURCE=1 and NWC_REMARKS=file: the kernels ranked by ms above their floor a step, each with its net
 op, every layer's remarks (lowering, emitters, the tuner's picks, mcc's with the source line) and its time against its floor;
 the step's remarks first. `nwc explain --diff A B` compares two runs' files: the kernels by the change in their ms (joined by
-key, else by net op and kind: a kernel whose text changed has a new key, shown `~`), the remarks gone and new (tier 1 and 2).
+key, else by net op and kind: a kernel whose text changed has a new key, shown `~`), the remarks gone and new (tier 1 and 2), and the kernels whose time against their floor rose more than NWC_DIFF_RATIO (default 10 %), valued at B's floor (a ratio survives a clock or GPU change; raw ms does not).
 scripts/mainreport.sh (warmmain runs it after its gate) keeps one per main for a few nets in /data/nwc-explain/<sha>/ on
 forlindesk2, each diffed against the previous main's.
 

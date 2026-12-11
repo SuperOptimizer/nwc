@@ -167,6 +167,7 @@ typedef struct {
     const char *mwhy;  /* ... the reason mat_below records */
     int *ep;          /* by list index: an elementwise node a direct conv's epilogue computes from its output (find_epis), the conv's
                          list index + 1 (the conv gets no buffer); else 0 */
+    char *bfm;   /* NWC_INF_BF16: the node's buffer stored bf16 by a QST kernel of its own value (null: none) */
 } lw;
 
 static int is_move(nwc_op op) { return op >= OP_RESHAPE && op <= OP_FLIP; }
@@ -1420,6 +1421,29 @@ static void qst_kernel(lw *L, nt_node *t)
     k->dc[0] = t->a[0], k->dc[1] = t->a[2], k->dc[2] = C, k->dc[3] = S;
 }
 
+/* an inference graph's conv operand stored bf16 (lower: NWC_INF_BF16): its writer is a QST kernel of the node's own value */
+static void qst_self(lw *L, nt_node *t)
+{
+    kern *k = L->k;
+    xpool *x = &k->p;
+    const jslot *q = &L->p->slot[k->out];
+    const int r = t->rank;
+    const int64_t C = t->shape[1], cl = q->cl, bw = nwc_slot_bw(q);
+    k->kind = K_QST, k->rank = r, k->nred = 1, k->red[0] = bw;
+    k->shape[0] = t->shape[0], k->shape[r - 1] = cl / bw;
+    int64_t S = 1;
+    for (int d = 2; d < r; d++) k->shape[d - 1] = t->shape[d], S *= t->shape[d];
+    var_ext(k);
+    int v[NT_MAXDIM + 1], idx[NT_MAXDIM];
+    for (int d = 0; d <= r; d++) v[d] = x_var(x, d);
+    const int ch = x_bin(x, B_ADD, x_bin(x, B_MUL, v[r - 1], x_ci(x, bw)), v[r]);
+    idx[0] = v[0], idx[1] = cl > C ? x_bin(x, B_MIN, ch, x_ci(x, C - 1)) : ch;
+    for (int d = 2; d < r; d++) idx[d] = v[d - 1];
+    k->root = expr(L, t, idx, 1);
+    if (cl > C) k->root = x_sel(x, x_bin(x, B_LT, ch, x_ci(x, C)), k->root, x_cf(x, 0));
+    k->dc[0] = NT_FMT_BF16, k->dc[1] = 0, k->dc[2] = C, k->dc[3] = S;
+}
+
 /* a QST kernel's channel sums (find_qsums) are deterministic: each tile of 32 positions stores its sums in a row of partials
    [tiles][C] (stg 32: its own row, added once into zeroes), and a kernel after it sums the rows in order into the SUM's
    buffer ([C], or [N][C] when the batch is kept: a batch entry's tiles are consecutive, its positions a multiple of 32).
@@ -1616,6 +1640,10 @@ static void build_kernel(lw *L, nt_node *t, int out)
     int v[2 * NT_MAXDIM + 4];
     if (L->m2_of[t->lix - 1] >= 0) {
         m2_kernel(L, t, t->lix - 1);
+        return;
+    }
+    if (L->bfm && L->bfm[t->lix - 1]) {   /* (NWC_INF_BF16) */
+        qst_self(L, t);
         return;
     }
     if (L->ep[t->lix - 1] > 0) {   /* the conv's epilogue computes it (find_epis) */
@@ -2757,6 +2785,34 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     for (int i = 0; i < n; i++) L.stat_of[i] = L.m2_of[i] = -1;
     if (backend == BK_GPU) find_stats(&L);
     lower_layout(&L, nr, roots);
+    /* an inference graph's materialised conv operand (NWC_INF_MAT) read only by direct forward convs on the bf16 mma: stored
+       bf16 (each conv rounds it so when staging it anyway), written by a QST kernel. NWC_INF_BF16=1; off by default: winding infer
+       (PRO 4500, untuned) 465 -> 466 ms, the 192^3 concat writers 6.65 -> 5.11 and 5.52 -> 3.64 ms but the 3x3 convs staging the
+       bf16 operand slower than the f32 one (65x32 8.85 -> 11.13, 64x48 10.2 -> 11.6 ms; the 1x1 ones 4.24 -> 3.63) */
+    {
+        const char *ib = getenv("NWC_INF_BF16"), *gm = getenv("NWC_GEMM");
+        const int on = inf_mat && ib && strcmp(ib, "0") && gm && !strcmp(gm, "bf16");
+        for (int i = 0; on && i < n; i++) {
+            nt_node *t = L.g.list[i];
+            const int s = L.slot[i];
+            if (s < 0 || is_leaf(t) || is_kernel_op(t) || t->op == OP_QUANT || p->slot[s].kind != SB_TEMP || !p->slot[s].cl || p->slot[s].dt != NT_F32 ||
+                t->rank != 5 || t->dt != NT_F32 || L.ep[i] || L.absorb[i] || L.stat_of[i] >= 0 || L.m2_of[i] >= 0 || L.qsum[i] >= 0)
+                continue;
+            int ok = 1, nu = 0;
+            for (int r = 0; r < nr; r++) ok &= roots[r] != t;
+            for (int j = i + 1; ok && j < n; j++) {
+                const nt_node *u = L.g.list[j];
+                for (int k = 0; k < u->nin; k++)
+                    if (u->in[k] == t) {
+                        nu++;
+                        ok &= k == 0 && u->op == OP_CONV && u->shape[1] >= inf_mat && dconv_ok(&L, u) && !conv_strided(u) && !conv_fma(&L, u);
+                    }
+            }
+            if (!ok || nu != L.g.users[i]) continue;
+            if (!L.bfm) L.bfm = calloc((size_t)n, 1);
+            L.bfm[i] = 1, p->slot[s].dt = (nt_dtype)ST_BF16;
+        }
+    }
     for (int i = 0; i < n; i++) {
         const int q = L.qsum[i];
         if (q >= 0 && q < i) continue;   /* (a QST and the SUM it computes: built at the first of the two) */
@@ -2851,7 +2907,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     }
     if (getenv("NWC_KDUMP")) kdump(p);
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.epw), free(L.matw);
+    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.epw), free(L.matw), free(L.bfm);
     release(&L.g);
     roofline(p);
     nwc_plan(p);   /* the arena: temporaries, and on the GPU the inputs too (plan.c) */

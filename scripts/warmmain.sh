@@ -24,7 +24,12 @@ if [ -f $P ] && read opg osha < $P && [ -n "$opg" ] && kill -0 -"$opg" 2>/dev/nu
     done
 fi
 # in a session of its own, so that stopping it stops only the gate and not whatever started it
-# then main's perf report (scripts/mainreport.sh: nwc explain on a few nets, diffed against the previous main's)
-exec setsid -w sh -c 'echo "$$ $2" > "$1"; sh "$3/scripts/intgate.sh" -s "$2" -m "$4" -U -x smoke:dinovol_vit gpu0 gpu1 cpu; r=$?
-    [ "${MAINREPORT:-1}" = 0 ] || sh "$3/scripts/mainreport.sh" "$2" "$4"; exit $r' \
+# main's perf report (scripts/mainreport.sh: nwc explain on a few nets, diffed against the previous main's), in a session of its
+# own: a newer main's warmmain does not stop it (it queues for gpu0 between the gates' runs, and for the report lock)
+if [ "${MAINREPORT:-1}" != 0 ]; then
+    L=/data/nwc-explain/logs s12=$(echo "$sha" | cut -c1-12)
+    mkdir -p "$L" && cp "$here/scripts/mainreport.sh" "$L/mainreport-$s12.sh"   # (a copy: this checkout moves on with the next main)
+    MAINREPORT_REPO=$here setsid nohup sh "$L/mainreport-$s12.sh" "$sha" "$MCC" < /dev/null > "$L/$s12.log" 2>&1 &
+fi
+exec setsid -w sh -c 'echo "$$ $2" > "$1"; exec sh "$3/scripts/intgate.sh" -s "$2" -m "$4" -U -x smoke:dinovol_vit gpu0 gpu1 cpu' \
     sh "$P" "$sha" "$here" "$MCC"
