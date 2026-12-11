@@ -304,7 +304,7 @@ int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weigh
 /* attn_cu.c: the flash-attention kernels on the tensor cores (NWC_GEMM=bf16), their launch shape */
 int nwc_attn_tc(const kern *);                                  /* 0: the scalar kernel of emit.c */
 int nwc_attn_simt(const kern *);                                /* the f32 tiled forward (attn_cu.c) */
-int nwc_attn_fa2(int64_t D, int64_t Dv);                       /* the backward with rowsum(dO o) an input, dq by atomics */
+int nwc_attn_fa2(int64_t Sk, int64_t D, int64_t Dv);                       /* the backward with rowsum(dO o) an input, dq by atomics */
 int nwc_attn_zero(const kern *);                                /* its mode: 2 float atomics (its output zeroed before it), 3 fixed point */
 int nwc_attn_fixed(const kern *);                               /* the backward v3: k<i>_p, k<i>, k<i>_f on k->part (attn_cu.c emit_bwd3) */
 size_t nwc_attn_part_bytes(const kern *, size_t *zb);           /* its scratch bytes, the first zb of them cleared */

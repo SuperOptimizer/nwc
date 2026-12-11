@@ -101,11 +101,15 @@ static void f8_plan(aplan *c)
     c->NG = (int)((c->nqt + G - 1) / G), c->G = (int)((c->nqt + c->NG - 1) / c->NG);
 }
 
-static int attn_bmode(void)   /* 0 none, 1 q, 2 atomic, 3 fixed */
+/* 0 none, 1 q, 2 atomic, 3 fixed (v3). NWC_ATTN_FA2 unset: by the keys - v3 from 1536 of them, q below. Train step of the
+   attention alone, d48, RTX 5060 Ti, v3 / q ms: S256 BH3072 23.6 / 15.4, S384 BH2048 25.6 / 19.9, S1024 BH256 11.7 / 10.7,
+   S2048 BH64 8.49 / 9.07, S4096 BH16 7.00 / 8.25, winding's S13829 BH10 42.1 / 53.4 (forlindesk2 /data/ovs/ab3.log). (v3's
+   NaN in vwt's train under NWC_ACT=fp8 was the redfuse read-before-write, fixed in a414cbf, not v3's) */
+static int attn_bmode(int64_t Sk)
 {
     const char *e = getenv("NWC_ATTN_FA2");
-    /* (unset: q for now - v3 gives NaN in vwt's train under NWC_ACT=fp8, not yet understood; 1 v3) */
-    return !e || !*e || !strcmp(e, "q") ? 1 : !strcmp(e, "1") ? 3 : !strcmp(e, "0") ? 0 : !strcmp(e, "atomic") ? 2 : 1;
+    if (!e || !*e) return Sk >= 1536 ? 3 : 1;
+    return !strcmp(e, "q") ? 1 : !strcmp(e, "1") ? 3 : !strcmp(e, "0") ? 0 : !strcmp(e, "atomic") ? 2 : 1;
 }
 #define ATTN_NKB(c) (((c).Sk + 127) / 128 * 128 / (c).BK)
 static int b3_smem(const aplan *c, int *oV, int *oQ, int *oG, int *oR, int *oD, int *oS);
@@ -121,7 +125,7 @@ static void plan(const kern *k, aplan *c)
     /* forward: q, k, v tiles; backward: q, dO, k, v tiles and per query its log-sum-exp and rowsum(dO o) */
     c->smem = (size_t)64 * 2 * (c->QS + c->KS + c->VS);
     if (c->bwd) c->smem = (size_t)64 * 2 * (c->QS + c->KS + 2 * c->VS) + 64 * 8;
-    if (c->bwd && k->part && attn_bmode() == 3) {   /* (emit_bwd3: 8 warps, a key tile of 128) */
+    if (c->bwd && k->part && attn_bmode(c->Sk) == 3) {   /* (emit_bwd3: 8 warps, a key tile of 128) */
         const char *ek = getenv("NWC_ATTN_BK"), *ed = getenv("NWC_ATTN_DB");
         c->fa2 = 3, c->BK = ek && atoi(ek) == 64 ? 64 : 128, c->NW = c->BK / 16, c->DB = !(ed && !strcmp(ed, "0"));
         /* (winding's 13829 x 13829 d48 b10, a launch own / ptxas: RTX PRO 4500 128 double 11.2 / 9.0 ms, 128 single 11.6 /
@@ -137,7 +141,7 @@ static void plan(const kern *k, aplan *c)
             c->smem = (size_t)b3_smem(c, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
         }
     } else if (c->bwd && k->at[7] >= 0) {
-        c->fa2 = attn_bmode() == 2 ? 2 : 1;
+        c->fa2 = attn_bmode(c->Sk) == 2 ? 2 : 1;
         if (c->fa2 == 2) c->smem += 64 * 72 * 2 + 64 * 4;   /* (dS of a tile, keys x queries, for dq) */
     }
     c->f8 = !c->bwd && (int)k->dc[8] && nwc_gpu_has(GPU_MXMMA);   /* (block-scaled mma: sm_120a only; else bf16) */
@@ -160,13 +164,13 @@ static void plan(const kern *k, aplan *c)
    the query blocks' 7). NWC_ATTN_FA2: 1 dq in 64-bit fixed point, a query's scale from a bound on its row (graph.c),
    the same bits in every run; unset or q the query blocks' dq; atomic float atomics (not the same bits run to run); 0 summed in
    the kernel, the query blocks' dq */
-int nwc_attn_fa2(int64_t D, int64_t Dv)   /* (the q and atomic modes' rowsum(dO o) input; v3 computes its own: attn_prep) */
+int nwc_attn_fa2(int64_t Sk, int64_t D, int64_t Dv)   /* (the q and atomic modes' rowsum(dO o) input; v3 computes its own: attn_prep) */
 {
     const char *g = getenv("NWC_GEMM");
-    const int m = attn_bmode();
+    const int m = attn_bmode(Sk);
     return g && !strcmp(g, "bf16") && D <= 128 && Dv <= 128 && (m == 1 || m == 2);
 }
-int nwc_attn_fixed(const kern *k) { return k->kind == K_ATTN && k->dc[7] && nwc_attn_tc(k) && attn_bmode() == 3; }
+int nwc_attn_fixed(const kern *k) { return k->kind == K_ATTN && k->dc[7] && nwc_attn_tc(k) && attn_bmode(k->dc[2]) == 3; }
 int nwc_attn_zero(const kern *k)
 {
     if (k->kind != K_ATTN || !k->dc[7] || k->at[7] < 0 || !nwc_attn_tc(k)) return 0;
