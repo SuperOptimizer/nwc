@@ -191,6 +191,8 @@ typedef struct glaunch {
     size_t zbytes;
     const char *fname;       /* a kernel to run after it on the same buffers (conv_cu.c stats_fin, emit.c emit_cu_gemm_fin), or null */
     unsigned fgrid[3], fblock[3];   /* its launch shape */
+    const char *pname;       /* a kernel to run before it on the same buffers (emit.c emit_cu_gemm_pre), or null */
+    unsigned pgrid[3], pblock[3];
 } glaunch;
 /* plan.c: a copy between the arena and host memory before kernel `at` (dir 0 down, 1 up) */
 typedef struct { int at, dir, slot; size_t hoff, bytes; } jxfer;
@@ -284,6 +286,8 @@ int nwc_conv_wino(const kern *);                                  /* CONV: its p
 void nwc_conv_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem, int *zero);
 int64_t nwc_conv_chunks(const kern *);
 void nwc_conv_desc(const kern *, char *buf, size_t n);
+int nwc_gemm_pre(const kern *);                                   /* <name>_p before it: the block-scaled GEMM's operands rounded once */
+void nwc_gemm_pre_grid(const kern *, unsigned grid[3], unsigned block[3]);
 int nwc_conv_fin(const kern *);   /* its statistics finished by a kernel of their own after it, k<i>_f (glaunch fname) */
 int64_t nwc_conv_wgq_bytes(const kern *);   /* the mxf4 weight gradient's CONVW: its rounded operands' bytes */
 int nwc_sms(void);   /* the device's SMs (conv_cu.c) */

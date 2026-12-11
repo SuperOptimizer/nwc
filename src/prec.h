@@ -20,7 +20,7 @@ char *nwc_prec_ref(const psite *S, int ns);   /* the all-f32 choice (weights NWC
 void nwc_prec_apply(const char *as, int nr, nt_node **roots, void *undo);
 void *nwc_prec_log(void);   /* an empty undo log */
 /* prec.c's candidate choices from the pruned sites (cand[c] malloc'd) */
-enum { NWC_PREC_NC = 7 };
+enum { NWC_PREC_NC = 8 };
 void nwc_prec_cands(const psite *S, int ns, const char *head, char *cand[NWC_PREC_NC]);   /* (head: sites kept f32, or nullptr) */
 
 /* a trial: the step's outputs first, then its assignments; the parameters saved, restored after every run */
