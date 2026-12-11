@@ -144,12 +144,13 @@ static void plan(const kern *k, aplan *c)
     /* (fewer 64-query tiles than 2 an SM: bf16, its blocks smaller; dinovol's 517 x 517 x 10: 0.026 ms against fp8's 0.048) */
     if (k->dc[8] == 1 && c->B * c->nqt < 2 * sms()) c->f8 = 0;   /* (dc[8] 2: NWC_ATTN_FP8=1, fp8 regardless) */
     if (c->f8) f8_plan(c);
-    else if (!c->bwd) {   /* the bf16 forward: NWC_ATTN_QT=128 - 128 queries (8 warps) a block, each key tile staged once for twice the queries */
+    else if (!c->bwd) {
+        /* the bf16 forward: 128 queries (8 warps) a block where that still gives every SM two blocks, each key tile staged once
+           for twice the queries (winding's 13829^2 d48 b10: 4.81 -> 4.49 ms, RTX PRO 4500). NWC_ATTN_QT=64 / 128: forced */
         const char *eq = getenv("NWC_ATTN_QT");
-        if (eq && atoi(eq) == 128) {
-            c->QT = 128, c->NW = 8, c->nqt = (c->Sq + 127) / 128;
-            c->smem = (size_t)2 * (c->QT * c->QS + 64 * c->KS + 64 * c->VS);
-        }
+        const size_t sm = (size_t)2 * (128 * c->QS + 64 * c->KS + 64 * c->VS);
+        const int q128 = eq ? atoi(eq) == 128 : c->B * ((c->Sq + 127) / 128) >= 2 * sms();
+        if (q128 && sm <= (size_t)nwc_gpu_smem()) c->QT = 128, c->NW = 8, c->nqt = (c->Sq + 127) / 128, c->smem = sm;
     }
 }
 
@@ -512,15 +513,6 @@ static int attn_pf(void)
     return v;
 }
 
-/* NWC_ATTN_CRS (default on): the forward rescales its output sums only when a row's running max rose somewhere in the warp
-   (else every factor is exactly 1: the same bits) */
-static int attn_crs(void)
-{
-    static int v = -1;
-    if (v < 0) v = !getenv("NWC_ATTN_CRS") || atoi(getenv("NWC_ATTN_CRS"));
-    return v;
-}
-
 static void emit_fwd(sbuf *b, const jprog *p, int ki, const aplan *c)
 {
     const kern *k = &p->k[ki];
@@ -567,9 +559,9 @@ static void emit_fwd(sbuf *b, const jprog *p, int ki, const aplan *c)
            n);
         sb(b, "        l0 += s%d_0 + s%d_1, l1 += s%d_2 + s%d_3;\n", n, n, n, n);
     }
-    if (attn_crs()) sb(b, "        if (__any_sync(0xffffffffu, c0 != 1.f || c1 != 1.f)) {\n");
+    /* (always: rescaling only when a row's max rose somewhere in the warp, __any_sync, cost more than the multiplies it saved:
+       winding's 13829^2 d48 b10 4.49 -> 4.76 ms, RTX PRO 4500) */
     for (int n = 0; n < NO; n++) sb(b, "        o%d_0 *= c0, o%d_1 *= c0, o%d_2 *= c1, o%d_3 *= c1;\n", n, n, n, n);
-    if (attn_crs()) sb(b, "        }\n");
     s_to_a(b, "s", "pa");
     pv_tile(b, "o", "pa", "va", c->VS, NO);
     sb(b, "    }\n");
