@@ -99,10 +99,15 @@ static const char mxq_src[] = {
     , 0};
 
 static const char cpu_gemm_prelude[];
+static const char *ctype(nt_dtype dt);
+/* a store's conversion, %svalue%s with stend: a bf16 slot's nwc_stbf(value) (nearest even, mxq.inc), else a cast to the slot's type */
+static const char *stcast(nt_dtype dt), *stend(nt_dtype dt);
 static const char *ctype(nt_dtype dt)
 {
     return dt == NT_F32 ? "float" : dt == NT_I32 ? "int32_t" : (int)dt == ST_BF16 ? "uint16_t" : "uint8_t";
 }
+static const char *stcast(nt_dtype dt) { return (int)dt == ST_BF16 ? "nwc_stbf(" : dt == NT_F32 ? "(float)" : dt == NT_I32 ? "(int32_t)" : "(uint8_t)"; }
+static const char *stend(nt_dtype dt) { return (int)dt == ST_BF16 ? ")" : ""; }
 /* ---- shapes as arguments ----
    A GPU map's sizes, strides and counts, and its expressions' constants, are printed as markers \001<type><hex>\002 that the
    build turns into kernel parameters (jit.c klift): kernels that differ only in their shapes are then one text, compiled
@@ -786,10 +791,10 @@ static void emit_c_kernel(sbuf *b, const jprog *p, int ki)
             }
         acc_add(b, k, k->root, ind);
         while (ind > ind0) ind -= 4, sb(b, "%*s}\n", ind, "");
-        sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = (%s)acc;\n", ctype(p->slot[k->out].dt));
+        sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = %sacc%s;\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
     } else {
-        sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->out].dt), k->root);
-        for (int j = 0; j < k->nxo; j++) sb(b, "%*sb%d[", ind, "", k->xo[j]), out_index(b, k), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->xo[j]].dt), k->xr[j]);
+        sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = %st%d%s;\n", stcast(p->slot[k->out].dt), k->root, stend(p->slot[k->out].dt));
+        for (int j = 0; j < k->nxo; j++) sb(b, "%*sb%d[", ind, "", k->xo[j]), out_index(b, k), sb(b, "] = %st%d%s;\n", stcast(p->slot[k->xo[j]].dt), k->xr[j], stend(p->slot[k->xo[j]].dt));
     }
     while (ind > 8) ind -= 4, sb(b, "%*s}\n", ind, "");
     sb(b, "    }\n}\n");
@@ -1237,8 +1242,8 @@ static void emit_tmap(sbuf *b, const jprog *p, const kern *k, int vo, int vi)
             sub_cut = cut;
             emit_sub(b, k, k->root, 16);
             sub_cut = -1;
-            sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->out].dt), k->root);
-        } else sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = (%s)tl[tx][j];\n", ctype(p->slot[k->out].dt));
+            sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = %st%d%s;\n", stcast(p->slot[k->out].dt), k->root, stend(p->slot[k->out].dt));
+        } else sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = %stl[tx][j]%s;\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
         sb(b, "            }\n        }\n        __syncthreads();\n");
     }
     sb(b, "    }\n}\n");
@@ -1628,7 +1633,7 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             sb(b, "        {\n            %s a = sh[%d][threadIdx.x * G];\n", aty, r);
             sb(b, "            for (int i = 1; i < J * G; i++) { const %s u = sh[%d][i / G * TF + threadIdx.x * G + i %% G]; %s }\n", aty, r, cmb);
             if (part) sb(b, "            ((volatile float *)b%d)[T + ((int64_t)%d * T + threadIdx.x) * gridDim.x + blockIdx.x] = a;\n", k->part - 1, r);
-            else sb(b, "            b%d[", outs[r]), out_index(b, k), sb(b, "] = (%s)a;\n", ctype(p->slot[outs[r]].dt));
+            else sb(b, "            b%d[", outs[r]), out_index(b, k), sb(b, "] = %sa%s;\n", stcast(p->slot[outs[r]].dt), stend(p->slot[outs[r]].dt));
             sb(b, "        }\n");
         }
         sb(b, "    }\n");
@@ -1655,7 +1660,7 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         for (int r = 0; r < NR; r++) {
             sb(b, "        {\n            %s a = sh[%d][threadIdx.x];\n", aty, r);
             sb(b, "            for (int i = 1; i < 256 / T; i++) { const %s u = sh[%d][i * T + threadIdx.x]; %s }\n", aty, r, cmb);
-            sb(b, "            b%d[", outs[r]), out_index(b, k), sb(b, "] = (%s)a;\n        }\n", ctype(p->slot[outs[r]].dt));
+            sb(b, "            b%d[", outs[r]), out_index(b, k), sb(b, "] = %sa%s;\n        }\n", stcast(p->slot[outs[r]].dt), stend(p->slot[outs[r]].dt));
         }
         sb(b, "    }\n}\n");
         lv_free(&L);
@@ -1693,9 +1698,9 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             sb(b, "            __syncthreads();\n            sh[threadIdx.x] = a;\n            __syncthreads();\n");
             sb(b, "            for (int s = 128; s > 0; s >>= 1) {\n                if ((int)threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];\n"
                   "                __syncthreads();\n            }\n");
-            sb(b, "            if (threadIdx.x == 0) b%d[", k->out), out_index(b, k), sb(b, "] = (%s)sh[0];\n        }\n", ctype(p->slot[k->out].dt));
+            sb(b, "            if (threadIdx.x == 0) b%d[", k->out), out_index(b, k), sb(b, "] = %ssh[0]%s;\n        }\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
         } else if (S > 1) sb(b, "        if (threadIdx.x == 0) atomicAdd(&b%d[", k->out), out_index(b, k), sb(b, "], (%s)sh[0]);\n", ctype(p->slot[k->out].dt));
-        else sb(b, "        if (threadIdx.x == 0) b%d[", k->out), out_index(b, k), sb(b, "] = (%s)sh[0];\n", ctype(p->slot[k->out].dt));
+        else sb(b, "        if (threadIdx.x == 0) b%d[", k->out), out_index(b, k), sb(b, "] = %ssh[0]%s;\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
         sb(b, "        __syncthreads();\n    }\n}\n");
         lv_free(&L);
         return;
@@ -1738,11 +1743,11 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             sb(b, "        if (last && w == 0 && p < %s) {\n            __threadfence();\n            float a = 0;\n", num('l', total));
             sb(b, "            for (int j = 0; j < %d; j++) a += ((volatile float *)b%d)[%s + (int64_t)p * %d + j];\n", S, ps, num('l', total), S);
             unravel32(b, 0, k->rank, k->shape, "p", 12);
-            sb(b, "            b%d[", k->out), out_index(b, k), sb(b, "] = (%s)a;\n        }\n", ctype(p->slot[k->out].dt));
+            sb(b, "            b%d[", k->out), out_index(b, k), sb(b, "] = %sa%s;\n        }\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
         } else {
             sb(b, "            }\n            if (p < %s) {\n", num('l', total));
             unravel32(b, 0, k->rank, k->shape, "p", 16);
-            sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = (%s)acc;\n            }\n        }\n", ctype(p->slot[k->out].dt));
+            sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = %sacc%s;\n            }\n        }\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
         }
         sb(b, "        __syncthreads();\n    }\n}\n");
         lv_free(&L);
@@ -1773,7 +1778,7 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         sb(b, "        }\n        for (int o = 16; o > 0; o >>= 1) {\n            const %s u = __shfl_xor_sync(0xffffffffu, acc, o);\n", aty);
         if (k->redop == R_SUM) sb(b, "            acc += u;\n");
         else sb(b, "            acc = u > acc ? u : acc;\n");
-        sb(b, "        }\n        if (lane == 0) b%d[", k->out), out_index(b, k), sb(b, "] = (%s)acc;\n", ctype(p->slot[k->out].dt));
+        sb(b, "        }\n        if (lane == 0) b%d[", k->out), out_index(b, k), sb(b, "] = %sacc%s;\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
         sb(b, "    }\n}\n");
         lv_free(&L);
         return;
@@ -1793,15 +1798,15 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             unravel_i32(b, k, total, f32, 16);
             emit_level(b, &L, 1, 16);
             sb(b, "                r%d = t%d;\n                o%d = ", u, k->root, u), out_index_flat(b, k, "p", f32 < 0 ? total : -1), sb(b, ";\n");
-            for (int j = 0; j < k->nxo; j++) sb(b, "                b%d[o%d] = (%s)t%d;\n", k->xo[j], u, ctype(p->slot[k->xo[j]].dt), k->xr[j]);
+            for (int j = 0; j < k->nxo; j++) sb(b, "                b%d[o%d] = %st%d%s;\n", k->xo[j], u, stcast(p->slot[k->xo[j]].dt), k->xr[j], stend(p->slot[k->xo[j]].dt));
             sb(b, "            }\n");
         }
-        for (int u = 0; u < 4; u++) sb(b, "            b%d[o%d] = (%s)r%d;\n", k->out, u, ctype(p->slot[k->out].dt), u);
+        for (int u = 0; u < 4; u++) sb(b, "            b%d[o%d] = %sr%d%s;\n", k->out, u, stcast(p->slot[k->out].dt), u, stend(p->slot[k->out].dt));
         sb(b, "        } else\n            for (int p = p0; p < %s; p += st) {\n", num('i', total));
         unravel_i32(b, k, total, f32, 16);
         emit_level(b, &L, 1, 16);
-        for (int j = 0; j < k->nxo; j++) sb(b, "                b%d[", k->xo[j]), out_index_flat(b, k, "p", f32 < 0 ? total : -1), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->xo[j]].dt), k->xr[j]);
-        sb(b, "                b%d[", k->out), out_index_flat(b, k, "p", f32 < 0 ? total : -1), sb(b, "] = (%s)t%d;\n            }\n    }\n}\n", ctype(p->slot[k->out].dt), k->root);
+        for (int j = 0; j < k->nxo; j++) sb(b, "                b%d[", k->xo[j]), out_index_flat(b, k, "p", f32 < 0 ? total : -1), sb(b, "] = %st%d%s;\n", stcast(p->slot[k->xo[j]].dt), k->xr[j], stend(p->slot[k->xo[j]].dt));
+        sb(b, "                b%d[", k->out), out_index_flat(b, k, "p", f32 < 0 ? total : -1), sb(b, "] = %st%d%s;\n            }\n    }\n}\n", stcast(p->slot[k->out].dt), k->root, stend(p->slot[k->out].dt));
         lv_free(&L);
         return;
     }
@@ -1856,10 +1861,10 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             }
         acc_add(b, k, k->root, ind);
         while (ind > 8) ind -= 4, sb(b, "%*s}\n", ind, "");
-        sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = (%s)acc;\n", ctype(p->slot[k->out].dt));
+        sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = %sacc%s;\n", stcast(p->slot[k->out].dt), stend(p->slot[k->out].dt));
     } else {
-        sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->out].dt), k->root);
-        for (int j = 0; j < k->nxo; j++) sb(b, "%*sb%d[", ind, "", k->xo[j]), out_index(b, k), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->xo[j]].dt), k->xr[j]);
+        sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = %st%d%s;\n", stcast(p->slot[k->out].dt), k->root, stend(p->slot[k->out].dt));
+        for (int j = 0; j < k->nxo; j++) sb(b, "%*sb%d[", ind, "", k->xo[j]), out_index(b, k), sb(b, "] = %st%d%s;\n", stcast(p->slot[k->xo[j]].dt), k->xr[j], stend(p->slot[k->xo[j]].dt));
     }
     sb(b, "    }\n}\n");
     lv_free(&L);

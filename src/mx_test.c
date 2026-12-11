@@ -394,6 +394,45 @@ static int test_act_mx_convs(void)
 }
 NWC_TEST_F(act_mx_convs, NWC_T_QUICK | NWC_T_HW | NWC_T_PLAIN);   /* (it sets NWC_ACT itself; sm_120a: the block-scaled mma) */
 
+/* NWC_GEMM=bf16: a tensor an elementwise map writes and only bf16 GEMMs read (the forward's and, through a transpose, the weight
+   gradient's) stored bf16 (lower.c gemm_bf16_store): the loss and gradients the same to the bit as stored f32 */
+static int test_gemm_bf16_store(void)
+{
+    if (!have_gpu()) {
+        printf("  skipped: no GPU\n");
+        return NWC_SKIP;
+    }
+    nwc_set_backend(BK_GPU);
+    enum { B = 4, M = 96, K = 64, N = 80 };
+    static float x[B * M * K];
+    for (int i = 0; i < B * M * K; i++) x[i] = (float)sin(i * 0.37) * 1.7f;
+    nt w1 = nt_param("gbs_w1", 2, (int64_t[]){K, N}), w2 = nt_param("gbs_w2", 2, (int64_t[]){N, K});
+    nt_init_he(w1, K, 301), nt_init_he(w2, N, 302);
+    float loss[2], g[2][2][K * N];
+    int nb[2];
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_ACT");
+    for (int r = 0; r < 2; r++) {
+        setenv("NWC_GEMM_BF16_STORE", r ? "1" : "0", 1);
+        nwc_jit_reset();
+        nt_step_begin();
+        nt h = nt_input(NT_F32, 3, (int64_t[]){B, M, K}, x);
+        nt a = nt_silu(h);                                   /* (elementwise, read by the GEMM and the weight gradient) */
+        nt y = nt_matmul(a, w1);
+        nt z = nt_matmul(nt_mul(nt_silu(y), y), w2);         /* (a product only GEMMs read: fc2's input) */
+        nt ls = nt_mean_all(nt_square(z)), ws[2] = {w1, w2}, gs[2];
+        nt_grad(ls, 2, ws, gs);
+        nt_out(ls, &loss[r]), nt_out(gs[0], g[r][0]), nt_out(gs[1], g[r][1]);
+        nt_step_end();
+        nb[r] = nwc_gemm_bf16_last;
+    }
+    unsetenv("NWC_GEMM_BF16_STORE"), unsetenv("NWC_GEMM"), unsetenv("NWC_PREC");
+    nwc_jit_reset();
+    const int same = !memcmp(&loss[0], &loss[1], sizeof loss[0]) && !memcmp(g[0], g[1], sizeof g[0]);
+    printf("  stored bf16: %d tensors (off: %d); loss %.9g / %.9g, gradients %s\n", nb[1], nb[0], loss[0], loss[1], same ? "the same bits" : "DIFFER");
+    return !same || nb[1] < 1 || nb[0] != 0 || !isfinite(loss[0]);
+}
+NWC_TEST_F(gemm_bf16_store, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_GEMM itself) */
+
 /* the fp8 stores encode y itself where they quantized then encoded (enc(q(y)) = enc(y), mx_codec): the same bytes, so the same
    outputs bit for bit, against the kernels with the quantize (nwc_q8_requant); the plain and staged-norm nets, stride 2, a bias,
    so the direct convs' epilogues, the data gradient's, the GEMMs' stores and the weight packs all run both ways */

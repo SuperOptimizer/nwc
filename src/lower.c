@@ -2198,6 +2198,50 @@ static void find_epis(lw *L, int *mat, int nr, nt_node *const *roots)
     }
 }
 
+/* NWC_GEMM=bf16 (auto's): a tensor an elementwise map writes and only bf16 GEMMs read (through views) is stored bf16. Each GEMM
+   rounds its f32 operand to bf16, nearest even, as the store does (mxq.inc nwc_bfc): the same operands to the bit, half the bytes
+   kept and read. Training keeps such tensors for the weight gradient: winding's SwiGLU product (fc2's input) and the norms feeding
+   qkv and fc1 at 192^3, stored f32 for the backward. NWC_GEMM_BF16_STORE=0: f32 */
+static int gemm_bf16_reader(const lw *L, const int *mat, const nt_node *t, int depth)
+{
+    const char *gx = getenv("NWC_GEMM_MX");
+    int nu = 0, ok = 1;
+    for (int j = t->lix; ok && j < L->g.n; j++) {
+        const nt_node *u = L->g.list[j];
+        for (int k = 0; ok && k < u->nin; k++) {
+            if (u->in[k] != t) continue;
+            nu++;
+            if (u->op == OP_RESHAPE || u->op == OP_PERMUTE)   /* (a view the GEMM's operand expression reads through) */
+                ok = depth < 4 && !mat[j] && L->slot[j] < 0 && gemm_bf16_reader(L, mat, u, depth + 1);
+            else
+                ok = u->op == OP_MATMUL && u->dt == NT_F32 && !u->a[0] && !mm_tiny(u) && !(gx && *gx) &&
+                     !(u->a[4] > 0 && (u->a[5] == NWC_W_E4M3 || u->a[5] == NWC_W_DEF));
+        }
+    }
+    return ok && nu == L->g.users[t->lix - 1] && nu > 0;
+}
+int nwc_gemm_bf16_last;   /* (the last lowering's tensors stored so: tests) */
+static void gemm_bf16_store(lw *L, const int *mat, int nr, nt_node *const *roots)
+{
+    jprog *p = L->p;
+    nwc_gemm_bf16_last = 0;
+    const char *e = getenv("NWC_GEMM_BF16_STORE"), *gm = getenv("NWC_GEMM");
+    if (p->backend != BK_GPU || (e && !strcmp(e, "0")) || !gm || strcmp(gm, "bf16")) return;
+    for (int i = 0; i < L->g.n; i++) {
+        nt_node *t = L->g.list[i];
+        const int s = L->slot[i];
+        if (s < 0 || !mat[i] || is_leaf(t) || is_kernel_op(t) || !is_elem(t->op) || t->dt != NT_F32 || p->slot[s].kind != SB_TEMP || p->slot[s].cl ||
+            p->slot[s].dt != NT_F32 || L->ep[i] || L->absorb[i] || L->stat_of[i] >= 0 || L->m2_of[i] >= 0 || L->qsum[i] >= 0 ||
+            (L->bfm && L->bfm[i]) || (L->fq && L->fq[i]) || (L->sq && L->sq[i]))
+            continue;
+        int root = 0;
+        for (int r = 0; r < nr; r++) root |= roots[r] == t;
+        if (root || !gemm_bf16_reader(L, mat, t, 0)) continue;
+        p->slot[s].dt = (nt_dtype)ST_BF16, nwc_gemm_bf16_last++;
+        nwc_remark("lower", 3, p, -1, t, "storage", -1, "NWC_GEMM_BF16_STORE=0: f32", "stored bf16: read only by bf16 GEMMs, which round it so");
+    }
+}
+
 /* NWC_KDUMP=1: each kernel, its output and the slots it reads (the node each holds, dtype, elements), to stderr */
 static void kdump_slot(const jprog *p, int s)
 {
@@ -2693,7 +2737,9 @@ static void hfuse(jprog *p)
            A member's were whatever the arena held there: a column sum split over blocks (a bias gradient) read stale counters
            and summed garbage into a few columns - the full winding net's training at 192^3 on 16 GB, whose offloading plan
            reused that memory, a decoder bias NaN after step 0 (offload only) or step 3 (auto)) */
-        if (k->kind != K_MAP || k->dw || k->ar || k->part || (nwc_cu_blockred(k) && nwc_cu_split(p, k) > 1) || nwc_cu_chred(p, k)) continue;
+        if (k->kind != K_MAP || k->dw || k->ar || k->part || (nwc_cu_blockred(k) && nwc_cu_split(p, k) > 1) || nwc_cu_chred(p, k) ||
+            p->slot[k->out].dt != NT_F32)   /* (a bf16 output: gemm_bf16_store) */
+            continue;
         {   /* (small ones only: a launch saves ~0.5 us; a large map moved away from its producer loses its reads from L2) */
             int sl[256];
             const int n = nwc_kslots(p, k, sl);
@@ -3047,6 +3093,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             L.bfm[i] = 1, p->slot[s].dt = (nt_dtype)ST_BF16;
         }
     }
+    gemm_bf16_store(&L, mat, nr, roots);
     for (int i = 0; i < n; i++) {
         const int q = L.qsum[i];
         if (q >= 0 && q < i) continue;   /* (a QST and the SUM it computes: built at the first of the two) */
