@@ -25,13 +25,8 @@ done
 shift $((OPTIND - 1))
 [ $# -ge 1 ] || { echo "usage: gpurun.sh [-g GPU] [-t SECONDS] [-n] COMMAND [ARGS...]" >&2; exit 2; }
 L=${GPURUN_LOG:-./gpurun-dry.log}
-# GPU G's memory in MiB, FIELD total or free: mcuda-smi (microc, on the NVIDIA driver's own interface) beside mcc or on
-# PATH, else nvidia-smi (until every mcc in use has mcuda-smi)
-gpumem() {
-    m=$(command -v mcuda-smi 2>/dev/null || ls "$(dirname "$(readlink -f "${NWC_MCC:-$HOME/.local/mcc/mcc}")")/mcuda-smi" 2>/dev/null)
-    if [ -n "$m" ]; then "$m" -i "$1" --query "memory.$2" 2>/dev/null | head -1
-    else nvidia-smi -i "$1" --query-gpu="memory.$2" --format=csv,noheader,nounits 2>/dev/null | head -1; fi
-}
+# GPU G's memory in MiB, FIELD total or free (scripts/gpumem.sh: mcuda-smi, on the NVIDIA driver's own interface)
+gpumem() { sh "$(dirname "$0")/gpumem.sh" "$1" "memory.$2"; }
 t0=$(date +%s)
 b=$(command -v "$1" 2>/dev/null)
 D=
