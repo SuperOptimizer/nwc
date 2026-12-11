@@ -2641,43 +2641,62 @@ static void assign_inplace(jprog *p)
     const char *e = getenv("NWC_MEM_INPLACE");
     nwc_mem_inplace_last = 0;
     if ((e && !strcmp(e, "0")) || p->nrep > 1) return;
-    const int nk = p->nk;
-    int *map = malloc(sizeof *map * (size_t)(p->nslot + 1)), done = 0;
-    for (int s = 0; s < p->nslot; s++) map[s] = -1;
+    const int nk = p->nk, ns = p->nslot;
+    int *map = malloc(sizeof *map * (size_t)(ns + 1)), done = 0;
+    for (int s = 0; s < ns; s++) map[s] = -1;
+    /* each slot's kernels (ascending), made once: asked per assignment over every kernel it was roots x kernels kslots calls,
+       ~9M for winding train (2000 assignments, 4600 kernels) and most of its first step's host time */
+    int *ucnt = calloc((size_t)ns + 2, sizeof *ucnt), *uat, *ul, sl[256];
+    for (int i = 0; i < nk; i++) {
+        const int n = nwc_kslots(p, &p->k[i], sl);
+        for (int j = 0; j < n; j++) ucnt[sl[j] + 1]++;
+    }
+    for (int s = 0; s < ns; s++) ucnt[s + 1] += ucnt[s];
+    uat = malloc(sizeof *uat * (size_t)(ns + 1)), ul = malloc(sizeof *ul * (size_t)(ucnt[ns] + 1));
+    memcpy(uat, ucnt, sizeof *uat * (size_t)(ns + 1));
+    for (int i = 0; i < nk; i++) {
+        const int n = nwc_kslots(p, &p->k[i], sl);
+        for (int j = 0; j < n; j++) ul[uat[sl[j]]++] = i;
+    }
+    free(uat);
+    int *params = malloc(sizeof *params * (size_t)(ns + 1)), npar = 0;
+    for (int s = 0; s < ns; s++)
+        if (p->slot[s].kind == SB_PARAM) params[npar++] = s;
     for (int r = 0; r < p->nroot; r++) {
         jroot *ro = &p->root[r];
         const int rs = ro->slot;
         const jslot *q = &p->slot[rs];
         if (ro->kind != 1 || !ro->target || q->kind != SB_TEMP || q->dt != NT_F32 || q->cl || q->numel != nwc_numel(ro->target)) continue;
         int ps = -1;
-        for (int s = 0; s < p->nslot && ps < 0; s++)
-            if (p->slot[s].kind == SB_PARAM && p->slot[s].node == ro->target && !p->slot[s].wr) ps = s;
+        for (int i = 0; i < npar && ps < 0; i++)
+            if (p->slot[params[i]].node == ro->target && !p->slot[params[i]].wr) ps = params[i];
         if (ps < 0 || p->slot[ps].numel != q->numel) continue;
         int ok = 1;
         for (int j = 0; j < p->nroot && ok; j++) ok = j == r || (p->root[j].slot != ps && p->root[j].slot != rs);
         int w = -1, nw = 0;
-        for (int i = 0; i < nk && ok; i++)
-            if (kouts(&p->k[i], rs)) w = i, nw++;
+        for (int u = ucnt[rs]; u < ucnt[rs + 1] && ok; u++)   /* (a kernel writing rs touches it) */
+            if (kouts(&p->k[ul[u]], rs)) w = ul[u], nw++;
         if (!ok || nw != 1) continue;
         const kern *k = &p->k[w];
         int64_t dn = 1;
         for (int d = 0; d < k->rank; d++) dn *= k->shape[d];
         if (k->kind != K_MAP || k->redop != R_NONE || k->nred || k->part || k->wpart || k->nst || k->hm > 1 || k->ar || k->dw || dn != q->numel) continue;
-        for (int i = 0; i < nk && ok; i++) {
-            int sl[256];
-            const int n = nwc_kslots(p, &p->k[i], sl);
-            for (int j = 0; j < n && ok; j++) {
-                if (sl[j] == ps) ok = i < w || (i == w && ip_same_index(k, ps));
-                if (sl[j] == rs) ok = i >= w && p->k[i].kind == K_MAP && p->k[i].hm <= 1;
-            }
+        for (int u = ucnt[ps]; u < ucnt[ps + 1] && ok; u++) {
+            const int i = ul[u];
+            ok = i < w || (i == w && ip_same_index(k, ps));
+        }
+        for (int u = ucnt[rs]; u < ucnt[rs + 1] && ok; u++) {
+            const int i = ul[u];
+            ok = i >= w && p->k[i].kind == K_MAP && p->k[i].hm <= 1;
         }
         if (!ok) continue;
         map[rs] = ps, ro->slot = ps, p->slot[ps].wr = 1, done++;
     }
+    free(ucnt), free(ul), free(params);
     if (done)
         for (int i = 0; i < nk; i++) {
             kern *k = &p->k[i];
-            int sl[256], any = 0;
+            int any = 0;
             const int n = nwc_kslots(p, k, sl);
             for (int j = 0; j < n; j++) any |= map[sl[j]] >= 0;
             if (!any) continue;
