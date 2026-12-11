@@ -21,6 +21,24 @@ void nt_set_vram(int64_t bytes) { vram_set = bytes; }
 int nwc_plan_nobudget;   /* tile.c: estimating a program's size, no budget */
 static nt_mem_info last;
 nt_mem_info nt_mem_last(void) { return last; }
+int nt_mem_split(int batch)
+{
+    const char *e = getenv("NWC_MEM_SPLIT");
+    if (e && *e && strcmp(e, "auto")) return atoi(e) < 1 ? 1 : atoi(e);
+    const nt_mem_info m = last;
+    const double avail = (double)(m.budget - m.params) * 0.95;   /* (live / n of the activations, the arena's packing slack) */
+    if (!m.budget || (m.arena + m.params <= m.budget && !m.recompute && !m.offload && !m.compress)) return 1;
+    if (avail <= 0) return batch > 0 ? batch : 1;
+    const int fits = m.arena + m.params <= m.budget;
+    for (int n = 2; batch ? n <= batch : n <= 4096; n++) {
+        if (batch && batch % n) continue;
+        if ((double)m.live / n > avail) continue;
+        /* (a part's own costs: its kernels' launches, a read of the parameters, the accumulation of the gradients: n - 1 more) */
+        const double over = (n - 1) * (m.kernels * 3e-6 + 2.0 * (double)m.params / 400e9);
+        return !fits || over < m.extra_s ? n : 1;
+    }
+    return batch > 0 ? batch : 1;
+}
 
 int64_t nwc_parse_bytes(const char *s)
 {
@@ -50,8 +68,8 @@ static int64_t persist_dev_bytes(void)
         if (p->dbuf) b += (nwc_numel(p) * 4 + 255) & ~(int64_t)255;
     return b;
 }
-/* the GPU's budget when none is set: what the device has free now (other programs' arenas and other processes already
-   out), plus the parameters already there (the budget counts them), less a reserve for what is not in the plan
+/* the GPU's budget when none is set: what the device has free now (other programs' own arenas and other processes already
+   out), plus the parameters already there (the budget counts them) and the shared arena (the program takes it over), less a reserve for what is not in the plan
    (NWC_VRAM_RESERVE, default max(512 MB, 4% of the device): the context's growth, modules, the step's graph, reads kept on
    the device, the tuner's scratch) */
 int64_t nwc_vram_free_test = -1;
@@ -62,7 +80,7 @@ static int64_t vram_auto(void)
     if (nwc_vram_free_test >= 0) fr = (size_t)nwc_vram_free_test;
     const char *e = getenv("NWC_VRAM_RESERVE");
     const int64_t res = e ? nwc_parse_bytes(e) : (int64_t)fmax(512e6, 0.04 * (double)tot);
-    const int64_t b = (int64_t)fr + persist_dev_bytes() - res;
+    const int64_t b = (int64_t)fr + persist_dev_bytes() + nwc_shared_arena_bytes() - res;   /* (the shared arena: this program's to reuse, jit.c) */
     return b > 1 ? b : 1;
 }
 /* the planner's budget: the one set, else on the GPU vram_auto's */
@@ -173,7 +191,7 @@ static int re_part(const pctx *c, const sv *v, int s)
 {
     if (v[s].mode != PM_RE) return -1;
     const kern *w = &c->p->k[c->writer[s]];
-    return w->kind == K_GEMM && w->part && c->inarena[w->part - 1] ? w->part - 1 : -1;
+    return (w->kind == K_GEMM || (w->kind == K_MAP && !w->dw)) && w->part && c->inarena[w->part - 1] ? w->part - 1 : -1;
 }
 
 typedef struct { double t; int64_t d; } ev;
@@ -1079,11 +1097,11 @@ static void *mix_run(void *arg)
     return nullptr;
 }
 
-int nwc_plan_last_bd, nwc_plan_last_rsplit;   /* (tests: recomputed convs with bd; recomputed writers with partials of their own) */
+int nwc_plan_last_bd, nwc_plan_last_rsplit, nwc_plan_last_written;   /* (tests: recomputed convs with bd; recomputed reductions with partials of their own; candidates refused, a buffer they read written again) */
 void nwc_plan(jprog *p)
 {
     const int ns = p->nslot, nk = p->nk, gpu = p->backend == BK_GPU;
-    nwc_plan_last_rp = nwc_plan_last_rpg = 0;
+    nwc_plan_last_rp = nwc_plan_last_rpg = nwc_plan_last_written = 0;
     pctx c = {.p = p, .ns = ns, .nk = nk, .bw_pcie = 12e9};
     c.inarena = calloc((size_t)ns + 1, 1), c.pinned = calloc((size_t)ns + 1, 1), c.cand = calloc((size_t)ns + 1, 1);
     c.bytes = calloc((size_t)ns + 1, sizeof *c.bytes), c.writer = malloc(((size_t)ns + 1) * sizeof *c.writer);
@@ -1153,7 +1171,7 @@ void nwc_plan(jprog *p)
         /* (nor a writer summing through partials of its own other than a GEMM's (re_part) or a conv's (its statistics: the same
            bits without): a recompute's copy without them adds atomically, in another order each run - the full winding net at
            192^3 on 16 GB, 6 windows recomputed: the loss off from step 1, a different value each run) */
-        if (w->part && w->kind != K_GEMM && w->kind != K_CONV && !(getenv("NWC_MEM_RE_PARTIALS") && !strcmp(getenv("NWC_MEM_RE_PARTIALS"), "1")))
+        if (w->part && w->kind != K_GEMM && w->kind != K_CONV && !(w->kind == K_MAP && !w->dw) && !(getenv("NWC_MEM_RE_PARTIALS") && !strcmp(getenv("NWC_MEM_RE_PARTIALS"), "1")))
             continue;   /* (NWC_MEM_RE_PARTIALS=1, debugging: candidates all the same) */
         int sl[256];
         const int n = nwc_kslots(p, w, sl);
@@ -1162,16 +1180,18 @@ void nwc_plan(jprog *p)
            written in parts: the copy read the new value. Winding 128^3 --ref at 5G under NWC_MEM_OVERLAP recomputed a conv
            whose weights hfused AdamW kernels had updated: the AdamW reading it got other bits, the loss off from step 1) */
         int inpl = 0;
+        const int wa = !(getenv("NWC_MEM_RE_WRITTEN") && !strcmp(getenv("NWC_MEM_RE_WRITTEN"), "0"));   /* (0: the parameter rule alone: debugging, tests) */
         for (int j = 0; j < n && !inpl; j++) {
             const int r = sl[j];
             if (r == s) continue;
             if (p->slot[r].kind == SB_PARAM && p->slot[r].wr && c.writer[r] >= 0 && q->cut > c.writer[r]) inpl = 1;
-            for (int u = 0; u < c.nuse[r] && !inpl; u++) {
+            for (int u = 0; u < c.nuse[r] && !inpl && wa; u++) {
                 const int ku = c.use[r][u];
                 if (ku <= c.writer[s] || ku >= q->cut) continue;
                 inpl = kwrote(p, &p->k[ku], r);
             }
         }
+        nwc_plan_last_written += inpl;
         if (inpl) continue;
         c.cand[s] = 1;
         c.in[s] = malloc((size_t)(n + 1) * sizeof **c.in);
@@ -1259,11 +1279,14 @@ void nwc_plan(jprog *p)
         if (getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0") && nat > 1)
             fprintf(stderr, "nwc plan: %d mixes planned, %s kept (+%.1f ms estimated), %.1f s\n", nat, aname[bat], extra * 1e3, now_s() - t0);
     }
+    if (budget && getenv("NWC_MEM_RE_ALL") && strcmp(getenv("NWC_MEM_RE_ALL"), "0"))   /* (tests: every candidate left recomputed too) */
+        for (int s = 0; s < ns; s++)
+            if (c.cand[s] && !v[s].mode) apply_m(&c, v, s, PM_RE), nre++;
     nwc_plan_last_bd = nwc_plan_last_rsplit = 0;
     for (int s = 0; s < ns; s++) {
         const kern *w = &p->k[c.writer[s]];
         nwc_plan_last_bd += v[s].mode == PM_RE && w->kind == K_CONV && w->bd;
-        nwc_plan_last_rsplit += v[s].mode == PM_RE && w->part && w->kind != K_GEMM && w->kind != K_CONV;
+        nwc_plan_last_rsplit += v[s].mode == PM_RE && w->part && w->kind == K_MAP;
     }
     if (nwc_mem_report() && nre + noff + ncmp) mem_report(&c, v, "planned", packed(&c, v));
     if (nwc_perflint() && nre + noff + ncmp) {   /* (nwc-remark v1, layer mem: each decision, its bytes and estimated cost) */
@@ -1303,7 +1326,7 @@ void nwc_plan(jprog *p)
     }
     p->mem = (nt_mem_info){.budget = budget, .naive = (int64_t)naive, .live = (int64_t)live, .arena = (int64_t)p->arena_bytes,
                            .params = nwc_persist_bytes(), .host = (int64_t)p->host_bytes, .recompute = nre, .offload = noff, .compress = ncmp, .extra_s = extra,
-                           .kernels = p->nk};
+                           .kernels = p->nk, .step_s = c.kcum[nk]};
     last = p->mem;
     if (budget && (double)p->arena_bytes > target0) {   /* (no plan found within the budget: say why, once a program) */
         fprintf(stderr, "nwc plan: the step does not fit the %s budget of %.1f MB: parameters and optimiser state %.1f MB, live peak %.1f MB, "
@@ -1324,6 +1347,26 @@ void nwc_plan(jprog *p)
                         "%d recomputed (%d windows), %d offloaded (%.1f MB host), +%.2f ms estimated, %d compressed; %d candidates, %d rounds, %.1f s\n",
                 nk, naive / 1e6, live / 1e6, p->arena_bytes / 1e6, budget / 1e6, autob ? " free" : "", nwc_persist_bytes() / 1e6, nre, nwin, noff, p->host_bytes / 1e6,
                 extra * 1e3, ncmp, ncand, nit, now_s() - t0);
+    if (getenv("NWC_PLAN_VERBOSE") && !strcmp(getenv("NWC_PLAN_VERBOSE"), "2"))   /* (2: the buffers written by reductions through partials) */
+        for (int s = 0; s < ns; s++)
+            if (c.writer[s] >= 0 && p->k[c.writer[s]].part && p->k[c.writer[s]].out == s)
+                fprintf(stderr, "nwc plan:   b%d (%.2f MB) written by kernel %d (kind %d) through partials: %s, mode %d, uses %d, multi %d, root %d\n", s,
+                        c.bytes[s] / 1e6, c.writer[s], p->k[c.writer[s]].kind, c.cand[s] ? "a candidate" : "no candidate", v[s].mode, c.nuse[s], multi[s], isroot[s]);
+    if (getenv("NWC_PLAN_VERBOSE") && !strcmp(getenv("NWC_PLAN_VERBOSE"), "3"))   /* (3: the buffers whose writer reads a parameter, their uses) */
+        for (int s = 0; s < ns; s++) {
+            if (c.writer[s] < 0 || p->k[c.writer[s]].out != s) continue;
+            int sl[256], par = -1;
+            const int n = nwc_kslots(p, &p->k[c.writer[s]], sl);
+            for (int j = 0; j < n; j++)
+                if (p->slot[sl[j]].kind == SB_PARAM) par = sl[j];
+            if (par < 0) continue;
+            fprintf(stderr, "nwc plan:   b%d (%.2f MB, kind %d writer %d) reads parameter b%d (wr %d, writer %d): %s, multi %d, root %d, uses", s, c.bytes[s] / 1e6,
+                    p->k[c.writer[s]].kind, c.writer[s], par, p->slot[par].wr, c.writer[par], c.cand[s] ? "a candidate" : "no candidate", multi[s], isroot[s]);
+            for (int u = 0; u < c.nuse[s]; u++) fprintf(stderr, " %d", c.use[s][u]);
+            fprintf(stderr, "; the parameter's");
+            for (int u = 0; u < c.nuse[par]; u++) fprintf(stderr, " %d%s", c.use[par][u], kwrote(p, &p->k[c.use[par][u]], par) ? "w" : "");
+            fprintf(stderr, "\n");
+        }
     for (int s = 0; s < ns; s++) free(c.use[s]), free(c.in[s]);
     free(c.inarena), free(c.pinned), free(c.cand), free(c.bytes), free(c.writer), free(c.use), free(c.nuse), free(c.in), free(c.nin), free(c.kt), free(c.kcum);
     free(multi), free(isroot), free(v), free(v0), free(w), free(E), free(sc);

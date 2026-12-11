@@ -136,8 +136,14 @@ typedef struct {
     double extra_s;                                     /* estimated cost of those, seconds a step */
     int kernels;                                        /* the program's kernels */
     int compress;                                       /* buffers held as a bf16 copy across their gap (NWC_MEM_COMPRESS) */
+    double step_s;                                      /* estimated seconds of the program's kernels (roofline) */
 } nt_mem_info;
 nt_mem_info nt_mem_last(void);   /* the plan of the last program compiled */
+/* the chooser's remedies outside one program, from the last plan (a step at `batch` samples; 0: a volume, its tile): the parts to
+   run it in - micro-batches (batch / n samples each, the gradients accumulated) or tiles (1 / n the voxels) - where those fit the
+   budget unplanned at less estimated time than the plan's remedies (their launches and a pass over the parameters a part, against
+   extra_s); 1 when the plan fits as it is or splitting costs more; batch when nothing fits. NWC_MEM_SPLIT=n forces n */
+int nt_mem_split(int batch);
 
 /* ---- data parallel ---- */
 /* replicas of each step (default NWC_DEVICES, else 1; at most 8): a step is built at one replica's batch and runs once per

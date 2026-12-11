@@ -333,6 +333,7 @@ static const struct nwc_libm libm = {expf, logf, sqrtf, tanhf, sinf, cosf, floor
 static int backend = -1;
 static jprog **tab;
 static size_t tabcap, tabn;
+static struct { void *ptr; size_t bytes; int users; } sharena;   /* (the arena the GPU programs share: arena_alloc) */
 static size_t esize(nt_dtype dt);
 static int64_t dev_reads, dev_nreads;   /* step results kept on the device (nt_read's: a root of kind 2) */
 /* what this process holds on the device besides the persistent tensors, for a step that does not fit (plan.c): the arenas
@@ -346,13 +347,13 @@ void nwc_dev_held(char *buf, size_t n)
         const jprog *p = tab ? tab[i] : nullptr;
         if (!p || p->backend != BK_GPU) continue;
         np++;
-        if (p->arena) ar += (int64_t)p->arena_bytes, npa++;
+        if (p->arena && !p->ashared) ar += (int64_t)p->arena_bytes, npa++;
         for (int r = 0; p->oside && r < p->nroot; r++)
             if (p->oside[r]) os += (int64_t)p->slot[p->root[r].slot].numel * esize(p->slot[p->root[r].slot].dt);
     }
-    snprintf(buf, n, "%d programs held, %d with arenas of %.2f GB in all, %.2f GB of their output copies, %lld results kept on the device "
+    snprintf(buf, n, "%d programs held, %d with arenas of their own of %.2f GB in all, a shared arena of %.2f GB (%d programs), %.2f GB of their output copies, %lld results kept on the device "
                      "(%.2f GB), %d precompile workers%s",
-             np, npa, ar / 1e9, os / 1e9, (long long)dev_nreads, dev_reads / 1e9, pool.n, pool.n && !pool.own ? " (each with a context)" : "");
+             np, npa, ar / 1e9, sharena.bytes / 1e9, sharena.users, os / 1e9, (long long)dev_nreads, dev_reads / 1e9, pool.n, pool.n && !pool.own ? " (each with a context)" : "");
 }
 static nwc_jit_stats stats;
 
@@ -1818,7 +1819,47 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
    to debug; the planner already said why on stderr) */
 #include <setjmp.h>
 extern jmp_buf *nwc_fail_jmp;
+/* One arena the GPU programs share (NWC_MEM_SHARE=0: each its own). Programs run one after another on one stream - a step,
+   then its optimiser's update with accumulation above 1, an evaluation, the inference program - and each kept its own
+   arena until nwc_jit_reset, side by side on the device. Every read of a program's temporaries is on that stream (its
+   outputs' downloads, the big ones' device copies, an overlapped plan's copies joined at its end), so the next program may
+   take the bytes. Grown when a program needs more: the others pointed at the new one (their graphs rebuilt, the bound
+   buffers differ). Not a data parallel step's (dp.c keeps the pointer). */
+static int share_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_MEM_SHARE") && !strcmp(getenv("NWC_MEM_SHARE"), "0"));
+    return on;
+}
+int64_t nwc_shared_arena_bytes(void) { return share_on() ? (int64_t)sharena.bytes : 0; }
+static void arena_alloc_own(jprog *p);
+static double calib_mhz, calib_gbs;   /* (dev_measure's: 0 until measured or read) */
+static void dev_measure(double *mhz, double *gbs);
 static void arena_alloc(jprog *p)
+{
+    if (!calib_mhz) {   /* (the device's calibration, if not cached yet, before the first arena takes the memory it copies in) */
+        double a, b;
+        dev_measure(&a, &b);
+    }
+    if (!share_on() || p->nrep >= 1) {
+        arena_alloc_own(p);
+        return;
+    }
+    if (p->arena_bytes > sharena.bytes) {
+        retire();
+        ck(cudaDeviceSynchronize(), "arena grow");
+        if (sharena.ptr) cudaFree(sharena.ptr), sharena.ptr = nullptr;
+        const size_t was = sharena.bytes;
+        sharena.bytes = 0;
+        arena_alloc_own(p);   /* (out of memory: says so and stops) */
+        sharena.ptr = p->arena, sharena.bytes = p->arena_bytes;
+        for (size_t i = 0; i < tabcap; i++)
+            if (tab && tab[i] && tab[i]->ashared) tab[i]->arena = sharena.ptr;
+        if (getenv("NWC_MEM_SHARE_LOG")) fprintf(stderr, "nwc: the shared arena %.1f -> %.1f MB (%d programs)\n", was / 1e6, sharena.bytes / 1e6, sharena.users + 1);
+    }
+    p->arena = sharena.ptr, p->ashared = 1, sharena.users++;
+}
+static void arena_alloc_own(jprog *p)
 {
     const cudaError_t e = cudaMalloc(&p->arena, p->arena_bytes);
     if (e == cudaSuccess) return;
@@ -2372,9 +2413,13 @@ static const char calib_src[] =
     "    for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += 4 * st) {\n"
     "        float4 v0 = x[i], v1 = x[i + st], v2 = x[i + 2 * st], v3 = x[i + 3 * st];\n"
     "        y[i] = v0, y[i + st] = v1, y[i + 2 * st] = v2, y[i + 3 * st] = v3;\n    }\n}\n";
+void nwc_dev_calib_reset(void) { calib_mhz = calib_gbs = 0; }   /* (tests: measured again, from the cache or the device) */
+/* (the copy's buffers: 2 x 256 MB, halved while the device has no room down to 2 x 16 MB, then none - the bandwidth from the
+   spec then, and nothing cached: a later run with room measures it. A fresh cache meeting a full device ran out of memory here
+   mid-run, its 512 MB after the training arena: arena_alloc measures before the first arena now) */
 static void dev_measure(double *mhz, double *gbs)
 {
-    static double cm, cb;
+    double cm = calib_mhz, cb = calib_gbs;
     if (!cm) {
         struct cudaDeviceProp dp;
         cudaGetDeviceProperties(&dp, 0);
@@ -2393,19 +2438,27 @@ static void dev_measure(double *mhz, double *gbs)
             memcpy(src + sl, calib_src, sizeof calib_src);
             struct __mcuda_module *m = tune_module(src);
             free(src);
-            const long n = 16L << 20;   /* float4s: 256 MB */
-            float *o, *x, *y;
-            unsigned long long *r;
+            long n = 16L << 20;   /* float4s: 256 MB */
+            float *o = nullptr, *x = nullptr, *y = nullptr;
+            unsigned long long *r = nullptr;
             const int blocks = dp.multiProcessorCount * 4;
-            ck(cudaMalloc((void **)&o, (size_t)blocks * 256 * 4), "calib");
-            ck(cudaMalloc((void **)&r, 16), "calib");
-            ck(cudaMalloc((void **)&x, (size_t)n * 16), "calib");
-            ck(cudaMalloc((void **)&y, (size_t)n * 16), "calib");
-            cudaMemset(x, 0, (size_t)n * 16), cudaMemset(r, 0, 16);
+            const char *cf = getenv("NWC_CALIB_FAIL");   /* (tests: the copy's buffers fail to allocate, as on a full device) */
+            if (cudaMalloc((void **)&o, (size_t)blocks * 256 * 4) || cudaMalloc((void **)&r, 16)) o = nullptr;
+            for (; o && n >= 1L << 20; n /= 2) {
+                if (!(cf && strcmp(cf, "0")) && !cudaMalloc((void **)&x, (size_t)n * 16)) {
+                    if (!cudaMalloc((void **)&y, (size_t)n * 16)) break;
+                    cudaFree(x);
+                }
+                x = y = nullptr;
+            }
+            (void)cudaGetLastError();   /* (a failed allocation's error not left for the next check) */
+            if (x) cudaMemset(x, 0, (size_t)n * 16);
+            if (r) cudaMemset(r, 0, 16);
+            if (!x) fprintf(stderr, "nwc: calib: no device memory for the copy test: the spec bandwidth, nothing cached\n");
             unsigned g[3] = {(unsigned)blocks, 1, 1}, bl[3] = {256, 1, 1};
             void *a1[2] = {&o, &r};
             double best = 0;
-            for (int rep = 0; rep < 3; rep++) {   /* the first loads the kernel; the best of the others */
+            for (int rep = 0; o && rep < 3; rep++) {   /* the first loads the kernel; the best of the others */
                 if (__mcuda_launch(m, "clk", g, bl, 0, nullptr, a1)) break;
                 ck(cudaDeviceSynchronize(), "calib");
                 unsigned long long h[2];
@@ -2418,7 +2471,7 @@ static void dev_measure(double *mhz, double *gbs)
             g[0] = 1024;   /* 4 x 1024 x 256 divides n */
             void *a2[3] = {&x, &y, &nn};
             double bt = 1e30;
-            for (int rep = 0; rep < 6; rep++) {
+            for (int rep = 0; x && rep < 6; rep++) {
                 const double t0 = wall();
                 if (__mcuda_launch(m, "cp", g, bl, 0, nullptr, a2)) break;
                 ck(cudaDeviceSynchronize(), "calib");
@@ -2426,13 +2479,16 @@ static void dev_measure(double *mhz, double *gbs)
                 if (rep && dt < bt) bt = dt;
             }
             cb = bt < 1e29 ? 2.0 * (double)n * 16 / bt / 1e9 : 0;
-            cudaFree(o), cudaFree(r), cudaFree(x), cudaFree(y);
+            if (o) cudaFree(o);
+            if (r) cudaFree(r);
+            if (x) cudaFree(x), cudaFree(y);
             char tp[1400];
             if (cm > 0 && cb > 0 && (f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%.1f %.1f\n", cm, cb), nwc_cache_wclose(f, tp, path);
         }
         free(path);
         if (!(cm > 0)) cm = dp.clockRate / 1e3;
         if (!(cb > 0)) cb = (double)dp.memoryClockRate * 1e3 * 2 * 256 / 8 / 1e9;
+        calib_mhz = cm, calib_gbs = cb;
     }
     *mhz = cm, *gbs = cb;
 }
@@ -3072,7 +3128,9 @@ static void prog_drop(jprog *p)
     prof_forget(p);
     nwc_dp_free_prog(p);
             if (p->backend == BK_GPU) {
-                if (p->arena) cudaFree(p->arena);
+                if (p->ashared) {
+                    if (!--sharena.users) cudaFree(sharena.ptr), sharena.ptr = nullptr, sharena.bytes = 0;
+                } else if (p->arena) cudaFree(p->arena);
                 if (p->gexec) cudaGraphExecDestroy((cudaGraphExec_t)p->gexec);
                 for (int r = 0; p->ostage && r < p->nroot; r++)
                     if (p->ostage[r]) cudaFreeHost(p->ostage[r]);
