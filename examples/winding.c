@@ -1782,6 +1782,20 @@ static void rss_gb(double *rss, double *hwm)   /* the process's resident and pea
     if (f) fclose(f);
 }
 static volatile int MEMLOG_STOP;
+/* where a fit run is (a SIGSEGV says it: no debugger on the pods) */
+static volatile const char *FIT_STAGE = "start";
+static volatile int FIT_M = -1;
+static volatile long FIT_STEP = -1;
+#include <signal.h>
+static void fit_segv(int sig)
+{
+    char b[200];
+    const char *st = (const char *)FIT_STAGE;
+    int n = snprintf(b, sizeof b, "winding fit: signal %d at step %ld, stage %s, item of %d sheets\n", sig, FIT_STEP, st, FIT_M);
+    if (n > 0 && write(2, b, (size_t)n) < 0) n = 0;
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
 static void *memlog(void *arg)   /* every minute: the process's memory and the container's (cgroup v2), for a run killed by the OOM */
 {
     const double t0 = now();
@@ -1964,6 +1978,7 @@ static int fit_main(int argc, char **argv)
         i++;
     }
     accum = accum < 1 ? 1 : accum, workers = workers < 1 ? 1 : workers;
+    signal(SIGSEGV, fit_segv), signal(SIGBUS, fit_segv), signal(SIGABRT, fit_segv);
     mkdir(out, 0755);
     nt_wds_index ix;
     if (nt_wds_index_load(ixp, &ix)) { fprintf(stderr, "winding fit: %s: %s\n", ixp, nt_wds_error()); return 1; }
@@ -2090,6 +2105,7 @@ static int fit_main(int argc, char **argv)
             t_prep += now() - t, t = now();
             float lv = 0, bv = 0, sv = 0;
             floss_t fl = {0};
+            FIT_STEP = step, FIT_M = (int)x.M, FIT_STAGE = "building the step";
             nt_step_begin();
             nt bn, sf;
             nt l = fit_loss(&x, &bn, &sf, nullptr, &fl);
@@ -2105,7 +2121,9 @@ static int fit_main(int argc, char **argv)
             } else
                 for (int g = 0, o = 0; g < NGROUP; g++)
                     for (int j = 0; j < opt[g].n; j++, o++) nt_assign(acc[g][j], k ? nt_add(acc[g][j], gall[o]) : gall[o]);
+            FIT_STAGE = "compiling and running the step (nt_step_end)";
             nt_step_end();
+            FIT_STAGE = "after the step";
             free(pall), free(gall), fitem_free(&x);
             if (fl.gn_f) floss_free(&fl);
             t_prog += now() - t, nprog++, crops++;
@@ -2163,6 +2181,7 @@ static int fit_main(int argc, char **argv)
                 float lv = 0, bv = 0, sv = 0, *pp = malloc(12 * (size_t)(nf ? nf : 1)), *pv = malloc(4 * (size_t)(nf ? nf : 1));
                 floss_t fl = {0};
                 dec_t d;
+                FIT_M = (int)M, FIT_STAGE = "validation";
                 nt_step_begin();
                 nt bn, sf;
                 nt l = fit_loss(&vx[i], &bn, &sf, &d, &fl);
