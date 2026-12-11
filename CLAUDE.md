@@ -9,7 +9,7 @@ net in examples/nets/.
 ## Machines
 - **Laptop (WSL, RTX 5080 Laptop): no GPU jobs.** Edit, build, CPU tests only (`MCUDA_BACKEND=cpu build/nwc test`).
 - **forlindesk2** (ssh; 32 cores, 2x RTX 5060 Ti 16 GB, sm_120): all GPU work, the gate, warm caches. Work dirs under /data.
-- **Pods** (RunPod, /data/nwc-pods on forlindesk2: deploy.sh, podprep.sh, podsync.sh, status.sh): only when the user
+- **Pods** (RunPod, /data/nwc-pods on forlindesk2: deploy.sh, podprep.sh, podsync.sh, status.sh): none for now; only when the user
   asks. Never print the RunPod API key. Terminate pods when done.
 - Never modify or delete scroll data: /data/ultra-corpus, /vesuvius, ~/nas. Delete only dirs nwc work created, by name
   (no `rm` with globs, no `cd x && rm`).
@@ -32,7 +32,7 @@ net in examples/nets/.
 ## Integration (docs/integration.md is the full procedure)
 - Work goes to **main**. The user wants everything merged; don't park finished or WIP work on side branches.
 - Merge origin/main into your branch often (at least before reporting ready); stale branches cost the integrator.
-- Gate and land on forlindesk2: `sh scripts/intgate.sh --land -s <sha> -m ~/.local/mcc-<rev>/mcc -M <microc dir> gpu0 gpu1 cpu`
+- Gate and land on forlindesk2: `sh scripts/intgate.sh --land -s <sha> -m ~/.local/mcc-<rev>/mcc -M <microc dir> gpu0 cpu`
   (`-n` prints the plan). `--land`: when the gate passes, the queue pushes the commit to main itself (merged onto a main
   that moved, unless that touched the same files: then gated again) and warms the cache; don't push it yourself. A job needing more GPU memory than every GPU of the gate has (dinovol_vit's train: 24 GB) is
   skipped and listed as such, not failed; no -x needed.
@@ -40,20 +40,20 @@ net in examples/nets/.
   a microc change and its nwc side in one mcc bump (docs/integration.md).
 - Hosts are flock'd by the gate; never start a second runner on the same GPU (duplicate runners caused false OOMs).
 - **forlindesk2's GPUs are shared by the gate queue and the agents** (the gate queue, scripts/gateq.sh: intgate.sh on local
-  hosts queues itself; gates run on gpu0 + pods, /data/nwc-gateq/gpus and pods). Correctness checks (--ref, det, tests)
+  hosts queues itself; gates run on gpu0, /data/nwc-gateq/gpus and pods). Correctness checks (--ref, det, tests)
   go through the gate, not your own GPU runs: once CPU tests pass, submit; the queue batches everyone's branches into one
   gated tree and bisects a failure. Your own GPU runs are timing A/Bs and profiles only: `sh scripts/gpurun.sh CMD...`
-  (compiles dry outside the lock, then takes whichever of gpu0 / gpu1 frees first; gpu0 only while no gate is queued, and a
-  job there is stopped past 30 min when a gate waits: `-e SECONDS` for a longer one; an A/B's arms in one call, `gpurun.sh sh ab.sh`, or
-  each call `-g same:KEY`, not `-g 1`; `-c` shares the GPU, for a
-  run that times nothing), or a pod. `sh scripts/gpuq.sh`: who holds and waits on each GPU.
+  (compiles dry outside the lock, then takes gpu0 between gates: a job there is stopped past 30 min when a gate waits;
+  an A/B's arms in one call, `gpurun.sh sh ab.sh`, or each call `-g same:KEY`; `-c` shares the GPU, for a run that times
+  nothing). **gpu1 is reserved for mega** (the 3D-ink project's training; /data/nwc-gateq/reserve-gpu1): only `-g mega` takes
+  it. No gate pods for now (/data/nwc-gateq/pods is 0): gates run on gpu0 + cpu. `sh scripts/gpuq.sh`: who holds and waits on each GPU.
   Gate from a checkout merged with main (an older intgate.sh bypasses the queue, and then waits for gpu0 behind it).
 - A microc change: build and install a new mcc (`make && make x64 && make cuda && make desk-install
   DEST=~/.local/mcc-<rev>`), test nwc against it, push microc main and nwc main together, update README's tested rev.
   Right after installing it on forlindesk2: `sh scripts/warmmain.sh ~/.local/mcc-<rev>/mcc` from a main checkout (main's
   gate with the new mcc, -U: it tests nwc against it and fills /data/nwc-warm, so the bump's own gate runs warm, not cold).
-  Once it lands, after warmmain: `scripts/tunewarm.sh` on forlindesk2 (the priority nets tuned into /data/nwc-warm on
-  gpu1; tune picks are keyed by the mcc, so a bump leaves the warm cache untuned), then commit the src/tune_picks.inc it writes.
+  Once it lands, after warmmain: `scripts/tunewarm.sh` on forlindesk2 (the priority nets tuned into /data/nwc-warm through
+  gpurun; tune picks are keyed by the mcc, so a bump leaves the warm cache untuned), then commit the src/tune_picks.inc it writes.
 - After integrating: delete merged branches and worktrees (local and origin), kill stale waiters on forlindesk2.
 - Time every integration step; the slow parts are compiling (thousands of kernels per net, per mode), not running.
 
