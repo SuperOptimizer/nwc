@@ -236,7 +236,11 @@ static void pool_open(void)
     nwc_perflint();   /* (NWC_PERFLINT sets MCC_PERF_REMARKS for the workers to inherit) */
     if (pool.n || strcmp(mcuda_backend(), "gpu")) return;
     const char *e = getenv("NWC_JIT_PROCS");
+    /* (at most 12 by default: more ran slower - each worker slower as they were added, their CPU time growing with them.
+       Cold, untuned, RTX PRO 4500 pod with 31 cores, precompile: vwt infer (95 kernels) 4 workers 2.0 s, 8 1.7 s, 30 4.3 s;
+       papyrus train (243) 8 3.0 s, 16 3.1 s, 30 4.4 s; winding train (944) 8 6.0 s, 16 4.8 s, 30 5.4 s) */
     int n = e ? atoi(e) : nwc_cpus() > 2 ? nwc_cpus() - 1 : 1;
+    if (!e && n > 12) n = 12;
     /* own SASS (sm_120, sm_100 / sm_103): the workers make no context (no GPU memory, none of the driver's lock), see
        precompile_child */
     const char *ms = getenv("MCUDA_SASS");
