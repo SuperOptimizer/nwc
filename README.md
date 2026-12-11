@@ -230,7 +230,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NT_READ_THREADS` | threads a zarr read decodes its chunks on (default the CPUs, at most 32) |
 | `NT_ZARR_CACHE_MB` | an array's decoded-chunk cache (default 1024; `nt_arr_cache`) |
 | `NWC_GEMM` | `f32`, `tf32`, `bf16`: GPU operand type |
-| `NWC_GEMM_BF16_STORE=1` | under `NWC_GEMM=bf16`: a tensor only bf16 GEMMs read stored bf16 (exact; winding train -1.2 GB, but own SASS's bf16-operand GEMMs are slower) |
+| `NWC_GEMM_BF16_STORE=0` | under `NWC_GEMM=bf16` a tensor only bf16 GEMMs read is stored bf16 (the default: exact, winding train -1.2 GB stashed, speed-neutral); `0` keeps it f32 |
 | `NWC_ACT` | `f32`, `bf16`, `fp8`, `mx4`: conv operand storage |
 | `NWC_ACT_SR=1` | stochastic rounding of gradients in `NWC_ACT` formats |
 | `NWC_ACT_AT=in` | round low-precision operands at each consumer instead of at the producer (default) |
@@ -313,6 +313,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_MEM_CHOOSE=0` | the first remedy mix that fits (every remedy, then offload alone), not the cheapest of several (every remedy, recompute alone, single buffers, offload alone; estimated time) |
 | `NWC_MEM_COMPRESS=bf16` | the planner may hold a stashed f32 buffer as a bf16 copy across its gap (lossy: the backward reads the rounded values) |
 | `NWC_MEM_OVERLAP=1` | offloads on a copy stream overlapping the kernels (GPU), joined where the copied buffer is next needed |
+| `NWC_MEM_SHARE=0` | each GPU program its own arena, not one shared by the process's programs (a step and its update, evaluation, inference: one stream, one after another) |
+| `NWC_MEM_SPLIT=n` | `nt_mem_split` (the chooser's micro-batches or tiles, from the last plan) returns n; nets: `NET_MICRO=n\|auto` trains the batch in n micro-batches (auto: the chooser's split), gradients accumulated |
 | `NWC_MEM_INPLACE=0` | assignments (the optimiser's new parameters and moments) kept as temporaries and copied over, not written in place |
 | `NWC_MEM_SCATTER_MB` | a GPU scatter's exact-sum scratch over this (default 256) runs in chunks of targets (0: never); `NWC_MEM_SCATTER_PRE=0`: each chunk evaluates the sources itself |
 | `NWC_MEM_PACK` | arena packing orders to try, a bit each (1 biggest first, 2 size x lifetime, 4 by start, 8 longest first; default 1), first and best fit |

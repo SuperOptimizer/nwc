@@ -4,6 +4,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
+#include <ftw.h>
+#include <sys/stat.h>
 #include <cuda_runtime.h>
 #include "jit.h"
 
@@ -419,21 +422,171 @@ static int test_plan_inplace(void)
     return bad;
 }
 NWC_TEST_F(plan_inplace, NWC_T_QUICK | NWC_T_PLAIN);
+/* a writer is not recomputed when a buffer it reads is written again before the recompute: z = sum_i (x A_i) (B_i A_i);
+   AdamW over A_0..15, a 16 MB peak of other work, then AdamW over B_0..15, in place. B_i's gradient (y_i^T dz) A_i^T is a GEMM
+   reading A_i, live across A_i's update: a recompute before B_i's update read the new A_i. Under recompute-only budgets the
+   parameters are the unplanned ones after 3 steps, and the rule refuses candidates (plan.c nwc_plan_last_written). Winding
+   128^3 recomputed a conv after AdamW (hfused) had updated its weights: the loss off from step 1 */
+enum { WN = 16, WD = 256, WM = 512 };
+static void written_run(int64_t live, int pct, float *out, int *refused, nt_mem_info *mi)
+{
+    static int run;
+    run++;
+    nt A[WN], Bp[WN], ps[2 * WN];
+    for (int i = 0; i < WN; i++) {
+        char na[32], nb[32];
+        snprintf(na, 32, "wr%da%d", run, i), snprintf(nb, 32, "wr%db%d", run, i);
+        A[i] = nt_param(na, 2, (int64_t[]){WD, WD}), Bp[i] = nt_param(nb, 2, (int64_t[]){WD, WD});
+        nt_init_he(A[i], WD, 50 + i), nt_init_he(Bp[i], WD, 60 + i);
+        ps[i] = A[i], ps[WN + i] = Bp[i];
+    }
+    nt_opt oa, ob;   /* (A's update, other work, then B's: B's gradients live across A's update) */
+    nt_opt_init(&oa, NT_ADAMW, WN, ps), nt_opt_init(&ob, NT_ADAMW, WN, ps + WN);
+    oa.lr = ob.lr = 1e-2;
+    nwc_jit_reset();
+    /* (the budget: pct of the live peak, plus every parameter so far and this run's optimiser state - the earlier runs' stay) */
+    nt_set_vram(pct ? live * pct / 100 + nwc_persist_bytes() + (int64_t)2 * 2 * WN * WD * WD * 4 : 0);
+    static float x[WM * WD], wq[WD * 2048];
+    for (int i = 0; i < WM * WD; i++) x[i] = (float)sin(i * 0.071) + 0.2f * (float)cos(i * 0.0031);
+    for (int i = 0; i < WD * 2048; i++) wq[i] = 0.01f * (float)sin(i * 0.013);
+    float l, q;
+    for (int st = 0; st < 3; st++) {
+        nt_step_begin();
+        nt xi = nt_input(NT_F32, 2, (int64_t[]){WM, WD}, x), z = nt_const(0);
+        for (int i = 0; i < WN; i++) z = nt_add(z, nt_tanh(nt_matmul_f32(nt_tanh(nt_matmul_f32(xi, A[i])), nt_matmul_f32(Bp[i], A[i]))));
+        nt loss = nt_mean_all(nt_square(z)), gs[2 * WN];
+        nt_grad(loss, 2 * WN, ps, gs);
+        nt_out(loss, &l);
+        nt_opt_step(&oa, gs);
+        /* (between the updates, a 16 MB peak of its own: a budget below it cuts B's gradients, whose recompute would read the new A) */
+        nt y = nt_tanh(nt_matmul_f32(xi, nt_input(NT_F32, 2, (int64_t[]){WD, 2048}, wq)));
+        nt_out(nt_mean_all(nt_matmul_f32(nt_transpose(y, 0, 1), y)), &q);
+        nt_opt_step(&ob, gs + WN);
+        nt_step_end();
+    }
+    *refused = nwc_plan_last_written, *mi = nt_mem_last();
+    for (int i = 0; i < WN; i++)
+        memcpy(out + (size_t)i * 2 * WD * WD, nwc_host_copy(A[i]), (size_t)WD * WD * 4), memcpy(out + ((size_t)i * 2 + 1) * WD * WD, nwc_host_copy(Bp[i]), (size_t)WD * WD * 4);
+    nt_opt_free(&oa), nt_opt_free(&ob);
+    nt_set_vram(-1);
+}
+static int test_plan_written(void)
+{
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    const int gpu = nwc_backend() == BK_GPU;   /* (bitwise on the GPU, whose sums are in a fixed order; hfused there) */
+    const size_t n = (size_t)2 * WN * WD * WD;
+    float *a = malloc(n * 4), *bb = malloc(n * 4);
+    int bad = 0, r0, r1, seen = 0;
+    nt_mem_info m0, m1;
+    written_run(0, 0, a, &r0, &m0);
+    setenv("NWC_PLAN", "recompute", 1);
+    for (int pct = 70; pct >= 10; pct -= 30) {
+        written_run(m0.live, pct, bb, &r1, &m1);
+        const int diff = gpu ? memcmp(a, bb, n * 4) != 0 : maxrel(a, bb, (int64_t)n) > 1e-5;
+        printf("  budget %d%% of the live peak: %d recomputed, %d candidates refused (a buffer read written again); parameters %s\n", pct, m1.recompute, r1,
+               diff ? "differ FAIL" : "the unplanned bits");
+        bad |= diff, seen += r1;
+        const int sp = nt_mem_split(0), sp8 = nt_mem_split(8);   /* (the chooser's split: tiles / micro-batches that fit unplanned) */
+        printf("  the chooser's split: %d tiles, %d micro-batches of a batch of 8\n", sp, sp8);
+        if (pct == 10 && (sp < 2 || sp8 < 2 || 8 % sp8)) printf("  a split expected FAIL\n"), bad = 1;
+    }
+    unsetenv("NWC_PLAN");
+    nwc_jit_reset();
+    free(a), free(bb);
+    if (!seen) printf("  the rule refused no candidate FAIL\n");
+    return bad || !seen;
+}
+NWC_TEST_F(plan_written, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* a fresh cache (no device calibration) meeting a full device: the calibration's copy test (2 x 256 MB) ran mid-run, after the
+   training arena held the memory, and its allocation failed the run ("calib: CUDA error 2"). Now it runs before the first arena,
+   and when its buffers cannot be had (NWC_CALIB_FAIL=1: as on a full device) the spec bandwidth stands in and nothing is cached.
+   A training step at a tight budget with an empty NWC_CACHE runs and gives the parameters of the same step on the warm cache */
+static int calib_rm(const char *path, const struct stat *st, int flag, struct FTW *ftw)
+{
+    (void)st, (void)flag, (void)ftw;
+    return remove(path);
+}
+static int calib_cached(const char *dir)
+{
+    char td[600];
+    snprintf(td, sizeof td, "%s/tune", dir);
+    DIR *d = opendir(td);
+    int n = 0;
+    for (struct dirent *e; d && (e = readdir(d));) n += !strncmp(e->d_name, "dev-", 4);
+    if (d) closedir(d);
+    return n;
+}
+static void calib_step(int64_t budget, float *out)
+{
+    static int run;
+    char nm[32];
+    snprintf(nm, sizeof nm, "calib%d", run++);
+    nt W = nt_param(nm, 2, (int64_t[]){256, 256});
+    nt_init_he(W, 256, 7);
+    nt_opt o;
+    nt_opt_init(&o, NT_ADAMW, 1, &W);
+    nwc_jit_reset();
+    nt_set_vram(budget);
+    static float x[1024 * 256];
+    for (int i = 0; i < 1024 * 256; i++) x[i] = (float)sin(i * 0.37);
+    for (int st = 0; st < 2; st++) {
+        nt_step_begin();
+        nt h = nt_input(NT_F32, 2, (int64_t[]){1024, 256}, x), g[1];
+        for (int i = 0; i < 4; i++) h = nt_tanh(nt_matmul_f32(h, W));
+        nt_grad(nt_mean_all(nt_square(h)), 1, &W, g);
+        nt_opt_step(&o, g);
+        nt_step_end();
+    }
+    memcpy(out, nwc_host_copy(W), 256 * 256 * 4);
+    nt_opt_free(&o);
+    nt_set_vram(-1);
+}
+static int test_plan_calib(void)
+{
+    if (env_backend() != BK_GPU) return NWC_SKIP;
+    static float a[256 * 256], b[256 * 256];
+    calib_step(0, a);
+    const int64_t live = nt_mem_last().live;
+    char dir[] = "/tmp/nwc-calib-XXXXXX", *old = getenv("NWC_CACHE") ? strdup(getenv("NWC_CACHE")) : nullptr;
+    if (!mkdtemp(dir)) return 1;
+    setenv("NWC_CACHE", dir, 1), setenv("NWC_CALIB_FAIL", "1", 1);
+    nwc_dev_calib_reset();
+    calib_step(live / 3 + nwc_persist_bytes() + 3 * 256 * 256 * 4, b);   /* (a third of the live peak: planned) */
+    const nt_mem_info m = nt_mem_last();
+    const int same = !memcmp(a, b, sizeof a), c0 = calib_cached(dir);
+    unsetenv("NWC_CALIB_FAIL");
+    nwc_dev_calib_reset();
+    double bw, rate[3];
+    nwc_roofline(&bw, rate);
+    const int c1 = calib_cached(dir);
+    printf("  an empty cache, the copy test's buffers refused: a step at %.1f MB (%d recomputed, %d offloaded), parameters %s; %d calibrations cached; "
+           "then measured: %.0f GB/s, %d cached\n", m.budget / 1e6, m.recompute, m.offload, same ? "the warm cache's" : "differ FAIL", c0, bw / 1e9, c1);
+    if (old) setenv("NWC_CACHE", old, 1), free(old);
+    else unsetenv("NWC_CACHE");
+    nwc_dev_calib_reset();
+    nwc_jit_reset();
+    nftw(dir, calib_rm, 16, FTW_DEPTH | FTW_PHYS);
+    return !same || c0 || c1 != 1 || !(bw > 0) || !(m.recompute + m.offload);
+}
+NWC_TEST_F(plan_calib, NWC_T_PLAIN);
 
 /* recomputes under a tight budget give the unplanned step's bits, with block-split reductions (row sums of 64K elements: their
-   partials and counters, k->part) among the stashed buffers. A recompute's copy of such a writer, without partials of its own,
-   added atomically (in another order each run) or read its unwritten output: the full winding net at 192^3 on 16 GB, 6 windows
-   recomputed, lost bitwise determinism from step 1 (plan.c: such writers are no candidates) */
+   partials and counters, k->part) among the stashed buffers, recomputed through partials of their own (plan.c re_part). A
+   recompute's copy of such a writer sharing the original's partials added atomically (in another order each run) or read its
+   unwritten output: the full winding net at 192^3 on 16 GB, 6 windows recomputed, lost bitwise determinism from step 1 */
 enum { RB = 64, RN = 1 << 16 };
 static void rsum_step(nt wp, const float *x, float *l, float *g)
 {
     nt_step_begin();
     nt h = nt_mul(nt_input(NT_F32, 2, (int64_t[]){RB, RN}, x), nt_expand(nt_reshape(wp, 2, (int64_t[]){1, RN}), 2, (int64_t[]){RB, RN}));
+    nt sk = nt_const(0);
     for (int i = 0; i < 3; i++) {
         nt s = nt_sum(nt_square(h), 1u << 1, 1);   /* [RB, 1]: a block-split reduction */
         h = nt_relu(nt_sub(h, nt_mul(nt_expand(nt_muls(s, 1e-6), 2, (int64_t[]){RB, RN}), h)));
+        sk = nt_add(sk, nt_mean_all(s));   /* (read again at the end: a gap, its writer's recompute a candidate) */
     }
-    nt loss = nt_mean_all(nt_square(h)), gs[1];
+    nt loss = nt_add(nt_mean_all(nt_square(h)), nt_muls(sk, 1e-9)), gs[1];
     nt_grad(loss, 1, &wp, gs);
     nt_out(loss, l), nt_out(gs[0], g);
     nt_step_end();
@@ -451,18 +604,18 @@ static int test_plan_partials(void)
         nt_init_uniform(wp, 0.5, 1.5, 7);
         nwc_jit_reset();
         nt_set_vram(r ? (int64_t)(m[0].live * 4 / 10 + m[0].params) : 0);
-        if (r) setenv("NWC_PLAN", "recompute", 1), setenv("NWC_MEM_WINDOW", "only", 1);   /* (the reductions recomputed in windows) */
+        if (r) setenv("NWC_PLAN", "recompute", 1), setenv("NWC_MEM_RE_ALL", "1", 1);   /* (every candidate recomputed: the reductions among them) */
         for (int st = 0; st < 2; st++) rsum_step(wp, x, &l[r], g[r]);
         m[r] = nt_mem_last();
         rs[r] = nwc_plan_last_rsplit;
-        unsetenv("NWC_PLAN"), unsetenv("NWC_MEM_WINDOW");
+        unsetenv("NWC_PLAN"), unsetenv("NWC_MEM_RE_ALL");
         nt_set_vram(-1);
     }
     for (int r = 1; r < 3; r++) {
         const int d = memcmp(g[0], g[r], 4 * RN) != 0 || memcmp(&l[0], &l[r], 4) != 0;
         printf("  run %d: live %.1f MB, arena %.1f MB, %d recomputed (%d with partials) %d offloaded; %s\n", r, m[r].live / 1e6, m[r].arena / 1e6, m[r].recompute, rs[r], m[r].offload,
                d ? "differs from unplanned FAIL" : "the unplanned bits");
-        bad |= d;
+        bad |= d || !rs[r];   /* (the reductions recomputed, through partials of their own) */
     }
     nwc_jit_reset();
     free(x), free(g[0]), free(g[1]), free(g[2]);

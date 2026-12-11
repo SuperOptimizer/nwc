@@ -2571,6 +2571,24 @@ static void ld_store2(sbuf *b, const ldop *o, const char *dst, int row)
         }
         return;
     }
+    /* (a vec 4 operand: a thread's four consecutive k an 8-byte store where the row's start allows: ptxas joined the 32-bit
+       ones itself, own SASS did not - dinovol_vit's bf16 GEMMs, 24 STS a k step for ptxas's 16. NWC_GEMM_ST4=0: 32-bit) */
+    if (o->vec == 4 && o->cnt % 4 == 0 && row % 4 == 0 && !(getenv("NWC_GEMM_ST4") && !atoi(getenv("NWC_GEMM_ST4")))) {
+        for (int j = 0; j < o->cnt; j += 4) {
+            sb(b, "        {\n");
+            ld_rk(b, o, j, 12);
+            for (int i = 0; i < 2; i++) {
+                char r0[96], r1[96];
+                if (o->bfv) /* (the pair one word as loaded) */
+                    sb(b, "            const uint32_t u%d = __float_as_uint(r%s_%d);\n", i, o->tag, j + 2 * i);
+                else
+                    sb(b, "            uint32_t u%d; asm(\"cvt.rn.bf16x2.f32 %%0, %%1, %%2;\" : \"=r\"(u%d) : \"f\"(%s), \"f\"(%s));\n", i, i,
+                       ld_r(r1, sizeof r1, o, j + 2 * i + 1), ld_r(r0, sizeof r0, o, j + 2 * i));
+            }
+            sb(b, "            *(uint2 *)&%s[rr][kk] = make_uint2(u0, u1);\n        }\n", dst);
+        }
+        return;
+    }
     for (int j = 0; j < o->cnt; j += 2) {
         sb(b, "        {\n");
         ld_rk(b, o, j, 12);

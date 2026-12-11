@@ -233,6 +233,7 @@ typedef struct jprog {
     const char **kn;                  /* GPU: each kernel's name, from its text (nwc_kcanon), interned */
     void **kmod;                      /* GPU: each kernel's module (struct __mcuda_module *: the program in parts, compiled side by side) */
     void *arena;
+    int ashared;                      /* GPU: arena is the shared one (jit.c sharena), not its own */
     gcfg *cfg;                        /* GPU: the schedule of each GEMM kernel */
     /* GPU, replay (jit.c): the launches' arguments worked out once; pinned buffers the outputs are copied to; the step's
        kernels and copies captured as a CUDA graph, valid while the buffers it was captured with are the ones bound */
@@ -346,12 +347,14 @@ int nwc_gpu_smem(void);
 /* jit.c */
 enum { BK_REF, BK_CPU, BK_GPU };
 int nwc_backend(void);
-int nwc_backend_default(void);
+int nwc_backend_default(void);   /* NWC_BACKEND, else gpu when there is one, else cpu */
 extern int nwc_plan_last_rp, nwc_plan_last_rpg;
 extern int nwc_gemm_bf16_last;   /* lower.c gemm_bf16_store: the last lowering's tensors stored bf16 for bf16 GEMMs */   /* the last plan's recomputes given partials of their own, of them GEMMs (plan.c re_part; tests) */
 extern int nwc_plan_hf_remaps;   /* hfused kernels whose buffers a plan remapped, since the start (plan.c; tests) */
 void nwc_dev_held(char *buf, size_t n);   /* (jit.c: the device memory held besides the persistent tensors, a line) */
-extern int nwc_plan_last_bd, nwc_plan_last_rsplit;   /* the last plan's recomputed data-gradient convs (plan.c; tests) */   /* NWC_BACKEND, else gpu when there is one, else cpu */
+int64_t nwc_shared_arena_bytes(void);   /* (jit.c: the arena the GPU programs share, its bytes: reused by the next program) */
+void nwc_dev_calib_reset(void);   /* tests: the device's clock and bandwidth measured again (from NWC_CACHE, else the device) */
+extern int nwc_plan_last_bd, nwc_plan_last_rsplit, nwc_plan_last_written;   /* the last plan's recomputed data-gradient convs, block-split reductions, candidates refused as written again (plan.c; tests) */
 void nwc_set_backend(int);
 void nwc_ht_step_begin(void);
 void nwc_jit_run(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
