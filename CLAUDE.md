@@ -38,7 +38,8 @@ net in examples/nets/.
   skipped and listed as such, not failed; no -x needed.
 - Hosts are flock'd by the gate; never start a second runner on the same GPU (duplicate runners caused false OOMs).
 - **forlindesk2's gpu0 is the gates'** (the gate queue, scripts/gateq.sh: intgate.sh on local hosts queues itself; gates run
-  on gpu0 + pods, /data/nwc-gateq/gpus and pods). Your own GPU runs: `flock /tmp/intgate-gpu1.lock ...` on gpu1, or a pod.
+  on gpu0 + pods, /data/nwc-gateq/gpus and pods). Your own GPU runs: `sh scripts/gpurun.sh CMD...` on gpu1 (compiles
+  dry outside the lock, then runs under `/tmp/intgate-gpu1.lock`), or a pod.
   Gate from a checkout merged with main (an older intgate.sh bypasses the queue, and then waits for gpu0 behind it).
 - A microc change: build and install a new mcc (`make && make x64 && make cuda && make desk-install
   DEST=~/.local/mcc-<rev>`), test nwc against it, push microc main and nwc main together, update README's tested rev.
