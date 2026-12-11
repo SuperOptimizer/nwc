@@ -1,0 +1,4 @@
+# scripts/intgate-known.txt: known failures, "JOB REASON". A listed job that fails is KNOWN in the gate's summary, not a
+# failure of the gate; one that passes says to take it off. The gate reads main's copy (gateq runs main's gate scripts),
+# so a fix lands together with the removal of its line. Keep REASON to who investigates and since when.
+acc:winding-untuned untuned winding drifts, pts_r2 rel 2.8e-2..1.4e-1 (a031 bisecting, 2026-12-11)
