@@ -2082,7 +2082,8 @@ static int fit_main(int argc, char **argv)
     int64_t nprog = 0, nst = 0, crops = 0, nreplan = 0, nsw = 0, nsame = 0;
     double t_sw = 0, t_same = 0;   /* the programs' time on a step that switched sheet count (replan, reload) and on one that did not */
 
-    int curM = -2;   /* the sheet count of the programs held (a program a count: switching drops them, nwc_jit_reset) */
+    int curM = -2;   /* the sheet count of the last item (a program a count) */
+    const int fit_reset = getenv("NWC_FIT_RESET") && !strcmp(getenv("NWC_FIT_RESET"), "1");
     double sl = 0, sbn = 0, ssf = 0;
     int nsl = 0, nsf = 0;
     char path[1200];
@@ -2097,8 +2098,9 @@ static int fit_main(int argc, char **argv)
             feed_pop(&fd, &it, curM);
             t_stall += now() - t, t = now();
             const int sw = it.M != curM;
-            if (sw) {
-                if (curM != -2) nwc_jit_reset(), nreplan++;
+            if (sw) {   /* (the programs of every sheet count are kept, their arena the shared one; NWC_FIT_RESET=1: dropped at each switch) */
+                if (curM != -2 && fit_reset) nwc_jit_reset();
+                if (curM != -2) nreplan++;
                 curM = it.M;
             }
             fitem_t x;
@@ -2163,7 +2165,8 @@ static int fit_main(int argc, char **argv)
         }
         if (nval && (step % val_every == 0 || last)) {   /* with the EMA weights */
             t = now();
-            nwc_jit_reset(), nreplan++;
+            if (fit_reset) nwc_jit_reset();
+            nreplan++;
             int vM = -2;
             float **keep = malloc(sizeof(float *) * (size_t)ntr);
             for (int g = 0, o = 0; g < NGROUP; g++)
@@ -2180,7 +2183,8 @@ static int fit_main(int argc, char **argv)
                 if (!vx[i].ct) continue;
                 const int64_t M = vx[i].M, nf = M * GF * GF;
                 if (M != vM) {
-                    if (vM != -2) nwc_jit_reset(), nreplan++;
+                    if (vM != -2 && fit_reset) nwc_jit_reset();
+                    if (vM != -2) nreplan++;
                     vM = (int)M;
                 }
                 float lv = 0, bv = 0, sv = 0, *pp = malloc(12 * (size_t)(nf ? nf : 1)), *pv = malloc(4 * (size_t)(nf ? nf : 1));
@@ -2223,7 +2227,8 @@ static int fit_main(int argc, char **argv)
                 p50 = errs[(nerr - 1) / 2], p90 = errs[(int64_t)floor(0.9 * (double)(nerr - 1))];
             }
             free(errs);
-            nwc_jit_reset(), nreplan++, curM = -2;
+            if (fit_reset) nwc_jit_reset(), curM = -2;
+            nreplan++;
             t_val += now() - t;
             printf("[VAL %6lld] ema: loss=%.4f band_normal=%.4f surface=%.4f err_n=%.3f p50=%.3f p90=%.3f f1=%.3f (%d items, %d with sheets, %lld vertices) %.1f s\n",
                    (long long)step, vl / fmax(nv, 1), vb / fmax(nv, 1), vs / fmax(nvs, 1), nerr ? ens / (double)nerr : 0.0, p50, p90,
