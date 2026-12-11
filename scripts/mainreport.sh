@@ -56,11 +56,14 @@ report() {   # WHERE: each net's step time and its regressions against the previ
 # ---- a pod (named gate-*: spend.sh's gate class), terminated however this ends ----
 PODS=${PODS:-/data/nwc-pods} pn=gate-mr$$ rented=
 podsdown() { [ -n "$rented" ] && sh "$PODS/terminate.sh" "$pn" > /dev/null 2>&1; rented=; }
-trap podsdown EXIT INT TERM
+trap podsdown EXIT
+trap 'podsdown; exit 1' INT TERM
 if [ "${MAINREPORT_POD:-1}" != 0 ] && [ -f "$PODS/deploy.sh" ]; then
     for tr in "NVIDIA RTX PRO 4000 Blackwell|0.60" "NVIDIA RTX PRO 4500 Blackwell|0.75"; do
-        sh "$PODS/spend.sh" "${tr##*|}" gate > /dev/null 2>&1 || continue
-        sh "$PODS/deploy.sh" "$pn" "${tr%|*}" > /dev/null 2>&1 && { rented=1; break; }
+        sh "$PODS/spend.sh" "${tr##*|}" gate >> "$d/pod.log" 2>&1 || continue
+        sh "$PODS/deploy.sh" "$pn" "${tr%|*}" 2>&1 | grep -v -i "key" >> "$d/pod.log"
+        [ -f "$PODS/$pn/create.json" ] && grep -q '"id"' "$PODS/$pn/create.json" && { rented=1; break; }
+        echo "mainreport: no ${tr%|*} to rent" >> "$d/pod.log"
     done
 fi
 if [ -n "$rented" ]; then
