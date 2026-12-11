@@ -3137,6 +3137,108 @@ static void emit_tc5(sbuf *b, const kern *k, const gcfg *c, int dsplit, const ch
 }
 unsigned nwc_gemm_shm(const gcfg *c) { return c->prec == GP_TC5 ? (unsigned)(c->tn * (128 + c->bn) * 64 * 2 + 1024) : 0; }
 
+/* ---- a GEMM's row statistics in its epilogue (kern rs, lower.c gemm_rowstats): the accumulators' (row, column, value) are
+   collected where the epilogue stores, then each statistic reduced: a thread its own elements of a row in order, then the
+   threads of a row (rs_cid of rs_ncid) in order through shared memory - the same sums in every run. Pass 1 the maxes M (the
+   tile's), pass 2 the sums and the maxes against M, then a row of partials per n tile [row][tile][rspf]; <name>_f combines
+   a row's tiles in order (emit_cu_gemm_rsfin) ---- */
+enum { RS_MAXE = 512 };
+static _Thread_local int rs_n;
+static _Thread_local char rs_e1[RS_MAXE][96], rs_e2[RS_MAXE][96], rs_v[RS_MAXE][24];
+static void rs_add(const char *e1, const char *e2, const char *v)
+{
+    if (rs_n == RS_MAXE) nwc_fail("GEMM row statistics: over %d accumulators a thread", RS_MAXE);
+    snprintf(rs_e1[rs_n], 96, "%s", e1), snprintf(rs_e2[rs_n], 96, "%s", e2), snprintf(rs_v[rs_n], 24, "%s", v), rs_n++;
+}
+/* one element's scope: v1, v2 the row and column, v4 the product, v5 + j the maxes so far (pass 2) */
+static void rs_elem_open(sbuf *b, const kern *k, int e, int p2, int BM)
+{
+    sb(b, "        {\n            const int64_t v1 = %s, v2 = %s;\n            const float v4 = %s;\n", rs_e1[e], rs_e2[e], rs_v[e]);
+    if (p2)
+        for (int j = 0; j < k->rs; j++)
+            if (k->rsk[j] == RS_MAX) sb(b, "            const float v%d = rs_res[%d][(int)(v1 - m0) < %d ? (int)(v1 - m0) : 0];\n", 5 + j, k->rsf[j], BM);
+    sb(b, "            if (v1 < %lldll && v2 < %lldll) {\n", (long long)k->gm, (long long)k->gn);
+}
+/* the per-thread values of field f (op max or sum) of each row group into rs_res[f]: through rs_sh, the row's threads in order */
+static void rs_combine(sbuf *b, int ng, const int *grow, int f, int mx, int BM, int ncid, const char *cid)
+{
+    for (int g = 0; g < ng; g++) sb(b, "        rs_sh[(int)((%s) - m0)][%s] = rq%d;\n", rs_e1[grow[g]], cid, g);
+    sb(b, "        __syncthreads();\n        for (int r = threadIdx.x; r < %d; r += blockDim.x) {\n            float a = rs_sh[r][0];\n", BM);
+    sb(b, "            for (int i = 1; i < %d; i++) a = %s;\n", ncid, mx ? "rs_sh[r][i] > a ? rs_sh[r][i] : a" : "a + rs_sh[r][i]");
+    sb(b, "            rs_res[%d][r] = a;\n        }\n        __syncthreads();\n", f);
+}
+static void emit_rs(sbuf *b, const jprog *p, const kern *k, const gcfg *c, const char *cid, int ncid)
+{
+    const int BM = c->bm, BN = c->bn, F = k->rspf;
+    const int64_t T = (k->gn + BN - 1) / BN;
+    int grow[RS_MAXE], gid[RS_MAXE], ng = 0;   /* (the rows: entries of the same row expression) */
+    for (int e = 0; e < rs_n; e++) {
+        int g = 0;
+        while (g < ng && strcmp(rs_e1[grow[g]], rs_e1[e])) g++;
+        if (g == ng) grow[ng++] = e;
+        gid[e] = g;
+    }
+    sb(b, "    {\n        __shared__ float rs_sh[%d][%d], rs_res[%d][%d];\n", BM, ncid, F, BM);
+    for (int pass = 1; pass <= 2; pass++)
+        for (int j = 0; j < k->rs; j++) {
+            if ((pass == 1) != (k->rsk[j] == RS_MAX)) continue;
+            const int sel = k->rsk[j] == RS_SELMAX, mx = k->rsk[j] == RS_MAX || sel;
+            for (int h = 0; h <= sel; h++) {   /* (SELMAX: h 0 against the tile's max, h 1 with every element below it) */
+                sb(b, "        {\n");
+                for (int g = 0; g < ng; g++) sb(b, "        float rq%d = %s;\n", g, mx ? "-__int_as_float(0x7f800000)" : "0.f");
+                for (int e = 0; e < rs_n; e++) {
+                    rs_elem_open(b, k, e, pass == 2, BM);
+                    sb(b, "                {\n");
+                    if (h) sb(b, "                const float v%d = __int_as_float(0x7f800000);\n", 5 + k->rsd[j]);
+                    emit_sub(b, k, k->xr[j], 16);
+                    if (mx) sb(b, "                rq%d = t%d > rq%d ? t%d : rq%d;\n", gid[e], k->xr[j], gid[e], k->xr[j], gid[e]);
+                    else sb(b, "                rq%d += t%d;\n", gid[e], k->xr[j]);
+                    sb(b, "                }\n            }\n        }\n");
+                }
+                rs_combine(b, ng, grow, k->rsf[j] + h, mx, BM, ncid, cid);
+                sb(b, "        }\n");
+            }
+        }
+    sb(b, "        for (int r = threadIdx.x; r < %d; r += blockDim.x)\n            if (m0 + r < %lldll) {\n", BM, (long long)k->gm);
+    sb(b, "                float *q = b%d + ((v0 * %lldll + m0 + r) * %lldll + bx) * %d;\n", k->out, (long long)k->gm, (long long)T, F);
+    for (int f = 0; f < F; f++) sb(b, "                q[%d] = rs_res[%d][r];\n", f, f);
+    sb(b, "            }\n    }\n");
+    rs_n = 0;
+    (void)p;
+}
+static void emit_cu_gemm_rsfin(sbuf *b, const jprog *p, int ki, const gcfg *c, const char *name)
+{
+    const kern *k = &p->k[ki];
+    int sl[256];
+    const int ns = kslots(p, k, sl), F = k->rspf;
+    const int64_t T = (k->gn + c->bn - 1) / c->bn, rows = k->gb * k->gm;
+    sb(b, "extern \"C\" __global__ void __launch_bounds__(256) %s_f(", name);
+    for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
+    sb(b, ") {\n    const int64_t r = (int64_t)blockIdx.x * 256 + threadIdx.x;\n    if (r >= %lldll) return;\n", (long long)rows);
+    sb(b, "    const float *q = b%d + r * %lldll;\n", k->out, (long long)(T * F));
+    for (int j = 0; j < k->rs; j++) {   /* (in order: a statistic's max before those that depend on it) */
+        const int f = k->rsf[j], d = k->rsd[j];
+        switch (k->rsk[j]) {
+        case RS_MAX:
+            sb(b, "    float s%d = -__int_as_float(0x7f800000);\n    for (int t = 0; t < %d; t++) s%d = q[t * %d + %d] > s%d ? q[t * %d + %d] : s%d;\n", j, (int)T, j, F, f, j, F,
+               f, j);
+            break;
+        case RS_SUM: sb(b, "    float s%d = 0.f;\n    for (int t = 0; t < %d; t++) s%d += q[t * %d + %d];\n", j, (int)T, j, F, f); break;
+        case RS_SEXP:
+            sb(b, "    float s%d = 0.f;\n    for (int t = 0; t < %d; t++) {\n        const float u = q[t * %d + %d];\n", j, (int)T, F, f);
+            sb(b, "        if (u != 0.f) s%d += u * expf(q[t * %d + %d] - s%d);\n    }\n", j, F, k->rsf[d], d);
+            break;
+        case RS_SELMAX:
+            sb(b, "    float s%d = -__int_as_float(0x7f800000);\n    for (int t = 0; t < %d; t++) {\n", j, (int)T);
+            sb(b, "        const float u = q[t * %d + %d] == s%d ? q[t * %d + %d] : q[t * %d + %d];\n        s%d = u > s%d ? u : s%d;\n    }\n", F, k->rsf[d], d, F, f, F,
+               f + 1, j, j, j);
+            break;
+        }
+        sb(b, "    b%d[r] = s%d;\n", k->xo[j], j);
+    }
+    sb(b, "}\n");
+}
+
 static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, const char *name)
 {
     const kern *k = &p->k[ki];
@@ -3226,8 +3328,10 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                     char vb[24];
                     snprintf(vb, sizeof vb, "c%d_%d", i, j + 1);
                     if (!(j & 1)) gemm_store_pair(b, k, stor, e1, e2, v, vb);
-                } else gemm_store(b, k, c, stor, e1, e2, v, dsplit);
+                } else if (k->rs) rs_add(e1, e2, v);
+                else gemm_store(b, k, c, stor, e1, e2, v, dsplit);
             }
+        if (k->rs) emit_rs(b, p, k, c, "tc", RX);
         sb(b, "}\n");
         return;
     }
@@ -3256,8 +3360,14 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                         char vb[24];
                         snprintf(vb, sizeof vb, "d%d_%d_%d", i, j, q + 1);
                         if (!(q & 1)) gemm_store_pair(b, k, stor, e1, e2, v, vb);
-                    } else gemm_store(b, k, c, stor, e1, e2, v, dsplit);
+                    } else if (k->rs) rs_add(e1, e2, v);
+                else gemm_store(b, k, c, stor, e1, e2, v, dsplit);
                 }
+        if (k->rs) {
+            char cid[48];
+            snprintf(cid, sizeof cid, "((w %% %d) * 4 + t)", WX);
+            emit_rs(b, p, k, c, cid, 4 * WX);
+        }
         sb(b, "}\n");
         return;
     }
@@ -3395,8 +3505,14 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                     char vb[24];
                     snprintf(vb, sizeof vb, "d%d_%d_%d", i, j, q + 1);
                     if (!(q & 1)) gemm_store_pair(b, k, stor, e1, e2, v, vb);
-                } else gemm_store(b, k, c, stor, e1, e2, v, dsplit);
+                } else if (k->rs) rs_add(e1, e2, v);
+                else gemm_store(b, k, c, stor, e1, e2, v, dsplit);
             }
+    if (k->rs) {
+        char cid[48];
+        snprintf(cid, sizeof cid, "((w %% %d) * 4 + t)", WX);
+        emit_rs(b, p, k, c, cid, 4 * WX);
+    }
     sb(b, "}\n");
     unroll_note(b);
 }
@@ -3426,7 +3542,7 @@ static void emit_cu_gemm_fin(sbuf *b, const jprog *p, int ki, const gcfg *c, con
     emit_sub(b, k, k->gout, 8);
     sb(b, (int)p->slot[k->out].dt == ST_BF16 ? "        b%d[t%d] = nwc_stbf(a);\n    }\n}\n" : "        b%d[t%d] = a;\n    }\n}\n", k->out, k->gout);
 }
-int nwc_gemm_fin(const kern *k, const gcfg *c) { return c->split > 1 && k->part; }
+int nwc_gemm_fin(const kern *k, const gcfg *c) { return k->rs || (c->split > 1 && k->part); }
 /* NWC_PERFLINT: a built GEMM's slower paths, as emit_cu_gemm_main takes them under its schedule */
 void nwc_gemm_lint(const jprog *p, int ki)
 {
@@ -3470,7 +3586,8 @@ void nwc_gemm_lint(const jprog *p, int ki)
 static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, const char *name)
 {
     emit_cu_gemm_main(b, p, ki, c, name);
-    if (nwc_gemm_fin(&p->k[ki], c)) emit_cu_gemm_fin(b, p, ki, c, name);
+    if (p->k[ki].rs) emit_cu_gemm_rsfin(b, p, ki, c, name);
+    else if (nwc_gemm_fin(&p->k[ki], c)) emit_cu_gemm_fin(b, p, ki, c, name);
     if (gemm_q(&p->k[ki]) && p->k[ki].part) emit_cu_gemm_pre(b, p, ki, name);
 }
 
@@ -3505,7 +3622,19 @@ static int ksplit(const kern *k, const gcfg *c, int sms)
     if (s * k->gb > 65535) s = 65535 / k->gb;
     return s < 1 ? 1 : (int)s;
 }
+static int gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int max);
+/* (row statistics, kern rs: tiles of 64 columns or more - the partials' n tiles - and at most 64 x 128, their shared arrays
+   beside the operands'; no split-K, no tcgen05 tile: emit_rs is in the mma and FMA epilogues) */
 int nwc_gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int max)
+{
+    int n = gemm_candidates(k, prec, sms, out, max);
+    if (!k->rs) return n;
+    int m = 0;
+    for (int i = 0; i < n; i++)
+        if (out[i].bn >= 64 && out[i].bm * out[i].bn <= 64 * 128 && out[i].prec != GP_TC5) out[m] = out[i], out[m++].split = 1;
+    return m;
+}
+static int gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int max)
 {
     int n = 0;
     if (prec == GP_F32) {

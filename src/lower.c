@@ -2870,6 +2870,240 @@ static int wr_fusable(const kern *k)
     return k->kind == K_MAP && k->nred && (k->redop == R_SUM || k->redop == R_MAX) && nwc_cu_warpred(k) && k->p.x[k->root].ty == TY_F &&
            !k->part && !k->dw && !k->ar && !k->nst;
 }
+/* ---- a GEMM's row statistics in its epilogue (GPU): a product [rows][n] whose only readers are reductions along its rows
+   (a large head's max, sum of exp(x - max), argmax at the max, logsumexp, a target's logit: online-softmax statistics) is
+   not stored. Each output tile reduces its rows to partials ([row][n tile][rspf]: a max, a sum, a max relative to the tile's
+   max), the GEMM's finish (emit.c emit_cu_gemm_rsfin) combines a row's tiles in order and writes the statistics. ssl_heads'
+   inference assignment wrote 1.07 GB of logits (32^3) its reductions read back. NWC_ROWSTATS=0: off ---- */
+typedef struct {
+    int64_t gn;
+    int O, acc, bad, badslot, ns, gi, ri;
+    const int *sout;                  /* slots of the statistics so far */
+    int rowv[NT_MAXDIM], colv[NT_MAXDIM + 4];
+    const jprog *p;
+} rsctx;
+static int64_t rs_lin(const int64_t *v, const int64_t *ext, int n)
+{
+    int64_t l = 0;
+    for (int d = 0; d < n; d++) l = l * ext[d] + v[d];
+    return l;
+}
+/* R's index node ix is row * gn + col (withcol) or the row, at sampled variables (the corners among them) */
+static int rs_index_ok(const kern *R, int ix, int64_t gn, int withcol)
+{
+    uint64_t st = 0x9e3779b97f4a7c15ull ^ (uint64_t)ix;
+    for (int s = 0; s < 24; s++) {
+        int64_t v[2 * NT_MAXDIM + 4] = {0};
+        for (int d = 0; d < R->rank + R->nred; d++) {
+            const int64_t e = d < R->rank ? R->shape[d] : R->red[d - R->rank];
+            st = st * 6364136223846793005ull + 1442695040888963407ull;
+            v[d] = s == 0 ? 0 : s == 1 ? e - 1 : (int64_t)((st >> 33) % (uint64_t)e);
+        }
+        const int64_t row = rs_lin(v, R->shape, R->rank), col = rs_lin(v + R->rank, R->red, R->nred);
+        if (nwc_ieval(&R->p, ix, v) != (withcol ? row * gn + col : row)) return 0;
+    }
+    return 1;
+}
+/* a slot the GEMM's epilogue may read: not written from the GEMM up to the reduction */
+static int rs_ready(const rsctx *c, int s)
+{
+    if (c->p->slot[s].kind != SB_TEMP) return 1;
+    for (int m = c->gi; m < c->ri; m++)
+        if (kwrites(c->p, &c->p->k[m], s)) return 0;
+    return 1;
+}
+static int rs_imp(xpool *d, const kern *R, int e, int *memo, rsctx *c)
+{
+    if (e < 0) return e;
+    if (memo[e] >= 0) return memo[e];
+    xn n = R->p.x[e];
+    int r = -1;
+    if (n.k == X_VAR) r = n.a < R->rank ? c->rowv[n.a] : c->colv[n.a - R->rank];
+    else if (n.k == X_LOAD && n.a == c->O) {
+        if (!rs_index_ok(R, n.b, c->gn, 1)) c->bad = 1;
+        r = c->acc;
+    } else {
+        int j = -1;
+        for (int i = 0; n.k == X_LOAD && i < c->ns; i++)
+            if (c->sout[i] == n.a) j = i;
+        if (j >= 0) {
+            if (!rs_index_ok(R, n.b, c->gn, 0)) c->bad = 1;
+            r = x_node(d, (xn){.k = X_VAR, .ty = TY_F, .a = 5 + j});
+        } else {
+            switch (n.k) {
+            case X_LOAD:
+                if (!rs_ready(c, n.a)) c->bad = 2, c->badslot = n.a;
+                n.b = rs_imp(d, R, n.b, memo, c);
+                break;
+            case X_RAND: n.b = rs_imp(d, R, n.b, memo, c); break;
+            case X_UN: case X_CAST: case X_QUANT: n.a = rs_imp(d, R, n.a, memo, c); break;
+            case X_BIN: n.a = rs_imp(d, R, n.a, memo, c), n.b = rs_imp(d, R, n.b, memo, c); break;
+            case X_SEL: n.a = rs_imp(d, R, n.a, memo, c), n.b = rs_imp(d, R, n.b, memo, c), n.c = rs_imp(d, R, n.c, memo, c); break;
+            default: break;
+            }
+            r = x_node(d, n);
+        }
+    }
+    return memo[e] = r;
+}
+/* the statistics' row values an expression reads (bit j: var 5 + j) */
+static unsigned rs_mask(const xpool *x, int e, int depth)
+{
+    if (e < 0 || depth > 200) return 0;
+    const xn *n = &x->x[e];
+    switch (n->k) {
+    case X_VAR: return n->ty == TY_F && n->a >= 5 ? 1u << (n->a - 5) : 0;
+    case X_LOAD: case X_RAND: return rs_mask(x, n->b, depth + 1);
+    case X_UN: case X_CAST: case X_QUANT: return rs_mask(x, n->a, depth + 1);
+    case X_BIN: return rs_mask(x, n->a, depth + 1) | rs_mask(x, n->b, depth + 1);
+    case X_SEL: return rs_mask(x, n->a, depth + 1) | rs_mask(x, n->b, depth + 1) | rs_mask(x, n->c, depth + 1);
+    default: return 0;
+    }
+}
+/* statistic j's max M (node mv) appears in e only compared with its own summand g: g < M, M < g, g == M (whether an element is
+   at the row's max). Then the max of e over a row is, per tile, its max with M the tile's max (the tile at the row's max) or
+   with M = +inf (every element below it): emit.c */
+static int rs_cmp_only(const xpool *x, int e, int mv, int g, int depth)
+{
+    if (e < 0 || depth > 200) return 1;
+    const xn *n = &x->x[e];
+    if (e == mv) return 0;
+    if (n->k == X_BIN && (n->op == B_LT || n->op == B_EQ) && ((n->a == g && n->b == mv) || (n->a == mv && n->b == g))) return 1;
+    switch (n->k) {
+    case X_LOAD: case X_RAND: return rs_cmp_only(x, n->b, mv, g, depth + 1);
+    case X_UN: case X_CAST: case X_QUANT: return rs_cmp_only(x, n->a, mv, g, depth + 1);
+    case X_BIN: return rs_cmp_only(x, n->a, mv, g, depth + 1) && rs_cmp_only(x, n->b, mv, g, depth + 1);
+    case X_SEL: return rs_cmp_only(x, n->a, mv, g, depth + 1) && rs_cmp_only(x, n->b, mv, g, depth + 1) && rs_cmp_only(x, n->c, mv, g, depth + 1);
+    default: return 1;
+    }
+}
+static int rf_hoistable(const jprog *p, int i, int m, const int *hz, int nh);
+static int rs_dbg(void) { const char *e = getenv("NWC_ROWSTATS_DEBUG"); return e && strcmp(e, "0"); }
+static void gemm_rowstats(jprog *p)
+{
+    const char *e = getenv("NWC_ROWSTATS");
+    if ((e && !strcmp(e, "0")) || nwc_freeze_on) return;
+    for (int gi = 0; gi < p->nk; gi++) {
+        kern *G = &p->k[gi];
+        if (G->kind != K_GEMM || G->gsym || G->gpair || G->nxo || G->rs) continue;
+        const int O = G->out;
+        const int64_t rows = G->gb * G->gm, gn = G->gn;
+        const jslot *so = &p->slot[O];
+        if (so->kind != SB_TEMP || so->dt != NT_F32 || so->cl || so->numel != rows * gn || gn < 64) continue;
+        int ok = 1;
+        for (int r = 0; ok && r < p->nroot; r++) ok = p->root[r].slot != O;
+        for (int s = 0; ok && s < 8; s++) {   /* (stored row-major: [b][m][n]) */
+            int64_t v[2 * NT_MAXDIM + 4] = {0};
+            v[0] = s % 2 ? G->gb - 1 : 0, v[1] = s & 2 ? G->gm - 1 : s % 3, v[2] = s & 4 ? gn - 1 : s % 5;
+            if (v[1] >= G->gm) v[1] = G->gm - 1;
+            ok = nwc_ieval(&G->p, G->gout, v) == (v[0] * G->gm + v[1]) * gn + v[2];
+        }
+        int rd[8], nr = 0;
+        for (int m = gi + 1; ok && m < p->nk; m++) {
+            const kern *R = &p->k[m];
+            if (kloads(R, O)) ok = nr < 8 && (rd[nr++] = m, 1);
+            else if (kwrites(p, R, O)) ok = 0;
+        }
+        if (!ok || !nr) continue;
+        /* (a kernel between the GEMM and its readers writing what they read besides the product and each other's
+           statistics - nt_arange's cast, a one-hot - moves above the GEMM where it may: rf_hoistable) */
+        for (int i = 0; i < nr; i++) {
+            const kern *R = &p->k[rd[i]];
+            for (int e = 0; e < R->p.n; e++) {
+                const xn *x = &R->p.x[e];
+                if (x->k != X_LOAD || x->a == O || p->slot[x->a].kind != SB_TEMP) continue;
+                for (int m = gi + 1; m < rd[i]; m++) {
+                    int rdr = 0;
+                    for (int q = 0; q < nr; q++) rdr |= rd[q] == m;
+                    if (rdr || !kwrites(p, &p->k[m], x->a) || !rf_hoistable(p, gi, m, nullptr, 0)) continue;
+                    const kern t = p->k[m];
+                    memmove(&p->k[gi + 1], &p->k[gi], sizeof *p->k * (size_t)(m - gi));
+                    p->k[gi++] = t;
+                    for (int q = 0; q < nr; q++) rd[q] += rd[q] < m;   /* (those between moved down one) */
+                    R = &p->k[rd[i]];
+                    x = &R->p.x[e];
+                }
+            }
+        }
+        G = &p->k[gi];
+        xpool np;
+        x_clone(&np, &G->p);
+        rsctx c = {.gn = gn, .O = O, .gi = gi, .p = p};
+        c.acc = x_node(&np, (xn){.k = X_VAR, .ty = TY_F, .a = 4});
+        const int row = x_bin(&np, B_ADD, x_bin(&np, B_MUL, x_var(&np, 0), x_ci(&np, G->gm)), x_var(&np, 1));
+        int sout[8], sroot[8], skind[8], sdep[8], ns = 0;
+        const char *why = "";
+        for (int i = 0; ok && i < nr; i++) {
+            const kern *R = &p->k[rd[i]];
+            if (R->kind != K_MAP || R->nred < 1 || (R->redop != R_SUM && R->redop != R_MAX) || R->nxo || R->hm > 1 || R->dw || R->ar || R->part ||
+                R->nst || R->rperm || R->p.x[R->root].ty != TY_F || prodd(R->red, 0, R->nred) != gn || prodd(R->shape, 0, R->rank) != rows ||
+                p->slot[R->out].kind != SB_TEMP || p->slot[R->out].dt != NT_F32 || p->slot[R->out].cl || p->slot[R->out].numel != rows) {
+                ok = 0, why = "a reader not a row reduction of it";
+                break;
+            }
+            for (int d = 0, st = 1; d < R->rank; d++) {   /* (its variables from the GEMM's: row = v0 gm + v1, column v2) */
+                int64_t sd = 1;
+                for (int q = d + 1; q < R->rank; q++) sd *= R->shape[q];
+                c.rowv[d] = x_bin(&np, B_MOD, x_bin(&np, B_DIV, row, x_ci(&np, sd)), x_ci(&np, R->shape[d]));
+                (void)st;
+            }
+            for (int d = 0; d < R->nred; d++) {
+                int64_t sd = 1;
+                for (int q = d + 1; q < R->nred; q++) sd *= R->red[q];
+                c.colv[d] = x_bin(&np, B_MOD, x_bin(&np, B_DIV, x_var(&np, 2), x_ci(&np, sd)), x_ci(&np, R->red[d]));
+            }
+            c.sout = sout, c.ns = ns, c.ri = rd[i], c.bad = 0;
+            int *memo = malloc(sizeof *memo * (size_t)(R->p.n + 1));
+            for (int q = 0; q <= R->p.n; q++) memo[q] = -1;
+            const int r = rs_imp(&np, R, R->root, memo, &c);
+            free(memo);
+            if (c.bad) {
+                ok = 0, why = c.bad == 2 ? "a load not ready before the GEMM" : "an index not the row's";
+                if (rs_dbg()) fprintf(stderr, "rowstats: reader kernel %d (slot %d)\n", rd[i], c.badslot);
+                break;
+            }
+            const unsigned mk = rs_mask(&np, r, 0);
+            int kind = -1, dep = -1;
+            if (!mk) kind = R->redop == R_MAX ? RS_MAX : RS_SUM;
+            else if (!(mk & (mk - 1))) {
+                const int j = __builtin_ctz(mk);
+                const int mv = x_node(&np, (xn){.k = X_VAR, .ty = TY_F, .a = 5 + j});
+                const xn *x = &np.x[r];
+                if (skind[j] == RS_MAX && R->redop == R_SUM && x->k == X_UN && x->op == U_EXP && np.x[x->a].k == X_BIN && np.x[x->a].op == B_SUB &&
+                    np.x[x->a].a == sroot[j] && np.x[x->a].b == mv)
+                    kind = RS_SEXP, dep = j;
+                else if (skind[j] == RS_MAX && R->redop == R_MAX && rs_cmp_only(&np, r, mv, sroot[j], 0)) kind = RS_SELMAX, dep = j;
+            }
+            if (kind < 0) {
+                ok = 0, why = "a statistic of another form";
+                break;
+            }
+            sout[ns] = R->out, sroot[ns] = r, skind[ns] = kind, sdep[ns++] = dep;
+        }
+        if (rs_dbg()) fprintf(stderr, "rowstats: GEMM %d (%lld x %lld x %lld, b %lld): %d readers, %s\n", gi, (long long)G->gm, (long long)gn, (long long)G->gk,
+                              (long long)G->gb, nr, ok ? "in its epilogue" : why);
+        if (!ok) {
+            x_free(&np);
+            continue;
+        }
+        x_free(&G->p);
+        G->p = np;
+        int f = 0;
+        for (int j = 0; j < ns; j++) {
+            G->xo[j] = sout[j], G->xr[j] = sroot[j], G->xop[j] = 0, G->rsk[j] = skind[j], G->rsd[j] = sdep[j], G->rsf[j] = f;
+            f += skind[j] == RS_SELMAX ? 2 : 1;
+        }
+        G->nxo = G->rs = ns, G->rspf = f;
+        G->out = new_slot(p, NT_F32, rows * ((gn + 63) / 64) * f);   /* (the partials: n tiles of 64 columns at least, emit.c) */
+        G = nullptr;
+        for (int i = nr - 1; i >= 0; i--) {
+            x_free(&p->k[rd[i]].p);
+            memmove(&p->k[rd[i]], &p->k[rd[i] + 1], sizeof *p->k * (size_t)(p->nk - rd[i] - 1));
+            p->nk--;
+        }
+    }
+}
+
 /* kernel m may run before kernels i .. m - 1 (but those in hz[0 .. nh), moved too): none of them writes what it reads, nor
    reads or writes what it writes */
 static int rf_hoistable(const jprog *p, int i, int m, const int *hz, int nh)
@@ -3350,6 +3584,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             }
         }
     }
+    if (backend == BK_GPU) gemm_rowstats(p);
     if (backend == BK_GPU) redfuse(p);
     if (backend == BK_GPU)
         for (int i = 0; i < p->nk; i++) tmap_split(p, &p->k[i]);
