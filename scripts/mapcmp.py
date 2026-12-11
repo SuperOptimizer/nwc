@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """mapcmp.py BASE TEST... H W: inksdk --out maps compared (the accept check for a low-precision ink inference line): per map
 present in both (forward.f32, reverse.f32, mean.f32; [H][W] probabilities), over the pixels valid in both (valid.u8) where either
-map is nonzero, the Pearson correlation and the max / p99.9 / mean |dp|. AGREE: r >= 0.999 and max |dp| <= 0.05 on every map.
+map is nonzero, the Pearson correlation and the max / p99.9 / mean |dp|; the ink mask at 0.5: % of pixels that flip, Dice. AGREE: r >= 0.999 and max |dp| <= 0.05 on every map.
 Compare float maps (inksdk run --float): the SDK's 8-bit write makes a near-constant map's r one LSB's noise."""
 import sys, os, numpy as np
 if len(sys.argv) < 5: sys.exit(__doc__)
@@ -21,5 +21,8 @@ for t in sys.argv[2:-2]:
         d = np.abs(x - y)
         good = r >= 0.999 and d.max() <= 0.05
         ok &= bool(good)
-        out.append(f'{f[:-4]}: r {r:.5f}, |dp| max {d.max():.4f} p99.9 {np.percentile(d, 99.9):.4f} mean {d.mean():.5f} ({m.sum()} px)')
+        ma, mb = x >= 0.5, y >= 0.5   # the ink mask at 0.5: pixels that flip, Dice against the base's mask
+        fl = 100.0 * np.mean(ma != mb); den = ma.sum() + mb.sum(); dice = 2.0 * (ma & mb).sum() / den if den else 1.0
+        out.append(f'{f[:-4]}: r {r:.5f}, |dp| max {d.max():.4f} p99.9 {np.percentile(d, 99.9):.4f} mean {d.mean():.5f}, '
+                   f'mask@0.5 flips {fl:.4f}% dice {dice:.5f} ({ma.sum()} ink px of {m.sum()})')
     print(f'{t} vs {base}: ' + '; '.join(out) + f': {"AGREE" if ok else "DIFFER"}')
