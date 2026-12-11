@@ -2130,36 +2130,45 @@ static void stage_guard(lw *L, int *mat)
    the conv's epilogue computes z from its accumulators (kern oex) and stores it, y is never written (one f32 pass over the
    output instead of three: y written, read back with the rest, z written). GPU, bf16 forward form; NWC_NO_EPI=1: off ---- */
 /* -1: not so; 1: the conv is below t (every node between read by one user only, so nothing else needs y); 0: it is not */
-static const char *ep_why;
-static int ep_walk(const lw *L, const int *mat, const nt_node *t, const nt_node *z, int64_t n, int same, int *nbig, int *conv, int depth)
+static int ep_reshape(void) { return !(getenv("NWC_EPI_RESHAPE") && !strcmp(getenv("NWC_EPI_RESHAPE"), "0")); }
+static const char *ep_why, *ep_fail;   /* (ep_fail: NWC_EPI_LOG, why the walk gave up) */
+#define EPF(w) (ep_fail = ep_fail ? ep_fail : (w), -1)
+/* (ref: the shape a large operand must have to be read at z's index - z's, or below a reshape of as many elements its operand's:
+   a row-major view, the same flat index. A group norm's input gradient, computed [N][G][C/G x S], is read through one by the
+   gradient sum its data-gradient conv could add in its epilogue: winding's decoder, 6 of 9 at 192^3. NWC_EPI_RESHAPE=0: not) */
+static int ep_walk(const lw *L, const int *mat, const nt_node *t, const nt_node *z, const nt_node *ref, int64_t n, int same, int *nbig, int *conv, int depth)
 {
-    if (depth > 48) return -1;
+    if (depth > 48) return EPF("too deep");
     if (t->op == OP_CONST) return 0;
     const int i = t->lix - 1;
     if (t != z && (mat[i] || is_leaf(t))) {
         if (nwc_numel(t) * 8 < n) return 0;   /* (small: read through any index) */
-        if (!same || t->rank != z->rank || memcmp(t->shape, z->shape, sizeof *t->shape * (size_t)t->rank)) return -1;
-        if (!is_leaf(t) && dconv_fwd(L, t) && !conv_strided(t) && L->g.users[i] == 1 && !L->fq[i] && *conv < 0) {
+        if (!same || t->rank != ref->rank || memcmp(t->shape, ref->shape, sizeof *t->shape * (size_t)t->rank)) return EPF("a large operand of another shape");
+        if (ref == z && !is_leaf(t) && dconv_fwd(L, t) && !conv_strided(t) && L->g.users[i] == 1 && !L->fq[i] && *conv < 0) {
             *conv = i;
             return 1;
         }
         if (!is_leaf(t) && dconv_fwd(L, t) && !ep_why)   /* (NWC_PERFLINT: why a conv below is not the epilogue's) */
             ep_why = conv_strided(t) ? "the conv is strided" : L->g.users[i] != 1 ? "the conv's output has other readers (so it is written anyway)"
                    : L->fq[i] ? "the conv's output is stored in a format (NWC_ACT) its epilogue writes" : "another conv already feeds this map";
-        return ++*nbig <= 2 ? 0 : -1;
+        return ++*nbig <= 2 ? 0 : EPF("more than two large operands besides the conv");
+    }
+    if (t->op == OP_RESHAPE && same && nwc_numel(t->in[0]) == n && ep_reshape()) {
+        const int q = ep_walk(L, mat, t->in[0], z, t->in[0], n, 1, nbig, conv, depth + 1);
+        return q < 0 ? -1 : q && L->g.users[i] != 1 ? EPF("a node between the conv and the map has other readers") : q;
     }
     if (t->op == OP_EXPAND || t->op == OP_RESHAPE) {
-        if (nwc_numel(t->in[0]) * 8 >= n) return -1;   /* (only small things broadcast) */
-        return ep_walk(L, mat, t->in[0], z, n, 0, nbig, conv, depth + 1) < 0 ? -1 : 0;
+        if (nwc_numel(t->in[0]) * 8 >= n) return EPF("a large broadcast or reshape");   /* (only small things broadcast) */
+        return ep_walk(L, mat, t->in[0], z, z, n, 0, nbig, conv, depth + 1) < 0 ? -1 : 0;
     }
-    if (!is_elem(t->op) || is_kernel_op(t) || t->op == OP_QUANT || t->op == OP_RAND) return -1;
+    if (!is_elem(t->op) || is_kernel_op(t) || t->op == OP_QUANT || t->op == OP_RAND) return EPF(t->op == OP_QUANT ? "a quantisation on the way" : "a non-elementwise op on the way");
     int r = 0;
     for (int k = 0; k < t->nin; k++) {
-        const int q = ep_walk(L, mat, t->in[k], z, n, same && t->in[k]->rank == t->rank, nbig, conv, depth + 1);
+        const int q = ep_walk(L, mat, t->in[k], z, ref, n, same && t->in[k]->rank == t->rank, nbig, conv, depth + 1);
         if (q < 0) return -1;
         r |= q;
     }
-    return r && t != z && L->g.users[i] != 1 ? -1 : r;
+    return r && t != z && L->g.users[i] != 1 ? EPF("a node between the conv and the map has other readers") : r;
 }
 /* t elementwise in z (read at its own index; 1) and in small things only (0); -1 not so */
 static int ep_lim = 1 << 30;   /* (find_epis' stored format: the conv's node index; a buffer it reads is one written before it) */
@@ -2207,14 +2216,20 @@ static void find_epis(lw *L, int *mat, int nr, nt_node *const *roots)
         nt_node *z = L->g.list[i];
         if (!mat[i] || L->absorb[i] || is_leaf(z) || is_kernel_op(z) || !is_elem(z->op) || z->op == OP_QUANT || z->rank != 5 || z->dt != NT_F32) continue;
         int nbig = 0, c = -1;
-        ep_why = nullptr;
-        if (ep_walk(L, mat, z, z, nwc_numel(z), 1, &nbig, &c, 0) != 1) {
+        ep_why = nullptr, ep_fail = nullptr;
+        const int ew = ep_walk(L, mat, z, z, z, nwc_numel(z), 1, &nbig, &c, 0);
+        if (getenv("NWC_EPI_LOG") && nwc_numel(z) >= atoll(getenv("NWC_EPI_LOG")))
+            fprintf(stderr, "nwc epi: node %d %s [%lld x %lld]: walk %d%s%s%s%s\n", i, nwc_op_name[z->op], (long long)z->shape[1], (long long)(nwc_numel(z) / z->shape[1]), ew,
+                    ep_fail ? ": " : "", ep_fail ? ep_fail : "", ep_why ? "; " : "", ep_why ? ep_why : "");
+        if (ew != 1) {
             if (ep_why && L->epw) L->epw[i] = ep_why;
             continue;
         }
         nt_node *y = L->g.list[c];
         int root = 0;
         for (int r = 0; r < nr; r++) root |= roots[r] == y;
+        if (getenv("NWC_EPI_LOG") && nwc_numel(z) >= atoll(getenv("NWC_EPI_LOG")))
+            fprintf(stderr, "nwc epi: node %d: conv node %d %s, root %d fma %d taken %d\n", i, c, nwc_op_name[y->op], root, conv_fma(L, y), L->ep[c]);
         if (root || conv_fma(L, y) || y->rank != 5 || L->ep[c]) {
             if (L->epw) L->epw[i] = root ? "the conv's output is also a step output" : conv_fma(L, y) ? "the conv runs on f32 FMA" : L->ep[c] ? "the conv's epilogue computes another map" : "not 3D";
             continue;

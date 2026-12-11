@@ -326,3 +326,50 @@ static int test_fuse_cln(void)
     return e > 1e-5;
 }
 NWC_TEST_F(fuse_cln, NWC_T_PLAIN);
+
+/* two branches' data gradients summed (a residual's, a skip's, a group norm's): the later data-gradient conv's epilogue
+   adds the other's (lower.c find_epis), the sum not a map of its own; the same gradients as without (NWC_NO_EPI=1) */
+static int gacc_run(int64_t *nk, float *out)
+{
+    enum { C = 32, D = 24 };
+    static float x[C * D * D * D];
+    for (int i = 0; i < C * D * D * D; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    nt W[3];
+    for (int i = 0; i < 3; i++) {
+        char nm[4] = {'w', (char)('0' + i), 0};
+        W[i] = nt_param(nm, 5, (int64_t[]){C, C, 3, 3, 3}), nt_init_he(W[i], C * 27, 1 + i);
+    }
+    const int pad[3] = {1, 1, 1};
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){1, C, D, D, D}, x);
+    nt a = nt_relu(nt_conv(X, W[0], nullptr, pad, nullptr, 1));
+    nt b = nt_add(nt_conv(a, W[1], nullptr, pad, nullptr, 1), nt_conv(nt_relu(nt_conv(a, W[2], nullptr, pad, nullptr, 1)), W[1], nullptr, pad, nullptr, 1));
+    /* (and a group norm's input gradient, computed [N][G][C/G x S], read through a reshape by the sum: lower.c ep_walk) */
+    b = nt_add(nt_silu(nt_group_norm(b, 8, nullptr, nullptr, 1e-5)), nt_conv(b, W[2], nullptr, pad, nullptr, 1));
+    nt l = nt_mean_all(nt_square(b)), g[3];
+    nt_grad(l, 3, W, g);
+    nt_out(g[0], out);
+    nt_step_end();
+    *nk = nt_mem_last().kernels;
+    nt_free_all();
+    return C * C * 27;
+}
+static int test_fuse_gacc(void)
+{
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    static float a[32 * 32 * 27], b[32 * 32 * 27];
+    int64_t k0, k1;
+    setenv("NWC_NO_EPI", "1", 1);
+    nwc_jit_reset();
+    const int n = gacc_run(&k0, a);
+    unsetenv("NWC_NO_EPI");
+    nwc_jit_reset();
+    gacc_run(&k1, b);
+    nwc_jit_reset();
+    double e = 0, mx = 0;
+    for (int i = 0; i < n; i++) mx = fmax(mx, fabs(a[i]));
+    for (int i = 0; i < n; i++) e = fmax(e, fabs(a[i] - b[i]) / mx);
+    printf("  kernels %lld -> %lld, max rel diff %.1e\n", (long long)k0, (long long)k1, e);
+    return e > 1e-2;
+}
+NWC_TEST(fuse_gacc);
