@@ -3,7 +3,10 @@
 # GPUs under its lock (/tmp/intgate-gpuN.lock, the one the gate queue and the agents share), its compiles done first,
 # outside the lock.
 #
-# Which GPU (-g): any (the default) takes whichever of gpu0 and gpu1 frees first; 0 or 1 that one. gpu0 is the gate
+# Which GPU (-g): any (the default) takes whichever of gpu0 and gpu1 frees first; 0 or 1 that one. An A/B's arms share a
+# GPU: run them all in one call (gpurun.sh sh ab.sh - the GPU the call got, -e covering the script), or, a script calling
+# gpurun.sh for each arm, -g same:KEY on every call: the first takes any GPU and records it (/tmp/gpurun-same/KEY), the
+# later ones wait for that one. Not -g 1: every A/B pinned there left gpu0 idle again (2026-12-11). gpu0 is the gate
 # queue's first: a job takes it only while no gate is queued or running (scripts/gateq.sh: the queue holds gpu0's lock
 # from a request's arrival until the queue is empty), and a gate that arrives waits only for the jobs on gpu0 then, at
 # most GATEQ_GPU0_CAP seconds (1800) from each one's start: a job past that when a gate waits is stopped (its process
@@ -41,12 +44,15 @@
 #   sh scripts/gpurun.sh build/examples/winding train ckpt.pt --bench 5
 #   sh scripts/gpurun.sh -c build/examples/winding infer ckpt.pt --ref DIR
 G=any T=1800 DRYONLY=0 SH=0 EST=0
-use() { echo "usage: gpurun.sh [-g any|0|1] [-c] [-e SECONDS] [-t SECONDS] [-n] COMMAND [ARGS...]" >&2; exit 2; }
+use() { echo "usage: gpurun.sh [-g any|0|1|same:KEY] [-c] [-e SECONDS] [-t SECONDS] [-n] COMMAND [ARGS...]" >&2; exit 2; }
 while getopts g:t:e:nc o; do
     case $o in g) G=$OPTARG ;; t) T=$OPTARG ;; e) EST=$OPTARG ;; n) DRYONLY=1 ;; c) SH=1 ;; *) use ;; esac
 done
 shift $((OPTIND - 1))
 [ $# -ge 1 ] || use
+# (same:KEY: the GPU the first call with KEY got, recorded in /tmp/gpurun-same/KEY; the first one takes any)
+SK=
+case $G in same:?*) SK=${GPURUN_DIR:-/tmp}/gpurun-same/${G#same:}; mkdir -p "${SK%/*}" 2>/dev/null; G=any; [ -s "$SK" ] && G=$(cat "$SK") ;; esac
 case $G in any) GS="1 0" ;; 0|1) GS=$G ;; *) use ;; esac
 Q=${GATEQ:-/data/nwc-gateq} CAP=${GATEQ_GPU0_CAP:-1800}
 L=${GPURUN_LOG:-./gpurun-dry.log}
@@ -131,6 +137,7 @@ while [ -z "$GOT" ]; do
 done
 rm -f "$me"
 G=$GOT
+[ -n "$SK" ] && [ ! -s "$SK" ] && echo "$G" > "$SK"
 echo "gpurun: gpu$G, $([ $SH = 1 ] && echo "shared ($(used "$G") MiB of ${CARD} held by the others)" || echo exclusive), lock after $(( $(date +%s) - t1 )) s" >&2
 
 # (the budget's memory must be free - a process outside the lock may hold some; wait for it, then fail)

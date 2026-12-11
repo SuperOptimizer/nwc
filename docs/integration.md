@@ -113,7 +113,8 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
   CMD under the GPU's lock with nothing left to compile). `-g any` (the default) takes whichever of gpu0 and gpu1 frees
   first, waiters first come first served; gpu0 only while no gate is queued or running, and a job on gpu0 is stopped
   (exit 143, its output says so) once it has run 30 min and a gate is waiting: a longer job passes `-g 1`, or `-e SECONDS`
-  to keep off gpu0. A timing run has its GPU alone; `-c` marks a run whose result does not depend on timing: such runs
+  to keep off gpu0. An A/B's arms share a GPU: run them all in one call (`gpurun.sh sh ab.sh`), or give each call
+  `-g same:KEY` (the first takes any GPU, the rest wait for it) - not `-g 1`. A timing run has its GPU alone; `-c` marks a run whose result does not depend on timing: such runs
   share a GPU (never with a timing run) within its memory, each with its NWC_VRAM (default 4096M). `sh scripts/gpuq.sh`
   shows both GPUs: holders, shared jobs, waiters. 2026-12-11: gpu1 had 9 waiters while gpu0 sat idle between gates.
 - **Output:** `WORK/time.log` (`step|host|start|end|exit|note`, epoch s: prep, seeding, build, every job),

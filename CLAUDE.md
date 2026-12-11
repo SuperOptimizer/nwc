@@ -44,7 +44,8 @@ net in examples/nets/.
   go through the gate, not your own GPU runs: once CPU tests pass, submit; the queue batches everyone's branches into one
   gated tree and bisects a failure. Your own GPU runs are timing A/Bs and profiles only: `sh scripts/gpurun.sh CMD...`
   (compiles dry outside the lock, then takes whichever of gpu0 / gpu1 frees first; gpu0 only while no gate is queued, and a
-  job there is stopped past 30 min when a gate waits: `-g 1` or `-e SECONDS` for a longer one; `-c` shares the GPU, for a
+  job there is stopped past 30 min when a gate waits: `-e SECONDS` for a longer one; an A/B's arms in one call, `gpurun.sh sh ab.sh`, or
+  each call `-g same:KEY`, not `-g 1`; `-c` shares the GPU, for a
   run that times nothing), or a pod. `sh scripts/gpuq.sh`: who holds and waits on each GPU.
   Gate from a checkout merged with main (an older intgate.sh bypasses the queue, and then waits for gpu0 behind it).
 - A microc change: build and install a new mcc (`make && make x64 && make cuda && make desk-install
