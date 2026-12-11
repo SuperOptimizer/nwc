@@ -580,7 +580,8 @@ static int64_t numel(const nt_node *t)
 }
 /* the stored sites (activations, gradients) read mostly by map-sized reductions (keep[i] 1): the reductions whose output is at
    least 1/256 of what they read (a reduction over one spatial axis, ink9um's depth fusion: sum and amax over z), reached from
-   the site through movement and elementwise ops, as many as the convs, GEMMs and attentions so reached or more. Such a reduction
+   the site through movement and elementwise ops (a staged operand counts as its conv), as many as the convs, GEMMs and
+   attentions so reached or more. Such a reduction
    decodes a low-precision site one element at a time (13x its memory floor at fp8 on reader-v3's 2.5M-voxel stem, plus the
    quantise kernel: that level 19% slower at fp8 though its conv ran faster), so the site stays f32 (NWC_PREC_MAPRED=0: not).
    A norm's statistics (output a value per channel or group) are no such reduction. Returns the sites kept. */
@@ -599,9 +600,14 @@ static int map_read(const site *S, int ns, char *keep)
 #define FROM(u) ((u)->id >= lo && (u)->id <= top ? from[(u)->id - lo] : -1)
     for (size_t i = 0; i < n; i++) {   /* (creation order: a node's inputs first) */
         nt_node *t = v[i];
-        if (t->op == OP_QUANT && t->a[4] > 0 && t->a[4] <= ns && S[t->a[4] - 1].kind != S_W) { from[t->id - lo] = (int)t->a[4] - 1; continue; }
         int s = -1;
         for (int k = 0; k < t->nin && s < 0; k++) s = FROM(t->in[k]);
+        if (t->op == OP_QUANT && t->a[4] > 0 && t->a[4] <= ns && S[t->a[4] - 1].kind != S_W) {
+            const int k = S[t->a[4] - 1].kind;
+            if (s >= 0 && (k == S_SACT || k == S_SGRAD)) G[s]++;   /* (a staged operand: its conv reads the stored site) */
+            from[t->id - lo] = (int)t->a[4] - 1;
+            continue;
+        }
         if (s < 0) continue;
         if ((t->op >= OP_NEG && t->op <= OP_WHERE && t->op != OP_QUANT) || (t->op >= OP_RESHAPE && t->op <= OP_FLIP)) from[t->id - lo] = s;
         else if (t->op == OP_SUM || t->op == OP_AMAX) R[s] += numel(t) * 256 >= numel(t->in[0]);
@@ -1338,9 +1344,13 @@ static char *site_set(int nr, nt_node *const *roots, const int *kinds, const sit
         fprintf(d, "# %s %s graph, signature %016llx, sites %016llx, %d sites\n", *net_name ? net_name : "-", train ? "train" : "infer",
                 (unsigned long long)signature(nr, roots, kinds), (unsigned long long)site_sig(nr, kinds, S, ns), ns);
     }
-    for (int i = 0; d && i < ns; i++)
-        fprintf(d, "%d %s %c %lld%s %s\n", i, skn[S[i].kind], o[i], (long long)site_vox(&S[i]), head[i] ? " head" : "", S[i].t ? site_op(&S[i], op, sizeof op) : "-");
+    char *mr = malloc((size_t)ns + 1);
+    if (d) map_read(S, ns, mr);
+    for (int i = 0; d && i < ns; i++)   /* (mapred: read by map-sized reductions, kept f32 by the search) */
+        fprintf(d, "%d %s %c %lld%s%s %s\n", i, skn[S[i].kind], o[i], (long long)site_vox(&S[i]), head[i] ? " head" : "", mr[i] ? " mapred" : "",
+                S[i].t ? site_op(&S[i], op, sizeof op) : "-");
     if (d) fclose(d);
+    free(mr);
     free(head);
     return o;
 }

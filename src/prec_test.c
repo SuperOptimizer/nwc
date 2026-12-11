@@ -254,9 +254,9 @@ static int mapred_cands(int zred, int off, char *fp8)
     for (int i = 0; i < ns; i++) S[i].p = '8';   /* (as calibrated: fp8 within the budget everywhere) */
     char *cand[NWC_PREC_NC];
     nwc_prec_cands(S, ns, nullptr, cand);
-    int k = 0;   /* (the first stored activation site: conv 1's output, the group norm's input) */
-    while (k < ns && S[k].kind != S_ACT) k++;
-    *fp8 = k < ns ? cand[1][k] : '?';
+    int k = ns - 1;   /* (the last stored activation site: conv 1's output, the group norm's input) */
+    while (k >= 0 && S[k].kind != S_ACT) k--;
+    *fp8 = k >= 0 ? cand[1][k] : '?';
     for (int c = 0; c < NWC_PREC_NC; c++) free(cand[c]);
     free(S);
     nt_step_end();
