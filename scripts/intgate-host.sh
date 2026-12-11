@@ -48,6 +48,7 @@ prep)
         if flock -n 9; then
             o=$(cat "$LOCK.owner" 2>/dev/null); oh=$(cat "$LOCK.run" 2>/dev/null)
             [ -z "$o" ] && break
+            [ -n "${GATEQ_OWNER:-}" ] && [ "$o" = "$GATEQ_OWNER" ] && break   # (held for the gate queue: scripts/gateq.sh, this run its gate)
             [ "${oh:-$(hostname)}" = "$(hostname)" ] && ! grep -qs intgate "/proc/${o##*-}/cmdline" && break
             [ -n "$(find "$LOCK.owner" -mmin +240 2>/dev/null)" ] && break
             flock -u 9

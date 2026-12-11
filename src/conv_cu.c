@@ -20,6 +20,12 @@
 #include "jit.h"
 
 typedef struct { char *s; size_t n, cap; } sbuf;
+/* the fp8 stores without stochastic rounding encode y itself: enc(q_e4m3(y)) = enc(dec(enc(y))) = enc(y), for every float
+   (mx_test.c mx_codec; all 2^32 under NWC_ENCCHK_ALL=1). nwc_q8_requant (mx_test's byte check): the quantize first, as before */
+int nwc_q8_requant;
+#define Q8A (nwc_q8_requant ? "nwc_q_e4m3(" : "(")
+#define Q8B (nwc_q8_requant ? ", 0.0f, 0)" : ")")
+
 static void sb(sbuf *b, const char *fmt, ...)
 {
     va_list ap;
@@ -1253,7 +1259,7 @@ static void emit_pack_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
     value(b, k, k->root, "x", 16);
     sb(b, "            }\n            w[j] = nwc_mx_ftz(x);\n            am = (nwc_bits(w[j]) & 0x7fffffffu) > am ? nwc_bits(w[j]) & 0x7fffffffu : am;\n        }\n");
     sb(b, "        const int qe = nwc_mx_e(am, 0), g = r & 7, h = r >> 3;\n        const float m = nwc_float((uint32_t)(127 - qe) << 23);\n");
-    sb(b, "        for (int j = 0; j < 32; j++) wb[((f * 32 + 4 * g + (j & 15) / 4) * 4 + (j >> 4) * 2 + h) * 4 + (j & 3)] = (uint8_t)nwc_enc_e4m3(nwc_q_e4m3(w[j] * m, 0.0f, 0));\n");
+    sb(b, "        for (int j = 0; j < 32; j++) wb[((f * 32 + 4 * g + (j & 15) / 4) * 4 + (j >> 4) * 2 + h) * 4 + (j & 3)] = (uint8_t)nwc_enc_e4m3(%sw[j] * m%s);\n", Q8A, Q8B);
     sb(b, "        ws[f * 32 + 4 * g + h] = (uint32_t)(qe + 127);\n        if (!h) ws[f * 32 + 4 * g + 2] = ws[f * 32 + 4 * g + 3] = 0;\n    }\n");
     for (int i = 0; i < k->nst; i++)
         sb(b, "    for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += (int64_t)gridDim.x * 256) b%d[e] = 0.f;\n",
@@ -1335,8 +1341,8 @@ static void emit_pack_mxsp(sbuf *b, const jprog *p, int ki, const dplan *c)
         sb(b, "            o[0] = (uint8_t)(nwc_e2m1(w[q * 8 + 2 * i0] * s) | nwc_e2m1(w[q * 8 + 2 * i0 + 1] * s) << 4);\n");
         sb(b, "            o[1] = (uint8_t)(nwc_e2m1(w[q * 8 + 2 * i1] * s) | nwc_e2m1(w[q * 8 + 2 * i1 + 1] * s) << 4);\n");
     } else {
-        sb(b, "            o[0] = (uint8_t)nwc_enc_e4m3(nwc_q_e4m3(w[q * 4 + i0] * m[0], 0.0f, 0));\n");
-        sb(b, "            o[1] = (uint8_t)nwc_enc_e4m3(nwc_q_e4m3(w[q * 4 + i1] * m[0], 0.0f, 0));\n");
+        sb(b, "            o[0] = (uint8_t)nwc_enc_e4m3(%sw[q * 4 + i0] * m[0]%s);\n", Q8A, Q8B);
+        sb(b, "            o[1] = (uint8_t)nwc_enc_e4m3(%sw[q * 4 + i1] * m[0]%s);\n", Q8A, Q8B);
     }
     sb(b, "            me[q >> 3] |= (uint32_t)(i0 | i1 << 2) << (4 * (q & 7));\n        }\n");
     sb(b, "        wm[f * 32 + 4 * g + h] = me[0], wm[f * 32 + 4 * g + h + 2] = me[1];\n");
@@ -1428,6 +1434,11 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
                 for (int i = i0; i < i1; i++)
                     for (int h = 0; h < 2; h++) {
                         if (seed) sb(b, "            const float g%d%d = nwc_q_%s(fv%d%d * qm, nwc_sr_u(%lluull, qi + (uint64_t)co%d%d * %lldull), 1);\n", i, h, qf, i, h, seed, i, h, F0 * F1 * F2);
+                        else if (!f4 && !nwc_q8_requant)   /* (encoded once: enc(q(y)) = enc(y), mx_test.c mx_codec; q(y) = dec(enc(y))) */
+                            {
+                            sb(b, "            const unsigned e%d%d = nwc_enc_e4m3(fv%d%d * qm);\n", i, h, i, h);
+                            if (!k->qx) sb(b, "            const float g%d%d = nwc_dec_e4m3(e%d%d);\n", i, h, i, h);
+                        }
                         else sb(b, "            const float g%d%d = nwc_q_%s(fv%d%d * qm, 0.0f, 0);\n", i, h, qf, i, h);
                         if (!k->qx) sb(b, "            d%d_%d_%d = g%d%d * qs;\n", i, j, 2 * h + x, i, h);
                         if (f4) {
@@ -1436,7 +1447,7 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
                             if (Cop < cl) sb(b, "              if (ok && !(g & 1) && cw + %d == %lld && co%d%d + 16 < %lld) b%d[(pos * %lld + co%d%d + 16) >> 1] = 0; }\n", i * 16 + 16, Cop, i, h, cl, o, cl, i, h);
                             else sb(b, "            }\n");
                         } else {
-                            sb(b, "            if (ok && co%d%d < %lld) b%d[pos * %lld + co%d%d] = (uint8_t)nwc_enc_e4m3(g%d%d);\n", i, h, cl, o, cl, i, h, i, h);
+                            sb(b, "            if (ok && co%d%d < %lld) b%d[pos * %lld + co%d%d] = (uint8_t)%s%d%d%s;\n", i, h, cl, o, cl, i, h, !seed && !nwc_q8_requant ? "e" : "nwc_enc_e4m3(g", i, h, !seed && !nwc_q8_requant ? "" : ")");
                             if (Cop < cl) sb(b, "            if (ok && cw + %d == %lld && co%d%d + 16 < %lld) b%d[pos * %lld + co%d%d + 16] = 0;\n", i * 16 + 16, Cop, i, h, cl, o, cl, i, h);
                         }
                     }
@@ -1520,6 +1531,7 @@ static void fwd_store_qx(sbuf *b, const jprog *p, const kern *k, const dplan *c)
             sb(b, "            uint32_t u%d = 0u;\n", wd);
             for (int i = per * wd; i < per * wd + per; i++) {
                 if (seed) sb(b, "            { const float g = nwc_q_%s(w%d * qm, nwc_sr_u(%lluull, qi + %lldull), 1);", qf, i, seed, (long long)i * F);
+                else if (!f4 && !nwc_q8_requant) sb(b, "            { const float g = w%d * qm;", i); /* (only encoded: enc(q(y)) = enc(y), mx_test.c mx_codec) */
                 else sb(b, "            { const float g = nwc_q_%s(w%d * qm, 0.0f, 0);", qf, i);
                 sb(b, " u%d |= (uint32_t)%s(g) << %d; }\n", wd, f4 ? "nwc_e2m1" : "nwc_enc_e4m3", f4 ? 4 * (i - per * wd) : 8 * (i - per * wd));
             }
@@ -3262,7 +3274,7 @@ static void emit_pack_t5mx(sbuf *b, const jprog *p, int ki, const dplan *c)
         sb(b, "            tb[r * 128 + (((kb >> 4) ^ (r & 7)) << 4) + (kb & 15)] = (uint8_t)(nwc_e2m1(w[i] * m) | nwc_e2m1(w[i + 1] * m) << 4);\n        }\n");
     } else {
         sb(b, "        for (int i = 0; i < 32; i++) {\n            const int kk = j * 32 + i;\n");
-        sb(b, "            tb[r * 128 + (((kk >> 4) ^ (r & 7)) << 4) + (kk & 15)] = (uint8_t)nwc_enc_e4m3(nwc_q_e4m3(w[i] * m, 0.0f, 0));\n        }\n");
+        sb(b, "            tb[r * 128 + (((kk >> 4) ^ (r & 7)) << 4) + (kk & 15)] = (uint8_t)nwc_enc_e4m3(%sw[i] * m%s);\n        }\n", Q8A, Q8B);
     }
     sb(b, "        tb[16384 + (j >> 2) * 512 + (r & 31) * 16 + (r >> 5) * 4 + (j & 3)] = (uint8_t)(qe + 127);\n    }\n");
     for (int i = 0; i < k->nst; i++)
