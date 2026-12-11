@@ -11,12 +11,16 @@ m=$(command -v mcuda-smi 2>/dev/null)
 for c in "${NWC_MCC:-}" "$HOME/.local/mcc/mcc"; do
     [ -z "$m" ] && [ -n "$c" ] && [ -x "$(dirname "$(readlink -f "$c")")/mcuda-smi" ] && m=$(dirname "$(readlink -f "$c")")/mcuda-smi
 done
+# (mcuda-smi answering nothing - a pod's container, where the RM API and libcuda's queries may both be closed to it - falls
+# through to nvidia-smi and gpuinfo, as an mcc without it does: every pod job failed "total memory unknown" before)
 if [ "$F" = procs ]; then
-    if [ -n "$m" ]; then "$m" -i "$G" -p 2>/dev/null | sed 's/^ *[0-9]* */  /'
-    else nvidia-smi -i "$G" --query-compute-apps=pid,used_memory,name --format=csv,noheader 2>/dev/null | sed 's/^/  /'; fi
+    v=; [ -n "$m" ] && v=$("$m" -i "$G" -p 2>/dev/null | sed 's/^ *[0-9]* */  /')
+    [ -n "$v" ] || v=$(nvidia-smi -i "$G" --query-compute-apps=pid,used_memory,name --format=csv,noheader 2>/dev/null | sed 's/^/  /')
+    [ -z "$v" ] || echo "$v"
     exit 0
 fi
-if [ -n "$m" ]; then "$m" -i "$G" --query "$F" 2>/dev/null | head -1; exit 0; fi
+v=; [ -n "$m" ] && v=$("$m" -i "$G" --query "$F" 2>/dev/null | head -1)
+if [ -n "$v" ]; then echo "$v"; exit 0; fi
 v=$(nvidia-smi -i "$G" --query-gpu="$F" --format=csv,noheader,nounits 2>/dev/null | head -1)
 if [ -z "$v" ] && [ "$F" = memory.total ]; then
     # (an old pod image: gpuinfo's "nvml 0: NAME, memory 0.50 of 25.66 GB used": 10^9 bytes, two decimals, to MiB x 0.9537)
