@@ -161,6 +161,8 @@ static double attn_step(float *grad_rms)
     nt Wv = nt_param("wv", 2, (int64_t[]){C, C}), W2 = nt_param("w2", 5, (int64_t[]){C, C, 3, 3, 3}), W3 = nt_param("w3", 5, (int64_t[]){1, C, 1, 1, 1});
     nt ps[6] = {W1, Wq, Wk, Wv, W2, W3};
     nt_init_he(W1, CI * 27, 1), nt_init_he(Wq, C, 2), nt_init_he(Wk, C, 3), nt_init_he(Wv, C, 4), nt_init_he(W2, C * 27, 5), nt_init_he(W3, C, 6);
+    nt_opt o;   /* (a training step: the optimizer's updates are what make it one to auto) */
+    nt_opt_init(&o, NT_ADAMW, 6, ps);
     nt_step_begin();
     nt X = nt_input(NT_F32, 5, (int64_t[]){N, CI, D, D, D}, x), Tg = nt_input(NT_F32, 5, (int64_t[]){N, 1, D, D, D}, t);
     nt y = nt_silu(nt_group_norm(nt_conv(X, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1), 4, nullptr, nullptr, 1e-5));
@@ -175,7 +177,9 @@ static double attn_step(float *grad_rms)
     nt_out(L, &loss);
     float *gv[6];
     for (int p = 0; p < 6; p++) gv[p] = malloc(sizeof(float) * (size_t)nt_numel(ps[p])), nt_out(g[p], gv[p]);
+    nt_opt_step(&o, g);
     nt_step_end();
+    nt_opt_free(&o);
     for (int p = 0; p < 6; p++) {
         double s = 0;
         for (int64_t i = 0; i < nt_numel(ps[p]); i++) s += (double)gv[p][i] * gv[p][i];
