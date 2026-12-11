@@ -1896,6 +1896,13 @@ static void rc_below(rcw *w, const nt_node *a)
     if (w->seen[i] == w->mark) return;
     w->seen[i] = w->mark;
     if (w->pure[i] || a->op == OP_CONST) return;
+    /* (a slice of a buffer reads the slice's bytes, not the buffer's: a SwiGLU's gate, half of the fc1 output, made its sigmoid
+       and silu look twice as costly to recompute as to store - winding's backbone at 192^3 stored both, 3.8 GB) */
+    if (a->op == OP_SLICE && !w->mat[i] && (is_leaf(a->in[0]) || w->mat[a->in[0]->lix - 1])) {
+        if (nwc_numel(a) * 64 > w->lim) w->big += nwc_numel(a);
+        w->nodes++;
+        return;
+    }
     if (is_leaf(a) || w->mat[i]) {
         if (nwc_numel(a) * 64 > w->lim) w->big += nwc_numel(a);
         return;

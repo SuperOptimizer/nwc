@@ -204,7 +204,8 @@ typedef struct glaunch {
     unsigned pgrid[3], pblock[3];
 } glaunch;
 /* plan.c: a copy between the arena and host memory before kernel `at` (dir 0 down, 1 up) */
-typedef struct { int at, dir, slot; size_t hoff, bytes; } jxfer;
+typedef struct { int at, dir, slot; size_t hoff, bytes; int join; } jxfer;   /* join >= 0 (NWC_MEM_OVERLAP): on the copy stream, the
+                                                                             kernels waiting for it before kernel `join` (nk: the step's end) */
 typedef struct jprog {
     char *key;
     uint64_t hash;
@@ -219,6 +220,8 @@ typedef struct jprog {
     size_t arena_bytes;
     /* plan.c: offloaded buffers' transfers (xfi[i]: the first before kernel i), their host memory, the plan's numbers */
     jxfer *xf;
+    void *xcs[2], **xev;          /* NWC_MEM_OVERLAP: the copy streams (downloads, uploads: both directions at once), each transfer's
+                                     start and done events */
     int nxf, *xfi;
     size_t host_bytes;
     void *xhost;
@@ -347,7 +350,8 @@ int nwc_backend_default(void);
 extern int nwc_plan_last_rp, nwc_plan_last_rpg;
 extern int nwc_gemm_bf16_last;   /* lower.c gemm_bf16_store: the last lowering's tensors stored bf16 for bf16 GEMMs */   /* the last plan's recomputes given partials of their own, of them GEMMs (plan.c re_part; tests) */
 extern int nwc_plan_hf_remaps;   /* hfused kernels whose buffers a plan remapped, since the start (plan.c; tests) */
-extern int nwc_plan_last_bd;   /* the last plan's recomputed data-gradient convs (plan.c; tests) */   /* NWC_BACKEND, else gpu when there is one, else cpu */
+void nwc_dev_held(char *buf, size_t n);   /* (jit.c: the device memory held besides the persistent tensors, a line) */
+extern int nwc_plan_last_bd, nwc_plan_last_rsplit;   /* the last plan's recomputed data-gradient convs (plan.c; tests) */   /* NWC_BACKEND, else gpu when there is one, else cpu */
 void nwc_set_backend(int);
 void nwc_ht_step_begin(void);
 void nwc_jit_run(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
