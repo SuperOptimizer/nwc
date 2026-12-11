@@ -156,10 +156,11 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
   CMD under the GPU's lock with nothing left to compile). `-g any` (the default) takes whichever unreserved GPU frees
   first, waiters first come first served; gpu0 only while no gate is queued and gating (a request with no runner holds
   nobody off), and a job on gpu0 is stopped (exit 143, its output says so) once it has run 30 min and a gate is waiting.
-  A reserved GPU (/data/nwc-gateq/reserve-gpuN, its first word the owner's tag) is its owner's alone: `-g TAG` (or
-  GPURUN_OWNER=TAG) takes it, `-g N` of it refuses, `-g any` leaves it out. Since 2026-12-11 gpu1 is reserved for mega
-  (the 3D-ink project's long training runs), so every other job shares gpu0 with the gate, and gates use no pods
-  (/data/nwc-gateq/pods: 0). An A/B's arms share a GPU: run them all in one call (`gpurun.sh sh ab.sh`), or give each call
+  A reserved GPU (/data/nwc-gateq/reserve-gpuN, "TAG [MEMBER...]") is its tag's and, a pool, its members', the
+  first member's jobs served ahead of the others' whatever their age: `-g TAG` or `-g MEMBER` (or GPURUN_OWNER) takes
+  it, `-g N` of it refuses others, `-g any` leaves it out. Since 2026-12-11 forlindesk2 is mega's and recon's: gpu1
+  "mega", gpu0 "desk mega recon" (`-g mega`: gpu1 then gpu0; `-g recon`: gpu0), and gates run on vast pods.
+  An A/B's arms share a GPU: run them all in one call (`gpurun.sh sh ab.sh`), or give each call
   `-g same:KEY` (the first takes any GPU, the rest wait for it). A timing run has its GPU alone; `-c` marks a run whose result does not depend on timing: such runs
   share a GPU (never with a timing run) within its memory, each with its NWC_VRAM (default 4096M). `sh scripts/gpuq.sh`
   shows both GPUs: holders, shared jobs, waiters. 2026-12-11: gpu1 had 9 waiters while gpu0 sat idle between gates.

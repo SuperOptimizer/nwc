@@ -8,10 +8,17 @@ net in examples/nets/.
 
 ## Machines
 - **Laptop (WSL, RTX 5080 Laptop): no GPU jobs.** Edit, build, CPU tests only (`MCUDA_BACKEND=cpu build/nwc test`).
-- **forlindesk2** (ssh; 32 cores, 2x RTX 5060 Ti 16 GB, sm_120): all GPU work, the gate, warm caches. Work dirs under /data.
-- **Pods** (RunPod, /data/nwc-pods on forlindesk2: deploy.sh, podprep.sh, podsync.sh, status.sh; vast.ai, interruptible,
-  scripts/vast/ into /data/nwc-vast, the same interface): none for now; only when the user
-  asks. Never print the RunPod API key. Terminate pods when done.
+- **forlindesk2** (ssh; 32 cores, 2x RTX 5060 Ti 16 GB, sm_120): mega's and recon's (2026-12-11). gpu1 is mega's
+  (/data/nwc-gateq/reserve-gpu1); gpu0 is the desk pool, mega's and recon's with mega's jobs first (reserve-gpu0
+  "desk mega recon"); its CPU is for mega's data and labels and recon. No gates there; the warm cache, the gate queue's
+  runner and the vast backend (/data/nwc-vast) live there. Work dirs under /data.
+- **vast.ai** (scripts/vast/, installed in /data/nwc-vast; key ~/vastai, never printed): gates, perf and timing run on
+  short interruptible Blackwell instances sized to the job, destroyed when done (sweep.sh destroys unowned ones).
+  Spend caps by purpose in /data/nwc-vast/caps ($2.50/h in all). RunPod (/data/nwc-pods) only when the user asks;
+  never print its API key.
+- **Data to instances:** upload from forlindesk2 to private HF repos (verditelabs/*, token ~/huggingface, never printed,
+  onto instances only over ssh stdin into a 600 file) niced and bandwidth-limited, and pull it down on instances; never
+  copy desk -> instance directly (scp, rsync: ~0.6 MB/s). Everything moved is compressed (zstd or the format's own).
 - Never modify or delete scroll data: /data/ultra-corpus, /vesuvius, ~/nas. Delete only dirs nwc work created, by name
   (no `rm` with globs, no `cd x && rm`).
 
@@ -33,22 +40,21 @@ net in examples/nets/.
 ## Integration (docs/integration.md is the full procedure)
 - Work goes to **main**. The user wants everything merged; don't park finished or WIP work on side branches.
 - Merge origin/main into your branch often (at least before reporting ready); stale branches cost the integrator.
-- Gate and land on forlindesk2: `sh scripts/intgate.sh --land -s <sha> -m ~/.local/mcc-<rev>/mcc -M <microc dir> gpu0 cpu`
-  (`-n` prints the plan). `--land`: when the gate passes, the queue pushes the commit to main itself (merged onto a main
+- Gate and land from forlindesk2: `sh scripts/intgate.sh --land -s <sha> -m ~/.local/mcc-<rev>/mcc -M <microc dir> gpu0 cpu`
+  (the host list is the queue's business: gates run on vast pods; `-n` prints the plan). `--land`: when the gate passes, the queue pushes the commit to main itself (merged onto a main
   that moved, unless that touched the same files: then gated again) and warms the cache; don't push it yourself. A job needing more GPU memory than every GPU of the gate has (dinovol_vit's train: 24 GB) is
   skipped and listed as such, not failed; no -x needed.
 - One branch per submission: batch your finished changes, never queue a branch another queued one contains, and keep
   a microc change and its nwc side in one mcc bump (docs/integration.md).
 - Hosts are flock'd by the gate; never start a second runner on the same GPU (duplicate runners caused false OOMs).
-- **forlindesk2's GPUs are shared by the gate queue and the agents** (the gate queue, scripts/gateq.sh: intgate.sh on local
-  hosts queues itself; gates run on gpu0, /data/nwc-gateq/gpus and pods). Correctness checks (--ref, det, tests)
-  go through the gate, not your own GPU runs: once CPU tests pass, submit; the queue batches everyone's branches into one
-  gated tree and bisects a failure. Your own GPU runs are timing A/Bs and profiles only: `sh scripts/gpurun.sh CMD...`
-  (compiles dry outside the lock, then takes gpu0 between gates: a job there is stopped past 30 min when a gate waits;
-  an A/B's arms in one call, `gpurun.sh sh ab.sh`, or each call `-g same:KEY`; `-c` shares the GPU, for a run that times
-  nothing). **gpu1 is reserved for mega** (the 3D-ink project's training; /data/nwc-gateq/reserve-gpu1): only `-g mega` takes
-  it. No gate pods for now (/data/nwc-gateq/pods is 0): gates run on gpu0 + cpu. `sh scripts/gpuq.sh`: who holds and waits on each GPU.
-  Gate from a checkout merged with main (an older intgate.sh bypasses the queue, and then waits for gpu0 behind it).
+- **Gates run on vast** (the gate queue, scripts/gateq.sh: intgate.sh queues itself; each batch rents its pods, a 30+ GB
+  one for dinovol_vit's train, and destroys them at its end; a host lost to an outbid requeues its job; the summary
+  gives the gate's $ and GB). Correctness checks (--ref, det, tests) go through the gate, not your own GPU runs: once
+  CPU tests pass, submit; the queue batches everyone's branches and bisects a failure. Your own GPU runs are timing A/Bs
+  and profiles: `sh scripts/gpurun.sh -g TAG CMD...` (compiles dry outside the lock first; an A/B's arms in one call,
+  `gpurun.sh sh ab.sh`, or each call `-g same:KEY`; `-c` shares the GPU, for a run that times nothing). TAG: `mega`
+  (gpu1, then gpu0), `recon` (gpu0), `desk` with GPURUN_OWNER; the desk GPUs are mega's and recon's only, others' timing
+  goes to vast (`-g vast`, next). `sh scripts/gpuq.sh`: who holds and waits on each GPU.
 - A microc change: build and install a new mcc (`make && make x64 && make cuda && make desk-install
   DEST=~/.local/mcc-<rev>`), test nwc against it, push microc main and nwc main together, update README's tested rev.
   Right after installing it on forlindesk2: `sh scripts/warmmain.sh ~/.local/mcc-<rev>/mcc` from a main checkout (main's

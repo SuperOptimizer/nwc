@@ -10,7 +10,7 @@ age() { s=$1; [ "$s" -ge 3600 ] && printf '%dh%02dm' $((s / 3600)) $((s % 3600 /
 now=$(date +%s)
 Q=${GATEQ:-/data/nwc-gateq}
 for g in "$@"; do
-    [ -s "$Q/reserve-gpu$g" ] && printf '%-5s %-6s  %s\n' "gpu$g" reserv "$(head -1 "$Q/reserve-gpu$g") (gpurun -g $(awk '{print $1; exit}' "$Q/reserve-gpu$g") only)"
+    [ -s "$Q/reserve-gpu$g" ] && printf '%-5s %-6s  %s\n' "gpu$g" reserv "$(head -1 "$Q/reserve-gpu$g") (tag, then members, the first served first)$(sed -n 2p "$Q/reserve-gpu$g" | sed 's/^/: /')"
     for L in "$D/intgate-gpu$g.lock" "$D/intgate-q-gpu$g.lock"; do
         [ -e "$L" ] || continue
         q=; [ "$L" = "$D/intgate-q-gpu$g.lock" ] && q=q
@@ -34,7 +34,7 @@ done
 for f in $(ls "$D/gpurun-wait" 2>/dev/null | sort); do
     p=${f##*-}; kill -0 "$p" 2>/dev/null || continue
     read -r v gs sh est c < "$D/gpurun-wait/$f" 2>/dev/null
-    [ "$v" = v2 ] || { read -r gs sh c < "$D/gpurun-wait/$f" 2>/dev/null; est=; }   # (an older gpurun.sh's line)
+    case $v in v3) o=${c%% *}; c="[$o] ${c#* }" ;; v2) ;; *) read -r gs sh c < "$D/gpurun-wait/$f" 2>/dev/null; est= ;; esac   # (older gpurun.sh lines)
     gg=$(echo "$gs" | tr , /); [ "${est:-0}" != 0 ] && c="(-e $est) $c"
     printf '%-5s %-6s %7s %8s  %s\n' "gpu$gg" "$([ "$sh" = 1 ] && echo wait-c || echo wait)" "$(age $((now - ${f%%[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-*})))" "$p" "$c" | cut -c1-"$w"
 done
