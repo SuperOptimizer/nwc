@@ -13,7 +13,7 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 ## Quick start
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
-time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 7826fb3 (`~/.local/mcc-7826fb3`, microc main).
+time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 67938e1 (`~/.local/mcc-67938e1`, microc main).
 
     make                                     # build/nwc (CLI + tests) and build/libnwc.a
     MCUDA_BACKEND=cpu build/nwc test         # all tests on the CPU (make check: same, default env)
@@ -303,6 +303,11 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_VRAM_RESERVE` | GPU memory the automatic budget leaves out of the plan (context, modules, graphs, tuner scratch; default max(512 MB, 4% of the device)) |
 | `NWC_PLAN` | `recompute` or `offload`: allow one remedy only |
 | `NWC_PLAN_VERBOSE=1` | report the memory plan |
+| `NWC_MEM_REPORT=1` | what the step's memory holds at its live peak, by role (stashed, working, workspaces, gradients, optimiser results), format and module, before and after the plan |
+| `NWC_MEM_INPLACE=0` | assignments (the optimiser's new parameters and moments) kept as temporaries and copied over, not written in place |
+| `NWC_MEM_SCATTER_MB` | a GPU scatter's exact-sum scratch over this (default 256) runs in chunks of targets (0: never); `NWC_MEM_SCATTER_PRE=0`: each chunk evaluates the sources itself |
+| `NWC_MEM_PACK` | arena packing orders to try, a bit each (1 biggest first, 2 size x lifetime, 4 by start, 8 longest first; default 1), first and best fit |
+| `NWC_MEM_DUMP=file` | append the arena's buffers (size start end) for packing offline |
 | `NWC_NO_PLAN=1` | every buffer its own memory |
 | `NWC_ARENA_FLAT=1` | no live-range sharing in the arena |
 | `NWC_ARENA_VERBOSE=1` | report arena packing |

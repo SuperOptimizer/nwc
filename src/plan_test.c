@@ -323,3 +323,89 @@ static int test_plan_recompute_parts(void)
     return bad || !rp;
 }
 NWC_TEST_F(plan_recompute_parts, NWC_T_QUICK | NWC_T_PLAIN);
+/* Assignments in place (lower.c assign_inplace): AdamW (weight decay) and an EMA of the parameters over 4 steps, the values
+   written into the parameters by their update kernels equal (bitwise) the step that keeps them as temporaries and copies them
+   over (NWC_MEM_INPLACE=0); the EMA reading two weights after their updates (absorbed into their update kernels, at the same
+   element). Under a budget too (the planner's
+   recomputes must not read a parameter already updated) */
+static int inplace_run(int on, int budget, float **pout, int *ninpl, nt_mem_info *mi)
+{
+    static int run;
+    run++;
+    if (on) unsetenv("NWC_MEM_INPLACE");
+    else setenv("NWC_MEM_INPLACE", "0", 1);
+    nt w[NL], g[NL], b[NL], ps[3 * NL], av[NL];
+    for (int i = 0; i < NL; i++) {
+        char nm[4][32];
+        snprintf(nm[0], 32, "r%dw%d", run, i), snprintf(nm[1], 32, "r%dg%d", run, i), snprintf(nm[2], 32, "r%db%d", run, i), snprintf(nm[3], 32, "r%da%d", run, i);
+        w[i] = nt_param(nm[0], 5, (int64_t[]){C, i ? C : 1, 3, 3, 3});
+        g[i] = nt_param(nm[1], 1, (int64_t[]){C}), b[i] = nt_param(nm[2], 1, (int64_t[]){C});
+        av[i] = nt_param(nm[3], 5, (int64_t[]){C, i ? C : 1, 3, 3, 3});
+        nt_init_he(w[i], 27 * (i ? C : 1), 10 + i), nt_init_he(av[i], 27 * (i ? C : 1), 10 + i);
+        nt_init_uniform(g[i], 0.8, 1.2, 20 + i), nt_init_uniform(b[i], -0.1, 0.1, 30 + i);
+        ps[3 * i] = w[i], ps[3 * i + 1] = g[i], ps[3 * i + 2] = b[i];
+    }
+    nt_opt o;
+    nt_opt_init(&o, NT_ADAMW, 3 * NL, ps);
+    o.wd = 0.01, o.lr = 1e-2;
+    nwc_jit_reset();
+    nt_set_vram(budget);
+    static float x[NB * S * S * S];
+    for (int i = 0; i < NB * S * S * S; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    const int pad[3] = {1, 1, 1};
+    float l;
+    for (int st = 0; st < 4; st++) {
+        nt_step_begin();
+        nt h = nt_input(NT_F32, 5, (int64_t[]){NB, 1, S, S, S}, x);
+        for (int i = 0; i < NL; i++) h = nt_relu(nt_group_norm(nt_conv(h, w[i], nullptr, pad, nullptr, 1), 2, g[i], b[i], 1e-5));
+        nt loss = nt_mean_all(nt_square(nt_sub(h, nt_const(0.5)))), gs[3 * NL];
+        nt_grad(loss, 3 * NL, ps, gs);
+        nt_out(loss, &l);
+        nt_opt_step(&o, gs);
+        nt_ema(2, w, av, 0.9);   /* (w0, w1 read after their updates: kept as temporaries) */
+        nt_step_end();
+    }
+    *ninpl = nwc_mem_inplace_last, *mi = nt_mem_last();
+    int k = 0;
+    for (int i = 0; i < NL; i++) {
+        const int64_t n = (int64_t)C * (i ? C : 1) * 27;
+        memcpy(pout[k++], nwc_host_copy(w[i]), (size_t)n * 4), memcpy(pout[k++], nwc_host_copy(g[i]), C * 4);
+        memcpy(pout[k++], nwc_host_copy(b[i]), C * 4), memcpy(pout[k++], nwc_host_copy(av[i]), (size_t)n * 4);
+    }
+    nt_opt_free(&o);
+    unsetenv("NWC_MEM_INPLACE");
+    nt_set_vram(-1);
+    return 0;
+}
+static int test_plan_inplace(void)
+{
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    float *a[4 * NL], *bb[4 * NL], *cc[4 * NL];
+    for (int i = 0; i < 4 * NL; i++) a[i] = calloc(C * C * 27, 4), bb[i] = calloc(C * C * 27, 4), cc[i] = calloc(C * C * 27, 4);
+    /* (bitwise on the GPU, whose sums are in a fixed order; the CPU's threads add some in any order) */
+    const int gpu = nwc_backend() == BK_GPU;
+    int bad = 0;
+    int n0, n1, n2;
+    nt_mem_info m0, m1, m2;
+    inplace_run(0, 0, a, &n0, &m0);
+    for (int budget = 0; budget < 2; budget++) {
+        const int bud = budget ? (int)(m0.live * 7 / 10 + m0.params) : 0;
+        inplace_run(1, bud, bb, &n1, &m1);
+        if (budget) inplace_run(0, bud, cc, &n2, &m2);   /* (the plan alone, in place off: the planner's own exactness) */
+        int diff = 0, diff2 = 0;
+        for (int i = 0; i < 4 * NL; i++) {
+            const int64_t n = (int64_t)C * C * 27;
+            diff += gpu ? memcmp(a[i], bb[i], (size_t)n * 4) != 0 : maxrel(a[i], bb[i], n) > 1e-5;
+            if (budget) diff2 += gpu ? memcmp(a[i], cc[i], (size_t)n * 4) != 0 : maxrel(a[i], cc[i], n) > 1e-5;
+        }
+        printf("  %s: in place %d (off: %d), arena %.3f -> %.3f MB, live %.3f -> %.3f MB, %d recomputed %d offloaded; tensors differing %d",
+               budget ? "budget" : "no budget", n1, n0, m0.arena / 1e6, m1.arena / 1e6, m0.live / 1e6, m1.live / 1e6, m1.recompute, m1.offload, diff);
+        if (budget) printf(" (in place off: %d recomputed %d offloaded, differing %d)", m2.recompute, m2.offload, diff2);
+        printf("\n");
+        /* (3 a parameter, AdamW's p m v; w0 and w1 read by the EMA after their updates keep theirs as temporaries) */
+        bad |= diff || diff2 || n0 || n1 < 3 * NL;
+    }
+    for (int i = 0; i < 4 * NL; i++) free(a[i]), free(bb[i]), free(cc[i]);
+    return bad;
+}
+NWC_TEST_F(plan_inplace, NWC_T_QUICK | NWC_T_PLAIN);

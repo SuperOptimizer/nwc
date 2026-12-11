@@ -7,6 +7,7 @@
    Time: kernel i runs at T(i) = 1000 i + 500; what is inserted before kernel i (recomputations, uploads) runs in
    (1000 i, 1000 i + 500), what is inserted after it (downloads) at 1000 i + 501. A buffer lives from its first to its last
    use, inclusive; the GPU's inputs (uploaded before the step) from the start, outputs to the end. */
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -108,7 +109,10 @@ static void require(const pctx *c, sv *v, int s, double t, int depth)
     if (!c->inarena[s] || c->pinned[s] || depth > 64) return;
     sv *q = &v[s];
     if (t >= q->s0 && t <= q->e0) return;
-    if (q->mode && t >= q->s1 && t <= q->e1) return;
+    /* (live from s1 means made at s1: a reader at s1 itself, a recompute's copy at the same T(cut) - 100, ran before it - the
+       ops' order at one time puts kernels and copies before uploads, and copies by slot. The full winding net's mx4 training at
+       192^3 on 16 GB read an offloaded f32 tensor one kernel before its upload, random host bytes: NaN from step 1) */
+    if (q->mode && t > q->s1 && t <= q->e1) return;
     if (q->mode && t - 1 < q->s1 && t - 1 > q->e0) {
         q->s1 = t - 1;
         if (q->mode == PM_RE)
@@ -179,11 +183,33 @@ static void apply(const pctx *c, sv *v, int s, int mode)
                 for (int j = 0; j < c->nin[r]; j++) require(c, v, c->in[r][j], v[r].s1, 0);
 }
 
-/* ---- offsets: biggest first, each at the lowest address free over its live range ---- */
+/* ---- offsets: the buffers placed one at a time, each at an address free over its live range ----
+   Orders (NWC_MEM_PACK: a bit each, the smallest arena kept; default 1): 1 biggest first (ties by start), 2 by size times
+   lifetime, 4 by start then size, 8 longest lifetime first; placements: the lowest free address (first fit), and best fit (the
+   smallest gap that holds it, else the top). The full winding net's training at 192^3 (35.64 GB arena over a 34.4 GB live
+   peak): biggest first, first fit, the best of the 8 (35.64; the others 35.66 - 37.49 GB), as under NWC_ACT=mx4 (26.80; 26.80
+   - 29.35); random swaps among its 400 largest found none smaller (the gap is one 906 MB buffer) */
 typedef struct { size_t b, off; double s, e; } item;
+static int pk_order;
 static int cmpitem(const void *a, const void *b)
 {
     const item *x = *(item *const *)a, *y = *(item *const *)b;
+    switch (pk_order) {
+    case 1: {   /* (size x lifetime) */
+        const double ax = (double)x->b * fmin(x->e - x->s, 1e9), ay = (double)y->b * fmin(y->e - y->s, 1e9);
+        if (ax != ay) return ax < ay ? 1 : -1;
+        break;
+    }
+    case 2:
+        if (x->s != y->s) return x->s < y->s ? -1 : 1;
+        break;
+    case 3: {
+        const double dx = fmin(x->e - x->s, 1e9), dy = fmin(y->e - y->s, 1e9);
+        if (dx != dy) return dx < dy ? 1 : -1;
+        break;
+    }
+    default: break;
+    }
     return x->b != y->b ? (x->b < y->b) - (x->b > y->b) : (x->s > y->s) - (x->s < y->s);
 }
 static int cmpoff(const void *a, const void *b)
@@ -191,10 +217,11 @@ static int cmpoff(const void *a, const void *b)
     const item *x = *(item *const *)a, *y = *(item *const *)b;
     return (x->off > y->off) - (x->off < y->off);
 }
-static size_t pack(item *it, int n)
+static size_t pack1(item *it, int n, int order, int best)
 {
     item **o = malloc((size_t)(n + 1) * sizeof *o), **pl = malloc((size_t)(n + 1) * sizeof *pl), **ov = malloc((size_t)(n + 1) * sizeof *ov);
     for (int i = 0; i < n; i++) o[i] = &it[i];
+    pk_order = order;
     qsort(o, (size_t)n, sizeof *o, cmpitem);
     size_t top = 0;
     int np = 0;
@@ -204,16 +231,47 @@ static size_t pack(item *it, int n)
         for (int j = 0; j < np; j++)
             if (pl[j]->s <= a->e && a->s <= pl[j]->e) ov[no++] = pl[j];
         qsort(ov, (size_t)no, sizeof *ov, cmpoff);
-        size_t at = 0;
+        size_t at = 0, bat = (size_t)-1, bgap = (size_t)-1;
         for (int j = 0; j < no; j++) {
-            if (ov[j]->off >= at + a->b) break;
+            if (ov[j]->off >= at + a->b) {
+                if (!best) break;
+                if (ov[j]->off - at < bgap) bgap = ov[j]->off - at, bat = at;
+            }
             if (ov[j]->off + ov[j]->b > at) at = ov[j]->off + ov[j]->b;
         }
+        if (best && bat != (size_t)-1) at = bat;
         a->off = at, pl[np++] = a;
         if (at + a->b > top) top = at + a->b;
     }
     free(o), free(pl), free(ov);
     return top;
+}
+static size_t pack(item *it, int n)
+{
+    const char *e = getenv("NWC_MEM_PACK");
+    const int orders = e ? atoi(e) & 15 : 1;   /* (winding's 192^3 training, auto and mx4: biggest first, first fit, the smallest of all 8) */
+    const char *dp = getenv("NWC_MEM_DUMP");   /* (the items, for packing offline: size start end a line) */
+    FILE *df = dp ? fopen(dp, "a") : nullptr;
+    if (df) {
+        fprintf(df, "# %d\n", n);
+        for (int i = 0; i < n; i++) fprintf(df, "%zu %.17g %.17g\n", it[i].b, it[i].s, it[i].e);
+        fclose(df);
+    }
+    size_t best = (size_t)-1;
+    size_t *off = malloc(sizeof *off * (size_t)(n + 1));
+    for (int o = 0; o < 4; o++)
+        for (int bf = 0; bf < 2; bf++) {
+            if (!(orders & (1 << o)) && !(o == 0 && !orders)) continue;
+            const size_t t = pack1(it, n, o, bf);
+            if (nwc_mem_report()) fprintf(stderr, "nwc mem pack: order %d %s fit: %.1f MB\n", o, bf ? "best" : "first", (double)t / 1e6);
+            if (t < best) {
+                best = t;
+                for (int i = 0; i < n; i++) off[i] = it[i].off;
+            }
+        }
+    for (int i = 0; i < n; i++) it[i].off = off[i];
+    free(off);
+    return best;
 }
 
 /* the packed arena of a plan (offsets not kept) */
@@ -226,7 +284,7 @@ static size_t packed(const pctx *c, const sv *v)
         it[n++] = (item){c->bytes[s], 0, c->pinned[s] ? -1e300 : v[s].s0, c->pinned[s] ? 1e300 : v[s].e0};
         if (v[s].mode) it[n++] = (item){c->bytes[s], 0, v[s].s1, v[s].e1};
     }
-    const size_t r = pack(it, n);
+    const size_t r = pack1(it, n, 0, 0);
     free(it);
     return r;
 }
@@ -325,6 +383,7 @@ static void rewrite(pctx *c, sv *v)
                 x_clone(&q, &k.p);
                 k.p = q;
                 k.nst = 0, k.shs1 = 0, k.part = pslot[s] >= 0 ? pslot[s] + 1 : 0;
+                k.lop = k.lop ? strdup(k.lop) : nullptr;   /* (its own: nwc_prog_free frees each kernel's; NWC_PERFLINT's net op) */
                 map[s] = nslot[s];
                 k.out = nslot[s];
             }
@@ -367,6 +426,32 @@ static void rewrite(pctx *c, sv *v)
         p->xfi[i] = j;
     }
     p->xfi[nkn + 1] = nxf;
+    /* every kernel reading a second version reads it made: by a kernel before it (or itself: a copy, its partials) or uploaded */
+    {
+        int *fw = malloc((size_t)(ns + nv + np + 1) * sizeof *fw);
+        for (int s = ns; s < ns + nv + np; s++) fw[s] = INT_MAX;
+        for (int j = 0; j < nxf; j++)
+            if (xf[j].dir && xf[j].at < fw[xf[j].slot]) fw[xf[j].slot] = xf[j].at;
+        for (int i = nkn - 1; i >= 0; i--) {
+            const kern *k = &nk2[i];
+            const int w[4] = {k->out, k->part - 1, k->wpart - 1, k->shs1 - 1};
+            for (int j = 0; j < 4; j++)
+                if (w[j] >= ns && i < fw[w[j]]) fw[w[j]] = i;
+            for (int j = 0; j < k->nxo; j++)
+                if (k->xo[j] >= ns && i < fw[k->xo[j]]) fw[k->xo[j]] = i;
+            for (int j = 0; j < k->nst; j++)
+                if (k->sts[j] >= ns && i < fw[k->sts[j]]) fw[k->sts[j]] = i;
+        }
+        for (int i = 0; i < nkn; i++) {
+            int sl[256];
+            const int n = nwc_kslots(p, &nk2[i], sl);
+            for (int j = 0; j < n; j++)
+                if (sl[j] >= ns && fw[sl[j]] > i)
+                    nwc_fail("plan: kernel %d (kind %d) reads slot %d's second version before %s", i, (int)nk2[i].kind, sl[j],
+                             fw[sl[j]] == INT_MAX ? "anything makes it" : "it is made");
+        }
+        free(fw);
+    }
     /* offsets: the versions' live ranges in the new order */
     item *it = calloc((size_t)(ns + nv + np + 1), sizeof *it);
     for (int s = 0; s < ns; s++) {
@@ -380,6 +465,142 @@ static void rewrite(pctx *c, sv *v)
     for (int s = 0; s < ns + nv + np; s++)
         if ((s < ns && c->inarena[s]) || (s >= ns)) p->slot[s].off = it[s].off;
     free(it), free(map), free(nslot), free(pslot), free(ops), free(kt);
+}
+
+/* ---- NWC_MEM_REPORT: what the step's device memory holds at its live peak ----
+   Each arena buffer live at the peak by role: inputs; integer / index buffers (never shared); workspaces (split-K and block
+   partials, fused statistics); the optimiser's results (the parameters' and their state's new values, kept to the end of the
+   step and copied over); gradients and optimiser temporaries (read by a kernel writing an optimiser result); stashed (a gap
+   of 3 or more kernels across the peak: kept from a forward kernel for one far later, activation checkpointing's targets);
+   working (read within 2 kernels of the peak). The persistent tensors by name (the optimiser's moments: ".m", ".v").
+   The 12 largest stashed buffers with the net op that wrote them. Fragmentation: the arena less the live peak. */
+enum { MR_INPUT, MR_INT, MR_WS, MR_OPTOUT, MR_OUT, MR_GRAD, MR_STASH, MR_WORK, MR_N };
+static const char *const mr_name[MR_N] = {"inputs", "integer/index", "workspace", "optimiser results", "outputs",
+                                           "gradients+opt temps", "stashed for later", "working set"};
+int nwc_mem_report(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("NWC_MEM_REPORT") && strcmp(getenv("NWC_MEM_REPORT"), "0");
+    return on;
+}
+static const size_t *cmpsz_by;
+static int cmpsz(const void *a, const void *b)
+{
+    const int x = *(const int *)a, y = *(const int *)b;
+    return (cmpsz_by[x] < cmpsz_by[y]) - (cmpsz_by[x] > cmpsz_by[y]);
+}
+static void mem_report(const pctx *c, const sv *v, const char *what, size_t arena)
+{
+    const jprog *p = c->p;
+    const int ns = c->ns, nk = c->nk;
+    char *ws = calloc((size_t)ns + 1, 1), *optk = calloc((size_t)nk + 1, 1);
+    int8_t *root = malloc((size_t)ns + 1);
+    memset(root, -1, (size_t)ns + 1);
+    for (int r = 0; r < p->nroot; r++) root[p->root[r].slot] = (int8_t)p->root[r].kind;
+    for (int i = 0; i < nk; i++) {
+        const kern *k = &p->k[i];
+        for (int j = 0; j < k->nst; j++) ws[k->sts[j]] = 1;
+        if (k->shs1) ws[k->shs1 - 1] = 1;
+        if (k->part) ws[k->part - 1] = 1;
+        if (k->wpart) ws[k->wpart - 1] = 1;
+        optk[i] = root[k->out] == 1;
+        for (int j = 0; j < k->nxo; j++) optk[i] |= root[k->xo[j]] == 1;
+    }
+    /* the peak */
+    ev *E = malloc((size_t)(6 * ns + 4) * sizeof *E);
+    double tpk = 0;
+    const double pk = peak(c, v, 0, nullptr, E, &tpk);
+    const int kpk = (int)(tpk / 1000);
+    double by[MR_N] = {0};
+    int cnt[MR_N] = {0};
+    int *st = malloc(((size_t)ns + 1) * sizeof *st), nst = 0;
+    for (int s = 0; s < ns; s++) {
+        if (!c->inarena[s]) continue;
+        const int live = (tpk >= v[s].s0 && tpk <= v[s].e0 + 1e-6) || (v[s].mode && tpk >= v[s].s1 && tpk <= v[s].e1 + 1e-6) || c->pinned[s];
+        if (!live) continue;
+        int r;
+        if (p->slot[s].kind == SB_INPUT) r = MR_INPUT;
+        else if (c->pinned[s]) r = MR_INT;
+        else if (ws[s]) r = MR_WS;
+        else if (root[s] == 1) r = MR_OPTOUT;
+        else if (root[s] >= 0) r = MR_OUT;
+        else {
+            int g = 0, before = -1, after = -1;
+            for (int j = 0; j < c->nuse[s]; j++) {
+                const int u = c->use[s][j];
+                g |= optk[u] && u != c->writer[s];
+                if (u <= kpk) before = u;
+                else if (after < 0) after = u;
+            }
+            r = g ? MR_GRAD : (before >= 0 && after >= 0 && after - before >= 3) || (after < 0 && kpk - before >= 3) ? MR_STASH : MR_WORK;
+            if (r == MR_STASH) st[nst++] = s;
+        }
+        by[r] += (double)c->bytes[s], cnt[r]++;
+    }
+    double par = 0, state = 0;
+    int npar = 0, nstate = 0;
+    for (nt_node *q = nwc_persist_head(); q; q = q->pnext) {
+        const double b = (double)((nwc_numel(q) * 4 + 255) & ~(int64_t)255);
+        const char *nm = q->name ? q->name : "", *dot = strrchr(nm, '.');
+        if (dot && (!strcmp(dot, ".m") || !strcmp(dot, ".v") || !strcmp(dot, ".e") || !strcmp(dot, ".gv"))) state += b, nstate++;
+        else par += b, npar++;
+    }
+    fprintf(stderr, "nwc mem (%s): %d kernels, live peak %.1f MB at kernel %d of %d, arena %.1f MB (fragmentation %.1f MB)\n", what, nk, pk / 1e6, kpk,
+            nk, (double)arena / 1e6, ((double)arena - pk) / 1e6);
+    fprintf(stderr, "nwc mem   persistent: parameters %.1f MB (%d), optimiser state %.1f MB (%d)\n", par / 1e6, npar, state / 1e6, nstate);
+    for (int r = 0; r < MR_N; r++)
+        if (cnt[r]) fprintf(stderr, "nwc mem   %-20s %9.1f MB  %5d buffers\n", mr_name[r], by[r] / 1e6, cnt[r]);
+    cmpsz_by = c->bytes;
+    qsort(st, (size_t)nst, sizeof *st, cmpsz);
+    for (int j = 0; j < nst && j < 12; j++) {
+        const int s = st[j], w = c->writer[s];
+        const kern *k = w >= 0 ? &p->k[w] : nullptr;
+        int last = -1, next = -1;
+        for (int u = 0; u < c->nuse[s]; u++)
+            if (c->use[s][u] <= kpk) last = c->use[s][u];
+            else if (next < 0) next = c->use[s][u];
+        const int dt = (int)p->slot[s].dt;
+        fprintf(stderr, "nwc mem     %8.1f MB %-5s k%d..%d..%d (%d uses) %s\n", (double)c->bytes[s] / 1e6,
+                dt == ST_BF16 ? "bf16" : dt == ST_MX8 ? "e4m3" : dt == ST_MX4 ? "e2m1" : dt == NT_F32 ? "f32" : "other", w, last, next,
+                c->nuse[s], k && k->lop ? k->lop : "?");
+    }
+    /* the stashed bytes by storage format, by the writer's kind, and by module (the net op's parameter, its first 4 names) */
+    double bdt[4] = {0}, bkind[8] = {0};
+    enum { NG = 48 };
+    char gname[NG][96];
+    double gby[NG] = {0};
+    int ng = 0;
+    for (int j = 0; j < nst; j++) {
+        const int s = st[j], dt = (int)p->slot[s].dt, w = c->writer[s];
+        bdt[dt == NT_F32 ? 0 : dt == ST_BF16 ? 1 : dt == ST_MX8 ? 2 : 3] += (double)c->bytes[s];
+        if (w >= 0) bkind[p->k[w].kind & 7] += (double)c->bytes[s];
+        const char *op = w >= 0 && p->k[w].lop ? p->k[w].lop : "?", *at = strstr(op, " of ");
+        if (!at) at = strstr(op, " near ");
+        char g[96] = "?";
+        if (at) {
+            at = strchr(at + 1, ' ') + 1;
+            int n = 0, dots = 0;
+            while (at[n] && at[n] != ' ' && n < 95 && !(at[n] == '.' && ++dots == 4)) n++;
+            memcpy(g, at, (size_t)n), g[n] = 0;
+        }
+        int gi = 0;
+        while (gi < ng && strcmp(gname[gi], g)) gi++;
+        if (gi == ng && ng < NG) strcpy(gname[ng++], g);
+        if (gi < NG) gby[gi] += (double)c->bytes[s];
+    }
+    fprintf(stderr, "nwc mem   stashed by format: f32 %.1f, bf16 %.1f, e4m3 %.1f, e2m1/other %.1f MB; by writer: map %.1f, scatter %.1f, mx4 %.1f, gemm %.1f, "
+                    "conv %.1f, convw %.1f, qst %.1f, attn %.1f MB\n",
+            bdt[0] / 1e6, bdt[1] / 1e6, bdt[2] / 1e6, bdt[3] / 1e6, bkind[K_MAP] / 1e6, bkind[K_SCATTER] / 1e6, bkind[K_MX4] / 1e6, bkind[K_GEMM] / 1e6,
+            bkind[K_CONV] / 1e6, bkind[K_CONVW] / 1e6, bkind[K_QST] / 1e6, bkind[K_ATTN] / 1e6);
+    for (int a = 0; a < ng; a++)
+        for (int b2 = a + 1; b2 < ng; b2++)
+            if (gby[b2] > gby[a]) {
+                char t[96];
+                const double x = gby[a];
+                strcpy(t, gname[a]), strcpy(gname[a], gname[b2]), strcpy(gname[b2], t), gby[a] = gby[b2], gby[b2] = x;
+            }
+    for (int a = 0; a < ng && a < 16; a++) fprintf(stderr, "nwc mem   stashed in %-60s %9.1f MB\n", gname[a], gby[a] / 1e6);
+    free(ws), free(optk), free(root), free(E), free(st);
 }
 
 static double now_s(void);
@@ -450,9 +671,13 @@ void nwc_plan(jprog *p)
         q->lastb = c.use[s][best], q->cut = c.use[s][best + 1];
         const kern *w = &p->k[c.writer[s]];
         if (w->kind == K_CONVW) continue;
-        c.cand[s] = 1;
         int sl[256];
         const int n = nwc_kslots(p, w, sl);
+        /* (not when it reads a parameter an assignment writes in place before the recompute would run: it read the new value) */
+        int inpl = 0;
+        for (int j = 0; j < n; j++) inpl |= p->slot[sl[j]].kind == SB_PARAM && p->slot[sl[j]].wr && c.writer[sl[j]] >= 0 && q->cut > c.writer[sl[j]];
+        if (inpl) continue;
+        c.cand[s] = 1;
         c.in[s] = malloc((size_t)(n + 1) * sizeof **c.in);
         /* (its inputs: every buffer the copy touches but its output and its partials, its own. The statistics too: the copy
            (nst 0) still names them, its expressions loading them. Left out, they were free at the recompute's time and the
@@ -474,6 +699,7 @@ void nwc_plan(jprog *p)
     for (int s = 0; s < ns; s++) ncand += c.cand[s];
     double extra = 0;
     size_t arena = packed(&c, v);
+    if (nwc_mem_report()) mem_report(&c, v, "unplanned", arena);
     sv *w = malloc(((size_t)ns + 1) * sizeof *w), *v0 = malloc(((size_t)ns + 1) * sizeof *v0);
     memcpy(v0, v, (size_t)ns * sizeof *v);
     double t0 = now_s(), ta = t0;
@@ -545,6 +771,22 @@ void nwc_plan(jprog *p)
     }
     nwc_plan_last_bd = 0;
     for (int s = 0; s < ns; s++) nwc_plan_last_bd += v[s].mode == PM_RE && p->k[c.writer[s]].kind == K_CONV && p->k[c.writer[s]].bd;
+    if (nwc_mem_report() && nre + noff) mem_report(&c, v, "planned", packed(&c, v));
+    if (nwc_perflint() && nre + noff) {   /* (nwc-remark v1, layer mem: each decision, its bytes and estimated cost) */
+        for (int s = 0; s < ns; s++) {
+            if (!v[s].mode) continue;
+            const int w = c.writer[s];
+            const double ms = 1e3 * (v[s].mode == PM_RE ? c.kt[w] : 2.0 * (double)c.bytes[s] / c.bw_pcie);
+            nwc_remark("mem", 3, p, -1, nullptr, v[s].mode == PM_RE ? "mem-recompute" : "mem-offload", -1,
+                       "a larger budget (NWC_VRAM), a smaller patch or batch, or lower-precision activations (NWC_ACT)",
+                       "%.1f MB %s between kernels %d and %d (%s), ~%.2f ms a step: the step's live peak over the memory budget",
+                       (double)c.bytes[s] / 1e6, v[s].mode == PM_RE ? "recomputed" : "offloaded", v[s].lastb, v[s].cut,
+                       w >= 0 && p->k[w].lop ? p->k[w].lop : "?", ms);
+        }
+        nwc_remark("mem", 3, p, -1, nullptr, "mem-plan", -1, nullptr,
+                   "budget %.1f MB (%s) less %.1f MB parameters and optimiser state: live peak %.1f MB, %d recomputed, %d offloaded, +%.1f ms estimated",
+                   budget / 1e6, autob ? "the device's free memory" : "NWC_VRAM", nwc_persist_bytes() / 1e6, live / 1e6, nre, noff, extra * 1e3);
+    }
     if (nre + noff) rewrite(&c, v);
     else {
         item *it = calloc((size_t)ns + 1, sizeof *it);

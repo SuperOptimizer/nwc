@@ -440,6 +440,7 @@ static int by_id(const void *a, const void *b)
 
 void nwc_ref_run(int n, nt_node *const *roots)
 {
+    nwc_param_fill_all();   /* (the parameters' initialisations, not yet made: graph.c) */
     size_t cap = (size_t)n + 256, top = 0, nl = 0;   /* (every root may go on the stack at once) */
     nt_node **stack = malloc(cap * sizeof *stack), **list = malloc(cap * sizeof *list);
     if (!stack || !list) nwc_fail("out of memory");
