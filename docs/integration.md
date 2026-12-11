@@ -28,7 +28,7 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
 
        ssh forlindesk2
        cd /data/<checkout> && git fetch && git checkout <the stack's sha or a branch with scripts/intgate.sh>
-       sh scripts/intgate.sh -s <stack sha> -m ~/.local/mcc-<rev>/mcc -M /data/<microc checkout> -x smoke:dinovol_vit pod:auto pod:auto cpu
+       sh scripts/intgate.sh -s <stack sha> -m ~/.local/mcc-<rev>/mcc -M /data/<microc checkout> pod:auto pod:auto cpu
 
    `-s` takes a sha, HEAD, or a ref fetched from origin. ssh hosts get the source by `git archive` (unpushed is fine);
    pods fetch it from GitHub, so with a pod in the gate the sha must be pushed (the pod's prep fails otherwise).
@@ -61,7 +61,8 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
 - **Scheduling:** one queue, longest first; a host takes the next job it can run when it is free (LPT list scheduling).
   Costs come from the last run's measurements (`<warm>.times`, appended by every run) and else from
   scripts/intgate-costs.txt, which also gives a job's least GPU memory (dinovol_vit's train step does not fit 16 GB: it
-  needs a pod). A job no host can run is reported "not run", and the gate fails.
+  needs a pod). A job needing more than the largest GPU of the run has (every GPU's memory known) is "skipped", and the
+  gate can still pass; any other job no host ran (a host down, its prep failed) is "not run", and the gate fails.
 - **Locks:** a host's prep takes it for its run (its lock file free and no live run in its owner file, then the owner
   file), every job takes the lock for its time and runs only while its run owns the host, and the run gives the host up
   when its queue is done. A relaunched gate, or a second one, waits for the host (`LOCKWAIT` s, default 3600, then "host
@@ -74,8 +75,11 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
   merge whose tree a full gate passed passes at once; a gate whose waiters were all killed is stopped. `scripts/gateq.sh
   list` shows the queue; `GATEQ=0` (or `INTGATE_DIRECT=1`) runs the gate directly. A `pod:auto` gate whose pods
   cannot be rented (the gate pods' budget) queues as well. `/data/nwc-gateq/gpus` holds the local GPUs the gates use
-  (gpu0) and `/data/nwc-gateq/pods` the pods each adds (2); while the runner lives it holds gpu0's owner file, so a gate
-  from an old checkout (no queue) waits for gpu0 instead of taking it between batches.
+  (gpu0) and `/data/nwc-gateq/pods` the pods each adds (2). A queue GPU's lock is `/tmp/intgate-q-gpuN.lock`, and the
+  old one, `/tmp/intgate-gpuN.lock`, is held for good (`gateq.sh hold`, one process per listed GPU), so an intgate.sh from
+  an old or foreign checkout (no queue, only the old lock) finds gpu0 busy instead of gating outside the queue (2026-12-11:
+  one from /data/perf-repo did). While the runner lives it also holds gpu0's new owner file, so a direct gate
+  (INTGATE_DIRECT=1) waits for gpu0 instead of taking it between batches.
 - **GPU use on forlindesk2:** gpu0 is the gates' alone. Agents' own runs (timing, profiles, surveys, tests) take
   `flock /tmp/intgate-gpu1.lock` on gpu1 (CUDA_VISIBLE_DEVICES=1), or a pod. 2026-12-11: a gate (2240 s of jobs) took
   57 min, 20 of them waiting for gpu0 and never getting gpu1 behind five agents' runs. Nine gates queueing on two GPUs while

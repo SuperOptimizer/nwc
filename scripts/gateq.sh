@@ -1,7 +1,7 @@
 #!/bin/sh
 # scripts/gateq.sh: the gate queue. On a machine whose GPUs several agents gate on at once (forlindesk2), intgate.sh hands
 # a gate on this machine's own hosts (gpuN, cpu) to the queue instead of running it: one runner takes the queued gates
-# that share a compiler and hosts (their job selections merged: the union, the exclusions they all make), the oldest
+# that share a compiler (their job selections merged: the union, the exclusions any makes; on the queue's hosts), the oldest
 # compiler's first, merges their commits onto origin/main, and gates the merge once;
 # when that fails with more than one commit in it, it gates each half again (bisection) until each commit has a verdict of
 # its own. Nine gates waiting on two GPUs (each building, seeding and taking the hosts in turn while the GPUs sat idle) become
@@ -18,6 +18,10 @@
 # GATEQ_REPO (the runner's clone, GATEQ/repo; its origin is fetched for main). GATEQ/pods: the pod:auto hosts each
 # gate adds (a number, default 0). GATEQ/gpus: the local GPUs gates may use (default: those asked for). GATEQ_PIN=1: the
 # runner keeps its own script (else it restarts with main's when that changed: testing a branch's gateq.sh, pin it).
+# The queue's GPUs: their lock is /tmp/intgate-q-gpuN.lock (scripts/intgate.sh), and the old one, /tmp/intgate-gpuN.lock,
+# is held for good (hold: a process per GPU while GATEQ/gpus lists it), so an older or foreign intgate.sh, which knows only
+# the old lock and no queue, finds the GPU busy instead of gating on it outside the queue.
+#   gateq.sh hold            start those holders (submit, run and intgate.sh do)
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 Q=${GATEQ:-/data/nwc-gateq}
@@ -26,6 +30,33 @@ QR=${GATEQ_REPO:-$Q/repo}
 WARMG=${INTGATE_WARM:-/data/nwc-warm}.gated
 
 log() { echo "gateq $(date +%H:%M:%S): $*"; }
+
+# ---- hold: the old lock of each queue GPU held (see above). Not while a run of an older intgate.sh owns it (a holder
+# taking it between that run's jobs would stall it): tried again at the next call ----
+hold() {
+    [ -w "$Q" ] || return 0
+    (
+        flock -w 30 7 || exit 0
+        for g in $(cat "$Q/gpus" 2>/dev/null); do
+            p=$(cat "$Q/hold-$g" 2>/dev/null)
+            [ -n "$p" ] && grep -qs gateq-hold "/proc/$p/cmdline" && continue
+            L=/tmp/intgate-$g.lock
+            o=$(cat "$L.owner" 2>/dev/null)
+            case $o in
+            ""|"the gate queue"*) ;;
+            gateq-*)   # (a runner's reservation: its gates use the old lock until it runs a gateq.sh that has hold)
+                s=$(tr '\0' '\n' < "/proc/${o#gateq-}/cmdline" 2>/dev/null | sed -n 2p)
+                [ -n "$s" ] && ! grep -qs '^hold()' "$s" && continue ;;
+            *) grep -qs intgate "/proc/${o##*-}/cmdline" && continue ;;
+            esac
+            # (busy: the holder exits, and the next call tries again)
+            nohup setsid flock -n "$L" sh -c 'echo "the gate queue ($2: gate from a checkout merged with origin/main)" > "$1.owner"
+                while grep -qsw "$2" "$3/gpus"; do sleep 10; done; : > "$1.owner"' gateq-hold "$L" "$g" "$Q" \
+                < /dev/null > /dev/null 2>&1 7>&- 8>&- 9>&- &
+            echo $! > "$Q/hold-$g"
+        done
+    ) 7> "$Q/hold.lock"
+}
 
 # ---- submit ARGS: queue a gate, wait for its verdict ----
 submit() {
@@ -50,9 +81,9 @@ submit() {
     REPO=$(cd "$REPO" && pwd) || exit 2
     case $SHA in
     HEAD*|@*) FULL=$(git -C "$REPO" rev-parse -q --verify "$SHA^{commit}") ;;
-    *[!0-9a-f]*) git -C "$REPO" fetch -q origin "$SHA" && FULL=$(git -C "$REPO" rev-parse FETCH_HEAD) ;;
+    *[!0-9a-f]*) timeout 120 git -C "$REPO" fetch -q origin "$SHA" && FULL=$(git -C "$REPO" rev-parse FETCH_HEAD) ;;
     *) FULL=$(git -C "$REPO" rev-parse -q --verify "$SHA^{commit}" 2>/dev/null) ||
-           { git -C "$REPO" fetch -q origin "$SHA" 2>/dev/null; FULL=$(git -C "$REPO" rev-parse -q --verify "$SHA^{commit}"); } ;;
+           { timeout 120 git -C "$REPO" fetch -q origin "$SHA" 2>/dev/null; FULL=$(git -C "$REPO" rev-parse -q --verify "$SHA^{commit}"); } ;;
     esac
     [ -n "${FULL:-}" ] || { echo "intgate: no commit $SHA in $REPO" >&2; exit 2; }
     MCC=$(readlink -f "$MCC")
@@ -99,25 +130,25 @@ alive() { for i in "$@"; do [ -f "$Q/req/$i" ] && return 0; done; return 1; }
 gate() {   # ID...: gate them as one, bisecting a failure
     set -- $(for i in "$@"; do [ -f "$Q/req/$i" ] && echo "$i"; done)
     [ $# -gt 0 ] || return 0
-    mccmain; a=$(bargs "$@") h=$(field hosts "$1") w=$(field work "$1")
+    mccmain; a=$(bargs "$@") w=$(field work "$1")
     # extra hosts: GATEQ/pods holds how many pod:auto hosts each gate adds to the local ones (rented at its start within the
     # spend cap, else it runs without them; terminated at its end: intgate.sh's pod:auto). Pods compile cold, so a pod
     # pays off on the smokes and modes; 0 or no file: none
     np=$(cat "$Q/pods" 2>/dev/null | tr -cd 0-9); np=${np:-0}
-    # GATEQ/gpus: the local GPUs the gates may use (e.g. "gpu0": the other is the agents' own, so a gate never waits behind
-    # their timing runs; a night's gate waited 20 min for gpu0 and never got gpu1); no file: the ones asked for
-    if [ -f "$Q/gpus" ]; then
-        ok=$(cat "$Q/gpus") hh=
-        for x in $h; do case $x in gpu*) case " $ok " in *" $x "*) hh="$hh $x" ;; esac ;; *) hh="$hh $x" ;; esac; done
-        h=${hh# }
+    # the hosts: the queue's, whatever a request asked for (so requests differing only in hosts batch together) - GATEQ/gpus,
+    # the local GPUs the gates use (e.g. "gpu0": the other is the agents' own, so a gate never waits behind their timing
+    # runs; a night's gate waited 20 min for gpu0 and never got gpu1; no file: every GPU the batch's requests named), and cpu
+    if [ -f "$Q/gpus" ]; then h=$(cat "$Q/gpus")
+    else h=$(for i in "$@"; do field hosts "$i"; done | tr ' ' '\n' | grep '^gpu' | sort -u | tr '\n' ' ')
     fi
+    h="$(echo $h) cpu"
     # (not for a gate of a few jobs, -j: a bisection's 1-job half rented two pods, and the 5-min spend ledger then
     # refused the next full gate its pods)
     case " $a " in *" -j "*) np=0 ;; esac
     case " $h " in *" gpu"*) while [ "$np" -gt 0 ]; do h="$h pod:auto" np=$((np - 1)); done ;; esac
-    git -C "$QR" fetch -q origin main || { log "fetch of main failed"; for i in "$@"; do verdict "$i" FAIL "the gate queue could not fetch origin/main"; done; return; }
+    timeout 300 git -C "$QR" fetch -q origin main || { log "fetch of main failed"; for i in "$@"; do verdict "$i" FAIL "the gate queue could not fetch origin/main"; done; return; }
     base=$(git -C "$QR" rev-parse FETCH_HEAD)
-    for i in "$@"; do git -C "$QR" fetch -q "$(field repo "$i")" "$(field sha "$i")" || verdict "$i" FAIL "the gate queue could not fetch $(field sha "$i") from $(field repo "$i")"; done
+    for i in "$@"; do timeout 300 git -C "$QR" fetch -q "$(field repo "$i")" "$(field sha "$i")" || verdict "$i" FAIL "the gate queue could not fetch $(field sha "$i") from $(field repo "$i")"; done
     set -- $(for i in "$@"; do [ -f "$Q/req/$i" ] && echo "$i"; done)
     [ $# -gt 0 ] || return 0
     git -C "$QR" reset -q --hard && git -C "$QR" clean -qfdx
@@ -139,7 +170,7 @@ gate() {   # ID...: gate them as one, bisecting a failure
     # (pods fetch the commit from GitHub: it goes up as gateq/<sha> - a batch's merge, or a commit only its requester's
     # checkout had - and the ref is deleted when the gate is done)
     pushed=
-    case " $h " in *" pod:"*) git -C "$QR" push -q "${GATEQ_PUSH:-git@github.com:SuperOptimizer/nwc.git}" "$M:refs/heads/gateq/$(echo "$M" | cut -c1-12)" 2>/dev/null &&
+    case " $h " in *" pod:"*) timeout 120 git -C "$QR" push -q "${GATEQ_PUSH:-git@github.com:SuperOptimizer/nwc.git}" "$M:refs/heads/gateq/$(echo "$M" | cut -c1-12)" 2>/dev/null &&
         pushed=gateq/$(echo "$M" | cut -c1-12) || log "could not push $M to GitHub: its pods will fail prep" ;; esac
     if grep -q "^$(git -C "$QR" rev-parse "$M^{tree}") " "$WARMG" 2>/dev/null; then
         log "$what: its tree passed a full gate already"
@@ -156,7 +187,7 @@ gate() {   # ID...: gate them as one, bisecting a failure
         sleep 10
     done
     wait $p; rc=$?
-    [ -n "${pushed:-}" ] && git -C "$QR" push -q "${GATEQ_PUSH:-git@github.com:SuperOptimizer/nwc.git}" ":refs/heads/$pushed" 2>/dev/null; pushed=
+    [ -n "${pushed:-}" ] && timeout 120 git -C "$QR" push -q "${GATEQ_PUSH:-git@github.com:SuperOptimizer/nwc.git}" ":refs/heads/$pushed" 2>/dev/null; pushed=
     reserve
     for i in "$@"; do rm -f "$Q/run/$i"; done
     log "$what: exit $rc"
@@ -178,7 +209,7 @@ gate() {   # ID...: gate them as one, bisecting a failure
 RES=gateq-$$
 reserve() {
     for g in $(cat "$Q/gpus" 2>/dev/null); do
-        L=/tmp/intgate-$g.lock
+        L=/tmp/intgate-q-$g.lock
         (
             flock -n 9 || exit 0
             o=$(cat "$L.owner" 2>/dev/null)
@@ -190,7 +221,7 @@ reserve() {
 }
 unreserve() {
     for g in $(cat "$Q/gpus" 2>/dev/null); do
-        L=/tmp/intgate-$g.lock
+        L=/tmp/intgate-q-$g.lock
         ( flock -w 60 9 && [ "$(cat "$L.owner" 2>/dev/null)" = "$RES" ] && : > "$L.owner" ) 9> "$L"
     done
 }
@@ -207,9 +238,9 @@ parse() {   # ID: P_MCC P_SEL P_EXCL P_MIC P_REST
         esac
     done
 }
-# the batch key: what queued gates must share to be one run - compiler (microc main's: the newest), the rest, hosts
-# (-j / -x / -M are merged)
-gkey() { parse "$1"; echo "$P_MCC$P_REST :: $(field hosts "$1")"; }
+# the batch key: what queued gates must share to be one run - compiler (microc main's: the newest) and the rest (-j / -x /
+# -M are merged; the hosts are the queue's)
+gkey() { parse "$1"; echo "$P_MCC$P_REST"; }
 # the next batch: the requests of one key, the key whose compiler is the oldest first (newest mcc last: a gate on an older
 # mcc does not wait behind a newer compiler's), then by the oldest request
 # A compiler on microc's main (its VERSION an ancestor of origin/main) counts as main's newest queued one: gates on
@@ -218,8 +249,12 @@ gkey() { parse "$1"; echo "$P_MCC$P_REST :: $(field hosts "$1")"; }
 mccmain() {
     ONMAIN= MMAIN= bt=0
     QM=$Q/microc
-    [ -d "$QM/.git" ] || git clone -q --filter=blob:none "${MICROC_REPO:-https://github.com/SuperOptimizer/microc}" "$QM" 2>/dev/null || return 0
-    git -C "$QM" fetch -q origin main 2>/dev/null || return 0
+    if [ -n "${LISTONLY:-}" ]; then   # (list: no network, no locks; the runner's last fetch)
+        [ -f "$QM/.git/FETCH_HEAD" ] || return 0
+    else
+        [ -d "$QM/.git" ] || timeout 300 git clone -q --filter=blob:none "${MICROC_REPO:-https://github.com/SuperOptimizer/microc}" "$QM" 2>/dev/null || return 0
+        timeout 120 git -C "$QM" fetch -q origin main 2>/dev/null || return 0
+    fi
     for m in $(for i in $(ls "$Q/req"); do set -- $(field args "$i"); while [ $# -gt 0 ]; do [ "$1" = -m ] && echo "$2"; shift; done; done | sort -u); do
         r=$(cat "$(dirname "$m")/VERSION" 2>/dev/null) || continue
         git -C "$QM" merge-base --is-ancestor "$r" FETCH_HEAD 2>/dev/null || continue
@@ -257,14 +292,15 @@ run() {
     case $0 in "$Q"/intgate-queue-*.sh) trap 'unreserve; rm -f "$0"' EXIT ;; *) trap unreserve EXIT ;; esac
     exec 9> "$Q/runner.lock"
     flock -n 9 || exit 0
-    [ -d "$QR/.git" ] || git clone -q "${NWC_REPO:-https://github.com/SuperOptimizer/nwc}" "$QR" || { log "no clone at $QR"; exit 1; }
+    [ -d "$QR/.git" ] || timeout 900 git clone -q "${NWC_REPO:-https://github.com/SuperOptimizer/nwc}" "$QR" || { log "no clone at $QR"; exit 1; }
     log "runner $$"
     reserve
     while :; do
+        hold
         first=$(ls "$Q/req" | sort | head -1)
         [ -n "$first" ] || break
         # (main's gateq.sh, when it changed: a runner busy for hours would otherwise keep its own old code)
-        if [ "${GATEQ_PIN:-0}" != 1 ] && git -C "$QR" fetch -q origin main 2>/dev/null && git -C "$QR" show FETCH_HEAD:scripts/gateq.sh > "$Q/runner-next.sh" 2>/dev/null &&
+        if [ "${GATEQ_PIN:-0}" != 1 ] && timeout 120 git -C "$QR" fetch -q origin main 2>/dev/null && git -C "$QR" show FETCH_HEAD:scripts/gateq.sh > "$Q/runner-next.sh" 2>/dev/null &&
             [ -s "$Q/runner-next.sh" ] && ! cmp -s "$0" "$Q/runner-next.sh"; then
             mv "$Q/runner-next.sh" "$Q/intgate-queue-$$-$(date +%s).sh"; log "runner $$: main's gateq.sh changed: restarting with it"
             trap - EXIT; case $0 in "$Q"/intgate-queue-*.sh) rm -f "$0" ;; esac
@@ -275,7 +311,8 @@ run() {
     log "runner $$: queue empty"
 }
 
-list() {
+list() {   # (read-only and never blocking: no fetch, no lock)
+    LISTONLY=1
     mccmain
     for i in $(ls "$Q/req" 2>/dev/null | sort); do
         s=$(field sha "$i" | cut -c1-8)
@@ -286,4 +323,4 @@ list() {
 }
 
 cmd=${1:-}; [ $# -gt 0 ] && shift
-case $cmd in submit) submit "$@" ;; run) run ;; list) list ;; *) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2 ;; esac
+case $cmd in submit) hold; submit "$@" ;; run) run ;; list) list ;; hold) hold ;; *) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2 ;; esac

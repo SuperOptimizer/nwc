@@ -139,3 +139,48 @@ nt nt_aug(nt x, nt labels, uint64_t seed, const nt_aug_cfg *cfg, nt *labels_out)
     if (labels_out) *labels_out = labels;
     return x;
 }
+
+/* the points of x's samples (pts [N][P][3], voxel coordinates d h w) where nt_aug(x, ..., seed, cfg) puts them: the inverse of
+   its sampling map (flips, permutation, rotation, zoom; elastic is not invertible: refused), from the same per-sample draws */
+nt nt_aug_points(nt pts, uint64_t seed, const nt_aug_cfg *cfg, const int64_t S[3])
+{
+    if (nt_rank(pts) != 3 || nt_dim(pts, 2) != 3) nwc_fail("nt_aug_points: pts must be [N][P][3]");
+    if (cfg && cfg->elastic_alpha > 0) nwc_fail("nt_aug_points: an elastic map has no closed inverse");
+    const int64_t N = nt_dim(pts, 0), Pn = nt_dim(pts, 1);
+    nt s[3];
+    for (int a = 0; a < 3; a++)
+        s[a] = nt_adds(nt_reshape(nt_slice(nt_cast(pts, NT_F32), (int64_t[]){0, 0, a}, (int64_t[]){N, Pn, a + 1}), 2, (int64_t[]){N, Pn}), -0.5 * (double)(S[a] - 1));
+    if (!cfg) return pts;
+#define DRAW(tag) nt_reshape(per_sample(N, seed, tag), 2, (int64_t[]){N, 1})
+#define SYM(tag) nt_adds(nt_muls(DRAW(tag), 2), -1)
+    if (cfg->rot > 0 || cfg->scale > 0) {   /* p = Rz Ry Rx q / zoom: q = Rx^T Ry^T Rz^T (p zoom) */
+        nt ax = nt_muls(SYM(30), cfg->rot), ay = nt_muls(SYM(31), cfg->rot), az = nt_muls(SYM(32), cfg->rot);
+        nt sx = nt_sin(ax), cx = nt_cos(ax), sy = nt_sin(ay), cy = nt_cos(ay), sz = nt_sin(az), cz = nt_cos(az);
+        nt inv = nt_recip(nt_adds(nt_muls(SYM(33), cfg->scale), 1));
+        nt c0 = nt_div(s[0], inv), c1 = nt_div(s[1], inv), b2 = nt_div(s[2], inv);
+        nt b0 = nt_add(nt_mul(cz, c0), nt_mul(sz, c1)), b1 = nt_sub(nt_mul(cz, c1), nt_mul(sz, c0));
+        nt a0 = nt_sub(nt_mul(cy, b0), nt_mul(sy, b2)), a2 = nt_add(nt_mul(sy, b0), nt_mul(cy, b2)), a1 = b1;
+        s[0] = a0, s[1] = nt_add(nt_mul(cx, a1), nt_mul(sx, a2)), s[2] = nt_sub(nt_mul(cx, a2), nt_mul(sx, a1));
+    }
+    if (cfg->permute) {   /* q[a] = p[perm[a]]: p[perm[a]] = q[a] */
+        static const int perms[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+        nt k = nt_min(nt_floor(nt_muls(DRAW(20), 6)), nt_const(5)), q[3] = {nullptr, nullptr, nullptr};
+        for (int m = 0; m < 6; m++) {
+            nt on = nt_cast(nt_eq(k, nt_const(m)), NT_F32);
+            for (int a = 0; a < 3; a++) {
+                nt t = nt_mul(on, s[a]);
+                const int b = perms[m][a];
+                q[b] = q[b] ? nt_add(q[b], t) : t;
+            }
+        }
+        memcpy(s, q, sizeof s);
+    }
+    for (int a = 0; a < 3 && cfg->flip_p > 0; a++) {
+        nt bit = nt_cast(nt_lt(DRAW(10 + a), nt_const(cfg->flip_p)), NT_F32);
+        s[a] = nt_mul(s[a], nt_adds(nt_muls(bit, -2), 1));
+    }
+#undef DRAW
+#undef SYM
+    for (int a = 0; a < 3; a++) s[a] = nt_reshape(nt_adds(s[a], 0.5 * (double)(S[a] - 1)), 3, (int64_t[]){N, Pn, 1});
+    return nt_concat(3, s, 2);
+}
