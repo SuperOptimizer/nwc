@@ -192,18 +192,18 @@ podsweep() {
     done
 }
 alive() { for i in "$@"; do [ -f "$Q/req/$i" ] && return 0; done; return 1; }
-# precheck BASE COMMIT MCC: scripts/precheck.sh (main's, BASE's) on COMMIT's tree, built in GATEQ/pre: every kernel of the GPU
+# precheck BASE COMMIT MCC: scripts/drycheck.sh (main's, BASE's) on COMMIT's tree, built in GATEQ/pre: every kernel of the GPU
 # suites and the smokes dry-compiled on the CPU (minutes, the warm cache) before a gate takes gpu0 and rents pods. 0: they
-# compile (or no precheck.sh, or no mcc to build with); 1: some do not (PREW: the first lines); GATEQ_PRECHECK=0: off
+# compile (or no drycheck.sh, or no mcc to build with); 1: some do not (PREW: the first lines); GATEQ_PRECHECK=0: off
 precheck() {
     PREW=
     [ "${GATEQ_PRECHECK:-1}" != 0 ] && [ -x "$3" ] || return 0
     pd=$Q/pre
     rm -rf "$pd" && mkdir -p "$pd/src" || return 0
-    git -C "$QR" show "$1:scripts/precheck.sh" > "$pd/precheck.sh" 2>/dev/null && [ -s "$pd/precheck.sh" ] || return 0
+    git -C "$QR" show "$1:scripts/drycheck.sh" > "$pd/drycheck.sh" 2>/dev/null && [ -s "$pd/drycheck.sh" ] || return 0
     git -C "$QR" archive "$2" | tar -x -C "$pd/src" || return 0
-    sh "$pd/precheck.sh" "$pd/src" "$3" "$pd/out" > "$pd/precheck.log" 2>&1; prc=$?
-    log "precheck $(echo "$2" | cut -c1-8): $(grep '^precheck:' "$pd/precheck.log" | tr '\n' ' ')"
+    sh "$pd/drycheck.sh" "$pd/src" "$3" "$pd/out" > "$pd/precheck.log" 2>&1; prc=$?
+    log "precheck $(echo "$2" | cut -c1-8): $(grep '^drycheck:' "$pd/precheck.log" | tr '\n' ' ')"
     [ $prc = 1 ] || return 0   # (2: it could not build or run - the gate finds out why)
     mkdir -p "$Q/log/pre" && cp "$pd/precheck.log" "$Q/log/pre/$(date +%m%d%H%M%S)-$(echo "$2" | cut -c1-8).log"
     PREW="$(sed -n '/do not compile/,$p' "$pd/precheck.log" | head -4 | tr '\n' ' ' | cut -c1-400) ($Q/log/pre)"
