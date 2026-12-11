@@ -10,9 +10,13 @@
 #        pod:NAME      a RunPod pod, through /data/nwc-pods/NAME/ssh (PODS), work directory /root/intgate
 #        ssh:HOST[:DIR][@N] any machine ssh reaches, work directory DIR (default /tmp/intgate), its GPU N (CUDA_VISIBLE_DEVICES)
 # Options:
-#   -s SHA   the nwc commit: a sha or HEAD (REPO's), or a ref fetched from origin (int/ultra); archived from REPO, so an
-#            unpushed commit is fine
-#   -m MCC   the mcc binary (default $NWC_MCC, else ~/.local/mcc/mcc); remote hosts get a copy of its install directory
+#   -s SHA   the nwc commit: a sha or HEAD (REPO's), or a ref fetched from origin (int/ultra). ssh hosts get it archived
+#            from REPO (an unpushed commit is fine); pods fetch it from GitHub (NWC_REPO, default
+#            github.com/SuperOptimizer/nwc), so there it must be pushed, and the gate fails on that pod if it is not
+#   -m MCC   the mcc binary (default $NWC_MCC, else ~/.local/mcc/mcc). ssh hosts get a copy of its install directory. A pod
+#            uses its image's mcc (/usr/mcc) when /usr/VERSION is MCC's VERSION; otherwise it clones microc (MICROC_REPO,
+#            default github.com/SuperOptimizer/microc) at that revision and builds it (scripts/podmcc.sh, ~15 s; the image's
+#            linux-x64/ext is reused). Nothing is uploaded to a pod: when GitHub is down, a pod's prep fails
 #   -w WORK  this run's directory (default /data/intgate-<sha>-<time>): time.log, results, summary.txt, jobs/<job>.out
 #   -W WARM  the canonical warm cache (default $INTGATE_WARM, else /data/nwc-warm): seeds every host's NWC_CACHE (local:
 #            hard links, instant; remote: shipped once per warm cache, kept in <dir>/cache); a passing run replaces it with
@@ -64,6 +68,7 @@ S8=$(echo "$FULL" | cut -c1-8)
 MCC=$(readlink -f "$MCC")
 [ -x "$MCC" ] || { echo "intgate: no mcc at $MCC" >&2; exit 2; }
 MCCDIR=$(dirname "$MCC") MCCID=$(cksum < "$MCC" | cut -d' ' -f1)
+MCCREV=$(cat "$MCCDIR/VERSION" 2>/dev/null)
 RUNID=$S8-$(date +%m%d%H%M%S)-$$
 WORK=${WORK:-/data/intgate-$RUNID}
 
@@ -189,7 +194,8 @@ hrun() {   # HOST ARGS: intgate-host.sh ARGS on HOST
     *) rsh "$h" "$(henv "$h") sh $(rdir "$h")/intgate-host.sh $*" ;;
     esac
 }
-# a remote host's prep: the checkout (git archive), the compiler and the warm cache when it has another, the host script
+# a remote host's prep: the checkout and the compiler (an ssh host: uploaded from here; a pod: from GitHub, nothing
+# uploaded but this script), the warm cache when it has another (pods run -W nowarm), the host script
 rprep() {
     h=$1 d=$(rdir "$1")
     t0=$(date +%s)
@@ -200,15 +206,40 @@ rprep() {
         rsh "$h" "[ \"\$(cat $d/lock.owner 2>/dev/null)\" = $o ] && : > $d/lock.owner"
         echo "intgate: $h: freed the lock of run $o (gone)"
     fi
-    rsh "$h" "rm -rf $d/src.new && mkdir -p $d/src.new $d/cache" &&
-        git -C "$REPO" archive "$FULL" | rsh "$h" "tar -C $d/src.new -xf - && echo $FULL > $d/src.new/.sha && rm -rf $d/src && mv $d/src.new $d/src" &&
-        rsh "$h" "cat > $d/intgate-host.sh" < "$here/scripts/intgate-host.sh" || return 1
+    if [ "$(kind "$h")" = pod ]; then
+        # a pod fetches the commit from GitHub (nothing goes up from here): a commit not pushed fails here, loudly
+        rsh "$h" "mkdir -p $d/cache && rm -rf $d/src && git init -q $d/src && cd $d/src &&
+            git fetch -q --depth 1 ${NWC_REPO:-https://github.com/SuperOptimizer/nwc} $FULL && git checkout -q FETCH_HEAD && echo $FULL > .sha" ||
+            { echo "intgate: $h: cannot fetch nwc $FULL from GitHub: is it pushed?" >&2; return 1; }
+        tline "fetch nwc" "$h" "$t0" "$(date +%s)" 0 "$S8"
+    else
+        rsh "$h" "rm -rf $d/src.new && mkdir -p $d/src.new $d/cache" &&
+            git -C "$REPO" archive "$FULL" | rsh "$h" "tar -C $d/src.new -xf - && echo $FULL > $d/src.new/.sha && rm -rf $d/src && mv $d/src.new $d/src" || return 1
+    fi
+    rsh "$h" "cat > $d/intgate-host.sh" < "$here/scripts/intgate-host.sh" || return 1
     if [ "$(rsh "$h" "cat $d/mcc/.id 2>/dev/null")" != "$MCCID" ]; then
-        tar -C "$MCCDIR" -czf - . | rsh "$h" "rm -rf $d/mcc && mkdir -p $d/mcc && tar -C $d/mcc -xzf - && echo $MCCID > $d/mcc/.id" || return 1
-        tline "ship mcc" "$h" "$t0" "$(date +%s)" 0 "$(du -sh "$MCCDIR" | cut -f1)"
+        t1=$(date +%s)
+        if [ "$(kind "$h")" = pod ] && [ -z "$MCCREV" ]; then
+            echo "intgate: $h: $MCCDIR has no VERSION, and a pod builds mcc from its revision" >&2; return 1
+        elif [ "$(kind "$h")" = pod ] && [ "$(rsh "$h" "cat /usr/VERSION 2>/dev/null")" = "$MCCREV" ] &&
+            rsh "$h" "test -x /usr/mcc"; then
+            # the image's own (the nwc-pod image: /usr/mcc, /usr/linux-x64, /usr/cuda, the layout of an install)
+            rsh "$h" "rm -rf $d/mcc && mkdir -p $d/mcc && for f in mcc linux-x64 cuda VERSION; do ln -s /usr/\$f $d/mcc/\$f; done && echo $MCCID > $d/mcc/.id" || return 1
+            tline "image mcc" "$h" "$t1" "$(date +%s)" 0 "$MCCREV"
+        elif [ "$(kind "$h")" = pod ]; then
+            # microc at that revision from GitHub, built on the pod (scripts/podmcc.sh; the image's ext reused)
+            { rsh "$h" "cat > $d/podmcc.sh" < "$here/scripts/podmcc.sh" &&
+                rsh "$h" "sh $d/podmcc.sh $MCCREV $d/mcc && echo $MCCID > $d/mcc/.id"; } ||
+                { echo "intgate: $h: cannot build microc $MCCREV from GitHub: is it pushed?" >&2; return 1; }
+            tline "build mcc" "$h" "$t1" "$(date +%s)" 0 "$MCCREV"
+        else
+            tar -C "$MCCDIR" -czf - . | rsh "$h" "rm -rf $d/mcc && mkdir -p $d/mcc && tar -C $d/mcc -xzf - && echo $MCCID > $d/mcc/.id" || return 1
+            tline "ship mcc" "$h" "$t1" "$(date +%s)" 0 "$(du -sh "$MCCDIR" | cut -f1)"
+        fi
     fi
     wid=$(cat "$WARM/.warm-id" 2>/dev/null)
-    if [ -n "$wid" ] && [ "$(rsh "$h" "cat $d/cache/.warm-id 2>/dev/null")" != "$wid" ]; then
+    # (never to a pod: nothing goes up to one; it compiles cold)
+    if [ -n "$wid" ] && [ "$(kind "$h")" != pod ] && [ "$(rsh "$h" "cat $d/cache/.warm-id 2>/dev/null")" != "$wid" ]; then
         # only the files the host lacks: cache entries are named by content and never rewritten, and a pod's uplink from
         # here is slow (a whole 7 GB cache at ~0.5 MB/s took hours on every warm refresh)
         t1=$(date +%s) lw=$WORK/warm-$(echo "$h" | tr -c "a-zA-Z0-9\n" _).l; rw=${lw%.l}.r
