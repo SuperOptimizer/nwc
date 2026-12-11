@@ -59,10 +59,12 @@ HOSTS=$*
 [ -z "$PREV" ] && [ -f "$WARM.times" ] && PREV=$WARM.times
 
 # ---- pod:auto[=GPU_TYPE]: a pod rented for this gate alone (PODS: deploy.sh, status.sh, spend.sh, terminate.sh) ----
-# Each one is a fresh pod of the pod image (ufsm-hostfs:mcc-<rev>): its code comes from GitHub (rprep), and it is terminated when the gate
-# ends, however it ends (EXIT, INT, TERM). Before renting, spend.sh checks the type's rate against the cap; over it, or
-# no pod to be had, the gate queues for this machine's GPUs instead (gpu0, gpu1: the one not named yet, whose lock it
-# waits for), else it goes without. GPU_TYPE: a RunPod GPU type id (default: the cheapest that passes the suite with
+# Each one is a fresh pod of the pod image (ufsm-hostfs:mcc-<rev>), named nwc-gate<pid>-<n>: its code comes from GitHub
+# (rprep), and it is terminated when the gate ends, however it ends (EXIT, INT, TERM; status.sh flags a gate pod up for
+# more than an hour as leaked). Before renting, `spend.sh RATE gate` checks the gate pods' own budget ($1.50/h: two
+# PRO 4000s, or a 4000 and a 4500; the general $2.50/h is apart, neither borrows); over it, or no pod to be had, the
+# gate queues for this machine's GPUs instead (gpu0, gpu1: the one not named yet, whose lock it waits for), else it
+# goes without. The usual gate: `pod:auto pod:auto cpu` (two pods, the CPU jobs here). GPU_TYPE: a RunPod GPU type id (default: the cheapest that passes the suite with
 # 16 GB or more, the RTX PRO 4000, then the 4500).
 AUTOTYPES="NVIDIA RTX PRO 4000 Blackwell|0.60
 NVIDIA RTX PRO 4500 Blackwell|0.75" AUTOPODS=
@@ -79,7 +81,7 @@ podup() {   # NAME: wait (up to 10 min) until its ssh answers
     return 1
 }
 rent() {   # NAME TYPE RATE: rent one pod when the spend allows
-    sh "$PODS/spend.sh" "$3" > /dev/null 2>&1 || { echo "intgate: renting $2 (\$$3/h) would pass the spend cap"; return 1; }
+    sh "$PODS/spend.sh" "$3" gate > /dev/null 2>&1 || { echo "intgate: renting $2 (\$$3/h) would pass the gate pods' budget"; return 1; }
     # (deploy.sh waits for ssh, and terminates a pod that exits or has none in 2 min)
     sh "$PODS/deploy.sh" "$1" "$2" > /dev/null 2>&1 || { echo "intgate: no $2 to rent, or it did not come up"; return 1; }
     AUTOPODS="$AUTOPODS $1"

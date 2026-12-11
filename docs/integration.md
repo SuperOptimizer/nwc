@@ -24,11 +24,11 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
    loop by hand), `make && make x64 && make cuda`, `make desk-install DEST=~/.local/mcc-<rev>` and copy it to forlindesk2.
    Its `make test` now runs in parallel (below): 35 s on the laptop, 6 s on forlindesk2, as a gate job (`-M`).
 
-4. **Gate** on forlindesk2 (its 2 GPUs, plus pods when the round is big):
+4. **Gate** from forlindesk2, on two pods rented for it plus this machine's CPU (no waits for its GPUs):
 
        ssh forlindesk2
        cd /data/<checkout> && git fetch && git checkout <the stack's sha or a branch with scripts/intgate.sh>
-       sh scripts/intgate.sh -s <stack sha> -m ~/.local/mcc-<rev>/mcc -M /data/<microc checkout> gpu0 gpu1 cpu [pod:NAME ...]
+       sh scripts/intgate.sh -s <stack sha> -m ~/.local/mcc-<rev>/mcc -M /data/<microc checkout> -x smoke:dinovol_vit pod:auto pod:auto cpu
 
    `-s` takes a sha, HEAD, or a ref fetched from origin. ssh hosts get the source by `git archive` (unpushed is fine);
    pods fetch it from GitHub, so with a pod in the gate the sha must be pushed (the pod's prep fails otherwise).
@@ -39,8 +39,11 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
    is the latest, which RunPod's template "mcc-hostfs" runs) carries mcc `<rev>` at /usr/mcc with linux-x64/ext and
    cuda; when the gate's `-m` is another rev, the pod clones microc at that rev and builds it (scripts/podmcc.sh,
    about 15 s; the image's ext reused). deploy.sh waits for ssh and terminates a pod that exits or has no ssh in
-   2 min. Before renting, `spend.sh RATE` (locked, with a 5-minute ledger of approved rentals) checks the $2.50/h cap.
-   `pod:auto` in the host list rents a pod for the gate and terminates it at the end.
+   2 min. Before renting, `spend.sh RATE [gate|general]` (locked, with a 5-minute ledger of approved rentals) checks
+   the class's budget: general pods $2.50/h, gate pods (nwc-gate*) $1.50/h of their own; neither borrows.
+   `pod:auto` in the host list rents a gate pod (RTX PRO 4000, else 4500) and terminates it when the gate ends; with
+   the gate budget full it queues for gpu0 / gpu1 instead. One such gate measured 18 s to ssh, 21 s of prep, cold jobs
+   1.0-1.5x the warm local ones, about $0.21 a pod. status.sh flags a gate pod up for over an hour as LEAKED.
    **After each mcc bump on main**, rebuild and push the image on forlindesk2: `sh /data/nwc-pods/mkpodimg.sh <rev>`
    (a fresh microc checkout at `<rev>` under /data, `make hostfs`, the pod scripts, tags `:mcc-<rev>` and `:current`,
    and deploy.sh's default once the tag pulls anonymously).
