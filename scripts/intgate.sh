@@ -196,15 +196,17 @@ hascpu=0; for h in $HOSTS; do [ "$h" = cpu ] && hascpu=1; done
 rdir() { h=${1%@*}; case $h in pod:*) echo /root/intgate ;; ssh:*:*) echo "${h#ssh:*:}" ;; ssh:*) echo /tmp/intgate ;; esac; }
 rhost() { h=${1%@*}; h=${h#ssh:}; echo "${h%%:*}"; }
 rsh() {   # HOST CMD: CMD on a remote host
-    h=$1; shift
-    case $h in pod:*) sh "$PODS/${h#pod:}/ssh" "$*" ;; ssh:*) ssh -o BatchMode=yes "$(rhost "$h")" "$*" ;; esac
+    rs_h=$1; shift
+    case $rs_h in pod:*) sh "$PODS/${rs_h#pod:}/ssh" "$*" ;; ssh:*) ssh -o BatchMode=yes "$(rhost "$rs_h")" "$*" ;; esac
 }
 # can HOST (GPU memory MEM GB, 0: unknown or none) run JOB needing GB?
+# (its own variable names: sh has no locals, and hasjob's call, MEM 0, once set slot's mem to 0, which then popped a 24 GB
+# job onto a 16 GB GPU)
 canrun() {
-    h=$1 mem=$2 gb=$3 j=$4
-    case $j in cpu|microc) [ $hascpu = 0 ] || [ "$h" = cpu ]; return ;; esac
-    [ "$h" != cpu ] || return 1
-    [ "$gb" = 0 ] || [ "$mem" = 0 ] || [ "$mem" -ge "$gb" ]
+    cr_h=$1 cr_m=$2 cr_g=$3 cr_j=$4
+    case $cr_j in cpu|microc) [ $hascpu = 0 ] || [ "$cr_h" = cpu ]; return ;; esac
+    [ "$cr_h" != cpu ] || return 1
+    [ "$cr_g" = 0 ] || [ "$cr_m" = 0 ] || [ "$cr_m" -ge "$cr_g" ]
 }
 
 if [ $DRY = 1 ]; then
