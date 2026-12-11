@@ -392,7 +392,7 @@ slot() {   # HOST MEM: jobs until the queue has none for the host
     while :; do
         n=$(pop "$h" "$mem")
         if [ -z "$n" ]; then hasjob "$h" || break; sleep 3; continue; fi
-        set -- $n; j=$3 sh_=0; [ "$2" != 0 ] && sh_=1
+        set -- $n; j=$3 sh_=$2
         f=$WORK/jobs/$(echo "$j" | tr ':/' '__').out
         a=$(date +%s); hrun "$h" job "$j" SHARED=$sh_ > "$f" 2>&1; b=$(date +%s)
         unpop "$h" "$4"

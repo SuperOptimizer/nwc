@@ -78,7 +78,9 @@ job) ;;
 esac
 
 JOB=$1 SHARED=0
-case ${2:-} in SHARED=1) SHARED=1 ;; esac   # (a job whose GPU memory is known, beside other such jobs of this run: the lock shared)
+# (SHARED=GB: a job whose GPU memory is known, beside other such jobs of this run: the lock shared, and a net's step
+# planned for GB (NWC_VRAM), not for whatever another job left free when it was lowered: the same plan whatever ran beside)
+case ${2:-} in SHARED=[1-9]*) SHARED=1 GB=${2#SHARED=} ;; esac
 O=$HW/out/$(echo "$JOB" | tr ':/' '__')
 mkdir -p "$O"
 # the host's lock: one job at a time, and only this run's
@@ -168,6 +170,7 @@ smoke:*)
     tuned=0
     for t in $TUNED; do [ "$t" = "$n" ] || [ "$t" = all ] && tuned=1; done
     if [ $tuned = 1 ]; then export NWC_TUNE=fresh; else export NWC_TUNE=cached NWC_SEARCH=cached; fi
+    [ $SHARED = 1 ] && [ -z "${NWC_VRAM:-}" ] && export NWC_VRAM=${GB}G
     res= ok=1
     for m in train infer; do
         t0=$(date +%s)
