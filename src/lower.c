@@ -1851,6 +1851,14 @@ static int rc_above(const lw *L, const int *uo, const int *ul, const int *mat, c
     }
     return 0;
 }
+static int same_shape(const nt_node *a, const nt_node *b);
+static int map_node(const nt_node *t);
+static int rc_cost(void)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_RECOMP_COST") && !strcmp(getenv("NWC_RECOMP_COST"), "0"));
+    return on;
+}
 static void recompute(lw *L, int *mat, const char *pure)
 {
     const char *e = getenv("NWC_NO_RECOMP");
@@ -1875,7 +1883,21 @@ static void recompute(lw *L, int *mat, const char *pure)
         w.mark++, w.nodes = 0, w.big = 0, w.lim = nwc_numel(t);
         seen[i] = w.mark;
         for (int k = 0; k < t->nin; k++) rc_below(&w, t->in[k]);
-        if (w.big <= w.lim && w.nodes < 48 && !rc_above(L, uo, ul, mat, t, 0)) mat[i] = 0;
+        /* (or by bytes: recomputed in its U users it reads its large operands U times; stored, once, plus itself written once and
+           read U times - (U - 1) big <= (U + 1) numel; taken for U = 2, big <= 2 numel, a few nodes. Only when its users are elementwise maps or sums: a conv's staging evaluates
+           it about twice an element and more. A residual add of two 48-channel tensors read by two maps at 192^3 was stored, 1.36 GB
+           a step. NWC_RECOMP_COST=0: big <= numel only) */
+        int cost = 0;
+        if (rc_cost() && w.big > w.lim && w.lim >= (1 << 20)) {   /* (large ones: a small store is latency, not bytes) */
+            const int64_t U = L->g.users[i];
+            cost = U == 2 && w.big <= 2 * w.lim && w.nodes <= 16;   /* (a node over two operands into two users: more users (U = 3)
+                                                                         a longer chain recomputed cost papyrus and ufsm_tiny 1-2 %) */
+            for (int e2 = uo[i]; e2 < uo[i + 1] && cost; e2++) {
+                const nt_node *u = L->g.list[ul[e2]];
+                cost = (map_node(u) && same_shape(u, t)) || u->op == OP_SUM;
+            }
+        }
+        if ((w.big <= w.lim || cost) && w.nodes < 48 && !rc_above(L, uo, ul, mat, t, 0)) mat[i] = 0;
     }
     free(uo), free(ul), free(seen), free(fill);
 }
