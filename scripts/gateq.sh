@@ -225,6 +225,8 @@ gate() {   # ID...: gate them as one, bisecting a failure
     if [ -f "$Q/gpus" ]; then h=$(cat "$Q/gpus")
     else h=$(for i in "$@"; do field hosts "$i"; done | tr ' ' '\n' | grep '^gpu' | sort -u | tr '\n' ' ')
     fi
+    # (a GPU reserved for someone, GATEQ/reserve-gpuN - gpu1, mega's since 2026-12-11 - never, whatever was asked)
+    h=$(for x in $h; do [ -s "$Q/reserve-$x" ] || echo "$x"; done)
     h="$(echo $h) cpu"
     # (not for a gate of a few jobs, -j: a bisection's 1-job half rented two pods, and the 5-min spend ledger then
     # refused the next full gate its pods)
@@ -393,6 +395,10 @@ warm() {   # ARGS: warmmain.sh on the newest main (its own clone: the runner's i
     timeout 120 git -C "$W" fetch -q origin main && git -C "$W" checkout -q -f --detach FETCH_HEAD || return 0
     # (9>&-: not with the runner's lock: warmmain's queued gate waited for a runner that its own copy of the lock kept
     # from starting - e6ebb36's warm, 07:18, and every request behind it)
+    # (main's own compiler, its README's, over the request's: a land of a request on an older mcc warmed main under a key
+    # no later gate used)
+    rv=$(sed -n 's/.*tested with mcc \([0-9a-f]\{7\}\).*/\1/p' "$W/README.md" | head -1)
+    [ -n "$rv" ] && [ -x "$HOME/.local/mcc-$rv/mcc" ] && mc=$HOME/.local/mcc-$rv/mcc
     (cd "$W" && setsid sh scripts/warmmain.sh "$mc" < /dev/null >> "$Q/log/warmmain.log" 2>&1 9>&- &)
 }
 

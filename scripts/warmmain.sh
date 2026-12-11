@@ -5,7 +5,11 @@
 #   ssh forlindesk2 'cd /data/fin-nwc && git fetch -q && git checkout -q origin/main && sh scripts/warmmain.sh'
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
-MCC=${1:-${NWC_MCC:-$HOME/.local/mcc/mcc}}
+# (default: the mcc this tree's README is tested with, ~/.local/mcc-<rev>; ~/.local/mcc lagged two bumps behind it and a
+# land's warm run, 1797027012, warmed aca0307 with mcc-eb2b463 under a key no gate used)
+rv=$(sed -n 's/.*tested with mcc \([0-9a-f]\{7\}\).*/\1/p' "$here/README.md" | head -1)
+MD=$HOME/.local/mcc/mcc; [ -n "$rv" ] && [ -x "$HOME/.local/mcc-$rv/mcc" ] && MD=$HOME/.local/mcc-$rv/mcc
+MCC=${1:-${NWC_MCC:-$MD}}
 git -C "$here" fetch -q origin main
 sha=$(git -C "$here" rev-parse FETCH_HEAD)
 # one warm run at a time, at most one start per WARMMAIN_GAP seconds (default 1800), on the newest main: main moves several
