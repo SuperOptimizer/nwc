@@ -2109,12 +2109,29 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
         }
         sb(b, "        }\n");
     }
+    /* (the weights a tap ahead: each tap's 16-byte weight loads were issued just before its mma, whose latency then stood
+       in every tap - at e4m3 the mma is a quarter of bf16's time and could not cover it: winding's 192^3 convs x2.8 their
+       floor. NWC_MX_WPF=0: not) */
+    const char *wpe = getenv("NWC_MX_WPF");
+    const int wpf = !tp && !c->sp && !c->f8 && !(wpe && !strcmp(wpe, "0"));
+    if (wpf)
+        for (int i = 0; i < c->MT; i++) {
+            const int o = (int)((int64_t)i * c->T * KC);
+            sb(b, "        uint4 an%d = __ldg(wa + ((%d + kc) * 32));\n        uint32_t sn%d = __ldg(wsa + ((%d + kc) * 32));\n", i, o, i, o);
+        }
     for (int tz = 0; !tp && !c->sp && tz < KD; tz++)
         for (int ty = 0; ty < KH; ty++)
             for (int tx = 0; tx < KW; tx++) {
                 const int tap = (tz * KH + ty) * KW + tx;
                 sb(b, "        {\n");
-                for (int i = 0; i < c->MT; i++) {
+                for (int i = 0; wpf && i < c->MT; i++) {
+                    sb(b, "            const uint4 a%d = an%d;\n            const uint32_t sa%d = sn%d;\n", i, i, i, i);
+                    if (tap + 1 < c->T) {
+                        const int o = (int)(((int64_t)i * c->T + tap + 1) * KC);
+                        sb(b, "            an%d = __ldg(wa + ((%d + kc) * 32));\n            sn%d = __ldg(wsa + ((%d + kc) * 32));\n", i, o, i, o);
+                    }
+                }
+                for (int i = 0; !wpf && i < c->MT; i++) {
                     const int o = (int)(((int64_t)i * c->T + tap) * KC);
                     sb(b, "            const uint4 a%d = __ldg(wa + ((%d + kc) * 32));\n", i, o);
                     if (c->f8)
