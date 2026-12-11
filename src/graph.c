@@ -801,6 +801,56 @@ nt nt_gather(nt src, nt idx)
     nt in[2] = {src, idx};
     return nwc_node(OP_GATHER, src->dt, idx->rank, idx->shape, 2, in);
 }
+/* nt_slice_dyn: a gather whose flat index is built from per-axis aranges and the offsets (I32 leaves and elementwise ops that
+   lower inlines into the reading kernel: no index tensor, the offsets one load). Marked a[0] = 1 with the offsets in in[2]
+   (not an operand: nin stays 2) for grad.c, whose gradient of it is nwc_slice_dyn_grad, not the scatter of a general gather. */
+static nt icon(int64_t v) { return nt_full(NT_I32, 0, nullptr, (double)v); }
+static nt dyn_coord(int rank, int d, int64_t n, nt off, int sign)   /* [1..n..1] I32: i + sign off[d] */
+{
+    int64_t s[NT_MAXDIM], one[NT_MAXDIM];
+    for (int i = 0; i < rank; i++) s[i] = i == d ? n : 1, one[i] = 1;
+    nt a = nt_reshape(nt_arange(n), rank, s), o = nt_reshape(nt_slice(off, (int64_t[]){d}, (int64_t[]){d + 1}), rank, one);
+    return sign > 0 ? nt_add(a, o) : nt_sub(a, o);
+}
+nt nt_slice_dyn(nt x, nt off, const int64_t *shape)
+{
+    const int r = x->rank;
+    if (off->dt != NT_I32 || off->rank != 1 || off->shape[0] != r) nwc_fail("nt_slice_dyn: the offsets must be I32 [%d]", r);
+    for (int d = 0; d < r; d++)
+        if (shape[d] < 1 || shape[d] > x->shape[d]) nwc_fail("nt_slice_dyn: window %lld larger than axis %d (%lld)", (long long)shape[d], d, (long long)x->shape[d]);
+    nt idx = nullptr;
+    int64_t st = 1;
+    for (int d = r - 1; d >= 0; d--) {
+        nt c = dyn_coord(r, d, shape[d], off, 1);
+        if (st != 1) c = nt_mul(c, icon(st));
+        idx = idx ? nt_add(idx, c) : c;
+        st *= x->shape[d];
+    }
+    if (idx->rank != r) idx = nt_expand(idx, r, shape);
+    nt_node *t = nt_gather(x, idx);
+    t->a[0] = 1, t->in[2] = off;
+    return t;
+}
+/* the gradient of y = nt_slice_dyn(x, off, ..) given g (y's shape): g inside the window at x's places, 0 elsewhere - a gather
+   from g under a mask, which fuses into the sum of x's gradient (no atomics, no zeroed buffer) */
+nt nwc_slice_dyn_grad(const nt_node *t, nt g)
+{
+    const nt_node *x = t->in[0];
+    const int r = x->rank;
+    nt off = t->in[2], ok = nullptr, idx = nullptr;
+    int64_t st = 1;
+    for (int d = r - 1; d >= 0; d--) {
+        nt c = dyn_coord(r, d, x->shape[d], off, -1);   /* the window's coordinate of x's index i */
+        nt in = nt_mul(nt_ge(c, icon(0)), nt_lt(c, icon(t->shape[d])));
+        ok = ok ? nt_mul(ok, in) : in;
+        c = nt_min(nt_max(c, icon(0)), icon(t->shape[d] - 1));
+        if (st != 1) c = nt_mul(c, icon(st));
+        idx = idx ? nt_add(idx, c) : c;
+        st *= t->shape[d];
+    }
+    if (idx->rank != r) idx = nt_expand(idx, r, x->shape);
+    return nt_where(ok, nt_gather(g, idx), nt_const(0));
+}
 nt nt_scatter_add(nt idx, nt val, int64_t n)
 {
     if (idx->dt == NT_F32) nwc_fail("nt_scatter_add: real indices");
