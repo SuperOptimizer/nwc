@@ -368,6 +368,10 @@ float *nwc_param_host(nt_node *p);         /* a parameter's host copy, current *
 void nwc_param_host_written(nt_node *p);   /* ... written: every other copy is stale */
 void nwc_sync_val(nt_node *p);        /* a parameter's double value current (for the reference) */
 void nwc_param_dirty_val(nt_node *p); /* the double value was written: every other copy is stale */
+void nwc_param_fill(nt_node *p);      /* a parameter's initialisation (nt_init_*: made when first read) made in its double value */
+void nwc_param_fill_all(void);        /* ... of every parameter */
+void nwc_param_take(nt_node *p, float *h); /* h (malloc'd, numel floats) is the parameter's value from now: its host copy, the double
+                                              value made from it when read (nwc_sync_val) */
 void nwc_jit_free_node(nt_node *);
 /* input buffers: reused across steps (no page faults each step), page-locked under the GPU backend (fast uploads) */
 void *nwc_raw_alloc(size_t bytes);
