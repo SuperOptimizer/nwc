@@ -606,6 +606,10 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
     for (int i = 0; i < n && cl_maps == 1; i++) cl_maps = L->g.list[i]->op != OP_CONV_BWD_WEIGHT && L->g.list[i]->op != OP_CONV_BWD_DATA;
     for (int i = 0; i < n; i++) {
         const nt_node *t = L->g.list[i];
+        if (getenv("NWC_S2D_LOG") && L->slot[i] >= 0 && t->rank == 5 && nwc_numel(t) >= 20000000 &&
+            (L->p->slot[L->slot[i]].kind != SB_TEMP || t->dt != NT_F32 || L->stat_of[i] >= 0))
+            fprintf(stderr, "nwc layout: node %d (op %d, slot %d) row-major: kind %d dt %d stat_of %d\n", i, t->op, L->slot[i], (int)L->p->slot[L->slot[i]].kind,
+                    (int)t->dt, L->stat_of[i]);
         if (L->slot[i] < 0 || L->p->slot[L->slot[i]].kind != SB_TEMP || t->rank != 5 || t->dt != NT_F32 || L->stat_of[i] >= 0) continue;
         ok[i] = dconv_fwd(L, t) || (!is_kernel_op(t) && t->op != OP_GATHER && !L->absorb[i]);
         if (getenv("NWC_S2D_LOG") && !ok[i] && nwc_numel(t) >= 20000000)
