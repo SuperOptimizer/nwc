@@ -917,6 +917,9 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
     }
     if (Q) {   /* the roofline's multiply-adds: the strided conv's own (not the space-to-depth's zero taps) */
         k->s2d = 1;
+        if (getenv("NWC_S2D_LOG"))
+            fprintf(stderr, "nwc s2d: conv %d wg %d qmajor %d leaf %d slot %d op %d\n", t->lix - 1, wg, s2d_qmajor(), is_leaf(t->in[0]),
+                    is_leaf(t->in[0]) ? -9 : L->slot[t->in[0]->lix - 1], t->in[0]->op);
         if (!wg && s2d_qmajor() && !is_leaf(t->in[0]) && L->slot[t->in[0]->lix - 1] >= 0) {
             const nt_node *X = t->in[0];
             k->s2dx = L->slot[X->lix - 1] + 1;
