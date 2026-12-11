@@ -3,7 +3,8 @@
 # GPUs under its lock (/tmp/intgate-gpuN.lock, the one the gate queue and the agents share), its compiles done first,
 # outside the lock.
 #
-# Which GPU (-g): any (the default) takes whichever of gpu0 and gpu1 frees first; 0 or 1 that one. An A/B's arms share a
+# Which GPU (-g): vast[:TYPE] a vast.ai instance (scripts/vast/run.sh: the warm pool, the pushed commit built there;
+# TYPE big or NxGPU, e.g. 4x5090); any (the default) takes whichever of gpu0 and gpu1 frees first; 0 or 1 that one. An A/B's arms share a
 # GPU: run them all in one call (gpurun.sh sh ab.sh - the GPU the call got, -e covering the script), or, a script calling
 # gpurun.sh for each arm, -g same:KEY on every call: the first takes any GPU and records it (/tmp/gpurun-same/KEY), the
 # later ones wait for that one. Not -g 1: every A/B pinned there left gpu0 idle again (2026-12-11). gpu0 is the gate
@@ -57,6 +58,9 @@ shift $((OPTIND - 1))
 # (same:KEY: the GPU the first call with KEY got, recorded in /tmp/gpurun-same/KEY; the first one takes any)
 SK=
 Q=${GATEQ:-/data/nwc-gateq} CAP=${GATEQ_GPU0_CAP:-1800}
+# (-g vast[:TYPE]: on a vast instance of the warm pool, scripts/vast/run.sh - TYPE big, or NxGPU such as 4x5090 for a
+# scaling test; the commit as pushed to GitHub, built there; the GPU the job's alone)
+case $G in vast) exec sh "$(dirname "$0")/vast/run.sh" "$@" ;; vast:?*) exec sh "$(dirname "$0")/vast/run.sh" -t "${G#vast:}" "$@" ;; esac
 # (reservations: GATEQ/reserve-gpuN, "TAG [MEMBER...]": the GPU is TAG's - its own jobs, -g TAG - and, a shared pool,
 # its MEMBERs', the first of them served first: gpu1 "mega" is mega's alone; gpu0 "desk mega recon" is the desk pool,
 # mega's and recon's, mega's jobs ahead of recon's (2026-12-11). No file: anyone's)

@@ -46,7 +46,8 @@ def call(method, path, body=None):
 def env(k, d): return type(d)(os.environ.get(k, d))
 
 def search(bid=True, n=400):
-    q = {"rentable": {"eq": True}, "rented": {"eq": False}, "verified": {"eq": True}, "num_gpus": {"eq": 1},
+    ng = env("VAST_NGPU", 1)
+    q = {"rentable": {"eq": True}, "rented": {"eq": False}, "verified": {"eq": True}, "num_gpus": {"eq": ng},
          "reliability2": {"gte": env("VAST_REL", 0.95)},
          "inet_down_cost": {"lte": env("VAST_NET_TB", 3.0) / 1000}, "inet_up_cost": {"lte": env("VAST_NET_TB", 3.0) / 1000},
          "gpu_ram": {"gte": env("VAST_GPU_GB", 15.5) * 1024}, "cpu_cores_effective": {"gte": env("VAST_CPUS", 8)},
@@ -55,6 +56,7 @@ def search(bid=True, n=400):
          "order": [["dph_total", "asc"]], "limit": n}
     cc = os.environ.get("VAST_CC", "1200")
     if cc != "any": q["compute_cap"] = {"eq": int(cc)}
+    if os.environ.get("VAST_GPU_NAME"): q["gpu_name"] = {"eq": os.environ["VAST_GPU_NAME"]}
     offers = call("POST", "bundles/", q).get("offers", [])
     out = []
     for o in offers:
@@ -93,6 +95,7 @@ PROFILES = {
     "mega-a": (35.0, 4.0, 8.0),
     "mega-b": (48.0, 4.0, 8.0),
     "heavy": (48.0, 4.0, 8.0),
+    "mega-ssl": (70.0, 4.0, 8.0),   # (aab4: ~2000 crops of 256^3 u8 over ~20 scans + pair targets, M3)
 }
 def traffic():
     gi, go, h = PROFILES.get(os.environ.get("VAST_JOB", "light"), PROFILES["light"])
@@ -103,7 +106,8 @@ def line(o):
             f'job${o["_score"]:.3f} '
             f'net${o.get("inet_down_cost",0)*1000:.2f}/{o.get("inet_up_cost",0)*1000:.2f}TB dn{o.get("inet_down",0):.0f}Mb '
             f'cpu{o.get("cpu_cores_effective",0):.0f} ram{o.get("cpu_ram",0)/1024:.0f}G disk{o.get("disk_space",0):.0f}G '
-            f'${o.get("storage_cost",0):.2f}/GB/mo rel{o.get("reliability2",0):.3f} {o.get("geolocation","")}')
+            f'${o.get("storage_cost",0):.2f}/GB/mo rel{o.get("reliability2",0):.3f} {o.get("geolocation","")}'
+            + (f' {o.get("num_gpus")}x pcie{o.get("pcie_bw",0):.1f}GB/s lanes{o.get("gpu_lanes") or "-"}' if (o.get("num_gpus") or 1) > 1 else ''))
 
 def instances():
     return [i for i in call("GET", "instances/?owner=me").get("instances", []) if (i.get("label") or "").startswith("nwc-")]
@@ -165,16 +169,29 @@ def deploy(name, bid=True, maxdph=None):
             print(f"vast: offer {o['id']} refused: {str(r)[:200]}", file=sys.stderr); continue
         open(os.path.join(d, "owner"), "w").write(f'{os.environ.get("VAST_OWNER") or os.getppid()}\n')
         json.dump({"id": r["new_contract"], "offer": o["id"], "rate": o["_rate"], "bid": bid, "image": image,
-                   "t": int(time.time())}, open(os.path.join(d, "create.json"), "w"))
+                   "t": int(time.time()), "gpu": o.get("gpu_name"), "num_gpus": o.get("num_gpus"),
+                   "pcie_bw": o.get("pcie_bw"), "gpu_lanes": o.get("gpu_lanes"), "machine": o.get("machine_id")},
+                  open(os.path.join(d, "create.json"), "w"))
         print(f"vast: nwc-{name} = instance {r['new_contract']} on offer {o['id']}: {line(o)}")
         if os.environ.get("NOWAIT"): return 0
-        if wait_ssh(name, r["new_contract"], int(os.environ.get("DEPLOYWAIT", 480))): return 0
+        if wait_ssh(name, r["new_contract"], int(os.environ.get("DEPLOYWAIT", 480))):
+            if (o.get("num_gpus") or 1) > 1: p2pcheck(name)
+            return 0
         # (a host that loads for 8 min - a slow image pull: 25 min on one 5060 Ti, 2026-12-11 - is left for a day)
         print(f"vast: nwc-{name} did not come up in {int(os.environ.get('DEPLOYWAIT', 480))} s: destroyed, machine "
               f"{o.get('machine_id')} left out for a day, next offer", file=sys.stderr)
         call("DELETE", f"instances/{r['new_contract']}/")
         open(os.path.join(PODS, "blacklist"), "a").write(f"{int(time.time())} {o.get('machine_id')}\n")
     raise SystemExit("vast: no offer came up" if tried else "vast: no offer passes the filters" + (f" under ${maxdph}/h" if maxdph else ""))
+
+def p2pcheck(name):
+    """A multi-GPU instance's topology as its container sees it - the GPUs, and the link matrix where the image's
+    gpuinfo has one - into PODS/NAME/p2p.txt, beside what the host advertises (create.json: pcie_bw, gpu_lanes). Whether
+    peer access works is a CUDA program's to say (the multi-GPU work's own check, dp.c: run it on the instance)."""
+    f = os.path.join(PODS, name, "ssh")
+    out = os.popen(f"sh {f} 'gpuinfo -L 2>&1; gpuinfo topo -m 2>&1 | head -20; ls /dev/nvidia[0-9]* 2>&1' 2>/dev/null").read()
+    open(os.path.join(PODS, name, "p2p.txt"), "w").write(out)
+    print(f"vast: nwc-{name} topology ({os.path.join(PODS, name, 'p2p.txt')}):\n{out.strip()[:600]}")
 
 def blacklisted(days=1.0):   # machines that failed to come up within the last day (PODS/blacklist "EPOCH MACHINE")
     try: ls = open(os.path.join(PODS, "blacklist")).read().split("\n")
@@ -209,6 +226,19 @@ def sweep(grace=600):
     now = time.time(); n = 0
     for i in instances():
         name = i["label"][4:]; d = os.path.join(PODS, name)
+        if name.startswith("pool"):   # (the warm pool's, run.sh: kept while leased or used in the last POOL_IDLE s)
+            import fcntl
+            try:
+                lk = open(os.path.join(PODS, name + ".lock"), "w"); fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (BlockingIOError, OSError): continue
+            try: idle = now - os.path.getmtime(os.path.join(d, "used"))
+            except FileNotFoundError: idle = now - (i.get("start_date") or now)
+            if idle < env("POOL_IDLE", 1200): continue
+            print(f"vast sweep: nwc-{name} ({i['id']}) idle {idle / 60:.0f} min: destroyed")
+            call("DELETE", f"instances/{i['id']}/"); n += 1
+            try: os.remove(os.path.join(d, "ssh"))
+            except FileNotFoundError: pass
+            continue
         pid = None
         try: pid = int(open(os.path.join(d, "owner")).read().split()[0])
         except Exception:
