@@ -15,7 +15,7 @@
 # (WARM.gated) passes without running. One commit alone is gated as it is (not merged); a batch is main + each commit, in
 # the order they came. Env: GATEQ (the queue's directory, default /data/nwc-gateq), GATEQ_MAX (commits in a batch, 4),
 # GATEQ_REPO (the runner's clone, GATEQ/repo; its origin is fetched for main). GATEQ/pods: the pod:auto hosts each
-# gate adds (a number, default 0).
+# gate adds (a number, default 0). GATEQ/gpus: the local GPUs gates may use (default: those asked for).
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 Q=${GATEQ:-/data/nwc-gateq}
@@ -101,6 +101,13 @@ gate() {   # ID...: gate them as one, bisecting a failure
     # spend cap, else it runs without them; terminated at its end: intgate.sh's pod:auto). Pods compile cold, so a pod
     # pays off on the smokes and modes; 0 or no file: none
     np=$(cat "$Q/pods" 2>/dev/null | tr -cd 0-9); np=${np:-0}
+    # GATEQ/gpus: the local GPUs the gates may use (e.g. "gpu0": the other is the agents' own, so a gate never waits behind
+    # their timing runs; a night's gate waited 20 min for gpu0 and never got gpu1); no file: the ones asked for
+    if [ -f "$Q/gpus" ]; then
+        ok=$(cat "$Q/gpus") hh=
+        for x in $h; do case $x in gpu*) case " $ok " in *" $x "*) hh="$hh $x" ;; esac ;; *) hh="$hh $x" ;; esac; done
+        h=${hh# }
+    fi
     case " $h " in *" gpu"*) while [ "$np" -gt 0 ]; do h="$h pod:auto" np=$((np - 1)); done ;; esac
     git -C "$QR" fetch -q origin main || { log "fetch of main failed"; for i in "$@"; do verdict "$i" FAIL "the gate queue could not fetch origin/main"; done; return; }
     base=$(git -C "$QR" rev-parse FETCH_HEAD)
