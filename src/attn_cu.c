@@ -168,11 +168,17 @@ static void plan(const kern *k, aplan *c)
    the same bits in every run; unset or q the query blocks' dq; atomic float atomics (not the same bits run to run); 0 summed in
    the kernel, the query blocks' dq */
 static int attn_tc_off(void);
+/* the tensor-core kernels' heads: at most 128, and the backward's q, dO, k, v tiles (plan()) within the device's shared memory
+   (the gfx1036's 64 KB holds them to head 112; NVIDIA's 99 KB all of them) */
+static int attn_tc_dims(int64_t D, int64_t Dv)
+{
+    return D <= 128 && Dv <= 128 && (size_t)64 * 2 * (2 * (rup((int)D, 16) + 8) + 2 * (rup((int)Dv, 16) + 8)) + 64 * 8 <= (size_t)nwc_gpu_smem();
+}
 int nwc_attn_fa2(int64_t Sk, int64_t D, int64_t Dv)   /* (the q and atomic modes' rowsum(dO o) input; v3 computes its own: attn_prep) */
 {
     const char *g = getenv("NWC_GEMM");
     const int m = attn_bmode(Sk);
-    return g && !strcmp(g, "bf16") && !attn_tc_off() && D <= 128 && Dv <= 128 && (m == 1 || m == 2);
+    return g && !strcmp(g, "bf16") && !attn_tc_off() && attn_tc_dims(D, Dv) && (m == 1 || m == 2);
 }
 int nwc_attn_fixed(const kern *k) { return k->kind == K_ATTN && k->dc[7] && nwc_attn_tc(k) && attn_bmode(k->dc[2]) == 3; }
 int nwc_attn_zero(const kern *k)
@@ -192,7 +198,7 @@ static int attn_tc_off(void)
 int nwc_attn_tc(const kern *k)
 {
     const char *g = getenv("NWC_GEMM");
-    return k->kind == K_ATTN && g && !strcmp(g, "bf16") && !attn_tc_off() && k->dc[3] <= 128 && k->dc[4] <= 128;
+    return k->kind == K_ATTN && g && !strcmp(g, "bf16") && !attn_tc_off() && attn_tc_dims(k->dc[3], k->dc[4]);
 }
 
 int nwc_attn_f8(const kern *k)
