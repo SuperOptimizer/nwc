@@ -3188,10 +3188,6 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             /* (or a function of the conv's output alone and of small things, the bias, the ReLU: the epilogue evaluates it,
                find_epis' rule; NWC_NO_QEPIX=1: not so) */
             if (!dconv_fwd(&L, y) && !(fx && strcmp(fx, "0")) && y->rank == 5) y = fq_conv(&L, mat, y, nwc_numel(y), 0);
-            if (getenv("NWC_SQ_LOG"))
-                fprintf(stderr, "fq: site %d a3 %d in %s y %s fwd %d str %d users %d fma %d\n", (int)t->a[4], (int)t->a[3], nwc_op_name[t->in[0]->op],
-                        y ? nwc_op_name[y->op] : "-", y && !is_leaf(y) ? dconv_fwd(&L, y) : -1, y && !is_leaf(y) && y->op == OP_CONV ? conv_strided(y) : -1,
-                        y ? L.g.users[y->lix - 1] : -1, y && !is_leaf(y) && y->op == OP_CONV ? conv_fma(&L, y) : -1);
             if (!y || is_leaf(y) || !dconv_fwd(&L, y) || conv_strided(y) || L.g.users[y->lix - 1] != 1 || y->rank != 5) continue;
             int root = 0;
             for (int r = 0; r < nr; r++) root |= roots[r] == y;
@@ -3200,19 +3196,15 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         }
     }
     /* a staged rounding (nwc_act_staged) read only by direct forward convs on the block-scaled mma: each one's staging rounds
-       the expression a 32-channel block of a position at a time, as the reference stores it (else a QST kernel stores it).
-       A stored one (an inference's post-norm activation at fp8) read only by such convs too: its QST kernel read the f32 conv
-       output and wrote the codes, which the conv read again (winding infer 192^3: 2.8 ms a 32-channel tensor, 7.5 at 65, the
-       fp8 convs' gain gone). NWC_SQ_STORED=0: not */
+       the expression a 32-channel block of a position at a time, as the reference stores it (else a QST kernel stores it) */
     L.sq = calloc((size_t)n, 1);
     {
-        const char *nm = getenv("NWC_NO_MXMMA"), *gm = getenv("NWC_GEMM"), *se = getenv("NWC_SQ_STORED");
-        const int sst = !(se && !strcmp(se, "0")), sqo = !(getenv("NWC_SQ") && !strcmp(getenv("NWC_SQ"), "0"));   /* (NWC_SQ=0: no staged rounding: QST kernels) */
+        const char *nm = getenv("NWC_NO_MXMMA"), *gm = getenv("NWC_GEMM");
         /* (an e4m3 mma: block-scaled on sm_120a, plain on Ada; none before sm_89) */
         const int on = backend == BK_GPU && !(nm && strcmp(nm, "0")) && gm && !strcmp(gm, "bf16") && nwc_gpu_has(GPU_F8MMA);
-        for (int i = 0; on && sqo && i < n; i++) {
+        for (int i = 0; on && i < n; i++) {
             nt_node *t = L.g.list[i];
-            if (!is_qst(t) || (t->a[3] != 2 && (t->a[3] != 0 || !sst)) || t->rank != 5 || (t->a[0] != NT_FMT_MX8 && t->a[0] != NT_FMT_MX4)) continue;
+            if (!is_qst(t) || t->a[3] != 2 || t->rank != 5 || (t->a[0] != NT_FMT_MX8 && t->a[0] != NT_FMT_MX4)) continue;
             int ok = 1, nu = 0, nb = 0, bud = 256;
             const nt_node *one = nullptr;
             ok &= big_reads(t->in[0], nwc_numel(t), &one, &nb, &bud) && nb == 1;
@@ -3225,13 +3217,6 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
                         ok &= k == 0 && (u->op == OP_CONV || u->op == OP_CONV_BWD_DATA) && dconv_ok(&L, u) && !conv_strided(u) && !conv_fma(&L, u) &&
                               u->a[5] != NWC_W_BF16;
                     }
-            }
-            if (getenv("NWC_SQ_LOG")) {
-                fprintf(stderr, "sq: site %d a3 %d numel %lld big %d ok %d nu %d users %d readers:", (int)t->a[4], (int)t->a[3], (long long)nwc_numel(t), nb, ok, nu, L.g.users[i]);
-                for (int j = i + 1; j < n; j++)
-                    for (int k = 0; k < L.g.list[j]->nin; k++)
-                        if (L.g.list[j]->in[k] == t) fprintf(stderr, " %s/%d%s", nwc_op_name[L.g.list[j]->op], k, L.g.list[j]->op == OP_CONV ? (dconv_ok(&L, L.g.list[j]) ? (conv_strided(L.g.list[j]) ? "s" : "") : "!") : "");
-                fprintf(stderr, "\n");
             }
             if (ok && nu == L.g.users[i]) L.sq[i] = 1, mat[i] = 0;
         }
