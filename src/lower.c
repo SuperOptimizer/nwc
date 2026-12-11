@@ -2128,11 +2128,13 @@ static int ep_walk(const lw *L, const int *mat, const nt_node *t, const nt_node 
     return r && t != z && L->g.users[i] != 1 ? -1 : r;
 }
 /* t elementwise in z (read at its own index; 1) and in small things only (0); -1 not so */
+static int ep_lim = 1 << 30;   /* (find_epis' stored format: the conv's node index; a buffer it reads is one written before it) */
 static int ep_fz(const lw *L, const int *mat, const nt_node *t, const nt_node *z, int64_t n, int depth)
 {
     if (t == z) return 1;
     if (depth > 32) return -1;
     if (t->op == OP_CONST) return 0;
+    if (!is_leaf(t) && mat[t->lix - 1] && t->lix - 1 > ep_lim) return -1;
     if (mat[t->lix - 1] || is_leaf(t)) return nwc_numel(t) * 8 < n ? 0 : -1;
     if (t->op == OP_EXPAND || t->op == OP_RESHAPE) return nwc_numel(t->in[0]) * 8 < n && ep_fz(L, mat, t->in[0], z, n, depth + 1) == 0 ? 0 : -1;
     if (!is_elem(t->op) || is_kernel_op(t) || t->op == OP_QUANT || t->op == OP_RAND || t->rank != z->rank) return -1;
@@ -2192,7 +2194,13 @@ static void find_epis(lw *L, int *mat, int nr, nt_node *const *roots)
                 continue;
             int rq = 0;
             for (int r = 0; r < nr; r++) rq |= roots[r] == q;
-            if (!rq && ep_fz(L, mat, q->in[0], z, nwc_numel(z), 0) == 1) {
+            /* (its other operands computed before the conv: a loss's scale, its kernel after the forward conv, was read by the
+               conv's epilogue before it was written - the fp8 / mx4 modes' freeze_train, "loads temporary s26 before kernel 10
+               writes it", its gradient the last step's scale or none: no descent) */
+            ep_lim = c;
+            const int fz = rq ? -1 : ep_fz(L, mat, q->in[0], z, nwc_numel(z), 0);
+            ep_lim = 1 << 30;
+            if (fz == 1) {
                 L->ep[j] = -(i + 1);
                 break;
             }
@@ -2522,7 +2530,11 @@ static void hfuse(jprog *p)
     hfk *H = calloc((size_t)nk + 1, sizeof *H);
     for (int i = 0; i < nk; i++) {
         kern *k = &p->k[i];
-        if (k->kind != K_MAP || k->dw || k->ar || (nwc_cu_blockred(k) && nwc_cu_split(p, k) > 1) || nwc_cu_chred(p, k)) continue;
+        /* (not one with partials (k->part): its counters, zeroed at its launch (jit.c plan_gpu l->zero), are the leader's only.
+           A member's were whatever the arena held there: a column sum split over blocks (a bias gradient) read stale counters
+           and summed garbage into a few columns - the full winding net's training at 192^3 on 16 GB, whose offloading plan
+           reused that memory, a decoder bias NaN after step 0 (offload only) or step 3 (auto)) */
+        if (k->kind != K_MAP || k->dw || k->ar || k->part || (nwc_cu_blockred(k) && nwc_cu_split(p, k) > 1) || nwc_cu_chred(p, k)) continue;
         {   /* (small ones only: a launch saves ~0.5 us; a large map moved away from its producer loses its reads from L2) */
             int sl[256];
             const int n = nwc_kslots(p, k, sl);

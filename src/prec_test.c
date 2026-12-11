@@ -9,6 +9,7 @@
 #include "joint.h"
 
 /* conv3 GN SiLU x 2, 1^3 head, MSE; AdamW; the losses of `steps` steps into loss, the final parameters' checksum */
+static int sheets;   /* (> 0: the loss adds a term a sheet, each its own slice - the graph differs, the sites do not) */
 static double run(int steps, float *loss)
 {
     enum { N = 1, CI = 4, C = 32, D = 8 };
@@ -30,6 +31,8 @@ static double run(int steps, float *loss)
         y = nt_silu(nt_group_norm(nt_conv(y, W2, nullptr, (int[]){1, 1, 1}, nullptr, 1), 4, nullptr, nullptr, 1e-5));
         y = nt_conv(y, W3, nullptr, (int[]){0, 0, 0}, nullptr, 1);
         nt L = nt_mse(nt_sigmoid(y), T), g[3];
+        for (int k = 0; k < sheets; k++)
+            L = nt_add(L, nt_muls(nt_mean_all(nt_slice(y, (int64_t[]){0, 0, k, 0, 0}, (int64_t[]){N, 1, k + 1, D, D})), 1e-3));
         nt_grad(L, 3, ps, g);
         nt_opt_step(&o, g);
         nt_out(L, &loss[s]);
@@ -110,9 +113,9 @@ static int test_joint_search(void)
 }
 NWC_TEST_F(joint_search, NWC_T_QUICK);
 
-/* NWC_PREC=auto: a graph not in the table takes the rules (training: mx4 activations and weights, fp8 gradients; the heads f32
-   with bf16-mma weights); with a table line
-   for its signature (NWC_PREC_TABLE) it takes that choice, and trains as the choice forced does */
+/* NWC_PREC=auto: a training graph not in the table takes the rules (the bf16 baseline: stored f32, bf16 weights); with a table
+   line for its signature (NWC_PREC_TABLE) it takes that choice, and trains as the choice forced does. Keyed by the site
+   signature, the line serves a batch of 3 sheets and one of 4 (graphs that differ outside the sites) */
 static int test_prec_auto(void)
 {
     if (nwc_backend() == BK_REF) return printf("  (a compiled backend's test)\n"), NWC_SKIP;
@@ -124,8 +127,8 @@ static int test_prec_auto(void)
     snprintf(ru, sizeof ru, "%s", nwc_prec_last(nullptr));
     const uint64_t sig = nwc_prec_last_sig();
     const int ns = (int)strlen(ru);
-    int bad = !ns || strspn(ru, "fb84") != (size_t)ns || !strchr(ru, '8') || !strchr(ru, '4');
-    for (int i = 0; i < ns; i++) tab[i] = ru[i] == '8' || ru[i] == '4' ? "b84"[i % 3] : ru[i];
+    int bad = !ns || strspn(ru, "fb") != (size_t)ns || !strchr(ru, 'b');
+    for (int i = 0; i < ns; i++) tab[i] = ru[i] == 'b' ? "b84"[i % 3] : "f84"[i % 3];
     tab[ns] = 0;
     snprintf(fn, sizeof fn, "%s/prectab-%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
     FILE *f = fopen(fn, "w");
@@ -133,7 +136,23 @@ static int test_prec_auto(void)
     fprintf(f, "# a test's table\nnet train %016llx %d %s\n", (unsigned long long)sig, ns, tab), fclose(f);
     setenv("NWC_PREC_TABLE", fn, 1);
     const double ca = run(S, lc);
-    const int hit = !strcmp(nwc_prec_last(nullptr), tab);
+    int hit = !strcmp(nwc_prec_last(nullptr), tab);
+    /* the site signature: a line keyed by it serves 3 sheets and 4 */
+    float ls[S];
+    sheets = 3, run(1, ls);
+    const uint64_t g3 = nwc_prec_last_sig(), s3 = nwc_prec_last_ssig();
+    f = fopen(fn, "w");
+    if (!f) return printf("  %s: not written\n", fn), 1;
+    fprintf(f, "net train %016llx %d %s\n", (unsigned long long)s3, ns, tab), fclose(f);
+    sheets = 4, run(1, ls);
+    const int h4 = !strcmp(nwc_prec_last(nullptr), tab);
+    const uint64_t g4 = nwc_prec_last_sig(), s4 = nwc_prec_last_ssig();
+    sheets = 3, run(1, ls);
+    const int h3 = !strcmp(nwc_prec_last(nullptr), tab);
+    sheets = 0;
+    printf("  3 sheets: graph %016llx, sites %016llx; 4: %016llx, %016llx; the line taken %d %d\n", (unsigned long long)g3, (unsigned long long)s3,
+           (unsigned long long)g4, (unsigned long long)s4, h3, h4);
+    hit &= h3 && h4 && s3 == s4 && g3 != g4;
     setenv("NWC_PREC", "f32", 1), setenv("NWC_PREC_FORCE", tab, 1);
     const double cb = run(S, lb);
     unsetenv("NWC_PREC_FORCE"), unsetenv("NWC_PREC_TABLE"), unlink(fn);
@@ -146,3 +165,67 @@ static int test_prec_auto(void)
     return bad;
 }
 NWC_TEST_F(prec_auto, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_PREC itself; a mode's NWC_ACT would override auto) */
+
+/* NWC_PREC=auto's step 0 against f32: conv, self-attention over the voxels as tokens, conv head (the winding surface model's
+   shape in small). auto's loss and gradients must stay within k = 10 x bf16's deviation from f32 (floor 1e-4 relative): the
+   rules' mx4 training moved the winding model's step-0 loss 26% from f32 (bf16 1.8e-3) while nothing checked it */
+static double attn_step(float *grad_rms)
+{
+    enum { N = 1, CI = 4, C = 32, D = 8, T = D * D * D };
+    static float x[N * CI * T], t[N * T];
+    uint64_t h = 11;
+    for (int i = 0; i < N * CI * T; i++) h = nwc_hash(h, (uint64_t)i), x[i] = (float)((double)(h >> 11) * 0x1p-53 * 2 - 1);
+    for (int i = 0; i < N * T; i++) h = nwc_hash(h, (uint64_t)i), t[i] = (float)((h >> 11) & 1);
+    nt W1 = nt_param("w1", 5, (int64_t[]){C, CI, 3, 3, 3}), Wq = nt_param("wq", 2, (int64_t[]){C, C}), Wk = nt_param("wk", 2, (int64_t[]){C, C});
+    nt Wv = nt_param("wv", 2, (int64_t[]){C, C}), W2 = nt_param("w2", 5, (int64_t[]){C, C, 3, 3, 3}), W3 = nt_param("w3", 5, (int64_t[]){1, C, 1, 1, 1});
+    nt ps[6] = {W1, Wq, Wk, Wv, W2, W3};
+    nt_init_he(W1, CI * 27, 1), nt_init_he(Wq, C, 2), nt_init_he(Wk, C, 3), nt_init_he(Wv, C, 4), nt_init_he(W2, C * 27, 5), nt_init_he(W3, C, 6);
+    nt_opt o;   /* (a training step: the optimizer's updates are what make it one to auto) */
+    nt_opt_init(&o, NT_ADAMW, 6, ps);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){N, CI, D, D, D}, x), Tg = nt_input(NT_F32, 5, (int64_t[]){N, 1, D, D, D}, t);
+    nt y = nt_silu(nt_group_norm(nt_conv(X, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1), 4, nullptr, nullptr, 1e-5));
+    nt tk = nt_permute(nt_reshape(y, 3, (int64_t[]){N, C, T}), (int[]){0, 2, 1});   /* [N, T, C] */
+    nt a = nt_attention(nt_linear(tk, Wq, nullptr), nt_linear(tk, Wk, nullptr), nt_linear(tk, Wv, nullptr), nullptr);
+    y = nt_add(y, nt_reshape(nt_permute(a, (int[]){0, 2, 1}), 5, (int64_t[]){N, C, D, D, D}));
+    y = nt_silu(nt_group_norm(nt_conv(y, W2, nullptr, (int[]){1, 1, 1}, nullptr, 1), 4, nullptr, nullptr, 1e-5));
+    y = nt_conv(y, W3, nullptr, (int[]){0, 0, 0}, nullptr, 1);
+    nt L = nt_mse(nt_sigmoid(y), Tg), g[6];
+    nt_grad(L, 6, ps, g);
+    float loss;
+    nt_out(L, &loss);
+    float *gv[6];
+    for (int p = 0; p < 6; p++) gv[p] = malloc(sizeof(float) * (size_t)nt_numel(ps[p])), nt_out(g[p], gv[p]);
+    nt_opt_step(&o, g);
+    nt_step_end();
+    nt_opt_free(&o);
+    for (int p = 0; p < 6; p++) {
+        double s = 0;
+        for (int64_t i = 0; i < nt_numel(ps[p]); i++) s += (double)gv[p][i] * gv[p][i];
+        grad_rms[p] = (float)sqrt(s / (double)nt_numel(ps[p]));
+        free(gv[p]);
+    }
+    nt_free_all();
+    return loss;
+}
+static int test_prec_auto_step0(void)
+{
+    if (nwc_backend() != BK_GPU) return printf("  (the GPU's: auto is bf16 / MX there)\n"), NWC_SKIP;
+    float gf[6], gb[6], ga[6];
+    setenv("NWC_PREC", "f32", 1), setenv("NWC_GEMM", "f32", 1);
+    const double lf = attn_step(gf);
+    setenv("NWC_GEMM", "bf16", 1);
+    const double lb = attn_step(gb);
+    unsetenv("NWC_GEMM"), setenv("NWC_PREC", "auto", 1);
+    const double la = attn_step(ga);
+    char as[4096];
+    snprintf(as, sizeof as, "%s", nwc_prec_last(nullptr));
+    double db = fabs(lb - lf) / fabs(lf), da = fabs(la - lf) / fabs(lf);
+    for (int p = 0; p < 6; p++) db = fmax(db, fabs(gb[p] - gf[p]) / gf[p]), da = fmax(da, fabs(ga[p] - gf[p]) / gf[p]);
+    const double bound = 10 * fmax(db, 1e-4);
+    const int bad = !(da <= bound);
+    printf("  auto %s: loss %.6f, bf16 %.6f, f32 %.6f; deviation (loss, gradient rms) auto %.2e, bf16 %.2e, bound %.2e%s\n", as, la, lb, lf, da, db,
+           bound, bad ? " FAIL" : "");
+    return bad;
+}
+NWC_TEST_F(prec_auto_step0, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_PREC and NWC_GEMM itself) */
