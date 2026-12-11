@@ -162,6 +162,7 @@ typedef struct {
     int epi_load;
     int epi_off, epi_load2;   /* (a paired GEMM's: the slices' start along the last axis below, the load of the second half) */
     int *gp;          /* by list index: a map a GEMM's epilogue computes from its paired columns (find_gpairs), the GEMM's list index + 1 */
+    int *gs;          /* ... a map a GEMM's epilogue computes two columns of from each output (find_gsplits), the GEMM's list index + 1 */
     int sched;        /* SC_* (jit.h) */
     char *absorb;     /* by list index: 1 a root computed and stored by the kernel of the node it flows into, 2 that kernel (absorb) */
     const char **epw; /* NWC_PERFLINT, by list index: why a map reading a direct conv's output is not its epilogue (find_epis) */
@@ -1358,6 +1359,18 @@ static void gemm_kernel(lw *L, nt_node *t, nt_node *z)
         split(x, bi, t->shape, R - 2, io);
         for (int d = 0; d < R - 2; d++) ia[d] = ib[d] = io[d];
         ia[R - 2] = mi, ia[R - 1] = vk, ib[R - 2] = vk, ib[R - 1] = ni, io[R - 2] = mi, io[R - 1] = ni;
+        if (z && L->gs && L->gs[z->lix - 1] > 0) {   /* (find_gsplits: z's columns v2 and v2 + N from the accumulator at v2) */
+            int io2[NT_MAXDIM];
+            memcpy(io2, io, sizeof io2);
+            io2[R - 1] = x_bin(x, B_ADD, ni, x_ci(x, N));
+            k->gsplit = N;
+            k->ga = expr(L, t->in[0], ia, 0), k->gbx = expr(L, t->in[1], ib, 0), k->gout = flat_of(x, io, z), k->gout2 = flat_of(x, io2, z);
+            k->epi = k->epi2 = x_load(x, k->out, x_ci(x, 0));
+            L->epi = t, L->epi_load = L->epi_load2 = k->epi, L->epi_off = 0;
+            k->oex = expr(L, z, io, 1), k->oex2 = expr(L, z, io2, 1);
+            L->epi = nullptr;
+            return;
+        }
         if (z) {   /* (find_gpairs: B's columns interleaved, column n the original's n / 2 + (n % 2) H; z at v2, the half column) */
             const int64_t H = N / 2;
             k->gpair = H;
@@ -1680,6 +1693,10 @@ static void build_kernel(lw *L, nt_node *t, int out)
     }
     if (L->gp && L->gp[t->lix - 1] > 0) {   /* a GEMM's paired epilogue computes it (find_gpairs) */
         gemm_kernel(L, L->g.list[L->gp[t->lix - 1] - 1], t);
+        return;
+    }
+    if (L->gs && L->gs[t->lix - 1] > 0) {   /* a GEMM's epilogue computes it, two columns an output (find_gsplits) */
+        gemm_kernel(L, L->g.list[L->gs[t->lix - 1] - 1], t);
         return;
     }
     if (L->ep[t->lix - 1] > 0) {   /* the conv's epilogue computes it (find_epis) */
@@ -2345,6 +2362,91 @@ static void find_gpairs(lw *L, int *mat, int nr, nt_node *const *roots)
         }
         if (!ok) continue;
         L->gp[i] = c + 1, mat[c] = 0;
+    }
+}
+
+/* ---- split GEMM epilogues: z[.., j] for j < 2H, an elementwise function of a GEMM's output y [.., H] at column j (j < H) or
+   j - H (j >= H), through pads of the last axis, and of same-row buffers: a gate's backward, dh = pad(dz b silu'(a)) +
+   pad(dz silu(a)) of fc2's data gradient dz and fc1's output h = [a b] (winding: 13829 x 3456, a 3.85 ms map a block that
+   reads dz back). The GEMM's epilogue computes z at columns v2 and v2 + H from its accumulator at v2 and stores both; y is never
+   written. GPU, NWC_GEMM=bf16; NWC_NO_GSPLIT=1: off ---- */
+static int gs_walk(const lw *L, const int *mat, const nt_node *t, const nt_node *z, int64_t n, int64_t H, int pads, int sl, nt_node **y,
+                   int *halves, const nt_node **seen, int *ns, int depth)
+{
+    if (depth > 48 || *ns >= 64) return -1;
+    if (t->op == OP_CONST) return 0;
+    const int R = z->rank;
+    if (t != z && (mat[t->lix - 1] || is_leaf(t))) {
+        if (nwc_numel(t) * 8 < n) return 0;   /* (small: a bias) */
+        if (t->rank != R) return -1;
+        for (int d = 0; d < R - 1; d++)
+            if (t->shape[d] != z->shape[d]) return -1;
+        if (t->op != OP_MATMUL || t->shape[R - 1] != H) return 0;   /* (a same-row buffer: h, read through its slices) */
+        /* (the GEMM, read at its own column: through one pad of the last axis, no slice) */
+        if (is_leaf(t) || pads != 1 || sl || (*y && *y != t)) return -1;
+        *y = (nt_node *)t, *halves |= 4;   /* (4: reached under the current pad) */
+        return 0;
+    }
+    if (t != z) seen[(*ns)++] = t;
+    if (t->op == OP_EXPAND || t->op == OP_RESHAPE) return nwc_numel(t->in[0]) * 8 < n ? 0 : -1;
+    if (t->rank != R) return -1;
+    if (t->op == OP_PAD || t->op == OP_SLICE) {
+        for (int d = 0; d < R - 1; d++)
+            if (t->a[d] != 0 || t->shape[d] != t->in[0]->shape[d]) return -1;
+        if (t->op == OP_SLICE) return gs_walk(L, mat, t->in[0], z, n, H, pads, sl + 1, y, halves, seen, ns, depth + 1);
+        if (pads || sl || t->shape[R - 1] != 2 * H || t->in[0]->shape[R - 1] != H || (t->a[R - 1] != 0 && t->a[R - 1] != H)) return -1;
+        const int h0 = *halves & 4;
+        *halves &= ~4;
+        if (gs_walk(L, mat, t->in[0], z, n, H, 1, 0, y, halves, seen, ns, depth + 1) < 0) return -1;
+        if (*halves & 4) *halves |= t->a[R - 1] ? 2 : 1;
+        *halves = (*halves & ~4) | h0;
+        return 0;
+    }
+    if (!is_elem(t->op) || is_kernel_op(t) || t->op == OP_QUANT || t->op == OP_RAND) return -1;
+    for (int k = 0; k < t->nin; k++)
+        if (gs_walk(L, mat, t->in[k], z, n, H, pads, sl, y, halves, seen, ns, depth + 1) < 0) return -1;
+    return 0;
+}
+static void find_gsplits(lw *L, int *mat, int nr, nt_node *const *roots)
+{
+    const char *e = getenv("NWC_NO_GSPLIT"), *gm = getenv("NWC_GEMM");
+    const int n = L->g.n;
+    L->gs = calloc((size_t)n, sizeof *L->gs);
+    const int lg = getenv("NWC_GPAIR_LOG") != nullptr;
+    if (L->p->backend != BK_GPU || (e && strcmp(e, "0")) || !gm || strcmp(gm, "bf16")) return;
+    for (int i = 0; i < n; i++) {
+        nt_node *z = L->g.list[i];
+        if (!mat[i] || L->absorb[i] || L->ep[i] || L->gp[i] || is_leaf(z) || is_kernel_op(z) || !is_elem(z->op) || z->op == OP_QUANT ||
+            z->dt != NT_F32 || z->rank < 2 || z->rank > 4)
+            continue;
+        const int R = z->rank;
+        if (z->shape[R - 1] % 2) continue;
+        const int64_t H = z->shape[R - 1] / 2;
+        const nt_node *seen[64];
+        int ns = 0, halves = 0;
+        nt_node *y = nullptr;
+        const int w = H < 8 ? -2 : gs_walk(L, mat, z, z, nwc_numel(z), H, 0, 0, &y, &halves, seen, &ns, 0);
+        if (!y || w < 0 || (halves & 3) != 3) continue;
+        const int c = y->lix - 1;
+        int ok = !L->absorb[c] && !L->ep[c] && !L->gs[c] && y->dt == NT_F32 && !y->a[0] && !(y->a[4] > 0 && y->a[5] != NWC_W_BF16) && !getenv("NWC_NO_GEMM") &&
+                 !getenv("NWC_GEMM_MX") && !mm_tiny(y) && !dconv_ok(L, y) && !mm_sym(y) && !mm_bcast(y->in[0], R);
+        for (int j = 0; j < n && ok; j++) ok = L->gp[j] != c + 1 && L->gs[j] != c + 1;
+        for (int r = 0; r < nr && ok; r++) ok = roots[r] != y;
+        /* (nothing outside z's expression reads y or the nodes between) */
+        for (int j = 0; j < n && ok; j++) {
+            const nt_node *u = L->g.list[j];
+            if (u == z || is_leaf(u)) continue;
+            int inside = 0;
+            for (int s = 0; s < ns && !inside; s++) inside = seen[s] == u;
+            if (inside) continue;
+            for (int k = 0; k < u->nin && ok; k++) {
+                ok = u->in[k] != y;
+                for (int s = 0; s < ns && ok; s++) ok = u->in[k] != seen[s];
+            }
+        }
+        if (lg) fprintf(stderr, "nwc gsplit: node %d (%lld x %lld) of GEMM %d: %s\n", i, (long long)(nwc_numel(z) / (2 * H)), (long long)(2 * H), c, ok ? "split" : "not eligible");
+        if (!ok) continue;
+        L->gs[i] = c + 1, mat[c] = 0;
     }
 }
 
@@ -3660,6 +3762,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     if (nwc_perflint()) L.epw = calloc((size_t)n, sizeof *L.epw);
     find_epis(&L, mat, nr, roots);
     find_gpairs(&L, mat, nr, roots);
+    find_gsplits(&L, mat, nr, roots);
     kslot_guard(&L, mat);
     /* slots: leaves in graph order (the binding order of every run), then the buffers */
     for (int i = 0; i < n; i++) {
@@ -3806,7 +3909,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     }
     if (getenv("NWC_KDUMP")) kdump(p);
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.epw), free(L.matw), free(L.bfm);
+    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm);
     release(&L.g);
     roofline(p);
     nwc_plan(p);   /* the arena: temporaries, and on the GPU the inputs too (plan.c) */

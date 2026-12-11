@@ -2966,9 +2966,23 @@ static void emit_gemm_mxq(sbuf *b, const jprog *p, const kern *k, int BM, int BN
 }
 /* a GEMM's output element (v1, v2) = (e1, e2) of value v; symmetric (kern gsym): also at (v2, v1) when that falls in a tile
    the kernel skips (every element stored once: a skipped tile's elements mirror kept ones) */
+static char *gpair_text(const kern *k, int ex, int ind);
 static void gemm_store(sbuf *b, const kern *k, const gcfg *c, const char *stor, const char *e1, const char *e2, const char *v, int dsplit)
 {
     sb(b, "    {\n        const int64_t v1 = %s, v2 = %s;\n", e1, e2);
+    if (k->gsplit) {   /* (lower.c find_gsplits: oex at column v2, oex2 at v2 + gsplit, of the accumulator ev; no partials, ksplit) */
+        sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n            const float ev = %s;\n", (long long)k->gm, (long long)k->gn, v);
+        for (int h = 0; h < 2; h++) {
+            char *ot = gpair_text(k, h ? k->oex2 : k->oex, 20);
+            sb(b, "            {\n                float zv;\n                {\n%s                    zv = t%d;\n                }\n", ot, h ? k->oex2 : k->oex);
+            free(ot);
+            emit_sub(b, k, h ? k->gout2 : k->gout, 16);
+            sb(b, stor, k->out, h ? k->gout2 : k->gout, "zv");
+            sb(b, "            }\n");
+        }
+        sb(b, "        }\n    }\n");
+        return;
+    }
     sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n", (long long)k->gm, (long long)k->gn);
     emit_sub(b, k, k->gout, 12);
     if (dsplit) sb(b, stor, k->gout, v);   /* (a split's partial: emit_cu_gemm_fin sums them, and mirrors) */
@@ -2985,9 +2999,9 @@ static void gemm_store(sbuf *b, const kern *k, const gcfg *c, const char *stor, 
 }
 /* a paired GEMM's epilogue (kern gpair, lower.c find_gpairs): the accumulators v (column e2, even) and vb (e2 + 1) are the
    original product's columns e2 / 2 and e2 / 2 + gpair; the stored value oex of them (its loads epi / epi2) at column v2 = e2 / 2 */
-static char *gpair_text(const kern *k, int ind)
+static char *gpair_text(const kern *k, int ex, int ind)
 {
-    char *s = nwc_cu_sub(k, k->oex, ind), tok[2][64];
+    char *s = nwc_cu_sub(k, ex, ind), tok[2][64];
     const int tl[2] = {nwc_cu_load_text(tok[0], sizeof tok[0], k->p.prog, k->out, k->p.x[k->epi].b),
                        nwc_cu_load_text(tok[1], sizeof tok[1], k->p.prog, k->out, k->p.x[k->epi2].b)};
     sbuf o = {0};
@@ -3005,7 +3019,7 @@ static void gemm_store_pair(sbuf *b, const kern *k, const char *stor, const char
 {
     sb(b, "    {\n        const int64_t v1 = %s, v2 = (%s) / 2;\n", e1, e2);
     sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n            float zv;\n            {\n", (long long)k->gm, (long long)k->gpair);
-    char *ot = gpair_text(k, 16);
+    char *ot = gpair_text(k, k->oex, 16);
     sb(b, "                const float ev = %s, ev2 = %s;\n%s                zv = t%d;\n            }\n", v, vb, ot, k->oex);
     free(ot);
     emit_sub(b, k, k->gout, 12);
@@ -3774,7 +3788,7 @@ static int tc5_cfg_ok(int bn, int np, int st)
 }
 static int ksplit(const kern *k, const gcfg *c, int sms)
 {
-    if (k->gpair) return 1;   /* (a paired epilogue stores the value itself, no partials) */
+    if (k->gpair || k->gsplit) return 1;   /* (a paired or split epilogue stores the value itself, no partials) */
     int64_t blocks = ((k->gm + c->bm - 1) / c->bm) * ((k->gn + c->bn - 1) / c->bn) * k->gb;
     if (k->gsym) {   /* (the tiles it keeps: m0 < n0 + bn) */
         blocks = 0;
@@ -3815,8 +3829,8 @@ static int gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int ma
         /* sm_100a / sm_103a: the tcgen05 tiles (128 x 64 / 128 / 256; 4 or 8 staging warps, 2 to 4 stages of 64 k within the shared
            memory); NWC_TC5=0 leaves them out, =1 has them alone */
         const char *e5 = getenv("NWC_TC5");
-        if (prec == GP_BF16 && !k->gsym && !k->gpair && nwc_gpu_has(GPU_TC5) && e5 && !strcmp(e5, "1")) n = 0;
-        if (prec == GP_BF16 && !k->gsym && !k->gpair && nwc_gpu_has(GPU_TC5) && !(e5 && !strcmp(e5, "0")))
+        if (prec == GP_BF16 && !k->gsym && !k->gpair && !k->gsplit && nwc_gpu_has(GPU_TC5) && e5 && !strcmp(e5, "1")) n = 0;
+        if (prec == GP_BF16 && !k->gsym && !k->gpair && !k->gsplit && nwc_gpu_has(GPU_TC5) && !(e5 && !strcmp(e5, "0")))
             for (int bn = 64; bn <= 256; bn *= 2)
                 for (int np = 4; np <= 8; np *= 2)
                     for (int st = 2; st <= 4 && n < max; st++)

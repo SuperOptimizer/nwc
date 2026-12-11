@@ -368,11 +368,46 @@ static int gpair_case(int alsoy, double tol)
     printf("  bf16 SwiGLU of a biased GEMM%s max error / scale %.1e, %d kernels %s\n", alsoy ? " (and the GEMM itself)" : "", err / mx, nk, ok ? "ok" : "FAIL");
     return !ok;
 }
+/* a gate's backward through a GEMM's epilogue, dh = pad(dz b silu(a)) + pad(dz sigmoid(a)) with dz = g w and h = [a b] an input
+   (winding's fc2 data gradient into fc1's): lower.c find_gsplits, the GEMM's epilogue storing columns j and j + H of dh from its
+   accumulator at j, a row count and H no tile divides; and with dz also an output (no split). Against the reference */
+static int gsplit_case(int alsoy, double tol)
+{
+    enum { M = 333, K = 96, H = 72 };
+    int nk = 0;
+    static float g[M * K], w[K * H], h[M * 2 * H], o[2][M * 2 * H + M * H];
+    for (int i = 0; i < M * K; i++) g[i] = (float)sin(i * 0.731);
+    for (int i = 0; i < K * H; i++) w[i] = (float)cos(i * 0.377) * 0.2f;
+    for (int i = 0; i < M * 2 * H; i++) h[i] = (float)sin(i * 0.113) * 2;
+    setenv("NWC_GEMM", "bf16", 1);
+    for (int pass = 0; pass < 2; pass++) {
+        nwc_set_backend(pass ? BK_GPU : BK_REF);
+        nt_step_begin();
+        nt G = nt_input(NT_F32, 2, (int64_t[]){M, K}, g), W = nt_input(NT_F32, 2, (int64_t[]){K, H}, w), Hh = nt_input(NT_F32, 2, (int64_t[]){M, 2 * H}, h);
+        nt dz = nt_matmul(G, W);
+        nt a = nt_slice(Hh, (int64_t[]){0, 0}, (int64_t[]){M, H}), b = nt_slice(Hh, (int64_t[]){0, H}, (int64_t[]){M, 2 * H});
+        nt da = nt_mul(nt_mul(dz, b), nt_silu(a)), db = nt_mul(dz, nt_sigmoid(a));
+        nt_out(nt_add(nt_pad(da, (int64_t[]){0, 0}, (int64_t[]){0, H}), nt_pad(db, (int64_t[]){0, H}, (int64_t[]){0, 0})), o[pass]);
+        if (alsoy) nt_out(dz, o[pass] + M * 2 * H);
+        nt_step_end();
+        if (pass) nk = nt_mem_last().kernels;
+        nt_free_all();
+    }
+    unsetenv("NWC_GEMM");
+    nwc_set_backend(BK_CPU);
+    double err = 0, mx = 0;
+    for (int i = 0; i < M * 2 * H + (alsoy ? M * H : 0); i++) err = fmax(err, fabs(o[0][i] - o[1][i])), mx = fmax(mx, fabs(o[0][i]));
+    /* (split: the GEMM's kernel alone; else the GEMM and the gate's map) */
+    const int ok = fp_le(err, tol * mx) && (alsoy || nk == 1);
+    printf("  bf16 gate backward in a GEMM's epilogue%s max error / scale %.1e, %d kernels %s\n", alsoy ? " (and the GEMM itself)" : "", err / mx, nk, ok ? "ok" : "FAIL");
+    return !ok;
+}
 static int test_jit_tensorcore(void)
 {
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
     int r = tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2) | fold_case("bf16", 1.5e-2);
     r |= gpair_case(0, 2e-2) | gpair_case(1, 2e-2);   /* (bf16 operands, a SwiGLU of K = 96 sums: 1.5e-2 paired or not) */
+    r |= gsplit_case(0, 5e-2) | gsplit_case(1, 5e-2);   /* (|dz| |b| up to 4x the scale's typical term: 3.4e-2 split or not) */
     if (nwc_gpu_has(GPU_MXMMA)) {   /* the e4m3 block-scaled GEMM (NWC_GEMM_MX=8): 3 mantissa bits, 2^-4 an operand */
         setenv("NWC_GEMM_MX", "8", 1);
         r |= tc_case("bf16", 1.3e-1) | fold_case("mx8", 1.3e-1);
