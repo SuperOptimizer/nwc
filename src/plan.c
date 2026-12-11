@@ -1216,7 +1216,7 @@ void nwc_plan(jprog *p)
     const int autob = budget && !vram_is_set() && gpu;
     /* (not in a data parallel step - replicas or all-reduces over the nodes, dp.c: its runs do not take transfers; it recomputes.
        NWC_VRAM below a net test's step stopped its workers with "planned with host offload: not supported") */
-    int allow_off = (!pm || strcmp(pm, "recompute")) && !only_cmp && !(autob && nt_devices() > 1) && p->nrep < 1;
+    int allow_off = (!pm || strcmp(pm, "recompute")) && !only_cmp && !nwc_net_sync;
     const char *mo = getenv("NWC_MEM_OVERLAP");   /* (offloads on a copy stream: GPU) */
     const int overlap = (gpu && mo && strcmp(mo, "0")) || (mo && !strcmp(mo, "cpu"));   /* (cpu: the plan on the CPU too, its copies in order: debugging) */
     int nre = 0, noff = 0, ncmp = 0, nit = 0, ncand = 0, nwin = 0;
@@ -1383,8 +1383,9 @@ static double now_s(void)
 /* the transfers before kernel i (i = nk: after the last). A transfer with a join (NWC_MEM_OVERLAP, GPU, a stream given) runs on
    the program's copy stream for its direction, after the kernels before it (an event), and the stream waits for it before kernel `join`; at the
    end (i = nk) for every one still out, so a step (and its captured graph) ends with them all */
-static void xfer_issue(jprog *p, int i, void **B, void *stream);
-void nwc_plan_xfer(jprog *p, int i, void **B, void *stream)
+static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X);
+void nwc_plan_xfer(jprog *p, int i, void **B, void *stream) { nwc_plan_xfer_on(p, i, B, stream, &p->xs); }
+void nwc_plan_xfer_on(jprog *p, int i, void **B, void *stream, jxstate *X)
 {
     if (!p->nxf) return;
     /* the joins of transfers issued before kernel i's own, then its transfers, then the joins of those (one may join at once:
@@ -1396,72 +1397,78 @@ void nwc_plan_xfer(jprog *p, int i, void **B, void *stream)
     if (dbg_sync < 0) dbg_sync = getenv("NWC_MEM_OVERLAP_SYNC") && strcmp(getenv("NWC_MEM_OVERLAP_SYNC"), "0");
     const int i0 = i < p->nk ? p->xfi[i] : p->nxf, i1 = i < p->nk ? p->xfi[i + 1] : p->nxf;
     for (int pass = 0; pass < 2; pass++) {
-        if (pass) xfer_issue(p, i, B, stream);
-        if (!(p->backend == BK_GPU && stream && p->xev)) continue;
+        if (pass) xfer_issue(p, i, B, stream, X);
+        if (!(p->backend == BK_GPU && stream && X->xev)) continue;
         for (int j = 0; j < p->nxf; j++)
             if ((j >= i0 && j < i1) == pass && p->xf[j].join >= 0 && (p->xf[j].join == i || (i == p->nk && p->xf[j].join > i) || (pass && dbg_sync))) {
-                const cudaError_t e = cudaStreamWaitEvent((cudaStream_t)stream, (cudaEvent_t)p->xev[2 * j + 1], 0);
+                const cudaError_t e = cudaStreamWaitEvent((cudaStream_t)stream, (cudaEvent_t)X->xev[2 * j + 1], 0);
                 if (e) nwc_fail("plan: transfer join: %s", cudaGetErrorString(e));
             }
     }
 }
-static void xfer_issue(jprog *p, int i, void **B, void *stream)
+static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X)
 {
     const int ov = p->backend == BK_GPU && stream;
     if (i >= p->nk || p->xfi[i] >= p->xfi[i + 1]) return;
-    if (!p->xhost) {
+    if (!X->xhost) {
         if (p->backend == BK_GPU) {
-            if (cudaMallocHost(&p->xhost, p->host_bytes ? p->host_bytes : 1)) nwc_fail("plan: %zu bytes of pinned host memory", p->host_bytes);
-        } else if (!(p->xhost = malloc(p->host_bytes ? p->host_bytes : 1))) nwc_fail("out of memory");
+            if (cudaMallocHost(&X->xhost, p->host_bytes ? p->host_bytes : 1)) nwc_fail("plan: %zu bytes of pinned host memory", p->host_bytes);
+        } else if (!(X->xhost = malloc(p->host_bytes ? p->host_bytes : 1))) nwc_fail("out of memory");
     }
-    if (ov && !p->xev) {
+    if (ov && !X->xev) {
         int any = 0;
         for (int j = 0; j < p->nxf; j++) any |= p->xf[j].join >= 0;
         if (any) {
             for (int d = 0; d < 2; d++) {
                 cudaStream_t cs;
                 if (cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking)) nwc_fail("plan: copy stream");
-                p->xcs[d] = cs;
+                X->xcs[d] = cs;
             }
-            p->xev = calloc((size_t)(2 * p->nxf + 1), sizeof *p->xev);
+            X->xev = calloc((size_t)(2 * p->nxf + 1), sizeof *X->xev);
             for (int j = 0; j < 2 * p->nxf; j++)
-                if (cudaEventCreateWithFlags((cudaEvent_t *)&p->xev[j], cudaEventDisableTiming)) nwc_fail("plan: transfer event");
+                if (cudaEventCreateWithFlags((cudaEvent_t *)&X->xev[j], cudaEventDisableTiming)) nwc_fail("plan: transfer event");
         }
     }
     for (int j = p->xfi[i]; j < p->xfi[i + 1]; j++) {
         const jxfer *x = &p->xf[j];
-        char *h = (char *)p->xhost + x->hoff;
+        char *h = (char *)X->xhost + x->hoff;
         if (p->backend == BK_GPU) {
             cudaStream_t st = (cudaStream_t)stream;
-            if (ov && x->join >= 0 && p->xev) {
-                st = (cudaStream_t)p->xcs[x->dir];
-                if (cudaEventRecord((cudaEvent_t)p->xev[2 * j], (cudaStream_t)stream) || cudaStreamWaitEvent(st, (cudaEvent_t)p->xev[2 * j], 0))
+            if (ov && x->join >= 0 && X->xev) {
+                st = (cudaStream_t)X->xcs[x->dir];
+                if (cudaEventRecord((cudaEvent_t)X->xev[2 * j], (cudaStream_t)stream) || cudaStreamWaitEvent(st, (cudaEvent_t)X->xev[2 * j], 0))
                     nwc_fail("plan: transfer start");
                 if (x->dir)   /* (an upload after its download, whatever the joins: the host copy complete) */
                     for (int d = j - 1; d >= 0; d--)
                         if (!p->xf[d].dir && p->xf[d].hoff == x->hoff) {
-                            if (p->xf[d].join >= 0 && cudaStreamWaitEvent(st, (cudaEvent_t)p->xev[2 * d + 1], 0)) nwc_fail("plan: transfer order");
+                            if (p->xf[d].join >= 0 && cudaStreamWaitEvent(st, (cudaEvent_t)X->xev[2 * d + 1], 0)) nwc_fail("plan: transfer order");
                             break;
                         }
             }
             const cudaError_t e = x->dir ? cudaMemcpyAsync(B[x->slot], h, x->bytes, cudaMemcpyHostToDevice, st)
                                          : cudaMemcpyAsync(h, B[x->slot], x->bytes, cudaMemcpyDeviceToHost, st);
             if (e) nwc_fail("plan: transfer: CUDA error %d", (int)e);
-            if (st != (cudaStream_t)stream && cudaEventRecord((cudaEvent_t)p->xev[2 * j + 1], st)) nwc_fail("plan: transfer done");
+            if (st != (cudaStream_t)stream && cudaEventRecord((cudaEvent_t)X->xev[2 * j + 1], st)) nwc_fail("plan: transfer done");
         } else if (x->dir) memcpy(B[x->slot], h, x->bytes);
         else memcpy(h, B[x->slot], x->bytes);
     }
 }
+void nwc_plan_xstate_free(const jprog *p, jxstate *X)
+{
+    if (X->xhost) {
+        if (p->backend == BK_GPU) cudaFreeHost(X->xhost);
+        else free(X->xhost);
+    }
+    if (X->xev) {
+        for (int j = 0; j < 2 * p->nxf; j++) cudaEventDestroy((cudaEvent_t)X->xev[j]);
+        cudaStreamDestroy((cudaStream_t)X->xcs[0]), cudaStreamDestroy((cudaStream_t)X->xcs[1]);
+    }
+    free(X->xev);
+    X->xhost = nullptr, X->xev = nullptr, X->xcs[0] = X->xcs[1] = nullptr;
+}
 void nwc_plan_free(jprog *p)
 {
-    if (p->xhost) {
-        if (p->backend == BK_GPU) cudaFreeHost(p->xhost);
-        else free(p->xhost);
-    }
-    if (p->xev) {
-        for (int j = 0; j < 2 * p->nxf; j++) cudaEventDestroy((cudaEvent_t)p->xev[j]);
-        cudaStreamDestroy((cudaStream_t)p->xcs[0]), cudaStreamDestroy((cudaStream_t)p->xcs[1]);
-    }
-    free(p->xf), free(p->xfi), free(p->xev);
-    p->xhost = nullptr, p->xf = nullptr, p->xfi = nullptr, p->xev = nullptr, p->xcs[0] = p->xcs[1] = nullptr;
+    nwc_plan_xstate_free(p, &p->xs);
+    free(p->xf), free(p->xfi);
+    p->xf = nullptr, p->xfi = nullptr;
 }
