@@ -600,6 +600,39 @@ static void mem_report(const pctx *c, const sv *v, const char *what, size_t aren
                 strcpy(t, gname[a]), strcpy(gname[a], gname[b2]), strcpy(gname[b2], t), gby[a] = gby[b2], gby[b2] = x;
             }
     for (int a = 0; a < ng && a < 16; a++) fprintf(stderr, "nwc mem   stashed in %-60s %9.1f MB\n", gname[a], gby[a] / 1e6);
+    /* by the writer's net op, its shape and module (what a storage rule would take: a ViT's tensors are no precision sites) */
+    enum { NO = 256 };
+    char (*oname)[160] = calloc(NO, sizeof *oname);
+    double *oby = calloc(NO, sizeof *oby);
+    int *on = calloc(NO, sizeof *on), no = 0;
+    for (int j = 0; j < nst; j++) {
+        const int s = st[j], w = c->writer[s];
+        const char *op = w >= 0 && p->k[w].lop ? p->k[w].lop : "?", *at = strstr(op, " of ");
+        if (!at) at = strstr(op, " near ");
+        char g[96] = "?", o[160];
+        if (at) {
+            const char *m = strchr(at + 1, ' ') + 1;
+            int n = 0, dots = 0;
+            while (m[n] && m[n] != ' ' && n < 95 && !(m[n] == '.' && ++dots == 4)) n++;
+            memcpy(g, m, (size_t)n), g[n] = 0;
+        }
+        const int lo = at ? (int)(at - op) : (int)strlen(op);
+        snprintf(o, sizeof o, "%.*s %s %s", lo < 70 ? lo : 70, op, p->slot[s].dt == NT_F32 ? "f32" : "low", g);
+        int oi = 0;
+        while (oi < no && strcmp(oname[oi], o)) oi++;
+        if (oi == no && no < NO) strcpy(oname[no++], o);
+        if (oi < NO) oby[oi] += (double)c->bytes[s], on[oi]++;
+    }
+    for (int a = 0; a < no && a < 24; a++) {
+        int b = a;
+        for (int x = a + 1; x < no; x++) b = oby[x] > oby[b] ? x : b;
+        char t[160];
+        const double y = oby[a];
+        const int z = on[a];
+        strcpy(t, oname[a]), strcpy(oname[a], oname[b]), strcpy(oname[b], t), oby[a] = oby[b], oby[b] = y, on[a] = on[b], on[b] = z;
+        fprintf(stderr, "nwc mem   stashed op %-110s %9.1f MB %4d\n", oname[a], oby[a] / 1e6, on[a]);
+    }
+    free(oname), free(oby), free(on);
     free(ws), free(optk), free(root), free(E), free(st);
 }
 
