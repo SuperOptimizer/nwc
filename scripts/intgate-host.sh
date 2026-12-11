@@ -6,7 +6,8 @@
 # Environment (set by intgate.sh):
 #   HW      this host's work directory: out/<job>/ (logs);  SRC  the checkout (default $HW/src; local hosts share one)
 #   NWC_MCC the compiler;  CACHE  NWC_CACHE (shared by the jobs of a host; local hosts share one)
-#   LOCK    the GPU's lock file (default $HW/lock; a local GPU's is /tmp/intgate-gpuN.lock, whatever the work directory),
+#   LOCK    the GPU's lock file (default $HW/lock; a local GPU's is /tmp/intgate-gpuN.lock, whatever the work directory,
+#           or /tmp/intgate-q-gpuN.lock for the gate queue's GPUs: scripts/gateq.sh holds their old one),
 #           LOCK.owner the run that holds the host
 #   RUNID   the gate run's id: prep takes the host (LOCK free and no live run owning it, then LOCK.owner = RUNID); a job
 #           takes LOCK for its time and runs only while LOCK.owner is its run's; release (the run's end) gives the host up.

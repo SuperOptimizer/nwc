@@ -18,6 +18,10 @@
 # GATEQ_REPO (the runner's clone, GATEQ/repo; its origin is fetched for main). GATEQ/pods: the pod:auto hosts each
 # gate adds (a number, default 0). GATEQ/gpus: the local GPUs gates may use (default: those asked for). GATEQ_PIN=1: the
 # runner keeps its own script (else it restarts with main's when that changed: testing a branch's gateq.sh, pin it).
+# The queue's GPUs: their lock is /tmp/intgate-q-gpuN.lock (scripts/intgate.sh), and the old one, /tmp/intgate-gpuN.lock,
+# is held for good (hold: a process per GPU while GATEQ/gpus lists it), so an older or foreign intgate.sh, which knows only
+# the old lock and no queue, finds the GPU busy instead of gating on it outside the queue.
+#   gateq.sh hold            start those holders (submit, run and intgate.sh do)
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 Q=${GATEQ:-/data/nwc-gateq}
@@ -26,6 +30,27 @@ QR=${GATEQ_REPO:-$Q/repo}
 WARMG=${INTGATE_WARM:-/data/nwc-warm}.gated
 
 log() { echo "gateq $(date +%H:%M:%S): $*"; }
+
+# ---- hold: the old lock of each queue GPU held (see above). Not while a run of an older intgate.sh owns it (a holder
+# taking it between that run's jobs would stall it): tried again at the next call ----
+hold() {
+    [ -w "$Q" ] || return 0
+    (
+        flock -w 30 7 || exit 0
+        for g in $(cat "$Q/gpus" 2>/dev/null); do
+            p=$(cat "$Q/hold-$g" 2>/dev/null)
+            [ -n "$p" ] && grep -qs gateq-hold "/proc/$p/cmdline" && continue
+            L=/tmp/intgate-$g.lock
+            o=$(cat "$L.owner" 2>/dev/null)
+            case $o in ""|gateq-*|"the gate queue"*) ;; *) grep -qs intgate "/proc/${o##*-}/cmdline" && continue ;; esac
+            # (busy: the holder exits, and the next call tries again)
+            nohup setsid flock -n "$L" sh -c 'echo "the gate queue ($2: gate from a checkout merged with origin/main)" > "$1.owner"
+                while grep -qsw "$2" "$3/gpus"; do sleep 10; done; : > "$1.owner"' gateq-hold "$L" "$g" "$Q" \
+                < /dev/null > /dev/null 2>&1 7>&- 8>&- 9>&- &
+            echo $! > "$Q/hold-$g"
+        done
+    ) 7> "$Q/hold.lock"
+}
 
 # ---- submit ARGS: queue a gate, wait for its verdict ----
 submit() {
@@ -178,7 +203,7 @@ gate() {   # ID...: gate them as one, bisecting a failure
 RES=gateq-$$
 reserve() {
     for g in $(cat "$Q/gpus" 2>/dev/null); do
-        L=/tmp/intgate-$g.lock
+        L=/tmp/intgate-q-$g.lock
         (
             flock -n 9 || exit 0
             o=$(cat "$L.owner" 2>/dev/null)
@@ -190,7 +215,7 @@ reserve() {
 }
 unreserve() {
     for g in $(cat "$Q/gpus" 2>/dev/null); do
-        L=/tmp/intgate-$g.lock
+        L=/tmp/intgate-q-$g.lock
         ( flock -w 60 9 && [ "$(cat "$L.owner" 2>/dev/null)" = "$RES" ] && : > "$L.owner" ) 9> "$L"
     done
 }
@@ -261,6 +286,7 @@ run() {
     log "runner $$"
     reserve
     while :; do
+        hold
         first=$(ls "$Q/req" | sort | head -1)
         [ -n "$first" ] || break
         # (main's gateq.sh, when it changed: a runner busy for hours would otherwise keep its own old code)
@@ -286,4 +312,4 @@ list() {
 }
 
 cmd=${1:-}; [ $# -gt 0 ] && shift
-case $cmd in submit) submit "$@" ;; run) run ;; list) list ;; *) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2 ;; esac
+case $cmd in submit) hold; submit "$@" ;; run) run ;; list) list ;; hold) hold ;; *) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2 ;; esac

@@ -74,8 +74,11 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
   merge whose tree a full gate passed passes at once; a gate whose waiters were all killed is stopped. `scripts/gateq.sh
   list` shows the queue; `GATEQ=0` (or `INTGATE_DIRECT=1`) runs the gate directly. A `pod:auto` gate whose pods
   cannot be rented (the gate pods' budget) queues as well. `/data/nwc-gateq/gpus` holds the local GPUs the gates use
-  (gpu0) and `/data/nwc-gateq/pods` the pods each adds (2); while the runner lives it holds gpu0's owner file, so a gate
-  from an old checkout (no queue) waits for gpu0 instead of taking it between batches.
+  (gpu0) and `/data/nwc-gateq/pods` the pods each adds (2). A queue GPU's lock is `/tmp/intgate-q-gpuN.lock`, and the
+  old one, `/tmp/intgate-gpuN.lock`, is held for good (`gateq.sh hold`, one process per listed GPU), so an intgate.sh from
+  an old or foreign checkout (no queue, only the old lock) finds gpu0 busy instead of gating outside the queue (2026-12-11:
+  one from /data/perf-repo did). While the runner lives it also holds gpu0's new owner file, so a direct gate
+  (INTGATE_DIRECT=1) waits for gpu0 instead of taking it between batches.
 - **GPU use on forlindesk2:** gpu0 is the gates' alone. Agents' own runs (timing, profiles, surveys, tests) take
   `flock /tmp/intgate-gpu1.lock` on gpu1 (CUDA_VISIBLE_DEVICES=1), or a pod. 2026-12-11: a gate (2240 s of jobs) took
   57 min, 20 of them waiting for gpu0 and never getting gpu1 behind five agents' runs. Nine gates queueing on two GPUs while

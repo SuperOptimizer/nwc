@@ -297,12 +297,21 @@ unpop() {   # HOST GB: a job's memory back
     ( flock 8; u=$(cat "$WORK/used-$1" 2>/dev/null); echo $(( ${u:-0} - $2 )) > "$WORK/used-$1" ) 8> "$WORK/queue.lock"
 }
 WAITS="RUNHOST=$(hostname) GATEQ_OWNER=${GATEQ_OWNER:-} LOCKWAIT=${LOCKWAIT:-3600} JOBWAIT=${JOBWAIT:-${LOCKWAIT:-3600}}"
+# a local GPU's lock: the gate queue's GPUs (GATEQ/gpus) have their own, the old one being held by scripts/gateq.sh hold
+# so that older intgate.sh copies (that lock, no queue) cannot gate on them outside the queue
+QD=${GATEQ:-/data/nwc-gateq}; [ "$QD" = 0 ] && QD=/data/nwc-gateq
+glock() {
+    case " $(cat "$QD/gpus" 2>/dev/null | tr '\n' ' ') " in *" $1 "*) echo "/tmp/intgate-q-$1.lock" ;; *) echo "/tmp/intgate-$1.lock" ;; esac
+}
+# (not in the queue's own gates: the holders start from main's gateq.sh, so a branch gating this never holds the old lock
+# while main's gates still use it)
+[ -z "${GATEQ_OWNER:-}" ] && [ -w "$QD" ] && sh "$here/scripts/gateq.sh" hold 2>/dev/null
 henv() {   # HOST: the environment of intgate-host.sh there
     case $(kind "$1") in
     local)
         g=${1#gpu}; [ "$1" = cpu ] && g=
         echo "HW=$WORK/h/$1 SRC=$WORK/src CACHE=$WORK/cache NWC_MCC=$MCC RUNID=$RUNID TUNED='$TUNED' MICROC='$MICROC' $WAITS" \
-             "LOCK=/tmp/intgate-$1.lock CUDA_VISIBLE_DEVICES=$g" ;;
+             "LOCK=$(glock "$1") CUDA_VISIBLE_DEVICES=$g" ;;
     *)  d=$(rdir "$1"); g=; case $1 in *@*) g="CUDA_VISIBLE_DEVICES=${1##*@}" ;; esac
         echo "HW=$d SRC=$d/src CACHE=$d/cache NWC_MCC=$d/mcc/mcc RUNID=$RUNID TUNED='$TUNED' $WAITS $g" ;;
     esac
