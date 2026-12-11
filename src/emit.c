@@ -591,7 +591,9 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         sb(b, "            const int64_t p = (ok ? pos0 + pl : %s) * %s + blk;\n", num('l', np - 1), num('l', nb));
         unravel_vars(b, k, 0, r, k->shape, "p", 12);
         emit_level(b, &L, 1, 12);
-        sb(b, "            #pragma unroll\n            for (int c = threadIdx.x >> 5; c < %d; c += 8) {\n                const int64_t v%d = c;\n", bw, r);
+        sb(b, "            #pragma unroll\n            for (int i = 0; i < %d; i++) {\n                const int c = (int)(threadIdx.x >> 5) + 8 * i;\n", (bw + 7) / 8);
+        if (bw % 8) sb(b, "                if (c >= %d) break;\n", bw);
+        sb(b, "                const int64_t v%d = c;\n", r);
         emit_level(b, &L, 2, 16);
         sb(b, "                qt[c * 33 + pl] = ok ? t%d : 0.0f;\n            }\n        }\n        __syncthreads();\n", k->root);
     } else {
@@ -1116,8 +1118,9 @@ static void chred_vars(const kern *k, int64_t q, int64_t *v)
     if (k->rperm) q = q % k->rperm * (k->red[0] / k->rperm) + q / k->rperm;
     for (int d = k->nred - 1; d >= 0; d--) v[k->rank + d] = q % k->red[d], q /= k->red[d];
 }
-static int64_t chred_lin(const kern *k, int ix)
+static int64_t chred_lin(const kern *k, int ix, int *inv)
 {
+    *inv = 0;
     const int64_t T = prod(k->shape, 0, k->rank), G = k->rperm ? k->rperm : 1, NS = prod(k->red, 0, k->nred) / G, R = k->red[k->nred - 1];
     if (NS < 4) return 0;
     const int64_t ss[] = {1, 2, R - 1, R, R + 1, NS / 2 + 3, NS - 1};
@@ -1134,10 +1137,11 @@ static int64_t chred_lin(const kern *k, int ix)
                 if (ss[j] < 1 || ss[j] >= NS) continue;
                 chred_vars(k, ss[j] * G + f, v);
                 const int64_t d = nwc_ieval(&k->p, ix, v) - i0;
-                if (!S && j == 0) S = d;
-                if (!S || d != ss[j] * S) return 0;
+                if (j == 0 && oi == 0 && fi == 0) S = d;
+                if (d != ss[j] * S) return 0;
             }
         }
+    *inv = S == 0;
     return S;
 }
 int nwc_cu_chred(const jprog *p, const kern *k)
@@ -1364,18 +1368,34 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             int ls[64], nl = 0;
             if (!(le && !strcmp(le, "0"))) loads_of(k, k->root, ls, &nl, 64, 0);
             for (int r = 1; r < NR; r++) loads_of(k, roots[r], ls, &nl, 64, 0);
-            for (int i = 0; i < nl && nlin < 8; i++) {
+            for (int i = 0; i < nl && nlin < 8; i++) {   /* (lin: 8 at most) */
                 const xn *x = &k->p.x[ls[i]];
                 if (L.lvl[ls[i]] != 2 || x->ty != TY_F) continue;
-                const int64_t S = chred_lin(k, x->b);
-                if (!S) continue;
-                sb(b, "        int64_t lb%d;\n        {\n            const int64_t q = f;\n", nlin);
+                int inv;
+                const int64_t S = chred_lin(k, x->b, &inv);
+                if (!S && !inv) continue;
+                /* (32-bit where the slot and the steps fit: 64-bit products cost the loop more than the unravelling saved) */
+                const int w32 = p->slot[x->a].numel < (1ll << 31) && (R / F + 1) * (S < 0 ? -S : S) < (1ll << 31);
+                sb(b, "        %s lb%d;\n        {\n            const int64_t q = f;\n", w32 ? "int" : "int64_t", nlin);
                 if (k->rperm) sb(b, "            const int64_t qp = (int64_t)%s * %s + (int64_t)%s;\n", umod("(unsigned)q", k->rperm), num('l', k->red[0] / k->rperm),
                                  udiv("(unsigned)q", k->rperm));
                 unravel_vars(b, k, k->rank, k->rank + k->nred, k->red, k->rperm ? "qp" : "q", 12);
                 char *t = nwc_cu_sub(k, x->b, 12);
-                sb(b, "%s            lb%d = t%d;\n        }\n", t, nlin, x->b);
+                sb(b, "%s            lb%d = (%s)t%d;\n        }\n", t, nlin, w32 ? "int" : "int64_t", x->b);
                 free(t);
+                if (inv) {   /* (the same element every step, a channel's parameter: loaded once) */
+                    sbuf lt = {0};
+                    load(&lt, p, x->a, x->b);
+                    char ti[24], *h;
+                    snprintf(ti, sizeof ti, "t%d", x->b);
+                    h = strstr(lt.s, ti);
+                    if (h) sb(b, "        const float lv%d = %.*slb%d%s;\n", nlin, (int)(h - lt.s), lt.s, nlin, h + strlen(ti));
+                    free(lt.s);
+                    if (!h) continue;
+                    snprintf(lint[nlin], sizeof lint[nlin], "lv%d", nlin);
+                    xov_n[nlin] = ls[i], xov_t[nlin] = lint[nlin], nlin++;
+                    continue;
+                }
                 sbuf lt = {0};
                 load(&lt, p, x->a, x->b);
                 char ti[24], *h;
@@ -1383,7 +1403,7 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
                 if (!(h = strstr(lt.s, ti))) snprintf(ti, sizeof ti, "t%d]", x->b), h = strstr(lt.s, ti);
                 if (!h) snprintf(ti, sizeof ti, "t%d)", x->b), h = strstr(lt.s, ti);
                 if (!h) { free(lt.s); continue; }
-                snprintf(lint[nlin], sizeof lint[nlin], "%.*s(lb%d + s * %s)%s", (int)(h - lt.s), lt.s, nlin, num('l', S), h + strlen(ti) - 1);
+                snprintf(lint[nlin], sizeof lint[nlin], w32 ? "%.*s(lb%d + (int)s * %s)%s" : "%.*s(lb%d + s * %s)%s", (int)(h - lt.s), lt.s, nlin, num(w32 ? 'i' : 'l', S), h + strlen(ti) - 1);
                 free(lt.s);
                 xov_n[nlin] = ls[i], xov_t[nlin] = lint[nlin], nlin++;
             }
