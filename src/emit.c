@@ -547,7 +547,7 @@ static int qst_pf(const kern *k)
 static int qst_cl(const kern *k);
 static int qst_pf(const kern *k);
 static void emit_sub(sbuf *b, const kern *k, int root, int ind);
-static _Thread_local const int *sub_lvl;
+static _Thread_local const int *sub_lvl;   /* (set: the nodes of a level below 2 are there already, not emitted again; emit_sub) */
 static int qst_wide(const kern *k)
 {
     static int off = -1;
@@ -1809,7 +1809,6 @@ static void emit_owned(sbuf *b, const kern *k, const char *u, const int *own, in
         sb(b, "%*s    t%d = t%d;\n%*s}\n", ind, "", e, x->c, ind, "");
     }
 }
-static _Thread_local const int *sub_lvl;   /* (set: the nodes of a level below 2 are there already, not emitted again) */
 static void emit_sub(sbuf *b, const kern *k, int root, int ind)
 {
     const int n = k->p.n;
