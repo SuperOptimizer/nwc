@@ -1,7 +1,7 @@
 #!/bin/sh
 # scripts/gateq.sh: the gate queue. On a machine whose GPUs several agents gate on at once (forlindesk2), intgate.sh hands
 # a gate on this machine's own hosts (gpuN, cpu) to the queue instead of running it: one runner takes the queued gates
-# that share a compiler and hosts (their job selections merged: the union, the exclusions they all make), the oldest
+# that share a compiler (their job selections merged: the union, the exclusions any makes; on the queue's hosts), the oldest
 # compiler's first, merges their commits onto origin/main, and gates the merge once;
 # when that fails with more than one commit in it, it gates each half again (bisection) until each commit has a verdict of
 # its own. Nine gates waiting on two GPUs (each building, seeding and taking the hosts in turn while the GPUs sat idle) become
@@ -130,18 +130,18 @@ alive() { for i in "$@"; do [ -f "$Q/req/$i" ] && return 0; done; return 1; }
 gate() {   # ID...: gate them as one, bisecting a failure
     set -- $(for i in "$@"; do [ -f "$Q/req/$i" ] && echo "$i"; done)
     [ $# -gt 0 ] || return 0
-    mccmain; a=$(bargs "$@") h=$(field hosts "$1") w=$(field work "$1")
+    mccmain; a=$(bargs "$@") w=$(field work "$1")
     # extra hosts: GATEQ/pods holds how many pod:auto hosts each gate adds to the local ones (rented at its start within the
     # spend cap, else it runs without them; terminated at its end: intgate.sh's pod:auto). Pods compile cold, so a pod
     # pays off on the smokes and modes; 0 or no file: none
     np=$(cat "$Q/pods" 2>/dev/null | tr -cd 0-9); np=${np:-0}
-    # GATEQ/gpus: the local GPUs the gates may use (e.g. "gpu0": the other is the agents' own, so a gate never waits behind
-    # their timing runs; a night's gate waited 20 min for gpu0 and never got gpu1); no file: the ones asked for
-    if [ -f "$Q/gpus" ]; then
-        ok=$(cat "$Q/gpus") hh=
-        for x in $h; do case $x in gpu*) case " $ok " in *" $x "*) hh="$hh $x" ;; esac ;; *) hh="$hh $x" ;; esac; done
-        h=${hh# }
+    # the hosts: the queue's, whatever a request asked for (so requests differing only in hosts batch together) - GATEQ/gpus,
+    # the local GPUs the gates use (e.g. "gpu0": the other is the agents' own, so a gate never waits behind their timing
+    # runs; a night's gate waited 20 min for gpu0 and never got gpu1; no file: every GPU the batch's requests named), and cpu
+    if [ -f "$Q/gpus" ]; then h=$(cat "$Q/gpus")
+    else h=$(for i in "$@"; do field hosts "$i"; done | tr ' ' '\n' | grep '^gpu' | sort -u | tr '\n' ' ')
     fi
+    h="$(echo $h) cpu"
     # (not for a gate of a few jobs, -j: a bisection's 1-job half rented two pods, and the 5-min spend ledger then
     # refused the next full gate its pods)
     case " $a " in *" -j "*) np=0 ;; esac
@@ -238,9 +238,9 @@ parse() {   # ID: P_MCC P_SEL P_EXCL P_MIC P_REST
         esac
     done
 }
-# the batch key: what queued gates must share to be one run - compiler (microc main's: the newest), the rest, hosts
-# (-j / -x / -M are merged)
-gkey() { parse "$1"; echo "$P_MCC$P_REST :: $(field hosts "$1")"; }
+# the batch key: what queued gates must share to be one run - compiler (microc main's: the newest) and the rest (-j / -x /
+# -M are merged; the hosts are the queue's)
+gkey() { parse "$1"; echo "$P_MCC$P_REST"; }
 # the next batch: the requests of one key, the key whose compiler is the oldest first (newest mcc last: a gate on an older
 # mcc does not wait behind a newer compiler's), then by the oldest request
 # A compiler on microc's main (its VERSION an ancestor of origin/main) counts as main's newest queued one: gates on
