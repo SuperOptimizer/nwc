@@ -42,7 +42,13 @@ hold() {
             [ -n "$p" ] && grep -qs gateq-hold "/proc/$p/cmdline" && continue
             L=/tmp/intgate-$g.lock
             o=$(cat "$L.owner" 2>/dev/null)
-            case $o in ""|gateq-*|"the gate queue"*) ;; *) grep -qs intgate "/proc/${o##*-}/cmdline" && continue ;; esac
+            case $o in
+            ""|"the gate queue"*) ;;
+            gateq-*)   # (a runner's reservation: its gates use the old lock until it runs a gateq.sh that has hold)
+                s=$(tr '\0' '\n' < "/proc/${o#gateq-}/cmdline" 2>/dev/null | sed -n 2p)
+                [ -n "$s" ] && ! grep -qs '^hold()' "$s" && continue ;;
+            *) grep -qs intgate "/proc/${o##*-}/cmdline" && continue ;;
+            esac
             # (busy: the holder exits, and the next call tries again)
             nohup setsid flock -n "$L" sh -c 'echo "the gate queue ($2: gate from a checkout merged with origin/main)" > "$1.owner"
                 while grep -qsw "$2" "$3/gpus"; do sleep 10; done; : > "$1.owner"' gateq-hold "$L" "$g" "$Q" \
