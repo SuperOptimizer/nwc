@@ -3203,10 +3203,10 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     L.sq = calloc((size_t)n, 1);
     {
         const char *nm = getenv("NWC_NO_MXMMA"), *gm = getenv("NWC_GEMM"), *se = getenv("NWC_SQ_STORED");
-        const int sst = !(se && !strcmp(se, "0"));
+        const int sst = !(se && !strcmp(se, "0")), sqo = !(getenv("NWC_SQ") && !strcmp(getenv("NWC_SQ"), "0"));   /* (NWC_SQ=0: no staged rounding: QST kernels) */
         /* (an e4m3 mma: block-scaled on sm_120a, plain on Ada; none before sm_89) */
         const int on = backend == BK_GPU && !(nm && strcmp(nm, "0")) && gm && !strcmp(gm, "bf16") && nwc_gpu_has(GPU_F8MMA);
-        for (int i = 0; on && i < n; i++) {
+        for (int i = 0; on && sqo && i < n; i++) {
             nt_node *t = L.g.list[i];
             if (!is_qst(t) || (t->a[3] != 2 && (t->a[3] != 0 || !sst)) || t->rank != 5 || (t->a[0] != NT_FMT_MX8 && t->a[0] != NT_FMT_MX4)) continue;
             int ok = 1, nu = 0, nb = 0, bud = 256;
