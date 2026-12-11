@@ -111,6 +111,9 @@ gate() {   # ID...: gate them as one, bisecting a failure
         for x in $h; do case $x in gpu*) case " $ok " in *" $x "*) hh="$hh $x" ;; esac ;; *) hh="$hh $x" ;; esac; done
         h=${hh# }
     fi
+    # (not for a gate of a few jobs, -j: a bisection's 1-job half rented two pods, and the 5-min spend ledger then
+    # refused the next full gate its pods)
+    case " $a " in *" -j "*) np=0 ;; esac
     case " $h " in *" gpu"*) while [ "$np" -gt 0 ]; do h="$h pod:auto" np=$((np - 1)); done ;; esac
     git -C "$QR" fetch -q origin main || { log "fetch of main failed"; for i in "$@"; do verdict "$i" FAIL "the gate queue could not fetch origin/main"; done; return; }
     base=$(git -C "$QR" rev-parse FETCH_HEAD)
@@ -133,6 +136,11 @@ gate() {   # ID...: gate them as one, bisecting a failure
         M=$(git -C "$QR" rev-parse HEAD)
         what="main $(echo "$base" | cut -c1-8)"; for i in "$@"; do what="$what + $(field sha "$i" | cut -c1-8)"; done
     fi
+    # (pods fetch the commit from GitHub: it goes up as gateq/<sha> - a batch's merge, or a commit only its requester's
+    # checkout had - and the ref is deleted when the gate is done)
+    pushed=
+    case " $h " in *" pod:"*) git -C "$QR" push -q "${GATEQ_PUSH:-git@github.com:SuperOptimizer/nwc.git}" "$M:refs/heads/gateq/$(echo "$M" | cut -c1-12)" 2>/dev/null &&
+        pushed=gateq/$(echo "$M" | cut -c1-12) || log "could not push $M to GitHub: its pods will fail prep" ;; esac
     if grep -q "^$(git -C "$QR" rev-parse "$M^{tree}") " "$WARMG" 2>/dev/null; then
         log "$what: its tree passed a full gate already"
         for i in "$@"; do verdict "$i" PASS "(as $what: this tree passed a full gate already)"; done; return
@@ -148,6 +156,7 @@ gate() {   # ID...: gate them as one, bisecting a failure
         sleep 10
     done
     wait $p; rc=$?
+    [ -n "${pushed:-}" ] && git -C "$QR" push -q "${GATEQ_PUSH:-git@github.com:SuperOptimizer/nwc.git}" ":refs/heads/$pushed" 2>/dev/null; pushed=
     reserve
     for i in "$@"; do rm -f "$Q/run/$i"; done
     log "$what: exit $rc"
@@ -223,16 +232,18 @@ nextbatch() {
     for i in $(ls "$Q/req" | sort); do parse "$i"; echo "$(stat -c %Y "$P_MCC" 2>/dev/null || echo 0) $i $(gkey "$i" | tr ' ' '\001')"; done |
         sort -k1,1n -k2,2 | awk -v max="$MAXB" 'NR == 1 { k = $3 } $3 == k && n < max { print $2; n++ }'
 }
-# the options of a batch: -j the union (all when any wants all), -x the exclusions all of them make, -M the first given
+# the options of a batch: -j the union (all when any wants all), -x every exclusion (but jobs another names), -M the first given
 bargs() {   # ID...
-    sel= ex= mic= all=0 first=1 rest= mcc=
+    sel= ex= mic= all=0 rest= mcc=
     for i in "$@"; do
         parse "$i"; mcc=$P_MCC rest=$P_REST
         [ "$P_SEL" = all ] && all=1 || sel="$sel,$P_SEL"
         [ -n "$mic" ] || mic=$P_MIC
-        if [ $first = 1 ]; then ex=$P_EXCL; first=0
-        else ex=$(echo "$ex" | tr , '\n' | while read -r x; do echo ",$P_EXCL," | grep -q ",$x," && echo "$x"; done | paste -sd, -); fi
+        ex="$ex,$P_EXCL"
     done
+    # (-x: every exclusion any of them made - one requester's skip, e.g. microc where its tree has none, must not fail
+    # its batch-mates - but for a job another one names in its -j)
+    ex=$(echo "$ex" | tr , '\n' | grep -v '^$' | sort -u | while read -r x; do echo ",$sel," | grep -q ",$x," || echo "$x"; done | paste -sd, -)
     a="-m $mcc$rest"
     [ $all = 1 ] || a="$a -j $(echo "${sel#,}" | tr , '\n' | sort -u | paste -sd, -)"
     [ -z "$ex" ] || a="$a -x $ex"

@@ -56,6 +56,7 @@ typedef struct {
     nt_node *node;        /* INPUT, PARAM, EXT: the node at lowering (the program re-binds each run); TEMP: the node it holds */
     size_t off;           /* TEMP: byte offset in the arena */
     int64_t cl;           /* TEMP: 0 row-major; else a 5D [N][C][D][H][W] stored channels-last, [N][D][H][W][cl], C padded to cl */
+    int wr;               /* PARAM: an assignment's writer stores it in place (lower.c assign_inplace) */
 } jslot;
 
 typedef enum { K_MAP, K_SCATTER, K_MX4, K_GEMM, K_CONV, K_CONVW, K_QST, K_ATTN } kkind;
@@ -104,6 +105,7 @@ typedef struct {
     int wino;                         /* CONVW: its conv's dv[8] (0 the default, 1 direct, 2 Winograd: the packed weights' layout);
                                          CONV: 1 direct only (schedule SC_DIRECT) */
     int ar;                           /* MAP: a copy whose output the replicas all-reduce in place, their number (dp.c) */
+    int64_t slo, sn;                  /* SCATTER, exact sums (part): the targets [slo, slo + sn) it adds (lower.c scatter_chunks; sn 0: all) */
     int nxo, xo[8], xr[8];            /* MAP without a reduction, row-major: further outputs, slots xo stored xr at the output's index
                                          (lower.c absorb: an optimiser's moments with its parameter) */
     /* QST (a stored format's writer): domain [N][spatial...][blocks], v[rank] the channel in the block (red[0] values); root the
@@ -342,6 +344,8 @@ int nwc_gpu_smem(void);
 enum { BK_REF, BK_CPU, BK_GPU };
 int nwc_backend(void);
 int nwc_backend_default(void);
+extern int nwc_plan_last_rp, nwc_plan_last_rpg;   /* the last plan's recomputes given partials of their own, of them GEMMs (plan.c re_part; tests) */
+extern int nwc_plan_hf_remaps;   /* hfused kernels whose buffers a plan remapped, since the start (plan.c; tests) */
 extern int nwc_plan_last_bd;   /* the last plan's recomputed data-gradient convs (plan.c; tests) */   /* NWC_BACKEND, else gpu when there is one, else cpu */
 void nwc_set_backend(int);
 void nwc_ht_step_begin(void);
@@ -425,6 +429,8 @@ void nwc_copy(void *dst, const void *src, size_t n);   /* memcpy, on the pool wh
 
 /* perflint.c: NWC_PERFLINT=1, remarks on slower paths taken, ranked by the time they cost at exit (from the profile) */
 int nwc_perflint(void);
+int nwc_mem_report(void);   /* NWC_MEM_REPORT=1: plan.c reports what the step's memory holds at its peak */
+extern int nwc_mem_inplace_last;   /* lower.c assign_inplace: the assignments the last program stores in place */
 void nwc_perflint_set(int on);   /* (tests: on or off whatever NWC_PERFLINT says) */
 /* nwc-remark v1 (docs/internals.md#remarks): a remark from any layer. layer: a token (lower, emit, conv, gemm, attn, prec, tune,
    search, plan, mem, dp, arch, run, ...); tier 1 a fallback (a slower path taken), 2 measured, 3 static advice; p, k the kernel

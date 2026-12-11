@@ -1600,6 +1600,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: winding infer|train CKPT.pt [--ref DIR] [--zarr PATH --zyx Z Y X] [--weights model|ema] [--steps N] [--out DIR] [--bench N] [--save F.nwck] [--export F.pt]\n");
         return 2;
     }
+    nt_prec_net("winding");   /* (its precision table lines: one orphaned by a graph change is reported) */
     const int train = !strcmp(argv[1], "train");
     const char *ckpt = argv[2], *ref = nullptr, *zarr = nullptr, *out = nullptr, *weights = "model", *save = nullptr, *exportp = nullptr, *ebase = nullptr;
     int64_t zyx[3] = {0, 0, 0};

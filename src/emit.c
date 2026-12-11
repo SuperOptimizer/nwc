@@ -1831,9 +1831,11 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         /* deterministic: the value into its output's 128-bit fixed point (integer part, then 64 bits of fraction: every f32 in
            [2^-41, 2^62) exactly), integer adds in any order the same sum; past that range (or not finite) a float added apart.
            k<i>_f joins them */
-        sb(b, "%*sif (t%d >= 0 && t%d < %s) {\n", ind, "", k->aux, k->aux, num('l', p->slot[k->out].numel));
-        sb(b, "%*s    const float v_ = t%d;\n%*s    unsigned long long *q_ = (unsigned long long *)b%d + 3 * t%d;\n", ind, "", k->root, ind, "",
-           k->part - 1, k->aux);
+        if (k->sn)   /* (a chunk of the targets: lower.c scatter_chunks) */
+            sb(b, "%*sif (t%d >= %s && t%d < %s) {\n", ind, "", k->aux, num('l', k->slo), k->aux, num('l', k->slo + k->sn));
+        else sb(b, "%*sif (t%d >= 0 && t%d < %s) {\n", ind, "", k->aux, k->aux, num('l', p->slot[k->out].numel));
+        sb(b, "%*s    const float v_ = t%d;\n%*s    unsigned long long *q_ = (unsigned long long *)b%d + 3 * (t%d - %s);\n", ind, "", k->root, ind, "",
+           k->part - 1, k->aux, num('l', k->slo));
         sb(b, "%*s    if (fabsf(v_) < 0x1p62f) {\n"
               "%*s        const double h_ = floor((double)v_);\n"
               "%*s        const unsigned long long l_ = (unsigned long long)(((double)v_ - h_) * 0x1p64), o_ = atomicAdd(q_, l_);\n"
@@ -1865,9 +1867,9 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
     if (k->kind == K_SCATTER && k->part) {   /* (jit.c plan_gpu: after it, an output a thread) */
         sb(b, "extern \"C\" __global__ void __launch_bounds__(256) k%d_f(", ki);
         for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
-        sb(b, ") {\n    const int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x;\n    if (e >= %s) return;\n", num('l', p->slot[k->out].numel));
+        sb(b, ") {\n    const int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x;\n    if (e >= %s) return;\n", num('l', k->sn ? k->sn : p->slot[k->out].numel));
         sb(b, "    const unsigned long long *q = (const unsigned long long *)b%d + 3 * e;\n", k->part - 1);
-        sb(b, "    b%d[e] = (float)((double)(long long)q[1] + (double)q[0] * 0x1p-64) + *(const float *)(q + 2);\n}\n", k->out);
+        sb(b, "    b%d[e + %s] = (float)((double)(long long)q[1] + (double)q[0] * 0x1p-64) + *(const float *)(q + 2);\n}\n", k->out, num('l', k->slo));
     }
 }
 int nwc_scatter_fin(const kern *k) { return k->kind == K_SCATTER && k->part; }
