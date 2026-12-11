@@ -17,7 +17,7 @@
      -k OPS      ops a program (default 8)
      -g          with gradients (half the programs: -g 2 all)
      -o DIR      failures written there as DIR/fz-SEED.txt and DIR/fz-SEED.min.txt (default .)
-     -t TOL      the relative error allowed (|got - ref| / (1 + |ref|); default max(2e-4, 4 x the GEMM's epsilon); a
+     -t TOL      the relative error allowed (|got - ref| / (1 + the largest |ref| of that output tensor); default max(2e-4, 4 x the GEMM's epsilon); a
                  program with a conv under NWC_ACT=fp8 / mx4: 2^-3 / 2^-1, as grad_test's jit_vs_ref)
    Exit status: 0 no failure, 1 failures (each: its seed, the reduced program, the first differing output). */
 #include <math.h>
@@ -486,6 +486,24 @@ static int run_child(const fz_prog *p, int bk, int64_t *n, int quiet)
     return 0;
 }
 
+
+/* the sizes of p's outputs, in run_prog's order (the leaves, then the inputs' gradients) */
+static int out_sizes(const fz_prog *p, int64_t *sz)
+{
+    fz_shape s[FZ_MAXIN + FZ_MAXOP];
+    int used[FZ_MAXIN + FZ_MAXOP] = {0}, n = 0;
+    if (shapes(p, s)) return 0;
+    for (int k = 0; k < p->nop; k++) {
+        used[p->ops[k].a] = 1;
+        if (p->ops[k].b >= 0) used[p->ops[k].b] = 1;
+    }
+    for (int k = p->nin; k < p->nin + p->nop; k++)
+        if (!used[k]) sz[n++] = numel(&s[k]);
+    if (p->grad && n)
+        for (int k = 0; k < p->nin; k++) sz[n++] = numel(&s[k]);
+    return n;
+}
+
 enum { FZ_AGREE, FZ_DIFFER, FZ_CRASH, FZ_INVALID };
 static double tol, tol_conv;   /* (tol_conv: a program with a conv under NWC_ACT, whose operands it stores rounded) */
 static float *refv;
@@ -503,13 +521,28 @@ static int judge(const fz_prog *p, int quiet)
     double t = tol;
     for (int k = 0; k < p->nop; k++)
         if (p->ops[k].op == FZ_conv && tol_conv > t) t = tol_conv;
+    /* an output's error against its scale: 1 + the largest |reference| of its tensor (a sum that cancels keeps the
+       rounding of its terms: a bf16 conv's 0.073 for 0.092, where the terms are ~1) */
+    int64_t sz[FZ_MAXIN + FZ_MAXOP], at = 0;
+    const int no = out_sizes(p, sz);
+    double *scale = fz_calloc((size_t)(nr ? nr : 1), sizeof *scale);
+    for (int o = 0; o < no && at < nr; o++) {
+        double m = 0;
+        for (int64_t k = at; k < at + sz[o] && k < nr; k++)
+            if (isfinite(refv[k]) && fabs(refv[k]) > m) m = fabs(refv[k]);
+        for (int64_t k = at; k < at + sz[o] && k < nr; k++) scale[k] = 1 + m;
+        at += sz[o];
+    }
+    for (int64_t k = at; k < nr; k++) scale[k] = 1 + fabs(refv[k]);
     for (int64_t k = 0; k < nr; k++) {
         const double a = refv[k], b = shm[2 + k];
         const int fa = isfinite(a), fb = isfinite(b);
-        if ((fa && fb && fabs(a - b) <= t * (1 + fabs(a))) || (!fa && !fb && isnan(a) == isnan(b))) continue;
-        snprintf(why, sizeof why, "output %lld: %.9g, the reference %.9g", (long long)k, b, a);
+        if ((fa && fb && fabs(a - b) <= t * scale[k]) || (!fa && !fb && isnan(a) == isnan(b))) continue;
+        snprintf(why, sizeof why, "output %lld: %.9g, the reference %.9g (scale %.3g)", (long long)k, b, a, scale[k]);
+        free(scale);
         return FZ_DIFFER;
     }
+    free(scale);
     return FZ_AGREE;
 }
 
