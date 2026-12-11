@@ -21,6 +21,14 @@ if [ -f $P ] && read opg osha ost < $P && [ -n "$opg" ]; then
         if [ "$osha" = "$sha" ] || git -C "$here" merge-base --is-ancestor "$sha" "$osha" 2>/dev/null; then
             echo "warmmain: $osha (already containing $sha) is running; nothing to do"; exit 0
         fi
+        # only queued (scripts/gateq.sh: its request, ID TIME-PID, is the recorded pid's, and the runner has not started it): it
+        # never ran, so the newest main takes its place now (the waiter withdraws its request on TERM) and no gap applies
+        GQ=${GATEQ:-/data/nwc-gateq}
+        if ls "$GQ/req" 2>/dev/null | grep -q -- "-$opg\$" && ! ls "$GQ/run" 2>/dev/null | grep -q -- "-$opg\$"; then
+            kill "$opg" 2>/dev/null; i=0
+            while kill -0 "$opg" 2>/dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
+            echo "warmmain: $osha was only queued: withdrawn for $sha"; busy=0 last=0
+        fi
     fi
 fi
 if [ $busy = 1 ] || [ $((now - last)) -lt "$GAP" ]; then
