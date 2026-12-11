@@ -41,6 +41,8 @@ net in examples/nets/.
   Gate from a checkout merged with main (an older intgate.sh bypasses the queue, and then waits for gpu0 behind it).
 - A microc change: build and install a new mcc (`make && make x64 && make cuda && make desk-install
   DEST=~/.local/mcc-<rev>`), test nwc against it, push microc main and nwc main together, update README's tested rev.
+  Once it lands, after warmmain: `scripts/tunewarm.sh` on forlindesk2 (the priority nets tuned into /data/nwc-warm on
+  gpu1; tune picks are keyed by the mcc, so a bump leaves the warm cache untuned), then commit the src/tune_picks.inc it writes.
 - After integrating: delete merged branches and worktrees (local and origin), kill stale waiters on forlindesk2.
 - Time every integration step; the slow parts are compiling (thousands of kernels per net, per mode), not running.
 

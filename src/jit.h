@@ -126,6 +126,10 @@ typedef struct {
                                          NWC_CSP_PAIR pair-wise 4:8 (nt_sparse48p: e2m1 k128), on the sparse mma; the CONVW
                                          kernel compressing them */
     int qo;                           /* CONV forward form: its output slot a stored format (ST_*) its epilogue writes (lower.c fq) */
+    int64_t gpair;                    /* GEMM: its columns paired (lower.c find_gpairs): B's column n is the original's n / 2 + (n % 2) gpair,
+                                         a thread's even / odd accumulators (the loads epi / epi2 of oex) give the stored value oex at
+                                         column v2 = n / 2 of the gpair-wide output; 0: none */
+    int epi2;
     int oex;                          /* CONV forward form: the value it stores, an expression of its output (the load epi) at v10..v14
                                          (n, co, z, y, x) and of small or same-shaped buffers (lower.c find_epis); 0: the output itself */
     int q2, q2x;                      /* ... and a stored format of a function of that value (q2x: of the load epi, v10..v14), slot q2 + 1

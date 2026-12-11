@@ -717,7 +717,10 @@ static int nbr_near(const tnbr *a, int n, int fam, const double f[3])
    changes. A kernel the tune cache lacks takes its shipped pick untimed (the cache keeps it) when that is a plan of the
    kernel; the rest are searched. A cold run on such a device so costs about what an untuned one does and runs at the full
    search's speed. NWC_TUNE_SHIPPED=0: none taken (the script's own runs); NWC_TUNE_PICKS=file: each searched kernel's pick
-   appended there as the table's lines. Not under NWC_TUNE=cached (the gates) or fresh. ---- */
+   appended there as the table's lines. Under NWC_TUNE=cached (the gates, warm runs) taken too, the cache not written: the tune
+   cache is keyed by the compiler (a winner can be wrong under another: an own-SASS miscompile faulted one), so after each mcc
+   bump it is empty until scripts/tunewarm.sh refills it, and without them a cached run took every kernel's default (72 of
+   winding infer's 87 convs). Not under fresh. ---- */
 static int tune_cache_only(void), tune_fresh(void);
 static const char tune_picks_txt[] =
 #include "tune_picks.inc"
@@ -736,7 +739,7 @@ static const int *picks_find(char kind, uint64_t geom)
     static tpick *a;
     static int n = -1;
     const char *e = getenv("NWC_TUNE_SHIPPED");
-    if ((e && !strcmp(e, "0")) || tune_fresh() || tune_cache_only()) return nullptr;
+    if ((e && !strcmp(e, "0")) || tune_fresh()) return nullptr;
     if (n < 0) {
         n = 0;
         const uint64_t dev = dev_key();
@@ -809,20 +812,40 @@ static uint64_t gcand_hash(const gcfg *c, int nc)
    (a whole program's slots at once, unshared, were tens of GB for a ViT's step) */
 /* (-1: the device has no room for them (its free memory taken by the step's own arena or other processes): the kernel
    keeps its default schedule, untimed and not cached; the step runs, or fails at its own allocation) */
+enum { SCR_GUARD = 256, SCR_FILL = 0xa5 };
 static int scr_take(const jprog *p, void **scr, const int *sl, int ns)
 {
     for (int s = 0; s < ns; s++)
         if (!scr[sl[s]]) {
-            const size_t bytes = nwc_slot_bytes(&p->slot[sl[s]]) + 256;
+            const size_t bytes = nwc_slot_bytes(&p->slot[sl[s]]) + SCR_GUARD;
             if (cudaMalloc(&scr[sl[s]], bytes)) {
                 static int told;
                 cudaGetLastError(), scr[sl[s]] = nullptr;
                 if (!told++) fprintf(stderr, "nwc tune: no device memory for the tuner's scratch (%.1f MB): kernels keep their default schedules\n", bytes / 1e6);
                 return -1;
             }
-            ck(cudaMemset(scr[sl[s]], 0, bytes), "tune memset");
+            ck(cudaMemset(scr[sl[s]], 0, bytes - SCR_GUARD), "tune memset");
+            ck(cudaMemset((char *)scr[sl[s]] + bytes - SCR_GUARD, SCR_FILL, SCR_GUARD), "tune memset");
         }
     return 0;
+}
+/* the first of a kernel's slots whose guard (the SCR_GUARD bytes past its end) a candidate wrote, -1 none: a schedule that
+   writes out of bounds, never to be picked (a cached winner that did so would corrupt the step's neighbouring buffers) */
+static int scr_guard_hit(const jprog *p, void **scr, const int *sl, int ns)
+{
+    unsigned char g[SCR_GUARD];
+    for (int s = 0; s < ns; s++) {
+        if (!scr[sl[s]]) continue;
+        ck(cudaMemcpy(g, (char *)scr[sl[s]] + nwc_slot_bytes(&p->slot[sl[s]]), SCR_GUARD, cudaMemcpyDeviceToHost), "tune guard");
+        for (int j = 0; j < SCR_GUARD; j++)
+            if (g[j] != SCR_FILL) return s;
+    }
+    return -1;
+}
+static void scr_guard_reset(const jprog *p, void **scr, const int *sl, int ns)
+{
+    for (int s = 0; s < ns; s++)
+        if (scr[sl[s]]) ck(cudaMemset((char *)scr[sl[s]] + nwc_slot_bytes(&p->slot[sl[s]]), SCR_FILL, SCR_GUARD), "tune guard");
 }
 static void scr_drop(void **scr, const int *sl, int ns)
 {
@@ -898,10 +921,6 @@ static void tune(jprog *p, void **scratch)
                         cand[pick].split, cand[pick].aord, cand[pick].bord);
             continue;
         }
-        if (tune_cache_only()) {
-            p->k[i].untuned = 1;
-            continue;
-        }
         const int ao = op_ord(k, k->ga, 1, k->gm, 1), bo = op_ord(k, k->gbx, 2, k->gn, 0);
         uint64_t geom = 1469598103934665603ull;
         {
@@ -916,7 +935,11 @@ static void tune(jprog *p, void **scratch)
                 sc = c;
         if (sc >= 0) {   /* (a shipped pick: taken untimed) */
             p->cfg[i] = cand[sc], nwc_jt.nship++;
-            pick_cache(path, &sc, 1);
+            if (!tune_cache_only()) pick_cache(path, &sc, 1);
+            continue;
+        }
+        if (tune_cache_only()) {
+            p->k[i].untuned = 1;
             continue;
         }
         G = realloc(G, sizeof *G * (size_t)(ng + 1));
@@ -1440,7 +1463,9 @@ static void tune_prep(jprog *p, void **scratch, ctune *t)
         if (tv && !strcmp(tv, "2") && cudaDeviceSynchronize())
             fprintf(stderr, "nwc tune: conv kernel %d candidate %d [%s] (load) failed: %s\n", t->i, c, t->seen[c], cudaGetErrorString(cudaGetLastError())), exit(1);
     }
-    if (cudaDeviceSynchronize()) cudaGetLastError();
+    const cudaError_t e = cudaDeviceSynchronize();
+    if (e) nwc_fail("nwc tune: conv kernel %d: loading its candidates (a launch of one block each) failed: %s (NWC_TUNE_VERBOSE=2 names the candidate)", t->i,
+                    cudaGetErrorString(e));
 }
 /* its buffers freed, but those a and b use */
 static void tune_release(void **scratch, const ctune *t, const ctune *a, const ctune *b)
@@ -1548,17 +1573,17 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
                 continue;
             }
         }
-        if (tune_cache_only()) {
-            p->k[i].untuned = 1;
-            free(path);
-            continue;
-        }
         const uint64_t geom = nwc_conv_geom(k, 0);
         const int *sv = picks_find('c', geom);
         if (!sv) sv = picks_find('c', nwc_conv_geom(k, 1));   /* (tables from before: keyed with the extents) */
         if (sv && nwc_conv_variant(k, sv, sig, sizeof sig)) {   /* (a shipped pick: taken untimed) */
             memcpy(k->dv, sv, sizeof k->dv), nwc_jt.nship++;
-            pick_cache(path, sv, NWC_DV);
+            if (!tune_cache_only()) pick_cache(path, sv, NWC_DV);
+            free(path);
+            continue;
+        }
+        if (tune_cache_only()) {
+            p->k[i].untuned = 1;
             free(path);
             continue;
         }
@@ -1680,7 +1705,10 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
                 tune_prep(p, scratch, &T[nx]);
                 nwc_jt.tload += nwc_wall() - jq0;
             }
-            cudaEventSynchronize(ev[n]);
+            {
+                const cudaError_t e = cudaEventSynchronize(ev[n]);
+                if (e) nwc_fail("nwc tune: conv kernel %d round %d: a candidate failed: %s (NWC_TUNE_VERBOSE=2 names it)", t->i, t->round, cudaGetErrorString(e));
+            }
             for (int q = 0; q < n; q++) {
                 float ms = 0;
                 cudaEventElapsedTime(&ms, ev[q], ev[q + 1]);
@@ -1689,6 +1717,20 @@ static void tune_convs(jprog *p, void **scratch, const struct cudaDeviceProp *dp
             for (int c = 0; c < nc; c++)
                 if (t->tm[c] > 0 && t->tm[c] < tb) tb = t->tm[c];
         }
+        if (scr_guard_hit(p, scratch, t->sl, t->ns) >= 0)   /* (someone wrote past a buffer: each run alone to find who) */
+            for (int c = 0; c < nc; c++) {
+                if (!(t->tm[c] > 0)) continue;
+                scr_guard_reset(p, scratch, t->sl, t->ns);
+                __mcuda_launch(t->m[c], t->cn[c], t->grid[c], t->block[c], t->shm[c], nullptr, cargs(t, c));
+                const cudaError_t e = cudaDeviceSynchronize();
+                if (e) nwc_fail("nwc tune: conv kernel %d candidate %d [%s] failed: %s", t->i, c, t->seen[c], cudaGetErrorString(e));
+                const int h = scr_guard_hit(p, scratch, t->sl, t->ns);
+                if (h < 0) continue;
+                fprintf(stderr, "nwc tune: conv kernel %d candidate %d [%s] writes past its buffer %d (slot %d): dropped\n", t->i, c, t->seen[c], h, t->sl[h]);
+                t->tm[c] = 1e30;
+                if (!c) fprintf(stderr, "nwc tune: conv kernel %d: its DEFAULT schedule writes out of bounds (the step runs it untuned)\n", t->i);
+            }
+        scr_guard_reset(p, scratch, t->sl, t->ns);
         idle = wall();
         int pick = -1;
         double rbest = 1e30, t0c = 1e30;
@@ -2571,8 +2613,25 @@ static const char *kfname(int i)   /* "k<i>_f" likewise (conv_cu.c stats_fin) */
 static cudaStream_t gstream;
 static void htp(int);
 
+/* a direct conv's schedule (nwc_conv_variant's signature) and geometry, 0 for another kernel */
+static int conv_desc(const kern *k, char *sg, size_t n)
+{
+    if (k->kind != K_CONV || !nwc_conv_variant(k, k->dv, sg, n)) return 0;
+    const int64_t *d = k->dc;
+    const size_t l = strlen(sg);
+    snprintf(sg + l, n - l, " [wg %lld N %lld Ci %lld Co %lld in %lldx%lldx%lld out %lldx%lldx%lld k %lldx%lldx%lld pad %lld %lld %lld, msk %d qo %d q2 %d oex %d dmx %d]",
+             (long long)d[0], (long long)d[1], (long long)d[2], (long long)d[3], (long long)d[4], (long long)d[5], (long long)d[6], (long long)d[7], (long long)d[8],
+             (long long)d[9], (long long)d[10], (long long)d[11], (long long)d[12], (long long)d[13], (long long)d[14], (long long)d[15], k->msk, k->qo, k->q2, k->oex,
+             k->dmx);
+    return 1;
+}
 static void plan_gpu(jprog *p)
 {
+    if (getenv("NWC_CONV_PICKS"))   /* (debugging: each direct conv's schedule, tuned or default, as its kernels run) */
+        for (int i = 0; i < p->nk; i++) {
+            char sg[400];
+            if (conv_desc(&p->k[i], sg, sizeof sg)) fprintf(stderr, "nwc conv k%d%s: %s\n", i, p->k[i].untuned ? " (untuned)" : "", sg);
+        }
     p->plan = calloc((size_t)p->nk + 1, sizeof *p->plan);
     if (!p->plan) nwc_fail("out of memory");
     for (int i = 0; i < p->nk; i++) {
@@ -2697,9 +2756,12 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
         const int e2 = __mcuda_launch(p->kmod[i], l->fname, l->fgrid, l->fblock, 0, stream, args);
         if (e2) nwc_fail("launch %s: CUDA error %d (%s)", l->fname, e2, cudaGetErrorString((cudaError_t)e2));
     }
-    if (e)
-        nwc_fail("launch %s (kind %d): CUDA error %d (%s), grid %u %u %u, block %u %u %u, %zu bytes shared", l->name, p->k[i].kind, e, cudaGetErrorString((cudaError_t)e),
-                 l->grid[0], l->grid[1], l->grid[2], l->block[0], l->block[1], l->block[2], l->shm);
+    if (e) {
+        char sg[400] = "";
+        if (!conv_desc(&p->k[i], sg, sizeof sg)) sg[0] = 0;   /* (a conv's schedule and geometry: which one faulted) */
+        nwc_fail("launch %s (kernel %d, kind %d%s%s): CUDA error %d (%s), grid %u %u %u, block %u %u %u, %zu bytes shared", l->name, i, p->k[i].kind, sg[0] ? ", schedule " : "", sg,
+                 e, cudaGetErrorString((cudaError_t)e), l->grid[0], l->grid[1], l->grid[2], l->block[0], l->block[1], l->block[2], l->shm);
+    }
 }
 
 void nwc_gpu_plan(jprog *p)
