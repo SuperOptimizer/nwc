@@ -27,6 +27,7 @@
 #   smoke:NET       NET train 1 and infer 1 (examples/nets), exit 0, a result line, finite loss
 #   acc:winding     winding infer and a train step against their PyTorch references (WIND_REF, WIND_REFT, WIND_CKPT):
 #                   pts_r2's error, the loss's and the gradients' under ACC_MAXREL, ACC_LOSSREL, ACC_GRADREL
+#   acc:winding-untuned  the same untuned (NWC_TUNE=0 NWC_SEARCH=0): the tests' and a fresh cache's kernels
 # `job JOB SHARED=1`: the lock taken shared (intgate.sh runs jobs whose memory it knows side by side on one GPU); an agent's
 # own run under the lock (exclusive) still waits for them all
 #   cpu             scripts/lint.sh (gcc diagnostics, check only), then the suite on the CPU (MCUDA_BACKEND=cpu NWC_BACKEND=cpu)
@@ -67,14 +68,7 @@ prep)
     cd "$SRC" || { echo "RESULT FAIL no checkout at $SRC"; exit 1; }
     out=; [ "${NOBUILD:-0}" = 1 ] || out=$(make -s -j"$(nproc)" MCC="$NWC_MCC" all examples 2>&1)
     if [ $? -ne 0 ] || [ ! -x build/nwc ] || [ ! -x build/examples/nets/ufsm_tiny ]; then printf '%s\n' "$out" | grep -i -m5 error; echo "RESULT FAIL build"; exit 1; fi
-    mem=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i "${CUDA_VISIBLE_DEVICES:-0}" 2>/dev/null | head -1)
-    # (the pod image, ufsm-hostfs:mcc-<rev>: no glibc, so the driver's nvidia-smi does not run; microc's gpuinfo reads NVML:
-    # "nvml 0: NAME, memory 0.50 of 25.66 GB used, ...")
-    if [ -z "$mem" ]; then
-        # (10^9 bytes with two decimals, to MiB as nvidia-smi says it: x 0.9537)
-        mem=$(gpuinfo 2>/dev/null | sed -n "s/^nvml ${CUDA_VISIBLE_DEVICES:-0}:.* of \([0-9]*\)\.\([0-9][0-9]\) GB used.*/\1\2/p" | head -1)
-        [ -z "$mem" ] || mem=$((mem * 9537 / 1000))
-    fi
+    mem=$(sh scripts/gpumem.sh "${CUDA_VISIBLE_DEVICES:-0}" memory.total)   # (mcuda-smi: no NVML, no nvidia-smi)
     echo "RESULT OK built $(git rev-parse --short HEAD 2>/dev/null || cat .sha 2>/dev/null) gpumem ${mem:+$((mem / 1024))}"
     exit 0 ;;
 job) ;;
@@ -137,6 +131,28 @@ suite_check() {
 }
 
 gpu_env() { export MCUDA_BACKEND=gpu NWC_BACKEND=gpu; }
+# fixvram: a net job's memory budget fixed, so its plan does not depend on what else is on the GPU (unset, a step plans
+# for the memory free at the time: another process's 7 GB gave one A/B's arms different plans, and a miscompile that
+# showed in one of them only looked like nondeterminism, 2026-12-11). NWC_VRAM: a shared job's GB as set, else the
+# card's total less 1 GB (15104M on a 5060 Ti). That much must be free: the job waits up to GATE_MEMWAIT s (600) for a
+# process outside the lock to let it go, then fails naming them, rather than run a smaller plan. The suites (mode:*,
+# ref) keep the planner's own budget: their tests run 8 at a time and none comes near it
+fixvram() {
+    g=${CUDA_VISIBLE_DEVICES:-0}
+    if [ -z "${NWC_VRAM:-}" ]; then
+        t=$(sh scripts/gpumem.sh "$g" memory.total)
+        [ -n "$t" ] && [ "$t" -gt 2048 ] || { echo "RESULT FAIL gpu$g's total memory unknown (scripts/gpumem.sh): no fixed budget"; exit 0; }
+        export NWC_VRAM=$(( (t - 1024) / 256 * 256 ))M
+    fi
+    case $NWC_VRAM in *[Gg]) need=$(( ${NWC_VRAM%[Gg]} * 1024 )) ;; *[Mm]) need=${NWC_VRAM%[Mm]} ;; *) need=0 ;; esac
+    [ $SHARED = 1 ] && return 0   # (beside this run's other jobs: their sum is what the scheduler checked)
+    w0=$(date +%s)
+    while f=$(sh scripts/gpumem.sh "$g" memory.free); [ -n "$f" ] && [ "$f" -lt "$need" ]; do
+        [ $(( $(date +%s) - w0 )) -lt "${GATE_MEMWAIT:-600}" ] || { echo "RESULT FAIL gpu$g has $f MiB free under the lock, NWC_VRAM=$NWC_VRAM needs $need, for ${GATE_MEMWAIT:-600} s: held by $(sh scripts/gpumem.sh "$g" procs | tr -s ' \n' ' ' | cut -c1-300)"; exit 0; }
+        sleep 10
+    done
+    echo "intgate-host: NWC_VRAM=$NWC_VRAM (fixed; ${f:-?} MiB free)" >&2
+}
 
 case $JOB in
 mode:*)
@@ -159,7 +175,7 @@ cpu)
     MCUDA_BACKEND=cpu NWC_BACKEND=cpu NWC_TEST_J=${NWC_TEST_J_CPUHOST:-$(( ($(nproc) + 1) / 2 ))} timeout 3600 build/nwc test > "$O/t-cpu.log" 2>&1
     suite_check "$O/t-cpu.log" cpu ;;
 det)
-    gpu_env
+    gpu_env; fixvram
     export NWC_TUNE=cached NWC_SEARCH=cached   # (no tuning in the gate: cached picks, else the heuristic's)
     r=$(build/nwc test norm_repeat 2>&1 | tee "$O/norm_repeat.log" | grep -E '^[0-9]+ tests:')
     for i in 1 2; do NET_VERBOSE=1 build/examples/nets/ufsm_tiny train 6 2>&1 | tee "$O/train$i.log" | awk '$1 == "step" { printf "%s ", $NF }' > "$O/l$i"; done
@@ -171,6 +187,7 @@ det)
     [ $ok = 1 ] && echo "RESULT OK norm_repeat, ufsm_tiny train losses $(cat "$O/l1")equal, infer bitwise equal" || echo "RESULT FAIL $why" ;;
 nan:*)
     n=${JOB#nan:}
+    fixvram
     out=$(NWC_TUNE=cached NWC_SEARCH=cached sh scripts/nancheck.sh "$n" 2>&1); rc=$?
     printf '%s\n' "$out" > "$O/nancheck.log"
     [ $rc = 0 ] && echo "RESULT OK $(printf '%s\n' "$out" | tail -1)" || echo "RESULT FAIL $(printf '%s\n' "$out" | tail -2 | tr '\n' ' ')" ;;
@@ -181,6 +198,7 @@ smoke:*)
     for t in $TUNED; do [ "$t" = "$n" ] || [ "$t" = all ] && tuned=1; done
     if [ $tuned = 1 ]; then export NWC_TUNE=fresh; else export NWC_TUNE=cached NWC_SEARCH=cached; fi
     [ $SHARED = 1 ] && [ -z "${NWC_VRAM:-}" ] && export NWC_VRAM=${GB}G
+    fixvram
     res= ok=1
     for m in train infer; do
         t0=$(date +%s)
@@ -197,14 +215,20 @@ smoke:*)
         res="$res $m $((t1 - t0)) s step_ms ${ms:-?} $st;"
     done
     [ $ok = 1 ] && echo "RESULT OK$( [ $tuned = 1 ] && echo ' tuned'):$res" || echo "RESULT FAIL$( [ $tuned = 1 ] && echo ' tuned'):$res" ;;
-acc:winding)
-    # winding against its PyTorch reference, untuned (cached picks). Infer (ref32: ct and 4 sheets at 192^3): pts_r2's max
+acc:winding|acc:winding-untuned)
+    # winding against its PyTorch reference, with the cached picks (acc:winding: as a net runs after its first time) or
+    # none (acc:winding-untuned: NWC_TUNE=0 NWC_SEARCH=0, what the tests and a fresh cache get; a031 found it drifting,
+    # 2.8e-2 to 1.4e-1, 2026-12-11). Infer (ref32: ct and 4 sheets at 192^3): pts_r2's max
     # error relative to its max under ACC_MAXREL (3e-2); good builds give 1.56e-2 on every mcc tried (rms rel 2.4e-3), and
     # mcc 0e9abf8's miscompile 1.60e-1 when every other job passed. Train (refcpu, one step against f32 torch on the CPU):
     # the loss's relative error under ACC_LOSSREL (3e-2; good 9.9e-3) and every probed gradient's rms rel under
     # ACC_GRADREL (0.3; good at most 0.13)
     gpu_env
-    export NWC_TUNE=cached NWC_SEARCH=cached
+    # (untuned, at the budget a950 found it miscompiles in, 7936M, ACC_VRAM: at 15104M the same build passed - a plan,
+    # not chance, 2026-12-11)
+    [ "$JOB" = acc:winding-untuned ] && [ -z "${NWC_VRAM:-}" ] && export NWC_VRAM=${ACC_VRAM:-7936M}
+    fixvram
+    if [ "$JOB" = acc:winding-untuned ]; then export NWC_TUNE=0 NWC_SEARCH=0; else export NWC_TUNE=cached NWC_SEARCH=cached; fi
     D=${WIND_REF:-/data/winding-nwc/ref32} DT=${WIND_REFT:-/data/winding-nwc/refcpu} CK=${WIND_CKPT:-/data/hfmodels/winding_surface_model/atlas.pt}
     [ -r "$D/pts_r2.f32" ] && [ -r "$DT/train_loss.f32" ] && [ -r "$CK" ] || { echo "RESULT FAIL no reference here ($D, $DT, $CK)"; exit 0; }
     num() { echo "$1" | grep -qE '^[0-9.]+(e[-+]?[0-9]+)?$' && awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 <= b + 0) }'; }   # (awk takes "nan" for 0)
@@ -222,8 +246,8 @@ acc:winding)
     [ -z "$lr" ] || num "$lr" "${ACC_LOSSREL:-3e-2}" || why="$why train loss rel $lr over ${ACC_LOSSREL:-3e-2};"
     [ -z "$lr" ] || num "${gw%% *}" "${ACC_GRADREL:-0.3}" || why="$why train ${gw#* } rms rel ${gw%% *} over ${ACC_GRADREL:-0.3};"
     w="infer $((t1 - t0)) s, train $(( $(date +%s) - t1 )) s"
-    [ -z "$why" ] && echo "RESULT OK infer pts_r2 rel $rel, train loss rel $lr, worst grad rms rel ${gw%% *} ($w)" ||
-        echo "RESULT FAIL $why a miscompile? ($w)" ;;
+    [ -z "$why" ] && echo "RESULT OK infer pts_r2 rel $rel, train loss rel $lr, worst grad rms rel ${gw%% *} ($w, NWC_VRAM=$NWC_VRAM)" ||
+        echo "RESULT FAIL $why a miscompile? ($w, NWC_VRAM=$NWC_VRAM)" ;;
 microc)
     [ -n "${MICROC:-}" ] && [ -d "$MICROC" ] || { echo "RESULT FAIL MICROC unset"; exit 1; }
     # (CUDA_VISIBLE_DEVICES unset: the cpu host's empty value hides mcuda's CPU device too, and tc5 runs on it; half the

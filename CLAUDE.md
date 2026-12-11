@@ -36,6 +36,8 @@ net in examples/nets/.
   (`-n` prints the plan). `--land`: when the gate passes, the queue pushes the commit to main itself (merged onto a main
   that moved, unless that touched the same files: then gated again) and warms the cache; don't push it yourself. A job needing more GPU memory than every GPU of the gate has (dinovol_vit's train: 24 GB) is
   skipped and listed as such, not failed; no -x needed.
+- One branch per submission: batch your finished changes, never queue a branch another queued one contains, and keep
+  a microc change and its nwc side in one mcc bump (docs/integration.md).
 - Hosts are flock'd by the gate; never start a second runner on the same GPU (duplicate runners caused false OOMs).
 - **forlindesk2's gpu0 is the gates'** (the gate queue, scripts/gateq.sh: intgate.sh on local hosts queues itself; gates run
   on gpu0 + pods, /data/nwc-gateq/gpus and pods). Your own GPU runs: `sh scripts/gpurun.sh CMD...` on gpu1 (compiles

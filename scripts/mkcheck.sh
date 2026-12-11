@@ -11,10 +11,13 @@ set -u
 MCC=${1:-${NWC_MCC:-$HOME/.local/mcc/mcc}}
 here=$(cd "$(dirname "$0")/.." && pwd)
 [ -f "$here/build/.build-id" ] || { echo "mkcheck: no build/.build-id: build first (make all examples)"; exit 1; }
-T=$(mktemp -d "${TMPDIR:-/tmp}/mkcheck.XXXXXX") || exit 1
+# (in the checkout, so that its hard links stay on one file system: the gate's checkout is on /data, /tmp is another -
+# "Invalid cross-device link" failed every gate's cpu job; a copy where links fail all the same)
+T=$(mktemp -d "$here/.mkcheck.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT
 for d in Makefile include src lib examples third_party frozen build; do
-    [ -e "$here/$d" ] && cp -al "$here/$d" "$T/$d"
+    [ -e "$here/$d" ] || continue
+    cp -al "$here/$d" "$T/$d" 2>/dev/null || { rm -rf "${T:?}/$d"; cp -a "$here/$d" "$T/$d"; } || { echo "mkcheck: cannot copy $d"; exit 1; }
 done
 cd "$T" || exit 1
 bad=0
