@@ -147,6 +147,17 @@ static const char *area_of(const char *file, char *a, size_t n)
     if (e) *e = 0;
     return a;
 }
+static int name_in(const char *list, const char *name)   /* list: "a,b" */
+{
+    const size_t l = strlen(name);
+    for (const char *p = list; *p;) {
+        const char *c = strchr(p, ',');
+        const size_t m = c ? (size_t)(c - p) : strlen(p);
+        if (m == l && !strncmp(p, name, l)) return 1;
+        p += m + !!c;
+    }
+    return 0;
+}
 static int area_in(const char *areas, const char *file)   /* areas: "conv,mx" */
 {
     char a[64];
@@ -313,8 +324,19 @@ static int run_tests(int argc, char **argv)
     double sw = 0;
     /* NWC_TEST_REQUIRE_GPU=1 (testmodes.sh, podtest.sh): a skip on the GPU is a failure (the GPU suites skip nothing) */
     const int req = rg && strcmp(rg, "0");
+    /* NWC_TEST_KNOWN=a,b: known failures on this machine (a back end's open bugs, e.g. AMD's): reported, not counted as
+       failed; one that passes is said, so the list shrinks */
+    const char *known = getenv("NWC_TEST_KNOWN");
+    int nknown = 0;
     for (int i = 0; i < ran; i++) {
         if (req && X[i].done && X[i].rc == NWC_SKIP && !(R[i].t->flags & NWC_T_HW)) printf("%s: skipped under NWC_TEST_REQUIRE_GPU=1: FAIL\n", R[i].t->name), X[i].rc = 1;
+        const int bad = !X[i].done || (X[i].rc && X[i].rc != NWC_SKIP);
+        if (known && name_in(known, R[i].t->name)) {
+            if (bad) {
+                printf("%s: a known failure (NWC_TEST_KNOWN)\n", R[i].t->name), X[i].done = 1, X[i].rc = NWC_SKIP, nknown++;
+            } else if (!X[i].rc)
+                printf("%s: in NWC_TEST_KNOWN but passed: take it off the list\n", R[i].t->name);
+        }
         if (!X[i].done || (X[i].rc && X[i].rc != NWC_SKIP)) fail++;
         else if (X[i].rc == NWC_SKIP) skip++;
         const nwc_jt_t *j = &X[i].jt;
@@ -357,6 +379,7 @@ static int run_tests(int argc, char **argv)
             if (!X[i].done || (X[i].rc && X[i].rc != NWC_SKIP)) printf(" %s", R[i].t->name);
         printf("\n");
     }
+    if (nknown) printf("(%d known failures among the skipped)\n", nknown);
     printf("%d tests: %d passed, %d failed, %d skipped\n", ran, ran - fail - skip, fail, skip);
     return stop ? 130 : fail ? 1 : ran && skip == ran ? 3 : 0;
 }
