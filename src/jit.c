@@ -43,9 +43,9 @@ double nwc_wall(void)
 static void jt_dump(void)
 {
     const nwc_jt_t *j = &nwc_jt;
-    fprintf(stderr, "nwc jit times: mcc %.1f s (%ld runs, %ld cached) | precompile (ptxas) %.1f s (%ld modules, %ld kernels) | gemm tune %.1f s (%ld kernels, launches %.1f s / %ld) | "
+    fprintf(stderr, "nwc jit times: mcc %.1f s (%ld runs, %ld cached) | precompile (ptxas) %.1f s (%ld modules, %ld kernels) | gemm tune %.1f s (%ld kernels, mcc %.1f s, SASS %.1f s, launches %.1f s / %ld) | "
             "conv tune %.1f s (%ld kernels, %ld rounds, launches %.1f s / %ld, loads %.1f s, warm-ups %ld) | shipped picks %ld | search %.1f s | builds %ld, %.1f s | first runs %.1f s\n",
-            j->mcc, j->nmcc, j->nccache, j->pre, j->npre, j->nprek, j->tgemm, j->ngemm, j->tgl, j->ngl, j->tconv, j->nconv, j->nrounds, j->tcl, j->ncl, j->tload, j->nwarm, j->nship, j->srch, j->nbuild, j->build, j->first);
+            j->mcc, j->nmcc, j->nccache, j->pre, j->npre, j->nprek, j->tgemm, j->ngemm, j->tgcc, j->tgpre, j->tgl, j->ngl, j->tconv, j->nconv, j->nrounds, j->tcl, j->ncl, j->tload, j->nwarm, j->nship, j->srch, j->nbuild, j->build, j->first);
 }
 /* A worker (NWC_PRECOMPILE_WORKER): its context made at once (while the parent still runs mcc), then work from stdin, a
    record a kernel ("item items path", PRE_REC bytes: written whole, read whole), and a byte down stdout for each done. */
@@ -973,9 +973,12 @@ static void tune(jprog *p, void **scratch)
         }
         for (int q = 0; q < nl; q++) cached &= nwc_cc_cached(srcs[q], 1);
         if (!cached) pool_open();
+        const double tc0 = nwc_wall();
         char **paths = nwc_cc_many(srcs, nl, 1);
+        const double tc1 = nwc_wall();
         for (int q = 0; q < nl; q++) mods[q] = ptx_module(paths[q]), free(srcs[q]);
         cu_precompile_many(paths, mods, nl, nkern);
+        nwc_jt.tgcc += tc1 - tc0, nwc_jt.tgpre += nwc_wall() - tc1;
         for (int q = 0; q < nl; q++) free(paths[q]);
         free(paths);
         const double jl0 = nwc_wall();
