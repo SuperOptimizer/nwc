@@ -7,6 +7,7 @@
    Time: kernel i runs at T(i) = 1000 i + 500; what is inserted before kernel i (recomputations, uploads) runs in
    (1000 i, 1000 i + 500), what is inserted after it (downloads) at 1000 i + 501. A buffer lives from its first to its last
    use, inclusive; the GPU's inputs (uploaded before the step) from the start, outputs to the end. */
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -108,7 +109,10 @@ static void require(const pctx *c, sv *v, int s, double t, int depth)
     if (!c->inarena[s] || c->pinned[s] || depth > 64) return;
     sv *q = &v[s];
     if (t >= q->s0 && t <= q->e0) return;
-    if (q->mode && t >= q->s1 && t <= q->e1) return;
+    /* (live from s1 means made at s1: a reader at s1 itself, a recompute's copy at the same T(cut) - 100, ran before it - the
+       ops' order at one time puts kernels and copies before uploads, and copies by slot. The full winding net's mx4 training at
+       192^3 on 16 GB read an offloaded f32 tensor one kernel before its upload, random host bytes: NaN from step 1) */
+    if (q->mode && t > q->s1 && t <= q->e1) return;
     if (q->mode && t - 1 < q->s1 && t - 1 > q->e0) {
         q->s1 = t - 1;
         if (q->mode == PM_RE)
@@ -422,6 +426,32 @@ static void rewrite(pctx *c, sv *v)
         p->xfi[i] = j;
     }
     p->xfi[nkn + 1] = nxf;
+    /* every kernel reading a second version reads it made: by a kernel before it (or itself: a copy, its partials) or uploaded */
+    {
+        int *fw = malloc((size_t)(ns + nv + np + 1) * sizeof *fw);
+        for (int s = ns; s < ns + nv + np; s++) fw[s] = INT_MAX;
+        for (int j = 0; j < nxf; j++)
+            if (xf[j].dir && xf[j].at < fw[xf[j].slot]) fw[xf[j].slot] = xf[j].at;
+        for (int i = nkn - 1; i >= 0; i--) {
+            const kern *k = &nk2[i];
+            const int w[4] = {k->out, k->part - 1, k->wpart - 1, k->shs1 - 1};
+            for (int j = 0; j < 4; j++)
+                if (w[j] >= ns && i < fw[w[j]]) fw[w[j]] = i;
+            for (int j = 0; j < k->nxo; j++)
+                if (k->xo[j] >= ns && i < fw[k->xo[j]]) fw[k->xo[j]] = i;
+            for (int j = 0; j < k->nst; j++)
+                if (k->sts[j] >= ns && i < fw[k->sts[j]]) fw[k->sts[j]] = i;
+        }
+        for (int i = 0; i < nkn; i++) {
+            int sl[256];
+            const int n = nwc_kslots(p, &nk2[i], sl);
+            for (int j = 0; j < n; j++)
+                if (sl[j] >= ns && fw[sl[j]] > i)
+                    nwc_fail("plan: kernel %d (kind %d) reads slot %d's second version before %s", i, (int)nk2[i].kind, sl[j],
+                             fw[sl[j]] == INT_MAX ? "anything makes it" : "it is made");
+        }
+        free(fw);
+    }
     /* offsets: the versions' live ranges in the new order */
     item *it = calloc((size_t)(ns + nv + np + 1), sizeof *it);
     for (int s = 0; s < ns; s++) {
@@ -570,6 +600,39 @@ static void mem_report(const pctx *c, const sv *v, const char *what, size_t aren
                 strcpy(t, gname[a]), strcpy(gname[a], gname[b2]), strcpy(gname[b2], t), gby[a] = gby[b2], gby[b2] = x;
             }
     for (int a = 0; a < ng && a < 16; a++) fprintf(stderr, "nwc mem   stashed in %-60s %9.1f MB\n", gname[a], gby[a] / 1e6);
+    /* by the writer's net op, its shape and module (what a storage rule would take: a ViT's tensors are no precision sites) */
+    enum { NO = 256 };
+    char (*oname)[160] = calloc(NO, sizeof *oname);
+    double *oby = calloc(NO, sizeof *oby);
+    int *on = calloc(NO, sizeof *on), no = 0;
+    for (int j = 0; j < nst; j++) {
+        const int s = st[j], w = c->writer[s];
+        const char *op = w >= 0 && p->k[w].lop ? p->k[w].lop : "?", *at = strstr(op, " of ");
+        if (!at) at = strstr(op, " near ");
+        char g[96] = "?", o[160];
+        if (at) {
+            const char *m = strchr(at + 1, ' ') + 1;
+            int n = 0, dots = 0;
+            while (m[n] && m[n] != ' ' && n < 95 && !(m[n] == '.' && ++dots == 4)) n++;
+            memcpy(g, m, (size_t)n), g[n] = 0;
+        }
+        const int lo = at ? (int)(at - op) : (int)strlen(op);
+        snprintf(o, sizeof o, "%.*s %s %s", lo < 70 ? lo : 70, op, p->slot[s].dt == NT_F32 ? "f32" : "low", g);
+        int oi = 0;
+        while (oi < no && strcmp(oname[oi], o)) oi++;
+        if (oi == no && no < NO) strcpy(oname[no++], o);
+        if (oi < NO) oby[oi] += (double)c->bytes[s], on[oi]++;
+    }
+    for (int a = 0; a < no && a < 24; a++) {
+        int b = a;
+        for (int x = a + 1; x < no; x++) b = oby[x] > oby[b] ? x : b;
+        char t[160];
+        const double y = oby[a];
+        const int z = on[a];
+        strcpy(t, oname[a]), strcpy(oname[a], oname[b]), strcpy(oname[b], t), oby[a] = oby[b], oby[b] = y, on[a] = on[b], on[b] = z;
+        fprintf(stderr, "nwc mem   stashed op %-110s %9.1f MB %4d\n", oname[a], oby[a] / 1e6, on[a]);
+    }
+    free(oname), free(oby), free(on);
     free(ws), free(optk), free(root), free(E), free(st);
 }
 

@@ -340,7 +340,8 @@ int nwc_gpu_smem(void);
 enum { BK_REF, BK_CPU, BK_GPU };
 int nwc_backend(void);
 int nwc_backend_default(void);
-extern int nwc_plan_last_rp, nwc_plan_last_rpg;   /* the last plan's recomputes given partials of their own, of them GEMMs (plan.c re_part; tests) */
+extern int nwc_plan_last_rp, nwc_plan_last_rpg;
+extern int nwc_gemm_bf16_last;   /* lower.c gemm_bf16_store: the last lowering's tensors stored bf16 for bf16 GEMMs */   /* the last plan's recomputes given partials of their own, of them GEMMs (plan.c re_part; tests) */
 extern int nwc_plan_hf_remaps;   /* hfused kernels whose buffers a plan remapped, since the start (plan.c; tests) */
 extern int nwc_plan_last_bd;   /* the last plan's recomputed data-gradient convs (plan.c; tests) */   /* NWC_BACKEND, else gpu when there is one, else cpu */
 void nwc_set_backend(int);
@@ -368,6 +369,10 @@ float *nwc_param_host(nt_node *p);         /* a parameter's host copy, current *
 void nwc_param_host_written(nt_node *p);   /* ... written: every other copy is stale */
 void nwc_sync_val(nt_node *p);        /* a parameter's double value current (for the reference) */
 void nwc_param_dirty_val(nt_node *p); /* the double value was written: every other copy is stale */
+void nwc_param_fill(nt_node *p);      /* a parameter's initialisation (nt_init_*: made when first read) made in its double value */
+void nwc_param_fill_all(void);        /* ... of every parameter */
+void nwc_param_take(nt_node *p, float *h); /* h (malloc'd, numel floats) is the parameter's value from now: its host copy, the double
+                                              value made from it when read (nwc_sync_val) */
 void nwc_jit_free_node(nt_node *);
 /* input buffers: reused across steps (no page faults each step), page-locked under the GPU backend (fast uploads) */
 void *nwc_raw_alloc(size_t bytes);

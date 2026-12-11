@@ -58,6 +58,9 @@ typedef struct nt_node {
     const char *name;
     uint64_t id;              /* creation order within its lifetime: a topological order of the graph */
     double *val;              /* the reference value (realised), numel doubles; persistent for PARAM */
+    int pinit;                /* PARAM: an initialisation not yet made in val (graph.c nwc_param_fill): 1 normal, 2 uniform */
+    double pin_a, pin_b;      /* ... its std (normal) or its range (uniform) */
+    uint64_t pin_seed;
     struct nt_node *pnext;    /* the list of persistent nodes */
     struct nt_node *gacc;     /* grad.c: the gradient being summed (null outside nt_grad) */
     int gneed;                /* grad.c: 1 when the node depends on a tensor a gradient is asked for */
