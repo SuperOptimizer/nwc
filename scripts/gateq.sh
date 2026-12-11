@@ -81,9 +81,9 @@ submit() {
     REPO=$(cd "$REPO" && pwd) || exit 2
     case $SHA in
     HEAD*|@*) FULL=$(git -C "$REPO" rev-parse -q --verify "$SHA^{commit}") ;;
-    *[!0-9a-f]*) git -C "$REPO" fetch -q origin "$SHA" && FULL=$(git -C "$REPO" rev-parse FETCH_HEAD) ;;
+    *[!0-9a-f]*) timeout 120 git -C "$REPO" fetch -q origin "$SHA" && FULL=$(git -C "$REPO" rev-parse FETCH_HEAD) ;;
     *) FULL=$(git -C "$REPO" rev-parse -q --verify "$SHA^{commit}" 2>/dev/null) ||
-           { git -C "$REPO" fetch -q origin "$SHA" 2>/dev/null; FULL=$(git -C "$REPO" rev-parse -q --verify "$SHA^{commit}"); } ;;
+           { timeout 120 git -C "$REPO" fetch -q origin "$SHA" 2>/dev/null; FULL=$(git -C "$REPO" rev-parse -q --verify "$SHA^{commit}"); } ;;
     esac
     [ -n "${FULL:-}" ] || { echo "intgate: no commit $SHA in $REPO" >&2; exit 2; }
     MCC=$(readlink -f "$MCC")
@@ -146,9 +146,9 @@ gate() {   # ID...: gate them as one, bisecting a failure
     # refused the next full gate its pods)
     case " $a " in *" -j "*) np=0 ;; esac
     case " $h " in *" gpu"*) while [ "$np" -gt 0 ]; do h="$h pod:auto" np=$((np - 1)); done ;; esac
-    git -C "$QR" fetch -q origin main || { log "fetch of main failed"; for i in "$@"; do verdict "$i" FAIL "the gate queue could not fetch origin/main"; done; return; }
+    timeout 300 git -C "$QR" fetch -q origin main || { log "fetch of main failed"; for i in "$@"; do verdict "$i" FAIL "the gate queue could not fetch origin/main"; done; return; }
     base=$(git -C "$QR" rev-parse FETCH_HEAD)
-    for i in "$@"; do git -C "$QR" fetch -q "$(field repo "$i")" "$(field sha "$i")" || verdict "$i" FAIL "the gate queue could not fetch $(field sha "$i") from $(field repo "$i")"; done
+    for i in "$@"; do timeout 300 git -C "$QR" fetch -q "$(field repo "$i")" "$(field sha "$i")" || verdict "$i" FAIL "the gate queue could not fetch $(field sha "$i") from $(field repo "$i")"; done
     set -- $(for i in "$@"; do [ -f "$Q/req/$i" ] && echo "$i"; done)
     [ $# -gt 0 ] || return 0
     git -C "$QR" reset -q --hard && git -C "$QR" clean -qfdx
@@ -170,7 +170,7 @@ gate() {   # ID...: gate them as one, bisecting a failure
     # (pods fetch the commit from GitHub: it goes up as gateq/<sha> - a batch's merge, or a commit only its requester's
     # checkout had - and the ref is deleted when the gate is done)
     pushed=
-    case " $h " in *" pod:"*) git -C "$QR" push -q "${GATEQ_PUSH:-git@github.com:SuperOptimizer/nwc.git}" "$M:refs/heads/gateq/$(echo "$M" | cut -c1-12)" 2>/dev/null &&
+    case " $h " in *" pod:"*) timeout 120 git -C "$QR" push -q "${GATEQ_PUSH:-git@github.com:SuperOptimizer/nwc.git}" "$M:refs/heads/gateq/$(echo "$M" | cut -c1-12)" 2>/dev/null &&
         pushed=gateq/$(echo "$M" | cut -c1-12) || log "could not push $M to GitHub: its pods will fail prep" ;; esac
     if grep -q "^$(git -C "$QR" rev-parse "$M^{tree}") " "$WARMG" 2>/dev/null; then
         log "$what: its tree passed a full gate already"
@@ -187,7 +187,7 @@ gate() {   # ID...: gate them as one, bisecting a failure
         sleep 10
     done
     wait $p; rc=$?
-    [ -n "${pushed:-}" ] && git -C "$QR" push -q "${GATEQ_PUSH:-git@github.com:SuperOptimizer/nwc.git}" ":refs/heads/$pushed" 2>/dev/null; pushed=
+    [ -n "${pushed:-}" ] && timeout 120 git -C "$QR" push -q "${GATEQ_PUSH:-git@github.com:SuperOptimizer/nwc.git}" ":refs/heads/$pushed" 2>/dev/null; pushed=
     reserve
     for i in "$@"; do rm -f "$Q/run/$i"; done
     log "$what: exit $rc"
@@ -249,8 +249,12 @@ gkey() { parse "$1"; echo "$P_MCC$P_REST :: $(field hosts "$1")"; }
 mccmain() {
     ONMAIN= MMAIN= bt=0
     QM=$Q/microc
-    [ -d "$QM/.git" ] || git clone -q --filter=blob:none "${MICROC_REPO:-https://github.com/SuperOptimizer/microc}" "$QM" 2>/dev/null || return 0
-    git -C "$QM" fetch -q origin main 2>/dev/null || return 0
+    if [ -n "${LISTONLY:-}" ]; then   # (list: no network, no locks; the runner's last fetch)
+        [ -f "$QM/.git/FETCH_HEAD" ] || return 0
+    else
+        [ -d "$QM/.git" ] || timeout 300 git clone -q --filter=blob:none "${MICROC_REPO:-https://github.com/SuperOptimizer/microc}" "$QM" 2>/dev/null || return 0
+        timeout 120 git -C "$QM" fetch -q origin main 2>/dev/null || return 0
+    fi
     for m in $(for i in $(ls "$Q/req"); do set -- $(field args "$i"); while [ $# -gt 0 ]; do [ "$1" = -m ] && echo "$2"; shift; done; done | sort -u); do
         r=$(cat "$(dirname "$m")/VERSION" 2>/dev/null) || continue
         git -C "$QM" merge-base --is-ancestor "$r" FETCH_HEAD 2>/dev/null || continue
@@ -288,7 +292,7 @@ run() {
     case $0 in "$Q"/intgate-queue-*.sh) trap 'unreserve; rm -f "$0"' EXIT ;; *) trap unreserve EXIT ;; esac
     exec 9> "$Q/runner.lock"
     flock -n 9 || exit 0
-    [ -d "$QR/.git" ] || git clone -q "${NWC_REPO:-https://github.com/SuperOptimizer/nwc}" "$QR" || { log "no clone at $QR"; exit 1; }
+    [ -d "$QR/.git" ] || timeout 900 git clone -q "${NWC_REPO:-https://github.com/SuperOptimizer/nwc}" "$QR" || { log "no clone at $QR"; exit 1; }
     log "runner $$"
     reserve
     while :; do
@@ -296,7 +300,7 @@ run() {
         first=$(ls "$Q/req" | sort | head -1)
         [ -n "$first" ] || break
         # (main's gateq.sh, when it changed: a runner busy for hours would otherwise keep its own old code)
-        if [ "${GATEQ_PIN:-0}" != 1 ] && git -C "$QR" fetch -q origin main 2>/dev/null && git -C "$QR" show FETCH_HEAD:scripts/gateq.sh > "$Q/runner-next.sh" 2>/dev/null &&
+        if [ "${GATEQ_PIN:-0}" != 1 ] && timeout 120 git -C "$QR" fetch -q origin main 2>/dev/null && git -C "$QR" show FETCH_HEAD:scripts/gateq.sh > "$Q/runner-next.sh" 2>/dev/null &&
             [ -s "$Q/runner-next.sh" ] && ! cmp -s "$0" "$Q/runner-next.sh"; then
             mv "$Q/runner-next.sh" "$Q/intgate-queue-$$-$(date +%s).sh"; log "runner $$: main's gateq.sh changed: restarting with it"
             trap - EXIT; case $0 in "$Q"/intgate-queue-*.sh) rm -f "$0" ;; esac
@@ -307,7 +311,8 @@ run() {
     log "runner $$: queue empty"
 }
 
-list() {
+list() {   # (read-only and never blocking: no fetch, no lock)
+    LISTONLY=1
     mccmain
     for i in $(ls "$Q/req" 2>/dev/null | sort); do
         s=$(field sha "$i" | cut -c1-8)
