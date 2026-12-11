@@ -2188,6 +2188,7 @@ static void find_epis(lw *L, int *mat, int nr, nt_node *const *roots)
 {
     const char *e = getenv("NWC_NO_EPI"), *gm = getenv("NWC_GEMM");
     L->ep = calloc((size_t)L->g.n, sizeof *L->ep);
+    const int lg = getenv("NWC_GPAIR_LOG") != nullptr;   /* (debugging: each candidate and why it was or was not paired) */
     if (L->p->backend != BK_GPU || (e && strcmp(e, "0")) || !gm || strcmp(gm, "bf16")) return;
     for (int i = 0; i < L->g.n; i++) {
         nt_node *z = L->g.list[i];
@@ -2235,7 +2236,7 @@ static int gp_walk(const lw *L, const int *mat, const nt_node *t, const nt_node 
     const int i = t->lix - 1;
     const int R = z->rank;
     if (t != z && (mat[i] || is_leaf(t))) {
-        if (nwc_numel(t) * 8 < n && off == 0) return 0;   /* (small: a bias, read through any index) */
+        if (nwc_numel(t) * 8 < n) return 0;   /* (small: a bias, read through any index, the slices' offsets included) */
         if (is_leaf(t) || t->op != OP_MATMUL || t->rank != R || t->shape[R - 1] != 2 * H || (off != 0 && off != H) || (*y && *y != t)) return -1;
         for (int d = 0; d < R - 1; d++)
             if (t->shape[d] != z->shape[d]) return -1;
@@ -2243,7 +2244,7 @@ static int gp_walk(const lw *L, const int *mat, const nt_node *t, const nt_node 
         return 0;
     }
     if (t != z) seen[(*ns)++] = t;
-    if (t->op == OP_EXPAND || t->op == OP_RESHAPE) return nwc_numel(t->in[0]) * 8 < n && off == 0 ? 0 : -1;
+    if (t->op == OP_EXPAND || t->op == OP_RESHAPE) return nwc_numel(t->in[0]) * 8 < n ? 0 : -1;
     if (t->op == OP_SLICE) {
         if (t->rank != R || off) return -1;
         for (int d = 0; d < R - 1; d++)
@@ -2261,6 +2262,7 @@ static void find_gpairs(lw *L, int *mat, int nr, nt_node *const *roots)
     const char *e = getenv("NWC_NO_GPAIR"), *gm = getenv("NWC_GEMM");
     const int n = L->g.n;
     L->gp = calloc((size_t)n, sizeof *L->gp);
+    const int lg = getenv("NWC_GPAIR_LOG") != nullptr;   /* (debugging: each candidate and why it was or was not paired) */
     if (L->p->backend != BK_GPU || (e && strcmp(e, "0")) || !gm || strcmp(gm, "bf16")) return;
     for (int i = 0; i < n; i++) {
         nt_node *z = L->g.list[i];
@@ -2272,7 +2274,9 @@ static void find_gpairs(lw *L, int *mat, int nr, nt_node *const *roots)
         const nt_node *seen[64];
         int ns = 0, halves = 0;
         nt_node *y = nullptr;
-        if (H < 8 || H % 2 || gp_walk(L, mat, z, z, nwc_numel(z), 0, H, &y, &halves, seen, &ns, 0) < 0 || !y || halves != 3) continue;
+        const int w = H < 8 || H % 2 ? -2 : gp_walk(L, mat, z, z, nwc_numel(z), 0, H, &y, &halves, seen, &ns, 0);
+        if (lg && H >= 64 && w > -2) fprintf(stderr, "nwc gpair: node %d (op %d, last axis %lld): walk %d, GEMM %d, halves %d\n", i, z->op, (long long)H, w, y ? y->lix - 1 : -1, halves);
+        if (w < 0 || !y || halves != 3) continue;
         const int c = y->lix - 1;
         /* (gemm_kernel's GEMM, not folded along n - A broadcast over the batch - nor symmetric; plain bf16, not block-scaled) */
         int ok = !L->absorb[c] && !L->ep[c] && y->dt == NT_F32 && !y->a[0] && !(y->a[4] > 0) && !getenv("NWC_NO_GEMM") && !getenv("NWC_GEMM_MX") &&
@@ -2290,6 +2294,7 @@ static void find_gpairs(lw *L, int *mat, int nr, nt_node *const *roots)
                 for (int s = 0; s < ns && ok; s++) ok = u->in[k] != seen[s];
             }
         }
+        if (lg) fprintf(stderr, "nwc gpair: node %d of GEMM %d (%lld x %lld): %s\n", i, c, (long long)nwc_numel(y) / y->shape[R - 1], (long long)y->shape[R - 1], ok ? "paired" : "not eligible");
         if (!ok) continue;
         L->gp[i] = c + 1, mat[c] = 0;
     }

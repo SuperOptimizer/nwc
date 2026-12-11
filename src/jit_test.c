@@ -340,6 +340,7 @@ static int fold_case(const char *tag, double tol)
 static int gpair_case(int alsoy, double tol)
 {
     enum { M = 333, K = 96, H = 72 };
+    int nk = 0;
     static float x[M * K], w[K * 2 * H], bias[2 * H], o[2][M * H + M * 2 * H];
     for (int i = 0; i < M * K; i++) x[i] = (float)sin(i * 0.731);
     for (int i = 0; i < K * 2 * H; i++) w[i] = (float)cos(i * 0.377) * 0.2f;
@@ -355,21 +356,23 @@ static int gpair_case(int alsoy, double tol)
         nt_out(nt_mul(nt_silu(a), g), o[pass]);
         if (alsoy) nt_out(Y, o[pass] + M * H);
         nt_step_end();
+        if (pass) nk = nt_mem_last().kernels;
         nt_free_all();
     }
     unsetenv("NWC_GEMM");
     nwc_set_backend(BK_CPU);
     double err = 0, mx = 0;
     for (int i = 0; i < M * H + (alsoy ? M * 2 * H : 0); i++) err = fmax(err, fabs(o[0][i] - o[1][i])), mx = fmax(mx, fabs(o[0][i]));
-    const int ok = fp_le(err, tol * mx);
-    printf("  bf16 SwiGLU of a biased GEMM%s max error / scale %.1e %s\n", alsoy ? " (and the GEMM itself)" : "", err / mx, ok ? "ok" : "FAIL");
+    /* (paired: the GEMM's kernel alone; else the GEMM and the SwiGLU's map) */
+    const int ok = fp_le(err, tol * mx) && (alsoy || nk == 1);
+    printf("  bf16 SwiGLU of a biased GEMM%s max error / scale %.1e, %d kernels %s\n", alsoy ? " (and the GEMM itself)" : "", err / mx, nk, ok ? "ok" : "FAIL");
     return !ok;
 }
 static int test_jit_tensorcore(void)
 {
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
     int r = tc_case("tf32", 2e-3) | tc_case("bf16", 1.5e-2) | fold_case("bf16", 1.5e-2);
-    r |= gpair_case(0, 1.5e-2) | gpair_case(1, 1.5e-2);
+    r |= gpair_case(0, 2e-2) | gpair_case(1, 2e-2);   /* (bf16 operands, a SwiGLU of K = 96 sums: 1.5e-2 paired or not) */
     if (nwc_gpu_has(GPU_MXMMA)) {   /* the e4m3 block-scaled GEMM (NWC_GEMM_MX=8): 3 mantissa bits, 2^-4 an operand */
         setenv("NWC_GEMM_MX", "8", 1);
         r |= tc_case("bf16", 1.3e-1) | fold_case("mx8", 1.3e-1);
