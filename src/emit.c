@@ -3473,8 +3473,8 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     {   /* (static shared memory within 48 KB: a large f32 tile stays on the register path) */
         const int sa_ = 2 * BK * (BM + 8) * (da.on && da.f32 ? 4 : 2), sb_ = 2 * BK * (BN + 8) * (db.on && db.f32 ? 4 : 2);
         if (sa_ + sb_ > 48 * 1024) {
-            if (db.f32) db.on = 0;
-            if (da.f32 && 2 * BK * (BM + 8) * 4 + 2 * BK * (BN + 8) * 2 > 48 * 1024) da.on = 0;
+            if (db.f32) db = (gdir){0};   /* (all of it: the declarations and fragments read tr and f32) */
+            if (da.f32 && 2 * BK * (BM + 8) * 4 + 2 * BK * (BN + 8) * 2 > 48 * 1024) da = (gdir){0};
         }
     }
     if (da.on) la.cnt = 0;
