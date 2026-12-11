@@ -11,4 +11,9 @@ bad=$(grep -v '^ *#' "$here/intgate-host.sh" | grep -o 'sh scripts/[A-Za-z0-9_.-
 for f in $(grep -o '\$HS/[A-Za-z0-9_.-]*\.sh' "$here/intgate-host.sh" | sed 's|\$HS/||' | sort -u); do
     [ -f "$here/$f" ] || { echo "gatecheck: intgate-host.sh calls \$HS/$f, which is not in scripts/"; exit 1; }
 done
+# (on a remote host intgate-host.sh runs from the copy intgate.sh ships, with only the helpers in its HOSTHELPERS beside it)
+hh=$(sed -n 's/^HOSTHELPERS="\([^"]*\)".*/\1/p' "$here/intgate.sh")
+for f in $(grep -v '^ *#' "$here/intgate-host.sh" | grep -o '\$HS/[A-Za-z0-9_.-]*\.sh' | sed 's|\$HS/||' | sort -u); do
+    case " $hh " in *" $f "*) ;; *) echo "gatecheck: intgate-host.sh calls \$HS/$f, which intgate.sh does not ship to remote hosts (HOSTHELPERS)"; exit 1 ;; esac
+done
 echo "gatecheck: ok"
