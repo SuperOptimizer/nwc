@@ -9,6 +9,7 @@
 #include "joint.h"
 
 /* conv3 GN SiLU x 2, 1^3 head, MSE; AdamW; the losses of `steps` steps into loss, the final parameters' checksum */
+static int sheets;   /* (> 0: the loss adds a term a sheet, each its own slice - the graph differs, the sites do not) */
 static double run(int steps, float *loss)
 {
     enum { N = 1, CI = 4, C = 32, D = 8 };
@@ -30,6 +31,8 @@ static double run(int steps, float *loss)
         y = nt_silu(nt_group_norm(nt_conv(y, W2, nullptr, (int[]){1, 1, 1}, nullptr, 1), 4, nullptr, nullptr, 1e-5));
         y = nt_conv(y, W3, nullptr, (int[]){0, 0, 0}, nullptr, 1);
         nt L = nt_mse(nt_sigmoid(y), T), g[3];
+        for (int k = 0; k < sheets; k++)
+            L = nt_add(L, nt_muls(nt_mean_all(nt_slice(y, (int64_t[]){0, 0, k, 0, 0}, (int64_t[]){N, 1, k + 1, D, D})), 1e-3));
         nt_grad(L, 3, ps, g);
         nt_opt_step(&o, g);
         nt_out(L, &loss[s]);
@@ -110,9 +113,9 @@ static int test_joint_search(void)
 }
 NWC_TEST_F(joint_search, NWC_T_QUICK);
 
-/* NWC_PREC=auto: a graph not in the table takes the rules (training: mx4 activations and weights, fp8 gradients; the heads f32
-   with bf16-mma weights); with a table line
-   for its signature (NWC_PREC_TABLE) it takes that choice, and trains as the choice forced does */
+/* NWC_PREC=auto: a training graph not in the table takes the rules (the bf16 baseline: stored f32, bf16 weights); with a table
+   line for its signature (NWC_PREC_TABLE) it takes that choice, and trains as the choice forced does. Keyed by the site
+   signature, the line serves a batch of 3 sheets and one of 4 (graphs that differ outside the sites) */
 static int test_prec_auto(void)
 {
     if (nwc_backend() == BK_REF) return printf("  (a compiled backend's test)\n"), NWC_SKIP;
@@ -124,8 +127,8 @@ static int test_prec_auto(void)
     snprintf(ru, sizeof ru, "%s", nwc_prec_last(nullptr));
     const uint64_t sig = nwc_prec_last_sig();
     const int ns = (int)strlen(ru);
-    int bad = !ns || strspn(ru, "fb84") != (size_t)ns || !strchr(ru, '8') || !strchr(ru, '4');
-    for (int i = 0; i < ns; i++) tab[i] = ru[i] == '8' || ru[i] == '4' ? "b84"[i % 3] : ru[i];
+    int bad = !ns || strspn(ru, "fb") != (size_t)ns || !strchr(ru, 'b');
+    for (int i = 0; i < ns; i++) tab[i] = ru[i] == 'b' ? "b84"[i % 3] : "f84"[i % 3];
     tab[ns] = 0;
     snprintf(fn, sizeof fn, "%s/prectab-%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
     FILE *f = fopen(fn, "w");
@@ -133,7 +136,23 @@ static int test_prec_auto(void)
     fprintf(f, "# a test's table\nnet train %016llx %d %s\n", (unsigned long long)sig, ns, tab), fclose(f);
     setenv("NWC_PREC_TABLE", fn, 1);
     const double ca = run(S, lc);
-    const int hit = !strcmp(nwc_prec_last(nullptr), tab);
+    int hit = !strcmp(nwc_prec_last(nullptr), tab);
+    /* the site signature: a line keyed by it serves 3 sheets and 4 */
+    float ls[S];
+    sheets = 3, run(1, ls);
+    const uint64_t g3 = nwc_prec_last_sig(), s3 = nwc_prec_last_ssig();
+    f = fopen(fn, "w");
+    if (!f) return printf("  %s: not written\n", fn), 1;
+    fprintf(f, "net train %016llx %d %s\n", (unsigned long long)s3, ns, tab), fclose(f);
+    sheets = 4, run(1, ls);
+    const int h4 = !strcmp(nwc_prec_last(nullptr), tab);
+    const uint64_t g4 = nwc_prec_last_sig(), s4 = nwc_prec_last_ssig();
+    sheets = 3, run(1, ls);
+    const int h3 = !strcmp(nwc_prec_last(nullptr), tab);
+    sheets = 0;
+    printf("  3 sheets: graph %016llx, sites %016llx; 4: %016llx, %016llx; the line taken %d %d\n", (unsigned long long)g3, (unsigned long long)s3,
+           (unsigned long long)g4, (unsigned long long)s4, h3, h4);
+    hit &= h3 && h4 && s3 == s4 && g3 != g4;
     setenv("NWC_PREC", "f32", 1), setenv("NWC_PREC_FORCE", tab, 1);
     const double cb = run(S, lb);
     unsetenv("NWC_PREC_FORCE"), unsetenv("NWC_PREC_TABLE"), unlink(fn);
