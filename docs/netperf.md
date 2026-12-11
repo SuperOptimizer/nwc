@@ -472,6 +472,11 @@ text untuned; 2.9x its MAC floor, the epilogue's passes over the accumulators), 
 unfused path, p within 1.2e-10. Left: that GEMM's tile under the epilogue (tuning, an mma epilogue reading the accumulators
 once), and the GEMMs at 1.3-1.5x.
 
+Parked (wf/rowstats2, not on main): row statistics on tiles up to 128 x 128, a row's mma lanes shuffled first, so the
+GEMM gets its unfused tile. Tuned, the fused GEMM ran 6.44 ms (no better than the 64 x 128 cap's 6.3) against 4.05 ms for
+the bare GEMM: the epilogue's passes over the accumulators cost 2.4 ms, not the tile. Next, if ssl_heads (low priority)
+comes back: an epilogue reading each accumulator once for all the statistics.
+
 ## Per net: the 10 kernels losing the most time to their floor
 
 #### wind96, train (1x4x128x128x128): 277.7 ms a step, kernels 242.2 ms, floor 102.03 ms (step x2.7, kernels x2.4), 1416 GMAC, 53.56 GB
