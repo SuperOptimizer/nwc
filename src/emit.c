@@ -2966,9 +2966,23 @@ static void emit_gemm_mxq(sbuf *b, const jprog *p, const kern *k, int BM, int BN
 }
 /* a GEMM's output element (v1, v2) = (e1, e2) of value v; symmetric (kern gsym): also at (v2, v1) when that falls in a tile
    the kernel skips (every element stored once: a skipped tile's elements mirror kept ones) */
+static char *gpair_text(const kern *k, int ex, int ind);
 static void gemm_store(sbuf *b, const kern *k, const gcfg *c, const char *stor, const char *e1, const char *e2, const char *v, int dsplit)
 {
     sb(b, "    {\n        const int64_t v1 = %s, v2 = %s;\n", e1, e2);
+    if (k->gsplit) {   /* (lower.c find_gsplits: oex at column v2, oex2 at v2 + gsplit, of the accumulator ev; no partials, ksplit) */
+        sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n            const float ev = %s;\n", (long long)k->gm, (long long)k->gn, v);
+        for (int h = 0; h < 2; h++) {
+            char *ot = gpair_text(k, h ? k->oex2 : k->oex, 20);
+            sb(b, "            {\n                float zv;\n                {\n%s                    zv = t%d;\n                }\n", ot, h ? k->oex2 : k->oex);
+            free(ot);
+            emit_sub(b, k, h ? k->gout2 : k->gout, 16);
+            sb(b, stor, k->out, h ? k->gout2 : k->gout, "zv");
+            sb(b, "            }\n");
+        }
+        sb(b, "        }\n    }\n");
+        return;
+    }
     sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n", (long long)k->gm, (long long)k->gn);
     emit_sub(b, k, k->gout, 12);
     if (dsplit) sb(b, stor, k->gout, v);   /* (a split's partial: emit_cu_gemm_fin sums them, and mirrors) */
@@ -2985,9 +2999,9 @@ static void gemm_store(sbuf *b, const kern *k, const gcfg *c, const char *stor, 
 }
 /* a paired GEMM's epilogue (kern gpair, lower.c find_gpairs): the accumulators v (column e2, even) and vb (e2 + 1) are the
    original product's columns e2 / 2 and e2 / 2 + gpair; the stored value oex of them (its loads epi / epi2) at column v2 = e2 / 2 */
-static char *gpair_text(const kern *k, int ind)
+static char *gpair_text(const kern *k, int ex, int ind)
 {
-    char *s = nwc_cu_sub(k, k->oex, ind), tok[2][64];
+    char *s = nwc_cu_sub(k, ex, ind), tok[2][64];
     const int tl[2] = {nwc_cu_load_text(tok[0], sizeof tok[0], k->p.prog, k->out, k->p.x[k->epi].b),
                        nwc_cu_load_text(tok[1], sizeof tok[1], k->p.prog, k->out, k->p.x[k->epi2].b)};
     sbuf o = {0};
@@ -3005,7 +3019,7 @@ static void gemm_store_pair(sbuf *b, const kern *k, const char *stor, const char
 {
     sb(b, "    {\n        const int64_t v1 = %s, v2 = (%s) / 2;\n", e1, e2);
     sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n            float zv;\n            {\n", (long long)k->gm, (long long)k->gpair);
-    char *ot = gpair_text(k, 16);
+    char *ot = gpair_text(k, k->oex, 16);
     sb(b, "                const float ev = %s, ev2 = %s;\n%s                zv = t%d;\n            }\n", v, vb, ot, k->oex);
     free(ot);
     emit_sub(b, k, k->gout, 12);
@@ -3290,12 +3304,13 @@ void nwc_cu_ldsm4(void *b_, int trans, const char *r0, const char *r1, const cha
        ind, trans ? ".trans" : "", off, r0, r1, r2, r3, base);
 }
 
-/* NWC_GEMM_CPASYNC=0: bf16 GEMM operands always staged through registers (ld_loop / ld_store2), never by cp.async */
+/* bf16 operands staged by cp.async; NWC_GEMM_CPASYNC=0: every operand through registers (ld_loop / ld_store2). (f32 operands
+   stay on registers: staged f32 and rounded at the fragment, winding train 192^3 on the RTX 5060 Ti went 2153.8 -> 2239.0 ms a
+   step, its GEMMs 231 -> 257 ms - twice the shared memory a tile, scalar fragment loads and a conversion each) */
 static int gemm_cpasync(void)
 {
-    static int v = -1;
-    if (v < 0) v = !(getenv("NWC_GEMM_CPASYNC") && !strcmp(getenv("NWC_GEMM_CPASYNC"), "0"));
-    return v;
+    const char *e = getenv("NWC_GEMM_CPASYNC");
+    return !(e && !strcmp(e, "0"));
 }
 /* a direct bf16 operand of the mma.sync GEMM: a load of a bf16 slot at c0 + bs v0 + ld row + kst k. tr 0: k contiguous (kst 1),
    staged as rows of k ([row][k], as the register path stores it); tr 1: rows contiguous (ld 1, the operand transposed - a weight
@@ -3306,14 +3321,15 @@ static gdir gemm_direct(const jprog *p, const kern *k, int root, int rv, int row
 {
     gdir d = {0};
     const xn *x = &k->p.x[root];
-    if (x->k != X_LOAD || (rows * bk / 8) % nthr) return d;
+    if (x->k != X_LOAD) return d;
     const jslot *q = &p->slot[x->a];
-    if ((int)q->dt != ST_BF16 || q->cl) return d;
+    const int ce = 8;   /* (elements a 16-byte chunk) */
+    if ((int)q->dt != ST_BF16 || q->cl || (rows * bk / ce) % nthr) return d;
     int64_t co[4] = {0, 0, 0, 0}, c = 0;
-    if (!t5_lin(&k->p, x->b, 1, co, &c) || co[3 - rv] || c < 0 || co[0] < 0 || co[rv] < 0 || co[3] < 0 || c % 8 || co[0] % 8) return d;
+    if (!t5_lin(&k->p, x->b, 1, co, &c) || co[3 - rv] || c < 0 || co[0] < 0 || co[rv] < 0 || co[3] < 0 || c % ce || co[0] % ce) return d;
     const int64_t R = rv == 1 ? k->gm : k->gn;
-    if (co[3] == 1 && co[rv] % 8 == 0) d = (gdir){1, 0, x->a, c, co[0], co[rv]};
-    else if (co[rv] == 1 && co[3] % 8 == 0 && R % 8 == 0) d = (gdir){1, 1, x->a, c, co[0], co[3]};
+    if (co[3] == 1 && co[rv] % ce == 0) d = (gdir){1, 0, x->a, c, co[0], co[rv]};
+    else if (co[rv] == 1 && co[3] % ce == 0 && R % ce == 0) d = (gdir){1, 1, x->a, c, co[0], co[3]};
     else return d;
     /* every chunk read in the slot */
     if (c + co[0] * (k->gb - 1) + co[rv] * (R - 1) + co[3] * (k->gk - 1) >= q->numel) d.on = 0;
@@ -3323,21 +3339,21 @@ static gdir gemm_direct(const jprog *p, const kern *k, int root, int rv, int row
    [bk][rows + 8]) */
 static void gemm_dload(sbuf *b, const gdir *d, int rows, int bk, int nthr, const char *row0, int64_t rext, const char *sm, const char *buf)
 {
-    const int n = rows * bk / 8 / nthr, cr = d->tr ? rows / 8 : bk / 8;   /* (chunks along a stored row) */
+    const int ce = 8, es = 2, n = rows * bk / ce / nthr, cr = d->tr ? rows / ce : bk / ce;   /* (chunks along a stored row) */
     sb(b, "            for (int i_ = 0; i_ < %d; i_++) {\n", n);
     sb(b, "                const int c_ = threadIdx.x + i_ * %d, r_ = c_ / %d, q_ = c_ %% %d;\n", nthr, cr, cr);
     if (!d->tr) {
-        sb(b, "                const int64_t row_ = %s + r_, kk_ = k0 + q_ * 8;\n", row0);
-        sb(b, "                const int64_t nb_ = row_ < %lldll ? (kend - kk_) * 2 : 0;\n", (long long)rext);
+        sb(b, "                const int64_t row_ = %s + r_, kk_ = k0 + q_ * %d;\n", row0, ce);
+        sb(b, "                const int64_t nb_ = row_ < %lldll ? (kend - kk_) * %d : 0;\n", (long long)rext, es);
         sb(b, "                const int ok_ = nb_ > 0;\n");
         sb(b, "                const int64_t o_ = ok_ ? %lldll + v0 * %lldll + row_ * %lldll + kk_ : 0;\n", (long long)d->c0, (long long)d->bs, (long long)d->ld);
     } else {
-        sb(b, "                const int64_t kk_ = k0 + r_, row_ = %s + q_ * 8;\n", row0);
-        sb(b, "                const int64_t nb_ = kk_ < kend ? (%lldll - row_) * 2 : 0;\n", (long long)rext);
+        sb(b, "                const int64_t kk_ = k0 + r_, row_ = %s + q_ * %d;\n", row0, ce);
+        sb(b, "                const int64_t nb_ = kk_ < kend ? (%lldll - row_) * %d : 0;\n", (long long)rext, es);
         sb(b, "                const int ok_ = nb_ > 0;\n");
         sb(b, "                const int64_t o_ = ok_ ? %lldll + v0 * %lldll + kk_ * %lldll + row_ : 0;\n", (long long)d->c0, (long long)d->bs, (long long)d->ld);
     }
-    sb(b, "                const uint32_t d_ = (uint32_t)__cvta_generic_to_shared(&%s[%s][r_][q_ * 8]);\n", sm, buf);
+    sb(b, "                const uint32_t d_ = (uint32_t)__cvta_generic_to_shared(&%s[%s][r_][q_ * %d]);\n", sm, buf, ce);
     char src[64];
     snprintf(src, sizeof src, "(const uint16_t *)b%d + o_", d->s);
     nwc_cu_cpasync(b, "d_", src, "(int)(nb_ > 16 ? 16 : nb_ < 0 ? 0 : nb_)", "                ");
@@ -3486,9 +3502,12 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     gdir da = {0}, db = {0};
     if (bf && gemm_cpasync() && NTL % 2 == 0 && !gemm_mx(k) && !(ep && !strcmp(ep, "0")))
         da = gemm_direct(p, k, k->ga, 1, BM, BK, 32 * NW), db = gemm_direct(p, k, k->gbx, 2, BN, BK, 32 * NW);
+    const int pipe = bf && (la.cnt || da.on) && (lb.cnt || db.on) && (da.on || la.cnt % 2 == 0) && (db.on || lb.cnt % 2 == 0) && !(ep && !strcmp(ep, "0"));
+    /* (a direct operand only in the pipelined loop: else both load through ld_loop, at their own counts - a direct one's count
+       zeroed there printed the pipelined form of its index, at vh / vk the loop never declares: search_inputs' "v4 undeclared") */
+    if (!pipe) da = db = (gdir){0};
     if (da.on) la.cnt = 0;
     if (db.on) lb.cnt = 0;
-    const int pipe = bf && (la.cnt || da.on) && (lb.cnt || db.on) && la.cnt % 2 == 0 && lb.cnt % 2 == 0 && !(ep && !strcmp(ep, "0"));
     if (pipe && !da.on) la.vec = ld_vec(k, &la, k->ga, 1, k->gm);
     if (pipe && !db.on) lb.vec = ld_vec(k, &lb, k->gbx, 2, k->gn);
     la.bfv = la.vec && (int)p->slot[k->p.x[k->ga].a].dt == ST_BF16, lb.bfv = lb.vec && (int)p->slot[k->p.x[k->gbx].a].dt == ST_BF16;
@@ -3749,7 +3768,7 @@ static int tc5_cfg_ok(int bn, int np, int st)
 }
 static int ksplit(const kern *k, const gcfg *c, int sms)
 {
-    if (k->gpair) return 1;   /* (a paired epilogue stores the value itself, no partials) */
+    if (k->gpair || k->gsplit) return 1;   /* (a paired or split epilogue stores the value itself, no partials) */
     int64_t blocks = ((k->gm + c->bm - 1) / c->bm) * ((k->gn + c->bn - 1) / c->bn) * k->gb;
     if (k->gsym) {   /* (the tiles it keeps: m0 < n0 + bn) */
         blocks = 0;
@@ -3790,8 +3809,8 @@ static int gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int ma
         /* sm_100a / sm_103a: the tcgen05 tiles (128 x 64 / 128 / 256; 4 or 8 staging warps, 2 to 4 stages of 64 k within the shared
            memory); NWC_TC5=0 leaves them out, =1 has them alone */
         const char *e5 = getenv("NWC_TC5");
-        if (prec == GP_BF16 && !k->gsym && !k->gpair && nwc_gpu_has(GPU_TC5) && e5 && !strcmp(e5, "1")) n = 0;
-        if (prec == GP_BF16 && !k->gsym && !k->gpair && nwc_gpu_has(GPU_TC5) && !(e5 && !strcmp(e5, "0")))
+        if (prec == GP_BF16 && !k->gsym && !k->gpair && !k->gsplit && nwc_gpu_has(GPU_TC5) && e5 && !strcmp(e5, "1")) n = 0;
+        if (prec == GP_BF16 && !k->gsym && !k->gpair && !k->gsplit && nwc_gpu_has(GPU_TC5) && !(e5 && !strcmp(e5, "0")))
             for (int bn = 64; bn <= 256; bn *= 2)
                 for (int np = 4; np <= 8; np *= 2)
                     for (int st = 2; st <= 4 && n < max; st++)
