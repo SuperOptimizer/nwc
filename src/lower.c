@@ -2211,7 +2211,10 @@ static void find_epis(lw *L, int *mat, int nr, nt_node *const *roots)
 /* NWC_GEMM=bf16 (auto's): a tensor an elementwise map writes and only bf16 GEMMs read (through views) is stored bf16. Each GEMM
    rounds its f32 operand to bf16, nearest even, as the store does (mxq.inc nwc_bfc): the same operands to the bit, half the bytes
    kept and read. Training keeps such tensors for the weight gradient: winding's SwiGLU product (fc2's input) and the norms feeding
-   qkv and fc1 at 192^3, stored f32 for the backward. NWC_GEMM_BF16_STORE=0: f32 */
+   qkv and fc1 at 192^3, stored f32 for the backward. NWC_GEMM_BF16_STORE=1 (off by default: winding 192^3 train on the RTX PRO
+   4500 stashes 1.22 GB less, live peak 34.4 -> 33.2 GB, the losses the same bits, but the step 1.05 -> 1.12 s: own SASS's GEMMs
+   on a bf16 operand run 1.7-2.5x slower than on f32, fc1 5.3 vs 3.1 ms; ptxas's forward ones faster, 2.4 vs 2.8, its weight
+   gradients slower, 6.3 vs 3.8: that operand, transposed, loads a bf16 at a time) */
 static int gemm_bf16_reader(const lw *L, const int *mat, const nt_node *t, int depth)
 {
     const char *gx = getenv("NWC_GEMM_MX");
@@ -2236,7 +2239,7 @@ static void gemm_bf16_store(lw *L, const int *mat, int nr, nt_node *const *roots
     jprog *p = L->p;
     nwc_gemm_bf16_last = 0;
     const char *e = getenv("NWC_GEMM_BF16_STORE"), *gm = getenv("NWC_GEMM");
-    if (p->backend != BK_GPU || (e && !strcmp(e, "0")) || !gm || strcmp(gm, "bf16")) return;
+    if (p->backend != BK_GPU || !e || !strcmp(e, "0") || !gm || strcmp(gm, "bf16")) return;
     for (int i = 0; i < L->g.n; i++) {
         nt_node *t = L->g.list[i];
         const int s = L->slot[i];
@@ -2248,7 +2251,7 @@ static void gemm_bf16_store(lw *L, const int *mat, int nr, nt_node *const *roots
         for (int r = 0; r < nr; r++) root |= roots[r] == t;
         if (root || !gemm_bf16_reader(L, mat, t, 0)) continue;
         p->slot[s].dt = (nt_dtype)ST_BF16, nwc_gemm_bf16_last++;
-        nwc_remark("lower", 3, p, -1, t, "storage", -1, "NWC_GEMM_BF16_STORE=0: f32", "stored bf16: read only by bf16 GEMMs, which round it so");
+        nwc_remark("lower", 3, p, -1, t, "storage", -1, "(NWC_GEMM_BF16_STORE=1)", "stored bf16: read only by bf16 GEMMs, which round it so");
     }
 }
 
