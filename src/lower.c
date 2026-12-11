@@ -2233,8 +2233,9 @@ static int gemm_bf16_reader(const lw *L, const int *mat, const nt_node *t, int d
     }
     return ok && nu == L->g.users[t->lix - 1] && nu > 0;
 }
-/* NWC_BF16_STORE_MLP=1 (lossy, an A/B): also a GEMM's elementwise successor (its bias add: winding's fc1 output, 3.8 GB stashed
-   f32 at 192^3) stored bf16 when only maps, views, slices and GEMMs read it (each load decodes it, nwc_ldbf) */
+/* NWC_BF16_STORE_MLP (lossy, an A/B): 1: a GEMM's own output (winding's fc1, its bias in the epilogue: 3.8 GB stashed f32 at
+   192^3) stored bf16 when only maps, views, slices and GEMMs read it (each load decodes it, nwc_ldbf); 2: also a GEMM's
+   elementwise successor (the residual stream's adds) */
 static int map_reader(const lw *L, const int *mat, const nt_node *t, int depth)
 {
     int nu = 0, ok = 1;
@@ -2262,12 +2263,13 @@ static void gemm_bf16_store(lw *L, const int *mat, int nr, nt_node *const *roots
     jprog *p = L->p;
     nwc_gemm_bf16_last = 0;
     const char *e = getenv("NWC_GEMM_BF16_STORE"), *gm = getenv("NWC_GEMM"), *em = getenv("NWC_BF16_STORE_MLP");
-    const int on = e && strcmp(e, "0"), mlp = em && strcmp(em, "0");
+    const int on = e && strcmp(e, "0"), mlp = em ? atoi(em) : 0;
     if (p->backend != BK_GPU || !(on || mlp) || !gm || strcmp(gm, "bf16")) return;
     for (int i = 0; i < L->g.n; i++) {
         nt_node *t = L->g.list[i];
         const int s = L->slot[i];
-        if (s < 0 || !mat[i] || is_leaf(t) || is_kernel_op(t) || !is_elem(t->op) || t->dt != NT_F32 || p->slot[s].kind != SB_TEMP || p->slot[s].cl ||
+        const int mm = mlp && t->op == OP_MATMUL && !mm_tiny(t) && !t->a[0];   /* (a GEMM's own output: fc1's, its bias in the epilogue) */
+        if (s < 0 || !mat[i] || is_leaf(t) || (!mm && (is_kernel_op(t) || !is_elem(t->op))) || t->dt != NT_F32 || p->slot[s].kind != SB_TEMP || p->slot[s].cl ||
             p->slot[s].dt != NT_F32 || L->ep[i] || L->absorb[i] || L->stat_of[i] >= 0 || L->m2_of[i] >= 0 || L->qsum[i] >= 0 ||
             (L->bfm && L->bfm[i]) || (L->fq && L->fq[i]) || (L->sq && L->sq[i]))
             continue;
@@ -2275,7 +2277,7 @@ static void gemm_bf16_store(lw *L, const int *mat, int nr, nt_node *const *roots
         for (int r = 0; r < nr; r++) root |= roots[r] == t;
         if (root) continue;
         if (!(on && gemm_bf16_reader(L, mat, t, 0))) {
-            if (!(mlp && after_gemm(t) && map_reader(L, mat, t, 0))) continue;
+            if (!(mlp && (mm || (mlp > 1 && after_gemm(t))) && map_reader(L, mat, t, 0))) continue;
             p->slot[s].dt = (nt_dtype)ST_BF16, nwc_gemm_bf16_last++;
             nwc_remark("lower", 3, p, -1, t, "storage", -1, "(NWC_BF16_STORE_MLP=1: an A/B)", "stored bf16 (lossy): a GEMM's elementwise successor");
             continue;
