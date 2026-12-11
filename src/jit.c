@@ -1021,6 +1021,14 @@ static void tune(jprog *p, void **scratch)
                 char *body0 = nwc_emit_cu_gemm(p, g->i, &g->cand[g->rc[r]], nm);
                 char *body = nwc_kcanon(body0, nm, &g->rname[r], nullptr, nullptr);   /* (the program's kernel, if it wins: found again) */
                 free(body0);
+                /* (candidates of the same text - a cp.async operand ignores its load order, aord / bord - one kernel of that name
+                   in the module, timed under each: a second copy was mcc's "redefinition of q...", norm_repeat's search) */
+                int dup = 0;
+                for (int r2 = 0; r2 < r && !dup; r2++) dup = g->rname[r2] == g->rname[r];
+                if (dup) {
+                    free(body);
+                    continue;
+                }
                 const size_t bl = strlen(body);
                 src = realloc(src, sl + bl + 1);
                 memcpy(src + sl, body, bl + 1), sl += bl;
