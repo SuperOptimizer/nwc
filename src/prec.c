@@ -694,9 +694,10 @@ static int pick_bits(void)
    voxels) - each group's sites at fp8 (8) or mx4 (4), every group timed over the choice, then admitted greedily, the most time
    saved first, while the A/B stays within the bound and the step gets 1% faster (the winding model's training: its decoder's
    192^3 level fp8, -6.7% kernel time within bf16's drift; fp8 everywhere drifted 3x). Groups under 2% of the sites' voxels skipped.
-   A screen only: a training line goes into prectab.inc after a 33-step real-data loss curve within the baseline's own drift
-   from f32 (the corpus' 48484 rule passed loose screens and lost winding's trajectory); an inference line after its output
-   error against f32 on real data within the net's tolerance */
+   A screen only: a line goes into prectab.inc after the net's real-data accept rule (docs/internals.md, "Accept rules":
+   winding training a 33-step loss curve within the baseline's own drift from f32, ultra 500-step block means, inference
+   the net's downstream output against f32; the corpus' 48484 rule passed loose screens and lost winding's trajectory) and
+   a 5% kernel-time saving */
 static int groups_on(void)
 {
     const char *e = getenv("NWC_PREC_GROUPS");

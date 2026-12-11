@@ -307,6 +307,27 @@ amplify any rounding, and random labels collapse the output to a constant. Two A
   codecs' ceil rule and one below it, and a 32-channel Walsh-Hadamard rotation of each block (QuaRot-style, folded into the
   conv's weights).
 
+Accept rules for a priority net's line. The search, and `NWC_PREC_GROUPS`'s per-site group screens (`NWC_PREC_SET` over auto,
+`NWC_PREC_SITES` for the sites), only nominate candidates. A line goes into `src/prectab.inc` after a check on real data
+against f32, with auto (the line it replaces, or the rules) measured the same way. Every line must also save at least 5% of
+kernel time (`NWC_PROFILE=min`) against auto on the same GPU (`gpurun.sh -g same:KEY`).
+- Winding surface model, training: a 33-step loss curve on real data. Its mean |loss - f32's| over steps 12-32 stays within
+  auto's own.
+- Winding, inference: downstream sheet discovery agrees with auto's. `winding --discover --out` on real cubes, compared by
+  scripts/sheetcmp.py:
+  - the same sheet count;
+  - max phase difference <= 0.21;
+  - point-to-surface p95 <= 0.35 voxel, and >= 99% of points within 1 voxel.
+- ultra, training: 500 steps on real windows (examples/ultra_train, the same windows for every arm). The loss is averaged per
+  100-step block, and every block's |mean - f32's| stays within auto's own deviation from f32 in that block. Over 33 steps,
+  ultra's step-to-step noise exceeds what the formats change.
+- Ink, inference: `inksdk run --float --out` (the maps before the SDK's 8-bit write) on a real crop, compared by
+  scripts/mapcmp.py over the pixels valid in both where either map is nonzero. Each map needs Pearson r >= 0.999 and max |dp|
+  <= 0.05 against f32. On 8-bit maps, a near-constant map fails r on one LSB: reader-v3's reverse map (std 0.014) gives auto
+  r 0.99897 at max |dp| 1/255. On the float maps it passes.
+- No line for a net without real data (lasagna, dinovol, ufsm_tiny): synthetic screens don't count.
+The gate's acc:winding runs `NWC_PREC_STRICT=1`, so a winding graph that matches no line fails.
+
 Block-scaled fp4 (wf/lowprec2): an mx4 input (cl a multiple of 8, so a position's codes are 4-byte aligned for the copies)
 runs `mma.m16n8k64.kind::mxf4.block_scale.scale_vec::2X` (e2m1 x e2m1, two ue8m0 scales a row / column for the 64-channel
 chunk, bytes 0 / 1 for channels 0-31 / 32-63), where it used to be widened onto the e4m3 path. The stored nibbles and both

@@ -19,6 +19,13 @@
     "dino_train train 7a526f857f0f4809 179 44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444fb4444444444444444444444444444444444444444444444444444444444444444444444444444 @a30eb6911fe35ea3",
     "ultra infer 5415155b5d4d4ecb 90 8888888888888888888888888888888888888888888888888888888888888888888888888888888888888888fb",
     "ultra train bc2af757fc12baf8 134 4444444444444444444444444444444444444444444444444444444444444444444444444444444444444444fb44444444444444444444444444444444444444444444",
+    /* ultra train's current graph (examples/ultra_train, 128^3, 212 sites, signature 6156cb463ec16bcf): no line, the rules.
+       Per-level fp8 / mx4 screens over auto (RTX 5060 Ti, 2026-12-11, 12 steps) saved at 128^3 (fp8 -12..-16%, mx4 -24%),
+       64^3 (-16%, -22%), 32^3 (-8%, -9%); 16^3 and coarser nothing. 128^3 fp8 over 500 real-data steps (ultra's accept rule,
+       docs/internals.md): -15.0% kernel time (82137 against auto's 96588 ms), but its 100-step mean losses against f32
+       (+0.90, +0.18, +0.14, -0.49, +0.11%) exceed auto's (-0.25, +0.12, -0.17, -0.20, -0.40%) in blocks 1, 2 and 4: out.
+       At 33 steps, its activations alone (8....) save 6.3% and drift 1.4x auto; its gradients alone (.8...) drift within
+       auto's but save 4.1% */
     /* vwt train (RTX PRO 4500 32 GB, 2026-12-10, wf/prec7 40980b3; its graph grew to 208 sites, the old 42-site line
        orphaned): mx4 throughout, the search's 335.6 ms against its f32 397.2, deviation 5.8e-3 (f32 against itself 7.1e-4,
        k=10); benched 348.9 ms a step against the bf16 baseline's 370.0 */
