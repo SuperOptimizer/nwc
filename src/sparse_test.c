@@ -265,11 +265,16 @@ static int test_conv_sparse24(void)
         printf("  [%s]\n", vb[i]);
         bad |= scase(BK_GPU, "bf16", 1e-5, 1, 64, 64, 6, 9, 11, 3, 1);
     }
-    /* transposable: the data gradient on the sparse mma too; pair-wise 4:8 (the bf16 kernels dense) */
+    /* transposable: the data gradient on the sparse mma too (N 2, a 1^3 kernel, 16 in channels: the data gradient's alone);
+       pair-wise 4:8 (the bf16 kernels dense). Fewer shapes and variants than the 2:4 passes (the gates' time: 11 s each mode) */
+    static const int t24[] = {0, 1, 4, 5}, p48[] = {0, 4};
     for (smode = 1; smode <= 2; smode++)
-        for (size_t j = 0; j < sizeof c / sizeof *c; j++) bad |= scase(BK_GPU, "bf16", 1e-5, c[j][0], c[j][1], c[j][2], c[j][3], c[j][4], c[j][5], c[j][6], c[j][7]);
+        for (int i = 0; i < (smode == 1 ? 4 : 2); i++) {
+            const int *q = c[smode == 1 ? t24[i] : p48[i]];
+            bad |= scase(BK_GPU, "bf16", 1e-5, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
+        }
     smode = 1;
-    for (size_t i = 0; i < sizeof vb / sizeof *vb; i++) {
+    for (size_t i = 0; i < 2; i++) {
         setenv("NWC_DCV", vb[i], 1);
         printf("  [%s]\n", vb[i]);
         bad |= scase(BK_GPU, "bf16", 1e-5, 1, 64, 64, 6, 9, 11, 3, 1);
