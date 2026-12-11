@@ -14,7 +14,8 @@
 # A gate whose waiters are all gone (killed, cancelled) is stopped. A merge whose tree a full gate already passed
 # (WARM.gated) passes without running. One commit alone is gated as it is (not merged); a batch is main + each commit, in
 # the order they came. Env: GATEQ (the queue's directory, default /data/nwc-gateq), GATEQ_MAX (commits in a batch, 4),
-# GATEQ_REPO (the runner's clone, GATEQ/repo; its origin is fetched for main).
+# GATEQ_REPO (the runner's clone, GATEQ/repo; its origin is fetched for main). GATEQ/pods: the pod:auto hosts each
+# gate adds (a number, default 0).
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 Q=${GATEQ:-/data/nwc-gateq}
@@ -65,7 +66,10 @@ submit() {
     shown=
     while [ ! -f "$Q/res/$id" ]; do
         # a runner when there is none (it runs detached: one waiter going away does not stop the others' gate)
-        if ! flock -n "$Q/runner.lock" true 2>/dev/null; then :; else setsid sh "$0" run >> "$Q/log/runner.log" 2>&1 < /dev/null & fi
+        # (from a copy: a checkout updated under a running sh script breaks it)
+        if flock -n "$Q/runner.lock" true 2>/dev/null && cp "$0" "$Q/runner-$$.sh"; then
+            setsid sh "$Q/runner-$$.sh" run >> "$Q/log/runner.log" 2>&1 < /dev/null &
+        fi
         if [ -f "$Q/run/$id" ] && { read -r lg < "$Q/run/$id"; [ "$lg" != "$shown" ]; }; then
             [ -n "$tp" ] && kill $tp 2>/dev/null
             log "gating now: $(sed -n 2p "$Q/run/$id")"
@@ -93,6 +97,11 @@ gate() {   # ID...: gate them as one, bisecting a failure
     set -- $(for i in "$@"; do [ -f "$Q/req/$i" ] && echo "$i"; done)
     [ $# -gt 0 ] || return 0
     k=$(field key "$1") a=$(field args "$1") h=$(field hosts "$1") w=$(field work "$1")
+    # extra hosts: GATEQ/pods holds how many pod:auto hosts each gate adds to the local ones (rented at its start within the
+    # spend cap, else it runs without them; terminated at its end: intgate.sh's pod:auto). Pods compile cold, so a pod
+    # pays off on the smokes and modes; 0 or no file: none
+    np=$(cat "$Q/pods" 2>/dev/null | tr -cd 0-9); np=${np:-0}
+    case " $h " in *" gpu"*) while [ "$np" -gt 0 ]; do h="$h pod:auto" np=$((np - 1)); done ;; esac
     git -C "$QR" fetch -q origin main || { log "fetch of main failed"; for i in "$@"; do verdict "$i" FAIL "the gate queue could not fetch origin/main"; done; return; }
     base=$(git -C "$QR" rev-parse FETCH_HEAD)
     for i in "$@"; do git -C "$QR" fetch -q "$(field repo "$i")" "$(field sha "$i")" || verdict "$i" FAIL "the gate queue could not fetch $(field sha "$i") from $(field repo "$i")"; done
@@ -144,6 +153,7 @@ gate() {   # ID...: gate them as one, bisecting a failure
 }
 run() {
     mkdir -p "$Q/req" "$Q/res" "$Q/log" "$Q/run"
+    case $0 in "$Q"/runner-*.sh) trap 'rm -f "$0"' EXIT ;; esac
     exec 9> "$Q/runner.lock"
     flock -n 9 || exit 0
     [ -d "$QR/.git" ] || git clone -q "${NWC_REPO:-https://github.com/SuperOptimizer/nwc}" "$QR" || { log "no clone at $QR"; exit 1; }
