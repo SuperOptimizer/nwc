@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <cuda_runtime.h>
+#include <zstd.h>
 #include "jit.h"
 
 static uint64_t fnv(const char *s)
@@ -227,7 +228,15 @@ static int cc_out(const char *src, int cuda, char *out, size_t n)
     char id[256];
     snprintf(id, sizeof id, "|%016llx|%d%s", (unsigned long long)mid, cuda, cuda ? nwc_cuda_arch_flag() : "");
     const uint64_t h = fnv(src) ^ fnv(id) * 0x9e3779b97f4a7c15ull;
+    /* PTX compressed: <hash>.ptx.zst (zfile), another name than the plain <hash>.ptx so a checkout without nwc_read_ptx sharing
+       the cache never reads one; a plain one already there (an older cache) is used as it is */
+    const char *e = getenv("NWC_CACHE_RAW");
+    const int raw = e && atoi(e);
     snprintf(out, n, "%s/%016llx.%s", dir, (unsigned long long)h, cuda ? "ptx" : "so");
+    if (cuda && !raw && !exists(out)) {
+        const size_t l = strlen(out);
+        if (l + 4 < n) memcpy(out + l, ".zst", 5);
+    }
     return 1;
 }
 static void cc_begin(const char *src, int cuda, ccjob *j, const ccjob *prev, int nprev)
@@ -271,6 +280,54 @@ static int cc_wait(ccjob *j, int wait)
     free(j->src), j->src = nullptr, j->waiting = 0;
     return 1;
 }
+/* a published PTX is one zstd frame (vast instances pay for the bytes they move; PTX text compresses ~8x), unless
+   NWC_CACHE_RAW=1; nwc_read_ptx reads either form (an old cache's plain files too) */
+static void zfile(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END);
+    const long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *b = malloc((size_t)n + 1);
+    const int ok = b && fread(b, 1, (size_t)n, f) == (size_t)n;
+    fclose(f);
+    if (!ok) { free(b); return; }
+    const size_t cap = ZSTD_compressBound((size_t)n);
+    char *z = malloc(cap);
+    const size_t zl = ZSTD_compress(z, cap, b, (size_t)n, 3);
+    if (!ZSTD_isError(zl) && zl < (size_t)n && (f = fopen(path, "wb"))) {
+        const int w = fwrite(z, 1, zl, f) == zl;
+        if (fclose(f) || !w) nwc_fail("cannot write %s", path);
+    }
+    free(b), free(z);
+}
+char *nwc_read_ptx(const char *path, long *len)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return nullptr;
+    fseek(f, 0, SEEK_END);
+    const long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *b = malloc((size_t)n + 1);
+    if (!b || fread(b, 1, (size_t)n, f) != (size_t)n) { fclose(f), free(b); return nullptr; }
+    fclose(f);
+    b[n] = 0;
+    if (n >= 4 && (uint8_t)b[0] == 0x28 && (uint8_t)b[1] == 0xb5 && (uint8_t)b[2] == 0x2f && (uint8_t)b[3] == 0xfd) {
+        const unsigned long long rl = ZSTD_getFrameContentSize(b, (size_t)n);
+        if (rl == ZSTD_CONTENTSIZE_ERROR || rl == ZSTD_CONTENTSIZE_UNKNOWN) { free(b); return nullptr; }
+        char *r = malloc((size_t)rl + 1);
+        const size_t got = ZSTD_decompress(r, (size_t)rl, b, (size_t)n);
+        free(b);
+        if (ZSTD_isError(got) || got != rl) { free(r); return nullptr; }
+        r[rl] = 0;
+        if (len) *len = (long)rl;
+        return r;
+    }
+    if (len) *len = n;
+    return b;
+}
+
 /* the compile finished with status rc: publish its output */
 static void cc_publish(ccjob *j, int rc)
 {
@@ -281,6 +338,7 @@ static void cc_publish(ccjob *j, int rc)
         unlink(obj);
     }
     if (rc || !exists(j->tmp)) nwc_fail("mcc failed (%d) on %s", rc, j->srcp);
+    if (j->cuda && strstr(j->out, ".ptx.zst")) zfile(j->tmp);   /* (before the rename: readers never see it half written) */
     if (rename(j->tmp, j->out)) nwc_fail("rename %s: %s", j->tmp, strerror(errno));
     nwc_jit_log("mcc %s %zu %.3f %s", j->cuda ? "cu" : "c", j->len, nwc_wall() - j->t0, strrchr(j->out, '/') + 1);
     if (!getenv("NWC_KEEP_SOURCE")) unlink(j->srcp);

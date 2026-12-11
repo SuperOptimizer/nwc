@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <zstd.h>
 #include "rt.h"
 #ifdef FZ_GPU
 #include <cuda_runtime.h>
@@ -305,6 +306,21 @@ int fz_load(const char *path)
     size_t len;
     char *b = fz_read_file(path, &len);
     if (!b) return fprintf(stderr, "frozen: cannot read %s\n", path), -1;
+    if (len >= 20 && !memcmp(b, "NWCKPTZ1", 8)) {   /* (nwc's compressed form, ckpt.c nwc_ckpt_pack: zstd of the blob shuffled in lanes of 4) */
+        uint64_t rl;
+        uint32_t st;
+        memcpy(&rl, b + 8, 8), memcpy(&st, b + 16, 4);
+        char *sh = st == 4 && rl < ((uint64_t)1 << 40) ? malloc(rl ? rl : 1) : nullptr, *raw = sh ? malloc(rl ? rl : 1) : nullptr;
+        const size_t r = raw ? ZSTD_decompress(sh, rl, b + 20, len - 20) : 1;
+        free(b);
+        if (!raw || ZSTD_isError(r) || r != rl) return free(sh), free(raw), fprintf(stderr, "frozen: %s: a damaged compressed checkpoint\n", path), -1;
+        const size_t m = rl / 4;
+        for (size_t i = 0; i < m; i++)
+            for (size_t k = 0; k < 4; k++) raw[4 * i + k] = sh[k * m + i];
+        memcpy(raw + 4 * m, sh + 4 * m, rl - 4 * m);
+        free(sh);
+        b = raw, len = rl;
+    }
     const int rc = len >= 8 && !memcmp(b, "NWCKPT\0\0", 8) ? load_nwc(path, b, len) : load_st(path, b, len);
     free(b);
     if (rc) fprintf(stderr, "frozen: %s: not a checkpoint (or malformed)\n", path);

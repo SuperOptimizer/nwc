@@ -1,4 +1,5 @@
 /* Checkpoint round trips on the reference / CPU: nwc format, safetensors, and training resumed from a checkpoint. */
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +35,44 @@ static int roundtrip(int st)
 }
 static int test_ckpt_nwc(void) { return roundtrip(0); }
 NWC_TEST_F(ckpt_nwc, NWC_T_QUICK);
+/* the compressed file (NWCKPTZ1) is what nt_save writes; an old plain one (NWC_CKPT_RAW=1 writes it) still loads; a large
+   bf16-valued tensor compresses well below its f32 bytes (the shuffled zero low bytes) */
+static int test_ckpt_compressed(void)
+{
+    enum { N = 1 << 16 };
+    float *v = malloc(sizeof(float) * N), *w = malloc(sizeof(float) * N);
+    for (int i = 0; i < N; i++) {
+        float x = (float)((i * 2654435761u) % 10007) / 5003.f - 1.f;
+        uint32_t u;
+        memcpy(&u, &x, 4), u &= 0xffff0000u, memcpy(&x, &u, 4);   /* (bf16 values) */
+        v[i] = x;
+    }
+    int bad = 0;
+    for (int raw = 0; raw < 2; raw++) {
+        nt a = nt_param("a", 1, (int64_t[]){N});
+        nt_param_set(a, v);
+        const char *path = tpath("ckpt_z.nwck");
+        if (raw) setenv("NWC_CKPT_RAW", "1", 1);
+        if (nt_save(path)) bad = 1;
+        unsetenv("NWC_CKPT_RAW");
+        FILE *f = fopen(path, "rb");
+        char m[8] = {0};
+        long sz = 0;
+        if (f) bad |= fread(m, 1, 8, f) != 8, fseek(f, 0, SEEK_END), sz = ftell(f), fclose(f);
+        const int z = !memcmp(m, "NWCKPTZ1", 8);
+        if (z == raw) printf("  %s: the file is %scompressed\n", raw ? "NWC_CKPT_RAW=1" : "default", z ? "" : "not "), bad = 1;
+        if (!raw && sz > (long)(sizeof(float) * N) * 6 / 10) printf("  compressed %ld bytes of %ld\n", sz, (long)(sizeof(float) * N)), bad = 1;
+        memset(w, 0, sizeof(float) * N), nt_param_set(a, w);
+        if (nt_load(path)) bad = 1;
+        nt_param_get(a, w);
+        bad |= memcmp(v, w, sizeof(float) * N) != 0;
+        printf("  %s: %ld bytes for %ld\n", raw ? "plain" : "compressed", sz, (long)(sizeof(float) * N));
+        nt_free_all();
+    }
+    free(v), free(w);
+    return bad;
+}
+NWC_TEST_F(ckpt_compressed, NWC_T_QUICK);
 static int test_ckpt_safetensors(void) { return roundtrip(1); }
 NWC_TEST_F(ckpt_safetensors, NWC_T_QUICK);
 
