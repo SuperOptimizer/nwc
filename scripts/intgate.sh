@@ -279,6 +279,13 @@ if [ -d "$(dirname "$WARM")" ]; then
 fi
 
 # ---- a passing run's cache becomes the warm cache (remote hosts' new files pulled in first) ----
+# (not over a newer one: when the warm cache's commit already contains this run's, an older warmmain that finished late
+# would put the cache back a step; several agents queue warmmains as main moves)
+newer() { w=$(cut -d- -f1 "$WARM/.warm-id" 2>/dev/null); [ -n "$w" ] && [ "$w" != "$S8" ] &&
+    wf=$(git -C "$REPO" rev-parse -q --verify "$w^{commit}" 2>/dev/null) && git -C "$REPO" merge-base --is-ancestor "$FULL" "$wf"; }
+if [ $UPDATE != 0 ] && newer; then
+    echo "intgate: warm cache kept: it is from $(cat "$WARM/.warm-id"), which already contains $S8"; UPDATE=0
+fi
 if { [ $ok = 1 ] && [ $UPDATE = 1 ]; } || [ $UPDATE = 2 ]; then
     t0=$(date +%s)
     mkdir -p "$WORK/cache"

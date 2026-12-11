@@ -1270,6 +1270,11 @@ static void gemm_kernel(lw *L, nt_node *t)
     if (t->op == OP_MATMUL) {
         const int R = t->rank;
         k->dfma = (int)t->a[0];   /* (nt_matmul_f32) */
+        /* the block-scaled GEMM (jit.h gmx): the site's choice (a[5]: NWC_W_E4M3 e4m3, NWC_W_DEF e2m1), or NWC_GEMM_MX=8|4 */
+        const char *gx = getenv("NWC_GEMM_MX");
+        if (gpu && !k->dfma && gx && *gx) k->gmx = !strcmp(gx, "4") ? 2 : !strcmp(gx, "8") ? 1 : 0;
+        else if (gpu && !k->dfma && t->a[4] > 0) k->gmx = t->a[5] == NWC_W_E4M3 ? 1 : t->a[5] == NWC_W_DEF ? 2 : 0;
+        if (k->gmx && t->a[6]) k->sqseed = (uint64_t)t->a[6];
         k->gb = prodd(t->shape, 0, R - 2), k->gm = t->shape[R - 2], k->gn = t->shape[R - 1], k->gk = t->in[0]->shape[R - 1];
         const char *ef = getenv("NWC_NO_BFOLD");
         if (k->gb > 1 && !(ef && strcmp(ef, "0"))) {
@@ -1481,7 +1486,7 @@ static void attn_kernel(lw *L, nt_node *t)
     /* the fp8 forward: NWC_ATTN_FP8=1, or by default under NWC_ACT=fp8 (NWC_ATTN_FP8=0: bf16) */
     const char *a8 = getenv("NWC_ATTN_FP8");
     const char *act = getenv("NWC_ACT");
-    const int f8 = bwd ? 0 : a8 && *a8 ? 2 * !strcmp(a8, "1") : act && !strcmp(act, "fp8") && !nwc_prec_on();   /* (NWC_PREC: the softmax stays bf16) */
+    const int f8 = bwd ? 0 : a8 && *a8 ? 2 * !strcmp(a8, "1") : nwc_prec_on() ? f->a[4] > 0 && f->a[5] == 1 : act && !strcmp(act, "fp8");   /* (NWC_PREC: the site's choice, prec.c) */
     const int64_t dc[9] = {B, Sq, Sk, D, Dv, f->a[0], f->a[1], bwd, f8};
     memcpy(k->dc, dc, sizeof dc);
     const int64_t ext[5] = {B, Sq, Sk, D, Dv};

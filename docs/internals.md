@@ -268,8 +268,22 @@ that `NWC_ACT` or an f32 / tf32 `NWC_GEMM` overrides stores no sites (it does no
 graph's structure: every node's op, type, rank and inputs (by distance back), a parameter's shape, a conv's geometry, the
 roots' kinds. Shapes are left out, so one entry serves the net at any patch or batch. A graph not in the table takes the
 corpus's rules (prec.c `rules`): a training step stores activations (staged ones too) and runs the weights in mx4, with gradients
-in fp8; an inference step keeps f32 sites on the bf16 mma; the heads (`mark_heads`) stay f32 with bf16-mma weights. Nothing is
-searched or timed. A table hit also seeds `<cache>/prec`, so `NWC_PREC=search` takes the calibrated choice. `NWC_PREC=f32`
+in fp8; an inference step keeps f32 sites on the bf16 mma; the heads (`mark_heads`) stay f32 with bf16-mma weights, the attention
+bf16. Nothing is searched or timed (the rules are unchecked, so they stay conservative where a search would not).
+
+Every site is eligible for every format the kernels run; nothing is excluded by a rule. The search tries each candidate first
+with the heads at its formats, then with them protected (bits takes the first passing). The fused attention is a site (kind
+weight, its k calibrated): 4 runs the fp8 flash-attention forward. A conv's weight gradient runs on the block-scaled mma
+(below) when its weight site is 4 (e2m1), or 8 with an MX-stored input (e4m3), and the geometry fits (`nwc_wg_mx_ok`). The
+gap: a GEMM's operands (`OP_MATMUL`, a ViT's linear layers) are not sites, because there is no block-scaled GEMM kernel. They
+run bf16, which bounds what precision can buy on a transformer-heavy net: the winding model's inference at mx4 is 5% faster
+than bf16 at 96^3.
+
+Checkpoints record the precision their weights were trained in (`nwc.prec.train`, in nwc's format and safetensors metadata;
+`nt_prec_trained`): the format most of the training step's stored activations took under NWC_PREC, or NWC_ACT's, else the
+loaded checkpoint's carried over. An untagged checkpoint, or a torch .pt, is f32. An inference search compares its candidates
+against inference at that precision, not f32, so an mx4-trained net is judged against itself at mx4. The calibration's
+per-site errors stay against f32 values. A table hit also seeds `<cache>/prec`, so `NWC_PREC=search` takes the calibrated choice. `NWC_PREC=f32`
 (or `off`) is the old default: no sites, `NWC_ACT` / `NWC_GEMM` as set. `nwc test` sets it unless the mode says otherwise
 (testmodes `auto` runs the suite at `NWC_PREC=auto`; `NWC_T_PLAIN` tests unset `NWC_ACT*` and `NWC_GEMM`).
 
@@ -277,7 +291,7 @@ The table comes from one calibration over examples/nets (`scripts/preccal.sh OUT
 [--inc]` for the report and the lines). Each net runs `NWC_PREC=search` once per mode, untuned, with every candidate A/B'd
 (`NWC_PREC_ALL=1`). The choice is the cheapest passing candidate (`NWC_PREC_PICK=bits`, the search's default since; `time`
 is the old fastest-passing rule): a net is judged at the fewest bits within accuracy, whatever today's kernels make of them.
-Bits order: mx4 everywhere, mx4 activations with fp8 gradients, fp8, post-norm-only mx4 (the stored tensors f32, the staged
+Bits order: mx4 everywhere, mx4 activations with fp8 gradients, fp8, post-norm-only mx4 (the stored tensors bf16, the staged
 norm + activation operands mx4), fp8 with bf16-mma weights, post-norm-only fp8, bf16. Inference is A/B'd on weights trained for
 200 f32 steps (`NET_PRETRAIN`) on a learnable target (the input's sign at the output's position): random-init GroupNorm U-Nets
 amplify any rounding, and random labels collapse the output to a constant. Two A/B changes came with the calibration:
@@ -794,7 +808,8 @@ one GPU or two; the end loss of a 20-step run is noise.)
 
 `nwc_gpu_arch()` (`src/cc.c`) is device 0's compute capability x 10 (`NWC_CUDA_ARCH` overrides; 1200 on mcuda's emulator);
 mcc compiles for it (`--cuda-arch=860`, `890`, `1200a`; mcc refuses an instruction the target lacks, naming the GPU it needs,
-and its own SASS backend, nwc's default (`NWC_SASS=own`), is used on sm_120 only, the driver's ptxas elsewhere and for a kernel it
+and its own SASS backend, nwc's default (`NWC_SASS=own`), is used on sm_120, sm_100 / sm_103 and Ampere / Ada (sm_80, sm_86, sm_89; since microc 7069ed1: 116 of 119 GPU tests in each mode
+on an RTX 4070 Ti and an RTX A4000), the driver's ptxas elsewhere and for a kernel it
 refuses, each logged). What the kernels use (`nwc_gpu_has`):
 
 - sm_120a: the block-scaled `mma.m16n8k32.kind::mxf8f6f4` for an fp8 / mx4 input of a direct conv; e4m3 / e2m1 `cvt`.

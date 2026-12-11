@@ -37,6 +37,33 @@ NWC_TEST_F(ckpt_nwc, NWC_T_QUICK);
 static int test_ckpt_safetensors(void) { return roundtrip(1); }
 NWC_TEST_F(ckpt_safetensors, NWC_T_QUICK);
 
+/* the training precision tag (nwc.prec.train): saved from NWC_ACT's training, read back by either format; a torch checkpoint
+   or an untagged one is f32 */
+static int test_ckpt_prec_tag(void)
+{
+    const char *o = getenv("NWC_ACT");
+    char *keep = o ? strdup(o) : nullptr;
+    int bad = 0;
+    for (int st = 0; st < 2; st++) {
+        nt a = nt_param("a", 1, (int64_t[]){4});
+        const char *path = tpath(st ? "ckpt_p.safetensors" : "ckpt_p.nwck");
+        setenv("NWC_ACT", "mx4", 1);
+        bad |= st ? nt_save_safetensors(path) : nt_save(path);
+        if (keep) setenv("NWC_ACT", keep, 1);
+        else unsetenv("NWC_ACT");
+        nwc_ckpt_loaded_prec(nullptr);
+        bad |= st ? nt_load_safetensors(path) : nt_load(path);
+        bad |= strcmp(nwc_ckpt_trained(), "mx4") != 0;
+        nwc_ckpt_loaded_prec(nullptr);
+        bad |= strcmp(nwc_ckpt_trained(), "f32") != 0;
+        nt_free_all();
+        (void)a;
+    }
+    free(keep);
+    return bad;
+}
+NWC_TEST_F(ckpt_prec_tag, NWC_T_QUICK);
+
 static double step_loss(nt W, nt b, nt_opt *o, const float *x, const float *y)
 {
     float l;

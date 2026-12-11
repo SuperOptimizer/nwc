@@ -146,6 +146,22 @@ static void kv_set(int *n, char **k, char **v, const char *key, const char *val)
     if (*n < 64 && val) k[*n] = strdup(key), v[(*n)++] = strdup(val);
 }
 void nwc_ckpt_meta_set(const char *k, const char *v) { kv_set(&meta.n, meta.k, meta.v, k, v); }
+/* the precision the weights were trained in (meta "nwc.prec.train": f32, bf16, fp8, mx4): saved from this process's training
+   (prec.c nwc_prec_train_fmt), else the loaded checkpoint's carried over; an untagged checkpoint (a converted upstream one,
+   a torch .pt) f32. NWC_PREC's inference search compares against inference at it (prec.c) */
+static char ld_prec[8] = "f32";
+const char *nwc_ckpt_trained(void) { return ld_prec; }
+const char *nt_prec_trained(void) { return nwc_prec_train_fmt() ? nwc_prec_train_fmt() : ld_prec; }
+void nwc_ckpt_loaded_prec(const char *p)
+{
+    snprintf(ld_prec, sizeof ld_prec, "%s", p && (!strcmp(p, "bf16") || !strcmp(p, "fp8") || !strcmp(p, "mx4")) ? p : "f32");
+}
+static void tag_prec(void)
+{
+    const char *t = nwc_prec_train_fmt();
+    if (!t && strcmp(ld_prec, "f32")) t = ld_prec;
+    nwc_ckpt_meta_set("nwc.prec.train", t);   /* (null: untagged, f32) */
+}
 const char *nwc_ckpt_meta_get(const char *k)
 {
     for (int i = 0; i < lmeta.n; i++)
@@ -158,6 +174,7 @@ void *nwc_ckpt_blob(const nt_opt *o, size_t *len)
     wbuf f = {0};
     nt_node **ps;
     const int n = persist_list(&ps);
+    tag_prec();
     int nm = 0;
     for (int i = 0; i < meta.n; i++) nm += meta.v[i] != nullptr;
     const uint32_t ver = o || nm ? 2 : 1, cnt = (uint32_t)(n + extras.n);
@@ -243,6 +260,7 @@ int nwc_ckpt_load_blob(const void *blob, size_t len, nt_opt *o, const char *path
             free(k), free(v);
         }
     }
+    nwc_ckpt_loaded_prec(nwc_ckpt_meta_get("nwc.prec.train"));
     bad = 0;
 done:
     if (bad) { free_entries(got < (int)cnt ? got + 1 : (int)cnt, e); return -1; }
@@ -292,15 +310,25 @@ int nt_save_safetensors_opt(const char *path, const nt_opt *o)
     size_t sz = 0;
     FILE *h = open_memstream(&tmp, &sz);
     fputc('{', h);
-    int sep = 0;
-    if (o) {
+    int sep = 0, nm = 0;
+    tag_prec();
+    for (int i = 0; i < meta.n; i++) nm += meta.v[i] != nullptr;
+    if (o || nm) {
         char v[NOKEYS][32];
-        opt_vals(o, v);
         fputs("\"__metadata__\":{", h);
-        for (int i = 0; i < NOKEYS; i++) {
-            if (i) fputc(',', h);
-            jstr(h, okeys[i]), fputc(':', h), jstr(h, v[i]);
+        int c = 0;
+        if (o) {
+            opt_vals(o, v);
+            for (int i = 0; i < NOKEYS; i++) {
+                if (c++) fputc(',', h);
+                jstr(h, okeys[i]), fputc(':', h), jstr(h, v[i]);
+            }
         }
+        for (int i = 0; i < meta.n; i++)
+            if (meta.v[i]) {
+                if (c++) fputc(',', h);
+                jstr(h, meta.k[i]), fputc(':', h), jstr(h, meta.v[i]);
+            }
         fputc('}', h);
         sep = 1;
     }
@@ -403,6 +431,7 @@ static int jmeta(jp *j, nt_opt *tmp, int want)
             char *v = jstring(j);
             if (!v) { free(k); return 0; }
             if (want) opt_set(tmp, k, v);
+            kv_set(&lmeta.n, lmeta.k, lmeta.v, k, v);
             free(v);
         } else if (!jskip(j)) { free(k); return 0; }
         free(k);
@@ -480,6 +509,8 @@ int nt_load_safetensors_opt(const char *path, nt_opt *o)
     if (len < 8) goto done;
     memcpy(&hl, b, 8);
     if (hl > len - 8) goto done;
+    for (int q = 0; q < lmeta.n; q++) free(lmeta.k[q]), free(lmeta.v[q]);
+    lmeta.n = 0;
     {
         jp j = {b + 8, b + 8 + hl};
         const char *data = b + 8 + hl;
@@ -517,6 +548,7 @@ int nt_load_safetensors_opt(const char *path, nt_opt *o)
             }
         } while (eat(&j, ','));
     }
+    nwc_ckpt_loaded_prec(nwc_ckpt_meta_get("nwc.prec.train"));
     bad = 0;
 done:
     free(b);
