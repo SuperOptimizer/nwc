@@ -44,14 +44,14 @@ S=$P/$N/ssh; touch "$P/$N/used"
 echo "vast run: $N ($(sh "$P/status.sh" | awk -F'\t' -v n="nwc-$N" '$1 == n { print $4, $5 }')) for $SHA" >&2
 # the instance's mcc (once per rev) and tree (once per commit), and the build
 if [ "$(sh "$S" "cat /root/mcc.rev 2>/dev/null")" != "$REV" ]; then
-    sh "$S" "cat > /root/podmcc.sh" < "$(dirname "$0")/podmcc.sh" &&
-    sh "$S" "if [ \"\$(cat /usr/VERSION 2>/dev/null)\" = $REV ] && [ -x /usr/mcc ]; then ln -sf /usr/mcc /root/mcc; else
+    sh "$S" "cat > /root/podmcc.sh" < "$(dirname "$0")/../podmcc.sh" &&
+    sh "$S" "if [ \"\$(cat /usr/VERSION 2>/dev/null)\" = $REV ] && [ -x /usr/mcc ]; then rm -rf /root/mccd && mkdir -p /root/mccd && for f in mcc linux-x64 cuda VERSION; do ln -s /usr/\$f /root/mccd/\$f; done && ln -sf /root/mccd/mcc /root/mcc; else
         sh /root/podmcc.sh $REV /root/mcc-$REV > /root/podmcc.log 2>&1 || { tail -3 /root/podmcc.log; exit 1; }; ln -sf /root/mcc-$REV/mcc /root/mcc; fi
         echo $REV > /root/mcc.rev" || { echo "vast run: no mcc $REV on $N" >&2; exit 1; }
 fi
 sh "$S" "mkdir -p /root/w /root/cache && cd /root/w && { [ -d $SHA/.git ] || { rm -rf $SHA.t && git init -q $SHA.t && cd $SHA.t &&
     git fetch -q --depth 1 $U $SHA && git checkout -q FETCH_HEAD && cd .. && mv $SHA.t $SHA; }; } &&
-    cd $SHA && make -s -j\$(nproc) MCC=/root/mcc all examples > /root/w/$SHA.build.log 2>&1 || { tail -5 /root/w/$SHA.build.log; exit 1; }" ||
+    cd $SHA && make -s -j\$(nproc) MCC=\$(readlink -f /root/mcc) all examples > /root/w/$SHA.build.log 2>&1 || { tail -5 /root/w/$SHA.build.log; exit 1; }" ||
     { echo "vast run: $SHA did not fetch (pushed?) or build on $N" >&2; exit 1; }
 for a in "$@"; do   # (untracked small scripts among the words go along)
     [ -f "$a" ] && ! git ls-files --error-unmatch "$a" > /dev/null 2>&1 && [ "$(wc -c < "$a")" -le 65536 ] &&
@@ -60,7 +60,7 @@ done
 t1=$(date +%s)
 echo "vast run: ready in $((t1 - t0)) s; running" >&2
 q=; for a in "$@"; do q="$q '$(printf %s "$a" | sed "s/'/'\\\\''/g")'"; done
-sh "$S" "cd /root/w/$SHA && export NWC_MCC=/root/mcc NWC_CACHE=/root/cache NWC_TUNE=${NWC_TUNE:-cached} NWC_SEARCH=${NWC_SEARCH:-cached} && $q"
+sh "$S" "cd /root/w/$SHA && export NWC_MCC=\$(readlink -f /root/mcc) NWC_CACHE=/root/cache NWC_TUNE=${NWC_TUNE:-cached} NWC_SEARCH=${NWC_SEARCH:-cached} && $q"
 rc=$?
 touch "$P/$N/used"
 echo "vast run: exit $rc after $(($(date +%s) - t1)) s on $N" >&2

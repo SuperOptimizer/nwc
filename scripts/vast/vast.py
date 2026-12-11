@@ -166,7 +166,10 @@ def deploy(name, bid=True, maxdph=None):
         if bid: body["price"] = o["_price"]
         r = call("PUT", f"asks/{o['id']}/", body)
         if not r.get("success") or not r.get("new_contract"):
-            print(f"vast: offer {o['id']} refused: {str(r)[:200]}", file=sys.stderr); continue
+            # (an answer of success False can still carry a new contract - an instance made: destroyed, never left;
+            # the answer's instance_api_key is never printed)
+            if r.get("new_contract"): call("DELETE", f"instances/{r['new_contract']}/")
+            print(f"vast: offer {o['id']} refused ({r.get('error') or r.get('msg') or 'success false'})", file=sys.stderr); continue
         open(os.path.join(d, "owner"), "w").write(f'{os.environ.get("VAST_OWNER") or os.getppid()}\n')
         json.dump({"id": r["new_contract"], "offer": o["id"], "rate": o["_rate"], "bid": bid, "image": image,
                    "t": int(time.time()), "gpu": o.get("gpu_name"), "num_gpus": o.get("num_gpus"),
@@ -206,8 +209,8 @@ def wait_ssh(name, iid, secs):
         if os.path.exists(f) and os.system(f"sh {f} 'echo up' 2>/dev/null | grep -q up") == 0:
             print(f"vast: nwc-{name} ssh up in {time.time() - t0:.0f} s"); return True
         i = next((x for x in instances() if x["id"] == iid), None)
-        if i is None: return False
-        if (i.get("status_msg") or "").lower().startswith("error"):
+        if i is None and time.time() - t0 > 90: return False   # (a new instance is not listed at once)
+        if i and (i.get("status_msg") or "").lower().startswith("error"):
             print(f"vast: {i['status_msg'][:200]}", file=sys.stderr); return False
         time.sleep(15)
     return False
@@ -281,6 +284,35 @@ def caps():
     except FileNotFoundError: pass
     return c
 
+def budget(credit):
+    """PODS/budget: the phase's cumulative budget - "phase NAME", "NAME DOLLARS START_CREDIT" lines (setup 100 102.68:
+    the user's ~$100 for all testing and setup, 2026-12-11; fullrun 1000 for mega's full run, switched to by the user
+    once they top up and say go: its line gets the credit then). Spent = the phase's start credit - the credit now.
+    Warnings at 50, 75, 90 % (once each, PODS/budget.log and the spend line); at 100 % everything but gates is refused.
+    Returns (phase, spent, dollars, frac)."""
+    ph, lines = "setup", {}
+    try:
+        for l in open(os.path.join(PODS, "budget")):
+            p = l.split()
+            if not p or p[0].startswith("#"): continue
+            if p[0] == "phase" and len(p) > 1: ph = p[1]
+            elif len(p) >= 3: lines[p[0]] = (float(p[1]), float(p[2]))
+    except FileNotFoundError: pass
+    if ph not in lines: return (ph, 0.0, 0.0, 0.0)
+    dollars, start = lines[ph]
+    spent = max(start - credit, 0.0); fr = spent / dollars if dollars else 0.0
+    wl = os.path.join(PODS, "budget.warned")
+    try: done = set(open(wl).read().split())
+    except FileNotFoundError: done = set()
+    for lv in (50, 75, 90, 100):
+        k = f"{ph}:{lv}"
+        if fr * 100 >= lv and k not in done:
+            msg = (f"{time.strftime('%m-%d %H:%M')} vast budget WARNING: {ph} at {fr * 100:.0f} % (${spent:.2f} of ${dollars:.0f})"
+                   + (": non-gate spending paused" if lv == 100 else ""))
+            open(os.path.join(PODS, "budget.log"), "a").write(msg + "\n"); print(msg, file=sys.stderr)
+            open(wl, "a").write(k + "\n")
+    return (ph, spent, dollars, fr)
+
 def klass(name):   # an instance's purpose, from its name: gate*, perf*/pool*, mega*/train*, else general
     n = name[4:] if name.startswith("nwc-") else name
     if n.startswith("gate"): return "gate"
@@ -308,18 +340,21 @@ def spend(rate=None, cls=None, name=None):
     for l in keep:
         p = l.split(); pend[p[2]] = pend.get(p[2], 0) + float(p[1])
     c = caps(); credit = call("GET", "users/current/").get("credit", 0)
+    ph, bspent, bd, bfr = budget(credit)
     tl, tp = sum(live.values()), sum(pend.values())
     print("vast spend: " + ", ".join(f"{k} ${live.get(k, 0):.3f}+{pend.get(k, 0):.3f}/{c.get(k, c['general']):.2f}"
                                      for k in ("gate", "perf", "mega-train", "general")) +
-          f"; total ${tl:.3f}+{tp:.3f}/{c['total']:.2f} $/h; credit ${credit:.2f}")
+          f"; total ${tl:.3f}+{tp:.3f}/{c['total']:.2f} $/h; credit ${credit:.2f}"
+          + (f"; budget {ph} ${bspent:.2f} of ${bd:.0f} ({bfr * 100:.0f} %)" if bd else ""))
     if rate is None:
         open(L, "w").write("".join(l + "\n" for l in keep)); return 0
     cls = cls or (klass(name) if name else "general")
     if cls not in c: cls = "general"
-    ok = (live.get(cls, 0) + pend.get(cls, 0) + rate <= c[cls]) and tl + tp + rate <= c["total"] and credit > 5
+    ok = (live.get(cls, 0) + pend.get(cls, 0) + rate <= c[cls]) and tl + tp + rate <= c["total"] and credit > 5 \
+        and (bfr < 1.0 or cls == "gate")
     if ok and os.environ.get("VAST_SPEND_DRY") != "1": keep.append(f"{now} {rate} {cls} {'nwc-' + name if name else ''}".strip())
     open(L, "w").write("".join(l + "\n" for l in keep))
-    if not ok: print(f"vast spend: over the {cls} cap or the total (or under $5 of credit): +{rate:.3f}"); return 1
+    if not ok: print(f"vast spend: over the {cls} cap or the total, under $5 of credit, or the {ph} budget spent: +{rate:.3f}"); return 1
     return 0
 
 def main(a):
