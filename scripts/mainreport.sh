@@ -102,12 +102,18 @@ fi
 LOCK=/tmp/intgate-gpu0.lock   # (the gate queue's GPU: its lock is its own, scripts/gateq.sh)
 grep -qsw gpu0 "${GATEQ:-/data/nwc-gateq}/gpus" && LOCK=/tmp/intgate-q-gpu0.lock
 exec 9> "$LOCK"
+# (and the agents' lock, /tmp/intgate-gpu0.lock, which their scripts/gpurun.sh jobs take on gpu0 between gates; both at
+# once or neither: holding one while waiting for the other would stall the gate queue's holder)
+exec 7> /tmp/intgate-gpu0.lock
 end=$(($(date +%s) + 7200))
 while :; do
-    if flock -n 9; then
-        o=$(cat "$LOCK.owner" 2>/dev/null)
-        { [ -z "$o" ] || ! grep -qs intgate "/proc/${o##*-}/cmdline"; } && break
-        flock -u 9
+    if [ "$LOCK" = /tmp/intgate-gpu0.lock ] || flock -n 7; then
+        if flock -n 9; then
+            o=$(cat "$LOCK.owner" 2>/dev/null)
+            { [ -z "$o" ] || ! grep -qs intgate "/proc/${o##*-}/cmdline"; } && break
+            flock -u 9
+        fi
+        flock -u 7
     fi
     [ "$(date +%s)" -lt "$end" ] || { echo "mainreport: gpu0 busy for 2 h"; exit 1; }
     sleep 30
