@@ -80,6 +80,17 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
    private HF copy of its references (verditelabs/nwc-refs, zstd: scripts/vast/hfrefs.py uploaded them once, niced
    and throttled; scripts/refs.sh fetches them once per instance, the token over ssh's stdin into a 600 header
    file, deleted after) and the public checkpoint (scrollprize/winding_surface_model).
+   **Timing on vast**: `scripts/gpurun.sh -g vast[:TYPE] CMD` (scripts/vast/run.sh) runs CMD on an instance of the
+   warm pool (nwc-poolN, class perf: one reused while free, else one rented, at most 2; idle 20 min, sweep.sh destroys
+   it) in this checkout's commit as GitHub has it - push first - built there with the README's mcc and the
+   instance's own kernel cache; an untracked script of CMD's (ab.sh, <= 64 KB) goes along, data never does. TYPE: big
+   (30+ GB), or NxGPU (4x5090, 8xPRO6000: a multi-GPU box; deploy records its pcie_bw, gpu_lanes and the container's
+   topology in /data/nwc-vast/NAME/p2p.txt, peer access being the multi-GPU code's own check). First run: ufsm_tiny
+   train on a pooled PRO 4000, 15 s to ready, 6 s to run.
+   **Budget** (/data/nwc-vast/budget): a cumulative budget per phase - setup $100 (all testing and setup, the user's
+   2026-12-11), then fullrun $1,000 once the user tops up and says go (its line given the credit then; `phase
+   fullrun`). Spent = the phase's start credit - the credit; warnings at 50, 75 and 90 % in budget.log and every spend
+   line; at 100 % nothing but gates is rented.
    **Long training** on interruptible instances: `scripts/vast/train.sh NAME CMD` (in /data/nwc-vast, setsid nohup)
    rents nwc-NAME (heavy ranking, 150 GB disk), sets up the training repo (TRAIN_REPO, SuperOptimizer/mega, with its
    submodules) and mcc from GitHub, and runs CMD with NWC_CKPT_DIR=/root/ckpt, restarting it whenever the instance is
