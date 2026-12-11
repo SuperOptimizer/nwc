@@ -97,6 +97,9 @@ typedef struct {
     int wgq;                     /* the weight gradient on kind::mxf4 (kern dmx 2 on a weight gradient: emit_wgq_*) */
     int64_t NP, nu, nys, nzs, ys;   /* ... K-units (64 voxels e2m1, 32 e4m3) a row; the conv's units, along y, z; rows a unit */
     int t5;                      /* bf16 on tcgen05 (sm_100a / sm_103a; emit_fwd_t5, emit_pack_t5) */
+    int pt;                      /* persistent tiles (dv[8] 4): a block walks tiles blockIdx.x, + gridDim.x, ..., the next tile's
+                                    staging between this one's mma groups (ST 2); emit_fwd_bf16 */
+    int64_t pgrid;               /* pt: the blocks along the tiles */
     int tp, TU;                  /* mx 2, input channels an odd number of 32-blocks: K 64 = a pair of taps x 32 channels (ultra's conv.cu),
                                     chunks of 32 channels, 16 bytes a position; TU the K units a chunk (tap pairs; else the taps) */
 } dplan;
@@ -351,7 +354,17 @@ static void plan(const kern *k, dplan *c)
         c->nthr = 32 * KD * KH;
         c->Cop = rup(c->Co, c->BM);
     }
-    c->TU = c->tp || (c->sp && c->mx == 2) ? (c->T + 1) / 2 : c->T;
+    /* persistent tiles (dv[8] 4; NWC_CONV_PT=1 where the plan has no form chosen): the bf16 forward form of one input chunk (the
+       192^3 data gradients of 32 channels: a block staged its tile once, then multiplied, its loads' latency exposed - ncu: 53 % of
+       the stalls the staging's arithmetic waiting on its loads, 86 % of cycles no warp eligible). A block walks the tiles and
+       stages the next one's chunk between this one's mma groups, double buffered (fwd_chunk's ST 2) */
+    {
+        const char *pe = getenv("NWC_CONV_PT");
+        const int want = dv[8] == 4 || (!dv[8] && pe && !strcmp(pe, "1"));
+        c->pt = want && k->kind == K_CONV && !c->wg && c->bf && !c->mx && !c->wino && !c->t5 && !c->sp && !c->qo && !k->msk && !k->nst && !k->q2 &&
+                !k->qx && !k->dph[0] && !k->s2d && c->Cip == c->CK;
+        if (c->pt) c->ST = 2;
+    }
     c->PZ = c->TZ + KD - 1, c->PY = c->TY + KH - 1, c->PX = c->TX + KW - 1;
     c->nt[0] = cdiv(c->O[0], c->TZ), c->nt[1] = cdiv(c->O[1], c->TY), c->nt[2] = cdiv(c->O[2], c->TX);
     c->ntile = c->N * c->nt[0] * c->nt[1] * c->nt[2];
@@ -374,6 +387,11 @@ static void plan(const kern *k, dplan *c)
     } else if (!c->wg && c->bf) {
         c->sbuf = (size_t)c->PZ * c->PY * c->PX * c->SW * 4;
         c->smem = c->sbuf * (size_t)c->ST;
+        if (c->pt) {   /* (the blocks an SM the shared memory lets: 100 KB an SM on sm_120) */
+            if (!dv[4]) c->MB = 2 * (c->smem + 1024) <= 102400 ? 2 : 1;
+            c->pgrid = (int64_t)c->MB * sms();
+            if (c->pgrid > c->ntile) c->pgrid = c->ntile;
+        }
     } else if (!c->wg) {
         c->PS = c->PX * c->PY;
         while (c->PS % 32 != 8) c->PS++;
@@ -515,7 +533,7 @@ void nwc_conv_grid(const kern *k, unsigned grid[3], unsigned block[3], size_t *s
     }
     block[0] = (unsigned)c.nthr, *smem = c.smem;
     if (c.wg) grid[0] = (unsigned)c.chunks, grid[1] = (unsigned)(c.cbm * cdiv(c.Ci, c.BN)), *zero = c.chunks > 1;
-    else grid[0] = (unsigned)c.ntile, grid[1] = (unsigned)c.cbm;
+    else grid[0] = (unsigned)(c.pt ? c.pgrid : c.ntile), grid[1] = (unsigned)c.cbm;
 }
 
 int nwc_conv_bf(const kern *k)
@@ -1595,7 +1613,13 @@ static int64_t out_dx(const jprog *p, const kern *k)
 }
 
 /* the forward form's epilogue (bf16 and mx: the m16n8 accumulators): the output, the group statistics */
+static void fwd_epi_body(sbuf *b, const jprog *p, const kern *k, const dplan *c);
 static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
+{
+    fwd_epi_body(b, p, k, c);
+    sb(b, "}\n");
+}
+static void fwd_epi_body(sbuf *b, const jprog *p, const kern *k, const dplan *c)
 {
     /* the sums: c0 c1 (row g, cols 2t, 2t + 1), c2 c3 (row g + 8) */
     const int64_t cl = p->slot[k->out].cl;
@@ -1657,7 +1681,6 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
         stats_flush(b, k, c);
         st_bf = 0;
     }
-    sb(b, "}\n");
 }
 
 /* the bf16 forward form's staging: element e of the chunk at channel c0 (an expression) into the words at dst. Mode 0 loads and
@@ -1702,6 +1725,7 @@ static int fst_total(const jprog *p, const kern *k, const dplan *c)
 {
     return c->PZ * c->PY * c->PX * (cl_plain(p, k) >= 0 ? c->CK / 4 : c->CK / 2);
 }
+static _Thread_local int fst_next;   /* fst_piece stages the next tile (persistent tiles: nx0, ny0, nz0, nn) */
 /* element threadIdx.x + off into registers suffixed j, branch free: past the end it loads the last one and stores nothing (s<j>
    -1), as it does unless ok (an expression) */
 static void fst_piece(sbuf *b, const jprog *p, const kern *k, const dplan *c, const char *c0, int j, int off, const char *ok, int ind)
@@ -1710,6 +1734,7 @@ static void fst_piece(sbuf *b, const jprog *p, const kern *k, const dplan *c, co
     if (cl_plain(p, k) >= 0) sb(b, "%*sfloat4 u%d;\n", ind, "", j);
     else sb(b, "%*sfloat lo%d, hi%d;\n", ind, "", j, j);
     sb(b, "%*sint s%d;\n%*s{\n", ind, "", j, ind, "");
+    if (fst_next) sb(b, "%*s    const int x0 = nx0, y0 = ny0, z0 = nz0;\n%*s    const int64_t n = nn;\n", ind, "", ind, "");   /* (pt: the next tile's) */
     if (off + c->nthr <= tot) sb(b, "%*s    const int e = threadIdx.x + %d;\n", ind, "", off);
     else sb(b, "%*s    const int e0 = threadIdx.x + %d, e = e0 < %d ? e0 : %d;\n", ind, "", off, tot, tot - 1);
     fst_el(b, p, k, c, c0, "", j, 1, ind + 4);
@@ -1760,7 +1785,11 @@ static void fwd_chunk(sbuf *b, const jprog *p, const kern *k, const dplan *c, in
     const int lag = 2;
     for (int gi = 0, pl = 0, ps = 0; gi < G; gi++) {
         const int kc = gi / c->T, tap = gi % c->T, tz = tap / (KH * KW), ty = tap / KW % KH, tx = tap % KW;
-        for (; c->ST == 2 && pl < NI && pl * G / NI <= gi; pl++) fst_piece(b, p, k, c, "c1", pl, pl * c->nthr, "nx", ind);
+        for (; c->ST == 2 && pl < NI && pl * G / NI <= gi; pl++) {
+            fst_next = c->pt;
+            fst_piece(b, p, k, c, c->pt ? "0" : "c1", pl, pl * c->nthr, c->pt ? "hn" : "nx", ind);
+            fst_next = 0;
+        }
         if (tail && gi == c->T) sb(b, "%*sif (c0 < %lld) {\n", ind, "", (long long)(c->Cip - c->CK));
         sb(b, "%*s{\n", ind, "");
         for (int i = 0; i < c->MT; i++)
@@ -1810,6 +1839,24 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
            (long long)(c->Cop / 16 * c->T * KC * 128), c->BM / 16, c->MT, (long long)(c->T * KC));
     for (int i = 0; i < c->MT; i++)
         for (int j = 0; j < c->NT; j++) sb(b, "    float d%d_%d_0 = 0.f, d%d_%d_1 = 0.f, d%d_%d_2 = 0.f, d%d_%d_3 = 0.f;\n", i, j, i, j, i, j, i, j);
+    if (c->pt) {   /* persistent tiles: the first tile staged, then each tile's mma with the next one's staging, its epilogue */
+        sb(b, "    int it = 0;\n    {\n");
+        tile_of(b, c, "blockIdx.x");
+        fst_all(b, p, k, c, "0", "xs", 4);
+        sb(b, "    }\n    for (unsigned tl = blockIdx.x; tl < %lldu; tl += gridDim.x, it++) {\n", (long long)c->ntile);
+        tile_of(b, c, "tl");
+        sb(b, "    const unsigned tn = tl + gridDim.x;\n    const int hn = tn < %lldu, c0 = 0;\n    unsigned nbt = hn ? tn : tl;\n", (long long)c->ntile);
+        sb(b, "    const int nx0 = (int)(nbt %% %lld) * %d; nbt /= %lld;\n", (long long)c->nt[2], c->TX, (long long)c->nt[2]);
+        sb(b, "    const int ny0 = (int)(nbt %% %lld) * %d; nbt /= %lld;\n", (long long)c->nt[1], c->TY, (long long)c->nt[1]);
+        sb(b, "    const int nz0 = (int)(nbt %% %lld) * %d; nbt /= %lld;\n", (long long)c->nt[0], c->TZ, (long long)c->nt[0]);
+        sb(b, "    const int64_t nn = nbt;\n");
+        fwd_chunk(b, p, k, c, KC, 4);
+        fwd_epi_body(b, p, k, c);
+        for (int i = 0; i < c->MT; i++)
+            for (int j = 0; j < c->NT; j++) sb(b, "    d%d_%d_0 = d%d_%d_1 = d%d_%d_2 = d%d_%d_3 = 0.f;\n", i, j, i, j, i, j, i, j);
+        sb(b, "    }\n}\n");
+        return;
+    }
     sb(b, "    if (act) {\n");
     if (c->ST == 2) fst_all(b, p, k, c, "0", "xs", 4);
     sb(b, "    for (int c0 = 0, it = 0; c0 < %lld; c0 += %d, it++) {\n", (long long)c->Cip, c->CK);
