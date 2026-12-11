@@ -92,15 +92,26 @@ t1=$(date +%s)
 WL=${GPURUN_DIR:-/tmp}/gpurun-wait JD=${GPURUN_DIR:-/tmp}/gpurun-jobs LD=${GPURUN_DIR:-/tmp}   # (GPURUN_DIR: a test's)
 mkdir -p "$WL" "$JD" 2>/dev/null
 me=$WL/$(date +%s%N)-$$
-echo "$GS $SH $*" > "$me"
+# (a waiter's file: "v2 GPUS SH EST COMMAND", GPUS comma-separated: the first line a waiter behind reads (older); the
+# old "GPUS SH COMMAND", GPUS space-separated, matched a GPU number anywhere in it - SH's 0 too - so a -g 1 job held gpu0
+# for every waiter behind it while gpu0 sat idle, 2026-12-11)
+echo "v2 $(echo $GS | tr ' ' ,) $SH $EST $*" | tr '\n' ' ' > "$me"
 trap 'rm -f "$me"' EXIT
 trap 'exit 130' INT TERM HUP
 gated() { grep -qsw gpu0 "$Q/gpus" && [ -n "$(ls -A "$Q/req" 2>/dev/null)" ]; }   # (gpu0's queue has a gate)
-older() {   # G: a live waiter that came before this one and may take G
+older() {   # G: a live waiter that came before this one and could take G now (gpu0: none past the cap while gates use it)
     for w in $(ls "$WL" | sort); do
         [ "$WL/$w" = "$me" ] && return 1
         kill -0 "${w##*-}" 2>/dev/null || { rm -f "$WL/$w"; continue; }
-        read -r wg < "$WL/$w"; case " $wg " in *" $1 "*) return 0 ;; esac
+        read -r v a b c _ < "$WL/$w"
+        if [ "$v" = v2 ]; then wg=$(echo "$a" | tr , ' ') we=$c
+        else   # (an older gpurun.sh's "GPUS SH COMMAND": "1 0 0 ..." is any, else the first field)
+            case "$a $b" in [01]\ [01]) wg="$v $a" ;; *) wg=$v ;; esac
+            we=0
+        fi
+        case " $wg " in *" $1 "*) ;; *) continue ;; esac
+        [ "$1" = 0 ] && [ "${we:-0}" -gt "$CAP" ] 2>/dev/null && grep -qsw gpu0 "$Q/gpus" && continue
+        return 0
     done
     return 1
 }
