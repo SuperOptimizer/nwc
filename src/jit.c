@@ -43,9 +43,9 @@ double nwc_wall(void)
 static void jt_dump(void)
 {
     const nwc_jt_t *j = &nwc_jt;
-    fprintf(stderr, "nwc jit times: mcc %.1f s (%ld runs, %ld cached) | precompile (ptxas) %.1f s (%ld modules, %ld kernels) | gemm tune %.1f s (%ld kernels, launches %.1f s / %ld) | "
+    fprintf(stderr, "nwc jit times: mcc %.1f s (%ld runs, %ld cached) | precompile (ptxas) %.1f s (%ld modules, %ld kernels) | gemm tune %.1f s (%ld kernels, mcc %.1f s, SASS %.1f s, launches %.1f s / %ld) | "
             "conv tune %.1f s (%ld kernels, %ld rounds, launches %.1f s / %ld, loads %.1f s, warm-ups %ld) | shipped picks %ld | search %.1f s | builds %ld, %.1f s | first runs %.1f s\n",
-            j->mcc, j->nmcc, j->nccache, j->pre, j->npre, j->nprek, j->tgemm, j->ngemm, j->tgl, j->ngl, j->tconv, j->nconv, j->nrounds, j->tcl, j->ncl, j->tload, j->nwarm, j->nship, j->srch, j->nbuild, j->build, j->first);
+            j->mcc, j->nmcc, j->nccache, j->pre, j->npre, j->nprek, j->tgemm, j->ngemm, j->tgcc, j->tgpre, j->tgl, j->ngl, j->tconv, j->nconv, j->nrounds, j->tcl, j->ncl, j->tload, j->nwarm, j->nship, j->srch, j->nbuild, j->build, j->first);
 }
 /* A worker (NWC_PRECOMPILE_WORKER): its context made at once (while the parent still runs mcc), then work from stdin, a
    record a kernel ("item items path", PRE_REC bytes: written whole, read whole), and a byte down stdout for each done. */
@@ -78,6 +78,13 @@ __attribute__((constructor)) static void precompile_child(void)
         char fp[1200];
         snprintf(fp, sizeof fp, "%s%s/sass-fallbacks.log", getenv("NWC_CACHE") ? getenv("NWC_CACHE") : getenv("HOME") ? getenv("HOME") : "/tmp", getenv("NWC_CACHE") ? "" : "/.cache/nwc");   /* (not made here: a constructor does not fail; mcuda writes it only when the directory is there) */
         setenv("MCUDA_SASS_FALLBACKS", fp, 0);
+    }
+    /* mcuda's thread pools (MCUDA_THREADS: its default the machine's online cores, a pod's 256 under a 31-core quota): this
+       process's sized to the cores it may use (nwc_cpus); a precompile worker's set by its parent (pool_open) */
+    if (!getenv("MCUDA_THREADS")) {
+        char nt[16];
+        snprintf(nt, sizeof nt, "%d", nwc_cpus());
+        setenv("MCUDA_THREADS", nt, 0);
     }
     if (!getenv("NWC_PRECOMPILE_WORKER")) return;
     const int verbose = getenv("NWC_JIT_VERBOSE") != nullptr;
@@ -229,7 +236,11 @@ static void pool_open(void)
     nwc_perflint();   /* (NWC_PERFLINT sets MCC_PERF_REMARKS for the workers to inherit) */
     if (pool.n || strcmp(mcuda_backend(), "gpu")) return;
     const char *e = getenv("NWC_JIT_PROCS");
+    /* (at most 12 by default: more ran slower - each worker slower as they were added, their CPU time growing with them.
+       Cold, untuned, RTX PRO 4500 pod with 31 cores, precompile: vwt infer (95 kernels) 4 workers 2.0 s, 8 1.7 s, 30 4.3 s;
+       papyrus train (243) 8 3.0 s, 16 3.1 s, 30 4.4 s; winding train (944) 8 6.0 s, 16 4.8 s, 30 5.4 s) */
     int n = e ? atoi(e) : nwc_cpus() > 2 ? nwc_cpus() - 1 : 1;
+    if (!e && n > 12) n = 12;
     /* own SASS (sm_120, sm_100 / sm_103): the workers make no context (no GPU memory, none of the driver's lock), see
        precompile_child */
     const char *ms = getenv("MCUDA_SASS");
@@ -246,11 +257,15 @@ static void pool_open(void)
     }
     int cnt = 0;
     for (char **v = environ; *v; v++) cnt++;
-    char **env = malloc(sizeof *env * (size_t)(cnt + 3));
+    char **env = malloc(sizeof *env * (size_t)(cnt + 4));
     int j = 0;
     for (char **v = environ; *v; v++)
-        if (strncmp(*v, "NWC_PRECOMPILE", 14)) env[j++] = *v;
+        if (strncmp(*v, "NWC_PRECOMPILE", 14) && strncmp(*v, "MCUDA_THREADS=", 14)) env[j++] = *v;
     env[j++] = (char *)"NWC_PRECOMPILE_WORKER=1";
+    /* (each worker's mcuda threads: the workers are the parallelism, one a core; NWC_JIT_WTHREADS=n: n each) */
+    static char wt[48];
+    snprintf(wt, sizeof wt, "MCUDA_THREADS=%d", getenv("NWC_JIT_WTHREADS") ? atoi(getenv("NWC_JIT_WTHREADS")) : 1);
+    env[j++] = wt;
     if (own) env[j++] = (char *)"NWC_PRECOMPILE_OWN=1";
     env[j] = nullptr;
     char *argv[] = {(char *)"nwc-precompile", nullptr};
@@ -973,9 +988,12 @@ static void tune(jprog *p, void **scratch)
         }
         for (int q = 0; q < nl; q++) cached &= nwc_cc_cached(srcs[q], 1);
         if (!cached) pool_open();
+        const double tc0 = nwc_wall();
         char **paths = nwc_cc_many(srcs, nl, 1);
+        const double tc1 = nwc_wall();
         for (int q = 0; q < nl; q++) mods[q] = ptx_module(paths[q]), free(srcs[q]);
         cu_precompile_many(paths, mods, nl, nkern);
+        nwc_jt.tgcc += tc1 - tc0, nwc_jt.tgpre += nwc_wall() - tc1;
         for (int q = 0; q < nl; q++) free(paths[q]);
         free(paths);
         const double jl0 = nwc_wall();
@@ -2355,6 +2373,7 @@ static double mac_rate(int bf, const char *name)
     return bf == 2 ? (a >= 890 ? 2 * r : r) : bf ? r : 128;
 }
 
+static void ht_lint(void);
 static void prof_dump(void)
 {
     static int done;   /* (microc's exit can run an atexit handler twice) */
@@ -2417,6 +2436,7 @@ static void prof_dump(void)
             nwc_lint_kernel(profs[i].id, what, profs[i].kn, profs[i].t, f, profs[i].n);
         }
     }
+    ht_lint();
     nwc_lint_report();
     nprof = 0;   /* printed once: the cleanup's dump and the atexit one must not both print it */
 }
@@ -2667,7 +2687,7 @@ static void nancheck_slot(jprog *p, int i, void **B, int s, const char *what)
     if (q->dt != NT_F32 || q->cl || !q->numel) return;
     float *h = malloc((size_t)q->numel * 4);
     const cudaError_t e = cudaStreamSynchronize(gstream);
-    if (e) nwc_fail("nancheck: kernel %d %s (kind %d): CUDA error %d (%s)", i, kname(i), p->k[i].kind, (int)e, cudaGetErrorString(e));
+    if (e) nwc_fail("nancheck: kernel %d %s (kind %d): CUDA error %d (%s)", i, (p->kn ? p->kn[i] : kname(i)), p->k[i].kind, (int)e, cudaGetErrorString(e));
     ck(cudaMemcpy(h, B[s], (size_t)q->numel * 4, cudaMemcpyDeviceToHost), "nancheck");
     int64_t bad = 0, first = -1;
     for (int64_t j = 0; j < q->numel; j++)
@@ -2675,13 +2695,13 @@ static void nancheck_slot(jprog *p, int i, void **B, int s, const char *what)
     if (!strcmp(getenv("NWC_NANCHECK"), "2")) {   /* (2: each output's hash too, to compare runs) */
         uint64_t hs = 1469598103934665603ull;
         for (int64_t j = 0; j < q->numel; j++) hs = (hs ^ (uint64_t)((const uint32_t *)h)[j]) * 1099511628211ull;
-        fprintf(stderr, "nancheck: run %d kernel %d %s kind %d %s slot %d hash %016llx\n", p->gruns, i, kname(i), p->k[i].kind, what, s, (unsigned long long)hs);
+        fprintf(stderr, "nancheck: run %d kernel %d %s kind %d %s slot %d hash %016llx\n", p->gruns, i, (p->kn ? p->kn[i] : kname(i)), p->k[i].kind, what, s, (unsigned long long)hs);
     }
     free(h);
     if (bad) {
         const kern *k = &p->k[i];
         fprintf(stderr, "nancheck: kernel %d %s (kind %d dw %d dph %lld nst %d nxo %d) %s slot %d: %lld of %lld non-finite, first at %lld\n", i,
-                kname(i), k->kind, k->dw, (long long)k->dph[0], k->nst, k->nxo, what, s, (long long)bad, (long long)q->numel, (long long)first);
+                (p->kn ? p->kn[i] : kname(i)), k->kind, k->dw, (long long)k->dph[0], k->nst, k->nxo, what, s, (long long)bad, (long long)q->numel, (long long)first);
         for (int j = 0; j < p->nk; j++)
             if (p->k[j].out == s || (j > i - 12 && j < i + 12))
                 fprintf(stderr, "  k%d: kind %d out %d dph %lld %lld %lld R %lld %lld %lld\n", j, p->k[j].kind, p->k[j].out, (long long)p->k[j].dph[0],
@@ -2900,6 +2920,9 @@ static void prog_drop(jprog *p)
                 if (p->gexec) cudaGraphExecDestroy((cudaGraphExec_t)p->gexec);
                 for (int r = 0; p->ostage && r < p->nroot; r++)
                     if (p->ostage[r]) cudaFreeHost(p->ostage[r]);
+                for (int r = 0; p->oside && r < p->nroot; r++)
+                    if (p->oside[r]) cudaFree(p->oside[r]);
+                free(p->oside);
                 for (int k = 0; p->plan && k < p->nk; k++) free(p->plan[k].sl);
                 free(p->plan), free(p->ostage), free(p->gB), free(p->gdst);
                 /* mcuda keeps every module it was shown, and its PTX, for the life of the process (there is no unregister):
@@ -3368,6 +3391,41 @@ static void ht_dump(void)
 }
 static int ht_on(void) { return ht.on; }
 static double htl;
+/* NWC_HOSTTIME, or NWC_PERFLINT (its step remarks: ht_lint, no dump of its own) */
+static void ht_start(void)
+{
+    if (ht.on) return;
+    const int dump = getenv("NWC_HOSTTIME") && strcmp(getenv("NWC_HOSTTIME"), "0");
+    if (!dump && !nwc_perflint()) return;
+    ht.on = 1, htl = wall();
+    if (dump) atexit(ht_dump);
+}
+/* the step's host time as remarks: each phase the host spends on its own (not enqueueing or waiting for the device: a profiled
+   run launches kernel by kernel, so those two are not the step's), its ms a step */
+static void ht_lint(void)
+{
+    if (!ht.on || !ht.runs) return;
+    static const char *const fix[8] = {
+        "the loop's own work (sampling, metrics, logging) overlapped with the device: a prefetching loader, metrics read every n steps",
+        "the trace built again each step: step replay (docs/internals.md: Step replay) or a frozen program (nt_freeze)",
+        "a long graph key hashed each step: step replay",
+        "inputs uploaded each step: pinned and prefetched inputs (nt_input_async), a smaller input dtype (u8 / bf16)",
+        nullptr, nullptr,
+        "fewer or smaller outputs read back each step (losses and metrics every n steps; outputs kept on the device)",
+        "outputs assigned and read on the host each step: fewer reads"};
+    double tot = 0;
+    for (int i = 0; i < 8; i++) tot += ht.t[i];
+    const double n = (double)ht.runs;
+    for (int i = 0; i < 8; i++) {
+        const double ms = 1e3 * ht.t[i] / n;
+        if (!fix[i] || ms < 0.05 || ht.t[i] < 0.02 * tot) continue;
+        nwc_remark_ms("run", 1, "step-host", ms, fix[i], "%s: %.3f ms a step on the host (%.0f %% of the host's step), the device idle unless it overlaps", htn[i], ms,
+                      100 * ht.t[i] / tot);
+    }
+    if (getenv("NWC_GRAPH") && !strcmp(getenv("NWC_GRAPH"), "0"))
+        nwc_remark_ms("run", 1, "step-nograph", 1e3 * ht.t[4] / n, "NWC_GRAPH unset (a step replayed as one CUDA graph)",
+                      "NWC_GRAPH=0: each kernel launched on its own, %.3f ms a step enqueueing", 1e3 * ht.t[4] / n);
+}
 static void htp(int ph)
 {
     if (!ht.on) return;
@@ -3378,7 +3436,7 @@ static void htp(int ph)
 
 void nwc_ht_step_begin(void)
 {
-    if (!ht.on && getenv("NWC_HOSTTIME") && strcmp(getenv("NWC_HOSTTIME"), "0")) ht.on = 1, atexit(ht_dump), htl = wall();
+    ht_start();
     htp(0);
 }
 
@@ -3386,7 +3444,7 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
 void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst)
 {
     const int bk = nwc_backend();
-    if (!ht.on && getenv("NWC_HOSTTIME") && strcmp(getenv("NWC_HOSTTIME"), "0")) ht.on = 1, atexit(ht_dump);
+    ht_start();
     htp(1);
     if (ht.on && stats.runs >= 3 && !ht.warm) ht.warm = 1;   /* (the first runs build and tune: not steady state) */
     ht.runs += ht.warm;
@@ -3459,7 +3517,33 @@ void nwc_param_host_written(nt_node *p) { p->fresh = NWC_F_H; }
    buffers when it is retired (the next step's bind, a parameter copy, nt_sync) */
 int nwc_async_req;
 static struct { jprog *p; int n; int *ri; float **dst; } pend;
-static void retire(void)
+/* an async step's big outputs (out_big; NWC_OUT_OVERLAP, default on): after its kernels each is copied on the device to a buffer
+   of its own (oside), and downloaded from there on a copy stream while the next step's kernels run - the next step's bind waits
+   for this step's kernels only; the downloads are waited for once the next step is launched (big_retire). Into the caller's
+   buffer when it is page-locked (nt_host_alloc), else into the pinned stage and converted then. Winding infer: 1 GB of encoder
+   fields a step, 40 ms on the bus */
+static struct { jprog *p; int n, cap; int *ri; float **dst; char *conv; cudaEvent_t ev; } bigp;
+static cudaStream_t cstream;
+static int out_overlap(void)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_OUT_OVERLAP") && !strcmp(getenv("NWC_OUT_OVERLAP"), "0"));
+    return on;
+}
+static void big_retire(void)
+{
+    if (!bigp.p) return;
+    jprog *p = bigp.p;
+    bigp.p = nullptr;
+    ck(cudaEventSynchronize(bigp.ev), "output download");
+    for (int j = 0; j < bigp.n; j++)
+        if (bigp.conv[j]) {
+            const jslot *q = &p->slot[p->root[bigp.ri[j]].slot];
+            to_float(p->ostage[bigp.ri[j]], q->dt, q->numel, bigp.dst[j]);
+        }
+}
+/* the step's kernels done: its small outputs delivered (its big ones are on the bus: big_retire) */
+static void retire_k(void)
 {
     if (!pend.p) return;
     jprog *p = pend.p;
@@ -3474,15 +3558,53 @@ static void retire(void)
     for (int i = 0; i < nraw; i++)
         if (raws[i].held) raws[i].held = 0, nwc_raw_free(raws[i].p), i = -1;   /* (nwc_raw_free may reorder raws) */
 }
+static void retire(void) { retire_k(), big_retire(); }
 void nt_sync(void) { retire(); }
+/* after an async step's launch: its big outputs to their device copies (gstream), then down on the copy stream */
+static void big_launch(jprog *p, void **B, float *const *dst)
+{
+    big_retire();   /* (the step before's: its downloads read the device copies and fill the stage) */
+    if (!cstream) ck(cudaStreamCreateWithFlags(&cstream, cudaStreamNonBlocking), "stream"), ck(cudaEventCreateWithFlags(&bigp.ev, cudaEventDisableTiming), "event");
+    if (!p->oside) p->oside = calloc((size_t)p->nroot, sizeof *p->oside);
+    bigp.n = 0;
+    for (int i = 0; i < p->nroot; i++) {
+        const jroot *r = &p->root[i];
+        if (r->kind || !out_big(p, r)) continue;
+        const jslot *q = &p->slot[r->slot];
+        const size_t bytes = (size_t)q->numel * esize(q->dt);
+        if (!p->oside[i]) ck(cudaMalloc(&p->oside[i], bytes), "output copy alloc");
+        ck(cudaMemcpyAsync(p->oside[i], B[r->slot], bytes, cudaMemcpyDeviceToDevice, gstream), "output copy");
+        if (bigp.n == bigp.cap) {
+            bigp.cap = 2 * bigp.cap + 8;
+            bigp.ri = realloc(bigp.ri, sizeof *bigp.ri * (size_t)bigp.cap), bigp.dst = realloc(bigp.dst, sizeof *bigp.dst * (size_t)bigp.cap);
+            bigp.conv = realloc(bigp.conv, (size_t)bigp.cap);
+        }
+        bigp.ri[bigp.n] = i, bigp.dst[bigp.n] = dst[i], bigp.conv[bigp.n++] = !(q->dt == NT_F32 && host_pinned(dst[i], bytes));
+    }
+    if (!bigp.n) return;
+    cudaEvent_t e;
+    ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
+    ck(cudaEventRecord(e, gstream), "event");
+    ck(cudaStreamWaitEvent(cstream, e, 0), "event");
+    cudaEventDestroy(e);   /* (destroyed once its work completes) */
+    for (int j = 0; j < bigp.n; j++) {
+        const int i = bigp.ri[j];
+        const jslot *q = &p->slot[p->root[i].slot];
+        const size_t bytes = (size_t)q->numel * esize(q->dt);
+        ck(cudaMemcpyAsync(bigp.conv[j] ? p->ostage[i] : (void *)bigp.dst[j], p->oside[i], bytes, cudaMemcpyDeviceToHost, cstream), "output download");
+    }
+    ck(cudaEventRecord(bigp.ev, cstream), "event");
+    bigp.p = p;
+}
 
 static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst)
 {
     const int bk = p->backend;
-    if (bk == BK_GPU) retire();
+    if (bk == BK_GPU) retire_k();   /* (a step in flight's big outputs: after this one is launched, big_launch) */
     (void)kinds;
     stats.runs++;
     if (p->nrep >= 1) {   /* data parallel replicas (dp.c), or all-reduces over the nodes */
+        big_retire();
         nwc_dp_run(p, nr, roots, kinds, targets, dst);
         htp(7);
         return;
@@ -3524,16 +3646,19 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
             }
         }
         int async = nwc_async_req && graphs_on() && !prof;
-        for (int i = 0; i < nr; i++) async &= p->root[i].kind == 1 || (p->root[i].kind == 0 && !out_big(p, &p->root[i]));
+        for (int i = 0; i < nr; i++) async &= p->root[i].kind == 1 || (p->root[i].kind == 0 && (!out_big(p, &p->root[i]) || out_overlap()));
+        if (!async) big_retire();
         htp(3);
         run_gpu(p, B, roots, targets, dstp, async);
         free(dstp);
         if (async) {   /* the outputs at retire(); the assignments' values are on the device in stream order */
+            big_launch(p, B, dst);
             pend.p = p, pend.n = 0;
             pend.ri = realloc(pend.ri, sizeof *pend.ri * (size_t)(nr + 1)), pend.dst = realloc(pend.dst, sizeof *pend.dst * (size_t)(nr + 1));
             for (int i = 0; i < nr; i++)
-                if (p->root[i].kind == 0) pend.ri[pend.n] = i, pend.dst[pend.n++] = dst[i];
-                else targets[i]->fresh = NWC_F_D;
+                if (p->root[i].kind == 0) {
+                    if (!out_big(p, &p->root[i])) pend.ri[pend.n] = i, pend.dst[pend.n++] = dst[i];   /* (big ones: bigp) */
+                } else targets[i]->fresh = NWC_F_D;
             rawhold = 1;
             free(B);
             htp(7);

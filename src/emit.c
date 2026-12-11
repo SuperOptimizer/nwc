@@ -1173,6 +1173,8 @@ int64_t nwc_cu_tmap_tiles(const kern *k, int vo, int vi)
    row-major residual 2.3x its floor). -1: the whole expression a tile (none such, or NWC_TMAP_CUT=0) */
 static void mark_reach(const kern *k, int e, char *u);
 static void mark_reach_to(const kern *k, int e, char *u, const char *stop);
+static int tmap_cut(const kern *k, int o);
+int nwc_cu_tmap_cut(const kern *k, int vo) { return tmap_cut(k, vo); }
 static int tmap_cut(const kern *k, int o)
 {
     static int off = -1;

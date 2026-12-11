@@ -8,21 +8,48 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 MCC=${1:-${NWC_MCC:-$HOME/.local/mcc/mcc}}
 git -C "$here" fetch -q origin main
 sha=$(git -C "$here" rev-parse FETCH_HEAD)
-# one warm run at a time: main moves several times an hour, and each push used to queue its own full gate on the two GPUs.
-# A newer main replaces a running older one (its process group is stopped); an older one exits if a newer one runs.
-P=/tmp/nwc-warmmain.pid
-if [ -f $P ] && read opg osha < $P && [ -n "$opg" ] && kill -0 -"$opg" 2>/dev/null; then
-    if [ "$osha" = "$sha" ] || git -C "$here" merge-base --is-ancestor "$sha" "$osha" 2>/dev/null; then
-        echo "warmmain: $osha (already containing $sha) is running; nothing to do"; exit 0
+# one warm run at a time, at most one start per WARMMAIN_GAP seconds (default 1800), on the newest main: main moves several
+# times an hour, and a full gate a push (or a newer push stopping the older run part way) kept both GPUs busy with code a
+# gate had already passed. A push while a run is going, or within the gap of the last start, leaves one waiter, which
+# starts the newest main when the run has ended and the gap has passed.
+P=/tmp/nwc-warmmain.pid Wt=/tmp/nwc-warmmain.waiter GAP=${WARMMAIN_GAP:-1800}
+now=$(date +%s) busy=0 last=0
+if [ -f $P ] && read opg osha ost < $P && [ -n "$opg" ]; then
+    last=${ost:-0}
+    if kill -0 -"$opg" 2>/dev/null; then
+        busy=1
+        if [ "$osha" = "$sha" ] || git -C "$here" merge-base --is-ancestor "$sha" "$osha" 2>/dev/null; then
+            echo "warmmain: $osha (already containing $sha) is running; nothing to do"; exit 0
+        fi
     fi
-    echo "warmmain: replacing the run for $osha"; kill -TERM -"$opg" 2>/dev/null || :
-    # its host jobs (testmodes, nwc test) run in process groups of their own and would hold the GPU locks: stop them too
-    o8=$(echo "$osha" | cut -c1-8)
-    me=$(ps -o pgid= -p $$ | tr -d ' ')
-    for g in $(ps -eo pgid=,args= | awk -v d="/data/intgate-$o8-" -v me="$me" '$1 != me && index($0, d) { print $1 }' | sort -u); do
-        kill -TERM -"$g" 2>/dev/null || :
-    done
 fi
+if [ $busy = 1 ] || [ $((now - last)) -lt "$GAP" ]; then
+    if [ -f $Wt ] && kill -0 "$(cat $Wt)" 2>/dev/null; then echo "warmmain: a waiter ($(cat $Wt)) will start the newest main"; exit 0; fi
+    setsid nohup sh -c 'echo $$ > "$1"
+        while { read g s t < "$2" && kill -0 -"$g"; } 2>/dev/null || [ $(($(date +%s) - ${t:-0})) -lt "$3" ]; do sleep 60; done
+        rm -f "$1"; cd "$4" && git fetch -q && git checkout -q origin/main && exec sh scripts/warmmain.sh "$5"' \
+        sh $Wt $P "$GAP" "$here" "$MCC" < /dev/null > /tmp/nwc-warmmain.waiter.log 2>&1 &
+    echo "warmmain: $sha queued: the newest main starts when the running one ends and ${GAP} s have passed since the last start"
+    exit 0
+fi
+# what a passing gate already covered ($WARM.gated: "tree commit" of each passing run, intgate.sh): the same tree needs
+# nothing (its kernels are in the warm cache already); a merge of covered parents only the nets' kernels (-j smoke: the
+# tests' kernels are the parents', in the warm cache that run is seeded from)
+WARM=${INTGATE_WARM:-/data/nwc-warm} JOBS=
+tree=$(git -C "$here" rev-parse "$sha^{tree}")
+if grep -qs "^$tree " "$WARM.gated"; then echo "warmmain: $sha's tree passed a gate already; nothing to do"; exit 0; fi
+cov=1 np=0
+for pa in $(git -C "$here" rev-list --parents -n 1 "$sha" | cut -d' ' -f2-); do
+    np=$((np + 1)); grep -qs "^$(git -C "$here" rev-parse "$pa^{tree}") " "$WARM.gated" || cov=0
+done
+[ $cov = 1 ] && [ $np -ge 2 ] && JOBS="-j smoke" && echo "warmmain: $sha merges gated parents: the nets' smoke only"
 # in a session of its own, so that stopping it stops only the gate and not whatever started it
-exec setsid -w sh -c 'echo "$$ $2" > "$1"; exec sh "$3/scripts/intgate.sh" -s "$2" -m "$4" -U -x smoke:dinovol_vit gpu0 gpu1 cpu' \
-    sh "$P" "$sha" "$here" "$MCC"
+# main's perf report (scripts/mainreport.sh: nwc explain on a few nets, diffed against the previous main's), in a session of its
+# own: a newer main's warmmain does not stop it (it queues for gpu0 between the gates' runs, and for the report lock)
+if [ "${MAINREPORT:-1}" != 0 ]; then
+    L=/data/nwc-explain/logs s12=$(echo "$sha" | cut -c1-12)
+    mkdir -p "$L" && cp "$here/scripts/mainreport.sh" "$L/mainreport-$s12.sh"   # (a copy: this checkout moves on with the next main)
+    MAINREPORT_REPO=$here setsid nohup sh "$L/mainreport-$s12.sh" "$sha" "$MCC" < /dev/null > "$L/$s12.log" 2>&1 &
+fi
+exec setsid -w sh -c 'echo "$$ $2 $(date +%s)" > "$1"; exec sh "$3/scripts/intgate.sh" -s "$2" -m "$4" -U $5 -x smoke:dinovol_vit gpu0 gpu1 cpu' \
+    sh "$P" "$sha" "$here" "$MCC" "$JOBS"

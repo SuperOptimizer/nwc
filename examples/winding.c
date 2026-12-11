@@ -410,7 +410,7 @@ static nt cross_sheet_block(nt q, nt pts, nt phi, int b)
     snprintf(pre, sizeof pre, "cross_sheet_blocks.%d", b);
     const int64_t M = nt_dim(q, 0), NQ = nt_dim(q, 1), C = nt_dim(q, 2), G = nt_dim(pts, 1), K = POOLG * POOLG;
     nt pn = nt_adds(nt_muls(pts, 2.0 / SIDE), -1);   /* [M][G][G][3] in [-1, 1] */
-    const int kp[2] = {G / POOLG, G / POOLG};
+    const int kp[2] = {(int)(G / POOLG), (int)(G / POOLG)};
     nt sfeat = nt_transpose(rs(nt_avg_pool(rs(nt_transpose(q, 1, 2), 4, M, C, G, G), kp, nullptr, nullptr), 3, M, C, K), 1, 2);
     nt spts = nt_transpose(rs(nt_avg_pool(nt_permute(pn, (int[]){0, 3, 1, 2}), kp, nullptr, nullptr), 3, M, (int64_t)3, K), 1, 2);
     nt qpts = rs(pn, 3, M, NQ, (int64_t)3);
@@ -1543,6 +1543,11 @@ static int volume_main(int argc, char **argv)
     pthread_create(&rt, nullptr, vreader, nullptr), pthread_create(&wt, nullptr, vwriter, nullptr);
     int lfd = -1;
     double t0 = now(), held = 0, gpu = 0, first = 0;
+    /* the cubes after the first run as async steps: the next cube's graph built (and its input read) while this one computes,
+       a cube's outputs delivered once the next one is launched (then to the writer); WINDING_SYNC=1: each waited for. A cube's
+       outputs are cropped and pooled on the device (13 MB), so this is GPU bound: 2.68 cubes/s either way on a PRO 4500 */
+    const int vasync = !getenv("WINDING_SYNC");
+    vslot *ps = nullptr;   /* (the cube in flight) */
     for (int64_t k = 0; k < VV.n && !VV.failed; k++) {
         if (lock && lfd >= 0 && (now() - held > hold || vwaiting())) {   /* (the GPU free for a waiting gate: the arena too) */
             nwc_jit_reset(), close(lfd), lfd = -1, sleep(60);
@@ -1563,16 +1568,20 @@ static int volume_main(int argc, char **argv)
         nt emb = l2norm(pool(e.embedding, 8, 0), 1);
         emb = sl(sl(sl(emb, 2, m / 8, m / 8 + C8), 3, m / 8, m / 8 + C8), 4, m / 8, m / 8 + C8);
         nt_out(band, s->band), nt_out(nrm, s->nrm), nt_out(pha, s->pha), nt_out(emb, s->emb);
-        nt_step_end();
+        if (vasync && k > 0) nt_step_end_async();
+        else nt_step_end();
+        if (ps) vset(ps, 2), ps = nullptr;   /* (the cube before: delivered by this launch) */
         const double dt = now() - ts;
         if (k == 0) first = dt;
         else gpu += dt;
-        vset(s, 2);
+        if (vasync && k > 0) ps = s;
+        else vset(s, 2);
         if (k % 50 == 0 || k == VV.n - 1)
             printf("winding: cube %lld / %lld (%lld %lld %lld): %.0f ms; %.2f cubes/s after the first; out %.1f MB\n", (long long)k + 1, (long long)VV.n, (long long)s->c[0],
                    (long long)s->c[1], (long long)s->c[2], 1e3 * dt, k ? (double)k / (now() - t0 - first) : 0.0,
                    (double)(VV.bytes[0] + VV.bytes[1] + VV.bytes[2] + VV.bytes[3]) / 1e6), fflush(stdout);
     }
+    if (ps) nt_sync(), vset(ps, 2);
     pthread_join(rt, nullptr), pthread_join(wt, nullptr);
     if (lfd >= 0) close(lfd);
     const double wall = now() - t0;
@@ -1767,7 +1776,9 @@ int main(int argc, char **argv)
         printf("winding: resumed at step %lld\n", (long long)opt[0].t);
     }
 
-    float *o_band = malloc(4 * (size_t)V), *o_normal = malloc(12 * (size_t)V), *o_emb = malloc(4 * EDIM * (size_t)V), *o_phase = malloc(4 * (size_t)V);
+    /* (page-locked: each downloads straight into its buffer, on the copy stream while the next cube runs) */
+    float *o_band = nt_host_alloc(4 * (size_t)V), *o_normal = nt_host_alloc(12 * (size_t)V), *o_emb = nt_host_alloc(4 * EDIM * (size_t)V),
+          *o_phase = nt_host_alloc(4 * (size_t)V);
     float *o_tok = malloc(4 * (size_t)(DIM - 64) * TOK * TOK * TOK);
     float *o_pc = malloc(sizeof(float) * (size_t)(M * GC * GC * 3)), *o_vc = malloc(sizeof(float) * (size_t)(M * GC * GC));
     float *o_aux = malloc(sizeof(float) * (size_t)(M * GC * GC * 3));
@@ -1776,10 +1787,12 @@ int main(int argc, char **argv)
     float loss = 0, *gdump[NGRADS] = {0};
     int64_t gn_[NGRADS] = {0};
     const int total = steps + bench;
-    double tmin = 1e30, tsum = 0;
+    double tmin = 1e30, tsum = 0, tb0 = 0;
+    const int async = !train && !getenv("WINDING_SYNC");
     floss_t fl = {0};
     if (train && full_loss) fl = floss_prep(gtp, gtv, fr, (int)M);
     for (int s = 0; s < total; s++) {
+        if (s == steps && async) nt_sync(), tb0 = now();   /* (async: the bench's steps timed together, from here to the last's outputs) */
         const double ts = now();
         nt_step_begin();
         nt x = fin(5, (int64_t[]){1, 1, SIDE, SIDE, SIDE}, ct);
@@ -1816,7 +1829,10 @@ int main(int argc, char **argv)
             nt_out(d.pts_c, o_pc), nt_out(d.valid_c, o_vc), nt_out(d.pts_aux, o_aux);
             for (int r = 0; r < NREF; r++) nt_out(d.pts[r], o_p[r]), nt_out(d.valid[r], o_v[r]);
         }
-        nt_step_end();
+        /* inference: each step launched and the next one built while it runs, its outputs landing during the next
+           (nt_step_end_async: a cube's 1 GB of fields on the bus while the next one computes); WINDING_SYNC=1 waits for each */
+        if (async) nt_step_end_async();
+        else nt_step_end();
         const double dt = now() - ts;
         if (s >= steps) tmin = dt < tmin ? dt : tmin, tsum += dt;
         if (train) printf("step %d loss %.8f %.1f ms\n", s, loss, 1e3 * dt);
@@ -1867,6 +1883,8 @@ int main(int argc, char **argv)
         }
         if (!train && s < steps) printf("step %d %.1f ms\n", s, 1e3 * dt);
     }
+    nt_sync();   /* (the last step's outputs) */
+    if (async && bench) tmin = tsum / bench > 0 ? (now() - tb0) / bench : tmin, tsum = tmin * bench;   /* (a step's own time is its launch: the throughput) */
     if (bench) printf("winding: %s step min %.1f ms, mean %.1f ms over %d\n", train ? "train" : "infer", 1e3 * tmin, 1e3 * tsum / bench, bench);
     if (!train) {
         compare(ref, "enc_band", o_band, V, 1), compare(ref, "enc_normal", o_normal, 3 * V, 3), compare(ref, "enc_embedding", o_emb, EDIM * V, EDIM);

@@ -104,7 +104,8 @@ static void f8_plan(aplan *c)
 static int attn_bmode(void)   /* 0 none, 1 q, 2 atomic, 3 fixed */
 {
     const char *e = getenv("NWC_ATTN_FA2");
-    return !e || !*e || !strcmp(e, "1") ? 3 : !strcmp(e, "0") ? 0 : !strcmp(e, "atomic") ? 2 : !strcmp(e, "q") ? 1 : 3;
+    /* (unset: q for now - v3 gives NaN in vwt's train under NWC_ACT=fp8, not yet understood; 1 v3) */
+    return !e || !*e || !strcmp(e, "q") ? 1 : !strcmp(e, "1") ? 3 : !strcmp(e, "0") ? 0 : !strcmp(e, "atomic") ? 2 : 1;
 }
 #define ATTN_NKB(c) (((c).Sk + 127) / 128 * 128 / (c).BK)
 static int b3_smem(const aplan *c, int *oV, int *oQ, int *oG, int *oR, int *oD, int *oS);
@@ -143,13 +144,21 @@ static void plan(const kern *k, aplan *c)
     /* (fewer 64-query tiles than 2 an SM: bf16, its blocks smaller; dinovol's 517 x 517 x 10: 0.026 ms against fp8's 0.048) */
     if (k->dc[8] == 1 && c->B * c->nqt < 2 * sms()) c->f8 = 0;   /* (dc[8] 2: NWC_ATTN_FP8=1, fp8 regardless) */
     if (c->f8) f8_plan(c);
+    else if (!c->bwd) {
+        /* the bf16 forward: 128 queries (8 warps) a block where that still gives every SM two blocks, each key tile staged once
+           for twice the queries (winding's 13829^2 d48 b10: 4.81 -> 4.49 ms, RTX PRO 4500). NWC_ATTN_QT=64 / 128: forced */
+        const char *eq = getenv("NWC_ATTN_QT");
+        const size_t sm = (size_t)2 * (128 * c->QS + 64 * c->KS + 64 * c->VS);
+        const int q128 = eq ? atoi(eq) == 128 : c->B * ((c->Sq + 127) / 128) >= 2 * sms();
+        if (q128 && sm <= (size_t)nwc_gpu_smem()) c->QT = 128, c->NW = 8, c->nqt = (c->Sq + 127) / 128, c->smem = sm;
+    }
 }
 
 /* the tensor-core backward with rowsum(dO o) computed once (a reduction before it, graph.c nwc_attn_bwd), not by every key
    block for every query tile it sees (its O tile loaded and summed each time: the winding encoder's backward 23.6 -> 18.8
    ms own SASS, 20.2 -> 15.8 ptxas, RTX PRO 4500), and dq added by the key blocks (FlashAttention-2's: 5 products, not
-   the query blocks' 7). NWC_ATTN_FA2: unset dq in 64-bit fixed point, a query's scale from a bound on its row (graph.c),
-   the same bits in every run; q the query blocks' dq; atomic float atomics (not the same bits run to run); 0 summed in
+   the query blocks' 7). NWC_ATTN_FA2: 1 dq in 64-bit fixed point, a query's scale from a bound on its row (graph.c),
+   the same bits in every run; unset or q the query blocks' dq; atomic float atomics (not the same bits run to run); 0 summed in
    the kernel, the query blocks' dq */
 int nwc_attn_fa2(int64_t D, int64_t Dv)   /* (the q and atomic modes' rowsum(dO o) input; v3 computes its own: attn_prep) */
 {
@@ -259,23 +268,24 @@ static void value(sbuf *b, const kern *k, int root, const char *dst, int ind)
    stride st) as bf16 pairs: row variable rv, column variable cv. In two halves for a prefetch: stage_ld the values into
    registers <px><u>_0/1 (declared there when decl, else by the caller), stage_st them into shared memory. */
 static int stage_n(int cp) { return (64 * cp / 2 + 127) / 128; }
-static void stage_ld(sbuf *b, const kern *k, int root, int cp, int64_t cols, const char *r0, int64_t n, const char *rv, const char *cv, int ind,
-                     const char *px, int decl)
+/* (stage_ldr / stage_str / stager: R rows by NT threads; stage_ld / stage_st / stage: 64 by 128) */
+static void stage_ldr(sbuf *b, const kern *k, int root, int cp, int64_t cols, const char *r0, int64_t n, const char *rv, const char *cv, int ind,
+                      const char *px, int decl, int R, int NT)
 {
     /* unrolled, every value loaded before any is stored (the loads' latencies overlap). A tile wholly inside the rows
        loads without the row tests (and without the column tests where the padded width is the width): own SASS kept the
        64-bit tests and their predicates between the loads, each new one waiting for loads in flight (the winding
        encoder's attention, 19.9 -> 13.5 ms with mcc 23fe540). NWC_ATTN_STAGEALL=1: every tile tested */
-    const int N = 64 * cp / 2, U = stage_n(cp), full = !getenv("NWC_ATTN_STAGEALL");
+    const int N = R * cp / 2, U = (N + NT - 1) / NT, full = !getenv("NWC_ATTN_STAGEALL");
     for (int u = 0; u < U; u++) sb(b, "%*s%s%s%d_0 = 0.0f, %s%d_1 = 0.0f;\n", ind, "", decl ? "float " : "", px, u, px, u);
     for (int f = full ? 1 : 0; f >= 0; f--) {
-        if (full) sb(b, f ? "%*sif (%s + 64 <= %lldll) {\n" : "%*s} else {\n", ind, "", r0, (long long)n);
+        if (full) sb(b, f ? "%*sif (%s + %d <= %lldll) {\n" : "%*s} else {\n", ind, "", r0, R, (long long)n);
         const int in = ind + (full ? 4 : 0);
         for (int u = 0; u < U; u++) {
-            sb(b, "%*s{\n%*s    const int e = threadIdx.x + %d, r = e / %d, c = e %% %d * 2;\n%*s    const int64_t %s = %s + r;\n", in, "", in, "", 128 * u,
+            sb(b, "%*s{\n%*s    const int e = threadIdx.x + %d, r = e / %d, c = e %% %d * 2;\n%*s    const int64_t %s = %s + r;\n", in, "", in, "", NT * u,
                cp / 2, cp / 2, in, "", rv, r0);
             sb(b, "%*s    if (", in, "");
-            if ((u + 1) * 128 > N) sb(b, "e < %d && ", N);
+            if ((u + 1) * NT > N) sb(b, "e < %d && ", N);
             if (f) sb(b, "1) {\n");
             else sb(b, "%s < %lldll) {\n", rv, (long long)n);
             const int ct = !f || cols < cp;   /* (the column tests) */
@@ -295,14 +305,28 @@ static void stage_ld(sbuf *b, const kern *k, int root, int cp, int64_t cols, con
     }
     if (full) sb(b, "%*s}\n", ind, "");
 }
-static void stage_st(sbuf *b, const char *sm, int st, int cp, const char *px, int ind)
+static void stage_ld(sbuf *b, const kern *k, int root, int cp, int64_t cols, const char *r0, int64_t n, const char *rv, const char *cv, int ind,
+                     const char *px, int decl)
 {
-    const int N = 64 * cp / 2, U = stage_n(cp);
+    stage_ldr(b, k, root, cp, cols, r0, n, rv, cv, ind, px, decl, 64, 128);
+}
+static void stage_str(sbuf *b, const char *sm, int st, int cp, const char *px, int ind, int R, int NT)
+{
+    const int N = R * cp / 2, U = (N + NT - 1) / NT;
     for (int u = 0; u < U; u++) {
-        sb(b, "%*s{ const int e = threadIdx.x + %d; ", ind, "", 128 * u);
-        if ((u + 1) * 128 > N) sb(b, "if (e < %d) ", N);
+        sb(b, "%*s{ const int e = threadIdx.x + %d; ", ind, "", NT * u);
+        if ((u + 1) * NT > N) sb(b, "if (e < %d) ", N);
         sb(b, "*(uint32_t *)(%s + e / %d * %d + e %% %d * 2) = fa_pk(%s%d_0, %s%d_1); }\n", sm, cp / 2, st, cp / 2, px, u, px, u);
     }
+}
+static void stage_st(sbuf *b, const char *sm, int st, int cp, const char *px, int ind) { stage_str(b, sm, st, cp, px, ind, 64, 128); }
+static void stager(sbuf *b, const kern *k, int root, const char *sm, int st, int cp, int64_t cols, const char *r0, int64_t n, const char *rv,
+                   const char *cv, int ind, int R, int NT)
+{
+    sb(b, "%*s{\n", ind, "");
+    stage_ldr(b, k, root, cp, cols, r0, n, rv, cv, ind + 4, "sx", 1, R, NT);
+    stage_str(b, sm, st, cp, "sx", ind + 4, R, NT);
+    sb(b, "%*s}\n", ind, "");
 }
 static void stage(sbuf *b, const kern *k, int root, const char *sm, int st, int cp, int64_t cols, const char *r0, int64_t n, const char *rv,
                   const char *cv, int ind)
@@ -492,12 +516,12 @@ static int attn_pf(void)
 static void emit_fwd(sbuf *b, const jprog *p, int ki, const aplan *c)
 {
     const kern *k = &p->k[ki];
-    const int NO = c->Dvp / 8;
-    header(b, p, ki, 128);
-    sb(b, "    const int64_t v0 = blockIdx.x / %lldll, i0 = blockIdx.x %% %lldll * 64;\n", (long long)c->nqt, (long long)c->nqt);
-    sb(b, "    uint16_t *const qs = fa_sm, *const ks = qs + %d, *const vs = ks + %d;\n", 64 * c->QS, 64 * c->KS);
-    sb(b, "    const uint32_t qa = (uint32_t)__cvta_generic_to_shared(qs), ka = qa + %du, va = ka + %du;\n", 128 * c->QS, 128 * c->KS);
-    stage(b, k, k->at[0], "qs", c->QS, c->Dp, c->D, "i0", c->Sq, "v1", "v3", 4);
+    const int NO = c->Dvp / 8, NT = 32 * c->NW;
+    header(b, p, ki, NT);
+    sb(b, "    const int64_t v0 = blockIdx.x / %lldll, i0 = blockIdx.x %% %lldll * %d;\n", (long long)c->nqt, (long long)c->nqt, c->QT);
+    sb(b, "    uint16_t *const qs = fa_sm, *const ks = qs + %d, *const vs = ks + %d;\n", c->QT * c->QS, 64 * c->KS);
+    sb(b, "    const uint32_t qa = (uint32_t)__cvta_generic_to_shared(qs), ka = qa + %du, va = ka + %du;\n", 2 * c->QT * c->QS, 128 * c->KS);
+    stager(b, k, k->at[0], "qs", c->QS, c->Dp, c->D, "i0", c->Sq, "v1", "v3", 4, c->QT, NT);
     sb(b, "    __syncthreads();\n");
     a_frags(b, "qf", "qa", "w * 16", c->QS, c->Dp, 4);
     zero_acc(b, "o", NO, 4);
@@ -506,19 +530,19 @@ static void emit_fwd(sbuf *b, const jprog *p, int ki, const aplan *c)
     if (attn_pf()) {
         /* the next key tile's k and v loaded into registers while this one's products run (their latency behind the tile's
            mma and softmax), stored to shared memory at the top of the next iteration */
-        stage_ld(b, k, k->at[1], c->Dp, c->D, "jlo", c->Sk, "v2", "v3", 4, "kx", 1);
-        stage_ld(b, k, k->at[2], c->Dvp, c->Dv, "jlo", c->Sk, "v2", "v4", 4, "vx", 1);
+        stage_ldr(b, k, k->at[1], c->Dp, c->D, "jlo", c->Sk, "v2", "v3", 4, "kx", 1, 64, NT);
+        stage_ldr(b, k, k->at[2], c->Dvp, c->Dv, "jlo", c->Sk, "v2", "v4", 4, "vx", 1, 64, NT);
         sb(b, "    for (int64_t j0 = jlo; j0 < jhi; j0 += 64) {\n        __syncthreads();\n");
-        stage_st(b, "ks", c->KS, c->Dp, "kx", 8);
-        stage_st(b, "vs", c->VS, c->Dvp, "vx", 8);
+        stage_str(b, "ks", c->KS, c->Dp, "kx", 8, 64, NT);
+        stage_str(b, "vs", c->VS, c->Dvp, "vx", 8, 64, NT);
         sb(b, "        __syncthreads();\n        if (j0 + 64 < jhi) {\n            const int64_t jn = j0 + 64;\n");
-        stage_ld(b, k, k->at[1], c->Dp, c->D, "jn", c->Sk, "v2", "v3", 12, "kx", 0);
-        stage_ld(b, k, k->at[2], c->Dvp, c->Dv, "jn", c->Sk, "v2", "v4", 12, "vx", 0);
+        stage_ldr(b, k, k->at[1], c->Dp, c->D, "jn", c->Sk, "v2", "v3", 12, "kx", 0, 64, NT);
+        stage_ldr(b, k, k->at[2], c->Dvp, c->Dv, "jn", c->Sk, "v2", "v4", 12, "vx", 0, 64, NT);
         sb(b, "        }\n");
     } else {
         sb(b, "    for (int64_t j0 = jlo; j0 < jhi; j0 += 64) {\n        __syncthreads();\n");
-        stage(b, k, k->at[1], "ks", c->KS, c->Dp, c->D, "j0", c->Sk, "v2", "v3", 8);
-        stage(b, k, k->at[2], "vs", c->VS, c->Dvp, c->Dv, "j0", c->Sk, "v2", "v4", 8);
+        stager(b, k, k->at[1], "ks", c->KS, c->Dp, c->D, "j0", c->Sk, "v2", "v3", 8, 64, NT);
+        stager(b, k, k->at[2], "vs", c->VS, c->Dvp, c->Dv, "j0", c->Sk, "v2", "v4", 8, 64, NT);
         sb(b, "        __syncthreads();\n");
     }
     s_tile(b, "s", "qf", "ka", c->KS, c->Dp);
@@ -535,6 +559,8 @@ static void emit_fwd(sbuf *b, const jprog *p, int ki, const aplan *c)
            n);
         sb(b, "        l0 += s%d_0 + s%d_1, l1 += s%d_2 + s%d_3;\n", n, n, n, n);
     }
+    /* (always: rescaling only when a row's max rose somewhere in the warp, __any_sync, cost more than the multiplies it saved:
+       winding's 13829^2 d48 b10 4.49 -> 4.76 ms, RTX PRO 4500) */
     for (int n = 0; n < NO; n++) sb(b, "        o%d_0 *= c0, o%d_1 *= c0, o%d_2 *= c1, o%d_3 *= c1;\n", n, n, n, n);
     s_to_a(b, "s", "pa");
     pv_tile(b, "o", "pa", "va", c->VS, NO);
@@ -584,9 +610,19 @@ static void bwd_qtile(sbuf *b, const kern *k, const aplan *c, int ind)
 
 /* bwd_qtile with rowsum(dO o) an input (at[7]): a query's log-sum-exp in base 2 (threads 0..63) and its rowsum (64..127);
    past the queries 1e30 (P 0) and 0 */
-/* fixed point (fa2 3): a query's dq scale from its bound bd (graph.c nwc_attn_bwd): partials of at most bd times it under
-   2^58 (2^5 to spare under the 2^63 of their sum); capped, so a tiny bound is no overflow (k<i>_f divides by the same) */
-#define ATTN_DQS "(bd_ > 0.f ? fminf(0x1p58f / bd_, 0x1p100f) : 0.f)"
+/* fixed point (fa2 3): a query's dq scale tp / bd from its bound bd (graph.c nwc_attn_bwd), capped, so a tiny bound is no
+   overflow (k<i>_f divides by the same). The bound takes sum_j P_ij <= 1, true only of an lse from the backward's own
+   scores: the forward's (an fp8 forward's e4m3 q and k, a differently rounded operand) can put sum P above it. So a key
+   block's partial may be 2^10 times its share of the bound (b3_lim: the partials' limit, 2^62 over the key blocks rounded
+   up to a power of 2, so their sum never wraps; tp = lim 2^-10), and one past the limit flags its row (NaN). (At 13829 keys, 64 a block: tp 2^44, the rounding 2^-36 bd, far under bf16's.) */
+#define ATTN_DQS "(bd_ > 0.f ? fminf(tp / bd_, 0x1p100f) : 0.f)"
+static double b3_lim(const aplan *c)
+{
+    const int64_t nb = (c->Sk + c->BK - 1) / c->BK;
+    double l = 0x1p62;
+    for (int64_t n = 1; n < nb; n *= 2) l /= 2;
+    return l;
+}
 static void bwd_qtile2(sbuf *b, const kern *k, const aplan *c, int ind)
 {
     stage(b, k, k->at[0], "qs", c->QS, c->Dp, c->D, "i0", c->Sq, "v1", "v3", ind);
@@ -1329,7 +1365,7 @@ static void emit_bwd32(sbuf *b, const jprog *p, int ki, const splan *c)
     sb(b, "    }\n}\n");
 }
 
-/* ---- the backward v3 (fa2 3, the default under NWC_GEMM=bf16): three kernels on one scratch buffer (k->part) ----
+/* ---- the backward v3 (fa2 3: NWC_ATTN_FA2=1 under NWC_GEMM=bf16): three kernels on one scratch buffer (k->part) ----
    k<i>_p, a thread a row: q, dO, k, v as bf16 rows padded to Dp / Dvp (and to whole tiles: the queries to 64, the keys to
    128, zeros), and of each query its log-sum-exp in base 2 (1e30 none: P 0), rowsum(dO o) and |dO|; of each batch entry
    max |k| and max |v_j|^2 (atomic maxima of the float bits: any order the same). k<i>: a block of 8 warps a key tile of 128
@@ -1358,7 +1394,7 @@ static void b3_lay(const aplan *c, b3lay *L)
 static void b3_scale_fn(sbuf *b)
 {
     sb(b, "#ifndef NWC_FA3\n#define NWC_FA3\n"
-          "F float fa_dqs(float rn, float rd, float mk, float mv, float sc) {\n"
+          "F float fa_dqs(float rn, float rd, float mk, float mv, float sc, float tp) {\n"
           "    const float bd_ = __fmul_rn(__fmul_rn(sc, mk), __fadd_rn(__fmul_rn(rn, mv), fabsf(rd)));\n"
           "    return " ATTN_DQS "; }\n"
           "F float fa_dqb(float rn, float rd, float mk, float mv, float sc) { return __fmul_rn(__fmul_rn(sc, mk), __fadd_rn(__fmul_rn(rn, mv), fabsf(rd))); }\n"
@@ -1444,7 +1480,7 @@ static void attn_fin3(sbuf *b, const jprog *p, int ki, const aplan *c, const b3l
     sb(b, "    const float *const rw = (const float *)(P_ + %zu) + v0 * %lldll + v1 / 64 * 192 + v1 %% 64;\n", L->orl, (long long)(3 * L->Sqp));
     sb(b, "    const unsigned *const mx = (const unsigned *)(P_ + %zu) + 2 * v0;\n", L->omx);
     sb(b, "    const float mk = __uint_as_float(mx[0]), mv = sqrtf(__uint_as_float(mx[1])), sc = %af;\n", 1 / sqrt((double)c->D));
-    sb(b, "    const float bd_ = fa_dqb(rw[128], rw[64], mk, mv, sc), s = fa_dqs(rw[128], rw[64], mk, mv, sc);\n");
+    sb(b, "    const float bd_ = fa_dqb(rw[128], rw[64], mk, mv, sc), s = fa_dqs(rw[128], rw[64], mk, mv, sc, %af);\n", b3_lim(c) / 1024);
     sb(b, "    const int bad = ((const unsigned *)(P_ + %zu))[v0 * %lldll + v1] || !(bd_ < 3.4e38f);\n", L->ofl, (long long)c->Sq);
     sb(b, "    b%d[v0 * %lldll + v1 * %lldll + d] = bad ? __int_as_float(0x7fc00000) : s > 0.f ? (float)((double)(long long)((const unsigned long long *)(P_ + %zu))[e] / (double)s) : 0.f;\n}\n",
        k->out, W, (long long)c->D, L->odq);
@@ -1545,7 +1581,7 @@ static void emit_bwd3(sbuf *b, const jprog *p, int ki, const aplan *c)
     if (DB) sb(b, "        if (i0 + 64 < ihi) FA_ISSUE(bf ^ 1, i0 + 64);\n        asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n");
     sb(b, "        const uint32_t qa = sa + %du + bf * %du, ga = sa + %du + bf * %du;\n", oQ, QB, oG, GB);
     sb(b, "        const float *const lse2 = (const float *)(sm8 + %d + bf * 768), *const dsum = lse2 + 64;\n", oR);
-    sb(b, "        if (threadIdx.x < 64) scl[threadIdx.x] = fa_dqs(lse2[128 + threadIdx.x], dsum[threadIdx.x], mk, mv, %af);\n", sc);
+    sb(b, "        if (threadIdx.x < 64) scl[threadIdx.x] = fa_dqs(lse2[128 + threadIdx.x], dsum[threadIdx.x], mk, mv, %af, %af);\n", sc, b3_lim(c) / 1024);
     s_tile(b, "s", "kf", "qa", c->QS, c->Dp);
     /* (a key tile wholly inside the keys, no causal or window limit, no mask: only scaled; queries past the end have lse2
        1e30, P 0) */
@@ -1586,8 +1622,8 @@ static void emit_bwd3(sbuf *b, const jprog *p, int ki, const aplan *c)
                 const int col = n * 8 + (e & 1), hh = e >> 1;
                 sb(b, "            if (ia + %d < %lldll", hh * 8, (long long)c->Sq);
                 if (col + 7 >= c->D) sb(b, " && %d + 2 * t < %lld", col, (long long)c->D);
-                sb(b, ") { const float x_ = dq%d_%d * s%d; if (fabsf(x_) < 0x1p62f) atomicAdd(d%d + %d + 2 * t, (unsigned long long)(long long)x_); else bad%d = 1; }\n",
-                   n, e, hh, hh, col, hh);
+                sb(b, ") { const float x_ = dq%d_%d * s%d; if (fabsf(x_) < %af) atomicAdd(d%d + %d + 2 * t, (unsigned long long)(long long)x_); else bad%d = 1; }\n",
+                   n, e, hh, b3_lim(c), hh, col, hh);
             }
         sb(b, "            if (bad0) atomicOr(flg + ia, 1u);\n            if (bad1) atomicOr(flg + ia + 8, 1u);\n        }\n        }\n");
     }

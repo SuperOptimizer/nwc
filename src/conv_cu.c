@@ -3466,11 +3466,49 @@ static void conv_shadow(kern *t, int nb)
         }
 }
 /* NWC_PERFLINT: the remarks on a built conv kernel (its plan as tuned) */
+static int wg_vec(const jprog *p, const kern *k, const dplan *c, int x);
+/* (a weight gradient's operand expression: its loads and float operations) */
+static void wg_ops(const kern *k, int root, int *nl, int *no, int *ld1)
+{
+    *nl = *no = 0, *ld1 = -1;
+    if (root < 0) return;
+    char *u = calloc((size_t)root + 1, 1);
+    u[root] = 1;
+    for (int e = root; e >= 0; e--) {
+        if (!u[e]) continue;
+        const xn *x = &k->p.x[e];
+        switch (x->k) {
+        case X_LOAD: (*nl)++, *ld1 = x->a, u[x->b] = 1; break;
+        case X_RAND: u[x->b] = 1; break;
+        case X_UN: case X_CAST: case X_QUANT: *no += x->ty == TY_F, u[x->a] = 1; break;
+        case X_BIN: *no += x->ty == TY_F, u[x->a] = u[x->b] = 1; break;
+        case X_SEL: *no += x->ty == TY_F, u[x->a] = u[x->b] = u[x->c] = 1; break;
+        default: break;
+        }
+    }
+    free(u);
+}
 void nwc_conv_lint(const jprog *p, int ki)
 {
     const kern *k = &p->k[ki];
     dplan c;
     plan(k, &c);
+    if (k->kind == K_CONV && c.wg) {   /* the weight gradient's path: its mma, how g and x are staged, g stored or recomputed */
+        int gl, go, gs, xl, xo, xs;
+        wg_ops(k, k->gbx, &gl, &go, &gs), wg_ops(k, k->ga, &xl, &xo, &xs);
+        const int gst = gl == 1 && !go && gs >= 0 && (int)p->slot[gs].dt >= ST_BF16, gv = c.bf && wg_vec(p, k, &c, 0) >= 0, xv = c.bf && wg_vec(p, k, &c, 1) >= 0;
+        char g[160], x[160];
+        if (gst) snprintf(g, sizeof g, "g read from %s store%s", (int)p->slot[gs].dt == ST_BF16 ? "a bf16" : (int)p->slot[gs].dt == ST_MX8 ? "an e4m3" : "an e2m1",
+                          (int)p->slot[gs].dt == ST_BF16 ? " (grad.c NWC_WG_GSTORE: its expression computed once)" : "");
+        else snprintf(g, sizeof g, "g recomputed in staging (%d loads, %d float ops an element; no store: g a stored format's reader, 16 channels or fewer, or NWC_WG_GSTORE=0)", gl, go);
+        snprintf(x, sizeof x, "x %d loads, %d float ops an element", xl, xo);
+        const char *mma = c.mx ? (c.mx == 2 ? "block-scaled e2m1 mma (wgq)" : "block-scaled e4m3 mma (wgq)") : c.bf ? "bf16 mma, direct" : "f32 FMA";
+        const int slow = !c.mx && (!gst || (c.bf && (!gv || !xv)));
+        nwc_remark("conv", slow ? 1 : 3, p, ki, nullptr, "wgrad-path", slow ? -1 : 0,
+                   slow ? "g stored once (bf16) and staged 8 channels a vector load (its one channels-last load at its own position: NWC_WG_VEC)" : nullptr,
+                   "weight gradient %lld -> %lld: %s; %s, staged %s; %s, staged %s", (long long)c.Ci, (long long)c.Co, mma, g,
+                   c.mx ? "block-scaled" : gv ? "8 channels a vector load" : "an element at a time", x, c.mx ? "block-scaled" : xv ? "8 channels a vector load" : "an element at a time");
+    }
     if (k->kind == K_CONV && !c.wg) {
         const int64_t ci = c.wino ? c.Cipw : c.Cip, co = c.wino ? c.Copw : c.Cop;
         const double fr = ci > 0 && co > 0 ? 1 - (double)(c.Ci * c.Co) / (double)(ci * co) : 0;

@@ -628,6 +628,20 @@ Remarks are kept once a kernel and category; a program freed before it ran (a sc
 - `est_ms`: estimated ms lost a run of the kernel (`-`: it never ran, or no kernel).
 - `conf`: `real` (from this run's compile and its measured time), `standalone` (mcc compiling the kernel alone).
 
+**Kernel records**: the same file gets one line a kernel name, its measured time a step:
+`nwc-kernel v1  kernel  count  ms  floor_ms  lost_ms  what  prov` (count: the kernels of that name, a net's repeated blocks).
+**Step remarks** (`nwc_remark_ms`, layer `run`) have no kernel and carry their own measured ms a step: the host's time in each
+phase of a step outside enqueueing and waiting for the device (`step-host`: user code, graph build, key, uploads, downloads;
+from the 4th run on, as NWC_HOSTTIME), `step-nograph` under NWC_GRAPH=0.
+
+**nwc explain** `[-s steps] [-o file] <net> [infer|train]` runs examples/nets/<net> (or a program path with its arguments) under
+NWC_EXPLAIN=1, NWC_KEEP_SOURCE=1 and NWC_REMARKS=file: the kernels ranked by ms above their floor a step, each with its net
+op, every layer's remarks (lowering, emitters, the tuner's picks, mcc's with the source line) and its time against its floor;
+the step's remarks first. `nwc explain --diff A B` compares two runs' files: the kernels by the change in their ms (joined by
+key, else by net op and kind: a kernel whose text changed has a new key, shown `~`), the remarks gone and new (tier 1 and 2), and the kernels whose time against their floor rose more than NWC_DIFF_RATIO (default 10 %), valued at B's floor (a ratio survives a clock or GPU change; raw ms does not).
+scripts/mainreport.sh (warmmain runs it after its gate) keeps one per main for a few nets in /data/nwc-explain/<sha>/ on
+forlindesk2, each diffed against the previous main's.
+
 **mcc's remarks** (microc's `-Rperf`): nwc sets `MCC_PERF_REMARKS` to a per-run file when unset, so the JIT's compiles and
 the runtime's own-SASS passes append there: `function TAB tier TAB category TAB est TAB file:line:col TAB text; fix: hint
 TAB confidence` (tier 1 fallbacks, 3 advisory; older mccs without the tier field parse too). They join the report by
