@@ -13,6 +13,7 @@ nan:vesuvius_ps128 190
 nan:fiber 190
 cpu 140
 microc 120
+acc:winding 90
 # smoke (train 1 + infer 1): the tuned ones (scripts/intgate.sh -t) cost their tuning. GB: a smoke that runs beside others
 # (scripts/intgate.sh job slots; planned for GB, NWC_VRAM): its train step's peak on the whole card (2026-12-10, the VRAM
 # agent's netpeaks: process MiB, train >= infer) + 1 GB for the precompile workers' contexts, for the nets under ~7 GB;
