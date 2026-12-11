@@ -571,7 +571,12 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
     const int64_t total = prod(k->shape, 0, r), nb = k->shape[r - 1], C = k->dc[2], S = k->dc[3], np = total / nb, so = nwc_slot_so(q);
     const unsigned long long seed = (unsigned long long)k->dc[1];
     if (cu) {
-        sb(b, "extern \"C\" __global__ void __launch_bounds__(256) k%d(", ki);
+        /* (the wide writer: 4 blocks an SM asked, 64 registers - at 78, 3 blocks, its loads too few in flight: winding's 65-channel
+           writers 7.8 -> 6.6 ms; 6 and 8 blocks slower. NWC_QST_MINB=n: n, 0 none) */
+        static int mb = -1;
+        if (mb < 0) mb = getenv("NWC_QST_MINB") ? atoi(getenv("NWC_QST_MINB")) : 4;
+        if (mb > 0 && qst_wide(k)) sb(b, "extern \"C\" __global__ void __launch_bounds__(256, %d) k%d(", mb, ki);
+        else sb(b, "extern \"C\" __global__ void __launch_bounds__(256) k%d(", ki);
         for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
         sb(b, ") {\n");
     } else {
@@ -630,6 +635,14 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         sb(b, "        {\n            const int ql = threadIdx.x >> 3, j0 = (threadIdx.x & 7) * %d;\n", CW / 8);
         sb(b, "            const int64_t pos = pos0 + ql;\n");
         sb(b, "            if (pos < %s) {\n", num('l', np));
+        if (CW / 8 == 4 && nb * bw % 4 == 0 && !(getenv("NWC_QST_PACK") && !atoi(getenv("NWC_QST_PACK")))) {   /* (a thread's 4 values, 8 bytes
+                                                                    aligned: one store, not four of 2 bytes. winding's 8.6 -> 7.8 ms) */
+            sb(b, "                if (blk0 * %d + j0 + 3 < %s) *(uint2 *)&b%d[(pos * %s + blk0) * %d + j0] = make_uint2((uint32_t)nwc_stbf(qt[j0 * 33 + ql]) | "
+                  "(uint32_t)nwc_stbf(qt[(j0 + 1) * 33 + ql]) << 16, (uint32_t)nwc_stbf(qt[(j0 + 2) * 33 + ql]) | (uint32_t)nwc_stbf(qt[(j0 + 3) * 33 + ql]) << 16);\n"
+                  "                else\n", bw, num('l', nb * bw), o, num('l', nb), bw);
+            sb(b, "                for (int i = 0; i < 4; i++) if (blk0 * %d + j0 + i < %s) b%d[(pos * %s + blk0) * %d + j0 + i] = nwc_stbf(qt[(j0 + i) * 33 + ql]);\n",
+               bw, num('l', nb * bw), o, num('l', nb), bw);
+        } else
         for (int i = 0; i < CW / 8; i++)
             sb(b, "                if (blk0 * %d + j0 + %d < %s) b%d[(pos * %s + blk0) * %d + j0 + %d] = nwc_stbf(qt[(j0 + %d) * 33 + ql]);\n", bw, i,
                num('l', nb * bw), o, num('l', nb), bw, i, i);
