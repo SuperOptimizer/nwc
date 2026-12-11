@@ -30,10 +30,20 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
        cd /data/<checkout> && git fetch && git checkout <the stack's sha or a branch with scripts/intgate.sh>
        sh scripts/intgate.sh -s <stack sha> -m ~/.local/mcc-<rev>/mcc -M /data/<microc checkout> gpu0 gpu1 cpu [pod:NAME ...]
 
-   `-s` takes a sha (pushed or not: the source goes to the hosts by `git archive`), HEAD, or a ref fetched from origin.
+   `-s` takes a sha, HEAD, or a ref fetched from origin. ssh hosts get the source by `git archive` (unpushed is fine);
+   pods fetch it from GitHub, so with a pod in the gate the sha must be pushed (the pod's prep fails otherwise).
    `-n` prints the plan first: the jobs, their costs, the longest-first assignment and the predicted wall time.
-   Pods: `deploy.sh`, `podprep.sh`, then `/data/nwc-pods/podwarm.sh NAME /data/nwc-warm ~/.local/mcc-<rev>` while
-   stacking, so the gate's prep ships nothing.
+   Pods (`/data/nwc-pods`): `deploy.sh NAME GPU_TYPE`, `podprep.sh NAME`, and gate them with `-W nowarm`. Nothing is
+   uploaded to a pod from forlindesk2: nwc and microc come from GitHub (if GitHub is down, pod gates fail). The image
+   `ghcr.io/superoptimizer/ufsm-hostfs:mcc-<rev>` (microc's public package; deploy.sh's default, pinned; `:current`
+   is the latest, which RunPod's template "mcc-hostfs" runs) carries mcc `<rev>` at /usr/mcc with linux-x64/ext and
+   cuda; when the gate's `-m` is another rev, the pod clones microc at that rev and builds it (scripts/podmcc.sh,
+   about 15 s; the image's ext reused). deploy.sh waits for ssh and terminates a pod that exits or has no ssh in
+   2 min. Before renting, `spend.sh RATE` (locked, with a 5-minute ledger of approved rentals) checks the $2.50/h cap.
+   `pod:auto` in the host list rents a pod for the gate and terminates it at the end.
+   **After each mcc bump on main**, rebuild and push the image on forlindesk2: `sh /data/nwc-pods/mkpodimg.sh <rev>`
+   (a fresh microc checkout at `<rev>` under /data, `make hostfs`, the pod scripts, tags `:mcc-<rev>` and `:current`,
+   and deploy.sh's default once the tag pulls anonymously).
 
 5. **Push** main when the summary says PASS (the gate does not push). A passing gate has also refreshed the warm cache.
 
@@ -71,8 +81,8 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
   candidate list (its pick is an index into it). A conv pick is also checked against the current parameters
   (`nwc_conv_variant`) and a GEMM pick against `nwc_gemm_ok` when read. So a cache from another round never applies a
   pick made for other kernels or by another mcc: they simply miss.
-- **Pods:** the image carries no cache (one cache serves one mcc, and most rounds bring a new mcc); `podwarm.sh` puts
-  it on a pod ahead of the gate.
+- **Pods:** no cache, ever: the image carries none and nothing is uploaded (a pod's uplink from here is ~0.5 MB/s);
+  pods compile cold (`-W nowarm`). Their new cache files are still pulled back into a passing run's warm cache.
 
 ## Cheaper smoke
 

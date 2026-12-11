@@ -8,11 +8,17 @@
 # HOST:  gpuN          GPU N of this machine (CUDA_VISIBLE_DEVICES=N); the local hosts share one checkout, build and cache
 #        cpu           this machine's CPU: the CPU-only jobs (cpu, microc); without one they go to any host
 #        pod:NAME      a RunPod pod, through /data/nwc-pods/NAME/ssh (PODS), work directory /root/intgate
+#        pod:auto[=GPU_TYPE]  a pod rented for this gate and terminated at its end (twice: two pods); over the spend cap
+#                      or none to rent: gpu0 / gpu1 instead (below, "pod:auto")
 #        ssh:HOST[:DIR][@N] any machine ssh reaches, work directory DIR (default /tmp/intgate), its GPU N (CUDA_VISIBLE_DEVICES)
 # Options:
-#   -s SHA   the nwc commit: a sha or HEAD (REPO's), or a ref fetched from origin (int/ultra); archived from REPO, so an
-#            unpushed commit is fine
-#   -m MCC   the mcc binary (default $NWC_MCC, else ~/.local/mcc/mcc); remote hosts get a copy of its install directory
+#   -s SHA   the nwc commit: a sha or HEAD (REPO's), or a ref fetched from origin (int/ultra). ssh hosts get it archived
+#            from REPO (an unpushed commit is fine); pods fetch it from GitHub (NWC_REPO, default
+#            github.com/SuperOptimizer/nwc), so there it must be pushed, and the gate fails on that pod if it is not
+#   -m MCC   the mcc binary (default $NWC_MCC, else ~/.local/mcc/mcc). ssh hosts get a copy of its install directory. A pod
+#            uses its image's mcc (/usr/mcc) when /usr/VERSION is MCC's VERSION; otherwise it clones microc (MICROC_REPO,
+#            default github.com/SuperOptimizer/microc) at that revision and builds it (scripts/podmcc.sh, ~15 s; the image's
+#            linux-x64/ext is reused). Nothing is uploaded to a pod: when GitHub is down, a pod's prep fails
 #   -w WORK  this run's directory (default /data/intgate-<sha>-<time>): time.log, results, summary.txt, jobs/<job>.out
 #   -W WARM  the canonical warm cache (default $INTGATE_WARM, else /data/nwc-warm): seeds every host's NWC_CACHE (local:
 #            hard links, instant; remote: shipped once per warm cache, kept in <dir>/cache); a passing run replaces it with
@@ -52,6 +58,64 @@ shift $((OPTIND - 1))
 HOSTS=$*
 [ -z "$PREV" ] && [ -f "$WARM.times" ] && PREV=$WARM.times
 
+# ---- pod:auto[=GPU_TYPE]: a pod rented for this gate alone (PODS: deploy.sh, status.sh, spend.sh, terminate.sh) ----
+# Each one is a fresh pod of the pod image (ufsm-hostfs:mcc-<rev>): its code comes from GitHub (rprep), and it is terminated when the gate
+# ends, however it ends (EXIT, INT, TERM). Before renting, spend.sh checks the type's rate against the cap; over it, or
+# no pod to be had, the gate queues for this machine's GPUs instead (gpu0, gpu1: the one not named yet, whose lock it
+# waits for), else it goes without. GPU_TYPE: a RunPod GPU type id (default: the cheapest that passes the suite with
+# 16 GB or more, the RTX PRO 4000, then the 4500).
+AUTOTYPES="NVIDIA RTX PRO 4000 Blackwell|0.60
+NVIDIA RTX PRO 4500 Blackwell|0.75" AUTOPODS=
+podsdown() {
+    for n in $AUTOPODS; do sh "$PODS/terminate.sh" "$n" > /dev/null 2>&1 && echo "intgate: pod $n terminated"; done
+    AUTOPODS=
+}
+podup() {   # NAME: wait (up to 10 min) until its ssh answers
+    for i in $(seq 1 60); do
+        sh "$PODS/status.sh" > /dev/null 2>&1
+        [ -f "$PODS/$1/ssh" ] && sh "$PODS/$1/ssh" "echo up" 2>/dev/null | grep -q up && return 0
+        sleep 10
+    done
+    return 1
+}
+rent() {   # NAME TYPE RATE: rent one pod when the spend allows
+    sh "$PODS/spend.sh" "$3" > /dev/null 2>&1 || { echo "intgate: renting $2 (\$$3/h) would pass the spend cap"; return 1; }
+    # (deploy.sh waits for ssh, and terminates a pod that exits or has none in 2 min)
+    sh "$PODS/deploy.sh" "$1" "$2" > /dev/null 2>&1 || { echo "intgate: no $2 to rent, or it did not come up"; return 1; }
+    AUTOPODS="$AUTOPODS $1"
+    echo "intgate: rented $2 as $1 (\$$3/h)"
+}
+case " $HOSTS " in *" pod:auto"*)
+    trap podsdown EXIT
+    hs= k=0
+    for h in $HOSTS; do
+        case $h in pod:auto|pod:auto=*) ;; *) hs="$hs $h"; continue ;; esac
+        k=$((k + 1)) n=gate$$-$k t=${h#pod:auto} ok=0
+        if [ $DRY = 1 ]; then hs="$hs pod:$n"; continue; fi
+        if [ -n "$t" ]; then
+            rent "$n" "${t#=}" 0.90 && ok=1
+        else
+            IFS='
+'
+            for tr in $AUTOTYPES; do
+                unset IFS
+                rent "$n" "${tr%|*}" "${tr##*|}" && { ok=1; break; }
+            done
+            unset IFS
+        fi
+        if [ $ok = 1 ]; then
+            hs="$hs pod:$n"
+        else
+            for g in gpu0 gpu1; do
+                case " $HOSTS $hs " in *" $g "*) ;; *) hs="$hs $g"; echo "intgate: $h queues for $g instead"; ok=1; break ;; esac
+            done
+            [ $ok = 1 ] || echo "intgate: $h: no pod, and gpu0 and gpu1 are in the gate already: one host fewer"
+        fi
+    done
+    HOSTS=${hs# }
+    for n in $AUTOPODS; do podup "$n" || echo "intgate: pod $n did not come up (its prep will fail; it is terminated at the end)"; done ;;
+esac
+
 # ---- the commit, the compiler ----
 case $SHA in
 HEAD*|@*) FULL=$(git -C "$REPO" rev-parse -q --verify "$SHA^{commit}") ;;
@@ -64,6 +128,7 @@ S8=$(echo "$FULL" | cut -c1-8)
 MCC=$(readlink -f "$MCC")
 [ -x "$MCC" ] || { echo "intgate: no mcc at $MCC" >&2; exit 2; }
 MCCDIR=$(dirname "$MCC") MCCID=$(cksum < "$MCC" | cut -d' ' -f1)
+MCCREV=$(cat "$MCCDIR/VERSION" 2>/dev/null)
 RUNID=$S8-$(date +%m%d%H%M%S)-$$
 WORK=${WORK:-/data/intgate-$RUNID}
 
@@ -189,7 +254,8 @@ hrun() {   # HOST ARGS: intgate-host.sh ARGS on HOST
     *) rsh "$h" "$(henv "$h") sh $(rdir "$h")/intgate-host.sh $*" ;;
     esac
 }
-# a remote host's prep: the checkout (git archive), the compiler and the warm cache when it has another, the host script
+# a remote host's prep: the checkout and the compiler (an ssh host: uploaded from here; a pod: from GitHub, nothing
+# uploaded but this script), the warm cache when it has another (pods run -W nowarm), the host script
 rprep() {
     h=$1 d=$(rdir "$1")
     t0=$(date +%s)
@@ -200,15 +266,40 @@ rprep() {
         rsh "$h" "[ \"\$(cat $d/lock.owner 2>/dev/null)\" = $o ] && : > $d/lock.owner"
         echo "intgate: $h: freed the lock of run $o (gone)"
     fi
-    rsh "$h" "rm -rf $d/src.new && mkdir -p $d/src.new $d/cache" &&
-        git -C "$REPO" archive "$FULL" | rsh "$h" "tar -C $d/src.new -xf - && echo $FULL > $d/src.new/.sha && rm -rf $d/src && mv $d/src.new $d/src" &&
-        rsh "$h" "cat > $d/intgate-host.sh" < "$here/scripts/intgate-host.sh" || return 1
+    if [ "$(kind "$h")" = pod ]; then
+        # a pod fetches the commit from GitHub (nothing goes up from here): a commit not pushed fails here, loudly
+        rsh "$h" "mkdir -p $d/cache && rm -rf $d/src && git init -q $d/src && cd $d/src &&
+            git fetch -q --depth 1 ${NWC_REPO:-https://github.com/SuperOptimizer/nwc} $FULL && git checkout -q FETCH_HEAD && echo $FULL > .sha" ||
+            { echo "intgate: $h: cannot fetch nwc $FULL from GitHub: is it pushed?" >&2; return 1; }
+        tline "fetch nwc" "$h" "$t0" "$(date +%s)" 0 "$S8"
+    else
+        rsh "$h" "rm -rf $d/src.new && mkdir -p $d/src.new $d/cache" &&
+            git -C "$REPO" archive "$FULL" | rsh "$h" "tar -C $d/src.new -xf - && echo $FULL > $d/src.new/.sha && rm -rf $d/src && mv $d/src.new $d/src" || return 1
+    fi
+    rsh "$h" "cat > $d/intgate-host.sh" < "$here/scripts/intgate-host.sh" || return 1
     if [ "$(rsh "$h" "cat $d/mcc/.id 2>/dev/null")" != "$MCCID" ]; then
-        tar -C "$MCCDIR" -czf - . | rsh "$h" "rm -rf $d/mcc && mkdir -p $d/mcc && tar -C $d/mcc -xzf - && echo $MCCID > $d/mcc/.id" || return 1
-        tline "ship mcc" "$h" "$t0" "$(date +%s)" 0 "$(du -sh "$MCCDIR" | cut -f1)"
+        t1=$(date +%s)
+        if [ "$(kind "$h")" = pod ] && [ -z "$MCCREV" ]; then
+            echo "intgate: $h: $MCCDIR has no VERSION, and a pod builds mcc from its revision" >&2; return 1
+        elif [ "$(kind "$h")" = pod ] && [ "$(rsh "$h" "cat /usr/VERSION 2>/dev/null")" = "$MCCREV" ] &&
+            rsh "$h" "test -x /usr/mcc"; then
+            # the image's own (the pod image: /usr/mcc, /usr/linux-x64, /usr/cuda, the layout of an install)
+            rsh "$h" "rm -rf $d/mcc && mkdir -p $d/mcc && for f in mcc linux-x64 cuda VERSION; do ln -s /usr/\$f $d/mcc/\$f; done && echo $MCCID > $d/mcc/.id" || return 1
+            tline "image mcc" "$h" "$t1" "$(date +%s)" 0 "$MCCREV"
+        elif [ "$(kind "$h")" = pod ]; then
+            # microc at that revision from GitHub, built on the pod (scripts/podmcc.sh; the image's ext reused)
+            { rsh "$h" "cat > $d/podmcc.sh" < "$here/scripts/podmcc.sh" &&
+                rsh "$h" "sh $d/podmcc.sh $MCCREV $d/mcc && echo $MCCID > $d/mcc/.id"; } ||
+                { echo "intgate: $h: cannot build microc $MCCREV from GitHub: is it pushed?" >&2; return 1; }
+            tline "build mcc" "$h" "$t1" "$(date +%s)" 0 "$MCCREV"
+        else
+            tar -C "$MCCDIR" -czf - . | rsh "$h" "rm -rf $d/mcc && mkdir -p $d/mcc && tar -C $d/mcc -xzf - && echo $MCCID > $d/mcc/.id" || return 1
+            tline "ship mcc" "$h" "$t1" "$(date +%s)" 0 "$(du -sh "$MCCDIR" | cut -f1)"
+        fi
     fi
     wid=$(cat "$WARM/.warm-id" 2>/dev/null)
-    if [ -n "$wid" ] && [ "$(rsh "$h" "cat $d/cache/.warm-id 2>/dev/null")" != "$wid" ]; then
+    # (never to a pod: nothing goes up to one; it compiles cold)
+    if [ -n "$wid" ] && [ "$(kind "$h")" != pod ] && [ "$(rsh "$h" "cat $d/cache/.warm-id 2>/dev/null")" != "$wid" ]; then
         # only the files the host lacks: cache entries are named by content and never rewritten, and a pod's uplink from
         # here is slow (a whole 7 GB cache at ~0.5 MB/s took hours on every warm refresh)
         t1=$(date +%s) lw=$WORK/warm-$(echo "$h" | tr -c "a-zA-Z0-9\n" _).l; rw=${lw%.l}.r
@@ -254,7 +345,7 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
     hrun "$h" release > /dev/null 2>&1   # (the host is the next run's)
 }
 
-trap 'trap - INT TERM; kill 0' INT TERM   # (stopped: its jobs on this machine with it)
+trap 'trap - INT TERM; podsdown; kill 0' INT TERM   # (stopped: its jobs on this machine with it, its rented pods)
 for h in $HOSTS; do worker "$h" & done
 wait
 T1=$(date +%s)

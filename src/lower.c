@@ -2270,13 +2270,18 @@ static int x_import(xpool *d, const xpool *s, int e, int *memo)
 /* (its outputs: out, the further outputs, the epilogue's sums or partials - sts, which it reads as a parameter, so not by the
    load test below: a QST kernel's channel-sum partials (qsum_partials) were taken as only read, and redfuse moved the kernel
    summing them above it; villawind's loss was NaN once recompute() changed which sums fused) */
-static int kwrites(const jprog *p, const kern *k, int s)
+static int kouts(const kern *k, int s)   /* (the outputs it surely writes: kwrites, and hfuse's write lists) */
 {
     if (s == k->out || (k->wpart && s == k->wpart - 1) || (k->shs1 && s == k->shs1 - 1) || (k->kind == K_CONV && k->q2 && s == k->q2 - 1)) return 1;
     for (int j = 0; j < k->nxo; j++)
         if (s == k->xo[j]) return 1;
     for (int j = 0; j < k->nst; j++)
         if (s == k->sts[j]) return 1;
+    return 0;
+}
+static int kwrites(const jprog *p, const kern *k, int s)
+{
+    if (kouts(k, s)) return 1;
     for (int e = 0; e < k->p.n; e++)
         if (k->p.x[e].k == X_LOAD && k->p.x[e].a == s) return 0;
     int sl[256];
@@ -2290,6 +2295,40 @@ static int kloads(const kern *k, int s)
     for (int e = 0; e < k->p.n; e++)
         if (k->p.x[e].k == X_LOAD && k->p.x[e].a == s) return 1;
     return 0;
+}
+/* the kernels' order (after redfuse and hfuse moved them): a kernel that loads a temporary nothing before it writes, while a
+   later kernel does, reads the last step's bytes or another tensor's (redfuse once moved a norm's backward sums above the conv
+   adding into the statistics they read: vwt's train finite by luck, NaN once the attention backward's scratch had those
+   bytes). NWC_ORDER_CHECK=0: not checked; warn: reported, not fatal */
+static void order_check(const jprog *p)
+{
+    const char *e = getenv("NWC_ORDER_CHECK");
+    if (e && !strcmp(e, "0")) return;
+    int *fw = malloc(sizeof *fw * (size_t)(p->nslot + 1));
+    for (int s = 0; s < p->nslot; s++) fw[s] = p->nk;
+    for (int i = p->nk - 1; i >= 0; i--) {
+        int sl[256];
+        const int n = nwc_kslots(p, &p->k[i], sl);
+        for (int j = 0; j < n; j++)
+            if (kwrites(p, &p->k[i], sl[j])) fw[sl[j]] = i;
+        for (int j = 0; j < p->k[i].nst; j++) fw[p->k[i].sts[j]] = i;
+        if (p->k[i].wpart) fw[p->k[i].wpart - 1] = i;
+        if (p->k[i].shs1) fw[p->k[i].shs1 - 1] = i;
+    }
+    for (int i = 0; i < p->nk; i++) {
+        const kern *k = &p->k[i];
+        for (int x = 0; x < k->p.n; x++) {
+            const int s = k->p.x[x].a;
+            if (k->p.x[x].k == X_LOAD && s >= 0 && s < p->nslot && p->slot[s].kind == SB_TEMP && fw[s] > i && fw[s] < p->nk)
+            {
+                if (!(e && !strcmp(e, "warn")))
+                    nwc_fail("kernel %d (kind %d) loads temporary s%d before kernel %d (kind %d) writes it", i, k->kind, s, fw[s], p->k[fw[s]].kind);
+                fprintf(stderr, "nwc: order: kernel %d (kind %d) loads temporary s%d before kernel %d (kind %d) writes it\n", i, k->kind, s, fw[s],
+                        p->k[fw[s]].kind);
+            }
+        }
+    }
+    free(fw);
 }
 /* sibling channel reductions (emit.c nwc_cu_chred: a norm's backward sums dy, dy x^ of the same recomputed dy; a bias gradient
    with them) are one kernel: the later one's value another output (kern xo, xr) of the earlier, moved up to it when nothing
@@ -2480,16 +2519,16 @@ static void hfuse(jprog *p)
         kern *k = &p->k[i];
         int sl[256];
         const int n = nwc_kslots(p, k, sl);
-        H[i].rd = malloc(sizeof(int) * (size_t)(n + 1)), H[i].wr = malloc(sizeof(int) * (size_t)(k->nxo + k->nst + 4));
+        /* (the writes kouts names, one definition with kwrites: the side outputs need not be among the slots it loads) */
+        H[i].rd = malloc(sizeof(int) * (size_t)(n + 1)), H[i].wr = malloc(sizeof(int) * (size_t)(k->nxo + k->nst + 5));
         H[i].wr[H[i].nw++] = k->out;
         for (int j = 0; j < k->nxo; j++) H[i].wr[H[i].nw++] = k->xo[j];
         for (int j = 0; j < k->nst; j++) H[i].wr[H[i].nw++] = k->sts[j];
         if (k->kind == K_CONV && k->q2) H[i].wr[H[i].nw++] = k->q2 - 1;
-        for (int j = 0; j < n; j++) {
-            int w = 0;
-            for (int q = 0; q < H[i].nw; q++) w |= H[i].wr[q] == sl[j];
-            if (!w) H[i].rd[H[i].nr++] = sl[j];
-        }
+        if (k->wpart) H[i].wr[H[i].nw++] = k->wpart - 1;
+        if (k->shs1) H[i].wr[H[i].nw++] = k->shs1 - 1;
+        for (int j = 0; j < n; j++)
+            if (!kouts(k, sl[j])) H[i].rd[H[i].nr++] = sl[j];
     }
     char *mr = calloc((size_t)p->nslot + 1, 1), *mw = calloc((size_t)p->nslot + 1, 1);
     int *lead = malloc(sizeof *lead * (size_t)(nk + 1)), *mem = malloc(sizeof *mem * HF_MAXM), nf = 0;
@@ -2871,6 +2910,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     p->root = calloc((size_t)nr, sizeof *p->root), p->nroot = nr;
     for (int i = 0; i < nr; i++) p->root[i] = (jroot){L.slot[roots[i]->lix - 1], kinds[i], targets ? targets[i] : nullptr};
     if (backend == BK_GPU) hfuse(p);
+    order_check(p);
     if (L.matw && L.epw) {   /* NWC_PERFLINT: fusions blocked (after redfuse and hfuse moved the kernels: found by their node, kern lid) */
         int *ord = malloc(sizeof *ord * (size_t)(n + 1));
         for (int i = 0; i < n; i++) ord[i] = i;
