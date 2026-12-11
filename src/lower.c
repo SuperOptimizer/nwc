@@ -683,9 +683,18 @@ static int red_perm(const jprog *p, const kern *k)
     const xpool *x = &k->p;
     if (k->nred != 1 || !nwc_cu_blockred(k)) return 0;
     const int64_t R = k->red[0];
-    int ld = -1;   /* the operand of the most bytes, if channels-last */
+    int ld = -1, rm = -1;   /* the operand of the most bytes, if channels-last */
     for (int i = 0; i < x->n; i++)
         if (x->x[i].k == X_LOAD && (ld < 0 || nwc_slot_bytes(&p->slot[x->x[i].a]) > nwc_slot_bytes(&p->slot[x->x[ld].a]))) ld = i;
+    /* (or the largest channels-last one beside a larger row-major one read along the axis, for F <= 4: the row-major reads then
+       whole 32-byte sectors of F rows, the channels-last ones F channels of a position at a time, not one of 16 bytes - a group
+       norm's gradient sums at 192^3, 1.9x their floor. NWC_RPERM_MIX=0: not) */
+    const char *em = getenv("NWC_RPERM_MIX");
+    if (ld >= 0 && !p->slot[x->x[ld].a].cl && !(em && !strcmp(em, "0"))) {
+        rm = ld, ld = -1;
+        for (int i = 0; i < x->n; i++)
+            if (x->x[i].k == X_LOAD && p->slot[x->x[i].a].cl && (ld < 0 || nwc_slot_bytes(&p->slot[x->x[i].a]) > nwc_slot_bytes(&p->slot[x->x[ld].a]))) ld = i;
+    }
     if (ld < 0 || !p->slot[x->x[ld].a].cl || p->slot[x->x[ld].a].numel * 4 < R) return 0;
     int64_t var[2 * NT_MAXDIM + 4] = {0};
     int ok = 1;
@@ -694,7 +703,13 @@ static int red_perm(const jprog *p, const kern *k)
     var[vr] = 1;
     const int64_t i1 = ieval(x, x->x[ld].b, var, &ok);
     if (!ok || (i1 - i0 != 1 && i1 - i0 != -1 ? 0 : 1)) return 0;   /* (already along the channels) */
-    for (int F = 2; F <= 64; F++) {
+    if (rm >= 0) {   /* (the row-major one contiguous along the axis) */
+        var[vr] = 0;
+        const int64_t r0 = ieval(x, x->x[rm].b, var, &ok);
+        var[vr] = 1;
+        if (!ok || ieval(x, x->x[rm].b, var, &ok) - r0 != 1 || !ok) return 0;
+    }
+    for (int F = 2; F <= (rm >= 0 ? 4 : 64); F++) {
         if (R % F) continue;
         var[vr] = R / F;
         const int64_t i2 = ieval(x, x->x[ld].b, var, &ok);
@@ -2218,6 +2233,117 @@ static int kloads(const kern *k, int s)
    between them writes what it reads or touches its output. Each was compute bound on recomputing the same operand (a stored
    format decoded, the activation's gradient): papyrus' three 16-channel sums at 256^3 3.1 ms each. NWC_NO_REDFUSE=1: not */
 int nwc_cu_chred(const jprog *, const kern *);
+/* a row-major map whose domain is a reshape's that hides a layout change (a group norm's gradient [N][G][C/G * S] written
+   row-major from a channels-last operand: its loads read v2 / S, v2 % S, a channel's 32-byte stride between neighbours, so
+   nwc_cu_tmap sees no axis to tile along): the same flat index refactored at the boundaries its divisions mark, the coarsest
+   one that tiles taken (there [N][C][S], the channels gathered from the groups). NWC_TMAP_SPLIT=0: not */
+static int rd_rebuild(const kern *k, const int64_t *ext, int r, xpool *q)
+{
+    *q = (xpool){0};
+    q->prog = k->p.prog;
+    for (int d = 0; d < r; d++) q->vext[d] = ext[d];
+    int f = x_ci(q, 0);
+    int64_t st = 1;
+    for (int d = r - 1; d >= 0; d--) {
+        if (ext[d] > 1) f = x_bin(q, B_ADD, f, st == 1 ? x_var(q, d) : x_bin(q, B_MUL, x_var(q, d), x_ci(q, st)));
+        st *= ext[d];
+    }
+    int ov[NT_MAXDIM];
+    st = 1;
+    for (int d = k->rank - 1; d >= 0; d--) {
+        int e = st == 1 ? f : x_bin(q, B_DIV, f, x_ci(q, st));
+        if (d) e = x_bin(q, B_MOD, e, x_ci(q, k->shape[d]));
+        ov[d] = k->shape[d] == 1 ? x_ci(q, 0) : e;
+        st *= k->shape[d];
+    }
+    const int n = k->root + 1;
+    int *m = malloc((size_t)n * sizeof *m);
+    for (int i = 0; i < n; i++) {
+        const xn x = k->p.x[i];
+        int v = -1;
+        switch (x.k) {
+        case X_CI: v = x_ci(q, x.i); break;
+        case X_CF: v = x_cf(q, x.f); break;
+        case X_VAR: v = x.a < k->rank ? ov[x.a] : -1; break;
+        case X_LOAD: v = x_load(q, x.a, m[x.b]); break;
+        case X_RAND: v = x_rand(q, (uint64_t)x.i, m[x.b]); break;
+        case X_UN: v = x_un(q, (xun)x.op, m[x.a]); break;
+        case X_BIN: v = x_bin(q, (xbin)x.op, m[x.a], m[x.b]); break;
+        case X_SEL: v = x_sel(q, m[x.a], m[x.b], m[x.c]); break;
+        case X_CAST: v = x_cast(q, m[x.a], (nt_dtype)x.op); break;
+        case X_QUANT: v = x_quant(q, m[x.a], x.op); break;
+        default: break;
+        }
+        if (v < 0) {
+            free(m), x_free(q);
+            return -1;
+        }
+        m[i] = v;
+    }
+    const int root = m[k->root];
+    free(m);
+    return root;
+}
+static void tmap_split(jprog *p, kern *k)
+{
+    static int off = -1;
+    if (off < 0) off = getenv("NWC_TMAP_SPLIT") && !strcmp(getenv("NWC_TMAP_SPLIT"), "0");
+    int vo, vi;
+    if (off || k->kind != K_MAP || k->redop != R_NONE || k->fast || k->dw || k->nxo || k->hm > 1 || p->slot[k->out].cl ||
+        k->p.x[k->root].ty != TY_F || nwc_cu_tmap(k, &vo, &vi))
+        return;
+    /* the boundaries: each axis' stride, and S times it where an axis is divided by S */
+    int64_t bd[24], total = 1;
+    int nb = 0;
+    for (int d = k->rank - 1; d >= 0; d--) {
+        if (total > 1 && k->shape[d] > 1) bd[nb++] = total;
+        total *= k->shape[d];
+    }
+    const int nb0 = nb;
+    for (int i = 0; i <= k->root && nb < 24; i++) {
+        const xn *x = &k->p.x[i];
+        if (x->k != X_BIN || (x->op != B_DIV && x->op != B_MOD) || k->p.x[x->a].k != X_VAR || k->p.x[x->b].k != X_CI) continue;
+        const int d = k->p.x[x->a].a;
+        const int64_t S = k->p.x[x->b].i;
+        if (d >= k->rank || S <= 1 || S >= k->shape[d] || k->shape[d] % S) continue;
+        const int64_t b = S * prodd(k->shape, d + 1, k->rank);
+        int dup = 0;
+        for (int j = 0; j < nb; j++) dup |= bd[j] == b;
+        if (!dup) bd[nb++] = b;
+    }
+    if (nb == nb0 || nb > 10) return;
+    for (int i = 1; i < nb; i++)   /* (ascending) */
+        for (int j = i; j > 0 && bd[j] < bd[j - 1]; j--) {
+            const int64_t t = bd[j];
+            bd[j] = bd[j - 1], bd[j - 1] = t;
+        }
+    for (int i = 1; i < nb; i++)
+        if (bd[i] % bd[i - 1]) return;
+    if (total % bd[nb - 1]) return;
+    /* each subset of the boundaries a domain, the fewest axes first */
+    for (int na = 1; na <= nb && na + 1 <= NT_MAXDIM; na++)
+        for (unsigned m = 0; m < 1u << nb; m++) {
+            if (__builtin_popcount(m) != na) continue;
+            int64_t ext[NT_MAXDIM], lo = 1;
+            int r = na + 1, d = r - 1;
+            for (int j = 0; j < nb; j++)
+                if (m >> j & 1) ext[d--] = bd[j] / lo, lo = bd[j];
+            ext[0] = total / lo;
+            kern t = *k;
+            xpool q;
+            const int root = rd_rebuild(k, ext, r, &q);
+            if (root < 0) continue;
+            t.p = q, t.root = root, t.rank = r;
+            memcpy(t.shape, ext, sizeof ext);
+            if (nwc_cu_tmap(&t, &vo, &vi) && t.shape[vi] % 32 == 0) {   /* (whole tiles: papyrus' 16 channels left half of each
+                                                                              idle, 2x slower than the strided reads it replaced) */
+                x_free(&k->p);
+                *k = t;
+                return;
+            }
+            x_free(&q);
+        }
+}
 static void redfuse(jprog *p)
 {
     const char *e = getenv("NWC_NO_REDFUSE");
@@ -2591,6 +2717,8 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         }
     }
     if (backend == BK_GPU) redfuse(p);
+    if (backend == BK_GPU)
+        for (int i = 0; i < p->nk; i++) tmap_split(p, &p->k[i]);
     if (backend == BK_GPU)   /* a block reduction split over S blocks: their partial sums and counters, summed in a fixed order (emit.c) */
         for (int i = 0; i < p->nk; i++) {
             kern *k = &p->k[i];
