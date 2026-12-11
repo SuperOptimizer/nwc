@@ -551,12 +551,13 @@ static int dconv_ok(const lw *L, const nt_node *t)
         const char *mt = getenv("NWC_DCONV_MINTILES");
         if (nwc_numel(t) / t->shape[1] / 256 * ((co + 63) / 64) < (mt ? atoi(mt) : 8)) return 0;
     }
-    if (t->op == OP_CONV_BWD_WEIGHT && !getenv("NWC_DCONV_ANY") && !act8) {
+    if (t->op == OP_CONV_BWD_WEIGHT && !getenv("NWC_DCONV_ANY") && !act8 && !t->a[6]) {
         /* a weight gradient over few voxels an image: the GEMM (K the voxels of every image, split), not the direct conv's
            8 x 8 x TZ voxel tiles, mostly padding there and walked serially in a block. hecate96 train (RTX 5060 Ti): its 2^3,
            4^3 and 8^3 weight gradients 20.2 -> 8.0 ms (4^3 256 x 256, 35 of them, 9.4 -> 3.1); at 16^3 the GEMM lost (384 x 256
            5.5 -> 16.6 ms), as at winding's 12^3 (12.7 -> 14.1) and 24^3 (5.1 -> 8.4). NWC_WG_GEMM_VOX: the voxels an image at
-           or below which (512) */
+           or below which (512). Not a block-scaled one (t->a[6], graph.c wg_mx): its rounded operands on the e2m1 / e4m3 mma
+           beat the bf16 GEMM (ultra mx4 train: 404.6 -> 419.4 ms with its 8^3 ones on the GEMM) */
         const nt_node *Yg = t->in[1];
         const char *gv = getenv("NWC_WG_GEMM_VOX");
         if (Yg->shape[2] * Yg->shape[3] * Yg->shape[4] <= (gv ? atoll(gv) : 512)) return 0;
