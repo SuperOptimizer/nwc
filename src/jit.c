@@ -2579,7 +2579,7 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
         if (e0) nwc_fail("launch %s: CUDA error %d (%s)", l->pname, e0, cudaGetErrorString((cudaError_t)e0));
     }
     const int e = __mcuda_launch(p->kmod[i], l->name, l->grid, l->block, l->shm, stream, args);
-    {   /* NWC_KDUMP=name: that kernel's launch on stderr (grid, block, shared bytes, each argument's buffer bytes), once -
+    {   /* NWC_KDUMP=name: that kernel's launch on stderr (grid, block, shared bytes, each argument's buffer bytes, the values of its sizes), once -
            what a stand-alone run of its cubin needs (microc's SASS work) */
         static const char *kd;
         static int kdone;
@@ -2588,6 +2588,8 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
             kdone = 1;
             fprintf(stderr, "KDUMP %s grid %u %u %u block %u %u %u shm %zu args %d", l->name, l->grid[0], l->grid[1], l->grid[2], l->block[0], l->block[1], l->block[2], l->shm, l->ns);
             for (int s = 0; s < l->ns; s++) fprintf(stderr, " %zu", nwc_slot_bytes(&p->slot[l->sl[s]]));
+            fprintf(stderr, " pv %d", k->npv);   /* (its sizes' values, the arguments after the buffers, each 8 bytes) */
+            for (int j = 0; j < k->npv; j++) fprintf(stderr, " %llu", (unsigned long long)k->pv[j]);
             fprintf(stderr, "%s%s%s%s\n", l->fname ? " fin " : "", l->fname ? l->fname : "", l->pname ? " pre " : "", l->pname ? l->pname : "");
         }
     }
