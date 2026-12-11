@@ -2902,6 +2902,9 @@ static void prog_drop(jprog *p)
                 if (p->gexec) cudaGraphExecDestroy((cudaGraphExec_t)p->gexec);
                 for (int r = 0; p->ostage && r < p->nroot; r++)
                     if (p->ostage[r]) cudaFreeHost(p->ostage[r]);
+                for (int r = 0; p->oside && r < p->nroot; r++)
+                    if (p->oside[r]) cudaFree(p->oside[r]);
+                free(p->oside);
                 for (int k = 0; p->plan && k < p->nk; k++) free(p->plan[k].sl);
                 free(p->plan), free(p->ostage), free(p->gB), free(p->gdst);
                 /* mcuda keeps every module it was shown, and its PTX, for the life of the process (there is no unregister):
@@ -3496,7 +3499,33 @@ void nwc_param_host_written(nt_node *p) { p->fresh = NWC_F_H; }
    buffers when it is retired (the next step's bind, a parameter copy, nt_sync) */
 int nwc_async_req;
 static struct { jprog *p; int n; int *ri; float **dst; } pend;
-static void retire(void)
+/* an async step's big outputs (out_big; NWC_OUT_OVERLAP, default on): after its kernels each is copied on the device to a buffer
+   of its own (oside), and downloaded from there on a copy stream while the next step's kernels run - the next step's bind waits
+   for this step's kernels only; the downloads are waited for once the next step is launched (big_retire). Into the caller's
+   buffer when it is page-locked (nt_host_alloc), else into the pinned stage and converted then. Winding infer: 1 GB of encoder
+   fields a step, 40 ms on the bus */
+static struct { jprog *p; int n, cap; int *ri; float **dst; char *conv; cudaEvent_t ev; } bigp;
+static cudaStream_t cstream;
+static int out_overlap(void)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_OUT_OVERLAP") && !strcmp(getenv("NWC_OUT_OVERLAP"), "0"));
+    return on;
+}
+static void big_retire(void)
+{
+    if (!bigp.p) return;
+    jprog *p = bigp.p;
+    bigp.p = nullptr;
+    ck(cudaEventSynchronize(bigp.ev), "output download");
+    for (int j = 0; j < bigp.n; j++)
+        if (bigp.conv[j]) {
+            const jslot *q = &p->slot[p->root[bigp.ri[j]].slot];
+            to_float(p->ostage[bigp.ri[j]], q->dt, q->numel, bigp.dst[j]);
+        }
+}
+/* the step's kernels done: its small outputs delivered (its big ones are on the bus: big_retire) */
+static void retire_k(void)
 {
     if (!pend.p) return;
     jprog *p = pend.p;
@@ -3511,15 +3540,53 @@ static void retire(void)
     for (int i = 0; i < nraw; i++)
         if (raws[i].held) raws[i].held = 0, nwc_raw_free(raws[i].p), i = -1;   /* (nwc_raw_free may reorder raws) */
 }
+static void retire(void) { retire_k(), big_retire(); }
 void nt_sync(void) { retire(); }
+/* after an async step's launch: its big outputs to their device copies (gstream), then down on the copy stream */
+static void big_launch(jprog *p, void **B, float *const *dst)
+{
+    big_retire();   /* (the step before's: its downloads read the device copies and fill the stage) */
+    if (!cstream) ck(cudaStreamCreateWithFlags(&cstream, cudaStreamNonBlocking), "stream"), ck(cudaEventCreateWithFlags(&bigp.ev, cudaEventDisableTiming), "event");
+    if (!p->oside) p->oside = calloc((size_t)p->nroot, sizeof *p->oside);
+    bigp.n = 0;
+    for (int i = 0; i < p->nroot; i++) {
+        const jroot *r = &p->root[i];
+        if (r->kind || !out_big(p, r)) continue;
+        const jslot *q = &p->slot[r->slot];
+        const size_t bytes = (size_t)q->numel * esize(q->dt);
+        if (!p->oside[i]) ck(cudaMalloc(&p->oside[i], bytes), "output copy alloc");
+        ck(cudaMemcpyAsync(p->oside[i], B[r->slot], bytes, cudaMemcpyDeviceToDevice, gstream), "output copy");
+        if (bigp.n == bigp.cap) {
+            bigp.cap = 2 * bigp.cap + 8;
+            bigp.ri = realloc(bigp.ri, sizeof *bigp.ri * (size_t)bigp.cap), bigp.dst = realloc(bigp.dst, sizeof *bigp.dst * (size_t)bigp.cap);
+            bigp.conv = realloc(bigp.conv, (size_t)bigp.cap);
+        }
+        bigp.ri[bigp.n] = i, bigp.dst[bigp.n] = dst[i], bigp.conv[bigp.n++] = !(q->dt == NT_F32 && host_pinned(dst[i], bytes));
+    }
+    if (!bigp.n) return;
+    cudaEvent_t e;
+    ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
+    ck(cudaEventRecord(e, gstream), "event");
+    ck(cudaStreamWaitEvent(cstream, e, 0), "event");
+    cudaEventDestroy(e);   /* (destroyed once its work completes) */
+    for (int j = 0; j < bigp.n; j++) {
+        const int i = bigp.ri[j];
+        const jslot *q = &p->slot[p->root[i].slot];
+        const size_t bytes = (size_t)q->numel * esize(q->dt);
+        ck(cudaMemcpyAsync(bigp.conv[j] ? p->ostage[i] : (void *)bigp.dst[j], p->oside[i], bytes, cudaMemcpyDeviceToHost, cstream), "output download");
+    }
+    ck(cudaEventRecord(bigp.ev, cstream), "event");
+    bigp.p = p;
+}
 
 static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst)
 {
     const int bk = p->backend;
-    if (bk == BK_GPU) retire();
+    if (bk == BK_GPU) retire_k();   /* (a step in flight's big outputs: after this one is launched, big_launch) */
     (void)kinds;
     stats.runs++;
     if (p->nrep >= 1) {   /* data parallel replicas (dp.c), or all-reduces over the nodes */
+        big_retire();
         nwc_dp_run(p, nr, roots, kinds, targets, dst);
         htp(7);
         return;
@@ -3561,16 +3628,19 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
             }
         }
         int async = nwc_async_req && graphs_on() && !prof;
-        for (int i = 0; i < nr; i++) async &= p->root[i].kind == 1 || (p->root[i].kind == 0 && !out_big(p, &p->root[i]));
+        for (int i = 0; i < nr; i++) async &= p->root[i].kind == 1 || (p->root[i].kind == 0 && (!out_big(p, &p->root[i]) || out_overlap()));
+        if (!async) big_retire();
         htp(3);
         run_gpu(p, B, roots, targets, dstp, async);
         free(dstp);
         if (async) {   /* the outputs at retire(); the assignments' values are on the device in stream order */
+            big_launch(p, B, dst);
             pend.p = p, pend.n = 0;
             pend.ri = realloc(pend.ri, sizeof *pend.ri * (size_t)(nr + 1)), pend.dst = realloc(pend.dst, sizeof *pend.dst * (size_t)(nr + 1));
             for (int i = 0; i < nr; i++)
-                if (p->root[i].kind == 0) pend.ri[pend.n] = i, pend.dst[pend.n++] = dst[i];
-                else targets[i]->fresh = NWC_F_D;
+                if (p->root[i].kind == 0) {
+                    if (!out_big(p, &p->root[i])) pend.ri[pend.n] = i, pend.dst[pend.n++] = dst[i];   /* (big ones: bigp) */
+                } else targets[i]->fresh = NWC_F_D;
             rawhold = 1;
             free(B);
             htp(7);
