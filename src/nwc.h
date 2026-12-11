@@ -72,6 +72,7 @@ typedef struct nt_node {
     int fresh;                /* PARAM: which copies are current: NWC_F_VAL | NWC_F_H | NWC_F_D */
     void *xbuf;               /* a step node realised by a compiled program (nt_read): its buffer */
     int xdev;                 /* xbuf is device memory */
+    size_t xdbytes;           /* (its bytes then: the device accounting, nwc_dev_held) */
     void *rep;                /* PARAM: the copies of replicas 1.. (dp.c) */
     struct nt_node *smask;    /* CONV under nt_sparse_begin: its block mask [N][1][nb][nb][nb] (not an edge: the conv's one user, a
                                  MUL by the mask upsampled, reads it); the direct conv skips the blocks' tiles where it is 0 */

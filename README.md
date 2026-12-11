@@ -13,7 +13,7 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 ## Quick start
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
-time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 67938e1 (`~/.local/mcc-67938e1`, microc main).
+time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc fb88cab (`~/.local/mcc-fb88cab`, microc main).
 
     make                                     # build/nwc (CLI + tests) and build/libnwc.a
     MCUDA_BACKEND=cpu build/nwc test         # all tests on the CPU (make check: same, default env)
@@ -33,7 +33,7 @@ its CPU emulator. `MCUDA_BACKEND=gpu` makes that an error.
 Tests register with `NWC_TEST(name)` after `static int test_name(void)` (0 pass, `NWC_SKIP` skip) in any `*_test.c`,
 or `NWC_TEST_F(name, flags)`: `NWC_T_QUICK` (in `--quick`), `NWC_T_SOLO` (runs alone), `NWC_T_TUNE` (keeps the tuner,
 the schedule search and the precompile workers on), `NWC_T_PLAIN` (runs with `NWC_ACT*` unset: inherently f32, as
-grad's finite differences; `NWC_TEST_NOPLAIN=1` runs it in the mode anyway). `nwc test` runs each test in a process of its own (own TMPDIR, process group and deadline,
+grad's finite differences; `NWC_TEST_NOPLAIN=1` runs it in the mode anyway; `NWC_TEST_NOPLAINS=1` leaves these tests out unless named, as a gate's fp8 and mx4 suites do: they run the same in its def suite). `nwc test` runs each test in a process of its own (own TMPDIR, process group and deadline,
 `NWC_TEST_TIMEOUT` s, default 1200), `-j N` at once (default: the cores on the CPU, 4 on the GPU; `NWC_TEST_J`), the
 longest first (`<cache>/test-times`), output printed whole in name order; others run with `NWC_TUNE=0 NWC_SEARCH=0` unless
 set, and without precompile workers (`NWC_TEST_JIT_PROCS`, default 0: a test's kernels compile faster at first launch). At the end: the 10 slowest tests and the time in mcc, ptxas (the precompile workers), tuning, the search and first
@@ -304,9 +304,14 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_DP_PROFILE=1` | data parallel: device time, all-reduce time and the compute stall it causes, at exit |
 | `NWC_VRAM` | device-memory budget for planning and tiled inference, e.g. `6G` (`0`: none); unset: the GPU's free memory less `NWC_VRAM_RESERVE` |
 | `NWC_VRAM_RESERVE` | GPU memory the automatic budget leaves out of the plan (context, modules, graphs, tuner scratch; default max(512 MB, 4% of the device)) |
-| `NWC_PLAN` | `recompute` or `offload`: allow one remedy only |
+| `NWC_PLAN` | `recompute`, `offload` or `compress`: allow one remedy only |
 | `NWC_PLAN_VERBOSE=1` | report the memory plan |
+| `NWC_PLAN_CHECK=1` | (debugging) check the rewritten step: every second version (a recompute's or an upload's) made before a kernel reads it; with `NWC_PLAN_WHO=b` a slot's origin, transfers, writers (and their buffers' versions), readers and the buffers packed into its memory; `NWC_PLAN_WHO=k<i>` kernel i's buffers. `NWC_NANWATCH=b` (with `NWC_NANCHECK=1 NWC_GRAPH=0`): the kernels before which slot b's count of non-finite values changes (`h<b>`: its hash), and which poisoned buffers share its memory |
 | `NWC_MEM_REPORT=1` | what the step's memory holds at its live peak, by role (stashed, working, workspaces, gradients, optimiser results), format and module, before and after the plan |
+| `NWC_MEM_WINDOW=0` | the planner recomputes single buffers only, not windows of the forward (every stashed buffer a stretch of 6, 24 or 96 kernels writes, recomputed together: checkpointing); `only`: windows alone (tests) |
+| `NWC_MEM_CHOOSE=0` | the first remedy mix that fits (every remedy, then offload alone), not the cheapest of several (every remedy, recompute alone, single buffers, offload alone; estimated time) |
+| `NWC_MEM_COMPRESS=bf16` | the planner may hold a stashed f32 buffer as a bf16 copy across its gap (lossy: the backward reads the rounded values) |
+| `NWC_MEM_OVERLAP=1` | offloads on a copy stream overlapping the kernels (GPU), joined where the copied buffer is next needed |
 | `NWC_MEM_INPLACE=0` | assignments (the optimiser's new parameters and moments) kept as temporaries and copied over, not written in place |
 | `NWC_MEM_SCATTER_MB` | a GPU scatter's exact-sum scratch over this (default 256) runs in chunks of targets (0: never); `NWC_MEM_SCATTER_PRE=0`: each chunk evaluates the sources itself |
 | `NWC_MEM_PACK` | arena packing orders to try, a bit each (1 biggest first, 2 size x lifetime, 4 by start, 8 longest first; default 1), first and best fit |

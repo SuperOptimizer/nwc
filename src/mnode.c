@@ -235,8 +235,9 @@ static void *io_main(void *arg)
             snprintf(W.c.peer, sizeof W.c.peer, "coordinator");
             W.up = 1, W.welcomed = 0;
             hello_l();
-            for (int i = 0; i < 32; i++)   /* what may have been lost with the last connection */
-                if (W.col[i].used && !W.col[i].done)
+            for (int i = 0; i < 32; i++)   /* what may have been lost with the last connection: anything not wholly here (a
+                                              DONE goes out ahead of result chunks still queued, so it can arrive without them) */
+                if (W.col[i].used && !(W.col[i].done && W.col[i].nhave == W.col[i].nch))
                     for (int f = 0; f < W.col[i].nfr; f++) contrib_send_l(&W.col[i], &W.col[i].fr[f]);
             pthread_cond_broadcast(&W.cv);
         }

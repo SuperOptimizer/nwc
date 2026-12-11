@@ -135,6 +135,7 @@ typedef struct {
     int recompute, offload;                             /* buffers recomputed / offloaded */
     double extra_s;                                     /* estimated cost of those, seconds a step */
     int kernels;                                        /* the program's kernels */
+    int compress;                                       /* buffers held as a bf16 copy across their gap (NWC_MEM_COMPRESS) */
 } nt_mem_info;
 nt_mem_info nt_mem_last(void);   /* the plan of the last program compiled */
 

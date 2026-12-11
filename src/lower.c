@@ -160,6 +160,8 @@ typedef struct {
                          the spatial axes: a bias gradient), the SUM's index; at that SUM, the QST's (find_qsums); else -1 */
     nt_node *epi;     /* while building a conv's statistics: its output, read as the epilogue's value epi_load */
     int epi_load;
+    int epi_off, epi_load2;   /* (a paired GEMM's: the slices' start along the last axis below, the load of the second half) */
+    int *gp;          /* by list index: a map a GEMM's epilogue computes from its paired columns (find_gpairs), the GEMM's list index + 1 */
     int sched;        /* SC_* (jit.h) */
     char *absorb;     /* by list index: 1 a root computed and stored by the kernel of the node it flows into, 2 that kernel (absorb) */
     const char **epw; /* NWC_PERFLINT, by list index: why a map reading a direct conv's output is not its epilogue (find_epis) */
@@ -290,7 +292,7 @@ static int mask_exact(const lw *L, const nt_node *t) { return mask_ok(L, t) && t
 static int expr(lw *L, nt_node *t, const int *idx, int top)
 {
     xpool *x = &L->k->p;
-    if (t == L->epi) return L->epi_load;
+    if (t == L->epi) return L->epi_off ? L->epi_load2 : L->epi_load;
     const int s = L->slot[t->lix - 1];
     if (s >= 0 && !top) {
         if (!(L->absorb[t->lix - 1] & 1)) return x_load(x, s, sflat(L, s, idx, t));
@@ -359,9 +361,14 @@ static int expr(lw *L, nt_node *t, const int *idx, int top)
     case OP_EXPAND:
         for (int d = 0; d < t->rank; d++) j[d] = a->shape[d] == 1 ? x_ci(x, 0) : idx[d];
         return expr(L, a, j, 0);
-    case OP_SLICE:
+    case OP_SLICE: {
         for (int d = 0; d < t->rank; d++) j[d] = x_bin(x, B_ADD, idx[d], x_ci(x, t->a[d]));
-        return expr(L, a, j, 0);
+        const int o = L->epi_off;
+        if (L->epi) L->epi_off += (int)t->a[t->rank - 1];   /* (find_gpairs: which half of the paired GEMM) */
+        const int r = expr(L, a, j, 0);
+        L->epi_off = o;
+        return r;
+    }
     case OP_FLIP:
         for (int d = 0; d < t->rank; d++) j[d] = t->a[0] >> d & 1 ? x_bin(x, B_SUB, x_ci(x, t->shape[d] - 1), idx[d]) : idx[d];
         return expr(L, a, j, 0);
@@ -1303,7 +1310,7 @@ static int mm_sym(const nt_node *t)
     return a == b && mm_sym(a);
 }
 
-static void gemm_kernel(lw *L, nt_node *t)
+static void gemm_kernel(lw *L, nt_node *t, nt_node *z)
 {
     kern *k = L->k;
     xpool *x = &k->p;
@@ -1351,6 +1358,17 @@ static void gemm_kernel(lw *L, nt_node *t)
         split(x, bi, t->shape, R - 2, io);
         for (int d = 0; d < R - 2; d++) ia[d] = ib[d] = io[d];
         ia[R - 2] = mi, ia[R - 1] = vk, ib[R - 2] = vk, ib[R - 1] = ni, io[R - 2] = mi, io[R - 1] = ni;
+        if (z) {   /* (find_gpairs: B's columns interleaved, column n the original's n / 2 + (n % 2) H; z at v2, the half column) */
+            const int64_t H = N / 2;
+            k->gpair = H;
+            ib[R - 1] = x_bin(x, B_ADD, x_bin(x, B_DIV, ni, x_ci(x, 2)), x_bin(x, B_MUL, x_bin(x, B_MOD, ni, x_ci(x, 2)), x_ci(x, H)));
+            k->ga = expr(L, t->in[0], ia, 0), k->gbx = expr(L, t->in[1], ib, 0), k->gout = flat_of(x, io, z);
+            k->epi = x_load(x, k->out, x_ci(x, 0)), k->epi2 = x_load(x, k->out, x_ci(x, 1));
+            L->epi = t, L->epi_load = k->epi, L->epi_load2 = k->epi2, L->epi_off = 0;
+            k->oex = expr(L, z, io, 1);
+            L->epi = nullptr;
+            return;
+        }
         k->ga = expr(L, t->in[0], ia, 0), k->gbx = expr(L, t->in[1], ib, 0), k->gout = flat_of(x, io, t);
         return;
     }
@@ -1660,6 +1678,10 @@ static void build_kernel(lw *L, nt_node *t, int out)
         qst_self(L, t);
         return;
     }
+    if (L->gp && L->gp[t->lix - 1] > 0) {   /* a GEMM's paired epilogue computes it (find_gpairs) */
+        gemm_kernel(L, L->g.list[L->gp[t->lix - 1] - 1], t);
+        return;
+    }
     if (L->ep[t->lix - 1] > 0) {   /* the conv's epilogue computes it (find_epis) */
         dconv_kernel(L, L->g.list[L->ep[t->lix - 1] - 1], t);
         return;
@@ -1683,7 +1705,7 @@ static void build_kernel(lw *L, nt_node *t, int out)
             break;
         }
         if (t->dt == NT_F32 && !getenv("NWC_NO_GEMM") && !conv_depthwise(t) && !mm_tiny(t) && !(p->backend == BK_GPU && wg_tiny(t))) {
-            gemm_kernel(L, t);
+            gemm_kernel(L, t, nullptr);
             break;
         }
         if (t->op != OP_MATMUL) {
@@ -1874,6 +1896,13 @@ static void rc_below(rcw *w, const nt_node *a)
     if (w->seen[i] == w->mark) return;
     w->seen[i] = w->mark;
     if (w->pure[i] || a->op == OP_CONST) return;
+    /* (a slice of a buffer reads the slice's bytes, not the buffer's: a SwiGLU's gate, half of the fc1 output, made its sigmoid
+       and silu look twice as costly to recompute as to store - winding's backbone at 192^3 stored both, 3.8 GB) */
+    if (a->op == OP_SLICE && !w->mat[i] && (is_leaf(a->in[0]) || w->mat[a->in[0]->lix - 1])) {
+        if (nwc_numel(a) * 64 > w->lim) w->big += nwc_numel(a);
+        w->nodes++;
+        return;
+    }
     if (is_leaf(a) || w->mat[i]) {
         if (nwc_numel(a) * 64 > w->lim) w->big += nwc_numel(a);
         return;
@@ -2205,6 +2234,97 @@ static void find_epis(lw *L, int *mat, int nr, nt_node *const *roots)
                 break;
             }
         }
+    }
+}
+
+/* ---- paired GEMM epilogues: z[.., j] = f(y[.., j], y[.., j + H], small) for a GEMM's output y [.., 2H] read only through
+   z's expression, by two slices of its last axis (a SwiGLU: silu(a) * b of fc1's halves, with fc1's bias): the GEMM runs on B's
+   columns interleaved (column n the original's n / 2 + (n % 2) H), so a thread's even and odd accumulators are y[.., j] and
+   y[.., j + H]; its epilogue computes z and stores it, y never written (winding's fc1, 13829 x 6912: 382 MB of f32 written and
+   read back a block). GPU, NWC_GEMM=bf16; NWC_NO_GPAIR=1: off ---- */
+static int gp_walk(const lw *L, const int *mat, const nt_node *t, const nt_node *z, int64_t n, int64_t off, int64_t H, nt_node **y,
+                   int *halves, const nt_node **seen, int *ns, int depth)
+{
+    if (depth > 48 || *ns >= 64) return -1;
+    if (t->op == OP_CONST) return 0;
+    const int i = t->lix - 1;
+    const int R = z->rank;
+    if (t != z && (mat[i] || is_leaf(t))) {
+        if (nwc_numel(t) * 8 < n) return 0;   /* (small: a bias, read through any index, the slices' offsets included) */
+        if (is_leaf(t) || t->op != OP_MATMUL || t->rank != R || t->shape[R - 1] != 2 * H || (off != 0 && off != H) || (*y && *y != t)) return -1;
+        for (int d = 0; d < R - 1; d++)
+            if (t->shape[d] != z->shape[d]) return -1;
+        *y = (nt_node *)t, *halves |= off ? 2 : 1;
+        return 0;
+    }
+    if (t != z) seen[(*ns)++] = t;
+    if (t->op == OP_EXPAND || t->op == OP_RESHAPE) return nwc_numel(t->in[0]) * 8 < n ? 0 : -1;
+    if (t->op == OP_SLICE) {
+        if (t->rank != R || off) return -1;
+        for (int d = 0; d < R - 1; d++)
+            if (t->a[d] != 0 || t->shape[d] != t->in[0]->shape[d]) return -1;
+        if (t->shape[R - 1] != H || (t->a[R - 1] != 0 && t->a[R - 1] != H)) return -1;
+        return gp_walk(L, mat, t->in[0], z, n, t->a[R - 1], H, y, halves, seen, ns, depth + 1);
+    }
+    if (!is_elem(t->op) || is_kernel_op(t) || t->op == OP_QUANT || t->op == OP_RAND || t->rank != R) return -1;
+    for (int k = 0; k < t->nin; k++)
+        if (gp_walk(L, mat, t->in[k], z, n, off, H, y, halves, seen, ns, depth + 1) < 0) return -1;
+    return 0;
+}
+static void find_gpairs(lw *L, int *mat, int nr, nt_node *const *roots)
+{
+    const char *e = getenv("NWC_NO_GPAIR"), *gm = getenv("NWC_GEMM");
+    const int n = L->g.n;
+    L->gp = calloc((size_t)n, sizeof *L->gp);
+    const int lg = getenv("NWC_GPAIR_LOG") != nullptr;   /* (debugging: each candidate and why it was or was not paired) */
+    if (L->p->backend != BK_GPU || (e && strcmp(e, "0")) || !gm || strcmp(gm, "bf16")) return;
+    for (int i = 0; i < n; i++) {
+        nt_node *z = L->g.list[i];
+        if (!mat[i] || L->absorb[i] || L->ep[i] || is_leaf(z) || is_kernel_op(z) || !is_elem(z->op) || z->op == OP_QUANT || z->dt != NT_F32 ||
+            z->rank < 2 || z->rank > 4)
+            continue;
+        const int R = z->rank;
+        const int64_t H = z->shape[R - 1];
+        const nt_node *seen[64];
+        int ns = 0, halves = 0;
+        nt_node *y = nullptr;
+        const int w = H < 8 || H % 2 ? -2 : gp_walk(L, mat, z, z, nwc_numel(z), 0, H, &y, &halves, seen, &ns, 0);
+        if (lg && H >= 64 && w > -2) fprintf(stderr, "nwc gpair: node %d (op %d, last axis %lld): walk %d, GEMM %d, halves %d\n", i, z->op, (long long)H, w, y ? y->lix - 1 : -1, halves);
+        if (w < 0 || !y || halves != 3) continue;
+        const int c = y->lix - 1;
+        /* (gemm_kernel's GEMM, not folded along n - A broadcast over the batch - nor symmetric; plain bf16, not block-scaled: an
+           NWC_PREC site only where it chose bf16) */
+        int ok = !L->absorb[c] && !L->ep[c] && y->dt == NT_F32 && !y->a[0] && !(y->a[4] > 0 && y->a[5] != NWC_W_BF16) && !getenv("NWC_NO_GEMM") && !getenv("NWC_GEMM_MX") &&
+                 !mm_tiny(y) && !dconv_ok(L, y) && !mm_sym(y) && !mm_bcast(y->in[0], R);
+        for (int r = 0; r < nr && ok; r++) ok = roots[r] != y;
+        /* (nothing outside z's expression reads y or the nodes between) */
+        for (int j = 0; j < n && ok; j++) {
+            const nt_node *u = L->g.list[j];
+            if (u == z || is_leaf(u)) continue;
+            int inside = 0;
+            for (int s = 0; s < ns && !inside; s++) inside = seen[s] == u;
+            if (inside) continue;
+            for (int k = 0; k < u->nin && ok; k++) {
+                ok = u->in[k] != y;
+                for (int s = 0; s < ns && ok; s++) ok = u->in[k] != seen[s];
+            }
+        }
+        if (lg) {
+            int rt = 0, rd = -1;
+            for (int r = 0; r < nr; r++) rt |= roots[r] == y;
+            for (int j = 0; j < n && rd < 0; j++)
+                for (int k = 0; k < L->g.list[j]->nin; k++)
+                    if (L->g.list[j]->in[k] == y && L->g.list[j] != z) {
+                        int inside = 0;
+                        for (int q = 0; q < ns && !inside; q++) inside = seen[q] == L->g.list[j];
+                        if (!inside) rd = j;
+                    }
+            fprintf(stderr, "nwc gpair: node %d of GEMM %d (%lld x %lld): %s (absorb %d ep %d dt %d a0 %lld site %lld fmt %lld tiny %d dconv %d sym %d bcast %d root %d other reader %d op %d)\n", i, c,
+                    (long long)nwc_numel(y) / y->shape[R - 1], (long long)y->shape[R - 1], ok ? "paired" : "not eligible", L->absorb[c], L->ep[c], (int)y->dt,
+                    (long long)y->a[0], (long long)y->a[4], (long long)y->a[5], mm_tiny(y), dconv_ok(L, y), mm_sym(y), mm_bcast(y->in[0], R), rt, rd, rd >= 0 ? (int)L->g.list[rd]->op : -1);
+        }
+        if (!ok) continue;
+        L->gp[i] = c + 1, mat[c] = 0;
     }
 }
 
@@ -2553,43 +2673,62 @@ static void assign_inplace(jprog *p)
     const char *e = getenv("NWC_MEM_INPLACE");
     nwc_mem_inplace_last = 0;
     if ((e && !strcmp(e, "0")) || p->nrep > 1) return;
-    const int nk = p->nk;
-    int *map = malloc(sizeof *map * (size_t)(p->nslot + 1)), done = 0;
-    for (int s = 0; s < p->nslot; s++) map[s] = -1;
+    const int nk = p->nk, ns = p->nslot;
+    int *map = malloc(sizeof *map * (size_t)(ns + 1)), done = 0;
+    for (int s = 0; s < ns; s++) map[s] = -1;
+    /* each slot's kernels (ascending), made once: asked per assignment over every kernel it was roots x kernels kslots calls,
+       ~9M for winding train (2000 assignments, 4600 kernels) and most of its first step's host time */
+    int *ucnt = calloc((size_t)ns + 2, sizeof *ucnt), *uat, *ul, sl[256];
+    for (int i = 0; i < nk; i++) {
+        const int n = nwc_kslots(p, &p->k[i], sl);
+        for (int j = 0; j < n; j++) ucnt[sl[j] + 1]++;
+    }
+    for (int s = 0; s < ns; s++) ucnt[s + 1] += ucnt[s];
+    uat = malloc(sizeof *uat * (size_t)(ns + 1)), ul = malloc(sizeof *ul * (size_t)(ucnt[ns] + 1));
+    memcpy(uat, ucnt, sizeof *uat * (size_t)(ns + 1));
+    for (int i = 0; i < nk; i++) {
+        const int n = nwc_kslots(p, &p->k[i], sl);
+        for (int j = 0; j < n; j++) ul[uat[sl[j]]++] = i;
+    }
+    free(uat);
+    int *params = malloc(sizeof *params * (size_t)(ns + 1)), npar = 0;
+    for (int s = 0; s < ns; s++)
+        if (p->slot[s].kind == SB_PARAM) params[npar++] = s;
     for (int r = 0; r < p->nroot; r++) {
         jroot *ro = &p->root[r];
         const int rs = ro->slot;
         const jslot *q = &p->slot[rs];
         if (ro->kind != 1 || !ro->target || q->kind != SB_TEMP || q->dt != NT_F32 || q->cl || q->numel != nwc_numel(ro->target)) continue;
         int ps = -1;
-        for (int s = 0; s < p->nslot && ps < 0; s++)
-            if (p->slot[s].kind == SB_PARAM && p->slot[s].node == ro->target && !p->slot[s].wr) ps = s;
+        for (int i = 0; i < npar && ps < 0; i++)
+            if (p->slot[params[i]].node == ro->target && !p->slot[params[i]].wr) ps = params[i];
         if (ps < 0 || p->slot[ps].numel != q->numel) continue;
         int ok = 1;
         for (int j = 0; j < p->nroot && ok; j++) ok = j == r || (p->root[j].slot != ps && p->root[j].slot != rs);
         int w = -1, nw = 0;
-        for (int i = 0; i < nk && ok; i++)
-            if (kouts(&p->k[i], rs)) w = i, nw++;
+        for (int u = ucnt[rs]; u < ucnt[rs + 1] && ok; u++)   /* (a kernel writing rs touches it) */
+            if (kouts(&p->k[ul[u]], rs)) w = ul[u], nw++;
         if (!ok || nw != 1) continue;
         const kern *k = &p->k[w];
         int64_t dn = 1;
         for (int d = 0; d < k->rank; d++) dn *= k->shape[d];
         if (k->kind != K_MAP || k->redop != R_NONE || k->nred || k->part || k->wpart || k->nst || k->hm > 1 || k->ar || k->dw || dn != q->numel) continue;
-        for (int i = 0; i < nk && ok; i++) {
-            int sl[256];
-            const int n = nwc_kslots(p, &p->k[i], sl);
-            for (int j = 0; j < n && ok; j++) {
-                if (sl[j] == ps) ok = i < w || (i == w && ip_same_index(k, ps));
-                if (sl[j] == rs) ok = i >= w && p->k[i].kind == K_MAP && p->k[i].hm <= 1;
-            }
+        for (int u = ucnt[ps]; u < ucnt[ps + 1] && ok; u++) {
+            const int i = ul[u];
+            ok = i < w || (i == w && ip_same_index(k, ps));
+        }
+        for (int u = ucnt[rs]; u < ucnt[rs + 1] && ok; u++) {
+            const int i = ul[u];
+            ok = i >= w && p->k[i].kind == K_MAP && p->k[i].hm <= 1;
         }
         if (!ok) continue;
         map[rs] = ps, ro->slot = ps, p->slot[ps].wr = 1, done++;
     }
+    free(ucnt), free(ul), free(params);
     if (done)
         for (int i = 0; i < nk; i++) {
             kern *k = &p->k[i];
-            int sl[256], any = 0;
+            int any = 0;
             const int n = nwc_kslots(p, k, sl);
             for (int j = 0; j < n; j++) any |= map[sl[j]] >= 0;
             if (!any) continue;
@@ -3091,6 +3230,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     absorb(&L, mat, nr, roots);
     if (nwc_perflint()) L.epw = calloc((size_t)n, sizeof *L.epw);
     find_epis(&L, mat, nr, roots);
+    find_gpairs(&L, mat, nr, roots);
     kslot_guard(&L, mat);
     /* slots: leaves in graph order (the binding order of every run), then the buffers */
     for (int i = 0; i < n; i++) {

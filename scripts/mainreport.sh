@@ -97,7 +97,8 @@ if [ -n "$rented" ]; then
 fi
 
 # ---- gpu0 the gates' way (scripts/intgate-host.sh): its lock taken only while no gate run owns it, then held for the report ----
-LOCK=/tmp/intgate-gpu0.lock
+LOCK=/tmp/intgate-gpu0.lock   # (the gate queue's GPU: its lock is its own, scripts/gateq.sh)
+grep -qsw gpu0 "${GATEQ:-/data/nwc-gateq}/gpus" && LOCK=/tmp/intgate-q-gpu0.lock
 exec 9> "$LOCK"
 end=$(($(date +%s) + 7200))
 while :; do
