@@ -10,11 +10,13 @@ net in examples/nets/.
 - **Laptop (WSL, RTX 5080 Laptop): no GPU jobs.** Edit, build, CPU tests only (`MCUDA_BACKEND=cpu build/nwc test`).
 - **forlindesk2** (ssh; 32 cores, 2x RTX 5060 Ti 16 GB, sm_120): mega's and recon's (2026-12-11). gpu1 is mega's
   (/data/nwc-gateq/reserve-gpu1); gpu0 is the desk pool, recon's and mega's with mega's jobs first (reserve-gpu0
-  "recon mega"); its CPU is for mega's data and labels and recon. No gates there; the warm cache, the gate queue's
-  runner and the vast backend (/data/nwc-vast) live there. Work dirs under /data.
-- **vast.ai** (scripts/vast/, installed in /data/nwc-vast; key ~/vastai, never printed): gates, perf and timing run on
-  short interruptible Blackwell instances sized to the job, destroyed when done (sweep.sh destroys unowned ones).
-  Spend caps by purpose in /data/nwc-vast/caps ($2.50/h in all). RunPod (/data/nwc-pods) only when the user asks;
+  "recon mega"); its CPU is for mega's data and labels and recon. **Nothing else runs there**: no gates, warm or tune
+  runs, timing A/Bs or other agents' GPU or heavy CPU work (gpurun refuses them on both GPUs; `-g any` sends them to
+  vast). Only the gate queue's runner and the vast backend (/data/nwc-vast) live there. Work dirs under /data.
+- **vast.ai** (scripts/vast/, installed in /data/nwc-vast; key ~/vastai, never printed): gates, warm and tune runs, perf
+  and timing, the nvrm repro, multi-GPU tests and any agent's GPU or heavy CPU work run on short interruptible Blackwell
+  instances sized to the job, destroyed when done (sweep.sh destroys unowned ones). Spend caps by purpose in
+  /data/nwc-vast/caps (perf $2.00/h, $2.50/h in all); budget in /data/nwc-vast/budget (setup phase: $100). RunPod (/data/nwc-pods) only when the user asks;
   never print its API key.
 - **Data to instances:** upload from forlindesk2 to private HF repos (verditelabs/*, token ~/huggingface, never printed,
   onto instances only over ssh stdin into a 600 file) niced and bandwidth-limited, and pull it down on instances; never
@@ -32,10 +34,11 @@ net in examples/nets/.
   A test that is inherently f32 is `NWC_T_PLAIN` (keep it through merges: losing it fails 7 ink tests under fp8/mx4).
 - **Never tune in tests or gates.** Tuning is ~78% of a cold run for ~3% step time. Use `NWC_TUNE=0`/`cached`,
   `NWC_SEARCH=0`/`cached`; tune only when measuring perf.
-- Share caches: `NWC_CACHE` is safe across processes and checkouts with the same mcc; seed from forlindesk2
-  /data/nwc-warm instead of starting cold. Kernels are named by their text (jit.c `nwc_kcanon`), so one cache serves
-  every net, test and mode. **After every push to main**, run `scripts/warmmain.sh` on forlindesk2 (the gate on
-  origin/main, refreshing /data/nwc-warm).
+- Share caches: `NWC_CACHE` is safe across processes and checkouts with the same mcc. The warm cache is on HF: the
+  private repo verditelabs/nwc-warm, bundles per mcc (mcc-<rev>/), which every gate pod and `gpurun -g vast` run with
+  RUN_HFPUT=1 fetches before and pushes its new kernels to after (scripts/hfcache.sh). Kernels are named by their text
+  (jit.c `nwc_kcanon`), so one cache serves every net, test and mode. **After every push to main**, run
+  `scripts/warmmain.sh` on forlindesk2 (the gate on origin/main, queued and run on vast pods, filling the HF cache).
 
 ## Integration (docs/integration.md is the full procedure)
 - Work goes to **main**. The user wants everything merged; don't park finished or WIP work on side branches.
@@ -59,9 +62,10 @@ net in examples/nets/.
 - A microc change: build and install a new mcc (`make && make x64 && make cuda && make desk-install
   DEST=~/.local/mcc-<rev>`), test nwc against it, push microc main and nwc main together, update README's tested rev.
   Right after installing it on forlindesk2: `sh scripts/warmmain.sh ~/.local/mcc-<rev>/mcc` from a main checkout (main's
-  gate with the new mcc, -U: it tests nwc against it and fills /data/nwc-warm, so the bump's own gate runs warm, not cold).
-  Once it lands, after warmmain: `scripts/tunewarm.sh` on forlindesk2 (the priority nets tuned into /data/nwc-warm through
-  gpurun; tune picks are keyed by the mcc, so a bump leaves the warm cache untuned), then commit the src/tune_picks.inc it writes.
+  gate with the new mcc on vast pods: it tests nwc against it and fills the HF cache, so the bump's own gate runs warm).
+  Once it lands, after warmmain: `sh scripts/tunewarm.sh` from a main checkout on forlindesk2 (the priority nets tuned on
+  one vast instance, `gpurun -g vast`, into the HF cache; tune picks are keyed by the mcc, so a bump leaves the cache
+  untuned); it brings build/tunewarm.txt back and writes src/tune_picks.inc here: commit that through the gate.
 - After integrating: delete merged branches and worktrees (local and origin), kill stale waiters on forlindesk2.
 - Time every integration step; the slow parts are compiling (thousands of kernels per net, per mode), not running.
 

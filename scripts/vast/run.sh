@@ -6,7 +6,9 @@
 # is the job's alone (an A/B's arms in one call: `gpurun.sh -g vast sh ab.sh`). A small script among CMD's words that git
 # does not track (ab.sh, 64 KB at most) goes with it; data never does (fetch it on the instance: HF, S3).
 # The pool: an instance is leased under PODS/poolN.lock for the job; idle POOL_IDLE s (1200) it is destroyed by
-# sweep.sh; at most POOL_MAX (2) instances. CMD's output comes back as it runs; the exit status is CMD's.
+# sweep.sh; at most POOL_MAX (2) instances. CMD's output comes back as it runs; the exit status is CMD's. The caller's
+# NWC_* variables go along (NWC_TUNE / NWC_SEARCH default cached). RUN_FETCH="FILE...": files of the tree CMD wrote,
+# brought back. RUN_HFPUT=1: the kernels CMD added pushed to the HF cache (HFCACHE, scripts/hfcache.sh).
 set -u
 P=${PODS:-/data/nwc-vast}; export PODS=$P
 TYPE=
@@ -60,8 +62,23 @@ done
 t1=$(date +%s)
 echo "vast run: ready in $((t1 - t0)) s; running" >&2
 q=; for a in "$@"; do q="$q '$(printf %s "$a" | sed "s/'/'\\\\''/g")'"; done
-sh "$S" "cd /root/w/$SHA && export NWC_MCC=\$(readlink -f /root/mcc) NWC_CACHE=/root/cache NWC_TUNE=${NWC_TUNE:-cached} NWC_SEARCH=${NWC_SEARCH:-cached} && $q"
+# (the caller's NWC_* settings go along, but for the paths the instance has its own of: NWC_MCC, NWC_CACHE)
+fw=$(env | grep '^NWC_' | grep -v '^NWC_MCC=\|^NWC_CACHE=' | while IFS= read -r kv; do printf " %s='%s'" "${kv%%=*}" "$(printf %s "${kv#*=}" | sed "s/'/'\\\\''/g")"; done)
+# (RUN_HFPUT=1: the HF kernel cache, scripts/hfcache.sh, fetched first, and the kernels CMD compiled and tuned pushed to it
+# after, for the gates' pods; the token over ssh's stdin into /root/.hf_hdr, deleted right after each use)
+TOK=${HF_TOKEN_FILE:-$HOME/huggingface} HFC=${HFCACHE:-verditelabs/nwc-warm}
+hfhdr() { { printf 'Authorization: Bearer '; cat "$TOK"; echo; } | sh "$S" "umask 077; cat > /root/.hf_hdr"; }
+if [ "${RUN_HFPUT:-0}" = 1 ] && [ -r "$TOK" ]; then
+    sh "$S" "cat > /root/hfcache.sh" < "$(dirname "$0")/../hfcache.sh"
+    hfhdr; sh "$S" "sh /root/hfcache.sh get $HFC mcc-$REV /root/cache; rm -f /root/.hf_hdr; touch /root/cache/.seeded" >&2
+fi
+sh "$S" "cd /root/w/$SHA && export NWC_TUNE=cached NWC_SEARCH=cached $fw NWC_MCC=\$(readlink -f /root/mcc) NWC_CACHE=/root/cache && $q"
 rc=$?
+# (RUN_FETCH: files of the tree CMD wrote, brought back here - results, tune picks; downloads only)
+for f in ${RUN_FETCH:-}; do mkdir -p "$(dirname "$f")"; sh "$S" "cat /root/w/$SHA/$f" > "$f" && echo "vast run: fetched $f" >&2; done
+if [ "${RUN_HFPUT:-0}" = 1 ] && [ -r "$TOK" ]; then
+    hfhdr; sh "$S" "sh /root/hfcache.sh put $HFC mcc-$REV /root/cache; rm -f /root/.hf_hdr" >&2
+fi
 touch "$P/$N/used"
 echo "vast run: exit $rc after $(($(date +%s) - t1)) s on $N" >&2
 exit $rc
