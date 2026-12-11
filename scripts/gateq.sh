@@ -99,7 +99,7 @@ alive() { for i in "$@"; do [ -f "$Q/req/$i" ] && return 0; done; return 1; }
 gate() {   # ID...: gate them as one, bisecting a failure
     set -- $(for i in "$@"; do [ -f "$Q/req/$i" ] && echo "$i"; done)
     [ $# -gt 0 ] || return 0
-    a=$(bargs "$@") h=$(field hosts "$1") w=$(field work "$1")
+    mccmain; a=$(bargs "$@") h=$(field hosts "$1") w=$(field work "$1")
     # extra hosts: GATEQ/pods holds how many pod:auto hosts each gate adds to the local ones (rented at its start within the
     # spend cap, else it runs without them; terminated at its end: intgate.sh's pod:auto). Pods compile cold, so a pod
     # pays off on the smokes and modes; 0 or no file: none
@@ -193,16 +193,33 @@ parse() {   # ID: P_MCC P_SEL P_EXCL P_MIC P_REST
     OPTIND=1
     while getopts s:m:w:W:c:p:t:j:x:M:r:nNUPh o; do
         case $o in
-        m) P_MCC=$OPTARG ;; j) P_SEL=$OPTARG ;; x) P_EXCL=$OPTARG ;; M) P_MIC=$OPTARG ;;
+        m) P_MCC=$OPTARG; case " $ONMAIN " in *" $OPTARG "*) P_MCC=$MMAIN ;; esac ;; j) P_SEL=$OPTARG ;; x) P_EXCL=$OPTARG ;; M) P_MIC=$OPTARG ;;
         W|c|p|t) P_REST="$P_REST -$o $OPTARG" ;; N|U|P) P_REST="$P_REST -$o" ;;
         esac
     done
 }
-# the batch key: what queued gates must share to be one run - compiler, the rest, hosts (-j / -x / -M are merged)
+# the batch key: what queued gates must share to be one run - compiler (microc main's: the newest), the rest, hosts
+# (-j / -x / -M are merged)
 gkey() { parse "$1"; echo "$P_MCC$P_REST :: $(field hosts "$1")"; }
 # the next batch: the requests of one key, the key whose compiler is the oldest first (newest mcc last: a gate on an older
 # mcc does not wait behind a newer compiler's), then by the oldest request
+# A compiler on microc's main (its VERSION an ancestor of origin/main) counts as main's newest queued one: gates on
+# microc main revisions batch together with the newest of them (main is where they all land); a compiler from a microc
+# branch batches only with its own. ONMAIN: those mccs; MMAIN: the newest
+mccmain() {
+    ONMAIN= MMAIN= bt=0
+    QM=$Q/microc
+    [ -d "$QM/.git" ] || git clone -q --filter=blob:none "${MICROC_REPO:-https://github.com/SuperOptimizer/microc}" "$QM" 2>/dev/null || return 0
+    git -C "$QM" fetch -q origin main 2>/dev/null || return 0
+    for m in $(for i in $(ls "$Q/req"); do set -- $(field args "$i"); while [ $# -gt 0 ]; do [ "$1" = -m ] && echo "$2"; shift; done; done | sort -u); do
+        r=$(cat "$(dirname "$m")/VERSION" 2>/dev/null) || continue
+        git -C "$QM" merge-base --is-ancestor "$r" FETCH_HEAD 2>/dev/null || continue
+        ONMAIN="$ONMAIN $m"
+        t=$(git -C "$QM" log -1 --format=%ct "$r" 2>/dev/null); [ "${t:-0}" -gt $bt ] && bt=$t MMAIN=$m
+    done
+}
 nextbatch() {
+    mccmain
     for i in $(ls "$Q/req" | sort); do parse "$i"; echo "$(stat -c %Y "$P_MCC" 2>/dev/null || echo 0) $i $(gkey "$i" | tr ' ' '\001')"; done |
         sort -k1,1n -k2,2 | awk -v max="$MAXB" 'NR == 1 { k = $3 } $3 == k && n < max { print $2; n++ }'
 }
@@ -219,6 +236,8 @@ bargs() {   # ID...
     a="-m $mcc$rest"
     [ $all = 1 ] || a="$a -j $(echo "${sel#,}" | tr , '\n' | sort -u | paste -sd, -)"
     [ -z "$ex" ] || a="$a -x $ex"
+    # (microc's tests at the compiler's own revision: the batch's mcc may be main's newest, not the one a request named)
+    [ -n "$mic" ] && [ -n "$MMAIN" ] && [ "$mcc" = "$MMAIN" ] && r=$(cat "$(dirname "$mcc")/VERSION" 2>/dev/null) && mic=rev:$r
     [ -z "$mic" ] || a="$a -M $mic"
     echo "$a"
 }
@@ -246,6 +265,7 @@ run() {
 }
 
 list() {
+    mccmain
     for i in $(ls "$Q/req" 2>/dev/null | sort); do
         s=$(field sha "$i" | cut -c1-8)
         st=queued; [ -f "$Q/run/$i" ] && st="gating ($(sed -n 2p "$Q/run/$i"))"
