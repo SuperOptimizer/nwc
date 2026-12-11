@@ -310,6 +310,21 @@ static double cand_peak(const pctx *c, const sv *v, const sv *w, double target, 
     return pk;
 }
 
+/* every recomputation's inputs at its time, three passes (require changes no slot's mode: the recomputed slots are found
+   once, not by three scans of every slot - the scans were 11% of winding train's step-0 host time) */
+static void require_res(const pctx *c, sv *v)
+{
+    static thread_local int *re, cap;
+    if (cap < c->ns) free(re), cap = c->ns, re = malloc((size_t)cap * sizeof *re);
+    int n = 0;
+    for (int r = 0; r < c->ns; r++)
+        if (v[r].mode == PM_RE) re[n++] = r;
+    for (int pass = 0; pass < 3; pass++)
+        for (int i = 0; i < n; i++) {
+            const int r = re[i];
+            for (int j = 0; j < c->nin[r]; j++) require(c, v, c->in[r][j], v[r].s1, 0);
+        }
+}
 static void apply(const pctx *c, sv *v, int s, int mode)
 {
     sv *q = &v[s];
@@ -318,10 +333,7 @@ static void apply(const pctx *c, sv *v, int s, int mode)
     q->e0 = T(q->lastb);
     q->s1 = T(q->cut) - 100;
     /* every recomputation's inputs at its time (this one's, and those an earlier one needed of s) */
-    for (int pass = 0; pass < 3; pass++)
-        for (int r = 0; r < c->ns; r++)
-            if (v[r].mode == PM_RE)
-                for (int j = 0; j < c->nin[r]; j++) require(c, v, c->in[r][j], v[r].s1, 0);
+    require_res(c, v);
 }
 
 /* PM_OFFA (NWC_MEM_OVERLAP): the round trip on a copy stream while the kernels run. The download starts after the last use
@@ -345,10 +357,7 @@ static void apply_m(const pctx *c, sv *v, int s, int mode)
     if (jd - 1 > q->lastb) q->e0 = T(jd - 1);
     if (T(u) - 100 < q->s1) q->s1 = T(u) - 100;
     /* (the recomputes' inputs again: one at the moved upload's own time, a copy at T(u) - 100, sorts before the upload, cmpop) */
-    for (int pass = 0; pass < 3; pass++)
-        for (int r = 0; r < c->ns; r++)
-            if (v[r].mode == PM_RE)
-                for (int j = 0; j < c->nin[r]; j++) require(c, v, c->in[r][j], v[r].s1, 0);
+    require_res(c, v);
 }
 /* its estimated cost: the copies' time the kernels in its gap do not cover, each way, less what the other overlapped copies
    already take of that direction's stream in the gap (a download from the gap's start, an upload ending at its end: the
@@ -402,7 +411,7 @@ static int cmpoff(const void *a, const void *b)
 }
 static size_t pack1(item *it, int n, int order, int best)
 {
-    item **o = malloc((size_t)(n + 1) * sizeof *o), **pl = malloc((size_t)(n + 1) * sizeof *pl), **ov = malloc((size_t)(n + 1) * sizeof *ov);
+    item **o = malloc((size_t)(n + 1) * sizeof *o), **pl = malloc((size_t)(n + 1) * sizeof *pl);
     for (int i = 0; i < n; i++) o[i] = &it[i];
     pk_order = order;
     qsort(o, (size_t)n, sizeof *o, cmpitem);
@@ -410,23 +419,27 @@ static size_t pack1(item *it, int n, int order, int best)
     int np = 0;
     for (int i = 0; i < n; i++) {
         item *a = o[i];
-        int no = 0;
-        for (int j = 0; j < np; j++)
-            if (pl[j]->s <= a->e && a->s <= pl[j]->e) ov[no++] = pl[j];
-        qsort(ov, (size_t)no, sizeof *ov, cmpoff);
+        /* (pl is kept in offset order, so the items overlapping a in time come in offset order without a sort of
+           their own: that sort was 41% of winding train's step-0 host time. The order of equal offsets does not
+           change the result: the first of them that fits breaks or records the same gap, the rest end at or past it) */
         size_t at = 0, bat = (size_t)-1, bgap = (size_t)-1;
-        for (int j = 0; j < no; j++) {
-            if (ov[j]->off >= at + a->b) {
+        for (int j = 0; j < np; j++) {
+            const item *q = pl[j];
+            if (!(q->s <= a->e && a->s <= q->e)) continue;
+            if (q->off >= at + a->b) {
                 if (!best) break;
-                if (ov[j]->off - at < bgap) bgap = ov[j]->off - at, bat = at;
+                if (q->off - at < bgap) bgap = q->off - at, bat = at;
             }
-            if (ov[j]->off + ov[j]->b > at) at = ov[j]->off + ov[j]->b;
+            if (q->off + q->b > at) at = q->off + q->b;
         }
         if (best && bat != (size_t)-1) at = bat;
-        a->off = at, pl[np++] = a;
+        a->off = at;
+        int lo = 0, hi = np;   /* (after the equal offsets) */
+        while (lo < hi) { const int m = (lo + hi) / 2; if (pl[m]->off <= at) lo = m + 1; else hi = m; }
+        memmove(pl + lo + 1, pl + lo, (size_t)(np - lo) * sizeof *pl), pl[lo] = a, np++;
         if (at + a->b > top) top = at + a->b;
     }
-    free(o), free(pl), free(ov);
+    free(o), free(pl);
     return top;
 }
 static size_t pack(item *it, int n)
