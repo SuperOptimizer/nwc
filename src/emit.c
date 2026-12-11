@@ -3290,14 +3290,14 @@ void nwc_cu_ldsm4(void *b_, int trans, const char *r0, const char *r1, const cha
        ind, trans ? ".trans" : "", off, r0, r1, r2, r3, base);
 }
 
-/* NWC_GEMM_CPASYNC=0: bf16 GEMM operands always staged through registers (ld_loop / ld_store2), never by cp.async; =bf16: only
-   bf16 operands by cp.async (f32 ones through registers) */
+/* bf16 operands staged by cp.async (the default); NWC_GEMM_CPASYNC=0: every operand through registers (ld_loop / ld_store2);
+   =f32: f32 operands too, staged f32 and rounded at the fragment - slower: winding train 192^3 (RTX 5060 Ti, mcc e48d884, cached
+   picks, NWC_VRAM=14G) step min 2153.8 -> 2239.0 ms, its GEMMs 231 -> 257 ms (twice the shared memory a tile, scalar fragment
+   loads and a conversion each); ssl_heads' 14.8 -> 16.7 ms */
 static int gemm_cpasync(void)
 {
-    static int v = -1;
     const char *e = getenv("NWC_GEMM_CPASYNC");
-    if (v < 0) v = e && !strcmp(e, "0") ? 0 : e && !strcmp(e, "bf16") ? 1 : 2;
-    return v;
+    return e && !strcmp(e, "0") ? 0 : e && !strcmp(e, "f32") ? 2 : 1;
 }
 /* a direct bf16 operand of the mma.sync GEMM: a load of a bf16 slot at c0 + bs v0 + ld row + kst k. tr 0: k contiguous (kst 1),
    staged as rows of k ([row][k], as the register path stores it); tr 1: rows contiguous (ld 1, the operand transposed - a weight
