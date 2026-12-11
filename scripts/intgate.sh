@@ -514,8 +514,11 @@ if { [ $ok = 1 ] && [ $UPDATE = 1 ]; } || [ $UPDATE = 2 ]; then
     for h in $HOSTS; do
         [ "$(kind "$h")" = local ] && continue
         d=$(rdir "$h")
-        rsh "$h" "cd $d/cache && find . -type f -newer .seeded ! -name '*.lock' ! -name '*.tmp' ! -name '*.log' ! -path './mcudahw*/driver/*' | tar -cf - -T - | gzip -1" |
-            gzip -dc | tar -C "$WORK/cache" -xf -
+        # (the pod image's tar has no -T: the list through xargs, which may run tar more than once - concatenated archives,
+        # read here with -i; ./.seeded always in it, so an archive comes even with nothing new, and dropped below. With -T
+        # every pod's new kernels were lost: "tar: unknown option -T")
+        rsh "$h" "cd $d/cache && { echo ./.seeded; find . -type f -newer .seeded ! -name '*.lock' ! -name '*.tmp' ! -name '*.log' ! -path './mcudahw*/driver/*'; } | xargs tar -cf - | gzip -1" |
+            gzip -dc | tar -i -C "$WORK/cache" -xf -
     done
     find "$WORK/cache" \( -name '*.lock' -o -name '*.tmp' -o -name '.seeded' -o -name '.warm-id' \) -type f -delete 2>/dev/null
     # merged into it in place, not swapped for it: entries it lacks or holds older are linked in, and nothing it has newer
