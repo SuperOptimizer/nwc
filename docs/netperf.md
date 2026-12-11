@@ -477,6 +477,27 @@ GEMM gets its unfused tile. Tuned, the fused GEMM ran 6.44 ms (no better than th
 the bare GEMM: the epilogue's passes over the accumulators cost 2.4 ms, not the tile. Next, if ssl_heads (low priority)
 comes back: an epilogue reading each accumulator once for all the statistics.
 
+## Known issue: tuned picks that lose to the default in the step
+
+Winding train at 192^3 on the RTX 5060 Ti (main 7652771, mcc eb2b463, picks from its tunewarm): the cached-tune profile
+against an `NWC_TUNE=0` one, 4444 kernels matched by description and order. The tuned picks win on 76 kernels by 34.2 ms
+and lose (by more than 3 % and 0.05 ms) on 10 by 5.4 ms:
+
+| kernel | tuned ms | default ms |
+|---|---|---|
+| dconv-wgrad bf16 480x480 12^3 n8 | 15.54 | 12.73 |
+| dconv mxf8 65x32 192^3 | 11.00 | 10.24 |
+| dconv bf16 176x88 48^3 | 1.25 | 0.66 |
+| dconv-wgrad bf16 480x480 24^3 | 5.34 | 5.01 |
+| dconv bf16 256x64 96^3 | 9.35 | 9.06 |
+| dconv wino-bf16 176x88 48^3 | 2.34 | 2.19 |
+| dconv wino-bf16 120x120 24^3 (two) | 0.44, 0.34 | 0.29, 0.24 |
+| dgrad wino-bf16 120x120 24^3 (two) | 0.35, 0.34 | 0.24, 0.24 |
+
+Not diagnosed. The small ones work on a few MB to 120 MB, which the L2 holds: the tuner times a kernel alone, warm, where
+the step runs it cold. The 12^3 weight gradient (131 MB) and the 65 x 32 (934 MB) do not fit that. A cheap fix, not made:
+tunewarm re-times its final pick against the default in the step and keeps the faster.
+
 ## Per net: the 10 kernels losing the most time to their floor
 
 #### wind96, train (1x4x128x128x128): 277.7 ms a step, kernels 242.2 ms, floor 102.03 ms (step x2.7, kernels x2.4), 1416 GMAC, 53.56 GB
