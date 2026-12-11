@@ -102,6 +102,11 @@ void nt_step_begin(void)
     if (nwc_cur.open) nwc_fail("nt_step_begin: a step is already open");
     nwc_cur.open = 1, qseq = 0, psite = 0;
     if (nwc_prec_auto() && !getenv("NWC_GEMM")) setenv("NWC_GEMM", "bf16", 1);   /* (NWC_PREC auto: the tensor cores' formats) */
+    /* (NWC_PREC_FORCE or NWC_PREC=search without NWC_GEMM: the GPU's convs run f32 FMA, where a site's format means little and
+       costs the f32 time - ift3 22 ms against 10 on a PRO 4500: warned, not set, the tests' modes being their own) */
+    static int gw;
+    if (!gw && nwc_prec_on() && !nwc_prec_auto() && !getenv("NWC_GEMM") && nwc_backend() == BK_GPU)
+        gw = 1, fprintf(stderr, "nwc: NWC_PREC_FORCE / NWC_PREC=search without NWC_GEMM: the convs run f32; set NWC_GEMM=bf16 to time the formats\n");
     nt_sparse_end();
     nwc_ht_step_begin();
 }
@@ -776,6 +781,14 @@ nt nt_scatter_add(nt idx, nt val, int64_t n)
 }
 
 /* ---- compute ---- */
+/* a GEMM's operands as a precision site (prec.c: 8 e4m3, 4 e2m1 on the block-scaled mma, lower.c jit.h gmx): only once the
+   block-scaled GEMM runs them (until then a site would pass any A/B at its formats unrun, and a table keep the choice);
+   NWC_GEMM_SITES=1 makes them sites before (development) */
+int nwc_gemm_mx_ok(void)
+{
+    const char *e = getenv("NWC_GEMM_SITES");
+    return e && !strcmp(e, "1");
+}
 static int mm_f32;   /* nt_matmul_f32: the node's a[0] (lower.c: an f32 GEMM whatever NWC_GEMM says) */
 nt nt_matmul(nt a, nt b)
 {
@@ -808,6 +821,7 @@ nt nt_matmul(nt a, nt b)
     nt in[2] = {a, b};
     nt t = nwc_node(OP_MATMUL, dt, br + 2, bs, 2, in);
     t->a[0] = mm_f32;
+    if (!mm_f32 && nwc_prec_on() && nwc_gemm_mx_ok()) t->a[4] = ++psite, t->a[5] = NWC_W_BF16;   /* NWC_PREC: a site (kind weight; prec.c) */
     if (va || vb) {   /* drop the axes the vectors had added */
         int64_t s[NT_MAXDIM];
         int r = 0;
@@ -1024,14 +1038,13 @@ nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w)
    NWC_ACT_SR (a 16-bit uniform per value, from the hash of its block and value / 4), x as three views shifted by the x taps,
    nearest (conv_cu.c emit_wgq_*). Where the GPU runs it (NWC_GEMM=bf16, sm_120a); the reference emulates it (ref.c wg_mx) on
    the GPU's graphs, or anywhere under NWC_WG_MX=1 (the tests); NWC_WG_MX=0: off. Returns the format (0: none) */
-static int wg_mx(const nt_node *f, const nt_node *x, const nt_node *g)
+/* (a weight gradient of these conv geometry, weight shape ws, input x, gradient g: 1 where it may run on the block-scaled mma) */
+static int wg_mx_ok(const int64_t *cv, const int64_t *ws, const nt_node *x, const nt_node *g)
 {
-    const char *e = getenv("NWC_ACT"), *m = getenv("NWC_WG_MX"), *gm = getenv("NWC_GEMM"), *nd = getenv("NWC_NO_DCONV");
-    if (!e || nwc_prec_on() || (m && !strcmp(m, "0"))) return 0;
-    const int fmt = !strcmp(e, "mx4") ? NT_FMT_MX4 : !strcmp(e, "fp8") ? NT_FMT_MX8 : 0;
-    if (!fmt || f->cv[10] != 3 || f->cv[9] != 1 || x->rank != 5) return 0;
+    const char *m = getenv("NWC_WG_MX"), *gm = getenv("NWC_GEMM"), *nd = getenv("NWC_NO_DCONV");
+    if ((m && !strcmp(m, "0")) || cv[10] != 3 || cv[9] != 1 || x->rank != 5) return 0;
     for (int i = 0; i < 3; i++)
-        if (f->cv[i] != 1 || f->cv[3 + i] != 1 || f->cv[6 + i] != 1 || f->in[1]->shape[2 + i] != 3) return 0;
+        if (cv[i] != 1 || cv[3 + i] != 1 || cv[6 + i] != 1 || ws[2 + i] != 3) return 0;
     /* other channel counts are padded to 32 with zero channels (conv_cu.c) where at least 60% of the products are real
        (winding's 112 x 56, 176 x 88 decoder levels, its 65 -> 32 head conv; papyrus' 16-channel ones, 25-37%, stay bf16: the
        rounding prep is instruction bound on the padding there, 312 -> 321 ms a step). NWC_WG_MXPAD=0: multiples of 32 only,
@@ -1040,8 +1053,17 @@ static int wg_mx(const nt_node *f, const nt_node *x, const nt_node *g)
     const int64_t ci = x->shape[1], co = g->shape[1], cip = (ci + 31) / 32 * 32, cop = (co + 31) / 32 * 32;
     const int pad = !(mp && !strcmp(mp, "0")), any = mp && !strcmp(mp, "1");
     if (x->shape[4] < 32 || ((ci % 32 || co % 32) && (!pad || (!any && 5 * ci * co < 3 * cip * cop)))) return 0;
-    if (m && !strcmp(m, "1")) return fmt;
-    return nwc_backend() == BK_GPU && gm && !strcmp(gm, "bf16") && !(nd && strcmp(nd, "0")) && nwc_gpu_has(GPU_MXMMA) ? fmt : 0;
+    if (m && !strcmp(m, "1")) return 1;
+    return nwc_backend() == BK_GPU && gm && !strcmp(gm, "bf16") && !(nd && strcmp(nd, "0")) && nwc_gpu_has(GPU_MXMMA);
+}
+/* NWC_PREC (search, auto): a site's choice decides it (prec.c apply: the weight site 4, or 8 with its input stored MX) */
+int nwc_wg_mx_ok(const nt_node *t) { return t->op == OP_CONV_BWD_WEIGHT && wg_mx_ok(t->cv, t->shape, t->in[0], t->in[1]); }
+static int wg_mx(const nt_node *f, const nt_node *x, const nt_node *g)
+{
+    const char *e = getenv("NWC_ACT");
+    if (!e || nwc_prec_on()) return 0;
+    const int fmt = !strcmp(e, "mx4") ? NT_FMT_MX4 : !strcmp(e, "fp8") ? NT_FMT_MX8 : 0;
+    return fmt && wg_mx_ok(f->cv, f->in[1]->shape, x, g) ? fmt : 0;
 }
 nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g)
 {
@@ -1098,6 +1120,7 @@ nt nwc_attention(nt q, nt k, nt v, nt mask, int causal, int64_t win)
     bs[r - 2] = Sq, bs[r - 1] = Dv + 1;
     nt_node *t = nwc_node(OP_ATTN, NT_F32, r, bs, mask ? 4 : 3, in);
     t->a[0] = causal ? 1 : 0, t->a[1] = win > 0 ? win : 0, t->a[2] = mask ? 1 : 0;
+    if (nwc_prec_on()) t->a[4] = ++psite;   /* NWC_PREC: a site (kind weight): 4 the fp8 forward (a[5] 1, lower.c), else bf16 */
     int64_t lo[NT_MAXDIM] = {0}, hi[NT_MAXDIM];
     for (int d = 0; d < r; d++) hi[d] = bs[d];
     hi[r - 1] = Dv;

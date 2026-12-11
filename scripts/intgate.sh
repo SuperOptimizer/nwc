@@ -216,8 +216,15 @@ rprep() {
             ! -name '*.log' ! -name .warm-id ! -name .seeded | LC_ALL=C sort) > "$lw" &&
             rsh "$h" "cd $d/cache && find . -type f | LC_ALL=C sort" > "$rw" || return 1
         LC_ALL=C comm -23 "$lw" "$rw" > "$lw.new"
-        tar -C "$WARM" -cf - -T "$lw.new" | gzip -1 |
-            rsh "$h" "gzip -dc | tar -C $d/cache -xf - && echo $wid > $d/cache/.warm-id" || return 1
+        # zstd where the host has it: kernel sources and PTX compress ~17x at -10 --long (gzip -1: ~4.6x), which at a
+        # pod's ~0.6 MB/s from here is a fresh pod's whole cache in ~15 min instead of hours
+        if [ -n "$(rsh "$h" "command -v zstd" 2>/dev/null)" ] && command -v zstd > /dev/null; then
+            tar -C "$WARM" -cf - -T "$lw.new" | zstd -q -10 --long=27 -T0 |
+                rsh "$h" "zstd -q -d --long=27 | tar -C $d/cache -xf - && echo $wid > $d/cache/.warm-id" || return 1
+        else
+            tar -C "$WARM" -cf - -T "$lw.new" | gzip -1 |
+                rsh "$h" "gzip -dc | tar -C $d/cache -xf - && echo $wid > $d/cache/.warm-id" || return 1
+        fi
         tline "ship warm cache" "$h" "$t1" "$(date +%s)" 0 "$(wc -l < "$lw.new") new of $(wc -l < "$lw") files"
         rm -f "$lw" "$rw" "$lw.new"
     fi
@@ -279,6 +286,13 @@ if [ -d "$(dirname "$WARM")" ]; then
 fi
 
 # ---- a passing run's cache becomes the warm cache (remote hosts' new files pulled in first) ----
+# (not over a newer one: when the warm cache's commit already contains this run's, an older warmmain that finished late
+# would put the cache back a step; several agents queue warmmains as main moves)
+newer() { w=$(cut -d- -f1 "$WARM/.warm-id" 2>/dev/null); [ -n "$w" ] && [ "$w" != "$S8" ] &&
+    wf=$(git -C "$REPO" rev-parse -q --verify "$w^{commit}" 2>/dev/null) && git -C "$REPO" merge-base --is-ancestor "$FULL" "$wf"; }
+if [ $UPDATE != 0 ] && newer; then
+    echo "intgate: warm cache kept: it is from $(cat "$WARM/.warm-id"), which already contains $S8"; UPDATE=0
+fi
 if { [ $ok = 1 ] && [ $UPDATE = 1 ]; } || [ $UPDATE = 2 ]; then
     t0=$(date +%s)
     mkdir -p "$WORK/cache"
