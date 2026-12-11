@@ -17,7 +17,8 @@
      -k OPS      ops a program (default 8)
      -g          with gradients (half the programs: -g 2 all)
      -o DIR      failures written there as DIR/fz-SEED.txt and DIR/fz-SEED.min.txt (default .)
-     -t TOL      the relative error allowed (|got - ref| / (1 + |ref|); default max(2e-4, 16 x the GEMM's epsilon))
+     -t TOL      the relative error allowed (|got - ref| / (1 + |ref|); default max(2e-4, 4 x the GEMM's epsilon); a
+                 program with a conv under NWC_ACT=fp8 / mx4: 2^-3 / 2^-1, as grad_test's jit_vs_ref)
    Exit status: 0 no failure, 1 failures (each: its seed, the reduced program, the first differing output). */
 #include <math.h>
 #include <signal.h>
@@ -486,7 +487,7 @@ static int run_child(const fz_prog *p, int bk, int64_t *n, int quiet)
 }
 
 enum { FZ_AGREE, FZ_DIFFER, FZ_CRASH, FZ_INVALID };
-static double tol;
+static double tol, tol_conv;   /* (tol_conv: a program with a conv under NWC_ACT, whose operands it stores rounded) */
 static float *refv;
 static char why[300];
 /* 0 agree, 1 the outputs differ, 2 the backend fails where the reference runs, 3 the reference cannot run it */
@@ -499,10 +500,13 @@ static int judge(const fz_prog *p, int quiet)
     if (rr) return snprintf(why, sizeof why, "the reference fails (%d)", rr), FZ_INVALID;
     if (rb) return snprintf(why, sizeof why, "the backend fails (%d)", rb), FZ_CRASH;
     if (nb != nr) return snprintf(why, sizeof why, "%lld outputs, the reference %lld", (long long)nb, (long long)nr), FZ_DIFFER;
+    double t = tol;
+    for (int k = 0; k < p->nop; k++)
+        if (p->ops[k].op == FZ_conv && tol_conv > t) t = tol_conv;
     for (int64_t k = 0; k < nr; k++) {
         const double a = refv[k], b = shm[2 + k];
         const int fa = isfinite(a), fb = isfinite(b);
-        if ((fa && fb && fabs(a - b) <= tol * (1 + fabs(a))) || (!fa && !fb && isnan(a) == isnan(b))) continue;
+        if ((fa && fb && fabs(a - b) <= t * (1 + fabs(a))) || (!fa && !fb && isnan(a) == isnan(b))) continue;
         snprintf(why, sizeof why, "output %lld: %.9g, the reference %.9g", (long long)k, b, a);
         return FZ_DIFFER;
     }
@@ -601,7 +605,13 @@ int nwc_fuzz_main(int argc, char **argv)
         double e = 0;
         waitpid(c, &st, 0);
         if (WIFEXITED(st) && !WEXITSTATUS(st)) memcpy(&e, shm, sizeof e);
-        tol = fmax(2e-4, 16 * e);
+        tol = fmax(2e-4, 4 * e);
+    }
+    {
+        /* (NWC_ACT=fp8 / mx4 store a conv's operands rounded, which the reference does not: grad_test's jit_vs_ref
+           allows 2^-3 / 2^-1 there; every program without a conv keeps tol) */
+        const char *act = getenv("NWC_ACT");
+        tol_conv = act && !strcmp(act, "fp8") ? 0x1p-3 : act && !strcmp(act, "mx4") ? 0x1p-1 : 0;
     }
     if (replay) {
         fz_prog p;
@@ -638,7 +648,7 @@ int nwc_fuzz_main(int argc, char **argv)
         }
         fflush(stdout);
     }
-    printf("fuzz: %d programs: %d agree, %d differ, %d the backend fails, %d invalid (tolerance %.1e)\n", n, cnt[0], cnt[1], cnt[2],
-           cnt[3], tol);
+    printf("fuzz: %d programs: %d agree, %d differ, %d the backend fails, %d invalid (tolerance %.1e, with a conv %.1e)\n", n,
+           cnt[0], cnt[1], cnt[2], cnt[3], tol, fmax(tol, tol_conv));
     return cnt[1] || cnt[2] ? 1 : 0;
 }
