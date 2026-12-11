@@ -13,7 +13,7 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 ## Quick start
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
-time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc e597a5a (`~/.local/mcc-e597a5a`, microc main).
+time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 61587e8 (`~/.local/mcc-61587e8`, microc main).
 
     make                                     # build/nwc (CLI + tests) and build/libnwc.a
     MCUDA_BACKEND=cpu build/nwc test         # all tests on the CPU (make check: same, default env)
@@ -167,6 +167,8 @@ GPU's name, compiled kernels on the arch. 2:4 sparse weights (`mma.sp`, bf16) an
   above 2x its floor with no known reason. Each names the kernel, the net op (with the nearest named parameter) and the
   fix. mcc's own remarks (`MCC_PERF_REMARKS`, microc 467f8c4 on: kernels compiled in the run, so a fresh `NWC_CACHE` to
   see them all) join the same list.
+  `build/nwc explain <net> [infer|train]` runs a net that way and keeps the remarks (`-o file`); `build/nwc explain --diff A B`
+  compares two runs kernel by kernel (docs/internals.md, Remarks).
 - **Regression check**: `scripts/perfcheck.sh [-n RUNS] [-t PCT] [--update]` (GPU) runs convbench (P=64, C=16/64, bf16 and
   fp8, fwd / dgrad / wgrad) and tinyconv, keeps the minimum of RUNS (3), and exits 1 if any is over PCT % (10) slower than
   `docs/perf-baseline.txt`. Update the baseline on an idle GPU with a warm cache; a shared GPU inflates times, so rerun before believing a failure.
@@ -289,6 +291,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_PROFILE=min` | per-kernel fastest run (a shared GPU) |
 | `NWC_PROFILE_TOP=n` | kernels listed (default 25) |
 | `NWC_PERFLINT=1` | perf sanitizer: slower paths taken, ranked by estimated ms lost, with fixes (`NWC_PERFLINT_TOP=n`, default 40) |
+| `NWC_REMARKS=path` | the remarks machine-readable (nwc-remark v1, nwc-kernel v1; `1`: stderr) |
+| `NWC_EXPLAIN=1` | as `nwc explain`: the per-kernel report with every layer's decisions |
 | `NWC_INF_MAT=n` | inference graphs: a direct conv of n or more out channels (default 32) reads its operand from a buffer an elementwise kernel writes (0: staged) |
 | `NWC_PEAK_CLOCK_MHZ`, `NWC_PEAK_GBS` | override the measured clock / bandwidth |
 | `NWC_DEVICES=n` | data-parallel replicas (default 1), replica r on GPU r mod the device count |

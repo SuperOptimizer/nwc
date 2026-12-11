@@ -92,6 +92,7 @@ typedef struct {
                                          innermost; an operand stored ST_MX8 / ST_MX4 read as it is, else rounded in staging, nearest,
                                          a gradient operand stochastically under sqseed); 0 bf16 / NWC_GEMM's. From the GEMM's site
                                          (graph.c nwc_gemm_mx_ok, prec.c) or NWC_GEMM_MX=8|4 (every GEMM) */
+    int tsplit;                       /* MAP (GPU): its domain refactored so it tiles (lower.c tmap_split), the rank it had */
     int dw;                           /* MAP (GPU): a depthwise conv as a tiled stencil (emit.c emit_dw; geometry dc): 1 the forward
                                          form (input ga at v0..v4, weight gbx at v1 and taps v6..v8), 2 the weight gradient (x ga,
                                          output gradient gbx at v5, v0, v6..v8 = n, c, z, y, x; taps added into a zeroed output) */
@@ -265,6 +266,7 @@ int nwc_cu_colred(const kern *);                                /* a reduction, 
 int nwc_cu_chred(const jprog *, const kern *);                   /* a reduction to a channels-last operand's channels, a block all of them (emit.c) */
 int nwc_cu_unrolled(const kern *);                              /* a map 4 elements a thread (emit.c) */
 int nwc_cu_tmap(const kern *, int *vo, int *vi);                /* a layout-changing map, tiled (emit.c) */
+int nwc_cu_tmap_cut(const kern *, int vo);                      /* ... its tile pass's node (the rest after it), or -1 */
 int64_t nwc_cu_tmap_tiles(const kern *, int vo, int vi);        /* its blocks */
 int64_t nwc_cu_dw_tiles(const kern *);                          /* a depthwise conv's blocks (emit.c emit_dw) */
 int64_t nwc_ieval(const xpool *, int e, const int64_t *v);     /* an integer expression at the variables v (0 where it cannot) */
@@ -421,6 +423,9 @@ void nwc_perflint_set(int on);   /* (tests: on or off whatever NWC_PERFLINT says
    net or in nwc. Costs nothing unless NWC_PERFLINT, NWC_REMARKS or NWC_EXPLAIN is set */
 void nwc_remark(const char *layer, int tier, const jprog *p, int k, const nt_node *t, const char *cat, double frac, const char *fix, const char *fmt, ...)
     __attribute__((format(printf, 9, 10)));
+/* a step's remark, not a kernel's: ms, its measured cost a step */
+void nwc_remark_ms(const char *layer, int tier, const char *cat, double ms, const char *fix, const char *fmt, ...);
+int nwc_explain_main(int argc, char **argv);   /* `nwc explain` */
 /* a remark on kernel k of p: its category (a fixed token), the fraction of the kernel's time it costs (< 0: unknown, its gap to the
    floor), the net op (nwc_lint_op), the fix, and what (printf) */
 void nwc_lint(const jprog *p, int k, const char *cat, double frac, const char *op, const char *fix, const char *fmt, ...) __attribute__((format(printf, 7, 8)));

@@ -163,6 +163,8 @@ typedef struct {
     int sched;        /* SC_* (jit.h) */
     char *absorb;     /* by list index: 1 a root computed and stored by the kernel of the node it flows into, 2 that kernel (absorb) */
     const char **epw; /* NWC_PERFLINT, by list index: why a map reading a direct conv's output is not its epilogue (find_epis) */
+    const char **matw; /* NWC_PERFLINT, by list index: why an elementwise node got a buffer of its own (its first reason) */
+    const char *mwhy;  /* ... the reason mat_below records */
     int *ep;          /* by list index: an elementwise node a direct conv's epilogue computes from its output (find_epis), the conv's
                          list index + 1 (the conv gets no buffer); else 0 */
 } lw;
@@ -218,10 +220,14 @@ static int add_slot(jprog *p, sbkind kind, nt_node *t)
 
 /* below a node that reads its input many times per element (matmul, conv, a broadcast, a gather source): the first
    non-movement node gets a buffer, so the work behind it is done once */
+static void mat_why(lw *L, int i, const char *why)
+{
+    if (L->matw && !L->matw[i]) L->matw[i] = why;
+}
 static void mat_below(lw *L, nt_node *t, int *mat)
 {
     while (is_move(t->op) && !is_leaf(t)) t = t->in[0];
-    if (!is_leaf(t) && t->op != OP_CONST && t->op != OP_ARANGE) mat[t->lix - 1] = 1;
+    if (!is_leaf(t) && t->op != OP_CONST && t->op != OP_ARANGE) mat[t->lix - 1] = 1, mat_why(L, t->lix - 1, L->mwhy);
 }
 
 /* (NWC_INF_MAT: not an operand stored in a format, or rounded by the staging as stored: NWC_ACT's, written or not by its own rule) */
@@ -1979,7 +1985,7 @@ static void kslot_guard(lw *L, int *mat)
                 if (c <= KG_CAP && c > bc) best = in[j], bc = c;
             }
             if (best < 0) break;   /* (nothing to cut: nwc_kslots says so) */
-            mat[best] = 1, L->absorb[best] = 0;
+            mat[best] = 1, L->absorb[best] = 0, mat_why(L, best, "a cut for the kernel's buffer limit (kslot_guard: its expression read too many buffers)");
         }
     }
     free(seen), free(in);
@@ -2333,7 +2339,7 @@ static void tmap_split(jprog *p, kern *k)
             xpool q;
             const int root = rd_rebuild(k, ext, r, &q);
             if (root < 0) continue;
-            t.p = q, t.root = root, t.rank = r;
+            t.p = q, t.root = root, t.rank = r, t.tsplit = k->rank;
             memcpy(t.shape, ext, sizeof ext);
             if (nwc_cu_tmap(&t, &vo, &vi) && t.shape[vi] % 32 == 0) {   /* (whole tiles: papyrus' 16 channels left half of each
                                                                               idle, 2x slower than the strided reads it replaced) */
@@ -2506,15 +2512,38 @@ static void lint_convs(const jprog *p)
             }
             free(r);
             const int ocl = p->slot[k->out].cl != 0;
+            /* (the path it takes: tiled through shared memory, both sides coalesced, or strided) */
+            char path[200];
+            int vo, vi;
+            const int tiled = nwc_cu_tmap(k, &vo, &vi);
+            if (tiled) {
+                const int cut = nwc_cu_tmap_cut(k, vo);
+                snprintf(path, sizeof path, "tiled 32 x 32 through shared memory (axes %d x %d of %lld x %lld%s%s)", vi, vo, (long long)k->shape[vi],
+                         (long long)k->shape[vo], k->tsplit ? ", its reshape's domain refactored" : "",
+                         cut >= 0 ? ", its loads along the output in the store pass" : "");
+            } else
+                snprintf(path, sizeof path, "strided: not tiled (%s)",
+                         k->kind != K_MAP || k->redop != R_NONE ? "a reduction" : k->fast ? "its threads along another axis (lower.c fast)" :
+                         k->nxo ? "several outputs" : "no axis of 8 or more the large operands are contiguous along, or whole 32-wide tiles only after a refactor");
+            const double mb = (double)nwc_slot_bytes(&p->slot[k->out]) / 1e6;
+            if (tiled && (ncl || ocl) && nrm) {   /* (a tiled map: the transpose through shared memory, both sides coalesced - said, at no cost) */
+                nwc_remark("lower", 3, p, i, nullptr, "map-mixed-layout", 0, nullptr, "an elementwise map changes the layout (%d channels-last, %d row-major operands, %s out, %.1f MB), %s",
+                           ncl, nrm, ocl ? "channels-last" : "row-major", mb, path);
+                continue;
+            }
             if (nl == 1 && !ops && (ncl + nrm) == 1 && (ncl == 1) != ocl)
                 nwc_lint(p, i, "layout-copy", -1, nullptr, "its readers and its producer in one layout (a conv's operand read by a map too: NWC_CL_MAPS)",
-                         "a copy that only changes the layout (%s -> %s)", ncl ? "channels-last" : "row-major", ocl ? "channels-last" : "row-major");
+                         "a copy that only changes the layout (%s -> %s, %.1f MB written), %s", ncl ? "channels-last" : "row-major",
+                         ocl ? "channels-last" : "row-major", mb, path);
             else if (ncl && nrm)
                 nwc_lint(p, i, "map-mixed-layout", -1, nullptr, "its operands in one layout (NWC_CL_MAPS; the producers' other readers)",
-                         "an elementwise map reads %d channels-last and %d row-major operands: one of them strided (uncoalesced)", ncl, nrm);
+                         "an elementwise map reads %d channels-last and %d row-major operands (%.1f MB out), %s", ncl, nrm, mb, path);
             else if (!ncl && nrm && ocl)
                 nwc_lint(p, i, "map-mixed-layout", -1, nullptr, "its operands in one layout (NWC_CL_MAPS; the producers' other readers)",
-                         "an elementwise map reads row-major operands and writes channels-last: one side strided (uncoalesced)");
+                         "an elementwise map reads row-major operands and writes channels-last (%.1f MB out), %s", mb, path);
+            else if (ncl && !ocl)
+                nwc_lint(p, i, "map-mixed-layout", -1, nullptr, "its operands in one layout (NWC_CL_MAPS; the producers' other readers)",
+                         "an elementwise map reads channels-last operands and writes row-major (%.1f MB out), %s", mb, path);
             continue;
         }
         if (k->kind != K_CONV || k->dc[0] || k->ga < 0) continue;
@@ -2563,7 +2592,8 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     int *mat = calloc((size_t)n, sizeof *mat);
     L.slot = malloc((size_t)n * sizeof *L.slot);
     for (int i = 0; i < n; i++) L.slot[i] = -1;
-    for (int i = 0; i < nr; i++) mat[roots[i]->lix - 1] = 1;
+    if (nwc_perflint()) L.matw = calloc((size_t)n, sizeof *L.matw);
+    for (int i = 0; i < nr; i++) mat[roots[i]->lix - 1] = 1, mat_why(&L, roots[i]->lix - 1, "a step output");
     /* a small function of the indices alone (constants, aranges, elementwise and movement ops of them: an upsample's weights)
        is recomputed wherever it is read, not given a kernel and a buffer */
     char *pure = calloc((size_t)n, 1);
@@ -2607,17 +2637,23 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         nt_node *t = L.g.list[i];
         if (is_leaf(t)) continue;
         if (is_kernel_op(t)) mat[i] = 1;
-        if (L.g.users[i] > 1 && !is_cheap(t->op) && !pure[i] && sfed[i] != 1 && !mat[i]) mat[i] = 2;   /* (2: for its users only, see recompute) */
+        if (L.g.users[i] > 1 && !is_cheap(t->op) && !pure[i] && sfed[i] != 1 && !mat[i])
+            mat[i] = 2, mat_why(&L, i, "several consumers (each would recompute it; recompute() keeps it when that is too costly)");   /* (2: for its users only, see recompute) */
         /* (a direct conv evaluates its operands while staging them, each element a few times at most: they fuse in) */
+        L.mwhy = t->op == OP_MATMUL ? "a GEMM's operand (a reduction boundary: each element read once a tile)"
+                                    : "an operand of a conv the direct path does not take (a reduction boundary)";
         if ((t->op == OP_MATMUL || t->op >= OP_CONV) && !dconv_ok(&L, t)) for (int k = 0; k < t->nin; k++) mat_below(&L, t->in[k], mat);
         /* (SC_MAT: they get a buffer instead, an elementwise kernel computing each element once; the forward weights are
            packed anyway) */
         else if (t->op >= OP_CONV && ((L.sched & SC_MAT) || (inf_mat && t->op == OP_CONV && t->shape[1] >= inf_mat && !below_quant(t->in[0]))))
-            for (int k = 0; k < t->nin; k++)
+            for (int k = 0; k < t->nin && (L.mwhy = L.sched & SC_MAT ? "a direct conv's operand, materialised by schedule SC_MAT"
+                                                                     : "a direct conv's operand, materialised for inference (NWC_INF_MAT)"); k++)
                 if (k == 0 || t->op == OP_CONV_BWD_WEIGHT) mat_below(&L, t->in[k], mat);
-        if (t->op == OP_GATHER) mat_below(&L, t->in[0], mat);
-        if (t->op == OP_QUANT && t->a[0] == NT_FMT_MX4 && !t->a[1] && !is_leaf(t->in[0])) mat[t->in[0]->lix - 1] = 1;
-        if (t->op == OP_EXPAND && nwc_numel(t) > nwc_numel(t->in[0])) mat_below(&L, t->in[0], mat);
+        if (t->op == OP_GATHER) L.mwhy = "a gather's source (read at data-dependent places)", mat_below(&L, t->in[0], mat);
+        if (t->op == OP_QUANT && t->a[0] == NT_FMT_MX4 && !t->a[1] && !is_leaf(t->in[0]))
+            mat[t->in[0]->lix - 1] = 1, mat_why(&L, t->in[0]->lix - 1, "a precision change: the input of an MX4 rounding");
+        if (t->op == OP_EXPAND && nwc_numel(t) > nwc_numel(t->in[0]))
+            L.mwhy = "a broadcast's source (each element read many times)", mat_below(&L, t->in[0], mat);
     }
     /* a stored format (NWC_ACT) of a direct conv's output read by nothing else: the conv's epilogue quantises and stores it
        (bf16 mma; NWC_NO_QEPI=1: a kernel of its own) */
@@ -2710,9 +2746,6 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
                 nwc_lint_op(on, op, sizeof op);
                 for (int j = nk0; j < p->nk; j++)
                     if (!p->k[j].lop) p->k[j].lop = strdup(op), p->k[j].lid = on->id + 1;
-                if (L.epw && L.epw[b] && p->nk > nk0)
-                    nwc_lint(p, nk0, "fusion-blocked", 1, nullptr, "a conv's output read by this elementwise chain alone (its epilogue then computes it, one f32 pass instead of three)",
-                             "an elementwise map over a conv's output is a kernel of its own, not the conv's epilogue: %s", L.epw[b]);
             }
         }
     }
@@ -2753,9 +2786,42 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     p->root = calloc((size_t)nr, sizeof *p->root), p->nroot = nr;
     for (int i = 0; i < nr; i++) p->root[i] = (jroot){L.slot[roots[i]->lix - 1], kinds[i], targets ? targets[i] : nullptr};
     if (backend == BK_GPU) hfuse(p);
+    if (L.matw && L.epw) {   /* NWC_PERFLINT: fusions blocked (after redfuse and hfuse moved the kernels: found by their node, kern lid) */
+        int *ord = malloc(sizeof *ord * (size_t)(n + 1));
+        for (int i = 0; i < n; i++) ord[i] = i;
+        for (int i = 1; i < n; i++)   /* (list indices by node id; ids ascend in the list mostly: an insertion sort is near linear) */
+            for (int j = i; j > 0 && L.g.list[ord[j]]->id < L.g.list[ord[j - 1]]->id; j--) {
+                const int t = ord[j];
+                ord[j] = ord[j - 1], ord[j - 1] = t;
+            }
+        for (int ki = 0; ki < p->nk; ki++) {
+            const kern *k = &p->k[ki];
+            if (!k->lid) continue;
+            int lo = 0, hi = n - 1, b = -1;
+            while (lo <= hi) {
+                const int m = (lo + hi) / 2, id = L.g.list[ord[m]]->id;
+                if (id == k->lid - 1) { b = ord[m]; break; }
+                if (id < k->lid - 1) lo = m + 1; else hi = m - 1;
+            }
+            if (b < 0 || L.slot[b] < 0) continue;
+            const double mb = (double)nwc_slot_bytes(&p->slot[L.slot[b]]) / 1e6;
+            if (L.epw[b] && k->kind == K_MAP)   /* (by index at the build, it named the wrong kernel once redfuse and hfuse moved them) */
+                nwc_lint(p, ki, "fusion-blocked", 1, nullptr, "a conv's output read by this elementwise chain alone (its epilogue then computes it, one f32 pass instead of three)",
+                         "an elementwise map over a conv's output is a kernel of its own, not the conv's epilogue: %s", L.epw[b]);
+            else if (k->kind == K_MAP && k->out == L.slot[b] && L.matw[b] && map_node(L.g.list[b]))
+                /* (an elementwise result given a buffer: its bytes written and read back are what fusing it would save) */
+                nwc_lint(p, ki, "fusion-blocked", -1, nullptr, "fewer consumers, or the consumer able to evaluate it in place (a direct conv stages its operand)",
+                         "an elementwise result stored, %.1f MB written and read back by %d consumer(s): %s", mb, L.g.users[b], L.matw[b]);
+            else if (k->kind == K_QST && k->out == L.slot[b])
+                nwc_remark("lower", 3, p, ki, nullptr, "fusion-precision", -1, "its producer's epilogue storing it (a direct conv on the bf16 mma: NWC_GEMM=bf16)",
+                           "a precision change stored by a kernel of its own (%s, %.1f MB): its producer is not a direct conv's epilogue",
+                           (int)p->slot[k->out].dt == ST_MX4 ? "e2m1" : (int)p->slot[k->out].dt == ST_MX8 ? "e4m3" : "bf16", mb);
+        }
+        free(ord);
+    }
     if (getenv("NWC_KDUMP")) kdump(p);
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.epw);
+    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.epw), free(L.matw);
     release(&L.g);
     roofline(p);
     nwc_plan(p);   /* the arena: temporaries, and on the GPU the inputs too (plan.c) */
