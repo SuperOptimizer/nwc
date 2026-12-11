@@ -102,7 +102,11 @@ rent() {   # NAME TYPE RATE: rent one pod when the spend allows
     echo "intgate: rented $2 as $1 (\$$3/h)"
 }
 case " $HOSTS " in *" pod:auto"*)
+    # (TERM / INT too: sh runs no EXIT trap when a signal kills it, and the queue's stop path - every waiter gone, kill -TERM
+    # of the gate's group - comes while it rents, before the run's own INT TERM trap below: 63d2d4f9's two pods, stopped at
+    # 11:19 on 2026-12-11, stayed up until a sweep)
     trap podsdown EXIT
+    trap 'trap - INT TERM; podsdown; exit 143' INT TERM
     hs= k=0
     for h in $HOSTS; do
         case $h in pod:auto|pod:auto=*) ;; *) hs="$hs $h"; continue ;; esac

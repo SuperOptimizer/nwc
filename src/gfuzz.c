@@ -325,11 +325,16 @@ static void *fz_calloc(size_t n, size_t s)
     if (!p) nwc_fail("fuzz: out of memory");
     return p;
 }
+static double jitter;   /* (judge's second reference run: every input value times 1 + jitter x u, u in [-1, 1) of its own) */
 static float *input_data(const fz_shape *s, uint64_t k, int64_t *n)
 {
     *n = numel(s);
     float *x = fz_calloc((size_t)*n, sizeof *x);
-    for (int64_t j = 0; j < *n; j++) x[j] = (float)(((double)(nwc_hash(0xf022 + k, (uint64_t)j) >> 11) * 0x1p-53) * 4 - 2);
+    for (int64_t j = 0; j < *n; j++) {
+        double v = ((double)(nwc_hash(0xf022 + k, (uint64_t)j) >> 11) * 0x1p-53) * 4 - 2;
+        if (jitter > 0) v *= 1 + jitter * (((double)(nwc_hash(0x7e11 + k, (uint64_t)j) >> 11) * 0x1p-53) * 2 - 1);
+        x[j] = (float)v;
+    }
     return x;
 }
 static nt pos(nt x) { return nt_adds(nt_mul(x, x), 0.5); }
@@ -534,16 +539,50 @@ static int judge(const fz_prog *p, int quiet)
         at += sz[o];
     }
     for (int64_t k = at; k < nr; k++) scale[k] = 1 + fabs(refv[k]);
-    for (int64_t k = 0; k < nr; k++) {
-        const double a = refv[k], b = shm[2 + k];
-        const int fa = isfinite(a), fb = isfinite(b);
-        if ((fa && fb && fabs(a - b) <= t * scale[k]) || (!fa && !fb && isnan(a) == isnan(b))) continue;
-        snprintf(why, sizeof why, "output %lld: %.9g, the reference %.9g (scale %.3g)", (long long)k, b, a, scale[k]);
-        free(scale);
-        return FZ_DIFFER;
+    /* the allowance: t x scale, or where the program is ill-conditioned (a gradient through x / (x^2 + 1/2) at its
+       turning point, a layer norm of a nearly constant row: fuzz seeds 796, 819), twice what the reference itself
+       moves when every input is moved by a relative +-t, the largest of that output tensor (asked only when an output
+       is off by more than t x scale: the backend's operands are rounded by t at most, so a reference that moves more
+       than that cannot tell a miscompile from rounding there; a miscompile's error is of the scale, far beyond it) */
+    double *allow = fz_calloc((size_t)(nr ? nr : 1), sizeof *allow);
+    float *bv = nullptr;
+    for (int64_t k = 0; k < nr; k++) allow[k] = t * scale[k];
+    int r = FZ_AGREE;
+    for (int pass = 0; pass < 2; pass++) {
+        r = FZ_AGREE;
+        for (int64_t k = 0; k < nr; k++) {
+            const double a = refv[k], b = bv ? bv[k] : shm[2 + k];
+            const int fa = isfinite(a), fb = isfinite(b);
+            if ((fa && fb && fabs(a - b) <= allow[k]) || (!fa && !fb && isnan(a) == isnan(b))) continue;
+            snprintf(why, sizeof why, "output %lld: %.9g, the reference %.9g (scale %.3g, allowed %.3g)", (long long)k, b, a,
+                     scale[k], allow[k]);
+            r = FZ_DIFFER;
+            break;
+        }
+        if (r == FZ_AGREE || pass) break;
+        bv = fz_calloc((size_t)nr, sizeof *bv);   /* (the backend's outputs, before shm holds the second reference's) */
+        memcpy(bv, shm + 2, (size_t)nr * sizeof *bv);
+        int64_t nj;
+        jitter = t;
+        const int rj = run_child(p, BK_REF, &nj, quiet);
+        jitter = 0;
+        if (rj || nj != nr) break;
+        at = 0;
+        for (int o = 0; o <= no; o++) {
+            const int64_t e = o < no ? at + sz[o] : nr;
+            double m = 0;
+            for (int64_t k = at; k < e && k < nr; k++)
+                if (isfinite(refv[k]) && isfinite(shm[2 + k]) && fabs(shm[2 + k] - refv[k]) > m) m = fabs(shm[2 + k] - refv[k]);
+            for (int64_t k = at; k < e && k < nr; k++)
+                if (2 * m > allow[k]) allow[k] = 2 * m;
+            at = e;
+            if (at >= nr) break;
+        }
     }
+    free(bv);
+    free(allow);
     free(scale);
-    return FZ_AGREE;
+    return r;
 }
 
 /* drop op k: its readers read its first operand instead, the later ops renumbered */

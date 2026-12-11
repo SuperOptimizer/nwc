@@ -2721,7 +2721,7 @@ static void plan_gpu(jprog *p)
             l->shm = nwc_gemm_shm(&p->cfg[i]);
             if (nwc_gemm_fin(k, &p->cfg[i])) {   /* (its splits' sum: emit.c emit_cu_gemm_fin) */
                 l->fname = p->kn ? kc_fin(p->kn[i]) : kfname(i);
-                l->fgrid[0] = (unsigned)((k->gb * k->gm * k->gn + 255) / 256), l->fgrid[1] = l->fgrid[2] = 1;
+                l->fgrid[0] = (unsigned)(((k->rs ? 1 : k->gn) * k->gb * k->gm + 255) / 256), l->fgrid[1] = l->fgrid[2] = 1;   /* (row statistics: a row a thread) */
                 l->fblock[0] = 256, l->fblock[1] = l->fblock[2] = 1;
             } else if (p->cfg[i].split > 1) l->zero = k->out;
             if (nwc_gemm_pre(k)) {   /* (its operands rounded once: emit.c emit_cu_gemm_pre) */
