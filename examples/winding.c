@@ -29,6 +29,9 @@
                       outputs are compared with DIR's *.f32 (ref_winding.py) and written to --out
        --zarr PATH --zyx Z Y X   read the cube from a zarr instead
        --weights model|ema --steps N --out DIR --bench N (timed steps)
+       --save F.nwck  train: the weights and AdamW's state; winding train F.nwck resumes from it (moments, step count)
+       --export F.pt  the weights as a PyTorch checkpoint, {"model": state dict} (train --steps 0: a conversion); the tensors
+                      nwc does not build (buffers, unused modules) from CKPT.pt, or --export-base F.pt (resuming a .nwck)
        --discover N   the sheets from discover_windings_in_cube on this run's own encoder outputs (at most N, 0 its default)
        --full-loss    train with the whole surface_decoder_loss (curvature weights, tail, closest point, partial-GT masks,
                       overhang, grid regularisation, winding consistency) instead of its vertex and validity terms */
@@ -1585,11 +1588,11 @@ int main(int argc, char **argv)
 {
     if (argc >= 3 && !strcmp(argv[1], "volume")) return volume_main(argc, argv);
     if (argc < 3) {
-        fprintf(stderr, "usage: winding infer|train CKPT.pt [--ref DIR] [--zarr PATH --zyx Z Y X] [--weights model|ema] [--steps N] [--out DIR] [--bench N] [--save F.nwck]\n");
+        fprintf(stderr, "usage: winding infer|train CKPT.pt [--ref DIR] [--zarr PATH --zyx Z Y X] [--weights model|ema] [--steps N] [--out DIR] [--bench N] [--save F.nwck] [--export F.pt]\n");
         return 2;
     }
     const int train = !strcmp(argv[1], "train");
-    const char *ckpt = argv[2], *ref = nullptr, *zarr = nullptr, *out = nullptr, *weights = "model", *save = nullptr;
+    const char *ckpt = argv[2], *ref = nullptr, *zarr = nullptr, *out = nullptr, *weights = "model", *save = nullptr, *exportp = nullptr, *ebase = nullptr;
     int64_t zyx[3] = {0, 0, 0};
     int steps = 1, bench = 0, disc = -1, full_loss = 0;
     double lr_scale = 1;
@@ -1601,6 +1604,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--steps") && i + 1 < argc) steps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--save") && i + 1 < argc) save = argv[++i];   /* (train: an nwc checkpoint, tagged with its precision) */
+        else if (!strcmp(argv[i], "--export") && i + 1 < argc) exportp = argv[++i];   /* (a PyTorch .pt: {"model": state dict}) */
+        else if (!strcmp(argv[i], "--export-base") && i + 1 < argc) ebase = argv[++i];
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--side") && i + 1 < argc) SIDE = atoi(argv[++i]), TOK = SIDE / 8;
         else if (!strcmp(argv[i], "--full-loss")) full_loss = 1;
@@ -1617,6 +1622,15 @@ int main(int argc, char **argv)
             return 1;
         }
         nt_arr_close(a);
+        if (out) {   /* (OUT/ct.u8: the cube for a reference, ref_winding.py --ct) */
+            char p[1024];
+            snprintf(p, sizeof p, "%s/ct.u8", out);
+            FILE *f = fopen(p, "wb");
+            uint8_t *u = malloc((size_t)V);
+            for (int64_t i = 0; i < V; i++) u[i] = (uint8_t)(ct[i] < 0 ? 0 : ct[i] > 255 ? 255 : ct[i]);
+            if (f) fwrite(u, 1, (size_t)V, f), fclose(f);
+            free(u);
+        }
     } else if (ref) {
         char p[1024];
         snprintf(p, sizeof p, "%s/ct.u8", ref);
@@ -1737,6 +1751,21 @@ int main(int argc, char **argv)
             opt[g].lr = GROUP_LR[g] * lr_scale, opt[g].wd = 1e-4, opt[g].beta1 = 0.9, opt[g].beta2 = 0.999, opt[g].eps = 1e-8;
             nopt++;
         }
+    if (train && out) {   /* OUT/groups.txt: each trained parameter and its learning rate (a reference's AdamW groups) */
+        char p[1024];
+        snprintf(p, sizeof p, "%s/groups.txt", out);
+        FILE *f = fopen(p, "w");
+        for (int i = 0; f && i < NPS; i++)
+            if (trainable(PS[i].name)) fprintf(f, "%s %.9g\n", PS[i].name, GROUP_LR[PS[i].g] * lr_scale);
+        if (f) fclose(f);
+    }
+    if (train && nwck) {   /* resume: the moments (their tensors exist now) and the step count (the groups step together) */
+        const double lr0 = opt[0].lr;
+        if (nt_load_opt(ckpt, &opt[0])) { fprintf(stderr, "winding: cannot load %s\n", ckpt); return 1; }
+        opt[0].lr = lr0;
+        for (int g = 1; g < nopt; g++) opt[g].t = opt[0].t;
+        printf("winding: resumed at step %lld\n", (long long)opt[0].t);
+    }
 
     float *o_band = malloc(4 * (size_t)V), *o_normal = malloc(12 * (size_t)V), *o_emb = malloc(4 * EDIM * (size_t)V), *o_phase = malloc(4 * (size_t)V);
     float *o_tok = malloc(4 * (size_t)(DIM - 64) * TOK * TOK * TOK);
@@ -1855,9 +1884,13 @@ int main(int argc, char **argv)
         }
         writef(out, "enc_band.f32", o_band, V), writef(out, "enc_phase.f32", o_phase, V);
     }
-    if (train && save) {
-        if (nt_save(save)) { fprintf(stderr, "winding: cannot save %s\n", save); return 1; }
+    if (train && save) {   /* (the optimiser's step count with it: a resume continues AdamW's bias correction) */
+        if (nt_save_opt(save, nopt ? &opt[0] : nullptr)) { fprintf(stderr, "winding: cannot save %s\n", save); return 1; }
         printf("winding: saved %s (trained in %s)\n", save, nt_prec_trained());
+    }
+    if (exportp) {   /* torch's: {"model": state dict}, as villa's checkpoints (ref_winding.py --ckpt F.pt reads it) */
+        if (nt_save_pt(exportp, "model", ebase ? ebase : nwck || !strcmp(ckpt, "none") ? nullptr : ckpt)) {   /* (a .pt's buffers, unbuilt modules) */ fprintf(stderr, "winding: cannot write %s\n", exportp); return 1; }
+        printf("winding: exported %s\n", exportp);
     }
     return 0;
 }

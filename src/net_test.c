@@ -64,7 +64,11 @@ int nwc_net_child(int argc, char **argv)
     const int die = getenv("NWC_TEST_DIE_AT") ? atoi(getenv("NWC_TEST_DIE_AT")) : -1, sl = getenv("NWC_TEST_SLEEP_MS") ? atoi(getenv("NWC_TEST_SLEEP_MS")) : 0;
     float *x = malloc((size_t)B * DI * sizeof *x), *y = malloc((size_t)B * sizeof *y);
     int64_t *ix = malloc((size_t)B * sizeof *ix);
+    /* NWC_TEST_SLEEP_X: also sleep that many times the step's own time (a node slower than the others by a factor, however loaded
+       the machine: a fixed sleep is lost in the steps of a loaded one) */
+    const double slx = getenv("NWC_TEST_SLEEP_X") ? atof(getenv("NWC_TEST_SLEEP_X")) : 0;
     while (nt_net_more(n)) {
+        const double ts0 = nn_now();
         const int64_t st = nt_net_step(n);
         if (nref)
             for (int j = 0, k = 0; j < nref; j++)
@@ -87,7 +91,10 @@ int nwc_net_child(int argc, char **argv)
         fflush(f);
         nt_net_end_step(n, l);
         if (st == die) fprintf(stderr, "net-child: dying at step %d\n", die), fflush(stderr), usleep(300000), raise(SIGKILL);   /* (its last checkpoint written) */
-        if (sl) usleep((useconds_t)sl * 1000);
+        if (sl || slx) {
+            const double ms = fmax(sl, slx * 1000 * (nn_now() - ts0));
+            usleep((useconds_t)(ms * 1000));
+        }
         const char *stall = getenv("NWC_TEST_STALL");   /* "step:ms": one long pause */
         if (stall && atoi(stall) == st) usleep((useconds_t)atoi(strchr(stall, ':') + 1) * 1000);
     }
@@ -489,6 +496,26 @@ static int test_net_diloco_h1(void)
 }
 NWC_TEST_F(net_diloco_h1, NWC_T_QUICK);
 
+/* a worker's time waiting on the network, from its log's last "done" line; -1 when there is none */
+static double net_wait(const char *name)
+{
+    char p[512], line[512];
+    snprintf(p, sizeof p, "%s/%s.log", dir, name);
+    FILE *f = fopen(p, "r");
+    double w = -1;
+    if (!f) return -1;
+    while (fgets(line, sizeof line, f)) {
+        const char *d = strstr(line, "] done: ");
+        if (!d) continue;
+        const char *q = strstr(d, " s waiting on the network");
+        if (!q) continue;
+        while (q > d && q[-1] != ' ') q--;
+        w = atof(q);
+    }
+    fclose(f);
+    return w;
+}
+
 /* streaming DiLoCo (2 fragments, an overlap of 1 inner step) converges near sync; adaptive rounds with a slow node: the
    fast one is not held up and does more of the samples; a straggler in sync (a 3 s stall, the deadline 0.5 s) does not
    hold the other up and stays equal to it */
@@ -502,7 +529,7 @@ static int test_net_hetero(void)
     pid_t a = worker("fa", 40, 4, st), b = worker("fb", 40, 4, st);
     CHECK(!reap(a, 230) && !reap(b, 230), "a streaming worker failed");
     const char *ad[] = {"NWC_NET_MODE=diloco", "NWC_DILOCO_H=8", "NWC_DILOCO_ADAPT=1", "NWC_DILOCO_MOM=0.5", nullptr};
-    const char *ad2[] = {"NWC_NET_MODE=diloco", "NWC_DILOCO_H=8", "NWC_DILOCO_ADAPT=1", "NWC_DILOCO_MOM=0.5", "NWC_TEST_SLEEP_MS=40", nullptr};
+    const char *ad2[] = {"NWC_NET_MODE=diloco", "NWC_DILOCO_H=8", "NWC_DILOCO_ADAPT=1", "NWC_DILOCO_MOM=0.5", "NWC_TEST_SLEEP_MS=120", "NWC_TEST_SLEEP_X=4", nullptr};
     const double t0 = nn_now();
     a = worker("qa", 40, 4, ad), b = worker("qb", 40, 4, ad2);
     CHECK(!reap(a, 230), "the fast adaptive worker failed");
@@ -527,11 +554,12 @@ static int test_net_hetero(void)
     CHECK(lf < 3 * lr + 0.01 && lf < 0.5 * FA.loss[0], "streaming DiLoCo: loss %g (sync reference %g, first %g)", lf, lr, FA.loss[0]);
     CHECK(QA.nst > QB.nst, "adaptive: the fast node ran %d steps, the slow one %d", QA.nst, QB.nst);
     CHECK(pdiff(&SA, &SB) == 0, "sync straggler: the workers differ by %g", pdiff(&SA, &SB));
-    /* (against the stalled one's finish, not a wall-clock bound: under load, other suites alongside, both slow alike; held up
-       for its stall the other would finish with it) */
-    CHECK(tsb - ts > 1.5, "sync straggler: the other worker took %.2f s, the stalled one %.2f s", ts, tsb);
-    fprintf(stderr, "  streaming DiLoCo loss %.4f (sync one process %.4f); adaptive: fast %d steps in %.1f s, slow %d; straggler run %.2f s (stalled one %.2f s)\n", lf, lr,
-            QA.nst, tf, QB.nst, ts, tsb);
+    /* not held up: the other's time waiting on the network (its log's "done" line) well under the 3 s stall. (Not wall clock: on a
+       loaded host its own steps can take as long as the stall, so the stalled one catches up and both finish together.) */
+    const double wa = net_wait("sa");
+    CHECK(wa >= 0 && wa < 1.5, "sync straggler: the other worker waited %.2f s on the network (the stall 3 s); it took %.2f s, the stalled one %.2f s", wa, ts, tsb);
+    fprintf(stderr, "  streaming DiLoCo loss %.4f (sync one process %.4f); adaptive: fast %d steps in %.1f s, slow %d; straggler run %.2f s (stalled one %.2f s), %.2f s waiting\n", lf, lr,
+            QA.nst, tf, QB.nst, ts, tsb, wa);
     unload(&FA), unload(&FB), unload(&QA), unload(&QB), unload(&SA), unload(&SB), unload(&R);
     toenv = "NWC_NET_TIMEOUT=3";
     finish(bad, (const char *[]){"coord.log", "fa.log", "qa.log", "qb.log", "sa.log", "sb.log", nullptr});
