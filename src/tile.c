@@ -1225,7 +1225,8 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
         const int64_t VV = Vq[0] * Vq[1] * Vq[2];
         acc = calloc((size_t)(VV * o->cout), sizeof *acc), wsum = calloc((size_t)VV, sizeof *wsum);
     }
-    float *ybuf[2] = {malloc((size_t)(TQ * o->cout * B) * sizeof(float)), malloc((size_t)(TQ * o->cout * B) * sizeof(float))};
+    /* (page-locked: an async step's output downloads straight into it, while the next tile runs) */
+    float *ybuf[2] = {nt_host_alloc((size_t)(TQ * o->cout * B) * sizeof(float)), nt_host_alloc((size_t)(TQ * o->cout * B) * sizeof(float))};
     if ((!out && !acc) || (acc && !wsum) || !ybuf[0] || !ybuf[1]) {
         fprintf(stderr, "nwc: nt_infer_volume: out of host memory\n");
         return -1;
@@ -1280,6 +1281,33 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
     o->analyse_s = now() - t0;
     double tf = now(), t1 = tf;
     int64_t job = 0;
+    /* the tiles after the first run as async steps (nt_step_end_async): a tile's output lands while the next one computes (the
+       download on the copy stream), so it goes to the writer once the next tile is launched (or at the end, nt_sync).
+       NWC_VOL_SYNC=1: each waited for */
+    const int vasync = !(getenv("NWC_VOL_SYNC") && strcmp(getenv("NWC_VOL_SYNC"), "0"));
+    struct { int on, b, n, fill; } pj = {0};
+    float *pbm[2] = {nullptr, nullptr};   /* (a pending tile's block map: the next tile's tile_blocks writes bm) */
+    /* a tile's output delivered: its inactive blocks' outputs (at the output's resolution, through the scale) as a skipped tile's,
+       then to the writer */
+    #define TILE_DONE(bb, nn, mask)                                                                                                         \
+        do {                                                                                                                              \
+            const float *mk_ = (mask);                                                                                                    \
+            if (mk_)                                                                                                                      \
+                for (int64_t z = 0; z < Tq[0]; z++)                                                                                       \
+                    for (int64_t yy = 0; yy < Tq[1]; yy++)                                                                                \
+                        for (int64_t xx = 0; xx < Tq[2]; xx++) {                                                                          \
+                            const int64_t iz = z * fd.ax[0].den / fd.ax[0].num / o->block, iy = yy * fd.ax[1].den / fd.ax[1].num / o->block, \
+                                          ix = xx * fd.ax[2].den / fd.ax[2].num / o->block;                                               \
+                            if (mk_[(iz * nb[1] + iy) * nb[2] + ix] != 0.f) continue;                                                     \
+                            const int64_t q = (z * Tq[1] + yy) * Tq[2] + xx;                                                              \
+                            for (int c = 0; c < o->cout; c++) ybuf[bb][c * TQ + q] = y0[c * TQ + q];                                      \
+                        }                                                                                                                 \
+            pthread_mutex_lock(&W.mu);                                                                                                    \
+            W.n[bb] = (nn), W.busy[bb] = 1, job++;                                                                                        \
+            pthread_cond_broadcast(&W.cv);                                                                                                \
+            pthread_mutex_unlock(&W.mu);                                                                                                  \
+        } while (0)
+    int64_t nrun = 0;   /* (the tiles launched: their output buffers alternate) */
     for (int64_t bi = 0;; bi++) {
         const int s = (int)(bi % NSLOT);
         const double tw = now();
@@ -1298,7 +1326,7 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
         }
         int64_t na = NB;
         if (bm) na = tile_blocks(o, R.buf[s], T, nb, bm, braw), nact += na, nblk += NB;
-        const int b = (int)(job & 1);
+        const int b = (int)(nrun & 1);
         pthread_mutex_lock(&W.mu);   /* the writer is done with this output buffer */
         while (W.busy[b]) pthread_cond_wait(&W.cv, &W.mu);
         pthread_mutex_unlock(&W.mu);
@@ -1313,25 +1341,32 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
         nt y = net(ctx, x);
         nt_sparse_end();
         nt_out(y, ybuf[b]);
-        nt_step_end();
+        const int as = vasync && bi > 0 && !o->plan_only;   /* (the first: compiled and timed on its own) */
+        if (as) nt_step_end_async();
+        else nt_step_end();
+        nrun++;
         o->tiles_run += n;
-        if (bm && na < NB)   /* the outputs of inactive blocks (at the output's resolution, through the scale) as a skipped tile's */
-            for (int64_t z = 0; z < Tq[0]; z++)
-                for (int64_t yy = 0; yy < Tq[1]; yy++)
-                    for (int64_t xx = 0; xx < Tq[2]; xx++) {
-                        const int64_t iz = z * fd.ax[0].den / fd.ax[0].num / o->block, iy = yy * fd.ax[1].den / fd.ax[1].num / o->block,
-                                      ix = xx * fd.ax[2].den / fd.ax[2].num / o->block;
-                        if (bm[(iz * nb[1] + iy) * nb[2] + ix] != 0.f) continue;
-                        const int64_t q = (z * Tq[1] + yy) * Tq[2] + xx;
-                        for (int c = 0; c < o->cout; c++) ybuf[b][c * TQ + q] = y0[c * TQ + q];
-                    }
+        if (pj.on) {   /* (the tile before: delivered by this launch) */
+            TILE_DONE(pj.b, pj.n, pj.fill ? pbm[pj.b] : nullptr);
+            pj.on = 0;
+        }
         if (bi == 0) t1 = now(), o->first_s = t1 - tf;
         if (o->plan_only) break;   /* the tile program is compiled (and recorded) */
-        pthread_mutex_lock(&W.mu);
-        W.n[b] = n, W.busy[b] = 1, job++;
-        pthread_cond_broadcast(&W.cv);
-        pthread_mutex_unlock(&W.mu);
+        const int fill = bm && na < NB;
+        if (as) {
+            if (fill) {
+                if (!pbm[b]) pbm[b] = malloc((size_t)NB * sizeof *bm);
+                memcpy(pbm[b], bm, (size_t)NB * sizeof *bm);
+            }
+            pj.on = 1, pj.b = b, pj.n = n, pj.fill = fill;
+        } else TILE_DONE(b, n, fill ? bm : nullptr);
     }
+    if (pj.on) {
+        nt_sync();
+        TILE_DONE(pj.b, pj.n, pj.fill ? pbm[pj.b] : nullptr);
+        pj.on = 0;
+    }
+    #undef TILE_DONE
     pthread_mutex_lock(&R.mu);
     R.stop = 1;
     pthread_cond_broadcast(&R.cv);
@@ -1356,7 +1391,7 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
     if (nblk) o->block_frac = (double)nact / (double)nblk;
     free(skip), free(bm), free(braw), free(R.empty);
     for (int s = 0; s < NSLOT; s++) free(R.buf[s]), free(R.tl[s]);
-    free(W.org[0]), free(W.org[1]), free(ybuf[0]), free(ybuf[1]);
+    free(W.org[0]), free(W.org[1]), nt_host_free(ybuf[0]), nt_host_free(ybuf[1]), free(pbm[0]), free(pbm[1]);
     pthread_mutex_destroy(&R.mu), pthread_cond_destroy(&R.cv), pthread_mutex_destroy(&W.mu), pthread_cond_destroy(&W.cv);
     if (o->plan_only) {
         free(R.crop), free(acc), free(wsum), free(y0), free(pmap[0]), free(pmap[1]), free(pmap[2]);

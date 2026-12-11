@@ -1543,6 +1543,10 @@ static int volume_main(int argc, char **argv)
     pthread_create(&rt, nullptr, vreader, nullptr), pthread_create(&wt, nullptr, vwriter, nullptr);
     int lfd = -1;
     double t0 = now(), held = 0, gpu = 0, first = 0;
+    /* the cubes after the first run as async steps: the next cube's graph built (and its input read) while this one computes,
+       a cube's outputs delivered once the next one is launched (then to the writer); WINDING_SYNC=1: each waited for */
+    const int vasync = !getenv("WINDING_SYNC");
+    vslot *ps = nullptr;   /* (the cube in flight) */
     for (int64_t k = 0; k < VV.n && !VV.failed; k++) {
         if (lock && lfd >= 0 && (now() - held > hold || vwaiting())) {   /* (the GPU free for a waiting gate: the arena too) */
             nwc_jit_reset(), close(lfd), lfd = -1, sleep(60);
@@ -1563,16 +1567,20 @@ static int volume_main(int argc, char **argv)
         nt emb = l2norm(pool(e.embedding, 8, 0), 1);
         emb = sl(sl(sl(emb, 2, m / 8, m / 8 + C8), 3, m / 8, m / 8 + C8), 4, m / 8, m / 8 + C8);
         nt_out(band, s->band), nt_out(nrm, s->nrm), nt_out(pha, s->pha), nt_out(emb, s->emb);
-        nt_step_end();
+        if (vasync && k > 0) nt_step_end_async();
+        else nt_step_end();
+        if (ps) vset(ps, 2), ps = nullptr;   /* (the cube before: delivered by this launch) */
         const double dt = now() - ts;
         if (k == 0) first = dt;
         else gpu += dt;
-        vset(s, 2);
+        if (vasync && k > 0) ps = s;
+        else vset(s, 2);
         if (k % 50 == 0 || k == VV.n - 1)
             printf("winding: cube %lld / %lld (%lld %lld %lld): %.0f ms; %.2f cubes/s after the first; out %.1f MB\n", (long long)k + 1, (long long)VV.n, (long long)s->c[0],
                    (long long)s->c[1], (long long)s->c[2], 1e3 * dt, k ? (double)k / (now() - t0 - first) : 0.0,
                    (double)(VV.bytes[0] + VV.bytes[1] + VV.bytes[2] + VV.bytes[3]) / 1e6), fflush(stdout);
     }
+    if (ps) nt_sync(), vset(ps, 2);
     pthread_join(rt, nullptr), pthread_join(wt, nullptr);
     if (lfd >= 0) close(lfd);
     const double wall = now() - t0;
