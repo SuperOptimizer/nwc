@@ -2278,8 +2278,9 @@ static void find_gpairs(lw *L, int *mat, int nr, nt_node *const *roots)
         if (lg && H >= 64 && w > -2) fprintf(stderr, "nwc gpair: node %d (op %d, last axis %lld): walk %d, GEMM %d, halves %d\n", i, z->op, (long long)H, w, y ? y->lix - 1 : -1, halves);
         if (w < 0 || !y || halves != 3) continue;
         const int c = y->lix - 1;
-        /* (gemm_kernel's GEMM, not folded along n - A broadcast over the batch - nor symmetric; plain bf16, not block-scaled) */
-        int ok = !L->absorb[c] && !L->ep[c] && y->dt == NT_F32 && !y->a[0] && !(y->a[4] > 0) && !getenv("NWC_NO_GEMM") && !getenv("NWC_GEMM_MX") &&
+        /* (gemm_kernel's GEMM, not folded along n - A broadcast over the batch - nor symmetric; plain bf16, not block-scaled: an
+           NWC_PREC site only where it chose bf16) */
+        int ok = !L->absorb[c] && !L->ep[c] && y->dt == NT_F32 && !y->a[0] && !(y->a[4] > 0 && y->a[5] != NWC_W_BF16) && !getenv("NWC_NO_GEMM") && !getenv("NWC_GEMM_MX") &&
                  !mm_tiny(y) && !dconv_ok(L, y) && !mm_sym(y) && !mm_bcast(y->in[0], R);
         for (int r = 0; r < nr && ok; r++) ok = roots[r] != y;
         /* (nothing outside z's expression reads y or the nodes between) */
@@ -2304,9 +2305,9 @@ static void find_gpairs(lw *L, int *mat, int nr, nt_node *const *roots)
                         for (int q = 0; q < ns && !inside; q++) inside = seen[q] == L->g.list[j];
                         if (!inside) rd = j;
                     }
-            fprintf(stderr, "nwc gpair: node %d of GEMM %d (%lld x %lld): %s (absorb %d ep %d dt %d a0 %lld a4 %lld tiny %d dconv %d sym %d bcast %d root %d other reader %d op %d)\n", i, c,
+            fprintf(stderr, "nwc gpair: node %d of GEMM %d (%lld x %lld): %s (absorb %d ep %d dt %d a0 %lld site %lld fmt %lld tiny %d dconv %d sym %d bcast %d root %d other reader %d op %d)\n", i, c,
                     (long long)nwc_numel(y) / y->shape[R - 1], (long long)y->shape[R - 1], ok ? "paired" : "not eligible", L->absorb[c], L->ep[c], (int)y->dt,
-                    (long long)y->a[0], (long long)y->a[4], mm_tiny(y), dconv_ok(L, y), mm_sym(y), mm_bcast(y->in[0], R), rt, rd, rd >= 0 ? L->g.list[rd]->op : -1);
+                    (long long)y->a[0], (long long)y->a[4], (long long)y->a[5], mm_tiny(y), dconv_ok(L, y), mm_sym(y), mm_bcast(y->in[0], R), rt, rd, rd >= 0 ? L->g.list[rd]->op : -1);
         }
         if (!ok) continue;
         L->gp[i] = c + 1, mat[c] = 0;
