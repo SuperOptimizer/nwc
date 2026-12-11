@@ -38,7 +38,8 @@
 #            when the gate failed (its kernels are as good; a tuned net that failed may leave a bad pick: rerun it -t)
 # Jobs (scripts/intgate-host.sh): mode:def mode:fp8 mode:mx4 mode:go (the GPU suite, NWC_TEST_REQUIRE_GPU=1: any skip but an
 # NWC_T_HW test's fails), ref (def under NWC_SASS=ptxas), det (determinism), nan:vesuvius_ps128 nan:fiber (nancheck.sh),
-# cpu (the CPU suite), smoke:NET for every examples/nets/NET.c (train 1 + infer 1), microc (with -M), acc:winding
+# cpu (the CPU suite), smoke:NET for every examples/nets/NET.c (train 1 + infer 1), microc (with -M), acc:winding and
+# acc:winding-untuned. A job in scripts/intgate-known.txt that fails is KNOWN: listed, not a gate failure
 # (winding infer against its PyTorch reference: a local GPU only).
 # Scheduling: one queue, longest first (costs: -p's measurements, else the table); a host takes the next job it can run (its
 # GPU's memory at least the job's GB) when it is free: LPT list scheduling, which also absorbs wrong costs.
@@ -166,11 +167,14 @@ case $MICROC in rev:*)
 esac
 
 # ---- the jobs and their costs ----
+# known JOB: its line's reason in scripts/intgate-known.txt (the gate's own copy: main's), or nothing
+KNOWNF=$here/scripts/intgate-known.txt
+known() { [ -r "$KNOWNF" ] && awk -v j="$1" '$1 == j && $1 !~ /^#/ { $1 = ""; sub(/^ /, ""); print; exit }' "$KNOWNF"; }
 alljobs() {
     for m in def fp8 mx4 go; do echo mode:$m; done
     echo ref; echo det; echo nan:vesuvius_ps128; echo nan:fiber; echo cpu
     # (acc:winding needs forlindesk2's reference data: only with one of its GPUs in the gate)
-    case " $HOSTS " in *" gpu"[0-9]*) git -C "$REPO" cat-file -e "$FULL:examples/winding.c" 2>/dev/null && echo acc:winding ;; esac
+    case " $HOSTS " in *" gpu"[0-9]*) git -C "$REPO" cat-file -e "$FULL:examples/winding.c" 2>/dev/null && { echo acc:winding; echo acc:winding-untuned; } ;; esac
     git -C "$REPO" ls-tree --name-only "$FULL" examples/nets/ | sed -n 's|^examples/nets/\(.*\)\.c$|smoke:\1|p'
     [ -z "$MICROC" ] || echo microc
 }
@@ -458,6 +462,12 @@ slot() {   # HOST MEM: jobs until the queue has none for the host
         r=$(grep '^RESULT ' "$f" | tail -1); r=${r:-RESULT FAIL no result ($(tail -1 "$f"))}
         st=OK rc=0; case $r in "RESULT OK"*) ;; *) st=FAIL rc=1 ;; esac
         d=${r#RESULT OK}; d=${d#RESULT FAIL}
+        # (a known failure, scripts/intgate-known.txt: it fails the way main does, under investigation; it is reported,
+        # KNOWN, and does not fail the gate. When it passes it says so, to be taken off the list)
+        kw=$(known "$j")
+        if [ -n "$kw" ]; then
+            if [ $st = FAIL ]; then st=KNOWN rc=0 d="$d [known failure: $kw]"; else d="$d [listed as a known failure ($kw), passes now: take it off scripts/intgate-known.txt]"; fi
+        fi
         tline "$j" "$h" "$a" "$b" $rc "$d"
         echo "$j|$h|$st|$((b - a))|$1|$d" >> "$WORK/results"
         echo "  $(date +%H:%M:%S) $h $j: $st $((b - a)) s (predicted $1)$( [ $st = OK ] || echo ":$d")"
@@ -494,7 +504,7 @@ tline gate all "$T0" "$T1" "$(grep -c '|FAIL|' "$WORK/results")" "$left jobs no 
     awk -F'|' -v T="$((T1 - T0))" '$3 != "" && $1 != "prep" { b[$2] += $4; n[$2]++ } END { for (h in b) printf "%-12s %6d %5d %6d\n", h, b[h], n[h], T - b[h] }' "$WORK/results" | sort
     fails=$(grep -c '|FAIL|' "$WORK/results")
     echo
-    echo "wall $((T1 - T0)) s ($(( (T1 - T0 + 30) / 60 )) min), $(awk -F'|' '{ s += $4 } END { print s + 0 }' "$WORK/results") s of jobs; $fails failed, $left not run: $( [ "$fails" = 0 ] && [ "$left" = 0 ] && echo PASS || echo FAIL)"
+    echo "wall $((T1 - T0)) s ($(( (T1 - T0 + 30) / 60 )) min), $(awk -F'|' '{ s += $4 } END { print s + 0 }' "$WORK/results") s of jobs; $fails failed$(k=$(grep -c '|KNOWN|' "$WORK/results"); [ "$k" = 0 ] || echo " ($k more known failures)"), $left not run: $( [ "$fails" = 0 ] && [ "$left" = 0 ] && echo PASS || echo FAIL)"
 } > "$WORK/summary.txt"
 cat "$WORK/summary.txt"
 ok=0; [ "$(grep -c '|FAIL|' "$WORK/results")" = 0 ] && [ "$left" = 0 ] && ok=1
