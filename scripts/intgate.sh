@@ -245,16 +245,31 @@ if [ -n "$LOCALS" ]; then
 fi
 
 # ---- the queue: a host takes the longest job it can run ----
-pop() {   # HOST MEM: the next job for it, removed from the queue (none: nothing printed)
+# GPU memory shared by a host's job slots: a job with its GB in the cost table (scripts/intgate-costs.txt) runs beside
+# others while the GBs fit the GPU (1 GB spare); one without takes the whole GPU. SLOTS (default 2) jobs at once on a GPU
+# host: the smokes are seconds of host work each with the GPU near idle. A slot takes the first job in the queue it can
+# run or waits for room: never one behind it (the longest still go first).
+SLOTS=${INTGATE_SLOTS:-2}
+pop() {   # HOST MEM: the next job for it, removed from the queue, its GB taken from the host's (none: nothing printed)
     (
         flock 8
+        u=$(cat "$WORK/used-$1" 2>/dev/null); u=${u:-0}
         while read -r c gb j; do
             if canrun "$1" "$2" "$gb" "$j"; then
-                awk -v j="$j" '$3 != j' "$WORK/queue" > "$WORK/queue.t" && mv "$WORK/queue.t" "$WORK/queue"
-                echo "$c $gb $j"; break
+                need=$gb; [ "$gb" = 0 ] || [ "$2" = 0 ] && need=${2:-0}
+                if [ "$u" = 0 ] || { [ "$gb" != 0 ] && [ "$2" != 0 ] && [ $((u + need + 1)) -le "$2" ]; }; then
+                    awk -v j="$j" '$3 != j' "$WORK/queue" > "$WORK/queue.t" && mv "$WORK/queue.t" "$WORK/queue"
+                    [ "$need" = 0 ] && need=1000
+                    echo $((u + need)) > "$WORK/used-$1"
+                    echo "$c $gb $j $need"
+                fi
+                break
             fi
         done < "$WORK/queue"
     ) 8> "$WORK/queue.lock"
+}
+unpop() {   # HOST GB: a job's memory back
+    ( flock 8; u=$(cat "$WORK/used-$1" 2>/dev/null); echo $(( ${u:-0} - $2 )) > "$WORK/used-$1" ) 8> "$WORK/queue.lock"
 }
 WAITS="RUNHOST=$(hostname) LOCKWAIT=${LOCKWAIT:-3600} JOBWAIT=${JOBWAIT:-${LOCKWAIT:-3600}}"
 henv() {   # HOST: the environment of intgate-host.sh there
@@ -366,11 +381,21 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
     case $r in "RESULT OK"*) tline "prep" "$h" "$t0" "$t1" 0 "${r#RESULT OK }" ;;
     *) tline "prep" "$h" "$t0" "$t1" 1 "${r:-no answer}"; echo "prep|$h|FAIL|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"; return ;; esac
     mem=$(echo "$r" | sed -n 's/.*gpumem \([0-9][0-9]*\).*/\1/p'); mem=${mem:-0}
+    k=1; [ "$h" = cpu ] || [ "$mem" = 0 ] || k=$SLOTS
+    while [ $k -gt 1 ]; do slot "$h" "$mem" & k=$((k - 1)); done
+    slot "$h" "$mem"
+    wait
+    hrun "$h" release > /dev/null 2>&1   # (the host is the next run's)
+}
+slot() {   # HOST MEM: jobs until the queue has none for the host
+    h=$1 mem=$2
     while :; do
-        n=$(pop "$h" "$mem"); [ -n "$n" ] || break
-        set -- $n; j=$3
+        n=$(pop "$h" "$mem")
+        if [ -z "$n" ]; then hasjob "$h" || break; sleep 3; continue; fi
+        set -- $n; j=$3 sh_=0; [ "$2" != 0 ] && sh_=1
         f=$WORK/jobs/$(echo "$j" | tr ':/' '__').out
-        a=$(date +%s); hrun "$h" job "$j" > "$f" 2>&1; b=$(date +%s)
+        a=$(date +%s); hrun "$h" job "$j" SHARED=$sh_ > "$f" 2>&1; b=$(date +%s)
+        unpop "$h" "$4"
         r=$(grep '^RESULT ' "$f" | tail -1); r=${r:-RESULT FAIL no result ($(tail -1 "$f"))}
         st=OK rc=0; case $r in "RESULT OK"*) ;; *) st=FAIL rc=1 ;; esac
         d=${r#RESULT OK}; d=${d#RESULT FAIL}
@@ -378,7 +403,6 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
         echo "$j|$h|$st|$((b - a))|$1|$d" >> "$WORK/results"
         echo "  $(date +%H:%M:%S) $h $j: $st $((b - a)) s (predicted $1)$( [ $st = OK ] || echo ":$d")"
     done
-    hrun "$h" release > /dev/null 2>&1   # (the host is the next run's)
 }
 
 trap 'trap - INT TERM; podsdown; kill 0' INT TERM   # (stopped: its jobs on this machine with it, its rented pods)
