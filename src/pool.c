@@ -15,8 +15,7 @@
 static int nthr;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t go = PTHREAD_COND_INITIALIZER, done = PTHREAD_COND_INITIALIZER;
-static uint64_t gen;
-static int busy;
+static int busy, tokens;   /* (a job's workers: woken, and yet to finish; tokens: woken, yet to start) */
 static struct {
     void (*fn)(void *, int64_t, int64_t);
     void *ctx;
@@ -56,11 +55,10 @@ static void work(void)
 static void *worker(void *arg)
 {
     (void)arg;
-    uint64_t seen = 0;
     pthread_mutex_lock(&mu);
     for (;;) {
-        while (gen == seen) pthread_cond_wait(&go, &mu);
-        seen = gen;
+        while (!tokens) pthread_cond_wait(&go, &mu);
+        tokens--;
         pthread_mutex_unlock(&mu);
         work();
         pthread_mutex_lock(&mu);
@@ -86,12 +84,18 @@ void nwc_pfor(int64_t n, int64_t grain, void (*fn)(void *, int64_t, int64_t), vo
     int64_t chunk = n / (4 * (int64_t)T);
     if (chunk < grain) chunk = grain;
     if (chunk < 1) chunk = 1;
+    /* as many workers as there are chunks beside the caller's, not every thread: a small net's step on the CPU is
+       hundreds of jobs of a few chunks each, and waking all 31 workers for each (futex calls, the lock) was most of
+       train_spirals' 16 s */
+    const int64_t nc = (n + chunk - 1) / chunk;
+    const int k = nc - 1 < T - 1 ? (int)(nc - 1) : T - 1;
     pthread_mutex_lock(&mu);
     job.fn = fn, job.ctx = ctx, job.n = n, job.chunk = chunk;
     atomic_store(&job.next, 0);
-    busy = T - 1;
-    gen++;
-    pthread_cond_broadcast(&go);
+    busy = tokens = k;
+    if (k == T - 1) pthread_cond_broadcast(&go);
+    else
+        for (int i = 0; i < k; i++) pthread_cond_signal(&go);
     pthread_mutex_unlock(&mu);
     work();
     pthread_mutex_lock(&mu);
