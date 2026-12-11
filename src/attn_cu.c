@@ -341,6 +341,7 @@ static void stage(sbuf *b, const kern *k, int root, const char *sm, int st, int 
     sb(b, "%*s}\n", ind, "");
 }
 
+static int hdr_minb = 1;   /* (the blocks an SM a kernel's registers must allow: emit_fwd's 128-query tiles) */
 static void header(sbuf *b, const jprog *p, int ki, int nthr)
 {
     const kern *k = &p->k[ki];
@@ -370,7 +371,7 @@ static void header(sbuf *b, const jprog *p, int ki, int nthr)
           "{%%0,%%1,%%2,%%3}, {%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3}, %%10, {0, 0}, %%11, {0, 0};\" : \"+f\"(d0), \"+f\"(d1), \"+f\"(d2), \"+f\"(d3) : "
           "\"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1), \"r\"((uint32_t)(sa)), \"r\"((uint32_t)(sb)))\n"
           "#endif\n");
-    sb(b, "extern \"C\" __global__ void __launch_bounds__(%d, 1) k%d(", nthr, ki);
+    sb(b, "extern \"C\" __global__ void __launch_bounds__(%d, %d) k%d(", nthr, hdr_minb, ki);
     for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
     sb(b, ") {\n");
     sb(b, "    extern __shared__ uint16_t fa_sm[];\n");
@@ -521,7 +522,11 @@ static void emit_fwd(sbuf *b, const jprog *p, int ki, const aplan *c)
 {
     const kern *k = &p->k[ki];
     const int NO = c->Dvp / 8, NT = 32 * c->NW;
+    /* (128 queries: two blocks an SM where the registers allow it, NWC_ATTN_MINB; else one) */
+    const char *mb = getenv("NWC_ATTN_MINB");
+    hdr_minb = c->QT == 128 && mb ? atoi(mb) > 1 ? atoi(mb) : 1 : 1;
     header(b, p, ki, NT);
+    hdr_minb = 1;
     sb(b, "    const int64_t v0 = blockIdx.x / %lldll, i0 = blockIdx.x %% %lldll * %d;\n", (long long)c->nqt, (long long)c->nqt, c->QT);
     sb(b, "    uint16_t *const qs = fa_sm, *const ks = qs + %d, *const vs = ks + %d;\n", c->QT * c->QS, 64 * c->KS);
     sb(b, "    const uint32_t qa = (uint32_t)__cvta_generic_to_shared(qs), ka = qa + %du, va = ka + %du;\n", 2 * c->QT * c->QS, 128 * c->KS);
