@@ -621,6 +621,9 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
         const int inl = L->slot[i] < 0 && is_elem(u->op) && !is_kernel_op(u);
         for (int k = 0; k < u->nin; k++) {
             const int j = u->in[k]->lix - 1;
+            if (getenv("NWC_S2D_LOG") && ok[j] && (!cl_reader(L, u, k) || (inl && !cap[i])) && nwc_numel(u->in[k]) >= 20000000)
+                fprintf(stderr, "nwc layout: node %d (op %d, slot %d) row-major for reader %d op %d arg %d (cl_reader %d, inline %d cap %d)\n", j,
+                        u->in[k]->op, L->slot[j], i, u->op, k, cl_reader(L, u, k), inl, cap[i]);
             if (!cl_reader(L, u, k) || (inl && !cap[i])) ok[j] = 0, cap[j] = 0;
         }
     }
