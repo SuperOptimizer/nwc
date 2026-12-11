@@ -84,6 +84,25 @@ static int test_fuse_counts(void)
 }
 NWC_TEST_F(fuse_counts, NWC_T_QUICK | NWC_T_PLAIN);   /* (fusion's counts, in f32: a stored format adds its own kernels) */
 
+/* the block under NWC_NANCHECK=1 (each temporary poisoned with NaN before its first kernel, every kernel's outputs checked:
+   jit.c nancheck) and lower.c's order check: no flag. A flag there once was a real read before a write (redfuse moving a
+   norm's backward sums above the conv adding into the statistics they read), dismissed as the checker's own noise */
+static int test_fuse_nancheck(void)
+{
+    if (env_backend() != BK_GPU) return NWC_SKIP;
+    static float p0[20000];
+    float l0;
+    int64_t n;
+    setenv("NWC_NANCHECK", "1", 1), setenv("NWC_GRAPH", "0", 1);
+    nwc_jit_reset();
+    run(&l0, p0, &n);   /* (a flag exits the process: the test fails) */
+    unsetenv("NWC_NANCHECK"), unsetenv("NWC_GRAPH");
+    nwc_jit_reset();
+    printf("  loss %.6f\n", l0);
+    return !isfinite(l0);
+}
+NWC_TEST(fuse_nancheck);
+
 /* an elementwise tree over more tensors than a kernel's arguments hold (NWC_KSLOTS): a sum of 600 inputs and the squared norm
    of 600 (a gradient norm over every parameter) are cut into kernels that each fit, and equal the reference */
 static int test_fuse_kslots(void)

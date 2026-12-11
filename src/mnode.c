@@ -687,11 +687,12 @@ nt_net *nt_net_start(const nt_net_cfg *cfg, int np, const nt *params, nt_opt *op
     if (n->c.mode == NT_NET_DILOCO && !have) read_params(n, 0, np, n->g);
     n->tstart = n->tlast = nn_now();
     if (n->alone) return n;
-    io_start(cfg->coord, 0);
+    /* (what the hello says - its kind, its own checkpoint's round - set before the I/O thread can send it: set after, a
+       loaded machine's hello went out empty at round -1, the coordinator had the resumed node fetch the group's state from
+       a peer itself waiting for the group to fill, and both waited out net_resume's deadline) */
     snprintf(W.info, sizeof W.info, "%s devices %d batch %lld", n->c.mode == NT_NET_SYNC ? "sync" : "diloco", nt_devices(), (long long)n->c.batch);
-    pthread_mutex_lock(&W.mu);
     W.established = have, W.round = wround(n);
-    pthread_mutex_unlock(&W.mu);
+    io_start(cfg->coord, 0);
     poke();
     pthread_mutex_lock(&W.mu);
     while (!W.welcomed) wwait(nn_now() + 0.2);
