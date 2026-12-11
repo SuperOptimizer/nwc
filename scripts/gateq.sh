@@ -9,6 +9,9 @@
 #
 #   intgate.sh ARGS          (as before: queued unless a host is a pod or ssh host, or -n, or GATEQ=0 / INTGATE_DIRECT=1)
 #   scripts/gateq.sh submit ARGS   the same, directly;   scripts/gateq.sh list   the queue and the running batch
+#   GATEQ_FRONT=1: the request goes ahead of every other (with those that share its options, as a batch) - one-shot, for
+#            a fix to the gate itself, when main's gate fails every request (2026-12-11: mkcheck's cross-device link). Not
+#            for ordinary changes.
 #   --land (first; or GATEQ_LAND=1): a merge queue - when the gate passes, the queue pushes the commit to main itself:
 #            main unchanged and the whole batch landing: the gated commit, exactly what passed; else the landing commits
 #            merged onto the newest main, pushed unless a file they change is one main changed since (or a batch-mate
@@ -99,7 +102,7 @@ submit() {
     key="-m $MCC$key :: $hosts" args="-m $MCC$args"
     mkdir -p "$Q/req" "$Q/res" "$Q/log" || exit 2
     id=$(date +%s)-$$
-    printf 'sha %s\nrepo %s\nkey %s\nargs %s\nhosts %s\nwork %s\nland %s\n' "$FULL" "$REPO" "$key" "$args" "$hosts" "$WORK" "$land" > "$Q/req/.$id"
+    printf 'sha %s\nrepo %s\nkey %s\nargs %s\nhosts %s\nwork %s\nland %s\nfront %s\n' "$FULL" "$REPO" "$key" "$args" "$hosts" "$WORK" "$land" "${GATEQ_FRONT:-0}" > "$Q/req/.$id"
     mv "$Q/req/.$id" "$Q/req/$id"
     tp=
     trap 'rm -f "$Q/req/$id"; [ -n "$tp" ] && kill $tp 2>/dev/null; exit 130' INT TERM HUP
@@ -378,7 +381,9 @@ coldmcc() {
 }
 nextbatch() {
     mccmain
-    for i in $(ls "$Q/req" | sort); do parse "$i"; u=0; case " $P_REST " in *" -U "*) u=2; coldmcc "$i" && u=0 ;; *) u=1 ;; esac; echo "$u $i $(gkey "$i" | tr ' ' '\001')"; done |
+    for i in $(ls "$Q/req" | sort); do parse "$i"; u=0; case " $P_REST " in *" -U "*) u=2; coldmcc "$i" && u=0 ;; *) u=1 ;; esac
+        grep -q '^front 1$' "$Q/req/$i" && u=-1   # (GATEQ_FRONT=1: a fix to the gate itself, ahead of everything)
+        echo "$u $i $(gkey "$i" | tr ' ' '\001')"; done |
         sort -k1,1n -k2,2n | awk -v max="$MAXB" 'NR == 1 { k = $3 } $3 == k && n < max { print $2; n++ }'
 }
 # a warm run (-U) queued for a commit that is no longer main: done without running (a gate on main, or a later warmmain,
