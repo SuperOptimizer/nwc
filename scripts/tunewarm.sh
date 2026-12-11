@@ -18,6 +18,8 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 MCC=${NWC_MCC:-$HOME/.local/mcc/mcc}
 WARM=${TUNEWARM_CACHE:-/data/nwc-warm} GPU=${TUNEWARM_GPU:-1} CKPT=${WINDING_CKPT:-/data/hfmodels/winding_surface_model/atlas.pt}
 O=$here/build/tunewarm.txt LOG=$here/build/tunewarm
+# (gpu0 is the gate queue's: its old lock is held for good, so a run there would wait forever; go through the queue instead)
+[ "$GPU" = 0 ] && { echo "tunewarm: gpu0 belongs to the gate queue; use gpu1 (TUNEWARM_GPU)"; exit 2; }
 echo "tunewarm: nets $NETS into $WARM on gpu$GPU with $MCC; picks noted in $O"
 [ $dry = 1 ] && exit 0
 cd "$here" || exit 1
