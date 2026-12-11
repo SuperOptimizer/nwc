@@ -107,7 +107,7 @@ static int plan_ok(const dplan *c)
         return c->smem <= 227 * 1024 && c->ST >= 2 && c->ST <= 6 && (c->TZ == 1 || c->TZ == 2 || c->TZ == 4) && (!c->qo || c->qo == ST_BF16 || c->Co > 32);
     if ((c->sq && !c->mx) || (c->tp && (c->mx != 2 || c->CK != 32)) || (c->sp && (c->CK % 32 || c->wg || !c->bf || (c->mx && (c->CK != 64 || c->tp || c->f8 || c->w4))))) return 0;
     if (c->msk && !c->wg && (c->mblk % c->TZ || c->TY != 8 || c->TX != 8)) return 0;   /* (block sparsity: a tile within a block) */
-    if (c->smem > nwc_gpu_smem() || c->nthr > 1024 || c->nthr < 32 || c->ST < 1 || c->ST > 2 || c->MB < 1 || c->MB > 4) return 0;
+    if (c->smem > (size_t)nwc_gpu_smem() || c->nthr > 1024 || c->nthr < 32 || c->ST < 1 || c->ST > 2 || c->MB < 1 || c->MB > 4) return 0;
     /* a stored output: each block of channels (32, or all of them up to 32) within one warp's tiles */
     if (c->qo && c->qo != ST_BF16 && !c->wg && !((c->Co > 32 && c->BM % 32 == 0 && c->MT % 2 == 0) || (c->WM == 1 && c->cbm == 1))) return 0;
     if (c->wino)
@@ -676,7 +676,7 @@ static void value_fast(sbuf *b, const kern *k, int root, const char *dst, int in
     for (const char *q = s; *q;) {
         int hit = 0;
         for (int i = 0; i < 2 && !hit; i++)
-            if (!strncmp(q, from[i], strlen(from[i])) && (q == s || !(q[-1] == '_' || (q[-1] | 32) >= 'a' && (q[-1] | 32) <= 'z'))) sb(b, "%s", to[i]), q += strlen(from[i]), hit = 1;
+            if (!strncmp(q, from[i], strlen(from[i])) && (q == s || !(q[-1] == '_' || ((q[-1] | 32) >= 'a' && (q[-1] | 32) <= 'z')))) sb(b, "%s", to[i]), q += strlen(from[i]), hit = 1;
         if (!hit) sb(b, "%c", *q++);
     }
     sb(b, "%*s%s = t%d;\n%*s}\n", ind + 4, "", dst, root, ind, "");
@@ -2194,13 +2194,157 @@ static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
 /* the weight gradient's staging of one voxel tile (n, z0, y0, x0 set before): g rows (BM channels x R * 8 voxels; bf16 pairs of
    voxels) into gd, the input halo (BN channels, rows of PXs; bf16 pairs of positions) into xd. Element e of part x (0 g, 1 the
    halo); mode 0 loads and stores, 1 loads into registers suffixed j (s<j> the word to store or -1), 2 stores them */
+/* the bf16 kernel's staging of a part (0 g, 1 the input halo) whose expression has one stored load (bf16, e4m3, e2m1 blocks;
+   channels-last, a multiple of 8 channels) at the part's own (n, c, z, y, x): an element is 8 channels at a position pair, the
+   16 codes from two vector loads (and a scale each), the index once, the expression per channel with the load replaced by
+   its decoded value (it was two scalar loads, a scale and the whole index a word). The load's node, or -1. NWC_WG_VEC=0: not */
+static int wg_vec(const jprog *p, const kern *k, const dplan *c, int x)
+{
+    const char *e = getenv("NWC_WG_VEC");
+    if ((e && !strcmp(e, "0")) || !c->bf || (x ? c->BN : c->BM) % 8) return -1;
+    const xpool *xp = &k->p;
+    const int root = x ? k->ga : k->gbx;
+    int found = -1, *st = malloc(sizeof *st * (size_t)(3 * xp->n + 1)), top = 0;
+    char *u = calloc((size_t)xp->n + 1, 1);
+    st[top++] = root;
+    while (top) {
+        const int i = st[--top];
+        if (i < 0 || u[i]) continue;
+        u[i] = 1;
+        const xn *n = &xp->x[i];
+        if (n->k == X_LOAD && p->slot[n->a].cl) {
+            const int dt = (int)p->slot[n->a].dt;
+            found = found == -1 && (dt == ST_MX8 || dt == ST_MX4 || dt == ST_BF16) ? i : -2;
+        }
+        if (n->k == X_LOAD || n->k == X_RAND) st[top++] = n->b;
+        if (n->k == X_UN || n->k == X_CAST || n->k == X_QUANT || n->k == X_BIN || n->k == X_SEL) st[top++] = n->a;
+        if (n->k == X_BIN || n->k == X_SEL) st[top++] = n->b;
+        if (n->k == X_SEL) st[top++] = n->c;
+    }
+    free(st), free(u);
+    if (found < 0) return -1;
+    const xn *ld = &xp->x[found];
+    const jslot *q = &p->slot[ld->a];
+    if (q->cl % 8) return -1;
+    /* (at the part's own coordinates: g's v5 n, v6 co, v7.. the output position; the halo's v0 n, v1 ci, v2.. the input position) */
+    const int vb = x ? 0 : 5;
+    const int64_t *D = x ? c->X : c->O, C = x ? c->Ci : c->Co;
+    const int64_t pts[][5] = {{0, 0, 0, 0, 0}, {0, 1, 0, 0, 0}, {0, 0, 1, 0, 0}, {0, 0, 0, 1, 0}, {0, 0, 0, 0, 1}, {c->N - 1, C - 1, D[0] - 1, D[1] - 1, D[2] - 1},
+                              {c->N > 1, C / 2, D[0] / 2, 1, D[2] - 2}};
+    for (size_t i = 0; i < sizeof pts / sizeof *pts; i++) {
+        int64_t v[2 * NT_MAXDIM + 12] = {0};
+        for (int d = 0; d < 5; d++) v[vb + d] = pts[i][d] < 0 ? 0 : pts[i][d];
+        const int64_t want = (((v[vb] * D[0] + v[vb + 2]) * D[1] + v[vb + 3]) * D[2] + v[vb + 4]) * q->cl + v[vb + 1];
+        if (nwc_ieval(xp, ld->b, v) != want) return -1;
+    }
+    return found;
+}
+/* root's value into dst, the text tok replaced by rep, in fast math as value_fast */
+static void value_sub_fast(sbuf *b, const kern *k, int root, const char *dst, int ind, const char *tok, const char *rep)
+{
+    char *s = nwc_cu_sub(k, root, ind + 4);
+    static const char *const from[2] = {"1.0f / (1.0f + expf(", "expf("}, *const to[2] = {"__fdividef(1.0f, 1.0f + __expf(", "__expf("};
+    const size_t tl = strlen(tok);
+    sb(b, "%*s{\n", ind, "");
+    for (const char *q = s; *q;) {
+        if (!strncmp(q, tok, tl)) {
+            sb(b, "%s", rep), q += tl;
+            continue;
+        }
+        int hit = 0;
+        for (int i = 0; i < 2 && !hit; i++)
+            if (!strncmp(q, from[i], strlen(from[i])) && (q == s || !(q[-1] == '_' || ((q[-1] | 32) >= 'a' && (q[-1] | 32) <= 'z')))) sb(b, "%s", to[i]), q += strlen(from[i]), hit = 1;
+        if (!hit) sb(b, "%c", *q++);
+    }
+    sb(b, "%*s%s = t%d;\n%*s}\n", ind + 4, "", dst, root, ind, "");
+    free(s);
+}
+/* one wg_vec element of part x into registers w<j> (8 words, a uint4 pair) and s<j> (the first word's place); mode 2 stores them */
+static void wg_vec_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, int x, int ld, const char *dst, int j, int mode, int ind)
+{
+    const int S = x ? c->XS : c->GS;
+    if (mode == 2) {
+        sb(b, "%*sif (s%d >= 0) {\n", ind, "", j);
+        for (int q = 0; q < 8; q++) sb(b, "%*s    %s[s%d + %d] = w%d_%d.%c;\n", ind, "", dst, j, q * S, j, q / 4, "xyzw"[q % 4]);
+        sb(b, "%*s}\n", ind, "");
+        return;
+    }
+    const xn *l = &k->p.x[ld];
+    const jslot *q = &p->slot[l->a];
+    const int dt = (int)q->dt, s = l->a, root = x ? k->ga : k->gbx, vb = x ? 0 : 5;
+    const long long cl = (long long)q->cl, so = (long long)nwc_slot_so(q), bw = nwc_slot_bw(q);
+    const int64_t *D = x ? c->X : c->O;
+    const long long C = (long long)(x ? c->Ci : c->Co);
+    char tok[96];
+    nwc_cu_load_text(tok, sizeof tok, p, s, l->b);
+    sb(b, "%*s{\n", ind, "");
+    ind += 4;
+    if (x) {
+        const int np = c->PZ * c->PY * c->PXs / 2;
+        sb(b, "%*sconst int pp = e %% %d, cg = e / %d, qq = pp * 2;\n", ind, "", np, np);
+        sb(b, "%*sconst int px = qq %% %d, py = qq / %d %% %d, pz = qq / %d;\n", ind, "", c->PXs, c->PXs, c->PY, c->PXs * c->PY);
+        sb(b, "%*sconst int pa = z0 + pz - %d, pb = y0 + py - %d, xx0 = x0 + px - %d, c0 = ci0 + cg * 8;\n", ind, "", (int)c->P[0], (int)c->P[1], (int)c->P[2]);
+        sb(b, "%*sconst int ok = c0 < %lld && pa >= 0 && pa < %lld && pb >= 0 && pb < %lld;\n", ind, "", C, (long long)D[0], (long long)D[1]);
+        sb(b, "%*sconst int ok0 = ok && px < %d && xx0 >= 0 && xx0 < %lld, ok1 = ok && px + 1 < %d && xx0 + 1 >= 0 && xx0 + 1 < %lld;\n", ind, "", c->PX,
+           (long long)D[2], c->PX, (long long)D[2]);
+        sb(b, "%*ss%d = cg * %d + pp;\n", ind, "", j, 8 * S);
+    } else {
+        sb(b, "%*sconst int pp = e %% %d, cg = e / %d, qq = pp * 2;\n", ind, "", c->R * 4, c->R * 4);
+        sb(b, "%*sconst int pa = z0 + qq / %d, pb = y0 + qq / 8 %% %d, xx0 = x0 + qq %% 8, c0 = co0 + cg * 8;\n", ind, "", 8 * c->TY, c->TY);
+        sb(b, "%*sconst int ok = c0 < %lld && pa < %lld && pb < %lld;\n", ind, "", C, (long long)D[0], (long long)D[1]);
+        sb(b, "%*sconst int ok0 = ok && xx0 < %lld, ok1 = ok && xx0 + 1 < %lld;\n", ind, "", (long long)D[2], (long long)D[2]);
+        sb(b, "%*ss%d = cg * %d + pp;\n", ind, "", j, 8 * S);
+    }
+    sb(b, "%*sconst int ca = pa < 0 ? 0 : pa < %lld ? pa : %lld, cb = pb < 0 ? 0 : pb < %lld ? pb : %lld, cc = c0 < %lld ? c0 : 0;\n", ind, "",
+       (long long)D[0], (long long)D[0] - 1, (long long)D[1], (long long)D[1] - 1, C);
+    sb(b, "%*sconst int cx0 = xx0 < 0 ? 0 : xx0 < %lld ? xx0 : %lld, cx1 = xx0 + 1 < 0 ? 0 : xx0 + 1 < %lld ? xx0 + 1 : %lld;\n", ind, "", (long long)D[2],
+       (long long)D[2] - 1, (long long)D[2], (long long)D[2] - 1);
+    sb(b, "%*sconst int64_t rb = ((n * %lldll + ca) * %lld + cb) * %lld, i0 = (rb + cx0) * %lld + cc, i1 = (rb + cx1) * %lld + cc;\n", ind, "",
+       (long long)D[0], (long long)D[1], (long long)D[2], cl, cl);
+    /* the codes and the scale at each position */
+    for (int h = 0; h < 2; h++) {
+        if (dt == ST_BF16) sb(b, "%*sconst uint4 u%d = __ldg((const uint4 *)(b%d + i%d));\n", ind, "", h, s, h);
+        else if (dt == ST_MX8)
+            sb(b, "%*sconst uint2 u%d = __ldg((const uint2 *)(b%d + i%d));\n%*sconst float m%d = nwc_mx_scale(b%d[%lldll + i%d / %lld]);\n", ind, "", h, s, h, ind,
+               "", h, s, so, h, bw);
+        else
+            sb(b, "%*sconst uint32_t u%d = __ldg((const uint32_t *)(b%d + i%d / 2));\n%*sconst float m%d = nwc_mx_scale(b%d[%lldll + i%d / %lld]);\n", ind, "",
+               h, s, h, ind, "", h, s, so, h, bw);
+    }
+    for (int ch = 0; ch < 8; ch++) {
+        sb(b, "%*s{\n", ind, "");
+        sb(b, "%*s    const int64_t v%d = n, v%d = cc + %d < %lld ? cc + %d : %lld, v%d = ca, v%d = cb;\n", ind, "", vb, vb + 1, ch, C, ch, C - 1, vb + 2, vb + 3);
+        sb(b, "%*s    float lo = 0.0f, hi = 0.0f;\n", ind, "");
+        for (int h = 0; h < 2; h++) {
+            char rep[96];
+            if (dt == ST_BF16) snprintf(rep, sizeof rep, "__uint_as_float(u%d.%c %s)", h, "xyzw"[ch / 2], ch % 2 ? "& 0xffff0000u" : "<< 16");
+            else if (dt == ST_MX8) snprintf(rep, sizeof rep, "(nwc_dec_e4m3(u%d.%c >> %d & 255u) * m%d)", h, ch < 4 ? 'x' : 'y', 8 * (ch % 4), h);
+            else snprintf(rep, sizeof rep, "(nwc_e2m1_dec(u%d >> %d & 15u) * m%d)", h, 4 * ch, h);
+            sb(b, "%*s    {\n%*s        const int64_t v%d = cx%d;\n", ind, "", ind, "", vb + 4, h);
+            value_sub_fast(b, k, root, h ? "hi" : "lo", ind + 8, tok, rep);
+            sb(b, "%*s    }\n", ind, "");
+        }
+        sb(b, "%*s    w%d_%d.%c = dc_pk(ok0 && c0 + %d < %lld ? lo : 0.0f, ok1 && c0 + %d < %lld ? hi : 0.0f);\n%*s}\n", ind, "", j, ch / 4, "xyzw"[ch % 4], ch, C, ch, C, ind, "");
+    }
+    ind -= 4;
+    sb(b, "%*s}\n", ind, "");
+}
 static int wg_count(const dplan *c, int x)
 {
     return x ? c->BN * (c->PZ * c->PY * c->PXs / (c->bf ? 2 : 1)) : c->BM * c->R * 8 / (c->bf ? 2 : 1);
 }
+/* (a part's elements: words, or under wg_vec runs of 8 channels at a position pair) */
+static int wg_cnt(const jprog *p, const kern *k, const dplan *c, int x)
+{
+    return wg_vec(p, k, c, x) < 0 ? wg_count(c, x) : x ? c->BN / 8 * (c->PZ * c->PY * c->PXs / 2) : c->BM / 8 * c->R * 4;
+}
 static void wg_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, int x, const char *dst, int j, int mode, int ind)
 {
-    const int bf = c->bf;
+    const int bf = c->bf, vl = wg_vec(p, k, c, x);
+    if (vl >= 0) {
+        wg_vec_el(b, p, k, c, x, vl, dst, j, mode, ind);
+        return;
+    }
     if (mode == 2) {
         if (bf) sb(b, "%*sif (s%d >= 0) %s[s%d] = dc_pk(lo%d, hi%d);\n", ind, "", j, dst, j, j, j);
         else sb(b, "%*sif (s%d >= 0) %s[s%d] = lo%d;\n", ind, "", j, dst, j, j);
@@ -2256,7 +2400,7 @@ static void wg_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, int x,
    nothing (s<j> -1), as it does unless ok (an expression) */
 static void wg_piece(sbuf *b, const jprog *p, const kern *k, const dplan *c, int x, int j, int off, const char *ok, int ind)
 {
-    const int tot = wg_count(c, x);
+    const int tot = wg_cnt(p, k, c, x);
     sb(b, "%*s{\n", ind, "");
     if (off + c->nthr <= tot) sb(b, "%*s    const int e = threadIdx.x + %d;\n", ind, "", off);
     else sb(b, "%*s    const int e0 = threadIdx.x + %d, e = e0 < %d ? e0 : %d;\n", ind, "", off, tot, tot - 1);
@@ -2271,11 +2415,12 @@ static void wg_stage(sbuf *b, const jprog *p, const kern *k, const dplan *c, con
 {
     const int U = c->U;
     for (int x = 0; x < 2; x++) {
-        const int tot = wg_count(c, x), ni = (tot + c->nthr - 1) / c->nthr;
+        const int tot = wg_cnt(p, k, c, x), ni = (tot + c->nthr - 1) / c->nthr, gv = wg_vec(p, k, c, x) >= 0;
         for (int j0 = 0; j0 < ni; j0 += U) {
             sb(b, "%*s{\n", ind, "");
             for (int j = j0; j < ni && j < j0 + U; j++) {
-                sb(b, "%*s    float lo%d, hi%d;\n%*s    int s%d;\n", ind, "", j, j, ind, "", j);
+                if (gv) sb(b, "%*s    uint4 w%d_0, w%d_1;\n%*s    int s%d;\n", ind, "", j, j, ind, "", j);
+                else sb(b, "%*s    float lo%d, hi%d;\n%*s    int s%d;\n", ind, "", j, j, ind, "", j);
                 wg_piece(b, p, k, c, x, j, j * c->nthr, nullptr, ind + 4);
             }
             for (int j = j0; j < ni && j < j0 + U; j++) wg_el(b, p, k, c, x, x ? xd : gd, j, 2, ind + 4);
@@ -2323,7 +2468,8 @@ static void wg_loop(sbuf *b, const jprog *p, const kern *k, const dplan *c, int 
         sb(b, "    }\n");
         return;
     }
-    const int n0 = (wg_count(c, 0) + c->nthr - 1) / c->nthr, n1 = (wg_count(c, 1) + c->nthr - 1) / c->nthr, NI = n0 + n1, lag = 2;
+    const int n0 = (wg_cnt(p, k, c, 0) + c->nthr - 1) / c->nthr, n1 = (wg_cnt(p, k, c, 1) + c->nthr - 1) / c->nthr, NI = n0 + n1, lag = 2;
+    const int gv[2] = {wg_vec(p, k, c, 0) >= 0, wg_vec(p, k, c, 1) >= 0};
     const size_t bw = c->sbuf / 4;
     sb(b, "    {\n");
     wg_tile(b, c, "tb", 8);
@@ -2337,7 +2483,8 @@ static void wg_loop(sbuf *b, const jprog *p, const kern *k, const dplan *c, int 
     for (int gi = 0, pl = 0, ps = 0; gi < G; gi++) {
         for (; pl < NI && pl * G / NI <= gi; pl++) {
             const int x = pl >= n0, e = x ? pl - n0 : pl;
-            sb(b, "        float lo%d, hi%d;\n        int s%d;\n", pl, pl, pl);
+            if (gv[x]) sb(b, "        uint4 w%d_0, w%d_1;\n        int s%d;\n", pl, pl, pl);
+            else sb(b, "        float lo%d, hi%d;\n        int s%d;\n", pl, pl, pl);
             wg_piece(b, p, k, c, x, pl, e * c->nthr, "nx", 8);
         }
         grp(b, c, gi);

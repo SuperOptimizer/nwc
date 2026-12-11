@@ -8,4 +8,15 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 MCC=${1:-${NWC_MCC:-$HOME/.local/mcc/mcc}}
 git -C "$here" fetch -q origin main
 sha=$(git -C "$here" rev-parse FETCH_HEAD)
-exec sh "$here/scripts/intgate.sh" -s "$sha" -m "$MCC" -U -x smoke:dinovol_vit gpu0 gpu1 cpu
+# one warm run at a time: main moves several times an hour, and each push used to queue its own full gate on the two GPUs.
+# A newer main replaces a running older one (its process group is stopped); an older one exits if a newer one runs.
+P=/tmp/nwc-warmmain.pid
+if [ -f $P ] && read opg osha < $P && [ -n "$opg" ] && kill -0 -"$opg" 2>/dev/null; then
+    if [ "$osha" = "$sha" ] || git -C "$here" merge-base --is-ancestor "$sha" "$osha" 2>/dev/null; then
+        echo "warmmain: $osha (already containing $sha) is running; nothing to do"; exit 0
+    fi
+    echo "warmmain: replacing the run for $osha"; kill -TERM -"$opg" 2>/dev/null || :
+fi
+# in a session of its own, so that stopping it stops only the gate and not whatever started it
+exec setsid -w sh -c 'echo "$$ $2" > "$1"; exec sh "$3/scripts/intgate.sh" -s "$2" -m "$4" -U -x smoke:dinovol_vit gpu0 gpu1 cpu' \
+    sh "$P" "$sha" "$here" "$MCC"

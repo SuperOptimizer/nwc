@@ -5,7 +5,8 @@
 #include <string.h>
 #include "jit.h"
 
-enum { LIMIT = (int64_t)1 << 62 };
+#define LIMIT ((int64_t)1 << 62)   /* (not an enum: gcc gives an enum constant above INT_MAX the type unsigned long, and -LIMIT
+                                     is then 3 * 2^62: sat() returned -2^62 for every value) */
 static int64_t sat(__int128 v) { return v > LIMIT ? LIMIT : v < -LIMIT ? -LIMIT : (int64_t)v; }
 static int64_t fdiv(int64_t a, int64_t n) { int64_t q = a / n; return q * n > a ? q - 1 : q; }   /* floor, n > 0 */
 static int64_t fmod_(int64_t a, int64_t n) { return a - fdiv(a, n) * n; }

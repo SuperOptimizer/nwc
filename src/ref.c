@@ -339,7 +339,7 @@ static void eval(nt_node *t)
         break;
     case OP_MATMUL: {
         const int r = t->rank;
-        const int64_t M = t->shape[r - 2], N = t->shape[r - 1], K = x->shape[r - 1], B = n / (M * N ? M * N : 1);
+        const int64_t M = t->shape[r - 2], N = t->shape[r - 1], K = x->shape[r - 1], B = n / (M * N != 0 ? M * N : 1);
         for (int64_t b = 0; b < B; b++)
             for (int64_t i = 0; i < M; i++)
                 for (int64_t j = 0; j < N; j++) {
