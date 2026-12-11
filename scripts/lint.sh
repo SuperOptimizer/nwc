@@ -20,8 +20,8 @@ for f in "$@"; do
     k=$((k + 1))
     "$CC" -fsyntax-only -std=c23 -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -D_GNU_SOURCE \
         -Iinclude -Isrc -Ithird_party/volcomp -Ithird_party/sfc -isystem "$D/cuda/include" -isystem "$D/linux-x64/ext/include" "$f" > "$tmp/$k" 2>&1 &
-    # (8 at a time)
-    [ $(jobs -p | wc -l) -lt 8 ] || wait
+    # (8 at a time; LINT_J)
+    [ $(jobs -p | wc -l) -lt "${LINT_J:-8}" ] || wait
 done
 wait
 cat "$tmp"/* > "$tmp/all"

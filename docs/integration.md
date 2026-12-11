@@ -24,16 +24,29 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
    loop by hand), `make && make x64 && make cuda`, `make desk-install DEST=~/.local/mcc-<rev>` and copy it to forlindesk2.
    Its `make test` now runs in parallel (below): 35 s on the laptop, 6 s on forlindesk2, as a gate job (`-M`).
 
-4. **Gate** on forlindesk2 (its 2 GPUs, plus pods when the round is big):
+4. **Gate** from forlindesk2, on two pods rented for it plus this machine's CPU (no waits for its GPUs):
 
        ssh forlindesk2
        cd /data/<checkout> && git fetch && git checkout <the stack's sha or a branch with scripts/intgate.sh>
-       sh scripts/intgate.sh -s <stack sha> -m ~/.local/mcc-<rev>/mcc -M /data/<microc checkout> gpu0 gpu1 cpu [pod:NAME ...]
+       sh scripts/intgate.sh -s <stack sha> -m ~/.local/mcc-<rev>/mcc -M /data/<microc checkout> -x smoke:dinovol_vit pod:auto pod:auto cpu
 
-   `-s` takes a sha (pushed or not: the source goes to the hosts by `git archive`), HEAD, or a ref fetched from origin.
+   `-s` takes a sha, HEAD, or a ref fetched from origin. ssh hosts get the source by `git archive` (unpushed is fine);
+   pods fetch it from GitHub, so with a pod in the gate the sha must be pushed (the pod's prep fails otherwise).
    `-n` prints the plan first: the jobs, their costs, the longest-first assignment and the predicted wall time.
-   Pods: `deploy.sh`, `podprep.sh`, then `/data/nwc-pods/podwarm.sh NAME /data/nwc-warm ~/.local/mcc-<rev>` while
-   stacking, so the gate's prep ships nothing.
+   Pods (`/data/nwc-pods`): `deploy.sh NAME GPU_TYPE`, `podprep.sh NAME`, and gate them with `-W nowarm`. Nothing is
+   uploaded to a pod from forlindesk2: nwc and microc come from GitHub (if GitHub is down, pod gates fail). The image
+   `ghcr.io/superoptimizer/ufsm-hostfs:mcc-<rev>` (microc's public package; deploy.sh's default, pinned; `:current`
+   is the latest, which RunPod's template "mcc-hostfs" runs) carries mcc `<rev>` at /usr/mcc with linux-x64/ext and
+   cuda; when the gate's `-m` is another rev, the pod clones microc at that rev and builds it (scripts/podmcc.sh,
+   about 15 s; the image's ext reused). deploy.sh waits for ssh and terminates a pod that exits or has no ssh in
+   2 min. Before renting, `spend.sh RATE [gate|general]` (locked, with a 5-minute ledger of approved rentals) checks
+   the class's budget: general pods $2.50/h, gate pods (nwc-gate*) $1.50/h of their own; neither borrows.
+   `pod:auto` in the host list rents a gate pod (RTX PRO 4000, else 4500) and terminates it when the gate ends; with
+   the gate budget full it queues for gpu0 / gpu1 instead. One such gate measured 18 s to ssh, 21 s of prep, cold jobs
+   1.0-1.5x the warm local ones, about $0.21 a pod. status.sh flags a gate pod up for over an hour as LEAKED.
+   **After each mcc bump on main**, rebuild and push the image on forlindesk2: `sh /data/nwc-pods/mkpodimg.sh <rev>`
+   (a fresh microc checkout at `<rev>` under /data, `make hostfs`, the pod scripts, tags `:mcc-<rev>` and `:current`,
+   and deploy.sh's default once the tag pulls anonymously).
 
 5. **Push** main when the summary says PASS (the gate does not push). A passing gate has also refreshed the warm cache.
 
@@ -54,6 +67,13 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
   when its queue is done. A relaunched gate, or a second one, waits for the host (`LOCKWAIT` s, default 3600, then "host
   busy") instead of doubling up (the ultra batch's duplicate waiters: 20 min and false OOMs); a dead run's ownership is
   stale (its intgate.sh gone, or 4 h without a job on a remote host). No wrapper loops around the gate are needed.
+- **Queue** (scripts/gateq.sh): a gate on this machine's own hosts (`gpuN`, `cpu`; no pod or ssh host) is queued, not
+  run: one runner gates the queued commits that ask for the same options, compiler and hosts as one run, merged onto
+  origin/main (up to `GATEQ_MAX`, 4), and bisects a failing batch until each commit has its own verdict. The waiting
+  intgate.sh prints the gate's output as it runs and exits with its commit's verdict. A commit alone is gated as it is; a
+  merge whose tree a full gate passed passes at once; a gate whose waiters were all killed is stopped. `scripts/gateq.sh
+  list` shows the queue; `GATEQ=0` (or `INTGATE_DIRECT=1`) runs the gate directly. Nine gates queueing on two GPUs while
+  both sat idle (2026-12-10) are the reason.
 - **Output:** `WORK/time.log` (`step|host|start|end|exit|note`, epoch s: prep, seeding, build, every job),
   `WORK/jobs/<job>.out`, the logs on the host (`out/<job>/`), and `WORK/summary.txt`: every job's host, result, wall and
   predicted seconds, each host's busy and idle time, the wall time, PASS / FAIL. Exit 0 on PASS.
@@ -71,8 +91,8 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
   candidate list (its pick is an index into it). A conv pick is also checked against the current parameters
   (`nwc_conv_variant`) and a GEMM pick against `nwc_gemm_ok` when read. So a cache from another round never applies a
   pick made for other kernels or by another mcc: they simply miss.
-- **Pods:** the image carries no cache (one cache serves one mcc, and most rounds bring a new mcc); `podwarm.sh` puts
-  it on a pod ahead of the gate.
+- **Pods:** no cache, ever: the image carries none and nothing is uploaded (a pod's uplink from here is ~0.5 MB/s);
+  pods compile cold (`-W nowarm`). Their new cache files are still pulled back into a passing run's warm cache.
 
 ## Cheaper smoke
 
