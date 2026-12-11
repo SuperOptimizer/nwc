@@ -2270,13 +2270,18 @@ static int x_import(xpool *d, const xpool *s, int e, int *memo)
 /* (its outputs: out, the further outputs, the epilogue's sums or partials - sts, which it reads as a parameter, so not by the
    load test below: a QST kernel's channel-sum partials (qsum_partials) were taken as only read, and redfuse moved the kernel
    summing them above it; villawind's loss was NaN once recompute() changed which sums fused) */
-static int kwrites(const jprog *p, const kern *k, int s)
+static int kouts(const kern *k, int s)   /* (the outputs it surely writes: kwrites, and hfuse's write lists) */
 {
     if (s == k->out || (k->wpart && s == k->wpart - 1) || (k->shs1 && s == k->shs1 - 1) || (k->kind == K_CONV && k->q2 && s == k->q2 - 1)) return 1;
     for (int j = 0; j < k->nxo; j++)
         if (s == k->xo[j]) return 1;
     for (int j = 0; j < k->nst; j++)
         if (s == k->sts[j]) return 1;
+    return 0;
+}
+static int kwrites(const jprog *p, const kern *k, int s)
+{
+    if (kouts(k, s)) return 1;
     for (int e = 0; e < k->p.n; e++)
         if (k->p.x[e].k == X_LOAD && k->p.x[e].a == s) return 0;
     int sl[256];
@@ -2307,6 +2312,8 @@ static void order_check(const jprog *p)
         for (int j = 0; j < n; j++)
             if (kwrites(p, &p->k[i], sl[j])) fw[sl[j]] = i;
         for (int j = 0; j < p->k[i].nst; j++) fw[p->k[i].sts[j]] = i;
+        if (p->k[i].wpart) fw[p->k[i].wpart - 1] = i;
+        if (p->k[i].shs1) fw[p->k[i].shs1 - 1] = i;
     }
     for (int i = 0; i < p->nk; i++) {
         const kern *k = &p->k[i];
@@ -2512,16 +2519,16 @@ static void hfuse(jprog *p)
         kern *k = &p->k[i];
         int sl[256];
         const int n = nwc_kslots(p, k, sl);
-        H[i].rd = malloc(sizeof(int) * (size_t)(n + 1)), H[i].wr = malloc(sizeof(int) * (size_t)(k->nxo + k->nst + 4));
+        /* (the writes kouts names, one definition with kwrites: the side outputs need not be among the slots it loads) */
+        H[i].rd = malloc(sizeof(int) * (size_t)(n + 1)), H[i].wr = malloc(sizeof(int) * (size_t)(k->nxo + k->nst + 5));
         H[i].wr[H[i].nw++] = k->out;
         for (int j = 0; j < k->nxo; j++) H[i].wr[H[i].nw++] = k->xo[j];
         for (int j = 0; j < k->nst; j++) H[i].wr[H[i].nw++] = k->sts[j];
         if (k->kind == K_CONV && k->q2) H[i].wr[H[i].nw++] = k->q2 - 1;
-        for (int j = 0; j < n; j++) {
-            int w = 0;
-            for (int q = 0; q < H[i].nw; q++) w |= H[i].wr[q] == sl[j];
-            if (!w) H[i].rd[H[i].nr++] = sl[j];
-        }
+        if (k->wpart) H[i].wr[H[i].nw++] = k->wpart - 1;
+        if (k->shs1) H[i].wr[H[i].nw++] = k->shs1 - 1;
+        for (int j = 0; j < n; j++)
+            if (!kouts(k, sl[j])) H[i].rd[H[i].nr++] = sl[j];
     }
     char *mr = calloc((size_t)p->nslot + 1, 1), *mw = calloc((size_t)p->nslot + 1, 1);
     int *lead = malloc(sizeof *lead * (size_t)(nk + 1)), *mem = malloc(sizeof *mem * HF_MAXM), nf = 0;
