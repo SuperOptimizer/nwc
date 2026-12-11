@@ -591,7 +591,9 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         sb(b, "            const int64_t p = (ok ? pos0 + pl : %s) * %s + blk;\n", num('l', np - 1), num('l', nb));
         unravel_vars(b, k, 0, r, k->shape, "p", 12);
         emit_level(b, &L, 1, 12);
-        sb(b, "            #pragma unroll\n            for (int c = threadIdx.x >> 5; c < %d; c += 8) {\n                const int64_t v%d = c;\n", bw, r);
+        sb(b, "            #pragma unroll\n            for (int i = 0; i < %d; i++) {\n                const int c = (int)(threadIdx.x >> 5) + 8 * i;\n", (bw + 7) / 8);
+        if (bw % 8) sb(b, "                if (c >= %d) break;\n", bw);
+        sb(b, "                const int64_t v%d = c;\n", r);
         emit_level(b, &L, 2, 16);
         sb(b, "                qt[c * 33 + pl] = ok ? t%d : 0.0f;\n            }\n        }\n        __syncthreads();\n", k->root);
     } else {
@@ -1129,8 +1131,9 @@ static void chred_vars(const kern *k, int64_t q, int64_t *v)
     if (k->rperm) q = q % k->rperm * (k->red[0] / k->rperm) + q / k->rperm;
     for (int d = k->nred - 1; d >= 0; d--) v[k->rank + d] = q % k->red[d], q /= k->red[d];
 }
-static int64_t chred_lin(const kern *k, int ix)
+static int64_t chred_lin(const kern *k, int ix, int *inv)
 {
+    *inv = 0;
     const int64_t T = prod(k->shape, 0, k->rank), G = k->rperm ? k->rperm : 1, NS = prod(k->red, 0, k->nred) / G, R = k->red[k->nred - 1];
     if (NS < 4) return 0;
     const int64_t ss[] = {1, 2, R - 1, R, R + 1, NS / 2 + 3, NS - 1};
@@ -1147,10 +1150,11 @@ static int64_t chred_lin(const kern *k, int ix)
                 if (ss[j] < 1 || ss[j] >= NS) continue;
                 chred_vars(k, ss[j] * G + f, v);
                 const int64_t d = nwc_ieval(&k->p, ix, v) - i0;
-                if (!S && j == 0) S = d;
-                if (!S || d != ss[j] * S) return 0;
+                if (j == 0 && oi == 0 && fi == 0) S = d;
+                if (d != ss[j] * S) return 0;
             }
         }
+    *inv = S == 0;
     return S;
 }
 int nwc_cu_chred(const jprog *p, const kern *k)
@@ -1377,18 +1381,34 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             int ls[64], nl = 0;
             if (!(le && !strcmp(le, "0"))) loads_of(k, k->root, ls, &nl, 64, 0);
             for (int r = 1; r < NR; r++) loads_of(k, roots[r], ls, &nl, 64, 0);
-            for (int i = 0; i < nl && nlin < 8; i++) {
+            for (int i = 0; i < nl && nlin < 8; i++) {   /* (lin: 8 at most) */
                 const xn *x = &k->p.x[ls[i]];
                 if (L.lvl[ls[i]] != 2 || x->ty != TY_F) continue;
-                const int64_t S = chred_lin(k, x->b);
-                if (!S) continue;
-                sb(b, "        int64_t lb%d;\n        {\n            const int64_t q = f;\n", nlin);
+                int inv;
+                const int64_t S = chred_lin(k, x->b, &inv);
+                if (!S && !inv) continue;
+                /* (32-bit where the slot and the steps fit: 64-bit products cost the loop more than the unravelling saved) */
+                const int w32 = p->slot[x->a].numel < (1ll << 31) && (R / F + 1) * (S < 0 ? -S : S) < (1ll << 31);
+                sb(b, "        %s lb%d;\n        {\n            const int64_t q = f;\n", w32 ? "int" : "int64_t", nlin);
                 if (k->rperm) sb(b, "            const int64_t qp = (int64_t)%s * %s + (int64_t)%s;\n", umod("(unsigned)q", k->rperm), num('l', k->red[0] / k->rperm),
                                  udiv("(unsigned)q", k->rperm));
                 unravel_vars(b, k, k->rank, k->rank + k->nred, k->red, k->rperm ? "qp" : "q", 12);
                 char *t = nwc_cu_sub(k, x->b, 12);
-                sb(b, "%s            lb%d = t%d;\n        }\n", t, nlin, x->b);
+                sb(b, "%s            lb%d = (%s)t%d;\n        }\n", t, nlin, w32 ? "int" : "int64_t", x->b);
                 free(t);
+                if (inv) {   /* (the same element every step, a channel's parameter: loaded once) */
+                    sbuf lt = {0};
+                    load(&lt, p, x->a, x->b);
+                    char ti[24], *h;
+                    snprintf(ti, sizeof ti, "t%d", x->b);
+                    h = strstr(lt.s, ti);
+                    if (h) sb(b, "        const float lv%d = %.*slb%d%s;\n", nlin, (int)(h - lt.s), lt.s, nlin, h + strlen(ti));
+                    free(lt.s);
+                    if (!h) continue;
+                    snprintf(lint[nlin], sizeof lint[nlin], "lv%d", nlin);
+                    xov_n[nlin] = ls[i], xov_t[nlin] = lint[nlin], nlin++;
+                    continue;
+                }
                 sbuf lt = {0};
                 load(&lt, p, x->a, x->b);
                 char ti[24], *h;
@@ -1396,7 +1416,7 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
                 if (!(h = strstr(lt.s, ti))) snprintf(ti, sizeof ti, "t%d]", x->b), h = strstr(lt.s, ti);
                 if (!h) snprintf(ti, sizeof ti, "t%d)", x->b), h = strstr(lt.s, ti);
                 if (!h) { free(lt.s); continue; }
-                snprintf(lint[nlin], sizeof lint[nlin], "%.*s(lb%d + s * %s)%s", (int)(h - lt.s), lt.s, nlin, num('l', S), h + strlen(ti) - 1);
+                snprintf(lint[nlin], sizeof lint[nlin], w32 ? "%.*s(lb%d + (int)s * %s)%s" : "%.*s(lb%d + s * %s)%s", (int)(h - lt.s), lt.s, nlin, num(w32 ? 'i' : 'l', S), h + strlen(ti) - 1);
                 free(lt.s);
                 xov_n[nlin] = ls[i], xov_t[nlin] = lint[nlin], nlin++;
             }
@@ -1685,13 +1705,92 @@ static void mark_reach(const kern *k, int e, char *u)
     default: break;
     }
 }
+/* ... reaching from e, not through the edge from node s to its child ch */
+static void mark_reach_cut(const kern *k, int e, char *u, int s, int ch)
+{
+    if (e < 0 || u[e]) return;
+    u[e] = 1;
+    const xn *x = &k->p.x[e];
+    int c[3] = {-1, -1, -1};
+    switch (x->k) {
+    case X_LOAD: case X_RAND: c[0] = x->b; break;
+    case X_UN: case X_CAST: case X_QUANT: c[0] = x->a; break;
+    case X_BIN: c[0] = x->a, c[1] = x->b; break;
+    case X_SEL: c[0] = x->a, c[1] = x->b, c[2] = x->c; break;
+    default: break;
+    }
+    for (int i = 0; i < 3; i++)
+        if (!(e == s && c[i] == ch)) mark_reach_cut(k, c[i], u, s, ch);
+}
+/* lazy selects: an arm's statements no other use needs (own[e] = 2 * select + arm + 1, the innermost) emitted in a branch of
+   their own, so only the taken arm loads (a decoder's concat staged by a conv evaluated its three pieces' loads, a GroupNorm and
+   a SiLU at every channel). NWC_LAZY_SEL=0: every statement, selects as ?: */
+static int lazy_sel(void)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_LAZY_SEL") && !strcmp(getenv("NWC_LAZY_SEL"), "0"));
+    return on;
+}
+static void emit_owned(sbuf *b, const kern *k, const char *u, const int *own, int key, int ind)
+{
+    for (int e = 0; e < k->p.n; e++) {
+        if (!u[e] || own[e] != key) continue;
+        const xn *x = &k->p.x[e];
+        int lz = 0;
+        for (int e2 = 0; x->k == X_SEL && e2 < e && !lz; e2++) lz = u[e2] && (own[e2] == 2 * e + 1 || own[e2] == 2 * e + 2);
+        if (!lz) {
+            stmt(b, k, e, ind);
+            continue;
+        }
+        sb(b, "%*s%s t%d;\n%*sif (t%d) {\n", ind, "", x->ty == TY_F ? "float" : x->lo >= INT32_MIN && x->hi <= INT32_MAX ? "int" : "int64_t", e, ind, "", x->a);
+        emit_owned(b, k, u, own, 2 * e + 1, ind + 4);
+        sb(b, "%*s    t%d = t%d;\n%*s} else {\n", ind, "", e, x->b, ind, "");
+        emit_owned(b, k, u, own, 2 * e + 2, ind + 4);
+        sb(b, "%*s    t%d = t%d;\n%*s}\n", ind, "", e, x->c, ind, "");
+    }
+}
 static void emit_sub(sbuf *b, const kern *k, int root, int ind)
 {
-    char *u = calloc((size_t)k->p.n + 1, 1);
+    const int n = k->p.n;
+    char *u = calloc((size_t)n + 1, 1);
     mark_reach(k, root, u);
-    for (int e = 0; e < k->p.n; e++)
-        if (u[e]) stmt(b, k, e, ind);
-    free(u);
+    int nsel = 0;
+    for (int e = 0; e < n; e++) nsel += u[e] && k->p.x[e].k == X_SEL;
+    if (!nsel || !lazy_sel()) {
+        for (int e = 0; e < n; e++)
+            if (u[e]) stmt(b, k, e, ind);
+        free(u);
+        return;
+    }
+    int *own = calloc((size_t)n + 1, sizeof *own);
+    char *ra = malloc((size_t)n + 1), *rc = malloc((size_t)n + 1);
+    for (int s = n - 1; s >= 0; s--) {   /* (outer selects first: an inner one's arms are within its arm) */
+        const xn *x = &k->p.x[s];
+        if (!u[s] || x->k != X_SEL) continue;
+        memset(ra, 0, (size_t)n + 1);
+        mark_reach(k, x->a, ra);
+        int nv = 0;   /* (the condition's variables) */
+        for (int e = 0; e < n; e++) nv += ra[e] && k->p.x[e].k == X_VAR;
+        for (int arm = 0; arm < 2; arm++) {
+            const int a = arm ? x->c : x->b;
+            if (a == x->a || a == (arm ? x->b : x->c)) continue;
+            memset(ra, 0, (size_t)n + 1), memset(rc, 0, (size_t)n + 1);
+            mark_reach(k, a, ra);
+            mark_reach_cut(k, root, rc, s, a);
+            int ld = 0;   /* (loads, a transcendental 2) */
+            for (int e = 0; e < n; e++) {
+                const xn *y = &k->p.x[e];
+                if (ra[e] && !rc[e]) ld += y->k == X_LOAD ? 1 : y->k == X_UN && y->ty == TY_F && y->op != U_NEG && y->op != U_ABS && y->op != U_RELU ? 2 : 0;
+            }
+            /* (a load alone under a condition of several variables, as a pad's guard on the position: ?:, predicated; a branch made
+               winding's 256 x 64 at 96^3 14 % slower. On one variable, as a concat's on the channel, it pays: its 64 x 48 at 192^3 15 %) */
+            if (ld < 2 && (ld < 1 || nv > 1)) continue;
+            for (int e = 0; e < n; e++)
+                if (ra[e] && !rc[e]) own[e] = 2 * s + 1 + arm;
+        }
+    }
+    emit_owned(b, k, u, own, 0, ind);
+    free(ra), free(rc), free(own), free(u);
 }
 
 /* ---- CPU: tasks of MC x NB outputs; B packed KC x NB, A packed KC x 6, an AVX2 6 x 16 microkernel ---- */
