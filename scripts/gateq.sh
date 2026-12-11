@@ -1,0 +1,170 @@
+#!/bin/sh
+# scripts/gateq.sh: the gate queue. On a machine whose GPUs several agents gate on at once (forlindesk2), intgate.sh hands
+# a gate on this machine's own hosts (gpuN, cpu) to the queue instead of running it: one runner takes the queued gates
+# that ask for the same thing (options, compiler, hosts), merges their commits onto origin/main, and gates the merge once;
+# when that fails with more than one commit in it, it gates each half again (bisection) until each commit has a verdict of
+# its own. Nine gates waiting on two GPUs (each building, seeding and taking the hosts in turn while the GPUs sat idle) become
+# one gate run after another.
+#
+#   intgate.sh ARGS          (as before: queued unless a host is a pod or ssh host, or -n, or GATEQ=0 / INTGATE_DIRECT=1)
+#   scripts/gateq.sh submit ARGS   the same, directly;   scripts/gateq.sh list   the queue and the running batch
+#
+# The waiting intgate prints the queue, then the gate's own output as it runs, and exits as the gate did for its commit:
+# 0 pass, 1 fail. A commit already contained in a queued newer one is gated with it (a branch pushed twice gates once).
+# A gate whose waiters are all gone (killed, cancelled) is stopped. A merge whose tree a full gate already passed
+# (WARM.gated) passes without running. One commit alone is gated as it is (not merged); a batch is main + each commit, in
+# the order they came. Env: GATEQ (the queue's directory, default /data/nwc-gateq), GATEQ_MAX (commits in a batch, 4),
+# GATEQ_REPO (the runner's clone, GATEQ/repo; its origin is fetched for main).
+set -u
+here=$(cd "$(dirname "$0")/.." && pwd)
+Q=${GATEQ:-/data/nwc-gateq}
+MAXB=${GATEQ_MAX:-4}
+QR=${GATEQ_REPO:-$Q/repo}
+WARMG=${INTGATE_WARM:-/data/nwc-warm}.gated
+
+log() { echo "gateq $(date +%H:%M:%S): $*"; }
+
+# ---- submit ARGS: queue a gate, wait for its verdict ----
+submit() {
+    SHA= MCC=${NWC_MCC:-$HOME/.local/mcc/mcc} WORK= REPO=$here key= args=
+    OPTIND=1
+    while getopts s:m:w:W:c:p:t:j:x:M:r:nNUPh o; do
+        case $o in
+        s) SHA=$OPTARG ;; m) MCC=$OPTARG ;; w) WORK=$OPTARG ;; r) REPO=$OPTARG ;;
+        M) d=$(cd "$OPTARG" && pwd) || exit 2
+           # (the same microc revision from any checkout batches together; one with local changes only with itself)
+           if [ -z "$(git -C "$d" status --porcelain -uno 2>/dev/null)" ]; then key="$key -M rev:$(git -C "$d" rev-parse HEAD)"; else key="$key -M $d"; fi
+           args="$args -M $d" ;;
+        W|c|p|t|j|x) key="$key -$o $OPTARG" args="$args -$o $OPTARG" ;;
+        N|U|P) key="$key -$o" args="$args -$o" ;;
+        *) exit 2 ;;
+        esac
+    done
+    shift $((OPTIND - 1))
+    hosts=$*
+    [ -n "$SHA" ] && [ -n "$hosts" ] || exit 2
+    REPO=$(cd "$REPO" && pwd) || exit 2
+    case $SHA in
+    HEAD*|@*) FULL=$(git -C "$REPO" rev-parse -q --verify "$SHA^{commit}") ;;
+    *[!0-9a-f]*) git -C "$REPO" fetch -q origin "$SHA" && FULL=$(git -C "$REPO" rev-parse FETCH_HEAD) ;;
+    *) FULL=$(git -C "$REPO" rev-parse -q --verify "$SHA^{commit}" 2>/dev/null) ||
+           { git -C "$REPO" fetch -q origin "$SHA" 2>/dev/null; FULL=$(git -C "$REPO" rev-parse -q --verify "$SHA^{commit}"); } ;;
+    esac
+    [ -n "${FULL:-}" ] || { echo "intgate: no commit $SHA in $REPO" >&2; exit 2; }
+    MCC=$(readlink -f "$MCC")
+    [ -x "$MCC" ] || { echo "intgate: no mcc at $MCC" >&2; exit 2; }
+    key="-m $MCC$key :: $hosts" args="-m $MCC$args"
+    mkdir -p "$Q/req" "$Q/res" "$Q/log" || exit 2
+    id=$(date +%s)-$$
+    printf 'sha %s\nrepo %s\nkey %s\nargs %s\nhosts %s\nwork %s\n' "$FULL" "$REPO" "$key" "$args" "$hosts" "$WORK" > "$Q/req/.$id"
+    mv "$Q/req/.$id" "$Q/req/$id"
+    tp=
+    trap 'rm -f "$Q/req/$id"; [ -n "$tp" ] && kill $tp 2>/dev/null; exit 130' INT TERM HUP
+    n=$(ls "$Q/req" | wc -l)
+    log "$(echo "$FULL" | cut -c1-8) queued as $id ($((n - 1)) ahead or alongside; scripts/gateq.sh list)"
+    shown=
+    while [ ! -f "$Q/res/$id" ]; do
+        # a runner when there is none (it runs detached: one waiter going away does not stop the others' gate)
+        if ! flock -n "$Q/runner.lock" true 2>/dev/null; then :; else setsid sh "$0" run >> "$Q/log/runner.log" 2>&1 < /dev/null & fi
+        if [ -f "$Q/run/$id" ] && { read -r lg < "$Q/run/$id"; [ "$lg" != "$shown" ]; }; then
+            [ -n "$tp" ] && kill $tp 2>/dev/null
+            log "gating now: $(sed -n 2p "$Q/run/$id")"
+            tail -n +1 -f "$lg" 2>/dev/null & tp=$!
+            shown=$lg
+        fi
+        sleep 5
+    done
+    sleep 1; [ -n "$tp" ] && kill $tp 2>/dev/null
+    read -r v rest < "$Q/res/$id"
+    log "$(echo "$FULL" | cut -c1-8): $v $rest"
+    rm -f "$Q/res/$id" "$Q/run/$id"
+    [ "$v" = PASS ]
+}
+
+# ---- run: the runner (one at a time): batches until the queue is empty ----
+field() { sed -n "s/^$1 //p" "$Q/req/$2" 2>/dev/null; }
+verdict() {   # ID PASS|FAIL NOTE
+    [ -f "$Q/req/$1" ] || return 0
+    echo "$2 $3" > "$Q/res/.$1" && mv "$Q/res/.$1" "$Q/res/$1"
+    rm -f "$Q/req/$1"
+}
+alive() { for i in "$@"; do [ -f "$Q/req/$i" ] && return 0; done; return 1; }
+gate() {   # ID...: gate them as one, bisecting a failure
+    set -- $(for i in "$@"; do [ -f "$Q/req/$i" ] && echo "$i"; done)
+    [ $# -gt 0 ] || return 0
+    k=$(field key "$1") a=$(field args "$1") h=$(field hosts "$1") w=$(field work "$1")
+    git -C "$QR" fetch -q origin main || { log "fetch of main failed"; for i in "$@"; do verdict "$i" FAIL "the gate queue could not fetch origin/main"; done; return; }
+    base=$(git -C "$QR" rev-parse FETCH_HEAD)
+    for i in "$@"; do git -C "$QR" fetch -q "$(field repo "$i")" "$(field sha "$i")" || verdict "$i" FAIL "the gate queue could not fetch $(field sha "$i") from $(field repo "$i")"; done
+    set -- $(for i in "$@"; do [ -f "$Q/req/$i" ] && echo "$i"; done)
+    [ $# -gt 0 ] || return 0
+    git -C "$QR" reset -q --hard && git -C "$QR" clean -qfdx
+    if [ $# = 1 ]; then
+        M=$(field sha "$1") what="$(echo "$M" | cut -c1-8) alone"
+        git -C "$QR" checkout -q --detach "$M"
+    else
+        git -C "$QR" checkout -q --detach "$base"
+        set -- $(for i in "$@"; do
+            s=$(field sha "$i")
+            if git -C "$QR" -c user.name=gateq -c user.email=gateq@localhost merge -q --no-edit "$s" > /dev/null 2>&1; then echo "$i"
+            else git -C "$QR" merge --abort 2>/dev/null; git -C "$QR" reset -q --hard
+                 verdict "$i" FAIL "does not merge with origin/main and the commits queued before it: merge origin/main and gate again" >&2; fi
+        done)
+        [ $# -gt 0 ] || return 0
+        M=$(git -C "$QR" rev-parse HEAD)
+        what="main $(echo "$base" | cut -c1-8)"; for i in "$@"; do what="$what + $(field sha "$i" | cut -c1-8)"; done
+    fi
+    if grep -q "^$(git -C "$QR" rev-parse "$M^{tree}") " "$WARMG" 2>/dev/null; then
+        log "$what: its tree passed a full gate already"
+        for i in "$@"; do verdict "$i" PASS "(as $what: this tree passed a full gate already)"; done; return
+    fi
+    b=$(date +%m%d%H%M%S)-$$ lg=$Q/log/batch-$(date +%m%d%H%M%S)-$(echo "$M" | cut -c1-8).log
+    [ $# = 1 ] && [ -n "$w" ] && wa="-w $w" || wa=
+    for i in "$@"; do printf '%s\n%s\n' "$lg" "$what" > "$Q/run/$i"; done
+    log "gate $what ($*): $lg"
+    INTGATE_DIRECT=1 setsid sh "$QR/scripts/intgate.sh" -s "$M" -r "$QR" $a $wa $h > "$lg" 2>&1 < /dev/null &
+    p=$!
+    while kill -0 $p 2>/dev/null; do
+        if ! alive "$@"; then log "every waiter of $what is gone: gate stopped"; kill -TERM -$p 2>/dev/null; fi
+        sleep 10
+    done
+    wait $p; rc=$?
+    for i in "$@"; do rm -f "$Q/run/$i"; done
+    log "$what: exit $rc"
+    if [ $rc = 0 ]; then for i in "$@"; do verdict "$i" PASS "(as $what)"; done
+    elif [ $# = 1 ]; then verdict "$1" FAIL "(as $what; $lg)"
+    else
+        # bisect: each half alone (a commit the other half needs fails with it again, and is then gated alone)
+        n=$(($# / 2)) l= r= c=0
+        for i in "$@"; do c=$((c + 1)); [ $c -le $n ] && l="$l $i" || r="$r $i"; done
+        log "$what failed: gating the halves"
+        gate $l
+        gate $r
+    fi
+}
+run() {
+    mkdir -p "$Q/req" "$Q/res" "$Q/log" "$Q/run"
+    exec 9> "$Q/runner.lock"
+    flock -n 9 || exit 0
+    [ -d "$QR/.git" ] || git clone -q "${NWC_REPO:-https://github.com/SuperOptimizer/nwc}" "$QR" || { log "no clone at $QR"; exit 1; }
+    log "runner $$"
+    while :; do
+        first=$(ls "$Q/req" | sort | head -1)
+        [ -n "$first" ] || break
+        k=$(field key "$first")
+        ids=$(for i in $(ls "$Q/req" | sort); do [ "$(field key "$i")" = "$k" ] && echo "$i"; done | head -n "$MAXB")
+        gate $ids
+    done
+    log "runner $$: queue empty"
+}
+
+list() {
+    for i in $(ls "$Q/req" 2>/dev/null | sort); do
+        s=$(field sha "$i" | cut -c1-8)
+        st=queued; [ -f "$Q/run/$i" ] && st="gating ($(sed -n 2p "$Q/run/$i"))"
+        echo "$i $s $st :: $(field key "$i")"
+    done
+}
+
+cmd=${1:-}; [ $# -gt 0 ] && shift
+case $cmd in submit) submit "$@" ;; run) run ;; list) list ;; *) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2 ;; esac

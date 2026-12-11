@@ -31,6 +31,7 @@
 #   -x SEL   jobs left out, named the same way (e.g. -x smoke:dinovol_vit when no host has the GPU memory; the summary says so)
 #   -M DIR   a built microc checkout: its make test as a job (on the cpu host)
 #   -r REPO  the nwc repository the commit comes from (default this checkout)
+#   -P       no pre-flight (lint and the quick CPU suite on the local build, before any job: scripts/precheck.sh's checks)
 #   -n       print the plan (jobs, costs, the longest-first assignment) and stop;  -N  do not update WARM;  -U  update it even
 #            when the gate failed (its kernels are as good; a tuned net that failed may leave a bad pick: rerun it -t)
 # Jobs (scripts/intgate-host.sh): mode:def mode:fp8 mode:mx4 mode:go (the GPU suite, NWC_TEST_REQUIRE_GPU=1: any skip but an
@@ -45,12 +46,17 @@
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 usage() { sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2; }
+# (a gate on this machine's own hosts goes through the gate queue, scripts/gateq.sh: one gate at a time, queued commits
+# merged into one run; GATEQ=0 or INTGATE_DIRECT=1: not)
+if [ "${INTGATE_DIRECT:-0}" != 1 ] && [ "${GATEQ:-}" != 0 ] && [ -w "$(dirname "${GATEQ:-/data/nwc-gateq}")" ]; then
+    case " $* " in *" pod:"*|*" ssh:"*|*" -n "*|*" -h "*) ;; *) exec sh "$here/scripts/gateq.sh" submit "$@" ;; esac
+fi
 SHA= MCC=${NWC_MCC:-$HOME/.local/mcc/mcc} WORK= WARM=${INTGATE_WARM:-/data/nwc-warm} COSTS=$here/scripts/intgate-costs.txt PREV=
-TUNED=${INTGATE_TUNED:-} SEL=all EXCL= MICROC= REPO=$here DRY=0 UPDATE=1 PODS=${PODS:-/data/nwc-pods}
-while getopts s:m:w:W:c:p:t:j:x:M:r:nNUh o; do
+TUNED=${INTGATE_TUNED:-} SEL=all EXCL= MICROC= REPO=$here DRY=0 UPDATE=1 PODS=${PODS:-/data/nwc-pods} PRE=1
+while getopts s:m:w:W:c:p:t:j:x:M:r:nNUPh o; do
     case $o in
     s) SHA=$OPTARG ;; m) MCC=$OPTARG ;; w) WORK=$OPTARG ;; W) WARM=$OPTARG ;; c) COSTS=$OPTARG ;; p) PREV=$OPTARG ;;
-    t) TUNED=$OPTARG ;; j) SEL=$OPTARG ;; x) EXCL=$OPTARG ;; M) MICROC=$OPTARG ;; r) REPO=$OPTARG ;; n) DRY=1 ;; N) UPDATE=0 ;; U) UPDATE=2 ;; *) usage ;;
+    t) TUNED=$OPTARG ;; j) SEL=$OPTARG ;; x) EXCL=$OPTARG ;; M) MICROC=$OPTARG ;; r) REPO=$OPTARG ;; n) DRY=1 ;; N) UPDATE=0 ;; U) UPDATE=2 ;; P) PRE=0 ;; *) usage ;;
     esac
 done
 shift $((OPTIND - 1))
@@ -224,6 +230,20 @@ if [ -n "$LOCALS" ]; then
     out=$(cd "$WORK/src" && make -s -j"$(nproc)" MCC="$MCC" all examples 2>&1); rc=$?
     t2=$(date +%s); tline "build nwc+examples (local)" local "$t1" "$t2" $rc ""
     [ $rc = 0 ] || { printf '%s\n' "$out" | grep -i -m5 error; echo "intgate: local build failed"; exit 1; }
+    # pre-flight (scripts/precheck.sh's checks, -P: not): lint and the quick CPU suite on the built tree before any job runs
+    # or anything ships - a new warning failed 5 of 16 gates' cpu jobs an hour in
+    if [ $PRE = 1 ]; then
+        (cd "$WORK/src" && MCC=$MCC LINT_J=16 sh scripts/lint.sh) > "$WORK/lint.log" 2>&1; rc=$?
+        t3=$(date +%s); tline "pre-flight lint" local "$t2" "$t3" $rc ""
+        [ $rc = 0 ] || { grep -E -m10 'warning:|error:' "$WORK/lint.log"; echo "intgate: pre-flight lint failed ($WORK/lint.log)"; exit 1; }
+        r=$(cd "$WORK/src" && MCUDA_BACKEND=cpu NWC_BACKEND=cpu NWC_TUNE=0 NWC_SEARCH=0 NWC_CACHE=$WORK/cache NWC_MCC=$MCC build/nwc test --quick 2>&1 |
+            tee "$WORK/quick.log" | grep -E '^[0-9]+ tests:' | tail -1)
+        t4=$(date +%s)
+        case $r in *" 0 failed"*) tline "pre-flight cpu quick" local "$t3" "$t4" 0 "$r" ;;
+        *) tline "pre-flight cpu quick" local "$t3" "$t4" 1 "${r:-no summary}"; grep -E '^failed:' "$WORK/quick.log" | head -3
+           echo "intgate: pre-flight cpu quick failed: ${r:-no summary} ($WORK/quick.log)"; exit 1 ;;
+        esac
+    fi
 fi
 
 # ---- the queue: a host takes the longest job it can run ----
@@ -238,7 +258,7 @@ pop() {   # HOST MEM: the next job for it, removed from the queue (none: nothing
         done < "$WORK/queue"
     ) 8> "$WORK/queue.lock"
 }
-WAITS="RUNHOST=$(hostname) LOCKWAIT=${LOCKWAIT:-3600} JOBWAIT=${JOBWAIT:-120}"
+WAITS="RUNHOST=$(hostname) LOCKWAIT=${LOCKWAIT:-3600} JOBWAIT=${JOBWAIT:-${LOCKWAIT:-3600}}"
 henv() {   # HOST: the environment of intgate-host.sh there
     case $(kind "$1") in
     local)
@@ -323,11 +343,27 @@ rprep() {
     fi
     rsh "$h" "touch $d/cache/.seeded"
 }
+hasjob() {   # HOST: does the queue hold a job it could run (its memory unknown yet: any GPU job)
+    while read -r c gb j; do canrun "$1" 0 "$gb" "$j" && return 0; done < "$WORK/queue"
+    return 1
+}
 worker() {   # HOST: prep, then jobs until the queue has none for it
     h=$1
     t0=$(date +%s)
-    if [ "$(kind "$h")" = local ]; then mkdir -p "$WORK/h/$h"; r=$(NOBUILD=1 hrun "$h" prep 2>&1 | tail -1)
-    else r=$(rprep "$h" >/dev/null 2>&1 && hrun "$h" prep 2>&1 | tail -1); fi
+    # (in the background, given up once the queue holds nothing this host could run: a GPU host waiting up to an hour for
+    # another run to release it kept a gate open after the other hosts had run every job)
+    pf=$WORK/prep-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)
+    if [ "$(kind "$h")" = local ]; then mkdir -p "$WORK/h/$h"; (NOBUILD=1 hrun "$h" prep > "$pf" 2>&1) &
+    else (rprep "$h" >/dev/null 2>&1 && hrun "$h" prep > "$pf" 2>&1) & fi
+    pp=$!
+    while kill -0 $pp 2>/dev/null; do
+        if ! hasjob "$h"; then
+            pkill -TERM -P $pp 2>/dev/null; kill -TERM $pp 2>/dev/null
+            tline "prep" "$h" "$t0" "$(date +%s)" 0 "given up: no job left for it"; return
+        fi
+        sleep 5
+    done
+    r=$(tail -1 "$pf" 2>/dev/null)
     t1=$(date +%s)
     case $r in "RESULT OK"*) tline "prep" "$h" "$t0" "$t1" 0 "${r#RESULT OK }" ;;
     *) tline "prep" "$h" "$t0" "$t1" 1 "${r:-no answer}"; echo "prep|$h|FAIL|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"; return ;; esac
@@ -372,6 +408,8 @@ tline gate all "$T0" "$T1" "$(grep -c '|FAIL|' "$WORK/results")" "$left jobs no 
 } > "$WORK/summary.txt"
 cat "$WORK/summary.txt"
 ok=0; [ "$(grep -c '|FAIL|' "$WORK/results")" = 0 ] && [ "$left" = 0 ] && ok=1
+# a passing full run's tree, for warmmain.sh (what a gate covered needs no second one)
+[ $ok = 1 ] && [ "$SEL" = all ] && [ -d "$(dirname "$WARM")" ] && echo "$(git -C "$REPO" rev-parse "$FULL^{tree}") $FULL $RUNID" >> "$WARM.gated"
 
 # the measured times, for the next run's order (appended: the newest line of a job counts)
 if [ -d "$(dirname "$WARM")" ]; then
