@@ -10,7 +10,7 @@
 # glibc, -shared links -nostdlib, .cu as is; cuda/ and linux-x64/ beside it are the install's), build-glibc/nwc and the
 # targets. Run with NWC_MCC=NWC/mccg-dir/mcc and a cache of its own (the CPU .so files differ from a static build's).
 set -e
-M=$1/mcc; U=$2; N=${3:-$PWD}
+MD=$1 M=$1/mcc; U=$2; N=${3:-$PWD}
 G=$U/libc/glibc/include
 [ -x "$M" ] && [ -d "$G" ] || { echo "usage: csbuild.sh MCCDIR MICROC [NWC [TARGET...]]" >&2; exit 2; }
 shift 2; [ $# -gt 0 ] && shift
@@ -22,8 +22,8 @@ rm -f $N/.mkcuda-glibc.sh
 cd $N
 H=$N/cs-hw/cudahw
 mkdir -p mccg-dir build-glibc
-ln -sfn $1/cuda mccg-dir/cuda
-ln -sfn $1/linux-x64 mccg-dir/linux-x64
+ln -sfn $MD/cuda mccg-dir/cuda
+ln -sfn $MD/linux-x64 mccg-dir/linux-x64
 cat > mccg-dir/mcc <<EOM
 #!/bin/sh
 case " \$* " in *" -shared "*) exec $M "\$@" -nostdlib ;; *.cu" "*) exec $M "\$@" ;; esac
