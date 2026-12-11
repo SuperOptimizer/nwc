@@ -188,7 +188,12 @@ gate() {   # ID...: gate them as one, bisecting a failure
     [ $# = 1 ] && [ -n "$w" ] && wa="-w $w" || wa=
     for i in "$@"; do printf '%s\n%s\n' "$lg" "$what" > "$Q/run/$i"; done
     log "gate $what ($*): $lg"
-    INTGATE_DIRECT=1 GATEQ_OWNER=$RES setsid sh "$QR/scripts/intgate.sh" -s "$M" -r "$QR" $a $wa $h > "$lg" 2>&1 < /dev/null &
+    # (the gate's own scripts are main's, not the tested tree's: a commit gated alone that predates a gate change ran its old
+    # intgate-host.sh, which waited an hour for gpu0's old lock - held by the queue since 777dcdf - f13b10e's, after 4 h queued)
+    G=$Q/gatescripts
+    rm -rf "$G.new" && mkdir -p "$G.new" && git -C "$QR" archive "$base" scripts | tar -x -C "$G.new" && rm -rf "$G" && mv "$G.new" "$G" ||
+        { log "could not take main's gate scripts"; G=$QR; }
+    INTGATE_DIRECT=1 GATEQ_OWNER=$RES setsid sh "$G/scripts/intgate.sh" -s "$M" -r "$QR" $a $wa $h > "$lg" 2>&1 < /dev/null &
     p=$!
     while kill -0 $p 2>/dev/null; do
         if ! alive "$@"; then log "every waiter of $what is gone: gate stopped"; kill -TERM -$p 2>/dev/null; fi
