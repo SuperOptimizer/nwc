@@ -156,6 +156,7 @@ void nt_step_end(void)
         for (int i = 0; i < nwc_cur.nas; i++) {
             nt_node *p = nwc_cur.as[i].p;
             memcpy(p->val, roots[nwc_cur.nout + i]->val, (size_t)nwc_numel(p) * sizeof(double));
+            p->pinit = 0;
             nwc_param_dirty_val(p);
         }
     }
@@ -221,11 +222,13 @@ void nt_param_set(nt p, const float *data)
 {
     if (p->op != OP_PARAM) nwc_fail("nt_param_set: not a parameter");
     for (int64_t i = 0, n = nwc_numel(p); i < n; i++) p->val[i] = data[i];
+    p->pinit = 0;
     nwc_param_dirty_val(p);
 }
 void nt_param_get(nt p, float *data)
 {
     if (p->op != OP_PARAM) nwc_fail("nt_param_get: not a parameter");
+    nwc_param_fill(p);
     nwc_sync_val(p);
     for (int64_t i = 0, n = nwc_numel(p); i < n; i++) data[i] = (float)p->val[i];
 }
@@ -252,9 +255,12 @@ nt nt_rand(int rank, const int64_t *shape, uint64_t seed)
 
 /* host initialisers: counter-based, so the values do not depend on the order parameters are made in */
 static double unif(uint64_t seed, uint64_t i) { return (double)(nwc_hash(seed, i) >> 11) * 0x1p-53; }
+/* An initialisation is made when the value is first read (nwc_param_fill: the upload, nt_param_get, the reference), not here:
+   a checkpoint loaded over it (nt_param_set) makes it moot - winding's 125M parameters drew 1.4 s of normals on 32 cores at every
+   start, all overwritten by the checkpoint */
 void nt_init_uniform(nt p, double lo, double hi, uint64_t seed)
 {
-    for (int64_t i = 0, n = nwc_numel(p); i < n; i++) p->val[i] = lo + (hi - lo) * unif(seed, (uint64_t)i);
+    p->pinit = 2, p->pin_a = lo, p->pin_b = hi, p->pin_seed = seed;
     nwc_param_dirty_val(p);
 }
 /* (each value its own counters: the same values whatever the split; across the cores, a 142M-parameter net's init was
@@ -270,9 +276,22 @@ static void init_normal_range(void *c, int64_t lo, int64_t hi)
 }
 void nt_init_normal(nt p, double std, uint64_t seed)
 {
-    struct init_normal a = {p->val, std, seed};
-    nwc_pfor(nwc_numel(p), 1 << 16, init_normal_range, &a);
+    p->pinit = 1, p->pin_a = std, p->pin_seed = seed;
     nwc_param_dirty_val(p);
+}
+void nwc_param_fill(nt_node *p)
+{
+    if (!p->pinit) return;
+    if (p->pinit == 1) {
+        struct init_normal a = {p->val, p->pin_a, p->pin_seed};
+        nwc_pfor(nwc_numel(p), 1 << 16, init_normal_range, &a);
+    } else
+        for (int64_t i = 0, n = nwc_numel(p); i < n; i++) p->val[i] = p->pin_a + (p->pin_b - p->pin_a) * unif(p->pin_seed, (uint64_t)i);
+    p->pinit = 0;
+}
+void nwc_param_fill_all(void)
+{
+    for (nt_node *p = persist; p; p = p->pnext) nwc_param_fill(p);
 }
 void nt_init_he(nt p, int64_t fan_in, uint64_t seed) { nt_init_normal(p, sqrt(2.0 / (double)fan_in), seed); }
 

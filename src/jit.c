@@ -372,7 +372,10 @@ static float *host_copy(nt_node *p)
     if (!p->hbuf && !(p->hbuf = malloc(pbytes(p) ? pbytes(p) : 4))) nwc_fail("out of memory");
     if (!(p->fresh & NWC_F_H)) {
         if (p->fresh & NWC_F_D) ck(cudaMemcpy(p->hbuf, p->dbuf, pbytes(p), cudaMemcpyDeviceToHost), "parameter download");
-        else for (int64_t i = 0; i < n; i++) p->hbuf[i] = (float)p->val[i];
+        else {
+            nwc_param_fill(p);
+            for (int64_t i = 0; i < n; i++) p->hbuf[i] = (float)p->val[i];
+        }
         p->fresh |= NWC_F_H;
     }
     return p->hbuf;
