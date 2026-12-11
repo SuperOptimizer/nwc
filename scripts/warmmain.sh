@@ -16,6 +16,12 @@ if [ -f $P ] && read opg osha < $P && [ -n "$opg" ] && kill -0 -"$opg" 2>/dev/nu
         echo "warmmain: $osha (already containing $sha) is running; nothing to do"; exit 0
     fi
     echo "warmmain: replacing the run for $osha"; kill -TERM -"$opg" 2>/dev/null || :
+    # its host jobs (testmodes, nwc test) run in process groups of their own and would hold the GPU locks: stop them too
+    o8=$(echo "$osha" | cut -c1-8)
+    me=$(ps -o pgid= -p $$ | tr -d ' ')
+    for g in $(ps -eo pgid=,args= | awk -v d="/data/intgate-$o8-" -v me="$me" '$1 != me && index($0, d) { print $1 }' | sort -u); do
+        kill -TERM -"$g" 2>/dev/null || :
+    done
 fi
 # in a session of its own, so that stopping it stops only the gate and not whatever started it
 exec setsid -w sh -c 'echo "$$ $2" > "$1"; exec sh "$3/scripts/intgate.sh" -s "$2" -m "$4" -U -x smoke:dinovol_vit gpu0 gpu1 cpu' \

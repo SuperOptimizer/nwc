@@ -147,7 +147,7 @@ typedef struct {
        [1] Sq, [2] Sk, [3] D, [4] Dv, [5] causal, [6] window radius + 1, [7] 1 backward, [8] the fp8 kernel; at[] the operands'
        expressions at v0 the batch entry, v1 query i, v2 key j, v3 q / k column d, v4 v column e: at[0] q(v0, v1, v3),
        [1] k(v0, v2, v3), [2] v(v0, v2, v4), [3] mask(v0, v1, v2) or -1, backward [4] o(v0, v1, v4), [5] its log-sum-exp
-       (v0, v1), [6] dO(v0, v1, v4), [7] rowsum(dO o)(v0, v1) or -1 (nwc_attn_fa2); the kernel's tasks: shape[0] (rank 1) */
+       (v0, v1), [6] dO(v0, v1, v4), [7] rowsum(dO o)(v0, v1) or -1 (nwc_attn_fa2: the q and atomic modes); the kernel's tasks: shape[0] (rank 1) */
     int at[8];
     /* roofline accounting (lower.c, at lowering): DRAM bytes (every slot the kernel reads or writes, once, by dtype), multiply-adds,
        and whether a conv runs on the bf16 tensor cores */
@@ -191,7 +191,7 @@ typedef struct glaunch {
     size_t zbytes;
     const char *fname;       /* a kernel to run after it on the same buffers (conv_cu.c stats_fin, emit.c emit_cu_gemm_fin), or null */
     unsigned fgrid[3], fblock[3];   /* its launch shape */
-    const char *pname;       /* a kernel to run before it on the same buffers (emit.c emit_cu_gemm_pre), or null */
+    const char *pname;       /* a kernel to run before it (after the clearing) on the same buffers (emit.c emit_cu_gemm_pre, attn_cu.c attn_prep), or null */
     unsigned pgrid[3], pblock[3];
 } glaunch;
 /* plan.c: a copy between the arena and host memory before kernel `at` (dir 0 down, 1 up) */
@@ -300,7 +300,10 @@ int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weigh
 int nwc_attn_tc(const kern *);                                  /* 0: the scalar kernel of emit.c */
 int nwc_attn_simt(const kern *);                                /* the f32 tiled forward (attn_cu.c) */
 int nwc_attn_fa2(int64_t D, int64_t Dv);                       /* the backward with rowsum(dO o) an input, dq by atomics */
-int nwc_attn_zero(const kern *);                                /* its output zeroed before it */
+int nwc_attn_zero(const kern *);                                /* its mode: 2 float atomics (its output zeroed before it), 3 fixed point */
+int nwc_attn_fixed(const kern *);                               /* the backward v3: k<i>_p, k<i>, k<i>_f on k->part (attn_cu.c emit_bwd3) */
+size_t nwc_attn_part_bytes(const kern *, size_t *zb);           /* its scratch bytes, the first zb of them cleared */
+void nwc_attn_prep_grid(const kern *, unsigned g[3]);           /* k<i>_p's grid (256 threads a block) */
 int nwc_attn_f8(const kern *);                                  /* the fp8 forward kernel */
 char *nwc_emit_cu_attn(const jprog *, int ki);
 void nwc_attn_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem);
