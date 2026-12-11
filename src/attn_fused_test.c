@@ -83,6 +83,7 @@ static const acase cases[] = {
     {"wind48", 1, 3, 131, 131, 48, 48, 0, 0, 0, 1.5},   /* (winding's head dims: the encoder's 48, the decoder's 32) */
     {"wind32", 2, 2, 97, 213, 32, 32, 0, 0, 0, 1.5},
     {"causal48", 1, 2, 150, 150, 48, 48, 1, 1, 0, 1.5},
+    {"head128", 1, 2, 140, 150, 128, 128, 0, 0, 0, 1.5},   /* (primus' head dim: the backward's tiles within shared memory) */
 };
 enum { NCASE = sizeof cases / sizeof *cases };
 

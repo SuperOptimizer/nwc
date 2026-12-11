@@ -127,6 +127,14 @@ static void plan(const kern *k, aplan *c)
            8.9, 64 single 14.3 / 13.2; RTX 5060 Ti 128 double 29.6 / 25.0, 64 single 28.0 / 24.9, 64 double 41.9 / 35.6.
            64 keys a block: twice the blocks adding to every query's dq) */
         c->smem = (size_t)b3_smem(c, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        /* (within the device's shared memory a block: the double buffers first, then the key tile - primus' head dim
+           128 at 128 keys wanted 110 KB, sm_120 gives 99; 64 keys single-buffered is 78 KB) */
+        while (c->smem > (size_t)nwc_gpu_smem() && (c->DB || c->BK > 64)) {
+            if (c->DB) c->DB = 0;
+            else c->BK = 64, c->NW = 4, c->DB = !(ed && !strcmp(ed, "0"));
+            if (c->BK == 64 && c->DB && (size_t)b3_smem(c, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) > (size_t)nwc_gpu_smem()) c->DB = 0;
+            c->smem = (size_t)b3_smem(c, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        }
     } else if (c->bwd && k->at[7] >= 0) {
         c->fa2 = attn_bmode() == 2 ? 2 : 1;
         if (c->fa2 == 2) c->smem += 64 * 72 * 2 + 64 * 4;   /* (dS of a tile, keys x queries, for dq) */
