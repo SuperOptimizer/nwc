@@ -805,7 +805,9 @@ static void cl_fast(const jprog *p, kern *k)
         int ok = 1;
         const int64_t i0 = ieval(x, x->x[ld].b, var, &ok);
         var[d] = 1;
-        if (ok && ieval(x, x->x[ld].b, var, &ok) - i0 == 1 && ok) {
+        const int64_t i1 = ieval(x, x->x[ld].b, var, &ok);
+        if (getenv("NWC_CL_FAST_LOG")) fprintf(stderr, "cl_fast: d %d shape %lld ok %d step %lld ty %d k %d\n", d, (long long)k->shape[d], ok, (long long)(i1 - i0), x->x[x->x[ld].b].ty, x->x[x->x[ld].b].k);
+        if (ok && i1 - i0 == 1) {
             k->fast = d + 1, k->fastf = 8;
             return;
         }
