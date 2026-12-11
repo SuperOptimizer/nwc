@@ -3144,7 +3144,9 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     char pstor[160];
     snprintf(pstor, sizeof pstor, "            b%d[%lldll + (bz %%%% %d) * %lldll + t%%d] = %%s;\n", k->part - 1,
              (long long)gemm_ct(k), c->split, (long long)p->slot[k->out].numel);
-    const char *stor = dsplit ? pstor : c->split > 1 ? "            atomicAdd(&b%d[t%d], %s);\n" : "            b%d[t%d] = %s;\n";
+    const int obf = (int)p->slot[k->out].dt == ST_BF16;   /* (lower.c gemm_bf16_store, NWC_BF16_STORE_MLP: rounded as a map's store) */
+    if (obf && !dsplit && c->split > 1) nwc_fail("GEMM kernel %d: a bf16 output split without partials", ki);
+    const char *stor = dsplit ? pstor : c->split > 1 ? "            atomicAdd(&b%d[t%d], %s);\n" : obf ? "            b%d[t%d] = nwc_stbf(%s);\n" : "            b%d[t%d] = %s;\n";
     if (c->prec == GP_F32) {
         const int TM = c->tm, TN = c->tn, RY = BM / TM, RX = BN / TN, NT = RY * RX;
         sb(b, "    __shared__ __align__(16) float As[%d][%d];\n    __shared__ __align__(16) float Bs[%d][%d];\n", BK, BM + 4, BK, BN + 4);
@@ -3392,7 +3394,7 @@ static void emit_cu_gemm_fin(sbuf *b, const jprog *p, int ki, const gcfg *c, con
        (long long)p->slot[k->out].numel, k->gout);
     sb(b, "    {\n        const int64_t v1 = w1, v2 = w2;\n");
     emit_sub(b, k, k->gout, 8);
-    sb(b, "        b%d[t%d] = a;\n    }\n}\n", k->out, k->gout);
+    sb(b, (int)p->slot[k->out].dt == ST_BF16 ? "        b%d[t%d] = nwc_stbf(a);\n    }\n}\n" : "        b%d[t%d] = a;\n    }\n}\n", k->out, k->gout);
 }
 int nwc_gemm_fin(const kern *k, const gcfg *c) { return c->split > 1 && k->part; }
 /* NWC_PERFLINT: a built GEMM's slower paths, as emit_cu_gemm_main takes them under its schedule */

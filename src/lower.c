@@ -2352,23 +2352,55 @@ static int gemm_bf16_reader(const lw *L, const int *mat, const nt_node *t, int d
     }
     return ok && nu == L->g.users[t->lix - 1] && nu > 0;
 }
+/* NWC_BF16_STORE_MLP (lossy, an A/B): 1: a GEMM's own output (winding's fc1, its bias in the epilogue: 3.8 GB stashed f32 at
+   192^3) stored bf16 when only maps, views, slices and GEMMs read it (each load decodes it, nwc_ldbf); 2: also a GEMM's
+   elementwise successor (the residual stream's adds) */
+static int map_reader(const lw *L, const int *mat, const nt_node *t, int depth)
+{
+    int nu = 0, ok = 1;
+    for (int j = t->lix; ok && j < L->g.n; j++) {
+        const nt_node *u = L->g.list[j];
+        for (int k = 0; ok && k < u->nin; k++) {
+            if (u->in[k] != t) continue;
+            nu++;
+            if (u->op == OP_RESHAPE || u->op == OP_PERMUTE || u->op == OP_SLICE)
+                ok = depth < 4 && (mat[j] ? !is_kernel_op(u) : L->slot[j] < 0 && map_reader(L, mat, u, depth + 1));
+            else ok = (is_elem(u->op) && !is_kernel_op(u)) || u->op == OP_MATMUL;
+        }
+    }
+    return ok && nu == L->g.users[t->lix - 1] && nu > 0;
+}
+static int after_gemm(const nt_node *t)
+{
+    for (int k = 0; k < t->nin; k++)
+        if (t->in[k]->op == OP_MATMUL) return 1;
+    return 0;
+}
 int nwc_gemm_bf16_last;   /* (the last lowering's tensors stored so: tests) */
 static void gemm_bf16_store(lw *L, const int *mat, int nr, nt_node *const *roots)
 {
     jprog *p = L->p;
     nwc_gemm_bf16_last = 0;
-    const char *e = getenv("NWC_GEMM_BF16_STORE"), *gm = getenv("NWC_GEMM");
-    if (p->backend != BK_GPU || (e && !strcmp(e, "0")) || !gm || strcmp(gm, "bf16")) return;
+    const char *e = getenv("NWC_GEMM_BF16_STORE"), *gm = getenv("NWC_GEMM"), *em = getenv("NWC_BF16_STORE_MLP");
+    const int on = !e || strcmp(e, "0"), mlp = em ? atoi(em) : 0;
+    if (p->backend != BK_GPU || !(on || mlp) || !gm || strcmp(gm, "bf16")) return;
     for (int i = 0; i < L->g.n; i++) {
         nt_node *t = L->g.list[i];
         const int s = L->slot[i];
-        if (s < 0 || !mat[i] || is_leaf(t) || is_kernel_op(t) || !is_elem(t->op) || t->dt != NT_F32 || p->slot[s].kind != SB_TEMP || p->slot[s].cl ||
+        const int mm = mlp && t->op == OP_MATMUL && !mm_tiny(t) && !t->a[0];   /* (a GEMM's own output: fc1's, its bias in the epilogue) */
+        if (s < 0 || !mat[i] || is_leaf(t) || (!mm && (is_kernel_op(t) || !is_elem(t->op))) || t->dt != NT_F32 || p->slot[s].kind != SB_TEMP || p->slot[s].cl ||
             p->slot[s].dt != NT_F32 || L->ep[i] || L->absorb[i] || L->stat_of[i] >= 0 || L->m2_of[i] >= 0 || L->qsum[i] >= 0 ||
             (L->bfm && L->bfm[i]) || (L->fq && L->fq[i]) || (L->sq && L->sq[i]))
             continue;
         int root = 0;
         for (int r = 0; r < nr; r++) root |= roots[r] == t;
-        if (root || !gemm_bf16_reader(L, mat, t, 0)) continue;
+        if (root) continue;
+        if (!(on && gemm_bf16_reader(L, mat, t, 0))) {
+            if (!(mlp && (mm || (mlp > 1 && after_gemm(t))) && map_reader(L, mat, t, 0))) continue;
+            p->slot[s].dt = (nt_dtype)ST_BF16, nwc_gemm_bf16_last++;
+            nwc_remark("lower", 3, p, -1, t, "storage", -1, "(NWC_BF16_STORE_MLP=1: an A/B)", "stored bf16 (lossy): a GEMM's elementwise successor");
+            continue;
+        }
         p->slot[s].dt = (nt_dtype)ST_BF16, nwc_gemm_bf16_last++;
         nwc_remark("lower", 3, p, -1, t, "storage", -1, "(NWC_GEMM_BF16_STORE, the default; =0 off)", "stored bf16: read only by bf16 GEMMs, which round it so");
     }
@@ -3278,7 +3310,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
                 k->part = new_slot(p, NT_F32, (int64_t)(nwc_attn_part_bytes(k, nullptr) / 4)) + 1;
                 continue;
             }
-            if (k->kind == K_GEMM && p->slot[k->out].dt == NT_F32) {   /* split-K's partials (emit.c gemm_finish) */
+            if (k->kind == K_GEMM && (p->slot[k->out].dt == NT_F32 || (int)p->slot[k->out].dt == ST_BF16)) {   /* split-K's partials (emit.c gemm_finish; a bf16 output rounds there) */
                 const int64_t n = nwc_gemm_part_floats(p, k);
                 if (n) k->part = new_slot(p, NT_F32, n) + 1;
                 continue;
