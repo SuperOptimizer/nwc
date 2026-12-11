@@ -133,6 +133,10 @@ static int test_attn_fused(void)
                 float *o2 = malloc(sizeof(float) * (size_t)size_of(c));
                 const int64_t n = run(c, BK_GPU, 1, o2);
                 if (memcmp(o, o2, sizeof(float) * (size_t)n)) printf("  %-8s gpu bf16 not bit-identical across runs FAIL\n", c->name), bad = 1;
+                setenv("NWC_ATTN_FA2", "1", 1);   /* (the backward v3: fixed-point dq; not the default yet) */
+                run(c, BK_GPU, 1, o2);
+                bad |= cmp("gpu bf16 v3", c, ref, o2, 3e-2);
+                unsetenv("NWC_ATTN_FA2");
                 free(o2);
             }
             setenv("NWC_ACT", "fp8", 1);
