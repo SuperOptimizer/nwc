@@ -103,6 +103,49 @@ static int test_conv_direct(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends wit
     return r;
 }
 NWC_TEST(conv_direct);
+/* a strided conv (stride 2 along z and x, 1 along y) in inference on a conv's channels-last output, its space-to-depth phase-major
+   (NWC_S2D_QMAJOR=1): staged as that buffer at each phase's positions, 4 channels a load (conv_cu.c cl_src); against the reference */
+extern _Atomic int nwc_s2d_plain_n;
+static int test_conv_s2d_plain(void)
+{
+    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    const int64_t xs[5] = {1, 8, 11, 9, 13}, w0s[5] = {32, 8, 3, 3, 3}, w1s[5] = {48, 32, 3, 3, 3};
+    const int64_t nx = 8 * 11 * 9 * 13, n0 = 32 * 8 * 27, n1 = 48 * 32 * 27, ny = 48 * 6 * 9 * 7;
+    float *x = malloc(sizeof *x * nx), *w0 = malloc(sizeof *w0 * n0), *w1 = malloc(sizeof *w1 * n1), *o[2];
+    for (int64_t i = 0; i < nx; i++) x[i] = (float)(i * 37 % 17 - 8) / 8;
+    for (int64_t i = 0; i < n0; i++) w0[i] = nwc_wgrid(i * 13 % 11 - 5);
+    for (int64_t i = 0; i < n1; i++) w1[i] = nwc_wgrid(i * 7 % 13 - 6);
+    setenv("NWC_S2D_QMAJOR", "1", 1);
+    int used = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        o[pass] = malloc(sizeof(float) * ny);
+        nwc_set_backend(pass ? BK_GPU : BK_REF);
+        setenv("NWC_GEMM", "bf16", 1);
+        nt W0 = nt_param("w0", 5, w0s), W1 = nt_param("w1", 5, w1s);
+        nt_param_set(W0, w0), nt_param_set(W1, w1);
+        nt_step_begin();
+        const int n0p = nwc_s2d_plain_n;
+        nt X = nt_input(NT_F32, 5, xs, x);
+        nt h = nt_relu(nt_conv(X, W0, nullptr, (int[]){1, 1, 1}, nullptr, 1));
+        nt y = nt_conv(h, W1, (int[]){2, 1, 2}, (int[]){1, 1, 1}, nullptr, 1);
+        nt_out(y, o[pass]);
+        nt_step_end();
+        if (pass) used = nwc_s2d_plain_n > n0p;
+        nt_free_all();
+    }
+    unsetenv("NWC_GEMM"), unsetenv("NWC_S2D_QMAJOR");
+    nwc_set_backend(BK_CPU);
+    double mx = 0, err = 0;
+    for (int64_t i = 0; i < ny; i++) {
+        mx = fabs(o[0][i]) > mx ? fabs(o[0][i]) : mx;
+        const double e = fabs(o[0][i] - o[1][i]);
+        err = e > err ? e : err;
+    }
+    printf("  s2d plain staging %s, err %.1e of %.2f\n", used ? "used" : "NOT used", err / mx, mx);
+    free(x), free(w0), free(w1), free(o[0]), free(o[1]);
+    return !used || !(err <= 2e-2 * mx);
+}
+NWC_TEST(conv_s2d_plain);
 /* the tuner's variants (conv_cu.c plan: tiles, warps, channel chunks, two-stage rings, launch bounds, staging batches, voxel
    chunks), forced with NWC_DCV on every conv of a case (a variant that does not fit a kernel leaves it at its default), in bf16,
    f32 and with e4m3 inputs on the block-scaled mma; each against the reference as conv_direct */

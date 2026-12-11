@@ -732,34 +732,62 @@ static void split_e(sbuf *b, int cl, int npos, int nch, const char *pos, const c
 /* the forward form's input a plain channels-last buffer: staged 4 channels (16 bytes) a load. Its slot, or -1 */
 static int cl_plain(const jprog *p, const kern *k)
 {
+    if (k->s2d) {   /* a space-to-depth, phase-major (lower.c NWC_S2D_QMAJOR), of a plain channels-last buffer: staged as that buffer
+                       at each channel's phase's positions (cl_src), 4 channels a load (never two phases: channels a multiple of 4) */
+        const int s = k->s2dx - 1;
+        return s >= 0 && p->slot[s].cl && p->slot[s].dt == NT_F32 && p->slot[s].cl % 4 == 0 && k->s2dg[12] % 4 == 0 ? s : -1;
+    }
     const xn *x = &k->p.x[k->ga];
-    return !k->s2d && x->k == X_LOAD && p->slot[x->a].cl && p->slot[x->a].dt == NT_F32 ? x->a : -1;
+    return x->k == X_LOAD && p->slot[x->a].cl && p->slot[x->a].dt == NT_F32 ? x->a : -1;
+}
+/* the plain input's coordinates (jz, jy, jx) and channel cs at the staged position (iz, iy, ix) and channel ch, jin whether inside:
+   a space-to-depth's (ch = q Ci + cs, the phase q along z, y, x, x fastest) at m S + q - P on its strided axes; else the same */
+_Atomic int nwc_s2d_plain_n;   /* (stagings emitted so: tests) */
+static void cl_src(sbuf *b, const kern *k, int ind)
+{
+    if (!k->s2d) {
+        sb(b, "%*sconst int jz = iz, jy = iy, jx = ix, cs = ch, jin = inb;\n", ind, "");
+        return;
+    }
+    const int64_t *g = k->s2dg;
+    nwc_s2d_plain_n++;
+    sb(b, "%*sconst int sq = ch / %lld, cs = ch - sq * %lld;\n", ind, "", (long long)g[12], (long long)g[12]);
+    const char *iv[3] = {"iz", "iy", "ix"}, *jv[3] = {"jz", "jy", "jx"};
+    for (int d = 2, div = 1; d >= 0; div *= (int)g[6 + d], d--) {
+        if (g[d] == 1) sb(b, "%*sconst int %s = %s;\n", ind, "", jv[d], iv[d]);
+        else sb(b, "%*sconst int %s = %lld * %s + sq / %d %% %lld - %lld;\n", ind, "", jv[d], (long long)g[d], iv[d], div, (long long)g[6 + d], (long long)g[3 + d]);
+    }
+    sb(b, "%*sconst int jin = inb && jz >= 0 && jz < %lld && jy >= 0 && jy < %lld && jx >= 0 && jx < %lld;\n", ind, "", (long long)g[9], (long long)g[10],
+       (long long)g[11]);
 }
 /* load the 4 channels ch.. at halo position (iz, iy, ix) of the plain input into u, zero outside */
 static void cl_load4(sbuf *b, const jprog *p, const kern *k, const dplan *c, int bfree, int ind)
 {
     const int s = cl_plain(p, k);
-    const long long Ci = (long long)c->Ci, cl = (long long)p->slot[s].cl;
+    const long long Ci = k->s2d ? (long long)k->s2dg[12] : (long long)c->Ci, cl = (long long)p->slot[s].cl;
+    const long long XD[3] = {k->s2d ? (long long)k->s2dg[9] : (long long)c->X[0], k->s2d ? (long long)k->s2dg[10] : (long long)c->X[1],
+                             k->s2d ? (long long)k->s2dg[11] : (long long)c->X[2]};
+    cl_src(b, k, ind);
     if (!bfree) {   /* (the f32 kernel's staging: measured a little faster this way) */
         sb(b, "%*sfloat4 u = make_float4(0.f, 0.f, 0.f, 0.f);\n", ind, "");
-        sb(b, "%*sif (inb && ch < %lld) {\n", ind, "", Ci);
-        sb(b, "%*s    u = __ldg((const float4 *)(b%d + (((n * %lld + iz) * %lld + iy) * %lld + ix) * %lld + ch));\n", ind, "", s, (long long)c->X[0],
-           (long long)c->X[1], (long long)c->X[2], cl);
-        if (c->Ci % 4)   /* the padding: whatever its writer left there */
-            sb(b, "%*s    if (ch + 1 >= %lld) u.y = 0.f;\n%*s    if (ch + 2 >= %lld) u.z = 0.f;\n%*s    if (ch + 3 >= %lld) u.w = 0.f;\n", ind, "", Ci, ind,
+        sb(b, "%*sif (jin && cs < %lld) {\n", ind, "", Ci);
+        sb(b, "%*s    u = __ldg((const float4 *)(b%d + (((n * %lld + jz) * %lld + jy) * %lld + jx) * %lld + cs));\n", ind, "", s, XD[0],
+           XD[1], XD[2], cl);
+        if (Ci % 4)   /* the padding: whatever its writer left there */
+            sb(b, "%*s    if (cs + 1 >= %lld) u.y = 0.f;\n%*s    if (cs + 2 >= %lld) u.z = 0.f;\n%*s    if (cs + 3 >= %lld) u.w = 0.f;\n", ind, "", Ci, ind,
                "", Ci, ind, "", Ci);
         sb(b, "%*s}\n", ind, "");
         return;
     }
     /* branch free: the load at the position and channel clamped into the buffer, the lanes selected after */
-    sb(b, "%*sconst int ok = inb && ch < %lld;\n", ind, "", Ci);
-    sb(b, "%*sconst int cz = iz < 0 ? 0 : iz < %lld ? iz : %lld, cy = iy < 0 ? 0 : iy < %lld ? iy : %lld, cx = ix < 0 ? 0 : ix < %lld ? ix : %lld;\n",
-       ind, "", (long long)c->X[0], (long long)c->X[0] - 1, (long long)c->X[1], (long long)c->X[1] - 1, (long long)c->X[2], (long long)c->X[2] - 1);
-    sb(b, "%*sfloat4 u = __ldg((const float4 *)(b%d + (((n * %lld + cz) * %lld + cy) * %lld + cx) * %lld + (ch < %lld ? ch : %lld)));\n", ind, "", s,
-       (long long)c->X[0], (long long)c->X[1], (long long)c->X[2], cl, cl, cl - 4);
+    sb(b, "%*sconst int ok = jin && cs < %lld;\n", ind, "", Ci);
+    sb(b, "%*sconst int cz = jz < 0 ? 0 : jz < %lld ? jz : %lld, cy = jy < 0 ? 0 : jy < %lld ? jy : %lld, cx = jx < 0 ? 0 : jx < %lld ? jx : %lld;\n",
+       ind, "", XD[0], XD[0] - 1, XD[1], XD[1] - 1, XD[2], XD[2] - 1);
+    sb(b, "%*sfloat4 u = __ldg((const float4 *)(b%d + (((n * %lld + cz) * %lld + cy) * %lld + cx) * %lld + (cs < %lld ? cs : %lld)));\n", ind, "", s,
+       XD[0], XD[1], XD[2], cl, cl, cl - 4);
     /* the padding past Ci: whatever its writer left there */
     for (int i = 0; i < 4; i++)
-        if (i == 0 || c->Ci % 4) sb(b, "%*su.%c = ok && ch + %d < %lld ? u.%c : 0.f;\n", ind, "", "xyzw"[i], i, Ci, "xyzw"[i]);
+        if (i == 0 || Ci % 4) sb(b, "%*su.%c = ok && cs + %d < %lld ? u.%c : 0.f;\n", ind, "", "xyzw"[i], i, Ci, "xyzw"[i]);
         else sb(b, "%*su.%c = ok ? u.%c : 0.f;\n", ind, "", "xyzw"[i], "xyzw"[i]);
 }
 

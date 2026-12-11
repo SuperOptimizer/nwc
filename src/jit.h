@@ -156,6 +156,9 @@ typedef struct {
        and whether a conv runs on the bf16 tensor cores */
     double rbytes, rmacs;
     int s2d;        /* CONV: its input a space-to-depth (lower.c s2d_x), never a plain load of a buffer */
+    int s2dx;       /* CONV, s2d phase-major (NWC_S2D_QMAJOR): the input's buffer + 1 (0: none), staged as a plain channels-last
+                       one at the phase's positions (conv_cu.c cl_load4); s2dg its strides, pads, phases, sizes and channels */
+    int64_t s2dg[13];
     double tmacs;   /* CONV: the multiply-adds of the conv it stands for, when it does more (a space-to-depth's zero taps) */
     int rbf;
     int hm, *hsl;                     /* GPU, a map: hm > 1 the kernels of hm identical maps fused horizontally (lower.c hfuse), member m

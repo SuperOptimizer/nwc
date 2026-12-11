@@ -917,6 +917,13 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
     }
     if (Q) {   /* the roofline's multiply-adds: the strided conv's own (not the space-to-depth's zero taps) */
         k->s2d = 1;
+        if (!wg && s2d_qmajor() && !is_leaf(t->in[0]) && L->slot[t->in[0]->lix - 1] >= 0) {
+            const nt_node *X = t->in[0];
+            k->s2dx = L->slot[X->lix - 1] + 1;
+            for (int d = 0; d < 3; d++)
+                k->s2dg[d] = t->cv[d], k->s2dg[3 + d] = t->cv[d] == 1 ? 0 : t->cv[3 + d], k->s2dg[6 + d] = Q[d], k->s2dg[9 + d] = X->shape[2 + d];
+            k->s2dg[12] = X->shape[1];
+        }
         k->tmacs = (double)dc[1] * (double)nwc_numel(wg ? t : t->in[1]) * (double)(dc[7] * dc[8] * dc[9]);
     }
     if (wg) k->gbx = expr(L, t->in[1], v + 5, 0);
