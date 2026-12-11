@@ -1,6 +1,7 @@
 /* Compiled programs: replay (one program per distinct step), large reductions, and training on each backend against the
    reference. */
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -159,13 +160,45 @@ NWC_TEST_F(jit_big_gpu, NWC_T_QUICK | NWC_T_PLAIN);   /* (indexing at f32's exac
    lo {1, 3}, hi {2, 1}): the row decoded by a division and a modulo of 3, its dividend -1 in the pad (floor division of a
    negative: the literal path); m = the rows' maxima (a reduction of L). L 89478480: z 2^31 - 32 elements, lifted, dividends up
    to its last; L 102261127: x and z past 2^31 (2.1 and 2.5 GB on the GPU, z 9.8 GB of floats on the host), 64-bit */
+/* (the host's side - x's fill, z's check, 4.6e9 elements - on every core: single-threaded it was 25 of the test's 30 s, the
+   test runs alone, and it runs in every GPU mode) */
+typedef struct { uint8_t *x; const float *z; int64_t L, W; _Atomic int64_t bad, first; } wide_t;
+static void wide_fill(void *c, int64_t a, int64_t e)
+{
+    wide_t *t = c;
+    for (int64_t i = a; i < e; i++) t->x[i] = (uint8_t)((uint32_t)((uint64_t)i * 2654435761u) >> 24) % 200;
+}
+static void wide_check(void *c, int64_t a, int64_t e)   /* rows of z: [a, e) of 24 * 4096 pieces */
+{
+    wide_t *t = c;
+    const int64_t L = t->L, W = t->W, P = (W + 4095) / 4096;
+    int64_t bad = 0, first = -1;
+    for (int64_t q = a; q < e; q++) {
+        const int64_t r = q / 4096, c0 = q % 4096 * P, c1 = c0 + P < W ? c0 + P : W;
+        for (int64_t c = c0; c < c1; c++) {
+            const int64_t rr = r - 1, cc = c - 3;
+            const float want = rr >= 0 && rr < 21 && cc >= 0 && cc < L ? t->x[((rr % 3) * 7 + rr / 3) * L + cc] : 0;
+            if (t->z[r * W + c] != want) {
+                if (!bad++) first = r * W + c;
+                if (getenv("NWC_WIDE_V"))
+                    printf("    z[%lld][%lld] %g, not %g\n", (long long)r, (long long)c, (double)t->z[r * W + c], (double)want);
+            }
+        }
+    }
+    if (bad) {
+        atomic_fetch_add(&t->bad, bad);
+        for (int64_t f = atomic_load(&t->first); f < 0 || first < f;)
+            if (atomic_compare_exchange_weak(&t->first, &f, first)) break;
+    }
+}
 static int wide(int64_t L)
 {
     const int64_t nx = 21 * L, W = L + 4, nz = 24 * W;
     uint8_t *x = malloc((size_t)nx);
     float *z = malloc(sizeof *z * (size_t)nz), m[21];   /* (outputs are floats: nt_out) */
     if (!x || !z) return free(x), free(z), printf("  no memory\n"), NWC_SKIP;
-    for (int64_t i = 0; i < nx; i++) x[i] = (uint8_t)((uint32_t)((uint64_t)i * 2654435761u) >> 24) % 200;
+    wide_t t = {.x = x, .z = z, .L = L, .W = W, .bad = 0, .first = -1};
+    nwc_pfor(nx, 1 << 22, wide_fill, &t);
     for (int r = 0; r < 21; r++) x[r * L + L - 1 - 37 * r] = (uint8_t)(210 + r);   /* (each row's maximum, near its end) */
     nwc_set_backend(BK_GPU);
     nt_step_begin();
@@ -175,16 +208,8 @@ static int wide(int64_t L)
     nt_step_end();
     nt_free_all();
     nwc_set_backend(BK_CPU);
-    int64_t bad = 0, first = -1;
-    for (int64_t r = 0; r < 24; r++)
-        for (int64_t c = 0; c < W; c++) {
-            const int64_t rr = r - 1, cc = c - 3;
-            const float want = rr >= 0 && rr < 21 && cc >= 0 && cc < L ? x[((rr % 3) * 7 + rr / 3) * L + cc] : 0;
-            if (z[r * W + c] != want && !bad++) first = r * W + c;
-            if (z[r * W + c] != want && bad <= 30 && getenv("NWC_WIDE_V"))
-                printf("    z[%lld][%lld] %g, not %g (x %lld)\n", (long long)r, (long long)c, (double)z[r * W + c], (double)want,
-                       rr >= 0 && rr < 21 && cc >= 0 && cc < L ? (long long)(((rr % 3) * 7 + rr / 3) * L + cc) : -1ll);
-        }
+    nwc_pfor(24 * 4096, 64, wide_check, &t);
+    const int64_t bad = atomic_load(&t.bad), first = atomic_load(&t.first);
     int mbad = 0;
     for (int r = 0; r < 21; r++) mbad += m[r] != (float)(210 + r);
     printf("  L %lld: z %lld elements, %lld wrong (first at %lld); row maxima %d wrong\n", (long long)L, (long long)nz, (long long)bad,
