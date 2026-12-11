@@ -1940,6 +1940,7 @@ static int rc_cost(void)
     if (on < 0) on = !(getenv("NWC_RECOMP_COST") && !strcmp(getenv("NWC_RECOMP_COST"), "0"));
     return on;
 }
+static int rc_short(void) { return !(getenv("NWC_RECOMP_SHORT") && !strcmp(getenv("NWC_RECOMP_SHORT"), "0")); }
 static void recompute(lw *L, int *mat, const char *pure)
 {
     const char *e = getenv("NWC_NO_RECOMP");
@@ -1973,6 +1974,10 @@ static void recompute(lw *L, int *mat, const char *pure)
             const int64_t U = L->g.users[i];
             cost = U == 2 && w.big <= 2 * w.lim && w.nodes <= 16;   /* (a node over two operands into two users: more users (U = 3)
                                                                          a longer chain recomputed cost papyrus and ufsm_tiny 1-2 %) */
+            /* (a single op over one large operand and a small one - x minus a statistic broadcast, a channel norm's centring - into
+               U <= 4 users: U reads of the operand against a write and U reads of the result. dinovol's LayerNormNd at 192^3,
+               x - mean read by its variance's sum and its scaling: 906 MB written, 6.9 ms a layer. NWC_RECOMP_SHORT=0: not) */
+            if (!cost && U >= 3 && U <= 4 && w.nodes <= 2 && U * w.big < (U + 1) * w.lim && rc_short()) cost = 1;
             for (int e2 = uo[i]; e2 < uo[i + 1] && cost; e2++) {
                 const nt_node *u = L->g.list[ul[e2]];
                 cost = (map_node(u) && same_shape(u, t)) || u->op == OP_SUM;
@@ -3123,6 +3128,130 @@ static int rf_hoistable(const jprog *p, int i, int m, const int *hz, int nh)
     }
     return 1;
 }
+static int rf_dbg(void);
+/* a block reduction's index arithmetic rebuilt over another domain: each variable of k (output dims 0..rank-1, reduction dims
+   rank..) replaced by vm[var], an expression of q */
+static int vm_rebuild(const kern *k, xpool *q, const int *vm)
+{
+    const int n = k->root + 1;
+    int *m = malloc((size_t)n * sizeof *m);
+    for (int i = 0; i < n; i++) {
+        const xn x = k->p.x[i];
+        int v = -1;
+        switch (x.k) {
+        case X_CI: v = x_ci(q, x.i); break;
+        case X_CF: v = x_cf(q, x.f); break;
+        case X_VAR: v = x.a < k->rank + k->nred ? vm[x.a] : -1; break;
+        case X_LOAD: v = x_load(q, x.a, m[x.b]); break;
+        case X_RAND: v = x_rand(q, (uint64_t)x.i, m[x.b]); break;
+        case X_UN: v = x_un(q, (xun)x.op, m[x.a]); break;
+        case X_BIN: v = x_bin(q, (xbin)x.op, m[x.a], m[x.b]); break;
+        case X_SEL: v = x_sel(q, m[x.a], m[x.b], m[x.c]); break;
+        case X_CAST: v = x_cast(q, m[x.a], (nt_dtype)x.op); break;
+        case X_QUANT: v = x_quant(q, m[x.a], x.op); break;
+        default: break;
+        }
+        if (v < 0) {
+            free(m);
+            return -1;
+        }
+        m[i] = v;
+    }
+    const int r = m[k->root];
+    free(m);
+    return r;
+}
+/* the flat index of variables v0 .. v0+r-1 over extents ext */
+static int vm_flat(xpool *q, int v0, int r, const int64_t *ext)
+{
+    int f = x_ci(q, 0);
+    int64_t st = 1;
+    for (int d = r - 1; d >= 0; d--) {
+        if (ext[d] > 1) f = x_bin(q, B_ADD, f, st == 1 ? x_var(q, v0 + d) : x_bin(q, B_MUL, x_var(q, v0 + d), x_ci(q, st)));
+        st *= ext[d];
+    }
+    return f;
+}
+/* flat unravelled into ext's dims: their expressions in e[] */
+static void vm_unravel(xpool *q, int f, int r, const int64_t *ext, int *e)
+{
+    int64_t st = 1;
+    for (int d = r - 1; d >= 0; d--) {
+        int v = st == 1 ? f : x_bin(q, B_DIV, f, x_ci(q, st));
+        if (d) v = x_bin(q, B_MOD, v, x_ci(q, ext[d]));
+        e[d] = ext[d] == 1 ? x_ci(q, 0) : v;
+        st *= ext[d];
+    }
+}
+static int br_fusable(const jprog *p, const kern *k)   /* a block reduction (not a channel one) redfuse may give siblings: a float sum */
+{
+    return k->kind == K_MAP && k->nred && k->redop == R_SUM && nwc_cu_blockred(k) && !nwc_cu_chred(p, k) && p->slot[k->out].dt == NT_F32 &&
+           k->p.x[k->root].ty == TY_F && !k->part && !k->dw && !k->ar && !k->nst && k->hm <= 1 && !k->rperm && !k->fast;
+}
+/* a group norm's backward (row-major [N][C][spatial], G groups): per channel the sums of dy and dy x^ (its gain and bias
+   gradients), per group two sums its input gradient needs - four passes over the same tensors, two of them block reductions
+   to N G outputs of C/G x spatial each. A group's sum is its channels' sums added: the group reduction becomes one to the N C
+   channels (another output of the channel sums' kernel, redfuse) and a kernel adding each group's C/G of them. Done when a
+   block-reduction sibling of the finer domain is near (within redfuse's reach). NWC_NO_GSPLIT=1: not */
+static void gsplit(jprog *p)
+{
+    const char *e = getenv("NWC_NO_GSPLIT");
+    if ((e && strcmp(e, "0")) || nwc_freeze_on) return;
+    for (int j = 0; j < p->nk; j++) {
+        kern *b = &p->k[j];
+        if (!br_fusable(p, b) || b->root < 0 || b->nxo) continue;
+        const int64_t Tb = prodd(b->shape, 0, b->rank), Rb = prodd(b->red, 0, b->nred);
+        int ai = -1;
+        int64_t Cg = 0;
+        for (int i = j - 64 < 0 ? 0 : j - 64; i < p->nk && i <= j + 64 && ai < 0; i++) {
+            const kern *a = &p->k[i];
+            if (i == j || !br_fusable(p, a)) continue;
+            const int64_t Ta = prodd(a->shape, 0, a->rank), Ra = prodd(a->red, 0, a->nred);
+            if (Ta > Tb && Ta % Tb == 0 && Ra * (Ta / Tb) == Rb) ai = i, Cg = Ta / Tb;
+        }
+        if (ai < 0) continue;
+        const kern *a = &p->k[ai];
+        const int64_t Ta = prodd(a->shape, 0, a->rank), Ra = prodd(a->red, 0, a->nred);
+        /* b' over a's domain: o = flat(a's output) / Cg, its group's channel c = flat % Cg, the reduction's flat c Ra + flat(a's) */
+        xpool q = {0};
+        q.prog = b->p.prog;
+        for (int d = 0; d < a->rank; d++) q.vext[d] = a->shape[d];
+        for (int d = 0; d < a->nred; d++) q.vext[a->rank + d] = a->red[d];
+        const int fo = vm_flat(&q, 0, a->rank, a->shape), fr = vm_flat(&q, a->rank, a->nred, a->red);
+        const int ob = x_bin(&q, B_DIV, fo, x_ci(&q, Cg)), cg = x_bin(&q, B_MOD, fo, x_ci(&q, Cg));
+        const int rb = x_bin(&q, B_ADD, x_bin(&q, B_MUL, cg, x_ci(&q, Ra)), fr);
+        int vm[2 * NT_MAXDIM + 4];
+        vm_unravel(&q, ob, b->rank, b->shape, vm);
+        vm_unravel(&q, rb, b->nred, b->red, vm + b->rank);
+        const int root = vm_rebuild(b, &q, vm);
+        if (root < 0) {
+            x_free(&q);
+            continue;
+        }
+        const int out = b->out, tmp = new_slot(p, NT_F32, Ta);
+        b = &p->k[j];
+        kern t = *b;
+        t.p = q, t.root = root, t.out = tmp, t.rank = a->rank, t.nred = a->nred;
+        memcpy(t.shape, a->shape, sizeof t.shape), memcpy(t.red, a->red, sizeof t.red);
+        /* the groups' sums: out[o] = sum of tmp[o Cg + c], c < Cg, in order */
+        kern f = *b;
+        f.p = (xpool){0};
+        f.p.prog = b->p.prog;
+        for (int d = 0; d < b->rank; d++) f.p.vext[d] = b->shape[d];
+        f.p.vext[b->rank] = Cg;
+        f.nred = 1, f.red[0] = Cg, f.out = out, f.lop = b->lop ? strdup(b->lop) : nullptr, f.pv = nullptr, f.npv = 0, f.hsl = nullptr;
+        f.root = x_load(&f.p, tmp, x_bin(&f.p, B_ADD, x_bin(&f.p, B_MUL, vm_flat(&f.p, 0, b->rank, b->shape), x_ci(&f.p, Cg)), x_var(&f.p, b->rank)));
+        x_free(&b->p);
+        *b = t;
+        p->k = realloc(p->k, (size_t)(p->nk + 1) * sizeof *p->k);
+        if (!p->k) nwc_fail("out of memory");
+        memmove(&p->k[j + 2], &p->k[j + 1], sizeof *p->k * (size_t)(p->nk - j - 1));
+        p->k[j + 1] = f, p->nk++;
+        if (rf_dbg()) fprintf(stderr, "gsplit: kernel %d: %lld outputs of %lld as %lld of %lld (kernel %d's), and their groups' sums\n", j, (long long)Tb, (long long)Rb,
+                              (long long)Ta, (long long)Ra, ai);
+        j++;
+    }
+}
 static int rf_dbg(void) { const char *e = getenv("NWC_REDFUSE_DEBUG"); return e && strcmp(e, "0"); }
 static void redfuse(jprog *p)
 {
@@ -3130,8 +3259,8 @@ static void redfuse(jprog *p)
     if ((e && strcmp(e, "0")) || nwc_freeze_on) return;
     for (int i = 0; i < p->nk; i++) {
         kern *a = &p->k[i];
-        const int ach = a->kind == K_MAP && a->nred && nwc_cu_chred(p, a), awr = !ach && wr_fusable(a);
-        if (!ach && !awr) {
+        const int ach = a->kind == K_MAP && a->nred && nwc_cu_chred(p, a), awr = !ach && wr_fusable(a), abr = !ach && !awr && br_fusable(p, a);
+        if (!ach && !awr && !abr) {
             if (rf_dbg() && a->kind == K_MAP && a->nred) fprintf(stderr, "redfuse: kernel %d not a candidate (chred %d warpred %d redop %d part %d)\n", i, nwc_cu_chred(p, a), nwc_cu_warpred(a), a->redop, a->part);
             continue;
         }
@@ -3140,7 +3269,7 @@ static void redfuse(jprog *p)
             /* (a warp reduction's siblings may reduce by another op: a row's sum of exp(x - max) and its argmax, both after the max) */
             if (b->kind != K_MAP || b->nred != a->nred || b->rank != a->rank || (ach && b->redop != a->redop) || b->rperm != a->rperm || b->nxo ||
                 memcmp(b->shape, a->shape, sizeof a->shape) || memcmp(b->red, a->red, sizeof(int64_t) * (size_t)a->nred) ||
-                (ach ? !nwc_cu_chred(p, b) : !wr_fusable(b) || b->hm != a->hm || b->fast != a->fast)) {
+                (ach ? !nwc_cu_chred(p, b) : abr ? !br_fusable(p, b) : !wr_fusable(b) || b->hm != a->hm || b->fast != a->fast)) {
                 if (rf_dbg() && b->kind == K_MAP && b->nred)
                     fprintf(stderr, "redfuse: %d + %d: nred %d/%d rank %d/%d redop %d/%d shape0 %lld/%lld red0 %lld/%lld wr %d hm %d/%d fast %d/%d\n", i, j, a->nred, b->nred, a->rank, b->rank, a->redop, b->redop,
                             (long long)a->shape[0], (long long)b->shape[0], (long long)a->red[0], (long long)b->red[0], wr_fusable(b), a->hm, b->hm, a->fast, b->fast);
@@ -3184,6 +3313,7 @@ static void redfuse(jprog *p)
             for (int q = 0; q <= b->p.n; q++) memo[q] = -1;
             const int r = x_import(&a->p, &b->p, b->root, memo);
             free(memo);
+            if (rf_dbg()) fprintf(stderr, "redfuse: %d + %d: merged\n", i, j);
             a->xo[a->nxo] = b->out, a->xop[a->nxo] = b->redop, a->xr[a->nxo++] = r;
             x_free(&b->p);
             memmove(b, b + 1, sizeof *b * (size_t)(p->nk - j - 1));
@@ -3585,6 +3715,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         }
     }
     if (backend == BK_GPU) gemm_rowstats(p);
+    if (backend == BK_GPU) gsplit(p);
     if (backend == BK_GPU) redfuse(p);
     if (backend == BK_GPU)
         for (int i = 0; i < p->nk; i++) tmap_split(p, &p->k[i]);

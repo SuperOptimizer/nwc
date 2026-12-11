@@ -413,10 +413,15 @@ nt nt_cast(nt x, nt_dtype dt)
     nt_node *t = nwc_node(OP_CAST, dt, x->rank, x->shape, 1, &x);
     return t;
 }
-nt nt_detach(nt x)   /* a cast to its own type marked a[0] 1: the values pass, the gradient stops (grad.c) */
+/* a cast to its own type marked a[0] 1: the values pass, the gradient stops (grad.c). One per step tensor: each call made a
+   node of its own, and a tensor detached again for each of its uses was materialised once for each (winding's embedding, a
+   gather's source in each of 3 decode passes: 3 x 4.7 ms at 192^3). (A parameter's lives across steps: not kept) */
+nt nt_detach(nt x)
 {
+    if (x->kind != NODE_PERSIST && x->det) return x->det;
     nt_node *t = nwc_node(OP_CAST, x->dt, x->rank, x->shape, 1, &x);
     t->a[0] = 1;
+    if (x->kind != NODE_PERSIST) x->det = t;
     return t;
 }
 nt nt_quant(nt x, nt_fmt f)
