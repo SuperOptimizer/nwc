@@ -80,6 +80,8 @@ HOSTS=$*
 # 16 GB or more, the RTX PRO 4000, then the 4500).
 AUTOTYPES="NVIDIA RTX PRO 4000 Blackwell|0.60
 NVIDIA RTX PRO 4500 Blackwell|0.75" AUTOPODS=
+# (a pod backend's own types, PODS/autotypes, "TYPE|MAX $/h" a line: the vast one's is "auto|0.40", its cheapest offer under that)
+[ -s "$PODS/autotypes" ] && AUTOTYPES=$(cat "$PODS/autotypes")
 podsdown() {
     for n in $AUTOPODS; do sh "$PODS/terminate.sh" "$n" > /dev/null 2>&1 && echo "intgate: pod $n terminated"; done
     AUTOPODS=
@@ -98,7 +100,7 @@ rent() {   # NAME TYPE RATE: rent one pod when the spend allows
     # two pods up, unused, $1.14/h, and holding the gate budget, 2026-12-11; terminate.sh of a pod not there is harmless)
     AUTOPODS="$AUTOPODS $1"
     # (deploy.sh waits for ssh, and terminates a pod that exits or has none in 2 min)
-    sh "$PODS/deploy.sh" "$1" "$2" > /dev/null 2>&1 || { echo "intgate: no $2 to rent, or it did not come up"; return 1; }
+    VAST_MAXDPH=$3 sh "$PODS/deploy.sh" "$1" "$2" > /dev/null 2>&1 || { echo "intgate: no $2 to rent, or it did not come up"; return 1; }
     echo "intgate: rented $2 as $1 (\$$3/h)"
 }
 case " $HOSTS " in *" pod:auto"*)
@@ -236,7 +238,7 @@ if [ $DRY = 1 ]; then
     exit 0
 fi
 
-mkdir -p "$WORK/jobs" || exit 1
+mkdir -p "$WORK/jobs" "$WORK/inflight" || exit 1
 TL=$WORK/time.log
 : > "$WORK/results"
 echo "# step|host|start|end|exit|note (epoch s): run $RUNID, nwc $FULL, mcc $MCC ($MCCID), hosts $HOSTS" > "$TL"
@@ -308,6 +310,15 @@ pop() {   # HOST MEM: the next job for it, removed from the queue, its GB taken 
             fi
         done < "$WORK/queue"
     ) 8> "$WORK/queue.lock"
+}
+requeue() {   # "PRED GB JOB": a job back at the queue's head
+    ( flock 8; { echo "$1"; cat "$WORK/queue"; } > "$WORK/queue.t" && mv "$WORK/queue.t" "$WORK/queue" ) 8> "$WORK/queue.lock"
+}
+lost() {   # HOST: a remote host gone (its pod listed as not running by PODS's status.sh, or no ssh answer three times, 20 s apart)
+    case $1 in pod:*) st=$(sh "$PODS/status.sh" 2>/dev/null | awk -F'\t' -v n="nwc-${1#pod:}" '$1 == n { print $3 }')
+                      case $st in RUNNING|"") ;; *) return 0 ;; esac ;; esac
+    for t in 1 2 3; do rsh "$1" "echo up" 2>/dev/null | grep -q up && return 1; sleep 20; done
+    return 0
 }
 unpop() {   # HOST GB: a job's memory back
     ( flock 8; u=$(cat "$WORK/used-$1" 2>/dev/null); echo $(( ${u:-0} - $2 )) > "$WORK/used-$1" ) 8> "$WORK/queue.lock"
@@ -459,18 +470,37 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
     hrun "$h" release > /dev/null 2>&1   # (the host is the next run's)
 }
 slot() {   # HOST MEM: jobs until the queue has none for the host
-    h=$1 mem=$2
+    h=$1 mem=$2 hk=$(echo "$1" | tr -c 'a-zA-Z0-9\n' _)
     while :; do
+        [ -f "$WORK/lost-$hk" ] && break
         n=$(pop "$h" "$mem")
         # (its own memory: asked as unknown, a 24 GB job no GPU here could run kept every slot waiting, and the gate never
-        # reached its end to skip it - c292489's, 50 min)
-        if [ -z "$n" ]; then hasjob "$h" "$mem" || break; sleep 3; continue; fi
+        # reached its end to skip it - c292489's, 50 min. And a host with nothing to do stays while a remote host runs a
+        # job: that job comes back if its host is lost)
+        if [ -z "$n" ]; then { hasjob "$h" "$mem" || [ -n "$(ls -A "$WORK/inflight" 2>/dev/null)" ]; } || break; sleep 3; continue; fi
         set -- $n; j=$3 sh_=$2
         f=$WORK/jobs/$(echo "$j" | tr ':/' '__').out
+        [ "$(kind "$h")" = local ] || : > "$WORK/inflight/$hk-$(echo "$j" | tr ':/' '__')"
         a=$(date +%s); hrun "$h" job "$j" SHARED=$sh_ > "$f" 2>&1; b=$(date +%s)
         unpop "$h" "$4"
         r=$(grep '^RESULT ' "$f" | tail -1); r=${r:-RESULT FAIL no result ($(tail -1 "$f"))}
         st=OK rc=0; case $r in "RESULT OK"*) ;; *) st=FAIL rc=1 ;; esac
+        # (a remote host lost under its job - an interruptible pod outbid, a host gone - is not the job's failure: the
+        # job goes back to the queue's head, for another host, at most twice; the lost host takes no more jobs. Lost: its
+        # pod listed as not running, or no ssh answer in three tries 20 s apart)
+        if [ $st = FAIL ] && [ "$(kind "$h")" != local ] && lost "$h"; then
+            : > "$WORK/lost-$hk"
+            nt=$(grep -cx "$j" "$WORK/requeued" 2>/dev/null)
+            if [ "${nt:-0}" -lt 2 ]; then
+                echo "$j" >> "$WORK/requeued"; requeue "$1 $2 $j"
+                rm -f "$WORK/inflight/$hk-$(echo "$j" | tr ':/' '__')"
+                tline "$j" "$h" "$a" "$b" 0 "host lost: requeued"
+                echo "  $(date +%H:%M:%S) $h $j: host lost after $((b - a)) s: requeued for another host"
+                break
+            fi
+            r="$r (host lost, the third time for this job)"
+        fi
+        rm -f "$WORK/inflight/$hk-$(echo "$j" | tr ':/' '__')"
         d=${r#RESULT OK}; d=${d#RESULT FAIL}
         # (a known failure, scripts/intgate-known.txt: it fails the way main does, under investigation; it is reported,
         # KNOWN, and does not fail the gate. When it passes it says so, to be taken off the list)
@@ -539,6 +569,7 @@ if { [ $ok = 1 ] && [ $UPDATE = 1 ]; } || [ $UPDATE = 2 ]; then
     mkdir -p "$WORK/cache"
     for h in $HOSTS; do
         [ "$(kind "$h")" = local ] && continue
+        [ -f "$WORK/lost-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)" ] && continue   # (a host lost mid-run: its kernels with it)
         d=$(rdir "$h")
         # (the pod image's tar has no -T: the list through xargs, which may run tar more than once - concatenated archives,
         # read here with -i; ./.seeded always in it, so an archive comes even with nothing new, and dropped below. With -T

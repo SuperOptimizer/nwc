@@ -51,6 +51,31 @@ batch (2026-12-09) took 4-5 h. Where the time went, what changed, and how to run
    **After each mcc bump on main**, rebuild and push the image on forlindesk2: `sh /data/nwc-pods/mkpodimg.sh <rev>`
    (a fresh microc checkout at `<rev>` under /data, `make hostfs`, the pod scripts, tags `:mcc-<rev>` and `:current`,
    and deploy.sh's default once the tag pulls anonymously).
+   **vast.ai** (scripts/vast/, installed with `sh scripts/vast/install.sh /data/nwc-vast`; the key is forlindesk2
+   ~/vastai, never printed) has the same interface - deploy.sh, status.sh, terminate.sh, spend.sh, NAME/ssh - so
+   `PODS=/data/nwc-vast` makes intgate's `pod:NAME` and `pod:auto` vast instances, and the gate queue uses it when
+   /data/nwc-gateq/podsdir names it (and /data/nwc-gateq/pods is above 0; both off for now, the user's no-rentals
+   decision of 2026-12-11). vast.py: interruptible (bid) instances by default, Blackwell (sm_120) only unless
+   VAST_CC=any, verified hosts with reliability >= 0.95, bandwidth <= $3/TB each way, storage <= $0.30/GB/month,
+   8+ cores, 30+ GB RAM; ranked by the hourly rate (bid + storage), or with VAST_JOB=heavy (data fetches, training
+   that streams crops, checkpoint copies) by rate + traffic cost + the rate over the download time at the host's
+   measured speed - the nearly free bandwidth hosts first. Never two of ours on one machine (a second bid there
+   outbid our first). The image's own entry point runs (runtype "args": dropbear on 22 from PUBLIC_KEY; vast's "ssh"
+   runtype replaces it and found no sshd in our FROM-scratch image), port 22 published; ssh in 17-49 s. Spend: the
+   live rate of every nwc-* instance plus the approvals of the last 5 minutes (spend.ledger) within $2.50/h in all
+   and $1.50/h for gate instances, and $5 of credit. An outbid instance is stopped by vast (status PREEMPTED, its
+   disk kept) and runs again when its bid is the highest.
+   **Preemption in a gate**: a remote host lost under a job (its pod listed as not running, or three ssh tries
+   20 s apart unanswered) is not the job's failure: the job goes back to the queue's head for another host (twice at
+   most), the lost host takes no more jobs, and the other hosts wait while any remote job is running, since it may
+   come back.
+   **Long training** on interruptible instances: `scripts/vast/train.sh NAME CMD` (in /data/nwc-vast, setsid nohup)
+   rents nwc-NAME (heavy ranking, 150 GB disk), sets up the training repo (TRAIN_REPO, SuperOptimizer/mega, with its
+   submodules) and mcc from GitHub, and runs CMD with NWC_CKPT_DIR=/root/ckpt, restarting it whenever the instance is
+   back after an outbid (it resumes from /root/ckpt; the bid goes up 15 % every 15 min while it is down, to
+   TRAIN_MAXDPH). Checkpoints come down to /data/mega/ckpt/NAME every 10 min, a record only: nothing is uploaded to an
+   instance, so an instance lost for good is replaced by one that resumes from TRAIN_RESUME_URL (a repo CMD pushes
+   checkpoints to and fetches them from) or starts over.
 
 5. **Push** main when the summary says PASS (the gate does not push). A passing gate has also refreshed the warm cache.
 

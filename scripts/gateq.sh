@@ -36,6 +36,9 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 Q=${GATEQ:-/data/nwc-gateq}
 MAXB=${GATEQ_MAX:-6}
 QR=${GATEQ_REPO:-$Q/repo}
+# (the pod backend of the gates' pod:auto hosts: GATEQ/podsdir names its PODS directory - /data/nwc-vast, the vast.ai one,
+# scripts/vast/; else RunPod's, /data/nwc-pods. How many: GATEQ/pods, 0 for none)
+[ -s "$Q/podsdir" ] && PODS=$(cat "$Q/podsdir") && export PODS
 WARMG=${INTGATE_WARM:-/data/nwc-warm}.gated
 ONMAIN= MMAIN=   # (mccmain's; parse reads them, also before any mccmain: set -u)
 
@@ -185,6 +188,7 @@ verdict() {   # ID PASS|FAIL NOTE
 # stopped or killed before its trap could (PODS: deploy.sh's directory; status.sh lists the pods)
 podsweep() {
     P=${PODS:-/data/nwc-pods}
+    [ -r "$P/sweep.sh" ] && sh "$P/sweep.sh" 2>&1 | while read -r l; do log "$l"; done   # (vast: every unowned instance)
     [ -r "$P/status.sh" ] || return 0
     sh "$P/status.sh" 2>/dev/null | awk -F'\t' '$1 ~ /^nwc-gate[0-9]+-[0-9]+$/ { print $1 }' | while read -r n; do
         g=${n#nwc-gate}; g=${g%-*}
