@@ -2498,7 +2498,11 @@ static void hfuse(jprog *p)
     hfk *H = calloc((size_t)nk + 1, sizeof *H);
     for (int i = 0; i < nk; i++) {
         kern *k = &p->k[i];
-        if (k->kind != K_MAP || k->dw || k->ar || (nwc_cu_blockred(k) && nwc_cu_split(p, k) > 1) || nwc_cu_chred(p, k)) continue;
+        /* (not one with partials (k->part): its counters, zeroed at its launch (jit.c plan_gpu l->zero), are the leader's only.
+           A member's were whatever the arena held there: a column sum split over blocks (a bias gradient) read stale counters
+           and summed garbage into a few columns - the full winding net's training at 192^3 on 16 GB, whose offloading plan
+           reused that memory, a decoder bias NaN after step 0 (offload only) or step 3 (auto)) */
+        if (k->kind != K_MAP || k->dw || k->ar || k->part || (nwc_cu_blockred(k) && nwc_cu_split(p, k) > 1) || nwc_cu_chred(p, k)) continue;
         {   /* (small ones only: a launch saves ~0.5 us; a large map moved away from its producer loses its reads from L2) */
             int sl[256];
             const int n = nwc_kslots(p, k, sl);

@@ -454,11 +454,12 @@ void nwc_plan(jprog *p)
         int sl[256];
         const int n = nwc_kslots(p, w, sl);
         c.in[s] = malloc((size_t)(n + 1) * sizeof **c.in);
-        for (int j = 0; j < n; j++) {
-            int skip = sl[j] == s || (w->shs1 && sl[j] == w->shs1 - 1) || (w->part && sl[j] == w->part - 1);
-            for (int i = 0; i < w->nst; i++) skip |= sl[j] == w->sts[i];
-            if (!skip) c.in[s][c.nin[s]++] = sl[j];
-        }
+        /* (its inputs: every buffer the copy touches but its output and its partials, its own. The statistics too: the copy
+           (nst 0) still names them, its expressions loading them. Left out, they were free at the recompute's time and the
+           packing put other buffers over them: 8807 pairs sharing bytes in the full winding net's training plan at 192^3 on
+           16 GB, NaN from step 4) */
+        for (int j = 0; j < n; j++)
+            if (sl[j] != s && !(w->part && sl[j] == w->part - 1)) c.in[s][c.nin[s]++] = sl[j];
     }
     ev *E = malloc((size_t)(6 * ns + 4) * sizeof *E);
     const double live = peak(&c, v, 0, nullptr, E, nullptr);
