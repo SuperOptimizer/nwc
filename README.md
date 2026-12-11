@@ -13,7 +13,7 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 ## Quick start
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
-time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc e597a5a (`~/.local/mcc-e597a5a`, microc main).
+time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc fb5d964 (`~/.local/mcc-fb5d964`, microc main).
 
     make                                     # build/nwc (CLI + tests) and build/libnwc.a
     MCUDA_BACKEND=cpu build/nwc test         # all tests on the CPU (make check: same, default env)
@@ -160,6 +160,15 @@ GPU's name, compiled kernels on the arch. 2:4 sparse weights (`mma.sp`, bf16) an
 - **Profile**: `NWC_PROFILE=1` times every kernel and prints, per kernel, DRAM bytes, MACs, and its roofline floor
   (max of bytes / bandwidth and MACs / tensor rate) and measured / floor. Clock and bandwidth are measured once per
   device, not taken from the driver (WSL reports the base clock), and cached in `<cache>/tune/dev-*`.
+- **Perf sanitizer**: `NWC_PERFLINT=1` profiles the run and, at exit, lists every place nwc took a slower path than its
+  best, ranked by the time it is estimated to cost: a conv's channels padded, a direct conv staging a row-major operand
+  or recomputing an expression, an elementwise map not fused into its conv's epilogue (and why), a layout-only copy, a
+  GEMM on FMA or loading a float at a time, an MX site running as bf16, a kernel at its default schedule, and any kernel
+  above 2x its floor with no known reason. Each names the kernel, the net op (with the nearest named parameter) and the
+  fix. mcc's own remarks (`MCC_PERF_REMARKS`, microc 467f8c4 on: kernels compiled in the run, so a fresh `NWC_CACHE` to
+  see them all) join the same list.
+  `build/nwc explain <net> [infer|train]` runs a net that way and keeps the remarks (`-o file`); `build/nwc explain --diff A B`
+  compares two runs kernel by kernel (docs/internals.md, Remarks).
 - **Regression check**: `scripts/perfcheck.sh [-n RUNS] [-t PCT] [--update]` (GPU) runs convbench (P=64, C=16/64, bf16 and
   fp8, fwd / dgrad / wgrad) and tinyconv, keeps the minimum of RUNS (3), and exits 1 if any is over PCT % (10) slower than
   `docs/perf-baseline.txt`. Update the baseline on an idle GPU with a warm cache; a shared GPU inflates times, so rerun before believing a failure.
@@ -251,7 +260,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_NO_DCONV_STRIDE=1`, `NWC_CONV2D_GEMM=1`, `NWC_NO_DW=1`, `NWC_DW_GEMM=1` | GPU: stride-2 convs, 2D convs, depthwise convs on the GEMM / plain maps |
 | `NWC_DCONV_MINTILES=n` | GPU: forward / data-gradient convs of fewer voxel x channel tiles take the GEMM (default 8; `NWC_DCONV_ANY=1`: never) |
 | `NWC_GEMM_PIPE=0`, `NWC_GEMM_ORD=0`, `NWC_NO_BFOLD=1`, `NWC_TINY_GEMM=1` | GPU GEMM: no software pipeline, A along k / B along n, no batch folding, tiny matmuls as GEMMs |
-| `NWC_NO_MAP_UNROLL=1`, `NWC_NO_TMAP=1`, `NWC_TMAP_MIX=0`, `NWC_QST_WIDE=0`, `NWC_QST_LAZY=0`, `NWC_NO_WARPRED=1`, `NWC_NO_COLRED=1`, `NWC_MAP_I64=1` | GPU maps: no 4-a-thread unroll, tiled transpose, tiled transpose of a map whose operands are in mixed layouts, a bf16 writer of 4-channel blocks 8 blocks a tile, its selects as branches, warp / column reductions, 32-bit indices |
+| `NWC_NO_MAP_UNROLL=1`, `NWC_NO_TMAP=1`, `NWC_TMAP_MIX=0`, `NWC_QST_WIDE=0`, `NWC_QST_LAZY=0`, `NWC_QST_PACK=0`, `NWC_QST_MINB=n`, `NWC_NO_WARPRED=1`, `NWC_NO_COLRED=1`, `NWC_MAP_I64=1` | GPU maps: no 4-a-thread unroll, tiled transpose, tiled transpose of a map whose operands are in mixed layouts, a bf16 writer of 4-channel blocks 8 blocks a tile, its selects as branches, its 8-byte stores, its blocks an SM asked (default 4), warp / column reductions, 32-bit indices |
 | `NWC_OUT_WHOLE=1` | GPU: outputs over 64 MB download in one copy in the step, not in pieces after it |
 | `NWC_NO_SPARSE=1` | GPU: block-masked convs (`nt_sparse_begin`) computed in full, no tiles skipped |
 | `NWC_NO_CL=1` | GPU: row-major buffers instead of channels-last |
@@ -281,6 +290,10 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_PROFILE=1` | per-kernel time, bytes, MACs, roofline at exit |
 | `NWC_PROFILE=min` | per-kernel fastest run (a shared GPU) |
 | `NWC_PROFILE_TOP=n` | kernels listed (default 25) |
+| `NWC_PERFLINT=1` | perf sanitizer: slower paths taken, ranked by estimated ms lost, with fixes (`NWC_PERFLINT_TOP=n`, default 40) |
+| `NWC_REMARKS=path` | the remarks machine-readable (nwc-remark v1, nwc-kernel v1; `1`: stderr) |
+| `NWC_EXPLAIN=1` | as `nwc explain`: the per-kernel report with every layer's decisions |
+| `NWC_INF_MAT=n` | inference graphs: a direct conv of n or more out channels (default 32) reads its operand from a buffer an elementwise kernel writes (0: staged) |
 | `NWC_PEAK_CLOCK_MHZ`, `NWC_PEAK_GBS` | override the measured clock / bandwidth |
 | `NWC_DEVICES=n` | data-parallel replicas (default 1), replica r on GPU r mod the device count |
 | `NWC_DP_P2P=0` | replicas' copies staged through host memory even where peer access works |

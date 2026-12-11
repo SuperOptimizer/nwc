@@ -439,14 +439,57 @@ char *nt_pt_json(const char *path, const char *key)
     return o.s;
 }
 
+/* a tensor's values as f32, contiguous (malloc'd); null if it is not floating point */
+static float *pt_f32(const ptf *f, const char *path, const pv *t, const char *nm)
+{
+    char sk[600];
+    snprintf(sk, sizeof sk, "%sdata/%s", f->dir, t->st->s);
+    const zent *ze = zip_find(&f->z, sk);
+    if (!ze) nwc_fail("%s: storage %s missing", path, sk);
+    const int esz = t->st->dt == 0 ? 4 : t->st->dt == 3 ? 8 : t->st->dt == 4 ? 0 : 2;
+    if (!esz) return nullptr;
+    int64_t n = 1;
+    for (int a = 0; a < t->rank; a++) n *= t->shape[a];
+    float *o = malloc(sizeof(float) * (size_t)(n ? n : 1));
+    const uint8_t *base = f->b + ze->off;
+    for (int64_t e = 0; e < n; e++) {
+        int64_t r = e, src = t->off;
+        for (int a = t->rank - 1; a >= 0; a--) src += (r % t->shape[a]) * t->stride[a], r /= t->shape[a];
+        if ((uint64_t)(src + 1) * (uint64_t)esz > ze->size) nwc_fail("%s: tensor '%s' reads past its storage", path, nm);
+        const uint8_t *q = base + src * esz;
+        if (t->st->dt == 0) memcpy(o + e, q, 4);
+        else if (t->st->dt == 3) { double x; memcpy(&x, q, 8); o[e] = (float)x; }
+        else o[e] = t->st->dt == 1 ? bf16f((uint16_t)rd(q, 2)) : f16f((uint16_t)rd(q, 2));
+    }
+    return o;
+}
+int nwc_pt_each(const char *path, const char *key, void (*fn)(void *u, const char *name, int rank, const int64_t *shape, const float *v), void *u)
+{
+    ptf f;
+    if (pt_open(&f, path)) return -1;
+    pv *d = key ? dict_get(f.root, key) : f.root;
+    int c = -1;
+    if (d && d->k == PV_DICT) {
+        c = 0;
+        for (int i = 0; i < d->n; i++) {
+            pv *k = d->it[2 * i], *t = d->it[2 * i + 1];
+            if (k->k != PV_STR || t->k != PV_TENSOR) continue;
+            char nm[512];
+            norm_name(k->s, nullptr, nm, sizeof nm);
+            float *o = pt_f32(&f, path, t, nm);
+            if (!o) continue;
+            fn(u, nm, t->rank, t->shape, o), c++;
+            free(o);
+        }
+    }
+    pt_close(&f);
+    return c;
+}
 int nt_load_pt(const char *path, const char *key, const char *strip)
 {
     ptf f;
     if (pt_open(&f, path)) return -1;
     nwc_ckpt_loaded_prec(nullptr);   /* (a torch checkpoint carries no training precision: f32) */
-    const uint8_t *b = f.b;
-    const zipf z = f.z;
-    const char *dir = f.dir;
     pv *d = key ? dict_get(f.root, key) : f.root;
     if (!d || d->k != PV_DICT) {
         fprintf(stderr, "nwc: %s: no dict '%s' at the top level\n", path, key ? key : "");
@@ -481,23 +524,8 @@ int nt_load_pt(const char *path, const char *key, const char *strip)
             char sb[96];
             nwc_fail("%s: tensor '%s' has a different shape (the program's is %s)", path, nm, nwc_shape_str(p, sb, sizeof sb));
         }
-        char sk[600];
-        snprintf(sk, sizeof sk, "%sdata/%s", dir, t->st->s);
-        const zent *ze = zip_find(&z, sk);
-        if (!ze) nwc_fail("%s: storage %s missing", path, sk);
-        const int esz = t->st->dt == 0 ? 4 : t->st->dt == 3 ? 8 : t->st->dt == 4 ? 0 : 2;
-        if (!esz) nwc_fail("%s: tensor '%s' is not floating point", path, nm);
-        float *o = malloc(sizeof(float) * (size_t)(n ? n : 1));
-        const uint8_t *base = b + ze->off;
-        for (int64_t e = 0; e < n; e++) {
-            int64_t r = e, src = t->off;
-            for (int a = t->rank - 1; a >= 0; a--) src += (r % t->shape[a]) * t->stride[a], r /= t->shape[a];
-            if ((uint64_t)(src + 1) * (uint64_t)esz > ze->size) nwc_fail("%s: tensor '%s' reads past its storage", path, nm);
-            const uint8_t *q = base + src * esz;
-            if (t->st->dt == 0) memcpy(o + e, q, 4);
-            else if (t->st->dt == 3) { double x; memcpy(&x, q, 8); o[e] = (float)x; }
-            else o[e] = t->st->dt == 1 ? bf16f((uint16_t)rd(q, 2)) : f16f((uint16_t)rd(q, 2));
-        }
+        float *o = pt_f32(&f, path, t, nm);
+        if (!o) nwc_fail("%s: tensor '%s' is not floating point", path, nm);
         nt_param_set(p, o);
         free(o);
         used[hit] = 1, loaded++;

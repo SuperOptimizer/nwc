@@ -83,6 +83,7 @@ static const acase cases[] = {
     {"wind48", 1, 3, 131, 131, 48, 48, 0, 0, 0, 1.5},   /* (winding's head dims: the encoder's 48, the decoder's 32) */
     {"wind32", 2, 2, 97, 213, 32, 32, 0, 0, 0, 1.5},
     {"causal48", 1, 2, 150, 150, 48, 48, 1, 1, 0, 1.5},
+    {"head128", 1, 2, 140, 150, 128, 128, 0, 0, 0, 1.5},   /* (primus' head dim: the backward's tiles within shared memory) */
 };
 enum { NCASE = sizeof cases / sizeof *cases };
 
@@ -132,6 +133,10 @@ static int test_attn_fused(void)
                 float *o2 = malloc(sizeof(float) * (size_t)size_of(c));
                 const int64_t n = run(c, BK_GPU, 1, o2);
                 if (memcmp(o, o2, sizeof(float) * (size_t)n)) printf("  %-8s gpu bf16 not bit-identical across runs FAIL\n", c->name), bad = 1;
+                setenv("NWC_ATTN_FA2", "1", 1);   /* (the backward v3: fixed-point dq; not the default yet) */
+                run(c, BK_GPU, 1, o2);
+                bad |= cmp("gpu bf16 v3", c, ref, o2, 3e-2);
+                unsetenv("NWC_ATTN_FA2");
                 free(o2);
             }
             setenv("NWC_ACT", "fp8", 1);

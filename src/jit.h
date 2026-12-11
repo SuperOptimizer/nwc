@@ -92,6 +92,7 @@ typedef struct {
                                          innermost; an operand stored ST_MX8 / ST_MX4 read as it is, else rounded in staging, nearest,
                                          a gradient operand stochastically under sqseed); 0 bf16 / NWC_GEMM's. From the GEMM's site
                                          (graph.c nwc_gemm_mx_ok, prec.c) or NWC_GEMM_MX=8|4 (every GEMM) */
+    int tsplit;                       /* MAP (GPU): its domain refactored so it tiles (lower.c tmap_split), the rank it had */
     int dw;                           /* MAP (GPU): a depthwise conv as a tiled stencil (emit.c emit_dw; geometry dc): 1 the forward
                                          form (input ga at v0..v4, weight gbx at v1 and taps v6..v8), 2 the weight gradient (x ga,
                                          output gradient gbx at v5, v0, v6..v8 = n, c, z, y, x; taps added into a zeroed output) */
@@ -147,7 +148,7 @@ typedef struct {
        [1] Sq, [2] Sk, [3] D, [4] Dv, [5] causal, [6] window radius + 1, [7] 1 backward, [8] the fp8 kernel; at[] the operands'
        expressions at v0 the batch entry, v1 query i, v2 key j, v3 q / k column d, v4 v column e: at[0] q(v0, v1, v3),
        [1] k(v0, v2, v3), [2] v(v0, v2, v4), [3] mask(v0, v1, v2) or -1, backward [4] o(v0, v1, v4), [5] its log-sum-exp
-       (v0, v1), [6] dO(v0, v1, v4), [7] rowsum(dO o)(v0, v1) or -1 (nwc_attn_fa2); the kernel's tasks: shape[0] (rank 1) */
+       (v0, v1), [6] dO(v0, v1, v4), [7] rowsum(dO o)(v0, v1) or -1 (nwc_attn_fa2: the q and atomic modes); the kernel's tasks: shape[0] (rank 1) */
     int at[8];
     /* roofline accounting (lower.c, at lowering): DRAM bytes (every slot the kernel reads or writes, once, by dtype), multiply-adds,
        and whether a conv runs on the bf16 tensor cores */
@@ -158,6 +159,8 @@ typedef struct {
     int hm, *hsl;                     /* GPU, a map: hm > 1 the kernels of hm identical maps fused horizontally (lower.c hfuse), member m
                                          at blockIdx.y m; hsl their buffers, member-major, in the order of the leader's (nwc_kslots) */
     int untuned;    /* a trial's GEMM / conv the tuner has no choice cached for: at its default schedule (jit.c tune_cached) */
+    char *lop;      /* NWC_PERFLINT: the net op it computes (perflint.c nwc_lint_op), malloc'd */
+    uint64_t lid;   /* ... its trace node's id + 1 */
     uint64_t *pv;   /* GPU: the values of its sizes, the arguments after its buffers (emit.c lift_on, jit.c klift), npv of them */
     int npv;
 } kern;
@@ -191,7 +194,7 @@ typedef struct glaunch {
     size_t zbytes;
     const char *fname;       /* a kernel to run after it on the same buffers (conv_cu.c stats_fin, emit.c emit_cu_gemm_fin), or null */
     unsigned fgrid[3], fblock[3];   /* its launch shape */
-    const char *pname;       /* a kernel to run before it on the same buffers (emit.c emit_cu_gemm_pre), or null */
+    const char *pname;       /* a kernel to run before it (after the clearing) on the same buffers (emit.c emit_cu_gemm_pre, attn_cu.c attn_prep), or null */
     unsigned pgrid[3], pblock[3];
 } glaunch;
 /* plan.c: a copy between the arena and host memory before kernel `at` (dir 0 down, 1 up) */
@@ -263,6 +266,7 @@ int nwc_cu_colred(const kern *);                                /* a reduction, 
 int nwc_cu_chred(const jprog *, const kern *);                   /* a reduction to a channels-last operand's channels, a block all of them (emit.c) */
 int nwc_cu_unrolled(const kern *);                              /* a map 4 elements a thread (emit.c) */
 int nwc_cu_tmap(const kern *, int *vo, int *vi);                /* a layout-changing map, tiled (emit.c) */
+int nwc_cu_tmap_cut(const kern *, int vo);                      /* ... its tile pass's node (the rest after it), or -1 */
 int64_t nwc_cu_tmap_tiles(const kern *, int vo, int vi);        /* its blocks */
 int64_t nwc_cu_dw_tiles(const kern *);                          /* a depthwise conv's blocks (emit.c emit_dw) */
 int64_t nwc_ieval(const xpool *, int e, const int64_t *v);     /* an integer expression at the variables v (0 where it cannot) */
@@ -300,7 +304,10 @@ int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weigh
 int nwc_attn_tc(const kern *);                                  /* 0: the scalar kernel of emit.c */
 int nwc_attn_simt(const kern *);                                /* the f32 tiled forward (attn_cu.c) */
 int nwc_attn_fa2(int64_t D, int64_t Dv);                       /* the backward with rowsum(dO o) an input, dq by atomics */
-int nwc_attn_zero(const kern *);                                /* its output zeroed before it */
+int nwc_attn_zero(const kern *);                                /* its mode: 2 float atomics (its output zeroed before it), 3 fixed point */
+int nwc_attn_fixed(const kern *);                               /* the backward v3: k<i>_p, k<i>, k<i>_f on k->part (attn_cu.c emit_bwd3) */
+size_t nwc_attn_part_bytes(const kern *, size_t *zb);           /* its scratch bytes, the first zb of them cleared */
+void nwc_attn_prep_grid(const kern *, unsigned g[3]);           /* k<i>_p's grid (256 threads a block) */
 int nwc_attn_f8(const kern *);                                  /* the fp8 forward kernel */
 char *nwc_emit_cu_attn(const jprog *, int ki);
 void nwc_attn_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem);
@@ -405,3 +412,29 @@ extern int64_t nwc_vram_free_test;   /* tests: the free device memory the automa
 int nwc_threads(void);
 void nwc_pfor(int64_t n, int64_t grain, void (*fn)(void *, int64_t, int64_t), void *ctx);
 void nwc_copy(void *dst, const void *src, size_t n);   /* memcpy, on the pool when large */
+
+/* perflint.c: NWC_PERFLINT=1, remarks on slower paths taken, ranked by the time they cost at exit (from the profile) */
+int nwc_perflint(void);
+void nwc_perflint_set(int on);   /* (tests: on or off whatever NWC_PERFLINT says) */
+/* nwc-remark v1 (docs/internals.md#remarks): a remark from any layer. layer: a token (lower, emit, conv, gemm, attn, prec, tune,
+   search, plan, mem, dp, arch, run, ...); tier 1 a fallback (a slower path taken), 2 measured, 3 static advice; p, k the kernel
+   (k < 0 or p null: none yet), t the trace node it is about (or null: the kernel's); cat a fixed token naming the case; frac the
+   fraction of the kernel's time it costs (< 0 unknown: its share of the kernel's gap to the floor); fix what to change, in the
+   net or in nwc. Costs nothing unless NWC_PERFLINT, NWC_REMARKS or NWC_EXPLAIN is set */
+void nwc_remark(const char *layer, int tier, const jprog *p, int k, const nt_node *t, const char *cat, double frac, const char *fix, const char *fmt, ...)
+    __attribute__((format(printf, 9, 10)));
+/* a step's remark, not a kernel's: ms, its measured cost a step */
+void nwc_remark_ms(const char *layer, int tier, const char *cat, double ms, const char *fix, const char *fmt, ...);
+int nwc_explain_main(int argc, char **argv);   /* `nwc explain` */
+/* a remark on kernel k of p: its category (a fixed token), the fraction of the kernel's time it costs (< 0: unknown, its gap to the
+   floor), the net op (nwc_lint_op), the fix, and what (printf) */
+void nwc_lint(const jprog *p, int k, const char *cat, double frac, const char *op, const char *fix, const char *fmt, ...) __attribute__((format(printf, 7, 8)));
+const char *nwc_lint_op(const nt_node *t, char *buf, size_t n);
+int nwc_lint_count(const char *cat);   /* the remarks recorded (cat null: all) */
+void nwc_lint_clear(void);
+void nwc_lint_link(const jprog *p, int k, int id, const char *kn);
+void nwc_lint_forget(const jprog *p);
+void nwc_lint_kernel(int id, const char *what, const char *kn, double t, double floor, long n);
+void nwc_lint_report(void);
+void nwc_conv_lint(const jprog *p, int ki);   /* conv_cu.c: a built conv's remarks */
+void nwc_gemm_lint(const jprog *p, int ki);   /* emit.c: a built GEMM's remarks (its schedule p->cfg[ki]) */

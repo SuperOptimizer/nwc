@@ -29,10 +29,14 @@ static void apply(const char *path, int n, entry *e)
     nt_node **ps;
     const int np = persist_list(&ps);
     char *used = calloc((size_t)np + 1, 1);
+    int skip = 0;   /* (the first few named: a checkpoint with optimiser state, loaded before the optimiser exists, has hundreds) */
     for (int i = 0; i < n; i++) {
         int hit = -1;
         for (int j = 0; j < np && hit < 0; j++) if (!used[j] && !strcmp(ps[j]->name, e[i].name)) hit = j;
-        if (hit < 0) { fprintf(stderr, "nwc: %s: skipping unknown tensor '%s'\n", path, e[i].name); continue; }
+        if (hit < 0) {
+            if (skip++ < 3) fprintf(stderr, "nwc: %s: skipping unknown tensor '%s'\n", path, e[i].name);
+            continue;
+        }
         nt_node *p = ps[hit];
         int ok = p->rank == e[i].rank;
         for (int d = 0; ok && d < p->rank; d++) ok = p->shape[d] == e[i].shape[d];
@@ -44,6 +48,7 @@ static void apply(const char *path, int n, entry *e)
         used[hit] = 1;
         nt_param_set(p, e[i].data);
     }
+    if (skip > 3) fprintf(stderr, "nwc: %s: skipping %d more unknown tensors\n", path, skip - 3);
     free(used), free(ps);
 }
 
@@ -557,4 +562,167 @@ done:
     free_entries(n, e);
     if (o) *o = tmp;
     return 0;
+}
+
+/* ---- a PyTorch checkpoint (torch.save's zip: archive/data.pkl, archive/data/<i>, archive/version), read by torch.load
+   (weights_only too): {key: {name: tensor}} of the trainable parameters, f32, contiguous; key null: the state dict at the
+   top. The zip is stored (no compression), each storage 64-byte aligned as torch writes it; no zip64 (under 4 GB). ---- */
+static uint32_t crc_tab[256];
+static uint32_t crc32_of(uint32_t c, const void *p, size_t n)
+{
+    if (!crc_tab[1])
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t r = i;
+            for (int k = 0; k < 8; k++) r = r & 1 ? 0xedb88320u ^ (r >> 1) : r >> 1;
+            crc_tab[i] = r;
+        }
+    const unsigned char *b = p;
+    c = ~c;
+    for (size_t i = 0; i < n; i++) c = crc_tab[(c ^ b[i]) & 0xff] ^ (c >> 8);
+    return ~c;
+}
+typedef struct { FILE *f; uint64_t off; int n, cap; struct ze { char *name; uint32_t crc, size, off; } *e; int bad; } zipw;
+static void le16(unsigned char *b, unsigned v) { b[0] = (unsigned char)v, b[1] = (unsigned char)(v >> 8); }
+static void le32(unsigned char *b, uint32_t v) { le16(b, v & 0xffff), le16(b + 2, v >> 16); }
+static void zip_add(zipw *z, const char *name, const void *data, size_t len)
+{
+    const size_t nl = strlen(name);
+    unsigned char h[30];
+    /* (the extra field pads the data to 64 bytes, as torch's writer does: "FB" and its length) */
+    size_t pad = (64 - (z->off + 30 + nl + 4) % 64) % 64;
+    const uint32_t crc = crc32_of(0, data, len);
+    if (z->off + 30 + nl + 4 + pad + len >= 0xffffffffu) z->bad = 1;
+    memset(h, 0, sizeof h);
+    le32(h, 0x04034b50), le16(h + 4, 20), le32(h + 14, crc), le32(h + 18, (uint32_t)len), le32(h + 22, (uint32_t)len);
+    le16(h + 26, (unsigned)nl), le16(h + 28, (unsigned)(4 + pad));
+    unsigned char x[4 + 64] = {'F', 'B'};
+    le16(x + 2, (unsigned)pad);
+    memset(x + 4, 'Z', pad);
+    fwrite(h, 1, 30, z->f), fwrite(name, 1, nl, z->f), fwrite(x, 1, 4 + pad, z->f), fwrite(data, 1, len, z->f);
+    if (z->n == z->cap) z->cap = z->cap ? 2 * z->cap : 64, z->e = realloc(z->e, sizeof *z->e * (size_t)z->cap);
+    z->e[z->n++] = (struct ze){strdup(name), crc, (uint32_t)len, (uint32_t)z->off};
+    z->off += 30 + nl + 4 + pad + len;
+}
+static void zip_end(zipw *z)
+{
+    const uint64_t cd = z->off;
+    for (int i = 0; i < z->n; i++) {
+        unsigned char h[46];
+        const size_t nl = strlen(z->e[i].name);
+        memset(h, 0, sizeof h);
+        le32(h, 0x02014b50), le16(h + 4, 20), le16(h + 6, 20), le32(h + 16, z->e[i].crc), le32(h + 20, z->e[i].size), le32(h + 24, z->e[i].size);
+        le16(h + 28, (unsigned)nl), le32(h + 42, z->e[i].off);
+        fwrite(h, 1, 46, z->f), fwrite(z->e[i].name, 1, nl, z->f);
+        z->off += 46 + nl;
+        free(z->e[i].name);
+    }
+    unsigned char e[22];
+    memset(e, 0, sizeof e);
+    if (z->n > 0xffff || z->off >= 0xffffffffu) z->bad = 1;
+    le32(e, 0x06054b50), le16(e + 8, (unsigned)z->n), le16(e + 10, (unsigned)z->n), le32(e + 12, (uint32_t)(z->off - cd)), le32(e + 16, (uint32_t)cd);
+    fwrite(e, 1, 22, z->f);
+    free(z->e);
+}
+static void pk_str(FILE *h, const char *s)   /* BINUNICODE */
+{
+    const uint32_t n = (uint32_t)strlen(s);
+    unsigned char b[4];
+    le32(b, n);
+    fputc('X', h), fwrite(b, 1, 4, h), fwrite(s, 1, n, h);
+}
+static void pk_int(FILE *h, int64_t v)   /* BININT (signed 32) */
+{
+    unsigned char b[4];
+    le32(b, (uint32_t)(int32_t)v);
+    fputc('J', h), fwrite(b, 1, 4, h);
+}
+typedef struct { int n, cap; entry *e; const char **skip; int ns; } bents;
+static void base_ent(void *u, const char *name, int rank, const int64_t *shape, const float *v)
+{
+    bents *b = u;
+    for (int i = 0; i < b->ns; i++)
+        if (!strcmp(b->skip[i], name)) return;
+    if (b->n == b->cap) b->cap = b->cap ? 2 * b->cap : 64, b->e = realloc(b->e, sizeof *b->e * (size_t)b->cap);
+    entry *e = &b->e[b->n++];
+    int64_t m = 1;
+    e->name = strdup(name), e->rank = rank;
+    for (int d = 0; d < rank; d++) e->shape[d] = shape[d], m *= shape[d];
+    e->data = malloc(sizeof(float) * (size_t)(m ? m : 1));
+    memcpy(e->data, v, sizeof(float) * (size_t)m);
+}
+static void pk_tensor(FILE *h, const char *name, int sk, int rank, const int64_t *shape)
+{
+    char k[16];
+    snprintf(k, sizeof k, "%d", sk);
+    int64_t numel = 1;
+    for (int d = 0; d < rank; d++) numel *= shape[d];
+    pk_str(h, name);
+    fputs("ctorch._utils\n_rebuild_tensor_v2\n((", h);
+    pk_str(h, "storage"), fputs("ctorch\nFloatStorage\n", h), pk_str(h, k), pk_str(h, "cpu"), pk_int(h, numel);
+    fputs("tQ", h);   /* the persistent id */
+    pk_int(h, 0);
+    fputc('(', h);
+    for (int d = 0; d < rank; d++) pk_int(h, shape[d]);
+    fputc('t', h), fputc('(', h);
+    for (int d = 0; d < rank; d++) {
+        int64_t s = 1;
+        for (int e = d + 1; e < rank; e++) s *= shape[e];
+        pk_int(h, s);
+    }
+    fputs("t\x89" "ccollections\nOrderedDict\n)RtR", h);
+}
+int nt_save_pt(const char *path, const char *key, const char *base)
+{
+    nt_node **ps;
+    const int n = persist_list(&ps);
+    bents be = {0};
+    if (base) {   /* (the base checkpoint's tensors the program has no parameter for: buffers, modules it does not build) */
+        be.skip = malloc(sizeof *be.skip * (size_t)(n + 1));
+        for (int i = 0; i < n; i++)
+            if (ps[i]->trainable) be.skip[be.ns++] = ps[i]->name;
+        const int r = nwc_pt_each(base, key, base_ent, &be);
+        free(be.skip);
+        if (r < 0) { free(ps); return -1; }
+    }
+    char *pk = nullptr;
+    size_t pn = 0;
+    FILE *h = open_memstream(&pk, &pn);
+    fputs("\x80\x02}", h);   /* PROTO 2, the outer dict */
+    if (key) pk_str(h, key), fputc('}', h);
+    fputc('(', h);
+    int ns = 0;
+    for (int i = 0; i < n; i++)
+        if (ps[i]->trainable) pk_tensor(h, ps[i]->name, ns++, ps[i]->rank, ps[i]->shape);
+    for (int i = 0; i < be.n; i++) pk_tensor(h, be.e[i].name, ns++, be.e[i].rank, be.e[i].shape);
+    fputc('u', h);   /* SETITEMS */
+    if (key) fputc('s', h);
+    fputc('.', h);
+    fclose(h);
+    zipw z = {fopen(path, "wb")};
+    if (!z.f) { free(pk), free(ps); return -1; }
+    zip_add(&z, "archive/data.pkl", pk, pn);
+    zip_add(&z, "archive/byteorder", "little", 6);
+    free(pk);
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        if (!ps[i]->trainable) continue;
+        char nm[32];
+        snprintf(nm, sizeof nm, "archive/data/%d", k++);
+        float *d = tensor_f32(ps[i]);
+        zip_add(&z, nm, d, (size_t)nwc_numel(ps[i]) * 4);
+        free(d);
+    }
+    for (int i = 0; i < be.n; i++) {
+        char nm[32];
+        int64_t m = 1;
+        for (int d = 0; d < be.e[i].rank; d++) m *= be.e[i].shape[d];
+        snprintf(nm, sizeof nm, "archive/data/%d", k++);
+        zip_add(&z, nm, be.e[i].data, (size_t)m * 4);
+    }
+    free_entries(be.n, be.e);
+    zip_add(&z, "archive/version", "3\n", 2);
+    zip_end(&z);
+    free(ps);
+    const int bad = z.bad;
+    return fclose(z.f) || bad ? -1 : 0;
 }

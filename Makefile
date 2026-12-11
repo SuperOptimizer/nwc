@@ -4,7 +4,7 @@
 #   make examples   build/examples/*
 MCC   ?= $(HOME)/.local/mcc/mcc
 B     ?= build
-CFLAGS := -static -std=c23 -Werror=incompatible-pointer-types -O2 -march=native -ffast-math -g -pthread -D_GNU_SOURCE -MMD -Iinclude -Isrc -Ithird_party/volcomp
+CFLAGS := -static -std=c23 -Werror=incompatible-pointer-types -Wall -Wextra -Wconversion -Werror -O2 -march=native -ffast-math -g -pthread -D_GNU_SOURCE -MMD -Iinclude -Isrc -Ithird_party/volcomp
 CUDA  ?= $(dir $(MCC))cuda
 CFLAGS += -isystem $(CUDA)/include
 # the third-party libraries (blosc, zstd, lz4, z): beside mcc, else in ~/.local/mcc's (a desk-install without them)

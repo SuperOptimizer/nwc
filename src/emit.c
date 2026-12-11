@@ -547,7 +547,9 @@ static int qst_pf(const kern *k)
 static int qst_cl(const kern *k);
 static int qst_pf(const kern *k);
 static void emit_sub(sbuf *b, const kern *k, int root, int ind);
-static _Thread_local const int *sub_lvl;   /* (set: the nodes of a level below 2 are there already, not emitted again; emit_sub) */
+static _Thread_local const int *sub_lvl;
+static _Thread_local int sub_cut = -1;
+static _Thread_local int sub_extra = -1, sub_min = 2;   /* (a second root emitted with it; sub_lvl's nodes below level sub_min skipped) */   /* (>= 0: that node's value there already, its subexpression not emitted; emit_sub) */   /* (set: the nodes of a level below 2 are there already, not emitted again; emit_sub) */
 static int qst_wide(const kern *k)
 {
     static int off = -1;
@@ -569,7 +571,12 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
     const int64_t total = prod(k->shape, 0, r), nb = k->shape[r - 1], C = k->dc[2], S = k->dc[3], np = total / nb, so = nwc_slot_so(q);
     const unsigned long long seed = (unsigned long long)k->dc[1];
     if (cu) {
-        sb(b, "extern \"C\" __global__ void __launch_bounds__(256) k%d(", ki);
+        /* (the wide writer: 4 blocks an SM asked, 64 registers - at 78, 3 blocks, its loads too few in flight: winding's 65-channel
+           writers 7.8 -> 6.6 ms; 6 and 8 blocks slower. NWC_QST_MINB=n: n, 0 none) */
+        static int mb = -1;
+        if (mb < 0) mb = getenv("NWC_QST_MINB") ? atoi(getenv("NWC_QST_MINB")) : 4;
+        if (mb > 0 && qst_wide(k)) sb(b, "extern \"C\" __global__ void __launch_bounds__(256, %d) k%d(", mb, ki);
+        else sb(b, "extern \"C\" __global__ void __launch_bounds__(256) k%d(", ki);
         for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
         sb(b, ") {\n");
     } else {
@@ -628,6 +635,14 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         sb(b, "        {\n            const int ql = threadIdx.x >> 3, j0 = (threadIdx.x & 7) * %d;\n", CW / 8);
         sb(b, "            const int64_t pos = pos0 + ql;\n");
         sb(b, "            if (pos < %s) {\n", num('l', np));
+        if (CW / 8 == 4 && nb * bw % 4 == 0 && !(getenv("NWC_QST_PACK") && !atoi(getenv("NWC_QST_PACK")))) {   /* (a thread's 4 values, 8 bytes
+                                                                    aligned: one store, not four of 2 bytes. winding's 8.6 -> 7.8 ms) */
+            sb(b, "                if (blk0 * %d + j0 + 3 < %s) *(uint2 *)&b%d[(pos * %s + blk0) * %d + j0] = make_uint2((uint32_t)nwc_stbf(qt[j0 * 33 + ql]) | "
+                  "(uint32_t)nwc_stbf(qt[(j0 + 1) * 33 + ql]) << 16, (uint32_t)nwc_stbf(qt[(j0 + 2) * 33 + ql]) | (uint32_t)nwc_stbf(qt[(j0 + 3) * 33 + ql]) << 16);\n"
+                  "                else\n", bw, num('l', nb * bw), o, num('l', nb), bw);
+            sb(b, "                for (int i = 0; i < 4; i++) if (blk0 * %d + j0 + i < %s) b%d[(pos * %s + blk0) * %d + j0 + i] = nwc_stbf(qt[(j0 + i) * 33 + ql]);\n",
+               bw, num('l', nb * bw), o, num('l', nb), bw);
+        } else
         for (int i = 0; i < CW / 8; i++)
             sb(b, "                if (blk0 * %d + j0 + %d < %s) b%d[(pos * %s + blk0) * %d + j0 + %d] = nwc_stbf(qt[(j0 + %d) * 33 + ql]);\n", bw, i,
                num('l', nb * bw), o, num('l', nb), bw, i, i);
@@ -654,7 +669,14 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         sb(b, "            #pragma unroll\n            for (int i = 0; i < %d; i++) {\n                const int c = (int)(threadIdx.x >> 5) + 8 * i;\n", (bw + 7) / 8);
         if (bw % 8) sb(b, "                if (c >= %d) break;\n", bw);
         sb(b, "                const int64_t v%d = c;\n", r);
-        emit_level(b, &L, 2, 16);
+        if (!(getenv("NWC_QST_LAZY_POS") && !atoi(getenv("NWC_QST_LAZY_POS")))) {   /* (lazy selects here too: the channel is uniform
+                                                                               in a warp, so is a concat's piece - winding's
+                                                                               decoder writers loaded all three, 4.9x their floor.
+                                                                               NWC_QST_LAZY_POS=0: not) */
+            sub_lvl = L.lvl;
+            emit_sub(b, k, k->root, 16);
+            sub_lvl = nullptr;
+        } else emit_level(b, &L, 2, 16);
         sb(b, "                qt[c * 33 + pl] = ok ? t%d : 0.0f;\n            }\n        }\n        __syncthreads();\n", k->root);
     } else {
     sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", 32 * bw);
@@ -1086,6 +1108,29 @@ static int tmap_mix(void)
     if (v < 0) v = !getenv("NWC_TMAP_MIX") || atoi(getenv("NWC_TMAP_MIX"));
     return v;
 }
+/* a load of such a map: 1 a large operand read along the output's last axis o, 2 one contiguous along another axis (*ax, at
+   least 8 long), 0 neither (a small operand, a strided one) */
+static int tmap_cls(const kern *k, int o, int e, int *ax)
+{
+    const xn *x = &k->p.x[e];
+    const int64_t total = prod(k->shape, 0, k->rank);
+    if (k->p.prog->slot[x->a].numel * 4 < total) return 0;
+    int64_t v[2 * NT_MAXDIM + 4] = {0};
+    for (int d = 0; d < k->rank; d++) v[d] = k->shape[d] / 2;
+    const int64_t i0 = nwc_ieval(&k->p, x->b, v);
+    v[o]++;
+    const int64_t so = nwc_ieval(&k->p, x->b, v) - i0;
+    v[o]--;
+    if (so == 1) return 1;
+    for (int d = 0; d < k->rank; d++) {
+        if (d == o || k->shape[d] < 8) continue;
+        v[d]++;
+        const int64_t sd = nwc_ieval(&k->p, x->b, v) - i0;
+        v[d]--;
+        if (sd == 1) return *ax = d, 2;
+    }
+    return 0;
+}
 int nwc_cu_tmap(const kern *k, int *vo, int *vi)
 {
     static int off = -1;
@@ -1102,27 +1147,13 @@ int nwc_cu_tmap(const kern *k, int *vo, int *vi)
        concat's pick their operand there, not at the origin) */
     int ls[64], nl = 0, cnt[NT_MAXDIM] = {0}, co = 0;
     loads_of(k, k->root, ls, &nl, 64, 0);
-    int64_t v[2 * NT_MAXDIM + 4] = {0};
-    for (int d = 0; d < k->rank; d++) v[d] = k->shape[d] / 2;
     for (int i = 0; i < nl; i++) {
-        const xn *x = &k->p.x[ls[i]];
-        if (k->p.prog->slot[x->a].numel * 4 < total) continue;
-        const int64_t i0 = nwc_ieval(&k->p, x->b, v);
-        v[o]++;
-        const int64_t so = nwc_ieval(&k->p, x->b, v) - i0;
-        v[o]--;
-        if (so == 1) {   /* read along the output already */
+        int ax;
+        const int c = tmap_cls(k, o, ls[i], &ax);
+        if (c == 1) {   /* read along the output already */
             if (!tmap_mix()) return 0;
             co++;
-            continue;
-        }
-        for (int d = 0; d < k->rank; d++) {
-            if (d == o || k->shape[d] < 8) continue;
-            v[d]++;
-            const int64_t sd = nwc_ieval(&k->p, x->b, v) - i0;
-            v[d]--;
-            if (sd == 1) cnt[d]++;
-        }
+        } else if (c == 2) cnt[ax]++;
     }
     int bi = -1;
     for (int d = 0; d < k->rank; d++)
@@ -1136,6 +1167,47 @@ int64_t nwc_cu_tmap_tiles(const kern *k, int vo, int vi)
 {
     return prod(k->shape, 0, k->rank) / k->shape[vo] / k->shape[vi] * ((k->shape[vo] + 31) / 32) * ((k->shape[vi] + 31) / 32);
 }
+/* the node whose value the tile holds when the map also reads large operands along the output: the largest float subexpression
+   with every load along i and none along o (computed with the threads along i; the rest of the expression, those loads
+   with it, with the threads along o, so they coalesce too, not just hit L1 across the tile: a group norm's gradient plus a
+   row-major residual 2.3x its floor). -1: the whole expression a tile (none such, or NWC_TMAP_CUT=0) */
+static void mark_reach(const kern *k, int e, char *u);
+static void mark_reach_to(const kern *k, int e, char *u, const char *stop);
+static int tmap_cut(const kern *k, int o);
+int nwc_cu_tmap_cut(const kern *k, int vo) { return tmap_cut(k, vo); }
+static int tmap_cut(const kern *k, int o)
+{
+    static int off = -1;
+    if (off < 0) off = getenv("NWC_TMAP_CUT") && !strcmp(getenv("NWC_TMAP_CUT"), "0");
+    if (off) return -1;
+    int ls[64], nl = 0, cls[64], ax, no = 0, ni = 0;
+    loads_of(k, k->root, ls, &nl, 64, 0);
+    for (int i = 0; i < nl; i++) cls[i] = tmap_cls(k, o, ls[i], &ax), no += cls[i] == 1, ni += cls[i] == 2;
+    if (!no || !ni || nl >= 64) return -1;
+    const int n = k->p.n;
+    char *u = malloc((size_t)n + 1);
+    int best = -1, bsz = 0;
+    for (int e = 0; e < k->root; e++) {
+        if (k->p.x[e].ty != TY_F || k->p.x[e].k == X_CF) continue;
+        memset(u, 0, (size_t)n + 1);
+        mark_reach(k, e, u);
+        int ok = 1, sz = 0;
+        for (int i = 0; i < nl && ok; i++) ok = cls[i] == 1 ? !u[ls[i]] : cls[i] == 2 ? u[ls[i]] : 1;
+        if (!ok) continue;
+        for (int j = 0; j < n; j++) sz += u[j];
+        if (sz <= bsz) continue;
+        /* (and every path from the root to those loads through it: else the second pass would read them again, strided - a
+           SiLU's gradient uses its argument and its sigmoid as well as their product) */
+        char *c = calloc((size_t)n + 1, 1), *r = calloc((size_t)n + 1, 1);
+        c[e] = 1;
+        mark_reach_to(k, k->root, r, c);
+        for (int i = 0; i < nl && ok; i++) ok = cls[i] != 2 || !r[ls[i]];
+        free(c), free(r);
+        if (ok && sz > bsz) best = e, bsz = sz;
+    }
+    free(u);
+    return best;
+}
 /* a block a tile: the values computed with the threads along i (the operand's loads coalesce) into shared memory, then
    stored with the threads along o (the output's stores coalesce) */
 static void emit_tmap(sbuf *b, const jprog *p, const kern *k, int vo, int vi)
@@ -1143,18 +1215,28 @@ static void emit_tmap(sbuf *b, const jprog *p, const kern *k, int vo, int vi)
     const int64_t EO = k->shape[vo], EI = k->shape[vi], no = (EO + 31) / 32, ni = (EI + 31) / 32, nt = nwc_cu_tmap_tiles(k, vo, vi);
     int64_t rest[NT_MAXDIM];
     for (int d = 0; d < k->rank; d++) rest[d] = d == vo || d == vi ? 1 : k->shape[d];
+    const int cut = tmap_cut(k, vo);
     sb(b, "    __shared__ float tl[32][33];\n    const int tx = threadIdx.x & 31, ty = threadIdx.x >> 5;\n");
     sb(b, "    for (int tile = blockIdx.x; tile < %s; tile += gridDim.x) {\n", num('i', nt));
     sb(b, "        const int o0 = (int)%s * 32, i0 = (int)%s * 32, r = (int)%s;\n", umod("(unsigned)tile", no), umod(udiv("(unsigned)tile", no), ni),
        udiv("(unsigned)tile", no * ni));
+    static int unr = -1;   /* (the four rows a thread unrolled, their loads in flight together; NWC_TMAP_UNROLL=0: a loop) */
+    if (unr < 0) unr = !(getenv("NWC_TMAP_UNROLL") && !strcmp(getenv("NWC_TMAP_UNROLL"), "0"));
     for (int ph = 0; ph < 2; ph++) {
-        sb(b, "        for (int j = ty; j < 32; j += 8) {\n");
+        if (unr) sb(b, "        #pragma unroll\n        for (int jj = 0; jj < 4; jj++) {\n            const int j = ty + 8 * jj;\n");
+        else sb(b, "        for (int j = ty; j < 32; j += 8) {\n");
         sb(b, "            const int v%d = %s, v%d = %s;\n", vo, ph ? "o0 + tx" : "o0 + j", vi, ph ? "i0 + j" : "i0 + tx");
         unravel32(b, 0, k->rank, rest, "r", 12);
         sb(b, "            if (v%d < %s && v%d < %s) {\n", vo, num('l', EO), vi, num('l', EI));
         if (!ph) {
+            emit_sub(b, k, cut >= 0 ? cut : k->root, 16);
+            sb(b, "                tl[j][tx] = t%d;\n", cut >= 0 ? cut : k->root);
+        } else if (cut >= 0) {   /* (the rest of the expression, its loads along the output) */
+            sb(b, "                const float t%d = tl[tx][j];\n", cut);
+            sub_cut = cut;
             emit_sub(b, k, k->root, 16);
-            sb(b, "                tl[j][tx] = t%d;\n", k->root);
+            sub_cut = -1;
+            sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = (%s)t%d;\n", ctype(p->slot[k->out].dt), k->root);
         } else sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = (%s)tl[tx][j];\n", ctype(p->slot[k->out].dt));
         sb(b, "            }\n        }\n        __syncthreads();\n");
     }
@@ -1173,9 +1255,35 @@ int nwc_cu_colred(const kern *k)
            prod(k->red, 0, k->nred) >= 64;
 }
 
+/* a reduction to more outputs than a block reduction over the channels takes (256) whose largest operand runs along the
+   outputs, not the reduction (a [tokens][384] activation summed over the tokens: a LayerNorm's weight gradient, a bias'):
+   a column reduction (nwc_cu_colred, split over blocks along the reduction: nwc_cu_split), not a block an output reading its
+   column 4 bytes a sector (attention's 128 such sums 3.4x their floor). NWC_COLRED_WIDE=0: block reductions */
+static int col_wide(const kern *k)
+{
+    static int off = -1;
+    if (off < 0) off = getenv("NWC_COLRED_WIDE") && !strcmp(getenv("NWC_COLRED_WIDE"), "0");
+    if (off || k->kind != K_MAP || k->redop == R_NONE || prod(k->shape, 0, k->rank) <= 256) return 0;
+    int64_t best = 0;
+    const int l = big_load(k, k->root, &best, 0);
+    int rv = -1, ov = -1;
+    for (int r = 0; r < k->nred; r++)
+        if (k->red[r] > 1) rv = k->rank + r;
+    for (int d = 0; d < k->rank; d++)
+        if (k->shape[d] > 1) ov = d;
+    if (l < 0 || rv < 0 || ov < 0) return 0;
+    int64_t v[2 * NT_MAXDIM + 4] = {0};
+    const int ix = k->p.x[l].b;
+    const int64_t i0 = nwc_ieval(&k->p, ix, v);
+    v[rv] = 1;
+    const int64_t dr = nwc_ieval(&k->p, ix, v) - i0;
+    v[rv] = 0, v[ov] = 1;
+    const int64_t dout = nwc_ieval(&k->p, ix, v) - i0;
+    return dout == 1 && dr != 1 && dr != -1;
+}
 int nwc_cu_blockred(const kern *k)
 {
-    return k->kind == K_MAP && k->redop != R_NONE && prod(k->shape, 0, k->rank) <= 4096 && prod(k->red, 0, k->nred) >= 512;
+    return k->kind == K_MAP && k->redop != R_NONE && prod(k->shape, 0, k->rank) <= 4096 && prod(k->red, 0, k->nred) >= 512 && !col_wide(k);
 }
 
 /* a block reduction to at most 256 outputs along one axis that is the contiguous one of its largest operand (a channel sum
@@ -1244,6 +1352,14 @@ int nwc_cu_split(const jprog *p, const kern *k)
     if (nwc_cu_chred(p, k)) {   /* blocks along the reduction, a thread at least 64 positions (a function of the shape alone) */
         const int64_t T = prod(k->shape, 0, k->rank), F = k->rperm ? k->rperm : 1, J = 256 / (T * F), R = prod(k->red, 0, k->nred) / F;
         const int64_t S = R / (J * 64);
+        return S < 1 ? 1 : S > 1024 ? 1024 : (int)S;
+    }
+    if (col_wide(k) && nwc_cu_colred(k)) {   /* (about 512 blocks, a warp at least 64 rows) */
+        const int64_t nb = (prod(k->shape, 0, k->rank) + 31) / 32, R = prod(k->red, 0, k->nred);
+        if (k->redop != R_SUM || p->slot[k->out].dt != NT_F32 || R >= (1ll << 31)) return 1;
+        int64_t S = (512 + nb - 1) / nb;
+        if (S > R / (8 * 64)) S = R / (8 * 64);
+        if (S * nb > 65535) S = 65535 / nb;
         return S < 1 ? 1 : S > 1024 ? 1024 : (int)S;
     }
     if (!nwc_cu_blockred(k) || k->redop != R_SUM || (p->slot[k->out].dt != NT_F32 && p->slot[k->out].dt != NT_I32)) return 1;
@@ -1585,14 +1701,21 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
     }
     if (cr) {   /* 32 outputs a block, a warp an eighth of the reduction each */
         const int64_t R = prod(k->red, 0, k->nred), nb = (total + 31) / 32;
+        const int S = k->part ? nwc_cu_split(p, k) : 1;   /* (S > 1: S blocks each, the partials summed in order by the last) */
         sb(b, "    __shared__ %s sh[8][33];\n    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;\n", aty);
-        sb(b, "    for (int64_t blk = blockIdx.x; blk < %s; blk += gridDim.x) {\n", num('l', nb));
+        if (S > 1) {
+            sb(b, "    __shared__ int last;\n");
+            sb(b, "    for (int64_t blk = %s, part = %s; blk < %s; blk += %s) {\n", udiv("blockIdx.x", S), umod("blockIdx.x", S), num('l', nb), num('l', nb));
+        } else sb(b, "    for (int64_t blk = blockIdx.x; blk < %s; blk += gridDim.x) {\n", num('l', nb));
         sb(b, "        const int p = (int)blk * 32 + lane;\n");
         acc_init(b, k, aty, 8);
         sb(b, "        if (p < %s) {\n", num('l', total));
         unravel32(b, 0, k->rank, k->shape, "p", 12);
         emit_level(b, &L, 1, 12);
-        if (R < (1ll << 31)) {
+        if (S > 1) {
+            sb(b, "            for (int q = (int)part * 8 + w; q < %s; q += %d) {\n", num('i', R), 8 * S);
+            unravel32(b, k->rank, k->rank + k->nred, k->red, "q", 16);
+        } else if (R < (1ll << 31)) {
             sb(b, "            for (int q = w; q < %s; q += 8) {\n", num('i', R));
             unravel32(b, k->rank, k->rank + k->nred, k->red, "q", 16);
         } else {
@@ -1605,9 +1728,21 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         sb(b, "        if (w == 0) {\n            for (int j = 1; j < 8; j++) {\n                const %s u = sh[j][lane];\n", aty);
         if (k->redop == R_SUM) sb(b, "                acc += u;\n");
         else sb(b, "                acc = u > acc ? u : acc;\n");
-        sb(b, "            }\n            if (p < %s) {\n", num('l', total));
-        unravel32(b, 0, k->rank, k->shape, "p", 16);
-        sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = (%s)acc;\n            }\n        }\n", ctype(p->slot[k->out].dt));
+        if (S > 1) {   /* (lower.c: the counters, then the partials [total][S]) */
+            const int ps = k->part - 1;
+            sb(b, "            }\n            if (p < %s) ((volatile float *)b%d)[%s + (int64_t)p * %d + part] = acc;\n            __threadfence();\n        }\n",
+               num('l', total), ps, num('l', total), S);
+            sb(b, "        __syncthreads();\n        if (threadIdx.x == 0) last = atomicAdd((unsigned *)&b%d[blk], 1u) == %s;\n        __syncthreads();\n", ps,
+               num('u', S - 1));
+            sb(b, "        if (last && w == 0 && p < %s) {\n            __threadfence();\n            float a = 0;\n", num('l', total));
+            sb(b, "            for (int j = 0; j < %d; j++) a += ((volatile float *)b%d)[%s + (int64_t)p * %d + j];\n", S, ps, num('l', total), S);
+            unravel32(b, 0, k->rank, k->shape, "p", 12);
+            sb(b, "            b%d[", k->out), out_index(b, k), sb(b, "] = (%s)a;\n        }\n", ctype(p->slot[k->out].dt));
+        } else {
+            sb(b, "            }\n            if (p < %s) {\n", num('l', total));
+            unravel32(b, 0, k->rank, k->shape, "p", 16);
+            sb(b, "                b%d[", k->out), out_index(b, k), sb(b, "] = (%s)acc;\n            }\n        }\n", ctype(p->slot[k->out].dt));
+        }
         sb(b, "        __syncthreads();\n    }\n}\n");
         lv_free(&L);
         return;
@@ -1682,7 +1817,13 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         for (int d = k->rank - 1; d >= 0; d--)
             if (d != f && k->shape[d] > 1) sb(b, "        const int64_t v%d = (p / %s) %% %s;\n", d, num('l', s), num('l', k->shape[d])), s *= k->shape[d];
     } else unravel_vars(b, k, 0, k->rank, k->shape, "p", 8);
-    emit_level(b, &L, 1, 8);
+    if (k->kind == K_SCATTER && !(getenv("NWC_SCATTER_LAZY") && !strcmp(getenv("NWC_SCATTER_LAZY"), "0"))) {
+        /* (a select's arms as branches: a scatter of a 12-piece concat loaded every piece's index and value, 20x its floor.
+           NWC_SCATTER_LAZY=0: not) */
+        sub_lvl = L.lvl, sub_min = 1, sub_extra = k->aux;
+        emit_sub(b, k, k->root, 8);
+        sub_lvl = nullptr, sub_min = 2, sub_extra = -1;
+    } else emit_level(b, &L, 1, 8);
     int ind = 8, l = 2;
     if (k->kind == K_SCATTER && k->part) {
         /* deterministic: the value into its output's 128-bit fixed point (integer part, then 64 bits of fraction: every f32 in
@@ -1765,6 +1906,20 @@ static void mark_reach(const kern *k, int e, char *u)
     default: break;
     }
 }
+/* ... not entering the nodes stop marks */
+static void mark_reach_to(const kern *k, int e, char *u, const char *stop)
+{
+    if (e < 0 || u[e] || stop[e]) return;
+    u[e] = 1;
+    const xn *x = &k->p.x[e];
+    switch (x->k) {
+    case X_LOAD: case X_RAND: mark_reach_to(k, x->b, u, stop); break;
+    case X_UN: case X_CAST: case X_QUANT: mark_reach_to(k, x->a, u, stop); break;
+    case X_BIN: mark_reach_to(k, x->a, u, stop), mark_reach_to(k, x->b, u, stop); break;
+    case X_SEL: mark_reach_to(k, x->a, u, stop), mark_reach_to(k, x->b, u, stop), mark_reach_to(k, x->c, u, stop); break;
+    default: break;
+    }
+}
 /* ... reaching from e, not through the edge from node s to its child ch */
 static void mark_reach_cut(const kern *k, int e, char *u, int s, int ch)
 {
@@ -1813,10 +1968,16 @@ static void emit_sub(sbuf *b, const kern *k, int root, int ind)
 {
     const int n = k->p.n;
     char *u = calloc((size_t)n + 1, 1);
-    mark_reach(k, root, u);
+    if (sub_cut >= 0) {
+        char *c = calloc((size_t)n + 1, 1);
+        c[sub_cut] = 1;   /* (not entered: marked already) */
+        mark_reach_to(k, root, u, c);
+        free(c);
+    } else mark_reach(k, root, u);
+    if (sub_extra >= 0) mark_reach(k, sub_extra, u);
     if (sub_lvl)
         for (int e = 0; e < n; e++)
-            if (u[e] && sub_lvl[e] >= 0 && sub_lvl[e] < 2) u[e] = 0;
+            if (u[e] && sub_lvl[e] >= 0 && sub_lvl[e] < sub_min) u[e] = 0;
     int nsel = 0;
     for (int e = 0; e < n; e++) nsel += u[e] && k->p.x[e].k == X_SEL;
     if (!nsel || !lazy_sel()) {
@@ -1840,6 +2001,7 @@ static void emit_sub(sbuf *b, const kern *k, int root, int ind)
             memset(ra, 0, (size_t)n + 1), memset(rc, 0, (size_t)n + 1);
             mark_reach(k, a, ra);
             mark_reach_cut(k, root, rc, s, a);
+            if (sub_extra >= 0) mark_reach_cut(k, sub_extra, rc, s, a);
             int ld = 0;   /* (loads, a transcendental 2) */
             for (int e = 0; e < n; e++) {
                 const xn *y = &k->p.x[e];
@@ -3143,6 +3305,46 @@ static void emit_cu_gemm_fin(sbuf *b, const jprog *p, int ki, const gcfg *c, con
     sb(b, "        b%d[t%d] = a;\n    }\n}\n", k->out, k->gout);
 }
 int nwc_gemm_fin(const kern *k, const gcfg *c) { return c->split > 1 && k->part; }
+/* NWC_PERFLINT: a built GEMM's slower paths, as emit_cu_gemm_main takes them under its schedule */
+void nwc_gemm_lint(const jprog *p, int ki)
+{
+    const kern *k = &p->k[ki];
+    const gcfg *c = &p->cfg[ki];
+    const char *gm = getenv("NWC_GEMM");
+    char d[64];
+    snprintf(d, sizeof d, "%lld x %lld x %lld", (long long)k->gm, (long long)k->gn, (long long)k->gk);
+    if (c->prec == GP_F32 && gm && strcmp(gm, "f32"))
+        nwc_lint(p, ki, "gemm-f32", -1, nullptr, k->dfma ? "nt_matmul, not nt_matmul_f32, where bf16 products suffice" : "a tile the tensor cores take (the tuner's choice; NWC_TUNE=1)",
+                 "GEMM %s on f32 FMA, not the tensor cores%s", d, k->dfma ? " (nt_matmul_f32)" : "");
+    if (c->prec != GP_BF16) return;
+    const int WY = c->tm, WX = c->tn, NW = WY * WX, BM = c->bm, BN = c->bn, BK = c->bk, NTL = BN / WX / 8;
+    if (k->gmx && !gemm_mqok(k, c)) {
+        const char *why = !nwc_gpu_has(GPU_MXMMA) ? "no block-scaled mma on this GPU" : k->gsym ? "a symmetric product (X X^T)" : !gemm_q(k) ? "NWC_GEMM_MXQ=0"
+                        : !k->part ? "no scratch slot for the rounded operands" : "its tile (BN / warps not a multiple of 16, or over 48 KB of stages)";
+        nwc_lint(p, ki, "gemm-mx-staged", -1, nullptr, "a tile of multiples of 16 a warp (the tuner's), or bf16 for this GEMM's site",
+                 "MX GEMM %s rounds its operands each k step in staging (the slow form), not once: %s", d, why);
+    }
+    if (k->gmx && !nwc_gpu_has(GPU_MXMMA))
+        nwc_lint(p, ki, "prec-site", -1, nullptr, "the site's format bf16 on this GPU", "GEMM %s's MX site runs as bf16: no block-scaled mma", d);
+    if (gemm_mqok(k, c)) return;
+    ldop la, lb;
+    ld_init(&la, k, k->ga, BM, BK, c->aord, 32 * NW, 1, "v1", "m0", k->gm, "a");
+    ld_init(&lb, k, k->gbx, BN, BK, c->bord, 32 * NW, 2, "v2", "n0", k->gn, "b");
+    const char *ep = getenv("NWC_GEMM_PIPE");
+    const int pipe = la.cnt && lb.cnt && la.cnt % 2 == 0 && lb.cnt % 2 == 0 && !(ep && !strcmp(ep, "0"));
+    if (!pipe)
+        nwc_lint(p, ki, "gemm-nopipe", -1, nullptr, "operands that are plain loads or short expressions (materialise the operand: a buffer)",
+                 "GEMM %s not software pipelined: an operand's per-thread elements are not fixed (%s)", d, !la.cnt ? "A" : !lb.cnt ? "B" : "odd count");
+    else {
+        const int va = ld_vec(k, &la, k->ga, 1, k->gm), vb = ld_vec(k, &lb, k->gbx, 2, k->gn);
+        if (!va || !vb)
+            nwc_lint(p, ki, "gemm-scalar-load", -1, nullptr, "the operand contiguous along k (or along its rows, 4 at a time), K and the row count multiples of 4",
+                     "GEMM %s loads operand %s a float at a time (no float4: not contiguous, or a size not a multiple of 4)", d, !va && !vb ? "A and B" : !va ? "A" : "B");
+        if (k->gmx && !(BK == 32 && NTL % 2 == 0 && (va == 4 || BM * 8 % (32 * NW) == 0) && (vb == 4 || BN * 8 % (32 * NW) == 0)))
+            nwc_lint(p, ki, "prec-site", -1, nullptr, "a tile with BK 32 and an even count of n tiles a warp (the tuner's)", "GEMM %s's MX site runs as bf16: its tile has no MX form", d);
+    }
+    ld_free(&la), ld_free(&lb);
+}
 static void emit_cu_gemm_body(sbuf *b, const jprog *p, int ki, const gcfg *c, const char *name)
 {
     emit_cu_gemm_main(b, p, ki, c, name);

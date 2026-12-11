@@ -590,6 +590,63 @@ Open:
 - Long-k GEMMs: ssl_heads' bf16 2048 x 2048 x 32768 is 4.13 ms under ptxas against a 2.35 ms floor (split-k already fills
   the waves, `ksplit`): the mma loop's efficiency; own SASS 23.6 ms.
 
+## Remarks: nwc-remark v1, NWC_PERFLINT
+
+Every layer that takes a slower path than its best, or can say why a kernel is slow, records a **remark** into one sink
+(src/perflint.c). The run is profiled (as `NWC_PROFILE=min`); at exit each remark gets the time it is estimated to cost,
+joined to its kernel by name. `NWC_PERFLINT=1` prints them ranked by that cost (`NWC_PERFLINT_TOP=n`, default 40);
+`NWC_REMARKS=<abs path>` appends them machine-readable (`1` or `-`: stderr). Both cost nothing when unset.
+
+**Recording** (jit.h):
+
+    void nwc_remark(const char *layer, int tier, const jprog *p, int k, const nt_node *t,
+                    const char *cat, double frac, const char *fix, const char *fmt, ...);
+
+- `layer`: a token: `lower`, `emit`, `conv`, `gemm`, `attn`, `prec`, `tune`, `search`, `plan`, `mem`, `dp`, `arch`, `run`
+  (mcc's lines come in as `mcc` / `sass`, the profile's own as `prof`).
+- `tier`: 1 a fallback (a slower path taken), 2 measured (the profile: a kernel above 2x its floor), 3 static advice.
+- `p, k`: the program and kernel index (`k < 0` or `p` null: no kernel yet, e.g. a precision site at its choice); `t`: the
+  trace node it is about (null: the kernel's own node, kern `lid`).
+- `cat`: a fixed token naming the case (`conv-pad`, `gemm-scalar-load`, `fusion-blocked`, ...); `frac`: the fraction of
+  the kernel's time it costs, `< 0` unknown (it then gets its share of the kernel's gap to the floor, split among the
+  kernel's other unknown-cost remarks); `fix`: what to change, in the net or in nwc; `fmt`: what was done and why.
+- `nwc_lint(p, k, cat, frac, op, fix, fmt, ...)` is the same with the layer taken from the category and tier 1.
+
+The tuner and the schedule search remark their decisions (`tune-gemm`, `tune-conv`, `search`, tier 3, no cost of their own): the schedule picked, the candidates timed and illegal, why the search stopped, and the tuned time against the floor.
+Remarks are kept once a kernel and category; a program freed before it ran (a schedule-search candidate) drops its own.
+
+**Line format** (one line a remark, tab-separated, no tabs inside a field; `-` for an empty field):
+
+    nwc-remark v1  layer  tier  kernel  op  prov  est_ms  conf  category  reason  fix
+
+- `kernel`: the kernel key, the extern "C" symbol as in the PTX: `q<16 hex>` (jit.c `nwc_kcanon`, a name from the
+  kernel's text, so the same in every run, net and mode). A GEMM's pre kernel `q.._p` and a finisher `q.._f` belong to
+  `q..`.
+- `op`: the trace node, `n<id>` (nt_node `id`: creation order, stable for the same program).
+- `prov`: the net op: its kind, shape and the nearest named parameter it reads (`conv 65->32 [1,32,192,192,192] of
+  decoder.up3.conv.weight`); mcc's lines give `file:line:col` here.
+- `est_ms`: estimated ms lost a run of the kernel (`-`: it never ran, or no kernel).
+- `conf`: `real` (from this run's compile and its measured time), `standalone` (mcc compiling the kernel alone).
+
+**Kernel records**: the same file gets one line a kernel name, its measured time a step:
+`nwc-kernel v1  kernel  count  ms  floor_ms  lost_ms  what  prov` (count: the kernels of that name, a net's repeated blocks).
+**Step remarks** (`nwc_remark_ms`, layer `run`) have no kernel and carry their own measured ms a step: the host's time in each
+phase of a step outside enqueueing and waiting for the device (`step-host`: user code, graph build, key, uploads, downloads;
+from the 4th run on, as NWC_HOSTTIME), `step-nograph` under NWC_GRAPH=0.
+
+**nwc explain** `[-s steps] [-o file] <net> [infer|train]` runs examples/nets/<net> (or a program path with its arguments) under
+NWC_EXPLAIN=1, NWC_KEEP_SOURCE=1 and NWC_REMARKS=file: the kernels ranked by ms above their floor a step, each with its net
+op, every layer's remarks (lowering, emitters, the tuner's picks, mcc's with the source line) and its time against its floor;
+the step's remarks first. `nwc explain --diff A B` compares two runs' files: the kernels by the change in their ms (joined by
+key, else by net op and kind: a kernel whose text changed has a new key, shown `~`), the remarks gone and new (tier 1 and 2).
+scripts/mainreport.sh (warmmain runs it after its gate) keeps one per main for a few nets in /data/nwc-explain/<sha>/ on
+forlindesk2, each diffed against the previous main's.
+
+**mcc's remarks** (microc's `-Rperf`): nwc sets `MCC_PERF_REMARKS` to a per-run file when unset, so the JIT's compiles and
+the runtime's own-SASS passes append there: `function TAB tier TAB category TAB est TAB file:line:col TAB text; fix: hint
+TAB confidence` (tier 1 fallbacks, 3 advisory; older mccs without the tier field parse too). They join the report by
+kernel key; kernels compiled in an earlier run are not compiled again, so a fresh `NWC_CACHE` sees them all.
+
 ## Step replay (GPU)
 
 A step's work goes on one stream: input uploads are async copies from pinned memory, each kernel's launch (grid, block,
