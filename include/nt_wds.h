@@ -60,6 +60,12 @@ typedef struct {
     int side, grid, max_wsheets, pts_per_sheet, max_ssheets, min_valid_verts;
     int upsample;   /* the surfaces' grid refinement: 0 nt_surf_upsample_for(scale), else this factor (1: as stored) */
     double spacing, anchor_jitter_vx, normal_jitter_deg, anchor_center_frac;
+    /* the train split's other crops: villa's manifests ({"items": [{"path": .npy u8 cube}]}, unlabelled: band / code / normal
+       unsupervised, no sheets; pseudo: {"items": [{"ct_path": .npy, "sheets_path": .npz of pts_zyx f16 [K][R][C][3] and valid}]},
+       sheets from generate_pseudo_sheets.py: points and surface sheets, code 0) and their shares of the draws */
+    const char *unlabeled_manifest, *pseudo_manifest;
+    double unlabeled_fraction, pseudo_fraction;
+    int force_aug, aug_flip[3], aug_perm[3];   /* parity checks: this flip and transpose, also on the val split */
 } nt_wds_cfg;
 void nt_wds_cfg_default(nt_wds_cfg *c);
 typedef struct nt_wds nt_wds;
@@ -74,7 +80,7 @@ typedef struct {
     float *anchor, *frame, *gt_pts;   /* [M][3], [M][3][3] (rows t_u, t_v, n; z y x), [M][grid][grid][3] */
     uint8_t *gt_valid;                /* [M][grid][grid] */
     int64_t low[3];                   /* x y z */
-    int scroll, window;
+    int scroll, window, kind;         /* kind: 0 labelled, 1 pseudo-sheet, 2 unlabelled */
     /* parity checks (nt_wds_get with keep set): every attempt's cube read and the surface windows it drew */
     int nattempt;
     struct nt_wds_attempt { int64_t low[3]; uint8_t *ct; int nsurf; char **path; nt_surf *grid; } *attempt;
@@ -89,6 +95,9 @@ void nt_wds_close(nt_wds *d);
 /* scipy.ndimage.distance_transform_edt(~mask, return_indices=True)'s feature transform (its Voronoi algorithm, so its ties):
    ft[(z * H + y) * W + x][3] = the nearest mask voxel (z y x), -1 when there is none */
 void nt_wds_feature_transform(const uint8_t *mask, int D, int H, int W, int32_t *ft);
+char **nt_wds_manifest(const char *path, const char *k1, const char *k2, int *n);
+/* a .npy (or member NAME of a .npz: stored or deflated) as its bytes: descr ("|u1", "<f2", "|b1" ...), shape; malloc'd */
+void *nt_npy_read(const char *path, const char *member, char descr[16], int64_t shape[8], int *rank);
 int nt_wds_tile_held(const char *scroll, int64_t tx, int64_t ty, int64_t tz);
 void nt_blake2s(const void *in, size_t n, uint8_t *out, int outlen);
 void nt_wds_pyshuffle(uint32_t seed, int *v, int n);          /* random.Random(seed).shuffle(v) */

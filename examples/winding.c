@@ -1623,7 +1623,8 @@ static int data_main(int argc, char **argv)
     return 0;
 }
 
-/* winding item INDEX.json train|val IDX OUTDIR [--seed N] [--upsample K]: JointAtlasDataset's item IDX as files (ct.u8, band.u8,
+/* winding item INDEX.json train|val IDX OUTDIR [--seed N] [--upsample K] [--aug FZ FY FX P0 P1 P2] [--pseudo MANIFEST FRAC]
+   [--unlabeled MANIFEST FRAC]: JointAtlasDataset's item IDX as files (ct.u8, band.u8,
    code.u8, normal.i8, pts.f32, sid.i64, pvalid.u8, anchor.f32, frame.f32, gtp.f32, gtv.u8, info.txt) and, for
    scripts/wds_parity.py, each attempt's cube and surface windows (a<k>/) */
 static int item_main(int argc, char **argv)
@@ -1632,10 +1633,17 @@ static int item_main(int argc, char **argv)
     nt_wds_cfg cfg;
     nt_wds_cfg_default(&cfg);
     uint64_t seed = 1;
-    for (int i = 6; i + 1 < argc; i += 2)
-        if (!strcmp(argv[i], "--seed")) seed = strtoull(argv[i + 1], nullptr, 10);
-        else if (!strcmp(argv[i], "--upsample")) cfg.upsample = atoi(argv[i + 1]);
-        else if (!strcmp(argv[i], "--side")) cfg.side = atoi(argv[i + 1]);
+    for (int i = 6; i < argc; i++)
+        if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed = strtoull(argv[++i], nullptr, 10);
+        else if (!strcmp(argv[i], "--upsample") && i + 1 < argc) cfg.upsample = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--side") && i + 1 < argc) cfg.side = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--pseudo") && i + 2 < argc) cfg.pseudo_manifest = argv[++i], cfg.pseudo_fraction = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--unlabeled") && i + 2 < argc) cfg.unlabeled_manifest = argv[++i], cfg.unlabeled_fraction = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--aug") && i + 6 < argc) {   /* flips z y x, then the transpose */
+            cfg.force_aug = 1;
+            for (int a = 0; a < 3; a++) cfg.aug_flip[a] = atoi(argv[++i]);
+            for (int a = 0; a < 3; a++) cfg.aug_perm[a] = atoi(argv[++i]);
+        }
     nt_wds_index ix;
     if (nt_wds_index_load(argv[2], &ix)) { fprintf(stderr, "winding item: %s\n", nt_wds_error()); return 1; }
     nt_wds *d = nt_wds_open(&ix, !strcmp(argv[3], "val"), &cfg);
@@ -1653,8 +1661,8 @@ static int item_main(int argc, char **argv)
     W("anchor.f32", it.anchor, 12 * (size_t)it.M), W("frame.f32", it.frame, 36 * (size_t)it.M), W("gtp.f32", it.gt_pts, 12 * G2 * (size_t)it.M);
     W("gtv.u8", it.gt_valid, G2 * (size_t)it.M);
     char info[512];
-    int n = snprintf(info, sizeof info, "low %lld %lld %lld\nscroll %d\nM %d\ndominant_axis %d\nnum_sheets %d\nattempts %d\n", (long long)it.low[0],
-                     (long long)it.low[1], (long long)it.low[2], it.scroll, it.M, it.dominant_axis, it.num_sheets, it.nattempt);
+    int n = snprintf(info, sizeof info, "low %lld %lld %lld\nscroll %d\nM %d\ndominant_axis %d\nnum_sheets %d\nattempts %d\nkind %d\n", (long long)it.low[0],
+                     (long long)it.low[1], (long long)it.low[2], it.scroll, it.M, it.dominant_axis, it.num_sheets, it.nattempt, it.kind);
     W("info.txt", info, (size_t)n);
     for (int a = 0; a < it.nattempt; a++) {
         const struct nt_wds_attempt *at = &it.attempt[a];
@@ -1718,9 +1726,26 @@ static int shards_main(int argc, char **argv)
     return 0;
 }
 
+/* winding crop ZARR Z Y X D H W OUT.u8: a region of a volume as raw u8 (for scripts/wds_parity.py) */
+static int crop_main(int argc, char **argv)
+{
+    if (argc < 10) return 2;
+    int64_t c[6];
+    for (int i = 0; i < 6; i++) c[i] = atoll(argv[3 + i]);
+    nt_arr *a = nt_arr_open(argv[2]);
+    uint8_t *b = malloc((size_t)(c[3] * c[4] * c[5]));
+    if (!a || nt_arr_read(a, c, NT_D_U8, b)) { fprintf(stderr, "winding crop: %s\n", nt_data_error()); return 1; }
+    FILE *f = fopen(argv[9], "wb");
+    const int ok = f && fwrite(b, 1, (size_t)(c[3] * c[4] * c[5]), f) == (size_t)(c[3] * c[4] * c[5]);
+    if (f) fclose(f);
+    free(b), nt_arr_close(a);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 3 && !strcmp(argv[1], "volume")) return volume_main(argc, argv);
+    if (argc >= 3 && !strcmp(argv[1], "crop")) return crop_main(argc, argv);
     if (argc >= 3 && !strcmp(argv[1], "shards")) return shards_main(argc, argv);
     if (argc >= 3 && !strcmp(argv[1], "item")) return item_main(argc, argv);
     if (argc >= 3 && (!strcmp(argv[1], "index") || !strcmp(argv[1], "dumpsurf"))) return data_main(argc, argv);

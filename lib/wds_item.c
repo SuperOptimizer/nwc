@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zlib.h>
 #include "nt_data.h"
 #include "nt_wds.h"
 
@@ -337,6 +338,129 @@ static int resample(const float *zyx, const uint8_t *valid, int64_t R, int64_t C
     return 0;
 }
 
+/* ---- .npy / .npz ---- */
+static void *npy_parse(const uint8_t *b, size_t n, char descr[16], int64_t shape[8], int *rank)
+{
+    if (n < 10 || memcmp(b, "\x93NUMPY", 6)) return nullptr;
+    const size_t hl = b[6] == 1 ? (size_t)(b[8] | b[9] << 8) : (size_t)(b[8] | b[9] << 8 | b[10] << 16 | (uint32_t)b[11] << 24), ho = b[6] == 1 ? 10 : 12;
+    if (ho + hl > n) return nullptr;
+    char *h = strndup((const char *)b + ho, hl);
+    const char *d = strstr(h, "'descr'"), *f = strstr(h, "'fortran_order'"), *sp = strstr(h, "'shape'");
+    if (!d || !sp || (f && strstr(f, "True") == f + 17)) return free(h), nullptr;
+    d = strchr(d + 7, '\'');
+    const char *de = d ? strchr(d + 1, '\'') : nullptr;
+    if (!d || !de || de - d - 1 >= 16) return free(h), nullptr;
+    memcpy(descr, d + 1, (size_t)(de - d - 1)), descr[de - d - 1] = 0;
+    *rank = 0;
+    for (const char *q = strchr(sp, '(') + 1; *q && *q != ')' && *rank < 8;) {
+        while (*q == ' ' || *q == ',') q++;
+        if (*q == ')') break;
+        shape[(*rank)++] = strtoll(q, (char **)&q, 10);
+    }
+    free(h);
+    int64_t cnt = 1;
+    for (int i = 0; i < *rank; i++) cnt *= shape[i];
+    const int es = atoi(descr + 2) > 0 ? atoi(descr + 2) : 1;
+    if (ho + hl + (size_t)(cnt * es) > n) return nullptr;
+    void *o = malloc((size_t)(cnt * es) + 1);
+    memcpy(o, b + ho + hl, (size_t)(cnt * es));
+    return o;
+}
+void *nt_npy_read(const char *path, const char *member, char descr[16], int64_t shape[8], int *rank)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return nullptr;
+    fseek(f, 0, SEEK_END);
+    const long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *b = malloc((size_t)n + 1);
+    const size_t got = fread(b, 1, (size_t)n, f);
+    fclose(f);
+    void *o = nullptr;
+    if (!member) o = npy_parse(b, got, descr, shape, rank);
+    else   /* zip local headers: the member NAME (or NAME.npy) */
+        for (size_t at = 0; at + 30 <= got && !o;) {
+            const uint8_t *L = b + at;
+            if (L[0] != 'P' || L[1] != 'K' || L[2] != 3 || L[3] != 4) break;
+            const int method = L[8] | L[9] << 8;
+            const size_t cs = (size_t)(L[18] | L[19] << 8 | L[20] << 16 | (uint32_t)L[21] << 24), us = (size_t)(L[22] | L[23] << 8 | L[24] << 16 | (uint32_t)L[25] << 24);
+            const size_t nl = (size_t)(L[26] | L[27] << 8), xl = (size_t)(L[28] | L[29] << 8), data = at + 30 + nl + xl;
+            const size_t ml = strlen(member);
+            const int hit = (nl == ml && !memcmp(L + 30, member, ml)) || (nl == ml + 4 && !memcmp(L + 30, member, ml) && !memcmp(L + 30 + ml, ".npy", 4));
+            if (data + cs > got) break;
+            if (hit && method == 0) o = npy_parse(b + data, cs, descr, shape, rank);
+            else if (hit && method == 8) {
+                uint8_t *u = malloc(us + 1);
+                z_stream zs = {0};
+                zs.next_in = b + data, zs.avail_in = (uInt)cs, zs.next_out = u, zs.avail_out = (uInt)us;
+                if (inflateInit2(&zs, -MAX_WBITS) == Z_OK && inflate(&zs, Z_FINISH) == Z_STREAM_END) o = npy_parse(u, us, descr, shape, rank);
+                inflateEnd(&zs), free(u);
+            }
+            at = data + cs;
+        }
+    free(b);
+    return o;
+}
+static float half2f(uint16_t h)
+{
+    const uint32_t s = (uint32_t)(h >> 15) << 31, e = h >> 10 & 31, m = h & 1023;
+    uint32_t u;
+    if (e == 0) {
+        if (!m) u = s;
+        else { float f = ldexpf((float)m, -24); memcpy(&u, &f, 4), u |= s; }
+    } else if (e == 31) u = s | 0x7f800000u | m << 13;
+    else u = s | (e + 112) << 23 | m << 13;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+/* ---- _apply_3d_aug: flips (axes z y x), then out = transpose(in, perm), on cubes, the normal field (zyx order inside: flipped
+   components negated, components permuted) and points; a sheet's grid points likewise ---- */
+static void aug_cube(uint8_t *v, int S, const int *fl, const int *pm, uint8_t *tmp)
+{
+    memcpy(tmp, v, (size_t)S * S * S);
+    for (int i0 = 0; i0 < S; i0++)
+        for (int i1 = 0; i1 < S; i1++)
+            for (int i2 = 0; i2 < S; i2++) {
+                int o[3] = {i0, i1, i2}, c[3];   /* out index o; in index along axis pm[k] is o[k], then the flip */
+                for (int k = 0; k < 3; k++) c[pm[k]] = o[k];
+                for (int a = 0; a < 3; a++) c[a] = fl[a] ? S - 1 - c[a] : c[a];
+                v[((int64_t)i0 * S + i1) * S + i2] = tmp[((int64_t)c[0] * S + c[1]) * S + c[2]];
+            }
+}
+static void aug_points(float *p, int64_t n, const uint8_t *valid, int S, const int *fl, const int *pm)
+{
+    for (int64_t i = 0; i < n; i++) {
+        float q[3];
+        for (int a = 0; a < 3; a++) q[a] = fl[a] && (!valid || valid[i]) ? ((float)S - 1.0f) - p[3 * i + a] : p[3 * i + a];
+        for (int k = 0; k < 3; k++) p[3 * i + k] = q[pm[k]];
+    }
+}
+static void aug_item(nt_wds_item *it, const int *fl, const int *pm)
+{
+    const int S = it->side;
+    const int64_t S3 = (int64_t)S * S * S;
+    uint8_t *tmp = malloc((size_t)S3);
+    aug_cube(it->ct, S, fl, pm, tmp), aug_cube(it->band, S, fl, pm, tmp), aug_cube(it->code, S, fl, pm, tmp);
+    int8_t *nz[3];   /* zyx components */
+    for (int a = 0; a < 3; a++) nz[a] = it->normal + (int64_t)(2 - a) * S3, aug_cube((uint8_t *)nz[a], S, fl, pm, tmp);
+    for (int a = 0; a < 3; a++)
+        if (fl[a])
+            for (int64_t i = 0; i < S3; i++) nz[a][i] = (int8_t)-nz[a][i];
+    int8_t *cp = malloc(3 * (size_t)S3);   /* component k of the result: component pm[k]; back to x y z */
+    for (int k = 0; k < 3; k++) memcpy(cp + (int64_t)(2 - k) * S3, nz[pm[k]], (size_t)S3);
+    memcpy(it->normal, cp, 3 * (size_t)S3), free(cp), free(tmp);
+    aug_points(it->pts_zyx, it->npts, it->pts_valid, S, fl, pm);
+    for (int k = 0; k < 3; k++)
+        if (pm[k] == it->dominant_axis) { it->dominant_axis = k; break; }
+}
+static void rperm3(rng_t *r, int *pm)
+{
+    pm[0] = 0, pm[1] = 1, pm[2] = 2;
+    for (int i = 2; i > 0; i--) { const int j = (int)rint_(r, 0, i + 1), t = pm[i]; pm[i] = pm[j], pm[j] = t; }
+}
+
 /* ---- the dataset ---- */
 typedef struct { char *path; nt_surf s; uint64_t used; } scache_t;
 struct nt_wds {
@@ -352,6 +476,8 @@ struct nt_wds {
     scache_t *sc;
     int nsc;
     uint64_t clock;
+    char **unl, **pse;   /* the train split's unlabelled cubes, pseudo-sheet (cube, sheets) pairs */
+    int nunl, npse;
 };
 enum { SCACHE = 256 };
 
@@ -375,6 +501,8 @@ nt_wds *nt_wds_open(const nt_wds_index *ix, int split, const nt_wds_cfg *cfg)
             for (int a = 0; a < 3; a++) d->blo[d->boff[s] + p][a] = (float)ix->scroll[s].patch[p].lo[a], d->bhi[d->boff[s] + p][a] = (float)ix->scroll[s].patch[p].hi[a];
     d->sc = calloc(SCACHE, sizeof *d->sc);
     pthread_mutex_init(&d->mu, nullptr);
+    if (!split && cfg->unlabeled_manifest && cfg->unlabeled_fraction > 0) d->unl = nt_wds_manifest(cfg->unlabeled_manifest, "path", nullptr, &d->nunl);
+    if (!split && cfg->pseudo_manifest && cfg->pseudo_fraction > 0) d->pse = nt_wds_manifest(cfg->pseudo_manifest, "ct_path", "sheets_path", &d->npse);
     return d;
 }
 int nt_wds_len(const nt_wds *d) { return d->nwin; }
@@ -384,6 +512,9 @@ void nt_wds_close(nt_wds *d)
     for (int s = 0; s < d->ix->nscroll; s++)
         if (d->vol[s]) nt_arr_close(d->vol[s]);
     for (int i = 0; i < d->nsc; i++) free(d->sc[i].path), nt_surf_free(&d->sc[i].s);
+    for (int i = 0; i < 2 * d->nunl; i++) free(d->unl[i]);
+    for (int i = 0; i < 2 * d->npse; i++) free(d->pse[i]);
+    free(d->unl), free(d->pse);
     free(d->sc), free(d->vol), free(d->boff), free(d->blo), free(d->bhi), free(d->multi), free(d->single);
     pthread_mutex_destroy(&d->mu);
     free(d);
@@ -664,8 +795,8 @@ static int build_targets(const nt_wds_cfg *cfg, const uint8_t *ct, const drawn_t
 }
 
 /* ---- _extract_canonical_sheets ---- */
-typedef struct { float *zyx; uint8_t *valid; int64_t R, C; } lsheet_t;
-static int extract_sheets(const nt_wds_cfg *cfg, int augment, const lsheet_t *ls, int nls, rng_t *rng, nt_wds_item *it)
+typedef struct lsheet_t { float *zyx; uint8_t *valid; int64_t R, C; } lsheet_t;
+static int extract_sheets(const nt_wds_cfg *cfg, int augment, const struct lsheet_t *ls, int nls, rng_t *rng, nt_wds_item *it)
 {
     const int S = cfg->side, G = cfg->grid;
     float(*used)[3] = malloc(sizeof *used * (size_t)(nls + 1));
@@ -786,6 +917,124 @@ static nt_arr *volume(nt_wds *d, int s)
     return a;
 }
 
+/* a u8 cube's S^3 crop at (z0, y0, x0) */
+static uint8_t *npy_cube(const char *path, int *bs)
+{
+    char de[16];
+    int64_t sh[8];
+    int rk;
+    uint8_t *b = nt_npy_read(path, nullptr, de, sh, &rk);
+    if (b && (rk != 3 || sh[0] != sh[1] || sh[1] != sh[2] || strcmp(de + 1, "u1"))) free(b), b = nullptr;
+    *bs = b ? (int)sh[0] : 0;
+    return b;
+}
+static void crop(const uint8_t *b, int bs, int z0, int y0, int x0, int S, uint8_t *o)
+{
+    for (int z = 0; z < S; z++)
+        for (int y = 0; y < S; y++) memcpy(o + ((int64_t)z * S + y) * S, b + ((int64_t)(z + z0) * bs + y + y0) * bs + x0, (size_t)S);
+}
+static void blank_targets(nt_wds_item *it)
+{
+    const int64_t S3 = (int64_t)it->side * it->side * it->side;
+    memset(it->band, 0, (size_t)S3), memset(it->code, 0, (size_t)S3), memset(it->normal, 0, 3 * (size_t)S3);
+    memset(it->pts_zyx, 0, sizeof(float) * 3 * (size_t)it->npts), memset(it->pts_valid, 0, (size_t)it->npts);
+    for (int i = 0; i < it->npts; i++) it->pts_sid[i] = -1;
+    it->dominant_axis = 0, it->num_sheets = 0, it->M = 0;
+}
+/* _sample_unlabeled: a random crop of a random cube, flipped and transposed; nothing supervised */
+static int sample_unlabeled(nt_wds *d, rng_t *rng, nt_wds_item *it)
+{
+    const int S = d->cfg.side;
+    int bs;
+    uint8_t *b = npy_cube(d->unl[2 * rint_(rng, 0, d->nunl)], &bs);
+    if (!b || bs < S) return free(b), -1;
+    const int mo = bs - S, z0 = mo > 0 ? (int)rint_(rng, 0, mo + 1) : 0, y0 = mo > 0 ? (int)rint_(rng, 0, mo + 1) : 0, x0 = mo > 0 ? (int)rint_(rng, 0, mo + 1) : 0;
+    crop(b, bs, z0, y0, x0, S, it->ct), free(b);
+    blank_targets(it);
+    int fl[3], pm[3];
+    for (int a = 0; a < 3; a++) fl[a] = (int)rint_(rng, 0, 2);
+    rperm3(rng, pm);
+    uint8_t *tmp = malloc((size_t)S * S * S);
+    aug_cube(it->ct, S, fl, pm, tmp), free(tmp);
+    it->kind = 2, it->scroll = -1;
+    return 0;
+}
+static int extract_sheets(const nt_wds_cfg *cfg, int augment, const struct lsheet_t *ls, int nls, rng_t *rng, nt_wds_item *it);
+/* _sample_pseudo: a crop of a pseudo-labelled cube near its centre, its verified sheets as points and canonical grids */
+static int sample_pseudo(nt_wds *d, rng_t *rng, nt_wds_item *it)
+{
+    const nt_wds_cfg *cfg = &d->cfg;
+    const int S = cfg->side;
+    for (int t = 0; t < 8; t++) {
+        const int64_t k = rint_(rng, 0, d->npse);
+        int bs;
+        uint8_t *b = npy_cube(d->pse[2 * k], &bs);
+        if (!b || bs < S) { free(b); continue; }
+        const int co = (bs - S) / 2 > 0 ? (bs - S) / 2 : 0, lo = co - 8 > 0 ? co - 8 : 0, hi = co + 8 < bs - S ? co + 8 : bs - S;
+        const int z0 = hi > lo ? (int)rint_(rng, lo, hi + 1) : lo, y0 = hi > lo ? (int)rint_(rng, lo, hi + 1) : lo, x0 = hi > lo ? (int)rint_(rng, lo, hi + 1) : lo;
+        crop(b, bs, z0, y0, x0, S, it->ct), free(b);
+        char de[16], dv[16];
+        int64_t sp[8], sv[8];
+        int rp, rv;
+        uint16_t *ph = nt_npy_read(d->pse[2 * k + 1], "pts_zyx", de, sp, &rp);
+        uint8_t *vb = nt_npy_read(d->pse[2 * k + 1], "valid", dv, sv, &rv);
+        if (!ph || !vb || rp != 4 || sp[3] != 3 || rv != 3 || sv[0] != sp[0] || sv[1] != sp[1] || sv[2] != sp[2] || strcmp(de + 1, "f2") || !sp[0]) {
+            free(ph), free(vb);
+            continue;
+        }
+        const int K = (int)sp[0];
+        const int64_t RC = sp[1] * sp[2];
+        struct lsheet_t *ls = calloc((size_t)K, sizeof *ls);
+        const float off[3] = {(float)z0, (float)y0, (float)x0};
+        for (int s = 0; s < K; s++) {
+            ls[s].R = sp[1], ls[s].C = sp[2], ls[s].zyx = malloc(sizeof(float) * 3 * (size_t)RC), ls[s].valid = malloc((size_t)RC);
+            for (int64_t i = 0; i < RC; i++) {
+                for (int a = 0; a < 3; a++) ls[s].zyx[3 * i + a] = half2f(ph[(s * RC + i) * 3 + a]) - off[a];
+                ls[s].valid[i] = vb[s * RC + i] != 0;
+            }
+        }
+        free(ph), free(vb);
+        int fl[3], pm[3];
+        for (int a = 0; a < 3; a++) fl[a] = (int)rint_(rng, 0, 2);
+        rperm3(rng, pm);
+        uint8_t *tmp = malloc((size_t)S * S * S);
+        aug_cube(it->ct, S, fl, pm, tmp), free(tmp);
+        for (int s = 0; s < K; s++) aug_points(ls[s].zyx, RC, nullptr, S, fl, pm);
+        for (int i = K - 1; i > 0; i--) { const int j = (int)rint_(rng, 0, i + 1); struct lsheet_t x = ls[i]; ls[i] = ls[j], ls[j] = x; }
+        blank_targets(it);
+        int cur = 0, nw = 0;
+        for (int s = 0; s < K && nw < cfg->max_wsheets; s++) {
+            int64_t n = 0, *in = malloc(sizeof(int64_t) * (size_t)RC);
+            for (int64_t i = 0; i < RC; i++) {
+                const float *p = ls[s].zyx + 3 * i;
+                int ok = ls[s].valid[i];
+                for (int a = 0; a < 3; a++) ok &= p[a] >= 1.0f && p[a] <= (float)S - 2.0f;
+                if (ok) in[n++] = i;
+            }
+            if (n >= 16) {
+                const int kk = n < cfg->pts_per_sheet ? (int)n : cfg->pts_per_sheet;
+                for (int i = 0; i < kk; i++) {   /* rng.choice(n, kk, replace=False) */
+                    const int64_t j = rint_(rng, i, n), x = in[i];
+                    in[i] = in[j], in[j] = x;
+                    memcpy(it->pts_zyx + 3 * (cur + i), ls[s].zyx + 3 * in[i], 12), it->pts_sid[cur + i] = s, it->pts_valid[cur + i] = 1;
+                }
+                cur += kk, nw++;
+            }
+            free(in);
+        }
+        it->num_sheets = nw;
+        free(it->anchor), free(it->frame), free(it->gt_pts), free(it->gt_valid);
+        it->anchor = it->frame = it->gt_pts = nullptr, it->gt_valid = nullptr;
+        it->M = extract_sheets(cfg, 1, ls, K, rng, it);
+        for (int s = 0; s < K; s++) free(ls[s].zyx), free(ls[s].valid);
+        free(ls);
+        if (cur < 16 || !it->M) continue;
+        it->kind = 1, it->scroll = -1;
+        return 0;
+    }
+    return -1;
+}
+
 int nt_wds_get(nt_wds *d, int64_t idx, uint64_t seed, int keep, nt_wds_item *it)
 {
     const nt_wds_cfg *cfg = &d->cfg;
@@ -797,6 +1046,13 @@ int nt_wds_get(nt_wds *d, int64_t idx, uint64_t seed, int keep, nt_wds_item *it)
     it->side = S, it->grid = cfg->grid, it->npts = maxp;
     it->ct = malloc((size_t)S3), it->band = malloc((size_t)S3), it->code = malloc((size_t)S3), it->normal = malloc(3 * (size_t)S3);
     it->pts_zyx = calloc((size_t)maxp * 3, sizeof(float)), it->pts_sid = malloc(sizeof(int64_t) * (size_t)maxp), it->pts_valid = malloc((size_t)maxp);
+    if (augment && (d->npse || d->nunl)) {   /* a pseudo-sheet crop, else an unlabelled one, by their shares */
+        const double u = runif(&rng);
+        if (d->npse && u < cfg->pseudo_fraction) {
+            if (!sample_pseudo(d, &rng, it)) return 0;
+        } else if (d->nunl && u < cfg->pseudo_fraction + cfg->unlabeled_fraction && !sample_unlabeled(d, &rng, it))
+            return 0;
+    }
     if (!d->nwin) return -1;
     for (int attempt = 0; attempt < 20; attempt++) {
         const nt_wds_window *w;
@@ -859,6 +1115,17 @@ int nt_wds_get(nt_wds *d, int64_t idx, uint64_t seed, int keep, nt_wds_item *it)
             memset(it->pts_zyx, 0, sizeof(float) * 3 * (size_t)maxp), memset(it->pts_valid, 0, (size_t)maxp);
             for (int i = 0; i < maxp; i++) it->pts_sid[i] = -1;
             ok = build_targets(cfg, it->ct, dr, ndr, augment ? &rng : nullptr, it) >= 8;
+        }
+        if (ok && (augment || cfg->force_aug)) {   /* the cube, its targets and points, and the sheets alike; then the sheets' order */
+            int fl[3], pm[3];
+            if (cfg->force_aug) memcpy(fl, cfg->aug_flip, sizeof fl), memcpy(pm, cfg->aug_perm, sizeof pm);
+            else {
+                for (int a = 0; a < 3; a++) fl[a] = (int)rint_(&rng, 0, 2);
+                rperm3(&rng, pm);
+            }
+            aug_item(it, fl, pm);
+            for (int i = 0; i < nls; i++) aug_points(ls[i].zyx, ls[i].R * ls[i].C, nullptr, S, fl, pm);
+            for (int i = nls - 1; i > 0 && augment; i--) { const int j = (int)rint_(&rng, 0, i + 1); lsheet_t x = ls[i]; ls[i] = ls[j], ls[j] = x; }
         }
         if (ok) {
             free(it->anchor), free(it->frame), free(it->gt_pts), free(it->gt_valid);

@@ -631,3 +631,23 @@ void nt_wds_index_free(nt_wds_index *ix)
     free(ix->scroll), free(ix->train), free(ix->val);
     memset(ix, 0, sizeof *ix);
 }
+
+/* a villa crop manifest's items ({"items": [{k1: path, k2: path}]}) whose files exist: n pairs, path[2 i], path[2 i + 1] */
+char **nt_wds_manifest(const char *path, const char *k1, const char *k2, int *n)
+{
+    *n = 0;
+    char *txt = slurp(path, nullptr);
+    jv j;
+    if (!txt || jload(txt, &j)) return free(txt), nullptr;
+    free(txt);
+    const jv *it = jget(&j, "items");
+    char **o = calloc(2 * (size_t)(it && it->t == 'a' ? it->n : 0) + 2, sizeof *o);
+    for (int i = 0; it && it->t == 'a' && i < it->n; i++) {
+        const char *a = jstr(jget(&it->kid[i], k1)), *b = k2 ? jstr(jget(&it->kid[i], k2)) : nullptr;
+        struct stat st;
+        if (!a || stat(a, &st) || (k2 && (!b || stat(b, &st)))) continue;
+        o[2 * *n] = dupstr(a), o[2 * *n + 1] = b ? dupstr(b) : nullptr, (*n)++;
+    }
+    jfree(&j);
+    return o;
+}

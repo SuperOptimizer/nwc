@@ -159,3 +159,93 @@ static int test_wds_edt(void)
     return bad ? fprintf(stderr, "%d voxels' features are not nearest\n", bad), 1 : 0;
 }
 NWC_TEST_F(wds_edt, NWC_T_QUICK);
+
+/* pseudo-sheet and unlabelled crops from synthetic files: a 40^3 cube; an .npz (stored, as np.savez) of 3 planar sheets
+   z = 8, 16, 24 (float16 zyx, 30 x 30 vertices one voxel apart); crops of 32: the sheets' points stay on planes of one axis */
+static void npy_hdr(FILE *f, const char *descr, const char *shape, size_t *len)
+{
+    char h[128];
+    int n = snprintf(h, sizeof h, "{'descr': '%s', 'fortran_order': False, 'shape': (%s), }", descr, shape);
+    while ((n + 11) % 64) h[n++] = ' ';
+    h[n - 1] = '\n';
+    const uint8_t pre[10] = {0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0, (uint8_t)n, 0};
+    fwrite(pre, 1, 10, f), fwrite(h, 1, (size_t)n, f);
+    if (len) *len = 10 + (size_t)n;
+}
+static uint16_t f2h(float v) { return v == 0 ? 0 : (uint16_t)(((int)floorf(log2f(v)) + 15) << 10 | (uint16_t)((v / exp2f(floorf(log2f(v))) - 1) * 1024)); }
+static void zip_member(FILE *f, const char *name, const void *npyhdr, size_t hl, const void *data, size_t dl)
+{
+    const uint32_t n = (uint32_t)(hl + dl), nl = (uint32_t)strlen(name);
+    const uint8_t L[30] = {'P', 'K', 3, 4, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (uint8_t)n, (uint8_t)(n >> 8), (uint8_t)(n >> 16), (uint8_t)(n >> 24),
+                           (uint8_t)n, (uint8_t)(n >> 8), (uint8_t)(n >> 16), (uint8_t)(n >> 24), (uint8_t)nl, 0, 0, 0};
+    fwrite(L, 1, 30, f), fwrite(name, 1, nl, f), fwrite(npyhdr, 1, hl, f), fwrite(data, 1, dl, f);
+}
+static int test_wds_crops(void)
+{
+    char d[200], p[300], q[300], m1[300], m2[300], cmd[400];
+    snprintf(d, sizeof d, "%s/nwc_wdsc_%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
+    snprintf(cmd, sizeof cmd, "mkdir -p %s", d);
+    if (system(cmd)) return 1;
+    enum { B = 40, K = 3, R = 30 };
+    static uint8_t cube[B * B * B];
+    for (int i = 0; i < B * B * B; i++) cube[i] = (uint8_t)(i % 251);
+    snprintf(p, sizeof p, "%s/ct.npy", d);
+    FILE *f = fopen(p, "wb");
+    npy_hdr(f, "|u1", "40, 40, 40", nullptr), fwrite(cube, 1, sizeof cube, f), fclose(f);
+    static uint16_t pts[K * R * R * 3];
+    static uint8_t val[K * R * R];
+    for (int k = 0; k < K; k++)
+        for (int r = 0; r < R; r++)
+            for (int c = 0; c < R; c++) {
+                uint16_t *o = pts + ((k * R + r) * R + c) * 3;
+                o[0] = f2h(8.0f * (float)(k + 1)), o[1] = f2h((float)r + 5), o[2] = f2h((float)c + 5), val[(k * R + r) * R + c] = 1;
+            }
+    snprintf(q, sizeof q, "%s/sheets.npz", d);
+    f = fopen(q, "wb");
+    uint8_t hb[2][256];
+    size_t hl[2];
+    FILE *mf = fmemopen(hb[0], 256, "wb");
+    npy_hdr(mf, "<f2", "3, 30, 30, 3", &hl[0]), fclose(mf);
+    mf = fmemopen(hb[1], 256, "wb");
+    npy_hdr(mf, "|b1", "3, 30, 30", &hl[1]), fclose(mf);
+    zip_member(f, "pts_zyx.npy", hb[0], hl[0], pts, sizeof pts), zip_member(f, "valid.npy", hb[1], hl[1], val, sizeof val);
+    fclose(f);
+    snprintf(m1, sizeof m1, "%s/pseudo.json", d), snprintf(m2, sizeof m2, "%s/unl.json", d);
+    f = fopen(m1, "w"), fprintf(f, "{\"items\": [{\"ct_path\": \"%s\", \"sheets_path\": \"%s\"}]}", p, q), fclose(f);
+    f = fopen(m2, "w"), fprintf(f, "{\"items\": [{\"path\": \"%s\"}]}", p), fclose(f);
+    nt_wds_index ix = {.side = 32, .nscroll = 0};
+    nt_wds_cfg cfg;
+    nt_wds_cfg_default(&cfg);
+    cfg.side = 32, cfg.grid = 9, cfg.spacing = 2.0, cfg.min_valid_verts = 10, cfg.max_ssheets = 3;
+    cfg.pseudo_manifest = m1, cfg.pseudo_fraction = 1.0;
+    int bad = 0;
+    for (int which = 0; which < 2; which++) {
+        if (which) cfg.pseudo_fraction = 0, cfg.unlabeled_manifest = m2, cfg.unlabeled_fraction = 1.0;
+        nt_wds *ds = nt_wds_open(&ix, 0, &cfg);
+        for (uint64_t seed = 1; seed <= 6; seed++) {
+            nt_wds_item it;
+            if (nt_wds_get(ds, 0, seed, 0, &it)) { bad++; continue; }
+            if (which) bad += it.kind != 2 || it.M || it.num_sheets;
+            else {
+                bad += it.kind != 1 || it.num_sheets != 3 || it.M < 1;
+                int axis = -1;   /* the axis every point has on a multiple-of-8 plane (minus the crop's offset) */
+                for (int a = 0; a < 3 && axis < 0; a++) {
+                    int n = 0, on = 1;
+                    for (int i = 0; i < it.npts; i++)
+                        if (it.pts_valid[i]) n++, on &= fabsf(it.pts_zyx[3 * i + a] - rintf(it.pts_zyx[3 * i + a])) < 1e-3f;
+                    if (on && n == 3 * 64) axis = a;
+                }
+                bad += axis < 0;
+            }
+            int64_t s = 0;
+            for (int i = 0; i < 32 * 32 * 32; i++) s += it.ct[i];
+            bad += s == 0;
+            nt_wds_item_free(&it);
+        }
+        nt_wds_close(ds);
+    }
+    snprintf(cmd, sizeof cmd, "rm -r %s", d);
+    if (system(cmd)) return 1;
+    return bad ? fprintf(stderr, "crops: %d checks failed\n", bad), 1 : 0;
+}
+NWC_TEST_F(wds_crops, NWC_T_QUICK);

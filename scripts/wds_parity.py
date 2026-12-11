@@ -208,6 +208,189 @@ def cmd_item(a, wd):
     sys.exit(1 if bad else 0)
 
 
+def cmd_aug(a, wd):
+    """_apply_3d_aug and the sheets' flip and transpose: villa's, on nwc's val item (identical to villa's: `item`), against nwc's
+    with the same flips and transpose forced (winding item --aug)."""
+    import itertools
+    import vesuvius.neural_tracing.winding_models.atlas_surface.dataset as sd
+    work = os.path.abspath(a.work)
+    S, bad, n = a.side, 0, 0
+    for idx in a.idx:
+        base = os.path.join(work, f"val{idx}")
+        if not os.path.isfile(os.path.join(base, "info.txt")):
+            subprocess.run([a.nwc, "item", a.index, "val", str(idx), base], check=True, capture_output=True)
+        f = lambda o, nm, t, sh=None: np.fromfile(os.path.join(o, nm), t).reshape(sh) if sh else np.fromfile(os.path.join(o, nm), t)
+        info = dict(l.split(None, 1) for l in open(os.path.join(base, "info.txt")).read().splitlines())
+        last = os.path.join(base, f"a{int(info['attempts']) - 1}")
+        lx, ly, lz = map(int, open(os.path.join(last, "low.txt")).read().split())
+        lo_zyx = np.array([lz, ly, lx], np.float32)
+        sheets = []
+        j = 0
+        while os.path.isdir(os.path.join(last, f"s{j}")):
+            g = SurfDir(os.path.join(last, f"s{j}"))
+            v = g.valid & np.isfinite(g.xyz).all(-1) & (g.xyz[..., 0] >= 0) & (g.xyz[..., 1] >= 0) & (g.xyz[..., 2] >= 0)
+            sheets.append((g.xyz[..., ::-1] - lo_zyx[None, None, :], v))
+            j += 1
+        combos = list(itertools.product(itertools.product((0, 1), repeat=3), itertools.permutations((0, 1, 2))))
+        for flips, perm in combos[:: a.every]:
+            o = os.path.join(work, f"aug{idx}")
+            subprocess.run([a.nwc, "item", a.index, "val", str(idx), o, "--aug", *map(str, flips), *map(str, perm)], check=True, capture_output=True)
+            ct, tb, tc, tn, pz, dom, _, _ = wd._apply_3d_aug(f(base, "ct.u8", np.uint8, (S, S, S)), f(base, "band.u8", np.uint8, (S, S, S)),
+                                                            f(base, "code.u8", np.uint8, (S, S, S)), f(base, "normal.i8", np.int8, (3, S, S, S)),
+                                                            f(base, "pts.f32", np.float32, (-1, 3)), f(base, "pvalid.u8", np.uint8).astype(bool),
+                                                            int(info["dominant_axis"]), tuple(map(bool, flips)), perm)
+            ls = sd._apply_3d_sym_sheets_only(sheets, S, tuple(map(bool, flips)), perm)
+            an, fr, gp, gv = sd._extract_canonical_sheets(ls, side=S, grid_size=49, spacing=5.0, max_sheets=7, min_valid_verts=60, augment=False,
+                                                         anchor_jitter_vx=0.0, normal_jitter_deg=0.0, rng=None)
+            oinfo = dict(l.split(None, 1) for l in open(os.path.join(o, "info.txt")).read().splitlines())
+            out = []
+            ok = all([cmp("ct", ct, f(o, "ct.u8", np.uint8, (S, S, S)), out), cmp("band", tb, f(o, "band.u8", np.uint8, (S, S, S)), out),
+                      cmp("code", tc, f(o, "code.u8", np.uint8, (S, S, S)), out), cmp("normal", tn, f(o, "normal.i8", np.int8, (3, S, S, S)), out),
+                      cmp("pts", pz, f(o, "pts.f32", np.float32, (-1, 3)), out),
+                      cmp("anchor", np.stack(an) if an else np.zeros((0, 3), np.float32), f(o, "anchor.f32", np.float32, (-1, 3)), out),
+                      cmp("frame", np.stack(fr) if fr else np.zeros((0, 3, 3), np.float32), f(o, "frame.f32", np.float32, (-1, 3, 3)), out),
+                      cmp("gt_pts", np.stack(gp) if gp else np.zeros((0, 49, 49, 3), np.float32), f(o, "gtp.f32", np.float32, (-1, 49, 49, 3)), out),
+                      cmp("gt_valid", np.stack(gv) if gv else np.zeros((0, 49, 49), bool), f(o, "gtv.u8", np.uint8, (-1, 49, 49)).astype(bool), out),
+                      int(oinfo["dominant_axis"]) == dom])
+            n += 1
+            bad += not ok
+            if not ok:
+                print(f"val {idx} flips {flips} perm {perm}: DIFFERS\n  " + "\n  ".join(out))
+        print(f"val {idx}: {len(combos[:: a.every])} flip/transpose combinations checked")
+    print(f"aug: {n - bad}/{n} identical")
+    sys.exit(1 if bad else 0)
+
+
+def upsample_window(xyz, valid, scale, lower, upper, k_fixed=0, reach=196.0):
+    """nt_surf_upsample over surface_window's rows and columns (lib/wds_item.c), in numpy's float32"""
+    v = valid & np.isfinite(xyz).all(-1) & (xyz >= 0).all(-1)
+    inb = v & (xyz >= np.asarray(lower, np.float64) - reach).all(-1) & (xyz <= np.asarray(upper, np.float64) + reach).all(-1)
+    if not inb.any():
+        return np.zeros((0, 0, 3), np.float32), np.zeros((0, 0), bool)
+    rr, cc = np.nonzero(inb)
+    R, C = xyz.shape[:2]
+    r0, r1, c0, c1 = max(rr.min() - 1, 0), min(rr.max() + 1, R - 1), max(cc.min() - 1, 0), min(cc.max() + 1, C - 1)
+    k = k_fixed or (1 if not scale > 0 or scale >= 1 / 3 else int(np.ceil(1.0 / (3.0 * scale))))
+    def idx(lo, hi, n):
+        I = np.arange((hi - lo) * k + 1)
+        Rr, i = lo + I // k, I % k
+        last = (Rr == hi) & (hi > lo)
+        Rr, i = np.where(last, Rr - 1, Rr), np.where(last, k, i)
+        return Rr, i.astype(np.float32) / np.float32(k), np.minimum(Rr + 1, n - 1)
+    Ra, u, Rb = idx(r0, r1, R)
+    Ca, w, Cb = idx(c0, c1, C)
+    u, w = u[:, None, None], w[None, :, None]
+    xs = np.where(v[..., None], xyz, np.float32(-1))
+    pa, pb, pc, pd = xs[Ra][:, Ca], xs[Rb][:, Ca], xs[Ra][:, Cb], xs[Rb][:, Cb]
+    t = pa * (1 - u) * (1 - w) + pb * u * (1 - w) + pc * (1 - u) * w + pd * u * w
+    u2, w2 = u[..., 0], w[..., 0]
+    ok = (np.where((u2 < 1) & (w2 < 1), v[Ra][:, Ca], True) & np.where((u2 > 0) & (w2 < 1), v[Rb][:, Ca], True)
+          & np.where((u2 < 1) & (w2 > 0), v[Ra][:, Cb], True) & np.where((u2 > 0) & (w2 > 0), v[Rb][:, Cb], True))
+    return np.where(ok[..., None], t, np.float32(-1)).astype(np.float32), ok
+
+
+def item_stats(it, S):
+    gv = np.asarray(it["gt_valid_33"]).reshape(-1, 49 * 49)
+    code = np.asarray(it["code"]).ravel()
+    nrm = np.asarray(it["target_normal"]).reshape(3, -1)
+    return {"surface sheets": gv.shape[0], "valid vertices / sheet": gv.sum(1).mean() if gv.shape[0] else np.nan,
+            "winding sheets": int(it["num_sheets"]), "points": int(np.asarray(it["pts_valid"]).sum()),
+            "band > 0": float((np.asarray(it["target_band"]) > 0).mean()), "code 1": float((code == 1).mean()),
+            "code 2": float((code == 2).mean()), "code 3": float((code == 3).mean()), "normal known": float((np.abs(nrm).sum(0) > 0).mean()),
+            "dominant axis": int(it["dominant_axis"]),
+            "anchor to centre": float(np.linalg.norm(np.asarray(it["anchor_zyx"]) - (S - 1) / 2, axis=1).mean()) if gv.shape[0] else np.nan}
+
+
+def cmd_train(a, wd):
+    """The train split, statistically: villa's JointAtlasDataset(index, "train") (unseeded) and nwc's (seeds 1..N) over the
+    windows inside one fetched shard (villa reads the shard's voxels as raw u8 from `winding crop`)."""
+    import vesuvius.neural_tracing.winding_models.atlas_surface.dataset as sd
+    work = os.path.abspath(a.work)
+    os.makedirs(work, exist_ok=True)
+    ix = json.load(open(a.index))
+    S, SH, P = a.side, 1024, 24 + 8 + 2
+    best = {}
+    for w in ix["train_windows"]:
+        key = (w["scroll_idx"],) + tuple((c - P) // SH for c in w["low_xyz"])
+        if all((c - P) // SH == (c + S + P) // SH for c in w["low_xyz"]):
+            best.setdefault(key, []).append(w)
+    key, wins = max(best.items(), key=lambda kv: len(kv[1]))
+    sc = ix["scrolls"][key[0]]
+    print(f"train: {len(wins)} windows inside shard x y z {key[1:]} of {sc['scroll']}")
+    sub = dict(ix, train_windows=wins, val_windows=[])
+    sixp = os.path.join(work, "train_index.json")
+    json.dump(sub, open(sixp, "w"))
+    raw = os.path.join(work, "shard.u8")
+    ox, oy, oz = (c * SH for c in key[1:])
+    if not os.path.isfile(raw):
+        subprocess.run([a.nwc, "crop", sc["volume"], str(oz), str(oy), str(ox), str(SH), str(SH), str(SH), raw], check=True)
+    vox = np.memmap(raw, np.uint8, "r", shape=(SH, SH, SH))
+    shape = tuple(json.load(open(os.path.join(sc["volume"], "zarr.json")))["shape"])
+    nwc_stats, villa_stats = [], []
+    for i in range(a.n):
+        o = os.path.join(work, f"t{i}")
+        r = subprocess.run([a.nwc, "item", sixp, "train", str(i), o, "--seed", str(1000 + i)], capture_output=True, text=True)
+        if r.returncode:
+            continue
+        f = lambda nm, t, sh=None: np.fromfile(os.path.join(o, nm), t).reshape(sh) if sh else np.fromfile(os.path.join(o, nm), t)
+        info = dict(l.split(None, 1) for l in open(os.path.join(o, "info.txt")).read().splitlines())
+        nwc_stats.append(item_stats({"gt_valid_33": f("gtv.u8", np.uint8), "code": f("code.u8", np.uint8), "target_normal": f("normal.i8", np.int8),
+                                     "num_sheets": info["num_sheets"], "pts_valid": f("pvalid.u8", np.uint8), "target_band": f("band.u8", np.uint8),
+                                     "dominant_axis": info["dominant_axis"], "anchor_zyx": f("anchor.f32", np.float32, (-1, 3))}, S))
+    cur = {}
+    ds = sd.JointAtlasDataset(sub, "train", cache_dir=None, side=S, grid_size=49, spacing=5.0, max_surface_sheets=7, multiview_fraction=0.0,
+                              unlabeled_manifest=None, unlabeled_fraction=0.0, pseudo_manifest=None, pseudo_fraction=0.0,
+                              anchor_jitter_vx=1.5, normal_jitter_deg=8.0, anchor_center_frac=0.75)
+
+    class Vol:
+        def __init__(self):
+            self.shape = shape
+
+        def __getitem__(self, sl):
+            z, y, x = (s_.start for s_ in sl)
+            cur["low"] = (x, y, z)
+            ds._patch_cache.clear()
+            out = np.zeros((S, S, S), np.uint8)
+            zz, yy, xx = z - oz, y - oy, x - ox
+            if 0 <= zz and zz + S <= SH and 0 <= yy and yy + S <= SH and 0 <= xx and xx + S <= SH:
+                out[:] = vox[zz:zz + S, yy:yy + S, xx:xx + S]
+            return out
+
+    vol = Vol()
+    ds._get_volume = lambda s_idx: vol
+    grids = {}
+
+    def read(path, **kw):
+        if path not in grids:
+            d = os.path.join(work, "surf", os.path.basename(path))
+            if not os.path.isfile(os.path.join(d, "shape.txt")):
+                subprocess.run([a.nwc, "dumpsurf", path, d], check=True)
+            g = SurfDir(d)
+            grids[path] = (g, json.load(open(os.path.join(d, "meta.json")))["scale"][0])
+        g, scale = grids[path]
+        x, y, z = cur["low"]
+        xyz, v = upsample_window(g.xyz, g.valid, scale, (x - 8, y - 8, z - 8), (x + S + 8, y + S + 8, z + S + 8))
+        return types.SimpleNamespace(xyz=xyz, valid=v)
+
+    sd.tifxyz.read = read
+    for i in range(a.n):
+        try:
+            villa_stats.append(item_stats(ds[i], S))
+        except RuntimeError:
+            pass
+    print(f"{len(villa_stats)} villa items, {len(nwc_stats)} nwc items (mean, sem)")
+    for k in nwc_stats[0]:
+        A = np.array([d[k] for d in villa_stats], float)
+        B = np.array([d[k] for d in nwc_stats], float)
+        A, B = A[np.isfinite(A)], B[np.isfinite(B)]
+        if k == "dominant axis":
+            print(f"  {k:24s} villa {np.bincount(A.astype(int), minlength=3)}  nwc {np.bincount(B.astype(int), minlength=3)}")
+            continue
+        sa, sb = A.std() / np.sqrt(max(len(A), 1)), B.std() / np.sqrt(max(len(B), 1))
+        z = abs(A.mean() - B.mean()) / max(np.hypot(sa, sb), 1e-12)
+        print(f"  {k:24s} villa {A.mean():10.4f} +- {sa:8.4f}   nwc {B.mean():10.4f} +- {sb:8.4f}   |z| {z:4.1f}")
+
+
 class SurfDir:
     def __init__(self, d):
         r, c = map(int, open(os.path.join(d, "shape.txt")).read().split())
@@ -230,10 +413,21 @@ def main():
     p.add_argument("work")
     p.add_argument("idx", type=int, nargs="+")
     p.add_argument("--side", type=int, default=192)
+    p = sp.add_parser("aug")
+    p.add_argument("index")
+    p.add_argument("work")
+    p.add_argument("idx", type=int, nargs="+")
+    p.add_argument("--side", type=int, default=192)
+    p.add_argument("--every", type=int, default=1, help="every n-th of the 48 combinations")
+    p = sp.add_parser("train")
+    p.add_argument("index")
+    p.add_argument("work")
+    p.add_argument("--n", type=int, default=40)
+    p.add_argument("--side", type=int, default=192)
     a = ap.parse_args()
     a.nwc = os.path.abspath(a.nwc)
     wd = villa_package(os.path.abspath(a.villa))
-    {"index": cmd_index, "item": cmd_item}[a.cmd](a, wd)
+    {"index": cmd_index, "item": cmd_item, "aug": cmd_aug, "train": cmd_train}[a.cmd](a, wd)
 
 
 if __name__ == "__main__":
