@@ -480,7 +480,7 @@ static int bench(int argc, char **argv)
 }
 
 /* ---- the SSL step (mega M2/M3: DINOVOL's pretraining continued) ----
-   ScrollPrize/dinovol a72fda2 dinovol_2/{pretrain.py, loss/*.py, model/model.py} with the checkpoint's config (centering
+   ScrollPrize/dinovol a72fda2 dinovol_2/{pretrain.py, loss/ (dino_clstoken, ibot_patch, koleo), model/model.py} with the checkpoint's config (centering
    sinkhorn_knopp, 131072 prototypes, student temperature 0.1, teacher 0.04 -> 0.07, KoLeo, no gram), plus mega's terms: masked
    reconstruction and the up-res pretext. One program a run: every view shape, the masked-token count and the window size are
    fixed; masks, gather indices, weights, temperatures and the EMA momentum are inputs. */
