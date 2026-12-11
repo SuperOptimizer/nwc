@@ -2132,30 +2132,54 @@ static void stage_guard(lw *L, int *mat)
 /* -1: not so; 1: the conv is below t (every node between read by one user only, so nothing else needs y); 0: it is not */
 static int ep_reshape(void) { return !(getenv("NWC_EPI_RESHAPE") && !strcmp(getenv("NWC_EPI_RESHAPE"), "0")); }
 static const char *ep_why, *ep_fail;   /* (ep_fail: NWC_EPI_LOG, why the walk gave up) */
-#define EPF(w) (ep_fail = ep_fail ? ep_fail : (w), -1)
+static const nt_node *ep_fnode;      /* (NWC_EPI_LOG: the node it gave up at) */
+#define EPF(w) (ep_fail ? 0 : (ep_fnode = t), ep_fail = ep_fail ? ep_fail : (w), -1)
 /* (ref: the shape a large operand must have to be read at z's index - z's, or below a reshape of as many elements its operand's:
    a row-major view, the same flat index. A group norm's input gradient, computed [N][G][C/G x S], is read through one by the
    gradient sum its data-gradient conv could add in its epilogue: winding's decoder, 6 of 9 at 192^3. NWC_EPI_RESHAPE=0: not) */
+/* (a node z's expression reads more than once - silu(x) = x * sigmoid(x) of a conv's sum: its readers all within the expression
+   (ep_in, set by ep_count), the walk's answer for it kept (ep_res) - is no node with other readers, nor two operands. NWC_EPI_DAG=0: not) */
+static int *ep_in, *ep_seen, *ep_res, ep_stamp;
+static int ep_dag(void) { return !(getenv("NWC_EPI_DAG") && !strcmp(getenv("NWC_EPI_DAG"), "0")); }
+static int ep_other(const lw *L, int i) { return L->g.users[i] != 1 && !(ep_in && ep_seen[i] == ep_stamp && ep_in[i] == L->g.users[i]); }
+static void ep_count(const lw *L, const int *mat, const nt_node *t, const nt_node *z, int depth)
+{
+    if (depth > 48 || t->op == OP_CONST || (t != z && (mat[t->lix - 1] || is_leaf(t)))) return;
+    for (int k = 0; k < t->nin; k++) {
+        const int j = t->in[k]->lix - 1;
+        if (t->in[k]->op == OP_CONST) continue;
+        if (ep_seen[j] != ep_stamp) ep_seen[j] = ep_stamp, ep_in[j] = 0, ep_res[j] = 1 << 30;
+        if (ep_in[j]++ == 0) ep_count(L, mat, t->in[k], z, depth + 1);
+    }
+}
 static int ep_walk(const lw *L, const int *mat, const nt_node *t, const nt_node *z, const nt_node *ref, int64_t n, int same, int *nbig, int *conv, int depth)
 {
     if (depth > 48) return EPF("too deep");
     if (t->op == OP_CONST) return 0;
     const int i = t->lix - 1;
+    if (t != z && ep_in && ep_seen[i] == ep_stamp && ep_res[i] != 1 << 30 && (ep_res[i] >> 1) == same) return ep_res[i] & 1 ? 1 : 0;
+    if (t != z && ep_in && ep_seen[i] == ep_stamp && ep_res[i] == 1 << 30 && ep_in[i] > 1) {   /* (read more than once: walked once) */
+        ep_res[i] = -2;
+        const int q = ep_walk(L, mat, t, z, ref, n, same, nbig, conv, depth);
+        if (q < 0) return -1;
+        ep_res[i] = same << 1 | q;
+        return q;
+    }
     if (t != z && (mat[i] || is_leaf(t))) {
         if (nwc_numel(t) * 8 < n) return 0;   /* (small: read through any index) */
         if (!same || t->rank != ref->rank || memcmp(t->shape, ref->shape, sizeof *t->shape * (size_t)t->rank)) return EPF("a large operand of another shape");
-        if (ref == z && !is_leaf(t) && dconv_fwd(L, t) && !conv_strided(t) && L->g.users[i] == 1 && !L->fq[i] && *conv < 0) {
+        if (ref == z && !is_leaf(t) && dconv_fwd(L, t) && !conv_strided(t) && !ep_other(L, i) && !L->fq[i] && *conv < 0) {
             *conv = i;
             return 1;
         }
         if (!is_leaf(t) && dconv_fwd(L, t) && !ep_why)   /* (NWC_PERFLINT: why a conv below is not the epilogue's) */
-            ep_why = conv_strided(t) ? "the conv is strided" : L->g.users[i] != 1 ? "the conv's output has other readers (so it is written anyway)"
+            ep_why = conv_strided(t) ? "the conv is strided" : ep_other(L, i) ? "the conv's output has other readers (so it is written anyway)"
                    : L->fq[i] ? "the conv's output is stored in a format (NWC_ACT) its epilogue writes" : "another conv already feeds this map";
         return ++*nbig <= 2 ? 0 : EPF("more than two large operands besides the conv");
     }
     if (t->op == OP_RESHAPE && same && nwc_numel(t->in[0]) == n && ep_reshape()) {
         const int q = ep_walk(L, mat, t->in[0], z, t->in[0], n, 1, nbig, conv, depth + 1);
-        return q < 0 ? -1 : q && L->g.users[i] != 1 ? EPF("a node between the conv and the map has other readers") : q;
+        return q < 0 ? -1 : q && ep_other(L, i) ? EPF("a node between the conv and the map has other readers") : q;
     }
     if (t->op == OP_EXPAND || t->op == OP_RESHAPE) {
         if (nwc_numel(t->in[0]) * 8 >= n) return EPF("a large broadcast or reshape");   /* (only small things broadcast) */
@@ -2168,7 +2192,7 @@ static int ep_walk(const lw *L, const int *mat, const nt_node *t, const nt_node 
         if (q < 0) return -1;
         r |= q;
     }
-    return r && t != z && L->g.users[i] != 1 ? EPF("a node between the conv and the map has other readers") : r;
+    return r && t != z && ep_other(L, i) ? EPF("a node between the conv and the map has other readers") : r;
 }
 /* t elementwise in z (read at its own index; 1) and in small things only (0); -1 not so */
 static int ep_lim = 1 << 30;   /* (find_epis' stored format: the conv's node index; a buffer it reads is one written before it) */
@@ -2212,15 +2236,38 @@ static void find_epis(lw *L, int *mat, int nr, nt_node *const *roots)
     const char *e = getenv("NWC_NO_EPI"), *gm = getenv("NWC_GEMM");
     L->ep = calloc((size_t)L->g.n, sizeof *L->ep);
     if (L->p->backend != BK_GPU || (e && strcmp(e, "0")) || !gm || strcmp(gm, "bf16")) return;
+    if (ep_dag()) ep_in = calloc((size_t)L->g.n, sizeof *ep_in), ep_seen = calloc((size_t)L->g.n, sizeof *ep_seen), ep_res = calloc((size_t)L->g.n, sizeof *ep_res), ep_stamp = 0;
+    if (getenv("NWC_EPI_USERS"))   /* (debugging: the readers of the nodes listed, "a,b,c") */
+        for (const char *p = getenv("NWC_EPI_USERS"); *p; p += *p == ',') {
+            char *q;
+            const long v = strtol(p, &q, 10);
+            if (q == p) break;
+            p = q;
+            if (v < 0 || v >= L->g.n) continue;
+            fprintf(stderr, "nwc epi users of %ld %s:", v, nwc_op_name[L->g.list[v]->op]);
+            for (int j = 0; j < L->g.n; j++)
+                for (int k = 0; k < L->g.list[j]->nin; k++)
+                    if (L->g.list[j]->in[k] == L->g.list[v]) fprintf(stderr, " %d %s%s", j, nwc_op_name[L->g.list[j]->op], mat[j] ? "(mat)" : "");
+            fprintf(stderr, "\n");
+        }
     for (int i = 0; i < L->g.n; i++) {
         nt_node *z = L->g.list[i];
         if (!mat[i] || L->absorb[i] || is_leaf(z) || is_kernel_op(z) || !is_elem(z->op) || z->op == OP_QUANT || z->rank != 5 || z->dt != NT_F32) continue;
         int nbig = 0, c = -1;
-        ep_why = nullptr, ep_fail = nullptr;
+        ep_why = nullptr, ep_fail = nullptr, ep_fnode = nullptr;
+        if (ep_in) ep_stamp++, ep_seen[i] = ep_stamp, ep_in[i] = 1, ep_res[i] = 1 << 30, ep_count(L, mat, z, z, 0);
         const int ew = ep_walk(L, mat, z, z, z, nwc_numel(z), 1, &nbig, &c, 0);
         if (getenv("NWC_EPI_LOG") && nwc_numel(z) >= atoll(getenv("NWC_EPI_LOG")))
             fprintf(stderr, "nwc epi: node %d %s [%lld x %lld]: walk %d%s%s%s%s\n", i, nwc_op_name[z->op], (long long)z->shape[1], (long long)(nwc_numel(z) / z->shape[1]), ew,
                     ep_fail ? ": " : "", ep_fail ? ep_fail : "", ep_why ? "; " : "", ep_why ? ep_why : "");
+        if (getenv("NWC_EPI_LOG") && nwc_numel(z) >= atoll(getenv("NWC_EPI_LOG")) && ep_fnode) {
+            const nt_node *f = ep_fnode;
+            fprintf(stderr, "nwc epi:   at node %d %s [", f->lix - 1, nwc_op_name[f->op]);
+            for (int d = 0; d < f->rank; d++) fprintf(stderr, "%s%lld", d ? " " : "", (long long)f->shape[d]);
+            fprintf(stderr, "] users %d, in:", L->g.users[f->lix - 1]);
+            for (int k = 0; k < f->nin; k++) fprintf(stderr, " %d %s%s", f->in[k]->lix - 1, nwc_op_name[f->in[k]->op], is_leaf(f->in[k]) ? "(leaf)" : mat[f->in[k]->lix - 1] ? "(mat)" : "");
+            fprintf(stderr, "\n");
+        }
         if (ew != 1) {
             if (ep_why && L->epw) L->epw[i] = ep_why;
             continue;
@@ -2234,6 +2281,27 @@ static void find_epis(lw *L, int *mat, int nr, nt_node *const *roots)
             if (L->epw) L->epw[i] = root ? "the conv's output is also a step output" : conv_fma(L, y) ? "the conv runs on f32 FMA" : L->ep[c] ? "the conv's epilogue computes another map" : "not 3D";
             continue;
         }
+        /* (an epilogue costs the conv more than the map it saves where the conv would run Winograd - 64 channels or more in
+           and out, 3x3x3: no epilogue there, the direct form ~1.5x slower: winding's 24^3 data gradients, +4.4 ms for 0.1 ms
+           of maps - or writes a few channels (its 3-channel data gradient at 192^3: +4.3 ms, 85 MB of map saved).
+           NWC_EPI_ALL=1: not) */
+        {
+            const nt_node *w = y->in[1];
+            const int64_t ci = w->rank == 5 ? w->shape[1] : 0, co = w->rank == 5 ? w->shape[0] : 0;
+            const int k3 = w->rank == 5 && w->shape[2] == 3 && w->shape[3] == 3 && w->shape[4] == 3;
+            const char *we = getenv("NWC_WINO"), *ea = getenv("NWC_EPI_ALL");
+            const int wino = k3 && ci >= 64 && co >= 64 && !(we && !strcmp(we, "0"));
+            const int nb = getenv("NWC_EPI_NBIG") ? atoi(getenv("NWC_EPI_NBIG")) : 2;
+            if (!(ea && strcmp(ea, "0")) && (wino || (ci && co && (ci < 8 || co < 8)) || nbig > nb)) {
+                if (getenv("NWC_EPI_LOG") && nwc_numel(z) >= atoll(getenv("NWC_EPI_LOG")))
+                    fprintf(stderr, "nwc epi: node %d: not taken (%s)\n", i, wino ? "winograd" : nbig > nb ? "large operands" : "few channels");
+                if (L->epw) L->epw[i] = wino ? "the conv would run Winograd" : nbig > nb ? "more large operands than NWC_EPI_NBIG" : "few channels";
+                continue;
+            }
+        }
+        if (getenv("NWC_EPI_LOG") && nwc_numel(z) >= atoll(getenv("NWC_EPI_LOG")))
+            fprintf(stderr, "nwc epi: node %d: taken, %d large operands, conv %s Ci %lld Co %lld\n", i, nbig, nwc_op_name[y->op],
+                    (long long)(y->in[1]->rank == 5 ? y->in[1]->shape[1] : 0), (long long)(y->in[1]->rank == 5 ? y->in[1]->shape[0] : 0));
         L->ep[i] = c + 1, mat[c] = 0;
         /* a stored format of a function of z alone (and small things: a ReLU) written by a QST kernel of its own: the same
            epilogue writes it too (kern q2), z is not read back for it */
@@ -2255,6 +2323,7 @@ static void find_epis(lw *L, int *mat, int nr, nt_node *const *roots)
             }
         }
     }
+    free(ep_in), free(ep_seen), free(ep_res), ep_in = ep_seen = ep_res = nullptr;
 }
 
 /* ---- paired GEMM epilogues: z[.., j] = f(y[.., j], y[.., j + H], small) for a GEMM's output y [.., 2H] read only through
