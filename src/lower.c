@@ -1929,7 +1929,7 @@ static void absorb(lw *L, int *mat, int nr, nt_node *const *roots)
         else mat[i] = 0;
     }
     for (int i = 0; i < n; i++)
-        if (L->absorb[i]) {
+        if (L->absorb[i] & 1) {   /* (an absorbed root; bit 2 alone, set below on a sink further on, has no into) */
             int f = into[i];
             while (into[f] >= 0) f = into[f];
             L->absorb[f] |= 2;   /* (its kernel stores row-major: lower_layout) */
