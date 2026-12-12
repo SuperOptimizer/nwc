@@ -526,7 +526,12 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
     done
     t1=$(date +%s)
     case $r in "RESULT OK"*) tline "prep" "$h" "$t0" "$t1" 0 "${r#RESULT OK }" ;;
-    *) tline "prep" "$h" "$t0" "$t1" 1 "${r:-no answer}"; echo "prep|$h|FAIL|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"
+    *) tline "prep" "$h" "$t0" "$t1" 1 "${r:-no answer}"
+       # (a pod's prep failure is GONE: shown, not a failure - its jobs go to the other hosts, and a job no host ran fails the
+       # gate as "not run"; a commit that breaks prep breaks it on every pod. A dropped vast pod failed a batch whose every
+       # job passed elsewhere, and sent it to bisection, 2026-12-11. Any other host's prep failure fails the gate)
+       ps=FAIL; [ "$(kind "$h")" = pod ] && ps=GONE
+       echo "prep|$h|$ps|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"
        echo "intgate: $h: prep failed: ${r:-no answer}: its jobs go to the other hosts"; podgiveup "$h"; return ;; esac
     mem=$(echo "$r" | sed -n 's/.*gpumem \([0-9][0-9]*\).*/\1/p'); mem=${mem:-0}
     [ "$h" = cpu ] || echo "$h $mem" >> "$WORK/hostmem"
@@ -628,12 +633,12 @@ done
     awk -F'|' -v T="$((T1 - T0))" '$3 != "" && $1 != "prep" { b[$2] += $4; n[$2]++ } END { for (h in b) printf "%-12s %6d %5d %6d\n", h, b[h], n[h], T - b[h] }' "$WORK/results" | sort
     # (failed: every job whose result is not OK or KNOWN - a status this script did not mean to write fails the gate,
     # never passes it)
-    fails=$(awk -F'|' '$3 != "OK" && $3 != "KNOWN"' "$WORK/results" | wc -l)
+    fails=$(awk -F'|' '$3 != "OK" && $3 != "KNOWN" && !($1 == "prep" && $3 == "GONE")' "$WORK/results" | wc -l)
     echo
     echo "wall $((T1 - T0)) s ($(( (T1 - T0 + 30) / 60 )) min), $(awk -F'|' '{ s += $4 } END { print s + 0 }' "$WORK/results") s of jobs; $fails failed$(k=$(grep -c '|KNOWN|' "$WORK/results"); [ "$k" = 0 ] || echo " ($k more known failures)"), $left not run: $( [ "$fails" = 0 ] && [ "$left" = 0 ] && echo PASS || echo FAIL)"
 } > "$WORK/summary.txt"
 cat "$WORK/summary.txt"
-ok=0; [ "$(grep -c '|FAIL|' "$WORK/results")" = 0 ] && [ "$left" = 0 ] && ok=1
+ok=0; [ "$fails" = 0 ] && [ "$left" = 0 ] && ok=1
 # a passing full run's tree and mcc, for warmmain.sh and gateq.sh (what a gate covered needs no second one)
 [ $ok = 1 ] && [ "$SEL" = all ] && [ -d "$(dirname "$WARM")" ] && echo "$(git -C "$REPO" rev-parse "$FULL^{tree}") $FULL $RUNID $MCCID" >> "$WARM.gated"
 
