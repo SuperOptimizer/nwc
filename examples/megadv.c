@@ -1104,6 +1104,10 @@ static int train(int argc, char **argv)
     }
     d.it = (float)(1 / temp);
     ibot_rows(&d, &c, Bt, T, xres, &rng);
+    /* bf16 storage of the activations and gradients by default (NWC_ACT set: as given): -10.5 % a step on an RTX 5090 (coord job
+       56), and 200 steps on sslb-v0 the same losses as f32 storage (job 74: per-step totals within 0.001 of ~24, every term's
+       20-step means equal to 4 places) */
+    setenv("NWC_ACT", "bf16", 0);
     nt_step_begin();   /* every parameter, student and teacher, before the checkpoints load */
     (void)ssl_graph(&c, &d);
     nt_step_end();
