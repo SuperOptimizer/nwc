@@ -388,7 +388,14 @@ HOSTHELPERS="gpumem.sh refs.sh hfcache.sh"   # (the scripts intgate-host.sh call
 hrun() {   # HOST ARGS: intgate-host.sh ARGS on HOST
     h=$1; shift
     case $(kind "$h") in
-    local) env -i HOME="$HOME" PATH="$PATH" USER="${USER:-}" sh -c "$(henv "$h") exec sh '$here/scripts/intgate-host.sh' $*" ;;
+    # (the cpu host is this machine's CPU, shared with its own work - mega and recon since 2026-12-11: its jobs at nice 19
+    # and at most INTGATE_CPU_QUOTA of CPU (800%: 8 cores) in a systemd scope where there is one, no GPU)
+    local) if [ "$h" = cpu ]; then
+               cq=; systemd-run --user --scope -q -p CPUQuota=${INTGATE_CPU_QUOTA:-800%} true 2>/dev/null &&
+                   cq="systemd-run --user --scope -q -p CPUQuota=${INTGATE_CPU_QUOTA:-800%}"
+               $cq nice -n 19 env -i HOME="$HOME" PATH="$PATH" USER="${USER:-}" MU_J=8 NWC_TEST_J_CPUHOST=8 MCUDA_BACKEND=cpu CUDA_VISIBLE_DEVICES= \
+                   sh -c "$(henv "$h") exec sh '$here/scripts/intgate-host.sh' $*"
+           else env -i HOME="$HOME" PATH="$PATH" USER="${USER:-}" sh -c "$(henv "$h") exec sh '$here/scripts/intgate-host.sh' $*"; fi ;;
     *) rsh "$h" "$(henv "$h") sh $(rdir "$h")/intgate-host.sh $*" ;;
     esac
 }
