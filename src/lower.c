@@ -2095,7 +2095,9 @@ static int rc_cost(void)
     if (on < 0) on = !(getenv("NWC_RECOMP_COST") && !strcmp(getenv("NWC_RECOMP_COST"), "0"));
     return on;
 }
-static int rc_short(void) { return !(getenv("NWC_RECOMP_SHORT") && !strcmp(getenv("NWC_RECOMP_SHORT"), "0")); }
+/* (the most users the short rule takes: NWC_RECOMP_SHORT=n, 0 off; default 8: a channel LayerNorm's centring x - mean with its
+   gradient's readers has 6, each reading x and the mean instead of the centred value - the same bytes, the write saved) */
+static int rc_short(void) { return getenv("NWC_RECOMP_SHORT") ? atoi(getenv("NWC_RECOMP_SHORT")) : 8; }
 static void recompute(lw *L, int *mat, const char *pure)
 {
     const char *e = getenv("NWC_NO_RECOMP");
@@ -2132,7 +2134,7 @@ static void recompute(lw *L, int *mat, const char *pure)
             /* (a single op over one large operand and a small one - x minus a statistic broadcast, a channel norm's centring - into
                U <= 4 users: U reads of the operand against a write and U reads of the result. dinovol's LayerNormNd at 192^3,
                x - mean read by its variance's sum and its scaling: 906 MB written, 6.9 ms a layer. NWC_RECOMP_SHORT=0: not) */
-            if (!cost && U >= 3 && U <= 4 && w.nodes <= 2 && U * w.big < (U + 1) * w.lim && rc_short()) cost = 1;
+            if (!cost && U >= 3 && U <= rc_short() && w.nodes <= 4 && U * w.big < (U + 1) * w.lim) cost = 1;
             for (int e2 = uo[i]; e2 < uo[i + 1] && cost; e2++) {
                 const nt_node *u = L->g.list[ul[e2]];
                 cost = (map_node(u) && same_shape(u, t)) || u->op == OP_SUM;
