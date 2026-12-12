@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <zstd.h>
 #include "nt.h"
 
 enum { EMB = 480, NHEAD = 10, HD = 48, MLPH = 3456, DEPTH = 10, NPRE = 5 };
@@ -582,8 +583,8 @@ typedef struct {   /* one step's host data */
 } sslb;
 typedef struct {
     nt loss, dino, ibot, kol, rec, up;
-    nt dent, dhit, ient, ihit, bc;   /* bc: the batch's teacher-logit mean for the DINO center's update (centering) */
-      /* teacher-collapse stats: the mean entropy of the teacher's targets; which prototypes are a row's argmax [1][K]; DINO, iBOT */
+    nt dent, dhit, ient, ihit, bc;   /* teacher-collapse stats: the mean entropy of the teacher's targets; which prototypes are a row's argmax [1][K]; DINO, iBOT; bc: the batch's teacher-logit mean for the DINO center's update (centering) */
+    nt duse, iuse, sstd, tstd;   /* MEGADV_STATS (ssl): prototypes used [K]; student / teacher feature std over the tokens */
 } ssll;
 /* the mean entropy of the target rows p [N][K] (each weighted by w [N][1] or not), and 1 for each prototype that is the argmax of a
    row (of weight > 0) [1][K], 0 else; no gradient. (Not the mean distribution's perplexity: Sinkhorn's targets have equal columns by
@@ -597,6 +598,17 @@ static void tstats(nt p, nt w, nt *ent, nt *hit)
     if (w) top = nt_mul(top, nt_cast(nt_gt(w, nt_const(0)), NT_F32));
     *hit = nt_amax(top, 1, 1);
 }
+static int STATS;   /* MEGADV_STATS=1: collapse statistics (below) each step, a second graph */
+/* the prototypes that are some row's argmax ([K], > 0 used); the entropies are tstats' */
+static nt argused(nt p) { return nt_sum(nt_cast(nt_eq(p, nt_amax(p, 2, 1)), NT_F32), 1, 0); }
+/* tokens x [..][T][D]: the std over the tokens of each feature, averaged over the features (dimensional collapse: towards 0) */
+static nt fstd(nt x)
+{
+    const int64_t D = nt_dim(x, -1), R = nt_numel(x) / D;
+    x = rs(nt_detach(x), 2, R, D);
+    nt c = nt_sub(x, nt_muls(nt_sum(x, 1, 1), 1.0 / (double)R));
+    return nt_muls(nt_sum_all(nt_sqrt(nt_muls(nt_sum(nt_square(c), 1, 1), 1.0 / (double)R))), 1.0 / (double)D);
+}
 /* the step at one replica's batch B (data parallel: NWC_DEVICES; every per-sample input split by nt_input_split). Views are
    sample-major: global row 2 b + v, local row L b + l, iBOT row (2 b + v) M + j; the iBOT gathers index the replica's own rows */
 static ssll ssl_graph(const sslc *c, const sslb *d)
@@ -608,7 +620,8 @@ static ssll ssl_graph(const sslc *c, const sslb *d)
     nt gnr = nt_input_split(NT_F32, 2, (int64_t[]){2 * Bg, 4}, d->gn), gin = nt_input_split(NT_U8, 5, gs, d->g);
     enc_t e = encode(gin, gnr, c->from, c->ibot || c->rec ? mask : nullptr);
     nt zero = nt_const(0);
-    o.loss = o.dino = o.ibot = o.kol = o.rec = o.up = zero;
+    o.loss = o.dino = o.ibot = o.kol = o.rec = o.up = o.sstd = o.tstd = zero;   /* (dent, ient, the uses: null when off) */
+    if (STATS) o.sstd = fstd(e.pt);
     nt itemp = nt_input(NT_F32, 2, (int64_t[]){1, 1}, &d->it);
     if (c->tea && (c->dino || c->ibot)) {
         PFX = "t.";
@@ -624,6 +637,11 @@ static ssll ssl_graph(const sslc *c, const sslb *d)
                                 "ibot_head", 256), itemp, rw);   /* [N][K] */
         }
         PFX = "";
+        if (STATS) {
+            o.tstd = fstd(te.pt);
+            if (pc) o.duse = argused(pc);
+            if (pp) o.iuse = argused(pp);
+        }
         if (c->dino) {   /* each global against the other's targets; each local against both; over the 2 + 2 L terms */
             nt p3 = rs(pc, 3, B, 2, KD);
             nt sg = dhead(e.cls, "dino_head", 384), psw = rs(cat2(sl(p3, 1, 1, 2), sl(p3, 1, 0, 1), 1), 2, 2 * B, KD);
@@ -665,6 +683,59 @@ static ssll ssl_graph(const sslc *c, const sslb *d)
     o.loss = nt_add(nt_add(nt_add(o.dino, o.ibot), nt_add(nt_muls(o.kol, 0.1), o.rec)), o.up);
     return o;
 }
+/* --data DIR: real views, mega tools/sslbatches.py's B 1 batches DIR/b%05d.bin.zst (layout.json: globals u8 [1][2][192^3] at 0,
+   stats, locals u8 [1][4][96^3] at 14155808, masks u8 [1][2][T] at 17694752, xres, upoff i32 [1][3] at 17722401, uptgt u8 [1][256^3]
+   at 17722413, upw f32 at 34499629; 34499633 bytes), batch it % n each step. The robust statistics are computed here as for the
+   synthetic views; the iBOT rows are the first M of each view's masked tokens in a seeded random order (fewer: the rest weight 0) */
+static int feed(const char *dir, int it, const sslc *c, sslb *b, uint64_t *rng)
+{
+    enum { NB = 34499633, OG = 0, OL = 14155808, OM = 17694752, OU = 17722401, OT = 17722413, OW = 34499629 };
+    static uint8_t *raw, *buf;
+    static int nfile = -1;
+    char p[1024];
+    if (nfile < 0) {
+        for (nfile = 0;; nfile++) {
+            snprintf(p, sizeof p, "%s/b%05d.bin.zst", dir, nfile);
+            FILE *f = fopen(p, "rb");
+            if (!f) break;
+            fclose(f);
+        }
+        if (!nfile) return fprintf(stderr, "megadv ssl: no %s/b00000.bin.zst\n", dir), -1;
+        buf = malloc(NB), raw = malloc(64u << 20);
+        fprintf(stderr, "megadv ssl: %d real batches in %s\n", nfile, dir);
+    }
+    if (c->B != 1 || c->S != 192 || c->s != 96 || c->L != 4) return fprintf(stderr, "megadv ssl --data: B 1, 192^3 globals, 4 96^3 locals\n"), -1;
+    snprintf(p, sizeof p, "%s/b%05d.bin.zst", dir, it % nfile);
+    FILE *f = fopen(p, "rb");
+    if (!f) return fprintf(stderr, "megadv ssl: cannot open %s\n", p), -1;
+    const size_t nr = fread(raw, 1, 64u << 20, f);
+    fclose(f);
+    const size_t nd = ZSTD_decompress(buf, NB, raw, nr);
+    if (ZSTD_isError(nd) || nd != NB) return fprintf(stderr, "megadv ssl: %s: not %d bytes of zstd\n", p, NB), -1;
+    const int64_t S = c->S, n = S * S * S, ln = c->s * c->s * c->s, G = S / 8, T = G * G * G;
+    memcpy(b->g, buf + OG, (size_t)(2 * n)), memcpy(b->l, buf + OL, (size_t)(4 * ln)), memcpy(b->mask, buf + OM, (size_t)(2 * T));
+    for (int64_t i = 0; i < 2; i++) robust(b->g + i * n, n, b->gn + 4 * i);
+    for (int64_t i = 0; i < 4; i++) robust(b->l + i * ln, ln, b->ln + 4 * i);
+    int32_t uo[3];
+    memcpy(uo, buf + OU, sizeof uo), memcpy(b->ut, buf + OT, (size_t)256 * 256 * 256), memcpy(&b->uw[0], buf + OW, sizeof(float));
+    for (int k = 0; k < 3; k++) b->zyx[k] = uo[k] < 0 ? 0 : uo[k] > S - 64 ? (int32_t)(S - 64) : uo[k];
+    int64_t *ord = malloc(sizeof *ord * (size_t)T);
+    for (int64_t v = 0; v < 2; v++) {
+        int64_t m = 0;
+        for (int64_t t = 0; t < T; t++)
+            if (b->mask[v * T + t]) ord[m++] = t;
+        for (int64_t k = m - 1; k > 0; k--) { const int64_t j = (int64_t)(xs(rng) % (uint64_t)(k + 1)), x = ord[k]; ord[k] = ord[j], ord[j] = x; }
+        const int64_t u = m < c->M ? m : c->M;
+        for (int64_t j = 0; j < c->M; j++) {
+            const int64_t t = j < u ? ord[j] : 0, row = v * c->M + j;
+            for (int64_t e = 0; e < EMB; e++)
+                b->is[row * EMB + e] = (int32_t)((v * T + t) * EMB + e), b->itk[row * EMB + e] = (int32_t)(((1 - v) * T + t) * EMB + e);
+            b->w[row] = j < u ? 1.0f / (float)u : 0.0f;
+        }
+    }
+    free(ord);
+    return 0;
+}
 static int ssl(int argc, char **argv)
 {
     const char *ckpt = argv[2];
@@ -672,7 +743,8 @@ static int ssl(int argc, char **argv)
     double mr = 0.5;
     int64_t cap = 4096;   /* (--icap N: at most N masked tokens a step, the iBOT loss on a random subset of them; 0: all) */
     int steps = 6, warm = 2;
-    const char *tr = "full";
+    STATS = getenv("MEGADV_STATS") && strcmp(getenv("MEGADV_STATS"), "0");
+    const char *tr = "full", *data = nullptr;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--cls-sk")) c.clssk = 1;
         else if (i + 1 >= argc) break;
@@ -684,6 +756,7 @@ static int ssl(int argc, char **argv)
         else if (!strcmp(argv[i], "--icap")) cap = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--dproto")) KD = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--iproto")) KI = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--data")) data = argv[++i];
         else if (!strcmp(argv[i], "--train")) tr = argv[++i];
         else if (!strcmp(argv[i], "--steps")) steps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--warm")) warm = atoi(argv[++i]);
@@ -740,8 +813,11 @@ static int ssl(int argc, char **argv)
     nt_step_begin();   /* every parameter, student and teacher, before the checkpoint loads */
     (void)ssl_graph(&c, &d[0]);
     nt_step_end();
+    setenv("NWC_PT_ROWS", "1", 0);   /* (the heads' first KD / KI prototypes of the checkpoint's 131072) */
     if (load(ckpt)) return 1;
-    if (strcmp(ckpt, "none")) fprintf(stderr, "megadv ssl: heads: %d tensors\n", nt_load_pt(ckpt, "teacher", ""));
+    if (strcmp(ckpt, "none")) {
+        fprintf(stderr, "megadv ssl: heads: %d tensors\n", nt_load_pt(ckpt, "teacher", ""));
+    }
     nt sp[1024], tp[1024], trp[1024];   /* the EMA pairs (student, teacher) and the trained */
     int ne = 0, ntr = 0;
     for (int i = 0; i < NPS; i++) {
@@ -755,6 +831,8 @@ static int ssl(int argc, char **argv)
     int64_t np = 0, ntrn = 0;
     for (int i = 0; i < NPS; i++) np += nt_numel(PS[i].p);
     for (int i = 0; i < ntr; i++) ntrn += nt_numel(trp[i]);
+    float *du = calloc((size_t)KD, sizeof *du), *iu = calloc((size_t)KI, sizeof *iu), sv[4] = {0};
+    unsigned char *wd = calloc((size_t)KD, 1), *wi = calloc((size_t)KI, 1);   /* the prototypes used in this 100-step window */
     nt_opt o = {0};
     nt_opt_init(&o, NT_ADAMW, ntr, trp), o.lr = 1e-5, o.wd = 0.04;
     double *ts = malloc(sizeof(double) * (size_t)(steps + warm)), tw = 0;
@@ -765,6 +843,7 @@ static int ssl(int argc, char **argv)
         sslb *b = &d[it & 1];
         b->mom = it ? 0.994f : 0;   /* (the first step copies the student into the teacher) */
         for (int k = 0; k < 3; k++) b->zyx[k] = (int32_t)(RNG() % (uint64_t)(S - 63));
+        if (data && feed(data, it, &c, b, &r)) return 1;
         nt_step_begin();
         ssll l = ssl_graph(&c, b);
         nt g[1024];
@@ -773,7 +852,22 @@ static int ssl(int argc, char **argv)
         nt m = nt_input(NT_F32, 1, (int64_t[]){1}, &b->mom);
         for (int i = 0; i < ne; i++) nt_assign(tp[i], nt_add(nt_mul(tp[i], m), nt_mul(nt_detach(sp[i]), nt_adds(nt_neg(m), 1))));
         nt_out(l.loss, lv), nt_out(l.dino, lv + 1), nt_out(l.ibot, lv + 2), nt_out(l.kol, lv + 3), nt_out(l.rec, lv + 4), nt_out(l.up, lv + 5);
+        if (STATS) {
+            if (l.dent) nt_out(l.dent, sv);
+            if (l.ient) nt_out(l.ient, sv + 1);
+            nt_out(l.sstd, sv + 2), nt_out(l.tstd, sv + 3);
+            if (l.duse) nt_out(l.duse, du);
+            if (l.iuse) nt_out(l.iuse, iu);
+        }
         nt_step_end();
+        if (STATS) {   /* step, the six losses, the targets' entropies, prototypes used this step / this window, feature stds */
+            int nd = 0, ni = 0, wnd = 0, wni = 0;
+            if (it % 100 == 0) memset(wd, 0, (size_t)KD), memset(wi, 0, (size_t)KI);
+            for (int64_t k = 0; k < KD; k++) nd += du[k] > 0, wd[k] |= du[k] > 0, wnd += wd[k];
+            for (int64_t k = 0; k < KI; k++) ni += iu[k] > 0, wi[k] |= iu[k] > 0, wni += wi[k];
+            fprintf(stderr, "stats %d loss %.5f dino %.5f ibot %.5f koleo %.5f rec %.5f up %.5f dent %.4f ient %.4f duse %d/%d iuse %d/%d sstd %.5f tstd %.5f\n",
+                    it, lv[0], lv[1], lv[2], lv[3], lv[4], lv[5], sv[0], sv[1], nd, wnd, ni, wni, sv[2], sv[3]);
+        }
         ts[it] = (now() - t0) * 1e3;
         if (getenv("MEGADV_VERBOSE"))
             fprintf(stderr, "step %d %.1f ms loss %.4f dino %.4f ibot %.4f koleo %.4f rec %.4f up %.4f\n", it, ts[it], lv[0], lv[1], lv[2], lv[3], lv[4], lv[5]);
@@ -1215,6 +1309,7 @@ static int train(int argc, char **argv)
         fprintf(stderr, "megadv train: resumed at step %lld from %s\n", (long long)start, cp);
     } else {
         start = 0;
+        setenv("NWC_PT_ROWS", "1", 0);   /* (the heads' first KD / KI prototypes of the checkpoint's 131072) */
         if (load(ckpt)) return 1;
         if (strcmp(ckpt, "none")) fprintf(stderr, "megadv train: heads: %d tensors\n", nt_load_pt(ckpt, "teacher", ""));
     }
@@ -1376,7 +1471,7 @@ int main(int argc, char **argv)
     if (argc >= 3 && !strcmp(argv[1], "ssl")) return ssl(argc, argv);
     if (argc >= 3 && !strcmp(argv[1], "train")) return train(argc, argv);
     fprintf(stderr, "usage: megadv ref CKPT DIR | bench CKPT|none [--side S] [--batch B] [--train frozen|last4|full|infer] [--uphr] [--steps N] [--warm N]\n"
-                    "       megadv ssl CKPT|none [--batch B] [--gside S] [--lside s] [--nlocal L] [--mask R] [--train full|last6|last4] [--off TERMS] [--steps N] [--warm N]\n"
+                    "       megadv ssl CKPT|none [--batch B] [--gside S] [--lside s] [--nlocal L] [--mask R] [--train full|last6|last4] [--off TERMS] [--steps N] [--warm N] [--data DIR]\n"
                     "       megadv train CKPT|none [--feed DIR [--cycle]] [--global G] [--batch B] [--steps N] [--train full|last6|last4] [--lr X] [--min-lr X] [--warmup N] [--mom0 X] [--mom1 X] [--ttemp0 X] [--ttemp X] [--ttwarm N] [--icap N] [--cls-sk] [--ckpt-min M] [--run NAME]\n");
     return 2;
 }

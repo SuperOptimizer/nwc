@@ -79,6 +79,22 @@ static int dcase(const char *prec, double tol, int N, int Ci, int Co, int D, int
     return bad;
 }
 
+/* NWC_TEST_FULL=1: the conv tests' whole matrices. A landing gate runs them trimmed, and the gate's warm run after each mcc
+   bump (intgate.sh -U: warmmain) whole - compiling them was the gate's largest cost: conv_variants 221 and conv_direct 191
+   of the GPU suites' 1653 compile-seconds (cold, 4 modes, job 102 on 2026-12-11). In the whole set only:
+   - conv_direct in f32 on shapes 2 3 4 13 (3^3 stride 1 at channel counts other than shape 1's), 8 (batch 2 with stride 2:
+     each in shapes 0 and 9) and 11 (3 input channels with stride 2: shapes 0 and 9). Trimmed, f32 keeps batch 2, 3 input and
+     3 output channels, 1^3, padding 2, 2^3 and 3^3 stride 2, 1^3 stride 2 (the data gradient's tapless phases) and 65
+     channels; bf16 every shape.
+   - conv_variants (each forced variant, each dtype) on shapes 0 and 2 (3^3 stride 1, 32 -> 64 and 64 -> 48 channels: shape
+     4's paths with whole channel chunks; conv_direct runs both at the default variant). Trimmed, each variant runs 1^3 with
+     batch 2, stride 2 and the 16-channel tail. */
+static int test_full(void)
+{
+    const char *e = getenv("NWC_TEST_FULL");
+    return e && *e && strcmp(e, "0");
+}
+
 static int conv_direct_body(void)
 {
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
@@ -90,8 +106,10 @@ static int conv_direct_body(void)
                                {1, 16, 32, 6, 7, 8, 1, 0, 2},   {1, 48, 32, 6, 9, 10, 3, 1, 1}, {1, 65, 48, 5, 8, 9, 3, 1, 1}};
     int bad = 0;
     setenv("NWC_WINO", "0", 1);   /* (the direct conv: Winograd has its own tests) */
+    static const unsigned char f32[] = {1, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 0, 1};   /* (f32's shapes in the trimmed set) */
     for (int p = 0; p < 2; p++)
         for (size_t i = 0; i < sizeof c / sizeof *c; i++)
+            if (!p || f32[i] || test_full())
             bad |= dcase(p ? "f32" : "bf16", 1e-5, c[i][0], c[i][1], c[i][2], c[i][3], c[i][4], c[i][5], c[i][6], c[i][7], c[i][8]);
     unsetenv("NWC_WINO");
     return bad;
@@ -125,7 +143,8 @@ static int conv_variants_body(int a)
             setenv("NWC_DCV", v[i], 1);
             printf("  [%s]%s\n", v[i], a == 2 ? " fp8" : "");
             for (size_t j = 0; j < sizeof c / sizeof *c; j++)
-                bad |= dcase(a == 1 ? "f32" : "bf16", a == 2 ? 2e-2 : 1e-5, c[j][0], c[j][1], c[j][2], c[j][3], c[j][4], c[j][5], c[j][6], c[j][7], c[j][8]);
+                if (j == 1 || j == 3 || j == 4 || test_full())   /* (1^3 batch 2, stride 2, the 16-channel tail; test_full) */
+                    bad |= dcase(a == 1 ? "f32" : "bf16", a == 2 ? 2e-2 : 1e-5, c[j][0], c[j][1], c[j][2], c[j][3], c[j][4], c[j][5], c[j][6], c[j][7], c[j][8]);
         }
     }
     unsetenv("NWC_DCV"), unsetenv("NWC_ACT"), unsetenv("NWC_WINO");

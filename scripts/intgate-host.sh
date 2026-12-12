@@ -16,6 +16,7 @@
 #   RUNHOST the machine the run's intgate.sh runs on (its pid ends RUNID): an owner whose run died there is stale
 #   LOCKWAIT seconds prep waits for another run to give the host up (default 3600; then "host busy");  JOBWAIT  seconds a
 #           job waits for LOCK (default LOCKWAIT)
+#   TESTFULL  1: the GPU suites with NWC_TEST_FULL=1 (the full test matrices: a warm run, intgate.sh -U)
 #   TUNED   nets whose smoke tunes (NWC_TUNE=fresh: the tuner and the schedule search run whatever is cached); the others run
 #           NWC_TUNE=cached NWC_SEARCH=cached (cached picks and schedules, no tuning), the way a net runs after its first time
 # Jobs:
@@ -166,10 +167,10 @@ mode:*)
     m=${JOB#mode:} np=0
     # (fp8 and mx4 leave out the plain tests when the gate runs def, PLAINDONE: they run the same there; NWC_T_PLAIN)
     case $m in fp8|mx4) [ "${PLAINDONE:-0}" = 1 ] && np=1 ;; esac
-    NWC_TEST_NOPLAINS=$np NWC_TEST_MODES=$m NWC_TEST_J=${NWC_TEST_J:-${TESTJ:-8}} NWC_TEST_REQUIRE_GPU=1 OUT=$O timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
+    NWC_TEST_FULL=${TESTFULL:-0} NWC_TEST_NOPLAINS=$np NWC_TEST_MODES=$m NWC_TEST_J=${NWC_TEST_J:-${TESTJ:-8}} NWC_TEST_REQUIRE_GPU=1 OUT=$O timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
     suite_check "$O/t-$m.log" ;;
 ref)
-    NWC_SASS=ptxas MCUDA_CACHE=$CACHE/mcudahw-ptxas NWC_TEST_MODES=def NWC_TEST_J=${NWC_TEST_J:-${TESTJ:-8}} NWC_TEST_REQUIRE_GPU=1 OUT=$O \
+    NWC_TEST_FULL=${TESTFULL:-0} NWC_SASS=ptxas MCUDA_CACHE=$CACHE/mcudahw-ptxas NWC_TEST_MODES=def NWC_TEST_J=${NWC_TEST_J:-${TESTJ:-8}} NWC_TEST_REQUIRE_GPU=1 OUT=$O \
         timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
     suite_check "$O/t-def.log" ;;
 cpu)

@@ -6,10 +6,25 @@
 # (written over ssh's stdin, mode 600; the caller deletes it), read by curl from the file: never on a command line.
 R=$1 D=$2 H=/root/.hf_hdr U=https://huggingface.co
 mkdir -p "$D" || exit 1
+# (an HF API GET, its body on stdout: a 429 - HF's 1000 API requests / 5 min a token - waits its retryAfter (at most
+# 5 min a try, 4 tries) instead of reading as an empty listing; another failure says so and returns 1)
+hfapi() {
+    for i in 1 2 3 4 5; do
+        c=$(curl -s -m 60 -H @"$H" -w '%{http_code}' -o "$H.api$$" "$1") || c=000
+        case $c in
+        200) cat "$H.api$$"; rm -f "$H.api$$"; return 0 ;;
+        429) w=$(grep -o '"retryAfter": *[0-9]*' "$H.api$$" | grep -o '[0-9]*$'); w=${w:-60}; [ "$w" -gt 300 ] && w=300
+             echo "$2: HF rate limit, waiting ${w} s (try $i)" >&2; rm -f "$H.api$$"; [ $i = 5 ] || sleep $((w + 2)) ;;
+        *) echo "$2: HF API $c: $(head -c 200 "$H.api$$" 2>/dev/null)" >&2; rm -f "$H.api$$"; return 1 ;;
+        esac
+    done
+    return 1
+}
 t0=$(date +%s) n=0 b=0
 for sub in ref32 refcpu; do
     mkdir -p "$D/$sub"
-    for p in $(curl -s -m 60 -H @"$H" "$U/api/models/$R/tree/main/$sub" | grep -o '"path":"[^"]*\.zst"' | sed 's/"path":"//; s/"$//'); do
+    l=$(hfapi "$U/api/models/$R/tree/main/$sub" refs) || { echo "refs: cannot list $sub"; exit 1; }
+    for p in $(printf '%s' "$l" | grep -o '"path":"[^"]*\.zst"' | sed 's/"path":"//; s/"$//'); do
         f=$D/$sub/$(basename "$p" .zst)
         [ -s "$f" ] && continue
         curl -sfL -m 1800 --retry 3 -H @"$H" "$U/$R/resolve/main/$p" -o "$f.zst" && zstd -q -d -f --long=27 "$f.zst" -o "$f.t" &&

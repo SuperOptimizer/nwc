@@ -89,6 +89,12 @@ podsdown() {
     for n in $AUTOPODS; do sh "$PODS/terminate.sh" "$n" > /dev/null 2>&1 && echo "intgate: pod $n terminated"; done
     AUTOPODS=
 }
+podgiveup() {   # HOST: a pod this gate rented and gave up on (prep failed, or no job left before its prep ended) is
+    # terminated now, not at the gate's end: one sat "exited" for the rest of a batch, billing its disk, 2026-12-11.
+    # (a worker is a subshell: AUTOPODS keeps the name, and the end's terminate.sh of a pod gone is harmless)
+    case $1 in pod:*) case " $AUTOPODS " in *" ${1#pod:} "*)
+        sh "$PODS/terminate.sh" "${1#pod:}" > /dev/null 2>&1 && echo "intgate: pod ${1#pod:} terminated (given up)" ;; esac ;; esac
+}
 podup() {   # NAME: wait (up to 10 min) until its ssh answers
     for i in $(seq 1 60); do
         sh "$PODS/status.sh" > /dev/null 2>&1
@@ -168,8 +174,18 @@ esac
 # ---- the reference data on HF (REFS_HF, private: verditelabs/nwc-refs), for acc:winding on pods ----
 REFS_HF=${REFS_HF:-verditelabs/nwc-refs} REFSOK=0 HFTOK=${HF_TOKEN_FILE:-$HOME/huggingface} HFCACHE=${HFCACHE-verditelabs/nwc-warm}
 case " $HOSTS " in *" pod:"*)
-    [ -r "$HFTOK" ] && { printf 'Authorization: Bearer '; cat "$HFTOK"; } | curl -s -m 30 -H @- "https://huggingface.co/api/models/$REFS_HF/tree/main/refcpu" 2>/dev/null |
-        grep -q '"refcpu/train_loss.f32.zst"' && REFSOK=1 ;;
+    # (a 429 - HF's API quota for the token - waits its retryAfter, up to 3 tries: read as "no refs" it silently left
+    # acc:winding out of the gate; still refused, the gate says so)
+    for i in 1 2 3; do
+        [ -r "$HFTOK" ] || break
+        r=$({ printf 'Authorization: Bearer '; cat "$HFTOK"; } | curl -s -m 30 -H @- -w '\n%{http_code}' "https://huggingface.co/api/models/$REFS_HF/tree/main/refcpu" 2>/dev/null)
+        case $(printf '%s' "$r" | tail -1) in
+        200) printf '%s' "$r" | grep -q '"refcpu/train_loss.f32.zst"' && REFSOK=1; break ;;
+        429) w=$(printf '%s' "$r" | grep -o '"retryAfter": *[0-9]*' | grep -o '[0-9]*$'); w=${w:-60}; [ "$w" -gt 300 ] && w=300
+             echo "intgate: HF rate limit on the refs listing, waiting ${w} s"; [ $i = 3 ] || sleep $((w + 2)) ;;
+        *) echo "intgate: the refs listing failed (HTTP $(printf '%s' "$r" | tail -1)): acc:winding off pods"; break ;;
+        esac
+    done ;;
 esac
 
 # ---- the commit, the compiler ----
@@ -210,9 +226,11 @@ alljobs() {
     for m in def fp8 mx4 go; do echo mode:$m; done
     echo ref; echo det; echo nan:vesuvius_ps128; echo nan:fiber; echo cpu
     # (acc:winding needs the reference data: forlindesk2's, with one of its GPUs in the gate, or on a pod REFS_HF's copy -
-    # refs.sh, fetched once per instance, zstd - when it has both references)
+    # refs.sh, fetched once per instance, zstd. Always a job of a gate with a GPU: refs that cannot be had (REFSOK=0: the
+    # listing refused or failed) leave it "not run" - a FAIL unless -x acc - never silently out of the gate: an HF 429 read
+    # as "no refs" dropped it from pod gates that then passed, 2026-12-11)
     case " $HOSTS " in *" gpu"[0-9]*|*" pod:"*) git -C "$REPO" cat-file -e "$FULL:examples/winding.c" 2>/dev/null &&
-        case " $HOSTS " in *" gpu"[0-9]*) true ;; *) [ "$REFSOK" = 1 ] ;; esac && { echo acc:winding; echo acc:winding-untuned; } ;; esac
+        { echo acc:winding; echo acc:winding-untuned; } ;; esac
     git -C "$REPO" ls-tree --name-only "$FULL" examples/nets/ | sed -n 's|^examples/nets/\(.*\)\.c$|smoke:\1|p'
     [ -z "$MICROC" ] || echo microc
 }
@@ -283,16 +301,25 @@ echo "intgate $RUNID: nwc $FULL, mcc $MCCID, work $WORK"
 costs > "$WORK/queue"
 echo "intgate: $(wc -l < "$WORK/queue") jobs, $(awk '{ s += $1 } END { print s }' "$WORK/queue") s of work (predicted), hosts: $HOSTS"
 
-# seed DIR from WARM: hard links (nothing in a cache is written in place but the driver's own cache and the logs: copied)
+# seed DIR from WARM: a btrfs snapshot when WARM is a subvolume (instant, copy-on-write: nothing written in DIR reaches
+# WARM), else hard links (nothing in a cache is written in place but the driver's own cache and the logs: copied). Linking
+# the 627k files of a 53 GB warm cache took 204 s, a batch's longest serial step (2026-12-11). WORK/seed.mark: what is
+# newer is what this run added (the warm update merges only that)
 seed() {
-    mkdir -p "$1"
-    [ -d "$WARM" ] || return 0
-    cp -al "$WARM/." "$1/" 2>/dev/null
-    for d in mcudahw/driver mcudahw-ptxas/driver; do
-        [ -d "$WARM/$d" ] || continue
-        rm -rf "${1:?}/$d"; cp -a "$WARM/$d" "$1/$d"
-    done
-    for f in "$1"/*.log; do [ -f "$f" ] && cp "$f" "$f.c" && mv "$f.c" "$f"; done
+    touch "$WORK/seed.mark"; SEEDHOW="hard links"
+    [ -d "$WARM" ] || { mkdir -p "$1"; return 0; }
+    # (a subvolume's root is inode 256 on btrfs; `btrfs subvolume show` needs root)
+    if [ ! -e "$1" ] && [ "$(stat -f -c %T "$WARM" 2>/dev/null)" = btrfs ] && [ "$(stat -c %i "$WARM")" = 256 ] && btrfs subvolume snapshot "$WARM" "$1" > /dev/null 2>&1; then
+        SEEDHOW=snapshot
+    else
+        mkdir -p "$1"
+        cp -al "$WARM/." "$1/" 2>/dev/null
+        for d in mcudahw/driver mcudahw-ptxas/driver; do
+            [ -d "$WARM/$d" ] || continue
+            rm -rf "${1:?}/$d"; cp -a "$WARM/$d" "$1/$d"
+        done
+        for f in "$1"/*.log; do [ -f "$f" ] && cp "$f" "$f.c" && mv "$f.c" "$f"; done
+    fi
     touch "$1/.seeded"
 }
 
@@ -302,7 +329,7 @@ if [ -n "$LOCALS" ]; then
     t0=$(date +%s)
     mkdir -p "$WORK/src" && git -C "$REPO" archive "$FULL" | tar -C "$WORK/src" -xf - && echo "$FULL" > "$WORK/src/.sha"
     seed "$WORK/cache"
-    t1=$(date +%s); tline "seed cache (local, hard links)" local "$t0" "$t1" 0 "$(du -sh "$WORK/cache" 2>/dev/null | cut -f1)"
+    t1=$(date +%s); tline "seed cache (local, $SEEDHOW)" local "$t0" "$t1" 0 ""
     out=$(cd "$WORK/src" && make -s -j"$(nproc)" MCC="$MCC" all examples 2>&1); rc=$?
     t2=$(date +%s); tline "build nwc+examples (local)" local "$t1" "$t2" $rc ""
     [ $rc = 0 ] || { printf '%s\n' "$out" | grep -i -m5 error; echo "intgate: local build failed"; exit 1; }
@@ -350,8 +377,10 @@ requeue() {   # "PRED GB JOB": a job back at the queue's head
     ( flock 8; { echo "$1"; cat "$WORK/queue"; } > "$WORK/queue.t" && mv "$WORK/queue.t" "$WORK/queue" ) 8> "$WORK/queue.lock"
 }
 lost() {   # HOST: a remote host gone (its pod listed as not running by PODS's status.sh, or no ssh answer three times, 20 s apart)
-    case $1 in pod:*) st=$(sh "$PODS/status.sh" 2>/dev/null | awk -F'\t' -v n="nwc-${1#pod:}" '$1 == n { print $3 }')
-                      case $st in RUNNING|"") ;; *) return 0 ;; esac ;; esac
+    # (its own variable: sh has no locals, and as st it overwrote the caller's job status - every job that failed on a
+    # pod still running was recorded as RUNNING and not counted, so vast gates passed with failed jobs, 2026-12-11)
+    case $1 in pod:*) lo_st=$(sh "$PODS/status.sh" 2>/dev/null | awk -F'\t' -v n="nwc-${1#pod:}" '$1 == n { print $3 }')
+                      case $lo_st in RUNNING|"") ;; *) return 0 ;; esac ;; esac
     for t in 1 2 3; do rsh "$1" "echo up" 2>/dev/null | grep -q up && return 1; sleep 20; done
     return 0
 }
@@ -372,13 +401,16 @@ henv() {   # HOST: the environment of intgate-host.sh there (PLAINDONE=1: the ru
           # TESTJ: a GPU suite's tests at once - 8 on a pod, its cores its own; 4 here, where the agents' builds keep the 32
           # cores loaded (load 45-51: -j 8 took go's suite from 185 to 380 test-seconds, 68 to 91 s))
     pd=0; selected mode:def && pd=1
+    # TESTFULL: the GPU suites' full matrices (NWC_TEST_FULL=1: conv_variants' and conv_direct's every variant x shape x
+    # dtype) in a warm run (-U: warmmain after each mcc bump); a landing gate runs the trimmed ones
+    tf=0; [ $UPDATE = 2 ] && tf=1
     case $(kind "$1") in
     local)
         g=${1#gpu}; [ "$1" = cpu ] && g=
-        echo "HW=$WORK/h/$1 SRC=$WORK/src CACHE=$WORK/cache NWC_MCC=$MCC RUNID=$RUNID TUNED='$TUNED' MICROC='$MICROC' PLAINDONE=$pd TESTJ=4 $WAITS" \
+        echo "HW=$WORK/h/$1 SRC=$WORK/src CACHE=$WORK/cache NWC_MCC=$MCC RUNID=$RUNID TUNED='$TUNED' MICROC='$MICROC' PLAINDONE=$pd TESTFULL=$tf TESTJ=4 $WAITS" \
              "LOCK=$(glock "$1") CUDA_VISIBLE_DEVICES=$g" ;;
     *)  d=$(rdir "$1"); g=; case $1 in *@*) g="CUDA_VISIBLE_DEVICES=${1##*@}" ;; esac
-        echo "HW=$d SRC=$d/src CACHE=$d/cache NWC_MCC=$d/mcc/mcc RUNID=$RUNID TUNED='$TUNED' PLAINDONE=$pd TESTJ=8 $WAITS $g" \
+        echo "HW=$d SRC=$d/src CACHE=$d/cache NWC_MCC=$d/mcc/mcc RUNID=$RUNID TUNED='$TUNED' PLAINDONE=$pd TESTFULL=$tf TESTJ=8 $WAITS $g" \
              "WIND_REF=/root/refs/ref32 WIND_REFT=/root/refs/refcpu WIND_CKPT=/root/refs/atlas.pt" ;;
     esac
 }
@@ -386,7 +418,14 @@ HOSTHELPERS="gpumem.sh refs.sh hfcache.sh"   # (the scripts intgate-host.sh call
 hrun() {   # HOST ARGS: intgate-host.sh ARGS on HOST
     h=$1; shift
     case $(kind "$h") in
-    local) env -i HOME="$HOME" PATH="$PATH" USER="${USER:-}" sh -c "$(henv "$h") exec sh '$here/scripts/intgate-host.sh' $*" ;;
+    # (the cpu host is this machine's CPU, shared with its own work - mega and recon since 2026-12-11: its jobs at nice 19
+    # and at most INTGATE_CPU_QUOTA of CPU (800%: 8 cores) in a systemd scope where there is one, no GPU)
+    local) if [ "$h" = cpu ]; then
+               cq=; systemd-run --user --scope -q -p CPUQuota=${INTGATE_CPU_QUOTA:-800%} true 2>/dev/null &&
+                   cq="systemd-run --user --scope -q -p CPUQuota=${INTGATE_CPU_QUOTA:-800%}"
+               $cq nice -n 19 env -i HOME="$HOME" PATH="$PATH" USER="${USER:-}" MU_J=8 NWC_TEST_J_CPUHOST=8 MCUDA_BACKEND=cpu CUDA_VISIBLE_DEVICES= \
+                   sh -c "$(henv "$h") exec sh '$here/scripts/intgate-host.sh' $*"
+           else env -i HOME="$HOME" PATH="$PATH" USER="${USER:-}" sh -c "$(henv "$h") exec sh '$here/scripts/intgate-host.sh' $*"; fi ;;
     *) rsh "$h" "$(henv "$h") sh $(rdir "$h")/intgate-host.sh $*" ;;
     esac
 }
@@ -404,9 +443,15 @@ rprep() {
     fi
     if [ "$(kind "$h")" = pod ]; then
         # a pod fetches the commit from GitHub (nothing goes up from here): a commit not pushed fails here, loudly
-        rsh "$h" "mkdir -p $d/cache && rm -rf $d/src && git init -q $d/src && cd $d/src &&
-            git fetch -q --depth 1 ${NWC_REPO:-https://github.com/SuperOptimizer/nwc} $FULL && git checkout -q FETCH_HEAD && echo $FULL > .sha" ||
-            { echo "intgate: $h: cannot fetch nwc $FULL from GitHub: is it pushed?" >&2; return 1; }
+        # (ssh's own failure, 255, is the pod's: a pod that dropped its connection was reported as "is it pushed?" while
+        # gateq had pushed the commit, 2026-12-11; git's last line goes with a real fetch failure)
+        o=$(rsh "$h" "mkdir -p $d/cache && rm -rf $d/src && git init -q $d/src && cd $d/src &&
+            git fetch -q --depth 1 ${NWC_REPO:-https://github.com/SuperOptimizer/nwc} $FULL 2>&1 | tail -2 && git checkout -q FETCH_HEAD && echo $FULL > .sha && echo FETCHED" 2>&1)
+        rc=$?
+        case $o in *FETCHED) ;;
+        *) if [ $rc = 255 ]; then echo "intgate: $h: ssh failed while fetching nwc: $(echo "$o" | tail -1)" >&2
+           else echo "intgate: $h: cannot fetch nwc $FULL from GitHub (pushed?): $(echo "$o" | grep -v '^$' | tail -1)" >&2; fi
+           return 1 ;; esac
         tline "fetch nwc" "$h" "$t0" "$(date +%s)" 0 "$S8"
     elif rsh "$h" "test -x /usr/bin/podsync.sh"; then
         echo "intgate: $h is a pod (its image has podsync.sh): name it pod:NAME; nothing is uploaded to pods" >&2; return 1
@@ -501,7 +546,7 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
         while kill -0 $pp 2>/dev/null; do
             if ! hasjob "$h"; then
                 pkill -TERM -P $pp 2>/dev/null; kill -TERM $pp 2>/dev/null
-                tline "prep" "$h" "$t0" "$(date +%s)" 0 "given up: no job left for it"; return
+                tline "prep" "$h" "$t0" "$(date +%s)" 0 "given up: no job left for it"; podgiveup "$h"; return
             fi
             sleep 5
         done
@@ -512,8 +557,13 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
     done
     t1=$(date +%s)
     case $r in "RESULT OK"*) tline "prep" "$h" "$t0" "$t1" 0 "${r#RESULT OK }" ;;
-    *) tline "prep" "$h" "$t0" "$t1" 1 "${r:-no answer}"; echo "prep|$h|FAIL|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"
-       echo "intgate: $h: prep failed: ${r:-no answer}: its jobs go to the other hosts"; return ;; esac
+    *) tline "prep" "$h" "$t0" "$t1" 1 "${r:-no answer}"
+       # (a pod's prep failure is GONE: shown, not a failure - its jobs go to the other hosts, and a job no host ran fails the
+       # gate as "not run"; a commit that breaks prep breaks it on every pod. A dropped vast pod failed a batch whose every
+       # job passed elsewhere, and sent it to bisection, 2026-12-11. Any other host's prep failure fails the gate)
+       ps=FAIL; [ "$(kind "$h")" = pod ] && ps=GONE
+       echo "prep|$h|$ps|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"
+       echo "intgate: $h: prep failed: ${r:-no answer}: its jobs go to the other hosts"; podgiveup "$h"; return ;; esac
     mem=$(echo "$r" | sed -n 's/.*gpumem \([0-9][0-9]*\).*/\1/p'); mem=${mem:-0}
     [ "$h" = cpu ] || echo "$h $mem" >> "$WORK/hostmem"
     k=1; [ "$h" = cpu ] || [ "$mem" = 0 ] || k=$SLOTS
@@ -606,18 +656,20 @@ done
     printf '%-26s %-12s %-4s %6s %6s  %s\n' job host res wall pred detail
     sort -t'|' -k4,4nr "$WORK/results" | awk -F'|' '{ printf "%-26s %-12s %-4s %6s %6s  %s\n", $1, $2, $3, $4, $5, substr($6, 1, 140) }'
     awk -v m="${maxmem:-0}" '{ printf "skipped (%s GB; the largest GPU here has %s): %s\n", $2, m, $3 }' "$WORK/skipped"
-    awk -F'|' '{ print }' "$WORK/queue" | sed 's/^/not run (no host for it): /'
+    awk -F'|' '{ print }' "$WORK/queue" | sed 's/^/not run (no host for it): /; /: acc:/s/$/ (acc on a pod needs the HF refs: REFSOK='"$REFSOK"', and refs.sh on the pod)/'
     echo
     [ -s "$WORK/podusage" ] && { awk '{ printf "pod %-14s $%.3f/h %5d s up, %.2f GB in, %.2f GB out: $%.4f\n", $1, $2, $3, $4, $5, $6; c += $6; g += $4 }
         END { printf "pods: $%.4f, %.2f GB pulled\n\n", c, g }' "$WORK/podusage"; }
     printf '%-12s %6s %5s %6s\n' host busy jobs idle
     awk -F'|' -v T="$((T1 - T0))" '$3 != "" && $1 != "prep" { b[$2] += $4; n[$2]++ } END { for (h in b) printf "%-12s %6d %5d %6d\n", h, b[h], n[h], T - b[h] }' "$WORK/results" | sort
-    fails=$(grep -c '|FAIL|' "$WORK/results")
+    # (failed: every job whose result is not OK or KNOWN - a status this script did not mean to write fails the gate,
+    # never passes it)
+    fails=$(awk -F'|' '$3 != "OK" && $3 != "KNOWN" && !($1 == "prep" && $3 == "GONE")' "$WORK/results" | wc -l)
     echo
     echo "wall $((T1 - T0)) s ($(( (T1 - T0 + 30) / 60 )) min), $(awk -F'|' '{ s += $4 } END { print s + 0 }' "$WORK/results") s of jobs; $fails failed$(k=$(grep -c '|KNOWN|' "$WORK/results"); [ "$k" = 0 ] || echo " ($k more known failures)"), $left not run: $( [ "$fails" = 0 ] && [ "$left" = 0 ] && echo PASS || echo FAIL)"
 } > "$WORK/summary.txt"
 cat "$WORK/summary.txt"
-ok=0; [ "$(grep -c '|FAIL|' "$WORK/results")" = 0 ] && [ "$left" = 0 ] && ok=1
+ok=0; [ "$fails" = 0 ] && [ "$left" = 0 ] && ok=1
 # a passing full run's tree and mcc, for warmmain.sh and gateq.sh (what a gate covered needs no second one)
 [ $ok = 1 ] && [ "$SEL" = all ] && [ -d "$(dirname "$WARM")" ] && echo "$(git -C "$REPO" rev-parse "$FULL^{tree}") $FULL $RUNID $MCCID" >> "$WARM.gated"
 
@@ -640,6 +692,11 @@ if { [ $ok = 1 ] && [ $UPDATE = 1 ]; } || [ $UPDATE = 2 ]; then
     for h in $HOSTS; do
         [ "$(kind "$h")" = local ] && continue
         [ -f "$WORK/lost-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)" ] && continue   # (a host lost mid-run: its kernels with it)
+        # (a pod gone since its last job - outbid, offline, swept - is skipped with one probe, not three ssh refusals and a
+        # broken archive; its kernels go with it, as a lost host's do, and the landing goes on)
+        if [ "$(kind "$h")" = pod ] && ! rsh "$h" true < /dev/null > /dev/null 2>&1; then
+            echo "intgate: $h: gone since its last job (no ssh): its new kernels are not collected"; continue
+        fi
         d=$(rdir "$h")
         # (a pod's new kernels to HF too, from the pod - its uplink is fast - for the next gates' pods)
         if [ "$(kind "$h")" = pod ] && [ -n "$HFCACHE" ] && [ -r "$HFTOK" ]; then
@@ -649,7 +706,7 @@ if { [ $ok = 1 ] && [ $UPDATE = 1 ]; } || [ $UPDATE = 2 ]; then
         # read here with -i; ./.seeded always in it, so an archive comes even with nothing new, and dropped below. With -T
         # every pod's new kernels were lost: "tar: unknown option -T")
         rsh "$h" "cd $d/cache && { echo ./.seeded; find . -type f -newer .seeded ! -name '*.lock' ! -name '*.tmp' ! -name '*.log' ! -path './mcudahw*/driver/*'; } | xargs tar -cf - | gzip -1" |
-            gzip -dc | tar -i -C "$WORK/cache" -xf -
+            gzip -dc | tar -i -m -C "$WORK/cache" -xf -
     done
     find "$WORK/cache" \( -name '*.lock' -o -name '*.tmp' -o -name '.seeded' -o -name '.warm-id' \) -type f -delete 2>/dev/null
     # merged into it in place, not swapped for it: entries it lacks or holds older are linked in, and nothing it has newer
@@ -660,10 +717,17 @@ if { [ $ok = 1 ] && [ $UPDATE = 1 ]; } || [ $UPDATE = 2 ]; then
     for d in mcudahw/driver mcudahw-ptxas/driver; do
         [ -d "$WORK/cache/$d" ] && mkdir -p "$WARM/$d" && cp -au "$WORK/cache/$d/." "$WARM/$d/" && rm -rf "${WORK:?}/cache/$d"
     done
-    cp -alu --remove-destination "$WORK/cache/." "$WARM/" 2>/dev/null
+    # (what this run added - newer than its seed - copied in, an entry WARM holds newer kept: hard links cannot cross into
+    # WARM from a snapshot of it, and linking every entry back walked the whole cache again; no du of 53 GB either)
+    nf=0
+    if [ -f "$WORK/seed.mark" ]; then
+        (cd "$WORK/cache" && find . -type f -newer "$WORK/seed.mark" ! -name '*.lock' ! -name '*.tmp' -print > "$WORK/new-entries")
+        nf=$(wc -l < "$WORK/new-entries")
+        [ "$nf" = 0 ] || (cd "$WORK/cache" && tar -cf - -T "$WORK/new-entries") | tar -C "$WARM" --keep-newer-files -xf - 2>/dev/null
+    else cp -alu --remove-destination "$WORK/cache/." "$WARM/" 2>/dev/null; nf=all; fi
     find "$WARM" -type f -mtime +14 ! -path '*/driver/*' ! -name '*.lock' -delete 2>/dev/null
     echo "$RUNID" > "$WARM/.warm-id.t" && mv "$WARM/.warm-id.t" "$WARM/.warm-id"
-    t1=$(date +%s); tline "update warm cache" local "$t0" "$t1" 0 "$WARM $(du -sh "$WARM" | cut -f1)"
-    echo "intgate: warm cache $WARM updated ($(du -sh "$WARM" | cut -f1), $((t1 - t0)) s)"
+    t1=$(date +%s); tline "update warm cache" local "$t0" "$t1" 0 "$WARM: $nf new entries"
+    echo "intgate: warm cache $WARM updated ($nf new entries, $((t1 - t0)) s)"
 fi
 [ $ok = 1 ]
