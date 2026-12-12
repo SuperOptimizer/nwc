@@ -171,9 +171,15 @@ typedef struct {
     int *ep;          /* by list index: an elementwise node a direct conv's epilogue computes from its output (find_epis), the conv's
                          list index + 1 (the conv gets no buffer); else 0 */
     char *bfm;   /* NWC_INF_BF16: the node's buffer stored bf16 by a QST kernel of its own value (null: none) */
+    int *vst_of;      /* by list index: a SUM over the channels a direct conv's epilogue computes per voxel (find_vstats), the
+                         conv's list index; else -1 */
+    int nvsub, vsubx[4];   /* while building those: nodes expr reads as the expressions vsubx (a sum's total) */
+    nt_node *vsub[4], *vsy;   /* ... and the conv: an elementwise node after it is evaluated, not read from its buffer */
 } lw;
 
 static int is_move(nwc_op op) { return op >= OP_RESHAPE && op <= OP_FLIP; }
+static void add_vstats(lw *L, nt_node *t, nt_node *sy);
+static int is_elem(nwc_op op);
 static int is_cheap(nwc_op op) { return is_move(op) || op == OP_CONST || op == OP_ARANGE || op == OP_CAST; }
 static int is_kernel_op(const nt_node *t)
 {
@@ -294,7 +300,10 @@ static int expr(lw *L, nt_node *t, const int *idx, int top)
 {
     xpool *x = &L->k->p;
     if (t == L->epi) return L->epi_off ? L->epi_load2 : L->epi_load;
+    for (int j = 0; j < L->nvsub; j++)
+        if (t == L->vsub[j]) return L->vsubx[j];
     const int s = L->slot[t->lix - 1];
+    if (s >= 0 && !top && L->vsy && !is_leaf(t) && t->id > L->vsy->id && ((is_elem(t->op) && t->op != OP_QUANT) || t->op == OP_EXPAND)) return expr(L, t, idx, 1);
     if (s >= 0 && !top) {
         if (!(L->absorb[t->lix - 1] & 1)) return x_load(x, s, sflat(L, s, idx, t));
         const int r = expr(L, t, idx, 1);   /* (its value, stored by this kernel as a further output) */
@@ -624,7 +633,7 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
     for (int i = 0; i < n && cl_maps == 1; i++) cl_maps = L->g.list[i]->op != OP_CONV_BWD_WEIGHT && L->g.list[i]->op != OP_CONV_BWD_DATA;
     for (int i = 0; i < n; i++) {
         const nt_node *t = L->g.list[i];
-        if (L->slot[i] < 0 || L->p->slot[L->slot[i]].kind != SB_TEMP || t->rank != 5 || t->dt != NT_F32 || L->stat_of[i] >= 0) continue;
+        if (L->slot[i] < 0 || L->p->slot[L->slot[i]].kind != SB_TEMP || t->rank != 5 || t->dt != NT_F32 || L->stat_of[i] >= 0 || L->vst_of[i] >= 0) continue;
         ok[i] = dconv_fwd(L, t) || (!is_kernel_op(t) && t->op != OP_GATHER && !L->absorb[i]);
     }
     for (int i = 0; i < nr; i++) ok[roots[i]->lix - 1] = 0;
@@ -960,6 +969,7 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
                 cw->sts[cw->nst++] = ss, x_load(&cw->p, ss, x_ci(&cw->p, 0));
             }
         }
+    add_vstats(L, t, sy);
     if (k->nst) {   /* the sums' exact accumulators, flags and counter (conv_cu.c stats_part), zeroed by the CONVW kernel too */
         const int ps = new_slot(p, NT_F32, nwc_conv_part_floats(k));
         k->part = ps + 1;
@@ -1204,6 +1214,82 @@ static void find_stats(lw *L)
     }
     free(cnt);
 }
+/* Per-voxel channel statistics in a direct conv's epilogue (a channel LayerNorm's, LayerNormNd over [N][C][...]): a SUM over
+   the channels (axis 1, kept) of an elementwise function of the conv's output y, at most 64 channels (all of them in one warp's
+   tiles: conv_cu.c plan, one warp along the channels): the epilogue adds each voxel's values up in registers and across the
+   warp's lanes (a fixed order: the same in every run), and stores the voxel's sum. A second such SUM may read the first through
+   elementwise nodes (its mean m = s / C, the centred value (x - m)^2 of a variance): the epilogue evaluates those from the
+   first's sum (exact two-pass, nothing cancels), so neither sum is a kernel reading the conv's output again. GPU, NWC_GEMM=bf16;
+   NWC_NO_VSTAT=1: off */
+static int vs_ok(const lw *L, const nt_node *t, const nt_node *y, const nt_node *s1, int depth)
+{
+    if (t == y || (s1 && t == s1)) return 1;
+    if (depth > 24) return 0;
+    const int sl = L->slot[t->lix - 1] >= 0;
+    if (sl && (is_leaf(t) || t->id < y->id)) return 1;   /* (read from its buffer) */
+    if ((is_elem(t->op) && t->op != OP_QUANT) || t->op == OP_EXPAND) {   /* (evaluated in the epilogue, buffer or not: expr, vsy) */
+        for (int k = 0; k < t->nin; k++)
+            if (!vs_ok(L, t->in[k], y, s1, depth + 1)) return 0;
+        return 1;
+    }
+    return !sl && !after(L, t, y);
+}
+static int vs_conv(const lw *L, const nt_node *y)
+{
+    return y->op == OP_CONV && y->rank == 5 && y->dt == NT_F32 && y->shape[1] <= 64 && dconv_ok(L, y) && !conv_strided(y) && !conv_fma(L, y) && !y->smask;
+}
+/* the conv's output below the operand t: the conv (its own buffer) or the node its epilogue computes (find_epis) */
+static nt_node *vs_find(const lw *L, nt_node *t, int depth)
+{
+    if (depth > 24 || is_leaf(t)) return nullptr;
+    const int i = t->lix - 1;
+    if (L->slot[i] >= 0) {
+        if (t->op == OP_CONV) return vs_conv(L, t) ? t : nullptr;
+        if (L->ep[i] > 0) return vs_conv(L, L->g.list[L->ep[i] - 1]) ? t : nullptr;
+    }
+    if ((!is_elem(t->op) || t->op == OP_QUANT) && t->op != OP_EXPAND) return nullptr;
+    for (int k = 0; k < t->nin; k++) {
+        nt_node *y = vs_find(L, t->in[k], depth + 1);
+        if (y) return y;
+    }
+    return nullptr;
+}
+static int vs_sum(const lw *L, const nt_node *s, int i)
+{
+    return s->op == OP_SUM && s->rank == 5 && s->a[0] == 2 && s->shape[1] == 1 && s->dt == NT_F32 && L->slot[i] >= 0 && L->p->slot[L->slot[i]].kind == SB_TEMP &&
+           L->stat_of[i] < 0 && L->m2_of[i] < 0;
+}
+static void find_vstats(lw *L, int nr, nt_node *const *roots)
+{
+    const char *e = getenv("NWC_NO_VSTAT"), *gm = getenv("NWC_GEMM");
+    if ((e && strcmp(e, "0")) || !gm || strcmp(gm, "bf16")) return;
+    const int n = L->g.n;
+    int *cnt = calloc((size_t)n, sizeof *cnt);
+    for (int pass = 0; pass < 2; pass++)   /* (the plain sums, then those reading one) */
+        for (int i = 0; i < n; i++) {
+            nt_node *s = L->g.list[i], *o = s->in[0];
+            if (!vs_sum(L, s, i) || L->vst_of[i] >= 0 || memcmp(o->shape, s->shape, sizeof *s->shape) || o->rank != 5) continue;
+            int root = 0;
+            for (int r = 0; r < nr; r++) root |= roots[r] == s;
+            if (root) continue;
+            if (!pass) {
+                nt_node *y = vs_find(L, o, 0);
+                if (!y || memcmp(o->shape + 2, y->shape + 2, 3 * sizeof *y->shape) || o->shape[0] != y->shape[0] || o->shape[1] != y->shape[1] ||
+                    !vs_ok(L, o, y, nullptr, 0) || cnt[y->lix - 1] >= 2)
+                    continue;
+                L->vst_of[i] = y->lix - 1, cnt[y->lix - 1]++;
+                continue;
+            }
+            for (int j = 0; j < i; j++) {   /* (a sum reading the plain sum j of the same conv) */
+                if (L->vst_of[j] < 0 || cnt[L->vst_of[j]] >= 3) continue;
+                nt_node *y = L->g.list[L->vst_of[j]], *s1 = L->g.list[j];
+                if (o->shape[1] != y->shape[1] || !vs_ok(L, o, y, s1, 0)) continue;
+                L->vst_of[i] = L->vst_of[j], cnt[L->vst_of[j]] = 3;
+                break;
+            }
+        }
+    free(cnt);
+}
 /* the group's element of the sum operand a (reshape of an elementwise function of y to [N][G][M]) at the epilogue's variables
    n, co, z, y, x (v10..v14) and the output value */
 static int epi_expr(lw *L, nt_node *y, nt_node *a, int64_t G)
@@ -1220,6 +1306,45 @@ static int epi_expr(lw *L, nt_node *y, nt_node *a, int64_t G)
     const int r = expr(L, a, ia, 0);
     L->epi = nullptr;
     return r;
+}
+/* find_vstats' sums of the conv t (its output sy: t, or its epilogue's node) as the kernel's further outputs: xo[j] the sum's
+   slot, xr[j] the summand at v10..v14 (n, co, z, y, x), sy read as the load epi (the epilogue's value); vsk[j] -1 a plain sum,
+   else the plain sum j' whose voxel total it reads (the float variable 15 + j': the sum, and through it its mean) */
+static void add_vstats(lw *L, nt_node *t, nt_node *sy)
+{
+    kern *k = L->k;
+    xpool *x = &k->p;
+    int ve[5], ord[8], no = 0;
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < L->g.n; i++)
+            if (L->vst_of[i] == sy->lix - 1 && no < 8) {
+                const nt_node *o = L->g.list[i]->in[0];
+                int dep = 0;
+                for (int j = 0; j < no && !dep; j++) dep = vs_ok(L, o, sy, L->g.list[ord[j]], 0) && !vs_ok(L, o, sy, nullptr, 0);
+                if (dep == pass) ord[no++] = i;
+            }
+    if (!no) return;
+    for (int d = 0; d < 5; d++) x->vext[10 + d] = t->shape[d], ve[d] = x_var(x, 10 + d);
+    if (!k->epi) k->epi = x_load(x, k->out, x_ci(x, 0));
+    L->vsy = sy, L->nvsub = 0;
+    for (int j = 0; j < no; j++) {
+        nt_node *s = L->g.list[ord[j]];
+        int dep = -1;
+        for (int q = 0; q < j && dep < 0; q++)
+            if (k->vsk[q] < 0 && vs_ok(L, s->in[0], sy, L->g.list[ord[q]], 0) && !vs_ok(L, s->in[0], sy, nullptr, 0)) dep = q;
+        L->nvsub = 0;
+        if (dep >= 0) {
+            L->vsub[0] = L->g.list[ord[dep]], L->vsubx[0] = x_fvar(x, 15 + dep), L->nvsub = 1;
+            x->vext[15 + dep] = 2;
+        }
+        L->epi = sy, L->epi_load = k->epi;
+        const int r = expr(L, s->in[0], ve, 0);
+        L->epi = nullptr;
+        const int ss = L->slot[ord[j]];
+        x_load(x, ss, x_ci(x, 0));   /* (a parameter of the kernel) */
+        k->xo[k->nxo] = ss, k->xr[k->nxo] = r, k->vsk[k->nxo++] = dep;
+    }
+    L->vsy = nullptr, L->nvsub = 0;
 }
 static void add_stat(lw *L, nt_node *y, nt_node *s)
 {
@@ -2620,7 +2745,7 @@ static void gemm_bf16_store(lw *L, const int *mat, int nr, nt_node *const *roots
         const int s = L->slot[i];
         const int mm = mlp && t->op == OP_MATMUL && !mm_tiny(t) && !t->a[0];   /* (a GEMM's own output: fc1's, its bias in the epilogue) */
         if (s < 0 || !mat[i] || is_leaf(t) || (!mm && (is_kernel_op(t) || !is_elem(t->op))) || t->dt != NT_F32 || p->slot[s].kind != SB_TEMP || p->slot[s].cl ||
-            p->slot[s].dt != NT_F32 || L->ep[i] || L->absorb[i] || L->stat_of[i] >= 0 || L->m2_of[i] >= 0 || L->qsum[i] >= 0 ||
+            p->slot[s].dt != NT_F32 || L->ep[i] || L->absorb[i] || L->stat_of[i] >= 0 || L->vst_of[i] >= 0 || L->m2_of[i] >= 0 || L->qsum[i] >= 0 ||
             (L->bfm && L->bfm[i]) || (L->fq && L->fq[i]) || (L->sq && L->sq[i]))
             continue;
         int root = 0;
@@ -3890,6 +4015,9 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     L.stat_of = malloc((size_t)n * sizeof *L.stat_of), L.m2_of = malloc((size_t)n * sizeof *L.m2_of), L.m2s = calloc((size_t)n * 3, sizeof *L.m2s);
     for (int i = 0; i < n; i++) L.stat_of[i] = L.m2_of[i] = -1;
     if (backend == BK_GPU) find_stats(&L);
+    L.vst_of = malloc((size_t)n * sizeof *L.vst_of);
+    for (int i = 0; i < n; i++) L.vst_of[i] = -1;
+    if (backend == BK_GPU) find_vstats(&L, nr, roots);
     lower_layout(&L, nr, roots);
     /* an inference graph's materialised conv operand (NWC_INF_MAT) read only by direct forward convs on the bf16 mma: stored
        bf16 (each conv rounds it so when staging it anyway), written by a QST kernel. NWC_INF_BF16=1; off by default: winding infer
@@ -3902,7 +4030,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             nt_node *t = L.g.list[i];
             const int s = L.slot[i];
             if (s < 0 || is_leaf(t) || is_kernel_op(t) || t->op == OP_QUANT || p->slot[s].kind != SB_TEMP || !p->slot[s].cl || p->slot[s].dt != NT_F32 ||
-                t->rank != 5 || t->dt != NT_F32 || L.ep[i] || L.absorb[i] || L.stat_of[i] >= 0 || L.m2_of[i] >= 0 || L.qsum[i] >= 0)
+                t->rank != 5 || t->dt != NT_F32 || L.ep[i] || L.absorb[i] || L.stat_of[i] >= 0 || L.vst_of[i] >= 0 || L.m2_of[i] >= 0 || L.qsum[i] >= 0)
                 continue;
             int ok = 1, nu = 0;
             for (int r = 0; r < nr; r++) ok &= roots[r] != t;
@@ -3924,7 +4052,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         const int q = L.qsum[i];
         if (q >= 0 && q < i) continue;   /* (a QST and the SUM it computes: built at the first of the two) */
         const int b = q >= 0 && L.g.list[i]->op == OP_SUM ? q : i;
-        if (L.slot[b] >= 0 && p->slot[L.slot[b]].kind == SB_TEMP && L.stat_of[b] < 0 && !(L.absorb[b] & 1) && L.ep[b] >= 0) {
+        if (L.slot[b] >= 0 && p->slot[L.slot[b]].kind == SB_TEMP && L.stat_of[b] < 0 && L.vst_of[b] < 0 && !(L.absorb[b] & 1) && L.ep[b] >= 0) {
             const int nk0 = p->nk;
             build_kernel(&L, L.g.list[b], L.slot[b]);
             if (p->nk == nk0 + 1 && p->k[nk0].kind == K_QST && p->k[nk0].nst) qsum_partials(&L, nk0);
@@ -4018,7 +4146,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     }
     if (getenv("NWC_KDUMP")) kdump(p);
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm);
+    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.vst_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm);
     release(&L.g);
     roofline(p);
     nwc_plan(p);   /* the arena: temporaries, and on the GPU the inputs too (plan.c) */
