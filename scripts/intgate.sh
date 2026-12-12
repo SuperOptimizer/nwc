@@ -401,13 +401,16 @@ henv() {   # HOST: the environment of intgate-host.sh there (PLAINDONE=1: the ru
           # TESTJ: a GPU suite's tests at once - 8 on a pod, its cores its own; 4 here, where the agents' builds keep the 32
           # cores loaded (load 45-51: -j 8 took go's suite from 185 to 380 test-seconds, 68 to 91 s))
     pd=0; selected mode:def && pd=1
+    # TESTFULL: the GPU suites' full matrices (NWC_TEST_FULL=1: conv_variants' and conv_direct's every variant x shape x
+    # dtype) in a warm run (-U: warmmain after each mcc bump); a landing gate runs the trimmed ones
+    tf=0; [ $UPDATE = 2 ] && tf=1
     case $(kind "$1") in
     local)
         g=${1#gpu}; [ "$1" = cpu ] && g=
-        echo "HW=$WORK/h/$1 SRC=$WORK/src CACHE=$WORK/cache NWC_MCC=$MCC RUNID=$RUNID TUNED='$TUNED' MICROC='$MICROC' PLAINDONE=$pd TESTJ=4 $WAITS" \
+        echo "HW=$WORK/h/$1 SRC=$WORK/src CACHE=$WORK/cache NWC_MCC=$MCC RUNID=$RUNID TUNED='$TUNED' MICROC='$MICROC' PLAINDONE=$pd TESTFULL=$tf TESTJ=4 $WAITS" \
              "LOCK=$(glock "$1") CUDA_VISIBLE_DEVICES=$g" ;;
     *)  d=$(rdir "$1"); g=; case $1 in *@*) g="CUDA_VISIBLE_DEVICES=${1##*@}" ;; esac
-        echo "HW=$d SRC=$d/src CACHE=$d/cache NWC_MCC=$d/mcc/mcc RUNID=$RUNID TUNED='$TUNED' PLAINDONE=$pd TESTJ=8 $WAITS $g" \
+        echo "HW=$d SRC=$d/src CACHE=$d/cache NWC_MCC=$d/mcc/mcc RUNID=$RUNID TUNED='$TUNED' PLAINDONE=$pd TESTFULL=$tf TESTJ=8 $WAITS $g" \
              "WIND_REF=/root/refs/ref32 WIND_REFT=/root/refs/refcpu WIND_CKPT=/root/refs/atlas.pt" ;;
     esac
 }
