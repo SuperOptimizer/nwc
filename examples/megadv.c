@@ -983,6 +983,18 @@ static void zero_acc(nt *acc, int n)   /* (the accumulators zeroed before a chec
     for (int i = 0; i < n; i++) nt_assign(acc[i], nt_muls(acc[i], 0));
     nt_step_end();
 }
+static void opt_prog(nt_opt *o, const nt *acc, int ntr, const nt *sp, const nt *tp, int ne, int64_t K, float mom)
+{
+    static float m_;
+    m_ = mom;
+    nt_step_begin();
+    nt g[1024];
+    for (int i = 0; i < ntr; i++) g[i] = nt_muls(nt_allreduce(acc[i]), 1.0 / (double)K);
+    nt_opt_step(o, g);
+    nt m = nt_input(NT_F32, 1, (int64_t[]){1}, &m_);
+    for (int i = 0; i < ne; i++) nt_assign(tp[i], nt_add(nt_mul(tp[i], m), nt_mul(nt_detach(sp[i]), nt_adds(nt_neg(m), 1))));
+    nt_step_end();
+}
 static volatile sig_atomic_t TERM;
 static void on_term(int s) { (void)s, TERM = 1; }
 static int train(int argc, char **argv)
@@ -1083,15 +1095,14 @@ static int train(int argc, char **argv)
             snprintf(an, sizeof an, "acc.%d", i);
             acc[i] = nt_state(an, nt_rank(trp[i]), sh);
         }
-    if (K > 1 && !getenv("NWC_VRAM_RESERVE")) {   /* (room for the optimiser's program: under data parallel each program holds an arena of its own) */
-        int64_t nt_ = 0;
-        for (int i = 0; i < ntr; i++) nt_ += nt_numel(trp[i]);
-        char rv[32];
-        snprintf(rv, sizeof rv, "%lldM", (long long)(1400 + 8 * nt_ / 1000000));
-        setenv("NWC_VRAM_RESERVE", rv, 1);
-    }
     nt_opt o = {0};
     nt_opt_init(&o, NT_ADAMW, ntr, trp), o.lr = lr0, o.wd = 0.04;
+    if (K > 1) {   /* (the optimiser's program compiled first, at lr 0 and momentum 1 on zero sums, which leaves every tensor as it is: under
+                      data parallel each program holds an arena of its own, and the micro-batches' then plans around this one's) */
+        o.lr = 0;
+        opt_prog(&o, acc, ntr, sp, tp, ne, K, 1.0f);
+        o.t = 0, o.lr = lr0;
+    }
     /* resume: the newest checkpoint in NWC_CKPT_DIR, else TRAIN_RESUME_URL; else the starting weights, the teacher a copy */
     const char *cd = getenv("NWC_CKPT_DIR") ? getenv("NWC_CKPT_DIR") : "ckpt-ssl";
     mkdir(cd, 0775);
@@ -1205,15 +1216,7 @@ static int train(int argc, char **argv)
             for (int j = 0; j < 6; j++) ls[j] += lv[j] / (double)K;
         }
         if (k < K) break;   /* (a step cut short: not taken, resumed from its start) */
-        if (K > 1) {   /* the optimiser and the EMA on the all-reduced mean of the micro-batches' gradients */
-            nt_step_begin();
-            nt g[1024];
-            for (int i = 0; i < ntr; i++) g[i] = nt_muls(nt_allreduce(acc[i]), 1.0 / (double)K);
-            nt_opt_step(&o, g);
-            nt m = nt_input(NT_F32, 1, (int64_t[]){1}, &mom);
-            for (int i = 0; i < ne; i++) nt_assign(tp[i], nt_add(nt_mul(tp[i], m), nt_mul(nt_detach(sp[i]), nt_adds(nt_neg(m), 1))));
-            nt_step_end();
-        }
+        if (K > 1) opt_prog(&o, acc, ntr, sp, tp, ne, K, mom);   /* the optimiser and the EMA on the all-reduced mean of the micro-batches' gradients */
         const double dt = now() - t0;
         st_line("step", "\"step\": %lld, \"of\": %lld, \"loss\": {\"total\": %.5f, \"dino\": %.5f, \"ibot\": %.5f, \"koleo\": %.5f, \"rec\": %.5f, \"uphr\": %.5f}, "
                         "\"sps\": %.3f, \"mvox_s\": %.2f, \"lr\": %.3g, \"mom\": %.5f, \"gpu_s\": %.3f, \"vram_gb\": %.2f",
