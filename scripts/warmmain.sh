@@ -1,6 +1,7 @@
 #!/bin/sh
-# scripts/warmmain.sh [MCC]: after a push to main, on forlindesk2: the gate on origin/main, which replaces the canonical warm
-# cache (/data/nwc-warm) with its own (-U: even when a job failed), so the next gate, test run or net starts warm. Kernels are
+# scripts/warmmain.sh [MCC]: after a push to main, on forlindesk2: the gate on origin/main, queued (scripts/gateq.sh) and run on
+# the queue's vast pods, whose new kernels go to the HF kernel cache (verditelabs/nwc-warm, scripts/hfcache.sh) that the next
+# gates' pods start from; -U also refreshes /data/nwc-warm from what the pods compiled. Kernels are
 # named by their text (jit.c nwc_kcanon), so the cache's kernels serve every net, test and mode with this mcc.
 #   ssh forlindesk2 'cd /data/fin-nwc && git fetch -q && git checkout -q origin/main && sh scripts/warmmain.sh'
 set -e
@@ -63,7 +64,7 @@ done
 # in a session of its own, so that stopping it stops only the gate and not whatever started it
 # main's perf report (scripts/mainreport.sh: nwc explain on a few nets, diffed against the previous main's), in a session of its
 # own: a newer main's warmmain does not stop it (it queues for gpu0 between the gates' runs, and for the report lock)
-if [ "${MAINREPORT:-1}" != 0 ]; then
+if [ "${MAINREPORT:-0}" != 0 ]; then   # (off by default since the desk went to mega and recon: perf work is drained)
     L=/data/nwc-explain/logs s12=$(echo "$sha" | cut -c1-12)
     mkdir -p "$L" && cp "$here/scripts/mainreport.sh" "$L/mainreport-$s12.sh"   # (a copy: this checkout moves on with the next main)
     MAINREPORT_REPO=$here setsid nohup sh "$L/mainreport-$s12.sh" "$sha" "$MCC" < /dev/null > "$L/$s12.log" 2>&1 &
