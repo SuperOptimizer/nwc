@@ -2,7 +2,7 @@
 #   make            build/nwc (the CLI and the tests) and build/libnwc.a
 #   make check      build/nwc test
 #   make examples   build/examples/*
-# With microbuild on PATH (github.com/SuperOptimizer/microbuild; or MB=path) this is a shim over it and BUILD says how
+# With microbuild on PATH or in ~/.local/bin (github.com/SuperOptimizer/microbuild; or MB=path) this is a shim over it and BUILD says how
 # everything is built: the same commands, so the same bytes, with content-addressed caching shared across checkouts
 # (no-op ~5 ms). Without it (MB=, or not installed) the rules below build it all as before.
 MCC   ?= $(HOME)/.local/mcc/mcc
@@ -16,7 +16,7 @@ EXT   := $(patsubst %/lib/libblosc.a,%,$(EXT))
 CFLAGS += -isystem $(EXT)/include
 LIBS   := -L$(CUDA)/lib64 -L$(EXT)/lib -lcudart -lblosc -lzstd -llz4 -lz -lm -lpthread
 
-MB ?= $(shell command -v microbuild 2>/dev/null)
+MB ?= $(firstword $(shell command -v microbuild 2>/dev/null) $(wildcard $(HOME)/.local/bin/microbuild))
 ifneq ($(and $(strip $(MB)),$(filter build,$(B))),)
 # make's goals as microbuild's targets, in one run; make's -s and -jN passed on
 MBT := $(sort $(foreach g,$(or $(filter all examples check,$(MAKECMDGOALS)),all),$(if $(filter examples,$(g)),:examples,:default)))

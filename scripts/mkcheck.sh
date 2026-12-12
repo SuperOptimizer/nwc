@@ -12,7 +12,7 @@ MCC=${1:-${NWC_MCC:-$HOME/.local/mcc/mcc}}
 here=$(cd "$(dirname "$0")/.." && pwd)
 # (microbuild, when make is its shim (see Makefile): the same three checks with microbuild -n, in a copy of the sources built
 # there: its keys hold the checkout's path while mcc writes it into -g objects, so the gate's build/ is not reused)
-MB=${MB-$(command -v microbuild 2>/dev/null)}
+MB=${MB-$(command -v microbuild 2>/dev/null || { [ -x "$HOME/.local/bin/microbuild" ] && echo "$HOME/.local/bin/microbuild"; })}
 if [ -n "$MB" ]; then
     T=$(mktemp -d "$here/.mkcheck.XXXXXX") || exit 1
     trap 'rm -rf "$T"' EXIT
