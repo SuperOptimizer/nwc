@@ -28,10 +28,16 @@ put)
     [ -f "$D/.seeded" ] || { echo "hfcache: no $D/.seeded"; exit 1; }
     L=$D/.hf-new
     (cd "$D" && find . -type f -newer .seeded ! -name '*.lock' ! -name '*.tmp' ! -name '*.log' ! -name '.hf-*' ! -name '.seeded' \
-        ! -name '.warm-id' ! -path './mcudahw*/driver/*' | LC_ALL=C sort) > "$L"
+        ! -name '.warm-id' ! -path './mcudahw*/driver/*' ! -path './.hf-stage/*' | LC_ALL=C sort) > "$L"
     [ -s "$L" ] || { echo "hfcache: nothing new"; exit 0; }
     name=$(date +%s)-$(hostname | tr -c 'a-zA-Z0-9\n' _).tar.zst f=$D/.hf-put.tar.zst
-    tar -C "$D" -cf - -T "$L" | zstd -q -19 -T0 --long=27 -o "$f" -f || exit 1
+    # (the new files hard-linked into a staging tree, then the tree tarred: the image's tar has no -T; a tar or zstd failure
+    # uploads nothing - an empty bundle went up from a tunewarm run, 2026-12-11)
+    S=$D/.hf-stage; rm -rf "$S"; mkdir -p "$S" || exit 1
+    while IFS= read -r p; do mkdir -p "$S/${p%/*}" && ln "$D/$p" "$S/$p" 2>/dev/null || cp "$D/$p" "$S/$p" || exit 1; done < "$L"
+    tar -C "$S" -cf "$f.tar" . || { rm -rf "$S" "$f.tar"; echo "hfcache: tar failed"; exit 1; }
+    rm -rf "$S"
+    zstd -q -19 -T0 --long=27 --rm -o "$f" -f "$f.tar" || { rm -f "$f.tar" "$f"; echo "hfcache: zstd failed"; exit 1; }
     sz=$(wc -c < "$f") oid=$(sha256sum "$f" | cut -d' ' -f1)
     j=$(curl -s -m 120 -H @"$H" -H 'Accept: application/vnd.git-lfs+json' -H 'Content-Type: application/vnd.git-lfs+json' \
         -d "{\"operation\":\"upload\",\"transfers\":[\"basic\"],\"hash_algo\":\"sha256\",\"objects\":[{\"oid\":\"$oid\",\"size\":$sz}]}" \
