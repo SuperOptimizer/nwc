@@ -1150,6 +1150,7 @@ static int train(int argc, char **argv)
         if (st == 0) mom = 0;   /* (the first step copies the student into the teacher) */
         d.it = (float)(1 / (st < twarm ? temp0 + (temp - temp0) * (double)st / twarm : temp));   /* (teacher temperature: --ttemp0 -> --ttemp over --ttwarm steps) */
         double ls[6] = {0};
+        nt_mem_info mi = {0};
         int64_t k = 0;
         for (; k < K; k++) {
             for (int64_t f = 0; feed && f < Bt / Bf && !TERM; f++) {   /* (Bt / Bf files a micro-batch: the feed's batch need not be the run's) */
@@ -1182,13 +1183,18 @@ static int train(int argc, char **argv)
             nt_grad(l.loss, ntr, trp, g);
             nt_grad_reduce(1);
             if (K == 1) nt_opt_step(&o, g);
-            else
-                for (int i = 0; i < ntr; i++) nt_assign(acc[i], k ? nt_add(acc[i], g[i]) : g[i]);
+            else {   /* (one program for every micro-batch: the first's keep 0 starts the sums afresh) */
+                static float keep;
+                keep = k ? 1.0f : 0.0f;
+                nt kp = nt_input(NT_F32, 1, (int64_t[]){1}, &keep);
+                for (int i = 0; i < ntr; i++) nt_assign(acc[i], nt_add(nt_mul(acc[i], kp), g[i]));
+            }
             nt m = nt_input(NT_F32, 1, (int64_t[]){1}, &mom);
             if (K == 1)
                 for (int i = 0; i < ne; i++) nt_assign(tp[i], nt_add(nt_mul(tp[i], m), nt_mul(nt_detach(sp[i]), nt_adds(nt_neg(m), 1))));
             nt_out(l.loss, lv), nt_out(l.dino, lv + 1), nt_out(l.ibot, lv + 2), nt_out(l.kol, lv + 3), nt_out(l.rec, lv + 4), nt_out(l.up, lv + 5);
             nt_step_end();
+            if (!k) mi = nt_mem_last();   /* (the micro-batch's program: the one that matters) */
             for (int j = 0; j < 6; j++) ls[j] += lv[j] / (double)K;
         }
         if (k < K) break;   /* (a step cut short: not taken, resumed from its start) */
@@ -1202,7 +1208,6 @@ static int train(int argc, char **argv)
             nt_step_end();
         }
         const double dt = now() - t0;
-        const nt_mem_info mi = nt_mem_last();
         st_line("step", "\"step\": %lld, \"of\": %lld, \"loss\": {\"total\": %.5f, \"dino\": %.5f, \"ibot\": %.5f, \"koleo\": %.5f, \"rec\": %.5f, \"uphr\": %.5f}, "
                         "\"sps\": %.3f, \"mvox_s\": %.2f, \"lr\": %.3g, \"mom\": %.5f, \"gpu_s\": %.3f, \"vram_gb\": %.2f",
                 (long long)st + 1, (long long)steps, ls[0], ls[1], ls[2], ls[3], ls[4], ls[5], (double)G / dt, (double)G * 2 * (double)S3 / dt / 1e6, o.lr, mom, dt,
