@@ -1007,16 +1007,13 @@ static void zero_acc(nt *acc, int n)   /* (the accumulators zeroed before a chec
     for (int i = 0; i < n; i++) nt_assign(acc[i], nt_muls(acc[i], 0));
     nt_step_end();
 }
-/* (MEGADV_REDUCE_EACH=1: every micro-batch's gradients all-reduced in its own step, overlapped with its backward pass, the
-   accumulators already the replicas' mean: no all-reduce here, which overlaps nothing) */
-static int reduce_each(void) { return getenv("MEGADV_REDUCE_EACH") && atoi(getenv("MEGADV_REDUCE_EACH")); }
 static void opt_prog(nt_opt *o, const nt *acc, int ntr, const nt *sp, const nt *tp, int ne, int64_t K, float mom)
 {
     static float m_;
     m_ = mom;
     nt_step_begin();
     nt g[1024];
-    for (int i = 0; i < ntr; i++) g[i] = nt_muls(reduce_each() ? acc[i] : nt_allreduce(acc[i]), 1.0 / (double)K);
+    for (int i = 0; i < ntr; i++) g[i] = nt_muls(nt_allreduce(acc[i]), 1.0 / (double)K);
     nt_opt_step(o, g);
     nt m = nt_input(NT_F32, 1, (int64_t[]){1}, &m_);
     for (int i = 0; i < ne; i++) nt_assign(tp[i], nt_add(nt_mul(tp[i], m), nt_mul(nt_detach(sp[i]), nt_adds(nt_neg(m), 1))));
@@ -1240,7 +1237,7 @@ static int train(int argc, char **argv)
             nt_step_begin();
             ssll l = ssl_graph(&c, &d);
             nt g[1024];
-            nt_grad_reduce(K == 1 || reduce_each());
+            nt_grad_reduce(K == 1);
             nt_grad(l.loss, ntr, trp, g);
             nt_grad_reduce(1);
             if (K == 1) nt_opt_step(&o, g);
