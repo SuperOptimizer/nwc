@@ -1991,8 +1991,7 @@ static void build_kernel(lw *L, nt_node *t, int out)
             int rm = 0;
             for (int i = 0; i < x->n; i++)
                 if (x->x[i].k == X_LOAD && !p->slot[x->x[i].a].cl && p->slot[x->x[i].a].numel * 16 >= p->slot[out].numel) rm++;
-            const char *cf = getenv("NWC_CL_FAST");   /* (experiment: the threads along x from this many row-major loads) */
-            if (rm >= (cf ? atoi(cf) : 8) && k->shape[3] >= 16) k->fast = 3 + 1;
+            if (rm >= 8 && k->shape[3] >= 16) k->fast = 3 + 1;
             break;
         }
         var_ext(k);
