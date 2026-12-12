@@ -2128,7 +2128,7 @@ static void roofline(jprog *p)
    evaluated in the next conv's staging (its forward and weight gradient) and in the backward maps, never stored: the
    conv prologue of a hand-written trainer. Decided producers first, so a node's region below is final. NWC_NO_RECOMP=1,
    schedule SC_STORE: every such node stored. */
-typedef struct { const int *mat; const char *pure; int *seen, mark, nodes; int64_t big, lim; } rcw;
+typedef struct { const int *mat; const char *pure; int *seen, mark, nodes; int64_t big, lim, cap; } rcw;
 static void rc_below(rcw *w, const nt_node *a)
 {
     const int i = a->lix - 1;
@@ -2143,11 +2143,17 @@ static void rc_below(rcw *w, const nt_node *a)
         return;
     }
     if (is_leaf(a) || w->mat[i]) {
-        if (nwc_numel(a) * 64 > w->lim) w->big += nwc_numel(a);
+        const int64_t m = w->cap && w->cap < nwc_numel(a) ? w->cap : nwc_numel(a);
+        if (nwc_numel(a) * 64 > w->lim) w->big += m;
         return;
     }
     w->nodes++;
+    /* (a slice over an expression - fc1's bias add, computed in its GEMM's epilogue, between the slice and the buffer - reads at
+       most the slice's elements of each buffer below: dinovol's SwiGLU gate stored its sigmoid and silu, f32, 764 MB a block) */
+    const int64_t cap = w->cap;
+    if (a->op == OP_SLICE && (!w->cap || nwc_numel(a) < w->cap)) w->cap = nwc_numel(a);
     for (int k = 0; k < a->nin; k++) rc_below(w, a->in[k]);
+    w->cap = cap;
 }
 /* a user above t (through nodes that may go without a buffer) reads it shifted: 1. A slice reads each element once: up to two
    slices on the way (*ns) are taken (a SwiGLU's two halves of fc1's biased output: the bias add recomputed in the map that reads
