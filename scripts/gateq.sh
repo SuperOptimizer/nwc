@@ -412,13 +412,27 @@ landreq() {
         if timeout 120 git -C "$QR" push -q "$pu" "$P:refs/heads/main" 2>/dev/null; then
             log "$wh: landed on main as $(echo "$P" | cut -c1-8): $how"
             for i in $L; do verdict "$i" PASS "(as $wh; landed on main as $(echo "$P" | cut -c1-8): $how)"; done
-            # (the gate warmed the tree it ran; another tree on main gets warmmain, behind the branch gates)
-            [ "$P" = "$m" ] || warm "$(field args "$(echo $L | cut -d' ' -f1)")"
+            # (the kernels the gate's pods compiled went to HF (hfcache put, mcc-REV): pulled into the warm cache here, on the
+            # CPU - they are main's warm fill. warmmain only while the queue gates on local GPUs, which warm the cache
+            # themselves: behind the branch gates a warm run of a superseded main was never run, and with mains landing all
+            # day /data/nwc-warm stopped filling, 2026-12-11)
+            hfwarm
+            [ "$P" = "$m" ] || [ ! -s "$Q/gpus" ] || warm "$(field args "$(echo $L | cut -d' ' -f1)")"
             return
         fi
         log "$wh: the push to main was refused (main moved): trying again"
     done
     for i in $L; do verdict "$i" PASS "(as $wh; not landed: main kept moving - merge origin/main and push)"; done
+}
+hfwarm() {   # the HF kernel cache of main's compiler (README's mcc rev) into the warm cache: only bundles not had yet
+    W=${INTGATE_WARM:-/data/nwc-warm} hc=${HFCACHE-verditelabs/nwc-warm} tok=${HF_TOKEN_FILE:-$HOME/huggingface}
+    [ -n "$hc" ] && [ -r "$tok" ] && [ -d "$W" ] || return 0
+    rv=$(git -C "$QR" show "${P:-FETCH_HEAD}:README.md" 2>/dev/null | sed -n 's/.*tested with mcc \([0-9a-f]\{7\}\).*/\1/p' | head -1)
+    [ -n "$rv" ] || return 0
+    ( exec 9>&-; exec 7> "$Q/hfwarm.lock"; flock -n 7 || exit 0
+      h=$(mktemp) && chmod 600 "$h" && { printf 'Authorization: Bearer '; tr -d ' \n' < "$tok"; echo; } > "$h" &&
+      echo "$(date '+%m-%d %H:%M:%S') mcc-$rv: $(HF_HDR=$h nice -n 19 sh "$here/scripts/hfcache.sh" get "$hc" "mcc-$rv" "$W" 2>&1 | tail -1)" >> "$Q/log/hfwarm.log"
+      rm -f "$h" ) < /dev/null > /dev/null 2>&1 &
 }
 warm() {   # ARGS: warmmain.sh on the newest main (its own clone: the runner's is busy), with the args' compiler
     mc=$(echo "$1" | sed -n 's/.*-m \([^ ]*\).*/\1/p')

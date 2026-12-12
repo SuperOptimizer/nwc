@@ -325,6 +325,12 @@ static int backend = -1;
 static jprog **tab;
 static size_t tabcap, tabn;
 static struct { void *ptr; size_t bytes; int users; } sharena;   /* (the arena the GPU programs share: arena_alloc) */
+/* every program on the shared arena, the cached steps' and the trials' (prec.c, joint.c: built outside the cache), each pointed at
+   a grown arena: a trial program kept across another's build (joint.c's candidate, then its A/B's f32 reference, larger) had
+   uploaded its inputs into the freed arena (joint_gopt's intermittent SIGSEGV in the input upload, the driver taking the freed
+   device address for host memory) */
+static jprog **shp;
+static int nshp, capshp;
 static size_t esize(nt_dtype dt);
 static int64_t dev_reads, dev_nreads;   /* step results kept on the device (nt_read's: a root of kind 2) */
 /* what this process holds on the device besides the persistent tensors, for a step that does not fit (plan.c): the arenas
@@ -1838,11 +1844,12 @@ static void arena_alloc(jprog *p)
         sharena.bytes = 0;
         arena_alloc_own(p);   /* (out of memory: says so and stops) */
         sharena.ptr = p->arena, sharena.bytes = p->arena_bytes;
-        for (size_t i = 0; i < tabcap; i++)
-            if (tab && tab[i] && tab[i]->ashared) tab[i]->arena = sharena.ptr;
+        for (int i = 0; i < nshp; i++) shp[i]->arena = sharena.ptr;
         if (getenv("NWC_MEM_SHARE_LOG")) fprintf(stderr, "nwc: the shared arena %.1f -> %.1f MB (%d programs)\n", was / 1e6, sharena.bytes / 1e6, sharena.users + 1);
     }
     p->arena = sharena.ptr, p->ashared = 1, sharena.users++;
+    if (nshp == capshp) shp = realloc(shp, (size_t)(capshp = capshp ? 2 * capshp : 64) * sizeof *shp);
+    shp[nshp++] = p;
 }
 static void arena_alloc_own(jprog *p)
 {
@@ -1902,8 +1909,11 @@ static char *kc_rename(const char *body, const char *name, const char *rep)
             memcpy(out + o, rep, rl), o += rl, i += nl;
             continue;
         }
-        if (o + 2 > cap) out = realloc(out, cap = 2 * cap);
-        out[o++] = body[i++];
+        /* (up to the next place name's first byte is, at once) */
+        const char *nx = memchr(body + i + 1, name[0], bl - i - 1);
+        const size_t j = nx ? (size_t)(nx - body) : bl;
+        if (o + (j - i) + 1 > cap) out = realloc(out, cap = 2 * cap + (j - i));
+        memcpy(out + o, body + i, j - i), o += j - i, i = j;
     }
     out[o] = 0;
     return out;
@@ -1939,7 +1949,14 @@ char *nwc_kc_ids(const char *s)
                 }
                 if (map[pi][v] < 0) map[pi][v] = nm[pi]++;
                 if (o + 24 > cp) out = realloc(out, cp = 2 * cp + 24);
-                o += (size_t)sprintf(out + o, "%c%d", c, map[pi][v]);
+                {   /* c and the number, as "%c%d" (sprintf was a tenth of a warm build's host time) */
+                    char d[12];
+                    int nd = 0;
+                    unsigned x = (unsigned)map[pi][v];
+                    do d[nd++] = (char)('0' + x % 10), x /= 10; while (x);
+                    out[o++] = c;
+                    while (nd) out[o++] = d[--nd];
+                }
                 i = j;
                 continue;
             }
@@ -3114,6 +3131,8 @@ static void prog_drop(jprog *p)
     nwc_dp_free_prog(p);
             if (p->backend == BK_GPU) {
                 if (p->ashared) {
+                    for (int i = 0; i < nshp; i++)
+                        if (shp[i] == p) shp[i--] = shp[--nshp];
                     if (!--sharena.users) cudaFree(sharena.ptr), sharena.ptr = nullptr, sharena.bytes = 0;
                 } else if (p->arena) cudaFree(p->arena);
                 if (p->gexec) cudaGraphExecDestroy((cudaGraphExec_t)p->gexec);
