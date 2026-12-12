@@ -119,7 +119,7 @@ typedef struct dpst_ {
     float *rv[MAXREP];         /* device: N - 1 chunks received for the reduce-scatter */
     float *hb[MAXREP];         /* pinned host: replica r's bucket, staged (no peer access) */
     int bf;                    /* staged buckets sent as bf16 (NWC_DP_BF16=1): half the bytes through host memory */
-    unsigned short *cv[MAXREP];   /* device, bf: replica r's bucket in bf16 */
+    unsigned short *hv[MAXREP];   /* device, bf: replica r's bucket in bf16 */
     cudaEvent_t *bev;          /* [nb][5][N]: ready (its gradients done on the compute stream), up, reduced, gathered, done */
     pthread_t th[MAXREP];
     pthread_mutex_t mu;
@@ -602,7 +602,7 @@ static void mt_init(dpst *d, const jprog *p)
         if (maxp) ck(cudaMalloc((void **)&d->pk[r], (size_t)maxp * sizeof(float)), "bucket buffer");
         if (d->chunk) ck(cudaMalloc((void **)&d->rv[r], (size_t)(N - 1) * (size_t)d->chunk * sizeof(float)), "receive buffer");
         if (!all) ck(cudaHostAlloc((void **)&d->hb[r], (size_t)maxn * sizeof(float) + 4, cudaHostAllocPortable), "staging buffer");
-        if (!all && bf_on()) ck(cudaMalloc((void **)&d->cv[r], (size_t)maxn * 2 + 4), "bf16 bucket");
+        if (!all && bf_on()) ck(cudaMalloc((void **)&d->hv[r], (size_t)maxn * 2 + 4), "bf16 bucket");
         for (int b = 0; b < nb; b++)
             for (int k = 0; k < NEV; k++) ck(cudaEventCreateWithFlags(bev(d, b, k, r), cudaEventDisableTiming), "event");
     }
@@ -655,7 +655,7 @@ static void mt_free(dpst *d)
         if (d->pk[r]) cudaFree(d->pk[r]);
         if (d->rv[r]) cudaFree(d->rv[r]);
         if (d->hb[r]) cudaFreeHost(d->hb[r]);
-        if (d->cv[r]) cudaFree(d->cv[r]), d->cv[r] = nullptr;
+        if (d->hv[r]) cudaFree(d->hv[r]), d->hv[r] = nullptr;
         for (int b = 0; b < d->nb; b++) {
             for (int k = 0; k < NEV; k++) cudaEventDestroy(*bev(d, b, k, r));
             if (d->bk[b].tab[r]) cudaFree(d->bk[b].tab[r]);
@@ -735,10 +735,10 @@ static void mt_bucket_bf(dpst *d, int b, int64_t n, float **buf, const int64_t *
             launch_k("nwc_ar_pack", n / (c->a1 - c->a0) + 1, (unsigned)(c->a1 - c->a0), cs[r], args);
         }
         long long nn = n;
-        void *ta[3] = {&d->cv[r], &buf[r], &nn};
+        void *ta[3] = {&d->hv[r], &buf[r], &nn};
         launch_k("nwc_ar_tobf", n, 1, cs[r], ta);
-        if (lo[r]) ck(cudaMemcpyAsync(hb[r], d->cv[r], (size_t)lo[r] * 2, cudaMemcpyDeviceToHost, cs[r]), "staged send");
-        if (lo[r + 1] < n) ck(cudaMemcpyAsync(hb[r] + lo[r + 1], d->cv[r] + lo[r + 1], (size_t)(n - lo[r + 1]) * 2, cudaMemcpyDeviceToHost, cs[r]), "staged send");
+        if (lo[r]) ck(cudaMemcpyAsync(hb[r], d->hv[r], (size_t)lo[r] * 2, cudaMemcpyDeviceToHost, cs[r]), "staged send");
+        if (lo[r + 1] < n) ck(cudaMemcpyAsync(hb[r] + lo[r + 1], d->hv[r] + lo[r + 1], (size_t)(n - lo[r + 1]) * 2, cudaMemcpyDeviceToHost, cs[r]), "staged send");
         ck(cudaEventRecord(*bev(d, b, EV_UP, r), cs[r]), "record");
     }
     for (int r = 0; r < N; r++) {   /* reduce-scatter: r sums chunk r (the others' bf16 into rv, at a stride of chunk) */
@@ -753,7 +753,7 @@ static void mt_bucket_bf(dpst *d, int b, int64_t n, float **buf, const int64_t *
         }
         if (m) {
             float *dst = buf[r] + lo[r], sc = 1.0f / (float)N;
-            unsigned short *ob = d->cv[r] + lo[r];
+            unsigned short *ob = d->hv[r] + lo[r];
             long long mm = m, sst = d->chunk;
             int nn = N, rr = r;
             void *args[8] = {&dst, &rv, &mm, &sst, &nn, &rr, &sc, &ob};
@@ -768,10 +768,10 @@ static void mt_bucket_bf(dpst *d, int b, int64_t n, float **buf, const int64_t *
             if (o == r) continue;
             ck(cudaStreamWaitEvent(cs[r], *bev(d, b, EV_RS, o), 0), "wait");
             const int64_t m = lo[o + 1] - lo[o];
-            if (m) ck(cudaMemcpyAsync(d->cv[r] + lo[o], hb[o] + lo[o], (size_t)m * 2, cudaMemcpyHostToDevice, cs[r]), "staged receive");
+            if (m) ck(cudaMemcpyAsync(d->hv[r] + lo[o], hb[o] + lo[o], (size_t)m * 2, cudaMemcpyHostToDevice, cs[r]), "staged receive");
         }
         long long nn = n;
-        void *fa[3] = {&buf[r], &d->cv[r], &nn};
+        void *fa[3] = {&buf[r], &d->hv[r], &nn};
         launch_k("nwc_ar_frombf", n, 1, cs[r], fa);
         ck(cudaEventRecord(*bev(d, b, EV_AG, r), cs[r]), "record");
     }
