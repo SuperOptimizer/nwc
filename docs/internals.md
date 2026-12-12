@@ -918,18 +918,46 @@ its 32 cores, the PHerc0343P row rerun at 10-30; under load part 1 took 60.0 s, 
 `NWC_DEVICES=n` (or `nt_set_devices(n)`, n <= 8) trains n replicas of each step, replica r on GPU r mod the device count
 (`src/dp.c`). The step is built at one replica's batch: `nt_input_split` takes the global batch and gives replica r its rows;
 `nt_grad` wraps each parameter's gradient in an all-reduce (the mean over the replicas, `OP_ALLREDUCE`), lowered as a copy
-kernel placed right after the gradient's last kernel. The program runs once per replica (its own stream, arena, inputs and
-copies of the parameters, kernels launched one by one: no graph replay). At each copy kernel the replicas' buffers are
-reduced in place by a ring (reduce-scatter then all-gather, n chunks, an add kernel) on a communication stream per replica,
-while the compute streams go on with the backward pass; a compute stream waits for a reduction only before the first kernel
-that reads it (the optimiser). Copies go peer to peer where `cudaDeviceCanAccessPeer` allows it, else through pinned host
-memory (sender's stream device -> host, receiver's host -> device after its event; `NWC_DP_P2P=0` forces this,
-`NWC_DP_SAMEDEV=1` puts every replica on GPU 0). Every replica then takes the same optimiser step on the same reduced bytes,
-so the replicas stay bit for bit equal. `nt_out` gives the mean over the replicas (the global batch's loss for a mean loss);
-batch statistics are per replica; no `nt_read` inside the step or host offload. The CPU backend runs the replicas one after
-the other. `nwc test dp_cpu dp_gpu`: 2 replicas at batch 2 against one at batch 4, SGD and AdamW (the GPU's AdamW staged),
-4 steps: parameters within 6e-8. `NWC_DP_PROFILE=1` prints, at exit, replica 0's device time a step, the time its
-communication stream spends in all-reduces and how long its compute stream stalled for them.
+kernel placed right after the gradient's last kernel. The program runs once per replica (its own stream, arena, inputs,
+copies of the parameters and, where the plan offloads, its own pinned host memory, copy streams and events: plan.c `jxstate`;
+kernels launched one by one, no graph replay), each replica's kernels launched by a host thread of its own.
+
+The all-reduces go by buckets (`NWC_DP_ALGO=bucket`, the default): the gradients, in the order their copy kernels run, are
+grouped into buckets of up to `NWC_DP_BUCKET_MB` (32) MB, closed before a gradient whose copy kernel comes at or after the
+first reader of one already in; a gradient that is not a float arena buffer, or as large as a bucket, is a bucket alone,
+reduced in place, the others packed into a buffer of the replica's. After a bucket's last copy kernel the replica's thread
+records it ready on its compute stream; the calling thread takes the buckets in order, once every replica has one ready, and
+enqueues on the replicas' communication streams: pack, then (staged) the bucket to the replica's pinned host buffer; a pull
+reduce-scatter (replica r copies chunk r of each other replica's bucket, from its host buffer or by peer access, and one kernel
+sums the n in replica order, times 1 / n; staged: the reduced chunk back to its host buffer); a pull all-gather; once every
+replica has gathered, unpack, "done". Each phase waits only on the other replicas' events of the phase before: 3 (n - 1)
+waits a replica and bucket, where the ring (`NWC_DP_ALGO=ring`: per gradient, 2 (n - 1) stages of n^2 waits, from the thread
+that also launched every replica's kernels) needed thousands a step. A compute stream waits for a bucket only before the
+first kernel that reads it (the optimiser). Copies go peer to peer when every pair of devices allows it, else everything
+through pinned host memory (`NWC_DP_P2P=0` forces this, `NWC_DP_SAMEDEV=1` puts every replica on GPU 0). GeForce cards have
+no peer access at all (RTX 5060 Ti, RTX 5090: `cudaDeviceCanAccessPeer` 0, error 217 on enabling it), so on those boxes the
+staged path is the only one. Every replica takes the same optimiser step on the same reduced bytes (each chunk summed once,
+by its owner), so the replicas stay bit for bit equal. `nt_out` gives the mean over the replicas (the global batch's loss
+for a mean loss); batch statistics are per replica; no `nt_read` inside the step. The CPU backend runs the replicas one
+after the other. `nwc test dp_cpu dp_gpu`: 2 and 4 replicas against one at the global batch, SGD and AdamW (the GPU's AdamW
+staged), small buckets, and host offload in the replicas (`NWC_PLAN=offload` under a small `NWC_VRAM`), 4 steps: parameters
+within 2e-4 relative. `NWC_DP_PROFILE=1` prints, at exit, replica 0's device time a step, the time its communication stream
+spends in all-reduces and how long its compute stream stalled for them; `NWC_DP_VERBOSE=1` the buckets.
+
+vast 4x RTX 5090 (PCIe 4.0 x16 each, staged: no peer access; NWC_TUNE / NWC_SEARCH cached on a cold cache, so untuned),
+the batch per replica fixed at 1, median step ms (throughput against one GPU), and the all-reduce's communication-stream
+time a step:
+
+| net | 1 GPU | 2, ring | 2, bucket | 4, ring | 4, bucket | all-reduce | 4: ring / bucket comm ms |
+|---|---|---|---|---|---|---|---|
+| ink3d 256^3 (dino_guided) | 738 | 738 (2.00x) | 738 (2.00x) | 798 (3.70x) | 761 (3.88x) | 568 MB | 475 / 74 |
+| megadv ssl full 192^3, bf16, recompute | 1525 | 1535 | 1536 (1.99x) | 1545 | 1536 (3.97x) | 424 MB | 740 / 200 |
+
+ssl in f32 (recompute alone, no offload: it fits 32 GB with mega's head sizes): 1760 ms at x1, 1762 at x4 (3.99x). The
+PCIe floor of that box with all four GPUs copying both ways at once: 15.5 GB/s a GPU and direction (28 one way); ink3d's
+bucketed all-reduce moves 852 MB a GPU each way in 74 ms, 11.5 GB/s. Buckets of 8 MB: 279 ms; of 128 MB: 53 ms but a
+4 ms stall (the last bucket finishes later). The first measurement (a 4x 5090 in Latvia, the ring): ink3d 569 -> 692 ms at
+x4, replica 0's device time 569 -> 628, the GPUs waiting for the single thread's launches between the ring's calls.
 
 forlindesk2 (2x RTX 5060 Ti 16 GB, sm_120, both under one PCIe host bridge): no peer access (`cudaDeviceCanAccessPeer` 0),
 so the copies are staged. `NWC_GEMM=bf16 NWC_TUNE=0 NWC_SEARCH=0`, each replica at the net's batch (2 devices: twice the
