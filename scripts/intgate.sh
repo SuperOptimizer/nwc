@@ -350,8 +350,10 @@ requeue() {   # "PRED GB JOB": a job back at the queue's head
     ( flock 8; { echo "$1"; cat "$WORK/queue"; } > "$WORK/queue.t" && mv "$WORK/queue.t" "$WORK/queue" ) 8> "$WORK/queue.lock"
 }
 lost() {   # HOST: a remote host gone (its pod listed as not running by PODS's status.sh, or no ssh answer three times, 20 s apart)
-    case $1 in pod:*) st=$(sh "$PODS/status.sh" 2>/dev/null | awk -F'\t' -v n="nwc-${1#pod:}" '$1 == n { print $3 }')
-                      case $st in RUNNING|"") ;; *) return 0 ;; esac ;; esac
+    # (its own variable: sh has no locals, and as st it overwrote the caller's job status - every job that failed on a
+    # pod still running was recorded as RUNNING and not counted, so vast gates passed with failed jobs, 2026-12-11)
+    case $1 in pod:*) lo_st=$(sh "$PODS/status.sh" 2>/dev/null | awk -F'\t' -v n="nwc-${1#pod:}" '$1 == n { print $3 }')
+                      case $lo_st in RUNNING|"") ;; *) return 0 ;; esac ;; esac
     for t in 1 2 3; do rsh "$1" "echo up" 2>/dev/null | grep -q up && return 1; sleep 20; done
     return 0
 }
@@ -612,7 +614,9 @@ done
         END { printf "pods: $%.4f, %.2f GB pulled\n\n", c, g }' "$WORK/podusage"; }
     printf '%-12s %6s %5s %6s\n' host busy jobs idle
     awk -F'|' -v T="$((T1 - T0))" '$3 != "" && $1 != "prep" { b[$2] += $4; n[$2]++ } END { for (h in b) printf "%-12s %6d %5d %6d\n", h, b[h], n[h], T - b[h] }' "$WORK/results" | sort
-    fails=$(grep -c '|FAIL|' "$WORK/results")
+    # (failed: every job whose result is not OK or KNOWN - a status this script did not mean to write fails the gate,
+    # never passes it)
+    fails=$(awk -F'|' '$3 != "OK" && $3 != "KNOWN"' "$WORK/results" | wc -l)
     echo
     echo "wall $((T1 - T0)) s ($(( (T1 - T0 + 30) / 60 )) min), $(awk -F'|' '{ s += $4 } END { print s + 0 }' "$WORK/results") s of jobs; $fails failed$(k=$(grep -c '|KNOWN|' "$WORK/results"); [ "$k" = 0 ] || echo " ($k more known failures)"), $left not run: $( [ "$fails" = 0 ] && [ "$left" = 0 ] && echo PASS || echo FAIL)"
 } > "$WORK/summary.txt"
