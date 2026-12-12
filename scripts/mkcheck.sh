@@ -10,6 +10,37 @@
 set -u
 MCC=${1:-${NWC_MCC:-$HOME/.local/mcc/mcc}}
 here=$(cd "$(dirname "$0")/.." && pwd)
+# (microbuild, when make is its shim (see Makefile): the same three checks with microbuild -n, in a copy of the sources built
+# there: its keys hold the checkout's path while mcc writes it into -g objects, so the gate's build/ is not reused)
+MB=${MB-$(command -v microbuild 2>/dev/null || { [ -x "$HOME/.local/bin/microbuild" ] && echo "$HOME/.local/bin/microbuild"; })}
+if [ -n "$MB" ]; then
+    T=$(mktemp -d "$here/.mkcheck.XXXXXX") || exit 1
+    trap 'rm -rf "$T"' EXIT
+    for d in BUILD Makefile include src lib examples third_party frozen; do
+        [ -e "$here/$d" ] && { cp -a "$here/$d" "$T/$d" || { echo "mkcheck: cannot copy $d"; exit 1; }; }
+    done
+    cd "$T" || exit 1
+    export MICROBUILD_ROOT="$T"
+    MCC="$MCC" "$MB" -s :default :examples > mb.log 2>&1 || { tail -5 mb.log; echo "mkcheck: the copy does not build with microbuild"; exit 1; }
+    nobj=$(ls build/src/*.o build/lib/*.o 2>/dev/null | wc -l)
+    nex=$(find build/examples -type f ! -name '*.d' | wc -l)
+    count() { MCC="$1" NWC_CFLAGS="${2:-}" "$MB" -n :default :examples 2>&1 | awk '/ -c / { o++ } / -o build\/examples\// { e++ } END { print o + 0, e + 0 }'; }
+    bad=0
+    left=$(MCC="$MCC" "$MB" -n :default :examples 2>&1)
+    [ -z "$left" ] || { echo "mkcheck: 1. the built tree is not up to date: $(echo "$left" | head -3 | tr '\n' ' ')"; bad=1; }
+    cp src/jit.h jit.h.orig && echo '/* mkcheck */' >> src/jit.h
+    MCC="$MCC" "$MB" -n :default :examples 2>/dev/null | grep -q 'src/plan.c' || { echo "mkcheck: 2. src/jit.h changed, src/plan.c not rebuilt"; bad=1; }
+    set -- $(count "$MCC")
+    [ "$2" -ge "$nex" ] || { echo "mkcheck: 2. src/jit.h changed: $2 of $nex examples relinked"; bad=1; }
+    cp -p jit.h.orig src/jit.h
+    mkdir -p m2 && cp "$(readlink -f "$MCC")" m2/mcc
+    set -- $(count "$T/m2/mcc")
+    [ "$1" -ge "$nobj" ] && [ "$2" -ge "$nex" ] || { echo "mkcheck: 3. another mcc: $1 of $nobj objects, $2 of $nex examples rebuilt"; bad=1; }
+    set -- $(count "$MCC" "-DNWC_MKCHECK")
+    [ "$1" -ge "$nobj" ] && [ "$2" -ge "$nex" ] || { echo "mkcheck: 3. other flags: $1 of $nobj objects, $2 of $nex examples rebuilt"; bad=1; }
+    [ $bad = 0 ] && echo "mkcheck: ok, microbuild (up to date; a header, another mcc and other flags rebuild: $nobj objects, $nex examples)"
+    exit $bad
+fi
 [ -f "$here/build/.build-id" ] || { echo "mkcheck: no build/.build-id: build first (make all examples)"; exit 1; }
 # (in the checkout, so that its hard links stay on one file system: the gate's checkout is on /data, /tmp is another -
 # "Invalid cross-device link" failed every gate's cpu job; a copy where links fail all the same)
