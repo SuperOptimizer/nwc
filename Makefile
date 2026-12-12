@@ -2,6 +2,9 @@
 #   make            build/nwc (the CLI and the tests) and build/libnwc.a
 #   make check      build/nwc test
 #   make examples   build/examples/*
+# With microbuild on PATH (github.com/SuperOptimizer/microbuild; or MB=path) this is a shim over it and BUILD says how
+# everything is built: the same commands, so the same bytes, with content-addressed caching shared across checkouts
+# (no-op ~5 ms). Without it (MB=, or not installed) the rules below build it all as before.
 MCC   ?= $(HOME)/.local/mcc/mcc
 B     ?= build
 CFLAGS := -static -std=c23 -Werror=incompatible-pointer-types -Wall -Wextra -Wconversion -Werror -O2 -march=native -ffast-math -g -pthread -D_GNU_SOURCE -MMD -Iinclude -Isrc -Ithird_party/volcomp -Ithird_party/sfc
@@ -13,6 +16,17 @@ EXT   := $(patsubst %/lib/libblosc.a,%,$(EXT))
 CFLAGS += -isystem $(EXT)/include
 LIBS   := -L$(CUDA)/lib64 -L$(EXT)/lib -lcudart -lblosc -lzstd -llz4 -lz -lm -lpthread
 
+MB ?= $(shell command -v microbuild 2>/dev/null)
+ifneq ($(and $(strip $(MB)),$(filter build,$(B))),)
+# make's goals as microbuild's targets, in one run; make's -s and -jN passed on
+MBT := $(sort $(foreach g,$(or $(filter all examples check,$(MAKECMDGOALS)),all),$(if $(filter examples,$(g)),:examples,:default)))
+all examples: mb
+mb:
+	@MCC='$(MCC)' CUDA='$(CUDA)' EXT='$(EXT)' $(MB) $(if $(findstring s,$(firstword -$(MAKEFLAGS))),-s) $(patsubst -j,,$(filter -j%,$(MAKEFLAGS))) $(MBT)
+check: mb
+	$(B)/nwc test
+.PHONY: mb
+else
 # what an object depends on besides its sources and headers (-MMD): the compiler (its resolved path and cksum) and the
 # flags. $(B)/.build-id holds them, rewritten (a new file, never in place) only when they change, and every object and
 # example depends on it and on this Makefile: an incremental build after a switch of mcc or flags is a full one. (Without
@@ -48,9 +62,10 @@ $(B)/src/freeze_files.o: frozen/rt.h frozen/rt.c frozen/main.c src/pool.c lib/da
 examples: $(EXAMPLES)
 check: $(B)/nwc
 	$(B)/nwc test
+-include $(shell find $(B) -name '*.d' 2>/dev/null)
+endif
 lint:
 	sh scripts/lint.sh
 clean:
 	rm -rf $(B)
 .PHONY: lint all examples check clean
--include $(shell find $(B) -name '*.d' 2>/dev/null)
