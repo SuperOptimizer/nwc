@@ -168,8 +168,18 @@ esac
 # ---- the reference data on HF (REFS_HF, private: verditelabs/nwc-refs), for acc:winding on pods ----
 REFS_HF=${REFS_HF:-verditelabs/nwc-refs} REFSOK=0 HFTOK=${HF_TOKEN_FILE:-$HOME/huggingface} HFCACHE=${HFCACHE-verditelabs/nwc-warm}
 case " $HOSTS " in *" pod:"*)
-    [ -r "$HFTOK" ] && { printf 'Authorization: Bearer '; cat "$HFTOK"; } | curl -s -m 30 -H @- "https://huggingface.co/api/models/$REFS_HF/tree/main/refcpu" 2>/dev/null |
-        grep -q '"refcpu/train_loss.f32.zst"' && REFSOK=1 ;;
+    # (a 429 - HF's API quota for the token - waits its retryAfter, up to 3 tries: read as "no refs" it silently left
+    # acc:winding out of the gate; still refused, the gate says so)
+    for i in 1 2 3; do
+        [ -r "$HFTOK" ] || break
+        r=$({ printf 'Authorization: Bearer '; cat "$HFTOK"; } | curl -s -m 30 -H @- -w '\n%{http_code}' "https://huggingface.co/api/models/$REFS_HF/tree/main/refcpu" 2>/dev/null)
+        case $(printf '%s' "$r" | tail -1) in
+        200) printf '%s' "$r" | grep -q '"refcpu/train_loss.f32.zst"' && REFSOK=1; break ;;
+        429) w=$(printf '%s' "$r" | grep -o '"retryAfter": *[0-9]*' | grep -o '[0-9]*$'); w=${w:-60}; [ "$w" -gt 300 ] && w=300
+             echo "intgate: HF rate limit on the refs listing, waiting ${w} s"; [ $i = 3 ] || sleep $((w + 2)) ;;
+        *) echo "intgate: the refs listing failed (HTTP $(printf '%s' "$r" | tail -1)): acc:winding off pods"; break ;;
+        esac
+    done ;;
 esac
 
 # ---- the commit, the compiler ----

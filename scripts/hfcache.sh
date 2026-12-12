@@ -12,11 +12,26 @@ set -u
 OP=$1 R=$2 K=$3 D=$4 H=${HF_HDR:-/root/.hf_hdr} U=https://huggingface.co
 [ -r "$H" ] || { echo "hfcache: no token header ($H)"; exit 1; }
 mkdir -p "$D" || exit 1
+# (an HF API GET, its body on stdout: a 429 - HF's 1000 API requests / 5 min a token - waits its retryAfter (at most
+# 5 min a try, 4 tries) instead of reading as an empty listing; another failure says so and returns 1)
+hfapi() {
+    for i in 1 2 3 4 5; do
+        c=$(curl -s -m 60 -H @"$H" -w '%{http_code}' -o "$H.api$$" "$1") || c=000
+        case $c in
+        200) cat "$H.api$$"; rm -f "$H.api$$"; return 0 ;;
+        429) w=$(grep -o '"retryAfter": *[0-9]*' "$H.api$$" | grep -o '[0-9]*$'); w=${w:-60}; [ "$w" -gt 300 ] && w=300
+             echo "$2: HF rate limit, waiting ${w} s (try $i)" >&2; rm -f "$H.api$$"; [ $i = 5 ] || sleep $((w + 2)) ;;
+        *) echo "$2: HF API $c: $(head -c 200 "$H.api$$" 2>/dev/null)" >&2; rm -f "$H.api$$"; return 1 ;;
+        esac
+    done
+    return 1
+}
 t0=$(date +%s)
 case $OP in
 get)
     touch "$D/.hf-got"; n=0 b=0
-    for p in $(curl -s -m 60 -H @"$H" "$U/api/models/$R/tree/main/$K" | grep -o '"path":"[^"]*\.tar\.zst"' | sed 's/"path":"//; s/"$//'); do
+    l=$(hfapi "$U/api/models/$R/tree/main/$K" hfcache) || { echo "hfcache: cannot list $K"; exit 1; }
+    for p in $(printf '%s' "$l" | grep -o '"path":"[^"]*\.tar\.zst"' | sed 's/"path":"//; s/"$//'); do
         grep -qx "$p" "$D/.hf-got" && continue
         f=$D/.hf-bundle.tar.zst
         curl -sfL -m 3600 --retry 3 -H @"$H" "$U/$R/resolve/main/$p" -o "$f" && zstd -q -d --long=27 -c "$f" | tar -C "$D" -xf - &&
