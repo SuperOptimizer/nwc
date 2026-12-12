@@ -220,9 +220,11 @@ alljobs() {
     for m in def fp8 mx4 go; do echo mode:$m; done
     echo ref; echo det; echo nan:vesuvius_ps128; echo nan:fiber; echo cpu
     # (acc:winding needs the reference data: forlindesk2's, with one of its GPUs in the gate, or on a pod REFS_HF's copy -
-    # refs.sh, fetched once per instance, zstd - when it has both references)
+    # refs.sh, fetched once per instance, zstd. Always a job of a gate with a GPU: refs that cannot be had (REFSOK=0: the
+    # listing refused or failed) leave it "not run" - a FAIL unless -x acc - never silently out of the gate: an HF 429 read
+    # as "no refs" dropped it from pod gates that then passed, 2026-12-11)
     case " $HOSTS " in *" gpu"[0-9]*|*" pod:"*) git -C "$REPO" cat-file -e "$FULL:examples/winding.c" 2>/dev/null &&
-        case " $HOSTS " in *" gpu"[0-9]*) true ;; *) [ "$REFSOK" = 1 ] ;; esac && { echo acc:winding; echo acc:winding-untuned; } ;; esac
+        { echo acc:winding; echo acc:winding-untuned; } ;; esac
     git -C "$REPO" ls-tree --name-only "$FULL" examples/nets/ | sed -n 's|^examples/nets/\(.*\)\.c$|smoke:\1|p'
     [ -z "$MICROC" ] || echo microc
 }
@@ -625,7 +627,7 @@ done
     printf '%-26s %-12s %-4s %6s %6s  %s\n' job host res wall pred detail
     sort -t'|' -k4,4nr "$WORK/results" | awk -F'|' '{ printf "%-26s %-12s %-4s %6s %6s  %s\n", $1, $2, $3, $4, $5, substr($6, 1, 140) }'
     awk -v m="${maxmem:-0}" '{ printf "skipped (%s GB; the largest GPU here has %s): %s\n", $2, m, $3 }' "$WORK/skipped"
-    awk -F'|' '{ print }' "$WORK/queue" | sed 's/^/not run (no host for it): /'
+    awk -F'|' '{ print }' "$WORK/queue" | sed 's/^/not run (no host for it): /; /: acc:/s/$/ (acc on a pod needs the HF refs: REFSOK='"$REFSOK"', and refs.sh on the pod)/'
     echo
     [ -s "$WORK/podusage" ] && { awk '{ printf "pod %-14s $%.3f/h %5d s up, %.2f GB in, %.2f GB out: $%.4f\n", $1, $2, $3, $4, $5, $6; c += $6; g += $4 }
         END { printf "pods: $%.4f, %.2f GB pulled\n\n", c, g }' "$WORK/podusage"; }
