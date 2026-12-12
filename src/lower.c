@@ -296,6 +296,65 @@ static int mask_ok(const lw *L, const nt_node *t)
 }
 static int mask_exact(const lw *L, const nt_node *t) { return mask_ok(L, t) && t->sblk[0] % 8 == 0 && t->sblk[1] % 8 == 0 && t->sblk[2] % 8 == 0; }
 
+/* a concat (nt_concat: a sum of zero pads tiling one axis) whose pieces are all slices along that axis of one node X (or X
+   itself), like a reflect padding: X read once, at an index chosen by piece - not every piece's expression computed and selected
+   (a 3-axis reflect padding of a norm's output computed it 27 times a voxel: its channels-last map at x8-11 its floor). -1: not one */
+static int cat_leaves(nt_node *t, nt_node **pc, int *np)
+{
+    if (t->op == OP_ADD) return cat_leaves(t->in[0], pc, np) && cat_leaves(t->in[1], pc, np);
+    if (t->op != OP_PAD || *np == 16) return 0;
+    pc[(*np)++] = t;
+    return 1;
+}
+static int cat_expr(lw *L, nt_node *t, const int *idx)
+{
+    const int off = !(getenv("NWC_CAT_INDEX") && !strcmp(getenv("NWC_CAT_INDEX"), "0"));
+    nt_node *pc[16];
+    int np = 0, ax = -1;
+    if (!off || L->epi || !cat_leaves(t, pc, &np) || np < 2) return -1;
+    nt_node *X = nullptr;
+    int64_t lo[16], so[16];
+    for (int i = 0; i < np; i++) {
+        const nt_node *p = pc[i];
+        for (int d = 0; d < t->rank; d++)
+            if (p->a[d] || p->b[d]) {
+                if (ax >= 0 && ax != d) return -1;
+                ax = d;
+            }
+        if (ax < 0) return -1;
+        nt_node *u = p->in[0], *b = u;
+        so[i] = 0;
+        if (u->op == OP_SLICE) {
+            for (int d = 0; d < t->rank; d++)
+                if (d != ax && (u->a[d] || u->shape[d] != u->in[0]->shape[d])) return -1;
+            b = u->in[0], so[i] = u->a[ax];
+        }
+        if (X && b != X) return -1;
+        X = b, lo[i] = p->a[ax];
+    }
+    for (int d = 0; d < t->rank; d++)
+        if (d != ax && X->shape[d] != t->shape[d]) return -1;
+    /* the pieces in order, tiling [0, n) */
+    for (int i = 1; i < np; i++)
+        for (int k = i; k > 0 && lo[k] < lo[k - 1]; k--) {
+            nt_node *q = pc[k]; pc[k] = pc[k - 1], pc[k - 1] = q;
+            int64_t v = lo[k]; lo[k] = lo[k - 1], lo[k - 1] = v;
+            v = so[k], so[k] = so[k - 1], so[k - 1] = v;
+        }
+    int64_t e = 0;
+    for (int i = 0; i < np; i++) {
+        if (lo[i] != e) return -1;
+        e += pc[i]->in[0]->shape[ax];
+    }
+    if (e != t->shape[ax]) return -1;
+    xpool *x = &L->k->p;
+    int j[NT_MAXDIM];
+    for (int d = 0; d < t->rank; d++) j[d] = idx[d];
+    int v = x_bin(x, B_ADD, idx[ax], x_ci(x, so[np - 1] - lo[np - 1]));
+    for (int i = np - 2; i >= 0; i--) v = x_sel(x, x_bin(x, B_LT, idx[ax], x_ci(x, lo[i + 1])), x_bin(x, B_ADD, idx[ax], x_ci(x, so[i] - lo[i])), v);
+    j[ax] = v;
+    return expr(L, X, j, 0);
+}
 static int expr(lw *L, nt_node *t, const int *idx, int top)
 {
     xpool *x = &L->k->p;
@@ -317,6 +376,10 @@ static int expr(lw *L, nt_node *t, const int *idx, int top)
         return r;
     }
     if (t->op == OP_MUL && t->sblk[0] < 0 && mask_exact(L, t->in[0])) return expr(L, t->in[0], idx, 0);   /* (block sparsity) */
+    if (t->op == OP_ADD) {
+        const int r = cat_expr(L, t, idx);
+        if (r >= 0) return r;
+    }
     nt_node *a = t->nin ? t->in[0] : nullptr;
     int j[NT_MAXDIM];
     switch (t->op) {
