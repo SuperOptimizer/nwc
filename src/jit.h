@@ -30,6 +30,7 @@ typedef struct {
 int x_cf(xpool *, double);
 int x_ci(xpool *, int64_t);
 int x_var(xpool *, int v);
+int x_fvar(xpool *, int v);   /* a float variable (a conv epilogue's per-voxel sum, lower.c add_vstats) */
 int x_load(xpool *, int slot, int index);
 int x_un(xpool *, xun, int a);
 int x_bin(xpool *, xbin, int a, int b);
@@ -113,6 +114,10 @@ typedef struct {
                                          (lower.c absorb: an optimiser's moments with its parameter); a reduction (lower.c redfuse):
                                          sibling reductions over the same domain, xr reduced by xop[j] (R_SUM / R_MAX) */
     int xop[8];
+    /* CONV forward form: per-voxel sums over the channels its epilogue stores (lower.c add_vstats): xo[j] the [N][1][spatial] slot,
+       xr[j] the summand (as st's), vsk[j] -1 a plain sum, else the plain sum j' whose voxel total the summand reads as the float
+       variable 15 + j' (conv_cu.c fwd_vstats) */
+    int vsk[8];
     /* GEMM (GPU): row statistics in its epilogue, not its product stored (lower.c gemm_rowstats): its product's only readers were
        rs reductions along its rows (a large head's max, sum of exp(x - max), argmax, logsumexp, a target's logit), now xo[j] the
        slot of statistic j, xr[j] its summand in this pool (the product var 4, statistic i's row value var 5 + i), rsk[j] its kind
