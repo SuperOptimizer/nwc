@@ -499,19 +499,35 @@ static nt dhead(nt x, const char *pre, int64_t bott)
     nt v = P(2, (int64_t[]){K, bott}, 0.02, "%s.last_layer.parametrizations.weight.original1", pre);
     return nt_matmul(h, nt_transpose(nt_mul(v, nt_mul(g, nt_rsqrt(nt_sum(nt_square(v), 2, 1)))), 0, 1));
 }
-/* sinkhorn_knopp_teacher (3 iterations) on teacher logits t [N][K], itemp 1 / temperature [1][1]: Q = N E_ij a_i b_j with
-   E = exp(t / temp) (less each row's max: a_i absorbs it), the scalings a [N][1], b [1][K] alternating; E is never stored, each
-   pass recomputes it from t -> the targets [N][K], rows summing to 1, no gradient */
-static nt sinkhorn(nt t, nt itemp)
+/* sinkhorn_knopp_teacher (dinovol_2 / DINOv2, 3 iterations) on teacher logits t [N][K], itemp 1 / temperature [1][1], over every
+   replica's rows (data parallel: the sums all-reduced, as upstream's dist.all_reduce; nt_allreduce is the mean, times R the sum):
+   Q = exp(t / temp) / its total, then per iteration each prototype's column scaled to 1 / K, each row to 1 / B; the rows of Q B
+   (summing to 1) are the targets, no gradient. rw [N][1]: which rows are real (iBOT's padding rows 0: out of every sum, B their
+   count over the replicas, upstream's n_masked_patches), or nullptr. exp's argument less one constant common to the replicas
+   (their maxima's mean), which the total cancels. A micro-batch's own rows only: micro-batches run one after another. */
+static nt sinkhorn(nt t, nt itemp, nt rw)
 {
-    const int64_t N = nt_dim(t, 0);
+    const double R = (double)nt_devices();
+    const int64_t N = nt_dim(t, 0), K = nt_dim(t, 1);
     nt z = nt_mul(nt_detach(t), itemp);
-    nt E = nt_exp(nt_sub(z, nt_amax(z, 2, 1))), a = nullptr, b = nullptr;
+    nt E = nt_exp(nt_sub(z, nt_allreduce(nt_amax(z, 3, 1))));
+    if (rw) E = nt_mul(E, rw);
+    nt Bt = rw ? nt_muls(nt_allreduce(nt_sum(rw, 3, 1)), R) : nt_reshape(nt_const(R * (double)N), 2, (int64_t[]){1, 1});
+    E = nt_div(E, nt_muls(nt_allreduce(nt_sum(E, 3, 1)), R));
     for (int it = 0; it < 3; it++) {
-        b = nt_recip(nt_muls(nt_sum(a ? nt_mul(E, a) : E, 1, 1), (double)nt_dim(t, 1)));
-        a = nt_recip(nt_muls(nt_sum(nt_mul(E, b), 2, 1), (double)N));
+        E = nt_div(E, nt_muls(nt_allreduce(nt_sum(E, 1, 1)), R * (double)K));
+        E = nt_div(E, nt_mul(nt_adds(nt_sum(E, 2, 1), 1e-30), Bt));
     }
-    return nt_detach(nt_muls(nt_mul(nt_mul(E, a), b), (double)N));
+    return nt_detach(nt_mul(E, Bt));
+}
+/* DINO's centered teacher targets (dinovol_2 softmax_center_teacher): softmax((t - center) / temp) over the prototypes, the center
+   [1][K] an EMA (momentum 0.9, once an optimiser step) of the teacher logits' mean over the step's samples (*bc, this micro-batch's,
+   all-reduced over the replicas): independent of the batch, unlike Sinkhorn over a micro-batch's few rows */
+static nt centered(nt t, nt itemp, nt ctr, nt *bc)
+{
+    nt td = nt_detach(t);
+    *bc = nt_allreduce(nt_muls(nt_sum(td, 1, 1), 1.0 / (double)nt_dim(t, 0)));
+    return nt_detach(nt_softmax(nt_mul(nt_sub(td, ctr), itemp), 1));
 }
 /* sum over rows of sum_j p_ij log_softmax(s / 0.1)_ij (the student temperature), each row weighted by w [N][1] or not */
 static nt pce(nt p, nt s, nt w)
@@ -556,6 +572,7 @@ static nt recon(const enc_t *e, nt *s1)
 typedef struct {
     int64_t B, S, s, L, M;   /* batch, global side, local side, local views, masked tokens a global view (padded) */
     int from, dino, ibot, kol, rec, up, loc, tea;   /* the student's first trained block; the terms on */
+    int clssk;   /* DINO's targets by Sinkhorn over the replicas' rows (--cls-sk), else centered (the default) */
 } sslc;
 typedef struct {   /* one step's host data */
     uint8_t *g, *l, *mask, *ut;   /* globals [2B][S^3] (view-major), locals [LB][s^3], masks [2B][T], up-res target [B][256^3] */
@@ -564,7 +581,8 @@ typedef struct {   /* one step's host data */
 } sslb;
 typedef struct {
     nt loss, dino, ibot, kol, rec, up;
-    nt dent, dhit, ient, ihit;   /* teacher-collapse stats: the mean entropy of the teacher's targets; which prototypes are a row's argmax [1][K]; DINO, iBOT */
+    nt dent, dhit, ient, ihit, bc;   /* bc: the batch's teacher-logit mean for the DINO center's update (centering) */
+      /* teacher-collapse stats: the mean entropy of the teacher's targets; which prototypes are a row's argmax [1][K]; DINO, iBOT */
 } ssll;
 /* the mean entropy of the target rows p [N][K] (each weighted by w [N][1] or not), and 1 for each prototype that is the argmax of a
    row (of weight > 0) [1][K], 0 else; no gradient. (Not the mean distribution's perplexity: Sinkhorn's targets have equal columns by
@@ -594,9 +612,16 @@ static ssll ssl_graph(const sslc *c, const sslb *d)
     if (c->tea && (c->dino || c->ibot)) {
         PFX = "t.";
         enc_t te = encode(gin, gnr, DEPTH + 1, nullptr);
-        nt pc = c->dino ? sinkhorn(dhead(te.cls, "dino_head", 384), itemp) : nullptr;   /* [2B][K] */
-        nt pp = c->ibot ? sinkhorn(dhead(rs(nt_gather(rs(te.pt, 1, 2 * B * T * EMB), nt_input_split(NT_I32, 2, (int64_t[]){2 * Bg * c->M, EMB}, d->itk)), 2, N, (int64_t)EMB),
-                                         "ibot_head", 256), itemp) : nullptr;   /* [N][K] */
+        nt pc = nullptr, pp = nullptr;
+        if (c->dino) {
+            nt tl = dhead(te.cls, "dino_head", 384);   /* [2B][K] */
+            pc = c->clssk ? sinkhorn(tl, itemp, nullptr) : centered(tl, itemp, nt_state("dino_center", 2, (int64_t[]){1, KD}), &o.bc);
+        }
+        if (c->ibot) {
+            nt rw = nt_cast(nt_gt(nt_input_split(NT_F32, 2, (int64_t[]){2 * Bg * c->M, 1}, d->w), nt_const(0)), NT_F32);
+            pp = sinkhorn(dhead(rs(nt_gather(rs(te.pt, 1, 2 * B * T * EMB), nt_input_split(NT_I32, 2, (int64_t[]){2 * Bg * c->M, EMB}, d->itk)), 2, N, (int64_t)EMB),
+                                "ibot_head", 256), itemp, rw);   /* [N][K] */
+        }
         PFX = "";
         if (c->dino) {   /* each global against the other's targets; each local against both; over the 2 + 2 L terms */
             nt p3 = rs(pc, 3, B, 2, KD);
@@ -647,8 +672,10 @@ static int ssl(int argc, char **argv)
     int64_t cap = 4096;   /* (--icap N: at most N masked tokens a step, the iBOT loss on a random subset of them; 0: all) */
     int steps = 6, warm = 2;
     const char *tr = "full";
-    for (int i = 3; i + 1 < argc; i++) {
-        if (!strcmp(argv[i], "--batch")) c.B = atoll(argv[++i]);
+    for (int i = 3; i < argc; i++) {
+        if (!strcmp(argv[i], "--cls-sk")) c.clssk = 1;
+        else if (i + 1 >= argc) break;
+        else if (!strcmp(argv[i], "--batch")) c.B = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--gside")) c.S = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--lside")) c.s = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--nlocal")) c.L = atoll(argv[++i]);
@@ -1007,6 +1034,7 @@ static void zero_acc(nt *acc, int n)   /* (the accumulators zeroed before a chec
     for (int i = 0; i < n; i++) nt_assign(acc[i], nt_muls(acc[i], 0));
     nt_step_end();
 }
+static nt CTR, CACC;   /* (train: DINO's center and its micro-batches' sum, centering only) */
 static void opt_prog(nt_opt *o, const nt *acc, int ntr, const nt *sp, const nt *tp, int ne, int64_t K, float mom)
 {
     static float m_;
@@ -1017,7 +1045,30 @@ static void opt_prog(nt_opt *o, const nt *acc, int ntr, const nt *sp, const nt *
     nt_opt_step(o, g);
     nt m = nt_input(NT_F32, 1, (int64_t[]){1}, &m_);
     for (int i = 0; i < ne; i++) nt_assign(tp[i], nt_add(nt_mul(tp[i], m), nt_mul(nt_detach(sp[i]), nt_adds(nt_neg(m), 1))));
+    if (CACC) nt_assign(CTR, nt_add(nt_muls(CTR, 0.9), nt_muls(CACC, 0.1 / (double)K)));
     nt_step_end();
+}
+/* megadv skcheck (NWC_DEVICES=R): the teacher targets' check against dinovol_2's (scripts/skcheck.py, its sinkhorn_knopp_teacher
+   and softmax_center_teacher in numpy over the whole batch): on fixed logits t, student s [N][K], iBOT weights w [N][1] (some
+   0), a center [1][K], each split over the replicas, prints sum over rows of sum_k P log_softmax(s / 0.1) for P = Sinkhorn of
+   t, Sinkhorn of t's rows with w > 0 (weighted by w), centered t; the mean over the replicas (nt_out) of each one's sum */
+static int skcheck(void)
+{
+    enum { N = 16, K = 40 };
+    static float t[N * K], sv[N * K], w[N], ct[K], it = 1 / 0.05f, out[4];
+    uint64_t r = 7;
+    for (int i = 0; i < N * K; i++) t[i] = (float)((int64_t)(xs(&r) >> 40) % 2000) / 400.0f - 2.5f, sv[i] = (float)((int64_t)(xs(&r) >> 40) % 2000) / 500.0f - 2.0f;
+    for (int i = 0; i < N; i++) w[i] = i % 3 == 2 ? 0.0f : 0.25f + 0.125f * (float)(i % 4);
+    for (int k = 0; k < K; k++) ct[k] = 0.1f * (float)(k % 5) - 0.2f;
+    nt_step_begin();
+    nt T = nt_input_split(NT_F32, 2, (int64_t[]){N, K}, t), S = nt_input_split(NT_F32, 2, (int64_t[]){N, K}, sv);
+    nt W = nt_input_split(NT_F32, 2, (int64_t[]){N, 1}, w), C = nt_input(NT_F32, 2, (int64_t[]){1, K}, ct), I = nt_input(NT_F32, 2, (int64_t[]){1, 1}, &it);
+    nt bc, rw = nt_cast(nt_gt(W, nt_const(0)), NT_F32);
+    nt l0 = pce(sinkhorn(T, I, nullptr), S, nullptr), l1 = pce(sinkhorn(T, I, rw), S, W), l2 = pce(centered(T, I, C, &bc), S, nullptr);
+    nt_out(l0, out), nt_out(l1, out + 1), nt_out(l2, out + 2), nt_out(nt_sum_all(bc), out + 3);
+    nt_step_end();
+    printf("skcheck replicas %d: sinkhorn %.7g weighted %.7g centered %.7g batch-center-sum %.7g\n", nt_devices(), out[0], out[1], out[2], out[3]);
+    return 0;
 }
 static volatile sig_atomic_t TERM;
 static void on_term(int s) { (void)s, TERM = 1; }
@@ -1030,6 +1081,7 @@ static int train(int argc, char **argv)
     int cycle = 0;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--cycle")) { cycle = 1; continue; }
+        if (!strcmp(argv[i], "--cls-sk")) { c.clssk = 1; continue; }
         if (i + 1 >= argc) break;
         const char *a = argv[i], *v = argv[++i];
         if (!strcmp(a, "--feed")) feed = v;
@@ -1129,6 +1181,10 @@ static int train(int argc, char **argv)
             snprintf(an, sizeof an, "acc.%d", i);
             acc[i] = nt_state(an, nt_rank(trp[i]), sh);
         }
+    if (!c.clssk && c.dino && c.tea) {
+        CTR = nt_state("dino_center", 2, (int64_t[]){1, KD});
+        if (K > 1) CACC = nt_state("dino_center.acc", 2, (int64_t[]){1, KD});
+    }
     nt_opt o = {0};
     nt_opt_init(&o, NT_ADAMW, ntr, trp), o.lr = lr0, o.wd = 0.04;
     if (K > 1) {   /* (the optimiser's program compiled first, at lr 0 and momentum 1 on zero sums, which leaves every tensor as it is: under
@@ -1186,9 +1242,9 @@ static int train(int argc, char **argv)
 #undef EV
     }
     st_line("start", "\"step\": %lld, \"of\": %lld, \"argv\": %s, %s\"cfg\": {\"global\": %lld, \"batch\": %lld, \"devices\": %d, \"micro\": %lld, \"gside\": %lld, \"lside\": %lld, \"nlocal\": %lld, "
-                     "\"train\": \"%s\", \"dproto\": %lld, \"iproto\": %lld, \"icap\": %lld, \"lr\": %g, \"feed\": \"%s\"}",
+                     "\"train\": \"%s\", \"dproto\": %lld, \"iproto\": %lld, \"icap\": %lld, \"lr\": %g, \"feed\": \"%s\", \"cls_targets\": \"%s\"}",
             (long long)start, (long long)steps, av, sh, (long long)G, (long long)(Bt / nd), nd, (long long)K, (long long)c.S, (long long)c.s, (long long)c.L, tr, (long long)KD,
-            (long long)KI, (long long)cap, lr0, feed ? feed : "random");
+            (long long)KI, (long long)cap, lr0, feed ? feed : "random", c.clssk ? "sinkhorn" : "center");
     signal(SIGTERM, on_term), signal(SIGINT, on_term);
     char **fl = nullptr;
     const int nf = feed && cycle ? list_feed(feed, &fl) : 0;
@@ -1240,12 +1296,15 @@ static int train(int argc, char **argv)
             nt_grad_reduce(K == 1);
             nt_grad(l.loss, ntr, trp, g);
             nt_grad_reduce(1);
-            if (K == 1) nt_opt_step(&o, g);
-            else {   /* (one program for every micro-batch: the first's keep 0 starts the sums afresh) */
+            if (K == 1) {
+                nt_opt_step(&o, g);
+                if (l.bc) nt_assign(CTR, nt_add(nt_muls(CTR, 0.9), nt_muls(l.bc, 0.1)));
+            } else {   /* (one program for every micro-batch: the first's keep 0 starts the sums afresh) */
                 static float keep;
                 keep = k ? 1.0f : 0.0f;
                 nt kp = nt_input(NT_F32, 1, (int64_t[]){1}, &keep);
                 for (int i = 0; i < ntr; i++) nt_assign(acc[i], nt_add(nt_mul(acc[i], kp), g[i]));
+                if (l.bc) nt_assign(CACC, nt_add(nt_mul(CACC, rs(kp, 2, 1, 1)), l.bc));
             }
             nt m = nt_input(NT_F32, 1, (int64_t[]){1}, &mom);
             if (K == 1)
@@ -1306,10 +1365,11 @@ int main(int argc, char **argv)
 {
     if (argc >= 4 && !strcmp(argv[1], "ref")) return ref(argv[2], argv[3]);
     if (argc >= 3 && !strcmp(argv[1], "bench")) return bench(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "skcheck")) return skcheck();
     if (argc >= 3 && !strcmp(argv[1], "ssl")) return ssl(argc, argv);
     if (argc >= 3 && !strcmp(argv[1], "train")) return train(argc, argv);
     fprintf(stderr, "usage: megadv ref CKPT DIR | bench CKPT|none [--side S] [--batch B] [--train frozen|last4|full|infer] [--uphr] [--steps N] [--warm N]\n"
                     "       megadv ssl CKPT|none [--batch B] [--gside S] [--lside s] [--nlocal L] [--mask R] [--train full|last6|last4] [--off TERMS] [--steps N] [--warm N]\n"
-                    "       megadv train CKPT|none [--feed DIR [--cycle]] [--global G] [--batch B] [--steps N] [--train full|last6|last4] [--lr X] [--min-lr X] [--warmup N] [--mom0 X] [--mom1 X] [--ttemp0 X] [--ttemp X] [--ttwarm N] [--icap N] [--ckpt-min M] [--run NAME]\n");
+                    "       megadv train CKPT|none [--feed DIR [--cycle]] [--global G] [--batch B] [--steps N] [--train full|last6|last4] [--lr X] [--min-lr X] [--warmup N] [--mom0 X] [--mom1 X] [--ttemp0 X] [--ttemp X] [--ttwarm N] [--icap N] [--cls-sk] [--ckpt-min M] [--run NAME]\n");
     return 2;
 }
