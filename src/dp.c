@@ -1,16 +1,17 @@
 /* Data parallel training over replicas (NWC_DEVICES=n, nt_set_devices): the step is built at the batch of one replica
    (nt_input_split gives each replica its rows of the global batch); nt_grad wraps each parameter's gradient in an all-reduce
    (OP_ALLREDUCE, the mean over the replicas), which lowers to a copy kernel placed right after the gradient's last kernel.
-   The program runs once per replica, each on its own stream, arena, inputs and copies of the parameters; at a copy kernel the
-   replicas' buffers are reduced in place by a ring (reduce-scatter, then all-gather, of n chunks: copies and an add kernel
-   on a communication stream per replica; the copies peer to peer where the devices allow it, else staged through pinned host
-   memory), while the replicas' streams go on with the backward pass; a replica's
-   stream waits for a reduction only before the first kernel reading it (the optimiser). Every replica then takes the same
-   optimiser step on the same reduced bytes, so their parameters stay equal. Replica r runs on device r mod the device count
-   (NWC_DP_SAMEDEV=1: all on device 0, as with one GPU), peer access enabled between devices where cudaDeviceCanAccessPeer
-   says so (NWC_DP_P2P=0: staged anyway). No CUDA graph replay: each replica's kernels are launched one by one. Outputs are the mean over the
-   replicas (the loss of the global batch); nt_param_get reads replica 0. The CPU backend runs the replicas one after the
-   other, kernel by kernel, and averages in place. */
+   The program runs once per replica, each on its own stream, arena, inputs, copies of the parameters and offload state.
+   On the GPU (one node) the gradients are all-reduced by buckets, each replica's kernels launched by a thread of its own (mt_*
+   below); NWC_DP_ALGO=ring (and the multi-node path) reduces each gradient at its copy kernel by a ring (reduce-scatter, then
+   all-gather, of n chunks: copies and an add kernel on a communication stream per replica, from this thread). Copies go peer to
+   peer where the devices allow it, else staged through pinned host memory, while the replicas' streams go on with the
+   backward pass; a replica's stream waits for a reduction only before the first kernel reading it (the optimiser). Every
+   replica then takes the same optimiser step on the same reduced bytes, so their parameters stay equal. Replica r runs on
+   device r mod the device count (NWC_DP_SAMEDEV=1: all on device 0, as with one GPU), peer access enabled between devices
+   where cudaDeviceCanAccessPeer says so (NWC_DP_P2P=0: staged anyway). No CUDA graph replay: each replica's kernels are
+   launched one by one. Outputs are the mean over the replicas (the loss of the global batch); nt_param_get reads replica 0.
+   The CPU backend runs the replicas one after the other, kernel by kernel, and averages in place. */
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,6 +53,8 @@ nt nwc_allreduce(nt g)
     t->a[0] = n;
     return t;
 }
+
+nt nt_allreduce(nt x) { return nwc_allreduce(x); }   /* (one replica: x, unless multi-node) */
 
 nt nt_input_split(nt_dtype dt, int rank, const int64_t *shape, const void *data)
 {
