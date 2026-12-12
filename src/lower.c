@@ -18,13 +18,29 @@ typedef struct {
 static int is_leaf(const nt_node *t) { return t->op == OP_INPUT || t->op == OP_PARAM || t->xbuf; }
 
 /* creation order, but a gradient's all-reduce (data parallel) right after the gradient: its reduction overlaps the rest of the
-   backward pass */
-static int by_id(const void *a, const void *b)
+   backward pass. An all-reduce of an elementwise sum or product made after the backward pass (a micro-batch's gradient plus
+   the earlier ones' accumulated sum: megadv) goes, with that sum, right after the latest of the sum's computed operands. */
+typedef struct { nt_node *t; uint64_t k; } keyed;
+static int is_chain(const nt_node *n) { return n->op == OP_ADD || n->op == OP_SUB || n->op == OP_MUL || n->op == OP_CONST; }
+static uint64_t ar_key(nt_node *n, int d, keyed *ks)
 {
-    const nt_node *s = *(nt_node *const *)a, *t = *(nt_node *const *)b;
-    const uint64_t x = s->op == OP_ALLREDUCE ? s->in[0]->id : s->id, y = t->op == OP_ALLREDUCE ? t->in[0]->id : t->id;
-    if (x != y) return (x > y) - (x < y);
-    return (s->op == OP_ALLREDUCE) - (t->op == OP_ALLREDUCE) ? (s->op == OP_ALLREDUCE) - (t->op == OP_ALLREDUCE) : (s->id > t->id) - (s->id < t->id);
+    if (is_leaf(n)) return 0;
+    if (d >= 4 || !is_chain(n)) return n->id;
+    uint64_t m = 0;
+    for (int i = 0; i < n->nin; i++) {
+        const uint64_t k = ar_key(n->in[i], d + 1, ks);
+        if (k > m) m = k;
+    }
+    keyed *e = &ks[n->lix - 1];
+    if (m < e->k) e->k = m;   /* (the earliest of its all-reduces' places) */
+    return m;
+}
+static int by_key(const void *a, const void *b)
+{
+    const keyed *s = a, *t = b;
+    if (s->k != t->k) return (s->k > t->k) - (s->k < t->k);
+    const int x = s->t->op == OP_ALLREDUCE, y = t->t->op == OP_ALLREDUCE;
+    return x != y ? x - y : (s->t->id > t->t->id) - (s->t->id < t->t->id);
 }
 
 static void collect(int nr, nt_node *const *roots, graph *g)
@@ -47,7 +63,13 @@ static void collect(int nr, nt_node *const *roots, graph *g)
             }
     }
     free(stack);
-    qsort(g->list, (size_t)g->n, sizeof *g->list, by_id);
+    keyed *ks = malloc((size_t)(g->n + 1) * sizeof *ks);
+    for (int i = 0; i < g->n; i++) ks[i].t = g->list[i], ks[i].k = g->list[i]->id, g->list[i]->lix = i + 1;
+    for (int i = 0; i < g->n; i++)
+        if (ks[i].t->op == OP_ALLREDUCE) ks[i].k = ar_key(ks[i].t->in[0], 0, ks);
+    qsort(ks, (size_t)g->n, sizeof *ks, by_key);
+    for (int i = 0; i < g->n; i++) g->list[i] = ks[i].t;
+    free(ks);
     g->users = calloc((size_t)g->n, sizeof *g->users);
     for (int i = 0; i < g->n; i++) g->list[i]->lix = i + 1;
     for (int i = 0; i < g->n; i++)
