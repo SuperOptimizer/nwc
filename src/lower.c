@@ -1942,12 +1942,13 @@ static void rc_below(rcw *w, const nt_node *a)
 /* a user above t (through nodes that may go without a buffer) reads it shifted: 1. A slice reads each element once: up to two
    slices on the way (*ns) are taken (a SwiGLU's two halves of fc1's biased output: the bias add recomputed in the map that reads
    both, not stored - 382 MB written and read back a block, winding's 10 blocks 1.7 ms each on an RTX 5060 Ti), more (a stencil
-   written as shifted slices) are not. NWC_RECOMP_SLICE=0: no slice */
+   written as shifted slices) are not. A slice of under an eighth of t is not counted: a reflect pad's edges (concat of a 1-voxel
+   slice, x, a 1-voxel slice, a spatial axis at a time) recompute a few voxels, and counting them kept DINOVOL's LayerNormNd
+   centring stored under the reflect-padded conv that follows. NWC_RECOMP_SLICE=0: no slice; 2: every slice counted */
 static int rc_slices(void)
 {
-    static int on = -1;
-    if (on < 0) on = !(getenv("NWC_RECOMP_SLICE") && !strcmp(getenv("NWC_RECOMP_SLICE"), "0"));
-    return on;
+    const char *e = getenv("NWC_RECOMP_SLICE");
+    return e ? atoi(e) : 1;
 }
 static int rc_above(const lw *L, const int *uo, const int *ul, const int *mat, const nt_node *t, int depth, int *ns)
 {
@@ -1956,7 +1957,7 @@ static int rc_above(const lw *L, const int *uo, const int *ul, const int *mat, c
     for (int e = uo[i]; e < uo[i + 1]; e++) {
         const nt_node *u = L->g.list[ul[e]];
         if (u->op == OP_GATHER && u->in[0] == t) return 1;
-        if (u->op == OP_SLICE && (!rc_slices() || ++*ns > 2)) return 1;
+        if (u->op == OP_SLICE && (rc_slices() == 2 || nwc_numel(u) * 8 > nwc_numel(t)) && (!rc_slices() || ++*ns > 2)) return 1;
         if (mat[ul[e]] != 1 && !is_kernel_op(u) && rc_above(L, uo, ul, mat, u, depth + 1, ns)) return 1;
     }
     return 0;

@@ -1386,7 +1386,12 @@ static double now_s(void)
 static void xfer_issue(jprog *p, int i, void **B, void *stream);
 void nwc_plan_xfer(jprog *p, int i, void **B, void *stream)
 {
-    if (!p->nxf) return;
+    /* (a dry run, MCUDA_DRY: no transfers - their copies do nothing there, but a download wrote its zeros into the pinned host
+       buffer, which is the offloaded bytes' full size: the SSL step's dry plans at 16 GB took 150 GB of host RAM and the host's
+       OOM killer took other jobs) */
+    static int dry = -1;
+    if (dry < 0) dry = p->backend == BK_GPU && getenv("MCUDA_DRY") && strcmp(getenv("MCUDA_DRY"), "0");
+    if (!p->nxf || dry) return;
     /* the joins of transfers issued before kernel i's own, then its transfers, then the joins of those (one may join at once:
        its done event is recorded only as it is issued - waited on before, a captured graph's wait named the previous step's
        record, uncaptured work, and CUDA refused the capture). An upload issued at i after a download joined at i (the gap

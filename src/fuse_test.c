@@ -327,6 +327,60 @@ static int test_fuse_cln(void)
 }
 NWC_TEST_F(fuse_cln, NWC_T_PLAIN);
 
+/* the same norm read by a reflect-padded conv (dinovol's stem: a concat of a 1-voxel slice, x and a 1-voxel slice, an axis at a
+   time): the pad's edge slices are not counted against recomputing x - mean (lower.c rc_above; NWC_RECOMP_SLICE=2 counts them:
+   stored), fewer kernels, the same output */
+static nt rpad1(nt x)
+{
+    for (int a = 2; a < 5; a++) {
+        const int64_t n = nt_dim(x, a);
+        int64_t b0[5] = {0}, e0[5], b1[5] = {0}, e1[5];
+        for (int k = 0; k < 5; k++) e0[k] = e1[k] = nt_dim(x, k);
+        b0[a] = 1, e0[a] = 2, b1[a] = n - 2, e1[a] = n - 1;
+        x = nt_concat(3, (nt[]){nt_slice(x, b0, e0), x, nt_slice(x, b1, e1)}, a);
+    }
+    return x;
+}
+static int clnr_run(int64_t *nk, float *out)
+{
+    enum { C = 32, D = 40 };
+    static float x[2 * D * D * D];
+    for (int i = 0; i < 2 * D * D * D; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    nt W = nt_param("w", 5, (int64_t[]){C, 2, 3, 3, 3}), W2 = nt_param("w2", 5, (int64_t[]){C, C, 3, 3, 3});
+    nt G = nt_param("g", 1, (int64_t[]){C}), B = nt_param("b", 1, (int64_t[]){C});
+    nt_init_he(W, 2 * 27, 1), nt_init_he(W2, C * 27, 2), nt_init_uniform(G, 0.8, 1.2, 3), nt_init_uniform(B, -0.1, 0.1, 4);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){1, 2, D, D, D}, x);
+    nt h = nt_conv(X, W, nullptr, (int[]){1, 1, 1}, nullptr, 1);
+    nt c = nt_sub(h, nt_mean(h, 2, 1));
+    nt y = nt_mul(c, nt_rsqrt(nt_adds(nt_mean(nt_square(c), 2, 1), 1e-5)));
+    y = nt_relu(nt_add(nt_mul(y, nt_reshape(G, 5, (int64_t[]){1, C, 1, 1, 1})), nt_reshape(B, 5, (int64_t[]){1, C, 1, 1, 1})));
+    nt_out(nt_conv(rpad1(y), W2, nullptr, nullptr, nullptr, 1), out);
+    nt_step_end();
+    *nk = nt_mem_last().kernels;
+    nt_free_all();
+    return C * D * D * D;
+}
+static int test_fuse_cln_reflect(void)
+{
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    static float a[32 * 40 * 40 * 40], b[32 * 40 * 40 * 40];
+    int64_t k0, k1;
+    setenv("NWC_RECOMP_SLICE", "2", 1);
+    nwc_jit_reset();
+    const int n = clnr_run(&k0, a);
+    unsetenv("NWC_RECOMP_SLICE");
+    nwc_jit_reset();
+    clnr_run(&k1, b);
+    nwc_jit_reset();
+    double e = 0, mx = 0;
+    for (int i = 0; i < n; i++) mx = fmax(mx, fabs(a[i]));
+    for (int i = 0; i < n; i++) e = fmax(e, fabs(a[i] - b[i]) / mx);
+    printf("  kernels %lld -> %lld, max rel diff %.1e\n", (long long)k0, (long long)k1, e);
+    return e > 1e-5 || k1 >= k0;
+}
+NWC_TEST_F(fuse_cln_reflect, NWC_T_PLAIN);
+
 /* two branches' data gradients summed (a residual's, a skip's, a group norm's): the later data-gradient conv's epilogue
    adds the other's (lower.c find_epis), the sum not a map of its own; the same gradients as without (NWC_NO_EPI=1) */
 static int gacc_run(int64_t *nk, float *out)
