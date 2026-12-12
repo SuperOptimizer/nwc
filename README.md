@@ -13,7 +13,7 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 ## Quick start
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
-time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc e12451d (`~/.local/mcc-e12451d`, microc main).
+time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc bac8e1f (`~/.local/mcc-bac8e1f`, microc main).
 
     make                                     # build/nwc (CLI + tests) and build/libnwc.a
     MCUDA_BACKEND=cpu build/nwc test         # all tests on the CPU (make check: same, default env)
