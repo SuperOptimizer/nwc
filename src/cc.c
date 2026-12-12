@@ -218,15 +218,55 @@ uint64_t nwc_mcc_id(void)
 {
     return mcc_id();
 }
-/* the output's path in the cache: the key covers the source, the compiler's identity and the target; 0 when there is no
-   compiler */
+/* the host's instruction set, as mcc's -march=native sees it: CPU kernels are built for it, so a cache shared by machines
+   (NWC_CACHE on pods, the warm cache) must not hand one machine's .so to a processor without its extensions - a pod's older
+   CPU crashed on SIGILL in kernels a newer one had built, 2026-12-11. x86-64: the extensions mcc's x86_native() tests, by
+   their /proc/cpuinfo names, so machines with the same ISA still share; elsewhere the whole Features line. NWC_CPU_ISA
+   overrides (tests). In the key only, not the kernel text: GPU kernels stay shared across hosts */
+static const char *host_isa(void)
+{
+    const char *e = getenv("NWC_CPU_ISA");
+    if (e && *e) return e;
+    static char isa[512];
+    if (*isa) return isa;
+    static const char *const x86[] = {"pni", "ssse3", "sse4_1", "sse4_2", "popcnt", "avx", "avx2", "fma", "f16c", "bmi1",
+                                      "bmi2", "avx512f", "avx512bw", "avx512vl", "avx512dq"};
+    static char line[8192];
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    snprintf(isa, sizeof isa, "?");
+    if (!f) return isa;
+    while (fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "flags", 5)) {
+            size_t k = 0;
+            k += (size_t)snprintf(isa, sizeof isa, "x86");
+            for (size_t i = 0; i < sizeof x86 / sizeof *x86; i++) {
+                const size_t n = strlen(x86[i]);
+                for (const char *p = line; (p = strstr(p, x86[i])) != nullptr; p += n)
+                    if (p[-1] == ' ' && (p[n] == ' ' || p[n] == '\n' || p[n] == 0)) {
+                        if (k < sizeof isa) k += (size_t)snprintf(isa + k, sizeof isa - k, ",%s", x86[i]);
+                        break;
+                    }
+            }
+            break;
+        }
+        if (!strncmp(line, "Features", 8)) {
+            snprintf(isa, sizeof isa, "feat%016llx", (unsigned long long)fnv(line));
+            break;
+        }
+    }
+    fclose(f);
+    return isa;
+}
+
+/* the output's path in the cache: the key covers the source, the compiler's identity and the target (a GPU's arch; for a
+   CPU kernel the host's instruction set); 0 when there is no compiler */
 static int cc_out(const char *src, int cuda, char *out, size_t n)
 {
     const char *dir = cache_dir();
     const uint64_t mid = mcc_id();
     if (!mid) return 0;
     char id[256];
-    snprintf(id, sizeof id, "|%016llx|%d%s", (unsigned long long)mid, cuda, cuda ? nwc_cuda_arch_flag() : "");
+    snprintf(id, sizeof id, "|%016llx|%d%s", (unsigned long long)mid, cuda, cuda ? nwc_cuda_arch_flag() : host_isa());
     const uint64_t h = fnv(src) ^ fnv(id) * 0x9e3779b97f4a7c15ull;
     /* PTX compressed: <hash>.ptx.zst (zfile), another name than the plain <hash>.ptx so a checkout without nwc_read_ptx sharing
        the cache never reads one; a plain one already there (an older cache) is used as it is */

@@ -516,6 +516,7 @@ int nt_load_pt(const char *path, const char *key, const char *strip)
     char *used = calloc((size_t)np + 1, 1);
     int loaded = 0, skipped = 0;
     const int verbose = getenv("NWC_PT_VERBOSE") && atoi(getenv("NWC_PT_VERBOSE"));
+    const int rowsok = getenv("NWC_PT_ROWS") && atoi(getenv("NWC_PT_ROWS"));
     for (int i = 0; i < d->n; i++) {
         pv *k = d->it[2 * i], *t = d->it[2 * i + 1];
         if (k->k != PV_STR || t->k != PV_TENSOR) continue;
@@ -532,12 +533,25 @@ int nt_load_pt(const char *path, const char *key, const char *strip)
         int ok = p->rank == t->rank;
         int64_t n = 1;
         for (int a = 0; ok && a < p->rank; a++) ok = p->shape[a] == t->shape[a], n *= t->shape[a];
+        int rows = 0;   /* NWC_PT_ROWS=1: a tensor with more rows (axis 0) than the program's, the rest equal, gives its first rows
+                           (megadv ssl's DINO / iBOT prototypes: fewer than the checkpoint's 131072, initialised from a subset) */
+        if (!ok && rowsok && p->rank == t->rank && p->rank >= 1 && t->shape[0] > p->shape[0]) {
+            rows = 1;
+            for (int a = 1; a < p->rank; a++) rows &= p->shape[a] == t->shape[a];
+            ok = rows;
+        }
         if (!ok) {
             char sb[96];
             nwc_fail("%s: tensor '%s' has a different shape (the program's is %s)", path, nm, nwc_shape_str(p, sb, sizeof sb));
         }
         float *o = pt_f32(&f, path, t, nm);
         if (!o) nwc_fail("%s: tensor '%s' is not floating point", path, nm);
+        if (rows) {   /* (row-major: the first rows are the leading part; the rest dropped) */
+            int64_t pn = 1;
+            for (int a = 0; a < p->rank; a++) pn *= p->shape[a];
+            o = realloc(o, sizeof *o * (size_t)pn);
+            if (verbose) fprintf(stderr, "nwc: %s: '%s': the first %lld of %lld rows\n", path, nm, (long long)p->shape[0], (long long)t->shape[0]);
+        }
         nwc_param_take(p, o);   /* (o is its value now: not copied, nor made doubles) */
         used[hit] = 1, loaded++;
     }

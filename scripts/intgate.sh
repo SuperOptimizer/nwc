@@ -89,6 +89,12 @@ podsdown() {
     for n in $AUTOPODS; do sh "$PODS/terminate.sh" "$n" > /dev/null 2>&1 && echo "intgate: pod $n terminated"; done
     AUTOPODS=
 }
+podgiveup() {   # HOST: a pod this gate rented and gave up on (prep failed, or no job left before its prep ended) is
+    # terminated now, not at the gate's end: one sat "exited" for the rest of a batch, billing its disk, 2026-12-11.
+    # (a worker is a subshell: AUTOPODS keeps the name, and the end's terminate.sh of a pod gone is harmless)
+    case $1 in pod:*) case " $AUTOPODS " in *" ${1#pod:} "*)
+        sh "$PODS/terminate.sh" "${1#pod:}" > /dev/null 2>&1 && echo "intgate: pod ${1#pod:} terminated (given up)" ;; esac ;; esac
+}
 podup() {   # NAME: wait (up to 10 min) until its ssh answers
     for i in $(seq 1 60); do
         sh "$PODS/status.sh" > /dev/null 2>&1
@@ -350,8 +356,10 @@ requeue() {   # "PRED GB JOB": a job back at the queue's head
     ( flock 8; { echo "$1"; cat "$WORK/queue"; } > "$WORK/queue.t" && mv "$WORK/queue.t" "$WORK/queue" ) 8> "$WORK/queue.lock"
 }
 lost() {   # HOST: a remote host gone (its pod listed as not running by PODS's status.sh, or no ssh answer three times, 20 s apart)
-    case $1 in pod:*) st=$(sh "$PODS/status.sh" 2>/dev/null | awk -F'\t' -v n="nwc-${1#pod:}" '$1 == n { print $3 }')
-                      case $st in RUNNING|"") ;; *) return 0 ;; esac ;; esac
+    # (its own variable: sh has no locals, and as st it overwrote the caller's job status - every job that failed on a
+    # pod still running was recorded as RUNNING and not counted, so vast gates passed with failed jobs, 2026-12-11)
+    case $1 in pod:*) lo_st=$(sh "$PODS/status.sh" 2>/dev/null | awk -F'\t' -v n="nwc-${1#pod:}" '$1 == n { print $3 }')
+                      case $lo_st in RUNNING|"") ;; *) return 0 ;; esac ;; esac
     for t in 1 2 3; do rsh "$1" "echo up" 2>/dev/null | grep -q up && return 1; sleep 20; done
     return 0
 }
@@ -386,7 +394,14 @@ HOSTHELPERS="gpumem.sh refs.sh hfcache.sh"   # (the scripts intgate-host.sh call
 hrun() {   # HOST ARGS: intgate-host.sh ARGS on HOST
     h=$1; shift
     case $(kind "$h") in
-    local) env -i HOME="$HOME" PATH="$PATH" USER="${USER:-}" sh -c "$(henv "$h") exec sh '$here/scripts/intgate-host.sh' $*" ;;
+    # (the cpu host is this machine's CPU, shared with its own work - mega and recon since 2026-12-11: its jobs at nice 19
+    # and at most INTGATE_CPU_QUOTA of CPU (800%: 8 cores) in a systemd scope where there is one, no GPU)
+    local) if [ "$h" = cpu ]; then
+               cq=; systemd-run --user --scope -q -p CPUQuota=${INTGATE_CPU_QUOTA:-800%} true 2>/dev/null &&
+                   cq="systemd-run --user --scope -q -p CPUQuota=${INTGATE_CPU_QUOTA:-800%}"
+               $cq nice -n 19 env -i HOME="$HOME" PATH="$PATH" USER="${USER:-}" MU_J=8 NWC_TEST_J_CPUHOST=8 MCUDA_BACKEND=cpu CUDA_VISIBLE_DEVICES= \
+                   sh -c "$(henv "$h") exec sh '$here/scripts/intgate-host.sh' $*"
+           else env -i HOME="$HOME" PATH="$PATH" USER="${USER:-}" sh -c "$(henv "$h") exec sh '$here/scripts/intgate-host.sh' $*"; fi ;;
     *) rsh "$h" "$(henv "$h") sh $(rdir "$h")/intgate-host.sh $*" ;;
     esac
 }
@@ -404,9 +419,15 @@ rprep() {
     fi
     if [ "$(kind "$h")" = pod ]; then
         # a pod fetches the commit from GitHub (nothing goes up from here): a commit not pushed fails here, loudly
-        rsh "$h" "mkdir -p $d/cache && rm -rf $d/src && git init -q $d/src && cd $d/src &&
-            git fetch -q --depth 1 ${NWC_REPO:-https://github.com/SuperOptimizer/nwc} $FULL && git checkout -q FETCH_HEAD && echo $FULL > .sha" ||
-            { echo "intgate: $h: cannot fetch nwc $FULL from GitHub: is it pushed?" >&2; return 1; }
+        # (ssh's own failure, 255, is the pod's: a pod that dropped its connection was reported as "is it pushed?" while
+        # gateq had pushed the commit, 2026-12-11; git's last line goes with a real fetch failure)
+        o=$(rsh "$h" "mkdir -p $d/cache && rm -rf $d/src && git init -q $d/src && cd $d/src &&
+            git fetch -q --depth 1 ${NWC_REPO:-https://github.com/SuperOptimizer/nwc} $FULL 2>&1 | tail -2 && git checkout -q FETCH_HEAD && echo $FULL > .sha && echo FETCHED" 2>&1)
+        rc=$?
+        case $o in *FETCHED) ;;
+        *) if [ $rc = 255 ]; then echo "intgate: $h: ssh failed while fetching nwc: $(echo "$o" | tail -1)" >&2
+           else echo "intgate: $h: cannot fetch nwc $FULL from GitHub (pushed?): $(echo "$o" | grep -v '^$' | tail -1)" >&2; fi
+           return 1 ;; esac
         tline "fetch nwc" "$h" "$t0" "$(date +%s)" 0 "$S8"
     elif rsh "$h" "test -x /usr/bin/podsync.sh"; then
         echo "intgate: $h is a pod (its image has podsync.sh): name it pod:NAME; nothing is uploaded to pods" >&2; return 1
@@ -501,7 +522,7 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
         while kill -0 $pp 2>/dev/null; do
             if ! hasjob "$h"; then
                 pkill -TERM -P $pp 2>/dev/null; kill -TERM $pp 2>/dev/null
-                tline "prep" "$h" "$t0" "$(date +%s)" 0 "given up: no job left for it"; return
+                tline "prep" "$h" "$t0" "$(date +%s)" 0 "given up: no job left for it"; podgiveup "$h"; return
             fi
             sleep 5
         done
@@ -512,8 +533,13 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
     done
     t1=$(date +%s)
     case $r in "RESULT OK"*) tline "prep" "$h" "$t0" "$t1" 0 "${r#RESULT OK }" ;;
-    *) tline "prep" "$h" "$t0" "$t1" 1 "${r:-no answer}"; echo "prep|$h|FAIL|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"
-       echo "intgate: $h: prep failed: ${r:-no answer}: its jobs go to the other hosts"; return ;; esac
+    *) tline "prep" "$h" "$t0" "$t1" 1 "${r:-no answer}"
+       # (a pod's prep failure is GONE: shown, not a failure - its jobs go to the other hosts, and a job no host ran fails the
+       # gate as "not run"; a commit that breaks prep breaks it on every pod. A dropped vast pod failed a batch whose every
+       # job passed elsewhere, and sent it to bisection, 2026-12-11. Any other host's prep failure fails the gate)
+       ps=FAIL; [ "$(kind "$h")" = pod ] && ps=GONE
+       echo "prep|$h|$ps|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"
+       echo "intgate: $h: prep failed: ${r:-no answer}: its jobs go to the other hosts"; podgiveup "$h"; return ;; esac
     mem=$(echo "$r" | sed -n 's/.*gpumem \([0-9][0-9]*\).*/\1/p'); mem=${mem:-0}
     [ "$h" = cpu ] || echo "$h $mem" >> "$WORK/hostmem"
     k=1; [ "$h" = cpu ] || [ "$mem" = 0 ] || k=$SLOTS
@@ -612,12 +638,14 @@ done
         END { printf "pods: $%.4f, %.2f GB pulled\n\n", c, g }' "$WORK/podusage"; }
     printf '%-12s %6s %5s %6s\n' host busy jobs idle
     awk -F'|' -v T="$((T1 - T0))" '$3 != "" && $1 != "prep" { b[$2] += $4; n[$2]++ } END { for (h in b) printf "%-12s %6d %5d %6d\n", h, b[h], n[h], T - b[h] }' "$WORK/results" | sort
-    fails=$(grep -c '|FAIL|' "$WORK/results")
+    # (failed: every job whose result is not OK or KNOWN - a status this script did not mean to write fails the gate,
+    # never passes it)
+    fails=$(awk -F'|' '$3 != "OK" && $3 != "KNOWN" && !($1 == "prep" && $3 == "GONE")' "$WORK/results" | wc -l)
     echo
     echo "wall $((T1 - T0)) s ($(( (T1 - T0 + 30) / 60 )) min), $(awk -F'|' '{ s += $4 } END { print s + 0 }' "$WORK/results") s of jobs; $fails failed$(k=$(grep -c '|KNOWN|' "$WORK/results"); [ "$k" = 0 ] || echo " ($k more known failures)"), $left not run: $( [ "$fails" = 0 ] && [ "$left" = 0 ] && echo PASS || echo FAIL)"
 } > "$WORK/summary.txt"
 cat "$WORK/summary.txt"
-ok=0; [ "$(grep -c '|FAIL|' "$WORK/results")" = 0 ] && [ "$left" = 0 ] && ok=1
+ok=0; [ "$fails" = 0 ] && [ "$left" = 0 ] && ok=1
 # a passing full run's tree and mcc, for warmmain.sh and gateq.sh (what a gate covered needs no second one)
 [ $ok = 1 ] && [ "$SEL" = all ] && [ -d "$(dirname "$WARM")" ] && echo "$(git -C "$REPO" rev-parse "$FULL^{tree}") $FULL $RUNID $MCCID" >> "$WARM.gated"
 
@@ -640,6 +668,11 @@ if { [ $ok = 1 ] && [ $UPDATE = 1 ]; } || [ $UPDATE = 2 ]; then
     for h in $HOSTS; do
         [ "$(kind "$h")" = local ] && continue
         [ -f "$WORK/lost-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)" ] && continue   # (a host lost mid-run: its kernels with it)
+        # (a pod gone since its last job - outbid, offline, swept - is skipped with one probe, not three ssh refusals and a
+        # broken archive; its kernels go with it, as a lost host's do, and the landing goes on)
+        if [ "$(kind "$h")" = pod ] && ! rsh "$h" true < /dev/null > /dev/null 2>&1; then
+            echo "intgate: $h: gone since its last job (no ssh): its new kernels are not collected"; continue
+        fi
         d=$(rdir "$h")
         # (a pod's new kernels to HF too, from the pod - its uplink is fast - for the next gates' pods)
         if [ "$(kind "$h")" = pod ] && [ -n "$HFCACHE" ] && [ -r "$HFTOK" ]; then
