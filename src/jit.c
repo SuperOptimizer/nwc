@@ -1808,7 +1808,7 @@ extern jmp_buf *nwc_fail_jmp;
    arena until nwc_jit_reset, side by side on the device. Every read of a program's temporaries is on that stream (its
    outputs' downloads, the big ones' device copies, an overlapped plan's copies joined at its end), so the next program may
    take the bytes. Grown when a program needs more: the others pointed at the new one (their graphs rebuilt, the bound
-   buffers differ). Not a data parallel step's (dp.c keeps the pointer). */
+   buffers differ). A data parallel step's replica 0 too (dp.c follows the pointer; its other replicas share a pool of dp.c's). */
 static int share_on(void)
 {
     static int on = -1;
@@ -1816,6 +1816,7 @@ static int share_on(void)
     return on;
 }
 int64_t nwc_shared_arena_bytes(void) { return share_on() ? (int64_t)sharena.bytes : 0; }
+int nwc_arena_share(void) { return share_on(); }
 static void arena_alloc_own(jprog *p);
 static double calib_mhz, calib_gbs;   /* (dev_measure's: 0 until measured or read) */
 static void dev_measure(double *mhz, double *gbs);
@@ -1825,7 +1826,7 @@ static void arena_alloc(jprog *p)
         double a, b;
         dev_measure(&a, &b);
     }
-    if (!share_on() || p->nrep >= 1) {
+    if (!share_on()) {
         arena_alloc_own(p);
         return;
     }
