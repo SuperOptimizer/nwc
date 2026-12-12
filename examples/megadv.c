@@ -523,6 +523,7 @@ static nt sinkhorn(nt t, nt itemp, nt rw)
 /* DINO's centered teacher targets (dinovol_2 softmax_center_teacher): softmax((t - center) / temp) over the prototypes, the center
    [1][K] an EMA (momentum 0.9, once an optimiser step) of the teacher logits' mean over the step's samples (*bc, this micro-batch's,
    all-reduced over the replicas): independent of the batch, unlike Sinkhorn over a micro-batch's few rows */
+static nt CTR, CACC;   /* DINO's center [1][KD] (made once: nt_state makes a new tensor each call) and, in train with micro-batches, their sum */
 static nt centered(nt t, nt itemp, nt ctr, nt *bc)
 {
     nt td = nt_detach(t);
@@ -615,7 +616,7 @@ static ssll ssl_graph(const sslc *c, const sslb *d)
         nt pc = nullptr, pp = nullptr;
         if (c->dino) {
             nt tl = dhead(te.cls, "dino_head", 384);   /* [2B][K] */
-            pc = c->clssk ? sinkhorn(tl, itemp, nullptr) : centered(tl, itemp, nt_state("dino_center", 2, (int64_t[]){1, KD}), &o.bc);
+            pc = c->clssk ? sinkhorn(tl, itemp, nullptr) : centered(tl, itemp, CTR ? CTR : (CTR = nt_state("dino_center", 2, (int64_t[]){1, KD})), &o.bc);
         }
         if (c->ibot) {
             nt rw = nt_cast(nt_gt(nt_input_split(NT_F32, 2, (int64_t[]){2 * Bg * c->M, 1}, d->w), nt_const(0)), NT_F32);
@@ -1034,7 +1035,6 @@ static void zero_acc(nt *acc, int n)   /* (the accumulators zeroed before a chec
     for (int i = 0; i < n; i++) nt_assign(acc[i], nt_muls(acc[i], 0));
     nt_step_end();
 }
-static nt CTR, CACC;   /* (train: DINO's center and its micro-batches' sum, centering only) */
 static void opt_prog(nt_opt *o, const nt *acc, int ntr, const nt *sp, const nt *tp, int ne, int64_t K, float mom)
 {
     static float m_;
@@ -1182,7 +1182,7 @@ static int train(int argc, char **argv)
             acc[i] = nt_state(an, nt_rank(trp[i]), sh);
         }
     if (!c.clssk && c.dino && c.tea) {
-        CTR = nt_state("dino_center", 2, (int64_t[]){1, KD});
+        if (!CTR) CTR = nt_state("dino_center", 2, (int64_t[]){1, KD});
         if (K > 1) CACC = nt_state("dino_center.acc", 2, (int64_t[]){1, KD});
     }
     nt_opt o = {0};
