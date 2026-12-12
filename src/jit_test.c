@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <cuda_runtime.h>
 #include "jit.h"
 #include "../third_party/ultra/fp.h"
@@ -563,6 +564,32 @@ static int test_jit_gemm_rows(void)
     return bad;
 }
 NWC_TEST(jit_gemm_rows);
+
+/* a CPU kernel is keyed by the host's instruction set: a cache seeded on another ISA (NWC_CPU_ISA stands in for the
+   machine) has no entry for this one, so the kernel is built again here, not loaded and crashed on (SIGILL on a pod's older
+   CPU, 2026-12-11); and the same ISA finds it */
+static int test_cc_cpu_isa(void)
+{
+    char src[160];
+    snprintf(src, sizeof src, "int nwc_isa_probe_%d(void) { return 7; }\n", (int)getpid());
+    const char *old = getenv("NWC_CPU_ISA");
+    char *keep = old ? strdup(old) : nullptr;
+    int bad = 0;
+    setenv("NWC_CPU_ISA", "test-isa-a", 1);
+    char *a = nwc_cc(src, 0);
+    if (!a || !nwc_cc_cached(src, 0)) bad++, printf("  not cached after a build under ISA a\n");
+    setenv("NWC_CPU_ISA", "test-isa-b", 1);
+    if (nwc_cc_cached(src, 0)) bad++, printf("  ISA b found ISA a's kernel: it would load another machine's code\n");
+    char *b = nwc_cc(src, 0);
+    if (!b || (a && !strcmp(a, b))) bad++, printf("  ISA b's kernel has ISA a's path: %s\n", b ? b : "(none)");
+    setenv("NWC_CPU_ISA", "test-isa-a", 1);
+    if (!nwc_cc_cached(src, 0)) bad++, printf("  ISA a no longer finds its own kernel\n");
+    if (keep) setenv("NWC_CPU_ISA", keep, 1); else unsetenv("NWC_CPU_ISA");
+    free(keep), free(a), free(b);
+    if (!bad) printf("  a kernel built under one ISA is not another's; the same ISA finds it\n");
+    return bad;
+}
+NWC_TEST_F(cc_cpu_isa, NWC_T_QUICK);
 
 /* GEMM schedules the device cannot launch are never picked: the tuner timed them as the fastest (the launch fails, nothing
    runs) and the step then left the output unwritten. A grid past gridDim.y / .z's 65535 is folded into x (emit.c gemm_fold:
