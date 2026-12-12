@@ -1218,6 +1218,7 @@ static int train(int argc, char **argv)
         fprintf(stderr, "megadv train: resumed at step %lld from %s\n", (long long)start, cp);
     } else {
         start = 0;
+        setenv("NWC_PT_ROWS", "1", 0);   /* (the heads' first KD / KI prototypes of the checkpoint's 131072) */
         if (load(ckpt)) return 1;
         if (strcmp(ckpt, "none")) fprintf(stderr, "megadv train: heads: %d tensors\n", nt_load_pt(ckpt, "teacher", ""));
     }
