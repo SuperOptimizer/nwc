@@ -89,6 +89,12 @@ podsdown() {
     for n in $AUTOPODS; do sh "$PODS/terminate.sh" "$n" > /dev/null 2>&1 && echo "intgate: pod $n terminated"; done
     AUTOPODS=
 }
+podgiveup() {   # HOST: a pod this gate rented and gave up on (prep failed, or no job left before its prep ended) is
+    # terminated now, not at the gate's end: one sat "exited" for the rest of a batch, billing its disk, 2026-12-11.
+    # (a worker is a subshell: AUTOPODS keeps the name, and the end's terminate.sh of a pod gone is harmless)
+    case $1 in pod:*) case " $AUTOPODS " in *" ${1#pod:} "*)
+        sh "$PODS/terminate.sh" "${1#pod:}" > /dev/null 2>&1 && echo "intgate: pod ${1#pod:} terminated (given up)" ;; esac ;; esac
+}
 podup() {   # NAME: wait (up to 10 min) until its ssh answers
     for i in $(seq 1 60); do
         sh "$PODS/status.sh" > /dev/null 2>&1
@@ -425,9 +431,15 @@ rprep() {
     fi
     if [ "$(kind "$h")" = pod ]; then
         # a pod fetches the commit from GitHub (nothing goes up from here): a commit not pushed fails here, loudly
-        rsh "$h" "mkdir -p $d/cache && rm -rf $d/src && git init -q $d/src && cd $d/src &&
-            git fetch -q --depth 1 ${NWC_REPO:-https://github.com/SuperOptimizer/nwc} $FULL && git checkout -q FETCH_HEAD && echo $FULL > .sha" ||
-            { echo "intgate: $h: cannot fetch nwc $FULL from GitHub: is it pushed?" >&2; return 1; }
+        # (ssh's own failure, 255, is the pod's: a pod that dropped its connection was reported as "is it pushed?" while
+        # gateq had pushed the commit, 2026-12-11; git's last line goes with a real fetch failure)
+        o=$(rsh "$h" "mkdir -p $d/cache && rm -rf $d/src && git init -q $d/src && cd $d/src &&
+            git fetch -q --depth 1 ${NWC_REPO:-https://github.com/SuperOptimizer/nwc} $FULL 2>&1 | tail -2 && git checkout -q FETCH_HEAD && echo $FULL > .sha && echo FETCHED" 2>&1)
+        rc=$?
+        case $o in *FETCHED) ;;
+        *) if [ $rc = 255 ]; then echo "intgate: $h: ssh failed while fetching nwc: $(echo "$o" | tail -1)" >&2
+           else echo "intgate: $h: cannot fetch nwc $FULL from GitHub (pushed?): $(echo "$o" | grep -v '^$' | tail -1)" >&2; fi
+           return 1 ;; esac
         tline "fetch nwc" "$h" "$t0" "$(date +%s)" 0 "$S8"
     elif rsh "$h" "test -x /usr/bin/podsync.sh"; then
         echo "intgate: $h is a pod (its image has podsync.sh): name it pod:NAME; nothing is uploaded to pods" >&2; return 1
@@ -522,7 +534,7 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
         while kill -0 $pp 2>/dev/null; do
             if ! hasjob "$h"; then
                 pkill -TERM -P $pp 2>/dev/null; kill -TERM $pp 2>/dev/null
-                tline "prep" "$h" "$t0" "$(date +%s)" 0 "given up: no job left for it"; return
+                tline "prep" "$h" "$t0" "$(date +%s)" 0 "given up: no job left for it"; podgiveup "$h"; return
             fi
             sleep 5
         done
@@ -533,8 +545,13 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
     done
     t1=$(date +%s)
     case $r in "RESULT OK"*) tline "prep" "$h" "$t0" "$t1" 0 "${r#RESULT OK }" ;;
-    *) tline "prep" "$h" "$t0" "$t1" 1 "${r:-no answer}"; echo "prep|$h|FAIL|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"
-       echo "intgate: $h: prep failed: ${r:-no answer}: its jobs go to the other hosts"; return ;; esac
+    *) tline "prep" "$h" "$t0" "$t1" 1 "${r:-no answer}"
+       # (a pod's prep failure is GONE: shown, not a failure - its jobs go to the other hosts, and a job no host ran fails the
+       # gate as "not run"; a commit that breaks prep breaks it on every pod. A dropped vast pod failed a batch whose every
+       # job passed elsewhere, and sent it to bisection, 2026-12-11. Any other host's prep failure fails the gate)
+       ps=FAIL; [ "$(kind "$h")" = pod ] && ps=GONE
+       echo "prep|$h|$ps|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"
+       echo "intgate: $h: prep failed: ${r:-no answer}: its jobs go to the other hosts"; podgiveup "$h"; return ;; esac
     mem=$(echo "$r" | sed -n 's/.*gpumem \([0-9][0-9]*\).*/\1/p'); mem=${mem:-0}
     [ "$h" = cpu ] || echo "$h $mem" >> "$WORK/hostmem"
     k=1; [ "$h" = cpu ] || [ "$mem" = 0 ] || k=$SLOTS
@@ -635,12 +652,12 @@ done
     awk -F'|' -v T="$((T1 - T0))" '$3 != "" && $1 != "prep" { b[$2] += $4; n[$2]++ } END { for (h in b) printf "%-12s %6d %5d %6d\n", h, b[h], n[h], T - b[h] }' "$WORK/results" | sort
     # (failed: every job whose result is not OK or KNOWN - a status this script did not mean to write fails the gate,
     # never passes it)
-    fails=$(awk -F'|' '$3 != "OK" && $3 != "KNOWN"' "$WORK/results" | wc -l)
+    fails=$(awk -F'|' '$3 != "OK" && $3 != "KNOWN" && !($1 == "prep" && $3 == "GONE")' "$WORK/results" | wc -l)
     echo
     echo "wall $((T1 - T0)) s ($(( (T1 - T0 + 30) / 60 )) min), $(awk -F'|' '{ s += $4 } END { print s + 0 }' "$WORK/results") s of jobs; $fails failed$(k=$(grep -c '|KNOWN|' "$WORK/results"); [ "$k" = 0 ] || echo " ($k more known failures)"), $left not run: $( [ "$fails" = 0 ] && [ "$left" = 0 ] && echo PASS || echo FAIL)"
 } > "$WORK/summary.txt"
 cat "$WORK/summary.txt"
-ok=0; [ "$(grep -c '|FAIL|' "$WORK/results")" = 0 ] && [ "$left" = 0 ] && ok=1
+ok=0; [ "$fails" = 0 ] && [ "$left" = 0 ] && ok=1
 # a passing full run's tree and mcc, for warmmain.sh and gateq.sh (what a gate covered needs no second one)
 [ $ok = 1 ] && [ "$SEL" = all ] && [ -d "$(dirname "$WARM")" ] && echo "$(git -C "$REPO" rev-parse "$FULL^{tree}") $FULL $RUNID $MCCID" >> "$WARM.gated"
 
