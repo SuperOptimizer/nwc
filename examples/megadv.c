@@ -791,8 +791,9 @@ static void st_line(const char *ev, const char *fmt, ...)
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     fprintf(SF, "{\"t\": %.1f, \"run\": \"%s\", \"kind\": \"ssl\", \"event\": \"%s\", \"host\": \"%s\"", (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9, SRUN, ev, SHOST);
-    const char *q = getenv("NWCQ_JOB");
+    const char *q = getenv("NWCQ_JOB"), *cj = getenv("COORD_JOB");
     if (q && *q) fprintf(SF, ", \"nwcq\": \"%s\"", q);
+    if (cj && *cj) fprintf(SF, ", \"coord\": \"%s\"", cj);
     if (fmt) {
         va_list ap;
         va_start(ap, fmt);
@@ -802,6 +803,16 @@ static void st_line(const char *ev, const char *fmt, ...)
     }
     fputs("}\n", SF);
     fflush(SF);
+}
+static void sha256_of(const char *path, char *hx)   /* (sha256sum's hex, "" when it cannot) */
+{
+    char cmd[1200];
+    snprintf(cmd, sizeof cmd, "sha256sum '%s' 2>/dev/null", path);
+    hx[0] = 0;
+    FILE *f = popen(cmd, "r");
+    if (!f) return;
+    if (fscanf(f, "%64s", hx) != 1) hx[0] = 0;
+    pclose(f);
 }
 static int64_t jint(const char *js, const char *key, int64_t def)   /* "key": integer in a flat JSON object */
 {
@@ -1099,9 +1110,32 @@ static int train(int argc, char **argv)
         if (strcmp(ckpt, "none")) fprintf(stderr, "megadv train: heads: %d tensors\n", nt_load_pt(ckpt, "teacher", ""));
     }
     st_open(run);
-    st_line("start", "\"step\": %lld, \"of\": %lld, \"cfg\": {\"global\": %lld, \"batch\": %lld, \"devices\": %d, \"micro\": %lld, \"gside\": %lld, \"lside\": %lld, \"nlocal\": %lld, "
+    char av[4096] = "[", sh[1024] = "";   /* (the start line: argv, parent, the git HEADs and lock the launcher gives: PARENT_RUN, MEGA_SHA, NWC_SHA, MICROC_SHA, LOCK_HASH; the feed's layout.json sha256) */
+    for (int i = 0; i < argc; i++) {
+        size_t l = strlen(av);
+        l += (size_t)snprintf(av + l, sizeof av - l, "%s\"", i ? ", " : "");
+        for (const char *c = argv[i]; *c && l + 4 < sizeof av; c++) {
+            if (*c == '"' || *c == '\\') av[l++] = '\\';
+            av[l++] = (char)(*c < ' ' ? ' ' : *c);
+        }
+        snprintf(av + l, sizeof av - l, "\"");
+    }
+    strncat(av, "]", sizeof av - strlen(av) - 1);
+    {
+#define EV(k) (getenv(k) && *getenv(k) ? getenv(k) : "")
+        char lh[80] = "";
+        if (feed) {
+            char lp[1100];
+            snprintf(lp, sizeof lp, "%s/layout.json", feed);
+            sha256_of(lp, lh);
+        }
+        snprintf(sh, sizeof sh, "\"parent\": \"%s\", \"shas\": {\"nwc\": \"%s\", \"mega\": \"%s\", \"microc\": \"%s\"}, \"lock\": \"%s\", \"data\": {\"%s\": \"%s\"}, ", EV("PARENT_RUN"),
+                 EV("NWC_SHA"), EV("MEGA_SHA"), EV("MICROC_SHA"), EV("LOCK_HASH"), feed ? "layout" : "random", lh);
+#undef EV
+    }
+    st_line("start", "\"step\": %lld, \"of\": %lld, \"argv\": %s, %s\"cfg\": {\"global\": %lld, \"batch\": %lld, \"devices\": %d, \"micro\": %lld, \"gside\": %lld, \"lside\": %lld, \"nlocal\": %lld, "
                      "\"train\": \"%s\", \"dproto\": %lld, \"iproto\": %lld, \"icap\": %lld, \"lr\": %g, \"feed\": \"%s\"}",
-            (long long)start, (long long)steps, (long long)G, (long long)(Bt / nd), nd, (long long)K, (long long)c.S, (long long)c.s, (long long)c.L, tr, (long long)KD,
+            (long long)start, (long long)steps, av, sh, (long long)G, (long long)(Bt / nd), nd, (long long)K, (long long)c.S, (long long)c.s, (long long)c.L, tr, (long long)KD,
             (long long)KI, (long long)cap, lr0, feed ? feed : "random");
     signal(SIGTERM, on_term), signal(SIGINT, on_term);
     char **fl = nullptr;
@@ -1182,7 +1216,9 @@ static int train(int argc, char **argv)
             char tmp[1100];
             snprintf(tmp, sizeof tmp, "%s.tmp", cp);
             if (!nt_save_opt(tmp, &o) && !rename(tmp, cp)) {
-                st_line("ckpt", "\"step\": %lld, \"ckpt\": \"%s\"", (long long)st + 1, cp);
+                char hx[80];
+                sha256_of(cp, hx);
+                st_line("ckpt", "\"step\": %lld, \"ckpt\": \"%s\", \"sha256\": \"%s\"", (long long)st + 1, cp, hx);
                 if (*prev && strcmp(prev, cp)) unlink(prev);
                 snprintf(prev, sizeof prev, "%s", cp);
             }
@@ -1194,7 +1230,9 @@ static int train(int argc, char **argv)
     snprintf(tmp, sizeof tmp, "%s.tmp", cp);
     zero_acc(acc, K > 1 ? ntr : 0);
     if (st > start && !nt_save_opt(tmp, &o) && !rename(tmp, cp)) {
-        st_line("ckpt", "\"step\": %lld, \"ckpt\": \"%s\"", (long long)st, cp);
+        char hx[80];
+        sha256_of(cp, hx);
+        st_line("ckpt", "\"step\": %lld, \"ckpt\": \"%s\", \"sha256\": \"%s\"", (long long)st, cp, hx);
         if (*prev && strcmp(prev, cp)) unlink(prev);
     }
     st_line("end", "\"step\": %lld, \"of\": %lld, \"msg\": \"%s\"", (long long)st, (long long)steps, TERM ? "stopped (signal)" : "done");
