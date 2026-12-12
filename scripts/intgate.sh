@@ -640,6 +640,11 @@ if { [ $ok = 1 ] && [ $UPDATE = 1 ]; } || [ $UPDATE = 2 ]; then
     for h in $HOSTS; do
         [ "$(kind "$h")" = local ] && continue
         [ -f "$WORK/lost-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)" ] && continue   # (a host lost mid-run: its kernels with it)
+        # (a pod gone since its last job - outbid, offline, swept - is skipped with one probe, not three ssh refusals and a
+        # broken archive; its kernels go with it, as a lost host's do, and the landing goes on)
+        if [ "$(kind "$h")" = pod ] && ! rsh "$h" true < /dev/null > /dev/null 2>&1; then
+            echo "intgate: $h: gone since its last job (no ssh): its new kernels are not collected"; continue
+        fi
         d=$(rdir "$h")
         # (a pod's new kernels to HF too, from the pod - its uplink is fast - for the next gates' pods)
         if [ "$(kind "$h")" = pod ] && [ -n "$HFCACHE" ] && [ -r "$HFTOK" ]; then
