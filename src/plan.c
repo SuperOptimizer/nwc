@@ -161,9 +161,20 @@ static int cmpi(const void *a, const void *b) { return *(const int *)a - *(const
    not yet made) recomputed / uploaded just before it, at t - 1. (Required only until t - 1, an input lost its live range at
    its consumer's own time: the full winding net's training packed a recompute's output over the packed weights of the conv
    recomputing it, read at that time) */
+/* the slots a candidate's apply may have written (require, apply), while a plan scores candidates: their copy is put back
+   from v after each, and peak_delta looks at those alone - a copy of every slot for each candidate and a compare of every
+   slot in peak_delta were a fifth of a planned step's build */
+static thread_local int *dl, ndl, dcap, dtrack;
+static thread_local unsigned char *dmark;
+static void touch(int s)
+{
+    if (!dtrack || dmark[s]) return;
+    dmark[s] = 1, dl[ndl++] = s;
+}
 static void require(const pctx *c, sv *v, int s, double t, int depth)
 {
     if (!c->inarena[s] || c->pinned[s] || depth > 64) return;
+    touch(s);
     sv *q = &v[s];
     if (t >= q->s0 && t <= q->e0) return;
     /* (live from s1 means made at s1: a reader at s1 itself, a recompute's copy at the same T(cut) - 100, ran before it - the
@@ -281,7 +292,9 @@ static double peak_delta(const pctx *c, const sv *v, const sv *w, double target,
 {
     int nd = 0;
     ev t8[8];
-    for (int s = 0; s < c->ns; s++) {
+    const int nl = dtrack ? ndl : c->ns;   /* (the written slots in order, or every slot) */
+    for (int q = 0; q < nl; q++) {
+        const int s = dtrack ? dl[q] : q;
         if (!c->inarena[s] || !memcmp(&v[s], &w[s], sizeof *v)) continue;
         int k = slot_events(c, v, s, t8);
         for (int i = 0; i < k; i++) D[nd++] = (dv){t8[i].t, -t8[i].d, t8[i].d > 0, -1};
@@ -312,11 +325,33 @@ static double peak_delta(const pctx *c, const sv *v, const sv *w, double target,
     if (excess) *excess = ex / (1000.0 * (c->nk + 1));
     return pk;
 }
+/* w back to v in the slots a candidate wrote (dtrack), and none marked */
+static void untouch(sv *w, const sv *v)
+{
+    for (int i = 0; i < ndl; i++) w[dl[i]] = v[dl[i]], dmark[dl[i]] = 0;
+    ndl = 0;
+}
+/* scoring candidates on w: w a copy of v, the written slots tracked */
+static void track_begin(int ns, sv *w, const sv *v)
+{
+    if (dcap < ns) free(dl), free(dmark), dcap = ns, dl = malloc((size_t)ns * sizeof *dl), dmark = malloc((size_t)ns);
+    memset(dmark, 0, (size_t)ns), ndl = 0;
+    memcpy(w, v, (size_t)ns * sizeof *w);
+    dtrack = 1;
+}
+static void track_end(sv *w, const sv *v)
+{
+    untouch(w, v);
+    dtrack = 0;
+}
 /* a candidate's peak: peak_delta (NWC_PLAN_CHECKDELTA=1: and peak() of w, which must give the same numbers) */
 static double cand_peak(const pctx *c, const sv *v, const sv *w, double target, double *ex, const ev *B, int nb, dv *D)
 {
     static int chk = -1;
     if (chk < 0) chk = getenv("NWC_PLAN_CHECKDELTA") && atoi(getenv("NWC_PLAN_CHECKDELTA"));
+    if (dtrack)   /* (the written slots in slot order, as the scan of every slot met them) */
+        for (int i = 1; i < ndl; i++)
+            for (int k = i; k > 0 && dl[k - 1] > dl[k]; k--) { const int x = dl[k]; dl[k] = dl[k - 1], dl[k - 1] = x; }
     const double pk = peak_delta(c, v, w, target, ex, B, nb, D);
     if (chk) {
         double ex2;
@@ -345,6 +380,7 @@ static void require_res(const pctx *c, sv *v)
 }
 static void apply(const pctx *c, sv *v, int s, int mode)
 {
+    touch(s);
     sv *q = &v[s];
     q->mode = mode;
     q->e1 = q->e0;
@@ -1012,13 +1048,14 @@ static void *mix_run(void *arg)
                ones too (their gains, each scored alone, roughly add while the peak stays where it was) */
             double bs[PL_TOP], bc[PL_TOP];
             int bsl[PL_TOP], bm[PL_TOP], nb = 0;
+            track_begin(ns, w, v);
             for (int q = 0; q < nsc; q++) {
                 const int s = sc[q];
                 for (int m = PM_RE; m <= PM_OFFA; m++) {
                     if ((m == PM_RE && (!allow_re || win_only)) || (m == PM_OFF && (!allow_off || overlap)) || (m == PM_OFFA && (!allow_off || !overlap)) ||
                         (m == PM_CMP && (!allow_cmp || !cmp_ok(c, s))))
                         continue;
-                    memcpy(w, v, (size_t)ns * sizeof *w);
+                    untouch(w, v);
                     apply_m(c, w, s, m);
                     double ex1;
                     const double pk1 = cand_peak(c, v, w, target, &ex1, E, nE, D);
@@ -1054,7 +1091,7 @@ static void *mix_run(void *arg)
                     }
                 for (int q = 0; q < nw; q++) {
                     const int n = win_members(c, v, wa[q], pl_wscale[wsc[q]], tpk, sc);
-                    memcpy(w, v, (size_t)ns * sizeof *w);
+                    untouch(w, v);
                     double cost = 0;
                     for (int i = 0; i < n; i++) apply(c, w, sc[i], PM_RE), cost += c->kt[c->writer[sc[i]]];
                     double ex1;
@@ -1067,6 +1104,7 @@ static void *mix_run(void *arg)
                     bs[j] = gain / cost, bc[j] = cost, bsl[j] = wa[q], bm[j] = PM_WIN0 + wsc[q];
                 }
             }
+            track_end(w, v);
             nit++;
             double freed = 0;
             for (int j = 0; j < nb; j++) {
