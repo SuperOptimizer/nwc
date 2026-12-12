@@ -886,48 +886,51 @@ static int read_layout(const char *js)
     }
     return NFA ? 0 : -1;
 }
-/* one feed file into b (Bt samples): the views, their robust stats (p1, p99, median, MAD -> 1 / (1.4826 MAD); the locals' from
-   the bytes when the feed has none), the iBOT masks, cross-resolution flags (xres), the up-res offset (the file's first sample's),
-   targets and weights; 0, or -1 on a short or bad file */
-static int read_feed(const char *path, sslb *b, const sslc *c, int64_t Bt, uint8_t *xres)
+/* one feed file (Bf samples, the layout's) into b's rows i0 .. i0 + Bf: the views, their robust stats (p1, p99, median, MAD ->
+   1 / (1.4826 MAD); the locals' from the bytes when the feed has none), the iBOT masks, cross-resolution flags (xres), up-res
+   targets and weights, and with i0 = 0 the up-res offset (the micro-batch's: its first sample's); 0, or -1 on a short or bad file */
+static int read_feed(const char *path, sslb *b, const sslc *c, int64_t i0, uint8_t *xres)
 {
     size_t zn;
     char *z = slurp(path, &zn);
     if (!z) return -1;
-    const unsigned long long fs = ZSTD_getFrameContentSize(z, zn);
-    if (fs != (unsigned long long)FBYTES) { fprintf(stderr, "megadv train: %s holds %llu bytes, the layout %lld\n", path, fs, (long long)FBYTES); free(z); return -1; }
-    uint8_t *r = malloc((size_t)FBYTES);
-    const size_t got = ZSTD_decompress(r, (size_t)FBYTES, z, zn);
+    uint8_t *r = malloc((size_t)FBYTES + 1);
+    const size_t got = ZSTD_decompress(r, (size_t)FBYTES + 1, z, zn);   /* (a frame without its size too: the capacity bounds it) */
     free(z);
-    if (ZSTD_isError(got) || got != (size_t)FBYTES) { free(r); return -1; }
-    const int64_t S3 = c->S * c->S * c->S, s3 = c->s * c->s * c->s, L = c->L;
+    if (ZSTD_isError(got) || got != (size_t)FBYTES) {
+        fprintf(stderr, "megadv train: %s: %s\n", path, ZSTD_isError(got) ? ZSTD_getErrorName(got) : "not the layout's size");
+        free(r);
+        return -1;
+    }
+    const int64_t s3 = c->s * c->s * c->s, L = c->L;
     const farr *g = fa("globals"), *l = fa("locals"), *st = fa("stats"), *ls = fa("lstats"), *m = fa("masks"), *x = fa("xres"), *uo = fa("upoff"), *ut = fa("uptgt"), *uw = fa("upw");
-    memcpy(b->g, r + g->off, (size_t)g->bytes);
-    if (L) memcpy(b->l, r + l->off, (size_t)l->bytes);
-    const int sv = (int)st->sh[1];   /* (stats [Bt][2][4], or [Bt][2 + L][4] with the locals') */
-    for (int64_t i = 0; i < Bt; i++)
+    const int64_t Bf = g->sh[0];
+    memcpy(b->g + (size_t)(i0 * (g->bytes / Bf)), r + g->off, (size_t)g->bytes);
+    if (L) memcpy(b->l + (size_t)(i0 * (l->bytes / Bf)), r + l->off, (size_t)l->bytes);
+    const int sv = (int)st->sh[1];   /* (stats [Bf][2][4], or [Bf][2 + L][4] with the locals') */
+    for (int64_t i = 0; i < Bf; i++)
         for (int v = 0; v < 2 + L; v++) {
             float q[4];
-            float *o = v < 2 ? b->gn + 4 * (2 * i + v) : b->ln + 4 * (L * i + v - 2);
+            const int64_t I = i0 + i;
+            float *o = v < 2 ? b->gn + 4 * (2 * I + v) : b->ln + 4 * (L * I + v - 2);
             if (v < sv) memcpy(q, r + st->off + (size_t)((i * sv + v) * 16), 16);
             else if (ls) memcpy(q, r + ls->off + (size_t)((i * L + v - 2) * 16), 16);
-            else { robust(b->l + (L * i + v - 2) * s3, s3, o); continue; }
+            else { robust(b->l + (L * I + v - 2) * s3, s3, o); continue; }
             const double sc = 1.4826 * q[3];
             o[0] = q[0], o[1] = q[1], o[2] = q[2], o[3] = (float)(sc >= 1e-6 ? 1 / sc : 1);
         }
-    memcpy(b->mask, r + m->off, (size_t)m->bytes);
-    for (int64_t i = 0; i < Bt; i++) {
+    memcpy(b->mask + (size_t)(i0 * (m->bytes / Bf)), r + m->off, (size_t)m->bytes);
+    for (int64_t i = 0; i < Bf; i++) {
         float f = 0;
-        if (x && x->bytes == 4 * Bt) memcpy(&f, r + x->off + 4 * i, 4);
-        xres[i] = x && x->bytes == Bt ? r[x->off + i] : f != 0;
+        if (x && x->bytes == 4 * Bf) memcpy(&f, r + x->off + 4 * i, 4);
+        xres[i0 + i] = x && x->bytes == Bf ? r[x->off + i] : f != 0;
     }
-    memcpy(b->zyx, r + uo->off, 12);
-    memcpy(b->ut, r + ut->off, (size_t)ut->bytes);
-    memcpy(b->uw, r + uw->off, (size_t)uw->bytes);
+    if (!i0) memcpy(b->zyx, r + uo->off, 12);
+    memcpy(b->ut + (size_t)(i0 * (ut->bytes / Bf)), r + ut->off, (size_t)ut->bytes);
+    memcpy(b->uw + i0, r + uw->off, (size_t)uw->bytes);
     free(r);
     for (int k = 0; k < 3; k++)
         if (b->zyx[k] < 0 || b->zyx[k] > c->S - 64) b->zyx[k] = b->zyx[k] < 0 ? 0 : (int32_t)(c->S - 64);
-    (void)S3;
     return 0;
 }
 static int cmpstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
@@ -1022,13 +1025,14 @@ static int train(int argc, char **argv)
         if (!js || read_layout(js)) { fprintf(stderr, "megadv train: no layout in %s\n", lp); return 2; }
         free(js);
         const farr *g = fa("globals"), *l = fa("locals"), *st = fa("stats"), *m = fa("masks"), *uo = fa("upoff"), *ut = fa("uptgt"), *uw = fa("upw");
-        if (!g || !st || !m || !uo || !ut || !uw || (c.L && !l) || g->rank != 5 || g->sh[0] != Bt || g->sh[1] != 2 || g->sh[2] != c.S || (c.L && (l->sh[1] != c.L || l->sh[2] != c.s))
-            || m->bytes != Bt * 2 * T || ut->bytes != Bt * U || uw->bytes != 4 * Bt || st->sh[0] != Bt) {
-            fprintf(stderr, "megadv train: %s does not match this run (B %lld = NWC_DEVICES x --batch, gside %lld, lside %lld, nlocal %lld)\n", lp, (long long)Bt,
+        if (!g || !st || !m || !uo || !ut || !uw || (c.L && !l) || g->rank != 5 || Bt % g->sh[0] || g->sh[1] != 2 || g->sh[2] != c.S || (c.L && (l->sh[1] != c.L || l->sh[2] != c.s))
+            || m->bytes != g->sh[0] * 2 * T || ut->bytes != g->sh[0] * U || uw->bytes != 4 * g->sh[0] || st->sh[0] != g->sh[0]) {
+            fprintf(stderr, "megadv train: %s does not match this run (its B must divide %lld = NWC_DEVICES x --batch, gside %lld, lside %lld, nlocal %lld)\n", lp, (long long)Bt,
                     (long long)c.S, (long long)c.s, (long long)c.L);
             return 2;
         }
     }
+    const int64_t Bf = feed ? fa("globals")->sh[0] : Bt;
     sslb d = {0};
     d.g = nt_host_alloc((size_t)(2 * Bt * S3)), d.l = nt_host_alloc((size_t)(c.L * Bt * s3 + 1)), d.mask = nt_host_alloc((size_t)(2 * Bt * T));
     d.ut = nt_host_alloc((size_t)(Bt * U)), d.gn = malloc(sizeof(float) * 4 * (size_t)(2 * Bt)), d.ln = malloc(sizeof(float) * 4 * (size_t)(c.L * Bt + 1));
@@ -1112,10 +1116,11 @@ static int train(int argc, char **argv)
         if (st == 0) mom = 0;   /* (the first step copies the student into the teacher) */
         d.it = (float)(1 / (st < twarm ? temp0 + (temp - temp0) * (double)st / twarm : temp));   /* (teacher temperature: --ttemp0 -> --ttemp over --ttwarm steps) */
         double ls[6] = {0};
-        for (int64_t k = 0; k < K; k++) {
-            if (feed) {
+        int64_t k = 0;
+        for (; k < K; k++) {
+            for (int64_t f = 0; feed && f < Bt / Bf && !TERM; f++) {   /* (Bt / Bf files a micro-batch: the feed's batch need not be the run's) */
                 char fp[1024];
-                if (cycle) snprintf(fp, sizeof fp, "%s/%s", feed, fl[(st * K + k) % nf]);
+                if (cycle) snprintf(fp, sizeof fp, "%s/%s", feed, fl[((st * K + k) * (Bt / Bf) + f) % nf]);
                 else {   /* the oldest file there (names sort in the feed's order); the feed is behind: wait */
                     char **v = nullptr;
                     int n = 0;
@@ -1128,9 +1133,10 @@ static int train(int argc, char **argv)
                     for (int i = 0; i < n; i++) free(v[i]);
                     free(v);
                 }
-                if (read_feed(fp, &d, &c, Bt, xres)) { st_line("error", "\"step\": %lld, \"msg\": \"bad batch %s\"", (long long)st, fp); return 1; }
+                if (read_feed(fp, &d, &c, f * Bf, xres)) { st_line("error", "\"step\": %lld, \"msg\": \"bad batch %s\"", (long long)st, fp); return 1; }
                 if (!cycle) unlink(fp);
             }
+            if (TERM) break;
             rng = 0x9e3779b97f4a7c15ull ^ ((uint64_t)st * 64 + (uint64_t)k) * 0xbf58476d1ce4e5b9ull;
             ibot_rows(&d, &c, Bt, T, xres, &rng);
             for (int j = 0; j < 3 && !feed; j++) d.zyx[j] = (int32_t)(xs(&rng) % (uint64_t)(c.S - 63));
@@ -1151,7 +1157,7 @@ static int train(int argc, char **argv)
             nt_step_end();
             for (int j = 0; j < 6; j++) ls[j] += lv[j] / (double)K;
         }
-        if (TERM && K > 1) break;   /* (a step cut short: not taken, resumed from its start) */
+        if (k < K) break;   /* (a step cut short: not taken, resumed from its start) */
         if (K > 1) {   /* the optimiser and the EMA on the all-reduced mean of the micro-batches' gradients */
             nt_step_begin();
             nt g[1024];
