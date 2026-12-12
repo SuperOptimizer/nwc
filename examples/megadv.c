@@ -562,7 +562,22 @@ typedef struct {   /* one step's host data */
     float *gn, *ln, *w, *uw, it, mom;   /* robust stats [2B][4], [LB][4]; iBOT weights [N]; up-res weights [B]; 1 / temp; EMA */
     int32_t *is, *itk, zyx[3];   /* iBOT gathers [N][480] into the student's and the teacher's patch tokens; the up-res window */
 } sslb;
-typedef struct { nt loss, dino, ibot, kol, rec, up; } ssll;
+typedef struct {
+    nt loss, dino, ibot, kol, rec, up;
+    nt dent, dhit, ient, ihit;   /* teacher-collapse stats: the mean entropy of the teacher's targets; which prototypes are a row's argmax [1][K]; DINO, iBOT */
+} ssll;
+/* the mean entropy of the target rows p [N][K] (each weighted by w [N][1] or not), and 1 for each prototype that is the argmax of a
+   row (of weight > 0) [1][K], 0 else; no gradient. (Not the mean distribution's perplexity: Sinkhorn's targets have equal columns by
+   construction, so it is 1 whatever the teacher does.) */
+static void tstats(nt p, nt w, nt *ent, nt *hit)
+{
+    nt h = nt_neg(nt_sum(nt_mul(p, nt_log(nt_adds(p, 1e-30))), 2, 1));   /* [N][1] */
+    nt sw = w ? nt_adds(nt_sum_all(w), 1e-12) : nt_const((double)nt_dim(p, 0));
+    *ent = nt_div(nt_sum_all(w ? nt_mul(h, w) : h), sw);
+    nt top = nt_cast(nt_eq(p, nt_amax(p, 2, 1)), NT_F32);   /* [N][K] */
+    if (w) top = nt_mul(top, nt_cast(nt_gt(w, nt_const(0)), NT_F32));
+    *hit = nt_amax(top, 1, 1);
+}
 /* the step at one replica's batch B (data parallel: NWC_DEVICES; every per-sample input split by nt_input_split). Views are
    sample-major: global row 2 b + v, local row L b + l, iBOT row (2 b + v) M + j; the iBOT gathers index the replica's own rows */
 static ssll ssl_graph(const sslc *c, const sslb *d)
@@ -594,7 +609,9 @@ static ssll ssl_graph(const sslc *c, const sslb *d)
             }
             o.dino = nt_muls(l, -1.0 / (double)B / (double)(2 + 2 * (c->loc ? L : 0)));
         }
+        if (c->dino) tstats(pc, nullptr, &o.dent, &o.dhit);
         if (c->ibot) {
+            tstats(pp, nt_input_split(NT_F32, 2, (int64_t[]){2 * Bg * c->M, 1}, d->w), &o.ient, &o.ihit);
             nt sp = dhead(rs(nt_gather(rs(e.pt, 1, 2 * B * T * EMB), nt_input_split(NT_I32, 2, (int64_t[]){2 * Bg * c->M, EMB}, d->is)), 2, N, (int64_t)EMB), "ibot_head", 256);
             o.ibot = nt_muls(pce(pp, sp, nt_input_split(NT_F32, 2, (int64_t[]){2 * Bg * c->M, 1}, d->w)), -1.0 / (double)(2 * B));
         }
@@ -784,6 +801,13 @@ static void st_open(const char *name)
     char p[512];
     snprintf(p, sizeof p, "%s/%s.jsonl", d, SRUN);
     SF = fopen(p, "a");
+}
+/* the fraction of the n prototypes last an argmax (ls[j], a step) in the 100 steps to st */
+static double used(const int64_t *ls, int64_t n, int64_t st)
+{
+    int64_t u = 0;
+    for (int64_t j = 0; j < n; j++) u += ls[j] > st - 100;
+    return (double)u / (double)n;
 }
 static void st_line(const char *ev, const char *fmt, ...)
 {
@@ -1161,13 +1185,19 @@ static int train(int argc, char **argv)
     if (feed && cycle && !nf) { fprintf(stderr, "megadv train: no *.bin.zst in %s\n", feed); return 1; }
     double tck = now();
     int64_t st = start;
+    /* teacher collapse: "entropy", the step's mean entropy of the teacher's target rows; "proto_usage", the fraction of the prototypes
+       that were the argmax of a sample's targets in the last 100 steps (DINO: 2 rows a sample, so at most 200 G / KD of them) */
+    float *dmv = calloc((size_t)KD, sizeof *dmv), *imv = calloc((size_t)KI, sizeof *imv);
+    int64_t *dls = malloc((size_t)KD * sizeof *dls), *ils = malloc((size_t)KI * sizeof *ils);
+    for (int64_t j = 0; j < KD; j++) dls[j] = -1000;
+    for (int64_t j = 0; j < KI; j++) ils[j] = -1000;
     for (; st < steps && !TERM; st++) {
         const double t0 = now(), pr = steps > 1 ? (double)st / (double)(steps - 1) : 1;
         o.lr = st < warm ? lr0 * (double)(st + 1) / warm : lr1 + (lr0 - lr1) * 0.5 * (1 + cos(M_PI * (st - warm) / fmax(1, (double)steps - warm)));
         float mom = (float)(mom1 - (mom1 - mom0) * 0.5 * (1 + cos(M_PI * pr)));
         if (st == 0) mom = 0;   /* (the first step copies the student into the teacher) */
         d.it = (float)(1 / (st < twarm ? temp0 + (temp - temp0) * (double)st / twarm : temp));   /* (teacher temperature: --ttemp0 -> --ttemp over --ttwarm steps) */
-        double ls[6] = {0};
+        double ls[6] = {0}, ts[2] = {0};
         nt_mem_info mi = {0};
         int64_t k = 0;
         for (; k < K; k++) {
@@ -1211,17 +1241,24 @@ static int train(int argc, char **argv)
             if (K == 1)
                 for (int i = 0; i < ne; i++) nt_assign(tp[i], nt_add(nt_mul(tp[i], m), nt_mul(nt_detach(sp[i]), nt_adds(nt_neg(m), 1))));
             nt_out(l.loss, lv), nt_out(l.dino, lv + 1), nt_out(l.ibot, lv + 2), nt_out(l.kol, lv + 3), nt_out(l.rec, lv + 4), nt_out(l.up, lv + 5);
+            float te[2] = {0};
+            if (l.dent) nt_out(l.dent, te), nt_out(l.dhit, dmv);
+            if (l.ient) nt_out(l.ient, te + 1), nt_out(l.ihit, imv);
             nt_step_end();
             if (!k) mi = nt_mem_last();   /* (the micro-batch's program: the one that matters) */
             for (int j = 0; j < 6; j++) ls[j] += lv[j] / (double)K;
+            for (int j = 0; j < 2; j++) ts[j] += te[j] / (double)K;
+            if (l.dent) for (int64_t j = 0; j < KD; j++) if (dmv[j] > 0) dls[j] = st;
+            if (l.ient) for (int64_t j = 0; j < KI; j++) if (imv[j] > 0) ils[j] = st;
         }
         if (k < K) break;   /* (a step cut short: not taken, resumed from its start) */
         if (K > 1) opt_prog(&o, acc, ntr, sp, tp, ne, K, mom);   /* the optimiser and the EMA on the all-reduced mean of the micro-batches' gradients */
         const double dt = now() - t0;
         st_line("step", "\"step\": %lld, \"of\": %lld, \"loss\": {\"total\": %.5f, \"dino\": %.5f, \"ibot\": %.5f, \"koleo\": %.5f, \"rec\": %.5f, \"uphr\": %.5f}, "
+                        "\"entropy\": %.5f, \"proto_usage\": %.6f, \"ibot_entropy\": %.5f, \"ibot_proto_usage\": %.6f, "
                         "\"sps\": %.3f, \"mvox_s\": %.2f, \"lr\": %.3g, \"mom\": %.5f, \"gpu_s\": %.3f, \"vram_gb\": %.2f",
-                (long long)st + 1, (long long)steps, ls[0], ls[1], ls[2], ls[3], ls[4], ls[5], (double)G / dt, (double)G * 2 * (double)S3 / dt / 1e6, o.lr, mom, dt,
-                (double)(mi.arena + mi.params) / 1e9);
+                (long long)st + 1, (long long)steps, ls[0], ls[1], ls[2], ls[3], ls[4], ls[5], ts[0], used(dls, KD, st), ts[1], used(ils, KI, st), (double)G / dt,
+                (double)G * 2 * (double)S3 / dt / 1e6, o.lr, mom, dt, (double)(mi.arena + mi.params) / 1e9);
         if (getenv("MEGADV_VERBOSE"))
             fprintf(stderr, "step %lld %.1f ms loss %.4f dino %.4f ibot %.4f koleo %.4f rec %.4f up %.4f lr %.3g\n", (long long)st + 1, dt * 1e3, ls[0], ls[1], ls[2], ls[3],
                     ls[4], ls[5], o.lr);
@@ -1250,6 +1287,7 @@ static int train(int argc, char **argv)
         st_line("ckpt", "\"step\": %lld, \"ckpt\": \"%s\", \"sha256\": \"%s\"", (long long)st, cp, hx);
         if (*prev && strcmp(prev, cp)) unlink(prev);
     }
+    free(dmv), free(imv), free(dls), free(ils);
     st_line("end", "\"step\": %lld, \"of\": %lld, \"msg\": \"%s\"", (long long)st, (long long)steps, TERM ? "stopped (signal)" : "done");
     return 0;
 }

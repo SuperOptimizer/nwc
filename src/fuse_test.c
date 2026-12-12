@@ -435,6 +435,54 @@ static int test_fuse_vstat(void)
 }
 NWC_TEST(fuse_vstat);
 
+/* a reflect padding (3 axes, each a concat of two edge slices around the tensor) of a computed value, into a conv, with its
+   gradient: the concats read the value once at a reflected index (lower.c cat_expr), the same numbers as every piece computed
+   and selected (NWC_CAT_INDEX=0); and a concat of two different tensors beside it */
+static int catx_run(float *out)
+{
+    enum { C = 8, D = 11 };
+    static float x[2 * C * D * D * D];
+    for (int i = 0; i < 2 * C * D * D * D; i++) x[i] = (float)sin(i * 0.31) + 0.2f * (float)cos(i * 0.017);
+    nt W = nt_param("w", 5, (int64_t[]){C, C, 3, 3, 3}), S = nt_param("s", 1, (int64_t[]){C});
+    nt_init_he(W, C * 27, 1), nt_init_uniform(S, 0.5, 1.5, 2);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){2, C, D, D, D}, x);
+    nt h = nt_relu(nt_mul(X, nt_reshape(S, 5, (int64_t[]){1, C, 1, 1, 1})));
+    for (int a = 2; a < 5; a++) {
+        int64_t s0[5] = {0}, e0[5], s1[5] = {0}, e1[5];
+        for (int d = 0; d < 5; d++) e0[d] = e1[d] = nt_dim(h, d);
+        const int64_t n = nt_dim(h, a);
+        s0[a] = 1, e0[a] = 2, s1[a] = n - 2, e1[a] = n - 1;
+        h = nt_concat(3, (nt[]){nt_slice(h, s0, e0), h, nt_slice(h, s1, e1)}, a);
+    }
+    nt y = nt_conv(h, W, nullptr, nullptr, nullptr, 1);
+    nt z = nt_concat(2, (nt[]){y, nt_exp(nt_muls(y, 0.1))}, 1);
+    nt l = nt_mean_all(nt_square(nt_adds(z, -0.3))), g[2];
+    nt_grad(l, 2, (nt[]){W, S}, g);
+    nt_out(l, out), nt_out(g[0], out + 1), nt_out(g[1], out + 1 + C * C * 27);
+    nt_step_end();
+    nt_free_all();
+    return 1 + C * C * 27 + C;
+}
+static int test_fuse_catindex(void)
+{
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    static float a[1 + 8 * 8 * 27 + 8], b[1 + 8 * 8 * 27 + 8];
+    setenv("NWC_CAT_INDEX", "0", 1);
+    nwc_jit_reset();
+    const int n = catx_run(a);
+    unsetenv("NWC_CAT_INDEX");
+    nwc_jit_reset();
+    catx_run(b);
+    nwc_jit_reset();
+    double e = 0, mx = 0;
+    for (int i = 0; i < n; i++) mx = fmax(mx, fabs(a[i]));
+    for (int i = 0; i < n; i++) e = fmax(e, fabs(a[i] - b[i]) / mx);
+    printf("  loss %.6f %.6f, max rel diff %.1e\n", a[0], b[0], e);
+    return e > 1e-5;
+}
+NWC_TEST(fuse_catindex);
+
 /* two branches' data gradients summed (a residual's, a skip's, a group norm's): the later data-gradient conv's epilogue
    adds the other's (lower.c find_epis), the sum not a map of its own; the same gradients as without (NWC_NO_EPI=1) */
 static int gacc_run(int64_t *nk, float *out)
