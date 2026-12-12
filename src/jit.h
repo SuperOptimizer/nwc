@@ -379,6 +379,7 @@ extern int nwc_gemm_bf16_last;   /* lower.c gemm_bf16_store: the last lowering's
 extern int nwc_plan_hf_remaps;   /* hfused kernels whose buffers a plan remapped, since the start (plan.c; tests) */
 void nwc_dev_held(char *buf, size_t n);   /* (jit.c: the device memory held besides the persistent tensors, a line) */
 int64_t nwc_shared_arena_bytes(void);   /* (jit.c: the arena the GPU programs share, its bytes: reused by the next program) */
+int nwc_arena_share(void);   /* (jit.c: the GPU programs share one arena, NWC_MEM_SHARE) */
 void nwc_dev_calib_reset(void);   /* tests: the device's clock and bandwidth measured again (from NWC_CACHE, else the device) */
 extern int nwc_plan_last_bd, nwc_plan_last_rsplit, nwc_plan_last_written;   /* the last plan's recomputed data-gradient convs, block-split reductions, candidates refused as written again (plan.c; tests) */
 void nwc_set_backend(int);

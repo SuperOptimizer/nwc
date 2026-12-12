@@ -11,7 +11,9 @@
    device r mod the device count (NWC_DP_SAMEDEV=1: all on device 0, as with one GPU), peer access enabled between devices
    where cudaDeviceCanAccessPeer says so (NWC_DP_P2P=0: staged anyway). No CUDA graph replay: each replica's kernels are
    launched one by one. Outputs are the mean over the replicas (the loss of the global batch); nt_param_get reads replica 0.
-   The CPU backend runs the replicas one after the other, kernel by kernel, and averages in place. */
+   The CPU backend runs the replicas one after the other, kernel by kernel, and averages in place. On the GPU the programs share
+   their arenas as one-replica programs do (jit.c's shared arena, NWC_MEM_SHARE): replica 0 jit.c's, replica r > 0 a pool of
+   dp.c's on its device, grown to the largest program's; a program run after one grew re-points its bucket tables. */
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -210,6 +212,32 @@ static int staged_mode(void)
 static jxstate *xs_of(dpst *d, jprog *p, int r) { return r ? &d->xs[r] : &p->xs; }
 static int mt_on(void);
 static void mt_init(dpst *d, const jprog *p);
+static void mt_tabs(dpst *d, const jprog *p, int alloc);
+/* replicas 1.. of the GPU programs: one arena each, shared (programs run one after another, each step synchronised at its end) */
+static struct { void *ptr[MAXREP]; size_t bytes; int dev[MAXREP], users; } rpool;
+static int rshare(const jprog *p) { return p->backend == BK_GPU && nwc_arena_share(); }
+static void rpool_get(dpst *d, const jprog *p)
+{
+    if (p->arena_bytes > rpool.bytes) {
+        for (int r = 1; r < MAXREP; r++)
+            if (rpool.ptr[r]) setdev(d, rpool.dev[r]), ck(cudaDeviceSynchronize(), "arena grow"), cudaFree(rpool.ptr[r]), rpool.ptr[r] = nullptr;
+        rpool.bytes = p->arena_bytes;
+    }
+    for (int r = 1; r < d->N; r++) {
+        if (!rpool.ptr[r] && rpool.bytes) setdev(d, d->dev[r]), rpool.dev[r] = d->dev[r], ck(cudaMalloc(&rpool.ptr[r], rpool.bytes), "replica arena");
+        if (rpool.dev[r] != d->dev[r]) nwc_fail("data parallel: replica %d on device %d and %d", r, rpool.dev[r], d->dev[r]);
+        d->arena[r] = rpool.ptr[r];
+    }
+    setdev(d, 0);
+}
+/* the arenas moved (a later program grew a shared one): the step's buffers are made afresh each run, only the bucket tables keep them */
+static void arena_follow(dpst *d, jprog *p)
+{
+    int moved = d->arena[0] != p->arena;
+    d->arena[0] = p->arena;
+    for (int r = 1; r < d->N && rshare(p); r++) moved |= d->arena[r] != rpool.ptr[r], d->arena[r] = rpool.ptr[r];
+    if (moved && d->mt) mt_tabs(d, p, 0);
+}
 static void mt_free(dpst *d);
 static dpst *dp_init(jprog *p)
 {
@@ -251,7 +279,7 @@ static dpst *dp_init(jprog *p)
         if (gpu) {
             setdev(d, d->dev[r]);
             if (!rs[r]) ck(cudaStreamCreateWithFlags(&rs[r], cudaStreamNonBlocking), "stream"), ck(cudaStreamCreateWithFlags(&cs[r], cudaStreamNonBlocking), "stream");
-            if (r && p->arena_bytes) ck(cudaMalloc(&d->arena[r], p->arena_bytes), "replica arena");
+            if (r && p->arena_bytes && !rshare(p)) ck(cudaMalloc(&d->arena[r], p->arena_bytes), "replica arena");
             if (chunk) ck(cudaMalloc((void **)&d->recv[r], chunk * sizeof(float)), "receive buffer");
             d->ost[r] = calloc((size_t)p->nroot + 1, sizeof **d->ost);
             for (int i = 0; i < p->nroot; i++)
@@ -270,6 +298,7 @@ static dpst *dp_init(jprog *p)
             }
         } else if (r && p->arena_bytes && !(d->arena[r] = malloc(p->arena_bytes))) nwc_fail("out of memory (replica arena)");
     }
+    if (rshare(p)) rpool_get(d, p), rpool.users++;
     int all = 1;
     for (int r = 0; r < N && gpu; r++)   /* (both directions) */
         for (int o = 0; o < N; o++) {
@@ -336,7 +365,7 @@ void nwc_dp_free_prog(jprog *p)
     for (int r = 0; r < d->N; r++) {
         if (p->backend == BK_GPU) {
             setdev(d, d->dev[r]);
-            if (r && d->arena[r]) cudaFree(d->arena[r]);
+            if (r && d->arena[r] && !rshare(p)) cudaFree(d->arena[r]);
             if (d->recv[r]) cudaFree(d->recv[r]);
             if (d->stage[r]) cudaFreeHost(d->stage[r]);
             for (int i = 0; d->ost[r] && i < p->nroot; i++)
@@ -345,6 +374,12 @@ void nwc_dp_free_prog(jprog *p)
         } else if (r) free(d->arena[r]);
     }
     setdev(d, 0);
+    if (rshare(p) && !--rpool.users) {
+        for (int r = 1; r < MAXREP; r++)
+            if (rpool.ptr[r]) setdev(d, rpool.dev[r]), cudaFree(rpool.ptr[r]), rpool.ptr[r] = nullptr;
+        rpool.bytes = 0;
+        setdev(d, 0);
+    }
     if (d->hbuf) cudaFreeHost(d->hbuf);
     for (int a = 0; d->hev && a < d->nar; a++) cudaEventDestroy(d->hev[a]);
     free(d->aoff), free(d->hev);
@@ -547,24 +582,10 @@ static void mt_init(dpst *d, const jprog *p)
         if (maxp) ck(cudaMalloc((void **)&d->pk[r], (size_t)maxp * sizeof(float)), "bucket buffer");
         if (d->chunk) ck(cudaMalloc((void **)&d->rv[r], (size_t)(N - 1) * (size_t)d->chunk * sizeof(float)), "receive buffer");
         if (!all) ck(cudaHostAlloc((void **)&d->hb[r], (size_t)maxn * sizeof(float) + 4, cudaHostAllocPortable), "staging buffer");
-        for (int b = 0; b < nb; b++) {
+        for (int b = 0; b < nb; b++)
             for (int k = 0; k < NEV; k++) ck(cudaEventCreateWithFlags(bev(d, b, k, r), cudaEventDisableTiming), "event");
-            struct dpbk *c = &d->bk[b];
-            if (!c->packed) continue;
-            const int m = c->a1 - c->a0;
-            long long *t = malloc((size_t)m * 3 * sizeof *t), off = 0;
-            for (int a = c->a0; a < c->a1; a++) {
-                const jslot *q = &p->slot[p->k[d->ar[a]].out];
-                const int j = a - c->a0;
-                t[3 * j] = (long long)(size_t)((char *)d->arena[r] + q->off), t[3 * j + 1] = off, t[3 * j + 2] = q->numel;
-                off += q->numel;
-            }
-            ck(cudaMalloc((void **)&c->tab[r], (size_t)m * 3 * sizeof *t), "bucket table");
-            ck(cudaMemcpy(c->tab[r], t, (size_t)m * 3 * sizeof *t, cudaMemcpyHostToDevice), "bucket table");
-            free(t);
-        }
     }
-    setdev(d, 0);
+    mt_tabs(d, p, 1);
     d->hst = !all;
     if (dprof) dps.direct = all;
     pthread_mutex_init(&d->mu, nullptr), pthread_cond_init(&d->cv, nullptr);
@@ -576,6 +597,29 @@ static void mt_init(dpst *d, const jprog *p)
     if (getenv("NWC_DP_VERBOSE")) {
         fprintf(stderr, "nwc dp: %d all-reduces in %d buckets (largest %.1f MB), %s\n", d->nar, nb, (double)maxn * 4e-6, all ? "peer to peer" : "staged through host memory");
     }
+}
+/* each packed bucket's table on each replica: its gradients' addresses in the replica's arena (alloc: made, else rewritten) */
+static void mt_tabs(dpst *d, const jprog *p, int alloc)
+{
+    for (int r = 0; r < d->N; r++) {
+        setdev(d, d->dev[r]);
+        for (int b = 0; b < d->nb; b++) {
+            struct dpbk *c = &d->bk[b];
+            if (!c->packed) continue;
+            const int m = c->a1 - c->a0;
+            long long *t = malloc((size_t)m * 3 * sizeof *t), off = 0;
+            for (int a = c->a0; a < c->a1; a++) {
+                const jslot *q = &p->slot[p->k[d->ar[a]].out];
+                const int j = a - c->a0;
+                t[3 * j] = (long long)(size_t)((char *)d->arena[r] + q->off), t[3 * j + 1] = off, t[3 * j + 2] = q->numel;
+                off += q->numel;
+            }
+            if (alloc) ck(cudaMalloc((void **)&c->tab[r], (size_t)m * 3 * sizeof *t), "bucket table");
+            ck(cudaMemcpy(c->tab[r], t, (size_t)m * 3 * sizeof *t, cudaMemcpyHostToDevice), "bucket table");
+            free(t);
+        }
+    }
+    setdev(d, 0);
 }
 static void mt_free(dpst *d)
 {
@@ -765,6 +809,7 @@ void nwc_dp_run(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_no
         if (p->root[i].kind == 2) nwc_fail("nt_read in a data parallel step");
     if (p->dp && ((dpst *)p->dp)->staged != staged_mode()) nwc_dp_free_prog(p);
     dpst *d = p->dp ? p->dp : (p->dp = dp_init(p));
+    if (gpu) arena_follow(d, p);
     const int N = d->N;
     if (p->nxf && gpu && !d->mt) nwc_fail("a data parallel step planned with host offload: only with NWC_DP_ALGO=bucket, on one node");
     curdev = 0;

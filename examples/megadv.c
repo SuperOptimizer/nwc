@@ -793,8 +793,9 @@ static int ssl(int argc, char **argv)
 
 /* ---- the SSL training loop (mega M3): megadv train ----
    A global batch of G samples a step: k = G / (NWC_DEVICES B) micro-batches, each B a replica (nt_input_split), their
-   gradients kept per replica (nt_grad_reduce(0)) and summed into accumulators, all-reduced once (nt_allreduce) for the
-   optimiser and the teacher's EMA. The same G on fewer GPUs is more micro-batches: an elastic resume. Schedules (lr: linear
+   gradients kept per replica (nt_grad_reduce(0)) and summed into accumulators; the last micro-batch's program all-reduces
+   (nt_allreduce) each sum with its own gradient as that is done, overlapped with the rest of its backward pass, and takes the
+   optimiser step and the teacher's EMA (MEGADV_OPT_APART=1: all-reduced in a program of their own after the micro-batches'). The same G on fewer GPUs is more micro-batches: an elastic resume. Schedules (lr: linear
    warm-up then cosine to --min-lr; EMA momentum: cosine --mom0 -> --mom1; teacher temperature: linear --ttemp0 -> --ttemp over
    --ttwarm steps) run on global steps.
    Batches: --feed DIR, aab4's feed: a zstd frame a micro-batch (*.bin.zst; sNNNNNNN.kK.bin.zst), Bt = NWC_DEVICES B samples
@@ -1187,7 +1188,7 @@ static int train(int argc, char **argv)
     }
     nt_opt o = {0};
     nt_opt_init(&o, NT_ADAMW, ntr, trp), o.lr = lr0, o.wd = 0.04;
-    if (K > 1) {   /* (the optimiser's program compiled first, at lr 0 and momentum 1 on zero sums, which leaves every tensor as it is: under
+    if (K > 1 && getenv("MEGADV_OPT_APART")) {   /* (the optimiser's program compiled first, at lr 0 and momentum 1 on zero sums, which leaves every tensor as it is: under
                       data parallel each program holds an arena of its own, and the micro-batches' then plans around this one's) */
         o.lr = 0;
         opt_prog(&o, acc, ntr, sp, tp, ne, K, 1.0f);
@@ -1293,12 +1294,18 @@ static int train(int argc, char **argv)
             nt_step_begin();
             ssll l = ssl_graph(&c, &d);
             nt g[1024];
+            const int last = K > 1 && k == K - 1 && !getenv("MEGADV_OPT_APART");
             nt_grad_reduce(K == 1);
             nt_grad(l.loss, ntr, trp, g);
             nt_grad_reduce(1);
             if (K == 1) {
                 nt_opt_step(&o, g);
                 if (l.bc) nt_assign(CTR, nt_add(nt_muls(CTR, 0.9), nt_muls(l.bc, 0.1)));
+            } else if (last) {   /* (the last micro-batch's program: its gradients plus the others' sums all-reduced as each is
+                                    done, under the rest of the backward pass, then the optimiser, the EMA and the center) */
+                for (int i = 0; i < ntr; i++) g[i] = nt_muls(nt_allreduce(nt_add(acc[i], g[i])), 1.0 / (double)K);
+                nt_opt_step(&o, g);
+                if (l.bc) nt_assign(CTR, nt_add(nt_muls(CTR, 0.9), nt_muls(nt_add(CACC, l.bc), 0.1 / (double)K)));
             } else {   /* (one program for every micro-batch: the first's keep 0 starts the sums afresh) */
                 static float keep;
                 keep = k ? 1.0f : 0.0f;
@@ -1307,7 +1314,7 @@ static int train(int argc, char **argv)
                 if (l.bc) nt_assign(CACC, nt_add(nt_mul(CACC, rs(kp, 2, 1, 1)), l.bc));
             }
             nt m = nt_input(NT_F32, 1, (int64_t[]){1}, &mom);
-            if (K == 1)
+            if (K == 1 || last)
                 for (int i = 0; i < ne; i++) nt_assign(tp[i], nt_add(nt_mul(tp[i], m), nt_mul(nt_detach(sp[i]), nt_adds(nt_neg(m), 1))));
             nt_out(l.loss, lv), nt_out(l.dino, lv + 1), nt_out(l.ibot, lv + 2), nt_out(l.kol, lv + 3), nt_out(l.rec, lv + 4), nt_out(l.up, lv + 5);
             float te[2] = {0};
@@ -1321,7 +1328,7 @@ static int train(int argc, char **argv)
             if (l.ient) for (int64_t j = 0; j < KI; j++) if (imv[j] > 0) ils[j] = st;
         }
         if (k < K) break;   /* (a step cut short: not taken, resumed from its start) */
-        if (K > 1) opt_prog(&o, acc, ntr, sp, tp, ne, K, mom);   /* the optimiser and the EMA on the all-reduced mean of the micro-batches' gradients */
+        if (K > 1 && getenv("MEGADV_OPT_APART")) opt_prog(&o, acc, ntr, sp, tp, ne, K, mom);   /* (the optimiser and the EMA a program of their own, after the micro-batches') */
         const double dt = now() - t0;
         st_line("step", "\"step\": %lld, \"of\": %lld, \"loss\": {\"total\": %.5f, \"dino\": %.5f, \"ibot\": %.5f, \"koleo\": %.5f, \"rec\": %.5f, \"uphr\": %.5f}, "
                         "\"entropy\": %.5f, \"proto_usage\": %.6f, \"ibot_entropy\": %.5f, \"ibot_proto_usage\": %.6f, "
