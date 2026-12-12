@@ -1901,8 +1901,11 @@ static char *kc_rename(const char *body, const char *name, const char *rep)
             memcpy(out + o, rep, rl), o += rl, i += nl;
             continue;
         }
-        if (o + 2 > cap) out = realloc(out, cap = 2 * cap);
-        out[o++] = body[i++];
+        /* (up to the next place name's first byte is, at once) */
+        const char *nx = memchr(body + i + 1, name[0], bl - i - 1);
+        const size_t j = nx ? (size_t)(nx - body) : bl;
+        if (o + (j - i) + 1 > cap) out = realloc(out, cap = 2 * cap + (j - i));
+        memcpy(out + o, body + i, j - i), o += j - i, i = j;
     }
     out[o] = 0;
     return out;
@@ -1938,7 +1941,14 @@ char *nwc_kc_ids(const char *s)
                 }
                 if (map[pi][v] < 0) map[pi][v] = nm[pi]++;
                 if (o + 24 > cp) out = realloc(out, cp = 2 * cp + 24);
-                o += (size_t)sprintf(out + o, "%c%d", c, map[pi][v]);
+                {   /* c and the number, as "%c%d" (sprintf was a tenth of a warm build's host time) */
+                    char d[12];
+                    int nd = 0;
+                    unsigned x = (unsigned)map[pi][v];
+                    do d[nd++] = (char)('0' + x % 10), x /= 10; while (x);
+                    out[o++] = c;
+                    while (nd) out[o++] = d[--nd];
+                }
                 i = j;
                 continue;
             }
