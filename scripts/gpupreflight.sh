@@ -3,8 +3,8 @@
 # to take a new CUDA job? (2026-12-11: after 869 Xid 13 errors on gpu0 the card stopped completing work, and the next CUDA start
 # spun in UVM holding the lock every other CUDA process then waited on; the desk needed a reboot.)
 # Refused when, in the last PREFLIGHT_WINDOW seconds (1800), the kernel log has an NVRM Xid line for one of the GPUs (by index,
-# nvidia-smi's order; default CUDA_VISIBLE_DEVICES, else all) or any hung-task report; or a process in D state has an NVIDIA
-# device open; or nvidia-smi does not answer in 30 s. A kernel log this host does not let us read (a container) is not a refusal:
+# nvidia-smi's order; default CUDA_VISIBLE_DEVICES, else all) or any hung-task report; or a process held in D state (over 10 s) has an
+# NVIDIA device open; or nvidia-smi does not answer in 30 s. A kernel log this host does not let us read (a container) is not a refusal:
 # the other checks still run.
 # Prints "preflight: clear" (exit 0), or "preflight: refused: REASON" (exit 3). Also "xid GPU N" lines: Xid counts per GPU since
 # boot, for the dashboard.
@@ -28,8 +28,9 @@ for g in $gpus; do
 done
 n=$(echo "$recent" | grep -c "blocked for more than")
 [ "$n" -eq 0 ] || refuse "$n hung-task reports in the last $((W / 60)) min: $(echo "$recent" | grep "blocked for more than" | tail -1 | cut -c1-160)"
-for p in $(ps -eo pid=,stat= | awk '$2 ~ /^D/ { print $1 }'); do
-    ls -l /proc/$p/fd 2>/dev/null | grep -q /dev/nvidia &&
-        refuse "pid $p is in D state with an NVIDIA device open: $(ps -o args= -p $p | cut -c1-120)"
-done
+# (D state for a moment is ordinary - disk I/O, a context torn down at exit: only one held over 10 s counts. Sampled 6 times)
+dn() { for p in $(ps -eo pid=,stat= | awk '$2 ~ /^D/ { print $1 }'); do ls -l /proc/$p/fd 2>/dev/null | grep -q /dev/nvidia && echo $p; done; }
+d=$(dn)
+for i in 1 2 3 4 5; do [ -n "$d" ] || break; sleep 2; n=$(dn); d=$(for p in $d; do echo "$n" | grep -qx "$p" && echo $p; done); done
+for p in $d; do refuse "pid $p held in D state over 10 s with an NVIDIA device open: $(ps -o args= -p $p | cut -c1-120)"; done
 echo "preflight: clear"
