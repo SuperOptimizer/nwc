@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <zstd.h>
 #include "nt.h"
 
 enum { EMB = 480, NHEAD = 10, HD = 48, MLPH = 3456, DEPTH = 10, NPRE = 5 };
@@ -641,6 +642,59 @@ static ssll ssl_graph(const sslc *c, const sslb *d)
     o.loss = nt_add(nt_add(nt_add(o.dino, o.ibot), nt_add(nt_muls(o.kol, 0.1), o.rec)), o.up);
     return o;
 }
+/* --data DIR: real views, mega tools/sslbatches.py's B 1 batches DIR/b%05d.bin.zst (layout.json: globals u8 [1][2][192^3] at 0,
+   stats, locals u8 [1][4][96^3] at 14155808, masks u8 [1][2][T] at 17694752, xres, upoff i32 [1][3] at 17722401, uptgt u8 [1][256^3]
+   at 17722413, upw f32 at 34499629; 34499633 bytes), batch it % n each step. The robust statistics are computed here as for the
+   synthetic views; the iBOT rows are the first M of each view's masked tokens in a seeded random order (fewer: the rest weight 0) */
+static int feed(const char *dir, int it, const sslc *c, sslb *b, uint64_t *rng)
+{
+    enum { NB = 34499633, OG = 0, OL = 14155808, OM = 17694752, OU = 17722401, OT = 17722413, OW = 34499629 };
+    static uint8_t *raw, *buf;
+    static int nfile = -1;
+    char p[1024];
+    if (nfile < 0) {
+        for (nfile = 0;; nfile++) {
+            snprintf(p, sizeof p, "%s/b%05d.bin.zst", dir, nfile);
+            FILE *f = fopen(p, "rb");
+            if (!f) break;
+            fclose(f);
+        }
+        if (!nfile) return fprintf(stderr, "megadv ssl: no %s/b00000.bin.zst\n", dir), -1;
+        buf = malloc(NB), raw = malloc(64u << 20);
+        fprintf(stderr, "megadv ssl: %d real batches in %s\n", nfile, dir);
+    }
+    if (c->B != 1 || c->S != 192 || c->s != 96 || c->L != 4) return fprintf(stderr, "megadv ssl --data: B 1, 192^3 globals, 4 96^3 locals\n"), -1;
+    snprintf(p, sizeof p, "%s/b%05d.bin.zst", dir, it % nfile);
+    FILE *f = fopen(p, "rb");
+    if (!f) return fprintf(stderr, "megadv ssl: cannot open %s\n", p), -1;
+    const size_t nr = fread(raw, 1, 64u << 20, f);
+    fclose(f);
+    const size_t nd = ZSTD_decompress(buf, NB, raw, nr);
+    if (ZSTD_isError(nd) || nd != NB) return fprintf(stderr, "megadv ssl: %s: not %d bytes of zstd\n", p, NB), -1;
+    const int64_t S = c->S, n = S * S * S, ln = c->s * c->s * c->s, G = S / 8, T = G * G * G;
+    memcpy(b->g, buf + OG, (size_t)(2 * n)), memcpy(b->l, buf + OL, (size_t)(4 * ln)), memcpy(b->mask, buf + OM, (size_t)(2 * T));
+    for (int64_t i = 0; i < 2; i++) robust(b->g + i * n, n, b->gn + 4 * i);
+    for (int64_t i = 0; i < 4; i++) robust(b->l + i * ln, ln, b->ln + 4 * i);
+    int32_t uo[3];
+    memcpy(uo, buf + OU, sizeof uo), memcpy(b->ut, buf + OT, (size_t)256 * 256 * 256), memcpy(&b->uw[0], buf + OW, sizeof(float));
+    for (int k = 0; k < 3; k++) b->zyx[k] = uo[k] < 0 ? 0 : uo[k] > S - 64 ? (int32_t)(S - 64) : uo[k];
+    int64_t *ord = malloc(sizeof *ord * (size_t)T);
+    for (int64_t v = 0; v < 2; v++) {
+        int64_t m = 0;
+        for (int64_t t = 0; t < T; t++)
+            if (b->mask[v * T + t]) ord[m++] = t;
+        for (int64_t k = m - 1; k > 0; k--) { const int64_t j = (int64_t)(xs(rng) % (uint64_t)(k + 1)), x = ord[k]; ord[k] = ord[j], ord[j] = x; }
+        const int64_t u = m < c->M ? m : c->M;
+        for (int64_t j = 0; j < c->M; j++) {
+            const int64_t t = j < u ? ord[j] : 0, row = v * c->M + j;
+            for (int64_t e = 0; e < EMB; e++)
+                b->is[row * EMB + e] = (int32_t)((v * T + t) * EMB + e), b->itk[row * EMB + e] = (int32_t)(((1 - v) * T + t) * EMB + e);
+            b->w[row] = j < u ? 1.0f / (float)u : 0.0f;
+        }
+    }
+    free(ord);
+    return 0;
+}
 static int ssl(int argc, char **argv)
 {
     const char *ckpt = argv[2];
@@ -649,7 +703,7 @@ static int ssl(int argc, char **argv)
     int64_t cap = 4096;   /* (--icap N: at most N masked tokens a step, the iBOT loss on a random subset of them; 0: all) */
     int steps = 6, warm = 2;
     STATS = getenv("MEGADV_STATS") && strcmp(getenv("MEGADV_STATS"), "0");
-    const char *tr = "full";
+    const char *tr = "full", *data = nullptr;
     for (int i = 3; i + 1 < argc; i++) {
         if (!strcmp(argv[i], "--batch")) c.B = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--gside")) c.S = atoll(argv[++i]);
@@ -659,6 +713,7 @@ static int ssl(int argc, char **argv)
         else if (!strcmp(argv[i], "--icap")) cap = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--dproto")) KD = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--iproto")) KI = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--data")) data = argv[++i];
         else if (!strcmp(argv[i], "--train")) tr = argv[++i];
         else if (!strcmp(argv[i], "--steps")) steps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--warm")) warm = atoi(argv[++i]);
@@ -745,6 +800,7 @@ static int ssl(int argc, char **argv)
         sslb *b = &d[it & 1];
         b->mom = it ? 0.994f : 0;   /* (the first step copies the student into the teacher) */
         for (int k = 0; k < 3; k++) b->zyx[k] = (int32_t)(RNG() % (uint64_t)(S - 63));
+        if (data && feed(data, it, &c, b, &r)) return 1;
         nt_step_begin();
         ssll l = ssl_graph(&c, b);
         nt g[1024];
@@ -790,6 +846,6 @@ int main(int argc, char **argv)
     if (argc >= 3 && !strcmp(argv[1], "bench")) return bench(argc, argv);
     if (argc >= 3 && !strcmp(argv[1], "ssl")) return ssl(argc, argv);
     fprintf(stderr, "usage: megadv ref CKPT DIR | bench CKPT|none [--side S] [--batch B] [--train frozen|last4|full|infer] [--uphr] [--steps N] [--warm N]\n"
-                    "       megadv ssl CKPT|none [--batch B] [--gside S] [--lside s] [--nlocal L] [--mask R] [--train full|last6|last4] [--off TERMS] [--steps N] [--warm N]\n");
+                    "       megadv ssl CKPT|none [--batch B] [--gside S] [--lside s] [--nlocal L] [--mask R] [--train full|last6|last4] [--off TERMS] [--steps N] [--warm N] [--data DIR]\n");
     return 2;
 }
