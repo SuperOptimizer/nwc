@@ -153,11 +153,12 @@ GPU's name, compiled kernels on the arch. 2:4 sparse weights (`mma.sp`, bf16) an
   passing is cached per graph key. RTX PRO 4500, train steps: ufsm_tiny 48.4 -> 39.8 ms, wind96 120.1 -> 103.1, ultra
   87.2 -> 76.0 (fp8 chosen everywhere, loss within 0.002 of f32). [Details](docs/internals.md).
 - **Step replay**: from the second run a step is one CUDA graph launch (`NWC_GRAPH=0` off; `NWC_HOSTTIME=1` shows host time).
-- **Data parallel** (`src/dp.c`, `NWC_DEVICES=n`): n replicas of the step, one per GPU, the batch split by `nt_input_split`;
-  parameter gradients are averaged by a ring all-reduce (peer copies, or staged through pinned host memory where the GPUs
-  have no peer access) on a communication stream that overlaps the rest of the backward pass, then every replica takes the
-  same optimiser step. 2x RTX 5060 Ti (no peer access): twice the samples a step at 1.94-1.97x throughput (ufsm_tiny,
-  ultra, wind96), 85-100% of the all-reduce hidden; tinyconv is launch bound (no graph replay with replicas). Details:
+- **Data parallel** (`src/dp.c`, `NWC_DEVICES=n`): n replicas of the step, one per GPU, each launched by a host thread of its
+  own, the batch split by `nt_input_split`; parameter gradients are averaged in buckets (a pull reduce-scatter and all-gather,
+  peer to peer or staged through pinned host memory: GeForce cards have no peer access) on communication streams that overlap
+  the rest of the backward pass, then every replica takes the same optimiser step. Host offload works inside the replicas.
+  vast 4x RTX 5090: megadv ssl (mega's full DINOVOL step, B1 a GPU) at 3.97x one GPU, ink3d 256^3 at 3.88x, the 568 MB
+  all-reduce in 74 ms against the old per-gradient ring's 475. Details:
   [docs/internals.md](docs/internals.md#data-parallel-nwc_devices).
 - **Profile**: `NWC_PROFILE=1` times every kernel and prints, per kernel, DRAM bytes, MACs, and its roofline floor
   (max of bytes / bandwidth and MACs / tensor rate) and measured / floor. Clock and bandwidth are measured once per
@@ -303,9 +304,11 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_INF_MAT=n` | inference graphs: a direct conv of n or more out channels (default 32) reads its operand from a buffer an elementwise kernel writes (0: staged) |
 | `NWC_PEAK_CLOCK_MHZ`, `NWC_PEAK_GBS` | override the measured clock / bandwidth |
 | `NWC_DEVICES=n` | data-parallel replicas (default 1), replica r on GPU r mod the device count |
+| `NWC_DP_ALGO` | data parallel all-reduce: `bucket` (default: bucketed, a host thread per replica) or `ring` (per gradient, one thread) |
+| `NWC_DP_BUCKET_MB` | data parallel: the largest bucket of gradients all-reduced at once (32) |
 | `NWC_DP_P2P=0` | replicas' copies staged through host memory even where peer access works |
 | `NWC_DP_SAMEDEV=1` | every replica on GPU 0 (tests) |
-| `NWC_DP_PROFILE=1` | data parallel: device time, all-reduce time and the compute stall it causes, at exit |
+| `NWC_DP_PROFILE=1` | data parallel: device time, all-reduce time and the compute stall it causes, at exit (`NWC_DP_VERBOSE=1`: the buckets) |
 | `NWC_VRAM` | device-memory budget for planning and tiled inference, e.g. `6G` (`0`: none); unset: the GPU's free memory less `NWC_VRAM_RESERVE` |
 | `NWC_VRAM_RESERVE` | GPU memory the automatic budget leaves out of the plan (context, modules, graphs, tuner scratch; default max(512 MB, 4% of the device)) |
 | `NWC_PLAN` | `recompute`, `offload` or `compress`: allow one remedy only |

@@ -1,16 +1,18 @@
 /* Data parallel training over replicas (NWC_DEVICES=n, nt_set_devices): the step is built at the batch of one replica
    (nt_input_split gives each replica its rows of the global batch); nt_grad wraps each parameter's gradient in an all-reduce
    (OP_ALLREDUCE, the mean over the replicas), which lowers to a copy kernel placed right after the gradient's last kernel.
-   The program runs once per replica, each on its own stream, arena, inputs and copies of the parameters; at a copy kernel the
-   replicas' buffers are reduced in place by a ring (reduce-scatter, then all-gather, of n chunks: copies and an add kernel
-   on a communication stream per replica; the copies peer to peer where the devices allow it, else staged through pinned host
-   memory), while the replicas' streams go on with the backward pass; a replica's
-   stream waits for a reduction only before the first kernel reading it (the optimiser). Every replica then takes the same
-   optimiser step on the same reduced bytes, so their parameters stay equal. Replica r runs on device r mod the device count
-   (NWC_DP_SAMEDEV=1: all on device 0, as with one GPU), peer access enabled between devices where cudaDeviceCanAccessPeer
-   says so (NWC_DP_P2P=0: staged anyway). No CUDA graph replay: each replica's kernels are launched one by one. Outputs are the mean over the
-   replicas (the loss of the global batch); nt_param_get reads replica 0. The CPU backend runs the replicas one after the
-   other, kernel by kernel, and averages in place. */
+   The program runs once per replica, each on its own stream, arena, inputs, copies of the parameters and offload state.
+   On the GPU (one node) the gradients are all-reduced by buckets, each replica's kernels launched by a thread of its own (mt_*
+   below); NWC_DP_ALGO=ring (and the multi-node path) reduces each gradient at its copy kernel by a ring (reduce-scatter, then
+   all-gather, of n chunks: copies and an add kernel on a communication stream per replica, from this thread). Copies go peer to
+   peer where the devices allow it, else staged through pinned host memory, while the replicas' streams go on with the
+   backward pass; a replica's stream waits for a reduction only before the first kernel reading it (the optimiser). Every
+   replica then takes the same optimiser step on the same reduced bytes, so their parameters stay equal. Replica r runs on
+   device r mod the device count (NWC_DP_SAMEDEV=1: all on device 0, as with one GPU), peer access enabled between devices
+   where cudaDeviceCanAccessPeer says so (NWC_DP_P2P=0: staged anyway). No CUDA graph replay: each replica's kernels are
+   launched one by one. Outputs are the mean over the replicas (the loss of the global batch); nt_param_get reads replica 0.
+   The CPU backend runs the replicas one after the other, kernel by kernel, and averages in place. */
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +54,8 @@ nt nwc_allreduce(nt g)
     return t;
 }
 
+nt nt_allreduce(nt x) { return nwc_allreduce(x); }   /* (one replica: x, unless multi-node) */
+
 nt nt_input_split(nt_dtype dt, int rank, const int64_t *shape, const void *data)
 {
     const int n = nt_devices();
@@ -82,7 +86,7 @@ void nwc_dp_free_node(nt_node *t)
 }
 
 /* ---- a program's replicas ---- */
-typedef struct {
+typedef struct dpst_ {
     int N, multi;              /* replicas; more than one device */
     int dev[MAXREP];
     void *arena[MAXREP];       /* [0]: the program's own */
@@ -100,7 +104,34 @@ typedef struct {
     int64_t *aoff;             /* all-reduce a's floats in hbuf */
     float *hbuf;               /* GPU: pinned, the gradients downloaded for the network and its results */
     cudaEvent_t *hev;          /* GPU: all-reduce a's download done */
+    /* the bucketed all-reduce on host threads (GPU, one node; dp_mt): */
+    int mt;
+    int hst;                   /* the buckets staged through host memory (no peer access between some two replicas) */
+    struct dpmt { struct dpst_ *d; int r; } arg[MAXREP];
+    int nb;                    /* buckets */
+    struct dpbk *bk;
+    int *bst, *bls;            /* per kernel (and nk), the buckets whose results it is the first to read */
+    int *blast;                /* per kernel, the bucket it completes (-1: none) */
+    int64_t chunk;             /* floats: the largest chunk of a bucket (its n / N rounded up) */
+    float *pk[MAXREP];         /* device: the packed bucket */
+    float *rv[MAXREP];         /* device: N - 1 chunks received for the reduce-scatter */
+    float *hb[MAXREP];         /* pinned host: replica r's bucket, staged (no peer access) */
+    cudaEvent_t *bev;          /* [nb][5][N]: ready (its gradients done on the compute stream), up, reduced, gathered, done */
+    pthread_t th[MAXREP];
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int gen, quit, fin, ndone, ready[MAXREP];
+    jxstate xs[MAXREP];        /* host offload (the plan's transfers): replicas 1.. (replica 0's is the program's own) */
+    void ***B;                 /* the step's buffers, per replica (for the threads) */
+    const jprog *p;
+    int tp;
 } dpst;
+struct dpbk {
+    int a0, a1;                /* its all-reduces */
+    int64_t n;                 /* floats */
+    int packed;                /* more than one: packed into pk (else reduced in place) */
+    long long *tab[MAXREP];    /* device, packed: per member {address, offset, floats} */
+};
 
 /* NWC_DP_PROFILE=1: on replica 0, the device time of a step, the time its communication stream spends in all-reduces (the
    waits for the other replicas included) and the time its compute stream stalls waiting for them (the part not overlapped
@@ -126,7 +157,16 @@ static void dp_report(void)
             dps.ndev < 2 ? "one device" : dps.direct ? "peer access" : "staged through host memory", dps.steps, dps.dev / n, dps.mb / n,
             dps.ar / n, dps.stall / n, dps.ar > 0 ? 100.0 * (1 - dps.stall / dps.ar) : 0.0);
 }
+static int tmark_(cudaStream_t s);
+static pthread_mutex_t tmu = PTHREAD_MUTEX_INITIALIZER;   /* (tmark, tspan: the comm thread and replica 0's) */
 static int tmark(cudaStream_t s)   /* a timing event (device 0's streams) */
+{
+    pthread_mutex_lock(&tmu);
+    const int r = tmark_(s);
+    pthread_mutex_unlock(&tmu);
+    return r;
+}
+static int tmark_(cudaStream_t s)
 {
     if (ntev == (int)(sizeof tev / sizeof *tev)) return -1;
     if (!tev[ntev]) ck(cudaEventCreate(&tev[ntev]), "event");
@@ -135,7 +175,9 @@ static int tmark(cudaStream_t s)   /* a timing event (device 0's streams) */
 }
 static void tspan(int a, int b, int what)
 {
+    pthread_mutex_lock(&tmu);
     if (a >= 0 && b >= 0 && ntp < (int)(sizeof tpair / sizeof *tpair)) tpair[ntp].a = a, tpair[ntp].b = b, tpair[ntp++].what = what;
+    pthread_mutex_unlock(&tmu);
 }
 
 static void setdev(const dpst *d, int dev)
@@ -165,6 +207,10 @@ static int staged_mode(void)
     return e && !strcmp(e, "0");
 }
 
+static jxstate *xs_of(dpst *d, jprog *p, int r) { return r ? &d->xs[r] : &p->xs; }
+static int mt_on(void);
+static void mt_init(dpst *d, const jprog *p);
+static void mt_free(dpst *d);
 static dpst *dp_init(jprog *p)
 {
     dpst *d = calloc(1, sizeof *d);
@@ -255,11 +301,28 @@ static dpst *dp_init(jprog *p)
             "extern \"C\" __global__ void __launch_bounds__(256) nwc_ar_add(float *d, const float *s, long long n, float sc) {\n"
             "    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x)\n"
             "        d[i] = (d[i] + s[i]) * sc;\n"
+            "}\n"
+            /* (the reduce-scatter's sum of chunk r: the N replicas' values in replica order, r's own in d, the others' N - 1 in s at a
+               stride; times sc) */
+            "extern \"C\" __global__ void __launch_bounds__(256) nwc_ar_sum(float *d, const float *s, long long n, long long st, int N, int r, float sc) {\n"
+            "    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x) {\n"
+            "        float a = 0.0f;\n"
+            "        for (int k = 0; k < N; k++) a += k == r ? d[i] : s[(k < r ? k : k - 1) * st + i];\n"
+            "        d[i] = a * sc;\n"
+            "    }\n"
+            "}\n"
+            /* (a bucket's gradients into its packed buffer (u 0) or back (u 1): member blockIdx.y, {address, offset, floats}) */
+            "extern \"C\" __global__ void __launch_bounds__(256) nwc_ar_pack(float *b, const long long *t, int u) {\n"
+            "    float *g = (float *)t[3 * blockIdx.y], *q = b + t[3 * blockIdx.y + 1];\n"
+            "    const long long n = t[3 * blockIdx.y + 2];\n"
+            "    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x)\n"
+            "        if (u) g[i] = q[i]; else q[i] = g[i];\n"
             "}\n";
         char *s = strdup(src);
         armod = nwc_cu_module(s);
         free(s);
     }
+    if (gpu && N > 1 && d->nar && !d->net && mt_on()) mt_init(d, p);
     return d;
 }
 
@@ -267,6 +330,9 @@ void nwc_dp_free_prog(jprog *p)
 {
     dpst *d = p->dp;
     if (!d) return;
+    if (d->mt) mt_free(d);
+    for (int r = 1; r < d->N; r++)
+        if (d->xs[r].xhost || d->xs[r].xev) setdev(d, d->dev[r]), nwc_plan_xstate_free(p, &d->xs[r]);
     for (int r = 0; r < d->N; r++) {
         if (p->backend == BK_GPU) {
             setdev(d, d->dev[r]);
@@ -392,6 +458,299 @@ static void ar_gpu(dpst *d, const jprog *p, int a, void **const *B)
     if (dprof) setdev(d, d->dev[0]), tspan(d->t0, tmark(cs[0]), 1), dps.mb += (double)n * 4e-6 * (dps.runs >= 3);
 }
 
+
+/* ---- the bucketed all-reduce, on a host thread per replica (GPU, one node: NWC_DP_ALGO unset or "bucket") ----
+   The all-reduced gradients, in the order their copy kernels run, are grouped into buckets of up to NWC_DP_BUCKET_MB (32) MB:
+   a bucket closes before a gradient whose copy kernel comes at or after the first reader of one already in it, and a gradient
+   that is not a float arena buffer, or as large as a bucket, is a bucket of its own (reduced in place; the others are packed
+   into a buffer of the replica's). Replica r's host thread launches its kernels and, after the last copy kernel of a bucket,
+   records the bucket "ready" on its compute stream; the caller's thread (the communication thread) takes the buckets in order,
+   once every replica has it ready, and enqueues its all-reduce on the replicas' communication streams:
+     pack (or nothing) -> staged: the bucket down to the replica's pinned host buffer -> "up";
+     reduce-scatter: replica r pulls chunk r of every other replica's bucket (from its host buffer, or its device buffer by peer
+       access) and sums the N in replica order, times 1 / N; staged: its reduced chunk back to its host buffer -> "reduced";
+     all-gather: r pulls every other chunk o from replica o -> "gathered"; once every replica has gathered (nobody reads its
+       buffers any more), unpack -> "done".
+   Each phase waits only for the other replicas' events of the phase before (3 (N - 1) waits a replica and bucket, against the
+   ring's 2 (N - 1) stages of N^2), and the communication thread never holds up a kernel launch. A replica's thread waits for
+   "done" before the first kernel that reads a bucket's gradients. The replicas get the same bytes: each chunk is summed once,
+   by its owner. GeForce cards have no peer access at all (RTX 5090: cudaDeviceCanAccessPeer 0, error 217 on enabling it), so
+   the host-staged path is the usual one. */
+enum { EV_READY, EV_UP, EV_RS, EV_AG, EV_DONE, NEV };
+static int mt_on(void)
+{
+    const char *e = getenv("NWC_DP_ALGO");
+    return !e || !strcmp(e, "bucket");
+}
+static cudaEvent_t *bev(dpst *d, int b, int k, int r) { return &d->bev[((size_t)b * NEV + (size_t)k) * (size_t)d->N + (size_t)r]; }
+static void *mt_worker(void *arg);
+static void mt_init(dpst *d, const jprog *p)
+{
+    const int N = d->N;
+    const char *e = getenv("NWC_DP_BUCKET_MB");
+    const int64_t cap = (int64_t)((e && atof(e) > 0 ? atof(e) : 32.0) * 1048576.0 / 4.0);
+    /* each all-reduce's first reader (p->nk: none) */
+    int *first = malloc((size_t)(d->nar + 1) * sizeof *first);
+    for (int a = 0; a < d->nar; a++) {
+        const int s = p->k[d->ar[a]].out;
+        first[a] = p->nk;
+        for (int j = d->ar[a] + 1; j < p->nk && first[a] == p->nk; j++) {
+            int sl[256];
+            const int m = nwc_kslots(p, &p->k[j], sl);
+            for (int k = 0; k < m; k++)
+                if (sl[k] == s) first[a] = j;
+        }
+    }
+    d->bk = calloc((size_t)d->nar + 1, sizeof *d->bk);
+    int nb = 0, bfirst = 0;
+    for (int a = 0; a < d->nar; a++) {
+        const jslot *q = &p->slot[p->k[d->ar[a]].out];
+        const int alone = q->kind != SB_TEMP || q->dt != NT_F32 || q->numel >= cap;
+        struct dpbk *c = nb ? &d->bk[nb - 1] : nullptr;
+        if (!c || alone || c->n + q->numel > cap || bfirst <= d->ar[a]) {   /* (bfirst -1 after a gradient alone) */
+            c = &d->bk[nb++];
+            c->a0 = a, c->a1 = a, c->n = 0, bfirst = p->nk + 1;
+        }
+        c->a1 = a + 1, c->n += q->numel;
+        if (first[a] < bfirst) bfirst = first[a];
+        if (alone) bfirst = -1;   /* (nothing joins it) */
+    }
+    d->nb = nb;
+    d->bst = calloc((size_t)p->nk + 3, sizeof *d->bst), d->bls = malloc((size_t)(nb + 1) * sizeof *d->bls);
+    d->blast = malloc(((size_t)p->nk + 1) * sizeof *d->blast);
+    for (int i = 0; i <= p->nk; i++) d->blast[i] = -1;
+    int *bf = malloc((size_t)(nb + 1) * sizeof *bf);
+    int64_t maxn = 0, maxp = 0;
+    for (int b = 0; b < nb; b++) {
+        struct dpbk *c = &d->bk[b];
+        c->packed = c->a1 - c->a0 > 1;
+        bf[b] = p->nk;
+        for (int a = c->a0; a < c->a1; a++)
+            if (first[a] < bf[b]) bf[b] = first[a];
+        d->blast[d->ar[c->a1 - 1]] = b;
+        if (c->n > maxn) maxn = c->n;
+        if (c->packed && c->n > maxp) maxp = c->n;
+        d->bst[bf[b] + 1]++;
+    }
+    for (int i = 0; i <= p->nk; i++) d->bst[i + 1] += d->bst[i];
+    int *fill = calloc((size_t)p->nk + 2, sizeof *fill);
+    for (int b = 0; b < nb; b++) d->bls[d->bst[bf[b]] + fill[bf[b]]++] = b;   /* (in bucket order: the done events come in that order) */
+    free(fill), free(bf), free(first);
+    d->chunk = (maxn + N - 1) / N;
+    int all = 1;
+    for (int r = 0; r < N; r++)
+        for (int o = 0; o < N; o++) all &= d->direct[r][o];
+    if (d->staged) all = 0;
+    d->bev = calloc((size_t)nb * NEV * (size_t)N, sizeof *d->bev);
+    for (int r = 0; r < N; r++) {
+        setdev(d, d->dev[r]);
+        if (maxp) ck(cudaMalloc((void **)&d->pk[r], (size_t)maxp * sizeof(float)), "bucket buffer");
+        if (d->chunk) ck(cudaMalloc((void **)&d->rv[r], (size_t)(N - 1) * (size_t)d->chunk * sizeof(float)), "receive buffer");
+        if (!all) ck(cudaHostAlloc((void **)&d->hb[r], (size_t)maxn * sizeof(float) + 4, cudaHostAllocPortable), "staging buffer");
+        for (int b = 0; b < nb; b++) {
+            for (int k = 0; k < NEV; k++) ck(cudaEventCreateWithFlags(bev(d, b, k, r), cudaEventDisableTiming), "event");
+            struct dpbk *c = &d->bk[b];
+            if (!c->packed) continue;
+            const int m = c->a1 - c->a0;
+            long long *t = malloc((size_t)m * 3 * sizeof *t), off = 0;
+            for (int a = c->a0; a < c->a1; a++) {
+                const jslot *q = &p->slot[p->k[d->ar[a]].out];
+                const int j = a - c->a0;
+                t[3 * j] = (long long)(size_t)((char *)d->arena[r] + q->off), t[3 * j + 1] = off, t[3 * j + 2] = q->numel;
+                off += q->numel;
+            }
+            ck(cudaMalloc((void **)&c->tab[r], (size_t)m * 3 * sizeof *t), "bucket table");
+            ck(cudaMemcpy(c->tab[r], t, (size_t)m * 3 * sizeof *t, cudaMemcpyHostToDevice), "bucket table");
+            free(t);
+        }
+    }
+    setdev(d, 0);
+    d->hst = !all;
+    if (dprof) dps.direct = all;
+    pthread_mutex_init(&d->mu, nullptr), pthread_cond_init(&d->cv, nullptr);
+    d->mt = 1;
+    for (int r = 0; r < N; r++) {
+        d->arg[r].d = d, d->arg[r].r = r;
+        if (pthread_create(&d->th[r], nullptr, mt_worker, &d->arg[r])) nwc_fail("data parallel: a replica's thread");
+    }
+    if (getenv("NWC_DP_VERBOSE")) {
+        fprintf(stderr, "nwc dp: %d all-reduces in %d buckets (largest %.1f MB), %s\n", d->nar, nb, (double)maxn * 4e-6, all ? "peer to peer" : "staged through host memory");
+    }
+}
+static void mt_free(dpst *d)
+{
+    pthread_mutex_lock(&d->mu);
+    d->quit = 1;
+    pthread_cond_broadcast(&d->cv);
+    pthread_mutex_unlock(&d->mu);
+    for (int r = 0; r < d->N; r++) pthread_join(d->th[r], nullptr);
+    for (int r = 0; r < d->N; r++) {
+        setdev(d, d->dev[r]);
+        if (d->pk[r]) cudaFree(d->pk[r]);
+        if (d->rv[r]) cudaFree(d->rv[r]);
+        if (d->hb[r]) cudaFreeHost(d->hb[r]);
+        for (int b = 0; b < d->nb; b++) {
+            for (int k = 0; k < NEV; k++) cudaEventDestroy(*bev(d, b, k, r));
+            if (d->bk[b].tab[r]) cudaFree(d->bk[b].tab[r]);
+        }
+    }
+    setdev(d, 0);
+    free(d->bk), free(d->bst), free(d->bls), free(d->blast), free(d->bev);
+    pthread_mutex_destroy(&d->mu), pthread_cond_destroy(&d->cv);
+    d->mt = 0;
+}
+static void launch_k(const char *name, int64_t n, unsigned gy, cudaStream_t s, void **args)
+{
+    const long long g = (n + 255) / 256;
+    const unsigned grid[3] = {(unsigned)(g < 1 ? 1 : g > 2048 ? 2048 : g), gy, 1}, block[3] = {256, 1, 1};
+    const int e = __mcuda_launch(armod, name, grid, block, 0, s, args);
+    if (e) nwc_fail("data parallel: %s: CUDA error %d", name, e);
+}
+/* replica r's thread: per step (d->gen), its kernels on its compute stream */
+static void *mt_worker(void *arg)
+{
+    dpst *d = ((struct dpmt *)arg)->d;
+    const int r = ((struct dpmt *)arg)->r;
+    ck(cudaSetDevice(d->dev[r]), "set device");
+    int gen = 0;
+    for (;;) {
+        pthread_mutex_lock(&d->mu);
+        while (!d->quit && d->gen == gen) pthread_cond_wait(&d->cv, &d->mu);
+        const int quit = d->quit;
+        gen = d->gen;
+        pthread_mutex_unlock(&d->mu);
+        if (quit) return nullptr;
+        const jprog *p = d->p;
+        void **B = d->B[r];
+        for (int i = 0; i <= p->nk; i++) {
+            if (d->bst[i] < d->bst[i + 1]) {
+                const int need = d->bls[d->bst[i + 1] - 1] + 1;   /* (the last of them: the buckets are done in order) */
+                pthread_mutex_lock(&d->mu);
+                while (d->ndone < need) pthread_cond_wait(&d->cv, &d->mu);
+                pthread_mutex_unlock(&d->mu);
+                const int tw = d->tp && !r ? tmark(rs[0]) : -1;
+                for (int w = d->bst[i]; w < d->bst[i + 1]; w++) ck(cudaStreamWaitEvent(rs[r], *bev(d, d->bls[w], EV_DONE, r), 0), "wait");
+                if (tw >= 0) tspan(tw, tmark(rs[0]), 2);
+            }
+            if (p->nxf) nwc_plan_xfer_on((jprog *)p, i, B, rs[r], xs_of(d, (jprog *)p, r));   /* (its offloads: the replica's own host memory) */
+            if (i == p->nk) break;
+            nwc_gpu_launch((jprog *)p, i, B, rs[r]);
+            const int b = d->blast[i];
+            if (b >= 0) {
+                ck(cudaEventRecord(*bev(d, b, EV_READY, r), rs[r]), "record");
+                pthread_mutex_lock(&d->mu);
+                d->ready[r] = b + 1;
+                pthread_cond_broadcast(&d->cv);
+                pthread_mutex_unlock(&d->mu);
+            }
+        }
+        pthread_mutex_lock(&d->mu);
+        d->fin++;
+        pthread_cond_broadcast(&d->cv);
+        pthread_mutex_unlock(&d->mu);
+    }
+}
+/* bucket b's all-reduce, enqueued on the communication streams (the caller's thread) */
+static void mt_bucket(dpst *d, const jprog *p, int b)
+{
+    const int N = d->N, st = d->hst;
+    struct dpbk *c = &d->bk[b];
+    const int64_t n = c->n;
+    float *buf[MAXREP];
+    int64_t lo[MAXREP + 1];
+    for (int k = 0; k <= N; k++) lo[k] = n * k / N;
+    for (int r = 0; r < N; r++) buf[r] = c->packed ? d->pk[r] : (float *)d->B[r][p->k[d->ar[c->a0]].out];
+    int t0 = -1;
+    for (int r = 0; r < N; r++) {
+        setdev(d, d->dev[r]);
+        ck(cudaStreamWaitEvent(cs[r], *bev(d, b, EV_READY, r), 0), "wait");
+        if (!r && d->tp) t0 = tmark(cs[0]);
+        if (c->packed) {
+            int u = 0;
+            void *args[3] = {&buf[r], &c->tab[r], &u};
+            launch_k("nwc_ar_pack", n / (c->a1 - c->a0) + 1, (unsigned)(c->a1 - c->a0), cs[r], args);
+        }
+        if (st && lo[r])   /* (all but its own chunk, which the others do not read) */
+            ck(cudaMemcpyAsync(d->hb[r], buf[r], (size_t)lo[r] * sizeof(float), cudaMemcpyDeviceToHost, cs[r]), "staged send");
+        if (st && lo[r + 1] < n)
+            ck(cudaMemcpyAsync(d->hb[r] + lo[r + 1], buf[r] + lo[r + 1], (size_t)(n - lo[r + 1]) * sizeof(float), cudaMemcpyDeviceToHost, cs[r]), "staged send");
+        ck(cudaEventRecord(*bev(d, b, EV_UP, r), cs[r]), "record");
+    }
+    for (int r = 0; r < N; r++) {   /* reduce-scatter: r sums chunk r */
+        setdev(d, d->dev[r]);
+        const int64_t m = lo[r + 1] - lo[r];
+        for (int o = 0, k = 0; o < N; o++) {
+            if (o == r) continue;
+            ck(cudaStreamWaitEvent(cs[r], *bev(d, b, EV_UP, o), 0), "wait");
+            float *into = d->rv[r] + (size_t)k++ * (size_t)d->chunk;
+            if (!m) continue;
+            if (st) ck(cudaMemcpyAsync(into, d->hb[o] + lo[r], (size_t)m * sizeof(float), cudaMemcpyHostToDevice, cs[r]), "staged receive");
+            else ck(cudaMemcpyPeerAsync(into, d->dev[r], buf[o] + lo[r], d->dev[o], (size_t)m * sizeof(float), cs[r]), "peer copy");
+        }
+        if (m) {
+            float *dst = buf[r] + lo[r], sc = 1.0f / (float)N;
+            long long mm = m, sst = d->chunk;
+            int nn = N, rr = r;
+            void *args[7] = {&dst, &d->rv[r], &mm, &sst, &nn, &rr, &sc};
+            launch_k("nwc_ar_sum", m, 1, cs[r], args);
+            if (st) ck(cudaMemcpyAsync(d->hb[r] + lo[r], dst, (size_t)m * sizeof(float), cudaMemcpyDeviceToHost, cs[r]), "staged send");
+        }
+        ck(cudaEventRecord(*bev(d, b, EV_RS, r), cs[r]), "record");
+    }
+    for (int r = 0; r < N; r++) {   /* all-gather: r pulls chunk o from o */
+        setdev(d, d->dev[r]);
+        for (int o = 0; o < N; o++) {
+            if (o == r) continue;
+            ck(cudaStreamWaitEvent(cs[r], *bev(d, b, EV_RS, o), 0), "wait");
+            const int64_t m = lo[o + 1] - lo[o];
+            if (!m) continue;
+            if (st) ck(cudaMemcpyAsync(buf[r] + lo[o], d->hb[o] + lo[o], (size_t)m * sizeof(float), cudaMemcpyHostToDevice, cs[r]), "staged receive");
+            else ck(cudaMemcpyPeerAsync(buf[r] + lo[o], d->dev[r], buf[o] + lo[o], d->dev[o], (size_t)m * sizeof(float), cs[r]), "peer copy");
+        }
+        ck(cudaEventRecord(*bev(d, b, EV_AG, r), cs[r]), "record");
+    }
+    for (int r = 0; r < N; r++) {   /* done once nobody reads r's buffers */
+        setdev(d, d->dev[r]);
+        for (int o = 0; o < N; o++)
+            if (o != r) ck(cudaStreamWaitEvent(cs[r], *bev(d, b, EV_AG, o), 0), "wait");
+        if (c->packed) {
+            int u = 1;
+            void *args[3] = {&buf[r], &c->tab[r], &u};
+            launch_k("nwc_ar_pack", n / (c->a1 - c->a0) + 1, (unsigned)(c->a1 - c->a0), cs[r], args);
+        }
+        ck(cudaEventRecord(*bev(d, b, EV_DONE, r), cs[r]), "record");
+    }
+    if (d->tp) setdev(d, d->dev[0]), tspan(t0, tmark(cs[0]), 1), dps.mb += (double)n * 4e-6 * (dps.runs >= 3);
+}
+/* the step's kernels on the replicas' threads, the buckets' all-reduces from this one */
+static void mt_run(dpst *d, const jprog *p, void ***B, int tp)
+{
+    pthread_mutex_lock(&d->mu);
+    d->p = p, d->B = B, d->tp = tp, d->fin = 0, d->ndone = 0;
+    for (int r = 0; r < d->N; r++) d->ready[r] = 0;
+    d->gen++;
+    pthread_cond_broadcast(&d->cv);
+    pthread_mutex_unlock(&d->mu);
+    for (int b = 0; b < d->nb; b++) {
+        pthread_mutex_lock(&d->mu);
+        for (;;) {
+            int ok = 1;
+            for (int r = 0; r < d->N; r++) ok &= d->ready[r] > b;
+            if (ok) break;
+            pthread_cond_wait(&d->cv, &d->mu);
+        }
+        pthread_mutex_unlock(&d->mu);
+        mt_bucket(d, p, b);
+        pthread_mutex_lock(&d->mu);
+        d->ndone = b + 1;
+        pthread_cond_broadcast(&d->cv);
+        pthread_mutex_unlock(&d->mu);
+    }
+    pthread_mutex_lock(&d->mu);
+    while (d->fin < d->N) pthread_cond_wait(&d->cv, &d->mu);
+    pthread_mutex_unlock(&d->mu);
+}
+
 static void to_float_add(const void *src, nt_dtype dt, int64_t n, float *dst, float w)
 {
     for (int64_t i = 0; i < n; i++)
@@ -404,10 +763,10 @@ void nwc_dp_run(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_no
     const int bk = p->backend, gpu = bk == BK_GPU;
     for (int i = 0; i < nr; i++)
         if (p->root[i].kind == 2) nwc_fail("nt_read in a data parallel step");
-    if (p->nxf) nwc_fail("a data parallel step planned with host offload (NWC_VRAM): not supported");
     if (p->dp && ((dpst *)p->dp)->staged != staged_mode()) nwc_dp_free_prog(p);
     dpst *d = p->dp ? p->dp : (p->dp = dp_init(p));
     const int N = d->N;
+    if (p->nxf && gpu && !d->mt) nwc_fail("a data parallel step planned with host offload: only with NWC_DP_ALGO=bucket, on one node");
     curdev = 0;
     if (gpu) for (int i = 0; i < MAXREP; i++) evp[i].n = 0;
     const int tp = gpu && dprof;
@@ -455,8 +814,12 @@ void nwc_dp_run(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_no
         nwc_net_ar_begin(d->nar, ne);
         free(ne);
     }
+    if (d->mt) {
+        nwc_gpu_plan(p);
+        mt_run(d, p, B, tp);
+    }
     /* the kernels, replica by replica each; the all-reduces after their copy kernels */
-    for (int i = 0; i <= p->nk; i++) {
+    for (int i = 0; i <= p->nk && !d->mt; i++) {
         if (d->net && (d->wst[i] < d->wst[i + 1] || i == p->nk)) {
             for (; gpu && nposted < nlaunched; nposted++) {
                 setdev(d, d->dev[0]);
@@ -485,7 +848,10 @@ void nwc_dp_run(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_no
         }
         if (i == p->nk) break;
         if (!gpu)
-            for (int r = 0; r < N; r++) nwc_cpu_kernel(p, i, B[r]);
+            for (int r = 0; r < N; r++) {
+                if (p->nxf) nwc_plan_xfer_on(p, i, B[r], nullptr, xs_of(d, p, r));
+                nwc_cpu_kernel(p, i, B[r]);
+            }
         if (!p->k[i].ar) continue;
         if (gpu) {
             int a = 0;
