@@ -218,6 +218,9 @@ typedef struct glaunch {
     unsigned pgrid[3], pblock[3];
 } glaunch;
 /* plan.c: a copy between the arena and host memory before kernel `at` (dir 0 down, 1 up) */
+/* the transfers' state on one device: NWC_MEM_OVERLAP's copy streams (downloads, uploads: both directions at once), each
+   transfer's start and done events, and the host memory they go to (pinned) */
+typedef struct { void *xcs[2], **xev, *xhost; } jxstate;
 typedef struct { int at, dir, slot; size_t hoff, bytes; int join; } jxfer;   /* join >= 0 (NWC_MEM_OVERLAP): on the copy stream, the
                                                                              kernels waiting for it before kernel `join` (nk: the step's end) */
 typedef struct jprog {
@@ -234,11 +237,9 @@ typedef struct jprog {
     size_t arena_bytes;
     /* plan.c: offloaded buffers' transfers (xfi[i]: the first before kernel i), their host memory, the plan's numbers */
     jxfer *xf;
-    void *xcs[2], **xev;          /* NWC_MEM_OVERLAP: the copy streams (downloads, uploads: both directions at once), each transfer's
-                                     start and done events */
+    jxstate xs;                       /* their state on the device (data parallel: replica 0's; dp.c holds the others') */
     int nxf, *xfi;
     size_t host_bytes;
-    void *xhost;
     nt_mem_info mem;
     /* built (jit.c) */
     void *so;                         /* CPU: dlopen handle */
@@ -442,6 +443,8 @@ void nwc_dp_free_prog(jprog *);
 /* plan.c: buffer offsets from live ranges; under a memory budget, recomputation and host offload (after lowering) */
 void nwc_plan(jprog *);
 void nwc_plan_xfer(jprog *, int i, void **B, void *stream);   /* the transfers before kernel i */
+void nwc_plan_xfer_on(jprog *, int i, void **B, void *stream, jxstate *);   /* (dp.c: a replica's, its own state) */
+void nwc_plan_xstate_free(const jprog *, jxstate *);
 void nwc_plan_free(jprog *);
 int64_t nwc_vram_budget(void);      /* the planner's: the one set, else on the GPU from its free memory */
 int64_t nwc_vram_set_bytes(void);   /* the one set (nt_set_vram, NWC_VRAM), 0 none */

@@ -153,12 +153,18 @@ int nt_mem_split(int batch);
    replica, replica r on GPU r mod the device count (NWC_DP_SAMEDEV=1: all on GPU 0), each with its own copies of the
    parameters. nt_grad's gradients of parameters are the mean over the replicas (an all-reduce over PCIe peer copies,
    overlapping the rest of the backward pass), so every replica takes the same optimiser step; nt_out gives the mean over the
-   replicas. Not with nt_read inside the step or host offload (NWC_VRAM). */
+   replicas. Not with nt_read inside the step. */
 void nt_set_devices(int n);
 int nt_devices(void);
 /* an input split over the replicas along axis 0: shape[0] is the global batch (a multiple of nt_devices()), data all of it;
    the tensor has shape[0] / nt_devices() rows, replica r reading rows r shape[0] / n onwards */
 nt nt_input_split(nt_dtype, int rank, const int64_t *shape, const void *data);
+/* gradient accumulation over micro-batches with replicas: nt_grad_reduce(0) leaves nt_grad's parameter gradients each replica's
+   own (sum them into nt_state accumulators, a program per micro-batch), nt_grad_reduce(1) (the default) all-reduces them again;
+   nt_allreduce(x) is the mean of x over the replicas (x itself with one), for the accumulators' once per optimiser step. The
+   same global batch on fewer GPUs: more micro-batches a step (an elastic resume, docs/internals.md) */
+void nt_grad_reduce(int on);
+nt nt_allreduce(nt x);
 
 /* ---- autodiff ---- */
 /* gradients of the scalar loss with respect to wrt[0..n-1], into g[0..n-1] (zeros where loss does not depend on one) */
