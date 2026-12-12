@@ -2149,9 +2149,11 @@ static void rc_below(rcw *w, const nt_node *a)
     }
     w->nodes++;
     /* (a slice over an expression - fc1's bias add, computed in its GEMM's epilogue, between the slice and the buffer - reads at
-       most the slice's elements of each buffer below: dinovol's SwiGLU gate stored its sigmoid and silu, f32, 764 MB a block) */
+       most the slice's elements of each buffer below: dinovol's SwiGLU gate stored its sigmoid and silu, f32, 764 MB a block. NWC_RC_SLICECAP=0: not) */
     const int64_t cap = w->cap;
-    if (a->op == OP_SLICE && (!w->cap || nwc_numel(a) < w->cap)) w->cap = nwc_numel(a);
+    static int on = -1;   /* (NWC_RC_SLICECAP=0: counted whole, as before) */
+    if (on < 0) on = !(getenv("NWC_RC_SLICECAP") && !strcmp(getenv("NWC_RC_SLICECAP"), "0"));
+    if (on && a->op == OP_SLICE && (!w->cap || nwc_numel(a) < w->cap)) w->cap = nwc_numel(a);
     for (int k = 0; k < a->nin; k++) rc_below(w, a->in[k]);
     w->cap = cap;
 }
