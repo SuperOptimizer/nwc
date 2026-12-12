@@ -196,11 +196,25 @@ def p2pcheck(name):
     open(os.path.join(PODS, name, "p2p.txt"), "w").write(out)
     print(f"vast: nwc-{name} topology ({os.path.join(PODS, name, 'p2p.txt')}):\n{out.strip()[:600]}")
 
-def blacklisted(days=1.0):   # machines that failed to come up within the last day (PODS/blacklist "EPOCH MACHINE")
-    try: ls = open(os.path.join(PODS, "blacklist")).read().split("\n")
-    except FileNotFoundError: return set()
-    now = time.time()
-    return {int(l.split()[1]) for l in ls if len(l.split()) == 2 and l.split()[1].isdigit() and now - int(l.split()[0]) < days * 86400}
+def blacklisted(days=1.0):
+    """machines left out now: PODS/blacklist ("EPOCH MACHINE [HOURS]": a slow start, a day unless HOURS) and every file
+    PODS/blacklists names (one path a line: the coordinator's own, so a machine one backend saw fail the other skips -
+    a gate rented machine 137982 again two hours after the coordinator left it out for a slow start, 2026-12-11).
+    A machine with two entries in a week is left out for the week: it was slow twice."""
+    files = [os.path.join(PODS, "blacklist")]
+    try: files += [l.strip() for l in open(os.path.join(PODS, "blacklists")) if l.strip() and not l.startswith("#")]
+    except FileNotFoundError: pass
+    now = time.time(); seen = {}; out = set()
+    for fn in files:
+        try: ls = open(os.path.expanduser(fn)).read().split("\n")
+        except OSError: continue
+        for l in ls:
+            p = l.split()
+            if len(p) not in (2, 3) or not p[0].isdigit() or not p[1].isdigit(): continue
+            t, m = int(p[0]), int(p[1]); h = float(p[2]) if len(p) == 3 else days * 24
+            if now - t < h * 3600: out.add(m)
+            if now - t < 7 * 86400: seen[m] = seen.get(m, 0) + 1
+    return out | {m for m, n in seen.items() if n >= 2}
 
 def wait_ssh(name, iid, secs):
     t0 = time.time(); f = os.path.join(PODS, name, "ssh")
