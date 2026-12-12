@@ -394,9 +394,35 @@ static int run_tests(int argc, char **argv)
     return stop ? 130 : fail ? 1 : ran && skip == ran ? 3 : 0;
 }
 
+/* NWC_SEGV_TRACE=1: on SIGSEGV / SIGBUS, the faulting address, the instruction's, and the return addresses on the stack
+   (words that point into the program's text: addr2line -e build/nwc them), then the default action */
+extern char __executable_start[], etext[];
+static void segv_trace(int sig, siginfo_t *si, void *uc)
+{
+    char b[160];
+    const unsigned long *g = (const unsigned long *)((const char *)uc + 40);   /* (x86-64 Linux ucontext: the registers after flags, link and the
+                                                                                   signal stack; RSP is 15th, RIP 16th) */
+    const unsigned long ip = g[16], sp = g[15];
+    int n = snprintf(b, sizeof b, "nwc: signal %d at address %p, instruction 0x%lx (pid %d); stack:", sig, si->si_addr, ip, (int)getpid());
+    (void)!write(2, b, (size_t)n);
+    const unsigned long *w = (const unsigned long *)sp;
+    for (int i = 0, k = 0; i < 2048 && k < 40; i++)
+        if (w[i] >= (unsigned long)__executable_start && w[i] < (unsigned long)etext) {
+            n = snprintf(b, sizeof b, " 0x%lx", w[i]);
+            (void)!write(2, b, (size_t)n), k++;
+        }
+    (void)!write(2, "\n", 1);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
 int main(int argc, char **argv)
 {
     fp_flush_denormals();
+    if (getenv("NWC_SEGV_TRACE") && strcmp(getenv("NWC_SEGV_TRACE"), "0")) {
+        struct sigaction sa = {.sa_sigaction = segv_trace, .sa_flags = SA_SIGINFO};
+        sigaction(SIGSEGV, &sa, nullptr), sigaction(SIGBUS, &sa, nullptr);
+    }
     if (argc >= 2 && !strcmp(argv[1], "test")) return run_tests(argc - 2, argv + 2);
     if (argc >= 3 && !strcmp(argv[1], "coord")) return nwc_coord_main(argv[2], argc > 3 ? argv[3] : nullptr);
     if (argc >= 2 && !strcmp(argv[1], "jobs")) return nwc_jobs_main(argc - 2, argv + 2);
