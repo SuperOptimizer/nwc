@@ -325,6 +325,12 @@ static int backend = -1;
 static jprog **tab;
 static size_t tabcap, tabn;
 static struct { void *ptr; size_t bytes; int users; } sharena;   /* (the arena the GPU programs share: arena_alloc) */
+/* every program on the shared arena, the cached steps' and the trials' (prec.c, joint.c: built outside the cache), each pointed at
+   a grown arena: a trial program kept across another's build (joint.c's candidate, then its A/B's f32 reference, larger) had
+   uploaded its inputs into the freed arena (joint_gopt's intermittent SIGSEGV in the input upload, the driver taking the freed
+   device address for host memory) */
+static jprog **shp;
+static int nshp, capshp;
 static size_t esize(nt_dtype dt);
 static int64_t dev_reads, dev_nreads;   /* step results kept on the device (nt_read's: a root of kind 2) */
 /* what this process holds on the device besides the persistent tensors, for a step that does not fit (plan.c): the arenas
@@ -1837,11 +1843,12 @@ static void arena_alloc(jprog *p)
         sharena.bytes = 0;
         arena_alloc_own(p);   /* (out of memory: says so and stops) */
         sharena.ptr = p->arena, sharena.bytes = p->arena_bytes;
-        for (size_t i = 0; i < tabcap; i++)
-            if (tab && tab[i] && tab[i]->ashared) tab[i]->arena = sharena.ptr;
+        for (int i = 0; i < nshp; i++) shp[i]->arena = sharena.ptr;
         if (getenv("NWC_MEM_SHARE_LOG")) fprintf(stderr, "nwc: the shared arena %.1f -> %.1f MB (%d programs)\n", was / 1e6, sharena.bytes / 1e6, sharena.users + 1);
     }
     p->arena = sharena.ptr, p->ashared = 1, sharena.users++;
+    if (nshp == capshp) shp = realloc(shp, (size_t)(capshp = capshp ? 2 * capshp : 64) * sizeof *shp);
+    shp[nshp++] = p;
 }
 static void arena_alloc_own(jprog *p)
 {
@@ -3113,6 +3120,8 @@ static void prog_drop(jprog *p)
     nwc_dp_free_prog(p);
             if (p->backend == BK_GPU) {
                 if (p->ashared) {
+                    for (int i = 0; i < nshp; i++)
+                        if (shp[i] == p) shp[i--] = shp[--nshp];
                     if (!--sharena.users) cudaFree(sharena.ptr), sharena.ptr = nullptr, sharena.bytes = 0;
                 } else if (p->arena) cudaFree(p->arena);
                 if (p->gexec) cudaGraphExecDestroy((cudaGraphExec_t)p->gexec);
