@@ -46,6 +46,8 @@
 # less than that is free (a process outside the lock holds some), the run waits up to GPURUN_MEMWAIT seconds (600) for
 # it, naming the processes, then fails (exit 75) rather than run a different plan. The budget is the first line of the
 # run's output (stderr): "gpurun: NWC_VRAM=...".
+# A GPU the health preflight refuses (scripts/gpupreflight.sh: a recent Xid for it or hung task, a D-state process holding an
+# NVIDIA device) runs nothing: exit 76.
 #   sh scripts/gpurun.sh build/examples/winding train ckpt.pt --bench 5
 #   sh scripts/gpurun.sh -c build/examples/winding infer ckpt.pt --ref DIR
 G=any T=1800 DRYONLY=0 SH=0 EST=0
@@ -185,6 +187,12 @@ while [ -z "$GOT" ]; do
 done
 rm -f "$me"
 G=$GOT
+# (a GPU whose driver shows trouble - an Xid for it or a hung task in the last 30 min, a D-state process holding an NVIDIA
+# device - is not handed out: a new CUDA context there can wedge every CUDA process on the host. scripts/gpupreflight.sh)
+if ! pf=$(sh "$(dirname "$0")/gpupreflight.sh" "$G" 2>&1); then
+    echo "gpurun: gpu$G refused by the health preflight: $(echo "$pf" | grep refused). Not run; tell the user (a GPU reset may be needed)" >&2
+    exit 76
+fi
 [ -n "$SK" ] && [ ! -s "$SK" ] && echo "$G" > "$SK"
 echo "gpurun: gpu$G, $([ $SH = 1 ] && echo "shared ($(used "$G") MiB of ${CARD} held by the others)" || echo exclusive), lock after $(( $(date +%s) - t1 )) s" >&2
 
