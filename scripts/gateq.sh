@@ -254,6 +254,9 @@ gate() {   # ID...: gate them as one, bisecting a failure
         h=pod:auto=big; np=$((np - 1))
         case " $a " in *" -j "*) h=pod:auto ;; esac
         while [ "$np" -gt 0 ]; do h="$h pod:auto" np=$((np - 1)); done
+        # (and this machine's cpu host, CPU only, for the cpu and microc jobs - scripts/intgate.sh pins them to it: the
+        # pods' image has no gcc for lint (its gcc is mcc) and no microc checkout, and the two had gone unrun, 2026-12-11)
+        h="$h cpu"
     else
         h="$h cpu"
         # (not for a gate of a few jobs, -j: a bisection's 1-job half rented two pods, and the 5-min spend ledger then
