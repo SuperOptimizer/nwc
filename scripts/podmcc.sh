@@ -15,8 +15,9 @@ git fetch -q --filter=blob:none $U "+refs/heads/*:refs/remotes/o/*" && git check
     { echo "podmcc: microc $R is not on GitHub ($U)" >&2; exit 1; }
 sed -i 's#if \[ -n "\$GS" \] || {#if [ -n "$GS" ] || [ -f /usr/include/fcntl.h ] \&\& {#' mklxlibc.sh
 grep -q 'fcntl.h ] &&' mklxlibc.sh || { echo "podmcc: mklxlibc.sh is not as expected" >&2; exit 1; }
+MK=mkcuda.sh; [ -f cuda/mkcuda.sh ] && MK=cuda/mkcuda.sh   # (microcuda vendored at cuda/ from the bump after e12451d)
 { make -j"$(nproc)" CC="cc -w" build/stage0/mcc && sh mklxlibc.sh build/stage0/mcc build/stage0 x86_64 &&
-  sh mkcuda.sh build/stage0/mcc build/stage0 && NOEXT=1 sh mkinstall.sh build/stage0/mcc "$DEST"; } > build.log 2>&1 &&
+  sh $MK build/stage0/mcc build/stage0 && NOEXT=1 sh mkinstall.sh build/stage0/mcc "$DEST"; } > build.log 2>&1 &&
     mkdir -p "$DEST/linux-x64" && rm -rf "$DEST/linux-x64/ext" && cp -r /usr/linux-x64/ext "$DEST/linux-x64/ext" ||
     { echo "podmcc: microc $R did not build:" >&2; tail -5 build.log >&2; exit 1; }
 echo "podmcc: mcc $R in $DEST, $(($(date +%s) - t0)) s"
