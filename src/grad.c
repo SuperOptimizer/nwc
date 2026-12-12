@@ -240,6 +240,8 @@ static int by_id_desc(const void *a, const void *b)
     return (x < y) - (x > y);
 }
 
+static int grad_reduce = 1;   /* (nt_grad_reduce) */
+void nt_grad_reduce(int on) { grad_reduce = on != 0; }
 void nt_grad(nt loss, int n, const nt *wrt, nt *g)
 {
     if (nwc_numel(loss) != 1) nwc_fail("nt_grad: the loss has %lld elements, not 1", (long long)nwc_numel(loss));
@@ -273,7 +275,8 @@ void nt_grad(nt loss, int n, const nt *wrt, nt *g)
         if (t->gacc && t->gneed && t->nin) back(t, t->gacc);
     }
     /* data parallel: a parameter's gradient is the mean of the replicas' (dp.c) */
-    for (int i = 0; i < n; i++) g[i] = wrt[i]->gacc ? wrt[i]->op == OP_PARAM ? nwc_allreduce(wrt[i]->gacc) : wrt[i]->gacc : zeros_like(wrt[i]);
+    for (int i = 0; i < n; i++)
+        g[i] = wrt[i]->gacc ? wrt[i]->op == OP_PARAM && grad_reduce ? nwc_allreduce(wrt[i]->gacc) : wrt[i]->gacc : zeros_like(wrt[i]);
     for (size_t i = 0; i < nl; i++) list[i]->gacc = nullptr, list[i]->gneed = 0;
     for (int i = 0; i < n; i++) wrt[i]->gacc = nullptr, wrt[i]->gneed = 0;
     free(list), free(stack);

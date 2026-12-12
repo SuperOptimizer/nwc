@@ -3,7 +3,8 @@
 # GPUs under its lock (/tmp/intgate-gpuN.lock, the one the gate queue and the agents share), its compiles done first,
 # outside the lock.
 #
-# Which GPU (-g): any (the default) takes whichever of gpu0 and gpu1 frees first; 0 or 1 that one. An A/B's arms share a
+# Which GPU (-g): vast[:TYPE] a vast.ai instance (scripts/vast/run.sh: the warm pool, the pushed commit built there;
+# TYPE big or NxGPU, e.g. 4x5090); any (the default) takes whichever of gpu0 and gpu1 frees first; 0 or 1 that one. An A/B's arms share a
 # GPU: run them all in one call (gpurun.sh sh ab.sh - the GPU the call got, -e covering the script), or, a script calling
 # gpurun.sh for each arm, -g same:KEY on every call: the first takes any GPU and records it (/tmp/gpurun-same/KEY), the
 # later ones wait for that one. Not -g 1: every A/B pinned there left gpu0 idle again (2026-12-11). gpu0 is the gate
@@ -45,6 +46,8 @@
 # less than that is free (a process outside the lock holds some), the run waits up to GPURUN_MEMWAIT seconds (600) for
 # it, naming the processes, then fails (exit 75) rather than run a different plan. The budget is the first line of the
 # run's output (stderr): "gpurun: NWC_VRAM=...".
+# A GPU the health preflight refuses (scripts/gpupreflight.sh: a recent Xid for it or hung task, a D-state process holding an
+# NVIDIA device) runs nothing: exit 76.
 #   sh scripts/gpurun.sh build/examples/winding train ckpt.pt --bench 5
 #   sh scripts/gpurun.sh -c build/examples/winding infer ckpt.pt --ref DIR
 G=any T=1800 DRYONLY=0 SH=0 EST=0
@@ -57,20 +60,34 @@ shift $((OPTIND - 1))
 # (same:KEY: the GPU the first call with KEY got, recorded in /tmp/gpurun-same/KEY; the first one takes any)
 SK=
 Q=${GATEQ:-/data/nwc-gateq} CAP=${GATEQ_GPU0_CAP:-1800}
-# (reservations: GPU N's owner, the first word of GATEQ/reserve-gpuN, or nothing)
+# (-g vast[:TYPE]: on a vast instance of the warm pool, scripts/vast/run.sh - TYPE big, or NxGPU such as 4x5090 for a
+# scaling test; the commit as pushed to GitHub, built there; the GPU the job's alone)
+case $G in vast) exec sh "$(dirname "$0")/vast/run.sh" "$@" ;; vast:?*) exec sh "$(dirname "$0")/vast/run.sh" -t "${G#vast:}" "$@" ;; esac
+# (reservations: GATEQ/reserve-gpuN, "TAG [MEMBER...]": the GPU is TAG's - its own jobs, -g TAG - and, a shared pool,
+# its MEMBERs', the first of them served first: gpu1 "mega" is mega's alone; gpu0 "recon mega" is the desk pool,
+# mega's and recon's, mega's jobs ahead of recon's (2026-12-11). No file: anyone's)
 resv() { r=; [ -s "$Q/reserve-gpu$1" ] && read -r r _ < "$Q/reserve-gpu$1"; echo "$r"; }
+mayuse() {   # G OWNER: may OWNER's job take GPU G
+    [ -s "$Q/reserve-gpu$1" ] || return 0
+    [ -n "$2" ] && case " $(head -1 "$Q/reserve-gpu$1") " in *" $2 "*) return 0 ;; esac
+    return 1
+}
+prio() { set -- $(head -1 "$Q/reserve-gpu$1" 2>/dev/null); echo "${2:-}"; }   # (G's first member: its jobs go first)
 OWN=${GPURUN_OWNER:-}
 case $G in same:?*) SK=${GPURUN_DIR:-/tmp}/gpurun-same/${G#same:}; mkdir -p "${SK%/*}" 2>/dev/null; G=any; [ -s "$SK" ] && G=$(cat "$SK")
-    [ -n "$(resv "$G")" ] && [ "$(resv "$G")" != "$OWN" ] && G=any ;; esac   # (a key bound to a GPU reserved since: any)
+    mayuse "$G" "$OWN" || G=any ;; esac   # (a key bound to a GPU reserved since: any)
 case $G in
-any) GS= ; for g in 1 0; do r=$(resv $g); [ -z "$r" ] || [ "$r" = "$OWN" ] && GS="$GS $g"; done; GS=${GS# } ;;
-0|1) r=$(resv "$G"); [ -z "$r" ] || [ "$r" = "$OWN" ] || { echo "gpurun: gpu$G is reserved for $r ($Q/reserve-gpu$G): -g any (or -g $r, its owner's)" >&2; exit 2; }
+any) GS= ; for g in 1 0; do mayuse $g "$OWN" && GS="$GS $g"; done; GS=${GS# } ;;
+0|1) mayuse "$G" "$OWN" || { echo "gpurun: gpu$G is reserved ($Q/reserve-gpu$G: $(head -1 "$Q/reserve-gpu$G")): -g with its tag or a member's, or GPURUN_OWNER" >&2; exit 2; }
      GS=$G ;;
-[a-z]*) OWN=$G GS=; for g in 0 1; do [ "$(resv $g)" = "$G" ] && GS="$GS $g"; done; GS=${GS# }
+[a-z]*) case $G in desk) [ -n "$OWN" ] || OWN=desk ;; *) OWN=$G ;; esac
+     GS=; for g in 1 0; do mayuse $g "$OWN" && [ -s "$Q/reserve-gpu$g" ] && GS="$GS $g"; done; GS=${GS# }
      [ -n "$GS" ] || { echo "gpurun: no GPU is reserved for $G ($Q/reserve-gpuN)" >&2; exit 2; } ;;
 *) use ;;
 esac
-[ -n "$GS" ] || { echo "gpurun: every GPU is reserved ($Q/reserve-gpu*)" >&2; exit 2; }
+# (no desk GPU for this caller - forlindesk2 is mega's and recon's: -g any goes to vast)
+if [ -z "$GS" ] && [ "$G" = any ]; then echo "gpurun: the desk GPUs are reserved (mega, recon): on vast instead (-g vast)" >&2; exec sh "$(dirname "$0")/vast/run.sh" "$@"; fi
+[ -n "$GS" ] || { echo "gpurun: every GPU is reserved ($Q/reserve-gpu*): the desk is mega's and recon's (-g mega, -g recon); others: -g vast" >&2; exit 2; }
 L=${GPURUN_LOG:-./gpurun-dry.log}
 # GPU G's memory in MiB, FIELD total or free (scripts/gpumem.sh: mcuda-smi, on the NVIDIA driver's own interface)
 gpumem() { sh "$(dirname "$0")/gpumem.sh" "$1" "memory.$2"; }
@@ -108,21 +125,25 @@ t1=$(date +%s)
 WL=${GPURUN_DIR:-/tmp}/gpurun-wait JD=${GPURUN_DIR:-/tmp}/gpurun-jobs LD=${GPURUN_DIR:-/tmp}   # (GPURUN_DIR: a test's)
 mkdir -p "$WL" "$JD" 2>/dev/null
 me=$WL/$(date +%s%N)-$$
-# (a waiter's file: "v2 GPUS SH EST COMMAND", GPUS comma-separated: the first line a waiter behind reads (older); the
+# (a waiter's file: "v3 GPUS SH EST OWNER COMMAND" (v2: no OWNER), GPUS comma-separated: the first line a waiter behind reads (older); the
 # old "GPUS SH COMMAND", GPUS space-separated, matched a GPU number anywhere in it - SH's 0 too - so a -g 1 job held gpu0
 # for every waiter behind it while gpu0 sat idle, 2026-12-11)
-echo "v2 $(echo $GS | tr ' ' ,) $SH $EST $*" | tr '\n' ' ' > "$me"
+echo "v3 $(echo $GS | tr ' ' ,) $SH $EST ${OWN:--} $*" | tr '\n' ' ' > "$me"
 trap 'rm -f "$me"' EXIT
 trap 'exit 130' INT TERM HUP
 # (gpu0's queue has a gate: a request queued and a runner gating - a request left without a runner, the runner's lock free,
 # holds nobody off gpu0)
 gated() { grep -qsw gpu0 "$Q/gpus" && [ -n "$(ls -A "$Q/req" 2>/dev/null)" ] && ! flock -n "$Q/runner.lock" true 2>/dev/null; }
-older() {   # G: a live waiter that came before this one and could take G now (gpu0: none past the cap while gates use it)
+older() {   # G: a live waiter ahead of this one that could take G now - one that came before, or on a pool GPU one of its
+            # first member's when this one is not (gpu0: none past the cap while gates use it)
+    pm=$(prio "$1") past=0
     for w in $(ls "$WL" | sort); do
-        [ "$WL/$w" = "$me" ] && return 1
+        [ "$WL/$w" = "$me" ] && { [ -n "$pm" ] && [ "$OWN" != "$pm" ] || return 1; past=1; continue; }
         kill -0 "${w##*-}" 2>/dev/null || { rm -f "$WL/$w"; continue; }
-        read -r v a b c _ < "$WL/$w"
-        if [ "$v" = v2 ]; then wg=$(echo "$a" | tr , ' ') we=$c
+        read -r v a b c d _ < "$WL/$w"
+        [ $past = 1 ] && [ "$v $d" != "v3 $pm" ] && continue   # (behind this one: only the pool's first member's)
+        [ -n "$pm" ] && [ "$OWN" = "$pm" ] && [ "$v $d" != "v3 $pm" ] && continue   # (this one is: only its own kind ahead)
+        if [ "$v" = v3 ] || [ "$v" = v2 ]; then wg=$(echo "$a" | tr , ' ') we=$c
         else   # (an older gpurun.sh's "GPUS SH COMMAND": "1 0 0 ..." is any, else the first field)
             case "$a $b" in [01]\ [01]) wg="$v $a" ;; *) wg=$v ;; esac
             we=0
@@ -166,6 +187,12 @@ while [ -z "$GOT" ]; do
 done
 rm -f "$me"
 G=$GOT
+# (a GPU whose driver shows trouble - an Xid for it or a hung task in the last 30 min, a D-state process holding an NVIDIA
+# device - is not handed out: a new CUDA context there can wedge every CUDA process on the host. scripts/gpupreflight.sh)
+if ! pf=$(sh "$(dirname "$0")/gpupreflight.sh" "$G" 2>&1); then
+    echo "gpurun: gpu$G refused by the health preflight: $(echo "$pf" | grep refused). Not run; tell the user (a GPU reset may be needed)" >&2
+    exit 76
+fi
 [ -n "$SK" ] && [ ! -s "$SK" ] && echo "$G" > "$SK"
 echo "gpurun: gpu$G, $([ $SH = 1 ] && echo "shared ($(used "$G") MiB of ${CARD} held by the others)" || echo exclusive), lock after $(( $(date +%s) - t1 )) s" >&2
 

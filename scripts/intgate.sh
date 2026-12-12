@@ -56,7 +56,10 @@ if [ "${INTGATE_DIRECT:-0}" != 1 ] && [ "${GATEQ:-}" != 0 ] && [ -w "$(dirname "
     case " $* " in *" pod:"*|*" ssh:"*|*" -n "*|*" -h "*) ;; *) exec sh "$here/scripts/gateq.sh" submit "$@" ;; esac
 fi
 SHA= MCC=${NWC_MCC:-$HOME/.local/mcc/mcc} WORK= WARM=${INTGATE_WARM:-/data/nwc-warm} COSTS=$here/scripts/intgate-costs.txt PREV=
-TUNED=${INTGATE_TUNED:-} SEL=all EXCL= MICROC= REPO=$here DRY=0 UPDATE=1 PODS=${PODS:-/data/nwc-pods} PRE=1
+TUNED=${INTGATE_TUNED:-} SEL=all EXCL= MICROC= REPO=$here DRY=0 UPDATE=1 PODS=${PODS:-$(cat "${GATEQ:-/data/nwc-gateq}/podsdir" 2>/dev/null)} PRE=1
+# (pods are vast's, /data/nwc-vast: RunPod's only with the user's say-so, RUNPOD_OK=1 - a gate queue runner started before
+# podsdir existed rented RunPod pods at $0.60/h each, 2026-12-11)
+case ${PODS:-} in ""|/data/nwc-pods*) [ "${RUNPOD_OK:-0}" = 1 ] && [ -n "$PODS" ] || PODS=/data/nwc-vast ;; esac
 OPTS=
 while getopts s:m:w:W:c:p:t:j:x:M:r:nNUPh o; do
     case $o in s|m|w|W|c|p|t|j|x|M|r) OPTS="$OPTS -$o $OPTARG" ;; *) OPTS="$OPTS -$o" ;; esac
@@ -163,7 +166,7 @@ case " $HOSTS " in *" pod:auto"*)
 esac
 
 # ---- the reference data on HF (REFS_HF, private: verditelabs/nwc-refs), for acc:winding on pods ----
-REFS_HF=${REFS_HF:-verditelabs/nwc-refs} REFSOK=0 HFTOK=${HF_TOKEN_FILE:-$HOME/huggingface}
+REFS_HF=${REFS_HF:-verditelabs/nwc-refs} REFSOK=0 HFTOK=${HF_TOKEN_FILE:-$HOME/huggingface} HFCACHE=${HFCACHE-verditelabs/nwc-warm}
 case " $HOSTS " in *" pod:"*)
     [ -r "$HFTOK" ] && { printf 'Authorization: Bearer '; cat "$HFTOK"; } | curl -s -m 30 -H @- "https://huggingface.co/api/models/$REFS_HF/tree/main/refcpu" 2>/dev/null |
         grep -q '"refcpu/train_loss.f32.zst"' && REFSOK=1 ;;
@@ -244,6 +247,10 @@ rsh() {   # HOST CMD: CMD on a remote host
 # can HOST (GPU memory MEM GB, 0: unknown or none) run JOB needing GB?
 # (its own variable names: sh has no locals, and hasjob's call, MEM 0, once set slot's mem to 0, which then popped a 24 GB
 # job onto a 16 GB GPU)
+hfhdr() {   # HOST: the HF token's header onto a pod, over ssh's stdin into /root/.hf_hdr (600); hfdone deletes it
+    { printf 'Authorization: Bearer '; cat "$HFTOK"; echo; } | rsh "$1" "umask 077; cat > /root/.hf_hdr"
+}
+hfdone() { rsh "$1" "rm -f /root/.hf_hdr" < /dev/null; }
 canrun() {
     cr_h=$1 cr_m=$2 cr_g=$3 cr_j=$4
     case $cr_j in cpu|microc) [ $hascpu = 0 ] || [ "$cr_h" = cpu ]; return ;;
@@ -375,7 +382,7 @@ henv() {   # HOST: the environment of intgate-host.sh there (PLAINDONE=1: the ru
              "WIND_REF=/root/refs/ref32 WIND_REFT=/root/refs/refcpu WIND_CKPT=/root/refs/atlas.pt" ;;
     esac
 }
-HOSTHELPERS="gpumem.sh refs.sh"   # (the scripts intgate-host.sh calls from its own directory: shipped with it to a remote host)
+HOSTHELPERS="gpumem.sh refs.sh hfcache.sh"   # (the scripts intgate-host.sh calls from its own directory: shipped with it to a remote host)
 hrun() {   # HOST ARGS: intgate-host.sh ARGS on HOST
     h=$1; shift
     case $(kind "$h") in
@@ -415,8 +422,8 @@ rprep() {
     # the token goes over ssh's stdin into a 600 header file, deleted after; never on a command line or in the env)
     if [ "$(kind "$h")" = pod ] && [ "$REFSOK" = 1 ]; then
         t1=$(date +%s)
-        { printf 'Authorization: Bearer '; cat "$HFTOK"; echo; } | rsh "$h" "umask 077; cat > /root/.hf_hdr" &&
-        rsh "$h" "sh $d/refs.sh $REFS_HF /root/refs; r=\$?; rm -f /root/.hf_hdr; exit \$r" < /dev/null > "$WORK/refs-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _).log" 2>&1 &&
+        hfhdr "$h" &&
+        rsh "$h" "sh $d/refs.sh $REFS_HF /root/refs" < /dev/null > "$WORK/refs-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _).log" 2>&1 &&
             : > "$WORK/refs-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)"
         tline "fetch refs" "$h" "$t1" "$(date +%s)" $? "$(tail -1 "$WORK/refs-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _).log")"
     fi
@@ -465,6 +472,14 @@ rprep() {
         tline "ship warm cache" "$h" "$t1" "$(date +%s)" 0 "$(wc -l < "$lw.new") new of $(wc -l < "$lw") files"
         rm -f "$lw" "$rw" "$lw.new"
     fi
+    # (a pod's kernel cache from HF - HFCACHE, the bundles earlier gates' pods pushed for this compiler: scripts/hfcache.sh,
+    # once per instance each - instead of compiling every kernel cold)
+    if [ "$(kind "$h")" = pod ] && [ -n "$HFCACHE" ] && [ -r "$HFTOK" ]; then
+        t1=$(date +%s)
+        hfhdr "$h" && r=$(rsh "$h" "sh $d/hfcache.sh get $HFCACHE mcc-${MCCREV:-$MCCID} $d/cache" < /dev/null 2>&1 | tail -1)
+        tline "fetch cache (HF)" "$h" "$t1" "$(date +%s)" 0 "$r"
+    fi
+    [ "$(kind "$h")" = pod ] && [ -r "$HFTOK" ] && hfdone "$h"
     rsh "$h" "touch $d/cache/.seeded"
 }
 hasjob() {   # HOST [MEM]: does the queue hold a job it could run (MEM unknown or not given: any GPU job)
@@ -626,6 +641,10 @@ if { [ $ok = 1 ] && [ $UPDATE = 1 ]; } || [ $UPDATE = 2 ]; then
         [ "$(kind "$h")" = local ] && continue
         [ -f "$WORK/lost-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)" ] && continue   # (a host lost mid-run: its kernels with it)
         d=$(rdir "$h")
+        # (a pod's new kernels to HF too, from the pod - its uplink is fast - for the next gates' pods)
+        if [ "$(kind "$h")" = pod ] && [ -n "$HFCACHE" ] && [ -r "$HFTOK" ]; then
+            hfhdr "$h" && echo "intgate: $h: $(rsh "$h" "sh $d/hfcache.sh put $HFCACHE mcc-${MCCREV:-$MCCID} $d/cache" < /dev/null 2>&1 | tail -1)"; hfdone "$h"
+        fi
         # (the pod image's tar has no -T: the list through xargs, which may run tar more than once - concatenated archives,
         # read here with -i; ./.seeded always in it, so an archive comes even with nothing new, and dropped below. With -T
         # every pod's new kernels were lost: "tar: unknown option -T")

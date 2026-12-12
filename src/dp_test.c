@@ -1,4 +1,4 @@
-/* Data parallel: two replicas at batch B / 2 each train as one replica at batch B, and their parameters stay bit for bit
+/* Data parallel: 2 and 4 replicas at batch B / n each train as one replica at batch B, and their parameters stay bit for bit
    equal. On the GPU the replicas are on GPUs 0 and 1 where there are two (else both on one: their own streams and arenas);
    with adamw the copies between them go through pinned host memory (nwc_dp_staged), with sgd straight (peer access) where
    the devices allow it. */
@@ -66,22 +66,27 @@ static int dp(int bk)
 {
     nwc_set_backend(bk);
     int bad = 0;
-    for (int kind = 0; kind < 2; kind++) {
-        const int k = kind ? NT_ADAMW : NT_SGD;
+    for (int v = 0; v < 6; v++) {
+        const int kind = v & 1, reps = v < 2 || v >= 4 ? 2 : 4, k = kind ? NT_ADAMW : NT_SGD;
+        if (v >= 2 && v < 4) setenv("NWC_DP_BUCKET_MB", "0.0005", 1);   /* (4 replicas: buckets of 131 floats, the larger gradients alone) */
+        if (v >= 4) setenv("NWC_VRAM", getenv("DPT_VRAM") ? getenv("DPT_VRAM") : "200K", 1), setenv("NWC_PLAN", "offload", 1);   /* (host offload in the replicas) */
         float l1[STEPS], l2[STEPS], *p1[NP + 1], *p2[NP + 1];
         int64_t n[NP + 1];
         int s1, s2;
         nwc_dp_staged(bk == BK_GPU && kind);   /* GPU, adamw: the copies between replicas through host memory */
         run(k, 1, l1, p1, n, &s1);
-        run(k, 2, l2, p2, n, &s2);
+        run(k, reps, l2, p2, n, &s2);
         nwc_dp_staged(-1);
+        unsetenv("NWC_DP_BUCKET_MB");
+        const nt_mem_info mi = nt_mem_last();
+        if (v >= 4) unsetenv("NWC_VRAM"), unsetenv("NWC_PLAN"), printf("  (the last plan offloaded %d buffers)\n", mi.offload);
         double e = 0, m = 0;
         for (int i = 0; i <= NP; i++)
             for (int64_t j = 0; j < n[i]; j++) e = fmax(e, fabs((double)p1[i][j] - p2[i][j])), m = fmax(m, fabs((double)p1[i][j]));
         double le = 0;
         for (int s = 0; s < STEPS; s++) le = fmax(le, fabs((double)l1[s] - l2[s]) / fabs((double)l1[s]));
-        printf("  %s%s: loss %.6f -> %.6f (1 replica, batch %d) vs %.6f -> %.6f (2 x %d); parameters differ by %.2e (max %.3f), loss %.1e; "
-               "replicas equal %d\n", kind ? "adamw" : "sgd", bk == BK_GPU && kind ? " (staged)" : "", l1[0], l1[STEPS - 1], NB, l2[0], l2[STEPS - 1], NB / 2, e, m, le, s2);
+        printf("  %s%s: loss %.6f -> %.6f (1 replica, batch %d) vs %.6f -> %.6f (%d x %d); parameters differ by %.2e (max %.3f), loss %.1e; "
+               "replicas equal %d\n", kind ? "adamw" : "sgd", bk == BK_GPU && kind ? " (staged)" : "", l1[0], l1[STEPS - 1], NB, l2[0], l2[STEPS - 1], reps, NB / reps, e, m, le, s2);
         bad |= !(fp_le(e, 2e-4 * m) && fp_le(le, 1e-4) && s2 && fp_lt(l1[STEPS - 1], l1[0]));
         for (int i = 0; i <= NP; i++) free(p1[i]), free(p2[i]);
     }

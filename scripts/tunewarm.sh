@@ -1,7 +1,7 @@
 #!/bin/sh
-# scripts/tunewarm.sh [-n] [NET...]: after an mcc bump lands (and warmmain has run), on forlindesk2: the priority nets tuned
-# into the canonical warm cache (/data/nwc-warm), each run through scripts/gpurun.sh (gpu0 between gates: gpu1 is reserved,
-# /data/nwc-gateq/reserve-gpu1), and src/tune_picks.inc regenerated from their picks.
+# scripts/tunewarm.sh [-n] [NET...]: after an mcc bump lands (and warmmain has run): the priority nets tuned on a vast
+# instance (TUNEWARM_GPU=vast, the default; TUNEWARM_VAST=TYPE) into the HF kernel cache, and src/tune_picks.inc regenerated
+# here from their picks. TUNEWARM_GPU=0|1|any: on the desk instead, into /data/nwc-warm (mega's and recon's GPUs now).
 # The tune cache is keyed by the compiler (jit.c tune_salt: a winner can be wrong under another one), so a bump leaves the warm
 # cache with no tuned schedules, and the gates' and warm runs' NWC_TUNE=cached took every kernel's default until it was
 # refilled (winding infer after 67938e1: 72 of its 87 convs). Each net runs as a user's first run does (NWC_TUNE=1, its
@@ -17,7 +17,22 @@ dry=0
 NETS=${*:-winding ultra ufsm_tiny lasagna ink3d}
 here=$(cd "$(dirname "$0")/.." && pwd)
 MCC=${NWC_MCC:-$HOME/.local/mcc/mcc}
-WARM=${TUNEWARM_CACHE:-/data/nwc-warm} GPU=${TUNEWARM_GPU:-any} CKPT=${WINDING_CKPT:-/data/hfmodels/winding_surface_model/atlas.pt}
+GPU=${TUNEWARM_GPU:-vast}
+# (on vast - forlindesk2 is mega's and recon's: one instance of the pool runs every net (gpurun -g vast: this commit, pushed,
+# built there with README's mcc), its cache seeded from and pushed back to the HF kernel cache (RUN_HFPUT, scripts/hfcache.sh),
+# and build/tunewarm.txt brought back for tunepicks.sh here)
+if [ "$GPU" = vast ] && [ $dry = 0 ]; then
+    cd "$here" || exit 1; mkdir -p build; t00=$(date +%s)
+    RUN_FETCH=build/tunewarm.txt RUN_HFPUT=1 sh scripts/gpurun.sh -g vast${TUNEWARM_VAST:+:$TUNEWARM_VAST} \
+        env TUNEWARM_GPU=here sh scripts/tunewarm.sh $NETS || echo "tunewarm: the vast run failed"
+    [ -s build/tunewarm.txt ] && sh scripts/tunepicks.sh -u build/tunewarm.txt
+    echo "tunewarm: $(($(date +%s) - t00)) s (vast); commit src/tune_picks.inc"; exit 0
+fi
+WARM=${TUNEWARM_CACHE:-/data/nwc-warm} CKPT=${WINDING_CKPT:-/data/hfmodels/winding_surface_model/atlas.pt}
+if [ "$GPU" = here ]; then   # (on the instance: its cache, and the public atlas checkpoint from HF)
+    WARM=${NWC_CACHE:-/root/cache}; CKPT=/root/atlas.pt
+    [ -s $CKPT ] || curl -sfL --retry 3 -o $CKPT https://huggingface.co/scrollprize/winding_surface_model/resolve/main/atlas_joint_192_v4_step9000.pt
+fi
 O=$here/build/tunewarm.txt LOG=$here/build/tunewarm
 echo "tunewarm: nets $NETS into $WARM on -g $GPU with $MCC; picks noted in $O"
 [ $dry = 1 ] && exit 0
@@ -28,7 +43,8 @@ unset NWC_SEARCH
 t00=$(date +%s)
 run() {   # run NAME CMD...: one run under a GPU's lock (gpurun: one at most 30 min if a gate comes), its output in build/tunewarm/NAME.txt (sh has no locals: not $n)
     rn=$1; shift; t0=$(date +%s)
-    sh scripts/gpurun.sh -g "$GPU" "$@" > "$LOG/$rn.txt" 2>&1 || echo "tunewarm: $rn failed ($LOG/$rn.txt)"
+    if [ "$GPU" = here ]; then "$@" > "$LOG/$rn.txt" 2>&1 || { echo "tunewarm: $rn failed"; tail -5 "$LOG/$rn.txt"; }
+    else sh scripts/gpurun.sh -g "$GPU" "$@" > "$LOG/$rn.txt" 2>&1 || echo "tunewarm: $rn failed ($LOG/$rn.txt)"; fi
     echo "tunewarm: $rn $(($(date +%s) - t0)) s, $(wc -l < "$O") picks noted"
 }
 for n in $NETS; do
@@ -40,5 +56,5 @@ for n in $NETS; do
         run "$n.infer" build/examples/nets/$n infer 1
     fi
 done
-[ -s "$O" ] && sh scripts/tunepicks.sh -u "$O"   # (-u: the device's other picks kept, the 16 nets tunepicks.sh covers besides)
+[ "$GPU" != here ] && [ -s "$O" ] && sh scripts/tunepicks.sh -u "$O"   # (-u: the device's other picks kept, the 16 nets tunepicks.sh covers besides)
 echo "tunewarm: $(($(date +%s) - t00)) s"

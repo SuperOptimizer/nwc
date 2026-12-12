@@ -18,6 +18,7 @@
 set -u
 N=$1 CMD=$2
 P=$(cd "$(dirname "$0")" && pwd); export PODS=$P
+TREE=${TRAIN_NWC:-/data/ovs/vastmain}   # (an nwc checkout on main: its scripts/podmcc.sh builds the instance's mcc)
 S=$P/$N/ssh KEEP=${TRAIN_KEEP:-/data/mega/ckpt/$N}
 REPO=${TRAIN_REPO:-https://github.com/SuperOptimizer/mega} REF=${TRAIN_REF:-main}
 MREV=${TRAIN_MCC:-$(cat "$HOME/.local/mcc/VERSION" 2>/dev/null)}
@@ -30,13 +31,13 @@ printf '#!/bin/sh\nshift\nexec sh %s "$*"\n' "$S" > "$P/$N/rsh"
 setup() {   # the instance's repo, mcc and the command's start
     sh "$S" "cd /root && { [ -d mega/.git ] || git clone -q --recurse-submodules $REPO mega; } && cd mega && git fetch -q origin $REF &&
         git checkout -q -f FETCH_HEAD && git submodule update -q --init --recursive && git log --oneline -1" || return 1
-    sh "$S" "cat > /root/podmcc.sh" < /data/nwc-pods/podmcc.sh || return 1
+    sh "$S" "cat > /root/podmcc.sh" < "$TREE/scripts/podmcc.sh" || return 1
     # (the checkpoint repo's token: over ssh's stdin into a 600 file, never in the instance's env, its onstart or the vast
     # API body - those show in vast's console and logs; CMD gets its path, HF_TOKEN_FILE)
     if [ -n "${TRAIN_RESUME_URL:-}" ] && [ -s "$TOKF" ]; then
         sh "$S" "umask 077; cat > /root/.hf_token && chmod 600 /root/.hf_token" < "$TOKF" || return 1
     fi
-    sh "$S" "if [ \"\$(cat /usr/VERSION 2>/dev/null)\" = $MREV ] && [ -x /usr/mcc ]; then ln -sf /usr/mcc /root/mcc; else
+    sh "$S" "if [ \"\$(cat /usr/VERSION 2>/dev/null)\" = $MREV ] && [ -x /usr/mcc ]; then rm -rf /root/mccd && mkdir -p /root/mccd && for f in mcc linux-x64 cuda VERSION; do ln -s /usr/\$f /root/mccd/\$f; done && ln -sf /root/mccd/mcc /root/mcc; else
         [ -x /root/mcc-$MREV/mcc ] || sh /root/podmcc.sh $MREV /root/mcc-$MREV > /root/podmcc.log 2>&1 || exit 1; ln -sf /root/mcc-$MREV/mcc /root/mcc; fi" || return 1
 }
 start() {   # CMD in the background on the instance, unless it runs already or has ended

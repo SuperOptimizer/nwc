@@ -36,6 +36,10 @@ int nwc_net_child(int argc, char **argv)
     const char *out = argv[0];
     const int steps = atoi(argv[1]);
     int B = atoi(argv[2]);
+    /* NWC_TEST_DEVICES=n: data-parallel replicas; NWC_TEST_ACC=k: each step's batch in k micro-batches (split over the
+       replicas), their gradients accumulated unreduced and all-reduced once for the optimiser (nt_grad_reduce, nt_allreduce) */
+    const int ndev = getenv("NWC_TEST_DEVICES") ? atoi(getenv("NWC_TEST_DEVICES")) : 1, K = getenv("NWC_TEST_ACC") ? atoi(getenv("NWC_TEST_ACC")) : 1;
+    nt_set_devices(ndev);
     nt w1 = nt_param("w1", 2, (int64_t[]){DI, DH}), b1 = nt_param("b1", 1, (int64_t[]){DH});
     nt w2 = nt_param("w2", 2, (int64_t[]){DH, 1}), b2 = nt_param("b2", 1, (int64_t[]){1});
     nt_init_normal(w1, 0.4, 1), nt_init_normal(w2, 0.3, 2);
@@ -77,14 +81,47 @@ int nwc_net_child(int argc, char **argv)
             for (int i = 0; i < B; i++) ix[i] = nt_net_sample(n, i);
         for (int i = 0; i < B; i++) sample(ix[i], x + i * DI, y + i);
         float l = 0;
-        nt_step_begin();
-        nt X = nt_input(NT_F32, 2, (int64_t[]){B, DI}, x), Y = nt_input(NT_F32, 2, (int64_t[]){B, 1}, y);
-        nt L = nt_mse(nt_linear(nt_tanh(nt_linear(X, w1, b1)), w2, b2), Y);
-        nt g[4];
-        nt_grad(L, 4, ps, g);
-        nt_opt_step(&o, g);
-        nt_out(L, &l);
-        nt_step_end();
+        if (ndev > 1 || K > 1) {   /* (the global batch B: k micro-batches of B / k rows, each split over the replicas) */
+            static nt acc[4];
+            for (int i = 0; i < 4 && K > 1 && !acc[i]; i++) {
+                char an[16];
+                snprintf(an, sizeof an, "acc%d", i);
+                acc[i] = nt_state(an, nt_rank(ps[i]), (int64_t[]){nt_dim(ps[i], 0), nt_rank(ps[i]) > 1 ? nt_dim(ps[i], 1) : 1});
+            }
+            const int mb = B / K;
+            for (int k = 0; k < K; k++) {
+                float lk = 0;
+                nt_step_begin();
+                nt X = nt_input_split(NT_F32, 2, (int64_t[]){mb, DI}, x + (size_t)k * mb * DI), Y = nt_input_split(NT_F32, 2, (int64_t[]){mb, 1}, y + (size_t)k * mb);
+                nt L = nt_mse(nt_linear(nt_tanh(nt_linear(X, w1, b1)), w2, b2), Y);
+                nt g[4];
+                nt_grad_reduce(K == 1);
+                nt_grad(L, 4, ps, g);
+                nt_grad_reduce(1);
+                if (K == 1) nt_opt_step(&o, g);
+                else
+                    for (int i = 0; i < 4; i++) nt_assign(acc[i], k ? nt_add(acc[i], g[i]) : g[i]);
+                nt_out(L, &lk);
+                nt_step_end();
+                l += lk / (float)K;
+            }
+            if (K > 1) {
+                nt_step_begin();
+                nt g[4];
+                for (int i = 0; i < 4; i++) g[i] = nt_muls(nt_allreduce(acc[i]), 1.0 / K);
+                nt_opt_step(&o, g);
+                nt_step_end();
+            }
+        } else {
+            nt_step_begin();
+            nt X = nt_input(NT_F32, 2, (int64_t[]){B, DI}, x), Y = nt_input(NT_F32, 2, (int64_t[]){B, 1}, y);
+            nt L = nt_mse(nt_linear(nt_tanh(nt_linear(X, w1, b1)), w2, b2), Y);
+            nt g[4];
+            nt_grad(L, 4, ps, g);
+            nt_opt_step(&o, g);
+            nt_out(L, &l);
+            nt_step_end();
+        }
         fprintf(f, "S %lld", (long long)st);
         for (int i = 0; i < B; i++) fprintf(f, " %lld", (long long)ix[i]);
         fprintf(f, " L %.9g\n", l);
@@ -712,6 +749,43 @@ static int test_net_resume(void)
     return bad;
 }
 NWC_TEST_F(net_resume, NWC_T_QUICK);
+
+/* an elastic resume: a run on 2 replicas (a batch of 4, 2 rows each) killed at step 7 goes on from its checkpoint on 1 replica
+   with 2 micro-batches of 2 (the same global batch, the gradients accumulated and all-reduced once), and on 4 replicas of 1
+   row, and ends where an undisturbed 2-replica run does; the micro-batch path itself against the plain one (2 replicas, 2
+   micro-batches of 2 = 4 replicas of 1) */
+static int test_net_elastic(void)
+{
+    if (setup()) return 1;
+    int bad = 0;
+    char ce[600], ce2[600];
+    snprintf(ce, sizeof ce, "NWC_CKPT_DIR=%s/eck", dir), snprintf(ce2, sizeof ce2, "NWC_CKPT_DIR=%s/eck2", dir);
+    const char *e[] = {"NWC_NET=", "NWC_TEST_DATASET=50", "NWC_TEST_OPT=adamw", "NWC_CKPT_EVERY=2", ce, "NWC_TEST_DEVICES=2", "NWC_TEST_DIE_AT=7", nullptr};
+    reap(worker("el", 12, 4, e), 230);
+    e[5] = "NWC_TEST_DEVICES=1", e[6] = "NWC_TEST_ACC=2";
+    CHECK(!reap(worker("el", 12, 4, e), 230), "the resumed run (1 replica, 2 micro-batches) failed");
+    e[4] = ce2, e[5] = "NWC_TEST_DEVICES=2", e[6] = "NWC_TEST_DIE_AT=7";
+    reap(worker("el4", 12, 4, e), 230);
+    e[5] = "NWC_TEST_DEVICES=4", e[6] = nullptr;
+    CHECK(!reap(worker("el4", 12, 4, e), 230), "the resumed run (4 replicas) failed");
+    const char *u[] = {"NWC_NET=", "NWC_TEST_DATASET=50", "NWC_TEST_OPT=adamw", "NWC_TEST_DEVICES=2", nullptr};
+    CHECK(!reap(worker("eu", 12, 4, u), 230), "the undisturbed run failed");
+    const char *m[] = {"NWC_NET=", "NWC_TEST_DATASET=50", "NWC_TEST_OPT=adamw", "NWC_TEST_DEVICES=2", "NWC_TEST_ACC=2", nullptr};
+    CHECK(!reap(worker("em", 12, 4, m), 230), "the micro-batched run failed");
+    const char *f[] = {"NWC_NET=", "NWC_TEST_DATASET=50", "NWC_TEST_OPT=adamw", "NWC_TEST_DEVICES=4", nullptr};
+    CHECK(!reap(worker("ef", 12, 4, f), 230), "the 4-replica run failed");
+    res R = {0}, R4 = {0}, U = {0}, M = {0}, F = {0};
+    CHECK(!load("el", &R) && !load("el4", &R4) && !load("eu", &U) && !load("em", &M) && !load("ef", &F), "results missing");
+    CHECK(R.nst == 12 && R4.nst == 12 && U.nst == 12, "steps %d %d %d", R.nst, R4.nst, U.nst);
+    for (int s = 0; s < 12 && !bad; s++) CHECK(R.idx[s] && U.idx[s] && !strcmp(R.idx[s], U.idx[s]), "step %d reads other samples", s);
+    printf("  resumed on 1 replica x 2 micro-batches vs 2 replicas undisturbed: %.3g; on 4 replicas: %.3g; 2 x 2 micro vs 4 x 1: %.3g; "
+           "loss at the end %.6f %.6f %.6f\n", pdiff(&R, &U), pdiff(&R4, &U), pdiff(&M, &F), R.loss[11], R4.loss[11], U.loss[11]);
+    CHECK(pdiff(&R, &U) < 1e-6 && pdiff(&R4, &U) < 1e-6 && pdiff(&M, &F) < 1e-6, "elastic runs differ");
+    unload(&R), unload(&R4), unload(&U), unload(&M), unload(&F);
+    finish(bad, (const char *[]){"el.log", "el4.log", "eu.log", "em.log", "ef.log", nullptr});
+    return bad;
+}
+NWC_TEST_F(net_elastic, NWC_T_QUICK);
 
 /* fp8 gradients with error feedback converge as f32 ones do (adamw, sync, two workers); bf16 too */
 static int test_net_ef(void)

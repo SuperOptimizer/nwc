@@ -75,6 +75,7 @@ typedef struct {
                                     sp: 2:4 weights on the sparse mma (kern dsp): bf16 m16n8k32; mx 1 e4m3 m16n8k64 (64 channels a
                                     chunk, one scale for them: emit_mxsp_fix); mx 2 pair-wise 4:8 e2m1 m16n8k128 on tap pairs */
     int qo;                      /* the output a stored format the epilogue writes (kern qo) */
+    int vs;                      /* per-voxel channel sums in the epilogue (kern nxo, fwd_vstats): every channel in one warp */
     int msk, mblk;               /* block sparsity with blocks of whole tiles (lower.c mask_exact): the blocks' z extent */
     int sq;                      /* the input an expression the staging rounds to e4m3 (3) / e2m1 (4) blocks (kern dmx 3, 4): mx only */
     int w4;                      /* an e2m1 input (dmx 2, 4) widened to e4m3 in staging onto the e4m3 mma (mx 1; NWC_MXF4=0) */
@@ -108,6 +109,7 @@ static size_t qx_et(const dplan *c) { return ((size_t)c->R * c->TX * 33 + 1) / 2
 enum { WQ_ZS = 130 * 33 };
 static int plan_ok(const dplan *c)
 {
+    if (c->vs && (c->wg || !c->bf || c->wino || c->t5 || c->WM != 1 || c->Cop != c->BM || c->BM != 16 * c->MT)) return 0;
     if (c->wgq) return 1;
     if (c->t5)
         return c->smem <= 227 * 1024 && c->ST >= 2 && c->ST <= 6 && (c->TZ == 1 || c->TZ == 2 || c->TZ == 4) && (!c->qo || c->qo == ST_BF16 || c->Co > 32);
@@ -194,6 +196,7 @@ static void plan(const kern *k, dplan *c)
     c->w4 = (k->dmx == 2 || k->dmx == 4) && ((f4e && !strcmp(f4e, "0")) || k->w8 || (!nwc_gpu_has(GPU_MXMMA) && !t5_elig(k, dv, 2)));
     c->mx = !k->dmx ? 0 : (k->dmx == 2 || k->dmx == 4) && !c->w4 ? 2 : 1;
     c->qo = k->kind == K_CONV ? (k->qo ? k->qo : k->q2 ? (int)k->p.prog->slot[k->q2 - 1].dt : 0) : 0;
+    c->vs = k->kind == K_CONV && !d[0] && k->nxo > 0;
     c->msk = k->kind == K_CONV && k->msk && k->mblk[0] % 8 == 0 && k->mblk[1] % 8 == 0 && k->mblk[2] % 8 == 0, c->mblk = (int)k->mblk[0];
     if (c->qo && (!c->bf || c->wg)) nwc_fail("conv: a stored output needs the bf16 forward form");
     c->N = d[1], c->Ci = d[2], c->Co = d[3];
@@ -233,8 +236,8 @@ static void plan(const kern *k, dplan *c)
        Not with what only the direct kernels do: 2:4 weights (dsp), a stored output (qo), a block mask, a phase, a space-to-depth */
     const int wd = k->kind == K_CONVW || k->wino == 1 ? k->wino : dv[8];
     const char *we = getenv("NWC_WINO");
-    c->t5 = t5_elig(k, dv, c->mx) && !c->w4;
-    c->wino = !c->t5 && !c->wg && c->bf && !c->mx && !k->dsp && !c->qo && !(k->kind == K_CONV && k->oex) && !k->msk && !k->dph[0] && !k->s2d && KD == 3 && KH == 3 && KW == 3 && !(we && !strcmp(we, "0")) && (wd ? wd == 2 : wino_default(c));
+    c->t5 = t5_elig(k, dv, c->mx) && !c->w4 && !c->vs;
+    c->wino = !c->t5 && !c->vs && !c->wg && c->bf && !c->mx && !k->dsp && !c->qo && !(k->kind == K_CONV && k->oex) && !k->msk && !k->dph[0] && !k->s2d && KD == 3 && KH == 3 && KW == 3 && !(we && !strcmp(we, "0")) && (wd ? wd == 2 : wino_default(c));
     if (c->t5) {   /* 128 output channels x TZ 8 8 voxels a block; 8 warps as the bf16 form's 2 x 4 for its epilogue */
         c->BM = 128, c->CK = c->mx == 2 ? 256 : c->mx ? 128 : 64, c->WM = 2, c->WN = 4, c->MT = 4, c->nthr = 256, c->MB = 1;
         c->TZ = c->O[0] == 1 ? 1 : 2;
@@ -306,6 +309,7 @@ static void plan(const kern *k, dplan *c)
         if (dv[1]) c->WM = dv[1];
         if (dv[2]) c->CK = dv[2];
         if (dv[5]) nw = dv[5];
+        if (c->vs) c->WM = 1;   /* (fwd_vstats: a voxel's channels in one warp) */
         c->MT = c->BM / 16 / c->WM;
         c->WN = nw / c->WM;
         c->R = c->TZ * c->TY;
@@ -1594,6 +1598,55 @@ static int64_t out_dx(const jprog *p, const kern *k)
     return (cl ? cl : 1) * (k->dph[0] ? k->dph[2] : 1);
 }
 
+/* the per-voxel sums over the channels (lower.c add_vstats; plan: the block's channels all in one warp, WM 1, one block of
+   them): for each of the thread's voxels, its summands added over its channels (i, h), then over the 8 lanes g holding the
+   voxel's other channels (a butterfly: every lane the total, in the same order every run); a sum reading another's total (a
+   variance about the mean) after it, the total as the float v<15 + j>; lane g 0 stores them. The epilogue's value ev: the
+   conv's, through its epilogue expression (oex) when it has one */
+static void fwd_vstats(sbuf *b, const jprog *p, const kern *k, const dplan *c)
+{
+    if (!c->vs) return;
+    char *ot = k->oex ? stat_text(k, k->oex, 20) : nullptr, *xt[8];
+    for (int a = 0; a < k->nxo; a++) {
+        if ((int)p->slot[k->xo[a]].dt != NT_F32) nwc_fail("conv: a per-voxel sum stored %d", (int)p->slot[k->xo[a]].dt);
+        xt[a] = stat_text(k, k->xr[a], 24);
+    }
+    const int64_t O0 = c->O[0], O1 = c->O[1], O2 = c->O[2];
+    for (int j = 0; j < c->NT; j++)
+        for (int x = 0; x < 2; x++) {
+            sb(b, "    {\n        const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t + %d;\n", j, x);
+            sb(b, "        const int in = oz < %lld && oy < %lld && ox < %lld;\n        const int64_t v10 = n, v12 = oz, v13 = oy, v14 = ox;\n", (long long)O0,
+               (long long)O1, (long long)O2);
+            for (int pass = 0; pass < 2; pass++)
+                for (int a = 0; a < k->nxo; a++) {
+                    if ((k->vsk[a] >= 0) != pass) continue;
+                    sb(b, "        float vs%d = 0.f;\n", a);
+                    for (int i = 0; i < c->MT; i++)
+                        for (int h = 0; h < 2; h++) {
+                            sb(b, "        {\n            const int64_t co = cb * %d + (wm * %d + %d) * 16 + g + %d;\n", c->BM, c->MT, i, h * 8);
+                            sb(b, "            if (in && co < %lld) {\n                const int64_t v11 = co;\n", (long long)c->Co);
+                            if (ot) sb(b, "                float vv;\n                {\n                    const float ev = d%d_%d_%d;\n%s                    vv = t%d;\n                }\n", i, j,
+                                       2 * h + x, ot, k->oex);
+                            else sb(b, "                const float vv = d%d_%d_%d;\n", i, j, 2 * h + x);
+                            sb(b, "                {\n                    const float ev = vv;\n");
+                            for (int q = 0; q < a; q++)
+                                if (k->vsk[a] == q) sb(b, "                    const float v%d = vs%d;\n", 15 + q, q);
+                            sb(b, "%s                    vs%d += t%d;\n                }\n            }\n        }\n", xt[a], a, k->xr[a]);
+                        }
+                    for (int m = 4; m <= 16; m *= 2) sb(b, "        vs%d += __shfl_xor_sync(0xffffffffu, vs%d, %d);\n", a, a, m);
+                }
+            const int64_t cl = p->slot[k->xo[0]].cl;
+            for (int a = 0; a < k->nxo; a++) {
+                const int64_t ca = p->slot[k->xo[a]].cl;
+                sb(b, "        if (g == 0 && in) b%d[(((int64_t)n * %lld + oz) * %lld + oy) * %lldll * %lld + (int64_t)ox * %lld] = vs%d;\n", k->xo[a], (long long)O0, (long long)O1,
+                   (long long)O2, (long long)(ca ? ca : 1), (long long)(ca ? ca : 1), a);
+            }
+            (void)cl;
+            sb(b, "    }\n");
+        }
+    for (int a = 0; a < k->nxo; a++) free(xt[a]);
+    free(ot);
+}
 /* the forward form's epilogue (bf16 and mx: the m16n8 accumulators): the output, the group statistics */
 static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
 {
@@ -1602,6 +1655,7 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
     const int pair = c->O[2] % 2 == 0 && !cl && !k->dph[0];
     char oi[512];
     out_at(oi, sizeof oi, p, k, c, "oz", "oy", "ox");
+    fwd_vstats(b, p, k, c);   /* (first: the stores below may round the accumulators to a stored format) */
     if (qx_tiled(p, k)) fwd_store_qx(b, p, k, c);
     else if (k->qo) fwd_store_q(b, p, k, c, k->out, k->qo);
     for (int i = 0; !k->qo && i < c->MT; i++)

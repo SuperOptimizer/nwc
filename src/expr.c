@@ -116,6 +116,7 @@ void x_clone(xpool *d, const xpool *s)
 int x_cf(xpool *p, double v) { return mk(p, (xn){.k = X_CF, .ty = TY_F, .f = (double)(float)v}); }
 int x_ci(xpool *p, int64_t v) { return mk(p, (xn){.k = X_CI, .ty = TY_I, .i = v}); }
 int x_var(xpool *p, int v) { return p->vext[v] == 1 ? x_ci(p, 0) : mk(p, (xn){.k = X_VAR, .ty = TY_I, .a = v}); }
+int x_fvar(xpool *p, int v) { return mk(p, (xn){.k = X_VAR, .ty = TY_F, .a = v}); }
 
 int x_load(xpool *p, int slot, int index)
 {
