@@ -716,7 +716,10 @@ static int ssl(int argc, char **argv)
     (void)ssl_graph(&c, &d[0]);
     nt_step_end();
     if (load(ckpt)) return 1;
-    if (strcmp(ckpt, "none")) fprintf(stderr, "megadv ssl: heads: %d tensors\n", nt_load_pt(ckpt, "teacher", ""));
+    if (strcmp(ckpt, "none")) {   /* (the heads' first KD / KI prototypes of the checkpoint's 131072: NWC_PT_ROWS) */
+        setenv("NWC_PT_ROWS", "1", 0);
+        fprintf(stderr, "megadv ssl: heads: %d tensors\n", nt_load_pt(ckpt, "teacher", ""));
+    }
     nt sp[1024], tp[1024], trp[1024];   /* the EMA pairs (student, teacher) and the trained */
     int ne = 0, ntr = 0;
     for (int i = 0; i < NPS; i++) {
