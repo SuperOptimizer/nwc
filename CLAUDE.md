@@ -29,6 +29,8 @@ net in examples/nets/.
     build/nwc test --quick                     # inner loop
     build/nwc test --area conv,mx              # one area
     scripts/testmodes.sh                       # GPU suite in def / fp8 / mx4 / graphopt
+- `make` runs microbuild (BUILD; github.com/SuperOptimizer/microbuild) when it is on PATH, the old rules otherwise (`MB=`):
+  same commands, same bytes. A build rule changes in BUILD and in the Makefile's fallback alike, until the fallback goes.
 - Tests: `NWC_TEST(name)` / `NWC_TEST_F(name, flags)` in `*_test.c`. A test that needs special hardware
   (sm_100a/sm_103a tcgen05, block-scaled mma) must be `NWC_T_HW`: under `NWC_TEST_REQUIRE_GPU=1` any other skip fails.
   A test that is inherently f32 is `NWC_T_PLAIN` (keep it through merges: losing it fails 7 ink tests under fp8/mx4).

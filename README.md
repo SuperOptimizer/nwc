@@ -14,6 +14,8 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
 time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc bac8e1f (`~/.local/mcc-bac8e1f`, microc main).
+With [microbuild](https://github.com/SuperOptimizer/microbuild) on PATH, `make` is a shim over it (`BUILD` holds the
+rules: the same commands and bytes, cached by content across checkouts; a no-op build takes ~5 ms); without it, make builds as before.
 
     make                                     # build/nwc (CLI + tests) and build/libnwc.a
     MCUDA_BACKEND=cpu build/nwc test         # all tests on the CPU (make check: same, default env)

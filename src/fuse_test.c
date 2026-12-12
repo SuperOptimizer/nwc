@@ -381,6 +381,60 @@ static int test_fuse_cln_reflect(void)
 }
 NWC_TEST_F(fuse_cln_reflect, NWC_T_PLAIN);
 
+/* a channel LayerNorm after a direct conv (megadv's stem: LayerNormNd, its bias, ReLU): its per-voxel mean and variance summed
+   in the conv's epilogue (lower.c find_vstats), not by two kernels reading the conv's output again; the same loss and gradients
+   as without (NWC_NO_VSTAT=1), at 32 / 48 (channels padded to the block) / 64 channels, an odd tile edge, a batch of 2 */
+static int vst_run(int64_t C, int64_t *nk, float *out)
+{
+    enum { D = 13 };
+    static float x[2 * 3 * D * D * D];
+    for (int i = 0; i < 2 * 3 * D * D * D; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    nt W = nt_param("w", 5, (int64_t[]){C, 3, 3, 3, 3}), Bc = nt_param("bc", 1, (int64_t[]){C}), G = nt_param("g", 1, (int64_t[]){C}), B = nt_param("b", 1, (int64_t[]){C});
+    nt_init_he(W, 3 * 27, 1), nt_init_uniform(Bc, -0.5, 0.5, 2), nt_init_uniform(G, 0.8, 1.2, 3), nt_init_uniform(B, -0.1, 0.1, 4);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){2, 3, D, D, D}, x);
+    nt h = nt_add(nt_conv(X, W, nullptr, (int[]){1, 1, 1}, nullptr, 1), nt_reshape(Bc, 5, (int64_t[]){1, C, 1, 1, 1}));
+    nt c = nt_sub(h, nt_mean(h, 2, 1));
+    nt y = nt_mul(c, nt_rsqrt(nt_adds(nt_mean(nt_square(c), 2, 1), 1e-5)));
+    y = nt_relu(nt_add(nt_mul(y, nt_reshape(G, 5, (int64_t[]){1, C, 1, 1, 1})), nt_reshape(B, 5, (int64_t[]){1, C, 1, 1, 1})));
+    nt l = nt_mean_all(nt_square(nt_adds(y, -0.4))), g[3];
+    nt_grad(l, 3, (nt[]){W, Bc, G}, g);
+    nt_out(l, out), nt_out(g[0], out + 1), nt_out(g[1], out + 1 + C * 81), nt_out(g[2], out + 1 + C * 82);
+    nt_step_end();
+    *nk = nt_mem_last().kernels;
+    nt_free_all();
+    return (int)(1 + C * 83);
+}
+static int test_fuse_vstat(void)
+{
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    static float a[1 + 64 * 83], b[1 + 64 * 83];
+    const char *g0 = getenv("NWC_GEMM");
+    char gs[32] = "";
+    if (g0) snprintf(gs, sizeof gs, "%s", g0);
+    setenv("NWC_GEMM", "bf16", 1);
+    int bad = 0;
+    for (int64_t C = 32; C <= 64; C += 16) {
+        int64_t k0, k1;
+        setenv("NWC_NO_VSTAT", "1", 1);
+        nwc_jit_reset();
+        const int n = vst_run(C, &k0, a);
+        unsetenv("NWC_NO_VSTAT");
+        nwc_jit_reset();
+        vst_run(C, &k1, b);
+        nwc_jit_reset();
+        double e = 0, mx = 0;
+        for (int i = 0; i < n; i++) mx = fmax(mx, fabs(a[i]));
+        for (int i = 0; i < n; i++) e = fmax(e, fabs(a[i] - b[i]) / mx);
+        printf("  C %lld: kernels %lld -> %lld, loss %.6f %.6f, max rel diff %.1e\n", (long long)C, (long long)k0, (long long)k1, a[0], b[0], e);
+        bad |= e > 1e-4 || (env_backend() == BK_GPU && k1 >= k0);
+    }
+    if (gs[0]) setenv("NWC_GEMM", gs, 1);
+    else unsetenv("NWC_GEMM");
+    return bad;
+}
+NWC_TEST(fuse_vstat);
+
 /* two branches' data gradients summed (a residual's, a skip's, a group norm's): the later data-gradient conv's epilogue
    adds the other's (lower.c find_epis), the sum not a map of its own; the same gradients as without (NWC_NO_EPI=1) */
 static int gacc_run(int64_t *nk, float *out)

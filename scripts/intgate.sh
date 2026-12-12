@@ -56,7 +56,10 @@ if [ "${INTGATE_DIRECT:-0}" != 1 ] && [ "${GATEQ:-}" != 0 ] && [ -w "$(dirname "
     case " $* " in *" pod:"*|*" ssh:"*|*" -n "*|*" -h "*) ;; *) exec sh "$here/scripts/gateq.sh" submit "$@" ;; esac
 fi
 SHA= MCC=${NWC_MCC:-$HOME/.local/mcc/mcc} WORK= WARM=${INTGATE_WARM:-/data/nwc-warm} COSTS=$here/scripts/intgate-costs.txt PREV=
-TUNED=${INTGATE_TUNED:-} SEL=all EXCL= MICROC= REPO=$here DRY=0 UPDATE=1 PODS=${PODS:-/data/nwc-pods} PRE=1
+TUNED=${INTGATE_TUNED:-} SEL=all EXCL= MICROC= REPO=$here DRY=0 UPDATE=1 PODS=${PODS:-$(cat "${GATEQ:-/data/nwc-gateq}/podsdir" 2>/dev/null)} PRE=1
+# (pods are vast's, /data/nwc-vast: RunPod's only with the user's say-so, RUNPOD_OK=1 - a gate queue runner started before
+# podsdir existed rented RunPod pods at $0.60/h each, 2026-12-11)
+case ${PODS:-} in ""|/data/nwc-pods*) [ "${RUNPOD_OK:-0}" = 1 ] && [ -n "$PODS" ] || PODS=/data/nwc-vast ;; esac
 OPTS=
 while getopts s:m:w:W:c:p:t:j:x:M:r:nNUPh o; do
     case $o in s|m|w|W|c|p|t|j|x|M|r) OPTS="$OPTS -$o $OPTARG" ;; *) OPTS="$OPTS -$o" ;; esac

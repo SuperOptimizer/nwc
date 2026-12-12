@@ -148,11 +148,23 @@ submit() {
     [ -x "$MCC" ] || { echo "intgate: no mcc at $MCC" >&2; exit 2; }
     key="-m $MCC$key :: $hosts" args="-m $MCC$args"
     mkdir -p "$Q/req" "$Q/res" "$Q/log" || exit 2
-    id=$(date +%s)-$$
-    printf 'sha %s\nrepo %s\nkey %s\nargs %s\nhosts %s\nwork %s\nland %s\nfront %s\n' "$FULL" "$REPO" "$key" "$args" "$hosts" "$WORK" "$land" "${GATEQ_FRONT:-0}" > "$Q/req/.$id"
-    mv "$Q/req/.$id" "$Q/req/$id"
+    # (the same commit, options and hosts already queued - its waiter gone, e.g. a reboot, and this a resubmit: wait on that
+    # request instead of queuing it twice)
+    id=
+    for r in $(ls "$Q/req" 2>/dev/null); do
+        [ "$(field sha "$r")" = "$FULL" ] && [ "$(field key "$r")" = "$key" ] && [ "$(field land "$r")" = "$land" ] && { id=$r; break; }
+    done
+    if [ -n "$id" ]; then log "$(echo "$FULL" | cut -c1-8) already queued as $id: waiting on it"
+    else
+        id=$(date +%s)-$$
+        printf 'sha %s\nrepo %s\nkey %s\nargs %s\nhosts %s\nwork %s\nland %s\nfront %s\n' "$FULL" "$REPO" "$key" "$args" "$hosts" "$WORK" "$land" "${GATEQ_FRONT:-0}" > "$Q/req/.$id"
+        mv "$Q/req/.$id" "$Q/req/$id"
+    fi
     tp=
-    trap 'rm -f "$Q/req/$id"; [ -n "$tp" ] && kill $tp 2>/dev/null; exit 130' INT TERM HUP
+    # (a waiter killed by the host shutting down leaves its request queued: the runner after the reboot gates it again,
+    # and a resubmit waits on it; any other kill withdraws it)
+    trap 'case $(systemctl is-system-running 2>/dev/null) in stopping) ;; *) rm -f "$Q/req/$id" ;; esac
+          [ -n "$tp" ] && kill $tp 2>/dev/null; exit 130' INT TERM HUP
     n=$(ls "$Q/req" | wc -l)
     log "$(echo "$FULL" | cut -c1-8) queued as $id ($((n - 1)) ahead or alongside; scripts/gateq.sh list)"
     shown=
@@ -552,6 +564,8 @@ run() {
     flock -n 9 || exit 0
     [ -d "$QR/.git" ] || timeout 900 git clone -q "${NWC_REPO:-https://github.com/SuperOptimizer/nwc}" "$QR" || { log "no clone at $QR"; exit 1; }
     log "runner $$"
+    # (a run marker no runner owns: a batch the last runner was gating when it died - a reboot. Its requests are gated again)
+    for f in $(ls "$Q/run" 2>/dev/null); do log "request $f was being gated by a runner that is gone: queued again"; rm -f "$Q/run/$f"; done
     reserve
     while :; do
         hold
