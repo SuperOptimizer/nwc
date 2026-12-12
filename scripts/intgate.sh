@@ -180,7 +180,8 @@ case " $HOSTS " in *" pod:"*)
         [ -r "$HFTOK" ] || break
         r=$({ printf 'Authorization: Bearer '; cat "$HFTOK"; } | curl -s -m 30 -H @- -w '\n%{http_code}' "https://huggingface.co/api/models/$REFS_HF/tree/main/refcpu" 2>/dev/null)
         case $(printf '%s' "$r" | tail -1) in
-        200) printf '%s' "$r" | grep -q '"refcpu/train_loss.f32.zst"' && REFSOK=1; break ;;
+        200) if printf '%s' "$r" | grep -q '"refcpu/train_loss.f32.zst"'; then REFSOK=1
+             else echo "intgate: $REFS_HF lists no refcpu/train_loss.f32.zst (refs incomplete): acc:winding cannot run on pods"; fi; break ;;
         429) w=$(printf '%s' "$r" | grep -o '"retryAfter": *[0-9]*' | grep -o '[0-9]*$'); w=${w:-60}; [ "$w" -gt 300 ] && w=300
              echo "intgate: HF rate limit on the refs listing, waiting ${w} s"; [ $i = 3 ] || sleep $((w + 2)) ;;
         *) echo "intgate: the refs listing failed (HTTP $(printf '%s' "$r" | tail -1)): acc:winding off pods"; break ;;
@@ -656,7 +657,7 @@ done
     printf '%-26s %-12s %-4s %6s %6s  %s\n' job host res wall pred detail
     sort -t'|' -k4,4nr "$WORK/results" | awk -F'|' '{ printf "%-26s %-12s %-4s %6s %6s  %s\n", $1, $2, $3, $4, $5, substr($6, 1, 140) }'
     awk -v m="${maxmem:-0}" '{ printf "skipped (%s GB; the largest GPU here has %s): %s\n", $2, m, $3 }' "$WORK/skipped"
-    awk -F'|' '{ print }' "$WORK/queue" | sed 's/^/not run (no host for it): /; /: acc:/s/$/ (acc on a pod needs the HF refs: REFSOK='"$REFSOK"', and refs.sh on the pod)/'
+    awk -F'|' '{ print }' "$WORK/queue" | sed 's/^/not run (no host for it): /; / acc:/s/$/ (acc on a pod needs the HF refs: REFSOK='"$REFSOK"', and refs.sh on the pod)/'
     echo
     [ -s "$WORK/podusage" ] && { awk '{ printf "pod %-14s $%.3f/h %5d s up, %.2f GB in, %.2f GB out: $%.4f\n", $1, $2, $3, $4, $5, $6; c += $6; g += $4 }
         END { printf "pods: $%.4f, %.2f GB pulled\n\n", c, g }' "$WORK/podusage"; }
