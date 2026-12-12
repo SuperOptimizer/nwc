@@ -746,12 +746,463 @@ static int ssl(int argc, char **argv)
     return 0;
 }
 
+/* ---- the SSL training loop (mega M3): megadv train ----
+   A global batch of G samples a step: k = G / (NWC_DEVICES B) micro-batches, each B a replica (nt_input_split), their
+   gradients kept per replica (nt_grad_reduce(0)) and summed into accumulators, all-reduced once (nt_allreduce) for the
+   optimiser and the teacher's EMA. The same G on fewer GPUs is more micro-batches: an elastic resume. Schedules (lr: linear
+   warm-up then cosine to --min-lr; EMA momentum: cosine --mom0 -> --mom1; teacher temperature: linear --ttemp0 -> --ttemp over
+   --ttwarm steps) run on global steps.
+   Batches: --feed DIR, aab4's feed: a zstd frame a micro-batch (*.bin.zst; sNNNNNNN.kK.bin.zst), Bt = NWC_DEVICES B samples
+   sample-major (global row 2 b + v, local row L b + l), its arrays (globals, locals, stats, masks, xres, upoff, uptgt, upw; lstats
+   optional) where DIR/layout.json puts them. The oldest file is read, then removed (the feed keeps the next ones coming);
+   --cycle: every *.bin.zst there in name order, again and again, none removed (a fixed set: smoke runs).
+   No --feed: random bytes (timing). Checkpoints (compressed, nt_save_opt: student, teacher, optimiser) every --ckpt-min minutes,
+   at the end and on SIGTERM, to $NWC_CKPT_DIR/ssl-NNNNNNNN.nwc (global steps done; the older one removed); a run resumes from
+   the newest there, or with none, from $TRAIN_RESUME_URL (curl). Status lines: $MEGA_STATUS_DIR/RUN.jsonl (mega's status.c). */
+#include <dirent.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <zstd.h>
+static FILE *SF;
+static char SRUN[160], SHOST[96];
+static void st_open(const char *name)
+{
+    char h[64] = "host", ts[32];
+    gethostname(h, sizeof h - 1);
+    const char *g = getenv("CUDA_VISIBLE_DEVICES");
+    snprintf(SHOST, sizeof SHOST, "%s%s%s", h, g && *g ? ":gpu" : "", g && *g ? g : "");
+    const time_t t = time(nullptr);
+    strftime(ts, sizeof ts, "%Y%m%d-%H%M%S", localtime(&t));
+    if (name && *name) snprintf(SRUN, sizeof SRUN, "%s", name);
+    else snprintf(SRUN, sizeof SRUN, "ssl-%s-%s", ts, h);
+    for (char *q = SRUN; *q; q++)
+        if (!((*q >= 'A' && *q <= 'Z') || (*q >= 'a' && *q <= 'z') || (*q >= '0' && *q <= '9') || *q == '.' || *q == '_' || *q == '-')) *q = '-';
+    const char *d = getenv("MEGA_STATUS_DIR");
+    if (!d) d = access("/data/mega", W_OK) ? "status" : "/data/mega/status";
+    mkdir(d, 0775);
+    char p[512];
+    snprintf(p, sizeof p, "%s/%s.jsonl", d, SRUN);
+    SF = fopen(p, "a");
+}
+static void st_line(const char *ev, const char *fmt, ...)
+{
+    if (!SF) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    fprintf(SF, "{\"t\": %.1f, \"run\": \"%s\", \"kind\": \"ssl\", \"event\": \"%s\", \"host\": \"%s\"", (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9, SRUN, ev, SHOST);
+    const char *q = getenv("NWCQ_JOB");
+    if (q && *q) fprintf(SF, ", \"nwcq\": \"%s\"", q);
+    if (fmt) {
+        va_list ap;
+        va_start(ap, fmt);
+        fputs(", ", SF);
+        vfprintf(SF, fmt, ap);
+        va_end(ap);
+    }
+    fputs("}\n", SF);
+    fflush(SF);
+}
+static int64_t jint(const char *js, const char *key, int64_t def)   /* "key": integer in a flat JSON object */
+{
+    char k[64];
+    snprintf(k, sizeof k, "\"%s\"", key);
+    const char *p = strstr(js, k);
+    if (!p || !(p = strchr(p + strlen(k), ':'))) return def;
+    return strtoll(p + 1, nullptr, 10);
+}
+static char *slurp(const char *path, size_t *n)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return nullptr;
+    fseek(f, 0, SEEK_END);
+    const long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *b = malloc((size_t)sz + 1);
+    *n = fread(b, 1, (size_t)sz, f);
+    b[*n] = 0;
+    fclose(f);
+    return b;
+}
+/* the iBOT rows from the masks: per global view up to M of its masked tokens (a random subset, rng), gathers into the replica's
+   own rows of the student's and the teacher's patch tokens (the teacher's: the other view for a cross-resolution pair, else the
+   same), weights 1 / the tokens used (0 on padding rows) */
+static void ibot_rows(sslb *b, const sslc *c, int64_t Bt, int64_t T, const uint8_t *xres, uint64_t *rng)
+{
+    const int64_t Br = Bt / nt_devices();
+    int64_t *ord = malloc(sizeof *ord * (size_t)T);
+    for (int64_t vb = 0; vb < 2 * Bt; vb++) {
+        int64_t n = 0;
+        for (int64_t t = 0; t < T; t++)
+            if (b->mask[vb * T + t]) ord[n++] = t;
+        const int64_t m = n < c->M ? n : c->M;
+        for (int64_t j = 0; j < m; j++) {   /* (a partial Fisher-Yates: the first m a uniform subset) */
+            const int64_t r = j + (int64_t)(xs(rng) % (uint64_t)(n - j)), t = ord[j];
+            ord[j] = ord[r], ord[r] = t;
+        }
+        const int64_t bb = vb / 2, v = vb % 2, br = bb % Br, tv = xres && xres[bb] ? 1 - v : v;
+        for (int64_t j = 0; j < c->M; j++) {
+            const int64_t row = vb * c->M + j, t = j < m ? ord[j] : 0;
+            for (int64_t e = 0; e < EMB; e++)
+                b->is[row * EMB + e] = (int32_t)(((2 * br + v) * T + t) * EMB + e), b->itk[row * EMB + e] = (int32_t)(((2 * br + tv) * T + t) * EMB + e);
+            b->w[row] = j < m ? 1.0f / (float)m : 0.0f;
+        }
+    }
+    free(ord);
+}
+/* the feed's layout.json: its arrays by name (offset, bytes, shape), the file's bytes */
+typedef struct { char name[32]; int64_t off, bytes, sh[8]; int rank; } farr;
+static farr FA[16];
+static int NFA;
+static int64_t FBYTES;
+static const farr *fa(const char *name)
+{
+    for (int i = 0; i < NFA; i++)
+        if (!strcmp(FA[i].name, name)) return &FA[i];
+    return nullptr;
+}
+static int read_layout(const char *js)
+{
+    FBYTES = jint(js, "bytes", -1), NFA = 0;
+    const char *p = strstr(js, "\"arrays\"");
+    for (p = p ? strstr(p, "\"name\"") : nullptr; p && NFA < 16; p = strstr(p + 1, "\"name\"")) {
+        farr *f = &FA[NFA++];
+        const char *q = strchr(strchr(p + 6, ':'), '"') + 1;
+        size_t n = (size_t)(strchr(q, '"') - q);
+        snprintf(f->name, sizeof f->name, "%.*s", (int)(n < 31 ? n : 31), q);
+        const char *d = strstr(p, "\"dtype\""), *sh = strstr(p, "\"shape\""), *o = strstr(p, "\"offset\"");
+        if (!d || !sh || !o) return -1;
+        const char *dv = strchr(strchr(d + 7, ':'), '"') + 1;
+        const int esz = !strncmp(dv, "int32", 5) || !strncmp(dv, "float32", 7) ? 4 : 1;
+        f->rank = 0, f->bytes = esz;
+        for (const char *c = strchr(sh, '['); c && *c != ']' && f->rank < 8;) {
+            char *e;
+            const long long v = strtoll(c + 1, &e, 10);
+            f->sh[f->rank++] = v, f->bytes *= v;
+            c = e;
+            while (*c == ' ' || *c == '\n' || *c == '\t') c++;
+        }
+        f->off = strtoll(strchr(o, ':') + 1, nullptr, 10);
+    }
+    return NFA ? 0 : -1;
+}
+/* one feed file into b (Bt samples): the views, their robust stats (p1, p99, median, MAD -> 1 / (1.4826 MAD); the locals' from
+   the bytes when the feed has none), the iBOT masks, cross-resolution flags (xres), the up-res offset (the file's first sample's),
+   targets and weights; 0, or -1 on a short or bad file */
+static int read_feed(const char *path, sslb *b, const sslc *c, int64_t Bt, uint8_t *xres)
+{
+    size_t zn;
+    char *z = slurp(path, &zn);
+    if (!z) return -1;
+    const unsigned long long fs = ZSTD_getFrameContentSize(z, zn);
+    if (fs != (unsigned long long)FBYTES) { fprintf(stderr, "megadv train: %s holds %llu bytes, the layout %lld\n", path, fs, (long long)FBYTES); free(z); return -1; }
+    uint8_t *r = malloc((size_t)FBYTES);
+    const size_t got = ZSTD_decompress(r, (size_t)FBYTES, z, zn);
+    free(z);
+    if (ZSTD_isError(got) || got != (size_t)FBYTES) { free(r); return -1; }
+    const int64_t S3 = c->S * c->S * c->S, s3 = c->s * c->s * c->s, L = c->L;
+    const farr *g = fa("globals"), *l = fa("locals"), *st = fa("stats"), *ls = fa("lstats"), *m = fa("masks"), *x = fa("xres"), *uo = fa("upoff"), *ut = fa("uptgt"), *uw = fa("upw");
+    memcpy(b->g, r + g->off, (size_t)g->bytes);
+    if (L) memcpy(b->l, r + l->off, (size_t)l->bytes);
+    const int sv = (int)st->sh[1];   /* (stats [Bt][2][4], or [Bt][2 + L][4] with the locals') */
+    for (int64_t i = 0; i < Bt; i++)
+        for (int v = 0; v < 2 + L; v++) {
+            float q[4];
+            float *o = v < 2 ? b->gn + 4 * (2 * i + v) : b->ln + 4 * (L * i + v - 2);
+            if (v < sv) memcpy(q, r + st->off + (size_t)((i * sv + v) * 16), 16);
+            else if (ls) memcpy(q, r + ls->off + (size_t)((i * L + v - 2) * 16), 16);
+            else { robust(b->l + (L * i + v - 2) * s3, s3, o); continue; }
+            const double sc = 1.4826 * q[3];
+            o[0] = q[0], o[1] = q[1], o[2] = q[2], o[3] = (float)(sc >= 1e-6 ? 1 / sc : 1);
+        }
+    memcpy(b->mask, r + m->off, (size_t)m->bytes);
+    for (int64_t i = 0; i < Bt; i++) {
+        float f = 0;
+        if (x && x->bytes == 4 * Bt) memcpy(&f, r + x->off + 4 * i, 4);
+        xres[i] = x && x->bytes == Bt ? r[x->off + i] : f != 0;
+    }
+    memcpy(b->zyx, r + uo->off, 12);
+    memcpy(b->ut, r + ut->off, (size_t)ut->bytes);
+    memcpy(b->uw, r + uw->off, (size_t)uw->bytes);
+    free(r);
+    for (int k = 0; k < 3; k++)
+        if (b->zyx[k] < 0 || b->zyx[k] > c->S - 64) b->zyx[k] = b->zyx[k] < 0 ? 0 : (int32_t)(c->S - 64);
+    (void)S3;
+    return 0;
+}
+static int cmpstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static int list_feed(const char *dir, char ***out)   /* *.bin.zst in name order */
+{
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    int n = 0, cap = 64;
+    char **v = malloc(sizeof *v * (size_t)cap);
+    for (struct dirent *e; (e = readdir(d));) {
+        const size_t l = strlen(e->d_name);
+        if (l < 8 || strcmp(e->d_name + l - 8, ".bin.zst")) continue;
+        if (n == cap) v = realloc(v, sizeof *v * (size_t)(cap *= 2));
+        v[n++] = strdup(e->d_name);
+    }
+    closedir(d);
+    if (!n) { free(v); return 0; }
+    qsort(v, (size_t)n, sizeof *v, cmpstr);
+    *out = v;
+    return n;
+}
+static int64_t newest_ckpt(const char *dir, char *path, size_t pn)   /* the largest ssl-NNNNNNNN.nwc: its step, or -1 */
+{
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    int64_t best = -1;
+    for (struct dirent *e; (e = readdir(d));) {
+        long long st;
+        char tail[8] = "";
+        if (sscanf(e->d_name, "ssl-%lld.nwc%7s", &st, tail) == 1 && st > best) best = st, snprintf(path, pn, "%s/%s", dir, e->d_name);
+    }
+    closedir(d);
+    return best;
+}
+static void zero_acc(nt *acc, int n)   /* (the accumulators zeroed before a checkpoint: they compress to nothing) */
+{
+    if (!n) return;
+    nt_step_begin();
+    for (int i = 0; i < n; i++) nt_assign(acc[i], nt_muls(acc[i], 0));
+    nt_step_end();
+}
+static volatile sig_atomic_t TERM;
+static void on_term(int s) { (void)s, TERM = 1; }
+static int train(int argc, char **argv)
+{
+    const char *ckpt = argv[2], *feed = nullptr, *tr = "full", *run = getenv("MEGA_RUN");
+    sslc c = {.B = 1, .S = 192, .s = 96, .L = 4, .dino = 1, .ibot = 1, .kol = 1, .rec = 1, .up = 1, .loc = 1, .tea = 1};
+    int64_t G = 0, steps = 1000, cap = 4096;
+    double lr0 = 1e-5, lr1 = 1e-6, warm = 1000, mom0 = 0.994, mom1 = 0.994, temp0 = 0.04, temp = 0.07, twarm = 0, ckmin = 30;
+    int cycle = 0;
+    for (int i = 3; i < argc; i++) {
+        if (!strcmp(argv[i], "--cycle")) { cycle = 1; continue; }
+        if (i + 1 >= argc) break;
+        const char *a = argv[i], *v = argv[++i];
+        if (!strcmp(a, "--feed")) feed = v;
+        else if (!strcmp(a, "--batch")) c.B = atoll(v);
+        else if (!strcmp(a, "--global")) G = atoll(v);
+        else if (!strcmp(a, "--steps")) steps = atoll(v);
+        else if (!strcmp(a, "--train")) tr = v;
+        else if (!strcmp(a, "--gside")) c.S = atoll(v);
+        else if (!strcmp(a, "--lside")) c.s = atoll(v);
+        else if (!strcmp(a, "--nlocal")) c.L = atoll(v);
+        else if (!strcmp(a, "--icap")) cap = atoll(v);
+        else if (!strcmp(a, "--dproto")) KD = atoll(v);
+        else if (!strcmp(a, "--iproto")) KI = atoll(v);
+        else if (!strcmp(a, "--lr")) lr0 = atof(v);
+        else if (!strcmp(a, "--min-lr")) lr1 = atof(v);
+        else if (!strcmp(a, "--warmup")) warm = atof(v);
+        else if (!strcmp(a, "--mom0")) mom0 = atof(v);
+        else if (!strcmp(a, "--mom1")) mom1 = atof(v);
+        else if (!strcmp(a, "--ttemp")) temp = atof(v);
+        else if (!strcmp(a, "--ttemp0")) temp0 = atof(v);
+        else if (!strcmp(a, "--ttwarm")) twarm = atof(v);
+        else if (!strcmp(a, "--ckpt-min")) ckmin = atof(v);
+        else if (!strcmp(a, "--run")) run = v;
+        else { fprintf(stderr, "megadv train: unknown %s\n", a); return 2; }
+    }
+    c.from = !strcmp(tr, "full") ? 0 : !strcmp(tr, "last6") ? 4 : !strcmp(tr, "last4") ? 6 : -1;
+    const int nd = nt_devices();
+    const int64_t Bt = c.B * nd;
+    if (!G) G = Bt;
+    if (c.from < 0 || c.S % 16 || c.s % 16 || c.S < 64 || G % Bt) { fprintf(stderr, "megadv train: --train full|last6|last4; --global a multiple of %lld (NWC_DEVICES x --batch)\n", (long long)Bt); return 2; }
+    const int64_t K = G / Bt, T = (c.S / 8) * (c.S / 8) * (c.S / 8), S3 = c.S * c.S * c.S, s3 = c.s * c.s * c.s, U = (int64_t)256 * 256 * 256;
+    c.B = Bt;   /* (ssl_graph: the batch of the whole micro-batch, every replica's) */
+    c.M = cap > 0 ? cap / (2 * Bt) : T;
+    if (c.M < 1) c.M = 1;
+    if (feed) {   /* the layout must be this run's */
+        char lp[1024];
+        snprintf(lp, sizeof lp, "%s/layout.json", feed);
+        size_t ln;
+        char *js = slurp(lp, &ln);
+        if (!js || read_layout(js)) { fprintf(stderr, "megadv train: no layout in %s\n", lp); return 2; }
+        free(js);
+        const farr *g = fa("globals"), *l = fa("locals"), *st = fa("stats"), *m = fa("masks"), *uo = fa("upoff"), *ut = fa("uptgt"), *uw = fa("upw");
+        if (!g || !st || !m || !uo || !ut || !uw || (c.L && !l) || g->rank != 5 || g->sh[0] != Bt || g->sh[1] != 2 || g->sh[2] != c.S || (c.L && (l->sh[1] != c.L || l->sh[2] != c.s))
+            || m->bytes != Bt * 2 * T || ut->bytes != Bt * U || uw->bytes != 4 * Bt || st->sh[0] != Bt) {
+            fprintf(stderr, "megadv train: %s does not match this run (B %lld = NWC_DEVICES x --batch, gside %lld, lside %lld, nlocal %lld)\n", lp, (long long)Bt,
+                    (long long)c.S, (long long)c.s, (long long)c.L);
+            return 2;
+        }
+    }
+    sslb d = {0};
+    d.g = nt_host_alloc((size_t)(2 * Bt * S3)), d.l = nt_host_alloc((size_t)(c.L * Bt * s3 + 1)), d.mask = nt_host_alloc((size_t)(2 * Bt * T));
+    d.ut = nt_host_alloc((size_t)(Bt * U)), d.gn = malloc(sizeof(float) * 4 * (size_t)(2 * Bt)), d.ln = malloc(sizeof(float) * 4 * (size_t)(c.L * Bt + 1));
+    d.w = nt_host_alloc(sizeof(float) * (size_t)(2 * Bt * c.M)), d.uw = malloc(sizeof(float) * (size_t)Bt);
+    d.is = nt_host_alloc(sizeof(int32_t) * (size_t)(2 * Bt * c.M * EMB)), d.itk = nt_host_alloc(sizeof(int32_t) * (size_t)(2 * Bt * c.M * EMB));
+    uint8_t *xres = calloc((size_t)Bt, 1);
+    uint64_t rng = 0x9e3779b97f4a7c15ull;
+    if (!feed) {   /* random bytes (timing): views, block-free masks of half the tokens, no cross-resolution pairs */
+        for (int64_t i = 0; i < 2 * Bt * S3; i++) d.g[i] = (uint8_t)(64 + (xs(&rng) >> 58) + (xs(&rng) >> 58));
+        for (int64_t i = 0; i < c.L * Bt * s3; i++) d.l[i] = (uint8_t)(64 + (xs(&rng) >> 58) + (xs(&rng) >> 58));
+        for (int64_t i = 0; i < Bt * U; i++) d.ut[i] = (uint8_t)(xs(&rng) >> 56);
+        for (int64_t i = 0; i < 2 * Bt; i++) robust(d.g + i * S3, S3, d.gn + 4 * i);
+        for (int64_t i = 0; i < c.L * Bt; i++) robust(d.l + i * s3, s3, d.ln + 4 * i);
+        for (int64_t i = 0; i < 2 * Bt * T; i++) d.mask[i] = (uint8_t)(xs(&rng) >> 63);
+        for (int64_t i = 0; i < Bt; i++) d.uw[i] = 1;
+    }
+    d.it = (float)(1 / temp);
+    ibot_rows(&d, &c, Bt, T, xres, &rng);
+    nt_step_begin();   /* every parameter, student and teacher, before the checkpoints load */
+    (void)ssl_graph(&c, &d);
+    nt_step_end();
+    nt sp[1024], tp[1024], trp[1024], acc[1024];
+    int ne = 0, ntr = 0;
+    for (int i = 0; i < NPS; i++) {
+        const char *m = PS[i].name;
+        if (!strncmp(m, "t.", 2)) continue;
+        for (int j = 0; j < NPS; j++)
+            if (!strncmp(PS[j].name, "t.", 2) && !strcmp(PS[j].name + 2, m)) sp[ne] = PS[i].p, tp[ne++] = PS[j].p;
+        const int blk = !strncmp(m, "blocks.", 7) ? atoi(m + 7) : -1, head = !strncmp(m, "dino_head", 9) || !strncmp(m, "ibot_head", 9);
+        if (c.from == 0 || head || !strncmp(m, "rec.", 4) || !strncmp(m, "up.", 3) || !strncmp(m, "norm.", 5) || blk >= c.from) trp[ntr++] = PS[i].p;
+    }
+    if (K > 1)
+        for (int i = 0; i < ntr; i++) {
+            char an[300];
+            int64_t sh[NT_MAXDIM];
+            for (int a = 0; a < nt_rank(trp[i]); a++) sh[a] = nt_dim(trp[i], a);
+            snprintf(an, sizeof an, "acc.%d", i);
+            acc[i] = nt_state(an, nt_rank(trp[i]), sh);
+        }
+    nt_opt o = {0};
+    nt_opt_init(&o, NT_ADAMW, ntr, trp), o.lr = lr0, o.wd = 0.04;
+    /* resume: the newest checkpoint in NWC_CKPT_DIR, else TRAIN_RESUME_URL; else the starting weights, the teacher a copy */
+    const char *cd = getenv("NWC_CKPT_DIR") ? getenv("NWC_CKPT_DIR") : "ckpt-ssl";
+    mkdir(cd, 0775);
+    char cp[1024], prev[1024] = "";
+    int64_t start = newest_ckpt(cd, cp, sizeof cp);
+    if (start < 0 && getenv("TRAIN_RESUME_URL") && *getenv("TRAIN_RESUME_URL")) {
+        const char *u = getenv("TRAIN_RESUME_URL"), *bn = strrchr(u, '/');
+        long long st;
+        if (bn && sscanf(bn + 1, "ssl-%lld.nwc", &st) == 1) {
+            char cmd[2048];
+            snprintf(cp, sizeof cp, "%s/ssl-%08lld.nwc", cd, st);
+            snprintf(cmd, sizeof cmd, "curl -fsSL --retry 5 -o '%s.part' '%s' && mv '%s.part' '%s'", cp, u, cp, cp);
+            if (!system(cmd)) start = st;
+        } else fprintf(stderr, "megadv train: TRAIN_RESUME_URL must end in ssl-NNNNNNNN.nwc\n");
+    }
+    if (start >= 0) {
+        if (nt_load_opt(cp, &o)) { fprintf(stderr, "megadv train: cannot load %s\n", cp); return 1; }
+        snprintf(prev, sizeof prev, "%s", cp);
+        fprintf(stderr, "megadv train: resumed at step %lld from %s\n", (long long)start, cp);
+    } else {
+        start = 0;
+        if (load(ckpt)) return 1;
+        if (strcmp(ckpt, "none")) fprintf(stderr, "megadv train: heads: %d tensors\n", nt_load_pt(ckpt, "teacher", ""));
+    }
+    st_open(run);
+    st_line("start", "\"step\": %lld, \"of\": %lld, \"cfg\": {\"global\": %lld, \"batch\": %lld, \"devices\": %d, \"micro\": %lld, \"gside\": %lld, \"lside\": %lld, \"nlocal\": %lld, "
+                     "\"train\": \"%s\", \"dproto\": %lld, \"iproto\": %lld, \"icap\": %lld, \"lr\": %g, \"feed\": \"%s\"}",
+            (long long)start, (long long)steps, (long long)G, (long long)(Bt / nd), nd, (long long)K, (long long)c.S, (long long)c.s, (long long)c.L, tr, (long long)KD,
+            (long long)KI, (long long)cap, lr0, feed ? feed : "random");
+    signal(SIGTERM, on_term), signal(SIGINT, on_term);
+    char **fl = nullptr;
+    const int nf = feed && cycle ? list_feed(feed, &fl) : 0;
+    if (feed && cycle && !nf) { fprintf(stderr, "megadv train: no *.bin.zst in %s\n", feed); return 1; }
+    double tck = now();
+    int64_t st = start;
+    for (; st < steps && !TERM; st++) {
+        const double t0 = now(), pr = steps > 1 ? (double)st / (double)(steps - 1) : 1;
+        o.lr = st < warm ? lr0 * (double)(st + 1) / warm : lr1 + (lr0 - lr1) * 0.5 * (1 + cos(M_PI * (st - warm) / fmax(1, (double)steps - warm)));
+        float mom = (float)(mom1 - (mom1 - mom0) * 0.5 * (1 + cos(M_PI * pr)));
+        if (st == 0) mom = 0;   /* (the first step copies the student into the teacher) */
+        d.it = (float)(1 / (st < twarm ? temp0 + (temp - temp0) * (double)st / twarm : temp));   /* (teacher temperature: --ttemp0 -> --ttemp over --ttwarm steps) */
+        double ls[6] = {0};
+        for (int64_t k = 0; k < K; k++) {
+            if (feed) {
+                char fp[1024];
+                if (cycle) snprintf(fp, sizeof fp, "%s/%s", feed, fl[(st * K + k) % nf]);
+                else {   /* the oldest file there (names sort in the feed's order); the feed is behind: wait */
+                    char **v = nullptr;
+                    int n = 0;
+                    for (double tw = now(); !TERM && !(n = list_feed(feed, &v));) {
+                        if (now() - tw > 60) st_line("probe", "\"step\": %lld, \"msg\": \"waiting for the feed\"", (long long)st), tw = now();
+                        usleep(100000);
+                    }
+                    if (TERM) break;
+                    snprintf(fp, sizeof fp, "%s/%s", feed, v[0]);
+                    for (int i = 0; i < n; i++) free(v[i]);
+                    free(v);
+                }
+                if (read_feed(fp, &d, &c, Bt, xres)) { st_line("error", "\"step\": %lld, \"msg\": \"bad batch %s\"", (long long)st, fp); return 1; }
+                if (!cycle) unlink(fp);
+            }
+            rng = 0x9e3779b97f4a7c15ull ^ ((uint64_t)st * 64 + (uint64_t)k) * 0xbf58476d1ce4e5b9ull;
+            ibot_rows(&d, &c, Bt, T, xres, &rng);
+            for (int j = 0; j < 3 && !feed; j++) d.zyx[j] = (int32_t)(xs(&rng) % (uint64_t)(c.S - 63));
+            float lv[6];
+            nt_step_begin();
+            ssll l = ssl_graph(&c, &d);
+            nt g[1024];
+            nt_grad_reduce(K == 1);
+            nt_grad(l.loss, ntr, trp, g);
+            nt_grad_reduce(1);
+            if (K == 1) nt_opt_step(&o, g);
+            else
+                for (int i = 0; i < ntr; i++) nt_assign(acc[i], k ? nt_add(acc[i], g[i]) : g[i]);
+            nt m = nt_input(NT_F32, 1, (int64_t[]){1}, &mom);
+            if (K == 1)
+                for (int i = 0; i < ne; i++) nt_assign(tp[i], nt_add(nt_mul(tp[i], m), nt_mul(nt_detach(sp[i]), nt_adds(nt_neg(m), 1))));
+            nt_out(l.loss, lv), nt_out(l.dino, lv + 1), nt_out(l.ibot, lv + 2), nt_out(l.kol, lv + 3), nt_out(l.rec, lv + 4), nt_out(l.up, lv + 5);
+            nt_step_end();
+            for (int j = 0; j < 6; j++) ls[j] += lv[j] / (double)K;
+        }
+        if (TERM && K > 1) break;   /* (a step cut short: not taken, resumed from its start) */
+        if (K > 1) {   /* the optimiser and the EMA on the all-reduced mean of the micro-batches' gradients */
+            nt_step_begin();
+            nt g[1024];
+            for (int i = 0; i < ntr; i++) g[i] = nt_muls(nt_allreduce(acc[i]), 1.0 / (double)K);
+            nt_opt_step(&o, g);
+            nt m = nt_input(NT_F32, 1, (int64_t[]){1}, &mom);
+            for (int i = 0; i < ne; i++) nt_assign(tp[i], nt_add(nt_mul(tp[i], m), nt_mul(nt_detach(sp[i]), nt_adds(nt_neg(m), 1))));
+            nt_step_end();
+        }
+        const double dt = now() - t0;
+        const nt_mem_info mi = nt_mem_last();
+        st_line("step", "\"step\": %lld, \"of\": %lld, \"loss\": {\"total\": %.5f, \"dino\": %.5f, \"ibot\": %.5f, \"koleo\": %.5f, \"rec\": %.5f, \"uphr\": %.5f}, "
+                        "\"sps\": %.3f, \"mvox_s\": %.2f, \"lr\": %.3g, \"mom\": %.5f, \"gpu_s\": %.3f, \"vram_gb\": %.2f",
+                (long long)st + 1, (long long)steps, ls[0], ls[1], ls[2], ls[3], ls[4], ls[5], (double)G / dt, (double)G * 2 * (double)S3 / dt / 1e6, o.lr, mom, dt,
+                (double)(mi.arena + mi.params) / 1e9);
+        if (getenv("MEGADV_VERBOSE"))
+            fprintf(stderr, "step %lld %.1f ms loss %.4f dino %.4f ibot %.4f koleo %.4f rec %.4f up %.4f lr %.3g\n", (long long)st + 1, dt * 1e3, ls[0], ls[1], ls[2], ls[3],
+                    ls[4], ls[5], o.lr);
+        if (now() - tck > ckmin * 60 && st + 1 < steps) {
+            zero_acc(acc, K > 1 ? ntr : 0);
+            snprintf(cp, sizeof cp, "%s/ssl-%08lld.nwc", cd, (long long)st + 1);
+            char tmp[1100];
+            snprintf(tmp, sizeof tmp, "%s.tmp", cp);
+            if (!nt_save_opt(tmp, &o) && !rename(tmp, cp)) {
+                st_line("ckpt", "\"step\": %lld, \"ckpt\": \"%s\"", (long long)st + 1, cp);
+                if (*prev && strcmp(prev, cp)) unlink(prev);
+                snprintf(prev, sizeof prev, "%s", cp);
+            }
+            tck = now();
+        }
+    }
+    snprintf(cp, sizeof cp, "%s/ssl-%08lld.nwc", cd, (long long)st);
+    char tmp[1100];
+    snprintf(tmp, sizeof tmp, "%s.tmp", cp);
+    zero_acc(acc, K > 1 ? ntr : 0);
+    if (st > start && !nt_save_opt(tmp, &o) && !rename(tmp, cp)) {
+        st_line("ckpt", "\"step\": %lld, \"ckpt\": \"%s\"", (long long)st, cp);
+        if (*prev && strcmp(prev, cp)) unlink(prev);
+    }
+    st_line("end", "\"step\": %lld, \"of\": %lld, \"msg\": \"%s\"", (long long)st, (long long)steps, TERM ? "stopped (signal)" : "done");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 4 && !strcmp(argv[1], "ref")) return ref(argv[2], argv[3]);
     if (argc >= 3 && !strcmp(argv[1], "bench")) return bench(argc, argv);
     if (argc >= 3 && !strcmp(argv[1], "ssl")) return ssl(argc, argv);
+    if (argc >= 3 && !strcmp(argv[1], "train")) return train(argc, argv);
     fprintf(stderr, "usage: megadv ref CKPT DIR | bench CKPT|none [--side S] [--batch B] [--train frozen|last4|full|infer] [--uphr] [--steps N] [--warm N]\n"
-                    "       megadv ssl CKPT|none [--batch B] [--gside S] [--lside s] [--nlocal L] [--mask R] [--train full|last6|last4] [--off TERMS] [--steps N] [--warm N]\n");
+                    "       megadv ssl CKPT|none [--batch B] [--gside S] [--lside s] [--nlocal L] [--mask R] [--train full|last6|last4] [--off TERMS] [--steps N] [--warm N]\n"
+                    "       megadv train CKPT|none [--feed DIR [--cycle]] [--global G] [--batch B] [--steps N] [--train full|last6|last4] [--lr X] [--min-lr X] [--warmup N] [--mom0 X] [--mom1 X] [--ttemp0 X] [--ttemp X] [--ttwarm N] [--icap N] [--ckpt-min M] [--run NAME]\n");
     return 2;
 }
