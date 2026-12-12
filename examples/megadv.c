@@ -1083,6 +1083,13 @@ static int train(int argc, char **argv)
             snprintf(an, sizeof an, "acc.%d", i);
             acc[i] = nt_state(an, nt_rank(trp[i]), sh);
         }
+    if (K > 1 && !getenv("NWC_VRAM_RESERVE")) {   /* (room for the optimiser's program: under data parallel each program holds an arena of its own) */
+        int64_t nt_ = 0;
+        for (int i = 0; i < ntr; i++) nt_ += nt_numel(trp[i]);
+        char rv[32];
+        snprintf(rv, sizeof rv, "%lldM", (long long)(1400 + 8 * nt_ / 1000000));
+        setenv("NWC_VRAM_RESERVE", rv, 1);
+    }
     nt_opt o = {0};
     nt_opt_init(&o, NT_ADAMW, ntr, trp), o.lr = lr0, o.wd = 0.04;
     /* resume: the newest checkpoint in NWC_CKPT_DIR, else TRAIN_RESUME_URL; else the starting weights, the teacher a copy */
