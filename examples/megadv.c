@@ -1069,6 +1069,12 @@ static int train(int argc, char **argv)
         snprintf(lp, sizeof lp, "%s/layout.json", feed);
         size_t ln;
         char *js = slurp(lp, &ln);
+        /* (a live feed - mega feed - writes its layout when it starts: without --cycle, wait for it, up to 10 min) */
+        for (int w = 0; !js && !cycle && w < 600; w++) {
+            if (!w) fprintf(stderr, "megadv train: waiting for %s\n", lp);
+            sleep(1);
+            js = slurp(lp, &ln);
+        }
         if (!js || read_layout(js)) { fprintf(stderr, "megadv train: no layout in %s\n", lp); return 2; }
         free(js);
         const farr *g = fa("globals"), *l = fa("locals"), *st = fa("stats"), *m = fa("masks"), *uo = fa("upoff"), *ut = fa("uptgt"), *uw = fa("upw");
