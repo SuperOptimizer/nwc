@@ -18,9 +18,12 @@ LIBS   := -L$(CUDA)/lib64 -L$(EXT)/lib -lcudart -lblosc -lzstd -llz4 -lz -lm -lp
 
 MB ?= $(firstword $(shell command -v microbuild 2>/dev/null) $(wildcard $(HOME)/.local/bin/microbuild))
 ifneq ($(and $(strip $(MB)),$(filter build,$(B))),)
-# make's goals as microbuild's targets, in one run; make's -s and -jN passed on
-MBT := $(sort $(foreach g,$(or $(filter all examples check,$(MAKECMDGOALS)),all),$(if $(filter examples,$(g)),:examples,:default)))
+# make's goals as microbuild's targets, in one run (files too: mega's `make -C nwc build/libnwc.a`); make's -s and -jN passed on
+MBGOAL = $(if $(filter examples $(B)/examples/%,$(1)),:examples,$(if $(filter $(B)/libnwc.a,$(1)),:nwc,$(if $(filter $(B)/nwc,$(1)),:nwc_bin,$(if $(filter all check,$(1)),:default))))
+MBT := $(sort $(foreach g,$(or $(MAKECMDGOALS),all),$(call MBGOAL,$(g))))
 all examples: mb
+$(B)/nwc $(B)/libnwc.a: mb ;
+$(B)/examples/%: mb ;
 mb:
 	@MCC='$(MCC)' CUDA='$(CUDA)' EXT='$(EXT)' $(MB) $(if $(findstring s,$(firstword -$(MAKEFLAGS))),-s) $(patsubst -j,,$(filter -j%,$(MAKEFLAGS))) $(MBT)
 check: mb
