@@ -571,7 +571,11 @@ static void emit_fwd(sbuf *b, const jprog *p, int ki, const aplan *c)
         stager(b, k, k->at[2], "vs", c->VS, c->Dvp, c->Dv, "j0", c->Sk, "v2", "v4", 8, 64, NT);
         sb(b, "        __syncthreads();\n");
     }
-    s_tile(b, "s", "qf", "ka", c->KS, c->Dp);
+    /* (NWC_ATTN_XP: dev ablations for timing only, results wrong: 1 no exp, 2 no softmax, 4 no PV mma, 8 no QK mma) */
+    const int xp = getenv("NWC_ATTN_XP") ? atoi(getenv("NWC_ATTN_XP")) : 0;
+    if (xp & 8) for (int n = 0; n < 8; n++) sb(b, "        float s%d_0 = (float)(qf0_0 & %d), s%d_1 = 0.f, s%d_2 = (float)(qf1_1 & %d), s%d_3 = 0.f;\n", n, n + 1, n, n, n + 2, n);
+    else s_tile(b, "s", "qf", "ka", c->KS, c->Dp);
+    if (!(xp & 2)) {
     s_mask(b, k, c, "i0 + w * 16", "j0", 0);
     sb(b, "        float x0 = s0_0, x1 = s0_2;\n");
     for (int n = 0; n < 8; n++) sb(b, "        x0 = fmaxf(x0, fmaxf(s%d_0, s%d_1)), x1 = fmaxf(x1, fmaxf(s%d_2, s%d_3));\n", n, n, n, n);
@@ -581,6 +585,8 @@ static void emit_fwd(sbuf *b, const jprog *p, int ki, const aplan *c)
     sb(b, "        const float z0 = x0 > -1e29f ? x0 : 0.f, z1 = x1 > -1e29f ? x1 : 0.f, c0 = fa_ex2(m0 - z0), c1 = fa_ex2(m1 - z1);\n");
     sb(b, "        m0 = x0, m1 = x1, l0 *= c0, l1 *= c1;\n");
     for (int n = 0; n < 8; n++) {
+        if (xp & 1) sb(b, "        s%d_0 = (s%d_0 - z0), s%d_1 = (s%d_1 - z0), s%d_2 = (s%d_2 - z1), s%d_3 = (s%d_3 - z1);\n", n, n, n, n, n, n, n, n);
+        else
         sb(b, "        s%d_0 = fa_ex2(s%d_0 - z0), s%d_1 = fa_ex2(s%d_1 - z0), s%d_2 = fa_ex2(s%d_2 - z1), s%d_3 = fa_ex2(s%d_3 - z1);\n", n, n, n, n, n, n, n,
            n);
         sb(b, "        l0 += s%d_0 + s%d_1, l1 += s%d_2 + s%d_3;\n", n, n, n, n);
@@ -588,8 +594,10 @@ static void emit_fwd(sbuf *b, const jprog *p, int ki, const aplan *c)
     /* (always: rescaling only when a row's max rose somewhere in the warp, __any_sync, cost more than the multiplies it saved:
        winding's 13829^2 d48 b10 4.49 -> 4.76 ms, RTX PRO 4500) */
     for (int n = 0; n < NO; n++) sb(b, "        o%d_0 *= c0, o%d_1 *= c0, o%d_2 *= c1, o%d_3 *= c1;\n", n, n, n, n);
+    } else sb(b, "        l0 += s0_0, l1 += s0_2;\n");
     s_to_a(b, "s", "pa");
-    pv_tile(b, "o", "pa", "va", c->VS, NO);
+    if (xp & 4) for (int n = 0; n < NO; n++) sb(b, "        o%d_0 += __uint_as_float(pa%d_0 ^ pa%d_1), o%d_1 += __uint_as_float(pa%d_2 ^ pa%d_3);\n", n, n % 4, (n + 1) % 4, n, (n + 2) % 4, (n + 3) % 4);
+    else pv_tile(b, "o", "pa", "va", c->VS, NO);
     sb(b, "    }\n");
     sb(b, "    l0 += __shfl_xor_sync(0xffffffffu, l0, 1), l1 += __shfl_xor_sync(0xffffffffu, l1, 1);\n");
     sb(b, "    l0 += __shfl_xor_sync(0xffffffffu, l0, 2), l1 += __shfl_xor_sync(0xffffffffu, l1, 2);\n");
