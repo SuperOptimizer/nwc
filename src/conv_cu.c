@@ -1668,9 +1668,39 @@ static void fwd_vstats(sbuf *b, const jprog *p, const kern *k, const dplan *c)
     for (int a = 0; a < k->nxo; a++) free(xt[a]);
     free(ot);
 }
-/* the forward form's epilogue (bf16 and mx: the m16n8 accumulators): the output, the group statistics */
-static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
+/* The epilogue's coordinates - the lane's, the warp's, the block's tile - made again from the block and thread ids, read
+   afresh (asm volatile: mcc and our SASS would take the prologue's values, alive across the whole MMA block): with
+   them alive the block's registers ran out (n2i's 16->16 encoder conv at 126 of 128, five spilled to local memory and
+   loaded back amid the HMMAs, 2.0x its floor; made again, none). The same expressions as the kernel's prologue (wmod:
+   its warps along M; mx: its pb / pc). NWC_EPI_RELOAD=0: the prologue's, as before. Opens a block the epilogue closes */
+static int epi_reload(void)
 {
+    static int on = -1;
+    if (on < 0) on = !getenv("NWC_EPI_RELOAD") || strcmp(getenv("NWC_EPI_RELOAD"), "0");
+    return on;
+}
+static void tile_of(sbuf *b, const dplan *c, const char *t);
+static void epi_coords(sbuf *b, const dplan *c, int wmod, int mx)
+{
+    if (!epi_reload()) return;
+    sb(b, "    {   /* (the coordinates made again for the epilogue) */\n");
+    sb(b, "    unsigned etx, ebx, eby;\n");
+    sb(b, "    asm volatile(\"mov.u32 %%0, %%%%tid.x;\" : \"=r\"(etx));\n");
+    sb(b, "    asm volatile(\"mov.u32 %%0, %%%%ctaid.x;\" : \"=r\"(ebx));\n");
+    sb(b, "    asm volatile(\"mov.u32 %%0, %%%%ctaid.y;\" : \"=r\"(eby));\n");
+    sb(b, "    const int w = (int)(etx >> 5), l = (int)(etx & 31), g = l >> 2, t = l & 3, wm = w %% %d, wn = w / %d;\n", wmod, wmod);
+    tile_of(b, c, "ebx");
+    sb(b, "    const int cb = (int)eby, r0 = wn * %d, rz = r0 / %d, ry = r0 %% %d;\n", c->NT, c->TY, c->TY);
+    if (mx) {
+        sb(b, "    const int pb = (rz * %d + ry) * %d + g;\n", c->PY, c->PX);
+        if (c->f8) sb(b, "    const int pc = pb - g + 2 * t;\n");
+    }
+    sb(b, "    (void)w, (void)l, (void)g, (void)t, (void)wm, (void)wn, (void)cb, (void)r0, (void)rz, (void)ry, (void)x0, (void)y0, (void)z0, (void)n;\n");
+}
+/* the forward form's epilogue (bf16 and mx: the m16n8 accumulators): the output, the group statistics */
+static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c, int wmod, int mx)
+{
+    epi_coords(b, c, wmod, mx);
     /* the sums: c0 c1 (row g, cols 2t, 2t + 1), c2 c3 (row g + 8) */
     const int64_t cl = p->slot[k->out].cl;
     const int pair = c->O[2] % 2 == 0 && !cl && !k->dph[0];
@@ -1732,6 +1762,7 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
         stats_flush(b, k, c);
         st_bf = 0;
     }
+    if (epi_reload()) sb(b, "    }\n");
     sb(b, "}\n");
 }
 
@@ -1896,7 +1927,7 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    for (int c0 = 0, it = 0; c0 < %lld; c0 += %d, it++) {\n", (long long)c->Cip, c->CK);
     fwd_chunk(b, p, k, c, KC, 8);
     sb(b, "    }\n    }\n");
-    fwd_epilogue(b, p, k, c);
+    fwd_epilogue(b, p, k, c, c->WM, 0);
 }
 /* mx with an input stored e2m1 (NWC_ACT=mx4; cl a multiple of 8): every e2m1 value is an e4m3 one under the same block scale, so
    staging widens the codes (8 nibbles a word load, a byte permute through the 8 magnitudes and the sign bits) and the kernel is
@@ -2270,7 +2301,7 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
 #undef MX_SCLOAD
 #undef MX_SCSTORE
     sb(b, "    }\n    }\n");
-    fwd_epilogue(b, p, k, c);
+    fwd_epilogue(b, p, k, c, c->WM, 1);
 }
 
 static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
@@ -3550,7 +3581,7 @@ static void emit_fwd_t5(sbuf *b, const jprog *p, int ki, const dplan *c)
                 sb(b, "    float d%d_%d_%d = ft[((wm * %d + %d) * 16 + g + %d) * %d + (r0 + %d) * 8 + 2 * t], d%d_%d_%d = ft[((wm * %d + %d) * 16 + g + %d) * %d + (r0 + %d) * 8 + 2 * t + 1];\n",
                    i, j, 2 * h, c->MT, i, 8 * h, FS, j, i, j, 2 * h + 1, c->MT, i, 8 * h, FS, j);
     sb(b, "    __syncthreads();\n    (void)act;\n#undef T5WAIT\n");
-    fwd_epilogue(b, p, k, c);
+    fwd_epilogue(b, p, k, c, 2, 0);
 }
 
 /* ---- sizes as arguments (as emit.c's maps: jit.c klift). A conv's text is emitted twice, for its kern and for a shadow of it
