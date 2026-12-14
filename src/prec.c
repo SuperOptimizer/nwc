@@ -334,9 +334,10 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
                 const int64_t fx = x->op == OP_QUANT && x->a[4] > 0 && !dropped(x, as) ? x->a[0] : 0;
                 int64_t wf = c == '4' ? NT_FMT_MX4 : c == '8' && (fx == NT_FMT_MX4 || fx == NT_FMT_MX8 || nwc_conv_fp8()) ? NT_FMT_MX8 : 0;
                 if (getenv("NWC_WGQ_WHY"))   /* (why a weight gradient is or is not on the block-scaled mma) */
-                    fprintf(stderr, "nwc wgq: site %lld '%c' x [%lld,%lld,%lld,%lld,%lld]%s fmt %lld -> %s\n", (long long)t->a[4], c, (long long)x->shape[0],
+                    fprintf(stderr, "nwc wgq: site %lld '%c' x [%lld,%lld,%lld,%lld,%lld]%s fmt %lld cv %d%d%d/%d%d%d/%d%d%d g%d r%d w%lld co %lld -> %s\n", (long long)t->a[4], c, (long long)x->shape[0],
                             (long long)x->shape[1], (long long)x->shape[2], (long long)x->shape[3], (long long)x->shape[4], x->op == OP_QUANT ? " quant" : "",
-                            (long long)fx, wf && nwc_wg_mx_ok(t) ? "wgq" : wf ? "bf16 (geometry)" : "bf16");
+                            (long long)fx, t->cv[0], t->cv[1], t->cv[2], t->cv[3], t->cv[4], t->cv[5], t->cv[6], t->cv[7], t->cv[8], t->cv[9], t->cv[10],
+                            (long long)t->shape[2], (long long)t->in[1]->shape[1], wf && nwc_wg_mx_ok(t) ? "wgq" : wf ? "bf16 (geometry)" : "bf16");
                 if (wf && !nwc_wg_mx_ok(t)) wf = 0;
                 const char *sr = getenv("NWC_ACT_SR");
                 seti(u, &t->a[6], wf);
