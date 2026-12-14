@@ -69,6 +69,11 @@
     "dinovol infer 7ad81c5b28850a8f 72 fbfbffbffffbffbffbffbffffbffbffbffbffffbffbffbbbbbbbbbbbfbffbffbfbfbfbfb @a30eb6911fe35ea3",
     "dinovol train 724f072d2f92756e 107 44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444 @a30eb6911fe35ea3",
     "dinovol_vit infer 43ba2fc8f8ef6707 75 fbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbb @a30eb6911fe35ea3",
+    /* (dinovol_vit infer's own graph: 121 sites, its attention and GEMMs sites, which the line above - since serving a graph of its
+       training step through the GEMMs' fallback - no longer matches; orphaned on this device, NWC_PREC_STRICT failed every gate
+       smoke that put it on a 5060 Ti. The same choice, the input f32 and every weight bf16, at the site signature its 64^3 smoke
+       and 96^3 graphs share) */
+    "dinovol_vit infer 2755f0488ce6a63c 121 fbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb @a30eb6911fe35ea3",
     "dinovol_vit train 6a84c6c6e53e93c7 77 fbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbbfbbbbbbbbbbbbbbbbbbbbbbbbff @a30eb6911fe35ea3",
     /* RTX 5060 Ti (forlindesk2, 2026-12-10, mcc 23fe540): the training choices 9% faster than bf16 alone there; inference bf16 */
     "ift3 infer f2e500859e09f302 89 fbffbffffbffbffffbffbffffbffbffffbffbffffbffbfffbfbfbffbffbffbffbffbffbffbffbffbffbffbffb @a30eb6911fe35ea3",
