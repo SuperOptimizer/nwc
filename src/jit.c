@@ -2779,7 +2779,7 @@ static void plan_gpu(jprog *p)
                 nwc_gemm_pre_grid(k, l->pgrid, l->pblock);
                 if (nwc_gemm_nv(k)) {
                     snprintf(b, sizeof b, "k%d_a", i);
-                    l->aname = p->kn ? kc_amx(p->kn[i]) : strdup(b), l->agrid[0] = 256, l->agrid[1] = 2, l->agrid[2] = 1;
+                    l->aname = p->kn ? kc_amx(p->kn[i]) : strdup(b), l->agrid[0] = 1024, l->agrid[1] = 2, l->agrid[2] = 1;
                 }
             }
             work = 0;

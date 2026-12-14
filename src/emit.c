@@ -2853,7 +2853,7 @@ static int gemm_f4p(const kern *k)
    even, its values x / (s g) on e2m1 nearest even; the product times g_a g_b in the epilogue. The operand's amax by <name>_a
    (GQA blocks' maxima), each pre-pass block reducing them */
 static int gemm_nv(const kern *k) { return k->gmx == 3; }
-enum { GQA = 256 };
+enum { GQA = 1024 };   /* (jit.c agrid the same) */   /* (the amax kernel's blocks an operand: 256 were latency bound, 2.5x mxfp4's pre-pass) */
 static int gemm_sbk(const kern *k) { return gemm_nv(k) ? 16 : 32; }   /* (k a scale) */
 static int gemm_kpb(const kern *k) { return gemm_f4p(k) ? 2 : 1; }   /* (k a code byte) */
 static int64_t gemm_kp(const kern *k) { return gemm_f4p(k) ? (k->gk + 63) / 64 * 64 : (k->gk + 31) / 32 * 32; }
@@ -2985,9 +2985,10 @@ static void emit_cu_gemm_amax(sbuf *b, const jprog *p, int ki, const char *name)
         const int root = op ? k->gbx : k->ga, rv = op ? 2 : 1;
         const long long R = op ? k->gn : k->gm, K = k->gk, T = (long long)k->gb * R * K;
         const int rows = pre_rows_lin(k, root, rv);
-        sb(b, "    %sif (blockIdx.y == %d) {\n        for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += %d) {\n", op ? "else " : "", op, T, GQA * 256);
-        if (rows) sb(b, "            const int64_t v%d = e %% %lld, v3 = e / %lld %% %lld, v0 = e / %lld;\n", rv, R, R, K, R * K);
-        else sb(b, "            const int64_t v3 = e %% %lld, v%d = e / %lld %% %lld, v0 = e / %lld;\n", K, rv, K, R, R * K);
+        const char *it = T < (1ll << 31) - GQA * 256 ? "int" : "int64_t";   /* (32-bit index arithmetic where it fits: the divisions a multiply) */
+        sb(b, "    %sif (blockIdx.y == %d) {\n        for (%s e = blockIdx.x * 256 + threadIdx.x; e < %lld; e += %d) {\n", op ? "else " : "", op, it, T, GQA * 256);
+        if (rows) sb(b, "            const %s v%d = e %% %lld, v3 = e / %lld %% %lld, v0 = e / %lld;\n", it, rv, R, R, K, R * K);
+        else sb(b, "            const %s v3 = e %% %lld, v%d = e / %lld %% %lld, v0 = e / %lld;\n", it, K, rv, K, R, R * K);
         emit_sub(b, k, root, 12);
         sb(b, "            am = max(am, nwc_bits(nwc_mx_ftz(t%d)) & 0x7fffffffu);\n        }\n    }\n", root);
     }
@@ -3012,7 +3013,7 @@ static void emit_cu_gemm_pre(sbuf *b, const jprog *p, int ki, const char *name)
     const int nv = gemm_nv(k);
     if (nv) {   /* (this operand's g from the amax kernel's maxima, a thread's one; block 0 keeps it for the epilogue) */
         sb(b, "    __shared__ uint32_t gw[8];\n    float g;\n    {\n        uint32_t* const qm = (uint32_t *)(q + %lldll);\n", (long long)gemm_qgo(k));
-        sb(b, "        uint32_t a = qm[blockIdx.y * %d + threadIdx.x];\n        for (int o = 16; o; o >>= 1) a = max(a, __shfl_xor_sync(0xffffffffu, a, o));\n", GQA);
+        sb(b, "        const uint4 a4 = ((const uint4 *)qm)[blockIdx.y * %d + threadIdx.x];\n        uint32_t a = max(max(a4.x, a4.y), max(a4.z, a4.w));\n        for (int o = 16; o; o >>= 1) a = max(a, __shfl_xor_sync(0xffffffffu, a, o));\n", GQA / 4);   /* (256 threads, 4 maxima each) */
         sb(b, "        if ((threadIdx.x & 31) == 0) gw[threadIdx.x >> 5] = a;\n        __syncthreads();\n        a = gw[0];\n        for (int w = 1; w < 8; w++) a = max(a, gw[w]);\n");
         sb(b, "        g = a ? nwc_float(a) / 2688.f : 1.f;\n        if (blockIdx.x == 0 && threadIdx.x == 0) ((float *)(qm + %d))[blockIdx.y] = g;\n    }\n", 2 * GQA);
     }
