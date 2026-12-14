@@ -24,10 +24,12 @@ t0=$(date +%s) n=0 b=0
 for sub in ref32 refcpu; do
     mkdir -p "$D/$sub"
     l=$(hfapi "$U/api/models/$R/tree/main/$sub" refs) || { echo "refs: cannot list $sub"; exit 1; }
-    # (only what winding --ref reads: enc_feat never (1.6 GB of the 3.6), and refcpu - the train check: loss, grads, its t_*
-    # inputs - none of the infer outputs enc_*, pts_*, valid_*: 5.6 GB a pod took 220 s, 2026-12-13)
+    # (only what acc:winding judges and its inputs: infer (ref32) pts_r*/valid_* and its ct and sheets; train (refcpu) the loss,
+    # the probed gradients and its t_* targets. The enc_* tensors (enc_feat never read, the rest printed comparisons only,
+    # 3.4 GB of the 3.6) are fetched with REFS_DIAG=1. 5.6 GB a pod took 220 s, 2026-12-13)
     printf '%s' "$l" | grep -o '"path":"[^"]*\.zst"' | sed 's/"path":"//; s/"$//' | grep -v '/enc_feat\.' |
-        { if [ $sub = refcpu ]; then grep -v -E '/(enc_|pts_|valid_)'; else cat; fi; } >> "$D/.want"
+        { if [ "${REFS_DIAG:-0}" = 1 ]; then cat; else grep -v '/enc_'; fi; } |
+        { if [ $sub = refcpu ]; then grep -v -E '/(pts_|valid_)'; else grep -v '/t_'; fi; } >> "$D/.want"
 done
 # (4 files at a time - one stream ran ~25 MB/s - and the public checkpoint alongside; a file there is kept)
 one() { f=$D/$(dirname "$1" | xargs basename)/$(basename "$1" .zst)
