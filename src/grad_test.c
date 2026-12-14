@@ -395,7 +395,7 @@ static int test_upsample2x(void)
         for (int64_t i = 0; i < n; i++) x[i] = (float)((i * 37 % 23) - 11) / 8;
         for (int pass = 0; pass < 2; pass++) {
             y[pass] = malloc(sizeof(float) * (size_t)no), g[pass] = malloc(sizeof(float) * (size_t)n);
-            setenv("NWC_UP_FUSE", pass ? "0" : "1", 1);
+            setenv("NWC_UP_FUSE", pass ? "0" : "1", 1);   /* (1: up2, 0: the matmuls) */
             nt_step_begin();
             nt X = nt_input(NT_F32, 5, sh[c], x), gx;
             nt u = nt_upsample_linear(X, (int64_t[]){2 * sh[c][2], 2 * sh[c][3], 2 * sh[c][4]}, 0);
