@@ -575,6 +575,9 @@ bargs() {   # ID...
     echo "$a"
 }
 run() {
+    # (in the queue's own directory, whatever the submitter's: a runner started from a worktree later removed lost its cwd,
+    # and the next batch's microc clone died on "getcwd() failed" before any test - 6da3df8c, 2026-12-13)
+    cd "$Q" || exit 1
     mkdir -p "$Q/req" "$Q/res" "$Q/log" "$Q/run"
     case $0 in "$Q"/intgate-queue-*.sh) trap 'unreserve; rm -f "$0"' EXIT ;; *) trap unreserve EXIT ;; esac
     exec 9> "$Q/runner.lock"

@@ -49,6 +49,9 @@
 # Output: WORK/time.log "step|host|start|end|exit|note" (epoch s), WORK/summary.txt; exit 0 when every job passed.
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
+# (a cwd that is gone - the queue's runner started from a worktree since removed - made git fail: "getcwd() failed",
+# "Unable to read current working directory", and a microc clone died before any test, 6da3df8c 2026-12-13: run from here)
+[ -d "$(pwd 2>/dev/null)" ] || cd "$here" || cd /
 usage() { sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2; }
 # (a gate on this machine's own hosts goes through the gate queue, scripts/gateq.sh: one gate at a time, queued commits
 # merged into one run; GATEQ=0 or INTGATE_DIRECT=1: not)
