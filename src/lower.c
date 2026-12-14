@@ -67,8 +67,76 @@ static void collect(int nr, nt_node *const *roots, graph *g)
     for (int i = 0; i < g->n; i++) ks[i].t = g->list[i], ks[i].k = g->list[i]->id, g->list[i]->lix = i + 1;
     for (int i = 0; i < g->n; i++)
         if (ks[i].t->op == OP_ALLREDUCE) ks[i].k = ar_key(ks[i].t->in[0], 0, ks);
-    qsort(ks, (size_t)g->n, sizeof *ks, by_key);
-    for (int i = 0; i < g->n; i++) g->list[i] = ks[i].t;
+    /* nodes made after their readers (prec.c qa_wrap: a GEMM's A stored by its producer, made when the choice is applied) take
+       their readers' place, and the order is a topological one by key (Kahn's, the smallest key first): any graph whose ids are
+       in creation order the sorted order, as before */
+    int viol = 0;
+    for (int i = 0; i < g->n; i++)
+        if (!is_leaf(ks[i].t))
+            for (int k = 0; k < ks[i].t->nin; k++) viol |= ks[i].t->in[k]->id > ks[i].t->id;
+    if (!viol) {
+        qsort(ks, (size_t)g->n, sizeof *ks, by_key);
+        for (int i = 0; i < g->n; i++) g->list[i] = ks[i].t;
+    } else {
+        char *fl = calloc((size_t)g->n, 1);
+        for (int ch = 1; ch;) {   /* (a late node, and the late nodes below it, at its readers' smallest key) */
+            ch = 0;
+            for (int i = 0; i < g->n; i++) {
+                const nt_node *u = ks[i].t;
+                if (is_leaf(u)) continue;
+                for (int k = 0; k < u->nin; k++) {
+                    const int v = u->in[k]->lix - 1;
+                    if ((u->in[k]->id > u->id || fl[i]) && ks[i].k < ks[v].k && u->op != OP_ALLREDUCE && u->in[k]->op != OP_ALLREDUCE) ks[v].k = ks[i].k, fl[v] = 1, ch = 1;
+                    else if (u->in[k]->id > u->id && !fl[v]) fl[v] = 1, ch = 1;
+                }
+            }
+        }
+        int *deg = calloc((size_t)g->n, sizeof *deg), *hp = malloc((size_t)g->n * sizeof *hp), nh = 0, no = 0;
+        nt_node **out = malloc((size_t)g->n * sizeof *out);
+        for (int i = 0; i < g->n; i++)
+            if (!is_leaf(ks[i].t)) deg[i] = ks[i].t->nin;
+        /* (users: a node's readers, by scanning; the heap holds indices into ks) */
+        int *nu = calloc((size_t)g->n + 1, sizeof *nu), *ul;
+        for (int i = 0; i < g->n; i++)
+            if (!is_leaf(ks[i].t))
+                for (int k = 0; k < ks[i].t->nin; k++) nu[ks[i].t->in[k]->lix]++;
+        for (int i = 0; i < g->n; i++) nu[i + 1] += nu[i];
+        ul = malloc((size_t)(nu[g->n] + 1) * sizeof *ul);
+        int *pos = calloc((size_t)g->n, sizeof *pos);
+        for (int i = 0; i < g->n; i++)
+            if (!is_leaf(ks[i].t))
+                for (int k = 0; k < ks[i].t->nin; k++) { const int v = ks[i].t->in[k]->lix - 1; ul[nu[v] + pos[v]++] = i; }
+#define HLESS(a, b) (by_key(&ks[a], &ks[b]) < 0)
+        for (int i = 0; i < g->n; i++)
+            if (!deg[i]) {
+                int c = nh++;
+                hp[c] = i;
+                while (c && HLESS(hp[c], hp[(c - 1) / 2])) { const int t = hp[c]; hp[c] = hp[(c - 1) / 2], hp[(c - 1) / 2] = t, c = (c - 1) / 2; }
+            }
+        while (nh) {
+            const int i = hp[0];
+            hp[0] = hp[--nh];
+            for (int c = 0;;) {
+                int m = c;
+                const int l = 2 * c + 1, r = l + 1;
+                if (l < nh && HLESS(hp[l], hp[m])) m = l;
+                if (r < nh && HLESS(hp[r], hp[m])) m = r;
+                if (m == c) break;
+                const int t = hp[c]; hp[c] = hp[m], hp[m] = t, c = m;
+            }
+            out[no++] = ks[i].t;
+            for (int e = nu[i]; e < nu[i + 1]; e++)
+                if (!--deg[ul[e]]) {
+                    int c = nh++;
+                    hp[c] = ul[e];
+                    while (c && HLESS(hp[c], hp[(c - 1) / 2])) { const int t = hp[c]; hp[c] = hp[(c - 1) / 2], hp[(c - 1) / 2] = t, c = (c - 1) / 2; }
+                }
+        }
+#undef HLESS
+        if (no != g->n) nwc_fail("lower: the graph has a cycle (%d of %d nodes ordered)", no, g->n);
+        for (int i = 0; i < g->n; i++) g->list[i] = out[i];
+        free(fl), free(deg), free(hp), free(out), free(nu), free(ul), free(pos);
+    }
     free(ks);
     g->users = calloc((size_t)g->n, sizeof *g->users);
     for (int i = 0; i < g->n; i++) g->list[i]->lix = i + 1;

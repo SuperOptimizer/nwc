@@ -246,6 +246,28 @@ static int mm_grids(char c)
 {
     return c == 'x' ? 1 | 2 << 4 : c == 'y' ? 2 | 1 << 4 : c == 'e' ? 3 | 1 << 4 : c == 'f' ? 1 | 3 << 4 : c == 'g' ? 3 | 2 << 4 : 0;
 }
+/* a block-scaled GEMM's A stored in its format by its producer (the stored-format writer, lowering's K_QST: the producer's map
+   fused into it, codes and a scale a 32 along K, rows of K: [1][K][M] channels-last), read back through views: no rounding pass
+   over A (emit.c reads the codes as they lie). The forward's and the data gradient's A (rows of K already); a weight gradient's
+   A (X^T, K the tokens) would be a transposing pass either way. e4m3 for an e4m3 A, e2m1 packed for both e2m1; NWC_GEMM_QA=0:
+   not */
+static nt_node *qa_wrap(nt_node *a, int f)
+{
+    const int R = a->rank;
+    const int64_t K = a->shape[R - 1], M = nwc_numel(a) / K;
+    nt x = nt_reshape(nt_transpose(nt_reshape(a, 2, (int64_t[]){M, K}), 0, 1), 3, (int64_t[]){1, K, M});
+    nt q = nwc_quant_store(x, f, 0);
+    return nt_reshape(nt_transpose(nt_reshape(q, 2, (int64_t[]){K, M}), 0, 1), R, a->shape);
+}
+static int qa_fmt(const nt_node *t, char c)
+{
+    const char *e = getenv("NWC_GEMM_QA");
+    const nt_node *a = t->in[0];
+    int64_t par;
+    if ((e && !strcmp(e, "0")) || a->rank < 2 || a->shape[a->rank - 1] % 32 || nwc_numel(a) < 4096 || nwc_mm_role(t->a[4], &par) == 2) return 0;
+    if (a->op == OP_QUANT || a->op == OP_PERMUTE) return 0;   /* (a stored tensor, a transposed view: as it is) */
+    return c == '8' || c == 'x' || c == 'f' ? NT_FMT_MX8 : c == '4' ? NT_FMT_MX4 : 0;
+}
 static nt_node *through(nt_node *t, const char *as)
 {
     while (dropped(t, as)) t = t->in[0];
@@ -271,6 +293,8 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
             const int gr = mm_grids(c);   /* (a mixed choice: A's and B's grids, a[1]; e4m3 codes, the e4m3 mma) */
             seti(u, &t->a[5], c == '8' || gr ? NWC_W_E4M3 : c == '4' ? NWC_W_DEF : NWC_W_BF16);
             seti(u, &t->a[1], gr);
+            const int qf = qa_fmt(t, c);
+            if (qf) setp(u, &t->in[0], qa_wrap(t->in[0], qf));
             seti(u, &t->a[6], (c == '8' || c == '4' || gr) && sr && strcmp(sr, "0") ? (int64_t)(nwc_hash(0x6e3d1a77ull, (uint64_t)t->a[4]) | 1) : 0);
         } else if (t->op == OP_ATTN)   /* the fp8 flash-attention forward at 4 (q, k e4m3 a row's 32; p e4m3), else bf16 */
             seti(u, &t->a[5], c == '4');

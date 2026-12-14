@@ -541,6 +541,53 @@ static int mx_wgrad_case(const char *what, double tol)
     printf("  %s X^T G (a weight gradient's GEMM) max error / scale %.1e %s\n", what, err / mx, ok ? "ok" : "FAIL");
     return !ok;
 }
+/* a GEMM site at e4m3 (NWC_PREC_SET): its A stored e4m3 by the producer's writer (prec.c qa_wrap; lowering orders the late nodes
+   before the GEMM), against the reference and against A rounded by the GEMM's pre-pass (NWC_GEMM_QA=0) */
+static int qa_case(double tol)
+{
+    enum { M = 200, K = 96, N = 72 };
+    static float a[M * K], w[K * N], o[3][M * N];
+    for (int i = 0; i < M * K; i++) a[i] = (float)sin(i * 0.731);
+    for (int i = 0; i < K * N; i++) w[i] = (float)cos(i * 0.377);
+    char sf[] = "/tmp/nwc-qa-XXXXXX";
+    const int fd = mkstemp(sf);
+    if (fd < 0 || write(fd, "* ....8\n", 8) != 8) return printf("  FAIL: temp file\n"), 1;
+    close(fd);
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1);
+    double ec = 0;   /* (the worst over the schedules: the tiles' candidates 0, 4, .. 24 (load orders 0) and the ring's 28..30) */
+    for (int pass = 0; pass < 3 + 10; pass++) {
+        char cs[16];
+        snprintf(cs, sizeof cs, "%d", pass - 3 < 7 ? (pass - 3) * 4 : pass - 10 + 28);
+        if (pass >= 3) setenv("NWC_GEMM_CAND", cs, 1);
+        setenv("NWC_GEMM_QA", pass == 2 ? "0" : "1", 1);
+        nwc_set_backend(pass ? BK_GPU : BK_REF);
+        nwc_jit_reset();
+        nt_step_begin();
+        nt A = nt_silu(nt_input(NT_F32, 2, (int64_t[]){M, K}, a)), W = nt_input(NT_F32, 2, (int64_t[]){K, N}, w);
+        nt_out(nt_matmul(A, W), o[pass < 3 ? pass : 1]);
+        nt_step_end();
+        nt_free_all();
+        unsetenv("NWC_GEMM_CAND");
+        if (pass >= 3)
+            for (int i = 0; i < M * N; i++) ec = fmax(ec, fabs(o[1][i] - o[0][i]));
+    }
+    unlink(sf);
+    unsetenv("NWC_GEMM_QA"), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_GEMM");
+    nwc_jit_reset();
+    nwc_set_backend(BK_CPU);
+    double e1 = 0, e2 = 0, mx = 0;
+    for (int i = 0; i < M * N; i++) e1 = fmax(e1, fabs(o[1][i] - o[0][i])), e2 = fmax(e2, fabs(o[2][i] - o[0][i]));
+    e1 = fmax(e1, ec);
+    for (int i = 0; i < M; i++)   /* (the scale of the rounding: sum |a| |w|, the data cancel) */
+        for (int j = 0; j < N; j++) {
+            double sab = 0;
+            for (int q = 0; q < K; q++) sab += fabs(a[i * K + q] / (1 + exp(-a[i * K + q])) * w[q * N + j]);
+            mx = fmax(mx, sab);
+        }
+    const int ok = fp_le(e1, tol * mx) && fp_le(e1, 2 * e2 + 1e-6 * mx);
+    printf("  e4m3 GEMM site, A stored by its producer: max error / scale %.1e (A rounded by the pre-pass %.1e) %s\n", e1 / mx, e2 / mx, ok ? "ok" : "FAIL");
+    return !ok;
+}
 static int test_jit_tensorcore(void)
 {
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
@@ -553,7 +600,7 @@ static int test_jit_tensorcore(void)
     if (nwc_gpu_has(GPU_MXMMA)) {   /* the e4m3 block-scaled GEMM (NWC_GEMM_MX=8): 3 mantissa bits, 2^-4 an operand */
         setenv("NWC_GEMM_MX", "8", 1);
         r |= tc_case("bf16", 1.3e-1) | fold_case("mx8", 1.3e-1);
-        r |= cpa_cand_case(1.3e-1) | mx_wgrad_case("mx8", 6e-2);   /* (every schedule, the ring's tiles too) */
+        r |= cpa_cand_case(1.3e-1) | mx_wgrad_case("mx8", 6e-2) | qa_case(6e-2);   /* (every schedule, the ring's tiles too) */
         setenv("NWC_GEMM_RA", "1", 1);   /* (stored bf16 A rounded in the ring itself, emit.c gemm_ra) */
         r |= cpa_cand_case(1.3e-1);
         unsetenv("NWC_GEMM_RA");
