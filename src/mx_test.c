@@ -241,6 +241,59 @@ static int sr_step_case(void)
 }
 static int test_sr_step(void) { return sr_step_case(); }
 NWC_TEST_F(sr_step, NWC_T_QUICK | NWC_T_PLAIN);
+/* NWC_STORE_BF16 (lower.c store_reader): a training step's temporaries stored bf16 where every reader decodes them (maps, the
+   convs' operands, a GEMM, through views): against the same step in f32, within bf16's rounding */
+extern int nwc_store_bf16_last;
+static int test_store_bf16(void)
+{
+    if (!have_gpu()) return printf("  store bf16: no GPU run time\n"), 0;
+    enum { N = 2, Ci = 8, C1 = 16, C2 = 16, D = 6 };
+    const int64_t V = (int64_t)D * D * D, nin[4] = {N * Ci * V, C1 * Ci * 27, C2 * C1 * 27, N * C2 * V}, ws[2] = {C2, C2};
+    const int64_t tot = nin[3] + nin[1] + nin[2] + nin[0] + C2 * C2;
+    float *in[5], *o[2];
+    uint64_t h = 11;
+    for (int t = 0; t < 5; t++) {
+        const int64_t m = t < 4 ? nin[t] : C2 * C2;
+        in[t] = malloc(sizeof(float) * (size_t)m);
+        const double sc = t == 0 ? 2 : t == 3 ? 1e-3 : t == 4 ? 0.25 : 1 / sqrt(27.0 * (t == 1 ? Ci : C1));
+        for (int64_t i = 0; i < m; i++) h = nwc_hash(h, (uint64_t)i), in[t][i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * sc);
+    }
+    setenv("NWC_GEMM", "bf16", 1);
+    int bad = 0, nst = 0;
+    for (int on = 0; on < 2; on++) {
+        if (on) setenv("NWC_STORE_BF16", "0.000001", 1);
+        nwc_set_backend(BK_GPU);
+        o[on] = malloc(sizeof(float) * (size_t)tot);
+        const int64_t xs[5] = {N, Ci, D, D, D}, w1s[5] = {C1, Ci, 3, 3, 3}, w2s[5] = {C2, C1, 3, 3, 3}, ys[5] = {N, C2, D, D, D};
+        nt W1 = nt_param("w1", 5, w1s), W2 = nt_param("w2", 5, w2s), M = nt_param("m", 2, ws);
+        nt_param_set(W1, in[1]), nt_param_set(W2, in[2]), nt_param_set(M, in[4]);
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 5, xs, in[0]), R = nt_input(NT_F32, 5, ys, in[3]);
+        nt c1 = nt_conv(X, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1);
+        nt hh = nt_relu(nt_add(nt_mul(c1, c1), nt_adds(c1, 0.1)));   /* (elementwise temporaries, a conv's operand) */
+        nt y = nt_conv(hh, W2, nullptr, (int[]){1, 1, 1}, nullptr, 1);
+        nt yt = nt_reshape(nt_permute(nt_mul(y, nt_adds(y, 1.0)), (int[]){0, 2, 3, 4, 1}), 2, (int64_t[]){N * V, C2});   /* (a GEMM's operand through views) */
+        nt z = nt_matmul(yt, M), g[4];
+        nt_grad(nt_add(nt_sum_all(nt_mul(y, R)), nt_sum_all(nt_mul(z, z))), 4, (nt[]){W1, W2, X, M}, g);
+        const int64_t ny = nt_numel(y), n1 = nt_numel(W1), n2 = nt_numel(W2), nx = nt_numel(X);
+        nt_out(y, o[on]), nt_out(g[0], o[on] + ny), nt_out(g[1], o[on] + ny + n1), nt_out(g[2], o[on] + ny + n1 + n2), nt_out(g[3], o[on] + ny + n1 + n2 + nx);
+        nt_step_end();
+        if (on) nst = nwc_store_bf16_last;
+        nt_free_all();
+        unsetenv("NWC_STORE_BF16");
+    }
+    unsetenv("NWC_GEMM");
+    nwc_set_backend(BK_CPU);
+    double mx = 0, e = 0;
+    for (int64_t i = 0; i < tot; i++) mx = fmax(mx, fabs(o[0][i])), e = fmax(e, fabs((double)o[1][i] - o[0][i]));
+    const int ok = nst >= 3 && e <= 3e-2 * mx;
+    printf("  store bf16: %d temporaries stored bf16, max error / scale %.1e %s\n", nst, e / mx, ok ? "ok" : "FAIL");
+    bad |= !ok;
+    for (int t = 0; t < 5; t++) free(in[t]);
+    free(o[0]), free(o[1]);
+    return bad;
+}
+NWC_TEST_F(store_bf16, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_GEMM itself) */
 static int test_act_quant(void)
 {
     int bad = 0;
