@@ -109,7 +109,9 @@ rent() {   # NAME TYPE RATE: rent one pod when the spend allows
     # two pods up, unused, $1.14/h, and holding the gate budget, 2026-12-11; terminate.sh of a pod not there is harmless)
     AUTOPODS="$AUTOPODS $1"
     # (deploy.sh waits for ssh, and terminates a pod that exits or has none in 2 min)
-    VAST_MAXDPH=$3 VAST_JOB=${VAST_JOB:-gate} sh "$PODS/deploy.sh" "$1" "$2" > /dev/null 2>&1 || {
+    # (VAST_RAM_GB 64: acc:winding-untuned plans at NWC_VRAM 7936M with ~47 GB of pinned host memory (cudaMallocHost);
+    # a 30 GB pod - machine 148455 - aborted it, exit 134, in c1b271e0's and 039f9e24's gates, 2026-12-11)
+    VAST_RAM_GB=${VAST_RAM_GB:-64} VAST_MAXDPH=$3 VAST_JOB=${VAST_JOB:-gate} sh "$PODS/deploy.sh" "$1" "$2" > /dev/null 2>&1 || {
         # (off the list once gone: a failed name left in it waited 10 min in podup, and voided the pods-alone check)
         sh "$PODS/terminate.sh" "$1" > /dev/null 2>&1; AUTOPODS=$(echo $AUTOPODS | tr ' ' '\n' | grep -vx "$1" | tr '\n' ' ')
         echo "intgate: no $2 to rent, or it did not come up"; return 1; }
