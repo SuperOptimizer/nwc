@@ -287,7 +287,11 @@ static void plan(const kern *k, dplan *c)
            64-channel chunks (not with an e2m1 input widened, tap pairs of 32 channels, Ada's unscaled mma) */
         const int f8 = c->mx && !nwc_gpu_has(GPU_MXMMA), cpi = !c->w4 && !c->tp && !f8 && rup(c->Ci, 32) % 64 == 0;
         c->sp = !c->mx ? !!(k->dsp & NWC_CSP_CI) : c->mx == 1 ? cpi && (k->dsp & NWC_CSP_CI) : cpi && (k->dsp & NWC_CSP_PAIR);
-        c->CK = c->mx ? (c->tp ? 32 : c->sp ? 64 : 32 * c->mx) : c->Ci <= 16 && !c->sp ? 16 : 32;
+        /* (bf16: 16-channel chunks where 32-channel ones would pad the last with 16 zeros - n2i's 48 -> 16 full-resolution conv
+           ran as 64 -> 16, a quarter of its mma on zeros. NWC_CK16=0: 32) */
+        const char *k16 = getenv("NWC_CK16");
+        const int ck16 = !c->mx && !c->sp && c->Ci > 16 && rup(c->Ci, 16) % 32 == 16 && !(k16 && !strcmp(k16, "0"));
+        c->CK = c->mx ? (c->tp ? 32 : c->sp ? 64 : 32 * c->mx) : (c->Ci <= 16 || ck16) && !c->sp ? 16 : 32;
         c->Cip = c->mx ? rup(c->Ci, c->CK) : c->sp ? rup(c->Ci, 32) : rup(c->Ci, c->CK), c->Cop = rup(c->Co, c->BM);
         c->TZ = c->BM == 16 && c->CK == 16 ? 8 : 4;
         c->WM = c->BM == 64 ? 2 : 1;
