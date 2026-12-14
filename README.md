@@ -13,7 +13,7 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 ## Quick start
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
-time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc f5c7e61 (`~/.local/mcc-f5c7e61`, microc main).
+time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc df1f193 (`~/.local/mcc-df1f193`, microc main).
 With [microbuild](https://github.com/SuperOptimizer/microbuild) on PATH, `make` is a shim over it (`BUILD` holds the
 rules: the same commands and bytes, cached by content across checkouts; a no-op build takes ~5 ms); without it, make builds as before.
 
@@ -38,7 +38,8 @@ driver nvrm does not know (580 to 621), or a GPU it cannot open, mcuda says so o
 `MCUDA_DRIVER=libcuda` (or `nvrm`) chooses for a process; a machine whose GPUs other users share keeps the word
 `libcuda` in `~/.config/mcuda/driver` (`MCUDA_DRIVER_FILE`), which applies when `MCUDA_DRIVER` is unset. nvrm has been
 checked alone on a GPU and beside processes of its own (testmodes at -j 8, a gate's mode suites), not beside other
-users' contexts: forlindesk2 keeps libcuda that way, and a gate's jobs that share one GPU (`SHARED=`) run on libcuda.
+users' contexts: forlindesk2 keeps libcuda that way, a gate's jobs that share one GPU (`SHARED=`) run on libcuda, and so
+do `nwc test`'s tests when more than one runs at once on a GPU (`-j` above 1, unless `MCUDA_DRIVER` is set).
 
 Tests register with `NWC_TEST(name)` after `static int test_name(void)` (0 pass, `NWC_SKIP` skip) in any `*_test.c`,
 or `NWC_TEST_F(name, flags)`: `NWC_T_QUICK` (in `--quick`), `NWC_T_SOLO` (runs alone), `NWC_T_TUNE` (keeps the tuner,
