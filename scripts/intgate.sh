@@ -626,7 +626,12 @@ wait
 T1=$(date +%s)
 # a job needing more GPU memory than any of the run's GPUs has (all known) is skipped, not failed: dinovol_vit's train
 # needs 24 GB, no 16 GB card runs it (no -x to remember). A host whose prep failed fails the run anyway
-maxmem=$(awk '$2 == 0 { u = 1 } $2 > m { m = $2 } END { print u ? 0 : m + 0 }' "$WORK/hostmem" 2>/dev/null)
+# (the hosts still up: a host lost mid-run is not counted - the gate's only 5090 lost, dinovol_vit's smoke was "not run" and
+# failed a gate that otherwise passed, 6d52ecac 2026-12-13; with the 16 GB cards left it is skipped, its line says why)
+: > "$WORK/hostmem.up"
+while read -r h m_; do [ -f "$WORK/lost-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)" ] || echo "$h $m_" >> "$WORK/hostmem.up"; done < "$WORK/hostmem" 2>/dev/null
+lostbig=$(cmp -s "$WORK/hostmem" "$WORK/hostmem.up" 2>/dev/null || echo " - a larger one was lost mid-run")
+maxmem=$(awk '$2 == 0 { u = 1 } $2 > m { m = $2 } END { print u ? 0 : m + 0 }' "$WORK/hostmem.up" 2>/dev/null)
 : > "$WORK/skipped"
 if [ "${maxmem:-0}" -gt 0 ]; then
     awk -v m="$maxmem" '$2 > m' "$WORK/queue" > "$WORK/skipped"
@@ -658,7 +663,7 @@ done
     echo
     printf '%-26s %-12s %-4s %6s %6s  %s\n' job host res wall pred detail
     sort -t'|' -k4,4nr "$WORK/results" | awk -F'|' '{ printf "%-26s %-12s %-4s %6s %6s  %s\n", $1, $2, $3, $4, $5, substr($6, 1, 140) }'
-    awk -v m="${maxmem:-0}" '{ printf "skipped (%s GB; the largest GPU here has %s): %s\n", $2, m, $3 }' "$WORK/skipped"
+    awk -v m="${maxmem:-0}" -v l="$lostbig" '{ printf "skipped (%s GB; the largest GPU still up has %s%s): %s\n", $2, m, l, $3 }' "$WORK/skipped"
     awk -F'|' '{ print }' "$WORK/queue" | sed 's/^/not run (no host for it): /; / acc:/s/$/ (acc on a pod needs the HF refs: REFSOK='"$REFSOK"', and refs.sh on the pod)/'
     echo
     [ -s "$WORK/podusage" ] && { awk '{ printf "pod %-14s $%.3f/h %5d s up, %.2f GB in, %.2f GB out: $%.4f\n", $1, $2, $3, $4, $5, $6; c += $6; g += $4 }
