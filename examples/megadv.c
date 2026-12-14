@@ -1471,6 +1471,8 @@ static int train(int argc, char **argv)
     sslc c = {.B = 1, .S = 192, .s = 96, .L = 4, .dino = 1, .ibot = 1, .kol = 1, .rec = 1, .up = 1, .loc = 1, .tea = 1};
     int64_t G = 0, steps = 1000, cap = 4096;
     double lr0 = 1e-5, lr1 = 1e-6, warm = 1000, mom0 = 0.994, mom1 = 0.994, temp0 = 0.04, temp = 0.07, twarm = 0, ckmin = 30;
+    int64_t until = -1;   /* --until N: stop after global step N (the schedules still span --steps; mega's multi-instance M3 runs H steps a round) */
+    int save0 = 0;        /* --save-start 1: a fresh run (no checkpoint to resume) also saves its step-0 weights (the round-0 global weights) */
     int cycle = 0, reinit = 0;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--cycle")) { cycle = 1; continue; }
@@ -1498,6 +1500,8 @@ static int train(int argc, char **argv)
         else if (!strcmp(a, "--ttemp0")) temp0 = atof(v);
         else if (!strcmp(a, "--ttwarm")) twarm = atof(v);
         else if (!strcmp(a, "--ckpt-min")) ckmin = atof(v);
+        else if (!strcmp(a, "--until")) until = atoll(v);
+        else if (!strcmp(a, "--save-start")) save0 = atoi(v);
         else if (!strcmp(a, "--run")) run = v;
         else { fprintf(stderr, "megadv train: unknown %s\n", a); return 2; }
     }
@@ -1666,7 +1670,7 @@ static int train(int argc, char **argv)
     int64_t *dls = malloc((size_t)KD * sizeof *dls), *ils = malloc((size_t)KI * sizeof *ils);
     for (int64_t j = 0; j < KD; j++) dls[j] = -1000;
     for (int64_t j = 0; j < KI; j++) ils[j] = -1000;
-    for (; st < steps && !TERM; st++) {
+    for (; st < steps && (until < 0 || st < until) && !TERM; st++) {
         const double t0 = now(), pr = steps > 1 ? (double)st / (double)(steps - 1) : 1;
         o.lr = st < warm ? lr0 * (double)(st + 1) / warm : lr1 + (lr0 - lr1) * 0.5 * (1 + cos(M_PI * (st - warm) / fmax(1, (double)steps - warm)));
         float mom = (float)(mom1 - (mom1 - mom0) * 0.5 * (1 + cos(M_PI * pr)));
@@ -1778,7 +1782,7 @@ static int train(int argc, char **argv)
     char tmp[1100];
     snprintf(tmp, sizeof tmp, "%s.tmp", cp);
     zero_acc(acc, K > 1 ? ntr : 0);
-    if (st > start && !nt_save_opt(tmp, &o) && !rename(tmp, cp)) {
+    if ((st > start || (save0 && !*prev)) && !nt_save_opt(tmp, &o) && !rename(tmp, cp)) {   /* (--save-start 1: a fresh run's step-0 weights too) */
         char hx[80];
         sha256_of(cp, hx);
         st_line("ckpt", "\"step\": %lld, \"ckpt\": \"%s\", \"sha256\": \"%s\"", (long long)st, cp, hx);
@@ -1798,6 +1802,6 @@ int main(int argc, char **argv)
     if (argc >= 3 && !strcmp(argv[1], "train")) return train(argc, argv);
     fprintf(stderr, "usage: megadv ref CKPT DIR | bench CKPT|none [--side S] [--batch B] [--train frozen|last4|full|infer] [--uphr] [--steps N] [--warm N]\n"
                     "       megadv ssl CKPT|none [--batch B] [--gside S] [--lside s] [--nlocal L] [--mask R] [--train full|last6|last4] [--off TERMS] [--steps N] [--warm N] [--data DIR]\n"
-                    "       megadv train CKPT|none [--feed DIR [--cycle]] [--global G] [--batch B] [--steps N] [--train full|last6|last4] [--lr X] [--min-lr X] [--warmup N] [--mom0 X] [--mom1 X] [--ttemp0 X] [--ttemp X] [--ttwarm N] [--icap N] [--cls-sk] [--dino-reinit-last] [--ckpt-min M] [--run NAME]\n");
+                    "       megadv train CKPT|none [--feed DIR [--cycle]] [--global G] [--batch B] [--steps N] [--train full|last6|last4] [--lr X] [--min-lr X] [--warmup N] [--mom0 X] [--mom1 X] [--ttemp0 X] [--ttemp X] [--ttwarm N] [--icap N] [--cls-sk] [--dino-reinit-last] [--ckpt-min M] [--until N] [--save-start 1] [--run NAME]\n");
     return 2;
 }
