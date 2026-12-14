@@ -738,7 +738,7 @@ static int nv_sr_case(void)
 {
     if (strcmp(mcuda_backend(), "gpu") && !getenv("NWC_TEST_NV_CPU"))
         return printf("  nvfp4 stochastic rounding: skipped on the CPU run time (NWC_TEST_NV_CPU=1: one with .ue4m3 scales)\n"), 0;
-    enum { M = 16, K = 4096, N = 16 };
+    enum { M = 200, K = 2048, N = 72 };   /* (the nv_case sizes: a smaller product left the block-scaled GEMM) */
     static float x[M * K], one[M * K], o[M * N];
     for (int i = 0; i < M * K; i++) x[i] = i % 16 ? 0.75f : 1.0f, one[i] = 1.0f;
     const double want = K / 16 * (1.0 + 15 * 0.75);
