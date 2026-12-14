@@ -251,7 +251,10 @@ gate() {   # ID...: gate them as one, bisecting a failure
         # dinovol_vit's 24 GB train); a gate of a few jobs (-j: a bisection's halves) one. scripts/intgate.sh rents them,
         # waits up to 30 min for one, and then borrows gpu0 once)
         case " $a " in *" -j "*) np=1 ;; esac
-        h=pod:auto=big; np=$((np - 1))
+        # (the big pod - a 5090 or PRO 6000, for dinovol_vit's 24 GB smoke alone - only with GATEQ/bigpod: without it that job
+        # is skipped and listed, as CLAUDE.md has it, and every pod is a cheap 16 GB card. A PRO 6000 at $0.64/h sat at 0%
+        # most of a gate for one 17 s smoke, 2026-12-13; no 24 GB card fits a 24 GB job)
+        h=pod:auto; [ -s "$Q/bigpod" ] && h=pod:auto=big; np=$((np - 1))
         case " $a " in *" -j "*) h=pod:auto ;; esac
         while [ "$np" -gt 0 ]; do h="$h pod:auto" np=$((np - 1)); done
         # (and this machine's cpu host, CPU only, for the cpu and microc jobs - scripts/intgate.sh pins them to it: the

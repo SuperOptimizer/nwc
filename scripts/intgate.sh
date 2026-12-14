@@ -127,6 +127,12 @@ podgiveup() {   # HOST: a pod this gate rented and gave up on (prep failed, or n
     # terminated now, not at the gate's end: one sat "exited" for the rest of a batch, billing its disk, 2026-12-11.
     # (a worker is a subshell: AUTOPODS keeps the name, and the end's terminate.sh of a pod gone is harmless)
     case $1 in pod:*) case " $AUTOPODS " in *" ${1#pod:} "*)
+        # (ban: its prep failed - ssh refused, no answer - and its machine is left out a week (PODS/blacklist, the renter's
+        # and the coordinator's): host 81.39.139.61 refused two gates' pods the same way, 2026-12-13)
+        if [ "${2:-}" = ban ]; then
+            m=$(sed -n 's/.*"machine": *\([0-9][0-9]*\).*/\1/p' "$PODS/${1#pod:}/create.json" 2>/dev/null)
+            [ -n "$m" ] && [ -w "$PODS" ] && echo "$(date +%s) $m 168" >> "$PODS/blacklist" && echo "intgate: machine $m of ${1#pod:} left out a week (prep failed)"
+        fi
         podusage1 "${1#pod:}"   # (its time billed to now, not to the gate's end: a pod given up at prep showed 1899 s, 2026-12-13)
         sh "$PODS/terminate.sh" "${1#pod:}" > /dev/null 2>&1 && echo "intgate: pod ${1#pod:} terminated (given up)" ;; esac ;; esac
 }
@@ -310,7 +316,11 @@ hfdone() { rsh "$1" "rm -f /root/.hf_hdr" < /dev/null; }
 canrun() {
     cr_h=$1 cr_m=$2 cr_g=$3 cr_j=$4
     case $cr_j in cpu|microc) [ $hascpu = 0 ] || [ "$cr_h" = cpu ]; return ;;
-    acc:*) case $cr_h in gpu[0-9]*) ;; pod:*) [ "$REFSOK" = 1 ] && [ -f "$WORK/refs-$(echo "$cr_h" | tr -c 'a-zA-Z0-9\n' _)" ] || return 1 ;; *) return 1 ;; esac ;; esac
+    acc:*) case $cr_h in gpu[0-9]*) ;; pod:*) [ "$REFSOK" = 1 ] || return 1
+        # (one pod runs the acc jobs, the first to take one: the refs fetched once - another only if that pod is lost)
+        if [ -s "$WORK/accpod" ]; then ap=$(cat "$WORK/accpod")
+            [ "$ap" = "$cr_h" ] || [ -f "$WORK/lost-$(echo "$ap" | tr -c 'a-zA-Z0-9\n' _)" ] || return 1; fi ;;
+        *) return 1 ;; esac ;; esac
     [ "$cr_h" != cpu ] || return 1
     [ "$cr_g" = 0 ] || [ "$cr_m" = 0 ] || [ "$cr_m" -ge "$cr_g" ]
 }
@@ -501,15 +511,8 @@ rprep() {
     # its helpers beside it (intgate-host.sh calls them as "$HS/NAME.sh"; scripts/gatecheck.sh keeps HOSTHELPERS whole:
     # shipping intgate-host.sh alone failed every pod job of every gate from ef88066 on, "gpu0's total memory unknown")
     for f in $HOSTHELPERS; do rsh "$h" "cat > $d/$f" < "$here/scripts/$f" || return 1; done
-    # (a pod's winding references: REFS_HF's zstd files and the public checkpoint, fetched once per instance and kept;
-    # the token goes over ssh's stdin into a 600 header file, deleted after; never on a command line or in the env)
-    if [ "$(kind "$h")" = pod ] && [ "$REFSOK" = 1 ]; then
-        t1=$(date +%s)
-        hfhdr "$h" &&
-        rsh "$h" "sh $d/refs.sh $REFS_HF /root/refs" < /dev/null > "$WORK/refs-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _).log" 2>&1 &&
-            : > "$WORK/refs-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)"
-        tline "fetch refs" "$h" "$t1" "$(date +%s)" $? "$(tail -1 "$WORK/refs-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _).log")"
-    fi
+    # (the winding references are not fetched here: only the pod that runs acc fetches them, before its first acc job - see
+    # accrefs. Every pod pulled ~6 GB at prep, 2026-12-13)
     if [ "$(rsh "$h" "cat $d/mcc/.id 2>/dev/null")" != "$MCCID" ]; then
         t1=$(date +%s)
         if [ "$(kind "$h")" = pod ] && [ -z "$MCCREV" ]; then
@@ -557,7 +560,9 @@ rprep() {
     fi
     # (a pod's kernel cache from HF - HFCACHE, the bundles earlier gates' pods pushed for this compiler: scripts/hfcache.sh,
     # once per instance each - instead of compiling every kernel cold)
-    if [ "$(kind "$h")" = pod ] && [ -n "$HFCACHE" ] && [ -r "$HFTOK" ]; then
+    # (off by default: HFPULL=1 to pull. A cold compile is ~10 s a process on a 5060 Ti instance; the pull cost ~37 s and
+    # ~0.56 GB a pod, 2026-12-13, and the user wants no build artifacts kept on HF)
+    if [ "${HFPULL:-0}" = 1 ] && [ "$(kind "$h")" = pod ] && [ -n "$HFCACHE" ] && [ -r "$HFTOK" ]; then
         t1=$(date +%s)
         hfhdr "$h" && r=$(rsh "$h" "sh $d/hfcache.sh get $HFCACHE mcc-${MCCREV:-$MCCID} $d/cache" < /dev/null 2>&1 | tail -1)
         tline "fetch cache (HF)" "$h" "$t1" "$(date +%s)" 0 "$r"
@@ -601,7 +606,7 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
        # job passed elsewhere, and sent it to bisection, 2026-12-11. Any other host's prep failure fails the gate)
        ps=FAIL; [ "$(kind "$h")" = pod ] && ps=GONE
        echo "prep|$h|$ps|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"
-       echo "intgate: $h: prep failed: ${r:-no answer}: its jobs go to the other hosts"; podgiveup "$h"; return ;; esac
+       echo "intgate: $h: prep failed: ${r:-no answer}: its jobs go to the other hosts"; podgiveup "$h" ban; return ;; esac
     mem=$(echo "$r" | sed -n 's/.*gpumem \([0-9][0-9]*\).*/\1/p'); mem=${mem:-0}
     [ "$h" = cpu ] || echo "$h $mem" >> "$WORK/hostmem"
     k=1; [ "$h" = cpu ] || [ "$mem" = 0 ] || k=$SLOTS
@@ -615,6 +620,16 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
         [ -f "$WORK/lost-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)" ] || collect1 "$h"
         podusage1 "${h#pod:}"
         sh "$PODS/terminate.sh" "${h#pod:}" > /dev/null 2>&1 && echo "intgate: pod ${h#pod:} terminated (its jobs done)" ;; esac ;; esac
+}
+accrefs() {   # POD: the winding references on it, before its first acc job (REFS_HF's zstd files and the public checkpoint,
+    # kept on the instance); this pod is then the gate's acc pod. The token over ssh's stdin into a 600 header file, deleted after
+    ah=$1 rk=$WORK/refs-$(echo "$1" | tr -c 'a-zA-Z0-9\n' _)
+    [ -s "$WORK/accpod" ] && [ "$(cat "$WORK/accpod")" != "$ah" ] && [ ! -f "$WORK/lost-$(cat "$WORK/accpod" | tr -c 'a-zA-Z0-9\n' _)" ] || echo "$ah" > "$WORK/accpod"
+    [ -f "$rk" ] && return 0
+    at=$(date +%s); ad=$(rdir "$ah")
+    hfhdr "$ah" && rsh "$ah" "sh $ad/refs.sh $REFS_HF /root/refs" < /dev/null > "$rk.log" 2>&1 && : > "$rk"
+    arc=$?; hfdone "$ah"
+    tline "fetch refs" "$ah" "$at" "$(date +%s)" $arc "$(tail -1 "$rk.log")"
 }
 slot() {   # HOST MEM: jobs until the queue has none for the host
     h=$1 mem=$2 hk=$(echo "$1" | tr -c 'a-zA-Z0-9\n' _)
@@ -635,6 +650,7 @@ slot() {   # HOST MEM: jobs until the queue has none for the host
         fi
         set -- $n; j=$3 sh_=$2
         f=$WORK/jobs/$(echo "$j" | tr ':/' '__').out
+        case "$j:$h" in acc:*:pod:*) accrefs "$h" ;; esac
         [ "$(kind "$h")" = local ] || : > "$WORK/inflight/$hk-$(echo "$j" | tr ':/' '__')"
         a=$(date +%s); hrun "$h" job "$j" SHARED=$sh_ > "$f" 2>&1; b=$(date +%s)
         unpop "$h" "$4"

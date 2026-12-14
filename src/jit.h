@@ -228,7 +228,7 @@ typedef struct glaunch {
 /* plan.c: a copy between the arena and host memory before kernel `at` (dir 0 down, 1 up) */
 /* the transfers' state on one device: NWC_MEM_OVERLAP's copy streams (downloads, uploads: both directions at once), each
    transfer's start and done events, and the host memory they go to (pinned) */
-typedef struct { void *xcs[2], **xev, *xhost; } jxstate;
+typedef struct { void *xcs[2], **xev, *xhost; size_t xhn; int xreg; } jxstate;   /* (xreg: xhost mapped here and registered, nwc_pin_alloc) */
 typedef struct { int at, dir, slot; size_t hoff, bytes; int join; } jxfer;   /* join >= 0 (NWC_MEM_OVERLAP): on the copy stream, the
                                                                              kernels waiting for it before kernel `join` (nk: the step's end) */
 typedef struct jprog {
@@ -255,6 +255,11 @@ typedef struct jprog {
     char *ptx;                        /* GPU */
     const char **kn;                  /* GPU: each kernel's name, from its text (nwc_kcanon), interned */
     void **kmod;                      /* GPU: each kernel's module (struct __mcuda_module *: the program in parts, compiled side by side) */
+    /* GPU, a cold build's first run overlapped with its precompile (jit.c ov_*): each kernel's part, each part's range of the
+       workers' sequence numbers and whether it is loaded; novq parts still pending (0: none), the precompile stamp to write */
+    int *ovk, *ovq, novq;
+    unsigned char *ovld;
+    char *ovst;
     void *arena;
     int ashared;                      /* GPU: arena is the shared one (jit.c sharena), not its own */
     gcfg *cfg;                        /* GPU: the schedule of each GEMM kernel */

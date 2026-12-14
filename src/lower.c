@@ -4307,5 +4307,5 @@ void nwc_prog_free(jprog *p)
 {
     nwc_lint_forget(p);
     for (int i = 0; i < p->nk; i++) x_free(&p->k[i].p), free(p->k[i].hsl ? p->k[i].hsl - 1 : nullptr), free(p->k[i].pv), free(p->k[i].lop);
-    free(p->k), free(p->slot), free(p->root), free(p->xf), free(p->xfi), free(p->key), free(p->cfn), free(p->ptx), free(p->kn), free(p->kmod), free(p->cfg), free(p);
+    free(p->k), free(p->slot), free(p->root), free(p->xf), free(p->xfi), free(p->key), free(p->cfn), free(p->ptx), free(p->kn), free(p->kmod), free(p->ovk), free(p->ovq), free(p->ovld), free(p->ovst), free(p->cfg), free(p);
 }
