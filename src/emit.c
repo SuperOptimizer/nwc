@@ -568,7 +568,7 @@ static int qst_wide(const kern *k)
 {
     static int off = -1;
     if (off < 0) off = getenv("NWC_QST_WIDE") && !atoi(getenv("NWC_QST_WIDE"));
-    if (off || k->kind != K_QST || !k->p.prog || k->p.prog->backend != BK_GPU || (int)k->p.prog->slot[k->out].dt != ST_BF16 || k->nst ||
+    if (off || k->kind != K_QST || !k->p.prog || k->p.prog->backend != BK_GPU || (int)k->p.prog->slot[k->out].dt != ST_BF16 || k->nst || k->nxo ||
         k->red[0] > 4 || 32 % k->red[0] || qst_cl(k) || !qst_pf(k))   /* (a warp a block: 16-channel blocks, two a tile, left six
                                                                               warps idle - papyrus' writer 9.8 -> 18.7 ms) */
         return 0;
@@ -611,6 +611,7 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         sb(b, "        float qv[32];\n        for (int64_t v%d = 0; v%d < %d; v%d++) {\n", r, r, bw, r);
         emit_level(b, &L, 2, 12);
         sb(b, "            qv[v%d] = t%d;\n        }\n", r, k->root);
+        if (k->nxo) sb(b, "        for (int j = 0; j < %d; j++) b%d[p * %d + j] = %sqv[j]%s;\n", bw, k->xo[0], bw, stcast(p->slot[k->xo[0]].dt), stend(p->slot[k->xo[0]].dt));   /* (qa_absorb's plain output) */
         if (dt == ST_BF16) sb(b, "        for (int j = 0; j < %d; j++) b%d[p * %d + j] = nwc_stbf(qv[j]);\n", bw, o, bw);
         else {   /* the flat index of the block's first value in the row-major tensor keys the rounding */
             sb(b, "        const int64_t qp = p / %lldll, qi = ((qp / %lldll) * %lldll + (p %% %lldll) * %d) * %lldll + qp %% %lldll;\n", (long long)nb,
@@ -710,6 +711,10 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
               "            for (int j = 0; j < 32; j++) s += qt[threadIdx.x * 33 + j];\n"
               "            atomicAdd(&b%d[(int64_t)%s * %s + blk * %d + threadIdx.x], s);\n        }\n",
            bw, bw, num('l', C), k->sts[0], udiv("(unsigned)pos0", k->stg[0] ? k->stg[0] : np + 32), num('l', C), bw);
+    if (k->nxo)   /* (lower.c qa_absorb: the value also stored plain, row-major [positions][C], a warp a position's run of channels) */
+        sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n            const int pl = e / %d, c = e %% %d;\n"
+              "            if (pos0 + pl < %s) b%d[(pos0 + pl) * %s + blk * %d + c] = %sqt[c * 33 + pl]%s;\n        }\n",
+           32 * bw, bw, bw, num('l', np), k->xo[0], num('l', nb * bw), bw, stcast(p->slot[k->xo[0]].dt), stend(p->slot[k->xo[0]].dt));
     sb(b, "        {\n            const int pl = threadIdx.x >> 3, j0 = (threadIdx.x & 7) * %d;\n", cpt);
     sb(b, "            const int64_t pos = pos0 + pl, p = pos * %s + blk;\n", num('l', nb));
     for (int i = 0; i < cpt; i++) sb(b, "            float w%d = j0 + %d < %d ? qt[(j0 + %d) * 33 + pl] : 0.0f;\n", i, i, bw, i);
