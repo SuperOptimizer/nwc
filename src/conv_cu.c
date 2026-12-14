@@ -305,8 +305,10 @@ static void plan(const kern *k, dplan *c)
             /* (4 warps only where a warp's n tiles stay in one z plane, NT <= TY: the epilogues and ldmatrix rows take row j at
                (rz, ry + j); at BM 64 (2 warps along m) a warp had 16 rows, two planes - the GN statistics read the shift's operand
                outside the tile: norm_repeat's runs differed under fp8) */
-            if (!c->sq && (c->Ci > 48 || c->BM >= 48)) { if (c->TZ * c->WM <= 4) nw = 4; }
-            else if (c->BM <= 32) c->TZ = 8;
+            /* (not at 32 output channels from more than 48: the ink net's 64 x 32 at 256^3 26.8 -> 18.8 ms on 8 warps of 4 planes,
+               winding's 65 x 32 9.5 -> 9.8) */
+            if (!c->sq && c->BM >= 48) { if (c->TZ * c->WM <= 4) nw = 4; }
+            else if (c->BM <= 32 && (c->sq || c->Ci <= 48)) c->TZ = 8;
         }
         if (c->O[0] == 1) c->TZ = 1, nw = 4 * c->WM;   /* depth 1 (a 2D conv, graph.c nt_conv): no z rows to waste */
         /* natively strided: a halo (S (T - 1) + K)^2 a plane, about 3x a stride-1 one's: 2 planes, 16 channels a chunk (69 KB at
