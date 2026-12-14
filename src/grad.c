@@ -120,6 +120,7 @@ static int dg_split(const nt_node *x, int64_t lo, int64_t hi)
     return (double)nwc_numel(x) / (double)x->shape[1] * (double)(hi - lo) * 4 >= 1e9;
 }
 
+int nwc_norm_bwd_last;   /* (closed-form norm gradients made: tests) */
 static void back(nt_node *t, nt g)
 {
     nt_node *x = t->nin ? t->in[0] : nullptr, *y = t->nin > 1 ? t->in[1] : nullptr;
@@ -138,11 +139,26 @@ static void back(nt_node *t, nt g)
     case OP_COS: acc(x, nt_neg(nt_mul(g, nt_sin(x)))); break;
     case OP_ERF: acc(x, nt_mul(g, nt_muls(nt_exp(nt_neg(nt_square(x))), 1.1283791670955126))); break;   /* 2 / sqrt(pi) e^-x^2 */
     case OP_CAST: case OP_QUANT: if (!(t->op == OP_CAST && t->a[0] == 1)) acc(x, g); break;   /* quantisation: straight through */
-    case OP_ADD: acc(x, g), acc(y, g); break;
     case OP_SUB: acc(x, g), acc(y, nt_neg(g)); break;
+    case OP_ADD:
+        if (t->a[0] == NWC_ADD_NORMAFF) {
+            nwc_norm_bwd_last++;
+            /* S1 = sum g, S2 = sum g x^ over each (n, c): b's gradient sum_n S1, g's sum_n S2, v's rstd g_c (g - S1 / M - x^ S2 / M):
+               one pass for the sums, one for v's (autodiff's: four passes of sums, their chain, then v's) */
+            nt_node *mg = x, *xh = mg->in[0]->in[0], *gr = mg->in[1]->in[0], *br = y->in[0], *v = xh->in[0]->in[0], *rs = xh->in[1];
+            const double M = (double)xh->shape[2];
+            nt gg = nt_reshape(g, 3, xh->shape), s1 = nt_sum(gg, 4, 1), s2 = nt_sum(nt_mul(gg, xh), 4, 1);
+            acc(br, nt_reshape(nt_sum(s1, 1, 1), br->rank, br->shape)), acc(gr, nt_reshape(nt_sum(s2, 1, 1), gr->rank, gr->shape));
+            nt gc = nt_reshape(gr, 3, (int64_t[]){1, xh->shape[1], 1});
+            acc(v, nt_mul(nt_mul(rs, gc), nt_sub(nt_sub(gg, nt_muls(s1, 1 / M)), nt_mul(xh, nt_muls(s2, 1 / M)))));
+            break;
+        }
+        acc(x, g), acc(y, g);
+        break;
     case OP_MUL:
         if (t->a[0] == NWC_MUL_STE) acc(x, g);   /* a sparsity mask (nt_sparse24): straight through */
         else if (t->a[0] == NWC_MUL_NORM) {
+            nwc_norm_bwd_last++;
             /* (autodiff's form sums g through the variance and then the mean: each sum waits on the one before, a pass over the
                volume each; this one's two sums read g and v only, one pass) */
             nt_node *v = x->in[0];

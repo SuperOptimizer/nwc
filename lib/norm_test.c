@@ -1,6 +1,7 @@
 /* GroupNorm variants against the formulas of ufsm src/nn_l0norm.cu (gn_const_fill_k, gn_ema_k, ws_fwd_k) and nn_lp.h (slab), reference interpreter. */
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "../src/jit.h"
 
 static int ck(const char *what, int ok)
@@ -111,3 +112,46 @@ static int test_norm(void)
     return bad;
 }
 NWC_TEST_F(norm, NWC_T_QUICK);
+
+/* NWC_NORM_BWD: GroupNorm's gradient in closed form (grad.c NWC_MUL_NORM; groups = channels with g and b, NWC_ADD_NORMAFF)
+   against autodiff's, on each backend: x, g and b's gradients */
+extern int nwc_norm_bwd_last;
+static int test_norm_bwd(void)
+{
+    const int bk = nwc_backend();
+    enum { N = 2, C = 6, D = 5, HW = 7, T = N * C * D * HW };
+    float xs[T], ws[T], gv[C], bv[C];
+    for (int i = 0; i < T; i++) xs[i] = (float)((i * 7) % 13) * 0.3f - 1.1f + (float)(i % 5) * 2.f, ws[i] = (float)((i * 5) % 11) * 0.1f - 0.4f;
+    for (int c = 0; c < C; c++) gv[c] = 0.5f + 0.1f * (float)c, bv[c] = 0.2f * (float)c - 0.3f;
+    int bad = 0;
+    for (int b = 0; b < 2; b++) {
+        nwc_set_backend(b ? BK_CPU : BK_REF);
+        for (int grp = 0; grp < 2; grp++) {
+            float o[2][T + 2 * C];
+            int hit = 0;
+            for (int on = 0; on < 2; on++) {
+                nwc_norm_bwd_last = 0;
+                if (on) setenv("NWC_NORM_BWD", "1", 1);
+                const int64_t xsh[4] = {N, C, D, HW}, cs[1] = {C};
+                nt G = nt_param("g", 1, cs), B = nt_param("b", 1, cs);
+                nt_param_set(G, gv), nt_param_set(B, bv);
+                nt_step_begin();
+                nt X = nt_input(NT_F32, 4, xsh, xs), W = nt_input(NT_F32, 4, xsh, ws), d[3];
+                nt y = nt_group_norm(X, grp ? C : 2, G, B, 1e-5);
+                nt_grad(nt_sum_all(nt_mul(nt_square(y), W)), 3, (nt[]){X, G, B}, d);
+                nt_out(d[0], o[on]), nt_out(d[1], o[on] + T), nt_out(d[2], o[on] + T + C);
+                if (on) hit = nwc_norm_bwd_last;
+                nt_step_end();
+                nt_free_all();
+                unsetenv("NWC_NORM_BWD");
+            }
+            double e = 0, mx = 0;
+            for (int i = 0; i < T + 2 * C; i++) mx = fmax(mx, fabs(o[0][i])), e = fmax(e, fabs((double)o[1][i] - o[0][i]));
+            printf("  %s groups %s: closed form (%d) against autodiff %.1e\n", b ? "cpu" : "ref", grp ? "= channels" : "2", hit, e / mx);
+            bad |= ck("closed-form norm gradient", e <= 1e-5 * mx && hit == 1);
+        }
+    }
+    nwc_set_backend(bk);
+    return bad;
+}
+NWC_TEST_F(norm_bwd, NWC_T_QUICK);

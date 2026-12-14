@@ -75,6 +75,11 @@ nt nt_group_norm(nt x, int groups, nt g, nt b, double eps)
     y = nt_reshape(y, r, sh);
     if (g) y = nt_mul(y, nt_reshape(g, r, cs));
     if (b) y = nt_add(y, nt_reshape(b, r, cs));
+    /* (groups = channels: the affine's gradients from the norm's own two sums, grad.c NWC_ADD_NORMAFF) */
+    nt_node *mg = g && b && y->op == OP_ADD ? y->in[0] : nullptr;
+    if (mg && groups == C && mg->op == OP_MUL && mg->in[0]->op == OP_RESHAPE && mg->in[0]->in[0]->a[0] == NWC_MUL_NORM && mg->in[1]->op == OP_EXPAND &&
+        y->in[1]->op == OP_EXPAND)
+        y->a[0] = NWC_ADD_NORMAFF;
     return y;
 }
 

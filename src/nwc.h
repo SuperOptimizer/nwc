@@ -37,6 +37,9 @@ extern const char *const nwc_op_name[OP_COUNT];
 /* OP_MUL a[0] = NWC_MUL_NORM: a norm's x^ = c * rstd (lib/nn.c nt_group_norm: c = v - mean over axis 2 of [N][G][M], rstd
    expanded): its gradient to v in closed form, rstd (g - mean(g) - x^ mean(g x^)), two sums of one pass (grad.c) */
 enum { NWC_MUL_STE = 1, NWC_MUL_NORM = 2 };
+/* OP_ADD a[0] = NWC_ADD_NORMAFF: a per-channel norm's affine x^ g + b (nt_group_norm, groups = channels; in[0] the MUL of the
+   reshaped NWC_MUL_NORM node by g expanded, in[1] b expanded): its gradients to v, g and b from the same two sums (grad.c) */
+enum { NWC_ADD_NORMAFF = 1 };
 enum { NWC_SP_T = 1, NWC_SP_PAIR = 2 };
 enum { NWC_CSP_CI = 1, NWC_CSP_CO = 2, NWC_CSP_PAIR = 4 };   /* (conv a[0] bits: 2:4 along Ci, along Co too, pair-wise 4:8 along Ci) */
 
