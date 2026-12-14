@@ -1748,7 +1748,7 @@ static void emit_bwd32(sbuf *b, const jprog *p, int ki, const splan *c)
 }
 
 /* ---- the backward v3 (fa2 3: NWC_ATTN_FA2=1 under NWC_GEMM=bf16): three kernels on one scratch buffer (k->part) ----
-   k<i>_p, a thread a row: q, dO, k, v as bf16 rows padded to Dp / Dvp (and to whole tiles: the queries to 64, the keys to
+   k<i>_p, a warp a row: q, dO, k, v as bf16 rows padded to Dp / Dvp (and to whole tiles: the queries to 64, the keys to
    128, zeros), and of each query its log-sum-exp in base 2 (1e30 none: P 0), rowsum(dO o) and |dO|; of each batch entry
    max |k| and max |v_j|^2 (atomic maxima of the float bits: any order the same). k<i>: a block of 8 warps a key tile of 128
    (a warp 16 keys), k and v staged once and each query tile of 64 (q, dO and its rows' values) by cp.async a tile ahead:
@@ -1790,6 +1790,7 @@ static void b3_params(sbuf *b, const jprog *p, const kern *k, int *sl, int ns)
     (void)k;
 }
 
+/* (a warp a row, its lanes column pairs 64 apart: the loads and stores coalesced; the row's sums and maxima by shuffles) */
 static void attn_prep(sbuf *b, const jprog *p, int ki, const aplan *c, const b3lay *L)
 {
     const kern *k = &p->k[ki];
@@ -1798,52 +1799,52 @@ static void attn_prep(sbuf *b, const jprog *p, int ki, const aplan *c, const b3l
     const long long nq = (long long)(c->B * L->Sqp), n = nq + (long long)(c->B * L->Skp);
     sb(b, "extern \"C\" __global__ void __launch_bounds__(256) k%d_p(", ki);
     b3_params(b, p, k, sl, ns);
-    sb(b, ") {\n    const int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x;\n    if (e >= %lldll) return;\n", n);
+    sb(b, ") {\n    const int64_t e = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);\n    const int ln = threadIdx.x & 31;\n    if (e >= %lldll) return;\n", n);
     sb(b, "    unsigned char *const P_ = (unsigned char *)b%d;\n", k->part - 1);
     sb(b, "    if (e < %lldll) {\n        const int64_t v0 = e / %lldll, v1 = e %% %lldll;\n", nq, (long long)L->Sqp, (long long)L->Sqp);
     sb(b, "        uint32_t *const qd = (uint32_t *)(P_ + %zu) + e * %d, *const gd = (uint32_t *)(P_ + %zu) + e * %d;\n", L->oq, c->Dp / 2, L->og, c->Dvp / 2);
-    sb(b, "        float dd = 0.f, nn = 0.f, rl = 1e30f;\n        if (v1 < %lldll) {\n", (long long)c->Sq);
-    sb(b, "            for (int c_ = 0; c_ < %d; c_ += 2) {\n                float x0 = 0.f, x1 = 0.f;\n", c->Dp);
-    sb(b, "                if (c_ < %lld) {\n                    const int64_t v3 = c_;\n", (long long)c->D);
-    value(b, k, k->at[0], "x0 =", 20);
-    sb(b, "                }\n                if (c_ + 1 < %lld) {\n                    const int64_t v3 = c_ + 1;\n", (long long)c->D);
-    value(b, k, k->at[0], "x1 =", 20);
-    sb(b, "                }\n                qd[c_ >> 1] = fa_pk(x0, x1);\n            }\n");
-    sb(b, "            for (int c_ = 0; c_ < %d; c_ += 2) {\n                float x0 = 0.f, x1 = 0.f, o0 = 0.f, o1 = 0.f;\n", c->Dvp);
-    sb(b, "                if (c_ < %lld) {\n                    const int64_t v4 = c_;\n", (long long)c->Dv);
-    value(b, k, k->at[6], "x0 =", 20);
-    value(b, k, k->at[4], "o0 =", 20);
-    sb(b, "                }\n                if (c_ + 1 < %lld) {\n                    const int64_t v4 = c_ + 1;\n", (long long)c->Dv);
-    value(b, k, k->at[6], "x1 =", 20);
-    value(b, k, k->at[4], "o1 =", 20);
-    sb(b, "                }\n                gd[c_ >> 1] = fa_pk(x0, x1);\n                dd += x0 * o0 + x1 * o1, nn += x0 * x0 + x1 * x1;\n            }\n");
-    sb(b, "            float lse;\n");
+    sb(b, "        float dd = 0.f, nn = 0.f, rl = 1e30f;\n        const int in_ = v1 < %lldll;\n", (long long)c->Sq);
+    sb(b, "        for (int c_ = 2 * ln; c_ < %d; c_ += 64) {\n            float x0 = 0.f, x1 = 0.f;\n", c->Dp);
+    sb(b, "            if (in_ && c_ < %lld) {\n                const int64_t v3 = c_;\n", (long long)c->D);
+    value(b, k, k->at[0], "x0 =", 16);
+    sb(b, "            }\n            if (in_ && c_ + 1 < %lld) {\n                const int64_t v3 = c_ + 1;\n", (long long)c->D);
+    value(b, k, k->at[0], "x1 =", 16);
+    sb(b, "            }\n            qd[c_ >> 1] = fa_pk(x0, x1);\n        }\n");
+    sb(b, "        for (int c_ = 2 * ln; c_ < %d; c_ += 64) {\n            float x0 = 0.f, x1 = 0.f, o0 = 0.f, o1 = 0.f;\n", c->Dvp);
+    sb(b, "            if (in_ && c_ < %lld) {\n                const int64_t v4 = c_;\n", (long long)c->Dv);
+    value(b, k, k->at[6], "x0 =", 16);
+    value(b, k, k->at[4], "o0 =", 16);
+    sb(b, "            }\n            if (in_ && c_ + 1 < %lld) {\n                const int64_t v4 = c_ + 1;\n", (long long)c->Dv);
+    value(b, k, k->at[6], "x1 =", 16);
+    value(b, k, k->at[4], "o1 =", 16);
+    sb(b, "            }\n            gd[c_ >> 1] = fa_pk(x0, x1);\n            dd += x0 * o0 + x1 * o1, nn += x0 * x0 + x1 * x1;\n        }\n");
+    sb(b, "        for (int o_ = 16; o_; o_ >>= 1) dd += __shfl_xor_sync(0xffffffffu, dd, o_), nn += __shfl_xor_sync(0xffffffffu, nn, o_);\n");
+    sb(b, "        if (in_ && ln == 0) {\n            float lse;\n");
     value(b, k, k->at[5], "lse =", 12);
-    sb(b, "            if (lse > -1e30f) rl = lse * 1.44269504f;\n        } else {\n");
-    sb(b, "            for (int c_ = 0; c_ < %d; c_ += 2) qd[c_ >> 1] = 0u;\n            for (int c_ = 0; c_ < %d; c_ += 2) gd[c_ >> 1] = 0u;\n        }\n",
-       c->Dp, c->Dvp);
+    sb(b, "            if (lse > -1e30f) rl = lse * 1.44269504f;\n        }\n");
     sb(b, "        float *const rw = (float *)(P_ + %zu) + v0 * %lldll + v1 / 64 * 192 + v1 %% 64;\n", L->orl, (long long)(3 * L->Sqp));
-    sb(b, "        rw[0] = rl, rw[64] = dd, rw[128] = sqrtf(nn);\n    } else {\n");
+    sb(b, "        if (ln == 0) rw[0] = rl, rw[64] = in_ ? dd : 0.f, rw[128] = in_ ? sqrtf(nn) : 0.f;\n    } else {\n");
     sb(b, "        const int64_t f = e - %lldll, v0 = f / %lldll, v2 = f %% %lldll;\n", nq, (long long)L->Skp, (long long)L->Skp);
     sb(b, "        uint32_t *const kd = (uint32_t *)(P_ + %zu) + f * %d, *const vd = (uint32_t *)(P_ + %zu) + f * %d;\n", L->ok, c->Dp / 2, L->ov, c->Dvp / 2);
-    sb(b, "        float mk = 0.f, mv = 0.f;\n        int nan_ = 0;\n        if (v2 < %lldll) {\n", (long long)c->Sk);
-    sb(b, "            for (int c_ = 0; c_ < %d; c_ += 2) {\n                float x0 = 0.f, x1 = 0.f;\n", c->Dp);
-    sb(b, "                if (c_ < %lld) {\n                    const int64_t v3 = c_;\n", (long long)c->D);
-    value(b, k, k->at[1], "x0 =", 20);
-    sb(b, "                }\n                if (c_ + 1 < %lld) {\n                    const int64_t v3 = c_ + 1;\n", (long long)c->D);
-    value(b, k, k->at[1], "x1 =", 20);
-    sb(b, "                }\n                kd[c_ >> 1] = fa_pk(x0, x1);\n                mk = fmaxf(mk, fmaxf(fabsf(x0), fabsf(x1)));\n");
-    sb(b, "                nan_ |= x0 != x0 || x1 != x1;\n            }\n");   /* (NaN: kept, its bits above any number's) */
-    sb(b, "            for (int c_ = 0; c_ < %d; c_ += 2) {\n                float x0 = 0.f, x1 = 0.f;\n", c->Dvp);
-    sb(b, "                if (c_ < %lld) {\n                    const int64_t v4 = c_;\n", (long long)c->Dv);
-    value(b, k, k->at[2], "x0 =", 20);
-    sb(b, "                }\n                if (c_ + 1 < %lld) {\n                    const int64_t v4 = c_ + 1;\n", (long long)c->Dv);
-    value(b, k, k->at[2], "x1 =", 20);
-    sb(b, "                }\n                vd[c_ >> 1] = fa_pk(x0, x1);\n                mv += x0 * x0 + x1 * x1;\n            }\n");
-    sb(b, "            unsigned *const mx = (unsigned *)(P_ + %zu) + 2 * v0;\n", L->omx);
-    sb(b, "            atomicMax(mx, nan_ ? 0x7fc00000u : __float_as_uint(mk)), atomicMax(mx + 1, mv != mv ? 0x7fc00000u : __float_as_uint(mv));\n");
-    sb(b, "        } else {\n            for (int c_ = 0; c_ < %d; c_ += 2) kd[c_ >> 1] = 0u;\n            for (int c_ = 0; c_ < %d; c_ += 2) vd[c_ >> 1] = 0u;\n        }\n",
-       c->Dp, c->Dvp);
+    sb(b, "        float mk = 0.f, mv = 0.f;\n        int nan_ = 0;\n        const int in_ = v2 < %lldll;\n", (long long)c->Sk);
+    sb(b, "        for (int c_ = 2 * ln; c_ < %d; c_ += 64) {\n            float x0 = 0.f, x1 = 0.f;\n", c->Dp);
+    sb(b, "            if (in_ && c_ < %lld) {\n                const int64_t v3 = c_;\n", (long long)c->D);
+    value(b, k, k->at[1], "x0 =", 16);
+    sb(b, "            }\n            if (in_ && c_ + 1 < %lld) {\n                const int64_t v3 = c_ + 1;\n", (long long)c->D);
+    value(b, k, k->at[1], "x1 =", 16);
+    sb(b, "            }\n            kd[c_ >> 1] = fa_pk(x0, x1);\n            mk = fmaxf(mk, fmaxf(fabsf(x0), fabsf(x1)));\n");
+    sb(b, "            nan_ |= x0 != x0 || x1 != x1;\n        }\n");   /* (NaN: kept, its bits above any number's) */
+    sb(b, "        for (int c_ = 2 * ln; c_ < %d; c_ += 64) {\n            float x0 = 0.f, x1 = 0.f;\n", c->Dvp);
+    sb(b, "            if (in_ && c_ < %lld) {\n                const int64_t v4 = c_;\n", (long long)c->Dv);
+    value(b, k, k->at[2], "x0 =", 16);
+    sb(b, "            }\n            if (in_ && c_ + 1 < %lld) {\n                const int64_t v4 = c_ + 1;\n", (long long)c->Dv);
+    value(b, k, k->at[2], "x1 =", 16);
+    sb(b, "            }\n            vd[c_ >> 1] = fa_pk(x0, x1);\n            mv += x0 * x0 + x1 * x1;\n        }\n");
+    /* (the maxima over the warp: fmaxf drops a NaN, the flag keeps it; the row's sum of squares in a fixed order) */
+    sb(b, "        for (int o_ = 16; o_; o_ >>= 1) mk = fmaxf(mk, __shfl_xor_sync(0xffffffffu, mk, o_)), mv += __shfl_xor_sync(0xffffffffu, mv, o_), "
+          "nan_ |= __shfl_xor_sync(0xffffffffu, nan_, o_);\n");
+    sb(b, "        if (in_ && ln == 0) {\n            unsigned *const mx = (unsigned *)(P_ + %zu) + 2 * v0;\n", L->omx);
+    sb(b, "            atomicMax(mx, nan_ ? 0x7fc00000u : __float_as_uint(mk)), atomicMax(mx + 1, mv != mv ? 0x7fc00000u : __float_as_uint(mv));\n        }\n");
     sb(b, "    }\n}\n");
 }
 
@@ -1864,7 +1865,7 @@ static void attn_fin3(sbuf *b, const jprog *p, int ki, const aplan *c, const b3l
     sb(b, "    const float mk = __uint_as_float(mx[0]), mv = sqrtf(__uint_as_float(mx[1])), sc = %af;\n", 1 / sqrt((double)c->D));
     sb(b, "    const float bd_ = fa_dqb(rw[128], rw[64], mk, mv, sc), s = fa_dqs(rw[128], rw[64], mk, mv, sc, %af);\n", b3_lim(c) / 1024);
     sb(b, "    const int bad = ((const unsigned *)(P_ + %zu))[v0 * %lldll + v1] || !(bd_ < 3.4e38f);\n", L->ofl, (long long)c->Sq);
-    sb(b, "    b%d[v0 * %lldll + v1 * %lldll + d] = bad ? __int_as_float(0x7fc00000) : s > 0.f ? (float)((double)(long long)((const unsigned long long *)(P_ + %zu))[e] / (double)s) : 0.f;\n}\n",
+    sb(b, "    b%d[v0 * %lldll + v1 * %lldll + d] = bad ? __int_as_float(0x7fc00000) : s > 0.f ? (float)(long long)((const unsigned long long *)(P_ + %zu))[e] / s : 0.f;\n}\n",
        k->out, W, (long long)c->D, L->odq);
 }
 
@@ -2045,7 +2046,7 @@ void nwc_attn_prep_grid(const kern *k, unsigned g[3])
     }
     b3lay L;
     b3_lay(&c, &L);
-    g[0] = (unsigned)((c.B * (L.Sqp + L.Skp) + 255) / 256), g[1] = g[2] = 1;
+    g[0] = (unsigned)((c.B * (L.Sqp + L.Skp) + 7) / 8), g[1] = g[2] = 1;   /* (a warp a row) */
 }
 
 char *nwc_emit_cu_attn(const jprog *p, int ki)
