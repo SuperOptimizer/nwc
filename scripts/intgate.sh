@@ -101,10 +101,8 @@ collect1() {   # HOST: a remote host's new kernels - a pod's to HF, from the pod
         echo "intgate: $h: gone since its last job (no ssh): its new kernels are not collected"; return
     fi
     d=$(rdir "$h")
-    # (a pod's new kernels to HF too, from the pod - its uplink is fast - for the next gates' pods)
-    if [ "$(kind "$h")" = pod ] && [ -n "$HFCACHE" ] && [ -r "$HFTOK" ]; then
-        hfhdr "$h" && echo "intgate: $h: $(rsh "$h" "sh $d/hfcache.sh put $HFCACHE mcc-${MCCREV:-$MCCID} $d/cache" < /dev/null 2>&1 | tail -1)"; hfdone "$h"
-    fi
+    # (no kernel bundle to HF from the pod any more: the user, 2026-12-13 - build artifacts go out of date; HF is for durable
+    # data. Pods compile on the instance; the earlier bundles are still pulled in prep until that is fast)
     # (the pod image's tar has no -T: the list through xargs, which may run tar more than once - concatenated archives,
     # read here with -i; ./.seeded always in it, so an archive comes even with nothing new, and dropped below. With -T
     # every pod's new kernels were lost: "tar: unknown option -T")
@@ -126,6 +124,7 @@ podgiveup() {   # HOST: a pod this gate rented and gave up on (prep failed, or n
     # terminated now, not at the gate's end: one sat "exited" for the rest of a batch, billing its disk, 2026-12-11.
     # (a worker is a subshell: AUTOPODS keeps the name, and the end's terminate.sh of a pod gone is harmless)
     case $1 in pod:*) case " $AUTOPODS " in *" ${1#pod:} "*)
+        podusage1 "${1#pod:}"   # (its time billed to now, not to the gate's end: a pod given up at prep showed 1899 s, 2026-12-13)
         sh "$PODS/terminate.sh" "${1#pod:}" > /dev/null 2>&1 && echo "intgate: pod ${1#pod:} terminated (given up)" ;; esac ;; esac
 }
 podup() {   # NAME: wait (up to 10 min) until its ssh answers
