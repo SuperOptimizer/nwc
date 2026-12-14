@@ -156,7 +156,10 @@ GPU's name, compiled kernels on the arch. 2:4 sparse weights (`mma.sp`, bf16) an
 - **Flash attention** (`src/attn_cu.c`): with `NWC_GEMM=bf16` on the GPU `nt_attention` (head dims <= 128) is one node,
   its forward and backward kernels bf16 mma with an online softmax (masks, causal, windows), nothing of S x S stored;
   dinovol / vwt / villawind inference 1.4-1.9x faster, training 1.1-1.15x (RTX 5080). `NWC_ATTN=0` off. Under `NWC_ACT=fp8`
-  the forward runs on the block-scaled fp8 mma, keys resident in shared memory: 1.2-2x faster than bf16 attention.
+  the forward runs on the block-scaled fp8 mma, keys resident in shared memory: 1.2-2x faster than bf16 attention. Keys past
+  what fits (bf16 always) are rounded once by a pre-pass (bf16 rows, or e4m3 64-key tile records with their ue8m0 scales) and
+  streamed through a ring of shared-memory tiles by cp.async: mega's 13829^2 d48 b20 forward on an RTX 5090, bf16 5.09 -> 4.03
+  ms, fp8 7.70 -> 2.69 ms (`NWC_ATTN_PRE=0`: every block stages and rounds the keys itself, as before).
 - **Precision search** (`NWC_PREC=search`, `src/prec.c`): per stored tensor and weight operand, f32 / bf16 / fp8 / mx4 by an
   error-budget prune on the step's batch, candidates timed on the device, a short training A/B against f32; the fastest
   passing is cached per graph key. RTX PRO 4500, train steps: ufsm_tiny 48.4 -> 39.8 ms, wind96 120.1 -> 103.1, ultra

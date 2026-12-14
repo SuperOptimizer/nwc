@@ -348,6 +348,7 @@ int nwc_attn_tc(const kern *);                                  /* 0: the scalar
 int nwc_attn_simt(const kern *);                                /* the f32 tiled forward (attn_cu.c) */
 int nwc_attn_fa2(int64_t Sk, int64_t D, int64_t Dv);                       /* the backward with rowsum(dO o) an input, dq by atomics */
 int nwc_attn_zero(const kern *);                                /* its mode: 2 float atomics (its output zeroed before it), 3 fixed point */
+int nwc_attn_pre(const kern *);                                  /* the bf16 forward on k and v rounded once: k<i>_p, k<i> on k->part (emit_fwd2) */
 int nwc_attn_fixed(const kern *);                               /* the backward v3: k<i>_p, k<i>, k<i>_f on k->part (attn_cu.c emit_bwd3) */
 size_t nwc_attn_part_bytes(const kern *, size_t *zb);
 /* staging helpers (emit.c), for the GEMM and conv emitters: a 16-byte cp.async (bytes read of it, the rest zeros), the
