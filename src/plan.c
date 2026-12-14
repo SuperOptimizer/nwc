@@ -1237,6 +1237,12 @@ void nwc_plan(jprog *p)
         if (isroot[s]) q->e0 = T(nk);
         if (!c.nuse[s] && !isroot[s]) q->s0 = q->e0 = 0;
         /* a candidate: one writer, its first use, and a gap of 3 kernels or more between two uses */
+        static double vwhy = -1;   /* (NWC_PLAN_WHY=MB: why each buffer of MB or more is no candidate) */
+        if (vwhy < 0) vwhy = getenv("NWC_PLAN_WHY") ? atof(getenv("NWC_PLAN_WHY")) * 1e6 : 0;
+        if (vwhy > 0 && (double)c.bytes[s] >= vwhy)
+            fprintf(stderr, "nwc plan why: b%d %.1f MB writer k%d (%s) inarena %d pinned %d root %d multi %d kind %d uses %d first-is-writer %d\n", s, c.bytes[s] / 1e6,
+                    c.writer[s], c.writer[s] >= 0 && p->k[c.writer[s]].lop ? p->k[c.writer[s]].lop : "?", c.inarena[s], c.pinned[s], isroot[s], multi[s], p->slot[s].kind,
+                    c.nuse[s], c.nuse[s] ? c.use[s][0] == c.writer[s] : -1);
         if (!c.inarena[s] || c.pinned[s] || isroot[s] || multi[s] || p->slot[s].kind != SB_TEMP || c.writer[s] < 0 || c.nuse[s] < 2 ||
             c.use[s][0] != c.writer[s])
             continue;
@@ -1274,6 +1280,7 @@ void nwc_plan(jprog *p)
             }
         }
         nwc_plan_last_written += inpl;
+        if (vwhy > 0 && (double)c.bytes[s] >= vwhy) fprintf(stderr, "nwc plan why: b%d %s\n", s, inpl ? "an input written again before the cut" : "a candidate");
         if (inpl) continue;
         c.cand[s] = 1;
         c.in[s] = malloc((size_t)(n + 1) * sizeof **c.in);
