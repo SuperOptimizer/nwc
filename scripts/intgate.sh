@@ -89,6 +89,39 @@ podsdown() {
     for n in $AUTOPODS; do sh "$PODS/terminate.sh" "$n" > /dev/null 2>&1 && echo "intgate: pod $n terminated"; done
     AUTOPODS=
 }
+collect1() {   # HOST: a remote host's new kernels - a pod's to HF, from the pod - into $WORK/cache, once (at the gate's end, or
+    # when a pod is released early: its slots done). $WORK/cache becomes the warm cache only for a passing run
+    h=$1 ck=$WORK/collected-$(echo "$1" | tr -c 'a-zA-Z0-9\n' _)
+    [ -f "$ck" ] && return; : > "$ck"; mkdir -p "$WORK/cache"
+    [ "$(kind "$h")" = local ] && return
+    [ -f "$WORK/lost-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)" ] && return   # (a host lost mid-run: its kernels with it)
+    # (a pod gone since its last job - outbid, offline, swept - is skipped with one probe, not three ssh refusals and a
+    # broken archive; its kernels go with it, as a lost host's do, and the landing goes on)
+    if [ "$(kind "$h")" = pod ] && ! rsh "$h" true < /dev/null > /dev/null 2>&1; then
+        echo "intgate: $h: gone since its last job (no ssh): its new kernels are not collected"; return
+    fi
+    d=$(rdir "$h")
+    # (a pod's new kernels to HF too, from the pod - its uplink is fast - for the next gates' pods)
+    if [ "$(kind "$h")" = pod ] && [ -n "$HFCACHE" ] && [ -r "$HFTOK" ]; then
+        hfhdr "$h" && echo "intgate: $h: $(rsh "$h" "sh $d/hfcache.sh put $HFCACHE mcc-${MCCREV:-$MCCID} $d/cache" < /dev/null 2>&1 | tail -1)"; hfdone "$h"
+    fi
+    # (the pod image's tar has no -T: the list through xargs, which may run tar more than once - concatenated archives,
+    # read here with -i; ./.seeded always in it, so an archive comes even with nothing new, and dropped below. With -T
+    # every pod's new kernels were lost: "tar: unknown option -T")
+    rsh "$h" "cd $d/cache && { echo ./.seeded; find . -type f -newer .seeded ! -name '*.lock' ! -name '*.tmp' ! -name '*.log' ! -path './mcudahw*/driver/*'; } | xargs tar -cf - | gzip -1" |
+        gzip -dc | tar -i -m -C "$WORK/cache" -xf -
+}
+podusage1() {   # NAME: a pod this gate rented - its rate, time up, traffic - a line of $WORK/podusage, once (released early, or at the end)
+    n=$1; [ -f "$WORK/usage-$n" ] && return; : > "$WORK/usage-$n"
+    echo "$PODRATES" | tr ' ' '\n' > "$WORK/podrates.$n"
+    cj=$PODS/$n/create.json
+    rate=$(sed -n 's/.*"rate": *\([0-9.]*\).*/\1/p' "$cj" 2>/dev/null) t=$(sed -n 's/.*"t": *\([0-9]*\).*/\1/p' "$cj" 2>/dev/null)
+    [ -n "$rate" ] || rate=$(awk -F'|' -v n="$n" '$1 == n { print $2 }' "$WORK/podrates.$n" 2>/dev/null)
+    [ -n "$t" ] || t=$(awk -F'|' -v n="$n" '$1 == n { print $3 }' "$WORK/podrates.$n" 2>/dev/null)
+    b=$(rsh "pod:$n" "awk 'NR > 2 && \$1 != \"lo:\" { sub(/.*:/, \"\"); split(\$0, f, \" \"); r += f[1]; x += f[9] } END { print r, x }' /proc/net/dev" 2>/dev/null)
+    now=$(date +%s)
+    echo "$n ${rate:-0} $((now - ${t:-$now})) ${b:-0 0}" | awk '{ printf "%s %.3f %d %.2f %.2f %.4f\n", $1, $2, $3, $4 / 1e9, $5 / 1e9, $2 * $3 / 3600 }' >> "$WORK/podusage"
+}
 podgiveup() {   # HOST: a pod this gate rented and gave up on (prep failed, or no job left before its prep ended) is
     # terminated now, not at the gate's end: one sat "exited" for the rest of a batch, billing its disk, 2026-12-11.
     # (a worker is a subshell: AUTOPODS keeps the name, and the end's terminate.sh of a pod gone is harmless)
@@ -574,6 +607,12 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
     slot "$h" "$mem"
     wait
     hrun "$h" release > /dev/null 2>&1   # (the host is the next run's)
+    # (a pod this gate rented, with no job left it can take: its kernels collected and it terminated now, not at the gate's
+    # end - gate pods were 92% not busy over 3 days, idle tails among it, 2026-12-13)
+    case "$h" in pod:*) case " $AUTOPODS " in *" ${h#pod:} "*)
+        [ -f "$WORK/lost-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)" ] || collect1 "$h"
+        podusage1 "${h#pod:}"
+        sh "$PODS/terminate.sh" "${h#pod:}" > /dev/null 2>&1 && echo "intgate: pod ${h#pod:} terminated (its jobs done)" ;; esac ;; esac
 }
 slot() {   # HOST MEM: jobs until the queue has none for the host
     h=$1 mem=$2 hk=$(echo "$1" | tr -c 'a-zA-Z0-9\n' _)
@@ -583,7 +622,15 @@ slot() {   # HOST MEM: jobs until the queue has none for the host
         # (its own memory: asked as unknown, a 24 GB job no GPU here could run kept every slot waiting, and the gate never
         # reached its end to skip it - c292489's, 50 min. And a host with nothing to do stays while a remote host runs a
         # job: that job comes back if its host is lost)
-        if [ -z "$n" ]; then { hasjob "$h" "$mem" || [ -n "$(ls -A "$WORK/inflight" 2>/dev/null)" ]; } || break; sleep 3; continue; fi
+        if [ -z "$n" ]; then
+            hasjob "$h" "$mem" && { sleep 3; continue; }
+            [ -n "$(ls -A "$WORK/inflight" 2>/dev/null)" ] || break
+            # (jobs in flight on other hosts: a local host waits for them; of the pods, one - the first idle - stays as their
+            # spare, the rest go: each idle pod waited for the last job anywhere)
+            [ "$(kind "$h")" = local ] || mkdir "$WORK/spare" 2>/dev/null || [ "$(cat "$WORK/spare/h" 2>/dev/null)" = "$h" ] || break
+            [ "$(kind "$h")" = local ] || echo "$h" > "$WORK/spare/h"
+            sleep 3; continue
+        fi
         set -- $n; j=$3 sh_=$2
         f=$WORK/jobs/$(echo "$j" | tr ':/' '__').out
         [ "$(kind "$h")" = local ] || : > "$WORK/inflight/$hk-$(echo "$j" | tr ':/' '__')"
@@ -621,6 +668,7 @@ slot() {   # HOST MEM: jobs until the queue has none for the host
 }
 
 trap 'trap - INT TERM; podsdown; kill 0' INT TERM   # (stopped: its jobs on this machine with it, its rented pods)
+: > "$WORK/podusage"
 for h in $HOSTS; do worker "$h" & done
 wait
 T1=$(date +%s)
@@ -643,16 +691,7 @@ tline gate all "$T0" "$T1" "$(grep -c '|FAIL|' "$WORK/results")" "$left jobs no 
 # ---- each rented pod's cost and traffic (its rate over its time up, its interfaces' bytes from /proc/net/dev), in the
 # summary and PODS/usage.log ("EPOCH NAME RATE SECONDS GB_IN GB_OUT COST"): what a gate costs, and the job-type traffic
 # estimates of the vast ranking measured ----
-: > "$WORK/podusage"; echo "$PODRATES" | tr ' ' '\n' > "$WORK/podrates"
-for n in $AUTOPODS; do
-    cj=$PODS/$n/create.json
-    rate=$(sed -n 's/.*"rate": *\([0-9.]*\).*/\1/p' "$cj" 2>/dev/null) t=$(sed -n 's/.*"t": *\([0-9]*\).*/\1/p' "$cj" 2>/dev/null)
-    [ -n "$rate" ] || rate=$(awk -F'|' -v n="$n" '$1 == n { print $2 }' "$WORK/podrates" 2>/dev/null)
-    [ -n "$t" ] || t=$(awk -F'|' -v n="$n" '$1 == n { print $3 }' "$WORK/podrates" 2>/dev/null)
-    b=$(rsh "pod:$n" "awk 'NR > 2 && \$1 != \"lo:\" { sub(/.*:/, \"\"); split(\$0, f, \" \"); r += f[1]; x += f[9] } END { print r, x }' /proc/net/dev" 2>/dev/null)
-    now=$(date +%s)
-    echo "$n ${rate:-0} $((now - ${t:-$now})) ${b:-0 0}" | awk '{ printf "%s %.3f %d %.2f %.2f %.4f\n", $1, $2, $3, $4 / 1e9, $5 / 1e9, $2 * $3 / 3600 }' >> "$WORK/podusage"
-done
+for n in $AUTOPODS; do podusage1 "$n"; done
 [ -s "$WORK/podusage" ] && [ -w "$PODS" ] && awk -v e="$(date +%s)" '{ print e, $0 }' "$WORK/podusage" >> "$PODS/usage.log"
 
 # ---- the summary ----
@@ -697,25 +736,7 @@ fi
 if { [ $ok = 1 ] && [ $UPDATE = 1 ]; } || [ $UPDATE = 2 ]; then
     t0=$(date +%s)
     mkdir -p "$WORK/cache"
-    for h in $HOSTS; do
-        [ "$(kind "$h")" = local ] && continue
-        [ -f "$WORK/lost-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)" ] && continue   # (a host lost mid-run: its kernels with it)
-        # (a pod gone since its last job - outbid, offline, swept - is skipped with one probe, not three ssh refusals and a
-        # broken archive; its kernels go with it, as a lost host's do, and the landing goes on)
-        if [ "$(kind "$h")" = pod ] && ! rsh "$h" true < /dev/null > /dev/null 2>&1; then
-            echo "intgate: $h: gone since its last job (no ssh): its new kernels are not collected"; continue
-        fi
-        d=$(rdir "$h")
-        # (a pod's new kernels to HF too, from the pod - its uplink is fast - for the next gates' pods)
-        if [ "$(kind "$h")" = pod ] && [ -n "$HFCACHE" ] && [ -r "$HFTOK" ]; then
-            hfhdr "$h" && echo "intgate: $h: $(rsh "$h" "sh $d/hfcache.sh put $HFCACHE mcc-${MCCREV:-$MCCID} $d/cache" < /dev/null 2>&1 | tail -1)"; hfdone "$h"
-        fi
-        # (the pod image's tar has no -T: the list through xargs, which may run tar more than once - concatenated archives,
-        # read here with -i; ./.seeded always in it, so an archive comes even with nothing new, and dropped below. With -T
-        # every pod's new kernels were lost: "tar: unknown option -T")
-        rsh "$h" "cd $d/cache && { echo ./.seeded; find . -type f -newer .seeded ! -name '*.lock' ! -name '*.tmp' ! -name '*.log' ! -path './mcudahw*/driver/*'; } | xargs tar -cf - | gzip -1" |
-            gzip -dc | tar -i -m -C "$WORK/cache" -xf -
-    done
+    for h in $HOSTS; do collect1 "$h"; done
     find "$WORK/cache" \( -name '*.lock' -o -name '*.tmp' -o -name '.seeded' -o -name '.warm-id' \) -type f -delete 2>/dev/null
     # merged into it in place, not swapped for it: entries it lacks or holds older are linked in, and nothing it has newer
     # is replaced - scripts/tunewarm.sh tunes into it meanwhile (a swap lost the picks written after this run seeded, and
