@@ -1477,6 +1477,8 @@ static int train(int argc, char **argv)
     sslc c = {.B = 1, .S = 192, .s = 96, .L = 4, .dino = 1, .ibot = 1, .kol = 1, .rec = 1, .up = 1, .loc = 1, .tea = 1};
     int64_t G = 0, steps = 1000, cap = 4096;
     double lr0 = 1e-5, lr1 = 1e-6, warm = 1000, mom0 = 0.994, mom1 = 0.994, temp0 = 0.04, temp = 0.07, twarm = 0, ckmin = 30;
+    int64_t until = -1;   /* --until N: stop after global step N (the schedules still span --steps; mega's multi-instance M3 runs H steps a round) */
+    int save0 = 0;        /* --save-start 1: a fresh run (no checkpoint to resume) also saves its step-0 weights (the round-0 global weights) */
     int cycle = 0, reinit = 0;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--cycle")) { cycle = 1; continue; }
@@ -1504,6 +1506,8 @@ static int train(int argc, char **argv)
         else if (!strcmp(a, "--ttemp0")) temp0 = atof(v);
         else if (!strcmp(a, "--ttwarm")) twarm = atof(v);
         else if (!strcmp(a, "--ckpt-min")) ckmin = atof(v);
+        else if (!strcmp(a, "--until")) until = atoll(v);
+        else if (!strcmp(a, "--save-start")) save0 = atoi(v);
         else if (!strcmp(a, "--run")) run = v;
         else { fprintf(stderr, "megadv train: unknown %s\n", a); return 2; }
     }
@@ -1560,9 +1564,16 @@ static int train(int argc, char **argv)
        56), and 200 steps on sslb-v0 the same losses as f32 storage (job 74: per-step totals within 0.001 of ~24, every term's
        20-step means equal to 4 places) */
     setenv("NWC_ACT", "bf16", 0);
+    /* MEGADV_CROPS=2 (ssl()'s, a1c5's wf/mem): each micro-batch as two programs, the student on one global view each (and half
+       the locals), the teacher once (view 0's), their gradients summed: the same step, its peak about half (megadv M3 on a 16 GB
+       5060 Ti). Batch 1 on one device; not with MEGADV_OPT_APART */
+    const int crops = getenv("MEGADV_CROPS") && atoi(getenv("MEGADV_CROPS")) == 2;
+    if (crops && getenv("MEGADV_OPT_APART")) { fprintf(stderr, "megadv train: MEGADV_CROPS=2 and MEGADV_OPT_APART together: not supported\n"); return 2; }
+    c.cr = crops;   /* (view 0's program makes every parameter, the teacher's too) */
     nt_step_begin();   /* every parameter, student and teacher, before the checkpoints load */
     (void)ssl_graph(&c, &d);
     nt_step_end();
+    c.cr = 0;
     nt sp[1024], tp[1024], trp[1024], acc[1024];
     int ne = 0, ntr = 0;
     for (int i = 0; i < NPS; i++) {
@@ -1573,7 +1584,7 @@ static int train(int argc, char **argv)
         const int blk = !strncmp(m, "blocks.", 7) ? atoi(m + 7) : -1, head = !strncmp(m, "dino_head", 9) || !strncmp(m, "ibot_head", 9);
         if (c.from == 0 || head || !strncmp(m, "rec.", 4) || !strncmp(m, "up.", 3) || !strncmp(m, "norm.", 5) || blk >= c.from) trp[ntr++] = PS[i].p;
     }
-    if (K > 1)
+    if (K > 1 || crops)
         for (int i = 0; i < ntr; i++) {
             char an[300];
             int64_t sh[NT_MAXDIM];
@@ -1583,7 +1594,7 @@ static int train(int argc, char **argv)
         }
     if (!c.clssk && c.dino && c.tea) {
         if (!CTR) CTR = nt_state("dino_center", 2, (int64_t[]){1, KD});
-        if (K > 1) CACC = nt_state("dino_center.acc", 2, (int64_t[]){1, KD});
+        if (K > 1 || crops) CACC = nt_state("dino_center.acc", 2, (int64_t[]){1, KD});
     }
     nt_opt o = {0};
     nt_opt_init(&o, NT_ADAMW, ntr, trp), o.lr = lr0, o.wd = 0.04;
@@ -1672,7 +1683,7 @@ static int train(int argc, char **argv)
     int64_t *dls = malloc((size_t)KD * sizeof *dls), *ils = malloc((size_t)KI * sizeof *ils);
     for (int64_t j = 0; j < KD; j++) dls[j] = -1000;
     for (int64_t j = 0; j < KI; j++) ils[j] = -1000;
-    for (; st < steps && !TERM; st++) {
+    for (; st < steps && (until < 0 || st < until) && !TERM; st++) {
         const double t0 = now(), pr = steps > 1 ? (double)st / (double)(steps - 1) : 1;
         o.lr = st < warm ? lr0 * (double)(st + 1) / warm : lr1 + (lr0 - lr1) * 0.5 * (1 + cos(M_PI * (st - warm) / fmax(1, (double)steps - warm)));
         float mom = (float)(mom1 - (mom1 - mom0) * 0.5 * (1 + cos(M_PI * pr)));
@@ -1692,7 +1703,7 @@ static int train(int argc, char **argv)
                     if (read_feed(r, &d, &c, f * Bf, xres)) { st_line("error", "\"step\": %lld, \"msg\": \"bad batch %s\"", (long long)st, fp); return 1; }
                     continue;
                 }
-                if (cycle) snprintf(fp, sizeof fp, "%s/%s", feed, fl[((st * K + k) * (Bt / Bf) + f) % nf]);
+                if (cycle) snprintf(fp, sizeof fp, "%s/%s", feed, fl[(int64_t)(((uint64_t)((st * K + k) * (Bt / Bf) + f) + seed() * 7919) % (uint64_t)nf)]);
                 else {   /* the oldest file there (names sort in the feed's order); the feed is behind: wait */
                     char **v = nullptr;
                     int n = 0;
@@ -1709,40 +1720,77 @@ static int train(int argc, char **argv)
                 if (!cycle) unlink(fp);
             }
             if (TERM) break;
-            rng = 0x9e3779b97f4a7c15ull ^ ((uint64_t)st * 64 + (uint64_t)k) * 0xbf58476d1ce4e5b9ull;
+            rng = 0x9e3779b97f4a7c15ull ^ ((uint64_t)st * 64 + (uint64_t)k) * 0xbf58476d1ce4e5b9ull ^ seed() * 0x94d049bb133111ebull;   /* (MEGADV_SEED) */
             ibot_rows(&d, &c, Bt, T, xres, &rng);
             for (int j = 0; j < 3 && !feed; j++) d.zyx[j] = (int32_t)(xs(&rng) % (uint64_t)(c.S - 63));
-            float lv[6];
-            nt_step_begin();
-            ssll l = ssl_graph(&c, &d);
-            nt g[1024];
-            const int last = K > 1 && k == K - 1 && !getenv("MEGADV_OPT_APART");
-            nt_grad_reduce(K == 1);
-            nt_grad(l.loss, ntr, trp, g);
-            nt_grad_reduce(1);
-            if (K == 1) {
-                nt_opt_step(&o, g);
-                if (l.bc) nt_assign(CTR, nt_add(nt_muls(CTR, 0.9), nt_muls(l.bc, 0.1)));
-            } else if (last) {   /* (the last micro-batch's program: its gradients plus the others' sums all-reduced as each is
-                                    done, under the rest of the backward pass, then the optimiser, the EMA and the center) */
-                for (int i = 0; i < ntr; i++) g[i] = nt_muls(nt_allreduce(nt_add(acc[i], g[i])), 1.0 / (double)K);
-                nt_opt_step(&o, g);
-                if (l.bc) nt_assign(CTR, nt_add(nt_muls(CTR, 0.9), nt_muls(nt_add(CACC, l.bc), 0.1 / (double)K)));
-            } else {   /* (one program for every micro-batch: the first's keep 0 starts the sums afresh) */
+            float lv[6], te[2] = {0};
+            ssll l;
+            if (crops) {   /* view 0's program (the teacher, its targets kept; the gradients into acc, the DINO centre's batch term into
+                              CACC), then view 1's (its gradients added; on the last micro-batch the optimiser, the centre and the EMA) */
+                float l0[6];
                 static float keep;
                 keep = k ? 1.0f : 0.0f;
+                c.cr = 1;
+                nt_step_begin();
+                l = ssl_graph(&c, &d);
+                nt g[1024];
+                nt_grad(l.loss, ntr, trp, g);
                 nt kp = nt_input(NT_F32, 1, (int64_t[]){1}, &keep);
                 for (int i = 0; i < ntr; i++) nt_assign(acc[i], nt_add(nt_mul(acc[i], kp), g[i]));
-                if (l.bc) nt_assign(CACC, nt_add(nt_mul(CACC, rs(kp, 2, 1, 1)), l.bc));
+                if (l.bc && CACC) nt_assign(CACC, nt_add(nt_mul(CACC, rs(kp, 2, 1, 1)), l.bc));
+                nt_out(l.loss, l0), nt_out(l.dino, l0 + 1), nt_out(l.ibot, l0 + 2), nt_out(l.kol, l0 + 3), nt_out(l.rec, l0 + 4), nt_out(l.up, l0 + 5);
+                if (l.dent) nt_out(l.dent, te), nt_out(l.dhit, dmv);
+                if (l.ient) nt_out(l.ient, te + 1), nt_out(l.ihit, imv);
+                nt_step_end();
+                const nt dent = l.dent, ient = l.ient;
+                c.cr = 2;
+                nt_step_begin();
+                l = ssl_graph(&c, &d);
+                nt_grad(l.loss, ntr, trp, g);
+                if (k == K - 1) {
+                    for (int i = 0; i < ntr; i++) g[i] = nt_muls(nt_add(acc[i], g[i]), 1.0 / (double)K);
+                    nt_opt_step(&o, g);
+                    if (CACC) nt_assign(CTR, nt_add(nt_muls(CTR, 0.9), nt_muls(CACC, 0.1 / (double)K)));
+                    nt m = nt_input(NT_F32, 1, (int64_t[]){1}, &mom);
+                    for (int i = 0; i < ne; i++) nt_assign(tp[i], nt_add(nt_mul(tp[i], m), nt_mul(nt_detach(sp[i]), nt_adds(nt_neg(m), 1))));
+                } else
+                    for (int i = 0; i < ntr; i++) nt_assign(acc[i], nt_add(acc[i], g[i]));
+                nt_out(l.loss, lv), nt_out(l.dino, lv + 1), nt_out(l.ibot, lv + 2), nt_out(l.kol, lv + 3), nt_out(l.rec, lv + 4), nt_out(l.up, lv + 5);
+                nt_step_end();
+                c.cr = 0;
+                for (int j = 0; j < 6; j++) lv[j] += l0[j];
+                l.dent = dent, l.ient = ient;
+            } else {
+                nt_step_begin();
+                l = ssl_graph(&c, &d);
+                nt g[1024];
+                const int last = K > 1 && k == K - 1 && !getenv("MEGADV_OPT_APART");
+                nt_grad_reduce(K == 1);
+                nt_grad(l.loss, ntr, trp, g);
+                nt_grad_reduce(1);
+                if (K == 1) {
+                    nt_opt_step(&o, g);
+                    if (l.bc) nt_assign(CTR, nt_add(nt_muls(CTR, 0.9), nt_muls(l.bc, 0.1)));
+                } else if (last) {   /* (the last micro-batch's program: its gradients plus the others' sums all-reduced as each is
+                                        done, under the rest of the backward pass, then the optimiser, the EMA and the center) */
+                    for (int i = 0; i < ntr; i++) g[i] = nt_muls(nt_allreduce(nt_add(acc[i], g[i])), 1.0 / (double)K);
+                    nt_opt_step(&o, g);
+                    if (l.bc) nt_assign(CTR, nt_add(nt_muls(CTR, 0.9), nt_muls(nt_add(CACC, l.bc), 0.1 / (double)K)));
+                } else {   /* (one program for every micro-batch: the first's keep 0 starts the sums afresh) */
+                    static float keep;
+                    keep = k ? 1.0f : 0.0f;
+                    nt kp = nt_input(NT_F32, 1, (int64_t[]){1}, &keep);
+                    for (int i = 0; i < ntr; i++) nt_assign(acc[i], nt_add(nt_mul(acc[i], kp), g[i]));
+                    if (l.bc) nt_assign(CACC, nt_add(nt_mul(CACC, rs(kp, 2, 1, 1)), l.bc));
+                }
+                nt m = nt_input(NT_F32, 1, (int64_t[]){1}, &mom);
+                if (K == 1 || last)
+                    for (int i = 0; i < ne; i++) nt_assign(tp[i], nt_add(nt_mul(tp[i], m), nt_mul(nt_detach(sp[i]), nt_adds(nt_neg(m), 1))));
+                nt_out(l.loss, lv), nt_out(l.dino, lv + 1), nt_out(l.ibot, lv + 2), nt_out(l.kol, lv + 3), nt_out(l.rec, lv + 4), nt_out(l.up, lv + 5);
+                if (l.dent) nt_out(l.dent, te), nt_out(l.dhit, dmv);
+                if (l.ient) nt_out(l.ient, te + 1), nt_out(l.ihit, imv);
+                nt_step_end();
             }
-            nt m = nt_input(NT_F32, 1, (int64_t[]){1}, &mom);
-            if (K == 1 || last)
-                for (int i = 0; i < ne; i++) nt_assign(tp[i], nt_add(nt_mul(tp[i], m), nt_mul(nt_detach(sp[i]), nt_adds(nt_neg(m), 1))));
-            nt_out(l.loss, lv), nt_out(l.dino, lv + 1), nt_out(l.ibot, lv + 2), nt_out(l.kol, lv + 3), nt_out(l.rec, lv + 4), nt_out(l.up, lv + 5);
-            float te[2] = {0};
-            if (l.dent) nt_out(l.dent, te), nt_out(l.dhit, dmv);
-            if (l.ient) nt_out(l.ient, te + 1), nt_out(l.ihit, imv);
-            nt_step_end();
             if (!k) mi = nt_mem_last();   /* (the micro-batch's program: the one that matters) */
             for (int j = 0; j < 6; j++) ls[j] += lv[j] / (double)K;
             for (int j = 0; j < 2; j++) ts[j] += te[j] / (double)K;
@@ -1766,7 +1814,7 @@ static int train(int argc, char **argv)
             fprintf(stderr, "step %lld %.1f ms loss %.4f dino %.4f ibot %.4f koleo %.4f rec %.4f up %.4f lr %.3g\n", (long long)st + 1, dt * 1e3, ls[0], ls[1], ls[2], ls[3],
                     ls[4], ls[5], o.lr);
         if (now() - tck > ckmin * 60 && st + 1 < steps) {
-            zero_acc(acc, K > 1 ? ntr : 0);
+            zero_acc(acc, K > 1 || crops ? ntr : 0);
             snprintf(cp, sizeof cp, "%s/ssl-%08lld.nwc", cd, (long long)st + 1);
             char tmp[1100];
             snprintf(tmp, sizeof tmp, "%s.tmp", cp);
@@ -1783,8 +1831,8 @@ static int train(int argc, char **argv)
     snprintf(cp, sizeof cp, "%s/ssl-%08lld.nwc", cd, (long long)st);
     char tmp[1100];
     snprintf(tmp, sizeof tmp, "%s.tmp", cp);
-    zero_acc(acc, K > 1 ? ntr : 0);
-    if (st > start && !nt_save_opt(tmp, &o) && !rename(tmp, cp)) {
+    zero_acc(acc, K > 1 || crops ? ntr : 0);
+    if ((st > start || (save0 && !*prev)) && !nt_save_opt(tmp, &o) && !rename(tmp, cp)) {   /* (--save-start 1: a fresh run's step-0 weights too) */
         char hx[80];
         sha256_of(cp, hx);
         st_line("ckpt", "\"step\": %lld, \"ckpt\": \"%s\", \"sha256\": \"%s\"", (long long)st, cp, hx);
@@ -1804,6 +1852,6 @@ int main(int argc, char **argv)
     if (argc >= 3 && !strcmp(argv[1], "train")) return train(argc, argv);
     fprintf(stderr, "usage: megadv ref CKPT DIR | bench CKPT|none [--side S] [--batch B] [--train frozen|last4|full|infer] [--uphr] [--steps N] [--warm N]\n"
                     "       megadv ssl CKPT|none [--batch B] [--gside S] [--lside s] [--nlocal L] [--mask R] [--train full|last6|last4] [--off TERMS] [--steps N] [--warm N] [--data DIR]\n"
-                    "       megadv train CKPT|none [--feed DIR [--cycle]] [--global G] [--batch B] [--steps N] [--train full|last6|last4] [--lr X] [--min-lr X] [--warmup N] [--mom0 X] [--mom1 X] [--ttemp0 X] [--ttemp X] [--ttwarm N] [--icap N] [--cls-sk] [--dino-reinit-last] [--ckpt-min M] [--run NAME]\n");
+                    "       megadv train CKPT|none [--feed DIR [--cycle]] [--global G] [--batch B] [--steps N] [--train full|last6|last4] [--lr X] [--min-lr X] [--warmup N] [--mom0 X] [--mom1 X] [--ttemp0 X] [--ttemp X] [--ttwarm N] [--icap N] [--cls-sk] [--dino-reinit-last] [--ckpt-min M] [--until N] [--save-start 1] [--run NAME]\n");
     return 2;
 }
