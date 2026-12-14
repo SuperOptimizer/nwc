@@ -4,7 +4,7 @@
      n2i train MODEL STEPS nz,ny,nx PREFIX...    PREFIX_0.f32 / PREFIX_1.f32: raw f32 [nz][ny][nx] pairs (1/cm); MODEL: nwc checkpoint
      n2i infer MODEL nz,ny,nx IN.f32 OUT.f32     tiled whole-volume inference (nt_infer_volume), throughput printed
      n2i volume MODEL IN.zarr OUT.zarr           recon's u8 volume (vol's output: attributes recon.lo_per_cm / hi_per_cm) denoised
-                                                   in one pass into a u8 zarr of the same shape, window and attributes (blosc-zstd)
+                                                   in one pass into a u8 zarr of the same shape, window and attributes (volcomp q 1)
    Options (any mode, after the mode's arguments): --width W (16; the checkpoint's), --arch A (1: trilinear upsampling; 2: learned, faster, less S/N), --blend B: add back B of the high band (the
    residual x - f(x) less its sigma-1 Gaussian) of what the net removed (default 0), --below L: tiles whose input is all
    <= L u8 levels (air, the area outside the scanned disc) are not run and keep the input (volume: 110)
@@ -204,6 +204,10 @@ static int infer(const char *model, const int64_t *sh, const char *in, const cha
 /* ---- volume mode: recon's u8 zarr in, u8 zarr out ---- */
 #include <blosc.h>
 #include <pthread.h>
+#include "volcomp.h"
+/* the output's codec (user, 2026-12-14: final volumes are volcomp q 1): N2I_CODEC volcomp (default) or blosc, N2I_Q (1; 0 lossless) */
+static int Vc = 1;
+static float Vq = 1;
 #include <sys/stat.h>
 static float Below = 110;
 static char *slurp(const char *p)
@@ -252,7 +256,7 @@ static void *rd_blk(void *p)   /* reader thread: the block's input, f32 u8 level
     j->s += now() - t;
     return nullptr;
 }
-static void *wr_blk(void *p)   /* writer thread: the block's core to u8 (skipped tiles keep the input), its 128^3 chunks, blosc-zstd */
+static void *wr_blk(void *p)   /* writer thread: the block's core to u8 (skipped tiles keep the input), its 128^3 chunks, volcomp (or blosc-zstd) */
 {
     job *j = p;
     blk *b = j->b;
@@ -273,7 +277,7 @@ static void *wr_blk(void *p)   /* writer thread: the block's core to u8 (skipped
             }
         }
     const size_t cn = (size_t)CZ * CZ * CZ;
-    uint8_t *c = malloc(cn), *e = malloc(cn + BLOSC_MAX_OVERHEAD);
+    uint8_t *c = malloc(cn), *e = malloc(Vc ? VOLCOMP_ENCODE_BOUND : cn + BLOSC_MAX_OVERHEAD);
     for (int64_t cz = 0; cz < b->zc && !b->err; cz += CZ)
         for (int64_t cy = 0; cy < b->yc && !b->err; cy += CZ)
             for (int64_t cx = 0; cx < nx && !b->err; cx += CZ) {
@@ -282,7 +286,9 @@ static void *wr_blk(void *p)   /* writer thread: the block's core to u8 (skipped
                 for (int64_t k = 0; k < CZ && cz + k < b->zc; k++)
                     for (int64_t r = 0; r < CZ && cy + r < b->yc; r++)
                         memcpy(c + ((size_t)k * CZ + r) * CZ, u + ((size_t)(cz + k) * b->yc + cy + r) * nx + cx, (size_t)w);
-                const int en = blosc_compress_ctx(1, 1, 1, cn, c, e, cn + BLOSC_MAX_OVERHEAD, "zstd", 0, 1);
+                size_t vn = 0;
+                const long long en = Vc ? (volcomp_encode(c, Vq, e, VOLCOMP_ENCODE_BOUND, &vn) == VOLCOMP_OK ? (long long)vn : -1)
+                                        : blosc_compress_ctx(1, 1, 1, cn, c, e, cn + BLOSC_MAX_OVERHEAD, "zstd", 0, 1);
                 char nm[96];
                 snprintf(nm, sizeof nm, "%lld/%lld/%lld", (long long)((b->z0 + cz) / CZ), (long long)((b->y0 + cy) / CZ), (long long)(cx / CZ));
                 if (en <= 0 || put(j->out, nm, e, (size_t)en)) b->err = 1, fprintf(stderr, "n2i: cannot write chunk %s\n", nm);
@@ -309,10 +315,16 @@ static int volume(const char *model, const char *in, const char *out)
     if (nt_load(model)) return fprintf(stderr, "n2i: cannot load %s\n", model), 1;
     Lo = (float)lo, Kc = (float)((hi - lo) / 255);
     mkdir(out, 0775);
-    char z[512];
-    snprintf(z, sizeof z, "{\"chunks\": [%d, %d, %d], \"compressor\": {\"blocksize\": 0, \"clevel\": 1, \"cname\": \"zstd\", \"id\": \"blosc\", \"shuffle\": 1}, "
+    const char *cdc = getenv("N2I_CODEC") ? getenv("N2I_CODEC") : "volcomp";
+    Vc = strcmp(cdc, "blosc") != 0, Vq = getenv("N2I_Q") ? (float)atof(getenv("N2I_Q")) : 1.0f;
+    if ((Vc && strcmp(cdc, "volcomp")) || (Vc && !(Vq == VOLCOMP_Q_LOSSLESS || (Vq >= VOLCOMP_Q_MIN && Vq <= VOLCOMP_Q_MAX))))
+        return fprintf(stderr, "n2i: N2I_CODEC volcomp (N2I_Q 0 or 1..255) or blosc\n"), 1;
+    char cp[128], z[640];
+    if (Vc) snprintf(cp, sizeof cp, "{\"id\": \"volcomp\", \"q\": %g}", (double)Vq);
+    else snprintf(cp, sizeof cp, "{\"blocksize\": 0, \"clevel\": 1, \"cname\": \"zstd\", \"id\": \"blosc\", \"shuffle\": 1}");
+    snprintf(z, sizeof z, "{\"chunks\": [%d, %d, %d], \"compressor\": %s, "
                           "\"dimension_separator\": \"/\", \"dtype\": \"|u1\", \"fill_value\": 0, \"filters\": null, \"order\": \"C\", \"shape\": [%lld, %lld, %lld], \"zarr_format\": 2}\n",
-             CZ, CZ, CZ, (long long)sh[0], (long long)sh[1], (long long)sh[2]);
+             CZ, CZ, CZ, cp, (long long)sh[0], (long long)sh[1], (long long)sh[2]);
     if (put(out, ".zarray", z, strlen(z)) || put(out, ".zattrs", at, strlen(at))) return fprintf(stderr, "n2i: cannot write %s\n", out), 1;
     blosc_init();
     /* the blocks, then a pipeline: block i + 1 read on one thread and block i - 1 written on another while the device runs block i */
