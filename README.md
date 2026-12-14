@@ -36,10 +36,10 @@ The GPU driver: mcudahw runs on **nvrm** by default (microc's nvrm: NVIDIA's ker
 user space, our own SASS for every kernel), with **libcuda** (NVIDIA's user-space driver) as the fallback: on a kernel
 driver nvrm does not know (580 to 621), or a GPU it cannot open, mcuda says so once and takes libcuda.
 `MCUDA_DRIVER=libcuda` (or `nvrm`) chooses for a process; a machine whose GPUs other users share keeps the word
-`libcuda` in `~/.config/mcuda/driver` (`MCUDA_DRIVER_FILE`), which applies when `MCUDA_DRIVER` is unset. nvrm has been
-checked alone on a GPU and beside processes of its own (testmodes at -j 8, a gate's mode suites), not beside other
-users' contexts: forlindesk2 keeps libcuda that way, a gate's jobs that share one GPU (`SHARED=`) run on libcuda, and so
-do `nwc test`'s tests when more than one runs at once on a GPU (`-j` above 1, unless `MCUDA_DRIVER` is set).
+`libcuda` in `~/.config/mcuda/driver` (`MCUDA_DRIVER_FILE`), which applies when `MCUDA_DRIVER` is unset. nvrm runs
+beside other processes, its own and libcuda's, on one GPU (testmodes at -j 8 under nvrm beside libcuda's suite on the
+same card, 24 rounds clean, 2026-12-14). NVIDIA's assembler (`NWC_SASS=ptxas`, a gate's ref suite) is libcuda's: mcuda
+takes libcuda by default where it is asked for.
 
 Tests register with `NWC_TEST(name)` after `static int test_name(void)` (0 pass, `NWC_SKIP` skip) in any `*_test.c`,
 or `NWC_TEST_F(name, flags)`: `NWC_T_QUICK` (in `--quick`), `NWC_T_SOLO` (runs alone), `NWC_T_TUNE` (keeps the tuner,

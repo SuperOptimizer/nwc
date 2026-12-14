@@ -202,10 +202,6 @@ static int run_tests(int argc, char **argv)
     }
     if (jobs <= 0) jobs = gpu ? 4 : nwc_cpus();
     const int forked = !getenv("NWC_TEST_FORK") || strcmp(getenv("NWC_TEST_FORK"), "0");
-    /* (tests at once on one GPU share it: mcuda's default driver, nvrm, is for a GPU a process has to itself, so they take
-       libcuda unless MCUDA_DRIVER says otherwise - README "The GPU driver"; a -j 8 fp8 suite under nvrm once gave a test a
-       bias gradient that differed between its runs) */
-    if (gpu && forked && jobs > 1 && !getenv("MCUDA_DRIVER")) setenv("MCUDA_DRIVER", "libcuda", 1);
     const double tmo = getenv("NWC_TEST_TIMEOUT") ? atof(getenv("NWC_TEST_TIMEOUT")) : 1200;
     trun *R = calloc(n ? n : 1, sizeof *R);
     int nr = 0, nplain = 0;

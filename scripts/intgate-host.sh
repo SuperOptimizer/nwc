@@ -94,10 +94,6 @@ JOB=$1 SHARED=0
 # (SHARED=GB: a job whose GPU memory is known, beside other such jobs of this run: the lock shared, and a net's step
 # planned for GB (NWC_VRAM), not for whatever another job left free when it was lowered: the same plan whatever ran beside)
 case ${2:-} in SHARED=[1-9]*) SHARED=1 GB=${2#SHARED=} ;; esac
-# (a job beside others on one GPU: libcuda, the driver checked beside other contexts; nvrm, mcuda's default, runs the
-# jobs that have their GPU to themselves - README "The GPU driver")
-# (also over -V's nvrm: an nvrm gate tests what production runs - nvrm alone on a GPU, libcuda beside others and for ref)
-[ $SHARED = 1 ] && export MCUDA_DRIVER=libcuda
 O=$HW/out/$(echo "$JOB" | tr ':/' '__')
 mkdir -p "$O"
 # the host's lock: one job at a time, and only this run's
@@ -186,8 +182,6 @@ fixvram() {
 
 case $JOB in
 mode:*)
-    # (a suite of tests at once, -j 8: its GPU shared - libcuda, as nwc's own rule gives it, in an nvrm gate (-V) too)
-    [ "${GATE_NVRM:-0}" = 1 ] && export MCUDA_DRIVER=libcuda
     m=${JOB#mode:} np=0
     # (fp8 and mx4 leave out the plain tests when the gate runs def, PLAINDONE: they run the same there; NWC_T_PLAIN)
     case $m in fp8|mx4) [ "${PLAINDONE:-0}" = 1 ] && np=1 ;; esac
