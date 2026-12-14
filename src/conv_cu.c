@@ -1428,7 +1428,7 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
 {
     const jslot *q = &p->slot[o];
     const int f4 = qo == ST_MX4, bf = qo == ST_BF16;
-    const long long cl = (long long)q->cl, bw = nwc_slot_bw(q), so = nwc_slot_so(q), Co = (long long)c->Co, Cop = (long long)c->Cop;
+    const long long cl = (long long)q->cl, bw = q->cl ? nwc_slot_bw(q) : 32, so = nwc_slot_so(q), Co = (long long)c->Co, Cop = (long long)c->Cop;   /* (a row-major bf16 buffer: no blocks) */
     const long long O0 = (long long)c->O[0], O1 = (long long)c->O[1], O2 = (long long)c->O[2];
     const unsigned long long seed = (unsigned long long)k->qseed;
     const char *qf = f4 ? "e2m1" : "e4m3";
