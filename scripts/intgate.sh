@@ -87,7 +87,7 @@ TS=$(date +%s)   # (the gate's start: renting and booting pods comes before T0 -
 # 16 GB or more, the RTX PRO 4000, then the 4500).
 AUTOTYPES="NVIDIA RTX PRO 4000 Blackwell|0.60
 NVIDIA RTX PRO 4500 Blackwell|0.75" AUTOPODS= PODRATES= PODBOOT=
-# (a pod backend's own types, PODS/autotypes, "TYPE|MAX $/h" a line: the vast one's is "auto|0.40", its cheapest offer under that)
+# (a pod backend's own types, PODS/autotypes, "TYPE|MAX $/h" a line: the vast one's is "ondemand|0.40", its cheapest on-demand offer under that: interruptible gate pods were outbid in prep - 3 of 9 on 2026-12-14 - and paid the same rate)
 [ -s "$PODS/autotypes" ] && AUTOTYPES=$(cat "$PODS/autotypes")
 podsdown() {
     for n in $AUTOPODS; do sh "$PODS/terminate.sh" "$n" > /dev/null 2>&1 && echo "intgate: pod $n terminated"; done
