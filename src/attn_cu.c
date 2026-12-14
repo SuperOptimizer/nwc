@@ -50,7 +50,7 @@ typedef struct {
     int f8, KC, half, KB, KR, VB, res, G, NG;
     int NW, QT;   /* warps a block, queries a tile (16 a warp) */
     int BK, DB;   /* emit_bwd3: keys a block (128, or 64 NWC_ATTN_BK: 8 or 4 warps), q and dO double-buffered (not NWC_ATTN_DB=0) */
-    int pre, NS, TPB;  /* (TPB: key tiles a ring group, one barrier each) forward: k and v rounded to bf16 rows once by k<i>_p into k->part, a ring of NS key tiles by cp.async (emit_fwd2) */
+    int pre, NS;  /* forward: k and v rounded to bf16 rows once by k<i>_p into k->part, a ring of NS key tiles by cp.async (emit_fwd2) */
     int fa2;      /* backward with rowsum(dO o) an input (at[7]; emit_bwd2): 1 dq by query blocks, 2 key blocks only, dq added
                      by float atomics, 3 likewise in fixed point (k->part; k<i>_f converts) */
     size_t oksc, ovt, ovsc, oqs, oqsc;
@@ -175,9 +175,9 @@ static void plan(const kern *k, aplan *c)
             if (ew) c->NW = atoi(ew), c->QT = 16 * c->NW;
             c->nqt = (c->Sq + c->QT - 1) / c->QT, c->G = 1, c->NG = (int)c->nqt;
             c->KR = 64, c->VB = 80;
-            c->NS = es ? atoi(es) : 3, c->TPB = getenv("NWC_ATTN_TPB") ? atoi(getenv("NWC_ATTN_TPB")) : 1;
+            c->NS = es ? atoi(es) : 3;
             for (;; c->NS--) {
-                c->smem = f8_qbytes(c) + (size_t)(c->NS * c->TPB) * f8_slot(c);
+                c->smem = f8_qbytes(c) + (size_t)c->NS * f8_slot(c);
                 if (c->smem <= (size_t)nwc_gpu_smem() || c->NS == 2) break;
             }
         }
@@ -193,10 +193,10 @@ static void plan(const kern *k, aplan *c)
         const char *ep = getenv("NWC_ATTN_PRE"), *es = getenv("NWC_ATTN_NS");
         c->pre = !ep || atoi(ep);
         if (c->pre) {
-            c->NS = es ? atoi(es) : 3, c->TPB = getenv("NWC_ATTN_TPB") ? atoi(getenv("NWC_ATTN_TPB")) : 1;
-            /* (q staged once into the ring's last group, read into registers before that group's first fill: within it when
+            c->NS = es ? atoi(es) : 3;
+            /* (q staged once into the ring's last slot, read into registers before that slot's first fill: within it when
                it fits) */
-            const size_t qb = (size_t)2 * c->QT * c->QS, sb_ = (size_t)2 * 64 * (c->KS + c->VS) * c->TPB;
+            const size_t qb = (size_t)2 * c->QT * c->QS, sb_ = (size_t)2 * 64 * (c->KS + c->VS);
             for (;; c->NS--) {
                 c->smem = (size_t)c->NS * sb_ + (qb > sb_ ? qb - sb_ : 0);
                 if (c->smem <= (size_t)nwc_gpu_smem() || c->NS == 2) break;
@@ -656,26 +656,6 @@ static void emit_fwd(sbuf *b, const jprog *p, int ki, const aplan *c)
        (long long)c->Sq, (long long)(c->Dv + 1), (long long)c->Dv);
 }
 
-/* the forward's ring of key tiles (emit_fwd2, emit_fwd8b): NS groups of TPB 64-key tiles, a group's copies a cp.async commit
-   group, one barrier a group; FA_ISSUE(slot, key) defined by the caller, the body after ring_loop sees j0 and the slot sl_ */
-static void ring_pro(sbuf *b, int NS, int T)
-{
-    for (int g = 0; g < NS - 1; g++) {
-        for (int u = 0; u < T; u++) sb(b, "    if (jlo + %d < jhi) FA_ISSUE(%d, jlo + %d);\n", 64 * (g * T + u), g * T + u, 64 * (g * T + u));
-        sb(b, "    asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n");
-    }
-}
-static void ring_loop(sbuf *b, int NS, int T)
-{
-    sb(b, "    int sg_ = 0;\n    for (int64_t jg = jlo; jg < jhi; jg += %d) {\n", 64 * T);
-    sb(b, "        asm volatile(\"cp.async.wait_group %d;\" ::: \"memory\");\n        __syncthreads();\n", NS - 2);
-    sb(b, "        { int sn = sg_ + %d; if (sn >= %d) sn -= %d;\n", NS - 1, NS, NS);
-    for (int u = 0; u < T; u++) sb(b, "          { const int64_t jn = jg + %d; if (jn < jhi) FA_ISSUE(sn * %d + %d, jn); }\n", 64 * T * (NS - 1) + 64 * u, T, u);
-    sb(b, "        }\n        asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n");
-    sb(b, "        for (int u_ = 0; u_ < %d; u_++) {\n        const int64_t j0 = jg + 64 * u_;\n        if (j0 >= jhi) break;\n        const int sl_ = sg_ * %d + u_;\n", T, T);
-}
-static void ring_end(sbuf *b, int NS) { sb(b, "        }\n        if (++sg_ == %d) sg_ = 0;\n    }\n", NS); }
-
 /* the forward's k<i>_p (emit_fwd2): a thread a key row, k and v as bf16 rows padded to Dp / Dvp, the keys to whole tiles of 64
    (zeros) */
 static void fwd_prep(sbuf *b, const jprog *p, int ki, const aplan *c)
@@ -712,7 +692,7 @@ static void fwd_prep(sbuf *b, const jprog *p, int ki, const aplan *c)
 static void emit_fwd2(sbuf *b, const jprog *p, int ki, const aplan *c)
 {
     const kern *k = &p->k[ki];
-    const int NO = c->Dvp / 8, NT = 32 * c->NW, NS = c->NS, T = c->TPB, CQ = c->Dp / 8, CG = c->Dvp / 8;
+    const int NO = c->Dvp / 8, NT = 32 * c->NW, NS = c->NS, CQ = c->Dp / 8, CG = c->Dvp / 8;
     const int64_t Skp = (c->Sk + 63) / 64 * 64;
     const double sc2 = 1 / sqrt((double)c->D) * 1.4426950408889634;
     const char *mb = getenv("NWC_ATTN_MINB");
@@ -722,8 +702,8 @@ static void emit_fwd2(sbuf *b, const jprog *p, int ki, const aplan *c)
     hdr_minb = 1;
     const int KB = 64 * c->KS * 2, VB = 64 * c->VS * 2, SB = KB + VB;   /* (a slot: k then v) */
     sb(b, "    const int64_t v0 = blockIdx.x / %lldll, i0 = blockIdx.x %% %lldll * %d;\n", (long long)c->nqt, (long long)c->nqt, c->QT);
-    sb(b, "    uint16_t *const qs = fa_sm + %d;\n", (NS - 1) * T * SB / 2);
-    sb(b, "    const uint32_t kb_ = (uint32_t)__cvta_generic_to_shared(fa_sm), vb_ = kb_ + %du, qa = kb_ + %du;\n", KB, (NS - 1) * T * SB);
+    sb(b, "    uint16_t *const qs = fa_sm + %d;\n", (NS - 1) * SB / 2);
+    sb(b, "    const uint32_t kb_ = (uint32_t)__cvta_generic_to_shared(fa_sm), vb_ = kb_ + %du, qa = kb_ + %du;\n", KB, (NS - 1) * SB);
     sb(b, "    const uint16_t *const kg = (const uint16_t *)b%d + v0 * %lldll, *const vg = (const uint16_t *)b%d + %lldll + v0 * %lldll;\n", k->part - 1,
        (long long)(Skp * c->Dp), k->part - 1, (long long)(c->B * Skp * c->Dp), (long long)(Skp * c->Dvp));
     key_range(b, c, "i0", 4);
@@ -732,14 +712,18 @@ static void emit_fwd2(sbuf *b, const jprog *p, int ki, const aplan *c)
        64 * CQ, NT, SB, CQ, c->KS, CQ, CQ, c->Dp, CQ);
     sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) FA_CP(vb_ + (uint32_t)(s_) * %du + (uint32_t)((e / %d * %d + e %% %d * 8) * 2), vg + ((j_) + e / %d) * %d + e %% %d * 8); }\n",
        64 * CG, NT, SB, CG, c->VS, CG, CG, c->Dvp, CG);
-    ring_pro(b, NS, T);
+    for (int st = 0; st < NS - 1; st++)
+        sb(b, "    if (jlo + %d < jhi) FA_ISSUE(%d, jlo + %d);\n    asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n", 64 * st, st, 64 * st);
     stager(b, k, k->at[0], "qs", c->QS, c->Dp, c->D, "i0", c->Sq, "v1", "v3", 4, c->QT, NT);
     sb(b, "    __syncthreads();\n");
     a_frags(b, "qf", "qa", "w * 16", c->QS, c->Dp, 4);
     zero_acc(b, "o", NO, 4);
-    sb(b, "    float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;\n");
-    ring_loop(b, NS, T);
-    sb(b, "        const uint32_t ka = kb_ + (uint32_t)sl_ * %du, va = vb_ + (uint32_t)sl_ * %du;\n", SB, SB);
+    sb(b, "    float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;\n    int sl_ = 0;\n");
+    sb(b, "    for (int64_t j0 = jlo; j0 < jhi; j0 += 64) {\n");
+    sb(b, "        asm volatile(\"cp.async.wait_group %d;\" ::: \"memory\");\n        __syncthreads();\n", NS - 2);
+    sb(b, "        { const int64_t jn = j0 + %d; int sn = sl_ + %d; if (sn >= %d) sn -= %d; if (jn < jhi) FA_ISSUE(sn, jn); }\n", 64 * (NS - 1), NS - 1, NS, NS);
+    sb(b, "        asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n");
+    sb(b, "        const uint32_t ka = kb_ + (uint32_t)sl_ * %du, va = vb_ + (uint32_t)sl_ * %du;\n        if (++sl_ == %d) sl_ = 0;\n", SB, SB, NS);
     s_tile(b, "s", "qf", "ka", c->KS, c->Dp);
     /* the scores stay raw (the max on them; sc2 > 0); a tile past the keys' end, causal, window or mask: hidden ones -1e30,
        an added mask in raw units (mv log2 e / sc2) */
@@ -776,8 +760,7 @@ static void emit_fwd2(sbuf *b, const jprog *p, int ki, const aplan *c)
     for (int n = 0; n < NO; n++) sb(b, "        o%d_0 *= c0, o%d_1 *= c0, o%d_2 *= c1, o%d_3 *= c1;\n", n, n, n, n);
     s_to_a(b, "s", "pa");
     pv_tile(b, "o", "pa", "va", c->VS, NO);
-    ring_end(b, NS);
-    sb(b, "#undef FA_ISSUE\n");
+    sb(b, "    }\n#undef FA_ISSUE\n");
     sb(b, "    asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n");
     sb(b, "    l0 += __shfl_xor_sync(0xffffffffu, l0, 1), l1 += __shfl_xor_sync(0xffffffffu, l1, 1);\n");
     sb(b, "    l0 += __shfl_xor_sync(0xffffffffu, l0, 2), l1 += __shfl_xor_sync(0xffffffffu, l1, 2);\n");
@@ -1237,7 +1220,7 @@ static void fwd8_prep(sbuf *b, const jprog *p, int ki, const aplan *c)
 static void emit_fwd8b(sbuf *b, const jprog *p, int ki, const aplan *c)
 {
     const kern *k = &p->k[ki];
-    const int NO = c->Dvp / 8, KC = c->KC, KB = c->KB, NT = 32 * c->NW, NS = c->NS, T = c->TPB, D16 = rup((int)c->D, 16);
+    const int NO = c->Dvp / 8, KC = c->KC, KB = c->KB, NT = 32 * c->NW, NS = c->NS, D16 = rup((int)c->D, 16);
     const int64_t Skp = (c->Sk + 63) / 64 * 64;
     const double sc2 = 1 / sqrt((double)c->D) * 1.4426950408889634;
     size_t gk, gv, gvs, sk, sv, svs;
@@ -1259,7 +1242,8 @@ static void emit_fwd8b(sbuf *b, const jprog *p, int ki, const aplan *c)
     sb(b, "            else if (e < %d) FA_CP(d_ + %zuu + (uint32_t)((e - %d) / 4 * %d + (e - %d) %% 4 * 16), g_ + %zu + (e - %d) * 16); \\\n", nk + nks + nv, sv, nk + nks,
        c->VB, nk + nks, gv, nk + nks);
     sb(b, "            else FA_CP(d_ + %zuu + (uint32_t)(e - %d) * 16u, g_ + %zu + (e - %d) * 16); } }\n", svs, nk + nks + nv, gvs, nk + nks + nv);
-    ring_pro(b, NS, T);
+    for (int st = 0; st < NS - 1; st++)
+        sb(b, "    if (jlo + %d < jhi) FA_ISSUE(%d, jlo + %d);\n    asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n", 64 * st, st, 64 * st);
     char qt[16];
     snprintf(qt, sizeof qt, "%d", c->QT);
     f8_rows(b, k, c, k->at[0], "qs", "qsc", c->QT, "i0", qt, c->Sq, "v1", "v3", 4);
@@ -1273,10 +1257,14 @@ static void emit_fwd8b(sbuf *b, const jprog *p, int ki, const aplan *c)
         sb(b, "    const uint32_t sa%d = t == 0 ? qsc[(w * 16 + g) * %d + %d] : t == 1 ? qsc[(w * 16 + g + 8) * %d + %d] : 0u;\n", kc, KC, kc, KC, kc);
     }
     zero_acc(b, "o", NO, 4);
-    sb(b, "    float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;\n");
-    ring_loop(b, NS, T);
+    sb(b, "    float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;\n    int sl_ = 0;\n");
+    sb(b, "    for (int64_t j0 = jlo; j0 < jhi; j0 += 64) {\n");
+    sb(b, "        asm volatile(\"cp.async.wait_group %d;\" ::: \"memory\");\n        __syncthreads();\n", NS - 2);
+    sb(b, "        { const int64_t jn = j0 + %d; int sn = sl_ + %d; if (sn >= %d) sn -= %d; if (jn < jhi) FA_ISSUE(sn, jn); }\n", 64 * (NS - 1), NS - 1, NS, NS);
+    sb(b, "        asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n");
     sb(b, "        const uint32_t ka = rb_ + (uint32_t)sl_ * %zuu, va = ka + %zuu;\n", SB, sv);
-    sb(b, "        const uint8_t *const ksc = qs + %zu + (size_t)sl_ * %zu, *const vsc = qs + %zu + (size_t)sl_ * %zu;\n", QB + sk, SB, QB + svs, SB);
+    sb(b, "        const uint8_t *const ksc = qs + %zu + (size_t)sl_ * %zu, *const vsc = qs + %zu + (size_t)sl_ * %zu;\n        if (++sl_ == %d) sl_ = 0;\n", QB + sk, SB,
+       QB + svs, SB, NS);
     const int xp = getenv("NWC_ATTN_XP") ? atoi(getenv("NWC_ATTN_XP")) : 0;   /* (TEMP dev ablations) */
     for (int n = 0; n < 8; n++) sb(b, "        float s%d_0 = 0.f, s%d_1 = 0.f, s%d_2 = 0.f, s%d_3 = 0.f;\n", n, n, n, n);
     if (xp & 8) for (int n = 0; n < 8; n++) sb(b, "        s%d_0 = (float)(qf0_0 & %d) + ksc[%d], s%d_2 = (float)(qf1_1 & %d);\n", n, n + 1, n, n, n + 2);
@@ -1341,8 +1329,7 @@ static void emit_fwd8b(sbuf *b, const jprog *p, int ki, const aplan *c)
         }
         sb(b, "        }\n");
     }
-    ring_end(b, NS);
-    sb(b, "#undef FA_ISSUE\n    asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n");
+    sb(b, "    }\n#undef FA_ISSUE\n    asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n");
     /* (l summed the scaled P: x 256) */
     sb(b, "    l0 += __shfl_xor_sync(0xffffffffu, l0, 1), l1 += __shfl_xor_sync(0xffffffffu, l1, 1);\n");
     sb(b, "    l0 += __shfl_xor_sync(0xffffffffu, l0, 2), l1 += __shfl_xor_sync(0xffffffffu, l1, 2);\n");
