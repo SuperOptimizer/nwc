@@ -245,7 +245,10 @@ smoke:*)
         [ $r -ne 0 ] && st="exit $r"
         [ -z "$line" ] && st="${st#ok} no result"
         case "$loss" in *nan*|*inf*) st="loss $loss" ;; esac
-        [ "$st" = ok ] || { ok=0; st="$st: $(grep -m2 -i -E 'error|nwc:|fail' "$O/$m.log" | tr '\n' ' ')"; }
+        # (its reason: the first error lines, else the log's last ones - and the tail kept in the job's output: 7 smokes
+        # "exit 3 no result: " with nothing else, 2026-12-14)
+        [ "$st" = ok ] || { ok=0; w=$(grep -m2 -i -E 'error|nwc:|fail' "$O/$m.log" | tr '\n' ' '); [ -n "$w" ] || w=$(tail -3 "$O/$m.log" | tr '\n' ' ')
+            st="$st: $w"; echo "=== $n $m (failed): the last 30 lines of its log"; tail -30 "$O/$m.log"; }
         res="$res $m $((t1 - t0)) s step_ms ${ms:-?} $st;"
     done
     [ $ok = 1 ] && echo "RESULT OK$( [ $tuned = 1 ] && echo ' tuned'):$res" || echo "RESULT FAIL$( [ $tuned = 1 ] && echo ' tuned'):$res" ;;
