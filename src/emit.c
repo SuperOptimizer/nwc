@@ -2875,13 +2875,14 @@ enum { QK = 64, QR = 80 };   /* (emit_gemm_mxq: k a stage (e4m3; packed e2m1 twi
 /* A a bf16 slot along k (gemm_direct, rows of k): the ring copies its k tiles as they lie (128 bytes a row, in 144) and the block
    rounds a stage into codes itself, once a column of tiles (the pre-pass rounds B alone): megadv's fc2 input, 27658 x 3456
    bf16, was read and written again by the pre-pass before every GEMM. e4m3 codes (a packed e2m1 GEMM keeps the pre-pass).
-   NWC_GEMM_RA=0: the pre-pass rounds A too */
+   Off (NWC_GEMM_RA=1: on): the rounding is not overlapped with the mma yet, a barrier more a stage and smaller rings - slower
+   than the pre-pass on an RTX 5090 (27658 x 480 x 3456 e4m3 0.95 against 0.62 ms, x 1440 0.54 against 0.38) */
 enum { RAR = 144 };
 static gdir gemm_ra(const kern *k)
 {
     const char *e = getenv("NWC_GEMM_RA");
     gdir d = {0};
-    if ((e && !strcmp(e, "0")) || !gemm_q(k) || gemm_f4p(k) || k->gk % 8) return d;
+    if (!(e && !strcmp(e, "1")) || !gemm_q(k) || gemm_f4p(k) || k->gk % 8) return d;
     d = gemm_direct(k->p.prog, k, k->ga, 1, 16, 64, 1);
     if (d.tr) d.on = 0;
     return d;
@@ -2911,6 +2912,28 @@ void nwc_gemm_pre_grid(const kern *k, unsigned grid[3], unsigned block[3])
     grid[0] = (unsigned)((t + 255) / 256), grid[1] = 2, grid[2] = 1, block[0] = 256, block[1] = block[2] = 1;
 }
 /* <name>_p: blockIdx.y 0 A, 1 B; 8 lanes a block of 32 (4 values each), its scale from their shuffled maximum (mxq.inc) */
+/* an operand whose loads run along its rows, not k (a weight gradient's X^T and dY^T: k the tokens): the pre-pass reads it a
+   row a lane (32 values, its block, a thread), so a warp's loads are 32 adjacent rows; the 8-lanes-a-block form read 4 values
+   a thread 3456 floats apart (megadv's wgrads 2.4x the bf16 GEMM). Its first load decides */
+static int t5_lin(const xpool *p, int e, int64_t m, int64_t co[4], int64_t *c);
+static int x_first_load(const xpool *p, int e, int d)
+{
+    const xn *x = &p->x[e];
+    if (x->k == X_LOAD) return e;
+    if (d > 32 || !(x->k == X_UN || x->k == X_BIN || x->k == X_SEL || x->k == X_CAST)) return -1;
+    int r = x_first_load(p, x->a, d + 1);
+    if (r < 0 && (x->k == X_BIN || x->k == X_SEL)) r = x_first_load(p, x->b, d + 1);
+    if (r < 0 && x->k == X_SEL) r = x_first_load(p, x->c, d + 1);
+    return r;
+}
+static int pre_rows(const kern *k, int root, int rv)
+{
+    const char *e = getenv("NWC_GEMM_PRE_ROWS");
+    if (e && !strcmp(e, "0")) return 0;
+    const int l = x_first_load(&k->p, root, 0);
+    int64_t co[4] = {0, 0, 0, 0}, c = 0;
+    return l >= 0 && t5_lin(&k->p, k->p.x[l].b, 1, co, &c) && co[rv] == 1 && co[3] != 1;
+}
 static void emit_cu_gemm_pre(sbuf *b, const jprog *p, int ki, const char *name)
 {
     const kern *k = &p->k[ki];
@@ -2925,6 +2948,31 @@ static void emit_cu_gemm_pre(sbuf *b, const jprog *p, int ki, const char *name)
     sb(b, "    const int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x, bl = e >> 3, sub = e & 7, kb = bl %% %lld;\n", KB);
     sb(b, "    float x0 = 0.f, x1 = 0.f, x2 = 0.f, x3 = 0.f;\n    uint8_t *cd, *sc;\n");
     if (gemm_ra(k).on) sb(b, "    if (blockIdx.y == 0) return;   /* (A rounded by the GEMM itself: gemm_ra) */\n");
+    for (int op = 0; op < 2; op++) {   /* (pre_rows: a row a lane) */
+        const int root = op ? k->gbx : k->ga, gr = op ? gb : ga;
+        if (!pre_rows(k, root, op ? 2 : 1) || (!op && gemm_ra(k).on)) continue;
+        const long long R = op ? N : M, c0 = op ? (long long)gemm_qb0(k) : 0, RP = gemm_rp(R);
+        sb(b, "    if (blockIdx.y == %d) {\n        const int64_t r = e %% %lld, kb2 = e / %lld %% %lld, v0 = e / %lld;\n", op, RP, RP, KB, RP * KB);
+        sb(b, "        if (v0 >= %lld) return;\n        float xv[32];\n        uint32_t am = 0;\n", B);
+        sb(b, "        for (int j = 0; j < 32; j++) {\n            const int64_t v%d = r, v3 = kb2 * 32 + j;\n            float xx = 0.f;\n", op ? 2 : 1);
+        sb(b, "            if (r < %lld && v3 < %lldll) {\n", R, K);
+        emit_sub(b, k, root, 16);
+        sb(b, "                xx = t%d;\n            }\n            xx = nwc_mx_ftz(xx);\n            xv[j] = xx;\n            am = max(am, nwc_bits(xx) & 0x7fffffffu);\n        }\n", root);
+        sb(b, "        const int qe = nwc_mx_e(am, %d);\n        const float qm = nwc_float((uint32_t)(127 - qe) << 23);\n", gr == 2);
+        sb(b, "        q[%lldll + (v0 * %lld + kb2) * %lld + r] = (uint8_t)(qe + 127);\n", c0 + B * R * KPB, KB, RP);
+        sb(b, "        if (r >= %lld) return;\n        uint32_t w[8];\n", R);
+        sb(b, "        for (int j = 0; j < %d; j++) {\n            uint32_t u = 0;\n", pk ? 4 : 8);
+        sb(b, "            for (int i = 0; i < %d; i++) {\n                const float y = xv[j * %d + i] * qm;\n", pk ? 8 : 4, pk ? 8 : 4);
+        if (gr == 2 && pk) sb(b, "                u |= (uint32_t)nwc_e2m1(nwc_q_e2m1(y, 0.f, 0)) << (4 * i);\n");
+        else if (gr == 2) sb(b, "                u |= nwc_enc_e4m3(nwc_q_e2m1(y, 0.f, 0)) << (8 * i);\n");
+        else if (gr == 3) sb(b, "                u |= nwc_enc_e4m3(nwc_q_e5m2(y)) << (8 * i);\n");
+        else sb(b, "                u |= nwc_enc_e4m3(y) << (8 * i);\n");
+        sb(b, "            }\n            w[j] = u;\n        }\n");
+        sb(b, "        uint4 *const cd4 = (uint4 *)(q + %lldll + (v0 * %lld + r) * %lld + kb2 * %d);\n", c0, R, KPB, pk ? 16 : 32);
+        sb(b, "        cd4[0] = make_uint4(w[0], w[1], w[2], w[3]);\n");
+        if (!pk) sb(b, "        cd4[1] = make_uint4(w[4], w[5], w[6], w[7]);\n");
+        sb(b, "        return;\n    }\n");
+    }
     for (int op = 0; op < 2; op++) {
         const long long R = op ? N : M, c0 = op ? (long long)gemm_qb0(k) : 0;
         sb(b, "    %sif (blockIdx.y == %d) {\n", op ? "else " : "", op);

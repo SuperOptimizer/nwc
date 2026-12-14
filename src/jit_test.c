@@ -508,6 +508,39 @@ static int gsplit_grad_case(double tol)
     printf("  bf16 MLP gradients, gate backward in fc2's epilogue: max error / scale %.1e (from the unsplit run's %.1e), %d kernels (%d unsplit) %s\n", err / mx, du / mx, nk[0], nk[1], ok ? "ok" : "FAIL");
     return !ok;
 }
+/* a weight gradient's GEMM, X^T G (k the rows of both stored operands: the block-scaled pre-pass reads them a row a lane, emit.c
+   pre_rows), against the reference; error over max sum |a| |b| */
+static int mx_wgrad_case(const char *what, double tol)
+{
+    enum { T = 200, F = 72, H = 40 };
+    static float x[T * F], gg[T * H], o[2][F * H];
+    for (int i = 0; i < T * F; i++) x[i] = (float)sin(i * 0.731);
+    for (int i = 0; i < T * H; i++) gg[i] = (float)cos(i * 0.377);
+    setenv("NWC_GEMM", "bf16", 1);
+    for (int pass = 0; pass < 2; pass++) {
+        nwc_set_backend(pass ? BK_GPU : BK_REF);
+        nt_step_begin();
+        nt X = nt_silu(nt_input(NT_F32, 2, (int64_t[]){T, F}, x)), G = nt_silu(nt_input(NT_F32, 2, (int64_t[]){T, H}, gg));
+        nt_out(nt_matmul(nt_transpose(X, 0, 1), G), o[pass]);
+        nt_step_end();
+        nt_free_all();
+    }
+    unsetenv("NWC_GEMM");
+    nwc_set_backend(BK_CPU);
+    double err = 0, mx = 0;
+    for (int f = 0; f < F; f++)
+        for (int h = 0; h < H; h++) {
+            double sab = 0;
+            for (int t = 0; t < T; t++) {
+                const double a = x[t * F + f] / (1 + exp(-x[t * F + f])), c = gg[t * H + h] / (1 + exp(-gg[t * H + h]));
+                sab += fabs(a * c);
+            }
+            mx = fmax(mx, sab), err = fmax(err, fabs(o[0][f * H + h] - o[1][f * H + h]));
+        }
+    const int ok = fp_le(err, tol * mx);
+    printf("  %s X^T G (a weight gradient's GEMM) max error / scale %.1e %s\n", what, err / mx, ok ? "ok" : "FAIL");
+    return !ok;
+}
 static int test_jit_tensorcore(void)
 {
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
@@ -520,7 +553,10 @@ static int test_jit_tensorcore(void)
     if (nwc_gpu_has(GPU_MXMMA)) {   /* the e4m3 block-scaled GEMM (NWC_GEMM_MX=8): 3 mantissa bits, 2^-4 an operand */
         setenv("NWC_GEMM_MX", "8", 1);
         r |= tc_case("bf16", 1.3e-1) | fold_case("mx8", 1.3e-1);
-        r |= cpa_cand_case(1.3e-1);   /* (stored bf16 A: rounded in the ring itself, emit.c gemm_ra; every schedule, the ring's tiles too) */
+        r |= cpa_cand_case(1.3e-1) | mx_wgrad_case("mx8", 6e-2);   /* (every schedule, the ring's tiles too) */
+        setenv("NWC_GEMM_RA", "1", 1);   /* (stored bf16 A rounded in the ring itself, emit.c gemm_ra) */
+        r |= cpa_cand_case(1.3e-1);
+        unsetenv("NWC_GEMM_RA");
         setenv("NWC_GEMM_MX", "4", 1);   /* e2m1: 1 mantissa bit */
         r |= tc_case("bf16", 5e-1);
         setenv("NWC_GEMM_MX", "x", 1);   /* the mixed choices: A e4m3, B e2m1; A e5m2 (2 mantissa bits), B e4m3 */
@@ -528,7 +564,7 @@ static int test_jit_tensorcore(void)
         setenv("NWC_GEMM_MX", "e", 1);
         r |= tc_case("bf16", 2.5e-1) | cpa_cand_case(2.5e-1);
         setenv("NWC_GEMM_MX", "4", 1);   /* (packed e2m1: the pre-pass rounds A too) */
-        r |= cpa_cand_case(5e-1);
+        r |= cpa_cand_case(5e-1) | mx_wgrad_case("mx4", 2e-1);
         unsetenv("NWC_GEMM_MX");
     }
     if (nwc_gpu_has(GPU_TC5)) {   /* sm_100a / sm_103a: the bf16 GEMMs on tcgen05 alone */
