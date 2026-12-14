@@ -167,6 +167,7 @@ static nt eva_block(nt x, int b, nt c)
 }
 typedef struct {
     nt x, stem, stage[4], proj, blk0, tok, cls, pt;   /* tok [B][480][g][g][g] normed patch tokens; cls [B][480]; pt [B][T][480] */
+    nt pre;   /* the last block's output [B][NPRE + T][480], before the final norm */
 } enc_t;
 /* ct [B][1][S][S][S] u8, nrm [B][4] (lo, hi, median, 1 / scale); train_from: the first block that trains (0: everything; the
    stem and stages train only at 0; 11: nothing - the outputs detached); mask: null, or U8 [B][T], 1 where the patch token is
@@ -204,6 +205,7 @@ static enc_t encode(nt ct, nt nrm, int train_from, nt mask)
         t = eva_block(t, b, c);
         if (!b) e.blk0 = t;
     }
+    e.pre = t;
     t = ln(t, "norm");
     if (train_from > DEPTH) t = nt_detach(t);
     e.cls = rs(sl(t, 1, 0, 1), 2, B, (int64_t)EMB);
@@ -649,7 +651,11 @@ static ssll ssl_graph(const sslc *c, const sslb *d)
             if (c->loc && L) {
                 enc_t le = encode(nt_input_split(NT_U8, 5, ls, d->l), nt_input_split(NT_F32, 2, (int64_t[]){L * Bg, 4}, d->ln), c->from, nullptr);
                 nt ps = rs(nt_expand(nt_sum(p3, 2, 1), 3, (int64_t[]){B, L, KD}), 2, L * B, KD);
-                l = nt_add(l, pce(ps, dhead(le.cls, "dino_head", 384), nullptr));
+                /* (a local view's CLS through local_cls_norm, not the final norm: the checkpoint's backbone.local_cls_norm, a
+                   parameter newer upstream code trains for that alone; MEGADV_LOCAL_CLS_NORM=0: the final norm) */
+                const char *lc = getenv("MEGADV_LOCAL_CLS_NORM");
+                nt lcls = lc && !strcmp(lc, "0") ? le.cls : rs(ln(sl(le.pre, 1, 0, 1), "local_cls_norm"), 2, nt_dim(le.cls, 0), (int64_t)EMB);
+                l = nt_add(l, pce(ps, dhead(lcls, "dino_head", 384), nullptr));
             }
             o.dino = nt_muls(l, -1.0 / (double)B / (double)(2 + 2 * (c->loc ? L : 0)));
         }
