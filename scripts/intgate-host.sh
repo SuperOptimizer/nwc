@@ -207,6 +207,7 @@ smoke:*)
     tuned=0
     for t in $TUNED; do [ "$t" = "$n" ] || [ "$t" = all ] && tuned=1; done
     if [ $tuned = 1 ]; then export NWC_TUNE=fresh; else export NWC_TUNE=cached NWC_SEARCH=cached; fi
+    export NWC_SMOKE=1   # (a net with a smaller smoke shape takes it: dinovol_vit's 64^3 crops fit a 16 GB card, its 96^3 step does not)
     [ $SHARED = 1 ] && [ -z "${NWC_VRAM:-}" ] && export NWC_VRAM=${GB}G
     fixvram
     res= ok=1
