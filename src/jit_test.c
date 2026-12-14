@@ -454,7 +454,10 @@ static int cpa_upsample_case(double tol)
 /* a gate's backward through a GEMM's epilogue, dh = pad(dz b silu(a)) + pad(dz sigmoid(a)) with dz = g w and h = [a b] an input
    (winding's fc2 data gradient into fc1's): lower.c find_gsplits, the GEMM's epilogue storing columns j and j + H of dh from its
    accumulator at j, a row count and H no tile divides; and with dz also an output (no split). Against the reference */
-static int gsplit_case(int alsoy, double tol)
+static int gsplit_case_s(int alsoy, double tol, int site8);
+static int gsplit_case(int alsoy, double tol) { return gsplit_case_s(alsoy, tol, 0); }
+/* site8: every GEMM site e4m3: the block-scaled GEMM's split epilogue */
+static int gsplit_case_s(int alsoy, double tol, int site8)
 {
     enum { M = 333, K = 96, H = 72 };
     int nk = 0;
@@ -463,8 +466,18 @@ static int gsplit_case(int alsoy, double tol)
     for (int i = 0; i < K * H; i++) w[i] = (float)cos(i * 0.377) * 0.2f;
     for (int i = 0; i < M * 2 * H; i++) h[i] = (float)sin(i * 0.113) * 2;
     setenv("NWC_GEMM", "bf16", 1);
+    char sf[] = "/tmp/nwc-gs8-XXXXXX";
+    if (site8) {
+        const int fd = mkstemp(sf);
+        if (fd < 0 || write(fd, "* ....8\n", 8) != 8) return printf("  FAIL: temp file\n"), 1;
+        close(fd);
+        setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1);
+    }
+    char *gmx = getenv("NWC_GEMM_MX") ? strdup(getenv("NWC_GEMM_MX")) : nullptr;
+    if (site8) unsetenv("NWC_GEMM_MX");
     for (int pass = 0; pass < 2; pass++) {
         nwc_set_backend(pass ? BK_GPU : BK_REF);
+        nwc_jit_reset();
         nt_step_begin();
         nt G = nt_input(NT_F32, 2, (int64_t[]){M, K}, g), W = nt_input(NT_F32, 2, (int64_t[]){K, H}, w), Hh = nt_input(NT_F32, 2, (int64_t[]){M, 2 * H}, h);
         nt dz = nt_matmul(G, W);
@@ -477,12 +490,14 @@ static int gsplit_case(int alsoy, double tol)
         nt_free_all();
     }
     unsetenv("NWC_GEMM");
+    if (site8) unlink(sf), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), nwc_jit_reset();
+    if (gmx) setenv("NWC_GEMM_MX", gmx, 1), free(gmx);
     nwc_set_backend(BK_CPU);
     double err = 0, mx = 0;
     for (int i = 0; i < M * 2 * H + (alsoy ? M * H : 0); i++) err = fmax(err, fabs(o[0][i] - o[1][i])), mx = fmax(mx, fabs(o[0][i]));
     /* (split: the GEMM's kernel alone; else the GEMM and the gate's map) */
     const int ok = fp_le(err, tol * mx) && (alsoy || nk == 1);
-    printf("  bf16 gate backward in a GEMM's epilogue%s max error / scale %.1e, %d kernels %s\n", alsoy ? " (and the GEMM itself)" : "", err / mx, nk, ok ? "ok" : "FAIL");
+    printf("  %s gate backward in a GEMM's epilogue%s max error / scale %.1e, %d kernels %s\n", site8 ? "e4m3-site" : "bf16", alsoy ? " (and the GEMM itself)" : "", err / mx, nk, ok ? "ok" : "FAIL");
     return !ok;
 }
 /* the same through autograd, an MLP's sum of squares: x [1, M, C] -> linear 2H -> SwiGLU (nt_swiglu) -> linear C, the gradients of
@@ -657,7 +672,7 @@ static int test_jit_tensorcore(void)
     if (nwc_gpu_has(GPU_MXMMA)) {   /* the e4m3 block-scaled GEMM (NWC_GEMM_MX=8): 3 mantissa bits, 2^-4 an operand */
         setenv("NWC_GEMM_MX", "8", 1);
         r |= tc_case("bf16", 1.3e-1) | fold_case("mx8", 1.3e-1);
-        r |= cpa_cand_case(1.3e-1) | mx_wgrad_case("mx8", 6e-2) | qa_case(6e-2) | qa_wg_case(6e-2) | gpair_case_s(0, 1.3e-1, 1);   /* (every schedule, the ring's tiles too) */
+        r |= cpa_cand_case(1.3e-1) | mx_wgrad_case("mx8", 6e-2) | qa_case(6e-2) | qa_wg_case(6e-2) | gpair_case_s(0, 1.3e-1, 1) | gsplit_case_s(0, 6e-1, 1);   /* (the gate backward of e4m3 dz against max |out|: 4.6e-1 split or not, NWC_GEMM_PAIR_MX=0) */   /* (every schedule, the ring's tiles too) */
         setenv("NWC_GEMM_RA", "1", 1);   /* (stored bf16 A rounded in the ring itself, emit.c gemm_ra) */
         r |= cpa_cand_case(1.3e-1);
         unsetenv("NWC_GEMM_RA");
