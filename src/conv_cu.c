@@ -69,7 +69,7 @@ int nwc_sms(void) { return sms(); }
    never the packed weights' layout (Cip, Cop: the default's). Forward bf16 / mx: dv[0] TZ, [1] warps along m, [2] CK,
    [3] stages, [4] blocks an SM (launch bounds), [5] warps, [6] BM. Forward f32: [2] CK, [3] stages, [4] blocks an SM.
    Weight gradient: [0] TZ, [1] bf16 m tiles, [2] bf16 n tiles, [3] stages, [4] blocks an SM, [7] blocks an SM the voxel
-   chunks aim for. */
+   chunks aim for, [6] bf16 warp sets along n. */
 typedef struct {
     int wg, bf, mx, sp;          /* mx: block-scaled mma (kern dmx): 1 e4m3 x e4m3 (32 channels a chunk), 2 e2m1 x e2m1 (64); else as bf;
                                     sp: 2:4 weights on the sparse mma (kern dsp): bf16 m16n8k32; mx 1 e4m3 m16n8k64 (64 channels a
@@ -84,6 +84,7 @@ typedef struct {
     int BM, BN, CK, CPT, NG;     /* channels a block (out, in), the input chunk, f32: out channels a thread, groups of them */
     int64_t Cip, Cop;            /* channels padded: in to CK (forward) , out to BM */
     int MT, NT, WM, WN;          /* bf16: m tiles, n tiles a warp; warps along m, n */
+    int WS;                      /* bf16 weight gradient: warp sets along n (each its NT n tiles of the block's BN) */
     int nthr, ST, MB, U;         /* threads; stages of the shared ring; blocks an SM (launch bounds); staging batch */
     int PZ, PY, PX, PXs;         /* the halo tile (PXs: rows padded) */
     int S[3], str, PXE;          /* natively strided (kern cs; the bf16 forward form): the stride along z, y, x, any > 1; along a
@@ -129,7 +130,7 @@ static int plan_ok(const dplan *c)
     if (!c->wg && c->bf)
         return c->MT >= 1 && c->NT >= 2 && c->NT % 2 == 0 && c->WM * c->WN * 32 == c->nthr && c->R % c->WN == 0 && c->CK % 16 == 0 &&
                c->NT <= c->TY && c->TY % c->NT == 0 && c->Cip % c->CK == 0 && c->Cop % c->BM == 0 && c->BM % (16 * c->WM) == 0 && (!c->mx || c->CK == (c->tp ? 32 : c->sp ? 64 : 32 * c->mx));
-    if (c->wg && c->bf) return c->MT >= 1 && c->MT <= 4 && c->NT >= 1 && c->NT <= 4 && c->TZ >= 1;
+    if (c->wg && c->bf) return c->MT >= 1 && c->MT <= 4 && c->NT >= 1 && c->NT <= 4 && c->TZ >= 1 && c->WS >= 1 && c->nthr <= 1024;
     if (c->wg && (c->BM % 16 || c->BM > 32 || c->BN % 16 || c->BN > 32)) return 0;
     return c->TZ >= 1 && (c->wg || (c->Cip % c->CK == 0 && c->ST == 1));
 }
@@ -357,11 +358,17 @@ static void plan(const kern *k, dplan *c)
         if (KD * KH <= 4 && c->Ci >= 128) c->NT = 4;
         /* (a few output channels, as a 3-class head's 32 -> 3: all 32 input channels a block, x staged once) */
         if (c->Co <= 16 && c->Ci > 16 && c->Ci <= 32) c->NT = 4;   /* (2.11 -> 1.76 ms at 128^3, mx4 x) */
+        /* (a space-to-depth's 2^3: 4 warps a block of 4 n tiles each, too few to hide the staging; two sets of 2 n tiles on the
+           same staged tile. NWC_WG_WS: the sets, experiment) */
+        const char *wse = getenv("NWC_WG_WS");
+        c->WS = 1;
+        if (wse && atoi(wse) > 1 && KD * KH <= 4 && c->NT % atoi(wse) == 0) c->WS = atoi(wse), c->NT /= c->WS;
         if (dv[0]) c->TZ = dv[0];
         if (dv[1]) c->MT = dv[1];
         if (dv[2]) c->NT = dv[2];
-        c->BM = 16 * c->MT, c->BN = 8 * c->NT, c->R = c->TZ * c->TY;
-        c->nthr = 32 * KD * KH;
+        if (dv[6]) c->WS = dv[6];
+        c->BM = 16 * c->MT, c->BN = 8 * c->NT * c->WS, c->R = c->TZ * c->TY;
+        c->nthr = 32 * KD * KH * c->WS;
         c->Cop = rup(c->Co, c->BM);
     } else {
         c->BM = dv[1] ? dv[1] : 16, c->BN = dv[2] ? dv[2] : 16, c->CPT = 4;   /* a thread BM / 4 output x BN / 8 input channels */
@@ -2691,7 +2698,9 @@ static void wg_tile(sbuf *b, const dplan *c, const char *t, int ind)
 static void wg_head(sbuf *b, const dplan *c, const char *ty)
 {
     sb(b, "    extern __shared__ %s sm[];\n    %s *const gs0 = sm, *const xs0 = sm + %d;\n", ty, ty, c->BM * c->GS);
-    sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, wz = w / %d, wy = w %% %d;\n", (int)c->K[1], (int)c->K[1]);
+    const int kt = (int)(c->K[0] * c->K[1]);   /* (warp w: tap row w % kt, warp set w / kt) */
+    sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, wz = w %% %d / %d, wy = w %% %d, ws = w / %d;\n", kt, (int)c->K[1], (int)c->K[1], kt);
+    sb(b, "    (void)ws;\n");
     sb(b, "    const int co0 = (int)(blockIdx.y %% %lld) * %d, ci0 = (int)(blockIdx.y / %lld) * %d;\n", (long long)c->cbm, c->BM, (long long)c->cbm, c->BN);
 }
 
@@ -2784,7 +2793,7 @@ static void emit_wg_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    const int g = l >> 2, t = l & 3;\n");
     /* ldmatrix x4 of g: matrix m = l >> 3 is rows (m & 1) * 8.. (channels), k half m >> 1 */
     sb(b, "    const uint32_t gl = (uint32_t)((((l & 7) + (l >> 3 & 1) * 8) * %d + (l >> 4) * 4) * 4);\n", c->GS);
-    sb(b, "    const int xo = g * %d + t + (wz * %d + wy) * %d;\n", c->XS, c->PY, c->PXs / 2);
+    sb(b, "    const int xo = g * %d + t + (wz * %d + wy) * %d + ws * %d;\n", c->XS, c->PY, c->PXs / 2, c->NT * 8 * c->XS);
     for (int x = 0; x < KW; x++)
         for (int i = 0; i < c->MT; i++)
             for (int j = 0; j < c->NT; j++)
@@ -2796,7 +2805,7 @@ static void emit_wg_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
                 for (int q = 0; q < 4; q++) {
                     char co[64], ci[64], v[32], tx[8];
                     snprintf(co, sizeof co, "(int64_t)(co0 + %d + g)", i * 16 + (q >> 1) * 8);
-                    snprintf(ci, sizeof ci, "(int64_t)(ci0 + %d + 2 * t)", j * 8 + (q & 1));
+                    snprintf(ci, sizeof ci, "(int64_t)(ci0 + ws * %d + %d + 2 * t)", c->NT * 8, j * 8 + (q & 1));
                     snprintf(v, sizeof v, "d%d_%d_%d_%d", x, i, j, q);
                     snprintf(tx, sizeof tx, "%d", x);
                     wg_store(b, k, c, co, ci, tx, v);
@@ -3871,7 +3880,7 @@ int nwc_conv_variant(const kern *k, const int dv[NWC_DV], char *sig, size_t n)
     dplan c;
     plan(&t, &c);
     if (!plan_ok(&c)) return 0;
-    snprintf(sig, n, "%d %d %d %d %d %d %d %d %d %d %d %d %lld", c.wino + 4 * c.t5, c.TZ, c.BM, c.BN, c.CK, c.MT, c.NT, c.WM, c.nthr, c.ST, c.MB, c.U, (long long)c.tpc);
+    snprintf(sig, n, "%d %d %d %d %d %d %d %d %d %d %d %d %lld %d", c.wino + 4 * c.t5, c.TZ, c.BM, c.BN, c.CK, c.MT, c.NT, c.WM, c.nthr, c.ST, c.MB, c.U, (long long)c.tpc, c.WS);
     return 1;
 }
 

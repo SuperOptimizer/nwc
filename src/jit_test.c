@@ -731,6 +731,48 @@ static int nv_case(double tol)
     printf("  nvfp4 matmul: against its emulated rounding max error / scale %.1e, against f32 %.1e %s\n", em / mx, er / mx, ok ? "ok" : "FAIL");
     return !ok;
 }
+/* nvfp4's stochastic rounding of one operand (emit.c gemm_sr; NWC_GEMM_NV_SR forces it): a 16's block of one 1.0 and fifteen
+   0.75 puts the 0.75s at 4.5 on e2m1, a tie nearest even takes to 4 (-11 %); rounded stochastically the sums over K keep their
+   value. Each operand: A's rows, then B's columns, the other ones (exact) */
+static int nv_sr_case(void)
+{
+    if (strcmp(mcuda_backend(), "gpu") && !getenv("NWC_TEST_NV_CPU"))
+        return printf("  nvfp4 stochastic rounding: skipped on the CPU run time (NWC_TEST_NV_CPU=1: one with .ue4m3 scales)\n"), 0;
+    enum { M = 16, K = 4096, N = 16 };
+    static float x[M * K], one[M * K], o[M * N];
+    for (int i = 0; i < M * K; i++) x[i] = i % 16 ? 0.75f : 1.0f, one[i] = 1.0f;
+    const double want = K / 16 * (1.0 + 15 * 0.75);
+    int bad = 0;
+    char *gmx = getenv("NWC_GEMM_MX") ? strdup(getenv("NWC_GEMM_MX")) : nullptr, *gm = getenv("NWC_GEMM") ? strdup(getenv("NWC_GEMM")) : nullptr;
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_GEMM_MX", "n", 1);
+    nwc_set_backend(BK_GPU);
+    for (int op = 0; op < 2; op++) {
+        double e[2];
+        for (int sr = 0; sr < 2; sr++) {
+            if (sr) setenv("NWC_GEMM_NV_SR", op ? "b" : "a", 1);
+            nwc_jit_reset();
+            nt_step_begin();
+            nt_node *a = op ? nt_input(NT_F32, 2, (int64_t[]){M, K}, one) : nt_input(NT_F32, 2, (int64_t[]){M, K}, x);
+            nt_node *w = op ? nt_transpose(nt_input(NT_F32, 2, (int64_t[]){N, K}, x), 0, 1) : nt_input(NT_F32, 2, (int64_t[]){K, N}, one);
+            nt_out(nt_matmul(a, w), o);
+            nt_step_end();
+            nt_free_all();
+            unsetenv("NWC_GEMM_NV_SR");
+            e[sr] = 0;
+            for (int i = 0; i < M * N; i++) e[sr] = fmax(e[sr], fabs(o[i] - want) / want);
+        }
+        const int ok = e[1] < 0.02 && e[0] > 0.05;
+        bad |= !ok;
+        printf("  nvfp4 stochastic rounding of %c: sums' relative error %.2e (nearest %.2e) %s\n", op ? 'B' : 'A', e[1], e[0], ok ? "ok" : "FAIL");
+    }
+    if (gm) setenv("NWC_GEMM", gm, 1), free(gm);
+    else unsetenv("NWC_GEMM");
+    if (gmx) setenv("NWC_GEMM_MX", gmx, 1), free(gmx);
+    else unsetenv("NWC_GEMM_MX");
+    nwc_jit_reset();
+    nwc_set_backend(BK_CPU);
+    return bad;
+}
 /* a GEMM site at e4m3 (NWC_PREC_SET): its A stored e4m3 by the producer's writer (prec.c qa_wrap; lowering orders the late nodes
    before the GEMM), against the reference and against A rounded by the GEMM's pre-pass (NWC_GEMM_QA=0) */
 static int qa_case(double tol)
@@ -790,7 +832,7 @@ static int test_jit_tensorcore(void)
     if (nwc_gpu_has(GPU_MXMMA)) {   /* the e4m3 block-scaled GEMM (NWC_GEMM_MX=8): 3 mantissa bits, 2^-4 an operand */
         setenv("NWC_GEMM_MX", "8", 1);
         r |= tc_case("bf16", 1.3e-1) | fold_case("mx8", 1.3e-1);
-        r |= cpa_cand_case(1.3e-1) | mx_wgrad_case("mx8", 6e-2) | qa_case(6e-2) | qa_wg_case(6e-2) | gpair_case_s(0, 1.3e-1, 1) | gsplit_case_s(0, 6e-1, 1) | bf16sum_case(1.0) | nv_case(1.5e-1);   /* (e4m3 through both layers against max |grad|: 6.8e-1 either way; the check is against the f32-stored run) */   /* (the gate backward of e4m3 dz against max |out|: 4.6e-1 split or not, NWC_GEMM_PAIR_MX=0) */   /* (every schedule, the ring's tiles too) */
+        r |= cpa_cand_case(1.3e-1) | mx_wgrad_case("mx8", 6e-2) | qa_case(6e-2) | qa_wg_case(6e-2) | gpair_case_s(0, 1.3e-1, 1) | gsplit_case_s(0, 6e-1, 1) | bf16sum_case(1.0) | nv_case(1.5e-1) | nv_sr_case();   /* (e4m3 through both layers against max |grad|: 6.8e-1 either way; the check is against the f32-stored run) */   /* (the gate backward of e4m3 dz against max |out|: 4.6e-1 split or not, NWC_GEMM_PAIR_MX=0) */   /* (every schedule, the ring's tiles too) */
         setenv("NWC_GEMM_RA", "1", 1);   /* (stored bf16 A rounded in the ring itself, emit.c gemm_ra) */
         r |= cpa_cand_case(1.3e-1);
         unsetenv("NWC_GEMM_RA");

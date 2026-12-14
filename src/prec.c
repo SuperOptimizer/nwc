@@ -320,7 +320,7 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
                 setp(u, &t->in[0], w);
                 qa_wg(nwc_step_nodes(&nn), n, t->a[4], a, w, u);
             }
-            seti(u, &t->a[6], (c == '8' || c == '4' || gr) && sr && strcmp(sr, "0") ? (int64_t)(nwc_hash(0x6e3d1a77ull, (uint64_t)t->a[4]) | 1) : 0);
+            seti(u, &t->a[6], (c == '8' || c == '4' || c == 'n' || gr) && sr && strcmp(sr, "0") ? (int64_t)(nwc_hash(0x6e3d1a77ull, (uint64_t)t->a[4]) | 1) : 0);
         } else if (t->op == OP_ATTN)   /* the fp8 flash-attention forward at 4 (q, k e4m3 a row's 32; p e4m3), else bf16 */
             seti(u, &t->a[5], c == '4');
         else if (t->op == OP_CONV || t->op == OP_CONV_BWD_DATA || t->op == OP_CONV_BWD_WEIGHT) {

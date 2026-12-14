@@ -2853,6 +2853,15 @@ static int gemm_f4p(const kern *k)
    even, its values x / (s g) on e2m1 nearest even; the product times g_a g_b in the epilogue. The operand's amax by <name>_a
    (GQA blocks' maxima), each pre-pass block reducing them */
 static int gemm_nv(const kern *k) { return k->gmx == 3; }
+/* nvfp4's stochastically rounded operand (kern sqseed, prec.c a[6] under NWC_ACT_SR): the gradient, a data gradient's A (dY W^T),
+   a weight gradient's B (X^T dY); element (batch, row, k)'s uniform keyed by its flat index in [batch][R][K]. -1: none */
+static int gemm_sr(const kern *k)
+{
+    const char *e = getenv("NWC_GEMM_NV_SR");   /* (a or b: that operand, whatever its role - jit_test nv_sr_case) */
+    if (gemm_nv(k) && e && (*e == 'a' || *e == 'b')) return *e == 'b';
+    return !gemm_nv(k) || !k->sqseed ? -1 : k->grole == 1 ? 0 : k->grole == 2 ? 1 : -1;
+}
+static unsigned long long gemm_srseed(const kern *k) { return k->sqseed ? (unsigned long long)k->sqseed : 0x5eedull; }
 enum { GQA = 1024 };   /* (jit.c agrid the same) */   /* (the amax kernel's blocks an operand: 256 were latency bound, 2.5x mxfp4's pre-pass) */
 static int gemm_sbk(const kern *k) { return gemm_nv(k) ? 16 : 32; }   /* (k a scale) */
 static int gemm_kpb(const kern *k) { return gemm_f4p(k) ? 2 : 1; }   /* (k a code byte) */
@@ -3015,6 +3024,7 @@ static void emit_cu_gemm_pre(sbuf *b, const jprog *p, int ki, const char *name)
     sb(b, "    uint8_t *const q = (uint8_t *)(b%d + %lldll);\n", k->part - 1, (long long)gemm_qoff(p, k));
     sb(b, "    const int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x, bl = e >> 3, sub = e & 7, kb = bl %% %lld;\n", KB);
     sb(b, "    float x0 = 0.f, x1 = 0.f, x2 = 0.f, x3 = 0.f;\n    uint8_t *cd, *sc;\n");
+    if (gemm_sr(k) >= 0) sb(b, "    uint64_t qi = 0;\n");
     const int nv = gemm_nv(k);
     if (nv) {   /* (this operand's g from the amax kernel's maxima, a thread's one; block 0 keeps it for the epilogue) */
         sb(b, "    __shared__ uint32_t gw[8];\n    float g;\n    {\n        uint32_t* const qm = (uint32_t *)(q + %lldll);\n", (long long)gemm_qgo(k));
@@ -3047,7 +3057,10 @@ static void emit_cu_gemm_pre(sbuf *b, const jprog *p, int ki, const char *name)
                 sb(b, "        uint32_t w%d = 0;\n", jw);
                 for (int ii = 0; ii < 8; ii++) {
                     const int xi = jw * 8 + ii;
-                    sb(b, "        w%d |= g%d > 0.f ? (uint32_t)nwc_e2m1(nwc_q_e2m1(xv%d / g%d, 0.f, 0)) << %d : 0u;\n", jw, xi >= 16, xi, xi >= 16, 4 * ii);
+                    if (gemm_sr(k) == op)
+                        sb(b, "        w%d |= g%d > 0.f ? (uint32_t)nwc_e2m1(nwc_q_e2m1(xv%d / g%d, nwc_sr_u(%lluull, ((uint64_t)v0 * %lldull + (uint64_t)r) * %lldull + (uint64_t)kb2 * 32u + %du), 1)) << %d : 0u;\n",
+                           jw, xi >= 16, xi, xi >= 16, gemm_srseed(k), R, K, xi, 4 * ii);
+                    else sb(b, "        w%d |= g%d > 0.f ? (uint32_t)nwc_e2m1(nwc_q_e2m1(xv%d / g%d, 0.f, 0)) << %d : 0u;\n", jw, xi >= 16, xi, xi >= 16, 4 * ii);
                 }
             }
             sb(b, "        *(uint4 *)(q + %lldll + (v0 * %lld + r) * %lld + kb2 * 16) = make_uint4(w0, w1, w2, w3);\n        return;\n    }\n", c0, R, KPB);
@@ -3080,6 +3093,7 @@ static void emit_cu_gemm_pre(sbuf *b, const jprog *p, int ki, const char *name)
                    KPB, c0 + B * R * KPB, 2 * KB, RP);
         else sb(b, "        cd = r < %lld ? q + %lldll + (v0 * %lld + r) * %lld + kb * %d + sub * %d : 0, sc = q + %lldll + (v0 * %lld + kb) * %lld + r;\n", R, c0, R, KPB,
            pk ? 16 : 32, pk ? 2 : 4, c0 + B * R * KPB, KB, RP);
+        if (gemm_sr(k) == op) sb(b, "        qi = ((uint64_t)v0 * %lldull + (uint64_t)r) * %lldull + (uint64_t)kb * 32u + (uint64_t)sub * 4u;\n", R, K);
         sb(b, "        if (bl < %lldll && r < %lld) {\n", B * RP * KB, R);
         t5dir dd;
         const char *ev = getenv("NWC_GEMM_PRE_VEC");
@@ -3105,7 +3119,13 @@ static void emit_cu_gemm_pre(sbuf *b, const jprog *p, int ki, const char *name)
     if (nv) {   /* (a 16's 4 lanes; s = e4m3(amax / (6 g)), the values x / (s g) on e2m1) */
         sb(b, "    am = max(am, __shfl_xor_sync(0xffffffffu, am, 1)); am = max(am, __shfl_xor_sync(0xffffffffu, am, 2));\n");
         sb(b, "    const uint32_t sc8 = nwc_enc_e4m3(nwc_float(am) / (6.f * g));\n    const float sg = nwc_dec_e4m3(sc8) * g;\n");
-        sb(b, "    if (sg > 0.f) x0 = nwc_q_e2m1(x0 / sg, 0.f, 0), x1 = nwc_q_e2m1(x1 / sg, 0.f, 0), x2 = nwc_q_e2m1(x2 / sg, 0.f, 0), x3 = nwc_q_e2m1(x3 / sg, 0.f, 0);\n");
+        if (gemm_sr(k) >= 0) {
+            sb(b, "    const int sr = blockIdx.y == %d;\n", gemm_sr(k));
+            sb(b, "    if (sg > 0.f) {\n");
+            for (int i = 0; i < 4; i++)
+                sb(b, "        x%d = nwc_q_e2m1(x%d / sg, sr ? nwc_sr_u(%lluull, qi + %du) : 0.f, sr);\n", i, i, gemm_srseed(k), i);
+            sb(b, "    }\n");
+        } else sb(b, "    if (sg > 0.f) x0 = nwc_q_e2m1(x0 / sg, 0.f, 0), x1 = nwc_q_e2m1(x1 / sg, 0.f, 0), x2 = nwc_q_e2m1(x2 / sg, 0.f, 0), x3 = nwc_q_e2m1(x3 / sg, 0.f, 0);\n");
         sb(b, "    else x0 = x1 = x2 = x3 = 0.f;\n    if (sc && !(sub & 3)) *sc = (uint8_t)sc8;\n");
         sb(b, "    if (cd) *(uint16_t *)cd = (uint16_t)(nwc_e2m1(x0) | nwc_e2m1(x1) << 4 | nwc_e2m1(x2) << 8 | nwc_e2m1(x3) << 12);\n}\n");
         return;
