@@ -14,6 +14,7 @@
 #include <string.h>
 #include <cuda_runtime.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include "jit.h"
 
 static int64_t vram_set = -1;
@@ -1449,13 +1450,65 @@ void nwc_plan_xfer_on(jprog *p, int i, void **B, void *stream, jxstate *X)
             }
     }
 }
+/* A plan's pinned host memory (the offloaded buffers' room: megadv SSL on a 16 GB card, 21 GB): mapped here, its pages made by
+   threads at once, then registered with the driver - cudaMallocHost made them one at a time in the kernel, 8.2 s for 22.5 GB
+   on a vast 5060 Ti box (2.7 GB/s) and 3.2 s to free them at exit, before the first step could start. NWC_PIN_PAR=0: by
+   cudaMallocHost, as before (also the fallback where the driver refuses to register) */
+typedef struct { char *p; size_t n; } pin_part;
+static void *pin_touch(void *a)
+{
+    const pin_part *c = a;
+    for (size_t i = 0; i < c->n; i += 4096) c->p[i] = 0;
+    return nullptr;
+}
+static void *nwc_pin_alloc(size_t n, int *reg)
+{
+    void *h = nullptr;
+    *reg = 0;
+    const char *e = getenv("NWC_PIN_PAR");
+    if (!(e && !strcmp(e, "0")) && n >= ((size_t)64 << 20)) {
+        char *m = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m != MAP_FAILED) {
+            int t = nwc_cpus();
+            if (t > 16) t = 16;
+            if (t < 1) t = 1;
+            pthread_t th[16];
+            pin_part c[16];
+            const size_t per = (n / (size_t)t + 4095) & ~(size_t)4095;
+            int nt = 0;
+            for (int i = 0; i < t; i++) {
+                const size_t o = per * (size_t)i;
+                if (o >= n) break;
+                c[i] = (pin_part){m + o, o + per > n ? n - o : per};
+                if (pthread_create(&th[i], nullptr, pin_touch, &c[i])) pin_touch(&c[i]);
+                else nt = i + 1;
+            }
+            for (int i = 0; i < nt; i++) pthread_join(th[i], nullptr);
+            if (!cudaHostRegister(m, n, cudaHostRegisterDefault)) return *reg = 1, m;
+            cudaGetLastError();
+            munmap(m, n);
+        }
+    }
+    if (cudaMallocHost(&h, n)) return nullptr;
+    return h;
+}
+static void nwc_pin_free(void *h, size_t n, int reg)
+{
+    if (!reg) {
+        cudaFreeHost(h);
+        return;
+    }
+    cudaHostUnregister(h);
+    munmap(h, n);
+}
 static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X)
 {
     const int ov = p->backend == BK_GPU && stream;
     if (i >= p->nk || p->xfi[i] >= p->xfi[i + 1]) return;
     if (!X->xhost) {
         if (p->backend == BK_GPU) {
-            if (cudaMallocHost(&X->xhost, p->host_bytes ? p->host_bytes : 1)) nwc_fail("plan: %zu bytes of pinned host memory", p->host_bytes);
+            X->xhn = p->host_bytes ? p->host_bytes : 1;
+            if (!(X->xhost = nwc_pin_alloc(X->xhn, &X->xreg))) nwc_fail("plan: %zu bytes of pinned host memory", p->host_bytes);
         } else if (!(X->xhost = malloc(p->host_bytes ? p->host_bytes : 1))) nwc_fail("out of memory");
     }
     if (ov && !X->xev) {
@@ -1499,7 +1552,7 @@ static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X)
 void nwc_plan_xstate_free(const jprog *p, jxstate *X)
 {
     if (X->xhost) {
-        if (p->backend == BK_GPU) cudaFreeHost(X->xhost);
+        if (p->backend == BK_GPU) nwc_pin_free(X->xhost, X->xhn, X->xreg);
         else free(X->xhost);
     }
     if (X->xev) {
