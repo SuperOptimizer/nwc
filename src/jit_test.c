@@ -630,8 +630,8 @@ static int bf16sum_case(double tol)
     const int fd = mkstemp(sf);
     if (fd < 0 || write(fd, "* ....8\n", 8) != 8) return printf("  FAIL: temp file\n"), 1;
     close(fd);
-    char *gmx = getenv("NWC_GEMM_MX") ? strdup(getenv("NWC_GEMM_MX")) : nullptr;
-    unsetenv("NWC_GEMM_MX");
+    char *gmx = getenv("NWC_GEMM_MX") ? strdup(getenv("NWC_GEMM_MX")) : nullptr, *act = getenv("NWC_ACT") ? strdup(getenv("NWC_ACT")) : nullptr;
+    unsetenv("NWC_GEMM_MX"), unsetenv("NWC_ACT");   /* (NWC_ACT set is never NWC_PREC=auto: the sites' formats, not the mode's) */
     setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1);
     for (int pass = 0; pass < 3; pass++) {
         if (pass == 2) setenv("NWC_GEMM_BF16_STORE_SUM", "0", 1);
@@ -652,6 +652,7 @@ static int bf16sum_case(double tol)
     }
     unsetenv("NWC_GEMM_BF16_STORE_SUM"), unlink(sf), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_GEMM");
     if (gmx) setenv("NWC_GEMM_MX", gmx, 1), free(gmx);
+    if (act) setenv("NWC_ACT", act, 1), free(act);
     nwc_jit_reset();
     nwc_set_backend(BK_CPU);
     double err = 0, e2 = 0, mx = 0;
