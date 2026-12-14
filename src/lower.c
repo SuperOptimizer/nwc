@@ -2865,9 +2865,13 @@ static void find_gsplits(lw *L, int *mat, int nr, nt_node *const *roots)
    qkv and fc1 at 192^3, stored f32 for the backward. On by default (NWC_GEMM_BF16_STORE=0: off): winding 192^3 train stashes
    1.22 GB less (live peak 34.4 -> 33.2 GB on the RTX PRO 4500), the losses the same bits; its kernel time 6980 -> 6985 ms on
    the RTX 5060 Ti at mcc cc8e81e (own SASS's bf16-operand GEMMs ran 1.7-2.5x slower before microc's pxshared, now at par) */
+/* A block-scaled GEMM's reader takes it bf16 too (NWC_GEMM_BF16_STORE_MX=0: not): its pre-pass reads half the bytes (the K = 3456
+   operand of megadv's fc2, its SwiGLU product, 382 MB f32), at the cost of rounding twice (f32 -> bf16 -> e4m3 / e2m1: four or
+   more bits finer than the codes, a tie at most moved one code) */
 static int gemm_bf16_reader(const lw *L, const int *mat, const nt_node *t, int depth)
 {
-    const char *gx = getenv("NWC_GEMM_MX");
+    const char *gx = getenv("NWC_GEMM_MX"), *bm = getenv("NWC_GEMM_BF16_STORE_MX");
+    const int mxok = !(bm && !strcmp(bm, "0"));
     int nu = 0, ok = 1;
     for (int j = t->lix; ok && j < L->g.n; j++) {
         const nt_node *u = L->g.list[j];
@@ -2877,8 +2881,8 @@ static int gemm_bf16_reader(const lw *L, const int *mat, const nt_node *t, int d
             if (u->op == OP_RESHAPE || u->op == OP_PERMUTE)   /* (a view the GEMM's operand expression reads through) */
                 ok = depth < 4 && !mat[j] && L->slot[j] < 0 && gemm_bf16_reader(L, mat, u, depth + 1);
             else
-                ok = u->op == OP_MATMUL && u->dt == NT_F32 && !u->a[0] && !mm_tiny(u) && !(gx && *gx) &&
-                     !(u->a[4] > 0 && (u->a[5] == NWC_W_E4M3 || u->a[5] == NWC_W_DEF));
+                ok = u->op == OP_MATMUL && u->dt == NT_F32 && !u->a[0] && !mm_tiny(u) && (mxok || !(gx && *gx)) &&
+                     (mxok || !(u->a[4] > 0 && (u->a[5] == NWC_W_E4M3 || u->a[5] == NWC_W_DEF)));
         }
     }
     return ok && nu == L->g.users[t->lix - 1] && nu > 0;
