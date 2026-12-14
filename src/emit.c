@@ -2985,12 +2985,17 @@ static void emit_cu_gemm_amax(sbuf *b, const jprog *p, int ki, const char *name)
         const int root = op ? k->gbx : k->ga, rv = op ? 2 : 1;
         const long long R = op ? k->gn : k->gm, K = k->gk, T = (long long)k->gb * R * K;
         const int rows = pre_rows_lin(k, root, rv);
-        const char *it = T < (1ll << 31) - GQA * 256 ? "int" : "int64_t";   /* (32-bit index arithmetic where it fits: the divisions a multiply) */
-        sb(b, "    %sif (blockIdx.y == %d) {\n        for (%s e = blockIdx.x * 256 + threadIdx.x; e < %lld; e += %d) {\n", op ? "else " : "", op, it, T, GQA * 256);
-        if (rows) sb(b, "            const %s v%d = e %% %lld, v3 = e / %lld %% %lld, v0 = e / %lld;\n", it, rv, R, R, K, R * K);
-        else sb(b, "            const %s v3 = e %% %lld, v%d = e / %lld %% %lld, v0 = e / %lld;\n", it, K, rv, K, R, R * K);
-        emit_sub(b, k, root, 12);
-        sb(b, "            am = max(am, nwc_bits(nwc_mx_ftz(t%d)) & 0x7fffffffu);\n        }\n    }\n", root);
+        const char *it = T < (1ll << 31) - 4 * GQA * 256 ? "int" : "int64_t";   /* (32-bit index arithmetic where it fits: the divisions a multiply) */
+        /* (4 loads in flight a thread: one a trip was latency bound, 2.7x mxfp4's pre-pass) */
+        sb(b, "    %sif (blockIdx.y == %d) {\n        for (%s e0 = blockIdx.x * 256 + threadIdx.x; e0 < %lld; e0 += %d) {\n", op ? "else " : "", op, it, T, GQA * 256 * 4);
+        for (int u = 0; u < 4; u++) {
+            sb(b, "          {\n            const %s e = e0 + %d;\n            if (e < %lld) {\n", it, u * GQA * 256, T);
+            if (rows) sb(b, "            const %s v%d = e %% %lld, v3 = e / %lld %% %lld, v0 = e / %lld;\n", it, rv, R, R, K, R * K);
+            else sb(b, "            const %s v3 = e %% %lld, v%d = e / %lld %% %lld, v0 = e / %lld;\n", it, K, rv, K, R, R * K);
+            emit_sub(b, k, root, 12);
+            sb(b, "            am = max(am, nwc_bits(nwc_mx_ftz(t%d)) & 0x7fffffffu);\n            }\n          }\n", root);
+        }
+        sb(b, "        }\n    }\n");
     }
     sb(b, "    for (int o = 16; o; o >>= 1) am = max(am, __shfl_xor_sync(0xffffffffu, am, o));\n");
     sb(b, "    if ((threadIdx.x & 31) == 0) wm[threadIdx.x >> 5] = am;\n    __syncthreads();\n");
