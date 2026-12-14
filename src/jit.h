@@ -225,7 +225,7 @@ typedef struct glaunch {
 /* plan.c: a copy between the arena and host memory before kernel `at` (dir 0 down, 1 up) */
 /* the transfers' state on one device: NWC_MEM_OVERLAP's copy streams (downloads, uploads: both directions at once), each
    transfer's start and done events, and the host memory they go to (pinned) */
-typedef struct { void *xcs[2], **xev, *xhost; } jxstate;
+typedef struct { void *xcs[2], **xev, *xhost; size_t xhn; int xreg; } jxstate;   /* (xreg: xhost mapped here and registered, nwc_pin_alloc) */
 typedef struct { int at, dir, slot; size_t hoff, bytes; int join; } jxfer;   /* join >= 0 (NWC_MEM_OVERLAP): on the copy stream, the
                                                                              kernels waiting for it before kernel `join` (nk: the step's end) */
 typedef struct jprog {
