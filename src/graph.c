@@ -721,12 +721,73 @@ static nt drop_axes(nt t, unsigned axes)
         if (!(axes >> i & 1)) s[r++] = t->shape[i];
     return nt_reshape(t, r, s);
 }
+/* sums made linear (NWC_SUM_LIN=1): a sum over axes of terms added up, some of them a product with a factor constant along those
+   axes (an expand of a computed statistic: a mean, an rstd, another sum), is the factors times the sums of the rest. A norm's
+   backward as autodiff writes it sums dL/dc = A g + B c, B itself a sum of g c: each sum waits on the one before, a pass over the
+   volume each (megadv's GroupNorm backward: 5 reductions and a map reading the same two 192^3 tensors). Split, the sums read
+   only g and c, none waits on another, and the lowering adds them up in one pass. Sums of f32 only */
+static nt reduce(nwc_op op, nt x, unsigned axes, int keepdim);
+static int sum_inv(const nt_node *f, unsigned axes)
+{
+    if (f->op != OP_EXPAND || f->in[0]->rank != f->rank) return 0;
+    for (int i = 0; i < f->rank; i++)
+        if (axes >> i & 1 && f->in[0]->shape[i] != 1) return 0;
+    return 1;
+}
+static int sum_gain(const nt_node *x, unsigned axes, int d)
+{
+    if (d > 8) return 0;
+    switch (x->op) {
+    case OP_ADD: case OP_SUB: return sum_gain(x->in[0], axes, d + 1) || sum_gain(x->in[1], axes, d + 1);
+    case OP_NEG: return sum_gain(x->in[0], axes, d + 1);
+    case OP_MUL:
+        for (int k = 0; k < 2; k++)
+            if (sum_inv(x->in[k], axes) && x->in[k]->in[0]->nin > 0) return 1;
+        return 0;
+    default: return 0;
+    }
+}
+static nt sum_split(nt x, unsigned axes, int d)
+{
+    if (d <= 8 && x->dt == NT_F32 && sum_gain(x, axes, d)) {
+        switch (x->op) {
+        case OP_ADD: return nt_add(sum_split(x->in[0], axes, d + 1), sum_split(x->in[1], axes, d + 1));
+        case OP_SUB: return nt_sub(sum_split(x->in[0], axes, d + 1), sum_split(x->in[1], axes, d + 1));
+        case OP_NEG: return nt_neg(sum_split(x->in[0], axes, d + 1));
+        case OP_MUL:
+            for (int k = 0; k < 2; k++)
+                if (sum_inv(x->in[k], axes)) return nt_mul(x->in[k]->in[0], sum_split(x->in[1 - k], axes, d + 1));
+            break;
+        default: break;
+        }
+    }
+    if (sum_inv(x, axes) && x->dt == NT_F32) {   /* (a constant term: the count of its copies) */
+        double n = 1;
+        for (int i = 0; i < x->rank; i++)
+            if (axes >> i & 1) n *= (double)x->shape[i];
+        return nt_muls(x->in[0], n);
+    }
+    int64_t s[NT_MAXDIM];
+    for (int i = 0; i < x->rank; i++) s[i] = axes >> i & 1 ? 1 : x->shape[i];
+    nt_node *t = nwc_node(OP_SUM, x->dt, x->rank, s, 1, &x);
+    t->a[0] = axes;
+    return t;
+}
+static int sum_lin(void)
+{
+    const char *e = getenv("NWC_SUM_LIN");
+    return e && strcmp(e, "0");
+}
 static nt reduce(nwc_op op, nt x, unsigned axes, int keepdim)
 {
     if (x->rank < 32) axes &= (1u << x->rank) - 1;
     int64_t s[NT_MAXDIM];
     for (int i = 0; i < x->rank; i++) s[i] = axes >> i & 1 ? 1 : x->shape[i];
     nt_node *t = x;
+    if (axes && op == OP_SUM && x->dt == NT_F32 && sum_lin() && sum_gain(x, axes, 0)) {
+        t = sum_split(x, axes, 0);
+        return keepdim ? t : drop_axes(t, axes);
+    }
     if (axes) {
         if (op == OP_SUM && x->dt == NT_U8) x = nt_cast(x, NT_I32);
         t = nwc_node(op, x->dt, x->rank, s, 1, &x);
