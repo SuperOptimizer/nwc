@@ -95,8 +95,39 @@ rentkill() {   # NAME: its rent subshell stopped, deploy.sh's vast.py with it (t
     pkill -TERM -P "$rp" 2>/dev/null; kill -TERM "$rp" 2>/dev/null; return 0
 }
 podsdown() {
-    for n in $AUTOPODS; do sh "$PODS/terminate.sh" "$n" > /dev/null 2>&1 && echo "intgate: pod $n terminated"; done
+    # (not the pods this run gave to the warm pool: another gate may have claimed them)
+    for n in $AUTOPODS; do [ -e "$RT/released-$n" ] && continue; sh "$PODS/terminate.sh" "$n" > /dev/null 2>&1 && echo "intgate: pod $n terminated"; done
     AUTOPODS=
+}
+# ---- the warm pool (PODS/warm/NAME): a gate pod whose every job passed is kept GATE_WARM_S (600) s for the next gate instead of
+# terminated - gates ran back to back all night, each renting three fresh pods that compiled every kernel cold, fetched the
+# refs and built mcc, 5% GPU-busy (2026-12-14). Kept between gates: /root/cache (kernels keyed by text and mcc) and /root/refs;
+# each gate has its own work directory (rdir), nothing of an earlier one is read. Never pooled: a pod lost, with a failed job
+# or a failed prep, a big pod; retired (terminated) after GATE_WARM_N (6) gates or under 20 GB free. Normal and nvrm (-V)
+# gates share it: only a job's driver choice differs ----
+WARMS=${GATE_WARM_S:-600} WARMN=${GATE_WARM_N:-6}
+warmclaim() {   # -> a pooled pod's name, checked clean and claimed (atomic mv); none: nothing printed
+    [ "$WARMS" -gt 0 ] && [ -d "$PODS/warm" ] || return 0
+    for f in "$PODS"/warm/*; do
+        [ -f "$f" ] || continue; w=${f##*/}
+        mv "$f" "$RT/claim-$w" 2>/dev/null || continue   # (another gate's, or the reaper's, first)
+        # (clean: no process of an earlier job left, the GPU's memory near 0; its preflight is the gate's prep, as for any pod)
+        c=$(sh "$PODS/$w/ssh" 'n=$(ps -eo comm= | grep -vcE "^(ps|sh|bash|dash|sshd|dropbear|grep|init|tini|start-container|wc)$"); m=$( { mcuda-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null || nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null; } | sort -n | tail -1); echo "procs=$n mem=${m:-x}"; [ "$n" -le 2 ] && [ -n "$m" ] && [ "$m" -lt 1000 ] && echo CLEAN' 2>/dev/null)
+        case $c in *CLEAN) echo "$w"; return 0 ;; esac
+        echo "intgate: warm pod $w not clean (${c:-no ssh}): terminated" >&2
+        sh "$PODS/terminate.sh" "$w" > /dev/null 2>&1
+    done
+}
+warmrelease() {   # NAME: into the warm pool, with a reaper that terminates it unclaimed after WARMS s; or retired
+    [ "$WARMS" -gt 0 ] || return 1
+    g=$(( $(cat "$PODS/$1/gates" 2>/dev/null || echo 0) + 1 )); echo "$g" > "$PODS/$1/gates"
+    fr=$(rsh "pod:$1" "df -Pk /root | awk 'NR == 2 { print int(\$4 / 1048576) }'" 2>/dev/null)
+    if [ "$g" -ge "$WARMN" ] || [ "${fr:-0}" -lt 20 ]; then echo "intgate: pod $1 retired ($g gates, ${fr:-?} GB free)"; return 1; fi
+    # (the reaper takes only its own release - a token in the file: an earlier release's reaper does not end a later one early)
+    tk=$(date +%s)-$$-$g
+    mkdir -p "$PODS/warm" && echo "$tk" > "$PODS/warm/$1" && : > "$RT/released-$1" || return 1
+    setsid sh -c "sleep $WARMS; [ \"\$(cat '$PODS/warm/$1' 2>/dev/null)\" = '$tk' ] && mv '$PODS/warm/$1' '$PODS/warm/.reaped-$1' 2>/dev/null && sh '$PODS/terminate.sh' '$1' > /dev/null 2>&1" > /dev/null 2>&1 < /dev/null &
+    echo "intgate: pod $1 to the warm pool for the next gate ($WARMS s; $g gates, $fr GB free)"
 }
 collect1() {   # HOST: a remote host's new kernels - a pod's to HF, from the pod - into $WORK/cache, once (at the gate's end, or
     # when a pod is released early: its slots done). $WORK/cache becomes the warm cache only for a passing run
@@ -125,6 +156,7 @@ podusage1() {   # NAME: a pod this gate rented - its rate, time up, traffic - a 
     rate=$(sed -n 's/.*"rate": *\([0-9.]*\).*/\1/p' "$cj" 2>/dev/null) t=$(sed -n 's/.*"t": *\([0-9]*\).*/\1/p' "$cj" 2>/dev/null)
     [ -n "$rate" ] || rate=$(awk -F'|' -v n="$n" '$1 == n { print $2 }' "$WORK/podrates.$n" 2>/dev/null)
     [ -n "$t" ] || t=$(awk -F'|' -v n="$n" '$1 == n { print $3 }' "$WORK/podrates.$n" 2>/dev/null)
+    [ -s "$RT/$n.claimed" ] && t=$(cat "$RT/$n.claimed")   # (a warm pod: this gate's share from its claim)
     b=$(rsh "pod:$n" "awk 'NR > 2 && \$1 != \"lo:\" { sub(/.*:/, \"\"); split(\$0, f, \" \"); r += f[1]; x += f[9] } END { print r, x }' /proc/net/dev" 2>/dev/null)
     now=$(date +%s)
     echo "$n ${rate:-0} $((now - ${t:-$now})) ${b:-0 0}" | awk '{ printf "%s %.3f %d %.2f %.2f %.4f\n", $1, $2, $3, $4 / 1e9, $5 / 1e9, $2 * $3 / 3600 }' >> "$WORK/podusage"
@@ -185,6 +217,14 @@ case " $HOSTS " in *" pod:auto"*)
         case $h in pod:auto|pod:auto=*) ;; *) continue ;; esac
         k=$((k + 1)) n=gate$$-$k t=${h#pod:auto}
         [ $DRY = 1 ] && continue
+        # (a pooled pod first, for an ordinary pod:auto: up already - its rent wait and boot 0)
+        if [ -z "$t" ] && w=$(warmclaim) && [ -n "$w" ]; then
+            n=$w now=$(date +%s); echo "$n" > "$RT/k.$k"; echo "$now" > "$RT/$n.claimed"; : > "$RT/$n.poolable"
+            rate=$(sed -n 's/.*"rate": *\([0-9.]*\).*/\1/p' "$PODS/$n/create.json" 2>/dev/null)
+            AUTOPODS="$AUTOPODS $n"; echo "$n|${rate:-0}|$now|$n|$now|$now|$now" > "$RT/$n.ok"
+            echo "intgate: warm pod $n claimed (\$${rate:-?}/h)"; continue
+        fi
+        echo "$n" > "$RT/k.$k"; [ -z "$t" ] && : > "$RT/$n.poolable"
         AUTOPODS="$AUTOPODS $n"
         # (15 s apart: a pod's instance listed before the next one picks, so two do not take one machine's - or one offer)
         ( sleep $(( (k - 1) * 15 ))
@@ -212,6 +252,7 @@ case " $HOSTS " in *" pod:auto"*)
         case $h in pod:auto|pod:auto=*) ;; *) hs="$hs $h"; continue ;; esac
         k=$((k + 1)) n=gate$$-$k ok=0
         if [ $DRY = 1 ]; then hs="$hs pod:$n"; continue; fi
+        n=$(cat "$RT/k.$k" 2>/dev/null || echo "$n")
         if [ -s "$RT/$n.ok" ]; then
             ok=1; IFS='|' read -r r1 r2 r3 b1 b2 b3 b4 < "$RT/$n.ok"; unset IFS
             PODRATES="$PODRATES $r1|$r2|$r3" PODBOOT="$PODBOOT $b1|$b2|$b3|$b4"
@@ -336,7 +377,9 @@ costs() {
 kind() { case $1 in gpu[0-9]*) echo local ;; cpu) echo local ;; pod:*) echo pod ;; ssh:*) echo ssh ;; *) echo bad ;; esac; }
 for h in $HOSTS; do [ "$(kind "$h")" != bad ] || { echo "intgate: unknown host $h" >&2; exit 2; }; done
 hascpu=0; for h in $HOSTS; do [ "$h" = cpu ] && hascpu=1; done
-rdir() { h=${1%@*}; case $h in pod:*) echo /root/intgate ;; ssh:*:*) echo "${h#ssh:*:}" ;; ssh:*) echo /tmp/intgate ;; esac; }
+# (a pod's: a fresh directory per gate, /root/intgate-RUNID - a pod kept in the warm pool runs several gates, none sees another's
+# checkout or outputs - its cache a link to the pod's one /root/cache, the kernels keyed by their text and the mcc)
+rdir() { h=${1%@*}; case $h in pod:*) echo "/root/intgate-$RUNID" ;; ssh:*:*) echo "${h#ssh:*:}" ;; ssh:*) echo /tmp/intgate ;; esac; }
 rhost() { h=${1%@*}; h=${h#ssh:}; echo "${h%%:*}"; }
 rsh() {   # HOST CMD: CMD on a remote host
     rs_h=$1; shift
@@ -526,6 +569,8 @@ rprep() {
         echo "intgate: $h: freed the lock of run $o (gone)"
     fi
     if [ "$(kind "$h")" = pod ]; then
+        # (its own work directory this gate, the pod's cache linked in)
+        rsh "$h" "mkdir -p /root/cache $d && ln -sfn /root/cache $d/cache" || { echo "intgate: $h: ssh failed making $d" >&2; return 1; }
         # a pod fetches the commit from GitHub (nothing goes up from here): a commit not pushed fails here, loudly
         # (ssh's own failure, 255, is the pod's: a pod that dropped its connection was reported as "is it pushed?" while
         # gateq had pushed the commit, 2026-12-11; git's last line goes with a real fetch failure)
@@ -666,7 +711,10 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
     case "$h" in pod:*) case " $AUTOPODS " in *" ${h#pod:} "*)
         [ -f "$WORK/lost-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)" ] || collect1 "$h"
         podusage1 "${h#pod:}"
-        sh "$PODS/terminate.sh" "${h#pod:}" > /dev/null 2>&1 && echo "intgate: pod ${h#pod:} terminated (its jobs done)" ;; esac ;; esac
+        # (pooled for the next gate only when it was not lost and every job it ran passed: nothing of a failure carried on)
+        if [ -e "$RT/${h#pod:}.poolable" ] && [ ! -f "$WORK/lost-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)" ] &&
+           ! awk -F'|' -v h="$h" '$2 == h && $3 != "OK" { f = 1 } END { exit !f }' "$WORK/results" && warmrelease "${h#pod:}"; then :
+        else sh "$PODS/terminate.sh" "${h#pod:}" > /dev/null 2>&1 && echo "intgate: pod ${h#pod:} terminated (its jobs done)"; fi ;; esac ;; esac
 }
 accrefs() {   # POD: the winding references on it, before its first acc job (REFS_HF's zstd files and the public checkpoint,
     # kept on the instance); this pod is then the gate's acc pod. The token over ssh's stdin into a 600 header file, deleted after

@@ -16,7 +16,7 @@ mega-b); jobs of 5 GB or more leave out hosts under VAST_MIN_DOWN Mbit/s (200).
 Filters (env overrides): verified, reliability2 >= VAST_REL (0.95), inet up and down <= VAST_NET_TB ($10/TB: $3 left out every 5060 Ti at 64 GB RAM, 2026-12-14; the ranking costs the traffic), storage
 <= VAST_STORAGE ($/GB/month, 0.30), GPU RAM >= VAST_GPU_GB (15.5), CPU cores >= VAST_CPUS (8), RAM >= VAST_RAM_GB (30),
 disk >= VAST_DISK (100 GB), sm_120 first (compute_cap 1200; VAST_CC=any for every Blackwell/Ada/Ampere card), driver
-CUDA >= VAST_CUDA (13.1: mcc emits PTX 9.1, a CUDA 13.0 driver - 580.x - cannot load it for the ptxas ref, 2026-12-14). The key is ~/vastai (never printed). Image: VAST_IMAGE, default the pod image deploy.sh names (mcc rootfs).
+CUDA >= VAST_CUDA (12.8; 13.1 for a day: mcc wrote PTX 9.1, which a CUDA 13.0 driver could not load for the ptxas ref, until mcc 6d0932d wrote 9.0 again, 2026-12-14). The key is ~/vastai (never printed). Image: VAST_IMAGE, default the pod image deploy.sh names (mcc rootfs).
 Entry point: runtype "args" keeps the image's own (start-container: dropbear on 22 with PUBLIC_KEY); vast's "ssh" runtype
 replaces it with its own sshd setup, which our FROM-scratch image does not have (ssh refused, 2026-12-11). Port 22 is
 published with the "-p 22:22" env entry and reached at the instance's public address and mapped port.
@@ -52,7 +52,7 @@ def search(bid=True, n=400):
          "inet_down_cost": {"lte": env("VAST_NET_TB", 10.0) / 1000}, "inet_up_cost": {"lte": env("VAST_NET_TB", 10.0) / 1000},
          "gpu_ram": {"gte": env("VAST_GPU_GB", 15.5) * 1024}, "cpu_cores_effective": {"gte": env("VAST_CPUS", 8)},
          "cpu_ram": {"gte": env("VAST_RAM_GB", 30) * 1024}, "disk_space": {"gte": env("VAST_DISK", 100)},
-         "cuda_max_good": {"gte": env("VAST_CUDA", 13.1)}, "type": "bid" if bid else "on-demand",
+         "cuda_max_good": {"gte": env("VAST_CUDA", 12.8)}, "type": "bid" if bid else "on-demand",
          "order": [["dph_total", "asc"]], "limit": n}
     cc = os.environ.get("VAST_CC", "1200")
     if cc != "any": q["compute_cap"] = {"eq": int(cc)}
