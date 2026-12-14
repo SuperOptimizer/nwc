@@ -2,7 +2,8 @@
    alone - the precision formats' throughput at a net's real shapes (NWC_ACT=bf16 / fp8 / mx4 under NWC_GEMM=bf16; run with
    NWC_PROFILE=min for each kernel's time and its floor).
    build/examples/gemmbench M K N   (min wall ms of 10 steps after 2 warm-ups; TFLOP/s counts 3 x 2MKN: the forward and
-   both gradients). GEMMBENCH_FWD=1: the forward only (2MKN). */
+   both gradients). GEMMBENCH_FWD=1: the forward only (2MKN). GEMMBENCH_SILU=1: x through a SiLU first, so the GEMMs read a
+   tensor a map writes (stored bf16 when only GEMMs read it, as a net's normed or gated activations are). */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,7 +21,7 @@ int main(int argc, char **argv)
 {
     if (argc < 4) return fprintf(stderr, "usage: gemmbench M K N\n"), 2;
     const int64_t M = atoll(argv[1]), K = atoll(argv[2]), N = atoll(argv[3]);
-    const int fwd = getenv("GEMMBENCH_FWD") && atoi(getenv("GEMMBENCH_FWD"));
+    const int fwd = getenv("GEMMBENCH_FWD") && atoi(getenv("GEMMBENCH_FWD")), act = getenv("GEMMBENCH_SILU") && atoi(getenv("GEMMBENCH_SILU"));
     nt X = nt_param("x", 2, (int64_t[]){M, K}), W = nt_param("w", 2, (int64_t[]){K, N}), U = nt_param("u", 2, (int64_t[]){M, N});
     nt GX = nt_param("gx", 2, (int64_t[]){M, K}), GW = nt_param("gw", 2, (int64_t[]){K, N}), Y = nt_param("y", 2, (int64_t[]){M, N});
     nt_init_uniform(X, -1, 1, 1), nt_init_uniform(W, -0.05, 0.05, 2), nt_init_uniform(U, -1, 1, 3);
@@ -28,7 +29,7 @@ int main(int argc, char **argv)
     for (int it = 0; it < 12; it++) {
         const double t0 = now();
         nt_step_begin();
-        nt y = nt_matmul(X, W);
+        nt y = nt_matmul(act ? nt_silu(X) : X, W);
         if (fwd) nt_assign(Y, y);
         else {
             nt g[2];

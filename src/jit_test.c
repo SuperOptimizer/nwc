@@ -520,12 +520,15 @@ static int test_jit_tensorcore(void)
     if (nwc_gpu_has(GPU_MXMMA)) {   /* the e4m3 block-scaled GEMM (NWC_GEMM_MX=8): 3 mantissa bits, 2^-4 an operand */
         setenv("NWC_GEMM_MX", "8", 1);
         r |= tc_case("bf16", 1.3e-1) | fold_case("mx8", 1.3e-1);
+        r |= cpa_cand_case(1.3e-1);   /* (stored bf16 A: rounded in the ring itself, emit.c gemm_ra; every schedule, the ring's tiles too) */
         setenv("NWC_GEMM_MX", "4", 1);   /* e2m1: 1 mantissa bit */
         r |= tc_case("bf16", 5e-1);
         setenv("NWC_GEMM_MX", "x", 1);   /* the mixed choices: A e4m3, B e2m1; A e5m2 (2 mantissa bits), B e4m3 */
         r |= tc_case("bf16", 5e-1);
         setenv("NWC_GEMM_MX", "e", 1);
-        r |= tc_case("bf16", 2.5e-1);
+        r |= tc_case("bf16", 2.5e-1) | cpa_cand_case(2.5e-1);
+        setenv("NWC_GEMM_MX", "4", 1);   /* (packed e2m1: the pre-pass rounds A too) */
+        r |= cpa_cand_case(5e-1);
         unsetenv("NWC_GEMM_MX");
     }
     if (nwc_gpu_has(GPU_TC5)) {   /* sm_100a / sm_103a: the bf16 GEMMs on tcgen05 alone */
