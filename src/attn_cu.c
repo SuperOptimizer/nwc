@@ -624,11 +624,7 @@ static void emit_fwd(sbuf *b, const jprog *p, int ki, const aplan *c)
         stager(b, k, k->at[2], "vs", c->VS, c->Dvp, c->Dv, "j0", c->Sk, "v2", "v4", 8, 64, NT);
         sb(b, "        __syncthreads();\n");
     }
-    /* (NWC_ATTN_XP: dev ablations for timing only, results wrong: 1 no exp, 2 no softmax, 4 no PV mma, 8 no QK mma) */
-    const int xp = getenv("NWC_ATTN_XP") ? atoi(getenv("NWC_ATTN_XP")) : 0;
-    if (xp & 8) for (int n = 0; n < 8; n++) sb(b, "        float s%d_0 = (float)(qf0_0 & %d), s%d_1 = 0.f, s%d_2 = (float)(qf1_1 & %d), s%d_3 = 0.f;\n", n, n + 1, n, n, n + 2, n);
-    else s_tile(b, "s", "qf", "ka", c->KS, c->Dp);
-    if (!(xp & 2)) {
+    s_tile(b, "s", "qf", "ka", c->KS, c->Dp);
     s_mask(b, k, c, "i0 + w * 16", "j0", 0);
     sb(b, "        float x0 = s0_0, x1 = s0_2;\n");
     for (int n = 0; n < 8; n++) sb(b, "        x0 = fmaxf(x0, fmaxf(s%d_0, s%d_1)), x1 = fmaxf(x1, fmaxf(s%d_2, s%d_3));\n", n, n, n, n);
@@ -638,8 +634,6 @@ static void emit_fwd(sbuf *b, const jprog *p, int ki, const aplan *c)
     sb(b, "        const float z0 = x0 > -1e29f ? x0 : 0.f, z1 = x1 > -1e29f ? x1 : 0.f, c0 = fa_ex2(m0 - z0), c1 = fa_ex2(m1 - z1);\n");
     sb(b, "        m0 = x0, m1 = x1, l0 *= c0, l1 *= c1;\n");
     for (int n = 0; n < 8; n++) {
-        if (xp & 1) sb(b, "        s%d_0 = (s%d_0 - z0), s%d_1 = (s%d_1 - z0), s%d_2 = (s%d_2 - z1), s%d_3 = (s%d_3 - z1);\n", n, n, n, n, n, n, n, n);
-        else
         sb(b, "        s%d_0 = fa_ex2(s%d_0 - z0), s%d_1 = fa_ex2(s%d_1 - z0), s%d_2 = fa_ex2(s%d_2 - z1), s%d_3 = fa_ex2(s%d_3 - z1);\n", n, n, n, n, n, n, n,
            n);
         sb(b, "        l0 += s%d_0 + s%d_1, l1 += s%d_2 + s%d_3;\n", n, n, n, n);
@@ -647,10 +641,8 @@ static void emit_fwd(sbuf *b, const jprog *p, int ki, const aplan *c)
     /* (always: rescaling only when a row's max rose somewhere in the warp, __any_sync, cost more than the multiplies it saved:
        winding's 13829^2 d48 b10 4.49 -> 4.76 ms, RTX PRO 4500) */
     for (int n = 0; n < NO; n++) sb(b, "        o%d_0 *= c0, o%d_1 *= c0, o%d_2 *= c1, o%d_3 *= c1;\n", n, n, n, n);
-    } else sb(b, "        l0 += s0_0, l1 += s0_2;\n");
     s_to_a(b, "s", "pa");
-    if (xp & 4) for (int n = 0; n < NO; n++) sb(b, "        o%d_0 += __uint_as_float(pa%d_0 ^ pa%d_1), o%d_1 += __uint_as_float(pa%d_2 ^ pa%d_3);\n", n, n % 4, (n + 1) % 4, n, (n + 2) % 4, (n + 3) % 4);
-    else pv_tile(b, "o", "pa", "va", c->VS, NO);
+    pv_tile(b, "o", "pa", "va", c->VS, NO);
     sb(b, "    }\n");
     sb(b, "    l0 += __shfl_xor_sync(0xffffffffu, l0, 1), l1 += __shfl_xor_sync(0xffffffffu, l1, 1);\n");
     sb(b, "    l0 += __shfl_xor_sync(0xffffffffu, l0, 2), l1 += __shfl_xor_sync(0xffffffffu, l1, 2);\n");
@@ -905,7 +897,7 @@ static void emit_bwd(sbuf *b, const jprog *p, int ki, const aplan *c)
     s_tile(b, "s", "kf", "qa", c->QS, c->Dp);
     s_mask(b, k, c, "j0 + w * 16", "i0", 1);
     for (int n = 0; n < 8; n++)
-        for (int e = 0; e < 4; e++) sb(b, getenv("NWC_ATTN_XPB") && atoi(getenv("NWC_ATTN_XPB")) & 4 ? "        s%d_%d = (s%d_%d - lse2[%d + 2 * t]);\n" : "        s%d_%d = fa_ex2(s%d_%d - lse2[%d + 2 * t]);\n", n, e, n, e, n * 8 + (e & 1));
+        for (int e = 0; e < 4; e++) sb(b, "        s%d_%d = fa_ex2(s%d_%d - lse2[%d + 2 * t]);\n", n, e, n, e, n * 8 + (e & 1));
     s_to_a(b, "s", "pa");
     pv_tile(b, "dv", "pa", "ga", c->VS, NO);
     s_tile(b, "dp", "vf", "ga", c->VS, c->Dvp);
@@ -958,7 +950,7 @@ static void emit_bwd2(sbuf *b, const jprog *p, int ki, const aplan *c)
     s_tile(b, "s", "kf", "qa", c->QS, c->Dp);
     s_mask(b, k, c, "j0 + w * 16", "i0", 1);
     for (int n = 0; n < 8; n++)
-        for (int e = 0; e < 4; e++) sb(b, getenv("NWC_ATTN_XPB") && atoi(getenv("NWC_ATTN_XPB")) & 4 ? "        s%d_%d = (s%d_%d - lse2[%d + 2 * t]);\n" : "        s%d_%d = fa_ex2(s%d_%d - lse2[%d + 2 * t]);\n", n, e, n, e, n * 8 + (e & 1));
+        for (int e = 0; e < 4; e++) sb(b, "        s%d_%d = fa_ex2(s%d_%d - lse2[%d + 2 * t]);\n", n, e, n, e, n * 8 + (e & 1));
     s_to_a(b, "s", "pa");
     pv_tile(b, "dv", "pa", "ga", c->VS, NO);
     s_tile(b, "dp", "vf", "ga", c->VS, c->Dvp);
@@ -1273,8 +1265,10 @@ static void emit_fwd8b(sbuf *b, const jprog *p, int ki, const aplan *c)
     sb(b, "        const uint32_t ka = rb_ + (uint32_t)sl_ * %zuu, va = ka + %zuu;\n", SB, sv);
     sb(b, "        const uint8_t *const ksc = qs + %zu + (size_t)sl_ * %zu, *const vsc = qs + %zu + (size_t)sl_ * %zu;\n        if (++sl_ == %d) sl_ = 0;\n", QB + sk, SB,
        QB + svs, SB, NS);
+    const int xp = getenv("NWC_ATTN_XP") ? atoi(getenv("NWC_ATTN_XP")) : 0;   /* (TEMP dev ablations) */
     for (int n = 0; n < 8; n++) sb(b, "        float s%d_0 = 0.f, s%d_1 = 0.f, s%d_2 = 0.f, s%d_3 = 0.f;\n", n, n, n, n);
-    for (int kc = 0; kc < KC; kc++)
+    if (xp & 8) for (int n = 0; n < 8; n++) sb(b, "        s%d_0 = (float)(qf0_0 & %d) + ksc[%d], s%d_2 = (float)(qf1_1 & %d);\n", n, n + 1, n, n, n + 2);
+    for (int kc = 0; kc < KC && !(xp & 8); kc++)
         for (int n = 0; n < 8; n += 2) {
             sb(b, "        { uint32_t b0, b1 = 0u, b2, b3 = 0u;\n");
             sb(b, "          const uint32_t kb0 = ksc[(%d + g) * %d + %d], kb1 = ksc[(%d + g) * %d + %d];\n", n * 8, KC, kc, n * 8 + 8, KC, kc);
@@ -1302,6 +1296,7 @@ static void emit_fwd8b(sbuf *b, const jprog *p, int ki, const aplan *c)
             sb(b, "                } else x = -1e30f;\n                s%d_%d = x;\n            }\n", n, e);
         }
     sb(b, "        }\n");
+    if (xp & 2) sb(b, "        const float c0 = 1.f, c1 = 1.f; l0 += s0_0, l1 += s1_0;\n"); else {
     sb(b, "        float x0 = s0_0, x1 = s0_2;\n");
     for (int n = 0; n < 8; n++) sb(b, "        x0 = fmaxf(x0, fmaxf(s%d_0, s%d_1)), x1 = fmaxf(x1, fmaxf(s%d_2, s%d_3));\n", n, n, n, n);
     sb(b, "        x0 = fmaxf(x0, __shfl_xor_sync(0xffffffffu, x0, 1)), x1 = fmaxf(x1, __shfl_xor_sync(0xffffffffu, x1, 1));\n");
@@ -1312,9 +1307,10 @@ static void emit_fwd8b(sbuf *b, const jprog *p, int ki, const aplan *c)
     sb(b, "        const float c0 = fa_ex2(fmaf(m0, %af, -z0)), c1 = fa_ex2(fmaf(m1, %af, -z1)), y0 = z0 - 8.f, y1 = z1 - 8.f;\n", sc2, sc2);
     sb(b, "        m0 = x0, m1 = x1, l0 *= c0, l1 *= c1;\n");
     for (int n = 0; n < 8; n++) {
-        sb(b, "        s%d_0 = fa_ex2(fmaf(s%d_0, %af, -y0)), s%d_1 = fa_ex2(fmaf(s%d_1, %af, -y0)), s%d_2 = fa_ex2(fmaf(s%d_2, %af, -y1)), s%d_3 = fa_ex2(fmaf(s%d_3, %af, -y1));\n",
+        sb(b, xp & 1 ? "        s%d_0 = (fmaf(s%d_0, %af, -y0)), s%d_1 = (fmaf(s%d_1, %af, -y0)), s%d_2 = (fmaf(s%d_2, %af, -y1)), s%d_3 = (fmaf(s%d_3, %af, -y1));\n" : "        s%d_0 = fa_ex2(fmaf(s%d_0, %af, -y0)), s%d_1 = fa_ex2(fmaf(s%d_1, %af, -y0)), s%d_2 = fa_ex2(fmaf(s%d_2, %af, -y1)), s%d_3 = fa_ex2(fmaf(s%d_3, %af, -y1));\n",
            n, n, sc2, n, n, sc2, n, n, sc2, n, n, sc2);
         sb(b, "        l0 += s%d_0 + s%d_1, l1 += s%d_2 + s%d_3;\n", n, n, n, n);
+    }
     }
     for (int n = 0; n < NO; n++) sb(b, "        o%d_0 *= c0, o%d_1 *= c0, o%d_2 *= c1, o%d_3 *= c1;\n", n, n, n, n);
     for (int kk = 0; kk < 2; kk++) {
@@ -1323,6 +1319,7 @@ static void emit_fwd8b(sbuf *b, const jprog *p, int ki, const aplan *c)
         sb(b, "          const uint32_t pa1 = fa_e4(s%d_2, s%d_3) | fa_e4(s%d_2, s%d_3) << 16;\n", a, a, a + 1, a + 1);
         sb(b, "          const uint32_t pa2 = fa_e4(s%d_0, s%d_1) | fa_e4(s%d_0, s%d_1) << 16;\n", a + 2, a + 2, a + 3, a + 3);
         sb(b, "          const uint32_t pa3 = fa_e4(s%d_2, s%d_3) | fa_e4(s%d_2, s%d_3) << 16;\n", a + 2, a + 2, a + 3, a + 3);
+        if (xp & 4) { for (int n = 0; n < NO; n++) sb(b, "          o%d_0 += __uint_as_float(pa%d ^ pa%d) + vsc[%d];\n", n, n % 4, (n + 1) % 4, n); sb(b, "        }\n"); continue; }
         for (int n = 0; n < NO; n += 2) {
             sb(b, "          { uint32_t b0, b1, b2, b3;\n");
             sb(b, "            const uint32_t vb0 = vsc[(%d + g) * 2 + %d], vb1 = vsc[(%d + g) * 2 + %d];\n", n * 8, kk, n * 8 + 8, kk);
@@ -1970,7 +1967,7 @@ static void emit_bwd3(sbuf *b, const jprog *p, int ki, const aplan *c)
     s_mask(b, k, c, "j0 + w * 16", "i0", 1);
     if (fastk) sb(b, "        }\n");
     for (int n = 0; n < 8; n++)
-        for (int e = 0; e < 4; e++) sb(b, getenv("NWC_ATTN_XPB") && atoi(getenv("NWC_ATTN_XPB")) & 4 ? "        s%d_%d = (s%d_%d - lse2[%d + 2 * t]);\n" : "        s%d_%d = fa_ex2(s%d_%d - lse2[%d + 2 * t]);\n", n, e, n, e, n * 8 + (e & 1));
+        for (int e = 0; e < 4; e++) sb(b, "        s%d_%d = fa_ex2(s%d_%d - lse2[%d + 2 * t]);\n", n, e, n, e, n * 8 + (e & 1));
     s_to_a(b, "s", "pa");
     pv_tile(b, "dv", "pa", "ga", c->VS, NO);
     s_tile(b, "dp", "vf", "ga", c->VS, c->Dvp);
@@ -1986,9 +1983,7 @@ static void emit_bwd3(sbuf *b, const jprog *p, int ki, const aplan *c)
     if (!DB) sb(b, "        if (i0 + 64 < ihi) FA_ISSUE(0, i0 + 64);\n        asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n");
     /* dq: warp w queries (w & 3) 16..; 8 warps: n tiles of its half (w >> 2) */
     const int nh = c->NW / 4, h = NQ / nh;
-    /* (NWC_ATTN_XPB: dev ablations for timing only, results wrong: 1 no dq, 2 no dq atomics, 4 no exp) */
-    const int xpb = getenv("NWC_ATTN_XPB") ? atoi(getenv("NWC_ATTN_XPB")) : 0;
-    for (int half = 0; half < nh && !(xpb & 1); half++) {
+    for (int half = 0; half < nh; half++) {
         const int n0 = half * h, n1 = half == nh - 1 ? NQ : n0 + h;
         if (nh > 1) sb(b, "        %sif ((w >> 2) == %d) {\n", half ? "else " : "", half);
         else sb(b, "        {\n");
@@ -2001,7 +1996,6 @@ static void emit_bwd3(sbuf *b, const jprog *p, int ki, const aplan *c)
                 const int col = n * 8 + (e & 1), hh = e >> 1;
                 sb(b, "            if (ia + %d < %lldll", hh * 8, (long long)c->Sq);
                 if (col + 7 >= c->D) sb(b, " && %d + 2 * t < %lld", col, (long long)c->D);
-                if (xpb & 2) { sb(b, ") { if (dq%d_%d == 1.2345f) bad%d = 1; }\n", n, e, hh); continue; }
                 sb(b, ") { const float x_ = dq%d_%d * s%d; if (fabsf(x_) < %af) atomicAdd(d%d + %d + 2 * t, (unsigned long long)(long long)x_); else bad%d = 1; }\n",
                    n, e, hh, b3_lim(c), hh, col, hh);
             }
