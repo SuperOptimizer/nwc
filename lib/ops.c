@@ -229,8 +229,8 @@ static nt axslice(nt x, int a, int64_t lo, int64_t hi)
    the shifts zero-padded, wp = 1/4 (3/4) and wn = 3/4 (1/4) at an even (odd) z, 1 at the ends - two reads of x an axis, 8 for a 3D upsample, all
    index arithmetic fused into its consumer (a conv's staging, the kernel writing a concat), not a matmul with a transpose either
    side (n2i's decoder: ~100 ms a 128x512^2 tile at 1.4-7.7x their floors). (The first form, x and its shifts times
-   per-position weights then interleaved, read x 4 times an axis, 64 for 3D: 6.3x its floor.) NWC_UP_FUSE=1 (n2i sets it): not
-   the default, as the nets' precision table lines are keyed by graphs with the matmuls' sites (re-keying them all: a calibration) */
+   per-position weights then interleaved, read x 4 times an axis, 64 for 3D: 6.3x its floor.) The default
+   (NWC_UP_FUSE=0: the matmuls, the graphs the precision table's older lines were keyed by; prectab.inc has both) */
 static nt up2(nt x, int a)
 {
     const int r = nt_rank(x);
@@ -262,7 +262,7 @@ nt nt_upsample_linear(nt x, const int64_t *size, int align_corners)
     for (int i = 0; i < nd; i++) {
         const int a = 2 + i;
         if (size[i] == nt_dim(x, a)) continue;
-        if (!align_corners && size[i] == 2 * nt_dim(x, a) && getenv("NWC_UP_FUSE") && strcmp(getenv("NWC_UP_FUSE"), "0")) {
+        if (!align_corners && size[i] == 2 * nt_dim(x, a) && !(getenv("NWC_UP_FUSE") && !strcmp(getenv("NWC_UP_FUSE"), "0"))) {
             x = up2(x, a);
             continue;
         }
