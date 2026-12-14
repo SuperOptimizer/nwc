@@ -99,13 +99,13 @@ podsdown() {
     for n in $AUTOPODS; do [ -e "$RT/released-$n" ] && continue; sh "$PODS/terminate.sh" "$n" > /dev/null 2>&1 && echo "intgate: pod $n terminated"; done
     AUTOPODS=
 }
-# ---- the warm pool (PODS/warm/NAME): a gate pod whose every job passed is kept GATE_WARM_S (600) s for the next gate instead of
+# ---- the warm pool (PODS/warm/NAME): a gate pod whose every job passed is kept GATE_WARM_S (1200) s for the next gate instead of
 # terminated - gates ran back to back all night, each renting three fresh pods that compiled every kernel cold, fetched the
 # refs and built mcc, 5% GPU-busy (2026-12-14). Kept between gates: /root/cache (kernels keyed by text and mcc) and /root/refs;
 # each gate has its own work directory (rdir), nothing of an earlier one is read. Never pooled: a pod lost, with a failed job
 # or a failed prep, a big pod; retired (terminated) after GATE_WARM_N (6) gates or under 20 GB free. Normal and nvrm (-V)
 # gates share it: only a job's driver choice differs ----
-WARMS=${GATE_WARM_S:-600} WARMN=${GATE_WARM_N:-6}
+WARMS=${GATE_WARM_S:-1200} WARMN=${GATE_WARM_N:-6}
 warmclaim() {   # -> a pooled pod's name, checked clean and claimed (atomic mv); none: nothing printed
     [ "$WARMS" -gt 0 ] && [ -d "$PODS/warm" ] || return 0
     for f in "$PODS"/warm/*; do
