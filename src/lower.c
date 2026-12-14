@@ -1693,6 +1693,7 @@ static void gemm_kernel(lw *L, nt_node *t, nt_node *z)
             if (strlen(gx) == 1 && strchr(mc, *gx)) k->gmx = 1, k->gfa = mg[strchr(mc, *gx) - mc] & 15, k->gfb = mg[strchr(mc, *gx) - mc] >> 4;
         }
         else if (gpu && !k->dfma && t->a[4] > 0) k->gmx = t->a[5] == NWC_W_E4M3 ? 1 : t->a[5] == NWC_W_DEF ? 2 : 0;
+        if (t->a[4] > 0) { int64_t par; k->grole = nwc_mm_role(t->a[4], &par); }
         if (k->gmx && t->a[6]) k->sqseed = (uint64_t)t->a[6];
         if (k->gmx == 1 && !(gx && *gx) && t->a[1] > 0) k->gfa = (int)(t->a[1] & 15), k->gfb = (int)(t->a[1] >> 4 & 15);   /* (prec.c: a mixed choice) */
         k->gb = prodd(t->shape, 0, R - 2), k->gm = t->shape[R - 2], k->gn = t->shape[R - 1], k->gk = t->in[0]->shape[R - 1];
