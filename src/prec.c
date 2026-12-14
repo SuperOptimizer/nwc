@@ -276,12 +276,31 @@ static nt_node *through(nt_node *t, const char *as)
     return t;
 }
 /* the graph as the choice has it (u: logged, to be undone); roots rewritten in place */
+/* NWC_GEMM_QA_WG=1 (with NWC_GEMM_QA=1): the weight gradient of a GEMM whose A its producer stores reads that stored copy
+   (decoded, then rounded along the tokens by its pre-pass) where it read A, through its views: A's only reader is then the
+   writer, which fuses the producer's map - no f32 A materialised. A numerics choice (the wgrad's X rounded twice) */
+static void qa_wg(nt_node *const *v, size_t n, int64_t site, const nt_node *a, nt_node *w, ulog *u)
+{
+    const char *e = getenv("NWC_GEMM_QA_WG");
+    if (!e || strcmp(e, "1")) return;
+    for (size_t i = 0; i < n; i++) {
+        int64_t par;
+        nt_node *m = v[i];
+        if (m->op != OP_MATMUL || m->a[4] <= 0 || nwc_mm_role(m->a[4], &par) != 2 || par != site) continue;
+        for (int k = 0; k < m->nin; k++)
+            for (nt_node *q = m, **ed = &m->in[k]; *ed;) {
+                if (*ed == a) { setp(u, ed, w); break; }
+                if (((*ed)->op != OP_RESHAPE && (*ed)->op != OP_PERMUTE) || (*ed)->nin != 1) break;
+                q = *ed, ed = &q->in[0];
+            }
+    }
+}
 static void apply(const char *as, int nr, nt_node **roots, ulog *u)
 {
-    size_t n, nas = strlen(as);
+    size_t n, nn, nas = strlen(as);
     nt_node *const *v = nwc_step_nodes(&n);
     for (size_t i = 0; i < n; i++) {
-        nt_node *t = v[i];
+        nt_node *t = (v = nwc_step_nodes(&nn))[i];   /* (re-read: nodes made here may move the list) */
         for (int k = 0; k < t->nin; k++)
             if (dropped(t->in[k], as)) setp(u, &t->in[k], through(t->in[k], as));
         if (t->a[4] <= 0 || t->a[4] > (int64_t)nas || !(t->op == OP_QUANT || t->op >= OP_CONV || t->op == OP_MATMUL)) continue;
@@ -296,7 +315,11 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
             seti(u, &t->a[5], c == '8' || gr ? NWC_W_E4M3 : c == '4' ? NWC_W_DEF : NWC_W_BF16);
             seti(u, &t->a[1], gr);
             const int qf = qa_fmt(t, c);
-            if (qf) setp(u, &t->in[0], qa_wrap(t->in[0], qf));
+            if (qf) {
+                nt_node *a = t->in[0], *w = qa_wrap(a, qf);
+                setp(u, &t->in[0], w);
+                qa_wg(nwc_step_nodes(&nn), n, t->a[4], a, w, u);
+            }
             seti(u, &t->a[6], (c == '8' || c == '4' || gr) && sr && strcmp(sr, "0") ? (int64_t)(nwc_hash(0x6e3d1a77ull, (uint64_t)t->a[4]) | 1) : 0);
         } else if (t->op == OP_ATTN)   /* the fp8 flash-attention forward at 4 (q, k e4m3 a row's 32; p e4m3), else bf16 */
             seti(u, &t->a[5], c == '4');

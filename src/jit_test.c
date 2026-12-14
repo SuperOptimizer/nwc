@@ -541,6 +541,48 @@ static int mx_wgrad_case(const char *what, double tol)
     printf("  %s X^T G (a weight gradient's GEMM) max error / scale %.1e %s\n", what, err / mx, ok ? "ok" : "FAIL");
     return !ok;
 }
+/* a training step of silu(X) W at e4m3 sites with A stored by its producer and the weight gradient reading that stored copy
+   (NWC_GEMM_QA=1 NWC_GEMM_QA_WG=1, prec.c qa_wg): dW against the reference, over sum |silu x| |u| */
+static int qa_wg_case(double tol)
+{
+    enum { M = 200, K = 96, N = 72 };
+    static float x[M * K], w[K * N], uu[M * N], o[2][K * N];
+    for (int i = 0; i < M * K; i++) x[i] = (float)sin(i * 0.731);
+    for (int i = 0; i < K * N; i++) w[i] = (float)cos(i * 0.377) * 0.1f;
+    for (int i = 0; i < M * N; i++) uu[i] = (float)sin(i * 0.211 + 1);
+    char sf[] = "/tmp/nwc-qawg-XXXXXX";
+    const int fd = mkstemp(sf);
+    if (fd < 0 || write(fd, "* ....8\n", 8) != 8) return printf("  FAIL: temp file\n"), 1;
+    close(fd);
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1);
+    setenv("NWC_GEMM_QA", "1", 1), setenv("NWC_GEMM_QA_WG", "1", 1);
+    for (int pass = 0; pass < 2; pass++) {
+        nwc_set_backend(pass ? BK_GPU : BK_REF);
+        nwc_jit_reset();
+        nt X = nt_param("x", 2, (int64_t[]){M, K}), W = nt_param("w", 2, (int64_t[]){K, N}), U = nt_param("u", 2, (int64_t[]){M, N});
+        nt_param_set(X, x), nt_param_set(W, w), nt_param_set(U, uu);
+        nt_step_begin();
+        nt g[1];
+        nt_grad(nt_sum_all(nt_mul(nt_matmul(nt_silu(X), W), U)), 1, (nt[]){W}, g);
+        nt_out(g[0], o[pass]);
+        nt_step_end();
+        nt_free_all();
+    }
+    unlink(sf);
+    unsetenv("NWC_GEMM_QA"), unsetenv("NWC_GEMM_QA_WG"), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_GEMM");
+    nwc_jit_reset();
+    nwc_set_backend(BK_CPU);
+    double err = 0, mx = 0;
+    for (int k = 0; k < K; k++)
+        for (int n = 0; n < N; n++) {
+            double sab = 0;
+            for (int m = 0; m < M; m++) sab += fabs(x[m * K + k] / (1 + exp(-x[m * K + k])) * uu[m * N + n]);
+            mx = fmax(mx, sab), err = fmax(err, fabs(o[0][k * N + n] - o[1][k * N + n]));
+        }
+    const int ok = fp_le(err, tol * mx) && err > 0;
+    printf("  e4m3 sites, the weight gradient reading the producer-stored A: dW max error / scale %.1e %s\n", err / mx, ok ? "ok" : "FAIL");
+    return !ok;
+}
 /* a GEMM site at e4m3 (NWC_PREC_SET): its A stored e4m3 by the producer's writer (prec.c qa_wrap; lowering orders the late nodes
    before the GEMM), against the reference and against A rounded by the GEMM's pre-pass (NWC_GEMM_QA=0) */
 static int qa_case(double tol)
@@ -600,7 +642,7 @@ static int test_jit_tensorcore(void)
     if (nwc_gpu_has(GPU_MXMMA)) {   /* the e4m3 block-scaled GEMM (NWC_GEMM_MX=8): 3 mantissa bits, 2^-4 an operand */
         setenv("NWC_GEMM_MX", "8", 1);
         r |= tc_case("bf16", 1.3e-1) | fold_case("mx8", 1.3e-1);
-        r |= cpa_cand_case(1.3e-1) | mx_wgrad_case("mx8", 6e-2) | qa_case(6e-2);   /* (every schedule, the ring's tiles too) */
+        r |= cpa_cand_case(1.3e-1) | mx_wgrad_case("mx8", 6e-2) | qa_case(6e-2) | qa_wg_case(6e-2);   /* (every schedule, the ring's tiles too) */
         setenv("NWC_GEMM_RA", "1", 1);   /* (stored bf16 A rounded in the ring itself, emit.c gemm_ra) */
         r |= cpa_cand_case(1.3e-1);
         unsetenv("NWC_GEMM_RA");
