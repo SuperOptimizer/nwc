@@ -87,9 +87,13 @@ TS=$(date +%s)   # (the gate's start: renting and booting pods comes before T0 -
 # goes without. The usual gate: `pod:auto pod:auto cpu` (two pods, the CPU jobs here). GPU_TYPE: a RunPod GPU type id (default: the cheapest that passes the suite with
 # 16 GB or more, the RTX PRO 4000, then the 4500).
 AUTOTYPES="NVIDIA RTX PRO 4000 Blackwell|0.60
-NVIDIA RTX PRO 4500 Blackwell|0.75" AUTOPODS= PODRATES= PODBOOT=
+NVIDIA RTX PRO 4500 Blackwell|0.75" AUTOPODS= PODRATES= PODBOOT= PENDING= RT=
 # (a pod backend's own types, PODS/autotypes, "TYPE|MAX $/h" a line: the vast one's is "ondemand|0.40", its cheapest on-demand offer under that: interruptible gate pods were outbid in prep - 3 of 9 on 2026-12-14 - and paid the same rate)
 [ -s "$PODS/autotypes" ] && AUTOTYPES=$(cat "$PODS/autotypes")
+rentkill() {   # NAME: its rent subshell stopped, deploy.sh's vast.py with it (the subshell's own child; PID recorded at launch)
+    rp=$(cat "$RT/$1.pid" 2>/dev/null); [ -n "$rp" ] || return 0
+    pkill -TERM -P "$rp" 2>/dev/null; kill -TERM "$rp" 2>/dev/null; return 0
+}
 podsdown() {
     for n in $AUTOPODS; do sh "$PODS/terminate.sh" "$n" > /dev/null 2>&1 && echo "intgate: pod $n terminated"; done
     AUTOPODS=
@@ -154,7 +158,7 @@ rent() {   # NAME TYPE RATE: rent one pod when the spend allows
     # (deploy.sh waits for ssh, and terminates a pod that exits or has none in 2 min)
     # (VAST_RAM_GB 64: acc:winding-untuned plans at NWC_VRAM 7936M with ~47 GB of pinned host memory (cudaMallocHost);
     # a 30 GB pod - machine 148455 - aborted it, exit 134, in c1b271e0's and 039f9e24's gates, 2026-12-11)
-    VAST_RAM_GB=${VAST_RAM_GB:-64} VAST_MAXDPH=$3 VAST_JOB=${VAST_JOB:-gate} sh "$PODS/deploy.sh" "$1" "$2" > "$PODS/$1.deploy" 2>&1 || {
+    VAST_RAM_GB=${VAST_RAM_GB:-64} VAST_MAXDPH=$3 VAST_JOB=${VAST_JOB:-gate} DEPLOYWAIT=${DEPLOYWAIT:-180} sh "$PODS/deploy.sh" "$1" "$2" > "$PODS/$1.deploy" 2>&1 || {
         # (off the list once gone: a failed name left in it waited 10 min in podup, and voided the pods-alone check)
         sh "$PODS/terminate.sh" "$1" > /dev/null 2>&1; AUTOPODS=$(echo $AUTOPODS | tr ' ' '\n' | grep -vx "$1" | tr '\n' ' ')
         # (its reason shown: "no auto to rent" alone hid a \$3/TB bandwidth filter that left out every 5060 Ti, 2026-12-14)
@@ -191,9 +195,18 @@ case " $HOSTS " in *" pod:auto"*)
               for tr in $AUTOTYPES; do unset IFS; rent "$n" "${tr%|*}" "${tr##*|}" && { ok=1; break; }; done
               unset IFS
           fi
-          [ "${ok:-0}" = 1 ] && echo "${PODRATES##* }|${PODBOOT##* }" > "$RT/$n.ok" ) &
+          if [ "${ok:-0}" = 1 ]; then echo "${PODRATES##* }|${PODBOOT##* }" > "$RT/$n.ok.t" && mv "$RT/$n.ok.t" "$RT/$n.ok"; else : > "$RT/$n.fail"; fi ) &
+        echo $! > "$RT/$n.pid"
     done
-    wait
+    # (the gate starts once the first pod is up - or every rent has failed - not the slowest: each pod still renting is a
+    # host already, its worker waiting for it (pending). One pod's boot of 225 s held the two up idle, ddacc500 2026-12-14)
+    if [ $DRY = 0 ] && [ -n "$AUTOPODS" ]; then
+        while :; do
+            set -- "$RT"/*.ok; [ -e "$1" ] && break
+            nd=0; for n in $AUTOPODS; do [ -e "$RT/$n.fail" ] || nd=1; done; [ $nd = 0 ] && break
+            sleep 3
+        done
+    fi
     k=0
     for h in $HOSTS; do
         case $h in pod:auto|pod:auto=*) ;; *) hs="$hs $h"; continue ;; esac
@@ -202,6 +215,7 @@ case " $HOSTS " in *" pod:auto"*)
         if [ -s "$RT/$n.ok" ]; then
             ok=1; IFS='|' read -r r1 r2 r3 b1 b2 b3 b4 < "$RT/$n.ok"; unset IFS
             PODRATES="$PODRATES $r1|$r2|$r3" PODBOOT="$PODBOOT $b1|$b2|$b3|$b4"
+        elif [ ! -e "$RT/$n.fail" ]; then ok=1; PENDING="$PENDING $n"; echo "intgate: pod $n still renting: its jobs start when it is up"
         else AUTOPODS=$(echo $AUTOPODS | tr ' ' '\n' | grep -vx "$n" | tr '\n' ' '); fi
         if [ $ok = 1 ]; then
             hs="$hs pod:$n"
@@ -228,12 +242,12 @@ case " $HOSTS " in *" pod:auto"*)
         if [ $ok = 1 ]; then hs="$hs pod:$n"
         else echo "intgate: no pod in $((${POD_WAIT:-1800} / 60)) min: gpu0 borrowed for this gate"; hs="$hs gpu0"; fi
     fi
-    HOSTS=${hs# }; rm -rf "$RT"
+    HOSTS=${hs# }
     # (no pod after all, only this machine's hosts: the gate queue's, like any local gate - its pods returned first)
     if [ "${INTGATE_DIRECT:-0}" != 1 ] && [ "${GATEQ:-}" != 0 ] && [ $DRY = 0 ] && [ -z "$AUTOPODS" ] && [ -w "$(dirname "${GATEQ:-/data/nwc-gateq}")" ]; then
         case " $HOSTS " in *" pod:"*|*" ssh:"*) ;; *) trap - EXIT; echo "intgate: no pod: queued instead"; exec sh "$here/scripts/gateq.sh" submit $OPTS $HOSTS ;; esac
     fi
-    for n in $AUTOPODS; do podup "$n" || echo "intgate: pod $n did not come up (its prep will fail; it is terminated at the end)"; done ;;
+    for n in $AUTOPODS; do case " $PENDING " in *" $n "*) continue ;; esac; podup "$n" || echo "intgate: pod $n did not come up (its prep will fail; it is terminated at the end)"; done ;;
 esac
 
 # ---- the reference data on HF (REFS_HF, private: verditelabs/nwc-refs), for acc:winding on pods ----
@@ -598,6 +612,17 @@ hasjob() {   # HOST [MEM]: does the queue hold a job it could run (MEM unknown o
 }
 worker() {   # HOST: prep, then jobs until the queue has none for it
     h=$1
+    # (a pod still renting: waited for - up, it preps; its rent failed, or no job is left for it, it is given up)
+    case "$h" in pod:*) case " $PENDING " in *" ${h#pod:} "*)
+        while [ ! -e "$RT/${h#pod:}.ok" ]; do
+            if [ -e "$RT/${h#pod:}.fail" ] || ! hasjob "$h"; then
+                [ -e "$RT/${h#pod:}.fail" ] && w="its rent failed" || { w="no job left for it"; rentkill "${h#pod:}"; }
+                echo "intgate: pod ${h#pod:}: $w before it came up: given up"
+                : > "$WORK/lost-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)"; podgiveup "$h"; return
+            fi
+            sleep 5
+        done
+        echo "intgate: pod ${h#pod:} up: $(cut -d'|' -f2 "$RT/${h#pod:}.ok") \$/h, its prep starts" ;; esac ;; esac
     t0=$(date +%s)
     # (in the background, given up once the queue holds nothing this host could run: a GPU host waiting up to an hour for
     # another run to release it kept a gate open after the other hosts had run every job)
@@ -731,6 +756,9 @@ tline gate all "$T0" "$T1" "$(grep -c '|FAIL|' "$WORK/results")" "$left jobs no 
 # ---- each rented pod's cost and traffic (its rate over its time up, its interfaces' bytes from /proc/net/dev), in the
 # summary and PODS/usage.log ("EPOCH NAME RATE SECONDS GB_IN GB_OUT COST"): what a gate costs, and the job-type traffic
 # estimates of the vast ranking measured ----
+for n in $PENDING; do [ -e "$RT/$n.ok" ] || [ -e "$RT/$n.fail" ] || rentkill "$n"; done   # (a rent still running at the end: stopped; podsdown terminates its name)
+for n in $PENDING; do [ -s "$RT/$n.ok" ] || continue; IFS='|' read -r r1 r2 r3 b1 b2 b3 b4 < "$RT/$n.ok"; unset IFS
+    PODRATES="$PODRATES $r1|$r2|$r3" PODBOOT="$PODBOOT $b1|$b2|$b3|$b4"; done   # (the pods that came up after the start)
 for n in $AUTOPODS; do podusage1 "$n"; done
 [ -s "$WORK/podusage" ] && [ -w "$PODS" ] && awk -v e="$(date +%s)" '{ print e, $0 }' "$WORK/podusage" >> "$PODS/usage.log"
 
