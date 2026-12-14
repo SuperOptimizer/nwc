@@ -50,11 +50,9 @@ unset NWC_ACT NWC_GRAPHOPT NWC_GEMM NWC_TUNE NWC_SEARCH NWC_SASS MCUDA_CACHE
 # instruction ("mcuda: fatal: KERNEL: no code of our own for it: WHY"), not handed quietly to NVIDIA's ptxas - zero
 # fallbacks on sm_120 in every net and suite, 2026-12-14, kept so. ref runs NVIDIA's assembler: nothing to refuse there)
 export MCUDA_SASS_STRICT=${MCUDA_SASS_STRICT:-1}
-# (TEMPORARY: libcuda for every gate job until nvrm is fixed - nvrm refused modules it had compiled, "the driver does
-# not load what it compiled (error 200)" in smoke:mednext, and pinned host memory, "output copy alloc: CUDA error 2" in
-# acc:winding-untuned with 15.9 GB free: false FAILs on main since 8da24b41, 2026-12-14. Revert once an nvrm-only gate
-# run passes. GATE_NVRM=1 - intgate.sh -V, a gate of its own - runs nvrm explicitly, over the renter's driver file too)
-if [ "${GATE_NVRM:-0}" = 1 ]; then export MCUDA_DRIVER=nvrm; else export MCUDA_DRIVER=${MCUDA_DRIVER:-libcuda}; fi
+# (-V: nvrm on the jobs alone on their GPU, explicitly; mcuda's own default otherwise - nvrm where it has its GPU, libcuda for a
+# shared one and for NVIDIA's assembler. The temporary libcuda pin of 2026-12-14 removed once a238's nvrm gate passed)
+[ "${GATE_NVRM:-0}" = 1 ] && export MCUDA_DRIVER=nvrm
 
 case $cmd in
 release)

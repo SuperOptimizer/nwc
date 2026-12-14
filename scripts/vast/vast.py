@@ -178,10 +178,6 @@ def deploy(name, bid=True, maxdph=None):
         print(f"vast: nwc-{name} = instance {r['new_contract']} on offer {o['id']}: {line(o)}")
         if os.environ.get("NOWAIT"): return 0
         if wait_ssh(name, r["new_contract"], int(os.environ.get("DEPLOYWAIT", 480))):
-            # (TEMPORARY, 2026-12-14: mcuda on libcuda on every instance - its driver file, read when MCUDA_DRIVER is unset -
-            # until nvrm is fixed: nvrm error 200 / pinned-host failures failed gates on main. VAST_NVRM=1: left to nvrm)
-            if os.environ.get("VAST_NVRM") != "1":
-                os.system(f"sh {os.path.join(PODS, name, 'ssh')} 'mkdir -p /root/.config/mcuda && echo libcuda > /root/.config/mcuda/driver' > /dev/null 2>&1")
             if (o.get("num_gpus") or 1) > 1: p2pcheck(name)
             return 0
         # (a host that loads for 8 min - a slow image pull: 25 min on one 5060 Ti, 2026-12-11 - is left for a day)
