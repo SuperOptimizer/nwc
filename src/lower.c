@@ -980,12 +980,14 @@ static void cl_fast(const jprog *p, kern *k)
 static void add_stat(lw *L, nt_node *y, nt_node *s);
 static void add_m2(lw *L, nt_node *y, int si);
 /* a staged operand's (kern sxl) one load of a stored MX tensor, if it is at the operand's own (n, ci, z, y, x) in a
-   channels-last buffer of a multiple of 8 channels (the index node hash-consed: the same linear form is the same node) */
+   channels-last buffer of a multiple of 8 channels (the index node hash-consed: the same linear form is the same node); with
+   no MX load, its one bf16 load the same way (8 channels a 16-byte load in the staging, not 8 two-byte ones: a norm's input
+   at winding / megadv's 32-channel 192^3 levels. NWC_SQ_BF8=0: not) */
 static int staged_load(lw *L, kern *k, const int *v, const int64_t *dc)
 {
     xpool *x = &k->p;
     const jprog *p = L->p;
-    int found = -1, *st = malloc(sizeof *st * (size_t)(3 * x->n + 1)), top = 0;
+    int found = -1, bf = -1, *st = malloc(sizeof *st * (size_t)(3 * x->n + 1)), top = 0;
     char *u = calloc((size_t)x->n + 1, 1);
     st[top++] = k->ga;
     while (top) {
@@ -994,12 +996,15 @@ static int staged_load(lw *L, kern *k, const int *v, const int64_t *dc)
         u[e] = 1;
         const xn *n = &x->x[e];
         if (n->k == X_LOAD && ((int)p->slot[n->a].dt == ST_MX8 || (int)p->slot[n->a].dt == ST_MX4)) found = found == -1 ? e : -2;
+        if (n->k == X_LOAD && (int)p->slot[n->a].dt == ST_BF16) bf = bf == -1 ? e : -2;
         if (n->k == X_LOAD || n->k == X_RAND) st[top++] = n->b;
         if (n->k == X_UN || n->k == X_CAST || n->k == X_QUANT || n->k == X_BIN || n->k == X_SEL) st[top++] = n->a;
         if (n->k == X_BIN || n->k == X_SEL) st[top++] = n->b;
         if (n->k == X_SEL) st[top++] = n->c;
     }
     free(st), free(u);
+    const char *be = getenv("NWC_SQ_BF8");
+    if (found == -1 && bf >= 0 && !(be && !strcmp(be, "0"))) found = bf;
     if (found < 0) return 0;
     const xn n = x->x[found];
     const jslot *q = &p->slot[n.a];
@@ -1165,6 +1170,8 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
             }
         L->epi = nullptr;
     }
+    /* (an output buffer stored bf16, NWC_STORE_BF16: the epilogue rounds its stores, as a stored format's) */
+    if (!wg && !k->qo && (int)p->slot[k->out].dt == ST_BF16) k->qo = ST_BF16;
     if (Q) {   /* the roofline's multiply-adds: the strided conv's own (not the space-to-depth's zero taps) */
         k->s2d = 1;
         k->tmacs = (double)dc[1] * (double)nwc_numel(wg ? t : t->in[1]) * (double)(dc[7] * dc[8] * dc[9]);
@@ -3020,7 +3027,7 @@ static int after_gemm(const nt_node *t)
         if (t->in[k]->op == OP_MATMUL) return 1;
     return 0;
 }
-int nwc_gemm_bf16_last;   /* (the last lowering's tensors stored so: tests) */
+int nwc_gemm_bf16_last, nwc_store_bf16_last;   /* (the last lowering's tensors stored so: tests) */
 static void gemm_bf16_store(lw *L, const int *mat, int nr, nt_node *const *roots)
 {
     jprog *p = L->p;
@@ -3048,6 +3055,28 @@ static void gemm_bf16_store(lw *L, const int *mat, int nr, nt_node *const *roots
         p->slot[s].dt = (nt_dtype)ST_BF16, nwc_gemm_bf16_last++;
         nwc_remark("lower", 3, p, -1, t, "storage", -1, "(NWC_GEMM_BF16_STORE, the default; =0 off)", "stored bf16: read only by bf16 GEMMs, which round it so");
     }
+}
+
+/* NWC_STORE_BF16: every reader of t decodes its loads by the slot's format (through views not materialised: reshape, permute,
+   slice, pad; a materialised view is a map) */
+static int store_reader(const lw *L, const int *mat, const nt_node *t, int depth, int wide)
+{
+    int nu = 0, ok = 1;
+    for (int j = t->lix; ok && j < L->g.n; j++) {
+        const nt_node *u = L->g.list[j];
+        for (int k = 0; ok && k < u->nin; k++) {
+            if (u->in[k] != t) continue;
+            nu++;
+            if (wide && (u->op == OP_RESHAPE || u->op == OP_PERMUTE || u->op == OP_SLICE || u->op == OP_PAD) && !is_leaf(u))
+                ok = mat[j] ? !is_kernel_op(u) : depth < 6 && L->slot[j] < 0 && store_reader(L, mat, u, depth + 1, wide);
+            else if ((u->op >= OP_NEG && u->op <= OP_WHERE && !is_kernel_op(u)) || u->op == OP_SUM || u->op == OP_AMAX || is_qst(u))
+                ok = 1;
+            else
+                ok = wide && ((u->op == OP_MATMUL && u->dt == NT_F32 && !mm_tiny(u)) || (u->op == OP_CONV && k == 0) ||
+                              u->op == OP_CONV_BWD_DATA || u->op == OP_CONV_BWD_WEIGHT);
+        }
+    }
+    return ok && nu == L->g.users[t->lix - 1] && nu > 0;
 }
 
 /* NWC_KDUMP=1: each kernel, its output and the slots it reads (the node each holds, dtype, elements), to stderr */
@@ -4341,31 +4370,46 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             L.bfm[i] = 1, p->slot[s].dt = (nt_dtype)ST_BF16;
         }
     }
-    /* a training step's large elementwise buffers stored bf16 (NWC_STORE_BF16=MB: those of MB or more, read only by elementwise
-       kernels, reductions and QST stores, whose loads widen them): a norm's centred and scaled volumes and the gradients through
-       an activation, f32 1.8 GB each in megadv M3's 192^3 encoder, five of them live at once in its backward. Rounds them, a
-       numerics change: off by default */
+    /* a training step's large buffers stored bf16 (NWC_STORE_BF16=MB: those of MB or more): an elementwise node's (a norm's centred
+       and scaled volumes, the residual stream, the gradients through an activation: f32 1.8 GB each in megadv M3's 192^3
+       encoder, five of them live at once in its backward) or a GEMM's output, when every reader decodes its loads (store_reader:
+       maps, reductions, QST stores, GEMMs, the convs' operands, through views), or a direct conv's output (its epilogue rounds
+       the stores, kern qo; NWC_STORE_BF16_CONV=0: not). Rounds them, a numerics change: off by default.
+       NWC_STORE_BF16_WIDE=0: the first rule (elementwise producers, not channels-last, read by maps, reductions and QSTs only) */
+    nwc_store_bf16_last = 0;
     {
-        const char *sb = getenv("NWC_STORE_BF16");
+        const char *sb = getenv("NWC_STORE_BF16"), *sw = getenv("NWC_STORE_BF16_WIDE");
         const double mb = sb ? atof(sb) * 1e6 : 0;
+        const char *sc = getenv("NWC_STORE_BF16_CONV");
+        const int wide = !(sw && !strcmp(sw, "0")), sbc = !(sc && !strcmp(sc, "0"));
         for (int i = 0; mb > 0 && backend == BK_GPU && i < n; i++) {
             nt_node *t = L.g.list[i];
             const int s = L.slot[i];
-            if (s < 0 || is_leaf(t) || is_kernel_op(t) || t->op == OP_QUANT || !(t->op >= OP_NEG && t->op <= OP_WHERE) || p->slot[s].kind != SB_TEMP ||
-                p->slot[s].cl || p->slot[s].dt != NT_F32 || t->dt != NT_F32 || t->rank < 4 || (double)nwc_numel(t) * 4 < mb || L.ep[i] || L.absorb[i] ||
-                L.stat_of[i] >= 0 || L.vst_of[i] >= 0 || L.m2_of[i] >= 0 || L.qsum[i] >= 0 || (L.gp && L.gp[i]) || (L.gs && L.gs[i]) || (L.bfm && L.bfm[i]))
+            const char *gm = getenv("NWC_GEMM");
+            const int cv = wide && sbc && gm && !strcmp(gm, "bf16") && dconv_fwd(&L, t) && !conv_fma(&L, t) && !t->smask && s >= 0 &&
+                           (!p->slot[s].cl || p->slot[s].cl >= t->shape[1]);   /* (a direct conv's epilogue: kern qo) */
+            const int prod = (t->op >= OP_NEG && t->op <= OP_WHERE && !is_kernel_op(t)) || (wide && t->op == OP_MATMUL && !mm_tiny(t) && !t->a[0]) || cv;
+            if (s < 0 || is_leaf(t) || t->op == OP_QUANT || !prod || p->slot[s].kind != SB_TEMP || (p->slot[s].cl && !wide) || p->slot[s].dt != NT_F32 ||
+                t->dt != NT_F32 || t->rank < (wide ? 2 : 4) || (double)nwc_numel(t) * 4 < mb || L.ep[i] || L.absorb[i] || L.stat_of[i] >= 0 || L.vst_of[i] >= 0 ||
+                L.m2_of[i] >= 0 || L.qsum[i] >= 0 || (L.gp && L.gp[i]) || (L.gs && L.gs[i]) || (L.bfm && L.bfm[i]) || (L.fq && L.fq[i]) || (L.sq && L.sq[i]))
                 continue;
             int ok = 1;
             for (int r = 0; r < nr; r++) ok &= roots[r] != t;
-            for (int j = i + 1; ok && j < n; j++) {
-                const nt_node *u = L.g.list[j];
-                for (int k = 0; k < u->nin && ok; k++)
-                    if (u->in[k] == t)
-                        ok = (u->op >= OP_NEG && u->op <= OP_WHERE) || u->op == OP_SUM || u->op == OP_AMAX || is_qst(u);
-            }
-            if (ok) p->slot[s].dt = (nt_dtype)ST_BF16;
+            if (ok && store_reader(&L, mat, t, 0, wide)) p->slot[s].dt = (nt_dtype)ST_BF16, nwc_store_bf16_last++;
         }
     }
+    if (getenv("NWC_STORE_WHY") && backend == BK_GPU)   /* (the large f32 temporaries left and what reads them) */
+        for (int i = 0; i < n; i++) {
+            nt_node *t = L.g.list[i];
+            const int s = L.slot[i];
+            if (s < 0 || p->slot[s].kind != SB_TEMP || p->slot[s].dt != NT_F32 || (double)nwc_numel(t) * 4 < 1e8) continue;
+            fprintf(stderr, "nwc store: %s %.0f MB%s%s%s%s%s users:", nwc_op_name[t->op], (double)nwc_numel(t) * 4e-6, p->slot[s].cl ? " cl" : "",
+                    L.ep[i] ? " ep" : "", L.absorb[i] ? " absorb" : "", L.stat_of[i] >= 0 || L.vst_of[i] >= 0 || L.m2_of[i] >= 0 ? " stat" : "", L.qsum[i] >= 0 ? " qsum" : "");
+            for (int j = i + 1; j < n; j++)
+                for (int k = 0; k < L.g.list[j]->nin; k++)
+                    if (L.g.list[j]->in[k] == t) fprintf(stderr, " %s/%d", nwc_op_name[L.g.list[j]->op], k);
+            fprintf(stderr, "\n");
+        }
     gemm_bf16_store(&L, mat, nr, roots);
     for (int i = 0; i < n; i++) {
         const int q = L.qsum[i];
