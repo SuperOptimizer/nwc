@@ -2776,11 +2776,11 @@ static void plan_gpu(jprog *p)
         } else if (k->kind == K_ATTN && (nwc_attn_tc(k) || nwc_attn_simt(k))) {
             nwc_attn_grid(k, l->grid, l->block, &l->shm);
             if (k->part) {   /* (the backward v3: its sums, flags and maxima cleared, k<i>_p, k<i>, k<i>_f: attn_cu.c emit_bwd3) */
-                l->zero = k->part - 1;
                 nwc_attn_part_bytes(k, &l->zbytes);
+                if (l->zbytes) l->zero = k->part - 1;
                 l->pname = p->kn ? kc_pre(p->kn[i]) : kc_pre(kname(i)), l->pblock[0] = 256, l->pblock[1] = l->pblock[2] = 1;
                 nwc_attn_prep_grid(k, l->pgrid);
-                l->fname = p->kn ? kc_fin(p->kn[i]) : kfname(i), l->fgrid[0] = (unsigned)((k->dc[0] * k->dc[1] * k->dc[3] + 255) / 256);
+                if (k->dc[7]) l->fname = p->kn ? kc_fin(p->kn[i]) : kfname(i), l->fgrid[0] = (unsigned)((k->dc[0] * k->dc[1] * k->dc[3] + 255) / 256);
                 l->fgrid[1] = l->fgrid[2] = 1, l->fblock[0] = 256, l->fblock[1] = l->fblock[2] = 1;
             } else if (nwc_attn_zero(k) == 2) l->zero = k->out;   /* (dq added by float atomics) */
             work = 0;

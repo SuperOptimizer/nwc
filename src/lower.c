@@ -4332,7 +4332,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     if (backend == BK_GPU)   /* a block reduction split over S blocks: their partial sums and counters, summed in a fixed order (emit.c) */
         for (int i = 0; i < p->nk; i++) {
             kern *k = &p->k[i];
-            if (nwc_attn_fixed(k)) {   /* the attention backward's dq in fixed point and a flag a query (attn_cu.c emit_bwd2) */
+            if (nwc_attn_fixed(k) || nwc_attn_pre(k)) {   /* the attention backward's dq in fixed point and a flag a query (attn_cu.c emit_bwd2) */
                 k->part = new_slot(p, NT_F32, (int64_t)(nwc_attn_part_bytes(k, nullptr) / 4)) + 1;
                 continue;
             }
