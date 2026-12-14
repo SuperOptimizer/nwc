@@ -5,8 +5,8 @@
      n2i infer MODEL nz,ny,nx IN.f32 OUT.f32     tiled whole-volume inference (nt_infer_volume), throughput printed
      n2i volume MODEL IN.zarr OUT.zarr           recon's u8 volume (vol's output: attributes recon.lo_per_cm / hi_per_cm) denoised
                                                    in one pass into a u8 zarr of the same shape, window and attributes (blosc-zstd)
-   Options (any mode, after the mode's arguments): --width W (16; the checkpoint's), --blend B: add back B of the high band (the
-   residual x - f(x) less its sigma-1 Gaussian) of what the net removed (volume: 0.25, else 0), --below L: tiles whose input is all
+   Options (any mode, after the mode's arguments): --width W (16; the checkpoint's), --arch A (1: trilinear upsampling; 2: learned, faster, less S/N), --blend B: add back B of the high band (the
+   residual x - f(x) less its sigma-1 Gaussian) of what the net removed (default 0), --below L: tiles whose input is all
    <= L u8 levels (air, the area outside the scanned disc) are not run and keep the input (volume: 110)
    The net: 3 levels of two 3^3 convs (widths W, 2W, 4W; leaky ReLU 0.1), max-pool down, trilinear up + concat, a 1^3 head added to
    the input (a residual); no normalisation, so tiled inference is exact. Values are scaled by 1/0.05 cm inside. N2I_W sets W (24). */
@@ -43,14 +43,23 @@ static nt mk(int co, int ci, int k)
     P[np++] = b;
     return w;
 }
+static int Arch = 1;   /* 2: learned upsampling (a 1^3 conv to 8 C, pixel shuffle; as the prototype's transposed conv), the decoder at
+                          the skip's width; 1 (default): trilinear upsampling, the decoder on the concatenation (arch 2 is ~1.5x faster but loses 7-35 % of the S/N gain) */
 static void make(void)
 {
     const int w = Wd;
     mk(w, 1, 3), mk(w, w, 3);                 /* e1 */
     mk(2 * w, w, 3), mk(2 * w, 2 * w, 3);     /* e2 */
     mk(4 * w, 2 * w, 3), mk(4 * w, 4 * w, 3); /* e3 */
-    mk(2 * w, 6 * w, 3), mk(2 * w, 2 * w, 3); /* d2: up(e3) + e2 */
-    mk(w, 3 * w, 3), mk(w, w, 3);             /* d1: up(d2) + e1 */
+    if (Arch == 1) {
+        mk(2 * w, 6 * w, 3), mk(2 * w, 2 * w, 3); /* d2: up(e3) + e2 */
+        mk(w, 3 * w, 3), mk(w, w, 3);             /* d1: up(d2) + e1 */
+    } else {
+        mk(16 * w, 4 * w, 1);                     /* u2: e3 -> 2w at e2's size */
+        mk(2 * w, 4 * w, 3), mk(2 * w, 2 * w, 3); /* d2 */
+        mk(8 * w, 2 * w, 1);                      /* u1: d2 -> w at e1's size */
+        mk(w, 2 * w, 3), mk(w, w, 3);             /* d1 */
+    }
     mk(1, w, 1);                              /* head */
 }
 static nt cl(nt x, int i)
@@ -61,6 +70,12 @@ static nt cl(nt x, int i)
     return nt_max(y, nt_muls(y, 0.1f));
 }
 static nt up(nt h, nt like) { return nt_upsample_linear(h, (int64_t[]){nt_dim(like, 2), nt_dim(like, 3), nt_dim(like, 4)}, 0); }
+static nt lin(nt x, int i)   /* 1^3 conv + bias */
+{
+    nt y = nt_conv(x, P[2 * i], nullptr, nullptr, nullptr, 1);
+    return nt_add(y, nt_reshape(P[2 * i + 1], 5, (int64_t[]){1, nt_dim(y, 1), 1, 1, 1}));
+}
+static nt ups(nt x, int i) { return nt_pixel_shuffle(lin(x, i), (const int[]){2, 2, 2}); }
 static nt net(void *ctx, nt x)   /* x [N][1][d][h][w] in 1/cm; d, h, w multiples of 4 */
 {
     (void)ctx;
@@ -69,28 +84,41 @@ static nt net(void *ctx, nt x)   /* x [N][1][d][h][w] in 1/cm; d, h, w multiples
     nt a = cl(cl(s, 0), 1);
     nt b = cl(cl(nt_max_pool(a, k2, nullptr, nullptr), 2), 3);
     nt c = cl(cl(nt_max_pool(b, k2, nullptr, nullptr), 4), 5);
-    b = cl(cl(nt_concat(2, (nt[]){up(c, b), b}, 1), 6), 7);
-    a = cl(cl(nt_concat(2, (nt[]){up(b, a), a}, 1), 8), 9);
-    nt o = nt_conv(a, P[20], nullptr, nullptr, nullptr, 1);
-    o = nt_add(o, nt_reshape(P[21], 5, (int64_t[]){1, 1, 1, 1, 1}));
-    nt f = nt_add(s, o);
-    if (Blend > 0) {   /* f + Blend (r - G r), r = s - f the removed part, G a separable Gaussian (sigma 1 voxel, 7 taps) */
-        static float g[7];
-        if (!g[3]) {
-            double t = 0;
-            for (int i = 0; i < 7; i++) t += g[i] = (float)exp(-0.5 * (i - 3) * (i - 3));
-            for (int i = 0; i < 7; i++) g[i] /= (float)t;
-        }
-        const int pz[3] = {3, 0, 0}, py[3] = {0, 3, 0}, px[3] = {0, 0, 3};
-        nt r = nt_sub(s, f), G = r;
-        G = nt_conv(G, nt_input(NT_F32, 5, (int64_t[]){1, 1, 7, 1, 1}, g), nullptr, pz, nullptr, 1);
-        G = nt_conv(G, nt_input(NT_F32, 5, (int64_t[]){1, 1, 1, 7, 1}, g), nullptr, py, nullptr, 1);
-        G = nt_conv(G, nt_input(NT_F32, 5, (int64_t[]){1, 1, 1, 1, 7}, g), nullptr, px, nullptr, 1);
-        f = nt_add(f, nt_muls(nt_sub(r, G), Blend));
+    int h;
+    if (Arch == 1) {
+        b = cl(cl(nt_concat(2, (nt[]){up(c, b), b}, 1), 6), 7);
+        a = cl(cl(nt_concat(2, (nt[]){up(b, a), a}, 1), 8), 9);
+        h = 10;
+    } else {
+        b = cl(cl(nt_concat(2, (nt[]){ups(c, 6), b}, 1), 7), 8);
+        a = cl(cl(nt_concat(2, (nt[]){ups(b, 9), a}, 1), 10), 11);
+        h = 12;
     }
-    return nt_muls(f, SCALE);
+    nt o = lin(a, h);   /* what the net adds: the output is s + o */
+    if (Blend > 0) {   /* the removed part is r = -o: add back Blend (r - G r), G a Gaussian (sigma 1 voxel, 5^3, one conv) */
+        static float g[125];
+        if (g[62] == 0) {
+            double t = 0;
+            for (int i = 0; i < 125; i++) {
+                const int a = i / 25 - 2, b = i / 5 % 5 - 2, c = i % 5 - 2;
+                t += g[i] = (float)exp(-0.5 * (a * a + b * b + c * c));
+            }
+            for (int i = 0; i < 125; i++) g[i] /= (float)t;
+        }
+        const int p2[3] = {2, 2, 2};
+        nt G = nt_conv(o, nt_input(NT_F32, 5, (int64_t[]){1, 1, 5, 5, 5}, g), nullptr, p2, nullptr, 1);
+        o = nt_add(nt_muls(o, 1.0f - Blend), nt_muls(G, Blend));   /* o - Blend (o - G o) */
+    }
+    return nt_muls(nt_add(s, o), SCALE);
 }
 
+/* N2I_TILE=z,y,x: the tile instead of the one nt_infer_volume picks (its memory estimate can fall short of the plan's peak: a 128 x 512 x
+   1464 tile planned 18.8 GB against a 15.8 GB budget) */
+static void tile_env(nt_vol_opts *o)
+{
+    long long a, b, c;
+    if (getenv("N2I_TILE") && sscanf(getenv("N2I_TILE"), "%lld,%lld,%lld", &a, &b, &c) == 3) o->tile[0] = a, o->tile[1] = b, o->tile[2] = c;
+}
 static float *rd(const char *p, size_t n)
 {
     FILE *f = fopen(p, "rb");
@@ -162,6 +190,7 @@ static int infer(const char *model, const int64_t *sh, const char *in, const cha
     const size_t n = (size_t)sh[0] * sh[1] * sh[2];
     float *v = rd(in, n), *o = malloc(n * sizeof *o);
     nt_vol_opts op = {.cin = 1, .src = v, .shape = {sh[0], sh[1], sh[2]}, .dst = o, .verbose = 1};
+    tile_env(&op);
     const double t0 = now();
     if (nt_infer_volume(net, nullptr, &op)) return 1;
     FILE *f = fopen(out, "wb");
@@ -174,6 +203,7 @@ static int infer(const char *model, const int64_t *sh, const char *in, const cha
 
 /* ---- volume mode: recon's u8 zarr in, u8 zarr out ---- */
 #include <blosc.h>
+#include <pthread.h>
 #include <sys/stat.h>
 static float Below = 110;
 static char *slurp(const char *p)
@@ -203,10 +233,68 @@ static int put(const char *dir, const char *name, const void *d, size_t n)
     FILE *f = fopen(p, "wb");
     return !f || fwrite(d, 1, n, f) != n || fclose(f) ? -1 : 0;
 }
+/* a block of the volume: slices [z0, z0 + zc) x rows [y0, y0 + yc) x all columns written; read with the halo: [za, za + bz) x [ya, ya + by) */
+typedef struct {
+    int64_t z0, y0, zc, yc, za, ya, bz, by;
+    float *v, *o;
+    int err;
+    int64_t run, skipped;
+} blk;
+typedef struct { nt_arr *a; const char *out; int64_t sh[3]; blk *b; double s; } job;
+static enum { CZ = 128, HALO = 32 } VC;
+static void *rd_blk(void *p)   /* reader thread: the block's input, f32 u8 levels */
+{
+    job *j = p;
+    blk *b = j->b;
+    const double t = now();
+    b->v = malloc((size_t)b->bz * b->by * j->sh[2] * 4), b->o = malloc((size_t)b->bz * b->by * j->sh[2] * 4);
+    b->err = !b->v || !b->o || nt_arr_read(j->a, (int64_t[]){b->za, b->ya, 0, b->bz, b->by, j->sh[2]}, NT_D_F32, b->v);
+    j->s += now() - t;
+    return nullptr;
+}
+static void *wr_blk(void *p)   /* writer thread: the block's core to u8 (skipped tiles keep the input), its 128^3 chunks, blosc-zstd */
+{
+    job *j = p;
+    blk *b = j->b;
+    const double t = now();
+    const int64_t nx = j->sh[2];
+    uint8_t *u = malloc((size_t)b->zc * b->yc * nx);
+    for (int64_t k = 0; k < b->zc; k++)
+        for (int64_t r = 0; r < b->yc; r++) {
+            const size_t s0 = ((size_t)(b->z0 - b->za + k) * b->by + (size_t)(b->y0 - b->ya + r)) * nx;
+            uint8_t *d = u + ((size_t)k * b->yc + r) * nx;
+            for (int64_t i = 0; i < nx; i++) {
+                const float y = b->o[s0 + i];
+                if (y == 0.0f) d[i] = (uint8_t)(b->v[s0 + i] + 0.5f);
+                else {
+                    const float q = (y - Lo) / Kc + 0.5f;
+                    d[i] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
+                }
+            }
+        }
+    const size_t cn = (size_t)CZ * CZ * CZ;
+    uint8_t *c = malloc(cn), *e = malloc(cn + BLOSC_MAX_OVERHEAD);
+    for (int64_t cz = 0; cz < b->zc && !b->err; cz += CZ)
+        for (int64_t cy = 0; cy < b->yc && !b->err; cy += CZ)
+            for (int64_t cx = 0; cx < nx && !b->err; cx += CZ) {
+                memset(c, 0, cn);
+                const int64_t w = nx - cx < CZ ? nx - cx : CZ;
+                for (int64_t k = 0; k < CZ && cz + k < b->zc; k++)
+                    for (int64_t r = 0; r < CZ && cy + r < b->yc; r++)
+                        memcpy(c + ((size_t)k * CZ + r) * CZ, u + ((size_t)(cz + k) * b->yc + cy + r) * nx + cx, (size_t)w);
+                const int en = blosc_compress_ctx(1, 1, 1, cn, c, e, cn + BLOSC_MAX_OVERHEAD, "zstd", 0, 1);
+                char nm[96];
+                snprintf(nm, sizeof nm, "%lld/%lld/%lld", (long long)((b->z0 + cz) / CZ), (long long)((b->y0 + cy) / CZ), (long long)(cx / CZ));
+                if (en <= 0 || put(j->out, nm, e, (size_t)en)) b->err = 1, fprintf(stderr, "n2i: cannot write chunk %s\n", nm);
+            }
+    free(c), free(e), free(u), free(b->v), free(b->o), b->v = b->o = nullptr;
+    j->s += now() - t;
+    return nullptr;
+}
 static int volume(const char *model, const char *in, const char *out)
 {
-    enum { CZ = 128, HALO = 32 };   /* output chunks; input halo of a block (the net's field is 26-29 voxels) */
     const int64_t ZB = getenv("N2I_ZB") ? atoll(getenv("N2I_ZB")) / CZ * CZ : 256;   /* block depth (a multiple of 128) */
+    const int64_t YB = getenv("N2I_YB") ? atoll(getenv("N2I_YB")) : 384;              /* block rows (3 blocks in flight, 2 f32 buffers each: ~30 GB of RAM at 8847 columns) */
     char p[1200];
     snprintf(p, sizeof p, "%s/.zattrs", in);
     char *at = slurp(p);
@@ -227,79 +315,69 @@ static int volume(const char *model, const char *in, const char *out)
              CZ, CZ, CZ, (long long)sh[0], (long long)sh[1], (long long)sh[2]);
     if (put(out, ".zarray", z, strlen(z)) || put(out, ".zattrs", at, strlen(at))) return fprintf(stderr, "n2i: cannot write %s\n", out), 1;
     blosc_init();
-    const int64_t YB = getenv("N2I_YB") ? atoll(getenv("N2I_YB")) : 512;   /* rows a block (blocks: ZB slices x YB rows x all columns, + the halo) */
+    /* the blocks, then a pipeline: block i + 1 read on one thread and block i - 1 written on another while the device runs block i */
+    int nb = 0;
+    blk *B = calloc((size_t)((sh[0] + ZB - 1) / ZB) * ((sh[1] + YB - 1) / YB), sizeof *B);
+    for (int64_t z0 = 0; z0 < sh[0]; z0 += ZB)
+        for (int64_t y0 = 0; y0 < sh[1]; y0 += YB) {
+            blk *b = &B[nb++];
+            b->z0 = z0, b->y0 = y0, b->zc = sh[0] - z0 < ZB ? sh[0] - z0 : ZB, b->yc = sh[1] - y0 < YB ? sh[1] - y0 : YB;
+            b->za = z0 - HALO > 0 ? z0 - HALO : 0, b->ya = y0 - HALO > 0 ? y0 - HALO : 0;
+            b->bz = (z0 + b->zc + HALO < sh[0] ? z0 + b->zc + HALO : sh[0]) - b->za, b->by = (y0 + b->yc + HALO < sh[1] ? y0 + b->yc + HALO : sh[1]) - b->ya;
+        }
     const double t0 = now();
     double run_s = 0, vox = 0;
     int64_t skipped = 0, ran = 0;
-    for (int64_t z0 = 0; z0 < sh[0]; z0 += ZB)
-        for (int64_t y0 = 0; y0 < sh[1]; y0 += YB) {
-            const int64_t zc = sh[0] - z0 < ZB ? sh[0] - z0 : ZB, yc = sh[1] - y0 < YB ? sh[1] - y0 : YB;
-            const int64_t za = z0 - HALO > 0 ? z0 - HALO : 0, zb = z0 + zc + HALO < sh[0] ? z0 + zc + HALO : sh[0];
-            const int64_t ya = y0 - HALO > 0 ? y0 - HALO : 0, yb = y0 + yc + HALO < sh[1] ? y0 + yc + HALO : sh[1];
-            const int64_t bz = zb - za, by = yb - ya, n = bz * by * sh[2];
-            float *v = malloc((size_t)n * 4), *o = malloc((size_t)n * 4);
-            if (nt_arr_read(a, (int64_t[]){za, ya, 0, bz, by, sh[2]}, NT_D_F32, v)) return fprintf(stderr, "n2i: read: %s\n", nt_data_error()), 1;
-            nt_vol_opts op = {.cin = 1, .src = v, .shape = {bz, by, sh[2]}, .dst = o, .skip_below = 1, .below = Below};
-            const double t1 = now();
-            if (nt_infer_volume(net, nullptr, &op)) return 1;
-            run_s += now() - t1, vox += (double)n, skipped += op.tiles_skipped, ran += op.tiles_run;
-            /* the core back to u8; skipped tiles (output exactly 0) keep the input */
-            uint8_t *u = malloc((size_t)zc * yc * sh[2]);
-            for (int64_t k = 0; k < zc; k++)
-                for (int64_t j = 0; j < yc; j++) {
-                    const size_t s0 = ((size_t)(z0 - za + k) * by + (size_t)(y0 - ya + j)) * sh[2];
-                    uint8_t *d = u + ((size_t)k * yc + j) * sh[2];
-                    for (int64_t i = 0; i < sh[2]; i++) {
-                        const float y = o[s0 + i];
-                        if (y == 0.0f) d[i] = (uint8_t)(v[s0 + i] + 0.5f);
-                        else {
-                            const float q = (y - Lo) / Kc + 0.5f;
-                            d[i] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
-                        }
-                    }
-                }
-            /* chunks of the block: 128^3 (the edge ones smaller in content, written whole) */
-            const size_t cn = (size_t)CZ * CZ * CZ;
-            uint8_t *c = malloc(cn), *e = malloc(cn + BLOSC_MAX_OVERHEAD);
-            for (int64_t cz = 0; cz < zc; cz += CZ)
-            for (int64_t cy = 0; cy < yc; cy += CZ)
-                for (int64_t cx = 0; cx < sh[2]; cx += CZ) {
-                    memset(c, 0, cn);
-                    for (int64_t k = 0; k < CZ && cz + k < zc; k++)
-                        for (int64_t j = 0; j < CZ && cy + j < yc; j++) {
-                            const int64_t w = sh[2] - cx < CZ ? sh[2] - cx : CZ;
-                            memcpy(c + ((size_t)k * CZ + j) * CZ, u + ((size_t)(cz + k) * yc + cy + j) * sh[2] + cx, (size_t)w);
-                        }
-                    const int en = blosc_compress_ctx(1, 1, 1, cn, c, e, cn + BLOSC_MAX_OVERHEAD, "zstd", 0, 1);
-                    char nm[96];
-                    snprintf(nm, sizeof nm, "%lld/%lld/%lld", (long long)((z0 + cz) / CZ), (long long)((y0 + cy) / CZ), (long long)(cx / CZ));
-                    if (en <= 0 || put(out, nm, e, (size_t)en)) return fprintf(stderr, "n2i: cannot write chunk %s\n", nm), 1;
-                }
-            free(c), free(e), free(u), free(v), free(o);
-            printf("n2i: slices %lld..%lld rows %lld..%lld: tiles %lldx%lldx%lld, %lld run, %lld skipped; %.0f s so far\n", (long long)z0, (long long)(z0 + zc - 1),
-                   (long long)y0, (long long)(y0 + yc - 1), (long long)op.tile_used[0], (long long)op.tile_used[1], (long long)op.tile_used[2], (long long)op.tiles_run, (long long)op.tiles_skipped, now() - t0);
-            fflush(stdout);
-        }
-    printf("n2i: %s -> %s: %lldx%lldx%lld, %lld tiles run, %lld skipped; net %.0f s (%.3g input voxels/s), all %.0f s\n", in, out, (long long)sh[0],
-           (long long)sh[1], (long long)sh[2], (long long)ran, (long long)skipped, run_s, vox / run_s, now() - t0);
-    nt_arr_close(a), free(at);
-    return 0;
+    job rj = {.a = a, .sh = {sh[0], sh[1], sh[2]}}, wj = {.out = out, .sh = {sh[0], sh[1], sh[2]}};
+    pthread_t rt, wt;
+    int rbusy = 0, wbusy = 0, bad = 0;
+    rj.b = &B[0], rd_blk(&rj);
+    for (int i = 0; i < nb && !bad; i++) {
+        blk *b = &B[i];
+        if (rbusy) pthread_join(rt, nullptr), rbusy = 0;
+        if (b->err) { fprintf(stderr, "n2i: read: %s\n", nt_data_error()), bad = 1; break; }
+        if (i + 1 < nb) rj.b = &B[i + 1], rbusy = !pthread_create(&rt, nullptr, rd_blk, &rj);
+        if (i + 1 < nb && !rbusy) rd_blk(&rj);
+        /* tiles of 128 x 512 x 512 by default: smaller ones skip more air but pay more halo (128 full slices of PHerc0306B: 384^2 134 s,
+           512^2 91 s, 640^2 101 s, nt's own pick, the largest that fits, 143 s) */
+        nt_vol_opts op = {.cin = 1, .src = b->v, .shape = {b->bz, b->by, sh[2]}, .dst = b->o, .skip_below = 1, .below = Below, .tile = {128, 512, 512}};
+        tile_env(&op);
+        const double t1 = now();
+        if (nt_infer_volume(net, nullptr, &op)) { bad = 1; break; }
+        run_s += now() - t1, vox += (double)b->bz * b->by * sh[2], skipped += op.tiles_skipped, ran += op.tiles_run;
+        b->run = op.tiles_run, b->skipped = op.tiles_skipped;
+        if (wbusy) pthread_join(wt, nullptr), wbusy = 0, bad |= wj.b->err;
+        wj.b = b, wbusy = !pthread_create(&wt, nullptr, wr_blk, &wj);
+        if (!wbusy) wr_blk(&wj), bad |= b->err;
+        printf("n2i: slices %lld..%lld rows %lld..%lld: tiles %lldx%lldx%lld, %lld run, %lld skipped; %.0f s so far\n", (long long)b->z0,
+               (long long)(b->z0 + b->zc - 1), (long long)b->y0, (long long)(b->y0 + b->yc - 1), (long long)op.tile_used[0], (long long)op.tile_used[1],
+               (long long)op.tile_used[2], (long long)op.tiles_run, (long long)op.tiles_skipped, now() - t0);
+        fflush(stdout);
+    }
+    if (rbusy) pthread_join(rt, nullptr);
+    if (wbusy) pthread_join(wt, nullptr), bad |= wj.b->err;
+    printf("n2i: %s -> %s: %lldx%lldx%lld in %d blocks, %lld tiles run, %lld skipped; device %.0f s (%.3g input voxels/s), reading %.0f s and "
+           "writing %.0f s on their threads; all %.0f s\n", in, out, (long long)sh[0], (long long)sh[1], (long long)sh[2], nb, (long long)ran,
+           (long long)skipped, run_s, vox / run_s, rj.s, wj.s, now() - t0);
+    nt_arr_close(a), free(at), free(B);
+    return bad;
 }
 
 int main(int argc, char **argv)
 {
     if (getenv("N2I_W")) Wd = atoi(getenv("N2I_W"));
     for (int i = 1; i + 1 < argc; i++)   /* options, taken out of argv */
-        if (!strcmp(argv[i], "--width") || !strcmp(argv[i], "--blend") || !strcmp(argv[i], "--below")) {
+        if (!strcmp(argv[i], "--width") || !strcmp(argv[i], "--blend") || !strcmp(argv[i], "--below") || !strcmp(argv[i], "--arch")) {
             const double v = atof(argv[i + 1]);
             if (argv[i][2] == 'w') Wd = (int)v;
+            else if (argv[i][2] == 'a') Arch = (int)v;
             else if (argv[i][3] == 'l') Blend = (float)v;
             else Below = (float)v;
             for (int j = i; j + 2 <= argc; j++) argv[j] = argv[j + 2];
             argc -= 2, i--;
         }
     if (argc == 5 && !strcmp(argv[1], "volume")) {
-        if (Blend < 0) Blend = 0.25f;
+        if (Blend < 0) Blend = 0;
         return volume(argv[2], argv[3], argv[4]);
     }
     if (Blend < 0) Blend = 0;
