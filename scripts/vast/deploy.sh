@@ -7,7 +7,7 @@ P=$(cd "$(dirname "$0")" && pwd)
 [ "$(readlink /proc/$$/fd/1)" = /dev/null ] && exec >> "$P/deploy.log" 2>&1; echo "== $(date +%F\ %T) deploy $*"
 case ${2:-} in
 ondemand) exec env PODS="$P" python3 "$P/vast.py" deploy "$1" --ondemand ;;
-big) exec env PODS="$P" VAST_GPU_GB=${VAST_BIG_GB:-30} python3 "$P/vast.py" deploy "$1" ;;   # (a job over 16 GB: 5090, PRO 6000)
+big) exec env PODS="$P" VAST_GPU_GB=${VAST_BIG_GB:-30} python3 "$P/vast.py" deploy "$1" --ondemand ;;   # (on-demand: two bid 5090s were stopped mid-prep, ssh refused, 2026-12-14)   # (a job over 16 GB: 5090, PRO 6000)
 [1-9]x*) n=${2%%x*} g=${2#*x}   # (NxGPU, e.g. 4x5090, 8xPRO6000: a box of N, its topology recorded; the per-GPU filters stay)
     case $g in PRO6000) g="RTX PRO 6000 WS" ;; [0-9]*) g="RTX $g" ;; esac
     exec env PODS="$P" VAST_NGPU=$n VAST_GPU_NAME="$g" python3 "$P/vast.py" deploy "$1" ;;
