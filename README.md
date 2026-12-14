@@ -32,6 +32,14 @@ its CPU emulator. `MCUDA_BACKEND=gpu` makes that an error.
     export LD_LIBRARY_PATH=/usr/lib/wsl/lib MCUDA_BACKEND=gpu NWC_BACKEND=gpu
     NWC_GEMM=bf16 build/examples/tinyconv 60
 
+The GPU driver: mcudahw runs on **nvrm** by default (microc's nvrm: NVIDIA's kernel driver driven directly, no NVIDIA
+user space, our own SASS for every kernel), with **libcuda** (NVIDIA's user-space driver) as the fallback: on a kernel
+driver nvrm does not know (580 to 621), or a GPU it cannot open, mcuda says so once and takes libcuda.
+`MCUDA_DRIVER=libcuda` (or `nvrm`) chooses for a process; a machine whose GPUs other users share keeps the word
+`libcuda` in `~/.config/mcuda/driver` (`MCUDA_DRIVER_FILE`), which applies when `MCUDA_DRIVER` is unset. nvrm has been
+checked alone on a GPU and beside processes of its own (testmodes at -j 8, a gate's mode suites), not beside other
+users' contexts: forlindesk2 keeps libcuda that way, and a gate's jobs that share one GPU (`SHARED=`) run on libcuda.
+
 Tests register with `NWC_TEST(name)` after `static int test_name(void)` (0 pass, `NWC_SKIP` skip) in any `*_test.c`,
 or `NWC_TEST_F(name, flags)`: `NWC_T_QUICK` (in `--quick`), `NWC_T_SOLO` (runs alone), `NWC_T_TUNE` (keeps the tuner,
 the schedule search and the precompile workers on), `NWC_T_PLAIN` (runs with `NWC_ACT*` unset: inherently f32, as
@@ -218,6 +226,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 |---|---|
 | `NWC_BACKEND` | `ref`, `cpu` (default), `gpu` |
 | `MCUDA_BACKEND` | mcuda's: `gpu` errors if no driver, `cpu` forces the emulator (set `LD_LIBRARY_PATH=/usr/lib/wsl/lib` on WSL) |
+| `MCUDA_DRIVER` | mcudahw's driver: `nvrm` (default where nvrm knows the kernel driver) or `libcuda`; unset, `~/.config/mcuda/driver` (`MCUDA_DRIVER_FILE`) may hold `libcuda` for a machine whose GPUs are shared |
 | `NWC_MCC` | path of the `mcc` the JIT runs (default `~/.local/mcc/mcc`) |
 | `NWC_CACHE` | compile / tune / schedule cache directory; when set, mcuda's cache of the kernels' machine code (own SASS or ptxas) is `<cache>/mcudahw` unless `MCUDA_CACHE` says otherwise, so one shared directory serves both |
 | `NWC_CUDA_ARCH` | mcc flag for the target, e.g. `--cuda-arch=890`; default the device's (`--cuda-arch=1200a` on an RTX 50xx) |
