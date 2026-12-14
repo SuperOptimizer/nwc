@@ -142,6 +142,14 @@ static const char *num(char ty, int64_t v)
         }
     return s;
 }
+/* a stochastic rounding's seed in a GPU kernel's text: salted with the step at run time (mxq.inc nwc_srs) from the step word,
+   whose address is a parameter (the marker P: jit.c klift, its value the device's word at each launch, nwc_gpu_launch) */
+const char *nwc_srseed(uint64_t seed)
+{
+    char *s = ring();
+    snprintf(s, 160, "nwc_srs(%lluull, \001P0\002)", (unsigned long long)seed);
+    return s;
+}
 static const char *numf(double v)   /* a float constant */
 {
     const float f = (float)v;
@@ -728,7 +736,7 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         if (seed) sb(b, "                const uint64_t qi = (uint64_t)(((int64_t)%s * %s + blk * %d + j0) * %s + (int64_t)%s);\n", udiv("(unsigned)pos", S),
                      num('l', C), bw, num('l', S), umod("(unsigned)pos", S));
         for (int i = 0; i < cpt; i++) {
-            if (seed) sb(b, "                const float g%d = nwc_q_%s(w%d * m, nwc_sr_u(%s, qi + %dull * %s), 1);\n", i, f4 ? "e2m1" : "e4m3", i, num('L', (int64_t)seed), i, num('L', S));
+            if (seed) sb(b, "                const float g%d = nwc_q_%s(w%d * m, nwc_sr_u(%s, qi + %dull * %s), 1);\n", i, f4 ? "e2m1" : "e4m3", i, nwc_srseed(seed), i, num('L', S));
             else if (!f4 && !nwc_q8_requant) sb(b, "                const float g%d = w%d * m;\n", i, i); /* (only encoded: enc(q(y)) = enc(y), mx_test.c mx_codec) */
             else sb(b, "                const float g%d = nwc_q_%s(w%d * m, 0.0f, 0);\n", i, f4 ? "e2m1" : "e4m3", i);
         }
@@ -2861,7 +2869,7 @@ static int gemm_sr(const kern *k)
     if (gemm_nv(k) && e && (*e == 'a' || *e == 'b')) return *e == 'b';
     return !gemm_nv(k) || !k->sqseed ? -1 : k->grole == 1 ? 0 : k->grole == 2 ? 1 : -1;
 }
-static unsigned long long gemm_srseed(const kern *k) { return k->sqseed ? (unsigned long long)k->sqseed : 0x5eedull; }
+static uint64_t gemm_srseed(const kern *k) { return k->sqseed ? k->sqseed : 0x5eedull; }
 enum { GQA = 1024 };   /* (jit.c agrid the same) */   /* (the amax kernel's blocks an operand: 256 were latency bound, 2.5x mxfp4's pre-pass) */
 static int gemm_sbk(const kern *k) { return gemm_nv(k) ? 16 : 32; }   /* (k a scale) */
 static int gemm_kpb(const kern *k) { return gemm_f4p(k) ? 2 : 1; }   /* (k a code byte) */
@@ -3058,8 +3066,8 @@ static void emit_cu_gemm_pre(sbuf *b, const jprog *p, int ki, const char *name)
                 for (int ii = 0; ii < 8; ii++) {
                     const int xi = jw * 8 + ii;
                     if (gemm_sr(k) == op)
-                        sb(b, "        w%d |= g%d > 0.f ? (uint32_t)nwc_e2m1(nwc_q_e2m1(xv%d / g%d, nwc_sr_u(%lluull, ((uint64_t)v0 * %lldull + (uint64_t)r) * %lldull + (uint64_t)kb2 * 32u + %du), 1)) << %d : 0u;\n",
-                           jw, xi >= 16, xi, xi >= 16, gemm_srseed(k), R, K, xi, 4 * ii);
+                        sb(b, "        w%d |= g%d > 0.f ? (uint32_t)nwc_e2m1(nwc_q_e2m1(xv%d / g%d, nwc_sr_u(%s, ((uint64_t)v0 * %lldull + (uint64_t)r) * %lldull + (uint64_t)kb2 * 32u + %du), 1)) << %d : 0u;\n",
+                           jw, xi >= 16, xi, xi >= 16, nwc_srseed(gemm_srseed(k)), R, K, xi, 4 * ii);
                     else sb(b, "        w%d |= g%d > 0.f ? (uint32_t)nwc_e2m1(nwc_q_e2m1(xv%d / g%d, 0.f, 0)) << %d : 0u;\n", jw, xi >= 16, xi, xi >= 16, 4 * ii);
                 }
             }
@@ -3123,7 +3131,7 @@ static void emit_cu_gemm_pre(sbuf *b, const jprog *p, int ki, const char *name)
             sb(b, "    const int sr = blockIdx.y == %d;\n", gemm_sr(k));
             sb(b, "    if (sg > 0.f) {\n");
             for (int i = 0; i < 4; i++)
-                sb(b, "        x%d = nwc_q_e2m1(x%d / sg, sr ? nwc_sr_u(%lluull, qi + %du) : 0.f, sr);\n", i, i, gemm_srseed(k), i);
+                sb(b, "        x%d = nwc_q_e2m1(x%d / sg, sr ? nwc_sr_u(%s, qi + %du) : 0.f, sr);\n", i, i, nwc_srseed(gemm_srseed(k)), i);
             sb(b, "    }\n");
         } else sb(b, "    if (sg > 0.f) x0 = nwc_q_e2m1(x0 / sg, 0.f, 0), x1 = nwc_q_e2m1(x1 / sg, 0.f, 0), x2 = nwc_q_e2m1(x2 / sg, 0.f, 0), x3 = nwc_q_e2m1(x3 / sg, 0.f, 0);\n");
         sb(b, "    else x0 = x1 = x2 = x3 = 0.f;\n    if (sc && !(sub & 3)) *sc = (uint8_t)sc8;\n");

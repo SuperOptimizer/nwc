@@ -44,6 +44,8 @@ int x_subst(xpool *, int e, int v, int with);   /* e with variable v replaced */
 int x_node(xpool *, xn);                         /* the node as given, unsimplified */
 
 /* ---- programs (lower.c) ---- */
+#define NWC_PV_SR 0x5352737465705057ull   /* a kernel's lifted parameter that is the step word's address (jit.c klift, marker P) */
+void nwc_sr_upload(void *stream);         /* jit.c: the step (graph.c nwc_sr_step) to the current device's step word */
 #define NWC_DV 9   /* a direct conv's variant parameters (conv_cu.c plan) */
 typedef enum { SB_TEMP, SB_INPUT, SB_PARAM, SB_EXT } sbkind;
 /* slot storage besides nt_dtype (NWC_ACT): bf16; e4m3 bytes or e2m1 nibbles (element i in byte i / 2, bits 4 (i & 1)), then one
@@ -276,6 +278,7 @@ typedef struct jprog {
     void *gexec;                      /* cudaGraphExec_t */
     void **gB, **gdst;                /* the bindings it was captured with */
     int gruns, gcaptures, nograph;
+    uint64_t srn;   /* its runs so far: stochastic rounding's step (nwc.h nwc_sr_set) */
     int nrep;                         /* data parallel: the replicas its all-reduces span (0: none) */
     void *dp;                         /* their state (dp.c) */
     struct jprog *next;
@@ -327,6 +330,7 @@ int nwc_conv_params(const kern *, int vals[NWC_DV][8]);           /* the tuner's
 int nwc_conv_variant(const kern *, const int dv[NWC_DV], char *sig, size_t n);   /* 0: no such plan; else its signature */
 double nwc_conv_model(const kern *, const int dv[NWC_DV], int sms, int thr_sm, size_t smem_sm, int *fam, double feat[3]);   /* the tuner's cost model (lower: faster) */
 uint64_t nwc_conv_geom(const kern *, int sp);   /* its geometry, not its text (sp 0: nor its batch and extents): the key of the tuner's shipped picks */
+const char *nwc_srseed(uint64_t seed);   /* emit.c: a GPU kernel's stochastic-rounding seed, salted with the step at run time */
 int nwc_emit_lift(int on);   /* emit.c: its sizes as markers (lift_on), the old value */
 int nwc_cu_load_text(char *buf, size_t n, const jprog *p, int s, int i);   /* emit.c: slot s's load at t<i> as an expression writes it */
 extern int nwc_conv_cands_done;   /* NWC_CONV_CANDS=1: the convs' candidates compiled so far (jit.c nwc_conv_cands_cc) */

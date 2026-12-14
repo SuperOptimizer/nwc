@@ -56,6 +56,9 @@ FI float nwc_dec_e4m3(unsigned b) {
 #endif
 /* the uniform of a stochastically rounded element: 24 bits of its hash, exact in float */
 F float nwc_sr_u(uint64_t seed, uint64_t i) { return (float)(nwc_hash(seed, i) >> 40) * 0x1p-24f; }
+/* a site's seed salted with the step (graph.c nwc_sr_seed): st the address of the step word the run uploads (jit.c sr_upload; 0
+   in a frozen or tuned kernel: the seed as it is) */
+F uint64_t nwc_srs(uint64_t seed, unsigned long long st) { const uint64_t s = st ? *(const uint64_t *)st : 0; return s ? nwc_hash(seed, s) | 1 : seed; }
 /* y (already block-scaled: |y| <= qmax) on the e4m3 / e2m1 grid: nearest even, or (sr) down or up with probability the distance
    to the grid point below over the step: up when u < that fraction. Every operation exact. */
 F float nwc_q_e4m3(float y, float u, int sr) {

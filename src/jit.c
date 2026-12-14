@@ -411,6 +411,32 @@ static void ck(cudaError_t e, const char *what)
 {
     if (e) nwc_fail("%s: CUDA error %d (%s)", what, (int)e, cudaGetErrorString(e));
 }
+/* ---- the step word (stochastic rounding keyed by the step: graph.c nwc_sr_step, mxq.inc nwc_srs): a device's 8 bytes, its
+   address a kernel's parameter (NWC_PV_SR), the step uploaded before each run (nwc_sr_upload; a captured graph keeps the
+   address). sr_none: a null address, the seeds as they are (the tuners) ---- */
+static unsigned long long sr_none, sr_addr[64];
+static int sr_used;
+static unsigned long long sr_word(void)
+{
+    int dev = 0;
+    cudaGetDevice(&dev);
+    return dev >= 0 && dev < 64 ? sr_addr[dev] : 0;
+}
+void nwc_sr_upload(void *stream)
+{
+    if (!sr_used) return;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) return;
+    static uint64_t val[64];
+    if (!sr_addr[dev]) {
+        void *m = nullptr;
+        ck(cudaMalloc(&m, 8), "step word");
+        sr_addr[dev] = (unsigned long long)(uintptr_t)m;
+    }
+    val[dev] = nwc_sr_step();
+    ck(cudaMemcpyAsync((void *)(uintptr_t)sr_addr[dev], &val[dev], 8, cudaMemcpyHostToDevice, (cudaStream_t)stream), "step word upload");
+}
 
 /* ---- parameters: a double value for the reference, a float copy per backend ---- */
 static size_t pbytes(const nt_node *p) { return (size_t)nwc_numel(p) * sizeof(float); }
@@ -1127,6 +1153,7 @@ static void tune(jprog *p, void **scratch)
                 continue;
             }
             for (int s2 = 0; s2 < ns; s2++) args[s2] = &scratch[sl2[s2]];
+            args[ns] = (void *)&sr_none;   /* (a candidate's step word, if it has one: none, the seeds as they are) */
             /* successive halving: each loaded and run once, then the faster of 3 more for those within 10 % of the best */
             double t[64];
             const char *names[64];
@@ -1483,7 +1510,7 @@ static void **cargs(ctune *t, int c)
     const int n = c < 0 ? t->wnpv : t->npv[c];
     uint64_t *v = c < 0 ? t->wpv : t->pv[c];
     if (t->ns + n > 512) nwc_fail("tune: conv kernel %d: %d arguments", t->i, t->ns + n);
-    for (int j = 0; j < n; j++) t->args[t->ns + j] = &v[j];
+    for (int j = 0; j < n; j++) t->args[t->ns + j] = v[j] == NWC_PV_SR ? (void *)&sr_none : &v[j];
     return t->args;
 }
 /* its buffers allocated and each candidate loaded, by a launch of one block (that costs nothing to run) */
@@ -2082,7 +2109,7 @@ static char *klift(const char *s, uint64_t **pv, int *npv)
     decl[0] = 0;
     for (int i = 0; i < n; i++) {
         const char *t = P[i].ty == 'i' ? "int" : P[i].ty == 'u' ? "unsigned" : P[i].ty == 'l' ? "long long" : P[i].ty == 'f' ? "float" : "unsigned long long";
-        if (!strchr("iulLfD", P[i].ty)) nwc_fail("klift: marker type %c", P[i].ty);
+        if (!strchr("iulLfDP", P[i].ty)) nwc_fail("klift: marker type %c", P[i].ty);
         dl += (size_t)sprintf(decl + dl, ", %s nwcP%d", t, i);
     }
     size_t c2 = o + 64, o2 = 0;
@@ -2113,6 +2140,7 @@ static char *klift(const char *s, uint64_t **pv, int *npv)
         switch (P[i].ty) {
         case 'i': case 'u': case 'f': v[i] = (uint32_t)P[i].v; break;
         case 'D': v[i] = nwc_udiv_magic(P[i].v); break;
+        case 'P': v[i] = NWC_PV_SR, sr_used = 1; break;   /* (the step word's address, put in at each launch) */
         default: v[i] = P[i].v; break;
         }
     free(P);
@@ -2139,6 +2167,7 @@ char *nwc_kc_lits(char *s)
         case 'L': o += (size_t)sprintf(out + o, "%lluull", (unsigned long long)v); break;
         case 'f': o += (size_t)sprintf(out + o, "nwc_float(0x%08xu)", (unsigned)v); break;
         case 'D': o += (size_t)sprintf(out + o, "%lluull", (unsigned long long)nwc_udiv_magic(v)); break;
+        case 'P': o += (size_t)sprintf(out + o, "0ull"); break;   /* (a frozen program: no step word, the seeds as they are) */
         default: nwc_fail("kc_lits: marker type %c", q[1]);
         }
         q = e + 1;
@@ -2153,8 +2182,11 @@ static char *kc_canon0(const char *body0, const char *name, char nm[32], uint64_
     int n0;
     char *lifted = klift(body0, &v0, &n0);
     if (pv) *pv = v0, *npv = n0;
-    else if (n0) nwc_fail("kcanon: kernel %s takes its sizes as arguments here", name);
-    else free(v0);
+    else {   /* (the step word alone: the GEMM tuner passes a null address, nwc_sr_none) */
+        for (int i = 0; i < n0; i++)
+            if (v0[i] != NWC_PV_SR) nwc_fail("kcanon: kernel %s takes its sizes as arguments here", name);
+        free(v0);
+    }
     char *body = nwc_kc_ids(lifted);
     free(lifted);
     char *z = kc_rename(body, name, "\001");
@@ -2877,7 +2909,11 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
     for (int s = 0; s < l->ns; s++) args[s] = &B[l->sl[s]];
     const kern *k = &p->k[i];   /* (then its sizes: emit.c lift_on) */
     if (l->ns + k->npv > 512) nwc_fail("launch %s: %d arguments", l->name, l->ns + k->npv);
-    for (int j = 0; j < k->npv; j++) args[l->ns + j] = (void *)&k->pv[j];
+    unsigned long long srw = 0;
+    for (int j = 0; j < k->npv; j++) {
+        if (k->pv[j] == NWC_PV_SR && !srw) srw = sr_word();
+        args[l->ns + j] = k->pv[j] == NWC_PV_SR ? (void *)&srw : (void *)&k->pv[j];
+    }
     if (l->aname) {   /* (nvfp4's operand maxima: emit.c emit_cu_gemm_amax) */
         const int ea = __mcuda_launch(p->kmod[i], l->aname, l->agrid, l->pblock, 0, stream, args);
         if (ea) nwc_fail("launch %s: CUDA error %d (%s)", l->aname, ea, cudaGetErrorString((cudaError_t)ea));
@@ -3179,6 +3215,7 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
     prof_init();
     const double jf0 = nwc_wall();
     const int jfirst = !p->gruns;
+    nwc_sr_set(p->srn++), nwc_sr_upload(gstream);   /* (before a capture: the graph keeps the word's address, not its value) */
     if (jfirst && !p->novq) preload(p);   /* (an overlapped build's: each part as it is made, ov_wait) */
     int reads = 0;
     for (int i = 0; i < p->nroot; i++) reads |= p->root[i].kind == 2;
@@ -3296,6 +3333,7 @@ static void prog_drop(jprog *p)
 void nwc_jit_reset(void)
 {
     retire();
+    nwc_sr_reset();
     nwc_freeze_reset();
     if (nprof) prof_dump();   /* (the profile names the programs' kernels: before they go) */
     for (size_t i = 0; i < tabcap; i++)

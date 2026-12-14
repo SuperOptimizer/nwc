@@ -946,6 +946,8 @@ void nwc_dp_run(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_no
         }
     }
     free(L);
+    nwc_sr_set(p->srn++);
+    for (int r = 0; r < N && gpu; r++) setdev(d, d->dev[r]), nwc_sr_upload(rs[r]);   /* (each device's step word) */
     /* multi-node: an all-reduce's result goes to the network as it is ready (the CPU: at once; the GPU: downloaded on the
        communication stream, handed over in order when the host first has to wait for one), and comes back before the
        first kernel that reads it */

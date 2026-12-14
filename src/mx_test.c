@@ -175,6 +175,72 @@ static int act_case(const char *fmt, int sr, int N, int Ci, int C1, int C2, int 
     return bad;
 }
 
+/* stochastic rounding keyed by the step (nwc.h nwc_sr_set): a program's second run rounds with other uniforms than its first,
+   the reference's second run of the graph the same ones (the GPU against it at each run); NWC_SR_STEP=0 the same every run */
+static int sr_step_case(void)
+{
+    if (!have_gpu()) return printf("  sr step: no GPU run time\n"), 0;
+    enum { N = 2, Ci = 8, C1 = 40, C2 = 16, D = 5 };
+    const int64_t V = (int64_t)D * (D + 1) * (D + 2), nin[4] = {N * Ci * V, C1 * Ci * 27, C2 * C1 * 27, N * C2 * V};
+    const int64_t tot = nin[3] + nin[1] + nin[2] + nin[0];
+    float *in[4], *o[2][3];
+    uint64_t h = 7;
+    for (int t = 0; t < 4; t++) {
+        in[t] = malloc(sizeof(float) * (size_t)nin[t]);
+        const double sc = t == 0 ? 2 : t == 3 ? 1e-3 : 1 / sqrt(27.0 * (t == 1 ? Ci : C1));
+        for (int64_t i = 0; i < nin[t]; i++) h = nwc_hash(h, (uint64_t)i), in[t][i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * sc);
+        if (t == 1 || t == 2) {   /* (exact in e4m3 under any block scale, as act_case) */
+            const double s2 = exp2(floor(log2(sc * 2)));
+            for (int64_t i = 0; i < nin[t]; i++) in[t][i] = (float)(nearbyint(in[t][i] / s2 * 16) / 8 * s2);
+        }
+    }
+    setenv("NWC_ACT", "fp8", 1), setenv("NWC_ACT_SR", "1", 1);
+    int bad = 0;
+    for (int off = 0; off < 2; off++) {
+        if (off) setenv("NWC_SR_STEP", "0", 1);
+        nwc_jit_reset();
+        for (int run = 0; run < 2; run++)
+            for (int c = 0; c < 3; c++) o[run][c] = malloc(sizeof(float) * (size_t)tot);
+        for (int bk = 0; bk < 2; bk++) {   /* (two steps of one graph: nt_free_all after both, net's would drop the program) */
+            if (bk) setenv("NWC_GEMM", "bf16", 1);
+            nwc_set_backend(bk ? BK_GPU : BK_REF);
+            const int64_t xs[5] = {N, Ci, D, D + 1, D + 2}, w1s[5] = {C1, Ci, 3, 3, 3}, w2s[5] = {C2, C1, 3, 3, 3}, ys[5] = {N, C2, D, D + 1, D + 2};
+            nt W1 = nt_param("w1", 5, w1s), W2 = nt_param("w2", 5, w2s);
+            nt_param_set(W1, in[1]), nt_param_set(W2, in[2]);
+            for (int run = 0; run < 2; run++) {
+                nt_step_begin();
+                nt X = nt_input(NT_F32, 5, xs, in[0]), R = nt_input(NT_F32, 5, ys, in[3]);
+                nt hh = nt_relu(nt_adds(nt_conv(X, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1), 0.1));
+                nt y = nt_conv(hh, W2, nullptr, (int[]){1, 1, 1}, nullptr, 1), g[3];
+                nt_grad(nt_sum_all(nt_mul(y, R)), 3, (nt[]){W1, W2, X}, g);
+                const int64_t ny = nt_numel(y), n1 = nt_numel(W1), n2 = nt_numel(W2);
+                float *d = o[run][bk];
+                nt_out(y, d), nt_out(g[0], d + ny), nt_out(g[1], d + ny + n1), nt_out(g[2], d + ny + n1 + n2);
+                nt_step_end();
+            }
+            nt_free_all();
+            unsetenv("NWC_GEMM");
+        }
+        double dr = 0, mx = 0, e[2] = {0, 0};
+        for (int64_t i = 0; i < tot; i++) {
+            mx = fmax(mx, fabs(o[0][0][i])), dr = fmax(dr, fabs((double)o[1][0][i] - o[0][0][i]));
+            for (int run = 0; run < 2; run++) e[run] = fmax(e[run], fabs((double)o[run][1][i] - o[run][0][i]));
+        }
+        const int ok = e[0] <= 1e-5 * mx && e[1] <= 1e-5 * mx && (off ? dr == 0 : dr > 0);
+        printf("  sr step%s: the reference's runs differ by %.1e, the GPU against it %.1e %.1e %s\n", off ? " (NWC_SR_STEP=0)" : "", dr / mx, e[0] / mx,
+               e[1] / mx, ok ? "ok" : "FAIL");
+        bad |= !ok;
+        for (int run = 0; run < 2; run++)
+            for (int c = 0; c < 3; c++) free(o[run][c]);
+    }
+    unsetenv("NWC_ACT"), unsetenv("NWC_ACT_SR"), unsetenv("NWC_SR_STEP");
+    nwc_jit_reset();
+    nwc_set_backend(BK_CPU);
+    for (int t = 0; t < 4; t++) free(in[t]);
+    return bad;
+}
+static int test_sr_step(void) { return sr_step_case(); }
+NWC_TEST_F(sr_step, NWC_T_QUICK | NWC_T_PLAIN);
 static int test_act_quant(void)
 {
     int bad = 0;

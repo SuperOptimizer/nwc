@@ -196,6 +196,15 @@ nt_node **nwc_graphopt_roots(int nr, nt_node *const *roots, const int *kinds, nt
 void nwc_graphopt_reset(void);
 const char *nwc_graphopt_last(int *searches);   /* tests: the last report, the searches run so far */
 uint64_t nwc_hash(uint64_t seed, uint64_t i);
+/* stochastic rounding's step: the uniforms keyed by (step, site seed, flat index). The step is the run's number among the runs
+   of its program (jit.c run_gpu, dp.c; the reference: of its graph, graph.c), so a graph's first run on any backend rounds
+   alike; set before each run (nwc_sr_set). nwc_sr_step: it (0: the seed as it is; NWC_SR_STEP=0 always 0, the same uniforms
+   every step, as before); nwc_sr_seed: a seed salted with it (mxq.inc nwc_srs on the device, from the word the run uploads:
+   jit.c nwc_sr_upload). The CPU backend's kernels keep the seed as it is */
+uint64_t nwc_sr_step(void);
+uint64_t nwc_sr_seed(uint64_t seed);
+void nwc_sr_set(uint64_t step);
+void nwc_sr_reset(void);
 void nwc_ref_quant_store(const nt_node *q, const double *x, double *o);   /* x stored as the OP_QUANT q (a[0..2]) stores it */
 double nwc_quant(double v, int fmt);   /* one value to bf16, f16, e4m3 or e5m2 (round to nearest) */
 

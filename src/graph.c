@@ -118,6 +118,32 @@ int nwc_mm_role(int64_t site, int64_t *parent)
 }
 
 /* ---- steps ---- */
+static uint64_t sr_cur;   /* (this run's step) */
+static struct { uint64_t h, n; } *sr_ref;   /* (the reference's runs of each graph, by its key's hash) */
+static int sr_nref;
+void nwc_sr_set(uint64_t step) { sr_cur = step; }
+uint64_t nwc_sr_step(void)
+{
+    const char *e = getenv("NWC_SR_STEP");
+    return e && !strcmp(e, "0") ? 0 : sr_cur;
+}
+static void sr_ref_step(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets)
+{
+    char *key = nwc_graph_key(nr, roots, kinds, targets, BK_REF);
+    uint64_t h = 1469598103934665603ull;
+    for (const char *c = key; *c; c++) h = (h ^ (uint8_t)*c) * 1099511628211ull;
+    free(key);
+    int i = 0;
+    while (i < sr_nref && sr_ref[i].h != h) i++;
+    if (i == sr_nref) sr_ref = realloc(sr_ref, sizeof *sr_ref * (size_t)(sr_nref + 1)), sr_ref[sr_nref].h = h, sr_ref[sr_nref++].n = 0;
+    nwc_sr_set(sr_ref[i].n++);
+}
+uint64_t nwc_sr_seed(uint64_t seed)
+{
+    const uint64_t s = nwc_sr_step();
+    return seed && s ? nwc_hash(seed, s) | 1 : seed;
+}
+void nwc_sr_reset(void) { sr_cur = 0, sr_nref = 0; }
 void nt_step_begin(void)
 {
     if (nwc_cur.open) nwc_fail("nt_step_begin: a step is already open");
@@ -176,6 +202,7 @@ void nt_step_end(void)
     }
     if (nr && nwc_backend() != BK_REF) nwc_sched_force = jsc, nwc_jit_run(nr, roots, kinds, targets, dst), nwc_sched_force = -1;
     else if (nr) {
+        sr_ref_step(nr, roots, kinds, targets);
         nwc_ref_run(nr, roots);
         for (int i = 0; i < nwc_cur.nout; i++) {
             const nt_node *t = roots[i];

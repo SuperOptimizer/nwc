@@ -61,7 +61,7 @@ static inline float nwc_bf16(float v)
 static void quant_store(const nt_node *t, const double *xv, double *o)
 {
     const int ax = (int)t->a[1] - 1, f = (int)t->a[0];
-    const uint64_t seed = (uint64_t)t->a[2];
+    const uint64_t seed = nwc_sr_seed((uint64_t)t->a[2]);   /* (salted with the step: graph.c nwc_sr_step) */
     const int64_t n = nwc_numel(t), L = t->shape[ax];
     if (f == NT_FMT_BF16) {
         for (int64_t i = 0; i < n; i++) o[i] = nwc_bf16((float)xv[i]);
@@ -187,7 +187,7 @@ static void conv_walk(const nt_node *t, const nt_node *x, const nt_node *w, cons
 static void wg_mx(const nt_node *t, const nt_node *x, const nt_node *g, const double *xv, const double *gv, double *out)
 {
     const int f4 = t->a[6] == NT_FMT_MX4;
-    const uint64_t seed = (uint64_t)t->a[7];
+    const uint64_t seed = nwc_sr_seed((uint64_t)t->a[7]);
     const int64_t N = x->shape[0], Ci = x->shape[1], Co = g->shape[1], D = x->shape[2], H = x->shape[3], W = x->shape[4], R = N * D * H;
     double *gq = malloc(sizeof *gq * (size_t)(N * Co * D * H * W)), *vq = malloc(sizeof *vq * (size_t)(3 * N * Ci * D * H * W));
     float v[32];
