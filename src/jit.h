@@ -179,6 +179,7 @@ typedef struct {
        and whether a conv runs on the bf16 tensor cores */
     double rbytes, rmacs;
     int s2d;        /* CONV: its input a space-to-depth (lower.c s2d_x), never a plain load of a buffer */
+    int cs[3];      /* CONV forward form, natively strided (lower.c s2d_native): its stride along z, y, x (0 or 1: none) */
     double tmacs;   /* CONV: the multiply-adds of the conv it stands for, when it does more (a space-to-depth's zero taps) */
     int rbf;
     int hm, *hsl;                     /* GPU, a map: hm > 1 the kernels of hm identical maps fused horizontally (lower.c hfuse), member m
