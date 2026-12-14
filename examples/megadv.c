@@ -1022,6 +1022,9 @@ static int ssl(int argc, char **argv)
             nt_out(l.loss, lv), nt_out(l.dino, lv + 1), nt_out(l.ibot, lv + 2), nt_out(l.kol, lv + 3), nt_out(l.rec, lv + 4), nt_out(l.up, lv + 5);
             nt_step_end();
             for (int j = 0; j < 6; j++) lv[j] += l0[j];
+            if (STATS)   /* (the losses only: the entropies, prototype use and feature stds are the whole step's graph's, 0 here) */
+                fprintf(stderr, "stats %d loss %.5f dino %.5f ibot %.5f koleo %.5f rec %.5f up %.5f dent 0 ient 0 duse 0/0 iuse 0/0 sstd 0 tstd 0\n",
+                        it, lv[0], lv[1], lv[2], lv[3], lv[4], lv[5]);
             ts[it] = (now() - t0) * 1e3;
             if (getenv("MEGADV_VERBOSE")) fprintf(stderr, "step %d %.1f ms loss %.4f dino %.4f ibot %.4f koleo %.4f rec %.4f up %.4f\n", it, ts[it], lv[0], lv[1], lv[2], lv[3], lv[4], lv[5]);
             continue;
