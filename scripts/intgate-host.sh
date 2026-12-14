@@ -87,6 +87,9 @@ JOB=$1 SHARED=0
 # (SHARED=GB: a job whose GPU memory is known, beside other such jobs of this run: the lock shared, and a net's step
 # planned for GB (NWC_VRAM), not for whatever another job left free when it was lowered: the same plan whatever ran beside)
 case ${2:-} in SHARED=[1-9]*) SHARED=1 GB=${2#SHARED=} ;; esac
+# (a job beside others on one GPU: libcuda, the driver checked beside other contexts; nvrm, mcuda's default, runs the
+# jobs that have their GPU to themselves - README "The GPU driver")
+[ $SHARED = 1 ] && [ -z "${MCUDA_DRIVER:-}" ] && export MCUDA_DRIVER=libcuda
 O=$HW/out/$(echo "$JOB" | tr ':/' '__')
 mkdir -p "$O"
 # the host's lock: one job at a time, and only this run's

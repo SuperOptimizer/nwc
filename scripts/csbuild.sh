@@ -16,7 +16,8 @@ G=$U/libc/glibc/include
 shift 2; [ $# -gt 0 ] && shift
 T=${*:-examples/winding}
 cd $U
-sed 's|sh cuda/hw/mklib.sh "\$CC"|sh cuda/hw/mklib.sh "$MCC"|' mkcuda.sh > $N/.mkcuda-glibc.sh   # (the device library: plain mcc)
+MK=mkcuda.sh; [ -f cuda/mkcuda.sh ] && MK=cuda/mkcuda.sh   # (microcuda vendored at cuda/ from the bump after e12451d)
+sed 's|sh cuda/hw/mklib.sh "\$CC"|sh cuda/hw/mklib.sh "$MCC"|' $MK > $N/.mkcuda-glibc.sh   # (the device library: plain mcc)
 HWCC="$M -mglibc -isystem $G" sh $N/.mkcuda-glibc.sh $M $N/cs-hw hw
 rm -f $N/.mkcuda-glibc.sh
 cd $N
