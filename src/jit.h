@@ -338,7 +338,7 @@ int nwc_sms(void);   /* the device's SMs (conv_cu.c) */
 int64_t nwc_gemm_tiles(const kern *, const gcfg *);   /* a GEMM's output tiles under a schedule (emit.c) */
 int nwc_scatter_fin(const kern *);                    /* a scatter's exact sums: k<i>_f joins them (emit.c) */
 int nwc_gemm_fin(const kern *, const gcfg *);         /* split-K, deterministic: its sums by a kernel after it, k<i>_f */
-unsigned nwc_gemm_shm(const gcfg *);   /* a GEMM schedule's dynamic shared bytes (emit.c) */
+unsigned nwc_gemm_shm(const kern *, const gcfg *);   /* a GEMM schedule's dynamic shared bytes (emit.c) */
 int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weights' elements and type */
 /* attn_cu.c: the flash-attention kernels on the tensor cores (NWC_GEMM=bf16), their launch shape */
 int nwc_attn_tc(const kern *);                                  /* 0: the scalar kernel of emit.c */

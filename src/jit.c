@@ -1121,7 +1121,7 @@ static void tune(jprog *p, void **scratch)
                     for (int it = 0; it < (pass ? 3 : 2); it++) {
                         nwc_jt.ngl++;
                         const double t0 = wall();
-                        if (__mcuda_launch(m, names[r], grid[r], block[r], nwc_gemm_shm(&g->cand[c]), nullptr, args)) { cudaGetLastError(), t[r] = 1e30; break; }
+                        if (__mcuda_launch(m, names[r], grid[r], block[r], nwc_gemm_shm(k, &g->cand[c]), nullptr, args)) { cudaGetLastError(), t[r] = 1e30; break; }
                         ck(cudaDeviceSynchronize(), "tune");
                         const double dt = wall() - t0;
                         if ((pass || it) && dt < t[r]) t[r] = dt;   /* (the first run loads the kernel) */
@@ -2413,7 +2413,7 @@ static void prof_desc(const jprog *p, int ki, profent *e)
                  (int)p->slot[k->out].dt == ST_BF16 ? "store-bf16" : (int)p->slot[k->out].dt == ST_MX8 ? "store-fp8" : "store-mx4", (long long)w, (long long)r);
     }
     e->bytes = k->rbytes, e->macs = k->rmacs, e->kn = p->kn ? p->kn[ki] : nullptr;   /* (interned: lives on) */
-    e->bf = k->kind == K_CONV ? k->rbf : k->kind == K_ATTN ? nwc_attn_tc(k) : k->kind == K_GEMM && p->cfg ? (p->cfg[ki].prec == GP_BF16 || p->cfg[ki].prec == GP_TC5) : 0;
+    e->bf = k->kind == K_CONV ? k->rbf : k->kind == K_ATTN ? nwc_attn_tc(k) : k->kind == K_GEMM && p->cfg ? (k->gmx && nwc_gpu_has(GPU_MXMMA) ? 2 : p->cfg[ki].prec == GP_BF16 || p->cfg[ki].prec == GP_TC5) : 0;
 }
 static void prof_note(const jprog *p, int k, double t)
 {
@@ -2760,7 +2760,7 @@ static void plan_gpu(jprog *p)
             work = 0;
         } else if (k->kind == K_GEMM) {
             nwc_gemm_grid(k, &p->cfg[i], l->grid, l->block);
-            l->shm = nwc_gemm_shm(&p->cfg[i]);
+            l->shm = nwc_gemm_shm(k, &p->cfg[i]);
             if (nwc_gemm_fin(k, &p->cfg[i])) {   /* (its splits' sum: emit.c emit_cu_gemm_fin) */
                 l->fname = p->kn ? kc_fin(p->kn[i]) : kfname(i);
                 l->fgrid[0] = (unsigned)(((k->rs ? 1 : k->gn) * k->gb * k->gm + 255) / 256), l->fgrid[1] = l->fgrid[2] = 1;   /* (row statistics: a row a thread) */
