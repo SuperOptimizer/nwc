@@ -23,7 +23,9 @@ static nt heads(nt t, nt *patch)
 static nt ident(nt y, nt x) { (void)x; return y; }
 static net_cfg net_main(void)
 {
-    const int64_t P = patch(96);
+    /* (NWC_SMOKE=1, the gate's smoke: 64^3 global / 32^3 local crops, 64 + 8 tokens, the same 24 blocks and heads - the 96^3 step
+       needs a 24 GB card, the gate's GPUs are 16 GB) */
+    const int64_t P = patch(getenv("NWC_SMOKE") && strcmp(getenv("NWC_SMOKE"), "0") ? 64 : 96);
     return (net_cfg){5, {16, 1, P, P, P}, 3, "96^3 global + 48^3 local crops", 5e-4, ident};
 }
 static nt net_forward(nt x, int train)

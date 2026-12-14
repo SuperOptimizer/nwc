@@ -130,13 +130,24 @@ cd "$SRC" || { echo "RESULT FAIL no checkout"; exit 1; }
 suite_check() {
     log=$1 oncpu=${2:-}
     sum=$(grep -E '^[0-9]+ tests:' "$log" | tail -1)
-    [ -n "$sum" ] || { echo "RESULT FAIL no summary ($(tail -3 "$log" | tr '\n' ' '))"; return 1; }
+    [ -n "$sum" ] || { echo "=== $log: no summary; its last 200 lines"; tail -200 "$log"; echo "RESULT FAIL no summary ($(tail -3 "$log" | tr '\n' ' '))"; return 1; }
     failed=$(echo "$sum" | sed -E 's/.* ([0-9]+) failed.*/\1/')
     skipped=$(awk '/^[^ ]/ { name = $1 } /^  SKIP$/ { print name }' "$log" | sort -u)
     hw=$(build/nwc test --list 2>/dev/null | awk '/ hw$/ { print $1 }')
     bad=
     [ -n "$oncpu" ] || for s in $skipped; do echo "$hw" | grep -qx "$s" || bad="$bad $s"; done
     fl=$(grep '^failed:' "$log" | head -1)
+    # (a failing test's own output - its block of the log, the last 200 lines; 10 tests at most - onto stdout, which the gate
+    # keeps in its work dir (jobs/JOB.out): the pod and its log go with it, and 039f9e24's joint_gopt failure kept only the
+    # RESULT line, 2026-12-11)
+    if [ "$failed" != 0 ]; then
+        shown=   # (set -u: unset, it ended the job with "shown: parameter not set" and no RESULT - 584d08b7's ref, 2026-12-13)
+        for t in $(echo "${fl#failed:}" | tr ',' ' ' | head -c 4000); do
+            [ "$(printf '%s\n' "$shown" | wc -w)" -lt 10 ] || break; shown="$shown $t"
+            echo "=== $t (failed): its output, the last 200 lines"
+            awk -v t="$t" '/^[^ ]/ { on = ($1 == t) } on' "$log" | tail -200
+        done
+    fi
     if [ "$failed" != 0 ] || [ -n "$bad" ]; then echo "RESULT FAIL $sum ${fl:+($fl)}${bad:+ skipped, not NWC_T_HW:$bad}"; return 1; fi
     echo "RESULT OK $sum"
 }
@@ -210,6 +221,7 @@ smoke:*)
     tuned=0
     for t in $TUNED; do [ "$t" = "$n" ] || [ "$t" = all ] && tuned=1; done
     if [ $tuned = 1 ]; then export NWC_TUNE=fresh; else export NWC_TUNE=cached NWC_SEARCH=cached; fi
+    export NWC_SMOKE=1   # (a net with a smaller smoke shape takes it: dinovol_vit's 64^3 crops fit a 16 GB card, its 96^3 step does not)
     [ $SHARED = 1 ] && [ -z "${NWC_VRAM:-}" ] && export NWC_VRAM=${GB}G
     fixvram
     res= ok=1

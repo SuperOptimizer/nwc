@@ -440,6 +440,24 @@ char *nt_pt_json(const char *path, const char *key)
     return o.s;
 }
 
+/* the parameters a load filled (any nt_load_pt of the process): nt_pt_loaded, for a caller's check that nothing it needs kept its
+   initial values (megadv: a checkpoint whose names miss a parameter) */
+static const nt_node **ptl;
+static int nptl, captl;
+static void pt_mark(const nt_node *p)
+{
+    for (int i = 0; i < nptl; i++)
+        if (ptl[i] == p) return;
+    if (nptl == captl) ptl = realloc(ptl, sizeof *ptl * (size_t)(captl = captl ? 2 * captl : 256));
+    ptl[nptl++] = p;
+}
+int nt_pt_loaded(nt p)
+{
+    for (int i = 0; i < nptl; i++)
+        if (ptl[i] == p) return 1;
+    return 0;
+}
+
 /* a tensor's values as f32, contiguous (malloc'd); null if it is not floating point */
 static float *pt_f32(const ptf *f, const char *path, const pv *t, const char *nm)
 {
@@ -554,6 +572,7 @@ int nt_load_pt(const char *path, const char *key, const char *strip)
         }
         nwc_param_take(p, o);   /* (o is its value now: not copied, nor made doubles) */
         used[hit] = 1, loaded++;
+        pt_mark(p);
     }
     int missing = 0;
     for (int j = 0; j < np; j++)
