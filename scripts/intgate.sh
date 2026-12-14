@@ -516,7 +516,9 @@ rprep() {
     fi
     # (a pod's kernel cache from HF - HFCACHE, the bundles earlier gates' pods pushed for this compiler: scripts/hfcache.sh,
     # once per instance each - instead of compiling every kernel cold)
-    if [ "$(kind "$h")" = pod ] && [ -n "$HFCACHE" ] && [ -r "$HFTOK" ]; then
+    # (off by default: HFPULL=1 to pull. A cold compile is ~10 s a process on a 5060 Ti instance; the pull cost ~37 s and
+    # ~0.56 GB a pod, 2026-12-13, and the user wants no build artifacts kept on HF)
+    if [ "${HFPULL:-0}" = 1 ] && [ "$(kind "$h")" = pod ] && [ -n "$HFCACHE" ] && [ -r "$HFTOK" ]; then
         t1=$(date +%s)
         hfhdr "$h" && r=$(rsh "$h" "sh $d/hfcache.sh get $HFCACHE mcc-${MCCREV:-$MCCID} $d/cache" < /dev/null 2>&1 | tail -1)
         tline "fetch cache (HF)" "$h" "$t1" "$(date +%s)" 0 "$r"
