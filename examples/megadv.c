@@ -42,6 +42,9 @@ static const int CH[4] = {32, 64, 128, 256}, ST[4] = {1, 2, 2, 2}, DEP[4] = {1, 
 /* ---- parameters by state-dict name ---- */
 static struct { nt p; char *name; } PS[1024];
 static int NPS;
+/* MEGADV_SEED=N (unset / 0: the fixed run): a different run for the noise band of an accept - the random init of every parameter
+   not loaded, the SSL step's random views / iBOT token order and the start in the --data batches (N * 7919 on, cyclic) */
+static uint64_t seed(void) { const char *e = getenv("MEGADV_SEED"); return e ? strtoull(e, nullptr, 10) : 0; }
 static const char *PFX = "";   /* a prefix to every name made: "t." for the SSL step's teacher, a second copy of the weights */
 static nt P(int rank, const int64_t *sh, double init, const char *fmt, ...)   /* init: >0 normal std, 0 zeros, <0 constant -init */
 {
@@ -54,7 +57,7 @@ static nt P(int rank, const int64_t *sh, double init, const char *fmt, ...)   /*
     for (int i = 0; i < NPS; i++)
         if (!strcmp(PS[i].name, nm)) return PS[i].p;
     nt p = nt_param(nm, rank, sh);
-    if (init > 0) nt_init_normal(p, init, (uint64_t)NPS + 1);
+    if (init > 0) nt_init_normal(p, init, (uint64_t)NPS + 1 + (seed() << 32));
     else if (init < 0) nt_init_uniform(p, -init, -init, 0);
     PS[NPS].p = p, PS[NPS].name = strdup(nm);
     NPS++;
@@ -848,7 +851,7 @@ static int feed(const char *dir, int it, const sslc *c, sslb *b, uint64_t *rng)
         fprintf(stderr, "megadv ssl: %d real batches in %s\n", nfile, dir);
     }
     if (c->B != 1 || c->S != 192 || c->s != 96 || c->L != 4) return fprintf(stderr, "megadv ssl --data: B 1, 192^3 globals, 4 96^3 locals\n"), -1;
-    snprintf(p, sizeof p, "%s/b%05d.bin.zst", dir, it % nfile);
+    snprintf(p, sizeof p, "%s/b%05d.bin.zst", dir, (int)(((uint64_t)it + seed() * 7919) % (uint64_t)nfile));
     FILE *f = fopen(p, "rb");
     if (!f) return fprintf(stderr, "megadv ssl: cannot open %s\n", p), -1;
     const size_t nr = fread(raw, 1, 64u << 20, f);
@@ -920,7 +923,7 @@ static int ssl(int argc, char **argv)
     if (B % nt_devices()) { fprintf(stderr, "megadv ssl: --batch %lld over %d replicas\n", (long long)B, nt_devices()); return 2; }
     /* two sets of random views alternated (smoothed bytes), random block-free masks of exactly M tokens, their gathers */
     sslb d[2];
-    uint64_t r = 0x9e3779b97f4a7c15ull;
+    uint64_t r = 0x9e3779b97f4a7c15ull ^ seed() * 0xbf58476d1ce4e5b9ull;
 #define RNG() xs(&r)
     for (int v = 0; v < 2; v++) {
         sslb *b = &d[v];
