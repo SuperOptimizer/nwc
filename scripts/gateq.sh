@@ -120,7 +120,7 @@ submit() {
     SHA= MCC=${NWC_MCC:-$HOME/.local/mcc/mcc} WORK= REPO=$here key= args= land=${GATEQ_LAND:-0}
     [ "${1:-}" = --land ] && { land=1; shift; }
     OPTIND=1
-    while getopts s:m:w:W:c:p:t:j:x:M:r:nNUPh o; do
+    while getopts s:m:w:W:c:p:t:j:x:M:r:nNUPVh o; do
         case $o in
         s) SHA=$OPTARG ;; m) MCC=$OPTARG ;; w) WORK=$OPTARG ;; r) REPO=$OPTARG ;;
         M) case $OPTARG in rev:*) key="$key -M $OPTARG" args="$args -M $OPTARG"; continue ;; esac
@@ -129,7 +129,7 @@ submit() {
            if [ -z "$(git -C "$d" status --porcelain -uno 2>/dev/null)" ]; then key="$key -M rev:$(git -C "$d" rev-parse HEAD)"; else key="$key -M $d"; fi
            args="$args -M $d" ;;
         W|c|p|t|j|x) key="$key -$o $OPTARG" args="$args -$o $OPTARG" ;;
-        N|U|P) key="$key -$o" args="$args -$o" ;;
+        N|U|P|V) key="$key -$o" args="$args -$o" ;;
         *) exit 2 ;;
         esac
     done
@@ -485,10 +485,10 @@ parse() {   # ID: P_MCC P_SEL P_EXCL P_MIC P_REST
     P_MCC= P_SEL=all P_EXCL= P_MIC= P_REST=
     set -- $(field args "$1")
     OPTIND=1
-    while getopts s:m:w:W:c:p:t:j:x:M:r:nNUPh o; do
+    while getopts s:m:w:W:c:p:t:j:x:M:r:nNUPVh o; do
         case $o in
         m) P_MCC=$OPTARG; case " $ONMAIN " in *" $OPTARG "*) P_MCC=$MMAIN ;; esac ;; j) P_SEL=$OPTARG ;; x) P_EXCL=$OPTARG ;; M) P_MIC=$OPTARG ;;
-        W|c|p|t) P_REST="$P_REST -$o $OPTARG" ;; N|U|P) P_REST="$P_REST -$o" ;;
+        W|c|p|t) P_REST="$P_REST -$o $OPTARG" ;; N|U|P|V) P_REST="$P_REST -$o" ;;
         esac
     done
 }

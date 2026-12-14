@@ -34,6 +34,7 @@
 #            and built here once (/data/nwc-microc/SHA)
 #   -r REPO  the nwc repository the commit comes from (default this checkout)
 #   -P       no pre-flight (lint and the quick CPU suite on the local build, before any job: scripts/precheck.sh's checks)
+#   -V       nvrm on every host (GATE_NVRM=1: MCUDA_DRIVER=nvrm, over the temporary libcuda default) - a gate of its own;
 #   -n       print the plan (jobs, costs, the longest-first assignment) and stop;  -N  do not update WARM;  -U  update it even
 #            when the gate failed (its kernels are as good; a tuned net that failed may leave a bad pick: rerun it -t)
 # Jobs (scripts/intgate-host.sh): mode:def mode:fp8 mode:mx4 mode:go (the GPU suite, NWC_TEST_REQUIRE_GPU=1: any skip but an
@@ -59,16 +60,16 @@ if [ "${INTGATE_DIRECT:-0}" != 1 ] && [ "${GATEQ:-}" != 0 ] && [ -w "$(dirname "
     case " $* " in *" pod:"*|*" ssh:"*|*" -n "*|*" -h "*) ;; *) exec sh "$here/scripts/gateq.sh" submit "$@" ;; esac
 fi
 SHA= MCC=${NWC_MCC:-$HOME/.local/mcc/mcc} WORK= WARM=${INTGATE_WARM:-/data/nwc-warm} COSTS=$here/scripts/intgate-costs.txt PREV=
-TUNED=${INTGATE_TUNED:-} SEL=all EXCL= MICROC= REPO=$here DRY=0 UPDATE=1 PODS=${PODS:-$(cat "${GATEQ:-/data/nwc-gateq}/podsdir" 2>/dev/null)} PRE=1
+TUNED=${INTGATE_TUNED:-} SEL=all EXCL= MICROC= REPO=$here DRY=0 UPDATE=1 NVRM=0 PODS=${PODS:-$(cat "${GATEQ:-/data/nwc-gateq}/podsdir" 2>/dev/null)} PRE=1
 # (pods are vast's, /data/nwc-vast: RunPod's only with the user's say-so, RUNPOD_OK=1 - a gate queue runner started before
 # podsdir existed rented RunPod pods at $0.60/h each, 2026-12-11)
 case ${PODS:-} in ""|/data/nwc-pods*) [ "${RUNPOD_OK:-0}" = 1 ] && [ -n "$PODS" ] || PODS=/data/nwc-vast ;; esac
 OPTS=
-while getopts s:m:w:W:c:p:t:j:x:M:r:nNUPh o; do
+while getopts s:m:w:W:c:p:t:j:x:M:r:nNUPVh o; do
     case $o in s|m|w|W|c|p|t|j|x|M|r) OPTS="$OPTS -$o $OPTARG" ;; *) OPTS="$OPTS -$o" ;; esac
     case $o in
     s) SHA=$OPTARG ;; m) MCC=$OPTARG ;; w) WORK=$OPTARG ;; W) WARM=$OPTARG ;; c) COSTS=$OPTARG ;; p) PREV=$OPTARG ;;
-    t) TUNED=$OPTARG ;; j) SEL=$OPTARG ;; x) EXCL=$OPTARG ;; M) MICROC=$OPTARG ;; r) REPO=$OPTARG ;; n) DRY=1 ;; N) UPDATE=0 ;; U) UPDATE=2 ;; P) PRE=0 ;; *) usage ;;
+    t) TUNED=$OPTARG ;; j) SEL=$OPTARG ;; x) EXCL=$OPTARG ;; M) MICROC=$OPTARG ;; r) REPO=$OPTARG ;; n) DRY=1 ;; N) UPDATE=0 ;; U) UPDATE=2 ;; P) PRE=0 ;; V) NVRM=1 ;; *) usage ;;
     esac
 done
 shift $((OPTIND - 1))
@@ -476,10 +477,10 @@ henv() {   # HOST: the environment of intgate-host.sh there (PLAINDONE=1: the ru
     case $(kind "$1") in
     local)
         g=${1#gpu}; [ "$1" = cpu ] && g=
-        echo "HW=$WORK/h/$1 SRC=$WORK/src CACHE=$WORK/cache NWC_MCC=$MCC RUNID=$RUNID TUNED='$TUNED' MICROC='$MICROC' PLAINDONE=$pd TESTFULL=$tf TESTJ=4 $WAITS" \
+        echo "HW=$WORK/h/$1 SRC=$WORK/src CACHE=$WORK/cache NWC_MCC=$MCC RUNID=$RUNID TUNED='$TUNED' MICROC='$MICROC' PLAINDONE=$pd GATE_NVRM=$NVRM TESTFULL=$tf TESTJ=4 $WAITS" \
              "LOCK=$(glock "$1") CUDA_VISIBLE_DEVICES=$g" ;;
     *)  d=$(rdir "$1"); g=; case $1 in *@*) g="CUDA_VISIBLE_DEVICES=${1##*@}" ;; esac
-        echo "HW=$d SRC=$d/src CACHE=$d/cache NWC_MCC=$d/mcc/mcc RUNID=$RUNID TUNED='$TUNED' PLAINDONE=$pd TESTFULL=$tf TESTJ=8 $WAITS $g" \
+        echo "HW=$d SRC=$d/src CACHE=$d/cache NWC_MCC=$d/mcc/mcc RUNID=$RUNID TUNED='$TUNED' PLAINDONE=$pd GATE_NVRM=$NVRM TESTFULL=$tf TESTJ=8 $WAITS $g" \
              "WIND_REF=/root/refs/ref32 WIND_REFT=/root/refs/refcpu WIND_CKPT=/root/refs/atlas.pt" ;;
     esac
 }
