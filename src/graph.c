@@ -1133,9 +1133,10 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
     if (!nwc_conv_direct(&shape) || !nwc_stored_fed(x, 0)) {
         x = nwc_act_quant(x, 0);
         if (x->op == OP_QUANT && x->in[0]->op == OP_RELU && relu_mask_stored()) x->in[0]->qz = x;
+        if (nwc_conv_fp8() && nwc_conv_direct(&shape) && nwc_is_stored(x)) x = nwc_act_staged(x, 0);   /* (rounded again in the staging: its site's format) */
     }
     else if (!nwc_is_stored(x)) x = nwc_act_staged(x, 0);
-    else if (nwc_conv_fp8()) x = nwc_act_staged(x, 0);   /* (a stored operand rounded again in the staging: its site's format) */
+    else if (nwc_conv_fp8()) x = nwc_act_staged(x, 0);
     int64_t s[NT_MAXDIM] = {x->shape[0], w->shape[0]};
     nt_node *sm = nullptr;
     int64_t Bo = 0;
