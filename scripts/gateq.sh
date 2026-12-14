@@ -205,6 +205,10 @@ podsweep() {
     sh "$P/status.sh" 2>/dev/null | awk -F'\t' '$1 ~ /^nwc-gate[0-9]+-[0-9]+$/ { print $1 }' | while read -r n; do
         g=${n#nwc-gate}; g=${g%-*}
         kill -0 "$g" 2>/dev/null && continue
+        # (a pod in the warm pool - its reaper ends it - or claimed by a later gate, PODS/NAME/owner that gate's pid: not an
+        # orphan. Both pools of 2026-12-14 06:2x were terminated here once their first gate exited)
+        [ -e "$P/warm/${n#nwc-}" ] && continue
+        o=$(cat "$P/${n#nwc-}/owner" 2>/dev/null); [ -n "$o" ] && kill -0 "$o" 2>/dev/null && continue
         sh "$P/terminate.sh" "${n#nwc-}" > /dev/null 2>&1 && log "pod $n terminated: its gate (pid $g) is gone"
     done
 }

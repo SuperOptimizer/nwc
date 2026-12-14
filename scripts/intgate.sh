@@ -113,7 +113,7 @@ warmclaim() {   # -> a pooled pod's name, checked clean and claimed (atomic mv);
         mv "$f" "$RT/claim-$w" 2>/dev/null || continue   # (another gate's, or the reaper's, first)
         # (clean: no process of an earlier job left, the GPU's memory near 0; its preflight is the gate's prep, as for any pod)
         c=$(sh "$PODS/$w/ssh" 'n=$(ps -eo comm= | grep -vcE "^(ps|sh|bash|dash|sshd|dropbear|grep|init|tini|start-container|wc)$"); m=$( { mcuda-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null || nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null; } | sort -n | tail -1); echo "procs=$n mem=${m:-x}"; [ "$n" -le 2 ] && [ -n "$m" ] && [ "$m" -lt 1000 ] && echo CLEAN' 2>/dev/null)
-        case $c in *CLEAN) echo "$w"; return 0 ;; esac
+        case $c in *CLEAN) echo "$$" > "$PODS/$w/owner"; echo "$w"; return 0 ;; esac   # (this gate's now: no sweep takes it)
         echo "intgate: warm pod $w not clean (${c:-no ssh}): terminated" >&2
         sh "$PODS/terminate.sh" "$w" > /dev/null 2>&1
     done

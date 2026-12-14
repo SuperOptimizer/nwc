@@ -256,6 +256,8 @@ def sweep(grace=600):
             try: os.remove(os.path.join(d, "ssh"))
             except FileNotFoundError: pass
             continue
+        # (a gate pod in the warm pool, PODS/warm/NAME, is owned by its reaper - intgate.sh's, which ends it unclaimed)
+        if os.path.exists(os.path.join(PODS, "warm", name)): continue
         pid = None
         try: pid = int(open(os.path.join(d, "owner")).read().split()[0])
         except Exception:
