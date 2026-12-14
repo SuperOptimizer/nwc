@@ -541,7 +541,9 @@ static size_t pack1(item *it, int n, int order, int best)
 static size_t pack(item *it, int n)
 {
     const char *e = getenv("NWC_MEM_PACK");
-    const int orders = e ? atoi(e) & 15 : 1;   /* (winding's 192^3 training, auto and mx4: biggest first, first fit, the smallest of all 8) */
+    /* (every order, the smallest kept: winding's 192^3 training, auto and mx4, packed smallest biggest first, first fit; megadv
+       M3's per-crop programs (MEGADV_CROPS=2) 13.58 -> 12.55 and 12.87 -> 12.74 GB by order 3. NWC_MEM_PACK=1: order 0 alone) */
+    const int orders = e ? atoi(e) & 15 : 15;
     const char *dp = getenv("NWC_MEM_DUMP");   /* (the items, for packing offline: size start end a line) */
     FILE *df = dp ? fopen(dp, "a") : nullptr;
     if (df) {
