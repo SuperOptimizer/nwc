@@ -363,6 +363,11 @@ gate() {   # ID...: gate them as one, bisecting a failure
         landreq "$base" "$M" "$what" "$@"
         for i in "$@"; do [ "$(field land "$i")" = 1 ] || verdict "$i" PASS "(as $what)"; done
         [ -z "$REGATE" ] || gate $REGATE
+    elif grep -q '; 0 failed[^,]*, [1-9][0-9]* not run: FAIL' "$lg" && [ "${infra_try:-}" != "$*" ]; then
+        # (no job failed, some had no host - no pod rented, or every pod lost: the infrastructure's fault, not a commit's.
+        # Gated again once as it was, not bisected: e42774b4's 7 commits got a false FAIL and went to halves, 2026-12-14)
+        infra_try="$*"; log "$what: no job failed, $(sed -n 's/.*, \([0-9]*\) not run: FAIL/\1/p' "$lg" | tail -1) had no host: gated again in 2 min"
+        sleep 120; gate "$@"
     elif [ $# = 1 ]; then verdict "$1" FAIL "(as $what; $lg)"
     else
         # bisect: each half alone (a commit the other half needs fails with it again, and is then gated alone)

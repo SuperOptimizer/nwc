@@ -14,6 +14,7 @@
 #include <string.h>
 #include <cuda_runtime.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include "jit.h"
 
 static int64_t vram_set = -1;
@@ -288,6 +289,38 @@ static int cmpdv(const void *a, const void *b)
     const double x = ((const dv *)a)->t, y = ((const dv *)b)->t;
     return (x > y) - (x < y);
 }
+/* The merge's state before each time of B (pfx_build, once an iteration: v's events and target do not change while its
+   candidates are scored): a candidate's merge starts at its first event's time from the state there, not from B's first
+   event - the same steps in the same order before it (only B's events there), so the same numbers to the last bit. Half of
+   the merge, on the average, was spent before the candidate's first event (megadv SSL's plan: peak_delta 14% of a warm
+   start's host instructions) */
+typedef struct { double cur, pk, ex, tprev; int first; } pfx_st;
+static thread_local pfx_st *pfx;
+static thread_local int pfx_cap, pfx_nb = -1;
+static thread_local const ev *pfx_b;
+static thread_local double pfx_target;
+static void pfx_build(const ev *B, int nb, double target)
+{
+    if (pfx_cap < nb + 1) free(pfx), pfx_cap = nb + 1, pfx = malloc((size_t)pfx_cap * sizeof *pfx);
+    double cur = 0, pk = 0, ex = 0, tprev = 0;
+    int i = 0, first = 1;
+    while (i < nb) {
+        const double t = B[i].t;
+        double a = 0, r = 0;
+        const int g = i;
+        pfx[g] = (pfx_st){cur, pk, ex, tprev, first};
+        for (; i < nb && B[i].t == t; i++)
+            if (B[i].d > 0) a += (double)B[i].d;
+            else r += (double)B[i].d;
+        if (!first && cur > target) ex += (cur - target) * (t - tprev);
+        first = 0, tprev = t;
+        if (cur + a > pk) pk = cur + a;
+        cur += a + r;
+    }
+    pfx[nb] = (pfx_st){cur, pk, ex, tprev, first};
+    pfx_b = B, pfx_nb = nb, pfx_target = target;
+}
+static void pfx_drop(void) { pfx_b = nullptr, pfx_nb = -1; }
 static double peak_delta(const pctx *c, const sv *v, const sv *w, double target, double *excess, const ev *B, int nb, dv *D)
 {
     int nd = 0;
@@ -304,6 +337,15 @@ static double peak_delta(const pctx *c, const sv *v, const sv *w, double target,
     if (nd > 1) qsort(D, (size_t)nd, sizeof *D, cmpdv);
     double cur = 0, pk = 0, ex = 0, tprev = 0;
     int i = 0, j = 0, first = 1;
+    if (pfx_b == B && pfx_nb == nb && pfx_target == target) {   /* (from the state before the first of D's times) */
+        const double t0 = nd ? D[0].t : 0;
+        int lo = 0, hi = nb;
+        if (!nd) lo = nb;
+        else
+            while (lo < hi) { const int m = (lo + hi) / 2; if (B[m].t < t0) lo = m + 1; else hi = m; }
+        const pfx_st *q = &pfx[lo];
+        cur = q->cur, pk = q->pk, ex = q->ex, tprev = q->tprev, first = q->first, i = lo;
+    }
     while (i < nb || j < nd) {
         const double t = j >= nd || (i < nb && B[i].t <= D[j].t) ? B[i].t : D[j].t;
         double a = 0, r = 0;
@@ -1030,6 +1072,7 @@ static void *mix_run(void *arg)
             int nE = 0;
             const double pk0 = peak_n(c, v, target, &ex0, E, &tpk, &nE);
             if (pk0 <= target) break;
+            pfx_build(E, nE, target);
             /* scored: the candidates whose gap (freed between their last use before it and the next use) spans the peak, the
                only ones that can lower it; all of them when none does; of those the PL_SCORE largest. (Scoring every
                candidate, a full peak() each, is cubic in the slots: hours on a training step of thousands of buffers; scoring
@@ -1105,6 +1148,7 @@ static void *mix_run(void *arg)
                 }
             }
             track_end(w, v);
+            pfx_drop();
             nit++;
             double freed = 0;
             for (int j = 0; j < nb; j++) {
@@ -1449,14 +1493,66 @@ void nwc_plan_xfer_on(jprog *p, int i, void **B, void *stream, jxstate *X)
             }
     }
 }
+/* A plan's pinned host memory (the offloaded buffers' room: megadv SSL on a 16 GB card, 21 GB): mapped here, its pages made by
+   threads at once, then registered with the driver - cudaMallocHost made them one at a time in the kernel, 8.2 s for 22.5 GB
+   on a vast 5060 Ti box (2.7 GB/s) and 3.2 s to free them at exit, before the first step could start. NWC_PIN_PAR=0: by
+   cudaMallocHost, as before (also the fallback where the driver refuses to register) */
+typedef struct { char *p; size_t n; } pin_part;
+static void *pin_touch(void *a)
+{
+    const pin_part *c = a;
+    for (size_t i = 0; i < c->n; i += 4096) c->p[i] = 0;
+    return nullptr;
+}
+static void *nwc_pin_alloc(size_t n, int *reg)
+{
+    void *h = nullptr;
+    *reg = 0;
+    const char *e = getenv("NWC_PIN_PAR");
+    if (!(e && !strcmp(e, "0")) && n >= ((size_t)64 << 20)) {
+        char *m = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m != MAP_FAILED) {
+            int t = nwc_cpus();
+            if (t > 16) t = 16;
+            if (t < 1) t = 1;
+            pthread_t th[16];
+            pin_part c[16];
+            const size_t per = (n / (size_t)t + 4095) & ~(size_t)4095;
+            int nt = 0;
+            for (int i = 0; i < t; i++) {
+                const size_t o = per * (size_t)i;
+                if (o >= n) break;
+                c[i] = (pin_part){m + o, o + per > n ? n - o : per};
+                if (pthread_create(&th[i], nullptr, pin_touch, &c[i])) pin_touch(&c[i]);
+                else nt = i + 1;
+            }
+            for (int i = 0; i < nt; i++) pthread_join(th[i], nullptr);
+            if (!cudaHostRegister(m, n, cudaHostRegisterDefault)) return *reg = 1, m;
+            cudaGetLastError();
+            munmap(m, n);
+        }
+    }
+    if (cudaMallocHost(&h, n)) return nullptr;
+    return h;
+}
+static void nwc_pin_free(void *h, size_t n, int reg)
+{
+    if (!reg) {
+        cudaFreeHost(h);
+        return;
+    }
+    cudaHostUnregister(h);
+    munmap(h, n);
+}
 static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X)
 {
     const int ov = p->backend == BK_GPU && stream;
     if (i >= p->nk || p->xfi[i] >= p->xfi[i + 1]) return;
     if (!X->xhost) {
         if (p->backend == BK_GPU) {
-            if (cudaMallocHost(&X->xhost, p->host_bytes ? p->host_bytes : 1)) {
-                /* (the offloaded buffers' pinned host copy: with too little RAM, or nvrm's mapping refused, say which and how much) */
+            X->xhn = p->host_bytes ? p->host_bytes : 1;
+            if (!(X->xhost = nwc_pin_alloc(X->xhn, &X->xreg))) {
+                /* (the offloaded buffers' pinned host copy: with too little RAM, or the driver's mapping refused, say which and how much) */
                 long long avail = -1, total = -1;
                 FILE *mi = fopen("/proc/meminfo", "r");
                 char ln[256];
@@ -1514,7 +1610,7 @@ static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X)
 void nwc_plan_xstate_free(const jprog *p, jxstate *X)
 {
     if (X->xhost) {
-        if (p->backend == BK_GPU) cudaFreeHost(X->xhost);
+        if (p->backend == BK_GPU) nwc_pin_free(X->xhost, X->xhn, X->xreg);
         else free(X->xhost);
     }
     if (X->xev) {
