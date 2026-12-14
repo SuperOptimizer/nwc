@@ -337,6 +337,7 @@ static inline int nt_load_safetensors(const char *path) { return nt_load_safeten
    removed, then `strip` if it begins the name); f32 / bf16 / f16 / f64, any strides. Returns the count loaded, -1 if the file is
    not a torch checkpoint; a shape mismatch fails. NWC_PT_VERBOSE=1 lists names on either side without a match. */
 int nt_load_pt(const char *path, const char *key, const char *strip);
+int nt_pt_loaded(nt p);   /* 1: an nt_load_pt filled the parameter p (0: it keeps its initial values) */
 /* the top-level value `key` of a PyTorch checkpoint (null: the whole pickle) as JSON text (malloc'd; free it): dicts, lists,
    tuples, strings, numbers, booleans; tensors and opaque objects as null. Null if the file is not a torch checkpoint. */
 char *nt_pt_json(const char *path, const char *key);

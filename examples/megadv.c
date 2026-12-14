@@ -335,6 +335,87 @@ static int cmp(const char *what, const float *a, const float *r, int64_t n, doub
     printf("  %-20s max |d| %.3e (max |ref| %.3e)  rel rms %.3e %s\n", what, md, mr, rel, rel <= tol ? "ok" : "FAIL");
     return rel <= tol;
 }
+/* the teacher ("t." names) a copy of the student after a checkpoint loads into the student's names: nt_load_pt matches names
+   exactly, so teacher.backbone.X and the heads land in X only and the teacher kept its own random init (student = teacher at step
+   0, as upstream's continued pretraining); the parameters with no student pair keep theirs. Returns the tensors copied */
+static int teacher_copy(void)
+{
+    int n = 0;
+    for (int j = 0; j < NPS; j++) {
+        if (strncmp(PS[j].name, "t.", 2)) continue;
+        for (int i = 0; i < NPS; i++)
+            if (!strcmp(PS[i].name, PS[j].name + 2) && nt_numel(PS[i].p) == nt_numel(PS[j].p)) {
+                float *v = malloc(sizeof *v * (size_t)nt_numel(PS[i].p));
+                nt_param_get(PS[i].p, v);
+                nt_param_set(PS[j].p, v);
+                free(v);
+                if (!COPIED) COPIED = calloc(1024, 1);
+                COPIED[j] = 1;
+                n++;
+                break;
+            }
+    }
+    return n;
+}
+/* after a checkpoint's load and teacher_copy: every parameter, student and teacher, must hold the checkpoint's values, unless its
+   name (less "t.") starts with one of NEWP (megadv's own additions, new in both copies: the reconstruction and up-res decoders)
+   or MEGADV_NEW_OK's comma list. Fails, not warns: a teacher left at its random init (nt_load_pt matches names exactly) went
+   unnoticed behind "1073 parameters not loaded" */
+static const char *NEWP[] = {"rec.", "up.", nullptr};
+static int new_ok(const char *nm)
+{
+    for (int i = 0; NEWP[i]; i++)
+        if (!strncmp(nm, NEWP[i], strlen(NEWP[i]))) return 1;
+    const char *e = getenv("MEGADV_NEW_OK");
+    for (const char *q = e; q && *q;) {
+        const char *c = strchr(q, ',');
+        const size_t l = c ? (size_t)(c - q) : strlen(q);
+        if (l && !strncmp(nm, q, l)) return 1;
+        q = c ? c + 1 : nullptr;
+    }
+    return 0;
+}
+/* max |teacher - student| over every "t." pair, and the largest |student| (MEGADV_CHECK_COPY=1: after the copy, then each of the
+   first steps) */
+static void teacher_gap(const char *when)
+{
+    double d = 0, m = 0;
+    int np = 0;
+    for (int j = 0; j < NPS; j++) {
+        if (strncmp(PS[j].name, "t.", 2)) continue;
+        for (int i = 0; i < NPS; i++) {
+            if (strcmp(PS[i].name, PS[j].name + 2) || nt_numel(PS[i].p) != nt_numel(PS[j].p)) continue;
+            const int64_t n = nt_numel(PS[i].p);
+            float *a = malloc(sizeof *a * (size_t)n), *b = malloc(sizeof *b * (size_t)n);
+            nt_param_get(PS[i].p, a), nt_param_get(PS[j].p, b);
+            for (int64_t k = 0; k < n; k++) d = fmax(d, fabs((double)a[k] - b[k])), m = fmax(m, fabs((double)a[k]));
+            free(a), free(b);
+            np++;
+            break;
+        }
+    }
+    fprintf(stderr, "megadv: teacher vs student %s: %d pairs, max |t - s| %.3g (max |s| %.3g)\n", when, np, d, m);
+}
+static char *COPIED;   /* (teacher_copy: PS indices given the student's values) */
+static int load_check(const char *who)
+{
+    int bad = 0;
+    for (int i = 0; i < NPS; i++) {
+        const int t = !strncmp(PS[i].name, "t.", 2);
+        const char *nm = PS[i].name + (t ? 2 : 0);
+        int src = i;   /* (a teacher holds the checkpoint's values when the student it was copied from does) */
+        if (t) {
+            src = -1;
+            for (int j = 0; j < NPS && src < 0; j++)
+                if (!strcmp(PS[j].name, nm)) src = COPIED && COPIED[i] ? j : -1;
+        }
+        if ((src >= 0 && nt_pt_loaded(PS[src].p)) || new_ok(nm)) continue;
+        if (bad < 40) fprintf(stderr, "%s: parameter '%s' not loaded from the checkpoint%s\n", who, PS[i].name, t && src < 0 ? " (not copied from the student)" : "");
+        bad++;
+    }
+    if (bad) fprintf(stderr, "%s: %d parameters keep their initial values (MEGADV_NEW_OK=prefix,...: allowed as new)\n", who, bad);
+    return bad ? -1 : 0;
+}
 static int load(const char *ckpt)
 {
     if (!strcmp(ckpt, "none")) return 0;
@@ -823,6 +904,8 @@ static int ssl(int argc, char **argv)
     if (load(ckpt)) return 1;
     if (strcmp(ckpt, "none")) {
         fprintf(stderr, "megadv ssl: heads: %d tensors\n", nt_load_pt(ckpt, "teacher", ""));
+        fprintf(stderr, "megadv ssl: teacher: %d tensors copied from the student\n", teacher_copy());
+        if (load_check("megadv ssl")) return 1;
     }
     nt sp[1024], tp[1024], trp[1024];   /* the EMA pairs (student, teacher) and the trained */
     int ne = 0, ntr = 0;
@@ -1318,6 +1401,9 @@ static int train(int argc, char **argv)
         setenv("NWC_PT_ROWS", "1", 0);   /* (the heads' first KD / KI prototypes of the checkpoint's 131072) */
         if (load(ckpt)) return 1;
         if (strcmp(ckpt, "none")) fprintf(stderr, "megadv train: heads: %d tensors\n", nt_load_pt(ckpt, "teacher", ""));
+        fprintf(stderr, "megadv train: teacher: %d tensors copied from the student\n", teacher_copy());   /* (from none too: the same start) */
+        if (strcmp(ckpt, "none") && load_check("megadv train")) return 1;
+        if (getenv("MEGADV_CHECK_COPY")) teacher_gap("after the copy");
     }
     st_open(run);
     char av[4096] = "[", sh[1024] = "";   /* (the start line: argv, parent, the git HEADs and lock the launcher gives: PARENT_RUN, MEGA_SHA, NWC_SHA, MICROC_SHA, LOCK_HASH; the feed's layout.json sha256) */
@@ -1431,6 +1517,11 @@ static int train(int argc, char **argv)
         if (k < K) break;   /* (a step cut short: not taken, resumed from its start) */
         if (K > 1 && getenv("MEGADV_OPT_APART")) opt_prog(&o, acc, ntr, sp, tp, ne, K, mom);   /* (the optimiser and the EMA a program of their own, after the micro-batches') */
         const double dt = now() - t0;
+        if (getenv("MEGADV_CHECK_COPY") && st < start + 3) {
+            char w[64];
+            snprintf(w, sizeof w, "after step %lld", (long long)st + 1);
+            teacher_gap(w);
+        }
         st_line("step", "\"step\": %lld, \"of\": %lld, \"loss\": {\"total\": %.5f, \"dino\": %.5f, \"ibot\": %.5f, \"koleo\": %.5f, \"rec\": %.5f, \"uphr\": %.5f}, "
                         "\"entropy\": %.5f, \"proto_usage\": %.6f, \"ibot_entropy\": %.5f, \"ibot_proto_usage\": %.6f, "
                         "\"sps\": %.3f, \"mvox_s\": %.2f, \"lr\": %.3g, \"mom\": %.5f, \"gpu_s\": %.3f, \"vram_gb\": %.2f",
