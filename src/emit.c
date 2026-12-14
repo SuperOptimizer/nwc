@@ -2952,6 +2952,8 @@ static int pre_rows(const kern *k, int root, int rv)
     int64_t co[4] = {0, 0, 0, 0}, c = 0;
     return l >= 0 && t5_lin(&k->p, k->p.x[l].b, 1, co, &c) && co[rv] == 1 && co[3] != 1;
 }
+typedef struct { int s, bf; int64_t c0, bs, ld; } t5dir;
+static int tc5_direct(const jprog *p, const kern *k, int root, int rv, int ov, t5dir *d);
 static void emit_cu_gemm_pre(sbuf *b, const jprog *p, int ki, const char *name)
 {
     const kern *k = &p->k[ki];
@@ -3005,6 +3007,17 @@ static void emit_cu_gemm_pre(sbuf *b, const jprog *p, int ki, const char *name)
         sb(b, "        cd = r < %lld ? q + %lldll + (v0 * %lld + r) * %lld + kb * %d + sub * %d : 0, sc = q + %lldll + (v0 * %lld + kb) * %lld + r;\n", R, c0, R, KPB,
            pk ? 16 : 32, pk ? 2 : 4, c0 + B * R * KPB, KB, RP);
         sb(b, "        if (bl < %lldll && r < %lld) {\n", B * RP * KB, R);
+        t5dir dd;
+        const char *ev = getenv("NWC_GEMM_PRE_VEC");
+        if (!(ev && !strcmp(ev, "0")) && tc5_direct(p, k, op ? k->gbx : k->ga, op ? 2 : 1, op ? 1 : 2, &dd)) {
+            /* (a plain f32 / bf16 operand along k: its 4 values one 16- or 8-byte load, not 4 scalar ones; k a multiple of 8) */
+            sb(b, "            const int64_t kk = kb * 32 + sub * 4;\n            if (kk < %lldll) {\n", K);
+            sb(b, "                const int64_t ix = %lldll + v0 * %lldll + r * %lldll + kk;\n", (long long)dd.c0, (long long)dd.bs, (long long)dd.ld);
+            if (dd.bf) sb(b, "                const uint2 u = *(const uint2 *)((const uint16_t *)b%d + ix);\n                x0 = nwc_float(u.x << 16), x1 = nwc_float(u.x & 0xffff0000u), x2 = nwc_float(u.y << 16), x3 = nwc_float(u.y & 0xffff0000u);\n", dd.s);
+            else sb(b, "                const float4 u = *(const float4 *)((const float *)b%d + ix);\n                x0 = u.x, x1 = u.y, x2 = u.z, x3 = u.w;\n", dd.s);
+            sb(b, "            }\n        }\n        if (bl >= %lldll) cd = sc = 0;\n    }\n", B * RP * KB);
+            continue;
+        }
         for (int i = 0; i < 4; i++) {
             sb(b, "            {\n                const int64_t v%d = r, v3 = kb * 32 + sub * 4 + %d;\n", op ? 2 : 1, i);
             sb(b, "                if (v3 < %lldll) {\n", K);
@@ -3270,8 +3283,8 @@ static void gemm_store_pair(sbuf *b, const kern *k, const char *stor, const char
     sb(b, stor, k->out, k->gout, "zv");
     sb(b, "        }\n    }\n");
 }
-/* an operand read straight from its slot (tc5_direct): element (v0, row, k) at c0 + bs v0 + ld row + k of slot s, f32 or bf16 */
-typedef struct { int s, bf; int64_t c0, bs, ld; } t5dir;
+/* an operand read straight from its slot (tc5_direct): element (v0, row, k) at c0 + bs v0 + ld row + k of slot s, f32 or bf16
+   (t5dir, declared before emit_cu_gemm_pre) */
 /* e as a sum of integer multiples of variables 0..3 and a constant (co[v], *c); 0 if it is not one */
 static int t5_lin(const xpool *p, int e, int64_t m, int64_t co[4], int64_t *c)
 {
