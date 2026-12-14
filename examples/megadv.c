@@ -658,6 +658,7 @@ typedef struct {
     int64_t B, S, s, L, M;   /* batch, global side, local side, local views, masked tokens a global view (padded) */
     int from, dino, ibot, kol, rec, up, loc, tea;   /* the student's first trained block; the terms on */
     int clssk;   /* DINO's targets by Sinkhorn over the replicas' rows (--cls-sk), else centered (the default) */
+    int cr;      /* MEGADV_CROPS=2: the student on global view cr - 1 alone (and its half of the locals), 0 both (ssl_graph) */
 } sslc;
 typedef struct {   /* one step's host data */
     uint8_t *g, *l, *mask, *ut;   /* globals [2B][S^3] (view-major), locals [LB][s^3], masks [2B][T], up-res target [B][256^3] */
@@ -701,7 +702,15 @@ static ssll ssl_graph(const sslc *c, const sslb *d)
     const int64_t gs[5] = {2 * Bg, 1, S, S, S}, ls[5] = {L * Bg, 1, s, s, s};
     nt mask = nt_input_split(NT_U8, 2, (int64_t[]){2 * Bg, T}, d->mask);
     nt gnr = nt_input_split(NT_F32, 2, (int64_t[]){2 * Bg, 4}, d->gn), gin = nt_input_split(NT_U8, 5, gs, d->g);
-    enc_t e = encode(gin, gnr, c->from, c->ibot || c->rec ? mask : nullptr);
+    /* MEGADV_CROPS=2 (c->cr 1 or 2): the step in two programs, the student on one global view each (and half the locals), the
+       gradients summed. Every term is a sum over the student's views against targets of the teacher's (no gradient: run whole in
+       each), so the sum is the whole step's loss: DINO each global against the other's targets, the locals against both;
+       iBOT a view's own rows; rec's L1 over a view's masked voxels, divided by both views' count; up-res on view 0; KoLeo needs
+       B >= 2 (off). Every [2B]-row volume of the student halves (megadv M3: [2,32,192^3] f32 1.8 GB each) */
+    const int cv = c->cr - 1;
+    if (c->cr && (B != 1 || nt_devices() != 1)) fprintf(stderr, "megadv: MEGADV_CROPS=2 needs a batch of 1 on one device\n"), exit(2);
+    nt smask = cv >= 0 ? sl(mask, 0, cv, cv + 1) : mask, sgnr = cv >= 0 ? sl(gnr, 0, cv, cv + 1) : gnr;
+    enc_t e = encode(cv >= 0 ? sl(gin, 0, cv, cv + 1) : gin, sgnr, c->from, c->ibot || c->rec ? smask : nullptr);
     nt zero = nt_const(0);
     o.loss = o.dino = o.ibot = o.kol = o.rec = o.up = o.sstd = o.tstd = zero;   /* (dent, ient, the uses: null when off) */
     if (STATS) o.sstd = fstd(e.pt);
@@ -727,11 +736,15 @@ static ssll ssl_graph(const sslc *c, const sslb *d)
         }
         if (c->dino) {   /* each global against the other's targets; each local against both; over the 2 + 2 L terms */
             nt p3 = rs(pc, 3, B, 2, KD);
-            nt sg = dhead(e.cls, "dino_head", 384), psw = rs(cat2(sl(p3, 1, 1, 2), sl(p3, 1, 0, 1), 1), 2, 2 * B, KD);
+            nt sg = dhead(e.cls, "dino_head", 384),
+               psw = cv >= 0 ? rs(sl(p3, 1, 1 - cv, 2 - cv), 2, B, KD) : rs(cat2(sl(p3, 1, 1, 2), sl(p3, 1, 0, 1), 1), 2, 2 * B, KD);
             nt l = pce(psw, sg, nullptr);
-            if (c->loc && L) {
-                enc_t le = encode(nt_input_split(NT_U8, 5, ls, d->l), nt_input_split(NT_F32, 2, (int64_t[]){L * Bg, 4}, d->ln), c->from, nullptr);
-                nt ps = rs(nt_expand(nt_sum(p3, 2, 1), 3, (int64_t[]){B, L, KD}), 2, L * B, KD);
+            const int64_t l0 = cv > 0 ? L / 2 : 0, Lc = cv < 0 ? L : cv == 0 ? L / 2 : L - L / 2;   /* (crops: this view's share of the locals) */
+            if (c->loc && Lc) {
+                nt lin = nt_input_split(NT_U8, 5, ls, d->l), lnr = nt_input_split(NT_F32, 2, (int64_t[]){L * Bg, 4}, d->ln);
+                if (cv >= 0) lin = sl(lin, 0, l0, l0 + Lc), lnr = sl(lnr, 0, l0, l0 + Lc);
+                enc_t le = encode(lin, lnr, c->from, nullptr);
+                nt ps = rs(nt_expand(nt_sum(p3, 2, 1), 3, (int64_t[]){B, Lc, KD}), 2, Lc * B, KD);
                 /* (a local view's CLS through local_cls_norm, not the final norm: the checkpoint's backbone.local_cls_norm, a
                    parameter newer upstream code trains for that alone; MEGADV_LOCAL_CLS_NORM=0: the final norm) */
                 const char *lc = getenv("MEGADV_LOCAL_CLS_NORM");
@@ -740,14 +753,25 @@ static ssll ssl_graph(const sslc *c, const sslb *d)
             }
             o.dino = nt_muls(l, -1.0 / (double)B / (double)(2 + 2 * (c->loc ? L : 0)));
         }
-        if (c->dino) tstats(pc, nullptr, &o.dent, &o.dhit);
+        if (c->dino && cv <= 0) tstats(pc, nullptr, &o.dent, &o.dhit);
         if (c->ibot) {
-            tstats(pp, nt_input_split(NT_F32, 2, (int64_t[]){2 * Bg * c->M, 1}, d->w), &o.ient, &o.ihit);
-            nt sp = dhead(rs(nt_gather(rs(e.pt, 1, 2 * B * T * EMB), nt_input_split(NT_I32, 2, (int64_t[]){2 * Bg * c->M, EMB}, d->is)), 2, N, (int64_t)EMB), "ibot_head", 256);
-            o.ibot = nt_muls(pce(pp, sp, nt_input_split(NT_F32, 2, (int64_t[]){2 * Bg * c->M, 1}, d->w)), -1.0 / (double)(2 * B));
+            nt w = nt_input_split(NT_F32, 2, (int64_t[]){2 * Bg * c->M, 1}, d->w);
+            if (cv <= 0) tstats(pp, w, &o.ient, &o.ihit);
+            if (cv >= 0) {   /* (this view's rows; its indices into its own tokens: view cv's rows less cv T EMB, ibot_rows) */
+                static int32_t *isv;
+                static int64_t nisv;
+                const int64_t ne = c->M * EMB;
+                if (nisv < ne) free(isv), isv = malloc((size_t)ne * sizeof *isv), nisv = ne;
+                for (int64_t j = 0; j < ne; j++) isv[j] = d->is[cv * ne + j] - (int32_t)(cv * T * EMB);
+                nt sp = dhead(rs(nt_gather(rs(e.pt, 1, T * EMB), nt_input(NT_I32, 2, (int64_t[]){c->M, EMB}, isv)), 2, c->M, (int64_t)EMB), "ibot_head", 256);
+                o.ibot = nt_muls(pce(sl(pp, 0, cv * c->M, (cv + 1) * c->M), sp, sl(w, 0, cv * c->M, (cv + 1) * c->M)), -1.0 / (double)(2 * B));
+            } else {
+                nt sp = dhead(rs(nt_gather(rs(e.pt, 1, 2 * B * T * EMB), nt_input_split(NT_I32, 2, (int64_t[]){2 * Bg * c->M, EMB}, d->is)), 2, N, (int64_t)EMB), "ibot_head", 256);
+                o.ibot = nt_muls(pce(pp, sp, w), -1.0 / (double)(2 * B));
+            }
         }
     }
-    if (c->kol && B >= 2) {
+    if (c->kol && B >= 2 && cv < 0) {
         nt c3 = rs(e.cls, 3, B, 2, (int64_t)EMB);
         o.kol = nt_add(koleo(rs(sl(c3, 1, 0, 1), 2, B, (int64_t)EMB)), koleo(rs(sl(c3, 1, 1, 2), 2, B, (int64_t)EMB)));
     }
@@ -755,11 +779,20 @@ static ssll ssl_graph(const sslc *c, const sslb *d)
     if (c->rec || c->up) {
         nt y = recon(&e, &s1);
         if (c->rec) {   /* L1 on the voxels under masked tokens: the token mask up 8x a side */
-            nt vm = rs(nt_expand(rs(nt_cast(mask, NT_F32), 8, 2 * B, 1, G, 1, G, 1, G, 1), 8, (int64_t[]){2 * B, 1, G, 8, G, 8, G, 8}), 5, 2 * B, 1, S, S, S);
-            o.rec = nt_div(nt_sum_all(nt_mul(nt_abs(nt_sub(y, nt_detach(e.x))), vm)), nt_adds(nt_sum_all(vm), 1));
+            const int64_t V = cv >= 0 ? B : 2 * B;
+            nt vm = rs(nt_expand(rs(nt_cast(smask, NT_F32), 8, V, 1, G, 1, G, 1, G, 1), 8, (int64_t[]){V, 1, G, 8, G, 8, G, 8}), 5, V, 1, S, S, S);
+            /* (the count over both views: 512 voxels a masked token) */
+            nt cnt = cv >= 0 ? nt_muls(nt_sum_all(nt_cast(mask, NT_F32)), 512) : nt_sum_all(vm);
+            o.rec = nt_div(nt_sum_all(nt_mul(nt_abs(nt_sub(y, nt_detach(e.x))), vm)), nt_adds(cnt, 1));
         }
     }
-    if (c->up) {   /* a 64^3 window of global view 0's stride-1 features to 256^3 against the 2.4 um target, normalised as the view */
+    if (c->up && cv == 0) {   /* (view 0's: the first program's) */
+        nt u = sl(uphr(s1, d->zyx), 1, 0, 1);
+        nt q = sl(gnr, 0, 0, 1), md = rs(sl(q, 1, 2, 3), 5, B, 1, 1, 1, 1), is = rs(sl(q, 1, 3, 4), 5, B, 1, 1, 1, 1);
+        nt t = nt_mul(nt_sub(nt_cast(nt_input_split(NT_U8, 5, (int64_t[]){Bg, 1, 256, 256, 256}, d->ut), NT_F32), md), is);
+        nt uw = rs(nt_input_split(NT_F32, 1, (int64_t[]){Bg}, d->uw), 5, B, 1, 1, 1, 1);
+        o.up = nt_add(nt_mean_all(nt_mul(nt_abs(nt_sub(u, t)), uw)), grad_diff(nt_mul(u, uw), nt_mul(t, uw)));
+    } else if (c->up && cv < 0) {   /* a 64^3 window of global view 0's stride-1 features to 256^3 against the 2.4 um target, normalised as the view */
         const int64_t C1 = nt_dim(s1, 1);
         nt u = sl(uphr(sl(rs(s1, 5, B, 2 * C1, S, S, S), 1, 0, C1), d->zyx), 1, 0, 1);
         nt q = rs(sl(rs(gnr, 3, B, 2, 4), 1, 0, 1), 2, B, 4), md = rs(sl(q, 1, 2, 3), 5, B, 1, 1, 1, 1), is = rs(sl(q, 1, 3, 4), 5, B, 1, 1, 1, 1);
@@ -926,6 +959,7 @@ static int ssl(int argc, char **argv)
     nt_opt_init(&o, NT_ADAMW, ntr, trp), o.lr = 1e-5, o.wd = 0.04;
     double *ts = malloc(sizeof(double) * (size_t)(steps + warm)), tw = 0;
     float lv[6] = {0};
+    const int crops = getenv("MEGADV_CROPS") && atoi(getenv("MEGADV_CROPS")) == 2;
     for (int it = 0; it < steps + warm; it++) {
         if (it == warm) nt_profile_reset(), tw = now();
         const double t0 = now();
@@ -933,6 +967,39 @@ static int ssl(int argc, char **argv)
         b->mom = it ? 0.994f : 0;   /* (the first step copies the student into the teacher) */
         for (int k = 0; k < 3; k++) b->zyx[k] = (int32_t)(RNG() % (uint64_t)(S - 63));
         if (data && feed(data, it, &c, b, &r)) return 1;
+        if (crops) {   /* MEGADV_CROPS=2: view 0's program, its gradients kept; view 1's adds them and steps (ssl_graph) */
+            static nt acc[1024];
+            for (int i = 0; i < ntr && !acc[i]; i++) {
+                char an[64];
+                int64_t sh[8];
+                for (int k = 0; k < nt_rank(trp[i]); k++) sh[k] = nt_dim(trp[i], k);
+                snprintf(an, sizeof an, "crop.acc.%d", i);
+                acc[i] = nt_state(an, nt_rank(trp[i]), sh);
+            }
+            float l0[6];
+            nt_step_begin();
+            c.cr = 1;
+            ssll l = ssl_graph(&c, b);
+            nt g[1024];
+            nt_grad(l.loss, ntr, trp, g);
+            for (int i = 0; i < ntr; i++) nt_assign(acc[i], g[i]);
+            nt_out(l.loss, l0), nt_out(l.dino, l0 + 1), nt_out(l.ibot, l0 + 2), nt_out(l.kol, l0 + 3), nt_out(l.rec, l0 + 4), nt_out(l.up, l0 + 5);
+            nt_step_end();
+            c.cr = 2;
+            nt_step_begin();
+            l = ssl_graph(&c, b);
+            nt_grad(l.loss, ntr, trp, g);
+            for (int i = 0; i < ntr; i++) g[i] = nt_add(acc[i], g[i]);
+            nt_opt_step(&o, g);
+            nt m = nt_input(NT_F32, 1, (int64_t[]){1}, &b->mom);
+            for (int i = 0; i < ne; i++) nt_assign(tp[i], nt_add(nt_mul(tp[i], m), nt_mul(nt_detach(sp[i]), nt_adds(nt_neg(m), 1))));
+            nt_out(l.loss, lv), nt_out(l.dino, lv + 1), nt_out(l.ibot, lv + 2), nt_out(l.kol, lv + 3), nt_out(l.rec, lv + 4), nt_out(l.up, lv + 5);
+            nt_step_end();
+            for (int j = 0; j < 6; j++) lv[j] += l0[j];
+            ts[it] = (now() - t0) * 1e3;
+            if (getenv("MEGADV_VERBOSE")) fprintf(stderr, "step %d %.1f ms loss %.4f dino %.4f ibot %.4f koleo %.4f rec %.4f up %.4f\n", it, ts[it], lv[0], lv[1], lv[2], lv[3], lv[4], lv[5]);
+            continue;
+        }
         nt_step_begin();
         ssll l = ssl_graph(&c, b);
         nt g[1024];
