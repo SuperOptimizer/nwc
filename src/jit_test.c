@@ -796,7 +796,7 @@ static int qa2_case(double tol)
     setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1);
     int nk[3] = {0};
     for (int pass = 0; pass < 3; pass++) {
-        setenv("NWC_GEMM_QA2", pass == 2 ? "1" : "0", 1);
+        setenv("NWC_GEMM_QA2", pass == 2 ? "1" : "0", 1), setenv("NWC_GEMM_QA", pass == 1 ? "1" : "0", 1);   /* (pass 1: the QST store, A's own kernel) */
         nwc_set_backend(pass ? BK_GPU : BK_REF);
         nwc_jit_reset();
         nt_step_begin();
@@ -809,7 +809,7 @@ static int qa2_case(double tol)
         nt_free_all();
     }
     unlink(sf);
-    unsetenv("NWC_GEMM_QA2"), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_GEMM");
+    unsetenv("NWC_GEMM_QA2"), unsetenv("NWC_GEMM_QA"), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_GEMM");
     if (gmx) setenv("NWC_GEMM_MX", gmx, 1), free(gmx);
     if (act) setenv("NWC_ACT", act, 1), free(act);
     nwc_jit_reset();

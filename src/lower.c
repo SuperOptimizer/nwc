@@ -2085,7 +2085,6 @@ static void qa_absorb(lw *L, int nr, nt_node *const *roots)
              (p->slot[s].dt == NT_F32 || (int)p->slot[s].dt == ST_BF16) && p->slot[s].numel == nwc_numel(q) && !L->absorb[x] && !L->ep[x] &&
              !L->gp[x] && !L->gs[x] && L->stat_of[x] < 0 && L->vst_of[x] < 0 && L->m2_of[x] < 0 && L->qsum[x] < 0 && !(L->bfm && L->bfm[x]) &&
              !(L->qab && L->qab[x]);
-        if (getenv("QA2DBG")) fprintf(stderr, "qa2: q %d chain %d perm %d X op %d slot %d mat-ok %d\n", i, nv, perm, c->op, s, ok);
         for (int r = 0; ok && r < nr; r++) ok = roots[r] != c;
         /* (no reader of X before the QST: X and its buffer-less views the set; a node before the QST reading one is a view) */
         char *in = ok ? calloc((size_t)n, 1) : nullptr;
@@ -2100,7 +2099,6 @@ static void qa_absorb(lw *L, int nr, nt_node *const *roots)
             else ok = 0;
         }
         free(in);
-        if (getenv("QA2DBG")) fprintf(stderr, "qa2: final %d\n", ok);
         if (!ok) continue;
         if (!L->qab) L->qab = calloc((size_t)n, sizeof *L->qab);
         L->qab[x] = i + 1, L->absorb[x] |= 4;
