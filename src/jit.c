@@ -843,17 +843,40 @@ static uint64_t gcand_hash(const gcfg *c, int nc)
 /* (-1: the device has no room for them (its free memory taken by the step's own arena or other processes): the kernel
    keeps its default schedule, untimed and not cached; the step runs, or fails at its own allocation) */
 enum { SCR_GUARD = 256, SCR_FILL = 0xa5 };
+/* (the scratch held, and its cap under a memory budget (NWC_VRAM, else the device's): what the budget leaves after what the
+   device holds besides the scratch (at least the parameters and optimiser state) and this program's arena, not yet allocated.
+   Taken from the device's free memory alone, the tuner of megadv M3's crop programs at 15000M on a 16 GB 5060 Ti held 16.3 GB
+   and the step's own allocations failed) */
+static size_t scr_held;
+static const jprog *scr_p;   /* (the program being tuned: its slots' sizes, for scr_held) */
+static int scr_room(const jprog *p, size_t bytes)
+{
+    const int64_t b = nwc_vram_budget();
+    if (b <= 0) return 1;
+    size_t fr = 0, tot = 0;
+    if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) return cudaGetLastError(), 1;
+    int64_t other = (int64_t)(tot - fr) - (int64_t)scr_held;
+    if (other < nwc_persist_bytes()) other = nwc_persist_bytes();
+    return (int64_t)(scr_held + bytes) <= b - other - (p->arena ? 0 : (int64_t)p->arena_bytes);
+}
+static void scr_free1(void **scr, int s)
+{
+    if (!scr[s]) return;
+    cudaFree(scr[s]), scr[s] = nullptr;
+    scr_held -= nwc_slot_bytes(&scr_p->slot[s]) + SCR_GUARD;
+}
 static int scr_take(const jprog *p, void **scr, const int *sl, int ns)
 {
     for (int s = 0; s < ns; s++)
         if (!scr[sl[s]]) {
             const size_t bytes = nwc_slot_bytes(&p->slot[sl[s]]) + SCR_GUARD;
-            if (cudaMalloc(&scr[sl[s]], bytes)) {
+            if (!scr_room(p, bytes) || cudaMalloc(&scr[sl[s]], bytes)) {
                 static int told;
                 cudaGetLastError(), scr[sl[s]] = nullptr;
-                if (!told++) fprintf(stderr, "nwc tune: no device memory for the tuner's scratch (%.1f MB): kernels keep their default schedules\n", bytes / 1e6);
+                if (!told++) fprintf(stderr, "nwc tune: no device memory for the tuner's scratch (%.1f MB) within the budget: kernels keep their default schedules\n", bytes / 1e6);
                 return -1;
             }
+            scr_held += bytes;
             ck(cudaMemset(scr[sl[s]], 0, bytes - SCR_GUARD), "tune memset");
             ck(cudaMemset((char *)scr[sl[s]] + bytes - SCR_GUARD, SCR_FILL, SCR_GUARD), "tune memset");
         }
@@ -880,7 +903,7 @@ static void scr_guard_reset(const jprog *p, void **scr, const int *sl, int ns)
 static void scr_drop(void **scr, const int *sl, int ns)
 {
     for (int s = 0; s < ns; s++)
-        if (scr[sl[s]]) cudaFree(scr[sl[s]]), scr[sl[s]] = nullptr;
+        scr_free1(scr, sl[s]);
 }
 
 /* the GEMMs: each kernel's candidates in one module, timed on scratch buffers. All of a program's untuned GEMMs at once:
@@ -1497,7 +1520,7 @@ static void tune_release(void **scratch, const ctune *t, const ctune *a, const c
         int keep = 0;
         for (int q = 0; a && q < a->ns && !keep; q++) keep = a->sl[q] == t->sl[s];
         for (int q = 0; b && q < b->ns && !keep; q++) keep = b->sl[q] == t->sl[s];
-        if (!keep && scratch[t->sl[s]]) cudaFree(scratch[t->sl[s]]), scratch[t->sl[s]] = nullptr;
+        if (!keep) scr_free1(scratch, t->sl[s]);
     }
 }
 int nwc_conv_cands_done;
@@ -2220,12 +2243,12 @@ static void build(jprog *p)
         for (int i = 0; i < p->nk; i++) anyg |= p->k[i].kind == K_GEMM || (p->k[i].kind == K_CONV && p->k[i].rmacs >= CONV_TUNE_MACS);
         if (anyg) {   /* scratch buffers for timing: every slot, zeroed */
             void **scr = calloc((size_t)p->nslot, sizeof *scr);   /* (scr_take) */
+            scr_p = p, scr_held = 0;
             tune(p, scr);
             struct cudaDeviceProp dp;
             cudaGetDeviceProperties(&dp, 0);
             tune_convs(p, scr, &dp);
-            for (int s = 0; s < p->nslot; s++)
-                if (scr[s]) cudaFree(scr[s]);
+            for (int s = 0; s < p->nslot; s++) scr_free1(scr, s);
             free(scr);
         }
         /* a conv's packing kernel lays the weights out for the plan the conv took (direct or Winograd) */
