@@ -2952,10 +2952,20 @@ static void find_gsplits(lw *L, int *mat, int nr, nt_node *const *roots)
 /* A block-scaled GEMM's reader takes it bf16 too (NWC_GEMM_BF16_STORE_MX=0: not): its pre-pass reads half the bytes (the K = 3456
    operand of megadv's fc2, its SwiGLU product, 382 MB f32), at the cost of rounding twice (f32 -> bf16 -> e4m3 / e2m1: four or
    more bits finer than the codes, a tie at most moved one code) */
+/* A sum over it (a bias's gradient: megadv fc1's, of the SwiGLU backward's [27658][6912]) is a reader too when a block-scaled GEMM
+   reads it (the GEMMs round it to e4m3 anyway; the sum of its bf16 values in f32): else that f32 tensor is read twice by the
+   rounding pre-passes, 765 MB each (NWC_GEMM_BF16_STORE_SUM=0: not; the bf16 recipe's tensors as before) */
+static int gemm_bf16_reader_r(const lw *L, const int *mat, const nt_node *t, int depth, int *nmx, int *nsum);
 static int gemm_bf16_reader(const lw *L, const int *mat, const nt_node *t, int depth)
 {
-    const char *gx = getenv("NWC_GEMM_MX"), *bm = getenv("NWC_GEMM_BF16_STORE_MX");
-    const int mxok = !(bm && !strcmp(bm, "0"));
+    int nmx = 0, nsum = 0;
+    const int ok = gemm_bf16_reader_r(L, mat, t, depth, &nmx, &nsum);
+    return ok && (!nsum || nmx);
+}
+static int gemm_bf16_reader_r(const lw *L, const int *mat, const nt_node *t, int depth, int *nmx, int *nsum)
+{
+    const char *gx = getenv("NWC_GEMM_MX"), *bm = getenv("NWC_GEMM_BF16_STORE_MX"), *es = getenv("NWC_GEMM_BF16_STORE_SUM");
+    const int mxok = !(bm && !strcmp(bm, "0")), sok = !(es && !strcmp(es, "0"));
     int nu = 0, ok = 1;
     for (int j = t->lix; ok && j < L->g.n; j++) {
         const nt_node *u = L->g.list[j];
@@ -2963,10 +2973,14 @@ static int gemm_bf16_reader(const lw *L, const int *mat, const nt_node *t, int d
             if (u->in[k] != t) continue;
             nu++;
             if (u->op == OP_RESHAPE || u->op == OP_PERMUTE)   /* (a view the GEMM's operand expression reads through) */
-                ok = depth < 4 && !mat[j] && L->slot[j] < 0 && gemm_bf16_reader(L, mat, u, depth + 1);
-            else
+                ok = depth < 4 && !mat[j] && L->slot[j] < 0 && gemm_bf16_reader_r(L, mat, u, depth + 1, nmx, nsum);
+            else if (u->op == OP_SUM && sok)
+                (*nsum)++;
+            else {
                 ok = u->op == OP_MATMUL && u->dt == NT_F32 && !u->a[0] && !mm_tiny(u) && (mxok || !(gx && *gx)) &&
                      (mxok || !(u->a[4] > 0 && (u->a[5] == NWC_W_E4M3 || u->a[5] == NWC_W_DEF)));
+                *nmx += ok && ((gx && *gx) || (u->a[4] > 0 && (u->a[5] == NWC_W_E4M3 || u->a[5] == NWC_W_DEF)));
+            }
         }
     }
     return ok && nu == L->g.users[t->lix - 1] && nu > 0;
