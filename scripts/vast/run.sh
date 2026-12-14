@@ -1,5 +1,6 @@
 #!/bin/sh
-# run.sh [-t TYPE] CMD...: scripts/gpurun.sh -g vast[:TYPE] - CMD on a vast instance of the warm pool (nwc-poolN: one
+# run.sh [-t TYPE] CMD...: scripts/gpurun.sh -g vast[:TYPE] - CMD as a coordinator job (coord submit --wait, below: the
+# coordinator's instance and its rules); RUN_LEGACY=1, or no coordinator: on a vast instance of the warm pool (nwc-poolN: one
 # reused, else one rented: VAST_JOB=bench, class perf; TYPE "big" for 30+ GB), in this checkout's commit as GitHub has it
 # (push it first: nothing of the tree goes from here), built there with the mcc of the tree's README (the image's, else
 # built from GitHub: podmcc.sh) and the instance's own kernel cache (/root/cache, kept while the instance lives). The GPU
@@ -10,6 +11,30 @@
 # NWC_* variables go along (NWC_TUNE / NWC_SEARCH default cached). RUN_FETCH="FILE...": files of the tree CMD wrote,
 # brought back. RUN_HFPUT=1: the kernels CMD added pushed to the HF cache (HFCACHE, scripts/hfcache.sh).
 set -u
+# (through the coordinator - one renter for every agent: its caps, the 5060 Ti default, idle release, cancel cleanup, the
+# accounting - with COORD (default /data/coordinator/coord) and no RUN_LEGACY=1. The pool below rented outside it: two
+# short wasted rentals in a day, 2026-12-13)
+C=${COORD:-/data/coordinator/coord}
+if [ "${RUN_LEGACY:-0}" != 1 ] && [ -x "$C" ]; then
+    T=
+    [ "${1:-}" = -t ] && { T=$2; shift 2; }
+    [ $# -ge 1 ] || { echo "usage: run.sh [-t TYPE] CMD..." >&2; exit 2; }
+    SHA=$(git rev-parse HEAD) || exit 2
+    git status --porcelain -uno | grep -q . && echo "vast run: uncommitted changes here; the instance runs $SHA as pushed" >&2
+    git branch -r --contains "$SHA" 2>/dev/null | grep -q . || echo "vast run: $SHA is not on a pushed branch: the instance cannot fetch it" >&2
+    REV=$(sed -n 's/.*tested with mcc \([0-9a-f]\{7\}\).*/\1/p' README.md | head -1)
+    [ -n "$REV" ] || { echo "vast run: no tested mcc rev in README.md" >&2; exit 2; }
+    set -- "$@"; a=
+    case $T in big) a="-M 30" ;; [1-9]x*) a="-n ${T%%x*} -g ${T#*x} --why timing-nxgpu" ;; esac
+    for v in $(env | sed -n 's/^\(NWC_[A-Z0-9_]*\)=.*/\1/p'); do a="$a -e $v=$(printenv "$v")"; done
+    for w in "$@"; do [ -f "$w" ] && ! git ls-files --error-unmatch "$w" > /dev/null 2>&1 && [ "$(wc -c < "$w")" -le 65536 ] && a="$a -f $w"; done
+    for f in ${RUN_FETCH:-}; do a="$a -F $f"; done
+    out=$(COORD_OWNER=${COORD_OWNER:-${USER:-agent}} "$C" submit -w vast -k perf -r nwc -s "$SHA" -v MCC="$REV" -t "${RUN_MAXTIME:-3600}" $a -- "$@") || exit 2
+    id=$(echo "$out" | tail -1); echo "vast run: coordinator job $id" >&2
+    "$C" wait -f "$id"; rc=$?
+    if [ -n "${RUN_FETCH:-}" ]; then d=$("$C" fetch "$id" "/tmp/vast-run-$id"); for f in $RUN_FETCH; do [ -f "$d/out/$f" ] && cp "$d/out/$f" "$f"; done; fi
+    exit $rc
+fi
 P=${PODS:-/data/nwc-vast}; export PODS=$P
 TYPE=
 [ "${1:-}" = -t ] && { TYPE=$2; shift 2; }
