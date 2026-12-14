@@ -173,21 +173,35 @@ case " $HOSTS " in *" pod:auto"*)
     trap podsdown EXIT
     trap 'trap - INT TERM; podsdown; exit 143' INT TERM
     hs= k=0
+    # (the pods rented at once, each in its own subshell - its rate and boot back through RT/NAME.ok: one after another,
+    # a bad offer's 7 min held the pods already up idle, 6da3df8c 2026-12-14. Every name listed first, for podsdown)
+    RT=$(mktemp -d)
+    for h in $HOSTS; do
+        case $h in pod:auto|pod:auto=*) ;; *) continue ;; esac
+        k=$((k + 1)) n=gate$$-$k t=${h#pod:auto}
+        [ $DRY = 1 ] && continue
+        AUTOPODS="$AUTOPODS $n"
+        # (15 s apart: a pod's instance listed before the next one picks, so two do not take one machine's - or one offer)
+        ( sleep $(( (k - 1) * 15 ))
+          if [ -n "$t" ]; then rent "$n" "${t#=}" 0.90 && ok=1
+          else
+              IFS='
+'
+              for tr in $AUTOTYPES; do unset IFS; rent "$n" "${tr%|*}" "${tr##*|}" && { ok=1; break; }; done
+              unset IFS
+          fi
+          [ "${ok:-0}" = 1 ] && echo "${PODRATES##* }|${PODBOOT##* }" > "$RT/$n.ok" ) &
+    done
+    wait
+    k=0
     for h in $HOSTS; do
         case $h in pod:auto|pod:auto=*) ;; *) hs="$hs $h"; continue ;; esac
-        k=$((k + 1)) n=gate$$-$k t=${h#pod:auto} ok=0
+        k=$((k + 1)) n=gate$$-$k ok=0
         if [ $DRY = 1 ]; then hs="$hs pod:$n"; continue; fi
-        if [ -n "$t" ]; then
-            rent "$n" "${t#=}" 0.90 && ok=1
-        else
-            IFS='
-'
-            for tr in $AUTOTYPES; do
-                unset IFS
-                rent "$n" "${tr%|*}" "${tr##*|}" && { ok=1; break; }
-            done
-            unset IFS
-        fi
+        if [ -s "$RT/$n.ok" ]; then
+            ok=1; IFS='|' read -r r1 r2 r3 b1 b2 b3 b4 < "$RT/$n.ok"; unset IFS
+            PODRATES="$PODRATES $r1|$r2|$r3" PODBOOT="$PODBOOT $b1|$b2|$b3|$b4"
+        else AUTOPODS=$(echo $AUTOPODS | tr ' ' '\n' | grep -vx "$n" | tr '\n' ' '); fi
         if [ $ok = 1 ]; then
             hs="$hs pod:$n"
         elif [ -n "${GATEQ_OWNER:-}" ] || [ -s "$PODS/autotypes" ]; then   # (vast: this machine's GPUs are mega's and recon's)
@@ -213,7 +227,7 @@ case " $HOSTS " in *" pod:auto"*)
         if [ $ok = 1 ]; then hs="$hs pod:$n"
         else echo "intgate: no pod in $((${POD_WAIT:-1800} / 60)) min: gpu0 borrowed for this gate"; hs="$hs gpu0"; fi
     fi
-    HOSTS=${hs# }
+    HOSTS=${hs# }; rm -rf "$RT"
     # (no pod after all, only this machine's hosts: the gate queue's, like any local gate - its pods returned first)
     if [ "${INTGATE_DIRECT:-0}" != 1 ] && [ "${GATEQ:-}" != 0 ] && [ $DRY = 0 ] && [ -z "$AUTOPODS" ] && [ -w "$(dirname "${GATEQ:-/data/nwc-gateq}")" ]; then
         case " $HOSTS " in *" pod:"*|*" ssh:"*) ;; *) trap - EXIT; echo "intgate: no pod: queued instead"; exec sh "$here/scripts/gateq.sh" submit $OPTS $HOSTS ;; esac
