@@ -165,7 +165,7 @@ typedef struct {
                                          gradient's elementwise reader (lower.c dg_epi); 0: the output itself */
     int stnb;                         /* CONV: bit i, group statistic i summed over the batch too (a [stg[i]] buffer, not [N][stg[i]]) */
     uint64_t sqseed;                  /* CONV, dmx 3 / 4: the staged rounding's seed (0 nearest; else keyed by the flat index) */
-    int sxl;                          /* CONV, dmx 3 / 4: its expression's one stored (MX, channels-last) load at the input's own
+    int sxl;                          /* CONV, dmx 3 / 4: its expression's one stored (MX, else bf16; channels-last) load at the input's own
                                          position and channel, node + 1: staged 8 channels a vector load (0: per element) */
     int64_t stg[3];
     int msk;                          /* CONV forward form: a block mask's slot + 1 (nt_sparse_begin; 0 none): tiles of blocks where it

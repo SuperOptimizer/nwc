@@ -980,12 +980,14 @@ static void cl_fast(const jprog *p, kern *k)
 static void add_stat(lw *L, nt_node *y, nt_node *s);
 static void add_m2(lw *L, nt_node *y, int si);
 /* a staged operand's (kern sxl) one load of a stored MX tensor, if it is at the operand's own (n, ci, z, y, x) in a
-   channels-last buffer of a multiple of 8 channels (the index node hash-consed: the same linear form is the same node) */
+   channels-last buffer of a multiple of 8 channels (the index node hash-consed: the same linear form is the same node); with
+   no MX load, its one bf16 load the same way (8 channels a 16-byte load in the staging, not 8 two-byte ones: a norm's input
+   at winding / megadv's 32-channel 192^3 levels. NWC_SQ_BF8=0: not) */
 static int staged_load(lw *L, kern *k, const int *v, const int64_t *dc)
 {
     xpool *x = &k->p;
     const jprog *p = L->p;
-    int found = -1, *st = malloc(sizeof *st * (size_t)(3 * x->n + 1)), top = 0;
+    int found = -1, bf = -1, *st = malloc(sizeof *st * (size_t)(3 * x->n + 1)), top = 0;
     char *u = calloc((size_t)x->n + 1, 1);
     st[top++] = k->ga;
     while (top) {
@@ -994,12 +996,15 @@ static int staged_load(lw *L, kern *k, const int *v, const int64_t *dc)
         u[e] = 1;
         const xn *n = &x->x[e];
         if (n->k == X_LOAD && ((int)p->slot[n->a].dt == ST_MX8 || (int)p->slot[n->a].dt == ST_MX4)) found = found == -1 ? e : -2;
+        if (n->k == X_LOAD && (int)p->slot[n->a].dt == ST_BF16) bf = bf == -1 ? e : -2;
         if (n->k == X_LOAD || n->k == X_RAND) st[top++] = n->b;
         if (n->k == X_UN || n->k == X_CAST || n->k == X_QUANT || n->k == X_BIN || n->k == X_SEL) st[top++] = n->a;
         if (n->k == X_BIN || n->k == X_SEL) st[top++] = n->b;
         if (n->k == X_SEL) st[top++] = n->c;
     }
     free(st), free(u);
+    const char *be = getenv("NWC_SQ_BF8");
+    if (found == -1 && bf >= 0 && !(be && !strcmp(be, "0"))) found = bf;
     if (found < 0) return 0;
     const xn n = x->x[found];
     const jslot *q = &p->slot[n.a];

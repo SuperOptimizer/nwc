@@ -1978,21 +1978,28 @@ static void mxq_stage(sbuf *b, const kern *k, const dplan *c, const char *cc, co
     if (k->sxl) {   /* the stored load: 8 codes (a word or two) and their scale, decoded as nwc_ld8 / nwc_ld4 */
         const xn *ld = &k->p.x[k->sxl - 1];
         const jslot *q = &k->p.prog->slot[ld->a];
-        const int f4 = (int)q->dt == ST_MX4, s = ld->a, bw = nwc_slot_bw(q);
+        const int f4 = (int)q->dt == ST_MX4, s = ld->a, bw = (int)q->dt == ST_BF16 ? 1 : nwc_slot_bw(q);
         const long long so = (long long)nwc_slot_so(q), cl = (long long)q->cl;
         nwc_cu_load_text(tok, sizeof tok, k->p.prog, s, ld->b);
         sb(b, "%*s    const int c8 = %s + 8 * part, o8 = c8 < %lld;\n", ind, "", cc, cl);
         sb(b, "%*s    const int64_t i8 = (((v0 * %lld + v2) * %lld + v3) * %lld + v4) * %lld + (o8 ? c8 : 0);\n", ind, "", (long long)c->X[0],
            (long long)c->X[1], (long long)c->X[2], cl);
-        sb(b, "%*s    const float s8 = nwc_mx_scale(o8 ? b%d[%lldll + i8 / %d] : 127u);\n", ind, "", s, so, bw);
-        if (f4) {
-            sb(b, "%*s    const uint32_t u8 = o8 ? __ldg((const uint32_t *)(b%d + i8 / 2)) : 0u;\n", ind, "", s);
-            for (int j = 0; j < 8; j++) sb(b, "%*s    const float xd%d = nwc_e2m1_dec(u8 >> %d & 15u) * s8;\n", ind, "", j, 4 * j);
+        if ((int)q->dt == ST_BF16) {   /* (8 bf16: a 16-byte load) */
+            sb(b, "%*s    const uint4 u8 = o8 ? __ldg((const uint4 *)(b%d + i8)) : make_uint4(0u, 0u, 0u, 0u);\n", ind, "", s);
+            for (int j = 0; j < 8; j++)
+                sb(b, "%*s    const float xd%d = nwc_float(%s);\n", ind, "", j, (const char *[]){"u8.x << 16", "u8.x & 0xffff0000u", "u8.y << 16", "u8.y & 0xffff0000u",
+                                                                                   "u8.z << 16", "u8.z & 0xffff0000u", "u8.w << 16", "u8.w & 0xffff0000u"}[j]);
         } else {
-            sb(b, "%*s    const uint2 u8 = o8 ? __ldg((const uint2 *)(b%d + i8)) : make_uint2(0u, 0u);\n", ind, "", s);
-            for (int j = 0; j < 8; j += 2)
-                sb(b, "%*s    const float2 xp%d = dc_d_e4m3x2(u8.%c >> %d);\n%*s    const float xd%d = xp%d.x * s8, xd%d = xp%d.y * s8;\n", ind, "", j,
-                   j < 4 ? 'x' : 'y', 8 * (j % 4), ind, "", j, j, j + 1, j);
+            sb(b, "%*s    const float s8 = nwc_mx_scale(o8 ? b%d[%lldll + i8 / %d] : 127u);\n", ind, "", s, so, bw);
+            if (f4) {
+                sb(b, "%*s    const uint32_t u8 = o8 ? __ldg((const uint32_t *)(b%d + i8 / 2)) : 0u;\n", ind, "", s);
+                for (int j = 0; j < 8; j++) sb(b, "%*s    const float xd%d = nwc_e2m1_dec(u8 >> %d & 15u) * s8;\n", ind, "", j, 4 * j);
+            } else {
+                sb(b, "%*s    const uint2 u8 = o8 ? __ldg((const uint2 *)(b%d + i8)) : make_uint2(0u, 0u);\n", ind, "", s);
+                for (int j = 0; j < 8; j += 2)
+                    sb(b, "%*s    const float2 xp%d = dc_d_e4m3x2(u8.%c >> %d);\n%*s    const float xd%d = xp%d.x * s8, xd%d = xp%d.y * s8;\n", ind, "", j,
+                       j < 4 ? 'x' : 'y', 8 * (j % 4), ind, "", j, j, j + 1, j);
+            }
         }
     }
     sb(b, "%*s    if (%s + 8 * part < %lld) {   /* (a block past the channels: zeros, nothing evaluated) */\n", ind, "", cc, Ci);
