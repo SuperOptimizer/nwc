@@ -4194,11 +4194,16 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
        (PRO 4500, untuned) 465 -> 466 ms, the 192^3 concat writers 6.65 -> 5.11 and 5.52 -> 3.64 ms but the 3x3 convs staging the
        bf16 operand slower than the f32 one (65x32 8.85 -> 11.13, 64x48 10.2 -> 11.6 ms; the 1x1 ones 4.24 -> 3.63) */
     {
-        const char *ib = getenv("NWC_INF_BF16"), *gm = getenv("NWC_GEMM");
+        const char *ib = getenv("NWC_INF_BF16"), *gm = getenv("NWC_GEMM"), *hb = getenv("NWC_INF_HEAVY_BF16");
         const int on = inf_mat && ib && strcmp(ib, "0") && gm && !strcmp(gm, "bf16");
-        for (int i = 0; on && i < n; i++) {
+        /* (a heavy operand's buffer (heavy_operand: a concat with an up2 upsample) bf16 by default: n2i's 48 -> 16 full-resolution
+           conv's operand, written f32 at x1.4 its floor, half the bytes written and read. NWC_INF_HEAVY_BF16=0: f32) */
+        const int onh = inf_mat && gm && !strcmp(gm, "bf16") && !(hb && !strcmp(hb, "0"));
+        for (int i = 0; (on || onh) && i < n; i++) {
             nt_node *t = L.g.list[i];
             const int s = L.slot[i];
+            const int hv = onh && s >= 0 && !is_leaf(t) && heavy_operand(t);
+            if (!on && !hv) continue;
             if (s < 0 || is_leaf(t) || is_kernel_op(t) || t->op == OP_QUANT || p->slot[s].kind != SB_TEMP || !p->slot[s].cl || p->slot[s].dt != NT_F32 ||
                 t->rank != 5 || t->dt != NT_F32 || L.ep[i] || L.absorb[i] || L.stat_of[i] >= 0 || L.vst_of[i] >= 0 || L.m2_of[i] >= 0 || L.qsum[i] >= 0)
                 continue;
@@ -4209,7 +4214,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
                 for (int k = 0; k < u->nin; k++)
                     if (u->in[k] == t) {
                         nu++;
-                        ok &= k == 0 && u->op == OP_CONV && u->shape[1] >= inf_mat && dconv_ok(&L, u) && !conv_strided(u) && !conv_fma(&L, u);
+                        ok &= k == 0 && u->op == OP_CONV && (u->shape[1] >= inf_mat || hv) && dconv_ok(&L, u) && !conv_strided(u) && !conv_fma(&L, u);
                     }
             }
             if (!ok || nu != L.g.users[i]) continue;
