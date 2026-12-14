@@ -50,6 +50,7 @@ typedef struct {
     int f8, KC, half, KB, KR, VB, res, G, NG;
     int NW, QT;   /* warps a block, queries a tile (16 a warp) */
     int BK, DB;   /* emit_bwd3: keys a block (128, or 64 NWC_ATTN_BK: 8 or 4 warps), q and dO double-buffered (not NWC_ATTN_DB=0) */
+    int f8b, KCv, KBv;   /* backward v3 with dV and dP in block-scaled e4m3 (NWC_ATTN_FP8_BWD=1; S, dK, dQ bf16): v and dO rows, dO^T tiles */
     int qkb;      /* fp8 forward on rounded keys: Q K^T in bf16 (NWC_ATTN_FP8_SPLIT=pv: only P V block-scaled e4m3; k as bf16 rows) */
     int pvb;      /* fp8 forward on rounded keys: P V in bf16 (NWC_ATTN_FP8_SPLIT=qk: only Q K^T block-scaled e4m3) */
     int pre, NS;  /* forward: k and v rounded to bf16 rows once by k<i>_p into k->part, a ring of NS key tiles by cp.async (emit_fwd2) */
@@ -146,6 +147,8 @@ static void plan(const kern *k, aplan *c)
     /* forward: q, k, v tiles; backward: q, dO, k, v tiles and per query its log-sum-exp and rowsum(dO o) */
     c->smem = (size_t)64 * 2 * (c->QS + c->KS + c->VS);
     if (c->bwd) c->smem = (size_t)64 * 2 * (c->QS + c->KS + 2 * c->VS) + 64 * 8;
+    c->f8b = c->bwd && (int)k->dc[8] && nwc_gpu_has(GPU_MXMMA);
+    c->KCv = (int)(c->Dv + 31) / 32, c->KBv = c->Dvp / 16 % 2 ? c->Dvp : c->Dvp + 16;
     if (c->bwd && k->part && attn_bmode(c->Sk) == 3) {   /* (emit_bwd3: 8 warps, a key tile of 128) */
         const char *ek = getenv("NWC_ATTN_BK"), *ed = getenv("NWC_ATTN_DB");
         c->fa2 = 3, c->BK = ek && atoi(ek) == 64 ? 64 : 128, c->NW = c->BK / 16, c->DB = !(ed && !strcmp(ed, "0"));
@@ -1807,7 +1810,7 @@ static void emit_bwd32(sbuf *b, const jprog *p, int ki, const splan *c)
    queries by half the head dims) added in 64-bit fixed point, a query's scale from a bound on its dq row,
    sc max|k| (|dO_i| max|v_j| + |D_i|): integer adds in any order the same. k<i>_f: dq from them (a row past its bound or
    not finite: NaN). The clearing: the sums, the flags, the maxima */
-typedef struct { int64_t Sqp, Skp, nkb; size_t odq, ofl, omx, zb, orl, oq, og, ok, ov, total; } b3lay;
+typedef struct { int64_t Sqp, Skp, nkb; size_t odq, ofl, omx, zb, orl, oq, og, ok, ov, og8, ogs8, ogt, ogts, ov8, ovs8, total; } b3lay;
 static void b3_lay(const aplan *c, b3lay *L)
 {
     L->Sqp = (c->Sq + 63) / 64 * 64, L->Skp = (c->Sk + 127) / 128 * 128, L->nkb = L->Skp / 128;
@@ -1821,6 +1824,15 @@ static void b3_lay(const aplan *c, b3lay *L)
     L->og = o, o += r16((size_t)(2 * c->B * L->Sqp * c->Dvp));
     L->ok = o, o += r16((size_t)(2 * c->B * L->Skp * c->Dp));
     L->ov = o, o += r16((size_t)(2 * c->B * L->Skp * c->Dvp));
+    if (c->f8b) {   /* (e4m3: dO rows [B Sqp][Dvp] and their scales [B Sqp][KCv], dO^T a 64-query tile [Dvp][64] (P's fragment order)
+                       and its scales [Dvp][2], v rows [B Skp][Dvp] and scales [B Skp][KCv]) */
+        L->og8 = o, o += r16((size_t)(c->B * L->Sqp * c->Dvp));
+        L->ogs8 = o, o += r16((size_t)(c->B * L->Sqp * c->KCv));
+        L->ogt = o, o += r16((size_t)(c->B * L->Sqp * c->Dvp));
+        L->ogts = o, o += r16((size_t)(c->B * L->Sqp / 64 * c->Dvp * 2));
+        L->ov8 = o, o += r16((size_t)(c->B * L->Skp * c->Dvp));
+        L->ovs8 = o, o += r16((size_t)(c->B * L->Skp * c->KCv));
+    }
     L->total = o;
 }
 /* the dq scale (the backward and k<i>_f alike: no contraction) */
@@ -1842,15 +1854,26 @@ static void b3_params(sbuf *b, const jprog *p, const kern *k, int *sl, int ns)
 }
 
 /* (a warp a row, its lanes column pairs 64 apart: the loads and stores coalesced; the row's sums and maxima by shuffles) */
+static void b3_q8(sbuf *b, const char *row, const char *scl, int ind)
+{
+    /* (a lane's column pair c_ of a row into e4m3 at row, the 16 lanes of a 32-column block sharing its largest magnitude: its
+       ue8m0 scale into scl) */
+    sb(b, "%*s{ uint32_t am_ = nwc_bits(fmaxf(fabsf(x0), fabsf(x1)));\n", ind, "");
+    sb(b, "%*s  for (int o_ = 1; o_ < 16; o_ <<= 1) { const uint32_t u_ = __shfl_xor_sync(0xffffffffu, am_, o_); am_ = u_ > am_ ? u_ : am_; }\n", ind, "");
+    sb(b, "%*s  const int qe_ = nwc_mx_e(am_, 0);\n%*s  const float m_ = nwc_float((uint32_t)(127 - qe_) << 23);\n", ind, "", ind, "");
+    sb(b, "%*s  if (cv_) { *(uint16_t *)(%s + c_) = (uint16_t)fa_e4(x0 * m_, x1 * m_); if (!(ln & 15)) %s[c_ >> 5] = (uint8_t)(qe_ + 127); } }\n", ind, "", row, scl);
+}
+
 static void attn_prep(sbuf *b, const jprog *p, int ki, const aplan *c, const b3lay *L)
 {
     const kern *k = &p->k[ki];
     int sl[256];
     const int ns = nwc_kslots(p, k, sl);
-    const long long nq = (long long)(c->B * L->Sqp), n = nq + (long long)(c->B * L->Skp);
+    const long long nq = (long long)(c->B * L->Sqp), n = nq + (long long)(c->B * L->Skp), ntt = c->f8b ? (long long)(c->B * L->Sqp / 32 * c->Dvp) : 0,
+                    nw = n + (ntt + 31) / 32;
     sb(b, "extern \"C\" __global__ void __launch_bounds__(256) k%d_p(", ki);
     b3_params(b, p, k, sl, ns);
-    sb(b, ") {\n    const int64_t e = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);\n    const int ln = threadIdx.x & 31;\n    __shared__ unsigned mxs[8][3];\n    if (ln == 0) mxs[threadIdx.x >> 5][0] = ~0u;\n    unsigned char *const P_ = (unsigned char *)b%d;\n    if (e >= %lldll) {\n    } else if (e < %lldll) {\n", k->part - 1, n, nq);
+    sb(b, ") {\n    const int64_t e = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);\n    const int ln = threadIdx.x & 31;\n    __shared__ unsigned mxs[8][3];\n    if (ln == 0) mxs[threadIdx.x >> 5][0] = ~0u;\n    unsigned char *const P_ = (unsigned char *)b%d;\n    if (e >= %lldll) {\n    } else if (e < %lldll) {\n", k->part - 1, nw, nq);
     sb(b, "        const int64_t v0 = e / %lldll, v1 = e %% %lldll;\n", (long long)L->Sqp, (long long)L->Sqp);
     sb(b, "        uint32_t *const qd = (uint32_t *)(P_ + %zu) + e * %d, *const gd = (uint32_t *)(P_ + %zu) + e * %d;\n", L->oq, c->Dp / 2, L->og, c->Dvp / 2);
     sb(b, "        float dd = 0.f, nn = 0.f, rl = 1e30f;\n        const int in_ = v1 < %lldll;\n", (long long)c->Sq);
@@ -1860,20 +1883,24 @@ static void attn_prep(sbuf *b, const jprog *p, int ki, const aplan *c, const b3l
     sb(b, "            }\n            if (in_ && c_ + 1 < %lld) {\n                const int64_t v3 = c_ + 1;\n", (long long)c->D);
     value(b, k, k->at[0], "x1 =", 16);
     sb(b, "            }\n            qd[c_ >> 1] = fa_pk(x0, x1);\n        }\n");
-    sb(b, "        for (int c_ = 2 * ln; c_ < %d; c_ += 64) {\n            float x0 = 0.f, x1 = 0.f, o0 = 0.f, o1 = 0.f;\n", c->Dvp);
+    if (c->f8b) sb(b, "        uint8_t *const g8 = P_ + %zu + e * %d, *const gs8 = P_ + %zu + e * %d;\n", L->og8, c->Dvp, L->ogs8, c->KCv);
+    /* (every lane through the same iterations: the shuffles of b3_q8) */
+    sb(b, "        for (int it_ = 0; it_ < %d; it_++) {\n            const int c_ = 2 * ln + 64 * it_, cv_ = c_ < %d;\n            float x0 = 0.f, x1 = 0.f, o0 = 0.f, o1 = 0.f;\n", (c->Dvp + 63) / 64, c->Dvp);
     sb(b, "            if (in_ && c_ < %lld) {\n                const int64_t v4 = c_;\n", (long long)c->Dv);
     value(b, k, k->at[6], "x0 =", 16);
     value(b, k, k->at[4], "o0 =", 16);
     sb(b, "            }\n            if (in_ && c_ + 1 < %lld) {\n                const int64_t v4 = c_ + 1;\n", (long long)c->Dv);
     value(b, k, k->at[6], "x1 =", 16);
     value(b, k, k->at[4], "o1 =", 16);
-    sb(b, "            }\n            gd[c_ >> 1] = fa_pk(x0, x1);\n            dd += x0 * o0 + x1 * o1, nn += x0 * x0 + x1 * x1;\n        }\n");
+    sb(b, "            }\n            if (cv_) gd[c_ >> 1] = fa_pk(x0, x1);\n            dd += x0 * o0 + x1 * o1, nn += x0 * x0 + x1 * x1;\n");
+    if (c->f8b) b3_q8(b, "g8", "gs8", 12);
+    sb(b, "        }\n");
     sb(b, "        for (int o_ = 16; o_; o_ >>= 1) dd += __shfl_xor_sync(0xffffffffu, dd, o_), nn += __shfl_xor_sync(0xffffffffu, nn, o_);\n");
     sb(b, "        if (in_ && ln == 0) {\n            float lse;\n");
     value(b, k, k->at[5], "lse =", 12);
     sb(b, "            if (lse > -1e30f) rl = lse * 1.44269504f;\n        }\n");
     sb(b, "        float *const rw = (float *)(P_ + %zu) + v0 * %lldll + v1 / 64 * 192 + v1 %% 64;\n", L->orl, (long long)(3 * L->Sqp));
-    sb(b, "        if (ln == 0) rw[0] = rl, rw[64] = in_ ? dd : 0.f, rw[128] = in_ ? sqrtf(nn) : 0.f;\n    } else {\n");
+    sb(b, "        if (ln == 0) rw[0] = rl, rw[64] = in_ ? dd : 0.f, rw[128] = in_ ? sqrtf(nn) : 0.f;\n    } else if (e < %lldll) {\n", n);
     sb(b, "        const int64_t f = e - %lldll, v0 = f / %lldll, v2 = f %% %lldll;\n", nq, (long long)L->Skp, (long long)L->Skp);
     sb(b, "        uint32_t *const kd = (uint32_t *)(P_ + %zu) + f * %d, *const vd = (uint32_t *)(P_ + %zu) + f * %d;\n", L->ok, c->Dp / 2, L->ov, c->Dvp / 2);
     sb(b, "        float mk = 0.f, mv = 0.f;\n        int nan_ = 0;\n        const int in_ = v2 < %lldll;\n", (long long)c->Sk);
@@ -1884,17 +1911,44 @@ static void attn_prep(sbuf *b, const jprog *p, int ki, const aplan *c, const b3l
     value(b, k, k->at[1], "x1 =", 16);
     sb(b, "            }\n            kd[c_ >> 1] = fa_pk(x0, x1);\n            mk = fmaxf(mk, fmaxf(fabsf(x0), fabsf(x1)));\n");
     sb(b, "            nan_ |= x0 != x0 || x1 != x1;\n        }\n");   /* (NaN: kept, its bits above any number's) */
-    sb(b, "        for (int c_ = 2 * ln; c_ < %d; c_ += 64) {\n            float x0 = 0.f, x1 = 0.f;\n", c->Dvp);
+    if (c->f8b) sb(b, "        uint8_t *const v8 = P_ + %zu + f * %d, *const vs8 = P_ + %zu + f * %d;\n", L->ov8, c->Dvp, L->ovs8, c->KCv);
+    sb(b, "        for (int it_ = 0; it_ < %d; it_++) {\n            const int c_ = 2 * ln + 64 * it_, cv_ = c_ < %d;\n            float x0 = 0.f, x1 = 0.f;\n", (c->Dvp + 63) / 64, c->Dvp);
     sb(b, "            if (in_ && c_ < %lld) {\n                const int64_t v4 = c_;\n", (long long)c->Dv);
     value(b, k, k->at[2], "x0 =", 16);
     sb(b, "            }\n            if (in_ && c_ + 1 < %lld) {\n                const int64_t v4 = c_ + 1;\n", (long long)c->Dv);
     value(b, k, k->at[2], "x1 =", 16);
-    sb(b, "            }\n            vd[c_ >> 1] = fa_pk(x0, x1);\n            mv += x0 * x0 + x1 * x1;\n        }\n");
+    sb(b, "            }\n            if (cv_) vd[c_ >> 1] = fa_pk(x0, x1);\n            mv += x0 * x0 + x1 * x1;\n");
+    if (c->f8b) b3_q8(b, "v8", "vs8", 12);
+    sb(b, "        }\n");
     /* (the maxima over the warp: fmaxf drops a NaN, the flag keeps it; the row's sum of squares in a fixed order) */
     sb(b, "        for (int o_ = 16; o_; o_ >>= 1) mk = fmaxf(mk, __shfl_xor_sync(0xffffffffu, mk, o_)), mv += __shfl_xor_sync(0xffffffffu, mv, o_), "
           "nan_ |= __shfl_xor_sync(0xffffffffu, nan_, o_);\n");
     sb(b, "        if (in_ && ln == 0) mxs[threadIdx.x >> 5][0] = (unsigned)v0, mxs[threadIdx.x >> 5][1] = nan_ ? 0x7fc00000u : __float_as_uint(mk), "
           "mxs[threadIdx.x >> 5][2] = mv != mv ? 0x7fc00000u : __float_as_uint(mv);\n    }\n");
+    if (c->f8b) {   /* dO^T: a thread a column and 32 queries, transposed into the tile's row in P's fragment order (f8_vt) */
+        const long long T64 = (long long)(L->Sqp / 64);
+        sb(b, "    else {\n        const int64_t f = (e - %lldll) * 32 + ln;\n        if (f < %lldll) {\n", n, ntt);
+        sb(b, "        const int64_t col = f %% %d, qb = f / %d, v0 = qb / %lldll, q0 = qb %% %lldll * 32;\n", c->Dvp, c->Dvp, 2 * T64, 2 * T64);
+        sb(b, "        uint8_t *const vd = P_ + %zu + (v0 * %lldll + q0 / 64) * %d + col * 64 + q0 %% 64;\n", L->ogt, T64, c->Dvp * 64);
+        for (int r = 0; r < 32; r++) sb(b, "        float x%d = 0.f;\n", r);
+        sb(b, "        if (col < %lld) {\n", (long long)c->Dv);
+        for (int r = 0; r < 32; r++) {
+            char d2[16];
+            snprintf(d2, sizeof d2, "x%d =", r);
+            sb(b, "            if (q0 + %d < %lldll) {\n                const int64_t v1 = q0 + %d, v4 = col;\n", r, (long long)c->Sq, r);
+            value(b, k, k->at[6], d2, 16);
+            sb(b, "            }\n");
+        }
+        sb(b, "        }\n        float am = 0.f;\n");
+        for (int r = 0; r < 32; r++) sb(b, "        am = fmaxf(am, fabsf(x%d));\n", r);
+        sb(b, "        const int qe = nwc_mx_e(nwc_bits(am), 0);\n        const float m = nwc_float((uint32_t)(127 - qe) << 23);\n");
+        for (int nn_ = 0; nn_ < 4; nn_ += 2)
+            for (int t = 0; t < 4; t++) {
+                const int r0 = 8 * nn_ + 2 * t, r1 = 8 * (nn_ + 1) + 2 * t;
+                sb(b, "        *(uint32_t *)(vd + %d) = fa_e4(x%d * m, x%d * m) | fa_e4(x%d * m, x%d * m) << 16;\n", (nn_ >> 1) * 16 + 4 * t, r0, r0 + 1, r1, r1 + 1);
+            }
+        sb(b, "        (P_ + %zu)[(v0 * %lldll + q0 / 64) * %d + col * 2 + q0 %% 64 / 32] = (uint8_t)(qe + 127);\n        }\n    }\n", L->ogts, T64, c->Dvp * 2);
+    }
     /* (the block's 8 rows' maxima: one atomic a batch entry a block, not one a row - 13829 rows on one address) */
     sb(b, "    __syncthreads();\n    if (threadIdx.x == 0) {\n        unsigned c0 = ~0u, a1 = 0u, a2 = 0u;\n");
     sb(b, "        for (int w_ = 0; w_ < 8; w_++) {\n            const unsigned v_ = mxs[w_][0];\n            if (v_ == ~0u) continue;\n");
@@ -1952,7 +2006,10 @@ static void b3_dq(sbuf *b, int n0, int n1, int st, int BK, const char *q0)
    floats, likewise), dS (BK x 72), the rows' scales */
 static int b3_smem(const aplan *c, int *oV, int *oQ, int *oG, int *oR, int *oD, int *oS)
 {
-    const int nb = c->DB ? 2 : 1, KB = c->BK * c->KS * 2, VB = c->BK * c->VS * 2, QB = 64 * c->QS * 2, GB = 64 * c->VS * 2;
+    const int nb = c->DB ? 2 : 1, KB = c->BK * c->KS * 2, QB = 64 * c->QS * 2;
+    /* (f8b: v rows e4m3 KBv apart and their scales; a dO buffer: rows, scales, dO^T 80 apart, its scales) */
+    const int VB = c->f8b ? (int)(r16((size_t)c->BK * c->KBv) + r16((size_t)c->BK * c->KCv)) : c->BK * c->VS * 2;
+    const int GB = c->f8b ? (int)(r16((size_t)64 * c->KBv) + r16((size_t)64 * c->KCv) + (size_t)c->Dvp * 80 + r16((size_t)c->Dvp * 2)) : 64 * c->VS * 2;
     const int v = KB, q = v + VB, g = q + nb * QB, r = g + nb * GB, d = r + nb * 768, sc = d + c->BK * 72 * 2;
     if (oV) *oV = v, *oQ = q, *oG = g, *oR = r, *oD = d, *oS = sc;
     return sc + 256;
@@ -1967,7 +2024,9 @@ static void emit_bwd3(sbuf *b, const jprog *p, int ki, const aplan *c)
     const int NO = c->Dvp / 8, NQ = c->Dp / 8, CQ = c->Dp / 8, CG = c->Dvp / 8;   /* (n tiles; 16-byte chunks a row) */
     const double sc = 1 / sqrt((double)c->D), sc2 = sc * 1.4426950408889634;
     const long long W = (long long)(c->Sq * c->D + c->Sk * c->D + c->Sk * c->Dv);
-    const int QB = 64 * c->QS * 2, GB = 64 * c->VS * 2;
+    const int QB = 64 * c->QS * 2, GB = c->f8b ? (int)(r16((size_t)64 * c->KBv) + r16((size_t)64 * c->KCv) + (size_t)c->Dvp * 80 + r16((size_t)c->Dvp * 2)) : 64 * c->VS * 2;
+    const int KCv = c->KCv, KBv = c->KBv, CV8 = c->Dvp / 16, hv = c->Dvp % 32 != 0;
+    const size_t gsc = r16((size_t)64 * KBv), gt = gsc + r16((size_t)64 * KCv), gts = gt + (size_t)c->Dvp * 80, vsc = r16((size_t)BK * KBv);
     int oV, oQ, oG, oR, oD, oS;
     b3_smem(c, &oV, &oQ, &oG, &oR, &oD, &oS);
     b3_scale_fn(b);
@@ -1989,8 +2048,17 @@ static void emit_bwd3(sbuf *b, const jprog *p, int ki, const aplan *c)
     /* k and v, once */
     sb(b, "    for (int e = threadIdx.x; e < %d; e += %d) FA_CP(ka + (uint32_t)((e / %d * %d + e %% %d * 8) * 2), kg + e / %d * %d + e %% %d * 8);\n", BK * CQ, NT, CQ,
        c->KS, CQ, CQ, c->Dp, CQ);
-    sb(b, "    for (int e = threadIdx.x; e < %d; e += %d) FA_CP(va + (uint32_t)((e / %d * %d + e %% %d * 8) * 2), vg + e / %d * %d + e %% %d * 8);\n", BK * CG, NT, CG,
-       c->VS, CG, CG, c->Dvp, CG);
+    if (c->f8b) {
+        sb(b, "    const uint8_t *const vg8 = P_ + %zu + (v0 * %lldll + j0) * %d, *const vs8 = P_ + %zu + (v0 * %lldll + j0) * %d;\n", L.ov8, (long long)L.Skp, c->Dvp, L.ovs8,
+           (long long)L.Skp, KCv);
+        sb(b, "    const uint8_t *const gg8 = P_ + %zu + v0 * %lldll, *const gs8 = P_ + %zu + v0 * %lldll;\n", L.og8, (long long)(L.Sqp * c->Dvp), L.ogs8, (long long)(L.Sqp * KCv));
+        sb(b, "    const uint8_t *const gt8 = P_ + %zu + v0 * %lldll, *const gts8 = P_ + %zu + v0 * %lldll;\n", L.ogt, (long long)(L.Sqp * c->Dvp), L.ogts,
+           (long long)(L.Sqp / 64 * c->Dvp * 2));
+        sb(b, "    for (int e = threadIdx.x; e < %d; e += %d) FA_CP(va + (uint32_t)(e / %d * %d + e %% %d * 16), vg8 + e * 16);\n", BK * CV8, NT, CV8, KBv, CV8);
+        sb(b, "    for (int e = threadIdx.x; e < %d; e += %d) FA_CP(va + %zuu + (uint32_t)e * 16u, vs8 + e * 16);\n", BK * KCv / 16, NT, vsc);
+    } else
+        sb(b, "    for (int e = threadIdx.x; e < %d; e += %d) FA_CP(va + (uint32_t)((e / %d * %d + e %% %d * 8) * 2), vg + e / %d * %d + e %% %d * 8);\n", BK * CG, NT, CG,
+           c->VS, CG, CG, c->Dvp, CG);
     /* the query tiles that see the key tile */
     sb(b, "    int64_t ilo = 0, ihi = %lldll;\n", (long long)c->Sq);
     if (c->causal) sb(b, "    ilo = j0;\n");
@@ -2003,13 +2071,33 @@ static void emit_bwd3(sbuf *b, const jprog *p, int ki, const aplan *c)
     sb(b, "        const uint32_t qa_ = sa + %du + (bf_) * %du, ga_ = sa + %du + (bf_) * %du, ra_ = sa + %du + (bf_) * 768u; \\\n", oQ, QB, oG, GB, oR);
     sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) FA_CP(qa_ + (uint32_t)((e / %d * %d + e %% %d * 8) * 2), qg + (i_) * %d + e / %d * %d + e %% %d * 8); \\\n",
        64 * CQ, NT, CQ, c->QS, CQ, c->Dp, CQ, c->Dp, CQ);
-    sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) FA_CP(ga_ + (uint32_t)((e / %d * %d + e %% %d * 8) * 2), gg + (i_) * %d + e / %d * %d + e %% %d * 8); \\\n",
-       64 * CG, NT, CG, c->VS, CG, c->Dvp, CG, c->Dvp, CG);
+    if (c->f8b) {
+        sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) FA_CP(ga_ + (uint32_t)(e / %d * %d + e %% %d * 16), gg8 + (i_) * %d + e * 16); \\\n", 64 * CV8, NT, CV8, KBv, CV8,
+           c->Dvp);
+        sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) FA_CP(ga_ + %zuu + (uint32_t)e * 16u, gs8 + (i_) * %d + e * 16); \\\n", 64 * KCv / 16, NT, gsc, KCv);
+        sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) FA_CP(ga_ + %zuu + (uint32_t)(e / 4 * 80 + e %% 4 * 16), gt8 + (i_) * %d + e * 16); \\\n", c->Dvp * 4, NT, gt,
+           c->Dvp);
+        sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) FA_CP(ga_ + %zuu + (uint32_t)e * 16u, gts8 + (i_) / 64 * %d + e * 16); \\\n", c->Dvp * 2 / 16, NT, gts,
+           c->Dvp * 2);
+    } else
+        sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) FA_CP(ga_ + (uint32_t)((e / %d * %d + e %% %d * 8) * 2), gg + (i_) * %d + e / %d * %d + e %% %d * 8); \\\n",
+           64 * CG, NT, CG, c->VS, CG, c->Dvp, CG, c->Dvp, CG);
     sb(b, "        if (threadIdx.x < 48) FA_CP(ra_ + threadIdx.x * 16u, rg + (i_) * 3 + threadIdx.x * 4); }\n");
     sb(b, "    if (ilo < ihi) FA_ISSUE(0, ilo);\n    asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n");
     sb(b, "    asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n    __syncthreads();\n");
     a_frags(b, "kf", "ka", "w * 16", c->KS, c->Dp, 4);
-    a_frags(b, "vf", "va", "w * 16", c->VS, c->Dvp, 4);
+    if (c->f8b) {
+        sb(b, "    const uint8_t *const vsc_ = sm8 + %d + %zu;\n", oV, vsc);
+        for (int kc = 0; kc < KCv; kc++) {
+            sb(b, "    uint32_t vf%d_0, vf%d_1, vf%d_2 = 0u, vf%d_3 = 0u;\n", kc, kc, kc, kc);
+            if (hv && kc == KCv - 1)
+                sb(b, "    FA_LDM2(vf%d_0, vf%d_1, va + (uint32_t)((w * 16 + (l & 15)) * %d + %d));\n", kc, kc, KBv, kc * 32);
+            else
+                sb(b, "    FA_LDM4(vf%d_0, vf%d_1, vf%d_2, vf%d_3, va + (uint32_t)((w * 16 + (l & 15)) * %d + %d + (l >> 4) * 16));\n", kc, kc, kc, kc, KBv, kc * 32);
+            sb(b, "    const uint32_t vsa%d = t == 0 ? vsc_[(w * 16 + g) * %d + %d] : t == 1 ? vsc_[(w * 16 + g + 8) * %d + %d] : 0u;\n", kc, KCv, kc, KCv, kc);
+        }
+    } else
+        a_frags(b, "vf", "va", "w * 16", c->VS, c->Dvp, 4);
     zero_acc(b, "dv", NO, 4);
     zero_acc(b, "dk", NQ, 4);
     const int fastk = !c->causal && !c->win && k->at[3] < 0 && !getenv("NWC_ATTN_MASKALL");
@@ -2033,8 +2121,41 @@ static void emit_bwd3(sbuf *b, const jprog *p, int ki, const aplan *c)
     for (int n = 0; n < 8; n++)
         for (int e = 0; e < 4; e++) sb(b, "        s%d_%d = fa_ex2(s%d_%d - lse2[%d + 2 * t]);\n", n, e, n, e, n * 8 + (e & 1));
     s_to_a(b, "s", "pa");
-    pv_tile(b, "dv", "pa", "ga", c->VS, NO);
-    s_tile(b, "dp", "vf", "ga", c->VS, c->Dvp);
+    if (c->f8b) {
+        /* dV += P dO: P x 256 in e4m3 (scale 2^-8), dO^T rows of the tile with a scale a column and 32 queries */
+        sb(b, "        const uint8_t *const gs_ = sm8 + %d + bf * %d + %zu, *const gts_ = sm8 + %d + bf * %d + %zu;\n", oG, GB, gsc, oG, GB, gts);
+        for (int kk = 0; kk < 2; kk++) {
+            const int a4 = 4 * kk;
+            sb(b, "        { const uint32_t pa0 = fa_e4(s%d_0 * 256.f, s%d_1 * 256.f) | fa_e4(s%d_0 * 256.f, s%d_1 * 256.f) << 16;\n", a4, a4, a4 + 1, a4 + 1);
+            sb(b, "          const uint32_t pa1 = fa_e4(s%d_2 * 256.f, s%d_3 * 256.f) | fa_e4(s%d_2 * 256.f, s%d_3 * 256.f) << 16;\n", a4, a4, a4 + 1, a4 + 1);
+            sb(b, "          const uint32_t pa2 = fa_e4(s%d_0 * 256.f, s%d_1 * 256.f) | fa_e4(s%d_0 * 256.f, s%d_1 * 256.f) << 16;\n", a4 + 2, a4 + 2, a4 + 3, a4 + 3);
+            sb(b, "          const uint32_t pa3 = fa_e4(s%d_2 * 256.f, s%d_3 * 256.f) | fa_e4(s%d_2 * 256.f, s%d_3 * 256.f) << 16;\n", a4 + 2, a4 + 2, a4 + 3, a4 + 3);
+            for (int n = 0; n < NO; n += 2) {
+                sb(b, "          { uint32_t b0, b1, b2, b3;\n");
+                sb(b, "            const uint32_t vb0 = gts_[(%d + g) * 2 + %d], vb1 = gts_[(%d + g) * 2 + %d];\n", n * 8, kk, n * 8 + 8, kk);
+                sb(b, "            FA_LDM4(b0, b1, b2, b3, ga + %zuu + (uint32_t)((%d + (l & 7) + (l >> 4) * 8) * 80 + %d + (l >> 3 & 1) * 16));\n", gt, n * 8, kk * 32);
+                sb(b, "            FA_MX8(dv%d_0, dv%d_1, dv%d_2, dv%d_3, pa0, pa1, pa2, pa3, b0, b1, 119u, vb0);\n", n, n, n, n);
+                sb(b, "            FA_MX8(dv%d_0, dv%d_1, dv%d_2, dv%d_3, pa0, pa1, pa2, pa3, b2, b3, 119u, vb1); }\n", n + 1, n + 1, n + 1, n + 1);
+            }
+            sb(b, "        }\n");
+        }
+        /* dP = V dO^T: v's rows (A) and dO's rows (B), e4m3 with a scale a row and 32 head dims */
+        for (int n = 0; n < 8; n++) sb(b, "        float dp%d_0 = 0.f, dp%d_1 = 0.f, dp%d_2 = 0.f, dp%d_3 = 0.f;\n", n, n, n, n);
+        for (int kc = 0; kc < KCv; kc++)
+            for (int n = 0; n < 8; n += 2) {
+                sb(b, "        { uint32_t b0, b1 = 0u, b2, b3 = 0u;\n");
+                sb(b, "          const uint32_t kb0 = gs_[(%d + g) * %d + %d], kb1 = gs_[(%d + g) * %d + %d];\n", n * 8, KCv, kc, n * 8 + 8, KCv, kc);
+                if (hv && kc == KCv - 1)
+                    sb(b, "          FA_LDM2(b0, b2, ga + (uint32_t)((%d + (l & 7) + (l >> 3 & 1) * 8) * %d + %d));\n", n * 8, KBv, kc * 32);
+                else
+                    sb(b, "          FA_LDM4(b0, b1, b2, b3, ga + (uint32_t)((%d + (l & 7) + (l >> 4) * 8) * %d + %d + (l >> 3 & 1) * 16));\n", n * 8, KBv, kc * 32);
+                sb(b, "          FA_MX8(dp%d_0, dp%d_1, dp%d_2, dp%d_3, vf%d_0, vf%d_1, vf%d_2, vf%d_3, b0, b1, vsa%d, kb0);\n", n, n, n, n, kc, kc, kc, kc, kc);
+                sb(b, "          FA_MX8(dp%d_0, dp%d_1, dp%d_2, dp%d_3, vf%d_0, vf%d_1, vf%d_2, vf%d_3, b2, b3, vsa%d, kb1); }\n", n + 1, n + 1, n + 1, n + 1, kc, kc, kc, kc, kc);
+            }
+    } else {
+        pv_tile(b, "dv", "pa", "ga", c->VS, NO);
+        s_tile(b, "dp", "vf", "ga", c->VS, c->Dvp);
+    }
     for (int n = 0; n < 8; n++)
         for (int e = 0; e < 4; e++) sb(b, "        dp%d_%d = s%d_%d * (dp%d_%d - dsum[%d + 2 * t]) * %af;\n", n, e, n, e, n, e, n * 8 + (e & 1), sc);
     s_to_a(b, "dp", "da");
@@ -2101,7 +2222,8 @@ void nwc_attn_prep_grid(const kern *k, unsigned g[3])
     }
     b3lay L;
     b3_lay(&c, &L);
-    g[0] = (unsigned)((c.B * (L.Sqp + L.Skp) + 7) / 8), g[1] = g[2] = 1;   /* (a warp a row) */
+    const int64_t ntt = c.f8b ? c.B * L.Sqp / 32 * c.Dvp : 0;
+    g[0] = (unsigned)((c.B * (L.Sqp + L.Skp) + (ntt + 31) / 32 + 7) / 8), g[1] = g[2] = 1;   /* (a warp a row; f8b: then a thread a dO^T column of 32 queries) */
 }
 
 char *nwc_emit_cu_attn(const jprog *p, int ki)
