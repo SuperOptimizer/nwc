@@ -93,6 +93,12 @@ podgiveup() {   # HOST: a pod this gate rented and gave up on (prep failed, or n
     # terminated now, not at the gate's end: one sat "exited" for the rest of a batch, billing its disk, 2026-12-11.
     # (a worker is a subshell: AUTOPODS keeps the name, and the end's terminate.sh of a pod gone is harmless)
     case $1 in pod:*) case " $AUTOPODS " in *" ${1#pod:} "*)
+        # (ban: its prep failed - ssh refused, no answer - and its machine is left out a week (PODS/blacklist, the renter's
+        # and the coordinator's): host 81.39.139.61 refused two gates' pods the same way, 2026-12-13)
+        if [ "${2:-}" = ban ]; then
+            m=$(sed -n 's/.*"machine": *\([0-9][0-9]*\).*/\1/p' "$PODS/${1#pod:}/create.json" 2>/dev/null)
+            [ -n "$m" ] && [ -w "$PODS" ] && echo "$(date +%s) $m 168" >> "$PODS/blacklist" && echo "intgate: machine $m of ${1#pod:} left out a week (prep failed)"
+        fi
         sh "$PODS/terminate.sh" "${1#pod:}" > /dev/null 2>&1 && echo "intgate: pod ${1#pod:} terminated (given up)" ;; esac ;; esac
 }
 podup() {   # NAME: wait (up to 10 min) until its ssh answers
@@ -562,7 +568,7 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
        # job passed elsewhere, and sent it to bisection, 2026-12-11. Any other host's prep failure fails the gate)
        ps=FAIL; [ "$(kind "$h")" = pod ] && ps=GONE
        echo "prep|$h|$ps|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"
-       echo "intgate: $h: prep failed: ${r:-no answer}: its jobs go to the other hosts"; podgiveup "$h"; return ;; esac
+       echo "intgate: $h: prep failed: ${r:-no answer}: its jobs go to the other hosts"; podgiveup "$h" ban; return ;; esac
     mem=$(echo "$r" | sed -n 's/.*gpumem \([0-9][0-9]*\).*/\1/p'); mem=${mem:-0}
     [ "$h" = cpu ] || echo "$h $mem" >> "$WORK/hostmem"
     k=1; [ "$h" = cpu ] || [ "$mem" = 0 ] || k=$SLOTS
