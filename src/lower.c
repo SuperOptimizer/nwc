@@ -4336,6 +4336,31 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             L.bfm[i] = 1, p->slot[s].dt = (nt_dtype)ST_BF16;
         }
     }
+    /* a training step's large elementwise buffers stored bf16 (NWC_STORE_BF16=MB: those of MB or more, read only by elementwise
+       kernels, reductions and QST stores, whose loads widen them): a norm's centred and scaled volumes and the gradients through
+       an activation, f32 1.8 GB each in megadv M3's 192^3 encoder, five of them live at once in its backward. Rounds them, a
+       numerics change: off by default */
+    {
+        const char *sb = getenv("NWC_STORE_BF16");
+        const double mb = sb ? atof(sb) * 1e6 : 0;
+        for (int i = 0; mb > 0 && backend == BK_GPU && i < n; i++) {
+            nt_node *t = L.g.list[i];
+            const int s = L.slot[i];
+            if (s < 0 || is_leaf(t) || is_kernel_op(t) || t->op == OP_QUANT || !(t->op >= OP_NEG && t->op <= OP_WHERE) || p->slot[s].kind != SB_TEMP ||
+                p->slot[s].cl || p->slot[s].dt != NT_F32 || t->dt != NT_F32 || t->rank < 4 || (double)nwc_numel(t) * 4 < mb || L.ep[i] || L.absorb[i] ||
+                L.stat_of[i] >= 0 || L.vst_of[i] >= 0 || L.m2_of[i] >= 0 || L.qsum[i] >= 0 || (L.gp && L.gp[i]) || (L.gs && L.gs[i]) || (L.bfm && L.bfm[i]))
+                continue;
+            int ok = 1;
+            for (int r = 0; r < nr; r++) ok &= roots[r] != t;
+            for (int j = i + 1; ok && j < n; j++) {
+                const nt_node *u = L.g.list[j];
+                for (int k = 0; k < u->nin && ok; k++)
+                    if (u->in[k] == t)
+                        ok = (u->op >= OP_NEG && u->op <= OP_WHERE) || u->op == OP_SUM || u->op == OP_AMAX || is_qst(u);
+            }
+            if (ok) p->slot[s].dt = (nt_dtype)ST_BF16;
+        }
+    }
     gemm_bf16_store(&L, mat, nr, roots);
     for (int i = 0; i < n; i++) {
         const int q = L.qsum[i];
