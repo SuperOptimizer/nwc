@@ -95,12 +95,34 @@ nt_node *nwc_node(nwc_op op, nt_dtype dt, int rank, const int64_t *shape, int ni
 
 static uint64_t qseq;   /* the stochastically rounded tensors of the step so far: their seeds, the same every step */
 static int64_t psite;   /* NWC_PREC=search: the precision sites of the step so far */
+/* a GEMM site's role (0 the forward, 1 its data gradient, 2 its weight gradient) and its forward's site (grad.c), by site number;
+   the NWC_PREC_SITES dump's (prec.c), so a recipe groups a layer's three GEMMs */
+static int64_t *mm_tag, nmm_tag;
+int64_t nwc_psite_last(void) { return psite; }
+void nwc_mm_tag(int64_t site, int role, int64_t parent)
+{
+    if (site <= 0 || parent <= 0) return;
+    if (site >= nmm_tag) {
+        const int64_t n = site * 2 + 64;
+        mm_tag = realloc(mm_tag, (size_t)n * sizeof *mm_tag);
+        memset(mm_tag + nmm_tag, 0, (size_t)(n - nmm_tag) * sizeof *mm_tag);
+        nmm_tag = n;
+    }
+    mm_tag[site] = parent * 4 + role;
+}
+int nwc_mm_role(int64_t site, int64_t *parent)
+{
+    const int64_t v = site > 0 && site < nmm_tag ? mm_tag[site] : 0;
+    *parent = v / 4;
+    return (int)(v % 4);
+}
 
 /* ---- steps ---- */
 void nt_step_begin(void)
 {
     if (nwc_cur.open) nwc_fail("nt_step_begin: a step is already open");
     nwc_cur.open = 1, qseq = 0, psite = 0;
+    if (mm_tag) memset(mm_tag, 0, (size_t)nmm_tag * sizeof *mm_tag);
     if (nwc_prec_auto() && !getenv("NWC_GEMM")) setenv("NWC_GEMM", "bf16", 1);   /* (NWC_PREC auto: the tensor cores' formats) */
     /* (NWC_ACT bf16 / fp8 / mx4 on the GPU: the tensor cores too, unless NWC_GEMM says otherwise. Without it the convs ran f32
        FMA on operands stored in the format, the block-scaled mma never used: NWC_ACT=mx4 trained the full winding net at 7.1 s a

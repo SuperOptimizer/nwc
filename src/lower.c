@@ -1618,9 +1618,15 @@ static void gemm_kernel(lw *L, nt_node *t, nt_node *z)
         k->dfma = (int)t->a[0];   /* (nt_matmul_f32) */
         /* the block-scaled GEMM (jit.h gmx): the site's choice (a[5]: NWC_W_E4M3 e4m3, NWC_W_DEF e2m1), or NWC_GEMM_MX=8|4 */
         const char *gx = getenv("NWC_GEMM_MX");
-        if (gpu && !k->dfma && gx && *gx) k->gmx = !strcmp(gx, "4") ? 2 : !strcmp(gx, "8") ? 1 : 0;
+        if (gpu && !k->dfma && gx && *gx) {   /* (or one of prec.c's mixed choices: x y e f g, A's grid and B's) */
+            static const char mc[] = "xyefg";
+            static const int mg[] = {1 | 2 << 4, 2 | 1 << 4, 3 | 1 << 4, 1 | 3 << 4, 3 | 2 << 4};
+            k->gmx = !strcmp(gx, "4") ? 2 : !strcmp(gx, "8") ? 1 : 0;
+            if (strlen(gx) == 1 && strchr(mc, *gx)) k->gmx = 1, k->gfa = mg[strchr(mc, *gx) - mc] & 15, k->gfb = mg[strchr(mc, *gx) - mc] >> 4;
+        }
         else if (gpu && !k->dfma && t->a[4] > 0) k->gmx = t->a[5] == NWC_W_E4M3 ? 1 : t->a[5] == NWC_W_DEF ? 2 : 0;
         if (k->gmx && t->a[6]) k->sqseed = (uint64_t)t->a[6];
+        if (k->gmx == 1 && !(gx && *gx) && t->a[1] > 0) k->gfa = (int)(t->a[1] & 15), k->gfb = (int)(t->a[1] >> 4 & 15);   /* (prec.c: a mixed choice) */
         k->gb = prodd(t->shape, 0, R - 2), k->gm = t->shape[R - 2], k->gn = t->shape[R - 1], k->gk = t->in[0]->shape[R - 1];
         const char *ef = getenv("NWC_NO_BFOLD");
         if (k->gb > 1 && !(ef && strcmp(ef, "0"))) {

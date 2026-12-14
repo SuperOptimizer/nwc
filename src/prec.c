@@ -240,6 +240,12 @@ static int dropped(const nt_node *t, const char *as)
     const char c = as[t->a[4] - 1];
     return c == 'f' || (c == 'b' && t->a[3] == 2);
 }
+/* a GEMM site's mixed choices (A = the left operand, B = the right): x A e4m3 B e2m1, y A e2m1 B e4m3, e A e5m2 B e4m3, f A e4m3
+   B e5m2, g A e5m2 B e2m1 - A's grid | B's << 4 (1 e4m3, 2 e2m1, 3 e5m2), all on the e4m3 block-scaled mma; 0 any other */
+static int mm_grids(char c)
+{
+    return c == 'x' ? 1 | 2 << 4 : c == 'y' ? 2 | 1 << 4 : c == 'e' ? 3 | 1 << 4 : c == 'f' ? 1 | 3 << 4 : c == 'g' ? 3 | 2 << 4 : 0;
+}
 static nt_node *through(nt_node *t, const char *as)
 {
     while (dropped(t, as)) t = t->in[0];
@@ -262,8 +268,10 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
             if (f == NT_FMT_BF16) seti(u, &t->a[2], 0);
         } else if (t->op == OP_MATMUL) {   /* the block-scaled GEMM: 8 e4m3, 4 e2m1, else bf16 (lower.c gmx); a[6] its SR seed */
             const char *sr = getenv("NWC_ACT_SR");
-            seti(u, &t->a[5], c == '8' ? NWC_W_E4M3 : c == '4' ? NWC_W_DEF : NWC_W_BF16);
-            seti(u, &t->a[6], (c == '8' || c == '4') && sr && strcmp(sr, "0") ? (int64_t)(nwc_hash(0x6e3d1a77ull, (uint64_t)t->a[4]) | 1) : 0);
+            const int gr = mm_grids(c);   /* (a mixed choice: A's and B's grids, a[1]; e4m3 codes, the e4m3 mma) */
+            seti(u, &t->a[5], c == '8' || gr ? NWC_W_E4M3 : c == '4' ? NWC_W_DEF : NWC_W_BF16);
+            seti(u, &t->a[1], gr);
+            seti(u, &t->a[6], (c == '8' || c == '4' || gr) && sr && strcmp(sr, "0") ? (int64_t)(nwc_hash(0x6e3d1a77ull, (uint64_t)t->a[4]) | 1) : 0);
         } else if (t->op == OP_ATTN)   /* the fp8 flash-attention forward at 4 (q, k e4m3 a row's 32; p e4m3), else bf16 */
             seti(u, &t->a[5], c == '4');
         else if (t->op == OP_CONV || t->op == OP_CONV_BWD_DATA || t->op == OP_CONV_BWD_WEIGHT) {
@@ -1086,7 +1094,7 @@ static char *tab_line(const char *l, uint64_t sig, uint64_t ssig, int ns, char *
     int k, off = 0;
     if (sscanf(l, "%63s %15s %llx %d %n", nm, md, &sg, &k, &off) != 4 || !off || (sg != sig && sg != ssig) || k != ns) return nullptr;
     const char *a = l + off;
-    if ((int)strspn(a, "fb84") < ns) return nullptr;
+    if ((int)strspn(a, "fb84xyefg") < ns) return nullptr;
     const char *d = strchr(a + ns, '@');
     *exact = 0;
     if (d) {
@@ -1331,13 +1339,14 @@ static char *site_set(int nr, nt_node *const *roots, const int *kinds, const sit
     int nset = 0;
     while (f && getline(&line, &cap, f) > 0) {
         if (line[0] == '\n' || (line[0] == '#' && line[1] != '#' && !(line[1] >= '0' && line[1] <= '9'))) continue;
-        if (sscanf(line, "%199s %7s", pat, fm) != 2 || strlen(fm) != 5 || strspn(fm, "fb84.") != 5) nwc_fail("NWC_PREC_SET: bad line: %s", line);
+        if (sscanf(line, "%199s %7s", pat, fm) != 2 || strlen(fm) != 5 || strspn(fm, "fb84xyefg.") != 5) nwc_fail("NWC_PREC_SET: bad line: %s", line);
         int lo = -1, hi = -1;
         if (pat[0] == '#' && sscanf(pat + 1, "%d-%d", &lo, &hi) < 1) nwc_fail("NWC_PREC_SET: bad range: %s", pat);
         if (lo >= 0 && hi < 0) hi = lo;
         for (int i = 0; i < ns; i++) {
             if (!S[i].t || head[i] || fm[S[i].kind] == '.') continue;
             const int hit = lo >= 0 ? i >= lo && i <= hi : !strcmp(pat, "*") || strstr(site_op(&S[i], op, sizeof op), pat);
+            if (hit && strchr("xyefg", fm[S[i].kind]) && S[i].t->op != OP_MATMUL) continue;   /* (the mixed choices a GEMM's alone) */
             if (hit) o[i] = fm[S[i].kind], nset++;
         }
     }
@@ -1355,8 +1364,17 @@ static char *site_set(int nr, nt_node *const *roots, const int *kinds, const sit
     char *mr = malloc((size_t)ns + 1);
     if (d) map_read(S, ns, mr);
     for (int i = 0; d && i < ns; i++)   /* (mapred: read by map-sized reductions, kept f32 by the search) */
-        fprintf(d, "%d %s %c %lld%s%s %s\n", i, skn[S[i].kind], o[i], (long long)site_vox(&S[i]), head[i] ? " head" : "", mr[i] ? " mapred" : "",
-                S[i].t ? site_op(&S[i], op, sizeof op) : "-");
+    {
+        char gm[48] = "";
+        if (S[i].t && S[i].t->op == OP_MATMUL) {   /* (a GEMM: its role, and a gradient's forward GEMM by site index) */
+            int64_t par;
+            const int ro = nwc_mm_role(S[i].t->a[4], &par);
+            if (ro) snprintf(gm, sizeof gm, " gemm=%s parent=%lld", ro == 1 ? "dgrad" : "wgrad", (long long)par - 1);
+            else snprintf(gm, sizeof gm, " gemm=fwd");
+        }
+        fprintf(d, "%d %s %c %lld%s%s %s%s\n", i, skn[S[i].kind], o[i], (long long)site_vox(&S[i]), head[i] ? " head" : "", mr[i] ? " mapred" : "",
+                S[i].t ? site_op(&S[i], op, sizeof op) : "-", gm);
+    }
     if (d) fclose(d);
     free(mr);
     free(head);

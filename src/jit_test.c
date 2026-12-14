@@ -522,6 +522,10 @@ static int test_jit_tensorcore(void)
         r |= tc_case("bf16", 1.3e-1) | fold_case("mx8", 1.3e-1);
         setenv("NWC_GEMM_MX", "4", 1);   /* e2m1: 1 mantissa bit */
         r |= tc_case("bf16", 5e-1);
+        setenv("NWC_GEMM_MX", "x", 1);   /* the mixed choices: A e4m3, B e2m1; A e5m2 (2 mantissa bits), B e4m3 */
+        r |= tc_case("bf16", 5e-1);
+        setenv("NWC_GEMM_MX", "e", 1);
+        r |= tc_case("bf16", 2.5e-1);
         unsetenv("NWC_GEMM_MX");
     }
     if (nwc_gpu_has(GPU_TC5)) {   /* sm_100a / sm_103a: the bf16 GEMMs on tcgen05 alone */

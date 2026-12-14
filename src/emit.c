@@ -2900,7 +2900,7 @@ static void emit_cu_gemm_pre(sbuf *b, const jprog *p, int ki, const char *name)
     for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
     sb(b, ") {\n");
     const long long KP = gemm_kp(k), KB = KP / 32, M = k->gm, N = k->gn, B = k->gb, K = k->gk, KPB = KP / gemm_kpb(k);
-    const int f4 = k->gmx == 2, pk = gemm_f4p(k);
+    const int pk = gemm_f4p(k), ga = k->gfa ? k->gfa : k->gmx, gb = k->gfb ? k->gfb : k->gmx;   /* (each operand's grid: 1 e4m3, 2 e2m1, 3 e5m2) */
     sb(b, "    uint8_t *const q = (uint8_t *)(b%d + %lldll);\n", k->part - 1, (long long)gemm_qoff(p, k));
     sb(b, "    const int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x, bl = e >> 3, sub = e & 7, kb = bl %% %lld;\n", KB);
     sb(b, "    float x0 = 0.f, x1 = 0.f, x2 = 0.f, x3 = 0.f;\n    uint8_t *cd, *sc;\n");
@@ -2923,12 +2923,20 @@ static void emit_cu_gemm_pre(sbuf *b, const jprog *p, int ki, const char *name)
     sb(b, "    x0 = nwc_mx_ftz(x0), x1 = nwc_mx_ftz(x1), x2 = nwc_mx_ftz(x2), x3 = nwc_mx_ftz(x3);\n");
     sb(b, "    uint32_t am = max(max(nwc_bits(x0) & 0x7fffffffu, nwc_bits(x1) & 0x7fffffffu), max(nwc_bits(x2) & 0x7fffffffu, nwc_bits(x3) & 0x7fffffffu));\n");
     sb(b, "    am = max(am, __shfl_xor_sync(0xffffffffu, am, 1)); am = max(am, __shfl_xor_sync(0xffffffffu, am, 2)); am = max(am, __shfl_xor_sync(0xffffffffu, am, 4));\n");
-    sb(b, "    const int qe = nwc_mx_e(am, %d);\n    const float qm = nwc_float((uint32_t)(127 - qe) << 23);\n", f4);
-    if (f4) sb(b, "    x0 = nwc_q_e2m1(x0 * qm, 0.f, 0), x1 = nwc_q_e2m1(x1 * qm, 0.f, 0), x2 = nwc_q_e2m1(x2 * qm, 0.f, 0), x3 = nwc_q_e2m1(x3 * qm, 0.f, 0);\n");
-    else sb(b, "    x0 *= qm, x1 *= qm, x2 *= qm, x3 *= qm;\n");
+    for (int op = 0; op < 2; op++) {
+        const int gr = op ? gb : ga;
+        if (ga != gb) sb(b, "    %sif (blockIdx.y == %d) {\n", op ? "else " : "", op);
+        else if (op) break;
+        sb(b, "    const int qe = nwc_mx_e(am, %d);\n    const float qm = nwc_float((uint32_t)(127 - qe) << 23);\n", gr == 2);
+        if (gr == 2) sb(b, "    x0 = nwc_q_e2m1(x0 * qm, 0.f, 0), x1 = nwc_q_e2m1(x1 * qm, 0.f, 0), x2 = nwc_q_e2m1(x2 * qm, 0.f, 0), x3 = nwc_q_e2m1(x3 * qm, 0.f, 0);\n");
+        else if (gr == 3) sb(b, "    x0 = nwc_q_e5m2(x0 * qm), x1 = nwc_q_e5m2(x1 * qm), x2 = nwc_q_e5m2(x2 * qm), x3 = nwc_q_e5m2(x3 * qm);\n");
+        else sb(b, "    x0 *= qm, x1 *= qm, x2 *= qm, x3 *= qm;\n");
+        sb(b, "    if (sc && !sub) *sc = (uint8_t)(qe + 127);\n");
+        if (ga != gb) sb(b, "    }\n");
+    }
     if (pk) sb(b, "    if (cd) *(uint16_t *)cd = (uint16_t)(nwc_e2m1(x0) | nwc_e2m1(x1) << 4 | nwc_e2m1(x2) << 8 | nwc_e2m1(x3) << 12);\n");
     else sb(b, "    if (cd) *(uint32_t *)cd = nwc_enc_e4m3(x0) | nwc_enc_e4m3(x1) << 8 | nwc_enc_e4m3(x2) << 16 | nwc_enc_e4m3(x3) << 24;\n");
-    sb(b, "    if (sc && !sub) *sc = (uint8_t)(qe + 127);\n}\n");
+    sb(b, "}\n");
 }
 /* the GEMM on operands rounded once (gemm_q): k tiles of 64 (two k32 mma steps) in a ring of QS stages by cp.async (a stage's
    codes 64 bytes a row in 80: ldmatrix conflict free; its two scale rows), zeros past M / N and kend; one barrier a tile. The
@@ -3043,6 +3051,28 @@ static void gemm_store(sbuf *b, const kern *k, const gcfg *c, const char *stor, 
         sb(b, "            }\n        }\n");
     }
     sb(b, "    }\n");
+}
+/* an output stored in pairs: columns 2t, 2t + 1 one 8-byte (bf16: 4-byte) store, where the output's index is the column plus
+   multiples of 2 (an f32 or bf16 slot, no split, symmetry or row statistics). NWC_GEMM_ST2=0: element by element */
+static int t5_lin(const xpool *p, int e, int64_t m, int64_t co[4], int64_t *c);
+static int gemm_st2(const jprog *p, const kern *k, const gcfg *c)
+{
+    const char *e = getenv("NWC_GEMM_ST2");
+    if ((e && !strcmp(e, "0")) || c->split > 1 || k->gsym || k->gpair || k->gsplit || k->rs || k->gn % 2) return 0;
+    const int dt = (int)p->slot[k->out].dt;
+    if (dt != NT_F32 && dt != ST_BF16) return 0;
+    int64_t co[4] = {0, 0, 0, 0}, c0 = 0;
+    return t5_lin(&k->p, k->gout, 1, co, &c0) && co[2] == 1 && co[0] % 2 == 0 && co[1] % 2 == 0 && co[3] == 0 && c0 % 2 == 0;
+}
+static void gemm_store2(sbuf *b, const jprog *p, const kern *k, const char *e1, const char *e2, const char *v, const char *vb)
+{
+    sb(b, "    {\n        const int64_t v1 = %s, v2 = %s;\n", e1, e2);
+    sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n", (long long)k->gm, (long long)k->gn);
+    emit_sub(b, k, k->gout, 12);
+    if ((int)p->slot[k->out].dt == ST_BF16) sb(b, "            *(uint32_t *)(b%d + t%d) = (uint32_t)nwc_stbf(%s) | (uint32_t)nwc_stbf(%s) << 16;\n", k->out, k->gout, v, vb);
+    else   /* (inline: mcc stores a float2 as two words) */
+        sb(b, "            asm volatile(\"st.global.v2.f32 [%%0], {%%1, %%2};\" :: \"l\"(b%d + t%d), \"f\"(%s), \"f\"(%s) : \"memory\");\n", k->out, k->gout, v, vb);
+    sb(b, "        }\n    }\n");
 }
 /* a paired GEMM's epilogue (kern gpair, lower.c find_gpairs): the accumulators v (column e2, even) and vb (e2 + 1) are the
    original product's columns e2 / 2 and e2 / 2 + gpair; the stored value oex of them (its loads epi / epi2) at column v2 = e2 / 2 */
@@ -3512,6 +3542,7 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     }
     /* tensor cores: warps WY x WX (tm, tn), each a (BM / WY) x (BN / WX) tile of 16 x 8 mma tiles */
     const int WY = c->tm, WX = c->tn, NW = WY * WX, WM = BM / WY, WN = BN / WX, MT = WM / 16, NTL = WN / 8;
+    const int st2 = gemm_st2(p, k, c) && !dsplit;
     const int bf = c->prec == GP_BF16, ks = bf ? 16 : 8, pad = bf ? 8 : 4;
     if (!bf) sb(b, "    __shared__ uint32_t As[%d][%d], Bs[%d][%d];\n", BM, BK + pad, BN, BK + pad);
     sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, g = l >> 2, t = l & 3;\n");
@@ -3532,6 +3563,11 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                         snprintf(vb, sizeof vb, "d%d_%d_%d", i, j, q + 1);
                         if (!(q & 1)) gemm_store_pair(b, k, stor, e1, e2, v, vb);
                     } else if (k->rs) rs_add(e1, e2, v);
+                    else if (st2) {
+                        char vb[24];
+                        snprintf(vb, sizeof vb, "d%d_%d_%d", i, j, q + 1);
+                        if (!(q & 1)) gemm_store2(b, p, k, e1, e2, v, vb);
+                    }
                 else gemm_store(b, k, c, stor, e1, e2, v, dsplit);
                 }
         if (k->rs) {
@@ -3715,6 +3751,11 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                     snprintf(vb, sizeof vb, "d%d_%d_%d", i, j, q + 1);
                     if (!(q & 1)) gemm_store_pair(b, k, stor, e1, e2, v, vb);
                 } else if (k->rs) rs_add(e1, e2, v);
+                else if (st2) {
+                    char vb[24];
+                    snprintf(vb, sizeof vb, "d%d_%d_%d", i, j, q + 1);
+                    if (!(q & 1)) gemm_store2(b, p, k, e1, e2, v, vb);
+                }
                 else gemm_store(b, k, c, stor, e1, e2, v, dsplit);
             }
     if (k->rs) {

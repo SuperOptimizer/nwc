@@ -99,6 +99,8 @@ typedef struct {
                                          innermost; an operand stored ST_MX8 / ST_MX4 read as it is, else rounded in staging, nearest,
                                          a gradient operand stochastically under sqseed); 0 bf16 / NWC_GEMM's. From the GEMM's site
                                          (graph.c nwc_gemm_mx_ok, prec.c) or NWC_GEMM_MX=8|4 (every GEMM) */
+    int gfa, gfb;                     /* GEMM, gmx 1: each operand's grid in its e4m3 codes (1 e4m3, 2 e2m1, 3 e5m2: two mantissa
+                                         bits) - a site's mixed choice (prec.c: x y e f g); 0: gmx's */
     int tsplit;                       /* MAP (GPU): its domain refactored so it tiles (lower.c tmap_split), the rank it had */
     int dw;                           /* MAP (GPU): a depthwise conv as a tiled stencil (emit.c emit_dw; geometry dc): 1 the forward
                                          form (input ga at v0..v4, weight gbx at v1 and taps v6..v8), 2 the weight gradient (x ga,

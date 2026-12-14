@@ -78,6 +78,13 @@ F float nwc_q_e2m1(float y, float u, int sr) {
     if (v > 6.f) v = 6.f;
     return nwc_float(nwc_bits(v) | (b & 0x80000000u));
 }
+/* y (block-scaled for e4m3) on the e5m2 grid, nearest even: two mantissa bits (the e4m3 codes hold it exactly from 2^-7 up; the
+   block-scaled GEMM's mixed choices, emit.c emit_cu_gemm_pre) */
+F float nwc_q_e5m2(float y) {
+    const uint32_t b = nwc_bits(y);
+    if ((b & 0x7fffffffu) >= 0x7f800000u) return y;
+    return nwc_float((b + 0x0fffffu + (b >> 21 & 1u)) & 0xffe00000u);
+}
 /* below FLT_MIN to (signed) zero, as the device's fast-math flushes */
 F float nwc_mx_ftz(float x) { return (nwc_bits(x) & 0x7fffffffu) < 0x00800000u ? nwc_float(nwc_bits(x) & 0x80000000u) : x; }
 /* the scale exponent of a block whose largest magnitude has the bits am */

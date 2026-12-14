@@ -178,13 +178,23 @@ static void back(nt_node *t, nt g)
                        a batched one summed after (timesformer: [832][512][2048] written, then reduced) */
             nt_node *w = y->in[0];
             const int64_t K = y->shape[R - 2], N = y->shape[R - 1], BM = nwc_numel(x) / K;
+            int64_t s0 = nwc_psite_last();
             acc(x, nt_matmul(g, nt_transpose(nt_reshape(w, 2, (int64_t[]){K, N}), -1, -2)));
-            if (w->gneed)
+            if (nwc_psite_last() > s0) nwc_mm_tag(nwc_psite_last(), 1, t->a[4]);   /* (the NWC_PREC_SITES dump: a layer's GEMMs grouped) */
+            if (w->gneed) {
+                s0 = nwc_psite_last();
                 acc(w, nt_reshape(nt_matmul(nt_transpose(nt_reshape(x, 2, (int64_t[]){BM, K}), -1, -2), nt_reshape(g, 2, (int64_t[]){BM, N})), w->rank,
                                   w->shape));
+                if (nwc_psite_last() > s0) nwc_mm_tag(nwc_psite_last(), 2, t->a[4]);
+            }
             break;
         }
-        acc(x, nt_matmul(g, nt_transpose(y, -1, -2))), acc(y, nt_matmul(nt_transpose(x, -1, -2), g));
+        int64_t s0 = nwc_psite_last();
+        acc(x, nt_matmul(g, nt_transpose(y, -1, -2)));
+        if (nwc_psite_last() > s0) nwc_mm_tag(nwc_psite_last(), 1, t->a[4]);
+        s0 = nwc_psite_last();
+        acc(y, nt_matmul(nt_transpose(x, -1, -2), g));
+        if (nwc_psite_last() > s0) nwc_mm_tag(nwc_psite_last(), 2, t->a[4]);
         break;
     }
     case OP_CONV:

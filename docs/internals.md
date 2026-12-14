@@ -275,9 +275,15 @@ Every site is eligible for every format the kernels run; nothing is excluded by 
 with the heads at its formats, then with them protected (bits takes the first passing). The fused attention is a site (kind
 weight, its k calibrated): 4 runs the fp8 flash-attention forward. A conv's weight gradient runs on the block-scaled mma
 (below) when its weight site is 4 (e2m1), or 8 with an MX-stored input (e4m3), and the geometry fits (`nwc_wg_mx_ok`). The
-gap: a GEMM's operands (`OP_MATMUL`, a ViT's linear layers) are not sites, because there is no block-scaled GEMM kernel. They
-run bf16, which bounds what precision can buy on a transformer-heavy net: the winding model's inference at mx4 is 5% faster
-than bf16 at 96^3.
+GEMM (`OP_MATMUL`, a ViT's linear layers) is a site on sm_120 under `NWC_GEMM=bf16` (graph.c `nwc_gemm_mx_ok`), each of a
+layer's three GEMMs (the forward, its data and weight gradients) separately; the NWC_PREC_SITES dump names a gradient's role
+and its forward's site (`gemm=dgrad parent=i`) so a recipe can group them. `8` and `4` put both operands on the block-scaled
+mma at e4m3 / e2m1 (ue8m0 per 32 along K); `x y e f g` mix the grids per operand (A the left operand: x A e4m3 B e2m1, y the
+reverse, e / f A / B on the e5m2 grid, g A e5m2 B e2m1), all as e4m3 codes on the e4m3 mma (an e2m1 or e5m2 value is an
+e4m3 one; under a per-32 scale e5m2's range buys nothing e4m3's does not). The operands are rounded once a GEMM (`<name>_p`,
+emit.c `emit_cu_gemm_pre`) into codes [batch][rows][K] and scales [batch][K / 32][rows]; the GEMM copies k tiles of 64 code
+bytes a row by cp.async into a ring of 4 stages (3 where 4 do not fit) in dynamic shared memory, tiles up to 128 x 256.
+Both operands e2m1 run packed, two codes a byte, on kind::mxf4's m16n8k64.
 
 Checkpoints record the precision their weights were trained in (`nwc.prec.train`, in nwc's format and safetensors metadata;
 `nt_prec_trained`): the format most of the training step's stored activations took under NWC_PREC, or NWC_ACT's, else the
