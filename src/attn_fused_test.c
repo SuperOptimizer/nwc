@@ -136,6 +136,12 @@ static int test_attn_fused(void)
                 setenv("NWC_ATTN_FA2", "1", 1);   /* (the backward v3: fixed-point dq; not the default yet) */
                 run(c, BK_GPU, 1, o2);
                 bad |= cmp("gpu bf16 v3", c, ref, o2, 3e-2);
+                if (nwc_gpu_has(GPU_MXMMA)) {   /* (v3 with dV and dP in block-scaled e4m3: dO, v, P 3 mantissa bits) */
+                    setenv("NWC_ATTN_FP8_BWD", "1", 1);
+                    run(c, BK_GPU, 1, o2);
+                    bad |= cmp("gpu fp8 bwd", c, ref, o2, 0.2);
+                    unsetenv("NWC_ATTN_FP8_BWD");
+                }
                 unsetenv("NWC_ATTN_FA2");
                 free(o2);
             }
