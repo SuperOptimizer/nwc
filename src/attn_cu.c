@@ -1799,9 +1799,8 @@ static void attn_prep(sbuf *b, const jprog *p, int ki, const aplan *c, const b3l
     const long long nq = (long long)(c->B * L->Sqp), n = nq + (long long)(c->B * L->Skp);
     sb(b, "extern \"C\" __global__ void __launch_bounds__(256) k%d_p(", ki);
     b3_params(b, p, k, sl, ns);
-    sb(b, ") {\n    const int64_t e = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);\n    const int ln = threadIdx.x & 31;\n    if (e >= %lldll) return;\n", n);
-    sb(b, "    unsigned char *const P_ = (unsigned char *)b%d;\n", k->part - 1);
-    sb(b, "    if (e < %lldll) {\n        const int64_t v0 = e / %lldll, v1 = e %% %lldll;\n", nq, (long long)L->Sqp, (long long)L->Sqp);
+    sb(b, ") {\n    const int64_t e = (int64_t)blockIdx.x * 8 + (threadIdx.x >> 5);\n    const int ln = threadIdx.x & 31;\n    __shared__ unsigned mxs[8][3];\n    if (ln == 0) mxs[threadIdx.x >> 5][0] = ~0u;\n    unsigned char *const P_ = (unsigned char *)b%d;\n    if (e >= %lldll) {\n    } else if (e < %lldll) {\n", k->part - 1, n, nq);
+    sb(b, "        const int64_t v0 = e / %lldll, v1 = e %% %lldll;\n", (long long)L->Sqp, (long long)L->Sqp);
     sb(b, "        uint32_t *const qd = (uint32_t *)(P_ + %zu) + e * %d, *const gd = (uint32_t *)(P_ + %zu) + e * %d;\n", L->oq, c->Dp / 2, L->og, c->Dvp / 2);
     sb(b, "        float dd = 0.f, nn = 0.f, rl = 1e30f;\n        const int in_ = v1 < %lldll;\n", (long long)c->Sq);
     sb(b, "        for (int c_ = 2 * ln; c_ < %d; c_ += 64) {\n            float x0 = 0.f, x1 = 0.f;\n", c->Dp);
@@ -1843,9 +1842,14 @@ static void attn_prep(sbuf *b, const jprog *p, int ki, const aplan *c, const b3l
     /* (the maxima over the warp: fmaxf drops a NaN, the flag keeps it; the row's sum of squares in a fixed order) */
     sb(b, "        for (int o_ = 16; o_; o_ >>= 1) mk = fmaxf(mk, __shfl_xor_sync(0xffffffffu, mk, o_)), mv += __shfl_xor_sync(0xffffffffu, mv, o_), "
           "nan_ |= __shfl_xor_sync(0xffffffffu, nan_, o_);\n");
-    sb(b, "        if (in_ && ln == 0) {\n            unsigned *const mx = (unsigned *)(P_ + %zu) + 2 * v0;\n", L->omx);
-    sb(b, "            atomicMax(mx, nan_ ? 0x7fc00000u : __float_as_uint(mk)), atomicMax(mx + 1, mv != mv ? 0x7fc00000u : __float_as_uint(mv));\n        }\n");
-    sb(b, "    }\n}\n");
+    sb(b, "        if (in_ && ln == 0) mxs[threadIdx.x >> 5][0] = (unsigned)v0, mxs[threadIdx.x >> 5][1] = nan_ ? 0x7fc00000u : __float_as_uint(mk), "
+          "mxs[threadIdx.x >> 5][2] = mv != mv ? 0x7fc00000u : __float_as_uint(mv);\n    }\n");
+    /* (the block's 8 rows' maxima: one atomic a batch entry a block, not one a row - 13829 rows on one address) */
+    sb(b, "    __syncthreads();\n    if (threadIdx.x == 0) {\n        unsigned c0 = ~0u, a1 = 0u, a2 = 0u;\n");
+    sb(b, "        for (int w_ = 0; w_ < 8; w_++) {\n            const unsigned v_ = mxs[w_][0];\n            if (v_ == ~0u) continue;\n");
+    sb(b, "            if (v_ != c0) {\n                if (c0 != ~0u) atomicMax((unsigned *)(P_ + %zu) + 2 * c0, a1), atomicMax((unsigned *)(P_ + %zu) + 2 * c0 + 1, a2);\n", L->omx, L->omx);
+    sb(b, "                c0 = v_, a1 = 0u, a2 = 0u;\n            }\n            a1 = max(a1, mxs[w_][1]), a2 = max(a2, mxs[w_][2]);\n        }\n");
+    sb(b, "        if (c0 != ~0u) atomicMax((unsigned *)(P_ + %zu) + 2 * c0, a1), atomicMax((unsigned *)(P_ + %zu) + 2 * c0 + 1, a2);\n    }\n}\n", L->omx, L->omx);
 }
 
 static void attn_fin3(sbuf *b, const jprog *p, int ki, const aplan *c, const b3lay *L)
