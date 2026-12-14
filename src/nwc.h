@@ -139,7 +139,7 @@ nt nwc_quant_store(nt x, int fmt, uint64_t seed);
    or for a weight a[5] = NWC_W_* */
 /* NWC_W_DEF: on the block-scaled mma when the input is MX (e2m1 on an e2m1 input, kind::mxf4; else e4m3), else bf16;
    NWC_W_E4M3: e4m3 on the block-scaled mma, an e2m1 input widened to e4m3 (as NWC_MXF4=0); bf16 mma; f32 FMA */
-enum { NWC_W_DEF, NWC_W_BF16, NWC_W_F32, NWC_W_E4M3 };
+enum { NWC_W_DEF, NWC_W_BF16, NWC_W_F32, NWC_W_E4M3, NWC_W_NV4 };   /* (NV4: a GEMM site's nvfp4, prec.c 'n') */
 int nwc_prec_on(void);
 int nwc_prec_auto(void);
 uint64_t nwc_dev_key(void);   /* the GPU's class: its name and SM count hashed (the tuner's shipped picks, the precision table) */

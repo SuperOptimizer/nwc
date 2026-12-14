@@ -272,14 +272,14 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_JOINT_VERBOSE=1`, `NWC_JOINT_CACHE=0`, `NWC_JOINT_KT` | report; search again; the measured kernel-time table (default in `<cache>/tune`) |
 | `NWC_GRAPHOPT_COST=measured` | graphopt's lowered cost from the joint search's measured-time model |
 | `NWC_PREC_FORCE=<pattern>` | the sites' formats, cyclic: `f` `b` `8` `4` (tests) |
-| `NWC_GEMM_MX=8\|4\|x\|y\|e\|f\|g` | every GEMM on the block-scaled mma at that choice (the GEMM sites' letters), whatever the sites say (an A/B; tests) |
+| `NWC_GEMM_MX=8\|4\|n\|x\|y\|e\|f\|g` | every GEMM on the block-scaled mma at that choice (the GEMM sites' letters: `n` nvfp4, e2m1 with an e4m3 scale a 16 and a per-tensor f32 scale on kind::mxf4nvf4), whatever the sites say (an A/B; tests) |
 | `NWC_GEMM_F4P=0` | an e2m1 GEMM as e4m3 codes on the e4m3 mma, not packed on kind::mxf4 |
 | `NWC_GEMM_QS=n` | the block-scaled GEMM's ring stages (default 4, 3 where 4 do not fit the shared memory) |
 | `NWC_GEMM_QA=1` | a block-scaled GEMM's A stored e4m3 / e2m1 by its producer, read by the ring as it lies (no rounding pass over A; opt-in, not faster yet) |
 | `NWC_GEMM_QA_WG=1` | with `NWC_GEMM_QA=1`, the weight gradient reads that stored copy (X rounded twice: a numerics choice) |
 | `NWC_GEMM_PAIR_MX=0` | block-scaled GEMM sites without the SwiGLU's paired epilogue (default on) |
 | `NWC_GEMM_SPLIT_MX=1` | block-scaled GEMM sites with the gate backward's split epilogue (default off: slower than the map) |
-| `NWC_PREC_SET=file` | an A/B over auto's or the search's choice: lines `text formats`, the sites whose net op contains `text` (`*` all, `#i-j` by index) take `formats`, 5 of `f b 8 4 .` for act, grad, staged act, staged grad, weight (`.` keeps); the heads kept |
+| `NWC_PREC_SET=file` | an A/B over auto's or the search's choice: lines `text formats`, the sites whose net op contains `text` (`*` all, `#i-j` by index) take `formats`, 5 of `f b 8 4 .` (a GEMM site also `n` nvfp4 and the mixed `x y e f g`) for act, grad, staged act, staged grad, weight (`.` keeps); the heads kept |
 | `NWC_PREC_GROUPS=8` / `4` | `NWC_PREC=search`: the choice refined by groups of sites (a region of the net at one resolution) at fp8 / mx4, admitted greedily, the most time saved first, while the A/B stays within the bound (opt-in; its own cache key) |
 | `NWC_PREC_SITES=file` | writes the sites, a line each: index, kind, format, voxels, net op (the input to `NWC_PREC_SET`), every graph of the run under a header with its signatures and site count (a table line's key) |
 | `NWC_PREC_STRICT=1` | fail the run (exit 3) when a net with calibrated precision table lines compiles a graph none of them matches, or a line of it matched no graph; without it, a warning naming the graph and the nearest line (the gate's acc:winding sets it) |

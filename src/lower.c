@@ -1689,12 +1689,13 @@ static void gemm_kernel(lw *L, nt_node *t, nt_node *z)
         if (gpu && !k->dfma && gx && *gx) {   /* (or one of prec.c's mixed choices: x y e f g, A's grid and B's) */
             static const char mc[] = "xyefg";
             static const int mg[] = {1 | 2 << 4, 2 | 1 << 4, 3 | 1 << 4, 1 | 3 << 4, 3 | 2 << 4};
-            k->gmx = !strcmp(gx, "4") ? 2 : !strcmp(gx, "8") ? 1 : 0;
+            k->gmx = !strcmp(gx, "4") ? 2 : !strcmp(gx, "8") ? 1 : !strcmp(gx, "n") ? 3 : 0;
             if (strlen(gx) == 1 && strchr(mc, *gx)) k->gmx = 1, k->gfa = mg[strchr(mc, *gx) - mc] & 15, k->gfb = mg[strchr(mc, *gx) - mc] >> 4;
         }
-        else if (gpu && !k->dfma && t->a[4] > 0) k->gmx = t->a[5] == NWC_W_E4M3 ? 1 : t->a[5] == NWC_W_DEF ? 2 : 0;
+        else if (gpu && !k->dfma && t->a[4] > 0) k->gmx = t->a[5] == NWC_W_E4M3 ? 1 : t->a[5] == NWC_W_DEF ? 2 : t->a[5] == NWC_W_NV4 ? 3 : 0;
         if (t->a[4] > 0) { int64_t par; k->grole = nwc_mm_role(t->a[4], &par); }
         if (k->gmx && t->a[6]) k->sqseed = (uint64_t)t->a[6];
+        if (k->gmx == 3) k->sqseed = 0;   /* (nvfp4: nearest, no stochastic rounding yet) */
         if (k->gmx == 1 && !(gx && *gx) && t->a[1] > 0) k->gfa = (int)(t->a[1] & 15), k->gfb = (int)(t->a[1] >> 4 & 15);   /* (prec.c: a mixed choice) */
         k->gb = prodd(t->shape, 0, R - 2), k->gm = t->shape[R - 2], k->gn = t->shape[R - 1], k->gk = t->in[0]->shape[R - 1];
         const char *ef = getenv("NWC_NO_BFOLD");
@@ -2978,8 +2979,8 @@ static int gemm_bf16_reader_r(const lw *L, const int *mat, const nt_node *t, int
                 (*nsum)++;
             else {
                 ok = u->op == OP_MATMUL && u->dt == NT_F32 && !u->a[0] && !mm_tiny(u) && (mxok || !(gx && *gx)) &&
-                     (mxok || !(u->a[4] > 0 && (u->a[5] == NWC_W_E4M3 || u->a[5] == NWC_W_DEF)));
-                *nmx += ok && ((gx && *gx) || (u->a[4] > 0 && (u->a[5] == NWC_W_E4M3 || u->a[5] == NWC_W_DEF)));
+                     (mxok || !(u->a[4] > 0 && (u->a[5] == NWC_W_E4M3 || u->a[5] == NWC_W_DEF || u->a[5] == NWC_W_NV4)));
+                *nmx += ok && ((gx && *gx) || (u->a[4] > 0 && (u->a[5] == NWC_W_E4M3 || u->a[5] == NWC_W_DEF || u->a[5] == NWC_W_NV4)));
             }
         }
     }
