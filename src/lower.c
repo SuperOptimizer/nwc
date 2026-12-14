@@ -91,6 +91,18 @@ static void collect(int nr, nt_node *const *roots, graph *g)
                 }
             }
         }
+        /* (NWC_GEMM_QA2's QST and its views at their source's key: right after it, before the source's other readers -
+           lower.c qa_absorb drops the source's own kernel for the QST's plain output) */
+        for (int i = 0; i < g->n; i++) {
+            nt_node *q = ks[i].t;
+            if (q->op != OP_QUANT || !q->a[1] || q->a[3] != 3) continue;
+            nt_node *c = q->in[0];
+            int nv = 0;
+            while (nv < 8 && (c->op == OP_RESHAPE || c->op == OP_PERMUTE) && fl[c->lix - 1]) c = c->in[0], nv++;
+            const uint64_t key = ks[c->lix - 1].k;
+            ks[i].k = key;
+            for (nt_node *d = q->in[0]; d != c; d = d->in[0]) ks[d->lix - 1].k = key;
+        }
         int *deg = calloc((size_t)g->n, sizeof *deg), *hp = malloc((size_t)g->n * sizeof *hp), nh = 0, no = 0;
         nt_node **out = malloc((size_t)g->n * sizeof *out);
         for (int i = 0; i < g->n; i++)
@@ -265,6 +277,9 @@ typedef struct {
                          conv's list index; else -1 */
     int nvsub, vsubx[4];   /* while building those: nodes expr reads as the expressions vsubx (a sum's total) */
     nt_node *vsub[4], *vsy;   /* ... and the conv: an elementwise node after it is evaluated, not read from its buffer */
+    int *qab;         /* by list index: an elementwise node a GEMM-operand QST computes and stores as its plain output too (qa_absorb),
+                         the QST's list index + 1; its own kernel dropped. Null: none */
+    nt_node *bq;      /* the QST being built */
 } lw;
 
 static int is_move(nwc_op op) { return op >= OP_RESHAPE && op <= OP_FLIP; }
@@ -473,6 +488,7 @@ static int expr(lw *L, nt_node *t, const int *idx, int top)
         if (t == L->vsub[j]) return L->vsubx[j];
     const int s = L->slot[t->lix - 1];
     if (s >= 0 && !top && L->vsy && !is_leaf(t) && t->id > L->vsy->id && ((is_elem(t->op) && t->op != OP_QUANT) || t->op == OP_EXPAND)) return expr(L, t, idx, 1);
+    if (s >= 0 && !top && L->qab && L->bq && L->qab[t->lix - 1] == L->bq->lix) return expr(L, t, idx, 1);   /* (qa_absorb: its writer) */
     if (s >= 0 && !top) {
         if (!(L->absorb[t->lix - 1] & 1)) return x_load(x, s, sflat(L, s, idx, t));
         const int r = expr(L, t, idx, 1);   /* (its value, stored by this kernel as a further output) */
@@ -1832,9 +1848,13 @@ static void qst_kernel(lw *L, nt_node *t)
     const int ch = x_bin(x, B_ADD, x_bin(x, B_MUL, v[r - 1], x_ci(x, bw)), v[r]);
     idx[0] = v[0], idx[1] = cl > C ? x_bin(x, B_MIN, ch, x_ci(x, C - 1)) : ch;
     for (int d = 2; d < r; d++) idx[d] = v[d - 1];
+    L->bq = t;
     k->root = expr(L, t->in[0], idx, 0);
+    L->bq = nullptr;
     if (cl > C) k->root = x_sel(x, x_bin(x, B_LT, ch, x_ci(x, C)), k->root, x_cf(x, 0));
     k->dc[0] = t->a[0], k->dc[1] = t->a[2], k->dc[2] = C, k->dc[3] = S;
+    for (int i = 0; L->qab && i < L->g.n; i++)   /* (qa_absorb: the value also stored plain, row-major [positions][C]: emit.c) */
+        if (L->qab[i] == t->lix) k->nxo = 1, k->xo[0] = L->slot[i], k->xr[0] = k->root;
 }
 
 /* an inference graph's conv operand stored bf16 (lower: NWC_INF_BF16): its writer is a QST kernel of the node's own value */
@@ -2045,6 +2065,47 @@ static int wg_tiny(const nt_node *t)
     return 1;
 }
 
+/* NWC_GEMM_QA2 (prec.c qa_wrap, OP_QUANT a[3] 3): a GEMM operand's QST over the views [M][K] -> [1][K][M] of an elementwise node
+   X with a buffer of its own (a LayerNorm's output, an activation): the QST evaluates X's expression (not a load of X) and also
+   stores X, row-major as it lies, and X's own kernel goes - the pre-pass's re-read of X gone, the producer's inputs read once.
+   Only where nothing reads X before the QST runs (collect orders the QST right after X) */
+static int map_node(const nt_node *t);
+static void qa_absorb(lw *L, int nr, nt_node *const *roots)
+{
+    const int n = L->g.n;
+    jprog *p = L->p;
+    for (int i = 0; i < n; i++) {
+        nt_node *q = L->g.list[i];
+        if (!is_qst(q) || q->a[3] != 3 || L->slot[i] < 0 || L->qsum[i] >= 0 || L->fq[i]) continue;
+        nt_node *c = q->in[0];
+        int nv = 0, ok = 1, perm = 0;
+        while (L->slot[c->lix - 1] < 0 && (c->op == OP_RESHAPE || (c->op == OP_PERMUTE && !perm && nv == 1))) perm |= c->op == OP_PERMUTE, c = c->in[0], nv++;
+        const int x = c->lix - 1, s = L->slot[x];
+        ok = perm && s >= 0 && !is_leaf(c) && map_node(c) && c->op != OP_QUANT && p->slot[s].kind == SB_TEMP && !p->slot[s].cl &&
+             (p->slot[s].dt == NT_F32 || (int)p->slot[s].dt == ST_BF16) && p->slot[s].numel == nwc_numel(q) && !L->absorb[x] && !L->ep[x] &&
+             !L->gp[x] && !L->gs[x] && L->stat_of[x] < 0 && L->vst_of[x] < 0 && L->m2_of[x] < 0 && L->qsum[x] < 0 && !(L->bfm && L->bfm[x]) &&
+             !(L->qab && L->qab[x]);
+        if (getenv("QA2DBG")) fprintf(stderr, "qa2: q %d chain %d perm %d X op %d slot %d mat-ok %d\n", i, nv, perm, c->op, s, ok);
+        for (int r = 0; ok && r < nr; r++) ok = roots[r] != c;
+        /* (no reader of X before the QST: X and its buffer-less views the set; a node before the QST reading one is a view) */
+        char *in = ok ? calloc((size_t)n, 1) : nullptr;
+        if (in) in[x] = 1;
+        for (int j = x + 1; ok && j < i; j++) {
+            const nt_node *u = L->g.list[j];
+            if (is_leaf(u)) continue;
+            int rd = 0;
+            for (int k = 0; k < u->nin; k++) rd |= in[u->in[k]->lix - 1];
+            if (!rd) continue;
+            if (is_move(u->op) && L->slot[j] < 0 && u->nin == 1) in[j] = 1;
+            else ok = 0;
+        }
+        free(in);
+        if (getenv("QA2DBG")) fprintf(stderr, "qa2: final %d\n", ok);
+        if (!ok) continue;
+        if (!L->qab) L->qab = calloc((size_t)n, sizeof *L->qab);
+        L->qab[x] = i + 1, L->absorb[x] |= 4;
+    }
+}
 static void build_kernel(lw *L, nt_node *t, int out)
 {
     jprog *p = L->p;
@@ -4333,11 +4394,12 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         }
     }
     gemm_bf16_store(&L, mat, nr, roots);
+    if (backend == BK_GPU) qa_absorb(&L, nr, roots);
     for (int i = 0; i < n; i++) {
         const int q = L.qsum[i];
         if (q >= 0 && q < i) continue;   /* (a QST and the SUM it computes: built at the first of the two) */
         const int b = q >= 0 && L.g.list[i]->op == OP_SUM ? q : i;
-        if (L.slot[b] >= 0 && p->slot[L.slot[b]].kind == SB_TEMP && L.stat_of[b] < 0 && L.vst_of[b] < 0 && !(L.absorb[b] & 1) && L.ep[b] >= 0) {
+        if (L.slot[b] >= 0 && p->slot[L.slot[b]].kind == SB_TEMP && L.stat_of[b] < 0 && L.vst_of[b] < 0 && !(L.absorb[b] & 5) && L.ep[b] >= 0) {
             const int nk0 = p->nk;
             build_kernel(&L, L.g.list[b], L.slot[b]);
             if (p->nk == nk0 + 1 && p->k[nk0].kind == K_QST && p->k[nk0].nst) qsum_partials(&L, nk0);
@@ -4431,7 +4493,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     }
     if (getenv("NWC_KDUMP")) kdump(p);
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.vst_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm);
+    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.vst_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm), free(L.qab);
     release(&L.g);
     roofline(p);
     nwc_plan(p);   /* the arena: temporaries, and on the GPU the inputs too (plan.c) */

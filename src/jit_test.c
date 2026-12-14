@@ -778,6 +778,57 @@ static int qa_case(double tol)
     printf("  e4m3 GEMM site, A stored by its producer: max error / scale %.1e (A rounded by the pre-pass %.1e) %s\n", e1 / mx, e2 / mx, ok ? "ok" : "FAIL");
     return !ok;
 }
+/* NWC_GEMM_QA2: an e4m3 site's A = silu(x), read by the GEMM and by a row sum: A's writer the QST (lower.c qa_absorb), which
+   stores A plain too - one kernel fewer, the sum exact to the run without it and the product as close as the pre-pass's */
+static int qa2_case(double tol)
+{
+    enum { M = 200, K = 96, N = 72 };
+    static float a[M * K], w[K * N], o[3][M * N], r[3][M], u[M * 8], o3[3][K * 8];
+    for (int i = 0; i < M * 8; i++) u[i] = (float)cos(i * 0.21);
+    for (int i = 0; i < M * K; i++) a[i] = (float)sin(i * 0.731);
+    for (int i = 0; i < K * N; i++) w[i] = (float)cos(i * 0.377);
+    char sf[] = "/tmp/nwc-qa2-XXXXXX";
+    const int fd = mkstemp(sf);
+    if (fd < 0 || write(fd, "* ....8\n", 8) != 8) return printf("  FAIL: temp file\n"), 1;
+    close(fd);
+    char *gmx = getenv("NWC_GEMM_MX") ? strdup(getenv("NWC_GEMM_MX")) : nullptr, *act = getenv("NWC_ACT") ? strdup(getenv("NWC_ACT")) : nullptr;
+    unsetenv("NWC_GEMM_MX"), unsetenv("NWC_ACT");
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1);
+    int nk[3] = {0};
+    for (int pass = 0; pass < 3; pass++) {
+        setenv("NWC_GEMM_QA2", pass == 2 ? "1" : "0", 1);
+        nwc_set_backend(pass ? BK_GPU : BK_REF);
+        nwc_jit_reset();
+        nt_step_begin();
+        nt A = nt_silu(nt_input(NT_F32, 2, (int64_t[]){M, K}, a)), W = nt_input(NT_F32, 2, (int64_t[]){K, N}, w);
+        nt_out(nt_matmul(A, W), o[pass]);
+        nt_out(nt_sum(A, 2, 0), r[pass]);
+        nt_out(nt_matmul(nt_transpose(A, 0, 1), nt_input(NT_F32, 2, (int64_t[]){M, 8}, u)), o3[pass]);   /* (A^T: a GEMM reading A's buffer) */
+        nt_step_end();
+        nk[pass] = nt_mem_last().kernels;
+        nt_free_all();
+    }
+    unlink(sf);
+    unsetenv("NWC_GEMM_QA2"), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_GEMM");
+    if (gmx) setenv("NWC_GEMM_MX", gmx, 1), free(gmx);
+    if (act) setenv("NWC_ACT", act, 1), free(act);
+    nwc_jit_reset();
+    nwc_set_backend(BK_CPU);
+    double e1 = 0, e2 = 0, er = 0, mx = 0;
+    for (int i = 0; i < M * N; i++) e1 = fmax(e1, fabs(o[2][i] - o[0][i])), e2 = fmax(e2, fabs(o[1][i] - o[0][i]));
+    for (int i = 0; i < M; i++) er = fmax(er, fabs(r[2][i] - r[1][i]));
+    for (int i = 0; i < K * 8; i++) er = fmax(er, fabs(o3[2][i] - o3[1][i]));
+    for (int i = 0; i < M; i++)
+        for (int j = 0; j < N; j++) {
+            double sab = 0;
+            for (int q = 0; q < K; q++) sab += fabs(a[i * K + q] / (1 + exp(-a[i * K + q])) * w[q * N + j]);
+            mx = fmax(mx, sab);
+        }
+    const int ok = fp_le(e1, tol * mx) && fp_le(e1, 2 * e2 + 1e-6 * mx) && er <= 1e-6 && nk[2] < nk[1];
+    printf("  e4m3 GEMM site, A's writer the GEMM operand's (QA2): max error / scale %.1e (pre-pass %.1e), row sums %.1e apart, %d kernels (%d) %s\n",
+           e1 / mx, e2 / mx, er, nk[2], nk[1], ok ? "ok" : "FAIL");
+    return !ok;
+}
 static int test_jit_tensorcore(void)
 {
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
@@ -790,7 +841,7 @@ static int test_jit_tensorcore(void)
     if (nwc_gpu_has(GPU_MXMMA)) {   /* the e4m3 block-scaled GEMM (NWC_GEMM_MX=8): 3 mantissa bits, 2^-4 an operand */
         setenv("NWC_GEMM_MX", "8", 1);
         r |= tc_case("bf16", 1.3e-1) | fold_case("mx8", 1.3e-1);
-        r |= cpa_cand_case(1.3e-1) | mx_wgrad_case("mx8", 6e-2) | qa_case(6e-2) | qa_wg_case(6e-2) | gpair_case_s(0, 1.3e-1, 1) | gsplit_case_s(0, 6e-1, 1) | bf16sum_case(1.0) | nv_case(1.5e-1);   /* (e4m3 through both layers against max |grad|: 6.8e-1 either way; the check is against the f32-stored run) */   /* (the gate backward of e4m3 dz against max |out|: 4.6e-1 split or not, NWC_GEMM_PAIR_MX=0) */   /* (every schedule, the ring's tiles too) */
+        r |= cpa_cand_case(1.3e-1) | mx_wgrad_case("mx8", 6e-2) | qa_case(6e-2) | qa_wg_case(6e-2) | gpair_case_s(0, 1.3e-1, 1) | gsplit_case_s(0, 6e-1, 1) | bf16sum_case(1.0) | nv_case(1.5e-1) | qa2_case(6e-2);   /* (e4m3 through both layers against max |grad|: 6.8e-1 either way; the check is against the f32-stored run) */   /* (the gate backward of e4m3 dz against max |out|: 4.6e-1 split or not, NWC_GEMM_PAIR_MX=0) */   /* (every schedule, the ring's tiles too) */
         setenv("NWC_GEMM_RA", "1", 1);   /* (stored bf16 A rounded in the ring itself, emit.c gemm_ra) */
         r |= cpa_cand_case(1.3e-1);
         unsetenv("NWC_GEMM_RA");
