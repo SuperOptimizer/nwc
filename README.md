@@ -275,6 +275,10 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_GEMM_MX=8\|4\|x\|y\|e\|f\|g` | every GEMM on the block-scaled mma at that choice (the GEMM sites' letters), whatever the sites say (an A/B; tests) |
 | `NWC_GEMM_F4P=0` | an e2m1 GEMM as e4m3 codes on the e4m3 mma, not packed on kind::mxf4 |
 | `NWC_GEMM_QS=n` | the block-scaled GEMM's ring stages (default 4, 3 where 4 do not fit the shared memory) |
+| `NWC_GEMM_QA=1` | a block-scaled GEMM's A stored e4m3 / e2m1 by its producer, read by the ring as it lies (no rounding pass over A; opt-in, not faster yet) |
+| `NWC_GEMM_QA_WG=1` | with `NWC_GEMM_QA=1`, the weight gradient reads that stored copy (X rounded twice: a numerics choice) |
+| `NWC_GEMM_PAIR_MX=0` | block-scaled GEMM sites without the SwiGLU's paired epilogue (default on) |
+| `NWC_GEMM_SPLIT_MX=1` | block-scaled GEMM sites with the gate backward's split epilogue (default off: slower than the map) |
 | `NWC_PREC_SET=file` | an A/B over auto's or the search's choice: lines `text formats`, the sites whose net op contains `text` (`*` all, `#i-j` by index) take `formats`, 5 of `f b 8 4 .` for act, grad, staged act, staged grad, weight (`.` keeps); the heads kept |
 | `NWC_PREC_GROUPS=8` / `4` | `NWC_PREC=search`: the choice refined by groups of sites (a region of the net at one resolution) at fp8 / mx4, admitted greedily, the most time saved first, while the A/B stays within the bound (opt-in; its own cache key) |
 | `NWC_PREC_SITES=file` | writes the sites, a line each: index, kind, format, voxels, net op (the input to `NWC_PREC_SET`), every graph of the run under a header with its signatures and site count (a table line's key) |
