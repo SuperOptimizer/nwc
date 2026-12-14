@@ -289,6 +289,38 @@ static int cmpdv(const void *a, const void *b)
     const double x = ((const dv *)a)->t, y = ((const dv *)b)->t;
     return (x > y) - (x < y);
 }
+/* The merge's state before each time of B (pfx_build, once an iteration: v's events and target do not change while its
+   candidates are scored): a candidate's merge starts at its first event's time from the state there, not from B's first
+   event - the same steps in the same order before it (only B's events there), so the same numbers to the last bit. Half of
+   the merge, on the average, was spent before the candidate's first event (megadv SSL's plan: peak_delta 14% of a warm
+   start's host instructions) */
+typedef struct { double cur, pk, ex, tprev; int first; } pfx_st;
+static thread_local pfx_st *pfx;
+static thread_local int pfx_cap, pfx_nb = -1;
+static thread_local const ev *pfx_b;
+static thread_local double pfx_target;
+static void pfx_build(const ev *B, int nb, double target)
+{
+    if (pfx_cap < nb + 1) free(pfx), pfx_cap = nb + 1, pfx = malloc((size_t)pfx_cap * sizeof *pfx);
+    double cur = 0, pk = 0, ex = 0, tprev = 0;
+    int i = 0, first = 1;
+    while (i < nb) {
+        const double t = B[i].t;
+        double a = 0, r = 0;
+        const int g = i;
+        pfx[g] = (pfx_st){cur, pk, ex, tprev, first};
+        for (; i < nb && B[i].t == t; i++)
+            if (B[i].d > 0) a += (double)B[i].d;
+            else r += (double)B[i].d;
+        if (!first && cur > target) ex += (cur - target) * (t - tprev);
+        first = 0, tprev = t;
+        if (cur + a > pk) pk = cur + a;
+        cur += a + r;
+    }
+    pfx[nb] = (pfx_st){cur, pk, ex, tprev, first};
+    pfx_b = B, pfx_nb = nb, pfx_target = target;
+}
+static void pfx_drop(void) { pfx_b = nullptr, pfx_nb = -1; }
 static double peak_delta(const pctx *c, const sv *v, const sv *w, double target, double *excess, const ev *B, int nb, dv *D)
 {
     int nd = 0;
@@ -305,6 +337,15 @@ static double peak_delta(const pctx *c, const sv *v, const sv *w, double target,
     if (nd > 1) qsort(D, (size_t)nd, sizeof *D, cmpdv);
     double cur = 0, pk = 0, ex = 0, tprev = 0;
     int i = 0, j = 0, first = 1;
+    if (pfx_b == B && pfx_nb == nb && pfx_target == target) {   /* (from the state before the first of D's times) */
+        const double t0 = nd ? D[0].t : 0;
+        int lo = 0, hi = nb;
+        if (!nd) lo = nb;
+        else
+            while (lo < hi) { const int m = (lo + hi) / 2; if (B[m].t < t0) lo = m + 1; else hi = m; }
+        const pfx_st *q = &pfx[lo];
+        cur = q->cur, pk = q->pk, ex = q->ex, tprev = q->tprev, first = q->first, i = lo;
+    }
     while (i < nb || j < nd) {
         const double t = j >= nd || (i < nb && B[i].t <= D[j].t) ? B[i].t : D[j].t;
         double a = 0, r = 0;
@@ -1031,6 +1072,7 @@ static void *mix_run(void *arg)
             int nE = 0;
             const double pk0 = peak_n(c, v, target, &ex0, E, &tpk, &nE);
             if (pk0 <= target) break;
+            pfx_build(E, nE, target);
             /* scored: the candidates whose gap (freed between their last use before it and the next use) spans the peak, the
                only ones that can lower it; all of them when none does; of those the PL_SCORE largest. (Scoring every
                candidate, a full peak() each, is cubic in the slots: hours on a training step of thousands of buffers; scoring
@@ -1106,6 +1148,7 @@ static void *mix_run(void *arg)
                 }
             }
             track_end(w, v);
+            pfx_drop();
             nit++;
             double freed = 0;
             for (int j = 0; j < nb; j++) {
