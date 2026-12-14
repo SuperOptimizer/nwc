@@ -332,7 +332,7 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
             if (t->op == OP_CONV_BWD_WEIGHT) {
                 const nt_node *x = t->in[0];
                 const int64_t fx = x->op == OP_QUANT && x->a[4] > 0 && !dropped(x, as) ? x->a[0] : 0;
-                int64_t wf = c == '4' ? NT_FMT_MX4 : c == '8' && (fx == NT_FMT_MX4 || fx == NT_FMT_MX8) ? NT_FMT_MX8 : 0;
+                int64_t wf = c == '4' ? NT_FMT_MX4 : c == '8' && (fx == NT_FMT_MX4 || fx == NT_FMT_MX8 || nwc_conv_fp8()) ? NT_FMT_MX8 : 0;
                 if (wf && !nwc_wg_mx_ok(t)) wf = 0;
                 const char *sr = getenv("NWC_ACT_SR");
                 seti(u, &t->a[6], wf);

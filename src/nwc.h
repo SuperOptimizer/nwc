@@ -124,6 +124,7 @@ int nwc_stored_fed(const nt_node *x, int grad);   /* (x itself stored counts) */
    (a[3] = 2), but by the conv's staging (the block-scaled mma's operand), never written; the weight gradient reads the unrounded
    operand */
 nt nwc_act_staged(nt x, int grad);
+int nwc_conv_fp8(void);   /* NWC_CONV_FP8=1: graph.c */
 int nwc_is_stored(const nt_node *x);   /* a stored OP_QUANT, not a staged one */
 int nwc_stage_reads(const nt_node *x);   /* reads of stored tensors per value of an expression staged (graph.c) */
 int nwc_conv_direct(const nt_node *conv);   /* an OP_CONV of a direct conv's shape (stride 1, ...) */
