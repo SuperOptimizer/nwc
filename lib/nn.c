@@ -2,6 +2,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "../src/nwc.h"
 
 static unsigned ax(nt x, int axis) { return 1u << (axis < 0 ? axis + nt_rank(x) : axis); }
@@ -67,6 +68,8 @@ nt nt_group_norm(nt x, int groups, nt g, nt b, double eps)
     nt v = nt_reshape(x, 3, (int64_t[]){N, groups, -1});
     nt c = nt_sub(v, nt_mean(v, 4, 1));
     nt y = nt_mul(c, nt_rsqrt(nt_adds(nt_mean(nt_square(c), 4, 1), eps)));
+    const char *nb = getenv("NWC_NORM_BWD");   /* (its gradient in closed form, grad.c NWC_MUL_NORM; =0: autodiff's) */
+    if (nb && strcmp(nb, "0") && y->op == OP_MUL && c->op == OP_SUB && c->in[0] == v) y->a[0] = NWC_MUL_NORM;
     int64_t sh[NT_MAXDIM], cs[NT_MAXDIM];
     for (int i = 0; i < r; i++) sh[i] = nt_dim(x, i), cs[i] = i == 1 ? C : 1;
     y = nt_reshape(y, r, sh);

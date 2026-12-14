@@ -34,7 +34,9 @@ extern const char *const nwc_op_name[OP_COUNT];
    axis + 1 the mask is 2:4 along (nt_sparse24); a[2] NWC_SP_T: 2:4 along axes 0 and 1 both (nt_sparse24t, a[1] 2),
    NWC_SP_PAIR: pair-wise 4:8 (nt_sparse48p). A conv whose weights are one along axis 1 (input channels) gets a[0] NWC_CSP_*:
    its direct conv forward (and with NWC_CSP_CO its data gradient, a[0] NWC_CSP_CI there) runs on the sparse mma (conv_cu.c) */
-enum { NWC_MUL_STE = 1 };
+/* OP_MUL a[0] = NWC_MUL_NORM: a norm's x^ = c * rstd (lib/nn.c nt_group_norm: c = v - mean over axis 2 of [N][G][M], rstd
+   expanded): its gradient to v in closed form, rstd (g - mean(g) - x^ mean(g x^)), two sums of one pass (grad.c) */
+enum { NWC_MUL_STE = 1, NWC_MUL_NORM = 2 };
 enum { NWC_SP_T = 1, NWC_SP_PAIR = 2 };
 enum { NWC_CSP_CI = 1, NWC_CSP_CO = 2, NWC_CSP_PAIR = 4 };   /* (conv a[0] bits: 2:4 along Ci, along Co too, pair-wise 4:8 along Ci) */
 

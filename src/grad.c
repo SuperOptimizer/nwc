@@ -142,6 +142,13 @@ static void back(nt_node *t, nt g)
     case OP_SUB: acc(x, g), acc(y, nt_neg(g)); break;
     case OP_MUL:
         if (t->a[0] == NWC_MUL_STE) acc(x, g);   /* a sparsity mask (nt_sparse24): straight through */
+        else if (t->a[0] == NWC_MUL_NORM) {
+            /* (autodiff's form sums g through the variance and then the mean: each sum waits on the one before, a pass over the
+               volume each; this one's two sums read g and v only, one pass) */
+            nt_node *v = x->in[0];
+            nt m1 = nt_mean(g, 4, 1), m2 = nt_mean(nt_mul(g, t), 4, 1);
+            acc(v, nt_mul(y, nt_sub(nt_sub(g, m1), nt_mul(t, m2))));
+        }
         else acc(x, nt_mul(g, y)), acc(y, nt_mul(g, x));
         break;
     case OP_DIV: acc(x, nt_div(g, y)), acc(y, nt_neg(nt_mul(g, nt_div(t, y)))); break;
