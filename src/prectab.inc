@@ -80,10 +80,11 @@
     "ift3 train ea56f0fdefdc2857 140 444444444444444444444444444444444444444444444444444444444444444444444444444444444444444fb444444444444444444444444444444444444444444444444444 @a30eb6911fe35ea3",
     "ufsm_tiny infer 653b07c04b71cf4b 50 fbffbffffbffbffffbffbffffbffbffbffbffbffbffbffbffb @a30eb6911fe35ea3",
     "ufsm_tiny train f50008b55a1208a4 79 444444444444444444444444444444444444444444444444fb44444444444444444444444444444 @a30eb6911fe35ea3",
-    /* the U-Nets with the 2x upsamples as shifted reads (lib/ops.c up2, NWC_UP_FUSE the default): each line above of dino_train,
-       ift3, papyrus, restore, ufsm_tiny, vwt and wind96 re-keyed for that graph - its matmuls' GEMM sites gone, the concat's stored input
+    /* the U-Nets with the 2x upsamples as shifted reads (lib/ops.c up2, NWC_UP_FUSE=1): each line above of dino_train,
+       ift3, papyrus, restore, ufsm_tiny, vwt and wind96 keyed for that graph - its matmuls' GEMM sites gone, the concat's stored input
        now staged, a mapred data gradient a site - each site's format carried over by aligning the two graphs' site lists (kind,
-       op, shape, parameter), a new site taking its nearest aligned site of its kind (the lines above stay: NWC_UP_FUSE=0's graphs) */
+       op, shape, parameter), a new site taking its nearest aligned site of its kind. Not the default yet: the training steps ran 6-27% slower (the
+       upsample fused into the convs' staging is recomputed in the forward and the weight gradient; inference 4-10% faster) */
     "dino_train train 3182d8cccfa7e917 154 44444444444444444444444444444444444444444444444444444444444444444444444444444444444444fb444444444444444444444444444444444444444444444444444444444444444444 @a30eb6911fe35ea3",
     "dino_train infer 2cbbfa676d5845b0 88 fbffbffffbffbffffbffbffffbffbffffbffbffffbffbfbbbbbbbbbbfbffbffbffbffbffbffbffbffbffbffb",
     "ift3 train c9562607ed85f193 146 fbffbffffbffbffffbffbffffbffbffffbffbffffbffbfffbfbfbffbffbffbffbffbffbffbffbffbffbffbffbfffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
