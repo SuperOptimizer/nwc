@@ -168,7 +168,8 @@ static nt f_upsample(const nt *p)   /* [1][2][2][3][2] */
     nt n = nt_upsample_nearest(p[0], (int[]){2, 1, 3});
     nt l = nt_upsample_linear(p[0], (int64_t[]){3, 5, 4}, 0);
     nt c = nt_upsample_linear(p[0], (int64_t[]){4, 2, 3}, 1);
-    return nt_concat(3, (nt[]){flat(nt_square(n)), flat(nt_square(l)), flat(nt_square(c))}, 0);
+    nt d = nt_upsample_linear(p[0], (int64_t[]){4, 6, 4}, 0);   /* (2x on every axis: lib/ops.c up2) */
+    return nt_concat(4, (nt[]){flat(nt_square(n)), flat(nt_square(l)), flat(nt_square(c)), flat(nt_square(d))}, 0);
 }
 static nt f_shuffle(const nt *p)   /* [1][8][2][3][2] */
 {
@@ -381,3 +382,36 @@ static int test_slice_dyn(void)
     return bad;
 }
 NWC_TEST_F(slice_dyn, NWC_T_QUICK);
+
+/* nt_upsample_linear's 2x (lib/ops.c up2: shifted reads of the nearest upsampling) against the interpolation matmuls
+   (NWC_UP_FUSE=0): values and the input's gradient, odd and even extents, an extent of 1 */
+static int test_upsample2x(void)
+{
+    static const int64_t sh[3][5] = {{1, 2, 3, 4, 5}, {2, 1, 1, 6, 2}, {1, 3, 5, 1, 3}};
+    int bad = 0;
+    for (int c = 0; c < 3; c++) {
+        const int64_t n = sh[c][0] * sh[c][1] * sh[c][2] * sh[c][3] * sh[c][4], no = n * 8;
+        float *x = malloc(sizeof *x * (size_t)n), *y[2], *g[2];
+        for (int64_t i = 0; i < n; i++) x[i] = (float)((i * 37 % 23) - 11) / 8;
+        for (int pass = 0; pass < 2; pass++) {
+            y[pass] = malloc(sizeof(float) * (size_t)no), g[pass] = malloc(sizeof(float) * (size_t)n);
+            setenv("NWC_UP_FUSE", pass ? "0" : "1", 1);   /* (1: up2, 0: the matmuls) */
+            nt_step_begin();
+            nt X = nt_input(NT_F32, 5, sh[c], x), gx;
+            nt u = nt_upsample_linear(X, (int64_t[]){2 * sh[c][2], 2 * sh[c][3], 2 * sh[c][4]}, 0);
+            nt_grad(nt_sum_all(nt_mul(nt_square(u), nt_rand(5, (int64_t[]){sh[c][0], sh[c][1], 2 * sh[c][2], 2 * sh[c][3], 2 * sh[c][4]}, 7))), 1, &X, &gx);
+            nt_out(u, y[pass]), nt_out(gx, g[pass]);
+            nt_step_end();
+            nt_free_all();
+        }
+        double e = 0;
+        for (int64_t i = 0; i < no; i++) e = fmax(e, fabs((double)y[0][i] - y[1][i]));
+        for (int64_t i = 0; i < n; i++) e = fmax(e, fabs((double)g[0][i] - g[1][i]));
+        printf("  %lldx%lldx%lld: max difference %.3g\n", (long long)sh[c][2], (long long)sh[c][3], (long long)sh[c][4], e);
+        bad |= !(e < 1e-5);
+        free(x), free(y[0]), free(y[1]), free(g[0]), free(g[1]);
+    }
+    unsetenv("NWC_UP_FUSE");
+    return bad;
+}
+NWC_TEST_F(upsample2x, NWC_T_QUICK | NWC_T_PLAIN);

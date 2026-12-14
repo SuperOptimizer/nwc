@@ -98,7 +98,8 @@ JOB=$1 SHARED=0
 case ${2:-} in SHARED=[1-9]*) SHARED=1 GB=${2#SHARED=} ;; esac
 # (a job beside others on one GPU: libcuda, the driver checked beside other contexts; nvrm, mcuda's default, runs the
 # jobs that have their GPU to themselves - README "The GPU driver")
-[ $SHARED = 1 ] && [ -z "${MCUDA_DRIVER:-}" ] && export MCUDA_DRIVER=libcuda
+# (also over -V's nvrm: an nvrm gate tests what production runs - nvrm alone on a GPU, libcuda beside others and for ref)
+[ $SHARED = 1 ] && export MCUDA_DRIVER=libcuda
 O=$HW/out/$(echo "$JOB" | tr ':/' '__')
 mkdir -p "$O"
 # the host's lock: one job at a time, and only this run's
@@ -187,12 +188,17 @@ fixvram() {
 
 case $JOB in
 mode:*)
+    # (a suite of tests at once, -j 8: its GPU shared - libcuda, as nwc's own rule gives it, in an nvrm gate (-V) too)
+    [ "${GATE_NVRM:-0}" = 1 ] && export MCUDA_DRIVER=libcuda
     m=${JOB#mode:} np=0
     # (fp8 and mx4 leave out the plain tests when the gate runs def, PLAINDONE: they run the same there; NWC_T_PLAIN)
     case $m in fp8|mx4) [ "${PLAINDONE:-0}" = 1 ] && np=1 ;; esac
     NWC_TEST_FULL=${TESTFULL:-0} NWC_TEST_NOPLAINS=$np NWC_TEST_MODES=$m NWC_TEST_J=${NWC_TEST_J:-${TESTJ:-8}} NWC_TEST_REQUIRE_GPU=1 OUT=$O timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
     suite_check "$O/t-$m.log" ;;
 ref)
+    # (NVIDIA's assembler: the PTX goes to the driver, which nvrm has not got - ref is libcuda's even in an nvrm gate (-V):
+    # forced to nvrm, a238's nvrm run failed ref 107/158 at the first load, error 200, 95178820 2026-12-14)
+    [ "${GATE_NVRM:-0}" = 1 ] && export MCUDA_DRIVER=libcuda
     NWC_TEST_FULL=${TESTFULL:-0} NWC_SASS=ptxas MCUDA_SASS_STRICT=0 MCUDA_CACHE=$CACHE/mcudahw-ptxas NWC_TEST_MODES=def NWC_TEST_J=${NWC_TEST_J:-${TESTJ:-8}} NWC_TEST_REQUIRE_GPU=1 OUT=$O \
         timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
     suite_check "$O/t-def.log" ;;
@@ -245,7 +251,10 @@ smoke:*)
         [ $r -ne 0 ] && st="exit $r"
         [ -z "$line" ] && st="${st#ok} no result"
         case "$loss" in *nan*|*inf*) st="loss $loss" ;; esac
-        [ "$st" = ok ] || { ok=0; st="$st: $(grep -m2 -i -E 'error|nwc:|fail' "$O/$m.log" | tr '\n' ' ')"; }
+        # (its reason: the first error lines, else the log's last ones - and the tail kept in the job's output: 7 smokes
+        # "exit 3 no result: " with nothing else, 2026-12-14)
+        [ "$st" = ok ] || { ok=0; w=$(grep -m2 -i -E 'error|nwc:|fail' "$O/$m.log" | tr '\n' ' '); [ -n "$w" ] || w=$(tail -3 "$O/$m.log" | tr '\n' ' ')
+            st="$st: $w"; echo "=== $n $m (failed): the last 30 lines of its log"; tail -30 "$O/$m.log"; }
         res="$res $m $((t1 - t0)) s step_ms ${ms:-?} $st;"
     done
     [ $ok = 1 ] && echo "RESULT OK$( [ $tuned = 1 ] && echo ' tuned'):$res" || echo "RESULT FAIL$( [ $tuned = 1 ] && echo ' tuned'):$res" ;;

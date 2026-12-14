@@ -1381,10 +1381,11 @@ static int train(int argc, char **argv)
     sslc c = {.B = 1, .S = 192, .s = 96, .L = 4, .dino = 1, .ibot = 1, .kol = 1, .rec = 1, .up = 1, .loc = 1, .tea = 1};
     int64_t G = 0, steps = 1000, cap = 4096;
     double lr0 = 1e-5, lr1 = 1e-6, warm = 1000, mom0 = 0.994, mom1 = 0.994, temp0 = 0.04, temp = 0.07, twarm = 0, ckmin = 30;
-    int cycle = 0;
+    int cycle = 0, reinit = 0;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--cycle")) { cycle = 1; continue; }
         if (!strcmp(argv[i], "--cls-sk")) { c.clssk = 1; continue; }
+        if (!strcmp(argv[i], "--dino-reinit-last")) { reinit = 1; continue; }
         if (i + 1 >= argc) break;
         const char *a = argv[i], *v = argv[++i];
         if (!strcmp(a, "--feed")) feed = v;
@@ -1523,6 +1524,14 @@ static int train(int argc, char **argv)
         fprintf(stderr, "megadv train: teacher: %d tensors copied from the student\n", teacher_copy());   /* (from none too: the same start) */
         if (strcmp(ckpt, "none") && load_check("megadv train")) return 1;
         if (getenv("MEGADV_CHECK_COPY")) teacher_gap("after the copy");
+        /* --dino-reinit-last: the DINO head's weight-normed last layer afresh (g = 1, v normal 0.02 as an untrained head's),
+           student and teacher alike, its MLP kept from the checkpoint: does a fresh last layer cluster the CLS tokens richer */
+        for (int j = 0; reinit && j < NPS; j++) {
+            const char *nm = PS[j].name + (!strncmp(PS[j].name, "t.", 2) ? 2 : 0);
+            if (!strcmp(nm, "dino_head.last_layer.parametrizations.weight.original0")) nt_init_uniform(PS[j].p, 1, 1, 0);
+            else if (!strcmp(nm, "dino_head.last_layer.parametrizations.weight.original1")) nt_init_normal(PS[j].p, 0.02, 0x5eed1a57ull);
+        }
+        if (reinit) fprintf(stderr, "megadv train: the DINO head's last layer re-initialised (g 1, v normal 0.02; student and teacher)\n");
     }
     st_open(run);
     char av[4096] = "[", sh[1024] = "";   /* (the start line: argv, parent, the git HEADs and lock the launcher gives: PARENT_RUN, MEGA_SHA, NWC_SHA, MICROC_SHA, LOCK_HASH; the feed's layout.json sha256) */
@@ -1699,6 +1708,6 @@ int main(int argc, char **argv)
     if (argc >= 3 && !strcmp(argv[1], "train")) return train(argc, argv);
     fprintf(stderr, "usage: megadv ref CKPT DIR | bench CKPT|none [--side S] [--batch B] [--train frozen|last4|full|infer] [--uphr] [--steps N] [--warm N]\n"
                     "       megadv ssl CKPT|none [--batch B] [--gside S] [--lside s] [--nlocal L] [--mask R] [--train full|last6|last4] [--off TERMS] [--steps N] [--warm N] [--data DIR]\n"
-                    "       megadv train CKPT|none [--feed DIR [--cycle]] [--global G] [--batch B] [--steps N] [--train full|last6|last4] [--lr X] [--min-lr X] [--warmup N] [--mom0 X] [--mom1 X] [--ttemp0 X] [--ttemp X] [--ttwarm N] [--icap N] [--cls-sk] [--ckpt-min M] [--run NAME]\n");
+                    "       megadv train CKPT|none [--feed DIR [--cycle]] [--global G] [--batch B] [--steps N] [--train full|last6|last4] [--lr X] [--min-lr X] [--warmup N] [--mom0 X] [--mom1 X] [--ttemp0 X] [--ttemp X] [--ttwarm N] [--icap N] [--cls-sk] [--dino-reinit-last] [--ckpt-min M] [--run NAME]\n");
     return 2;
 }

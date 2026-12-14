@@ -1161,7 +1161,11 @@ static void net_check(void)
             bad = 1;
         }
     const char *st = getenv("NWC_PREC_STRICT");
-    if ((bad || unmatched) && st && strcmp(st, "0")) fflush(stderr), _exit(3);
+    if ((bad || unmatched) && st && strcmp(st, "0")) {   /* (the gate's smoke greps "nwc:": say why it exits 3) */
+        fprintf(stderr, "nwc: NWC_PREC_STRICT: exit 3, %s precision table line (src/prectab.inc): re-key it by the site signature "
+                        "printed above (nwc prec: WARNING / orphaned)\n", bad ? "an orphaned" : "a graph matching no");
+        fflush(stderr), _exit(3);
+    }
 }
 void nt_prec_net(const char *name)
 {
