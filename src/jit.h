@@ -252,6 +252,11 @@ typedef struct jprog {
     char *ptx;                        /* GPU */
     const char **kn;                  /* GPU: each kernel's name, from its text (nwc_kcanon), interned */
     void **kmod;                      /* GPU: each kernel's module (struct __mcuda_module *: the program in parts, compiled side by side) */
+    /* GPU, a cold build's first run overlapped with its precompile (jit.c ov_*): each kernel's part, each part's range of the
+       workers' sequence numbers and whether it is loaded; novq parts still pending (0: none), the precompile stamp to write */
+    int *ovk, *ovq, novq;
+    unsigned char *ovld;
+    char *ovst;
     void *arena;
     int ashared;                      /* GPU: arena is the shared one (jit.c sharena), not its own */
     gcfg *cfg;                        /* GPU: the schedule of each GEMM kernel */

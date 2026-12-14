@@ -271,6 +271,9 @@ static void pool_open(void)
     close(in[0]), close(out[1]);
     pool.wfd = in[1], pool.rfd = out[0], pool.seq0 = pool.nseq;
     fcntl(pool.wfd, F_SETFL, O_NONBLOCK);   /* (pool_pump writes what fits) */
+#ifdef F_SETPIPE_SZ
+    fcntl(pool.wfd, F_SETPIPE_SZ, 1 << 20);   /* (a step's records at once - ~1000 kernels - while nothing pumps: ov_) */
+#endif
     if (!pool.n) close(pool.wfd), close(pool.rfd);
     pool.own = own;
 }
@@ -315,6 +318,33 @@ static void cu_precompile_many(char *const *paths, struct __mcuda_module *const 
 static void cu_precompile(const char *path, struct __mcuda_module *m, int nkern)
 {
     cu_precompile_many((char *const[]){(char *)path}, (struct __mcuda_module *const[]){m}, 1, nkern);
+}
+
+/* A cold build's precompile not waited for (NWC_JIT_OVERLAP, own SASS): its kernels sent to the workers, each module's range
+   of sequence numbers in q (2 a module), and the first run launches each part's kernels once that part is made (ov_wait) -
+   the GPU runs the first parts while the workers make the rest (winding train cold: the SASS 10.3 s, the step 2.1 s;
+   megadv SSL: 9.8 s and 7.9 s, RTX 5060 Ti). 0: nothing was sent (all made, or no workers): nothing to wait for. */
+static int ov_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = !getenv("NWC_JIT_OVERLAP") || strcmp(getenv("NWC_JIT_OVERLAP"), "0");
+    return on && pool.n && pool.own;
+}
+static int cu_precompile_start(char *const *paths, struct __mcuda_module *const *mods, int nmod, int *q)
+{
+    int np = 0;
+    for (int i = 0; i < nmod; i++) {
+        q[2 * i] = q[2 * i + 1] = pool.nseq;
+        const int pend = __mcuda_precompile_pending(mods[i]);
+        if (!pend) continue;
+        const int nk = ptx_nkern(mods[i]->ptx);
+        for (int it = 0; it < nk; it++) pool_submit(it, nk, paths[i]);
+        q[2 * i + 1] = pool.nseq, np += pend < 0 ? nk : pend;
+    }
+    if (!np) return 0;
+    nwc_jt.npre++, nwc_jt.nprek += np;
+    pool_pump(0);
+    return 1;
 }
 
 /* generated CPU kernels take their math from this program through a table (emit.c) */
@@ -2311,9 +2341,15 @@ static void build(jprog *p)
             mkdir(st, 0755);
             snprintf(st, sizeof st, "%s/pre/%016llx", nwc_cache_dir(), (unsigned long long)h);
             if (!cached || getenv("NWC_PRECOMPILE_ALWAYS") || access(st, F_OK)) {
-                cu_precompile_many(paths, mods, np, p->nk);
-                FILE *sf = fopen(st, "w");
-                if (sf) fclose(sf);
+                int *q = !cached && ov_on() ? malloc(sizeof *q * 2 * (size_t)(np ? np : 1)) : nullptr;
+                if (q && cu_precompile_start(paths, mods, np, q))   /* (the stamp once the first run has them all: ov_end) */
+                    p->ovq = q, p->novq = np, p->ovst = strdup(st);
+                else {
+                    free(q);
+                    if (!p->novq) cu_precompile_many(paths, mods, np, p->nk);
+                    FILE *sf = fopen(st, "w");
+                    if (sf) fclose(sf);
+                }
             }
         }
         nwc_jit_log("build %d %.3f %.3f %.3f %.3f", p->nk, je1 - je0, je2 - je1, nwc_wall() - je2, je0 - jb0);
@@ -2325,6 +2361,10 @@ static void build(jprog *p)
         if (!pool.hold && !pool.own) pool_close();
         p->kmod = malloc(sizeof *p->kmod * (size_t)p->nk);
         for (int i = 0; i < p->nk; i++) p->kmod[i] = mods[kpart[home[i]]];
+        if (p->novq) {
+            p->ovk = malloc(sizeof *p->ovk * (size_t)p->nk), p->ovld = calloc((size_t)p->novq, 1);
+            for (int i = 0; i < p->nk; i++) p->ovk[i] = kpart[home[i]];
+        }
         free(mods), free(k0), free(kpart), free(home);
         if (p->arena_bytes && pool.n) {   /* (the workers' contexts take GPU memory - own SASS workers too, cold mednext ran out without this: closed when the arena needs it) */
             size_t fr = 0, tot = 0;
@@ -2879,6 +2919,8 @@ static void nancheck_slot(jprog *p, int i, void **B, int s, const char *what)
     }
 }
 
+static void ov_wait(jprog *p, int i);
+static void ov_end(jprog *p);
 static void enqueue_kernels(jprog *p, void **B)
 {
     prof_init();
@@ -2892,6 +2934,7 @@ static void enqueue_kernels(jprog *p, void **B)
         ck(cudaEventRecord(pgev[0], gstream), "event");
     }
     for (int i = 0; i < p->nk; i++) {
+        if (p->novq) ov_wait(p, i);
         if (nancheck() && i) {   /* (a strided conv's data gradient: its phases write one output, checked after the last) */
             const kern *k = &p->k[i - 1];
             int later = 0;
@@ -2955,6 +2998,7 @@ static void enqueue_kernels(jprog *p, void **B)
         }
     }
     free(seen);
+    if (p->novq) ov_end(p);
     if (p->nxf) nwc_plan_xfer(p, p->nk, B, gstream);   /* (the copy stream's transfers joined: NWC_MEM_OVERLAP) */
     if (nancheck() && p->nk) {
         const kern *k = &p->k[p->nk - 1];
@@ -3016,6 +3060,43 @@ static void gdt_take(void)
    GPU but 1.8 ms while kernels run, and a first run's launches loaded each kernel behind the ones before it (winding infer warm:
    423 kernels, 0.77 s; RTX 5060 Ti). NWC_PRELOAD=0: at the launches, as before. (weak: an mcc without it loads at the launches) */
 extern int __mcuda_load(struct __mcuda_module *m, const char *const *kernels, int n) __attribute__((weak));
+/* before kernel i's first launch, a build overlapped with its precompile (cu_precompile_start): its part made by the workers,
+   then loaded (as preload does) */
+static void ov_wait(jprog *p, int i)
+{
+    const int s = p->ovk[i];
+    if (pool.outn) pool_pump(0);   /* (records the pipe had no room for yet) */
+    if (p->ovld[s]) return;
+    const double t0 = nwc_wall();
+    while (!pool_done(p->ovq[2 * s], p->ovq[2 * s + 1])) pool_pump(1000);
+    if (__mcuda_load && (!getenv("NWC_PRELOAD") || strcmp(getenv("NWC_PRELOAD"), "0"))) {
+        const char **nm = malloc(sizeof *nm * 3 * (size_t)p->nk);
+        int n = 0;
+        for (int j = 0; j < p->nk; j++) {
+            if (p->ovk[j] != s) continue;
+            const glaunch *l = &p->plan[j];
+            if (l->pname) nm[n++] = l->pname;
+            nm[n++] = l->name;
+            if (l->fname) nm[n++] = l->fname;
+        }
+        __mcuda_load(p->kmod[i], nm, n);
+        free(nm);
+    }
+    p->ovld[s] = 1;
+    nwc_jt.pre += nwc_wall() - t0;
+}
+/* the first run enqueued: every part made (one a kernel did not use waited for too), the stamp written, nothing pending */
+static void ov_end(jprog *p)
+{
+    const double t0 = nwc_wall();
+    for (int s = 0; s < p->novq; s++)
+        while (!pool_done(p->ovq[2 * s], p->ovq[2 * s + 1])) pool_pump(1000);
+    FILE *sf = p->ovst ? fopen(p->ovst, "w") : nullptr;
+    if (sf) fclose(sf);
+    free(p->ovk), free(p->ovq), free(p->ovld), free(p->ovst);
+    p->ovk = p->ovq = nullptr, p->ovld = nullptr, p->ovst = nullptr, p->novq = 0;
+    nwc_jt.pre += nwc_wall() - t0;
+}
 static void preload(jprog *p)
 {
     static int off = -1;
@@ -3040,7 +3121,7 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
     prof_init();
     const double jf0 = nwc_wall();
     const int jfirst = !p->gruns;
-    if (jfirst) preload(p);
+    if (jfirst && !p->novq) preload(p);   /* (an overlapped build's: each part as it is made, ov_wait) */
     int reads = 0;
     for (int i = 0; i < p->nroot; i++) reads |= p->root[i].kind == 2;
     const int usable = graphs_on() && !prof && !reads && !p->nograph && p->gruns >= 1;
