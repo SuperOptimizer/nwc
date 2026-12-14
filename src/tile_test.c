@@ -111,6 +111,39 @@ static int test_tile_field(void)
 }
 NWC_TEST_F(tile_field, NWC_T_QUICK | NWC_T_PLAIN);   /* (the tiling's geometry and exactness, in f32) */
 
+/* the field analysis reused across calls (tile.c analyse): the same results as analysing each call, over nets that share a context
+   pointer and a run of shapes; the kinds alternate so a reuse across nets would show */
+static int test_tile_field_cache(void)
+{
+    const int64_t sh[4][3] = {{64, 64, 64}, {40, 48, 36}, {64, 64, 64}, {200, 72, 40}};
+    const char *pv = getenv("NWC_FIELD_CACHE");
+    char *keep = pv ? strdup(pv) : nullptr;
+    int bad = 0;
+    net_t n;
+    for (int rep = 0; rep < 2; rep++)
+        for (int kind = 0; kind < 4; kind++) {
+            make(&n, kind);
+            for (int s = 0; s < 4; s++) {
+                nt_vol_opts o[2];
+                for (int c = 0; c < 2; c++) {
+                    if (c) setenv("NWC_FIELD_CACHE", "0", 1);
+                    else unsetenv("NWC_FIELD_CACHE");
+                    o[c] = (nt_vol_opts){.cin = 1, .shape = {sh[s][0], sh[s][1], sh[s][2]}};
+                    if (nt_net_field(net, &n, &o[c])) return 1;
+                }
+                const int d = o[0].cout != o[1].cout || o[0].exact != o[1].exact || memcmp(o[0].halo_lo, o[1].halo_lo, sizeof o[0].halo_lo) ||
+                              memcmp(o[0].halo_hi, o[1].halo_hi, sizeof o[0].halo_hi) || memcmp(o[0].align, o[1].align, sizeof o[0].align) ||
+                              memcmp(o[0].scale_num, o[1].scale_num, sizeof o[0].scale_num) || memcmp(o[0].scale_den, o[1].scale_den, sizeof o[0].scale_den);
+                if (d) printf("  net %d shape %lldx%lldx%lld: the reused field differs\n", kind, (long long)sh[s][0], (long long)sh[s][1], (long long)sh[s][2]);
+                bad |= d;
+            }
+        }
+    if (keep) setenv("NWC_FIELD_CACHE", keep, 1), free(keep);
+    else unsetenv("NWC_FIELD_CACHE");
+    return bad;
+}
+NWC_TEST_F(tile_field_cache, NWC_T_QUICK | NWC_T_PLAIN);
+
 static int test_tile_infer(void)
 {
     if (env_backend() == BK_REF) return NWC_SKIP;
