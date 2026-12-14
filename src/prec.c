@@ -333,6 +333,10 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
                 const nt_node *x = t->in[0];
                 const int64_t fx = x->op == OP_QUANT && x->a[4] > 0 && !dropped(x, as) ? x->a[0] : 0;
                 int64_t wf = c == '4' ? NT_FMT_MX4 : c == '8' && (fx == NT_FMT_MX4 || fx == NT_FMT_MX8 || nwc_conv_fp8()) ? NT_FMT_MX8 : 0;
+                if (getenv("NWC_WGQ_WHY"))   /* (why a weight gradient is or is not on the block-scaled mma) */
+                    fprintf(stderr, "nwc wgq: site %lld '%c' x [%lld,%lld,%lld,%lld,%lld]%s fmt %lld -> %s\n", (long long)t->a[4], c, (long long)x->shape[0],
+                            (long long)x->shape[1], (long long)x->shape[2], (long long)x->shape[3], (long long)x->shape[4], x->op == OP_QUANT ? " quant" : "",
+                            (long long)fx, wf && nwc_wg_mx_ok(t) ? "wgq" : wf ? "bf16 (geometry)" : "bf16");
                 if (wf && !nwc_wg_mx_ok(t)) wf = 0;
                 const char *sr = getenv("NWC_ACT_SR");
                 seti(u, &t->a[6], wf);
