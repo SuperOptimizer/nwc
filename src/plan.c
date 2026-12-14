@@ -871,13 +871,13 @@ static void rewrite(pctx *c, sv *v)
    of 3 or more kernels across the peak: kept from a forward kernel for one far later, activation checkpointing's targets);
    working (read within 2 kernels of the peak). The persistent tensors by name (the optimiser's moments: ".m", ".v").
    The 12 largest stashed buffers with the net op that wrote them. Fragmentation: the arena less the live peak. */
-enum { MR_INPUT, MR_INT, MR_WS, MR_OPTOUT, MR_OUT, MR_GRAD, MR_STASH, MR_WORK, MR_N };
+enum { MR_INPUT, MR_INT, MR_WS, MR_OPTOUT, MR_OUT, MR_GRAD, MR_STASH, MR_WORK, MR_CMP, MR_N };
 static const char *const mr_name[MR_N] = {"inputs", "integer/index", "workspace", "optimiser results", "outputs",
-                                           "gradients+opt temps", "stashed for later", "working set"};
+                                           "gradients+opt temps", "stashed for later", "working set", "bf16 copies (compress)"};
 int nwc_mem_report(void)
 {
     static int on = -1;
-    if (on < 0) on = getenv("NWC_MEM_REPORT") && strcmp(getenv("NWC_MEM_REPORT"), "0");
+    if (on < 0) on = getenv("NWC_MEM_REPORT") ? atoi(getenv("NWC_MEM_REPORT")) : 0;   /* (2: every buffer live at the peak) */
     return on;
 }
 static const size_t *cmpsz_by;
@@ -913,6 +913,11 @@ static void mem_report(const pctx *c, const sv *v, const char *what, size_t aren
     int *st = malloc(((size_t)ns + 1) * sizeof *st), nst = 0;
     for (int s = 0; s < ns; s++) {
         if (!c->inarena[s]) continue;
+        if (v[s].mode == PM_CMP && tpk >= v[s].e0 + 1 && tpk < v[s].s1) {   /* (its bf16 copy held across the gap) */
+            by[MR_CMP] += (double)cmp_bytes(c, s), cnt[MR_CMP]++;
+            if (nwc_mem_report() > 1) fprintf(stderr, "nwc mem   copy %8.1f MB of %s\n", cmp_bytes(c, s) / 1e6, c->writer[s] >= 0 && p->k[c->writer[s]].lop ? p->k[c->writer[s]].lop : "?");
+            continue;
+        }
         const int live = (tpk >= v[s].s0 && tpk <= v[s].e0 + 1e-6) || (v[s].mode && tpk >= v[s].s1 && tpk <= v[s].e1 + 1e-6) || c->pinned[s];
         if (!live) continue;
         int r;
@@ -933,6 +938,9 @@ static void mem_report(const pctx *c, const sv *v, const char *what, size_t aren
             if (r == MR_STASH) st[nst++] = s;
         }
         by[r] += (double)c->bytes[s], cnt[r]++;
+        if (nwc_mem_report() > 1 && r != MR_STASH)
+            fprintf(stderr, "nwc mem   %s %8.1f MB b%d mode %d k%d %s\n", mr_name[r], c->bytes[s] / 1e6, s, v[s].mode, c->writer[s],
+                    c->writer[s] >= 0 && p->k[c->writer[s]].lop ? p->k[c->writer[s]].lop : "?");
     }
     double par = 0, state = 0;
     int npar = 0, nstate = 0;
