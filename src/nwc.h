@@ -125,6 +125,7 @@ int nwc_stored_fed(const nt_node *x, int grad);   /* (x itself stored counts) */
    operand */
 nt nwc_act_staged(nt x, int grad);
 int nwc_is_stored(const nt_node *x);   /* a stored OP_QUANT, not a staged one */
+int nwc_stage_reads(const nt_node *x);   /* reads of stored tensors per value of an expression staged (graph.c) */
 int nwc_conv_direct(const nt_node *conv);   /* an OP_CONV of a direct conv's shape (stride 1, ...) */
 /* softmax(q k^T / sqrt D + mask) v as one OP_ATTN node (q [.., Sq, D], k [.., Sk, D], v [.., Sk, Dv], batch axes broadcast;
    mask additive, broadcast to [.., Sq, Sk], or null; causal: key j <= query i; win > 0: |i - j| < win) */

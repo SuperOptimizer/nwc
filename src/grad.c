@@ -188,6 +188,19 @@ static void back(nt_node *t, nt g)
         break;
     }
     case OP_CONV:
+        /* an operand staged into the conv (nwc_act_staged) that its weight gradient would evaluate again, made of more than 8
+           reads a value (a U-Net's concat with its 2x linear upsample, lib/ops.c up2: 18; winding's 120-channel 24^3 operand, 6, stays), stored once instead, by its producer: staged, the
+           forward and the weight gradient each recomputed it (ufsm_tiny's training 27% slower than the matmul upsample's stored
+           concat; inference keeps it staged). NWC_STAGE_STORE=0: not */
+        if (y->gneed && x->op == OP_QUANT && x->a[1] && x->a[3] == 2 && nwc_stage_reads(x->in[0]) > 8) {
+            const char *ss = getenv("NWC_STAGE_STORE");
+            if (!(ss && !strcmp(ss, "0"))) x->a[3] = 0;
+            if (getenv("NWC_STAGE_STORE_VERBOSE")) {
+                char b1[96];
+                fprintf(stderr, "nwc: stage store: conv %lld->%lld, operand %s, %d reads a value\n", (long long)y->shape[1], (long long)y->shape[0],
+                        nwc_shape_str(x, b1, sizeof b1), nwc_stage_reads(x->in[0]));
+            }
+        }
         /* (once for both gradients; computed from stored ones, a direct conv's: rounded in the data gradient's staging, the
            weight gradient reads it unrounded) */
         nt gd = g;

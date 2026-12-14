@@ -558,6 +558,24 @@ nt nwc_act_staged(nt x, int grad)
     t->a[3] = 2;
     return t;
 }
+/* the reads of stored tensors (comparable in size to x) an expression staged into its consumer makes, per output value, counted
+   along every path (a 2x linear upsample, lib/ops.c up2, reads its input twice an axis: 8 for a 3D one) */
+static int reads_walk(const nt_node *t, int64_t big, int *budget)
+{
+    if (--*budget < 0) return 1 << 20;
+    if (nwc_numel(t) * 64 < big || t->op == OP_INPUT || t->op == OP_PARAM || t->op == OP_CONST) return 0;   /* (statistics, weights; an
+                                                                                                    upsample's input is 1/8 of it) */
+    if (nwc_is_stored(t)) return 1;
+    if (!((t->op >= OP_NEG && t->op <= OP_WHERE) || (t->op >= OP_RESHAPE && t->op <= OP_FLIP))) return 1;
+    int n = 0;
+    for (int k = 0; k < t->nin && n < 1 << 20; k++) n += reads_walk(t->in[k], big, budget);
+    return n;
+}
+int nwc_stage_reads(const nt_node *x)
+{
+    int budget = 4096;
+    return reads_walk(x, nwc_numel(x), &budget);
+}
 int nwc_stored_fed(const nt_node *x, int grad)
 {
     if (!nwc_act_out()) return 0;
