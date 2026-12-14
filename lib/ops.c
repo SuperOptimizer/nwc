@@ -225,37 +225,36 @@ static nt axslice(nt x, int a, int64_t lo, int64_t hi)
     return nt_slice(x, s, e);
 }
 /* 2x linear along axis a, align_corners 0: out[2j] = 3/4 x[j] + 1/4 x[j - 1], out[2j + 1] = 3/4 x[j] + 1/4 x[j + 1], the
-   neighbours clamped at the ends. Slices, pads and arithmetic only (the gradient too), so it is index arithmetic fused
-   into its consumer (a conv's staging, or the kernel writing a concat) instead of a matmul with a transpose either side.
-   NWC_UP_FUSE=1 only: on a 2-level U-Net (P 64-128, 16-32 channels) it measured even with the matmuls (+-5%, noisy). */
+   neighbours clamped at the ends. With u the nearest upsampling (u[z] = x[z / 2]): out[z] = wp[z] u[z - 1] + wn[z] u[z + 1],
+   the shifts zero-padded, wp = 1/4 (3/4) and wn = 3/4 (1/4) at an even (odd) z, 1 at the ends - two reads of x an axis, 8 for a 3D upsample, all
+   index arithmetic fused into its consumer (a conv's staging, the kernel writing a concat), not a matmul with a transpose either
+   side (n2i's decoder: ~100 ms a 128x512^2 tile at 1.4-7.7x their floors). (The first form, x and its shifts times
+   per-position weights then interleaved, read x 4 times an axis, 64 for 3D: 6.3x its floor.) NWC_UP_FUSE=1 (n2i sets it): not
+   the default, as the nets' precision table lines are keyed by graphs with the matmuls' sites (re-keying them all: a calibration) */
 static nt up2(nt x, int a)
 {
     const int r = nt_rank(x);
-    const int64_t n = nt_dim(x, a);
-    /* even: x[j] wl[j] + x[j - 1] / 4, odd: x[j] wr[j] + x[j + 1] / 4, the neighbours zero-padded shifts and the weights
-       wl = 3/4 (1 at j = 0), wr = 3/4 (1 at j = n - 1) from an arange: every node has one user, so neither this nor its
-       gradient (shifts of the incoming gradient times the same weights) gets a buffer */
-    int64_t z[NT_MAXDIM] = {0}, one[NT_MAXDIM] = {0}, bs[NT_MAXDIM];
-    for (int i = 0; i < r; i++) bs[i] = i == a ? n : 1;
-    one[a] = 1;
-    nt j = nt_reshape(nt_arange(n), r, bs);
-    nt wl = nt_adds(nt_muls(nt_cast(nt_lt(j, nt_full(NT_I32, 0, nullptr, 1)), NT_F32), 0.25), 0.75);
-    nt wr = nt_adds(nt_muls(nt_cast(nt_gt(j, nt_full(NT_I32, 0, nullptr, (double)(n - 2))), NT_F32), 0.25), 0.75);
-    nt ev = nt_mul(x, wl), od = nt_mul(x, wr);
-    if (n > 1) {
-        ev = nt_add(ev, nt_muls(nt_pad(axslice(x, a, 0, n - 1), one, z), 0.25));
-        od = nt_add(od, nt_muls(nt_pad(axslice(x, a, 1, n), z, one), 0.25));
-    }
-    int64_t sh[NT_MAXDIM], o[NT_MAXDIM];
-    for (int i = 0; i < r; i++) one[i] = 0;
+    const int64_t n = nt_dim(x, a), m = 2 * n;
+    int64_t sh[NT_MAXDIM], ex[NT_MAXDIM], o[NT_MAXDIM], ws[NT_MAXDIM];
     for (int i = 0, j = 0; i < r; i++) {
-        o[i] = nt_dim(x, i) * (i == a ? 2 : 1);
-        sh[j++] = nt_dim(x, i);
-        if (i == a) sh[j++] = 1;
+        sh[j] = ex[j] = nt_dim(x, i), j++;
+        if (i == a) sh[j] = 1, ex[j] = 2, j++;
+        o[i] = nt_dim(x, i) * (i == a ? 2 : 1), ws[i] = i == a ? m : 1;
     }
-    one[a + 1] = 1;
-    nt s = nt_add(nt_pad(nt_reshape(ev, r + 1, sh), z, one), nt_pad(nt_reshape(od, r + 1, sh), one, z));
-    return nt_reshape(s, r, o);
+    nt u = nt_reshape(nt_expand(nt_reshape(x, r + 1, sh), r + 1, ex), r, o);
+    if (n == 1) return u;
+    /* (the shifts zero-padded, one read each, the ends' weights 1: out[0] = u[1], out[m - 1] = u[m - 2]; a concat of the edge
+       slice, evaluated branch free, read both pieces) */
+    int64_t z0[NT_MAXDIM] = {0}, z1[NT_MAXDIM] = {0};
+    z1[a] = 1;
+    nt p = nt_pad(axslice(u, a, 0, m - 1), z1, z0), q = nt_pad(axslice(u, a, 1, m), z0, z1);
+    float *w = malloc(sizeof *w * (size_t)(2 * m));
+    if (!w) nwc_fail("out of memory");
+    for (int64_t z = 0; z < m; z++) w[z] = z & 1 ? 0.75f : 0.25f, w[m + z] = z & 1 ? 0.25f : 0.75f;
+    w[m - 1] = 1.0f, w[m] = 1.0f;
+    nt wp = nt_input(NT_F32, r, ws, w), wn = nt_input(NT_F32, r, ws, w + m);
+    free(w);
+    return nt_add(nt_mul(p, wp), nt_mul(q, wn));
 }
 nt nt_upsample_linear(nt x, const int64_t *size, int align_corners)
 {
