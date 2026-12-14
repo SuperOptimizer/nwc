@@ -258,7 +258,7 @@ static int test_store_bf16(void)
         const double sc = t == 0 ? 2 : t == 3 ? 1e-3 : t == 4 ? 0.25 : 1 / sqrt(27.0 * (t == 1 ? Ci : C1));
         for (int64_t i = 0; i < m; i++) h = nwc_hash(h, (uint64_t)i), in[t][i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * sc);
     }
-    setenv("NWC_GEMM", "bf16", 1);
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_DCONV_ANY", "1", 1);   /* (the direct convs: an output its epilogue stores bf16) */
     int bad = 0, nst = 0;
     for (int on = 0; on < 2; on++) {
         if (on) setenv("NWC_STORE_BF16", "0.000001", 1);
@@ -282,7 +282,7 @@ static int test_store_bf16(void)
         nt_free_all();
         unsetenv("NWC_STORE_BF16");
     }
-    unsetenv("NWC_GEMM");
+    unsetenv("NWC_GEMM"), unsetenv("NWC_DCONV_ANY");
     nwc_set_backend(BK_CPU);
     double mx = 0, e = 0;
     for (int64_t i = 0; i < tot; i++) mx = fmax(mx, fabs(o[0][i])), e = fmax(e, fabs((double)o[1][i] - o[0][i]));

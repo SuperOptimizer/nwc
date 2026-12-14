@@ -1170,6 +1170,8 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
             }
         L->epi = nullptr;
     }
+    /* (an output buffer stored bf16, NWC_STORE_BF16: the epilogue rounds its stores, as a stored format's) */
+    if (!wg && !k->qo && (int)p->slot[k->out].dt == ST_BF16) k->qo = ST_BF16;
     if (Q) {   /* the roofline's multiply-adds: the strided conv's own (not the space-to-depth's zero taps) */
         k->s2d = 1;
         k->tmacs = (double)dc[1] * (double)nwc_numel(wg ? t : t->in[1]) * (double)(dc[7] * dc[8] * dc[9]);
@@ -4371,17 +4373,22 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     /* a training step's large buffers stored bf16 (NWC_STORE_BF16=MB: those of MB or more): an elementwise node's (a norm's centred
        and scaled volumes, the residual stream, the gradients through an activation: f32 1.8 GB each in megadv M3's 192^3
        encoder, five of them live at once in its backward) or a GEMM's output, when every reader decodes its loads (store_reader:
-       maps, reductions, QST stores, GEMMs, the convs' operands, through views). Rounds them, a numerics change: off by default.
+       maps, reductions, QST stores, GEMMs, the convs' operands, through views), or a direct conv's output (its epilogue rounds
+       the stores, kern qo; NWC_STORE_BF16_CONV=0: not). Rounds them, a numerics change: off by default.
        NWC_STORE_BF16_WIDE=0: the first rule (elementwise producers, not channels-last, read by maps, reductions and QSTs only) */
     nwc_store_bf16_last = 0;
     {
         const char *sb = getenv("NWC_STORE_BF16"), *sw = getenv("NWC_STORE_BF16_WIDE");
         const double mb = sb ? atof(sb) * 1e6 : 0;
-        const int wide = !(sw && !strcmp(sw, "0"));
+        const char *sc = getenv("NWC_STORE_BF16_CONV");
+        const int wide = !(sw && !strcmp(sw, "0")), sbc = !(sc && !strcmp(sc, "0"));
         for (int i = 0; mb > 0 && backend == BK_GPU && i < n; i++) {
             nt_node *t = L.g.list[i];
             const int s = L.slot[i];
-            const int prod = (t->op >= OP_NEG && t->op <= OP_WHERE && !is_kernel_op(t)) || (wide && t->op == OP_MATMUL && !mm_tiny(t) && !t->a[0]);
+            const char *gm = getenv("NWC_GEMM");
+            const int cv = wide && sbc && gm && !strcmp(gm, "bf16") && dconv_fwd(&L, t) && !conv_fma(&L, t) && !t->smask && s >= 0 &&
+                           p->slot[s].cl >= t->shape[1];   /* (a direct conv's epilogue: kern qo, a channels-last buffer) */
+            const int prod = (t->op >= OP_NEG && t->op <= OP_WHERE && !is_kernel_op(t)) || (wide && t->op == OP_MATMUL && !mm_tiny(t) && !t->a[0]) || cv;
             if (s < 0 || is_leaf(t) || t->op == OP_QUANT || !prod || p->slot[s].kind != SB_TEMP || (p->slot[s].cl && !wide) || p->slot[s].dt != NT_F32 ||
                 t->dt != NT_F32 || t->rank < (wide ? 2 : 4) || (double)nwc_numel(t) * 4 < mb || L.ep[i] || L.absorb[i] || L.stat_of[i] >= 0 || L.vst_of[i] >= 0 ||
                 L.m2_of[i] >= 0 || L.qsum[i] >= 0 || (L.gp && L.gp[i]) || (L.gs && L.gs[i]) || (L.bfm && L.bfm[i]) || (L.fq && L.fq[i]) || (L.sq && L.sq[i]))
