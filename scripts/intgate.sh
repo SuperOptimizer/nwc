@@ -126,7 +126,8 @@ warmrelease() {   # NAME: into the warm pool, with a reaper that terminates it u
     # (the reaper takes only its own release - a token in the file: an earlier release's reaper does not end a later one early)
     tk=$(date +%s)-$$-$g
     mkdir -p "$PODS/warm" && echo "$tk" > "$PODS/warm/$1" && : > "$RT/released-$1" || return 1
-    setsid sh -c "sleep $WARMS; [ \"\$(cat '$PODS/warm/$1' 2>/dev/null)\" = '$tk' ] && mv '$PODS/warm/$1' '$PODS/warm/.reaped-$1' 2>/dev/null && sh '$PODS/terminate.sh' '$1' > /dev/null 2>&1" > /dev/null 2>&1 < /dev/null &
+    # (fds 3-9 closed: the reaper outlives the gate, and an inherited runner.lock (gateq's fd 9) stalls the queue till it ends)
+    setsid sh -c "sleep $WARMS; [ \"\$(cat '$PODS/warm/$1' 2>/dev/null)\" = '$tk' ] && mv '$PODS/warm/$1' '$PODS/warm/.reaped-$1' 2>/dev/null && sh '$PODS/terminate.sh' '$1' > /dev/null 2>&1" > /dev/null 2>&1 < /dev/null 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- &
     echo "intgate: pod $1 to the warm pool for the next gate ($WARMS s; $g gates, $fr GB free)"
 }
 collect1() {   # HOST: a remote host's new kernels - a pod's to HF, from the pod - into $WORK/cache, once (at the gate's end, or
