@@ -188,6 +188,8 @@ fixvram() {
 
 case $JOB in
 mode:*)
+    # (a suite of tests at once, -j 8: its GPU shared - libcuda, as nwc's own rule gives it, in an nvrm gate (-V) too)
+    [ "${GATE_NVRM:-0}" = 1 ] && export MCUDA_DRIVER=libcuda
     m=${JOB#mode:} np=0
     # (fp8 and mx4 leave out the plain tests when the gate runs def, PLAINDONE: they run the same there; NWC_T_PLAIN)
     case $m in fp8|mx4) [ "${PLAINDONE:-0}" = 1 ] && np=1 ;; esac
