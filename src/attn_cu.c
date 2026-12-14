@@ -1265,10 +1265,8 @@ static void emit_fwd8b(sbuf *b, const jprog *p, int ki, const aplan *c)
     sb(b, "        const uint32_t ka = rb_ + (uint32_t)sl_ * %zuu, va = ka + %zuu;\n", SB, sv);
     sb(b, "        const uint8_t *const ksc = qs + %zu + (size_t)sl_ * %zu, *const vsc = qs + %zu + (size_t)sl_ * %zu;\n        if (++sl_ == %d) sl_ = 0;\n", QB + sk, SB,
        QB + svs, SB, NS);
-    const int xp = getenv("NWC_ATTN_XP") ? atoi(getenv("NWC_ATTN_XP")) : 0;   /* (TEMP dev ablations) */
     for (int n = 0; n < 8; n++) sb(b, "        float s%d_0 = 0.f, s%d_1 = 0.f, s%d_2 = 0.f, s%d_3 = 0.f;\n", n, n, n, n);
-    if (xp & 8) for (int n = 0; n < 8; n++) sb(b, "        s%d_0 = (float)(qf0_0 & %d) + ksc[%d], s%d_2 = (float)(qf1_1 & %d);\n", n, n + 1, n, n, n + 2);
-    for (int kc = 0; kc < KC && !(xp & 8); kc++)
+    for (int kc = 0; kc < KC; kc++)
         for (int n = 0; n < 8; n += 2) {
             sb(b, "        { uint32_t b0, b1 = 0u, b2, b3 = 0u;\n");
             sb(b, "          const uint32_t kb0 = ksc[(%d + g) * %d + %d], kb1 = ksc[(%d + g) * %d + %d];\n", n * 8, KC, kc, n * 8 + 8, KC, kc);
@@ -1296,7 +1294,6 @@ static void emit_fwd8b(sbuf *b, const jprog *p, int ki, const aplan *c)
             sb(b, "                } else x = -1e30f;\n                s%d_%d = x;\n            }\n", n, e);
         }
     sb(b, "        }\n");
-    if (xp & 2) sb(b, "        const float c0 = 1.f, c1 = 1.f; l0 += s0_0, l1 += s1_0;\n"); else {
     sb(b, "        float x0 = s0_0, x1 = s0_2;\n");
     for (int n = 0; n < 8; n++) sb(b, "        x0 = fmaxf(x0, fmaxf(s%d_0, s%d_1)), x1 = fmaxf(x1, fmaxf(s%d_2, s%d_3));\n", n, n, n, n);
     sb(b, "        x0 = fmaxf(x0, __shfl_xor_sync(0xffffffffu, x0, 1)), x1 = fmaxf(x1, __shfl_xor_sync(0xffffffffu, x1, 1));\n");
@@ -1307,10 +1304,9 @@ static void emit_fwd8b(sbuf *b, const jprog *p, int ki, const aplan *c)
     sb(b, "        const float c0 = fa_ex2(fmaf(m0, %af, -z0)), c1 = fa_ex2(fmaf(m1, %af, -z1)), y0 = z0 - 8.f, y1 = z1 - 8.f;\n", sc2, sc2);
     sb(b, "        m0 = x0, m1 = x1, l0 *= c0, l1 *= c1;\n");
     for (int n = 0; n < 8; n++) {
-        sb(b, xp & 1 ? "        s%d_0 = (fmaf(s%d_0, %af, -y0)), s%d_1 = (fmaf(s%d_1, %af, -y0)), s%d_2 = (fmaf(s%d_2, %af, -y1)), s%d_3 = (fmaf(s%d_3, %af, -y1));\n" : "        s%d_0 = fa_ex2(fmaf(s%d_0, %af, -y0)), s%d_1 = fa_ex2(fmaf(s%d_1, %af, -y0)), s%d_2 = fa_ex2(fmaf(s%d_2, %af, -y1)), s%d_3 = fa_ex2(fmaf(s%d_3, %af, -y1));\n",
+        sb(b, "        s%d_0 = fa_ex2(fmaf(s%d_0, %af, -y0)), s%d_1 = fa_ex2(fmaf(s%d_1, %af, -y0)), s%d_2 = fa_ex2(fmaf(s%d_2, %af, -y1)), s%d_3 = fa_ex2(fmaf(s%d_3, %af, -y1));\n",
            n, n, sc2, n, n, sc2, n, n, sc2, n, n, sc2);
         sb(b, "        l0 += s%d_0 + s%d_1, l1 += s%d_2 + s%d_3;\n", n, n, n, n);
-    }
     }
     for (int n = 0; n < NO; n++) sb(b, "        o%d_0 *= c0, o%d_1 *= c0, o%d_2 *= c1, o%d_3 *= c1;\n", n, n, n, n);
     for (int kk = 0; kk < 2; kk++) {
@@ -1319,7 +1315,6 @@ static void emit_fwd8b(sbuf *b, const jprog *p, int ki, const aplan *c)
         sb(b, "          const uint32_t pa1 = fa_e4(s%d_2, s%d_3) | fa_e4(s%d_2, s%d_3) << 16;\n", a, a, a + 1, a + 1);
         sb(b, "          const uint32_t pa2 = fa_e4(s%d_0, s%d_1) | fa_e4(s%d_0, s%d_1) << 16;\n", a + 2, a + 2, a + 3, a + 3);
         sb(b, "          const uint32_t pa3 = fa_e4(s%d_2, s%d_3) | fa_e4(s%d_2, s%d_3) << 16;\n", a + 2, a + 2, a + 3, a + 3);
-        if (xp & 4) { for (int n = 0; n < NO; n++) sb(b, "          o%d_0 += __uint_as_float(pa%d ^ pa%d) + vsc[%d];\n", n, n % 4, (n + 1) % 4, n); sb(b, "        }\n"); continue; }
         for (int n = 0; n < NO; n += 2) {
             sb(b, "          { uint32_t b0, b1, b2, b3;\n");
             sb(b, "            const uint32_t vb0 = vsc[(%d + g) * 2 + %d], vb1 = vsc[(%d + g) * 2 + %d];\n", n * 8, kk, n * 8 + 8, kk);
