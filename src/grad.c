@@ -105,6 +105,21 @@ static int dg_cat(const nt_node *t, nt_node *x, nt_node **p, int *np, int64_t *l
     return *hi - *lo < x->shape[1];
 }
 
+/* dg_cat's parts each a data gradient of their own (above): NWC_DG_SPLIT=1 always, 0 never; unset when the parts' f32
+   gradient is 1 GB or more (memory-bound steps: a second read of the output gradient for the bytes of the parts' gradients) */
+static int dg_parts(const nt_node *t, nt_node *x, nt_node **p, int *np, int64_t *lo, int64_t *hi)
+{
+    if (t->cv[9] != 1 || x->rank < 3) return 0;
+    *np = 0, *lo = x->shape[1], *hi = 0;
+    return cat_parts(x, p, 8, np, lo, hi) && *np;
+}
+static int dg_split(const nt_node *x, int64_t lo, int64_t hi)
+{
+    const char *e = getenv("NWC_DG_SPLIT");
+    if (e && *e) return strcmp(e, "0") != 0;
+    return (double)nwc_numel(x) / (double)x->shape[1] * (double)(hi - lo) * 4 >= 1e9;
+}
+
 static void back(nt_node *t, nt g)
 {
     nt_node *x = t->nin ? t->in[0] : nullptr, *y = t->nin > 1 ? t->in[1] : nullptr;
@@ -219,7 +234,19 @@ static void back(nt_node *t, nt g)
         nt_node *cp[8];
         int ncp = 0;
         int64_t clo = 0, chi = 0;
-        if (x->gneed && dg_cat(t, x, cp, &ncp, &clo, &chi)) {
+        if (x->gneed && dg_parts(t, x, cp, &ncp, &clo, &chi) && ncp > 1 && dg_split(x, clo, chi)) {
+            /* a data gradient per concat part: each its own buffer, freed when its part's backward is done. One buffer for
+               every part kept the decoder's part alive with the skip's to the encoder's backward: megadv M3's 192^3 concat,
+               [2,64,192^3] f32 3.6 GB held from the decoder's backward to the encoder's (the same sums, exact) */
+            for (int i = 0; i < ncp; i++) {
+                int64_t a[NT_MAXDIM] = {0}, b[NT_MAXDIM];
+                for (int d = 0; d < y->rank; d++) b[d] = y->shape[d];
+                a[1] = cp[i]->a[1], b[1] = a[1] + cp[i]->in[0]->shape[1];
+                nt d = nwc_conv_bwd_data(t, gd, nt_slice(y, a, b));
+                if (!nwc_is_stored(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
+                acc(cp[i]->in[0], d);
+            }
+        } else if (x->gneed && dg_cat(t, x, cp, &ncp, &clo, &chi)) {
             int64_t a[NT_MAXDIM] = {0}, b[NT_MAXDIM];
             for (int d = 0; d < y->rank; d++) b[d] = y->shape[d];
             a[1] = clo, b[1] = chi;
