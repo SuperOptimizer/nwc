@@ -74,6 +74,7 @@ done
 shift $((OPTIND - 1))
 [ -n "$SHA" ] && [ $# -gt 0 ] || usage
 HOSTS=$*
+TS=$(date +%s)   # (the gate's start: renting and booting pods comes before T0 - the wall split in the summary)
 [ -z "$PREV" ] && [ -f "$WARM.times" ] && PREV=$WARM.times
 
 # ---- pod:auto[=GPU_TYPE]: a pod rented for this gate alone (PODS: deploy.sh, status.sh, spend.sh, terminate.sh) ----
@@ -85,7 +86,7 @@ HOSTS=$*
 # goes without. The usual gate: `pod:auto pod:auto cpu` (two pods, the CPU jobs here). GPU_TYPE: a RunPod GPU type id (default: the cheapest that passes the suite with
 # 16 GB or more, the RTX PRO 4000, then the 4500).
 AUTOTYPES="NVIDIA RTX PRO 4000 Blackwell|0.60
-NVIDIA RTX PRO 4500 Blackwell|0.75" AUTOPODS= PODRATES=
+NVIDIA RTX PRO 4500 Blackwell|0.75" AUTOPODS= PODRATES= PODBOOT=
 # (a pod backend's own types, PODS/autotypes, "TYPE|MAX $/h" a line: the vast one's is "auto|0.40", its cheapest offer under that)
 [ -s "$PODS/autotypes" ] && AUTOTYPES=$(cat "$PODS/autotypes")
 podsdown() {
@@ -148,15 +149,21 @@ rent() {   # NAME TYPE RATE: rent one pod when the spend allows
     sp=$(sh "$PODS/spend.sh" "$3" gate "$1" 2>&1) || { echo "intgate: renting $2 (\$$3/h): no: $(echo "$sp" | tail -1)"; return 1; }
     # (listed before it is deployed: a gate stopped while deploy.sh waits for ssh - the queue's TERM reaches both - left its
     # two pods up, unused, $1.14/h, and holding the gate budget, 2026-12-11; terminate.sh of a pod not there is harmless)
-    AUTOPODS="$AUTOPODS $1"
+    AUTOPODS="$AUTOPODS $1" ra=$(date +%s)
     # (deploy.sh waits for ssh, and terminates a pod that exits or has none in 2 min)
     # (VAST_RAM_GB 64: acc:winding-untuned plans at NWC_VRAM 7936M with ~47 GB of pinned host memory (cudaMallocHost);
     # a 30 GB pod - machine 148455 - aborted it, exit 134, in c1b271e0's and 039f9e24's gates, 2026-12-11)
-    VAST_RAM_GB=${VAST_RAM_GB:-64} VAST_MAXDPH=$3 VAST_JOB=${VAST_JOB:-gate} sh "$PODS/deploy.sh" "$1" "$2" > /dev/null 2>&1 || {
+    VAST_RAM_GB=${VAST_RAM_GB:-64} VAST_MAXDPH=$3 VAST_JOB=${VAST_JOB:-gate} sh "$PODS/deploy.sh" "$1" "$2" > "$PODS/$1.deploy" 2>&1 || {
         # (off the list once gone: a failed name left in it waited 10 min in podup, and voided the pods-alone check)
         sh "$PODS/terminate.sh" "$1" > /dev/null 2>&1; AUTOPODS=$(echo $AUTOPODS | tr ' ' '\n' | grep -vx "$1" | tr '\n' ' ')
-        echo "intgate: no $2 to rent, or it did not come up"; return 1; }
+        # (its reason shown: "no auto to rent" alone hid a \$3/TB bandwidth filter that left out every 5060 Ti, 2026-12-14)
+        echo "intgate: no $2 to rent, or it did not come up: $(grep -iv key "$PODS/$1.deploy" 2>/dev/null | grep -v '^$' | tail -1)"
+        rm -f "$PODS/$1.deploy"; return 1; }
+    rm -f "$PODS/$1.deploy"
     PODRATES="$PODRATES $1|$3|$(date +%s)"   # (RunPod's create.json has no rate: the asked one, from now; WORK is not set yet)
+    # (rent asked at ra, instance created at create.json's t, ssh up now: the summary's rent wait and boot)
+    ct=$(sed -n 's/.*"t": *\([0-9]*\).*/\1/p' "$PODS/$1/create.json" 2>/dev/null)
+    PODBOOT="$PODBOOT $1|$ra|${ct:-$ra}|$(date +%s)"
     echo "intgate: rented $2 as $1 (\$$3/h)"
 }
 case " $HOSTS " in *" pod:auto"*)
@@ -731,6 +738,14 @@ for n in $AUTOPODS; do podusage1 "$n"; done
     # never passes it)
     fails=$(awk -F'|' '$3 != "OK" && $3 != "KNOWN" && !($1 == "prep" && $3 == "GONE")' "$WORK/results" | wc -l)
     echo
+    # (where the gate's wall went: renting and booting pods (before T0), prep until the first job, jobs from the first
+    # start to the last end, and the tail to here - a gate is billed on every pod for all of it)
+    echo "$PODBOOT" | tr ' ' '\n' | awk -F'|' 'NF == 4 { printf "pod %-14s rent wait %4d s, boot %4d s\n", $1, $3 - $2, $4 - $3 }'
+    awk -F'|' -v TS="$TS" -v T0="$T0" -v now="$(date +%s)" 'FNR == NR { if ($1 != "prep") j[$1] = 1; next }
+        ($1 in j) && $3 ~ /^[0-9]+$/ { if ($2 != "cpu" && (!f || $3 < f)) f = $3; if (!c || $3 < c) c = $3; if ($4 > l) l = $4 }
+        END { if (!f) f = c; if (!f) { f = now; l = now }   # (the first GPU job: the cpu host starts at once)
+              printf "wall split: rent+boot %d s, prep to the first GPU job %d s, jobs %d s, tail %d s\n", T0 - TS, f - T0, l - f, now - l }' \
+        "$WORK/results" "$TL"
     echo "wall $((T1 - T0)) s ($(( (T1 - T0 + 30) / 60 )) min), $(awk -F'|' '{ s += $4 } END { print s + 0 }' "$WORK/results") s of jobs; $fails failed$(k=$(grep -c '|KNOWN|' "$WORK/results"); [ "$k" = 0 ] || echo " ($k more known failures)"), $left not run: $( [ "$fails" = 0 ] && [ "$left" = 0 ] && echo PASS || echo FAIL)"
 } > "$WORK/summary.txt"
 cat "$WORK/summary.txt"
