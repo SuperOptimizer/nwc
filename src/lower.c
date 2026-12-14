@@ -1217,7 +1217,11 @@ static void dconv_kernel(lw *L, nt_node *t, nt_node *sy)
         /* x' materialized first (its expression in the weight gradient's staging, 50 integer operations an element, ran 2x
            slower than the copy and a plain staging), W' into a buffer of its own */
         const int64_t xshape[5] = {dc[1], dc[2], dc[4], dc[5], dc[6]};
-        const int xq = new_slot(p, NT_F32, xshape[0] * xshape[1] * xshape[2] * xshape[3] * xshape[4]);
+        /* (bf16 when the weight gradient runs the bf16 mma, which rounds it so when staging: megadv M3's 32 -> 64 stride-2
+           conv at 192^3, x' [2,256,97^3] 1.87 GB f32 at the step's live peak. NWC_S2D_BF16=0: f32) */
+        const char *gm = getenv("NWC_GEMM"), *sb16 = getenv("NWC_S2D_BF16");
+        const int xbf = !(sb16 && !strcmp(sb16, "0")) && gm && !strcmp(gm, "bf16") && !conv_fma(L, t) && L->p->backend == BK_GPU;
+        const int xq = new_slot(p, xbf ? (nt_dtype)ST_BF16 : NT_F32, xshape[0] * xshape[1] * xshape[2] * xshape[3] * xshape[4]);
         const int ws = new_slot(p, NT_F32, dc[3] * dc[2] * dc[10] * dc[11] * dc[12]);
         kern *m = L->k;
         m->out = xq, m->kind = K_MAP, m->rank = 5;
