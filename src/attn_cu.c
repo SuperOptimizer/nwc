@@ -115,14 +115,17 @@ static size_t f8_rec(const aplan *c, int sm, size_t *ok, size_t *ov, size_t *ovs
 static size_t f8_slot(const aplan *c) { return f8_rec(c, 1, nullptr, nullptr, nullptr); }
 static size_t f8_qbytes(const aplan *c) { return r16((size_t)c->QT * c->KB) + r16((size_t)c->QT * c->KC); }
 
-/* 0 none, 1 q, 2 atomic, 3 fixed (v3). NWC_ATTN_FA2 unset: by the keys - v3 from 1536 of them, q below. Train step of the
+/* 0 none, 1 q, 2 atomic, 3 fixed (v3). NWC_ATTN_FA2 unset: by the keys - v3 past 3072 of them, q up to. The backward alone, d48,
+   q / v3 ms, RTX 5090: S1733 B40 0.558 / 0.811, S2048 B40 0.759 / 1.035, S3072 B30 1.314 / 1.562, S4096 B20 3.68 / 1.55,
+   S6144 B20 3.50 / 3.12; RTX 5060 Ti: 2.86 / 3.43, 3.70 / 4.38, 6.48 / 6.28, 7.17 / 7.01, 16.5 / 14.2 (coord jobs 333, 334;
+   was v3 from 1536 keys, before the forward and the v3 pre-pass changed). Older, train step of the
    attention alone, d48, RTX 5060 Ti, v3 / q ms: S256 BH3072 23.6 / 15.4, S384 BH2048 25.6 / 19.9, S1024 BH256 11.7 / 10.7,
    S2048 BH64 8.49 / 9.07, S4096 BH16 7.00 / 8.25, winding's S13829 BH10 42.1 / 53.4 (forlindesk2 /data/ovs/ab3.log). (v3's
    NaN in vwt's train under NWC_ACT=fp8 was the redfuse read-before-write, fixed in a414cbf, not v3's) */
 static int attn_bmode(int64_t Sk)
 {
     const char *e = getenv("NWC_ATTN_FA2");
-    if (!e || !*e) return Sk >= 1536 ? 3 : 1;
+    if (!e || !*e) return Sk > 3072 ? 3 : 1;
     return !strcmp(e, "q") ? 1 : !strcmp(e, "1") ? 3 : !strcmp(e, "0") ? 0 : !strcmp(e, "atomic") ? 2 : 1;
 }
 #define ATTN_NKB(c) (((c).Sk + 127) / 128 * 128 / (c).BK)
