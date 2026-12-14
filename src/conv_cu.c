@@ -359,10 +359,12 @@ static void plan(const kern *k, dplan *c)
         /* (a few output channels, as a 3-class head's 32 -> 3: all 32 input channels a block, x staged once) */
         if (c->Co <= 16 && c->Ci > 16 && c->Ci <= 32) c->NT = 4;   /* (2.11 -> 1.76 ms at 128^3, mx4 x) */
         /* (a space-to-depth's 2^3: 4 warps a block of 4 n tiles each, too few to hide the staging; two sets of 2 n tiles on the
-           same staged tile. NWC_WG_WS: the sets, experiment) */
+           same staged tile. megadv M3 on the RTX 5060 Ti: 256 x 64 at 96^3 23.5 -> 8.1 ms, 512 x 128 at 48^3 11.7 -> 4.4, 1024 x
+           256 at 24^3 5.3 -> 2.6, the step 4163 -> 4104 ms; 4 sets 8.5 / 4.4 / 2.2. NWC_WG_WS: the sets, 1 off) */
         const char *wse = getenv("NWC_WG_WS");
+        const int ws0 = wse ? atoi(wse) : 2;
         c->WS = 1;
-        if (wse && atoi(wse) > 1 && KD * KH <= 4 && c->NT % atoi(wse) == 0) c->WS = atoi(wse), c->NT /= c->WS;
+        if (ws0 > 1 && KD * KH <= 4 && c->NT % ws0 == 0) c->WS = ws0, c->NT /= c->WS;
         if (dv[0]) c->TZ = dv[0];
         if (dv[1]) c->MT = dv[1];
         if (dv[2]) c->NT = dv[2];
@@ -3850,7 +3852,7 @@ int nwc_conv_params(const kern *k, int vals[NWC_DV][8])
        16 / 32, [5] warps, [6] BM, [1] warps along m, [4] blocks an SM, [7] the staging batch) */
     static const int fb[NWC_DV][8] = {{2, 4, 8}, {1, 2, 4}, {16, 32, 64}, {1, 2}, {1, 2}, {4, 8}, {16, 32, 48, 64}, {2, 4, 8, 16}, {1, 2}};
     static const int ff[NWC_DV][8] = {{0}, {0}, {4, 8, 16}, {0}, {1, 2}};
-    static const int wb[NWC_DV][8] = {{1, 2, 4, 8}, {1, 2, 4}, {1, 2, 4}, {1, 2}, {1, 2, 3}, {1, 2, 4, 8}, {0}, {1, 2, 4, 8}};
+    static const int wb[NWC_DV][8] = {{1, 2, 4, 8}, {1, 2, 4}, {1, 2, 4}, {1, 2}, {1, 2, 3}, {1, 2, 4, 8}, {1, 2, 4}, {1, 2, 4, 8}};
     static const int wf[NWC_DV][8] = {{1, 2, 4}, {16, 32}, {16, 32}, {1, 2}, {1, 2}, {1, 2, 4, 8}, {0}, {1, 2, 4, 8}};
     memcpy(vals, c.wg ? (c.bf ? wb : wf) : c.bf ? fb : ff, sizeof(int[NWC_DV][8]));
     kern t = *k;
