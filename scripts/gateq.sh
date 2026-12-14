@@ -251,7 +251,10 @@ gate() {   # ID...: gate them as one, bisecting a failure
         # dinovol_vit's 24 GB train); a gate of a few jobs (-j: a bisection's halves) one. scripts/intgate.sh rents them,
         # waits up to 30 min for one, and then borrows gpu0 once)
         case " $a " in *" -j "*) np=1 ;; esac
-        h=pod:auto=big; np=$((np - 1))
+        # (the big pod - a 5090 or PRO 6000, for dinovol_vit's 24 GB smoke alone - only with GATEQ/bigpod: without it that job
+        # is skipped and listed, as CLAUDE.md has it, and every pod is a cheap 16 GB card. A PRO 6000 at $0.64/h sat at 0%
+        # most of a gate for one 17 s smoke, 2026-12-13; no 24 GB card fits a 24 GB job)
+        h=pod:auto; [ -s "$Q/bigpod" ] && h=pod:auto=big; np=$((np - 1))
         case " $a " in *" -j "*) h=pod:auto ;; esac
         while [ "$np" -gt 0 ]; do h="$h pod:auto" np=$((np - 1)); done
         # (and this machine's cpu host, CPU only, for the cpu and microc jobs - scripts/intgate.sh pins them to it: the
@@ -360,6 +363,11 @@ gate() {   # ID...: gate them as one, bisecting a failure
         landreq "$base" "$M" "$what" "$@"
         for i in "$@"; do [ "$(field land "$i")" = 1 ] || verdict "$i" PASS "(as $what)"; done
         [ -z "$REGATE" ] || gate $REGATE
+    elif grep -q '; 0 failed[^,]*, [1-9][0-9]* not run: FAIL' "$lg" && [ "${infra_try:-}" != "$*" ]; then
+        # (no job failed, some had no host - no pod rented, or every pod lost: the infrastructure's fault, not a commit's.
+        # Gated again once as it was, not bisected: e42774b4's 7 commits got a false FAIL and went to halves, 2026-12-14)
+        infra_try="$*"; log "$what: no job failed, $(sed -n 's/.*, \([0-9]*\) not run: FAIL/\1/p' "$lg" | tail -1) had no host: gated again in 2 min"
+        sleep 120; gate "$@"
     elif [ $# = 1 ]; then verdict "$1" FAIL "(as $what; $lg)"
     else
         # bisect: each half alone (a commit the other half needs fails with it again, and is then gated alone)

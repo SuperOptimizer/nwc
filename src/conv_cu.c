@@ -86,6 +86,9 @@ typedef struct {
     int MT, NT, WM, WN;          /* bf16: m tiles, n tiles a warp; warps along m, n */
     int nthr, ST, MB, U;         /* threads; stages of the shared ring; blocks an SM (launch bounds); staging batch */
     int PZ, PY, PX, PXs;         /* the halo tile (PXs: rows padded) */
+    int S[3], str, PXE;          /* natively strided (kern cs; the bf16 forward form): the stride along z, y, x, any > 1; along a
+                                    strided x the halo row's even positions first (PXE of them), then the odd: the mma's 8 rows of
+                                    a tap 2 positions apart are 8 consecutive ones, conflict free */
     int SW, PS, CS, GS, XS;      /* shared strides in words */
     size_t smem, sbuf;           /* shared bytes in all, a stage's */
     int f8;                      /* mx on a GPU without block-scaled mma (Ada): plain e4m3 mma, the scales applied to its sums */
@@ -111,6 +114,7 @@ static int plan_ok(const dplan *c)
 {
     if (c->vs && (c->wg || !c->bf || c->wino || c->t5 || c->WM != 1 || c->Cop != c->BM || c->BM != 16 * c->MT)) return 0;
     if (c->wgq) return 1;
+    if (c->str && (c->wg || !c->bf || c->mx || c->sp || c->wino || c->t5 || c->tp || c->sq || c->S[0] > 2 || c->S[1] > 2 || c->S[2] > 2)) return 0;
     if (c->t5)
         return c->smem <= 227 * 1024 && c->ST >= 2 && c->ST <= 6 && (c->TZ == 1 || c->TZ == 2 || c->TZ == 4) && (!c->qo || c->qo == ST_BF16 || c->Co > 32);
     if ((c->sq && !c->mx) || (c->tp && (c->mx != 2 || c->CK != 32)) || (c->sp && (c->CK % 32 || c->wg || !c->bf || (c->mx && (c->CK != 64 || c->tp || c->f8 || c->w4))))) return 0;
@@ -201,6 +205,7 @@ static void plan(const kern *k, dplan *c)
     if (c->qo && (!c->bf || c->wg)) nwc_fail("conv: a stored output needs the bf16 forward form");
     c->N = d[1], c->Ci = d[2], c->Co = d[3];
     for (int i = 0; i < 3; i++) c->X[i] = d[4 + i], c->O[i] = d[7 + i], c->K[i] = d[10 + i], c->P[i] = d[13 + i];
+    for (int i = 0; i < 3; i++) c->S[i] = k->kind == K_CONV && k->cs[i] > 1 ? k->cs[i] : 1, c->str |= c->S[i] > 1;
     c->T = (int)(c->K[0] * c->K[1] * c->K[2]);
     c->TY = 8, c->TX = 8;
     c->ST = dv[3] ? dv[3] : 1, c->MB = dv[4] ? dv[4] : 2;
@@ -236,8 +241,8 @@ static void plan(const kern *k, dplan *c)
        Not with what only the direct kernels do: 2:4 weights (dsp), a stored output (qo), a block mask, a phase, a space-to-depth */
     const int wd = k->kind == K_CONVW || k->wino == 1 ? k->wino : dv[8];
     const char *we = getenv("NWC_WINO");
-    c->t5 = t5_elig(k, dv, c->mx) && !c->w4 && !c->vs;
-    c->wino = !c->t5 && !c->vs && !c->wg && c->bf && !c->mx && !k->dsp && !c->qo && !(k->kind == K_CONV && k->oex) && !k->msk && !k->dph[0] && !k->s2d && KD == 3 && KH == 3 && KW == 3 && !(we && !strcmp(we, "0")) && (wd ? wd == 2 : wino_default(c));
+    c->t5 = t5_elig(k, dv, c->mx) && !c->w4 && !c->vs && !c->str;
+    c->wino = !c->t5 && !c->vs && !c->wg && c->bf && !c->mx && !k->dsp && !c->qo && !(k->kind == K_CONV && k->oex) && !k->msk && !k->dph[0] && !k->s2d && !c->str && KD == 3 && KH == 3 && KW == 3 && !(we && !strcmp(we, "0")) && (wd ? wd == 2 : wino_default(c));
     if (c->t5) {   /* 128 output channels x TZ 8 8 voxels a block; 8 warps as the bf16 form's 2 x 4 for its epilogue */
         c->BM = 128, c->CK = c->mx == 2 ? 256 : c->mx ? 128 : 64, c->WM = 2, c->WN = 4, c->MT = 4, c->nthr = 256, c->MB = 1;
         c->TZ = c->O[0] == 1 ? 1 : 2;
@@ -300,10 +305,15 @@ static void plan(const kern *k, dplan *c)
             /* (4 warps only where a warp's n tiles stay in one z plane, NT <= TY: the epilogues and ldmatrix rows take row j at
                (rz, ry + j); at BM 64 (2 warps along m) a warp had 16 rows, two planes - the GN statistics read the shift's operand
                outside the tile: norm_repeat's runs differed under fp8) */
-            if (!c->sq && (c->Ci > 48 || c->BM >= 48)) { if (c->TZ * c->WM <= 4) nw = 4; }
-            else if (c->BM <= 32) c->TZ = 8;
+            /* (not at 32 output channels from more than 48: the ink net's 64 x 32 at 256^3 26.8 -> 18.8 ms on 8 warps of 4 planes,
+               winding's 65 x 32 9.5 -> 9.8) */
+            if (!c->sq && c->BM >= 48) { if (c->TZ * c->WM <= 4) nw = 4; }
+            else if (c->BM <= 32 && (c->sq || c->Ci <= 48)) c->TZ = 8;
         }
         if (c->O[0] == 1) c->TZ = 1, nw = 4 * c->WM;   /* depth 1 (a 2D conv, graph.c nt_conv): no z rows to waste */
+        /* natively strided: a halo (S (T - 1) + K)^2 a plane, about 3x a stride-1 one's: 2 planes, 16 channels a chunk (69 KB at
+           stride 2^3, 3^3) */
+        if (c->str && c->O[0] > 1) c->TZ = 2, c->CK = 16;
         if (dv[6]) c->BM = dv[6];
         if (dv[0]) c->TZ = dv[0];
         if (dv[1]) c->WM = dv[1];
@@ -356,7 +366,8 @@ static void plan(const kern *k, dplan *c)
         c->Cop = rup(c->Co, c->BM);
     }
     c->TU = c->tp || (c->sp && c->mx == 2) ? (c->T + 1) / 2 : c->T;
-    c->PZ = c->TZ + KD - 1, c->PY = c->TY + KH - 1, c->PX = c->TX + KW - 1;
+    c->PZ = c->S[0] * (c->TZ - 1) + KD, c->PY = c->S[1] * (c->TY - 1) + KH, c->PX = c->S[2] * (c->TX - 1) + KW;
+    c->PXE = c->S[2] > 1 ? (c->PX + 1) / 2 : c->PX;
     c->nt[0] = cdiv(c->O[0], c->TZ), c->nt[1] = cdiv(c->O[1], c->TY), c->nt[2] = cdiv(c->O[2], c->TX);
     c->ntile = c->N * c->nt[0] * c->nt[1] * c->nt[2];
     c->cbm = c->Cop / c->BM;
@@ -1380,8 +1391,14 @@ static void emit_pack_mxsp(sbuf *b, const jprog *p, int ki, const dplan *c)
 /* staging the forward form's input chunk: q a halo position (pz, py, px), the channel(s) c0 + ... */
 static void halo_pos(sbuf *b, const dplan *c, const char *q, int ind)
 {
-    sb(b, "%*sconst int px = %s %% %d, py = %s / %d %% %d, pz = %s / %d;\n", ind, "", q, c->PX, q, c->PX, c->PY, q, c->PX * c->PY);
-    sb(b, "%*sconst int iz = z0 + pz - %d, iy = y0 + py - %d, ix = x0 + px - %d;\n", ind, "", (int)c->P[0], (int)c->P[1], (int)c->P[2]);
+    if (c->S[2] > 1)   /* (the row's even positions, then its odd: dplan PXE) */
+        sb(b, "%*sconst int qx = %s %% %d, px = qx < %d ? 2 * qx : 2 * (qx - %d) + 1, py = %s / %d %% %d, pz = %s / %d;\n", ind, "", q, c->PX, c->PXE, c->PXE, q,
+           c->PX, c->PY, q, c->PX * c->PY);
+    else sb(b, "%*sconst int px = %s %% %d, py = %s / %d %% %d, pz = %s / %d;\n", ind, "", q, c->PX, q, c->PX, c->PY, q, c->PX * c->PY);
+    if (c->str)
+        sb(b, "%*sconst int iz = %d * z0 + pz - %d, iy = %d * y0 + py - %d, ix = %d * x0 + px - %d;\n", ind, "", c->S[0], (int)c->P[0], c->S[1], (int)c->P[1],
+           c->S[2], (int)c->P[2]);
+    else sb(b, "%*sconst int iz = z0 + pz - %d, iy = y0 + py - %d, ix = x0 + px - %d;\n", ind, "", (int)c->P[0], (int)c->P[1], (int)c->P[2]);
     sb(b, "%*sconst int inb = iz >= 0 && iz < %lld && iy >= 0 && iy < %lld && ix >= 0 && ix < %lld;\n", ind, "", (long long)c->X[0],
        (long long)c->X[1], (long long)c->X[2]);
 }
@@ -1796,6 +1813,8 @@ static int fwd_tail(const dplan *c)
 /* the bf16 forward form's compute on one chunk (staged at c0): groups (16-channel step kc, tap) of
    mma, the ldmatrix base lb; between groups, the pieces of the next chunk's staging (stages 2): piece i's loads before group
    i * G / NI, its stores lag groups after (the last group at the latest) */
+/* the shared slot of halo x position x (dplan PXE: along a strided x, the even positions first) */
+static int halo_x(const dplan *c, int x) { return c->S[2] > 1 ? (x & 1 ? c->PXE : 0) + x / 2 : x; }
 static void fwd_chunk(sbuf *b, const jprog *p, const kern *k, const dplan *c, int64_t KC, int ind)
 {
     const int KH = (int)c->K[1], KW = (int)c->K[2], KS = c->sp ? 32 : 16, G = c->CK / KS * c->T, tail = fwd_tail(c);
@@ -1822,7 +1841,7 @@ static void fwd_chunk(sbuf *b, const jprog *p, const kern *k, const dplan *c, in
         for (int i = 0; c->sp && i < c->MT; i++)
             sb(b, "%*s    const uint32_t e%d = __ldg(ec + %lld);\n", ind, "", i, (long long)(((int64_t)i * c->T + tap) * KC + kc) * 32);
         for (int j = 0; c->sp && j < c->NT; j += 2) {   /* B: channels 0..15 then 16..31 of the step, two ldmatrix */
-            const int off = (((tz * c->PY + ty + j) * c->PX + tx) * c->SW + kc * 16) * 4;
+            const int off = (((tz * c->PY + ty + c->S[1] * j) * c->PX + halo_x(c, tx)) * c->SW + kc * 16) * 4;
             sb(b, "%*s    { uint32_t b0, b1, b2, b3, h0, h1, h2, h3;\n", ind, "");
             sb(b, "%*s      asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lb));\n", ind, "", off);
             sb(b, "%*s      asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(h0), \"=r\"(h1), \"=r\"(h2), \"=r\"(h3) : \"r\"(lb));\n", ind, "", off + 32);
@@ -1831,7 +1850,7 @@ static void fwd_chunk(sbuf *b, const jprog *p, const kern *k, const dplan *c, in
             sb(b, "%*s    }\n", ind, "");
         }
         for (int j = 0; !c->sp && j < c->NT; j += 2) {
-            const int off = (((tz * c->PY + ty + j) * c->PX + tx) * c->SW + kc * 8) * 4;
+            const int off = (((tz * c->PY + ty + c->S[1] * j) * c->PX + halo_x(c, tx)) * c->SW + kc * 8) * 4;
             sb(b, "%*s    { uint32_t b0, b1, b2, b3;\n", ind, "");
             sb(b, "%*s      asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lb));\n", ind, "", off);
             for (int i = 0; i < c->MT; i++)
@@ -1855,8 +1874,12 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
     mask_act(b, k, c);
     sb(b, "    const int cb = blockIdx.y, r0 = wn * %d, rz = r0 / %d, ry = r0 %% %d;\n", c->NT, c->TY, c->TY);
     /* ldmatrix x4: matrix m = l >> 3 is n tile (m >> 1) of the pair, k half (m & 1); row l & 7 the voxel */
-    sb(b, "    const uint32_t lb0 = (uint32_t)__cvta_generic_to_shared(xs) + (uint32_t)((((rz * %d + ry + (l >> 4 & 1)) * %d + (l & 7)) * %d + (l >> 3 & 1) * 4) * 4);\n",
-       c->PY, c->PX, c->SW);
+    if (c->str)   /* (row l & 7 of a tap: x position S (l & 7), the halo slot l & 7 along a strided x: dplan PXE) */
+        sb(b, "    const uint32_t lb0 = (uint32_t)__cvta_generic_to_shared(xs) + (uint32_t)((((%d * rz * %d + %d * (ry + (l >> 4 & 1))) * %d + (l & 7)) * %d + (l >> 3 & 1) * 4) * 4);\n",
+           c->S[0], c->PY, c->S[1], c->PX, c->SW);
+    else
+        sb(b, "    const uint32_t lb0 = (uint32_t)__cvta_generic_to_shared(xs) + (uint32_t)((((rz * %d + ry + (l >> 4 & 1)) * %d + (l & 7)) * %d + (l >> 3 & 1) * 4) * 4);\n",
+           c->PY, c->PX, c->SW);
     sb(b, "    const uint4 *wa = (const uint4 *)b%d + ((int64_t)(cb * %d + wm * %d) * %lld) * 32 + l;\n", k->aux, c->BM / 16, c->MT,
        (long long)(c->T * KC));
     if (c->sp)   /* the metadata: a word a lane after the fragments */

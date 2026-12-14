@@ -1,5 +1,5 @@
 #!/bin/sh
-# scripts/precompile.sh [-G GPU] [-n GPUS] [-m MCCREV] [-V NWC_VRAM] [-c CACHE] [-p] [-j CORES] -- COMMAND [ARGS...]:
+# scripts/precompile.sh [-G GPU] [-n GPUS] [-m MCCREV] [-V NWC_VRAM] [-c CACHE] [-p] [-j CORES] [-t SECONDS] -- COMMAND [ARGS...]:
 # COMMAND's kernels compiled on this machine's CPU for the GPU it will run on, before that GPU is rented - so the rented
 # GPU's clock pays none of the compile.
 #
@@ -27,12 +27,15 @@
 #     candidates on the GPU; instances run NWC_TUNE=cached (the coordinator's env), so they compile nothing past this.
 # At most CORES cores (-j, default 8: forlindesk2's GPUs' jobs need the rest) at nice 19; the dry run's host memory is the
 # program's (megadv's SSL step ~4 GB). Prints the kernels compiled and the time.
+# -t SECONDS: the dry run's deadline (default PRECOMPILE_TIMEOUT, 3600): a run that hangs dry (nwc's lift_wide_gpu did,
+# to a 900 s timeout, 2026-12-13) is killed with what it spawned, said so, and the kernels it compiled before are kept
+# (and put, with -p); exit 3 then, after the put.
 #   sh scripts/precompile.sh -G rtx5090 -V 31000M -p -- build/examples/megadv ssl none --batch 1 --train full --steps 1
 set -u
-M= V=${NWC_VRAM:-} C= PUT=0 J=8 G= NG=1
-use() { echo "usage: precompile.sh [-G GPU] [-n GPUS] [-m MCCREV] [-V NWC_VRAM] [-c CACHE] [-p] [-j CORES] -- COMMAND [ARGS...]" >&2; exit 2; }
-while getopts G:n:m:V:c:pj: o; do
-    case $o in G) G=$OPTARG ;; n) NG=$OPTARG ;; m) M=$OPTARG ;; V) V=$OPTARG ;; c) C=$OPTARG ;; p) PUT=1 ;; j) J=$OPTARG ;; *) use ;; esac
+M= V=${NWC_VRAM:-} C= PUT=0 J=8 G= NG=1 TMO=${PRECOMPILE_TIMEOUT:-3600}
+use() { echo "usage: precompile.sh [-G GPU] [-n GPUS] [-m MCCREV] [-V NWC_VRAM] [-c CACHE] [-p] [-j CORES] [-t SECONDS] -- COMMAND [ARGS...]" >&2; exit 2; }
+while getopts G:n:m:V:c:pj:t: o; do
+    case $o in G) G=$OPTARG ;; n) NG=$OPTARG ;; m) M=$OPTARG ;; V) V=$OPTARG ;; c) C=$OPTARG ;; p) PUT=1 ;; j) J=$OPTARG ;; t) TMO=$OPTARG ;; *) use ;; esac
 done
 shift $((OPTIND - 1))
 [ $# -ge 1 ] || use
@@ -58,8 +61,10 @@ mkdir -p "$C" || exit 1
 n=$(nproc) lo=$((n - J)); [ $lo -lt 0 ] && lo=0
 t0=$(date +%s)
 env MCUDA_DRY=1 MCUDA_DRIVER=libcuda ${AS:+MCUDA_DRY_AS=$AS} NWC_TUNE=cached NWC_SEARCH=cached NWC_CACHE="$C" NWC_JIT_TIMES=1 ${V:+NWC_VRAM=$V} \
-    nice -n 19 taskset -c $lo-$((n - 1)) "$@" > "$C/.precompile.log" 2>&1
-rc=$?
+    timeout -k 30 "$TMO" nice -n 19 taskset -c $lo-$((n - 1)) "$@" > "$C/.precompile.log" 2>&1
+rc=$? hung=0
+# (timeout: its own process group, signalled whole - the JIT's workers too; 124 TERM, 137 the KILL 30 s on)
+case $rc in 124|137) hung=1 rc=0; echo "precompile: $* hung: killed after $TMO s; the kernels compiled before it kept" >&2 ;; esac
 t1=$(date +%s)
 [ -z "$AS" ] || rm -f "$AS"
 b=$(grep -m1 '^nwc jit times' "$C/.precompile.log" | sed 's/ | gemm tune.*//')
@@ -73,3 +78,4 @@ if [ $PUT = 1 ]; then
     fi
     HF_HDR=$H sh "$(dirname "$0")/hfcache.sh" put verditelabs/nwc-warm "mcc-$M" "$C" && touch "$C/.seeded"
 fi
+[ $hung = 0 ] || exit 3

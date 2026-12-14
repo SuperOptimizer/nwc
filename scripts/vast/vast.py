@@ -13,7 +13,7 @@
 Ranking: by the job's cost on the host - rate x (its hours + its download time at the host's measured speed) + GB in x
 $/GB in + GB out x $/GB out - with VAST_JOB one of PROFILES (light, gate, bench, mega-val, mega-a, mega-b; heavy =
 mega-b); jobs of 5 GB or more leave out hosts under VAST_MIN_DOWN Mbit/s (200).
-Filters (env overrides): verified, reliability2 >= VAST_REL (0.95), inet up and down <= VAST_NET_TB ($3/TB), storage
+Filters (env overrides): verified, reliability2 >= VAST_REL (0.95), inet up and down <= VAST_NET_TB ($10/TB: $3 left out every 5060 Ti at 64 GB RAM, 2026-12-14; the ranking costs the traffic), storage
 <= VAST_STORAGE ($/GB/month, 0.30), GPU RAM >= VAST_GPU_GB (15.5), CPU cores >= VAST_CPUS (8), RAM >= VAST_RAM_GB (30),
 disk >= VAST_DISK (100 GB), sm_120 first (compute_cap 1200; VAST_CC=any for every Blackwell/Ada/Ampere card), driver
 CUDA >= 12.8. The key is ~/vastai (never printed). Image: VAST_IMAGE, default the pod image deploy.sh names (mcc rootfs).
@@ -49,7 +49,7 @@ def search(bid=True, n=400):
     ng = env("VAST_NGPU", 1)
     q = {"rentable": {"eq": True}, "rented": {"eq": False}, "verified": {"eq": True}, "num_gpus": {"eq": ng},
          "reliability2": {"gte": env("VAST_REL", 0.95)},
-         "inet_down_cost": {"lte": env("VAST_NET_TB", 3.0) / 1000}, "inet_up_cost": {"lte": env("VAST_NET_TB", 3.0) / 1000},
+         "inet_down_cost": {"lte": env("VAST_NET_TB", 10.0) / 1000}, "inet_up_cost": {"lte": env("VAST_NET_TB", 10.0) / 1000},
          "gpu_ram": {"gte": env("VAST_GPU_GB", 15.5) * 1024}, "cpu_cores_effective": {"gte": env("VAST_CPUS", 8)},
          "cpu_ram": {"gte": env("VAST_RAM_GB", 30) * 1024}, "disk_space": {"gte": env("VAST_DISK", 100)},
          "cuda_max_good": {"gte": 12.8}, "type": "bid" if bid else "on-demand",

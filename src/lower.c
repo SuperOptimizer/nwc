@@ -691,6 +691,18 @@ static int conv_fma(const lw *L, const nt_node *t)
     return t->a[5] == NWC_W_F32 || ((L->sched & SC_FMA) && (X->shape[1] <= 8 || Y->shape[1] <= 8));
 }
 
+/* a strided forward conv done as a stride-1 one on its input's space-to-depth (lower.c s2d_x) gathers x' an element at a time
+   through 50 integer operations, its positions' loads 2 apart (half of each sector), and multiplies the zero taps of J^3 2^3
+   phases (64 for a 3^3's 27). Natively strided instead (conv_cu.c plan cs): the staging copies the plain halo of a tile, S (T - 1)
+   + K positions along a strided axis, and the mma's rows pick the strided positions from shared memory. The bf16 forward form,
+   not f32 FMA nor the block-scaled or sparse kinds (a space-to-depth there). NWC_S2D_NATIVE=0: off */
+static int s2d_native(const lw *L, const nt_node *t)
+{
+    const char *e = getenv("NWC_S2D_NATIVE"), *gm = getenv("NWC_GEMM");
+    if (t->op != OP_CONV || !conv_strided(t) || (e && !strcmp(e, "0")) || !gm || strcmp(gm, "bf16") || conv_fma(L, t)) return 0;
+    return t->a[5] != NWC_W_E4M3;
+}
+
 /* ---- layout: a buffer only direct convs read, written by a kernel that handles it (an elementwise map, a direct conv's
    forward form), is stored channels-last with its channels padded to a multiple of 4: a conv stages it a channel run at a
    time. Everything else (inputs, outputs, what the host or other kernels read) stays row-major. ---- */
@@ -839,6 +851,40 @@ static int red_perm(const jprog *p, const kern *k)
     return 0;
 }
 
+/* kern fast, fastf: a reduction of a few values a thread (a 2^3 pool) into a row-major output reading a channels-last operand,
+   its threads in the output's order, read one value of a 32-byte sector each (winding's skip pools reading the strided convs'
+   channels-last input, 28 ms at 12x their floor; the ink net's under NWC_ACT=fp8 reading e4m3 conv outputs, 22-44 ms at 30-50x).
+   Consecutive threads take 32 channels of the variable the operand's channels step along,
+   then the output's other variables: whole sectors read, half sectors written. NWC_CL_FAST=0: not */
+static void cl_fast(const jprog *p, kern *k)
+{
+    const char *e = getenv("NWC_CL_FAST");
+    if ((e && !strcmp(e, "0")) || k->kind != K_MAP || k->redop == R_NONE || p->slot[k->out].cl || nwc_cu_blockred(k) || nwc_cu_warpred(k)) return;
+    const xpool *x = &k->p;
+    int64_t T = 1, R = 1;
+    for (int d = 0; d < k->rank; d++) T *= k->shape[d];
+    for (int r = 0; r < k->nred; r++) R *= k->red[r];
+    if (R > 64 || T >= (1ll << 30) || getenv("NWC_MAP_I64")) return;
+    int ld = -1;
+    for (int i = 0; i < x->n; i++)
+        if (x->x[i].k == X_LOAD && (ld < 0 || nwc_slot_bytes(&p->slot[x->x[i].a]) > nwc_slot_bytes(&p->slot[x->x[ld].a]))) ld = i;
+    if (ld < 0 || !p->slot[x->x[ld].a].cl) return;
+    /* (32 channels: an e4m3 operand's 32-byte sectors whole, an f32 one's four; 16 or 8 where the channels do not divide) */
+    for (int d = 0; d < k->rank; d++) {
+        int F = 32;
+        while (F > 8 && k->shape[d] % F) F /= 2;
+        if (k->shape[d] % F) continue;
+        int64_t var[2 * NT_MAXDIM + 4] = {0};
+        int ok = 1;
+        const int64_t i0 = ieval(x, x->x[ld].b, var, &ok);
+        var[d] = 1;
+        if (ok && ieval(x, x->x[ld].b, var, &ok) - i0 == 1 && ok) {
+            k->fast = d + 1, k->fastf = F;
+            return;
+        }
+    }
+}
+
 static void add_stat(lw *L, nt_node *y, nt_node *s);
 static void add_m2(lw *L, nt_node *y, int si);
 /* a staged operand's (kern sxl) one load of a stored MX tensor, if it is at the operand's own (n, ci, z, y, x) in a
@@ -932,13 +978,13 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
     const int sq = !wg && L->sq[X->lix - 1];   /* (the staging rounds it: 3 e4m3, 4 e2m1; never strided: lower sq) */
     /* (a space-to-depth's staging decodes its input, dmx 0) */
     const int dmx = sq ? 3 + (X->a[0] == NT_FMT_MX4)
-                    : !fma && !wg && !Q && t->a[5] != NWC_W_BF16 && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) && nwc_gpu_has(GPU_F8MMA) &&
+                    : !fma && !wg && !Q && !(t->op == OP_CONV && conv_strided(t)) && t->a[5] != NWC_W_BF16 && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) && nwc_gpu_has(GPU_F8MMA) &&
                             (sdt == ST_MX8 || (sdt == ST_MX4 && p->slot[xs].cl % 8 == 0)) ? 1 + (sdt == ST_MX4) : 0;
     /* weights 2:4 (pair-wise 4:8) along the input channels (nt_sparse24, nt_sparse48p; a data gradient's when transposable,
        nt_sparse24t): the sparse mma (NWC_NO_SPMMA=1: dense); conv_cu.c plan picks the kind the format has one for, the bits
        NWC_CSP_*. (At 16 input channels or fewer its 32-channel steps would be half padding) */
     const char *ns = getenv("NWC_NO_SPMMA");
-    const int dsp = !wg && !Q && !fma && gm && !strcmp(gm, "bf16") && !(ns && strcmp(ns, "0")) && dc[2] > 16 ? (int)(t->a[0] & (NWC_CSP_CI | NWC_CSP_PAIR)) : 0;
+    const int dsp = !wg && !Q && !(t->op == OP_CONV && conv_strided(t)) && !fma && gm && !strcmp(gm, "bf16") && !(ns && strcmp(ns, "0")) && dc[2] > 16 ? (int)(t->a[0] & (NWC_CSP_CI | NWC_CSP_PAIR)) : 0;
     /* SC_DIRECT: a forward-form conv Winograd could take (conv_cu.c: bf16, 3^3, not block-scaled) stays on the direct plans */
     const int dir = !wg && (L->sched & SC_DIRECT) && gm && !strcmp(gm, "bf16") && !fma && !dmx && dc[10] == 3 && dc[11] == 3 && dc[12] == 3;
     if (wg && t->a[6] && !Q && xq < 0 && !fma && gm && !strcmp(gm, "bf16")) {
@@ -1069,6 +1115,13 @@ static void dconv_kernel(lw *L, nt_node *t, nt_node *sy)
     if (conv_strided(t) && !bd) {   /* the space-to-depth: forward, or the weight gradient into W' then gathered to W */
         int64_t dc[16] = {wg, X->shape[0], 0, Y->shape[1], 0, 0, 0, Y->shape[2], Y->shape[3], Y->shape[4]}, dph[9] = {0}, tap0[3] = {0}, Q[3];
         s2d_geo(t, X, W, Y, dc, Q);
+        if (!wg && s2d_native(L, t)) {   /* the plain input, its strided positions picked in shared memory */
+            int64_t dn[16] = {0, X->shape[0], X->shape[1], Y->shape[1], X->shape[2], X->shape[3], X->shape[4], Y->shape[2], Y->shape[3], Y->shape[4],
+                              W->shape[2], W->shape[3], W->shape[4], t->cv[3], t->cv[4], t->cv[5]};
+            dconv_one(L, t, sy, dn, dph, tap0, nullptr, -1);
+            for (int i = 0; i < 3; i++) L->k->cs[i] = (int)t->cv[i];
+            return;
+        }
         if (!wg) {   /* (x' through the expression: as fast as a plain input here) */
             dconv_one(L, t, sy, dc, dph, tap0, Q, -1);
             return;
@@ -1936,6 +1989,7 @@ static void build_kernel(lw *L, nt_node *t, int out)
         for (int d = 0; d < t->rank; d++) j[d] = t->a[0] >> d & 1 ? x_var(x, t->rank + r++) : x_var(x, d);
         k->root = expr(L, t->in[0], j, 0);
         if (p->backend == BK_GPU) k->rperm = red_perm(p, k);
+        if (p->backend == BK_GPU && !k->rperm) cl_fast(p, k);
         break;
     }
     case OP_MATMUL: case OP_CONV: case OP_CONV_BWD_DATA: case OP_CONV_BWD_WEIGHT:
@@ -3713,7 +3767,7 @@ static void redfuse(jprog *p)
         for (int j = i + 1; j < p->nk && j <= i + 64 && a->nxo < 4; j++) {
             kern *b = &p->k[j];
             /* (a warp reduction's siblings may reduce by another op: a row's sum of exp(x - max) and its argmax, both after the max) */
-            if (b->kind != K_MAP || b->nred != a->nred || b->rank != a->rank || (ach && b->redop != a->redop) || b->rperm != a->rperm || b->nxo ||
+            if (b->kind != K_MAP || b->nred != a->nred || b->rank != a->rank || (ach && b->redop != a->redop) || b->rperm != a->rperm || b->fast != a->fast || b->fastf != a->fastf || b->nxo ||
                 memcmp(b->shape, a->shape, sizeof a->shape) || memcmp(b->red, a->red, sizeof(int64_t) * (size_t)a->nred) ||
                 (ach ? !nwc_cu_chred(p, b) : abr ? !br_fusable(p, b) : !wr_fusable(b) || b->hm != a->hm || b->fast != a->fast)) {
                 if (rf_dbg() && b->kind == K_MAP && b->nred)
@@ -4253,5 +4307,5 @@ void nwc_prog_free(jprog *p)
 {
     nwc_lint_forget(p);
     for (int i = 0; i < p->nk; i++) x_free(&p->k[i].p), free(p->k[i].hsl ? p->k[i].hsl - 1 : nullptr), free(p->k[i].pv), free(p->k[i].lop);
-    free(p->k), free(p->slot), free(p->root), free(p->xf), free(p->xfi), free(p->key), free(p->cfn), free(p->ptx), free(p->kn), free(p->kmod), free(p->cfg), free(p);
+    free(p->k), free(p->slot), free(p->root), free(p->xf), free(p->xfi), free(p->key), free(p->cfn), free(p->ptx), free(p->kn), free(p->kmod), free(p->ovk), free(p->ovq), free(p->ovld), free(p->ovst), free(p->cfg), free(p);
 }

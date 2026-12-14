@@ -74,6 +74,7 @@ done
 shift $((OPTIND - 1))
 [ -n "$SHA" ] && [ $# -gt 0 ] || usage
 HOSTS=$*
+TS=$(date +%s)   # (the gate's start: renting and booting pods comes before T0 - the wall split in the summary)
 [ -z "$PREV" ] && [ -f "$WARM.times" ] && PREV=$WARM.times
 
 # ---- pod:auto[=GPU_TYPE]: a pod rented for this gate alone (PODS: deploy.sh, status.sh, spend.sh, terminate.sh) ----
@@ -85,8 +86,8 @@ HOSTS=$*
 # goes without. The usual gate: `pod:auto pod:auto cpu` (two pods, the CPU jobs here). GPU_TYPE: a RunPod GPU type id (default: the cheapest that passes the suite with
 # 16 GB or more, the RTX PRO 4000, then the 4500).
 AUTOTYPES="NVIDIA RTX PRO 4000 Blackwell|0.60
-NVIDIA RTX PRO 4500 Blackwell|0.75" AUTOPODS= PODRATES=
-# (a pod backend's own types, PODS/autotypes, "TYPE|MAX $/h" a line: the vast one's is "auto|0.40", its cheapest offer under that)
+NVIDIA RTX PRO 4500 Blackwell|0.75" AUTOPODS= PODRATES= PODBOOT=
+# (a pod backend's own types, PODS/autotypes, "TYPE|MAX $/h" a line: the vast one's is "ondemand|0.40", its cheapest on-demand offer under that: interruptible gate pods were outbid in prep - 3 of 9 on 2026-12-14 - and paid the same rate)
 [ -s "$PODS/autotypes" ] && AUTOTYPES=$(cat "$PODS/autotypes")
 podsdown() {
     for n in $AUTOPODS; do sh "$PODS/terminate.sh" "$n" > /dev/null 2>&1 && echo "intgate: pod $n terminated"; done
@@ -127,6 +128,12 @@ podgiveup() {   # HOST: a pod this gate rented and gave up on (prep failed, or n
     # terminated now, not at the gate's end: one sat "exited" for the rest of a batch, billing its disk, 2026-12-11.
     # (a worker is a subshell: AUTOPODS keeps the name, and the end's terminate.sh of a pod gone is harmless)
     case $1 in pod:*) case " $AUTOPODS " in *" ${1#pod:} "*)
+        # (ban: its prep failed - ssh refused, no answer - and its machine is left out a week (PODS/blacklist, the renter's
+        # and the coordinator's): host 81.39.139.61 refused two gates' pods the same way, 2026-12-13)
+        if [ "${2:-}" = ban ]; then
+            m=$(sed -n 's/.*"machine": *\([0-9][0-9]*\).*/\1/p' "$PODS/${1#pod:}/create.json" 2>/dev/null)
+            [ -n "$m" ] && [ -w "$PODS" ] && echo "$(date +%s) $m 168" >> "$PODS/blacklist" && echo "intgate: machine $m of ${1#pod:} left out a week (prep failed)"
+        fi
         podusage1 "${1#pod:}"   # (its time billed to now, not to the gate's end: a pod given up at prep showed 1899 s, 2026-12-13)
         sh "$PODS/terminate.sh" "${1#pod:}" > /dev/null 2>&1 && echo "intgate: pod ${1#pod:} terminated (given up)" ;; esac ;; esac
 }
@@ -142,15 +149,21 @@ rent() {   # NAME TYPE RATE: rent one pod when the spend allows
     sp=$(sh "$PODS/spend.sh" "$3" gate "$1" 2>&1) || { echo "intgate: renting $2 (\$$3/h): no: $(echo "$sp" | tail -1)"; return 1; }
     # (listed before it is deployed: a gate stopped while deploy.sh waits for ssh - the queue's TERM reaches both - left its
     # two pods up, unused, $1.14/h, and holding the gate budget, 2026-12-11; terminate.sh of a pod not there is harmless)
-    AUTOPODS="$AUTOPODS $1"
+    AUTOPODS="$AUTOPODS $1" ra=$(date +%s)
     # (deploy.sh waits for ssh, and terminates a pod that exits or has none in 2 min)
     # (VAST_RAM_GB 64: acc:winding-untuned plans at NWC_VRAM 7936M with ~47 GB of pinned host memory (cudaMallocHost);
     # a 30 GB pod - machine 148455 - aborted it, exit 134, in c1b271e0's and 039f9e24's gates, 2026-12-11)
-    VAST_RAM_GB=${VAST_RAM_GB:-64} VAST_MAXDPH=$3 VAST_JOB=${VAST_JOB:-gate} sh "$PODS/deploy.sh" "$1" "$2" > /dev/null 2>&1 || {
+    VAST_RAM_GB=${VAST_RAM_GB:-64} VAST_MAXDPH=$3 VAST_JOB=${VAST_JOB:-gate} sh "$PODS/deploy.sh" "$1" "$2" > "$PODS/$1.deploy" 2>&1 || {
         # (off the list once gone: a failed name left in it waited 10 min in podup, and voided the pods-alone check)
         sh "$PODS/terminate.sh" "$1" > /dev/null 2>&1; AUTOPODS=$(echo $AUTOPODS | tr ' ' '\n' | grep -vx "$1" | tr '\n' ' ')
-        echo "intgate: no $2 to rent, or it did not come up"; return 1; }
+        # (its reason shown: "no auto to rent" alone hid a \$3/TB bandwidth filter that left out every 5060 Ti, 2026-12-14)
+        echo "intgate: no $2 to rent, or it did not come up: $(grep -iv key "$PODS/$1.deploy" 2>/dev/null | grep -v '^$' | tail -1)"
+        rm -f "$PODS/$1.deploy"; return 1; }
+    rm -f "$PODS/$1.deploy"
     PODRATES="$PODRATES $1|$3|$(date +%s)"   # (RunPod's create.json has no rate: the asked one, from now; WORK is not set yet)
+    # (rent asked at ra, instance created at create.json's t, ssh up now: the summary's rent wait and boot)
+    ct=$(sed -n 's/.*"t": *\([0-9]*\).*/\1/p' "$PODS/$1/create.json" 2>/dev/null)
+    PODBOOT="$PODBOOT $1|$ra|${ct:-$ra}|$(date +%s)"
     echo "intgate: rented $2 as $1 (\$$3/h)"
 }
 case " $HOSTS " in *" pod:auto"*)
@@ -160,21 +173,35 @@ case " $HOSTS " in *" pod:auto"*)
     trap podsdown EXIT
     trap 'trap - INT TERM; podsdown; exit 143' INT TERM
     hs= k=0
+    # (the pods rented at once, each in its own subshell - its rate and boot back through RT/NAME.ok: one after another,
+    # a bad offer's 7 min held the pods already up idle, 6da3df8c 2026-12-14. Every name listed first, for podsdown)
+    RT=$(mktemp -d)
+    for h in $HOSTS; do
+        case $h in pod:auto|pod:auto=*) ;; *) continue ;; esac
+        k=$((k + 1)) n=gate$$-$k t=${h#pod:auto}
+        [ $DRY = 1 ] && continue
+        AUTOPODS="$AUTOPODS $n"
+        # (15 s apart: a pod's instance listed before the next one picks, so two do not take one machine's - or one offer)
+        ( sleep $(( (k - 1) * 15 ))
+          if [ -n "$t" ]; then rent "$n" "${t#=}" 0.90 && ok=1
+          else
+              IFS='
+'
+              for tr in $AUTOTYPES; do unset IFS; rent "$n" "${tr%|*}" "${tr##*|}" && { ok=1; break; }; done
+              unset IFS
+          fi
+          [ "${ok:-0}" = 1 ] && echo "${PODRATES##* }|${PODBOOT##* }" > "$RT/$n.ok" ) &
+    done
+    wait
+    k=0
     for h in $HOSTS; do
         case $h in pod:auto|pod:auto=*) ;; *) hs="$hs $h"; continue ;; esac
-        k=$((k + 1)) n=gate$$-$k t=${h#pod:auto} ok=0
+        k=$((k + 1)) n=gate$$-$k ok=0
         if [ $DRY = 1 ]; then hs="$hs pod:$n"; continue; fi
-        if [ -n "$t" ]; then
-            rent "$n" "${t#=}" 0.90 && ok=1
-        else
-            IFS='
-'
-            for tr in $AUTOTYPES; do
-                unset IFS
-                rent "$n" "${tr%|*}" "${tr##*|}" && { ok=1; break; }
-            done
-            unset IFS
-        fi
+        if [ -s "$RT/$n.ok" ]; then
+            ok=1; IFS='|' read -r r1 r2 r3 b1 b2 b3 b4 < "$RT/$n.ok"; unset IFS
+            PODRATES="$PODRATES $r1|$r2|$r3" PODBOOT="$PODBOOT $b1|$b2|$b3|$b4"
+        else AUTOPODS=$(echo $AUTOPODS | tr ' ' '\n' | grep -vx "$n" | tr '\n' ' '); fi
         if [ $ok = 1 ]; then
             hs="$hs pod:$n"
         elif [ -n "${GATEQ_OWNER:-}" ] || [ -s "$PODS/autotypes" ]; then   # (vast: this machine's GPUs are mega's and recon's)
@@ -200,7 +227,7 @@ case " $HOSTS " in *" pod:auto"*)
         if [ $ok = 1 ]; then hs="$hs pod:$n"
         else echo "intgate: no pod in $((${POD_WAIT:-1800} / 60)) min: gpu0 borrowed for this gate"; hs="$hs gpu0"; fi
     fi
-    HOSTS=${hs# }
+    HOSTS=${hs# }; rm -rf "$RT"
     # (no pod after all, only this machine's hosts: the gate queue's, like any local gate - its pods returned first)
     if [ "${INTGATE_DIRECT:-0}" != 1 ] && [ "${GATEQ:-}" != 0 ] && [ $DRY = 0 ] && [ -z "$AUTOPODS" ] && [ -w "$(dirname "${GATEQ:-/data/nwc-gateq}")" ]; then
         case " $HOSTS " in *" pod:"*|*" ssh:"*) ;; *) trap - EXIT; echo "intgate: no pod: queued instead"; exec sh "$here/scripts/gateq.sh" submit $OPTS $HOSTS ;; esac
@@ -310,7 +337,11 @@ hfdone() { rsh "$1" "rm -f /root/.hf_hdr" < /dev/null; }
 canrun() {
     cr_h=$1 cr_m=$2 cr_g=$3 cr_j=$4
     case $cr_j in cpu|microc) [ $hascpu = 0 ] || [ "$cr_h" = cpu ]; return ;;
-    acc:*) case $cr_h in gpu[0-9]*) ;; pod:*) [ "$REFSOK" = 1 ] && [ -f "$WORK/refs-$(echo "$cr_h" | tr -c 'a-zA-Z0-9\n' _)" ] || return 1 ;; *) return 1 ;; esac ;; esac
+    acc:*) case $cr_h in gpu[0-9]*) ;; pod:*) [ "$REFSOK" = 1 ] || return 1
+        # (one pod runs the acc jobs, the first to take one: the refs fetched once - another only if that pod is lost)
+        if [ -s "$WORK/accpod" ]; then ap=$(cat "$WORK/accpod")
+            [ "$ap" = "$cr_h" ] || [ -f "$WORK/lost-$(echo "$ap" | tr -c 'a-zA-Z0-9\n' _)" ] || return 1; fi ;;
+        *) return 1 ;; esac ;; esac
     [ "$cr_h" != cpu ] || return 1
     [ "$cr_g" = 0 ] || [ "$cr_m" = 0 ] || [ "$cr_m" -ge "$cr_g" ]
 }
@@ -501,15 +532,8 @@ rprep() {
     # its helpers beside it (intgate-host.sh calls them as "$HS/NAME.sh"; scripts/gatecheck.sh keeps HOSTHELPERS whole:
     # shipping intgate-host.sh alone failed every pod job of every gate from ef88066 on, "gpu0's total memory unknown")
     for f in $HOSTHELPERS; do rsh "$h" "cat > $d/$f" < "$here/scripts/$f" || return 1; done
-    # (a pod's winding references: REFS_HF's zstd files and the public checkpoint, fetched once per instance and kept;
-    # the token goes over ssh's stdin into a 600 header file, deleted after; never on a command line or in the env)
-    if [ "$(kind "$h")" = pod ] && [ "$REFSOK" = 1 ]; then
-        t1=$(date +%s)
-        hfhdr "$h" &&
-        rsh "$h" "sh $d/refs.sh $REFS_HF /root/refs" < /dev/null > "$WORK/refs-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _).log" 2>&1 &&
-            : > "$WORK/refs-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)"
-        tline "fetch refs" "$h" "$t1" "$(date +%s)" $? "$(tail -1 "$WORK/refs-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _).log")"
-    fi
+    # (the winding references are not fetched here: only the pod that runs acc fetches them, before its first acc job - see
+    # accrefs. Every pod pulled ~6 GB at prep, 2026-12-13)
     if [ "$(rsh "$h" "cat $d/mcc/.id 2>/dev/null")" != "$MCCID" ]; then
         t1=$(date +%s)
         if [ "$(kind "$h")" = pod ] && [ -z "$MCCREV" ]; then
@@ -557,7 +581,9 @@ rprep() {
     fi
     # (a pod's kernel cache from HF - HFCACHE, the bundles earlier gates' pods pushed for this compiler: scripts/hfcache.sh,
     # once per instance each - instead of compiling every kernel cold)
-    if [ "$(kind "$h")" = pod ] && [ -n "$HFCACHE" ] && [ -r "$HFTOK" ]; then
+    # (off by default: HFPULL=1 to pull. A cold compile is ~10 s a process on a 5060 Ti instance; the pull cost ~37 s and
+    # ~0.56 GB a pod, 2026-12-13, and the user wants no build artifacts kept on HF)
+    if [ "${HFPULL:-0}" = 1 ] && [ "$(kind "$h")" = pod ] && [ -n "$HFCACHE" ] && [ -r "$HFTOK" ]; then
         t1=$(date +%s)
         hfhdr "$h" && r=$(rsh "$h" "sh $d/hfcache.sh get $HFCACHE mcc-${MCCREV:-$MCCID} $d/cache" < /dev/null 2>&1 | tail -1)
         tline "fetch cache (HF)" "$h" "$t1" "$(date +%s)" 0 "$r"
@@ -601,7 +627,7 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
        # job passed elsewhere, and sent it to bisection, 2026-12-11. Any other host's prep failure fails the gate)
        ps=FAIL; [ "$(kind "$h")" = pod ] && ps=GONE
        echo "prep|$h|$ps|$((t1 - t0))|${r:-no answer}" >> "$WORK/results"
-       echo "intgate: $h: prep failed: ${r:-no answer}: its jobs go to the other hosts"; podgiveup "$h"; return ;; esac
+       echo "intgate: $h: prep failed: ${r:-no answer}: its jobs go to the other hosts"; podgiveup "$h" ban; return ;; esac
     mem=$(echo "$r" | sed -n 's/.*gpumem \([0-9][0-9]*\).*/\1/p'); mem=${mem:-0}
     [ "$h" = cpu ] || echo "$h $mem" >> "$WORK/hostmem"
     k=1; [ "$h" = cpu ] || [ "$mem" = 0 ] || k=$SLOTS
@@ -615,6 +641,16 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
         [ -f "$WORK/lost-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)" ] || collect1 "$h"
         podusage1 "${h#pod:}"
         sh "$PODS/terminate.sh" "${h#pod:}" > /dev/null 2>&1 && echo "intgate: pod ${h#pod:} terminated (its jobs done)" ;; esac ;; esac
+}
+accrefs() {   # POD: the winding references on it, before its first acc job (REFS_HF's zstd files and the public checkpoint,
+    # kept on the instance); this pod is then the gate's acc pod. The token over ssh's stdin into a 600 header file, deleted after
+    ah=$1 rk=$WORK/refs-$(echo "$1" | tr -c 'a-zA-Z0-9\n' _)
+    [ -s "$WORK/accpod" ] && [ "$(cat "$WORK/accpod")" != "$ah" ] && [ ! -f "$WORK/lost-$(cat "$WORK/accpod" | tr -c 'a-zA-Z0-9\n' _)" ] || echo "$ah" > "$WORK/accpod"
+    [ -f "$rk" ] && return 0
+    at=$(date +%s); ad=$(rdir "$ah")
+    hfhdr "$ah" && rsh "$ah" "sh $ad/refs.sh $REFS_HF /root/refs" < /dev/null > "$rk.log" 2>&1 && : > "$rk"
+    arc=$?; hfdone "$ah"
+    tline "fetch refs" "$ah" "$at" "$(date +%s)" $arc "$(tail -1 "$rk.log")"
 }
 slot() {   # HOST MEM: jobs until the queue has none for the host
     h=$1 mem=$2 hk=$(echo "$1" | tr -c 'a-zA-Z0-9\n' _)
@@ -635,6 +671,7 @@ slot() {   # HOST MEM: jobs until the queue has none for the host
         fi
         set -- $n; j=$3 sh_=$2
         f=$WORK/jobs/$(echo "$j" | tr ':/' '__').out
+        case "$j:$h" in acc:*:pod:*) accrefs "$h" ;; esac
         [ "$(kind "$h")" = local ] || : > "$WORK/inflight/$hk-$(echo "$j" | tr ':/' '__')"
         a=$(date +%s); hrun "$h" job "$j" SHARED=$sh_ > "$f" 2>&1; b=$(date +%s)
         unpop "$h" "$4"
@@ -715,6 +752,14 @@ for n in $AUTOPODS; do podusage1 "$n"; done
     # never passes it)
     fails=$(awk -F'|' '$3 != "OK" && $3 != "KNOWN" && !($1 == "prep" && $3 == "GONE")' "$WORK/results" | wc -l)
     echo
+    # (where the gate's wall went: renting and booting pods (before T0), prep until the first job, jobs from the first
+    # start to the last end, and the tail to here - a gate is billed on every pod for all of it)
+    echo "$PODBOOT" | tr ' ' '\n' | awk -F'|' 'NF == 4 { printf "pod %-14s rent wait %4d s, boot %4d s\n", $1, $3 - $2, $4 - $3 }'
+    awk -F'|' -v TS="$TS" -v T0="$T0" -v now="$(date +%s)" 'FNR == NR { if ($1 != "prep") j[$1] = 1; next }
+        ($1 in j) && $3 ~ /^[0-9]+$/ { if ($2 != "cpu" && (!f || $3 < f)) f = $3; if (!c || $3 < c) c = $3; if ($4 > l) l = $4 }
+        END { if (!f) f = c; if (!f) { f = now; l = now }   # (the first GPU job: the cpu host starts at once)
+              printf "wall split: rent+boot %d s, prep to the first GPU job %d s, jobs %d s, tail %d s\n", T0 - TS, f - T0, l - f, now - l }' \
+        "$WORK/results" "$TL"
     echo "wall $((T1 - T0)) s ($(( (T1 - T0 + 30) / 60 )) min), $(awk -F'|' '{ s += $4 } END { print s + 0 }' "$WORK/results") s of jobs; $fails failed$(k=$(grep -c '|KNOWN|' "$WORK/results"); [ "$k" = 0 ] || echo " ($k more known failures)"), $left not run: $( [ "$fails" = 0 ] && [ "$left" = 0 ] && echo PASS || echo FAIL)"
 } > "$WORK/summary.txt"
 cat "$WORK/summary.txt"

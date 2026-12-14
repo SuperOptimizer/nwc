@@ -89,6 +89,8 @@ typedef struct {
     int64_t dph[9];
     int bd;                           /* CONV forward form: a data gradient (the profile's name) */
     int fast;                         /* MAP (GPU, no reduction): the domain variable + 1 consecutive threads step along (0: the last) */
+    int fastf;                        /* MAP (GPU, a short reduction a thread): with fast, consecutive threads step along fastf of
+                                         that variable's values, then the others (x fastest), then its fastf-groups (lower.c cl_fast) */
     int rperm;                        /* MAP, one reduction axis of extent R (GPU block reduction): its index q taken in the order
                                          (q % F) (R / F) + q / F, F = rperm (0: q), so consecutive threads read adjacent bytes of a
                                          channels-last operand whose channels are the axis' outer factor (a group norm's sums) */
@@ -179,6 +181,7 @@ typedef struct {
        and whether a conv runs on the bf16 tensor cores */
     double rbytes, rmacs;
     int s2d;        /* CONV: its input a space-to-depth (lower.c s2d_x), never a plain load of a buffer */
+    int cs[3];      /* CONV forward form, natively strided (lower.c s2d_native): its stride along z, y, x (0 or 1: none) */
     double tmacs;   /* CONV: the multiply-adds of the conv it stands for, when it does more (a space-to-depth's zero taps) */
     int rbf;
     int hm, *hsl;                     /* GPU, a map: hm > 1 the kernels of hm identical maps fused horizontally (lower.c hfuse), member m
@@ -225,7 +228,7 @@ typedef struct glaunch {
 /* plan.c: a copy between the arena and host memory before kernel `at` (dir 0 down, 1 up) */
 /* the transfers' state on one device: NWC_MEM_OVERLAP's copy streams (downloads, uploads: both directions at once), each
    transfer's start and done events, and the host memory they go to (pinned) */
-typedef struct { void *xcs[2], **xev, *xhost; } jxstate;
+typedef struct { void *xcs[2], **xev, *xhost; size_t xhn; int xreg; } jxstate;   /* (xreg: xhost mapped here and registered, nwc_pin_alloc) */
 typedef struct { int at, dir, slot; size_t hoff, bytes; int join; } jxfer;   /* join >= 0 (NWC_MEM_OVERLAP): on the copy stream, the
                                                                              kernels waiting for it before kernel `join` (nk: the step's end) */
 typedef struct jprog {
@@ -252,6 +255,11 @@ typedef struct jprog {
     char *ptx;                        /* GPU */
     const char **kn;                  /* GPU: each kernel's name, from its text (nwc_kcanon), interned */
     void **kmod;                      /* GPU: each kernel's module (struct __mcuda_module *: the program in parts, compiled side by side) */
+    /* GPU, a cold build's first run overlapped with its precompile (jit.c ov_*): each kernel's part, each part's range of the
+       workers' sequence numbers and whether it is loaded; novq parts still pending (0: none), the precompile stamp to write */
+    int *ovk, *ovq, novq;
+    unsigned char *ovld;
+    char *ovst;
     void *arena;
     int ashared;                      /* GPU: arena is the shared one (jit.c sharena), not its own */
     gcfg *cfg;                        /* GPU: the schedule of each GEMM kernel */

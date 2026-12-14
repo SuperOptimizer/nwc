@@ -46,6 +46,10 @@ SRC=${SRC:-$HW/src} LOCK=${LOCK:-$HW/lock}
 mkdir -p "$HW"
 export NWC_MCC NWC_CACHE=$CACHE
 unset NWC_ACT NWC_GRAPHOPT NWC_GEMM NWC_TUNE NWC_SEARCH NWC_SASS MCUDA_CACHE
+# (own SASS strict in every job: a kernel our assembler refuses stops the job, mcuda's line naming the kernel and the
+# instruction ("mcuda: fatal: KERNEL: no code of our own for it: WHY"), not handed quietly to NVIDIA's ptxas - zero
+# fallbacks on sm_120 in every net and suite, 2026-12-14, kept so. ref runs NVIDIA's assembler: nothing to refuse there)
+export MCUDA_SASS_STRICT=${MCUDA_SASS_STRICT:-1}
 
 case $cmd in
 release)
@@ -87,6 +91,9 @@ JOB=$1 SHARED=0
 # (SHARED=GB: a job whose GPU memory is known, beside other such jobs of this run: the lock shared, and a net's step
 # planned for GB (NWC_VRAM), not for whatever another job left free when it was lowered: the same plan whatever ran beside)
 case ${2:-} in SHARED=[1-9]*) SHARED=1 GB=${2#SHARED=} ;; esac
+# (a job beside others on one GPU: libcuda, the driver checked beside other contexts; nvrm, mcuda's default, runs the
+# jobs that have their GPU to themselves - README "The GPU driver")
+[ $SHARED = 1 ] && [ -z "${MCUDA_DRIVER:-}" ] && export MCUDA_DRIVER=libcuda
 O=$HW/out/$(echo "$JOB" | tr ':/' '__')
 mkdir -p "$O"
 # the host's lock: one job at a time, and only this run's
@@ -138,6 +145,7 @@ suite_check() {
     # keeps in its work dir (jobs/JOB.out): the pod and its log go with it, and 039f9e24's joint_gopt failure kept only the
     # RESULT line, 2026-12-11)
     if [ "$failed" != 0 ]; then
+        shown=   # (set -u: unset, it ended the job with "shown: parameter not set" and no RESULT - 584d08b7's ref, 2026-12-13)
         for t in $(echo "${fl#failed:}" | tr ',' ' ' | head -c 4000); do
             [ "$(printf '%s\n' "$shown" | wc -w)" -lt 10 ] || break; shown="$shown $t"
             echo "=== $t (failed): its output, the last 200 lines"
@@ -180,7 +188,7 @@ mode:*)
     NWC_TEST_FULL=${TESTFULL:-0} NWC_TEST_NOPLAINS=$np NWC_TEST_MODES=$m NWC_TEST_J=${NWC_TEST_J:-${TESTJ:-8}} NWC_TEST_REQUIRE_GPU=1 OUT=$O timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
     suite_check "$O/t-$m.log" ;;
 ref)
-    NWC_TEST_FULL=${TESTFULL:-0} NWC_SASS=ptxas MCUDA_CACHE=$CACHE/mcudahw-ptxas NWC_TEST_MODES=def NWC_TEST_J=${NWC_TEST_J:-${TESTJ:-8}} NWC_TEST_REQUIRE_GPU=1 OUT=$O \
+    NWC_TEST_FULL=${TESTFULL:-0} NWC_SASS=ptxas MCUDA_SASS_STRICT=0 MCUDA_CACHE=$CACHE/mcudahw-ptxas NWC_TEST_MODES=def NWC_TEST_J=${NWC_TEST_J:-${TESTJ:-8}} NWC_TEST_REQUIRE_GPU=1 OUT=$O \
         timeout 5400 sh scripts/testmodes.sh > "$O/testmodes.out" 2>&1
     suite_check "$O/t-def.log" ;;
 cpu)
