@@ -283,7 +283,9 @@ reverse, e / f A / B on the e5m2 grid, g A e5m2 B e2m1), all as e4m3 codes on th
 e4m3 one; under a per-32 scale e5m2's range buys nothing e4m3's does not). The operands are rounded once a GEMM (`<name>_p`,
 emit.c `emit_cu_gemm_pre`) into codes [batch][rows][K] and scales [batch][K / 32][rows]; the GEMM copies k tiles of 64 code
 bytes a row by cp.async into a ring of 4 stages (3 where 4 do not fit) in dynamic shared memory, tiles up to 128 x 256.
-Both operands e2m1 run packed, two codes a byte, on kind::mxf4's m16n8k64.
+Both operands e2m1 run packed, two codes a byte, on kind::mxf4's m16n8k64. The pre-pass reads an operand laid out along its
+rows (a weight gradient's X^T and dY^T, a [K][N] weight) a row a lane, coalesced; a tensor only GEMMs read is stored bf16 for
+block-scaled readers too, so the pre-pass reads half the bytes (one rounding more: f32 -> bf16 -> the codes).
 
 Checkpoints record the precision their weights were trained in (`nwc.prec.train`, in nwc's format and safetensors metadata;
 `nt_prec_trained`): the format most of the training step's stored activations took under NWC_PREC, or NWC_ACT's, else the
