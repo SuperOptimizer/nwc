@@ -4387,7 +4387,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             const int s = L.slot[i];
             const char *gm = getenv("NWC_GEMM");
             const int cv = wide && sbc && gm && !strcmp(gm, "bf16") && dconv_fwd(&L, t) && !conv_fma(&L, t) && !t->smask && s >= 0 &&
-                           p->slot[s].cl >= t->shape[1];   /* (a direct conv's epilogue: kern qo, a channels-last buffer) */
+                           (!p->slot[s].cl || p->slot[s].cl >= t->shape[1]);   /* (a direct conv's epilogue: kern qo) */
             const int prod = (t->op >= OP_NEG && t->op <= OP_WHERE && !is_kernel_op(t)) || (wide && t->op == OP_MATMUL && !mm_tiny(t) && !t->a[0]) || cv;
             if (s < 0 || is_leaf(t) || t->op == OP_QUANT || !prod || p->slot[s].kind != SB_TEMP || (p->slot[s].cl && !wide) || p->slot[s].dt != NT_F32 ||
                 t->dt != NT_F32 || t->rank < (wide ? 2 : 4) || (double)nwc_numel(t) * 4 < mb || L.ep[i] || L.absorb[i] || L.stat_of[i] >= 0 || L.vst_of[i] >= 0 ||

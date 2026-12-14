@@ -1470,7 +1470,10 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
                         for (int h = 0; h < 2; h++) {
                             if (k->qx) sb(b, "            { const uint16_t u = nwc_stbf(fv%d%d);\n", i, h);
                             else sb(b, "            { const uint16_t u = nwc_stbf(fv%d%d); d%d_%d_%d = nwc_float((uint32_t)u << 16);\n", i, h, i, j, 2 * h + x);
-                            sb(b, "              if (ok && co%d%d < %lld) b%d[pos * %lld + co%d%d] = u; }\n", i, h, cl, o, cl, i, h);
+                            if (cl) sb(b, "              if (ok && co%d%d < %lld) b%d[pos * %lld + co%d%d] = u; }\n", i, h, cl, o, cl, i, h);
+                            else   /* (a row-major buffer: NWC_STORE_BF16's) */
+                                sb(b, "              if (ok && co%d%d < %lld) b%d[(n * %lld + co%d%d) * %lld + (pz * %lld + py) * %lld + px] = u; }\n", i, h, Co, o, Co, i, h,
+                                   F0 * F1 * F2, F1, F2);
                         }
                     sb(b, "        }\n");
                     i0 = i1;
