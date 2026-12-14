@@ -19,7 +19,7 @@ acc:winding-untuned 150
 # (scripts/intgate.sh job slots; planned for GB, NWC_VRAM): its train step's peak on the whole card (2026-12-10, the VRAM
 # agent's netpeaks: process MiB, train >= infer) + 1 GB for the precompile workers' contexts, for the nets under ~7 GB;
 # the rest (their planner fills the card) take a GPU alone
-smoke:dinovol_vit 600 24
+smoke:dinovol_vit 600 12   # (NWC_SMOKE=1: 64^3 crops, dry plan on a 5060 Ti: 4.0 GB arena + 4.0 GB parameters and optimiser state)
 smoke:dino_train 420 4
 smoke:papyrus 360 7
 smoke:ift3 300 2
