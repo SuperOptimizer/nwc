@@ -365,6 +365,7 @@ static int volume(const char *model, const char *in, const char *out)
 
 int main(int argc, char **argv)
 {
+    setenv("NWC_UP_FUSE", "1", 0);   /* (the decoder's 2x upsamples as shifted reads, not matmuls: lib/ops.c up2) */
     if (getenv("N2I_W")) Wd = atoi(getenv("N2I_W"));
     for (int i = 1; i + 1 < argc; i++)   /* options, taken out of argv */
         if (!strcmp(argv[i], "--width") || !strcmp(argv[i], "--blend") || !strcmp(argv[i], "--below") || !strcmp(argv[i], "--arch")) {
