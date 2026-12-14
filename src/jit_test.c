@@ -174,6 +174,11 @@ static void wide_check(void *c, int64_t a, int64_t e)   /* rows of z: [a, e) of 
     wide_t *t = c;
     const int64_t L = t->L, W = t->W, P = (W + 4095) / 4096;
     int64_t bad = 0, first = -1;
+    /* (read once: getenv takes the C library's lock, and a dry run's z is all zeros - every element wrong, 2.4 G
+       getenv calls from every core contending for that lock: MCUDA_DRY=1 ran this test past a 900 s timeout, 84% of
+       the time in the kernel's futex spinlock) */
+    static int verbose = -1;
+    if (verbose < 0) verbose = getenv("NWC_WIDE_V") != nullptr;
     for (int64_t q = a; q < e; q++) {
         const int64_t r = q / 4096, c0 = q % 4096 * P, c1 = c0 + P < W ? c0 + P : W;
         for (int64_t c = c0; c < c1; c++) {
@@ -181,7 +186,7 @@ static void wide_check(void *c, int64_t a, int64_t e)   /* rows of z: [a, e) of 
             const float want = rr >= 0 && rr < 21 && cc >= 0 && cc < L ? t->x[((rr % 3) * 7 + rr / 3) * L + cc] : 0;
             if (t->z[r * W + c] != want) {
                 if (!bad++) first = r * W + c;
-                if (getenv("NWC_WIDE_V"))
+                if (verbose)
                     printf("    z[%lld][%lld] %g, not %g\n", (long long)r, (long long)c, (double)t->z[r * W + c], (double)want);
             }
         }
