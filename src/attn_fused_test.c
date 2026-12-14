@@ -140,6 +140,9 @@ static int test_attn_fused(void)
                     setenv("NWC_ATTN_FP8_BWD", "1", 1);
                     run(c, BK_GPU, 1, o2);
                     bad |= cmp("gpu fp8 bwd", c, ref, o2, 0.2);
+                    setenv("NWC_ATTN_FP8_BWD", "2", 1);   /* (dK and dQ too) */
+                    run(c, BK_GPU, 1, o2);
+                    bad |= cmp("gpu fp8 bwd2", c, ref, o2, 0.2);
                     unsetenv("NWC_ATTN_FP8_BWD");
                 }
                 unsetenv("NWC_ATTN_FA2");
