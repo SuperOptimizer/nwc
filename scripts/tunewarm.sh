@@ -9,12 +9,14 @@
 # noted in build/tunewarm.txt), then `scripts/tunepicks.sh -m` puts this device's picks into src/tune_picks.inc (commit it).
 # Perf measurement, not a gate: run it from an nwc tree on main after `make examples`, with the mcc main uses:
 #   ssh forlindesk2 'cd /data/fin-nwc && git checkout -q origin/main && make MCC=... examples && sh scripts/tunewarm.sh'
-# -n: the plan only. NET: winding (infer and train, the atlas checkpoint) or a net of examples/nets (train 2 steps, infer 1).
-# Default: the priority nets (winding, ultra, ufsm_tiny, lasagna, ink3d).
+# -n: the plan only. NET: winding (infer and train, the atlas checkpoint), n2i (recon's denoiser: a random width-16 model and a
+# synthetic 128x512x2048 scan, inferred as recon runs it - NWC_GEMM=bf16, 128x512x512 tiles) or a net of examples/nets (train
+# 2 steps, infer 1). Default: the priority nets (winding, ultra, ufsm_tiny, lasagna, ink3d, n2i). No kernels go to HF (the
+# user's rule: no build artifacts there); the picks come back in build/tunewarm.txt.
 set -u
 dry=0
 [ "${1:-}" = -n ] && { dry=1; shift; }
-NETS=${*:-winding ultra ufsm_tiny lasagna ink3d}
+NETS=${*:-winding ultra ufsm_tiny lasagna ink3d n2i}
 here=$(cd "$(dirname "$0")/.." && pwd)
 MCC=${NWC_MCC:-$HOME/.local/mcc/mcc}
 GPU=${TUNEWARM_GPU:-vast}
@@ -23,7 +25,7 @@ GPU=${TUNEWARM_GPU:-vast}
 # and build/tunewarm.txt brought back for tunepicks.sh here)
 if [ "$GPU" = vast ] && [ $dry = 0 ]; then
     cd "$here" || exit 1; mkdir -p build; t00=$(date +%s)
-    RUN_FETCH=build/tunewarm.txt RUN_HFPUT=1 sh scripts/gpurun.sh -g vast${TUNEWARM_VAST:+:$TUNEWARM_VAST} \
+    RUN_FETCH=build/tunewarm.txt sh scripts/gpurun.sh -g vast${TUNEWARM_VAST:+:$TUNEWARM_VAST} \
         env TUNEWARM_GPU=here sh scripts/tunewarm.sh $NETS || echo "tunewarm: the vast run failed"
     [ -s build/tunewarm.txt ] && sh scripts/tunepicks.sh -u build/tunewarm.txt
     echo "tunewarm: $(($(date +%s) - t00)) s (vast); commit src/tune_picks.inc"; exit 0
@@ -51,6 +53,16 @@ for n in $NETS; do
     if [ "$n" = winding ]; then
         run winding.infer build/examples/winding infer "$CKPT" --bench 1
         run winding.train build/examples/winding train "$CKPT" --steps 2
+    elif [ "$n" = n2i ]; then   # (the kernels of recon's runs: a random model and scan give the same ones - a7da's n2ilint.sh)
+        D=$here/build/tunewarm/n2i; mkdir -p "$D"
+        printf '%s\n' '#include <stdio.h>' '#include <stdlib.h>' '#include <stdint.h>' \
+            'int main(int c, char **v) { long n = atol(v[1]); FILE *f = fopen(v[2], "wb"); uint64_t s = 88172645463325252ull; float b[4096];' \
+            '  for (long i = 0; i < n; i += 4096) { for (int k = 0; k < 4096; k++) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; b[k] = 0.02f + 0.01f * (float)((s >> 40) & 0xffff) / 65536.0f; }' \
+            '    fwrite(b, 4, (size_t)(n - i < 4096 ? n - i : 4096), f); } return fclose(f); }' > "$D/gen.c"
+        "$MCC" -O2 "$D/gen.c" -o "$D/gen" && "$D/gen" $((64 * 64 * 64)) "$D/p_0.f32" && cp "$D/p_0.f32" "$D/p_1.f32" && "$D/gen" $((128 * 512 * 2048)) "$D/in.f32" &&
+            (cd "$D" && NWC_TUNE=0 "$here/build/examples/n2i" train m.nwc 0 64,64,64 p > train.log 2>&1) || echo "tunewarm: n2i's model and scan failed"
+        run n2i.infer env NWC_GEMM=bf16 N2I_TILE=128,512,512 build/examples/n2i infer "$D/m.nwc" 128,512,2048 "$D/in.f32" "$D/out.f32"
+        rm -f "$D/in.f32" "$D/out.f32"
     else
         run "$n.train" build/examples/nets/$n train 2
         run "$n.infer" build/examples/nets/$n infer 1
