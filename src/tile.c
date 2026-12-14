@@ -543,7 +543,7 @@ static void valid(const axres *r, int64_t T, int64_t *jlo, int64_t *jhi)
     }
 }
 
-typedef struct { axres ax[3]; int m; } field;
+typedef struct { axres ax[3]; int m; int64_t small[3]; } field;   /* small: per axis the longest probe found too small (analyse) */
 
 /* window mode (opts.halo > 0): no field analysis; the net built once on a probe of 2 periods (at least 32) gives the scale and
    the output channels; the valid core is the tile less halo input voxels (in output voxels, rounded up) at each side */
@@ -570,7 +570,7 @@ static int analyse_window(nt_net_fn net, void *ctx, nt_vol_opts *o, field *fd)
     return 0;
 }
 
-static int analyse(nt_net_fn net, void *ctx, nt_vol_opts *o, field *fd)
+static int analyse_net(nt_net_fn net, void *ctx, nt_vol_opts *o, field *fd)
 {
     const int ms[4] = {16, 32, 64, 128};
     memset(fd, 0, sizeof *fd);
@@ -594,6 +594,7 @@ static int analyse(nt_net_fn net, void *ctx, nt_vol_opts *o, field *fd)
                 if (rc < 0) break;
                 m = mm;
                 if (rc == 0) break;
+                if (P > fd->small[a]) fd->small[a] = P;
                 if (P >= 2048 || P >= 4 * V) {   /* never clear of the borders: the axis is not tiled */
                     fd->ax[a].untileable = 1, fd->ax[a].A = fd->ax[a].den;
                     rc = 0;
@@ -620,6 +621,78 @@ static int analyse(nt_net_fn net, void *ctx, nt_vol_opts *o, field *fd)
             if (c0 - r->lo[rr] > o->halo_lo[a]) o->halo_lo[a] = c0 - r->lo[rr];
             if (r->hi[rr] - c0 > o->halo_hi[a]) o->halo_hi[a] = r->hi[rr] - c0;
         }
+    }
+    return 0;
+}
+
+/* the graph's structure on a small probe, a hash: ops, types, shapes, attributes and wiring (step nodes by their place in the step,
+   persistent ones by identity; parameter values left out: the field does not depend on them). 0: the net does not build there */
+static uint64_t net_print(nt_net_fn net, void *ctx, int cin)
+{
+    const int64_t pr[3] = {64, 16, 16};
+    float *zeros = calloc((size_t)(pr[0] * pr[1] * pr[2] * cin), sizeof *zeros);
+    nt x, y;
+    if (!zeros || build(net, ctx, cin, pr, zeros, &x, &y)) return free(zeros), 0;
+    int n;
+    nt_node **all = collect(y, &n);
+    uint64_t hs = 0xcbf29ce484222325ull;
+    #define FP_MIX(v) (hs = (hs ^ (uint64_t)(v)) * 0x100000001b3ull)
+    const uint64_t id0 = x->id;
+    #define FP_REF(q) FP_MIX((q)->kind == NODE_PERSIST ? (uint64_t)(uintptr_t)(q) : (q)->id - id0 + 1)
+    for (int i = 0; i < n; i++) {
+        const nt_node *q = all[i];
+        FP_REF(q), FP_MIX(q->op), FP_MIX(q->dt), FP_MIX(q->rank), FP_MIX(q->nin), FP_MIX(q->kind);
+        for (int k = 0; k < q->rank; k++) FP_MIX(q->shape[k]);
+        for (int k = 0; k < NT_MAXDIM; k++) FP_MIX(q->a[k]), FP_MIX(q->b[k]);
+        for (int k = 0; k < 11; k++) FP_MIX(q->cv[k]);
+        uint64_t cb;
+        memcpy(&cb, &q->c, sizeof cb), FP_MIX(cb);
+        for (int k = 0; k < q->nin; k++) FP_REF(q->in[k]);
+    }
+    #undef FP_REF
+    #undef FP_MIX
+    free(all), free(zeros);
+    nwc_step_abort();
+    return hs ? hs : 1;
+}
+
+/* the field analysis (about a second for a U-Net) reused across calls on the same net: a volume run block by block (examples/n2i:
+   24 blocks for 128 full slices of PHerc0306B, 24 s of 76) analyses once. Reused when the net's structure (net_print), the input
+   channels and the probe options match, and the shape either matches or leaves the analysis unchanged (no axis untiled, every
+   probe found too small still under 4x the axis). NWC_FIELD_CACHE=0: analysed every call */
+static struct { int on; nt_net_fn net; void *ctx; int cin, probe; uint64_t fp; int64_t shape[3]; field fd; nt_vol_opts out; } fcache;
+static void field_copy(field *d, const field *s)
+{
+    *d = *s;
+    for (int a = 0; a < 3; a++) {
+        const axres *r = &s->ax[a];
+        const int64_t sq = r->lo ? r->A * r->num / r->den : 0;
+        d->ax[a].lo = r->lo ? memcpy(malloc((size_t)sq * sizeof *r->lo), r->lo, (size_t)sq * sizeof *r->lo) : nullptr;
+        d->ax[a].hi = r->hi ? memcpy(malloc((size_t)sq * sizeof *r->hi), r->hi, (size_t)sq * sizeof *r->hi) : nullptr;
+    }
+}
+static int analyse(nt_net_fn net, void *ctx, nt_vol_opts *o, field *fd)
+{
+    if (o->halo > 0 || (getenv("NWC_FIELD_CACHE") && !strcmp(getenv("NWC_FIELD_CACHE"), "0"))) return analyse_net(net, ctx, o, fd);
+    const uint64_t fp = net_print(net, ctx, o->cin);
+    if (fp && fcache.on && fcache.net == net && fcache.ctx == ctx && fcache.cin == o->cin && fcache.probe == o->probe && fcache.fp == fp) {
+        int ok = !memcmp(fcache.shape, o->shape, sizeof fcache.shape), same = 1;
+        for (int a = 0; a < 3; a++) same &= !fcache.fd.ax[a].untileable && 4 * o->shape[a] > fcache.fd.small[a];
+        if (ok || same) {
+            field_copy(fd, &fcache.fd);
+            o->cout = fcache.out.cout, o->exact = fcache.out.exact;
+            memcpy(o->scale_num, fcache.out.scale_num, sizeof o->scale_num), memcpy(o->scale_den, fcache.out.scale_den, sizeof o->scale_den);
+            memcpy(o->align, fcache.out.align, sizeof o->align);
+            memcpy(o->halo_lo, fcache.out.halo_lo, sizeof o->halo_lo), memcpy(o->halo_hi, fcache.out.halo_hi, sizeof o->halo_hi);
+            return 0;
+        }
+    }
+    if (analyse_net(net, ctx, o, fd)) return -1;
+    if (fp) {
+        if (fcache.on)
+            for (int a = 0; a < 3; a++) free(fcache.fd.ax[a].lo), free(fcache.fd.ax[a].hi);
+        fcache.on = 1, fcache.net = net, fcache.ctx = ctx, fcache.cin = o->cin, fcache.probe = o->probe, fcache.fp = fp;
+        memcpy(fcache.shape, o->shape, sizeof fcache.shape), field_copy(&fcache.fd, fd), fcache.out = *o;
     }
     return 0;
 }
