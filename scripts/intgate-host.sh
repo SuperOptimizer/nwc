@@ -138,6 +138,7 @@ suite_check() {
     # keeps in its work dir (jobs/JOB.out): the pod and its log go with it, and 039f9e24's joint_gopt failure kept only the
     # RESULT line, 2026-12-11)
     if [ "$failed" != 0 ]; then
+        shown=   # (set -u: unset, it ended the job with "shown: parameter not set" and no RESULT - 584d08b7's ref, 2026-12-13)
         for t in $(echo "${fl#failed:}" | tr ',' ' ' | head -c 4000); do
             [ "$(printf '%s\n' "$shown" | wc -w)" -lt 10 ] || break; shown="$shown $t"
             echo "=== $t (failed): its output, the last 200 lines"
