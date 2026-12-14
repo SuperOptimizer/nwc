@@ -2829,7 +2829,17 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
 {
     if (!p->plan) plan_gpu(p);
     const glaunch *l = &p->plan[i];
+    /* NWC_PROFILE_PARTS=1: a kernel with a preparation or a finish, each part's device time on stderr per launch ("PARTS name
+       clear pre main fin" ms, then the main grid): where a GEMM's split-K and pre-pass time goes */
+    static int pp = -1;
+    static cudaEvent_t pe[5];
+    if (pp < 0) pp = getenv("NWC_PROFILE_PARTS") && !strcmp(getenv("NWC_PROFILE_PARTS"), "1");
+    const int pt = pp && (l->pname || l->fname);
+    if (pt && !pe[0])
+        for (int j = 0; j < 5; j++) ck(cudaEventCreate(&pe[j]), "event");
+    if (pt) ck(cudaEventRecord(pe[0], stream), "event");
     if (l->zero >= 0) ck(cudaMemsetAsync(B[l->zero], 0, l->zbytes, stream), "memset");
+    if (pt) ck(cudaEventRecord(pe[1], stream), "event");
     void *args[512];
     for (int s = 0; s < l->ns; s++) args[s] = &B[l->sl[s]];
     const kern *k = &p->k[i];   /* (then its sizes: emit.c lift_on) */
@@ -2839,7 +2849,9 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
         const int e0 = __mcuda_launch(p->kmod[i], l->pname, l->pgrid, l->pblock, 0, stream, args);
         if (e0) nwc_fail("launch %s: CUDA error %d (%s)", l->pname, e0, cudaGetErrorString((cudaError_t)e0));
     }
+    if (pt) ck(cudaEventRecord(pe[2], stream), "event");
     const int e = __mcuda_launch(p->kmod[i], l->name, l->grid, l->block, l->shm, stream, args);
+    if (pt) ck(cudaEventRecord(pe[3], stream), "event");
     {   /* NWC_KDUMP=name: that kernel's launch on stderr (grid, block, shared bytes, each argument's buffer bytes), once -
            what a stand-alone run of its cubin needs (microc's SASS work) */
         static const char *kd;
@@ -2855,6 +2867,13 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
     if (!e && l->fname) {   /* (its finish: conv_cu.c stats_fin, emit.c emit_cu_gemm_fin) */
         const int e2 = __mcuda_launch(p->kmod[i], l->fname, l->fgrid, l->fblock, 0, stream, args);
         if (e2) nwc_fail("launch %s: CUDA error %d (%s)", l->fname, e2, cudaGetErrorString((cudaError_t)e2));
+    }
+    if (pt && !e) {
+        float ms[4] = {0};
+        ck(cudaEventRecord(pe[4], stream), "event");
+        ck(cudaEventSynchronize(pe[4]), "profile");
+        for (int j = 0; j < 4; j++) ck(cudaEventElapsedTime(&ms[j], pe[j], pe[j + 1]), "event");
+        fprintf(stderr, "PARTS %s clear %.3f pre %.3f main %.3f fin %.3f grid %u %u %u\n", l->name, ms[0], ms[1], ms[2], ms[3], l->grid[0], l->grid[1], l->grid[2]);
     }
     if (e) {
         char sg[400] = "";

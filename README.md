@@ -310,6 +310,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_HOSTTIME=1` | print where a step's host time goes |
 | `NWC_PROFILE=1` | per-kernel time, bytes, MACs, roofline at exit |
 | `NWC_PROFILE=min` | per-kernel fastest run (a shared GPU) |
+| `NWC_PROFILE_PARTS=1` | a kernel with a pre-pass or finish (GEMM split-K, block-scaled rounding): each part's device time per launch on stderr |
 | `NWC_PROFILE_TOP=n` | kernels listed (default 25) |
 | `NWC_PERFLINT=1` | perf sanitizer: slower paths taken, ranked by estimated ms lost, with fixes (`NWC_PERFLINT_TOP=n`, default 40) |
 | `NWC_REMARKS=path` | the remarks machine-readable (nwc-remark v1, nwc-kernel v1; `1`: stderr) |
