@@ -227,6 +227,8 @@ typedef struct glaunch {
     unsigned fgrid[3], fblock[3];   /* its launch shape */
     const char *pname;       /* a kernel to run before it (after the clearing) on the same buffers (emit.c emit_cu_gemm_pre, attn_cu.c attn_prep), or null */
     unsigned pgrid[3], pblock[3];
+    const char *aname;       /* a kernel before pname (emit.c emit_cu_gemm_amax: nvfp4's per-tensor maxima), or null */
+    unsigned agrid[3];
 } glaunch;
 /* plan.c: a copy between the arena and host memory before kernel `at` (dir 0 down, 1 up) */
 /* the transfers' state on one device: NWC_MEM_OVERLAP's copy streams (downloads, uploads: both directions at once), each
@@ -333,6 +335,7 @@ int nwc_conv_wino(const kern *);                                  /* CONV: its p
 void nwc_conv_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem, int *zero);
 int64_t nwc_conv_chunks(const kern *);
 void nwc_conv_desc(const kern *, char *buf, size_t n);
+int nwc_gemm_nv(const kern *);                                    /* <name>_a before <name>_p: nvfp4's operand maxima */
 int nwc_gemm_pre(const kern *);                                   /* <name>_p before it: the block-scaled GEMM's operands rounded once */
 void nwc_gemm_pre_grid(const kern *, unsigned grid[3], unsigned block[3]);
 int nwc_conv_fin(const kern *);   /* its statistics finished by a kernel of their own after it, k<i>_f (glaunch fname) */

@@ -661,6 +661,76 @@ static int bf16sum_case(double tol)
     printf("  e4m3 sites, a bias's sum beside the GEMMs: dW1 db1 max error / scale %.1e (%.1e without), %d tensors stored bf16 (%d without) %s\n", err / mx, e2 / mx, nb[0], nb[1], ok ? "ok" : "FAIL");
     return !ok;
 }
+/* nvfp4 (NWC_GEMM_MX=n, emit.c gemm_nv) against an emulation of its rounding (a7da's: per-tensor g = amax / 2688, a 16's
+   e4m3 scale amax_blk / (6 g) nearest even, values on e2m1 nearest even) and an f32 product: the layout, the scales and g
+   checked to the accumulation's rounding; and against the unrounded reference */
+static double nv_rq(double v, double step) { const double r = v / step, f = floor(r), d = r - f; return (d > .5 || (d == .5 && fmod(f, 2) != 0) ? f + 1 : f) * step; }
+static double nv_e4m3(double v)   /* (v >= 0) */
+{
+    if (v <= 0) return 0;
+    int e;
+    frexp(v, &e);   /* (v in [2^(e-1), 2^e)) */
+    double q = nv_rq(v, ldexp(1, (e - 1 < -6 ? -6 : e - 1) - 3));
+    return q > 448 ? 448 : q;
+}
+static double nv_e2m1(double v)
+{
+    const double a = fabs(v);
+    double q = a < 2 ? nv_rq(a, .5) : a < 4 ? nv_rq(a, 1) : nv_rq(a, 2);
+    if (q > 6) q = 6;
+    return v < 0 ? -q : q;
+}
+static void nv_round(const float *x, int R, int K, int rs, int ks, double *y)   /* (element (r, k) at r rs + k ks) */
+{
+    double am = 0;
+    for (int r = 0; r < R; r++)
+        for (int k = 0; k < K; k++) am = fmax(am, fabs(x[r * rs + k * ks]));
+    const float g = am > 0 ? (float)am / 2688.f : 1.f;   /* (in f32 as the pre-pass: the same scale choices) */
+    for (int r = 0; r < R; r++)
+        for (int k0 = 0; k0 < K; k0 += 16) {
+            float ab = 0;
+            for (int k = k0; k < k0 + 16 && k < K; k++) ab = fmaxf(ab, fabsf(x[r * rs + k * ks]));
+            const float sg = (float)nv_e4m3(ab / (6.f * g)) * g;
+            for (int k = k0; k < k0 + 16 && k < K; k++) y[r * K + k] = sg > 0 ? nv_e2m1(x[r * rs + k * ks] / sg) * (double)sg : 0;
+        }
+}
+const char *mcuda_backend(void);
+static int nv_case(double tol)
+{
+    if (strcmp(mcuda_backend(), "gpu") && !getenv("NWC_TEST_NV_CPU"))   /* (mcuda's CPU run time takes .ue4m3 scales from microcuda wf/ue4m3 on) */
+        return printf("  nvfp4 matmul: skipped on the CPU run time (NWC_TEST_NV_CPU=1: one with .ue4m3 scales)\n"), 0;
+    enum { M = 200, K = 96, N = 72 };
+    static float a[M * K], w[K * N], o[2][M * N];
+    static double qa[M * K], qw[N * K];
+    for (int i = 0; i < M * K; i++) a[i] = (float)sin(i * 0.731) * (1 + (i / K) % 5);
+    for (int i = 0; i < K * N; i++) w[i] = (float)cos(i * 0.377) * 0.3f;
+    char *gmx = getenv("NWC_GEMM_MX") ? strdup(getenv("NWC_GEMM_MX")) : nullptr;
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_GEMM_MX", "n", 1);
+    for (int pass = 0; pass < 2; pass++) {
+        nwc_set_backend(pass ? BK_GPU : BK_REF);
+        nwc_jit_reset();
+        nt_step_begin();
+        nt_out(nt_matmul(nt_input(NT_F32, 2, (int64_t[]){M, K}, a), nt_input(NT_F32, 2, (int64_t[]){K, N}, w)), o[pass]);
+        nt_step_end();
+        nt_free_all();
+    }
+    unsetenv("NWC_GEMM");
+    if (gmx) setenv("NWC_GEMM_MX", gmx, 1), free(gmx);
+    else unsetenv("NWC_GEMM_MX");
+    nwc_jit_reset();
+    nwc_set_backend(BK_CPU);
+    nv_round(a, M, K, K, 1, qa), nv_round(w, N, K, 1, N, qw);
+    double em = 0, er = 0, mx = 0;   /* (the scale: the largest sum of |a| |w|, the f32 products' cancellation aside) */
+    for (int i = 0; i < M; i++)
+        for (int j = 0; j < N; j++) {
+            double e = 0, sa = 0;
+            for (int k = 0; k < K; k++) e += qa[i * K + k] * qw[j * K + k], sa += fabs(a[i * K + k] * w[k * N + j]);
+            mx = fmax(mx, sa), em = fmax(em, fabs(o[1][i * N + j] - e)), er = fmax(er, fabs(o[1][i * N + j] - o[0][i * N + j]));
+        }
+    const int ok = fp_le(em, 1e-4 * mx) && fp_le(er, tol * mx);
+    printf("  nvfp4 matmul: against its emulated rounding max error / scale %.1e, against f32 %.1e %s\n", em / mx, er / mx, ok ? "ok" : "FAIL");
+    return !ok;
+}
 /* a GEMM site at e4m3 (NWC_PREC_SET): its A stored e4m3 by the producer's writer (prec.c qa_wrap; lowering orders the late nodes
    before the GEMM), against the reference and against A rounded by the GEMM's pre-pass (NWC_GEMM_QA=0) */
 static int qa_case(double tol)
@@ -720,7 +790,7 @@ static int test_jit_tensorcore(void)
     if (nwc_gpu_has(GPU_MXMMA)) {   /* the e4m3 block-scaled GEMM (NWC_GEMM_MX=8): 3 mantissa bits, 2^-4 an operand */
         setenv("NWC_GEMM_MX", "8", 1);
         r |= tc_case("bf16", 1.3e-1) | fold_case("mx8", 1.3e-1);
-        r |= cpa_cand_case(1.3e-1) | mx_wgrad_case("mx8", 6e-2) | qa_case(6e-2) | qa_wg_case(6e-2) | gpair_case_s(0, 1.3e-1, 1) | gsplit_case_s(0, 6e-1, 1) | bf16sum_case(1.0);   /* (e4m3 through both layers against max |grad|: 6.8e-1 either way; the check is against the f32-stored run) */   /* (the gate backward of e4m3 dz against max |out|: 4.6e-1 split or not, NWC_GEMM_PAIR_MX=0) */   /* (every schedule, the ring's tiles too) */
+        r |= cpa_cand_case(1.3e-1) | mx_wgrad_case("mx8", 6e-2) | qa_case(6e-2) | qa_wg_case(6e-2) | gpair_case_s(0, 1.3e-1, 1) | gsplit_case_s(0, 6e-1, 1) | bf16sum_case(1.0) | nv_case(1.5e-1);   /* (e4m3 through both layers against max |grad|: 6.8e-1 either way; the check is against the f32-stored run) */   /* (the gate backward of e4m3 dz against max |out|: 4.6e-1 split or not, NWC_GEMM_PAIR_MX=0) */   /* (every schedule, the ring's tiles too) */
         setenv("NWC_GEMM_RA", "1", 1);   /* (stored bf16 A rounded in the ring itself, emit.c gemm_ra) */
         r |= cpa_cand_case(1.3e-1);
         unsetenv("NWC_GEMM_RA");

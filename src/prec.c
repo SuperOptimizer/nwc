@@ -312,7 +312,7 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
         } else if (t->op == OP_MATMUL) {   /* the block-scaled GEMM: 8 e4m3, 4 e2m1, else bf16 (lower.c gmx); a[6] its SR seed */
             const char *sr = getenv("NWC_ACT_SR");
             const int gr = mm_grids(c);   /* (a mixed choice: A's and B's grids, a[1]; e4m3 codes, the e4m3 mma) */
-            seti(u, &t->a[5], c == '8' || gr ? NWC_W_E4M3 : c == '4' ? NWC_W_DEF : NWC_W_BF16);
+            seti(u, &t->a[5], c == '8' || gr ? NWC_W_E4M3 : c == '4' ? NWC_W_DEF : c == 'n' ? NWC_W_NV4 : NWC_W_BF16);   /* (n: nvfp4, emit.c gemm_nv) */
             seti(u, &t->a[1], gr);
             const int qf = qa_fmt(t, c);
             if (qf) {
@@ -1143,7 +1143,7 @@ static char *tab_line(const char *l, uint64_t sig, uint64_t ssig, int ns, char *
     int k, off = 0;
     if (sscanf(l, "%63s %15s %llx %d %n", nm, md, &sg, &k, &off) != 4 || !off || (sg != sig && sg != ssig) || k != ns) return nullptr;
     const char *a = l + off;
-    if ((int)strspn(a, "fb84xyefg") < ns) return nullptr;
+    if ((int)strspn(a, "fb84xyefgn") < ns) return nullptr;
     const char *d = strchr(a + ns, '@');
     *exact = 0;
     if (d) {
@@ -1388,14 +1388,14 @@ static char *site_set(int nr, nt_node *const *roots, const int *kinds, const sit
     int nset = 0;
     while (f && getline(&line, &cap, f) > 0) {
         if (line[0] == '\n' || (line[0] == '#' && line[1] != '#' && !(line[1] >= '0' && line[1] <= '9'))) continue;
-        if (sscanf(line, "%199s %7s", pat, fm) != 2 || strlen(fm) != 5 || strspn(fm, "fb84xyefg.") != 5) nwc_fail("NWC_PREC_SET: bad line: %s", line);
+        if (sscanf(line, "%199s %7s", pat, fm) != 2 || strlen(fm) != 5 || strspn(fm, "fb84xyefgn.") != 5) nwc_fail("NWC_PREC_SET: bad line: %s", line);
         int lo = -1, hi = -1;
         if (pat[0] == '#' && sscanf(pat + 1, "%d-%d", &lo, &hi) < 1) nwc_fail("NWC_PREC_SET: bad range: %s", pat);
         if (lo >= 0 && hi < 0) hi = lo;
         for (int i = 0; i < ns; i++) {
             if (!S[i].t || head[i] || fm[S[i].kind] == '.') continue;
             const int hit = lo >= 0 ? i >= lo && i <= hi : !strcmp(pat, "*") || strstr(site_op(&S[i], op, sizeof op), pat);
-            if (hit && strchr("xyefg", fm[S[i].kind]) && S[i].t->op != OP_MATMUL) continue;   /* (the mixed choices a GEMM's alone) */
+            if (hit && strchr("xyefgn", fm[S[i].kind]) && S[i].t->op != OP_MATMUL) continue;   /* (the mixed choices a GEMM's alone) */
             if (hit) o[i] = fm[S[i].kind], nset++;
         }
     }

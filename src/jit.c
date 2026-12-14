@@ -2154,6 +2154,12 @@ static const char *kc_fin(const char *name)   /* <name>_f, interned */
     snprintf(b, sizeof b, "%s_f", name);
     return kc_intern(b);
 }
+static const char *kc_amx(const char *name)   /* <name>_a, interned (before <name>_p) */
+{
+    char b[48];
+    snprintf(b, sizeof b, "%s_a", name);
+    return kc_intern(b);
+}
 static const char *kc_pre(const char *name)   /* <name>_p, interned (a kernel before it) */
 {
     char b[48];
@@ -2771,6 +2777,10 @@ static void plan_gpu(jprog *p)
                 snprintf(b, sizeof b, "k%d_p", i);
                 l->pname = p->kn ? kc_pre(p->kn[i]) : strdup(b);
                 nwc_gemm_pre_grid(k, l->pgrid, l->pblock);
+                if (nwc_gemm_nv(k)) {
+                    snprintf(b, sizeof b, "k%d_a", i);
+                    l->aname = p->kn ? kc_amx(p->kn[i]) : strdup(b), l->agrid[0] = 256, l->agrid[1] = 2, l->agrid[2] = 1;
+                }
             }
             work = 0;
         } else if (k->kind == K_ATTN && (nwc_attn_tc(k) || nwc_attn_simt(k))) {
@@ -2845,6 +2855,10 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
     const kern *k = &p->k[i];   /* (then its sizes: emit.c lift_on) */
     if (l->ns + k->npv > 512) nwc_fail("launch %s: %d arguments", l->name, l->ns + k->npv);
     for (int j = 0; j < k->npv; j++) args[l->ns + j] = (void *)&k->pv[j];
+    if (l->aname) {   /* (nvfp4's operand maxima: emit.c emit_cu_gemm_amax) */
+        const int ea = __mcuda_launch(p->kmod[i], l->aname, l->agrid, l->pblock, 0, stream, args);
+        if (ea) nwc_fail("launch %s: CUDA error %d (%s)", l->aname, ea, cudaGetErrorString((cudaError_t)ea));
+    }
     if (l->pname) {   /* (its preparation: emit.c emit_cu_gemm_pre, attn_cu.c attn_prep) */
         const int e0 = __mcuda_launch(p->kmod[i], l->pname, l->pgrid, l->pblock, 0, stream, args);
         if (e0) nwc_fail("launch %s: CUDA error %d (%s)", l->pname, e0, cudaGetErrorString((cudaError_t)e0));
@@ -3089,11 +3103,12 @@ static void ov_wait(jprog *p, int i)
     const double t0 = nwc_wall();
     while (!pool_done(p->ovq[2 * s], p->ovq[2 * s + 1])) pool_pump(1000);
     if (__mcuda_load && (!getenv("NWC_PRELOAD") || strcmp(getenv("NWC_PRELOAD"), "0"))) {
-        const char **nm = malloc(sizeof *nm * 3 * (size_t)p->nk);
+        const char **nm = malloc(sizeof *nm * 4 * (size_t)p->nk);
         int n = 0;
         for (int j = 0; j < p->nk; j++) {
             if (p->ovk[j] != s) continue;
             const glaunch *l = &p->plan[j];
+            if (l->aname) nm[n++] = l->aname;
             if (l->pname) nm[n++] = l->pname;
             nm[n++] = l->name;
             if (l->fname) nm[n++] = l->fname;
@@ -3122,11 +3137,12 @@ static void preload(jprog *p)
     if (off < 0) off = getenv("NWC_PRELOAD") && !strcmp(getenv("NWC_PRELOAD"), "0");
     if (off || !__mcuda_load || !p->kmod || !p->nk) return;
     if (!p->plan) plan_gpu(p);
-    const char **nm = malloc(sizeof *nm * 3 * (size_t)p->nk);
+    const char **nm = malloc(sizeof *nm * 4 * (size_t)p->nk);
     for (int i = 0, j; i < p->nk; i = j) {
         int n = 0;
         for (j = i; j < p->nk && p->kmod[j] == p->kmod[i]; j++) {
             const glaunch *l = &p->plan[j];
+            if (l->aname) nm[n++] = l->aname;
             if (l->pname) nm[n++] = l->pname;
             nm[n++] = l->name;
             if (l->fname) nm[n++] = l->fname;
