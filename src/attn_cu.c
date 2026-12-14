@@ -872,7 +872,7 @@ static void emit_bwd(sbuf *b, const jprog *p, int ki, const aplan *c)
     s_tile(b, "s", "kf", "qa", c->QS, c->Dp);
     s_mask(b, k, c, "j0 + w * 16", "i0", 1);
     for (int n = 0; n < 8; n++)
-        for (int e = 0; e < 4; e++) sb(b, "        s%d_%d = fa_ex2(s%d_%d - lse2[%d + 2 * t]);\n", n, e, n, e, n * 8 + (e & 1));
+        for (int e = 0; e < 4; e++) sb(b, getenv("NWC_ATTN_XPB") && atoi(getenv("NWC_ATTN_XPB")) & 4 ? "        s%d_%d = (s%d_%d - lse2[%d + 2 * t]);\n" : "        s%d_%d = fa_ex2(s%d_%d - lse2[%d + 2 * t]);\n", n, e, n, e, n * 8 + (e & 1));
     s_to_a(b, "s", "pa");
     pv_tile(b, "dv", "pa", "ga", c->VS, NO);
     s_tile(b, "dp", "vf", "ga", c->VS, c->Dvp);
@@ -925,7 +925,7 @@ static void emit_bwd2(sbuf *b, const jprog *p, int ki, const aplan *c)
     s_tile(b, "s", "kf", "qa", c->QS, c->Dp);
     s_mask(b, k, c, "j0 + w * 16", "i0", 1);
     for (int n = 0; n < 8; n++)
-        for (int e = 0; e < 4; e++) sb(b, "        s%d_%d = fa_ex2(s%d_%d - lse2[%d + 2 * t]);\n", n, e, n, e, n * 8 + (e & 1));
+        for (int e = 0; e < 4; e++) sb(b, getenv("NWC_ATTN_XPB") && atoi(getenv("NWC_ATTN_XPB")) & 4 ? "        s%d_%d = (s%d_%d - lse2[%d + 2 * t]);\n" : "        s%d_%d = fa_ex2(s%d_%d - lse2[%d + 2 * t]);\n", n, e, n, e, n * 8 + (e & 1));
     s_to_a(b, "s", "pa");
     pv_tile(b, "dv", "pa", "ga", c->VS, NO);
     s_tile(b, "dp", "vf", "ga", c->VS, c->Dvp);
@@ -1766,7 +1766,7 @@ static void emit_bwd3(sbuf *b, const jprog *p, int ki, const aplan *c)
     s_mask(b, k, c, "j0 + w * 16", "i0", 1);
     if (fastk) sb(b, "        }\n");
     for (int n = 0; n < 8; n++)
-        for (int e = 0; e < 4; e++) sb(b, "        s%d_%d = fa_ex2(s%d_%d - lse2[%d + 2 * t]);\n", n, e, n, e, n * 8 + (e & 1));
+        for (int e = 0; e < 4; e++) sb(b, getenv("NWC_ATTN_XPB") && atoi(getenv("NWC_ATTN_XPB")) & 4 ? "        s%d_%d = (s%d_%d - lse2[%d + 2 * t]);\n" : "        s%d_%d = fa_ex2(s%d_%d - lse2[%d + 2 * t]);\n", n, e, n, e, n * 8 + (e & 1));
     s_to_a(b, "s", "pa");
     pv_tile(b, "dv", "pa", "ga", c->VS, NO);
     s_tile(b, "dp", "vf", "ga", c->VS, c->Dvp);
@@ -1782,7 +1782,9 @@ static void emit_bwd3(sbuf *b, const jprog *p, int ki, const aplan *c)
     if (!DB) sb(b, "        if (i0 + 64 < ihi) FA_ISSUE(0, i0 + 64);\n        asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n");
     /* dq: warp w queries (w & 3) 16..; 8 warps: n tiles of its half (w >> 2) */
     const int nh = c->NW / 4, h = NQ / nh;
-    for (int half = 0; half < nh; half++) {
+    /* (NWC_ATTN_XPB: dev ablations for timing only, results wrong: 1 no dq, 2 no dq atomics, 4 no exp) */
+    const int xpb = getenv("NWC_ATTN_XPB") ? atoi(getenv("NWC_ATTN_XPB")) : 0;
+    for (int half = 0; half < nh && !(xpb & 1); half++) {
         const int n0 = half * h, n1 = half == nh - 1 ? NQ : n0 + h;
         if (nh > 1) sb(b, "        %sif ((w >> 2) == %d) {\n", half ? "else " : "", half);
         else sb(b, "        {\n");
@@ -1795,6 +1797,7 @@ static void emit_bwd3(sbuf *b, const jprog *p, int ki, const aplan *c)
                 const int col = n * 8 + (e & 1), hh = e >> 1;
                 sb(b, "            if (ia + %d < %lldll", hh * 8, (long long)c->Sq);
                 if (col + 7 >= c->D) sb(b, " && %d + 2 * t < %lld", col, (long long)c->D);
+                if (xpb & 2) { sb(b, ") { if (dq%d_%d == 1.2345f) bad%d = 1; }\n", n, e, hh); continue; }
                 sb(b, ") { const float x_ = dq%d_%d * s%d; if (fabsf(x_) < %af) atomicAdd(d%d + %d + 2 * t, (unsigned long long)(long long)x_); else bad%d = 1; }\n",
                    n, e, hh, b3_lim(c), hh, col, hh);
             }
