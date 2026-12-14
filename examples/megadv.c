@@ -1136,19 +1136,27 @@ static int read_layout(const char *js)
 /* one feed file (Bf samples, the layout's) into b's rows i0 .. i0 + Bf: the views, their robust stats (p1, p99, median, MAD ->
    1 / (1.4826 MAD); the locals' from the bytes when the feed has none), the iBOT masks, cross-resolution flags (xres), up-res
    targets and weights, and with i0 = 0 the up-res offset (the micro-batch's: its first sample's); 0, or -1 on a short or bad file */
-static int read_feed(const char *path, sslb *b, const sslc *c, int64_t i0, uint8_t *xres)
+/* a feed file decoded (the layout's FBYTES), or null */
+static uint8_t *feed_load(const char *path)
 {
     size_t zn;
     char *z = slurp(path, &zn);
-    if (!z) return -1;
+    if (!z) return nullptr;
     uint8_t *r = malloc((size_t)FBYTES + 1);
     const size_t got = ZSTD_decompress(r, (size_t)FBYTES + 1, z, zn);   /* (a frame without its size too: the capacity bounds it) */
     free(z);
     if (ZSTD_isError(got) || got != (size_t)FBYTES) {
         fprintf(stderr, "megadv train: %s: %s\n", path, ZSTD_isError(got) ? ZSTD_getErrorName(got) : "not the layout's size");
         free(r);
-        return -1;
+        return nullptr;
     }
+    return r;
+}
+/* a decoded feed file r (freed here) into the batch's samples from i0 */
+static int read_feed(const uint8_t *r0, sslb *b, const sslc *c, int64_t i0, uint8_t *xres)
+{
+    uint8_t *r = (uint8_t *)r0;
+    if (!r) return -1;
     const int64_t s3 = c->s * c->s * c->s, L = c->L;
     const farr *g = fa("globals"), *l = fa("locals"), *st = fa("stats"), *ls = fa("lstats"), *m = fa("masks"), *x = fa("xres"), *uo = fa("upoff"), *ut = fa("uptgt"), *uw = fa("upw");
     const int64_t Bf = g->sh[0];
@@ -1181,6 +1189,117 @@ static int read_feed(const char *path, sslb *b, const sslc *c, int64_t i0, uint8
     return 0;
 }
 static int cmpstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static int list_feed(const char *dir, char ***out);
+/* the feed read ahead (MEGADV_PREFETCH=0: not): a thread decodes the files in the order the step loop takes them - with --cycle
+   the list's, else the live feed's oldest file not yet read ahead, as the loop took them - up to cap files ahead,
+   while the GPU runs the step. The loop takes them in that order (deterministic); a live file is unlinked once taken, as before.
+   (Each decode ~80 ms for a 31 MB file: G16 on 4 GPUs read 16 a step on the loop's thread, 4.75 -> ~6.1 s a step) */
+#include <pthread.h>
+typedef struct { char *path; uint8_t *buf; } pfent;
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t th;
+    const char *dir;
+    char **fl;
+    int nf, cap, on, stop;
+    int64_t made, taken;   /* files decoded, files taken (sequence numbers) */
+    pfent *q;
+} PF = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER};
+static void *pf_main(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&PF.mu);
+        while (!PF.stop && PF.made - PF.taken >= PF.cap) pthread_cond_wait(&PF.cv, &PF.mu);
+        const int stop = PF.stop;
+        const int64_t s = PF.made;
+        pthread_mutex_unlock(&PF.mu);
+        if (stop) return nullptr;
+        char fp[1100];
+        if (PF.fl) snprintf(fp, sizeof fp, "%s/%s", PF.dir, PF.fl[s % PF.nf]);
+        else {   /* the oldest file there not already read ahead (a restarted feeder's names may start again from 0, so not
+                    "after the last"); none: wait for the feeder. Under the lock: pf_take unlinks a file as it takes it */
+            int got = 0;
+            while (!got) {
+                char **v = nullptr;
+                const int n = list_feed(PF.dir, &v);
+                pthread_mutex_lock(&PF.mu);
+                for (int i = 0; i < n; i++) {
+                    char cand[1100];
+                    snprintf(cand, sizeof cand, "%s/%s", PF.dir, v[i]);
+                    int held = 0;
+                    for (int64_t j = PF.taken; j < PF.made && !held; j++) held = PF.q[j % PF.cap].path && !strcmp(PF.q[j % PF.cap].path, cand);
+                    if (!got && !held && !access(cand, F_OK)) snprintf(fp, sizeof fp, "%s", cand), got = 1;
+                    free(v[i]);
+                }
+                pthread_mutex_unlock(&PF.mu);
+                free(v);
+                if (!got) {
+                    pthread_mutex_lock(&PF.mu);
+                    const int st2 = PF.stop;
+                    pthread_mutex_unlock(&PF.mu);
+                    if (st2) return nullptr;
+                    usleep(20000);
+                }
+            }
+        }
+        uint8_t *r = feed_load(fp);
+        pthread_mutex_lock(&PF.mu);
+        pfent *e = &PF.q[s % PF.cap];
+        e->path = strdup(fp), e->buf = r;
+        PF.made++;
+        pthread_cond_broadcast(&PF.cv);
+        pthread_mutex_unlock(&PF.mu);
+    }
+}
+static void pf_start(const char *dir, char **fl, int nf, int cap, int64_t s0)
+{
+    PF.made = PF.taken = s0;   /* (a resumed --cycle run: the files it takes next) */
+    PF.dir = dir, PF.fl = fl, PF.nf = nf, PF.cap = cap < 2 ? 2 : cap, PF.q = calloc((size_t)PF.cap, sizeof *PF.q), PF.on = 1;
+    pthread_create(&PF.th, nullptr, pf_main, nullptr);
+}
+/* the next file in order: its decoded bytes (owned by the caller, null on a bad file) and path (malloc'd); 0 once TERM is set
+   while waiting. Waits past 60 s a "probe" line, as the synchronous loop did */
+static int pf_take(int64_t st, uint8_t **buf, char **path, volatile sig_atomic_t *term)
+{
+    pthread_mutex_lock(&PF.mu);
+    double tw = now();
+    while (PF.made <= PF.taken && !*term) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 100000000;
+        if (ts.tv_nsec >= 1000000000) ts.tv_sec++, ts.tv_nsec -= 1000000000;
+        pthread_cond_timedwait(&PF.cv, &PF.mu, &ts);
+        if (now() - tw > 60) {
+            pthread_mutex_unlock(&PF.mu);
+            st_line("probe", "\"step\": %lld, \"msg\": \"waiting for the feed\"", (long long)st), tw = now();
+            pthread_mutex_lock(&PF.mu);
+        }
+    }
+    if (PF.made <= PF.taken) {
+        pthread_mutex_unlock(&PF.mu);
+        return 0;
+    }
+    pfent *e = &PF.q[PF.taken % PF.cap];
+    if (!PF.fl && e->buf) unlink(e->path);   /* (a live file is gone once taken: its bytes are read) */
+    *buf = e->buf, *path = e->path, e->buf = nullptr, e->path = nullptr;
+    PF.taken++;
+    pthread_cond_broadcast(&PF.cv);
+    pthread_mutex_unlock(&PF.mu);
+    return 1;
+}
+static void pf_stop(void)
+{
+    if (!PF.on) return;
+    pthread_mutex_lock(&PF.mu);
+    PF.stop = 1;
+    pthread_cond_broadcast(&PF.cv);
+    pthread_mutex_unlock(&PF.mu);
+    pthread_join(PF.th, nullptr);
+    for (int i = 0; i < PF.cap; i++) free(PF.q[i].buf), free(PF.q[i].path);
+    free(PF.q), PF.on = 0;
+}
 static int list_feed(const char *dir, char ***out)   /* *.bin.zst in name order */
 {
     DIR *d = opendir(dir);
@@ -1439,6 +1558,9 @@ static int train(int argc, char **argv)
     if (feed && cycle && !nf) { fprintf(stderr, "megadv train: no *.bin.zst in %s\n", feed); return 1; }
     double tck = now();
     int64_t st = start;
+    if (feed && !(getenv("MEGADV_PREFETCH") && !strcmp(getenv("MEGADV_PREFETCH"), "0"))) {
+        pf_start(feed, cycle ? fl : nullptr, nf, (int)(2 * (Bt / Bf)), cycle ? start * K * (Bt / Bf) : 0);   /* (two micro-batches ahead) */
+    }
     /* teacher collapse: "entropy", the step's mean entropy of the teacher's target rows; "proto_usage", the fraction of the prototypes
        that were the argmax of a sample's targets in the last 100 steps (DINO: 2 rows a sample, so at most 200 G / KD of them) */
     float *dmv = calloc((size_t)KD, sizeof *dmv), *imv = calloc((size_t)KI, sizeof *imv);
@@ -1457,6 +1579,14 @@ static int train(int argc, char **argv)
         for (; k < K; k++) {
             for (int64_t f = 0; feed && f < Bt / Bf && !TERM; f++) {   /* (Bt / Bf files a micro-batch: the feed's batch need not be the run's) */
                 char fp[1024];
+                if (PF.on) {   /* (read ahead: the thread's next file) */
+                    uint8_t *r = nullptr;
+                    char *pp = nullptr;
+                    if (!pf_take(st, &r, &pp, &TERM)) break;
+                    snprintf(fp, sizeof fp, "%s", pp), free(pp);
+                    if (read_feed(r, &d, &c, f * Bf, xres)) { st_line("error", "\"step\": %lld, \"msg\": \"bad batch %s\"", (long long)st, fp); return 1; }
+                    continue;
+                }
                 if (cycle) snprintf(fp, sizeof fp, "%s/%s", feed, fl[((st * K + k) * (Bt / Bf) + f) % nf]);
                 else {   /* the oldest file there (names sort in the feed's order); the feed is behind: wait */
                     char **v = nullptr;
@@ -1470,7 +1600,7 @@ static int train(int argc, char **argv)
                     for (int i = 0; i < n; i++) free(v[i]);
                     free(v);
                 }
-                if (read_feed(fp, &d, &c, f * Bf, xres)) { st_line("error", "\"step\": %lld, \"msg\": \"bad batch %s\"", (long long)st, fp); return 1; }
+                if (read_feed(feed_load(fp), &d, &c, f * Bf, xres)) { st_line("error", "\"step\": %lld, \"msg\": \"bad batch %s\"", (long long)st, fp); return 1; }
                 if (!cycle) unlink(fp);
             }
             if (TERM) break;
