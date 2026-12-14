@@ -716,9 +716,20 @@ static ssll ssl_graph(const sslc *c, const sslb *d)
     if (STATS) o.sstd = fstd(e.pt);
     nt itemp = nt_input(NT_F32, 2, (int64_t[]){1, 1}, &d->it);
     if (c->tea && (c->dino || c->ibot)) {
-        PFX = "t.";
-        enc_t te = encode(gin, gnr, DEPTH + 1, nullptr);
+        /* (MEGADV_CROPS=2: the teacher once a step, in view 0's program; its targets kept in state for view 1's: DINO's [2B][K]
+           and view 1's iBOT rows [M][K]. The teacher's weights change only after view 1's program (the EMA), so they are the
+           same values. megadv M3 on a 5060 Ti: its second pass was ~170 ms of attention and the 192^3 encoder on both views.
+           MEGADV_TEACHER_ONCE=0: in both programs) */
+        static nt TPC, TPP;
+        const int once = cv >= 0 && !(getenv("MEGADV_TEACHER_ONCE") && !strcmp(getenv("MEGADV_TEACHER_ONCE"), "0"));
         nt pc = nullptr, pp = nullptr;
+        enc_t te = {0};
+        if (once && cv == 1) {
+            pc = c->dino ? TPC : nullptr, pp = c->ibot ? TPP : nullptr;
+            if ((c->dino && !pc) || (c->ibot && !pp)) fprintf(stderr, "megadv: MEGADV_CROPS=2: view 1's program before view 0's\n"), exit(2);
+        } else {
+        PFX = "t.";
+        te = encode(gin, gnr, DEPTH + 1, nullptr);
         if (c->dino) {
             nt tl = dhead(te.cls, "dino_head", 384);   /* [2B][K] */
             pc = c->clssk ? sinkhorn(tl, itemp, nullptr) : centered(tl, itemp, CTR ? CTR : (CTR = nt_state("dino_center", 2, (int64_t[]){1, KD})), &o.bc);
@@ -729,7 +740,18 @@ static ssll ssl_graph(const sslc *c, const sslb *d)
                                 "ibot_head", 256), itemp, rw);   /* [N][K] */
         }
         PFX = "";
-        if (STATS) {
+        if (once) {
+            if (pc) {
+                if (!TPC) TPC = nt_state("crop.teacher.dino", 2, (int64_t[]){nt_dim(pc, 0), nt_dim(pc, 1)});
+                nt_assign(TPC, pc);
+            }
+            if (pp) {
+                if (!TPP) TPP = nt_state("crop.teacher.ibot", 2, (int64_t[]){c->M, nt_dim(pp, 1)});
+                nt_assign(TPP, sl(pp, 0, c->M, 2 * c->M));
+            }
+        }
+        }
+        if (STATS && te.pt) {
             o.tstd = fstd(te.pt);
             if (pc) o.duse = argused(pc);
             if (pp) o.iuse = argused(pp);
@@ -764,7 +786,8 @@ static ssll ssl_graph(const sslc *c, const sslb *d)
                 if (nisv < ne) free(isv), isv = malloc((size_t)ne * sizeof *isv), nisv = ne;
                 for (int64_t j = 0; j < ne; j++) isv[j] = d->is[cv * ne + j] - (int32_t)(cv * T * EMB);
                 nt sp = dhead(rs(nt_gather(rs(e.pt, 1, T * EMB), nt_input(NT_I32, 2, (int64_t[]){c->M, EMB}, isv)), 2, c->M, (int64_t)EMB), "ibot_head", 256);
-                o.ibot = nt_muls(pce(sl(pp, 0, cv * c->M, (cv + 1) * c->M), sp, sl(w, 0, cv * c->M, (cv + 1) * c->M)), -1.0 / (double)(2 * B));
+                nt ppv = once && cv == 1 ? pp : sl(pp, 0, cv * c->M, (cv + 1) * c->M);
+                o.ibot = nt_muls(pce(ppv, sp, sl(w, 0, cv * c->M, (cv + 1) * c->M)), -1.0 / (double)(2 * B));
             } else {
                 nt sp = dhead(rs(nt_gather(rs(e.pt, 1, 2 * B * T * EMB), nt_input_split(NT_I32, 2, (int64_t[]){2 * Bg * c->M, EMB}, d->is)), 2, N, (int64_t)EMB), "ibot_head", 256);
                 o.ibot = nt_muls(pce(pp, sp, w), -1.0 / (double)(2 * B));
