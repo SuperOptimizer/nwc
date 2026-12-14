@@ -474,7 +474,7 @@ static int gsplit_case_s(int alsoy, double tol, int site8)
         setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1);
     }
     char *gmx = getenv("NWC_GEMM_MX") ? strdup(getenv("NWC_GEMM_MX")) : nullptr;
-    if (site8) unsetenv("NWC_GEMM_MX");
+    if (site8) unsetenv("NWC_GEMM_MX"), setenv("NWC_GEMM_SPLIT_MX", "1", 1);
     for (int pass = 0; pass < 2; pass++) {
         nwc_set_backend(pass ? BK_GPU : BK_REF);
         nwc_jit_reset();
@@ -492,6 +492,7 @@ static int gsplit_case_s(int alsoy, double tol, int site8)
     unsetenv("NWC_GEMM");
     if (site8) unlink(sf), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), nwc_jit_reset();
     if (gmx) setenv("NWC_GEMM_MX", gmx, 1), free(gmx);
+    unsetenv("NWC_GEMM_SPLIT_MX");
     nwc_set_backend(BK_CPU);
     double err = 0, mx = 0;
     for (int i = 0; i < M * 2 * H + (alsoy ? M * H : 0); i++) err = fmax(err, fabs(o[0][i] - o[1][i])), mx = fmax(mx, fabs(o[0][i]));
