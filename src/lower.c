@@ -263,6 +263,26 @@ static void mat_below(lw *L, nt_node *t, int *mat)
 }
 
 /* (NWC_INF_MAT: not an operand stored in a format, or rounded by the staging as stored: NWC_ACT's, written or not by its own rule) */
+/* the reads an elementwise expression makes a value of the tensors (an eighth of its size or more, to 1/64: an upsample's input)
+   it is computed from - kernels' outputs, stored ones, leaves - counted along every path (a concat with a 2x linear upsample,
+   lib/ops.c up2: 18) */
+static int nreads(const nt_node *t, int64_t big, int *bud)
+{
+    if (--*bud < 0) return 1 << 20;
+    if (nwc_numel(t) * 64 < big) return 0;
+    if (is_leaf(t) || is_kernel_op(t) || is_qst(t) || !((is_elem(t->op)) || is_move(t->op))) return 1;
+    int n = 0;
+    for (int k = 0; k < t->nin && n < 1 << 20; k++) n += nreads(t->in[k], big, bud);
+    return n;
+}
+static int heavy_operand(const nt_node *t)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_INF_HEAVY") && !strcmp(getenv("NWC_INF_HEAVY"), "0"));   /* (NWC_INF_HEAVY=0: not) */
+    if (!on) return 0;
+    int bud = 4096;
+    return nreads(t, nwc_numel(t), &bud) > 8;
+}
 static int below_quant(const nt_node *t)
 {
     while (is_move(t->op) && !is_leaf(t)) t = t->in[0];
@@ -4058,7 +4078,8 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
        elementwise kernel writing it channels-last once. Convs of 32 or more output channels (NWC_INF_MAT=n: n or more; 0 off):
        below, mem bound, the buffer is traffic added (ufsm_tiny's 16-channel convs at 96^3 +6% with all). RTX PRO 4500, untuned,
        infer: winding 485 -> 456 ms, primus 33.4 -> 28.0, villawind 123.2 -> 118.2, lasagna 69.5 -> 67.0, wind96 27.3 -> 26.2,
-       ufsm_tiny 11.9 -> 11.8, hecate96 20.5 -> 20.6; arenas up to 1.4x. Not in training graphs (SC_MAT, the search's, decides
+       ufsm_tiny 11.9 -> 11.8, hecate96 20.5 -> 20.6; arenas up to 1.4x. Below 32 too when the operand reads its inputs more than 8
+       times a value (heavy_operand: a concat with an up2 upsample; n2i's full-resolution 48 -> 16 conv staged it at x4.1). Not in training graphs (SC_MAT, the search's, decides
        there: the buffers live until the backward pass) */
     int inf_mat = 0;
     {
@@ -4080,7 +4101,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         if ((t->op == OP_MATMUL || t->op >= OP_CONV) && !dconv_ok(&L, t)) for (int k = 0; k < t->nin; k++) mat_below(&L, t->in[k], mat);
         /* (SC_MAT: they get a buffer instead, an elementwise kernel computing each element once; the forward weights are
            packed anyway) */
-        else if (t->op >= OP_CONV && ((L.sched & SC_MAT) || (inf_mat && t->op == OP_CONV && t->shape[1] >= inf_mat && !below_quant(t->in[0]))))
+        else if (t->op >= OP_CONV && ((L.sched & SC_MAT) || (inf_mat && t->op == OP_CONV && (t->shape[1] >= inf_mat || heavy_operand(t->in[0])) && !below_quant(t->in[0]))))
             for (int k = 0; k < t->nin && (L.mwhy = L.sched & SC_MAT ? "a direct conv's operand, materialised by schedule SC_MAT"
                                                                      : "a direct conv's operand, materialised for inference (NWC_INF_MAT)"); k++)
                 if (k == 0 || t->op == OP_CONV_BWD_WEIGHT) mat_below(&L, t->in[k], mat);
