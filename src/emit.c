@@ -2971,24 +2971,30 @@ static void emit_cu_gemm_pre(sbuf *b, const jprog *p, int ki, const char *name)
         if (!pre_rows(k, root, op ? 2 : 1) || (!op && (gemm_ra(k).on || gemm_qd(k).on))) continue;
         const long long R = op ? N : M, c0 = op ? (long long)gemm_qb0(k) : 0, RP = gemm_rp(R);
         sb(b, "    if (blockIdx.y == %d) {\n        const int64_t r = e %% %lld, kb2 = e / %lld %% %lld, v0 = e / %lld;\n", op, RP, RP, KB, RP * KB);
-        sb(b, "        if (v0 >= %lld) return;\n        float xv[32];\n        uint32_t am = 0;\n", B);
-        sb(b, "        for (int j = 0; j < 32; j++) {\n            const int64_t v%d = r, v3 = kb2 * 32 + j;\n            float xx = 0.f;\n", op ? 2 : 1);
-        sb(b, "            if (r < %lld && v3 < %lldll) {\n", R, K);
-        emit_sub(b, k, root, 16);
-        sb(b, "                xx = t%d;\n            }\n            xx = nwc_mx_ftz(xx);\n            xv[j] = xx;\n            am = max(am, nwc_bits(xx) & 0x7fffffffu);\n        }\n", root);
+        sb(b, "        if (v0 >= %lld) return;\n        uint32_t am = 0;\n", B);
+        /* (straight-line, xv0 .. xv31 in registers: an indexed array went to local memory, the pass 4.6x its DRAM floor) */
+        for (int jj = 0; jj < 32; jj++) {
+            sb(b, "        float xv%d = 0.f;\n        {\n            const int64_t v%d = r, v3 = kb2 * 32 + %d;\n", jj, op ? 2 : 1, jj);
+            sb(b, "            if (r < %lld && v3 < %lldll) {\n", R, K);
+            emit_sub(b, k, root, 16);
+            sb(b, "                xv%d = t%d;\n            }\n        }\n        xv%d = nwc_mx_ftz(xv%d);\n        am = max(am, nwc_bits(xv%d) & 0x7fffffffu);\n", jj, root, jj, jj, jj);
+        }
         sb(b, "        const int qe = nwc_mx_e(am, %d);\n        const float qm = nwc_float((uint32_t)(127 - qe) << 23);\n", gr == 2);
         sb(b, "        q[%lldll + (v0 * %lld + kb2) * %lld + r] = (uint8_t)(qe + 127);\n", c0 + B * R * KPB, KB, RP);
-        sb(b, "        if (r >= %lld) return;\n        uint32_t w[8];\n", R);
-        sb(b, "        for (int j = 0; j < %d; j++) {\n            uint32_t u = 0;\n", pk ? 4 : 8);
-        sb(b, "            for (int i = 0; i < %d; i++) {\n                const float y = xv[j * %d + i] * qm;\n", pk ? 8 : 4, pk ? 8 : 4);
-        if (gr == 2 && pk) sb(b, "                u |= (uint32_t)nwc_e2m1(nwc_q_e2m1(y, 0.f, 0)) << (4 * i);\n");
-        else if (gr == 2) sb(b, "                u |= nwc_enc_e4m3(nwc_q_e2m1(y, 0.f, 0)) << (8 * i);\n");
-        else if (gr == 3) sb(b, "                u |= nwc_enc_e4m3(nwc_q_e5m2(y)) << (8 * i);\n");
-        else sb(b, "                u |= nwc_enc_e4m3(y) << (8 * i);\n");
-        sb(b, "            }\n            w[j] = u;\n        }\n");
+        sb(b, "        if (r >= %lld) return;\n", R);
+        for (int jw = 0; jw < (pk ? 4 : 8); jw++) {
+            sb(b, "        uint32_t w%d = 0;\n", jw);
+            for (int ii = 0; ii < (pk ? 8 : 4); ii++) {
+                const int xi = jw * (pk ? 8 : 4) + ii;
+                if (gr == 2 && pk) sb(b, "        w%d |= (uint32_t)nwc_e2m1(nwc_q_e2m1(xv%d * qm, 0.f, 0)) << %d;\n", jw, xi, 4 * ii);
+                else if (gr == 2) sb(b, "        w%d |= nwc_enc_e4m3(nwc_q_e2m1(xv%d * qm, 0.f, 0)) << %d;\n", jw, xi, 8 * ii);
+                else if (gr == 3) sb(b, "        w%d |= nwc_enc_e4m3(nwc_q_e5m2(xv%d * qm)) << %d;\n", jw, xi, 8 * ii);
+                else sb(b, "        w%d |= nwc_enc_e4m3(xv%d * qm) << %d;\n", jw, xi, 8 * ii);
+            }
+        }
         sb(b, "        uint4 *const cd4 = (uint4 *)(q + %lldll + (v0 * %lld + r) * %lld + kb2 * %d);\n", c0, R, KPB, pk ? 16 : 32);
-        sb(b, "        cd4[0] = make_uint4(w[0], w[1], w[2], w[3]);\n");
-        if (!pk) sb(b, "        cd4[1] = make_uint4(w[4], w[5], w[6], w[7]);\n");
+        sb(b, "        cd4[0] = make_uint4(w0, w1, w2, w3);\n");
+        if (!pk) sb(b, "        cd4[1] = make_uint4(w4, w5, w6, w7);\n");
         sb(b, "        return;\n    }\n");
     }
     for (int op = 0; op < 2; op++) {
