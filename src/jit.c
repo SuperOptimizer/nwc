@@ -43,7 +43,7 @@ double nwc_wall(void)
 static void jt_dump(void)
 {
     const nwc_jt_t *j = &nwc_jt;
-    fprintf(stderr, "nwc jit times: mcc %.1f s (%ld runs, %ld cached) | precompile (ptxas) %.1f s (%ld modules, %ld kernels) | gemm tune %.1f s (%ld kernels, mcc %.1f s, SASS %.1f s, launches %.1f s / %ld) | "
+    fprintf(stderr, "nwc jit times: mcc %.1f s (%ld runs, %ld cached) | precompile (SASS) %.1f s (%ld modules, %ld kernels) | gemm tune %.1f s (%ld kernels, mcc %.1f s, SASS %.1f s, launches %.1f s / %ld) | "
             "conv tune %.1f s (%ld kernels, %ld rounds, launches %.1f s / %ld, loads %.1f s, warm-ups %ld) | shipped picks %ld | search %.1f s | builds %ld, %.1f s | first runs %.1f s | "
             "new programs %ld, %.1f s (lowering and planning: %.1f s of it)\n",
             j->mcc, j->nmcc, j->nccache, j->pre, j->npre, j->nprek, j->tgemm, j->ngemm, j->tgcc, j->tgpre, j->tgl, j->ngl, j->tconv, j->nconv, j->nrounds, j->tcl, j->ncl, j->tload, j->nwarm, j->nship, j->srch, j->nbuild, j->build, j->first,
@@ -228,15 +228,17 @@ static void pool_open(void)
     nwc_perflint();   /* (NWC_PERFLINT sets MCC_PERF_REMARKS for the workers to inherit) */
     if (pool.n || strcmp(mcuda_backend(), "gpu")) return;
     const char *e = getenv("NWC_JIT_PROCS");
-    /* (at most 12 by default: more ran slower - each worker slower as they were added, their CPU time growing with them.
-       Cold, untuned, RTX PRO 4500 pod with 31 cores, precompile: vwt infer (95 kernels) 4 workers 2.0 s, 8 1.7 s, 30 4.3 s;
-       papyrus train (243) 8 3.0 s, 16 3.1 s, 30 4.4 s; winding train (944) 8 6.0 s, 16 4.8 s, 30 5.4 s) */
-    int n = e ? atoi(e) : nwc_cpus() > 2 ? nwc_cpus() - 1 : 1;
-    if (!e && n > 12) n = 12;
     /* own SASS (sm_120, sm_100 / sm_103): the workers make no context (no GPU memory, none of the driver's lock), see
        precompile_child */
     const char *ms = getenv("MCUDA_SASS");
     const int ga = nwc_gpu_arch(), own = ms && !strcmp(ms, "own") && ((ga >= 1200 && ga < 1300) || (ga >= 1000 && ga < 1100));
+    /* (at most 32 by default with own SASS, 12 with the driver's: the driver's workers ran slower past 12 - each slower as
+       they were added. Cold, untuned, RTX PRO 4500 pod with 31 cores, precompile: vwt infer (95 kernels) 4 workers 2.0 s,
+       8 1.7 s, 30 4.3 s; papyrus train (243) 8 3.0 s, 16 3.1 s, 30 4.4 s; winding train (944) 8 6.0 s, 16 4.8 s, 30 5.4 s.
+       Own SASS (microc 5956969) on a 128-CPU EPYC 7B13 + 5060 Ti, a cold start's wall, two runs each: winding train 12
+       workers 16.5 s, 16 15.3, 24 14.3, 32 13.9, 48 13.7, 64 13.8; megadv SSL 47.2, 46.4, 45.4, 45.2, 45.2, 45.3) */
+    int n = e ? atoi(e) : nwc_cpus() > 2 ? nwc_cpus() - 1 : 1;
+    if (!e && n > (own ? 32 : 12)) n = own ? 32 : 12;
     size_t fr = 0, tot = 0;
     if (!own && !cudaMemGetInfo(&fr, &tot) && (double)fr < 1e9 + 3e8 * n) n = fr > 1e9 ? (int)(((double)fr - 1e9) / 3e8) : 0;
     if (n > 64) n = 64;
