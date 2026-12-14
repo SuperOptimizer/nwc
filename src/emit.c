@@ -1388,7 +1388,11 @@ int nwc_cu_split(const jprog *p, const kern *k)
         if (S * nb > 65535) S = 65535 / nb;
         return S < 1 ? 1 : S > 1024 ? 1024 : (int)S;
     }
-    if (!nwc_cu_blockred(k) || k->redop != R_SUM || (p->slot[k->out].dt != NT_F32 && p->slot[k->out].dt != NT_I32)) return 1;
+    /* (a max into an f32 output splits too, its partials maxed in order by the last block (lower.c gives every f32 split its
+       partials: no atomics); before, it stayed one block: megadv's amax over the iBOT head's 67M weights, one block of 256
+       threads, 603x its floor and 180 ms of a 1.15 s training step on a 5090) */
+    const int mx = k->redop == R_MAX && p->slot[k->out].dt == NT_F32 && !k->nxo;
+    if (!nwc_cu_blockred(k) || (k->redop != R_SUM && !mx) || (p->slot[k->out].dt != NT_F32 && p->slot[k->out].dt != NT_I32)) return 1;
     const int64_t total = prod(k->shape, 0, k->rank), red = prod(k->red, 0, k->nred);
     int64_t S = red / (256 * 32);
     const int64_t want = (512 + total - 1) / total;
@@ -1730,12 +1734,21 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             sb(b, "        if (last) {\n            __threadfence();\n");
             for (int r = 0; r < NR; r++) {
                 const int o = r ? k->xo[r - 1] : k->out;
+                if (k->redop == R_MAX) {   /* (the partials' max, in the same tree) */
+                    sb(b, "            {\n                %s a = -0x1.fffffep127f;\n", aty);
+                    sb(b, "                for (int j = threadIdx.x; j < %s; j += 256) { const float u = ((volatile float *)b%d)[%s + (%s + p) * %s + j]; a = u > a ? u : a; }\n",
+                       num('i', S), ps, num('l', total), num('l', (int64_t)r * total), num('i', S));
+                    sb(b, "                __syncthreads();\n                sh[0][threadIdx.x] = a;\n                __syncthreads();\n");
+                    sb(b, "                for (int s = 128; s > 0; s >>= 1) {\n                    if ((int)threadIdx.x < s) sh[0][threadIdx.x] = sh[0][threadIdx.x + s] > sh[0][threadIdx.x] ? sh[0][threadIdx.x + s] : sh[0][threadIdx.x];\n"
+                          "                    __syncthreads();\n                }\n");
+                } else {
                 sb(b, "            {\n                %s a = 0;\n", aty);
                 sb(b, "                for (int j = threadIdx.x; j < %s; j += 256) a += ((volatile float *)b%d)[%s + (%s + p) * %s + j];\n", num('i', S), ps,
                    num('l', total), num('l', (int64_t)r * total), num('i', S));
                 sb(b, "                __syncthreads();\n                sh[0][threadIdx.x] = a;\n                __syncthreads();\n");
                 sb(b, "                for (int s = 128; s > 0; s >>= 1) {\n                    if ((int)threadIdx.x < s) sh[0][threadIdx.x] += sh[0][threadIdx.x + s];\n"
                       "                    __syncthreads();\n                }\n");
+                }
                 sb(b, "                if (threadIdx.x == 0) b%d[", o), out_index(b, k), sb(b, "] = %ssh[0][0]%s;\n            }\n", stcast(p->slot[o].dt), stend(p->slot[o].dt));
             }
             sb(b, "        }\n");
