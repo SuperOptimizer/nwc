@@ -759,6 +759,10 @@ static int dconv_ok(const lw *L, const nt_node *t)
     }
     if (conv_strided(t)) {   /* the space-to-depth (a weight gradient of 1^3 taps there: the GEMM, as below) */
         if (!s2d_ok(t, W)) return 0;
+        /* (NWC_S2D_WG=gemm: the strided weight gradient as the implicit GEMM on the plain input, its own taps, not the
+           space-to-depth's 2^3 of 8x the channels - experiment) */
+        const char *sw = getenv("NWC_S2D_WG");
+        if (t->op == OP_CONV_BWD_WEIGHT && sw && !strcmp(sw, "gemm")) return 0;
         int one = 1;
         for (int i = 0; i < 3; i++) one &= (t->cv[i] == 1 ? W->shape[2 + i] : (W->shape[2 + i] + 1) / 2) == 1;
         return !(t->op == OP_CONV_BWD_WEIGHT && one);
