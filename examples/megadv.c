@@ -338,6 +338,7 @@ static int cmp(const char *what, const float *a, const float *r, int64_t n, doub
 /* the teacher ("t." names) a copy of the student after a checkpoint loads into the student's names: nt_load_pt matches names
    exactly, so teacher.backbone.X and the heads land in X only and the teacher kept its own random init (student = teacher at step
    0, as upstream's continued pretraining); the parameters with no student pair keep theirs. Returns the tensors copied */
+static char *COPIED;   /* (teacher_copy: PS indices given the student's values) */
 static int teacher_copy(void)
 {
     int n = 0;
@@ -396,7 +397,6 @@ static void teacher_gap(const char *when)
     }
     fprintf(stderr, "megadv: teacher vs student %s: %d pairs, max |t - s| %.3g (max |s| %.3g)\n", when, np, d, m);
 }
-static char *COPIED;   /* (teacher_copy: PS indices given the student's values) */
 static int load_check(const char *who)
 {
     int bad = 0;
