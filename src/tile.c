@@ -32,6 +32,7 @@
 #include <unistd.h>
 #include <cuda_runtime.h>
 #include "jit.h"
+#include "joint.h"
 #include "nt_data.h"
 
 extern jmp_buf *nwc_fail_jmp;
@@ -639,13 +640,21 @@ static int64_t tile_bytes(nt_net_fn net, void *ctx, int cin, const int64_t T[3],
     nt x, y;
     if (buildb(net, ctx, B, cin, T, zeros, &x, &y)) return free(zeros), INT64_MAX;
     const int bk = nwc_backend() == BK_REF ? BK_CPU : nwc_backend(), kind = 0;
-    nt_node *r = y;
-    char *key = nwc_graph_key(1, &r, &kind, nullptr, bk);
+    nt_node *r = y, **rr = &r, **own = nullptr;
+    /* the graph as the step will lower it (graph.c nwc_step_end): rewritten under NWC_GRAPHOPT, each site's format under NWC_PREC
+       (auto, the GPU default, included: without it a 128 x 512 x 1464 tile of a 3-level U-Net was sized at 15.8 GB and planned at
+       18.8 GB in a 15.8 GB budget) */
+    if (nwc_graphopt_mode() && !nwc_joint_on()) own = nwc_graphopt_roots(1, rr, &kind, nullptr), rr = own;
+    if (nwc_prec_on() && !nwc_joint_on()) {
+        nt_node **q = nwc_prec_roots(1, rr, &kind, nullptr);
+        free(own), own = q, rr = q;
+    }
+    char *key = nwc_graph_key(1, rr, &kind, nullptr, bk);
     nwc_plan_nobudget = 1;
-    jprog *p = nwc_lower(1, &r, &kind, nullptr, bk, key, 0);
+    jprog *p = nwc_lower(1, rr, &kind, nullptr, bk, key, 0);
     nwc_plan_nobudget = 0;
     const int64_t b = (int64_t)p->arena_bytes + nwc_persist_bytes();
-    nwc_prog_free(p), free(key), free(zeros);
+    nwc_prog_free(p), free(key), free(zeros), free(own);
     nwc_step_abort();
     return b;
 }
