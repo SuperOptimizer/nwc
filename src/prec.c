@@ -249,8 +249,10 @@ static int mm_grids(char c)
 /* a block-scaled GEMM's A stored in its format by its producer (the stored-format writer, lowering's K_QST: the producer's map
    fused into it, codes and a scale a 32 along K, rows of K: [1][K][M] channels-last), read back through views: no rounding pass
    over A (emit.c reads the codes as they lie). The forward's and the data gradient's A (rows of K already); a weight gradient's
-   A (X^T, K the tokens) would be a transposing pass either way. e4m3 for an e4m3 A, e2m1 packed for both e2m1; NWC_GEMM_QA=0:
-   not */
+   A (X^T, K the tokens) would be a transposing pass either way. e4m3 for an e4m3 A, e2m1 packed for both e2m1. Opt-in,
+   NWC_GEMM_QA=1: the writer is a kernel of its own and the producer, read by the weight gradient too, stays materialised (f32),
+   so a SiLU'd A on a 5090 costs more than the pre-pass it saves (27658x480x1440 e4m3 step 20.0 vs 15.6 ms: the forward GEMM
+   0.31 -> 0.25 ms, the writer +0.23, the map and the weight gradient +0.2); it pays once the producer writes both */
 static nt_node *qa_wrap(nt_node *a, int f)
 {
     const int R = a->rank;
@@ -264,7 +266,7 @@ static int qa_fmt(const nt_node *t, char c)
     const char *e = getenv("NWC_GEMM_QA");
     const nt_node *a = t->in[0];
     int64_t par;
-    if ((e && !strcmp(e, "0")) || a->rank < 2 || a->shape[a->rank - 1] % 32 || nwc_numel(a) < 4096 || nwc_mm_role(t->a[4], &par) == 2) return 0;
+    if (!e || strcmp(e, "1") || a->rank < 2 || a->shape[a->rank - 1] % 32 || nwc_numel(a) < 4096 || nwc_mm_role(t->a[4], &par) == 2) return 0;
     if (a->op == OP_QUANT || a->op == OP_PERMUTE) return 0;   /* (a stored tensor, a transposed view: as it is) */
     return c == '8' || c == 'x' || c == 'f' ? NT_FMT_MX8 : c == '4' ? NT_FMT_MX4 : 0;
 }
