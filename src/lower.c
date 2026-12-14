@@ -2759,6 +2759,14 @@ static int gp_walk(const lw *L, const int *mat, const nt_node *t, const nt_node 
         if (gp_walk(L, mat, t->in[k], z, n, off, H, y, halves, seen, ns, depth + 1) < 0) return -1;
     return 0;
 }
+/* a block-scaled GEMM site (8 e4m3, 4 e2m1) keeps its paired epilogue (emit_gemm_mxq stores through gemm_store_pair as the
+   bf16 one does; the split one, find_gsplits, not yet): else the SwiGLU's [tokens][2H] product is materialised f32 under the fp8 recipe (megadv's
+   fc1: 27658 x 6912, 12 ms a step). NWC_GEMM_PAIR_MX=0: not */
+static int mx_pair_ok(const nt_node *y)
+{
+    const char *e = getenv("NWC_GEMM_PAIR_MX");
+    return !(e && !strcmp(e, "0")) && (y->a[5] == NWC_W_E4M3 || y->a[5] == NWC_W_DEF);
+}
 static void find_gpairs(lw *L, int *mat, int nr, nt_node *const *roots)
 {
     const char *e = getenv("NWC_NO_GPAIR"), *gm = getenv("NWC_GEMM");
@@ -2782,7 +2790,7 @@ static void find_gpairs(lw *L, int *mat, int nr, nt_node *const *roots)
         const int c = y->lix - 1;
         /* (gemm_kernel's GEMM, not folded along n - A broadcast over the batch - nor symmetric; plain bf16, not block-scaled: an
            NWC_PREC site only where it chose bf16) */
-        int ok = !L->absorb[c] && !L->ep[c] && y->dt == NT_F32 && !y->a[0] && !(y->a[4] > 0 && y->a[5] != NWC_W_BF16) && !getenv("NWC_NO_GEMM") && !getenv("NWC_GEMM_MX") &&
+        int ok = !L->absorb[c] && !L->ep[c] && y->dt == NT_F32 && !y->a[0] && !(y->a[4] > 0 && y->a[5] != NWC_W_BF16 && !mx_pair_ok(y)) && !getenv("NWC_NO_GEMM") && !getenv("NWC_GEMM_MX") &&
                  !mm_tiny(y) && !dconv_ok(L, y) && !mm_sym(y) && !mm_bcast(y->in[0], R);
         for (int r = 0; r < nr && ok; r++) ok = roots[r] != y;
         /* (nothing outside z's expression reads y or the nodes between) */

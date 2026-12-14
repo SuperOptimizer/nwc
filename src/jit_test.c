@@ -343,7 +343,10 @@ static int fold_case(const char *tag, double tol)
 /* a SwiGLU over a biased GEMM's two halves, silu(y[:, :H]) * y[:, H:] with y = x w + b (winding's MLP): the GEMM's paired
    epilogue (lower.c find_gpairs: B's columns interleaved, z stored from a thread's even / odd accumulators), a row count and
    halves no tile divides; and with y also an output (no pairing). Against the reference */
-static int gpair_case(int alsoy, double tol)
+static int gpair_case_s(int alsoy, double tol, int site8);
+static int gpair_case(int alsoy, double tol) { return gpair_case_s(alsoy, tol, 0); }
+/* site8: every GEMM site e4m3 (NWC_PREC_SET "* ....8"): the block-scaled GEMM's paired epilogue */
+static int gpair_case_s(int alsoy, double tol, int site8)
 {
     enum { M = 333, K = 96, H = 72 };
     int nk = 0;
@@ -352,8 +355,18 @@ static int gpair_case(int alsoy, double tol)
     for (int i = 0; i < K * 2 * H; i++) w[i] = (float)cos(i * 0.377) * 0.2f;
     for (int i = 0; i < 2 * H; i++) bias[i] = (float)(i % 9) * 0.1f - 0.4f;
     setenv("NWC_GEMM", "bf16", 1);
+    char sf[] = "/tmp/nwc-gp8-XXXXXX";
+    if (site8) {
+        const int fd = mkstemp(sf);
+        if (fd < 0 || write(fd, "* ....8\n", 8) != 8) return printf("  FAIL: temp file\n"), 1;
+        close(fd);
+        setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1);
+    }
+    char *gmx = getenv("NWC_GEMM_MX") ? strdup(getenv("NWC_GEMM_MX")) : nullptr;   /* (the sites' choice, not NWC_GEMM_MX's) */
+    if (site8) unsetenv("NWC_GEMM_MX");
     for (int pass = 0; pass < 2; pass++) {
         nwc_set_backend(pass ? BK_GPU : BK_REF);
+        nwc_jit_reset();
         nt_step_begin();
         nt X = nt_input(NT_F32, 2, (int64_t[]){M, K}, x), W = nt_input(NT_F32, 2, (int64_t[]){K, 2 * H}, w);
         nt B = nt_expand(nt_input(NT_F32, 2, (int64_t[]){1, 2 * H}, bias), 2, (int64_t[]){M, 2 * H});
@@ -366,12 +379,14 @@ static int gpair_case(int alsoy, double tol)
         nt_free_all();
     }
     unsetenv("NWC_GEMM");
+    if (site8) unlink(sf), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), nwc_jit_reset();
+    if (gmx) setenv("NWC_GEMM_MX", gmx, 1), free(gmx);
     nwc_set_backend(BK_CPU);
     double err = 0, mx = 0;
     for (int i = 0; i < M * H + (alsoy ? M * 2 * H : 0); i++) err = fmax(err, fabs(o[0][i] - o[1][i])), mx = fmax(mx, fabs(o[0][i]));
     /* (paired: the GEMM's kernel alone; else the GEMM and the SwiGLU's map) */
     const int ok = fp_le(err, tol * mx) && (alsoy || nk == 1);
-    printf("  bf16 SwiGLU of a biased GEMM%s max error / scale %.1e, %d kernels %s\n", alsoy ? " (and the GEMM itself)" : "", err / mx, nk, ok ? "ok" : "FAIL");
+    printf("  %s SwiGLU of a biased GEMM%s max error / scale %.1e, %d kernels %s\n", site8 ? "e4m3-site" : "bf16", alsoy ? " (and the GEMM itself)" : "", err / mx, nk, ok ? "ok" : "FAIL");
     return !ok;
 }
 /* bf16 operands staged by cp.async (emit.c gemm_direct: silu's outputs, stored bf16 for the GEMM) under every schedule
@@ -642,7 +657,7 @@ static int test_jit_tensorcore(void)
     if (nwc_gpu_has(GPU_MXMMA)) {   /* the e4m3 block-scaled GEMM (NWC_GEMM_MX=8): 3 mantissa bits, 2^-4 an operand */
         setenv("NWC_GEMM_MX", "8", 1);
         r |= tc_case("bf16", 1.3e-1) | fold_case("mx8", 1.3e-1);
-        r |= cpa_cand_case(1.3e-1) | mx_wgrad_case("mx8", 6e-2) | qa_case(6e-2) | qa_wg_case(6e-2);   /* (every schedule, the ring's tiles too) */
+        r |= cpa_cand_case(1.3e-1) | mx_wgrad_case("mx8", 6e-2) | qa_case(6e-2) | qa_wg_case(6e-2) | gpair_case_s(0, 1.3e-1, 1);   /* (every schedule, the ring's tiles too) */
         setenv("NWC_GEMM_RA", "1", 1);   /* (stored bf16 A rounded in the ring itself, emit.c gemm_ra) */
         r |= cpa_cand_case(1.3e-1);
         unsetenv("NWC_GEMM_RA");
