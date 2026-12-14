@@ -164,8 +164,11 @@ static void plan(const kern *k, aplan *c)
         c->pre = !ep || atoi(ep);
         if (c->pre) {
             c->NS = es ? atoi(es) : 3;
+            /* (q staged once into the ring's last slot, read into registers before that slot's first fill: within it when
+               it fits) */
+            const size_t qb = (size_t)2 * c->QT * c->QS, sb_ = (size_t)2 * 64 * (c->KS + c->VS);
             for (;; c->NS--) {
-                c->smem = (size_t)2 * (c->QT * c->QS + (size_t)c->NS * 64 * (c->KS + c->VS));
+                c->smem = (size_t)c->NS * sb_ + (qb > sb_ ? qb - sb_ : 0);
                 if (c->smem <= (size_t)nwc_gpu_smem() || c->NS == 2) break;
             }
             if (c->smem > (size_t)nwc_gpu_smem()) c->pre = 0, c->smem = (size_t)2 * (c->QT * c->QS + 64 * c->KS + 64 * c->VS);
@@ -675,18 +678,18 @@ static void emit_fwd2(sbuf *b, const jprog *p, int ki, const aplan *c)
     b3_scale_fn(b);   /* (FA_CP) */
     header(b, p, ki, NT);
     hdr_minb = 1;
-    const int KB = 64 * c->KS * 2, VB = 64 * c->VS * 2;
+    const int KB = 64 * c->KS * 2, VB = 64 * c->VS * 2, SB = KB + VB;   /* (a slot: k then v) */
     sb(b, "    const int64_t v0 = blockIdx.x / %lldll, i0 = blockIdx.x %% %lldll * %d;\n", (long long)c->nqt, (long long)c->nqt, c->QT);
-    sb(b, "    uint16_t *const qs = fa_sm;\n");
-    sb(b, "    const uint32_t qa = (uint32_t)__cvta_generic_to_shared(qs), kb_ = qa + %du, vb_ = kb_ + %du;\n", 2 * c->QT * c->QS, NS * KB);
+    sb(b, "    uint16_t *const qs = fa_sm + %d;\n", (NS - 1) * SB / 2);
+    sb(b, "    const uint32_t kb_ = (uint32_t)__cvta_generic_to_shared(fa_sm), vb_ = kb_ + %du, qa = kb_ + %du;\n", KB, (NS - 1) * SB);
     sb(b, "    const uint16_t *const kg = (const uint16_t *)b%d + v0 * %lldll, *const vg = (const uint16_t *)b%d + %lldll + v0 * %lldll;\n", k->part - 1,
        (long long)(Skp * c->Dp), k->part - 1, (long long)(c->B * Skp * c->Dp), (long long)(Skp * c->Dvp));
     key_range(b, c, "i0", 4);
     sb(b, "#define FA_ISSUE(s_, j_) { \\\n");
     sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) FA_CP(kb_ + (uint32_t)(s_) * %du + (uint32_t)((e / %d * %d + e %% %d * 8) * 2), kg + ((j_) + e / %d) * %d + e %% %d * 8); \\\n",
-       64 * CQ, NT, KB, CQ, c->KS, CQ, CQ, c->Dp, CQ);
+       64 * CQ, NT, SB, CQ, c->KS, CQ, CQ, c->Dp, CQ);
     sb(b, "        for (int e = threadIdx.x; e < %d; e += %d) FA_CP(vb_ + (uint32_t)(s_) * %du + (uint32_t)((e / %d * %d + e %% %d * 8) * 2), vg + ((j_) + e / %d) * %d + e %% %d * 8); }\n",
-       64 * CG, NT, VB, CG, c->VS, CG, CG, c->Dvp, CG);
+       64 * CG, NT, SB, CG, c->VS, CG, CG, c->Dvp, CG);
     for (int st = 0; st < NS - 1; st++)
         sb(b, "    if (jlo + %d < jhi) FA_ISSUE(%d, jlo + %d);\n    asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n", 64 * st, st, 64 * st);
     stager(b, k, k->at[0], "qs", c->QS, c->Dp, c->D, "i0", c->Sq, "v1", "v3", 4, c->QT, NT);
@@ -698,7 +701,7 @@ static void emit_fwd2(sbuf *b, const jprog *p, int ki, const aplan *c)
     sb(b, "        asm volatile(\"cp.async.wait_group %d;\" ::: \"memory\");\n        __syncthreads();\n", NS - 2);
     sb(b, "        { const int64_t jn = j0 + %d; int sn = sl_ + %d; if (sn >= %d) sn -= %d; if (jn < jhi) FA_ISSUE(sn, jn); }\n", 64 * (NS - 1), NS - 1, NS, NS);
     sb(b, "        asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n");
-    sb(b, "        const uint32_t ka = kb_ + (uint32_t)sl_ * %du, va = vb_ + (uint32_t)sl_ * %du;\n        if (++sl_ == %d) sl_ = 0;\n", KB, VB, NS);
+    sb(b, "        const uint32_t ka = kb_ + (uint32_t)sl_ * %du, va = vb_ + (uint32_t)sl_ * %du;\n        if (++sl_ == %d) sl_ = 0;\n", SB, SB, NS);
     s_tile(b, "s", "qf", "ka", c->KS, c->Dp);
     /* the scores stay raw (the max on them; sc2 > 0); a tile past the keys' end, causal, window or mask: hidden ones -1e30,
        an added mask in raw units (mv log2 e / sc2) */
