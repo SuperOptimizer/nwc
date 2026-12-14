@@ -1551,7 +1551,22 @@ static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X)
     if (!X->xhost) {
         if (p->backend == BK_GPU) {
             X->xhn = p->host_bytes ? p->host_bytes : 1;
-            if (!(X->xhost = nwc_pin_alloc(X->xhn, &X->xreg))) nwc_fail("plan: %zu bytes of pinned host memory", p->host_bytes);
+            if (!(X->xhost = nwc_pin_alloc(X->xhn, &X->xreg))) {
+                /* (the offloaded buffers' pinned host copy: with too little RAM, or the driver's mapping refused, say which and how much) */
+                long long avail = -1, total = -1;
+                FILE *mi = fopen("/proc/meminfo", "r");
+                char ln[256];
+                while (mi && fgets(ln, sizeof ln, mi)) {
+                    long long kb;
+                    if (sscanf(ln, "MemAvailable: %lld kB", &kb) == 1) avail = kb * 1024;
+                    else if (sscanf(ln, "MemTotal: %lld kB", &kb) == 1) total = kb * 1024;
+                }
+                if (mi) fclose(mi);
+                nwc_fail("plan: %.1f GB of pinned host memory for the offloaded buffers refused (the host: %.1f GB available of %.1f GB%s); "
+                         "a larger NWC_VRAM, a smaller patch or batch, or a host with more memory",
+                         p->host_bytes / 1e9, avail / 1e9, total / 1e9,
+                         avail >= 0 && (long long)p->host_bytes > avail ? ": not enough" : ": the driver refused it");
+            }
         } else if (!(X->xhost = malloc(p->host_bytes ? p->host_bytes : 1))) nwc_fail("out of memory");
     }
     if (ov && !X->xev) {
