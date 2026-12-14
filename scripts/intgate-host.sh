@@ -98,7 +98,8 @@ JOB=$1 SHARED=0
 case ${2:-} in SHARED=[1-9]*) SHARED=1 GB=${2#SHARED=} ;; esac
 # (a job beside others on one GPU: libcuda, the driver checked beside other contexts; nvrm, mcuda's default, runs the
 # jobs that have their GPU to themselves - README "The GPU driver")
-[ $SHARED = 1 ] && [ -z "${MCUDA_DRIVER:-}" ] && export MCUDA_DRIVER=libcuda
+# (also over -V's nvrm: an nvrm gate tests what production runs - nvrm alone on a GPU, libcuda beside others and for ref)
+[ $SHARED = 1 ] && export MCUDA_DRIVER=libcuda
 O=$HW/out/$(echo "$JOB" | tr ':/' '__')
 mkdir -p "$O"
 # the host's lock: one job at a time, and only this run's
