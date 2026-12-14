@@ -565,6 +565,15 @@ static size_t pack(item *it, int n)
         }
     for (int i = 0; i < n; i++) it[i].off = off[i];
     free(off);
+    if (getenv("NWC_PACK_CHECK")) {   /* (debugging: no two buffers live at once share an address) */
+        int bad = 0;
+        for (int i = 0; i < n; i++)
+            for (int j = i + 1; j < n; j++)
+                if (it[i].s <= it[j].e && it[j].s <= it[i].e && it[i].off < it[j].off + it[j].b && it[j].off < it[i].off + it[i].b && bad++ < 10)
+                    fprintf(stderr, "nwc pack check: items %d [%zu, +%zu) %g..%g and %d [%zu, +%zu) %g..%g overlap\n", i, it[i].off, it[i].b, it[i].s, it[i].e, j,
+                            it[j].off, it[j].b, it[j].s, it[j].e);
+        fprintf(stderr, "nwc pack check: %d items, %d overlaps\n", n, bad);
+    }
     return best;
 }
 
