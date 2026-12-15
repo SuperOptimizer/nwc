@@ -325,6 +325,16 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
             seti(u, &t->a[5], c == '4');
         else if (t->op == OP_CONV || t->op == OP_CONV_BWD_DATA || t->op == OP_CONV_BWD_WEIGHT) {
             seti(u, &t->a[5], c == 'b' ? NWC_W_BF16 : c == 'f' ? NWC_W_F32 : c == '8' ? NWC_W_E4M3 : NWC_W_DEF);
+            /* (a conv weight at 4 is e2m1 only on an e2m1 input, the kind::mxf4 mma; with an e4m3 or bf16 one it takes the input's
+               format: W4A8 is not built - a7da's ink A/B, "* 8.8.4" identical to "* 8.8.8". Said, not silent) */
+            if (c == '4' && t->op != OP_CONV_BWD_WEIGHT) {
+                const nt_node *x = t->in[0];
+                const char xc = x->op == OP_QUANT && x->a[4] > 0 && x->a[4] <= (int64_t)nas ? as[x->a[4] - 1] : 0;
+                static int said;
+                if (xc != '4' && !said++)
+                    fprintf(stderr, "nwc prec: a conv weight site at 4 (site %lld) whose input is not at 4 ('%c') takes the input's format: 4-bit "
+                                    "weights with 8-bit or bf16 activations (W4A8) are not built\n", (long long)t->a[4], xc ? xc : '-');
+            }
             /* the weight gradient on the block-scaled mma (graph.c wg_mx, NWC_ACT's without NWC_PREC; its kernel rounds x and g
                itself, x need not be stored): the weight site at 4 e2m1, at 8 e4m3 when its input is stored MX (8 with an f32 input is
                the reference's bf16 operand), where the mma takes the geometry (nwc_wg_mx_ok); g rounded stochastically under
@@ -1484,15 +1494,17 @@ static char *site_set(int nr, nt_node *const *roots, const int *kinds, const sit
             nskip++;
             continue;
         }
-        int nhit = 0;
+        int nhit = 0, ghit = 0;
         for (int i = 0; i < ns; i++) {
             if (!S[i].t) continue;
             const int hit = lo >= 0 ? i >= lo && i <= hi : pt[0] == '@' ? !strcmp(nm[i], pt + 1) : !strcmp(pt, "*") || strstr(site_op(&S[i], op, sizeof op), pt);
-            nhit += hit;
+            nhit += hit, ghit += hit && S[i].t->op == OP_MATMUL;
             if (!hit || head[i] || fm[S[i].kind] == '.') continue;
             if (strchr("xyefgn", fm[S[i].kind]) && S[i].t->op != OP_MATMUL) continue;   /* (the mixed choices a GEMM's alone) */
             o[i] = fm[S[i].kind], nset++;
         }
+        if (nhit && !ghit && strict && !opt && strpbrk(fm, "xyefgn"))   /* (a letter no site it names takes: not silently dropped) */
+            nwc_fail("NWC_PREC_SET %s: \"%s %s\": x y e f g n are a GEMM site's formats, and the line names no GEMM site", fs, pt, fm);
         if (!nhit && strict && !opt) nwc_fail("NWC_PREC_SET %s: \"%s\" names no site of this graph (%d sites; NWC_PREC_SITES lists them)", fs, pt, ns);
         if (!nhit) nskip++;
     }
