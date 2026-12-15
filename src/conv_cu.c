@@ -1471,7 +1471,10 @@ static void halo_pos(sbuf *b, const dplan *c, const char *q, int ind)
    conv's bias / mask / ReLU, fq_conv): the value stored is that expression of the accumulator ev at v10..v14 (n, co, z, y, x;
    clamped into the output), and the accumulator becomes it, unrounded (the statistics after: its channel sums). o: the slot
    (the output, or kern q2's), qo its format */
-static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, int o, int qo)
+/* (qxe: the expression of the accumulator stored, +1, 0 the accumulator; wb: the accumulator becomes the stored value, rounded.
+   The output's store passes kern qx and !qx; a further output's (kern q2) after a rounded bf16 output (NWC_STORE_BF16 with an
+   epilogue map) its own q2x of that map's value - it was qx again, and the second call redeclared cw: mcc refused wsmb's fp8 up-res) */
+static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, int o, int qo, int qxe, int wb)
 {
     const jslot *q = &p->slot[o];
     const int f4 = qo == ST_MX4, bf = qo == ST_BF16;
@@ -1485,7 +1488,7 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
     for (int i = 0; i < 3; i++)
         if (k->dph[0]) snprintf(c3[i], sizeof c3[i], "(int64_t)o%c * %lld + %lld", "zyx"[i], (long long)k->dph[i], (long long)k->dph[3 + i]);
         else snprintf(c3[i], sizeof c3[i], "(int64_t)o%c", "zyx"[i]);
-    sb(b, "    const int64_t cw = (int64_t)cb * %d + wm * %d;\n", c->BM, c->MT * 16);
+    sb(b, "    {\n    const int64_t cw = (int64_t)cb * %d + wm * %d;\n", c->BM, c->MT * 16);
     for (int j = 0; j < c->NT; j++)
         for (int x = 0; x < 2; x++) {
             sb(b, "    {\n        const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t + %d;\n", j, x);
@@ -1493,7 +1496,7 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
             sb(b, "        const int64_t pz = %s, py = %s, px = %s;\n", c3[0], c3[1], c3[2]);
             sb(b, "        const int64_t pos = ((n * %lld + pz) * %lld + py) * %lld + px;\n", F0, F1, F2);
             if (seed) sb(b, "        const uint64_t qi = (uint64_t)(n * %lld * %lld + (pz * %lld + py) * %lld + px);\n", Co, F0 * F1 * F2, F1, F2);
-            if (k->qx)
+            if (qxe)
                 sb(b, "        const int64_t v10 = n, v12 = oz < %lld ? oz : %lld, v13 = oy < %lld ? oy : %lld, v14 = ox < %lld ? ox : %lld;\n", O0, O0 - 1, O1, O1 - 1,
                    O2, O2 - 1);
             for (int i0 = 0; i0 < c->MT;) {
@@ -1503,11 +1506,11 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
                 for (int i = i0; i < i1; i++)
                     for (int h = 0; h < 2; h++) {
                         sb(b, "            const int64_t co%d%d = cw + %d + g;\n", i, h, i * 16 + h * 8);
-                        if (k->qx) {
-                            char *e = stat_text(k, k->qx - 1, 16);
+                        if (qxe) {
+                            char *e = stat_text(k, qxe - 1, 16);
                             sb(b, "            float fv%d%d;\n            {\n                const int64_t v11 = co%d%d < %lld ? co%d%d : %lld;\n", i, h, i, h, Co, i, h, Co - 1);
                             sb(b, "                const float ev = d%d_%d_%d;\n%s", i, j, 2 * h + x, e);
-                            sb(b, "                fv%d%d = ok && co%d%d < %lld ? t%d : 0.f;\n            }\n            d%d_%d_%d = fv%d%d;\n", i, h, i, h, Co, k->qx - 1, i, j,
+                            sb(b, "                fv%d%d = ok && co%d%d < %lld ? t%d : 0.f;\n            }\n            d%d_%d_%d = fv%d%d;\n", i, h, i, h, Co, qxe - 1, i, j,
                                2 * h + x, i, h);
                             free(e);
                         } else sb(b, "            float fv%d%d = co%d%d < %lld ? d%d_%d_%d : 0.f;\n", i, h, i, h, Co, i, j, 2 * h + x);
@@ -1515,7 +1518,7 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
                 if (bf) {
                     for (int i = i0; i < i1; i++)
                         for (int h = 0; h < 2; h++) {
-                            if (k->qx) sb(b, "            { const uint16_t u = nwc_stbf(fv%d%d);\n", i, h);
+                            if (!wb) sb(b, "            { const uint16_t u = nwc_stbf(fv%d%d);\n", i, h);
                             else sb(b, "            { const uint16_t u = nwc_stbf(fv%d%d); d%d_%d_%d = nwc_float((uint32_t)u << 16);\n", i, h, i, j, 2 * h + x);
                             if (cl) sb(b, "              if (ok && co%d%d < %lld) b%d[pos * %lld + co%d%d] = u; }\n", i, h, cl, o, cl, i, h);
                             else   /* (a row-major buffer: NWC_STORE_BF16's) */
@@ -1539,10 +1542,10 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
                         else if (!f4 && !nwc_q8_requant)   /* (encoded once: enc(q(y)) = enc(y), mx_test.c mx_codec; q(y) = dec(enc(y))) */
                             {
                             sb(b, "            const unsigned e%d%d = nwc_enc_e4m3(fv%d%d * qm);\n", i, h, i, h);
-                            if (!k->qx) sb(b, "            const float g%d%d = nwc_dec_e4m3(e%d%d);\n", i, h, i, h);
+                            if (wb) sb(b, "            const float g%d%d = nwc_dec_e4m3(e%d%d);\n", i, h, i, h);
                         }
                         else sb(b, "            const float g%d%d = nwc_q_%s(fv%d%d * qm, 0.0f, 0);\n", i, h, qf, i, h);
-                        if (!k->qx) sb(b, "            d%d_%d_%d = g%d%d * qs;\n", i, j, 2 * h + x, i, h);
+                        if (wb) sb(b, "            d%d_%d_%d = g%d%d * qs;\n", i, j, 2 * h + x, i, h);
                         if (f4) {
                             sb(b, "            { const unsigned e = nwc_e2m1(g%d%d), f = __shfl_xor_sync(0xffffffffu, e, 4);\n", i, h);
                             sb(b, "              if (ok && !(g & 1) && co%d%d < %lld) b%d[(pos * %lld + co%d%d) >> 1] = (uint8_t)(e | f << 4);\n", i, h, cl, o, cl, i, h);
@@ -1559,6 +1562,7 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
             }
             sb(b, "    }\n");
         }
+    sb(b, "    }\n");
 }
 /* kern qx onto an MX format (a data gradient's fused reader, lower.c dg_epi): the sums go through shared memory a 32-channel
    slice at a time ([voxel][33]), then a thread a voxel evaluates the expression for the slice's channels (its other operands read
@@ -1767,7 +1771,7 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c,
     out_at(oi, sizeof oi, p, k, c, "oz", "oy", "ox");
     fwd_vstats(b, p, k, c);   /* (first: the stores below may round the accumulators to a stored format) */
     if (qx_tiled(p, k)) fwd_store_qx(b, p, k, c);
-    else if (k->qo) fwd_store_q(b, p, k, c, k->out, k->qo);
+    else if (k->qo) fwd_store_q(b, p, k, c, k->out, k->qo, k->qx, !k->qx);
     for (int i = 0; !k->qo && i < c->MT; i++)
         for (int j = 0; j < c->NT; j++)
             for (int h = 0; h < 2; h++) {
@@ -1795,7 +1799,7 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c,
                        (long long)c->O[2], k->out, (long long)out_dx(p, k), i, j, 2 * h + 1);
                 sb(b, "        }\n    }\n");
             }
-    if (k->q2) fwd_store_q(b, p, k, c, k->q2 - 1, (int)p->slot[k->q2 - 1].dt);
+    if (k->q2) fwd_store_q(b, p, k, c, k->q2 - 1, (int)p->slot[k->q2 - 1].dt, k->qo && k->qx ? k->q2x + 1 : 0, 1);
     if (k->nst && !qx_tiled(p, k)) {
         st_bf = st_lane_f() && st_blkf(k) && c->BM <= c->nthr;
         stats_init(b, k, c);
