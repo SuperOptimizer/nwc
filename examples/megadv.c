@@ -1255,7 +1255,47 @@ static int read_feed(const uint8_t *r0, sslb *b, const sslc *c, int64_t i0, uint
     if (!r) return -1;
     const int64_t s3 = c->s * c->s * c->s, L = c->L;
     const farr *g = fa("globals"), *l = fa("locals"), *st = fa("stats"), *ls = fa("lstats"), *m = fa("masks"), *x = fa("xres"), *uo = fa("upoff"), *ut = fa("uptgt"), *uw = fa("upw");
-    const int64_t Bf = g->sh[0];
+    const int64_t Bf = g->sh[0], FG = g->sh[2], FL = L ? l->sh[2] : c->s;
+    if (FG != c->S || FL != c->s) {   /* a feed of larger views (--gside / --lside smaller): each view's centre, its mask's centre
+                                         tokens, its robust statistics of the crop; the up-res window moved with it (out of the crop:
+                                         weight 0). (A DiLoCo check at gside 128 on the 192 feed) */
+        const int64_t S = c->S, s = c->s, og = (FG - S) / 2, ol = (FL - s) / 2, FT = FG / 8, T = S / 8, ot = og / 8;
+        for (int64_t i = 0; i < Bf; i++) {
+            const int64_t I = i0 + i;
+            for (int v = 0; v < 2; v++) {
+                const uint8_t *src = r + g->off + (size_t)((i * 2 + v) * FG * FG * FG);
+                uint8_t *dst = b->g + (size_t)((2 * I + v) * S * S * S);
+                for (int64_t z = 0; z < S; z++)
+                    for (int64_t y = 0; y < S; y++) memcpy(dst + (z * S + y) * S, src + ((z + og) * FG + y + og) * FG + og, (size_t)S);
+                robust(dst, S * S * S, b->gn + 4 * (2 * I + v));
+                const uint8_t *ms = r + m->off + (size_t)((i * 2 + v) * FT * FT * FT);
+                uint8_t *md = b->mask + (size_t)((2 * I + v) * T * T * T);
+                for (int64_t z = 0; z < T; z++)
+                    for (int64_t y = 0; y < T; y++) memcpy(md + (z * T + y) * T, ms + ((z + ot) * FT + y + ot) * FT + ot, (size_t)T);
+            }
+            for (int64_t v = 0; v < L; v++) {
+                const uint8_t *src = r + l->off + (size_t)((i * L + v) * FL * FL * FL);
+                uint8_t *dst = b->l + (size_t)((L * I + v) * s3);
+                for (int64_t z = 0; z < s; z++)
+                    for (int64_t y = 0; y < s; y++) memcpy(dst + (z * s + y) * s, src + ((z + ol) * FL + y + ol) * FL + ol, (size_t)s);
+                robust(dst, s3, b->ln + 4 * (L * I + v));
+            }
+            float f = 0;
+            if (x && x->bytes == 4 * Bf) memcpy(&f, r + x->off + 4 * i, 4);
+            xres[I] = x && x->bytes == Bf ? r[x->off + i] : f != 0;
+        }
+        memcpy(b->ut + (size_t)(i0 * (ut->bytes / Bf)), r + ut->off, (size_t)ut->bytes);
+        memcpy(b->uw + i0, r + uw->off, (size_t)uw->bytes);
+        if (!i0) {
+            memcpy(b->zyx, r + uo->off, 12);
+            for (int k = 0; k < 3; k++) {
+                b->zyx[k] -= (int32_t)og;
+                if (b->zyx[k] < 0 || b->zyx[k] > S - 64) b->uw[0] = 0, b->zyx[k] = b->zyx[k] < 0 ? 0 : (int32_t)(S - 64);
+            }
+        }
+        free(r);
+        return 0;
+    }
     memcpy(b->g + (size_t)(i0 * (g->bytes / Bf)), r + g->off, (size_t)g->bytes);
     if (L) memcpy(b->l + (size_t)(i0 * (l->bytes / Bf)), r + l->off, (size_t)l->bytes);
     const int sv = (int)st->sh[1];   /* (stats [Bf][2][4], or [Bf][2 + L][4] with the locals') */
@@ -1534,9 +1574,9 @@ static int train(int argc, char **argv)
         if (!js || read_layout(js)) { fprintf(stderr, "megadv train: no layout in %s\n", lp); return 2; }
         free(js);
         const farr *g = fa("globals"), *l = fa("locals"), *st = fa("stats"), *m = fa("masks"), *uo = fa("upoff"), *ut = fa("uptgt"), *uw = fa("upw");
-        if (!g || !st || !m || !uo || !ut || !uw || (c.L && !l) || g->rank != 5 || Bt % g->sh[0] || g->sh[1] != 2 || g->sh[2] != c.S || (c.L && (l->sh[1] != c.L || l->sh[2] != c.s))
-            || m->bytes != g->sh[0] * 2 * T || ut->bytes != g->sh[0] * U || uw->bytes != 4 * g->sh[0] || st->sh[0] != g->sh[0]) {
-            fprintf(stderr, "megadv train: %s does not match this run (its B must divide %lld = NWC_DEVICES x --batch, gside %lld, lside %lld, nlocal %lld)\n", lp, (long long)Bt,
+        if (!g || !st || !m || !uo || !ut || !uw || (c.L && !l) || g->rank != 5 || Bt % g->sh[0] || g->sh[1] != 2 || g->sh[2] < c.S || (g->sh[2] - c.S) % 16 || (c.L && (l->sh[1] != c.L || l->sh[2] < c.s || (l->sh[2] - c.s) % 2))
+            || m->bytes != g->sh[0] * 2 * (g->sh[2] / 8) * (g->sh[2] / 8) * (g->sh[2] / 8) || ut->bytes != g->sh[0] * U || uw->bytes != 4 * g->sh[0] || st->sh[0] != g->sh[0]) {
+            fprintf(stderr, "megadv train: %s does not match this run (its B must divide %lld = NWC_DEVICES x --batch, gside %lld, lside %lld (or larger: the centre cropped), nlocal %lld)\n", lp, (long long)Bt,
                     (long long)c.S, (long long)c.s, (long long)c.L);
             return 2;
         }
