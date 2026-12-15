@@ -791,7 +791,7 @@ static int conv_fma(const lw *L, const nt_node *t)
 static int s2d_native(const lw *L, const nt_node *t)
 {
     const char *e = getenv("NWC_S2D_NATIVE"), *gm = getenv("NWC_GEMM");
-    if (t->op != OP_CONV || !conv_strided(t) || (e && !strcmp(e, "0")) || !gm || strcmp(gm, "bf16") || conv_fma(L, t)) return 0;
+    if ((t->op != OP_CONV && t->op != OP_CONV_BWD_WEIGHT) || !conv_strided(t) || (e && !strcmp(e, "0")) || !gm || strcmp(gm, "bf16") || conv_fma(L, t)) return 0;
     return t->a[5] != NWC_W_E4M3;
 }
 
@@ -1214,8 +1214,12 @@ static void dconv_kernel(lw *L, nt_node *t, nt_node *sy)
     if (conv_strided(t) && !bd) {   /* the space-to-depth: forward, or the weight gradient into W' then gathered to W */
         int64_t dc[16] = {wg, X->shape[0], 0, Y->shape[1], 0, 0, 0, Y->shape[2], Y->shape[3], Y->shape[4]}, dph[9] = {0}, tap0[3] = {0}, Q[3];
         s2d_geo(t, X, W, Y, dc, Q);
-        if (!wg && s2d_native(L, t)) {   /* the plain input, its strided positions picked in shared memory */
-            int64_t dn[16] = {0, X->shape[0], X->shape[1], Y->shape[1], X->shape[2], X->shape[3], X->shape[4], Y->shape[2], Y->shape[3], Y->shape[4],
+        /* (the weight gradient so too, unless on the block-scaled mma, graph.c wg_mx, which takes no stride: x' was
+           materialized, 2x the bytes of x in bf16 - megadv M3's 32 -> 64 at 192^3 0.93 GB at the live peak - and multiplied
+           through 64 taps of which 27 are the conv's. NWC_S2D_NATIVE_WG=0: that) */
+        const char *nwg = getenv("NWC_S2D_NATIVE_WG");
+        if (s2d_native(L, t) && (!wg || (!t->a[6] && !(nwg && !strcmp(nwg, "0"))))) {   /* the plain input, its strided positions picked in shared memory */
+            int64_t dn[16] = {wg, X->shape[0], X->shape[1], Y->shape[1], X->shape[2], X->shape[3], X->shape[4], Y->shape[2], Y->shape[3], Y->shape[4],
                               W->shape[2], W->shape[3], W->shape[4], t->cv[3], t->cv[4], t->cv[5]};
             dconv_one(L, t, sy, dn, dph, tap0, nullptr, -1);
             for (int i = 0; i < 3; i++) L->k->cs[i] = (int)t->cv[i];

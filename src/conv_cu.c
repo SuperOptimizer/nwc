@@ -114,8 +114,8 @@ enum { WQ_ZS = 130 * 33 };
 static int plan_ok(const dplan *c)
 {
     if (c->vs && (c->wg || !c->bf || c->wino || c->t5 || c->WM != 1 || c->Cop != c->BM || c->BM != 16 * c->MT)) return 0;
-    if (c->wgq) return 1;
-    if (c->str && (c->wg || !c->bf || c->mx || c->sp || c->wino || c->t5 || c->tp || c->sq || c->S[0] > 2 || c->S[1] > 2 || c->S[2] > 2)) return 0;
+    if (c->wgq) return !c->str;
+    if (c->str && (!c->bf || c->mx || c->sp || c->wino || c->t5 || c->tp || c->sq || c->S[0] > 2 || c->S[1] > 2 || c->S[2] > 2)) return 0;
     if (c->t5)
         return c->smem <= 227 * 1024 && c->ST >= 2 && c->ST <= 6 && (c->TZ == 1 || c->TZ == 2 || c->TZ == 4) && (!c->qo || c->qo == ST_BF16 || c->Co > 32);
     if ((c->sq && !c->mx) || (c->tp && (c->mx != 2 || c->CK != 32)) || (c->sp && (c->CK % 32 || c->wg || !c->bf || (c->mx && (c->CK != 64 || c->tp || c->f8 || c->w4))))) return 0;
@@ -365,6 +365,8 @@ static void plan(const kern *k, dplan *c)
         const int ws0 = wse ? atoi(wse) : 2;
         c->WS = 1;
         if (ws0 > 1 && KD * KH <= 4 && c->NT % ws0 == 0) c->WS = ws0, c->NT /= c->WS;
+        /* natively strided (lower.c s2d_native): the halo about 4x a stride-1 one's (17 x 17 a plane at stride 2^3, 3^3), 2 planes */
+        if (c->str && c->O[0] > 1) c->TZ = 2;
         if (dv[0]) c->TZ = dv[0];
         if (dv[1]) c->MT = dv[1];
         if (dv[2]) c->NT = dv[2];
@@ -414,7 +416,10 @@ static void plan(const kern *k, dplan *c)
         c->smem = c->sbuf * (size_t)c->ST;
     } else {
         if (c->bf) {
-            c->PXs = (int)rup(c->PX, 2);
+            /* (along a strided x the halo row's even positions first, PXE slots rounded up to even, then the odd: the mma's
+               voxel pairs S apart side by side, wg_grp_bf16) */
+            if (c->S[2] > 1) c->PXE = (int)rup(c->PXE, 2), c->PXs = (int)rup(c->PXE + c->PX / 2, 2);
+            else c->PXs = (int)rup(c->PX, 2);
             c->GS = c->R * 4 + 4;
             c->XS = c->PZ * c->PY * c->PXs / 2;
             while (c->XS % 8 != 4) c->XS++;
@@ -2522,6 +2527,19 @@ static void value_sub_fast(sbuf *b, const kern *k, int root, const char *dst, in
     sb(b, "%*s%s = t%d;\n%*s}\n", ind + 4, "", dst, root, ind, "");
     free(s);
 }
+/* the weight gradient's halo slots px, px + 1 (px even): pv0, pv1 whether they hold positions, xx0, xx1 their input x (dplan
+   PXE: along a strided x the even positions first, then the odd) */
+static void wg_halo_x(sbuf *b, const dplan *c, int ind)
+{
+    const int P = (int)c->P[2];
+    if (c->S[2] > 1) {
+        const int ne = (c->PX + 1) / 2, no = c->PX / 2;
+        sb(b, "%*sconst int hx = px < %d, pxo = hx ? 2 * px : 2 * (px - %d) + 1;\n", ind, "", c->PXE, c->PXE);
+        sb(b, "%*sconst int pv0 = hx ? px < %d : px - %d < %d, pv1 = hx ? px + 1 < %d : px + 1 - %d < %d;\n", ind, "", ne, c->PXE, no, ne, c->PXE, no);
+        sb(b, "%*sconst int xx0 = %d * x0 + pxo - %d, xx1 = xx0 + 2;\n", ind, "", c->S[2], P);
+    } else sb(b, "%*sconst int pv0 = px < %d, pv1 = px + 1 < %d, xx0 = x0 + px - %d, xx1 = xx0 + 1;\n", ind, "", c->PX, c->PX, P);
+    sb(b, "%*s(void)pv1, (void)xx1;\n", ind, "");
+}
 /* one wg_vec element of part x into registers w<j> (8 words, a uint4 pair) and s<j> (the first word's place); mode 2 stores them */
 static void wg_vec_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, int x, int ld, const char *dst, int j, int mode, int ind)
 {
@@ -2546,21 +2564,21 @@ static void wg_vec_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, in
         const int np = c->PZ * c->PY * c->PXs / 2;
         sb(b, "%*sconst int pp = e %% %d, cg = e / %d, qq = pp * 2;\n", ind, "", np, np);
         sb(b, "%*sconst int px = qq %% %d, py = qq / %d %% %d, pz = qq / %d;\n", ind, "", c->PXs, c->PXs, c->PY, c->PXs * c->PY);
-        sb(b, "%*sconst int pa = z0 + pz - %d, pb = y0 + py - %d, xx0 = x0 + px - %d, c0 = ci0 + cg * 8;\n", ind, "", (int)c->P[0], (int)c->P[1], (int)c->P[2]);
+        sb(b, "%*sconst int pa = %d * z0 + pz - %d, pb = %d * y0 + py - %d, c0 = ci0 + cg * 8;\n", ind, "", c->S[0], (int)c->P[0], c->S[1], (int)c->P[1]);
+        wg_halo_x(b, c, ind);
         sb(b, "%*sconst int ok = c0 < %lld && pa >= 0 && pa < %lld && pb >= 0 && pb < %lld;\n", ind, "", C, (long long)D[0], (long long)D[1]);
-        sb(b, "%*sconst int ok0 = ok && px < %d && xx0 >= 0 && xx0 < %lld, ok1 = ok && px + 1 < %d && xx0 + 1 >= 0 && xx0 + 1 < %lld;\n", ind, "", c->PX,
-           (long long)D[2], c->PX, (long long)D[2]);
+        sb(b, "%*sconst int ok0 = ok && pv0 && xx0 >= 0 && xx0 < %lld, ok1 = ok && pv1 && xx1 >= 0 && xx1 < %lld;\n", ind, "", (long long)D[2], (long long)D[2]);
         sb(b, "%*ss%d = cg * %d + pp;\n", ind, "", j, 8 * S);
     } else {
         sb(b, "%*sconst int pp = e %% %d, cg = e / %d, qq = pp * 2;\n", ind, "", c->R * 4, c->R * 4);
-        sb(b, "%*sconst int pa = z0 + qq / %d, pb = y0 + qq / 8 %% %d, xx0 = x0 + qq %% 8, c0 = co0 + cg * 8;\n", ind, "", 8 * c->TY, c->TY);
+        sb(b, "%*sconst int pa = z0 + qq / %d, pb = y0 + qq / 8 %% %d, xx0 = x0 + qq %% 8, xx1 = xx0 + 1, c0 = co0 + cg * 8;\n", ind, "", 8 * c->TY, c->TY);
         sb(b, "%*sconst int ok = c0 < %lld && pa < %lld && pb < %lld;\n", ind, "", C, (long long)D[0], (long long)D[1]);
         sb(b, "%*sconst int ok0 = ok && xx0 < %lld, ok1 = ok && xx0 + 1 < %lld;\n", ind, "", (long long)D[2], (long long)D[2]);
         sb(b, "%*ss%d = cg * %d + pp;\n", ind, "", j, 8 * S);
     }
     sb(b, "%*sconst int ca = pa < 0 ? 0 : pa < %lld ? pa : %lld, cb = pb < 0 ? 0 : pb < %lld ? pb : %lld, cc = c0 < %lld ? c0 : 0;\n", ind, "",
        (long long)D[0], (long long)D[0] - 1, (long long)D[1], (long long)D[1] - 1, C);
-    sb(b, "%*sconst int cx0 = xx0 < 0 ? 0 : xx0 < %lld ? xx0 : %lld, cx1 = xx0 + 1 < 0 ? 0 : xx0 + 1 < %lld ? xx0 + 1 : %lld;\n", ind, "", (long long)D[2],
+    sb(b, "%*sconst int cx0 = xx0 < 0 ? 0 : xx0 < %lld ? xx0 : %lld, cx1 = xx1 < 0 ? 0 : xx1 < %lld ? xx1 : %lld;\n", ind, "", (long long)D[2],
        (long long)D[2] - 1, (long long)D[2], (long long)D[2] - 1);
     sb(b, "%*sconst int64_t rb = ((n * %lldll + ca) * %lld + cb) * %lld, i0 = (rb + cx0) * %lld + cc, i1 = (rb + cx1) * %lld + cc;\n", ind, "",
        (long long)D[0], (long long)D[1], (long long)D[2], cl, cl);
@@ -2641,18 +2659,18 @@ static void wg_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, int x,
         split_e(b, reads_cl(p, k, k->ga), np, c->BN, "pp", "cl", ind);
         sb(b, "%*sconst int q = pp * %d;\n", ind, "", bf ? 2 : 1);
         sb(b, "%*sconst int px = q %% %d, py = q / %d %% %d, pz = q / %d;\n", ind, "", c->PXs, c->PXs, c->PY, c->PXs * c->PY);
-        sb(b, "%*sconst int iz = z0 + pz - %d, iy = y0 + py - %d, ix = x0 + px - %d;\n", ind, "", (int)c->P[0], (int)c->P[1], (int)c->P[2]);
+        sb(b, "%*sconst int iz = %d * z0 + pz - %d, iy = %d * y0 + py - %d;\n", ind, "", c->S[0], (int)c->P[0], c->S[1], (int)c->P[1]);
+        wg_halo_x(b, c, ind);
         sb(b, "%*sconst int ci = ci0 + cl, ok = ci < %lld && iz >= 0 && iz < %lld && iy >= 0 && iy < %lld;\n", ind, "", (long long)c->Ci,
            (long long)c->X[0], (long long)c->X[1]);
         sb(b, "%*sconst int64_t v0 = n, v1 = ci < %lld ? ci : %lld, v2 = iz < 0 ? 0 : iz < %lld ? iz : %lld, v3 = iy < 0 ? 0 : iy < %lld ? iy : %lld;\n",
            ind, "", (long long)c->Ci, (long long)c->Ci - 1, (long long)c->X[0], (long long)c->X[0] - 1, (long long)c->X[1], (long long)c->X[1] - 1);
         sb(b, "%*sfloat lo, hi = 0.0f;\n", ind, "");
         for (int h = 0; h < 1 + bf; h++) {
-            sb(b, "%*s{\n%*s    const int xx = ix + %d;\n", ind, "", ind, "", h);
+            sb(b, "%*s{\n%*s    const int xx = xx%d;\n", ind, "", ind, "", h);
             sb(b, "%*s    const int64_t v4 = xx < 0 ? 0 : xx < %lld ? xx : %lld;\n", ind, "", (long long)c->X[2], (long long)c->X[2] - 1);
             (bf ? value_fast : value)(b, k, k->ga, h ? "hi" : "lo", ind + 4);
-            sb(b, "%*s    %s = ok && px + %d < %d && xx >= 0 && xx < %lld ? %s : 0.0f;\n%*s}\n", ind, "", h ? "hi" : "lo", h, c->PX, (long long)c->X[2],
-               h ? "hi" : "lo", ind, "");
+            sb(b, "%*s    %s = ok && pv%d && xx >= 0 && xx < %lld ? %s : 0.0f;\n%*s}\n", ind, "", h ? "hi" : "lo", h, (long long)c->X[2], h ? "hi" : "lo", ind, "");
         }
         if (mode == 0) sb(b, "%*s%s[cl * %d + pp] = %s;\n", ind, "", dst, c->XS, bf ? "dc_pk(lo, hi)" : "lo");
         else sb(b, "%*slo%d = lo, hi%d = hi, s%d = cl * %d + pp;\n", ind, "", j, j, j, c->XS);
@@ -2777,7 +2795,7 @@ static void wg_store(sbuf *b, const kern *k, const dplan *c, const char *co, con
 static void wg_grp_bf16(sbuf *b, const dplan *c, int s)
 {
     const int KW = (int)c->K[2], r0 = 2 * s, r1 = r0 + 1;
-    const int p0 = ((r0 / c->TY) * c->PY + r0 % c->TY) * c->PXs, p1 = ((r1 / c->TY) * c->PY + r1 % c->TY) * c->PXs;
+    const int p0 = (c->S[0] * (r0 / c->TY) * c->PY + c->S[1] * (r0 % c->TY)) * c->PXs, p1 = (c->S[0] * (r1 / c->TY) * c->PY + c->S[1] * (r1 % c->TY)) * c->PXs;
     sb(b, "        {\n");
     sb(b, "            const uint32_t ga = (uint32_t)__cvta_generic_to_shared(gs) + gl;\n            const uint32_t *const xb = xs + xo;\n");
     for (int i = 0; i < c->MT; i++)
@@ -2785,8 +2803,9 @@ static void wg_grp_bf16(sbuf *b, const dplan *c, int s)
            i, (i * 16 * c->GS + 8 * s) * 4, i, i, i, i);
     for (int x = 0; x < KW; x++)
         for (int j = 0; j < c->NT; j++) {
-            const int o0 = j * 8 * c->XS + (p0 + x) / 2, o1 = j * 8 * c->XS + (p1 + x) / 2;
-            if (x % 2 == 0) sb(b, "            { const uint32_t b0 = xb[%d], b1 = xb[%d];\n", o0, o1);
+            const int sx = c->S[2] > 1 ? (x & 1 ? c->PXE : 0) + x / 2 : x;   /* (tap x's slot: dplan PXE) */
+            const int o0 = j * 8 * c->XS + (p0 + sx) / 2, o1 = j * 8 * c->XS + (p1 + sx) / 2;
+            if (sx % 2 == 0) sb(b, "            { const uint32_t b0 = xb[%d], b1 = xb[%d];\n", o0, o1);
             else
                 sb(b, "            { const uint32_t b0 = __byte_perm(xb[%d], xb[%d], 0x5432), b1 = __byte_perm(xb[%d], xb[%d], 0x5432);\n", o0, o0 + 1, o1,
                    o1 + 1);
