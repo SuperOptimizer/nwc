@@ -88,7 +88,8 @@ TS=$(date +%s)   # (the gate's start: renting and booting pods comes before T0 -
 # 16 GB or more, the RTX PRO 4000, then the 4500).
 AUTOTYPES="NVIDIA RTX PRO 4000 Blackwell|0.60
 NVIDIA RTX PRO 4500 Blackwell|0.75" AUTOPODS= PODRATES= PODBOOT= PENDING= RT=
-# (a pod backend's own types, PODS/autotypes, "TYPE|MAX $/h" a line: the vast one's is "ondemand|0.40", its cheapest on-demand offer under that: interruptible gate pods were outbid in prep - 3 of 9 on 2026-12-14 - and paid the same rate)
+# (a pod backend's own types, PODS/autotypes, "TYPE|MAX $/h" a line, tried in order: the vast one's is a 5060 Ti only, interruptible then on-demand, each at most $0.27/h - a
+# gate waits for one rather than paying for a 5070 Ti (the user, 2026-12-15; "ondemand|0.40" before rented 5070 Tis at $0.37))
 [ -s "$PODS/autotypes" ] && AUTOTYPES=$(cat "$PODS/autotypes")
 rentkill() {   # NAME: its rent subshell stopped, deploy.sh's vast.py with it (the subshell's own child; PID recorded at launch)
     rp=$(cat "$RT/$1.pid" 2>/dev/null); [ -n "$rp" ] || return 0
