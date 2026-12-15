@@ -313,6 +313,7 @@ int nwc_cu_warpred(const kern *);                               /* a reduction, 
 int nwc_cu_colred(const kern *);                                /* a reduction, 32 outputs a block (emit.c) */
 int nwc_cu_chred(const jprog *, const kern *);                   /* a reduction to a channels-last operand's channels, a block all of them (emit.c) */
 int nwc_cu_unrolled(const kern *);                              /* a map 4 elements a thread (emit.c) */
+int64_t nwc_cu_cloop(const kern *);                             /* an unrolled map a thread looping the channels: its threads (emit.c) */
 int nwc_cu_tmap(const kern *, int *vo, int *vi);                /* a layout-changing map, tiled (emit.c) */
 int nwc_cu_tmap_cut(const kern *, int vo);                      /* ... its tile pass's node (the rest after it), or -1 */
 int64_t nwc_cu_tmap_tiles(const kern *, int vo, int vi);        /* its blocks */

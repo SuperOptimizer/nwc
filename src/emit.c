@@ -1441,6 +1441,15 @@ int nwc_cu_unrolled(const kern *k)
            !nwc_cu_tmap(k, &vo, &vi);
 }
 
+/* an unrolled map whose channels a thread loops over (emit_cu_kernel1; NWC_MAP_CLOOP=0: not): its threads, else 0 */
+int64_t nwc_cu_cloop(const kern *k)
+{
+    static int off = -1;
+    if (off < 0) off = getenv("NWC_MAP_CLOOP") && !strcmp(getenv("NWC_MAP_CLOOP"), "0");
+    if (off || !nwc_cu_unrolled(k) || k->rank < 3 || k->shape[1] < 4 || k->shape[1] > 256 || k->shape[1] % 4 || prod(k->shape, 2, k->rank) < 64) return 0;
+    if (k->fast && (k->redop == R_NONE || k->fastf)) return 0;   /* (a map with threads along another axis: emit_cu_kernel1's f32) */
+    return prod(k->shape, 0, k->rank) / k->shape[1];
+}
 static void emit_cu_kernel1(sbuf *b, const jprog *p, int ki);
 static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl);
 /* a fused kernel (kern hm): the leader's text, its buffers chosen by blockIdx.y among the members' (parameters h<m>_<o>) */
@@ -1865,6 +1874,50 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
     const int f32 = k->fast && (k->redop == R_NONE || k->fastf) && k->kind == K_MAP ? k->fast - 1 : -1;
     /* an elementwise map of a large domain: a thread 4 elements a grid stride apart, all 4 values computed before any store
        (their loads in flight together: one load a thread at a time left a streaming map at half the bandwidth) */
+    /* a map over [N][C][..] row-major with a few channels (C a multiple of 4, up to 256): a thread a position of the other axes,
+       its coordinates unravelled once, the channels in a loop 4 at a time (their loads in flight together) - not five divisions
+       an element, and what does not depend on the channel (a norm's per-voxel statistics) read once a position by the compiler's
+       hoisting or the L1. NWC_MAP_CLOOP=0: not */
+    const int ca = 1;
+    if (nwc_cu_cloop(k) && f32 < 0 && lift_on) {
+        const int64_t E = k->shape[ca], inner = prod(k->shape, ca + 1, k->rank), qt = total / E;
+        sb(b, "    const int st = gridDim.x * blockDim.x;\n");
+        sb(b, "    for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < %s; q += st) {\n", num('i', qt));
+        /* (q's coordinates: the axes after C from q % inner, those before from q / inner) */
+        sb(b, "        const int qi = (int)%s, qo = (int)%s;\n", umod("(unsigned)q", inner), udiv("(unsigned)q", inner));
+        int64_t s1 = 1;
+        for (int d = k->rank - 1; d > ca; d--) {
+            if (k->shape[d] <= 1) continue;
+            if (s1 * k->shape[d] == inner) sb(b, "        const int v%d = (int)%s;\n", d, udiv("(unsigned)qi", s1));
+            else if (s1 == 1) sb(b, "        const int v%d = (int)%s;\n", d, umod("(unsigned)qi", k->shape[d]));
+            else sb(b, "        const int v%d = (int)%s;\n", d, umod(udiv("(unsigned)qi", s1), k->shape[d]));
+            s1 *= k->shape[d];
+        }
+        int64_t s0 = 1;
+        const int64_t outer = qt / inner;
+        for (int d = ca - 1; d >= 0; d--) {
+            if (k->shape[d] <= 1) continue;
+            if (s0 * k->shape[d] == outer) sb(b, "        const int v%d = (int)%s;\n", d, udiv("(unsigned)qo", s0));
+            else if (s0 == 1) sb(b, "        const int v%d = (int)%s;\n", d, umod("(unsigned)qo", k->shape[d]));
+            else sb(b, "        const int v%d = (int)%s;\n", d, umod(udiv("(unsigned)qo", s0), k->shape[d]));
+            s0 *= k->shape[d];
+        }
+        sb(b, "        const int pb = qo * %s + qi;\n", num('i', E * inner));
+        sb(b, "        for (int c0 = 0; c0 < %s; c0 += 4) {\n", num('i', E));
+        for (int u = 0; u < 4; u++) {
+            sb(b, "            %s r%d;\n", aty, u);
+            sb(b, "            {\n                const int v%d = c0 + %d, p = pb + v%d * %s;\n                (void)p;\n", ca, u, ca, num('i', inner));
+            emit_level(b, &L, 1, 16);
+            sb(b, "                r%d = t%d;\n", u, k->root);
+            for (int j = 0; j < k->nxo; j++) sb(b, "                b%d[(int64_t)p] = %st%d%s;\n", k->xo[j], stcast(p->slot[k->xo[j]].dt), k->xr[j], stend(p->slot[k->xo[j]].dt));
+            sb(b, "            }\n");
+        }
+        for (int u = 0; u < 4; u++)
+            sb(b, "            b%d[(int64_t)(pb + (c0 + %d) * %s)] = %sr%d%s;\n", k->out, u, num('i', inner), stcast(p->slot[k->out].dt), u, stend(p->slot[k->out].dt));
+        sb(b, "        }\n    }\n}\n");
+        lv_free(&L);
+        return;
+    }
     if (nwc_cu_unrolled(k)) {
         sb(b, "    const int st = gridDim.x * blockDim.x;\n");
         sb(b, "    for (int p0 = blockIdx.x * blockDim.x + threadIdx.x; p0 < %s; p0 += 4 * st) {\n", num('i', total));

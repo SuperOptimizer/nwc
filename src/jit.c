@@ -2915,6 +2915,7 @@ static void plan_gpu(jprog *p)
                 if (S > 1) l->zero = k->part - 1, l->zbytes = (size_t)((work + 31) / 32) * sizeof(float);
                 work = (work + 31) / 32 * 256 * S;
             }
+            else if (nwc_cu_cloop(k)) work = nwc_cu_cloop(k);
             else if (nwc_cu_unrolled(k)) work = (work + 3) / 4;
             else if (nwc_cu_tmap(k, &tvo, &tvi)) work = 256 * nwc_cu_tmap_tiles(k, tvo, tvi);
             const int64_t g = (work + 255) / 256;
