@@ -882,6 +882,19 @@ static int feed(const char *dir, int it, const sslc *c, sslb *b, uint64_t *rng)
     free(ord);
     return 0;
 }
+/* R0, the 16 GB recipe, the default of ssl and train where unset (each overridden by setting it; NWC_ATTN_FP8=0 /
+   NWC_ATTN_FP8_BWD=0 / MEGADV_CROPS=0: off): the large temporaries stored bf16, a direct conv's output too (NWC_STORE_BF16=256);
+   the attention's P V forward and its backward's dV and dP in block-scaled e4m3 (NWC_ATTN_FP8=1, NWC_ATTN_FP8_SPLIT=pv,
+   NWC_ATTN_FP8_BWD=1); each micro-batch as two programs, one global view each (MEGADV_CROPS=2: a batch of 1 on one device, not
+   with MEGADV_OPT_APART). megadv M3 on a 16 GB RTX 5060 Ti: 12.9 % a step faster than bf16 on the same host, reconstruction
+   within the accept rule on two seeds (a7da's acc jobs) */
+static void r0_defaults(int64_t B)
+{
+    setenv("NWC_STORE_BF16", "256", 0);
+    setenv("NWC_ATTN_FP8", "1", 0), setenv("NWC_ATTN_FP8_SPLIT", "pv", 0), setenv("NWC_ATTN_FP8_BWD", "1", 0);
+    if (B == 1 && nt_devices() == 1 && !getenv("MEGADV_OPT_APART")) setenv("MEGADV_CROPS", "2", 0);
+}
+
 static int ssl(int argc, char **argv)
 {
     const char *ckpt = argv[2];
@@ -921,6 +934,7 @@ static int ssl(int argc, char **argv)
     if (c.M < 1) c.M = 1;
     const int64_t N = 2 * B * c.M, un = (int64_t)256 * 256 * 256, Br = B / nt_devices();
     if (B % nt_devices()) { fprintf(stderr, "megadv ssl: --batch %lld over %d replicas\n", (long long)B, nt_devices()); return 2; }
+    r0_defaults(B);
     /* two sets of random views alternated (smoothed bytes), random block-free masks of exactly M tokens, their gathers */
     sslb d[2];
     uint64_t r = 0x9e3779b97f4a7c15ull ^ seed() * 0xbf58476d1ce4e5b9ull;
@@ -1611,11 +1625,8 @@ static int train(int argc, char **argv)
        56), and 200 steps on sslb-v0 the same losses as f32 storage (job 74: per-step totals within 0.001 of ~24, every term's
        20-step means equal to 4 places) */
     setenv("NWC_ACT", "bf16", 0);
-    /* the large temporaries stored bf16 too (NWC_STORE_BF16=100: buffers of 100 MB or more whose readers all decode them;
-       NWC_STORE_BF16_CONV=0: not a direct conv's output; either set: as given): megadv M3 crops on a 16 GB 5060 Ti -6.5 to -7.8 %
-       a step (4022 ms against 4300; 4114 against 4462 with conv fp8), reconstruction over steps 400-500 +0.00 / +0.02 % against
-       bf16 on the same seed (coord jobs 421, 434) */
-    if (!getenv("NWC_STORE_BF16")) setenv("NWC_STORE_BF16", "100", 1), setenv("NWC_STORE_BF16_CONV", "0", 0);
+    /* (R0: r0_defaults) */
+    r0_defaults(c.B);
     /* MEGADV_CROPS=2 (ssl()'s, a1c5's wf/mem): each micro-batch as two programs, the student on one global view each (and half
        the locals), the teacher once (view 0's), their gradients summed: the same step, its peak about half (megadv M3 on a 16 GB
        5060 Ti). Batch 1 on one device; not with MEGADV_OPT_APART */
