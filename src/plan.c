@@ -122,6 +122,7 @@ typedef struct {
     double *kt;           /* estimated kernel seconds */
     double bw_pcie;
     double *kcum;         /* kcum[i]: the estimated seconds of kernels 0 .. i-1 */
+    char *nocmp;          /* not to be compressed: its bits needed (a replan's) */
 } pctx;
 static const int pl_wscale[3] = {6, 24, 96};
 /* kernel k writes slot s: its output, extra outputs, statistics, partials, or (an hfused kernel: lower.c hfuse) a member's
@@ -168,7 +169,7 @@ static int cmp_ok(const pctx *c, int s)
         lo = 0, hi = 1 << 30;
         if (e && sscanf(e, "%d:%d", &lo, &hi) != 2) lo = 0, hi = 1 << 30;
     }
-    return c->p->slot[s].dt == NT_F32 && s >= lo && s <= hi;
+    return c->p->slot[s].dt == NT_F32 && s >= lo && s <= hi && !(c->nocmp && c->nocmp[s]);
 }
 
 static int cmpi(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
@@ -1382,6 +1383,8 @@ void nwc_plan(jprog *p)
     const int choose = !(ce && !strcmp(ce, "0")), allow_re0 = allow_re, allow_off0 = allow_off;
     /* (the mixes at once, a thread each: the full winding net at 192^3 on 16 GB planned 7 s one mix, 22 s four in turn, 11 -
        13 s mix 0 then the others at once) */
+    int npass = 0;
+replan:;
     int bat = -1, nat = 0;
     const size_t arena0 = arena;   /* (unplanned) */
     mixjob J[4];
@@ -1447,7 +1450,17 @@ void nwc_plan(jprog *p)
                 bad = x->k == X_BIN && x->op == B_EQ && k->p.x[x->a].ty == TY_F && k->p.x[x->a].k != X_CF && k->p.x[x->b].k != X_CF;
             }
         }
-        if (bad) v[s].mode = PM_OFF, ncmp--, noff++, nwc_plan_last_cmpexact++;
+        if (bad && !npass) {   /* (planned again without it: the chooser's other remedies, not a PCIe round trip) */
+            if (!c.nocmp) c.nocmp = calloc((size_t)ns + 1, 1);
+            c.nocmp[s] = 1, nwc_plan_last_cmpexact++;
+        } else if (bad) v[s].mode = PM_OFF, ncmp--, noff++, nwc_plan_last_cmpexact++;
+    }
+    if (nwc_plan_last_cmpexact && !npass++) {
+        if (getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0"))
+            fprintf(stderr, "nwc plan: %d compressed buffers read by a recomputation or an equality: planned again without compressing them\n", nwc_plan_last_cmpexact);
+        memcpy(v, v0, (size_t)ns * sizeof *v);
+        nre = noff = ncmp = nit = nwin = 0, extra = 0;
+        goto replan;
     }
     if (nwc_plan_last_cmpexact && getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0"))
         fprintf(stderr, "nwc plan: %d compressed buffers offloaded instead (read by a recomputation or an equality)\n", nwc_plan_last_cmpexact);
@@ -1537,7 +1550,7 @@ void nwc_plan(jprog *p)
             fprintf(stderr, "\n");
         }
     for (int s = 0; s < ns; s++) free(c.use[s]), free(c.in[s]);
-    free(c.inarena), free(c.pinned), free(c.cand), free(c.bytes), free(c.writer), free(c.use), free(c.nuse), free(c.in), free(c.nin), free(c.kt), free(c.kcum);
+    free(c.nocmp), free(c.inarena), free(c.pinned), free(c.cand), free(c.bytes), free(c.writer), free(c.use), free(c.nuse), free(c.in), free(c.nin), free(c.kt), free(c.kcum);
     free(multi), free(isroot), free(v), free(v0), free(w), free(E), free(sc);
 }
 
