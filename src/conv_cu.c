@@ -365,8 +365,11 @@ static void plan(const kern *k, dplan *c)
         const int ws0 = wse ? atoi(wse) : 2;
         c->WS = 1;
         if (ws0 > 1 && KD * KH <= 4 && c->NT % ws0 == 0) c->WS = ws0, c->NT /= c->WS;
-        /* natively strided (lower.c s2d_native): the halo about 4x a stride-1 one's (17 x 17 a plane at stride 2^3, 3^3), 2 planes */
-        if (c->str && c->O[0] > 1) c->TZ = 2;
+        /* natively strided (lower.c s2d_native): the halo about 4x a stride-1 one's (17 x 17 a plane at stride 2^3, 3^3), staged
+           for as many output channels as fit (convbench -e, RTX 5060 Ti: 32 -> 64 from 192^3 7.30 -> 3.22 ms, 64 -> 128 from 96^3
+           3.54 -> 1.89, 128 -> 256 from 48^3 1.94 -> 0.86; the space-to-depth's were 10.9, 6.1, 2.7). One plane a tile: 2 lost
+           at 48^3 (2.56) and were within 5 % elsewhere */
+        if (c->str) c->TZ = 1, c->MT = c->Co >= 64 ? 4 : c->Co > 32 ? 3 : c->Co > 16 ? 2 : 1, c->NT = 1;
         if (dv[0]) c->TZ = dv[0];
         if (dv[1]) c->MT = dv[1];
         if (dv[2]) c->NT = dv[2];
