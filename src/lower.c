@@ -2523,6 +2523,68 @@ static void kslot_guard(lw *L, int *mat)
     free(seen), free(in);
 }
 
+/* ---- an expression read at many shifted places: a transcendental (a SiLU's sigmoid of a group norm) under a stencil written
+   as concats of shifted slices - mega's WSM decoder upsamples x2 with three reads an axis, 27 for 3D, of a 1^3 conv's
+   GroupNorm + SiLU at half resolution - was evaluated 27 times a value by the 192^3 kernel reading it (and by the direct
+   convs staging that again: 8 a thread, 224 exps), 28-90x their floors, 640 of 955 ms a full WSM window on an RTX 5060 Ti.
+   The highest such node read along 8 or more paths a value of the kernel's output gets a buffer of its own (an elementwise
+   kernel evaluates it once). NWC_MAT_TAPS=n: n paths (0: off) ---- */
+static int tp_heavy(const lw *L, const int *mat, const nt_node *t, int depth)
+{
+    if (depth > 24 || is_leaf(t) || mat[t->lix - 1] || is_kernel_op(t) || is_qst(t)) return 0;
+    if (t->op == OP_EXP || t->op == OP_LOG || t->op == OP_SIGMOID || t->op == OP_TANH || t->op == OP_ERF || t->op == OP_SIN || t->op == OP_COS ||
+        t->op == OP_DIV || t->op == OP_RECIP || t->op == OP_SQRT)
+        return 1;
+    for (int k = 0; k < t->nin; k++)
+        if (tp_heavy(L, mat, t->in[k], depth + 1)) return 1;
+    return 0;
+}
+/* (paths from the kernel's root into each node, counted in cnt; nodes of under 1/64 of the root - broadcast statistics - not) */
+static void tp_count(const lw *L, const int *mat, const nt_node *t, int64_t big, int *cnt, int *stamp, int mark, int *bud)
+{
+    for (int k = 0; k < t->nin && *bud > 0; k++) {
+        const nt_node *a = t->in[k];
+        const int j = a->lix - 1;
+        if (is_leaf(a) || mat[j] || is_kernel_op(a) || nwc_numel(a) * 64 < big) continue;
+        if (stamp[j] != mark) stamp[j] = mark, cnt[j] = 0;
+        cnt[j]++, --*bud;
+        tp_count(L, mat, a, big, cnt, stamp, mark, bud);
+    }
+}
+static void tp_mat(lw *L, int *mat, nt_node *t, int64_t big, const int *cnt, const int *stamp, int mark, int min, int *bud)
+{
+    for (int k = 0; k < t->nin && *bud > 0; k++) {
+        nt_node *a = t->in[k];
+        const int j = a->lix - 1;
+        if (is_leaf(a) || mat[j] || is_kernel_op(a) || nwc_numel(a) * 64 < big || stamp[j] != mark) continue;
+        --*bud;
+        if (cnt[j] >= min && is_elem(a->op) && a->op != OP_QUANT && tp_heavy(L, mat, a, 0)) {
+            mat[j] = 1, mat_why(L, j, "an expression read at many shifted places (a stencil's taps: evaluated once, not at each)");
+            continue;
+        }
+        tp_mat(L, mat, a, big, cnt, stamp, mark, min, bud);
+    }
+}
+static void mat_taps(lw *L, int *mat, int nr, nt_node *const *roots)
+{
+    const char *e = getenv("NWC_MAT_TAPS");
+    const int min = e ? atoi(e) : 8, n = L->g.n;
+    if (min <= 0) return;
+    int *cnt = calloc((size_t)n, sizeof *cnt), *stamp = calloc((size_t)n, sizeof *stamp), mark = 0;
+    char *root = calloc((size_t)n, 1);
+    for (int r = 0; r < nr; r++) root[roots[r]->lix - 1] = 1;
+    for (int i = n - 1; i >= 0; i--) {   /* (consumers first: a buffer made here is a kernel's root further down) */
+        nt_node *t = L->g.list[i];
+        if (is_leaf(t) || !(mat[i] || root[i] || is_kernel_op(t) || is_qst(t))) continue;
+        int bud = 1 << 16;
+        tp_count(L, mat, t, nwc_numel(t), cnt, stamp, ++mark, &bud);
+        if (bud <= 0) continue;
+        bud = 1 << 16;
+        tp_mat(L, mat, t, nwc_numel(t), cnt, stamp, mark, min, &bud);
+    }
+    free(cnt), free(stamp), free(root);
+}
+
 /* a direct conv stages its operand's expression a few times an element, unrolled and branch free: a stencil in it (the
    27 shifted reads of a fused trilinear upsample) made a 48 -> 16 conv at 96^3 875x its floor. Such an operand gets a
    buffer (an elementwise kernel evaluates it once) */
@@ -2543,7 +2605,13 @@ static void stage_guard(lw *L, int *mat)
         if (is_leaf(u) || !dconv_ok(L, u)) continue;
         for (int k = 0; k < (u->op == OP_CONV_BWD_WEIGHT ? 2 : 1); k++) {
             int nodes = 0;
-            if (st_walk(L, mat, seen, ++mark, u->in[k], &nodes) >= 4 || nodes >= 64) mat_below(L, u->in[k], mat);
+            if (st_walk(L, mat, seen, ++mark, u->in[k], &nodes) < 4 && nodes < 64) continue;
+            mat_below(L, u->in[k], mat);
+            /* (a staged rounding so stored is read as stored: the conv staged its expression all the same, the store's kernel
+               beside it - full WSM's 192^3 decoder convs 224 exps a thread) */
+            const nt_node *x = u->in[k];
+            while (is_move(x->op) && !is_leaf(x)) x = x->in[0];
+            if (!is_leaf(x) && L->sq) L->sq[x->lix - 1] = 0;
         }
     }
     free(seen);
@@ -4301,6 +4369,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         if (t->op == OP_EXPAND && nwc_numel(t) > nwc_numel(t->in[0]))
             L.mwhy = "a broadcast's source (each element read many times)", mat_below(&L, t->in[0], mat);
     }
+    mat_taps(&L, mat, nr, roots);
     /* a stored format (NWC_ACT) of a direct conv's output read by nothing else: the conv's epilogue quantises and stores it
        (bf16 mma; NWC_NO_QEPI=1: a kernel of its own) */
     L.fq = calloc((size_t)n, 1), L.fqx = calloc((size_t)n, sizeof *L.fqx);
