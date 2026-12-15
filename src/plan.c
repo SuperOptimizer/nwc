@@ -649,6 +649,16 @@ static void rewrite(pctx *c, sv *v)
     for (int s = 0; s < ns; s++) pslot[s] = re_part(c, v, s) >= 0 ? ns + nv + np++ : -1;
     int *cslot = malloc((size_t)ns * sizeof *cslot), nc = 0;   /* (a compressed copy: PM_CMP) */
     for (int s = 0; s < ns; s++) cslot[s] = v[s].mode == PM_CMP ? ns + nv + np + nc++ : -1;
+    if (getenv("NWC_PLAN_WHY"))   /* (each compressed buffer: what it is, its writer and readers) */
+        for (int s = 0; s < ns; s++) {
+            if (cslot[s] < 0) continue;
+            const kern *w = &p->k[c->writer[s]];
+            fprintf(stderr, "nwc plan cmp: b%d %.1f MB numel %lld cl %lld dt %d writer k%d kind %d dw %d part %d nst %d (%s) uses %d gap k%d..k%d:", s, c->bytes[s] / 1e6,
+                    (long long)p->slot[s].numel, (long long)p->slot[s].cl, (int)p->slot[s].dt, c->writer[s], w->kind, w->dw, w->part, w->nst, w->lop ? w->lop : "?", c->nuse[s],
+                    v[s].lastb, v[s].cut);
+            for (int u = 0; u < c->nuse[s] && u < 8; u++) fprintf(stderr, " k%d/%d%s", c->use[s][u], p->k[c->use[s][u]].kind, kwrote(p, &p->k[c->use[s][u]], s) ? "w" : "");
+            fprintf(stderr, "\n");
+        }
     p->slot = realloc(p->slot, (size_t)(ns + nv + np + nc) * sizeof *p->slot);
     for (int s = 0; s < ns; s++) {
         if (v[s].mode) p->slot[nslot[s]] = p->slot[s], p->slot[nslot[s]].node = nullptr;
