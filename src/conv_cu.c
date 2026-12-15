@@ -316,9 +316,14 @@ static void plan(const kern *k, dplan *c)
             else if (c->BM <= 32 && (c->sq || c->Ci <= 48)) c->TZ = 8;
         }
         if (c->O[0] == 1) c->TZ = 1, nw = 4 * c->WM;   /* depth 1 (a 2D conv, graph.c nt_conv): no z rows to waste */
-        /* natively strided: a halo (S (T - 1) + K)^2 a plane, about 3x a stride-1 one's: 2 planes, 16 channels a chunk (69 KB at
-           stride 2^3, 3^3) */
-        if (c->str && c->O[0] > 1) c->TZ = 2, c->CK = 16;
+        /* natively strided: a halo (S (T - 1) + K)^2 a plane, about 3x a stride-1 one's: 1 plane, 16 channels a chunk (megadv's
+           stride-2 32 -> 64 at 192^3 n2 8.76 -> 6.46 ms, n1 4.28 -> 3.15; 64 -> 128 at 96^3 n2 4.03 -> 3.08, n1 2.00 -> 1.72 against
+           2 planes; the tuner's picks were 8.40 / 4.09 / 4.03 / 1.98; NWC_STR_TZ=n: n planes) */
+        if (c->str && c->O[0] > 1) {
+            const char *stz = getenv("NWC_STR_TZ");
+            c->TZ = stz && atoi(stz) > 0 ? atoi(stz) : 1, c->CK = 16;
+            if (c->TZ * c->TY % (2 * (nw / c->WM))) c->TZ = 2;   /* (whole n tile pairs a warp: a small output's few rows) */
+        }
         if (dv[6]) c->BM = dv[6];
         if (dv[0]) c->TZ = dv[0];
         if (dv[1]) c->WM = dv[1];
