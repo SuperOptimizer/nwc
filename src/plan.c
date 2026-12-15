@@ -153,6 +153,11 @@ static int act_low(void)
 }
 /* the compressed copy's bytes (bf16, 256-aligned) */
 static size_t cmp_bytes(const pctx *c, int s) { return al((size_t)c->p->slot[s].numel * 2); }
+/* the end of a slot's first live range: under PM_CMP past its copy to bf16 (at e0 + 1, reading it). Ended at e0, the copy's
+   own bytes (live from e0 + 1) were packed over the slot they read: megadv train at 192^3 on a 5060 Ti (MEGADV_CROPS=2,
+   15000M, 153 buffers compressed), a GPU copy overwriting elements its other threads had still to read, NaN from step 2 */
+static double e0x(const sv *q) { return q->mode == PM_CMP ? q->e0 + 1 : q->e0; }
+int nwc_plan_last_cmpshare;   /* (tests: compressed slots sharing bytes with a buffer live at their copy's time) */
 /* a slot that may be compressed: f32 (row-major or channels-last: copied element by element over its numel) */
 static int cmp_ok(const pctx *c, int s) { return c->p->slot[s].dt == NT_F32; }
 
@@ -250,7 +255,7 @@ static int slot_events(const pctx *c, const sv *v, int s, ev *E)
 {
     int n = 0;
     if (!c->inarena[s]) return 0;
-    E[n++] = (ev){v[s].s0, (int64_t)c->bytes[s]}, E[n++] = (ev){v[s].e0 + 1e-6, -(int64_t)c->bytes[s]};
+    E[n++] = (ev){v[s].s0, (int64_t)c->bytes[s]}, E[n++] = (ev){e0x(&v[s]) + 1e-6, -(int64_t)c->bytes[s]};
     if (v[s].mode) E[n++] = (ev){v[s].s1, (int64_t)c->bytes[s]}, E[n++] = (ev){v[s].e1 + 1e-6, -(int64_t)c->bytes[s]};
     const int ps = re_part(c, v, s);
     if (ps >= 0) E[n++] = (ev){v[s].s1, (int64_t)c->bytes[ps]}, E[n++] = (ev){v[s].s1 + 1e-6, -(int64_t)c->bytes[ps]};
@@ -565,6 +570,15 @@ static size_t pack(item *it, int n)
         }
     for (int i = 0; i < n; i++) it[i].off = off[i];
     free(off);
+    if (getenv("NWC_PACK_CHECK")) {   /* (debugging: no two buffers live at once share an address) */
+        int bad = 0;
+        for (int i = 0; i < n; i++)
+            for (int j = i + 1; j < n; j++)
+                if (it[i].s <= it[j].e && it[j].s <= it[i].e && it[i].off < it[j].off + it[j].b && it[j].off < it[i].off + it[i].b && bad++ < 10)
+                    fprintf(stderr, "nwc pack check: items %d [%zu, +%zu) %g..%g and %d [%zu, +%zu) %g..%g overlap\n", i, it[i].off, it[i].b, it[i].s, it[i].e, j,
+                            it[j].off, it[j].b, it[j].s, it[j].e);
+        fprintf(stderr, "nwc pack check: %d items, %d overlaps\n", n, bad);
+    }
     return best;
 }
 
@@ -575,7 +589,7 @@ static size_t packed(const pctx *c, const sv *v)
     int n = 0;
     for (int s = 0; s < c->ns; s++) {
         if (!c->inarena[s]) continue;
-        it[n++] = (item){c->bytes[s], 0, c->pinned[s] ? -1e300 : v[s].s0, c->pinned[s] ? 1e300 : v[s].e0};
+        it[n++] = (item){c->bytes[s], 0, c->pinned[s] ? -1e300 : v[s].s0, c->pinned[s] ? 1e300 : e0x(&v[s])};
         if (v[s].mode) it[n++] = (item){c->bytes[s], 0, v[s].s1, v[s].e1};
         if (v[s].mode == PM_CMP) it[n++] = (item){cmp_bytes(c, s), 0, v[s].e0 + 1, v[s].s1};
     }
@@ -640,6 +654,16 @@ static void rewrite(pctx *c, sv *v)
     for (int s = 0; s < ns; s++) pslot[s] = re_part(c, v, s) >= 0 ? ns + nv + np++ : -1;
     int *cslot = malloc((size_t)ns * sizeof *cslot), nc = 0;   /* (a compressed copy: PM_CMP) */
     for (int s = 0; s < ns; s++) cslot[s] = v[s].mode == PM_CMP ? ns + nv + np + nc++ : -1;
+    if (getenv("NWC_PLAN_WHY"))   /* (each compressed buffer: what it is, its writer and readers) */
+        for (int s = 0; s < ns; s++) {
+            if (cslot[s] < 0) continue;
+            const kern *w = &p->k[c->writer[s]];
+            fprintf(stderr, "nwc plan cmp: b%d %.1f MB numel %lld cl %lld dt %d writer k%d kind %d dw %d part %d nst %d (%s) uses %d gap k%d..k%d:", s, c->bytes[s] / 1e6,
+                    (long long)p->slot[s].numel, (long long)p->slot[s].cl, (int)p->slot[s].dt, c->writer[s], w->kind, w->dw, w->part, w->nst, w->lop ? w->lop : "?", c->nuse[s],
+                    v[s].lastb, v[s].cut);
+            for (int u = 0; u < c->nuse[s] && u < 8; u++) fprintf(stderr, " k%d/%d%s", c->use[s][u], p->k[c->use[s][u]].kind, kwrote(p, &p->k[c->use[s][u]], s) ? "w" : "");
+            fprintf(stderr, "\n");
+        }
     p->slot = realloc(p->slot, (size_t)(ns + nv + np + nc) * sizeof *p->slot);
     for (int s = 0; s < ns; s++) {
         if (v[s].mode) p->slot[nslot[s]] = p->slot[s], p->slot[nslot[s]].node = nullptr;
@@ -839,7 +863,7 @@ static void rewrite(pctx *c, sv *v)
     item *it = calloc((size_t)(nall + 1), sizeof *it);
     for (int s = 0; s < ns; s++) {
         if (!c->inarena[s]) continue;
-        it[s] = (item){c->bytes[s], 0, c->pinned[s] ? -1e300 : v[s].s0, c->pinned[s] ? 1e300 : v[s].e0};
+        it[s] = (item){c->bytes[s], 0, c->pinned[s] ? -1e300 : v[s].s0, c->pinned[s] ? 1e300 : e0x(&v[s])};
         if (v[s].mode) it[nslot[s]] = (item){c->bytes[s], 0, v[s].s1, v[s].e1};
         /* (the partials' size from their own slot: re_part reads the writer from p->k, by now the rewritten kernels - another
            kernel there, the size 0 or another's, and the partials packed over live buffers: a recomputed split-K GEMM's partials
@@ -853,6 +877,18 @@ static void rewrite(pctx *c, sv *v)
     p->arena_bytes = pack(it, nall);
     for (int s = 0; s < nall; s++)
         if ((s < ns && c->inarena[s]) || (s >= ns)) p->slot[s].off = it[s].off;
+    nwc_plan_last_cmpshare = 0;
+    for (int s = 0; s < ns; s++) {   /* (a compressed slot's bytes, while its copy reads them, are no other buffer's) */
+        if (cslot[s] < 0) continue;
+        const double tc = v[s].e0 + 1;
+        for (int j = 0; j < nall; j++)
+            if (j != s && it[j].b && it[j].s <= tc && tc <= it[j].e && it[j].off < it[s].off + c->bytes[s] && it[s].off < it[j].off + it[j].b) {
+                nwc_plan_last_cmpshare++;
+                break;
+            }
+    }
+    if (nwc_plan_last_cmpshare && getenv("NWC_PLAN_VERBOSE"))
+        fprintf(stderr, "nwc plan: %d compressed buffers share bytes with a buffer live at their copy\n", nwc_plan_last_cmpshare);
     if (getenv("NWC_PLAN_WHO") && getenv("NWC_PLAN_CHECK")) {   /* (and the buffers sharing its memory: their live ranges) */
         const int t = atoi(getenv("NWC_PLAN_WHO"));
         if (t >= 0 && t < nall && it[t].b) {
@@ -1411,7 +1447,7 @@ void nwc_plan(jprog *p)
     else {
         item *it = calloc((size_t)ns + 1, sizeof *it);
         for (int s = 0; s < ns; s++)
-            if (c.inarena[s]) it[s] = (item){c.bytes[s], 0, c.pinned[s] ? -1e300 : v[s].s0, c.pinned[s] ? 1e300 : v[s].e0};
+            if (c.inarena[s]) it[s] = (item){c.bytes[s], 0, c.pinned[s] ? -1e300 : v[s].s0, c.pinned[s] ? 1e300 : e0x(&v[s])};
         p->arena_bytes = pack(it, ns);
         for (int s = 0; s < ns; s++)
             if (c.inarena[s]) p->slot[s].off = it[s].off;
