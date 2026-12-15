@@ -134,7 +134,8 @@ NWC_TEST(fuse_kslots);
 
 /* large windows: a 25^3 and a 9^3 mean (mega's CT prior) and a 5^3 max pool, separable (lib/ops.c pool: one pass an axis, not
    15625 taps in one kernel), and a map of 400 shifted views of one input: thousands of distinct offsets lifted made a kernel of
-   ~317 KB of parameters mcc refused; past jit.c klift's cap they stay literals. Equal to the reference */
+   ~317 KB of parameters mcc refused; past jit.c klift's cap they stay literals. Each pass's padded output is stored (lower.c: a
+   view read at more than 4 shifted places), not inlined into the next pass. Equal to the reference */
 static int test_fuse_bigwin(void)
 {
     enum { D = 28, NV = 400, L = 1024 };

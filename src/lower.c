@@ -4268,10 +4268,20 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         for (int i = 0; i < n && inf_mat; i++)
             if (L.g.list[i]->op == OP_CONV_BWD_WEIGHT || L.g.list[i]->op == OP_CONV_BWD_DATA) inf_mat = 0;
     }
+    /* (the shifted reads of each node: slices of an eighth of it or more, a stencil's or a pool's taps) */
+    int *nsh = calloc((size_t)n, sizeof *nsh);
+    for (int i = 0; i < n; i++) {
+        const nt_node *u = L.g.list[i];
+        if (!is_leaf(u) && u->op == OP_SLICE && nwc_numel(u) * 8 > nwc_numel(u->in[0])) nsh[u->in[0]->lix - 1]++;
+    }
     /* consumers before producers: what each node's users need decides it */
     for (int i = n - 1; i >= 0; i--) {
         nt_node *t = L.g.list[i];
         if (is_leaf(t)) continue;
+        /* (a view - a pad - of an expression read at more than 4 shifted places: the expression stored, not evaluated at each
+           tap. A separable pool's second pass reads the first's padded output 25 times; inlined, a 25^3 mean was one kernel of
+           16030 loads and 456 KB of local memory a thread, refused) */
+        if (is_move(t->op) && nsh[i] > 4) L.mwhy = "a stencil's source, read at several shifted places", mat_below(&L, t, mat);
         if (is_kernel_op(t)) mat[i] = 1;
         if (L.g.users[i] > 1 && !is_cheap(t->op) && !pure[i] && sfed[i] != 1 && !mat[i])
             mat[i] = 2, mat_why(&L, i, "several consumers (each would recompute it; recompute() keeps it when that is too costly)");   /* (2: for its users only, see recompute) */
@@ -4529,7 +4539,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     }
     if (getenv("NWC_KDUMP")) kdump(p);
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(pure), free(sfed), free(L.absorb), free(L.slot), free(L.stat_of), free(L.vst_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm);
+    free(mat), free(pure), free(sfed), free(nsh), free(L.absorb), free(L.slot), free(L.stat_of), free(L.vst_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm);
     release(&L.g);
     roofline(p);
     nwc_plan(p);   /* the arena: temporaries, and on the GPU the inputs too (plan.c) */
