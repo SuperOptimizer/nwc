@@ -376,3 +376,50 @@ static int test_prec_mapred(void)
     return bad;
 }
 NWC_TEST_F(prec_mapred, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* one tensor read by two convs, a site each (graph.c nt_conv): stored once in their common format (prec.c apply), one kernel
+   fewer than NWC_PREC_DEDUP=0, the same values */
+static int dedup_run(float *o)
+{
+    enum { D = 8 };
+    static float x[8 * D * D * D], w[4][8 * 8 * 27];
+    for (int i = 0; i < 8 * D * D * D; i++) x[i] = (float)sin(i * 0.37);
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 8 * 8 * 27; i++) w[j][i] = 0.1f * (float)cos(i * 0.71 + j);
+    nt W[4];
+    for (int j = 0; j < 4; j++) {
+        char nm[8];
+        snprintf(nm, sizeof nm, "dw%d", j);
+        W[j] = nt_param(nm, 5, (int64_t[]){8, 8, 3, 3, 3}), nt_param_set(W[j], w[j]);
+    }
+    const int p1[3] = {1, 1, 1};
+    nt_step_begin();
+    /* (a stem and a last conv: the head's sites keep their rule's format) */
+    nt h = nt_silu(nt_conv(nt_input(NT_F32, 5, (int64_t[]){1, 8, D, D, D}, x), W[0], nullptr, p1, nullptr, 1));
+    nt y = nt_silu(nt_add(nt_conv(h, W[1], nullptr, p1, nullptr, 1), nt_conv(h, W[2], nullptr, p1, nullptr, 1)));
+    nt_out(nt_conv(y, W[3], nullptr, p1, nullptr, 1), o);
+    nt_step_end();
+    const int nk = nt_mem_last().kernels;
+    nt_free_all();
+    return nk;
+}
+static int test_prec_dedup(void)
+{
+    if (nwc_backend() == BK_REF) return printf("  (a compiled backend's test)\n"), NWC_SKIP;
+    static float o[2][8 * 512];
+    char fs[600];
+    snprintf(fs, sizeof fs, "%s/precdd-%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
+    FILE *f = fopen(fs, "w");
+    if (!f) return printf("  %s: not written\n", fs), 1;
+    fprintf(f, "* 8.8.8\n"), fclose(f);
+    setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", fs, 1);
+    const int k1 = dedup_run(o[0]);
+    setenv("NWC_PREC_DEDUP", "0", 1);
+    const int k0 = dedup_run(o[1]);
+    unsetenv("NWC_PREC_DEDUP"), unsetenv("NWC_PREC_SET"), unsetenv("NWC_PREC"), unlink(fs);
+    double d = 0;
+    for (int i = 0; i < 8 * 512; i++) d = fmax(d, fabs(o[0][i] - o[1][i]));
+    printf("  %d kernels (%d with NWC_PREC_DEDUP=0), max difference %.1e\n", k1, k0, d);
+    return !(k1 == k0 - 1 && d < 1e-6);
+}
+NWC_TEST_F(prec_dedup, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_PREC itself) */
