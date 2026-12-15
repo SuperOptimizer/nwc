@@ -1442,7 +1442,10 @@ void nwc_plan(jprog *p)
         for (int u = 0; u < c.nuse[s] && !bad; u++) {
             const kern *k = &p->k[c.use[s][u]];
             if (c.use[s][u] <= v[s].lastb) continue;
-            for (int e = 0; e < k->p.n && !bad; e++) bad = k->p.x[e].k == X_BIN && k->p.x[e].op == OP_EQ;
+            for (int e = 0; e < k->p.n && !bad; e++) {   /* (two computed floats compared: not a mask's test against a constant) */
+                const xn *x = &k->p.x[e];
+                bad = x->k == X_BIN && x->op == B_EQ && k->p.x[x->a].ty == TY_F && k->p.x[x->a].k != X_CF && k->p.x[x->b].k != X_CF;
+            }
         }
         if (bad) v[s].mode = PM_OFF, ncmp--, noff++, nwc_plan_last_cmpexact++;
     }
