@@ -285,6 +285,10 @@ static int test_prec_late_sites(void)
     snprintf(fa, sizeof fa, "%s/late-a-%d", td, (int)getpid()), snprintf(fb, sizeof fb, "%s/late-b-%d", td, (int)getpid());
     snprintf(fc, sizeof fc, "%s/late-c-%d", td, (int)getpid()), snprintf(fs, sizeof fs, "%s/late-s-%d", td, (int)getpid());
     float g[6];
+    /* (not under NWC_GRAPHOPT: its rewrites of the same graph differ run to run, the dumps with them) */
+    char go[64] = "";
+    if (getenv("NWC_GRAPHOPT")) snprintf(go, sizeof go, "%s", getenv("NWC_GRAPHOPT"));
+    unsetenv("NWC_GRAPHOPT");
     setenv("NWC_PREC", "auto", 1), setenv("NWC_GEMM", "bf16", 1), setenv("NWC_ATTN_FP8", "1", 1);
     setenv("NWC_PREC_SITES", fa, 1), attn_step(g);
     setenv("NWC_CONV_FP8", "1", 1), setenv("NWC_PREC_SITES", fb, 1), attn_step(g);
@@ -322,6 +326,7 @@ static int test_prec_late_sites(void)
         bad |= other || (pass ? fad : fat) != '4';
     }
     unsetenv("NWC_PREC_SET"), unsetenv("NWC_PREC_SITES"), unsetenv("NWC_CONV_FP8"), unsetenv("NWC_ATTN_FP8"), unsetenv("NWC_GEMM");
+    if (go[0]) setenv("NWC_GRAPHOPT", go, 1);
     unlink(fa), unlink(fb), unlink(fc), unlink(fs);
     printf("  sites %d, with NWC_CONV_FP8 %d (%d moved); the attention site %d at 4: by name '%c', by index '%c'; %d others changed%s\n", na, nb, moved,
            at, fat ? fat : '-', fad ? fad : '-', other, bad ? " FAIL" : "");
