@@ -232,6 +232,11 @@ precheck() {
     PREW="$(sed -n '/do not compile/,$p' "$pd/precheck.log" | head -4 | tr '\n' ' ' | cut -c1-400) ($Q/log/pre)"
     return 1
 }
+# (a gate whose jobs had no host is tried again while this says so: INFRA_KEY its IDs, infra_n its tries, infra_t0 the first)
+infra_more() {
+    [ "${infra_key:-}" = "$1" ] || { infra_key=$1 infra_n=0 infra_t0=$(date +%s); }
+    infra_n=$((infra_n + 1)); [ $(($(date +%s) - infra_t0)) -lt "${GATEQ_INFRA_S:-10800}" ]
+}
 gate() {   # ID...: gate them as one, bisecting a failure
     set -- $(for i in "$@"; do [ -f "$Q/req/$i" ] && echo "$i"; done)
     [ $# -gt 0 ] || return 0
@@ -367,11 +372,14 @@ gate() {   # ID...: gate them as one, bisecting a failure
         landreq "$base" "$M" "$what" "$@"
         for i in "$@"; do [ "$(field land "$i")" = 1 ] || verdict "$i" PASS "(as $what)"; done
         [ -z "$REGATE" ] || gate $REGATE
-    elif grep -q '; 0 failed[^,]*, [1-9][0-9]* not run: FAIL' "$lg" && [ "${infra_try:-}" != "$*" ]; then
+    elif grep -q '; 0 failed[^,]*, [1-9][0-9]* not run: FAIL' "$lg" && infra_more "$*"; then
         # (no job failed, some had no host - no pod rented, or every pod lost: the infrastructure's fault, not a commit's.
-        # Gated again once as it was, not bisected: e42774b4's 7 commits got a false FAIL and went to halves, 2026-12-14)
-        infra_try="$*"; log "$what: no job failed, $(sed -n 's/.*, \([0-9]*\) not run: FAIL/\1/p' "$lg" | tail -1) had no host: gated again in 2 min"
-        sleep 120; gate "$@"
+        # Gated again as it was, not bisected or failed: e42774b4's 7 commits got a false FAIL and went to halves,
+        # 2026-12-14; four batches failed "0 failed, 38 not run" with no 5060 Ti on offer, 2026-12-15. After a backoff -
+        # 2 min, then 2 more a try, at most 15 - for up to GATEQ_INFRA_S (3 h): then its verdict as before)
+        d=$((120 * infra_n)); [ $d -gt 900 ] && d=900
+        log "$what: no job failed, $(sed -n 's/.*, \([0-9]*\) not run: FAIL/\1/p' "$lg" | tail -1) had no host: infrastructure, gated again in $d s (try $infra_n)"
+        sleep $d; gate "$@"
     elif [ $# = 1 ]; then verdict "$1" FAIL "(as $what; $lg)"
     else
         # bisect: each half alone (a commit the other half needs fails with it again, and is then gated alone)

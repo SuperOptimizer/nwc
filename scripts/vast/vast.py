@@ -57,10 +57,12 @@ def search(bid=True, n=400):
     cc = os.environ.get("VAST_CC", "1200")
     if cc != "any": q["compute_cap"] = {"eq": int(cc)}
     if os.environ.get("VAST_GPU_NAME"): q["gpu_name"] = {"eq": os.environ["VAST_GPU_NAME"]}
+    excl = {g.strip() for g in os.environ.get("VAST_GPU_EXCL", "").split(",") if g.strip()}   # (e.g. "RTX 5090": any other card)
     offers = call("POST", "bundles/", q).get("offers", [])
     out = []
     for o in offers:
         if (o.get("storage_cost") or 0) > env("VAST_STORAGE", 0.30): continue
+        if o.get("gpu_name") in excl: continue
         # (the hourly price we pay: a bid at the offer's minimum plus a margin, else the on-demand total; storage on top)
         disk = env("VAST_DISK", 100)
         stor = (o.get("storage_cost") or 0) * disk / 730
@@ -156,7 +158,9 @@ def deploy(name, bid=True, maxdph=None):
     mine = {i.get("machine_id") for i in instances()} | blacklisted()
     for o in search(bid):
         if o.get("machine_id") in mine: continue
-        if maxdph is not None and o["_rate"] > maxdph: break
+        # (skipped, not the end: the offers are in score order, not rate order - the best-scored one over the ceiling
+        # ended the search with cheaper ones behind it)
+        if maxdph is not None and o["_rate"] > maxdph: continue
         tried += 1
         if tried > 4: break
         if os.environ.get("VAST_NOSPEND") != "1" and spend(o["_rate"], os.environ.get("VAST_CLASS") or klass(name), name):
