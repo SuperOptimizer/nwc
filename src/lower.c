@@ -1171,7 +1171,10 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         L->epi = nullptr;
     }
     /* (an output buffer stored bf16, NWC_STORE_BF16: the epilogue rounds its stores, as a stored format's) */
-    if (!wg && !k->qo && (int)p->slot[k->out].dt == ST_BF16) k->qo = ST_BF16;
+    if (!wg && !k->qo && (int)p->slot[k->out].dt == ST_BF16) {
+        k->qo = ST_BF16;
+        if (sy != t && !k->qx) k->qx = k->oex + 1;   /* (an epilogue's map stored: its value, kern qx, not the conv's accumulator) */
+    }
     if (Q) {   /* the roofline's multiply-adds: the strided conv's own (not the space-to-depth's zero taps) */
         k->s2d = 1;
         k->tmacs = (double)dc[1] * (double)nwc_numel(wg ? t : t->in[1]) * (double)(dc[7] * dc[8] * dc[9]);
@@ -4386,11 +4389,14 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             nt_node *t = L.g.list[i];
             const int s = L.slot[i];
             const char *gm = getenv("NWC_GEMM");
-            const int cv = wide && sbc && gm && !strcmp(gm, "bf16") && dconv_fwd(&L, t) && !conv_fma(&L, t) && !t->smask && s >= 0 &&
-                           (!p->slot[s].cl || p->slot[s].cl >= t->shape[1]);   /* (a direct conv's epilogue: kern qo) */
+            /* (a direct conv's output, or the map its epilogue computes - find_epis, L.ep: a data gradient plus the skip path's,
+               ink ft's 7.2 GB f32 [1,32,384^3] at the peak - its stores rounded by the conv's epilogue: kern qo) */
+            const nt_node *y = L.ep[i] > 0 ? L.g.list[L.ep[i] - 1] : t;
+            const int cv = wide && sbc && gm && !strcmp(gm, "bf16") && dconv_fwd(&L, y) && !conv_fma(&L, y) && !y->smask && s >= 0 &&
+                           (!p->slot[s].cl || p->slot[s].cl >= t->shape[1]);
             const int prod = (t->op >= OP_NEG && t->op <= OP_WHERE && !is_kernel_op(t)) || (wide && t->op == OP_MATMUL && !mm_tiny(t) && !t->a[0]) || cv;
             if (s < 0 || is_leaf(t) || t->op == OP_QUANT || !prod || p->slot[s].kind != SB_TEMP || (p->slot[s].cl && !wide) || p->slot[s].dt != NT_F32 ||
-                t->dt != NT_F32 || t->rank < (wide ? 2 : 4) || (double)nwc_numel(t) * 4 < mb || L.ep[i] || L.absorb[i] || L.stat_of[i] >= 0 || L.vst_of[i] >= 0 ||
+                t->dt != NT_F32 || t->rank < (wide ? 2 : 4) || (double)nwc_numel(t) * 4 < mb || (L.ep[i] && !(L.ep[i] > 0 && cv)) || L.absorb[i] || L.stat_of[i] >= 0 || L.vst_of[i] >= 0 ||
                 L.m2_of[i] >= 0 || L.qsum[i] >= 0 || (L.gp && L.gp[i]) || (L.gs && L.gs[i]) || (L.bfm && L.bfm[i]) || (L.fq && L.fq[i]) || (L.sq && L.sq[i]))
                 continue;
             int ok = 1;
