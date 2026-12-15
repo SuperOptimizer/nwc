@@ -2665,7 +2665,7 @@ int nwc_cu_split(const jprog *, const kern *);
 /* NWC_PROFILE=1: every kernel synchronised and timed; the totals per kernel print at exit */
 static int prof;
 /* each entry snapshots what the report needs: the program may be freed (nt_free_all) before the atexit dump */
-typedef struct { const jprog *p; int k; double t, mn; long n; char what[96]; double bytes, macs; int bf; const char *kn; int id; } profent;
+typedef struct { const jprog *p; int k; double t, mn; long n; char what[96]; double bytes, macs; int bf; const char *kn; int id; char *lop; } profent;
 static int profid;   /* (NWC_PERFLINT: an entry's remarks name it by id) */
 static profent *profs;
 static int nprof, capprof;
@@ -2700,6 +2700,7 @@ static void prof_note(const jprog *p, int k, double t)
     if (nprof == capprof) profs = realloc(profs, (size_t)(capprof = capprof ? 2 * capprof : 64) * sizeof *profs);
     profs[nprof] = (profent){.p = p, .k = k, .n = -1, .id = profid++};
     prof_desc(p, k, &profs[nprof]);
+    profs[nprof].lop = p->k[k].lop ? strdup(p->k[k].lop) : nullptr;   /* (its net op: NWC_PROFILE_OPS) */
     nwc_lint_link(p, k, profs[nprof].id, profs[nprof].kn);
     nprof++;
 }
@@ -2953,6 +2954,51 @@ static void prof_dump(void)
             nwc_lint_kernel(profs[i].id, what, profs[i].kn, profs[i].t, f, profs[i].n);
         }
     }
+    /* NWC_PROFILE_OPS=MS: the kernels under MS ms a run, grouped by kind and net op (the first word of each part of it), the
+       groups' counts and times: what fusing the small kernels could save */
+    const char *po = getenv("NWC_PROFILE_OPS");
+    if (show && po && atof(po) > 0) {
+        const double lim = atof(po);
+        enum { NG = 4096 };
+        static char gk[NG][128];
+        static double gt[NG];
+        static int gn[NG];
+        int ng = 0, nsm = 0;
+        double tsm = 0;
+        for (int i = 0; i < nprof; i++) {
+            if (profs[i].n <= 0) continue;
+            const double ms = profs[i].t * 1e3 / profs[i].n;
+            if (ms >= lim) continue;
+            char key[128], op[96] = "?";
+            if (profs[i].lop) {   /* (the op's words without numbers: "blocks.3.attn.qkv" -> "blocks.attn.qkv") */
+                int o = 0;
+                for (const char *c = profs[i].lop; *c && o < 90; c++)
+                    if (!(*c >= '0' && *c <= '9') && !(*c == '.' && o && op[o - 1] == '.')) op[o++] = *c;
+                op[o] = 0;
+            }
+            char kd[16];
+            snprintf(kd, sizeof kd, "%.12s", profs[i].what);
+            for (char *c = kd; *c; c++)
+                if (*c == ' ') *c = 0;
+            snprintf(key, sizeof key, "%s %s", kd, op);
+            int g = 0;
+            while (g < ng && strcmp(gk[g], key)) g++;
+            if (g == ng && ng < NG) snprintf(gk[ng++], 128, "%s", key);
+            if (g < NG) gt[g] += ms / 1e3, gn[g]++;   /* (a run's: a step's) */
+            nsm++, tsm += ms / 1e3;
+        }
+        for (int a = 0; a < ng; a++)
+            for (int b = a + 1; b < ng; b++)
+                if (gt[b] > gt[a]) {
+                    char t[128];
+                    memcpy(t, gk[a], 128), memcpy(gk[a], gk[b], 128), memcpy(gk[b], t, 128);
+                    const double x = gt[a]; gt[a] = gt[b], gt[b] = x;
+                    const int y = gn[a]; gn[a] = gn[b], gn[b] = y;
+                }
+        fprintf(stderr, "nwc profile ops: %d kernels under %.3f ms a run, %.1f ms a run in all; by kind and net op:\n", nsm, lim, tsm * 1e3);
+        for (int g = 0; g < ng && g < 60; g++) fprintf(stderr, "  %8.2f ms %5d  %s\n", gt[g] * 1e3, gn[g], gk[g]);
+    }
+    for (int i = 0; i < nprof; i++) free(profs[i].lop), profs[i].lop = nullptr;
     ht_lint();
     nwc_lint_report();
     nprof = 0;   /* printed once: the cleanup's dump and the atexit one must not both print it */
