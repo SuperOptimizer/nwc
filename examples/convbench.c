@@ -74,8 +74,33 @@ static int decoder(int P, int C)
     return 0;
 }
 
+/* -e P Ci Co: an encoder's stride-2 3^3 downsampling conv, Ci -> Co from P^3, its weight gradient alone (the input through
+   a ReLU: stored bf16 under NWC_ACT, as a net's). Under NWC_PROFILE=1 the dconv-wgrad kernel is the one */
+static int down(int P, int Ci, int Co)
+{
+    const int pad[3] = {1, 1, 1}, st[3] = {2, 2, 2}, O = (P + 1) / 2;
+    const int64_t xs[5] = {1, Ci, P, P, P}, us[5] = {1, Co, O, O, O}, ws[5] = {Co, Ci, 3, 3, 3};
+    nt X = nt_param("x", 5, xs), W = nt_param("w", 5, ws), U = nt_param("u", 5, us), R = nt_param("r", 5, ws);
+    nt_init_uniform(X, -1, 1, 1), nt_init_uniform(W, -0.1, 0.1, 2), nt_init_uniform(U, -1, 1, 3);
+    double best = 1e9;
+    for (int it = 0; it < 12; it++) {
+        const double t0 = now();
+        nt_step_begin();
+        nt g, y = nt_conv(nt_relu(X), W, st, pad, nullptr, 1);
+        nt_grad(nt_sum_all(nt_mul(y, U)), 1, &W, &g);
+        nt_assign(R, g);
+        nt_step_end();
+        const double t = (now() - t0) * 1e3;
+        if (it >= 2 && t < best) best = t;
+    }
+    printf("down P %d %d -> %d: step min %.3f ms\n", P, Ci, Co, best);
+    nt_free_all();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc >= 5 && !strcmp(argv[1], "-e")) return down(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
     if (argc >= 4 && !strcmp(argv[1], "-d")) return decoder(atoi(argv[2]), atoi(argv[3]));
     if (argc >= 4 && !strcmp(argv[1], "-g")) return chain(atoi(argv[2]), atoi(argv[3]), argc > 4 ? (argv[4][0] == 's' ? 1 : argv[4][0] == 't' ? 2 : argv[4][0] == 'p' ? 3 : 0) : 0);
     /* -s: the weights 2:4 sparse along the input channels (nt_sparse24; the forward on the sparse mma under NWC_GEMM=bf16);
