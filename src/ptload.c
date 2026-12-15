@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zstd.h>
 #include "nwc.h"
 #include "jit.h"
 
@@ -338,11 +339,41 @@ static void norm_name(const char *in, const char *strip, char *out, size_t cap)
 typedef struct {
     const uint8_t *b;
     size_t len;
+    int heap;   /* b is malloc'd (a .pt.zst decompressed), not mapped */
     zipf z;
     vm m;
     pv *root;
     char dir[512];   /* the archive's folder: "<name>/" before data.pkl */
 } ptf;
+static void pt_unmap(ptf *f)
+{
+    if (f->heap) free((void *)f->b);
+    else munmap((void *)f->b, f->len);
+}
+/* a zstd-compressed checkpoint (`zstd x.pt`: mega's files are compressed at rest) decompressed whole into memory; -1 on error */
+static int pt_unzstd(ptf *f, const char *path)
+{
+    const unsigned long long n = ZSTD_getFrameContentSize(f->b, f->len);
+    size_t cap = n != ZSTD_CONTENTSIZE_UNKNOWN && n != ZSTD_CONTENTSIZE_ERROR ? (size_t)n : 4 * f->len, used = 0;
+    uint8_t *o = malloc(cap ? cap : 1);
+    ZSTD_DStream *ds = ZSTD_createDStream();
+    ZSTD_initDStream(ds);
+    ZSTD_inBuffer in = {f->b, f->len, 0};
+    size_t r = 1;
+    while (o && (in.pos < in.size || r)) {
+        if (used == cap) { cap *= 2; uint8_t *g = realloc(o, cap); if (!g) { free(o), o = nullptr; break; } o = g; }
+        ZSTD_outBuffer out = {o + used, cap - used, 0};
+        r = ZSTD_decompressStream(ds, &out, &in);
+        used += out.pos;
+        if (ZSTD_isError(r)) { fprintf(stderr, "nwc: %s: zstd: %s\n", path, ZSTD_getErrorName(r)); free(o), o = nullptr; break; }
+        if (!r && in.pos == in.size) break;
+    }
+    ZSTD_freeDStream(ds);
+    munmap((void *)f->b, f->len);
+    if (!o) return -1;
+    f->b = o, f->len = used, f->heap = 1;
+    return 0;
+}
 static int pt_open(ptf *f, const char *path)
 {
     memset(f, 0, sizeof *f);
@@ -354,10 +385,11 @@ static int pt_open(ptf *f, const char *path)
     f->b = mmap(nullptr, f->len, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (f->b == MAP_FAILED) return -1;
+    if (f->len >= 4 && f->b[0] == 0x28 && f->b[1] == 0xB5 && f->b[2] == 0x2F && f->b[3] == 0xFD && pt_unzstd(f, path)) return -1;
     const zent *pk = nullptr;
     if (zip_open(&f->z, f->b, f->len) || !(pk = zip_find(&f->z, "data.pkl"))) {
         fprintf(stderr, "nwc: %s: not a torch zip checkpoint\n", path);
-        munmap((void *)f->b, f->len);
+        pt_unmap(f);
         return -1;
     }
     snprintf(f->dir, sizeof f->dir, "%.*s", (int)(strlen(pk->name) - 8), pk->name);
@@ -374,7 +406,7 @@ static void pt_close(ptf *f)
     free(f->m.all), free(f->m.stk), free(f->m.memo);
     for (int i = 0; i < f->z.n; i++) free(f->z.e[i].name);
     free(f->z.e);
-    munmap((void *)f->b, f->len);
+    pt_unmap(f);
 }
 
 /* ---- a value as JSON (nt_pt_json): opaque objects, storages and tensors as null ---- */

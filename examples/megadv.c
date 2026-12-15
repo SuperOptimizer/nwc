@@ -10,7 +10,7 @@
      (conv3 without bias, reflect padding, channel LN, ReLU; skip avg-pool(s) + 1^3 conv + LN) -> 1^3 to 480 (bias) -> CLS + 4
      registers + (S/8)^3 tokens -> 10 EVA blocks (LN eps 1e-5, qkv without bias, 10 heads of 48, mixed RoPE: per head and pair a
      learned 3-vector frequency, angle 2 pi coords . f, rotate-half, the 5 prefix tokens unrotated; layer scale; SwiGLU 3456)
-     -> LN.
+     -> LN. MEGADV_QKNORM=1 adds qk_norm (RMSNorm of q and k per head, before RoPE), for the winding surface model v2's backbone.
    Parameter names and layouts are the checkpoint's state-dict keys under teacher, so nt_load_pt(ckpt, "teacher", "backbone.")
    loads it as it is.
 
@@ -45,6 +45,10 @@ static int NPS;
 /* MEGADV_SEED=N (unset / 0: the fixed run): a different run for the noise band of an accept - the random init of every parameter
    not loaded, the SSL step's random views / iBOT token order and the start in the --data batches (N * 7919 on, cyclic) */
 static uint64_t seed(void) { const char *e = getenv("MEGADV_SEED"); return e ? strtoull(e, nullptr, 10) : 0; }
+/* MEGADV_QKNORM=1: dinovol's qk_norm in every block (attn.q_norm / attn.k_norm, RMSNorm over each head's 48 before RoPE): the
+   winding surface model v2's backbone (scrollprize winding_surface_model_v2, mega tools/wsmextract.py: its Compass RoPE converted
+   to mix_frequencies exactly) */
+static int qknorm(void) { static int q = -1; if (q < 0) { const char *e = getenv("MEGADV_QKNORM"); q = e && strcmp(e, "0"); } return q; }
 static const char *PFX = "";   /* a prefix to every name made: "t." for the SSL step's teacher, a second copy of the weights */
 static nt P(int rank, const int64_t *sh, double init, const char *fmt, ...)   /* init: >0 normal std, 0 zeros, <0 constant -init */
 {
@@ -156,6 +160,11 @@ static nt eva_block(nt x, int b, nt c)
                         (int[]){2, 0, 3, 1, 4});
     nt q = rs(sl(qkv, 0, 0, 1), 4, B, (int64_t)NHEAD, N, (int64_t)HD), k = rs(sl(qkv, 0, 1, 2), 4, B, (int64_t)NHEAD, N, (int64_t)HD);
     nt v = rs(sl(qkv, 0, 2, 3), 4, B, (int64_t)NHEAD, N, (int64_t)HD);
+    if (qknorm()) {   /* (dinovol's qk_norm: RMSNorm(48, eps 1e-6, weight) over each head's q and k, before RoPE) */
+        nt wq = P1(HD, -1, cat(pre, ".attn.q_norm.weight")), wk = P1(HD, -1, cat(pre, ".attn.k_norm.weight"));
+        q = nt_mul(nt_mul(q, nt_rsqrt(nt_adds(nt_mean(nt_mul(q, q), 1u << 3, 1), 1e-6))), wq);
+        k = nt_mul(nt_mul(k, nt_rsqrt(nt_adds(nt_mean(nt_mul(k, k), 1u << 3, 1), 1e-6))), wk);
+    }
     nt mix = P(3, (int64_t[]){NHEAD, HD / 2, 3}, 0.1, "%s.rope_embed.mix_frequencies", pre);
     nt ph = nt_muls(nt_matmul(c, nt_transpose(mix, 1, 2)), 2 * M_PI);   /* [H][T][P] */
     ph = cat2(ph, ph, 2);
