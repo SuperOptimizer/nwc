@@ -2,6 +2,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <cuda_runtime.h>
 #include "../src/jit.h"
 
 static int ck(const char *what, int ok)
@@ -162,10 +163,95 @@ static int test_norm_bwd(void)
     bad |= norm_bwd_case(BK_CPU, 1, 32, 24, 24 * 24, 32, 1e-4);     /* (an instance norm at 24^3, 32 channels) */
     bad |= norm_bwd_case(BK_CPU, 2, 16, 16, 64 * 64, 4, 1e-4);      /* (4 groups of 4 channels, 2^18 values a group) */
     bad |= norm_bwd_case(BK_CPU, 1, 2, 128, 128 * 128, 2, 1e-3);    /* (2^21 voxels a channel: 192^3-like sums) */
+    int ng = 0;
+    cudaGetDeviceCount(&ng);
+    if (bk == BK_GPU && ng > 0) {   /* (megadv M3 trained on the GPU with it was off by +6.8 % rec, coord job 434: its own sums, split over blocks) */
+        for (int grp = 0; grp < 2; grp++) bad |= norm_bwd_case(BK_GPU, 2, 6, 5, 7, grp ? 6 : 2, 1e-4) | norm_bwd_case(BK_GPU, 1, 16, 24, 24 * 24, grp ? 16 : 2, 1e-4);
+    }
     nwc_set_backend(bk);
     return bad;
 }
 NWC_TEST_F(norm_bwd, NWC_T_QUICK);
+
+/* NWC_NORM_BWD as megadv's decoder stage uses it (a concat, then cbl twice: a conv with a bias, InstanceNorm with g and b,
+   LeakyReLU), with NWC_ACT bf16 (megadv train's) and NWC_STORE_BF16 (its default): each arm, the closed form's and autodiff's,
+   against autodiff in f32 on the CPU; the closed form no further off than autodiff (x, both w, g and b's gradients; the conv
+   bias's is zero, the norm cancels it) */
+static nt nbc_cbl(nt x, nt w, nt cb, nt g, nt b, int C)   /* (megadv cbl) */
+{
+    const int64_t c5[5] = {1, C, 1, 1, 1};
+    nt y = nt_conv(x, w, (int[]){1, 1, 1}, (int[]){1, 1, 1}, nullptr, 1);
+    y = nt_add(y, nt_expand(nt_reshape(cb, 5, c5), 5, y->shape));
+    y = nt_group_norm(y, C, g, b, 1e-5);
+    return nt_max(y, nt_muls(y, 0.01));
+}
+static int nbc_run(int gpu, int on, int act, int sb, float *o, const float *xs, const float *ws, const float *wv, const float *gv,
+                   const float *bv, const float *cb, int N, int CI, int C, int S)
+{
+    nwc_set_backend(gpu ? BK_GPU : BK_CPU);
+    nwc_norm_bwd_last = 0;
+    setenv("NWC_NORM_BWD", on ? "1" : "0", 1);
+    if (act) setenv("NWC_ACT", "bf16", 1);
+    if (sb) setenv("NWC_STORE_BF16", "0.000001", 1);
+    const int64_t xsh[5] = {N, CI, S, S, S}, ysh[5] = {N, C, S, S, S}, w1s[5] = {C, 2 * CI, 3, 3, 3}, w2s[5] = {C, C, 3, 3, 3}, cs[1] = {C};
+    const int64_t TX = (int64_t)N * CI * S * S * S, TW1 = (int64_t)C * 2 * CI * 27, TW2 = (int64_t)C * C * 27;
+    nt W1 = nt_param("w1", 5, w1s), W2 = nt_param("w2", 5, w2s), Cb = nt_param("cb", 1, cs), G = nt_param("g", 1, cs), B = nt_param("b", 1, cs);
+    nt G2 = nt_param("g2", 1, cs), B2 = nt_param("b2", 1, cs);
+    nt_param_set(W1, wv), nt_param_set(W2, wv + TW1), nt_param_set(Cb, cb), nt_param_set(G, gv), nt_param_set(B, bv), nt_param_set(G2, bv),
+        nt_param_set(B2, gv);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, xsh, xs), W = nt_input(NT_F32, 5, ysh, ws), d[5];
+    nt h = nt_concat(2, (nt[]){X, nt_muls(nt_square(X), 0.5)}, 1);
+    nt y = nbc_cbl(nbc_cbl(h, W1, Cb, G, B, C), W2, Cb, G2, B2, C);
+    nt_grad(nt_sum_all(nt_mul(nt_square(y), W)), 5, (nt[]){X, W1, W2, G, B}, d);
+    nt_out(d[0], o), nt_out(d[1], o + TX), nt_out(d[2], o + TX + TW1), nt_out(d[3], o + TX + TW1 + TW2), nt_out(d[4], o + TX + TW1 + TW2 + C);
+    const int hit = nwc_norm_bwd_last;
+    nt_step_end();
+    nt_free_all();
+    unsetenv("NWC_NORM_BWD"), unsetenv("NWC_ACT"), unsetenv("NWC_STORE_BF16");
+    return hit;
+}
+static int test_norm_bwd_conv(void)
+{
+    const int bk = nwc_backend();
+    int bad = 0, ng = 0;
+    cudaGetDeviceCount(&ng);
+    const int N = 1, CI = 16, C = 32, S = 16, TX = N * CI * S * S * S, TY = N * C * S * S * S,
+              TW1 = C * 2 * CI * 27, TW2 = C * C * 27, TT = TX + TW1 + TW2 + 2 * C;
+    float *xs = malloc(sizeof(float) * (size_t)TX), *ws = malloc(sizeof(float) * (size_t)TY), *wv = malloc(sizeof(float) * (size_t)(TW1 + TW2)), gv[32],
+          bv[32], cb[32];
+    float *ref = malloc(sizeof(float) * (size_t)TT), *o[2] = {malloc(sizeof(float) * (size_t)TT), malloc(sizeof(float) * (size_t)TT)};
+    for (int i = 0; i < TX; i++) xs[i] = (float)((i * 7) % 13) * 0.15f - 0.9f + (float)(i % 5) * 0.4f;
+    for (int i = 0; i < TY; i++) ws[i] = (float)((i * 5) % 11) * 0.1f - 0.4f;
+    for (int i = 0; i < TW1 + TW2; i++) wv[i] = (float)((i * 3) % 17) * 0.01f - 0.08f;
+    for (int c = 0; c < C; c++) gv[c] = 0.5f + 0.05f * (float)c, bv[c] = 0.1f * (float)c - 0.3f, cb[c] = 0.05f * (float)c - 0.2f;
+    nbc_run(0, 0, 0, 0, ref, xs, ws, wv, gv, bv, cb, N, CI, C, S);
+    const int part[6] = {0, TX, TX + TW1, TX + TW1 + TW2, TX + TW1 + TW2 + C, TT};
+    const char *pn[5] = {"x", "w1", "w2", "g", "b"};
+    for (int arm = 0; arm < 6; arm++) {
+        const int gpu = arm >= 2, act = arm & 1, sb = arm >= 4;
+        if (gpu && (bk != BK_GPU || ng < 1)) continue;
+        int hit = 0;
+        for (int on = 0; on < 2; on++) {
+            const int h = nbc_run(gpu, on, act, sb, o[on], xs, ws, wv, gv, bv, cb, N, CI, C, S);
+            if (on) hit = h;
+        }
+        for (int q = 0; q < 5; q++) {
+            double e[2] = {0, 0}, mx = 0;
+            for (int i = part[q]; i < part[q + 1]; i++) {
+                mx = fmax(mx, fabs(ref[i]));
+                for (int on = 0; on < 2; on++) e[on] = fmax(e[on], fabs((double)o[on][i] - ref[i]));
+            }
+            printf("  %s%s%s %s: closed form (%d) %.1e, autodiff %.1e off f32's (max %.3g)\n", gpu ? "gpu" : "cpu", act ? " act-bf16" : "",
+                   sb ? " store-bf16" : "", pn[q], hit, e[1] / mx, e[0] / mx, mx);
+            bad |= ck("closed-form norm gradient after a conv", e[1] <= fmax(2 * e[0], 1e-4 * mx) && hit >= 2);
+        }
+    }
+    free(xs), free(ws), free(wv), free(ref), free(o[0]), free(o[1]);
+    nwc_set_backend(bk);
+    return bad;
+}
+NWC_TEST_F(norm_bwd_conv, NWC_T_QUICK);
 
 /* a per-channel constant (a conv's bias) before an instance norm: the norm reads x alone (nn.c chan_const_off), so the constant's
    gradient is zero, and x, g and b's equal NWC_GN_BIAS=1's (the sum autodiff takes, about 0) */
