@@ -2529,9 +2529,9 @@ void nwc_dev_calib_reset(void) { calib_mhz = calib_gbs = 0; }   /* (tests: measu
 double nwc_pcie_bw(void)
 {
     static double bw;
+    const char *e = getenv("NWC_PCIE_GBS");   /* (read each call: plan_test pins it) */
+    if (e && atof(e) > 0) return atof(e) * 1e9;
     if (bw > 0) return bw;
-    const char *e = getenv("NWC_PCIE_GBS");
-    if (e && atof(e) > 0) return bw = atof(e) * 1e9;
     bw = 12e9;
     if (nwc_backend() != BK_GPU) return bw;
     const size_t n = (size_t)64 << 20;
