@@ -1474,7 +1474,8 @@ static uint64_t index_sig(const site *S, int n)
     return h;
 }
 /* NWC_PREC_SET=<file> (an A/B, any mode): over the choice (auto's, the search's), lines "<text> <5 of f b 8 4 .>": the sites whose
-   net op (NWC_PREC_SITES) contains text ('*' every site; "@name" the site of that name, NWC_PREC_SITES' key=; "#i-j" the sites
+   net op (NWC_PREC_SITES) contains text ('*' every site; "@name" the site of that name, NWC_PREC_SITES' key=; "~text" the sites whose name contains text, "~act:conv:"
+   every conv output's; "#i-j" the sites
    i..j, only under a line "index N <hex>" equal to this graph's first N sites' signature, the dump's header) take the kinds'
    formats (act, grad, staged act, staged grad, weight; '.' keeps), later lines over earlier; the heads (mark_heads) kept. In
    the run's first graph a line that names no site fails the run ('?' before it: optional): a set made from another graph's
@@ -1522,7 +1523,7 @@ static char *site_set(int nr, nt_node *const *roots, const int *kinds, const sit
         int nhit = 0, ghit = 0;
         for (int i = 0; i < ns; i++) {
             if (!S[i].t) continue;
-            const int hit = lo >= 0 ? i >= lo && i <= hi : pt[0] == '@' ? !strcmp(nm[i], pt + 1) : !strcmp(pt, "*") || strstr(site_op(&S[i], op, sizeof op), pt);
+            const int hit = lo >= 0 ? i >= lo && i <= hi : pt[0] == '@' ? !strcmp(nm[i], pt + 1) : pt[0] == '~' ? strstr(nm[i], pt + 1) != nullptr : !strcmp(pt, "*") || strstr(site_op(&S[i], op, sizeof op), pt);
             nhit += hit, ghit += hit && S[i].t->op == OP_MATMUL;
             if (!hit || head[i] || fm[S[i].kind] == '.') continue;
             if (strchr("xyefgn", fm[S[i].kind]) && S[i].t->op != OP_MATMUL) continue;   /* (the mixed choices a GEMM's alone) */
