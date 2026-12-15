@@ -159,7 +159,16 @@ static size_t cmp_bytes(const pctx *c, int s) { return al((size_t)c->p->slot[s].
 static double e0x(const sv *q) { return q->mode == PM_CMP ? q->e0 + 1 : q->e0; }
 int nwc_plan_last_cmpshare;   /* (tests: compressed slots sharing bytes with a buffer live at their copy's time) */
 /* a slot that may be compressed: f32 (row-major or channels-last: copied element by element over its numel) */
-static int cmp_ok(const pctx *c, int s) { return c->p->slot[s].dt == NT_F32; }
+static int cmp_ok(const pctx *c, int s)
+{
+    static int lo = -1, hi;   /* (NWC_MEM_CMP_SLOTS=lo:hi, debugging: only slots lo..hi compressed, to bisect) */
+    if (lo < 0) {
+        const char *e = getenv("NWC_MEM_CMP_SLOTS");
+        lo = 0, hi = 1 << 30;
+        if (e && sscanf(e, "%d:%d", &lo, &hi) != 2) lo = 0, hi = 1 << 30;
+    }
+    return c->p->slot[s].dt == NT_F32 && s >= lo && s <= hi;
+}
 
 static int cmpi(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
 
