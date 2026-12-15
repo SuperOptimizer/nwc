@@ -231,6 +231,104 @@ static int test_prec_auto_step0(void)
 }
 NWC_TEST_F(prec_auto_step0, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_PREC and NWC_GEMM itself) */
 
+/* NWC_CONV_FP8's staged conv operands are sites numbered after the rest (graph.c staged_late): a "#i" set line from a dump made
+   without it names the same site with it. a7da's job 535 made its sets from a dump without the knob, ran them with it and the
+   attention fp8 lines ("#i 44444") landed on conv activations and weights: +1 % loss. Under NWC_ATTN_FP8: the dump with the
+   knob keeps the other sites' lines (index, kind, voxels, op, name), the attention's line at 4 changes that site's format
+   alone - named "@name", and as "#i" under the dump without the knob's "index N <hex>" line (prec.c site_set) */
+static char dump_index[64];   /* (the last dump's "index N <hex>" line) */
+static int site_dump(const char *fn, char lines[][160], int cap)
+{
+    FILE *f = fopen(fn, "r");
+    if (!f) return -1;
+    char buf[512];
+    int n = 0, sec = 0;
+    while (fgets(buf, sizeof buf, f) && n < cap) {
+        if (buf[0] == '#') {
+            if (++sec > 1) break;
+            continue;
+        }
+        buf[strcspn(buf, "\n")] = 0;
+        if (!strncmp(buf, "index ", 6)) {
+            snprintf(dump_index, sizeof dump_index, "%s", buf);
+            continue;
+        }
+        snprintf(lines[n++], 160, "%s", buf);
+    }
+    fclose(f);
+    return n;
+}
+static char site_fmt(const char *l, char *rest, size_t n)   /* (the line's format field; the line without it) */
+{
+    int i = 0, k = 0;
+    char fm = 0;
+    while (*l == ' ') l++;
+    for (int fld = 0; *l && fld < 3; fld++) {
+        const char *e = strchr(l, ' ');
+        const int len = e ? (int)(e - l) : (int)strlen(l);
+        if (fld == 2) fm = *l;
+        else k += snprintf(rest + k, n - (size_t)k, "%.*s ", len, l);
+        l += len, i++;
+        while (*l == ' ') l++;
+    }
+    snprintf(rest + k, n - (size_t)k, "%s", l);
+    return fm;
+}
+static int test_prec_late_sites(void)
+{
+    if (nwc_backend() != BK_GPU) return printf("  (the GPU's: the staged conv operands)\n"), NWC_SKIP;
+    enum { CAP = 512 };
+    static char la[CAP][160], lb[CAP][160], lc[CAP][160], ld[CAP][160];
+    char ixa[64];
+    char fa[600], fb[600], fc[600], fs[600];
+    const char *td = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+    snprintf(fa, sizeof fa, "%s/late-a-%d", td, (int)getpid()), snprintf(fb, sizeof fb, "%s/late-b-%d", td, (int)getpid());
+    snprintf(fc, sizeof fc, "%s/late-c-%d", td, (int)getpid()), snprintf(fs, sizeof fs, "%s/late-s-%d", td, (int)getpid());
+    float g[6];
+    setenv("NWC_PREC", "auto", 1), setenv("NWC_GEMM", "bf16", 1), setenv("NWC_ATTN_FP8", "1", 1);
+    setenv("NWC_PREC_SITES", fa, 1), attn_step(g);
+    setenv("NWC_CONV_FP8", "1", 1), setenv("NWC_PREC_SITES", fb, 1), attn_step(g);
+    const int na = site_dump(fa, la, CAP);
+    snprintf(ixa, sizeof ixa, "%s", dump_index);
+    const int nb = site_dump(fb, lb, CAP);
+    int at = -1, bad = na <= 0 || nb <= na, moved = 0;
+    for (int i = 0; i < na && !bad; i++) {
+        char ra[160], rb[160];
+        site_fmt(la[i], ra, sizeof ra), site_fmt(lb[i], rb, sizeof rb);
+        if (strcmp(ra, rb)) moved++, printf("  site %d moved: \"%s\" -> \"%s\"\n", i, la[i], lb[i]);
+        if (strstr(ra, " attn") && at < 0) at = i;
+    }
+    bad |= moved || at < 0;
+    int nc = -1, other = 0;
+    char fat = 0, fad = 0;
+    const char *key = at >= 0 ? strstr(la[at], "key=") : nullptr;
+    bad |= !key || !ixa[0];
+    for (int pass = 0; pass < 2 && !bad; pass++) {   /* the attention's line at 4, with the knob: by name, then by index */
+        FILE *f = fopen(fs, "w");
+        if (!f) return printf("  %s: not written\n", fs), 1;
+        if (pass) fprintf(f, "%s\n#%d 44444\n", ixa, at);
+        else fprintf(f, "@%s 44444\n", key + 4);
+        fclose(f);
+        setenv("NWC_PREC_SET", fs, 1), setenv("NWC_PREC_SITES", fc, 1), attn_step(g);
+        char (*l)[160] = pass ? ld : lc;
+        nc = site_dump(fc, l, CAP);
+        bad |= nc != nb;
+        for (int i = 0; i < nb && nc == nb; i++) {
+            char rb[160], rc[160];
+            const char b = site_fmt(lb[i], rb, sizeof rb), c = site_fmt(l[i], rc, sizeof rc);
+            if (i == at) *(pass ? &fad : &fat) = c;
+            else if (b != c || strcmp(rb, rc)) other++, printf("  site %d changed: \"%s\" -> \"%s\"\n", i, lb[i], l[i]);
+        }
+        bad |= other || (pass ? fad : fat) != '4';
+    }
+    unsetenv("NWC_PREC_SET"), unsetenv("NWC_PREC_SITES"), unsetenv("NWC_CONV_FP8"), unsetenv("NWC_ATTN_FP8"), unsetenv("NWC_GEMM");
+    unlink(fa), unlink(fb), unlink(fc), unlink(fs);
+    printf("  sites %d, with NWC_CONV_FP8 %d (%d moved); the attention site %d at 4: by name '%c', by index '%c'; %d others changed%s\n", na, nb, moved,
+           at, fat ? fat : '-', fad ? fad : '-', other, bad ? " FAIL" : "");
+    return bad;
+}
+NWC_TEST_F(prec_late_sites, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_PREC, NWC_GEMM and the knobs itself) */
+
 /* a stored conv output read by two reductions over z (ink9um's depth fusion: sum and amax, map-sized outputs) and one conv
    stays f32 in the search's candidates (fp8 or bf16 decoded one element at a time by the reductions costs more than the conv
    saves); with NWC_PREC_MAPRED=0, or read by convs only, it takes the candidate's format (fp8, bf16) */

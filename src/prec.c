@@ -1376,10 +1376,77 @@ static const char *site_op(const site *s, char *buf, size_t n)
     if (t && t->op == OP_QUANT && t->nin) t = t->in[0];
     return nwc_lint_op(t, buf, n);
 }
+/* a site's name, stable across knobs and graph edits elsewhere: its kind, op, shape, the nearest named parameter upstream (where
+   in the net: the layer), a GEMM's pass; "@k" the k-th of a name (k > 1). No spaces (NWC_PREC_SITES' key=, a set's "@name") */
+static void site_name(const site *st, char *buf, size_t n)
+{
+    const nt_node *t = st->t, *b = t && t->op == OP_QUANT && t->nin ? t->in[0] : t;
+    if (!b) {
+        snprintf(buf, n, "%s:-", skn[st->kind]);
+        return;
+    }
+    const nt_node *q[512], *w = nullptr;   /* (breadth first through the inputs: the nearest parameter) */
+    pset seen = {0};
+    int h = 0, e = 0;
+    /* (a conv's or GEMM's own weight first: its input's layer is the one before) */
+    if ((b->op == OP_CONV || b->op == OP_MATMUL) && b->nin > 1) q[e++] = b->in[1], pset_add(&seen, b->in[1]);
+    q[e++] = b, pset_add(&seen, b);
+    while (h < e && !w) {
+        const nt_node *x = q[h++];
+        if (x->op == OP_PARAM && x->name && *x->name) w = x;
+        for (int i = 0; i < x->nin && e < 512; i++)
+            if (pset_add(&seen, x->in[i])) q[e++] = x->in[i];
+    }
+    free(seen.k);
+    char sh[96];
+    nwc_shape_str(b, sh, sizeof sh);
+    const char *role = "";
+    if (t->op == OP_MATMUL) {
+        int64_t par;
+        const int ro = nwc_mm_role(t->a[4], &par);
+        role = ro == 1 ? ":dgrad" : ro == 2 ? ":wgrad" : ":fwd";
+    }
+    snprintf(buf, n, "%s:%s:%s:%s%s", skn[st->kind], nwc_op_name[b->op], sh, w ? w->name : "-", role);
+    for (char *c = buf; *c; c++)
+        if (*c == ' ') *c = '_';
+}
+static char **site_names(const site *S, int ns)
+{
+    char **nm = calloc((size_t)ns + 1, sizeof *nm);
+    for (int i = 0; i < ns; i++) {
+        char b[300];
+        site_name(&S[i], b, sizeof b);
+        int k = 1;
+        for (int j = 0; j < i; j++) k += !strcmp(nm[j], b) || (!strncmp(nm[j], b, strlen(b)) && nm[j][strlen(b)] == '@');
+        if (k > 1) {
+            const size_t l = strlen(b);
+            snprintf(b + l, sizeof b - l, "@%d", k);
+        }
+        nm[i] = strdup(b);
+    }
+    return nm;
+}
+/* the index signature of a graph's first n sites: their kinds, ops, ranks and shapes in order, GEMMs too ("#i" set lines need it) */
+static uint64_t index_sig(const site *S, int n)
+{
+    uint64_t h = 0x84222325cbf29ce4ull;
+    for (int i = 0; i < n; i++) {
+        const nt_node *t = S[i].t;
+        h = (h ^ (uint64_t)S[i].kind) * 0x100000001b3ull;
+        h = (h ^ (uint64_t)(t ? t->op | t->rank << 8 : 0xffff)) * 0x100000001b3ull;
+        for (int d = 0; t && d < t->rank; d++) h = (h ^ (uint64_t)t->shape[d]) * 0x100000001b3ull;
+    }
+    return h;
+}
 /* NWC_PREC_SET=<file> (an A/B, any mode): over the choice (auto's, the search's), lines "<text> <5 of f b 8 4 .>": the sites whose
-   net op (NWC_PREC_SITES) contains text ('*' every site; "#i-j" the sites i..j) take the kinds' formats (act, grad, staged act,
-   staged grad, weight; '.' keeps), later lines over earlier; the heads (mark_heads) kept. NWC_PREC_SITES=<file>: the sites,
-   a line each (index, kind, format, voxels, net op) - a per-site search's input */
+   net op (NWC_PREC_SITES) contains text ('*' every site; "@name" the site of that name, NWC_PREC_SITES' key=; "#i-j" the sites
+   i..j, only under a line "index N <hex>" equal to this graph's first N sites' signature, the dump's header) take the kinds'
+   formats (act, grad, staged act, staged grad, weight; '.' keeps), later lines over earlier; the heads (mark_heads) kept. In
+   the run's first graph a line that names no site fails the run ('?' before it: optional): a set made from another graph's
+   dump must not land elsewhere (a7da's job 535: "#i" lines from a dump without NWC_CONV_FP8, run with it, set conv
+   activations and weights to e2m1). NWC_PREC_SITES=<file>: the sites, a line each (index, kind, format, voxels, net op, key=
+   name) - a per-site search's input */
+static int set_graphs;   /* (graphs site_set has read a set for: the first is strict) */
 static char *site_set(int nr, nt_node *const *roots, const int *kinds, const site *S, int ns, const char *as)
 {
     const char *fs = getenv("NWC_PREC_SET"), *fd = getenv("NWC_PREC_SITES");
@@ -1388,34 +1455,59 @@ static char *site_set(int nr, nt_node *const *roots, const int *kinds, const sit
     mark_heads(nr, roots, kinds, S, ns, head);
     FILE *f = fs && *fs ? fopen(fs, "r") : nullptr;
     if (fs && *fs && !f) nwc_fail("NWC_PREC_SET: cannot read %s", fs);
-    char *line = nullptr, pat[200], fm[8];
+    char *line = nullptr, pat[300], fm[8];
     size_t cap = 0;
-    int nset = 0;
+    int nset = 0, idx_ok = -1, nskip = 0;   /* (idx_ok: -1 no "index" line, 0 not this graph's, 1 this graph's) */
+    char **nm = f ? site_names(S, ns) : nullptr;
+    const int strict = f && set_graphs++ == 0;
     while (f && getline(&line, &cap, f) > 0) {
         if (line[0] == '\n' || (line[0] == '#' && line[1] != '#' && !(line[1] >= '0' && line[1] <= '9'))) continue;
-        if (sscanf(line, "%199s %7s", pat, fm) != 2 || strlen(fm) != 5 || strspn(fm, "fb84xyefgn.") != 5) nwc_fail("NWC_PREC_SET: bad line: %s", line);
-        int lo = -1, hi = -1;
-        if (pat[0] == '#' && sscanf(pat + 1, "%d-%d", &lo, &hi) < 1) nwc_fail("NWC_PREC_SET: bad range: %s", pat);
-        if (lo >= 0 && hi < 0) hi = lo;
-        for (int i = 0; i < ns; i++) {
-            if (!S[i].t || head[i] || fm[S[i].kind] == '.') continue;
-            const int hit = lo >= 0 ? i >= lo && i <= hi : !strcmp(pat, "*") || strstr(site_op(&S[i], op, sizeof op), pat);
-            if (hit && strchr("xyefgn", fm[S[i].kind]) && S[i].t->op != OP_MATMUL) continue;   /* (the mixed choices a GEMM's alone) */
-            if (hit) o[i] = fm[S[i].kind], nset++;
+        int in;
+        unsigned long long ih;
+        if (sscanf(line, "index %d %llx", &in, &ih) == 2) {
+            idx_ok = in >= 0 && in <= ns && index_sig(S, in) == (uint64_t)ih;
+            if (!idx_ok && strict)
+                nwc_fail("NWC_PREC_SET %s: \"index %d %016llx\" is not this graph's (%d sites, its first %d: %016llx): its \"#i\" lines would name other sites", fs,
+                         in, ih, ns, in <= ns ? in : ns, (unsigned long long)index_sig(S, in <= ns && in >= 0 ? in : ns));
+            continue;
         }
+        if (sscanf(line, "%299s %7s", pat, fm) != 2 || strlen(fm) != 5 || strspn(fm, "fb84xyefgn.") != 5) nwc_fail("NWC_PREC_SET: bad line: %s", line);
+        const int opt = pat[0] == '?';
+        const char *pt = pat + opt;
+        int lo = -1, hi = -1;
+        if (pt[0] == '#' && sscanf(pt + 1, "%d-%d", &lo, &hi) < 1) nwc_fail("NWC_PREC_SET: bad range: %s", pt);
+        if (lo >= 0 && hi < 0) hi = lo;
+        if (lo >= 0 && idx_ok != 1) {   /* (an index means a site only in the graph its dump was made from) */
+            if (strict && !opt)
+                nwc_fail("NWC_PREC_SET %s: \"%s\": site indices need the dump's \"index N <hex>\" line before them, equal to this graph's; name sites "
+                         "with \"@name\" (NWC_PREC_SITES' key=)", fs, pt);
+            nskip++;
+            continue;
+        }
+        int nhit = 0;
+        for (int i = 0; i < ns; i++) {
+            if (!S[i].t) continue;
+            const int hit = lo >= 0 ? i >= lo && i <= hi : pt[0] == '@' ? !strcmp(nm[i], pt + 1) : !strcmp(pt, "*") || strstr(site_op(&S[i], op, sizeof op), pt);
+            nhit += hit;
+            if (!hit || head[i] || fm[S[i].kind] == '.') continue;
+            if (strchr("xyefgn", fm[S[i].kind]) && S[i].t->op != OP_MATMUL) continue;   /* (the mixed choices a GEMM's alone) */
+            o[i] = fm[S[i].kind], nset++;
+        }
+        if (!nhit && strict && !opt) nwc_fail("NWC_PREC_SET %s: \"%s\" names no site of this graph (%d sites; NWC_PREC_SITES lists them)", fs, pt, ns);
+        if (!nhit) nskip++;
     }
     if (f) fclose(f);
     free(line);
-    if (fs && *fs) fprintf(stderr, "nwc prec: NWC_PREC_SET %s: %d site formats set\n", fs, nset);
+    if (fs && *fs) fprintf(stderr, "nwc prec: NWC_PREC_SET %s: %d site formats set%s%.0d%s\n", fs, nset, nskip ? ", lines naming no site here: " : "", nskip, "");
     static int dumped;   /* (every graph of the run, each under its header: a run of several graphs, winding --discover's encoder and decoder) */
     FILE *d = fd && *fd ? fopen(fd, dumped++ ? "a" : "w") : nullptr;
     if (d) {
         int train = 0;
         for (int r = 0; r < nr; r++) train |= kinds[r] == 1;
-        fprintf(d, "# %s %s graph, signature %016llx, sites %016llx, %d sites\n", *net_name ? net_name : "-", train ? "train" : "infer",
-                (unsigned long long)signature(nr, roots, kinds), (unsigned long long)site_sig(nr, kinds, S, ns), ns);
+        fprintf(d, "# %s %s graph, signature %016llx, sites %016llx, %d sites\nindex %d %016llx\n", *net_name ? net_name : "-", train ? "train" : "infer",
+                (unsigned long long)signature(nr, roots, kinds), (unsigned long long)site_sig(nr, kinds, S, ns), ns, ns, (unsigned long long)index_sig(S, ns));
     }
-    char *mr = malloc((size_t)ns + 1);
+    char *mr = malloc((size_t)ns + 1), **dn = d ? (nm ? nm : site_names(S, ns)) : nullptr;
     if (d) map_read(S, ns, mr);
     for (int i = 0; d && i < ns; i++)   /* (mapred: read by map-sized reductions, kept f32 by the search) */
     {
@@ -1426,10 +1518,13 @@ static char *site_set(int nr, nt_node *const *roots, const int *kinds, const sit
             if (ro) snprintf(gm, sizeof gm, " gemm=%s parent=%lld", ro == 1 ? "dgrad" : "wgrad", (long long)par - 1);
             else snprintf(gm, sizeof gm, " gemm=fwd");
         }
-        fprintf(d, "%d %s %c %lld%s%s %s%s\n", i, skn[S[i].kind], o[i], (long long)site_vox(&S[i]), head[i] ? " head" : "", mr[i] ? " mapred" : "",
-                S[i].t ? site_op(&S[i], op, sizeof op) : "-", gm);
+        fprintf(d, "%d %s %c %lld%s%s %s%s key=%s\n", i, skn[S[i].kind], o[i], (long long)site_vox(&S[i]), head[i] ? " head" : "", mr[i] ? " mapred" : "",
+                S[i].t ? site_op(&S[i], op, sizeof op) : "-", gm, dn[i]);
     }
     if (d) fclose(d);
+    char **fr = dn ? dn : nm;
+    for (int i = 0; fr && i < ns; i++) free(fr[i]);
+    free(fr);
     free(mr);
     free(head);
     return o;

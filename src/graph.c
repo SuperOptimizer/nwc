@@ -95,6 +95,16 @@ nt_node *nwc_node(nwc_op op, nt_dtype dt, int rank, const int64_t *shape, int ni
 
 static uint64_t qseq;   /* the stochastically rounded tensors of the step so far: their seeds, the same every step */
 static int64_t psite;   /* NWC_PREC=search: the precision sites of the step so far */
+/* sites a knob adds (NWC_CONV_FP8's staged conv operands) numbered after every other at the step's end (nt_step_end), so the
+   others keep the numbers they have without it: a set of "#i" lines from a site dump made without the knob still names the
+   same sites with it (a7da's job 535: the attention's "#i 44444" lines landed on conv activations and weights, +1 %) */
+static int64_t plate;
+static nt staged_late(nt x)
+{
+    nt t = nwc_act_staged(x, 0);
+    if (t != x && t->op == OP_QUANT && t->a[4] == psite && psite > 0) psite--, t->a[4] = -++plate;
+    return t;
+}
 /* a GEMM site's role (0 the forward, 1 its data gradient, 2 its weight gradient) and its forward's site (grad.c), by site number;
    the NWC_PREC_SITES dump's (prec.c), so a recipe groups a layer's three GEMMs */
 static int64_t *mm_tag, nmm_tag;
@@ -147,7 +157,7 @@ void nwc_sr_reset(void) { sr_cur = 0, sr_nref = 0; }
 void nt_step_begin(void)
 {
     if (nwc_cur.open) nwc_fail("nt_step_begin: a step is already open");
-    nwc_cur.open = 1, qseq = 0, psite = 0;
+    nwc_cur.open = 1, qseq = 0, psite = 0, plate = 0;
     if (mm_tag) memset(mm_tag, 0, (size_t)nmm_tag * sizeof *mm_tag);
     if (nwc_prec_auto() && !getenv("NWC_GEMM")) setenv("NWC_GEMM", "bf16", 1);   /* (NWC_PREC auto: the tensor cores' formats) */
     /* (NWC_ACT bf16 / fp8 / mx4 on the GPU: the tensor cores too, unless NWC_GEMM says otherwise. Without it the convs ran f32
@@ -177,6 +187,13 @@ void nt_step_end_async(void)
 void nt_step_end(void)
 {
     if (!nwc_cur.open) nwc_fail("nt_step_end: no step is open");
+    if (plate) {   /* (the late sites after the rest: staged_late) */
+        size_t n;
+        nt_node *const *v = nwc_step_nodes(&n);
+        for (size_t i = 0; i < n; i++)
+            if (v[i]->op == OP_QUANT && v[i]->a[4] < 0) v[i]->a[4] = psite - v[i]->a[4];
+        psite += plate, plate = 0;
+    }
     const int nr = nwc_cur.nout + nwc_cur.nas;
     nt_node **roots = xcalloc((size_t)nr, sizeof *roots), **targets = xcalloc((size_t)nr, sizeof *targets);
     int *kinds = xcalloc((size_t)nr, sizeof *kinds);
@@ -603,9 +620,8 @@ static int fed_walk(const nt_node *t, int64_t big, int grad, int *seen, int *bud
    a weight site of 8 runs e4m3 whatever its input's storage (prec.c). New sites: off by default (auto's table keys) */
 int nwc_conv_fp8(void)
 {
-    static int on = -1;
-    if (on < 0) on = getenv("NWC_CONV_FP8") && !strcmp(getenv("NWC_CONV_FP8"), "1");
-    return on;
+    const char *e = getenv("NWC_CONV_FP8");   /* (read each call: prec_late_sites runs with and without it) */
+    return e && !strcmp(e, "1");
 }
 int nwc_is_stored(const nt_node *x) { return x->op == OP_QUANT && x->a[1] && x->a[3] != 2; }
 nt nwc_act_staged(nt x, int grad)
@@ -1160,10 +1176,10 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
     if (!nwc_conv_direct(&shape) || !nwc_stored_fed(x, 0)) {
         x = nwc_act_quant(x, 0);
         if (x->op == OP_QUANT && x->in[0]->op == OP_RELU && relu_mask_stored()) x->in[0]->qz = x;
-        if (nwc_conv_fp8() && nwc_conv_direct(&shape) && nwc_is_stored(x)) x = nwc_act_staged(x, 0);   /* (rounded again in the staging: its site's format) */
+        if (nwc_conv_fp8() && nwc_conv_direct(&shape) && nwc_is_stored(x)) x = staged_late(x);   /* (rounded again in the staging: its site's format) */
     }
     else if (!nwc_is_stored(x)) x = nwc_act_staged(x, 0);
-    else if (nwc_conv_fp8()) x = nwc_act_staged(x, 0);
+    else if (nwc_conv_fp8()) x = staged_late(x);
     int64_t s[NT_MAXDIM] = {x->shape[0], w->shape[0]};
     nt_node *sm = nullptr;
     int64_t Bo = 0;

@@ -883,14 +883,16 @@ static int feed(const char *dir, int it, const sslc *c, sslb *b, uint64_t *rng)
     return 0;
 }
 /* R0, the 16 GB recipe, the default of ssl and train where unset (each overridden by setting it; NWC_ATTN_FP8=0 /
-   NWC_ATTN_FP8_BWD=0 / MEGADV_CROPS=0: off): the large temporaries stored bf16, a direct conv's output too (NWC_STORE_BF16=256);
+   NWC_ATTN_FP8_BWD=0 / MEGADV_CROPS=0: off): every large temporary that can be stored bf16, a direct conv's output too (NWC_STORE_BF16=0.000001: a threshold of 1 byte;
+   256 MB was 3581 ms a step, 100 3490, 50 3458, every one 3363, -6.1 %, reconstruction within 0.02 % of 256's on two seeds:
+   a7da's jobs 546 / 547);
    the attention's P V forward and its backward's dV and dP in block-scaled e4m3 (NWC_ATTN_FP8=1, NWC_ATTN_FP8_SPLIT=pv,
    NWC_ATTN_FP8_BWD=1); each micro-batch as two programs, one global view each (MEGADV_CROPS=2: a batch of 1 on one device, not
    with MEGADV_OPT_APART). megadv M3 on a 16 GB RTX 5060 Ti: 12.9 % a step faster than bf16 on the same host, reconstruction
    within the accept rule on two seeds (a7da's acc jobs) */
 static void r0_defaults(int64_t B)
 {
-    setenv("NWC_STORE_BF16", "256", 0);
+    setenv("NWC_STORE_BF16", "0.000001", 0);
     setenv("NWC_ATTN_FP8", "1", 0), setenv("NWC_ATTN_FP8_SPLIT", "pv", 0), setenv("NWC_ATTN_FP8_BWD", "1", 0);
     if (B == 1 && nt_devices() == 1 && !getenv("MEGADV_OPT_APART")) setenv("MEGADV_CROPS", "2", 0);
 }

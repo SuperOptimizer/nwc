@@ -113,6 +113,9 @@ static int dg_parts(const nt_node *t, nt_node *x, nt_node **p, int *np, int64_t 
     *np = 0, *lo = x->shape[1], *hi = 0;
     return cat_parts(x, p, 8, np, lo, hi) && *np;
 }
+/* a conv operand stored, or staged over a stored one (NWC_CONV_FP8, graph.c: the stored tensor rounded again in the staging):
+   its producer stores its data gradient already, a second store would round that gradient twice */
+static int stored_in(const nt_node *x) { return nwc_is_stored(x) || (x->op == OP_QUANT && x->a[1] && x->a[3] == 2 && nwc_is_stored(x->in[0])); }
 static int dg_split(const nt_node *x, int64_t lo, int64_t hi)
 {
     const char *e = getenv("NWC_DG_SPLIT");
@@ -266,7 +269,7 @@ static void back(nt_node *t, nt g)
                 for (int d = 0; d < y->rank; d++) b[d] = y->shape[d];
                 a[1] = cp[i]->a[1], b[1] = a[1] + cp[i]->in[0]->shape[1];
                 nt d = nwc_conv_bwd_data(t, gd, nt_slice(y, a, b));
-                if (!nwc_is_stored(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
+                if (!stored_in(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
                 acc(cp[i]->in[0], d);
             }
         } else if (x->gneed && dg_cat(t, x, cp, &ncp, &clo, &chi)) {
@@ -274,7 +277,7 @@ static void back(nt_node *t, nt g)
             for (int d = 0; d < y->rank; d++) b[d] = y->shape[d];
             a[1] = clo, b[1] = chi;
             nt d = nwc_conv_bwd_data(t, gd, nt_slice(y, a, b));
-            if (!nwc_is_stored(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
+            if (!stored_in(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
             for (int i = 0; i < ncp; i++) {
                 int64_t u[NT_MAXDIM] = {0}, v[NT_MAXDIM];
                 for (int k = 0; k < d->rank; k++) v[k] = d->shape[k];
@@ -284,7 +287,7 @@ static void back(nt_node *t, nt g)
         } else if (x->gneed) {
             nt d = nwc_conv_bwd_data(t, gd, y);
             /* producers' placement: an operand computed from stored activations gets its data gradient stored (its epilogue) */
-            if (!nwc_is_stored(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
+            if (!stored_in(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
             acc(x, d);
         }
         /* (a staged operand: the weight gradient reads the expression, rounded by the mma as without NWC_ACT) */
