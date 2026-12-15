@@ -4424,7 +4424,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             if (s < 0 || p->slot[s].kind != SB_TEMP || p->slot[s].dt != NT_F32 || (double)nwc_numel(t) * 4 < 1e8) continue;
             const char *sb = getenv("NWC_STORE_BF16"), *sc = getenv("NWC_STORE_BF16_CONV"), *sw = getenv("NWC_STORE_BF16_WIDE");
             const char *why = store_skip(&L, mat, roots, nr, i, sb ? atof(sb) * 1e6 : 0, !(sw && !strcmp(sw, "0")), !(sc && !strcmp(sc, "0")));
-            fprintf(stderr, "nwc store: %s %.0f MB%s (%s) users:", nwc_op_name[t->op], (double)nwc_numel(t) * 4e-6, p->slot[s].cl ? " cl" : "", why ? why : "?");
+            fprintf(stderr, "nwc store: %s %.0f MB%s (%s; STORE_BF16 %s) users:", nwc_op_name[t->op], (double)nwc_numel(t) * 4e-6, p->slot[s].cl ? " cl" : "", why ? why : "?", sb ? sb : "unset");
             for (int j = i + 1; j < n; j++)
                 for (int k = 0; k < L.g.list[j]->nin; k++)
                     if (L.g.list[j]->in[k] == t) fprintf(stderr, " %s/%d", nwc_op_name[L.g.list[j]->op], k);
