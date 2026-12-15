@@ -195,6 +195,58 @@ static int test_conv_cands(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends with
     return r;
 }
 NWC_TEST_F(conv_cands, NWC_T_PLAIN);   /* (it sets NWC_GEMM / NWC_ACT itself) */
+/* a conv3, instance norm and LeakyReLU, then a conv3 (megadv's cbl twice), trained with bf16 stores: the first conv's weight
+   gradient reads the LeakyReLU's backward, its gradient and its input both channels-last bf16, staged with a vector load of
+   8 channels each (conv_cu.c wg_vec_loads, several loads), not scalar loads; the same gradients as NWC_WG_VEC=0 */
+static void wgv_run(float *out, int64_t nw)
+{
+    enum { C = 16, D = 12 };
+    static float x[C * D * D * D], r[C * D * D * D];
+    for (int i = 0; i < C * D * D * D; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011), r[i] = (float)cos(i * 0.13);
+    nt W[2];
+    for (int i = 0; i < 2; i++) {
+        char nm[4] = {'w', (char)('0' + i), 0};
+        W[i] = nt_param(nm, 5, (int64_t[]){C, C, 3, 3, 3}), nt_init_he(W[i], C * 27, 7 + i);
+    }
+    const int pad[3] = {1, 1, 1};
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){1, C, D, D, D}, x), R = nt_input(NT_F32, 5, (int64_t[]){1, C, D, D, D}, r);
+    nt y = X;
+    for (int i = 0; i < 2; i++) {
+        y = nt_group_norm(nt_conv(y, W[i], nullptr, pad, nullptr, 1), C, nullptr, nullptr, 1e-5);
+        y = nt_max(y, nt_muls(y, 0.01));
+    }
+    nt g[2];
+    nt_grad(nt_sum_all(nt_mul(y, R)), 2, W, g);
+    nt_out(g[0], out), nt_out(g[1], out + nw);
+    nt_step_end();
+    nt_free_all();
+}
+static int test_conv_wgvec(void)
+{
+    if (!have_gpu()) return unsetenv("NWC_DCONV_ANY"), printf("  no GPU\n"), NWC_SKIP;
+    enum { NW = 16 * 16 * 27 };
+    static float a[2 * NW], b[2 * NW];
+    nwc_set_backend(BK_GPU);
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_ACT", "bf16", 1), setenv("NWC_STORE_BF16", "0.000001", 1);
+    setenv("NWC_WG_VEC", "0", 1);
+    nwc_jit_reset();
+    wgv_run(a, NW);
+    unsetenv("NWC_WG_VEC");
+    nwc_jit_reset();
+    const int m0 = nwc_wgvec_multi;
+    wgv_run(b, NW);
+    const int nm = nwc_wgvec_multi - m0;
+    nwc_jit_reset();
+    unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_STORE_BF16"), unsetenv("NWC_DCONV_ANY");
+    nwc_set_backend(BK_CPU);
+    double e = 0, mx = 0;
+    for (int i = 0; i < 2 * NW; i++) mx = fmax(mx, fabs(a[i]));
+    for (int i = 0; i < 2 * NW; i++) e = fmax(e, fabs(a[i] - b[i]) / mx);
+    printf("  parts with several vector loads %d, max rel diff %.1e\n", nm, e);
+    return !(e < 1e-3) || nm < 1;
+}
+NWC_TEST_F(conv_wgvec, NWC_T_PLAIN);   /* (it sets NWC_GEMM / NWC_ACT itself) */
 /* Winograd F(2,3) (conv_cu.c emit_fwd_wino): the forward conv and data gradient of 3^3 convs against the reference as
    conv_direct, at bf16's tolerance (U and V rounded to bf16), under each of its variants (NWC_DCV, [8] = 2) */
 static int test_conv_wino(void)

@@ -334,6 +334,7 @@ uint64_t nwc_conv_geom(const kern *, int sp);   /* its geometry, not its text (s
 const char *nwc_srseed(uint64_t seed);   /* emit.c: a GPU kernel's stochastic-rounding seed, salted with the step at run time */
 int nwc_emit_lift(int on);   /* emit.c: its sizes as markers (lift_on), the old value */
 int nwc_cu_load_text(char *buf, size_t n, const jprog *p, int s, int i);   /* emit.c: slot s's load at t<i> as an expression writes it */
+extern _Atomic int nwc_wgvec_multi;   /* weight-gradient parts staged with several vector loads (conv_cu.c wg_vec_loads; a test's count) */
 extern int nwc_conv_cands_done;   /* NWC_CONV_CANDS=1: the convs' candidates compiled so far (jit.c nwc_conv_cands_cc) */
 int nwc_conv_pack(const kern *);                                  /* CONV: its weights' packing (1 direct, 2 Winograd, 3 tcgen05) */
 int nwc_conv_wino(const kern *);                                  /* CONV: its plan is Winograd F(2,3) */

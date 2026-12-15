@@ -2541,14 +2541,18 @@ static void emit_fwd_f32(sbuf *b, const jprog *p, int ki, const dplan *c)
 /* the bf16 kernel's staging of a part (0 g, 1 the input halo) whose expression has one stored load (bf16, e4m3, e2m1 blocks;
    channels-last, a multiple of 8 channels) at the part's own (n, c, z, y, x): an element is 8 channels at a position pair, the
    16 codes from two vector loads (and a scale each), the index once, the expression per channel with the load replaced by
-   its decoded value (it was two scalar loads, a scale and the whole index a word). The load's node, or -1. NWC_WG_VEC=0: not */
-static int wg_vec(const jprog *p, const kern *k, const dplan *c, int x)
+   its decoded value (it was two scalar loads, a scale and the whole index a word). The load's node, or -1. NWC_WG_VEC=0: not.
+   Up to WGV_MAX such loads at the same coordinates (a LeakyReLU's backward over a norm's apply reads the gradient and the
+   conv output: megadv's 16x16 at 256^3 weight gradient staged them as scalar loads, 12.8 ms against 7.3 with one plain operand) */
+_Atomic int nwc_wgvec_multi;
+enum { WGV_MAX = 4 };   /* (the most stored loads a wg_vec part takes: a LeakyReLU's backward reads its gradient and its input) */
+static int wg_vec_loads(const jprog *p, const kern *k, const dplan *c, int x, int *lds)
 {
     const char *e = getenv("NWC_WG_VEC");
-    if ((e && !strcmp(e, "0")) || !c->bf || (x ? c->BN : c->BM) % 8) return -1;
+    if ((e && !strcmp(e, "0")) || !c->bf || (x ? c->BN : c->BM) % 8) return 0;
     const xpool *xp = &k->p;
     const int root = x ? k->ga : k->gbx;
-    int found = -1, *st = malloc(sizeof *st * (size_t)(3 * xp->n + 1)), top = 0;
+    int nl = 0, bad = 0, *st = malloc(sizeof *st * (size_t)(3 * xp->n + 1)), top = 0;
     char *u = calloc((size_t)xp->n + 1, 1);
     st[top++] = root;
     while (top) {
@@ -2558,7 +2562,8 @@ static int wg_vec(const jprog *p, const kern *k, const dplan *c, int x)
         const xn *n = &xp->x[i];
         if (n->k == X_LOAD && p->slot[n->a].cl) {
             const int dt = (int)p->slot[n->a].dt;
-            found = found == -1 && (dt == ST_MX8 || dt == ST_MX4 || dt == ST_BF16) ? i : -2;
+            if (nl < WGV_MAX && (dt == ST_MX8 || dt == ST_MX4 || dt == ST_BF16)) lds[nl++] = i;
+            else bad = 1;
         }
         if (n->k == X_LOAD || n->k == X_RAND) st[top++] = n->b;
         if (n->k == X_UN || n->k == X_CAST || n->k == X_QUANT || n->k == X_BIN || n->k == X_SEL) st[top++] = n->a;
@@ -2566,36 +2571,44 @@ static int wg_vec(const jprog *p, const kern *k, const dplan *c, int x)
         if (n->k == X_SEL) st[top++] = n->c;
     }
     free(st), free(u);
-    if (found < 0) return -1;
-    const xn *ld = &xp->x[found];
-    const jslot *q = &p->slot[ld->a];
-    if (q->cl % 8) return -1;
-    /* (at the part's own coordinates: g's v5 n, v6 co, v7.. the output position; the halo's v0 n, v1 ci, v2.. the input position) */
-    const int vb = x ? 0 : 5;
-    const int64_t *D = x ? c->X : c->O, C = x ? c->Ci : c->Co;
-    const int64_t pts[][5] = {{0, 0, 0, 0, 0}, {0, 1, 0, 0, 0}, {0, 0, 1, 0, 0}, {0, 0, 0, 1, 0}, {0, 0, 0, 0, 1}, {c->N - 1, C - 1, D[0] - 1, D[1] - 1, D[2] - 1},
-                              {c->N > 1, C / 2, D[0] / 2, 1, D[2] - 2}};
-    for (size_t i = 0; i < sizeof pts / sizeof *pts; i++) {
-        int64_t v[2 * NT_MAXDIM + 12] = {0};
-        for (int d = 0; d < 5; d++) v[vb + d] = pts[i][d] < 0 ? 0 : pts[i][d];
-        const int64_t want = (((v[vb] * D[0] + v[vb + 2]) * D[1] + v[vb + 3]) * D[2] + v[vb + 4]) * q->cl + v[vb + 1];
-        if (nwc_ieval(xp, ld->b, v) != want) return -1;
+    if (bad || !nl) return 0;
+    /* (several: of one format and channel count, each at the part's own coordinates; a second's two vector loads more, its
+       scalar loads gone) */
+    const int64_t cl0 = p->slot[xp->x[lds[0]].a].cl;
+    for (int j = 0; j < nl; j++) {
+        const xn *ld = &xp->x[lds[j]];
+        const jslot *q = &p->slot[ld->a];
+        if (q->cl % 8 || q->cl != cl0 || q->dt != p->slot[xp->x[lds[0]].a].dt) return 0;
+        /* (at the part's own coordinates: g's v5 n, v6 co, v7.. the output position; the halo's v0 n, v1 ci, v2.. the input position) */
+        const int vb = x ? 0 : 5;
+        const int64_t *D = x ? c->X : c->O, C = x ? c->Ci : c->Co;
+        const int64_t pts[][5] = {{0, 0, 0, 0, 0}, {0, 1, 0, 0, 0}, {0, 0, 1, 0, 0}, {0, 0, 0, 1, 0}, {0, 0, 0, 0, 1}, {c->N - 1, C - 1, D[0] - 1, D[1] - 1, D[2] - 1},
+                                  {c->N > 1, C / 2, D[0] / 2, 1, D[2] - 2}};
+        for (size_t i = 0; i < sizeof pts / sizeof *pts; i++) {
+            int64_t v[2 * NT_MAXDIM + 12] = {0};
+            for (int d = 0; d < 5; d++) v[vb + d] = pts[i][d] < 0 ? 0 : pts[i][d];
+            const int64_t want = (((v[vb] * D[0] + v[vb + 2]) * D[1] + v[vb + 3]) * D[2] + v[vb + 4]) * q->cl + v[vb + 1];
+            if (nwc_ieval(xp, ld->b, v) != want) return 0;
+        }
     }
-    return found;
+    return nl;
+}
+static int wg_vec(const jprog *p, const kern *k, const dplan *c, int x)
+{
+    int lds[WGV_MAX];
+    return wg_vec_loads(p, k, c, x, lds) ? lds[0] : -1;
 }
 /* root's value into dst, the text tok replaced by rep, in fast math as value_fast */
-static void value_sub_fast(sbuf *b, const kern *k, int root, const char *dst, int ind, const char *tok, const char *rep)
+static void value_sub_fast(sbuf *b, const kern *k, int root, const char *dst, int ind, int nt, char (*tok)[96], char (*rep)[96])
 {
     char *s = nwc_cu_sub(k, root, ind + 4);
     static const char *const from[2] = {"1.0f / (1.0f + expf(", "expf("}, *const to[2] = {"__fdividef(1.0f, 1.0f + __expf(", "__expf("};
-    const size_t tl = strlen(tok);
     sb(b, "%*s{\n", ind, "");
     for (const char *q = s; *q;) {
-        if (!strncmp(q, tok, tl)) {
-            sb(b, "%s", rep), q += tl;
-            continue;
-        }
         int hit = 0;
+        for (int i = 0; i < nt && !hit; i++)
+            if (!strncmp(q, tok[i], strlen(tok[i]))) sb(b, "%s", rep[i]), q += strlen(tok[i]), hit = 1;
+        if (hit) continue;
         for (int i = 0; i < 2 && !hit; i++)
             if (!strncmp(q, from[i], strlen(from[i])) && (q == s || !(q[-1] == '_' || ((q[-1] | 32) >= 'a' && (q[-1] | 32) <= 'z')))) sb(b, "%s", to[i]), q += strlen(from[i]), hit = 1;
         if (!hit) sb(b, "%c", *q++);
@@ -2626,14 +2639,18 @@ static void wg_vec_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, in
         sb(b, "%*s}\n", ind, "");
         return;
     }
-    const xn *l = &k->p.x[ld];
+    (void)ld;
+    int lds[WGV_MAX];
+    const int nl = wg_vec_loads(p, k, c, x, lds);
+    if (nl > 1) nwc_wgvec_multi++;
+    const xn *l = &k->p.x[lds[0]];
     const jslot *q = &p->slot[l->a];
-    const int dt = (int)q->dt, s = l->a, root = x ? k->ga : k->gbx, vb = x ? 0 : 5;
-    const long long cl = (long long)q->cl, so = (long long)nwc_slot_so(q), bw = nwc_slot_bw(q);
+    const int dt = (int)q->dt, root = x ? k->ga : k->gbx, vb = x ? 0 : 5;
+    const long long cl = (long long)q->cl;
     const int64_t *D = x ? c->X : c->O;
     const long long C = (long long)(x ? c->Ci : c->Co);
-    char tok[96];
-    nwc_cu_load_text(tok, sizeof tok, p, s, l->b);
+    char tok[WGV_MAX][96], rep[WGV_MAX][96];
+    for (int i = 0; i < nl; i++) nwc_cu_load_text(tok[i], sizeof tok[i], p, k->p.x[lds[i]].a, k->p.x[lds[i]].b);
     sb(b, "%*s{\n", ind, "");
     ind += 4;
     if (x) {
@@ -2659,26 +2676,32 @@ static void wg_vec_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, in
     sb(b, "%*sconst int64_t rb = ((n * %lldll + ca) * %lld + cb) * %lld, i0 = (rb + cx0) * %lld + cc, i1 = (rb + cx1) * %lld + cc;\n", ind, "",
        (long long)D[0], (long long)D[1], (long long)D[2], cl, cl);
     /* the codes and the scale at each position */
-    for (int h = 0; h < 2; h++) {
-        if (dt == ST_BF16) sb(b, "%*sconst uint4 u%d = __ldg((const uint4 *)(b%d + i%d));\n", ind, "", h, s, h);
-        else if (dt == ST_MX8)
-            sb(b, "%*sconst uint2 u%d = __ldg((const uint2 *)(b%d + i%d));\n%*sconst float m%d = nwc_mx_scale(b%d[%lldll + i%d / %lld]);\n", ind, "", h, s, h, ind,
-               "", h, s, so, h, bw);
-        else
-            sb(b, "%*sconst uint32_t u%d = __ldg((const uint32_t *)(b%d + i%d / 2));\n%*sconst float m%d = nwc_mx_scale(b%d[%lldll + i%d / %lld]);\n", ind, "",
-               h, s, h, ind, "", h, s, so, h, bw);
-    }
+    for (int i = 0; i < nl; i++)   /* (load i at position h: u<2i + h>, m<2i + h>) */
+        for (int h = 0; h < 2; h++) {
+            const jslot *qi = &p->slot[k->p.x[lds[i]].a];
+            const int s = k->p.x[lds[i]].a, u = 2 * i + h;
+            const long long so = (long long)nwc_slot_so(qi), bw = nwc_slot_bw(qi);
+            if (dt == ST_BF16) sb(b, "%*sconst uint4 u%d = __ldg((const uint4 *)(b%d + i%d));\n", ind, "", u, s, h);
+            else if (dt == ST_MX8)
+                sb(b, "%*sconst uint2 u%d = __ldg((const uint2 *)(b%d + i%d));\n%*sconst float m%d = nwc_mx_scale(b%d[%lldll + i%d / %lld]);\n", ind, "", u, s, h,
+                   ind, "", u, s, so, h, bw);
+            else
+                sb(b, "%*sconst uint32_t u%d = __ldg((const uint32_t *)(b%d + i%d / 2));\n%*sconst float m%d = nwc_mx_scale(b%d[%lldll + i%d / %lld]);\n", ind,
+                   "", u, s, h, ind, "", u, s, so, h, bw);
+        }
     for (int ch = 0; ch < 8; ch++) {
         sb(b, "%*s{\n", ind, "");
         sb(b, "%*s    const int64_t v%d = n, v%d = cc + %d < %lld ? cc + %d : %lld, v%d = ca, v%d = cb;\n", ind, "", vb, vb + 1, ch, C, ch, C - 1, vb + 2, vb + 3);
         sb(b, "%*s    float lo = 0.0f, hi = 0.0f;\n", ind, "");
         for (int h = 0; h < 2; h++) {
-            char rep[96];
-            if (dt == ST_BF16) snprintf(rep, sizeof rep, "__uint_as_float(u%d.%c %s)", h, "xyzw"[ch / 2], ch % 2 ? "& 0xffff0000u" : "<< 16");
-            else if (dt == ST_MX8) snprintf(rep, sizeof rep, "(nwc_dec_e4m3(u%d.%c >> %d & 255u) * m%d)", h, ch < 4 ? 'x' : 'y', 8 * (ch % 4), h);
-            else snprintf(rep, sizeof rep, "(nwc_e2m1_dec(u%d >> %d & 15u) * m%d)", h, 4 * ch, h);
+            for (int i = 0; i < nl; i++) {
+                const int u = 2 * i + h;
+                if (dt == ST_BF16) snprintf(rep[i], sizeof rep[i], "__uint_as_float(u%d.%c %s)", u, "xyzw"[ch / 2], ch % 2 ? "& 0xffff0000u" : "<< 16");
+                else if (dt == ST_MX8) snprintf(rep[i], sizeof rep[i], "(nwc_dec_e4m3(u%d.%c >> %d & 255u) * m%d)", u, ch < 4 ? 'x' : 'y', 8 * (ch % 4), u);
+                else snprintf(rep[i], sizeof rep[i], "(nwc_e2m1_dec(u%d >> %d & 15u) * m%d)", u, 4 * ch, u);
+            }
             sb(b, "%*s    {\n%*s        const int64_t v%d = cx%d;\n", ind, "", ind, "", vb + 4, h);
-            value_sub_fast(b, k, root, h ? "hi" : "lo", ind + 8, tok, rep);
+            value_sub_fast(b, k, root, h ? "hi" : "lo", ind + 8, nl, tok, rep);
             sb(b, "%*s    }\n", ind, "");
         }
         sb(b, "%*s    w%d_%d.%c = dc_pk(ok0 && c0 + %d < %lld ? lo : 0.0f, ok1 && c0 + %d < %lld ? hi : 0.0f);\n%*s}\n", ind, "", j, ch / 4, "xyzw"[ch % 4], ch, C, ch, C, ind, "");
