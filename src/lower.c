@@ -4400,6 +4400,15 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         for (int i = 0; on && i < n; i++) {
             nt_node *t = L.g.list[i];
             if (!is_qst(t) || t->a[3] != 2 || t->rank != 5 || (t->a[0] != NT_FMT_MX8 && t->a[0] != NT_FMT_MX4)) continue;
+            /* (a heavy one - an up2 upsample's 8 reads a value, concatenated with a skip: full WSM's 192^3 decoder convs staged it
+               at x8.4 and x6.4 of their floors, 48 ms a window on an RTX 5060 Ti - stored once instead, its convs reading e4m3.
+               NWC_SQ_HEAVY=0: staged) */
+            static int sqh = -1;
+            if (sqh < 0) sqh = !(getenv("NWC_SQ_HEAVY") && !strcmp(getenv("NWC_SQ_HEAVY"), "0"));
+            if (sqh && heavy_operand(t->in[0])) {
+                mat[i] = 1, mat_why(&L, i, "a staged rounding of a heavy operand (stored once, not staged by each conv)");
+                continue;
+            }
             int ok = 1, nu = 0, nb = 0, bud = 256;
             const nt_node *one = nullptr;
             ok &= big_reads(t->in[0], nwc_numel(t), &one, &nb, &bud) && nb == 1;
