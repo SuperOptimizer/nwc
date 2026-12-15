@@ -1604,6 +1604,11 @@ static int train(int argc, char **argv)
        56), and 200 steps on sslb-v0 the same losses as f32 storage (job 74: per-step totals within 0.001 of ~24, every term's
        20-step means equal to 4 places) */
     setenv("NWC_ACT", "bf16", 0);
+    /* the large temporaries stored bf16 too (NWC_STORE_BF16=100: buffers of 100 MB or more whose readers all decode them;
+       NWC_STORE_BF16_CONV=0: not a direct conv's output; either set: as given): megadv M3 crops on a 16 GB 5060 Ti -6.5 to -7.8 %
+       a step (4022 ms against 4300; 4114 against 4462 with conv fp8), reconstruction over steps 400-500 +0.00 / +0.02 % against
+       bf16 on the same seed (coord jobs 421, 434) */
+    if (!getenv("NWC_STORE_BF16")) setenv("NWC_STORE_BF16", "100", 1), setenv("NWC_STORE_BF16_CONV", "0", 0);
     /* MEGADV_CROPS=2 (ssl()'s, a1c5's wf/mem): each micro-batch as two programs, the student on one global view each (and half
        the locals), the teacher once (view 0's), their gradients summed: the same step, its peak about half (megadv M3 on a 16 GB
        5060 Ti). Batch 1 on one device; not with MEGADV_OPT_APART */
