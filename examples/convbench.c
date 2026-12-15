@@ -78,17 +78,19 @@ static int decoder(int P, int C)
    a ReLU: stored bf16 under NWC_ACT, as a net's). Under NWC_PROFILE=1 the dconv-wgrad kernel is the one */
 static int down(int P, int Ci, int Co)
 {
-    const int pad[3] = {1, 1, 1}, st[3] = {2, 2, 2}, O = (P + 1) / 2;
-    const int64_t xs[5] = {1, Ci, P, P, P}, us[5] = {1, Co, O, O, O}, ws[5] = {Co, Ci, 3, 3, 3};
+    const int pad[3] = {1, 1, 1}, st[3] = {2, 2, 2}, O = (P + 1) / 2, N = getenv("CONVBENCH_N") ? atoi(getenv("CONVBENCH_N")) : 1;   /* (the batch) */
+    const int64_t xs[5] = {N, Ci, P, P, P}, us[5] = {N, Co, O, O, O}, ws[5] = {Co, Ci, 3, 3, 3};
     nt X = nt_param("x", 5, xs), W = nt_param("w", 5, ws), U = nt_param("u", 5, us), R = nt_param("r", 5, ws);
+    const int fwd = getenv("CONVBENCH_DOWN") && !strcmp(getenv("CONVBENCH_DOWN"), "fwd");
+    nt Y = fwd ? nt_param("y", 5, (int64_t[]){N, Co, O, O, O}) : nullptr;
     nt_init_uniform(X, -1, 1, 1), nt_init_uniform(W, -0.1, 0.1, 2), nt_init_uniform(U, -1, 1, 3);
     double best = 1e9;
     for (int it = 0; it < 12; it++) {
         const double t0 = now();
         nt_step_begin();
         nt g, y = nt_conv(nt_relu(X), W, st, pad, nullptr, 1);
-        nt_grad(nt_sum_all(nt_mul(y, U)), 1, &W, &g);
-        nt_assign(R, g);
+        if (fwd) nt_assign(Y, nt_relu(y));   /* (CONVBENCH_DOWN=fwd: the forward alone, its output through a ReLU) */
+        else nt_grad(nt_sum_all(nt_mul(y, U)), 1, &W, &g), nt_assign(R, g);
         nt_step_end();
         const double t = (now() - t0) * 1e3;
         if (it >= 2 && t < best) best = t;
