@@ -2522,6 +2522,44 @@ void nwc_dev_calib_reset(void) { calib_mhz = calib_gbs = 0; }   /* (tests: measu
 /* (the copy's buffers: 2 x 256 MB, halved while the device has no room down to 2 x 16 MB, then none - the bandwidth from the
    spec then, and nothing cached: a later run with room measures it. A fresh cache meeting a full device ran out of memory here
    mid-run, its 512 MB after the training arena: arena_alloc measures before the first arena now) */
+/* the host link's bandwidth for the planner's offloads (plan.c bw_pcie), bytes a second: 64 MB each way between pinned host
+   memory and the device, the slower direction, once a process, at most 12 GB/s; NWC_PCIE_GBS=x: x GB/s. It was a constant 12 GB/s: megadv M3 on a
+   rented 5060 Ti (PCIe x8 on that host) offloaded 2.3 GB a step it thought cost 0.2 s - 1 s a step slower than the plan without
+   them (5305 against 4318 ms, coord job 507) */
+double nwc_pcie_bw(void)
+{
+    static double bw;
+    const char *e = getenv("NWC_PCIE_GBS");   /* (read each call: plan_test pins it) */
+    if (e && atof(e) > 0) return atof(e) * 1e9;
+    if (bw > 0) return bw;
+    bw = 12e9;
+    if (nwc_backend() != BK_GPU) return bw;
+    const size_t n = (size_t)64 << 20;
+    void *h = nullptr, *d = nullptr;
+    cudaEvent_t ev[3];
+    if (cudaMallocHost(&h, n)) return bw;
+    if (cudaMalloc(&d, n)) { cudaFreeHost(h); return bw; }
+    memset(h, 0, n);
+    for (int i = 0; i < 3; i++) cudaEventCreate(&ev[i]);
+    float t[2] = {0, 0};
+    for (int r = 0; r < 2; r++) {   /* (the second round timed: the first maps the pages) */
+        cudaEventRecord(ev[0], 0);
+        cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, 0);
+        cudaEventRecord(ev[1], 0);
+        cudaMemcpyAsync(h, d, n, cudaMemcpyDeviceToHost, 0);
+        cudaEventRecord(ev[2], 0);
+        cudaEventSynchronize(ev[2]);
+        cudaEventElapsedTime(&t[0], ev[0], ev[1]), cudaEventElapsedTime(&t[1], ev[1], ev[2]);
+    }
+    const double ms = t[0] > t[1] ? t[0] : t[1];
+    if (ms > 0 && (double)n / (ms * 1e-3) < bw) bw = (double)n / (ms * 1e-3);   /* (at most the 12 GB/s it was: a faster link's shorter
+                                                                                   holds packed plan_budget's overlap plan above its budget) */
+    for (int i = 0; i < 3; i++) cudaEventDestroy(ev[i]);
+    cudaFree(d), cudaFreeHost(h);
+    if (getenv("NWC_PLAN_VERBOSE")) fprintf(stderr, "nwc plan: host link %.1f GB/s (offloads)\n", bw / 1e9);
+    return bw;
+}
+
 static void dev_measure(double *mhz, double *gbs)
 {
     double cm = calib_mhz, cb = calib_gbs;

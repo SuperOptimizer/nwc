@@ -1259,7 +1259,7 @@ void nwc_plan(jprog *p)
 {
     const int ns = p->nslot, nk = p->nk, gpu = p->backend == BK_GPU;
     nwc_plan_last_rp = nwc_plan_last_rpg = nwc_plan_last_written = 0;
-    pctx c = {.p = p, .ns = ns, .nk = nk, .bw_pcie = 12e9};
+    pctx c = {.p = p, .ns = ns, .nk = nk, .bw_pcie = gpu ? nwc_pcie_bw() : 12e9};
     c.inarena = calloc((size_t)ns + 1, 1), c.pinned = calloc((size_t)ns + 1, 1), c.cand = calloc((size_t)ns + 1, 1);
     c.bytes = calloc((size_t)ns + 1, sizeof *c.bytes), c.writer = malloc(((size_t)ns + 1) * sizeof *c.writer);
     c.use = calloc((size_t)ns + 1, sizeof *c.use), c.nuse = calloc((size_t)ns + 1, sizeof *c.nuse);
@@ -1401,6 +1401,7 @@ void nwc_plan(jprog *p)
     const int choose = !(ce && !strcmp(ce, "0")), allow_re0 = allow_re, allow_off0 = allow_off;
     /* (the mixes at once, a thread each: the full winding net at 192^3 on 16 GB planned 7 s one mix, 22 s four in turn, 11 -
        13 s mix 0 then the others at once) */
+    enum { CMP_PASSES = 6 };
     int npass = 0;
     nwc_plan_last_cmpexact = 0;
 replan:;
@@ -1454,6 +1455,7 @@ replan:;
        comparing for equality (an argmax's gradient: x == max). megadv train at gside 64 (MEGADV_CROPS=2, NWC_VRAM=6500M, CPU):
        attention's qkv compressed, its rotary maps recomputed from the bf16 copy for the backward, the scores no longer matching
        the kept row maxima - NaN gradients in step 1, the loss NaN from step 2 (the same at 192^3 on a 5060 Ti) */
+    int nbad = 0, nox = 0;   /* (this pass's; offloaded instead) */
     for (int s = 0; s < ns; s++) {
         if (v[s].mode != PM_CMP) continue;
         int bad = 0;
@@ -1468,20 +1470,23 @@ replan:;
                 bad = x->k == X_BIN && x->op == B_EQ && k->p.x[x->a].ty == TY_F && k->p.x[x->a].k != X_CF && k->p.x[x->b].k != X_CF;
             }
         }
-        if (bad && !npass) {   /* (planned again without it: the chooser's other remedies, not a PCIe round trip) */
+        /* (planned again without it: the chooser's other remedies, not a PCIe round trip. Each pass's plan may compress other
+           such buffers: a second pass's offloaded 70 of NWC_MEM_COMPRESS=fp8's 86 in megadv M3 crops, 1 s a step on a 4.4 GB/s
+           link (coord job 513); so up to CMP_PASSES passes, then offloaded) */
+        if (bad && npass < CMP_PASSES) {
             if (!c.nocmp) c.nocmp = calloc((size_t)ns + 1, 1);
-            c.nocmp[s] = 1, nwc_plan_last_cmpexact++;
-        } else if (bad) v[s].mode = PM_OFF, ncmp--, noff++, nwc_plan_last_cmpexact++;
+            c.nocmp[s] = 1, nwc_plan_last_cmpexact++, nbad++;
+        } else if (bad) v[s].mode = PM_OFF, ncmp--, noff++, nwc_plan_last_cmpexact++, nox++;
     }
-    if (nwc_plan_last_cmpexact && !npass++) {
+    if (nbad && npass++ < CMP_PASSES) {
         if (getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0"))
             fprintf(stderr, "nwc plan: %d compressed buffers read by a recomputation or an equality: planned again without compressing them\n", nwc_plan_last_cmpexact);
         memcpy(v, v0, (size_t)ns * sizeof *v);
         nre = noff = ncmp = nit = nwin = 0, extra = 0;
         goto replan;
     }
-    if (nwc_plan_last_cmpexact && getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0"))
-        fprintf(stderr, "nwc plan: %d compressed buffers offloaded instead (read by a recomputation or an equality)\n", nwc_plan_last_cmpexact);
+    if (nox && getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0"))
+        fprintf(stderr, "nwc plan: %d compressed buffers offloaded instead (read by a recomputation or an equality)\n", nox);
     nwc_plan_last_bd = nwc_plan_last_rsplit = 0;
     for (int s = 0; s < ns; s++) {
         const kern *w = &p->k[c.writer[s]];

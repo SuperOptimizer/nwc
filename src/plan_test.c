@@ -67,6 +67,10 @@ static int budget_run(void)
        shrinks, more than these small budgets leave; the atomic form here, the environment restored after the test) */
     setenv("NWC_WG_ATOMIC", "1", 1);
     if (env_backend() == BK_REF) return NWC_SKIP;
+    /* (the overlap plan's prefetch distance follows the host link's speed, measured on the GPU: pinned to the 12 GB/s the
+       budgets below were set for, as a pod's slower link holds more buffers back on the device) */
+    const int pin = !getenv("NWC_PCIE_GBS");
+    if (pin) setenv("NWC_PCIE_GBS", "12", 1);
     for (int i = 0; i < NL; i++) {
         char nm[3][16];
         snprintf(nm[0], 16, "w%d", i), snprintf(nm[1], 16, "g%d", i), snprintf(nm[2], 16, "b%d", i);
@@ -114,6 +118,7 @@ static int budget_run(void)
                    (md == 3 && (!m.compress || m.offload || m.recompute)) || !(m.recompute + m.offload + m.compress);
     }
     unsetenv("NWC_PLAN"), unsetenv("NWC_MEM_OVERLAP"), unsetenv("NWC_MEM_COMPRESS");
+    if (pin) unsetenv("NWC_PCIE_GBS");
     nt_set_vram(-1);
     nwc_jit_reset();
     for (int i = 0; i < 3 * NL; i++) free(ref[i]), free(got[i]);

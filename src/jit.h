@@ -473,6 +473,7 @@ void nwc_plan_xfer(jprog *, int i, void **B, void *stream);   /* the transfers b
 void nwc_plan_xfer_on(jprog *, int i, void **B, void *stream, jxstate *);   /* (dp.c: a replica's, its own state) */
 void nwc_plan_xstate_free(const jprog *, jxstate *);
 void nwc_plan_free(jprog *);
+double nwc_pcie_bw(void);          /* the host link, bytes a second (measured once: jit.c) */
 int64_t nwc_vram_budget(void);      /* the planner's: the one set, else on the GPU from its free memory */
 int64_t nwc_vram_set_bytes(void);   /* the one set (nt_set_vram, NWC_VRAM), 0 none */
 int64_t nwc_persist_bytes(void);
