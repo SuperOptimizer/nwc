@@ -271,12 +271,12 @@ static int test_store_bf16(void)
         nt X = nt_input(NT_F32, 5, xs, in[0]), R = nt_input(NT_F32, 5, ys, in[3]);
         nt c1 = nt_conv(X, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1);
         nt hh = nt_relu(nt_add(nt_mul(c1, c1), nt_adds(c1, 0.1)));   /* (elementwise temporaries, a conv's operand) */
-        nt y = nt_conv(hh, W2, nullptr, (int[]){1, 1, 1}, nullptr, 1);
+        nt y = nt_add(nt_conv(hh, W2, nullptr, (int[]){1, 1, 1}, nullptr, 1), hh);   /* (a residual: maps the convs' epilogues compute, forward and data gradient) */
         nt yt = nt_reshape(nt_permute(nt_mul(y, nt_adds(y, 1.0)), (int[]){0, 2, 3, 4, 1}), 2, (int64_t[]){N * V, C2});   /* (a GEMM's operand through views) */
         nt z = nt_matmul(yt, M), g[4];
         nt_grad(nt_add(nt_sum_all(nt_mul(y, R)), nt_sum_all(nt_mul(z, z))), 4, (nt[]){W1, W2, X, M}, g);
         const int64_t ny = nt_numel(y), n1 = nt_numel(W1), n2 = nt_numel(W2), nx = nt_numel(X);
-        nt_out(y, o[on]), nt_out(g[0], o[on] + ny), nt_out(g[1], o[on] + ny + n1), nt_out(g[2], o[on] + ny + n1 + n2), nt_out(g[3], o[on] + ny + n1 + n2 + nx);
+        nt_out(nt_muls(y, 1.0), o[on]), nt_out(g[0], o[on] + ny), nt_out(g[1], o[on] + ny + n1), nt_out(g[2], o[on] + ny + n1 + n2), nt_out(g[3], o[on] + ny + n1 + n2 + nx);
         nt_step_end();
         if (on) nst = nwc_store_bf16_last;
         nt_free_all();
@@ -286,7 +286,7 @@ static int test_store_bf16(void)
     nwc_set_backend(BK_CPU);
     double mx = 0, e = 0;
     for (int64_t i = 0; i < tot; i++) mx = fmax(mx, fabs(o[0][i])), e = fmax(e, fabs((double)o[1][i] - o[0][i]));
-    const int ok = nst >= 3 && e <= 3e-2 * mx;
+    const int ok = nst >= 7 && e <= 3e-2 * mx;   /* (the residual's map its conv's epilogue computes among them) */
     printf("  store bf16: %d temporaries stored bf16, max error / scale %.1e %s\n", nst, e / mx, ok ? "ok" : "FAIL");
     bad |= !ok;
     for (int t = 0; t < 5; t++) free(in[t]);

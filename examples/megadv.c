@@ -1326,6 +1326,13 @@ static int read_feed(const uint8_t *r0, sslb *b, const sslc *c, int64_t i0, uint
 }
 static int cmpstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 static int list_feed(const char *dir, char ***out);
+static void mb_name(char *b, size_t n, const char *fp)   /* MEGADV_VERBOSE=2: the micro-batch's files, by name (no dir, no .bin.zst) */
+{
+    const char *q = strrchr(fp, '/');
+    q = q ? q + 1 : fp;
+    const size_t l = strlen(b), ql = strlen(q) > 8 ? strlen(q) - 8 : strlen(q);
+    if (l + ql + 2 < n) snprintf(b + l, n - l, "%s%.*s", l ? "," : "", (int)ql, q);
+}
 /* the feed read ahead (MEGADV_PREFETCH=0: not): a thread decodes the files in the order the step loop takes them - with --cycle
    the list's, else the live feed's oldest file not yet read ahead, as the loop took them - up to cap files ahead,
    while the GPU runs the step. The loop takes them in that order (deterministic); a live file is unlinked once taken, as before.
@@ -1737,7 +1744,9 @@ static int train(int argc, char **argv)
         double ls[6] = {0}, ts[2] = {0};
         nt_mem_info mi = {0};
         int64_t k = 0;
+        const int mbon = getenv("MEGADV_VERBOSE") && atoi(getenv("MEGADV_VERBOSE")) >= 2;   /* (2: each micro-batch's losses and file) */
         for (; k < K; k++) {
+            char mbf[256] = "";
             for (int64_t f = 0; feed && f < Bt / Bf && !TERM; f++) {   /* (Bt / Bf files a micro-batch: the feed's batch need not be the run's) */
                 char fp[1024];
                 if (PF.on) {   /* (read ahead: the thread's next file) */
@@ -1746,6 +1755,7 @@ static int train(int argc, char **argv)
                     if (!pf_take(st, &r, &pp, &TERM)) break;
                     snprintf(fp, sizeof fp, "%s", pp), free(pp);
                     if (read_feed(r, &d, &c, f * Bf, xres)) { st_line("error", "\"step\": %lld, \"msg\": \"bad batch %s\"", (long long)st, fp); return 1; }
+                    if (mbon) mb_name(mbf, sizeof mbf, fp);
                     continue;
                 }
                 if (cycle) snprintf(fp, sizeof fp, "%s/%s", feed, fl[(int64_t)(((uint64_t)((st * K + k) * (Bt / Bf) + f) + seed() * 7919) % (uint64_t)nf)]);
@@ -1762,6 +1772,7 @@ static int train(int argc, char **argv)
                     free(v);
                 }
                 if (read_feed(feed_load(fp), &d, &c, f * Bf, xres)) { st_line("error", "\"step\": %lld, \"msg\": \"bad batch %s\"", (long long)st, fp); return 1; }
+                if (mbon) mb_name(mbf, sizeof mbf, fp);
                 if (!cycle) unlink(fp);
             }
             if (TERM) break;
@@ -1837,6 +1848,9 @@ static int train(int argc, char **argv)
                 nt_step_end();
             }
             if (!k) mi = nt_mem_last();   /* (the micro-batch's program: the one that matters) */
+            if (mbon)   /* (a step's losses are its micro-batches' mean: a spike traced to the batch file, and the feed's log to its source) */
+                fprintf(stderr, "mb %lld.%lld loss %.4f dino %.4f ibot %.4f koleo %.4f rec %.4f up %.4f %s\n", (long long)st + 1, (long long)k, lv[0], lv[1], lv[2], lv[3],
+                        lv[4], lv[5], mbf[0] ? mbf : "-");
             for (int j = 0; j < 6; j++) ls[j] += lv[j] / (double)K;
             for (int j = 0; j < 2; j++) ts[j] += te[j] / (double)K;
             if (l.dent) for (int64_t j = 0; j < KD; j++) if (dmv[j] > 0) dls[j] = st;
