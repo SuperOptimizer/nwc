@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <cuda_runtime.h>
 #include "jit.h"
 #include "../third_party/ultra/fp.h"
@@ -247,6 +248,61 @@ static int test_conv_wgvec(void)
     return !(e < 1e-3) || nm < 1;
 }
 NWC_TEST_F(conv_wgvec, NWC_T_PLAIN);   /* (it sets NWC_GEMM / NWC_ACT itself) */
+/* conv, group norm, ReLU and residual blocks trained with every activation e4m3 (mega's fp8 line, NWC_PREC_SET "* 8.8.8") and
+   with bf16 output stores on top (NWC_STORE_BF16, as mega ft runs): the gradients near each other. (The epilogue storing both
+   a bf16 output and a further e4m3 copy of its map - conv_cu.c fwd_store_q twice, which redeclared cw and took the bf16 store's
+   expression again - came from wsmb's 192^3 up-res data gradients; this graph exercises the two stores' paths, not that one) */
+static void q2_run(float *out, int64_t nw)
+{
+    enum { C = 16, D = 12 };
+    static float x[C * D * D * D], r[C * D * D * D];
+    for (int i = 0; i < C * D * D * D; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011), r[i] = (float)cos(i * 0.13);
+    nt W[2], G[2], B[2];
+    for (int i = 0; i < 2; i++) {
+        char nm[4] = {'v', (char)('0' + i), 0};
+        W[i] = nt_param(nm, 5, (int64_t[]){C, C, 3, 3, 3}), nt_init_he(W[i], C * 27, 3 + i);
+        nm[0] = 'g', G[i] = nt_param(nm, 1, (int64_t[]){C}), nt_init_uniform(G[i], 0.8, 1.2, 5 + i);
+        nm[0] = 'b', B[i] = nt_param(nm, 1, (int64_t[]){C}), nt_init_uniform(B[i], -0.1, 0.1, 7 + i);
+    }
+    const int pad[3] = {1, 1, 1};
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){1, C, D, D, D}, x), R = nt_input(NT_F32, 5, (int64_t[]){1, C, D, D, D}, r);
+    nt y = X;
+    for (int i = 0; i < 2; i++)   /* (conv, group norm (affine), ReLU, a residual: the data gradient's epilogue map has a stored fp8 copy) */
+        y = nt_add(nt_relu(nt_group_norm(nt_conv(y, W[i], nullptr, pad, nullptr, 1), 4, G[i], B[i], 1e-5)), y);
+    nt g[2];
+    nt_grad(nt_sum_all(nt_mul(y, R)), 2, W, g);
+    nt_out(g[0], out), nt_out(g[1], out + nw);
+    nt_step_end();
+    nt_free_all();
+}
+static int test_conv_q2bf16(void)
+{
+    if (!have_gpu()) return unsetenv("NWC_DCONV_ANY"), printf("  no GPU\n"), NWC_SKIP;
+    enum { NW = 16 * 16 * 27 };
+    static float a[2 * NW], b[2 * NW];
+    nwc_set_backend(BK_GPU);
+    char sf[] = "/tmp/nwc-q2-XXXXXX";   /* (every activation e4m3: mega's fp8 training line) */
+    const int fd = mkstemp(sf);
+    if (fd < 0 || write(fd, "* 8.8.8\n", 8) != 8) return printf("  FAIL: temp file\n"), 1;
+    close(fd);
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1);
+    nwc_jit_reset();
+    q2_run(a, NW);
+    setenv("NWC_STORE_BF16", "0.000001", 1);
+    nwc_jit_reset();
+    q2_run(b, NW);
+    nwc_jit_reset();
+    unlink(sf);
+    unsetenv("NWC_GEMM"), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_STORE_BF16"), unsetenv("NWC_DCONV_ANY");
+    nwc_set_backend(BK_CPU);
+    double e = 0, mx = 0;
+    for (int i = 0; i < 2 * NW; i++) mx = fmax(mx, fabs(a[i]));
+    for (int i = 0; i < 2 * NW; i++) e = fmax(e, fabs(a[i] - b[i]) / mx);
+    printf("  max rel diff with NWC_STORE_BF16 %.1e\n", e);
+    return !(e < 5e-2);
+}
+NWC_TEST_F(conv_q2bf16, NWC_T_PLAIN);   /* (it sets NWC_GEMM / NWC_ACT itself) */
 /* Winograd F(2,3) (conv_cu.c emit_fwd_wino): the forward conv and data gradient of 3^3 convs against the reference as
    conv_direct, at bf16's tolerance (U and V rounded to bf16), under each of its variants (NWC_DCV, [8] = 2) */
 static int test_conv_wino(void)
