@@ -102,6 +102,8 @@ typedef struct {
     int wgq;                     /* the weight gradient on kind::mxf4 (kern dmx 2 on a weight gradient: emit_wgq_*) */
     int64_t NP, nu, nys, nzs, ys;   /* ... K-units (64 voxels e2m1, 32 e4m3) a row; the conv's units, along y, z; rows a unit */
     int t5;                      /* bf16 on tcgen05 (sm_100a / sm_103a; emit_fwd_t5, emit_pack_t5) */
+    int tk;                      /* bf16 forward, 1 input channel (a stem; a 1-channel head's data gradient): the taps are the mma's K
+                                    (2 steps of 16 for up to 32 taps, the weights in registers) and not 16 padded channels a tap */
     int tp, TU;                  /* mx 2, input channels an odd number of 32-blocks: K 64 = a pair of taps x 32 channels (ultra's conv.cu),
                                     chunks of 32 channels, 16 bytes a position; TU the K units a chunk (tap pairs; else the taps) */
 } dplan;
@@ -330,6 +332,13 @@ static void plan(const kern *k, dplan *c)
         if (dv[2]) c->CK = dv[2];
         if (dv[5]) nw = dv[5];
         if (c->vs) c->WM = 1;   /* (fwd_vstats: a voxel's channels in one warp) */
+        /* taps in K: one input channel ran 16 padded channels a tap, 27 mma steps of 1/16 use (1 x 32 at 192^3 x4.2 its memory
+           floor). The packing kernel follows its conv's choice (kern wino 4, nwc_conv_pack). NWC_CONV_TK=0: not */
+        const char *tke = getenv("NWC_CONV_TK");
+        c->tk = k->kind == K_CONVW ? k->wino == 4
+                                   : !c->mx && !c->sp && !c->str && c->Ci == 1 && c->T > 1 && c->T <= 32 && !k->s2d && !k->dph[0] && !c->msk &&
+                                         !(tke && !strcmp(tke, "0"));
+        if (c->tk) c->ST = 1, c->CK = 16;   /* (its one chunk) */
         c->MT = c->BM / 16 / c->WM;
         c->WN = nw / c->WM;
         c->R = c->TZ * c->TY;
@@ -523,7 +532,7 @@ int nwc_conv_pack(const kern *k)
 {
     dplan c;
     plan(k, &c);
-    return c.wino ? 2 : c.t5 ? 3 : 1;
+    return c.wino ? 2 : c.t5 ? 3 : c.tk ? 4 : 1;
 }
 
 /* a direct conv weight gradient's chunks (blocks along the voxels whose sums add up): 0 for other kernels */
@@ -1186,6 +1195,26 @@ static void emit_pack(sbuf *b, const jprog *p, int ki, const dplan *c)
     const int KH = (int)c->K[1], KW = (int)c->K[2];
     header(b, p, ki, 256, 1);
     sb(b, "    for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += (int64_t)gridDim.x * 256) {\n", (long long)total);
+    if (c->tk) {   /* (taps in K: fragments [m tile][K step of 16 taps][lane][4], channel 0) */
+        sb(b, "        if (e >= %lldll) break;\n", (long long)(c->Cop / 16 * 2 * 128));
+        sb(b, "        const int r = (int)(e & 3), l = (int)(e >> 2 & 31);\n");
+        sb(b, "        const int64_t f = e >> 7, ks = f & 1, mt = f >> 1;\n");
+        sb(b, "        const int64_t co = mt * 16 + (l >> 2) + (r & 1) * 8, tk = ks * 16 + 2 * (l & 3) + (r >> 1) * 8;\n");
+        sb(b, "        float lo = 0.0f, hi = 0.0f;\n");
+        sb(b, "        if (co < %lld) {\n            const int64_t v0 = co, v1 = 0;\n", (long long)c->Co);
+        for (int h = 0; h < 2; h++) {
+            sb(b, "            if (tk + %d < %d) {\n", h, c->T);
+            sb(b, "                const int64_t tap = tk + %d, v2 = tap / %d, v3 = tap / %d %% %d, v4 = tap %% %d;\n", h, KH * KW, KW, KH, KW);
+            value(b, k, k->root, h ? "hi" : "lo", 16);
+            sb(b, "            }\n");
+        }
+        sb(b, "        }\n        b%d[e] = (int32_t)dc_pk(lo, hi);\n    }\n", k->out);
+        for (int i = 0; i < k->nst; i++)
+            sb(b, "    for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += (int64_t)gridDim.x * 256) b%d[e] = 0.f;\n",
+               (long long)p->slot[k->sts[i]].numel, k->sts[i]);
+        sb(b, "}\n");
+        return;
+    }
     if (c->bf) {
         const int64_t KC = c->Cip / 16;
         sb(b, "        const int r = (int)(e & 3), l = (int)(e >> 2 & 31);\n");
@@ -1922,6 +1951,35 @@ static void fwd_chunk(sbuf *b, const jprog *p, const kern *k, const dplan *c, in
         if (tail && gi == G - 1) sb(b, "%*s}\n", ind, "");
     }
 }
+/* tk: one input channel, the taps the mma's K. The staged halo as fst_all leaves it (channel 0 the low half of a position's
+   first word); B's K 2t, 2t + 1, 2t + 8, 2t + 9 (+ 16 the second step) at voxel g are the input at those taps, each lane's 8 taps'
+   offsets computed once (a tap past T: tap 0, its weight zero); A, every m tile's 2 steps, in registers */
+static void fwd_tk(sbuf *b, const jprog *p, const kern *k, const dplan *c)
+{
+    const int KH = (int)c->K[1], KW = (int)c->K[2];
+    sb(b, "    const uint4 *wt = (const uint4 *)b%d + (int64_t)(cb * %d + wm * %d) * 64 + l;\n", k->aux, c->BM / 16, c->MT);
+    for (int i = 0; i < c->MT; i++) sb(b, "    const uint4 a%d_0 = __ldg(wt + %d), a%d_1 = __ldg(wt + %d);\n", i, i * 64, i, i * 64 + 32);
+    sb(b, "    const uint16_t *xh = (const uint16_t *)xs + ((rz * %d + ry) * %d + g) * %d;\n", c->PY, c->PX, c->SW * 2);
+    for (int q = 0; q < 8; q++) {
+        char kk[32];
+        snprintf(kk, sizeof kk, "(%d + 2 * t + %d)", (q >> 2) * 16 + (q >> 1 & 1) * 8, q & 1);
+        sb(b, "    const int o%d = %s < %d ? (((%s / %d) * %d + %s / %d %% %d) * %d + %s %% %d) * %d : 0;\n", q, kk, c->T, kk, KH * KW, c->PY, kk,
+           KW, KH, c->PX, kk, KW, c->SW * 2);
+    }
+    sb(b, "    if (act) {\n        const int c0 = 0;\n        (void)c0;\n");
+    fst_all(b, p, k, c, "c0", "xs", 8);
+    sb(b, "        __syncthreads();\n");
+    for (int j = 0; j < c->NT; j++) {
+        const int jo = j * c->PX * c->SW * 2;
+        sb(b, "        {\n");
+        for (int s2 = 0; s2 < 2; s2++)
+            sb(b, "            const uint32_t b%d_0 = (uint32_t)xh[o%d + %d] | (uint32_t)xh[o%d + %d] << 16, b%d_1 = (uint32_t)xh[o%d + %d] | (uint32_t)xh[o%d + %d] << 16;\n",
+               s2, 4 * s2, jo, 4 * s2 + 1, jo, s2, 4 * s2 + 2, jo, 4 * s2 + 3, jo);
+        for (int i = 0; i < c->MT; i++) sb(b, "            DC_MMA(d%d_%d, a%d_0, b0_0, b0_1); DC_MMA(d%d_%d, a%d_1, b1_0, b1_1);\n", i, j, i, i, j, i);
+        sb(b, "        }\n");
+    }
+    sb(b, "    }\n");
+}
 static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
 {
     const kern *k = &p->k[ki];
@@ -1947,6 +2005,11 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
            (long long)(c->Cop / 16 * c->T * KC * 128), c->BM / 16, c->MT, (long long)(c->T * KC));
     for (int i = 0; i < c->MT; i++)
         for (int j = 0; j < c->NT; j++) sb(b, "    float d%d_%d_0 = 0.f, d%d_%d_1 = 0.f, d%d_%d_2 = 0.f, d%d_%d_3 = 0.f;\n", i, j, i, j, i, j, i, j);
+    if (c->tk) {
+        fwd_tk(b, p, k, c);
+        fwd_epilogue(b, p, k, c, c->WM, 0);
+        return;
+    }
     sb(b, "    if (act) {\n");
     if (c->ST == 2) fst_all(b, p, k, c, "0", "xs", 4);
     sb(b, "    for (int c0 = 0, it = 0; c0 < %lld; c0 += %d, it++) {\n", (long long)c->Cip, c->CK);
@@ -3886,8 +3949,9 @@ int nwc_conv_params(const kern *k, int vals[NWC_DV][8])
     memset(vals, 0, sizeof(int[NWC_DV][8]));
     if (k->kind != K_CONV || c.wgq) return 0;
     /* forward bf16: the direct conv's values and Winograd's ([8] 1 direct, 2 Winograd; under Winograd [0] TZ 2 / 4, [2] CK
-       16 / 32, [5] warps, [6] BM, [1] warps along m, [4] blocks an SM, [7] the staging batch) */
-    static const int fb[NWC_DV][8] = {{2, 4, 8}, {1, 2, 4}, {16, 32, 64}, {1, 2}, {1, 2}, {4, 8}, {16, 32, 48, 64}, {2, 4, 8, 16}, {1, 2}};
+       16 / 32, [5] warps, [6] BM, [1] warps along m, [4] blocks an SM, [7] the staging batch; TZ 1: a strided conv's halo,
+       which the tuner missed without it - megadv's 32 -> 64 at 192^3 n1 picked 4.09 ms where 1 plane is 3.15) */
+    static const int fb[NWC_DV][8] = {{1, 2, 4, 8}, {1, 2, 4}, {16, 32, 64}, {1, 2}, {1, 2}, {4, 8}, {16, 32, 48, 64}, {2, 4, 8, 16}, {1, 2}};
     static const int ff[NWC_DV][8] = {{0}, {0}, {4, 8, 16}, {0}, {1, 2}};
     static const int wb[NWC_DV][8] = {{1, 2, 4, 8}, {1, 2, 4}, {1, 2, 4}, {1, 2}, {1, 2, 3}, {1, 2, 4, 8}, {1, 2, 4}, {1, 2, 4, 8}};
     static const int wf[NWC_DV][8] = {{1, 2, 4}, {16, 32}, {16, 32}, {1, 2}, {1, 2}, {1, 2, 4, 8}, {0}, {1, 2, 4, 8}};

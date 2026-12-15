@@ -113,7 +113,7 @@ typedef struct {
                                          gradient: [chunk][weights], wpartn rows (its chunks at most; lower.c conv_partials) */
     int wpartn;
     int dv[NWC_DV];                   /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
-    int wino;                         /* CONVW: its conv's dv[8] (0 the default, 1 direct, 2 Winograd: the packed weights' layout);
+    int wino;                         /* CONVW: its conv's dv[8] (0 the default, 1 direct, 2 Winograd, 3 tcgen05, 4 taps in K: the packed weights' layout);
                                          CONV: 1 direct only (schedule SC_DIRECT) */
     int ar;                           /* MAP: a copy whose output the replicas all-reduce in place, their number (dp.c) */
     int64_t slo, sn;                  /* SCATTER, exact sums (part): the targets [slo, slo + sn) it adds (lower.c scatter_chunks; sn 0: all) */
