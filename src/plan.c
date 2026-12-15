@@ -1384,6 +1384,7 @@ void nwc_plan(jprog *p)
     /* (the mixes at once, a thread each: the full winding net at 192^3 on 16 GB planned 7 s one mix, 22 s four in turn, 11 -
        13 s mix 0 then the others at once) */
     int npass = 0;
+    nwc_plan_last_cmpexact = 0;
 replan:;
     int bat = -1, nat = 0;
     const size_t arena0 = arena;   /* (unplanned) */
@@ -1435,7 +1436,6 @@ replan:;
        comparing for equality (an argmax's gradient: x == max). megadv train at gside 64 (MEGADV_CROPS=2, NWC_VRAM=6500M, CPU):
        attention's qkv compressed, its rotary maps recomputed from the bf16 copy for the backward, the scores no longer matching
        the kept row maxima - NaN gradients in step 1, the loss NaN from step 2 (the same at 192^3 on a 5060 Ti) */
-    nwc_plan_last_cmpexact = 0;
     for (int s = 0; s < ns; s++) {
         if (v[s].mode != PM_CMP) continue;
         int bad = 0;

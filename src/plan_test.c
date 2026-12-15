@@ -624,3 +624,63 @@ static int test_plan_partials(void)
     return bad;
 }
 NWC_TEST_F(plan_partials, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* compression where the bits are needed: logits whose row maxima's gradient (x == max) reads them after a long gap, beside
+   tanh layers that fill the gap. Under NWC_PLAN=compress at a budget, the logits' bf16 copy matched no maximum: 0 / 0 in the
+   gradient (megadv train's DINO heads, NaN from step 2). The plan keeps such buffers uncompressed (nwc_plan_last_cmpexact) */
+enum { CXM = 256, CXD = 64, CXN = 2048, CXL = 6 };
+static void cmpx_run(int64_t budget, float *gw, float *loss, nt_mem_info *mi)
+{
+    static nt W, V[CXL];
+    static float x[CXM * CXD];
+    if (!W) {
+        W = nt_param("cx_w", 2, (int64_t[]){CXD, CXN}), nt_init_he(W, CXD, 71);
+        for (int i = 0; i < CXL; i++) {
+            char nm[16];
+            snprintf(nm, 16, "cx_v%d", i);
+            V[i] = nt_param(nm, 2, (int64_t[]){CXD, CXD}), nt_init_he(V[i], CXD, 80 + i);
+        }
+        for (int i = 0; i < CXM * CXD; i++) x[i] = (float)sin(i * 0.037) + 0.3f * (float)cos(i * 0.0017);
+    }
+    nwc_jit_reset();
+    nt_set_vram(budget ? budget + nwc_persist_bytes() : 0);
+    nt_step_begin();
+    nt xi = nt_input(NT_F32, 2, (int64_t[]){CXM, CXD}, x);
+    nt L = nt_matmul_f32(xi, W), m = nt_amax(L, 2, 1);
+    nt s = nt_sum(nt_exp(nt_sub(L, nt_expand(m, 2, (int64_t[]){CXM, CXN}))), 2, 1);
+    nt h = xi;
+    for (int i = 0; i < CXL; i++) h = nt_tanh(nt_matmul_f32(nt_mul(h, nt_expand(m, 2, (int64_t[]){CXM, CXD})), V[i]));
+    nt lo = nt_add(nt_add(nt_mean_all(nt_log(s)), nt_mean_all(m)), nt_mean_all(nt_square(h)));
+    nt ps[1 + CXL], gs[1 + CXL];
+    ps[0] = W;
+    for (int i = 0; i < CXL; i++) ps[1 + i] = V[i];
+    nt_grad(lo, 1 + CXL, ps, gs);
+    nt_out(lo, loss), nt_out(gs[0], gw);
+    nt_step_end();
+    *mi = nt_mem_last();
+    nt_set_vram(-1);
+}
+static int test_plan_cmp_exact(void)
+{
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    float *g0 = malloc((size_t)CXD * CXN * 4), *g1 = malloc((size_t)CXD * CXN * 4), l0, l1;
+    nt_mem_info m0, m1;
+    cmpx_run(0, g0, &l0, &m0);
+    setenv("NWC_PLAN", "compress", 1), setenv("NWC_MEM_COMPRESS", "bf16", 1);
+    int bad = 0, hit = 0;
+    for (int pct = 90; pct >= 60; pct -= 15) {
+        cmpx_run(m0.live * pct / 100, g1, &l1, &m1);
+        int fin = isfinite(l1);
+        for (int64_t i = 0; i < (int64_t)CXD * CXN; i++) fin &= isfinite(g1[i]);
+        const double e = fin ? maxrel(g0, g1, (int64_t)CXD * CXN) : INFINITY;
+        printf("  budget %d%%: %d compressed, %d kept for their bits; loss %.6f (%.6f), the logits' gradient max rel diff %.1e\n", pct, m1.compress,
+               nwc_plan_last_cmpexact, (double)l1, (double)l0, e);
+        bad |= !(e < 3e-2), hit += nwc_plan_last_cmpexact;
+    }
+    unsetenv("NWC_PLAN"), unsetenv("NWC_MEM_COMPRESS");
+    nwc_jit_reset();
+    free(g0), free(g1);
+    if (!hit) printf("  no compressed buffer kept for its bits FAIL\n");
+    return bad || !hit;
+}
+NWC_TEST_F(plan_cmp_exact, NWC_T_QUICK | NWC_T_PLAIN);
