@@ -4422,7 +4422,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             if (p->nk == nk0 + 1 && p->k[nk0].dw == 2) dw_partials(&L, nk0);
             for (int j = nk0, n1 = p->nk; j < n1; j++)
                 if (p->k[j].kind == K_CONV && p->k[j].dc[0]) conv_partials(&L, j);
-            if (nwc_perflint() || nwc_mem_report()) {
+            if (nwc_perflint() || nwc_mem_report() || getenv("NWC_PROFILE_OPS")) {   /* (the kernel's net op: lints, reports, NWC_PROFILE_OPS) */
                 char op[256];
                 const nt_node *on = L.ep[b] > 0 ? L.g.list[L.ep[b] - 1] : L.g.list[b];   /* (a conv's epilogue: the conv) */
                 if (on->op == OP_QUANT && on->in[0]->op >= OP_CONV && on->in[0]->op <= OP_CONV_BWD_WEIGHT) on = on->in[0];   /* (its stored format) */
