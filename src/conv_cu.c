@@ -1799,7 +1799,9 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c,
                        (long long)c->O[2], k->out, (long long)out_dx(p, k), i, j, 2 * h + 1);
                 sb(b, "        }\n    }\n");
             }
-    if (k->q2) fwd_store_q(b, p, k, c, k->q2 - 1, (int)p->slot[k->q2 - 1].dt, k->qo && k->qx ? k->q2x + 1 : 0, 1);
+    /* (after a rounded bf16 output with an expression (qo, qx: the accumulators hold that map's value) its own q2x; otherwise
+       as the output's store) */
+    if (k->q2) fwd_store_q(b, p, k, c, k->q2 - 1, (int)p->slot[k->q2 - 1].dt, k->qo && k->qx ? k->q2x + 1 : k->qx, k->qo && k->qx ? 1 : !k->qx);
     if (k->nst && !qx_tiled(p, k)) {
         st_bf = st_lane_f() && st_blkf(k) && c->BM <= c->nthr;
         stats_init(b, k, c);
