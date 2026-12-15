@@ -3086,6 +3086,31 @@ static int store_reader(const lw *L, const int *mat, const nt_node *t, int depth
     return ok && nu == L->g.users[t->lix - 1] && nu > 0;
 }
 
+/* NWC_STORE_BF16: why node i's buffer stays f32 (a short reason), or null: stored bf16 */
+static const char *store_skip(lw *Lp, const int *mat, nt_node *const *roots, int nr, int i, double mb, int wide, int sbc)
+{
+    lw L = *Lp;   /* (read only) */
+    const jprog *p = L.p;
+    nt_node *t = L.g.list[i];
+    const int s = L.slot[i];
+    const char *gm = getenv("NWC_GEMM");
+    /* (a direct conv's output, or the map its epilogue computes - find_epis, L.ep: a data gradient plus the skip path's,
+       ink ft's 7.2 GB f32 [1,32,384^3] at the peak - its stores rounded by the conv's epilogue: kern qo) */
+    const nt_node *y = L.ep[i] > 0 ? L.g.list[L.ep[i] - 1] : t;
+    const int cv = wide && sbc && gm && !strcmp(gm, "bf16") && dconv_fwd(&L, y) && !conv_fma(&L, y) && !y->smask && s >= 0 &&
+                   (!p->slot[s].cl || p->slot[s].cl >= t->shape[1]);
+    const int prod = (t->op >= OP_NEG && t->op <= OP_WHERE && !is_kernel_op(t)) || (wide && t->op == OP_MATMUL && !mm_tiny(t) && !t->a[0]) || cv;
+    if (s < 0 || is_leaf(t) || p->slot[s].kind != SB_TEMP || p->slot[s].dt != NT_F32 || t->dt != NT_F32) return "kind";
+    if (t->op == OP_QUANT || !prod) return "producer";
+    if ((p->slot[s].cl && !wide) || t->rank < (wide ? 2 : 4) || (double)nwc_numel(t) * 4 < mb) return "size";
+    if ((L.ep[i] && !(L.ep[i] > 0 && cv)) || L.absorb[i]) return "fused";
+    if (L.stat_of[i] >= 0 || L.vst_of[i] >= 0 || L.m2_of[i] >= 0 || L.qsum[i] >= 0) return "stats";
+    if ((L.gp && L.gp[i]) || (L.gs && L.gs[i]) || (L.bfm && L.bfm[i]) || (L.fq && L.fq[i]) || (L.sq && L.sq[i])) return "format";
+    for (int r = 0; r < nr; r++)
+        if (roots[r] == t) return "root";
+    return store_reader(&L, mat, t, 0, wide) ? nullptr : "readers";
+}
+
 /* NWC_KDUMP=1: each kernel, its output and the slots it reads (the node each holds, dtype, elements), to stderr */
 static void kdump_slot(const jprog *p, int s)
 {
@@ -4389,36 +4414,17 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         const double mb = sb ? atof(sb) * 1e6 : 0;
         const char *sc = getenv("NWC_STORE_BF16_CONV");
         const int wide = !(sw && !strcmp(sw, "0")), sbc = !(sc && !strcmp(sc, "0"));
-        for (int i = 0; mb > 0 && backend == BK_GPU && i < n; i++) {
-            nt_node *t = L.g.list[i];
-            const int s = L.slot[i];
-            const char *gm = getenv("NWC_GEMM");
-            /* (a direct conv's output, or the map its epilogue computes - find_epis, L.ep: a data gradient plus the skip path's,
-               ink ft's 7.2 GB f32 [1,32,384^3] at the peak - its stores rounded by the conv's epilogue: kern qo) */
-            const nt_node *y = L.ep[i] > 0 ? L.g.list[L.ep[i] - 1] : t;
-            const int cv = wide && sbc && gm && !strcmp(gm, "bf16") && dconv_fwd(&L, y) && !conv_fma(&L, y) && !y->smask && s >= 0 &&
-                           (!p->slot[s].cl || p->slot[s].cl >= t->shape[1]);
-            const int prod = (t->op >= OP_NEG && t->op <= OP_WHERE && !is_kernel_op(t)) || (wide && t->op == OP_MATMUL && !mm_tiny(t) && !t->a[0]) || cv;
-            if (s < 0 || is_leaf(t) || t->op == OP_QUANT || !prod || p->slot[s].kind != SB_TEMP || (p->slot[s].cl && !wide) || p->slot[s].dt != NT_F32 ||
-                t->dt != NT_F32 || t->rank < (wide ? 2 : 4) || (double)nwc_numel(t) * 4 < mb || (L.ep[i] && !(L.ep[i] > 0 && cv)) || L.absorb[i] || L.stat_of[i] >= 0 || L.vst_of[i] >= 0 ||
-                L.m2_of[i] >= 0 || L.qsum[i] >= 0 || (L.gp && L.gp[i]) || (L.gs && L.gs[i]) || (L.bfm && L.bfm[i]) || (L.fq && L.fq[i]) || (L.sq && L.sq[i]))
-                continue;
-            int ok = 1;
-            for (int r = 0; r < nr; r++) ok &= roots[r] != t;
-            if (ok && store_reader(&L, mat, t, 0, wide)) p->slot[s].dt = (nt_dtype)ST_BF16, nwc_store_bf16_last++;
-        }
+        for (int i = 0; mb > 0 && backend == BK_GPU && i < n; i++)
+            if (!store_skip(&L, mat, roots, nr, i, mb, wide, sbc)) p->slot[L.slot[i]].dt = (nt_dtype)ST_BF16, nwc_store_bf16_last++;
     }
     if (getenv("NWC_STORE_WHY") && backend == BK_GPU)   /* (the large f32 temporaries left and what reads them) */
         for (int i = 0; i < n; i++) {
             nt_node *t = L.g.list[i];
             const int s = L.slot[i];
             if (s < 0 || p->slot[s].kind != SB_TEMP || p->slot[s].dt != NT_F32 || (double)nwc_numel(t) * 4 < 1e8) continue;
-            int root = 0;
-            for (int r = 0; r < nr; r++) root |= roots[r] == t;
-            fprintf(stderr, "nwc store: %s %.0f MB%s%s%s%s%s%s%s%s%s%s%s%s users:", nwc_op_name[t->op], (double)nwc_numel(t) * 4e-6, p->slot[s].cl ? " cl" : "",
-                    L.ep[i] ? " ep" : "", L.absorb[i] ? " absorb" : "", L.stat_of[i] >= 0 || L.vst_of[i] >= 0 || L.m2_of[i] >= 0 ? " stat" : "", L.qsum[i] >= 0 ? " qsum" : "",
-                    root ? " root" : "", is_kernel_op(t) ? " kop" : "", (L.gp && L.gp[i]) || (L.gs && L.gs[i]) ? " gp/gs" : "", L.bfm && L.bfm[i] ? " bfm" : "",
-                    (L.fq && L.fq[i]) || (L.sq && L.sq[i]) ? " fq/sq" : "", t->dt != NT_F32 ? " dt" : "", store_reader(&L, mat, t, 0, 1) ? "" : " readers");
+            const char *sb = getenv("NWC_STORE_BF16"), *sc = getenv("NWC_STORE_BF16_CONV"), *sw = getenv("NWC_STORE_BF16_WIDE");
+            const char *why = store_skip(&L, mat, roots, nr, i, sb ? atof(sb) * 1e6 : 0, !(sw && !strcmp(sw, "0")), !(sc && !strcmp(sc, "0")));
+            fprintf(stderr, "nwc store: %s %.0f MB%s (%s) users:", nwc_op_name[t->op], (double)nwc_numel(t) * 4e-6, p->slot[s].cl ? " cl" : "", why ? why : "?");
             for (int j = i + 1; j < n; j++)
                 for (int k = 0; k < L.g.list[j]->nin; k++)
                     if (L.g.list[j]->in[k] == t) fprintf(stderr, " %s/%d", nwc_op_name[L.g.list[j]->op], k);
