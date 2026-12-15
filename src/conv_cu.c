@@ -103,7 +103,8 @@ typedef struct {
     int64_t NP, nu, nys, nzs, ys;   /* ... K-units (64 voxels e2m1, 32 e4m3) a row; the conv's units, along y, z; rows a unit */
     int t5;                      /* bf16 on tcgen05 (sm_100a / sm_103a; emit_fwd_t5, emit_pack_t5) */
     int tk;                      /* bf16 forward, 1 input channel (a stem; a 1-channel head's data gradient): the taps are the mma's K
-                                    (2 steps of 16 for up to 32 taps, the weights in registers) and not 16 padded channels a tap */
+                                    (2 steps of 16 for up to 32 taps, the weights in registers) and not 16 padded channels a tap;
+                                    bf16 weight gradient, 1 input channel: a warp's x taps are its n tile's columns (wg_grp_bf16) */
     int tp, TU;                  /* mx 2, input channels an odd number of 32-blocks: K 64 = a pair of taps x 32 channels (ultra's conv.cu),
                                     chunks of 32 channels, 16 bytes a position; TU the K units a chunk (tap pairs; else the taps) */
 } dplan;
@@ -390,6 +391,10 @@ static void plan(const kern *k, dplan *c)
         if (dv[6]) c->WS = dv[6];
         c->BM = 16 * c->MT, c->BN = 8 * c->NT * c->WS, c->R = c->TZ * c->TY;
         c->nthr = 32 * KD * KH * c->WS;
+        {   /* one input channel: column g of the n tile is tap x g, not channel g (7 of 8 zeros), one mma a group, not KW */
+            const char *tke = getenv("NWC_CONV_TK");
+            c->tk = c->Ci == 1 && c->NT == 1 && c->WS == 1 && !c->str && KW > 1 && KW <= 8 && !(tke && !strcmp(tke, "0"));
+        }
         c->Cop = rup(c->Co, c->BM);
     } else {
         c->BM = dv[1] ? dv[1] : 16, c->BN = dv[2] ? dv[2] : 16, c->CPT = 4;   /* a thread BM / 4 output x BN / 8 input channels */
@@ -2872,6 +2877,13 @@ static void wg_grp_bf16(sbuf *b, const dplan *c, int s)
     for (int i = 0; i < c->MT; i++)
         sb(b, "            uint4 a%d; asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(a%d.x), \"=r\"(a%d.y), \"=r\"(a%d.z), \"=r\"(a%d.w) : \"r\"(ga));\n",
            i, (i * 16 * c->GS + 8 * s) * 4, i, i, i, i);
+    if (c->tk) {   /* (column g: the row at tap x g, xo's half-word shift gp; p0, p1 even) */
+        sb(b, "            { const uint32_t b0 = __funnelshift_r(xb[%d], xb[%d], gp), b1 = __funnelshift_r(xb[%d], xb[%d], gp);\n", p0 / 2, p0 / 2 + 1, p1 / 2,
+           p1 / 2 + 1);
+        for (int i = 0; i < c->MT; i++) sb(b, "              DC_MMA(d0_%d_0, a%d, b0, b1);\n", i, i);
+        sb(b, "            }\n        }\n");
+        return;
+    }
     for (int x = 0; x < KW; x++)
         for (int j = 0; j < c->NT; j++) {
             const int sx = c->S[2] > 1 ? (x & 1 ? c->PXE : 0) + x / 2 : x;   /* (tap x's slot: dplan PXE) */
@@ -2895,6 +2907,23 @@ static void emit_wg_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    const int g = l >> 2, t = l & 3;\n");
     /* ldmatrix x4 of g: matrix m = l >> 3 is rows (m & 1) * 8.. (channels), k half m >> 1 */
     sb(b, "    const uint32_t gl = (uint32_t)((((l & 7) + (l >> 3 & 1) * 8) * %d + (l >> 4) * 4) * 4);\n", c->GS);
+    if (c->tk) {   /* (lane g: tap x g's row, channel 0; past KW tap 0, its sums not stored) */
+        sb(b, "    const int gx = g < %d ? g : 0, gp = (gx & 1) * 16;\n", KW);
+        sb(b, "    const int xo = t + (gx >> 1) + (wz * %d + wy) * %d;\n", c->PY, c->PXs / 2);
+        for (int i = 0; i < c->MT; i++) sb(b, "    float d0_%d_0_0 = 0.f, d0_%d_0_1 = 0.f, d0_%d_0_2 = 0.f, d0_%d_0_3 = 0.f;\n", i, i, i, i);
+        wg_loop(b, p, k, c, c->R / 2, wg_grp_bf16, "uint32_t");
+        for (int i = 0; i < c->MT; i++)
+            for (int q = 0; q < 4; q++) {   /* (value q: column 2 t + (q & 1), the tap x; a column past KW: ci 1, not stored) */
+                char co[64], ci[64], v[32], tx[32];
+                snprintf(co, sizeof co, "(int64_t)(co0 + %d + g)", i * 16 + (q >> 1) * 8);
+                snprintf(ci, sizeof ci, "(int64_t)(2 * t + %d < %d ? 0 : 1)", q & 1, KW);
+                snprintf(v, sizeof v, "d0_%d_0_%d", i, q);
+                snprintf(tx, sizeof tx, "(2 * t + %d)", q & 1);
+                wg_store(b, k, c, co, ci, tx, v);
+            }
+        sb(b, "}\n");
+        return;
+    }
     sb(b, "    const int xo = g * %d + t + (wz * %d + wy) * %d + ws * %d;\n", c->XS, c->PY, c->PXs / 2, c->NT * 8 * c->XS);
     for (int x = 0; x < KW; x++)
         for (int i = 0; i < c->MT; i++)
