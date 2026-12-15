@@ -157,7 +157,8 @@ static size_t cmp_bytes(const pctx *c, int s) { return al((size_t)c->p->slot[s].
    own bytes (live from e0 + 1) were packed over the slot they read: megadv train at 192^3 on a 5060 Ti (MEGADV_CROPS=2,
    15000M, 153 buffers compressed), a GPU copy overwriting elements its other threads had still to read, NaN from step 2 */
 static double e0x(const sv *q) { return q->mode == PM_CMP ? q->e0 + 1 : q->e0; }
-int nwc_plan_last_cmpshare;   /* (tests: compressed slots sharing bytes with a buffer live at their copy's time) */
+int nwc_plan_last_cmpshare;
+int nwc_plan_last_cmpexact;   /* (tests: compressed buffers the last plan offloaded instead, their bits needed) */   /* (tests: compressed slots sharing bytes with a buffer live at their copy's time) */
 /* a slot that may be compressed: f32 (row-major or channels-last: copied element by element over its numel) */
 static int cmp_ok(const pctx *c, int s)
 {
@@ -1426,6 +1427,27 @@ void nwc_plan(jprog *p)
     if (budget && getenv("NWC_MEM_RE_ALL") && strcmp(getenv("NWC_MEM_RE_ALL"), "0"))   /* (tests: every candidate left recomputed too) */
         for (int s = 0; s < ns; s++)
             if (c.cand[s] && !v[s].mode) apply_m(&c, v, s, PM_RE), nre++;
+    /* a compressed buffer is offloaded instead (exact) where its bf16 copy's rounding would break a step that needs its bits: read
+       back by a recomputation (the recomputed values differ from the ones the forward pass kept beside them) or by a kernel
+       comparing for equality (an argmax's gradient: x == max). megadv train at gside 64 (MEGADV_CROPS=2, NWC_VRAM=6500M, CPU):
+       attention's qkv compressed, its rotary maps recomputed from the bf16 copy for the backward, the scores no longer matching
+       the kept row maxima - NaN gradients in step 1, the loss NaN from step 2 (the same at 192^3 on a 5060 Ti) */
+    nwc_plan_last_cmpexact = 0;
+    for (int s = 0; s < ns; s++) {
+        if (v[s].mode != PM_CMP) continue;
+        int bad = 0;
+        for (int r = 0; r < ns && !bad; r++)
+            if (v[r].mode == PM_RE && v[r].s1 > e0x(&v[s]))
+                for (int j = 0; j < c.nin[r] && !bad; j++) bad = c.in[r][j] == s;
+        for (int u = 0; u < c.nuse[s] && !bad; u++) {
+            const kern *k = &p->k[c.use[s][u]];
+            if (c.use[s][u] <= v[s].lastb) continue;
+            for (int e = 0; e < k->p.n && !bad; e++) bad = k->p.x[e].k == X_BIN && k->p.x[e].op == OP_EQ;
+        }
+        if (bad) v[s].mode = PM_OFF, ncmp--, noff++, nwc_plan_last_cmpexact++;
+    }
+    if (nwc_plan_last_cmpexact && getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0"))
+        fprintf(stderr, "nwc plan: %d compressed buffers offloaded instead (read by a recomputation or an equality)\n", nwc_plan_last_cmpexact);
     nwc_plan_last_bd = nwc_plan_last_rsplit = 0;
     for (int s = 0; s < ns; s++) {
         const kern *w = &p->k[c.writer[s]];

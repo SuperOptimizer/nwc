@@ -400,6 +400,7 @@ void nwc_dev_held(char *buf, size_t n);   /* (jit.c: the device memory held besi
 int64_t nwc_shared_arena_bytes(void);   /* (jit.c: the arena the GPU programs share, its bytes: reused by the next program) */
 int nwc_arena_share(void);   /* (jit.c: the GPU programs share one arena, NWC_MEM_SHARE) */
 void nwc_dev_calib_reset(void);   /* tests: the device's clock and bandwidth measured again (from NWC_CACHE, else the device) */
+extern int nwc_plan_last_cmpexact;   /* the last plan's compressed buffers offloaded instead: read by a recomputation or an equality (plan.c; tests) */
 extern int nwc_plan_last_cmpshare;   /* the last plan's compressed slots sharing bytes with a buffer live at their copy (plan.c; tests) */
 extern int nwc_plan_last_bd, nwc_plan_last_rsplit, nwc_plan_last_written;   /* the last plan's recomputed data-gradient convs, block-split reductions, candidates refused as written again (plan.c; tests) */
 void nwc_set_backend(int);
