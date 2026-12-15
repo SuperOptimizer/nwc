@@ -1259,7 +1259,7 @@ void nwc_plan(jprog *p)
 {
     const int ns = p->nslot, nk = p->nk, gpu = p->backend == BK_GPU;
     nwc_plan_last_rp = nwc_plan_last_rpg = nwc_plan_last_written = 0;
-    pctx c = {.p = p, .ns = ns, .nk = nk, .bw_pcie = 12e9};
+    pctx c = {.p = p, .ns = ns, .nk = nk, .bw_pcie = gpu ? nwc_pcie_bw() : 12e9};
     c.inarena = calloc((size_t)ns + 1, 1), c.pinned = calloc((size_t)ns + 1, 1), c.cand = calloc((size_t)ns + 1, 1);
     c.bytes = calloc((size_t)ns + 1, sizeof *c.bytes), c.writer = malloc(((size_t)ns + 1) * sizeof *c.writer);
     c.use = calloc((size_t)ns + 1, sizeof *c.use), c.nuse = calloc((size_t)ns + 1, sizeof *c.nuse);
