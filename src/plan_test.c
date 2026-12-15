@@ -107,6 +107,8 @@ static int budget_run(void)
         printf("  %-9s budget %.2f MB: arena %.2f MB, %d recomputed, %d offloaded (%.2f MB host), %d compressed; max rel diff %.1e\n",
                modes[md] ? modes[md] : "both", arena_budget / 1e6, m.arena / 1e6, m.recompute, m.offload, m.host / 1e6, m.compress, e);
         bad |= e > (md == 3 ? 3e-2 : 1e-5);   /* (compress: the backward reads bf16 copies of the stashed activations) */
+        if (md == 3 && nwc_plan_last_cmpshare) printf("  compress: %d compressed buffers share bytes with a buffer live at their copy\n", nwc_plan_last_cmpshare);
+        bad |= md == 3 && nwc_plan_last_cmpshare;
         if (!tails)   /* (plan_hfuse: the outputs at the end hold the arena up; checked are the values) */
             bad |= (m.arena > arena_budget && !(md == 1 && stored())) || (md == 1 && (!m.recompute || m.offload)) || ((md == 2 || md == 4) && (!m.offload || m.recompute)) ||
                    (md == 3 && (!m.compress || m.offload || m.recompute)) || !(m.recompute + m.offload + m.compress);
