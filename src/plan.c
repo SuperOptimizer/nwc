@@ -152,8 +152,19 @@ static int act_low(void)
     const char *e = getenv("NWC_ACT");
     return e && (!strcmp(e, "bf16") || !strcmp(e, "fp8") || !strcmp(e, "mx4"));
 }
-/* the compressed copy's bytes (bf16, 256-aligned) */
-static size_t cmp_bytes(const pctx *c, int s) { return al((size_t)c->p->slot[s].numel * 2); }
+/* NWC_MEM_COMPRESS=fp8: the compressed copies e4m3 with a scale a block of 32 consecutive elements (an ST_MX8 slot, cl 32:
+   its readers decode it), rounded to nearest; else bf16 */
+static int cmp_fp8(void)
+{
+    const char *e = getenv("NWC_MEM_COMPRESS");
+    return e && !strcmp(e, "fp8");
+}
+/* the compressed copy's bytes (bf16, or e4m3 and a scale byte a block of 32; 256-aligned) */
+static size_t cmp_bytes(const pctx *c, int s)
+{
+    const size_t n = (size_t)c->p->slot[s].numel;
+    return al(cmp_fp8() ? n + n / 32 : n * 2);
+}
 /* the end of a slot's first live range: under PM_CMP past its copy to bf16 (at e0 + 1, reading it). Ended at e0, the copy's
    own bytes (live from e0 + 1) were packed over the slot they read: megadv train at 192^3 on a 5060 Ti (MEGADV_CROPS=2,
    15000M, 153 buffers compressed), a GPU copy overwriting elements its other threads had still to read, NaN from step 2 */
@@ -169,7 +180,7 @@ static int cmp_ok(const pctx *c, int s)
         lo = 0, hi = 1 << 30;
         if (e && sscanf(e, "%d:%d", &lo, &hi) != 2) lo = 0, hi = 1 << 30;
     }
-    return c->p->slot[s].dt == NT_F32 && s >= lo && s <= hi && !(c->nocmp && c->nocmp[s]);
+    return c->p->slot[s].dt == NT_F32 && s >= lo && s <= hi && !(c->nocmp && c->nocmp[s]) && (!cmp_fp8() || c->p->slot[s].numel % 32 == 0);
 }
 
 static int cmpi(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
@@ -679,7 +690,9 @@ static void rewrite(pctx *c, sv *v)
     for (int s = 0; s < ns; s++) {
         if (v[s].mode) p->slot[nslot[s]] = p->slot[s], p->slot[nslot[s]].node = nullptr;
         if (pslot[s] >= 0) p->slot[pslot[s]] = p->slot[re_part(c, v, s)], p->slot[pslot[s]].node = nullptr;
-        if (cslot[s] >= 0) p->slot[cslot[s]] = (jslot){.kind = SB_TEMP, .dt = (nt_dtype)ST_BF16, .numel = p->slot[s].numel};
+        if (cslot[s] >= 0)
+            p->slot[cslot[s]] = cmp_fp8() ? (jslot){.kind = SB_TEMP, .dt = (nt_dtype)ST_MX8, .numel = p->slot[s].numel, .cl = 32}
+                                          : (jslot){.kind = SB_TEMP, .dt = (nt_dtype)ST_BF16, .numel = p->slot[s].numel};
     }
     const int nall = ns + nv + np + nc;
     p->nslot = nall;
@@ -712,8 +725,13 @@ static void rewrite(pctx *c, sv *v)
             const int s = ops[o].a, from = ops[o].type == 4 ? s : cslot[s], to = ops[o].type == 4 ? cslot[s] : nslot[s];
             kern k = {.kind = K_MAP, .out = to, .rank = 1, .shape = {p->slot[s].numel}, .aux = -1};
             k.p.prog = p, k.p.vext[0] = p->slot[s].numel;
-            k.root = x_load(&k.p, from, x_var(&k.p, 0));
-            k.rbytes = 6.0 * (double)p->slot[s].numel;
+            if (ops[o].type == 4 && cmp_fp8()) {   /* (to e4m3: the stored-format writer, a block of 32 a thread - lower.c qst_kernel) */
+                k.kind = K_QST, k.rank = 2, k.shape[0] = p->slot[s].numel / 32, k.shape[1] = 1, k.nred = 1, k.red[0] = 32;
+                k.p.vext[0] = k.shape[0], k.p.vext[1] = 1, k.p.vext[2] = 32;
+                k.dc[0] = NT_FMT_MX8, k.dc[1] = 0, k.dc[2] = 32, k.dc[3] = 1;
+                k.root = x_load(&k.p, from, x_bin(&k.p, B_ADD, x_bin(&k.p, B_MUL, x_var(&k.p, 0), x_ci(&k.p, 32)), x_var(&k.p, 2)));
+            } else k.root = x_load(&k.p, from, x_var(&k.p, 0));
+            k.rbytes = (cmp_fp8() ? 4 + 33.0 / 32 : 6.0) * (double)p->slot[s].numel;
             kt[nkn] = k.rbytes / 700e9 + 3e-6;
             ktm[nkn] = t;
             nk2[nkn++] = k;
@@ -1356,7 +1374,7 @@ void nwc_plan(jprog *p)
     /* (compress: a lossy remedy: NWC_MEM_COMPRESS=bf16 on, 0 off; unset on when the step stores activations in a lower precision
        already (NWC_ACT bf16 / fp8 / mx4 set; not NWC_PREC auto, whose training rule stores f32); NWC_PLAN=compress that alone) */
     const char *mc = getenv("NWC_MEM_COMPRESS");
-    const int only_cmp = pm && !strcmp(pm, "compress"), allow_cmp = only_cmp || (mc ? !strcmp(mc, "bf16") : act_low());
+    const int only_cmp = pm && !strcmp(pm, "compress"), allow_cmp = only_cmp || (mc ? !strcmp(mc, "bf16") || !strcmp(mc, "fp8") : act_low());
     int allow_re = (!pm || strcmp(pm, "offload")) && !only_cmp;
     /* (the budget: the program's, else on the GPU the device's free memory; data-parallel replicas cannot offload: dp.c) */
     const int autob = budget && !vram_is_set() && gpu;

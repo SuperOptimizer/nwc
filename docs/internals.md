@@ -746,7 +746,9 @@ The planner's menu, cheapest first (`src/plan.c`; README lists the switches):
   the kernels are cheap; windows of 6, 24 or 96 forward kernels recomputed together (`NWC_MEM_WINDOW`: checkpointing, a block's
   stash for its inputs); offload to pinned host memory, on the step's stream, or (`NWC_MEM_OVERLAP=1`) on two copy streams
   joined where the buffer is next needed.
-- *Lossy.* `NWC_MEM_COMPRESS=bf16`: a stashed f32 buffer held as a bf16 copy across its gap.
+- *Lossy.* `NWC_MEM_COMPRESS=bf16`: a stashed f32 buffer held as a bf16 copy across its gap. `=fp8`: an e4m3 copy (an ST_MX8
+  slot, cl 32: a ue8m0 scale per 32 consecutive elements of the flat buffer, rounded to nearest), written by a K_QST kernel and
+  decoded by the readers' loads; buffers whose numel is not a multiple of 32 stay uncompressed.
 - *Costly.* Recompute of long chains, offload whose copies the kernels in its gap do not cover.
 
 The chooser (`NWC_MEM_CHOOSE`, default on) runs the greedy under four mixes in threads - every remedy, recompute alone,

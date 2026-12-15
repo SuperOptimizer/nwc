@@ -627,7 +627,8 @@ NWC_TEST_F(plan_partials, NWC_T_QUICK | NWC_T_PLAIN);
 
 /* compression where the bits are needed: logits whose row maxima's gradient (x == max) reads them after a long gap, beside
    tanh layers that fill the gap. Under NWC_PLAN=compress at a budget, the logits' bf16 copy matched no maximum: 0 / 0 in the
-   gradient (megadv train's DINO heads, NaN from step 2). The plan keeps such buffers uncompressed (nwc_plan_last_cmpexact) */
+   gradient (megadv train's DINO heads, NaN from step 2). The plan keeps such buffers uncompressed (nwc_plan_last_cmpexact).
+   Both copies: bf16, and NWC_MEM_COMPRESS=fp8's e4m3 (a block of 32 a scale: the gradient within e4m3's rounding) */
 enum { CXM = 256, CXD = 64, CXN = 2048, CXL = 6 };
 static void cmpx_run(int64_t budget, float *gw, float *loss, nt_mem_info *mi)
 {
@@ -666,21 +667,23 @@ static int test_plan_cmp_exact(void)
     float *g0 = malloc((size_t)CXD * CXN * 4), *g1 = malloc((size_t)CXD * CXN * 4), l0, l1;
     nt_mem_info m0, m1;
     cmpx_run(0, g0, &l0, &m0);
-    setenv("NWC_PLAN", "compress", 1), setenv("NWC_MEM_COMPRESS", "bf16", 1);
-    int bad = 0, hit = 0;
+    int bad = 0, hit = 0, ncmp[2] = {0, 0};
+    for (int f8 = 0; f8 < 2; f8++)   /* (bf16 copies, then NWC_MEM_COMPRESS=fp8's e4m3 ones) */
     for (int pct = 90; pct >= 60; pct -= 15) {
+        setenv("NWC_PLAN", "compress", 1), setenv("NWC_MEM_COMPRESS", f8 ? "fp8" : "bf16", 1);
         cmpx_run(m0.live * pct / 100, g1, &l1, &m1);
         int fin = isfinite(l1);
         for (int64_t i = 0; i < (int64_t)CXD * CXN; i++) fin &= isfinite(g1[i]);
         const double e = fin ? maxrel(g0, g1, (int64_t)CXD * CXN) : INFINITY;
-        printf("  budget %d%%: %d compressed, %d kept for their bits; loss %.6f (%.6f), the logits' gradient max rel diff %.1e\n", pct, m1.compress,
-               nwc_plan_last_cmpexact, (double)l1, (double)l0, e);
-        bad |= !(e < 3e-2), hit += nwc_plan_last_cmpexact;
+        printf("  %s budget %d%%: %d compressed, %d kept for their bits; loss %.6f (%.6f), the logits' gradient max rel diff %.1e\n", f8 ? "fp8" : "bf16",
+               pct, m1.compress, nwc_plan_last_cmpexact, (double)l1, (double)l0, e);
+        bad |= !(e < (f8 ? 1.5e-1 : 3e-2)), hit += nwc_plan_last_cmpexact, ncmp[f8] += m1.compress;
     }
     unsetenv("NWC_PLAN"), unsetenv("NWC_MEM_COMPRESS");
     nwc_jit_reset();
     free(g0), free(g1);
     if (!hit) printf("  no compressed buffer kept for its bits FAIL\n");
-    return bad || !hit;
+    if (!ncmp[0] || !ncmp[1]) printf("  nothing compressed (bf16 %d, fp8 %d) FAIL\n", ncmp[0], ncmp[1]);
+    return bad || !hit || !ncmp[0] || !ncmp[1];
 }
 NWC_TEST_F(plan_cmp_exact, NWC_T_QUICK | NWC_T_PLAIN);
