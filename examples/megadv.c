@@ -10,7 +10,9 @@
      (conv3 without bias, reflect padding, channel LN, ReLU; skip avg-pool(s) + 1^3 conv + LN) -> 1^3 to 480 (bias) -> CLS + 4
      registers + (S/8)^3 tokens -> 10 EVA blocks (LN eps 1e-5, qkv without bias, 10 heads of 48, mixed RoPE: per head and pair a
      learned 3-vector frequency, angle 2 pi coords . f, rotate-half, the 5 prefix tokens unrotated; layer scale; SwiGLU 3456)
-     -> LN. MEGADV_QKNORM=1 adds qk_norm (RMSNorm of q and k per head, before RoPE), for the winding surface model v2's backbone.
+     -> LN. For the winding surface model v2's backbone (scrollprize winding_surface_model_v2): MEGADV_QKNORM=1 adds qk_norm
+     (RMSNorm of q and k per head, before RoPE), MEGADV_ZEROPAD=1 pads the stem's and stages' convs with zeros, and
+     MEGADV_NORM=zscore normalises each crop by its mean and max(std, 1) (its standardise()).
    Parameter names and layouts are the checkpoint's state-dict keys under teacher, so nt_load_pt(ckpt, "teacher", "backbone.")
    loads it as it is.
 
@@ -48,6 +50,12 @@ static uint64_t seed(void) { const char *e = getenv("MEGADV_SEED"); return e ? s
 /* MEGADV_QKNORM=1: dinovol's qk_norm in every block (attn.q_norm / attn.k_norm, RMSNorm over each head's 48 before RoPE): the
    winding surface model v2's backbone (scrollprize winding_surface_model_v2, mega tools/wsmextract.py: its Compass RoPE converted
    to mix_frequencies exactly) */
+/* MEGADV_ZEROPAD=1: the stem and stages pad their 3^3 convs with zeros (dinovol's current PatchEmbedDeeper; the WSM v2 backbone),
+   not reflect (the dinovol_8um checkpoint's) */
+static int zeropad(void) { static int z = -1; if (z < 0) { const char *e = getenv("MEGADV_ZEROPAD"); z = e && strcmp(e, "0"); } return z; }
+/* MEGADV_NORM=zscore: each crop's input is (v - mean) / max(std, 1) over all its voxels, u8 scale, std unbiased (the WSM v2
+   model's standardise(), atlas_winding/atlas_mini_h.py), not dinovol's robust normalisation */
+static int zscore(void) { static int z = -1; if (z < 0) { const char *e = getenv("MEGADV_NORM"); z = e && !strcmp(e, "zscore"); } return z; }
 static int qknorm(void) { static int q = -1; if (q < 0) { const char *e = getenv("MEGADV_QKNORM"); q = e && strcmp(e, "0"); } return q; }
 static const char *PFX = "";   /* a prefix to every name made: "t." for the SSL step's teacher, a second copy of the weights */
 static nt P(int rank, const int64_t *sh, double init, const char *fmt, ...)   /* init: >0 normal std, 0 zeros, <0 constant -init */
@@ -139,7 +147,7 @@ static nt cln(nt x, const char *pre)   /* LayerNormNd: over the channels of [N][
 /* ---- the encoder ---- */
 static nt conv_norm(nt x, const char *pre, int64_t co, int k, int stride, int bias, int relu)   /* ConvDropoutNormReLU */
 {
-    nt y = cln(conv(x, cat(pre, ".conv"), co, k, stride, 1, bias), cat(pre, ".norm"));
+    nt y = cln(conv(x, cat(pre, ".conv"), co, k, stride, !zeropad(), bias), cat(pre, ".norm"));
     return relu ? nt_relu(y) : y;
 }
 static nt basic_block(nt x, const char *pre, int64_t co, int stride)   /* BasicBlockD */
@@ -294,6 +302,11 @@ static void robust(const uint8_t *u, int64_t n, float *o)
     int vmin = 255, vmax = 0;
     for (int v = 0; v < 256; v++)
         if (h[v]) s1 += (double)h[v] * v, s2 += (double)h[v] * v * v, vmin = v < vmin ? v : vmin, vmax = v;
+    if (zscore()) {   /* (MEGADV_NORM=zscore: no clip, minus the mean, over max(std, 1)) */
+        const double mu = s1 / (double)n, var = n > 1 ? (s2 - (double)n * mu * mu) / (double)(n - 1) : 0, sd = sqrt(fmax(var, 0));
+        o[0] = 0, o[1] = 255, o[2] = (float)mu, o[3] = (float)(1 / (sd > 1 ? sd : 1));
+        return;
+    }
     const double lo = pctl(h, n, 1), hi = pctl(h, n, 99);
     /* clipped values: each byte v maps to min(max(v, lo), hi), monotone, so the order statistics are the clipped ones */
 #define CL(v) ((v) < lo ? lo : (v) > hi ? hi : (double)(v))
@@ -1329,6 +1342,8 @@ static int read_feed(const uint8_t *r0, sslb *b, const sslc *c, int64_t i0, uint
             float q[4];
             const int64_t I = i0 + i;
             float *o = v < 2 ? b->gn + 4 * (2 * I + v) : b->ln + 4 * (L * I + v - 2);
+            if (zscore() && v < 2) { robust(b->g + (size_t)(2 * I + v) * (size_t)(g->bytes / (2 * Bf)), g->bytes / (2 * Bf), o); continue; }
+            if (zscore()) { robust(b->l + (L * I + v - 2) * s3, s3, o); continue; }
             if (v < sv) memcpy(q, r + st->off + (size_t)((i * sv + v) * 16), 16);
             else if (ls) memcpy(q, r + ls->off + (size_t)((i * L + v - 2) * 16), 16);
             else { robust(b->l + (L * I + v - 2) * s3, s3, o); continue; }
