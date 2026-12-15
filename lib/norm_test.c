@@ -214,7 +214,7 @@ static int test_norm_bwd_conv(void)
     const int bk = nwc_backend();
     int bad = 0, ng = 0;
     cudaGetDeviceCount(&ng);
-    const int N = 1, CI = 16, C = 32, S = 16, TX = N * CI * S * S * S, TY = N * C * S * S * S,
+    const int N = 1, CI = 16, C = 32, S = getenv("NBW_S") ? atoi(getenv("NBW_S")) : 16, TX = N * CI * S * S * S, TY = N * C * S * S * S,
               TW1 = C * 2 * CI * 27, TW2 = C * C * 27, TT = TX + TW1 + TW2 + 2 * C;
     float *xs = malloc(sizeof(float) * (size_t)TX), *ws = malloc(sizeof(float) * (size_t)TY), *wv = malloc(sizeof(float) * (size_t)(TW1 + TW2)), gv[32],
           bv[32], cb[32];
@@ -223,12 +223,12 @@ static int test_norm_bwd_conv(void)
     for (int i = 0; i < TY; i++) ws[i] = (float)((i * 5) % 11) * 0.1f - 0.4f;
     for (int i = 0; i < TW1 + TW2; i++) wv[i] = (float)((i * 3) % 17) * 0.01f - 0.08f;
     for (int c = 0; c < C; c++) gv[c] = 0.5f + 0.05f * (float)c, bv[c] = 0.1f * (float)c - 0.3f, cb[c] = 0.05f * (float)c - 0.2f;
-    nbc_run(0, 0, 0, 0, ref, xs, ws, wv, gv, bv, cb, N, CI, C, S);
+    nbc_run(S > 32, 0, 0, 0, ref, xs, ws, wv, gv, bv, cb, N, CI, C, S);   /* (NBW_S large: the GPU's f32 autodiff the reference) */
     const int part[6] = {0, TX, TX + TW1, TX + TW1 + TW2, TX + TW1 + TW2 + C, TT};
     const char *pn[5] = {"x", "w1", "w2", "g", "b"};
     for (int arm = 0; arm < 6; arm++) {
         const int gpu = arm >= 2, act = arm & 1, sb = arm >= 4;
-        if (gpu && (bk != BK_GPU || ng < 1)) continue;
+        if ((gpu && (bk != BK_GPU || ng < 1)) || (!gpu && S > 32)) continue;
         int hit = 0;
         for (int on = 0; on < 2; on++) {
             const int h = nbc_run(gpu, on, act, sb, o[on], xs, ws, wv, gv, bv, cb, N, CI, C, S);
