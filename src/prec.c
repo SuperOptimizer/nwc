@@ -357,6 +357,30 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
     }
     for (int r = 0; r < nr; r++)
         if (dropped(roots[r], as)) setp(u, &roots[r], through(roots[r], as));
+    /* one tensor stored twice in one format - a site each conv reading it (graph.c nt_conv): full WSM's 192^3 decoder concat,
+       read by its block's 3^3 conv and its 1^3 skip, stored by two identical kernels, 25.6 ms each a window on an RTX 5060 Ti -
+       is stored once: its readers read the first. NWC_PREC_DEDUP=0: not */
+    const char *dd = getenv("NWC_PREC_DEDUP");   /* (=0: not) */
+    if (dd && !strcmp(dd, "0")) return;
+    v = nwc_step_nodes(&nn);
+    nt_node **qs = malloc((nn + 1) * sizeof *qs);
+    size_t nq = 0;
+    for (size_t i = 0; i < nn; i++)
+        if (v[i]->op == OP_QUANT && v[i]->a[1] && v[i]->a[3] != 2 && !v[i]->a[2] && !dropped(v[i], as)) qs[nq++] = v[i];
+    for (size_t i = 0; i < nn && nq > 1; i++) {
+        nt_node *t = v[i];
+        for (int k = 0; k < t->nin; k++) {
+            nt_node *q = t->in[k];
+            if (q->op != OP_QUANT || !q->a[1] || q->a[3] == 2 || q->a[2] || dropped(q, as)) continue;
+            for (size_t j = 0; j < nq && qs[j] != q; j++)
+                if (qs[j]->in[0] == q->in[0] && qs[j]->a[0] == q->a[0] && qs[j]->a[1] == q->a[1] && qs[j]->a[3] == q->a[3] && qs[j]->a[5] == q->a[5] &&
+                    qs[j]->dt == q->dt) {
+                    setp(u, &t->in[k], qs[j]);
+                    break;
+                }
+        }
+    }
+    free(qs);
 }
 void nwc_prec_apply(const char *as, int nr, nt_node **roots, void *u) { apply(as, nr, roots, u); }
 
