@@ -98,8 +98,35 @@ static int down(int P, int Ci, int Co)
     return 0;
 }
 
+/* -l P C: the elementwise maps of a LayerNorm over the channels of a [2, C, P^3] volume (megadv's decoder norm): the input
+   through a ReLU, its mean and variance per voxel, (x - mean) rstd g + b, the loss sum(y u); its gradients of x, g and b. Under
+   NWC_PROFILE=1 the maps (under NWC_STORE_BF16 the large ones stored bf16, as the net's) */
+static int lnorm(int P, int C)
+{
+    const int64_t xs[5] = {2, C, P, P, P}, cs[5] = {1, C, 1, 1, 1};
+    nt X = nt_param("x", 5, xs), U = nt_param("u", 5, xs), G = nt_param("g", 5, cs), Bb = nt_param("b", 5, cs);
+    nt RX = nt_param("rx", 5, xs), RG = nt_param("rg", 5, cs), RB = nt_param("rb", 5, cs);
+    nt_init_uniform(X, -1, 1, 1), nt_init_uniform(U, -1, 1, 2), nt_init_uniform(G, 0.5, 1.5, 3), nt_init_uniform(Bb, -0.1, 0.1, 4);
+    double best = 1e9;
+    for (int it = 0; it < 12; it++) {
+        const double t0 = now();
+        nt_step_begin();
+        nt h = nt_relu(X), m = nt_mean(h, 2u, 1), d = nt_sub(h, m), v = nt_mean(nt_mul(d, d), 2u, 1);
+        nt y = nt_add(nt_mul(nt_mul(d, nt_rsqrt(nt_adds(v, 1e-6))), G), Bb), g[3];
+        nt_grad(nt_sum_all(nt_mul(nt_relu(y), U)), 3, (nt[]){X, G, Bb}, g);
+        nt_assign(RX, g[0]), nt_assign(RG, g[1]), nt_assign(RB, g[2]);
+        nt_step_end();
+        const double t = (now() - t0) * 1e3;
+        if (it >= 2 && t < best) best = t;
+    }
+    printf("lnorm P %d C %d: step min %.3f ms\n", P, C, best);
+    nt_free_all();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc >= 4 && !strcmp(argv[1], "-l")) return lnorm(atoi(argv[2]), atoi(argv[3]));
     if (argc >= 5 && !strcmp(argv[1], "-e")) return down(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
     if (argc >= 4 && !strcmp(argv[1], "-d")) return decoder(atoi(argv[2]), atoi(argv[3]));
     if (argc >= 4 && !strcmp(argv[1], "-g")) return chain(atoi(argv[2]), atoi(argv[3]), argc > 4 ? (argv[4][0] == 's' ? 1 : argv[4][0] == 't' ? 2 : argv[4][0] == 'p' ? 3 : 0) : 0);
