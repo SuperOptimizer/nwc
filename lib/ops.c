@@ -142,6 +142,19 @@ static nt pool(nt x, const int *k, const int *s, const int *p, int is_max)
         nt v = nt_reshape(x, 2 + 2 * nd, sh);
         return nt_reshape(is_max ? nt_amax(v, ax, 0) : nt_mean(v, ax, 0), 2 + nd, o);
     }
+    /* a window over several axes: one pass an axis (max and the zero-padded mean are separable): k0 + k1 + k2 taps, not their
+       product (a 25^3 mean was 15625 strided views summed in one kernel, ~317 KB of lifted offsets: mcc refused it) */
+    int nax = 0;
+    for (int i = 0; i < nd; i++) nax += k[i] > 1 || (s && s[i] > 1) || (p && p[i]);
+    if (nax > 1) {
+        for (int i = 0; i < nd; i++) {
+            if (!(k[i] > 1 || (s && s[i] > 1) || (p && p[i]))) continue;
+            int kk[3] = {1, 1, 1}, ss[3] = {1, 1, 1}, pp[3] = {0, 0, 0};
+            kk[i] = k[i], ss[i] = s ? s[i] : k[i], pp[i] = p ? p[i] : 0;
+            x = pool(x, kk, ss, pp, is_max);
+        }
+        return x;
+    }
     /* otherwise the K taps as strided views of x padded (max: by -1e30, from per-axis masks; avg: by 0, the padding counted),
        combined by max or summed: index arithmetic again, no table (the gather of window_index built one of N C K O entries
        on the host every step: 3.6 s a step for a ResNet stem's 3^3 / 2 pool of 64 x 48 x 128 x 128) */

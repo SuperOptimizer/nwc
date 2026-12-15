@@ -2074,12 +2074,42 @@ uint64_t nwc_udiv_magic(uint64_t d)   /* d in [1, 2^31): m | l << 32, x / d = (m
     const uint64_t m = ((1ull << 32) * ((1ull << l) - d)) / d + 1;
     return m | (uint64_t)l << 32;
 }
+static size_t kc_lit(char *out, char ty, uint64_t v)   /* the literal a marker stands for, written at out (48 bytes) */
+{
+    switch (ty) {
+    case 'i': return (size_t)sprintf(out, "%d", (int)(uint32_t)v);
+    case 'u': return (size_t)sprintf(out, "%uu", (unsigned)v);
+    case 'l': return (size_t)sprintf(out, "%lldll", (long long)v);
+    case 'L': return (size_t)sprintf(out, "%lluull", (unsigned long long)v);
+    case 'f': return (size_t)sprintf(out, "nwc_float(0x%08xu)", (unsigned)v);
+    case 'D': return (size_t)sprintf(out, "%lluull", (unsigned long long)nwc_udiv_magic(v));
+    case 'P': return (size_t)sprintf(out, "0ull");   /* (a frozen program: no step word, the seeds as they are) */
+    default: nwc_fail("kc_lits: marker type %c", ty);
+    }
+}
 static char *klift(const char *s, uint64_t **pv, int *npv)
 {
     *pv = nullptr, *npv = 0;
     if (!strchr(s, '\001')) return strdup(s);
     struct { char ty; uint64_t v; } *P = nullptr;
     int n = 0;
+    /* at most KL_MAX values lifted, and the buffers and values together under KL_ARGS arguments (mcuda's PTX reader takes
+       256, CUDA 4 KB of them); the rest stay literals. A fused map of thousands of distinct offsets (a 25^3 window's taps, before
+       lib/ops.c pool went separable) lifted ~317 KB of them, and mcc refused the kernel */
+    enum { KL_MAX = 160, KL_ARGS = 240 };
+    int nbuf = 0;
+    for (const char *g = strstr(s, "__global__"); g; g = strstr(g + 10, "__global__")) {
+        const char *a = strchr(g, '(');
+        if (a && a - g < 64 && !strncmp(a - 17, "__launch_bounds__", 17)) a = strchr(strchr(a, ')'), '(');
+        if (!a) break;
+        int depth = 0, nb = 1;
+        for (const char *c = a; *c; c++)
+            if (*c == '(') depth++;
+            else if (*c == ')' && !--depth) break;
+            else if (*c == ',' && depth == 1) nb++;
+        if (nb > nbuf) nbuf = nb;
+    }
+    const int cap_n = nbuf + KL_MAX > KL_ARGS ? (KL_ARGS > nbuf ? KL_ARGS - nbuf : 0) : KL_MAX;
     size_t cap = strlen(s) + 64, o = 0;
     char *out = malloc(cap);
     for (const char *q = s; *q;) {
@@ -2095,6 +2125,11 @@ static char *klift(const char *s, uint64_t **pv, int *npv)
         q = e + 1;
         int i = 0;
         while (i < n && !(P[i].ty == ty && P[i].v == v)) i++;
+        if (i == n && n >= cap_n && ty != 'P') {   /* (past the cap: the literal) */
+            if (o + 48 > cap) out = realloc(out, cap = 2 * cap + 48);
+            o += kc_lit(out + o, ty, v);
+            continue;
+        }
         if (i == n) {
             P = realloc(P, sizeof *P * (size_t)(n + 1));
             P[n].ty = ty, P[n].v = v, n++;
@@ -2160,16 +2195,7 @@ char *nwc_kc_lits(char *s)
         }
         char *e;
         const uint64_t v = strtoull(q + 2, &e, 16);
-        switch (q[1]) {
-        case 'i': o += (size_t)sprintf(out + o, "%d", (int)(uint32_t)v); break;
-        case 'u': o += (size_t)sprintf(out + o, "%uu", (unsigned)v); break;
-        case 'l': o += (size_t)sprintf(out + o, "%lldll", (long long)v); break;
-        case 'L': o += (size_t)sprintf(out + o, "%lluull", (unsigned long long)v); break;
-        case 'f': o += (size_t)sprintf(out + o, "nwc_float(0x%08xu)", (unsigned)v); break;
-        case 'D': o += (size_t)sprintf(out + o, "%lluull", (unsigned long long)nwc_udiv_magic(v)); break;
-        case 'P': o += (size_t)sprintf(out + o, "0ull"); break;   /* (a frozen program: no step word, the seeds as they are) */
-        default: nwc_fail("kc_lits: marker type %c", q[1]);
-        }
+        o += kc_lit(out + o, q[1], v);
         q = e + 1;
     }
     out[o] = 0;

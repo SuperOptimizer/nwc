@@ -132,6 +132,41 @@ static int test_fuse_kslots(void)
 }
 NWC_TEST(fuse_kslots);
 
+/* large windows: a 25^3 and a 9^3 mean (mega's CT prior) and a 5^3 max pool, separable (lib/ops.c pool: one pass an axis, not
+   15625 taps in one kernel), and a map of 400 shifted views of one input: thousands of distinct offsets lifted made a kernel of
+   ~317 KB of parameters mcc refused; past jit.c klift's cap they stay literals. Equal to the reference */
+static int test_fuse_bigwin(void)
+{
+    enum { D = 28, NV = 400, L = 1024 };
+    static float x[2 * D * D * D], y[L + NV], o[2][3 * 2 * D * D * D + L];
+    for (int i = 0; i < 2 * D * D * D; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    for (int i = 0; i < L + NV; i++) y[i] = (float)cos(i * 0.13);
+    const int bk = env_backend();
+    for (int pass = 0; pass < 2; pass++) {
+        nwc_set_backend(pass ? bk : BK_REF);
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 5, (int64_t[]){1, 2, D, D, D}, x);
+        nt a = nt_avg_pool(X, (int[]){25, 25, 25}, (int[]){1, 1, 1}, (int[]){12, 12, 12});
+        nt b = nt_avg_pool(X, (int[]){9, 9, 9}, (int[]){1, 1, 1}, (int[]){4, 4, 4});
+        nt m = nt_max_pool(X, (int[]){5, 5, 5}, (int[]){1, 1, 1}, (int[]){2, 2, 2});
+        nt Y = nt_input(NT_F32, 1, (int64_t[]){L + NV}, y), v = nullptr;
+        for (int i = 0; i < NV; i++) {
+            nt t = nt_muls(nt_slice(Y, (int64_t[]){i}, (int64_t[]){i + L}), 1.0 + 0.001 * i);
+            v = v ? nt_add(v, t) : t;
+        }
+        nt_out(nt_concat(4, (nt[]){nt_reshape(a, 1, (int64_t[]){-1}), nt_reshape(b, 1, (int64_t[]){-1}),
+                                    nt_reshape(m, 1, (int64_t[]){-1}), v}, 0), o[pass]);
+        nt_step_end();
+        nt_free_all();
+    }
+    nwc_set_backend(bk);
+    double err = 0;
+    for (int j = 0; j < 3 * 2 * D * D * D + L; j++) err = fmax(err, fabs(o[0][j] - o[1][j]) / (1 + fabs(o[0][j])));
+    printf("  max relative error %.1e\n", err);
+    return !(err < 1e-4);
+}
+NWC_TEST(fuse_bigwin);
+
 /* sibling row reductions of different ops in one kernel (lower.c redfuse on warp reductions): a row's max, then its
    sum of exp(x - max) and its argmax (the lowest index at the max, a max of -index) read the row once together. Against the
    reference, and in fewer kernels than with NWC_NO_REDFUSE=1 */
