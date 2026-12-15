@@ -168,6 +168,85 @@ static int test_fuse_bigwin(void)
 }
 NWC_TEST(fuse_bigwin);
 
+/* a stencil over a transcendental: mega's WSM decoder upsamples a GroupNorm + SiLU x2 with three reads an axis (concats of
+   shifted slices), 27 a value in 3D, then concatenates a skip and convolves, activations in e4m3. The SiLU is stored once at
+   half resolution (lower.c mat_taps), not evaluated at each tap by the kernels reading it: one more kernel than
+   NWC_MAT_TAPS=0, the same values; both near the reference (its e4m3 roundings fall elsewhere) */
+static nt tp_sl(nt x, int a, int64_t lo, int64_t hi)
+{
+    int64_t s[5] = {0}, e[5];
+    for (int i = 0; i < 5; i++) e[i] = nt_dim(x, i);
+    s[a] = lo, e[a] = hi;
+    return nt_slice(x, s, e);
+}
+static nt tp_up2(nt x)
+{
+    for (int a = 2; a < 5; a++) {
+        const int64_t n = nt_dim(x, a);
+        nt pv = nt_concat(2, (nt[]){tp_sl(x, a, 0, 1), tp_sl(x, a, 0, n - 1)}, a), nx = nt_concat(2, (nt[]){tp_sl(x, a, 1, n), tp_sl(x, a, n - 1, n)}, a);
+        nt e = nt_add(nt_muls(x, 0.75), nt_muls(pv, 0.25)), o = nt_add(nt_muls(x, 0.75), nt_muls(nx, 0.25));
+        int64_t s1[6], s2[5];
+        int r = 0;
+        for (int i = 0; i < 5; i++) {
+            s1[r++] = nt_dim(x, i);
+            if (i == a) s1[r++] = 1;
+        }
+        for (int i = 0; i < 5; i++) s2[i] = nt_dim(x, i) * (i == a ? 2 : 1);
+        x = nt_reshape(nt_concat(2, (nt[]){nt_reshape(e, 6, s1), nt_reshape(o, 6, s1)}, a + 1), 5, s2);
+    }
+    return x;
+}
+static int taps_run(int bk, float *o)
+{
+    enum { D = 12 };
+    static float x[4 * D * D * D], k[8 * 8 * D * D * D], p1[8 * 4], pg[8], pb[8], p2[8 * 16 * 27];
+    for (int i = 0; i < 4 * D * D * D; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    for (int i = 0; i < 8 * 8 * D * D * D; i++) k[i] = (float)cos(i * 0.13);
+    for (int i = 0; i < 32; i++) p1[i] = 0.5f * (float)sin(i * 1.7);
+    for (int i = 0; i < 8; i++) pg[i] = 1 + 0.1f * (float)cos(i), pb[i] = 0.1f * (float)sin(i * 2.1);
+    for (int i = 0; i < 8 * 16 * 27; i++) p2[i] = 0.1f * (float)sin(i * 0.71);
+    nwc_set_backend(bk);
+    nt w1 = nt_param("tw1", 5, (int64_t[]){8, 4, 1, 1, 1}), g = nt_param("tg", 1, (int64_t[]){8}), b = nt_param("tb", 1, (int64_t[]){8}),
+       w2 = nt_param("tw2", 5, (int64_t[]){8, 16, 3, 3, 3});
+    nt_param_set(w1, p1), nt_param_set(g, pg), nt_param_set(b, pb), nt_param_set(w2, p2);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){1, 4, D, D, D}, x), K = nt_input(NT_F32, 5, (int64_t[]){1, 8, 2 * D, 2 * D, 2 * D}, k);
+    nt h = nt_silu(nt_group_norm(nt_conv(X, w1, nullptr, nullptr, nullptr, 1), 2, g, b, 1e-5));
+    nt u = nt_concat(2, (nt[]){tp_up2(h), K}, 1);
+    nt_out(nt_conv(u, w2, (int[]){1, 1, 1}, (int[]){1, 1, 1}, nullptr, 1), o);
+    nt_step_end();
+    const int nk = nt_mem_last().kernels;
+    nt_free_all();
+    return nk;
+}
+static int test_fuse_taps(void)
+{
+    enum { N = 8 * 24 * 24 * 24 };
+    static float o[3][N];
+    const int bk = env_backend();
+    /* (the activations stored in e4m3: an elementwise function of stored tensors is otherwise recomputed wherever read, lower.c sfed) */
+    char *act = getenv("NWC_ACT") ? strdup(getenv("NWC_ACT")) : nullptr;
+    setenv("NWC_ACT", "fp8", 1);
+    nwc_jit_reset();
+    taps_run(BK_REF, o[0]);
+    const int k1 = taps_run(bk, o[1]);
+    setenv("NWC_MAT_TAPS", "0", 1);
+    nwc_jit_reset();
+    const int k0 = taps_run(bk, o[2]);
+    unsetenv("NWC_MAT_TAPS");
+    if (act) setenv("NWC_ACT", act, 1), free(act);
+    else unsetenv("NWC_ACT");
+    nwc_jit_reset();
+    nwc_set_backend(bk);
+    double e1 = 0, e0 = 0, d = 0;
+    for (int j = 0; j < N; j++)
+        e1 = fmax(e1, fabs(o[0][j] - o[1][j]) / (1 + fabs(o[0][j]))), e0 = fmax(e0, fabs(o[0][j] - o[2][j]) / (1 + fabs(o[0][j]))),
+        d = fmax(d, fabs(o[1][j] - o[2][j]) / (1 + fabs(o[2][j])));
+    printf("  %d kernels (%d with NWC_MAT_TAPS=0), max relative error %.1e (%.1e), between them %.1e\n", k1, k0, e1, e0, d);
+    return !(e1 < 0.15 && e0 < 0.15 && d < 1e-3 && k1 == k0 + 1);
+}
+NWC_TEST(fuse_taps);
+
 /* sibling row reductions of different ops in one kernel (lower.c redfuse on warp reductions): a row's max, then its
    sum of exp(x - max) and its argmax (the lowest index at the max, a max of -index) read the row once together. Against the
    reference, and in fewer kernels than with NWC_NO_REDFUSE=1 */
