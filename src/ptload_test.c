@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <zstd.h>
 #include "nwc.h"
 
 static const unsigned char fixture[] = {
@@ -358,8 +359,32 @@ static int test_pt_save(void)
     nt_param_get(b, back);
     bad |= back[0] != nb;
     nt_free_all();
-    remove(path), remove(p2);
-    printf("  %s\n", bad ? "FAIL" : "ok (2 parameters round trip, state left out; a base's tensor carried)");
+    /* the same file zstd-compressed (x.pt.zst): read as it is */
+    char p3[620];
+    snprintf(p3, sizeof p3, "%s.zst", p2);
+    {
+        FILE *fi = fopen(p2, "rb");
+        fseek(fi, 0, SEEK_END);
+        const long n = ftell(fi);
+        rewind(fi);
+        void *raw = malloc((size_t)n), *z = malloc(ZSTD_compressBound((size_t)n));
+        bad |= fread(raw, 1, (size_t)n, fi) != (size_t)n;
+        fclose(fi);
+        const size_t zn = ZSTD_compress(z, ZSTD_compressBound((size_t)n), raw, (size_t)n, 3);
+        FILE *fo = fopen(p3, "wb");
+        bad |= ZSTD_isError(zn) || fwrite(z, 1, zn, fo) != zn;
+        fclose(fo);
+        free(raw), free(z);
+    }
+    a = nt_param("enc.w", 3, (int64_t[]){2, 3, 4}), b = nt_param("enc.b", 0, nullptr);
+    bad |= nt_load_pt(p3, "model", nullptr) != 2;
+    nt_param_get(a, back);
+    for (int i = 0; i < 24; i++) bad |= back[i] != va[i];
+    nt_param_get(b, back);
+    bad |= back[0] != nb;
+    nt_free_all();
+    remove(path), remove(p2), remove(p3);
+    printf("  %s\n", bad ? "FAIL" : "ok (2 parameters round trip, state left out; a base's tensor carried; .pt.zst read)");
     return bad;
 }
 NWC_TEST_F(pt_save, NWC_T_QUICK);
