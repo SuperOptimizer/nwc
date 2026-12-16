@@ -1553,6 +1553,8 @@ static void find_vnorm(lw *L, const int *mat, int nr, nt_node *const *roots, int
         if (is_leaf(y) || y->op != OP_CONV || !vs_conv(L, y) || L->slot[iy] < 0 || p->slot[L->slot[iy]].kind != SB_TEMP || L->ep[iy] || L->fq[iy] ||
             L->absorb[iy] || L->stat_of[iy] >= 0 || L->vst_of[iy] >= 0 || L->m2_of[iy] >= 0)
             continue;
+        const char *cm = getenv("NWC_VNORM_CMAX");   /* (the most output channels; job 696: 32 at 192^3 won, 64 at 96^3 lost) */
+        if (cm && y->shape[1] > atoll(cm)) continue;
         int nv = 0, ok = 1;
         for (int i = 0; i < n; i++) nv += L->vst_of[i] == iy;
         for (int i = 0; i < n && ok; i++) ok = L->ep[i] != iy + 1 && L->stat_of[i] != iy && L->m2_of[i] != iy;
