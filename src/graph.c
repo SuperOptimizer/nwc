@@ -627,6 +627,21 @@ nt nwc_act_store_out(nt y)
             return nt_add(nwc_act_quant(y->in[k], 0), y->in[1 - k]);
     return y;
 }
+/* NWC_TOK_SITES=1: a token tensor [...][C] (C a multiple of 32: a transformer's GEMM output, its activations) a site, stored in
+   blocks of 32 along C (as prec.c qa_wrap stores a GEMM's A: the [M][C] rows viewed [1][C][M], the stored axis the channels).
+   Numbered after every other site (staged_late), so the sites without it keep their numbers (auto's table keys); off by
+   default for the same reason */
+nt nt_act_store(nt y)
+{
+    const char *e = getenv("NWC_TOK_SITES");
+    const int R = y->rank;
+    if (!e || strcmp(e, "1") || !nwc_act_out() || R < 2 || y->shape[R - 1] % 32 || nwc_numel(y) < 1 << 16 || nwc_is_stored(y)) return y;
+    const int64_t C = y->shape[R - 1], M = nwc_numel(y) / C;
+    nt x = nt_reshape(nt_transpose(nt_reshape(y, 2, (int64_t[]){M, C}), 0, 1), 3, (int64_t[]){1, C, M});
+    nt q = nwc_act_quant(x, 0);
+    if (q != x && q->op == OP_QUANT && q->a[4] == psite && psite > 0) psite--, q->a[4] = -++plate;
+    return q == x ? y : nt_reshape(nt_transpose(nt_reshape(q, 2, (int64_t[]){C, M}), 0, 1), R, y->shape);
+}
 /* x computed elementwise and through movement ops from stored tensors (at least one of role grad), nothing else of a
    comparable size (small operands: statistics, parameters); budget bounds the walk */
 static int fed_walk(const nt_node *t, int64_t big, int grad, int *seen, int *budget)

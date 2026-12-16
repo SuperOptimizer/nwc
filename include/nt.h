@@ -59,6 +59,9 @@ nt nt_state_dt(const char *name, nt_dtype dt, int rank, const int64_t *shape);  
    even) now and at every nt_param_set; a value assigned to it is rounded by the store (nearest even: nt_opt_step rounds its
    updates stochastically first, NWC_MASTER_BF16). Before the first data-parallel step */
 void nt_param_bf16(nt p);
+/* a transformer's token tensor [...][C] its backward pass reads (a GEMM output, an activation): under NWC_TOK_SITES=1 a precision
+   site (NWC_PREC), stored in its format in blocks of 32 along C; else y itself */
+nt nt_act_store(nt y);
 int nt_param_is_bf16(nt p);
 void nt_param_set(nt p, const float *data);                                /* host values into a parameter or state */
 void nt_param_get(nt p, float *data);
