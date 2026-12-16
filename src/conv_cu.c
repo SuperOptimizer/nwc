@@ -1799,7 +1799,10 @@ static int64_t out_dx(const jprog *p, const kern *k)
 static void fwd_vstats(sbuf *b, const jprog *p, const kern *k, const dplan *c)
 {
     if (!c->vs) return;
-    char *ot = k->oex ? stat_text(k, k->oex, 20) : nullptr, *xt[8];
+    char *ot = k->oex && !k->vn ? stat_text(k, k->oex, 20) : nullptr, *xt[8];   /* (vn: the sums of the accumulator; oex reads their totals) */
+    if (k->vn)
+        for (int a = 0; a < k->nxo; a++)
+            for (int j = 0; j < c->NT; j++) sb(b, "    float vt%d_%d_0, vt%d_%d_1;\n", a, j, a, j);
     for (int a = 0; a < k->nxo; a++) {
         if ((int)p->slot[k->xo[a]].dt != NT_F32) nwc_fail("conv: a per-voxel sum stored %d", (int)p->slot[k->xo[a]].dt);
         xt[a] = stat_text(k, k->xr[a], 24);
@@ -1829,6 +1832,7 @@ static void fwd_vstats(sbuf *b, const jprog *p, const kern *k, const dplan *c)
                     for (int m = 4; m <= 16; m *= 2) sb(b, "        vs%d += __shfl_xor_sync(0xffffffffu, vs%d, %d);\n", a, a, m);
                 }
             const int64_t cl = p->slot[k->xo[0]].cl;
+            for (int a = 0; k->vn && a < k->nxo; a++) sb(b, "        vt%d_%d_%d = vs%d;\n", a, j, x, a);
             for (int a = 0; a < k->nxo; a++) {
                 const int64_t ca = p->slot[k->xo[a]].cl;
                 sb(b, "        if (g == 0 && in) b%d[(((int64_t)n * %lld + oz) * %lld + oy) * %lldll * %lld + (int64_t)ox * %lld] = vs%d;\n", k->xo[a], (long long)O0, (long long)O1,
@@ -1895,6 +1899,7 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c,
                         if (x) sb(b, "            if (ox + 1 < %lld) {\n", (long long)c->O[2]);
                         else sb(b, "            {\n");
                         sb(b, "                const int64_t v10 = n, v11 = co, v12 = oz, v13 = oy, v14 = ox + %d;\n", x);
+                        for (int a = 0; k->vn && a < k->nxo; a++) sb(b, "                const float v%d = vt%d_%d_%d;\n                (void)v%d;\n", 15 + a, a, j, x, 15 + a);
                         sb(b, "                const float ev = d%d_%d_%d;\n%s", i, j, 2 * h + x, ot);
                         sb(b, "                b%d[o + %lld] = t%d;\n", k->out, x ? (long long)out_dx(p, k) : 0ll, k->oex);
                         /* (the stored format's value, from this one: quantised after the loop by fwd_store_q) */

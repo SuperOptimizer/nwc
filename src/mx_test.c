@@ -656,10 +656,10 @@ static int test_qst_absorb(void)
     setenv("NWC_ACT", "fp8", 1), setenv("NWC_GEMM", "bf16", 1);
     int64_t nk[2];
     for (int r = 0; r < 2; r++) {
-        if (r) setenv("NWC_NO_QABS", "1", 1), setenv("NWC_QST_SMALL", "0", 1);   /* (and the input's 4-channel blocks a tile of 32 positions) */
+        if (r) setenv("NWC_NO_QABS", "1", 1), setenv("NWC_QST_SMALL", "0", 1), setenv("NWC_NO_VNORM", "1", 1);   /* (and the input's 4-channel blocks a tile of 32 positions) */
         qa_net(D, w, o[r], &nk[r]);
     }
-    unsetenv("NWC_NO_QABS"), unsetenv("NWC_QST_SMALL"), unsetenv("NWC_ACT"), unsetenv("NWC_GEMM");
+    unsetenv("NWC_NO_QABS"), unsetenv("NWC_QST_SMALL"), unsetenv("NWC_NO_VNORM"), unsetenv("NWC_ACT"), unsetenv("NWC_GEMM");
     nwc_set_backend(BK_CPU);
     int64_t nd = 0;
     double ma = 0;

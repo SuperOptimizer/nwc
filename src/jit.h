@@ -159,6 +159,8 @@ typedef struct {
     int oex2, gout2;
     int oex;                          /* CONV forward form: the value it stores, an expression of its output (the load epi) at v10..v14
                                          (n, co, z, y, x) and of small or same-shaped buffers (lower.c find_epis); 0: the output itself */
+    int vn;                           /* CONV forward form: its epilogue value oex reads its per-voxel sums' totals (v15 + j; lower.c
+                                         find_vnorm: a channel norm applied in the epilogue), its sums of the accumulator itself */
     int q2, q2x;                      /* ... and a stored format of a function of that value (q2x: of the load epi, v10..v14), slot q2 + 1
                                          (0: none), written by the same epilogue (lower.c find_epis; seed qseed) */
     uint64_t qseed;                   /* ... with this rounding seed (0 nearest) */

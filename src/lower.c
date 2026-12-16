@@ -268,6 +268,9 @@ typedef struct {
     int nvsub, vsubx[4];   /* while building those: nodes expr reads as the expressions vsubx (a sum's total) */
     int *qab;         /* by list index: a map node the QST kernel of list index qab - 1 computes and stores, its operand (find_qabs); else 0 */
     char *qsk;        /* ... and those QSTs (built at the map's place) */
+    int *vn;          /* by list index: a direct conv whose epilogue computes the map vn - 1 from its output and its per-voxel sums
+                         (find_vnorm; built at the conv's place); else 0 */
+    char *vnsk;       /* ... those maps (not built at their own place) */
     int qcur;         /* the list index + 1 of the node whose kernel is being built */
     nt_node *vsub[4], *vsy;   /* ... and the conv: an elementwise node after it is evaluated, not read from its buffer */
 } lw;
@@ -1171,6 +1174,8 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
     if (sy != t && sy->op == OP_QUANT) {
         /* (each phase's; the stored value a function of the output, find_dg_epi / fq_conv: kern qx, dg_epi_setup below) */
         k->qo = (int)p->slot[k->out].dt, k->qseed = (uint64_t)sy->a[2];
+    } else if (sy != t && L->vn && L->vn[t->lix - 1] == sy->lix) {
+        k->vn = 1;   /* (find_vnorm: its value after the sums, below) */
     } else if (sy != t) {   /* find_epis: sy elementwise in the conv's output, at the epilogue's v10 .. v14 (n, co, z, y, x) */
         xpool *x = &k->p;
         int ve[5];
@@ -1218,7 +1223,31 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
                 cw->sts[cw->nst++] = ss, x_load(&cw->p, ss, x_ci(&cw->p, 0));
             }
         }
-    add_vstats(L, t, sy);
+    add_vstats(L, t, k->vn ? t : sy);
+    if (k->vn) {   /* find_vnorm: sy of the accumulator (the load epi) and of the sums' voxel totals (v15 + j), after them */
+        xpool *x = &k->p;
+        int ve[5];
+        for (int d = 0; d < 5; d++) x->vext[10 + d] = t->shape[d], ve[d] = x_var(x, 10 + d);
+        if (k->nxo > 4) nwc_fail("lower: a normed epilogue of %d sums", k->nxo);
+        L->vsy = t, L->nvsub = k->nxo;
+        for (int j = 0; j < k->nxo; j++) {
+            int si = -1;
+            for (int i = 0; i < L->g.n && si < 0; i++)
+                if (L->vst_of[i] == t->lix - 1 && L->slot[i] == k->xo[j]) si = i;
+            if (si < 0) nwc_fail("lower: a normed epilogue's sum not found");
+            L->vsub[j] = L->g.list[si], L->vsubx[j] = x_fvar(x, 15 + j), x->vext[15 + j] = 2;
+        }
+        L->epi = t, L->epi_load = k->epi;
+        k->oex = expr(L, sy, ve, 1);
+        L->vsy = nullptr, L->nvsub = 0;
+        for (int j = 0; j < L->g.n; j++)
+            if (L->ep[j] == -sy->lix) {   /* (its stored format too, a function of sy read as the load epi) */
+                nt_node *q = L->g.list[j];
+                L->epi = sy;
+                k->q2 = L->slot[j] + 1, k->qseed = (uint64_t)q->a[2], k->q2x = expr(L, q->in[0], ve, 0);
+            }
+        L->epi = nullptr;
+    }
     if (k->nst) {   /* the sums' exact accumulators, flags and counter (conv_cu.c stats_part), zeroed by the CONVW kernel too */
         const int ps = new_slot(p, NT_F32, nwc_conv_part_floats(k));
         k->part = ps + 1;
@@ -1454,6 +1483,108 @@ static void find_dg_epi(lw *L, int *mat, int nr, nt_node *const *roots, int back
         for (int r = 0; r < nr; r++) root |= roots[r] == c;
         if (root) continue;
         L->fq[i] = 1, L->fqx[i] = c->lix, mat[c->lix - 1] = 0;
+    }
+}
+
+/* A channel norm applied in the conv's epilogue: a map z of a direct forward conv's output y and of y's per-voxel channel sums
+   (find_vstats: the epilogue totals them per voxel) - a channel LayerNorm's (y - m) r g + b, its ReLU, a residual added - is
+   computed by the conv's epilogue after its sums (kern vn): y is not written, nor read back by z's map kernel (mega's ink
+   encoder at 192^3: its stem and stage 0's convs, 905 MB written and read each). z reads y at its own index, the sums through
+   a broadcast along the channels and elementwise nodes (those after y with buffers evaluated there, expr's vsy), small
+   things, and buffers ready before the conv (the kernel is built at y's place: what reads the sums' buffers after it, a norm's
+   statistics kernels, finds them written); y has no other reader. A stored format of a function of z alone is written by the
+   same epilogue (kern q2). GPU, NWC_GEMM=bf16; NWC_NO_VNORM=1: off */
+static int vs_conv(const lw *L, const nt_node *y);
+static int ep_fz(const lw *L, const int *mat, const nt_node *t, const nt_node *z, int64_t n, int depth);
+static int ep_lim;
+static int vn_walk(const lw *L, const nt_node *t, const nt_node *y, int iy, int64_t n, int same, int mv, int *nbig, int depth)
+{
+    if (depth > 64) return 0;
+    if (t->op == OP_CONST) return 1;
+    const int i = t->lix - 1;
+    if (t == y) return same;
+    if (L->vst_of[i] == y->lix - 1) return !mv;   /* (its voxel's total) */
+    if (is_leaf(t)) return nwc_numel(t) * 8 < n || (same && t->rank == y->rank && !memcmp(t->shape, y->shape, sizeof *t->shape * (size_t)t->rank) && ++*nbig <= 2);
+    const int s = L->slot[i];
+    const int inl = !is_leaf(t) && t->id > y->id && ((is_elem(t->op) && t->op != OP_QUANT) || t->op == OP_EXPAND);   /* (expr's vsy rule) */
+    if (s >= 0 && !inl) {   /* (read from its buffer: written before the conv) */
+        if (i >= iy || (L->vn && L->vn[i]) || (L->vnsk && L->vnsk[i])) return 0;
+        return nwc_numel(t) * 8 < n || (same && t->rank == y->rank && !memcmp(t->shape, y->shape, sizeof *t->shape * (size_t)t->rank) && ++*nbig <= 2);
+    }
+    if (is_kernel_op(t) || t->op == OP_RAND || t->op == OP_QUANT || t->op == OP_GATHER) return 0;
+    int sm = same, m2 = mv;
+    if (t->op == OP_EXPAND) {   /* (a broadcast along the channels of [N][1][spatial]: the voxel's own) */
+        const nt_node *a = t->in[0];
+        sm = 0;
+        if (!(a->rank == 5 && a->shape[0] == y->shape[0] && a->shape[1] == 1 && !memcmp(a->shape + 2, y->shape + 2, 3 * sizeof *a->shape))) m2 = 1;
+    } else if (is_move(t->op)) sm = 0, m2 = 1;
+    else if (!is_elem(t->op)) return 0;
+    else if (t->rank != y->rank || memcmp(t->shape, y->shape, sizeof *t->shape * (size_t)t->rank)) sm = 0;
+    for (int k = 0; k < t->nin; k++)
+        if (!vn_walk(L, t->in[k], y, iy, n, sm, m2, nbig, depth + 1)) return 0;
+    return 1;
+}
+/* every reader of t (y, or a node without a buffer of y) is z's expression, a sum of y's the epilogue adds, or such a node */
+static int vn_users(const lw *L, const nt_node *t, const nt_node *z, const nt_node *y, int depth)
+{
+    if (depth > 64) return 0;
+    for (int u = t->lix; u < L->g.n; u++) {
+        const nt_node *w = L->g.list[u];
+        int rd = 0;
+        for (int k = 0; k < w->nin; k++) rd |= w->in[k] == t;
+        if (!rd || w == z || L->vst_of[u] == y->lix - 1) continue;
+        if (L->slot[u] >= 0 || is_kernel_op(w) || is_leaf(w) || !vn_users(L, w, z, y, depth + 1)) return 0;
+    }
+    return 1;
+}
+static void find_vnorm(lw *L, const int *mat, int nr, nt_node *const *roots, int backend)
+{
+    const char *e = getenv("NWC_NO_VNORM"), *gm = getenv("NWC_GEMM");
+    if (backend != BK_GPU || (e && strcmp(e, "0")) || !gm || strcmp(gm, "bf16")) return;
+    const jprog *p = L->p;
+    const int n = L->g.n;
+    for (int iy = 0; iy < n; iy++) {
+        nt_node *y = L->g.list[iy];
+        if (is_leaf(y) || y->op != OP_CONV || !vs_conv(L, y) || L->slot[iy] < 0 || p->slot[L->slot[iy]].kind != SB_TEMP || L->ep[iy] || L->fq[iy] ||
+            L->absorb[iy] || L->stat_of[iy] >= 0 || L->vst_of[iy] >= 0 || L->m2_of[iy] >= 0)
+            continue;
+        int nv = 0, ok = 1;
+        for (int i = 0; i < n; i++) nv += L->vst_of[i] == iy;
+        for (int i = 0; i < n && ok; i++) ok = L->ep[i] != iy + 1 && L->stat_of[i] != iy && L->m2_of[i] != iy;
+        for (int r = 0; r < nr && ok; r++) ok = roots[r] != y;
+        if (!nv || nv > 4 || !ok) continue;
+        /* (the map: the first after y of y's shape, with a buffer, that the walk accepts) */
+        int iz = -1;
+        for (int i = iy + 1; i < n && iz < 0; i++) {
+            nt_node *z = L->g.list[i];
+            const int s = L->slot[i];
+            if (s < 0 || is_leaf(z) || is_kernel_op(z) || !is_elem(z->op) || z->op == OP_QUANT || z->dt != NT_F32 || p->slot[s].kind != SB_TEMP ||
+                p->slot[s].dt != NT_F32 || z->rank != 5 || memcmp(z->shape, y->shape, sizeof z->shape) || L->ep[i] || L->absorb[i] || L->fq[i] || L->sq[i] ||
+                L->stat_of[i] >= 0 || L->vst_of[i] >= 0 || L->m2_of[i] >= 0 || L->qsum[i] >= 0 || (L->bfm && L->bfm[i]))
+                continue;
+            int nbig = 0;
+            if (vn_walk(L, z, y, iy, nwc_numel(z), 1, 0, &nbig, 0) && vn_users(L, y, z, y, 0)) iz = i;
+        }
+        if (iz < 0) continue;
+        nt_node *z = L->g.list[iz];
+        if (!L->vn) L->vn = calloc((size_t)n, sizeof *L->vn), L->vnsk = calloc((size_t)n, 1);
+        L->vn[iy] = iz + 1, L->vnsk[iz] = 1, L->ep[iz] = iy + 1;
+        if (getenv("NWC_VNORM_LOG")) fprintf(stderr, "nwc vnorm: conv %d -> map %d [%lld x %lld], %d sums\n", iy, iz, (long long)z->shape[1], (long long)(nwc_numel(z) / z->shape[1]), nv);
+        /* (a stored format of a function of z alone: the epilogue writes it too) */
+        for (int j = iz + 1; j < n; j++) {
+            nt_node *q = L->g.list[j];
+            if (!is_qst(q) || L->slot[j] < 0 || L->fq[j] || L->sq[j] || L->qsum[j] >= 0 || L->ep[j] || q->rank != 5 || memcmp(q->shape, z->shape, sizeof z->shape))
+                continue;
+            int rq = 0;
+            for (int r = 0; r < nr; r++) rq |= roots[r] == q;
+            ep_lim = iy;
+            const int fz = rq ? -1 : ep_fz(L, mat, q->in[0], z, nwc_numel(z), 0);
+            ep_lim = 1 << 30;
+            if (fz == 1) {
+                L->ep[j] = -(iz + 1);
+                break;
+            }
+        }
     }
 }
 
@@ -4513,6 +4644,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     for (int i = 0; i < n; i++) L.vst_of[i] = -1;
     if (backend == BK_GPU) find_vstats(&L, nr, roots);
     lower_layout(&L, nr, roots);
+    find_vnorm(&L, mat, nr, roots, backend);
     /* an inference graph's materialised conv operand (NWC_INF_MAT) read only by direct forward convs on the bf16 mma: stored
        bf16 (each conv rounds it so when staging it anyway), written by a QST kernel. NWC_INF_BF16=1; off by default: winding infer
        (PRO 4500, untuned) 465 -> 466 ms, the 192^3 concat writers 6.65 -> 5.11 and 5.52 -> 3.64 ms but the 3x3 convs staging the
@@ -4604,8 +4736,8 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         const int q = L.qsum[i];
         if (q >= 0 && q < i) continue;   /* (a QST and the SUM it computes: built at the first of the two) */
         const int b0 = q >= 0 && L.g.list[i]->op == OP_SUM ? q : i;
-        if (L.qsk && L.qsk[b0]) continue;   /* (find_qabs: built at its operand's place) */
-        const int b = L.qab && L.qab[b0] ? L.qab[b0] - 1 : b0;   /* (... the QST that computes the map, there) */
+        if ((L.qsk && L.qsk[b0]) || (L.vnsk && L.vnsk[b0])) continue;   /* (find_qabs, find_vnorm: built at another's place) */
+        const int b = L.qab && L.qab[b0] ? L.qab[b0] - 1 : L.vn && L.vn[b0] ? L.vn[b0] - 1 : b0;   /* (... the kernel that computes it, there) */
         if (L.slot[b0] >= 0 && p->slot[L.slot[b0]].kind == SB_TEMP && L.stat_of[b0] < 0 && L.vst_of[b0] < 0 && !(L.absorb[b0] & 1) && L.ep[b0] >= 0) {
             const int nk0 = p->nk;
             build_kernel(&L, L.g.list[b], L.slot[b]);
@@ -4710,7 +4842,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     }
     if (getenv("NWC_KDUMP")) kdump(p);
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(pure), free(sfed), free(nsh), free(L.absorb), free(L.slot), free(L.stat_of), free(L.vst_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm), free(L.upd), free(L.qab), free(L.qsk);
+    free(mat), free(pure), free(sfed), free(nsh), free(L.absorb), free(L.slot), free(L.stat_of), free(L.vst_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm), free(L.upd), free(L.qab), free(L.qsk), free(L.vn), free(L.vnsk);
     release(&L.g);
     roofline(p);
     nwc_plan(p);   /* the arena: temporaries, and on the GPU the inputs too (plan.c) */
