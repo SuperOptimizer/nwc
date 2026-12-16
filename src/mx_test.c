@@ -643,7 +643,7 @@ static void qa_net(int D, float *const *w, float *o, int64_t *nk)
 static int test_qst_absorb(void)
 {
     if (!have_gpu()) return NWC_SKIP;
-    const int D = 6;
+    const int D = 32;
     const int64_t C = 32, V = (int64_t)D * D * (D + 2), nw[6] = {C * 27, C * C * 27, C * C * 27, C * C * 27, 6 * C, V};
     const int64_t no = 2 * C * V + C * V / 8;
     float *w[6], *o[2] = {calloc((size_t)no, sizeof(float)), calloc((size_t)no, sizeof(float))};

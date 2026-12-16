@@ -1171,11 +1171,12 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         k->ga = x_load(&k->p, xq, f);
     } else k->ga = Q ? s2d_x(L, t, v, Q) : expr(L, sq ? X->in[0] : X, v, 0);
     if (sq) k->sxl = staged_load(L, k, v, dc), k->sqseed = (uint64_t)X->a[2];
-    if (sy != t && sy->op == OP_QUANT) {
+    if (sy != t && L->vn && L->vn[t->lix - 1] == sy->lix) {
+        k->vn = 1;   /* (find_vnorm: its value after the sums, below; a stored format's, kern qo / qx) */
+        if (sy->op == OP_QUANT) k->qo = (int)p->slot[k->out].dt, k->qseed = (uint64_t)sy->a[2];
+    } else if (sy != t && sy->op == OP_QUANT) {
         /* (each phase's; the stored value a function of the output, find_dg_epi / fq_conv: kern qx, dg_epi_setup below) */
         k->qo = (int)p->slot[k->out].dt, k->qseed = (uint64_t)sy->a[2];
-    } else if (sy != t && L->vn && L->vn[t->lix - 1] == sy->lix) {
-        k->vn = 1;   /* (find_vnorm: its value after the sums, below) */
     } else if (sy != t) {   /* find_epis: sy elementwise in the conv's output, at the epilogue's v10 .. v14 (n, co, z, y, x) */
         xpool *x = &k->p;
         int ve[5];
@@ -1210,7 +1211,7 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         x_load(&k->p, ms, x_ci(&k->p, 0));   /* (an argument of the kernel) */
     }
     kern *cw = &p->k[p->nk - 2];
-    if (sy != t && sy->op == OP_QUANT && sy->in[0] != t) dg_epi_setup(L, t, sy, cw);
+    if (sy != t && sy->op == OP_QUANT && sy->in[0] != t && !k->vn) dg_epi_setup(L, t, sy, cw);
     for (int i = 0; i < L->g.n; i++)
         if (L->stat_of[i] == sy->lix - 1) {
             add_stat(L, sy, L->g.list[i]);
@@ -1238,7 +1239,8 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
             L->vsub[j] = L->g.list[si], L->vsubx[j] = x_fvar(x, 15 + j), x->vext[15 + j] = 2;
         }
         L->epi = t, L->epi_load = k->epi;
-        k->oex = expr(L, sy, ve, 1);
+        if (sy->op == OP_QUANT) k->qx = expr(L, sy->in[0], ve, 0) + 1;   /* (its stored format only: fwd_store_q) */
+        else k->oex = expr(L, sy, ve, 1);
         L->vsy = nullptr, L->nvsub = 0;
         for (int j = 0; j < L->g.n; j++)
             if (L->ep[j] == -sy->lix) {   /* (its stored format too, a function of sy read as the load epi) */
@@ -1493,7 +1495,8 @@ static void find_dg_epi(lw *L, int *mat, int nr, nt_node *const *roots, int back
    a broadcast along the channels and elementwise nodes (those after y with buffers evaluated there, expr's vsy), small
    things, and buffers ready before the conv (the kernel is built at y's place: what reads the sums' buffers after it, a norm's
    statistics kernels, finds them written); y has no other reader. A stored format of a function of z alone is written by the
-   same epilogue (kern q2). GPU, NWC_GEMM=bf16; NWC_NO_VNORM=1: off */
+   same epilogue (kern q2); a stored format of such a map read by nothing else, by the epilogue alone (kern qo / qx). GPU,
+   NWC_GEMM=bf16; NWC_NO_VNORM=1: off; NWC_VNORM_LOG=1 (2, 3: more): its choices */
 static int vs_conv(const lw *L, const nt_node *y);
 static int ep_fz(const lw *L, const int *mat, const nt_node *t, const nt_node *z, int64_t n, int depth);
 static int ep_lim;
@@ -1508,7 +1511,9 @@ static int vn_walk(const lw *L, const nt_node *t, const nt_node *y, int iy, int6
     const int s = L->slot[i];
     const int inl = !is_leaf(t) && t->id > y->id && ((is_elem(t->op) && t->op != OP_QUANT) || t->op == OP_EXPAND);   /* (expr's vsy rule) */
     if (s >= 0 && !inl) {   /* (read from its buffer: written before the conv) */
-        if (i >= iy || (L->vn && L->vn[i]) || (L->vnsk && L->vnsk[i])) return 0;
+        const int at = L->vnsk && L->vnsk[i] ? L->ep[i] - 1 : i;   /* (a map a conv's epilogue computes: written at the conv's place) */
+        if (at >= iy || (L->vn && L->vn[i])) return 0;
+        if (getenv("NWC_VNORM_LOG") && atoi(getenv("NWC_VNORM_LOG")) > 2) fprintf(stderr, "nwc vnorm:   reads node %d %s slot %d (conv %d)\n", i, nwc_op_name[t->op], s, iy);
         return nwc_numel(t) * 8 < n || (same && t->rank == y->rank && !memcmp(t->shape, y->shape, sizeof *t->shape * (size_t)t->rank) && ++*nbig <= 2);
     }
     if (is_kernel_op(t) || t->op == OP_RAND || t->op == OP_QUANT || t->op == OP_GATHER) return 0;
@@ -1552,6 +1557,7 @@ static void find_vnorm(lw *L, const int *mat, int nr, nt_node *const *roots, int
         for (int i = 0; i < n; i++) nv += L->vst_of[i] == iy;
         for (int i = 0; i < n && ok; i++) ok = L->ep[i] != iy + 1 && L->stat_of[i] != iy && L->m2_of[i] != iy;
         for (int r = 0; r < nr && ok; r++) ok = roots[r] != y;
+        if (getenv("NWC_VNORM_LOG") && atoi(getenv("NWC_VNORM_LOG")) > 1) fprintf(stderr, "nwc vnorm: conv %d: %d sums, ok %d\n", iy, nv, ok);
         if (!nv || nv > 4 || !ok) continue;
         /* (the map: the first after y of y's shape, with a buffer, that the walk accepts) */
         int iz = -1;
@@ -1563,7 +1569,25 @@ static void find_vnorm(lw *L, const int *mat, int nr, nt_node *const *roots, int
                 L->stat_of[i] >= 0 || L->vst_of[i] >= 0 || L->m2_of[i] >= 0 || L->qsum[i] >= 0 || (L->bfm && L->bfm[i]))
                 continue;
             int nbig = 0;
-            if (vn_walk(L, z, y, iy, nwc_numel(z), 1, 0, &nbig, 0) && vn_users(L, y, z, y, 0)) iz = i;
+            const int w = vn_walk(L, z, y, iy, nwc_numel(z), 1, 0, &nbig, 0), u = w && vn_users(L, y, z, y, 0);
+            if (getenv("NWC_VNORM_LOG") && atoi(getenv("NWC_VNORM_LOG")) > 1) fprintf(stderr, "nwc vnorm: conv %d, map %d %s: walk %d users %d\n", iy, i, nwc_op_name[z->op], w, u);
+            if (u) iz = i;
+        }
+        /* (or a stored format of such a map read by nothing else, written by a QST kernel: the epilogue stores the format only) */
+        for (int i = iy + 1; i < n && iz < 0; i++) {
+            nt_node *q = L->g.list[i];
+            if (!is_qst(q) || is_leaf(q->in[0]) || L->slot[i] < 0 || p->slot[L->slot[i]].kind != SB_TEMP || L->fq[i] || L->sq[i] || L->qsum[i] >= 0 || L->ep[i] ||
+                (L->bfm && L->bfm[i]) || q->rank != 5 || memcmp(q->shape, y->shape, sizeof q->shape) || (q->a[0] != NT_FMT_MX8 && q->a[0] != NT_FMT_MX4))
+                continue;
+            int nbig = 0;
+            const int w = vn_walk(L, q->in[0], y, iy, nwc_numel(q), 1, 0, &nbig, 0), u = w && vn_users(L, y, q, y, 0);
+            if (getenv("NWC_VNORM_LOG") && atoi(getenv("NWC_VNORM_LOG")) > 1) fprintf(stderr, "nwc vnorm: conv %d, stored format %d: walk %d users %d\n", iy, i, w, u);
+            if (u) {
+                if (!L->vn) L->vn = calloc((size_t)n, sizeof *L->vn), L->vnsk = calloc((size_t)n, 1);
+                L->vn[iy] = i + 1, L->vnsk[i] = 1, L->fq[i] = 1, L->fqx[i] = iy + 1;
+                if (getenv("NWC_VNORM_LOG")) fprintf(stderr, "nwc vnorm: conv %d -> stored format %d [%lld x %lld]\n", iy, i, (long long)q->shape[1], (long long)(nwc_numel(q) / q->shape[1]));
+                iz = -2;
+            }
         }
         if (iz < 0) continue;
         nt_node *z = L->g.list[iz];

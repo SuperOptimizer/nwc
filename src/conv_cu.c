@@ -1608,6 +1608,8 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
             if (qxe)
                 sb(b, "        const int64_t v10 = n, v12 = oz < %lld ? oz : %lld, v13 = oy < %lld ? oy : %lld, v14 = ox < %lld ? ox : %lld;\n", O0, O0 - 1, O1, O1 - 1,
                    O2, O2 - 1);
+            for (int a = 0; qxe && k->vn && !k->oex && a < k->nxo; a++)   /* (lower.c find_vnorm: the sums' totals the stored value reads) */
+                sb(b, "        const float v%d = vt%d_%d_%d;\n        (void)v%d;\n", 15 + a, a, j, x, 15 + a);
             for (int i0 = 0; i0 < c->MT;) {
                 int i1 = i0 + 1;
                 while (i1 < c->MT && (i1 * 16) / bw == (i0 * 16) / bw) i1++;
@@ -1677,7 +1679,7 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
    slice at a time ([voxel][33]), then a thread a voxel evaluates the expression for the slice's channels (its other operands read
    along x: coalesced), rounds the block (the same scale rule, keys and codes as fwd_store_q and the QST kernel) and stores its
    16 / 32 code bytes and scale; the channel sums (find_qsums' SUM) by warp shuffles into ss after the tile */
-static int qx_tiled(const jprog *p, const kern *k) { return k->qx && (k->qo == ST_MX4 || k->qo == ST_MX8) && !k->dph[0]; }
+static int qx_tiled(const jprog *p, const kern *k) { return k->qx && (k->qo == ST_MX4 || k->qo == ST_MX8) && !k->dph[0] && !k->vn; }   /* (vn: fwd_store_q, the sums' totals at hand) */
 static void fwd_store_qx(sbuf *b, const jprog *p, const kern *k, const dplan *c)
 {
     const jslot *q = &p->slot[k->out];
@@ -1895,17 +1897,23 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c,
                 sb(b, "            const int64_t o = %s;\n", oi);
                 if (k->oex) {   /* (lower.c find_epis: the stored value an expression of the accumulator, ev) */
                     char *ot = stat_text(k, k->oex, 16), *qt = k->q2 ? stat_text(k, k->q2x, 20) : nullptr;
+                    /* (pair: both columns' values, then one 8-byte store - two 4-byte ones a column apart half-filled the
+                       sectors each. NWC_EPI_PAIR=0: not) */
+                    const int ep2 = pair && (int)p->slot[k->out].dt == NT_F32 && !(getenv("NWC_EPI_PAIR") && !strcmp(getenv("NWC_EPI_PAIR"), "0"));
+                    if (ep2) sb(b, "            float zp0, zp1;\n");
                     for (int x = 0; x < 2; x++) {
-                        if (x) sb(b, "            if (ox + 1 < %lld) {\n", (long long)c->O[2]);
+                        if (x && !ep2) sb(b, "            if (ox + 1 < %lld) {\n", (long long)c->O[2]);
                         else sb(b, "            {\n");
                         sb(b, "                const int64_t v10 = n, v11 = co, v12 = oz, v13 = oy, v14 = ox + %d;\n", x);
                         for (int a = 0; k->vn && a < k->nxo; a++) sb(b, "                const float v%d = vt%d_%d_%d;\n                (void)v%d;\n", 15 + a, a, j, x, 15 + a);
                         sb(b, "                const float ev = d%d_%d_%d;\n%s", i, j, 2 * h + x, ot);
-                        sb(b, "                b%d[o + %lld] = t%d;\n", k->out, x ? (long long)out_dx(p, k) : 0ll, k->oex);
+                        if (ep2) sb(b, "                zp%d = t%d;\n", x, k->oex);
+                        else sb(b, "                b%d[o + %lld] = t%d;\n", k->out, x ? (long long)out_dx(p, k) : 0ll, k->oex);
                         /* (the stored format's value, from this one: quantised after the loop by fwd_store_q) */
                         if (qt) sb(b, "                {\n                    const float ev = t%d;\n%s                    d%d_%d_%d = t%d;\n                }\n", k->oex, qt, i, j, 2 * h + x, k->q2x);
                         sb(b, "            }\n");
                     }
+                    if (ep2) sb(b, "            *(float2 *)&b%d[o] = make_float2(zp0, zp1);\n", k->out);
                     free(ot), free(qt);
                 } else if (pair) sb(b, "            *(float2 *)&b%d[o] = make_float2(d%d_%d_%d, d%d_%d_%d);\n", k->out, i, j, 2 * h, i, j, 2 * h + 1);
                 else
