@@ -10,13 +10,15 @@
 # Perf measurement, not a gate: run it from an nwc tree on main after `make examples`, with the mcc main uses:
 #   ssh forlindesk2 'cd /data/fin-nwc && git checkout -q origin/main && make MCC=... examples && sh scripts/tunewarm.sh'
 # -n: the plan only. NET: winding (infer and train, the atlas checkpoint), n2i (recon's denoiser: a random width-16 model and a
-# synthetic 128x512x2048 scan, inferred as recon runs it - NWC_GEMM=bf16, 128x512x512 tiles) or a net of examples/nets (train
-# 2 steps, infer 1). Default: the priority nets (winding, ultra, ufsm_tiny, lasagna, ink3d, n2i). No kernels go to HF (the
+# synthetic 128x512x2048 scan, inferred as recon runs it - NWC_GEMM=bf16, 128x512x512 tiles), megaink (mega's ink inference:
+# SuperOptimizer/mega at MEGA_REV built on this tree, wsm2's checkpoint at tile 192 in fp8 with fp8 attention, its data from
+# the private HF repo verditelabs/mega-ckpt by the token header HF_HDR) or a net of examples/nets (train 2 steps, infer 1).
+# Default: the priority nets (winding, ultra, ufsm_tiny, lasagna, ink3d, n2i, megaink). No kernels go to HF (the
 # user's rule: no build artifacts there); the picks come back in build/tunewarm.txt.
 set -u
 dry=0
 [ "${1:-}" = -n ] && { dry=1; shift; }
-NETS=${*:-winding ultra ufsm_tiny lasagna ink3d n2i}
+NETS=${*:-winding ultra ufsm_tiny lasagna ink3d n2i megaink}
 here=$(cd "$(dirname "$0")/.." && pwd)
 MCC=${NWC_MCC:-$HOME/.local/mcc/mcc}
 GPU=${TUNEWARM_GPU:-vast}
@@ -53,6 +55,21 @@ for n in $NETS; do
     if [ "$n" = winding ]; then
         run winding.infer build/examples/winding infer "$CKPT" --bench 1
         run winding.train build/examples/winding train "$CKPT" --steps 2
+    elif [ "$n" = megaink ]; then   # (mega's ink inference as production runs it: wsm2's encoder + decoder at tile 192, fp8, attention fp8)
+        # (SuperOptimizer/mega at MEGA_REV with this tree as its nwc - a clone, not the submodule: git submodule needs git-sh-setup, which
+        # the vast image lacks; its checkpoint and a bench volume from the private HF repo
+        # verditelabs/mega-ckpt by the instance's token header, HF_HDR - as the kernel cache's own fetch: never on a command line)
+        D=$here/build/tunewarm/mega H=${HF_HDR:-/root/.hf_hdr} U=https://huggingface.co/verditelabs/mega-ckpt/resolve/main
+        R=${MEGA_REV:-7cb7c3e4783ef27de1001ffee5b4c17138db92d1} IF=$D/wsm2-enc.pt.zst
+        mkdir -p "$D"
+        { [ -d "$D/src/.git" ] || git clone -q https://github.com/SuperOptimizer/mega "$D/src"; } && git -C "$D/src" fetch -q origin "$R" && git -C "$D/src" checkout -q "$R" &&
+            { rmdir "$D/src/third_party/nwc" 2> /dev/null; [ -e "$D/src/third_party/nwc/.git" ] || git clone -q "$here" "$D/src/third_party/nwc"; } &&
+            git -C "$D/src/third_party/nwc" fetch -q "$here" HEAD && git -C "$D/src/third_party/nwc" checkout -q FETCH_HEAD &&
+            { [ -s "$IF" ] || curl -sfL --retry 3 -H @"$H" -o "$IF" "$U/init/wsm2-enc.pt.zst"; } &&
+            { [ -d "$D/mbench" ] || { curl -sfL --retry 3 -H @"$H" -o "$D/mega-bench.tar" "$U/bench/mega-bench.tar" && mkdir -p "$D/mbench.t" && tar -C "$D/mbench.t" -xf "$D/mega-bench.tar" && mv "$D/mbench.t/mbench" "$D/mbench" && rm -f "$D/mega-bench.tar"; }; } &&
+            make -s -C "$D/src" -j"$(nproc)" MCC="$MCC" > "$LOG/mega.build.txt" 2>&1 || echo "tunewarm: mega's build or data failed"
+        mkdir -p "$D/out"
+        run megaink.infer env NWC_ATTN_FP8=1 "$D/src/build/mega" infer "$IF" "$D/mbench/p4h-b0/vol9.zarr" "$D/out" --tile 192
     elif [ "$n" = n2i ]; then   # (the kernels of recon's runs: a random model and scan give the same ones - a7da's n2ilint.sh)
         D=$here/build/tunewarm/n2i; mkdir -p "$D"
         printf '%s\n' '#include <stdio.h>' '#include <stdlib.h>' '#include <stdint.h>' \
