@@ -85,7 +85,23 @@ static int64_t vram_auto(void)
     return b > 1 ? b : 1;
 }
 /* the planner's budget: the one set, else on the GPU vram_auto's */
-int64_t nwc_vram_budget(void) { return vram_is_set() ? nwc_vram_set_bytes() : nwc_backend() == BK_GPU ? vram_auto() : 0; }
+/* (a set budget above vram_auto's is cut to it on the GPU: the modules a step loads at its kernels' first launches, after the
+   arena, found the device full - M3 at 256^3 under NWC_VRAM=15000M on a 16 GB card: "the driver does not load what it
+   compiled", a 40 KB image refused. NWC_VRAM_CLAMP=0: as set) */
+int64_t nwc_vram_budget(void)
+{
+    if (!vram_is_set()) return nwc_backend() == BK_GPU ? vram_auto() : 0;
+    const int64_t b = nwc_vram_set_bytes();
+    const char *e = getenv("NWC_VRAM_CLAMP");
+    if (nwc_backend() != BK_GPU || (e && !strcmp(e, "0"))) return b;
+    const int64_t a = vram_auto();
+    if (a <= 1 || b <= a) return b;
+    static int said;
+    if (!said++)
+        fprintf(stderr, "nwc: the memory budget set, %.1f MB, is more than the device can give the plan (%.1f MB: its free memory and this "
+                        "program's own, less NWC_VRAM_RESERVE): planned for that (NWC_VRAM_CLAMP=0: as set)\n", b / 1e6, a / 1e6);
+    return a;
+}
 int64_t nwc_persist_bytes(void)
 {
     int64_t b = 0;
