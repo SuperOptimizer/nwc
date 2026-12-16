@@ -278,7 +278,16 @@ acc:winding|acc:winding-untuned)
     nomatch() { grep -m1 -E 'nwc prec: WARNING|its table line matched no graph' "$1" | cut -c1-200; }
     [ -z "$(nomatch "$O/infer.log")" ] || why="$why infer: no precision table line: $(nomatch "$O/infer.log");"
     t1=$(date +%s)
-    timeout 1200 build/examples/winding train "$CK" --ref "$DT" > "$O/train.log" 2>&1; r=$?
+    # (untuned at 7936M the train plans ~50 GB of pinned host memory for its offloaded buffers; a pod whose instance cannot
+    # pin that - its host short, or the driver refusing - exited 134 on main itself (fb787c9, job 683, 2026-12-15). Then the
+    # next budget up, ACC_VRAM_UP: the low-VRAM, offloading path still, with less to pin; 15104M (the card) passed at 9.1e-3.
+    # The budget each step ran at is in the result)
+    vr=$NWC_VRAM vnote=
+    for v in $NWC_VRAM $( [ "$JOB" = acc:winding-untuned ] && echo "${ACC_VRAM_UP:-11904M 15104M}" ); do
+        NWC_VRAM=$v timeout 1200 build/examples/winding train "$CK" --ref "$DT" > "$O/train.log" 2>&1; r=$?; vr=$v
+        [ $r != 0 ] && grep -q 'pinned host memory for the offloaded buffers refused' "$O/train.log" || break
+        vnote="$vnote train at $v: $(grep -o '[0-9.]* GB of pinned host memory[^;]*' "$O/train.log" | head -1 | cut -c1-120);"
+    done
     lr=$(sed -n 's/^  loss: torch [^,]*, rel err \([^ ]*\).*/\1/p' "$O/train.log" | head -1)
     gw=$(awk '$1 ~ /^grad_/ { for (i = 1; i < NF; i++) if ($i == "rms" && $(i + 1) == "rel") { v = $(i + 2); if (v !~ /^[0-9.]+(e[-+]?[0-9]+)?$/ || v + 0 > m + 0) { m = v; n = $1 } } } END { print m, n }' "$O/train.log")
     [ $r = 0 ] && [ -n "$lr" ] || why="$why train: exit $r, no loss line ($(grep -m2 -i -E 'error|nwc:|fail' "$O/train.log" | tr '\n' ' '));"
@@ -286,8 +295,8 @@ acc:winding|acc:winding-untuned)
     [ -z "$(nomatch "$O/train.log")" ] || why="$why train: no precision table line: $(nomatch "$O/train.log");"
     [ -z "$lr" ] || num "${gw%% *}" "${ACC_GRADREL:-0.3}" || why="$why train ${gw#* } rms rel ${gw%% *} over ${ACC_GRADREL:-0.3};"
     w="infer $((t1 - t0)) s, train $(( $(date +%s) - t1 )) s"
-    [ -z "$why" ] && echo "RESULT OK infer pts_r2 rel $rel, train loss rel $lr, worst grad rms rel ${gw%% *} ($w, NWC_VRAM=$NWC_VRAM)" ||
-        echo "RESULT FAIL $why a miscompile? ($w, NWC_VRAM=$NWC_VRAM)" ;;
+    [ -z "$why" ] && echo "RESULT OK infer pts_r2 rel $rel, train loss rel $lr, worst grad rms rel ${gw%% *} ($w, NWC_VRAM=$NWC_VRAM, train $vr)${vnote:+ [$vnote]}" ||
+        echo "RESULT FAIL $why a miscompile? ($w, NWC_VRAM=$NWC_VRAM, train $vr)${vnote:+ [$vnote]}" ;;
 microc)
     [ -n "${MICROC:-}" ] && [ -d "$MICROC" ] || { echo "RESULT FAIL MICROC unset"; exit 1; }
     # (CUDA_VISIBLE_DEVICES unset: the cpu host's empty value hides mcuda's CPU device too, and tc5 runs on it; half the
