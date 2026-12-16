@@ -110,6 +110,14 @@ typedef struct {
 } dplan;
 static size_t stats_smem(const kern *k, const dplan *c);
 static int qx_pad(const kern *k, const dplan *c);
+/* lower.c find_vnorm's second stored format (kern q2): the store loop leaves its value in the accumulators, the tiled writer
+   (fwd_store_qx) stores it. NWC_Q2_TILED=0: fwd_store_q */
+static int q2_tiled(const jprog *p, const kern *k)
+{
+    if (!k->q2 || !k->vn || k->qo || k->nst || k->dph[0] || (getenv("NWC_Q2_TILED") && !strcmp(getenv("NWC_Q2_TILED"), "0"))) return 0;
+    const int dt = (int)p->slot[k->q2 - 1].dt;
+    return dt == ST_MX8 || dt == ST_MX4;
+}
 static size_t qx_et(const dplan *c) { return ((size_t)c->R * c->TX * 33 + 1) / 2 * 2; }   /* fwd_store_qx's staged floats (8-byte aligned after) */
 
 /* the block-scaled weight gradient's rounding kernel (emit_wgq_prep): its zero slot of 32 floats in shared memory */
@@ -467,7 +475,7 @@ static void plan(const kern *k, dplan *c)
         c->chunks = cdiv(c->ntile, c->tpc);
         if (k->wpart && c->chunks > k->wpartn) c->tpc = cdiv(c->ntile, k->wpartn), c->chunks = cdiv(c->ntile, c->tpc);   /* (its partials' rows) */
     }
-    if (k->kind == K_CONV && !c->wg && !c->wino && k->qx && (k->qo == ST_MX4 || k->qo == ST_MX8) && !k->dph[0]) {   /* (fwd_store_qx's tile) */
+    if (k->kind == K_CONV && !c->wg && !c->wino && ((k->qx && (k->qo == ST_MX4 || k->qo == ST_MX8) && !k->dph[0]) || q2_tiled(k->p.prog, k))) {   /* (fwd_store_qx's tile) */
         const size_t e = qx_et(c) * 4 + (k->nst && !qx_pad(k, c) ? stats_smem(k, c) : 0);   /* (its staged tile, then the warps' sums) */
         if (c->smem < e) c->smem = e;
     }
@@ -1679,16 +1687,16 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
    slice at a time ([voxel][33]), then a thread a voxel evaluates the expression for the slice's channels (its other operands read
    along x: coalesced), rounds the block (the same scale rule, keys and codes as fwd_store_q and the QST kernel) and stores its
    16 / 32 code bytes and scale; the channel sums (find_qsums' SUM) by warp shuffles into ss after the tile */
-static int qx_tiled(const jprog *p, const kern *k) { return k->qx && (k->qo == ST_MX4 || k->qo == ST_MX8) && !k->dph[0] && !k->vn; }   /* (vn: fwd_store_q, the sums' totals at hand) */
-static void fwd_store_qx(sbuf *b, const jprog *p, const kern *k, const dplan *c)
+static int qx_tiled(const jprog *p, const kern *k) { return k->qx && (k->qo == ST_MX4 || k->qo == ST_MX8) && !k->dph[0]; }
+static void fwd_store_qx(sbuf *b, const jprog *p, const kern *k, const dplan *c, int o, int qo, int ident)   /* (ident: the accumulators hold the value) */
 {
-    const jslot *q = &p->slot[k->out];
-    const int f4 = k->qo == ST_MX4, o = k->out, NV = c->R * c->TX, NSL = (c->BM + 31) / 32;
+    const jslot *q = &p->slot[o];
+    const int f4 = qo == ST_MX4, NV = c->R * c->TX, NSL = (c->BM + 31) / 32;
     const long long cl = (long long)q->cl, bw = nwc_slot_bw(q), so = nwc_slot_so(q), Co = (long long)c->Co;
     const long long O0 = (long long)c->O[0], O1 = (long long)c->O[1], O2 = (long long)c->O[2], F = O0 * O1 * O2;
     const unsigned long long seed = (unsigned long long)k->qseed;
     const char *qf = f4 ? "e2m1" : "e4m3";
-    char *ex = stat_text(k, k->qx - 1, 16);
+    char *ex = ident ? nullptr : stat_text(k, k->qx - 1, 16);
     sb(b, "    __syncthreads();\n    float *const et = (float *)xs;\n");
     if (k->nst && qx_pad(k, c)) {   /* (the warps' slots in the tile's 33rd column, which the staging leaves alone) */
         st_stride = 33;
@@ -1720,8 +1728,12 @@ static void fwd_store_qx(sbuf *b, const jprog *p, const kern *k, const dplan *c)
                 sb(b, "        w%d = 0.f;\n", ch);
                 continue;
             }
-            sb(b, "        {\n            const int64_t co = co0 + %d, v11 = co < %lld ? co : %lld;\n            const float ev = et[vi * 33 + %d];\n%s", ch, Co, Co - 1, ch, ex);
-            sb(b, "            w%d = ok && co < %lld ? t%d : 0.f;\n        }\n", ch, Co, k->qx - 1);
+            if (ident)   /* (the accumulators hold the value already: fwd_epilogue, the sums' totals at hand there; a q2 store's) */
+                sb(b, "        {\n            const int64_t co = co0 + %d;\n            w%d = ok && co < %lld ? et[vi * 33 + %d] : 0.f;\n        }\n", ch, ch, Co, ch);
+            else {
+                sb(b, "        {\n            const int64_t co = co0 + %d, v11 = co < %lld ? co : %lld;\n            const float ev = et[vi * 33 + %d];\n%s", ch, Co, Co - 1, ch, ex);
+                sb(b, "            w%d = ok && co < %lld ? t%d : 0.f;\n        }\n", ch, Co, k->qx - 1);
+            }
         }
         if (k->nst) {   /* (whole warps: NV a multiple of 32) the warp's sums of its 32 channels by a butterfly that halves the values a
                            lane holds at each step (31 shuffles, a fixed order), lane l ending with channel l's: each lane its slot */
@@ -1885,7 +1897,23 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c,
     char oi[512];
     out_at(oi, sizeof oi, p, k, c, "oz", "oy", "ox");
     fwd_vstats(b, p, k, c);   /* (first: the stores below may round the accumulators to a stored format) */
-    if (qx_tiled(p, k)) fwd_store_qx(b, p, k, c);
+    if (k->vn && k->qo && k->qx && qx_tiled(p, k)) {   /* (lower.c find_vnorm's stored format: its value into the accumulators, from the sums' totals) */
+        char *xt = stat_text(k, k->qx - 1, 12);
+        for (int i = 0; i < c->MT; i++)
+            for (int j = 0; j < c->NT; j++)
+                for (int h = 0; h < 2; h++)
+                    for (int x = 0; x < 2; x++) {
+                        sb(b, "    {\n        const int64_t co = cb * %d + (wm * %d + %d) * 16 + g + %d;\n", c->BM, c->MT, i, h * 8);
+                        sb(b, "        const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t + %d;\n", j, x);
+                        sb(b, "        const int64_t v10 = n, v11 = co < %lld ? co : %lld, v12 = oz < %lld ? oz : %lld, v13 = oy < %lld ? oy : %lld, v14 = ox < %lld ? ox : %lld;\n",
+                           (long long)c->Co, (long long)c->Co - 1, (long long)c->O[0], (long long)c->O[0] - 1, (long long)c->O[1], (long long)c->O[1] - 1,
+                           (long long)c->O[2], (long long)c->O[2] - 1);
+                        for (int a = 0; a < k->nxo; a++) sb(b, "        const float v%d = vt%d_%d_%d;\n        (void)v%d;\n", 15 + a, a, j, x, 15 + a);
+                        sb(b, "        const float ev = d%d_%d_%d;\n%s        d%d_%d_%d = t%d;\n    }\n", i, j, 2 * h + x, xt, i, j, 2 * h + x, k->qx - 1);
+                    }
+        free(xt);
+    }
+    if (qx_tiled(p, k)) fwd_store_qx(b, p, k, c, k->out, k->qo, k->vn);
     else if (k->qo) fwd_store_q(b, p, k, c, k->out, k->qo, k->qx, !k->qx);
     for (int i = 0; !k->qo && i < c->MT; i++)
         for (int j = 0; j < c->NT; j++)
@@ -1923,7 +1951,9 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c,
             }
     /* (after a rounded bf16 output with an expression (qo, qx: the accumulators hold that map's value) its own q2x; otherwise
        as the output's store) */
-    if (k->q2) fwd_store_q(b, p, k, c, k->q2 - 1, (int)p->slot[k->q2 - 1].dt, k->qo && k->qx ? k->q2x + 1 : k->qx, k->qo && k->qx ? 1 : !k->qx);
+    const int q2dt = k->q2 ? (int)p->slot[k->q2 - 1].dt : 0;
+    if (q2_tiled(p, k)) fwd_store_qx(b, p, k, c, k->q2 - 1, q2dt, 1);
+    else if (k->q2) fwd_store_q(b, p, k, c, k->q2 - 1, q2dt, k->qo && k->qx ? k->q2x + 1 : k->qx, k->qo && k->qx ? 1 : !k->qx);
     if (k->nst && !qx_tiled(p, k)) {
         st_bf = st_lane_f() && st_blkf(k) && c->BM <= c->nthr;
         stats_init(b, k, c);
