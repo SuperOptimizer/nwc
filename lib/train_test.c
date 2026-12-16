@@ -212,6 +212,42 @@ static int test_master_bf16(void)
 }
 NWC_TEST_F(master_bf16, NWC_T_QUICK);
 
+/* bf16 master weights under 8-bit AdamW states (NWC_MASTER_BF16=1 NWC_ADAMW8=1) with every large buffer stored bf16
+   (NWC_STORE_BF16, as megadv sets it): 32 steps of 0.3 of a bf16 step each (a constant gradient: Adam's update is lr), which
+   nearest rounding would drop. The value rounded stochastically must be the f32 one: no buffer of the step stored bf16 (lower.c
+   store_skip "update"; megadv M3's 256 x 256 parameters did not move at all, their new values stored bf16 before the rounding) */
+static int test_master_bf16_adamw8(void)
+{
+    enum { N = 65536, S = 32 };
+    const double ul = 0x1p-7;
+    char *sb = getenv("NWC_STORE_BF16") ? strdup(getenv("NWC_STORE_BF16")) : nullptr;
+    setenv("NWC_MASTER_BF16", "1", 1), setenv("NWC_ADAMW8", "1", 1), setenv("NWC_STORE_BF16", "0.000001", 1);
+    nt p = nt_param("pb8", 2, (int64_t[]){256, N / 256});
+    float *x = malloc(sizeof(float) * N), *gv = malloc(sizeof(float) * N), *got = malloc(sizeof(float) * N);
+    for (int i = 0; i < N; i++) x[i] = (float)(1 + (i % 64) / 128.0), gv[i] = i % 2 ? 0.5f : 0.02f;
+    nt_param_set(p, x);
+    nt_opt o;
+    nt_opt_init(&o, NT_ADAMW, 1, (nt[]){p});
+    unsetenv("NWC_MASTER_BF16"), unsetenv("NWC_ADAMW8");
+    o.lr = 0.3 * ul;
+    for (int s = 0; s < S; s++) {
+        nt_step_begin();
+        nt g[1] = {nt_input(NT_F32, 2, (int64_t[]){256, N / 256}, gv)};
+        nt_opt_step(&o, g);
+        nt_step_end();
+    }
+    sb ? setenv("NWC_STORE_BF16", sb, 1) : unsetenv("NWC_STORE_BF16"), free(sb);
+    nt_param_get(p, got);
+    double mv = 0;
+    for (int i = 0; i < N; i++) mv += (x[i] - got[i]) / ul / N;
+    const int ok = nt_param_is_bf16(p) && o.bits == 8 && o.ms[0];
+    printf("  moved %.2f bf16 steps on average (exact %.2f); bf16 and 8-bit %s\n", mv, 0.3 * S, ok ? "yes" : "NO");
+    nt_opt_free(&o);
+    free(x), free(gv), free(got);
+    return !(ok && fabs(mv - 0.3 * S) < 0.6);
+}
+NWC_TEST_F(master_bf16_adamw8, NWC_T_QUICK);
+
 /* two Muon steps on a 2x3 matrix (plus an AdamW-fallback bias) against the formula in double: ufsm nn_muon / nn_opt.cu
    (nesterov momentum, Frobenius normalise, 5 Newton-Schulz iterations 3.4445 / -4.7750 / 2.0315, decoupled wd, sqrt(max(1, Co/K))) */
 static int test_muon_exact(void)
