@@ -656,18 +656,19 @@ static int test_qst_absorb(void)
     setenv("NWC_ACT", "fp8", 1), setenv("NWC_GEMM", "bf16", 1);
     int64_t nk[2];
     for (int r = 0; r < 2; r++) {
-        if (r) setenv("NWC_NO_QABS", "1", 1);
+        if (r) setenv("NWC_NO_QABS", "1", 1), setenv("NWC_QST_SMALL", "0", 1);   /* (and the input's 4-channel blocks a tile of 32 positions) */
         qa_net(D, w, o[r], &nk[r]);
     }
-    unsetenv("NWC_NO_QABS"), unsetenv("NWC_ACT"), unsetenv("NWC_GEMM");
+    unsetenv("NWC_NO_QABS"), unsetenv("NWC_QST_SMALL"), unsetenv("NWC_ACT"), unsetenv("NWC_GEMM");
     nwc_set_backend(BK_CPU);
     int64_t nd = 0;
-    for (int64_t i = 0; i < no; i++) nd += memcmp(&o[0][i], &o[1][i], sizeof(float)) != 0;
-    printf("  absorbed %lld kernels, the map kernels %lld: %lld of %lld values differ%s\n", (long long)nk[0], (long long)nk[1], (long long)nd,
-           (long long)no, nd || nk[0] >= nk[1] ? " FAIL" : "");
+    double ma = 0;
+    for (int64_t i = 0; i < no; i++) nd += memcmp(&o[0][i], &o[1][i], sizeof(float)) != 0, ma = fmax(ma, fabs(o[0][i]));
+    printf("  absorbed %lld kernels, the map kernels %lld: %lld of %lld values differ (largest %.3g)%s\n", (long long)nk[0], (long long)nk[1], (long long)nd,
+           (long long)no, ma, nd || nk[0] >= nk[1] || !(ma > 0.1) ? " FAIL" : "");
     for (int t = 0; t < 6; t++) free(w[t]);
     free(o[0]), free(o[1]);
     fflush(stdout);
-    return nd != 0 || nk[0] >= nk[1];
+    return nd != 0 || nk[0] >= nk[1] || !(ma > 0.1);
 }
 NWC_TEST_F(qst_absorb, NWC_T_PLAIN);   /* (it sets NWC_ACT / NWC_GEMM itself) */
