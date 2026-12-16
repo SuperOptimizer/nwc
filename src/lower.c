@@ -272,6 +272,8 @@ typedef struct {
                          (find_vnorm; built at the conv's place); else 0 */
     char *vnsk;       /* ... those maps (not built at their own place) */
     int qcur;         /* the list index + 1 of the node whose kernel is being built */
+    int *qcs, *qcq;   /* find_qcat: a concat's piece read as its stored copy (node index + 1) in the writer qcq (list index + 1) */
+    char *qnost;      /* ... a piece no kernel reads f32 then: its stored copy's writer (find_qabs) computes it, stores only the format */
     nt_node *vsub[4], *vsy;   /* ... and the conv: an elementwise node after it is evaluated, not read from its buffer */
 } lw;
 
@@ -479,10 +481,12 @@ static int expr(lw *L, nt_node *t, const int *idx, int top)
     if (t == L->epi) return L->epi_off ? L->epi_load2 : L->epi_load;
     for (int j = 0; j < L->nvsub; j++)
         if (t == L->vsub[j]) return L->vsubx[j];
+    if (L->qcs && L->qcs[t->lix - 1] && L->qcq[t->lix - 1] == L->qcur) t = L->g.list[L->qcs[t->lix - 1] - 1];   /* (find_qcat) */
     const int s = L->slot[t->lix - 1];
     if (s >= 0 && !top && L->vsy && !is_leaf(t) && t->id > L->vsy->id && ((is_elem(t->op) && t->op != OP_QUANT) || t->op == OP_EXPAND)) return expr(L, t, idx, 1);
     if (s >= 0 && !top && L->qab && L->qab[t->lix - 1] && L->qab[t->lix - 1] == L->qcur) {
         const int r = expr(L, t, idx, 1);   /* (its value, stored by this QST kernel as a further output at its own index) */
+        if (L->qnost && L->qnost[t->lix - 1]) return r;   /* (find_qcat: none reads it f32) */
         kern *k = L->k;
         int j = 0;
         while (j < k->nxo && k->xo[j] != s) j++;
@@ -1173,6 +1177,7 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
     if (sq) k->sxl = staged_load(L, k, v, dc), k->sqseed = (uint64_t)X->a[2];
     if (sy != t && L->vn && L->vn[t->lix - 1] == sy->lix) {
         k->vn = 1;   /* (find_vnorm: its value after the sums, below; a stored format's, kern qo / qx) */
+        k->nos = L->qnost && L->qnost[sy->lix - 1];   /* (find_qcat: read only as its stored copy) */
         if (sy->op == OP_QUANT) k->qo = (int)p->slot[k->out].dt, k->qseed = (uint64_t)sy->a[2];
     } else if (sy != t && sy->op == OP_QUANT) {
         /* (each phase's; the stored value a function of the output, find_dg_epi / fq_conv: kern qx, dg_epi_setup below) */
@@ -1643,6 +1648,71 @@ static void find_qabs(lw *L, const int *mat, int backend)
             continue;
         if (!L->qab) L->qab = calloc((size_t)n, sizeof *L->qab), L->qsk = calloc((size_t)n, 1);
         L->qab[j] = i + 1, L->qsk[i] = 1;   /* (the writer built where the map was: its other readers may come before the writer) */
+    }
+}
+
+/* A stored format (MX, nearest) of a concat along the channels (nt_concat's zero pads) whose piece, whole blocks of it, has a
+   stored copy of that format written before: the writer reads the copy's codes for that piece, not the piece's f32 (the same
+   bits: a block requantised from its codes is itself). mega's ink decoder: its 192^3 concat of the up-convolution and stage
+   0's output, whose e4m3 the stage-1 conv reads. GPU; NWC_NO_QCAT=1: off */
+/* the reads of P by the concat a's tree (its sums and pads; -1000: a node of it buffered or read elsewhere) */
+static int np_users(const lw *L, const nt_node *a, const nt_node *P)
+{
+    if (a == P) return 1;
+    if (a->op != OP_ADD && a->op != OP_PAD) return 0;   /* (another piece) */
+    if (L->slot[a->lix - 1] >= 0 || L->g.users[a->lix - 1] != 1) return -1000;
+    int n = 0;
+    for (int k = 0; k < a->nin; k++) n += np_users(L, a->in[k], P);
+    return n;
+}
+static int qst_at(const lw *L, int i)   /* the list index where a stored format's writer is built */
+{
+    const nt_node *q = L->g.list[i];
+    if (L->qsk && L->qsk[i]) return q->in[0]->lix - 1;
+    if (L->fq[i]) return L->fqx[i] ? L->fqx[i] - 1 : q->in[0]->lix - 1;
+    return i;
+}
+static void find_qcat(lw *L, const int *mat, int nr, nt_node *const *roots, int backend)
+{
+    const char *e = getenv("NWC_NO_QCAT");
+    if (backend != BK_GPU || (e && strcmp(e, "0"))) return;
+    const jprog *p = L->p;
+    const int n = L->g.n;
+    for (int i = 0; i < n; i++) {
+        nt_node *q = L->g.list[i], *a = q->nin ? q->in[0] : nullptr, *pc[16];
+        int np = 0;
+        if (!is_qst(q) || is_leaf(a) || q->a[0] != NT_FMT_MX8 || q->a[2] || q->rank != 5 || L->slot[i] < 0 || p->slot[L->slot[i]].kind != SB_TEMP ||
+            L->fq[i] || L->sq[i] || L->qsum[i] >= 0 || L->ep[i] || (L->bfm && L->bfm[i]) || (L->vnsk && L->vnsk[i]) || a->op != OP_ADD || !cat_leaves(a, pc, &np) || np < 2)
+            continue;
+        const int at = qst_at(L, i);
+        for (int c = 0; c < np; c++) {
+            nt_node *d = pc[c], *P = d->in[0];
+            int ok = !is_leaf(P) && d->a[1] % 32 == 0 && P->shape[1] % 32 == 0;
+            for (int x = 0; x < 5 && ok; x++) ok = x == 1 || (!d->a[x] && !d->b[x]);
+            if (!ok) continue;
+            for (int j = 0; j < n; j++) {
+                const nt_node *u = L->g.list[j];
+                if (j == i || !is_qst(u) || u->in[0] != P || u->a[0] != q->a[0] || u->a[2] || !mat[j] || L->slot[j] < 0 || L->sq[j] || qst_at(L, j) >= at ||
+                    p->slot[L->slot[j]].dt != p->slot[L->slot[i]].dt || p->slot[L->slot[j]].cl != P->shape[1])
+                    continue;
+                if (!L->qcs) L->qcs = calloc((size_t)n, sizeof *L->qcs), L->qcq = calloc((size_t)n, sizeof *L->qcq);
+                if (L->qcs[P->lix - 1]) break;   /* (one writer a piece) */
+                L->qcs[P->lix - 1] = j + 1, L->qcq[P->lix - 1] = i + 1;
+                /* (P read by nothing else - the concat's pads and sums inline in this writer only, its copy's writer computing it
+                   (find_qabs): that writer stores only the format) */
+                /* (or a conv's epilogue computes it from its sums and stores the copy alongside, find_vnorm's q2: the conv stores
+                   only the copy, kern nos) */
+                const int wr = (L->qab && L->qab[P->lix - 1] == j + 1) || (L->vnsk && L->vnsk[P->lix - 1] && L->ep[j] == -P->lix);
+                int only = wr && L->g.users[P->lix - 1] == np_users(L, a, P) + 1;
+                for (int r = 0; r < nr && only; r++) only = roots[r] != P;
+                if (only) {
+                    if (!L->qnost) L->qnost = calloc((size_t)n, 1);
+                    L->qnost[P->lix - 1] = 1;
+                }
+                if (getenv("NWC_QCAT_LOG")) fprintf(stderr, "nwc qcat: writer %d reads piece %d (channels %lld..) as stored %d%s (qab %d, users %d, in the concat %d)\n", i, P->lix - 1, (long long)d->a[1], j, only ? ", not stored f32" : "", L->qab ? L->qab[P->lix - 1] : -1, L->g.users[P->lix - 1], np_users(L, a, P));
+                break;
+            }
+        }
     }
 }
 
@@ -4708,6 +4778,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         }
     }
     find_qabs(&L, mat, backend);
+    find_qcat(&L, mat, nr, roots, backend);
     /* a training step's large buffers stored bf16 (NWC_STORE_BF16=MB: those of MB or more): an elementwise node's (a norm's centred
        and scaled volumes, the residual stream, the gradients through an activation: f32 1.8 GB each in megadv M3's 192^3
        encoder, five of them live at once in its backward) or a GEMM's output, when every reader decodes its loads (store_reader:
@@ -4871,7 +4942,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     }
     if (getenv("NWC_KDUMP")) kdump(p);
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(pure), free(sfed), free(nsh), free(L.absorb), free(L.slot), free(L.stat_of), free(L.vst_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm), free(L.upd), free(L.qab), free(L.qsk), free(L.vn), free(L.vnsk);
+    free(mat), free(pure), free(sfed), free(nsh), free(L.absorb), free(L.slot), free(L.stat_of), free(L.vst_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm), free(L.upd), free(L.qab), free(L.qsk), free(L.vn), free(L.vnsk), free(L.qcs), free(L.qcq), free(L.qnost);
     release(&L.g);
     roofline(p);
     nwc_plan(p);   /* the arena: temporaries, and on the GPU the inputs too (plan.c) */
