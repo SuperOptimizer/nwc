@@ -175,7 +175,7 @@ static int test_attn_fused(void)
 NWC_TEST_F(attn_fused, NWC_T_QUICK);
 
 /* a bf16 attention's readers and its backward read o and the log-sum-exp from a bf16 copy written right after it (graph.c
-   nwc_attention, NWC_ATTN_SAVE): the f32 output (Dv + 1 floats a query) is read by the copy's writer alone. A step whose
+   nwc_attention, NWC_ATTN_SAVE=1): the f32 output (Dv + 1 floats a query) is read by the copy's writer alone. A step whose
    backward reads the output (its square's gradient) holds less at its peak than with NWC_ATTN_SAVE=0 (the f32 output kept
    for it), and the gradients agree within bf16 */
 static int64_t save_run(float *o, int64_t *live)
@@ -205,10 +205,13 @@ static int test_attn_save(void)
     nwc_set_backend(BK_GPU), setenv("NWC_GEMM", "bf16", 1);
     static float o[2][3 * 4 * 1024 * 48];
     int64_t l1, l0;
+    char sv[16] = "";
+    if (getenv("NWC_ATTN_SAVE")) snprintf(sv, sizeof sv, "%s", getenv("NWC_ATTN_SAVE"));
+    setenv("NWC_ATTN_SAVE", "1", 1);
     const int64_t n = save_run(o[0], &l1);
     setenv("NWC_ATTN_SAVE", "0", 1);
     save_run(o[1], &l0);
-    unsetenv("NWC_ATTN_SAVE");
+    if (*sv) setenv("NWC_ATTN_SAVE", sv, 1); else unsetenv("NWC_ATTN_SAVE");
     if (*gm) setenv("NWC_GEMM", gm, 1); else unsetenv("NWC_GEMM");
     nwc_set_backend(was);
     double e = 0, m = 0;

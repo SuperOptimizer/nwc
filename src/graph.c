@@ -1349,11 +1349,13 @@ nt nwc_attention(nt q, nt k, nt v, nt mask, int causal, int64_t win)
     for (int d = 0; d < r; d++) hi[d] = bs[d];
     hi[r - 1] = Dv;
     nt o = nt_slice(t, lo, hi);
-    /* a bf16 attention's output stored bf16 (NWC_ATTN_SAVE=0: the f32 output itself, Dv + 1 floats a query, read by its forward's
-       readers and the backward): o, and the log-sum-exp as two bf16 (hi = its bf16 rounding, lo = bf16 of the rest: 16 bits), Dv + 2
-       halves a query, written right after the attention; every reader, the backward's too, reads that copy */
+    /* NWC_ATTN_SAVE=1: a bf16 attention's output stored bf16 (else the f32 output itself, Dv + 1 floats a query, read by its
+       forward's readers and the backward): o, and the log-sum-exp as two bf16 (hi = its bf16 rounding, lo = bf16 of the rest: 16
+       bits), Dv + 2 halves a query, written right after the attention; every reader, the backward's too, reads that copy. Off by
+       default: megadv M3 at 224 (vast job 622) held 234 MB less live (23878 -> 23644 MB, its attention stash 498 MB -> 0) for
+       1.4% more step time (6020 -> 6105 ms), the copy's writer not yet fused into the attention */
     const char *sv = getenv("NWC_ATTN_SAVE");
-    if (!(sv && !strcmp(sv, "0")) && nwc_backend() == BK_GPU && nwc_gemm_eps() >= 0x1p-8) {   /* (an attention in bf16) */
+    if (sv && strcmp(sv, "0") && nwc_backend() == BK_GPU && nwc_gemm_eps() >= 0x1p-8) {   /* (an attention in bf16) */
         int64_t l0[NT_MAXDIM] = {0}, l1[NT_MAXDIM];
         memcpy(l1, bs, sizeof l1), l0[r - 1] = Dv;
         nt L = nt_detach(nt_slice(t, l0, l1)), H = nt_quant(L, NT_FMT_BF16);   /* (no gradient: the backward's own) */
