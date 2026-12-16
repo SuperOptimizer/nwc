@@ -23,6 +23,7 @@ typedef struct nt_sampler nt_sampler;
 const char *nt_data_error(void);   /* message of the last failure on this thread */
 
 nt_arr *nt_arr_open(const char *path);   /* directory holding .zarray (v2) or zarr.json (v3); NULL on failure */
+nt_arr *nt_arr_open_channel(const char *path, int ch);   /* a v2 rank-4 array [c, z, y, x] whose chunks hold every channel: channel ch */
 void nt_arr_close(nt_arr *);
 void nt_arr_shape(const nt_arr *, int64_t shape[3]);
 void nt_arr_chunks(const nt_arr *, int64_t chunks[3]);   /* the decode unit (a shard's inner chunk) */

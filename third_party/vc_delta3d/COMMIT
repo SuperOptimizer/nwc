@@ -1,0 +1,2 @@
+https://github.com/ScrollPrize/vc-delta3d e7c46b090e4e8843884dfb236844f203ec0ecade
+src/ and include/vc_delta3d/{codec,indexed}.h: unmodified copies (the decoder of the zarr compressor "vc-delta3d"; built scalar, no SIMD)

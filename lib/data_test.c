@@ -1,4 +1,4 @@
-/* nt_data: zarr v2/v3 reads (raw, zstd, blosc, zlib), sharded v3 (crc32c, index at the end / start, absent chunks and shards), volcomp, conversions, input tensors, the crop sampler, inference over a sharded volcomp volume. The test writes its own zarrs. */
+/* nt_data: zarr v2/v3 reads (raw, zstd, blosc, zlib), sharded v3 (crc32c, index at the end / start, absent chunks and shards), volcomp, vc-delta3d (rank 4 by channel), conversions, input tensors, the crop sampler, inference over a sharded volcomp volume. The test writes its own zarrs. */
 #include <blosc.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +10,7 @@
 #include "../src/jit.h"
 #include "nt_data.h"
 #include "volcomp.h"
+#include "../third_party/vc_delta3d/include/vc_delta3d/codec.h"
 
 enum { SZ = 10, SY = 13, SX = 17, CZ = 4, CY = 5, CX = 6 };
 enum { RAW, ZSTD, BLOSC, ZLIB };
@@ -511,3 +512,114 @@ static int test_zarr_volcomp(void)
     return bad;
 }
 NWC_TEST_F(zarr_volcomp, NWC_T_QUICK);
+
+/* vc-delta3d (third_party/vc_delta3d): three real chunks of a rank-4 [6, z, y, x] u8 fibre-prediction zarr (lib/testdata, see its
+   README), each channel read through nt_arr_open_channel against the FNV-1a 64 of the Python decoder's output (vc-delta3d 0.3.2,
+   numcodecs Delta3D(channel_axis="first")): byte for byte. Then a rank-3 u8 array encoded by the vendored encoder, read back. */
+static const uint8_t vcd_c0[] = {
+#embed "testdata/vcd3d_l4_21_3_10.bin"
+};
+static const uint8_t vcd_c1[] = {
+#embed "testdata/vcd3d_l4_21_12_6.bin"
+};
+static const uint8_t vcd_c2[] = {
+#embed "testdata/vcd3d_l4_21_12_7.bin"
+};
+static uint64_t fnv1a(const uint8_t *p, size_t n)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+    return h;
+}
+static int test_zarr_vcd3d(void)
+{
+    char root[] = "/tmp/nwc-zarr-XXXXXX";
+    if (!mkdtemp(root)) return 1;
+    snprintf(dirs[ndirs++], 300, "%s", root);
+    int bad = 0;
+    static const uint64_t want[3][6] = {
+        {0xded3b02c9516f8aeull, 0x0c4723a21d9dd941ull, 0x405237eca0cdf226ull, 0xba323345a1f48a76ull, 0x5aceaf78ed57a090ull, 0xcd26bb5846f9894dull},
+        {0x8e681ed6b4b15baeull, 0x1d6f1961e5d68d17ull, 0x42da7df78d6a50bdull, 0x3fc723944b5eca9aull, 0x820a59478565b4e0ull, 0xd246ca06fdf932fbull},
+        {0xe54af3f8c97d5839ull, 0x7cfe4b71c4fcf1e5ull, 0x4682e1f53dc3f175ull, 0x8e69e6bd936674a1ull, 0x18c9453d4884a74bull, 0xbc53cd95e7fe5e2bull}};
+    const uint8_t *chunk[3] = {vcd_c0, vcd_c1, vcd_c2};
+    const size_t clen[3] = {sizeof vcd_c0, sizeof vcd_c1, sizeof vcd_c2};
+    /* one rank-4 array of 3 chunks along x: [6, 64, 64, 192], chunks [6, 64, 64, 64], "/" keys (0/0/0/k) */
+    char d[400], p[460];
+    snprintf(d, sizeof d, "%s/fib", root), mk(d);
+    const char *meta = "{\"zarr_format\":2,\"shape\":[6,64,64,192],\"chunks\":[6,64,64,64],\"dtype\":\"|u1\",\"compressor\":{\"id\":\"vc-delta3d\",\"quant\":1,"
+                       "\"channel_axis\":\"first\"},\"fill_value\":0,\"order\":\"C\",\"filters\":null,\"dimension_separator\":\"/\"}";
+    snprintf(p, sizeof p, "%s/.zarray", d), put(p, meta, strlen(meta));
+    snprintf(p, sizeof p, "%s/0", d), mk(p), snprintf(p, sizeof p, "%s/0/0", d), mk(p), snprintf(p, sizeof p, "%s/0/0/0", d), mk(p);
+    for (int k = 0; k < 3; k++) snprintf(p, sizeof p, "%s/0/0/0/%d", d, k), put(p, chunk[k], clen[k]);
+    bad |= nt_arr_open(d) != nullptr;   /* rank 4 needs a channel */
+    uint8_t *b = malloc(64 * 64 * 192), *c = malloc(64 * 64 * 64);
+    int ok = 0;
+    for (int ch = 0; ch < 6; ch++) {
+        nt_arr *a = nt_arr_open_channel(d, ch);
+        if (!a) {
+            printf("  vc-delta3d open channel %d: %s\n", ch, nt_data_error());
+            bad = 1;
+            continue;
+        }
+        int64_t s[3];
+        nt_arr_shape(a, s);
+        bad |= s[0] != 64 || s[1] != 64 || s[2] != 192;
+        if (nt_arr_read(a, (int64_t[]){0, 0, 0, 64, 64, 192}, NT_D_U8, b)) {
+            printf("  vc-delta3d read channel %d: %s\n", ch, nt_data_error());
+            bad = 1;
+        } else
+            for (int k = 0; k < 3; k++) {
+                for (int i = 0; i < 64 * 64; i++) memcpy(c + (size_t)i * 64, b + (size_t)i * 192 + (size_t)k * 64, 64);
+                ok += fnv1a(c, 64 * 64 * 64) == want[k][ch];
+            }
+        nt_arr_close(a);
+    }
+    bad |= nt_arr_open_channel(d, 6) != nullptr;
+    printf("  vc-delta3d: %d of 18 real chunk channels byte-exact with the Python decoder\n", ok);
+    bad |= ok != 18;
+    free(b), free(c);
+    /* rank 3: a 40 x 50 x 70 u8 ramp in [32, 32, 32] chunks, encoded here (default options), read back */
+    {
+        enum { Z = 40, Y = 50, X = 70, C = 32 };
+        vc_encode_options opt = vc_default_options();
+        opt.shape[0] = opt.shape[1] = opt.shape[2] = C;
+        snprintf(d, sizeof d, "%s/ramp", root), mk(d);
+        char m[400];
+        snprintf(m, sizeof m, "{\"zarr_format\":2,\"shape\":[%d,%d,%d],\"chunks\":[%d,%d,%d],\"dtype\":\"|u1\",\"compressor\":{\"id\":\"vc-delta3d\",\"quant\":1},"
+                 "\"fill_value\":0,\"order\":\"C\",\"filters\":null}", Z, Y, X, C, C, C);
+        snprintf(p, sizeof p, "%s/.zarray", d), put(p, m, strlen(m));
+        uint8_t *src = malloc(C * C * C);
+        for (int cz = 0; cz < 2; cz++)
+            for (int cy = 0; cy < 2; cy++)
+                for (int cx = 0; cx < 3; cx++) {
+                    for (int i = 0; i < C * C * C; i++) {
+                        const int z = cz * C + i / (C * C), y = cy * C + i / C % C, x = cx * C + i % C;
+                        src[i] = (uint8_t)(z * 3 + y * 5 + x * 7 + (x * y) % 11);
+                    }
+                    uint8_t *e = nullptr;
+                    size_t n = 0;
+                    if (!vc_compress(src, C * C * C, &opt, &e, &n)) {
+                        bad = 1;
+                        continue;
+                    }
+                    snprintf(p, sizeof p, "%s/%d.%d.%d", d, cz, cy, cx), put(p, e, n), vc_free(e);
+                }
+        free(src);
+        nt_arr *a = nt_arr_open(d);
+        uint8_t *r = malloc(Z * Y * X);
+        int64_t e = -1;
+        if (a && !nt_arr_read(a, (int64_t[]){0, 0, 0, Z, Y, X}, NT_D_U8, r)) {
+            e = 0;
+            for (int i = 0; i < Z * Y * X; i++) {
+                const int z = i / (Y * X), y = i / X % Y, x = i % X;
+                e += r[i] != (uint8_t)(z * 3 + y * 5 + x * 7 + (x * y) % 11);
+            }
+        } else printf("  vc-delta3d rank 3: %s\n", nt_data_error());
+        printf("  vc-delta3d rank 3, encoded here: %lld voxels differ\n", (long long)e);
+        bad |= e != 0;
+        free(r), nt_arr_close(a);
+    }
+    cleanup();
+    return bad;
+}
+NWC_TEST_F(zarr_vcd3d, NWC_T_QUICK);

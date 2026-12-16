@@ -1,0 +1,4 @@
+vcd3d_l4_*.bin: three chunks (sd2/4/0/21/3/10, 0/21/12/6, 0/21/12/7) of the public PHerc1667 fibre predictions,
+s3://vesuvius-challenge-open-data/PHerc1667/representations/predictions/fibers/20251217075048-fibers-20261018133330-L1/
+(PHerc1667-20251217075048-las-sd1-06c8c61e.zarr), as stored: vc-delta3d (NGI1 container), 6 channels of 64^3 u8.
+The test data of lib/data_test.c's zarr_vcd3d (EduceLab / Vesuvius Challenge open data).
