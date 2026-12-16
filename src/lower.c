@@ -1687,7 +1687,10 @@ static void find_qcat(lw *L, const int *mat, int nr, nt_node *const *roots, int 
         const int at = qst_at(L, i);
         for (int c = 0; c < np; c++) {
             nt_node *d = pc[c], *P = d->in[0];
-            int ok = !is_leaf(P) && d->a[1] % 32 == 0 && P->shape[1] % 32 == 0;
+            /* (a piece of one block: job 701, the 192^3 concat's 32-channel piece 6.51 -> 5.43 ms, the 96^3 one's 64-channel piece
+               1.75 -> 1.93; NWC_QCAT_WIDE=1: any number of blocks) */
+            const int wide = getenv("NWC_QCAT_WIDE") && !strcmp(getenv("NWC_QCAT_WIDE"), "1");
+            int ok = !is_leaf(P) && d->a[1] % 32 == 0 && (wide ? P->shape[1] % 32 == 0 : P->shape[1] == 32);
             for (int x = 0; x < 5 && ok; x++) ok = x == 1 || (!d->a[x] && !d->b[x]);
             if (!ok) continue;
             for (int j = 0; j < n; j++) {
