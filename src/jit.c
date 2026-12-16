@@ -637,7 +637,16 @@ static int op_ord(const kern *k, int root, int rv, int64_t rext, int dflt)
    the largest tile that still gives every SM two blocks, else the smallest */
 /* the largest tile area the heuristic takes (timed on an RTX 5060 Ti: 64x128 bf16 tiles 1.3-1.5x faster than 128x128 on
    1024-1280 x 1024-5184 products, 64x64 f32 ones 1.5x faster than 128x128) */
-static int gcap(const gcfg *c) { return c->prec == GP_F32 ? 64 * 64 : c->prec == GP_TC5 ? 128 * 256 : 64 * 128; }
+/* the largest tile the heuristic takes: the block-scaled ring's (warps of 64 x 64, emit.c gemm_candidates' tq: only a GEMM of
+   rounded-once e4m3 / e2m1 operands has them) up to 128 x 256 - the ink ViT's e4m3 GEMMs on the RTX 5060 Ti (vast job 651),
+   13829 rows: fc1 x 6912 x 480 2.17 ms at 128 x 64 (its pick before) -> 1.24 at 128 x 256 (bf16 2.51), fc2 x 480 x 3456 1.91 ->
+   1.18 (bf16 1.31), qkv x 1440 x 480 0.64 -> 0.52 (bf16 0.58), proj x 480 x 480 0.26 -> 0.19; the tuner's pick at all four */
+static int gring(const gcfg *c) { return c->prec == GP_BF16 && c->bm / c->tm == 64 && c->bn / c->tn == 64; }   /* (its operands' order moot: codes copied as they lie) */
+static int gcap(const gcfg *c)
+{
+    if (gring(c)) return 128 * 256;
+    return c->prec == GP_F32 ? 64 * 64 : c->prec == GP_TC5 ? 128 * 256 : 64 * 128;
+}
 static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
 {
     int best = -1;
@@ -661,7 +670,7 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
     const int ag = nwc_gpu_arch();
     const double amax = c[0].prec == GP_BF16 && k->gm > 128 && k->gn > 128 && ag >= 890 && ag < 1200 && !(ea && !strcmp(ea, "0")) ? 64.0 * 128 : 1e30;
     for (int i = 0; i < nc; i++) {
-        if (c[i].aord != ao || c[i].bord != bo || c[i].bm * c[i].bn > gcap(&c[i]) || !nwc_gemm_ok(k, &c[i]) || (double)c[i].bm * c[i].bn > amax) continue;
+        if (((c[i].aord != ao || c[i].bord != bo) && !gring(&c[i])) || c[i].bm * c[i].bn > gcap(&c[i]) || !nwc_gemm_ok(k, &c[i]) || (double)c[i].bm * c[i].bn > amax) continue;
         const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb * c[i].split;
         const double a = (double)(c[i].bm < k->gm ? c[i].bm : k->gm) * (double)(c[i].bn < k->gn ? c[i].bn : k->gn);
         if (blocks >= 2.0 * sms && 2 * a >= (double)c[i].bm * c[i].bn &&
@@ -670,7 +679,7 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
     }
     if (best >= 0) return best;
     for (int i = 0; i < nc; i++) {
-        if (c[i].aord != ao || c[i].bord != bo || c[i].bm * c[i].bn > gcap(&c[i]) || !nwc_gemm_ok(k, &c[i])) continue;
+        if (((c[i].aord != ao || c[i].bord != bo) && !gring(&c[i])) || c[i].bm * c[i].bn > gcap(&c[i]) || !nwc_gemm_ok(k, &c[i])) continue;
         const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb * c[i].split;
         const double a = (double)c[i].bm * c[i].bn;
         if (blocks >= 2.0 * sms && a > area) best = i, area = a;
