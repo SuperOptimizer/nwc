@@ -193,7 +193,9 @@ rent() {   # NAME TYPE RATE: rent one pod when the spend allows
     # (deploy.sh waits for ssh, and terminates a pod that exits or has none in 2 min)
     # (VAST_RAM_GB 64: acc:winding-untuned plans at NWC_VRAM 7936M with ~47 GB of pinned host memory (cudaMallocHost);
     # a 30 GB pod - machine 148455 - aborted it, exit 134, in c1b271e0's and 039f9e24's gates, 2026-12-11)
-    VAST_RAM_GB=${VAST_RAM_GB:-64} VAST_MAXDPH=$3 VAST_JOB=${VAST_JOB:-gate} DEPLOYWAIT=${DEPLOYWAIT:-180} sh "$PODS/deploy.sh" "$1" "$2" > "$PODS/$1.deploy" 2>&1 || {
+    # (VAST_OWNER $$, the gate: deploy's caller is rent's background subshell, which ends once the pod is up - the sweep
+    # (cron, every 10 min) then found the pod ownerless and destroyed it under the gate's jobs, d1eb1987's 3 pods at 15 min, 2026-12-16)
+    VAST_OWNER=$$ VAST_RAM_GB=${VAST_RAM_GB:-64} VAST_MAXDPH=$3 VAST_JOB=${VAST_JOB:-gate} DEPLOYWAIT=${DEPLOYWAIT:-180} sh "$PODS/deploy.sh" "$1" "$2" > "$PODS/$1.deploy" 2>&1 || {
         # (off the list once gone: a failed name left in it waited 10 min in podup, and voided the pods-alone check)
         sh "$PODS/terminate.sh" "$1" > /dev/null 2>&1; AUTOPODS=$(echo $AUTOPODS | tr ' ' '\n' | grep -vx "$1" | tr '\n' ' ')
         # (its reason shown: "no auto to rent" alone hid a \$3/TB bandwidth filter that left out every 5060 Ti, 2026-12-14)
