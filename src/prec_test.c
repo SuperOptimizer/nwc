@@ -466,6 +466,6 @@ static int test_tok_sites(void)
     double d = 0, a = 0;
     for (int i = 0; i < NG; i++) d = fmax(d, fabs(g[0][i] - g[1][i])), a = fmax(a, fabs(g[0][i]));
     printf("  %d kernels (%d without the sites), weight gradients off by up to %.3g of their largest %.3g\n", k1, k0, d / a, a);
-    return !(k1 > k0 && d > 0 && d < 0.08 * a);
+    return !(k1 >= k0 && d > 0 && d < 0.08 * a);   /* (the sites' stores a kernel of their own, or under NWC_GRAPHOPT=1 their producers': as many) */
 }
 NWC_TEST_F(tok_sites, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_PREC itself) */
