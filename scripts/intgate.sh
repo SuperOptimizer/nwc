@@ -431,25 +431,24 @@ echo "intgate $RUNID: nwc $FULL, mcc $MCCID, work $WORK"
 costs > "$WORK/queue"
 echo "intgate: $(wc -l < "$WORK/queue") jobs, $(awk '{ s += $1 } END { print s }' "$WORK/queue") s of work (predicted), hosts: $HOSTS"
 
-# seed DIR from WARM: a btrfs snapshot when WARM is a subvolume (instant, copy-on-write: nothing written in DIR reaches
-# WARM), else hard links (nothing in a cache is written in place but the driver's own cache and the logs: copied). Linking
-# the 627k files of a 53 GB warm cache took 204 s, a batch's longest serial step (2026-12-11). WORK/seed.mark: what is
-# newer is what this run added (the warm update merges only that)
+# seed DIR from WARM: a plain copy of this compiler's entries only - those newer than the mcc binary (kernels are named by
+# their text and the mcc's id, so an older file is an older compiler's: 102k files, 1.2 GB of the 627k, 58 GB, for
+# 4439ef4) - and the drivers' caches. Not a btrfs snapshot of WARM: a snapshot first flushes all of /data's pending
+# writes, and one sat 22 min in D (start_delalloc_inodes) behind 21 GB of another job's dirty pages, the gate with it,
+# 2026-12-15; not hard links of all of it either (204 s for 627k files, 2026-12-11). WORK/seed.mark: what is newer is
+# what this run added (the warm update merges only that)
 seed() {
-    touch "$WORK/seed.mark"; SEEDHOW="hard links"
-    [ -d "$WARM" ] || { mkdir -p "$1"; return 0; }
-    # (a subvolume's root is inode 256 on btrfs; `btrfs subvolume show` needs root)
-    if [ ! -e "$1" ] && [ "$(stat -f -c %T "$WARM" 2>/dev/null)" = btrfs ] && [ "$(stat -c %i "$WARM")" = 256 ] && btrfs subvolume snapshot "$WARM" "$1" > /dev/null 2>&1; then
-        SEEDHOW=snapshot
-    else
-        mkdir -p "$1"
-        cp -al "$WARM/." "$1/" 2>/dev/null
-        for d in mcudahw/driver mcudahw-ptxas/driver; do
-            [ -d "$WARM/$d" ] || continue
-            rm -rf "${1:?}/$d"; cp -a "$WARM/$d" "$1/$d"
-        done
-        for f in "$1"/*.log; do [ -f "$f" ] && cp "$f" "$f.c" && mv "$f.c" "$f"; done
-    fi
+    touch "$WORK/seed.mark"; SEEDHOW=copy
+    mkdir -p "$1"
+    [ -d "$WARM" ] || return 0
+    m=$(readlink -f "$MCC")
+    (cd "$WARM" && find . -type f -newer "$m" ! -name '*.lock' ! -name '*.tmp' ! -path '*/driver/*' -print) > "$WORK/seed-list" 2>/dev/null
+    (cd "$WARM" && tar -cf - -T "$WORK/seed-list") | tar -C "$1" -xf - 2>/dev/null
+    for d in mcudahw/driver mcudahw-ptxas/driver; do
+        [ -d "$WARM/$d" ] || continue
+        mkdir -p "$1/${d%/driver}" && cp -a "$WARM/$d" "$1/$d"
+    done
+    SEEDHOW="copy of $(wc -l < "$WORK/seed-list") entries of this mcc"
     touch "$1/.seeded"
 }
 
