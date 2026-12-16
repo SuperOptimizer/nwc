@@ -130,6 +130,8 @@ static int test_adamw8(void)
 {
     enum { N = 16384, S = 30 };
     setenv("NWC_ADAMW8", "1", 1);
+    char *mb = getenv("NWC_MASTER_BF16") ? strdup(getenv("NWC_MASTER_BF16")) : nullptr;   /* (against f32 weights: not bf16 masters) */
+    unsetenv("NWC_MASTER_BF16");
     nt p = nt_param("p8", 1, (int64_t[]){N}), q = nt_param("q8", 1, (int64_t[]){5});
     float *x = malloc(sizeof(float) * N), *gv = malloc(sizeof(float) * N), *got = malloc(sizeof(float) * N);
     double *ref = malloc(sizeof(double) * N), *m = calloc(N, sizeof(double)), *v = calloc(N, sizeof(double));
@@ -138,6 +140,7 @@ static int test_adamw8(void)
     nt_opt o;
     nt_opt_init(&o, NT_ADAMW, 2, (nt[]){p, q});
     unsetenv("NWC_ADAMW8");
+    if (mb) setenv("NWC_MASTER_BF16", mb, 1), free(mb);
     o.lr = 1e-3, o.wd = 0.01;
     for (int s = 0; s < S; s++) {
         /* (gradients of several scales within a block: a block's small values must survive its largest) */
