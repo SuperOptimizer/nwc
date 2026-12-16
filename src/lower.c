@@ -1995,10 +1995,19 @@ static void attn_kernel(lw *L, nt_node *t)
     AT(2, f->in[2], v[2], v[4]);
     if (f->a[2]) AT(3, f->in[3], v[1], v[2]);
     if (bwd) {
-        AT(4, f, v[1], v[4]);
-        AT(5, f, v[1], x_ci(x, Dv));
+        if (t->a[3]) {   /* (o and the log-sum-exp from the bf16 copy: graph.c nwc_attention) */
+            nt_node *sv = t->in[t->a[3] - 1];
+            AT(4, sv, v[1], v[4]);
+            ix[r - 2] = v[1], ix[r - 1] = x_ci(x, Dv);
+            const int hi = expr(L, sv, ix, 0);
+            ix[r - 2] = v[1], ix[r - 1] = x_ci(x, Dv + 1);
+            k->at[5] = x_bin(x, B_ADD, hi, expr(L, sv, ix, 0));
+        } else {
+            AT(4, f, v[1], v[4]);
+            AT(5, f, v[1], x_ci(x, Dv));
+        }
         AT(6, t->in[4], v[1], v[4]);
-        if (t->nin > (f->a[2] ? 6 : 5)) AT(7, t->in[t->nin - 1], v[1], x_ci(x, 0));
+        if (t->a[6]) AT(7, t->in[t->a[6] - 1], v[1], x_ci(x, 0));
     }
 #undef AT
 }

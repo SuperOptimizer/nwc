@@ -1348,7 +1348,25 @@ nt nwc_attention(nt q, nt k, nt v, nt mask, int causal, int64_t win)
     int64_t lo[NT_MAXDIM] = {0}, hi[NT_MAXDIM];
     for (int d = 0; d < r; d++) hi[d] = bs[d];
     hi[r - 1] = Dv;
-    return nt_slice(t, lo, hi);
+    nt o = nt_slice(t, lo, hi);
+    /* a bf16 attention's output stored bf16 (NWC_ATTN_SAVE=0: the f32 output itself, Dv + 1 floats a query, read by its forward's
+       readers and the backward): o, and the log-sum-exp as two bf16 (hi = its bf16 rounding, lo = bf16 of the rest: 16 bits), Dv + 2
+       halves a query, written right after the attention; every reader, the backward's too, reads that copy */
+    const char *sv = getenv("NWC_ATTN_SAVE");
+    if (!(sv && !strcmp(sv, "0")) && nwc_backend() == BK_GPU && nwc_gemm_eps() >= 0x1p-8) {   /* (an attention in bf16) */
+        int64_t l0[NT_MAXDIM] = {0}, l1[NT_MAXDIM];
+        memcpy(l1, bs, sizeof l1), l0[r - 1] = Dv;
+        nt L = nt_detach(nt_slice(t, l0, l1)), H = nt_quant(L, NT_FMT_BF16);   /* (no gradient: the backward's own) */
+        nt Lo = nt_where(nt_gt(L, nt_const(-1e30)), nt_sub(L, H), nt_const(0));
+        nt c = nt_concat(3, (nt[]){o, H, Lo}, r - 1);
+        const int64_t C = Dv + 2, M = nwc_numel(c) / C;
+        nt x = nt_reshape(nt_transpose(nt_reshape(c, 2, (int64_t[]){M, C}), 0, 1), 3, (int64_t[]){1, C, M});
+        nt q = nwc_quant_store(x, NT_FMT_BF16, 0);
+        t->asave = nt_reshape(nt_transpose(nt_reshape(q, 2, (int64_t[]){C, M}), 0, 1), r, c->shape);
+        o = nt_slice(t->asave, lo, hi);   /* (the forward's readers too - a bf16 GEMM rounds its operand so anyway - and a weight
+                                             gradient of theirs: the f32 output read by the copy's writer alone) */
+    }
+    return o;
 }
 
 nt nwc_attn_bwd(const nt_node *f, nt dO)
@@ -1359,14 +1377,17 @@ nt nwc_attn_bwd(const nt_node *f, nt dO)
     memcpy(s, f->shape, sizeof s);
     s[r - 2] = Sq * D + Sk * D + Sk * Dv;
     nt in[7] = {f->in[0], f->in[1], f->in[2], (nt)f, dO, f->a[2] ? f->in[3] : nullptr};
-    int nin = f->a[2] ? 6 : 5;
-    if (nwc_attn_fa2(Sk, D, Dv)) {   /* (the tensor-core backward's rowsum(dO o), its own kernel: attn_cu.c emit_bwd2) */
+    int nin = f->a[2] ? 6 : 5, isv = 0, irs = 0;
+    nt o = (nt)f;   /* (o and the log-sum-exp read from f, or from its bf16 copy: a[3] its input + 1, lower.c attn_kernel) */
+    const int fa2 = nwc_attn_fa2(Sk, D, Dv);
+    if (f->asave && nin + 1 + fa2 <= 7) in[nin++] = o = f->asave, isv = nin;   /* (with a mask and the rowsum: no room, f itself) */
+    if (fa2) {   /* (the tensor-core backward's rowsum(dO o), its own kernel: attn_cu.c emit_bwd2; a[6] its input + 1) */
         int64_t lo[NT_MAXDIM] = {0}, hi[NT_MAXDIM];
-        memcpy(hi, f->shape, sizeof hi);
+        memcpy(hi, o->shape, sizeof hi);
         hi[r - 1] = Dv;
-        in[nin++] = nt_sum(nt_mul(dO, nt_slice((nt)f, lo, hi)), 1u << (r - 1), 1);
+        in[nin++] = nt_sum(nt_mul(dO, nt_slice(o, lo, hi)), 1u << (r - 1), 1), irs = nin;
     }
     nt_node *t = nwc_node(OP_ATTN_BWD, NT_F32, r - 1, s, nin, in);
-    t->a[0] = f->a[0], t->a[1] = f->a[1], t->a[2] = f->a[2];
+    t->a[0] = f->a[0], t->a[1] = f->a[1], t->a[2] = f->a[2], t->a[3] = isv, t->a[6] = irs;
     return t;
 }
