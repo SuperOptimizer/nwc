@@ -16,6 +16,9 @@
 #include <sys/stat.h>
 #include "nt_data.h"
 #include "volcomp.h"
+#ifndef NWC_FROZEN
+int vc_decompress(const uint8_t *src, size_t size, void *out, size_t count);   /* third_party/vc_delta3d (lib/vcd3d) */
+#endif
 
 static _Thread_local char errbuf[256];
 const char *nt_data_error(void) { return errbuf; }
@@ -102,7 +105,7 @@ static const char *jstr(const jv *v) { return v && v->t == 's' ? v->s : 0; }
    A chunk is the decode unit (sharded: the inner chunk). Decoded chunks are kept in an LRU cache (bytes capped, default 1 GB,
    NT_ZARR_CACHE_MB or nt_arr_cache), so overlapping crops (tiles and their halos) decode a chunk once; a crop's chunks are
    fetched and decoded by NT_READ_THREADS threads (default the CPUs, at most 32). A shard's index is read once and kept. */
-typedef enum { C_RAW, C_ZSTD, C_BLOSC, C_ZLIB, C_VOLCOMP } codec;
+typedef enum { C_RAW, C_ZSTD, C_BLOSC, C_ZLIB, C_VOLCOMP, C_VCD3 } codec;
 typedef enum { S_U8, S_I8, S_U16, S_I16, S_U32, S_I32, S_F32, S_F64 } stype;
 static const int ssize[] = {1, 1, 2, 2, 4, 4, 4, 8};
 
@@ -127,6 +130,7 @@ struct nt_arr {
     int sharded, ix_end, ix_crc, crc;      /* sharding_indexed: shard[] holds shard[]/chunk[] chunks, an index at the end or start
                                               (crc32c-checked); crc: a chunk's bytes end in a crc32c */
     int64_t shard[3];
+    int nch, chsel;   /* rank 4 [nch, z, y, x] with every channel in one chunk: nch, and the channel read (nt_arr_open_channel) */
     stype st;
     codec codec;
     double fill;
@@ -171,6 +175,7 @@ static int parse_codec_name(const char *n, codec *c)
     if (!strcmp(n, "blosc")) return *c = C_BLOSC, 0;
     if (!strcmp(n, "zlib") || !strcmp(n, "gzip")) return *c = C_ZLIB, 0;
     if (!strcmp(n, "volcomp")) return *c = C_VOLCOMP, 0;
+    if (!strcmp(n, "vc-delta3d")) return *c = C_VCD3, 0;
     return fail("unsupported zarr codec '%s'", n);
 }
 
@@ -227,6 +232,15 @@ static int get3(const jv *v, int64_t out[3], const char *what)
     for (int i = 0; i < 3; i++) out[i] = (int64_t)v->kid[i].num;
     return 0;
 }
+/* rank 3, or rank 4 with a leading channel axis (*lead: its length; 0 for rank 3) */
+static int get34(const jv *v, int64_t out[3], int64_t *lead, const char *what)
+{
+    if (!v || v->t != 'a' || (v->n != 3 && v->n != 4)) return fail("zarr %s: only rank 3 arrays (or rank 4 with a leading channel axis) are supported", what);
+    const int o = v->n - 3;
+    *lead = o ? (int64_t)v->kid[0].num : 0;
+    for (int i = 0; i < 3; i++) out[i] = (int64_t)v->kid[o + i].num;
+    return 0;
+}
 
 /* a v3 codec chain (the array's, or a shard's inner chain): bytes, at most one compressor, crc32c last */
 static int parse_chain(nt_arr *a, const jv *cs, int inner)
@@ -268,7 +282,10 @@ static int parse_meta(nt_arr *a, const jv *root)
     a->sep = '.', a->codec = C_RAW;
     if (!a->v3) {
         const jv *comp = jget(root, "compressor"), *ord = jget(root, "order"), *ds = jget(root, "dimension_separator"), *fv = jget(root, "fill_value"), *fl = jget(root, "filters");
-        if (get3(jget(root, "shape"), a->shape, "shape") || get3(jget(root, "chunks"), a->chunk, "chunks")) return -1;
+        int64_t ls = 0, lc = 0;
+        if (get34(jget(root, "shape"), a->shape, &ls, "shape") || get34(jget(root, "chunks"), a->chunk, &lc, "chunks")) return -1;
+        if ((ls > 0) != (lc > 0) || (ls > 0 && lc != ls) || ls > 4096) return fail("zarr rank 4: the leading (channel) axis must be one chunk");
+        a->nch = (int)ls;
         if (parse_dtype(jstr(jget(root, "dtype")), &a->st, 0)) return -1;
         if (jstr(ord) && jstr(ord)[0] != 'C') return fail("zarr order F is not supported");
         if (fl && fl->t == 'a' && fl->n) return fail("zarr filters are not supported");
@@ -291,6 +308,7 @@ static int parse_meta(nt_arr *a, const jv *root)
         if (a->shape[i] < 0 || a->chunk[i] <= 0) return fail("bad zarr shape/chunks");
         a->grid[i] = (a->shape[i] + a->chunk[i] - 1) / a->chunk[i];
     }
+    if (a->codec == C_VCD3 && a->st != S_U8 && a->st != S_I8 && a->st != S_U16 && a->st != S_I16) return fail("vc-delta3d chunks are u8, i8, u16 or i16");
     if (a->codec == C_VOLCOMP && (a->chunk[0] != 128 || a->chunk[1] != 128 || a->chunk[2] != 128 || a->st == S_I8 || a->st == S_F64))
         return fail("volcomp chunks are 128^3 of u8, u16, i16, u32, i32 or f32");
     if (a->sharded && (a->shard[0] / a->chunk[0]) * (a->shard[1] / a->chunk[1]) * (a->shard[2] / a->chunk[2]) > (1 << 24))
@@ -298,7 +316,10 @@ static int parse_meta(nt_arr *a, const jv *root)
     return 0;
 }
 
-nt_arr *nt_arr_open(const char *path)
+static nt_arr *arr_open(const char *path, int ch);
+nt_arr *nt_arr_open(const char *path) { return arr_open(path, -1); }
+nt_arr *nt_arr_open_channel(const char *path, int ch) { return arr_open(path, ch < 0 ? 0 : ch); }
+static nt_arr *arr_open(const char *path, int ch)
 {
     nt_arr *a = calloc(1, sizeof *a);
     a->dir = strdup(path);
@@ -325,6 +346,10 @@ nt_arr *nt_arr_open(const char *path)
         goto out;
     }
     bad = parse_meta(a, &root);
+    if (!bad && a->nch == 0 && ch > 0) bad = fail("%s is rank 3: no channel %d", path, ch);
+    if (!bad && a->nch > 0 && ch < 0) bad = fail("%s is rank 4 (%d channels): open it with nt_arr_open_channel", path, a->nch);
+    if (!bad && a->nch > 0 && ch >= a->nch) bad = fail("%s has %d channels: no channel %d", path, a->nch, ch);
+    a->chsel = ch < 0 ? 0 : ch;
 out:
     jfree(&root), free(txt), free(fn);
     if (bad) nt_arr_close(a), a = 0;
@@ -334,8 +359,10 @@ out:
 /* the object holding chunk (or shard) index c */
 static void okey(const nt_arr *a, const int64_t c[3], char *fn)
 {
-    if (a->v3 && a->prefix) sprintf(fn, "%s/c%c%lld%c%lld%c%lld", a->dir, a->sep, (long long)c[0], a->sep, (long long)c[1], a->sep, (long long)c[2]);
-    else sprintf(fn, "%s/%lld%c%lld%c%lld", a->dir, (long long)c[0], a->sep, (long long)c[1], a->sep, (long long)c[2]);
+    char lead[4] = {0};   /* rank 4: the channel axis' one chunk */
+    if (a->nch) lead[0] = '0', lead[1] = (char)a->sep;
+    if (a->v3 && a->prefix) sprintf(fn, "%s/c%c%s%lld%c%lld%c%lld", a->dir, a->sep, lead, (long long)c[0], a->sep, (long long)c[1], a->sep, (long long)c[2]);
+    else sprintf(fn, "%s/%s%lld%c%lld%c%lld", a->dir, lead, (long long)c[0], a->sep, (long long)c[1], a->sep, (long long)c[2]);
 }
 
 /* a shard's index, loaded once: entry e (state 1: e->ix, or null when the shard is absent); null and a message on failure */
@@ -423,7 +450,19 @@ static int fetch(nt_arr *a, const int64_t c[3], void **raw, size_t *n)
     return ok ? 0 : -1;
 }
 
+static int decode1(const nt_arr *a, const uint8_t *raw, size_t n, uint8_t *out, size_t ce);
+/* a chunk's bytes -> its ce bytes (rank 4: every channel decoded, the selected one kept) */
 static int decode(const nt_arr *a, const uint8_t *raw, size_t n, uint8_t *out, size_t ce)
+{
+    if (!a->nch) return decode1(a, raw, n, out, ce);
+    uint8_t *all = malloc(ce * (size_t)a->nch);
+    if (!all) return fail("out of memory");
+    const int r = decode1(a, raw, n, all, ce * (size_t)a->nch);
+    if (!r) memcpy(out, all + ce * (size_t)a->chsel, ce);
+    free(all);
+    return r;
+}
+static int decode1(const nt_arr *a, const uint8_t *raw, size_t n, uint8_t *out, size_t ce)
 {
     if (a->crc) {
         uint32_t want;
@@ -456,6 +495,12 @@ static int decode(const nt_arr *a, const uint8_t *raw, size_t n, uint8_t *out, s
         const volcomp_status s = volcomp_decode_typed(raw, n, out, ce, vd[a->st]);
         return s != VOLCOMP_OK ? fail("volcomp chunk failed: %s", volcomp_status_string(s)) : 0;
     }
+    case C_VCD3:
+#ifndef NWC_FROZEN
+        return vc_decompress(raw, n, out, ce) ? 0 : fail("vc-delta3d chunk failed");
+#else
+        return fail("vc-delta3d is not built into frozen programs");
+#endif
     }
     return -1;
 }
