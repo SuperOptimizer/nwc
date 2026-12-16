@@ -738,6 +738,115 @@ static void value_sub(sbuf *b, const kern *k, int root, const char *dst, int ind
     free(s);
 }
 
+/* nwc_cu_sub's text of root with each occurrence of tok replaced by rep (tok null: as it is) */
+static char *sub_text(const kern *k, int root, int ind, const char *tok, const char *rep)
+{
+    char *s = nwc_cu_sub(k, root, ind);
+    if (!tok) return s;
+    sbuf o = {0};
+    sb(&o, "%s", "");
+    const size_t tl = strlen(tok);
+    for (const char *q = s; *q;) {
+        const char *h = strstr(q, tok);
+        if (!h) {
+            sb(&o, "%s", q);
+            break;
+        }
+        sb(&o, "%.*s%s", (int)(h - q), q, rep);
+        q = h + tl;
+    }
+    free(s);
+    return o.s;
+}
+/* hoisting what depends on the channel alone out of a staging loop (mxq_stage: a thread's 8 channels the same in every
+   iteration): the statements of text s ("const T tN = ...;" a line) whose operands are hoisted temporaries, the channel
+   variable cv, the kernel's buffers and sizes, literals and pure functions go to *pre, their temporaries renamed px<tN> (and cv
+   px<cv>); the rest, its uses of them renamed, is returned. Anything not of that form stays (and what reads it). nh: the
+   statements hoisted */
+static int hz_ok(const char *id, size_t n)
+{
+    static const char *const ok[] = {"float", "int", "int64_t", "uint32_t", "uint64_t", "unsigned", "long", "double", "expf", "logf", "sqrtf",
+                                     "rsqrtf", "fmaxf", "fminf", "fabsf", "tanhf", "floorf", "ceilf", "__expf", "__fdividef", "__frsqrt_rn", "erff", "powf"};
+    if (n >= 4 && !strncmp(id, "nwc", 3)) return 1;   /* (nwcP sizes, nwc_ helpers) */
+    if (id[0] == 'b' && n > 1 && id[1] >= '0' && id[1] <= '9') {
+        for (size_t i = 1; i < n; i++)
+            if (id[i] < '0' || id[i] > '9') return 0;
+        return 1;
+    }
+    for (size_t i = 0; i < sizeof ok / sizeof *ok; i++)
+        if (strlen(ok[i]) == n && !strncmp(ok[i], id, n)) return 1;
+    return 0;
+}
+static char *hoist_chan(const char *s, const char *cv, const char *px, sbuf *pre, int *nh)
+{
+    sbuf o = {0};
+    sb(&o, "%s", "");
+    int cap = 64, *hz = calloc((size_t)cap, sizeof *hz);
+    *nh = 0;
+    for (const char *ln = s; *ln;) {
+        const char *e = strchr(ln, '\n');
+        const size_t L = e ? (size_t)(e - ln) + 1 : strlen(ln);
+        const char *q = ln;
+        while (*q == ' ') q++;
+        int tn = -1, hoist = 0;
+        const char *rhs = nullptr;
+        if (!strncmp(q, "const ", 6)) {   /* const <type> t<N> = <rhs>; */
+            const char *a = q + 6, *sp = strchr(a, ' ');
+            if (sp && sp < ln + L && sp[1] == 't' && sscanf(sp + 2, "%d", &tn) == 1 && tn >= 0) {
+                const char *eq = strstr(sp, " = ");
+                if (eq && eq < ln + L && ln[L - (e ? 2 : 1)] == ';') rhs = eq + 3, hoist = 1;
+            }
+        }
+        for (const char *r = rhs; hoist && r < ln + L - 1;) {   /* (each identifier of the right side) */
+            if ((*r | 32) >= 'a' && (*r | 32) <= 'z') {
+                const char *b0 = r;
+                while (r < ln + L && (*r == '_' || ((*r | 32) >= 'a' && (*r | 32) <= 'z') || (*r >= '0' && *r <= '9'))) r++;
+                const size_t n = (size_t)(r - b0);
+                int ti;
+                if (b0[0] == 't' && n > 1 && b0[1] >= '0' && b0[1] <= '9' && sscanf(b0 + 1, "%d", &ti) == 1) hoist = ti < cap && hz[ti];
+                else if (strlen(cv) == n && !strncmp(b0, cv, n)) continue;
+                else hoist = hz_ok(b0, n);
+            } else if (*r >= '0' && *r <= '9') {   /* (a literal, its suffix with it) */
+                while (r < ln + L && (*r == '.' || *r == '_' || ((*r | 32) >= 'a' && (*r | 32) <= 'z') || (*r >= '0' && *r <= '9'))) r++;
+            } else if (*r == '_') {
+                const char *b0 = r;
+                while (r < ln + L && (*r == '_' || ((*r | 32) >= 'a' && (*r | 32) <= 'z') || (*r >= '0' && *r <= '9'))) r++;
+                hoist = hz_ok(b0, (size_t)(r - b0));
+            } else r++;
+        }
+        if (hoist && tn >= cap) {
+            const int oc = cap;
+            while (tn >= cap) cap *= 2;
+            hz = realloc(hz, (size_t)cap * sizeof *hz);
+            memset(hz + oc, 0, (size_t)(cap - oc) * sizeof *hz);
+        }
+        if (hoist) hz[tn] = 1, ++*nh;
+        /* the line, its hoisted temporaries (and in a hoisted line the channel variable) renamed */
+        sbuf *dst = hoist ? pre : &o;
+        for (const char *r = ln; r < ln + L;) {
+            if ((r == ln || !(r[-1] == '_' || ((r[-1] | 32) >= 'a' && (r[-1] | 32) <= 'z') || (r[-1] >= '0' && r[-1] <= '9'))) && *r == 't' && r[1] >= '0' && r[1] <= '9') {
+                int ti, w = 0;
+                sscanf(r + 1, "%d%n", &ti, &w);
+                const char nx = r[1 + w];
+                if (ti < cap && hz[ti] && !(nx == '_' || ((nx | 32) >= 'a' && (nx | 32) <= 'z') || (nx >= '0' && nx <= '9'))) {
+                    sb(dst, "%st%d", px, ti), r += 1 + w;
+                    continue;
+                }
+            }
+            const size_t cl = strlen(cv);
+            if (hoist && !strncmp(r, cv, cl) && (r == ln || !(r[-1] == '_' || ((r[-1] | 32) >= 'a' && (r[-1] | 32) <= 'z') || (r[-1] >= '0' && r[-1] <= '9'))) &&
+                !(r[cl] == '_' || ((r[cl] | 32) >= 'a' && (r[cl] | 32) <= 'z') || (r[cl] >= '0' && r[cl] <= '9'))) {
+                sb(dst, "%s%s", px, cv), r += cl;
+                continue;
+            }
+            sb(dst, "%c", *r++);
+        }
+        ln += L;
+    }
+    free(hz);
+    return o.s;
+}
+
 /* ... in fast math (__expf, __fdividef for the sigmoid): for an operand the kernel rounds to bf16 before any use (the bf16 weight
    gradient's staging: 2 ulp of f32 under bf16's half ulp, rarely a different bf16), where nothing emulates the value bit for bit.
    The sigmoid's exact expf and division were most of the staging of a GN + SiLU operand. NWC_WG_FAST=0: exact */
@@ -2058,19 +2167,46 @@ static void mxq_stage(sbuf *b, const kern *k, const dplan *c, const char *cc, co
     /* (fewer channels than a chunk: LP = 4, 2 or 1 lanes a position, the rest of its 32 bytes zeros) */
     const int f4 = c->mx == 2, LP = c->Ci <= 8 ? 1 : c->Ci <= 16 ? 2 : c->Ci <= 32 || (!f4 && !c->sp) || c->tp ? 4 : 8, NPOS = c->PZ * c->PY * c->PX, NE = (int)rup((int64_t)NPOS * LP, 32);
     const long long Ci = (long long)c->Ci;
+    /* (what depends on the channel alone - a GN's mean, rstd, gamma, beta, a bias: 5 loads an element - computed once before
+       the loop: a thread's part, so its 8 channels, are the same in every iteration where the threads are a multiple of LP.
+       The ink net's at 192^3 / 96^3, RTX 5060 Ti: 32 x 32 6.71 -> 5.73 ms, 64 x 64 3.74 -> 3.06, 64 x 256 4.07 -> 3.65, the
+       same bits. NWC_MXQ_HOIST=0: not) */
+    const char *hze = getenv("NWC_MXQ_HOIST");
+    const int hoist = c->nthr % LP == 0 && !(hze && !strcmp(hze, "0"));
+    char tok[64] = "";
+    if (k->sxl) nwc_cu_load_text(tok, sizeof tok, k->p.prog, k->p.x[k->sxl - 1].a, k->p.x[k->sxl - 1].b);
+    char *body[8] = {0};
+    if (hoist) {
+        sbuf pre = {0};
+        int any = 0;
+        sb(&pre, "%s", "");
+        for (int j = 0; j < 8; j++) {
+            char rep[8], px[8];
+            snprintf(rep, sizeof rep, "xd%d", j), snprintf(px, sizeof px, "h%d_", j);
+            char *t = sub_text(k, k->ga, ind + 12, k->sxl ? tok : nullptr, rep);
+            sb(&pre, "%*s    const int64_t h%d_v1 = %s + 8 * (threadIdx.x %% %d) + %d < %lld ? %s + 8 * (threadIdx.x %% %d) + %d : %lld;\n", ind, "", j, cc, LP, j, Ci, cc, LP, j, Ci - 1);
+            int nh;
+            body[j] = hoist_chan(t, "v1", px, &pre, &nh);
+            any |= nh > 0;
+            free(t);
+        }
+        if (any) sb(b, "%s", pre.s);   /* (in the caller's scope: a stage's block, one staging in it) */
+        else
+            for (int j = 0; j < 8; j++) free(body[j]), body[j] = nullptr;
+        free(pre.s);
+    }
+    const int hz = body[0] != nullptr;
     sb(b, "%*sfor (int e = threadIdx.x; e < %d; e += %d) {\n", ind, "", NE, c->nthr);   /* (whole warps: the shuffles) */
     sb(b, "%*s    const int q0 = e / %d, part = e %% %d, q = q0 < %d ? q0 : %d;\n", ind, "", LP, LP, NPOS, NPOS - 1);
     halo_pos(b, c, "q", ind + 4);
     sb(b, "%*s    const int64_t v0 = n, v2 = iz < 0 ? 0 : iz < %lld ? iz : %lld, v3 = iy < 0 ? 0 : iy < %lld ? iy : %lld, v4 = ix < 0 ? 0 : ix < %lld ? ix : %lld;\n",
        ind, "", (long long)c->X[0], (long long)c->X[0] - 1, (long long)c->X[1], (long long)c->X[1] - 1, (long long)c->X[2], (long long)c->X[2] - 1);
     sb(b, "%*s    float x0, x1, x2, x3, x4, x5, x6, x7;\n%*s    uint32_t am = 0;\n", ind, "", ind, "");
-    char tok[64] = "";
     if (k->sxl) {   /* the stored load: 8 codes (a word or two) and their scale, decoded as nwc_ld8 / nwc_ld4 */
         const xn *ld = &k->p.x[k->sxl - 1];
         const jslot *q = &k->p.prog->slot[ld->a];
         const int f4 = (int)q->dt == ST_MX4, s = ld->a, bw = (int)q->dt == ST_BF16 ? 1 : nwc_slot_bw(q);
         const long long so = (long long)nwc_slot_so(q), cl = (long long)q->cl;
-        nwc_cu_load_text(tok, sizeof tok, k->p.prog, s, ld->b);
         sb(b, "%*s    const int c8 = %s + 8 * part, o8 = c8 < %lld;\n", ind, "", cc, cl);
         sb(b, "%*s    const int64_t i8 = (((v0 * %lld + v2) * %lld + v3) * %lld + v4) * %lld + (o8 ? c8 : 0);\n", ind, "", (long long)c->X[0],
            (long long)c->X[1], (long long)c->X[2], cl);
@@ -2098,7 +2234,10 @@ static void mxq_stage(sbuf *b, const kern *k, const dplan *c, const char *cc, co
         snprintf(dst, sizeof dst, "x%d", j), snprintf(rep, sizeof rep, "xd%d", j);
         sb(b, "%*s    {\n%*s        const int ch = %s + 8 * part + %d;\n", ind, "", ind, "", cc, j);
         sb(b, "%*s        const int64_t v1 = ch < %lld ? ch : %lld;\n", ind, "", Ci, Ci - 1);
-        value_sub(b, k, k->ga, dst, ind + 8, k->sxl ? tok : nullptr, rep);
+        if (hz) {
+            sb(b, "%*s        {\n%s%*s            %s = t%d;\n%*s        }\n", ind, "", body[j], ind, "", dst, k->ga, ind, "");
+            free(body[j]);
+        } else value_sub(b, k, k->ga, dst, ind + 8, k->sxl ? tok : nullptr, rep);
         sb(b, "%*s        x%d = nwc_mx_ftz(inb && ch < %lld ? x%d : 0.0f);\n", ind, "", j, Ci, j);
         sb(b, "%*s        const uint32_t a = nwc_bits(x%d) & 0x7fffffffu;\n%*s        am = a > am ? a : am;\n%*s    }\n", ind, "", j, ind, "", ind, "");
     }
