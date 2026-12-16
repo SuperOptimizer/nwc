@@ -1496,7 +1496,7 @@ static void find_dg_epi(lw *L, int *mat, int nr, nt_node *const *roots, int back
    things, and buffers ready before the conv (the kernel is built at y's place: what reads the sums' buffers after it, a norm's
    statistics kernels, finds them written); y has no other reader. A stored format of a function of z alone is written by the
    same epilogue (kern q2); a stored format of such a map read by nothing else, by the epilogue alone (kern qo / qx). GPU,
-   NWC_GEMM=bf16; NWC_VNORM=1: on (off by default: on the ink window the vnorm convs cost what the writers saved); NWC_VNORM_LOG=1 (2, 3: more): its choices */
+   NWC_GEMM=bf16; NWC_VNORM=0: off; NWC_VNORM_CMAX: the most output channels (32); NWC_VNORM_LOG=1 (2, 3: more): its choices */
 static int vs_conv(const lw *L, const nt_node *y);
 static int ep_fz(const lw *L, const int *mat, const nt_node *t, const nt_node *z, int64_t n, int depth);
 static int ep_lim;
@@ -1544,8 +1544,8 @@ static int vn_users(const lw *L, const nt_node *t, const nt_node *z, const nt_no
 }
 static void find_vnorm(lw *L, const int *mat, int nr, nt_node *const *roots, int backend)
 {
-    const char *e = getenv("NWC_VNORM"), *gm = getenv("NWC_GEMM");   /* (off by default: its epilogues slower than conv + writer, job 696) */
-    if (backend != BK_GPU || !e || !strcmp(e, "0") || !gm || strcmp(gm, "bf16")) return;
+    const char *e = getenv("NWC_VNORM"), *gm = getenv("NWC_GEMM");
+    if (backend != BK_GPU || (e && !strcmp(e, "0")) || !gm || strcmp(gm, "bf16")) return;
     const jprog *p = L->p;
     const int n = L->g.n;
     for (int iy = 0; iy < n; iy++) {
@@ -1553,8 +1553,11 @@ static void find_vnorm(lw *L, const int *mat, int nr, nt_node *const *roots, int
         if (is_leaf(y) || y->op != OP_CONV || !vs_conv(L, y) || L->slot[iy] < 0 || p->slot[L->slot[iy]].kind != SB_TEMP || L->ep[iy] || L->fq[iy] ||
             L->absorb[iy] || L->stat_of[iy] >= 0 || L->vst_of[iy] >= 0 || L->m2_of[iy] >= 0)
             continue;
-        const char *cm = getenv("NWC_VNORM_CMAX");   /* (the most output channels; job 696: 32 at 192^3 won, 64 at 96^3 lost) */
-        if (cm && y->shape[1] > atoll(cm)) continue;
+        /* (the most output channels, NWC_VNORM_CMAX (default 32): on the ink window (job 700) the 32-channel convs at 192^3
+           saved 4.5 ms of 31.5, the 64-channel ones at 96^3 lost as much; 0: any) */
+        const char *cm = getenv("NWC_VNORM_CMAX");
+        const int64_t cmax = cm ? atoll(cm) : 32;
+        if (cmax > 0 && y->shape[1] > cmax) continue;
         int nv = 0, ok = 1;
         for (int i = 0; i < n; i++) nv += L->vst_of[i] == iy;
         for (int i = 0; i < n && ok; i++) ok = L->ep[i] != iy + 1 && L->stat_of[i] != iy && L->m2_of[i] != iy;
