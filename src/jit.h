@@ -121,6 +121,7 @@ typedef struct {
                                          (lower.c absorb: an optimiser's moments with its parameter); a reduction (lower.c redfuse):
                                          sibling reductions over the same domain, xr reduced by xop[j] (R_SUM / R_MAX) */
     int xop[8];
+    int xi[8];                        /* QST: xo[j]'s value xr[j] stored at the index xi[j] (lower.c find_qabs: the map it computes) */
     /* CONV forward form: per-voxel sums over the channels its epilogue stores (lower.c add_vstats): xo[j] the [N][1][spatial] slot,
        xr[j] the summand (as st's), vsk[j] -1 a plain sum, else the plain sum j' whose voxel total the summand reads as the float
        variable 15 + j' (conv_cu.c fwd_vstats) */
@@ -158,6 +159,8 @@ typedef struct {
     int oex2, gout2;
     int oex;                          /* CONV forward form: the value it stores, an expression of its output (the load epi) at v10..v14
                                          (n, co, z, y, x) and of small or same-shaped buffers (lower.c find_epis); 0: the output itself */
+    int vn;                           /* CONV forward form: its epilogue value oex reads its per-voxel sums' totals (v15 + j; lower.c
+                                         find_vnorm: a channel norm applied in the epilogue), its sums of the accumulator itself */
     int q2, q2x;                      /* ... and a stored format of a function of that value (q2x: of the load epi, v10..v14), slot q2 + 1
                                          (0: none), written by the same epilogue (lower.c find_epis; seed qseed) */
     uint64_t qseed;                   /* ... with this rounding seed (0 nearest) */

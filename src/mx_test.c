@@ -599,3 +599,76 @@ static int test_q8_store_bytes(void)
     return bad;
 }
 NWC_TEST_F(q8_store_bytes, NWC_T_PLAIN);   /* (it sets NWC_ACT / NWC_GEMM itself) */
+
+/* a stored format's writer computing its operand, an elementwise node read by other kernels too (lower.c qabs): the stem and the
+   residual block of mega's WSM encoder at 192^3 (conv, channel LayerNorm, ReLU; a residual add), fp8, inference. The norm's map
+   kernel wrote its f32 output and the writer read it back (k5 + k6, k16 + k23 of an ink window, 7.6 and 9.8 ms); the writer
+   computes it, stores it f32 for its other readers and in its format. The same bits as with the map kernel (NWC_NO_QABS=1) */
+static nt qa_cln(nt x, nt g, nt b)
+{
+    int64_t s[5];
+    for (int i = 0; i < 5; i++) s[i] = nt_dim(x, i);
+    nt c = nt_sub(x, nt_mean(x, 2, 1));
+    nt y = nt_mul(c, nt_rsqrt(nt_adds(nt_mean(nt_mul(c, c), 2, 1), 1e-5)));
+    return nt_add(nt_mul(y, nt_expand(g, 5, s)), nt_expand(b, 5, s));
+}
+static void qa_net(int D, float *const *w, float *o, int64_t *nk)
+{
+    const int64_t C = 32, xs[5] = {1, 1, D, D, D + 2};
+    nwc_set_backend(BK_GPU);
+    nt W[4], G[3], B[3];
+    for (int i = 0; i < 4; i++) {
+        char nm[8];
+        snprintf(nm, sizeof nm, "w%d", i);
+        W[i] = nt_param(nm, 5, (int64_t[]){C, i ? C : 1, 3, 3, 3}), nt_param_set(W[i], w[i]);
+    }
+    for (int i = 0; i < 3; i++) {
+        char nm[8];
+        snprintf(nm, sizeof nm, "g%d", i), G[i] = nt_param(nm, 5, (int64_t[]){1, C, 1, 1, 1}), nt_param_set(G[i], w[4] + 2 * C * i);
+        snprintf(nm, sizeof nm, "b%d", i), B[i] = nt_param(nm, 5, (int64_t[]){1, C, 1, 1, 1}), nt_param_set(B[i], w[4] + 2 * C * i + C);
+    }
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, xs, w[5]);
+    const int pd[3] = {1, 1, 1};
+    nt a = nt_relu(qa_cln(nt_conv(X, W[0], nullptr, pd, nullptr, 1), G[0], B[0]));
+    nt h = nt_relu(qa_cln(nt_conv(a, W[1], nullptr, pd, nullptr, 1), G[1], B[1]));
+    nt s = nt_relu(nt_add(qa_cln(nt_conv(h, W[2], nullptr, pd, nullptr, 1), G[2], B[2]), a));
+    nt pl = nt_avg_pool(s, (int[]){2, 2, 2}, nullptr, nullptr);   /* (a reader before the writer: built at the map's place) */
+    nt y = nt_conv(s, W[3], nullptr, pd, nullptr, 1);
+    nt_out(y, o), nt_out(s, o + nt_numel(y)), nt_out(pl, o + 2 * nt_numel(y));
+    nt_step_end();
+    if (nk) *nk = nt_mem_last().kernels;
+    nt_free_all();
+}
+static int test_qst_absorb(void)
+{
+    if (!have_gpu()) return NWC_SKIP;
+    const int D = 32;
+    const int64_t C = 32, V = (int64_t)D * D * (D + 2), nw[6] = {C * 27, C * C * 27, C * C * 27, C * C * 27, 6 * C, V};
+    const int64_t no = 2 * C * V + C * V / 8;
+    float *w[6], *o[2] = {calloc((size_t)no, sizeof(float)), calloc((size_t)no, sizeof(float))};
+    uint64_t h = 17;
+    for (int t = 0; t < 6; t++) {
+        w[t] = malloc(sizeof(float) * (size_t)nw[t]);
+        const double sc = t == 5 ? 2 : t == 4 ? 0.5 : 1 / sqrt(27.0 * (t ? (double)C : 1));
+        for (int64_t i = 0; i < nw[t]; i++) h = nwc_hash(h, (uint64_t)i), w[t][i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * sc + (t == 4 && (i / C) % 2 == 0 ? 1 : 0));
+    }
+    setenv("NWC_ACT", "fp8", 1), setenv("NWC_GEMM", "bf16", 1), setenv("NWC_VNORM", "1", 1);
+    int64_t nk[2];
+    for (int r = 0; r < 2; r++) {
+        if (r) setenv("NWC_NO_QABS", "1", 1), setenv("NWC_QST_SMALL", "0", 1), setenv("NWC_VNORM", "0", 1);   /* (and the input's 4-channel blocks a tile of 32 positions) */
+        qa_net(D, w, o[r], &nk[r]);
+    }
+    unsetenv("NWC_NO_QABS"), unsetenv("NWC_QST_SMALL"), unsetenv("NWC_VNORM"), unsetenv("NWC_ACT"), unsetenv("NWC_GEMM");
+    nwc_set_backend(BK_CPU);
+    int64_t nd = 0;
+    double ma = 0;
+    for (int64_t i = 0; i < no; i++) nd += memcmp(&o[0][i], &o[1][i], sizeof(float)) != 0, ma = fmax(ma, fabs(o[0][i]));
+    printf("  absorbed %lld kernels, the map kernels %lld: %lld of %lld values differ (largest %.3g)%s\n", (long long)nk[0], (long long)nk[1], (long long)nd,
+           (long long)no, ma, nd || nk[0] >= nk[1] || !(ma > 0.1) ? " FAIL" : "");
+    for (int t = 0; t < 6; t++) free(w[t]);
+    free(o[0]), free(o[1]);
+    fflush(stdout);
+    return nd != 0 || nk[0] >= nk[1] || !(ma > 0.1);
+}
+NWC_TEST_F(qst_absorb, NWC_T_PLAIN);   /* (it sets NWC_ACT / NWC_GEMM itself) */
