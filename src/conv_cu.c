@@ -1899,7 +1899,7 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c,
                     char *ot = stat_text(k, k->oex, 16), *qt = k->q2 ? stat_text(k, k->q2x, 20) : nullptr;
                     /* (pair: both columns' values, then one 8-byte store - two 4-byte ones a column apart half-filled the
                        sectors each. NWC_EPI_PAIR=0: not) */
-                    const int ep2 = pair && (int)p->slot[k->out].dt == NT_F32 && !(getenv("NWC_EPI_PAIR") && !strcmp(getenv("NWC_EPI_PAIR"), "0"));
+                    const int ep2 = pair && !k->nos && (int)p->slot[k->out].dt == NT_F32 && !(getenv("NWC_EPI_PAIR") && !strcmp(getenv("NWC_EPI_PAIR"), "0"));
                     if (ep2) sb(b, "            float zp0, zp1;\n");
                     for (int x = 0; x < 2; x++) {
                         if (x && !ep2) sb(b, "            if (ox + 1 < %lld) {\n", (long long)c->O[2]);
@@ -1907,7 +1907,8 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c,
                         sb(b, "                const int64_t v10 = n, v11 = co, v12 = oz, v13 = oy, v14 = ox + %d;\n", x);
                         for (int a = 0; k->vn && a < k->nxo; a++) sb(b, "                const float v%d = vt%d_%d_%d;\n                (void)v%d;\n", 15 + a, a, j, x, 15 + a);
                         sb(b, "                const float ev = d%d_%d_%d;\n%s", i, j, 2 * h + x, ot);
-                        if (ep2) sb(b, "                zp%d = t%d;\n", x, k->oex);
+                        if (k->nos) ;   /* (lower.c find_qcat: only its stored format, q2) */
+                        else if (ep2) sb(b, "                zp%d = t%d;\n", x, k->oex);
                         else sb(b, "                b%d[o + %lld] = t%d;\n", k->out, x ? (long long)out_dx(p, k) : 0ll, k->oex);
                         /* (the stored format's value, from this one: quantised after the loop by fwd_store_q) */
                         if (qt) sb(b, "                {\n                    const float ev = t%d;\n%s                    d%d_%d_%d = t%d;\n                }\n", k->oex, qt, i, j, 2 * h + x, k->q2x);

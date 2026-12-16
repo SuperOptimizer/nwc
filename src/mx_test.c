@@ -612,7 +612,7 @@ static nt qa_cln(nt x, nt g, nt b)
     nt y = nt_mul(c, nt_rsqrt(nt_adds(nt_mean(nt_mul(c, c), 2, 1), 1e-5)));
     return nt_add(nt_mul(y, nt_expand(g, 5, s)), nt_expand(b, 5, s));
 }
-static void qa_net(int D, float *const *w, float *o, int64_t *nk)
+static void qa_net(int D, float *const *w, float *o, int64_t *nk, int cat)   /* (cat: s read only by a strided conv and a concat) */
 {
     const int64_t C = 32, xs[5] = {1, 1, D, D, D + 2};
     nwc_set_backend(BK_GPU);
@@ -633,9 +633,23 @@ static void qa_net(int D, float *const *w, float *o, int64_t *nk)
     nt a = nt_relu(qa_cln(nt_conv(X, W[0], nullptr, pd, nullptr, 1), G[0], B[0]));
     nt h = nt_relu(qa_cln(nt_conv(a, W[1], nullptr, pd, nullptr, 1), G[1], B[1]));
     nt s = nt_relu(nt_add(qa_cln(nt_conv(h, W[2], nullptr, pd, nullptr, 1), G[2], B[2]), a));
+    if (cat) {   /* (s's f32 then read by nothing: its e4m3 writer stores only that) */
+        nt ys = nt_conv(s, W[3], (int[]){2, 2, 2}, pd, nullptr, 1);
+        nt y2 = nt_conv(nt_concat(2, (nt[]){nt_relu(nt_conv(a, W[3], nullptr, pd, nullptr, 1)), s}, 1), nt_concat(2, (nt[]){W[3], W[2]}, 1), nullptr, pd, nullptr, 1);
+        nt_out(ys, o), nt_out(y2, o + nt_numel(ys));
+        nt_step_end();
+        if (nk) *nk = nt_mem_last().kernels;
+        nt_free_all();
+        return;
+    }
     nt pl = nt_avg_pool(s, (int[]){2, 2, 2}, nullptr, nullptr);   /* (a reader before the writer: built at the map's place) */
     nt y = nt_conv(s, W[3], nullptr, pd, nullptr, 1);
+    /* (a strided conv reading s stored e4m3, and a concat of s with another map stored for a conv: its writer reads s's
+       e4m3 for s's channels, lower.c find_qcat - mega's decoder) */
+    nt ys = nt_conv(s, W[3], (int[]){2, 2, 2}, pd, nullptr, 1);
+    nt y2 = nt_conv(nt_concat(2, (nt[]){nt_relu(y), s}, 1), nt_concat(2, (nt[]){W[3], W[2]}, 1), nullptr, pd, nullptr, 1);
     nt_out(y, o), nt_out(s, o + nt_numel(y)), nt_out(pl, o + 2 * nt_numel(y));
+    nt_out(ys, o + 2 * nt_numel(y) + nt_numel(pl)), nt_out(y2, o + 2 * nt_numel(y) + nt_numel(pl) + nt_numel(ys));
     nt_step_end();
     if (nk) *nk = nt_mem_last().kernels;
     nt_free_all();
@@ -645,7 +659,7 @@ static int test_qst_absorb(void)
     if (!have_gpu()) return NWC_SKIP;
     const int D = 32;
     const int64_t C = 32, V = (int64_t)D * D * (D + 2), nw[6] = {C * 27, C * C * 27, C * C * 27, C * C * 27, 6 * C, V};
-    const int64_t no = 2 * C * V + C * V / 8;
+    const int64_t no = 4 * C * V + 3 * (C * V / 8);
     float *w[6], *o[2] = {calloc((size_t)no, sizeof(float)), calloc((size_t)no, sizeof(float))};
     uint64_t h = 17;
     for (int t = 0; t < 6; t++) {
@@ -654,16 +668,18 @@ static int test_qst_absorb(void)
         for (int64_t i = 0; i < nw[t]; i++) h = nwc_hash(h, (uint64_t)i), w[t][i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * sc + (t == 4 && (i / C) % 2 == 0 ? 1 : 0));
     }
     setenv("NWC_ACT", "fp8", 1), setenv("NWC_GEMM", "bf16", 1), setenv("NWC_VNORM", "1", 1);
-    int64_t nk[2];
+    int64_t nk[2], nkc[2];
     for (int r = 0; r < 2; r++) {
-        if (r) setenv("NWC_NO_QABS", "1", 1), setenv("NWC_QST_SMALL", "0", 1), setenv("NWC_VNORM", "0", 1);   /* (and the input's 4-channel blocks a tile of 32 positions) */
-        qa_net(D, w, o[r], &nk[r]);
+        if (r) setenv("NWC_NO_QABS", "1", 1), setenv("NWC_QST_SMALL", "0", 1), setenv("NWC_VNORM", "0", 1), setenv("NWC_NO_QCAT", "1", 1);   /* (and the input's 4-channel blocks a tile of 32 positions) */
+        qa_net(D, w, o[r], &nk[r], 0);
+        qa_net(D, w, o[r] + 3 * C * V + 2 * (C * V / 8), &nkc[r], 1);
     }
-    unsetenv("NWC_NO_QABS"), unsetenv("NWC_QST_SMALL"), unsetenv("NWC_VNORM"), unsetenv("NWC_ACT"), unsetenv("NWC_GEMM");
+    unsetenv("NWC_NO_QABS"), unsetenv("NWC_QST_SMALL"), unsetenv("NWC_VNORM"), unsetenv("NWC_NO_QCAT"), unsetenv("NWC_ACT"), unsetenv("NWC_GEMM");
     nwc_set_backend(BK_CPU);
     int64_t nd = 0;
     double ma = 0;
     for (int64_t i = 0; i < no; i++) nd += memcmp(&o[0][i], &o[1][i], sizeof(float)) != 0, ma = fmax(ma, fabs(o[0][i]));
+    printf("  (the concat net: %lld kernels, %lld)\n", (long long)nkc[0], (long long)nkc[1]);
     printf("  absorbed %lld kernels, the map kernels %lld: %lld of %lld values differ (largest %.3g)%s\n", (long long)nk[0], (long long)nk[1], (long long)nd,
            (long long)no, ma, nd || nk[0] >= nk[1] || !(ma > 0.1) ? " FAIL" : "");
     for (int t = 0; t < 6; t++) free(w[t]);
