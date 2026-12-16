@@ -423,3 +423,49 @@ static int test_prec_dedup(void)
     return !(k1 == k0 - 1 && d < 1e-6);
 }
 NWC_TEST_F(prec_dedup, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_PREC itself) */
+
+/* a transformer MLP's saved tensors as sites (NWC_TOK_SITES=1, graph.c nt_act_store): fc1's output m [T][2H] (SwiGLU's backward
+   reads both halves) and fc2's input stored e4m3 in blocks of 32 along the features ("* 8.8.8"): a store kernel each (12 kernels,
+   11 without the sites: a map they replace), the weight gradients within e4m3's rounding of the f32 ones (3%: the backward reads
+   the stored copies) */
+static int tok_run(int sites, float *gw)
+{
+    enum { T = 1024, C = 64, H = 96 };
+    static float x[T * C], w1[2 * H * C], w2[C * H];
+    for (int i = 0; i < T * C; i++) x[i] = (float)sin(i * 0.37);
+    for (int i = 0; i < 2 * H * C; i++) w1[i] = 0.1f * (float)cos(i * 0.71);
+    for (int i = 0; i < C * H; i++) w2[i] = 0.1f * (float)sin(i * 0.53 + 1);
+    if (sites) setenv("NWC_TOK_SITES", "1", 1);
+    nt W1 = nt_param("tw1", 2, (int64_t[]){2 * H, C}), W2 = nt_param("tw2", 2, (int64_t[]){C, H});
+    nt_param_set(W1, w1), nt_param_set(W2, w2);
+    nt_step_begin();
+    nt m = nt_act_store(nt_matmul(nt_input(NT_F32, 3, (int64_t[]){1, T, C}, x), nt_transpose(W1, 0, 1)));
+    nt h = nt_act_store(nt_mul(nt_silu(nt_slice(m, (int64_t[]){0, 0, 0}, (int64_t[]){1, T, H})), nt_slice(m, (int64_t[]){0, 0, H}, (int64_t[]){1, T, 2 * H})));
+    nt y = nt_matmul(h, nt_transpose(W2, 0, 1)), g[2];
+    nt_grad(nt_sum_all(nt_square(y)), 2, (nt[]){W1, W2}, g);
+    nt_out(g[0], gw), nt_out(g[1], gw + 2 * H * C);
+    nt_step_end();
+    const int nk = nt_mem_last().kernels;
+    nt_free_all();
+    unsetenv("NWC_TOK_SITES");
+    return nk;
+}
+static int test_tok_sites(void)
+{
+    if (nwc_backend() == BK_REF) return printf("  (a compiled backend's test)\n"), NWC_SKIP;
+    enum { NG = 2 * 96 * 64 + 64 * 96 };
+    static float g[2][NG];
+    char fs[600];
+    snprintf(fs, sizeof fs, "%s/prectok-%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
+    FILE *f = fopen(fs, "w");
+    if (!f) return printf("  %s: not written\n", fs), 1;
+    fprintf(f, "* 8.8.8\n"), fclose(f);
+    setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", fs, 1);
+    const int k1 = tok_run(1, g[1]), k0 = tok_run(0, g[0]);
+    unsetenv("NWC_PREC_SET"), unsetenv("NWC_PREC"), unlink(fs);
+    double d = 0, a = 0;
+    for (int i = 0; i < NG; i++) d = fmax(d, fabs(g[0][i] - g[1][i])), a = fmax(a, fabs(g[0][i]));
+    printf("  %d kernels (%d without the sites), weight gradients off by up to %.3g of their largest %.3g\n", k1, k0, d / a, a);
+    return !(k1 >= k0 && d > 0 && d < 0.08 * a);   /* (the sites' stores a kernel of their own, or under NWC_GRAPHOPT=1 their producers': as many) */
+}
+NWC_TEST_F(tok_sites, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_PREC itself) */

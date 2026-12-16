@@ -247,6 +247,10 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NT_ZARR_CACHE_MB` | an array's decoded-chunk cache (default 1024; `nt_arr_cache`) |
 | `NWC_GEMM` | `f32`, `tf32`, `bf16`: GPU operand type |
 | `NWC_GEMM_BF16_STORE=0` | under `NWC_GEMM=bf16` a tensor only bf16 GEMMs read is stored bf16 (the default: exact, winding train -1.2 GB stashed, speed-neutral); `0` keeps it f32 |
+| `NWC_ADAMW8=1` | AdamW (at `nt_opt_init`): the moments of parameters of whole 256-element blocks as u8 log codes with an f32 scale a block (2 bytes an element instead of 8; megadv M3 192 params+states 2250 -> 1618 MB) |
+| `NWC_MASTER_BF16=1` | (at `nt_opt_init`) parameters of 1024+ elements stored bf16, each step's new value stochastically rounded (M3 192 with `NWC_ADAMW8=1`: 1406 MB, the loss within 0.01 of f32 over 120 steps) |
+| `NWC_TOK_SITES=1` | a transformer's saved token tensors (`nt_act_store`: megadv's ViT LN, qkv, attention, fc1 outputs) become precision sites |
+| `NWC_ATTN_SAVE=1` | a bf16 attention's output and log-sum-exp kept bf16 for its readers and backward, not f32 (M3 224: -234 MB live, +1.4% step) |
 | `NWC_ACT` | `f32`, `bf16`, `fp8`, `mx4`: conv operand storage |
 | `NWC_ACT_SR=1` | stochastic rounding of gradients in `NWC_ACT` formats, new uniforms each step (`NWC_SR_STEP=0`: the same each step) |
 | `NWC_ACT_AT=in` | round low-precision operands at each consumer instead of at the producer (default) |

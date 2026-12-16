@@ -65,6 +65,38 @@ static void enc_v(nt x, nt c, nt sc)
     nt_assign(c, lev(x, s, 255)), nt_assign(sc, s);
 }
 
+/* ---- bf16 master weights (NWC_MASTER_BF16=1 at nt_opt_init): a parameter of at least MBF_MIN elements is stored as bf16
+   (nt_param_bf16) and its new value rounded to bf16 stochastically: up with the probability of its distance from the bf16 below,
+   so the rounding is unbiased and an update smaller than a bf16 step still moves the weight on average (nearest would drop it).
+   w's binade [2^e, 2^(e+1)) has bf16 step ulp = 2^(e-7): q = w / ulp is exact (a power of 2), w rounds to (floor(q) + (u < q -
+   floor(q))) ulp, an integer of at most 8 bits times ulp, so exactly a bf16 the store keeps as it is. 2^e from the log, made exact
+   by a bf16 rounding and corrected by one binade where the log is off at a power of 2. u uniform in [0, 1): a per-element uniform of
+   a fixed seed shifted by one uniform of the step (the input opt.srs) modulo 1, so every step's is uniform and independent of the
+   step before ---- */
+enum { MBF_MIN = 1024 };
+static int mbf_on(void) { const char *e = getenv("NWC_MASTER_BF16"); return e && strcmp(e, "0"); }
+static nt srs_cur;   /* (this step's shift) */
+static nt sr_bf16(nt w, nt u)
+{
+    nt a = nt_max(nt_abs(w), nt_const(0x1p-126)), e = nt_floor(nt_muls(nt_log(a), 1 / M_LN2));
+    nt pw = nt_quant(nt_exp(nt_muls(e, M_LN2)), NT_FMT_BF16), ip = nt_quant(nt_exp(nt_muls(e, -M_LN2)), NT_FMT_BF16);
+    nt hi = nt_lt(a, pw);   /* (the log above: one binade down) */
+    pw = nt_where(hi, nt_muls(pw, 0.5), pw), ip = nt_where(hi, nt_muls(ip, 2), ip);
+    nt lo = nt_le(nt_muls(pw, 2), a);   /* (below: one up) */
+    pw = nt_where(lo, nt_muls(pw, 2), pw), ip = nt_where(lo, nt_muls(ip, 0.5), ip);
+    nt q = nt_mul(w, nt_muls(ip, 128)), f = nt_floor(q);
+    return nt_mul(nt_add(f, nt_cast(nt_lt(u, nt_sub(q, f)), NT_F32)), nt_muls(pw, 1.0 / 128));
+}
+static void pset(nt_opt *o, int i, nt v)
+{
+    nt p = o->p[i];
+    if (o->mbf && nt_param_is_bf16(p)) {
+        nt r = nt_add(nt_rand(nt_rank(p), p->shape, nwc_hash(0x6266313673726e64ull, (uint64_t)i)), srs_cur);
+        v = sr_bf16(v, nt_sub(r, nt_floor(r)));
+    }
+    nt_assign(p, v);
+}
+
 void nt_opt_init(nt_opt *o, int kind, int n, const nt *params)
 {
     memset(o, 0, sizeof *o);
@@ -79,8 +111,10 @@ void nt_opt_init(nt_opt *o, int kind, int n, const nt *params)
         o->bits = 8, o->ms = calloc((size_t)n, sizeof *o->ms), o->vs = calloc((size_t)n, sizeof *o->vs);
         if (!o->ms || !o->vs) nwc_fail("out of memory");
     }
+    o->mbf = mbf_on();
     for (int i = 0; i < n; i++) {
         o->p[i] = params[i];
+        if (o->mbf && nwc_numel(params[i]) >= MBF_MIN) nt_param_bf16(params[i]);
         const int mat = nt_rank(params[i]) >= 2;
         if (o->bits == 8 && opt8_ok(params[i])) {
             o->m[i] = state8("m8", params[i], 0), o->ms[i] = state8("m8s", params[i], 1);
@@ -123,7 +157,7 @@ static void muon_step(nt_opt *o, int i, nt g, nt lr)
     const double scale = sqrt(fmax(1.0, (double)co / (double)k));
     nt pf = p;
     if (o->wd != 0) pf = nt_sub(p, nt_mul(nt_muls(lr, o->wd), p));
-    nt_assign(p, nt_sub(pf, nt_mul(nt_muls(lr, scale), nt_reshape(x, nt_rank(p), p->shape))));
+    pset(o, i, nt_sub(pf, nt_mul(nt_muls(lr, scale), nt_reshape(x, nt_rank(p), p->shape))));
 }
 
 /* NorMuon's five Newton-Schulz iterations (X = a X + (b A + c A A) X, A = X X^T) on n matrices X_0 = sc[i] x[i] [Co][K], in
@@ -234,13 +268,14 @@ static void normuon_step(nt_opt *o, int i, nt g, nt x, nt ss, nt lr, nt c2)
     nt_assign(o->r[i], gv);
     nt q = nt_min(nt_const(1), nt_muls(nt_sqrt(nt_div(ss, nt_max(nt_mul(gv, c2), nt_const(1e-30)))), 1 - beta));
     nt f = nt_reshape(nt_mul(nt_mul(h, sd), nt_mul(sc, q)), 2, (int64_t[]){co, 1});
-    nt_assign(p, nt_sub(p, nt_mul(lr, nt_reshape(nt_mul(x, f), nt_rank(p), p->shape))));
+    pset(o, i, nt_sub(p, nt_mul(lr, nt_reshape(nt_mul(x, f), nt_rank(p), p->shape))));
 }
 
 void nt_opt_step(nt_opt *o, const nt *g)
 {
     o->t++;
     nt lr = scalar("opt.lr", o->lr);
+    if (o->mbf) srs_cur = scalar("opt.srs", (double)(nwc_hash(0x737273ull, (uint64_t)o->t) >> 40) * 0x1p-24);
     if (o->kind == NT_SGD) {
         for (int i = 0; i < o->n; i++) {
             nt d = g[i];
@@ -250,7 +285,7 @@ void nt_opt_step(nt_opt *o, const nt *g)
             }
             nt p = o->p[i];
             if (o->wd != 0) p = nt_sub(p, nt_mul(nt_muls(lr, o->wd), p));
-            nt_assign(o->p[i], nt_sub(p, nt_mul(lr, d)));
+            pset(o, i, nt_sub(p, nt_mul(lr, d)));
         }
         return;
     }
@@ -287,7 +322,7 @@ void nt_opt_step(nt_opt *o, const nt *g)
         }
         nt u = nt_div(nt_mul(m, c1), nt_adds(nt_sqrt(nt_mul(v, c2)), o->eps));
         if (o->wd != 0) u = nt_add(u, nt_muls(o->p[i], o->wd));
-        nt_assign(o->p[i], nt_sub(o->p[i], nt_mul(alr, u)));
+        pset(o, i, nt_sub(o->p[i], nt_mul(alr, u)));
     }
 }
 

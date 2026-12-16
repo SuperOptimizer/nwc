@@ -173,3 +173,50 @@ static int test_attn_fused(void)
     return bad;
 }
 NWC_TEST_F(attn_fused, NWC_T_QUICK);
+
+/* a bf16 attention's readers and its backward read o and the log-sum-exp from a bf16 copy written right after it (graph.c
+   nwc_attention, NWC_ATTN_SAVE=1): the f32 output (Dv + 1 floats a query) is read by the copy's writer alone. A step whose
+   backward reads the output (its square's gradient) holds less at its peak than with NWC_ATTN_SAVE=0 (the f32 output kept
+   for it), and the gradients agree within bf16 */
+static int64_t save_run(float *o, int64_t *live)
+{
+    enum { H = 4, S = 1024, D = 48 };
+    const int64_t qs[4] = {1, H, S, D};
+    nt P[3] = {nt_param("sq", 4, qs), nt_param("sk", 4, qs), nt_param("sv", 4, qs)};
+    for (int i = 0; i < 3; i++) nt_init_uniform(P[i], -1.5, 1.5, 31 + (uint64_t)i);
+    nt_step_begin();
+    nt y = nwc_attention(P[0], P[1], P[2], nullptr, 0, 0), z = nt_mul(y, y), g[3];
+    for (int i = 0; i < 6; i++) z = nt_add(nt_sin(z), nt_mul(z, nt_cos(z)));   /* (a forward that goes on: the output's f32 copy free by then) */
+    nt_grad(nt_sum_all(z), 3, P, g);
+    int64_t n = 0;
+    for (int i = 0; i < 3; i++) nt_out(g[i], o + n), n += nt_numel(g[i]);
+    nt_step_end();
+    *live = nt_mem_last().live;
+    nt_free_all();
+    return n;
+}
+static int test_attn_save(void)
+{
+    int ngpu = 0;
+    if (cudaGetDeviceCount(&ngpu) || !ngpu) return printf("  (no GPU)\n"), NWC_SKIP;
+    const int was = nwc_backend();
+    char gm[16] = "";
+    if (getenv("NWC_GEMM")) snprintf(gm, sizeof gm, "%s", getenv("NWC_GEMM"));
+    nwc_set_backend(BK_GPU), setenv("NWC_GEMM", "bf16", 1);
+    static float o[2][3 * 4 * 1024 * 48];
+    int64_t l1, l0;
+    char sv[16] = "";
+    if (getenv("NWC_ATTN_SAVE")) snprintf(sv, sizeof sv, "%s", getenv("NWC_ATTN_SAVE"));
+    setenv("NWC_ATTN_SAVE", "1", 1);
+    const int64_t n = save_run(o[0], &l1);
+    setenv("NWC_ATTN_SAVE", "0", 1);
+    save_run(o[1], &l0);
+    if (*sv) setenv("NWC_ATTN_SAVE", sv, 1); else unsetenv("NWC_ATTN_SAVE");
+    if (*gm) setenv("NWC_GEMM", gm, 1); else unsetenv("NWC_GEMM");
+    nwc_set_backend(was);
+    double e = 0, m = 0;
+    for (int64_t i = 0; i < n; i++) e = fmax(e, fabs(o[0][i] - o[1][i])), m = fmax(m, fabs(o[1][i]));
+    printf("  live peak %.2f MB (%.2f MB with NWC_ATTN_SAVE=0); gradients off by up to %.1e of their largest\n", l1 / 1e6, l0 / 1e6, e / m);
+    return !(l1 < l0 && e <= 2e-2 * m);
+}
+NWC_TEST_F(attn_save, NWC_T_QUICK);

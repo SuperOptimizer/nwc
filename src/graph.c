@@ -230,6 +230,7 @@ void nt_step_end(void)
             nt_node *p = nwc_cur.as[i].p;
             memcpy(p->val, roots[nwc_cur.nout + i]->val, (size_t)nwc_numel(p) * sizeof(double));
             p->pinit = 0;
+            nwc_param_round(p);   /* (stored as bf16: as the kernels' store rounds it) */
             nwc_param_dirty_val(p);
         }
     }
@@ -299,7 +300,7 @@ nt nt_state_dt(const char *name, nt_dtype dt, int rank, const int64_t *shape)
 void nt_param_set(nt p, const float *data)
 {
     if (p->op != OP_PARAM) nwc_fail("nt_param_set: not a parameter");
-    const size_t b = nwc_param_bytes(p);
+    const size_t b = p->pbf ? (size_t)nwc_numel(p) * sizeof(float) : nwc_param_bytes(p);   /* (bf16: floats, made bf16 by the take) */
     float *h = malloc(b ? b : 4);
     if (!h) nwc_fail("out of memory");
     if (p->dt == NT_U8)   /* (a byte state: the values rounded, clamped to 0..255) */
@@ -307,6 +308,24 @@ void nt_param_set(nt p, const float *data)
     else memcpy(h, data, b);
     nwc_param_take(p, h);   /* (floats: the double value made from them when read) */
 }
+void nwc_param_round(nt_node *p)
+{
+    if (p->pbf)
+        for (int64_t i = 0, n = nwc_numel(p); i < n; i++) p->val[i] = nwc_bf2f(nwc_f2bf((float)p->val[i]));
+}
+void nt_param_bf16(nt p)
+{
+    if (p->op != OP_PARAM) nwc_fail("nt_param_bf16: not a parameter");
+    if (p->pbf) return;
+    if (p->dt != NT_F32) nwc_fail("nt_param_bf16 %s: not f32", p->name ? p->name : "");
+    if (p->rep) nwc_fail("nt_param_bf16 %s: already replicated (data parallel): mark it before the first step", p->name ? p->name : "");
+    nwc_param_fill(p), nwc_sync_val(p);   /* (its value as it is, then the copies dropped: made again in bf16 when read) */
+    nwc_jit_free_node(p);
+    p->pbf = 1;
+    nwc_param_round(p);
+    nwc_param_dirty_val(p);
+}
+int nt_param_is_bf16(nt p) { return p->op == OP_PARAM && p->pbf; }
 void nt_param_get(nt p, float *data)
 {
     if (p->op != OP_PARAM) nwc_fail("nt_param_get: not a parameter");
@@ -370,6 +389,7 @@ void nwc_param_fill(nt_node *p)
     } else
         for (int64_t i = 0, n = nwc_numel(p); i < n; i++) p->val[i] = p->pin_a + (p->pin_b - p->pin_a) * unif(p->pin_seed, (uint64_t)i);
     p->pinit = 0;
+    nwc_param_round(p);
 }
 void nwc_param_fill_all(void)
 {
@@ -606,6 +626,21 @@ nt nwc_act_store_out(nt y)
         if (y->in[k]->op == OP_CONV && y->in[k]->rank == 5 && base_numel(y->in[1 - k]) * 8 < nwc_numel(y))
             return nt_add(nwc_act_quant(y->in[k], 0), y->in[1 - k]);
     return y;
+}
+/* NWC_TOK_SITES=1: a token tensor [...][C] (C a multiple of 32: a transformer's GEMM output, its activations) a site, stored in
+   blocks of 32 along C (as prec.c qa_wrap stores a GEMM's A: the [M][C] rows viewed [1][C][M], the stored axis the channels).
+   Numbered after every other site (staged_late), so the sites without it keep their numbers (auto's table keys); off by
+   default for the same reason */
+nt nt_act_store(nt y)
+{
+    const char *e = getenv("NWC_TOK_SITES");
+    const int R = y->rank;
+    if (!e || strcmp(e, "1") || !nwc_act_out() || R < 2 || y->shape[R - 1] % 32 || nwc_numel(y) < 1 << 16 || nwc_is_stored(y)) return y;
+    const int64_t C = y->shape[R - 1], M = nwc_numel(y) / C;
+    nt x = nt_reshape(nt_transpose(nt_reshape(y, 2, (int64_t[]){M, C}), 0, 1), 3, (int64_t[]){1, C, M});
+    nt q = nwc_act_quant(x, 0);
+    if (q != x && q->op == OP_QUANT && q->a[4] == psite && psite > 0) psite--, q->a[4] = -++plate;
+    return q == x ? y : nt_reshape(nt_transpose(nt_reshape(q, 2, (int64_t[]){C, M}), 0, 1), R, y->shape);
 }
 /* x computed elementwise and through movement ops from stored tensors (at least one of role grad), nothing else of a
    comparable size (small operands: statistics, parameters); budget bounds the walk */
@@ -1313,7 +1348,27 @@ nt nwc_attention(nt q, nt k, nt v, nt mask, int causal, int64_t win)
     int64_t lo[NT_MAXDIM] = {0}, hi[NT_MAXDIM];
     for (int d = 0; d < r; d++) hi[d] = bs[d];
     hi[r - 1] = Dv;
-    return nt_slice(t, lo, hi);
+    nt o = nt_slice(t, lo, hi);
+    /* NWC_ATTN_SAVE=1: a bf16 attention's output stored bf16 (else the f32 output itself, Dv + 1 floats a query, read by its
+       forward's readers and the backward): o, and the log-sum-exp as two bf16 (hi = its bf16 rounding, lo = bf16 of the rest: 16
+       bits), Dv + 2 halves a query, written right after the attention; every reader, the backward's too, reads that copy. Off by
+       default: megadv M3 at 224 (vast job 622) held 234 MB less live (23878 -> 23644 MB, its attention stash 498 MB -> 0) for
+       1.4% more step time (6020 -> 6105 ms), the copy's writer not yet fused into the attention */
+    const char *sv = getenv("NWC_ATTN_SAVE");
+    if (sv && strcmp(sv, "0") && nwc_backend() == BK_GPU && nwc_gemm_eps() >= 0x1p-8) {   /* (an attention in bf16) */
+        int64_t l0[NT_MAXDIM] = {0}, l1[NT_MAXDIM];
+        memcpy(l1, bs, sizeof l1), l0[r - 1] = Dv;
+        nt L = nt_detach(nt_slice(t, l0, l1)), H = nt_quant(L, NT_FMT_BF16);   /* (no gradient: the backward's own) */
+        nt Lo = nt_where(nt_gt(L, nt_const(-1e30)), nt_sub(L, H), nt_const(0));
+        nt c = nt_concat(3, (nt[]){o, H, Lo}, r - 1);
+        const int64_t C = Dv + 2, M = nwc_numel(c) / C;
+        nt x = nt_reshape(nt_transpose(nt_reshape(c, 2, (int64_t[]){M, C}), 0, 1), 3, (int64_t[]){1, C, M});
+        nt q = nwc_quant_store(x, NT_FMT_BF16, 0);
+        t->asave = nt_reshape(nt_transpose(nt_reshape(q, 2, (int64_t[]){C, M}), 0, 1), r, c->shape);
+        o = nt_slice(t->asave, lo, hi);   /* (the forward's readers too - a bf16 GEMM rounds its operand so anyway - and a weight
+                                             gradient of theirs: the f32 output read by the copy's writer alone) */
+    }
+    return o;
 }
 
 nt nwc_attn_bwd(const nt_node *f, nt dO)
@@ -1324,14 +1379,17 @@ nt nwc_attn_bwd(const nt_node *f, nt dO)
     memcpy(s, f->shape, sizeof s);
     s[r - 2] = Sq * D + Sk * D + Sk * Dv;
     nt in[7] = {f->in[0], f->in[1], f->in[2], (nt)f, dO, f->a[2] ? f->in[3] : nullptr};
-    int nin = f->a[2] ? 6 : 5;
-    if (nwc_attn_fa2(Sk, D, Dv)) {   /* (the tensor-core backward's rowsum(dO o), its own kernel: attn_cu.c emit_bwd2) */
+    int nin = f->a[2] ? 6 : 5, isv = 0, irs = 0;
+    nt o = (nt)f;   /* (o and the log-sum-exp read from f, or from its bf16 copy: a[3] its input + 1, lower.c attn_kernel) */
+    const int fa2 = nwc_attn_fa2(Sk, D, Dv);
+    if (f->asave && nin + 1 + fa2 <= 7) in[nin++] = o = f->asave, isv = nin;   /* (with a mask and the rowsum: no room, f itself) */
+    if (fa2) {   /* (the tensor-core backward's rowsum(dO o), its own kernel: attn_cu.c emit_bwd2; a[6] its input + 1) */
         int64_t lo[NT_MAXDIM] = {0}, hi[NT_MAXDIM];
-        memcpy(hi, f->shape, sizeof hi);
+        memcpy(hi, o->shape, sizeof hi);
         hi[r - 1] = Dv;
-        in[nin++] = nt_sum(nt_mul(dO, nt_slice((nt)f, lo, hi)), 1u << (r - 1), 1);
+        in[nin++] = nt_sum(nt_mul(dO, nt_slice(o, lo, hi)), 1u << (r - 1), 1), irs = nin;
     }
     nt_node *t = nwc_node(OP_ATTN_BWD, NT_F32, r - 1, s, nin, in);
-    t->a[0] = f->a[0], t->a[1] = f->a[1], t->a[2] = f->a[2];
+    t->a[0] = f->a[0], t->a[1] = f->a[1], t->a[2] = f->a[2], t->a[3] = isv, t->a[6] = irs;
     return t;
 }

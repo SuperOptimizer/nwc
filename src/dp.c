@@ -28,7 +28,7 @@ static void ck(cudaError_t e, const char *what)
 {
     if (e) nwc_fail("data parallel: %s: CUDA error %d (%s)", what, (int)e, cudaGetErrorString(e));
 }
-static size_t esize(nt_dtype dt) { return dt == NT_U8 ? 1 : 4; }
+static size_t esize(nt_dtype dt) { return dt == NT_U8 ? 1 : (int)dt == ST_BF16 ? 2 : 4; }
 
 static int nrep_set = -1;
 void nt_set_devices(int n)

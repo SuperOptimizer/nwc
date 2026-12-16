@@ -164,7 +164,8 @@ static nt eva_block(nt x, int b, nt c)
     char pre[64];
     snprintf(pre, sizeof pre, "blocks.%d", b);
     const int64_t B = nt_dim(x, 0), N = nt_dim(x, 1);
-    nt qkv = nt_permute(rs(linear(ln(x, cat(pre, ".norm1")), cat(pre, ".attn.qkv"), 3 * EMB, 0), 5, B, N, (int64_t)3, (int64_t)NHEAD, (int64_t)HD),
+    /* (nt_act_store: the tensors the backward pass reads, precision sites under NWC_TOK_SITES=1) */
+    nt qkv = nt_permute(rs(nt_act_store(linear(nt_act_store(ln(x, cat(pre, ".norm1"))), cat(pre, ".attn.qkv"), 3 * EMB, 0)), 5, B, N, (int64_t)3, (int64_t)NHEAD, (int64_t)HD),
                         (int[]){2, 0, 3, 1, 4});
     nt q = rs(sl(qkv, 0, 0, 1), 4, B, (int64_t)NHEAD, N, (int64_t)HD), k = rs(sl(qkv, 0, 1, 2), 4, B, (int64_t)NHEAD, N, (int64_t)HD);
     nt v = rs(sl(qkv, 0, 2, 3), 4, B, (int64_t)NHEAD, N, (int64_t)HD);
@@ -179,10 +180,10 @@ static nt eva_block(nt x, int b, nt c)
     nt sn = nt_sin(ph), cs = nt_cos(ph);
     q = nt_rope_apply(q, sn, cs, NPRE), k = nt_rope_apply(k, sn, cs, NPRE);
     nt a = rs(nt_transpose(nt_attention(q, k, v, nullptr), 1, 2), 3, B, N, (int64_t)EMB);
-    a = linear(a, cat(pre, ".attn.proj"), EMB, 1);
+    a = linear(nt_act_store(a), cat(pre, ".attn.proj"), EMB, 1);
     x = nt_add(x, nt_mul(P1(EMB, -1e-5, cat(pre, ".gamma_1")), a));
-    nt m = linear(ln(x, cat(pre, ".norm2")), cat(pre, ".mlp.fc1"), 2 * MLPH, 1);
-    m = linear(nt_mul(nt_silu(sl(m, -1, 0, MLPH)), sl(m, -1, MLPH, 2 * MLPH)), cat(pre, ".mlp.fc2"), EMB, 1);
+    nt m = nt_act_store(linear(nt_act_store(ln(x, cat(pre, ".norm2"))), cat(pre, ".mlp.fc1"), 2 * MLPH, 1));
+    m = linear(nt_act_store(nt_mul(nt_silu(sl(m, -1, 0, MLPH)), sl(m, -1, MLPH, 2 * MLPH))), cat(pre, ".mlp.fc2"), EMB, 1);
     return nt_add(x, nt_mul(P1(EMB, -1e-5, cat(pre, ".gamma_2")), m));
 }
 typedef struct {

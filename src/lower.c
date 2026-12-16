@@ -201,7 +201,7 @@ static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kin
         const nt_node *t = g->list[i];
         sbi(b, t->op), sbc(b, ':'), sbi(b, t->dt), sbc(b, ':');
         for (int d = 0; d < t->rank; d++) sbi(b, t->shape[d]), sbc(b, ',');
-        if (t->op == OP_PARAM) { sbc(b, 'P'), sbu(b, t->id, 10), sbc(b, ';'); continue; }
+        if (t->op == OP_PARAM) { sbc(b, t->pbf ? 'Q' : 'P'), sbu(b, t->id, 10), sbc(b, ';'); continue; }   /* (Q: stored as bf16) */
         if (t->op == OP_INPUT && t->a[0] > 1) sbc(b, 'x'), sbi(b, t->a[0]);   /* (split over replicas: nt_input_split) */
         if (is_leaf(t)) { sbs(b, t->op == OP_INPUT ? "I;" : "E;"); continue; }
         for (int k = 0; k < t->nin; k++) sbc(b, '<'), sbi(b, t->in[k]->lix - 1);
@@ -261,6 +261,8 @@ typedef struct {
     int *ep;          /* by list index: an elementwise node a direct conv's epilogue computes from its output (find_epis), the conv's
                          list index + 1 (the conv gets no buffer); else 0 */
     char *bfm;   /* NWC_INF_BF16: the node's buffer stored bf16 by a QST kernel of its own value (null: none) */
+    char *upd;   /* NWC_STORE_BF16: the node feeds only assignments (an optimiser's step: its moments, the new weights), through maps,
+                    reductions and views (null: not computed) */
     int *vst_of;      /* by list index: a SUM over the channels a direct conv's epilogue computes per voxel (find_vstats), the
                          conv's list index; else -1 */
     int nvsub, vsubx[4];   /* while building those: nodes expr reads as the expressions vsubx (a sum's total) */
@@ -314,7 +316,7 @@ static int add_slot(jprog *p, sbkind kind, nt_node *t)
 {
     p->slot = realloc(p->slot, (size_t)(p->nslot + 1) * sizeof *p->slot);
     if (!p->slot) nwc_fail("out of memory");
-    p->slot[p->nslot] = (jslot){kind, t->dt, nwc_numel(t), t, 0};
+    p->slot[p->nslot] = (jslot){kind, kind == SB_PARAM ? (nt_dtype)nwc_param_sdt(t) : t->dt, nwc_numel(t), t, 0};
     return p->nslot++;
 }
 
@@ -1995,10 +1997,19 @@ static void attn_kernel(lw *L, nt_node *t)
     AT(2, f->in[2], v[2], v[4]);
     if (f->a[2]) AT(3, f->in[3], v[1], v[2]);
     if (bwd) {
-        AT(4, f, v[1], v[4]);
-        AT(5, f, v[1], x_ci(x, Dv));
+        if (t->a[3]) {   /* (o and the log-sum-exp from the bf16 copy: graph.c nwc_attention) */
+            nt_node *sv = t->in[t->a[3] - 1];
+            AT(4, sv, v[1], v[4]);
+            ix[r - 2] = v[1], ix[r - 1] = x_ci(x, Dv);
+            const int hi = expr(L, sv, ix, 0);
+            ix[r - 2] = v[1], ix[r - 1] = x_ci(x, Dv + 1);
+            k->at[5] = x_bin(x, B_ADD, hi, expr(L, sv, ix, 0));
+        } else {
+            AT(4, f, v[1], v[4]);
+            AT(5, f, v[1], x_ci(x, Dv));
+        }
         AT(6, t->in[4], v[1], v[4]);
-        if (t->nin > (f->a[2] ? 6 : 5)) AT(7, t->in[t->nin - 1], v[1], x_ci(x, 0));
+        if (t->a[6]) AT(7, t->in[t->a[6] - 1], v[1], x_ci(x, 0));
     }
 #undef AT
 }
@@ -3174,6 +3185,7 @@ static const char *store_skip(lw *Lp, const int *mat, nt_node *const *roots, int
     if ((L.ep[i] && !(L.ep[i] > 0 && cv)) || L.absorb[i]) return "fused";
     if (L.stat_of[i] >= 0 || L.vst_of[i] >= 0 || L.m2_of[i] >= 0 || L.qsum[i] >= 0) return "stats";
     if ((L.gp && L.gp[i]) || (L.gs && L.gs[i]) || (L.bfm && L.bfm[i]) || (L.fq && L.fq[i]) || (L.sq && L.sq[i])) return "format";
+    if (L.upd && L.upd[i]) return "update";
     for (int r = 0; r < nr; r++)
         if (roots[r] == t) return "root";
     return store_reader(&L, mat, t, 0, wide) ? nullptr : "readers";
@@ -3470,7 +3482,7 @@ static void assign_inplace(jprog *p)
         jroot *ro = &p->root[r];
         const int rs = ro->slot;
         const jslot *q = &p->slot[rs];
-        if (ro->kind != 1 || !ro->target || q->kind != SB_TEMP || q->dt != NT_F32 || q->cl || q->numel != nwc_numel(ro->target)) continue;
+        if (ro->kind != 1 || !ro->target || q->kind != SB_TEMP || (int)q->dt != (ro->target->pbf ? ST_BF16 : NT_F32) || q->cl || q->numel != nwc_numel(ro->target)) continue;
         int ps = -1;
         for (int i = 0; i < npar && ps < 0; i++)
             if (p->slot[params[i]].node == ro->target && !p->slot[params[i]].wr) ps = params[i];
@@ -4502,6 +4514,30 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         const double mb = sb ? atof(sb) * 1e6 : 0;
         const char *sc = getenv("NWC_STORE_BF16_CONV");
         const int wide = !(sw && !strcmp(sw, "0")), sbc = !(sc && !strcmp(sc, "0"));
+        /* (not an optimiser's step: what feeds only assignments, through maps, reductions and views - its moments, the new
+           weights - stays f32; rounded, a bf16 master weight's stochastic rounding had nothing left to round: megadv M3's
+           parameters under NWC_MASTER_BF16 and NWC_ADAMW8 did not move) */
+        if (mb > 0 && backend == BK_GPU) {
+            char *ok = malloc((size_t)n + 1), *has = calloc((size_t)n + 1, 1);
+            L.upd = calloc((size_t)n + 1, 1);
+            memset(ok, 1, (size_t)n + 1);
+            for (int r = 0; r < nr; r++) {
+                const int j = roots[r]->lix - 1;
+                if (kinds[r] == 1 && targets && targets[r]) L.upd[j] = 2;   /* (an assignment's value) */
+                else ok[j] = 0;                                              /* (an output) */
+            }
+            for (int j = n - 1; j >= 0; j--) {
+                nt_node *u = L.g.list[j];
+                if (L.upd[j] != 2) L.upd[j] = has[j] && ok[j];
+                const int pass = L.upd[j] && !(u->op == OP_MATMUL || u->op >= OP_CONV || u->op == OP_SCATTER_ADD || u->op == OP_ALLREDUCE);
+                for (int k = 0; k < u->nin; k++) {
+                    const int a = u->in[k]->lix - 1;
+                    if (a < 0 || a >= n || L.g.list[a] != u->in[k]) continue;
+                    has[a] = 1, ok[a] &= pass;
+                }
+            }
+            free(ok), free(has);
+        }
         for (int i = 0; mb > 0 && backend == BK_GPU && i < n; i++)
             if (!store_skip(&L, mat, roots, nr, i, mb, wide, sbc)) p->slot[L.slot[i]].dt = (nt_dtype)ST_BF16, nwc_store_bf16_last++;
     }
@@ -4578,6 +4614,16 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         }
     p->root = calloc((size_t)nr, sizeof *p->root), p->nroot = nr;
     for (int i = 0; i < nr; i++) p->root[i] = (jroot){L.slot[roots[i]->lix - 1], kinds[i], targets ? targets[i] : nullptr};
+    for (int i = 0; i < nr; i++) {   /* a parameter stored as bf16: the new value's buffer bf16 too (its store rounds; then copied as it is) */
+        const jroot *r = &p->root[i];
+        if (r->kind != 1 || !r->target || !r->target->pbf) continue;
+        jslot *q = &p->slot[r->slot];
+        if ((int)q->dt == ST_BF16) continue;
+        int other = q->kind != SB_TEMP || q->dt != NT_F32;
+        for (int j = 0; j < nr && !other; j++) other = j != i && p->root[j].slot == r->slot && p->root[j].kind != 1;
+        if (other) nwc_fail("%s (stored as bf16): assigned a value that is also an output or not a computed f32 tensor", r->target->name);
+        q->dt = (nt_dtype)ST_BF16;
+    }
     assign_inplace(p);
     if (backend == BK_GPU) hfuse(p);
     order_check(p);
@@ -4617,7 +4663,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     }
     if (getenv("NWC_KDUMP")) kdump(p);
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(pure), free(sfed), free(nsh), free(L.absorb), free(L.slot), free(L.stat_of), free(L.vst_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm);
+    free(mat), free(pure), free(sfed), free(nsh), free(L.absorb), free(L.slot), free(L.stat_of), free(L.vst_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm), free(L.upd);
     release(&L.g);
     roofline(p);
     nwc_plan(p);   /* the arena: temporaries, and on the GPU the inputs too (plan.c) */
