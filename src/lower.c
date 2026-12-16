@@ -267,6 +267,7 @@ typedef struct {
                          conv's list index; else -1 */
     int nvsub, vsubx[4];   /* while building those: nodes expr reads as the expressions vsubx (a sum's total) */
     int *qab;         /* by list index: a map node the QST kernel of list index qab - 1 computes and stores, its operand (find_qabs); else 0 */
+    char *qsk;        /* ... and those QSTs (built at the map's place) */
     int qcur;         /* the list index + 1 of the node whose kernel is being built */
     nt_node *vsub[4], *vsy;   /* ... and the conv: an elementwise node after it is evaluated, not read from its buffer */
 } lw;
@@ -1459,8 +1460,9 @@ static void find_dg_epi(lw *L, int *mat, int nr, nt_node *const *roots, int back
 /* A stored format's writer (QST) of a map node's value that other kernels read too (a residual stream: the stem's channel
    LayerNorm + ReLU, read by the next conv in e4m3 and by the residual add in f32): the writer computes the map and stores it,
    f32 at its own index, besides its format - the map kernel wrote it and the writer read it back. mega's ink window (192^3, fp8):
-   the stem's and stage 0's (k5 + k6 4.84 + 2.80 ms, k16 + k23 6.98 + 2.79). The map's other readers come after the writer;
-   its channels a multiple of the format's block (no padding), its writer the plain one (not a conv's epilogue, not staged).
+   the stem's and stage 0's (k5 + k6 4.84 + 2.80 ms, k16 + k23 6.98 + 2.79). The writer is built where the map was (its other
+   readers - a pool - may come before it); its channels a multiple of the format's block (no padding), the plain writer (not a
+   conv's epilogue, not staged).
    GPU; NWC_NO_QABS=1: off */
 static void find_qabs(lw *L, const int *mat, int backend)
 {
@@ -1479,13 +1481,8 @@ static void find_qabs(lw *L, const int *mat, int backend)
             (L->gp && L->gp[j]) || (L->gs && L->gs[j]) || (L->bfm && L->bfm[j]) || L->fq[j] || L->sq[j] || (L->qab && L->qab[j]) ||
             q->rank != a->rank || memcmp(q->shape, a->shape, sizeof(int64_t) * (size_t)q->rank) || p->slot[L->slot[i]].cl != a->shape[1])
             continue;
-        int ok = 1;   /* (its other readers after the writer) */
-        for (int u = j + 1; u < n && ok; u++)
-            for (int k = 0; k < L->g.list[u]->nin; k++)
-                if (L->g.list[u]->in[k] == a && u != i && u < i) ok = 0;
-        if (!ok) continue;
-        if (!L->qab) L->qab = calloc((size_t)n, sizeof *L->qab);
-        L->qab[j] = i + 1;
+        if (!L->qab) L->qab = calloc((size_t)n, sizeof *L->qab), L->qsk = calloc((size_t)n, 1);
+        L->qab[j] = i + 1, L->qsk[i] = 1;   /* (the writer built where the map was: its other readers may come before the writer) */
     }
 }
 
@@ -4606,8 +4603,10 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     for (int i = 0; i < n; i++) {
         const int q = L.qsum[i];
         if (q >= 0 && q < i) continue;   /* (a QST and the SUM it computes: built at the first of the two) */
-        const int b = q >= 0 && L.g.list[i]->op == OP_SUM ? q : i;
-        if (L.slot[b] >= 0 && p->slot[L.slot[b]].kind == SB_TEMP && L.stat_of[b] < 0 && L.vst_of[b] < 0 && !(L.absorb[b] & 1) && L.ep[b] >= 0 && !(L.qab && L.qab[b])) {
+        const int b0 = q >= 0 && L.g.list[i]->op == OP_SUM ? q : i;
+        if (L.qsk && L.qsk[b0]) continue;   /* (find_qabs: built at its operand's place) */
+        const int b = L.qab && L.qab[b0] ? L.qab[b0] - 1 : b0;   /* (... the QST that computes the map, there) */
+        if (L.slot[b0] >= 0 && p->slot[L.slot[b0]].kind == SB_TEMP && L.stat_of[b0] < 0 && L.vst_of[b0] < 0 && !(L.absorb[b0] & 1) && L.ep[b0] >= 0) {
             const int nk0 = p->nk;
             build_kernel(&L, L.g.list[b], L.slot[b]);
             if (p->nk == nk0 + 1 && p->k[nk0].kind == K_QST && p->k[nk0].nst) qsum_partials(&L, nk0);
@@ -4711,7 +4710,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     }
     if (getenv("NWC_KDUMP")) kdump(p);
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(pure), free(sfed), free(nsh), free(L.absorb), free(L.slot), free(L.stat_of), free(L.vst_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm), free(L.upd), free(L.qab);
+    free(mat), free(pure), free(sfed), free(nsh), free(L.absorb), free(L.slot), free(L.stat_of), free(L.vst_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm), free(L.upd), free(L.qab), free(L.qsk);
     release(&L.g);
     roofline(p);
     nwc_plan(p);   /* the arena: temporaries, and on the GPU the inputs too (plan.c) */

@@ -614,7 +614,7 @@ static nt qa_cln(nt x, nt g, nt b)
 }
 static void qa_net(int D, float *const *w, float *o, int64_t *nk)
 {
-    const int64_t C = 32, xs[5] = {1, 1, D, D + 1, D + 2};
+    const int64_t C = 32, xs[5] = {1, 1, D, D, D + 2};
     nwc_set_backend(BK_GPU);
     nt W[4], G[3], B[3];
     for (int i = 0; i < 4; i++) {
@@ -633,8 +633,9 @@ static void qa_net(int D, float *const *w, float *o, int64_t *nk)
     nt a = nt_relu(qa_cln(nt_conv(X, W[0], nullptr, pd, nullptr, 1), G[0], B[0]));
     nt h = nt_relu(qa_cln(nt_conv(a, W[1], nullptr, pd, nullptr, 1), G[1], B[1]));
     nt s = nt_relu(nt_add(qa_cln(nt_conv(h, W[2], nullptr, pd, nullptr, 1), G[2], B[2]), a));
+    nt pl = nt_avg_pool(s, (int[]){2, 2, 2}, nullptr, nullptr);   /* (a reader before the writer: built at the map's place) */
     nt y = nt_conv(s, W[3], nullptr, pd, nullptr, 1);
-    nt_out(y, o), nt_out(s, o + nt_numel(y));
+    nt_out(y, o), nt_out(s, o + nt_numel(y)), nt_out(pl, o + 2 * nt_numel(y));
     nt_step_end();
     if (nk) *nk = nt_mem_last().kernels;
     nt_free_all();
@@ -643,8 +644,9 @@ static int test_qst_absorb(void)
 {
     if (!have_gpu()) return NWC_SKIP;
     const int D = 6;
-    const int64_t C = 32, V = (int64_t)D * (D + 1) * (D + 2), nw[6] = {C * 27, C * C * 27, C * C * 27, C * C * 27, 6 * C, V};
-    float *w[6], *o[2] = {calloc((size_t)(2 * C * V), sizeof(float)), calloc((size_t)(2 * C * V), sizeof(float))};
+    const int64_t C = 32, V = (int64_t)D * D * (D + 2), nw[6] = {C * 27, C * C * 27, C * C * 27, C * C * 27, 6 * C, V};
+    const int64_t no = 2 * C * V + C * V / 8;
+    float *w[6], *o[2] = {calloc((size_t)no, sizeof(float)), calloc((size_t)no, sizeof(float))};
     uint64_t h = 17;
     for (int t = 0; t < 6; t++) {
         w[t] = malloc(sizeof(float) * (size_t)nw[t]);
@@ -660,9 +662,9 @@ static int test_qst_absorb(void)
     unsetenv("NWC_NO_QABS"), unsetenv("NWC_ACT"), unsetenv("NWC_GEMM");
     nwc_set_backend(BK_CPU);
     int64_t nd = 0;
-    for (int64_t i = 0; i < 2 * C * V; i++) nd += memcmp(&o[0][i], &o[1][i], sizeof(float)) != 0;
+    for (int64_t i = 0; i < no; i++) nd += memcmp(&o[0][i], &o[1][i], sizeof(float)) != 0;
     printf("  absorbed %lld kernels, the map kernels %lld: %lld of %lld values differ%s\n", (long long)nk[0], (long long)nk[1], (long long)nd,
-           (long long)(2 * C * V), nd || nk[0] >= nk[1] ? " FAIL" : "");
+           (long long)no, nd || nk[0] >= nk[1] ? " FAIL" : "");
     for (int t = 0; t < 6; t++) free(w[t]);
     free(o[0]), free(o[1]);
     fflush(stdout);
