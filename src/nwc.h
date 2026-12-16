@@ -124,6 +124,7 @@ static inline float nwc_wgrid(int64_t k) { return (float)(k == 5 ? 6 : k == -5 ?
 extern int nwc_act_hold;   /* > 0: convs built now keep f32 operands whatever NWC_ACT / NWC_PREC say (aug.c's smoothing of a
                               displacement field: data, not a net's activations) */
 nt nwc_act_store_out(nt y);
+size_t nwc_param_bytes(const nt_node *p);   /* a persistent tensor's bytes: numel times 4, or 1 for a u8 state (jit.c) */
 int nwc_stored_fed(const nt_node *x, int grad);   /* (x itself stored counts) */
 /* such an operand (grad 1: an output gradient, stochastically rounded under NWC_ACT_SR=1) under fp8 / mx4: rounded as stored
    (a[3] = 2), but by the conv's staging (the block-scaled mma's operand), never written; the weight gradient reads the unrounded

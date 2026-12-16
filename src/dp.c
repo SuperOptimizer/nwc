@@ -412,7 +412,7 @@ static void *rep_of(const dpst *d, nt_node *t, int r, int bk, int fill)
     repbuf *q = t->rep;
     if (q && q->bk != bk) nwc_dp_free_node(t), q = nullptr;
     if (!q) q = t->rep = calloc(1, sizeof *q), q->bk = bk, t->fresh &= ~NWC_F_R;
-    const size_t bytes = (size_t)nwc_numel(t) * sizeof(float);
+    const size_t bytes = nwc_param_bytes(t);
     if (q->b[r] && q->dev[r] != d->dev[r]) {
         cudaSetDevice(q->dev[r]), cudaFree(q->b[r]), cudaSetDevice(curdev), q->b[r] = nullptr;
     }
@@ -435,7 +435,7 @@ static void *rep_of(const dpst *d, nt_node *t, int r, int bk, int fill)
 void nwc_dp_replica_get(nt_node *t, int r, float *dst)   /* (tests) */
 {
     const repbuf *q = t->rep;
-    const size_t bytes = (size_t)nwc_numel(t) * sizeof(float);
+    const size_t bytes = nwc_param_bytes(t);
     if (!r || !q || !q->b[r]) {
         memcpy(dst, nwc_host_copy(t), bytes);
         return;
@@ -1060,7 +1060,7 @@ void nwc_dp_run(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_no
         const jroot *o = &p->root[i];
         if (o->kind != 1) continue;
         nt_node *t = targets[i];
-        const size_t bytes = (size_t)nwc_numel(t) * sizeof(float);
+        const size_t bytes = nwc_param_bytes(t);
         for (int r = 0; r < N; r++) {
             void *to = rep_of(d, t, r, bk, 0);
             if (to == B[r][o->slot]) continue;

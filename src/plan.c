@@ -66,7 +66,7 @@ static int64_t persist_dev_bytes(void)
 {
     int64_t b = 0;
     for (nt_node *p = nwc_persist_head(); p; p = p->pnext)
-        if (p->dbuf) b += (nwc_numel(p) * 4 + 255) & ~(int64_t)255;
+        if (p->dbuf) b += ((int64_t)nwc_param_bytes(p) + 255) & ~(int64_t)255;
     return b;
 }
 /* the GPU's budget when none is set: what the device has free now (other programs' own arenas and other processes already
@@ -105,7 +105,7 @@ int64_t nwc_vram_budget(void)
 int64_t nwc_persist_bytes(void)
 {
     int64_t b = 0;
-    for (nt_node *p = nwc_persist_head(); p; p = p->pnext) b += (nwc_numel(p) * 4 + 255) & ~(int64_t)255;
+    for (nt_node *p = nwc_persist_head(); p; p = p->pnext) b += ((int64_t)nwc_param_bytes(p) + 255) & ~(int64_t)255;
     return b;
 }
 

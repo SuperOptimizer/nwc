@@ -123,6 +123,49 @@ static int test_adamw_big(void)
 }
 NWC_TEST_F(adamw_big, NWC_T_QUICK);
 
+/* 8-bit AdamW states (NWC_ADAMW8=1, optim.c): 30 steps of a 16384-element parameter (64 blocks of 256) against f32 AdamW in
+   double: off the reference by under 5% of its movement on average (3.4%: rounding to 4.4% each moment), 15% at most (12.4%,
+   a 0.01 gradient beside 3s in its block); the moments u8 (1 byte an element), a small parameter's f32 */
+static int test_adamw8(void)
+{
+    enum { N = 16384, S = 30 };
+    setenv("NWC_ADAMW8", "1", 1);
+    nt p = nt_param("p8", 1, (int64_t[]){N}), q = nt_param("q8", 1, (int64_t[]){5});
+    float *x = malloc(sizeof(float) * N), *gv = malloc(sizeof(float) * N), *got = malloc(sizeof(float) * N);
+    double *ref = malloc(sizeof(double) * N), *m = calloc(N, sizeof(double)), *v = calloc(N, sizeof(double));
+    for (int i = 0; i < N; i++) x[i] = (float)cos(0.003 * i), ref[i] = x[i];
+    nt_param_set(p, x);
+    nt_opt o;
+    nt_opt_init(&o, NT_ADAMW, 2, (nt[]){p, q});
+    unsetenv("NWC_ADAMW8");
+    o.lr = 1e-3, o.wd = 0.01;
+    for (int s = 0; s < S; s++) {
+        /* (gradients of several scales within a block: a block's small values must survive its largest) */
+        for (int i = 0; i < N; i++) gv[i] = (float)(sin(0.37 * i + s) * (i % 7 == 0 ? 3 : i % 5 == 0 ? 0.01 : 0.3) * (1 + 0.2 * cos(s)));
+        nt_step_begin();
+        nt g[2] = {nt_input(NT_F32, 1, (int64_t[]){N}, gv), nt_input(NT_F32, 1, (int64_t[]){5}, gv)};
+        nt_opt_step(&o, g);
+        nt_step_end();
+        for (int i = 0; i < N; i++) {
+            m[i] = 0.9 * m[i] + 0.1 * gv[i], v[i] = 0.999 * v[i] + 0.001 * (double)gv[i] * gv[i];
+            const double mh = m[i] / (1 - pow(0.9, s + 1)), vh = v[i] / (1 - pow(0.999, s + 1));
+            ref[i] -= 1e-3 * (mh / (sqrt(vh) + 1e-8) + 0.01 * ref[i]);
+        }
+    }
+    nt_param_get(p, got);
+    double dm = 0, em = 0, sd = 0, se = 0;
+    for (int i = 0; i < N; i++)
+        dm = fmax(dm, fabs(ref[i] - x[i])), em = fmax(em, fabs(got[i] - ref[i])), sd += fabs(ref[i] - x[i]), se += fabs(got[i] - ref[i]);
+    const int b8 = o.bits == 8 && o.ms && o.ms[0] && !o.ms[1] && nwc_param_bytes(o.m[0]) == N && nwc_param_bytes(o.v[0]) == N &&
+                   nwc_param_bytes(o.m[1]) == 5 * 4;
+    printf("  moved up to %.3g, off the f32 reference by up to %.3g (%.2f%%), on average %.2f%% of the average movement; u8 moments %s\n", dm, em,
+           100 * em / dm, 100 * se / sd, b8 ? "yes" : "NO");
+    nt_opt_free(&o);
+    free(x), free(gv), free(got), free(ref), free(m), free(v);
+    return !(b8 && em < 0.15 * dm && se < 0.05 * sd);
+}
+NWC_TEST_F(adamw8, NWC_T_QUICK);
+
 /* two Muon steps on a 2x3 matrix (plus an AdamW-fallback bias) against the formula in double: ufsm nn_muon / nn_opt.cu
    (nesterov momentum, Frobenius normalise, 5 Newton-Schulz iterations 3.4445 / -4.7750 / 2.0315, decoupled wd, sqrt(max(1, Co/K))) */
 static int test_muon_exact(void)

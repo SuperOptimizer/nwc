@@ -22,6 +22,49 @@ static nt like(const char *suffix, nt p)
     return nt_state(name, nt_rank(p), p->shape);
 }
 
+/* ---- 8-bit AdamW states (NWC_ADAMW8=1): each parameter of whole blocks of OPT8_B elements (at least 4) keeps m and v as u8
+   codes with an f32 scale a block (its largest |m|, its largest v): 2 bytes an element and 8 a block instead of 8. The codes
+   are logarithmic, 8 to an octave, so every value keeps its relative precision (within 4.4%) however small against its
+   block's largest: |m| / s = 2^(-k/8), k 0..126 (127: zero), the sign in bit 7; v / s = 2^(-k/8), k 0..254 (255: zero) -
+   down to 1.8e-5 and 2.8e-10 of the block's largest. (A linear or power code lost a 0.01 gradient beside a 3 in its block:
+   the parameter off its f32 reference by 25% of its movement.) A step decodes them, updates in f32 (the update uses the f32
+   values), and encodes them with the new blocks' scales, rounded to the nearest level in log2 ---- */
+enum { OPT8_B = 256 };
+static int opt8_on(void) { const char *e = getenv("NWC_ADAMW8"); return e && strcmp(e, "0"); }
+static int opt8_ok(nt p) { return nwc_numel(p) % OPT8_B == 0 && nwc_numel(p) >= 4 * OPT8_B; }
+static nt state8(const char *suffix, nt p, int scale)
+{
+    char name[256];
+    snprintf(name, sizeof name, "%s.%s", p->name ? p->name : "", suffix);
+    const int64_t nb = nwc_numel(p) / OPT8_B;
+    return scale ? nt_state(name, 2, (int64_t[]){nb, 1}) : nt_state_dt(name, NT_U8, 2, (int64_t[]){nb, OPT8_B});
+}
+/* the level of x / s in 0..1: k = round(-8 log2(x / s)), zk (zero) under the last level's half step */
+static nt lev(nt x, nt s, int zk)
+{
+    nt k = nt_floor(nt_adds(nt_muls(nt_log(nt_adds(nt_div(x, s), 1e-38)), -8 / M_LN2), 0.5));
+    return nt_clamp(k, 0, zk);
+}
+static nt mag(nt k, int zk) { return nt_where(nt_lt(k, nt_const(zk)), nt_exp(nt_muls(k, -M_LN2 / 8)), nt_const(0)); }
+static nt dec_m(nt c, nt s)
+{
+    nt f = nt_cast(c, NT_F32), neg = nt_lt(nt_const(127.5), f), k = nt_where(neg, nt_adds(f, -128), f);
+    nt a = nt_mul(s, mag(k, 127));
+    return nt_where(neg, nt_neg(a), a);
+}
+static nt dec_v(nt c, nt s) { return nt_mul(s, mag(nt_cast(c, NT_F32), 255)); }
+/* x [nb][B] -> its codes and scales assigned */
+static void enc_m(nt x, nt c, nt sc)
+{
+    nt s = nt_adds(nt_amax(nt_abs(x), 2u, 1), 1e-30), k = lev(nt_abs(x), s, 127);
+    nt_assign(c, nt_where(nt_lt(x, nt_const(0)), nt_adds(k, 128), k)), nt_assign(sc, s);
+}
+static void enc_v(nt x, nt c, nt sc)
+{
+    nt s = nt_adds(nt_amax(x, 2u, 1), 1e-30);
+    nt_assign(c, lev(x, s, 255)), nt_assign(sc, s);
+}
+
 void nt_opt_init(nt_opt *o, int kind, int n, const nt *params)
 {
     memset(o, 0, sizeof *o);
@@ -32,10 +75,19 @@ void nt_opt_init(nt_opt *o, int kind, int n, const nt *params)
     o->p = calloc((size_t)n, sizeof *o->p), o->m = calloc((size_t)n, sizeof *o->m), o->v = calloc((size_t)n, sizeof *o->v);
     o->r = calloc((size_t)n, sizeof *o->r);
     if (!o->p || !o->m || !o->v || !o->r) nwc_fail("out of memory");
+    if (kind == NT_ADAMW && opt8_on()) {
+        o->bits = 8, o->ms = calloc((size_t)n, sizeof *o->ms), o->vs = calloc((size_t)n, sizeof *o->vs);
+        if (!o->ms || !o->vs) nwc_fail("out of memory");
+    }
     for (int i = 0; i < n; i++) {
         o->p[i] = params[i];
-        o->m[i] = like("m", params[i]);
         const int mat = nt_rank(params[i]) >= 2;
+        if (o->bits == 8 && opt8_ok(params[i])) {
+            o->m[i] = state8("m8", params[i], 0), o->ms[i] = state8("m8s", params[i], 1);
+            o->v[i] = state8("v8", params[i], 0), o->vs[i] = state8("v8s", params[i], 1);
+            continue;
+        }
+        o->m[i] = like("m", params[i]);
         if (kind == NT_ADAMW || ((kind == NT_MUON || kind == NT_NORMUON) && !mat)) o->v[i] = like("v", params[i]);
         if (kind == NT_NORMUON && mat) {
             char name[256];
@@ -220,9 +272,19 @@ void nt_opt_step(nt_opt *o, const nt *g)
             continue;
         }
         if (o->kind == NT_NORMUON && nt_rank(o->p[i]) >= 2) continue;
-        nt m = nt_add(nt_muls(o->m[i], b1), nt_muls(g[i], 1 - b1));
-        nt v = nt_add(nt_muls(o->v[i], b2), nt_muls(nt_square(g[i]), 1 - b2));
-        nt_assign(o->m[i], m), nt_assign(o->v[i], v);
+        nt m, v;
+        if (o->ms && o->ms[i]) {   /* (8-bit: decoded, updated, encoded again; the update below from the f32 values) */
+            const int64_t nb = nwc_numel(o->p[i]) / OPT8_B;
+            nt gb = nt_reshape(g[i], 2, (int64_t[]){nb, OPT8_B});
+            nt mb = nt_add(nt_muls(dec_m(o->m[i], o->ms[i]), b1), nt_muls(gb, 1 - b1));
+            nt vb = nt_add(nt_muls(dec_v(o->v[i], o->vs[i]), b2), nt_muls(nt_square(gb), 1 - b2));
+            enc_m(mb, o->m[i], o->ms[i]), enc_v(vb, o->v[i], o->vs[i]);
+            m = nt_reshape(mb, nt_rank(o->p[i]), o->p[i]->shape), v = nt_reshape(vb, nt_rank(o->p[i]), o->p[i]->shape);
+        } else {
+            m = nt_add(nt_muls(o->m[i], b1), nt_muls(g[i], 1 - b1));
+            v = nt_add(nt_muls(o->v[i], b2), nt_muls(nt_square(g[i]), 1 - b2));
+            nt_assign(o->m[i], m), nt_assign(o->v[i], v);
+        }
         nt u = nt_div(nt_mul(m, c1), nt_adds(nt_sqrt(nt_mul(v, c2)), o->eps));
         if (o->wd != 0) u = nt_add(u, nt_muls(o->p[i], o->wd));
         nt_assign(o->p[i], nt_sub(o->p[i], nt_mul(alr, u)));
@@ -231,7 +293,7 @@ void nt_opt_step(nt_opt *o, const nt *g)
 
 void nt_opt_free(nt_opt *o)
 {
-    free(o->p), free(o->m), free(o->v), free(o->r);
+    free(o->p), free(o->m), free(o->v), free(o->r), free(o->ms), free(o->vs);
     memset(o, 0, sizeof *o);
 }
 

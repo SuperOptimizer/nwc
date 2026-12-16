@@ -279,25 +279,32 @@ nt nt_input_ref(nt_dtype dt, int rank, const int64_t *shape, const void *data)
     return t;
 }
 
-static nt persist_node(const char *name, int rank, const int64_t *shape, int trainable)
+static nt persist_node(const char *name, nt_dtype dt, int rank, const int64_t *shape, int trainable)
 {
-    nt_node *t = nwc_node(OP_PARAM, NT_F32, rank, shape, 0, nullptr);
+    nt_node *t = nwc_node(OP_PARAM, dt, rank, shape, 0, nullptr);
     t->trainable = trainable;
     t->name = strdup(name ? name : "");
     t->val = xcalloc((size_t)nwc_numel(t), sizeof(double));
     t->fresh = NWC_F_VAL;
     return t;
 }
-nt nt_param(const char *name, int rank, const int64_t *shape) { return persist_node(name, rank, shape, 1); }
-nt nt_state(const char *name, int rank, const int64_t *shape) { return persist_node(name, rank, shape, 0); }
+nt nt_param(const char *name, int rank, const int64_t *shape) { return persist_node(name, NT_F32, rank, shape, 1); }
+nt nt_state(const char *name, int rank, const int64_t *shape) { return persist_node(name, NT_F32, rank, shape, 0); }
+nt nt_state_dt(const char *name, nt_dtype dt, int rank, const int64_t *shape)
+{
+    if (dt != NT_F32 && dt != NT_U8) nwc_fail("nt_state_dt %s: f32 or u8", name ? name : "");
+    return persist_node(name, dt, rank, shape, 0);
+}
 
 void nt_param_set(nt p, const float *data)
 {
     if (p->op != OP_PARAM) nwc_fail("nt_param_set: not a parameter");
-    const size_t b = (size_t)nwc_numel(p) * sizeof(float);
+    const size_t b = nwc_param_bytes(p);
     float *h = malloc(b ? b : 4);
     if (!h) nwc_fail("out of memory");
-    memcpy(h, data, b);
+    if (p->dt == NT_U8)   /* (a byte state: the values rounded, clamped to 0..255) */
+        for (int64_t i = 0, n = nwc_numel(p); i < n; i++) ((uint8_t *)h)[i] = (uint8_t)fmin(255, fmax(0, nearbyint(data[i])));
+    else memcpy(h, data, b);
     nwc_param_take(p, h);   /* (floats: the double value made from them when read) */
 }
 void nt_param_get(nt p, float *data)
@@ -428,7 +435,7 @@ void nt_assign(nt p, nt v)
         char b1[128], b2[128];
         nwc_fail("nt_assign %s: shape %s from %s", p->name, nwc_shape_str(p, b1, sizeof b1), nwc_shape_str(v, b2, sizeof b2));
     }
-    if (v->dt != NT_F32) v = nt_cast(v, NT_F32);
+    if (v->dt != p->dt) v = nt_cast(v, p->dt);
     for (int i = 0; i < nwc_cur.nas; i++)
         if (nwc_cur.as[i].p == p) nwc_fail("nt_assign: %s assigned twice in one step", p->name);
     if (nwc_cur.nas == nwc_cur.capas) {

@@ -439,7 +439,8 @@ void nwc_sr_upload(void *stream)
 }
 
 /* ---- parameters: a double value for the reference, a float copy per backend ---- */
-static size_t pbytes(const nt_node *p) { return (size_t)nwc_numel(p) * sizeof(float); }
+static size_t pbytes(const nt_node *p) { return (size_t)nwc_numel(p) * (p->dt == NT_U8 ? 1 : sizeof(float)); }
+size_t nwc_param_bytes(const nt_node *p) { return pbytes(p); }
 
 static void retire(void);
 static float *host_copy(nt_node *p)
@@ -451,7 +452,10 @@ static float *host_copy(nt_node *p)
         if (p->fresh & NWC_F_D) ck(cudaMemcpy(p->hbuf, p->dbuf, pbytes(p), cudaMemcpyDeviceToHost), "parameter download");
         else {
             nwc_param_fill(p);
-            for (int64_t i = 0; i < n; i++) p->hbuf[i] = (float)p->val[i];
+            if (p->dt == NT_U8)
+                for (int64_t i = 0; i < n; i++) ((uint8_t *)p->hbuf)[i] = (uint8_t)p->val[i];
+            else
+                for (int64_t i = 0; i < n; i++) p->hbuf[i] = (float)p->val[i];
         }
         p->fresh |= NWC_F_H;
     }
@@ -480,7 +484,7 @@ void nwc_sync_val(nt_node *p)
 {
     if (p->op != OP_PARAM || p->fresh & NWC_F_VAL || !p->fresh) return;
     const float *h = host_copy(p);
-    for (int64_t i = 0, n = nwc_numel(p); i < n; i++) p->val[i] = h[i];
+    for (int64_t i = 0, n = nwc_numel(p); i < n; i++) p->val[i] = p->dt == NT_U8 ? ((const uint8_t *)h)[i] : h[i];
     p->fresh |= NWC_F_VAL;
 }
 void nwc_param_dirty_val(nt_node *p) { p->fresh = NWC_F_VAL; }

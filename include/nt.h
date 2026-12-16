@@ -54,6 +54,7 @@ void *nt_host_alloc(size_t bytes);
 void nt_host_free(void *);
 nt nt_param(const char *name, int rank, const int64_t *shape);             /* real, persistent, zero; trainable */
 nt nt_state(const char *name, int rank, const int64_t *shape);             /* real, persistent, zero; not trainable */
+nt nt_state_dt(const char *name, nt_dtype dt, int rank, const int64_t *shape);   /* a state of type dt (f32, u8: an 8-bit optimiser's codes); nt_assign casts to it */
 void nt_param_set(nt p, const float *data);                                /* host values into a parameter or state */
 void nt_param_get(nt p, float *data);
 nt nt_const(double v);                                                     /* real scalar (rank 0) */
@@ -298,6 +299,8 @@ typedef struct {
     int n;
     nt *p, *m, *v, *r;          /* r: NT_NORMUON's per-matrix EMA of |g|_F^2 */
     int64_t t;
+    int bits;                   /* NT_ADAMW, 8 (NWC_ADAMW8=1 at nt_opt_init): m and v as u8 codes, NT_OPT8_BLOCK a scale (optim.c) */
+    nt *ms, *vs;                /* (bits 8: the blocks' scales; null: that parameter's moments in f32, too small or not whole blocks) */
 } nt_opt;
 /* NT_MUON: parameters of rank >= 2 get Muon (nesterov momentum = `momentum`, default 0.95, Newton-Schulz, decoupled wd, lr);
    the rest AdamW with adam_lr.

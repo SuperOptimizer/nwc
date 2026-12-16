@@ -184,7 +184,7 @@ static int test_plan_auto(void)
             want = m0.live * reach(0) / 100 + m0.params;
             int64_t dev = 0;   /* (the budget adds the parameters already on the device: plan.c vram_auto) */
             for (nt_node *p = nwc_persist_head(); p; p = p->pnext)
-                if (p->dbuf) dev += (nwc_numel(p) * 4 + 255) & ~(int64_t)255;
+                if (p->dbuf) dev += ((int64_t)nwc_param_bytes(p) + 255) & ~(int64_t)255;
             setenv("NWC_VRAM_RESERVE", "0", 1);
             nwc_vram_free_test = want - dev > 0 ? want - dev : 0;
             nt_set_vram(md == 3 ? (int64_t)1 << 40 : -1);
