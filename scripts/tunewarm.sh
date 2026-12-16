@@ -56,13 +56,15 @@ for n in $NETS; do
         run winding.infer build/examples/winding infer "$CKPT" --bench 1
         run winding.train build/examples/winding train "$CKPT" --steps 2
     elif [ "$n" = megaink ]; then   # (mega's ink inference as production runs it: wsm2's encoder + decoder at tile 192, fp8, attention fp8)
-        # (SuperOptimizer/mega at MEGA_REV with this tree as its nwc; its checkpoint and a bench volume from the private HF repo
+        # (SuperOptimizer/mega at MEGA_REV with this tree as its nwc - a clone, not the submodule: git submodule needs git-sh-setup, which
+        # the vast image lacks; its checkpoint and a bench volume from the private HF repo
         # verditelabs/mega-ckpt by the instance's token header, HF_HDR - as the kernel cache's own fetch: never on a command line)
         D=$here/build/tunewarm/mega H=${HF_HDR:-/root/.hf_hdr} U=https://huggingface.co/verditelabs/mega-ckpt/resolve/main
         R=${MEGA_REV:-7cb7c3e4783ef27de1001ffee5b4c17138db92d1} IF=$D/wsm2-enc.pt.zst
         mkdir -p "$D"
         { [ -d "$D/src/.git" ] || git clone -q https://github.com/SuperOptimizer/mega "$D/src"; } && git -C "$D/src" fetch -q origin "$R" && git -C "$D/src" checkout -q "$R" &&
-            git -C "$D/src" submodule update -q --init third_party/nwc && git -C "$D/src/third_party/nwc" fetch -q "$here" HEAD && git -C "$D/src/third_party/nwc" checkout -q FETCH_HEAD &&
+            { rmdir "$D/src/third_party/nwc" 2> /dev/null; [ -e "$D/src/third_party/nwc/.git" ] || git clone -q "$here" "$D/src/third_party/nwc"; } &&
+            git -C "$D/src/third_party/nwc" fetch -q "$here" HEAD && git -C "$D/src/third_party/nwc" checkout -q FETCH_HEAD &&
             { [ -s "$IF" ] || curl -sfL --retry 3 -H @"$H" -o "$IF" "$U/init/wsm2-enc.pt.zst"; } &&
             { [ -d "$D/mbench" ] || { curl -sfL --retry 3 -H @"$H" -o "$D/mega-bench.tar" "$U/bench/mega-bench.tar" && mkdir -p "$D/mbench.t" && tar -C "$D/mbench.t" -xf "$D/mega-bench.tar" && mv "$D/mbench.t/mbench" "$D/mbench" && rm -f "$D/mega-bench.tar"; }; } &&
             make -s -C "$D/src" -j"$(nproc)" MCC="$MCC" > "$LOG/mega.build.txt" 2>&1 || echo "tunewarm: mega's build or data failed"
