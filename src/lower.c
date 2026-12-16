@@ -201,7 +201,7 @@ static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kin
         const nt_node *t = g->list[i];
         sbi(b, t->op), sbc(b, ':'), sbi(b, t->dt), sbc(b, ':');
         for (int d = 0; d < t->rank; d++) sbi(b, t->shape[d]), sbc(b, ',');
-        if (t->op == OP_PARAM) { sbc(b, 'P'), sbu(b, t->id, 10), sbc(b, ';'); continue; }
+        if (t->op == OP_PARAM) { sbc(b, t->pbf ? 'Q' : 'P'), sbu(b, t->id, 10), sbc(b, ';'); continue; }   /* (Q: stored as bf16) */
         if (t->op == OP_INPUT && t->a[0] > 1) sbc(b, 'x'), sbi(b, t->a[0]);   /* (split over replicas: nt_input_split) */
         if (is_leaf(t)) { sbs(b, t->op == OP_INPUT ? "I;" : "E;"); continue; }
         for (int k = 0; k < t->nin; k++) sbc(b, '<'), sbi(b, t->in[k]->lix - 1);
@@ -314,7 +314,7 @@ static int add_slot(jprog *p, sbkind kind, nt_node *t)
 {
     p->slot = realloc(p->slot, (size_t)(p->nslot + 1) * sizeof *p->slot);
     if (!p->slot) nwc_fail("out of memory");
-    p->slot[p->nslot] = (jslot){kind, t->dt, nwc_numel(t), t, 0};
+    p->slot[p->nslot] = (jslot){kind, kind == SB_PARAM ? (nt_dtype)nwc_param_sdt(t) : t->dt, nwc_numel(t), t, 0};
     return p->nslot++;
 }
 
@@ -3470,7 +3470,7 @@ static void assign_inplace(jprog *p)
         jroot *ro = &p->root[r];
         const int rs = ro->slot;
         const jslot *q = &p->slot[rs];
-        if (ro->kind != 1 || !ro->target || q->kind != SB_TEMP || q->dt != NT_F32 || q->cl || q->numel != nwc_numel(ro->target)) continue;
+        if (ro->kind != 1 || !ro->target || q->kind != SB_TEMP || (int)q->dt != (ro->target->pbf ? ST_BF16 : NT_F32) || q->cl || q->numel != nwc_numel(ro->target)) continue;
         int ps = -1;
         for (int i = 0; i < npar && ps < 0; i++)
             if (p->slot[params[i]].node == ro->target && !p->slot[params[i]].wr) ps = params[i];
@@ -4578,6 +4578,16 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         }
     p->root = calloc((size_t)nr, sizeof *p->root), p->nroot = nr;
     for (int i = 0; i < nr; i++) p->root[i] = (jroot){L.slot[roots[i]->lix - 1], kinds[i], targets ? targets[i] : nullptr};
+    for (int i = 0; i < nr; i++) {   /* a parameter stored as bf16: the new value's buffer bf16 too (its store rounds; then copied as it is) */
+        const jroot *r = &p->root[i];
+        if (r->kind != 1 || !r->target || !r->target->pbf) continue;
+        jslot *q = &p->slot[r->slot];
+        if ((int)q->dt == ST_BF16) continue;
+        int other = q->kind != SB_TEMP || q->dt != NT_F32;
+        for (int j = 0; j < nr && !other; j++) other = j != i && p->root[j].slot == r->slot && p->root[j].kind != 1;
+        if (other) nwc_fail("%s (stored as bf16): assigned a value that is also an output or not a computed f32 tensor", r->target->name);
+        q->dt = (nt_dtype)ST_BF16;
+    }
     assign_inplace(p);
     if (backend == BK_GPU) hfuse(p);
     order_check(p);

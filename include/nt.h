@@ -55,6 +55,11 @@ void nt_host_free(void *);
 nt nt_param(const char *name, int rank, const int64_t *shape);             /* real, persistent, zero; trainable */
 nt nt_state(const char *name, int rank, const int64_t *shape);             /* real, persistent, zero; not trainable */
 nt nt_state_dt(const char *name, nt_dtype dt, int rank, const int64_t *shape);   /* a state of type dt (f32, u8: an 8-bit optimiser's codes); nt_assign casts to it */
+/* a parameter stored as bf16 from now on (bf16 master weights): its copies 2 bytes an element, its value rounded to bf16 (nearest
+   even) now and at every nt_param_set; a value assigned to it is rounded by the store (nearest even: nt_opt_step rounds its
+   updates stochastically first, NWC_MASTER_BF16). Before the first data-parallel step */
+void nt_param_bf16(nt p);
+int nt_param_is_bf16(nt p);
 void nt_param_set(nt p, const float *data);                                /* host values into a parameter or state */
 void nt_param_get(nt p, float *data);
 nt nt_const(double v);                                                     /* real scalar (rank 0) */
@@ -301,6 +306,8 @@ typedef struct {
     int64_t t;
     int bits;                   /* NT_ADAMW, 8 (NWC_ADAMW8=1 at nt_opt_init): m and v as u8 codes, NT_OPT8_BLOCK a scale (optim.c) */
     nt *ms, *vs;                /* (bits 8: the blocks' scales; null: that parameter's moments in f32, too small or not whole blocks) */
+    int mbf;                    /* bf16 master weights (NWC_MASTER_BF16=1 at nt_opt_init): parameters of at least 1024 elements stored as
+                                   bf16 (nt_param_bf16), each update rounded to bf16 stochastically (unbiased; a uniform a step) */
 } nt_opt;
 /* NT_MUON: parameters of rank >= 2 get Muon (nesterov momentum = `momentum`, default 0.95, Newton-Schulz, decoupled wd, lr);
    the rest AdamW with adam_lr.

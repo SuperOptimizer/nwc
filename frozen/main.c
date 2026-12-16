@@ -71,15 +71,17 @@ static int run_train(int train)
     const double t0 = now();
     double t1 = t0;   /* (after the first step: its module load and graph capture apart) */
     for (int s = 0; s < steps; s++) {
-        float sc[4][1];
+        float sc[5][1];
         if (train) {
             const int64_t t = fz_meta.t + 1;
             const double c1 = 1.0 / (1.0 - pow(fz_meta.beta1, (double)t)), c2 = 1.0 / (1.0 - pow(fz_meta.beta2, (double)t));
             for (int i = 0; i < P->ninput; i++) {
                 const char *nm = P->slot[P->input_slot[i]].name;
                 if (strncmp(nm, "opt.", 4)) continue;
-                const double v = !strcmp(nm, "opt.lr") ? fz_meta.lr : !strcmp(nm, "opt.adam_lr") ? fz_meta.adam_lr : !strcmp(nm, "opt.c1") ? c1 : c2;
-                const int k = !strcmp(nm, "opt.lr") ? 0 : !strcmp(nm, "opt.adam_lr") ? 1 : !strcmp(nm, "opt.c1") ? 2 : 3;
+                const uint64_t hs = (0x737273ull ^ (uint64_t)t) * 0x9e3779b97f4a7c15ull;   /* (opt.srs: bf16 masters' shift, any uniform) */
+                const double v = !strcmp(nm, "opt.lr") ? fz_meta.lr : !strcmp(nm, "opt.adam_lr") ? fz_meta.adam_lr : !strcmp(nm, "opt.c1") ? c1
+                               : !strcmp(nm, "opt.srs") ? (double)(hs >> 40) * 0x1p-24 : c2;
+                const int k = !strcmp(nm, "opt.lr") ? 0 : !strcmp(nm, "opt.adam_lr") ? 1 : !strcmp(nm, "opt.c1") ? 2 : !strcmp(nm, "opt.srs") ? 4 : 3;
                 sc[k][0] = (float)v, data[i] = sc[k];
             }
         }

@@ -63,6 +63,7 @@ typedef struct nt_node {
     const char *name;
     uint64_t id;              /* creation order within its lifetime: a topological order of the graph */
     double *val;              /* the reference value (realised), numel doubles; persistent for PARAM */
+    int pbf;                  /* PARAM: stored as bf16 (nt_param_bf16): its copies 2 bytes an element, val rounded to bf16 */
     int pinit;                /* PARAM: an initialisation not yet made in val (graph.c nwc_param_fill): 1 normal, 2 uniform */
     double pin_a, pin_b;      /* ... its std (normal) or its range (uniform) */
     uint64_t pin_seed;
@@ -124,7 +125,21 @@ static inline float nwc_wgrid(int64_t k) { return (float)(k == 5 ? 6 : k == -5 ?
 extern int nwc_act_hold;   /* > 0: convs built now keep f32 operands whatever NWC_ACT / NWC_PREC say (aug.c's smoothing of a
                               displacement field: data, not a net's activations) */
 nt nwc_act_store_out(nt y);
-size_t nwc_param_bytes(const nt_node *p);   /* a persistent tensor's bytes: numel times 4, or 1 for a u8 state (jit.c) */
+size_t nwc_param_bytes(const nt_node *p);   /* a persistent tensor's bytes: numel times 4, 2 stored as bf16, 1 a u8 state (jit.c) */
+int nwc_param_sdt(const nt_node *p);         /* the dtype of its buffers: ST_BF16 (jit.h) stored as bf16, else its dtype (jit.c) */
+void nwc_param_round(nt_node *p);            /* stored as bf16: its double value rounded to bf16, nearest even (graph.c) */
+/* bf16 bits of a float, nearest even (a NaN stays a NaN); the float of bf16 bits */
+static inline uint16_t nwc_f2bf(float f)
+{
+    union { float f; uint32_t u; } v = {f};
+    if ((v.u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)(v.u >> 16 | 0x40);
+    return (uint16_t)((v.u + 0x7fffu + (v.u >> 16 & 1)) >> 16);
+}
+static inline float nwc_bf2f(uint16_t b)
+{
+    union { uint32_t u; float f; } v = {(uint32_t)b << 16};
+    return v.f;
+}
 int nwc_stored_fed(const nt_node *x, int grad);   /* (x itself stored counts) */
 /* such an operand (grad 1: an output gradient, stochastically rounded under NWC_ACT_SR=1) under fp8 / mx4: rounded as stored
    (a[3] = 2), but by the conv's staging (the block-scaled mma's operand), never written; the weight gradient reads the unrounded

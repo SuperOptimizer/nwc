@@ -185,7 +185,7 @@ static void cstr(sb *b, const char *s)
     }
     sp(b, "\"");
 }
-static size_t esize(nt_dtype dt) { return dt == NT_U8 ? 1 : 4; }
+static size_t esize(nt_dtype dt) { return dt == NT_U8 ? 1 : (int)dt == ST_BF16 ? 2 : 4; }
 static int64_t prod(const int64_t *v, int n)
 {
     int64_t r = 1;

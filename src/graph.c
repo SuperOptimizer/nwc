@@ -230,6 +230,7 @@ void nt_step_end(void)
             nt_node *p = nwc_cur.as[i].p;
             memcpy(p->val, roots[nwc_cur.nout + i]->val, (size_t)nwc_numel(p) * sizeof(double));
             p->pinit = 0;
+            nwc_param_round(p);   /* (stored as bf16: as the kernels' store rounds it) */
             nwc_param_dirty_val(p);
         }
     }
@@ -299,7 +300,7 @@ nt nt_state_dt(const char *name, nt_dtype dt, int rank, const int64_t *shape)
 void nt_param_set(nt p, const float *data)
 {
     if (p->op != OP_PARAM) nwc_fail("nt_param_set: not a parameter");
-    const size_t b = nwc_param_bytes(p);
+    const size_t b = p->pbf ? (size_t)nwc_numel(p) * sizeof(float) : nwc_param_bytes(p);   /* (bf16: floats, made bf16 by the take) */
     float *h = malloc(b ? b : 4);
     if (!h) nwc_fail("out of memory");
     if (p->dt == NT_U8)   /* (a byte state: the values rounded, clamped to 0..255) */
@@ -307,6 +308,24 @@ void nt_param_set(nt p, const float *data)
     else memcpy(h, data, b);
     nwc_param_take(p, h);   /* (floats: the double value made from them when read) */
 }
+void nwc_param_round(nt_node *p)
+{
+    if (p->pbf)
+        for (int64_t i = 0, n = nwc_numel(p); i < n; i++) p->val[i] = nwc_bf2f(nwc_f2bf((float)p->val[i]));
+}
+void nt_param_bf16(nt p)
+{
+    if (p->op != OP_PARAM) nwc_fail("nt_param_bf16: not a parameter");
+    if (p->pbf) return;
+    if (p->dt != NT_F32) nwc_fail("nt_param_bf16 %s: not f32", p->name ? p->name : "");
+    if (p->rep) nwc_fail("nt_param_bf16 %s: already replicated (data parallel): mark it before the first step", p->name ? p->name : "");
+    nwc_param_fill(p), nwc_sync_val(p);   /* (its value as it is, then the copies dropped: made again in bf16 when read) */
+    nwc_jit_free_node(p);
+    p->pbf = 1;
+    nwc_param_round(p);
+    nwc_param_dirty_val(p);
+}
+int nt_param_is_bf16(nt p) { return p->op == OP_PARAM && p->pbf; }
 void nt_param_get(nt p, float *data)
 {
     if (p->op != OP_PARAM) nwc_fail("nt_param_get: not a parameter");
@@ -370,6 +389,7 @@ void nwc_param_fill(nt_node *p)
     } else
         for (int64_t i = 0, n = nwc_numel(p); i < n; i++) p->val[i] = p->pin_a + (p->pin_b - p->pin_a) * unif(p->pin_seed, (uint64_t)i);
     p->pinit = 0;
+    nwc_param_round(p);
 }
 void nwc_param_fill_all(void)
 {

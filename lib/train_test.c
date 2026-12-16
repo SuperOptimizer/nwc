@@ -166,6 +166,49 @@ static int test_adamw8(void)
 }
 NWC_TEST_F(adamw8, NWC_T_QUICK);
 
+/* bf16 master weights (NWC_MASTER_BF16=1, optim.c): SGD steps of 0.3 of a bf16 step each, which nearest rounding would drop
+   altogether. Stochastically rounded, 64 of them move the weights by 19.2 steps on average (each weight within its binade), every
+   value a bf16; off the exact sum by about 3.7 steps rms (0.21 step^2 a step), its mean within 0.3 step; with the same uniforms
+   every step a weight would move 0 or 64 times (29 steps rms). The parameter 2 bytes an element, a small one f32 */
+static int test_master_bf16(void)
+{
+    enum { N = 4096, S = 64 };
+    setenv("NWC_MASTER_BF16", "1", 1);
+    nt p = nt_param("pb", 1, (int64_t[]){N}), q = nt_param("qb", 1, (int64_t[]){5});
+    float *x = malloc(sizeof(float) * N), *gv = malloc(sizeof(float) * N), *got = malloc(sizeof(float) * N);
+    double *ul = malloc(sizeof(double) * N);
+    for (int i = 0; i < N; i++) {
+        const double e = ldexp(1, (i / 64) % 16 - 8), sg = i % 2 ? -1 : 1;
+        x[i] = (float)(sg * (1 + (i % 64) / 128.0) * e), ul[i] = e / 128, gv[i] = (float)(-0.3 * ul[i] * sg);
+    }
+    nt_param_set(p, x);
+    nt_opt o;
+    nt_opt_init(&o, NT_SGD, 2, (nt[]){p, q});
+    unsetenv("NWC_MASTER_BF16");
+    o.lr = 1;
+    for (int s = 0; s < S; s++) {
+        nt_step_begin();
+        nt g[2] = {nt_input(NT_F32, 1, (int64_t[]){N}, gv), nt_input(NT_F32, 1, (int64_t[]){5}, gv)};
+        nt_opt_step(&o, g);
+        nt_step_end();
+    }
+    nt_param_get(p, got);
+    double mv = 0, me = 0, se = 0;
+    int nbf = 0;
+    for (int i = 0; i < N; i++) {
+        const double ex = x[i] - (double)S * gv[i], d = (got[i] - ex) / ul[i] * (x[i] < 0 ? -1 : 1);   /* (along the movement) */
+        mv += fabs(got[i] - x[i]) / ul[i] / N, me += d / N, se += d * d / N;
+        nbf += nwc_bf2f(nwc_f2bf(got[i])) == got[i];
+    }
+    const int sz = nwc_param_bytes(p) == 2 * N && nwc_param_bytes(q) == 5 * 4 && nt_param_is_bf16(p) && !nt_param_is_bf16(q);
+    printf("  moved %.2f bf16 steps on average (exact 19.20), off it by %.3f on average, %.2f rms; %d of %d values bf16; 2 bytes an element %s\n",
+           mv, me, sqrt(se), nbf, N, sz ? "yes" : "NO");
+    nt_opt_free(&o);
+    free(x), free(gv), free(got), free(ul);
+    return !(sz && nbf == N && fabs(mv - 19.2) < 0.5 && fabs(me) < 0.3 && sqrt(se) < 6);
+}
+NWC_TEST_F(master_bf16, NWC_T_QUICK);
+
 /* two Muon steps on a 2x3 matrix (plus an AdamW-fallback bias) against the formula in double: ufsm nn_muon / nn_opt.cu
    (nesterov momentum, Frobenius normalise, 5 Newton-Schulz iterations 3.4445 / -4.7750 / 2.0315, decoupled wd, sqrt(max(1, Co/K))) */
 static int test_muon_exact(void)

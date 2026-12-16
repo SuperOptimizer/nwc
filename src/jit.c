@@ -439,8 +439,9 @@ void nwc_sr_upload(void *stream)
 }
 
 /* ---- parameters: a double value for the reference, a float copy per backend ---- */
-static size_t pbytes(const nt_node *p) { return (size_t)nwc_numel(p) * (p->dt == NT_U8 ? 1 : sizeof(float)); }
+static size_t pbytes(const nt_node *p) { return (size_t)nwc_numel(p) * (p->dt == NT_U8 ? 1 : p->pbf ? 2 : sizeof(float)); }
 size_t nwc_param_bytes(const nt_node *p) { return pbytes(p); }
+int nwc_param_sdt(const nt_node *p) { return p->op == OP_PARAM && p->pbf ? ST_BF16 : (int)p->dt; }
 
 static void retire(void);
 static float *host_copy(nt_node *p)
@@ -454,6 +455,8 @@ static float *host_copy(nt_node *p)
             nwc_param_fill(p);
             if (p->dt == NT_U8)
                 for (int64_t i = 0; i < n; i++) ((uint8_t *)p->hbuf)[i] = (uint8_t)p->val[i];
+            else if (p->pbf)
+                for (int64_t i = 0; i < n; i++) ((uint16_t *)p->hbuf)[i] = nwc_f2bf((float)p->val[i]);
             else
                 for (int64_t i = 0; i < n; i++) p->hbuf[i] = (float)p->val[i];
         }
@@ -484,7 +487,8 @@ void nwc_sync_val(nt_node *p)
 {
     if (p->op != OP_PARAM || p->fresh & NWC_F_VAL || !p->fresh) return;
     const float *h = host_copy(p);
-    for (int64_t i = 0, n = nwc_numel(p); i < n; i++) p->val[i] = p->dt == NT_U8 ? ((const uint8_t *)h)[i] : h[i];
+    for (int64_t i = 0, n = nwc_numel(p); i < n; i++)
+        p->val[i] = p->dt == NT_U8 ? ((const uint8_t *)h)[i] : p->pbf ? nwc_bf2f(((const uint16_t *)h)[i]) : h[i];
     p->fresh |= NWC_F_VAL;
 }
 void nwc_param_dirty_val(nt_node *p) { p->fresh = NWC_F_VAL; }
@@ -492,6 +496,10 @@ void nwc_param_take(nt_node *p, float *h)
 {
     if (p->op != OP_PARAM) nwc_fail("nwc_param_take: not a parameter");
     retire();
+    if (p->pbf) {   /* (floats, made bf16 in place: element i's 2 bytes land below the floats not yet read) */
+        uint16_t *b = (uint16_t *)h;
+        for (int64_t i = 0, n = nwc_numel(p); i < n; i++) b[i] = nwc_f2bf(h[i]);
+    }
     free(p->hbuf);
     p->hbuf = h, p->fresh = NWC_F_H, p->pinit = 0;
 }
@@ -2475,7 +2483,7 @@ static void cpu_slice(void *ctx, int64_t lo, int64_t hi)
     j->fn(j->B, lo, hi);
 }
 
-static size_t esize(nt_dtype dt) { return dt == NT_U8 ? 1 : 4; }
+static size_t esize(nt_dtype dt) { return dt == NT_U8 ? 1 : (int)dt == ST_BF16 ? 2 : 4; }
 
 static double wall(void);
 int nwc_cu_split(const jprog *, const kern *);
