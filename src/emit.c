@@ -396,6 +396,8 @@ static void lv_init(lv *L, const kern *k)
     for (int e = 0; e < k->p.n; e++) L->lvl[e] = -1;
     if (k->kind != K_MX4) mark(L, k->root);
     for (int j = 0; j < k->nxo; j++) mark(L, k->xr[j]);
+    if (k->kind == K_QST)
+        for (int j = 0; j < k->nxo; j++) mark(L, k->xi[j]);
     if (k->kind == K_SCATTER) mark(L, k->aux);
 }
 static void lv_place(lv *L)
@@ -576,13 +578,18 @@ static int qst_wide(const kern *k)
 {
     static int off = -1;
     if (off < 0) off = getenv("NWC_QST_WIDE") && !atoi(getenv("NWC_QST_WIDE"));
-    if (off || k->kind != K_QST || !k->p.prog || k->p.prog->backend != BK_GPU || (int)k->p.prog->slot[k->out].dt != ST_BF16 || k->nst ||
+    if (off || k->kind != K_QST || !k->p.prog || k->p.prog->backend != BK_GPU || (int)k->p.prog->slot[k->out].dt != ST_BF16 || k->nst || k->nxo ||
         k->red[0] > 4 || 32 % k->red[0] || qst_cl(k) || !qst_pf(k))   /* (a warp a block: 16-channel blocks, two a tile, left six
                                                                               warps idle - papyrus' writer 9.8 -> 18.7 ms) */
         return 0;
     const int64_t nb = k->shape[k->rank - 1];
     const int G = 32 / (int)k->red[0];
     return nb > 1 ? (int)(nb < G ? nb : G) : 0;
+}
+static void qst_xo(sbuf *b, const jprog *p, const kern *k, int ind)   /* (lower.c find_qabs: the map it computes, at its own index) */
+{
+    for (int j = 0; j < k->nxo; j++)
+        sb(b, "%*sb%d[t%d] = %st%d%s;\n", ind, "", k->xo[j], k->xi[j], stcast(p->slot[k->xo[j]].dt), k->xr[j], stend(p->slot[k->xo[j]].dt));
 }
 static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
 {
@@ -618,7 +625,9 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         emit_level(b, &L, 1, 8);
         sb(b, "        float qv[32];\n        for (int64_t v%d = 0; v%d < %d; v%d++) {\n", r, r, bw, r);
         emit_level(b, &L, 2, 12);
-        sb(b, "            qv[v%d] = t%d;\n        }\n", r, k->root);
+        sb(b, "            qv[v%d] = t%d;\n", r, k->root);
+        qst_xo(b, p, k, 12);
+        sb(b, "        }\n");
         if (dt == ST_BF16) sb(b, "        for (int j = 0; j < %d; j++) b%d[p * %d + j] = nwc_stbf(qv[j]);\n", bw, o, bw);
         else {   /* the flat index of the block's first value in the row-major tensor keys the rounding */
             sb(b, "        const int64_t qp = p / %lldll, qi = ((qp / %lldll) * %lldll + (p %% %lldll) * %d) * %lldll + qp %% %lldll;\n", (long long)nb,
@@ -691,7 +700,13 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         sb(b, "            #pragma unroll\n            for (int i = 0; i < %d; i++) {\n                const int c = (int)(threadIdx.x >> 5) + 8 * i;\n", (bw + 7) / 8);
         if (bw % 8) sb(b, "                if (c >= %d) break;\n", bw);
         sb(b, "                const int64_t v%d = c;\n", r);
-        if (!(getenv("NWC_QST_LAZY_POS") && !atoi(getenv("NWC_QST_LAZY_POS")))) {   /* (lazy selects here too: the channel is uniform
+        if (k->nxo) {   /* (find_qabs: the map's value and its index, then its store) */
+            sub_lvl = L.lvl, sub_extra = k->xi[0];
+            emit_sub(b, k, k->root, 16);
+            sub_lvl = nullptr, sub_extra = -1;
+            sb(b, "                if (ok) ");
+            qst_xo(b, p, k, 0);
+        } else if (!(getenv("NWC_QST_LAZY_POS") && !atoi(getenv("NWC_QST_LAZY_POS")))) {   /* (lazy selects here too: the channel is uniform
                                                                                in a warp, so is a concat's piece - winding's
                                                                                decoder writers loaded all three, 4.9x their floor.
                                                                                NWC_QST_LAZY_POS=0: not) */
@@ -711,6 +726,7 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
     else sb(b, "                const int64_t p = (pos0 + pl) * %s + blk, v%d = e >> 5;\n", num('l', nb), r);
     unravel_vars(b, k, 0, r, k->shape, "p", 16);
     emit_level(b, &L, cl ? 2 : 1, 16);
+    qst_xo(b, p, k, 16);
     sb(b, "                val = t%d;\n            }\n            qt[%s * 33 + pl] = val;\n        }\n        __syncthreads();\n", k->root, cl ? vch : "(e >> 5)");
     }
     if (k->nst)   /* the value's channel sums (lower.c find_qsums), into a zeroed buffer: [C], or [N][C] (stg[0] positions an entry) */

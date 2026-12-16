@@ -266,6 +266,8 @@ typedef struct {
     int *vst_of;      /* by list index: a SUM over the channels a direct conv's epilogue computes per voxel (find_vstats), the
                          conv's list index; else -1 */
     int nvsub, vsubx[4];   /* while building those: nodes expr reads as the expressions vsubx (a sum's total) */
+    int *qab;         /* by list index: a map node the QST kernel of list index qab - 1 computes and stores, its operand (find_qabs); else 0 */
+    int qcur;         /* the list index + 1 of the node whose kernel is being built */
     nt_node *vsub[4], *vsy;   /* ... and the conv: an elementwise node after it is evaluated, not read from its buffer */
 } lw;
 
@@ -475,6 +477,17 @@ static int expr(lw *L, nt_node *t, const int *idx, int top)
         if (t == L->vsub[j]) return L->vsubx[j];
     const int s = L->slot[t->lix - 1];
     if (s >= 0 && !top && L->vsy && !is_leaf(t) && t->id > L->vsy->id && ((is_elem(t->op) && t->op != OP_QUANT) || t->op == OP_EXPAND)) return expr(L, t, idx, 1);
+    if (s >= 0 && !top && L->qab && L->qab[t->lix - 1] && L->qab[t->lix - 1] == L->qcur) {
+        const int r = expr(L, t, idx, 1);   /* (its value, stored by this QST kernel as a further output at its own index) */
+        kern *k = L->k;
+        int j = 0;
+        while (j < k->nxo && k->xo[j] != s) j++;
+        if (j == k->nxo) {
+            if (k->nxo == 1 || k->kind != K_QST) nwc_fail("lower: a QST's operand in a kernel that cannot store it");
+            k->xo[k->nxo] = s, k->xr[k->nxo] = r, k->xi[k->nxo++] = sflat(L, s, idx, t);
+        }
+        return r;
+    }
     if (s >= 0 && !top) {
         if (!(L->absorb[t->lix - 1] & 1)) return x_load(x, s, sflat(L, s, idx, t));
         const int r = expr(L, t, idx, 1);   /* (its value, stored by this kernel as a further output) */
@@ -1443,6 +1456,39 @@ static void find_dg_epi(lw *L, int *mat, int nr, nt_node *const *roots, int back
     }
 }
 
+/* A stored format's writer (QST) of a map node's value that other kernels read too (a residual stream: the stem's channel
+   LayerNorm + ReLU, read by the next conv in e4m3 and by the residual add in f32): the writer computes the map and stores it,
+   f32 at its own index, besides its format - the map kernel wrote it and the writer read it back. mega's ink window (192^3, fp8):
+   the stem's and stage 0's (k5 + k6 4.84 + 2.80 ms, k16 + k23 6.98 + 2.79). The map's other readers come after the writer;
+   its channels a multiple of the format's block (no padding), its writer the plain one (not a conv's epilogue, not staged).
+   GPU; NWC_NO_QABS=1: off */
+static void find_qabs(lw *L, const int *mat, int backend)
+{
+    const char *e = getenv("NWC_NO_QABS");
+    if (backend != BK_GPU || (e && strcmp(e, "0"))) return;
+    const jprog *p = L->p;
+    const int n = L->g.n;
+    for (int i = 0; i < n; i++) {
+        nt_node *q = L->g.list[i], *a = q->nin ? q->in[0] : nullptr;
+        if (!is_qst(q) || is_leaf(a) || L->slot[i] < 0 || p->slot[L->slot[i]].kind != SB_TEMP || L->fq[i] || L->sq[i] || L->qsum[i] >= 0 ||
+            (L->bfm && L->bfm[i]) || L->ep[i])
+            continue;
+        const int j = a->lix - 1, s = L->slot[j];
+        if (!mat[j] || s < 0 || p->slot[s].kind != SB_TEMP || p->slot[s].dt != NT_F32 || is_kernel_op(a) || !is_elem(a->op) || a->op == OP_QUANT ||
+            a->dt != NT_F32 || L->ep[j] || L->absorb[j] || L->stat_of[j] >= 0 || L->vst_of[j] >= 0 || L->m2_of[j] >= 0 || L->qsum[j] >= 0 ||
+            (L->gp && L->gp[j]) || (L->gs && L->gs[j]) || (L->bfm && L->bfm[j]) || L->fq[j] || L->sq[j] || (L->qab && L->qab[j]) ||
+            q->rank != a->rank || memcmp(q->shape, a->shape, sizeof(int64_t) * (size_t)q->rank) || p->slot[L->slot[i]].cl != a->shape[1])
+            continue;
+        int ok = 1;   /* (its other readers after the writer) */
+        for (int u = j + 1; u < n && ok; u++)
+            for (int k = 0; k < L->g.list[u]->nin; k++)
+                if (L->g.list[u]->in[k] == a && u != i && u < i) ok = 0;
+        if (!ok) continue;
+        if (!L->qab) L->qab = calloc((size_t)n, sizeof *L->qab);
+        L->qab[j] = i + 1;
+    }
+}
+
 static void find_stats(lw *L)
 {
     const char *e = getenv("NWC_NO_GNFUSE");
@@ -2087,6 +2133,7 @@ static void build_kernel(lw *L, nt_node *t, int out)
     kern *k = L->k = &p->k[p->nk++];
     memset(k, 0, sizeof *k);
     k->out = out, k->p.prog = p, k->aux = -1;
+    L->qcur = t->lix;
     xpool *x = &k->p;
     int v[2 * NT_MAXDIM + 4];
     if (L->m2_of[t->lix - 1] >= 0) {
@@ -4502,6 +4549,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             L.bfm[i] = 1, p->slot[s].dt = (nt_dtype)ST_BF16;
         }
     }
+    find_qabs(&L, mat, backend);
     /* a training step's large buffers stored bf16 (NWC_STORE_BF16=MB: those of MB or more): an elementwise node's (a norm's centred
        and scaled volumes, the residual stream, the gradients through an activation: f32 1.8 GB each in megadv M3's 192^3
        encoder, five of them live at once in its backward) or a GEMM's output, when every reader decodes its loads (store_reader:
@@ -4559,7 +4607,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         const int q = L.qsum[i];
         if (q >= 0 && q < i) continue;   /* (a QST and the SUM it computes: built at the first of the two) */
         const int b = q >= 0 && L.g.list[i]->op == OP_SUM ? q : i;
-        if (L.slot[b] >= 0 && p->slot[L.slot[b]].kind == SB_TEMP && L.stat_of[b] < 0 && L.vst_of[b] < 0 && !(L.absorb[b] & 1) && L.ep[b] >= 0) {
+        if (L.slot[b] >= 0 && p->slot[L.slot[b]].kind == SB_TEMP && L.stat_of[b] < 0 && L.vst_of[b] < 0 && !(L.absorb[b] & 1) && L.ep[b] >= 0 && !(L.qab && L.qab[b])) {
             const int nk0 = p->nk;
             build_kernel(&L, L.g.list[b], L.slot[b]);
             if (p->nk == nk0 + 1 && p->k[nk0].kind == K_QST && p->k[nk0].nst) qsum_partials(&L, nk0);
@@ -4663,7 +4711,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     }
     if (getenv("NWC_KDUMP")) kdump(p);
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(pure), free(sfed), free(nsh), free(L.absorb), free(L.slot), free(L.stat_of), free(L.vst_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm), free(L.upd);
+    free(mat), free(pure), free(sfed), free(nsh), free(L.absorb), free(L.slot), free(L.stat_of), free(L.vst_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm), free(L.upd), free(L.qab);
     release(&L.g);
     roofline(p);
     nwc_plan(p);   /* the arena: temporaries, and on the GPU the inputs too (plan.c) */
