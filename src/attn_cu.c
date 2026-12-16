@@ -55,6 +55,8 @@ typedef struct {
     int f8b, KCv, KBv;   /* backward v3 with dV and dP in block-scaled e4m3 (NWC_ATTN_FP8_BWD=1; S, dK, dQ bf16): v and dO rows, dO^T tiles */
     int qkb;      /* fp8 forward on rounded keys: Q K^T in bf16 (NWC_ATTN_FP8_SPLIT=pv: only P V block-scaled e4m3; k as bf16 rows) */
     int pvb;      /* fp8 forward on rounded keys: P V in bf16 (NWC_ATTN_FP8_SPLIT=qk: only Q K^T block-scaled e4m3) */
+    int minb;     /* emit_fwd8b: the blocks an SM its registers must allow (NWC_ATTN_MINB) */
+    int pp;       /* emit_fwd8b: the next tile's scores computed before this tile's softmax (NWC_ATTN_PP=1; slower so far), a ring of 4 */
     int pre, NS;  /* forward: k and v rounded to bf16 rows once by k<i>_p into k->part, a ring of NS key tiles by cp.async (emit_fwd2) */
     int fa2;      /* backward with rowsum(dO o) an input (at[7]; emit_bwd2): 1 dq by query blocks, 2 key blocks only, dq added
                      by float atomics, 3 likewise in fixed point (k->part; k<i>_f converts) */
@@ -182,18 +184,25 @@ static void plan(const kern *k, aplan *c)
            NS by cp.async; NWC_ATTN_PRE=0: each block rounds every tile itself) */
         const char *ep = getenv("NWC_ATTN_PRE"), *es = getenv("NWC_ATTN_NS");
         if (!c->res && (!ep || atoi(ep))) {
-            c->pre = 1, c->NW = 8, c->QT = 128;
+            /* (4 warps, a ring of 2 and registers for 4 blocks an SM: 16 warps an SM where 8 warps and a ring of 3 gave 2
+               blocks; winding's 13829^2 d48 b10 4.39 -> 4.23 ms own SASS, 3.92 -> 3.71 ptxas, RTX 5060 Ti) */
+            c->pre = 1, c->NW = 4, c->QT = 64;
             const char *ew = getenv("NWC_ATTN_FP8_NW");
             if (ew) c->NW = atoi(ew), c->QT = 16 * c->NW;
             c->nqt = (c->Sq + c->QT - 1) / c->QT, c->G = 1, c->NG = (int)c->nqt;
             c->KR = 64, c->VB = 80;
             const char *esp = getenv("NWC_ATTN_FP8_SPLIT");
             c->pvb = esp && !strcmp(esp, "qk"), c->qkb = esp && !strcmp(esp, "pv");
-            c->NS = es ? atoi(es) : 3;
+            const char *epp = getenv("NWC_ATTN_PP");
+            c->pp = !c->qkb && !c->pvb && epp && atoi(epp);   /* (opt-in: 13829^2 d48 b10 3.92 -> 5.03 ms ptxas, 4.49 -> 6.53 own, RTX 5060 Ti) */
+            c->NS = es ? atoi(es) : c->pp ? 4 : c->NW == 4 ? 2 : 3;
             for (;; c->NS--) {
                 c->smem = f8_qbytes(c) + (size_t)c->NS * f8_slot(c);
                 if (c->smem <= (size_t)nwc_gpu_smem() || c->NS == 2) break;
             }
+            if (c->NS < 3) c->pp = 0;
+            const char *emb = getenv("NWC_ATTN_MINB");
+            c->minb = emb ? atoi(emb) : c->NW == 4 && c->NS == 2 && !c->pp ? 4 : 1;
         }
     }
     else if (!c->bwd) {
@@ -1266,6 +1275,24 @@ static void fwd8_prep(sbuf *b, const jprog *p, int ki, const aplan *c)
    of QT queries rounds its q into shared memory, then walks the key tiles through a ring of NS records filled by cp.async
    NS - 1 tiles ahead: S = q k^T (block-scaled m16n8k32), the online softmax (the scale in the exponent's FMA), P x 256 to
    e4m3, o += P v */
+/* emit_fwd8b: S = q k^T of the 64-key tile whose k rows are at shared address ka (scales ksc) into the accumulators <s>n_e
+   (declared here, zeroed) */
+static void f8_qk(sbuf *b, const aplan *c, const char *s, const char *ka, const char *ksc)
+{
+    const int KC = c->KC, KB = c->KB;
+    for (int n = 0; n < 8; n++) sb(b, "        float %s%d_0 = 0.f, %s%d_1 = 0.f, %s%d_2 = 0.f, %s%d_3 = 0.f;\n", s, n, s, n, s, n, s, n);
+    for (int kc = 0; kc < KC; kc++)
+        for (int n = 0; n < 8; n += 2) {
+            sb(b, "        { uint32_t b0, b1 = 0u, b2, b3 = 0u;\n");
+            sb(b, "          const uint32_t kb0 = %s[(%d + g) * %d + %d], kb1 = %s[(%d + g) * %d + %d];\n", ksc, n * 8, KC, kc, ksc, n * 8 + 8, KC, kc);
+            if (c->half && kc == KC - 1)
+                sb(b, "          FA_LDM2(b0, b2, %s + (uint32_t)((%d + (l & 7) + (l >> 3 & 1) * 8) * %d + %d));\n", ka, n * 8, KB, kc * 32);
+            else
+                sb(b, "          FA_LDM4(b0, b1, b2, b3, %s + (uint32_t)((%d + (l & 7) + (l >> 4) * 8) * %d + %d + (l >> 3 & 1) * 16));\n", ka, n * 8, KB, kc * 32);
+            sb(b, "          FMXS(%s%d_0, %s%d_1, %s%d_2, %s%d_3, qf%d_0, qf%d_1, qf%d_2, qf%d_3, b0, b1, sa%d, kb0);\n", s, n, s, n, s, n, s, n, kc, kc, kc, kc, kc);
+            sb(b, "          FMXS(%s%d_0, %s%d_1, %s%d_2, %s%d_3, qf%d_0, qf%d_1, qf%d_2, qf%d_3, b2, b3, sa%d, kb1); }\n", s, n + 1, s, n + 1, s, n + 1, s, n + 1, kc, kc, kc, kc, kc);
+        }
+}
 static void emit_fwd8b(sbuf *b, const jprog *p, int ki, const aplan *c)
 {
     const kern *k = &p->k[ki];
@@ -1275,7 +1302,19 @@ static void emit_fwd8b(sbuf *b, const jprog *p, int ki, const aplan *c)
     size_t gk, gv, gvs, sk, sv, svs;
     const size_t RB = f8_rec(c, 0, &gk, &gv, &gvs), SB = f8_rec(c, 1, &sk, &sv, &svs), QB = f8_qbytes(c);
     b3_scale_fn(b);   /* (FA_CP) */
+    {   /* (NWC_ATTN_DBG, timing probes only, wrong results: 1 ex2 an FMA, 2 the e4m3 pack integer shifts, 4 no QK mma, 8 no PV mma) */
+        const int dg = getenv("NWC_ATTN_DBG") ? atoi(getenv("NWC_ATTN_DBG")) : 0;
+        sb(b, "#undef FX2\n#undef FE4\n#undef FE4X\n#undef FMXS\n#undef FMXP\n");
+        sb(b, dg & 1 ? "#define FX2(x) fmaf((x), 0.03125f, 1.f)\n" : "#define FX2(x) fa_ex2(x)\n");
+        sb(b, dg & 2 ? "#define FE4(a, b_) ((nwc_bits(a) >> 24) | (nwc_bits(b_) >> 24 << 8))\n" : "#define FE4(a, b_) fa_e4(a, b_)\n");
+        sb(b, dg & 2 ? "#define FE4X(a, b_, c_, d_) (FE4(a, b_) | FE4(c_, d_) << 16)\n" : "#define FE4X(a, b_, c_, d_) (fa_e4(a, b_) | fa_e4(c_, d_) << 16)\n");
+        sb(b, dg & 4 ? "#define FMXS(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sa, sb) (d0 += nwc_float(b0 & 0x3f), d1 += nwc_float(b1 & 0x3f))\n" : "#define FMXS FA_MX8\n");
+        if (dg & 16) sb(b, "#undef FA_CP\n#define FA_CP(d, s) ((void)(d), (void)(s))\n");   /* (16: no key tile copies) */
+        sb(b, dg & 8 ? "#define FMXP(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sa, sb) (d0 += nwc_float(a0 & 0x3f), d1 += nwc_float(b1 & 0x3f))\n" : "#define FMXP FA_MX8\n");
+    }
+    hdr_minb = c->minb > 1 ? c->minb : 1;
     header(b, p, ki, NT);
+    hdr_minb = 1;
     sb(b, "    const int64_t v0 = blockIdx.x / %lldll, i0 = blockIdx.x %% %lldll * %d;\n", (long long)c->nqt, (long long)c->nqt, c->QT);
     sb(b, "    uint8_t *const qs = (uint8_t *)fa_sm, *const qsc = qs + %zu;\n", r16((size_t)c->QT * KB));
     sb(b, "    const uint32_t qa = (uint32_t)__cvta_generic_to_shared(qs), rb_ = qa + %zuu;\n", QB);
@@ -1318,29 +1357,34 @@ static void emit_fwd8b(sbuf *b, const jprog *p, int ki, const aplan *c)
     }
     zero_acc(b, "o", NO, 4);
     sb(b, "    float m0 = -1e30f, m1 = -1e30f, l0 = 0.f, l1 = 0.f;\n    int sl_ = 0;\n");
+    if (c->pp) {   /* (tile jlo's scores before the loop) */
+        sb(b, "    asm volatile(\"cp.async.wait_group %d;\" ::: \"memory\");\n    __syncthreads();\n", NS - 2);
+        sb(b, "    float s0_0 = 0.f");
+        for (int n = 0; n < 8; n++)
+            for (int e = 0; e < 4; e++)
+                if (n || e) sb(b, ", s%d_%d = 0.f", n, e);
+        sb(b, ";\n    if (jlo < jhi) {\n        const uint32_t ka = rb_;\n        const uint8_t *const ksc = qs + %zu;\n", QB + sk);
+        f8_qk(b, c, "t", "ka", "ksc");
+        for (int n = 0; n < 8; n++) sb(b, "        s%d_0 = t%d_0, s%d_1 = t%d_1, s%d_2 = t%d_2, s%d_3 = t%d_3;\n", n, n, n, n, n, n, n, n);
+        sb(b, "    }\n");
+    }
     sb(b, "    for (int64_t j0 = jlo; j0 < jhi; j0 += 64) {\n");
-    sb(b, "        asm volatile(\"cp.async.wait_group %d;\" ::: \"memory\");\n        __syncthreads();\n", NS - 2);
+    sb(b, "        asm volatile(\"cp.async.wait_group %d;\" ::: \"memory\");\n        __syncthreads();\n", c->pp ? NS - 3 : NS - 2);
     sb(b, "        { const int64_t jn = j0 + %d; int sn = sl_ + %d; if (sn >= %d) sn -= %d; if (jn < jhi) FA_ISSUE(sn, jn); }\n", 64 * (NS - 1), NS - 1, NS, NS);
     sb(b, "        asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n");
+    if (c->pp) {   /* (this tile's v; the next tile's scores now, their mma overlapping this tile's softmax) */
+        sb(b, "        const uint32_t va = rb_ + (uint32_t)sl_ * %zuu + %zuu;\n        const uint8_t *const vsc = qs + %zu + (size_t)sl_ * %zu;\n", SB, sv, QB + svs, SB);
+        sb(b, "        if (++sl_ == %d) sl_ = 0;\n", NS);
+        sb(b, "        const uint32_t ka = rb_ + (uint32_t)sl_ * %zuu;\n        const uint8_t *const ksc = qs + %zu + (size_t)sl_ * %zu;\n", SB, QB + sk, SB);
+        f8_qk(b, c, "t", "ka", "ksc");   /* (past the last tile: a slot's stale or zero bytes, never used) */
+    } else {
     sb(b, "        const uint32_t ka = rb_ + (uint32_t)sl_ * %zuu, va = ka + %zuu;\n", SB, sv);
     sb(b, "        const uint8_t *const ksc = qs + %zu + (size_t)sl_ * %zu, *const vsc = qs + %zu + (size_t)sl_ * %zu;\n        (void)vsc;\n        if (++sl_ == %d) sl_ = 0;\n", QB + sk, SB,
        QB + svs, SB, NS);
     if (c->qkb) {
         sb(b, "        (void)ksc;\n");
         s_tile(b, "s", "qf", "ka", c->KS, c->Dp);
-    } else {
-    for (int n = 0; n < 8; n++) sb(b, "        float s%d_0 = 0.f, s%d_1 = 0.f, s%d_2 = 0.f, s%d_3 = 0.f;\n", n, n, n, n);
-    for (int kc = 0; kc < KC; kc++)
-        for (int n = 0; n < 8; n += 2) {
-            sb(b, "        { uint32_t b0, b1 = 0u, b2, b3 = 0u;\n");
-            sb(b, "          const uint32_t kb0 = ksc[(%d + g) * %d + %d], kb1 = ksc[(%d + g) * %d + %d];\n", n * 8, KC, kc, n * 8 + 8, KC, kc);
-            if (c->half && kc == KC - 1)
-                sb(b, "          FA_LDM2(b0, b2, ka + (uint32_t)((%d + (l & 7) + (l >> 3 & 1) * 8) * %d + %d));\n", n * 8, KB, kc * 32);
-            else
-                sb(b, "          FA_LDM4(b0, b1, b2, b3, ka + (uint32_t)((%d + (l & 7) + (l >> 4) * 8) * %d + %d + (l >> 3 & 1) * 16));\n", n * 8, KB, kc * 32);
-            sb(b, "          FA_MX8(s%d_0, s%d_1, s%d_2, s%d_3, qf%d_0, qf%d_1, qf%d_2, qf%d_3, b0, b1, sa%d, kb0);\n", n, n, n, n, kc, kc, kc, kc, kc);
-            sb(b, "          FA_MX8(s%d_0, s%d_1, s%d_2, s%d_3, qf%d_0, qf%d_1, qf%d_2, qf%d_3, b2, b3, sa%d, kb1); }\n", n + 1, n + 1, n + 1, n + 1, kc, kc, kc, kc, kc);
-        }
+    } else f8_qk(b, c, "s", "ka", "ksc");
     }
     const int fast = !c->causal && !c->win && k->at[3] < 0;
     if (fast) sb(b, "        if (j0 + 64 > %lldll) {\n", (long long)c->Sk);
@@ -1366,33 +1410,38 @@ static void emit_fwd8b(sbuf *b, const jprog *p, int ki, const aplan *c)
     sb(b, "        x0 = fmaxf(m0, x0), x1 = fmaxf(m1, x1);\n");
     /* (P x 256 to e4m3, scale 2^-8: the 8 folded into the exponent, z - 8) */
     sb(b, "        const float z0 = x0 > -1e29f ? x0 * %af : 0.f, z1 = x1 > -1e29f ? x1 * %af : 0.f;\n", sc2, sc2);
-    sb(b, "        const float c0 = fa_ex2(fmaf(m0, %af, -z0)), c1 = fa_ex2(fmaf(m1, %af, -z1)), y0 = z0 - %d.f, y1 = z1 - %d.f;\n", sc2, sc2, c->pvb ? 0 : 8, c->pvb ? 0 : 8);
+    sb(b, "        const float c0 = x0 == m0 ? 1.f : FX2(fmaf(m0, %af, -z0)), c1 = x1 == m1 ? 1.f : FX2(fmaf(m1, %af, -z1)), y0 = z0 - %d.f, y1 = z1 - %d.f;\n", sc2, sc2, c->pvb ? 0 : 8, c->pvb ? 0 : 8);
+    sb(b, "        const int rs_ = __any_sync(0xffffffffu, x0 != m0 || x1 != m1);\n");   /* (no max of the warp moved: no rescale) */
     sb(b, "        m0 = x0, m1 = x1, l0 *= c0, l1 *= c1;\n");
     for (int n = 0; n < 8; n++) {
-        sb(b, "        s%d_0 = fa_ex2(fmaf(s%d_0, %af, -y0)), s%d_1 = fa_ex2(fmaf(s%d_1, %af, -y0)), s%d_2 = fa_ex2(fmaf(s%d_2, %af, -y1)), s%d_3 = fa_ex2(fmaf(s%d_3, %af, -y1));\n",
+        sb(b, "        s%d_0 = FX2(fmaf(s%d_0, %af, -y0)), s%d_1 = FX2(fmaf(s%d_1, %af, -y0)), s%d_2 = FX2(fmaf(s%d_2, %af, -y1)), s%d_3 = FX2(fmaf(s%d_3, %af, -y1));\n",
            n, n, sc2, n, n, sc2, n, n, sc2, n, n, sc2);
         sb(b, "        l0 += s%d_0 + s%d_1, l1 += s%d_2 + s%d_3;\n", n, n, n, n);
     }
+    sb(b, "        if (rs_) {\n");
     for (int n = 0; n < NO; n++) sb(b, "        o%d_0 *= c0, o%d_1 *= c0, o%d_2 *= c1, o%d_3 *= c1;\n", n, n, n, n);
+    sb(b, "        }\n");
     if (c->pvb) {
         s_to_a(b, "s", "pa");
         pv_tile(b, "o", "pa", "va", c->VS, NO);
     }
     for (int kk = 0; kk < 2 && !c->pvb; kk++) {
         const int a = 4 * kk;
-        sb(b, "        { const uint32_t pa0 = fa_e4(s%d_0, s%d_1) | fa_e4(s%d_0, s%d_1) << 16;\n", a, a, a + 1, a + 1);
-        sb(b, "          const uint32_t pa1 = fa_e4(s%d_2, s%d_3) | fa_e4(s%d_2, s%d_3) << 16;\n", a, a, a + 1, a + 1);
-        sb(b, "          const uint32_t pa2 = fa_e4(s%d_0, s%d_1) | fa_e4(s%d_0, s%d_1) << 16;\n", a + 2, a + 2, a + 3, a + 3);
-        sb(b, "          const uint32_t pa3 = fa_e4(s%d_2, s%d_3) | fa_e4(s%d_2, s%d_3) << 16;\n", a + 2, a + 2, a + 3, a + 3);
+        sb(b, "        { const uint32_t pa0 = FE4X(s%d_0, s%d_1, s%d_0, s%d_1);\n", a, a, a + 1, a + 1);
+        sb(b, "          const uint32_t pa1 = FE4X(s%d_2, s%d_3, s%d_2, s%d_3);\n", a, a, a + 1, a + 1);
+        sb(b, "          const uint32_t pa2 = FE4X(s%d_0, s%d_1, s%d_0, s%d_1);\n", a + 2, a + 2, a + 3, a + 3);
+        sb(b, "          const uint32_t pa3 = FE4X(s%d_2, s%d_3, s%d_2, s%d_3);\n", a + 2, a + 2, a + 3, a + 3);
         for (int n = 0; n < NO; n += 2) {
             sb(b, "          { uint32_t b0, b1, b2, b3;\n");
             sb(b, "            const uint32_t vb0 = vsc[(%d + g) * 2 + %d], vb1 = vsc[(%d + g) * 2 + %d];\n", n * 8, kk, n * 8 + 8, kk);
             sb(b, "            FA_LDM4(b0, b1, b2, b3, va + (uint32_t)((%d + (l & 7) + (l >> 4) * 8) * %d + %d + (l >> 3 & 1) * 16));\n", n * 8, c->VB, kk * 32);
-            sb(b, "            FA_MX8(o%d_0, o%d_1, o%d_2, o%d_3, pa0, pa1, pa2, pa3, b0, b1, 119u, vb0);\n", n, n, n, n);
-            sb(b, "            FA_MX8(o%d_0, o%d_1, o%d_2, o%d_3, pa0, pa1, pa2, pa3, b2, b3, 119u, vb1); }\n", n + 1, n + 1, n + 1, n + 1);
+            sb(b, "            FMXP(o%d_0, o%d_1, o%d_2, o%d_3, pa0, pa1, pa2, pa3, b0, b1, 119u, vb0);\n", n, n, n, n);
+            sb(b, "            FMXP(o%d_0, o%d_1, o%d_2, o%d_3, pa0, pa1, pa2, pa3, b2, b3, 119u, vb1); }\n", n + 1, n + 1, n + 1, n + 1);
         }
         sb(b, "        }\n");
     }
+    if (c->pp)
+        for (int n = 0; n < 8; n++) sb(b, "        s%d_0 = t%d_0, s%d_1 = t%d_1, s%d_2 = t%d_2, s%d_3 = t%d_3;\n", n, n, n, n, n, n, n, n);
     sb(b, "    }\n#undef FA_ISSUE\n    asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n");
     /* (l summed the scaled P: x 256) */
     sb(b, "    l0 += __shfl_xor_sync(0xffffffffu, l0, 1), l1 += __shfl_xor_sync(0xffffffffu, l1, 1);\n");
@@ -1974,8 +2023,8 @@ static void attn_prep(sbuf *b, const jprog *p, int ki, const aplan *c, const b3l
     /* (the maxima over the warp: fmaxf drops a NaN, the flag keeps it; the row's sum of squares in a fixed order) */
     sb(b, "        for (int o_ = 16; o_; o_ >>= 1) mk = fmaxf(mk, __shfl_xor_sync(0xffffffffu, mk, o_)), mv += __shfl_xor_sync(0xffffffffu, mv, o_), "
           "nan_ |= __shfl_xor_sync(0xffffffffu, nan_, o_);\n");
-    sb(b, "        if (in_ && ln == 0) mxs[threadIdx.x >> 5][0] = (unsigned)v0, mxs[threadIdx.x >> 5][1] = nan_ ? 0x7fc00000u : __float_as_uint(mk), "
-          "mxs[threadIdx.x >> 5][2] = mv != mv ? 0x7fc00000u : __float_as_uint(mv);\n    }\n");
+    sb(b, "        if (in_ && ln == 0) mxs[threadIdx.x >> 5][0] = (unsigned)v0, mxs[threadIdx.x >> 5][1] = nan_ ? 0x7fc00000u : nwc_bits(mk), "
+          "mxs[threadIdx.x >> 5][2] = mv != mv ? 0x7fc00000u : nwc_bits(mv);\n    }\n");
     long long e0 = n;
     if (c->f8b) e0 = b3_tsec(b, k, k->at[6], "v1", "v4", c->Sq, c->Dv, c->Dvp, L->Sqp, 64, 1, L->ogt, L->ogts, e0);
     if (c->f8k) {
@@ -2004,7 +2053,7 @@ static void attn_fin3(sbuf *b, const jprog *p, int ki, const aplan *c, const b3l
     sb(b, "    const unsigned char *const P_ = (const unsigned char *)b%d;\n", k->part - 1);
     sb(b, "    const float *const rw = (const float *)(P_ + %zu) + v0 * %lldll + v1 / 64 * 192 + v1 %% 64;\n", L->orl, (long long)(3 * L->Sqp));
     sb(b, "    const unsigned *const mx = (const unsigned *)(P_ + %zu) + 2 * v0;\n", L->omx);
-    sb(b, "    const float mk = __uint_as_float(mx[0]), mv = sqrtf(__uint_as_float(mx[1])), sc = %af;\n", 1 / sqrt((double)c->D));
+    sb(b, "    const float mk = nwc_float(mx[0]), mv = sqrtf(nwc_float(mx[1])), sc = %af;\n", 1 / sqrt((double)c->D));
     sb(b, "    const float bd_ = fa_dqb(rw[128], rw[64], mk, mv, sc), s = fa_dqs(rw[128], rw[64], mk, mv, sc, %af);\n", b3_lim(c) / 1024);
     sb(b, "    const int bad = ((const unsigned *)(P_ + %zu))[v0 * %lldll + v1] || !(bd_ < 3.4e38f);\n", L->ofl, (long long)c->Sq);
     sb(b, "    b%d[v0 * %lldll + v1 * %lldll + d] = bad ? __int_as_float(0x7fc00000) : s > 0.f ? (float)(long long)((const unsigned long long *)(P_ + %zu))[e] / s : 0.f;\n}\n",
@@ -2105,7 +2154,7 @@ static void emit_bwd3(sbuf *b, const jprog *p, int ki, const aplan *c)
        L.ok, (long long)L.Skp, c->Dp, L.ov, (long long)L.Skp, c->Dvp);
     sb(b, "    const float *const rg = (const float *)(P_ + %zu) + v0 * %lldll;\n", L.orl, (long long)(3 * L.Sqp));
     sb(b, "    const unsigned *const mx = (const unsigned *)(P_ + %zu) + 2 * v0;\n", L.omx);
-    sb(b, "    const float mk = __uint_as_float(mx[0]), mv = sqrtf(__uint_as_float(mx[1]));\n");
+    sb(b, "    const float mk = nwc_float(mx[0]), mv = sqrtf(nwc_float(mx[1]));\n");
     sb(b, "    unsigned long long *const dq64 = (unsigned long long *)(P_ + %zu) + v0 * %lldll;\n    unsigned *const flg = (unsigned *)(P_ + %zu) + v0 * %lldll;\n", L.odq,
        (long long)(c->Sq * c->D), L.ofl, (long long)c->Sq);
     /* k and v, once */

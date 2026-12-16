@@ -162,6 +162,14 @@ static int test_attn_fused(void)
             setenv("NWC_ATTN_FP8_RES", "0", 1);   /* (a key tile at a time) */
             run(c, BK_GPU, 1, o);
             bad |= cmp("gpu fp8 tile", c, ref, o, 0.2);
+            {   /* (the next tile's scores before this one's softmax, or after: the same arithmetic, the same bits) */
+                float *o2 = malloc(sizeof(float) * (size_t)size_of(c));
+                setenv("NWC_ATTN_PP", "1", 1);
+                const int64_t n = run(c, BK_GPU, 1, o2);
+                unsetenv("NWC_ATTN_PP");
+                if (memcmp(o, o2, sizeof(float) * (size_t)n)) printf("  %-8s gpu fp8 tile pipelined and not differ FAIL\n", c->name), bad = 1;
+                free(o2);
+            }
             unsetenv("NWC_ACT"), unsetenv("NWC_ATTN_FP8"), unsetenv("NWC_ATTN_FP8_RES");
             if (gm[0]) setenv("NWC_GEMM", gm, 1);
             else unsetenv("NWC_GEMM");
