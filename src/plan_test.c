@@ -174,17 +174,20 @@ static int test_plan_auto(void)
     const nt_mem_info m0 = nt_mem_last();
     int bad = 0;
     nt_set_vram(-1);   /* (none set from here: the automatic budget) */
-    static const char *const name[3] = {"device", "forced low", "under params"};
-    for (int md = 0; md < 3; md++) {
+    static const char *const name[4] = {"device", "forced low", "under params", "set above"};
+    for (int md = 0; md < 4; md++) {
         int64_t want = -1;   /* the budget expected (-1: the device's free memory less the reserve, not known here) */
-        if (md == 1 && bk != BK_GPU) continue;
-        if (md == 1) {   /* the free memory the plan sees set so the budget is `want` (another job holding the rest) */
+        if ((md == 1 || md == 3) && bk != BK_GPU) continue;
+        /* the free memory the plan sees set so the budget is `want` (another job holding the rest); 3: and a budget set above
+           that, cut to it (plan.c nwc_vram_budget: modules loaded after the arena need room) */
+        if (md == 1 || md == 3) {
             want = m0.live * reach(0) / 100 + m0.params;
             int64_t dev = 0;   /* (the budget adds the parameters already on the device: plan.c vram_auto) */
             for (nt_node *p = nwc_persist_head(); p; p = p->pnext)
                 if (p->dbuf) dev += (nwc_numel(p) * 4 + 255) & ~(int64_t)255;
             setenv("NWC_VRAM_RESERVE", "0", 1);
             nwc_vram_free_test = want - dev > 0 ? want - dev : 0;
+            nt_set_vram(md == 3 ? (int64_t)1 << 40 : -1);
         } else if (md) nt_set_vram(want = m0.params / 2);   /* (a set budget: the automatic one counts the parameters on the device) */
         if (!md && bk == BK_CPU) want = 0;   /* (the CPU has none) */
         nwc_jit_reset();
@@ -195,7 +198,7 @@ static int test_plan_auto(void)
         printf("  %-12s budget %.2f MB: arena %.2f MB, %d recomputed, %d offloaded; max rel diff %.1e\n", name[md], m.budget / 1e6, m.arena / 1e6,
                m.recompute, m.offload, e);
         bad |= e > 1e-5 || (want >= 0 && llabs(m.budget - want) > 4096);
-        if (md == 1) bad |= m.arena > m.budget - m.params || !(m.recompute + m.offload);
+        if (md == 1 || md == 3) bad |= m.arena > m.budget - m.params || !(m.recompute + m.offload);
         else bad |= m.recompute + m.offload != 0;   /* (the device has room for this small step; under the parameters: nothing to gain) */
         if (!md && bk == BK_GPU) {
             size_t fr = 0, tot = 0;
