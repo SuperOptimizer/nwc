@@ -1018,6 +1018,10 @@ static void tune(jprog *p, void **scratch)
         {
             const int64_t f[] = {kp, k->gm, k->gn, k->gk, k->gb, ao, bo, k->dfma};
             for (size_t j = 0; j < sizeof f / sizeof *f; j++) geom = (geom ^ (uint64_t)f[j]) * 1099511628211ull;
+            /* (a block-scaled GEMM's operand formats too: its candidates and speeds are not the bf16 GEMM's of the shape, whose
+               shipped pick (128 x 64) it took - the ink ViT's e4m3 fc1 2.86 ms against 1.61 at its own 128 x 256, vast job 656.
+               A bf16 GEMM's key as before) */
+            if (k->gmx) geom = ((geom ^ (uint64_t)(0x100 + k->gmx)) * 1099511628211ull ^ (uint64_t)(k->gfa * 16 + k->gfb)) * 1099511628211ull;
         }
         const int *sv = picks_find('g', geom);
         int sc = -1;
