@@ -3528,6 +3528,47 @@ static void gemm_store_pair(sbuf *b, const kern *k, const char *stor, const char
     sb(b, stor, k->out, k->gout, "zv");
     sb(b, "        }\n    }\n");
 }
+/* a paired GEMM's output stored MX e4m3 (lower.c gemm_mx_store: fc1's SwiGLU product, read only as the A of block-scaled
+   GEMMs - fc2 - which then read its codes as they lie, emit.c gemm_qd): the epilogue's values go to a [BM][BN / 2] f32 tile in
+   the ring's shared memory (its stages drained), each rounded to bf16 first (the bits the bf16 store and fc2's pre-pass gave;
+   NWC_GEMM_MXST_BF=0: not), then 8 lanes a block of 32 columns: their maximum, the block's scale, 4 codes a lane - one 4-byte
+   store each, the 8 lanes' 32 bytes adjacent - and the scale byte (row-major, a byte a 32, after the codes) */
+static int gemm_mxst(const kern *k) { return k->gpair && k->p.prog && (int)k->p.prog->slot[k->out].dt == ST_MX8; }
+static int gemm_mxst_zw(const gcfg *c) { return c->bn / 2 + 4; }   /* (the tile's row: padded a float4) */
+static int gemm_mxst_fits(const kern *k, const gcfg *c)
+{
+    return c->split == 1 && (c->bn / 2) % 32 == 0 && gemm_mqok(k, c) && (int64_t)c->bm * gemm_mxst_zw(c) * 4 <= (int64_t)gemm_qs_n(k, c, gemm_qs(k, c));
+}
+static void gemm_mxst_pair(sbuf *b, const kern *k, const gcfg *c, const char *e1, const char *e2, const char *v, const char *vb)
+{
+    static int bfe = -1;
+    if (bfe < 0) bfe = !(getenv("NWC_GEMM_MXST_BF") && !strcmp(getenv("NWC_GEMM_MXST_BF"), "0"));
+    sb(b, "    {\n        const int64_t v1 = %s, v2 = (%s) / 2;\n", e1, e2);
+    sb(b, "        if (v1 < %lldll && v2 < %lldll) {\n            float zv;\n            {\n", (long long)k->gm, (long long)k->gpair);
+    char *ot = gpair_text(k, k->oex, 16);
+    sb(b, "                const float ev = %s, ev2 = %s;\n%s                zv = t%d;\n            }\n", v, vb, ot, k->oex);
+    free(ot);
+    sb(b, "            zt[(int)(v1 - m0) * %d + (int)(v2 - n0 / 2)] = %s;\n        }\n    }\n", gemm_mxst_zw(c), bfe ? "nwc_float((uint32_t)nwc_stbf(zv) << 16)" : "zv");
+}
+static void gemm_mxst_flush(sbuf *b, const kern *k, const gcfg *c, int nthr)
+{
+    const int ZW = gemm_mxst_zw(c), NB = c->bn / 64, H = (int)k->gpair;
+    const long long so = (long long)nwc_slot_so(&k->p.prog->slot[k->out]);
+    sb(b, "    __syncthreads();\n");
+    sb(b, "    for (int e = threadIdx.x; e < %d; e += %d) {\n", c->bm * NB * 8, nthr);
+    sb(b, "        const int sub = e & 7, cb = (e >> 3) %% %d, r = (e >> 3) / %d;\n", NB, NB);
+    sb(b, "        const int64_t v1 = m0 + r, v2 = n0 / 2 + cb * 32;\n");
+    sb(b, "        const float4 x = *(const float4 *)&zt[r * %d + cb * 32 + sub * 4];\n", ZW);
+    sb(b, "        float x0 = nwc_mx_ftz(x.x), x1 = nwc_mx_ftz(x.y), x2 = nwc_mx_ftz(x.z), x3 = nwc_mx_ftz(x.w);\n");
+    sb(b, "        uint32_t am = max(max(nwc_bits(x0) & 0x7fffffffu, nwc_bits(x1) & 0x7fffffffu), max(nwc_bits(x2) & 0x7fffffffu, nwc_bits(x3) & 0x7fffffffu));\n");
+    sb(b, "        am = max(am, __shfl_xor_sync(0xffffffffu, am, 1)); am = max(am, __shfl_xor_sync(0xffffffffu, am, 2)); am = max(am, __shfl_xor_sync(0xffffffffu, am, 4));\n");
+    sb(b, "        const int qe = nwc_mx_e(am, 0);\n        const float qm = nwc_float((uint32_t)(127 - qe) << 23);\n");
+    sb(b, "        x0 *= qm, x1 *= qm, x2 *= qm, x3 *= qm;\n");
+    sb(b, "        if (v1 < %lldll && v2 < %dll) {\n", (long long)k->gm, H);
+    emit_sub(b, k, k->gout, 12);
+    sb(b, "            *(uint32_t *)(b%d + t%d + sub * 4) = nwc_enc_e4m3(x0) | nwc_enc_e4m3(x1) << 8 | nwc_enc_e4m3(x2) << 16 | nwc_enc_e4m3(x3) << 24;\n", k->out, k->gout);
+    sb(b, "            if (!sub) b%d[%lldll + t%d / 32] = (uint8_t)(qe + 127);\n        }\n    }\n", k->out, so, k->gout);
+}
 /* an operand read straight from its slot (tc5_direct): element (v0, row, k) at c0 + bs v0 + ld row + k of slot s, f32 or bf16
    (t5dir, declared before emit_cu_gemm_pre) */
 /* e as a sum of integer multiples of variables 0..3 and a constant (co[v], *c); 0 if it is not one */
@@ -3976,6 +4017,11 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     if (gemm_mqok(k, c)) {   /* (the operand orders in its text: candidates differing only there one kernel each, as the tuner builds them) */
         sb(b, "    /* ord %d %d */\n", c->aord, c->bord);
         emit_gemm_mxq(b, p, k, c, NW, MT, NTL);
+        const int mxst = gemm_mxst(k);
+        if (mxst) {   /* (the ring's stages drained: the tile of the stored values in its place) */
+            if (!gemm_mxst_fits(k, c)) nwc_fail("GEMM kernel %d: an MX-stored paired output under a schedule without its tile (%d x %d)", ki, c->bm, c->bn);
+            sb(b, "    asm volatile(\"cp.async.wait_all;\" ::: \"memory\");\n    __syncthreads();\n    float *const zt = (float *)qsm;\n");
+        }
         for (int i = 0; i < MT; i++)
             for (int j = 0; j < NTL; j++)
                 for (int q = 0; q < 4; q++) {
@@ -3985,7 +4031,10 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                     if (k->gpair) {   /* (q, q + 1: columns 2 t, 2 t + 1) */
                         char vb[24];
                         snprintf(vb, sizeof vb, "d%d_%d_%d", i, j, q + 1);
-                        if (!(q & 1)) gemm_store_pair(b, k, stor, e1, e2, v, vb);
+                        if (!(q & 1)) {
+                            if (mxst) gemm_mxst_pair(b, k, c, e1, e2, v, vb);
+                            else gemm_store_pair(b, k, stor, e1, e2, v, vb);
+                        }
                     } else if (k->rs) rs_add(e1, e2, v);
                     else if (st2) {
                         char vb[24];
@@ -3994,6 +4043,7 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                     }
                 else gemm_store(b, k, c, stor, e1, e2, v, dsplit);
                 }
+        if (mxst) gemm_mxst_flush(b, k, c, 32 * NW);
         if (k->rs) {
             char cid[48];
             snprintf(cid, sizeof cid, "((w %% %d) * 4 + t)", WX);
@@ -4002,6 +4052,7 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
         sb(b, "}\n");
         return;
     }
+    if (gemm_mxst(k)) nwc_fail("GEMM kernel %d: an MX-stored paired output off the block-scaled ring (%d x %d prec %d part %d mqok %d)", ki, c->bm, c->bn, (int)c->prec, k->part, gemm_mqok(k, c));
     ldop la, lb;
     ld_init(&la, k, k->ga, BM, BK, c->aord, 32 * NW, 1, "v1", "m0", k->gm, "a");
     ld_init(&lb, k, k->gbx, BN, BK, c->bord, 32 * NW, 2, "v2", "n0", k->gn, "b");
@@ -4302,6 +4353,17 @@ static int gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int ma
 int nwc_gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int max)
 {
     int n = gemm_candidates(k, prec, sms, out, max);
+    if (gemm_mxst(k) && k->part) {   /* (an MX-stored paired output: the block-scaled ring's schedules whose shared memory holds its tile;
+                                         lowering sizing the scratch, before the part slot: all of them) */
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            gcfg q = out[i];
+            q.split = 1;
+            if (gemm_mxst_fits(k, &q)) out[m++] = q;
+        }
+        if (!m && prec == GP_BF16) nwc_fail("GEMM %lld x %lld x %lld: an MX-stored paired output and no schedule for it", (long long)k->gm, (long long)k->gn, (long long)k->gk);
+        return m;
+    }
     if (!k->rs) return n;
     int m = 0;
     for (int i = 0; i < n; i++)
