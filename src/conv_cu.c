@@ -798,7 +798,11 @@ static char *hoist_chan(const char *s, const char *cv, const char *px, sbuf *pre
             }
         }
         for (const char *r = rhs; hoist && r < ln + L - 1;) {   /* (each identifier of the right side) */
-            if ((*r | 32) >= 'a' && (*r | 32) <= 'z') {
+            if (*r == '\001') {   /* (a size, emit.c's marker \001<type><hex>\002: a literal; read as an identifier it stopped the hoist) */
+                const char *m = memchr(r, '\002', (size_t)(ln + L - r));
+                if (!m) hoist = 0;
+                r = m ? m + 1 : r + 1;
+            } else if ((*r | 32) >= 'a' && (*r | 32) <= 'z') {
                 const char *b0 = r;
                 while (r < ln + L && (*r == '_' || ((*r | 32) >= 'a' && (*r | 32) <= 'z') || (*r >= '0' && *r <= '9'))) r++;
                 const size_t n = (size_t)(r - b0);

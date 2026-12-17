@@ -303,6 +303,7 @@ size_t nwc_slot_bytes(const jslot *q)
    power of two up to 32 dividing cl, so the writer's blocks cover every channel (40 channels were stored 32) */
 int nwc_slot_bw(const jslot *q)
 {
+    if (!q->cl && ((int)q->dt == ST_MX8 || (int)q->dt == ST_MX4)) return 32;   /* (row-major MX: blocks of 32 along the flat index; gemm_mx_store) */
     if (q->cl <= 32) return (int)q->cl;
     if ((int)q->dt != ST_BF16) return 32;
     int bw = 32;
@@ -3420,6 +3421,44 @@ static void gemm_bf16_store(lw *L, const int *mat, int nr, nt_node *const *roots
     }
 }
 
+/* a paired GEMM's output (find_gpairs: fc1's SwiGLU product) read only as the A operand of block-scaled e4m3 GEMMs (fc2):
+   stored MX e4m3 row-major (a scale byte a 32 of its last axis, after the codes; cl 0) by the paired epilogue itself
+   (emit.c gemm_mxst), which fc2 reads as it lies (emit.c gemm_qd) - not bf16 that fc2's pre-pass read back and rounded again.
+   The same bits (the epilogue rounds to bf16 first). The ViT block's fc1 -> fc2 of mega's ink window, 13829 x 3456.
+   NWC_GEMM_MXST=0: off */
+int nwc_gemm_mxst_last;
+static void gemm_mx_store(lw *L, const int *mat, int nr, nt_node *const *roots)
+{
+    jprog *p = L->p;
+    nwc_gemm_mxst_last = 0;
+    const char *e = getenv("NWC_GEMM_MXST"), *gm = getenv("NWC_GEMM"), *lg = getenv("NWC_GEMM_MXST_LOG");
+    if (p->backend != BK_GPU || !L->gp || (e && !strcmp(e, "0")) || !gm || strcmp(gm, "bf16") || !nwc_gpu_has(GPU_MXMMA) || getenv("NWC_GEMM_MX")) return;
+    for (int i = 0; i < L->g.n; i++) {
+        if (!L->gp[i]) continue;
+        nt_node *t = L->g.list[i];
+        const nt_node *y = L->g.list[L->gp[i] - 1];
+        const int s = L->slot[i], R = t->rank;
+        const int64_t H = t->shape[R - 1];
+        /* (fc1 on the block-scaled ring - its epilogue's tile in the ring's shared memory - its A e4m3, no stochastic rounding) */
+        int ok = s >= 0 && mat[i] && p->slot[s].kind == SB_TEMP && !p->slot[s].cl && (p->slot[s].dt == NT_F32 || (int)p->slot[s].dt == ST_BF16) &&
+                 H % 32 == 0 && y->a[4] > 0 && y->a[5] == NWC_W_E4M3 && (y->a[1] & 15) <= 1 && !y->a[6] && !y->a[0];
+        for (int r = 0; r < nr && ok; r++) ok = roots[r] != t;
+        int nu = 0;
+        for (int j = i + 1; ok && j < L->g.n; j++) {
+            const nt_node *u = L->g.list[j];
+            for (int k = 0; ok && k < u->nin; k++)
+                if (u->in[k] == t)
+                    nu++, ok = k == 0 && u->op == OP_MATMUL && u->dt == NT_F32 && !u->a[0] && !mm_tiny(u) && u->a[4] > 0 && u->a[5] == NWC_W_E4M3 &&
+                               (u->a[1] & 15) <= 1 && !u->a[6];
+        }
+        ok &= nu > 0 && nu == L->g.users[i];
+        if (lg) fprintf(stderr, "nwc gemm mxst: node %d [.. x %lld], GEMM %d: %s (readers %d of %d)\n", i, (long long)H, L->gp[i] - 1, ok ? "stored mx8" : "not", nu, L->g.users[i]);
+        if (!ok) continue;
+        p->slot[s].dt = (nt_dtype)ST_MX8, nwc_gemm_mxst_last++;
+        nwc_remark("lower", 3, p, -1, t, "storage", -1, "(NWC_GEMM_MXST, the default; =0 off)", "stored MX e4m3 by its GEMM's paired epilogue: read only by e4m3 GEMMs' A");
+    }
+}
+
 /* NWC_STORE_BF16: every reader of t decodes its loads by the slot's format (through views not materialised: reshape, permute,
    slice, pad; a materialised view is a map) */
 static int store_reader(const lw *L, const int *mat, const nt_node *t, int depth, int wide)
@@ -4685,7 +4724,8 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     {
         const char *nm = getenv("NWC_NO_MXMMA"), *gm = getenv("NWC_GEMM");
         /* (an e4m3 mma: block-scaled on sm_120a, plain on Ada; none before sm_89) */
-        const int on = backend == BK_GPU && !(nm && strcmp(nm, "0")) && gm && !strcmp(gm, "bf16") && nwc_gpu_has(GPU_F8MMA);
+        const char *sqe = getenv("NWC_SQ");   /* (NWC_SQ=0: none staged, each stored once by a QST kernel) */
+        const int on = backend == BK_GPU && !(nm && strcmp(nm, "0")) && gm && !strcmp(gm, "bf16") && nwc_gpu_has(GPU_F8MMA) && !(sqe && !strcmp(sqe, "0"));
         for (int i = 0; on && i < n; i++) {
             nt_node *t = L.g.list[i];
             if (!is_qst(t) || t->a[3] != 2 || t->rank != 5 || (t->a[0] != NT_FMT_MX8 && t->a[0] != NT_FMT_MX4)) continue;
@@ -4835,6 +4875,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             fprintf(stderr, "\n");
         }
     gemm_bf16_store(&L, mat, nr, roots);
+    gemm_mx_store(&L, mat, nr, roots);
     for (int i = 0; i < n; i++) {
         const int q = L.qsum[i];
         if (q >= 0 && q < i) continue;   /* (a QST and the SUM it computes: built at the first of the two) */
@@ -4871,7 +4912,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
                 k->part = new_slot(p, NT_F32, (int64_t)(nwc_attn_part_bytes(k, nullptr) / 4)) + 1;
                 continue;
             }
-            if (k->kind == K_GEMM && (p->slot[k->out].dt == NT_F32 || (int)p->slot[k->out].dt == ST_BF16)) {   /* split-K's partials (emit.c gemm_finish; a bf16 output rounds there) */
+            if (k->kind == K_GEMM && (p->slot[k->out].dt == NT_F32 || (int)p->slot[k->out].dt == ST_BF16 || (k->gpair && (int)p->slot[k->out].dt == ST_MX8))) {   /* split-K's partials (emit.c gemm_finish; a bf16 output rounds there) */
                 const int64_t n = nwc_gemm_part_floats(p, k);
                 if (n) k->part = new_slot(p, NT_F32, n) + 1;
                 continue;

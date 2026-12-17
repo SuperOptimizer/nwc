@@ -688,3 +688,49 @@ static int test_qst_absorb(void)
     return nd != 0 || nk[0] >= nk[1] || !(ma > 0.1);
 }
 NWC_TEST_F(qst_absorb, NWC_T_PLAIN);   /* (it sets NWC_ACT / NWC_GEMM itself) */
+
+/* a ViT MLP in inference at "* 8.8.8" (lower.c gemm_mx_store): fc1's paired SwiGLU epilogue stores its product MX e4m3 and fc2
+   reads the codes as they lie (emit.c gemm_mxst, gemm_qd), not bf16 rounded again by fc2's pre-pass: the same bits as
+   NWC_GEMM_MXST=0. 300 rows (a partial tile), hidden 96 (a tile's last block of 32 past it) */
+static void mxst_run(float *o, int64_t M, int64_t K, int64_t N, int *nst)
+{
+    nt X = nt_param("x", 2, (int64_t[]){M, K}), W1 = nt_param("w1", 2, (int64_t[]){2 * N, K}), B1 = nt_param("b1", 1, (int64_t[]){2 * N});
+    nt W2 = nt_param("w2", 2, (int64_t[]){K, N}), B2 = nt_param("b2", 1, (int64_t[]){K});
+    nt_init_uniform(X, -1, 1, 1), nt_init_uniform(W1, -0.2, 0.2, 2), nt_init_uniform(W2, -0.2, 0.2, 3), nt_init_uniform(B1, -0.1, 0.1, 4), nt_init_uniform(B2, -0.1, 0.1, 5);
+    nt_step_begin();
+    nt h = nt_add(nt_matmul(X, nt_transpose(W1, 0, 1)), B1);
+    nt a = nt_mul(nt_silu(nt_slice(h, (int64_t[]){0, 0}, (int64_t[]){M, N})), nt_slice(h, (int64_t[]){0, N}, (int64_t[]){M, 2 * N}));
+    nt_out(nt_add(nt_matmul(a, nt_transpose(W2, 0, 1)), B2), o);
+    nt_step_end();
+    *nst = nwc_gemm_mxst_last;
+    nt_free_all();
+}
+static int test_gemm_mxst(void)
+{
+    if (!have_gpu() || !nwc_gpu_has(GPU_MXMMA)) return printf("  no block-scaled mma\n"), NWC_SKIP;
+    enum { M = 300, K = 64, N = 96 };
+    static float o[2][M * K];
+    char sf[] = "/tmp/nwc-mxst-XXXXXX";
+    const int fd = mkstemp(sf);
+    if (fd < 0 || write(fd, "* 8.8.8\n", 8) != 8) return printf("  FAIL: temp file\n"), 1;
+    close(fd);
+    nwc_set_backend(BK_GPU);
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1);
+    int ns[2];
+    for (int r = 0; r < 2; r++) {
+        if (r) setenv("NWC_GEMM_MXST", "0", 1);
+        nwc_jit_reset();
+        mxst_run(o[r], M, K, N, &ns[r]);
+    }
+    nwc_jit_reset();
+    unlink(sf);
+    unsetenv("NWC_GEMM_MXST"), unsetenv("NWC_GEMM"), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1);
+    nwc_set_backend(BK_CPU);
+    int64_t nd = 0;
+    double ma = 0;
+    for (int i = 0; i < M * K; i++) nd += memcmp(&o[0][i], &o[1][i], sizeof(float)) != 0, ma = fmax(ma, fabs(o[0][i]));
+    const int bad = nd || ns[0] != 1 || ns[1] != 0 || !(ma > 0.01);
+    printf("  stored mx8 %d (off: %d); %lld of %d values differ (largest %.3g)%s\n", ns[0], ns[1], (long long)nd, M * K, ma, bad ? " FAIL" : "");
+    return bad;
+}
+NWC_TEST_F(gemm_mxst, NWC_T_HW | NWC_T_PLAIN);   /* (sm_120a: the block-scaled mma; it sets NWC_PREC_SET itself) */
