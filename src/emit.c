@@ -260,14 +260,6 @@ static void lit_f(sbuf *b, double v)
    the text xov_t[i] (per thread) */
 static _Thread_local int xov_c, xov_n[8], fast_on;   /* (fast_on: exp, the sigmoid in fast math: __expf, __fdividef) */
 static _Thread_local const char *xov_t[8];
-/* NWC_SILU_FAST=1 (a probe, a numerics change): every GPU kernel's sigmoid (SiLU's) in fast math, __expf and __fdividef - the
-   exact expf and division were most of the work of a staged GN + SiLU (mega's decoder convs k404 / k391) and of its writers */
-static int silu_fast(const kern *k)
-{
-    static int on = -1;
-    if (on < 0) on = getenv("NWC_SILU_FAST") && !strcmp(getenv("NWC_SILU_FAST"), "1");
-    return on && k->p.prog && k->p.prog->backend == BK_GPU;
-}
 static void stmt(sbuf *b, const kern *k, int e, int ind)
 {
     const xn *x = &k->p.x[e];
@@ -301,7 +293,7 @@ static void stmt(sbuf *b, const kern *k, int e, int ind)
         case U_SQRT: sb(b, "sqrtf(t%d)", x->a); break;
         case U_RECIP: sb(b, "1.0f / t%d", x->a); break;
         case U_RELU: sb(b, "t%d > 0.0f ? t%d : 0.0f", x->a, x->a); break;
-        case U_SIGMOID: sb(b, fast_on || silu_fast(k) ? "__fdividef(1.0f, 1.0f + __expf(-t%d))" : "1.0f / (1.0f + expf(-t%d))", x->a); break;
+        case U_SIGMOID: sb(b, fast_on ? "__fdividef(1.0f, 1.0f + __expf(-t%d))" : "1.0f / (1.0f + expf(-t%d))", x->a); break;
         case U_TANH: sb(b, "tanhf(t%d)", x->a); break;
         case U_ABS: sb(b, "fabsf(t%d)", x->a); break;
         case U_SIN: sb(b, "sinf(t%d)", x->a); break;
