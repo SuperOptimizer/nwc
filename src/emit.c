@@ -3376,12 +3376,18 @@ static void emit_gemm_mxq(sbuf *b, const jprog *p, const kern *k, const gcfg *c,
     sb(b, "    const uint8_t *const qg = (const uint8_t *)(b%d + %lldll);\n", k->part - 1, (long long)gemm_qoff(p, k));
     sb(b, "    extern __shared__ __align__(16) uint8_t qsm[];   /* (%d stages) */\n", QS);
     const int qdo = gemm_qd(k).on;
+    /* NWC_GEMM_DUO=1: two 64-k stages an iteration, one wait and one barrier for both (a 64-k stage's barrier per 2 k32 halves
+       of mma: the hypothesis behind fc1 / fc2 at x2.4 / x3 their floor). The ring loads the pair just freed, QS - 2 stages
+       ahead; an even ring of 4 or more, A through the ring (not a direct A's scales, not the bf16 A rounded in the block) */
+    static int pre = -1;   /* (NWC_GEMM_DUO) */
+    if (pre < 0) pre = getenv("NWC_GEMM_DUO") && !strcmp(getenv("NWC_GEMM_DUO"), "1");
+    const int pr = pre && !qdo && !ra.on && QS >= 4 && QS % 2 == 0;
     if (qdo) {
         sb(b, "    uint32_t");
         for (int j = 0, n = 0; j < BM * nbl; j += 32 * NW, n++) sb(b, "%s qs_%d = 0", n ? "," : "", n);
         sb(b, ";\n    int qpw = -1;\n");
     }
-    for (int s0 = 0; s0 < QS - 1; s0++) {
+    for (int s0 = 0; s0 < QS - 1 - pr; s0++) {
         sb(b, "    {\n        const int64_t kt = kbeg + %d;\n", s0 * qk);
         char st[8];
         snprintf(st, sizeof st, "%d", s0);
@@ -3389,6 +3395,16 @@ static void emit_gemm_mxq(sbuf *b, const jprog *p, const kern *k, const gcfg *c,
         if (qdo) gemm_qdsc(b, k, BM, nbl, 32 * NW, AS, 1, "kt", st), gemm_qdsc(b, k, BM, nbl, 32 * NW, AS, 0, "kt", st);
         sb(b, "    }\n");
     }
+    if (pr) {   /* (stages s, s + 1 at rs, rs + 1; the pair s - 2, s - 1 freed by the barrier loads s + QS - 2, s + QS - 1) */
+        sb(b, "    int rs = 0;\n    for (int64_t k0 = kbeg; k0 < kend; k0 += %d) {\n", 2 * qk);
+        sb(b, "        asm volatile(\"cp.async.wait_group %d;\" ::: \"memory\");\n        __syncthreads();\n", QS - 4);
+        for (int u = 0; u < 2; u++) {
+            sb(b, "        {\n            const int64_t kt = k0 + %d;\n            const int ws = (rs == 0 ? %d : rs - 2) + %d;\n", (QS - 2 + u) * qk, QS - 2, u);
+            sb(b, "            if (kt < kend) {\n");
+            gemm_qtile(b, k, BM, BN, QS, 32 * NW, "kt", "ws");
+            sb(b, "            } else asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n        }\n");
+        }
+    } else {
     sb(b, "    int rs = 0;\n    for (int64_t k0 = kbeg; k0 < kend; k0 += %d) {\n", qk);
     sb(b, "        asm volatile(\"cp.async.wait_group %d;\" ::: \"memory\");\n        __syncthreads();\n", QS - 2);
     sb(b, "        {\n            const int64_t kt = k0 + %d;\n            const int ws = rs == 0 ? %d : rs - 1;\n", (QS - 1) * qk, QS - 1);
@@ -3401,6 +3417,10 @@ static void emit_gemm_mxq(sbuf *b, const jprog *p, const kern *k, const gcfg *c,
     gemm_qtile(b, k, BM, BN, QS, 32 * NW, "kt", "ws");
     if (qdo) gemm_qdsc(b, k, BM, nbl, 32 * NW, AS, 1, "kt", "ws"), sb(b, "            qpw = ws;\n");
     sb(b, "            } else asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n        }\n");
+    }
+    for (int u = 0; u <= pr; u++) {   /* (pr: stage rs, then rs + 1 where k0 + 64 is in the range) */
+    const char *rsx = u ? "(rs + 1)" : "rs";
+    if (u) sb(b, "        if (k0 + %d < kend) {\n", qk);
     if (ra.on) {   /* (A's stage rs rounded into the codes and scales: 8 lanes a row's block of 32, 4 values each) */
         const int ga = k->gfa ? k->gfa : k->gmx;
         sb(b, "        for (int i = threadIdx.x; i < %d; i += %d) {\n", BM * 16, 32 * NW);
@@ -3417,9 +3437,9 @@ static void emit_gemm_mxq(sbuf *b, const jprog *p, const kern *k, const gcfg *c,
         sb(b, "            if (!sub) qsm[%lld + bl * %d + r] = (uint8_t)(qe + 127);\n        }\n        __syncthreads();\n", AS, BM);
         sb(b, "        const uint32_t sa = (uint32_t)__cvta_generic_to_shared(qsm + %lld + (wm + (l & 15)) * %d + (l >> 4) * 16);\n", AC, QR);
     } else
-    sb(b, "        const uint32_t sa = (uint32_t)__cvta_generic_to_shared(qsm + (rs * %d + wm + (l & 15)) * %d + (l >> 4) * 16);\n", BM, QR);
-    sb(b, "        const uint32_t sbb = (uint32_t)__cvta_generic_to_shared(qsm + %lld + (rs * %d + wn + (l & 7) + (l >> 4) * 8) * %d + (l >> 3 & 1) * 16);\n", BQ, BN, QR);
-    sb(b, "        const uint8_t *const qa = qsm + %lld + rs * %d, *const qb = qsm + %lld + rs * %d;\n", AS, ra.on ? 0 : nbl * BM, BS, nbl * BN);
+    sb(b, "        const uint32_t sa = (uint32_t)__cvta_generic_to_shared(qsm + (%s * %d + wm + (l & 15)) * %d + (l >> 4) * 16);\n", rsx, BM, QR);
+    sb(b, "        const uint32_t sbb = (uint32_t)__cvta_generic_to_shared(qsm + %lld + (%s * %d + wn + (l & 7) + (l >> 4) * 8) * %d + (l >> 3 & 1) * 16);\n", BQ, rsx, BN, QR);
+    sb(b, "        const uint8_t *const qa = qsm + %lld + %s * %d, *const qb = qsm + %lld + %s * %d;\n", AS, ra.on ? "rs" : rsx, ra.on ? 0 : nbl * BM, BS, rsx, nbl * BN);
     for (int h = 0; h < 2; h++) {
         sb(b, "        {\n");
         for (int i = 0; i < MT; i++) {
@@ -3452,7 +3472,10 @@ static void emit_gemm_mxq(sbuf *b, const jprog *p, const kern *k, const gcfg *c,
                    i, j, i, j, i, j, i, j, i, i, i, i, j, j, i, j);
         sb(b, "        }\n");
     }
-    sb(b, "        rs = rs == %d ? 0 : rs + 1;\n    }\n", QS - 1);
+    if (u) sb(b, "        }\n");
+    }
+    if (pr) sb(b, "        rs = rs == %d ? 0 : rs + 2;\n    }\n", QS - 2);
+    else sb(b, "        rs = rs == %d ? 0 : rs + 1;\n    }\n", QS - 1);
     if (nv) {   /* (the per-tensor scales, the pre-pass's) */
         sb(b, "    {\n        const float *const gq = (const float *)(qg + %lldll);\n        const float gab = gq[0] * gq[1];\n", (long long)gemm_qgo(k) + 4 * 2 * GQA);
         for (int i = 0; i < MT; i++)
