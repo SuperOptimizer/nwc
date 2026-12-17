@@ -48,6 +48,29 @@ static int chain(int P, int C, int sp)
     return 0;
 }
 
+/* -q P C: an inference chain, silu(gn(conv(silu(gn(conv(X, W0))), W))), C channels, GN(8): under NWC_ACT the second conv's
+   staging rounds the first's normed output (mega's decoder block convs; NWC_SQ=0: a QST kernel stores it once) */
+static int qchain(int P, int C)
+{
+    const int pad[3] = {1, 1, 1};
+    const int64_t xs[5] = {1, C, P, P, P}, ws[5] = {C, C, 3, 3, 3};
+    nt X = nt_param("x", 5, xs), W0 = nt_param("w0", 5, ws), W = nt_param("w", 5, ws), R = nt_param("r", 5, xs);
+    nt_init_uniform(X, -1, 1, 1), nt_init_uniform(W0, -0.1, 0.1, 2), nt_init_uniform(W, -0.1, 0.1, 3);
+    double best = 1e9;
+    for (int it = 0; it < 12; it++) {
+        const double t0 = now();
+        nt_step_begin();
+        nt h = nt_silu(nt_group_norm(nt_conv(X, W0, nullptr, pad, nullptr, 1), 8, nullptr, nullptr, 1e-5));
+        nt_assign(R, nt_silu(nt_group_norm(nt_conv(h, W, nullptr, pad, nullptr, 1), 8, nullptr, nullptr, 1e-5)));
+        nt_step_end();
+        const double t = (now() - t0) * 1e3;
+        if (it >= 2 && t < best) best = t;
+    }
+    printf("qchain P %d C %d: step min %.3f ms\n", P, C, best);
+    nt_free_all();
+    return 0;
+}
+
 /* -d P C: a U-Net decoder step, conv(silu(gn(cat(trilinear 2x up of a C-channel P/2 volume, a C-channel skip)))) to C, the
    loss sum(silu(gn(y)) U), gradients of the weights, the low volume and the skip: the 2C x C kernels (concat in the staging) */
 static int decoder(int P, int C)
@@ -131,6 +154,7 @@ int main(int argc, char **argv)
 {
     if (argc >= 4 && !strcmp(argv[1], "-l")) return lnorm(atoi(argv[2]), atoi(argv[3]));
     if (argc >= 5 && !strcmp(argv[1], "-e")) return down(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
+    if (argc >= 4 && !strcmp(argv[1], "-q")) return qchain(atoi(argv[2]), atoi(argv[3]));
     if (argc >= 4 && !strcmp(argv[1], "-d")) return decoder(atoi(argv[2]), atoi(argv[3]));
     if (argc >= 4 && !strcmp(argv[1], "-g")) return chain(atoi(argv[2]), atoi(argv[3]), argc > 4 ? (argv[4][0] == 's' ? 1 : argv[4][0] == 't' ? 2 : argv[4][0] == 'p' ? 3 : 0) : 0);
     /* -s: the weights 2:4 sparse along the input channels (nt_sparse24; the forward on the sparse mma under NWC_GEMM=bf16);
