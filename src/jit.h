@@ -205,8 +205,9 @@ typedef struct {
 
 /* a GEMM schedule (emit.c): the GPU tile and the instruction it computes with */
 typedef enum { GP_F32, GP_TF32, GP_BF16, GP_TC5 } gprec;   /* GP_TC5: bf16 on tcgen05 (sm_100a / sm_103a) */
-typedef struct { int bm, bn, bk, tm, tn, aord, bord; gprec prec; int split; } gcfg;   /* aord / bord: 1 loads along k first;
-                                                                                         split: k ranges added atomically */
+typedef struct { int bm, bn, bk, tm, tn, aord, bord; gprec prec; int split, qs; } gcfg;   /* aord / bord: 1 loads along k first;
+                                                                                             split: k ranges added atomically; qs: the
+                                                                                             block-scaled ring's stages, 0 its rule */
 
 typedef struct { int slot; int kind; nt_node *target; } jroot;   /* kind 0 out, 1 assign (target the parameter), 2 read */
 
@@ -309,6 +310,7 @@ char *nwc_kc_ids_free(char *src);         /* ... and src freed */
 /* one GEMM kernel under a given schedule, named name (the tuner's candidates) */
 char *nwc_emit_cu_gemm(const jprog *, int ki, const gcfg *, const char *name);
 int nwc_gemm_candidates(const kern *, gprec, int sms, gcfg *out, int max);
+int nwc_gemm_short(const kern *, const gcfg *, int nc, int sms);   /* a short-k GEMM's untuned schedule, -1 none (emit.c) */
 void nwc_gemm_grid(const kern *, const gcfg *, unsigned grid[3], unsigned block[3]);
 int nwc_gemm_ok(const kern *, const gcfg *);
 /* the GPU launch shape of kernel i: block-per-output reduction or thread-per-output */

@@ -3058,8 +3058,24 @@ static int gemm_qs(const kern *k, const gcfg *c)
 {
     const char *e = getenv("NWC_GEMM_QS");
     if (e && atoi(e) >= 2) return atoi(e);
+    if (c->qs >= 2) return c->qs;   /* (a tuned candidate's) */
     const int cap = nwc_gpu_smem() < 99 * 1024 ? nwc_gpu_smem() : 99 * 1024;
     return gemm_qs_n(k, c, 4) <= cap ? 4 : gemm_qs_n(k, c, 3) <= cap || gemm_qd(k).on ? 3 : 2;   /* (a direct A's scales: 3 at least) */
+}
+/* the untuned schedule of a short k loop (8 stages at most, A through the ring): the ring's 128 x 128 tile of 4 warps at 2
+   stages (42 KB: 2 blocks an SM, one's epilogue under the other's loads and mma), where it fills the GPU twice; -1 none.
+   NWC_GEMM_QSK=0: off. The ink ViT's fc1 (13829 x 6912 x 480 e4m3, paired, MX-stored) 1.87-1.91 -> 1.56-1.60 ms against
+   128 x 256 at 3 (vast jobs 724, 725) */
+int nwc_gemm_short(const kern *k, const gcfg *c, int nc, int sms)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_GEMM_QSK") && !strcmp(getenv("NWC_GEMM_QSK"), "0"));
+    if (!on || !nc || c[0].prec != GP_BF16 || !gemm_q(k) || gemm_ra(k).on || gemm_qd(k).on || (k->gk + QK * gemm_kpb(k) - 1) / (QK * gemm_kpb(k)) > 8) return -1;
+    for (int i = 0; i < nc; i++)
+        if (c[i].qs == 2 && c[i].bm == 128 && c[i].bn == 128 && c[i].tm * c[i].tn == 4 && c[i].split == 1 && nwc_gemm_ok(k, &c[i]) &&
+            (double)((k->gm + 127) / 128) * (double)((k->gn + 127) / 128) * (double)k->gb >= 4.0 * sms)
+            return i;
+    return -1;
 }
 /* the rounded-once GEMM for this schedule: bf16 tiles whose rows the stage copies split evenly */
 static int gemm_mqok(const kern *k, const gcfg *c)
@@ -4441,6 +4457,16 @@ static int gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int ma
                     for (int st = 2; st <= 4 && n < max; st++)
                         if (st * (128 + bn) * 128 + 1024 <= 227 * 1024 && tc5_cfg_ok(bn, np, st))
                             out[n] = (gcfg){128, bn, 64, np, st, 0, 0, GP_TC5, 1}, out[n].split = ksplit(k, &out[n], sms), n++;
+        /* the block-scaled ring's tiles again at each other depth that fits (gcfg qs; after all the rest: the heuristic and the
+           shipped picks keep the rule's). The rule's 3 stages for fc1 13829 x 6912 x 480 ran 16 % slower than 2 and the tuner
+           could not see it (vast jobs 724, 725) */
+        const int cap = nwc_gpu_smem() < 99 * 1024 ? nwc_gpu_smem() : 99 * 1024, nq = n;
+        for (int i = 0; i < nq && prec == GP_BF16 && gemm_q(k); i++)
+            for (int qs = 2; qs <= 4 && out[i].bm * out[i].bn >= 128 * 128; qs++) {
+                gcfg q = out[i];
+                q.qs = qs;
+                if (n < max && qs != gemm_qs(k, &out[i]) && !(qs == 2 && gemm_qd(k).on) && gemm_qs_n(k, &q, qs) <= cap) out[n++] = q;
+            }
     }
     return n;
 }
