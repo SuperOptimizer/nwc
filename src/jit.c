@@ -709,21 +709,26 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
 static char *tune_path(const char *key);
 static double prog_floor(const jprog *p);
 static struct __mcuda_module *ptx_module(const char *ptxp);
+static double mac_rate(int bf, const char *name);
 static double kern_floor(const kern *k)
 {
-    static double bw, mac;
+    static double bw, mac, rate[3];
     static int init;
     if (!init) {
         init = 1;
         struct cudaDeviceProp dp;
         int bus = 0;
-        if (!cudaGetDeviceProperties(&dp, 0) && !cudaDeviceGetAttribute(&bus, (enum cudaDeviceAttr)37, 0) && bus && dp.clockRate)
+        if (!cudaGetDeviceProperties(&dp, 0) && !cudaDeviceGetAttribute(&bus, (enum cudaDeviceAttr)37, 0) && bus && dp.clockRate) {
             bw = 1.2 * (double)dp.memoryClockRate * 1e3 * 2 * bus / 8, mac = 1.5 * dp.clockRate * 1e3 * dp.multiProcessorCount;
+            for (int i = 0; i < 3; i++) rate[i] = i == 2 ? 1024 : i ? 256 : 128;
+            if (nwc_gpu_arch() >= 1200 && nwc_gpu_arch() < 1300)   /* (sm_120: the measured rates, mac_rate's) */
+                for (int i = 0; i < 3; i++) rate[i] = mac_rate(i, dp.name);
+        }
     }
     if (!bw) return 0;
     const int gbf = gemm_prec() == GP_BF16;
-    const int bf = k->kind == K_CONV ? k->rbf : k->kind == K_GEMM ? gbf && !k->dfma : 0;
-    const double fm = k->rbytes / bw, fc = k->rmacs / (mac * (bf == 2 ? 1024 : bf ? 256 : 128));
+    const int bf = k->kind == K_CONV ? k->rbf : k->kind == K_GEMM ? (k->gmx && nwc_gpu_has(GPU_MXMMA) ? 2 : gbf && !k->dfma) : 0;
+    const double fm = k->rbytes / bw, fc = k->rmacs / (mac * rate[bf == 2 ? 2 : bf ? 1 : 0]);
     return fm > fc ? fm : fc;
 }
 static int tknob(const char *name, int dflt)
@@ -2695,6 +2700,10 @@ static void dev_measure(double *mhz, double *gbs)
 static double mac_rate(int bf, const char *name)
 {
     const int a = nwc_gpu_arch(), pro = !strstr(name, "GeForce") && !strstr(name, "TITAN");
+    /* (sm_120 GeForce, measured: mma.sync with every SM busy, RTX 5060 Ti at the profile's 2810 MHz, vast job 730 - block-scaled
+       mxf8 163 TFLOPS, 806 a clock an SM; bf16 43, 214; plain e4m3 with f32 sums 86, half mxf8's, and mxf4 325, both counted as
+       fp8 here. The 1024 / 256 these were put floors 1.27x low: every fp8 kernel's xN high by that) */
+    if (a >= 1200 && !pro) return bf == 2 ? 806 : bf ? 214 : 128;
     if (a >= 1200) return bf == 2 ? 1024 : bf ? 256 : 128;
     if (a >= 1000) return bf == 2 ? 8192 : bf ? 4096 : 128;   /* sm_100 / sm_103 (B200, B300): tcgen05's dense rates */
     if (a == 800) return bf ? 1024 : 64;
