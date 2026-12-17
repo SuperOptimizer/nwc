@@ -812,11 +812,25 @@ static int conv_fma(const lw *L, const nt_node *t)
    phases (64 for a 3^3's 27). Natively strided instead (conv_cu.c plan cs): the staging copies the plain halo of a tile, S (T - 1)
    + K positions along a strided axis, and the mma's rows pick the strided positions from shared memory. The bf16 forward form,
    not f32 FMA nor the block-scaled or sparse kinds (a space-to-depth there). NWC_S2D_NATIVE=0: off */
+/* a natively strided forward conv on the block-scaled mma (conv_cu.c plan: kern cs with dmx 1): its input stored e4m3
+   (NWC_ACT's MX8), the weights not bf16, strides of 2 at most, a GPU with the block-scaled mma (not Ada's plain e4m3 one).
+   The ink net's strided encoder convs ran the bf16 mma on a stored e4m3 input, decoded in staging. NWC_STR_MX=0: not */
+static int str_mx(const lw *L, const nt_node *t)
+{
+    const char *e = getenv("NWC_STR_MX"), *gm = getenv("NWC_GEMM"), *nm = getenv("NWC_NO_MXMMA");
+    if (t->op != OP_CONV || !conv_strided(t) || (e && !strcmp(e, "0")) || !gm || strcmp(gm, "bf16") || (nm && strcmp(nm, "0")) || !nwc_gpu_has(GPU_MXMMA) ||
+        t->a[5] == NWC_W_BF16 || t->a[5] == NWC_W_F32 || conv_fma(L, t))
+        return 0;
+    for (int i = 0; i < 3; i++)
+        if (t->cv[i] > 2) return 0;
+    const int xs = L->slot[t->in[0]->lix - 1];
+    return xs >= 0 && (int)L->p->slot[xs].dt == ST_MX8;
+}
 static int s2d_native(const lw *L, const nt_node *t)
 {
     const char *e = getenv("NWC_S2D_NATIVE"), *gm = getenv("NWC_GEMM");
     if ((t->op != OP_CONV && t->op != OP_CONV_BWD_WEIGHT) || !conv_strided(t) || (e && !strcmp(e, "0")) || !gm || strcmp(gm, "bf16") || conv_fma(L, t)) return 0;
-    return t->a[5] != NWC_W_E4M3;
+    return t->a[5] != NWC_W_E4M3 || str_mx(L, t);
 }
 
 /* ---- layout: a buffer only direct convs read, written by a kernel that handles it (an elementwise map, a direct conv's
@@ -1099,7 +1113,7 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
     const int sq = !wg && L->sq[X->lix - 1];   /* (the staging rounds it: 3 e4m3, 4 e2m1; never strided: lower sq) */
     /* (a space-to-depth's staging decodes its input, dmx 0) */
     const int dmx = sq ? 3 + (X->a[0] == NT_FMT_MX4)
-                    : !fma && !wg && !Q && !(t->op == OP_CONV && conv_strided(t)) && t->a[5] != NWC_W_BF16 && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) && nwc_gpu_has(GPU_F8MMA) &&
+                    : !fma && !wg && !Q && !(t->op == OP_CONV && conv_strided(t) && !str_mx(L, t)) && t->a[5] != NWC_W_BF16 && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) && nwc_gpu_has(GPU_F8MMA) &&
                             (sdt == ST_MX8 || (sdt == ST_MX4 && p->slot[xs].cl % 8 == 0)) ? 1 + (sdt == ST_MX4) : 0;
     /* weights 2:4 (pair-wise 4:8) along the input channels (nt_sparse24, nt_sparse48p; a data gradient's when transposable,
        nt_sparse24t): the sparse mma (NWC_NO_SPMMA=1: dense); conv_cu.c plan picks the kind the format has one for, the bits

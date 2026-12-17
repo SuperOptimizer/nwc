@@ -118,7 +118,7 @@ static int plan_ok(const dplan *c)
 {
     if (c->vs && (c->wg || !c->bf || c->wino || c->t5 || c->WM != 1 || c->Cop != c->BM || c->BM != 16 * c->MT)) return 0;
     if (c->wgq) return !c->str;
-    if (c->str && (!c->bf || c->mx || c->sp || c->wino || c->t5 || c->tp || c->sq || c->S[0] > 2 || c->S[1] > 2 || c->S[2] > 2)) return 0;
+    if (c->str && (!c->bf || c->mx > 1 || c->sp || c->wino || c->t5 || c->tp || c->sq || c->S[0] > 2 || c->S[1] > 2 || c->S[2] > 2)) return 0;
     if (c->t5)
         return c->smem <= 227 * 1024 && c->ST >= 2 && c->ST <= 6 && (c->TZ == 1 || c->TZ == 2 || c->TZ == 4) && (!c->qo || c->qo == ST_BF16 || c->Co > 32);
     if ((c->sq && !c->mx) || (c->tp && (c->mx != 2 || c->CK != 32)) || (c->sp && (c->CK % 32 || c->wg || !c->bf || (c->mx && (c->CK != 64 || c->tp || c->f8 || c->w4))))) return 0;
@@ -324,7 +324,7 @@ static void plan(const kern *k, dplan *c)
            2 planes; the tuner's picks were 8.40 / 4.09 / 4.03 / 1.98; NWC_STR_TZ=n: n planes) */
         if (c->str && c->O[0] > 1) {
             const char *stz = getenv("NWC_STR_TZ");
-            c->TZ = stz && atoi(stz) > 0 ? atoi(stz) : 1, c->CK = 16;
+            c->TZ = stz && atoi(stz) > 0 ? atoi(stz) : 1, c->CK = c->mx ? 32 : 16;   /* (e4m3, lower.c str_mx: 32-channel blocks) */
             if (c->TZ * c->TY % (2 * (nw / c->WM))) c->TZ = 2;   /* (whole n tile pairs a warp: a small output's few rows) */
         }
         if (dv[6]) c->BM = dv[6];
@@ -2382,11 +2382,20 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, g = l >> 2, t = l & 3, wm = w %% %d, wn = w / %d;\n", c->WM, c->WM);
     tile_of(b, c, "blockIdx.x");
     mask_act(b, k, c);
-    sb(b, "    const int cb = blockIdx.y, r0 = wn * %d, rz = r0 / %d, ry = r0 %% %d, pb = (rz * %d + ry) * %d + g;\n", c->NT, c->TY, c->TY, c->PY, c->PX);
+    /* (natively strided, lower.c str_mx: tile row (rz, ry) at halo plane S0 rz, row S1 ry; an n tile's x positions consecutive
+       slots, dplan PXE; a tap's x its slot halo_x, the next n tile S1 halo rows on) */
+    const int RS = c->S[1] * c->PX;   /* (the halo's slots from an n tile's row to the next's) */
+    if (c->str)
+        sb(b, "    const int cb = blockIdx.y, r0 = wn * %d, rz = r0 / %d, ry = r0 %% %d, pb = (%d * rz * %d + %d * ry) * %d + g;\n", c->NT, c->TY, c->TY, c->S[0],
+           c->PY, c->S[1], c->PX);
+    else sb(b, "    const int cb = blockIdx.y, r0 = wn * %d, rz = r0 / %d, ry = r0 %% %d, pb = (rz * %d + ry) * %d + g;\n", c->NT, c->TY, c->TY, c->PY, c->PX);
     if (c->f8) sb(b, "    const int pc = pb - g + 2 * t;   /* (the voxels of this lane's sums: columns 2t, 2t + 1) */\n");
     sb(b, "    const int64_t f0 = (int64_t)(cb * %d + wm * %d) * %lld;\n", c->BM / 16, c->MT, (long long)(c->TU * KC));
     sb(b, "    const uint32_t xs0 = (uint32_t)__cvta_generic_to_shared(xs);\n");
     if (tp) sb(b, "    const uint32_t hb = l >> 3 & 1, lb0 = xs0 + (uint32_t)(((rz * %d + ry + (l >> 4 & 1)) * %d + (l & 7)) * 16);\n", c->PY, c->PX);
+    else if (c->str)
+        sb(b, "    const uint32_t lb0 = xs0 + (uint32_t)((((%d * rz * %d + %d * (ry + (l >> 4 & 1))) * %d + (l & 7)) * %d + (l >> 3 & 1) * 4) * 4);\n", c->S[0], c->PY,
+           c->S[1], c->PX, c->SW);
     else sb(b, "    const uint32_t lb0 = xs0 + (uint32_t)((((rz * %d + ry + (l >> 4 & 1)) * %d + (l & 7)) * %d + (l >> 3 & 1) * 4) * 4);\n", c->PY, c->PX, c->SW);
     sb(b, "    const uint4 *wa = (const uint4 *)b%d + f0 * 32 + l;\n    const uint32_t *wsa = (const uint32_t *)b%d + %lldll + f0 * 32 + %s;\n", k->aux, k->aux,
        (long long)nf * 128, c->f8 ? "4 * g" : "l");   /* (f8: rows g, g + 8's scales, lanes 4g, 4g + 1) */
@@ -2575,20 +2584,20 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
                     else sb(b, "            const uint32_t sa%d = __ldg(wsa + ((%d + kc) * 32));\n", i, o);
                 }
                 for (int j = 0; j < c->NT; j += 2) {   /* ldmatrix x4: matrices (j, K 0..15), (j, 16..31), (j + 1, ..) */
-                    const int off = (tz * c->PY + ty + j) * c->PX + tx;
+                    const int off = (tz * c->PY + ty) * c->PX + j * RS + halo_x(c, tx);
                     sb(b, "            { uint32_t b0, b1, b2, b3;\n");
                     sb(b, "              asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lb));\n",
                        off * c->SW * 4);
                     if (c->f8) {
                         sb(b, "              const float fb0 = nwc_float((uint32_t)xsc[pc + %d] << 23), fb1 = nwc_float((uint32_t)xsc[pc + %d] << 23);\n", off, off + 1);
-                        sb(b, "              const float fb2 = nwc_float((uint32_t)xsc[pc + %d] << 23), fb3 = nwc_float((uint32_t)xsc[pc + %d] << 23);\n", off + c->PX,
-                           off + c->PX + 1);
+                        sb(b, "              const float fb2 = nwc_float((uint32_t)xsc[pc + %d] << 23), fb3 = nwc_float((uint32_t)xsc[pc + %d] << 23);\n", off + RS,
+                           off + RS + 1);
                         for (int i = 0; i < c->MT; i++)
                             sb(b, "              DC_F8MMA(d%d_%d, a%d, b0, b1, fa%d_0 * fb0, fa%d_0 * fb1, fa%d_1 * fb0, fa%d_1 * fb1);"
                                   " DC_F8MMA(d%d_%d, a%d, b2, b3, fa%d_0 * fb2, fa%d_0 * fb3, fa%d_1 * fb2, fa%d_1 * fb3);\n",
                                i, j, i, i, i, i, i, i, j + 1, i, i, i, i, i);
                     } else {
-                        sb(b, "              const uint32_t s0 = xsc[pb + %d], s1 = xsc[pb + %d];\n", off, off + c->PX);
+                        sb(b, "              const uint32_t s0 = xsc[pb + %d], s1 = xsc[pb + %d];\n", off, off + RS);
                         for (int i = 0; i < c->MT; i++)
                             sb(b, "              DC_MX%sMMA(d%d_%d, a%d, b0, b1, sa%d, s0); DC_MX%sMMA(d%d_%d, a%d, b2, b3, sa%d, s1);\n", f4 ? "4" : "", i, j, i, i,
                                f4 ? "4" : "", i, j + 1, i, i);
