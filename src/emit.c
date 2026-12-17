@@ -260,6 +260,14 @@ static void lit_f(sbuf *b, double v)
    the text xov_t[i] (per thread) */
 static _Thread_local int xov_c, xov_n[8], fast_on;   /* (fast_on: exp, the sigmoid in fast math: __expf, __fdividef) */
 static _Thread_local const char *xov_t[8];
+/* NWC_SILU_FAST=1 (a probe, a numerics change): every GPU kernel's sigmoid (SiLU's) in fast math, __expf and __fdividef - the
+   exact expf and division were most of the work of a staged GN + SiLU (mega's decoder convs k404 / k391) and of its writers */
+static int silu_fast(const kern *k)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("NWC_SILU_FAST") && !strcmp(getenv("NWC_SILU_FAST"), "1");
+    return on && k->p.prog && k->p.prog->backend == BK_GPU;
+}
 static void stmt(sbuf *b, const kern *k, int e, int ind)
 {
     const xn *x = &k->p.x[e];
@@ -293,7 +301,7 @@ static void stmt(sbuf *b, const kern *k, int e, int ind)
         case U_SQRT: sb(b, "sqrtf(t%d)", x->a); break;
         case U_RECIP: sb(b, "1.0f / t%d", x->a); break;
         case U_RELU: sb(b, "t%d > 0.0f ? t%d : 0.0f", x->a, x->a); break;
-        case U_SIGMOID: sb(b, fast_on ? "__fdividef(1.0f, 1.0f + __expf(-t%d))" : "1.0f / (1.0f + expf(-t%d))", x->a); break;
+        case U_SIGMOID: sb(b, fast_on || silu_fast(k) ? "__fdividef(1.0f, 1.0f + __expf(-t%d))" : "1.0f / (1.0f + expf(-t%d))", x->a); break;
         case U_TANH: sb(b, "tanhf(t%d)", x->a); break;
         case U_ABS: sb(b, "fabsf(t%d)", x->a); break;
         case U_SIN: sb(b, "sinf(t%d)", x->a); break;
@@ -3569,6 +3577,40 @@ static void gemm_mxst_flush(sbuf *b, const kern *k, const gcfg *c, int nthr)
     sb(b, "            *(uint32_t *)(b%d + t%d + sub * 4) = nwc_enc_e4m3(x0) | nwc_enc_e4m3(x1) << 8 | nwc_enc_e4m3(x2) << 16 | nwc_enc_e4m3(x3) << 24;\n", k->out, k->gout);
     sb(b, "            if (!sub) b%d[%lldll + t%d / 32] = (uint8_t)(qe + 127);\n        }\n    }\n", k->out, so, k->gout);
 }
+/* ... from registers where a warp's columns are whole blocks (64 accumulator columns: 8 mma tiles, 32 stored columns): row r's
+   block of 32 is lanes 4g..4g+3's 8 values each (columns t, t + 4, .. of it); their maximum over the 4 lanes, the codes, then 3
+   shuffles hand lane t columns 8t..8t+7 (from each lane its codes of tiles 2t and 2t + 1) - one 8-byte store a lane, the quad's
+   32 bytes adjacent; no tile in shared memory, no barrier (the smem form made fc1 2.03 ms a window slower: one block an SM) */
+static void gemm_mxst_regs(sbuf *b, const kern *k, int i, int h, int bb)
+{
+    static int bfe = -1;
+    if (bfe < 0) bfe = !(getenv("NWC_GEMM_MXST_BF") && !strcmp(getenv("NWC_GEMM_MXST_BF"), "0"));
+    const long long so = (long long)nwc_slot_so(&k->p.prog->slot[k->out]), H = (long long)k->gpair, M = (long long)k->gm;
+    sb(b, "    {\n        const int64_t v1 = m0 + wm + %d + g, c0 = (n0 + wn + %d) / 2;\n        float z0, z1, z2, z3, z4, z5, z6, z7;\n", i * 16 + 8 * h, bb * 64);
+    for (int jj = 0; jj < 8; jj++) {
+        sb(b, "        {\n            const int64_t v2 = c0 + %d + t;\n            float zv = 0.0f;\n", 4 * jj);
+        sb(b, "            if (v1 < %lldll && v2 < %lldll) {\n", M, H);
+        char *ot = gpair_text(k, k->oex, 16);
+        sb(b, "                const float ev = d%d_%d_%d, ev2 = d%d_%d_%d;\n%s                zv = t%d;\n            }\n", i, bb * 8 + jj, 2 * h, i, bb * 8 + jj, 2 * h + 1, ot, k->oex);
+        free(ot);
+        sb(b, "            z%d = nwc_mx_ftz(%s);\n        }\n", jj, bfe ? "nwc_float((uint32_t)nwc_stbf(zv) << 16)" : "zv");
+    }
+    sb(b, "        uint32_t am = 0;\n");
+    for (int jj = 0; jj < 8; jj++) sb(b, "        am = max(am, nwc_bits(z%d) & 0x7fffffffu);\n", jj);
+    sb(b, "        am = max(am, __shfl_xor_sync(0xffffffffu, am, 1)); am = max(am, __shfl_xor_sync(0xffffffffu, am, 2));\n");
+    sb(b, "        const int qe = nwc_mx_e(am, 0);\n        const float qm = nwc_float((uint32_t)(127 - qe) << 23);\n");
+    for (int pp = 0; pp < 4; pp++) sb(b, "        const uint32_t p%d = nwc_enc_e4m3(z%d * qm) | nwc_enc_e4m3(z%d * qm) << 8;\n", pp, 2 * pp, 2 * pp + 1);
+    sb(b, "        uint32_t lo = 0, hi = 0;\n");
+    for (int r = 0; r < 4; r++) {   /* (round r: lane s sends its pair for lane s ^ r, receives lane t ^ r's pair for t) */
+        sb(b, "        {\n            const int d = t ^ %d;\n            const uint32_t sp = d == 0 ? p0 : d == 1 ? p1 : d == 2 ? p2 : p3;\n", r);
+        if (r) sb(b, "            const uint32_t rv = __shfl_xor_sync(0xffffffffu, sp, %d);\n", r);
+        else sb(b, "            const uint32_t rv = sp;\n");
+        sb(b, "            lo |= (rv & 255u) << (8 * d), hi |= (rv >> 8 & 255u) << (8 * d);\n        }\n");
+    }
+    sb(b, "        if (v1 < %lldll && c0 + 8 * t < %lldll) {\n            const int64_t v2 = c0 + 8 * t;\n", M, H);
+    emit_sub(b, k, k->gout, 12);
+    sb(b, "            *(uint2 *)(b%d + t%d) = make_uint2(lo, hi);\n            if (!t) b%d[%lldll + t%d / 32] = (uint8_t)(qe + 127);\n        }\n    }\n", k->out, k->gout, k->out, so, k->gout);
+}
 /* an operand read straight from its slot (tc5_direct): element (v0, row, k) at c0 + bs v0 + ld row + k of slot s, f32 or bf16
    (t5dir, declared before emit_cu_gemm_pre) */
 /* e as a sum of integer multiples of variables 0..3 and a constant (co[v], *c); 0 if it is not one */
@@ -4017,7 +4059,13 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     if (gemm_mqok(k, c)) {   /* (the operand orders in its text: candidates differing only there one kernel each, as the tuner builds them) */
         sb(b, "    /* ord %d %d */\n", c->aord, c->bord);
         emit_gemm_mxq(b, p, k, c, NW, MT, NTL);
-        const int mxst = gemm_mxst(k);
+        const char *mse = getenv("NWC_GEMM_MXST_SMEM");   /* (=1: the shared-memory tile even where the registers would do) */
+        const int mxr = gemm_mxst(k) && NTL % 8 == 0 && !(mse && !strcmp(mse, "1"));
+        const int mxst = gemm_mxst(k) && !mxr;
+        if (mxr)
+            for (int i = 0; i < MT; i++)
+                for (int h = 0; h < 2; h++)
+                    for (int bb = 0; bb < NTL / 8; bb++) gemm_mxst_regs(b, k, i, h, bb);
         if (mxst) {   /* (the ring's stages drained: the tile of the stored values in its place) */
             if (!gemm_mxst_fits(k, c)) nwc_fail("GEMM kernel %d: an MX-stored paired output under a schedule without its tile (%d x %d)", ki, c->bm, c->bn);
             sb(b, "    asm volatile(\"cp.async.wait_all;\" ::: \"memory\");\n    __syncthreads();\n    float *const zt = (float *)qsm;\n");
@@ -4028,6 +4076,7 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                     char e1[96], e2[96], v[24];
                     snprintf(e1, sizeof e1, "m0 + wm + %d + g + %d", i * 16, q >= 2 ? 8 : 0), snprintf(e2, sizeof e2, "n0 + wn + %d + 2 * t + %d", j * 8, q & 1);
                     snprintf(v, sizeof v, "d%d_%d_%d", i, j, q);
+                    if (mxr) continue;
                     if (k->gpair) {   /* (q, q + 1: columns 2 t, 2 t + 1) */
                         char vb[24];
                         snprintf(vb, sizeof vb, "d%d_%d_%d", i, j, q + 1);
