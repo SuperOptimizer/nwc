@@ -3625,12 +3625,17 @@ static void gemm_mxst_regs(sbuf *b, const kern *k, int i, int h, int bb)
     static int bfe = -1;
     if (bfe < 0) bfe = !(getenv("NWC_GEMM_MXST_BF") && !strcmp(getenv("NWC_GEMM_MXST_BF"), "0"));
     const long long so = (long long)nwc_slot_so(&k->p.prog->slot[k->out]), H = (long long)k->gpair, M = (long long)k->gm;
+    /* NWC_GEMM_EABL=bits (measuring only: wrong results): 1 the pair's expression ev * ev2 (not the net's, SwiGLU), 2 the stores
+       kept but never taken */
+    static int eab = -1;
+    if (eab < 0) eab = getenv("NWC_GEMM_EABL") ? atoi(getenv("NWC_GEMM_EABL")) : 0;
     sb(b, "    {\n        const int64_t v1 = m0 + wm + %d + g, c0 = (n0 + wn + %d) / 2;\n        float z0, z1, z2, z3, z4, z5, z6, z7;\n", i * 16 + 8 * h, bb * 64);
     for (int jj = 0; jj < 8; jj++) {
         sb(b, "        {\n            const int64_t v2 = c0 + %d + t;\n            float zv = 0.0f;\n", 4 * jj);
         sb(b, "            if (v1 < %lldll && v2 < %lldll) {\n", M, H);
         char *ot = gpair_text(k, k->oex, 16);
-        sb(b, "                const float ev = d%d_%d_%d, ev2 = d%d_%d_%d;\n%s                zv = t%d;\n            }\n", i, bb * 8 + jj, 2 * h, i, bb * 8 + jj, 2 * h + 1, ot, k->oex);
+        if (eab & 1) sb(b, "                const float ev = d%d_%d_%d, ev2 = d%d_%d_%d;\n                zv = ev * ev2;\n            }\n", i, bb * 8 + jj, 2 * h, i, bb * 8 + jj, 2 * h + 1);
+        else sb(b, "                const float ev = d%d_%d_%d, ev2 = d%d_%d_%d;\n%s                zv = t%d;\n            }\n", i, bb * 8 + jj, 2 * h, i, bb * 8 + jj, 2 * h + 1, ot, k->oex);
         free(ot);
         sb(b, "            z%d = nwc_mx_ftz(%s);\n        }\n", jj, bfe ? "nwc_float((uint32_t)nwc_stbf(zv) << 16)" : "zv");
     }
@@ -3646,7 +3651,7 @@ static void gemm_mxst_regs(sbuf *b, const kern *k, int i, int h, int bb)
         else sb(b, "            const uint32_t rv = sp;\n");
         sb(b, "            lo |= (rv & 255u) << (8 * d), hi |= (rv >> 8 & 255u) << (8 * d);\n        }\n");
     }
-    sb(b, "        if (v1 < %lldll && c0 + 8 * t < %lldll) {\n            const int64_t v2 = c0 + 8 * t;\n", M, H);
+    sb(b, "        if (v1 < %lldll && c0 + 8 * t < %lldll%s) {\n            const int64_t v2 = c0 + 8 * t;\n", M, H, eab & 2 ? " && (lo ^ hi) == 0x9e3779b9u" : "");
     emit_sub(b, k, k->gout, 12);
     sb(b, "            *(uint2 *)(b%d + t%d) = make_uint2(lo, hi);\n            if (!t) b%d[%lldll + t%d / 32] = (uint8_t)(qe + 127);\n        }\n    }\n", k->out, k->gout, k->out, so, k->gout);
 }
