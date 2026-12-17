@@ -10,6 +10,9 @@
        OUT.u8:  [N][Zt][H][W], round((clamp(x, -1, 1) + 1) 127.5)
        --style S (0..10, paint_blocks's STYLES index; 10 none), --steps 24, --churn 30, --zwin 32, --bvol 4 (volumes a
        network evaluation), --seed 0
+     build/examples/ss3d_paint cond TRAITS.u8 REF.u8 COND.u8 --shape N Zt H W
+       an SS3D block's COND from its traits (np.packbits of the sheet lines along x) and ref (material map 150 / 30) arrays:
+       the lines, their 3D distance map (exact EDT x 4, cond3d.py dist3) and the air map (gaussian_filter(ref > 70, 3) > 0.5)
      build/examples/ss3d_paint ref WEIGHTS.safetensors DIR
        compares the denoiser, a 3-step sampling and the training loss with its gradients against DIR's files (a PyTorch
        reference of the published network: the denoiser D on two 8 x 32^2 volumes, sampling 12 x 32^2 in windows of 8, the
@@ -345,11 +348,112 @@ static int paint_main(int argc, char **argv)
     return 0;
 }
 
+/* ---- conditioning maps of SS3D blocks (painter/cond3d.py dist3, material) ---- */
+/* squared distance along one line to the nearest zero of f (f: 0 at a feature, a large value elsewhere), Felzenszwalb-Huttenlocher */
+static void edt1(const double *f, double *d, int n, int *v, double *z)
+{
+    int k = 0;
+    v[0] = 0, z[0] = -HUGE_VAL, z[1] = HUGE_VAL;
+    for (int q = 1; q < n; q++) {
+        double s;
+        while ((s = ((f[q] + (double)q * q) - (f[v[k]] + (double)v[k] * v[k])) / (2.0 * q - 2.0 * v[k])) <= z[k]) k--;
+        k++, v[k] = q, z[k] = s, z[k + 1] = HUGE_VAL;
+    }
+    k = 0;
+    for (int q = 0; q < n; q++) {
+        while (z[k + 1] < q) k++;
+        d[q] = (double)(q - v[k]) * (q - v[k]) + f[v[k]];
+    }
+}
+/* the exact Euclidean distance of every voxel of [Z][H][W] to the nearest set voxel of L (scipy distance_transform_edt(~L)) */
+static void edt3(const uint8_t *L, int Z, int H, int W, double *out)
+{
+    const int64_t n = (int64_t)Z * H * W;
+    const int m = Z > H ? (Z > W ? Z : W) : (H > W ? H : W);
+    double *f = malloc(sizeof(double) * (size_t)m), *d = malloc(sizeof(double) * (size_t)m), *zz = malloc(sizeof(double) * (size_t)(m + 1));
+    int *v = malloc(sizeof(int) * (size_t)m);
+    for (int64_t i = 0; i < n; i++) out[i] = L[i] ? 0 : 1e20;
+    const int dims[3] = {Z, H, W};
+    const int64_t str[3] = {(int64_t)H * W, W, 1};
+    for (int ax = 2; ax >= 0; ax--) {
+        const int len = dims[ax];
+        for (int64_t base = 0; base < n; base++) {
+            if ((base / str[ax]) % len) continue;   /* (the first voxel of each line along ax) */
+            for (int q = 0; q < len; q++) f[q] = out[base + q * str[ax]];
+            edt1(f, d, len, v, zz);
+            for (int q = 0; q < len; q++) out[base + q * str[ax]] = d[q];
+        }
+    }
+    for (int64_t i = 0; i < n; i++) out[i] = sqrt(out[i]);
+    free(f), free(d), free(zz), free(v);
+}
+/* scipy.ndimage.gaussian_filter(x, sigma) (truncate 4, mode reflect: d c b a | a b c d), in place on [Z][H][W] */
+static void gauss3(double *x, int Z, int H, int W, double sigma)
+{
+    const int r = (int)(4 * sigma + 0.5), dims[3] = {Z, H, W};
+    double *k = malloc(sizeof(double) * (size_t)(2 * r + 1)), sum = 0;
+    for (int i = -r; i <= r; i++) sum += k[i + r] = exp(-0.5 * i * i / (sigma * sigma));
+    for (int i = 0; i <= 2 * r; i++) k[i] /= sum;
+    const int64_t n = (int64_t)Z * H * W, str[3] = {(int64_t)H * W, W, 1};
+    const int m = Z > H ? (Z > W ? Z : W) : (H > W ? H : W);
+    double *line = malloc(sizeof(double) * (size_t)m), *o = malloc(sizeof(double) * (size_t)m);
+    for (int ax = 0; ax < 3; ax++) {
+        const int len = dims[ax];
+        for (int64_t base = 0; base < n; base++) {
+            if ((base / str[ax]) % len) continue;
+            for (int q = 0; q < len; q++) line[q] = x[base + q * str[ax]];
+            for (int q = 0; q < len; q++) {
+                double s = 0;
+                for (int i = -r; i <= r; i++) {
+                    int p = q + i;
+                    while (p < 0 || p >= len) p = p < 0 ? -p - 1 : 2 * len - p - 1;
+                    s += k[i + r] * line[p];
+                }
+                o[q] = s;
+            }
+            for (int q = 0; q < len; q++) x[base + q * str[ax]] = o[q];
+        }
+    }
+    free(k), free(line), free(o);
+}
+/* TRAITS (np.packbits of the sheet lines along x), REF (the material map, 150 / 30) -> COND [N][3][Z][H][W] as paint reads it */
+static int cond_main(int argc, char **argv)
+{
+    int N = 0, Z = 0, H = 0, W = 0;
+    if (argc == 10 && !strcmp(argv[5], "--shape")) N = atoi(argv[6]), Z = atoi(argv[7]), H = atoi(argv[8]), W = atoi(argv[9]);
+    if ( N < 1 || Z < 1 || H < 1 || W < 8 || W % 8) return fprintf(stderr, "usage: ss3d_paint cond TRAITS.u8 REF.u8 COND.u8 --shape N Z H W (W a multiple of 8)\n"), 2;
+    const int64_t vol = (int64_t)Z * H * W;
+    uint8_t *tr = malloc((size_t)(N * vol / 8)), *ref = malloc((size_t)(N * vol)), *out = malloc((size_t)(N * 3 * vol)), *L = malloc((size_t)vol);
+    FILE *f = fopen(argv[2], "rb");
+    if (!f || fread(tr, 1, (size_t)(N * vol / 8), f) != (size_t)(N * vol / 8)) return fprintf(stderr, "ss3d_paint: cannot read %s\n", argv[2]), 1;
+    fclose(f);
+    if (!(f = fopen(argv[3], "rb")) || fread(ref, 1, (size_t)(N * vol), f) != (size_t)(N * vol)) return fprintf(stderr, "ss3d_paint: cannot read %s\n", argv[3]), 1;
+    fclose(f);
+    double *d = malloc(sizeof(double) * (size_t)vol);
+    for (int b = 0; b < N; b++) {
+        uint8_t *o = out + (int64_t)b * 3 * vol;
+        int any = 0;
+        for (int64_t i = 0; i < vol; i++) any |= L[i] = (uint8_t)((tr[((int64_t)b * vol + i) / 8] >> (7 - i % 8)) & 1);
+        if (any) edt3(L, Z, H, W, d);
+        for (int64_t i = 0; i < vol; i++) {
+            const double v = rint((any ? d[i] : 64.0) * 4);
+            o[i] = L[i], o[vol + i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+        }
+        for (int64_t i = 0; i < vol; i++) d[i] = ref[(int64_t)b * vol + i] > 70;
+        gauss3(d, Z, H, W, 3.0);
+        for (int64_t i = 0; i < vol; i++) o[2 * vol + i] = d[i] > 0.5;
+    }
+    if (!(f = fopen(argv[4], "wb")) || fwrite(out, 1, (size_t)(N * 3 * vol), f) != (size_t)(N * 3 * vol) || fclose(f)) return fprintf(stderr, "ss3d_paint: cannot write %s\n", argv[4]), 1;
+    free(tr), free(ref), free(out), free(L), free(d);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     nt_prec_net("ss3d_paint");
+    if (argc >= 2 && !strcmp(argv[1], "cond")) return cond_main(argc, argv);
     if (argc >= 4 && !strcmp(argv[1], "ref")) return ref_main(argv[2], argv[3]);
     if (argc >= 2 && !strcmp(argv[1], "paint")) return paint_main(argc, argv);
-    fprintf(stderr, "usage: ss3d_paint ref WEIGHTS DIR | paint WEIGHTS COND.u8 OUT.u8 --shape N Zt H W [options]\n");
+    fprintf(stderr, "usage: ss3d_paint ref WEIGHTS DIR | cond TRAITS REF COND --shape N Z H W | paint WEIGHTS COND.u8 OUT.u8 --shape N Zt H W [options]\n");
     return 2;
 }
