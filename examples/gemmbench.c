@@ -17,10 +17,38 @@ static double now(void)
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
+/* GEMMBENCH_MLP=1 (M K N: tokens, width, hidden): a ViT block's MLP in inference, x + g (fc2(silu(h1) h2)), h = fc1(ln(x)) of
+   2N columns, biases on both (mega's WSM encoder: 13829 480 3456) */
+static int mlp(int64_t M, int64_t K, int64_t N)
+{
+    nt X = nt_param("x", 2, (int64_t[]){M, K}), W1 = nt_param("w1", 2, (int64_t[]){2 * N, K}), B1 = nt_param("b1", 1, (int64_t[]){2 * N});
+    nt W2 = nt_param("w2", 2, (int64_t[]){K, N}), B2 = nt_param("b2", 1, (int64_t[]){K}), G = nt_param("g", 1, (int64_t[]){K});
+    nt LG = nt_param("lg", 1, (int64_t[]){K}), LB = nt_param("lb", 1, (int64_t[]){K}), Y = nt_param("y", 2, (int64_t[]){M, K});
+    nt_init_uniform(X, -1, 1, 1), nt_init_uniform(W1, -0.05, 0.05, 2), nt_init_uniform(W2, -0.02, 0.02, 3), nt_init_uniform(B1, -0.1, 0.1, 4);
+    nt_init_uniform(B2, -0.1, 0.1, 5), nt_init_uniform(G, -0.1, 0.1, 6), nt_init_uniform(LG, 0.5, 1.5, 7), nt_init_uniform(LB, -0.1, 0.1, 8);
+    double best = 1e9;
+    for (int it = 0; it < 12; it++) {
+        const double t0 = now();
+        nt_step_begin();
+        nt h = nt_add(nt_matmul(nt_layer_norm(X, LG, LB, 1e-5), nt_transpose(W1, 0, 1)), B1);
+        nt a = nt_mul(nt_silu(nt_slice(h, (int64_t[]){0, 0}, (int64_t[]){M, N})), nt_slice(h, (int64_t[]){0, N}, (int64_t[]){M, 2 * N}));
+        nt m = nt_add(nt_matmul(a, nt_transpose(W2, 0, 1)), B2);
+        nt_assign(Y, nt_add(X, nt_mul(G, m)));
+        nt_step_end();
+        const double t = (now() - t0) * 1e3;
+        if (it >= 2 && t < best) best = t;
+    }
+    printf("gemmbench mlp %lld x %lld x %lld: step min %.3f ms, %.1f TFLOP/s\n", (long long)M, (long long)K, (long long)N, best,
+           6.0 * (double)M * (double)K * (double)N / (best * 1e-3) / 1e12);
+    nt_free_all();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 4) return fprintf(stderr, "usage: gemmbench M K N\n"), 2;
     const int64_t M = atoll(argv[1]), K = atoll(argv[2]), N = atoll(argv[3]);
+    if (getenv("GEMMBENCH_MLP") && atoi(getenv("GEMMBENCH_MLP"))) return mlp(M, K, N);
     const int fwd = getenv("GEMMBENCH_FWD") && atoi(getenv("GEMMBENCH_FWD")), act = getenv("GEMMBENCH_SILU") && atoi(getenv("GEMMBENCH_SILU"));
     nt X = nt_param("x", 2, (int64_t[]){M, K}), W = nt_param("w", 2, (int64_t[]){K, N}), U = nt_param("u", 2, (int64_t[]){M, N});
     nt GX = nt_param("gx", 2, (int64_t[]){M, K}), GW = nt_param("gw", 2, (int64_t[]){K, N}), Y = nt_param("y", 2, (int64_t[]){M, N});
