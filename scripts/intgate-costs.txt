@@ -45,6 +45,7 @@ smoke:ink3d 120 8
 smoke:reader_v3 120 7
 smoke:ssl_heads 120 7
 smoke:surfrecto 120
+smoke:ss3d_painter 300 6
 smoke:lasagna 100
 smoke:kaggle_surf 100
 smoke:gambiarra 100 5
