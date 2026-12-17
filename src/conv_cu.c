@@ -324,7 +324,10 @@ static void plan(const kern *k, dplan *c)
            2 planes; the tuner's picks were 8.40 / 4.09 / 4.03 / 1.98; NWC_STR_TZ=n: n planes) */
         if (c->str && c->O[0] > 1) {
             const char *stz = getenv("NWC_STR_TZ");
-            c->TZ = stz && atoi(stz) > 0 ? atoi(stz) : 1, c->CK = c->mx ? 32 : 16;   /* (e4m3, lower.c str_mx: 32-channel blocks) */
+            /* (e4m3, lower.c str_mx: 32-channel chunks; 2 planes from 64 input channels, the tuner's pick - convbench -e fwd fp8,
+               RTX 5060 Ti: 64 -> 128 from 96^3 0.858 -> 0.659 ms, 128 -> 256 from 48^3 0.371 -> 0.279; 32 -> 64 from 192^3 stays at 1
+               plane: 1.49 against 1.68) */
+            c->TZ = stz && atoi(stz) > 0 ? atoi(stz) : c->mx && c->Ci >= 64 ? 2 : 1, c->CK = c->mx ? 32 : 16;
             if (c->TZ * c->TY % (2 * (nw / c->WM))) c->TZ = 2;   /* (whole n tile pairs a warp: a small output's few rows) */
         }
         if (dv[6]) c->BM = dv[6];
