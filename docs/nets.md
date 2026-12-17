@@ -38,6 +38,7 @@ Scope: the 27 net entries in the task list (about 33 distinct networks, counting
 | 26 | Ink ResNet3D + 2D decoder (inference) | ink-detection/optimized_inference/model_resnet3d*.py | ink tile logits | 3D ResNet encoder + 2D UNet decoder (BN) | 64x64 tiles, Z ~26-65 | fp16/fp32 |
 | 27 | Ink TimeSformer (inference) | ink-detection/optimized_inference/model_timesformer.py | ink tile logits | dim 512, depth 8, heads 6, divided attn | 64x64 x 26 frames | fp16/fp32 |
 | 28 | ss3d_painter (SS3D painter, test / benchmark net) | vincentl065/synthetic-scrolls-3d painter/common.py, inflate.py; examples/ss3d_paint.c | CT-like 96^3 blocks painted around a sheet geometry (EDM diffusion, 24 Heun steps) | 2D FiLM GN U-Net 64-256 with self-attention at the 2 coarsest levels + 27 Z couplings, 42.9M | 4 x 32 slices of 96^2 | bf16 autocast |
+| 29 | inkpaint (2.4 um ink inpainting) | examples/inkpaint.h, examples/inkpaint.c | repaints a thin shell on the recto surface of real CT, conditioned on context, sheet geometry, a 3-state ink map and a scroll style (rectified flow) | 3D FiLM GN U-Net 32-256, convolutions only, 25.6M | 4 x 64^3 | f32 reference; 8 / 4-bit target |
 
 ## Layer lists
 
