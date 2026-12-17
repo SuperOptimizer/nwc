@@ -32,7 +32,7 @@ if [ "${RUN_LEGACY:-0}" != 1 ] && [ -x "$C" ]; then
     out=$(COORD_OWNER=${COORD_OWNER:-${USER:-agent}} "$C" submit -w vast -k perf -r nwc -s "$SHA" -v MCC="$REV" -t "${RUN_MAXTIME:-3600}" $a -- "$@") || exit 2
     id=$(echo "$out" | tail -1); echo "vast run: coordinator job $id" >&2
     "$C" wait -f "$id"; rc=$?
-    if [ -n "${RUN_FETCH:-}" ]; then d=$("$C" fetch "$id" "/tmp/vast-run-$id"); for f in $RUN_FETCH; do [ -f "$d/out/$f" ] && cp "$d/out/$f" "$f"; done; fi
+    if [ -n "${RUN_FETCH:-}" ]; then d=$("$C" fetch "$id" "/tmp/vast-run-$id"); for f in $RUN_FETCH; do [ -f "$d/out/$f" ] && mkdir -p "$(dirname "$f")" && cp "$d/out/$f" "$f"; done; fi
     exit $rc
 fi
 P=${PODS:-/data/nwc-vast}; export PODS=$P
