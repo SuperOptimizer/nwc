@@ -3382,6 +3382,11 @@ static void emit_gemm_mxq(sbuf *b, const jprog *p, const kern *k, const gcfg *c,
     static int pre = -1;   /* (NWC_GEMM_DUO) */
     if (pre < 0) pre = getenv("NWC_GEMM_DUO") && !strcmp(getenv("NWC_GEMM_DUO"), "1");
     const int pr = pre && !qdo && !ra.on && QS >= 4 && QS % 2 == 0;
+    /* NWC_GEMM_ABL=bits (measuring only: wrong results): 1 the scales a constant (no shared scale loads), 2 the second k32 half
+       reuses the first's operands (half the ldmatrix), 4 no mma, 8 no ring loads in the loop (e4m3, not nv / packed) */
+    static int abl = -1;
+    if (abl < 0) abl = getenv("NWC_GEMM_ABL") ? atoi(getenv("NWC_GEMM_ABL")) : 0;
+    const int ab = nv || pk ? 0 : abl;
     if (qdo) {
         sb(b, "    uint32_t");
         for (int j = 0, n = 0; j < BM * nbl; j += 32 * NW, n++) sb(b, "%s qs_%d = 0", n ? "," : "", n);
@@ -3400,7 +3405,7 @@ static void emit_gemm_mxq(sbuf *b, const jprog *p, const kern *k, const gcfg *c,
         sb(b, "        asm volatile(\"cp.async.wait_group %d;\" ::: \"memory\");\n        __syncthreads();\n", QS - 4);
         for (int u = 0; u < 2; u++) {
             sb(b, "        {\n            const int64_t kt = k0 + %d;\n            const int ws = (rs == 0 ? %d : rs - 2) + %d;\n", (QS - 2 + u) * qk, QS - 2, u);
-            sb(b, "            if (kt < kend) {\n");
+            sb(b, "            if (kt < kend%s) {\n", ab & 8 ? " && 0" : "");
             gemm_qtile(b, k, BM, BN, QS, 32 * NW, "kt", "ws");
             sb(b, "            } else asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n        }\n");
         }
@@ -3413,7 +3418,7 @@ static void emit_gemm_mxq(sbuf *b, const jprog *p, const kern *k, const gcfg *c,
         gemm_qdsc(b, k, BM, nbl, 32 * NW, AS, 0, "kt", "qpw");
         sb(b, "            }\n            qpw = -1;\n");
     }
-    sb(b, "            if (kt < kend) {\n");
+    sb(b, "            if (kt < kend%s) {\n", ab & 8 ? " && 0" : "");
     gemm_qtile(b, k, BM, BN, QS, 32 * NW, "kt", "ws");
     if (qdo) gemm_qdsc(b, k, BM, nbl, 32 * NW, AS, 1, "kt", "ws"), sb(b, "            qpw = ws;\n");
     sb(b, "            } else asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n        }\n");
@@ -3440,7 +3445,7 @@ static void emit_gemm_mxq(sbuf *b, const jprog *p, const kern *k, const gcfg *c,
     sb(b, "        const uint32_t sa = (uint32_t)__cvta_generic_to_shared(qsm + (%s * %d + wm + (l & 15)) * %d + (l >> 4) * 16);\n", rsx, BM, QR);
     sb(b, "        const uint32_t sbb = (uint32_t)__cvta_generic_to_shared(qsm + %lld + (%s * %d + wn + (l & 7) + (l >> 4) * 8) * %d + (l >> 3 & 1) * 16);\n", BQ, rsx, BN, QR);
     sb(b, "        const uint8_t *const qa = qsm + %lld + %s * %d, *const qb = qsm + %lld + %s * %d;\n", AS, ra.on ? "rs" : rsx, ra.on ? 0 : nbl * BM, BS, rsx, nbl * BN);
-    for (int h = 0; h < 2; h++) {
+    for (int h = 0; h < 2 - !!(ab & 2); h++) {
         sb(b, "        {\n");
         for (int i = 0; i < MT; i++) {
             sb(b, "            uint32_t a%d_0, a%d_1, a%d_2, a%d_3;\n            asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(a%d_0), \"=r\"(a%d_1), \"=r\"(a%d_2), \"=r\"(a%d_3) : \"r\"(sa));\n",
@@ -3450,6 +3455,7 @@ static void emit_gemm_mxq(sbuf *b, const jprog *p, const kern *k, const gcfg *c,
                 for (int q4 = 0; q4 < 4; q4++) sb(b, " | (uint32_t)qa[%d + wm + %d + g + 8 * (t & 1)] << %d", (4 * h + q4) * BM, i * 16, 8 * q4);
                 sb(b, ";\n");
             } else if (pk) sb(b, "            const uint32_t sa%d = qa[%d + wm + %d + g + 8 * (t & 1)] | (uint32_t)qa[%d + wm + %d + g + 8 * (t & 1)] << 8;\n", i, 2 * h * BM, i * 16, (2 * h + 1) * BM, i * 16);
+            else if (ab & 1) sb(b, "            const uint32_t sa%d = 127u;\n", i);
             else sb(b, "            const uint32_t sa%d = qa[%d + wm + %d + g + 8 * (t & 1)];\n", i, h * BM, i * 16);
         }
         for (int j = 0; j < NTL; j += 2)
@@ -3461,8 +3467,10 @@ static void emit_gemm_mxq(sbuf *b, const jprog *p, const kern *k, const gcfg *c,
                 for (int q4 = 0; q4 < 4; q4++) sb(b, " | (uint32_t)qb[%d + wn + %d + g] << %d", (4 * h + q4) * BN, j * 8, 8 * q4);
                 sb(b, ";\n");
             } else if (pk) sb(b, "            const uint32_t sb%d = qb[%d + wn + %d + g] | (uint32_t)qb[%d + wn + %d + g] << 8;\n", j, 2 * h * BN, j * 8, (2 * h + 1) * BN, j * 8);
+            else if (ab & 1) sb(b, "            const uint32_t sb%d = 127u;\n", j);
             else sb(b, "            const uint32_t sb%d = qb[%d + wn + %d + g];\n", j, h * BN, j * 8);
-        for (int i = 0; i < MT; i++)
+        for (int rr = 0; rr < 1 + !!(ab & 2); rr++)
+        for (int i = 0; !(ab & 4) && i < MT; i++)
             for (int j = 0; j < NTL; j++)
                 sb(b, "            asm(\"mma.sync.aligned.%s.block_scale.%s.%s {%%0,%%1,%%2,%%3}, {%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3}, %%10, {0, 0}, %%11, {0, 0};\"\n"
                       "                : \"+f\"(d%d_%d_0), \"+f\"(d%d_%d_1), \"+f\"(d%d_%d_2), \"+f\"(d%d_%d_3)\n"
