@@ -2,7 +2,9 @@
    input resolution, 6 levels 16 32 64 96 128 384, at P/32 (32^3 = 32768 tokens at P1024) 4 attention blocks of 8 heads of 48
    (QK-norm, axial 3D RoPE, SwiGLU 1024, zero-initialised outputs), 8 full-resolution head channels (MSE stand-in for the ink,
    recto, normal, phase heads' losses). Real: P512 B1 (5060 Ti / 5090), P1024 B1 (RTX 6000 Pro); inference in tiles.
-   MEGA2_BLOCKS=n: bottleneck blocks (default 4); MEGA2_ZINIT=0: the zero-initialised projections drawn normal instead. */
+   MEGA2_BLOCKS=n: bottleneck blocks (default 4); MEGA2_ZINIT=0: the zero-initialised projections drawn normal instead.
+   MEGA2_LOSS=x: the stand-in's target made in the graph from the input (channel 0 > 0, every head channel), not an 8-channel
+   f32 input (32 B/voxel at the forward's end, where mega's real targets are u8 or sparse): the step's memory without it. */
 #define NET_NAME "mega2"
 #include "net.h"
 #include "nt_mega2.h"
@@ -14,10 +16,16 @@ static nt m2par(void *ctx, const char *name, int rank, const int64_t *shape, int
     if (init == NT_M2_ZERO && rank == 2 && !zi) return par(rank, shape, I_NORM, 0.02);
     return par(rank, shape, init == NT_M2_ZERO ? I_ZERO : init == NT_M2_ONE ? I_ONE : init == NT_M2_HE ? I_HE : I_NORM, a);
 }
+static nt m2loss(nt y, nt x)
+{
+    const int64_t s[5] = {nt_dim(y, 0), nt_dim(y, 1), nt_dim(y, 2), nt_dim(y, 3), nt_dim(y, 4)};
+    return nt_mse(nt_sigmoid(y), nt_expand(nt_cast(nt_gt(x, nt_const(0)), NT_F32), 5, s));
+}
 static net_cfg net_main(void)
 {
     const int64_t P = patch(256);
-    return (net_cfg){5, {1, 1, P, P, P}, 1, "512^3 B1 (1024^3 on 96 GB)", 1e-3};
+    const int lx = getenv("MEGA2_LOSS") && !strcmp(getenv("MEGA2_LOSS"), "x");
+    return (net_cfg){5, {1, 1, P, P, P}, lx ? 3 : 1, "512^3 B1 (1024^3 on 96 GB)", 1e-3, lx ? m2loss : nullptr};
 }
 static nt net_forward(nt x, int train)
 {

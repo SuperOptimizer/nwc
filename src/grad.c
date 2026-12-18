@@ -11,9 +11,11 @@ static nt_node *scatter_of(nt g)   /* g a scatter-add (reshaped), else null */
     if (g->op == OP_RESHAPE) g = g->in[0];
     return g->op == OP_SCATTER_ADD ? g : nullptr;
 }
+enum { QPART = 0x5a17 };   /* (b[0] of a stored part stage_part made: not in nt_grad's list) */
 static nt flat1(nt x) { return nt_reshape(x, 1, (int64_t[]){nwc_numel(x)}); }
 static void acc(nt_node *x, nt g)
 {
+    if (x->op == OP_QUANT && x->b[0] == QPART) x = x->in[0];   /* (stage_part's store, made in the backward: straight through) */
     if (x->dt != NT_F32 || !x->gneed) return;   /* integers carry no gradient; neither does what no wrt tensor feeds */
     nt_node *a = x->gacc ? scatter_of(x->gacc) : nullptr, *b = scatter_of(g);
     if (a && b && a->a[0] == b->a[0]) {   /* two scatters into x: one, its indices and values concatenated (the 8 gathers of
@@ -133,6 +135,43 @@ static nt dg_store(nt d, const nt_node *to)   /* (to: the part; not a leaf's own
 /* a conv operand stored, or staged over a stored one (NWC_CONV_FP8, graph.c: the stored tensor rounded again in the staging):
    its producer stores its data gradient already, a second store would round that gradient twice */
 static int stored_in(const nt_node *x) { return nwc_is_stored(x) || (x->op == OP_QUANT && x->a[1] && x->a[3] == 2 && nwc_is_stored(x->in[0])); }
+/* NWC_STAGE_PART=1: a conv operand STAGE_STORE would store whole (a U-Net's concat [up2(x), skip]: mega2's dec0 48 channels in
+   MX-fp4 padded to 64, 34 B a voxel from the forward's end to the weight gradient) stored by part instead - only the parts
+   staging reads many times a value (the upsample), each at a block boundary of the stored format (MX: 32 channels, so the
+   blocks and scales are the concat's own); the rest (the skip, its group norm and activation over its stored conv output) staged
+   from what is stored already. The forward rounds the same values (a stored part rounded again in the staging is itself); the
+   weight gradient reads the staged parts unrounded, as a staged operand's (a precision mode: off by default) */
+static int stage_part(nt_node *x)
+{
+    const char *e = getenv("NWC_STAGE_PART");
+    if (!(e && !strcmp(e, "1"))) return 0;
+    nt_node *s = x->in[0], *p[8];
+    int n = 0;
+    while (s->op == OP_ADD && s->nin == 2 && n < 7 && !memcmp(s->in[1]->shape, s->shape, sizeof(int64_t) * (size_t)s->rank))
+        p[n++] = s->in[1], s = s->in[0];
+    p[n++] = s;
+    const int64_t blk = x->a[0] == NT_FMT_BF16 ? 1 : 32;
+    int heavy = 0;
+    for (int i = 0; i < n; i++) {
+        const nt_node *q = p[i];
+        if (q->op != OP_PAD || q->in[0]->op == OP_QUANT) return 0;
+        for (int d = 0; d < q->rank; d++)
+            if (d != 1 && (q->a[d] || q->b[d])) return 0;
+        if (q->a[1] % blk) return 0;
+        heavy += nwc_stage_reads(q->in[0]) > 2;
+        if (getenv("NWC_STAGE_STORE_VERBOSE")) fprintf(stderr, "nwc: stage part %d: channels at %lld, %d reads a value\n", i, (long long)q->a[1], nwc_stage_reads(q->in[0]));
+    }
+    if (!heavy || heavy == n) return 0;
+    for (int i = 0; i < n; i++) {
+        nt_node *q = p[i];
+        if (nwc_stage_reads(q->in[0]) <= 2) continue;
+        nt_node *st = nwc_quant_store(q->in[0], (int)x->a[0], (uint64_t)x->a[2]);
+        st->a[3] = 0, st->b[0] = QPART, st->gneed = q->in[0]->gneed;   /* (cleared by nt_grad's end) */
+        if (x->a[4]) nwc_site_late(st);   /* (its format the precision choice's: an act site of its own) */
+        q->in[0] = st;
+    }
+    return nwc_stage_reads(x->in[0]) <= 8;
+}
 static int dg_split(const nt_node *x, int64_t lo, int64_t hi)
 {
     const char *e = getenv("NWC_DG_SPLIT");
@@ -255,14 +294,15 @@ static void back(nt_node *t, nt g)
         if (nwc_psite_last() > s0) nwc_mm_tag(nwc_psite_last(), 2, t->a[4]);
         break;
     }
-    case OP_CONV:
+    case OP_CONV: {
+        int pst = 0;   /* (stage_part: the operand stored by part) */
         /* an operand staged into the conv (nwc_act_staged) that its weight gradient would evaluate again, made of more than 8
            reads a value (a U-Net's concat with its 2x linear upsample, lib/ops.c up2: 18; winding's 120-channel 24^3 operand, 6, stays), stored once instead, by its producer: staged, the
            forward and the weight gradient each recomputed it (ufsm_tiny's training 27% slower than the matmul upsample's stored
            concat; inference keeps it staged). NWC_STAGE_STORE=0: not */
         if (y->gneed && x->op == OP_QUANT && x->a[1] && x->a[3] == 2 && nwc_stage_reads(x->in[0]) > 8) {
             const char *ss = getenv("NWC_STAGE_STORE");
-            if (!(ss && !strcmp(ss, "0"))) x->a[3] = 0;
+            if (!(ss && !strcmp(ss, "0")) && !(pst = stage_part(x))) x->a[3] = 0;
             if (getenv("NWC_STAGE_STORE_VERBOSE")) {
                 char b1[96];
                 fprintf(stderr, "nwc: stage store: conv %lld->%lld, operand %s, %d reads a value\n", (long long)y->shape[1], (long long)y->shape[0],
@@ -286,7 +326,7 @@ static void back(nt_node *t, nt g)
                 for (int d = 0; d < y->rank; d++) b[d] = y->shape[d];
                 a[1] = cp[i]->a[1], b[1] = a[1] + cp[i]->in[0]->shape[1];
                 nt d = nwc_conv_bwd_data(t, gd, nt_slice(y, a, b));
-                if (!stored_in(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
+                if (!pst && !stored_in(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
                 acc(cp[i]->in[0], dg_store(d, cp[i]->in[0]));
             }
         } else if (x->gneed && dg_cat(t, x, cp, &ncp, &clo, &chi)) {
@@ -294,7 +334,7 @@ static void back(nt_node *t, nt g)
             for (int d = 0; d < y->rank; d++) b[d] = y->shape[d];
             a[1] = clo, b[1] = chi;
             nt d = nwc_conv_bwd_data(t, gd, nt_slice(y, a, b));
-            if (!stored_in(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
+            if (!pst && !stored_in(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
             for (int i = 0; i < ncp; i++) {
                 int64_t u[NT_MAXDIM] = {0}, v[NT_MAXDIM];
                 for (int k = 0; k < d->rank; k++) v[k] = d->shape[k];
@@ -304,7 +344,7 @@ static void back(nt_node *t, nt g)
         } else if (x->gneed) {
             nt d = nwc_conv_bwd_data(t, gd, y);
             /* producers' placement: an operand computed from stored activations gets its data gradient stored (its epilogue) */
-            if (!stored_in(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
+            if (!pst && !stored_in(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
             acc(x, dg_store(d, x));
         }
         /* (a staged operand: the weight gradient reads the expression, rounded by the mma as without NWC_ACT) */
@@ -320,6 +360,7 @@ static void back(nt_node *t, nt g)
             acc(y, w);
         }
         break;
+    }
     case OP_CONV_BWD_DATA: case OP_CONV_BWD_WEIGHT: nwc_fail("nt_grad: no second derivative of a conv");
     case OP_ATTN: attn_back(t, g); break;
     case OP_ATTN_BWD: nwc_fail("nt_grad: no second derivative of attention");
@@ -370,7 +411,10 @@ void nt_grad(nt loss, int n, const nt *wrt, nt *g)
     /* data parallel: a parameter's gradient is the mean of the replicas' (dp.c) */
     for (int i = 0; i < n; i++)
         g[i] = wrt[i]->gacc ? wrt[i]->op == OP_PARAM && grad_reduce ? nwc_allreduce(wrt[i]->gacc) : wrt[i]->gacc : zeros_like(wrt[i]);
-    for (size_t i = 0; i < nl; i++) list[i]->gacc = nullptr, list[i]->gneed = 0;
+    for (size_t i = 0; i < nl; i++) {
+        if (list[i]->op == OP_PAD && list[i]->in[0]->op == OP_QUANT && list[i]->in[0]->b[0] == QPART) list[i]->in[0]->gneed = 0;
+        list[i]->gacc = nullptr, list[i]->gneed = 0;
+    }
     for (int i = 0; i < n; i++) wrt[i]->gacc = nullptr, wrt[i]->gneed = 0;
     free(list), free(stack);
 }

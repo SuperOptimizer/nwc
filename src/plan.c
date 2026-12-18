@@ -548,12 +548,10 @@ static int cmpoff(const void *a, const void *b)
     const item *x = *(item *const *)a, *y = *(item *const *)b;
     return (x->off > y->off) - (x->off < y->off);
 }
-static size_t pack1(item *it, int n, int order, int best)
+/* the items placed in the order o (top: the item that set the arena's top, if asked) */
+static size_t pack_in(item **o, int n, int best, int *topi)
 {
-    item **o = malloc((size_t)(n + 1) * sizeof *o), **pl = malloc((size_t)(n + 1) * sizeof *pl);
-    for (int i = 0; i < n; i++) o[i] = &it[i];
-    pk_order = order;
-    qsort(o, (size_t)n, sizeof *o, cmpitem);
+    item **pl = malloc((size_t)(n + 1) * sizeof *pl);
     size_t top = 0;
     int np = 0;
     for (int i = 0; i < n; i++) {
@@ -576,10 +574,55 @@ static size_t pack1(item *it, int n, int order, int best)
         int lo = 0, hi = np;   /* (after the equal offsets) */
         while (lo < hi) { const int m = (lo + hi) / 2; if (pl[m]->off <= at) lo = m + 1; else hi = m; }
         memmove(pl + lo + 1, pl + lo, (size_t)(np - lo) * sizeof *pl), pl[lo] = a, np++;
-        if (at + a->b > top) top = at + a->b;
+        if (at + a->b > top) {
+            top = at + a->b;
+            if (topi) *topi = i;
+        }
     }
-    free(o), free(pl);
+    free(pl);
     return top;
+}
+static size_t pack1(item *it, int n, int order, int best)
+{
+    item **o = malloc((size_t)(n + 1) * sizeof *o);
+    for (int i = 0; i < n; i++) o[i] = &it[i];
+    pk_order = order;
+    qsort(o, (size_t)n, sizeof *o, cmpitem);
+    const size_t top = pack_in(o, n, best, nullptr);
+    free(o);
+    return top;
+}
+/* NWC_MEM_SEARCH=n: n orders tried after the best of the 8 (a seeded local search: the item that set the top moved earlier,
+   or two of the 400 placed first swapped; kept when the arena is no larger) - the offsets only, the same every run. mega2's
+   P512 training at 12G (a4t): the live peak 92.6 B/vox, packed 106.9 -> 99.6 in 7000 orders */
+static size_t pack_search(item *it, int n, int order, int best, size_t cur, long iters)
+{
+    item **o = malloc((size_t)(n + 1) * sizeof *o), **p = malloc((size_t)(n + 1) * sizeof *p);
+    for (int i = 0; i < n; i++) o[i] = &it[i];
+    pk_order = order;
+    qsort(o, (size_t)n, sizeof *o, cmpitem);
+    int ti = 0, tj = 0;
+    size_t t = pack_in(o, n, best, &ti);
+    uint64_t r = 0x9e3779b97f4a7c15ull;
+    const int big = n < 400 ? n : 400;
+    for (long k = 0; k < iters && n > 1; k++) {
+        memcpy(p, o, sizeof *p * (size_t)n);
+        r ^= r << 13, r ^= r >> 7, r ^= r << 17;
+        if (r & 1) {   /* (the top's item placed earlier) */
+            const int j = (int)((r >> 1) % (uint64_t)(ti + 1));
+            item *a = p[ti];
+            memmove(p + j + 1, p + j, sizeof *p * (size_t)(ti - j)), p[j] = a;
+        } else {
+            const int a = (int)((r >> 1) % (uint64_t)big), b = (int)((r >> 21) % (uint64_t)big);
+            item *x = p[a];
+            p[a] = p[b], p[b] = x;
+        }
+        const size_t u = pack_in(p, n, best, &tj);
+        if (u <= t) t = u, ti = tj, memcpy(o, p, sizeof *o * (size_t)n);
+    }
+    if (t <= cur) pack_in(o, n, best, nullptr);   /* (its offsets left in it[]) */
+    free(o), free(p);
+    return t;
 }
 static size_t pack(item *it, int n)
 {
@@ -596,17 +639,24 @@ static size_t pack(item *it, int n)
     }
     size_t best = (size_t)-1;
     size_t *off = malloc(sizeof *off * (size_t)(n + 1));
+    int bo = 0, bb = 0;
     for (int o = 0; o < 4; o++)
         for (int bf = 0; bf < 2; bf++) {
             if (!(orders & (1 << o)) && !(o == 0 && !orders)) continue;
             const size_t t = pack1(it, n, o, bf);
             if (nwc_mem_report()) fprintf(stderr, "nwc mem pack: order %d %s fit: %.1f MB\n", o, bf ? "best" : "first", (double)t / 1e6);
             if (t < best) {
-                best = t;
+                best = t, bo = o, bb = bf;
                 for (int i = 0; i < n; i++) off[i] = it[i].off;
             }
         }
-    for (int i = 0; i < n; i++) it[i].off = off[i];
+    const char *ms = getenv("NWC_MEM_SEARCH");
+    const long iters = ms ? atol(ms) : 0;
+    const size_t t = iters > 0 ? pack_search(it, n, bo, bb, best, iters) : (size_t)-1;
+    if (iters > 0 && nwc_mem_report()) fprintf(stderr, "nwc mem pack: searched %ld orders: %.1f -> %.1f MB\n", iters, (double)best / 1e6, (double)(t < best ? t : best) / 1e6);
+    if (t <= best) best = t;
+    else
+        for (int i = 0; i < n; i++) it[i].off = off[i];
     free(off);
     if (getenv("NWC_PACK_CHECK")) {   /* (debugging: no two buffers live at once share an address) */
         int bad = 0;

@@ -970,6 +970,26 @@ static int big_reads(const nt_node *t, int64_t big, const nt_node **one, int *nb
         if (!big_reads(t->in[k], big, one, nb, bud)) return 0;
     return 1;
 }
+/* NWC_STAGE_PART=1 (grad.c stage_part): a staged rounding of a channel concat whose parts start at 32-channel block boundaries,
+   each part reading one stored tensor - each block of the staging reads one, as big_reads asks of the whole */
+static int cat_blocks(const nt_node *t)
+{
+    const char *e = getenv("NWC_STAGE_PART");
+    if (!(e && !strcmp(e, "1"))) return 0;
+    const nt_node *s = t->in[0], *p[8];
+    int n = 0;
+    while (s->op == OP_ADD && s->nin == 2 && n < 7) p[n++] = s->in[1], s = s->in[0];
+    p[n++] = s;
+    if (n < 2) return 0;
+    for (int i = 0; i < n; i++) {
+        const nt_node *q = p[i], *one = nullptr;
+        int nb = 0, bud = 256;
+        if (q->op != OP_PAD || q->a[1] % 32 || !big_reads(q->in[0], nwc_numel(q), &one, &nb, &bud) || nb != 1) return 0;
+        for (int d = 0; d < q->rank; d++)
+            if (d != 1 && (q->a[d] || q->b[d])) return 0;
+    }
+    return 1;
+}
 /* an integer expression's value at the variables var (ok cleared where it is not one: a load, a float) */
 static int64_t ieval(const xpool *x, int e, const int64_t *var, int *ok)
 {
@@ -4885,7 +4905,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             }
             int ok = 1, nu = 0, nb = 0, bud = 256;
             const nt_node *one = nullptr;
-            ok &= big_reads(t->in[0], nwc_numel(t), &one, &nb, &bud) && nb == 1;
+            ok &= (big_reads(t->in[0], nwc_numel(t), &one, &nb, &bud) && nb == 1) || cat_blocks(t);
             for (int r = 0; r < nr; r++) ok &= roots[r] != t;
             for (int j = i + 1; ok && j < n; j++) {
                 const nt_node *u = L.g.list[j];
