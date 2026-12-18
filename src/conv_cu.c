@@ -646,14 +646,18 @@ static void header(sbuf *b, const jprog *p, int ki, int nthr, int minb)
           "F void dc_xred(unsigned long long *p, unsigned long long lo, unsigned long long hi) {\n"
           "    atomicAdd(&p[0], lo & 0xffffffffull), atomicAdd(&p[1], lo >> 32), atomicAdd(&p[2], hi & 0xffffffffull);\n"
           "    atomicAdd(&p[3], (unsigned long long)((long long)hi >> 32)); }\n"
-          "F double dc_xget(const unsigned long long *p) {\n"
+          "F double dc_xgetn(const unsigned long long *p, int R, long long xo, long long st) {\n"
           "    const volatile unsigned long long *q = (const volatile unsigned long long *)p;\n"
-          "    const unsigned long long d0 = q[0], d1 = q[1], d2 = q[2], d3 = q[3];\n"
+          "    unsigned long long d0 = q[0], d1 = q[1], d2 = q[2], d3 = q[3];\n"
+          "    for (int r = 1; r < R; r++) {\n"
+          "        const volatile unsigned long long *u = q + xo + (r - 1) * st;\n"
+          "        d0 += u[0], d1 += u[1], d2 += u[2], d3 += u[3];\n    }\n"
           "    unsigned long long lo = d0 + (d1 << 32), hi = (d1 >> 32) + (lo < d0 ? 1ull : 0ull) + d2 + (d3 << 32);\n"
           "    const int neg = (long long)hi < 0;\n"
           "    if (neg) lo = ~lo + 1ull, hi = ~hi + (lo == 0ull ? 1ull : 0ull);\n"
           "    const double r = ((double)hi * 0x1p64 + (double)lo) * 0x1p-48;\n"
           "    return neg ? -r : r; }\n"
+          "#define dc_xget(p) dc_xgetn(p, 1, 0ll, 0ll)\n"
           /* the codecs of mxq.inc as instructions (nwc_enc_e4m3 = cvt.rn.satfinite.e4m3x2.f32, nwc_e2m1 = ... e2m1x2): branch free;
              mxq.inc's software codecs on a GPU without them (e4m3 before sm_89, e2m1 before sm_100a) */
           "#if __CUDA_ARCH__ >= 890\n"
@@ -994,7 +998,31 @@ static int64_t st_off(const kern *k, int a)   /* accumulator a's first sum */
     for (int i = 0; i < a; i++) o += (st_nb(k, i) ? 1 : k->dc[1]) * st_groups(k, i);
     return o;
 }
-int64_t nwc_conv_part_floats(const kern *k) { return 9 * st_off(k, st_nacc(k)) + 2; }
+/* replicas of the exact sums (NWC_ST_REP, default 16; 1: one copy): block b adds into copy b % R, the stats_fin kernel adds the
+   copies' digit words (exact: the same totals whatever R) - one copy took every block's 128 atomics onto the same 128 words (mega2
+   at 512^3: 262144 blocks a conv, 7 % of the step). Copy 0 where it was; copies 1.. after the flags and counter, 8 E floats each */
+static int st_rep(void)
+{
+    static int r = 0;
+    if (!r) {
+        const char *e = getenv("NWC_ST_REP");
+        r = e && atoi(e) > 0 ? atoi(e) : 16;
+    }
+    return r;
+}
+static int64_t st_xo(const kern *k) { return (9 * st_off(k, st_nacc(k)) + 3) / 2; }   /* (copy 1's first word, in 64-bit words) */
+int64_t nwc_conv_part_floats(const kern *k)
+{
+    const int64_t E = st_off(k, st_nacc(k));
+    return st_rep() > 1 ? 2 * st_xo(k) + (st_rep() - 1) * 8 * E : 9 * E + 2;
+}
+/* the block's copy of the sums (A: the slot's first word) */
+static void st_copy(sbuf *b, const kern *k)
+{
+    if (st_rep() > 1)
+        sb(b, "        A += blockIdx.x %% %d ? %lldll + (int64_t)(blockIdx.x %% %d - 1) * %lldll : 0ll;\n", st_rep(), (long long)st_xo(k), st_rep(),
+           (long long)(4 * st_off(k, st_nacc(k))));
+}
 static int st_dbl(const kern *k);
 /* fwd_store_qx: the warps' float slots fit its staged tile's unused 33rd column (a shared memory footprint as before them: the
    blocks an SM stay) */
@@ -1131,7 +1159,8 @@ static void stats_flush(sbuf *b, const kern *k, const dplan *c)
         for (int i = 0; i < k->nst; i++)
             if (k->stk[i] == 1) i1 = i;
             else if (k->stk[i] == 2) i2 = i;
-        sb(b, "    __syncthreads();\n    {\n        unsigned long long *const A = (unsigned long long *)b%d, *const xq = (unsigned long long *)ssw;\n", ps);
+        sb(b, "    __syncthreads();\n    {\n        unsigned long long *A = (unsigned long long *)b%d, *const xq = (unsigned long long *)ssw;\n", ps);
+        st_copy(b, k);
         sb(b, "        unsigned long long ql[%d][%d], qh[%d][%d];\n", R, NA, R, NA);
         sb(b, "        for (int r = 0; r < %d; r++) {\n            const int e = threadIdx.x + r * %d;\n", R, c->nthr);
         sb(b, "            for (int a = 0; a < %d; a++) ql[r][a] = qh[r][a] = 0ull;\n", NA);
@@ -1185,7 +1214,8 @@ static void stats_flush(sbuf *b, const kern *k, const dplan *c)
         /* a thread a channel and accumulator: its warps' slots added and made fixed point side by side (a group's thread doing
            its channels' one after another, doubles at 1/64 rate, was the conv's tail), then over ssw (read by then) as 128-bit
            pairs; the group's thread adds those (integers: exact, in any order) */
-        sb(b, "    __syncthreads();\n    {\n        unsigned long long *const A = (unsigned long long *)b%d, *const xq = (unsigned long long *)ssw;\n", ps);
+        sb(b, "    __syncthreads();\n    {\n        unsigned long long *A = (unsigned long long *)b%d, *const xq = (unsigned long long *)ssw;\n", ps);
+        st_copy(b, k);
         sb(b, "        unsigned long long ql[%d], qh[%d];\n", (NA * c->BM + c->nthr - 1) / c->nthr, (NA * c->BM + c->nthr - 1) / c->nthr);
         sb(b, "        for (int r = 0; r < %d; r++) {\n            const int q = threadIdx.x + r * %d;\n            ql[r] = qh[r] = 0ull;\n", (NA * c->BM + c->nthr - 1) / c->nthr, c->nthr);
         sb(b, "            if (q < %d) {\n                const int a = q / %d, e = q %% %d;\n", NA * c->BM, c->BM, c->BM);
@@ -1216,7 +1246,8 @@ static void stats_flush(sbuf *b, const kern *k, const dplan *c)
         sb(b, "    }\n");
         return;
     }
-    sb(b, "    __syncthreads();\n    {\n        unsigned long long *const A = (unsigned long long *)b%d;\n", ps);
+    sb(b, "    __syncthreads();\n    {\n        unsigned long long *A = (unsigned long long *)b%d;\n", ps);
+    st_copy(b, k);
     for (int a = 0; a < st_nacc(k); a++) {
         const int64_t G = st_groups(k, a), Cg = c->Co / G;
         sb(b, "        for (int c = threadIdx.x; c < %d; c += %d) {\n", c->BM, c->nthr);
@@ -1250,24 +1281,25 @@ static void stats_fin(sbuf *b, const jprog *p, int ki, const char *name)
     header(b, p, ki, T, 1);
     kname = k0;
     sb(b, "    const unsigned long long *const A = (const unsigned long long *)b%d;\n", ps);
+    sb(b, "#define DC_XG(i) dc_xgetn(A + 4 * (i), %d, %lldll, %lldll)\n", st_rep(), (long long)st_xo(k), (long long)(4 * E));   /* (the copies' sum: st_rep) */
     sb(b, "    const float *const fl = (const float *)b%d + %lldll;\n", ps, (long long)(8 * E));
     int i1 = -1, i2 = -1;
     for (int i = 0; i < k->nst; i++)
         if (k->stk[i] == 1) i1 = i;
         else if (k->stk[i] == 2) i2 = i;
         else
-            sb(b, "    for (int e = threadIdx.x; e < %lld; e += %d) b%d[e] += (float)dc_xget(A + 4 * (%lldll + e)) + fl[%lldll + e];\n",
+            sb(b, "    for (int e = threadIdx.x; e < %lld; e += %d) b%d[e] += (float)DC_XG(%lldll + e) + fl[%lldll + e];\n",
                (long long)((st_nb(k, i) ? 1 : k->dc[1]) * k->stg[i]), T, k->sts[i], (long long)st_off(k, i), (long long)st_off(k, i));
     if (i1 >= 0) {   /* a variance's: about c, the group's mean as a float (the shift the m2 kernel reads) */
         const long long o1 = st_off(k, i1), o2 = st_off(k, i2), on = st_off(k, k->nst);
         sb(b, "    for (int e = threadIdx.x; e < %lld; e += %d) {\n", (long long)(k->dc[1] * k->shg), T);
-        sb(b, "        const double s1 = dc_xget(A + 4 * (%lldll + e)), s2 = dc_xget(A + 4 * (%lldll + e)), m = dc_xget(A + 4 * (%lldll + e));\n", o1, o2, on);
+        sb(b, "        const double s1 = DC_XG(%lldll + e), s2 = DC_XG(%lldll + e), m = DC_XG(%lldll + e);\n", o1, o2, on);
         sb(b, "        const float f = fl[%lldll + e] + fl[%lldll + e] + fl[%lldll + e], c = m > 0.0 ? (float)(s1 / m) : 0.f;\n", o1, o2, on);
         sb(b, "        b%d[e] = (float)(s1 - m * (double)c) + f;\n", k->sts[i1]);
         sb(b, "        b%d[e] = (float)(s2 - (double)c * (2.0 * s1 - m * (double)c)) + f;\n", k->sts[i2]);
         sb(b, "        b%d[e] = c + f;\n    }\n", k->shs1 - 1);
     }
-    sb(b, "}\n");
+    sb(b, "#undef DC_XG\n}\n");
 }
 int nwc_conv_fin(const kern *k) { return k->kind == K_CONV && k->nst && k->part; }
 
