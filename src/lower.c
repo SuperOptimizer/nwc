@@ -1217,14 +1217,40 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         for (int d = 0; d < 10; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
         k->ga = expr(L, X, v, 0), k->gbx = expr(L, t->in[1], v + 5, 0);
         const int xd = k->wxd = nwc_wgq_xdirect(p, k);
+        /* NWC_WGQ_ZCAP=<bytes> (K/M/G suffixes): the workspace past it split along z into zn (prep, conv) pairs, each over its
+           chunk's output planes (4-plane units) and a plane either side, the later conv adding to the sums */
+        const char *zc = getenv("NWC_WGQ_ZCAP");
+        int zn = 1;
+        if (zc && *zc) {
+            char *e;
+            double cap = strtod(zc, &e);
+            cap *= *e == 'G' || *e == 'g' ? 0x1p30 : *e == 'M' || *e == 'm' ? 0x1p20 : *e == 'K' || *e == 'k' ? 0x1p10 : 1;
+            const int64_t zmax = (dc[7] + 3) / 4;
+            for (zn = 1; zn < zmax; zn++) {
+                k->wzn = zn > 1 ? zn : 0, k->wzs = 0;
+                if ((double)nwc_conv_wgq_bytes(k) <= cap) break;
+            }
+        }
+        k->wzn = zn > 1 ? zn : 0, k->wzs = 0;
         const int ws = new_slot(p, NT_I32, (nwc_conv_wgq_bytes(k) + 3) / 4);
-        k->out = ws;
-        kern *c = new_kern(L, out);
-        c->kind = K_CONV, c->dmx = wdmx, c->aux = ws, c->wxd = xd;
-        memcpy(c->dc, dc, sizeof c->dc);
-        if (xd) {   /* (the CONV's own x load, v0..v4 as the prep's) */
-            for (int d = 0; d < 10; d++) c->p.vext[d] = ext[d], v[d] = x_var(&c->p, d);
-            c->ga = expr(L, X, v, 0);
+        int pi = (int)(k - p->k);
+        for (int s = 0; s < zn; s++) {
+            if (s) {   /* (the chunk's prep: the operands' expressions again) */
+                kern *q = new_kern(L, ws);
+                q->kind = K_CONVW, q->dmx = wdmx, q->qseed = (uint64_t)t->a[7], q->wxd = xd, q->wzn = zn, q->wzs = s;
+                memcpy(q->dc, dc, sizeof q->dc);
+                for (int d = 0; d < 10; d++) q->p.vext[d] = ext[d], v[d] = x_var(&q->p, d);
+                q->ga = expr(L, X, v, 0), q->gbx = expr(L, t->in[1], v + 5, 0);
+                pi = (int)(q - p->k);
+            }
+            p->k[pi].out = ws;
+            kern *c = new_kern(L, out);
+            c->kind = K_CONV, c->dmx = wdmx, c->aux = ws, c->wxd = xd, c->wzn = zn > 1 ? zn : 0, c->wzs = s;
+            memcpy(c->dc, dc, sizeof c->dc);
+            if (xd) {   /* (the CONV's own x load, v0..v4 as the prep's) */
+                for (int d = 0; d < 10; d++) c->p.vext[d] = ext[d], v[d] = x_var(&c->p, d);
+                c->ga = expr(L, X, v, 0);
+            }
         }
         return;
     }
