@@ -595,12 +595,12 @@ static int qst_pf(const kern *k)
 }
 /* the GPU writer's thread-a-position form (qst_pf) over PT sub-tiles of 32 positions between its barriers, not one: their
    loads in flight together (a tile's values, a barrier, its codes, a barrier: mega2's level-0 inline-upsample concat writer
-   waited out a load round trip a 32-position tile, x11 its floor). NWC_QST_PT=n (1: as before); not with channel sums or
-   a value's index (nst, nxo) */
+   waited out a load round trip a 32-position tile). NWC_QST_PT=n, default 1: job 928 (RTX PRO 6000, P512) level 0's writer
+   36.6 -> 28.6 ms at 2 and 4, level 1's 7.3 -> 21.5 / 15.8 (8: 41.9 / 15.2); not with channel sums or a value's index (nst, nxo) */
 static int qst_pt(const kern *k)
 {
     static int pt = -1;
-    if (pt < 0) pt = getenv("NWC_QST_PT") ? atoi(getenv("NWC_QST_PT")) : 4, pt = pt < 1 ? 1 : pt > 8 ? 8 : pt;
+    if (pt < 0) pt = getenv("NWC_QST_PT") ? atoi(getenv("NWC_QST_PT")) : 1, pt = pt < 1 ? 1 : pt > 8 ? 8 : pt;
     if (pt == 1 || k->kind != K_QST || k->nst || k->nxo || qst_small(k) || qst_v32(k, nullptr) || qst_wide(k) || qst_cl(k) || !qst_pf(k)) return 1;
     return pt;
 }
@@ -1385,13 +1385,23 @@ static int tmap_cutmix(void)
     if (v < 0) v = !getenv("NWC_TMAP_CUTMIX") || atoi(getenv("NWC_TMAP_CUTMIX"));
     return v;
 }
+/* (a sum of 4 or fewer terms an output too: the adjoint of a 2x upsample's axis pass, an expand's sum of 2, read a
+   channels-last fp8 data gradient a 64-byte position apart a lane and wrote it row-major - mega2's level-0 one x5.7 its floor
+   on the RTX PRO 6000. Its outputs may pass 2^31 (64-bit indices where the ranges need them). NWC_TMAP_RED=0: not) */
+static int tmap_red(const kern *k)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_TMAP_RED") && !strcmp(getenv("NWC_TMAP_RED"), "0"));
+    return on && k->redop == R_SUM && k->nred == 1 && k->red[0] >= 2 && k->red[0] <= 4;
+}
 int nwc_cu_tmap(const kern *k, int *vo, int *vi)
 {
     static int off = -1;
     if (off < 0) off = getenv("NWC_NO_TMAP") && strcmp(getenv("NWC_NO_TMAP"), "0");
     const int64_t total = prod(k->shape, 0, k->rank);
-    if (off || k->kind != K_MAP || k->redop != R_NONE || k->fast || k->dw || k->nxo || k->p.x[k->root].ty != TY_F || total >= (1ll << 31) ||
-        !k->p.prog)
+    const int red = tmap_red(k);
+    if (off || k->kind != K_MAP || (k->redop != R_NONE && !red) || k->fast || k->dw || k->nxo || k->p.x[k->root].ty != TY_F ||
+        total >= (red ? 1ll << 40 : 1ll << 31) || !k->p.prog)
         return 0;
     int o = -1;
     for (int d = 0; d < k->rank; d++)
@@ -1412,7 +1422,8 @@ int nwc_cu_tmap(const kern *k, int *vo, int *vi)
     int bi = -1;
     for (int d = 0; d < k->rank; d++)
         if (cnt[d] && (bi < 0 || cnt[d] > cnt[bi])) bi = d;
-    if (bi < 0 || (cnt[bi] < co && !(tmap_cutmix() && tmap_cut(k, o) >= 0))) return 0;
+    if (bi < 0 || (cnt[bi] < co && (red || !(tmap_cutmix() && tmap_cut(k, o) >= 0)))) return 0;
+    if (red && nwc_cu_tmap_tiles(k, o, bi) >= (1ll << 31)) return 0;
     *vo = o, *vi = bi;
     return 1;
 }
@@ -1469,7 +1480,7 @@ static void emit_tmap(sbuf *b, const jprog *p, const kern *k, int vo, int vi)
     const int64_t EO = k->shape[vo], EI = k->shape[vi], no = (EO + 31) / 32, ni = (EI + 31) / 32, nt = nwc_cu_tmap_tiles(k, vo, vi);
     int64_t rest[NT_MAXDIM];
     for (int d = 0; d < k->rank; d++) rest[d] = d == vo || d == vi ? 1 : k->shape[d];
-    const int cut = tmap_cut(k, vo);
+    const int red = k->redop != R_NONE, cut = red ? -1 : tmap_cut(k, vo);
     sb(b, "    __shared__ float tl[32][33];\n    const int tx = threadIdx.x & 31, ty = threadIdx.x >> 5;\n");
     sb(b, "    for (int tile = blockIdx.x; tile < %s; tile += gridDim.x) {\n", num('i', nt));
     sb(b, "        const int o0 = (int)%s * 32, i0 = (int)%s * 32, r = (int)%s;\n", umod("(unsigned)tile", no), umod(udiv("(unsigned)tile", no), ni),
@@ -1482,7 +1493,12 @@ static void emit_tmap(sbuf *b, const jprog *p, const kern *k, int vo, int vi)
         sb(b, "            const int v%d = %s, v%d = %s;\n", vo, ph ? "o0 + tx" : "o0 + j", vi, ph ? "i0 + j" : "i0 + tx");
         unravel32(b, 0, k->rank, rest, "r", 12);
         sb(b, "            if (v%d < %s && v%d < %s) {\n", vo, num('l', EO), vi, num('l', EI));
-        if (!ph) {
+        if (!ph && red) {   /* (the sum's terms in order, as the thread-an-output form adds them) */
+            sb(b, "                float acc = 0;\n                #pragma unroll\n                for (int v%d = 0; v%d < %d; v%d++) {\n", k->rank, k->rank,
+               (int)k->red[0], k->rank);
+            emit_sub(b, k, k->root, 20);
+            sb(b, "                    acc += t%d;\n                }\n                tl[j][tx] = acc;\n", k->root);
+        } else if (!ph) {
             emit_sub(b, k, cut >= 0 ? cut : k->root, 16);
             sb(b, "                tl[j][tx] = t%d;\n", cut >= 0 ? cut : k->root);
         } else if (cut >= 0) {   /* (the rest of the expression, its loads along the output) */
@@ -1720,10 +1736,10 @@ char *nwc_emit_cu_one(const jprog *p, int ki)
     return b.s;
 }
 
-static int lift_eq(void)   /* (NWC_LIFT_EQ=0: a slot of 2^31 elements unlifted, as before) */
+static int lift_eq(void)   /* (NWC_LIFT_EQ=1: a slot of 2^31 elements lifted too - job 925, RTX PRO 6000 P512: no change) */
 {
     static int on = -1;
-    if (on < 0) on = !(getenv("NWC_LIFT_EQ") && !strcmp(getenv("NWC_LIFT_EQ"), "0"));
+    if (on < 0) on = getenv("NWC_LIFT_EQ") && !strcmp(getenv("NWC_LIFT_EQ"), "1");
     return on;
 }
 /* a GPU map's sizes as its arguments (lift_on) unless an index could pass 2^31 (the fast divisions' range); NWC_NO_LIFT=1: never */
