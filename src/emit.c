@@ -535,11 +535,12 @@ static void emit_c_gemm(sbuf *b, const jprog *p, int ki);
 static int qst_wide(const kern *k);
 static int qst_small(const kern *k);
 static int qst_v32(const kern *k, int *lds);
+static int qst_pt(const kern *k);
 int64_t nwc_qst_tiles(const kern *k)
 {
     if (qst_small(k) || qst_v32(k, nullptr)) return (prod(k->shape, 0, k->rank) + 255) / 256;
-    const int64_t nb = k->shape[k->rank - 1], G = qst_wide(k);
-    return (prod(k->shape, 0, k->rank) / nb + 31) / 32 * (G ? (nb + G - 1) / G : nb);
+    const int64_t nb = k->shape[k->rank - 1], G = qst_wide(k), T = 32 * qst_pt(k);
+    return (prod(k->shape, 0, k->rank) / nb + T - 1) / T * (G ? (nb + G - 1) / G : nb);
 }
 static int big_load(const kern *k, int e, int64_t *best, int depth);
 /* the elements read by the loads under e whose index moves by more than one element along the block's channel (a row-major
@@ -591,6 +592,17 @@ static int qst_pf(const kern *k)
 {
     const char *e = getenv("NWC_QST_POS");
     return !(e && !strcmp(e, "0")) && k->red[0] <= 32;
+}
+/* the GPU writer's thread-a-position form (qst_pf) over PT sub-tiles of 32 positions between its barriers, not one: their
+   loads in flight together (a tile's values, a barrier, its codes, a barrier: mega2's level-0 inline-upsample concat writer
+   waited out a load round trip a 32-position tile, x11 its floor). NWC_QST_PT=n (1: as before); not with channel sums or
+   a value's index (nst, nxo) */
+static int qst_pt(const kern *k)
+{
+    static int pt = -1;
+    if (pt < 0) pt = getenv("NWC_QST_PT") ? atoi(getenv("NWC_QST_PT")) : 4, pt = pt < 1 ? 1 : pt > 8 ? 8 : pt;
+    if (pt == 1 || k->kind != K_QST || k->nst || k->nxo || qst_small(k) || qst_v32(k, nullptr) || qst_wide(k) || qst_cl(k) || !qst_pf(k)) return 1;
+    return pt;
 }
 /* a bf16 writer of narrow channel blocks (a channels-last tensor padded to 4: 4 channels a block): a tile G blocks of its 32
    positions (G * bw = 32 channels) instead of one, so that a position's run of 64 bytes is stored by 8 neighbouring threads
@@ -867,14 +879,17 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
     /* GPU: a thread block per tile of 32 positions x one channel block. The values go through shared memory, read along the
        positions (coalesced for a row-major source); then 8 threads a position, cpt channels each, find the block's scale with
        shuffles and store their run of codes. */
-    const int cpt = (bw + 15) / 16 * 2;
-    sb(b, "    __shared__ float qt[%d];\n", 33 * bw);   /* ([channel][33 positions]: conflict-free along either) */
+    const int cpt = (bw + 15) / 16 * 2, PT = pf ? qst_pt(k) : 1;
+    sb(b, "    __shared__ float qt[%d];\n", 33 * bw * PT);   /* ([channel][33 positions]: conflict-free along either) */
     if (cl) {
         sb(b, "    const int64_t v%d = (int)threadIdx.x %% %d;\n", r, bw);
         emit_level(b, &L, 1, 4);
     }
     sb(b, "    for (int64_t tb = blockIdx.x; tb < %s; tb += gridDim.x) {\n", num('l', nwc_qst_tiles(k)));
-    sb(b, "        const int64_t blk = (int64_t)%s, pos0 = (int64_t)%s * 32;\n", umod("(unsigned)tb", nb), udiv("(unsigned)tb", nb));
+    if (PT > 1) sb(b, "        const int64_t blk = (int64_t)%s, pos00 = (int64_t)%s * %d;\n        #pragma unroll\n        for (int u = 0; u < %d; u++) {\n"
+                      "        const int64_t pos0 = pos00 + u * 32;\n        float *const qtu = qt + u * %d;\n", umod("(unsigned)tb", nb), udiv("(unsigned)tb", nb),
+                  32 * PT, PT, 33 * bw);
+    else sb(b, "        const int64_t blk = (int64_t)%s, pos0 = (int64_t)%s * 32;\n", umod("(unsigned)tb", nb), udiv("(unsigned)tb", nb));
     if (pf) {   /* (qst_pf: a thread one position of the tile, its index terms once, then the channels 8 apart) */
         sb(b, "        {\n            const int pl = threadIdx.x & 31, ok = pos0 + pl < %s;\n", num('l', np));
         sb(b, "            const int64_t p = (ok ? pos0 + pl : %s) * %s + blk;\n", num('l', np - 1), num('l', nb));
@@ -897,7 +912,8 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
             emit_sub(b, k, k->root, 16);
             sub_lvl = nullptr;
         } else emit_level(b, &L, 2, 16);
-        sb(b, "                qt[c * 33 + pl] = ok ? t%d : 0.0f;\n            }\n        }\n        __syncthreads();\n", k->root);
+        sb(b, "                %s[c * 33 + pl] = ok ? t%d : 0.0f;\n            }\n        }\n%s        __syncthreads();\n", PT > 1 ? "qtu" : "qt", k->root,
+           PT > 1 ? "        }\n" : "");
     } else {
     sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", 32 * bw);
     if (cl) sb(b, "            const int pl = e / %d;\n            float val = 0.0f;\n", bw);
@@ -917,9 +933,11 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
               "            for (int j = 0; j < 32; j++) s += qt[threadIdx.x * 33 + j];\n"
               "            atomicAdd(&b%d[(int64_t)%s * %s + blk * %d + threadIdx.x], s);\n        }\n",
            bw, bw, num('l', C), k->sts[0], udiv("(unsigned)pos0", k->stg[0] ? k->stg[0] : np + 32), num('l', C), bw);
+    if (PT > 1) sb(b, "        #pragma unroll\n        for (int u = 0; u < %d; u++) {\n        const int64_t pos0 = pos00 + u * 32;\n        const float *const qtu = qt + u * %d;\n",
+                   PT, 33 * bw);
     sb(b, "        {\n            const int pl = threadIdx.x >> 3, j0 = (threadIdx.x & 7) * %d;\n", cpt);
     sb(b, "            const int64_t pos = pos0 + pl, p = pos * %s + blk;\n", num('l', nb));
-    for (int i = 0; i < cpt; i++) sb(b, "            float w%d = j0 + %d < %d ? qt[(j0 + %d) * 33 + pl] : 0.0f;\n", i, i, bw, i);
+    for (int i = 0; i < cpt; i++) sb(b, "            float w%d = j0 + %d < %d ? %s[(j0 + %d) * 33 + pl] : 0.0f;\n", i, i, bw, PT > 1 ? "qtu" : "qt", i);
     if (dt != ST_BF16) {
         sb(b, "            uint32_t am = 0;\n");
         for (int i = 0; i < cpt; i++) sb(b, "            w%d = nwc_mx_ftz(w%d);\n            am = (nwc_bits(w%d) & 0x7fffffffu) > am ? nwc_bits(w%d) & 0x7fffffffu : am;\n", i, i, i, i);
@@ -945,7 +963,7 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
             else sb(b, "b%d[p * %d + j0 + %d] = (uint8_t)nwc_enc_e4m3(g%d);\n", o, bw, i, i);
         }
     }
-    sb(b, "            }\n        }\n        __syncthreads();\n    }\n}\n");
+    sb(b, "            }\n        }\n%s        __syncthreads();\n    }\n}\n", PT > 1 ? "        }\n" : "");
     lv_free(&L);
 }
 
@@ -1702,6 +1720,12 @@ char *nwc_emit_cu_one(const jprog *p, int ki)
     return b.s;
 }
 
+static int lift_eq(void)   /* (NWC_LIFT_EQ=0: a slot of 2^31 elements unlifted, as before) */
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_LIFT_EQ") && !strcmp(getenv("NWC_LIFT_EQ"), "0"));
+    return on;
+}
 /* a GPU map's sizes as its arguments (lift_on) unless an index could pass 2^31 (the fast divisions' range); NWC_NO_LIFT=1: never */
 static int lift_ok(const jprog *p, const kern *k)
 {
@@ -1715,7 +1739,7 @@ static int lift_ok(const jprog *p, const kern *k)
     int sl[NWC_KSLOTS];
     const int ns = kslots(p, k, sl);
     for (int i = 0; i < ns; i++)
-        if (p->slot[sl[i]].numel > (1ll << 31)) return 0;   /* (2^31 exactly: its last index 2^31 - 1 still fits - mega2 P512's
+        if (p->slot[sl[i]].numel > (1ll << 31) || (p->slot[sl[i]].numel == (1ll << 31) && !lift_eq())) return 0;   /* (2^31 exactly: its last index 2^31 - 1 still fits - mega2 P512's
                                                                 level-0 16-channel tensors, their GroupNorm sums 64-bit, x9 their floor) */
     return 1;
 }
@@ -1824,7 +1848,7 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
                 const int64_t S = chred_lin(k, x->b, &inv);
                 if (!S && !inv) continue;
                 /* (32-bit where the slot and the steps fit: 64-bit products cost the loop more than the unravelling saved) */
-                const int w32 = p->slot[x->a].numel <= (1ll << 31) && (R / F + 1) * (S < 0 ? -S : S) < (1ll << 31);
+                const int w32 = (p->slot[x->a].numel < (1ll << 31) || (p->slot[x->a].numel == (1ll << 31) && lift_eq())) && (R / F + 1) * (S < 0 ? -S : S) < (1ll << 31);
                 sb(b, "        %s lb%d;\n        {\n            const int64_t q = f;\n", w32 ? "int" : "int64_t", nlin);
                 if (k->rperm) sb(b, "            const int64_t qp = (int64_t)%s * %s + (int64_t)%s;\n", umod("(unsigned)q", k->rperm), num('l', k->red[0] / k->rperm),
                                  udiv("(unsigned)q", k->rperm));
