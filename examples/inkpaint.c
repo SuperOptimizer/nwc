@@ -5,7 +5,8 @@
 
    Items (written by the data prep; zstd-compressed): a 64-byte header "INKP1" + int32 S, style, nch (10), then nch u8 planes of
    S^3 (z y x): ct, M (shell 0 / 1), cos phase and sin phase ((v + 1) 127.5), signed distance to the recto surface (128 + 4 d,
-   clipped), unit normal x y z ((n + 1) 127.5), ink known (0 / 1), ink probability (0..255). The model reads ct / 127.5 - 1.
+   clipped), unit normal x y z ((n + 1) 127.5), ink known (0 / 1), ink probability (0..255). The model reads ct / 127.5 - 1;
+   a 10th conditioning plane, the CT's papyrus occupancy, is computed at load (item_occ).
 
      build/examples/inkpaint train --items LIST [--steps N --batch B --crop S --lr 2e-4 --save F.safetensors --init F
                                    --cond-drop 0.15 --style-drop 0.1 --seed S --log F]
@@ -84,7 +85,55 @@ static void gauss(uint64_t *s, float *dst, int64_t n)
 }
 
 /* ---- items ---- */
-typedef struct { int S, style; uint8_t *pl; } item;   /* pl: NPL planes of S^3 */
+typedef struct { int S, style; uint8_t *pl; } item;   /* pl: NPL planes of S^3 and the occupancy */
+/* scipy.ndimage.gaussian_filter(x, sigma) (truncate 4, mode reflect: d c b a | a b c d), in place on [Z][H][W] */
+static void gauss3(double *x, int Z, int H, int W, double sigma)
+{
+    const int r = (int)(4 * sigma + 0.5), dims[3] = {Z, H, W};
+    double *k = malloc(sizeof(double) * (size_t)(2 * r + 1)), sum = 0;
+    for (int i = -r; i <= r; i++) sum += k[i + r] = exp(-0.5 * i * i / (sigma * sigma));
+    for (int i = 0; i <= 2 * r; i++) k[i] /= sum;
+    const int64_t n = (int64_t)Z * H * W, str[3] = {(int64_t)H * W, W, 1};
+    const int m = Z > H ? (Z > W ? Z : W) : (H > W ? H : W);
+    double *line = malloc(sizeof(double) * (size_t)m), *o = malloc(sizeof(double) * (size_t)m);
+    for (int ax = 0; ax < 3; ax++) {
+        const int len = dims[ax];
+        for (int64_t base = 0; base < n; base++) {
+            if ((base / str[ax]) % len) continue;
+            for (int q = 0; q < len; q++) line[q] = x[base + q * str[ax]];
+            for (int q = 0; q < len; q++) {
+                double s = 0;
+                for (int i = -r; i <= r; i++) {
+                    int p = q + i;
+                    while (p < 0 || p >= len) p = p < 0 ? -p - 1 : 2 * len - p - 1;
+                    s += k[i + r] * line[p];
+                }
+                o[q] = s;
+            }
+            for (int q = 0; q < len; q++) x[base + q * str[ax]] = o[q];
+        }
+    }
+    free(k), free(line), free(o);
+}
+static int cmpd(const void *a, const void *b) { const double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+/* the papyrus occupancy of an item's CT (plane OCC, 0 / 1): gauss OCC_SIGMA, above p10 + OCC_FRAC (p90 - p10) of the item's blurred
+   CT. Its ink-vs-no-ink AUC per shell voxel on 20 held-back Paris 4 items: 0.532 (the raw CT's 0.520; sigma 3: 0.538, 4: 0.544) */
+enum { OCC = NPL };
+#define OCC_SIGMA 2.0
+#define OCC_FRAC 0.4
+static void item_occ(item *it)
+{
+    const int64_t S = it->S, V = S * S * S;
+    double *d = malloc(sizeof(double) * (size_t)V), *srt = malloc(sizeof(double) * (size_t)V);
+    for (int64_t i = 0; i < V; i++) d[i] = it->pl[i];
+    gauss3(d, (int)S, (int)S, (int)S, OCC_SIGMA);
+    memcpy(srt, d, sizeof(double) * (size_t)V);
+    qsort(srt, (size_t)V, sizeof(double), cmpd);
+    const double lo = srt[(V - 1) / 10], hi = srt[(V - 1) * 9 / 10], th = lo + OCC_FRAC * (hi - lo);
+    for (int64_t i = 0; i < V; i++) it->pl[OCC * V + i] = d[i] > th;
+    free(d), free(srt);
+}
+
 static int item_read(const char *path, item *it)
 {
     FILE *f = fopen(path, "rb");
@@ -105,12 +154,13 @@ static int item_read(const char *path, item *it)
     const int64_t S = h[0];
     if (S < 8 || S > 1024 || h[1] < 0 || h[1] >= NSTY || h[2] != NPL || raw != 64 + (unsigned long long)(NPL * S * S * S))
         return free(b), fprintf(stderr, "inkpaint: %s: bad header (S %d, style %d, planes %d)\n", path, h[0], h[1], h[2]), -1;
-    it->S = (int)S, it->style = h[1], it->pl = malloc((size_t)(NPL * S * S * S));
+    it->S = (int)S, it->style = h[1], it->pl = malloc((size_t)((NPL + 1) * S * S * S));
     memcpy(it->pl, b + 64, (size_t)(NPL * S * S * S));
     free(b);
+    item_occ(it);
     return 0;
 }
-/* a crop of side C at (z0, y0, x0), flipped per axis (bit a: axis z y x), into x0 [C^3] and cond [9][C^3] (floats) */
+/* a crop of side C at (z0, y0, x0), flipped per axis (bit a: axis z y x), into x0 [C^3] and cond [IP_NCOND][C^3] (floats) */
 static void item_crop(const item *it, int C, int z0, int y0, int x0, unsigned flip, float *x, float *cond)
 {
     const int64_t S = it->S, V = S * S * S, c3 = (int64_t)C * C * C;
@@ -128,6 +178,7 @@ static void item_crop(const item *it, int C, int z0, int y0, int x0, unsigned fl
                 cond[4 * c3 + o] = flip & 4 ? -nx : nx, cond[5 * c3 + o] = flip & 2 ? -ny : ny, cond[6 * c3 + o] = flip & 1 ? -nz : nz;
                 const int known = p[8 * V] != 0;
                 cond[7 * c3 + o] = known ? 1.f : 0.f, cond[8 * c3 + o] = known ? p[9 * V] / 255.f : 0.f;
+                cond[9 * c3 + o] = p[OCC * V] ? 1.f : 0.f;
             }
 }
 
@@ -140,7 +191,7 @@ static void batch_alloc(batch *b, int B, int C)
 {
     const size_t c3 = (size_t)C * (size_t)C * (size_t)C;
     *b = (batch){B, C, malloc(sizeof(float) * B * c3), malloc(sizeof(float) * B * c3), malloc(sizeof(float) * (size_t)B),
-                 malloc(sizeof(float) * 256 * (size_t)B), calloc((size_t)B * NSTY, sizeof(float)), malloc(sizeof(float) * 9 * B * c3)};
+                 malloc(sizeof(float) * 256 * (size_t)B), calloc((size_t)B * NSTY, sizeof(float)), malloc(sizeof(float) * IP_NCOND * B * c3)};
 }
 static nt batch_loss(const batch *b)
 {
@@ -148,7 +199,7 @@ static nt batch_loss(const batch *b)
     nt x0 = nt_input(NT_F32, 5, (int64_t[]){B, 1, C, C, C}, b->x0), eps = nt_input(NT_F32, 5, (int64_t[]){B, 1, C, C, C}, b->eps);
     nt tv = nt_input(NT_F32, 5, (int64_t[]){B, 1, 1, 1, 1}, b->t);
     return ip_loss(P, x0, eps, tv, nt_input(NT_F32, 2, (int64_t[]){B, 256}, b->four), nt_input(NT_F32, 2, (int64_t[]){B, NSTY}, b->sty),
-                   nt_input(NT_F32, 5, (int64_t[]){B, 9, C, C, C}, b->cond));
+                   nt_input(NT_F32, 5, (int64_t[]){B, IP_NCOND, C, C, C}, b->cond));
 }
 /* fill b from items: crops, flips, t ~ logit-normal(0, 1), noise; ink condition dropped to unknown with p cd, style to 0 with p sd */
 static void batch_fill(batch *b, const item *its, int nit, uint64_t *s, double cd, double sd)
@@ -158,7 +209,7 @@ static void batch_fill(batch *b, const item *its, int nit, uint64_t *s, double c
         const item *it = its + (int)(unif(s) * nit) % nit;
         const int m = it->S - b->C;
         const int z0 = (int)(unif(s) * (m + 1)), y0 = (int)(unif(s) * (m + 1)), x0 = (int)(unif(s) * (m + 1));
-        float *cond = b->cond + 9 * c3 * i;
+        float *cond = b->cond + IP_NCOND * c3 * i;
         item_crop(it, b->C, z0, y0, x0, (unsigned)(mix64(s) & 7), b->x0 + c3 * i, cond);
         if (unif(s) < cd) memset(cond + 7 * c3, 0, sizeof(float) * (size_t)(2 * c3));
         memset(b->sty + NSTY * i, 0, NSTY * sizeof(float));
@@ -202,7 +253,7 @@ static void build_once(int C)   /* every parameter, then their EMA states */
 {
     batch b;
     batch_alloc(&b, 1, C);
-    memset(b.x0, 0, sizeof(float) * (size_t)C * C * C), memset(b.eps, 0, sizeof(float) * (size_t)C * C * C), memset(b.cond, 0, sizeof(float) * 9 * (size_t)C * C * C);
+    memset(b.x0, 0, sizeof(float) * (size_t)C * C * C), memset(b.eps, 0, sizeof(float) * (size_t)C * C * C), memset(b.cond, 0, sizeof(float) * IP_NCOND * (size_t)C * C * C);
     b.t[0] = 0.5f, ip_four(0.5, b.four), b.sty[0] = 1;
     nt_step_begin();
     (void)batch_loss(&b);
@@ -282,7 +333,7 @@ static void velocity(int C, const float *x, const float *x0, const float *cond, 
     ip_four(t, four);
     nt_step_begin();
     nt xt = nt_input(NT_F32, 5, (int64_t[]){1, 1, C, C, C}, x), xx = nt_input(NT_F32, 5, (int64_t[]){1, 1, C, C, C}, x0);
-    nt in = ip_input(xt, xx, nt_input(NT_F32, 5, (int64_t[]){1, 9, C, C, C}, cond));
+    nt in = ip_input(xt, xx, nt_input(NT_F32, 5, (int64_t[]){1, IP_NCOND, C, C, C}, cond));
     nt_out(ip_net(P, in, nt_input(NT_F32, 2, (int64_t[]){1, 256}, four), nt_input(NT_F32, 2, (int64_t[]){1, NSTY}, sty)), v);
     nt_step_end();
 }
@@ -306,14 +357,14 @@ static int sample_main(int argc, char **argv)
     if (nt_load_safetensors(w)) return fprintf(stderr, "inkpaint: cannot load %s\n", w), 1;
     ema_to_params();
     const int64_t c3 = (int64_t)C * C * C;
-    float *x0 = malloc(sizeof(float) * (size_t)c3), *cond = malloc(sizeof(float) * 9 * (size_t)c3), *cno = malloc(sizeof(float) * 9 * (size_t)c3),
+    float *x0 = malloc(sizeof(float) * (size_t)c3), *cond = malloc(sizeof(float) * IP_NCOND * (size_t)c3), *cno = malloc(sizeof(float) * IP_NCOND * (size_t)c3),
           *x = malloc(sizeof(float) * (size_t)c3), *v = malloc(sizeof(float) * (size_t)c3), *vu = malloc(sizeof(float) * (size_t)c3), sty[NSTY] = {0};
     item_crop(&it, C, 0, 0, 0, 0, x0, cond);
     sty[it.style] = 1;
     if (!strcmp(ink, "erase")) for (int64_t i = 0; i < c3; i++) cond[7 * c3 + i] = 1, cond[8 * c3 + i] = 0;
     else if (!strcmp(ink, "none")) memset(cond + 7 * c3, 0, sizeof(float) * (size_t)(2 * c3));
     else if (strcmp(ink, "keep")) return fprintf(stderr, "inkpaint: --ink keep|erase|none\n"), 2;
-    memcpy(cno, cond, sizeof(float) * 9 * (size_t)c3);
+    memcpy(cno, cond, sizeof(float) * IP_NCOND * (size_t)c3);
     for (int64_t i = 0; i < c3; i++) cno[7 * c3 + i] = 1, cno[8 * c3 + i] = 0;   /* (the guidance's reference: no ink) */
     gauss(&seed, x, c3);
     for (int k = 0; k < K; k++) {
@@ -365,11 +416,11 @@ static void ref_batch(batch *b, uint64_t *s)
     gauss(s, b->x0, RB * c3), gauss(s, b->eps, RB * c3);
     for (int i = 0; i < RB; i++) {
         b->t[i] = (float)(0.2 + 0.6 * i), ip_four(b->t[i], b->four + 256 * i), b->sty[NSTY * i + 3 * i + 1] = 1;
-        float *c = b->cond + 9 * c3 * i;
+        float *c = b->cond + IP_NCOND * c3 * i;
         for (int64_t j = 0; j < c3; j++) {
             c[j] = unif(s) < 0.4 ? 1.f : 0.f;
-            for (int k = 1; k < 9; k++) c[k * c3 + j] = (float)(unif(s) * 2 - 1);
-            c[7 * c3 + j] = unif(s) < 0.5 ? 1.f : 0.f;
+            for (int k = 1; k < IP_NCOND; k++) c[k * c3 + j] = (float)(unif(s) * 2 - 1);
+            c[7 * c3 + j] = unif(s) < 0.5 ? 1.f : 0.f, c[9 * c3 + j] = unif(s) < 0.5 ? 1.f : 0.f;
         }
     }
 }
@@ -395,7 +446,7 @@ static int refgen_main(const char *dir)
     ref_batch(&b, &s);
     const int64_t c3 = RC * RC * RC;
     wfile(dir, "x0.f32", b.x0, RB * c3), wfile(dir, "eps.f32", b.eps, RB * c3), wfile(dir, "t.f32", b.t, RB), wfile(dir, "sty.f32", b.sty, RB * NSTY);
-    wfile(dir, "cond.f32", b.cond, 9 * RB * c3);
+    wfile(dir, "cond.f32", b.cond, IP_NCOND * RB * c3);
     printf("inkpaint refgen: %d parameters, inputs %d x %d^3 -> %s\n", NPS, RB, RC, dir);
     return 0;
 }
@@ -415,7 +466,7 @@ static int ref_main(const char *dir)
     if (nt_load_safetensors(p)) return fprintf(stderr, "inkpaint: cannot load %s\n", p), 1;
     const int64_t c3 = RC * RC * RC;
     batch b = {RB, RC, rfile(dir, "x0.f32", RB * c3), rfile(dir, "eps.f32", RB * c3), rfile(dir, "t.f32", RB), nullptr, rfile(dir, "sty.f32", RB * NSTY),
-               rfile(dir, "cond.f32", 9 * RB * c3)};
+               rfile(dir, "cond.f32", IP_NCOND * RB * c3)};
     b.four = malloc(sizeof(float) * 256 * RB);
     for (int i = 0; i < RB; i++) ip_four(b.t[i], b.four + 256 * i);
     static const char *GN[] = {"net.cin.weight", "net.t.0.weight", "net.sty.weight", "net.enc0.0.film.weight", "net.enc3.1.c2.weight", "net.down2.weight",
@@ -434,7 +485,7 @@ static int ref_main(const char *dir)
     nt_grad(l, NG, wrt, g);
     nt_out(l, &loss);
     for (int i = 0; i < NG; i++) gv[i] = malloc(sizeof(float) * (size_t)nt_numel(wrt[i])), nt_out(g[i], gv[i]);
-    nt x0 = nt_input(NT_F32, 5, (int64_t[]){RB, 1, RC, RC, RC}, b.x0), cd = nt_input(NT_F32, 5, (int64_t[]){RB, 9, RC, RC, RC}, b.cond);
+    nt x0 = nt_input(NT_F32, 5, (int64_t[]){RB, 1, RC, RC, RC}, b.x0), cd = nt_input(NT_F32, 5, (int64_t[]){RB, IP_NCOND, RC, RC, RC}, b.cond);
     nt_out(ip_net(P, ip_input(nt_input(NT_F32, 5, (int64_t[]){RB, 1, RC, RC, RC}, b.eps), x0, cd), nt_input(NT_F32, 2, (int64_t[]){RB, 256}, b.four),
                   nt_input(NT_F32, 2, (int64_t[]){RB, NSTY}, b.sty)),
            vel);
@@ -456,10 +507,11 @@ static int bench_main(int argc, char **argv)
     const int B = atoi(opt(argc, argv, "--batch", "4")), C = atoi(opt(argc, argv, "--crop", "64")), steps = atoi(opt(argc, argv, "--steps", "10"));
     if (B < 1 || C < 8 || C % 8 || steps < 1) return 2;
     const int64_t S = C + 16, V = S * S * S;
-    item it = {(int)S, 1, malloc((size_t)(NPL * V))};
+    item it = {(int)S, 1, malloc((size_t)((NPL + 1) * V))};
     uint64_t s = 5;
     for (int64_t i = 0; i < NPL * V; i++) it.pl[i] = (uint8_t)(mix64(&s) & 255);
     for (int64_t i = 0; i < V; i++) it.pl[V + i] = (uint8_t)(i % 5 == 0);
+    item_occ(&it);
     build_once(C);
     nt *ps = malloc(sizeof(nt) * (size_t)NPS);
     for (int i = 0; i < NPS; i++) ps[i] = PS[i].p;

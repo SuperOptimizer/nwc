@@ -3,7 +3,8 @@
    real: x_t = (1 - t) x0 + t eps inside M, the target v = eps - x0, the loss over M only.
 
    Input [N][IP_CIN][S^3]: x_t M (0 outside the shell), M, the context x0 (1 - M), cos / sin of the sheet phase, the signed
-   distance to the recto surface / 8, the unit normal (3), ink known (0 / 1), ink probability (0 where unknown). The
+   distance to the recto surface / 8, the unit normal (3), ink known (0 / 1), ink probability (0 where unknown), the real
+   CT's papyrus occupancy (its sheet / gap geometry, inside the shell too: what erase keeps; ~no ink signal). The
    embedding (256): MLP(sin / cos of 1000 t, 128 frequencies) + the scroll's style row (a learned table; row 0 "unknown").
    A 3D U-Net: conv3 to 32, levels 32 64 128 256 (S, S/2, S/4, S/8), 2 residual blocks a level down and up (GN(8) SiLU conv3,
    FiLM (1 + a, b) from the embedding, GN SiLU conv3, 1^3 skip when the width changes), a stride-2 conv3 down, nearest 2x +
@@ -17,7 +18,7 @@
 
 typedef nt (*ip_par_fn)(int rank, const int64_t *shape, double init, const char *name);   /* init > 0 normal std, 0 zeros, < 0 const */
 
-enum { IP_CIN = 11, IP_LEVELS = 4, IP_NB = 2, IP_DE = 256, IP_FOUR = 256 };
+enum { IP_CIN = 12, IP_NCOND = 10, IP_LEVELS = 4, IP_NB = 2, IP_DE = 256, IP_FOUR = 256 };
 static const int IP_CH[IP_LEVELS] = {32, 64, 128, 256};
 
 typedef struct {
@@ -105,13 +106,13 @@ static void ip_four(double t, float *f)   /* [sin | cos] of 1000 t 10000^(-i/128
         f[i] = (float)sin(a), f[128 + i] = (float)cos(a);
     }
 }
-/* the network's input from x_t (only its shell part is read), x0 and the 9 conditioning planes cond [N][9][S^3]
-   (M, cos, sin, sdist / 8, n x y z, known, p): [x_t M, M, x0 (1 - M), cond[1..8]] */
+/* the network's input from x_t (only its shell part is read), x0 and the IP_NCOND conditioning planes cond [N][10][S^3]
+   (M, cos, sin, sdist / 8, n x y z, known, p, occupancy): [x_t M, M, x0 (1 - M), cond[1..9]] */
 static nt ip_input(nt xt, nt x0, nt cond)
 {
     const int64_t N = nt_dim(cond, 0), S = nt_dim(cond, 2);
     nt M = nt_slice(cond, (int64_t[]){0, 0, 0, 0, 0}, (int64_t[]){N, 1, S, S, S});
-    nt rest = nt_slice(cond, (int64_t[]){0, 1, 0, 0, 0}, (int64_t[]){N, 9, S, S, S});
+    nt rest = nt_slice(cond, (int64_t[]){0, 1, 0, 0, 0}, (int64_t[]){N, IP_NCOND, S, S, S});   /* (end, exclusive) */
     return nt_concat(4, (nt[]){nt_mul(xt, M), M, nt_mul(x0, nt_sub(nt_const(1), M)), rest}, 1);
 }
 /* rectified-flow loss: x0 [N][1][S^3], eps likewise, t [N] (as tv [N][1][1][1][1] and its features four), cond as above:
