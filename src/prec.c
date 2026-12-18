@@ -1375,6 +1375,11 @@ static char *auto_choice(int nr, nt_node *const *roots, const int *kinds, nt_nod
             nwc_remark("prec", 1, nullptr, -1, nullptr, "prec-rules-fallback", -1, "NWC_PREC=search on this net, and its line in src/prectab.inc",
                        "auto found no table line for signature %016llx / sites %016llx (%d sites, %s): unchecked rules", (unsigned long long)sig,
                        (unsigned long long)ssig, ns, train ? "training: the bf16 baseline" : "inference");
+            /* (NWC_CONV_FP8 on the bf16 baseline does nothing: it only adds sites, and the rules keep them bf16) */
+            if (train && !getenv("NWC_PREC_SET") && nwc_conv_fp8())
+                fprintf(stderr, "nwc prec: WARNING: NWC_CONV_FP8=1 is set, but this training graph has no table line and runs the bf16 baseline: "
+                        "the flag changes NO kernel. Give the formats with NWC_PREC_SET=<file> (NWC_PREC_SITES lists the sites), or add the net's "
+                        "line to src/prectab.inc\n");
         }
     }
     if (verbose()) {
