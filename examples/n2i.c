@@ -7,7 +7,10 @@
                                                    in one pass into a u8 zarr of the same shape, window and attributes (volcomp q 1)
    Options (any mode, after the mode's arguments): --width W (16; the checkpoint's), --arch A (1: trilinear upsampling; 2: learned, faster, less S/N), --blend B: add back B of the high band (the
    residual x - f(x) less its sigma-1 Gaussian) of what the net removed (default 0), --below L: tiles whose input is all
-   <= L u8 levels (air, the area outside the scanned disc) are not run and keep the input (volume: 110)
+   <= L u8 levels (air, the area outside the scanned disc) are not run and keep the input (volume: 110); volume --mask M.npy --mz Z
+   [--mdil D]: a 1/4-resolution keep mask (u8 .npy (nz, ny, nx), vc_tomography's convention; plane 0 at input slice Z): input voxels
+   farther than D mask cells (default 7: 28 voxels, beyond the net's 26-voxel reach) from a kept cell are set to 0 before inference (voxels
+   beyond the mask's grid take its nearest cell), so tiles wholly outside are skipped and written as 0; the output inside the mask is unchanged
    The net: 3 levels of two 3^3 convs (widths W, 2W, 4W; leaky ReLU 0.1), max-pool down, trilinear up + concat, a 1^3 head added to
    the input (a residual); no normalisation, so tiled inference is exact. Values are scaled by 1/0.05 cm inside. N2I_W sets W (24). */
 #include <math.h>
@@ -210,6 +213,56 @@ static int Vc = 1;
 static float Vq = 1;
 #include <sys/stat.h>
 static float Below = 110;
+static uint8_t *Mk;   /* --mask: the dilated 1/4 keep mask, Mz planes from input slice Mz0 */
+static int64_t Ms[3], Mz0;
+static int Mdil = 7;
+static int mask_load(const char *path)   /* a u8 C-order 3-D .npy, dilated by Mdil cells (a cube, separable maxima) */
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    char h[512];
+    if (fread(h, 1, 10, f) != 10 || memcmp(h, "\x93NUMPY", 6)) return fclose(f), -1;
+    const int hl = h[8] | h[9] << 8;
+    if (hl >= (int)sizeof h || fread(h, 1, (size_t)hl, f) != (size_t)hl) return fclose(f), -1;
+    h[hl] = 0;
+    const char *sp = strstr(h, "'shape': (");
+    if (!strstr(h, "'|u1'") || strstr(h, "'fortran_order': True") || !sp ||
+        sscanf(sp + 10, "%lld, %lld, %lld", (long long *)&Ms[0], (long long *)&Ms[1], (long long *)&Ms[2]) != 3) return fclose(f), -1;
+    const size_t n = (size_t)Ms[0] * Ms[1] * Ms[2];
+    uint8_t *a = malloc(n), *t = malloc(n);
+    if (!a || !t || fread(a, 1, n, f) != n) return fclose(f), free(a), free(t), -1;
+    fclose(f);
+    const int64_t st[3] = {Ms[1] * Ms[2], Ms[2], 1};
+    for (int ax = 0; ax < 3; ax++) {   /* max over [i - D, i + D] along each axis */
+        for (size_t i = 0; i < n; i++) {
+            const int64_t c = (int64_t)(i / st[ax]) % Ms[ax];
+            uint8_t m = 0;
+            for (int64_t d = -Mdil; d <= Mdil && !m; d++)
+                if (c + d >= 0 && c + d < Ms[ax]) m = a[(int64_t)i + d * st[ax]] != 0;
+            t[i] = m;
+        }
+        uint8_t *x = a;
+        a = t, t = x;
+    }
+    free(t), Mk = a;
+    return 0;
+}
+static void mask_apply(float *v, int64_t za, int64_t ya, int64_t bz, int64_t by, int64_t nx)   /* zero the input outside the mask */
+{
+    /* voxels beyond the mask's grid (before plane 0, after its last, the last 1-3 rows / columns a 1/4 grid leaves) take its nearest
+       cell: a volume edge the mask reaches keeps its input there, so the net's output near it is the unmasked run's */
+    for (int64_t k = 0; k < bz; k++) {
+        int64_t mz = za + k - Mz0;
+        mz = mz < 0 ? 0 : mz / 4 >= Ms[0] ? Ms[0] - 1 : mz / 4;
+        for (int64_t r = 0; r < by; r++) {
+            float *row = v + ((size_t)k * by + r) * nx;
+            const int64_t my = (ya + r) / 4 < Ms[1] ? (ya + r) / 4 : Ms[1] - 1;
+            const uint8_t *m = Mk + ((size_t)mz * Ms[1] + my) * Ms[2];
+            for (int64_t x = 0; x < nx; x++)
+                if (!m[x / 4 < Ms[2] ? x / 4 : Ms[2] - 1]) row[x] = 0;
+        }
+    }
+}
 static char *slurp(const char *p)
 {
     FILE *f = fopen(p, "rb");
@@ -253,6 +306,7 @@ static void *rd_blk(void *p)   /* reader thread: the block's input, f32 u8 level
     const double t = now();
     b->v = malloc((size_t)b->bz * b->by * j->sh[2] * 4), b->o = malloc((size_t)b->bz * b->by * j->sh[2] * 4);
     b->err = !b->v || !b->o || nt_arr_read(j->a, (int64_t[]){b->za, b->ya, 0, b->bz, b->by, j->sh[2]}, NT_D_F32, b->v);
+    if (!b->err && Mk) mask_apply(b->v, b->za, b->ya, b->bz, b->by, j->sh[2]);
     j->s += now() - t;
     return nullptr;
 }
@@ -389,6 +443,17 @@ int main(int argc, char **argv)
             for (int j = i; j + 2 <= argc; j++) argv[j] = argv[j + 2];
             argc -= 2, i--;
         }
+    const char *mpath = nullptr;
+    for (int i = 1; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--mask") || !strcmp(argv[i], "--mz") || !strcmp(argv[i], "--mdil")) {
+            if (argv[i][3] == 'a') mpath = argv[i + 1];
+            else if (argv[i][3] == 'z') Mz0 = atoll(argv[i + 1]);
+            else Mdil = atoi(argv[i + 1]);
+            for (int j = i; j + 2 <= argc; j++) argv[j] = argv[j + 2];
+            argc -= 2, i--;
+        }
+    if (mpath && mask_load(mpath)) return fprintf(stderr, "n2i: cannot read the mask %s (a u8 3-D .npy)\n", mpath), 1;
+    if (mpath) printf("n2i: mask %s: %lld x %lld x %lld at 1/4 from input slice %lld, dilated %d cells\n", mpath, (long long)Ms[0], (long long)Ms[1], (long long)Ms[2], (long long)Mz0, Mdil);
     if (argc == 5 && !strcmp(argv[1], "volume")) {
         if (Blend < 0) Blend = 0;
         return volume(argv[2], argv[3], argv[4]);
@@ -400,6 +465,6 @@ int main(int argc, char **argv)
     if (argc == 6 && !strcmp(argv[1], "infer") && sscanf(argv[3], "%lld,%lld,%lld", (long long *)&sh[0], (long long *)&sh[1], (long long *)&sh[2]) == 3)
         return infer(argv[2], sh, argv[4], argv[5]);
     fprintf(stderr, "usage: n2i train MODEL STEPS nz,ny,nx PREFIX... | n2i infer MODEL nz,ny,nx IN.f32 OUT.f32 | n2i volume MODEL IN.zarr OUT.zarr "
-                    "[--width W] [--blend B] [--below L]\n");
+                    "[--width W] [--blend B] [--below L] [--mask M.npy --mz Z [--mdil D]]\n");
     return 2;
 }
