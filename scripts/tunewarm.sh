@@ -12,13 +12,15 @@
 # -n: the plan only. NET: winding (infer and train, the atlas checkpoint), n2i (recon's denoiser: a random width-16 model and a
 # synthetic 128x512x2048 scan, inferred as recon runs it - NWC_GEMM=bf16, 128x512x512 tiles), megaink (mega's ink inference:
 # SuperOptimizer/mega at MEGA_REV built on this tree, wsm2's checkpoint at tile 192 in fp8 with fp8 attention, its data from
-# the private HF repo verditelabs/mega-ckpt by the token header HF_HDR) or a net of examples/nets (train 2 steps, infer 1).
-# Default: the priority nets (winding, ultra, ufsm_tiny, lasagna, ink3d, n2i, megaink). No kernels go to HF (the
+# the private HF repo verditelabs/mega-ckpt by the token header HF_HDR), megaft (mega's ink fine-tune at side 192 in Q3: * 88888,
+# NWC_CONV_FP8, bf16 masters, AdamW8, 3 steps on a synthetic item, m4a4deg-s8's checkpoint from the same repo) or a net of
+# examples/nets (train 2 steps, infer 1).
+# Default: the priority nets (winding, ultra, ufsm_tiny, lasagna, ink3d, n2i, megaink, megaft). No kernels go to HF (the
 # user's rule: no build artifacts there); the picks come back in build/tunewarm.txt.
 set -u
 dry=0
 [ "${1:-}" = -n ] && { dry=1; shift; }
-NETS=${*:-winding ultra ufsm_tiny lasagna ink3d n2i megaink}
+NETS=${*:-winding ultra ufsm_tiny lasagna ink3d n2i megaink megaft}
 here=$(cd "$(dirname "$0")/.." && pwd)
 MCC=${NWC_MCC:-$HOME/.local/mcc/mcc}
 GPU=${TUNEWARM_GPU:-vast}
@@ -70,6 +72,26 @@ for n in $NETS; do
             make -s -C "$D/src" -j"$(nproc)" MCC="$MCC" > "$LOG/mega.build.txt" 2>&1 || echo "tunewarm: mega's build or data failed"
         mkdir -p "$D/out"
         run megaink.infer env NWC_ATTN_FP8=1 "$D/src/build/mega" infer "$IF" "$D/mbench/p4h-b0/vol9.zarr" "$D/out" --tile 192
+    elif [ "$n" = megaft ]; then   # (mega's ink fine-tune as production trains it: the dg base at side 192, Q3 - every site e4m3
+        # ("* 88888"), NWC_CONV_FP8, bf16 masters, AdamW8; a few steps on a synthetic 192^3 item: the kernels depend on the shapes
+        # alone. SuperOptimizer/mega at MEGA_FT_REV with this tree as its nwc, as megaink; its starting checkpoint (m4a4deg-s8's
+        # eval-3000) from verditelabs/mega-ckpt by the token header)
+        D=$here/build/tunewarm/megaft H=${HF_HDR:-/root/.hf_hdr} U=https://huggingface.co/verditelabs/mega-ckpt/resolve/main
+        R=${MEGA_FT_REV:-7327378c002ad11a1fbdb812a381d5b3acdce892} C=$D/m4a4deg-s8.nwc
+        mkdir -p "$D"
+        { [ -d "$D/src/.git" ] || git clone -q https://github.com/SuperOptimizer/mega "$D/src"; } && git -C "$D/src" fetch -q origin "$R" && git -C "$D/src" checkout -q "$R" &&
+            { rmdir "$D/src/third_party/nwc" 2> /dev/null; [ -e "$D/src/third_party/nwc/.git" ] || git clone -q "$here" "$D/src/third_party/nwc"; } &&
+            git -C "$D/src/third_party/nwc" fetch -q "$here" HEAD && git -C "$D/src/third_party/nwc" checkout -q FETCH_HEAD &&
+            { [ -s "$C" ] || curl -sfL --retry 3 -H @"$H" "$U/init/m4a4deg-s8.nwc.zst" | zstd -dcq > "$C"; } && [ -s "$C" ] &&
+            make -s -C "$D/src" -j"$(nproc)" MCC="$MCC" > "$LOG/megaft.build.txt" 2>&1 || echo "tunewarm: mega's build or ft data failed"
+        for z in vol tgt; do   # (192^3 u8 zarrs, uncompressed: noise and a noisy target)
+            mkdir -p "$D/$z.zarr" && printf '%s' '{"zarr_format":2,"shape":[192,192,192],"chunks":[192,192,192],"dtype":"|u1","compressor":null,"fill_value":0,"order":"C","filters":null,"dimension_separator":"."}' > "$D/$z.zarr/.zarray" &&
+                head -c $((192 * 192 * 192)) /dev/urandom > "$D/$z.zarr/0.0.0"
+        done
+        printf 'syn\t%s\t%s\t-\t1\tprob\tbase:wsm2,scroll:frag-dls\n' "$D/vol.zarr" "$D/tgt.zarr" > "$D/items.tsv" && printf '* 88888\n' > "$D/q3.set"
+        rm -rf "$D/out"
+        run megaft.train env MEGA_CTPRIOR=0 MEGA_BASE_SRC=base:dg NWC_STORE_BF16=100 NWC_MASTER_BF16=1 NWC_ADAMW8=1 NWC_CONV_FP8=1 NWC_PREC_SET="$D/q3.set" \
+            "$D/src/build/mega" ft "$C" "$D/items.tsv" "$D/out" --side 192 --steps 3 --warmup 0 --seed 8
     elif [ "$n" = n2i ]; then   # (the kernels of recon's runs: a random model and scan give the same ones - a7da's n2ilint.sh)
         D=$here/build/tunewarm/n2i; mkdir -p "$D"
         printf '%s\n' '#include <stdio.h>' '#include <stdlib.h>' '#include <stdint.h>' \

@@ -114,6 +114,8 @@ static size_t qx_et(const dplan *c) { return ((size_t)c->R * c->TX * 33 + 1) / 2
 
 /* the block-scaled weight gradient's rounding kernel (emit_wgq_prep): its zero slot of 32 floats in shared memory */
 enum { WQ_ZS = 130 * 33 };
+/* wgq_xraw: x's stored rows in the CONV (kern wxd), 2 slots x 6 planes x 34 positions of 32 e4m3 codes, then their scale bytes */
+enum { WXD_POS = 34, WXD_CODES = 2 * 6 * WXD_POS * 32, WXD_RAW = (WXD_CODES + 2 * 6 * WXD_POS + 127) / 128 * 128 };
 static int plan_ok(const dplan *c)
 {
     if (c->vs && (c->wg || !c->bf || c->wino || c->t5 || c->WM != 1 || c->Cop != c->BM || c->BM != 16 * c->MT)) return 0;
@@ -224,6 +226,7 @@ static void plan(const kern *k, dplan *c)
             return;
         }
         c->nthr = 576, c->MB = 1, c->smem = (size_t)(4 * 18 + 2 * 4) * (1024 + 32 * c->mx);   /* (rings of x and g rows) */
+        if (k->wxd) c->smem += WXD_RAW;   /* (and x's stored rows: wgq_xraw) */
         /* chunks: the count whose blocks (pairs of 32-channel blocks each) fill their waves best within three waves (ultra
            nchunk: one block an SM); a unit is 4 planes x a pair x ys rows, ys halved while a chunk has fewer than 4 units */
         const int64_t pr = c->Cip / 32 * (c->Cop / 32), n = sms(), km = 512 / pr < 1 ? 1 : 512 / pr;
@@ -559,7 +562,7 @@ void nwc_conv_grid(const kern *k, unsigned grid[3], unsigned block[3], size_t *s
     grid[1] = grid[2] = 1, block[1] = block[2] = 1, *smem = 0, *zero = 0;
     if (c.wgq) {
         block[0] = (unsigned)c.nthr, *smem = c.smem;
-        if (k->kind == K_CONVW) grid[0] = (unsigned)(c.N * c.O[0] * c.O[1] * cdiv(c.O[2], 64)), grid[1] = (unsigned)((c.Cop > c.Cip ? c.Cop : c.Cip) / 32);
+        if (k->kind == K_CONVW) grid[0] = (unsigned)(c.N * c.O[0] * c.O[1] * cdiv(c.O[2], 64)), grid[1] = (unsigned)((k->wxd || c.Cop > c.Cip ? c.Cop : c.Cip) / 32);
         else grid[0] = (unsigned)c.chunks, grid[1] = (unsigned)(c.Cip / 32), grid[2] = (unsigned)(c.Cop / 32), *zero = c.chunks > 1;
         return;
     }
@@ -3469,18 +3472,20 @@ int64_t nwc_conv_wgq_bytes(const kern *k)
 {
     dplan c;
     plan(k, &c);
-    return wgq_xoff(&c) + 3 * wq_ku(&c) * c.Cip * (32 + wq_sb(&c));
+    return wgq_xoff(&c) + (k->wxd ? 0 : 3 * wq_ku(&c) * c.Cip * (32 + wq_sb(&c)));
 }
-/* the prep's operand (x: ga at v0..v4, else g: gbx at v5..v9) a plain load of a channels-last e2m1 slot whose 32-channel
-   blocks are 16 aligned bytes (index c + 32-aligned base, the block's scale one byte): the load node, else -1. Such an operand is
-   read a position a thread, a uint4 and a scale byte decoded to its 32 channels, not a byte and a scale byte per value */
+/* the prep's operand (x: ga at v0..v4, else g: gbx at v5..v9) a plain load of a channels-last e2m1 or e4m3 slot whose
+   32-channel blocks are 16 or 32 aligned bytes (index c + 32-aligned base, the block's scale one byte): the load node, else -1. Such
+   an operand is read a position a thread, one or two uint4 and a scale byte decoded to its 32 channels, not a byte and a scale byte
+   per value (the same values). NWC_WGQ_VEC=0: never; 4: e2m1 only */
 static int wq_fast(const jprog *p, const kern *k, int x)
 {
     const char *e = getenv("NWC_WGQ_VEC");
     if (e && !strcmp(e, "0")) return -1;
     const int r = x ? k->ga : k->gbx;
     const xn *l = &k->p.x[r];
-    if (l->k != X_LOAD || (int)p->slot[l->a].dt != ST_MX4 || nwc_slot_bw(&p->slot[l->a]) != 32) return -1;
+    const int dt = (int)p->slot[l->a].dt;
+    if (l->k != X_LOAD || (dt != ST_MX4 && !(dt == ST_MX8 && !(e && !strcmp(e, "4")))) || nwc_slot_bw(&p->slot[l->a]) != 32) return -1;
     const int vn = x ? 0 : 5, vc = vn + 1;
     static const int64_t pts[3][4] = {{0, 0, 0, 0}, {0, 1, 2, 3}, {0, 2, 1, 5}};
     for (int t = 0; t < 3; t++) {
@@ -3495,6 +3500,22 @@ static int wq_fast(const jprog *p, const kern *k, int x)
     }
     return r;
 }
+/* the wgq prep k's x read by its CONV itself (kern wxd: wgq_xraw, wgq_xq): an e4m3 weight gradient whose x is a stored e4m3 slot
+   read plainly (wq_fast), Ci a multiple of 32, the rings and the raw rows within shared memory. The x views' bytes (3 per value
+   written by the prep, read again by the CONV) become one read of the stored slot; the same rounding. Off unless NWC_WGQ_XD=1: on
+   mega ft (job 785, 5060 Ti) the prep's 64x32 192^3 went 8.2 -> 4.8 ms but its CONV 9.8 -> 16.6 (the rounding, 32 decodes a thread
+   a row, outweighs the 48 mmas a warp a row): 449 -> 460 ms of kernels a step. (Each thread decoding its 34 values once for all
+   three views, and a hardware e4m3x2 decode, would be the next try) */
+int nwc_wgq_xdirect(const jprog *p, const kern *k)
+{
+    const char *e = getenv("NWC_WGQ_XD");
+    if (!(e && !strcmp(e, "1")) || k->kind != K_CONVW || k->dmx != 1) return 0;
+    dplan c;
+    plan(k, &c);
+    if (!c.wgq || c.Ci % 32 || (size_t)(4 * 18 + 2 * 4) * 1056 + WXD_RAW > (size_t)nwc_gpu_smem()) return 0;
+    const int r = wq_fast(p, k, 1);
+    return r >= 0 && (int)p->slot[k->p.x[r].a].dt == ST_MX8;
+}
 /* the fast load of operand x's position i (of the shared slots from s0) for the prep */
 static void wq_vload(sbuf *b, const jprog *p, const kern *k, int x, const char *i, int s0, int ind)
 {
@@ -3506,11 +3527,20 @@ static void wq_vload(sbuf *b, const jprog *p, const kern *k, int x, const char *
     sb(b, "%*s    int64_t base;\n", ind, "");
     value(b, k, k->p.x[r].b, "base", ind + 4);
     sb(b, "%*s    float *const d = fs + (%d + %s) * 33;\n", ind, "", s0, i);
-    sb(b, "%*s    if (ok) {\n%*s        const uint4 w = *(const uint4 *)(b%d + (base >> 1));\n", ind, "", ind, "", s);
-    sb(b, "%*s        const float sc = nwc_mx_scale(b%d[%lldll + (base >> 5)]);\n", ind, "", s, (long long)nwc_slot_so(&p->slot[s]));
     static const char *const wc[4] = {"x", "y", "z", "w"};
-    for (int q = 0; q < 4; q++)
-        for (int h = 0; h < 8; h++) sb(b, "%*s        d[%d] = nwc_e2m1_dec(w.%s >> %d & 15u) * sc;\n", ind, "", 8 * q + h, wc[q], 4 * h);
+    if ((int)p->slot[s].dt == ST_MX8) {   /* (e4m3: 32 bytes, two uint4) */
+        sb(b, "%*s    if (ok) {\n%*s        const uint4 w0 = *(const uint4 *)(b%d + base), w1 = *(const uint4 *)(b%d + base + 16);\n", ind, "", ind, "", s, s);
+        sb(b, "%*s        const float sc = nwc_mx_scale(b%d[%lldll + (base >> 5)]);\n", ind, "", s, (long long)nwc_slot_so(&p->slot[s]));
+        for (int u = 0; u < 2; u++)
+            for (int q = 0; q < 4; q++)
+                for (int h = 0; h < 4; h++)
+                    sb(b, "%*s        d[%d] = nwc_dec_e4m3(w%d.%s >> %d & 255u) * sc;\n", ind, "", 16 * u + 4 * q + h, u, wc[q], 8 * h);
+    } else {
+        sb(b, "%*s    if (ok) {\n%*s        const uint4 w = *(const uint4 *)(b%d + (base >> 1));\n", ind, "", ind, "", s);
+        sb(b, "%*s        const float sc = nwc_mx_scale(b%d[%lldll + (base >> 5)]);\n", ind, "", s, (long long)nwc_slot_so(&p->slot[s]));
+        for (int q = 0; q < 4; q++)
+            for (int h = 0; h < 8; h++) sb(b, "%*s        d[%d] = nwc_e2m1_dec(w.%s >> %d & 15u) * sc;\n", ind, "", 8 * q + h, wc[q], 4 * h);
+    }
     sb(b, "%*s    } else\n%*s        for (int c = 0; c < 32; c++) d[c] = 0.f;\n%*s}\n", ind, "", ind, "", ind, "");
 }
 
@@ -3533,8 +3563,8 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    if (threadIdx.x < 32) fs[%d + threadIdx.x] = 0.f;\n", WQ_ZS);
     /* slots of 33 floats: g at x0 + i in slot i (64), x at x0 - 1 + i in slot 64 + i (66), then a zero slot; consecutive threads
        along the channels of a channels-last operand, else along x */
-    const int fg = CO % 32 == 0 && wq_fast(p, k, 0) >= 0, fx = CI % 32 == 0 && wq_fast(p, k, 1) >= 0;
-    if (fg && fx) {   /* both fast: g's 64 positions and x's 66 over the 128 threads */
+    const int fg = CO % 32 == 0 && wq_fast(p, k, 0) >= 0, fx = CI % 32 == 0 && wq_fast(p, k, 1) >= 0, nx = !k->wxd;   /* (wxd: g only) */
+    if (fg && fx && nx) {   /* both fast: g's 64 positions and x's 66 over the 128 threads */
         sb(b, "    for (int i = threadIdx.x; i < 130; i += 128) {\n");
         sb(b, "        if (i < 64) {\n            if (j < %lld) {\n", COP / 32);
         wq_vload(b, p, k, 0, "i", 0, 16);
@@ -3543,7 +3573,7 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
         sb(b, "        }\n    }\n");
     }
     for (int x = 0; x < 2; x++) {   /* (unrolled, 8 elements' loads in flight before their stores) */
-        if (fg && fx) break;
+        if ((fg && fx && nx) || (x && !nx)) break;
         if (x ? fx : fg) {
             sb(b, "    if (j < %lld)\n        for (int i = threadIdx.x; i < %d; i += 128)\n", (x ? CIP : COP) / 32, x ? 66 : 64);
             wq_vload(b, p, k, x, "i", x ? 64 : 0, 12);
@@ -3582,7 +3612,8 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
         sb(b, "    }\n");
     }
     sb(b, "    __syncthreads();\n");
-    sb(b, "    if (warp == 0 ? j >= %lld : j >= %lld) return;\n", COP / 32, CIP / 32);
+    if (nx) sb(b, "    if (warp == 0 ? j >= %lld : j >= %lld) return;\n", COP / 32, CIP / 32);
+    else sb(b, "    if (warp != 0 || j >= %lld) return;\n", COP / 32);
     sb(b, "    const int isg = warp == 0, kx = warp - 1, q = lane >> 3;\n");
     /* (a lane past the block's real channels reads the zero slot) */
     if (CO % 32 || CI % 32) sb(b, "    const int lz = lane >= (isg ? (j < %lld ? 32 : %lld) : (j < %lld ? 32 : %lld));\n", CO / 32, CO % 32 ? CO % 32 : 32, CI / 32, CI % 32 ? CI % 32 : 32);
@@ -3664,6 +3695,64 @@ static void wgq_load(sbuf *b, const dplan *c, const char *r)
     sb(b, "                    asm volatile(\"cp.async.cg.shared.global [%%0], [%%1], 16, %%2;\" :: \"r\"(gr + (uint32_t)(bk * %d + w * 16)), \"l\"(src), \"r\"(ok ? 16 : 0));\n", BLK);
     sb(b, "                }\n            }\n            asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n        }\n");
 }
+/* kern wxd: x's stored rows in the CONV. Row r of the unit's 6 planes z0 - 1 + pl, positions 32 p - 1 + i (i < 34, the three
+   views' span), 32 channels of block cbi: their e4m3 codes by cp.async into raw slot (r + 2) & 1 (thread < 408: a half of a
+   position's 32 bytes; zeros outside the volume), their scale bytes (thread < 204: a position) into register xsa, stored by
+   wgq_xsst before the rounding (a row later, the load's latency behind a row of products); and g's row r - 1 as wgq_load */
+static void wgq_xraw(sbuf *b, const jprog *p, const kern *k, const dplan *c, const char *r)
+{
+    const int SB = wq_sb(c), BLK = wq_blk(c), XROW = 18 * BLK, GROW = 4 * BLK, NC = BLK / 16, xl = wq_fast(p, k, 1), xs = k->p.x[xl].a;
+    const long long CO = c->Cop, D = c->O[0], H = c->O[1], W = c->O[2], NP = c->NP;
+    sb(b, "        {\n            const int r = %s, lx = r <= y1, lg = r - 1 >= y0 && r - 1 < y1;\n", r);
+    sb(b, "            const uint32_t xr = xs0 + %du + (uint32_t)((r + 2) & 1) * %du, gr = xs0 + %du + (uint32_t)((r + 1) & 1) * %du;\n", 4 * XROW + 2 * GROW,
+       6 * WXD_POS * 32, 4 * XROW, GROW);
+    sb(b, "            if (lx && threadIdx.x < %d) {\n", 6 * WXD_POS * 2);
+    sb(b, "                const int i = threadIdx.x, pl = i / %d, ps = (i - pl * %d) >> 1, hf = i & 1, zw = z0 - 1 + pl, xp = p * 32 - 1 + ps;\n", 2 * WXD_POS, 2 * WXD_POS);
+    sb(b, "                const int ok = r >= 0 && r < %lld && zw >= 0 && zw < %lld && xp >= 0 && xp < %lld;\n", H, D, W);
+    sb(b, "                const int64_t v0 = n, v1 = cbi * 32, v2 = ok ? zw : 0, v3 = ok ? r : 0, v4 = ok ? xp : 0;\n                int64_t base;\n");
+    value(b, k, k->p.x[xl].b, "base", 16);
+    sb(b, "                asm volatile(\"cp.async.cg.shared.global [%%0], [%%1], 16, %%2;\" :: \"r\"(xr + (uint32_t)((pl * %d + ps) * 32 + hf * 16)), \"l\"(b%d + base + hf * 16), \"r\"(ok ? 16 : 0));\n",
+       WXD_POS, xs);
+    sb(b, "                if (i < %d) {\n", 6 * WXD_POS);
+    sb(b, "                    const int pl2 = i / %d, ps2 = i - pl2 * %d, zw2 = z0 - 1 + pl2, xp2 = p * 32 - 1 + ps2;\n", WXD_POS, WXD_POS);
+    sb(b, "                    const int ok2 = r >= 0 && r < %lld && zw2 >= 0 && zw2 < %lld && xp2 >= 0 && xp2 < %lld;\n", H, D, W);
+    sb(b, "                    const int64_t v0 = n, v1 = cbi * 32, v2 = ok2 ? zw2 : 0, v3 = ok2 ? r : 0, v4 = ok2 ? xp2 : 0;\n                    int64_t base;\n");
+    value(b, k, k->p.x[xl].b, "base", 20);
+    sb(b, "                    xsa = ok2 ? b%d[%lldll + (base >> 5)] : 0u;\n                }\n            }\n", xs, (long long)nwc_slot_so(&p->slot[xs]));
+    sb(b, "            for (int i = threadIdx.x; lg && i < %d; i += 576) {\n", GROW / 16);
+    sb(b, "                const int bk = i / %d, w = i - bk * %d, z = z0 + bk, ok = z < %lld;\n", NC, NC, D);
+    sb(b, "                const int64_t bq = ok ? ((n * %lld + z) * %lld + r - 1) * %lld + p : 0;\n", D, H, NP);
+    sb(b, "                const uint8_t *src = w < 64 ? gd + bq * %lld + w * 16 : gsc + bq * %lld + (w - 64) * 16;\n", CO * 32, CO * SB);
+    sb(b, "                asm volatile(\"cp.async.cg.shared.global [%%0], [%%1], 16, %%2;\" :: \"r\"(gr + (uint32_t)(bk * %d + w * 16)), \"l\"(src), \"r\"(ok ? 16 : 0));\n", BLK);
+    sb(b, "            }\n            asm volatile(\"cp.async.commit_group;\" ::: \"memory\");\n        }\n");
+}
+/* row r's scale bytes (wgq_xraw's xsa) into its raw slot */
+static void wgq_xsst(sbuf *b, const dplan *c, const char *r, const char *reg)
+{
+    const int XROW = 18 * wq_blk(c), GROW = 4 * wq_blk(c);
+    sb(b, "        if (threadIdx.x < %d) wsm[%d + ((%s + 2) & 1) * %d + threadIdx.x] = (uint8_t)%s;\n", 6 * WXD_POS, 4 * XROW + 2 * GROW + WXD_CODES, r,
+       6 * WXD_POS, reg);
+}
+/* row r of x rounded along x into its ring slot, as the prep's views (emit_wgq_prep): thread (plane pl, view kv, channel lane) the
+   32 values x[32 p + i + kv - 1] (zero past the row's end or outside the volume), their e4m3 block, in the K-unit's layout */
+static void wgq_xq(sbuf *b, const dplan *c, const char *r)
+{
+    const int BLK = wq_blk(c), XROW = 18 * BLK, GROW = 4 * BLK, RAW0 = 4 * XROW + 2 * GROW;
+    sb(b, "        {\n            const int r = %s, pl = threadIdx.x / 96, kv = (threadIdx.x >> 5) %% 3, q = lane >> 3, lim = %lld - 32 * p;\n", r, (long long)c->O[2]);
+    sb(b, "            const uint8_t *const rc = wsm + %d + ((r + 2) & 1) * %d + pl * %d + kv * 32 + lane, *const rs = wsm + %d + ((r + 2) & 1) * %d + pl * %d + kv;\n",
+       RAW0, 6 * WXD_POS * 32, WXD_POS * 32, RAW0 + WXD_CODES, 6 * WXD_POS, WXD_POS);
+    sb(b, "            uint32_t am = 0;\n");
+    for (int i = 0; i < 32; i++) {
+        sb(b, "            const float f%d = %d < lim ? nwc_mx_ftz(nwc_dec_e4m3(rc[%d]) * nwc_mx_scale(rs[%d])) : 0.0f;\n", i, i, 32 * i, i);
+        sb(b, "            { const uint32_t a = nwc_bits(f%d) & 0x7fffffffu; am = a > am ? a : am; }\n", i);
+    }
+    sb(b, "            const int qe = nwc_mx_e(am, 0);\n            const float qm = nwc_float((uint32_t)(127 - qe) << 23);\n");
+    sb(b, "            uint8_t *const o = wsm + ((r + 4) & 3) * %d + (pl * 3 + kv) * %d;\n", XROW, BLK);
+    sb(b, "            uint32_t *const ow = (uint32_t *)o + (q >> 1) * 128 + (lane & 7) * 16 + 2 * (q & 1);\n");
+    for (int w = 0; w < 8; w++)
+        sb(b, "            ow[%d] = dc_e4m3x2(f%d * qm, f%d * qm) | dc_e4m3x2(f%d * qm, f%d * qm) << 16;\n", 4 * (w & 3) + (w >> 2), 4 * w, 4 * w + 1, 4 * w + 2, 4 * w + 3);
+    sb(b, "            o[1024 + (lane & 7) * 4 + q] = (uint8_t)(qe + 127);\n        }\n");
+}
 static void emit_wgq_mm(sbuf *b, const jprog *p, int ki, const dplan *c)
 {
     const kern *k = &p->k[ki];
@@ -3675,7 +3764,8 @@ static void emit_wgq_mm(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    const int w9 = warp %% 9, nh = warp / 9, dz = w9 / 3 - 1, dy = w9 %% 3 - 1, cbi = blockIdx.y, cbo = blockIdx.z;\n");
     sb(b, "    const uint8_t *const gq = (const uint8_t *)b%d, *const xq = gq + %lldll;\n", k->aux, (long long)wgq_xoff(c));
     sb(b, "    const uint8_t *const gd = gq + cbo * 1024, *const gsc = gq + %lldll + cbo * %d;\n", KU * CO * 32, 32 * SB);
-    sb(b, "    const uint8_t *const xd = xq + cbi * 1024, *const xsc = xq + %lldll + cbi * %d;\n", KU * CI * 32, 32 * SB);
+    if (k->wxd) sb(b, "    uint32_t xsa = 0;\n");
+    else sb(b, "    const uint8_t *const xd = xq + cbi * 1024, *const xsc = xq + %lldll + cbi * %d;\n", KU * CI * 32, 32 * SB);
     sb(b, "    const uint32_t xs0 = (uint32_t)__cvta_generic_to_shared(wsm);\n");
     for (int x = 0; x < 3; x++)
         for (int m = 0; m < 2; m++)
@@ -3690,11 +3780,31 @@ static void emit_wgq_mm(sbuf *b, const jprog *p, int ki, const dplan *c)
         sb(b, "        const int64_t n = u / %lld;\n", NP * c->nys * c->nzs);
     }
     sb(b, "        const int z0 = zsg * 4, y0 = ysg * %lld, y1 = y0 + %lld < %lld ? y0 + %lld : %lld;\n", (long long)c->ys, (long long)c->ys, H, (long long)c->ys, H);
-    sb(b, "        __syncthreads();\n        for (int r0 = y0 - 1; r0 <= y0 + 1; r0++)\n");
-    wgq_load(b, c, "r0");
-    sb(b, "        for (int yy = y0; yy < y1; yy++) {\n");
-    sb(b, "            asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n            __syncthreads();\n");
-    wgq_load(b, c, "yy + 2");
+    if (k->wxd) {   /* (x's rows rounded here: wgq_xraw, wgq_xq; two barriers a row) */
+        sb(b, "        __syncthreads();\n");
+        wgq_xraw(b, p, k, c, "y0 - 1");
+        wgq_xsst(b, c, "y0 - 1", "xsa");
+        wgq_xraw(b, p, k, c, "y0");
+        wgq_xsst(b, c, "y0", "xsa");
+        sb(b, "        asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n        __syncthreads();\n");
+        wgq_xq(b, c, "y0 - 1");
+        wgq_xq(b, c, "y0");
+        sb(b, "        __syncthreads();\n");
+        wgq_xraw(b, p, k, c, "y0 + 1");
+        sb(b, "        for (int yy = y0; yy < y1; yy++) {\n");
+        sb(b, "            asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n");
+        wgq_xsst(b, c, "yy + 1", "xsa");
+        sb(b, "            __syncthreads();\n");
+        wgq_xq(b, c, "yy + 1");
+        wgq_xraw(b, p, k, c, "yy + 2");
+        sb(b, "            __syncthreads();\n");
+    } else {
+        sb(b, "        __syncthreads();\n        for (int r0 = y0 - 1; r0 <= y0 + 1; r0++)\n");
+        wgq_load(b, c, "r0");
+        sb(b, "        for (int yy = y0; yy < y1; yy++) {\n");
+        sb(b, "            asm volatile(\"cp.async.wait_group 0;\" ::: \"memory\");\n            __syncthreads();\n");
+        wgq_load(b, c, "yy + 2");
+    }
     sb(b, "            const uint8_t *const xr = wsm + ((yy + dy + 4) & 3) * %d + lane * 16, *const gr = wsm + %d + (yy & 1) * %d + lane * 16;\n", XROW, 4 * XROW, GROW);
     for (int i = 0; i < 4; i++) {
         sb(b, "            {\n                const uint8_t *const ap = gr + %d;\n", i * BLK);
