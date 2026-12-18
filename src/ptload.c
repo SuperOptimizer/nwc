@@ -376,6 +376,8 @@ static int pt_unzstd(ptf *f, const char *path)
 }
 static int pt_open(ptf *f, const char *path)
 {
+    char dp[1200];
+    path = nwc_ckpt_path(path, 0, dp, sizeof dp);   /* (a dry run's own checkpoint: ckpt.c) */
     memset(f, 0, sizeof *f);
     const int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;

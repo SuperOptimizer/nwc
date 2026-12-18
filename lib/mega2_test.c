@@ -112,7 +112,7 @@ static nt zs(nt x, int64_t a, int64_t b)
 {
     return nt_slice(x, (int64_t[]){0, 0, a, 0, 0}, (int64_t[]){nt_dim(x, 0), nt_dim(x, 1), b, nt_dim(x, 3), nt_dim(x, 4)});
 }
-static int test_mega2_slab(void)
+static int slab_case(int aj)   /* (aj: MEGA2_ADDJOIN's join) */
 {
     enum { P = 16, S = 4, NO = 8 * P * P * P };
     enum { N1 = 16 * (P / 2) * (P / 2) * (P / 2) };
@@ -120,7 +120,7 @@ static int test_mega2_slab(void)
     for (int i = 0; i < P * P * P; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
     nt_mega2_cfg c;
     nt_mega2_defaults(&c);
-    c.levels = 3, c.w[0] = 8, c.w[1] = 16, c.w[2] = 24, c.blocks = 1, c.heads = 4, c.mlp = 32, c.slab = S;
+    c.levels = 3, c.w[0] = 8, c.w[1] = 16, c.w[2] = 24, c.blocks = 1, c.heads = 4, c.mlp = 32, c.slab = S, c.addjoin = aj;
     static m2ps s;
     memset(&s, 0, sizeof s);
     nt_step_begin();
@@ -128,13 +128,13 @@ static int test_mega2_slab(void)
     nt_mega2_out o;
     nt Y = nt_mega2_forward(&c, X, &o, tpar, &s);
     const int pd1[3] = {1, 1, 1}, pd0[3] = {0, 1, 1};
-    nt e1 = cbt(&s, X, "enc.0.c1", pd1, 0), u = nt_upsample_linear(o.lv[1], (int64_t[]){P, P, P}, 0), ys[P / S], cs[P / S];
+    nt e1 = cbt(&s, X, "enc.0.c1", pd1, 0), u = nt_upsample_linear(aj ? cbt(&s, o.lv[1], "dec.0.p", (int[]){0, 0, 0}, 0) : o.lv[1], (int64_t[]){P, P, P}, 0), ys[P / S], cs[P / S];
     for (int k = 0; k < P / S; k++) {   /* (slab k: its skip planes [za, zb), from the first conv's [ya, yb)) */
         const int64_t a = k * S, b = a + S, a1 = a ? a - 1 : 0, b1 = b < P ? b + 1 : P, za = a1 ? a1 - 1 : 0, zb = b1 < P ? b1 + 1 : P;
         const int64_t ya = za ? za - 1 : 0, yb = zb < P ? zb + 1 : P;
         nt r = nt_silu(nt_group_norm(zs(e1, ya, yb), 8, pn(&s, "enc.0.n1.g"), pn(&s, "enc.0.n1.b"), 1e-5));
         nt sk = cbt(&s, nt_pad(r, (int64_t[]){0, 0, za == 0, 0, 0}, (int64_t[]){0, 0, zb == P, 0, 0}), "enc.0.c2", pd0, 1);
-        nt c1 = nt_concat(2, (nt[]){zs(u, za, zb), sk}, 1);
+        nt c1 = aj ? nt_add(zs(u, za, zb), sk) : nt_concat(2, (nt[]){zs(u, za, zb), sk}, 1);
         c1 = cbt(&s, nt_pad(c1, (int64_t[]){0, 0, a1 == 0, 0, 0}, (int64_t[]){0, 0, b1 == P, 0, 0}), "dec.0.c1", pd0, 1);
         c1 = nt_pad(c1, (int64_t[]){0, 0, a == 0, 0, 0}, (int64_t[]){0, 0, b == P, 0, 0});
         ys[k] = cbt(&s, cbt(&s, c1, "dec.0.c2", pd0, 1), "head", (int[]){0, 0, 0}, 0);
@@ -151,7 +151,8 @@ static int test_mega2_slab(void)
     for (int i = 0; i < NO; i++) e = fmax(e, fabs(y[0][i] - y[1][i])), m = fmax(m, fabs(y[1][i]));
     double ed = 0, md = 0;
     for (int i = 0; i < N1; i++) ed = fmax(ed, fabs(d1[0][i] - d1[1][i])), md = fmax(md, fabs(d1[1][i]));
-    printf("  %d slabs of %d planes: heads max difference %.2g (of %.2g), level 1's input %.2g (of %.2g)\n", P / S, S, e, m, ed, md);
+    printf("  %s join, %d slabs of %d planes: heads max difference %.2g (of %.2g), level 1's input %.2g (of %.2g)\n", aj ? "additive" : "concat", P / S, S, e, m, ed, md);
     return !(e <= 1e-5 * m) || !(m > 0) || !(ed <= 1e-5 * md) || !(md > 0);
 }
+static int test_mega2_slab(void) { return slab_case(0) | slab_case(1); }
 NWC_TEST_F(mega2_slab, NWC_T_QUICK | NWC_T_PLAIN);
