@@ -623,3 +623,35 @@ static int test_sr4_store(void)
     return !(nd > N / 20) || !(eb / mx < 0.5) || !(ea > 0) || memcmp(b, c, sizeof b) != 0;
 }
 NWC_TEST_F(sr4_store, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* nt_slice of a concat (graph.c slice_cat): inside one part, that part's slice (no OP_SLICE of the concat); across two parts,
+   the concat sliced; the values the same either way, and a sum of pads whose terms overlap the slice not folded */
+static int test_slice_cat(void)
+{
+    enum { A = 3, B = 5 };
+    float a[2 * A * 4], b[2 * B * 4], y[3][2 * 3 * 4];
+    for (int i = 0; i < 2 * A * 4; i++) a[i] = (float)i;
+    for (int i = 0; i < 2 * B * 4; i++) b[i] = (float)(100 + i);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 3, (int64_t[]){2, A, 4}, a), Y = nt_input(NT_F32, 3, (int64_t[]){2, B, 4}, b);
+    nt c = nt_concat(2, (nt[]){X, Y}, 1);
+    nt in = nt_slice(c, (int64_t[]){0, A + 1, 0}, (int64_t[]){2, A + 4, 4}), across = nt_slice(c, (int64_t[]){0, A - 1, 0}, (int64_t[]){2, A + 2, 4});
+    nt ov = nt_add(nt_pad(X, (int64_t[]){0, 0, 0}, (int64_t[]){0, B, 0}), nt_pad(Y, (int64_t[]){0, A, 0}, (int64_t[]){0, 0, 0}));
+    nt ovs = nt_slice(nt_add(ov, nt_pad(X, (int64_t[]){0, B, 0}, (int64_t[]){0, 0, 0})), (int64_t[]){0, A + 1, 0}, (int64_t[]){2, A + 4, 4});
+    const int bad0 = in->op == OP_SLICE && in->in[0] == c, bad1 = across->op != OP_SLICE, bad2 = ovs->op != OP_SLICE;
+    nt_out(in, y[0]), nt_out(across, y[1]), nt_out(ovs, y[2]);
+    nt_step_end();
+    nt_free_all();
+    int bad = bad0 | bad1 | bad2;
+    for (int n = 0; n < 2; n++)
+        for (int j = 0; j < 3; j++)
+            for (int k = 0; k < 4; k++) {
+                const int r = A + 1 + j, q = A - 1 + j;
+                bad |= y[0][(n * 3 + j) * 4 + k] != b[(n * B + r - A) * 4 + k];
+                bad |= y[1][(n * 3 + j) * 4 + k] != (q < A ? a[(n * A + q) * 4 + k] : b[(n * B + q - A) * 4 + k]);
+                bad |= y[2][(n * 3 + j) * 4 + k] != b[(n * B + r - A) * 4 + k] + (r >= B ? a[(n * A + r - B) * 4 + k] : 0.0f);
+            }
+    printf("  folded %d, across kept %d, overlapping kept %d\n", !bad0, !bad1, !bad2);
+    return bad;
+}
+NWC_TEST_F(slice_cat, NWC_T_QUICK | NWC_T_PLAIN);

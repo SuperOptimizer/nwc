@@ -85,10 +85,10 @@ static int test_mega2_ref(void)
 }
 NWC_TEST_F(mega2_ref, NWC_T_QUICK | NWC_T_PLAIN);
 
-/* MEGA2_SLAB (lib/mega2.c dec0_slab): level 0's decoder per z-slab against the same slabs cut from whole tensors - the upsample
-   of the whole level-1 output and the first conv over the whole concat (no halo of their own), each slab's planes [a - 1, b + 1)
-   of it normalised by itself, then the second conv and the head on its padded planes: the heads equal (slices of the same
-   sums in the same order: CPU) */
+/* MEGA2_SLAB (lib/mega2.c enc0_slab, dec0_slab): level 0's encoder and decoder per z-slab against a reference built from whole
+   tensors - the encoder's first conv over the whole input and the upsample of the whole level-1 output, each slab's planes of them
+   cut and normalised by themselves, the rest of the slab (the encoder's second conv, the decoder's convs, the head) on its padded
+   planes: the heads equal (slices of the same sums in the same order: CPU). Level 1 is the model's own (o.lv[1]) */
 static nt pn(m2ps *s, const char *n)
 {
     for (int i = 0; i < s->n; i++)
@@ -115,7 +115,8 @@ static nt zs(nt x, int64_t a, int64_t b)
 static int test_mega2_slab(void)
 {
     enum { P = 16, S = 4, NO = 8 * P * P * P };
-    static float x[P * P * P], y[2][NO];
+    enum { N1 = 16 * (P / 2) * (P / 2) * (P / 2) };
+    static float x[P * P * P], y[2][NO], d1[2][N1];
     for (int i = 0; i < P * P * P; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
     nt_mega2_cfg c;
     nt_mega2_defaults(&c);
@@ -127,24 +128,30 @@ static int test_mega2_slab(void)
     nt_mega2_out o;
     nt Y = nt_mega2_forward(&c, X, &o, tpar, &s);
     const int pd1[3] = {1, 1, 1}, pd0[3] = {0, 1, 1};
-    nt sk = cbt(&s, cbt(&s, X, "enc.0.c1", pd1, 1), "enc.0.c2", pd1, 1);
-    nt u = nt_upsample_linear(o.lv[1], (int64_t[]){P, P, P}, 0);
-    nt c1 = cbt(&s, nt_concat(2, (nt[]){u, sk}, 1), "dec.0.c1", pd1, 0);
-    nt ys[P / S];
-    for (int k = 0; k < P / S; k++) {
-        const int64_t a = k * S, b = a + S, a1 = a ? a - 1 : 0, b1 = b < P ? b + 1 : P;
-        nt r = zs(c1, a1, b1);
-        r = nt_silu(nt_group_norm(r, 8, pn(&s, "dec.0.n1.g"), pn(&s, "dec.0.n1.b"), 1e-5));
-        r = nt_pad(r, (int64_t[]){0, 0, a == 0, 0, 0}, (int64_t[]){0, 0, b == P, 0, 0});
-        ys[k] = cbt(&s, cbt(&s, r, "dec.0.c2", pd0, 1), "head", (int[]){0, 0, 0}, 0);
+    nt e1 = cbt(&s, X, "enc.0.c1", pd1, 0), u = nt_upsample_linear(o.lv[1], (int64_t[]){P, P, P}, 0), ys[P / S], cs[P / S];
+    for (int k = 0; k < P / S; k++) {   /* (slab k: its skip planes [za, zb), from the first conv's [ya, yb)) */
+        const int64_t a = k * S, b = a + S, a1 = a ? a - 1 : 0, b1 = b < P ? b + 1 : P, za = a1 ? a1 - 1 : 0, zb = b1 < P ? b1 + 1 : P;
+        const int64_t ya = za ? za - 1 : 0, yb = zb < P ? zb + 1 : P;
+        nt r = nt_silu(nt_group_norm(zs(e1, ya, yb), 8, pn(&s, "enc.0.n1.g"), pn(&s, "enc.0.n1.b"), 1e-5));
+        nt sk = cbt(&s, nt_pad(r, (int64_t[]){0, 0, za == 0, 0, 0}, (int64_t[]){0, 0, zb == P, 0, 0}), "enc.0.c2", pd0, 1);
+        nt c1 = nt_concat(2, (nt[]){zs(u, za, zb), sk}, 1);
+        c1 = cbt(&s, nt_pad(c1, (int64_t[]){0, 0, a1 == 0, 0, 0}, (int64_t[]){0, 0, b1 == P, 0, 0}), "dec.0.c1", pd0, 1);
+        c1 = nt_pad(c1, (int64_t[]){0, 0, a == 0, 0, 0}, (int64_t[]){0, 0, b == P, 0, 0});
+        ys[k] = cbt(&s, cbt(&s, c1, "dec.0.c2", pd0, 1), "head", (int[]){0, 0, 0}, 0);
+        cs[k] = nt_conv(nt_pad(zs(sk, a ? a - 1 - za : 0, b - za), (int64_t[]){0, 0, a == 0, 0, 0}, (int64_t[]){0, 0, 0, 0, 0}),
+                        pn(&s, "down.1.c0.w"), (int[]){2, 2, 2}, pd0, nullptr, 1);   /* (its planes [a - 1, b): the halo plane its own) */
     }
+    nt D1 = nt_add(nt_concat(P / S, cs, 2), nt_reshape(pn(&s, "down.1.c0.b"), 5, (int64_t[]){1, 16, 1, 1, 1}));
+    D1 = nt_silu(nt_group_norm(D1, 8, pn(&s, "down.1.n0.g"), pn(&s, "down.1.n0.b"), 1e-5));   /* (normalised whole) */
     nt R = nt_concat(P / S, ys, 2);
-    nt_out(Y, y[0]), nt_out(R, y[1]);
+    nt_out(Y, y[0]), nt_out(R, y[1]), nt_out(o.down1, d1[0]), nt_out(D1, d1[1]);
     nt_step_end();
     nt_free_all();
     double e = 0, m = 0;
     for (int i = 0; i < NO; i++) e = fmax(e, fabs(y[0][i] - y[1][i])), m = fmax(m, fabs(y[1][i]));
-    printf("  %d slabs of %d planes: heads max difference %.2g (of %.2g)\n", P / S, S, e, m);
-    return !(e <= 1e-5 * m) || !(m > 0);
+    double ed = 0, md = 0;
+    for (int i = 0; i < N1; i++) ed = fmax(ed, fabs(d1[0][i] - d1[1][i])), md = fmax(md, fabs(d1[1][i]));
+    printf("  %d slabs of %d planes: heads max difference %.2g (of %.2g), level 1's input %.2g (of %.2g)\n", P / S, S, e, m, ed, md);
+    return !(e <= 1e-5 * m) || !(m > 0) || !(ed <= 1e-5 * md) || !(md > 0);
 }
 NWC_TEST_F(mega2_slab, NWC_T_QUICK | NWC_T_PLAIN);

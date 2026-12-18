@@ -30,12 +30,14 @@ typedef struct {
     int ws, cscale, pact, prenorm, q4, q4lv;
     double clip;
     int slab;   /* MEGA2_SLAB: level 0's decoder and head per z-slab of this many planes (lib/mega2.c dec0_slab; 0: whole) */
+    int slabenc;   /* MEGA2_SLAB_ENC (1 by default): level 0's encoder convs per z-slab too (enc0_slab) */
 } nt_mega2_cfg;
 typedef struct {
     nt heads;    /* [N][out][P^3] */
     nt tok;      /* [N][T][w[last]]: the last block's tokens (distillation) */
     nt f0;       /* [N][w[0]][P^3]: level 0's decoder features before the head */
     nt lv[8];    /* the decoder's output at each level (lv[last]: the bottleneck's) */
+    nt down1;    /* level 1's input: its down conv's output */
 } nt_mega2_out;
 void nt_mega2_defaults(nt_mega2_cfg *c);   /* 6 levels 16 32 64 96 128 384, 4 blocks of 8 heads, mlp 1024, 8 outputs; then MEGA2_* */
 nt nt_mega2_forward(const nt_mega2_cfg *c, nt x, nt_mega2_out *o, nt_mega2_par par, void *ctx);   /* x [N][Cin][P^3], P % 2^(levels-1) == 0 */
