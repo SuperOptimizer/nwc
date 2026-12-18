@@ -435,52 +435,85 @@ static int test_wg_mx(void)
 }
 NWC_TEST_F(wg_mx, NWC_T_QUICK | NWC_T_HW | NWC_T_PLAIN);   /* (sm_120a only: the block-scaled mma) */
 
+/* a two-conv GroupNorm + SiLU training step, every site e4m3 ("* 88888", NWC_CONV_FP8=1): its weight gradients into o (2 x
+   32 32 27), with env "off" set to "0" (the variant under test off) or not, NWC_NORM_BWD as nb */
+static int fp8_step(float *o0, float *o1, const char *off, int nb)
+{
+    const int64_t xs[5] = {1, 32, 6, 7, 40}, ws[5] = {32, 32, 3, 3, 3};
+    const int64_t nx = 32 * 6 * 7 * 40, nw = 32 * 32 * 27;
+    float *x = malloc(sizeof(float) * (size_t)nx), *u = malloc(sizeof(float) * (size_t)nx);
+    uint64_t h = 11;
+    for (int64_t i = 0; i < nx; i++) h = nwc_hash(h, (uint64_t)i), x[i] = (float)((double)(h >> 11) * 0x1p-53 - 0.5), u[i] = (float)((double)(h & 0xffff) / 65536.0 - 0.5);
+    char sf[] = "/tmp/nwc-fp8s-XXXXXX";
+    const int fd = mkstemp(sf);
+    if (fd < 0 || write(fd, "* 88888\n", 8) != 8) return free(x), free(u), printf("  FAIL: temp file\n"), 1;
+    close(fd);
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1), setenv("NWC_CONV_FP8", "1", 1);
+    setenv("NWC_NORM_BWD", nb ? "1" : "0", 1);
+    if (off) setenv(off, "0", 1);
+    nwc_jit_reset();
+    nwc_set_backend(BK_GPU);
+    nt W0 = nt_param("w0", 5, ws), W1 = nt_param("w1", 5, ws);
+    nt_init_uniform(W0, -0.1, 0.1, 3), nt_init_uniform(W1, -0.1, 0.1, 4);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, xs, x), U = nt_input(NT_F32, 5, xs, u), g[2];
+    nt hh = nt_silu(nt_group_norm(nt_conv(X, W0, nullptr, (int[]){1, 1, 1}, nullptr, 1), 32, nullptr, nullptr, 1e-5));
+    nt z = nt_silu(nt_group_norm(nt_conv(hh, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1), 32, nullptr, nullptr, 1e-5));
+    nt_grad(nt_sum_all(nt_mul(z, U)), 2, (nt[]){W0, W1}, g);
+    nt_out(g[0], o0), nt_out(g[1], o1);
+    nt_step_end();
+    nt_free_all();
+    unsetenv("NWC_GEMM"), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_CONV_FP8"), unsetenv("NWC_NORM_BWD");
+    if (off) unsetenv(off);
+    unlink(sf);
+    nwc_jit_reset();
+    nwc_set_backend(BK_CPU);
+    free(x), free(u);
+    (void)nw;
+    return 0;
+}
 /* emit.c qst_v32 (an e4m3 writer of 32-channel blocks reading its channels-last operands as vectors) against the tile writer
-   (NWC_QST_V32=0), bit for bit: a training step of two convs with GroupNorm + SiLU, every site e4m3 ("* 88888", NWC_CONV_FP8=1), its weight gradients */
+   (NWC_QST_V32=0), bit for bit, on fp8_step's weight gradients */
 static int test_qst_v32(void)
 {
     if (!have_gpu() || !nwc_gpu_has(GPU_MXMMA)) {
         printf("  skipped: no GPU with the block-scaled mma\n");
         return NWC_SKIP;
     }
-    const int64_t xs[5] = {1, 32, 6, 7, 40}, ws[5] = {32, 32, 3, 3, 3};
-    const int64_t nx = 32 * 6 * 7 * 40, nw = 32 * 32 * 27;
-    float *x = malloc(sizeof(float) * (size_t)nx), *u = malloc(sizeof(float) * (size_t)nx), *o[2][2];
-    uint64_t h = 11;
-    for (int64_t i = 0; i < nx; i++) h = nwc_hash(h, (uint64_t)i), x[i] = (float)((double)(h >> 11) * 0x1p-53 - 0.5), u[i] = (float)((double)(h & 0xffff) / 65536.0 - 0.5);
-    char sf[] = "/tmp/nwc-qv32-XXXXXX";   /* (mega ft's training line: every site e4m3, NWC_CONV_FP8) */
-    const int fd = mkstemp(sf);
-    if (fd < 0 || write(fd, "* 88888\n", 8) != 8) return printf("  FAIL: temp file\n"), 1;
-    close(fd);
-    for (int m = 0; m < 2; m++) {
-        setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1), setenv("NWC_CONV_FP8", "1", 1);
-        if (!m) setenv("NWC_QST_V32", "0", 1);
-        nwc_jit_reset();
-        nwc_set_backend(BK_GPU);
-        nt W0 = nt_param("w0", 5, ws), W1 = nt_param("w1", 5, ws);
-        nt_init_uniform(W0, -0.1, 0.1, 3), nt_init_uniform(W1, -0.1, 0.1, 4);
-        nt_step_begin();
-        nt X = nt_input(NT_F32, 5, xs, x), U = nt_input(NT_F32, 5, xs, u), g[2];
-        nt hh = nt_silu(nt_group_norm(nt_conv(X, W0, nullptr, (int[]){1, 1, 1}, nullptr, 1), 32, nullptr, nullptr, 1e-5));
-        nt z = nt_silu(nt_group_norm(nt_conv(hh, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1), 32, nullptr, nullptr, 1e-5));
-        nt_grad(nt_sum_all(nt_mul(z, U)), 2, (nt[]){W0, W1}, g);
-        for (int j = 0; j < 2; j++) o[m][j] = malloc(sizeof(float) * (size_t)nw), nt_out(g[j], o[m][j]);
-        nt_step_end();
-        nt_free_all();
-        unsetenv("NWC_GEMM"), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_CONV_FP8"), unsetenv("NWC_QST_V32");
-    }
-    unlink(sf);
-    nwc_jit_reset();
-    nwc_set_backend(BK_CPU);
+    enum { NW = 32 * 32 * 27 };
+    static float o[2][2][NW];
+    if (fp8_step(o[0][0], o[0][1], "NWC_QST_V32", 0) || fp8_step(o[1][0], o[1][1], nullptr, 0)) return 1;
     int64_t nd = 0;
     for (int j = 0; j < 2; j++)
-        for (int64_t i = 0; i < nw; i++) nd += memcmp(&o[0][j][i], &o[1][j][i], sizeof(float)) != 0;
-    printf("  two convs, GroupNorm + SiLU, fp8: weight gradients differing from the tile writer's: %lld of %lld%s\n", (long long)nd, (long long)(2 * nw), nd ? " FAIL" : "");
-    for (int m = 0; m < 2; m++) free(o[m][0]), free(o[m][1]);
-    free(x), free(u);
+        for (int64_t i = 0; i < NW; i++) nd += memcmp(&o[0][j][i], &o[1][j][i], sizeof(float)) != 0;
+    printf("  two convs, GroupNorm + SiLU, fp8: weight gradients differing from the tile writer's: %lld of %d%s\n", (long long)nd, 2 * NW, nd ? " FAIL" : "");
     return nd != 0;
 }
 NWC_TEST_F(qst_v32, NWC_T_QUICK | NWC_T_HW | NWC_T_PLAIN);
+
+/* emit.c chred_run (a channel reduction over operands in both layouts, a thread 16 consecutive positions) against the plain
+   block-a-channel reduction (NWC_CHRED_RUN=0): fp8_step under NWC_NORM_BWD=1, its norm-gradient sums in another order, so
+   the weight gradients within 1e-2 of their norm (an e4m3 rounding of the gradient may flip) */
+static int test_chred_run(void)
+{
+    if (!have_gpu() || !nwc_gpu_has(GPU_MXMMA)) {
+        printf("  skipped: no GPU with the block-scaled mma\n");
+        return NWC_SKIP;
+    }
+    enum { NW = 32 * 32 * 27 };
+    static float o[2][2][NW];
+    if (fp8_step(o[0][0], o[0][1], "NWC_CHRED_RUN", 1) || fp8_step(o[1][0], o[1][1], nullptr, 1)) return 1;
+    int bad = 0;
+    for (int j = 0; j < 2; j++) {
+        double e = 0, n = 0;
+        for (int64_t i = 0; i < NW; i++) e += ((double)o[1][j][i] - o[0][j][i]) * ((double)o[1][j][i] - o[0][j][i]), n += (double)o[0][j][i] * o[0][j][i];
+        const double r = sqrt(e / (n > 0 ? n : 1));
+        printf("  conv %d weight gradient against the block-a-channel sums: %.1e of its norm%s\n", j, r, r <= 1e-2 && n > 0 ? "" : " FAIL");
+        bad |= !(r <= 1e-2 && n > 0);
+    }
+    return bad;
+}
+NWC_TEST_F(chred_run, NWC_T_QUICK | NWC_T_HW | NWC_T_PLAIN);
 
 /* run to run, bit for bit: the bias gradient summed by the stored format's writer (find_qsums: per-tile partials summed in
    order, no atomics) in a NWC_ACT=fp8 step on the GPU, three runs; the other gradients' run-to-run differences are reported */
