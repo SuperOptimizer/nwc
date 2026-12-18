@@ -47,6 +47,9 @@ static nt net_forward(nt x, int train)
 {
     (void)train;
     nt_mega2_cfg c;
+    /* mega2 as mega trains it (mega src/unet2.c, user 12-18): full resolution at width 32, CSCALE; set variables win (the
+       library's own defaults stay 16 wide without CSCALE: lib/mega2_test.c's reference and parameter count) */
+    setenv("MEGA2_WIDTHS", "32,32,64,96,128,384", 0), setenv("MEGA2_CSCALE", "1", 0);
     nt_mega2_defaults(&c);
     if (getenv("MEGA2_BLOCKS")) c.blocks = atoi(getenv("MEGA2_BLOCKS"));
     return nt_mega2_forward(&c, x, nullptr, m2par, nullptr);
