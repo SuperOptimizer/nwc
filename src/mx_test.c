@@ -430,6 +430,8 @@ static int test_wg_mx(void)
         bad |= wg_case(fmt, 0, 1, 65, 24, 4, 5, 40, 0);
         bad |= wg_case(fmt, 1, 1, 64, 32, 5, 4, 70, 2);
         bad |= wg_case(fmt, 0, 2, 32, 64, 7, 19, 40, 2);
+        bad |= wg_case(fmt, 1, 1, 64, 32, 6, 5, 24, 0);   /* (rows of 24: one block a row, zeros past it) */
+        bad |= wg_case(fmt, 0, 1, 32, 64, 5, 7, 24, 2);
     }
     return bad;
 }

@@ -99,6 +99,7 @@ static int test_gopt_infer(void)
 {
     unsetenv("NWC_ACT");   /* (compared in f32: under NWC_ACT these tolerances do not hold; each test a process of its own) */
     setenv("NWC_PREC", "f32", 1);   /* (NWC_PREC auto's stored formats would block the rules; NWC_GEMM's operands stay) */
+    setenv("NWC_GN_BIAS", "1", 1);   /* (the bias before the instance norm kept by nt_group_norm: the norm-shift rule's to remove) */
     float *a[NO], *b[NO];
     for (int i = 0; i < NO; i++) a[i] = malloc((size_t)osz[i] * sizeof(float)), b[i] = malloc((size_t)osz[i] * sizeof(float));
     unsetenv("NWC_GRAPHOPT");
@@ -126,6 +127,7 @@ static int test_gopt_infer(void)
     printf("  %s\n  worst relative error %.2e\n", rep, worst);
     for (size_t i = 0; i < sizeof want / sizeof *want; i++)
         if (!strstr(rep, want[i])) printf("  (rule not in the rewritten graph: %s)\n", want[i]), bad |= i < 2;
+    unsetenv("NWC_GN_BIAS");
     for (int i = 0; i < NO; i++) free(a[i]), free(b[i]);
     return bad;
 }

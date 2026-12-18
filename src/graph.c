@@ -1312,7 +1312,11 @@ static int wg_mx_ok(const int *cv, const int64_t *ws, const nt_node *x, const nt
     const char *mp = getenv("NWC_WG_MXPAD");
     const int64_t ci = x->shape[1], co = g->shape[1], cip = (ci + 31) / 32 * 32, cop = (co + 31) / 32 * 32;
     const int pad = !(mp && !strcmp(mp, "0")), any = mp && !strcmp(mp, "1");
-    if (x->shape[4] < 32 || ((ci % 32 || co % 32) && (!pad || (!any && 5 * ci * co < 3 * cip * cop)))) return 0;
+    /* rows under 32 voxels: one 32-voxel block a row, zeros past it, where at least 60% of it is real (mega's 24^3 256-channel
+       level, 11 wgrads at x1.5 the bf16 floor, 21.5 ms a step of mega ft Q3 on a 5060 Ti, job 857; not 12^3). NWC_WG_MXW=0: 32 or more */
+    const char *mw = getenv("NWC_WG_MXW");
+    const int64_t W = x->shape[4];
+    if ((W < 32 && ((mw && !strcmp(mw, "0")) || 5 * W < 3 * 32)) || ((ci % 32 || co % 32) && (!pad || (!any && 5 * ci * co < 3 * cip * cop)))) return 0;
     if (m && !strcmp(m, "1")) return 1;
     return nwc_backend() == BK_GPU && gm && !strcmp(gm, "bf16") && !(nd && strcmp(nd, "0")) && nwc_gpu_has(GPU_MXMMA);
 }
