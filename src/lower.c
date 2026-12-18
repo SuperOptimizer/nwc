@@ -1237,7 +1237,7 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
             char *e;
             double cap = strtod(zc, &e);
             cap *= *e == 'G' || *e == 'g' ? 0x1p30 : *e == 'M' || *e == 'm' ? 0x1p20 : *e == 'K' || *e == 'k' ? 0x1p10 : 1;
-            const int64_t zmax = (dc[7] + 3) / 4;
+            const int64_t zmax = (dc[7] + 2 * (dc[13] == 0) + 3) / 4;   /* (z pad 0: the D + 2 planes of conv_cu.c plan wo) */
             for (zn = 1; zn < zmax; zn++) {
                 k->wzn = zn > 1 ? zn : 0, k->wzs = 0;
                 if ((double)nwc_conv_wgq_bytes(k) <= cap) break;

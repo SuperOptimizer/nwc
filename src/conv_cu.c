@@ -101,6 +101,7 @@ typedef struct {
     size_t hbytes;               /* Winograd: the halo's bytes (V after it) */
     int wgq;                     /* the weight gradient on kind::mxf4 (kern dmx 2 on a weight gradient: emit_wgq_*) */
     int64_t za, zb, zx0, zxn, zxm;   /* wgq z-chunk: output planes za..zb, the workspace's planes zx0.. (zxn of them; zxm the most of any chunk) */
+    int wo;                      /* wgq at z pad 0: 1 (its planes w = output z + 1, x's input plane w: below), else 0 */
     int64_t NP, nu, nys, nzs, ys;   /* ... K-units (64 voxels e2m1, 32 e4m3) a row; the conv's units, along y, z; rows a unit */
     int t5;                      /* bf16 on tcgen05 (sm_100a / sm_103a; emit_fwd_t5, emit_pack_t5) */
     int tk;                      /* bf16 forward, 1 input channel (a stem; a 1-channel head's data gradient): the taps are the mma's K
@@ -223,9 +224,12 @@ static void plan(const kern *k, dplan *c)
         c->NP = cdiv(c->O[2], 32 * c->mx);
         c->Cip = rup(c->Ci, 32), c->Cop = rup(c->Co, 32);   /* (graph.c wg_mx: padded to 32 with zero channels) */
         /* a z-chunk (kern wzn > 1): output planes za..zb (4-plane units), g and x's views stored for planes zx0.. (the chunk and a
-           plane either side, the volume's planes only) */
+           plane either side, the volume's planes only). At z pad 0 (wo: x has D + 2 planes) the planes counted w = z + 1 over
+           the D + 2 of x, as a pad-1 conv of D + 2 planes whose g is zero in its first and last: x's view of plane w, g's of
+           output plane w - 1 (emit_wgq_prep), the same kernels otherwise */
+        c->wo = c->P[0] == 0;
         {
-            const int64_t D = c->O[0], zn = k->wzn > 1 ? k->wzn : 1, dc = rup(cdiv(D, zn), 4);
+            const int64_t D = c->O[0] + 2 * c->wo, zn = k->wzn > 1 ? k->wzn : 1, dc = rup(cdiv(D, zn), 4);
             c->za = k->wzn > 1 ? k->wzs * dc : 0, c->zb = k->wzn > 1 && c->za + dc < D ? c->za + dc : D;
             c->zx0 = k->wzn > 1 && c->za > 0 ? c->za - 1 : 0, c->zxn = (k->wzn > 1 && c->zb < D ? c->zb + 1 : D) - c->zx0;
             c->zxm = k->wzn > 1 ? (dc + 2 < D ? dc + 2 : D) : D;
@@ -3523,18 +3527,18 @@ int nwc_wgq_xdirect(const jprog *p, const kern *k)
     if (!(e && !strcmp(e, "1")) || k->kind != K_CONVW || k->dmx != 1) return 0;
     dplan c;
     plan(k, &c);
-    if (!c.wgq || c.Ci % 32 || (size_t)(4 * 18 + 2 * 4) * 1056 + WXD_RAW > (size_t)nwc_gpu_smem()) return 0;
+    if (!c.wgq || c.wo || c.Ci % 32 || (size_t)(4 * 18 + 2 * 4) * 1056 + WXD_RAW > (size_t)nwc_gpu_smem()) return 0;   /* (not at z pad 0) */
     const int r = wq_fast(p, k, 1);
     return r >= 0 && (int)p->slot[k->p.x[r].a].dt == ST_MX8;
 }
 /* the fast load of operand x's position i (of the shared slots from s0) for the prep */
-static void wq_vload(sbuf *b, const jprog *p, const kern *k, int x, const char *i, int s0, int ind)
+static void wq_vload(sbuf *b, const jprog *p, const kern *k, int x, const char *i, int s0, int ind, int wo)   /* (wo: dplan's; g at gz) */
 {
     const long long W = k->dc[9];
     const int r = x ? k->ga : k->gbx, s = k->p.x[r].a;
-    sb(b, "%*s{\n%*s    const int xx = x0 %s+ %s, ok = xx >= 0 && xx < %lld;\n", ind, "", ind, "", x ? "- 1 " : "", i, W);
+    sb(b, "%*s{\n%*s    const int xx = x0 %s+ %s, ok = xx >= 0 && xx < %lld%s;\n", ind, "", ind, "", x ? "- 1 " : "", i, W, wo && !x ? " && gok" : "");
     if (x) sb(b, "%*s    const int64_t v0 = n, v1 = j * 32, v2 = z, v3 = y, v4 = xx < 0 ? 0 : xx < %lld ? xx : %lld;\n", ind, "", W, W - 1);
-    else sb(b, "%*s    const int64_t v5 = n, v6 = j * 32, v7 = z, v8 = y, v9 = xx < %lld ? xx : %lld;\n", ind, "", W, W - 1);
+    else sb(b, "%*s    const int64_t v5 = n, v6 = j * 32, v7 = %s, v8 = y, v9 = xx < %lld ? xx : %lld;\n", ind, "", wo ? "gz" : "z", W, W - 1);
     sb(b, "%*s    int64_t base;\n", ind, "");
     value(b, k, k->p.x[r].b, "base", ind + 4);
     sb(b, "%*s    float *const d = fs + (%d + %s) * 33;\n", ind, "", s0, i);
@@ -3575,22 +3579,23 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
         sb(b, "    const int64_t n = R / %lld;\n    const int z = (int)(R / %lld %% %lld)%s, y = (int)(R %% %lld);\n", ZX * H, H, ZX, zo, H);
     }
     sb(b, "    if (threadIdx.x < 32) fs[%d + threadIdx.x] = 0.f;\n", WQ_ZS);
+    if (c->wo) sb(b, "    const int gz = z - 1, gok = gz >= 0 && gz < %lld;   /* (g's output plane: zeros past its planes) */\n", D);
     /* slots of 33 floats: g at x0 + i in slot i (64), x at x0 - 1 + i in slot 64 + i (66), then a zero slot; consecutive threads
        along the channels of a channels-last operand, else along x */
     const int fg = CO % 32 == 0 && wq_fast(p, k, 0) >= 0, fx = CI % 32 == 0 && wq_fast(p, k, 1) >= 0, nx = !k->wxd;   /* (wxd: g only) */
     if (fg && fx && nx) {   /* both fast: g's 64 positions and x's 66 over the 128 threads */
         sb(b, "    for (int i = threadIdx.x; i < 130; i += 128) {\n");
         sb(b, "        if (i < 64) {\n            if (j < %lld) {\n", COP / 32);
-        wq_vload(b, p, k, 0, "i", 0, 16);
+        wq_vload(b, p, k, 0, "i", 0, 16, c->wo);
         sb(b, "            }\n        } else if (j < %lld) {\n            const int i1 = i - 64;\n", CIP / 32);
-        wq_vload(b, p, k, 1, "i1", 64, 12);
+        wq_vload(b, p, k, 1, "i1", 64, 12, c->wo);
         sb(b, "        }\n    }\n");
     }
     for (int x = 0; x < 2; x++) {   /* (unrolled, 8 elements' loads in flight before their stores) */
         if ((fg && fx && nx) || (x && !nx)) break;
         if (x ? fx : fg) {
             sb(b, "    if (j < %lld)\n        for (int i = threadIdx.x; i < %d; i += 128)\n", (x ? CIP : COP) / 32, x ? 66 : 64);
-            wq_vload(b, p, k, x, "i", x ? 64 : 0, 12);
+            wq_vload(b, p, k, x, "i", x ? 64 : 0, 12, c->wo);
             continue;
         }
         const int cl = reads_cl(p, k, x ? k->ga : k->gbx), nv = x ? 66 : 64, ne = nv * 32, ni = (ne + 127) / 128;
@@ -3611,9 +3616,9 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
                     if (cl) sb(b, "                const int i = e >> 5, c = e & 31;\n");
                     else sb(b, "                const int i = e %% %d, c = e / %d;\n", nv, nv);
                 }
-                sb(b, "                const int cc = j * 32 + c, xx = x0 %s+ i, ok = xx >= 0 && xx < %lld;\n", x ? "- 1 " : "", W);
+                sb(b, "                const int cc = j * 32 + c, xx = x0 %s+ i, ok = xx >= 0 && xx < %lld%s;\n", x ? "- 1 " : "", W, c->wo && !x ? " && gok" : "");
                 if (x) sb(b, "                const int64_t v0 = n, v1 = cc, v2 = z, v3 = y, v4 = xx < 0 ? 0 : xx < %lld ? xx : %lld;\n", W, W - 1);
-                else sb(b, "                const int64_t v5 = n, v6 = cc, v7 = z, v8 = y, v9 = xx < %lld ? xx : %lld;\n", W, W - 1);
+                else sb(b, "                const int64_t v5 = n, v6 = cc, v7 = %s, v8 = y, v9 = xx < %lld ? xx : %lld;\n", c->wo ? "gz" : "z", W, W - 1);
                 char dst[16];
                 snprintf(dst, sizeof dst, "val%d", jj);
                 value_fast(b, k, x ? k->ga : k->gbx, dst, 16);   /* (rounded to e2m1 / e4m3 after: value_fast's 2 ulp rarely move it) */
@@ -3650,8 +3655,8 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
         for (int i = 0; i < 32; i++) sb(b, "        float y%d = f%d * qm;\n", i, i);
         if (k->qseed) {
             /* (value i of the block's uniform: 16 bits of the hash of (block, i / 4), ref.c wg_mx) */
-            sb(b, "        if (isg) {\n            const uint64_t fb = (uint64_t)(((((n * %lld + j * 32 + lane) * %lld + z) * %lld + y) * %lld + 2 * sg + %d) * 8);\n", CO, D, H,
-               (long long)cdiv(c->O[2], 32), h);
+            sb(b, "        if (isg) {\n            const uint64_t fb = (uint64_t)(((((n * %lld + j * 32 + lane) * %lld + %s) * %lld + y) * %lld + 2 * sg + %d) * 8);\n", CO, D,
+               c->wo ? "gz" : "z", H, (long long)cdiv(c->O[2], 32), h);
             for (int i = 0; i < 32; i++) {
                 if (i % 4 == 0) sb(b, "            const uint64_t h%d = nwc_hash(%s, fb + %d);\n", i / 4, nwc_srseed(k->qseed), i / 4);
                 sb(b, "            y%d = nwc_q_%s(y%d, (float)(uint32_t)(h%d >> %d & 0xffffu) * 0x1p-16f, 1);\n", i, f4 ? "e2m1" : "e4m3", i, i / 4, 16 * (i % 4));
@@ -3692,7 +3697,7 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
 static void wgq_load(sbuf *b, const dplan *c, const char *r)
 {
     const int SB = wq_sb(c), BLK = wq_blk(c), XROW = 18 * BLK, GROW = 4 * BLK, NC = BLK / 16;
-    const long long CO = c->Cop, CI = c->Cip, D = c->O[0], H = c->O[1], NP = c->NP, VST = wq_ku(c) * c->Cip * (32 + SB);
+    const long long CO = c->Cop, CI = c->Cip, D = c->O[0] + 2 * c->wo, H = c->O[1], NP = c->NP, VST = wq_ku(c) * c->Cip * (32 + SB);   /* (D: the planes w) */
     sb(b, "        {\n            const int r = %s, lx = r <= y1, lg = r - 1 >= y0 && r - 1 < y1;\n", r);
     sb(b, "            const uint32_t xr = xs0 + (uint32_t)((r + 4) & 3) * %du, gr = xs0 + %du + (uint32_t)((r + 1) & 1) * %du;\n", XROW, 4 * XROW, GROW);
     sb(b, "            for (int i = threadIdx.x; i < %d; i += 576) {\n", XROW / 16 + GROW / 16);
