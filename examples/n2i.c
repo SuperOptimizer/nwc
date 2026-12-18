@@ -393,6 +393,7 @@ static int volume(const char *model, const char *in, const char *out)
     blosc_init();
     /* the blocks, then a pipeline: block i + 1 read on one thread and block i - 1 written on another while the device runs block i */
     int nb = 0;
+    const int same = !(getenv("N2I_SAME") && !strcmp(getenv("N2I_SAME"), "0"));   /* (N2I_SAME=0: edge blocks at their own extent) */
     blk *B = calloc((size_t)((sh[0] + ZB - 1) / ZB) * ((sh[1] + YB - 1) / YB), sizeof *B);
     for (int64_t z0 = 0; z0 < sh[0]; z0 += ZB)
         for (int64_t y0 = 0; y0 < sh[1]; y0 += YB) {
@@ -400,6 +401,12 @@ static int volume(const char *model, const char *in, const char *out)
             b->z0 = z0, b->y0 = y0, b->zc = sh[0] - z0 < ZB ? sh[0] - z0 : ZB, b->yc = sh[1] - y0 < YB ? sh[1] - y0 : YB;
             b->za = z0 - HALO > 0 ? z0 - HALO : 0, b->ya = y0 - HALO > 0 ? y0 - HALO : 0;
             b->bz = (z0 + b->zc + HALO < sh[0] ? z0 + b->zc + HALO : sh[0]) - b->za, b->by = (y0 + b->yc + HALO < sh[1] ? y0 + b->yc + HALO : sh[1]) - b->ya;
+            if (same) {   /* (every block read at the interior blocks' extent, shifted inward at the volume's edges: one tile shape, one
+                             program and arena for the slab - three shapes' arenas, 9.3 + 10.0 + 6.4 GB, do not fit together, and each
+                             block rebuilt its program, ~0.3 s; the cores stay HALO or more from a cut, so the outputs are the same) */
+                const int64_t ez = ZB + 2 * HALO < sh[0] ? ZB + 2 * HALO : sh[0], ey = YB + 2 * HALO < sh[1] ? YB + 2 * HALO : sh[1];
+                b->za = b->za + ez <= sh[0] ? b->za : sh[0] - ez, b->ya = b->ya + ey <= sh[1] ? b->ya : sh[1] - ey, b->bz = ez, b->by = ey;
+            }
         }
     const double t0 = now();
     double run_s = 0, vox = 0;
