@@ -184,6 +184,59 @@ static int test_tile_infer(void)
 }
 NWC_TEST_F(tile_infer, NWC_T_QUICK | NWC_T_PLAIN);
 
+/* dst_u8 (n2i's on-device u8 output): the identity at the input's scale gives back the input's bytes, in one step and through
+   nt_infer_volume; a conv net's bytes are the host rule on its f32 output (up to a level on a rounding edge: the u8 program fuses
+   the rule into the net's last kernel, which may round y differently) */
+static const float U8LO = -0.25f, U8K = 0.75f / 255;
+static nt u8net(void *ctx, nt x)
+{
+    nt y = nt_adds(nt_muls(x, U8K), U8LO);
+    return ctx ? nt_add(y, conv(x, nt_input(NT_F32, 5, (int64_t[]){1, 1, 3, 3, 3}, ctx), 1)) : y;
+}
+static int test_tile_u8(void)
+{
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    const int64_t s[3] = {32, 40, 24}, n = s[0] * s[1] * s[2];
+    uint8_t *v = malloc((size_t)n), *got = calloc((size_t)n, 1);
+    float *y = malloc((size_t)n * sizeof *y), w[27];
+    for (int64_t i = 0; i < n; i++) v[i] = (uint8_t)((i * 2654435761u) >> 13);
+    for (int i = 0; i < 27; i++) w[i] = 2e-5f * (float)((i * 7) % 11 - 5);
+    nt_step_begin();   /* one step: u8 in, the rule, u8 out */
+    nt x8 = nt_input(NT_U8, 5, (int64_t[]){1, 1, s[0], s[1], s[2]}, v);
+    nt q = nt_clamp(nt_adds(nt_div(nt_adds(u8net(nullptr, nt_cast(x8, NT_F32)), -(double)U8LO), nt_const(U8K)), 0.5), 0, 255);
+    nt_out_u8(nt_cast(q, NT_U8), got);
+    nt_step_end();
+    nt_out_u8_done(got);
+    int64_t d = 0;
+    for (int64_t i = 0; i < n; i++) d += got[i] != v[i];
+    printf("  identity, one step: %lld of %lld differ\n", (long long)d, (long long)n);
+    int bad = d != 0;
+    for (int k = 0; k < 2; k++) {
+        nt_vol_opts o = {.cin = 1, .src_u8 = v, .shape = {s[0], s[1], s[2]}, .dst_u8 = got, .u8_lo = U8LO, .u8_k = U8K, .tile = {16, 16, 16}};
+        memset(got, 0, (size_t)n);
+        bad |= nt_infer_volume(u8net, k ? w : nullptr, &o) != 0;
+        int64_t ntl = o.ntiles, d1 = 0, dm = 0;
+        if (k) {   /* the reference: the f32 output, the host rule */
+            nt_vol_opts f = {.cin = 1, .src_u8 = v, .shape = {s[0], s[1], s[2]}, .dst = y, .tile = {16, 16, 16}};
+            bad |= nt_infer_volume(u8net, w, &f) != 0;
+        }
+        for (int64_t i = 0; i < n; i++) {
+            int e = v[i];
+            if (k && y[i] != 0.0f) {
+                const float l = (y[i] - U8LO) / U8K + 0.5f;
+                e = l < 0 ? 0 : l > 255 ? 255 : (int)l;
+            }
+            const int a = abs(got[i] - e);
+            d1 += a != 0, dm = a > dm ? a : dm;
+        }
+        printf("  %s, %lld tiles: %lld of %lld differ, by %lld at most\n", k ? "conv net" : "identity", (long long)ntl, (long long)d1, (long long)n, (long long)dm);
+        bad |= k ? dm > 1 || d1 > n / 1000 : d1 != 0;
+    }
+    free(v), free(got), free(y);
+    return bad;
+}
+NWC_TEST_F(tile_u8, NWC_T_QUICK | NWC_T_PLAIN);
+
 /* zarr in, zarr out */
 static int test_tile_zarr(void)
 {
