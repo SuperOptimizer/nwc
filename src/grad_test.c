@@ -506,3 +506,52 @@ static int test_dg_store(void)
     return bad;
 }
 NWC_TEST_F(dg_store, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* NWC_STAGE_PART=1 (grad.c stage_part) under NWC_ACT=mx4: mega2's decoder join, concat(up2(h), silu(skip)) of stored tensors
+   into a 3^3 conv, stored by part (the 32-channel upsample alone) against the whole concat stored - the same output and data
+   gradients bit for bit (a stored part rounded again in the staging is itself), the weights' gradient within mx4's rounding (it
+   reads the skip unrounded) */
+static int test_stage_part(void)
+{
+    const int64_t hs[5] = {1, 32, 3, 4, 4}, ss[5] = {1, 16, 6, 8, 8}, ws[5] = {8, 48, 3, 3, 3};
+    const int64_t nh = 32 * 48, ns = 16 * 384, nw = 8 * 48 * 27, ny = 8 * 384;
+    float *h = malloc(sizeof *h * nh), *sk = malloc(sizeof *sk * ns), *w = malloc(sizeof *w * nw), *y[2], *g[2][3];
+    for (int64_t i = 0; i < nh; i++) h[i] = (float)((i * 37 % 23) - 11) / 8;
+    for (int64_t i = 0; i < ns; i++) sk[i] = (float)((i * 29 % 31) - 15) / 16;
+    for (int64_t i = 0; i < nw; i++) w[i] = (float)((i * 13 % 17) - 8) / 32;
+    const int64_t gn[3] = {nh, ns, nw};
+    setenv("NWC_ACT", "mx4", 1);
+    int bad = 0, parts = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        setenv("NWC_STAGE_PART", pass ? "1" : "0", 1);
+        y[pass] = malloc(sizeof(float) * ny);
+        for (int k = 0; k < 3; k++) g[pass][k] = malloc(sizeof(float) * (size_t)gn[k]);
+        nt W = nt_param("w", 5, ws);
+        nt_param_set(W, w);
+        nt_step_begin();
+        nt H = nt_input(NT_F32, 5, hs, h), S = nt_input(NT_F32, 5, ss, sk), gr[3];
+        nt c = nt_concat(2, (nt[]){nt_upsample_linear(nwc_act_quant(H, 0), (int64_t[]){6, 8, 8}, 0), nt_silu(nwc_act_quant(S, 0))}, 1);
+        nt o = nt_conv(c, W, (int[]){1, 1, 1}, (int[]){1, 1, 1}, nullptr, 1);
+        nt_grad(nt_sum_all(nt_square(o)), 3, (nt[]){H, S, W}, gr);
+        if (pass) parts = o->in[0]->op == OP_QUANT && o->in[0]->a[3] == 2;   /* (staged: stored by part) */
+        nt_out(o, y[pass]);
+        for (int k = 0; k < 3; k++) nt_out(gr[k], g[pass][k]);
+        nt_step_end();
+        nt_free_all();
+    }
+    unsetenv("NWC_ACT"), unsetenv("NWC_STAGE_PART");
+    bad |= !parts || memcmp(y[0], y[1], sizeof(float) * ny) != 0;
+    double e[3] = {0};
+    for (int k = 0; k < 3; k++) {
+        double m = 0, d = 0;
+        for (int64_t i = 0; i < gn[k]; i++) m = fmax(m, fabs((double)g[0][k][i])), d = fmax(d, fabs((double)g[1][k][i] - g[0][k][i]));
+        e[k] = d / (m + 1e-30);
+    }
+    printf("  stored by part %d, values %s; max difference / max |g|: h %.3g, skip %.3g, w %.3g\n", parts,
+           memcmp(y[0], y[1], sizeof(float) * ny) ? "differ" : "equal", e[0], e[1], e[2]);
+    bad |= !(e[0] == 0) || !(e[1] == 0) || !(e[2] < 0.1);
+    for (int p = 0; p < 2; p++) free(y[p]), free(g[p][0]), free(g[p][1]), free(g[p][2]);
+    free(h), free(sk), free(w);
+    return bad;
+}
+NWC_TEST_F(stage_part, NWC_T_QUICK | NWC_T_PLAIN);
