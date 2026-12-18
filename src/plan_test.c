@@ -64,8 +64,9 @@ static double maxrel(const float *a, const float *b, int64_t n)
 static int budget_run(void)
 {
     /* (the chunked weight gradients' partials, lower.c conv_partials: 0.44 MB live for a kernel and its sum, which no remedy
-       shrinks, more than these small budgets leave; the atomic form here, the environment restored after the test) */
-    setenv("NWC_WG_ATOMIC", "1", 1);
+       shrinks, more than these small budgets leave; the atomic form here, the environment restored after the test; GroupNorm's
+       gradient by autodiff, as these budgets were set for: the closed form, NWC_NORM_BWD, leaves an arena of 1.11 MB over 1.01) */
+    setenv("NWC_WG_ATOMIC", "1", 1), setenv("NWC_NORM_BWD", "0", 1);
     if (env_backend() == BK_REF) return NWC_SKIP;
     /* (the overlap plan's prefetch distance follows the host link's speed, measured on the GPU: pinned to the 12 GB/s the
        budgets below were set for, as a pod's slower link holds more buffers back on the device) */
@@ -148,8 +149,9 @@ NWC_TEST_F(plan_hfuse, NWC_T_QUICK | NWC_T_PLAIN);
 static int test_plan_auto(void)
 {
     /* (the chunked weight gradients' partials, lower.c conv_partials: 0.44 MB live for a kernel and its sum, which no remedy
-       shrinks, more than these small budgets leave; the atomic form here, the environment restored after the test) */
-    setenv("NWC_WG_ATOMIC", "1", 1);
+       shrinks, more than these small budgets leave; the atomic form here, the environment restored after the test; GroupNorm's
+       gradient by autodiff, as these budgets were set for: the closed form, NWC_NORM_BWD, leaves an arena of 1.11 MB over 1.01) */
+    setenv("NWC_WG_ATOMIC", "1", 1), setenv("NWC_NORM_BWD", "0", 1);
     const int bk = env_backend();
     if (bk == BK_REF) return NWC_SKIP;
     for (int i = 0; i < NL; i++) {
