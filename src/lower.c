@@ -770,7 +770,7 @@ static int dconv_ok(const lw *L, const nt_node *t)
     const char *dp8 = getenv("NWC_DCONV_PREC8");
     if (!act8 && t->op != OP_CONV_BWD_WEIGHT && nwc_prec_on() && !(dp8 && !atoi(dp8))) {
         const int xs = L->slot[t->in[0]->lix - 1];
-        act8 = xs >= 0 && ((int)L->p->slot[xs].dt == ST_MX8 || (int)L->p->slot[xs].dt == ST_MX4);
+        act8 = xs >= 0 && ((int)L->p->slot[xs].dt == ST_MX8 || (int)L->p->slot[xs].dt == ST_MX4) && t->a[5] == NWC_W_E4M3;   /* (its weights e4m3 too: the block-scaled mma; mx_test prec_mixed) */
     }
     if (t->op != OP_CONV_BWD_WEIGHT && !getenv("NWC_DCONV_ANY") && !act8) {
         /* too few voxel tiles to fill the device (a 1024 -> 160 conv at 8^3: 6 blocks, 46x its floor): the GEMM, which splits
