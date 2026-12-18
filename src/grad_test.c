@@ -511,12 +511,19 @@ NWC_TEST_F(dg_store, NWC_T_QUICK | NWC_T_PLAIN);
 /* NWC_STAGE_PART=1 (grad.c stage_part) under NWC_ACT=mx4: mega2's decoder join, concat(up2(h), silu(skip)) of stored tensors
    into a 3^3 conv, stored by part (the 32-channel upsample alone) against the whole concat stored - the same output and data
    gradients bit for bit (a stored part rounded again in the staging is itself), the weights' gradient within mx4's rounding (it
-   reads the skip unrounded) */
+   reads the skip unrounded); and with NWC_STAGE_PART_WG=1 a weight gradient per part (grad.c), the same data gradients */
+static int nwgs(const nt_node *t, int d)
+{
+    if (t->op == OP_CONV_BWD_WEIGHT) return 1;
+    int n = 0;
+    for (int i = 0; d > 0 && i < t->nin; i++) n += nwgs(t->in[i], d - 1);
+    return n;
+}
 static int test_stage_part(void)
 {
     const int64_t hs[5] = {1, 32, 3, 4, 4}, ss[5] = {1, 16, 6, 8, 8}, ws[5] = {8, 48, 3, 3, 3};
     const int64_t nh = 32 * 48, ns = 16 * 384, nw = 8 * 48 * 27, ny = 8 * 384;
-    float *h = malloc(sizeof *h * nh), *sk = malloc(sizeof *sk * ns), *w = malloc(sizeof *w * nw), *y[2], *g[2][3];
+    float *h = malloc(sizeof *h * nh), *sk = malloc(sizeof *sk * ns), *w = malloc(sizeof *w * nw), *y[3], *g[3][3];
     for (int64_t i = 0; i < nh; i++) h[i] = (float)((i * 37 % 23) - 11) / 8;
     for (int64_t i = 0; i < ns; i++) sk[i] = (float)((i * 29 % 31) - 15) / 16;
     for (int64_t i = 0; i < nw; i++) w[i] = (float)((i * 13 % 17) - 8) / 32;
@@ -524,9 +531,10 @@ static int test_stage_part(void)
     const int gpu = nwc_backend() == BK_GPU;   /* (bf16 GEMMs: the staged rounding on the block-scaled mma, lower.c cat_blocks) */
     setenv("NWC_ACT", "mx4", 1);
     if (gpu) setenv("NWC_GEMM", "bf16", 1);
-    int bad = 0, parts = 0;
-    for (int pass = 0; pass < 2; pass++) {
+    int bad = 0, parts = 0, wgp = 0;
+    for (int pass = 0; pass < 3; pass++) {
         setenv("NWC_STAGE_PART", pass ? "1" : "0", 1);
+        setenv("NWC_STAGE_PART_WG", pass == 2 ? "1" : "0", 1);
         y[pass] = malloc(sizeof(float) * ny);
         for (int k = 0; k < 3; k++) g[pass][k] = malloc(sizeof(float) * (size_t)gn[k]);
         nt W = nt_param("w", 5, ws);
@@ -536,13 +544,14 @@ static int test_stage_part(void)
         nt c = nt_concat(2, (nt[]){nt_upsample_linear(nwc_act_quant(H, 0), (int64_t[]){6, 8, 8}, 0), nt_silu(nwc_act_quant(S, 0))}, 1);
         nt o = nt_conv(c, W, (int[]){1, 1, 1}, (int[]){1, 1, 1}, nullptr, 1);
         nt_grad(nt_sum_all(nt_square(o)), 3, (nt[]){H, S, W}, gr);
-        if (pass) parts = o->in[0]->op == OP_QUANT && o->in[0]->a[3] == 2;   /* (staged: stored by part) */
+        if (pass == 1) parts = o->in[0]->op == OP_QUANT && o->in[0]->a[3] == 2;   /* (staged: stored by part) */
+        if (pass == 2) wgp = nwgs(gr[2], 8);
         nt_out(o, y[pass]);
         for (int k = 0; k < 3; k++) nt_out(gr[k], g[pass][k]);
         nt_step_end();
         nt_free_all();
     }
-    unsetenv("NWC_ACT"), unsetenv("NWC_STAGE_PART");
+    unsetenv("NWC_ACT"), unsetenv("NWC_STAGE_PART"), unsetenv("NWC_STAGE_PART_WG");
     if (gpu) unsetenv("NWC_GEMM");
     double ey = 0, my = 0;
     for (int64_t i = 0; i < ny; i++) my = fmax(my, fabs((double)y[0][i])), ey = fmax(ey, fabs((double)y[1][i] - y[0][i]));
@@ -556,7 +565,15 @@ static int test_stage_part(void)
     printf("  stored by part %d, values %s; max difference / max |g|: h %.3g, skip %.3g, w %.3g\n", parts,
            memcmp(y[0], y[1], sizeof(float) * ny) ? "differ" : "equal", e[0], e[1], e[2]);
     bad |= !(e[0] <= (gpu ? 1e-5 : 0)) || !(e[1] <= (gpu ? 1e-5 : 0)) || !(e[2] < 0.1);
-    for (int p = 0; p < 2; p++) free(y[p]), free(g[p][0]), free(g[p][1]), free(g[p][2]);
+    double f[3] = {0};
+    for (int k = 0; k < 3; k++) {
+        double m = 0, d = 0;
+        for (int64_t i = 0; i < gn[k]; i++) m = fmax(m, fabs((double)g[1][k][i])), d = fmax(d, fabs((double)g[2][k][i] - g[1][k][i]));
+        f[k] = d / (m + 1e-30);
+    }
+    printf("  weight gradient by part: %d of them; against stored by part: h %.3g, skip %.3g, w %.3g\n", wgp, f[0], f[1], f[2]);
+    bad |= wgp < 2 || !(f[0] <= (gpu ? 1e-5 : 0)) || !(f[1] <= (gpu ? 1e-5 : 0)) || !(f[2] < 0.1);
+    for (int p = 0; p < 3; p++) free(y[p]), free(g[p][0]), free(g[p][1]), free(g[p][2]);
     free(h), free(sk), free(w);
     return bad;
 }
@@ -606,3 +623,35 @@ static int test_sr4_store(void)
     return !(nd > N / 20) || !(eb / mx < 0.5) || !(ea > 0) || memcmp(b, c, sizeof b) != 0;
 }
 NWC_TEST_F(sr4_store, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* nt_slice of a concat (graph.c slice_cat): inside one part, that part's slice (no OP_SLICE of the concat); across two parts,
+   the concat sliced; the values the same either way, and a sum of pads whose terms overlap the slice not folded */
+static int test_slice_cat(void)
+{
+    enum { A = 3, B = 5 };
+    float a[2 * A * 4], b[2 * B * 4], y[3][2 * 3 * 4];
+    for (int i = 0; i < 2 * A * 4; i++) a[i] = (float)i;
+    for (int i = 0; i < 2 * B * 4; i++) b[i] = (float)(100 + i);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 3, (int64_t[]){2, A, 4}, a), Y = nt_input(NT_F32, 3, (int64_t[]){2, B, 4}, b);
+    nt c = nt_concat(2, (nt[]){X, Y}, 1);
+    nt in = nt_slice(c, (int64_t[]){0, A + 1, 0}, (int64_t[]){2, A + 4, 4}), across = nt_slice(c, (int64_t[]){0, A - 1, 0}, (int64_t[]){2, A + 2, 4});
+    nt ov = nt_add(nt_pad(X, (int64_t[]){0, 0, 0}, (int64_t[]){0, B, 0}), nt_pad(Y, (int64_t[]){0, A, 0}, (int64_t[]){0, 0, 0}));
+    nt ovs = nt_slice(nt_add(ov, nt_pad(X, (int64_t[]){0, B, 0}, (int64_t[]){0, 0, 0})), (int64_t[]){0, A + 1, 0}, (int64_t[]){2, A + 4, 4});
+    const int bad0 = in->op == OP_SLICE && in->in[0] == c, bad1 = across->op != OP_SLICE, bad2 = ovs->op != OP_SLICE;
+    nt_out(in, y[0]), nt_out(across, y[1]), nt_out(ovs, y[2]);
+    nt_step_end();
+    nt_free_all();
+    int bad = bad0 | bad1 | bad2;
+    for (int n = 0; n < 2; n++)
+        for (int j = 0; j < 3; j++)
+            for (int k = 0; k < 4; k++) {
+                const int r = A + 1 + j, q = A - 1 + j;
+                bad |= y[0][(n * 3 + j) * 4 + k] != b[(n * B + r - A) * 4 + k];
+                bad |= y[1][(n * 3 + j) * 4 + k] != (q < A ? a[(n * A + q) * 4 + k] : b[(n * B + q - A) * 4 + k]);
+                bad |= y[2][(n * 3 + j) * 4 + k] != b[(n * B + r - A) * 4 + k] + (r >= B ? a[(n * A + r - B) * 4 + k] : 0.0f);
+            }
+    printf("  folded %d, across kept %d, overlapping kept %d\n", !bad0, !bad1, !bad2);
+    return bad;
+}
+NWC_TEST_F(slice_cat, NWC_T_QUICK | NWC_T_PLAIN);

@@ -16,10 +16,26 @@ static nt m2par(void *ctx, const char *name, int rank, const int64_t *shape, int
     if (init == NT_M2_ZERO && rank == 2 && !zi) return par(rank, shape, I_NORM, 0.02);
     return par(rank, shape, init == NT_M2_ZERO ? I_ZERO : init == NT_M2_ONE ? I_ONE : init == NT_M2_HE ? I_HE : I_NORM, a);
 }
-static nt m2loss(nt y, nt x)
+static nt m2loss1(nt y, nt x)
 {
     const int64_t s[5] = {nt_dim(y, 0), nt_dim(y, 1), nt_dim(y, 2), nt_dim(y, 3), nt_dim(y, 4)};
     return nt_mse(nt_sigmoid(y), nt_expand(nt_cast(nt_gt(x, nt_const(0)), NT_F32), 5, s));
+}
+/* (under MEGA2_SLAB per slab of z planes - the slabs of the heads' concat, nt_slice of it their own: no full-resolution loss
+   tensor or gradient whole - their means weighted by their planes) */
+static nt m2loss(nt y, nt x)
+{
+    const int64_t D = nt_dim(y, 2), S = getenv("MEGA2_SLAB") ? atoi(getenv("MEGA2_SLAB")) : 0;
+    if (S <= 0 || D <= S) return m2loss1(y, x);
+    nt L = nullptr;
+    for (int64_t a = 0; a < D; a += S) {
+        const int64_t b = a + S < D ? a + S : D;
+        nt ys = nt_slice(y, (int64_t[]){0, 0, a, 0, 0}, (int64_t[]){nt_dim(y, 0), nt_dim(y, 1), b, nt_dim(y, 3), nt_dim(y, 4)});
+        nt xs = nt_slice(x, (int64_t[]){0, 0, a, 0, 0}, (int64_t[]){nt_dim(x, 0), nt_dim(x, 1), b, nt_dim(x, 3), nt_dim(x, 4)});
+        nt l = nt_muls(m2loss1(ys, xs), (double)(b - a) / (double)D);
+        L = L ? nt_add(L, l) : l;
+    }
+    return L;
 }
 static net_cfg net_main(void)
 {

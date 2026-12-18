@@ -1977,7 +1977,8 @@ static void fst_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, const
     }
     if (plain) {
         sb(b, "%*s{\n", ind, "");
-        sb(b, "%*s    const int q = e / %d, c4 = e %% %d, ch = %s + 4 * c4;\n", ind, "", c->CK / 4, c->CK / 4, c0);
+        if (c->tk && !c->wino) sb(b, "%*s    const int q = e, c4 = 0, ch = %s;\n", ind, "", c0);   /* (taps in K: channel 0 only, fst_total) */
+        else sb(b, "%*s    const int q = e / %d, c4 = e %% %d, ch = %s + 4 * c4;\n", ind, "", c->CK / 4, c->CK / 4, c0);
         halo_pos(b, c, "q", ind + 4);
         cl_load4(b, p, k, c, 1, ind + 4);
         if (mode == 0) sb(b, "%*s    *(uint2 *)&%s[q * %d + 2 * c4] = make_uint2(dc_pk(u.x, u.y), dc_pk(u.z, u.w));\n", ind, "", dst, c->SW);
@@ -1987,7 +1988,8 @@ static void fst_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, const
     }
     /* branch free (as wg_el): evaluated at the clamped coordinates, selected after */
     sb(b, "%*s{\n", ind, "");
-    split_e(b, reads_cl(p, k, k->ga), NPOS, c->CK / 2, "q", "cp", ind + 4);
+    if (c->tk && !c->wino) sb(b, "%*s    const int q = e, cp = 0;\n", ind, "");   /* (taps in K: the mma reads channel 0 alone, the rest never staged) */
+    else split_e(b, reads_cl(p, k, k->ga), NPOS, c->CK / 2, "q", "cp", ind + 4);
     halo_pos(b, c, "q", ind + 4);
     sb(b, "%*s    const int ch = %s + 2 * cp;\n", ind, "", c0);
     sb(b, "%*s    const int64_t v0 = n, v2 = iz < 0 ? 0 : iz < %lld ? iz : %lld, v3 = iy < 0 ? 0 : iy < %lld ? iy : %lld, v4 = ix < 0 ? 0 : ix < %lld ? ix : %lld;\n",
@@ -2004,7 +2006,7 @@ static void fst_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, const
 }
 static int fst_total(const jprog *p, const kern *k, const dplan *c)
 {
-    return c->PZ * c->PY * c->PX * (cl_plain(p, k) >= 0 ? c->CK / 4 : c->CK / 2);
+    return c->PZ * c->PY * c->PX * (c->tk && !c->wino ? 1 : cl_plain(p, k) >= 0 ? c->CK / 4 : c->CK / 2);
 }
 /* element threadIdx.x + off into registers suffixed j, branch free: past the end it loads the last one and stores nothing (s<j>
    -1), as it does unless ok (an expression) */

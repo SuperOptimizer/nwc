@@ -110,6 +110,7 @@ extern nwc_step nwc_cur;
 
 nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w);
 nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g);
+nt nwc_conv_bwd_weight_ci(const nt_node *f, nt x, nt g, int64_t ci);   /* graph.c: over ci input channels (0: all) */
 /* NWC_ACT=f32|bf16|fp8|mx4: a conv operand (an activation; grad 1: an output gradient, stochastically rounded under
    NWC_ACT_SR=1) stored in that format: an OP_QUANT with a[1] = axis + 1 (the channels, 1), a[2] the rounding seed (0 nearest) */
 nt nwc_act_quant(nt x, int grad);

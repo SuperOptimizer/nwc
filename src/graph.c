@@ -633,10 +633,25 @@ static int64_t base_numel(const nt_node *t)   /* through movement ops (a broadca
     while (t->op >= OP_RESHAPE && t->op <= OP_FLIP && t->nin == 1) t = t->in[0];
     return nwc_numel(t);
 }
+/* a concat (nt_concat's sum of zero pads) of conv outputs: each stored by its conv, the concat of the stored (mega2's per-slab
+   down conv, lib/mega2.c enc0_slab: its slabs' outputs were held f32 for the group norm's backward); null if a term is not a
+   conv's output */
+static nt store_cat(nt c, int d)
+{
+    if (d > 300) return nullptr;
+    if (c->op == OP_PAD && c->in[0]->op == OP_CONV && c->in[0]->rank == 5) return nt_pad(nwc_act_quant(c->in[0], 0), c->a, c->b);
+    if (c->op != OP_ADD || c->nin != 2 || c->in[1]->op != OP_PAD) return nullptr;
+    nt a = store_cat(c->in[0], d + 1), b = a ? store_cat(c->in[1], d + 1) : nullptr;
+    return b ? nt_add(a, b) : nullptr;
+}
 nt nwc_act_store_out(nt y)
 {
     if (!nwc_act_out() || y->rank != 5) return y;
     if (y->op == OP_CONV) return nwc_act_quant(y, 0);
+    nt sc = store_cat(y, 0);
+    if (sc) return sc;
+    for (int k = 0; y->op == OP_ADD && k < 2; k++)   /* (a concat of convs plus a broadcast bias) */
+        if (base_numel(y->in[1 - k]) * 8 < nwc_numel(y) && (sc = store_cat(y->in[k], 0))) return nt_add(sc, y->in[1 - k]);
     /* a conv plus a broadcast bias: the conv's output stored, the bias added where it is read */
     for (int k = 0; y->op == OP_ADD && k < 2; k++)
         if (y->in[k]->op == OP_CONV && y->in[k]->rank == 5 && base_numel(y->in[1 - k]) * 8 < nwc_numel(y))
@@ -883,6 +898,32 @@ nt nt_expand(nt x, int rank, const int64_t *shape)
     return same ? x : nwc_node(OP_EXPAND, x->dt, rank, shape, 1, &x);
 }
 
+/* a slice of a sum of zero pads (nt_concat) inside one term's unpadded box, every other term's box outside it: that term's
+   input sliced (mega2's per-slab loss over the head slabs' concat, lib/mega2.c dec0_slab: the concat itself never made) */
+static nt slice_cat(nt x, const int64_t *start, const int64_t *stop)
+{
+    nt hit = nullptr;
+    int64_t at[NT_MAXDIM] = {0};
+    for (nt c = x; c;) {
+        nt p = c->op == OP_ADD && c->nin == 2 && c->in[1]->op == OP_PAD ? c->in[1] : c->op == OP_PAD ? c : nullptr;
+        if (!p || p->dt != x->dt) return nullptr;
+        int in = 1, out = 0;
+        for (int i = 0; i < x->rank; i++) {
+            const int64_t lo = p->a[i], hi = lo + p->in[0]->shape[i];
+            if (start[i] >= lo && stop[i] <= hi) continue;
+            in = 0, out |= stop[i] <= lo || start[i] >= hi;
+        }
+        if (in && !hit) {
+            hit = p->in[0];
+            for (int i = 0; i < x->rank; i++) at[i] = p->a[i];
+        } else if (!out) return nullptr;
+        c = c == p ? nullptr : c->in[0];
+    }
+    if (!hit) return nullptr;
+    int64_t a[NT_MAXDIM], b[NT_MAXDIM];
+    for (int i = 0; i < x->rank; i++) a[i] = start[i] - at[i], b[i] = stop[i] - at[i];
+    return nt_slice(hit, a, b);
+}
 nt nt_slice(nt x, const int64_t *start, const int64_t *stop)
 {
     int64_t s[NT_MAXDIM];
@@ -893,6 +934,8 @@ nt nt_slice(nt x, const int64_t *start, const int64_t *stop)
         s[i] = stop[i] - start[i], whole &= s[i] == x->shape[i];
     }
     if (whole) return x;
+    nt f = slice_cat(x, start, stop);
+    if (f) return f;
     nt_node *t = nwc_node(OP_SLICE, x->dt, x->rank, s, 1, &x);
     for (int i = 0; i < x->rank; i++) t->a[i] = start[i], t->b[i] = stop[i];
     return t;
@@ -1332,13 +1375,20 @@ static int wg_mx(const nt_node *f, const nt_node *x, const nt_node *g)
 {
     const char *e = getenv("NWC_ACT");
     if (!e || nwc_prec_on()) return 0;
-    const int fmt = !strcmp(e, "mx4") ? NT_FMT_MX4 : !strcmp(e, "fp8") ? NT_FMT_MX8 : 0;
+    /* (NWC_WG_FMT=fp8: the weight gradient's operands e4m3 under NWC_ACT=mx4 too - fp4 storage, 8-bit gradient products) */
+    const char *wf = getenv("NWC_WG_FMT");
+    const int fmt = wf && !strcmp(wf, "fp8") ? NT_FMT_MX8 : !strcmp(e, "mx4") ? NT_FMT_MX4 : !strcmp(e, "fp8") ? NT_FMT_MX8 : 0;
     return fmt && wg_mx_ok(f->cv, f->in[1]->shape, x, g) ? fmt : 0;
 }
-nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g)
+nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g) { return nwc_conv_bwd_weight_ci(f, x, g, 0); }
+/* (ci: the weight gradient over that many input channels only, x those channels - a concat part's; 0: all) */
+nt nwc_conv_bwd_weight_ci(const nt_node *f, nt x, nt g, int64_t ci)
 {
     nt in[2] = {x, g};
-    nt_node *t = nwc_node(OP_CONV_BWD_WEIGHT, NT_F32, f->in[1]->rank, f->in[1]->shape, 2, in);
+    int64_t ws[NT_MAXDIM];
+    memcpy(ws, f->in[1]->shape, sizeof(int64_t) * (size_t)f->in[1]->rank);
+    if (ci) ws[1] = ci;
+    nt_node *t = nwc_node(OP_CONV_BWD_WEIGHT, NT_F32, f->in[1]->rank, ws, 2, in);
     memcpy(t->cv, f->cv, sizeof t->cv);
     t->a[4] = f->a[4], t->a[5] = f->a[5];
     const char *sr = getenv("NWC_ACT_SR");

@@ -535,16 +535,40 @@ static void emit_c_gemm(sbuf *b, const jprog *p, int ki);
 static int qst_wide(const kern *k);
 static int qst_small(const kern *k);
 static int qst_v32(const kern *k, int *lds);
+static int qst_pt(const kern *k);
 int64_t nwc_qst_tiles(const kern *k)
 {
     if (qst_small(k) || qst_v32(k, nullptr)) return (prod(k->shape, 0, k->rank) + 255) / 256;
-    const int64_t nb = k->shape[k->rank - 1], G = qst_wide(k);
-    return (prod(k->shape, 0, k->rank) / nb + 31) / 32 * (G ? (nb + G - 1) / G : nb);
+    const int64_t nb = k->shape[k->rank - 1], G = qst_wide(k), T = 32 * qst_pt(k);
+    return (prod(k->shape, 0, k->rank) / nb + T - 1) / T * (G ? (nb + G - 1) / G : nb);
 }
 static int big_load(const kern *k, int e, int64_t *best, int depth);
+/* the elements read by the loads under e whose index moves by more than one element along the block's channel (a row-major
+   source: a channel a plane apart), each load counted as often as the expression reads it - a fused 2x trilinear upsample of a
+   coarse [C][D][H][W] source reads it 8 times a value */
+static int64_t xstride_reads(const kern *k, int e, int *bud, int depth)
+{
+    if (e < 0 || depth > 64 || --*bud < 0) return 0;
+    const xn *x = &k->p.x[e];
+    int64_t s = 0;
+    if (x->k == X_LOAD && k->p.prog) {
+        int64_t v[2 * NT_MAXDIM + 4] = {0};
+        const int64_t i0 = nwc_ieval(&k->p, x->b, v);
+        v[k->rank] = 1;
+        const int64_t d = nwc_ieval(&k->p, x->b, v) - i0;
+        if (d != 0 && d != 1) s += k->p.prog->slot[x->a].numel;
+    }
+    const int ch[3] = {x->k == X_UN || x->k == X_CAST || x->k == X_QUANT || x->k == X_BIN || x->k == X_SEL ? x->a : -1,
+                       x->k == X_BIN || x->k == X_SEL ? x->b : -1, x->k == X_SEL ? x->c : -1};
+    for (int i = 0; i < 3; i++) s += xstride_reads(k, ch[i], bud, depth + 1);
+    return s;
+}
 /* a stored format's writer whose largest operand is contiguous along the block's channels (channels-last), 256 a multiple of
    its channels: a thread one channel throughout (its tile read along the channels), what depends on the channel alone (a
    norm's scale, shift, mean; the activation's constants) computed once, out of the loop over the tiles */
+/* (...and not when operands read a channel a plane apart move half as many elements or more, counting each read (xstride_reads):
+   lanes along the channels then read 32 lines for one value each. mega2's level-0 concat writer with its inline upsample
+   (NWC_UP_MAT=0) of a row-major f32 level-1 output: x30 its floor. NWC_QST_CL=1: channels-last on the largest operand alone) */
 static int qst_cl(const kern *k)
 {
     const char *e = getenv("NWC_QST_CL");
@@ -556,7 +580,10 @@ static int qst_cl(const kern *k)
     const int ix = k->p.x[l].b;
     const int64_t i0 = nwc_ieval(&k->p, ix, v);
     v[k->rank] = 1;
-    return nwc_ieval(&k->p, ix, v) - i0 == 1;
+    if (nwc_ieval(&k->p, ix, v) - i0 != 1) return 0;
+    if (e && !strcmp(e, "1")) return 1;
+    int bud = 4096;
+    return xstride_reads(k, k->root, &bud, 0) * 2 < best;
 }
 /* the GPU writer's other form (not qst_cl): a thread one position of the tile throughout, what depends on the position alone
    (the unravelled index, each operand's offset) once, the channels in a loop: it was all evaluated for every value (winding's
@@ -565,6 +592,17 @@ static int qst_pf(const kern *k)
 {
     const char *e = getenv("NWC_QST_POS");
     return !(e && !strcmp(e, "0")) && k->red[0] <= 32;
+}
+/* the GPU writer's thread-a-position form (qst_pf) over PT sub-tiles of 32 positions between its barriers, not one: their
+   loads in flight together (a tile's values, a barrier, its codes, a barrier: mega2's level-0 inline-upsample concat writer
+   waited out a load round trip a 32-position tile). NWC_QST_PT=n, default 1: job 928 (RTX PRO 6000, P512) level 0's writer
+   36.6 -> 28.6 ms at 2 and 4, level 1's 7.3 -> 21.5 / 15.8 (8: 41.9 / 15.2); not with channel sums or a value's index (nst, nxo) */
+static int qst_pt(const kern *k)
+{
+    static int pt = -1;
+    if (pt < 0) pt = getenv("NWC_QST_PT") ? atoi(getenv("NWC_QST_PT")) : 1, pt = pt < 1 ? 1 : pt > 8 ? 8 : pt;
+    if (pt == 1 || k->kind != K_QST || k->nst || k->nxo || qst_small(k) || qst_v32(k, nullptr) || qst_wide(k) || qst_cl(k) || !qst_pf(k)) return 1;
+    return pt;
 }
 /* a bf16 writer of narrow channel blocks (a channels-last tensor padded to 4: 4 channels a block): a tile G blocks of its 32
    positions (G * bw = 32 channels) instead of one, so that a position's run of 64 bytes is stored by 8 neighbouring threads
@@ -841,14 +879,17 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
     /* GPU: a thread block per tile of 32 positions x one channel block. The values go through shared memory, read along the
        positions (coalesced for a row-major source); then 8 threads a position, cpt channels each, find the block's scale with
        shuffles and store their run of codes. */
-    const int cpt = (bw + 15) / 16 * 2;
-    sb(b, "    __shared__ float qt[%d];\n", 33 * bw);   /* ([channel][33 positions]: conflict-free along either) */
+    const int cpt = (bw + 15) / 16 * 2, PT = pf ? qst_pt(k) : 1;
+    sb(b, "    __shared__ float qt[%d];\n", 33 * bw * PT);   /* ([channel][33 positions]: conflict-free along either) */
     if (cl) {
         sb(b, "    const int64_t v%d = (int)threadIdx.x %% %d;\n", r, bw);
         emit_level(b, &L, 1, 4);
     }
     sb(b, "    for (int64_t tb = blockIdx.x; tb < %s; tb += gridDim.x) {\n", num('l', nwc_qst_tiles(k)));
-    sb(b, "        const int64_t blk = (int64_t)%s, pos0 = (int64_t)%s * 32;\n", umod("(unsigned)tb", nb), udiv("(unsigned)tb", nb));
+    if (PT > 1) sb(b, "        const int64_t blk = (int64_t)%s, pos00 = (int64_t)%s * %d;\n        #pragma unroll\n        for (int u = 0; u < %d; u++) {\n"
+                      "        const int64_t pos0 = pos00 + u * 32;\n        float *const qtu = qt + u * %d;\n", umod("(unsigned)tb", nb), udiv("(unsigned)tb", nb),
+                  32 * PT, PT, 33 * bw);
+    else sb(b, "        const int64_t blk = (int64_t)%s, pos0 = (int64_t)%s * 32;\n", umod("(unsigned)tb", nb), udiv("(unsigned)tb", nb));
     if (pf) {   /* (qst_pf: a thread one position of the tile, its index terms once, then the channels 8 apart) */
         sb(b, "        {\n            const int pl = threadIdx.x & 31, ok = pos0 + pl < %s;\n", num('l', np));
         sb(b, "            const int64_t p = (ok ? pos0 + pl : %s) * %s + blk;\n", num('l', np - 1), num('l', nb));
@@ -871,7 +912,8 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
             emit_sub(b, k, k->root, 16);
             sub_lvl = nullptr;
         } else emit_level(b, &L, 2, 16);
-        sb(b, "                qt[c * 33 + pl] = ok ? t%d : 0.0f;\n            }\n        }\n        __syncthreads();\n", k->root);
+        sb(b, "                %s[c * 33 + pl] = ok ? t%d : 0.0f;\n            }\n        }\n%s        __syncthreads();\n", PT > 1 ? "qtu" : "qt", k->root,
+           PT > 1 ? "        }\n" : "");
     } else {
     sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", 32 * bw);
     if (cl) sb(b, "            const int pl = e / %d;\n            float val = 0.0f;\n", bw);
@@ -891,9 +933,11 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
               "            for (int j = 0; j < 32; j++) s += qt[threadIdx.x * 33 + j];\n"
               "            atomicAdd(&b%d[(int64_t)%s * %s + blk * %d + threadIdx.x], s);\n        }\n",
            bw, bw, num('l', C), k->sts[0], udiv("(unsigned)pos0", k->stg[0] ? k->stg[0] : np + 32), num('l', C), bw);
+    if (PT > 1) sb(b, "        #pragma unroll\n        for (int u = 0; u < %d; u++) {\n        const int64_t pos0 = pos00 + u * 32;\n        const float *const qtu = qt + u * %d;\n",
+                   PT, 33 * bw);
     sb(b, "        {\n            const int pl = threadIdx.x >> 3, j0 = (threadIdx.x & 7) * %d;\n", cpt);
     sb(b, "            const int64_t pos = pos0 + pl, p = pos * %s + blk;\n", num('l', nb));
-    for (int i = 0; i < cpt; i++) sb(b, "            float w%d = j0 + %d < %d ? qt[(j0 + %d) * 33 + pl] : 0.0f;\n", i, i, bw, i);
+    for (int i = 0; i < cpt; i++) sb(b, "            float w%d = j0 + %d < %d ? %s[(j0 + %d) * 33 + pl] : 0.0f;\n", i, i, bw, PT > 1 ? "qtu" : "qt", i);
     if (dt != ST_BF16) {
         sb(b, "            uint32_t am = 0;\n");
         for (int i = 0; i < cpt; i++) sb(b, "            w%d = nwc_mx_ftz(w%d);\n            am = (nwc_bits(w%d) & 0x7fffffffu) > am ? nwc_bits(w%d) & 0x7fffffffu : am;\n", i, i, i, i);
@@ -919,7 +963,7 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
             else sb(b, "b%d[p * %d + j0 + %d] = (uint8_t)nwc_enc_e4m3(g%d);\n", o, bw, i, i);
         }
     }
-    sb(b, "            }\n        }\n        __syncthreads();\n    }\n}\n");
+    sb(b, "            }\n        }\n%s        __syncthreads();\n    }\n}\n", PT > 1 ? "        }\n" : "");
     lv_free(&L);
 }
 
@@ -1341,13 +1385,23 @@ static int tmap_cutmix(void)
     if (v < 0) v = !getenv("NWC_TMAP_CUTMIX") || atoi(getenv("NWC_TMAP_CUTMIX"));
     return v;
 }
+/* (a sum of 4 or fewer terms an output too: the adjoint of a 2x upsample's axis pass, an expand's sum of 2, read a
+   channels-last fp8 data gradient a 64-byte position apart a lane and wrote it row-major - mega2's level-0 one x5.7 its floor
+   on the RTX PRO 6000. Its outputs may pass 2^31 (64-bit indices where the ranges need them). NWC_TMAP_RED=0: not) */
+static int tmap_red(const kern *k)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_TMAP_RED") && !strcmp(getenv("NWC_TMAP_RED"), "0"));
+    return on && k->redop == R_SUM && k->nred == 1 && k->red[0] >= 2 && k->red[0] <= 4;
+}
 int nwc_cu_tmap(const kern *k, int *vo, int *vi)
 {
     static int off = -1;
     if (off < 0) off = getenv("NWC_NO_TMAP") && strcmp(getenv("NWC_NO_TMAP"), "0");
     const int64_t total = prod(k->shape, 0, k->rank);
-    if (off || k->kind != K_MAP || k->redop != R_NONE || k->fast || k->dw || k->nxo || k->p.x[k->root].ty != TY_F || total >= (1ll << 31) ||
-        !k->p.prog)
+    const int red = tmap_red(k);
+    if (off || k->kind != K_MAP || (k->redop != R_NONE && !red) || k->fast || k->dw || k->nxo || k->p.x[k->root].ty != TY_F ||
+        total >= (red ? 1ll << 40 : 1ll << 31) || !k->p.prog)
         return 0;
     int o = -1;
     for (int d = 0; d < k->rank; d++)
@@ -1368,7 +1422,8 @@ int nwc_cu_tmap(const kern *k, int *vo, int *vi)
     int bi = -1;
     for (int d = 0; d < k->rank; d++)
         if (cnt[d] && (bi < 0 || cnt[d] > cnt[bi])) bi = d;
-    if (bi < 0 || (cnt[bi] < co && !(tmap_cutmix() && tmap_cut(k, o) >= 0))) return 0;
+    if (bi < 0 || (cnt[bi] < co && (red || !(tmap_cutmix() && tmap_cut(k, o) >= 0)))) return 0;
+    if (red && nwc_cu_tmap_tiles(k, o, bi) >= (1ll << 31)) return 0;
     *vo = o, *vi = bi;
     return 1;
 }
@@ -1425,7 +1480,7 @@ static void emit_tmap(sbuf *b, const jprog *p, const kern *k, int vo, int vi)
     const int64_t EO = k->shape[vo], EI = k->shape[vi], no = (EO + 31) / 32, ni = (EI + 31) / 32, nt = nwc_cu_tmap_tiles(k, vo, vi);
     int64_t rest[NT_MAXDIM];
     for (int d = 0; d < k->rank; d++) rest[d] = d == vo || d == vi ? 1 : k->shape[d];
-    const int cut = tmap_cut(k, vo);
+    const int red = k->redop != R_NONE, cut = red ? -1 : tmap_cut(k, vo);
     sb(b, "    __shared__ float tl[32][33];\n    const int tx = threadIdx.x & 31, ty = threadIdx.x >> 5;\n");
     sb(b, "    for (int tile = blockIdx.x; tile < %s; tile += gridDim.x) {\n", num('i', nt));
     sb(b, "        const int o0 = (int)%s * 32, i0 = (int)%s * 32, r = (int)%s;\n", umod("(unsigned)tile", no), umod(udiv("(unsigned)tile", no), ni),
@@ -1438,7 +1493,12 @@ static void emit_tmap(sbuf *b, const jprog *p, const kern *k, int vo, int vi)
         sb(b, "            const int v%d = %s, v%d = %s;\n", vo, ph ? "o0 + tx" : "o0 + j", vi, ph ? "i0 + j" : "i0 + tx");
         unravel32(b, 0, k->rank, rest, "r", 12);
         sb(b, "            if (v%d < %s && v%d < %s) {\n", vo, num('l', EO), vi, num('l', EI));
-        if (!ph) {
+        if (!ph && red) {   /* (the sum's terms in order, as the thread-an-output form adds them) */
+            sb(b, "                float acc = 0;\n                #pragma unroll\n                for (int v%d = 0; v%d < %d; v%d++) {\n", k->rank, k->rank,
+               (int)k->red[0], k->rank);
+            emit_sub(b, k, k->root, 20);
+            sb(b, "                    acc += t%d;\n                }\n                tl[j][tx] = acc;\n", k->root);
+        } else if (!ph) {
             emit_sub(b, k, cut >= 0 ? cut : k->root, 16);
             sb(b, "                tl[j][tx] = t%d;\n", cut >= 0 ? cut : k->root);
         } else if (cut >= 0) {   /* (the rest of the expression, its loads along the output) */
@@ -1547,6 +1607,11 @@ int nwc_cu_chred(const jprog *p, const kern *k)
     int ov = -1, n1 = 0;
     for (int d = 0; d < k->rank; d++)
         if (k->shape[d] > 1) ov = d, n1++;
+    /* (outputs along several axes, no channel groups: a 1x1 conv's weight gradient, [Co][Ci] - mega2's 16 -> 8 head, a block
+       an output reading its column of a channels-last operand a byte a sector, 10x its floor; NWC_CHRED_ND=0: not) */
+    static int nd = -1;
+    if (nd < 0) nd = !(getenv("NWC_CHRED_ND") && !strcmp(getenv("NWC_CHRED_ND"), "0"));
+    if (l >= 0 && n1 > 1 && nd && F == 1 && T >= 16) return 1;
     if (l < 0 || n1 != 1) return 0;
     int64_t v[2 * NT_MAXDIM + 4] = {0};
     const int ix = k->p.x[l].b;
@@ -1671,6 +1736,12 @@ char *nwc_emit_cu_one(const jprog *p, int ki)
     return b.s;
 }
 
+static int lift_eq(void)   /* (NWC_LIFT_EQ=1: a slot of 2^31 elements lifted too - job 925, RTX PRO 6000 P512: no change) */
+{
+    static int on = -1;
+    if (on < 0) on = getenv("NWC_LIFT_EQ") && !strcmp(getenv("NWC_LIFT_EQ"), "1");
+    return on;
+}
 /* a GPU map's sizes as its arguments (lift_on) unless an index could pass 2^31 (the fast divisions' range); NWC_NO_LIFT=1: never */
 static int lift_ok(const jprog *p, const kern *k)
 {
@@ -1684,7 +1755,8 @@ static int lift_ok(const jprog *p, const kern *k)
     int sl[NWC_KSLOTS];
     const int ns = kslots(p, k, sl);
     for (int i = 0; i < ns; i++)
-        if (p->slot[sl[i]].numel >= (1ll << 31)) return 0;
+        if (p->slot[sl[i]].numel > (1ll << 31) || (p->slot[sl[i]].numel == (1ll << 31) && !lift_eq())) return 0;   /* (2^31 exactly: its last index 2^31 - 1 still fits - mega2 P512's
+                                                                level-0 16-channel tensors, their GroupNorm sums 64-bit, x9 their floor) */
     return 1;
 }
 static void emit_cu_kernel1(sbuf *b, const jprog *p, int ki)
@@ -1792,7 +1864,7 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
                 const int64_t S = chred_lin(k, x->b, &inv);
                 if (!S && !inv) continue;
                 /* (32-bit where the slot and the steps fit: 64-bit products cost the loop more than the unravelling saved) */
-                const int w32 = p->slot[x->a].numel < (1ll << 31) && (R / F + 1) * (S < 0 ? -S : S) < (1ll << 31);
+                const int w32 = (p->slot[x->a].numel < (1ll << 31) || (p->slot[x->a].numel == (1ll << 31) && lift_eq())) && (R / F + 1) * (S < 0 ? -S : S) < (1ll << 31);
                 sb(b, "        %s lb%d;\n        {\n            const int64_t q = f;\n", w32 ? "int" : "int64_t", nlin);
                 if (k->rperm) sb(b, "            const int64_t qp = (int64_t)%s * %s + (int64_t)%s;\n", umod("(unsigned)q", k->rperm), num('l', k->red[0] / k->rperm),
                                  udiv("(unsigned)q", k->rperm));
@@ -2260,6 +2332,12 @@ static int lazy_sel(void)
     if (on < 0) on = !(getenv("NWC_LAZY_SEL") && !strcmp(getenv("NWC_LAZY_SEL"), "0"));
     return on;
 }
+static int lazy_pos(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("NWC_LAZY_POS") && !strcmp(getenv("NWC_LAZY_POS"), "1");
+    return on;
+}
 static void emit_owned(sbuf *b, const kern *k, const char *u, const int *own, int key, int ind)
 {
     for (int e = 0; e < k->p.n; e++) {
@@ -2305,6 +2383,9 @@ static void emit_sub(sbuf *b, const kern *k, int root, int ind)
     for (int s = n - 1; s >= 0; s--) {   /* (outer selects first: an inner one's arms are within its arm) */
         const xn *x = &k->p.x[s];
         if (!u[s] || x->k != X_SEL) continue;
+        /* (a condition evaluated outside, on the position alone (a fused upsample's or pad's edge guard): ?:, its arms' clamped
+           loads issued together - branches serialised mega2's inline-upsample concat writer's 8 loads a value. NWC_LAZY_POS=1: branched) */
+        if (sub_lvl && sub_lvl[x->a] >= 0 && sub_lvl[x->a] < sub_min && !lazy_pos()) continue;
         memset(ra, 0, (size_t)n + 1);
         mark_reach(k, x->a, ra);
         int nv = 0;   /* (the condition's variables) */
