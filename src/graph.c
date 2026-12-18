@@ -1335,10 +1335,15 @@ static int wg_mx(const nt_node *f, const nt_node *x, const nt_node *g)
     const int fmt = !strcmp(e, "mx4") ? NT_FMT_MX4 : !strcmp(e, "fp8") ? NT_FMT_MX8 : 0;
     return fmt && wg_mx_ok(f->cv, f->in[1]->shape, x, g) ? fmt : 0;
 }
-nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g)
+nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g) { return nwc_conv_bwd_weight_ci(f, x, g, 0); }
+/* (ci: the weight gradient over that many input channels only, x those channels - a concat part's; 0: all) */
+nt nwc_conv_bwd_weight_ci(const nt_node *f, nt x, nt g, int64_t ci)
 {
     nt in[2] = {x, g};
-    nt_node *t = nwc_node(OP_CONV_BWD_WEIGHT, NT_F32, f->in[1]->rank, f->in[1]->shape, 2, in);
+    int64_t ws[NT_MAXDIM];
+    memcpy(ws, f->in[1]->shape, sizeof(int64_t) * (size_t)f->in[1]->rank);
+    if (ci) ws[1] = ci;
+    nt_node *t = nwc_node(OP_CONV_BWD_WEIGHT, NT_F32, f->in[1]->rank, ws, 2, in);
     memcpy(t->cv, f->cv, sizeof t->cv);
     t->a[4] = f->a[4], t->a[5] = f->a[5];
     const char *sr = getenv("NWC_ACT_SR");

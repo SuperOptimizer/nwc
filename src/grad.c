@@ -348,7 +348,21 @@ static void back(nt_node *t, nt g)
             acc(x, dg_store(d, x));
         }
         /* (a staged operand: the weight gradient reads the expression, rounded by the mma as without NWC_ACT) */
-        if (y->gneed) {
+        /* NWC_STAGE_PART_WG=1: an operand stored by part (stage_part) gets a weight gradient per part, concatenated along the input
+           channels - the stored part read as stored (conv_cu.c wxd: no shifted copies of it in the block-scaled weight
+           gradient's workspace, mega2's dec1 5.5 GB at P512), the rest staged as before */
+        const char *pw = getenv("NWC_STAGE_PART_WG");
+        if (y->gneed && pst && pw && !strcmp(pw, "1") && nwc_conv_direct(t)) {
+            nt_node *s = x->in[0], *pp[8];
+            int n = 0;
+            while (s->op == OP_ADD && s->nin == 2 && n < 7) pp[n++] = s->in[1], s = s->in[0];
+            pp[n++] = s;
+            for (int i = 1; i < n; i++)   /* (by channel offset) */
+                for (int j = i; j > 0 && pp[j]->a[1] < pp[j - 1]->a[1]; j--) { nt_node *q = pp[j]; pp[j] = pp[j - 1], pp[j - 1] = q; }
+            nt ws[8];
+            for (int i = 0; i < n; i++) ws[i] = nwc_conv_bwd_weight_ci(t, pp[i]->in[0], g, pp[i]->in[0]->shape[1]);
+            acc(y, nt_concat(n, ws, 1));
+        } else if (y->gneed) {
             nt xw = x->op == OP_QUANT && x->a[1] && x->a[3] == 2 ? x->in[0] : x, w = nwc_conv_bwd_weight(t, xw, g);
             /* a bf16 direct weight gradient whose g is recomputed from stored tensors (a norm's backward through its activation)
                evaluates g once per block of 16 input channels: above 16 of them g is stored once as bf16 instead, the rounding
