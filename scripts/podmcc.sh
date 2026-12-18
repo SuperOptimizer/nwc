@@ -7,7 +7,8 @@
 #   mcc itself with the image's (cc = its mcc; -w: a newer mcc's warnings must not stop an older tree's -Werror)
 #   mklxlibc.sh (libc/mklxlibc.sh once microlibc is vendored there; its glibc-only part, libmcc.a for -mglibc links,
 #   skipped: no /usr/include here), mkcuda.sh
-#   mkinstall.sh NOEXT=1, then ext from the image. Log: B/build.log.
+#   mkinstall.sh with the image's ext (EXTFROM=/usr: microbuild is built beside mcc with its zstd), then ext from the
+#   image again (an older mkinstall.sh). Log: B/build.log.
 R=$1 DEST=$2 U=${MICROC_REPO:-https://github.com/SuperOptimizer/microc}
 [ -n "$R" ] && [ -n "$DEST" ] || { echo "usage: podmcc.sh REV DEST" >&2; exit 2; }
 B=/root/microc-$R; t0=$(date +%s)
@@ -22,7 +23,7 @@ MI=mkinstall.sh; [ -f rootfs/mkinstall.sh ] && MI=rootfs/mkinstall.sh   # (the r
 sed -i 's#if \[ -n "\$GS" \] || {#if [ -n "$GS" ] || [ -f /usr/include/fcntl.h ] \&\& {#' $LX
 grep -q 'fcntl.h ] &&' $LX || { echo "podmcc: $LX is not as expected" >&2; exit 1; }
 { make -j"$(nproc)" CC="cc -w" build/stage0/mcc && sh $LX build/stage0/mcc build/stage0 x86_64 &&
-  sh $MK build/stage0/mcc build/stage0 && NOEXT=1 sh $MI build/stage0/mcc "$DEST"; } > build.log 2>&1 &&
+  sh $MK build/stage0/mcc build/stage0 && EXTFROM=/usr sh $MI build/stage0/mcc "$DEST"; } > build.log 2>&1 &&
     mkdir -p "$DEST/linux-x64" && rm -rf "$DEST/linux-x64/ext" && cp -r /usr/linux-x64/ext "$DEST/linux-x64/ext" ||
     { echo "podmcc: microc $R did not build:" >&2; tail -5 build.log >&2; exit 1; }
 echo "podmcc: mcc $R in $DEST, $(($(date +%s) - t0)) s"
