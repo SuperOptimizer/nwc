@@ -13,9 +13,10 @@
        LIST: an item path a line. Random crops of S (a multiple of 8) with flips (the normal's components follow); AdamW
        (betas .9 .99), gradient norm clipped at 1, 1000 warm-up steps, EMA of the weights (min(0.9995, (1 + n) / (10 + n))),
        saved with the weights (ema.*)
-     build/examples/inkpaint sample --weights F ITEM OUT.u8.zst [--ink keep|erase|none --guide W --steps K --seed S]
+     build/examples/inkpaint sample --weights F ITEM OUT.u8.zst [--ink keep|erase|none --guide W --steps K --stoch S --seed S]
        Euler sampling of the item's shell from t = 1 to 0 in K steps (the EMA weights when F has them); --ink erase sets the
-       whole shell to "no ink", none to "unknown"; --guide W: v = v(no ink) + W (v(cond) - v(no ink)) (ink strength).
+       whole shell to "no ink", none to "unknown"; --guide W: v = v(no ink) + W (v(cond) - v(no ink)) (ink strength); --stoch S (0..1):
+       at each step the noise estimate is part renewed (sqrt(1 - S^2) eps + S xi: DDIM's eta-like; restores fine texture).
        OUT: the item's CT with the shell repainted, u8 [S^3], zstd
      build/examples/inkpaint refgen DIR | ref DIR
        refgen writes random weights (every parameter perturbed, none at zero) and inputs; scripts' PyTorch reference
@@ -341,7 +342,7 @@ static int sample_main(int argc, char **argv)
 {
     const char *w = opt(argc, argv, "--weights", nullptr), *ink = opt(argc, argv, "--ink", "keep");
     const int K = atoi(opt(argc, argv, "--steps", "16"));
-    const double guide = atof(opt(argc, argv, "--guide", "1"));
+    const double guide = atof(opt(argc, argv, "--guide", "1")), stoch = atof(opt(argc, argv, "--stoch", "0"));
     uint64_t seed = strtoull(opt(argc, argv, "--seed", "1"), nullptr, 10);
     const char *ipath = nullptr, *out = nullptr;
     for (int i = 2; i < argc; i++) {
@@ -374,7 +375,15 @@ static int sample_main(int argc, char **argv)
             velocity(C, x, x0, cno, t, sty, vu);
             for (int64_t i = 0; i < c3; i++) v[i] = vu[i] + (float)guide * (v[i] - vu[i]);
         }
-        for (int64_t i = 0; i < c3; i++) x[i] += (float)(tn - t) * v[i];
+        if (stoch > 0 && k + 1 < K) {   /* x0 and eps from v, eps partly renewed: x(tn) = (1 - tn) x0 + tn (sqrt(1 - s^2) eps + s xi) */
+            gauss(&seed, vu, c3);
+            const double a = sqrt(1 - stoch * stoch);
+            for (int64_t i = 0; i < c3; i++) {
+                const double x0h = x[i] - t * v[i], eh = x[i] + (1 - t) * v[i];
+                x[i] = (float)((1 - tn) * x0h + tn * (a * eh + stoch * vu[i]));
+            }
+        } else
+            for (int64_t i = 0; i < c3; i++) x[i] += (float)(tn - t) * v[i];
     }
     uint8_t *o = malloc((size_t)c3);
     for (int64_t i = 0; i < c3; i++) {
