@@ -786,6 +786,14 @@ static int s2d_x(lw *L, nt_node *t, const int *v, const int64_t Q[3])
     return x_sel(x, ok, expr(L, X, j, 0), zero_of(x, X));
 }
 
+/* NWC_WG1_DIRECT=1: a 1^3 weight gradient of 32 or fewer in and out channels direct, its operand staged (evaluated from the
+   stored tensors it is made of), not a GEMM over a stored operand: mega2's 16 -> 8 head at full resolution, whose input
+   (dec0's GroupNorm + SiLU) was stored bf16 for it, 32 B a voxel at the forward's end */
+static int wg1_direct(const nt_node *t)
+{
+    const char *e = getenv("NWC_WG1_DIRECT");
+    return e && !strcmp(e, "1") && t->shape[0] <= 32 && t->shape[1] <= 32;
+}
 static int dconv_ok(const lw *L, const nt_node *t)
 {
     const char *e = getenv("NWC_NO_DCONV"), *gm = getenv("NWC_GEMM");
@@ -851,7 +859,7 @@ static int dconv_ok(const lw *L, const nt_node *t)
         if (t->cv[i] != 1 || t->cv[6 + i] != 1 || W->shape[2 + i] > 3 || t->cv[3 + i] > W->shape[2 + i] - 1) return 0;
     /* a 1^3 weight gradient is a plain GEMM (a convT's 1^3 conv to 8 Co channels: 64 -> 256 at 32^3 x 2 took 568 ms as a
        direct conv, its chunks of voxel tiles reduced one tap at a time) */
-    if (t->op == OP_CONV_BWD_WEIGHT && W->shape[2] == 1 && W->shape[3] == 1 && W->shape[4] == 1) return 0;
+    if (t->op == OP_CONV_BWD_WEIGHT && W->shape[2] == 1 && W->shape[3] == 1 && W->shape[4] == 1 && !wg1_direct(t)) return 0;
     return 1;
 }
 

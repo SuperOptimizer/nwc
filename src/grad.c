@@ -114,7 +114,8 @@ static int dg_parts(const nt_node *t, nt_node *x, nt_node **p, int *np, int64_t 
     return cat_parts(x, p, 8, np, lo, hi) && *np;
 }
 /* NWC_DG_STORE=fp8|mx4: a conv's data gradient of 2^24 elements or more that nothing else rounds (a decoder concat's upsampled
-   part, read by the upsample's backward sums: mega2's dec0 [32][P^3], 64 B a voxel in bf16 at the backward's peak) stored
+   part, read by the upsample's backward sums: mega2's dec0 [32][P^3], 64 B a voxel in bf16 at the backward's peak; a concat
+   part's or a plain conv's own - mega2's level-0 down conv, [16][P^3] in bf16 at the encoder's backward) stored
    e4m3 / e2m1 with an MX scale per 32 channels (rounded to nearest; NWC_DG_SR=1: stochastically, the same seeds every step).
    A precision mode (mega docs/plan.md's rules), off by default */
 static nt dg_store(nt d, const nt_node *to)   /* (to: the part; not a leaf's own gradient, a step output) */
@@ -304,7 +305,7 @@ static void back(nt_node *t, nt g)
             nt d = nwc_conv_bwd_data(t, gd, y);
             /* producers' placement: an operand computed from stored activations gets its data gradient stored (its epilogue) */
             if (!stored_in(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
-            acc(x, d);
+            acc(x, dg_store(d, x));
         }
         /* (a staged operand: the weight gradient reads the expression, rounded by the mma as without NWC_ACT) */
         if (y->gneed) {
