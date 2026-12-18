@@ -542,9 +542,32 @@ int64_t nwc_qst_tiles(const kern *k)
     return (prod(k->shape, 0, k->rank) / nb + 31) / 32 * (G ? (nb + G - 1) / G : nb);
 }
 static int big_load(const kern *k, int e, int64_t *best, int depth);
+/* the elements read by the loads under e whose index moves by more than one element along the block's channel (a row-major
+   source: a channel a plane apart), each load counted as often as the expression reads it - a fused 2x trilinear upsample of a
+   coarse [C][D][H][W] source reads it 8 times a value */
+static int64_t xstride_reads(const kern *k, int e, int *bud, int depth)
+{
+    if (e < 0 || depth > 64 || --*bud < 0) return 0;
+    const xn *x = &k->p.x[e];
+    int64_t s = 0;
+    if (x->k == X_LOAD && k->p.prog) {
+        int64_t v[2 * NT_MAXDIM + 4] = {0};
+        const int64_t i0 = nwc_ieval(&k->p, x->b, v);
+        v[k->rank] = 1;
+        const int64_t d = nwc_ieval(&k->p, x->b, v) - i0;
+        if (d != 0 && d != 1) s += k->p.prog->slot[x->a].numel;
+    }
+    const int ch[3] = {x->k == X_UN || x->k == X_CAST || x->k == X_QUANT || x->k == X_BIN || x->k == X_SEL ? x->a : -1,
+                       x->k == X_BIN || x->k == X_SEL ? x->b : -1, x->k == X_SEL ? x->c : -1};
+    for (int i = 0; i < 3; i++) s += xstride_reads(k, ch[i], bud, depth + 1);
+    return s;
+}
 /* a stored format's writer whose largest operand is contiguous along the block's channels (channels-last), 256 a multiple of
    its channels: a thread one channel throughout (its tile read along the channels), what depends on the channel alone (a
    norm's scale, shift, mean; the activation's constants) computed once, out of the loop over the tiles */
+/* (...and not when operands read a channel a plane apart move half as many elements or more, counting each read (xstride_reads):
+   lanes along the channels then read 32 lines for one value each. mega2's level-0 concat writer with its inline upsample
+   (NWC_UP_MAT=0) of a row-major f32 level-1 output: x30 its floor. NWC_QST_CL=1: channels-last on the largest operand alone) */
 static int qst_cl(const kern *k)
 {
     const char *e = getenv("NWC_QST_CL");
@@ -556,7 +579,10 @@ static int qst_cl(const kern *k)
     const int ix = k->p.x[l].b;
     const int64_t i0 = nwc_ieval(&k->p, ix, v);
     v[k->rank] = 1;
-    return nwc_ieval(&k->p, ix, v) - i0 == 1;
+    if (nwc_ieval(&k->p, ix, v) - i0 != 1) return 0;
+    if (e && !strcmp(e, "1")) return 1;
+    int bud = 4096;
+    return xstride_reads(k, k->root, &bud, 0) * 2 < best;
 }
 /* the GPU writer's other form (not qst_cl): a thread one position of the tile throughout, what depends on the position alone
    (the unravelled index, each operand's offset) once, the channels in a loop: it was all evaluated for every value (winding's
