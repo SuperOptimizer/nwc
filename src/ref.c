@@ -181,15 +181,17 @@ static void conv_walk(const nt_node *t, const nt_node *x, const nt_node *w, cons
         }
 }
 
-/* the weight gradient on the block-scaled mma (graph.c wg_mx; conv_cu.c emit_wgq_*): 3^3, stride and pad 1; g rounded to blocks
+/* the weight gradient on the block-scaled mma (graph.c wg_mx; conv_cu.c emit_wgq_*): 3^3, stride 1, pad 1 (z: 0 or 1); g rounded to blocks
    of 32 along x (stochastically under the seed a[7]: below), x as three views v_k[x] = x[x + k - 1] (zero outside) each
    rounded so, nearest; then the sums of their products */
 static void wg_mx(const nt_node *t, const nt_node *x, const nt_node *g, const double *xv, const double *gv, double *out)
 {
     const int f4 = t->a[6] == NT_FMT_MX4;
     const uint64_t seed = nwc_sr_seed((uint64_t)t->a[7]);
-    const int64_t N = x->shape[0], Ci = x->shape[1], Co = g->shape[1], D = x->shape[2], H = x->shape[3], W = x->shape[4], R = N * D * H;
-    double *gq = malloc(sizeof *gq * (size_t)(N * Co * D * H * W)), *vq = malloc(sizeof *vq * (size_t)(3 * N * Ci * D * H * W));
+    /* (D: g's planes, DX x's: D + 2 at z pad 0) */
+    const int64_t N = x->shape[0], Ci = x->shape[1], Co = g->shape[1], D = g->shape[2], DX = x->shape[2], H = x->shape[3], W = x->shape[4], R = N * D * H;
+    const int pz = t->cv[3];
+    double *gq = malloc(sizeof *gq * (size_t)(N * Co * D * H * W)), *vq = malloc(sizeof *vq * (size_t)(3 * N * Ci * DX * H * W));
     float v[32];
     for (int64_t r = 0; r < N * Co * D * H; r++)
         for (int64_t b0 = 0; b0 < W; b0 += 32) {
@@ -215,7 +217,7 @@ static void wg_mx(const nt_node *t, const nt_node *x, const nt_node *g, const do
             for (int j = 0; j < m; j++) gq[r * W + b0 + j] = v[j] * sc;
         }
     for (int k = 0; k < 3; k++)
-        for (int64_t r = 0; r < N * Ci * D * H; r++)
+        for (int64_t r = 0; r < N * Ci * DX * H; r++)
             for (int64_t b0 = 0; b0 < W; b0 += 32) {
                 const int m = W - b0 < 32 ? (int)(W - b0) : 32;
                 for (int j = 0; j < m; j++) {
@@ -223,7 +225,7 @@ static void wg_mx(const nt_node *t, const nt_node *x, const nt_node *g, const do
                     v[j] = xi >= 0 && xi < W ? (float)xv[r * W + xi] : 0.f;
                 }
                 const float sc = nwc_mx_scale(nwc_mxq(v, m, f4, 0, 0, 0));
-                for (int j = 0; j < m; j++) vq[(k * N * Ci * D * H + r) * W + b0 + j] = v[j] * sc;
+                for (int j = 0; j < m; j++) vq[(k * N * Ci * DX * H + r) * W + b0 + j] = v[j] * sc;
             }
     memset(out, 0, sizeof *out * (size_t)(Co * Ci * 27));
     for (int64_t co = 0; co < Co; co++)
@@ -232,9 +234,9 @@ static void wg_mx(const nt_node *t, const nt_node *x, const nt_node *g, const do
                 const int kz = tp / 9, ky = tp / 3 % 3, kx = tp % 3;
                 double s = 0;
                 for (int64_t q = 0; q < R; q++) {
-                    const int64_t n = q / (D * H), z = q / H % D, y = q % H, iz = z + kz - 1, iy = y + ky - 1;
-                    if (iz < 0 || iz >= D || iy < 0 || iy >= H) continue;
-                    const double *a = gq + (((n * Co + co) * D + z) * H + y) * W, *b = vq + ((((kx * N + n) * Ci + ci) * D + iz) * H + iy) * W;
+                    const int64_t n = q / (D * H), z = q / H % D, y = q % H, iz = z + kz - pz, iy = y + ky - 1;
+                    if (iz < 0 || iz >= DX || iy < 0 || iy >= H) continue;
+                    const double *a = gq + (((n * Co + co) * D + z) * H + y) * W, *b = vq + ((((kx * N + n) * Ci + ci) * DX + iz) * H + iy) * W;
                     for (int64_t i = 0; i < W; i++) s += a[i] * b[i];
                 }
                 out[(co * Ci + ci) * 27 + tp] = s;

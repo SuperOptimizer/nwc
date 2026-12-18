@@ -359,11 +359,12 @@ NWC_TEST_F(prec_mixed, NWC_T_QUICK);
    NWC_ACT_SR), on the GPU against the reference's emulation (NWC_WG_MX=1); and the rounding's own error against f32. A conv of
    Ci -> Co (multiples of 32) at N x D x H x W, W not a multiple of 64 (a pair half past the row); gn: its input silu(gn(x)),
    an expression of a stored tensor the rounding evaluates (the GPU's float against the reference's double: 1e-2); conv: its input a
-   1^3 conv's output, stored by it, and the GPU against itself with the prep's scalar loads (NWC_WGQ_VEC=0), bit for bit */
-static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H, int W, int gn)
+   1^3 conv's output, stored by it, and the GPU against itself with the prep's scalar loads (NWC_WGQ_VEC=0), bit for bit. z0: the
+   conv's z padding 0 (x D + 2 planes: mega2's MEGA2_SLAB slabs); 2: and z-chunked (NWC_WGQ_ZCAP) */
+static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H, int W, int gn, int z0)
 {
-    const int64_t xs[5] = {N, Ci, D, H, W}, ws[5] = {Co, Ci, 3, 3, 3}, ys[5] = {N, Co, D, H, W}, nw = Co * Ci * 27;
-    const int64_t nx = N * Ci * D * H * W, ny = N * Co * D * H * W;
+    const int64_t xs[5] = {N, Ci, D + (z0 ? 2 : 0), H, W}, ws[5] = {Co, Ci, 3, 3, 3}, ys[5] = {N, Co, D, H, W}, nw = Co * Ci * 27;
+    const int64_t nx = N * Ci * xs[2] * H * W, ny = N * Co * D * H * W;
     float *x = malloc(sizeof(float) * (size_t)nx), *w = malloc(sizeof(float) * (size_t)nw), *r = malloc(sizeof(float) * (size_t)ny);
     float *o[3];
     uint64_t h = 7;
@@ -377,7 +378,8 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
         if (c == 0) setenv("NWC_WG_MX", "1", 1);
         if (c == 1 || (c == 0 && gn == 2)) setenv("NWC_GEMM", "bf16", 1);
         if (c == 0 && gn == 2) setenv("NWC_WGQ_VEC", "0", 1);   /* (conv: the GPU against itself with the prep's scalar loads, bit for bit) */
-        if (c == 1 && gn == 2 && Ci == 32) setenv("NWC_WGQ_XD", "1", 1);   /* (and with the CONV rounding x itself, off by default) */
+        if (c == 1 && gn == 2 && Ci == 32) setenv("NWC_WGQ_XD", "1", 1);
+        if (c == 1 && z0 == 2) setenv("NWC_WGQ_ZCAP", "64K", 1);   /* (and with the CONV rounding x itself, off by default) */
         nwc_set_backend(c == 1 || (c == 0 && gn == 2) ? BK_GPU : BK_REF);
         nt W1 = nt_param("w", 5, ws);
         nt_param_set(W1, w);
@@ -389,12 +391,12 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
             nt_init_uniform(W0, -0.3, 0.3, 5);
             X = nt_conv(X, W0, nullptr, (int[]){0, 0, 0}, nullptr, 1);
         }
-        nt y = nt_conv(X, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1), g;
+        nt y = nt_conv(X, W1, nullptr, (int[]){!z0, 1, 1}, nullptr, 1), g;
         nt_grad(nt_sum_all(nt_mul(y, U)), 1, (nt[]){W1}, &g);
         nt_out(g, o[c]);
         nt_step_end();
         nt_free_all();
-        unsetenv("NWC_WG_MX"), unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_WG_MXPAD"), unsetenv("NWC_WGQ_VEC"), unsetenv("NWC_WGQ_XD");
+        unsetenv("NWC_WG_MX"), unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_WG_MXPAD"), unsetenv("NWC_WGQ_VEC"), unsetenv("NWC_WGQ_XD"), unsetenv("NWC_WGQ_ZCAP");
     }
     unsetenv("NWC_ACT_SR");
     nwc_set_backend(BK_CPU);
@@ -407,7 +409,7 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
     /* (the emulation 3-5e-2 from f32 at fp8, 1-2e-1 at mx4; bf16 operands, the wgrad not on the block-scaled mma, about 4e-3:
        65fdf56 read the conv geometry as int64, every wgrad ran bf16 and this passed against itself) */
     const int ok = e1 <= (gn == 2 ? 0 : gn ? 1e-2 : 1e-4) * mx && e2 <= 0.3 * mx && e2 > 1e-2 * mx;
-    printf("  wgrad %s%s%s %dx%d %dx%dx%dx%d: gpu against the emulation %.1e, the emulation against f32 %.1e%s\n", fmt, sr ? "+sr" : "", gn == 2 ? " conv" : gn ? " gn" : "", Ci, Co,
+    printf("  wgrad %s%s%s%s %dx%d %dx%dx%dx%d: gpu against the emulation %.1e, the emulation against f32 %.1e%s\n", fmt, sr ? "+sr" : "", gn == 2 ? " conv" : gn ? " gn" : "", z0 == 2 ? " zpad0+zcap" : z0 ? " zpad0" : "", Ci, Co,
            N, D, H, W, e1 / mx, e2 / mx, ok ? "" : " FAIL");
     for (int c = 0; c < 3; c++) free(o[c]);
     free(x), free(w), free(r);
@@ -423,15 +425,18 @@ static int test_wg_mx(void)
     int bad = 0;
     for (int f = 0; f < 2; f++) {
         const char *fmt = f ? "fp8" : "mx4";
-        bad |= wg_case(fmt, 0, 1, 32, 32, 5, 6, 40, 0);
-        bad |= wg_case(fmt, 1, 2, 64, 32, 6, 5, 70, 0);
-        bad |= wg_case(fmt, 1, 1, 32, 64, 9, 3, 128, 1);
-        bad |= wg_case(fmt, 1, 1, 16, 48, 5, 4, 64, 1);   /* (other counts: padded to 32) */
-        bad |= wg_case(fmt, 0, 1, 65, 24, 4, 5, 40, 0);
-        bad |= wg_case(fmt, 1, 1, 64, 32, 5, 4, 70, 2);
-        bad |= wg_case(fmt, 0, 2, 32, 64, 7, 19, 40, 2);
-        bad |= wg_case(fmt, 1, 1, 64, 32, 6, 5, 24, 0);   /* (rows of 24: one block a row, zeros past it) */
-        bad |= wg_case(fmt, 0, 1, 32, 64, 5, 7, 24, 2);
+        bad |= wg_case(fmt, 0, 1, 32, 32, 5, 6, 40, 0, 0);
+        bad |= wg_case(fmt, 1, 2, 64, 32, 6, 5, 70, 0, 0);
+        bad |= wg_case(fmt, 1, 1, 32, 64, 9, 3, 128, 1, 0);
+        bad |= wg_case(fmt, 1, 1, 16, 48, 5, 4, 64, 1, 0);   /* (other counts: padded to 32) */
+        bad |= wg_case(fmt, 0, 1, 65, 24, 4, 5, 40, 0, 0);
+        bad |= wg_case(fmt, 1, 1, 64, 32, 5, 4, 70, 2, 0);
+        bad |= wg_case(fmt, 0, 2, 32, 64, 7, 19, 40, 2, 0);
+        bad |= wg_case(fmt, 1, 1, 64, 32, 6, 5, 24, 0, 0);   /* (rows of 24: one block a row, zeros past it) */
+        bad |= wg_case(fmt, 0, 1, 32, 64, 5, 7, 24, 2, 0);
+        bad |= wg_case(fmt, 1, 1, 32, 32, 6, 5, 40, 2, 1);   /* (z pad 0: x two planes more) */
+        bad |= wg_case(fmt, 0, 1, 48, 32, 9, 6, 70, 1, 1);
+        bad |= wg_case(fmt, 1, 1, 32, 32, 13, 6, 40, 0, 2);   /* (and z-chunked) */
     }
     return bad;
 }

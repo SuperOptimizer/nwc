@@ -1342,7 +1342,7 @@ nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w)
     if (f->a[0] & NWC_CSP_CO) t->a[0] = NWC_CSP_CI;   /* (transposable 2:4: its weights 2:4 along its input channels) */
     return t;
 }
-/* NWC_ACT=mx4 (fp8): the weight gradient of a 3^3 stride-1 pad-1 conv (channels 32k, or padded to it: below) (x 32 voxels or more) on the
+/* NWC_ACT=mx4 (fp8): the weight gradient of a 3^3 stride-1 pad-1 (z: pad 0 or 1) conv (channels 32k, or padded to it: below) (x 32 voxels or more) on the
    block-scaled mma, its operands rounded to e2m1 (e4m3) blocks of 32 voxels along x (ultra's wgrad.cu): g stochastically under
    NWC_ACT_SR (a 16-bit uniform per value, from the hash of its block and value / 4), x as three views shifted by the x taps,
    nearest (conv_cu.c emit_wgq_*). Where the GPU runs it (NWC_GEMM=bf16, sm_120a); the reference emulates it (ref.c wg_mx) on
@@ -1352,8 +1352,10 @@ static int wg_mx_ok(const int *cv, const int64_t *ws, const nt_node *x, const nt
 {
     const char *m = getenv("NWC_WG_MX"), *gm = getenv("NWC_GEMM"), *nd = getenv("NWC_NO_DCONV");
     if ((m && !strcmp(m, "0")) || cv[10] != 3 || cv[9] != 1 || x->rank != 5) return 0;
+    /* (z pad 0 too: the z halo given by the input, mega2's MEGA2_SLAB slabs; conv_cu.c plan wo. NWC_WG_MXZ0=0: pad 1 only) */
+    const char *z0 = getenv("NWC_WG_MXZ0");
     for (int i = 0; i < 3; i++)
-        if (cv[i] != 1 || cv[3 + i] != 1 || cv[6 + i] != 1 || ws[2 + i] != 3) return 0;
+        if (cv[i] != 1 || (cv[3 + i] != 1 && (i || cv[3] || (z0 && !strcmp(z0, "0")))) || cv[6 + i] != 1 || ws[2 + i] != 3) return 0;
     /* other channel counts are padded to 32 with zero channels (conv_cu.c) where at least 60% of the products are real
        (winding's 112 x 56, 176 x 88 decoder levels, its 65 -> 32 head conv; papyrus' 16-channel ones, 25-37%, stay bf16: the
        rounding prep is instruction bound on the padding there, 312 -> 321 ms a step). NWC_WG_MXPAD=0: multiples of 32 only,
