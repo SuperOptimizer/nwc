@@ -1326,7 +1326,9 @@ static int wg_mx(const nt_node *f, const nt_node *x, const nt_node *g)
 {
     const char *e = getenv("NWC_ACT");
     if (!e || nwc_prec_on()) return 0;
-    const int fmt = !strcmp(e, "mx4") ? NT_FMT_MX4 : !strcmp(e, "fp8") ? NT_FMT_MX8 : 0;
+    /* (NWC_WG_FMT=fp8: the weight gradient's operands e4m3 under NWC_ACT=mx4 too - fp4 storage, 8-bit gradient products) */
+    const char *wf = getenv("NWC_WG_FMT");
+    const int fmt = wf && !strcmp(wf, "fp8") ? NT_FMT_MX8 : !strcmp(e, "mx4") ? NT_FMT_MX4 : !strcmp(e, "fp8") ? NT_FMT_MX8 : 0;
     return fmt && wg_mx_ok(f->cv, f->in[1]->shape, x, g) ? fmt : 0;
 }
 nt nwc_conv_bwd_weight(const nt_node *f, nt x, nt g)
