@@ -10,7 +10,10 @@
    <= L u8 levels (air, the area outside the scanned disc) are not run and keep the input (volume: 110); volume --mask M.npy --mz Z
    [--mdil D]: a 1/4-resolution keep mask (u8 .npy (nz, ny, nx), vc_tomography's convention; plane 0 at input slice Z): input voxels
    farther than D mask cells (default 7: 28 voxels, beyond the net's 26-voxel reach) from a kept cell are set to 0 before inference (voxels
-   beyond the mask's grid take its nearest cell), so tiles wholly outside are skipped and written as 0; the output inside the mask is unchanged
+   beyond the mask's grid take its nearest cell), so tiles wholly outside are skipped and written as 0; the output inside the mask is unchanged.
+   volume --zr Z0,NZ (Z0 a multiple of 128): only slices [Z0, Z0 + NZ) denoised and written, the input's other slices read as their halo
+   (a slab with margins: its core alone, the same bytes as a whole-slab run's). --maskout 1: the output outside the undilated mask (and
+   beyond its grid) written as 0, as recon zmask does (the masked volume in one pass: with N2I_CODEC volcomp, no blosc copy to re-encode).
    The net: 3 levels of two 3^3 convs (widths W, 2W, 4W; leaky ReLU 0.1), max-pool down, trilinear up + concat, a 1^3 head added to
    the input (a residual); no normalisation, so tiled inference is exact. Values are scaled by 1/0.05 cm inside. N2I_W sets W (24). */
 #include <math.h>
@@ -216,9 +219,11 @@ static int Vc = 1;
 static float Vq = 1;
 #include <sys/stat.h>
 static float Below = 110;
-static uint8_t *Mk;   /* --mask: the dilated 1/4 keep mask, Mz planes from input slice Mz0 */
+static uint8_t *Mk, *Mu;   /* --mask: the dilated 1/4 keep mask, Mz planes from input slice Mz0; Mu: as read (--maskout) */
+static int Mout;   /* --maskout 1: output voxels outside the undilated mask written as 0 (recon zmask's rule: beyond its grid too) */
 static int64_t Ms[3], Mz0;
 static int Mdil = 7;
+static int64_t Zr0 = 0, Zrn = -1;   /* --zr Z0,NZ: only slices [Z0, Z0 + NZ) denoised and written (the rest of the input read as their halo) */
 static int mask_load(const char *path)   /* a u8 C-order 3-D .npy, dilated by Mdil cells (a cube, separable maxima) */
 {
     FILE *f = fopen(path, "rb");
@@ -235,6 +240,8 @@ static int mask_load(const char *path)   /* a u8 C-order 3-D .npy, dilated by Md
     uint8_t *a = malloc(n), *t = malloc(n);
     if (!a || !t || fread(a, 1, n, f) != n) return fclose(f), free(a), free(t), -1;
     fclose(f);
+    uint8_t *keep = Mout ? malloc(n) : nullptr;   /* (the mask as read, for --maskout) */
+    if (keep) memcpy(keep, a, n);
     const int64_t st[3] = {Ms[1] * Ms[2], Ms[2], 1};
     for (int ax = 0; ax < 3; ax++) {   /* max over [i - D, i + D] along each axis */
         for (size_t i = 0; i < n; i++) {
@@ -247,7 +254,8 @@ static int mask_load(const char *path)   /* a u8 C-order 3-D .npy, dilated by Md
         uint8_t *x = a;
         a = t, t = x;
     }
-    free(t), Mk = a;
+    free(t), Mu = keep;
+    Mk = a;
     return 0;
 }
 static void mask_apply(float *v, uint8_t *v8, int64_t za, int64_t ya, int64_t bz, int64_t by, int64_t nx)   /* zero the input outside the mask (v, or v8) */
@@ -374,6 +382,17 @@ static void *wr_blk(void *p)   /* writer thread: the block's core to u8 (skipped
                 }
             }
         }
+    if (Mu)   /* --maskout: voxels outside the undilated mask, or beyond its grid, to 0 (each mask cell its 4x4x4 voxels; recon zmask's rule) */
+        for (int64_t k = 0; k < b->zc; k++) {
+            const int64_t zi = b->z0 + k - Mz0, mz = zi >= 0 ? zi / 4 : -1;
+            for (int64_t r = 0; r < b->yc; r++) {
+                uint8_t *d = u + ((size_t)k * b->yc + r) * nx;
+                const int64_t my = (b->y0 + r) / 4;
+                const uint8_t *m = mz >= 0 && mz < Ms[0] && my < Ms[1] ? Mu + ((size_t)mz * Ms[1] + my) * Ms[2] : nullptr;
+                for (int64_t i = 0; i < nx; i++)
+                    if (!m || i / 4 >= Ms[2] || !m[i / 4]) d[i] = 0;
+            }
+        }
     /* the block's chunks, encoded and written by N2I_WT threads (default 8; one thread did 322-491 s of a masked 1756p slab);
        an all-zero chunk is not written (it reads as the fill value, 0): outside a --mask most of them are */
     wjob W = {.j = j, .u = u, .nx = nx};
@@ -421,11 +440,13 @@ static int volume(const char *model, const char *in, const char *out)
     blosc_init();
     /* the blocks, then a pipeline: block i + 1 read on one thread and block i - 1 written on another while the device runs block i */
     int nb = 0;
-    blk *B = calloc((size_t)((sh[0] + ZB - 1) / ZB) * ((sh[1] + YB - 1) / YB), sizeof *B);
-    for (int64_t z0 = 0; z0 < sh[0]; z0 += ZB)
+    const int64_t ze = Zrn < 0 || Zr0 + Zrn > sh[0] ? sh[0] : Zr0 + Zrn;   /* slices [Zr0, ze) */
+    if (Zr0 < 0 || Zr0 % CZ || Zr0 >= ze) return fprintf(stderr, "n2i: --zr: Z0 a multiple of %d inside the volume\n", CZ), 1;
+    blk *B = calloc((size_t)((ze - Zr0 + ZB - 1) / ZB) * ((sh[1] + YB - 1) / YB), sizeof *B);
+    for (int64_t z0 = Zr0; z0 < ze; z0 += ZB)
         for (int64_t y0 = 0; y0 < sh[1]; y0 += YB) {
             blk *b = &B[nb++];
-            b->z0 = z0, b->y0 = y0, b->zc = sh[0] - z0 < ZB ? sh[0] - z0 : ZB, b->yc = sh[1] - y0 < YB ? sh[1] - y0 : YB;
+            b->z0 = z0, b->y0 = y0, b->zc = ze - z0 < ZB ? ze - z0 : ZB, b->yc = sh[1] - y0 < YB ? sh[1] - y0 : YB;
             b->za = z0 - HALO > 0 ? z0 - HALO : 0, b->ya = y0 - HALO > 0 ? y0 - HALO : 0;
             b->bz = (z0 + b->zc + HALO < sh[0] ? z0 + b->zc + HALO : sh[0]) - b->za, b->by = (y0 + b->yc + HALO < sh[1] ? y0 + b->yc + HALO : sh[1]) - b->ya;
         }
@@ -483,8 +504,10 @@ int main(int argc, char **argv)
         }
     const char *mpath = nullptr;
     for (int i = 1; i + 1 < argc; i++)
-        if (!strcmp(argv[i], "--mask") || !strcmp(argv[i], "--mz") || !strcmp(argv[i], "--mdil")) {
-            if (argv[i][3] == 'a') mpath = argv[i + 1];
+        if (!strcmp(argv[i], "--mask") || !strcmp(argv[i], "--mz") || !strcmp(argv[i], "--mdil") || !strcmp(argv[i], "--zr") || !strcmp(argv[i], "--maskout")) {
+            if (!strcmp(argv[i], "--maskout")) Mout = atoi(argv[i + 1]);
+            else if (!strcmp(argv[i], "--zr")) { if (sscanf(argv[i + 1], "%lld,%lld", (long long *)&Zr0, (long long *)&Zrn) != 2) return fprintf(stderr, "n2i: --zr Z0,NZ\n"), 2; }
+            else if (argv[i][3] == 'a') mpath = argv[i + 1];
             else if (argv[i][3] == 'z') Mz0 = atoll(argv[i + 1]);
             else Mdil = atoi(argv[i + 1]);
             for (int j = i; j + 2 <= argc; j++) argv[j] = argv[j + 2];
@@ -503,6 +526,6 @@ int main(int argc, char **argv)
     if (argc == 6 && !strcmp(argv[1], "infer") && sscanf(argv[3], "%lld,%lld,%lld", (long long *)&sh[0], (long long *)&sh[1], (long long *)&sh[2]) == 3)
         return infer(argv[2], sh, argv[4], argv[5]);
     fprintf(stderr, "usage: n2i train MODEL STEPS nz,ny,nx PREFIX... | n2i infer MODEL nz,ny,nx IN.f32 OUT.f32 | n2i volume MODEL IN.zarr OUT.zarr "
-                    "[--width W] [--blend B] [--below L] [--mask M.npy --mz Z [--mdil D]]\n");
+                    "[--width W] [--blend B] [--below L] [--mask M.npy --mz Z [--mdil D]] [--zr Z0,NZ] [--maskout 1]\n");
     return 2;
 }
