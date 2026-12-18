@@ -2291,6 +2291,12 @@ static int lazy_sel(void)
     if (on < 0) on = !(getenv("NWC_LAZY_SEL") && !strcmp(getenv("NWC_LAZY_SEL"), "0"));
     return on;
 }
+static int lazy_pos(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("NWC_LAZY_POS") && !strcmp(getenv("NWC_LAZY_POS"), "1");
+    return on;
+}
 static void emit_owned(sbuf *b, const kern *k, const char *u, const int *own, int key, int ind)
 {
     for (int e = 0; e < k->p.n; e++) {
@@ -2336,6 +2342,9 @@ static void emit_sub(sbuf *b, const kern *k, int root, int ind)
     for (int s = n - 1; s >= 0; s--) {   /* (outer selects first: an inner one's arms are within its arm) */
         const xn *x = &k->p.x[s];
         if (!u[s] || x->k != X_SEL) continue;
+        /* (a condition evaluated outside, on the position alone (a fused upsample's or pad's edge guard): ?:, its arms' clamped
+           loads issued together - branches serialised mega2's inline-upsample concat writer's 8 loads a value. NWC_LAZY_POS=1: branched) */
+        if (sub_lvl && sub_lvl[x->a] >= 0 && sub_lvl[x->a] < sub_min && !lazy_pos()) continue;
         memset(ra, 0, (size_t)n + 1);
         mark_reach(k, x->a, ra);
         int nv = 0;   /* (the condition's variables) */
