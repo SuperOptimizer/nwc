@@ -1547,6 +1547,11 @@ int nwc_cu_chred(const jprog *p, const kern *k)
     int ov = -1, n1 = 0;
     for (int d = 0; d < k->rank; d++)
         if (k->shape[d] > 1) ov = d, n1++;
+    /* (outputs along several axes, no channel groups: a 1x1 conv's weight gradient, [Co][Ci] - mega2's 16 -> 8 head, a block
+       an output reading its column of a channels-last operand a byte a sector, 10x its floor; NWC_CHRED_ND=0: not) */
+    static int nd = -1;
+    if (nd < 0) nd = !(getenv("NWC_CHRED_ND") && !strcmp(getenv("NWC_CHRED_ND"), "0"));
+    if (l >= 0 && n1 > 1 && nd && F == 1 && T >= 16) return 1;
     if (l < 0 || n1 != 1) return 0;
     int64_t v[2 * NT_MAXDIM + 4] = {0};
     const int ix = k->p.x[l].b;
