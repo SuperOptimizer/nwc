@@ -29,6 +29,7 @@ typedef struct {
     double rope_base;
     int ws, cscale, pact, prenorm, q4, q4lv;
     double clip;
+    int slab;   /* MEGA2_SLAB: level 0's decoder and head per z-slab of this many planes (lib/mega2.c dec0_slab; 0: whole) */
 } nt_mega2_cfg;
 typedef struct {
     nt heads;    /* [N][out][P^3] */

@@ -84,3 +84,67 @@ static int test_mega2_ref(void)
     return !(ey < 1e-4 && et < 1e-4 && eg < 1e-3) || cnt[1] != 6 * 8 + 5 * 4 + 5 * 8 + 4 * 14 + 2;
 }
 NWC_TEST_F(mega2_ref, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* MEGA2_SLAB (lib/mega2.c dec0_slab): level 0's decoder per z-slab against the same slabs cut from whole tensors - the upsample
+   of the whole level-1 output and the first conv over the whole concat (no halo of their own), each slab's planes [a - 1, b + 1)
+   of it normalised by itself, then the second conv and the head on its padded planes: the heads equal (slices of the same
+   sums in the same order: CPU) */
+static nt pn(m2ps *s, const char *n)
+{
+    for (int i = 0; i < s->n; i++)
+        if (!strcmp(s->name[i], n)) return s->p[i];
+    return nullptr;
+}
+static nt cbt(m2ps *s, nt x, const char *pre, const int *pd, int norm)   /* conv + bias, GroupNorm(8) + SiLU (norm) */
+{
+    char n[48];
+    snprintf(n, sizeof n, "%s.w", pre);
+    nt w = pn(s, n);
+    snprintf(n, sizeof n, "%s.b", pre);
+    const int64_t co = nt_dim(w, 0);
+    nt y = nt_add(nt_conv(x, w, nullptr, pd, nullptr, 1), nt_reshape(pn(s, n), 5, (int64_t[]){1, co, 1, 1, 1}));
+    if (!norm) return y;
+    char g[48], b[48];
+    snprintf(g, sizeof g, "%.*s.n%c.g", (int)(strlen(pre) - 3), pre, pre[strlen(pre) - 1]), snprintf(b, sizeof b, "%.*s.n%c.b", (int)(strlen(pre) - 3), pre, pre[strlen(pre) - 1]);
+    return nt_silu(nt_group_norm(y, co < 8 ? (int)co : 8, pn(s, g), pn(s, b), 1e-5));
+}
+static nt zs(nt x, int64_t a, int64_t b)
+{
+    return nt_slice(x, (int64_t[]){0, 0, a, 0, 0}, (int64_t[]){nt_dim(x, 0), nt_dim(x, 1), b, nt_dim(x, 3), nt_dim(x, 4)});
+}
+static int test_mega2_slab(void)
+{
+    enum { P = 16, S = 4, NO = 8 * P * P * P };
+    static float x[P * P * P], y[2][NO];
+    for (int i = 0; i < P * P * P; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    nt_mega2_cfg c;
+    nt_mega2_defaults(&c);
+    c.levels = 3, c.w[0] = 8, c.w[1] = 16, c.w[2] = 24, c.blocks = 1, c.heads = 4, c.mlp = 32, c.slab = S;
+    static m2ps s;
+    memset(&s, 0, sizeof s);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){1, 1, P, P, P}, x);
+    nt_mega2_out o;
+    nt Y = nt_mega2_forward(&c, X, &o, tpar, &s);
+    const int pd1[3] = {1, 1, 1}, pd0[3] = {0, 1, 1};
+    nt sk = cbt(&s, cbt(&s, X, "enc.0.c1", pd1, 1), "enc.0.c2", pd1, 1);
+    nt u = nt_upsample_linear(o.lv[1], (int64_t[]){P, P, P}, 0);
+    nt c1 = cbt(&s, nt_concat(2, (nt[]){u, sk}, 1), "dec.0.c1", pd1, 0);
+    nt ys[P / S];
+    for (int k = 0; k < P / S; k++) {
+        const int64_t a = k * S, b = a + S, a1 = a ? a - 1 : 0, b1 = b < P ? b + 1 : P;
+        nt r = zs(c1, a1, b1);
+        r = nt_silu(nt_group_norm(r, 8, pn(&s, "dec.0.n1.g"), pn(&s, "dec.0.n1.b"), 1e-5));
+        r = nt_pad(r, (int64_t[]){0, 0, a == 0, 0, 0}, (int64_t[]){0, 0, b == P, 0, 0});
+        ys[k] = cbt(&s, cbt(&s, r, "dec.0.c2", pd0, 1), "head", (int[]){0, 0, 0}, 0);
+    }
+    nt R = nt_concat(P / S, ys, 2);
+    nt_out(Y, y[0]), nt_out(R, y[1]);
+    nt_step_end();
+    nt_free_all();
+    double e = 0, m = 0;
+    for (int i = 0; i < NO; i++) e = fmax(e, fabs(y[0][i] - y[1][i])), m = fmax(m, fabs(y[1][i]));
+    printf("  %d slabs of %d planes: heads max difference %.2g (of %.2g)\n", P / S, S, e, m);
+    return !(e <= 1e-5 * m) || !(m > 0);
+}
+NWC_TEST_F(mega2_slab, NWC_T_QUICK | NWC_T_PLAIN);

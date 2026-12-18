@@ -32,6 +32,7 @@ void nt_mega2_defaults(nt_mega2_cfg *c)
     c->q4 = getenv("MEGA2_Q4") ? atoi(getenv("MEGA2_Q4")) : 0;
     c->q4lv = getenv("MEGA2_Q4_LV") ? atoi(getenv("MEGA2_Q4_LV")) : 8;
     c->clip = getenv("MEGA2_CLIP") ? atof(getenv("MEGA2_CLIP")) : 0;
+    c->slab = getenv("MEGA2_SLAB") ? atoi(getenv("MEGA2_SLAB")) : 0;
 }
 
 typedef struct { nt_mega2_par par; void *ctx; const nt_mega2_cfg *c; } m2p;
@@ -51,28 +52,41 @@ static nt chan(nt v, int rank)   /* [C] -> [1][C][1..] */
     for (int i = 2; i < rank; i++) s[i] = 1;
     return nt_reshape(v, rank, s);
 }
-/* conv3 (stride s) + bias, GroupNorm(8) + SiLU; names pre.c<k>.{w,b} pre.n<k>.{g,b} */
-static nt cbs(const m2p *p, nt x, int64_t co, int s, const char *pre, int l, int k)
+/* conv3 (stride s) + bias, GroupNorm(8) + SiLU; names pre.c<k>.{w,b} pre.n<k>.{g,b}. Its parameters (cbs_par, in cbs' order) and
+   their use (cbs_apply, padding pd: MEGA2_SLAB's slabs pad their z planes themselves) apart, so slabs share one set */
+typedef struct { nt w, b, g, be, a, s; int64_t co; int l; } cbp;
+static cbp cbs_par(const m2p *p, int64_t ci, int64_t co, const char *pre, int l, int k)
 {
-    const int64_t ci = nt_dim(x, 1);
-    nt w = P(p, 5, (int64_t[]){co, ci, 3, 3, 3}, NT_M2_HE, (double)(ci * 27), "%s.%d.c%d.w", pre, l, k);
-    nt b = P(p, 1, (int64_t[]){co}, NT_M2_ZERO, 0, "%s.%d.c%d.b", pre, l, k);
-    nt g = P(p, 1, (int64_t[]){co}, NT_M2_ONE, 0, "%s.%d.n%d.g", pre, l, k), be = P(p, 1, (int64_t[]){co}, NT_M2_ZERO, 0, "%s.%d.n%d.b", pre, l, k);
+    cbp q = {.co = co, .l = l};
+    q.w = P(p, 5, (int64_t[]){co, ci, 3, 3, 3}, NT_M2_HE, (double)(ci * 27), "%s.%d.c%d.w", pre, l, k);
+    q.b = P(p, 1, (int64_t[]){co}, NT_M2_ZERO, 0, "%s.%d.c%d.b", pre, l, k);
+    q.g = P(p, 1, (int64_t[]){co}, NT_M2_ONE, 0, "%s.%d.n%d.g", pre, l, k), q.be = P(p, 1, (int64_t[]){co}, NT_M2_ZERO, 0, "%s.%d.n%d.b", pre, l, k);
+    if (p->c->pact) q.a = P(p, 1, (int64_t[]){1}, NT_M2_ONE, 0, "%s.%d.a%d", pre, l, k);
+    if (p->c->cscale) q.s = P(p, 1, (int64_t[]){co}, NT_M2_ONE, 0, "%s.%d.s%d", pre, l, k);
+    return q;
+}
+static nt cbs_apply(const m2p *p, const cbp *q, nt x, int s, const int *pd)
+{
     const nt_mega2_cfg *c = p->c;
+    const int64_t co = q->co;
+    nt w = q->w;
     if (c->ws) {   /* (weight standardisation: per output channel over its fan-in) */
         const unsigned fan = 2u | 4u | 8u | 16u;
         nt d = nt_sub(w, nt_mean(w, fan, 1));
         w = nt_mul(d, nt_rsqrt(nt_adds(nt_mean(nt_square(d), fan, 1), 1e-5)));
     }
-    nt y = nt_add(nt_conv(x, w, (int[]){s, s, s}, (int[]){1, 1, 1}, nullptr, 1), chan(b, 5));
-    y = nt_silu(nt_group_norm(y, co < 8 ? (int)co : 8, g, be, 1e-5));
-    if (c->pact) {
-        nt a = P(p, 1, (int64_t[]){1}, NT_M2_ONE, 0, "%s.%d.a%d", pre, l, k);
-        y = nt_min(y, nt_muls(chan(a, 5), c->clip > 0 ? c->clip : 6.0));
-    } else if (c->clip > 0) y = nt_clamp(y, -1.0, c->clip);
-    if (c->cscale) y = nt_mul(y, chan(P(p, 1, (int64_t[]){co}, NT_M2_ONE, 0, "%s.%d.s%d", pre, l, k), 5));
-    if (c->q4 && l <= c->q4lv) y = q4emu(y, c->q4);
+    nt y = nt_add(nt_conv(x, w, (int[]){s, s, s}, pd, nullptr, 1), chan(q->b, 5));
+    y = nt_silu(nt_group_norm(y, co < 8 ? (int)co : 8, q->g, q->be, 1e-5));
+    if (c->pact) y = nt_min(y, nt_muls(chan(q->a, 5), c->clip > 0 ? c->clip : 6.0));
+    else if (c->clip > 0) y = nt_clamp(y, -1.0, c->clip);
+    if (c->cscale) y = nt_mul(y, chan(q->s, 5));
+    if (c->q4 && q->l <= c->q4lv) y = q4emu(y, c->q4);
     return y;
+}
+static nt cbs(const m2p *p, nt x, int64_t co, int s, const char *pre, int l, int k)
+{
+    const cbp q = cbs_par(p, nt_dim(x, 1), co, pre, l, k);
+    return cbs_apply(p, &q, x, s, (int[]){1, 1, 1});
 }
 static nt gn(const m2p *p, nt x, const char *fmt, int l)
 {
@@ -110,6 +124,52 @@ static nt q4emu(nt x, int mode)
     if (b < 32) t = nt_slice(t, (int64_t[]){0, 0}, (int64_t[]){N * D * H * W * (C / b), b});
     if (mode == 2) t = nt_matmul_f32(t, Rt);
     return nt_permute(nt_reshape(t, 5, (int64_t[]){N, D, H, W, C}), (int[]){0, 4, 1, 2, 3});
+}
+static nt zsl(nt x, int64_t a, int64_t b)   /* planes [a, b) of axis 2 */
+{
+    int64_t lo[5] = {0, 0, a, 0, 0}, hi[5] = {nt_dim(x, 0), nt_dim(x, 1), b, nt_dim(x, 3), nt_dim(x, 4)};
+    return a == 0 && b == nt_dim(x, 2) ? x : nt_slice(x, lo, hi);
+}
+static nt zpad(nt x, int64_t lo, int64_t hi)   /* zero planes before and after along axis 2 */
+{
+    return !lo && !hi ? x : nt_pad(x, (int64_t[]){0, 0, lo, 0, 0}, (int64_t[]){0, 0, hi, 0, 0});
+}
+/* MEGA2_SLAB=S: level 0's decoder (the upsample of level 1, the concat with the skip, both convs) and the head per z-slab of S
+   planes, so no full-resolution working tensor of the step exists whole - its backward (at P512 the step's peak: the up part's
+   data gradient, the convs' gradients, 33 + 17 + 17 B a voxel in fp8) a slab at a time. Each slab computes its halo itself
+   (two planes of the first conv's input, one of the second's: (S + 4) / S and (S + 2) / S of their work), the upsample's from
+   one coarse plane beyond (exact). The GroupNorms are slab-local (statistics over the planes each slab computes: a whole-window
+   norm would be a barrier for every slab; ufsm's --l0-norm slab measured no loss from it) - a change of the network, so off by
+   default. y and o's level-0 features are the slabs' outputs concatenated along z */
+static nt dec0_slab(const m2p *p, nt h, nt sk0, nt_mega2_out *o)
+{
+    const nt_mega2_cfg *c = p->c;
+    const int64_t D = nt_dim(sk0, 2), S = c->slab, nc = nt_dim(h, 2);
+    const int64_t H0 = nt_dim(sk0, 3), W0 = nt_dim(sk0, 4), cu = nt_dim(h, 1), cs = nt_dim(sk0, 1);
+    nt gu[2] = {0}, gs[2] = {0};
+    if (c->prenorm)
+        gu[0] = P(p, 1, (int64_t[]){cu}, NT_M2_ONE, 0, "dec.%d.nu.%c", 0, 'g'), gu[1] = P(p, 1, (int64_t[]){cu}, NT_M2_ZERO, 0, "dec.%d.nu.%c", 0, 'b'),
+        gs[0] = P(p, 1, (int64_t[]){cs}, NT_M2_ONE, 0, "dec.%d.ns.%c", 0, 'g'), gs[1] = P(p, 1, (int64_t[]){cs}, NT_M2_ZERO, 0, "dec.%d.ns.%c", 0, 'b');
+    const cbp q1 = cbs_par(p, cu + cs, c->w[0], "dec", 0, 1), q2 = cbs_par(p, c->w[0], c->w[0], "dec", 0, 2);
+    const int64_t c0 = c->w[0];
+    nt hw = P(p, 5, (int64_t[]){c->out, c0, 1, 1, 1}, NT_M2_HE, (double)c0, "head.w"), hb = P(p, 1, (int64_t[]){c->out}, NT_M2_ZERO, 0, "head.b");
+    nt ys[256], fs[256];
+    int ns = 0;
+    for (int64_t a = 0; a < D && ns < 256; a += S) {
+        const int64_t b = a + S < D ? a + S : D, a1 = a ? a - 1 : 0, b1 = b < D ? b + 1 : D;
+        const int64_t za = a1 ? a1 - 1 : 0, zb = b1 < D ? b1 + 1 : D;
+        const int64_t ca = za / 2 - 1 > 0 ? za / 2 - 1 : 0, cb = (zb + 1) / 2 + 1 < nc ? (zb + 1) / 2 + 1 : nc;
+        nt u = zsl(nt_upsample_linear(zsl(h, ca, cb), (int64_t[]){2 * (cb - ca), H0, W0}, 0), za - 2 * ca, zb - 2 * ca), sk = zsl(sk0, za, zb);
+        if (c->prenorm)
+            u = nt_group_norm(u, cu < 8 ? (int)cu : 8, gu[0], gu[1], 1e-5), sk = nt_group_norm(sk, cs < 8 ? (int)cs : 8, gs[0], gs[1], 1e-5);
+        nt x = zpad(nt_concat(2, (nt[]){u, sk}, 1), a1 == 0, b1 == D);
+        nt y1 = zpad(cbs_apply(p, &q1, x, 1, (int[]){0, 1, 1}), a == 0, b == D);
+        fs[ns] = cbs_apply(p, &q2, y1, 1, (int[]){0, 1, 1});
+        ys[ns] = nt_add(nt_conv(fs[ns], hw, nullptr, (int[]){0, 0, 0}, nullptr, 1), chan(hb, 5));
+        ns++;
+    }
+    if (o) o->lv[0] = o->f0 = nt_concat(ns, fs, 2);
+    return nt_concat(ns, ys, 2);
 }
 static const float *grid(int64_t D, int64_t H, int64_t W)   /* (kept per grid: a few sizes in a process) */
 {
@@ -150,7 +210,8 @@ nt nt_mega2_forward(const nt_mega2_cfg *c, nt x, nt_mega2_out *o, nt_mega2_par p
     if (o) memset(o, 0, sizeof *o), o->tok = t;
     h = nt_reshape(nt_transpose(t, 1, 2), 5, (int64_t[]){N, C, D, H, W});
     if (o) o->lv[L - 1] = h;
-    for (int l = L - 2; l >= 0; l--) {
+    const int sl = c->slab > 0 && nt_dim(skip[0], 2) > c->slab;
+    for (int l = L - 2; l >= sl; l--) {
         int64_t sz[3];
         for (int d = 0; d < 3; d++) sz[d] = nt_dim(skip[l], 2 + d);
         nt u = nt_upsample_linear(h, sz, 0), sk = skip[l];
@@ -159,6 +220,11 @@ nt nt_mega2_forward(const nt_mega2_cfg *c, nt x, nt_mega2_out *o, nt_mega2_par p
         h = cbs(&p, h, c->w[l], 1, "dec", l, 1);
         h = cbs(&p, h, c->w[l], 1, "dec", l, 2);
         if (o) o->lv[l] = h;
+    }
+    if (sl) {
+        nt y = dec0_slab(&p, h, skip[0], o);
+        if (o) o->heads = y;
+        return y;
     }
     if (o) o->f0 = h;
     const int64_t c0 = nt_dim(h, 1);
