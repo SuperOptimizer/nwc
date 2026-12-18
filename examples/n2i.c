@@ -26,7 +26,7 @@ static const float SCALE = 0.05f;
 static int Wd = 16;
 /* N2I_U8 (default 1): the volume's blocks held and its tiles uploaded as bytes, widened on the device (f32: 4x the bus and host
    memory; jobs 849-851: under nvrm every copy is on the one channel, in line with the kernels - 117 MB each way a 448-row tile) */
-static int U8 = 1;
+static int U8 = 1, U8O = 1;   /* (N2I_U8OUT, default 1 with N2I_U8: the output's bytes made on the device, the writer's rule there) */
 static float Blend = -1, Lo, Kc = 1;   /* blend-back fraction; the input's map to 1/cm: lo + Kc x (u8: Kc = (hi - lo) / 255; f32: 0, 1) */
 static nt P[32];
 static int np;
@@ -301,6 +301,7 @@ typedef struct {
     int64_t z0, y0, zc, yc, za, ya, bz, by;
     float *v, *o;
     uint8_t *v8;   /* (the input as bytes, N2I_U8: v unused) */
+    uint8_t *o8;   /* (the output as bytes, made on the device: N2I_U8OUT; o unused) */
     int err;
     int64_t run, skipped;
 } blk;
@@ -313,8 +314,8 @@ static void *rd_blk(void *p)   /* reader thread: the block's input, f32 u8 level
     const double t = now();
     const size_t n = (size_t)b->bz * b->by * j->sh[2];
     void *in = U8 ? (void *)(b->v8 = malloc(n)) : (void *)(b->v = malloc(n * 4));
-    b->o = malloc(n * 4);
-    b->err = !in || !b->o || nt_arr_read(j->a, (int64_t[]){b->za, b->ya, 0, b->bz, b->by, j->sh[2]}, U8 ? NT_D_U8 : NT_D_F32, in);
+    void *out = U8O ? (void *)(b->o8 = malloc(n)) : (void *)(b->o = malloc(n * 4));
+    b->err = !in || !out || nt_arr_read(j->a, (int64_t[]){b->za, b->ya, 0, b->bz, b->by, j->sh[2]}, U8 ? NT_D_U8 : NT_D_F32, in);
     if (!b->err && Mk) mask_apply(b->v, b->v8, b->za, b->ya, b->bz, b->by, j->sh[2]);
     j->s += now() - t;
     return nullptr;
@@ -360,6 +361,10 @@ static void *wr_blk(void *p)   /* writer thread: the block's core to u8 (skipped
         for (int64_t r = 0; r < b->yc; r++) {
             const size_t s0 = ((size_t)(b->z0 - b->za + k) * b->by + (size_t)(b->y0 - b->ya + r)) * nx;
             uint8_t *d = u + ((size_t)k * b->yc + r) * nx;
+            if (b->o8) {   /* (the device's bytes: the same rule) */
+                memcpy(d, b->o8 + s0, (size_t)nx);
+                continue;
+            }
             for (int64_t i = 0; i < nx; i++) {
                 const float y = b->o[s0 + i];
                 if (y == 0.0f) d[i] = b->v8 ? b->v8[s0 + i] : (uint8_t)(b->v[s0 + i] + 0.5f);
@@ -378,13 +383,14 @@ static void *wr_blk(void *p)   /* writer thread: the block's core to u8 (skipped
     for (int i = 1; i < nt && i < 64; i++) started += !pthread_create(&th[started], nullptr, wr_chunks, &W);
     wr_chunks(&W);
     for (int i = 0; i < started; i++) pthread_join(th[i], nullptr);
-    free(u), free(b->v), free(b->v8), free(b->o), b->v = b->o = nullptr, b->v8 = nullptr;
+    free(u), free(b->v), free(b->v8), free(b->o), free(b->o8), b->v = b->o = nullptr, b->v8 = b->o8 = nullptr;
     j->s += now() - t;
     return nullptr;
 }
 static int volume(const char *model, const char *in, const char *out)
 {
     U8 = !(getenv("N2I_U8") && !strcmp(getenv("N2I_U8"), "0"));
+    U8O = U8 && !(getenv("N2I_U8OUT") && !strcmp(getenv("N2I_U8OUT"), "0"));
     const int64_t ZB = getenv("N2I_ZB") ? atoll(getenv("N2I_ZB")) / CZ * CZ : 256;   /* block depth (a multiple of 128) */
     const int64_t YB = getenv("N2I_YB") ? atoll(getenv("N2I_YB")) : 384;              /* block rows (3 blocks in flight, 2 f32 buffers each: ~30 GB of RAM at 8847 columns) */
     char p[1200];
@@ -415,7 +421,6 @@ static int volume(const char *model, const char *in, const char *out)
     blosc_init();
     /* the blocks, then a pipeline: block i + 1 read on one thread and block i - 1 written on another while the device runs block i */
     int nb = 0;
-    const int same = !(getenv("N2I_SAME") && !strcmp(getenv("N2I_SAME"), "0"));   /* (N2I_SAME=0: edge blocks at their own extent) */
     blk *B = calloc((size_t)((sh[0] + ZB - 1) / ZB) * ((sh[1] + YB - 1) / YB), sizeof *B);
     for (int64_t z0 = 0; z0 < sh[0]; z0 += ZB)
         for (int64_t y0 = 0; y0 < sh[1]; y0 += YB) {
@@ -423,12 +428,6 @@ static int volume(const char *model, const char *in, const char *out)
             b->z0 = z0, b->y0 = y0, b->zc = sh[0] - z0 < ZB ? sh[0] - z0 : ZB, b->yc = sh[1] - y0 < YB ? sh[1] - y0 : YB;
             b->za = z0 - HALO > 0 ? z0 - HALO : 0, b->ya = y0 - HALO > 0 ? y0 - HALO : 0;
             b->bz = (z0 + b->zc + HALO < sh[0] ? z0 + b->zc + HALO : sh[0]) - b->za, b->by = (y0 + b->yc + HALO < sh[1] ? y0 + b->yc + HALO : sh[1]) - b->ya;
-            if (same) {   /* (every block read at the interior blocks' extent, shifted inward at the volume's edges: one tile shape, one
-                             program and arena for the slab - three shapes' arenas, 9.3 + 10.0 + 6.4 GB, do not fit together, and each
-                             block rebuilt its program, ~0.3 s; the cores stay HALO or more from a cut, so the outputs are the same) */
-                const int64_t ez = ZB + 2 * HALO < sh[0] ? ZB + 2 * HALO : sh[0], ey = YB + 2 * HALO < sh[1] ? YB + 2 * HALO : sh[1];
-                b->za = b->za + ez <= sh[0] ? b->za : sh[0] - ez, b->ya = b->ya + ey <= sh[1] ? b->ya : sh[1] - ey, b->bz = ez, b->by = ey;
-            }
         }
     const double t0 = now();
     double run_s = 0, vox = 0;
@@ -445,7 +444,7 @@ static int volume(const char *model, const char *in, const char *out)
         if (i + 1 < nb && !rbusy) rd_blk(&rj);
         /* tiles of 128 x 512 x 512 by default: smaller ones skip more air but pay more halo (128 full slices of PHerc0306B: 384^2 134 s,
            512^2 91 s, 640^2 101 s, nt's own pick, the largest that fits, 143 s) */
-        nt_vol_opts op = {.cin = 1, .src = b->v, .src_u8 = b->v8, .shape = {b->bz, b->by, sh[2]}, .dst = b->o, .skip_below = 1, .below = Below, .tile = {128, 512, 512}};
+        nt_vol_opts op = {.cin = 1, .src = b->v, .src_u8 = b->v8, .shape = {b->bz, b->by, sh[2]}, .dst = b->o, .dst_u8 = b->o8, .u8_lo = Lo, .u8_k = Kc, .skip_below = 1, .below = Below, .tile = {128, 512, 512}};
         tile_env(&op);
         const double t1 = now();
         if (nt_infer_volume(net, nullptr, &op)) { bad = 1; break; }

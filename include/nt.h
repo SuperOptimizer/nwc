@@ -82,6 +82,10 @@ int64_t nt_numel(nt);
 nt_dtype nt_type(nt);
 void nt_name(nt, const char *name);   /* names a step tensor (an input, an output) for a frozen program (nt_freeze_write, nt_data.h) */
 void nt_out(nt, float *dst);     /* at nt_step_end, the values of t into dst (numel floats) */
+/* a U8 t's bytes into dst as they are (GPU / CPU backends); dst stays a byte destination until nt_out_u8_done(dst), after the
+   step that fills it has delivered (nt_sync) */
+void nt_out_u8(nt, uint8_t *dst);
+void nt_out_u8_done(uint8_t *dst);
 void nt_read(nt, float *dst);    /* now (a graph break) */
 double nt_item(nt);              /* nt_read of a one-element tensor */
 

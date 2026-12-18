@@ -548,6 +548,27 @@ void nt_host_free(void *p)
         }
     free(p);
 }
+/* raw output destinations (nt_out_u8): a step's value delivered as its own bytes, not as floats */
+static struct { const char *p; size_t n; } rawd[16];
+static int nrawd;
+void nwc_rawdst_add(const void *p, size_t n)
+{
+    for (int i = 0; i < nrawd; i++)
+        if (rawd[i].p == p) { rawd[i].n = n; return; }
+    if (nrawd == 16) nwc_fail("nt_out_u8: more than 16 byte destinations (nt_out_u8_done)");
+    rawd[nrawd].p = p, rawd[nrawd++].n = n;
+}
+void nwc_rawdst_del(const void *p)
+{
+    for (int i = 0; i < nrawd; i++)
+        if (rawd[i].p == p) rawd[i] = rawd[--nrawd];
+}
+static int rawdst(const void *p)
+{
+    for (int i = 0; i < nrawd; i++)
+        if ((const char *)p >= rawd[i].p && (const char *)p < rawd[i].p + rawd[i].n) return 1;
+    return 0;
+}
 static int host_pinned(const void *p, size_t n)
 {
     for (int i = 0; i < nhb; i++)
@@ -3874,6 +3895,10 @@ static void to_float_part(void *c, int64_t a, int64_t e)
 /* (on the pool: one thread copied ssl_heads' 1.07 GB of features in 248 ms) */
 static void to_float(const void *src, nt_dtype dt, int64_t n, float *dst)
 {
+    if (rawdst(dst)) {   /* (nt_out_u8: the bytes) */
+        memcpy(dst, src, (size_t)n * esize(dt));
+        return;
+    }
     tfa t = {src, dt, dst};
     if (n < (1 << 20)) to_float_part(&t, 0, n);
     else nwc_pfor(n, 1 << 18, to_float_part, &t);
@@ -3890,7 +3915,7 @@ static void download_big(void *src, void *stage, nt_dtype dt, int64_t n, float *
         if (c >= OUT_WIN) {   /* piece c - OUT_WIN has landed: convert it */
             const int64_t d = c - OUT_WIN, a = d * per, e = a + per < n ? a + per : n;
             ck(cudaEventSynchronize(ev[d % OUT_WIN]), "output download");
-            to_float((const char *)stage + a * es, dt, e - a, dst + a);
+            to_float((const char *)stage + a * es, dt, e - a, rawdst(dst) ? (float *)(void *)((char *)dst + a * (int64_t)es) : dst + a);
         }
         if (c < np) {
             const int64_t a = c * per, e = a + per < n ? a + per : n;
@@ -4119,7 +4144,7 @@ static void big_launch(jprog *p, void **B, float *const *dst)
             bigp.ri = realloc(bigp.ri, sizeof *bigp.ri * (size_t)bigp.cap), bigp.dst = realloc(bigp.dst, sizeof *bigp.dst * (size_t)bigp.cap);
             bigp.conv = realloc(bigp.conv, (size_t)bigp.cap);
         }
-        bigp.ri[bigp.n] = i, bigp.dst[bigp.n] = dst[i], bigp.conv[bigp.n++] = !(q->dt == NT_F32 && host_pinned(dst[i], bytes));
+        bigp.ri[bigp.n] = i, bigp.dst[bigp.n] = dst[i], bigp.conv[bigp.n++] = !((q->dt == NT_F32 || rawdst(dst[i])) && host_pinned(dst[i], bytes));
     }
     if (bigp.n && gdt.pend && gdt.e[4]) ck(cudaEventRecord(gdt.e[4], gstream), "event"), gdt.oc = 1;   /* (NWC_HOSTTIME) */
     if (!bigp.n) return;
@@ -4272,7 +4297,7 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
         const jroot *r = &p->root[i];
         const jslot *q = &p->slot[r->slot];
         const size_t bytes = (size_t)q->numel * esize(q->dt);
-        if (r->kind == 0 && bk == BK_GPU && out_big(p, r) && q->dt == NT_F32 && host_pinned(dst[i], bytes)) {   /* (nt_host_alloc) */
+        if (r->kind == 0 && bk == BK_GPU && out_big(p, r) && (q->dt == NT_F32 || rawdst(dst[i])) && host_pinned(dst[i], bytes)) {   /* (nt_host_alloc) */
             ck(cudaMemcpyAsync(dst[i], B[r->slot], bytes, cudaMemcpyDeviceToHost, gstream), "output download");
             ck(cudaStreamSynchronize(gstream), "output download");
         } else if (r->kind == 0 && bk == BK_GPU && out_big(p, r)) download_big(B[r->slot], p->ostage[i], q->dt, q->numel, dst[i]);

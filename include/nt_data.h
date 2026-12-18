@@ -66,6 +66,10 @@ typedef struct {
                                  f32's bytes over the bus; skip_below / below compare its values) */
     int64_t shape[3];         /* the volume (src; from the arrays when given) */
     float *dst;               /* output [cout][d'][h'][w'], or null */
+    uint8_t *dst_u8;          /* or the output as bytes (store mode, src_u8, one channel at the input's scale): an output y of 0 exactly
+                                 takes the input's byte, else (uint8_t)clamp((y - u8_lo) / u8_k + 0.5, 0, 255) as IEEE single
+                                 (made on the device: a quarter of f32's bytes down) */
+    float u8_lo, u8_k;
     const char *dst_zarr;     /* and / or a directory: one f32 zarr v2 array per output channel, <dir>/<c> */
     int64_t vram;             /* device memory budget, bytes; 0: NWC_VRAM, else 85% of the free device memory (CPU: RAM / 4) */
     int64_t tile[3];          /* 0: chosen */
