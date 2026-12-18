@@ -718,7 +718,7 @@ static int ssr_train(int argc, char **argv)
 }
 static int ssr_main(int argc, char **argv)
 {
-    if (argc > 1 && !strcmp(argv[1], "train")) return ssr_cfg(), ssr_train(argc, argv);
+    if (argc > 3 && !strcmp(argv[1], "train")) return ssr_cfg(), ssr_train(argc, argv);   /* (train INDEX OUTDIR; train [steps [P]]: net.h's synthetic step, the smoke's) */
     if (argc > 1 && !strcmp(argv[1], "eval")) return ssr_cfg(), ssr_eval(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "upscale")) return ssr_cfg(), ssr_upscale(argc, argv);
     return -1;
