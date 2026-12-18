@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <zstd.h>
 #include "nwc.h"
 
@@ -59,8 +61,47 @@ static void free_entries(int n, entry *e)
     free(e);
 }
 
+/* gpurun's dry pass (MCUDA_DRY, scripts/gpurun.sh: the program runs on the host before the real run) writes its checkpoints
+   under /tmp/nwc-dry-<pid>/ (the path with '/' as '%'), removed at exit, and reads them back from there: a dry run's save then
+   load still works, and the real run never finds a dry run's checkpoint in its OUTDIR (distill / ft2 resumed from one at their
+   last step and trained nothing, scrollsr's ckpt-2000 was the dry run's, 2026-12-18) */
+static int ckpt_isdry(void)
+{
+    static int d = -1;
+    if (d < 0) d = getenv("MCUDA_DRY") && *getenv("MCUDA_DRY") && strcmp(getenv("MCUDA_DRY"), "0");
+    return d;
+}
+static char ckpt_drydir[64];
+static void ckpt_dryclean(void)
+{
+    char c[96];
+    snprintf(c, sizeof c, "rm -rf '%s'", ckpt_drydir);
+    if (system(c)) {}
+}
+const char *nwc_ckpt_path(const char *path, int wr, char *buf, size_t cap)
+{
+    if (!ckpt_isdry()) return path;
+    if (!ckpt_drydir[0]) {
+        snprintf(ckpt_drydir, sizeof ckpt_drydir, "/tmp/nwc-dry-%ld", (long)getpid());
+        mkdir(ckpt_drydir, 0700);
+        atexit(ckpt_dryclean);
+    }
+    int k = snprintf(buf, cap, "%s/", ckpt_drydir);
+    for (const char *q = path; *q && (size_t)k + 1 < cap; q++) buf[k++] = *q == '/' ? '%' : *q;
+    buf[k] = 0;
+    if (wr) {
+        static int said;
+        if (!said++) fprintf(stderr, "nwc: a dry run (MCUDA_DRY): checkpoints go to %s, not their paths\n", ckpt_drydir);
+        return buf;
+    }
+    FILE *f = fopen(buf, "rb");
+    return f ? (fclose(f), buf) : path;
+}
+
 static char *slurp(const char *path, size_t *len)
 {
+    char dp[1200];
+    path = nwc_ckpt_path(path, 0, dp, sizeof dp);
     FILE *f = fopen(path, "rb");
     if (!f) return nullptr;
     fseek(f, 0, SEEK_END);
@@ -277,6 +318,8 @@ int nt_save_opt(const char *path, const nt_opt *o)
     size_t n0, n;
     void *b0 = nwc_ckpt_blob(o, &n0), *b = nwc_ckpt_pack(b0, n0, &n);
     free(b0);
+    char dp[1200];
+    path = nwc_ckpt_path(path, 1, dp, sizeof dp);
     FILE *f = fopen(path, "wb");
     if (!f) { free(b); return -1; }
     const int ok = fwrite(b, 1, n, f) == n;
@@ -422,6 +465,8 @@ int nt_save_safetensors_opt(const char *path, const nt_opt *o)
     fflush(h);
     while (ftell(h) % 8) fputc(' ', h);
     fclose(h);
+    char dp[1200];
+    path = nwc_ckpt_path(path, 1, dp, sizeof dp);
     FILE *f = fopen(path, "wb");
     if (!f) { free(tmp), free(ps); return -1; }
     const uint64_t hl = sz;
@@ -767,6 +812,8 @@ int nt_save_pt(const char *path, const char *key, const char *base)
     if (key) fputc('s', h);
     fputc('.', h);
     fclose(h);
+    char dp[1200];
+    path = nwc_ckpt_path(path, 1, dp, sizeof dp);
     zipw z = {fopen(path, "wb")};
     if (!z.f) { free(pk), free(ps); return -1; }
     zip_add(&z, "archive/data.pkl", pk, pn);
