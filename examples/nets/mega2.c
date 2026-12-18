@@ -13,13 +13,13 @@ static nt bott(nt h)
     const int64_t D = nt_dim(h, 2), H = nt_dim(h, 3), W = nt_dim(h, 4), C = nt_dim(h, 1), F = 1024;
     if (!pos || pos_n != D * H * W) free(pos), pos_n = D * H * W, pos = malloc(sizeof(float) * 3 * (size_t)pos_n), nt_grid_pos(pos, 0, (int)D, (int)H, (int)W);
     const char *e = getenv("MEGA2_BLOCKS");
-    const int nb = e ? atoi(e) : 4;
+    const int nb = e ? atoi(e) : 4, zi = !(getenv("MEGA2_ZINIT") && !strcmp(getenv("MEGA2_ZINIT"), "0"));
     nt t = tokens(h);
     for (int b = 0; b < nb; b++) {
         nt_attn_block_p p = {8, pos, 10000, par1(C, I_ONE), par1(C, I_ZERO), par(2, (int64_t[]){C, 3 * C}, I_NORM, 0.05),
-                             par1(3 * C, I_ZERO), par1(C, I_ONE), par1(C, I_ONE), par(2, (int64_t[]){C, C}, I_ZERO, 0),
+                             par1(3 * C, I_ZERO), par1(C, I_ONE), par1(C, I_ONE), par(2, (int64_t[]){C, C}, zi ? I_ZERO : I_NORM, 0.02),
                              par1(C, I_ZERO), par1(C, I_ONE), par1(C, I_ZERO), par(2, (int64_t[]){C, 2 * F}, I_NORM, 0.05),
-                             par1(2 * F, I_ZERO), par(2, (int64_t[]){F, C}, I_ZERO, 0), par1(C, I_ZERO)};
+                             par1(2 * F, I_ZERO), par(2, (int64_t[]){F, C}, zi ? I_ZERO : I_NORM, 0.02), par1(C, I_ZERO)};
         t = nt_attn_block(t, &p);
     }
     return untokens(t, h);
