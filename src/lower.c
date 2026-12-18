@@ -4758,9 +4758,10 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         /* (a direct conv evaluates its operands while staging them, each element a few times at most: they fuse in) */
         L.mwhy = t->op == OP_MATMUL ? "a GEMM's operand (a reduction boundary: each element read once a tile)"
                                     : "an operand of a conv the direct path does not take (a reduction boundary)";
-        if ((t->op == OP_MATMUL || t->op >= OP_CONV) && !dconv_ok(&L, t))
+        if ((t->op == OP_MATMUL || t->op >= OP_CONV) && !dconv_ok(&L, t)) {
             for (int k = 0; k < t->nin; k++)
                 if (!attn_fuse(&L, t, k)) mat_below(&L, t->in[k], mat);
+        }
         /* (SC_MAT: they get a buffer instead, an elementwise kernel computing each element once; the forward weights are
            packed anyway) */
         else if (t->op >= OP_CONV && ((L.sched & SC_MAT) || (inf_mat && t->op == OP_CONV && (t->shape[1] >= inf_mat || heavy_operand(t->in[0])) && !below_quant(t->in[0]))))
