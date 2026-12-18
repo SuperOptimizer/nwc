@@ -2619,8 +2619,10 @@ static void roofline(jprog *p)
    evaluated in the next conv's staging (its forward and weight gradient) and in the backward maps, never stored: the
    conv prologue of a hand-written trainer. Decided producers first, so a node's region below is final. NWC_NO_RECOMP=1,
    schedule SC_STORE: every such node stored. */
-typedef struct { const int *mat; const char *pure; int *seen, mark, nodes; int64_t big, lim, cap; } rcw;
-static int64_t rc_small(void)   /* (an operand under 1/n of the node's size is small: NWC_RC_SMALL=n, default 32; 64 before) */
+/* (bigs: the same with operands under 1/rc_small() of the node's size small, a row statistic of 32 or more values broadcast
+   back over its row: taken where no conv reads the node, rc_noconv) */
+typedef struct { const int *mat; const char *pure; int *seen, mark, nodes; int64_t big, bigs, lim, cap; } rcw;
+static int64_t rc_small(void)   /* (NWC_RC_SMALL=n, default 32; 64: none beyond big's) */
 {
     static int64_t n = 0;
     if (!n) n = getenv("NWC_RC_SMALL") && atoi(getenv("NWC_RC_SMALL")) > 0 ? atoi(getenv("NWC_RC_SMALL")) : 32;
@@ -2632,18 +2634,18 @@ static void rc_below(rcw *w, const nt_node *a)
     if (w->seen[i] == w->mark) return;
     w->seen[i] = w->mark;
     if (w->pure[i] || a->op == OP_CONST) return;
-    /* (large: 1/32 of t's size or more. A per-row statistic of 48-wide rows - a ViT head's q / k RMSNorm - is small: read
-       broadcast from the cache, it kept the normalised q stored, written and read back, 26.5 MB a head set) */
     /* (a slice of a buffer reads the slice's bytes, not the buffer's: a SwiGLU's gate, half of the fc1 output, made its sigmoid
        and silu look twice as costly to recompute as to store - winding's backbone at 192^3 stored both, 3.8 GB) */
     if (a->op == OP_SLICE && !w->mat[i] && (is_leaf(a->in[0]) || w->mat[a->in[0]->lix - 1])) {
-        if (nwc_numel(a) * rc_small() > w->lim) w->big += nwc_numel(a);
+        if (nwc_numel(a) * 64 > w->lim) w->big += nwc_numel(a);
+        if (nwc_numel(a) * rc_small() > w->lim) w->bigs += nwc_numel(a);
         w->nodes++;
         return;
     }
     if (is_leaf(a) || w->mat[i]) {
         const int64_t m = w->cap && w->cap < nwc_numel(a) ? w->cap : nwc_numel(a);
-        if (nwc_numel(a) * rc_small() > w->lim) w->big += m;
+        if (nwc_numel(a) * 64 > w->lim) w->big += m;
+        if (nwc_numel(a) * rc_small() > w->lim) w->bigs += m;
         return;
     }
     w->nodes++;
@@ -2699,6 +2701,20 @@ static int rc_above(const lw *L, const int *uo, const int *ul, const int *mat, c
 }
 static int same_shape(const nt_node *a, const nt_node *b);
 static int map_node(const nt_node *t);
+/* no conv, GEMM or stored format (a staged rounding a conv evaluates) reads t through nodes without buffers of their own (a
+   conv staging evaluates it several times an element) */
+static int rc_noconv(const lw *L, const int *uo, const int *ul, const int *mat, const nt_node *t, int depth)
+{
+    const int i = t->lix - 1;
+    if (depth > 16) return 0;
+    for (int e = uo[i]; e < uo[i + 1]; e++) {
+        const nt_node *u = L->g.list[ul[e]];
+        if (u->op == OP_MATMUL || u->op == OP_QUANT || (u->op >= OP_CONV && u->op != OP_ATTN)) return 0;
+        if (mat[ul[e]] != 1 && !is_kernel_op(u) && !rc_noconv(L, uo, ul, mat, u, depth + 1)) return 0;
+    }
+    return 1;
+}
+
 static int rc_cost(void)
 {
     static int on = -1;
@@ -2729,7 +2745,7 @@ static void recompute(lw *L, int *mat, const char *pure)
     for (int i = 0; i < n; i++) {
         const nt_node *t = L->g.list[i];
         if (mat[i] != 2 || !is_elem(t->op)) continue;
-        w.mark++, w.nodes = 0, w.big = 0, w.lim = nwc_numel(t);
+        w.mark++, w.nodes = 0, w.big = 0, w.bigs = 0, w.lim = nwc_numel(t);
         seen[i] = w.mark;
         for (int k = 0; k < t->nin; k++) rc_below(&w, t->in[k]);
         /* (or by bytes: recomputed in its U users it reads its large operands U times; stored, once, plus itself written once and
@@ -2750,6 +2766,10 @@ static void recompute(lw *L, int *mat, const char *pure)
                 cost = (map_node(u) && same_shape(u, t)) || u->op == OP_SUM;
             }
         }
+        /* (a per-row statistic of 48-wide rows - a ViT head's q / k RMSNorm - is small where only maps and attention read the
+           node: it kept the normalised q stored, written and read back, 26.5 MB a head set. Under a conv's staging, not: the
+           decoder's 192^3 convs re-evaluating a per-voxel 32-channel statistic cost 6 ms a window, RTX 5060 Ti) */
+        if (!cost && w.big > w.lim && w.bigs <= w.lim && rc_noconv(L, uo, ul, mat, t, 0)) cost = 1;
         if ((w.big <= w.lim || cost) && w.nodes < 48 && !rc_above(L, uo, ul, mat, t, 0, &(int){0})) mat[i] = 0;
     }
     free(uo), free(ul), free(seen), free(fill);
