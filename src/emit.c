@@ -1620,11 +1620,78 @@ int nwc_cu_chred(const jprog *p, const kern *k)
     return nwc_ieval(&k->p, ix, v) - i0 == F;   /* (rperm: an output F channels, its group's, lower.c red_perm) */
 }
 
+/* chv: a channel reduction over 32 channels (T F = 32: a norm's statistics or backward sums of a channels-last tensor of 32)
+   whose operands are read along the channel contiguously (idx(c, s) = I0 + c + s S, I0 and S multiples of 32): 4 lanes a
+   position, a lane 8 channels, its operands' 8 values one 4 B (mx4) / 8 B (mx8) / 16 B (bf16) / 32 B (f32) load and their
+   scale, decoded in registers, the 8 channels' parameters and output-side values hoisted out of the loop. Before, a lane a
+   channel: each value its own byte load, nibble select, scale load and index arithmetic, ~75 instructions an element (mega2's
+   GN backward sums 6-7x their floor). The loads (at most 8), their I0 and S; 0: not. NWC_CHV=0: not */
+enum { CHV_MAX = 8 };
+static int chv_loads(const jprog *p, const kern *k, int *ls, int64_t *I0, int64_t *SS)
+{
+    static int off = -1;
+    if (off < 0) off = getenv("NWC_CHV") && !strcmp(getenv("NWC_CHV"), "0");
+    if (off || !p || p->backend != BK_GPU || !nwc_cu_chred(p, k)) return 0;
+    const int64_t T = prod(k->shape, 0, k->rank), G = k->rperm ? k->rperm : 1, NR = 1 + k->nxo;
+    if (getenv("NWC_CHV_WHY")) fprintf(stderr, "chv k s%d: T %lld G %lld NR %lld NS %lld\n", k->out, (long long)T, (long long)G, (long long)NR, (long long)(prod(k->red, 0, k->nred) / G));
+    if (T * G != 32 || NR > 4 || prod(k->red, 0, k->nred) / G < 64 * 64) return 0;
+    int all[64], na = 0, nv = 0;
+    loads_of(k, k->root, all, &na, 64, 0);
+    for (int r = 0; r < k->nxo; r++) loads_of(k, k->xr[r], all, &na, 64, 0);
+    for (int i = 0; i < na; i++) {
+        const xn *x = &k->p.x[all[i]];
+        if (x->ty != TY_F) continue;
+        const jslot *q = &p->slot[x->a];
+        const int dt = (int)q->dt;
+        if (!(dt == ST_BF16 || dt == NT_F32 || ((dt == ST_MX8 || dt == ST_MX4) && nwc_slot_bw(q) == 32))) continue;
+        int inv;
+        const int64_t S = chred_lin(k, x->b, &inv);
+        if (!S || inv || S % 32) continue;
+        /* (every channel c = o G + f at position 0: I0 + c) */
+        int64_t i0 = 0;
+        int bad = 0;
+        for (int c = 0; c < 32 && !bad; c++) {
+            int64_t v[2 * NT_MAXDIM + 4] = {0}, o = c / G;
+            for (int d = k->rank - 1; d >= 0; d--) v[d] = o % k->shape[d], o /= k->shape[d];
+            chred_vars(k, c % G, v);
+            const int64_t ix = nwc_ieval(&k->p, x->b, v);
+            if (!c) i0 = ix, bad = ix % 32 != 0;
+            else bad = ix != i0 + c;
+        }
+        if (getenv("NWC_CHV_WHY")) fprintf(stderr, "chv   load s%d dt %d S %lld i0 %lld bad %d\n", x->a, dt, (long long)S, (long long)i0, bad);
+        if (bad || nv == CHV_MAX) continue;
+        ls[nv] = all[i], I0[nv] = i0, SS[nv] = S, nv++;
+    }
+    return nv;
+}
+/* (text with t<e> of a level-1 node and the output variables v<d> (d < rank) suffixed _<u>: the per-channel copies) */
+static void chv_ren(sbuf *b, const char *s, const lv *L, int rank, int u)
+{
+    for (const char *q = s; *q;) {
+        const int bnd = q == s || !(isalnum((unsigned char)q[-1]) || q[-1] == '_');
+        if (bnd && (*q == 't' || *q == 'v') && isdigit((unsigned char)q[1])) {
+            const char *e = q + 1;
+            long id = 0;
+            while (isdigit((unsigned char)*e)) id = id * 10 + (*e++ - '0');
+            if (!(isalnum((unsigned char)*e) || *e == '_') && (*q == 't' ? id < L->k->p.n && L->lvl[id] == 1 : id < rank)) {
+                sb(b, "%.*s_%d", (int)(e - q), q, u);
+                q = e;
+                continue;
+            }
+            sb(b, "%.*s", (int)(e - q), q);
+            q = e;
+            continue;
+        }
+        sb(b, "%c", *q++);
+    }
+}
+
 /* a block reduction over few outputs and a long domain splits each output over S blocks that add their partial sums
    atomically (into an output the runtime zeroes); sums into f32 / i32 only */
 int nwc_cu_split(const jprog *p, const kern *k)
 {
     if (nwc_cu_chred(p, k)) {   /* blocks along the reduction, a thread at least 64 positions (a function of the shape alone) */
+        /* (chv's blocks too: lower.c sizes the partials from this before the slots' formats are final) */
         const int64_t T = prod(k->shape, 0, k->rank), F = k->rperm ? k->rperm : 1, J = 256 / (T * F), R = prod(k->red, 0, k->nred) / F;
         const int64_t S = R / (J * 64);
         return S < 1 ? 1 : S > 1024 ? 1024 : (int)S;
@@ -1692,6 +1759,106 @@ int64_t nwc_cu_cloop(const kern *k)
     return prod(k->shape, 0, k->rank) / k->shape[1];
 }
 static void emit_cu_kernel1(sbuf *b, const jprog *p, int ki);
+/* chv_loads' body (see there): its sums into sh[r][w TF + c] (w the warp, TF = 32), as the lane-a-channel body leaves them */
+static void emit_chv(sbuf *b, const jprog *p, const kern *k, lv *L, int NR, const int *roots, const char *aty, const char *ini, int sum,
+                     int64_t NS, int nv, const int *vl, const int64_t *I0, const int64_t *SS)
+{
+    const int rank = k->rank;
+    sb(b, "    const int c0 = ((int)threadIdx.x & 3) * 8, jj = (int)threadIdx.x >> 2;\n");
+    for (int r = 0; r < NR; r++)
+        for (int u = 0; u < 8; u++) sb(b, "    %s a%d_%d = %s;\n", aty, r, u, ini);
+    /* the 8 channels' output-side values (level 1) */
+    for (int u = 0; u < 8; u++) {
+        sbuf t = {0};
+        char fl[32];
+        snprintf(fl, sizeof fl, "pc%d", u);
+        sb(&t, "    const int64_t pc%d = (int64_t)((c0 + %d) / G);\n", u, u);
+        unravel_vars(&t, k, 0, rank, k->shape, fl, 4);
+        emit_level(&t, L, 1, 4);
+        chv_ren(b, t.s, L, rank, u);
+        free(t.s);
+    }
+    /* a channel's parameters (a load at level 2 the same at every position, lv in the other body): once a channel */
+    int hl[CHV_MAX], nh = 0;
+    {
+        int ls[64], nl = 0;
+        loads_of(k, k->root, ls, &nl, 64, 0);
+        for (int r = 1; r < NR; r++) loads_of(k, roots[r], ls, &nl, 64, 0);
+        for (int i = 0; i < nl && nv + nh < CHV_MAX; i++) {
+            const xn *x = &k->p.x[ls[i]];
+            int inv;
+            if (L->lvl[ls[i]] != 2 || x->ty != TY_F || chred_lin(k, x->b, &inv) || !inv) continue;
+            for (int u = 0; u < 8; u++) {
+                sbuf t = {0}, lt = {0};
+                sb(&t, "    float hv%d_%d;\n    {\n        const int64_t pc = (int64_t)((c0 + %d) / G), q = (c0 + %d) %% G;\n", nh, u, u, u);
+                unravel_vars(&t, k, 0, rank, k->shape, "pc", 8);
+                if (k->rperm) sb(&t, "        const int64_t qp = (int64_t)%s * %s + (int64_t)%s;\n", umod("(unsigned)q", k->rperm),
+                                 num('l', k->red[0] / k->rperm), udiv("(unsigned)q", k->rperm));
+                unravel_vars(&t, k, rank, rank + k->nred, k->red, k->rperm ? "qp" : "q", 8);
+                char *s = nwc_cu_sub(k, x->b, 8);
+                load(&lt, p, x->a, x->b);
+                sb(&t, "%s        hv%d_%d = %s;\n    }\n", s, nh, u, lt.s);
+                free(s), free(lt.s);
+                sb(b, "%s", t.s);
+                free(t.s);
+            }
+            hl[nh++] = ls[i];
+        }
+    }
+    sb(b, "    const int64_t st = (int64_t)64 * gridDim.x;\n");
+    sb(b, "    for (int64_t s = (int64_t)blockIdx.x * 64 + jj; s < %s; s += st) {\n", num('l', NS));
+    static _Thread_local char xt[CHV_MAX][96];
+    for (int j = 0; j < nv; j++) {
+        const xn *x = &k->p.x[vl[j]];
+        const jslot *q = &p->slot[x->a];
+        const int dt = (int)q->dt;
+        sb(b, "        const int64_t ci%d = %s + s * %s + c0;\n", j, num('l', I0[j]), num('l', SS[j]));
+        if (dt == ST_MX4) sb(b, "        const uint32_t cw%d = __ldg((const uint32_t *)(b%d + (ci%d >> 1)));\n", j, x->a, j);
+        else if (dt == ST_MX8) sb(b, "        const uint2 cw%d = __ldg((const uint2 *)(b%d + ci%d));\n", j, x->a, j);
+        else if (dt == ST_BF16) sb(b, "        const uint4 cw%d = __ldg((const uint4 *)(b%d + ci%d));\n", j, x->a, j);
+        else sb(b, "        const float4 cw%d_0 = __ldg((const float4 *)(b%d + ci%d)), cw%d_1 = __ldg((const float4 *)(b%d + ci%d) + 1);\n", j, x->a, j, j, x->a, j);
+        if (dt == ST_MX4 || dt == ST_MX8) sb(b, "        const float cz%d = nwc_mx_scale(b%d[%s + (ci%d >> 5)]);\n", j, x->a, num('l', nwc_slot_so(q)), j);
+    }
+    for (int u = 0; u < 8; u++) {
+        for (int j = 0; j < nv; j++) {
+            const int dt = (int)p->slot[k->p.x[vl[j]].a].dt;
+            if (dt == ST_MX4) snprintf(xt[j], sizeof xt[j], "(nwc_e2m1_dec(cw%d >> %d & 15u) * cz%d)", j, 4 * u, j);
+            else if (dt == ST_MX8) snprintf(xt[j], sizeof xt[j], "(nwc_dec_e4m3(cw%d.%c >> %d & 255u) * cz%d)", j, u < 4 ? 'x' : 'y', 8 * (u % 4), j);
+            else if (dt == ST_BF16) snprintf(xt[j], sizeof xt[j], "__uint_as_float(cw%d.%c %s)", j, "xyzw"[u / 2], u % 2 ? "& 0xffff0000u" : "<< 16");
+            else snprintf(xt[j], sizeof xt[j], "cw%d_%d.%c", j, u / 4, "xyzw"[u % 4]);
+            xov_n[j] = vl[j], xov_t[j] = xt[j];
+        }
+        for (int h = 0; h < nh; h++) {
+            snprintf(xt[nv + h], sizeof xt[nv + h], "hv%d_%d", h, u);
+            xov_n[nv + h] = hl[h], xov_t[nv + h] = xt[nv + h];
+        }
+        sbuf t = {0};
+        sb(&t, "        {\n            const int64_t q = s * G + (c0 + %d) %% G;\n", u);
+        if (k->rperm) sb(&t, "            const int64_t qp = (int64_t)%s * %s + (int64_t)%s;\n", umod("(unsigned)q", k->rperm), num('l', k->red[0] / k->rperm),
+                         udiv("(unsigned)q", k->rperm));
+        unravel_vars(&t, k, rank, rank + k->nred, k->red, k->rperm ? "qp" : "q", 12);
+        xov_c = nv + nh, fast_on = !(getenv("NWC_CHRED_FAST") && !strcmp(getenv("NWC_CHRED_FAST"), "0"));
+        emit_level(&t, L, 2, 12);
+        xov_c = 0, fast_on = 0;
+        for (int r = 0; r < NR; r++)
+            if (sum) sb(&t, "            a%d_%d += t%d;\n", r, u, roots[r]);
+            else sb(&t, "            a%d_%d = t%d > a%d_%d ? t%d : a%d_%d;\n", r, u, roots[r], r, u, roots[r], r, u);
+        sb(&t, "        }\n");
+        chv_ren(b, t.s, L, rank, u);
+        free(t.s);
+    }
+    sb(b, "    }\n");
+    /* the warp's 8 positions of each channel (lanes c0 / 8 + 4 i) in a fixed order, then lanes 0-3 its row of the 32 */
+    for (int r = 0; r < NR; r++)
+        for (int u = 0; u < 8; u++)
+            for (int m = 4; m < 32; m *= 2)
+                if (sum) sb(b, "    a%d_%d += __shfl_xor_sync(0xffffffffu, a%d_%d, %d);\n", r, u, r, u, m);
+                else sb(b, "    { const %s w = __shfl_xor_sync(0xffffffffu, a%d_%d, %d); a%d_%d = w > a%d_%d ? w : a%d_%d; }\n", aty, r, u, m, r, u, r, u, r, u);
+    sb(b, "    if (((int)threadIdx.x & 31) < 4) {\n");
+    for (int r = 0; r < NR; r++)
+        for (int u = 0; u < 8; u++) sb(b, "        sh[%d][((int)threadIdx.x >> 5) * 32 + c0 + %d] = a%d_%d;\n", r, u, r, u);
+    sb(b, "    }\n");
+}
 static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl);
 /* a fused kernel (kern hm): the leader's text, its buffers chosen by blockIdx.y among the members' (parameters h<m>_<o>) */
 static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
@@ -1840,6 +2007,11 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         const int64_t F = k->rperm ? k->rperm : 1;   /* (rperm: an output's F channels, adjacent; position s, channel f is q = s F + f) */
         sb(b, "    const int T = %s, G = %s, TF = T * G, J = 256 / TF, o = (int)threadIdx.x %% TF / G, f = (int)threadIdx.x %% G, j = (int)threadIdx.x / TF;\n",
            num('i', total), num('i', F));
+        int cvl[CHV_MAX];
+        int64_t cI0[CHV_MAX], cS[CHV_MAX];
+        const int ncv = chv_loads(p, k, cvl, cI0, cS);
+        if (ncv) emit_chv(b, p, k, &L, NR, roots, aty, ini, k->redop == R_SUM, R / F, ncv, cvl, cI0, cS);
+        else {
         for (int r = 0; r < NR; r++) sb(b, "    %s acc%d = %s;\n", aty, r, ini);
         sb(b, "    if (j < J) {\n        const int64_t p = o;\n");
         unravel_vars(b, k, 0, k->rank, k->shape, "p", 8);
@@ -1919,6 +2091,7 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         }
         sb(b, "    }\n");
         for (int r = 0; r < NR; r++) sb(b, "    sh[%d][threadIdx.x] = acc%d;\n", r, r);
+        }
         sb(b, "    __syncthreads();\n");
         /* the block's J G sums of an output in order, then (split) its row of partials and the last block's sum of the rows */
         sb(b, "    if ((int)threadIdx.x < T) {\n        const int64_t p = threadIdx.x;\n");
