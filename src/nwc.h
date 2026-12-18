@@ -208,6 +208,7 @@ void *nwc_ckpt_blob(const nt_opt *o, size_t *len);      /* nt_save_opt's bytes, 
 void *nwc_ckpt_pack(const void *blob, size_t len, size_t *zlen);   /* its file form: shuffled + zstd (NWC_CKPT_RAW=1: as it is) */
 int nwc_pt_each(const char *path, const char *key, void (*fn)(void *u, const char *name, int rank, const int64_t *shape, const float *v), void *u);   /* each float tensor of a .pt dict, as f32; -1: not a checkpoint */
 int nwc_ckpt_load_blob(const void *b, size_t len, nt_opt *o, const char *what);
+const char *nwc_ckpt_path(const char *path, int wr, char *buf, size_t cap);   /* a checkpoint path, or under MCUDA_DRY its stand-in in /tmp (ckpt.c) */
 
 /* ref.c: realise the given nodes (and everything they need) with the reference interpreter, in double */
 void nwc_ref_run(int n, nt_node *const *roots);

@@ -23,6 +23,7 @@
 #include "net.h"
 #include "nt_data.h"
 #include <errno.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <zstd.h>
 
@@ -420,7 +421,7 @@ static int ssr_upscale(int argc, char **argv)
 /* ---- train / eval on sr pairs (mega tools/sr4pairs.py: DIR/lr.u8.zst C^3 (64), DIR/hr.u8.zst (R C)^3, u8 z y x zstd frames;
    INDEX: name split kind scroll scan lr_um hr_um dir, '#' comments) ----
    scrollsr train INDEX OUTDIR [steps=20000]: random SSR_CROP^3 (32) input crops of the train split, B SSR_B (2), flips and axis
-   permutations; input and target each z-scored by its own pair's foreground (voxels > 0) statistics, the way upscale's input is
+   permutations, made ahead of the step by SSR_WORKERS (6) threads (0: in the step's thread, one fixed order); input and target each z-scored by its own pair's foreground (voxels > 0) statistics, the way upscale's input is
    and its output is given back; loss: L1 over the target's foreground. AdamW, SSR_LR (2e-4), linear warm-up of 500 steps and
    a cosine to 0.05x; SSR_INIT=file.pt: the torch checkpoint's parameters of the same names (r7_clean: everything but expand4 /
    up4, new at scale 4); SSR_CKPT: resume (weights and optimiser); OUTDIR/ckpt-<step>.nwc every SSR_SAVE (2000) steps and
@@ -627,6 +628,109 @@ static int ssr_eval(int argc, char **argv)
     nt_free_all();
     return r ? 1 : 0;
 }
+/* the train samples: a random train pair (20 tries at a readable one), a random crop, axis permutation and flips (ssr_crop) */
+typedef struct {
+    const ssr_pair *P;
+    const int *tr;
+    int ntr, R;
+    int64_t C, c;
+} ssr_src;
+static int ssr_sample(const ssr_src *S, uint64_t *s, float *x, float *t, float *m, double *mfg)
+{
+    static const int PERM[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+    const int64_t C = S->C, c = S->c, R = S->R, n3 = R * c * R * c * R * c;
+    uint8_t *lr = nullptr, *hr = nullptr;
+    for (int tries = 0; !hr; tries++) {
+        if (tries == 20) return free(lr), -1;
+        const ssr_pair *q = &S->P[S->tr[rng(s) % (uint64_t)S->ntr]];
+        free(lr), lr = ssr_zread(q->dir, "lr.u8.zst", C * C * C), hr = lr ? ssr_zread(q->dir, "hr.u8.zst", R * C * R * C * R * C) : nullptr;
+    }
+    double ml, sl, mh, sh;
+    ssr_stats(lr, C * C * C, &ml, &sl), ssr_stats(hr, R * C * R * C * R * C, &mh, &sh);
+    const int64_t o3[3] = {(int64_t)(rng(s) % (uint64_t)(C - c + 1)), (int64_t)(rng(s) % (uint64_t)(C - c + 1)), (int64_t)(rng(s) % (uint64_t)(C - c + 1))};
+    ssr_crop(lr, hr, C, (int)R, o3, c, PERM[rng(s) % 6], (int)(rng(s) & 7), ml, sl, mh, sh, x, t, m);
+    double f = 0;
+    for (int64_t i = 0; i < n3; i++) f += m[i];
+    *mfg = f;
+    free(lr), free(hr);
+    return 0;
+}
+/* the prefetch queue: nw workers fill a ring of ns slots (x, t, m, the foreground count), the step takes them in turn */
+typedef struct {
+    float *x, *t, *m;
+    double mfg;
+    int full, err;
+} ssr_slot;
+typedef struct {
+    const ssr_src *S;
+    ssr_slot *sl;
+    int ns, nw, head, tail, stop;   /* (head: the next slot the step takes; tail: the next a worker claims) */
+    uint64_t seed;
+    pthread_t *th;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} ssr_q;
+typedef struct {
+    ssr_q *q;
+    int id;
+} ssr_warg;
+static void *ssr_worker(void *a)
+{
+    ssr_q *q = ((ssr_warg *)a)->q;
+    uint64_t s = q->seed ^ (0x9e3779b97f4a7c15ull * (uint64_t)(((ssr_warg *)a)->id + 1));
+    free(a);
+    for (;;) {
+        pthread_mutex_lock(&q->mu);
+        while (!q->stop && q->tail - q->head >= q->ns) pthread_cond_wait(&q->cv, &q->mu);
+        if (q->stop) return pthread_mutex_unlock(&q->mu), nullptr;
+        ssr_slot *e = &q->sl[q->tail++ % q->ns];
+        pthread_mutex_unlock(&q->mu);
+        const int err = ssr_sample(q->S, &s, e->x, e->t, e->m, &e->mfg);
+        pthread_mutex_lock(&q->mu);
+        e->err = err, e->full = 1;
+        pthread_cond_broadcast(&q->cv);
+        pthread_mutex_unlock(&q->mu);
+    }
+}
+static void ssr_qstart(ssr_q *q, const ssr_src *S, int nw, int ns, uint64_t seed)
+{
+    const int64_t c3 = S->c * S->c * S->c, n3 = c3 * S->R * S->R * S->R;
+    q->S = S, q->nw = nw, q->ns = ns, q->seed = seed, q->sl = calloc((size_t)ns, sizeof *q->sl), q->th = malloc(sizeof *q->th * (size_t)nw);
+    for (int i = 0; i < ns; i++)
+        q->sl[i].x = malloc((size_t)c3 * sizeof(float)), q->sl[i].t = malloc((size_t)n3 * sizeof(float)), q->sl[i].m = malloc((size_t)n3 * sizeof(float));
+    pthread_mutex_init(&q->mu, nullptr), pthread_cond_init(&q->cv, nullptr);
+    for (int i = 0; i < nw; i++) {
+        ssr_warg *a = malloc(sizeof *a);
+        a->q = q, a->id = i;
+        pthread_create(&q->th[i], nullptr, ssr_worker, a);
+    }
+}
+static int ssr_pop(ssr_q *q, float *x, float *t, float *m, double *mfg)
+{
+    const int64_t c3 = q->S->c * q->S->c * q->S->c, n3 = c3 * q->S->R * q->S->R * q->S->R;
+    pthread_mutex_lock(&q->mu);
+    ssr_slot *e = &q->sl[q->head % q->ns];
+    while (!e->full) pthread_cond_wait(&q->cv, &q->mu);
+    pthread_mutex_unlock(&q->mu);
+    const int err = e->err;
+    if (!err) memcpy(x, e->x, (size_t)c3 * sizeof *x), memcpy(t, e->t, (size_t)n3 * sizeof *t), memcpy(m, e->m, (size_t)n3 * sizeof *m), *mfg = e->mfg;
+    pthread_mutex_lock(&q->mu);
+    e->full = 0, q->head++;
+    pthread_cond_broadcast(&q->cv);
+    pthread_mutex_unlock(&q->mu);
+    return err;
+}
+static void ssr_qstop(ssr_q *q)
+{
+    if (!q->th) return;
+    pthread_mutex_lock(&q->mu);
+    q->stop = 1;
+    pthread_cond_broadcast(&q->cv);
+    pthread_mutex_unlock(&q->mu);
+    for (int i = 0; i < q->nw; i++) pthread_join(q->th[i], nullptr);   /* (a worker inside ssr_sample finishes its sample first) */
+    for (int i = 0; i < q->ns; i++) free(q->sl[i].x), free(q->sl[i].t), free(q->sl[i].m);
+    free(q->sl), free(q->th), q->th = nullptr;
+}
 static int ssr_train(int argc, char **argv)
 {
     if (argc < 4) return fprintf(stderr, "usage: SSR_SCALE=4 %s train INDEX OUTDIR [steps=20000]\n", argv[0]), 2;
@@ -667,7 +771,11 @@ static int ssr_train(int argc, char **argv)
            SC.base, ntr, nheld, B, (long long)c, (long long)n, lr0, steps, (double)NP.count / 1e6);
     fflush(stdout);
     uint64_t s = getenv("SSR_SEED") ? strtoull(getenv("SSR_SEED"), nullptr, 10) : 0x5eed5eedull;
-    static const int PERM[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+    /* SSR_WORKERS (6) threads make the samples ahead of the step (0: the step's own thread makes them, the one fixed order) */
+    const int nw = getenv("SSR_WORKERS") ? atoi(getenv("SSR_WORKERS")) : 6;
+    ssr_src SS = {P, tr, ntr, R, C, c};
+    ssr_q Q = {0};
+    if (nw > 0) ssr_qstart(&Q, &SS, nw, 2 * nw + B, s);
     double tl = 0, t0 = now(), tio = 0;
     int nl = 0, nrep = 0;
     char path[800];
@@ -675,18 +783,10 @@ static int ssr_train(int argc, char **argv)
         const double ti = now();
         double mfg = 0;
         for (int b = 0; b < B; b++) {
-            uint8_t *lr = nullptr, *hr = nullptr;
-            for (int tries = 0; !hr; tries++) {
-                if (tries == 20) return fprintf(stderr, "scrollsr train: 20 unreadable pairs in a row\n"), 1;
-                const ssr_pair *q = &P[tr[rng(&s) % (uint64_t)ntr]];
-                free(lr), lr = ssr_zread(q->dir, "lr.u8.zst", C * C * C), hr = lr ? ssr_zread(q->dir, "hr.u8.zst", R * C * R * C * R * C) : nullptr;
-            }
-            double ml, sl, mh, sh;
-            ssr_stats(lr, C * C * C, &ml, &sl), ssr_stats(hr, R * C * R * C * R * C, &mh, &sh);
-            const int64_t o3[3] = {(int64_t)(rng(&s) % (uint64_t)(C - c + 1)), (int64_t)(rng(&s) % (uint64_t)(C - c + 1)), (int64_t)(rng(&s) % (uint64_t)(C - c + 1))};
-            ssr_crop(lr, hr, C, R, o3, c, PERM[rng(&s) % 6], (int)(rng(&s) & 7), ml, sl, mh, sh, x + b * c3, t + b * n3, m + b * n3);
-            for (int64_t i = 0; i < n3; i++) mfg += m[b * n3 + i];
-            free(lr), free(hr);
+            double f1;
+            if (nw ? ssr_pop(&Q, x + b * c3, t + b * n3, m + b * n3, &f1) : ssr_sample(&SS, &s, x + b * c3, t + b * n3, m + b * n3, &f1))
+                return fprintf(stderr, "scrollsr train: 20 unreadable pairs in a row\n"), ssr_qstop(&Q), 1;
+            mfg += f1;
         }
         const double sc = (double)(B * n3) / fmax(mfg, 1);   /* (the mask scaled: the loss is the foreground's mean) */
         for (int64_t i = 0; i < B * n3; i++) m[i] = (float)(m[i] * sc);
@@ -713,7 +813,7 @@ static int ssr_train(int argc, char **argv)
         }
         if ((it + 1) % sv == 0 || it + 1 == steps) {
             snprintf(path, sizeof path, it + 1 == steps ? "%s/last.nwc" : "%s/ckpt-%d.nwc", argv[3], it + 1);
-            if (nt_save_opt(path, &o)) return fprintf(stderr, "scrollsr train: cannot save %s\n", path), 1;
+            if (nt_save_opt(path, &o)) return fprintf(stderr, "scrollsr train: cannot save %s\n", path), ssr_qstop(&Q), 1;
         }
         if (nheld && ((it + 1) % ev == 0 || it + 1 == steps)) {
             printf("eval at step %d:\n", it + 1);
@@ -721,6 +821,7 @@ static int ssr_train(int argc, char **argv)
             t0 = now();
         }
     }
+    ssr_qstop(&Q);
     nt_opt_free(&o);
     free(P), free(tr);
     nt_free_all();
