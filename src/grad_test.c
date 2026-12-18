@@ -508,6 +508,69 @@ static int test_dg_store(void)
 }
 NWC_TEST_F(dg_store, NWC_T_QUICK | NWC_T_PLAIN);
 
+/* NWC_SLAB_GSTORE=fp8|mx4 (grad.c slab_gstore): h upsampled per z-slab (mega2's dec0_slab: a slice of h's planes each, up2,
+   a conv), each slab's gradient of h stored in the format before the slabs' are summed - against f32, h's gradient within the
+   format's rounding, the weights' unchanged; a slice of a view (up2's shifts) not stored */
+static int count_pq(const nt_node *t, const nt_node **seen, int *ns, int d)   /* (stored nodes a pad reads, below t) */
+{
+    if (d > 40) return 0;
+    for (int i = 0; i < *ns; i++)
+        if (seen[i] == t) return 0;
+    if (*ns < 64) seen[(*ns)++] = t;
+    int n = t->op == OP_PAD && t->in[0]->op == OP_QUANT;
+    for (int k = 0; k < t->nin; k++) n += count_pq(t->in[k], seen, ns, d + 1);
+    return n;
+}
+static int test_slab_gstore(void)
+{
+    const int64_t hs[5] = {1, 32, 4, 4, 4}, ws[5] = {8, 32, 3, 3, 3}, nh = 32 * 64, nw = 8 * 32 * 27;
+    float *h = malloc(sizeof *h * nh), *w = malloc(sizeof *w * nw), *g[3][2];
+    for (int64_t i = 0; i < nh; i++) h[i] = (float)((i * 37 % 23) - 11) / 8;
+    for (int64_t i = 0; i < nw; i++) w[i] = (float)((i * 13 % 17) - 8) / 32;
+    static const char *const fm[3] = {"0", "fp8", "mx4"};
+    const int64_t gn[2] = {nh, nw};
+    int nq[3] = {0}, bad = 0;
+    setenv("NWC_DG_MIN", "1", 1);
+    for (int pass = 0; pass < 3; pass++) {
+        setenv("NWC_SLAB_GSTORE", fm[pass], 1);
+        for (int k = 0; k < 2; k++) g[pass][k] = malloc(sizeof(float) * (size_t)gn[k]);
+        nt W = nt_param("w", 5, ws);
+        nt_param_set(W, w);
+        nt_step_begin();
+        nt H = nt_input(NT_F32, 5, hs, h), A = nt_silu(H), gr[2], loss = nullptr;   /* (a computed tensor sliced: not an input) */
+        for (int a = 0; a < 4; a += 2) {   /* (two slabs of 2 coarse planes, 4 fine) */
+            nt s = nt_slice(A, (int64_t[]){0, 0, a, 0, 0}, (int64_t[]){1, 32, a + 2, 4, 4});
+            nt o = nt_conv(nt_upsample_linear(s, (int64_t[]){4, 8, 8}, 0), W, (int[]){1, 1, 1}, (int[]){1, 1, 1}, nullptr, 1);
+            nt l = nt_sum_all(nt_square(o));
+            loss = loss ? nt_add(loss, l) : l;
+        }
+        nt_grad(loss, 2, (nt[]){H, W}, gr);
+        const nt_node *seen[64];
+        int ns = 0;
+        nq[pass] = count_pq(gr[0], seen, &ns, 0);
+        for (int k = 0; k < 2; k++) nt_out(gr[k], g[pass][k]);
+        nt_step_end();
+        nt_free_all();
+    }
+    unsetenv("NWC_SLAB_GSTORE"), unsetenv("NWC_DG_MIN");
+    for (int pass = 1; pass < 3; pass++) {
+        double e[2] = {0};
+        for (int k = 0; k < 2; k++) {
+            double m = 0, d = 0;
+            for (int64_t i = 0; i < gn[k]; i++) m = fmax(m, fabs((double)g[0][k][i])), d = fmax(d, fabs((double)g[pass][k][i] - g[0][k][i]));
+            e[k] = d / (m + 1e-30);
+        }
+        const double tol = pass == 1 ? 0.07 : 0.5;
+        printf("  %s: %d slab gradients stored (f32 %d); max error / max |g|: h %.3g, w %.3g\n", fm[pass], nq[pass], nq[0], e[0], e[1]);
+        bad |= !(e[0] < tol) || !(e[1] < 1e-6) || !(e[0] > 0) || nq[pass] != 2;
+    }
+    bad |= nq[0] != 0;
+    for (int p = 0; p < 3; p++) free(g[p][0]), free(g[p][1]);
+    free(h), free(w);
+    return bad;
+}
+NWC_TEST_F(slab_gstore, NWC_T_QUICK | NWC_T_PLAIN);
+
 /* NWC_STAGE_PART=1 (grad.c stage_part) under NWC_ACT=mx4: mega2's decoder join, concat(up2(h), silu(skip)) of stored tensors
    into a 3^3 conv, stored by part (the 32-channel upsample alone) against the whole concat stored - the same output and data
    gradients bit for bit (a stored part rounded again in the staging is itself), the weights' gradient within mx4's rounding (it
