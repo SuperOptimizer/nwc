@@ -1535,39 +1535,6 @@ static int64_t chred_lin(const kern *k, int ix, int *inv)
     *inv = S == 0;
     return S;
 }
-/* a channel reduction whose big operands come in both layouts (a norm's gradient sums: its recomputed e4m3 activation
-   channels-last, the bf16 gradient row-major): a block all the channels still, a thread CR consecutive positions a trip, so a
-   row-major operand's thread reads CR adjacent elements (a sector) and a channels-last one's warp a position's channels. Each
-   big load (a quarter of the largest or more) channels-last (+1 along the output's channel) or row-major (+1 along the
-   positions) with no rperm, one at least channels-last. Was a block a channel: the channels-last operand a byte a 32-byte
-   sector, 2.6-3.7x the floor (mega ft's instance-norm backward sums at 192^3). NWC_CHRED_RUN=0: not */
-enum { CR = 16 };
-static int chred_run(const jprog *p, const kern *k, int ov)
-{
-    const char *e = getenv("NWC_CHRED_RUN");
-    if ((e && !atoi(e)) || k->rperm || k->nxo > 7) return 0;
-    const int64_t NS = prod(k->red, 0, k->nred), T = prod(k->shape, 0, k->rank);
-    if (NS % CR || T > 64) return 0;
-    int ls[64], nl = 0, ncl = 0;
-    loads_of(k, k->root, ls, &nl, 64, 0);
-    for (int r = 0; r < k->nxo; r++) loads_of(k, k->xr[r], ls, &nl, 64, 0);
-    int64_t big = 0;
-    for (int i = 0; i < nl; i++) big = p->slot[k->p.x[ls[i]].a].numel > big ? p->slot[k->p.x[ls[i]].a].numel : big;
-    for (int i = 0; i < nl; i++) {
-        const xn *x = &k->p.x[ls[i]];
-        if (p->slot[x->a].numel * 4 < big) continue;
-        int64_t v[2 * NT_MAXDIM + 4] = {0};
-        const int64_t i0 = nwc_ieval(&k->p, x->b, v);
-        v[ov] = 1;
-        const int64_t dc = nwc_ieval(&k->p, x->b, v) - i0;
-        v[ov] = 0;
-        chred_vars(k, 1, v);
-        const int64_t ds = nwc_ieval(&k->p, x->b, v) - i0;
-        if (dc == 1) ncl++;
-        else if (ds != 1) return 0;
-    }
-    return ncl ? 2 : 0;
-}
 int nwc_cu_chred(const jprog *p, const kern *k)
 {
     static int off = -1;
@@ -1585,8 +1552,7 @@ int nwc_cu_chred(const jprog *p, const kern *k)
     const int ix = k->p.x[l].b;
     const int64_t i0 = nwc_ieval(&k->p, ix, v);
     v[ov] = 1;
-    if (nwc_ieval(&k->p, ix, v) - i0 == F) return 1;   /* (rperm: an output F channels, its group's, lower.c red_perm) */
-    return chred_run(p, k, ov);
+    return nwc_ieval(&k->p, ix, v) - i0 == F;   /* (rperm: an output F channels, its group's, lower.c red_perm) */
 }
 
 /* a block reduction over few outputs and a long domain splits each output over S blocks that add their partial sums
@@ -1860,16 +1826,12 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             }
         }
         /* (4 positions a trip, each in its own scope, in order: their loads in flight together; the same sums as one at a time) */
-        const int run = nwc_cu_chred(p, k) == 2;
-        if (run) sb(b, "        const int64_t st = (int64_t)J * gridDim.x * %d, se = %s;\n        int64_t s0 = ((int64_t)blockIdx.x * J + j) * %d;\n", CR, num('l', R / F), CR);
-        else sb(b, "        const int64_t st = (int64_t)J * gridDim.x, se = %s;\n        int64_t s0 = (int64_t)blockIdx.x * J + j;\n", num('l', R / F));
-        for (int pass = 0; pass < 2 - run; pass++) {
-            const int U = run ? CR : pass ? 1 : 4;
-            if (run) sb(b, "        for (; s0 < se; s0 += st) {\n");
-            else sb(b, "        for (; s0 + %d * st < se; s0 += %d * st) {\n", U - 1, U);
+        sb(b, "        const int64_t st = (int64_t)J * gridDim.x, se = %s;\n        int64_t s0 = (int64_t)blockIdx.x * J + j;\n", num('l', R / F));
+        for (int pass = 0; pass < 2; pass++) {
+            const int U = pass ? 1 : 4;
+            sb(b, "        for (; s0 + %d * st < se; s0 += %d * st) {\n", U - 1, U);
             for (int u = 0; u < U; u++) {
-                if (run) sb(b, "          {\n            const int64_t s = s0 + %d, q = s * G + f;\n", u);
-                else sb(b, "          {\n            const int64_t s = s0 + %d * st, q = s * G + f;\n", u);
+                sb(b, "          {\n            const int64_t s = s0 + %d * st, q = s * G + f;\n", u);
                 if (k->rperm) sb(b, "            const int64_t qp = (int64_t)%s * %s + (int64_t)%s;\n", umod("(unsigned)q", k->rperm), num('l', k->red[0] / k->rperm),
                                  udiv("(unsigned)q", k->rperm));   /* (lower.c red_perm) */
                 unravel_vars(b, k, k->rank, k->rank + k->nred, k->red, k->rperm ? "qp" : "q", 12);
