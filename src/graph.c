@@ -673,6 +673,18 @@ nt nt_act_store(nt y)
     if (q != x && q->op == OP_QUANT && q->a[4] == psite && psite > 0) psite--, q->a[4] = -++plate;
     return q == x ? y : nt_reshape(nt_transpose(nt_reshape(q, 2, (int64_t[]){C, M}), 0, 1), R, y->shape);
 }
+/* (the row-major order viewed [1][32][M], its 32 consecutive elements a stored block along the channels: the cl layout's element
+   (c, m) at m 32 + c, the order itself - views either side, read through by the store and its readers) */
+nt nt_store_rows(nt y, int fmt, uint64_t seed)
+{
+    const int R = y->rank;
+    if (fmt < 0 || R < 1 || y->shape[R - 1] % 32 || y->dt != NT_F32 || nwc_is_stored(y)) return y;
+    const int64_t M = nwc_numel(y) / 32;
+    nt x = nt_reshape(nt_transpose(nt_reshape(y, 2, (int64_t[]){M, 32}), 0, 1), 3, (int64_t[]){1, 32, M});
+    nt q = nwc_quant_store(x, fmt, seed);
+    q->a[3] = 0;
+    return nt_reshape(nt_transpose(nt_reshape(q, 2, (int64_t[]){32, M}), 0, 1), R, y->shape);
+}
 /* x computed elementwise and through movement ops from stored tensors (at least one of role grad), nothing else of a
    comparable size (small operands: statistics, parameters); budget bounds the walk */
 static int fed_walk(const nt_node *t, int64_t big, int grad, int *seen, int *budget)

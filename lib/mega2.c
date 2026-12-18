@@ -159,6 +159,17 @@ static nt proj0(const m2p *p, nt h)
    one coarse plane beyond (exact). The GroupNorms are slab-local (statistics over the planes each slab computes: a whole-window
    norm would be a barrier for every slab; ufsm's --l0-norm slab measured no loss from it) - a change of the network, so off by
    default. y and o's level-0 features are the slabs' outputs concatenated along z */
+/* MEGA2_HEAD_STORE=fp8|mx4|bf16: each slab's head output (8 channels at full resolution, held from the forward to the loss's
+   backward: at P512 slab 64 2.1 GB bf16 at the forward's peak) stored in the format, a scale per 32 consecutive voxels
+   (nt_store_rows); the loss reads the rounded value. A precision mode, off by default */
+static nt head_store(nt y)
+{
+    const char *e = getenv("MEGA2_HEAD_STORE");
+    if (!e || !*e || !strcmp(e, "0")) return y;
+    const int f = !strcmp(e, "fp8") ? NT_FMT_MX8 : !strcmp(e, "mx4") ? NT_FMT_MX4 : !strcmp(e, "bf16") ? NT_FMT_BF16 : -1;
+    if (f < 0) fprintf(stderr, "MEGA2_HEAD_STORE=%s: fp8, mx4 or bf16\n", e), exit(1);
+    return nt_store_rows(y, f, 0);
+}
 static nt dec0_slab(const m2p *p, nt h, nt sk0, const nt *sks, nt_mega2_out *o)   /* (sks: slab k's skip planes [za, zb), or null: sk0's) */
 {
     const nt_mega2_cfg *c = p->c;
@@ -185,7 +196,7 @@ static nt dec0_slab(const m2p *p, nt h, nt sk0, const nt *sks, nt_mega2_out *o) 
                           : nt_concat(2, (nt[]){zpad(u, a1 == 0, b1 == D), zpad(sk, a1 == 0, b1 == D)}, 1);   /* (padded by part: stage_part stores the up part alone) */
         nt y1 = zpad(cbs_apply(p, &q1, x, 1, (int[]){0, 1, 1}), a == 0, b == D);
         fs[ns] = cbs_apply(p, &q2, y1, 1, (int[]){0, 1, 1});
-        ys[ns] = nt_add(nt_conv(fs[ns], hw, nullptr, (int[]){0, 0, 0}, nullptr, 1), chan(hb, 5));
+        ys[ns] = head_store(nt_add(nt_conv(fs[ns], hw, nullptr, (int[]){0, 0, 0}, nullptr, 1), chan(hb, 5)));
         ns++;
     }
     if (o) o->lv[0] = o->f0 = nt_concat(ns, fs, 2);
