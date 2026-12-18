@@ -3633,7 +3633,11 @@ static void gemm_mxst_regs(sbuf *b, const kern *k, int i, int h, int bb)
     for (int jj = 0; jj < 8; jj++) {
         sb(b, "        {\n            const int64_t v2 = c0 + %d + t;\n            float zv = 0.0f;\n", 4 * jj);
         sb(b, "            if (v1 < %lldll && v2 < %lldll) {\n", M, H);
+        static int efa = -1;   /* (NWC_GEMM_EFAST=1: the pair's exp and sigmoid in fast math, __expf / __fdividef: a numerics change) */
+        if (efa < 0) efa = getenv("NWC_GEMM_EFAST") && !strcmp(getenv("NWC_GEMM_EFAST"), "1");
+        fast_on = efa;
         char *ot = gpair_text(k, k->oex, 16);
+        fast_on = 0;
         if (eab & 1) sb(b, "                const float ev = d%d_%d_%d, ev2 = d%d_%d_%d;\n                zv = ev * ev2;\n            }\n", i, bb * 8 + jj, 2 * h, i, bb * 8 + jj, 2 * h + 1);
         else sb(b, "                const float ev = d%d_%d_%d, ev2 = d%d_%d_%d;\n%s                zv = t%d;\n            }\n", i, bb * 8 + jj, 2 * h, i, bb * 8 + jj, 2 * h + 1, ot, k->oex);
         free(ot);
