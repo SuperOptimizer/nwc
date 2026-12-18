@@ -99,6 +99,12 @@ static int64_t psite;   /* NWC_PREC=search: the precision sites of the step so f
    others keep the numbers they have without it: a set of "#i" lines from a site dump made without the knob still names the
    same sites with it (a7da's job 535: the attention's "#i 44444" lines landed on conv activations and weights, +1 %) */
 static int64_t plate;
+/* a stored node made outside nwc_act_quant (grad.c stage_part's part of a concat) a precision site of its own, numbered with the
+   late ones so every other site keeps its number */
+void nwc_site_late(nt_node *t)
+{
+    if (nwc_prec_on()) t->a[4] = -++plate;
+}
 static nt staged_late(nt x)
 {
     nt t = nwc_act_staged(x, 0);

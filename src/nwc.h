@@ -167,6 +167,7 @@ int nwc_prec_on(void);
 int nwc_prec_auto(void);
 uint64_t nwc_dev_key(void);   /* the GPU's class: its name and SM count hashed (the tuner's shipped picks, the precision table) */
 int nwc_wg_mx_ok(const nt_node *wgrad);
+void nwc_site_late(nt_node *t);   /* graph.c: t a late precision site (NWC_PREC on) */
 int64_t nwc_psite_last(void);   /* graph.c: the step's last precision site number */
 void nwc_mm_tag(int64_t site, int role, int64_t parent);   /* a GEMM site's role (1 data gradient, 2 weight gradient) and forward site */
 int nwc_mm_role(int64_t site, int64_t *parent);            /* (0 forward / untagged) */

@@ -167,6 +167,7 @@ static int stage_part(nt_node *x)
         if (nwc_stage_reads(q->in[0]) <= 2) continue;
         nt_node *st = nwc_quant_store(q->in[0], (int)x->a[0], (uint64_t)x->a[2]);
         st->a[3] = 0, st->b[0] = QPART, st->gneed = q->in[0]->gneed;   /* (cleared by nt_grad's end) */
+        if (x->a[4]) nwc_site_late(st);   /* (its format the precision choice's: an act site of its own) */
         q->in[0] = st;
     }
     return nwc_stage_reads(x->in[0]) <= 8;
