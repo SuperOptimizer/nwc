@@ -428,7 +428,8 @@ static int ssr_upscale(int argc, char **argv)
    scrollsr eval INDEX [held|train] [max=400]: per kind (deg, real), the mean PSNR of the net (SSR_CKPT / NET_PT) and of trilinear
    upsampling on SSR_EVALCROP^3 (48) input crops at each pair's centre, both matched to the target's foreground mean and std,
    scored on the target's foreground with a border of R voxels left out; and on its sheet edges (the voxels of the top 20% of the
-   target's gradient magnitude). */
+   target's gradient magnitude). SSR_TWICE=1 with a 2x net (scale 2: r7_clean) on 4x pairs: the net applied twice, its 2x
+   output fed back as it is (mega2's G2 baseline "2x scrollsr^2"). */
 typedef struct { char dir[600]; int held, real; } ssr_pair;
 static int ssr_index(const char *path, ssr_pair **out)
 {
@@ -564,9 +565,10 @@ static void ssr_psnr(const float *p, const float *t, const float *m, int64_t n, 
 }
 static int ssr_eval_run(const ssr_pair *P, int np, int held, int max)
 {
-    const int R = SC.scale;
+    const int tw = SC.scale == 2 && getenv("SSR_TWICE") && atoi(getenv("SSR_TWICE")), R = tw ? 4 : SC.scale;   /* (2x net twice on 4x pairs) */
     const int64_t C = 64, c = getenv("SSR_EVALCROP") ? atoll(getenv("SSR_EVALCROP")) : 48, n = R * c;
     float *x = nt_host_alloc((size_t)(c * c * c) * sizeof *x), *y = nt_host_alloc((size_t)(n * n * n) * sizeof *y);
+    float *y1 = tw ? nt_host_alloc((size_t)(8 * c * c * c) * sizeof *y1) : nullptr;
     float *t = malloc((size_t)(n * n * n) * sizeof *t), *m = malloc((size_t)(n * n * n) * sizeof *m), *tr = malloc((size_t)(n * n * n) * sizeof *tr);
     double acc[2][4] = {{0}};
     int cnt[2] = {0}, seen = 0;
@@ -580,8 +582,14 @@ static int ssr_eval_run(const ssr_pair *P, int np, int held, int max)
         ssr_crop(lr, hr, C, R, o, c, (const int[]){0, 1, 2}, 0, ml, sl, mh, sh, x, t, m);
         nt_step_begin();
         NP.k = 0;
-        nt_out(net_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, c, c, c}, x), 0), y);
+        nt_out(net_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, c, c, c}, x), 0), tw ? y1 : y);
         nt_step_end();
+        if (tw) {   /* (the 2x output is in the input's z-scored units, as upscale gives it back: fed in as it is) */
+            nt_step_begin();
+            NP.k = 0;
+            nt_out(net_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, 2 * c, 2 * c, 2 * c}, y1), 0), y);
+            nt_step_end();
+        }
         ssr_tri(x, c, R, tr);
         double a, e, ta, te;
         ssr_psnr(y, t, m, n, R, sh, &a, &e), ssr_psnr(tr, t, m, n, R, sh, &ta, &te);
@@ -591,11 +599,12 @@ static int ssr_eval_run(const ssr_pair *P, int np, int held, int max)
     }
     for (int k = 0; k < 2; k++)
         if (cnt[k])
-            printf("scrollsr eval %s %s: %d pairs: PSNR net %.2f trilinear %.2f (%+.2f dB); edges net %.2f trilinear %.2f (%+.2f dB)\n",
-                   held ? "held" : "train", k ? "real" : "deg", cnt[k], acc[k][0] / cnt[k], acc[k][2] / cnt[k], (acc[k][0] - acc[k][2]) / cnt[k],
-                   acc[k][1] / cnt[k], acc[k][3] / cnt[k], (acc[k][1] - acc[k][3]) / cnt[k]);
+            printf("scrollsr eval %s %s: %d pairs: PSNR %s %.2f trilinear %.2f (%+.2f dB); edges %s %.2f trilinear %.2f (%+.2f dB)\n",
+                   held ? "held" : "train", k ? "real" : "deg", cnt[k], tw ? "2x^2" : "net", acc[k][0] / cnt[k], acc[k][2] / cnt[k],
+                   (acc[k][0] - acc[k][2]) / cnt[k], tw ? "2x^2" : "net", acc[k][1] / cnt[k], acc[k][3] / cnt[k], (acc[k][1] - acc[k][3]) / cnt[k]);
     fflush(stdout);
     nt_host_free(x), nt_host_free(y), free(t), free(m), free(tr);
+    if (y1) nt_host_free(y1);
     return cnt[0] + cnt[1] ? 0 : -1;
 }
 static int ssr_eval(int argc, char **argv)
