@@ -11,9 +11,26 @@ void nt_mega2_defaults(nt_mega2_cfg *c)
     static const int w[6] = {16, 32, 64, 96, 128, 384};
     c->levels = 6, c->blocks = 4, c->heads = 8, c->out = 8, c->mlp = 1024, c->rope_base = 10000;
     memcpy(c->w, w, sizeof w);
+    const char *e = getenv("MEGA2_WIDTHS");
+    if (e && *e) {
+        int n = 0;
+        for (char *q = (char *)e; *q && n < 8; n++) {
+            c->w[n] = (int)strtol(q, &q, 10);
+            if (*q == ',') q++;
+            else break;
+        }
+        if (n < 8 && c->w[n]) n++;
+        c->levels = n;
+    }
+    if (getenv("MEGA2_HEADS")) c->heads = atoi(getenv("MEGA2_HEADS"));
+    c->ws = getenv("MEGA2_WS") && atoi(getenv("MEGA2_WS"));
+    c->cscale = getenv("MEGA2_CSCALE") && atoi(getenv("MEGA2_CSCALE"));
+    c->pact = getenv("MEGA2_PACT") && atoi(getenv("MEGA2_PACT"));
+    c->prenorm = getenv("MEGA2_PRENORM") && atoi(getenv("MEGA2_PRENORM"));
+    c->clip = getenv("MEGA2_CLIP") ? atof(getenv("MEGA2_CLIP")) : 0;
 }
 
-typedef struct { nt_mega2_par par; void *ctx; } m2p;
+typedef struct { nt_mega2_par par; void *ctx; const nt_mega2_cfg *c; } m2p;
 static nt P(const m2p *p, int rank, const int64_t *sh, int init, double a, const char *fmt, ...)
 {
     char n[96];
@@ -36,8 +53,28 @@ static nt cbs(const m2p *p, nt x, int64_t co, int s, const char *pre, int l, int
     nt w = P(p, 5, (int64_t[]){co, ci, 3, 3, 3}, NT_M2_HE, (double)(ci * 27), "%s.%d.c%d.w", pre, l, k);
     nt b = P(p, 1, (int64_t[]){co}, NT_M2_ZERO, 0, "%s.%d.c%d.b", pre, l, k);
     nt g = P(p, 1, (int64_t[]){co}, NT_M2_ONE, 0, "%s.%d.n%d.g", pre, l, k), be = P(p, 1, (int64_t[]){co}, NT_M2_ZERO, 0, "%s.%d.n%d.b", pre, l, k);
+    const nt_mega2_cfg *c = p->c;
+    if (c->ws) {   /* (weight standardisation: per output channel over its fan-in) */
+        const unsigned fan = 2u | 4u | 8u | 16u;
+        nt d = nt_sub(w, nt_mean(w, fan, 1));
+        w = nt_mul(d, nt_rsqrt(nt_adds(nt_mean(nt_square(d), fan, 1), 1e-5)));
+    }
     nt y = nt_add(nt_conv(x, w, (int[]){s, s, s}, (int[]){1, 1, 1}, nullptr, 1), chan(b, 5));
-    return nt_silu(nt_group_norm(y, co < 8 ? (int)co : 8, g, be, 1e-5));
+    y = nt_silu(nt_group_norm(y, co < 8 ? (int)co : 8, g, be, 1e-5));
+    if (c->pact) {
+        nt a = P(p, 1, (int64_t[]){1}, NT_M2_ONE, 0, "%s.%d.a%d", pre, l, k);
+        y = nt_min(y, nt_muls(chan(a, 5), c->clip > 0 ? c->clip : 6.0));
+    } else if (c->clip > 0) y = nt_clamp(y, -1.0, c->clip);
+    if (c->cscale) y = nt_mul(y, chan(P(p, 1, (int64_t[]){co}, NT_M2_ONE, 0, "%s.%d.s%d", pre, l, k), 5));
+    return y;
+}
+static nt gn(const m2p *p, nt x, const char *fmt, int l)
+{
+    const int64_t C = nt_dim(x, 1);
+    char gname[64], bname[64];
+    snprintf(gname, sizeof gname, fmt, l, 'g'), snprintf(bname, sizeof bname, fmt, l, 'b');
+    nt g = P(p, 1, (int64_t[]){C}, NT_M2_ONE, 0, "%s", gname), b = P(p, 1, (int64_t[]){C}, NT_M2_ZERO, 0, "%s", bname);
+    return nt_group_norm(x, C < 8 ? (int)C : 8, g, b, 1e-5);
 }
 static const float *grid(int64_t D, int64_t H, int64_t W)   /* (kept per grid: a few sizes in a process) */
 {
@@ -52,7 +89,7 @@ static const float *grid(int64_t D, int64_t H, int64_t W)   /* (kept per grid: a
 }
 nt nt_mega2_forward(const nt_mega2_cfg *c, nt x, nt_mega2_out *o, nt_mega2_par par, void *ctx)
 {
-    const m2p p = {par, ctx};
+    const m2p p = {par, ctx, c};
     const int L = c->levels;
     nt skip[8], h = x;
     for (int l = 0; l < L; l++) {
@@ -81,7 +118,9 @@ nt nt_mega2_forward(const nt_mega2_cfg *c, nt x, nt_mega2_out *o, nt_mega2_par p
     for (int l = L - 2; l >= 0; l--) {
         int64_t sz[3];
         for (int d = 0; d < 3; d++) sz[d] = nt_dim(skip[l], 2 + d);
-        h = nt_concat(2, (nt[]){nt_upsample_linear(h, sz, 0), skip[l]}, 1);
+        nt u = nt_upsample_linear(h, sz, 0), sk = skip[l];
+        if (c->prenorm) u = gn(&p, u, "dec.%d.nu.%c", l), sk = gn(&p, sk, "dec.%d.ns.%c", l);
+        h = nt_concat(2, (nt[]){u, sk}, 1);
         h = cbs(&p, h, c->w[l], 1, "dec", l, 1);
         h = cbs(&p, h, c->w[l], 1, "dec", l, 2);
         if (o) o->lv[l] = h;

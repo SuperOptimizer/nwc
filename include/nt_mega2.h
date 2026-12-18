@@ -13,10 +13,19 @@
 
 enum { NT_M2_ZERO, NT_M2_ONE, NT_M2_HE, NT_M2_NORMAL };   /* init: a = fan-in (HE) or std (NORMAL) */
 typedef nt (*nt_mega2_par)(void *ctx, const char *name, int rank, const int64_t *shape, int init, double a);
+/* low-precision knobs (all off by default: the parameters and the graph as before), each also from the environment
+   (nt_mega2_defaults): MEGA2_WIDTHS=16,32,..: the levels' widths (their count the levels; the last's width / MEGA2_HEADS a multiple of 6: RoPE); MEGA2_WS=1: weight standardisation of
+   every conv3 (each output channel's weights to mean 0, variance 1 over its fan-in; not the head); MEGA2_CSCALE=1: a learned
+   per-channel scale after each conv3's SiLU, the tensor the next conv reads (pre.L.s<k> [C], init 1: channel magnitudes even
+   within an MX block); MEGA2_CLIP=a: SiLU clipped above at a; MEGA2_PACT=1: that bound learned (pre.L.a<k> [1], init 1, times a, 6 if
+   unset); MEGA2_PRENORM=1: a GroupNorm (affine) on the upsampled path and on the skip before each decoder concat
+   (dec.L.nu.{g,b} dec.L.ns.{g,b}). The head conv stays linear */
 typedef struct {
     int levels, w[8], blocks, heads, out;
     int64_t mlp;
     double rope_base;
+    int ws, cscale, pact, prenorm;
+    double clip;
 } nt_mega2_cfg;
 typedef struct {
     nt heads;    /* [N][out][P^3] */
@@ -24,5 +33,5 @@ typedef struct {
     nt f0;       /* [N][w[0]][P^3]: level 0's decoder features before the head */
     nt lv[8];    /* the decoder's output at each level (lv[last]: the bottleneck's) */
 } nt_mega2_out;
-void nt_mega2_defaults(nt_mega2_cfg *c);   /* 6 levels 16 32 64 96 128 384, 4 blocks of 8 heads, mlp 1024, 8 outputs */
+void nt_mega2_defaults(nt_mega2_cfg *c);   /* 6 levels 16 32 64 96 128 384, 4 blocks of 8 heads, mlp 1024, 8 outputs; then MEGA2_* */
 nt nt_mega2_forward(const nt_mega2_cfg *c, nt x, nt_mega2_out *o, nt_mega2_par par, void *ctx);   /* x [N][Cin][P^3], P % 2^(levels-1) == 0 */
