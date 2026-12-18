@@ -293,11 +293,15 @@ typedef struct jprog {
     int nrep;                         /* data parallel: the replicas its all-reduces span (0: none) */
     void *dp;                         /* their state (dp.c) */
     struct jprog *next;
+    uint64_t shash;                   /* the structure's hash (nwc_graph_skey; the program-churn guard, jit.c churn) */
+    uint64_t lastrun;                 /* the run that last used it */
+    char *ishape;                     /* its inputs' shapes, for the guard's warning */
 } jprog;
 
 /* lower a step: roots[i] with kinds; slots for the leaves come out in a canonical order so the key is the program's identity */
 jprog *nwc_lower(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, const char *key, int sched);
 char *nwc_graph_key(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend);
+char *nwc_graph_skey(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend);   /* ... the structure alone, no sizes */
 void nwc_prog_free(jprog *);
 size_t nwc_slot_bytes(const jslot *);
 int nwc_slot_bw(const jslot *);       /* ST_MX*: the block */
@@ -452,7 +456,7 @@ void nwc_jit_free_node(nt_node *);
 /* input buffers: reused across steps (no page faults each step), page-locked under the GPU backend (fast uploads) */
 void *nwc_raw_alloc(size_t bytes);
 void nwc_raw_free(void *);
-typedef struct { int programs, compiles, runs; } nwc_jit_stats;
+typedef struct { int programs, compiles, runs, evicted; } nwc_jit_stats;   /* evicted: programs the churn guard freed */
 nwc_jit_stats nwc_jit_get_stats(void);
 /* NWC_JIT_TIMES=1: where the compile / tune time goes, printed at exit */
 typedef struct { double mcc, pre, tload, tgemm, tgl, tconv, tcl, srch, build, first, tgcc, tgpre, newp; long nwarm, nmcc, nccache, npre, nprek, ngemm, ngl, nconv, ncl, nrounds, nbuild, nship, nnewp; } nwc_jt_t;

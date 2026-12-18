@@ -3468,6 +3468,7 @@ static void prog_drop(jprog *p)
             } else free(p->arena);
             /* the dlopen'd library stays loaded: a kernel table may be shared by an identical later program */
             nwc_plan_free(p);
+            free(p->ishape), p->ishape = nullptr;
             nwc_prog_free(p);
 }
 
@@ -3994,6 +3995,93 @@ void nwc_ht_step_begin(void)
     htp(0);
 }
 
+/* ---- the program-churn guard: a process building program after program for one net whose inputs' shapes keep changing (a
+   sampler's box of a new size each step: mega ft2 before 1731114) or whose graph bakes in a per-step value (a constant or a random
+   seed: mega aug2's per-crop intensities) compiles each and keeps them all, each with its arena, until it runs out of memory. Past
+   NWC_CHURN programs of one structure (nwc_graph_skey: the key without sizes, constants or attributes; default 8, 0: off) it warns
+   once, with the shapes, and frees that structure's least recently run programs down to the limit. */
+static uint64_t runclock;
+static void tab_remove(jprog *p)
+{
+    size_t i = p->hash & (tabcap - 1);
+    while (tab[i] != p) i = (i + 1) & (tabcap - 1);
+    tab[i] = nullptr, tabn--;
+    for (size_t j = (i + 1) & (tabcap - 1); tab[j]; j = (j + 1) & (tabcap - 1)) {   /* (the rest of the cluster, placed again) */
+        jprog *q = tab[j];
+        tab[j] = nullptr, tabn--;
+        insert(q);
+    }
+}
+static char *shapes_of(int nr, nt_node *const *roots)
+{
+    nlist L = {0};
+    leaves(nr, roots, &L);
+    size_t cap = 64, n = 0;
+    char *b = malloc(cap);
+    if (!b) nwc_fail("out of memory");
+    b[0] = 0;
+    for (int i = 0; i < L.n; i++) {
+        const nt_node *t = L.v[i];
+        if (t->op != OP_INPUT) continue;
+        if (n + 24 * (size_t)(t->rank + 1) + 4 > cap) {
+            cap = 2 * cap + 24 * (size_t)(t->rank + 1);
+            if (!(b = realloc(b, cap))) nwc_fail("out of memory");
+        }
+        n += (size_t)sprintf(b + n, "%s[", n ? " " : "");
+        for (int d = 0; d < t->rank; d++) n += (size_t)sprintf(b + n, "%s%lld", d ? "," : "", (long long)t->shape[d]);
+        n += (size_t)sprintf(b + n, "]");
+    }
+    free(L.v);
+    return b;
+}
+static int churn_max(void)
+{
+    const char *e = getenv("NWC_CHURN");
+    const int m = e ? atoi(e) : 8;
+    return m < 0 ? 0 : m;
+}
+static void churn(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int bk)
+{
+    const int lim = churn_max();
+    if (!lim || nwc_freeze_on) return;   /* (a capture being frozen keeps every program it noted) */
+    char *sk = nwc_graph_skey(nr, roots, kinds, targets, bk);
+    p->shash = fnv(sk);
+    free(sk);
+    p->ishape = shapes_of(nr, roots);
+    int n = 0;
+    for (size_t i = 0; i < tabcap; i++) n += tab[i] && tab[i]->shash == p->shash;
+    if (n <= lim) return;
+    static uint64_t warned[64];
+    static int nwarned;
+    int seen = 0;
+    for (int i = 0; i < nwarned; i++) seen |= warned[i] == p->shash;
+    if (!seen) {
+        if (nwarned < 64) warned[nwarned++] = p->shash;
+        int same = 1;   /* (every one at the newest's input shapes: a constant, a seed or an offset changes, not a size) */
+        for (size_t i = 0; i < tabcap; i++)
+            if (tab[i] && tab[i]->shash == p->shash && tab[i]->ishape && strcmp(tab[i]->ishape, p->ishape)) same = 0;
+        fprintf(stderr, "nwc: warning: %d programs built for one net (NWC_CHURN=%d), each compiled and holding its own memory: %s. Inputs of the "
+                        "newest: %s; of the others:",
+                n, lim, same ? "the input shapes are the same, so a constant, a random seed or an offset changes from step to step (a value baked "
+                               "into the graph: pass it as an input, e.g. a rank-0 nt_input)"
+                             : "they differ in sizes (fix the shapes: a fixed box, padded or bucketed sizes)",
+                p->ishape);
+        int k = 0;
+        for (size_t i = 0; i < tabcap; i++)
+            if (tab[i] && tab[i] != p && tab[i]->shash == p->shash && k++ < 6) fprintf(stderr, " %s", tab[i]->ishape ? tab[i]->ishape : "?");
+        fprintf(stderr, "%s. The least recently run are freed past %d.\n", k > 6 ? " ..." : "", lim);
+    }
+    retire();   /* (none may be in flight when it goes) */
+    while (n > lim) {   /* (p itself is the newest: never the oldest) */
+        jprog *o = nullptr;
+        for (size_t i = 0; i < tabcap; i++)
+            if (tab[i] && tab[i] != p && tab[i]->shash == p->shash && (!o || tab[i]->lastrun < o->lastrun)) o = tab[i];
+        tab_remove(o);
+        prog_drop(o);
+        stats.evicted++, n--;
+    }
+}
+
 static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);
 void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst)
 {
@@ -4012,7 +4100,9 @@ void nwc_jit_run(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         nwc_jt.newp += nwc_wall() - jn0, nwc_jt.nnewp++;
         insert(p);
         stats.programs++;
+        churn(p, nr, roots, kinds, targets, bk);
     }
+    p->lastrun = ++runclock;
     free(key);
     htp(2);
     exec(p, nr, roots, kinds, targets, dst);
