@@ -19,12 +19,15 @@ typedef nt (*nt_mega2_par)(void *ctx, const char *name, int rank, const int64_t 
    per-channel scale after each conv3's SiLU, the tensor the next conv reads (pre.L.s<k> [C], init 1: channel magnitudes even
    within an MX block); MEGA2_CLIP=a: SiLU clipped above at a; MEGA2_PACT=1: that bound learned (pre.L.a<k> [1], init 1, times a, 6 if
    unset); MEGA2_PRENORM=1: a GroupNorm (affine) on the upsampled path and on the skip before each decoder concat
-   (dec.L.nu.{g,b} dec.L.ns.{g,b}). The head conv stays linear */
+   (dec.L.nu.{g,b} dec.L.ns.{g,b}); MEGA2_Q4=1: each conv3 block's output (levels <= MEGA2_Q4_LV, default all) through
+   an emulated MX e2m1 store of its channels (blocks of 32, 16 at 16 channels; nearest; straight-through gradient), =2 rotated
+   by a random-sign block Hadamard before and back after (the numerics of a Hadamard fp4 store, run on an 8-bit base: q3).
+   The head conv stays linear */
 typedef struct {
     int levels, w[8], blocks, heads, out;
     int64_t mlp;
     double rope_base;
-    int ws, cscale, pact, prenorm;
+    int ws, cscale, pact, prenorm, q4, q4lv;
     double clip;
 } nt_mega2_cfg;
 typedef struct {

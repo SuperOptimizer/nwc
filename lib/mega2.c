@@ -2,6 +2,8 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
+#include <stdint.h>
 #include <string.h>
 #include "nt_mega2.h"
 
@@ -27,6 +29,8 @@ void nt_mega2_defaults(nt_mega2_cfg *c)
     c->cscale = getenv("MEGA2_CSCALE") && atoi(getenv("MEGA2_CSCALE"));
     c->pact = getenv("MEGA2_PACT") && atoi(getenv("MEGA2_PACT"));
     c->prenorm = getenv("MEGA2_PRENORM") && atoi(getenv("MEGA2_PRENORM"));
+    c->q4 = getenv("MEGA2_Q4") ? atoi(getenv("MEGA2_Q4")) : 0;
+    c->q4lv = getenv("MEGA2_Q4_LV") ? atoi(getenv("MEGA2_Q4_LV")) : 8;
     c->clip = getenv("MEGA2_CLIP") ? atof(getenv("MEGA2_CLIP")) : 0;
 }
 
@@ -40,6 +44,7 @@ static nt P(const m2p *p, int rank, const int64_t *sh, int init, double a, const
     va_end(ap);
     return p->par(p->ctx, n, rank, sh, init, a);
 }
+static nt q4emu(nt x, int mode);
 static nt chan(nt v, int rank)   /* [C] -> [1][C][1..] */
 {
     int64_t s[NT_MAXDIM] = {1, nt_dim(v, 0)};
@@ -66,6 +71,7 @@ static nt cbs(const m2p *p, nt x, int64_t co, int s, const char *pre, int l, int
         y = nt_min(y, nt_muls(chan(a, 5), c->clip > 0 ? c->clip : 6.0));
     } else if (c->clip > 0) y = nt_clamp(y, -1.0, c->clip);
     if (c->cscale) y = nt_mul(y, chan(P(p, 1, (int64_t[]){co}, NT_M2_ONE, 0, "%s.%d.s%d", pre, l, k), 5));
+    if (c->q4 && l <= c->q4lv) y = q4emu(y, c->q4);
     return y;
 }
 static nt gn(const m2p *p, nt x, const char *fmt, int l)
@@ -75,6 +81,35 @@ static nt gn(const m2p *p, nt x, const char *fmt, int l)
     snprintf(gname, sizeof gname, fmt, l, 'g'), snprintf(bname, sizeof bname, fmt, l, 'b');
     nt g = P(p, 1, (int64_t[]){C}, NT_M2_ONE, 0, "%s", gname), b = P(p, 1, (int64_t[]){C}, NT_M2_ZERO, 0, "%s", bname);
     return nt_group_norm(x, C < 8 ? (int)C : 8, g, b, 1e-5);
+}
+/* (MEGA2_Q4: x [N][C][D][H][W] through an emulated MX e2m1 store of its channels, blocks of b = 32 (16 where C % 32), round to
+   nearest, the gradient straight through; mode 2 rotated first by a random-sign block Hadamard R = H S / sqrt(b) and back by
+   R^T after: whether the rotation recovers 4-bit storage, before the kernels exist) */
+static nt q4emu(nt x, int mode)
+{
+    const int64_t N = nt_dim(x, 0), C = nt_dim(x, 1), D = nt_dim(x, 2), H = nt_dim(x, 3), W = nt_dim(x, 4);
+    const int64_t b = C % 32 ? 16 : 32;
+    if (C % b) return x;
+    nt t = nt_reshape(nt_permute(x, (int[]){0, 2, 3, 4, 1}), 2, (int64_t[]){N * D * H * W * (C / b), b});
+    nt R = {0}, Rt = {0};
+    if (mode == 2) {
+        float r[32 * 32], rt[32 * 32];
+        uint32_t st = 0x9e3779b9u;
+        int sg[32];
+        for (int i = 0; i < b; i++) st = st * 1664525u + 1013904223u, sg[i] = st >> 31 ? -1 : 1;
+        for (int i = 0; i < b; i++)
+            for (int j = 0; j < b; j++) {   /* (t R: row i of R is input channel i; H[i][j] = (-1)^popcount(i & j)) */
+                const float h = (__builtin_popcount((unsigned)(i & j)) & 1 ? -1.0f : 1.0f) / sqrtf((float)b);
+                r[i * b + j] = (float)sg[i] * h, rt[j * b + i] = (float)sg[i] * h;
+            }
+        R = nt_input(NT_F32, 2, (int64_t[]){b, b}, r), Rt = nt_input(NT_F32, 2, (int64_t[]){b, b}, rt);
+        t = nt_matmul_f32(t, R);
+    }
+    if (b < 32) t = nt_pad(t, (int64_t[]){0, 0}, (int64_t[]){0, 32 - b});
+    t = nt_quant(t, NT_FMT_MX4);
+    if (b < 32) t = nt_slice(t, (int64_t[]){0, 0}, (int64_t[]){N * D * H * W * (C / b), b});
+    if (mode == 2) t = nt_matmul_f32(t, Rt);
+    return nt_permute(nt_reshape(t, 5, (int64_t[]){N, D, H, W, C}), (int[]){0, 4, 1, 2, 3});
 }
 static const float *grid(int64_t D, int64_t H, int64_t W)   /* (kept per grid: a few sizes in a process) */
 {
