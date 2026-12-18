@@ -458,3 +458,51 @@ static int test_up2_unstored(void)
     return bad;
 }
 NWC_TEST_F(up2_unstored, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* NWC_DG_STORE=fp8|mx4 (grad.c dg_store): a concat part's conv data gradient stored e4m3 / e2m1 (NWC_DG_MIN=1: at any size)
+   against f32 - the upsampled part's gradient (through up2's backward) within the format's rounding, the skip's and the
+   weights' too (the same data gradient feeds nothing else) */
+static int test_dg_store(void)
+{
+    const int64_t hs[5] = {1, 32, 3, 4, 4}, ss[5] = {1, 32, 6, 8, 8}, ws[5] = {8, 64, 3, 3, 3};
+    const int64_t nh = 32 * 48, ns = 32 * 384, nw = 8 * 64 * 27;
+    float *h = malloc(sizeof *h * nh), *sk = malloc(sizeof *sk * ns), *w = malloc(sizeof *w * nw), *g[3][3];
+    for (int64_t i = 0; i < nh; i++) h[i] = (float)((i * 37 % 23) - 11) / 8;
+    for (int64_t i = 0; i < ns; i++) sk[i] = (float)((i * 29 % 31) - 15) / 16;
+    for (int64_t i = 0; i < nw; i++) w[i] = (float)((i * 13 % 17) - 8) / 32;
+    static const char *const fm[3] = {"", "fp8", "mx4"};
+    const int64_t gn[3] = {nh, ns, nw};
+    setenv("NWC_DG_MIN", "1", 1), setenv("NWC_DG_SPLIT", "1", 1);   /* (the parts' own data gradients: mega2's at P256 and up) */
+    for (int pass = 0; pass < 3; pass++) {
+        setenv("NWC_DG_STORE", fm[pass], 1);
+        for (int k = 0; k < 3; k++) g[pass][k] = malloc(sizeof(float) * (size_t)gn[k]);
+        nt W = nt_param("w", 5, ws);
+        nt_param_set(W, w);
+        nt_step_begin();
+        nt H = nt_input(NT_F32, 5, hs, h), S = nt_input(NT_F32, 5, ss, sk), gr[3];
+        nt c = nt_concat(2, (nt[]){nt_upsample_linear(H, (int64_t[]){6, 8, 8}, 0), S}, 1);
+        nt o = nt_conv(c, W, (int[]){1, 1, 1}, (int[]){1, 1, 1}, nullptr, 1);
+        nt_grad(nt_sum_all(nt_square(o)), 3, (nt[]){H, S, W}, gr);
+        for (int k = 0; k < 3; k++) nt_out(gr[k], g[pass][k]);
+        nt_step_end();
+        nt_free_all();
+    }
+    unsetenv("NWC_DG_STORE"), unsetenv("NWC_DG_MIN"), unsetenv("NWC_DG_SPLIT");
+    int bad = 0;
+    for (int pass = 1; pass < 3; pass++) {
+        double e[3] = {0};
+        for (int k = 0; k < 3; k++) {
+            double m = 0, d = 0;
+            for (int64_t i = 0; i < gn[k]; i++) m = fmax(m, fabs((double)g[0][k][i])), d = fmax(d, fabs((double)g[pass][k][i] - g[0][k][i]));
+            e[k] = d / (m + 1e-30);
+        }
+        /* (the h gradient sums 8 rounded values a coarse voxel: e4m3's 2^-4 and e2m1's 2^-1 relative to the block's largest) */
+        const double tol = pass == 1 ? 0.07 : 0.5;
+        printf("  %s: max error / max |g|: h %.3g, skip %.3g, w %.3g\n", fm[pass], e[0], e[1], e[2]);
+        bad |= !(e[0] < tol) || !(e[1] < 1e-6) || !(e[2] < 1e-6) || !(e[0] > 0);
+    }
+    for (int p = 0; p < 3; p++) free(g[p][0]), free(g[p][1]), free(g[p][2]);
+    free(h), free(sk), free(w);
+    return bad;
+}
+NWC_TEST_F(dg_store, NWC_T_QUICK | NWC_T_PLAIN);
