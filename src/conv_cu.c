@@ -1618,7 +1618,7 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
             if (qxe)
                 sb(b, "        const int64_t v10 = n, v12 = oz < %lld ? oz : %lld, v13 = oy < %lld ? oy : %lld, v14 = ox < %lld ? ox : %lld;\n", O0, O0 - 1, O1, O1 - 1,
                    O2, O2 - 1);
-            for (int a = 0; qxe && k->vn && !k->oex && a < k->nxo; a++)   /* (lower.c find_vnorm: the sums' totals the stored value reads) */
+            for (int a = 0; qxe && k->vn && a < k->nxo; a++)   /* (lower.c find_vnorm: the sums' totals the stored value reads) */
                 sb(b, "        const float v%d = vt%d_%d_%d;\n        (void)v%d;\n", 15 + a, a, j, x, 15 + a);
             for (int i0 = 0; i0 < c->MT;) {
                 int i1 = i0 + 1;

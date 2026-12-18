@@ -1304,7 +1304,8 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
     /* (an output buffer stored bf16, NWC_STORE_BF16: the epilogue rounds its stores, as a stored format's) */
     if (!wg && !k->qo && (int)p->slot[k->out].dt == ST_BF16) {
         k->qo = ST_BF16;
-        if (sy != t && !k->qx) k->qx = k->oex + 1;   /* (an epilogue's map stored: its value, kern qx, not the conv's accumulator) */
+        /* (an epilogue's map stored: its value, kern qx, not the conv's accumulator; a normed epilogue's map is built below, vn) */
+        if (sy != t && !k->qx && !k->vn) k->qx = k->oex + 1;
     }
     if (Q) {   /* the roofline's multiply-adds: the strided conv's own (not the space-to-depth's zero taps) */
         k->s2d = 1;
@@ -1349,7 +1350,10 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         }
         L->epi = t, L->epi_load = k->epi;
         if (sy->op == OP_QUANT) k->qx = expr(L, sy->in[0], ve, 0) + 1;   /* (its stored format only: fwd_store_q) */
-        else k->oex = expr(L, sy, ve, 1);
+        else {
+            k->oex = expr(L, sy, ve, 1);
+            if (k->qo == ST_BF16 && !k->qx) k->qx = k->oex + 1;   /* (stored bf16: the map's value, as above; was node 0, megadv ssl's undeclared v0) */
+        }
         L->vsy = nullptr, L->nvsub = 0;
         for (int j = 0; j < L->g.n; j++)
             if (L->ep[j] == -sy->lix) {   /* (its stored format too, a function of sy read as the load epi) */
