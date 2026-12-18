@@ -113,6 +113,23 @@ static int dg_parts(const nt_node *t, nt_node *x, nt_node **p, int *np, int64_t 
     *np = 0, *lo = x->shape[1], *hi = 0;
     return cat_parts(x, p, 8, np, lo, hi) && *np;
 }
+/* NWC_DG_STORE=fp8|mx4: a conv's data gradient of 2^24 elements or more that nothing else rounds (a decoder concat's upsampled
+   part, read by the upsample's backward sums: mega2's dec0 [32][P^3], 64 B a voxel in bf16 at the backward's peak; a concat
+   part's or a plain conv's own - mega2's level-0 down conv, [16][P^3] in bf16 at the encoder's backward) stored
+   e4m3 / e2m1 with an MX scale per 32 channels (rounded to nearest; NWC_DG_SR=1: stochastically, the same seeds every step).
+   A precision mode (mega docs/plan.md's rules), off by default */
+static nt dg_store(nt d, const nt_node *to)   /* (to: the part; not a leaf's own gradient, a step output) */
+{
+    const char *e = getenv("NWC_DG_STORE");
+    const char *mn = getenv("NWC_DG_MIN");   /* (the elements below which not: tests) */
+    if (!e || !*e || d->op == OP_QUANT || to->op == OP_INPUT || to->op == OP_PARAM || nwc_numel(d) < (mn ? atoll(mn) : 1 << 24)) return d;
+    const int f = !strcmp(e, "fp8") ? NT_FMT_MX8 : !strcmp(e, "mx4") ? NT_FMT_MX4 : !strcmp(e, "bf16") ? NT_FMT_BF16 : -1;
+    if (f < 0) nwc_fail("NWC_DG_STORE=%s: fp8, mx4 or bf16", e);
+    const char *sr = getenv("NWC_DG_SR");   /* (seeded by the shape: the same every step) */
+    nt t = nwc_quant_store(d, f, sr && strcmp(sr, "0") && f != NT_FMT_BF16 ? nwc_hash(0xd65eedull, (uint64_t)d->shape[1] * 1000003u + (uint64_t)nwc_numel(d)) | 1 : 0);
+    t->a[3] = 1;
+    return t;
+}
 /* a conv operand stored, or staged over a stored one (NWC_CONV_FP8, graph.c: the stored tensor rounded again in the staging):
    its producer stores its data gradient already, a second store would round that gradient twice */
 static int stored_in(const nt_node *x) { return nwc_is_stored(x) || (x->op == OP_QUANT && x->a[1] && x->a[3] == 2 && nwc_is_stored(x->in[0])); }
@@ -270,7 +287,7 @@ static void back(nt_node *t, nt g)
                 a[1] = cp[i]->a[1], b[1] = a[1] + cp[i]->in[0]->shape[1];
                 nt d = nwc_conv_bwd_data(t, gd, nt_slice(y, a, b));
                 if (!stored_in(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
-                acc(cp[i]->in[0], d);
+                acc(cp[i]->in[0], dg_store(d, cp[i]->in[0]));
             }
         } else if (x->gneed && dg_cat(t, x, cp, &ncp, &clo, &chi)) {
             int64_t a[NT_MAXDIM] = {0}, b[NT_MAXDIM];
@@ -288,7 +305,7 @@ static void back(nt_node *t, nt g)
             nt d = nwc_conv_bwd_data(t, gd, y);
             /* producers' placement: an operand computed from stored activations gets its data gradient stored (its epilogue) */
             if (!stored_in(x) && nwc_stored_fed(x, 0)) d = nwc_act_quant(d, 1);
-            acc(x, d);
+            acc(x, dg_store(d, x));
         }
         /* (a staged operand: the weight gradient reads the expression, rounded by the mma as without NWC_ACT) */
         if (y->gneed) {
