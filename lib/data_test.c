@@ -486,6 +486,36 @@ static int test_zarr_volcomp(void)
     bad |= nt_arr_read(a, (int64_t[]){0, 0, 0, S[0], S[1], S[2]}, NT_D_F32, host) != 0;
     nt_vol_opts h = {.cin = 1, .src = host, .shape = {S[0], S[1], S[2]}, .dst = ref, .tile = {64, 64, 64}};
     bad |= nt_infer_volume(vnet, nullptr, &h) != 0;
+    {   /* the same volume as u8 (src_u8: uploaded as bytes, widened on the device): the f32 run's outputs */
+        uint8_t *h8 = malloc((size_t)V);
+        bad |= nt_arr_read(a, (int64_t[]){0, 0, 0, S[0], S[1], S[2]}, NT_D_U8, h8) != 0;
+        nt_vol_opts u = {.cin = 1, .src_u8 = h8, .shape = {S[0], S[1], S[2]}, .dst = got, .tile = {64, 64, 64}, .skip_below = 1, .below = -1};
+        bad |= nt_infer_volume(vnet, nullptr, &u) != 0;
+        double md = 0;
+        for (int64_t i = 0; i < V; i++) md = fmax(md, fabs(got[i] - ref[i]));
+        printf("  u8 host input: %lld tiles run, max diff from f32's %.1e\n", (long long)u.tiles_run, md);
+        bad |= md != 0 || u.tiles_run != u.ntiles;
+        /* dst_u8: the output's bytes made on the device, against the host rule on the f32 run's outputs (skipped tiles: the input) */
+        float lo = got[0], hi = got[0];
+        for (int64_t i = 0; i < V; i++) lo = fminf(lo, got[i]), hi = fmaxf(hi, got[i]);
+        const float k = (hi - lo) / 255;
+        nt_vol_opts f = {.cin = 1, .src_u8 = h8, .shape = {S[0], S[1], S[2]}, .dst = got, .tile = {64, 64, 64}, .skip_below = 1, .below = 0};
+        bad |= nt_infer_volume(vnet, nullptr, &f) != 0;
+        uint8_t *g8 = malloc((size_t)V);
+        nt_vol_opts q = {.cin = 1, .src_u8 = h8, .shape = {S[0], S[1], S[2]}, .dst_u8 = g8, .u8_lo = lo, .u8_k = k, .tile = {64, 64, 64}, .skip_below = 1, .below = 0};
+        bad |= nt_infer_volume(vnet, nullptr, &q) != 0;
+        int64_t nd = 0, nz = 0;
+        for (int64_t i = 0; i < V; i++) {
+            const float y = got[i], t = (y - lo) / k + 0.5f;
+            const uint8_t e = y == 0.0f ? h8[i] : (uint8_t)(t < 0 ? 0 : t > 255 ? 255 : t);
+            nd += g8[i] != e, nz += y == 0.0f;
+        }
+        printf("  u8 output (%lld of %lld tiles run, %lld outputs 0): %lld bytes differ from the host rule\n", (long long)q.tiles_run, (long long)q.ntiles,
+               (long long)nz, (long long)nd);
+        bad |= nd != 0 || !q.stored || q.tiles_run == q.ntiles;
+        free(g8);
+        free(h8);
+    }
     /* 0 dense, 1 masked (batches of 2), against the host run; 2 window mode (halo 8, gaussian blend: the weighted path), dense,
        3 the same masked, against 2 */
     for (int r = 0; r < 4; r++) {

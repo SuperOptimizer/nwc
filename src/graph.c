@@ -417,6 +417,16 @@ void nt_out(nt t, float *dst)
     }
     nwc_cur.out[nwc_cur.nout++] = (nwc_out){t, dst};
 }
+void nwc_rawdst_add(const void *p, size_t n);
+void nwc_rawdst_del(const void *p);
+void nt_out_u8(nt t, uint8_t *dst)
+{
+    if (t->dt != NT_U8) nwc_fail("nt_out_u8: not a U8 tensor");
+    if (nwc_backend() == BK_REF) nwc_fail("nt_out_u8: not on the reference backend");
+    nwc_rawdst_add(dst, (size_t)nwc_numel(t));
+    nt_out(t, (float *)(void *)dst);
+}
+void nt_out_u8_done(uint8_t *dst) { nwc_rawdst_del(dst); }
 void nt_read(nt t, float *dst)
 {
     if (nwc_backend() == BK_REF) {

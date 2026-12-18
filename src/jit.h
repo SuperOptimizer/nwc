@@ -283,6 +283,8 @@ typedef struct jprog {
     struct glaunch *plan;
     void **ostage;                    /* per root: pinned host copy of an output (kind 0) */
     void **oside;                     /* per root: a big output's device copy, downloaded on the copy stream while the next step runs (NWC_OUT_OVERLAP) */
+    void **istage;                    /* per slot: its page-locked host stage (a pageable source's upload does not overlap the kernels) */
+    void **iside;                     /* per slot: a big input's device copy, uploaded on the input stream while the step before runs (NWC_IN_OVERLAP) */
     void *gexec;                      /* cudaGraphExec_t */
     void **gB, **gdst;                /* the bindings it was captured with */
     int gruns, gcaptures, nograph;

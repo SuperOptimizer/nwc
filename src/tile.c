@@ -19,6 +19,7 @@
    cache); the device runs a batch while a writer thread scatters the previous one's outputs: written in place (store mode, an
    exact net under constant blending: every tile keeping an output computes the same value) or accumulated with weights (1 or a
    gaussian about the tile's centre) over each tile's valid region and divided by the weight sum. */
+#include <float.h>
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
@@ -892,7 +893,7 @@ typedef struct {
     nt_vol_opts *o;
     int64_t T[3], (*crop)[3];   /* the run list */
     int64_t ntile, B;
-    float *buf[NSLOT];
+    void *buf[NSLOT];           /* (f32, or u8: src_u8) */
     int64_t *tl[NSLOT];         /* the run-list index of each tile in the batch */
     int nt[NSLOT], state[NSLOT];   /* tiles in the batch; 0 free, 1 filling, 2 ready */
     uint8_t *empty;             /* per run-list tile: skip_below found it empty */
@@ -903,8 +904,31 @@ typedef struct {
     pthread_cond_t cv;
 } reader;
 
-static void read_tile(reader *R, int64_t k, float *dst)
+static void read_tile_u8(reader *R, int64_t k, uint8_t *dst)
 {
+    const nt_vol_opts *o = R->o;
+    const int64_t *org = R->crop[k], TV = R->T[0] * R->T[1] * R->T[2];
+    for (int c = 0; c < o->cin; c++)
+        for (int64_t z = 0; z < R->T[0]; z++)
+            for (int64_t y = 0; y < R->T[1]; y++) {
+                uint8_t *row = dst + c * TV + (z * R->T[1] + y) * R->T[2];
+                const int64_t gz = org[0] + z, gy = org[1] + y;
+                if (gz >= o->shape[0] || gy >= o->shape[1]) {
+                    memset(row, 0, (size_t)R->T[2]);
+                    continue;
+                }
+                const int64_t nx = org[2] + R->T[2] <= o->shape[2] ? R->T[2] : o->shape[2] - org[2] > 0 ? o->shape[2] - org[2] : 0;
+                memcpy(row, o->src_u8 + ((c * o->shape[0] + gz) * o->shape[1] + gy) * o->shape[2] + org[2], (size_t)nx);
+                memset(row + nx, 0, (size_t)(R->T[2] - nx));
+            }
+}
+static void read_tile(reader *R, int64_t k, void *dst0)
+{
+    if (R->o->src_u8) {
+        read_tile_u8(R, k, dst0);
+        return;
+    }
+    float *dst = dst0;
     const nt_vol_opts *o = R->o;
     const int64_t *org = R->crop[k], TV = R->T[0] * R->T[1] * R->T[2];
     for (int c = 0; c < o->cin; c++) {
@@ -949,14 +973,18 @@ static void *reader_main(void *arg)
             R->state[s] = 1, p = 0;
             pthread_mutex_unlock(&R->mu);
         }
-        float *dst = R->buf[s] + p * TV;
+        const int u8 = R->o->src_u8 != nullptr;
+        void *dst = (char *)R->buf[s] + (size_t)(p * TV) * (u8 ? 1 : sizeof(float));
         const double t0 = now();
         read_tile(R, k, dst);
         R->read_s += now() - t0;
         if (R->o->skip_below) {
             const float th = (float)R->o->below;
             int e = 1;
-            for (int64_t i = 0; i < TV && e; i++) e = !(dst[i] > th);
+            if (u8)
+                for (int64_t i = 0; i < TV && e; i++) e = !((float)((const uint8_t *)dst)[i] > th);
+            else
+                for (int64_t i = 0; i < TV && e; i++) e = !(((const float *)dst)[i] > th);
             if (e) {
                 R->empty[k] = 1;
                 continue;
@@ -964,7 +992,10 @@ static void *reader_main(void *arg)
         }
         R->tl[s][p++] = k;
         if (p == R->B || k == R->ntile - 1) {
-            if (p < R->B) memset(R->buf[s] + p * TV, 0, (size_t)((R->B - p) * TV) * sizeof(float));
+            if (p < R->B) {
+                const size_t es = R->o->src_u8 ? 1 : sizeof(float);
+                memset((char *)R->buf[s] + (size_t)(p * TV) * es, 0, (size_t)((R->B - p) * TV) * es);
+            }
             pthread_mutex_lock(&R->mu);
             R->nt[s] = p, R->state[s] = 2, R->filled++, s = -1;
             pthread_cond_broadcast(&R->cv);
@@ -981,14 +1012,64 @@ static void *reader_main(void *arg)
     return nullptr;
 }
 
+/* dst_u8's level of an output y: the host rule (uint8_t)clamp((y - lo) / k + 0.5) in IEEE single (a true divide) */
+static uint8_t u8_level(float y, float lo, float k)
+{
+    const float q = (y - lo) / k + 0.5f;
+    return (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
+}
+static uint32_t f2o(float f)   /* (floats in order as unsigned keys) */
+{
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u >> 31 ? ~u : u | 0x80000000u;
+}
+static float o2f(uint32_t u)
+{
+    u = u >> 31 ? u & 0x7fffffffu : ~u;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+/* its thresholds: tab[l] the least float whose level is l or more (l 1..255; tab[0] -FLT_MAX, tab[256] FLT_MAX), by bisection over
+   the floats with the host rule itself - the device takes an approximate quotient's level and corrects it by these (exact: the
+   rule is monotone, and the quotient is off by a few ulp at most) */
+static void u8_table(float lo, float k, float *tab)
+{
+    tab[0] = -FLT_MAX, tab[256] = FLT_MAX;
+    for (int l = 1; l < 256; l++) {
+        uint32_t a = f2o(-FLT_MAX), b = f2o(FLT_MAX);   /* level(a) < l <= level(b) */
+        if (u8_level(o2f(a), lo, k) >= l) {
+            tab[l] = -FLT_MAX;
+            continue;
+        }
+        while (b - a > 1) {
+            const uint32_t m = a + (b - a) / 2;
+            if (u8_level(o2f(m), lo, k) >= l) b = m;
+            else a = m;
+        }
+        tab[l] = o2f(b);
+    }
+}
+/* the device side: y's level (an approximate divide, then one step either way by the thresholds), y == 0 the input's byte */
+static nt u8_graph(nt y, nt x8, float lo, float k, const float *tab)
+{
+    nt T = nt_input(NT_F32, 1, (int64_t[]){257}, tab);
+    nt q = nt_clamp(nt_adds(nt_div(nt_adds(y, -(double)lo), nt_const(k)), 0.5), 0, 255);
+    nt d0 = nt_cast(q, NT_I32), f0 = nt_cast(d0, NT_F32);
+    nt up = nt_ge(y, nt_gather(T, nt_cast(nt_adds(f0, 1), NT_I32))), dn = nt_lt(y, nt_gather(T, d0));
+    nt l = nt_clamp(nt_add(f0, nt_sub(nt_cast(up, NT_F32), nt_cast(dn, NT_F32))), 0, 255);
+    return nt_where(nt_eq(y, nt_const(0)), x8, nt_cast(l, NT_U8));
+}
+
 /* ---- the writer: a batch's outputs scattered into the volume (on its own threads, while the device runs the next batch) ----
    Store: an exact net under constant blending gives every output the same value from any tile that keeps it, so a tile's kept
    outputs are written in place (no weights; voxels no tile keeps hold the empty value). Otherwise weighted sums (accjob). */
 typedef struct {
-    const float *y;
-    float *out;
+    const void *y;
+    void *out;
     int64_t Tq[3], vlo[3], vhi[3], go[3], os[3];
-    int cout;
+    int cout, es;   /* (es: the element's bytes, 4 or 1: dst_u8) */
 } storejob;
 static void store_slice(void *ctx, int64_t z0, int64_t z1)
 {
@@ -1002,7 +1083,7 @@ static void store_slice(void *ctx, int64_t z0, int64_t z1)
         for (int64_t y = j->vlo[1]; y <= j->vhi[1] && j->go[1] + y < j->os[1]; y++) {
             const int64_t g = ((j->go[0] + z) * j->os[1] + j->go[1] + y) * j->os[2] + j->go[2], t = (z * j->Tq[1] + y) * j->Tq[2];
             for (int c = 0; c < j->cout; c++)
-                memcpy(j->out + c * OV + g + j->vlo[2], j->y + c * TV + t + j->vlo[2], (size_t)(xe - j->vlo[2] + 1) * sizeof(float));
+                memcpy((char *)j->out + (c * OV + g + j->vlo[2]) * j->es, (const char *)j->y + (c * TV + t + j->vlo[2]) * j->es, (size_t)((xe - j->vlo[2] + 1) * j->es));
         }
     }
 }
@@ -1036,6 +1117,7 @@ typedef struct {
     int64_t T[3], V[3], Tq[3], Vq[3], jlo[3], jhi[3];
     const float *w[3];
     float *acc, *wsum, *out;
+    uint8_t *out8;   /* (dst_u8: the store's bytes; ybuf then holds bytes) */
     /* the jobs: ybuf[b] holds n tiles' outputs, origins org[b] */
     float *ybuf[2];
     int64_t (*org[2])[3];
@@ -1045,7 +1127,7 @@ typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
 } writer;
-static void scatter(writer *W, const int64_t cr[3], const float *yv, int par)
+static void scatter(writer *W, const int64_t cr[3], const void *yv, int par)
 {
     const nt_vol_opts *o = W->o;
     int64_t vlo[3], vhi[3], go[3];
@@ -1056,13 +1138,13 @@ static void scatter(writer *W, const int64_t cr[3], const float *yv, int par)
         vhi[a] = cr[a] + W->T[a] >= W->V[a] ? W->Tq[a] - 1 : W->jhi[a];
     }
     if (W->store) {
-        storejob J = {.y = yv, .out = W->out, .cout = o->cout};
+        storejob J = {.y = yv, .out = W->out8 ? (void *)W->out8 : (void *)W->out, .cout = o->cout, .es = W->out8 ? 1 : (int)sizeof(float)};
         memcpy(J.Tq, W->Tq, sizeof J.Tq), memcpy(J.vlo, vlo, sizeof vlo), memcpy(J.vhi, vhi, sizeof vhi), memcpy(J.go, go, sizeof go);
         memcpy(J.os, o->out_shape, sizeof J.os);
         if (par) nwc_pfor(vhi[0] - vlo[0] + 1, 1, store_slice, &J);
         else wpar(vhi[0] - vlo[0] + 1, store_slice, &J);
     } else {
-        accjob J = {.y = yv, .acc = W->acc, .wsum = W->wsum, .cout = o->cout};
+        accjob J = {.y = (const float *)yv, .acc = W->acc, .wsum = W->wsum, .cout = o->cout};
         for (int a = 0; a < 3; a++) J.w[a] = W->w[a], J.Tq[a] = W->Tq[a], J.Vq[a] = W->Vq[a], J.go[a] = go[a], J.vlo[a] = vlo[a], J.vhi[a] = vhi[a];
         if (par) nwc_pfor(vhi[0] - vlo[0] + 1, 1, acc_slice, &J);
         else wpar(vhi[0] - vlo[0] + 1, acc_slice, &J);
@@ -1079,7 +1161,7 @@ static void *writer_main(void *arg)
         if (!W->busy[b]) break;
         pthread_mutex_unlock(&W->mu);
         const double t0 = now();
-        for (int i = 0; i < W->n[b]; i++) scatter(W, W->org[b][i], W->ybuf[b] + i * TQ, 0);
+        for (int i = 0; i < W->n[b]; i++) scatter(W, W->org[b][i], (const char *)W->ybuf[b] + i * TQ * (W->out8 ? 1 : (int64_t)sizeof(float)), 0);
         W->write_s += now() - t0;
         pthread_mutex_lock(&W->mu);
         W->busy[b] = 0, W->next++;
@@ -1129,11 +1211,26 @@ typedef struct {
     const int64_t *map[3];   /* output coordinate -> tile position, per axis */
     int64_t os[3], Tq[3];
     int cout;
+    uint8_t *out8;           /* (dst_u8: the bytes, y0's level or the input's byte where y0 is 0) */
+    const uint8_t *in8;
+    float lo, k;
 } fillj;
 static void fill_slice(void *ctx, int64_t z0, int64_t z1)
 {
     const fillj *j = ctx;
     const int64_t OV = j->os[0] * j->os[1] * j->os[2], TQ = j->Tq[0] * j->Tq[1] * j->Tq[2];
+    if (j->out8) {
+        for (int64_t z = z0; z < z1; z++)
+            for (int64_t y = 0; y < j->os[1]; y++) {
+                const int64_t g = (z * j->os[1] + y) * j->os[2];
+                const float *t = j->y0 + (j->map[0][z] * j->Tq[1] + j->map[1][y]) * j->Tq[2];
+                for (int64_t x = 0; x < j->os[2]; x++) {
+                    const float v = t[j->map[2][x]];
+                    j->out8[g + x] = v == 0.0f ? j->in8[g + x] : u8_level(v, j->lo, j->k);
+                }
+            }
+        return;
+    }
     for (int c = 0; c < j->cout; c++)
         for (int64_t z = z0; z < z1; z++)
             for (int64_t y = 0; y < j->os[1]; y++) {
@@ -1162,7 +1259,8 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
         }
         for (int a = 0; a < 3; a++) o->shape[a] = o->box[3] ? o->box[3 + a] : full[a];
         if (!o->box[3]) memset(o->box, 0, sizeof o->box);
-    } else if (!o->src && !o->plan_only) return fprintf(stderr, "nwc: nt_infer_volume: no input\n"), -1;
+    } else if (!o->src && !o->src_u8 && !o->plan_only) return fprintf(stderr, "nwc: nt_infer_volume: no input\n"), -1;
+    if (o->src_u8 && (o->src || o->arr || o->block > 0)) return fprintf(stderr, "nwc: nt_infer_volume: src_u8 is the only input, without block\n"), -1;
     if (!o->arr) memcpy(full, o->shape, sizeof full);
     const int64_t B = o->plan_only || o->block > 0 || o->batch < 1 ? 1 : o->batch;
     field fd;
@@ -1295,11 +1393,22 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
     /* store mode (writer): exact net, constant blending, an empty value invariant inside the core */
     const int store = o->exact && o->blend == NT_BLEND_CONST && y0const && o->block <= 0 && !o->plan_only;
     o->stored = store;
+    const int u8o = o->dst_u8 && !o->plan_only;
+    if (u8o) {
+        int ok = store && o->src_u8 && o->cin == 1 && o->cout == 1 && !o->dst && !o->dst_zarr && o->u8_k > 0;
+        for (int a = 0; a < 3; a++) ok &= o->out_shape[a] == o->shape[a] && Tq[a] == T[a];
+        if (!ok)
+            return fprintf(stderr, "nwc: nt_infer_volume: dst_u8 needs src_u8, one channel in and out at the input's scale, store mode (an exact net, "
+                                   "constant blending), u8_k > 0, and no dst / dst_zarr\n"), -1;
+    }
+    float u8tab[257];
+    if (u8o) u8_table(o->u8_lo, o->u8_k, u8tab);
     float *acc = nullptr, *wsum = nullptr, *out = nullptr;
     if (store) {
-        out = o->dst ? o->dst : malloc((size_t)(OV * o->cout) * sizeof *out);
+        out = u8o ? (float *)(void *)o->dst_u8 : o->dst ? o->dst : malloc((size_t)(OV * o->cout) * sizeof *out);
         if (out && sparse) {
             fillj F = {.out = out, .y0 = y0, .map = {pmap[0], pmap[1], pmap[2]}, .cout = o->cout};
+            if (u8o) F.out8 = o->dst_u8, F.in8 = o->src_u8, F.lo = o->u8_lo, F.k = o->u8_k;
             memcpy(F.os, o->out_shape, sizeof F.os), memcpy(F.Tq, Tq, sizeof F.Tq);
             nwc_pfor(o->out_shape[0], 1, fill_slice, &F);
         }
@@ -1349,9 +1458,9 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
         NB = nb[0] * nb[1] * nb[2], bm = malloc((size_t)NB * sizeof *bm), braw = malloc((size_t)NB);
     }
     R.empty = calloc((size_t)R.ntile + 1, 1);
-    for (int s = 0; s < NSLOT; s++) R.buf[s] = malloc((size_t)(TV * o->cin * B) * sizeof(float)), R.tl[s] = malloc((size_t)B * sizeof *R.tl[s]);
+    for (int s = 0; s < NSLOT; s++) R.buf[s] = malloc((size_t)(TV * o->cin * B) * (o->src_u8 ? 1 : sizeof(float))), R.tl[s] = malloc((size_t)B * sizeof *R.tl[s]);
     pthread_mutex_init(&R.mu, nullptr), pthread_cond_init(&R.cv, nullptr);
-    writer W = {.o = o, .fd = &fd, .store = store, .acc = acc, .wsum = wsum, .out = out, .ybuf = {ybuf[0], ybuf[1]}};
+    writer W = {.o = o, .fd = &fd, .store = store, .acc = acc, .wsum = wsum, .out = out, .out8 = u8o ? o->dst_u8 : nullptr, .ybuf = {ybuf[0], ybuf[1]}};
     memcpy(W.T, T, sizeof T), memcpy(W.V, V, sizeof V), memcpy(W.Tq, Tq, sizeof Tq), memcpy(W.Vq, Vq, sizeof Vq), memcpy(W.jlo, jlo, sizeof jlo),
         memcpy(W.jhi, jhi, sizeof jhi);
     for (int a = 0; a < 3; a++) W.w[a] = w[a];
@@ -1414,7 +1523,9 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
         pthread_mutex_unlock(&W.mu);
         for (int i = 0; i < n; i++) memcpy(W.org[b][i], R.crop[R.tl[s][i]], sizeof *R.crop);
         nt_step_begin();
-        nt x = nt_input(NT_F32, 5, (int64_t[]){B, o->cin, T[0], T[1], T[2]}, R.buf[s]);   /* (copied: the slot is free again) */
+        nt x = nt_input(o->src_u8 ? NT_U8 : NT_F32, 5, (int64_t[]){B, o->cin, T[0], T[1], T[2]}, R.buf[s]);   /* (copied: the slot is free again) */
+        const nt x8 = x;
+        if (o->src_u8) x = nt_cast(x, NT_F32);   /* (widened on the device) */
         pthread_mutex_lock(&R.mu);
         R.state[s] = 0;
         pthread_cond_broadcast(&R.cv);
@@ -1422,7 +1533,8 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
         if (bm && na < NB) nt_sparse_begin(nt_input(NT_F32, 5, (int64_t[]){1, 1, nb[0], nb[1], nb[2]}, bm), o->block, T);
         nt y = net(ctx, x);
         nt_sparse_end();
-        nt_out(y, ybuf[b]);
+        if (u8o) nt_out_u8(u8_graph(y, x8, o->u8_lo, o->u8_k, u8tab), (uint8_t *)(void *)ybuf[b]);
+        else nt_out(y, ybuf[b]);
         const int as = vasync && bi > 0 && !o->plan_only;   /* (the first: compiled and timed on its own) */
         if (as) nt_step_end_async();
         else nt_step_end();
@@ -1473,11 +1585,12 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
     if (nblk) o->block_frac = (double)nact / (double)nblk;
     free(skip), free(bm), free(braw), free(R.empty);
     for (int s = 0; s < NSLOT; s++) free(R.buf[s]), free(R.tl[s]);
+    if (u8o) nt_out_u8_done((uint8_t *)(void *)ybuf[0]), nt_out_u8_done((uint8_t *)(void *)ybuf[1]);
     free(W.org[0]), free(W.org[1]), nt_host_free(ybuf[0]), nt_host_free(ybuf[1]), free(pbm[0]), free(pbm[1]);
     pthread_mutex_destroy(&R.mu), pthread_cond_destroy(&R.cv), pthread_mutex_destroy(&W.mu), pthread_cond_destroy(&W.cv);
     if (o->plan_only) {
         free(R.crop), free(acc), free(wsum), free(y0), free(pmap[0]), free(pmap[1]), free(pmap[2]);
-        if (out != o->dst) free(out);
+        if (out != o->dst && out != (float *)(void *)o->dst_u8) free(out);
         for (int a = 0; a < 3; a++) free(org[a]), free(w[a]), free(fd.ax[a].lo), free(fd.ax[a].hi);
         return 0;
     }
@@ -1506,7 +1619,7 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
             if (nt_zarr_write(p, o->out_shape, ch, out + c * OV)) rc = -1, fprintf(stderr, "nwc: nt_infer_volume: cannot write %s\n", p);
         }
     }
-    if (out != o->dst) free(out);
+    if (out != o->dst && out != (float *)(void *)o->dst_u8) free(out);
     o->total_s = now() - t0;
     if (o->verbose)
         fprintf(stderr,

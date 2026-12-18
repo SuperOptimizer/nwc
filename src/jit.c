@@ -379,8 +379,10 @@ void nwc_dev_held(char *buf, size_t n)
         if (p->arena && !p->ashared) ar += (int64_t)p->arena_bytes, npa++;
         for (int r = 0; p->oside && r < p->nroot; r++)
             if (p->oside[r]) os += (int64_t)p->slot[p->root[r].slot].numel * esize(p->slot[p->root[r].slot].dt);
+        for (int q = 0; p->iside && q < p->nslot; q++)
+            if (p->iside[q]) os += (int64_t)p->slot[q].numel * esize(p->slot[q].dt);
     }
-    snprintf(buf, n, "%d programs held, %d with arenas of their own of %.2f GB in all, a shared arena of %.2f GB (%d programs), %.2f GB of their output copies, %lld results kept on the device "
+    snprintf(buf, n, "%d programs held, %d with arenas of their own of %.2f GB in all, a shared arena of %.2f GB (%d programs), %.2f GB of their output and input copies, %lld results kept on the device "
                      "(%.2f GB), %d precompile workers%s",
              np, npa, ar / 1e9, sharena.bytes / 1e9, sharena.users, os / 1e9, (long long)dev_nreads, dev_reads / 1e9, pool.n, pool.n && !pool.own ? " (each with a context)" : "");
 }
@@ -545,6 +547,27 @@ void nt_host_free(void *p)
             return;
         }
     free(p);
+}
+/* raw output destinations (nt_out_u8): a step's value delivered as its own bytes, not as floats */
+static struct { const char *p; size_t n; } rawd[16];
+static int nrawd;
+void nwc_rawdst_add(const void *p, size_t n)
+{
+    for (int i = 0; i < nrawd; i++)
+        if (rawd[i].p == p) { rawd[i].n = n; return; }
+    if (nrawd == 16) nwc_fail("nt_out_u8: more than 16 byte destinations (nt_out_u8_done)");
+    rawd[nrawd].p = p, rawd[nrawd++].n = n;
+}
+void nwc_rawdst_del(const void *p)
+{
+    for (int i = 0; i < nrawd; i++)
+        if (rawd[i].p == p) rawd[i] = rawd[--nrawd];
+}
+static int rawdst(const void *p)
+{
+    for (int i = 0; i < nrawd; i++)
+        if ((const char *)p >= rawd[i].p && (const char *)p < rawd[i].p + rawd[i].n) return 1;
+    return 0;
 }
 static int host_pinned(const void *p, size_t n)
 {
@@ -3239,7 +3262,7 @@ static int graphs_on(void)
 
 /* run a step on the GPU and wait for it */
 /* NWC_HOSTTIME: the device time of the replayed graphs (events either side of the launch), summed when each is waited for */
-static struct { cudaEvent_t e[2]; int pend; double sum; long n; } gdt;
+static struct { cudaEvent_t e[5]; int pend, prev, r, oc; double sum, gap, gmax, ga, gb, oc_s, rk_s; long n, ng, noc; } gdt;   /* (e[2]: the replay before's end; e[3]: the host past its wait for it) */
 static int ht_on(void);
 static void gdt_take(void)
 {
@@ -3248,6 +3271,16 @@ static void gdt_take(void)
     ck(cudaEventSynchronize(gdt.e[1]), "event");
     ck(cudaEventElapsedTime(&ms, gdt.e[0], gdt.e[1]), "event");
     gdt.sum += ms * 1e-3, gdt.n++, gdt.pend = 0;
+    if (gdt.prev && !cudaEventElapsedTime(&ms, gdt.e[2], gdt.e[0])) {
+        gdt.gap += ms * 1e-3, gdt.ng++, gdt.gmax = ms * 1e-3 > gdt.gmax ? ms * 1e-3 : gdt.gmax;
+        float a = 0, b = 0;
+        if (gdt.r && !cudaEventElapsedTime(&a, gdt.e[2], gdt.e[3]) && !cudaEventElapsedTime(&b, gdt.e[3], gdt.e[0])) gdt.ga += a * 1e-3, gdt.gb += b * 1e-3;
+    }
+    gdt.r = 0;
+    if (gdt.oc && !cudaEventElapsedTime(&ms, gdt.e[1], gdt.e[4])) gdt.oc_s += ms * 1e-3, gdt.noc++;
+    gdt.oc = 0;
+    const cudaEvent_t e = gdt.e[2];
+    gdt.e[2] = gdt.e[1], gdt.e[1] = e, gdt.prev = 1;   /* (this replay's end: the next one's gap from it) */
 }
 /* a program's kernels loaded before its first launch (mcuda's __mcuda_load): the driver loads a module in about 35 us on an idle
    GPU but 1.8 ms while kernels run, and a first run's launches loaded each kernel behind the ones before it (winding infer warm:
@@ -3326,9 +3359,10 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
         same = !memcmp(p->gB, B, (size_t)p->nslot * sizeof *B) && !memcmp(p->gdst, dstp, (size_t)p->nroot * sizeof *dstp);
         if (!same && ++p->gcaptures > 3) p->nograph = 1;   /* its buffers keep changing: not worth capturing again */
     }
+    if (!(usable && p->gexec && same)) gdt.prev = 0;   /* (not a replay: no gap to the next one) */
     if (usable && p->gexec && same) {
         const int t = ht_on();
-        if (t && !gdt.e[0]) ck(cudaEventCreate(&gdt.e[0]), "event"), ck(cudaEventCreate(&gdt.e[1]), "event");
+        if (t && !gdt.e[0]) ck(cudaEventCreate(&gdt.e[0]), "event"), ck(cudaEventCreate(&gdt.e[1]), "event"), ck(cudaEventCreate(&gdt.e[2]), "event"), ck(cudaEventCreate(&gdt.e[3]), "event"), ck(cudaEventCreate(&gdt.e[4]), "event");
         if (t) ck(cudaEventRecord(gdt.e[0], gstream), "event");
         ck(cudaGraphLaunch((cudaGraphExec_t)p->gexec, gstream), "graph launch");
         if (t) ck(cudaEventRecord(gdt.e[1], gstream), "event"), gdt.pend = 1;
@@ -3420,6 +3454,12 @@ static void prog_drop(jprog *p)
                 for (int r = 0; p->oside && r < p->nroot; r++)
                     if (p->oside[r]) cudaFree(p->oside[r]);
                 free(p->oside);
+                for (int q = 0; p->iside && q < p->nslot; q++)
+                    if (p->iside[q]) cudaFree(p->iside[q]);
+                free(p->iside);
+                for (int q = 0; p->istage && q < p->nslot; q++)
+                    if (p->istage[q]) cudaFreeHost(p->istage[q]);
+                free(p->istage);
                 for (int k = 0; p->plan && k < p->nk; k++) free(p->plan[k].sl);
                 free(p->plan), free(p->ostage), free(p->gB), free(p->gdst);
                 /* mcuda keeps every module it was shown, and its PTX, for the life of the process (there is no unregister):
@@ -3855,6 +3895,10 @@ static void to_float_part(void *c, int64_t a, int64_t e)
 /* (on the pool: one thread copied ssl_heads' 1.07 GB of features in 248 ms) */
 static void to_float(const void *src, nt_dtype dt, int64_t n, float *dst)
 {
+    if (rawdst(dst)) {   /* (nt_out_u8: the bytes) */
+        memcpy(dst, src, (size_t)n * esize(dt));
+        return;
+    }
     tfa t = {src, dt, dst};
     if (n < (1 << 20)) to_float_part(&t, 0, n);
     else nwc_pfor(n, 1 << 18, to_float_part, &t);
@@ -3871,7 +3915,7 @@ static void download_big(void *src, void *stage, nt_dtype dt, int64_t n, float *
         if (c >= OUT_WIN) {   /* piece c - OUT_WIN has landed: convert it */
             const int64_t d = c - OUT_WIN, a = d * per, e = a + per < n ? a + per : n;
             ck(cudaEventSynchronize(ev[d % OUT_WIN]), "output download");
-            to_float((const char *)stage + a * es, dt, e - a, dst + a);
+            to_float((const char *)stage + a * es, dt, e - a, rawdst(dst) ? (float *)(void *)((char *)dst + a * (int64_t)es) : dst + a);
         }
         if (c < np) {
             const int64_t a = c * per, e = a + per < n ? a + per : n;
@@ -3883,16 +3927,20 @@ static void download_big(void *src, void *stage, nt_dtype dt, int64_t n, float *
 }
 
 /* NWC_HOSTTIME=1: where a run's host time goes (summed over runs, printed at exit) */
-static struct { int on; double t[8]; long runs; int warm; } ht;
-static const char *const htn[8] = {"user code (sample, metrics)", "graph build (nt_*, grad)", "graph key + lookup", "bind + input upload", "enqueue kernels", "wait for device", "output download", "assign + read"};
+static struct { int on; double t[10]; long runs; int warm; } ht;
+static const char *const htn[10] = {"user code (sample, metrics)", "graph build (nt_*, grad)", "graph key + lookup", "bind + input upload", "enqueue kernels", "wait for device", "output download", "assign + read",
+                                     "input prefetch", "wait for step before"};
 static void ht_dump(void)
 {
     double tot = 0;
     const double n = (double)(ht.runs ? ht.runs : 1);
-    for (int i = 0; i < 8; i++) tot += ht.t[i];
+    for (int i = 0; i < 10; i++) tot += ht.t[i];
     fprintf(stderr, "nwc host time, %ld runs, %.3f ms per step:\n", ht.runs, 1e3 * tot / n);
-    for (int i = 0; i < 8; i++) fprintf(stderr, "  %-22s %7.1f us/run %5.1f%%\n", htn[i], 1e6 * ht.t[i] / n, 100 * ht.t[i] / (tot > 0 ? tot : 1));
+    for (int i = 0; i < 10; i++) fprintf(stderr, "  %-22s %7.1f us/run %5.1f%%\n", htn[i], 1e6 * ht.t[i] / n, 100 * ht.t[i] / (tot > 0 ? tot : 1));
     if (gdt.n) fprintf(stderr, "  (device time of %ld graph replays: %.1f us each)\n", gdt.n, 1e6 * gdt.sum / (double)gdt.n);
+    if (gdt.ng) fprintf(stderr, "  (from one replay's end to the next's start: %.1f us on average, %.1f us at most, over %ld; %.1f us of it to the host's wait returning, %.1f us from there)\n",
+                        1e6 * gdt.gap / (double)gdt.ng, 1e6 * gdt.gmax, gdt.ng, 1e6 * gdt.ga / (double)gdt.ng, 1e6 * gdt.gb / (double)gdt.ng);
+    if (gdt.noc) fprintf(stderr, "  (the big outputs' device copies after a replay: %.1f us; retire's host work past its wait: %.1f us a run)\n", 1e6 * gdt.oc_s / (double)gdt.noc, 1e6 * gdt.rk_s / (double)(ht.runs ? ht.runs : 1));
 }
 static int ht_on(void) { return ht.on; }
 static double htl;
@@ -3920,7 +3968,7 @@ static void ht_lint(void)
         "fewer or smaller outputs read back each step (losses and metrics every n steps; outputs kept on the device)",
         "outputs assigned and read on the host each step: fewer reads"};
     double tot = 0;
-    for (int i = 0; i < 8; i++) tot += ht.t[i];
+    for (int i = 0; i < 10; i++) tot += ht.t[i];
     const double n = (double)ht.runs;
     for (int i = 0; i < 8; i++) {
         const double ms = 1e3 * ht.t[i] / n;
@@ -4064,6 +4112,7 @@ static void retire_k(void)
     jprog *p = pend.p;
     pend.p = nullptr;
     ck(cudaStreamSynchronize(gstream), "kernels");
+    const double rk0 = ht_on() ? nwc_wall() : 0;
     gdt_take();
     for (int j = 0; j < pend.n; j++) {
         const jslot *q = &p->slot[p->root[pend.ri[j]].slot];
@@ -4072,6 +4121,7 @@ static void retire_k(void)
     rawhold = 0;
     for (int i = 0; i < nraw; i++)
         if (raws[i].held) raws[i].held = 0, nwc_raw_free(raws[i].p), i = -1;   /* (nwc_raw_free may reorder raws) */
+    if (rk0 > 0) gdt.rk_s += nwc_wall() - rk0;
 }
 static void retire(void) { retire_k(), big_retire(); }
 void nt_sync(void) { retire(); }
@@ -4094,8 +4144,9 @@ static void big_launch(jprog *p, void **B, float *const *dst)
             bigp.ri = realloc(bigp.ri, sizeof *bigp.ri * (size_t)bigp.cap), bigp.dst = realloc(bigp.dst, sizeof *bigp.dst * (size_t)bigp.cap);
             bigp.conv = realloc(bigp.conv, (size_t)bigp.cap);
         }
-        bigp.ri[bigp.n] = i, bigp.dst[bigp.n] = dst[i], bigp.conv[bigp.n++] = !(q->dt == NT_F32 && host_pinned(dst[i], bytes));
+        bigp.ri[bigp.n] = i, bigp.dst[bigp.n] = dst[i], bigp.conv[bigp.n++] = !((q->dt == NT_F32 || rawdst(dst[i])) && host_pinned(dst[i], bytes));
     }
+    if (bigp.n && gdt.pend && gdt.e[4]) ck(cudaEventRecord(gdt.e[4], gstream), "event"), gdt.oc = 1;   /* (NWC_HOSTTIME) */
     if (!bigp.n) return;
     cudaEvent_t e;
     ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
@@ -4112,10 +4163,64 @@ static void big_launch(jprog *p, void **B, float *const *dst)
     bigp.p = p;
 }
 
+/* a step's big inputs while a step is in flight (NWC_IN_OVERLAP, default on): each uploaded on an input stream to a device buffer
+   of its own (iside) as the step before still runs, then copied into the arena on the device once that step is done (bind). Before,
+   a step's bind waited for the step before (the arena is shared), then uploaded its inputs with the GPU idle: N2I's 128x448x512 f32
+   tiles, 117 MB a tile, ~50 ms of 370 (vast jobs 844/845, 5060 Ti) */
+enum { IN_BIG = 8 << 20 };
+static cudaStream_t istream;
+static cudaEvent_t iev_done, iev_free;   /* (the uploads done; the step before's arena copies done with the device buffers) */
+static int ipend;                        /* (exec's inputs are in their device buffers, iside) */
+static int in_overlap(void)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_IN_OVERLAP") && !strcmp(getenv("NWC_IN_OVERLAP"), "0"));
+    return on;
+}
+static void inputs_prefetch(jprog *p, int nr, nt_node *const *roots)
+{
+    ipend = 0;
+    if (!pend.p || p->nrep >= 1 || !in_overlap()) return;
+    int big = 0;
+    for (int s = 0; s < p->nslot; s++) big |= p->slot[s].kind == SB_INPUT && (size_t)p->slot[s].numel * esize(p->slot[s].dt) >= IN_BIG;
+    if (!big) return;
+    if (!istream) {
+        ck(cudaStreamCreateWithFlags(&istream, cudaStreamNonBlocking), "stream");
+        ck(cudaEventCreateWithFlags(&iev_done, cudaEventDisableTiming), "event"), ck(cudaEventCreateWithFlags(&iev_free, cudaEventDisableTiming), "event");
+        ck(cudaEventRecord(iev_free, gstream), "event"), ck(cudaEventRecord(iev_done, istream), "event");
+    }
+    if (!p->iside) p->iside = calloc((size_t)p->nslot, sizeof *p->iside);
+    nlist L = {0};
+    leaves(nr, roots, &L);
+    if (!p->istage) p->istage = calloc((size_t)p->nslot, sizeof *p->istage);
+    ck(cudaStreamWaitEvent(istream, iev_free, 0), "event");
+    ck(cudaEventSynchronize(iev_done), "input upload");   /* (the stages free: the uploads before done) */
+    int li = 0;
+    for (int s = 0; s < p->nslot; s++) {
+        const jslot *q = &p->slot[s];
+        if (q->kind == SB_TEMP) continue;
+        const nt_node *t = L.v[li++];
+        const size_t bytes = (size_t)q->numel * esize(q->dt);
+        if (q->kind != SB_INPUT || bytes < IN_BIG) continue;
+        if (!p->iside[s]) ck(cudaMalloc(&p->iside[s], bytes), "input copy alloc");
+        const void *src = t->raw;
+        if (!host_pinned(t->raw, bytes)) {   /* (through a page-locked stage: the driver's copy from pageable memory waits for the device) */
+            if (!p->istage[s] && cudaMallocHost(&p->istage[s], bytes)) nwc_fail("input stage alloc");
+            memcpy(p->istage[s], t->raw, bytes), src = p->istage[s];
+        }
+        ck(cudaMemcpyAsync(p->iside[s], src, bytes, cudaMemcpyHostToDevice, istream), "input upload");
+    }
+    free(L.v);
+    ck(cudaEventRecord(iev_done, istream), "event");
+    ipend = 1;
+}
+
 static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst)
 {
     const int bk = p->backend;
-    if (bk == BK_GPU) retire_k();   /* (a step in flight's big outputs: after this one is launched, big_launch) */
+    if (bk == BK_GPU) inputs_prefetch(p, nr, roots), htp(8);   /* (before the step in flight is waited for) */
+    if (bk == BK_GPU) retire_k(), htp(9);   /* (a step in flight's big outputs: after this one is launched, big_launch) */
+    if (bk == BK_GPU && gdt.prev && gdt.e[3]) ck(cudaEventRecord(gdt.e[3], gstream), "event"), gdt.r = 1;   /* (NWC_HOSTTIME's gap split) */
     (void)kinds;
     stats.runs++;
     if (p->nrep >= 1) {   /* data parallel replicas (dp.c), or all-reduces over the nodes */
@@ -4142,10 +4247,14 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
             B[s] = t->xbuf;
         } else if (bk == BK_GPU) {
             B[s] = (char *)p->arena + q->off;
-            ck(cudaMemcpyAsync(B[s], t->raw, (size_t)q->numel * esize(q->dt), cudaMemcpyHostToDevice, gstream), "input upload");
+            if (ipend && p->iside && p->iside[s]) {
+                if (ipend == 1) ck(cudaStreamWaitEvent(gstream, iev_done, 0), "event"), ipend = 2;
+                ck(cudaMemcpyAsync(B[s], p->iside[s], (size_t)q->numel * esize(q->dt), cudaMemcpyDeviceToDevice, gstream), "input copy");
+            } else ck(cudaMemcpyAsync(B[s], t->raw, (size_t)q->numel * esize(q->dt), cudaMemcpyHostToDevice, gstream), "input upload");
         } else B[s] = t->raw;
     }
     free(L.v);
+    if (ipend) ck(cudaEventRecord(iev_free, gstream), "event"), ipend = 0;
     if (bk == BK_GPU) {
         void **dstp = calloc((size_t)nr, sizeof *dstp);
         if (!p->ostage) p->ostage = calloc((size_t)nr, sizeof *p->ostage);
@@ -4188,7 +4297,7 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
         const jroot *r = &p->root[i];
         const jslot *q = &p->slot[r->slot];
         const size_t bytes = (size_t)q->numel * esize(q->dt);
-        if (r->kind == 0 && bk == BK_GPU && out_big(p, r) && q->dt == NT_F32 && host_pinned(dst[i], bytes)) {   /* (nt_host_alloc) */
+        if (r->kind == 0 && bk == BK_GPU && out_big(p, r) && (q->dt == NT_F32 || rawdst(dst[i])) && host_pinned(dst[i], bytes)) {   /* (nt_host_alloc) */
             ck(cudaMemcpyAsync(dst[i], B[r->slot], bytes, cudaMemcpyDeviceToHost, gstream), "output download");
             ck(cudaStreamSynchronize(gstream), "output download");
         } else if (r->kind == 0 && bk == BK_GPU && out_big(p, r)) download_big(B[r->slot], p->ostage[i], q->dt, q->numel, dst[i]);
