@@ -28,8 +28,15 @@ for g in $gpus; do
 done
 n=$(echo "$recent" | grep -c "blocked for more than")
 [ "$n" -eq 0 ] || refuse "$n hung-task reports in the last $((W / 60)) min: $(echo "$recent" | grep "blocked for more than" | tail -1 | cut -c1-160)"
-# (D state for a moment is ordinary - disk I/O, a context torn down at exit: only one held over 10 s counts. Sampled 6 times)
-dn() { for p in $(ps -eo pid=,stat= | awk '$2 ~ /^D/ { print $1 }'); do ls -l /proc/$p/fd 2>/dev/null | grep -q /dev/nvidia && echo $p; done; }
+# (D state for a moment is ordinary - disk I/O, a context torn down at exit: only one held over 10 s counts. Sampled 6 times.
+# A process waiting on storage is not a driver hang: one whose wait channel is a block, page-cache, writeback or file-system
+# wait is skipped (2026-12-18: mega's scrollsr writes throttled in balance_dirty_pages on a busy /data refused gpu0 for recon
+# for an hour). Any other wait - nvidia/uvm, or one the kernel does not name - still counts)
+iowait='^(balance_dirty_pages|folio_wait|wait_on_page|__lock_page|io_schedule|rq_qos_wait|read_extent_buffer|blk_|bio_|submit_bio|wait_for_completion_io|filemap_|do_writepages|wb_|writeback|jbd2|ext4_|btrfs_|xfs_|nfs|cifs|smb|fuse_|ovl_|squashfs)'
+dn() { for p in $(ps -eo pid=,stat= | awk '$2 ~ /^D/ { print $1 }'); do
+    ls -l /proc/$p/fd 2>/dev/null | grep -q /dev/nvidia || continue
+    w=$(cat /proc/$p/wchan 2>/dev/null); [ -n "$w" ] && [ "$w" != 0 ] && echo "$w" | grep -qE "$iowait" && continue
+    echo $p; done; }
 d=$(dn)
 for i in 1 2 3 4 5; do [ -n "$d" ] || break; sleep 2; n=$(dn); d=$(for p in $d; do echo "$n" | grep -qx "$p" && echo $p; done); done
 for p in $d; do refuse "pid $p held in D state over 10 s with an NVIDIA device open: $(ps -o args= -p $p | cut -c1-120)"; done
