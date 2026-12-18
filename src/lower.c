@@ -3068,24 +3068,29 @@ static void mat_taps(lw *L, int *mat, int nr, nt_node *const *roots)
 /* a direct conv stages its operand's expression a few times an element, unrolled and branch free: a stencil in it (the
    27 shifted reads of a fused trilinear upsample) made a 48 -> 16 conv at 96^3 875x its floor. Such an operand gets a
    buffer (an elementwise kernel evaluates it once) */
-static int st_walk(const lw *L, const int *mat, int *seen, int mark, const nt_node *a, int *nodes)
+/* (pads: a concat of many parts, nt_concat's sum of zero pads, each part's bounds tested a value - mega2's MEGA2_SLAB=64 level-1
+   operand, the 8 slabs' down-conv outputs concatenated under their group norm: 16k lines, 31 KB of local memory a thread, out of
+   memory on a 96 GB GPU at P512. 6 or more: a buffer; NWC_STAGE_PADS=n) */
+static int st_walk(const lw *L, const int *mat, int *seen, int mark, const nt_node *a, int *nodes, int *pads)
 {
     const int i = a->lix - 1;
     if (seen[i] == mark || is_leaf(a) || mat[i]) return 0;
-    seen[i] = mark, ++*nodes;
+    seen[i] = mark, ++*nodes, *pads += a->op == OP_PAD;
     int n = a->op == OP_SLICE;
-    for (int k = 0; k < a->nin; k++) n += st_walk(L, mat, seen, mark, a->in[k], nodes);
+    for (int k = 0; k < a->nin; k++) n += st_walk(L, mat, seen, mark, a->in[k], nodes, pads);
     return n;
 }
 static void stage_guard(lw *L, int *mat)
 {
     int *seen = calloc((size_t)L->g.n, sizeof *seen), mark = 0;
+    const char *ep = getenv("NWC_STAGE_PADS");
+    const int maxp = ep ? atoi(ep) : 6;
     for (int i = 0; i < L->g.n; i++) {
         nt_node *u = L->g.list[i];
         if (is_leaf(u) || !dconv_ok(L, u)) continue;
         for (int k = 0; k < (u->op == OP_CONV_BWD_WEIGHT ? 2 : 1); k++) {
-            int nodes = 0;
-            if (st_walk(L, mat, seen, ++mark, u->in[k], &nodes) < 4 && nodes < 64) continue;
+            int nodes = 0, pads = 0;
+            if (st_walk(L, mat, seen, ++mark, u->in[k], &nodes, &pads) < 4 && nodes < 64 && (maxp <= 0 || pads < maxp)) continue;
             mat_below(L, u->in[k], mat);
             /* (a staged rounding so stored is read as stored: the conv staged its expression all the same, the store's kernel
                beside it - full WSM's 192^3 decoder convs 224 exps a thread) */
