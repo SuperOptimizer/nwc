@@ -2,7 +2,8 @@
 #   make            build/nwc (the CLI and the tests) and build/libnwc.a
 #   make check      build/nwc test
 #   make examples   build/examples/*
-# With microbuild on PATH or in ~/.local/bin (github.com/SuperOptimizer/microbuild; or MB=path) this is a shim over it and BUILD says how
+# With microbuild beside mcc (an install's, pinned with it), on PATH or in ~/.local/bin (github.com/SuperOptimizer/microbuild;
+# or MB=path) this is a shim over it and BUILD says how
 # everything is built: the same commands, so the same bytes, with content-addressed caching shared across checkouts
 # (no-op ~5 ms). Without it (MB=, or not installed) the rules below build it all as before.
 MCC   ?= $(HOME)/.local/mcc/mcc
@@ -16,7 +17,7 @@ EXT   := $(patsubst %/lib/libblosc.a,%,$(EXT))
 CFLAGS += -isystem $(EXT)/include
 LIBS   := -L$(CUDA)/lib64 -L$(EXT)/lib -lcudart -lblosc -lzstd -llz4 -lz -lm -lpthread
 
-MB ?= $(firstword $(shell command -v microbuild 2>/dev/null) $(wildcard $(HOME)/.local/bin/microbuild))
+MB ?= $(firstword $(wildcard $(dir $(MCC))microbuild) $(shell command -v microbuild 2>/dev/null) $(wildcard $(HOME)/.local/bin/microbuild))
 ifneq ($(and $(strip $(MB)),$(filter build,$(B))),)
 # make's goals as microbuild's targets, in one run (files too: mega's `make -C nwc build/libnwc.a`); make's -s and -jN passed on
 MBGOAL = $(if $(filter examples $(B)/examples/%,$(1)),:examples,$(if $(filter $(B)/libnwc.a,$(1)),:nwc,$(if $(filter $(B)/nwc,$(1)),:nwc_bin,$(if $(filter all check,$(1)),:default))))
