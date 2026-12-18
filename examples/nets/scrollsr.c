@@ -13,7 +13,7 @@
    upscales the zarr array IN (or a box of it) the way upscale_volume does - z-scored by the statistics of its voxels > 0,
    tiles Hann-weighted and summed, the result z-scored and given the input's scale back - into OUT, an f32 zarr v2 array
    (zstd chunks of 128^3), streamed: memory 2 tiles deep at 2x; --down 2 mean-pools it back to the input's grid as it goes (the
-   2x volume never stored). SSR_CMP=<another OUT> prints the difference to it. */
+   2x volume never stored); --u8: u8 values, rounded and clipped to 0..255. SSR_CMP=<another OUT> prints the difference to it. */
 #define NET_NAME "scrollsr"
 #define NET_PT_DICT "state_dict"
 #define NET_MAIN_EXTRA ssr_main
@@ -181,11 +181,11 @@ static int64_t *starts(int64_t len, int64_t tile, int64_t stride, int *n)
     return s;
 }
 static int64_t reflect(int64_t i, int64_t n) { return n == 1 ? 0 : i < n ? i : 2 * (n - 1) - i; }   /* (np.pad reflect, pad < n) */
-static int chunk_io(const char *dir, int64_t cz, int64_t cy, int64_t cx, float *cb, int wr)
+static int chunk_io(const char *dir, int64_t cz, int64_t cy, int64_t cx, void *cb, int wr, size_t es)   /* es: element bytes */
 {
     static void *z;
     static size_t cap;
-    const size_t nb = (size_t)ZC * ZC * ZC * sizeof(float);
+    const size_t nb = (size_t)ZC * ZC * ZC * es;
     if (!z) cap = ZSTD_compressBound(nb), z = malloc(cap);
     char p[1200];
     snprintf(p, sizeof p, "%s/%lld.%lld.%lld", dir, (long long)cz, (long long)cy, (long long)cx);
@@ -209,19 +209,20 @@ static int write_row(const char *dir, int64_t cz, const float *st, int64_t n, co
                     if (a < n && yy < sh[1]) memcpy(o, st + (a * sh[1] + yy) * sh[2] + x0, (size_t)nx * sizeof *o), memset(o + nx, 0, (size_t)(ZC - nx) * sizeof *o);
                     else memset(o, 0, ZC * sizeof *o);
                 }
-            if (chunk_io(dir, cz, cy, cx, cb, 1)) return -1;
+            if (chunk_io(dir, cz, cy, cx, cb, 1, 4)) return -1;
         }
     return 0;
 }
 static int ssr_upscale(int argc, char **argv)
 {
     const char *pos[16];
-    int np = 0, down = 1;
+    int np = 0, down = 1, u8 = 0;
     for (int i = 2; i < argc; i++)
         if (!strcmp(argv[i], "--down") && i + 1 < argc) down = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--u8")) u8 = 1;
         else if (np < 16) pos[np++] = argv[i];
     if (np < 2 || !getenv("NET_PT") || (down != 1 && down != 2))
-        return fprintf(stderr, "usage: NET_PT=ckpt.pt %s upscale IN.zarr OUT.zarr [tile=96 overlap=24 [z y x d h w]] [--down 1|2]\n", argv[0]), 2;
+        return fprintf(stderr, "usage: NET_PT=ckpt.pt %s upscale IN.zarr OUT.zarr [tile=96 overlap=24 [z y x d h w]] [--down 1|2] [--u8]\n", argv[0]), 2;
     const int64_t T = np > 2 ? atoll(pos[2]) : 96, ov = np > 3 ? atoll(pos[3]) : 24, S2 = 2 * T;
     if (T % 4 || ov >= T || ov < 0) return fprintf(stderr, "scrollsr: tile %lld (a multiple of 4) and overlap %lld\n", (long long)T, (long long)ov), 2;
     nt_arr *a = nt_arr_open(pos[0]);
@@ -352,9 +353,14 @@ static int ssr_upscale(int argc, char **argv)
     for (int64_t cz = 0; cz * ZC < sh[0]; cz++)
         for (int64_t cy = 0; cy * ZC < sh[1]; cy++)
             for (int64_t cx = 0; cx * ZC < sh[2]; cx++) {
-                if (chunk_io(pos[1], cz, cy, cx, cb, 0)) return fprintf(stderr, "scrollsr: cannot read back %s\n", pos[1]), 1;
-                for (int64_t i = 0; i < ZC * ZC * ZC; i++) cb[i] = (float)((cb[i] - om) / osd * sd + mu);
-                if (chunk_io(pos[1], cz, cy, cx, cb, 1)) return fprintf(stderr, "scrollsr: cannot write %s\n", pos[1]), 1;
+                if (chunk_io(pos[1], cz, cy, cx, cb, 0, 4)) return fprintf(stderr, "scrollsr: cannot read back %s\n", pos[1]), 1;
+                for (int64_t i = 0; i < ZC * ZC * ZC; i++) {
+                    cb[i] = (float)((cb[i] - om) / osd * sd + mu);
+                    if (u8) cb[i] = nearbyintf(fminf(fmaxf(cb[i], 0), 255)), ((uint8_t *)cb)[i] = (uint8_t)cb[i];   /* (in place: byte i <= float i) */
+                }
+                if (chunk_io(pos[1], cz, cy, cx, cb, 1, u8 ? 1 : 4)) return fprintf(stderr, "scrollsr: cannot write %s\n", pos[1]), 1;
+                if (u8)
+                    for (int64_t i = ZC * ZC * ZC - 1; i >= 0; i--) cb[i] = ((uint8_t *)cb)[i];   /* (back to floats for SSR_CMP) */
                 if (!c) continue;
                 const int64_t n0 = sh[0] - cz * ZC < ZC ? sh[0] - cz * ZC : ZC, n1 = sh[1] - cy * ZC < ZC ? sh[1] - cy * ZC : ZC, n2 = sh[2] - cx * ZC < ZC ? sh[2] - cx * ZC : ZC;
                 if (nt_arr_read(c, (int64_t[]){cz * ZC, cy * ZC, cx * ZC, n0, n1, n2}, NT_D_F32, rd)) { c = nullptr; continue; }
@@ -365,6 +371,13 @@ static int ssr_upscale(int argc, char **argv)
                             e = fmax(e, dd), e2 += dd * dd, rs1 += r, rs2 += r * r;
                         }
             }
+    if (u8) {   /* (the array's type: u8 since the second pass) */
+        if (!(zf = fopen(zp, "w"))) return fprintf(stderr, "scrollsr: cannot write %s\n", zp), 1;
+        fprintf(zf, "{\"zarr_format\": 2, \"shape\": [%lld, %lld, %lld], \"chunks\": [%d, %d, %d], \"dtype\": \"|u1\", \"compressor\": "
+                    "{\"id\": \"zstd\", \"level\": 3}, \"fill_value\": 0, \"order\": \"C\", \"filters\": null, \"dimension_separator\": \".\"}\n",
+                (long long)sh[0], (long long)sh[1], (long long)sh[2], ZC, ZC, ZC);
+        fclose(zf);
+    }
     if (c) {
         const double n = (double)(sh[0] * sh[1] * sh[2]), rm = rs1 / n, rsd = sqrt(fmax(rs2 / n - rm * rm, 0));
         printf("scrollsr upscale against %s: max %.3g rms %.3g (of its std %.4g)\n", cmp, e / rsd, sqrt(e2 / n) / rsd, rsd);
