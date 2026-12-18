@@ -3425,6 +3425,9 @@ static void prog_drop(jprog *p)
                 for (int q = 0; p->iside && q < p->nslot; q++)
                     if (p->iside[q]) cudaFree(p->iside[q]);
                 free(p->iside);
+                for (int q = 0; p->istage && q < p->nslot; q++)
+                    if (p->istage[q]) cudaFreeHost(p->istage[q]);
+                free(p->istage);
                 for (int k = 0; p->plan && k < p->nk; k++) free(p->plan[k].sl);
                 free(p->plan), free(p->ostage), free(p->gB), free(p->gdst);
                 /* mcuda keeps every module it was shown, and its PTX, for the life of the process (there is no unregister):
@@ -4141,12 +4144,14 @@ static void inputs_prefetch(jprog *p, int nr, nt_node *const *roots)
     if (!istream) {
         ck(cudaStreamCreateWithFlags(&istream, cudaStreamNonBlocking), "stream");
         ck(cudaEventCreateWithFlags(&iev_done, cudaEventDisableTiming), "event"), ck(cudaEventCreateWithFlags(&iev_free, cudaEventDisableTiming), "event");
-        ck(cudaEventRecord(iev_free, gstream), "event");
+        ck(cudaEventRecord(iev_free, gstream), "event"), ck(cudaEventRecord(iev_done, istream), "event");
     }
     if (!p->iside) p->iside = calloc((size_t)p->nslot, sizeof *p->iside);
     nlist L = {0};
     leaves(nr, roots, &L);
+    if (!p->istage) p->istage = calloc((size_t)p->nslot, sizeof *p->istage);
     ck(cudaStreamWaitEvent(istream, iev_free, 0), "event");
+    ck(cudaEventSynchronize(iev_done), "input upload");   /* (the stages free: the uploads before done) */
     int li = 0;
     for (int s = 0; s < p->nslot; s++) {
         const jslot *q = &p->slot[s];
@@ -4155,7 +4160,12 @@ static void inputs_prefetch(jprog *p, int nr, nt_node *const *roots)
         const size_t bytes = (size_t)q->numel * esize(q->dt);
         if (q->kind != SB_INPUT || bytes < IN_BIG) continue;
         if (!p->iside[s]) ck(cudaMalloc(&p->iside[s], bytes), "input copy alloc");
-        ck(cudaMemcpyAsync(p->iside[s], t->raw, bytes, cudaMemcpyHostToDevice, istream), "input upload");
+        const void *src = t->raw;
+        if (!host_pinned(t->raw, bytes)) {   /* (through a page-locked stage: the driver's copy from pageable memory waits for the device) */
+            if (!p->istage[s] && cudaMallocHost(&p->istage[s], bytes)) nwc_fail("input stage alloc");
+            memcpy(p->istage[s], t->raw, bytes), src = p->istage[s];
+        }
+        ck(cudaMemcpyAsync(p->iside[s], src, bytes, cudaMemcpyHostToDevice, istream), "input upload");
     }
     free(L.v);
     ck(cudaEventRecord(iev_done, istream), "event");
