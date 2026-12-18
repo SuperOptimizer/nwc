@@ -112,6 +112,8 @@ typedef struct {
                                          sums them in order: lower.c dw_partials); 0: added atomically into the output. CONV weight
                                          gradient: [chunk][weights], wpartn rows (its chunks at most; lower.c conv_partials) */
     int wpartn;
+    int wxd;                          /* wgq (CONVW prep and its CONV): x read by the CONV itself from its stored e4m3 slot (its ga), rounded
+                                         along x in shared memory; the prep rounds g only (conv_cu.c nwc_wgq_xdirect) */
     int dv[NWC_DV];                   /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
     int wino;                         /* CONVW: its conv's dv[8] (0 the default, 1 direct, 2 Winograd, 3 tcgen05, 4 taps in K: the packed weights' layout);
                                          CONV: 1 direct only (schedule SC_DIRECT) */
@@ -352,7 +354,8 @@ int nwc_gemm_nv(const kern *);                                    /* <name>_a be
 int nwc_gemm_pre(const kern *);                                   /* <name>_p before it: the block-scaled GEMM's operands rounded once */
 void nwc_gemm_pre_grid(const kern *, unsigned grid[3], unsigned block[3]);
 int nwc_conv_fin(const kern *);   /* its statistics finished by a kernel of their own after it, k<i>_f (glaunch fname) */
-int64_t nwc_conv_wgq_bytes(const kern *);   /* the mxf4 weight gradient's CONVW: its rounded operands' bytes */
+int64_t nwc_conv_wgq_bytes(const kern *);
+int nwc_wgq_xdirect(const jprog *, const kern *);   /* the wgq prep k's x: read by its CONV directly (kern wxd) */   /* the mxf4 weight gradient's CONVW: its rounded operands' bytes */
 int nwc_sms(void);   /* the device's SMs (conv_cu.c) */
 int64_t nwc_gemm_tiles(const kern *, const gcfg *);   /* a GEMM's output tiles under a schedule (emit.c) */
 int nwc_scatter_fin(const kern *);                    /* a scatter's exact sums: k<i>_f joins them (emit.c) */

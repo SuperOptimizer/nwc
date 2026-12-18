@@ -1146,11 +1146,16 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         const int64_t ext[10] = {dc[1], dc[2], dc[4], dc[5], dc[6], dc[1], dc[3], dc[7], dc[8], dc[9]};
         for (int d = 0; d < 10; d++) k->p.vext[d] = ext[d], v[d] = x_var(&k->p, d);
         k->ga = expr(L, X, v, 0), k->gbx = expr(L, t->in[1], v + 5, 0);
+        const int xd = k->wxd = nwc_wgq_xdirect(p, k);
         const int ws = new_slot(p, NT_I32, (nwc_conv_wgq_bytes(k) + 3) / 4);
         k->out = ws;
         kern *c = new_kern(L, out);
-        c->kind = K_CONV, c->dmx = wdmx, c->aux = ws;
+        c->kind = K_CONV, c->dmx = wdmx, c->aux = ws, c->wxd = xd;
         memcpy(c->dc, dc, sizeof c->dc);
+        if (xd) {   /* (the CONV's own x load, v0..v4 as the prep's) */
+            for (int d = 0; d < 10; d++) c->p.vext[d] = ext[d], v[d] = x_var(&c->p, d);
+            c->ga = expr(L, X, v, 0);
+        }
         return;
     }
     if (!wg) {   /* this kernel packs the weights into a buffer of their own; the conv follows */
