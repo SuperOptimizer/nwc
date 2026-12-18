@@ -12,7 +12,7 @@
    Modes besides the harness': build/examples/nets/scrollsr upscale IN OUT [tile=96 overlap=24 [z y x d h w]] (NET_PT required)
    upscales the zarr array IN (or a box of it) the way upscale_volume does - z-scored by the statistics of its voxels > 0,
    tiles Hann-weighted and summed, the result z-scored and given the input's scale back - into OUT, an f32 zarr v2 array
-   (zstd chunks of 128^3). */
+   (zstd chunks of 128^3); SSR_CMP=<another OUT> prints the difference to it. */
 #define NET_NAME "scrollsr"
 #define NET_PT_DICT "state_dict"
 #define NET_MAIN_EXTRA ssr_main
@@ -297,6 +297,27 @@ static int ssr_upscale(int argc, char **argv)
     const double osd = fmax(sqrt(m2 / (double)nout), 1e-6);
     for (int64_t i = 0; i < nout; i++) out[i] = (float)((out[i] - m1) / osd * sd + mu);
     const double tc = now() - t0;
+    const char *cmp = getenv("SSR_CMP");   /* (SSR_CMP=zarr: the largest and rms difference to another upscale of the same box) */
+    if (cmp && *cmp) {
+        nt_arr *c = nt_arr_open(cmp);
+        int64_t cs[3] = {0};
+        if (c) nt_arr_shape(c, cs);
+        float *r = c && cs[0] == od && cs[1] == oh && cs[2] == ow_ ? malloc((size_t)nout * sizeof *r) : nullptr;
+        if (!r || nt_arr_read(c, (int64_t[]){0, 0, 0, od, oh, ow_}, NT_D_F32, r)) fprintf(stderr, "scrollsr: SSR_CMP %s: not an upscale of this box\n", cmp);
+        else {
+            double e = 0, e2 = 0, rm = 0, rv = 0;
+            for (int64_t i = 0; i < nout; i++) rm += r[i];
+            rm /= (double)nout;
+            for (int64_t i = 0; i < nout; i++) {
+                const double dd = fabs((double)out[i] - r[i]);
+                e = fmax(e, dd), e2 += dd * dd, rv += (r[i] - rm) * (r[i] - rm);
+            }
+            const double rs = sqrt(rv / (double)nout);
+            printf("scrollsr upscale against %s: max %.3g rms %.3g (of its std %.4g)\n", cmp, e / rs, sqrt(e2 / (double)nout) / rs, rs);
+        }
+        free(r);
+        if (c) nt_arr_close(c);
+    }
     if (zarr_write_zstd(argv[3], (int64_t[]){od, oh, ow_}, out)) return fprintf(stderr, "scrollsr: cannot write %s\n", argv[3]), 1;
     printf("scrollsr upscale %lldx%lldx%lld -> %lldx%lldx%lld: %d tiles of %lld^3 (overlap %lld), first %.2f s (compile), then %.2f ms a "
            "tile; %.2f s in all (mu %.4g sd %.4g)\n", (long long)d, (long long)h, (long long)w, (long long)od, (long long)oh,
