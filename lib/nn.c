@@ -57,11 +57,35 @@ nt nt_layer_norm(nt x, nt g, nt b, double eps)
     return y;
 }
 
+/* x + a per-channel constant (a conv's bias) under a norm of a group a channel (InstanceNorm): the norm's output does not depend on
+   it, so the norm reads x alone. Its gradient is zero (autodiff's is a per-channel sum of the norm's input gradient, rounding noise
+   about 0: a 192^3 pass of a map for each such conv in the backward; mega ft Q3: 77 maps, ~27 ms of ~398 ms a step). The forward
+   rounds x, not x + b, where the conv's output is stored (e4m3): a rounding-level change. NWC_GN_BIAS=1: the sum as before */
+static nt chan_const_off(nt x, int groups)
+{
+    const int r = nt_rank(x);
+    const char *e = getenv("NWC_GN_BIAS");
+    if (r < 3 || groups != nt_dim(x, 1) || x->op != OP_ADD || (e && strcmp(e, "0"))) return x;
+    for (int i = 0; i < 2; i++) {
+        const nt_node *c = x->in[i];
+        if (c->op == OP_EXPAND) c = c->in[0];
+        if (c->rank != r || c->shape[1] != x->shape[1]) continue;
+        int chan = 1;
+        for (int a = 0; a < r; a++) chan &= a == 1 || c->shape[a] == 1;
+        if (chan && x->in[1 - i]->rank == r) {
+            int same = 1;
+            for (int a = 0; a < r; a++) same &= x->in[1 - i]->shape[a] == x->shape[a];
+            if (same) return x->in[1 - i];
+        }
+    }
+    return x;
+}
 nt nt_group_norm(nt x, int groups, nt g, nt b, double eps)
 {
     const int r = nt_rank(x);
     const int64_t N = nt_dim(x, 0), C = nt_dim(x, 1);
     if (r < 2 || C % groups) nwc_fail("nt_group_norm: %lld channels in %d groups", (long long)C, groups);
+    x = chan_const_off(x, groups);
     x = nwc_act_store_out(x);   /* NWC_ACT: a conv's output stored by its epilogue, the norm applied where it is read */
     /* the variance as the mean of (x - mean)^2, not E[x^2] - E[x]^2, which cancels when |mean| >> std. A direct conv producing x
        gets both sums from its epilogue (lower.c find_stats: the second about a shift it picks, finished with the mean) */
