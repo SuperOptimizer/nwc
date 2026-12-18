@@ -1521,15 +1521,29 @@ static int stat_ok(const lw *L, const nt_node *t, const nt_node *y, const nt_nod
    would load it an element at a time at the output's places, unstaged. A data gradient's GN-backward sums reloading the
    forward's 4-bit x and recomputing its norm and SiLU ran 10.2 ms where the conv alone runs 4.5 (winding 32 x 32 at 192^3,
    RTX 5060 Ti) and a reduction after it reads both once. NWC_STAT_BIGLD=0: fused anyway */
+/* (or many smaller ones adding up to a quarter: a concat's parts, each loaded under its bounds test - mega2's MEGA2_SLAB=64
+   level-1 GN backward at P1024, 16 slabs' 4-bit outputs of 1/16 each: 21k lines, out of local memory on a 96 GB GPU) */
+static int64_t stat_bigsum(const lw *L, const nt_node *t, const nt_node *y, int depth, int *seen, int *ns)
+{
+    if (t == y || depth > 64) return 0;
+    if (L->slot[t->lix - 1] >= 0 || is_leaf(t)) {
+        if (nwc_numel(t) * 64 < nwc_numel(y)) return 0;
+        for (int j = 0; j < *ns; j++)
+            if (seen[j] == t->lix) return 0;   /* (each buffer once) */
+        if (*ns < 64) seen[(*ns)++] = t->lix;
+        return nwc_numel(t);
+    }
+    int64_t s = 0;
+    for (int k = 0; k < t->nin; k++) s += stat_bigsum(L, t->in[k], y, depth + 1, seen, ns);
+    return s;
+}
 static int stat_bigld(const lw *L, const nt_node *t, const nt_node *y, int depth)
 {
     static int on = -1;
     if (on < 0) on = !(getenv("NWC_STAT_BIGLD") && !strcmp(getenv("NWC_STAT_BIGLD"), "0"));
     if (!on || t == y || depth > 64) return 0;
-    if (L->slot[t->lix - 1] >= 0 || is_leaf(t)) return nwc_numel(t) * 4 >= nwc_numel(y);
-    for (int k = 0; k < t->nin; k++)
-        if (stat_bigld(L, t->in[k], y, depth + 1)) return 1;
-    return 0;
+    int seen[64], ns = 0;
+    return stat_bigsum(L, t, y, depth, seen, &ns) * 4 >= nwc_numel(y);
 }
 /* the direct conv below the operand t, through elementwise ops and reshapes */
 static nt_node *stat_conv(const lw *L, nt_node *t, int depth)
