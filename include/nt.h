@@ -62,6 +62,10 @@ void nt_param_bf16(nt p);
 /* a transformer's token tensor [...][C] its backward pass reads (a GEMM output, an activation): under NWC_TOK_SITES=1 a precision
    site (NWC_PREC), stored in its format in blocks of 32 along C; else y itself */
 nt nt_act_store(nt y);
+/* y (any channel count: a 9-channel head, a 1-channel loss map) stored in fmt (NT_FMT_MX8 / MX4: a ue8m0 scale per 32 consecutive
+   elements of its row-major order; NT_FMT_BF16) - every reader, the backward's too, reads the rounded value; y itself when its
+   last axis is not a multiple of 32 or fmt is negative. Rounded to nearest (seed 0) or stochastically (an odd seed) */
+nt nt_store_rows(nt y, int fmt, uint64_t seed);
 int nt_param_is_bf16(nt p);
 void nt_param_set(nt p, const float *data);                                /* host values into a parameter or state */
 void nt_param_get(nt p, float *data);

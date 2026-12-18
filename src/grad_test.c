@@ -718,3 +718,34 @@ static int test_slice_cat(void)
     return bad;
 }
 NWC_TEST_F(slice_cat, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* nt_store_rows: a 9-channel tensor (a head's) stored e4m3 / e2m1 / bf16 a scale per 32 consecutive elements - each value within
+   the format's rounding of its block's largest, its gradient straight through (the loss's backward reads the stored value) */
+static int test_store_rows(void)
+{
+    const int64_t sh[5] = {1, 9, 2, 3, 32}, n = 9 * 2 * 3 * 32;
+    float *x = malloc(sizeof *x * n), *y = malloc(sizeof *y * n), *g = malloc(sizeof *g * n);
+    for (int64_t i = 0; i < n; i++) x[i] = (float)((i * 37 % 41) - 20) / 8 * (float)(1 + i / 32 % 5);
+    static const int fm[3] = {NT_FMT_MX8, NT_FMT_MX4, NT_FMT_BF16};
+    static const double tol[3] = {0x1p-4, 0x1p-1, 0x1p-8};
+    int bad = 0;
+    for (int f = 0; f < 3; f++) {
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 5, sh, x), s = nt_store_rows(X, fm[f], 0), gr;
+        nt_grad(nt_sum_all(nt_muls(s, 3)), 1, &X, &gr);
+        nt_out(s, y), nt_out(gr, g);
+        nt_step_end();
+        nt_free_all();
+        double e = 0, eg = 0;
+        for (int64_t b = 0; b < n; b += 32) {
+            double m = 0;
+            for (int j = 0; j < 32; j++) m = fmax(m, fabs((double)x[b + j]));
+            for (int j = 0; j < 32; j++) e = fmax(e, fabs((double)y[b + j] - x[b + j]) / m), eg = fmax(eg, fabs(g[b + j] - 3.0));
+        }
+        printf("  fmt %d: max error / block max %.3g (tol %.3g), gradient %.3g\n", fm[f], e, tol[f], eg);
+        bad |= !(e <= tol[f]) || (f < 2 && !(e > 0)) || eg != 0;   /* (bf16 holds these values exactly) */
+    }
+    free(x), free(y), free(g);
+    return bad;
+}
+NWC_TEST_F(store_rows, NWC_T_QUICK | NWC_T_PLAIN);
