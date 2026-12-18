@@ -65,8 +65,9 @@ static int budget_run(void)
 {
     /* (the chunked weight gradients' partials, lower.c conv_partials: 0.44 MB live for a kernel and its sum, which no remedy
        shrinks, more than these small budgets leave; the atomic form here, the environment restored after the test; GroupNorm's
-       gradient by autodiff, as these budgets were set for: the closed form, NWC_NORM_BWD, leaves an arena of 1.11 MB over 1.01) */
-    setenv("NWC_WG_ATOMIC", "1", 1), setenv("NWC_NORM_BWD", "0", 1);
+       gradient by autodiff, as these budgets were set for: the closed form, NWC_NORM_BWD, leaves an arena of 1.11 MB over 1.01;
+       one copy of the conv statistics' exact sums: NWC_ST_REP's 16 outgrow them too) */
+    setenv("NWC_WG_ATOMIC", "1", 1), setenv("NWC_NORM_BWD", "0", 1), setenv("NWC_ST_REP", "1", 1);
     if (env_backend() == BK_REF) return NWC_SKIP;
     /* (the overlap plan's prefetch distance follows the host link's speed, measured on the GPU: pinned to the 12 GB/s the
        budgets below were set for, as a pod's slower link holds more buffers back on the device) */
@@ -150,8 +151,9 @@ static int test_plan_auto(void)
 {
     /* (the chunked weight gradients' partials, lower.c conv_partials: 0.44 MB live for a kernel and its sum, which no remedy
        shrinks, more than these small budgets leave; the atomic form here, the environment restored after the test; GroupNorm's
-       gradient by autodiff, as these budgets were set for: the closed form, NWC_NORM_BWD, leaves an arena of 1.11 MB over 1.01) */
-    setenv("NWC_WG_ATOMIC", "1", 1), setenv("NWC_NORM_BWD", "0", 1);
+       gradient by autodiff, as these budgets were set for: the closed form, NWC_NORM_BWD, leaves an arena of 1.11 MB over 1.01;
+       one copy of the conv statistics' exact sums: NWC_ST_REP's 16 outgrow them too) */
+    setenv("NWC_WG_ATOMIC", "1", 1), setenv("NWC_NORM_BWD", "0", 1), setenv("NWC_ST_REP", "1", 1);
     const int bk = env_backend();
     if (bk == BK_REF) return NWC_SKIP;
     for (int i = 0; i < NL; i++) {
@@ -225,7 +227,7 @@ NWC_TEST_F(plan_auto, NWC_T_QUICK);
    recompute of a slot that kernel writes copied (plan.c remap_pool, fixed since) */
 static int test_plan_recompute_dgrad(void)
 {
-    unsetenv("NWC_WG_ATOMIC");
+    unsetenv("NWC_WG_ATOMIC"), unsetenv("NWC_ST_REP");
     if (env_backend() == BK_REF) return NWC_SKIP;
     for (int i = 0; i < NL; i++) {
         char nm[3][16];
@@ -296,7 +298,7 @@ static void gstep(float *l, float **g, const float *xg)
 }
 static int test_plan_recompute_parts(void)
 {
-    unsetenv("NWC_WG_ATOMIC");
+    unsetenv("NWC_WG_ATOMIC"), unsetenv("NWC_ST_REP");
     if (env_backend() != BK_GPU) return NWC_SKIP;
     for (int i = 0; i < NL; i++) {
         char nm[3][16];

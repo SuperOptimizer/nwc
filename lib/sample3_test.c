@@ -89,3 +89,39 @@ static int test_sample3(void)
     return bad;
 }
 NWC_TEST_F(sample3, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* lower.c's bf16 stores (NWC_STORE_BF16) never round a coordinate: a lattice reaching x 300..330 of a 400-wide volume, linear,
+   the gradient of the volume (a parameter: the floors and weights kept for the backward) on the GPU with every large temporary
+   stored bf16, against the same without. bf16 holds 8 bits: a floor of 301 stored as 300 or 302 moves a voxel's gradient (an
+   error of the order of the gradient); the weights' rounding alone stays near 1e-2 */
+static int test_sample3_coord(void)
+{
+    nwc_set_backend(nwc_backend_default());
+    if (nwc_backend() != BK_GPU) return NWC_SKIP;
+    enum { XD = 2, XH = 3, XW = 400, Q0 = 2, Q1 = 3, Q2 = 61, NQ = Q0 * Q1 * Q2, NV = XD * XH * XW };
+    static float v[NV], lat[3 * 2 * 2 * 2], r[NQ], gv[2][NV];
+    for (int i = 0; i < NV; i++) v[i] = (float)(i % 7);
+    for (int i = 0; i < NQ; i++) r[i] = (float)(1 + i % 5);
+    for (int i = 0; i < 8; i++) {
+        const int k0 = i >> 2, k1 = i >> 1 & 1, k2 = i & 1;
+        lat[i] = (float)(0.3 * k0), lat[8 + i] = (float)(1.7 * k1), lat[16 + i] = (float)(300.37 + 30 * k2);
+    }
+    for (int c = 0; c < 2; c++) {
+        if (c) setenv("NWC_STORE_BF16", "0.000001", 1);
+        nt V = nt_param("s3v", 3, (int64_t[]){XD, XH, XW});
+        nt_param_set(V, v);
+        nt_step_begin();
+        nt L = nt_input(NT_F32, 4, (int64_t[]){3, 2, 2, 2}, lat), R = nt_input(NT_F32, 3, (int64_t[]){Q0, Q1, Q2}, r), M, g;
+        nt y = nt_sample3(V, L, (int64_t[]){Q0, Q1, Q2}, NT_S3_LINEAR, 0, &M);
+        nt_grad(nt_sum_all(nt_mul(y, R)), 1, (nt[]){V}, &g);
+        nt_out(g, gv[c]);
+        nt_step_end();
+        nt_free_all();
+        unsetenv("NWC_STORE_BF16");
+    }
+    double e = 0, m = 0;
+    for (int i = 0; i < NV; i++) e = fmax(e, fabs(gv[0][i] - gv[1][i])), m = fmax(m, fabs(gv[0][i]));
+    printf("  linear x 300..330, the volume's gradient under NWC_STORE_BF16: max |diff| %.2e of max %.2e\n", e, m);
+    return !(m > 0) || e > 2e-2 * m;
+}
+NWC_TEST_F(sample3_coord, NWC_T_QUICK | NWC_T_PLAIN);

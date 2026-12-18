@@ -2723,6 +2723,7 @@ static void roofline(jprog *p)
             k->rmacs = (double)k->dc[1] * (double)k->dc[2] * (double)k->dc[3];
             for (int d = 0; d < 3; d++) k->rmacs *= (double)k->dc[7 + d] * (double)k->dc[10 + d];
             if (k->tmacs > 0) k->rmacs = k->tmacs;
+            if (k->wzn > 1) k->rmacs /= (double)k->wzn;   /* (a wgq z-chunk's share: NWC_WGQ_ZCAP's chunks each counted the whole conv) */
             k->rbf = nwc_conv_bf(k);
         }
     }
@@ -5098,8 +5099,22 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             }
             free(ok), free(has);
         }
+        /* (never a coordinate: what a floor or a cast to an integer reads, and back through elementwise ops and views - a sampler's
+           lattice and its floors, nt_sample3; bf16's 8 bits move an index past 256 and a voxel's fraction everywhere) */
+        char *crd = mb > 0 && backend == BK_GPU ? calloc((size_t)n + 1, 1) : nullptr;
+        for (int j = n - 1; crd && j >= 0; j--) {
+            const nt_node *u = L.g.list[j];
+            const int src = u->op == OP_FLOOR || (u->op == OP_CAST && u->dt != NT_F32);
+            if (!src && !(crd[j] && ((u->op >= OP_NEG && u->op <= OP_WHERE) || (u->op >= OP_RESHAPE && u->op <= OP_FLIP)))) continue;
+            crd[j] = 1;
+            for (int k = 0; k < u->nin; k++) {
+                const int a = u->in[k]->lix - 1;
+                if (a >= 0 && a < n && L.g.list[a] == u->in[k]) crd[a] = 1;
+            }
+        }
         for (int i = 0; mb > 0 && backend == BK_GPU && i < n; i++)
-            if (!store_skip(&L, mat, roots, nr, i, mb, wide, sbc)) p->slot[L.slot[i]].dt = (nt_dtype)ST_BF16, nwc_store_bf16_last++;
+            if (!crd[i] && !store_skip(&L, mat, roots, nr, i, mb, wide, sbc)) p->slot[L.slot[i]].dt = (nt_dtype)ST_BF16, nwc_store_bf16_last++;
+        free(crd);
     }
     if (getenv("NWC_STORE_WHY") && backend == BK_GPU)   /* (the large f32 temporaries left and what reads them) */
         for (int i = 0; i < n; i++) {
