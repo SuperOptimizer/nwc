@@ -30,6 +30,8 @@ typedef struct {
     int ws, cscale, pact, prenorm, q4, q4lv;
     double clip;
     int slab;   /* MEGA2_SLAB: level 0's decoder and head per z-slab of this many planes (lib/mega2.c dec0_slab; 0: whole) */
+    int addjoin;   /* MEGA2_ADDJOIN=1: level 0's decoder join additive - level 1's output 1x1-projected to w[0] channels (at its own
+                      resolution), upsampled, plus the skip - not a concat of the two (lib/mega2.c proj0) */
     int slabenc;   /* MEGA2_SLAB_ENC (1 by default): level 0's encoder convs per z-slab too (enc0_slab) */
 } nt_mega2_cfg;
 typedef struct {
