@@ -26,4 +26,6 @@ grep -q 'fcntl.h ] &&' $LX || { echo "podmcc: $LX is not as expected" >&2; exit 
   sh $MK build/stage0/mcc build/stage0 && EXTFROM=/usr sh $MI build/stage0/mcc "$DEST"; } > build.log 2>&1 &&
     mkdir -p "$DEST/linux-x64" && rm -rf "$DEST/linux-x64/ext" && cp -r /usr/linux-x64/ext "$DEST/linux-x64/ext" ||
     { echo "podmcc: microc $R did not build:" >&2; tail -5 build.log >&2; exit 1; }
+# (its microbuild on PATH too: the Makefiles that look only there - mega's, recon's - build through it as well)
+if [ -x "$DEST/microbuild" ] && [ -w /usr/bin ]; then ln -sf "$DEST/microbuild" /usr/bin/microbuild; fi
 echo "podmcc: mcc $R in $DEST, $(($(date +%s) - t0)) s"
