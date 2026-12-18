@@ -3827,7 +3827,10 @@ static void emit_tc5(sbuf *b, const kern *k, const gcfg *c, int dsplit, const ch
 unsigned nwc_gemm_shm(const kern *k, const gcfg *c)
 {
     const char *pe = getenv("NWC_GEMM_SHMPAD");   /* (an experiment: extra shared bytes, fewer blocks an SM) */
-    return c->prec == GP_TC5 ? (unsigned)(c->tn * (128 + c->bn) * 64 * 2 + 1024) : gemm_mqok(k, c) ? (unsigned)gemm_qs_n(k, c, gemm_qs(k, c)) + (unsigned)(pe ? atoi(pe) : 0) : 0;
+    if (c->prec == GP_TC5) return (unsigned)(c->tn * (128 + c->bn) * 64 * 2 + 1024);
+    if (!gemm_mqok(k, c)) return 0;
+    const unsigned q = (unsigned)gemm_qs_n(k, c, gemm_qs(k, c)), pd = pe ? (unsigned)atoi(pe) : 0;
+    return q + pd <= 101376 ? q + pd : q;
 }
 
 /* ---- a GEMM's row statistics in its epilogue (kern rs, lower.c gemm_rowstats): the accumulators' (row, column, value) are
