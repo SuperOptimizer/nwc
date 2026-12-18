@@ -26,7 +26,7 @@ static const float SCALE = 0.05f;
 static int Wd = 16;
 /* N2I_U8 (default 1): the volume's blocks held and its tiles uploaded as bytes, widened on the device (f32: 4x the bus and host
    memory; jobs 849-851: under nvrm every copy is on the one channel, in line with the kernels - 117 MB each way a 448-row tile) */
-static int U8 = 1, U8O = 1;   /* (N2I_U8OUT, default 1 with N2I_U8: the output's bytes made on the device, the writer's rule there) */
+static int U8 = 1, U8O = 0;   /* (N2I_U8OUT=1 with N2I_U8: the output's bytes made on the device, the writer's rule there) */
 static float Blend = -1, Lo, Kc = 1;   /* blend-back fraction; the input's map to 1/cm: lo + Kc x (u8: Kc = (hi - lo) / 255; f32: 0, 1) */
 static nt P[32];
 static int np;
@@ -390,7 +390,7 @@ static void *wr_blk(void *p)   /* writer thread: the block's core to u8 (skipped
 static int volume(const char *model, const char *in, const char *out)
 {
     U8 = !(getenv("N2I_U8") && !strcmp(getenv("N2I_U8"), "0"));
-    U8O = U8 && !(getenv("N2I_U8OUT") && !strcmp(getenv("N2I_U8OUT"), "0"));
+    U8O = U8 && getenv("N2I_U8OUT") && strcmp(getenv("N2I_U8OUT"), "0");   /* (off by default: +-1 on 3,223 voxels of recon's slab 2, the first ~6 of each 32 slices) */
     const int64_t ZB = getenv("N2I_ZB") ? atoll(getenv("N2I_ZB")) / CZ * CZ : 256;   /* block depth (a multiple of 128) */
     const int64_t YB = getenv("N2I_YB") ? atoll(getenv("N2I_YB")) : 384;              /* block rows (3 blocks in flight, 2 f32 buffers each: ~30 GB of RAM at 8847 columns) */
     char p[1200];
