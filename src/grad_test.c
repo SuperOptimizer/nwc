@@ -520,7 +520,9 @@ static int test_stage_part(void)
     for (int64_t i = 0; i < ns; i++) sk[i] = (float)((i * 29 % 31) - 15) / 16;
     for (int64_t i = 0; i < nw; i++) w[i] = (float)((i * 13 % 17) - 8) / 32;
     const int64_t gn[3] = {nh, ns, nw};
+    const int gpu = nwc_backend() == BK_GPU;   /* (bf16 GEMMs: the staged rounding on the block-scaled mma, lower.c cat_blocks) */
     setenv("NWC_ACT", "mx4", 1);
+    if (gpu) setenv("NWC_GEMM", "bf16", 1);
     int bad = 0, parts = 0;
     for (int pass = 0; pass < 2; pass++) {
         setenv("NWC_STAGE_PART", pass ? "1" : "0", 1);
@@ -540,7 +542,10 @@ static int test_stage_part(void)
         nt_free_all();
     }
     unsetenv("NWC_ACT"), unsetenv("NWC_STAGE_PART");
-    bad |= !parts || memcmp(y[0], y[1], sizeof(float) * ny) != 0;
+    if (gpu) unsetenv("NWC_GEMM");
+    double ey = 0, my = 0;
+    for (int64_t i = 0; i < ny; i++) my = fmax(my, fabs((double)y[0][i])), ey = fmax(ey, fabs((double)y[1][i] - y[0][i]));
+    bad |= !parts || !(ey <= (gpu ? 1e-5 * my : 0));   /* (the GPU's two kernels may sum in another order) */
     double e[3] = {0};
     for (int k = 0; k < 3; k++) {
         double m = 0, d = 0;
@@ -549,7 +554,7 @@ static int test_stage_part(void)
     }
     printf("  stored by part %d, values %s; max difference / max |g|: h %.3g, skip %.3g, w %.3g\n", parts,
            memcmp(y[0], y[1], sizeof(float) * ny) ? "differ" : "equal", e[0], e[1], e[2]);
-    bad |= !(e[0] == 0) || !(e[1] == 0) || !(e[2] < 0.1);
+    bad |= !(e[0] <= (gpu ? 1e-5 : 0)) || !(e[1] <= (gpu ? 1e-5 : 0)) || !(e[2] < 0.1);
     for (int p = 0; p < 2; p++) free(y[p]), free(g[p][0]), free(g[p][1]), free(g[p][2]);
     free(h), free(sk), free(w);
     return bad;
