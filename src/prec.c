@@ -352,6 +352,13 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
                 const char *sr = getenv("NWC_ACT_SR");
                 seti(u, &t->a[6], wf);
                 seti(u, &t->a[7], wf && sr && strcmp(sr, "0") ? (int64_t)(nwc_hash(0x3a6f00d5ull, (uint64_t)t->a[4]) | 1) : 0);
+                /* on the block-scaled mma the prep evaluates g once a position: grad.c's bf16 store of g (NWC_WG_GSTORE, for the bf16
+                   direct kernel's per-16-channel re-evaluation) is a kernel and a round trip for nothing; its readers read g.
+                   NWC_WGQ_GSTORE=1: kept */
+                const nt_node *g = t->in[1];
+                const char *gk = getenv("NWC_WGQ_GSTORE");
+                if (wf && !(gk && !strcmp(gk, "1")) && g->op == OP_QUANT && g->a[0] == NT_FMT_BF16 && g->a[1] == 2 && g->a[4] <= 0)
+                    setp(u, &t->in[1], g->in[0]);
             }
         }
     }
