@@ -33,6 +33,7 @@ void nt_mega2_defaults(nt_mega2_cfg *c)
     c->q4lv = getenv("MEGA2_Q4_LV") ? atoi(getenv("MEGA2_Q4_LV")) : 8;
     c->clip = getenv("MEGA2_CLIP") ? atof(getenv("MEGA2_CLIP")) : 0;
     c->slab = getenv("MEGA2_SLAB") ? atoi(getenv("MEGA2_SLAB")) : 0;
+    c->addjoin = getenv("MEGA2_ADDJOIN") && atoi(getenv("MEGA2_ADDJOIN"));
     c->slabenc = getenv("MEGA2_SLAB_ENC") ? atoi(getenv("MEGA2_SLAB_ENC")) : 1;
 }
 
@@ -143,6 +144,14 @@ static nt zpad(nt x, int64_t lo, int64_t hi)   /* zero planes before and after a
 {
     return !lo && !hi ? x : nt_pad(x, (int64_t[]){0, 0, lo, 0, 0}, (int64_t[]){0, 0, hi, 0, 0});
 }
+/* MEGA2_ADDJOIN: level 1's output projected to w[0] channels by a 1x1 conv at its own resolution (linear: it commutes with the
+   upsample, an eighth of the work), for level 0's join u + skip: no 48-channel concat at full resolution, its first conv 16 -> 16 */
+static nt proj0(const m2p *p, nt h)
+{
+    const int64_t c0 = p->c->w[0], cu = nt_dim(h, 1);
+    nt w = P(p, 5, (int64_t[]){c0, cu, 1, 1, 1}, NT_M2_HE, (double)cu, "dec.0.p.w"), b = P(p, 1, (int64_t[]){c0}, NT_M2_ZERO, 0, "dec.0.p.b");
+    return nt_add(nt_conv(h, w, nullptr, (int[]){0, 0, 0}, nullptr, 1), chan(b, 5));
+}
 /* MEGA2_SLAB=S: level 0's decoder (the upsample of level 1, the concat with the skip, both convs) and the head per z-slab of S
    planes, so no full-resolution working tensor of the step exists whole - its backward (at P512 the step's peak: the up part's
    data gradient, the convs' gradients, 33 + 17 + 17 B a voxel in fp8) a slab at a time. Each slab computes its halo itself
@@ -153,13 +162,14 @@ static nt zpad(nt x, int64_t lo, int64_t hi)   /* zero planes before and after a
 static nt dec0_slab(const m2p *p, nt h, nt sk0, const nt *sks, nt_mega2_out *o)   /* (sks: slab k's skip planes [za, zb), or null: sk0's) */
 {
     const nt_mega2_cfg *c = p->c;
+    if (c->addjoin) h = proj0(p, h);
     const int64_t D = nt_dim(sk0, 2), S = c->slab, nc = nt_dim(h, 2);
     const int64_t H0 = nt_dim(sk0, 3), W0 = nt_dim(sk0, 4), cu = nt_dim(h, 1), cs = nt_dim(sks ? sks[0] : sk0, 1);
     nt gu[2] = {0}, gs[2] = {0};
     if (c->prenorm)
         gu[0] = P(p, 1, (int64_t[]){cu}, NT_M2_ONE, 0, "dec.%d.nu.%c", 0, 'g'), gu[1] = P(p, 1, (int64_t[]){cu}, NT_M2_ZERO, 0, "dec.%d.nu.%c", 0, 'b'),
         gs[0] = P(p, 1, (int64_t[]){cs}, NT_M2_ONE, 0, "dec.%d.ns.%c", 0, 'g'), gs[1] = P(p, 1, (int64_t[]){cs}, NT_M2_ZERO, 0, "dec.%d.ns.%c", 0, 'b');
-    const cbp q1 = cbs_par(p, cu + cs, c->w[0], "dec", 0, 1), q2 = cbs_par(p, c->w[0], c->w[0], "dec", 0, 2);
+    const cbp q1 = cbs_par(p, c->addjoin ? cu : cu + cs, c->w[0], "dec", 0, 1), q2 = cbs_par(p, c->w[0], c->w[0], "dec", 0, 2);
     const int64_t c0 = c->w[0];
     nt hw = P(p, 5, (int64_t[]){c->out, c0, 1, 1, 1}, NT_M2_HE, (double)c0, "head.w"), hb = P(p, 1, (int64_t[]){c->out}, NT_M2_ZERO, 0, "head.b");
     nt ys[256], fs[256];
@@ -171,7 +181,8 @@ static nt dec0_slab(const m2p *p, nt h, nt sk0, const nt *sks, nt_mega2_out *o) 
         nt u = zsl(nt_upsample_linear(zsl(h, ca, cb), (int64_t[]){2 * (cb - ca), H0, W0}, 0), za - 2 * ca, zb - 2 * ca), sk = sks ? sks[ns] : zsl(sk0, za, zb);
         if (c->prenorm)
             u = nt_group_norm(u, cu < 8 ? (int)cu : 8, gu[0], gu[1], 1e-5), sk = nt_group_norm(sk, cs < 8 ? (int)cs : 8, gs[0], gs[1], 1e-5);
-        nt x = nt_concat(2, (nt[]){zpad(u, a1 == 0, b1 == D), zpad(sk, a1 == 0, b1 == D)}, 1);   /* (padded by part: stage_part stores the up part alone) */
+        nt x = c->addjoin ? zpad(nt_add(u, sk), a1 == 0, b1 == D)
+                          : nt_concat(2, (nt[]){zpad(u, a1 == 0, b1 == D), zpad(sk, a1 == 0, b1 == D)}, 1);   /* (padded by part: stage_part stores the up part alone) */
         nt y1 = zpad(cbs_apply(p, &q1, x, 1, (int[]){0, 1, 1}), a == 0, b == D);
         fs[ns] = cbs_apply(p, &q2, y1, 1, (int[]){0, 1, 1});
         ys[ns] = nt_add(nt_conv(fs[ns], hw, nullptr, (int[]){0, 0, 0}, nullptr, 1), chan(hb, 5));
@@ -255,9 +266,10 @@ nt nt_mega2_forward(const nt_mega2_cfg *c, nt x, nt_mega2_out *o, nt_mega2_par p
     for (int l = L - 2; l >= sl; l--) {
         int64_t sz[3];
         for (int d = 0; d < 3; d++) sz[d] = nt_dim(skip[l], 2 + d);
-        nt u = nt_upsample_linear(h, sz, 0), sk = skip[l];
+        const int aj = c->addjoin && l == 0;
+        nt u = nt_upsample_linear(aj ? proj0(&p, h) : h, sz, 0), sk = skip[l];
         if (c->prenorm) u = gn(&p, u, "dec.%d.nu.%c", l), sk = gn(&p, sk, "dec.%d.ns.%c", l);
-        h = nt_concat(2, (nt[]){u, sk}, 1);
+        h = aj ? nt_add(u, sk) : nt_concat(2, (nt[]){u, sk}, 1);
         h = cbs(&p, h, c->w[l], 1, "dec", l, 1);
         h = cbs(&p, h, c->w[l], 1, "dec", l, 2);
         if (o) o->lv[l] = h;
