@@ -1,0 +1,95 @@
+/* mega2 (include/nt_mega2.h) */
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "nt_mega2.h"
+
+void nt_mega2_defaults(nt_mega2_cfg *c)
+{
+    memset(c, 0, sizeof *c);
+    static const int w[6] = {16, 32, 64, 96, 128, 384};
+    c->levels = 6, c->blocks = 4, c->heads = 8, c->out = 8, c->mlp = 1024, c->rope_base = 10000;
+    memcpy(c->w, w, sizeof w);
+}
+
+typedef struct { nt_mega2_par par; void *ctx; } m2p;
+static nt P(const m2p *p, int rank, const int64_t *sh, int init, double a, const char *fmt, ...)
+{
+    char n[96];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(n, sizeof n, fmt, ap);
+    va_end(ap);
+    return p->par(p->ctx, n, rank, sh, init, a);
+}
+static nt chan(nt v, int rank)   /* [C] -> [1][C][1..] */
+{
+    int64_t s[NT_MAXDIM] = {1, nt_dim(v, 0)};
+    for (int i = 2; i < rank; i++) s[i] = 1;
+    return nt_reshape(v, rank, s);
+}
+/* conv3 (stride s) + bias, GroupNorm(8) + SiLU; names pre.c<k>.{w,b} pre.n<k>.{g,b} */
+static nt cbs(const m2p *p, nt x, int64_t co, int s, const char *pre, int l, int k)
+{
+    const int64_t ci = nt_dim(x, 1);
+    nt w = P(p, 5, (int64_t[]){co, ci, 3, 3, 3}, NT_M2_HE, (double)(ci * 27), "%s.%d.c%d.w", pre, l, k);
+    nt b = P(p, 1, (int64_t[]){co}, NT_M2_ZERO, 0, "%s.%d.c%d.b", pre, l, k);
+    nt g = P(p, 1, (int64_t[]){co}, NT_M2_ONE, 0, "%s.%d.n%d.g", pre, l, k), be = P(p, 1, (int64_t[]){co}, NT_M2_ZERO, 0, "%s.%d.n%d.b", pre, l, k);
+    nt y = nt_add(nt_conv(x, w, (int[]){s, s, s}, (int[]){1, 1, 1}, nullptr, 1), chan(b, 5));
+    return nt_silu(nt_group_norm(y, co < 8 ? (int)co : 8, g, be, 1e-5));
+}
+static const float *grid(int64_t D, int64_t H, int64_t W)   /* (kept per grid: a few sizes in a process) */
+{
+    static struct { int64_t d, h, w; float *p; } c[8];
+    static int n;
+    for (int i = 0; i < n; i++)
+        if (c[i].d == D && c[i].h == H && c[i].w == W) return c[i].p;
+    float *p = malloc(sizeof(float) * 3 * (size_t)(D * H * W));
+    nt_grid_pos(p, 0, (int)D, (int)H, (int)W);
+    if (n < 8) c[n].d = D, c[n].h = H, c[n].w = W, c[n++].p = p;
+    return p;
+}
+nt nt_mega2_forward(const nt_mega2_cfg *c, nt x, nt_mega2_out *o, nt_mega2_par par, void *ctx)
+{
+    const m2p p = {par, ctx};
+    const int L = c->levels;
+    nt skip[8], h = x;
+    for (int l = 0; l < L; l++) {
+        if (l) h = cbs(&p, h, c->w[l], 2, "down", l, 0);
+        h = cbs(&p, h, c->w[l], 1, "enc", l, 1);
+        h = cbs(&p, h, c->w[l], 1, "enc", l, 2);
+        skip[l] = h;
+    }
+    const int64_t N = nt_dim(h, 0), C = nt_dim(h, 1), D = nt_dim(h, 2), H = nt_dim(h, 3), W = nt_dim(h, 4), F = c->mlp;
+    nt t = nt_transpose(nt_reshape(h, 3, (int64_t[]){N, C, -1}), 1, 2);
+    for (int b = 0; b < c->blocks; b++) {
+        const char *f = "bott.%d.%s";
+        nt_attn_block_p a = {c->heads, grid(D, H, W), c->rope_base,
+                             P(&p, 1, (int64_t[]){C}, NT_M2_ONE, 0, f, b, "ln1g"), P(&p, 1, (int64_t[]){C}, NT_M2_ZERO, 0, f, b, "ln1b"),
+                             P(&p, 2, (int64_t[]){C, 3 * C}, NT_M2_NORMAL, 0.05, f, b, "wqkv"), P(&p, 1, (int64_t[]){3 * C}, NT_M2_ZERO, 0, f, b, "bqkv"),
+                             P(&p, 1, (int64_t[]){C}, NT_M2_ONE, 0, f, b, "qg"), P(&p, 1, (int64_t[]){C}, NT_M2_ONE, 0, f, b, "kg"),
+                             P(&p, 2, (int64_t[]){C, C}, NT_M2_ZERO, 0, f, b, "wo"), P(&p, 1, (int64_t[]){C}, NT_M2_ZERO, 0, f, b, "bo"),
+                             P(&p, 1, (int64_t[]){C}, NT_M2_ONE, 0, f, b, "ln2g"), P(&p, 1, (int64_t[]){C}, NT_M2_ZERO, 0, f, b, "ln2b"),
+                             P(&p, 2, (int64_t[]){C, 2 * F}, NT_M2_NORMAL, 0.05, f, b, "w1"), P(&p, 1, (int64_t[]){2 * F}, NT_M2_ZERO, 0, f, b, "b1"),
+                             P(&p, 2, (int64_t[]){F, C}, NT_M2_ZERO, 0, f, b, "w2"), P(&p, 1, (int64_t[]){C}, NT_M2_ZERO, 0, f, b, "b2")};
+        t = nt_attn_block(t, &a);
+    }
+    if (o) memset(o, 0, sizeof *o), o->tok = t;
+    h = nt_reshape(nt_transpose(t, 1, 2), 5, (int64_t[]){N, C, D, H, W});
+    if (o) o->lv[L - 1] = h;
+    for (int l = L - 2; l >= 0; l--) {
+        int64_t sz[3];
+        for (int d = 0; d < 3; d++) sz[d] = nt_dim(skip[l], 2 + d);
+        h = nt_concat(2, (nt[]){nt_upsample_linear(h, sz, 0), skip[l]}, 1);
+        h = cbs(&p, h, c->w[l], 1, "dec", l, 1);
+        h = cbs(&p, h, c->w[l], 1, "dec", l, 2);
+        if (o) o->lv[l] = h;
+    }
+    if (o) o->f0 = h;
+    const int64_t c0 = nt_dim(h, 1);
+    nt hw = P(&p, 5, (int64_t[]){c->out, c0, 1, 1, 1}, NT_M2_HE, (double)c0, "head.w"), hb = P(&p, 1, (int64_t[]){c->out}, NT_M2_ZERO, 0, "head.b");
+    nt y = nt_add(nt_conv(h, hw, nullptr, (int[]){0, 0, 0}, nullptr, 1), chan(hb, 5));
+    if (o) o->heads = y;
+    return y;
+}

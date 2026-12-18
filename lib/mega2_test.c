@@ -1,0 +1,86 @@
+/* mega2 (lib/mega2.c) on the backend under test against the double reference (ref.c): a small instance - 3 levels 8 16 24,
+   one attention block of 4 heads of 6 (RoPE over a 2^3 grid), SwiGLU 32, 8 outputs, P8, two samples - its heads, its
+   level-5 tokens and every parameter's gradient of an MSE, every parameter drawn normal (the zero-initialised projections too,
+   so that the attention block counts). Then the parameter names and count of the default (6-level) net. */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "jit.h"
+#include "nt_mega2.h"
+
+typedef struct { nt p[256]; char name[256][48]; int n, k; } m2ps;
+static nt tpar(void *ctx, const char *name, int rank, const int64_t *shape, int init, double a)
+{
+    (void)init, (void)a;
+    m2ps *s = ctx;
+    if (s->k < s->n) return s->p[s->k++];
+    nt p = nt_param(name, rank, shape);
+    nt_init_normal(p, 0.3, (uint64_t)(s->n + 1));
+    snprintf(s->name[s->n], sizeof s->name[0], "%s", name);
+    s->p[s->n++] = p, s->k++;
+    return p;
+}
+static nt cpar(void *ctx, const char *name, int rank, const int64_t *shape, int init, double a)   /* (counts only) */
+{
+    (void)name, (void)init, (void)a;
+    int64_t *n = ctx, m = 1;
+    for (int i = 0; i < rank; i++) m *= shape[i];
+    n[0] += m, n[1]++;
+    return nt_param(name, rank, shape);
+}
+static int test_mega2_ref(void)
+{
+    enum { B = 2, P = 8, NO = B * 8 * P * P * P, NT_ = B * 8 * 24 };
+    static float x[B * P * P * P], t[NO], y[2][NO], tok[2][NT_], *g[2];
+    for (int i = 0; i < B * P * P * P; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    for (int i = 0; i < NO; i++) t[i] = (float)cos(i * 0.13);
+    nt_mega2_cfg c;
+    nt_mega2_defaults(&c);
+    c.levels = 3, c.w[0] = 8, c.w[1] = 16, c.w[2] = 24, c.blocks = 1, c.heads = 4, c.mlp = 32;
+    const int bk = nwc_backend_default();
+    int64_t np = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        nwc_set_backend(pass ? bk : BK_REF);
+        static m2ps s;
+        memset(&s, 0, sizeof s);
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 5, (int64_t[]){B, 1, P, P, P}, x), T = nt_input(NT_F32, 5, (int64_t[]){B, 8, P, P, P}, t);
+        nt_mega2_out o;
+        nt Y = nt_mega2_forward(&c, X, &o, tpar, &s);
+        nt gr[256];
+        nt_grad(nt_mean_all(nt_square(nt_sub(Y, T))), s.n, s.p, gr);
+        if (!pass) {
+            np = 0;
+            for (int i = 0; i < s.n; i++) np += nt_numel(s.p[i]);
+            g[0] = malloc(sizeof(float) * (size_t)np), g[1] = malloc(sizeof(float) * (size_t)np);
+        }
+        nt_out(Y, y[pass]), nt_out(o.tok, tok[pass]);
+        int64_t off = 0;
+        for (int i = 0; i < s.n; i++) nt_out(gr[i], g[pass] + off), off += nt_numel(s.p[i]);
+        nt_step_end();
+        nt_free_all();
+    }
+    nwc_set_backend(bk);
+    double ey = 0, et = 0, eg = 0, gs = 0;
+    for (int i = 0; i < NO; i++) ey = fmax(ey, fabs(y[0][i] - y[1][i]) / (1 + fabs(y[0][i])));
+    for (int i = 0; i < NT_; i++) et = fmax(et, fabs(tok[0][i] - tok[1][i]) / (1 + fabs(tok[0][i])));
+    for (int64_t i = 0; i < np; i++) gs = fmax(gs, fabs(g[0][i]));
+    for (int64_t i = 0; i < np; i++) eg = fmax(eg, fabs(g[0][i] - g[1][i]) / (gs + 1e-30));
+    printf("  heads max rel %.1e, tokens %.1e, gradients (of the largest, %.2g) %.1e over %lld values\n", ey, et, gs, eg, (long long)np);
+    free(g[0]), free(g[1]);
+    /* the default net's parameters: names in the documented order, 22.2M counting the head */
+    int64_t cnt[2] = {0, 0};
+    nwc_set_backend(BK_CPU);
+    nt_step_begin();
+    nt_mega2_defaults(&c);
+    static float x32[32 * 32 * 32];
+    nt X = nt_input(NT_F32, 5, (int64_t[]){1, 1, 32, 32, 32}, x32);
+    (void)nt_mega2_forward(&c, X, nullptr, cpar, cnt);
+    nt_step_end();
+    nt_free_all();
+    nwc_set_backend(bk);
+    printf("  the default net: %lld parameters in %lld tensors\n", (long long)cnt[0], (long long)cnt[1]);
+    return !(ey < 1e-4 && et < 1e-4 && eg < 1e-3) || cnt[1] != 6 * 8 + 5 * 4 + 5 * 8 + 4 * 14 + 2;
+}
+NWC_TEST_F(mega2_ref, NWC_T_QUICK | NWC_T_PLAIN);

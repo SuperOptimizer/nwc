@@ -9,7 +9,10 @@
    into a ConvBlock3D (up2_skip: with the input upsampled), and adds a 1^3 conv of them to the upsampled input.
    The configuration is the checkpoint's ("config": base_ch, head, res_block, up2_blocks, up2_skip, in_ch / use_dog); without
    NET_PT: SSR_BASE (48), SSR_HEAD (tri). Real: 96^3 tiles, overlap 24.
-   Modes besides the harness': build/examples/nets/scrollsr upscale IN OUT [tile=96 overlap=24 [z y x d h w]] [--down 2] (NET_PT required)
+   sr4 (scale 4: the checkpoint's config "scale", else SSR_SCALE=4): after the up2 stage a second of the same form ("expand4"
+   with the shuffle head, "up4"), the base trilinear 4x; mega2's 9 um -> 2.4 um input path (mega docs/plan.md S0).
+   Modes besides the harness': train / eval on sr pairs (below, before ssr_main); build/examples/nets/scrollsr upscale IN OUT [tile=96 overlap=24 [z y x d h w]] [--down 2|4] (NET_PT required;
+   the output at the scale, --down a divisor of it)
    upscales the zarr array IN (or a box of it) the way upscale_volume does - z-scored by the statistics of its voxels > 0,
    tiles Hann-weighted and summed, the result z-scored and given the input's scale back - into OUT, an f32 zarr v2 array
    (zstd chunks of 128^3), streamed: memory 2 tiles deep at 2x; --down 2 mean-pools it back to the input's grid as it goes (the
@@ -24,7 +27,7 @@
 #include <zstd.h>
 
 static struct {
-    int init, base, in_ch, shuffle, res, up2_blocks, up2_skip;
+    int init, base, in_ch, shuffle, res, up2_blocks, up2_skip, scale;
 } SC;
 
 /* a number or boolean of the JSON object text j (no nesting needed: the config is flat) */
@@ -49,7 +52,8 @@ static void ssr_cfg(void)
     const char *h = j ? strstr(j, "\"head\"") : nullptr;
     SC.shuffle = h ? strstr(h, "\"shuffle\"") == strchr(h + 6, '"') : getenv("SSR_HEAD") && !strcmp(getenv("SSR_HEAD"), "shuffle");
     SC.res = jval(j, "res_block", 0), SC.up2_blocks = jval(j, "up2_blocks", 1), SC.up2_skip = jval(j, "up2_skip", 0);
-    if (jval(j, "scale", 2) != 2) fprintf(stderr, "scrollsr: only scale 2 is ported\n"), exit(2);
+    SC.scale = jval(j, "scale", getenv("SSR_SCALE") ? atoi(getenv("SSR_SCALE")) : 2);
+    if (SC.scale != 2 && SC.scale != 4) fprintf(stderr, "scrollsr: scale %d (2 or 4)\n", SC.scale), exit(2);
     free(j);
 }
 
@@ -152,7 +156,7 @@ static nt net_forward(nt x, int train)
     nt b = cblock(nt_avg_pool(s2, two, nullptr, nullptr), "e3", 4 * c, SC.res);
     nt u2 = cblock(cat2(up2(b), s2), "d2", 2 * c, SC.res);
     nt u1 = cblock(cat2(up2(u2), s1), "d1", c, SC.res);
-    nt base = up2(x);
+    nt base = SC.scale == 4 ? nt_upsample_linear(x, (int64_t[]){4 * nt_dim(x, 2), 4 * nt_dim(x, 3), 4 * nt_dim(x, 4)}, 0) : up2(x);
     nt e = SC.shuffle ? nt_pixel_shuffle(nconv(u1, "expand", 8 * c, 3, 1), two) : up2(u1);
     if (SC.up2_skip) e = cat2(e, up2(in));
     nt u = cblock(e, "up2", c, SC.res);
@@ -161,7 +165,22 @@ static nt net_forward(nt x, int train)
         snprintf(n, sizeof n, "up2_extra.%d", i - 1);
         u = cblock(u, n, c, 1);
     }
+    if (SC.scale == 4) {   /* (sr4: a second 2x stage of the same form, "up4"; its skip the input at 4x) */
+        nt e4 = SC.shuffle ? nt_pixel_shuffle(nconv(u, "expand4", 8 * c, 3, 1), two) : up2(u);
+        if (SC.up2_skip) e4 = cat2(e4, up2(up2(in)));
+        u = cblock(e4, "up4", c, SC.res);
+    }
     return nt_add(base, nconv(u, "out", 1, 1, 1));
+}
+
+/* the weights: NET_PT (a torch checkpoint, every parameter), else SSR_CKPT (an nwc checkpoint of scrollsr train; its scale is
+   SSR_SCALE's), else the init. 0, or -1 */
+static int ssr_weights(void)
+{
+    const char *c = getenv("SSR_CKPT");
+    if (getenv("NET_PT") && *getenv("NET_PT")) return net_pt();
+    if (c && *c && nt_load(c)) return fprintf(stderr, "scrollsr: SSR_CKPT %s: cannot load\n", c), -1;
+    return 0;
 }
 
 /* ---- upscale: upscale.py's upscale_volume (mode unet), tiled and Hann-blended, streamed ----
@@ -217,13 +236,14 @@ static int ssr_upscale(int argc, char **argv)
 {
     const char *pos[16];
     int np = 0, down = 1, u8 = 0;
+    const int R = SC.scale;
     for (int i = 2; i < argc; i++)
         if (!strcmp(argv[i], "--down") && i + 1 < argc) down = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--u8")) u8 = 1;
         else if (np < 16) pos[np++] = argv[i];
-    if (np < 2 || !getenv("NET_PT") || (down != 1 && down != 2))
-        return fprintf(stderr, "usage: NET_PT=ckpt.pt %s upscale IN.zarr OUT.zarr [tile=96 overlap=24 [z y x d h w]] [--down 1|2] [--u8]\n", argv[0]), 2;
-    const int64_t T = np > 2 ? atoll(pos[2]) : 96, ov = np > 3 ? atoll(pos[3]) : 24, S2 = 2 * T;
+    if (np < 2 || (!getenv("NET_PT") && !getenv("SSR_CKPT") && !getenv("SSR_RANDOM")) || down < 1 || R % down)   /* (SSR_RANDOM=1: the random init, a test) */
+        return fprintf(stderr, "usage: NET_PT=ckpt.pt %s upscale IN.zarr OUT.zarr [tile=96 overlap=24 [z y x d h w]] [--down 1|2|4 (a divisor of the scale)] [--u8]\n", argv[0]), 2;
+    const int64_t T = np > 2 ? atoll(pos[2]) : 96, ov = np > 3 ? atoll(pos[3]) : 24, S2 = R * T;
     if (T % 4 || ov >= T || ov < 0) return fprintf(stderr, "scrollsr: tile %lld (a multiple of 4) and overlap %lld\n", (long long)T, (long long)ov), 2;
     nt_arr *a = nt_arr_open(pos[0]);
     if (!a) return fprintf(stderr, "scrollsr: %s: %s\n", pos[0], nt_data_error()), 1;
@@ -248,19 +268,19 @@ static int ssr_upscale(int argc, char **argv)
     }
     const int fg = nfg > 1000;
     const double nn = fg ? (double)nfg : (double)(d * hw), mu = (fg ? sf : sa) / nn, sd = fmax(sqrt(fmax((fg ? qf : qa) / nn - mu * mu, 0)), 1e-6);
-    const int64_t dp = d > T ? d : T, hp = h > T ? h : T, wp = w > T ? w : T, OH = 2 * hp, OW = 2 * wp;   /* (smaller: reflect-padded) */
-    const int64_t od = 2 * d, oh = 2 * h, ow = 2 * w, sh[3] = {od / down, oh / down, ow / down};
+    const int64_t dp = d > T ? d : T, hp = h > T ? h : T, wp = w > T ? w : T, OH = R * hp, OW = R * wp;   /* (smaller: reflect-padded) */
+    const int64_t od = R * d, oh = R * h, ow = R * w, sh[3] = {od / down, oh / down, ow / down};
     float *hn = malloc((size_t)S2 * sizeof *hn);
     for (int64_t i = 0; i < S2; i++) hn[i] = fmaxf((float)(0.5 - 0.5 * cos(2 * M_PI * (double)i / (double)(S2 - 1))), 1e-3f);
     int nz, ny, nx;
     int64_t *zs = starts(dp, T, T - ov, &nz), *ys = starts(hp, T, T - ov, &ny), *xs = starts(wp, T, T - ov, &nx);
     float *W[3];   /* the weight sums along each axis */
-    const int64_t *st3[3] = {zs, ys, xs}, ext[3] = {2 * dp, OH, OW};
+    const int64_t *st3[3] = {zs, ys, xs}, ext[3] = {R * dp, OH, OW};
     const int n3[3] = {nz, ny, nx};
     for (int k = 0; k < 3; k++) {
         W[k] = calloc((size_t)ext[k], sizeof *W[k]);
         for (int i = 0; i < n3[k]; i++)
-            for (int64_t o = 0; o < S2; o++) W[k][2 * st3[k][i] + o] += hn[o];
+            for (int64_t o = 0; o < S2; o++) W[k][R * st3[k][i] + o] += hn[o];
     }
     if (mkdir(pos[1], 0755) && errno != EEXIST) return fprintf(stderr, "scrollsr: cannot make %s\n", pos[1]), 1;
     char zp[1200];
@@ -296,7 +316,7 @@ static int ssr_upscale(int argc, char **argv)
                 nt_step_end();
                 if (!ntl) {
                     first = now() - ts;
-                    if (net_pt()) return 1;   /* (the parameters exist now: the checkpoint's values, and the tile again) */
+                    if (ssr_weights()) return 1;   /* (the parameters exist now: the checkpoint's values, and the tile again) */
                     nt_step_begin();
                     NP.k = 0;
                     nt_out(net_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, tin), 0), tout);
@@ -306,13 +326,13 @@ static int ssr_upscale(int argc, char **argv)
                 for (int64_t z = 0; z < S2; z++)
                     for (int64_t y = 0; y < S2; y++) {
                         const float hzy = hn[z] * hn[y];
-                        float *o = F + ((2 * z0 - fb + z) * OH + 2 * y0 + y) * OW + 2 * x0;
+                        float *o = F + ((R * z0 - fb + z) * OH + R * y0 + y) * OW + R * x0;
                         const float *p = tout + (z * S2 + y) * S2;
                         for (int64_t x = 0; x < S2; x++) o[x] += p[x] * hzy * hn[x];
                     }
             }
         /* the planes no later row reaches: divided by the weight sums, counted, pooled, staged and written by chunk rows */
-        const int64_t fe = iz + 1 < nz ? 2 * zs[iz + 1] : 2 * dp;
+        const int64_t fe = iz + 1 < nz ? R * zs[iz + 1] : R * dp;
         for (int64_t p = fb; p < fe && p < od; p++) {
             float *f = F + (p - fb) * OH * OW;
             for (int64_t y = 0; y < oh; y++)
@@ -320,15 +340,21 @@ static int ssr_upscale(int argc, char **argv)
                     const float r = f[y * OW + x] / fmaxf(W[0][p] * W[1][y] * W[2][x], 1e-6f);
                     f[y * OW + x] = r, m1 += r, m2 += (double)r * r;
                 }
-            if (down == 2 && p % 2 == 0) continue;
+            if ((p + 1) % down) continue;
             float *s = stg + ns * sh[1] * sh[2];
             for (int64_t y = 0; y < sh[1]; y++)
                 for (int64_t x = 0; x < sh[2]; x++)
                     if (down == 1) s[y * sh[2] + x] = f[y * OW + x];
-                    else {
-                        const float *g = f - OH * OW;   /* (the plane pair p - 1, p) */
+                    else if (down == 2) {
+                        const float *g = f - OH * OW;   /* (the plane pair p - 1, p: the 2x form's sum, its order kept) */
                         const int64_t i = 2 * y * OW + 2 * x;
                         s[y * sh[2] + x] = (g[i] + g[i + 1] + g[i + OW] + g[i + OW + 1] + f[i] + f[i + 1] + f[i + OW] + f[i + OW + 1]) * 0.125f;
+                    } else {   /* (the down^3 block ending at plane p: planes p - down + 1 .. p, all in F - fb is a multiple of R) */
+                        float a = 0;
+                        for (int dz = 0; dz < down; dz++)
+                            for (int dy = 0; dy < down; dy++)
+                                for (int dx = 0; dx < down; dx++) a += f[-(int64_t)dz * OH * OW + (down * y + dy) * OW + down * x + dx];
+                        s[y * sh[2] + x] = a / (float)(down * down * down);
                     }
             if (++ns == ZC) {
                 if (write_row(pos[1], crow++, stg, ns, sh, cb)) return fprintf(stderr, "scrollsr: cannot write %s\n", pos[1]), 1;
@@ -385,13 +411,315 @@ static int ssr_upscale(int argc, char **argv)
     }
     printf("scrollsr upscale %lldx%lldx%lld -> %lldx%lldx%lld%s: %d tiles of %lld^3 (overlap %lld), first %.2f s (compile), then %.2f ms a "
            "tile; %.2f s in all (mu %.4g sd %.4g)\n", (long long)d, (long long)h, (long long)w, (long long)sh[0], (long long)sh[1],
-           (long long)sh[2], down == 2 ? " (2x, mean-pooled back)" : "", ntl, (long long)T, (long long)ov, first, ntl > 1 ? run / (ntl - 1) * 1e3 : 0.0, now() - t0, mu, sd);
+           (long long)sh[2], down > 1 ? " (mean-pooled back)" : "", ntl, (long long)T, (long long)ov, first, ntl > 1 ? run / (ntl - 1) * 1e3 : 0.0, now() - t0, mu, sd);
     free(rd), free(in), free(F), free(stg), free(cb), free(hn), free(zs), free(ys), free(xs), free(W[0]), free(W[1]), free(W[2]);
+    nt_free_all();
+    return 0;
+}
+
+/* ---- train / eval on sr pairs (mega tools/sr4pairs.py: DIR/lr.u8.zst C^3 (64), DIR/hr.u8.zst (R C)^3, u8 z y x zstd frames;
+   INDEX: name split kind scroll scan lr_um hr_um dir, '#' comments) ----
+   scrollsr train INDEX OUTDIR [steps=20000]: random SSR_CROP^3 (32) input crops of the train split, B SSR_B (2), flips and axis
+   permutations; input and target each z-scored by its own pair's foreground (voxels > 0) statistics, the way upscale's input is
+   and its output is given back; loss: L1 over the target's foreground. AdamW, SSR_LR (2e-4), linear warm-up of 500 steps and
+   a cosine to 0.05x; SSR_INIT=file.pt: the torch checkpoint's parameters of the same names (r7_clean: everything but expand4 /
+   up4, new at scale 4); SSR_CKPT: resume (weights and optimiser); OUTDIR/ckpt-<step>.nwc every SSR_SAVE (2000) steps and
+   last.nwc at the end; the held split's eval (below; SSR_EVALN pairs, 200) every SSR_EVAL (2000) steps.
+   scrollsr eval INDEX [held|train] [max=400]: per kind (deg, real), the mean PSNR of the net (SSR_CKPT / NET_PT) and of trilinear
+   upsampling on SSR_EVALCROP^3 (48) input crops at each pair's centre, both matched to the target's foreground mean and std,
+   scored on the target's foreground with a border of R voxels left out; and on its sheet edges (the voxels of the top 20% of the
+   target's gradient magnitude). */
+typedef struct { char dir[600]; int held, real; } ssr_pair;
+static int ssr_index(const char *path, ssr_pair **out)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return fprintf(stderr, "scrollsr: cannot open %s\n", path), -1;
+    char ln[2048];
+    int n = 0, cap = 0;
+    ssr_pair *P = nullptr;
+    while (fgets(ln, sizeof ln, f)) {
+        if (ln[0] == '#' || ln[0] == '\n') continue;
+        char *fld[8] = {0}, *sv = nullptr;
+        int k = 0;
+        for (char *t = strtok_r(ln, "\t\n", &sv); t && k < 8; t = strtok_r(nullptr, "\t\n", &sv)) fld[k++] = t;
+        if (k < 8) continue;
+        if (n == cap) P = realloc(P, (size_t)(cap = cap ? 2 * cap : 1024) * sizeof *P);
+        snprintf(P[n].dir, sizeof P[n].dir, "%s", fld[7]);
+        P[n].held = !strcmp(fld[1], "held"), P[n].real = !strcmp(fld[2], "real"), n++;
+    }
+    fclose(f);
+    *out = P;
+    return n;
+}
+static uint8_t *ssr_zread(const char *dir, const char *name, int64_t n)
+{
+    char p[700];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    FILE *f = fopen(p, "rb");
+    if (!f) return fprintf(stderr, "scrollsr: cannot open %s\n", p), nullptr;
+    fseek(f, 0, SEEK_END);
+    const long L = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    void *z = malloc((size_t)L);
+    uint8_t *o = malloc((size_t)n);
+    const int ok = fread(z, 1, (size_t)L, f) == (size_t)L && ZSTD_decompress(o, (size_t)n, z, (size_t)L) == (size_t)n;
+    fclose(f), free(z);
+    if (!ok) return fprintf(stderr, "scrollsr: %s: not %lld bytes of zstd\n", p, (long long)n), free(o), nullptr;
+    return o;
+}
+static void ssr_stats(const uint8_t *v, int64_t n, double *mu, double *sd)   /* (the foreground's; all voxels if 1000 or fewer) */
+{
+    double s = 0, q = 0, sa = 0, qa = 0;
+    int64_t k = 0;
+    for (int64_t i = 0; i < n; i++) {
+        const double x = v[i];
+        sa += x, qa += x * x;
+        if (v[i]) s += x, q += x * x, k++;
+    }
+    const int fg = k > 1000;
+    const double nn = fg ? (double)k : (double)n;
+    *mu = (fg ? s : sa) / nn, *sd = fmax(sqrt(fmax((fg ? q : qa) / nn - *mu * *mu, 0)), 1e-6);
+}
+/* the c^3 crop at o (input voxels) of a pair, and its (R c)^3 target, axes permuted (perm) and flipped (flip's bits); z-scored;
+   m: the target's foreground */
+static void ssr_crop(const uint8_t *lr, const uint8_t *hr, int64_t C, int R, const int64_t o[3], int64_t c, const int perm[3], int flip,
+                     double ml, double sl, double mh, double sh, float *x, float *t, float *m)
+{
+    for (int pass = 0; pass < 2; pass++) {
+        const int64_t S = pass ? R * C : C, n = pass ? R * c : c, oo[3] = {pass ? R * o[0] : o[0], pass ? R * o[1] : o[1], pass ? R * o[2] : o[2]};
+        const uint8_t *v = pass ? hr : lr;
+        for (int64_t a = 0; a < n; a++)
+            for (int64_t b = 0; b < n; b++)
+                for (int64_t d = 0; d < n; d++) {
+                    const int64_t q[3] = {a, b, d};
+                    int64_t src[3];
+                    for (int k = 0; k < 3; k++) src[perm[k]] = flip >> k & 1 ? n - 1 - q[k] : q[k];
+                    const uint8_t u = v[((oo[0] + src[0]) * S + oo[1] + src[1]) * S + oo[2] + src[2]];
+                    const int64_t i = (a * n + b) * n + d;
+                    if (pass) t[i] = (float)((u - mh) / sh), m[i] = u > 0;
+                    else x[i] = (float)((u - ml) / sl);
+                }
+    }
+}
+/* trilinear upsampling by R (align_corners false, edge-clamped: nt_upsample_linear's) of a c^3 cube */
+static void ssr_tri(const float *x, int64_t c, int R, float *y)
+{
+    const int64_t n = R * c;
+    for (int64_t a = 0; a < n; a++)
+        for (int64_t b = 0; b < n; b++)
+            for (int64_t d = 0; d < n; d++) {
+                double w[3];
+                int64_t i0[3], i1[3];
+                const int64_t q[3] = {a, b, d};
+                for (int k = 0; k < 3; k++) {
+                    double s = ((double)q[k] + 0.5) / R - 0.5;
+                    if (s < 0) s = 0;
+                    i0[k] = (int64_t)s, i1[k] = i0[k] + 1 < c ? i0[k] + 1 : c - 1, w[k] = s - (double)i0[k];
+                }
+                double v = 0;
+                for (int k = 0; k < 8; k++) {
+                    const int64_t z = k & 1 ? i1[0] : i0[0], yy = k & 2 ? i1[1] : i0[1], xx = k & 4 ? i1[2] : i0[2];
+                    v += (k & 1 ? w[0] : 1 - w[0]) * (k & 2 ? w[1] : 1 - w[1]) * (k & 4 ? w[2] : 1 - w[2]) * x[(z * c + yy) * c + xx];
+                }
+                y[(a * n + b) * n + d] = (float)v;
+            }
+}
+/* PSNR (u8 units: the target's std sh) of p against t (both z-scored; p matched to t's foreground mean and std first) over the
+   foreground m inside a border bd; e: on the edge voxels (the top 20% of t's gradient magnitude) */
+static void ssr_psnr(const float *p, const float *t, const float *m, int64_t n, int64_t bd, double sh, double *all, double *e)
+{
+    double s = 0, q = 0, k = 0, ts = 0, tq = 0;
+    for (int64_t i = 0; i < n * n * n; i++)
+        if (m[i]) s += p[i], q += (double)p[i] * p[i], ts += t[i], tq += (double)t[i] * t[i], k++;
+    const double pm = k ? s / k : 0, ps = k ? fmax(sqrt(fmax(q / k - pm * pm, 0)), 1e-6) : 1;
+    const double tm = k ? ts / k : 0, tsd = k ? fmax(sqrt(fmax(tq / k - tm * tm, 0)), 1e-6) : 1;
+    double *g = malloc(sizeof *g * (size_t)(n * n * n)), *gs;
+    int64_t ng = 0;
+    for (int64_t a = bd; a < n - bd; a++)
+        for (int64_t b = bd; b < n - bd; b++)
+            for (int64_t d = bd; d < n - bd; d++) {
+                const int64_t i = (a * n + b) * n + d;
+                if (!m[i]) continue;
+                const double gz = t[i + n * n] - t[i - n * n], gy = t[i + n] - t[i - n], gx = t[i + 1] - t[i - 1];
+                g[ng++] = gz * gz + gy * gy + gx * gx;
+            }
+    gs = malloc(sizeof *gs * (size_t)(ng ? ng : 1));
+    memcpy(gs, g, sizeof *g * (size_t)ng);
+    qsort(gs, (size_t)ng, sizeof *gs, cmpd);
+    const double thr = ng ? gs[(int64_t)(0.8 * (double)(ng - 1))] : 0;
+    double se = 0, see = 0;
+    int64_t j = 0, ne = 0;
+    for (int64_t a = bd; a < n - bd; a++)
+        for (int64_t b = bd; b < n - bd; b++)
+            for (int64_t d = bd; d < n - bd; d++) {
+                const int64_t i = (a * n + b) * n + d;
+                if (!m[i]) continue;
+                const double r = ((p[i] - pm) / ps * tsd + tm - t[i]) * sh, r2 = r * r;
+                se += r2;
+                if (g[j++] >= thr) see += r2, ne++;
+            }
+    *all = ng ? 10 * log10(255.0 * 255.0 / fmax(se / (double)ng, 1e-12)) : 0;
+    *e = ne ? 10 * log10(255.0 * 255.0 / fmax(see / (double)ne, 1e-12)) : 0;
+    free(g), free(gs);
+}
+static int ssr_eval_run(const ssr_pair *P, int np, int held, int max)
+{
+    const int R = SC.scale;
+    const int64_t C = 64, c = getenv("SSR_EVALCROP") ? atoll(getenv("SSR_EVALCROP")) : 48, n = R * c;
+    float *x = nt_host_alloc((size_t)(c * c * c) * sizeof *x), *y = nt_host_alloc((size_t)(n * n * n) * sizeof *y);
+    float *t = malloc((size_t)(n * n * n) * sizeof *t), *m = malloc((size_t)(n * n * n) * sizeof *m), *tr = malloc((size_t)(n * n * n) * sizeof *tr);
+    double acc[2][4] = {{0}};
+    int cnt[2] = {0}, seen = 0;
+    for (int i = 0; i < np && seen < max; i++) {
+        if (P[i].held != held) continue;
+        uint8_t *lr = ssr_zread(P[i].dir, "lr.u8.zst", C * C * C), *hr = lr ? ssr_zread(P[i].dir, "hr.u8.zst", R * C * R * C * R * C) : nullptr;
+        if (!hr) { free(lr); continue; }
+        double ml, sl, mh, sh;
+        ssr_stats(lr, C * C * C, &ml, &sl), ssr_stats(hr, R * C * R * C * R * C, &mh, &sh);
+        const int64_t o[3] = {(C - c) / 2, (C - c) / 2, (C - c) / 2};
+        ssr_crop(lr, hr, C, R, o, c, (const int[]){0, 1, 2}, 0, ml, sl, mh, sh, x, t, m);
+        nt_step_begin();
+        NP.k = 0;
+        nt_out(net_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, c, c, c}, x), 0), y);
+        nt_step_end();
+        ssr_tri(x, c, R, tr);
+        double a, e, ta, te;
+        ssr_psnr(y, t, m, n, R, sh, &a, &e), ssr_psnr(tr, t, m, n, R, sh, &ta, &te);
+        const int k = P[i].real;
+        acc[k][0] += a, acc[k][1] += e, acc[k][2] += ta, acc[k][3] += te, cnt[k]++, seen++;
+        free(lr), free(hr);
+    }
+    for (int k = 0; k < 2; k++)
+        if (cnt[k])
+            printf("scrollsr eval %s %s: %d pairs: PSNR net %.2f trilinear %.2f (%+.2f dB); edges net %.2f trilinear %.2f (%+.2f dB)\n",
+                   held ? "held" : "train", k ? "real" : "deg", cnt[k], acc[k][0] / cnt[k], acc[k][2] / cnt[k], (acc[k][0] - acc[k][2]) / cnt[k],
+                   acc[k][1] / cnt[k], acc[k][3] / cnt[k], (acc[k][1] - acc[k][3]) / cnt[k]);
+    fflush(stdout);
+    nt_host_free(x), nt_host_free(y), free(t), free(m), free(tr);
+    return cnt[0] + cnt[1] ? 0 : -1;
+}
+static int ssr_eval(int argc, char **argv)
+{
+    if (argc < 3) return fprintf(stderr, "usage: SSR_CKPT=x.nwc SSR_SCALE=4 %s eval INDEX [held|train] [max=400]\n", argv[0]), 2;
+    ssr_pair *P;
+    const int np = ssr_index(argv[2], &P);
+    if (np <= 0) return 1;
+    const int64_t c = getenv("SSR_EVALCROP") ? atoll(getenv("SSR_EVALCROP")) : 48;
+    float *x = nt_host_alloc((size_t)(c * c * c) * sizeof *x);
+    memset(x, 0, (size_t)(c * c * c) * sizeof *x);
+    nt_step_begin();   /* (the parameters, then their values) */
+    NP.k = 0;
+    (void)net_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, c, c, c}, x), 0);
+    nt_step_end();
+    nt_host_free(x);
+    if (ssr_weights()) return 1;
+    const int r = ssr_eval_run(P, np, argc > 3 ? !strcmp(argv[3], "held") : 1, argc > 4 ? atoi(argv[4]) : 400);
+    free(P);
+    nt_free_all();
+    return r ? 1 : 0;
+}
+static int ssr_train(int argc, char **argv)
+{
+    if (argc < 4) return fprintf(stderr, "usage: SSR_SCALE=4 %s train INDEX OUTDIR [steps=20000]\n", argv[0]), 2;
+    ssr_pair *P;
+    const int np = ssr_index(argv[2], &P);
+    if (np <= 0) return 1;
+    int *tr = malloc(sizeof *tr * (size_t)np), ntr = 0, nheld = 0;
+    for (int i = 0; i < np; i++)
+        if (P[i].held) nheld++;
+        else tr[ntr++] = i;
+    if (!ntr) return fprintf(stderr, "scrollsr train: no train pairs in %s\n", argv[2]), 1;
+    if (mkdir(argv[3], 0755) && errno != EEXIST) return fprintf(stderr, "scrollsr: cannot make %s\n", argv[3]), 1;
+    const int steps = argc > 4 ? atoi(argv[4]) : 20000, R = SC.scale, B = getenv("SSR_B") ? atoi(getenv("SSR_B")) : 2;
+    const int64_t C = 64, c = getenv("SSR_CROP") ? atoll(getenv("SSR_CROP")) : 32, n = R * c, c3 = c * c * c, n3 = n * n * n;
+    const int sv = getenv("SSR_SAVE") ? atoi(getenv("SSR_SAVE")) : 2000, ev = getenv("SSR_EVAL") ? atoi(getenv("SSR_EVAL")) : 2000;
+    const double lr0 = getenv("SSR_LR") ? atof(getenv("SSR_LR")) : 2e-4;
+    if (c % 4 || c > C || B < 1) return fprintf(stderr, "scrollsr train: SSR_CROP %lld (a multiple of 4, at most %lld), SSR_B %d\n", (long long)c, (long long)C, B), 2;
+    float *x = nt_host_alloc((size_t)(B * c3) * sizeof *x), *t = nt_host_alloc((size_t)(B * n3) * sizeof *t), *m = nt_host_alloc((size_t)(B * n3) * sizeof *m);
+    float *l = nt_host_alloc(sizeof *l);
+    memset(x, 0, (size_t)(B * c3) * sizeof *x);
+    nt_step_begin();
+    NP.k = 0;
+    (void)net_forward(nt_input_ref(NT_F32, 5, (int64_t[]){B, 1, c, c, c}, x), 1);
+    nt_step_end();
+    nt_opt o = {0};
+    nt_opt_init(&o, NT_ADAMW, NP.ntr, NP.tr);
+    o.lr = lr0, o.wd = 1e-4;
+    const char *in = getenv("SSR_INIT");
+    if (in && *in) {
+        const int k = nt_load_pt(in, getenv("NET_PT_KEY") ? getenv("NET_PT_KEY") : NET_PT_DICT, nullptr);
+        int got = 0;
+        for (int i = 0; i < NP.n; i++) got += nt_pt_loaded(NP.p[i]);
+        if (k < 0) return fprintf(stderr, "scrollsr train: SSR_INIT %s: not a torch checkpoint\n", in), 1;
+        printf("scrollsr train: SSR_INIT %s: %d of %d parameters\n", in, got, NP.n);
+    }
+    if (getenv("SSR_CKPT") && *getenv("SSR_CKPT") && nt_load_opt(getenv("SSR_CKPT"), &o)) return fprintf(stderr, "scrollsr train: SSR_CKPT: cannot load\n"), 1;
+    printf("scrollsr train: scale %d, base %d, %d train / %d held pairs, B %d crop %lld^3 -> %lld^3, lr %.3g, %d steps, %.2fM parameters\n", R,
+           SC.base, ntr, nheld, B, (long long)c, (long long)n, lr0, steps, (double)NP.count / 1e6);
+    fflush(stdout);
+    uint64_t s = getenv("SSR_SEED") ? strtoull(getenv("SSR_SEED"), nullptr, 10) : 0x5eed5eedull;
+    static const int PERM[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+    double tl = 0, t0 = now(), tio = 0;
+    int nl = 0, nrep = 0;
+    char path[800];
+    for (int it = (int)o.t; it < steps; it++) {
+        const double ti = now();
+        double mfg = 0;
+        for (int b = 0; b < B; b++) {
+            uint8_t *lr = nullptr, *hr = nullptr;
+            while (!hr) {
+                const ssr_pair *q = &P[tr[rng(&s) % (uint64_t)ntr]];
+                free(lr), lr = ssr_zread(q->dir, "lr.u8.zst", C * C * C), hr = lr ? ssr_zread(q->dir, "hr.u8.zst", R * C * R * C * R * C) : nullptr;
+            }
+            double ml, sl, mh, sh;
+            ssr_stats(lr, C * C * C, &ml, &sl), ssr_stats(hr, R * C * R * C * R * C, &mh, &sh);
+            const int64_t o3[3] = {(int64_t)(rng(&s) % (uint64_t)(C - c + 1)), (int64_t)(rng(&s) % (uint64_t)(C - c + 1)), (int64_t)(rng(&s) % (uint64_t)(C - c + 1))};
+            ssr_crop(lr, hr, C, R, o3, c, PERM[rng(&s) % 6], (int)(rng(&s) & 7), ml, sl, mh, sh, x + b * c3, t + b * n3, m + b * n3);
+            for (int64_t i = 0; i < n3; i++) mfg += m[b * n3 + i];
+            free(lr), free(hr);
+        }
+        const double sc = (double)(B * n3) / fmax(mfg, 1);   /* (the mask scaled: the loss is the foreground's mean) */
+        for (int64_t i = 0; i < B * n3; i++) m[i] = (float)(m[i] * sc);
+        tio += now() - ti;
+        const double w = it < 500 ? (it + 1) / 500.0 : 1, f = (double)(it > 500 ? it - 500 : 0) / fmax(steps - 500, 1);
+        o.lr = lr0 * w * (0.05 + 0.95 * 0.5 * (1 + cos(M_PI * f)));
+        nt_step_begin();
+        NP.k = 0;
+        nt X = nt_input_ref(NT_F32, 5, (int64_t[]){B, 1, c, c, c}, x), Y = net_forward(X, 1);
+        nt T = nt_input_ref(NT_F32, 5, (int64_t[]){B, 1, n, n, n}, t), M = nt_input_ref(NT_F32, 5, (int64_t[]){B, 1, n, n, n}, m);
+        nt L = nt_mean_all(nt_mul(nt_abs(nt_sub(Y, T)), M));
+        nt *g = malloc((size_t)NP.ntr * sizeof *g);
+        nt_grad(L, NP.ntr, NP.tr, g);
+        nt_opt_step(&o, g);
+        free(g);
+        nt_out(L, l);
+        nt_step_end();
+        if (isfinite(*l)) tl += *l, nl++;
+        else if (nrep++ < 20) fprintf(stderr, "scrollsr train: step %d: loss %g\n", it + 1, (double)*l);
+        if ((it + 1) % 100 == 0 || it + 1 == steps) {
+            printf("step %d loss %.4f lr %.3g %.0f ms/step (data %.0f)\n", it + 1, nl ? tl / nl : NAN, o.lr, (now() - t0) * 10, tio * 10);
+            fflush(stdout);
+            tl = 0, nl = 0, t0 = now(), tio = 0;
+        }
+        if ((it + 1) % sv == 0 || it + 1 == steps) {
+            snprintf(path, sizeof path, it + 1 == steps ? "%s/last.nwc" : "%s/ckpt-%d.nwc", argv[3], it + 1);
+            if (nt_save_opt(path, &o)) return fprintf(stderr, "scrollsr train: cannot save %s\n", path), 1;
+        }
+        if (nheld && ((it + 1) % ev == 0 || it + 1 == steps)) {
+            printf("eval at step %d:\n", it + 1);
+            ssr_eval_run(P, np, 1, getenv("SSR_EVALN") ? atoi(getenv("SSR_EVALN")) : 200);
+            t0 = now();
+        }
+    }
+    nt_opt_free(&o);
+    free(P), free(tr);
     nt_free_all();
     return 0;
 }
 static int ssr_main(int argc, char **argv)
 {
+    if (argc > 3 && !strcmp(argv[1], "train")) return ssr_cfg(), ssr_train(argc, argv);   /* (train INDEX OUTDIR; train [steps [P]]: net.h's synthetic step, the smoke's) */
+    if (argc > 1 && !strcmp(argv[1], "eval")) return ssr_cfg(), ssr_eval(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "upscale")) return ssr_cfg(), ssr_upscale(argc, argv);
     return -1;
 }

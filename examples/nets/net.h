@@ -890,6 +890,15 @@ int main(int argc, char **argv)
                             "%d recomputed, %d offloaded, +%.1f ms estimated)\n", NET_NAME, micro, (long long)(cfg.in[0] / micro), mi.arena / 1e6,
                     mi.live / 1e6, mi.budget / 1e6, mi.recompute, mi.offload, mi.extra_s * 1e3);
         }
+        if (getenv("NET_MEM") && !it) {   /* (NET_MEM=1: the first step's memory plan, a sample's bytes a voxel of the input) */
+            const nt_mem_info mi = nt_mem_last();
+            const double vox = (double)n / (double)cfg.in[1];
+            printf("net %s mem: naive %.1f live %.1f arena %.1f params %.1f host %.1f budget %.1f MB; arena %.1f B/voxel (live %.1f, naive %.1f); "
+                   "%d recomputed, %d offloaded, +%.1f ms; %d kernels, roofline %.1f ms\n", NET_NAME, mi.naive / 1e6, mi.live / 1e6, mi.arena / 1e6,
+                   mi.params / 1e6, mi.host / 1e6, mi.budget / 1e6, (double)mi.arena / vox, (double)mi.live / vox, (double)mi.naive / vox, mi.recompute,
+                   mi.offload, mi.extra_s * 1e3, mi.kernels, mi.step_s * 1e3);
+            fflush(stdout);
+        }
         if (getenv("NET_VERBOSE")) fprintf(stderr, "step %d %.2f ms loss %.5f\n", it, ts[it], l);
     }
     qsort(ts + warm, (size_t)steps, sizeof *ts, cmpd);

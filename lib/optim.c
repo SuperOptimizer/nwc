@@ -84,7 +84,8 @@ static nt sr_bf16(nt w, nt u)
     pw = nt_where(hi, nt_muls(pw, 0.5), pw), ip = nt_where(hi, nt_muls(ip, 2), ip);
     nt lo = nt_le(nt_muls(pw, 2), a);   /* (below: one up) */
     pw = nt_where(lo, nt_muls(pw, 2), pw), ip = nt_where(lo, nt_muls(ip, 0.5), ip);
-    nt q = nt_mul(w, nt_muls(ip, 128)), f = nt_floor(q);
+    nt q = nt_muls(nt_mul(w, ip), 128), f = nt_floor(q);   /* (w ip first: ip 128 overflows to inf below 2^-120, and a zero weight - a
+                                                              zero-initialised projection - became 0 inf = NaN; both products exact) */
     return nt_mul(nt_add(f, nt_cast(nt_lt(u, nt_sub(q, f)), NT_F32)), nt_muls(pw, 1.0 / 128));
 }
 static void pset(nt_opt *o, int i, nt v)
