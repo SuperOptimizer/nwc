@@ -1715,7 +1715,8 @@ static int lift_ok(const jprog *p, const kern *k)
     int sl[NWC_KSLOTS];
     const int ns = kslots(p, k, sl);
     for (int i = 0; i < ns; i++)
-        if (p->slot[sl[i]].numel >= (1ll << 31)) return 0;
+        if (p->slot[sl[i]].numel > (1ll << 31)) return 0;   /* (2^31 exactly: its last index 2^31 - 1 still fits - mega2 P512's
+                                                                level-0 16-channel tensors, their GroupNorm sums 64-bit, x9 their floor) */
     return 1;
 }
 static void emit_cu_kernel1(sbuf *b, const jprog *p, int ki)
@@ -1823,7 +1824,7 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
                 const int64_t S = chred_lin(k, x->b, &inv);
                 if (!S && !inv) continue;
                 /* (32-bit where the slot and the steps fit: 64-bit products cost the loop more than the unravelling saved) */
-                const int w32 = p->slot[x->a].numel < (1ll << 31) && (R / F + 1) * (S < 0 ? -S : S) < (1ll << 31);
+                const int w32 = p->slot[x->a].numel <= (1ll << 31) && (R / F + 1) * (S < 0 ? -S : S) < (1ll << 31);
                 sb(b, "        %s lb%d;\n        {\n            const int64_t q = f;\n", w32 ? "int" : "int64_t", nlin);
                 if (k->rperm) sb(b, "            const int64_t qp = (int64_t)%s * %s + (int64_t)%s;\n", umod("(unsigned)q", k->rperm), num('l', k->red[0] / k->rperm),
                                  udiv("(unsigned)q", k->rperm));
