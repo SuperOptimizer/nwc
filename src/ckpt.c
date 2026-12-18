@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
+#include <errno.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zstd.h>
@@ -83,6 +86,14 @@ const char *nwc_ckpt_path(const char *path, int wr, char *buf, size_t cap)
     if (!ckpt_isdry()) return path;
     if (!ckpt_drydir[0]) {
         snprintf(ckpt_drydir, sizeof ckpt_drydir, "/tmp/nwc-dry-%ld", (long)getpid());
+        DIR *td = opendir("/tmp");   /* (a dry run killed by gpurun's timeout runs no atexit: its dead process's directory goes here) */
+        for (struct dirent *e; td && (e = readdir(td));) {
+            long pid;
+            char c[300];
+            if (sscanf(e->d_name, "nwc-dry-%ld", &pid) == 1 && pid > 0 && kill((pid_t)pid, 0) && errno == ESRCH &&
+                (size_t)snprintf(c, sizeof c, "rm -rf '/tmp/%s'", e->d_name) < sizeof c && system(c)) {}
+        }
+        if (td) closedir(td);
         mkdir(ckpt_drydir, 0700);
         atexit(ckpt_dryclean);
     }
