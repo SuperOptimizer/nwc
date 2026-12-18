@@ -2491,11 +2491,15 @@ static int mm_tiny(const nt_node *t)
 }
 
 /* a 1x1 conv's weight gradient to at most 256 weights (papyrus' 16 -> 1 head: a GEMM 1 x 16 x 16.7M, 8.1 ms on 64-row tiles
-   for 0.6 ms of reads): a reduction over the voxels, a block all its outputs (emit.c nwc_cu_chred). NWC_TINY_GEMM=1: the GEMM */
+   for 0.6 ms of reads): a reduction over the voxels, a block all its outputs (emit.c nwc_cu_chred). Not at 8 channels or more
+   each side: the GEMM's tiles are full there, and the reduction read channel-first operands a row a lane (mega2's 32 -> 8 head
+   at 512^3, def, PRO 6000: 971 ms, x81 its floor; the GEMM 13.6 ms, x1.1; the step 3452 -> 2504 ms). NWC_TINY_GEMM=1: the
+   GEMM always, 0: the reduction always */
 static int wg_tiny(const nt_node *t)
 {
     const char *e = getenv("NWC_TINY_GEMM");
     if (t->op != OP_CONV_BWD_WEIGHT || (e && strcmp(e, "0")) || nwc_numel(t) > 256) return 0;
+    if (!e && t->shape[0] >= 8 && t->shape[1] >= 8) return 0;
     for (int d = 2; d < t->rank; d++)
         if (t->shape[d] != 1) return 0;
     return 1;
