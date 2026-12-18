@@ -1204,7 +1204,7 @@ static void stats_flush(sbuf *b, const kern *k, const dplan *c)
                (long long)c->Co, c->BM, (long long)Cg);
             sb(b, "                    const unsigned long long l2 = xq[2 * (%d + e)], h2 = xq[2 * (%d + e) + 1];\n", a * c->BM, a * c->BM);
             sb(b, "                    lo += l2;\n                    hi += h2 + (lo < l2 ? 1ull : 0ull);\n                }\n");
-            sb(b, getenv("NWC_DBG_NOXRED") ? "                (void)A; (void)lo; (void)hi;\n            }\n        }\n" : "                dc_xred(A + 4 * (%lldll + %s * %lldll + gi), lo, hi);\n            }\n        }\n", (long long)st_off(k, a), st_nb(k, a) ? "0" : "n",
+            sb(b, "                dc_xred(A + 4 * (%lldll + %s * %lldll + gi), lo, hi);\n            }\n        }\n", (long long)st_off(k, a), st_nb(k, a) ? "0" : "n",
                (long long)G);
         }
         sb(b, "    }\n");
@@ -1240,7 +1240,7 @@ static void stats_flush(sbuf *b, const kern *k, const dplan *c)
                (long long)c->Co, c->BM, (long long)Cg);
             sb(b, "                    const unsigned long long l2 = xq[2 * (%d + e)], h2 = xq[2 * (%d + e) + 1];\n", a * c->BM, a * c->BM);
             sb(b, "                    lo += l2;\n                    hi += h2 + (lo < l2 ? 1ull : 0ull);\n                }\n");
-            sb(b, getenv("NWC_DBG_NOXRED") ? "                (void)A; (void)lo; (void)hi;\n            }\n        }\n" : "                dc_xred(A + 4 * (%lldll + %s * %lldll + gi), lo, hi);\n            }\n        }\n", (long long)st_off(k, a), st_nb(k, a) ? "0" : "n",
+            sb(b, "                dc_xred(A + 4 * (%lldll + %s * %lldll + gi), lo, hi);\n            }\n        }\n", (long long)st_off(k, a), st_nb(k, a) ? "0" : "n",
                (long long)G);
         }
         sb(b, "    }\n");
@@ -1261,7 +1261,7 @@ static void stats_flush(sbuf *b, const kern *k, const dplan *c)
         sb(b, "                    unsigned long long l2, h2;\n                    dc_x128(v, (float *)b%d + %lldll + %s * %lldll + gi, &l2, &h2);\n", ps,
            (long long)(8 * E + st_off(k, a)), st_nb(k, a) ? "0" : "n", (long long)G);
         sb(b, "                    lo += l2;\n                    hi += h2 + (lo < l2 ? 1ull : 0ull);\n                }\n");
-        sb(b, getenv("NWC_DBG_NOXRED") ? "                (void)A; (void)lo; (void)hi;\n            }\n        }\n" : "                dc_xred(A + 4 * (%lldll + %s * %lldll + gi), lo, hi);\n            }\n        }\n", (long long)st_off(k, a), st_nb(k, a) ? "0" : "n",
+        sb(b, "                dc_xred(A + 4 * (%lldll + %s * %lldll + gi), lo, hi);\n            }\n        }\n", (long long)st_off(k, a), st_nb(k, a) ? "0" : "n",
            (long long)G);
     }
     sb(b, "    }\n");
