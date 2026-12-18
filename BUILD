@@ -83,7 +83,7 @@ c_binaries(
     name = "examples",
     cc = MCC,
     srcs = glob(["examples/*.c", "examples/nets/*.c"]),
-    inputs = ["examples/nets/net.h", "examples/ss3d_painter.h"],
+    inputs = ["examples/nets/net.h", "examples/ss3d_painter.h", "examples/inkpaint.h"],
     deps = [":nwc"],
     copts = CFLAGS,
     linkopts = LIBS,

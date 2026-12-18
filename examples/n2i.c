@@ -319,6 +319,36 @@ static void *rd_blk(void *p)   /* reader thread: the block's input, f32 u8 level
     j->s += now() - t;
     return nullptr;
 }
+typedef struct { job *j; const uint8_t *u; int64_t nx; _Atomic int64_t next; } wjob;
+static void *wr_chunks(void *p)   /* chunks of a block, taken in turn by the writer's threads */
+{
+    wjob *W = p;
+    job *j = W->j;
+    blk *b = j->b;
+    const int64_t nx = W->nx, gy = (b->yc + CZ - 1) / CZ, gx = (nx + CZ - 1) / CZ, n = (b->zc + CZ - 1) / CZ * gy * gx;
+    const size_t cn = (size_t)CZ * CZ * CZ;
+    uint8_t *c = malloc(cn), *e = malloc(Vc ? VOLCOMP_ENCODE_BOUND : cn + BLOSC_MAX_OVERHEAD);
+    for (int64_t i; !b->err && (i = W->next++) < n;) {
+        const int64_t cz = i / (gy * gx) * CZ, cy = i / gx % gy * CZ, cx = i % gx * CZ, w = nx - cx < CZ ? nx - cx : CZ;
+        memset(c, 0, cn);
+        int any = 0;
+        for (int64_t k = 0; k < CZ && cz + k < b->zc; k++)
+            for (int64_t r = 0; r < CZ && cy + r < b->yc; r++) {
+                const uint8_t *src = W->u + ((size_t)(cz + k) * b->yc + cy + r) * nx + cx;
+                memcpy(c + ((size_t)k * CZ + r) * CZ, src, (size_t)w);
+                for (int64_t x = 0; x < w && !any; x++) any = src[x] != 0;
+            }
+        if (!any) continue;
+        size_t vn = 0;
+        const long long en = Vc ? (volcomp_encode(c, Vq, e, VOLCOMP_ENCODE_BOUND, &vn) == VOLCOMP_OK ? (long long)vn : -1)
+                                : blosc_compress_ctx(1, 1, 1, cn, c, e, cn + BLOSC_MAX_OVERHEAD, "zstd", 0, 1);
+        char nm[96];
+        snprintf(nm, sizeof nm, "%lld/%lld/%lld", (long long)((b->z0 + cz) / CZ), (long long)((b->y0 + cy) / CZ), (long long)(cx / CZ));
+        if (en <= 0 || put(j->out, nm, e, (size_t)en)) b->err = 1, fprintf(stderr, "n2i: cannot write chunk %s\n", nm);
+    }
+    free(c), free(e);
+    return nullptr;
+}
 static void *wr_blk(void *p)   /* writer thread: the block's core to u8 (skipped tiles keep the input), its 128^3 chunks, volcomp (or blosc-zstd) */
 {
     job *j = p;
@@ -339,24 +369,16 @@ static void *wr_blk(void *p)   /* writer thread: the block's core to u8 (skipped
                 }
             }
         }
-    const size_t cn = (size_t)CZ * CZ * CZ;
-    uint8_t *c = malloc(cn), *e = malloc(Vc ? VOLCOMP_ENCODE_BOUND : cn + BLOSC_MAX_OVERHEAD);
-    for (int64_t cz = 0; cz < b->zc && !b->err; cz += CZ)
-        for (int64_t cy = 0; cy < b->yc && !b->err; cy += CZ)
-            for (int64_t cx = 0; cx < nx && !b->err; cx += CZ) {
-                memset(c, 0, cn);
-                const int64_t w = nx - cx < CZ ? nx - cx : CZ;
-                for (int64_t k = 0; k < CZ && cz + k < b->zc; k++)
-                    for (int64_t r = 0; r < CZ && cy + r < b->yc; r++)
-                        memcpy(c + ((size_t)k * CZ + r) * CZ, u + ((size_t)(cz + k) * b->yc + cy + r) * nx + cx, (size_t)w);
-                size_t vn = 0;
-                const long long en = Vc ? (volcomp_encode(c, Vq, e, VOLCOMP_ENCODE_BOUND, &vn) == VOLCOMP_OK ? (long long)vn : -1)
-                                        : blosc_compress_ctx(1, 1, 1, cn, c, e, cn + BLOSC_MAX_OVERHEAD, "zstd", 0, 1);
-                char nm[96];
-                snprintf(nm, sizeof nm, "%lld/%lld/%lld", (long long)((b->z0 + cz) / CZ), (long long)((b->y0 + cy) / CZ), (long long)(cx / CZ));
-                if (en <= 0 || put(j->out, nm, e, (size_t)en)) b->err = 1, fprintf(stderr, "n2i: cannot write chunk %s\n", nm);
-            }
-    free(c), free(e), free(u), free(b->v), free(b->v8), free(b->o), b->v = b->o = nullptr, b->v8 = nullptr;
+    /* the block's chunks, encoded and written by N2I_WT threads (default 8; one thread did 322-491 s of a masked 1756p slab);
+       an all-zero chunk is not written (it reads as the fill value, 0): outside a --mask most of them are */
+    wjob W = {.j = j, .u = u, .nx = nx};
+    const int nt = getenv("N2I_WT") ? atoi(getenv("N2I_WT")) : 8;
+    pthread_t th[64];
+    int started = 0;
+    for (int i = 1; i < nt && i < 64; i++) started += !pthread_create(&th[started], nullptr, wr_chunks, &W);
+    wr_chunks(&W);
+    for (int i = 0; i < started; i++) pthread_join(th[i], nullptr);
+    free(u), free(b->v), free(b->v8), free(b->o), b->v = b->o = nullptr, b->v8 = nullptr;
     j->s += now() - t;
     return nullptr;
 }
