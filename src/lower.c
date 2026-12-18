@@ -187,7 +187,9 @@ static void sbc(sbuf *b, char c)
     b->s[b->n++] = c;
 }
 
-static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, sbuf *b)
+/* shapes 0: the structure alone (jit.c's program-churn guard): no sizes, no constants' values, no attributes (a[] / b[]: offsets,
+   reshape targets, random seeds); ops, dtypes, ranks, edges, parameters by identity and conv attributes kept */
+static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, int shapes, sbuf *b)
 {
     sbc(b, 'b'), sbi(b, backend), sbs(b, ";g"), sbs(b, backend == BK_GPU && getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "f32"), sbc(b, ';');
     if (backend == BK_GPU) {
@@ -200,15 +202,16 @@ static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kin
     for (int i = 0; i < g->n; i++) {
         const nt_node *t = g->list[i];
         sbi(b, t->op), sbc(b, ':'), sbi(b, t->dt), sbc(b, ':');
-        for (int d = 0; d < t->rank; d++) sbi(b, t->shape[d]), sbc(b, ',');
+        for (int d = 0; shapes && d < t->rank; d++) sbi(b, t->shape[d]), sbc(b, ',');
+        if (!shapes) sbi(b, t->rank), sbc(b, ',');
         if (t->op == OP_PARAM) { sbc(b, t->pbf ? 'Q' : 'P'), sbu(b, t->id, 10), sbc(b, ';'); continue; }   /* (Q: stored as bf16) */
         if (t->op == OP_INPUT && t->a[0] > 1) sbc(b, 'x'), sbi(b, t->a[0]);   /* (split over replicas: nt_input_split) */
         if (is_leaf(t)) { sbs(b, t->op == OP_INPUT ? "I;" : "E;"); continue; }
         for (int k = 0; k < t->nin; k++) sbc(b, '<'), sbi(b, t->in[k]->lix - 1);
         uint64_t c;
         memcpy(&c, &t->c, 8);
-        if (t->op == OP_CONST) sbc(b, 'c'), sbu(b, c, 16);
-        for (int d = 0; d < NT_MAXDIM; d++)
+        if (t->op == OP_CONST && shapes) sbc(b, 'c'), sbu(b, c, 16);
+        for (int d = 0; shapes && d < NT_MAXDIM; d++)
             if (t->a[d] || t->b[d]) sbc(b, 'a'), sbi(b, d), sbc(b, '='), sbi(b, t->a[d]), sbc(b, '/'), sbi(b, t->b[d]);
         if (t->op >= OP_CONV)
             for (int d = 0; d < 11; d++) sbc(b, '.'), sbi(b, t->cv[d]);
@@ -228,7 +231,16 @@ char *nwc_graph_key(int nr, nt_node *const *roots, const int *kinds, nt_node *co
     graph g;
     collect(nr, roots, &g);
     sbuf b = {0};
-    key_of(&g, nr, roots, kinds, targets, backend, &b);
+    key_of(&g, nr, roots, kinds, targets, backend, 1, &b);
+    release(&g);
+    return b.s;
+}
+char *nwc_graph_skey(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend)
+{
+    graph g;
+    collect(nr, roots, &g);
+    sbuf b = {0};
+    key_of(&g, nr, roots, kinds, targets, backend, 0, &b);
     release(&g);
     return b.s;
 }

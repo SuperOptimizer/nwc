@@ -1250,3 +1250,58 @@ static int test_jit_async_big(void)
     return bad;
 }
 NWC_TEST_F(jit_async_big, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* the program-churn guard (jit.c churn): one net run at 11 input shapes under NWC_CHURN=4 builds 11 programs, warns once and keeps
+   the 4 most recently run (7 freed); a recent shape runs again without a build, a freed one is built again, results stay right; one
+   shape with a per-step constant is caught the same way */
+static int churn_run(int64_t n, float *out)
+{
+    float *x = malloc(sizeof(float) * 3 * (size_t)n);
+    for (int64_t i = 0; i < 3 * n; i++) x[i] = (float)(i % 7) - 2.5f;
+    nt_step_begin();
+    nt xi = nt_input(NT_F32, 2, (int64_t[]){n, 3}, x);
+    nt_out(nt_sum_all(nt_muls(nt_exp(nt_muls(xi, 0.0123457)), 1.75)), out);
+    nt_step_end();
+    double r = 0;
+    for (int64_t i = 0; i < 3 * n; i++) r += 1.75 * exp(0.0123457 * x[i]);
+    free(x);
+    if (fabs(*out - r) > 1e-4 * fabs(r)) printf("  n %lld: %g, expected %g\n", (long long)n, *out, r);
+    return fabs(*out - r) > 1e-4 * fabs(r);
+}
+static int test_jit_churn(void)
+{
+    const char *old = getenv("NWC_CHURN");
+    char *keep = old ? strdup(old) : nullptr;
+    setenv("NWC_CHURN", "4", 1);
+    nwc_set_backend(BK_CPU);
+    int bad = 0;
+    float o;
+    const nwc_jit_stats s0 = nwc_jit_get_stats();
+    for (int k = 0; k < 11; k++) bad |= churn_run(40 + k, &o);
+    const nwc_jit_stats s1 = nwc_jit_get_stats();
+    bad |= churn_run(50, &o), bad |= churn_run(47, &o);   /* (held: no build) */
+    const nwc_jit_stats s2 = nwc_jit_get_stats();
+    bad |= churn_run(40, &o);   /* (freed: built again, one more freed) */
+    const nwc_jit_stats s3 = nwc_jit_get_stats();
+    printf("  11 shapes: %d programs built, %d freed; 2 recent shapes: %d built; a freed one: %d built, %d freed\n", s1.programs - s0.programs,
+           s1.evicted - s0.evicted, s2.programs - s1.programs, s3.programs - s2.programs, s3.evicted - s2.evicted);
+    bad |= s1.programs - s0.programs != 11 || s1.evicted - s0.evicted != 7 || s2.programs != s1.programs || s3.programs - s2.programs != 1 ||
+           s3.evicted - s2.evicted != 1;
+    /* a per-step constant at one shape (a value baked into the graph): 6 programs, 2 freed */
+    float x[64], y;
+    for (int i = 0; i < 64; i++) x[i] = (float)i / 64;
+    for (int k = 0; k < 6; k++) {
+        nt_step_begin();
+        nt_out(nt_sum_all(nt_muls(nt_input(NT_F32, 1, (int64_t[]){64}, x), 0.37 + k)), &y);
+        nt_step_end();
+        if (fabs(y - (0.37 + k) * 31.5) > 1e-3 * (0.37 + k) * 31.5) printf("  constant %g: %g\n", 0.37 + k, y), bad = 1;
+    }
+    const nwc_jit_stats s4 = nwc_jit_get_stats();
+    printf("  one shape, 6 constants: %d programs built, %d freed\n", s4.programs - s3.programs, s4.evicted - s3.evicted);
+    bad |= s4.programs - s3.programs != 6 || s4.evicted - s3.evicted != 2;
+    nt_free_all();
+    if (keep) setenv("NWC_CHURN", keep, 1), free(keep);
+    else unsetenv("NWC_CHURN");
+    return bad;
+}
+NWC_TEST_F(jit_churn, NWC_T_QUICK | NWC_T_PLAIN);
