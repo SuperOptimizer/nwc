@@ -657,7 +657,8 @@ static int gcap(const gcfg *c)
 }
 static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
 {
-    int best = -1;
+    int best = nwc_gemm_short(k, c, nc, sms);
+    if (best >= 0) return best;
     double area = 0;
     const char *eo = getenv("NWC_GEMM_ORD");
     int ao = eo && !strcmp(eo, "0") ? 1 : op_ord(k, k->ga, 1, k->gm, 1), bo = eo && !strcmp(eo, "0") ? 0 : op_ord(k, k->gbx, 2, k->gn, 0);
@@ -678,7 +679,7 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
     const int ag = nwc_gpu_arch();
     const double amax = c[0].prec == GP_BF16 && k->gm > 128 && k->gn > 128 && ag >= 890 && ag < 1200 && !(ea && !strcmp(ea, "0")) ? 64.0 * 128 : 1e30;
     for (int i = 0; i < nc; i++) {
-        if (((c[i].aord != ao || c[i].bord != bo) && !gring(&c[i])) || c[i].bm * c[i].bn > gcap(&c[i]) || !nwc_gemm_ok(k, &c[i]) || (double)c[i].bm * c[i].bn > amax) continue;
+        if (c[i].qs || ((c[i].aord != ao || c[i].bord != bo) && !gring(&c[i])) || c[i].bm * c[i].bn > gcap(&c[i]) || !nwc_gemm_ok(k, &c[i]) || (double)c[i].bm * c[i].bn > amax) continue;   /* (qs: the tuner's alone) */
         const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb * c[i].split;
         const double a = (double)(c[i].bm < k->gm ? c[i].bm : k->gm) * (double)(c[i].bn < k->gn ? c[i].bn : k->gn);
         if (blocks >= 2.0 * sms && 2 * a >= (double)c[i].bm * c[i].bn &&
@@ -687,14 +688,14 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
     }
     if (best >= 0) return best;
     for (int i = 0; i < nc; i++) {
-        if (((c[i].aord != ao || c[i].bord != bo) && !gring(&c[i])) || c[i].bm * c[i].bn > gcap(&c[i]) || !nwc_gemm_ok(k, &c[i])) continue;
+        if (c[i].qs || ((c[i].aord != ao || c[i].bord != bo) && !gring(&c[i])) || c[i].bm * c[i].bn > gcap(&c[i]) || !nwc_gemm_ok(k, &c[i])) continue;
         const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb * c[i].split;
         const double a = (double)c[i].bm * c[i].bn;
         if (blocks >= 2.0 * sms && a > area) best = i, area = a;
     }
     if (best >= 0) return best;
     for (int i = 0; i < nc; i++)
-        if (c[i].aord == ao && c[i].bord == bo && nwc_gemm_ok(k, &c[i]) && (best < 0 || (double)c[i].bm * c[i].bn < area)) best = i, area = (double)c[i].bm * c[i].bn;
+        if (!c[i].qs && c[i].aord == ao && c[i].bord == bo && nwc_gemm_ok(k, &c[i]) && (best < 0 || (double)c[i].bm * c[i].bn < area)) best = i, area = (double)c[i].bm * c[i].bn;
     return best < 0 ? 0 : best;
 }
 
@@ -708,21 +709,26 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
 static char *tune_path(const char *key);
 static double prog_floor(const jprog *p);
 static struct __mcuda_module *ptx_module(const char *ptxp);
+static double mac_rate(int bf, const char *name);
 static double kern_floor(const kern *k)
 {
-    static double bw, mac;
+    static double bw, mac, rate[3];
     static int init;
     if (!init) {
         init = 1;
         struct cudaDeviceProp dp;
         int bus = 0;
-        if (!cudaGetDeviceProperties(&dp, 0) && !cudaDeviceGetAttribute(&bus, (enum cudaDeviceAttr)37, 0) && bus && dp.clockRate)
+        if (!cudaGetDeviceProperties(&dp, 0) && !cudaDeviceGetAttribute(&bus, (enum cudaDeviceAttr)37, 0) && bus && dp.clockRate) {
             bw = 1.2 * (double)dp.memoryClockRate * 1e3 * 2 * bus / 8, mac = 1.5 * dp.clockRate * 1e3 * dp.multiProcessorCount;
+            for (int i = 0; i < 3; i++) rate[i] = i == 2 ? 1024 : i ? 256 : 128;
+            if (nwc_gpu_arch() >= 1200 && nwc_gpu_arch() < 1300)   /* (sm_120: the measured rates, mac_rate's) */
+                for (int i = 0; i < 3; i++) rate[i] = mac_rate(i, dp.name);
+        }
     }
     if (!bw) return 0;
     const int gbf = gemm_prec() == GP_BF16;
-    const int bf = k->kind == K_CONV ? k->rbf : k->kind == K_GEMM ? gbf && !k->dfma : 0;
-    const double fm = k->rbytes / bw, fc = k->rmacs / (mac * (bf == 2 ? 1024 : bf ? 256 : 128));
+    const int bf = k->kind == K_CONV ? k->rbf : k->kind == K_GEMM ? (k->gmx && nwc_gpu_has(GPU_MXMMA) ? 2 : gbf && !k->dfma) : 0;
+    const double fm = k->rbytes / bw, fc = k->rmacs / (mac * rate[bf == 2 ? 2 : bf ? 1 : 0]);
     return fm > fc ? fm : fc;
 }
 static int tknob(const char *name, int dflt)
@@ -882,6 +888,7 @@ static uint64_t gcand_hash(const gcfg *c, int nc)
     for (int i = 0; i < nc; i++) {
         const int f[9] = {c[i].bm, c[i].bn, c[i].bk, c[i].tm, c[i].tn, c[i].aord, c[i].bord, (int)c[i].prec, c[i].split};
         for (int j = 0; j < 9; j++) h = (h ^ (uint64_t)(uint32_t)f[j]) * 1099511628211ull;
+        if (c[i].qs) h = (h ^ (uint64_t)(0x100 + c[i].qs)) * 1099511628211ull;   /* (a ring depth's: the lists without them hash as before) */
     }
     return h;
 }
@@ -1035,7 +1042,7 @@ static void tune(jprog *p, void **scratch)
         int sc = -1;
         for (int c = 0; sv && c < nc && sc < 0; c++)
             if (cand[c].bm == sv[0] && cand[c].bn == sv[1] && cand[c].bk == sv[2] && cand[c].tm == sv[3] && cand[c].tn == sv[4] && cand[c].aord == sv[5] &&
-                cand[c].bord == sv[6] && cand[c].split == sv[7] && (int)cand[c].prec == sv[8] && nwc_gemm_ok(k, &cand[c]))
+                cand[c].bord == sv[6] && cand[c].split == sv[7] && (int)cand[c].prec + 16 * cand[c].qs == sv[8] && nwc_gemm_ok(k, &cand[c]))
                 sc = c;
         if (sc >= 0) {   /* (a shipped pick: taken untimed) */
             p->cfg[i] = cand[sc], nwc_jt.nship++;
@@ -1058,7 +1065,7 @@ static void tune(jprog *p, void **scratch)
         for (int c = 0; nn >= 0 && c < nc && seed < 0; c++) {
             const int *v = nb[nn].v;
             if (cand[c].bm == v[0] && cand[c].bn == v[1] && cand[c].bk == v[2] && cand[c].tm == v[3] && cand[c].tn == v[4] && cand[c].aord == v[5] &&
-                cand[c].bord == v[6] && nwc_gemm_ok(k, &cand[c]))
+                cand[c].bord == v[6] && cand[c].qs == v[8] && nwc_gemm_ok(k, &cand[c]))
                 seed = c;
         }
         g->nord = 0;
@@ -1232,9 +1239,9 @@ static void tune(jprog *p, void **scratch)
             nwc_kt_note(p, g->i, g->best, 1);
             const gcfg *c = &g->cand[g->pick];
             const double gf[3] = {log2((double)k->gm), log2((double)k->gn), log2((double)k->gk * (double)k->gb)};
-            const int v[9] = {c->bm, c->bn, c->bk, c->tm, c->tn, c->aord, c->bord, c->split, 0};
+            const int v[9] = {c->bm, c->bn, c->bk, c->tm, c->tn, c->aord, c->bord, c->split, c->qs};
             nbr_add("gemm-nbr", (int)c->prec, gf, v);
-            const int sv[NWC_DV] = {c->bm, c->bn, c->bk, c->tm, c->tn, c->aord, c->bord, c->split, (int)c->prec};
+            const int sv[NWC_DV] = {c->bm, c->bn, c->bk, c->tm, c->tn, c->aord, c->bord, c->split, (int)c->prec + 16 * c->qs};   /* (qs: 0 before) */
             if (g->fol == -1) picks_note('g', g->geom, sv);   /* (searched: not a follower's two) */
         }
         if (nwc_perflint() && g->best < 1e29) {   /* (the tuner's decision: what it picked, what it timed, why it stopped) */
@@ -2693,6 +2700,10 @@ static void dev_measure(double *mhz, double *gbs)
 static double mac_rate(int bf, const char *name)
 {
     const int a = nwc_gpu_arch(), pro = !strstr(name, "GeForce") && !strstr(name, "TITAN");
+    /* (sm_120 GeForce, measured: mma.sync with every SM busy, RTX 5060 Ti at the profile's 2810 MHz, vast job 730 - block-scaled
+       mxf8 163 TFLOPS, 806 a clock an SM; bf16 43, 214; plain e4m3 with f32 sums 86, half mxf8's, and mxf4 325, both counted as
+       fp8 here. The 1024 / 256 these were put floors 1.27x low: every fp8 kernel's xN high by that) */
+    if (a >= 1200 && !pro) return bf == 2 ? 806 : bf ? 214 : 128;
     if (a >= 1200) return bf == 2 ? 1024 : bf ? 256 : 128;
     if (a >= 1000) return bf == 2 ? 8192 : bf ? 4096 : 128;   /* sm_100 / sm_103 (B200, B300): tcgen05's dense rates */
     if (a == 800) return bf ? 1024 : 64;

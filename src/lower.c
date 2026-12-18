@@ -354,6 +354,20 @@ static int nreads(const nt_node *t, int64_t big, int *bud)
     for (int k = 0; k < t->nin && n < 1 << 20; k++) n += nreads(t->in[k], big, bud);
     return n;
 }
+/* a GPU attention forward's q, k or v operand evaluated as its expression where the kernel reads it, not stored first: q once
+   a query row (its tile's staging), k and v once a key row by the k<i>_p kernel that rounds them into tile records (attn_cu.c:
+   the forward's pre path, past the resident key counts: 1024 keys or more here). ViT q / k RMSNorm + RoPE (winding's EVA
+   blocks): the normalised q and its rotation were f32 maps of their own, each written and read back. An expression reading
+   its large inputs 16 times or fewer a value. NWC_ATTN_FUSE=0: stored as before */
+static int attn_fuse(const lw *L, const nt_node *t, int k)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_ATTN_FUSE") && !strcmp(getenv("NWC_ATTN_FUSE"), "0"));
+    if (!on || t->op != OP_ATTN || L->p->backend != BK_GPU || k > 2 || t->rank < 2) return 0;
+    if (k > 0 && t->in[1]->shape[t->in[1]->rank - 2] < 1024) return 0;
+    int bud = 4096;
+    return nreads(t->in[k], nwc_numel(t->in[k]), &bud) <= 16;
+}
 static int heavy_operand(const nt_node *t)
 {
     static int on = -1;
@@ -812,11 +826,25 @@ static int conv_fma(const lw *L, const nt_node *t)
    phases (64 for a 3^3's 27). Natively strided instead (conv_cu.c plan cs): the staging copies the plain halo of a tile, S (T - 1)
    + K positions along a strided axis, and the mma's rows pick the strided positions from shared memory. The bf16 forward form,
    not f32 FMA nor the block-scaled or sparse kinds (a space-to-depth there). NWC_S2D_NATIVE=0: off */
+/* a natively strided forward conv on the block-scaled mma (conv_cu.c plan: kern cs with dmx 1): its input stored e4m3
+   (NWC_ACT's MX8), the weights not bf16, strides of 2 at most, a GPU with the block-scaled mma (not Ada's plain e4m3 one).
+   The ink net's strided encoder convs ran the bf16 mma on a stored e4m3 input, decoded in staging. NWC_STR_MX=0: not */
+static int str_mx(const lw *L, const nt_node *t)
+{
+    const char *e = getenv("NWC_STR_MX"), *gm = getenv("NWC_GEMM"), *nm = getenv("NWC_NO_MXMMA");
+    if (t->op != OP_CONV || !conv_strided(t) || (e && !strcmp(e, "0")) || !gm || strcmp(gm, "bf16") || (nm && strcmp(nm, "0")) || !nwc_gpu_has(GPU_MXMMA) ||
+        t->a[5] == NWC_W_BF16 || t->a[5] == NWC_W_F32 || conv_fma(L, t))
+        return 0;
+    for (int i = 0; i < 3; i++)
+        if (t->cv[i] > 2) return 0;
+    const int xs = L->slot[t->in[0]->lix - 1];
+    return xs >= 0 && (int)L->p->slot[xs].dt == ST_MX8;
+}
 static int s2d_native(const lw *L, const nt_node *t)
 {
     const char *e = getenv("NWC_S2D_NATIVE"), *gm = getenv("NWC_GEMM");
     if ((t->op != OP_CONV && t->op != OP_CONV_BWD_WEIGHT) || !conv_strided(t) || (e && !strcmp(e, "0")) || !gm || strcmp(gm, "bf16") || conv_fma(L, t)) return 0;
-    return t->a[5] != NWC_W_E4M3;
+    return t->a[5] != NWC_W_E4M3 || str_mx(L, t);
 }
 
 /* ---- layout: a buffer only direct convs read, written by a kernel that handles it (an elementwise map, a direct conv's
@@ -1099,7 +1127,7 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
     const int sq = !wg && L->sq[X->lix - 1];   /* (the staging rounds it: 3 e4m3, 4 e2m1; never strided: lower sq) */
     /* (a space-to-depth's staging decodes its input, dmx 0) */
     const int dmx = sq ? 3 + (X->a[0] == NT_FMT_MX4)
-                    : !fma && !wg && !Q && !(t->op == OP_CONV && conv_strided(t)) && t->a[5] != NWC_W_BF16 && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) && nwc_gpu_has(GPU_F8MMA) &&
+                    : !fma && !wg && !Q && !(t->op == OP_CONV && conv_strided(t) && !str_mx(L, t)) && t->a[5] != NWC_W_BF16 && gm && !strcmp(gm, "bf16") && !(nm && strcmp(nm, "0")) && nwc_gpu_has(GPU_F8MMA) &&
                             (sdt == ST_MX8 || (sdt == ST_MX4 && p->slot[xs].cl % 8 == 0)) ? 1 + (sdt == ST_MX4) : 0;
     /* weights 2:4 (pair-wise 4:8) along the input channels (nt_sparse24, nt_sparse48p; a data gradient's when transposable,
        nt_sparse24t): the sparse mma (NWC_NO_SPMMA=1: dense); conv_cu.c plan picks the kind the format has one for, the bits
@@ -2591,7 +2619,15 @@ static void roofline(jprog *p)
    evaluated in the next conv's staging (its forward and weight gradient) and in the backward maps, never stored: the
    conv prologue of a hand-written trainer. Decided producers first, so a node's region below is final. NWC_NO_RECOMP=1,
    schedule SC_STORE: every such node stored. */
-typedef struct { const int *mat; const char *pure; int *seen, mark, nodes; int64_t big, lim, cap; } rcw;
+/* (bigs: the same with operands under 1/rc_small() of the node's size small, a row statistic of 32 or more values broadcast
+   back over its row: taken where no conv reads the node, rc_noconv) */
+typedef struct { const int *mat; const char *pure; int *seen, mark, nodes; int64_t big, bigs, lim, cap; } rcw;
+static int64_t rc_small(void)   /* (NWC_RC_SMALL=n, default 32; 64: none beyond big's) */
+{
+    static int64_t n = 0;
+    if (!n) n = getenv("NWC_RC_SMALL") && atoi(getenv("NWC_RC_SMALL")) > 0 ? atoi(getenv("NWC_RC_SMALL")) : 32;
+    return n;
+}
 static void rc_below(rcw *w, const nt_node *a)
 {
     const int i = a->lix - 1;
@@ -2602,12 +2638,14 @@ static void rc_below(rcw *w, const nt_node *a)
        and silu look twice as costly to recompute as to store - winding's backbone at 192^3 stored both, 3.8 GB) */
     if (a->op == OP_SLICE && !w->mat[i] && (is_leaf(a->in[0]) || w->mat[a->in[0]->lix - 1])) {
         if (nwc_numel(a) * 64 > w->lim) w->big += nwc_numel(a);
+        if (nwc_numel(a) * rc_small() > w->lim) w->bigs += nwc_numel(a);
         w->nodes++;
         return;
     }
     if (is_leaf(a) || w->mat[i]) {
         const int64_t m = w->cap && w->cap < nwc_numel(a) ? w->cap : nwc_numel(a);
         if (nwc_numel(a) * 64 > w->lim) w->big += m;
+        if (nwc_numel(a) * rc_small() > w->lim) w->bigs += m;
         return;
     }
     w->nodes++;
@@ -2635,16 +2673,48 @@ static int rc_above(const lw *L, const int *uo, const int *ul, const int *mat, c
 {
     const int i = t->lix - 1;
     if (depth > 16) return 1;
+    /* (slices of t that tile it without overlap - RoPE's two halves of a head, x1 and x2 - read each element once between them:
+       one slice. NWC_RECOMP_TILE=0: each counted) */
+    static int tl = -1;
+    if (tl < 0) tl = !(getenv("NWC_RECOMP_TILE") && !strcmp(getenv("NWC_RECOMP_TILE"), "0"));
+    int tiled = tl, nsl = 0;
+    for (int e = uo[i]; e < uo[i + 1] && tiled; e++) {
+        const nt_node *u = L->g.list[ul[e]];
+        if (u->op != OP_SLICE) continue;
+        nsl++;
+        for (int f = uo[i]; f < e && tiled; f++) {
+            const nt_node *v = L->g.list[ul[f]];
+            if (v->op != OP_SLICE) continue;
+            int apart = 0;
+            for (int d = 0; d < t->rank; d++) apart |= u->b[d] <= v->a[d] || v->b[d] <= u->a[d];
+            tiled = apart;
+        }
+    }
+    int took = 0;
     for (int e = uo[i]; e < uo[i + 1]; e++) {
         const nt_node *u = L->g.list[ul[e]];
         if (u->op == OP_GATHER && u->in[0] == t) return 1;
-        if (u->op == OP_SLICE && (rc_slices() == 2 || nwc_numel(u) * 8 > nwc_numel(t)) && (!rc_slices() || ++*ns > 2)) return 1;
+        if (u->op == OP_SLICE && (rc_slices() == 2 || nwc_numel(u) * 8 > nwc_numel(t)) && !(tiled && nsl > 1 && took++) && (!rc_slices() || ++*ns > 2)) return 1;
         if (mat[ul[e]] != 1 && !is_kernel_op(u) && rc_above(L, uo, ul, mat, u, depth + 1, ns)) return 1;
     }
     return 0;
 }
 static int same_shape(const nt_node *a, const nt_node *b);
 static int map_node(const nt_node *t);
+/* no conv, GEMM or stored format (a staged rounding a conv evaluates) reads t through nodes without buffers of their own (a
+   conv staging evaluates it several times an element) */
+static int rc_noconv(const lw *L, const int *uo, const int *ul, const int *mat, const nt_node *t, int depth)
+{
+    const int i = t->lix - 1;
+    if (depth > 16) return 0;
+    for (int e = uo[i]; e < uo[i + 1]; e++) {
+        const nt_node *u = L->g.list[ul[e]];
+        if (u->op == OP_MATMUL || u->op == OP_QUANT || (u->op >= OP_CONV && u->op != OP_ATTN)) return 0;
+        if (mat[ul[e]] != 1 && !is_kernel_op(u) && !rc_noconv(L, uo, ul, mat, u, depth + 1)) return 0;
+    }
+    return 1;
+}
+
 static int rc_cost(void)
 {
     static int on = -1;
@@ -2675,7 +2745,7 @@ static void recompute(lw *L, int *mat, const char *pure)
     for (int i = 0; i < n; i++) {
         const nt_node *t = L->g.list[i];
         if (mat[i] != 2 || !is_elem(t->op)) continue;
-        w.mark++, w.nodes = 0, w.big = 0, w.lim = nwc_numel(t);
+        w.mark++, w.nodes = 0, w.big = 0, w.bigs = 0, w.lim = nwc_numel(t);
         seen[i] = w.mark;
         for (int k = 0; k < t->nin; k++) rc_below(&w, t->in[k]);
         /* (or by bytes: recomputed in its U users it reads its large operands U times; stored, once, plus itself written once and
@@ -2696,6 +2766,10 @@ static void recompute(lw *L, int *mat, const char *pure)
                 cost = (map_node(u) && same_shape(u, t)) || u->op == OP_SUM;
             }
         }
+        /* (a per-row statistic of 48-wide rows - a ViT head's q / k RMSNorm - is small where only maps and attention read the
+           node: it kept the normalised q stored, written and read back, 26.5 MB a head set. Under a conv's staging, not: the
+           decoder's 192^3 convs re-evaluating a per-voxel 32-channel statistic cost 6 ms a window, RTX 5060 Ti) */
+        if (!cost && w.big > w.lim && w.bigs <= w.lim && rc_noconv(L, uo, ul, mat, t, 0)) cost = 1;
         if ((w.big <= w.lim || cost) && w.nodes < 48 && !rc_above(L, uo, ul, mat, t, 0, &(int){0})) mat[i] = 0;
     }
     free(uo), free(ul), free(seen), free(fill);
@@ -4684,7 +4758,10 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         /* (a direct conv evaluates its operands while staging them, each element a few times at most: they fuse in) */
         L.mwhy = t->op == OP_MATMUL ? "a GEMM's operand (a reduction boundary: each element read once a tile)"
                                     : "an operand of a conv the direct path does not take (a reduction boundary)";
-        if ((t->op == OP_MATMUL || t->op >= OP_CONV) && !dconv_ok(&L, t)) for (int k = 0; k < t->nin; k++) mat_below(&L, t->in[k], mat);
+        if ((t->op == OP_MATMUL || t->op >= OP_CONV) && !dconv_ok(&L, t)) {
+            for (int k = 0; k < t->nin; k++)
+                if (!attn_fuse(&L, t, k)) mat_below(&L, t->in[k], mat);
+        }
         /* (SC_MAT: they get a buffer instead, an elementwise kernel computing each element once; the forward weights are
            packed anyway) */
         else if (t->op >= OP_CONV && ((L.sched & SC_MAT) || (inf_mat && t->op == OP_CONV && (t->shape[1] >= inf_mat || heavy_operand(t->in[0])) && !below_quant(t->in[0]))))

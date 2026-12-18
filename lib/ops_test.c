@@ -180,3 +180,39 @@ static int test_grid_sample(void)
     return bad;
 }
 NWC_TEST_F(grid_sample, NWC_T_QUICK);
+
+/* replicate padding (nt_pad_mode NT_PAD_BORDER) on the backend against a clamped-index loop, and its gradient against the
+   reference interpreter's */
+static int test_pad_border(void)
+{
+    const int bk = nwc_backend();
+    int bad = 0;
+    enum { D = 3, H = 4, W = 5, PD = D + 3, PH = H + 2, PW = W + 4, NX = 2 * D * H * W, NO = 2 * PD * PH * PW };
+    static float xv[NX], rv[NO], o[2][NO + NX];
+    for (int i = 0; i < NX; i++) xv[i] = (float)(i * 37 % 23 - 11) / 8;
+    for (int i = 0; i < NO; i++) rv[i] = (float)(i * 13 % 7 - 3) / 4;
+    const int64_t lo[5] = {0, 0, 2, 0, 1}, hi[5] = {0, 0, 1, 2, 3};
+    for (int m = 0; m < 2; m++) {
+        if (m) nwc_set_backend(BK_REF);
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 5, (int64_t[]){2, 1, D, H, W}, xv), R = nt_input(NT_F32, 5, (int64_t[]){2, 1, PD, PH, PW}, rv), g;
+        nt p = nt_pad_mode(X, lo, hi, NT_PAD_BORDER);
+        nt_grad(nt_sum_all(nt_mul(p, R)), 1, &X, &g);
+        nt_out(p, o[m]), nt_out(g, o[m] + NO);
+        nt_step_end();
+    }
+    nwc_set_backend(bk);
+    double e = 0, eg = 0;
+    for (int n = 0; n < 2; n++)
+        for (int z = 0; z < PD; z++)
+            for (int y = 0; y < PH; y++)
+                for (int x = 0; x < PW; x++) {
+                    const int sz = z - 2 < 0 ? 0 : z - 2 >= D ? D - 1 : z - 2, sy = y >= H ? H - 1 : y, sx = x - 1 < 0 ? 0 : x - 1 >= W ? W - 1 : x - 1;
+                    e = fmax(e, fabs(o[0][((n * PD + z) * PH + y) * PW + x] - xv[((n * D + sz) * H + sy) * W + sx]));
+                }
+    for (int i = 0; i < NX; i++) eg = fmax(eg, fabs(o[0][NO + i] - o[1][NO + i]));
+    bad |= ck("replicate pad values", e == 0);
+    bad |= ck("replicate pad gradient", eg < 1e-5);
+    return bad;
+}
+NWC_TEST_F(pad_border, NWC_T_QUICK);

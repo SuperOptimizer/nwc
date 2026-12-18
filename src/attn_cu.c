@@ -57,6 +57,7 @@ typedef struct {
     int pvb;      /* fp8 forward on rounded keys: P V in bf16 (NWC_ATTN_FP8_SPLIT=qk: only Q K^T block-scaled e4m3) */
     int minb;     /* emit_fwd8b: the blocks an SM its registers must allow (NWC_ATTN_MINB) */
     int pp;       /* emit_fwd8b: the next tile's scores computed before this tile's softmax (NWC_ATTN_PP=1; slower so far), a ring of 4 */
+    int preq;     /* emit_fwd8b: q rounded to e4m3 by k<i>_p too (its expression evaluated there, the main kernel copying 64-row records) */
     int pre, NS;  /* forward: k and v rounded to bf16 rows once by k<i>_p into k->part, a ring of NS key tiles by cp.async (emit_fwd2) */
     int fa2;      /* backward with rowsum(dO o) an input (at[7]; emit_bwd2): 1 dq by query blocks, 2 key blocks only, dq added
                      by float atomics, 3 likewise in fixed point (k->part; k<i>_f converts) */
@@ -122,6 +123,7 @@ static size_t f8_rec(const aplan *c, int sm, size_t *ok, size_t *ov, size_t *ovs
     return r16(d + (c->pvb ? 0 : r16((size_t)c->Dvp * 2)));
 }
 static size_t f8_slot(const aplan *c) { return f8_rec(c, 1, nullptr, nullptr, nullptr); }
+static size_t f8_qrec(const aplan *c) { return r16((size_t)64 * rup((int)c->D, 16)) + r16((size_t)64 * c->KC); }   /* (preq: 64 q rows, their scales) */
 static size_t f8_qbytes(const aplan *c) { return c->qkb ? r16((size_t)c->QT * c->QS * 2) : r16((size_t)c->QT * c->KB) + r16((size_t)c->QT * c->KC); }
 
 /* 0 none, 1 q, 2 atomic, 3 fixed (v3). NWC_ATTN_FA2 unset: by the keys - v3 past 3072 of them, q up to. The backward alone, d48,
@@ -203,6 +205,10 @@ static void plan(const kern *k, aplan *c)
             if (c->NS < 3) c->pp = 0;
             const char *emb = getenv("NWC_ATTN_MINB");
             c->minb = emb ? atoi(emb) : c->NW == 4 && c->NS == 2 && !c->pp ? 4 : 1;
+            /* (q rounded once by k<i>_p, not in the main kernel's prologue: winding's q RMSNorm + RoPE, cosf / sinf an element, took
+               the main kernel 4.67 -> 4.87 ms when q's expression fused in. NWC_ATTN_PREQ=0: in the main kernel) */
+            const char *eq = getenv("NWC_ATTN_PREQ");
+            c->preq = !c->qkb && !c->pvb && c->QT == 64 && !(eq && !strcmp(eq, "0"));
         }
     }
     else if (!c->bwd) {
@@ -1268,7 +1274,29 @@ static void fwd8_prep(sbuf *b, const jprog *p, int ki, const aplan *c)
             const int r0 = 8 * n + 2 * t, r1 = 8 * (n + 1) + 2 * t;
             sb(b, "        *(uint32_t *)(vd + %d) = fa_e4(x%d * m, x%d * m) | fa_e4(x%d * m, x%d * m) << 16;\n", (n >> 1) * 16 + 4 * t, r0, r0 + 1, r1, r1 + 1);
         }
-    sb(b, "        rec[%zu + col * 2 + k0 %% 64 / 32] = (uint8_t)(qe + 127);\n    }\n}\n", ovs);
+    sb(b, "        rec[%zu + col * 2 + k0 %% 64 / 32] = (uint8_t)(qe + 127);\n    }\n", ovs);
+    if (c->preq) {   /* (q: a thread 8 columns of a row, as f8_rows rounds them, into 64-row records after the key tiles') */
+        const long long nq0 = (long long)(c->B * c->nqt * 64 * G), nq = (nq0 + 31) / 32 * 32, oq = (long long)(c->B * Skp / 64) * (long long)RB;
+        sb(b, "    else if (f < %lldll) {\n        const int64_t h = f - %lldll, rr = h / %d, qt = rr / 64, rq = rr %% 64, v0 = qt / %lldll, v1 = qt %% %lldll * 64 + rq;\n",
+           (long long)(nk + nv) + nq, (long long)(nk + nv), G, (long long)c->nqt, (long long)c->nqt);
+        sb(b, "        const int gq = (int)(h %% %d), d0 = gq * 8;\n", G);
+        sb(b, "        float xq0 = 0.f, xq1 = 0.f, xq2 = 0.f, xq3 = 0.f, xq4 = 0.f, xq5 = 0.f, xq6 = 0.f, xq7 = 0.f;\n");
+        sb(b, "        if (h < %lldll && v1 < %lldll) {\n", nq0, (long long)c->Sq);
+        for (int j = 0; j < 8; j++) {
+            char d2[16];
+            snprintf(d2, sizeof d2, "xq%d =", j);
+            sb(b, "            if (d0 + %d < %lld) {\n                const int64_t v3 = d0 + %d;\n", j, (long long)c->D, j);
+            value(b, k, k->at[0], d2, 16);
+            sb(b, "            }\n");
+        }
+        sb(b, "        }\n");
+        f8_quant(b, 8);
+        sb(b, "        if (h < %lldll) {\n            uint8_t *const rec = P_ + %lldll + qt * %zull;\n", nq0, oq, f8_qrec(c));
+        sb(b, "            if (d0 < %d) *(uint2 *)(rec + rq * %d + d0) = make_uint2(fa_e4(xq0 * m, xq1 * m) | fa_e4(xq2 * m, xq3 * m) << 16, "
+              "fa_e4(xq4 * m, xq5 * m) | fa_e4(xq6 * m, xq7 * m) << 16);\n", D16, D16);
+        sb(b, "            if (!(gq & 3)) rec[%zu + rq * %d + (gq >> 2)] = (uint8_t)(qe + 127);\n        }\n    }\n", r16((size_t)64 * D16), c->KC);
+    }
+    sb(b, "}\n");
 }
 
 /* fp8 forward on rounded keys: k<i>_p writes each 64-key tile once as a record of e4m3 codes and scales (fwd8_prep); a block
@@ -1344,6 +1372,14 @@ static void emit_fwd8b(sbuf *b, const jprog *p, int ki, const aplan *c)
     } else {
     char qt[16];
     snprintf(qt, sizeof qt, "%d", c->QT);
+    if (c->preq) {   /* (q's record from k<i>_p: rows D16 bytes apart into rows KB apart, then the scales) */
+        const long long oq = (long long)(c->B * Skp / 64) * (long long)RB;
+        const int CQ = D16 / 16, nqs = (int)(r16((size_t)64 * KC) / 16);
+        sb(b, "    {\n        const uint8_t *const gq_ = (const uint8_t *)b%d + %lldll + (v0 * %lldll + i0 / 64) * %zull;\n", k->part - 1, oq, (long long)c->nqt, f8_qrec(c));
+        sb(b, "        for (int e = threadIdx.x; e < %d; e += %d)\n", 64 * CQ + nqs, NT);
+        sb(b, "            if (e < %d) *(uint4 *)(qs + e / %d * %d + e %% %d * 16) = *(const uint4 *)(gq_ + e * 16);\n", 64 * CQ, CQ, KB, CQ);
+        sb(b, "            else *(uint4 *)(qsc + (e - %d) * 16) = *(const uint4 *)(gq_ + %zu + (e - %d) * 16);\n    }\n", 64 * CQ, r16((size_t)64 * D16), 64 * CQ);
+    } else
     f8_rows(b, k, c, k->at[0], "qs", "qsc", c->QT, "i0", qt, c->Sq, "v1", "v3", 4);
     sb(b, "    __syncthreads();\n");
     for (int kc = 0; kc < KC; kc++) {
@@ -2368,7 +2404,7 @@ size_t nwc_attn_part_bytes(const kern *k, size_t *zb)
     if (!c.bwd) {   /* (emit_fwd2: k and v as bf16 rows, nothing cleared) */
         const int64_t Skp = (c.Sk + 63) / 64 * 64;
         if (zb) *zb = 0;
-        if (c.f8) return (size_t)(c.B * Skp / 64) * f8_rec(&c, 0, nullptr, nullptr, nullptr);
+        if (c.f8) return (size_t)(c.B * Skp / 64) * f8_rec(&c, 0, nullptr, nullptr, nullptr) + (c.preq ? (size_t)(c.B * c.nqt) * f8_qrec(&c) : 0);
         return (size_t)(2 * c.B * Skp * (c.Dp + c.Dvp));
     }
     b3lay L;
@@ -2383,7 +2419,8 @@ void nwc_attn_prep_grid(const kern *k, unsigned g[3])
     plan(k, &c);
     if (!c.bwd) {   /* (bf16: a thread a column pair; fp8: 8 columns of k, then a column and 32 keys of v) */
         const int64_t Skp = (c.Sk + 63) / 64 * 64, n = c.f8 ? (c.B * Skp * (c.qkb ? c.Dp / 2 : c.KC * 4) + 31) / 32 * 32 + (c.pvb ? c.B * Skp * c.Dvp / 2 : c.B * Skp / 32 * c.Dvp) : c.B * Skp * (c.Dp + c.Dvp) / 2;
-        g[0] = (unsigned)((n + 255) / 256), g[1] = g[2] = 1;
+        const int64_t nq = c.f8 && c.preq ? (c.B * c.nqt * 64 * c.KC * 4 + 31) / 32 * 32 : 0;
+        g[0] = (unsigned)((n + nq + 255) / 256), g[1] = g[2] = 1;
         return;
     }
     b3lay L;

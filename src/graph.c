@@ -896,6 +896,32 @@ nt nt_pad(nt x, const int64_t *lo, const int64_t *hi)
     return t;
 }
 
+/* NT_PAD_BORDER (F.pad's 'replicate'): along each padded axis the edge planes broadcast over the padding and concatenated
+   with x - slices, expands and zero pads, so every backend runs it, fused, and its gradient is theirs */
+nt nt_pad_mode(nt x, const int64_t *lo, const int64_t *hi, int mode)
+{
+    if (mode == NT_PAD_ZEROS) return nt_pad(x, lo, hi);
+    if (mode != NT_PAD_BORDER) nwc_fail("nt_pad_mode: mode %d", mode);
+    for (int d = 0; d < x->rank; d++) {
+        if (lo[d] < 0 || hi[d] < 0) nwc_fail("nt_pad_mode: negative padding");
+        if (!lo[d] && !hi[d]) continue;
+        nt part[3];
+        int np = 0;
+        int64_t st[NT_MAXDIM] = {0}, sp[NT_MAXDIM], sh[NT_MAXDIM];
+        for (int i = 0; i < x->rank; i++) sp[i] = sh[i] = x->shape[i];
+        for (int e = 0; e < 2; e++) {
+            const int64_t n = e ? hi[d] : lo[d];
+            if (!n) continue;
+            st[d] = e ? x->shape[d] - 1 : 0, sp[d] = st[d] + 1, sh[d] = n;
+            nt edge = nt_expand(nt_slice(x, st, sp), x->rank, sh);
+            if (!e) part[np++] = edge, part[np++] = x;
+            else { if (!np) part[np++] = x; part[np++] = edge; }
+        }
+        x = nt_concat(np, part, d);
+    }
+    return x;
+}
+
 nt nt_flip(nt x, unsigned axes)
 {
     if (x->rank < 32) axes &= (1u << x->rank) - 1;

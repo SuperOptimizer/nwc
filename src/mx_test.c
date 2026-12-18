@@ -480,32 +480,36 @@ static int test_act_mx_convs(void)
         enum { C = 32, S = 16 };
         static float x[2 * C * S * S * S];
         for (int i = 0; i < 2 * C * S * S * S; i++) x[i] = (float)sin(i * 0.37);
-        char nm[2][16];
-        nt w[2];
-        for (int l = 0; l < 2; l++) {
+        char nm[3][16];
+        nt w[3];
+        for (int l = 0; l < 3; l++) {   /* (the third 32 -> 64 at stride 2: e4m3 natively strided, lower.c str_mx) */
             snprintf(nm[l], 16, "amx%d_%d", f, l);
-            w[l] = nt_param(nm[l], 5, (int64_t[]){C, C, 3, 3, 3});
-            nt_init_he(w[l], 27 * C, 200 + 2 * f + l);
+            w[l] = nt_param(nm[l], 5, (int64_t[]){l == 2 ? 2 * C : C, C, 3, 3, 3});
+            nt_init_he(w[l], 27 * C, 200 + 3 * f + l);
         }
-        const int pad[3] = {1, 1, 1};
-        float loss, g[2][C * C * 27];
+        const int pad[3] = {1, 1, 1}, str[3] = {2, 2, 2};
+        float loss, g[3][2 * C * C * 27];
         nt_step_begin();
         nt h = nt_input(NT_F32, 5, (int64_t[]){2, C, S, S, S}, x);
-        for (int l = 0; l < 2; l++) h = nt_relu(nt_conv(h, w[l], nullptr, pad, nullptr, 1));
-        nt ls = nt_mean_all(nt_square(h)), gs[2];
-        nt_grad(ls, 2, w, gs);
-        nt_out(ls, &loss), nt_out(gs[0], g[0]), nt_out(gs[1], g[1]);
+        for (int l = 0; l < 3; l++) h = nt_relu(nt_conv(h, w[l], l == 2 ? str : nullptr, pad, nullptr, 1));
+        nt ls = nt_mean_all(nt_square(h)), gs[3];
+        nt_grad(ls, 3, w, gs);
+        nt_out(ls, &loss), nt_out(gs[0], g[0]), nt_out(gs[1], g[1]), nt_out(gs[2], g[2]);
         nt_step_end();
-        int nconv = 0, nmx = 0;
+        int nconv = 0, nmx = 0, nstr = 0;   /* (the strided forward: dconv 32x64 at 8^3) */
         FILE *fl = fopen(kl, "r");
         char line[1024];
         while (fl && fgets(line, sizeof line, fl))
-            if (strstr(line, "conv") || strstr(line, "dgrad") || strstr(line, "wgrad")) nconv++, nmx += strstr(line, want) != nullptr;
+            if (strstr(line, "conv") || strstr(line, "dgrad") || strstr(line, "wgrad")) {
+                nconv++, nmx += strstr(line, want) != nullptr;
+                nstr += strstr(line, "dconv mxf8 32x64 8x8x8") != nullptr;
+            }
         if (fl) fclose(fl);
         unlink(kl);
         const char *gm = getenv("NWC_GEMM");
-        printf("  NWC_ACT=%s: NWC_GEMM %s, %d conv kernels, %d of them %s; loss %g\n", fmt, gm ? gm : "unset", nconv, nmx, want, loss);
-        bad |= !nmx || !gm || strcmp(gm, "bf16") || !isfinite(loss);
+        printf("  NWC_ACT=%s: NWC_GEMM %s, %d conv kernels, %d of them %s, %d the strided forward on mxf8; loss %g\n", fmt, gm ? gm : "unset", nconv, nmx, want,
+               nstr, loss);
+        bad |= !nmx || !gm || strcmp(gm, "bf16") || !isfinite(loss) || (f && !nstr);
     }
     unsetenv("NWC_ACT"), unsetenv("NWC_GEMM"), unsetenv("NWC_KLIST");
     nwc_jit_reset();

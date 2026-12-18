@@ -38,7 +38,8 @@ Scope: the 27 net entries in the task list (about 33 distinct networks, counting
 | 26 | Ink ResNet3D + 2D decoder (inference) | ink-detection/optimized_inference/model_resnet3d*.py | ink tile logits | 3D ResNet encoder + 2D UNet decoder (BN) | 64x64 tiles, Z ~26-65 | fp16/fp32 |
 | 27 | Ink TimeSformer (inference) | ink-detection/optimized_inference/model_timesformer.py | ink tile logits | dim 512, depth 8, heads 6, divided attn | 64x64 x 26 frames | fp16/fp32 |
 | 28 | ss3d_painter (SS3D painter, test / benchmark net) | vincentl065/synthetic-scrolls-3d painter/common.py, inflate.py; examples/ss3d_paint.c | CT-like 96^3 blocks painted around a sheet geometry (EDM diffusion, 24 Heun steps) | 2D FiLM GN U-Net 64-256 with self-attention at the 2 coarsest levels + 27 Z couplings, 42.9M | 4 x 32 slices of 96^2 | bf16 autocast |
-| 29 | inkpaint (2.4 um ink inpainting) | examples/inkpaint.h, examples/inkpaint.c | repaints a thin shell on the recto surface of real CT, conditioned on context, sheet geometry, a 3-state ink map and a scroll style (rectified flow) | 3D FiLM GN U-Net 32-256, convolutions only, 25.6M | 4 x 64^3 | f32 reference; 8 / 4-bit target |
+| 29 | scrollsr (2x CT super-resolution, inference) | JasonW25/Scroll-Super-Resolution (MIT) upscaler/model.py, upscale.py; examples/nets/scrollsr.c | 2x upscaling + sharpening of overview CT | 3-level GN U-Net (base 16/32/48) on [z, DoG(z)], trilinear 2x head | 96^3 tiles, overlap 24, Hann-blended | bf16 autocast (theirs) |
+| 30 | inkpaint (2.4 um ink inpainting) | examples/inkpaint.h, examples/inkpaint.c | repaints a thin shell on the recto surface of real CT, conditioned on context, sheet geometry, a 3-state ink map and a scroll style (rectified flow) | 3D FiLM GN U-Net 32-256, convolutions only, 25.6M | 4 x 64^3 | f32 reference; 8 / 4-bit target |
 
 ## Layer lists
 
@@ -263,3 +264,10 @@ Lowest priority by MACs but many calls: 192 -> 192 k3 @16^3 (ultra R1-R8, 16 con
 - Losses: soft-BCE on cos/sin phasors and on prob254 soft targets, label-smoothed DC+BCE and DC+CE, set-softmax CE (-log sum over class set S with per-voxel bitmask), 16-bin masked grey CE, nn^T normal loss from phase gradient, count/density loss, wind4 min-over-4-gauges loss, shift-invariant phase loss, shell and multiview consistency losses, masked multi-scale MSE with validity mask, 1-R^2 geometry regression, gradient-RMS balancer, MedialSurfaceRecall (soft-skeleton), SupCon with EMA keys, variance hinge, DINO centring and sharpening, Sinkhorn-Knopp, KoLeo, iBOT per-token CE, PSNR-gain loss with Laplace-style uncertainty, per-source ink weights and pseudo-label masks.
 - Training-side ops: masked-cell skipping (all-masked tiles zeroed at every level), z-slab training with recompute / host-offload (arena planner), arena gradient summing across windows, degradation-augmentation recipes on GPU, point-wise embedding gather/scatter, per-window trilinear gather from grids, ray-aligned slab resampling, unit-norm readouts, frozen-teacher tap injection (gnet_tap / gnet_tap_grad).
 - Inference-side ops: p1/p99 percentile and histogram-based robust normalization, robust MAD normalization, Gaussian blend and separable ramp blend, 8x flip TTA, fixed u8 expand input op, depth-max pooling, maxpool2d k3 s2, pooled-max over cells, argmax / logsumexp over queries.
+
+### 29. scrollsr (2x CT super-resolution)
+- Input: a z-scored tile and its 5-term difference-of-Gaussians (sigmas 0.6 1.2 2.5 5.0, separable, replicate padding:
+  nt_pad_mode NT_PAD_BORDER), 2 channels. ConvBlock3D (conv3 GN8 SiLU x 2) at c, 2c, 4c with 2^3 average pools; decoder
+  trilinear 2x + concat at 2c, c; head trilinear 2x (or conv3 to 8c + voxel shuffle) into a ConvBlock3D at c, a 1^3 conv to 1,
+  plus the input trilinear-upsampled. Checkpoints r7_lite16 (c 16), r7_lite32 (32), r7_clean and r10_v3_surfanom (48) load
+  by name (NET_PT); `scrollsr upscale IN OUT` is upscale_volume (Hann overlap-add of 96^3 tiles, overlap 24), zarr to zarr.

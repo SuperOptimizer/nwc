@@ -238,6 +238,8 @@ nt nt_upsample_linear(nt x, const int64_t *size, int align_corners);     /* (bi 
 /* F.grid_sample, 3D bilinear: vol [N][C][D][H][W] at grid [N][P][3] = (x, y, z) in [-1, 1] -> [N][C][P]; align_corners as
    torch's; padding NT_PAD_ZEROS or NT_PAD_BORDER; differentiable in vol and grid */
 enum { NT_PAD_ZEROS, NT_PAD_BORDER };
+nt nt_pad_mode(nt, const int64_t *lo, const int64_t *hi, int mode);   /* NT_PAD_ZEROS (nt_pad), or NT_PAD_BORDER: the edge
+                                                                   repeated (F.pad mode='replicate'); differentiable */
 nt nt_grid_sample(nt vol, nt grid, int align_corners, int padding);
 nt nt_pixel_shuffle(nt x, const int *r);     /* [N][C prod r][s...] -> [N][C][s r...] */
 nt nt_pixel_unshuffle(nt x, const int *r);   /* the inverse */
