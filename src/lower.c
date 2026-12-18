@@ -3556,7 +3556,7 @@ static int store_reader(const lw *L, const int *mat, const nt_node *t, int depth
         for (int k = 0; ok && k < u->nin; k++) {
             if (u->in[k] != t) continue;
             nu++;
-            if (wide && (u->op == OP_RESHAPE || u->op == OP_PERMUTE || u->op == OP_SLICE || u->op == OP_PAD) && !is_leaf(u))
+            if (wide && (u->op == OP_RESHAPE || u->op == OP_PERMUTE || u->op == OP_SLICE || u->op == OP_PAD || u->op == OP_EXPAND) && !is_leaf(u))
                 ok = mat[j] ? !is_kernel_op(u) : depth < 6 && L->slot[j] < 0 && store_reader(L, mat, u, depth + 1, wide);
             else if ((u->op >= OP_NEG && u->op <= OP_WHERE && !is_kernel_op(u)) || u->op == OP_SUM || u->op == OP_AMAX || is_qst(u))
                 ok = 1;
@@ -3568,6 +3568,12 @@ static int store_reader(const lw *L, const int *mat, const nt_node *t, int depth
     return ok && nu == L->g.users[t->lix - 1] && nu > 0;
 }
 
+static int sum_ok(void)   /* (NWC_STORE_BF16_SUM=1: a reduction's output too - a 2x upsample's backward, axis by axis) */
+{
+    static int on = -1;
+    if (on < 0) on = getenv("NWC_STORE_BF16_SUM") && atoi(getenv("NWC_STORE_BF16_SUM"));
+    return on;
+}
 /* NWC_STORE_BF16: why node i's buffer stays f32 (a short reason), or null: stored bf16 */
 static const char *store_skip(lw *Lp, const int *mat, nt_node *const *roots, int nr, int i, double mb, int wide, int sbc)
 {
@@ -3581,7 +3587,7 @@ static const char *store_skip(lw *Lp, const int *mat, nt_node *const *roots, int
     const nt_node *y = L.ep[i] > 0 ? L.g.list[L.ep[i] - 1] : t;
     const int cv = wide && sbc && gm && !strcmp(gm, "bf16") && dconv_fwd(&L, y) && !conv_fma(&L, y) && !y->smask && s >= 0 &&
                    (!p->slot[s].cl || p->slot[s].cl >= t->shape[1]);
-    const int prod = (t->op >= OP_NEG && t->op <= OP_WHERE && !is_kernel_op(t)) || (wide && t->op == OP_MATMUL && !mm_tiny(t) && !t->a[0]) || cv;
+    const int prod = (t->op >= OP_NEG && t->op <= OP_WHERE && !is_kernel_op(t)) || (wide && t->op == OP_SUM && sum_ok()) || (wide && t->op == OP_MATMUL && !mm_tiny(t) && !t->a[0]) || cv;
     if (s < 0 || is_leaf(t) || p->slot[s].kind != SB_TEMP || p->slot[s].dt != NT_F32 || t->dt != NT_F32) return "kind";
     if (t->op == OP_QUANT || !prod) return "producer";
     if ((p->slot[s].cl && !wide) || t->rank < (wide ? 2 : 4) || (double)nwc_numel(t) * 4 < mb) return "size";

@@ -131,7 +131,7 @@ nt nt_aug(nt x, nt labels, uint64_t seed, const nt_aug_cfg *cfg, nt *labels_out)
     if (cfg->int_scale > 0) x = nt_mul(x, nt_adds(nt_muls(sym(N, seed, 51), cfg->int_scale), 1));
     if (cfg->int_shift > 0) x = nt_add(x, nt_muls(sym(N, seed, 52), cfg->int_shift));
     if (cfg->noise_std > 0) {
-        nt u1 = nt_adds(nt_rand(5, (int64_t[]){N, C, S[0], S[1], S[2]}, nwc_hash(seed, 60)), 1e-7);
+        nt u1 = nt_clamp(nt_adds(nt_muls(nt_rand(5, (int64_t[]){N, C, S[0], S[1], S[2]}, nwc_hash(seed, 60)), -1), 1), 1e-7, 1);   /* (1 - u in (0, 1]: u + 1e-7 rounded above 1 near 1, log > 0, sqrt NaN) */
         nt u2 = nt_rand(5, (int64_t[]){N, C, S[0], S[1], S[2]}, nwc_hash(seed, 61));
         nt g = nt_mul(nt_sqrt(nt_muls(nt_log(u1), -2)), nt_cos(nt_muls(u2, 2 * M_PI)));
         x = nt_add(x, nt_muls(g, cfg->noise_std));
