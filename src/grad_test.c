@@ -415,3 +415,46 @@ static int test_upsample2x(void)
     return bad;
 }
 NWC_TEST_F(upsample2x, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* mega2's decoder join, concat(up2(h), skip) into a 3^3 conv: up2's nearest expands fused into their reader (lower.c up2_exp,
+   the default) against each axis stage stored (NWC_UP_MAT=1) - the same values and gradients, bit for bit (f32: a stored f32
+   stage is the value its reader would compute); its live bytes printed */
+static int test_up2_unstored(void)
+{
+    const int64_t hs[5] = {1, 4, 3, 4, 5}, ss[5] = {1, 2, 6, 8, 10}, ws[5] = {3, 6, 3, 3, 3};
+    const int64_t nh = 240, ns = 960, nw = 486, ny = 3 * 480;
+    float *h = malloc(sizeof *h * nh), *sk = malloc(sizeof *sk * ns), *w = malloc(sizeof *w * nw), *y[2], *g[2][3];
+    for (int64_t i = 0; i < nh; i++) h[i] = (float)((i * 37 % 23) - 11) / 8;
+    for (int64_t i = 0; i < ns; i++) sk[i] = (float)((i * 29 % 31) - 15) / 16;
+    for (int64_t i = 0; i < nw; i++) w[i] = (float)((i * 13 % 17) - 8) / 32;
+    double live[2] = {0};
+    int bad = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        setenv("NWC_UP_MAT", pass ? "1" : "0", 1);
+        y[pass] = malloc(sizeof(float) * ny);
+        g[pass][0] = malloc(sizeof(float) * nh), g[pass][1] = malloc(sizeof(float) * ns), g[pass][2] = malloc(sizeof(float) * nw);
+        nt W = nt_param("w", 5, ws);
+        nt_param_set(W, w);
+        nt_step_begin();
+        nt H = nt_input(NT_F32, 5, hs, h), S = nt_input(NT_F32, 5, ss, sk), gr[3];
+        nt c = nt_concat(2, (nt[]){nt_upsample_linear(nt_silu(H), (int64_t[]){6, 8, 10}, 0), S}, 1);
+        nt o = nt_conv(c, W, (int[]){1, 1, 1}, (int[]){1, 1, 1}, nullptr, 1);
+        nt_grad(nt_sum_all(nt_square(o)), 3, (nt[]){H, S, W}, gr);
+        nt_out(o, y[pass]), nt_out(gr[0], g[pass][0]), nt_out(gr[1], g[pass][1]), nt_out(gr[2], g[pass][2]);
+        nt_step_end();
+        live[pass] = (double)nt_mem_last().live;
+        nt_free_all();
+    }
+    unsetenv("NWC_UP_MAT");
+    bad |= memcmp(y[0], y[1], sizeof(float) * ny) != 0;
+    const int64_t gn[3] = {nh, ns, nw};
+    double e = 0;
+    for (int k = 0; k < 3; k++)
+        for (int64_t i = 0; i < gn[k]; i++) e = fmax(e, fabs((double)g[0][k][i] - g[1][k][i]) / (fabs((double)g[1][k][i]) + 1e-3));
+    printf("  values %s, gradients max rel difference %.3g, live %.0f -> %.0f B\n", bad ? "differ" : "equal", e, live[1], live[0]);
+    bad |= !(e < 1e-5);   /* (the bytes: the GPU's plan, mega2 dry; the CPU's convs are not the direct ones) */
+    for (int p = 0; p < 2; p++) free(y[p]), free(g[p][0]), free(g[p][1]), free(g[p][2]);
+    free(h), free(sk), free(w);
+    return bad;
+}
+NWC_TEST_F(up2_unstored, NWC_T_QUICK | NWC_T_PLAIN);

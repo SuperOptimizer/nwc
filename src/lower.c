@@ -368,6 +368,40 @@ static int attn_fuse(const lw *L, const nt_node *t, int k)
     int bud = 4096;
     return nreads(t->in[k], nwc_numel(t->in[k]), &bud) <= 16;
 }
+/* a 2x nearest expand along one axis (lib/ops.c up2: [..n..] -> [..n 2..], each source element read twice), with NWC_UP_MAT=0:
+   not a broadcast whose source must be stored. A 3D trilinear 2x is three stored axis stages, the last [C][P][P][P/2]; fused,
+   its consumer reads the coarse source 8 times a value (a direct conv's staging still gets a stored operand: stage_guard).
+   mega2 a4 inference P256 107 -> 59 B a voxel (the f32 [32][P][P][P/2] stage gone); training the same with its concat stored
+   (NWC_STAGE_STORE). Default stored (1) until timed on the nets that upsample (WSM, n2i, ufsm_tiny) */
+static int up2_exp(const nt_node *t)
+{
+    if (nwc_numel(t) != 2 * nwc_numel(t->in[0]) || t->rank != t->in[0]->rank) return 0;
+    int grow = 0;
+    for (int d = 0; d < t->rank; d++)
+        if (t->shape[d] != t->in[0]->shape[d]) grow += t->in[0]->shape[d] == 1 && t->shape[d] == 2 ? 1 : 100;
+    return grow == 1;
+}
+static int up2_fuse(void)   /* (read each lowering: tests switch it) */
+{
+    const char *e = getenv("NWC_UP_MAT");
+    return e && !strcmp(e, "0");
+}
+/* (NWC_MAT_LOG=MB: which pass gave a node of MB or more (as f32) its buffer) */
+static void mat_trace(const lw *L, const int *mat, const char *pass)
+{
+    static int *was, wn;
+    const char *e = getenv("NWC_MAT_LOG");
+    if (!e) return;
+    const int n = L->g.n;
+    if (wn != n) free(was), was = calloc((size_t)n, sizeof *was), wn = n;
+    for (int i = 0; i < n; i++) {
+        const nt_node *t = L->g.list[i];
+        char b1[96];
+        if (!!mat[i] != !!was[i] && !is_leaf(t) && (double)nwc_numel(t) * 4 >= atof(e) * 1e6)
+            fprintf(stderr, "nwc mat trace: %s: %s %s %s\n", pass, nwc_op_name[t->op], nwc_shape_str(t, b1, sizeof b1), mat[i] ? "stored" : "unstored");
+        was[i] = mat[i];
+    }
+}
 static int heavy_operand(const nt_node *t)
 {
     static int on = -1;
@@ -4716,7 +4750,8 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     int *mat = calloc((size_t)n, sizeof *mat);
     L.slot = malloc((size_t)n * sizeof *L.slot);
     for (int i = 0; i < n; i++) L.slot[i] = -1;
-    if (nwc_perflint()) L.matw = calloc((size_t)n, sizeof *L.matw);
+    const double matlog = getenv("NWC_MAT_LOG") ? atof(getenv("NWC_MAT_LOG")) : 0;   /* (NWC_MAT_LOG=MB: each node of MB or more given a buffer, and why) */
+    if (nwc_perflint() || matlog > 0) L.matw = calloc((size_t)n, sizeof *L.matw);
     for (int i = 0; i < nr; i++) mat[roots[i]->lix - 1] = 1, mat_why(&L, roots[i]->lix - 1, "a step output");
     /* a small function of the indices alone (constants, aranges, elementwise and movement ops of them: an upsample's weights)
        is recomputed wherever it is read, not given a kernel and a buffer */
@@ -4778,6 +4813,10 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         L.mwhy = t->op == OP_MATMUL ? "a GEMM's operand (a reduction boundary: each element read once a tile)"
                                     : "an operand of a conv the direct path does not take (a reduction boundary)";
         if ((t->op == OP_MATMUL || t->op >= OP_CONV) && !dconv_ok(&L, t)) {
+            if (getenv("NWC_MAT_LOG") && (double)nwc_numel(t->in[0]) * 4 >= atof(getenv("NWC_MAT_LOG")) * 1e6) {
+                char b1[96], b2[96];
+                fprintf(stderr, "nwc mat: %s %s not direct, operand %s\n", nwc_op_name[t->op], nwc_shape_str(t, b1, sizeof b1), nwc_shape_str(t->in[0], b2, sizeof b2));
+            }
             for (int k = 0; k < t->nin; k++)
                 if (!attn_fuse(&L, t, k)) mat_below(&L, t->in[k], mat);
         }
@@ -4790,10 +4829,12 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         if (t->op == OP_GATHER) L.mwhy = "a gather's source (read at data-dependent places)", mat_below(&L, t->in[0], mat);
         if (t->op == OP_QUANT && t->a[0] == NT_FMT_MX4 && !t->a[1] && !is_leaf(t->in[0]))
             mat[t->in[0]->lix - 1] = 1, mat_why(&L, t->in[0]->lix - 1, "a precision change: the input of an MX4 rounding");
-        if (t->op == OP_EXPAND && nwc_numel(t) > nwc_numel(t->in[0]))
+        if (t->op == OP_EXPAND && nwc_numel(t) > nwc_numel(t->in[0]) && !(up2_exp(t) && up2_fuse()))
             L.mwhy = "a broadcast's source (each element read many times)", mat_below(&L, t->in[0], mat);
     }
+    mat_trace(&L, mat, "before mat_taps");
     mat_taps(&L, mat, nr, roots);
+    mat_trace(&L, mat, "mat_taps");
     /* a stored format (NWC_ACT) of a direct conv's output read by nothing else: the conv's epilogue quantises and stores it
        (bf16 mma; NWC_NO_QEPI=1: a kernel of its own) */
     L.fq = calloc((size_t)n, 1), L.fqx = calloc((size_t)n, sizeof *L.fqx);
@@ -4852,15 +4893,29 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     }
     find_qsums(&L, mat, nr, roots, backend);
     find_dg_epi(&L, mat, nr, roots, backend);
+    mat_trace(&L, mat, "before recompute");
     recompute(&L, mat, pure);
+    mat_trace(&L, mat, "recompute");
     L.absorb = calloc((size_t)n, 1);
+    mat_trace(&L, mat, "before stage_guard");
     stage_guard(&L, mat);
+    mat_trace(&L, mat, "stage_guard");
+    mat_trace(&L, mat, "before absorb");
     absorb(&L, mat, nr, roots);
+    mat_trace(&L, mat, "absorb");
     if (nwc_perflint()) L.epw = calloc((size_t)n, sizeof *L.epw);
+    mat_trace(&L, mat, "before find_epis");
     find_epis(&L, mat, nr, roots);
+    mat_trace(&L, mat, "find_epis");
+    mat_trace(&L, mat, "before find_gpairs");
     find_gpairs(&L, mat, nr, roots);
+    mat_trace(&L, mat, "find_gpairs");
+    mat_trace(&L, mat, "before find_gsplits");
     find_gsplits(&L, mat, nr, roots);
+    mat_trace(&L, mat, "find_gsplits");
+    mat_trace(&L, mat, "before kslot_guard");
     kslot_guard(&L, mat);
+    mat_trace(&L, mat, "kslot_guard");
     /* slots: leaves in graph order (the binding order of every run), then the buffers */
     for (int i = 0; i < n; i++) {
         nt_node *t = L.g.list[i];
@@ -4882,7 +4937,9 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     for (int i = 0; i < n; i++) L.vst_of[i] = -1;
     if (backend == BK_GPU) find_vstats(&L, nr, roots);
     lower_layout(&L, nr, roots);
+    mat_trace(&L, mat, "before find_vnorm");
     find_vnorm(&L, mat, nr, roots, backend);
+    mat_trace(&L, mat, "find_vnorm");
     /* an inference graph's materialised conv operand (NWC_INF_MAT) read only by direct forward convs on the bf16 mma: stored
        bf16 (each conv rounds it so when staging it anyway), written by a QST kernel. NWC_INF_BF16=1; off by default: winding infer
        (PRO 4500, untuned) 465 -> 466 ms, the 192^3 concat writers 6.65 -> 5.11 and 5.52 -> 3.64 ms but the 3x3 convs staging the
@@ -4916,8 +4973,20 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             L.bfm[i] = 1, p->slot[s].dt = (nt_dtype)ST_BF16;
         }
     }
+    mat_trace(&L, mat, "before find_qabs");
     find_qabs(&L, mat, backend);
+    mat_trace(&L, mat, "find_qabs");
+    mat_trace(&L, mat, "before find_qcat");
     find_qcat(&L, mat, nr, roots, backend);
+    mat_trace(&L, mat, "find_qcat");
+    if (matlog > 0)
+        for (int i = 0; i < n; i++) {
+            const nt_node *t = L.g.list[i];
+            char b1[96];
+            if (mat[i] && !is_leaf(t) && (double)nwc_numel(t) * 4 >= matlog * 1e6)
+                fprintf(stderr, "nwc mat: %s %s %.1f MB (f32), mat %d: %s\n", nwc_op_name[t->op], nwc_shape_str(t, b1, sizeof b1),
+                        (double)nwc_numel(t) * 4 / 1e6, mat[i], L.matw[i] ? L.matw[i] : (is_kernel_op(t) ? "a kernel op" : "?"));
+        }
     /* a training step's large buffers stored bf16 (NWC_STORE_BF16=MB: those of MB or more): an elementwise node's (a norm's centred
        and scaled volumes, the residual stream, the gradients through an activation: f32 1.8 GB each in megadv M3's 192^3
        encoder, five of them live at once in its backward) or a GEMM's output, when every reader decodes its loads (store_reader:
