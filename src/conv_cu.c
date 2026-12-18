@@ -3502,11 +3502,14 @@ static int wq_fast(const jprog *p, const kern *k, int x)
 }
 /* the wgq prep k's x read by its CONV itself (kern wxd: wgq_xraw, wgq_xq): an e4m3 weight gradient whose x is a stored e4m3 slot
    read plainly (wq_fast), Ci a multiple of 32, the rings and the raw rows within shared memory. The x views' bytes (3 per value
-   written by the prep, read again by the CONV) become one read of the stored slot; the same rounding. NWC_WGQ_XD=0: off */
+   written by the prep, read again by the CONV) become one read of the stored slot; the same rounding. Off unless NWC_WGQ_XD=1: on
+   mega ft (job 785, 5060 Ti) the prep's 64x32 192^3 went 8.2 -> 4.8 ms but its CONV 9.8 -> 16.6 (the rounding, 32 decodes a thread
+   a row, outweighs the 48 mmas a warp a row): 449 -> 460 ms of kernels a step. (Each thread decoding its 34 values once for all
+   three views, and a hardware e4m3x2 decode, would be the next try) */
 int nwc_wgq_xdirect(const jprog *p, const kern *k)
 {
     const char *e = getenv("NWC_WGQ_XD");
-    if ((e && !strcmp(e, "0")) || k->kind != K_CONVW || k->dmx != 1) return 0;
+    if (!(e && !strcmp(e, "1")) || k->kind != K_CONVW || k->dmx != 1) return 0;
     dplan c;
     plan(k, &c);
     if (!c.wgq || c.Ci % 32 || (size_t)(4 * 18 + 2 * 4) * 1056 + WXD_RAW > (size_t)nwc_gpu_smem()) return 0;

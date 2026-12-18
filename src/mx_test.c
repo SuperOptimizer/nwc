@@ -377,6 +377,7 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
         if (c == 0) setenv("NWC_WG_MX", "1", 1);
         if (c == 1 || (c == 0 && gn == 2)) setenv("NWC_GEMM", "bf16", 1);
         if (c == 0 && gn == 2) setenv("NWC_WGQ_VEC", "0", 1);   /* (conv: the GPU against itself with the prep's scalar loads, bit for bit) */
+        if (c == 1 && gn == 2 && Ci == 32) setenv("NWC_WGQ_XD", "1", 1);   /* (and with the CONV rounding x itself, off by default) */
         nwc_set_backend(c == 1 || (c == 0 && gn == 2) ? BK_GPU : BK_REF);
         nt W1 = nt_param("w", 5, ws);
         nt_param_set(W1, w);
@@ -393,7 +394,7 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
         nt_out(g, o[c]);
         nt_step_end();
         nt_free_all();
-        unsetenv("NWC_WG_MX"), unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_WG_MXPAD"), unsetenv("NWC_WGQ_VEC");
+        unsetenv("NWC_WG_MX"), unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_WG_MXPAD"), unsetenv("NWC_WGQ_VEC"), unsetenv("NWC_WGQ_XD");
     }
     unsetenv("NWC_ACT_SR");
     nwc_set_backend(BK_CPU);
