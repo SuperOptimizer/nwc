@@ -132,6 +132,29 @@ static nt dg_store(nt d, const nt_node *to)   /* (to: the part; not a leaf's own
     t->a[3] = 1;
     return t;
 }
+/* NWC_SLAB_GSTORE=fp8|mx4|bf16: the gradient of a slab - a slice of a tensor along one axis, its gradient padded and summed with
+   the other slabs' when the last is done (mega2's MEGA2_SLAB decoder: the upsample's backward sums of each slab's coarse planes,
+   [32][S/2][P/2]^2 f32 a slab, all live from their slab's backward to level 1's; ft2's 0.9 GB in bf16 at P512) - stored in the
+   format (MX: a scale per 32 channels; NWC_DG_SR=1: stochastically, the same seeds every step) by the kernel that computes it, so
+   each slab's piece waits in it. Of 2^24 elements or more (NWC_DG_MIN). A precision mode, off by default */
+static nt slab_gstore(nt g, const nt_node *t, const nt_node *x)
+{
+    const char *e = getenv("NWC_SLAB_GSTORE"), *mn = getenv("NWC_DG_MIN");
+    if (!e || !*e || !strcmp(e, "0") || x->op == OP_INPUT || x->op == OP_PARAM || (x->op >= OP_RESHAPE && x->op <= OP_FLIP) || t->rank < 3 ||
+        nwc_numel(g) < (mn ? atoll(mn) : 1 << 24))
+        return g;   /* (not a view's slice: up2's shifts of its nearest upsampling) */
+    int cut = 0;
+    for (int d = 0; d < t->rank; d++) cut += t->shape[d] != x->shape[d] ? 1 + (d < 2) * 8 : 0;   /* (a spatial axis) */
+    const nt_node *b = g;
+    while (b->op >= OP_RESHAPE && b->op <= OP_FLIP) b = b->in[0];   /* (a view of a stored gradient: stored already) */
+    if (cut != 1 || b->op == OP_QUANT) return g;
+    const int f = !strcmp(e, "fp8") ? NT_FMT_MX8 : !strcmp(e, "mx4") ? NT_FMT_MX4 : !strcmp(e, "bf16") ? NT_FMT_BF16 : -1;
+    if (f < 0) nwc_fail("NWC_SLAB_GSTORE=%s: fp8, mx4 or bf16", e);
+    const char *sr = getenv("NWC_DG_SR");
+    nt q = nwc_quant_store(g, f, sr && strcmp(sr, "0") && f != NT_FMT_BF16 ? nwc_hash(0x51ab5eedull, (uint64_t)t->a[2] * 1000003u + (uint64_t)nwc_numel(g)) | 1 : 0);
+    q->a[3] = 1;
+    return q;
+}
 /* a conv operand stored, or staged over a stored one (NWC_CONV_FP8, graph.c: the stored tensor rounded again in the staging):
    its producer stores its data gradient already, a second store would round that gradient twice */
 static int stored_in(const nt_node *x) { return nwc_is_stored(x) || (x->op == OP_QUANT && x->a[1] && x->a[3] == 2 && nwc_is_stored(x->in[0])); }
@@ -251,7 +274,7 @@ static void back(nt_node *t, nt g)
     case OP_SLICE: {
         int64_t lo[NT_MAXDIM], hi[NT_MAXDIM];
         for (int d = 0; d < t->rank; d++) lo[d] = t->a[d], hi[d] = x->shape[d] - t->b[d];
-        acc(x, nt_pad(g, lo, hi));
+        acc(x, nt_pad(slab_gstore(g, t, x), lo, hi));
         break;
     }
     case OP_PAD: {
