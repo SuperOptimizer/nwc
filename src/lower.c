@@ -354,6 +354,20 @@ static int nreads(const nt_node *t, int64_t big, int *bud)
     for (int k = 0; k < t->nin && n < 1 << 20; k++) n += nreads(t->in[k], big, bud);
     return n;
 }
+/* a GPU attention forward's q, k or v operand evaluated as its expression where the kernel reads it, not stored first: q once
+   a query row (its tile's staging), k and v once a key row by the k<i>_p kernel that rounds them into tile records (attn_cu.c:
+   the forward's pre path, past the resident key counts: 1024 keys or more here). ViT q / k RMSNorm + RoPE (winding's EVA
+   blocks): the normalised q and its rotation were f32 maps of their own, each written and read back. An expression reading
+   its large inputs 16 times or fewer a value. NWC_ATTN_FUSE=0: stored as before */
+static int attn_fuse(const lw *L, const nt_node *t, int k)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_ATTN_FUSE") && !strcmp(getenv("NWC_ATTN_FUSE"), "0"));
+    if (!on || t->op != OP_ATTN || L->p->backend != BK_GPU || k > 2 || t->rank < 2) return 0;
+    if (k > 0 && t->in[1]->shape[t->in[1]->rank - 2] < 1024) return 0;
+    int bud = 4096;
+    return nreads(t->in[k], nwc_numel(t->in[k]), &bud) <= 16;
+}
 static int heavy_operand(const nt_node *t)
 {
     static int on = -1;
@@ -2606,22 +2620,30 @@ static void roofline(jprog *p)
    conv prologue of a hand-written trainer. Decided producers first, so a node's region below is final. NWC_NO_RECOMP=1,
    schedule SC_STORE: every such node stored. */
 typedef struct { const int *mat; const char *pure; int *seen, mark, nodes; int64_t big, lim, cap; } rcw;
+static int64_t rc_small(void)   /* (an operand under 1/n of the node's size is small: NWC_RC_SMALL=n, default 32; 64 before) */
+{
+    static int64_t n = 0;
+    if (!n) n = getenv("NWC_RC_SMALL") && atoi(getenv("NWC_RC_SMALL")) > 0 ? atoi(getenv("NWC_RC_SMALL")) : 32;
+    return n;
+}
 static void rc_below(rcw *w, const nt_node *a)
 {
     const int i = a->lix - 1;
     if (w->seen[i] == w->mark) return;
     w->seen[i] = w->mark;
     if (w->pure[i] || a->op == OP_CONST) return;
+    /* (large: 1/32 of t's size or more. A per-row statistic of 48-wide rows - a ViT head's q / k RMSNorm - is small: read
+       broadcast from the cache, it kept the normalised q stored, written and read back, 26.5 MB a head set) */
     /* (a slice of a buffer reads the slice's bytes, not the buffer's: a SwiGLU's gate, half of the fc1 output, made its sigmoid
        and silu look twice as costly to recompute as to store - winding's backbone at 192^3 stored both, 3.8 GB) */
     if (a->op == OP_SLICE && !w->mat[i] && (is_leaf(a->in[0]) || w->mat[a->in[0]->lix - 1])) {
-        if (nwc_numel(a) * 64 > w->lim) w->big += nwc_numel(a);
+        if (nwc_numel(a) * rc_small() > w->lim) w->big += nwc_numel(a);
         w->nodes++;
         return;
     }
     if (is_leaf(a) || w->mat[i]) {
         const int64_t m = w->cap && w->cap < nwc_numel(a) ? w->cap : nwc_numel(a);
-        if (nwc_numel(a) * 64 > w->lim) w->big += m;
+        if (nwc_numel(a) * rc_small() > w->lim) w->big += m;
         return;
     }
     w->nodes++;
@@ -2649,10 +2671,28 @@ static int rc_above(const lw *L, const int *uo, const int *ul, const int *mat, c
 {
     const int i = t->lix - 1;
     if (depth > 16) return 1;
+    /* (slices of t that tile it without overlap - RoPE's two halves of a head, x1 and x2 - read each element once between them:
+       one slice. NWC_RECOMP_TILE=0: each counted) */
+    static int tl = -1;
+    if (tl < 0) tl = !(getenv("NWC_RECOMP_TILE") && !strcmp(getenv("NWC_RECOMP_TILE"), "0"));
+    int tiled = tl, nsl = 0;
+    for (int e = uo[i]; e < uo[i + 1] && tiled; e++) {
+        const nt_node *u = L->g.list[ul[e]];
+        if (u->op != OP_SLICE) continue;
+        nsl++;
+        for (int f = uo[i]; f < e && tiled; f++) {
+            const nt_node *v = L->g.list[ul[f]];
+            if (v->op != OP_SLICE) continue;
+            int apart = 0;
+            for (int d = 0; d < t->rank; d++) apart |= u->b[d] <= v->a[d] || v->b[d] <= u->a[d];
+            tiled = apart;
+        }
+    }
+    int took = 0;
     for (int e = uo[i]; e < uo[i + 1]; e++) {
         const nt_node *u = L->g.list[ul[e]];
         if (u->op == OP_GATHER && u->in[0] == t) return 1;
-        if (u->op == OP_SLICE && (rc_slices() == 2 || nwc_numel(u) * 8 > nwc_numel(t)) && (!rc_slices() || ++*ns > 2)) return 1;
+        if (u->op == OP_SLICE && (rc_slices() == 2 || nwc_numel(u) * 8 > nwc_numel(t)) && !(tiled && nsl > 1 && took++) && (!rc_slices() || ++*ns > 2)) return 1;
         if (mat[ul[e]] != 1 && !is_kernel_op(u) && rc_above(L, uo, ul, mat, u, depth + 1, ns)) return 1;
     }
     return 0;
@@ -4698,7 +4738,9 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         /* (a direct conv evaluates its operands while staging them, each element a few times at most: they fuse in) */
         L.mwhy = t->op == OP_MATMUL ? "a GEMM's operand (a reduction boundary: each element read once a tile)"
                                     : "an operand of a conv the direct path does not take (a reduction boundary)";
-        if ((t->op == OP_MATMUL || t->op >= OP_CONV) && !dconv_ok(&L, t)) for (int k = 0; k < t->nin; k++) mat_below(&L, t->in[k], mat);
+        if ((t->op == OP_MATMUL || t->op >= OP_CONV) && !dconv_ok(&L, t))
+            for (int k = 0; k < t->nin; k++)
+                if (!attn_fuse(&L, t, k)) mat_below(&L, t->in[k], mat);
         /* (SC_MAT: they get a buffer instead, an elementwise kernel computing each element once; the forward weights are
            packed anyway) */
         else if (t->op >= OP_CONV && ((L.sched & SC_MAT) || (inf_mat && t->op == OP_CONV && (t->shape[1] >= inf_mat || heavy_operand(t->in[0])) && !below_quant(t->in[0]))))
