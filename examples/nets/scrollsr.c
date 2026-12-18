@@ -52,7 +52,7 @@ static void ssr_cfg(void)
     const char *h = j ? strstr(j, "\"head\"") : nullptr;
     SC.shuffle = h ? strstr(h, "\"shuffle\"") == strchr(h + 6, '"') : getenv("SSR_HEAD") && !strcmp(getenv("SSR_HEAD"), "shuffle");
     SC.res = jval(j, "res_block", 0), SC.up2_blocks = jval(j, "up2_blocks", 1), SC.up2_skip = jval(j, "up2_skip", 0);
-    SC.scale = jval(j, "scale", getenv("SSR_SCALE") ? atoi(getenv("SSR_SCALE")) : 2);
+    SC.scale = getenv("SSR_SCALE") ? atoi(getenv("SSR_SCALE")) : jval(j, "scale", 2);   /* (SSR_SCALE first: sr4 from a 2x checkpoint) */
     if (SC.scale != 2 && SC.scale != 4) fprintf(stderr, "scrollsr: scale %d (2 or 4)\n", SC.scale), exit(2);
     free(j);
 }
@@ -667,7 +667,8 @@ static int ssr_train(int argc, char **argv)
         double mfg = 0;
         for (int b = 0; b < B; b++) {
             uint8_t *lr = nullptr, *hr = nullptr;
-            while (!hr) {
+            for (int tries = 0; !hr; tries++) {
+                if (tries == 20) return fprintf(stderr, "scrollsr train: 20 unreadable pairs in a row\n"), 1;
                 const ssr_pair *q = &P[tr[rng(&s) % (uint64_t)ntr]];
                 free(lr), lr = ssr_zread(q->dir, "lr.u8.zst", C * C * C), hr = lr ? ssr_zread(q->dir, "hr.u8.zst", R * C * R * C * R * C) : nullptr;
             }
