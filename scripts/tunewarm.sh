@@ -29,6 +29,7 @@ GPU=${TUNEWARM_GPU:-vast}
 # and build/tunewarm.txt brought back for tunepicks.sh here)
 if [ "$GPU" = vast ] && [ $dry = 0 ]; then
     cd "$here" || exit 1; mkdir -p build; t00=$(date +%s)
+    case " $NETS " in *" megaink "*|*" megaft "*) export RUN_SECRETS=hf ;; esac   # (their checkpoints: verditelabs/mega-ckpt)
     RUN_FETCH=build/tunewarm.txt sh scripts/gpurun.sh -g vast${TUNEWARM_VAST:+:$TUNEWARM_VAST} \
         env TUNEWARM_GPU=here sh scripts/tunewarm.sh $NETS || echo "tunewarm: the vast run failed"
     [ -s build/tunewarm.txt ] && sh scripts/tunepicks.sh -u build/tunewarm.txt
@@ -75,7 +76,7 @@ for n in $NETS; do
     elif [ "$n" = megaft ]; then   # (mega's ink fine-tune as production trains it: the dg base at side 192, Q3 - every site e4m3
         # ("* 88888"), NWC_CONV_FP8, bf16 masters, AdamW8; a few steps on a synthetic 192^3 item: the kernels depend on the shapes
         # alone. SuperOptimizer/mega at MEGA_FT_REV with this tree as its nwc, as megaink; its starting checkpoint (m4a4deg-s8's
-        # eval-3000) from verditelabs/mega-ckpt by the token header)
+        # eval-3000) from verditelabs/mega-ckpt by the token header; run in mega's tree: its data/allowed.tsv)
         D=$here/build/tunewarm/megaft H=${HF_HDR:-/root/.hf_hdr} U=https://huggingface.co/verditelabs/mega-ckpt/resolve/main
         R=${MEGA_FT_REV:-7327378c002ad11a1fbdb812a381d5b3acdce892} C=$D/m4a4deg-s8.nwc
         mkdir -p "$D"
@@ -90,7 +91,7 @@ for n in $NETS; do
         done
         printf 'syn\t%s\t%s\t-\t1\tprob\tbase:wsm2,scroll:frag-dls\n' "$D/vol.zarr" "$D/tgt.zarr" > "$D/items.tsv" && printf '* 88888\n' > "$D/q3.set"
         rm -rf "$D/out"
-        run megaft.train env MEGA_CTPRIOR=0 MEGA_BASE_SRC=base:dg NWC_STORE_BF16=100 NWC_MASTER_BF16=1 NWC_ADAMW8=1 NWC_CONV_FP8=1 NWC_PREC_SET="$D/q3.set" \
+        run megaft.train sh -c 'cd "$0" && exec env "$@"' "$D/src" MEGA_CTPRIOR=0 MEGA_BASE_SRC=base:dg NWC_STORE_BF16=100 NWC_MASTER_BF16=1 NWC_ADAMW8=1 NWC_CONV_FP8=1 NWC_PREC_SET="$D/q3.set" \
             "$D/src/build/mega" ft "$C" "$D/items.tsv" "$D/out" --side 192 --steps 3 --warmup 0 --seed 8
     elif [ "$n" = n2i ]; then   # (the kernels of recon's runs: a random model and scan give the same ones - a7da's n2ilint.sh)
         D=$here/build/tunewarm/n2i; mkdir -p "$D"

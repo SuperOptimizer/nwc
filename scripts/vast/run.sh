@@ -29,6 +29,8 @@ if [ "${RUN_LEGACY:-0}" != 1 ] && [ -x "$C" ]; then
     for v in $(env | sed -n 's/^\(NWC_[A-Z0-9_]*\)=.*/\1/p'); do a="$a -e $v=$(printenv "$v")"; done
     for w in "$@"; do [ -f "$w" ] && ! git ls-files --error-unmatch "$w" > /dev/null 2>&1 && [ "$(wc -c < "$w")" -le 65536 ] && a="$a -f $w"; done
     for f in ${RUN_FETCH:-}; do a="$a -F $f"; done
+    # (RUN_SECRETS=hf: the coordinator's HF token header onto the instance, /root/.hf_hdr - tunewarm's megaink and megaft data)
+    [ -n "${RUN_SECRETS:-}" ] && a="$a -S $RUN_SECRETS"
     out=$(COORD_OWNER=${COORD_OWNER:-${USER:-agent}} "$C" submit -w vast -k perf -r nwc -s "$SHA" -v MCC="$REV" -t "${RUN_MAXTIME:-3600}" $a -- "$@") || exit 2
     id=$(echo "$out" | tail -1); echo "vast run: coordinator job $id" >&2
     "$C" wait -f "$id"; rc=$?
