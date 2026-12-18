@@ -2711,6 +2711,7 @@ static void roofline(jprog *p)
             k->rmacs = (double)k->dc[1] * (double)k->dc[2] * (double)k->dc[3];
             for (int d = 0; d < 3; d++) k->rmacs *= (double)k->dc[7 + d] * (double)k->dc[10 + d];
             if (k->tmacs > 0) k->rmacs = k->tmacs;
+            if (k->wzn > 1) k->rmacs /= (double)k->wzn;   /* (a wgq z-chunk's share: NWC_WGQ_ZCAP's chunks each counted the whole conv) */
             k->rbf = nwc_conv_bf(k);
         }
     }
