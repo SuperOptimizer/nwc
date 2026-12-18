@@ -2209,8 +2209,32 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
    the e4m3 one: chunk cc's codes into the stage at byte offset bo, zero outside */
 static void mx4_copy(sbuf *b, const dplan *c, int s, int64_t cl, const char *cc, const char *bo, int ind)
 {
-    const int NPOS = c->PZ * c->PY * c->PX;
-    sb(b, "%*sfor (int e = threadIdx.x; e < %d; e += %d) {\n", ind, "", NPOS * 4, c->nthr);
+    const int NPOS = c->PZ * c->PY * c->PX, NE = NPOS * 4, NI = (NE + c->nthr - 1) / c->nthr;
+    /* (a thread's words all loaded before any is widened and stored: the loop took one load's latency an element, the stage's
+       copy at x4.7 the e4m3 mma's floor - store-only mode's 64 x 32 at 512^3. NWC_W4_BATCH=0: one after another) */
+    const char *be = getenv("NWC_W4_BATCH");
+    if (!(be && !strcmp(be, "0")) && NI <= 16) {
+        sb(b, "%*s{\n", ind, "");
+        for (int r = 0; r < NI; r++) {
+            sb(b, "%*s    uint32_t w4r%d = 0u;\n%*s    {\n%*s        const int e = threadIdx.x + %d, q = e >> 2, wd = e & 3;\n", ind, "", r, ind, "", ind, "", r * c->nthr);
+            halo_pos(b, c, "q", ind + 8);
+            sb(b, "%*s        if (e < %d && inb && %s + 8 * wd < %lld) w4r%d = __ldg((const uint32_t *)(b%d + ((((n * %lld + iz) * %lld + iy) * %lld + ix) * %lld + %s + 8 * wd) / 2));\n",
+               ind, "", NE, cc, (long long)cl, r, s, (long long)c->X[0], (long long)c->X[1], (long long)c->X[2], (long long)cl, cc);
+            sb(b, "%*s    }\n", ind, "");
+        }
+        for (int r = 0; r < NI; r++) {
+            sb(b, "%*s    {\n%*s        const int e = threadIdx.x + %d, q = e >> 2, wd = e & 3;\n", ind, "", ind, "", r * c->nthr);
+            sb(b, "%*s        uint32_t x = w4r%d, w0, w1;   /* (w4r: x0 is the tile's) */\n", ind, "", r);
+            sb(b, "%*s        asm(\"prmt.b32 %%0, %%1, %%2, %%3;\" : \"=r\"(w0) : \"r\"(0x3c383000u), \"r\"(0x4c484440u), \"r\"(x & 0x7777u));\n", ind, "");
+            sb(b, "%*s        asm(\"prmt.b32 %%0, %%1, %%2, %%3;\" : \"=r\"(w1) : \"r\"(0x3c383000u), \"r\"(0x4c484440u), \"r\"(x >> 16 & 0x7777u));\n", ind, "");
+            sb(b, "%*s        w0 |= (x & 0x8u) << 4 | (x & 0x80u) << 8 | (x & 0x800u) << 12 | (x & 0x8000u) << 16;\n", ind, "");
+            sb(b, "%*s        x >>= 16;\n%*s        w1 |= (x & 0x8u) << 4 | (x & 0x80u) << 8 | (x & 0x800u) << 12 | (x & 0x8000u) << 16;\n", ind, "", ind, "");
+            sb(b, "%*s        if (e < %d) *(uint2 *)((uint8_t *)xs + %s + (uint32_t)(q * %d + 2 * wd) * 4u) = make_uint2(w0, w1);\n%*s    }\n", ind, "", NE, bo, c->SW, ind, "");
+        }
+        sb(b, "%*s}\n", ind, "");
+        return;
+    }
+    sb(b, "%*sfor (int e = threadIdx.x; e < %d; e += %d) {\n", ind, "", NE, c->nthr);
     sb(b, "%*s    const int q = e >> 2, wd = e & 3;\n", ind, "");
     halo_pos(b, c, "q", ind + 4);
     sb(b, "%*s    const int ok = inb && %s + 8 * wd < %lld;\n", ind, "", cc, (long long)cl);
