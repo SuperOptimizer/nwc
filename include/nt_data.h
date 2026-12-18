@@ -62,6 +62,8 @@ typedef struct {
     int cin;                  /* input channels */
     nt_arr **arr;             /* one rank-3 array per input channel (read as f32), or null */
     const float *src;         /* or a host volume [cin][d][h][w] */
+    const uint8_t *src_u8;    /* or a host u8 volume [cin][d][h][w]: tiles go to the device as u8 and are widened there (a quarter of
+                                 f32's bytes over the bus; skip_below / below compare its values) */
     int64_t shape[3];         /* the volume (src; from the arrays when given) */
     float *dst;               /* output [cout][d'][h'][w'], or null */
     const char *dst_zarr;     /* and / or a directory: one f32 zarr v2 array per output channel, <dir>/<c> */

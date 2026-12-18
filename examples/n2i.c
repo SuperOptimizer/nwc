@@ -24,6 +24,9 @@
 
 static const float SCALE = 0.05f;
 static int Wd = 16;
+/* N2I_U8 (default 1): the volume's blocks held and its tiles uploaded as bytes, widened on the device (f32: 4x the bus and host
+   memory; jobs 849-851: under nvrm every copy is on the one channel, in line with the kernels - 117 MB each way a 448-row tile) */
+static int U8 = 1;
 static float Blend = -1, Lo, Kc = 1;   /* blend-back fraction; the input's map to 1/cm: lo + Kc x (u8: Kc = (hi - lo) / 255; f32: 0, 1) */
 static nt P[32];
 static int np;
@@ -247,7 +250,7 @@ static int mask_load(const char *path)   /* a u8 C-order 3-D .npy, dilated by Md
     free(t), Mk = a;
     return 0;
 }
-static void mask_apply(float *v, int64_t za, int64_t ya, int64_t bz, int64_t by, int64_t nx)   /* zero the input outside the mask */
+static void mask_apply(float *v, uint8_t *v8, int64_t za, int64_t ya, int64_t bz, int64_t by, int64_t nx)   /* zero the input outside the mask (v, or v8) */
 {
     /* voxels beyond the mask's grid (before plane 0, after its last, the last 1-3 rows / columns a 1/4 grid leaves) take its nearest
        cell: a volume edge the mask reaches keeps its input there, so the net's output near it is the unmasked run's */
@@ -255,11 +258,14 @@ static void mask_apply(float *v, int64_t za, int64_t ya, int64_t bz, int64_t by,
         int64_t mz = za + k - Mz0;
         mz = mz < 0 ? 0 : mz / 4 >= Ms[0] ? Ms[0] - 1 : mz / 4;
         for (int64_t r = 0; r < by; r++) {
-            float *row = v + ((size_t)k * by + r) * nx;
+            const size_t o = ((size_t)k * by + r) * nx;
             const int64_t my = (ya + r) / 4 < Ms[1] ? (ya + r) / 4 : Ms[1] - 1;
             const uint8_t *m = Mk + ((size_t)mz * Ms[1] + my) * Ms[2];
             for (int64_t x = 0; x < nx; x++)
-                if (!m[x / 4 < Ms[2] ? x / 4 : Ms[2] - 1]) row[x] = 0;
+                if (!m[x / 4 < Ms[2] ? x / 4 : Ms[2] - 1]) {
+                    if (v8) v8[o + x] = 0;
+                    else v[o + x] = 0;
+                }
         }
     }
 }
@@ -294,6 +300,7 @@ static int put(const char *dir, const char *name, const void *d, size_t n)
 typedef struct {
     int64_t z0, y0, zc, yc, za, ya, bz, by;
     float *v, *o;
+    uint8_t *v8;   /* (the input as bytes, N2I_U8: v unused) */
     int err;
     int64_t run, skipped;
 } blk;
@@ -304,9 +311,11 @@ static void *rd_blk(void *p)   /* reader thread: the block's input, f32 u8 level
     job *j = p;
     blk *b = j->b;
     const double t = now();
-    b->v = malloc((size_t)b->bz * b->by * j->sh[2] * 4), b->o = malloc((size_t)b->bz * b->by * j->sh[2] * 4);
-    b->err = !b->v || !b->o || nt_arr_read(j->a, (int64_t[]){b->za, b->ya, 0, b->bz, b->by, j->sh[2]}, NT_D_F32, b->v);
-    if (!b->err && Mk) mask_apply(b->v, b->za, b->ya, b->bz, b->by, j->sh[2]);
+    const size_t n = (size_t)b->bz * b->by * j->sh[2];
+    void *in = U8 ? (void *)(b->v8 = malloc(n)) : (void *)(b->v = malloc(n * 4));
+    b->o = malloc(n * 4);
+    b->err = !in || !b->o || nt_arr_read(j->a, (int64_t[]){b->za, b->ya, 0, b->bz, b->by, j->sh[2]}, U8 ? NT_D_U8 : NT_D_F32, in);
+    if (!b->err && Mk) mask_apply(b->v, b->v8, b->za, b->ya, b->bz, b->by, j->sh[2]);
     j->s += now() - t;
     return nullptr;
 }
@@ -323,7 +332,7 @@ static void *wr_blk(void *p)   /* writer thread: the block's core to u8 (skipped
             uint8_t *d = u + ((size_t)k * b->yc + r) * nx;
             for (int64_t i = 0; i < nx; i++) {
                 const float y = b->o[s0 + i];
-                if (y == 0.0f) d[i] = (uint8_t)(b->v[s0 + i] + 0.5f);
+                if (y == 0.0f) d[i] = b->v8 ? b->v8[s0 + i] : (uint8_t)(b->v[s0 + i] + 0.5f);
                 else {
                     const float q = (y - Lo) / Kc + 0.5f;
                     d[i] = (uint8_t)(q < 0 ? 0 : q > 255 ? 255 : q);
@@ -347,12 +356,13 @@ static void *wr_blk(void *p)   /* writer thread: the block's core to u8 (skipped
                 snprintf(nm, sizeof nm, "%lld/%lld/%lld", (long long)((b->z0 + cz) / CZ), (long long)((b->y0 + cy) / CZ), (long long)(cx / CZ));
                 if (en <= 0 || put(j->out, nm, e, (size_t)en)) b->err = 1, fprintf(stderr, "n2i: cannot write chunk %s\n", nm);
             }
-    free(c), free(e), free(u), free(b->v), free(b->o), b->v = b->o = nullptr;
+    free(c), free(e), free(u), free(b->v), free(b->v8), free(b->o), b->v = b->o = nullptr, b->v8 = nullptr;
     j->s += now() - t;
     return nullptr;
 }
 static int volume(const char *model, const char *in, const char *out)
 {
+    U8 = !(getenv("N2I_U8") && !strcmp(getenv("N2I_U8"), "0"));
     const int64_t ZB = getenv("N2I_ZB") ? atoll(getenv("N2I_ZB")) / CZ * CZ : 256;   /* block depth (a multiple of 128) */
     const int64_t YB = getenv("N2I_YB") ? atoll(getenv("N2I_YB")) : 384;              /* block rows (3 blocks in flight, 2 f32 buffers each: ~30 GB of RAM at 8847 columns) */
     char p[1200];
@@ -406,7 +416,7 @@ static int volume(const char *model, const char *in, const char *out)
         if (i + 1 < nb && !rbusy) rd_blk(&rj);
         /* tiles of 128 x 512 x 512 by default: smaller ones skip more air but pay more halo (128 full slices of PHerc0306B: 384^2 134 s,
            512^2 91 s, 640^2 101 s, nt's own pick, the largest that fits, 143 s) */
-        nt_vol_opts op = {.cin = 1, .src = b->v, .shape = {b->bz, b->by, sh[2]}, .dst = b->o, .skip_below = 1, .below = Below, .tile = {128, 512, 512}};
+        nt_vol_opts op = {.cin = 1, .src = b->v, .src_u8 = b->v8, .shape = {b->bz, b->by, sh[2]}, .dst = b->o, .skip_below = 1, .below = Below, .tile = {128, 512, 512}};
         tile_env(&op);
         const double t1 = now();
         if (nt_infer_volume(net, nullptr, &op)) { bad = 1; break; }

@@ -892,7 +892,7 @@ typedef struct {
     nt_vol_opts *o;
     int64_t T[3], (*crop)[3];   /* the run list */
     int64_t ntile, B;
-    float *buf[NSLOT];
+    void *buf[NSLOT];           /* (f32, or u8: src_u8) */
     int64_t *tl[NSLOT];         /* the run-list index of each tile in the batch */
     int nt[NSLOT], state[NSLOT];   /* tiles in the batch; 0 free, 1 filling, 2 ready */
     uint8_t *empty;             /* per run-list tile: skip_below found it empty */
@@ -903,8 +903,31 @@ typedef struct {
     pthread_cond_t cv;
 } reader;
 
-static void read_tile(reader *R, int64_t k, float *dst)
+static void read_tile_u8(reader *R, int64_t k, uint8_t *dst)
 {
+    const nt_vol_opts *o = R->o;
+    const int64_t *org = R->crop[k], TV = R->T[0] * R->T[1] * R->T[2];
+    for (int c = 0; c < o->cin; c++)
+        for (int64_t z = 0; z < R->T[0]; z++)
+            for (int64_t y = 0; y < R->T[1]; y++) {
+                uint8_t *row = dst + c * TV + (z * R->T[1] + y) * R->T[2];
+                const int64_t gz = org[0] + z, gy = org[1] + y;
+                if (gz >= o->shape[0] || gy >= o->shape[1]) {
+                    memset(row, 0, (size_t)R->T[2]);
+                    continue;
+                }
+                const int64_t nx = org[2] + R->T[2] <= o->shape[2] ? R->T[2] : o->shape[2] - org[2] > 0 ? o->shape[2] - org[2] : 0;
+                memcpy(row, o->src_u8 + ((c * o->shape[0] + gz) * o->shape[1] + gy) * o->shape[2] + org[2], (size_t)nx);
+                memset(row + nx, 0, (size_t)(R->T[2] - nx));
+            }
+}
+static void read_tile(reader *R, int64_t k, void *dst0)
+{
+    if (R->o->src_u8) {
+        read_tile_u8(R, k, dst0);
+        return;
+    }
+    float *dst = dst0;
     const nt_vol_opts *o = R->o;
     const int64_t *org = R->crop[k], TV = R->T[0] * R->T[1] * R->T[2];
     for (int c = 0; c < o->cin; c++) {
@@ -949,14 +972,18 @@ static void *reader_main(void *arg)
             R->state[s] = 1, p = 0;
             pthread_mutex_unlock(&R->mu);
         }
-        float *dst = R->buf[s] + p * TV;
+        const int u8 = R->o->src_u8 != nullptr;
+        void *dst = (char *)R->buf[s] + (size_t)(p * TV) * (u8 ? 1 : sizeof(float));
         const double t0 = now();
         read_tile(R, k, dst);
         R->read_s += now() - t0;
         if (R->o->skip_below) {
             const float th = (float)R->o->below;
             int e = 1;
-            for (int64_t i = 0; i < TV && e; i++) e = !(dst[i] > th);
+            if (u8)
+                for (int64_t i = 0; i < TV && e; i++) e = !((float)((const uint8_t *)dst)[i] > th);
+            else
+                for (int64_t i = 0; i < TV && e; i++) e = !(((const float *)dst)[i] > th);
             if (e) {
                 R->empty[k] = 1;
                 continue;
@@ -964,7 +991,10 @@ static void *reader_main(void *arg)
         }
         R->tl[s][p++] = k;
         if (p == R->B || k == R->ntile - 1) {
-            if (p < R->B) memset(R->buf[s] + p * TV, 0, (size_t)((R->B - p) * TV) * sizeof(float));
+            if (p < R->B) {
+                const size_t es = R->o->src_u8 ? 1 : sizeof(float);
+                memset((char *)R->buf[s] + (size_t)(p * TV) * es, 0, (size_t)((R->B - p) * TV) * es);
+            }
             pthread_mutex_lock(&R->mu);
             R->nt[s] = p, R->state[s] = 2, R->filled++, s = -1;
             pthread_cond_broadcast(&R->cv);
@@ -1162,7 +1192,8 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
         }
         for (int a = 0; a < 3; a++) o->shape[a] = o->box[3] ? o->box[3 + a] : full[a];
         if (!o->box[3]) memset(o->box, 0, sizeof o->box);
-    } else if (!o->src && !o->plan_only) return fprintf(stderr, "nwc: nt_infer_volume: no input\n"), -1;
+    } else if (!o->src && !o->src_u8 && !o->plan_only) return fprintf(stderr, "nwc: nt_infer_volume: no input\n"), -1;
+    if (o->src_u8 && (o->src || o->arr || o->block > 0)) return fprintf(stderr, "nwc: nt_infer_volume: src_u8 is the only input, without block\n"), -1;
     if (!o->arr) memcpy(full, o->shape, sizeof full);
     const int64_t B = o->plan_only || o->block > 0 || o->batch < 1 ? 1 : o->batch;
     field fd;
@@ -1349,7 +1380,7 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
         NB = nb[0] * nb[1] * nb[2], bm = malloc((size_t)NB * sizeof *bm), braw = malloc((size_t)NB);
     }
     R.empty = calloc((size_t)R.ntile + 1, 1);
-    for (int s = 0; s < NSLOT; s++) R.buf[s] = malloc((size_t)(TV * o->cin * B) * sizeof(float)), R.tl[s] = malloc((size_t)B * sizeof *R.tl[s]);
+    for (int s = 0; s < NSLOT; s++) R.buf[s] = malloc((size_t)(TV * o->cin * B) * (o->src_u8 ? 1 : sizeof(float))), R.tl[s] = malloc((size_t)B * sizeof *R.tl[s]);
     pthread_mutex_init(&R.mu, nullptr), pthread_cond_init(&R.cv, nullptr);
     writer W = {.o = o, .fd = &fd, .store = store, .acc = acc, .wsum = wsum, .out = out, .ybuf = {ybuf[0], ybuf[1]}};
     memcpy(W.T, T, sizeof T), memcpy(W.V, V, sizeof V), memcpy(W.Tq, Tq, sizeof Tq), memcpy(W.Vq, Vq, sizeof Vq), memcpy(W.jlo, jlo, sizeof jlo),
@@ -1414,7 +1445,8 @@ int nt_infer_volume(nt_net_fn net, void *ctx, nt_vol_opts *o)
         pthread_mutex_unlock(&W.mu);
         for (int i = 0; i < n; i++) memcpy(W.org[b][i], R.crop[R.tl[s][i]], sizeof *R.crop);
         nt_step_begin();
-        nt x = nt_input(NT_F32, 5, (int64_t[]){B, o->cin, T[0], T[1], T[2]}, R.buf[s]);   /* (copied: the slot is free again) */
+        nt x = nt_input(o->src_u8 ? NT_U8 : NT_F32, 5, (int64_t[]){B, o->cin, T[0], T[1], T[2]}, R.buf[s]);   /* (copied: the slot is free again) */
+        if (o->src_u8) x = nt_cast(x, NT_F32);   /* (widened on the device) */
         pthread_mutex_lock(&R.mu);
         R.state[s] = 0;
         pthread_cond_broadcast(&R.cv);

@@ -486,6 +486,17 @@ static int test_zarr_volcomp(void)
     bad |= nt_arr_read(a, (int64_t[]){0, 0, 0, S[0], S[1], S[2]}, NT_D_F32, host) != 0;
     nt_vol_opts h = {.cin = 1, .src = host, .shape = {S[0], S[1], S[2]}, .dst = ref, .tile = {64, 64, 64}};
     bad |= nt_infer_volume(vnet, nullptr, &h) != 0;
+    {   /* the same volume as u8 (src_u8: uploaded as bytes, widened on the device): the f32 run's outputs */
+        uint8_t *h8 = malloc((size_t)V);
+        bad |= nt_arr_read(a, (int64_t[]){0, 0, 0, S[0], S[1], S[2]}, NT_D_U8, h8) != 0;
+        nt_vol_opts u = {.cin = 1, .src_u8 = h8, .shape = {S[0], S[1], S[2]}, .dst = got, .tile = {64, 64, 64}, .skip_below = 1, .below = -1};
+        bad |= nt_infer_volume(vnet, nullptr, &u) != 0;
+        double md = 0;
+        for (int64_t i = 0; i < V; i++) md = fmax(md, fabs(got[i] - ref[i]));
+        printf("  u8 host input: %lld tiles run, max diff from f32's %.1e\n", (long long)u.tiles_run, md);
+        bad |= md != 0 || u.tiles_run != u.ntiles;
+        free(h8);
+    }
     /* 0 dense, 1 masked (batches of 2), against the host run; 2 window mode (halo 8, gaussian blend: the weighted path), dense,
        3 the same masked, against 2 */
     for (int r = 0; r < 4; r++) {
