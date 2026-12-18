@@ -534,9 +534,10 @@ static void emit_c_gemm(sbuf *b, const jprog *p, int ki);
 /* a stored format's writer (lower.c qst_kernel): blocks p (bw channels at one position) of the domain [N][spatial...][nb] */
 static int qst_wide(const kern *k);
 static int qst_small(const kern *k);
+static int qst_v32(const kern *k, int *lds);
 int64_t nwc_qst_tiles(const kern *k)
 {
-    if (qst_small(k)) return (prod(k->shape, 0, k->rank) + 255) / 256;
+    if (qst_small(k) || qst_v32(k, nullptr)) return (prod(k->shape, 0, k->rank) + 255) / 256;
     const int64_t nb = k->shape[k->rank - 1], G = qst_wide(k);
     return (prod(k->shape, 0, k->rank) / nb + 31) / 32 * (G ? (nb + G - 1) / G : nb);
 }
@@ -586,6 +587,57 @@ static int qst_small(const kern *k)
     const int dt = (int)k->p.prog->slot[k->out].dt;
     return (dt == ST_MX8 && (k->red[0] == 4 || k->red[0] == 8)) || (dt == ST_MX4 && k->red[0] == 8);
 }
+/* an e4m3 writer of 32-channel blocks whose operands of the tensor's size are all channels-last e4m3 or bf16 slots read at the
+   block's own 32 channels (a norm's apply of stored conv outputs, a gradient's expression of stored ones): a thread a block, each
+   such operand two (four) uint4 and a scale byte, its 32 values decoded from registers, the block's codes two uint4 - the tile
+   of 32 positions read a byte (two) and a scale byte a value through shared memory, 2.1-2.6x its floor on mega ft's writers.
+   The same values. lds (WV32 at most): those loads' nodes. NWC_QST_V32=0: not */
+enum { WV32 = 4 };
+static int qst_v32(const kern *k, int *lds)
+{
+    const char *ev = getenv("NWC_QST_V32");   /* (read each time: mx_test qst_v32 turns it off) */
+    const int off = ev && !atoi(ev);
+    const jprog *p = k->p.prog;
+    if (off || k->kind != K_QST || !p || p->backend != BK_GPU || k->nst || k->nxo || (int)p->slot[k->out].dt != ST_MX8 || k->red[0] != 32 ||
+        k->rank < 1 || k->rank > NT_MAXDIM)
+        return 0;
+    const int r = k->rank;
+    const int64_t total = prod(k->shape, 0, r);
+    int nl = 0, dummy[WV32];
+    if (!lds) lds = dummy;
+    for (int e = 0; e < k->p.n; e++) {
+        const xn *l = &k->p.x[e];
+        if (l->k != X_LOAD) continue;
+        const jslot *q = &p->slot[l->a];
+        const int dt = (int)q->dt;
+        const int64_t sz = q->numel;
+        if (!q->cl || (dt != ST_MX8 && dt != ST_BF16) || (dt == ST_MX8 && nwc_slot_bw(q) != 32)) {
+            if (sz >= total * 4) {   /* (a big operand read otherwise: not this writer's) */
+                if (getenv("NWC_QST_V32_WHY")) fprintf(stderr, "qst_v32 s%d: load s%d dt %d cl %lld numel %lld\n", k->out, l->a, dt, (long long)q->cl, (long long)sz);
+                return 0;
+            }
+            continue;
+        }
+        /* (at the block's own channels: index c + a 32-aligned base, at a few points of the position) */
+        for (int t = 0; t < 3; t++) {
+            int64_t v[2 * NT_MAXDIM + 4] = {0};
+            for (int d = 0; d < r; d++) v[d] = t == 0 ? 0 : t == 1 ? (k->shape[d] > 1) : k->shape[d] - 1;
+            const int64_t i0 = nwc_ieval(&k->p, l->b, v);
+            int bad = i0 % 32 != 0;
+            for (int c = 1; c < 32 && !bad; c++) {
+                v[r] = c;
+                bad = nwc_ieval(&k->p, l->b, v) != i0 + c;
+            }
+            if (bad) {
+                if (getenv("NWC_QST_V32_WHY")) fprintf(stderr, "qst_v32 s%d: load s%d not at the block's channels (point %d)\n", k->out, l->a, t);
+                return 0;
+            }
+        }
+        if (nl == WV32) return 0;
+        lds[nl++] = e;
+    }
+    return nl;
+}
 static int qst_wide(const kern *k)
 {
     static int off = -1;
@@ -631,6 +683,63 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
     L.varlvl[r] = cl ? 1 : cu && !pf && !sm ? 1 : 2;
     lv_place(&L);
     emit_level(b, &L, 0, 4);
+    int vl[WV32];
+    const int nv = cu && !sm ? qst_v32(k, vl) : 0;
+    if (nv) {   /* (qst_v32: a thread a block, its operands' vectors in registers) */
+        sb(b, "    for (int64_t tb = blockIdx.x; tb < %s; tb += gridDim.x) {\n", num('l', nwc_qst_tiles(k)));
+        sb(b, "        const int64_t p = tb * 256 + threadIdx.x;\n        if (p < %s) {\n", num('l', total));
+        unravel_vars(b, k, 0, r, k->shape, "p", 12);
+        char tok[WV32][160], rep[WV32][32][96];
+        for (int j = 0; j < nv; j++) {
+            const xn *l = &k->p.x[vl[j]];
+            const jslot *qj = &p->slot[l->a];
+            sb(b, "            int64_t i%d;\n            {\n                const int64_t v%d = 0;\n", j, r);
+            char *t = nwc_cu_sub(k, l->b, 16);
+            sb(b, "%s                i%d = t%d;\n            }\n", t, j, l->b);
+            free(t);
+            nwc_cu_load_text(tok[j], sizeof tok[j], p, l->a, l->b);
+            if ((int)qj->dt == ST_MX8) {
+                sb(b, "            const uint4 qa%d = __ldg((const uint4 *)(b%d + i%d)), qb%d = __ldg((const uint4 *)(b%d + i%d + 16));\n", j, l->a, j, j, l->a, j);
+                sb(b, "            const float qs%d = nwc_mx_scale(b%d[%s + i%d / 32]);\n", j, l->a, num('l', nwc_slot_so(qj)), j);
+                for (int c = 0; c < 32; c++)
+                    snprintf(rep[j][c], sizeof rep[j][c], "(nwc_dec_e4m3(q%c%d.%c >> %d & 255u) * qs%d)", c < 16 ? 'a' : 'b', j, "xyzw"[c % 16 / 4], 8 * (c % 4), j);
+            } else {
+                for (int u = 0; u < 4; u++) sb(b, "            const uint4 q%d_%d = __ldg((const uint4 *)(b%d + i%d) + %d);\n", j, u, l->a, j, u);
+                for (int c = 0; c < 32; c++)
+                    snprintf(rep[j][c], sizeof rep[j][c], "__uint_as_float(q%d_%d.%c %s)", j, c / 8, "xyzw"[c % 8 / 2], c % 2 ? "& 0xffff0000u" : "<< 16");
+            }
+        }
+        sb(b, "            float w[32];\n");
+        for (int c = 0; c < 32; c++) {
+            sb(b, "            {\n                const int64_t v%d = %d;\n", r, c);
+            char *t = nwc_cu_sub(k, k->root, 16);
+            for (const char *q = t; *q;) {
+                int hit = 0;
+                for (int j = 0; j < nv && !hit; j++)
+                    if (!strncmp(q, tok[j], strlen(tok[j]))) sb(b, "%s", rep[j][c]), q += strlen(tok[j]), hit = 1;
+                if (!hit) sb(b, "%c", *q++);
+            }
+            free(t);
+            sb(b, "                w[%d] = t%d;\n            }\n", c, k->root);
+        }
+        sb(b, "            uint32_t am = 0;\n            #pragma unroll\n            for (int c = 0; c < 32; c++) {\n                w[c] = nwc_mx_ftz(w[c]);\n"
+              "                am = (nwc_bits(w[c]) & 0x7fffffffu) > am ? nwc_bits(w[c]) & 0x7fffffffu : am;\n            }\n");
+        sb(b, "            const int qe = nwc_mx_e(am, 0);\n            const float m = nwc_float((uint32_t)(127 - qe) << 23);\n");
+        sb(b, "            b%d[%s + p] = (uint8_t)(qe + 127);\n", o, num('l', so));
+        if (seed) sb(b, "            const int64_t pos = (int64_t)%s, blk = (int64_t)%s;\n            const uint64_t qi = (uint64_t)(((int64_t)%s * %s + blk * 32) * %s + (int64_t)%s);\n",
+                     udiv("(unsigned)p", nb), umod("(unsigned)p", nb), udiv("(unsigned)pos", S), num('l', C), num('l', S), umod("(unsigned)pos", S));
+        sb(b, "            uint32_t cw[8];\n            #pragma unroll\n            for (int c = 0; c < 8; c++) {\n");
+        sb(b, "                uint32_t u = 0;\n                #pragma unroll\n                for (int i = 0; i < 4; i++) {\n");
+        if (seed) sb(b, "                    const float g0 = nwc_q_e4m3(w[4 * c + i] * m, nwc_sr_u(%s, qi + (uint64_t)(4 * c + i) * %s), 1);\n", nwc_srseed(seed), num('L', S));
+        else if (!nwc_q8_requant) sb(b, "                    const float g0 = w[4 * c + i] * m;\n");
+        else sb(b, "                    const float g0 = nwc_q_e4m3(w[4 * c + i] * m, 0.0f, 0);\n");
+        sb(b, "                    u |= (uint32_t)nwc_enc_e4m3(g0) << (8 * i);\n                }\n                cw[c] = u;\n            }\n");
+        sb(b, "            *(uint4 *)(b%d + p * 32) = make_uint4(cw[0], cw[1], cw[2], cw[3]);\n", o);
+        sb(b, "            *(uint4 *)(b%d + p * 32 + 16) = make_uint4(cw[4], cw[5], cw[6], cw[7]);\n", o);
+        sb(b, "        }\n    }\n}\n");
+        lv_free(&L);
+        return;
+    }
     if (sm) {   /* (qst_small: a thread a block) */
         const int f4 = dt == ST_MX4;
         sb(b, "    for (int64_t tb = blockIdx.x; tb < %s; tb += gridDim.x) {\n", num('l', nwc_qst_tiles(k)));
