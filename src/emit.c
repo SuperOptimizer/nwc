@@ -3826,7 +3826,8 @@ static void emit_tc5(sbuf *b, const kern *k, const gcfg *c, int dsplit, const ch
 }
 unsigned nwc_gemm_shm(const kern *k, const gcfg *c)
 {
-    return c->prec == GP_TC5 ? (unsigned)(c->tn * (128 + c->bn) * 64 * 2 + 1024) : gemm_mqok(k, c) ? (unsigned)gemm_qs_n(k, c, gemm_qs(k, c)) : 0;
+    const char *pe = getenv("NWC_GEMM_SHMPAD");   /* (an experiment: extra shared bytes, fewer blocks an SM) */
+    return c->prec == GP_TC5 ? (unsigned)(c->tn * (128 + c->bn) * 64 * 2 + 1024) : gemm_mqok(k, c) ? (unsigned)gemm_qs_n(k, c, gemm_qs(k, c)) + (unsigned)(pe ? atoi(pe) : 0) : 0;
 }
 
 /* ---- a GEMM's row statistics in its epilogue (kern rs, lower.c gemm_rowstats): the accumulators' (row, column, value) are
@@ -4017,7 +4018,9 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
        ptxas's 13; with it 16) */
     unsigned gg_[3], gb_[3];
     nwc_gemm_grid(k, c, gg_, gb_);
-    sb(b, "extern \"C\" __global__ void __launch_bounds__(%u) %s(", gb_[0], name);
+    const char *mbe = getenv("NWC_GEMM_MINB");   /* (an experiment: blocks an SM asked of the allocator) */
+    if (mbe && atoi(mbe) > 0) sb(b, "extern \"C\" __global__ void __launch_bounds__(%u, %d) %s(", gb_[0], atoi(mbe), name);
+    else sb(b, "extern \"C\" __global__ void __launch_bounds__(%u) %s(", gb_[0], name);
     for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
     sb(b, ") {\n");
     const int BM = c->bm, BN = c->bn, BK = c->bk;
