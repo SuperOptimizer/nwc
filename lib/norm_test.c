@@ -166,3 +166,43 @@ static int test_norm_bwd(void)
     return bad;
 }
 NWC_TEST_F(norm_bwd, NWC_T_QUICK);
+
+/* a per-channel constant (a conv's bias) before an instance norm: the norm reads x alone (nn.c chan_const_off), so the constant's
+   gradient is zero, and x, g and b's equal NWC_GN_BIAS=1's (the sum autodiff takes, about 0) */
+static int norm_bias_case(int bk)
+{
+    enum { N = 2, C = 4, D = 6, HW = 35, T = N * C * D * HW };
+    float *xs = malloc(sizeof(float) * T), *ws = malloc(sizeof(float) * T), q[C], gv[C], bv[C], *o[2];
+    for (int i = 0; i < T; i++) xs[i] = (float)((i * 7) % 13) * 0.3f - 1.1f + (float)(i % 5) * 2.f, ws[i] = (float)((i * 5) % 11) * 0.1f - 0.4f;
+    for (int c = 0; c < C; c++) q[c] = 3.f * (float)c - 4.f, gv[c] = 0.5f + 0.1f * (float)c, bv[c] = 0.2f * (float)c - 0.3f;
+    nwc_set_backend(bk);
+    for (int on = 0; on < 2; on++) {
+        o[on] = malloc(sizeof(float) * (2 * T + 3 * C));
+        setenv("NWC_GN_BIAS", on ? "0" : "1", 1);
+        const int64_t xsh[4] = {N, C, D, HW}, cs[1] = {C};
+        nt Q = nt_param("q", 1, cs), G = nt_param("g", 1, cs), B = nt_param("b", 1, cs);
+        nt_param_set(Q, q), nt_param_set(G, gv), nt_param_set(B, bv);
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 4, xsh, xs), W = nt_input(NT_F32, 4, xsh, ws), d[4];
+        nt y = nt_group_norm(nt_add(X, nt_reshape(Q, 4, (int64_t[]){1, C, 1, 1})), C, G, B, 1e-5);
+        nt_grad(nt_sum_all(nt_mul(nt_square(y), W)), 4, (nt[]){X, G, B, Q}, d);
+        nt_out(y, o[on]), nt_out(d[0], o[on] + T), nt_out(d[1], o[on] + 2 * T), nt_out(d[2], o[on] + 2 * T + C), nt_out(d[3], o[on] + 2 * T + 2 * C);
+        nt_step_end();
+        nt_free_all();
+        unsetenv("NWC_GN_BIAS");
+    }
+    double e = 0, mx = 0, q0 = 0, q1 = 0;   /* (y and x, g, b's gradients against the largest; q's gradient: 0, against the sum's) */
+    for (int i = 0; i < 2 * T + 2 * C; i++) mx = fmax(mx, fabs(o[0][i])), e = fmax(e, fabs((double)o[1][i] - o[0][i]));
+    for (int c = 0; c < C; c++) q0 = fmax(q0, fabs(o[0][2 * T + 2 * C + c])), q1 = fmax(q1, fabs(o[1][2 * T + 2 * C + c]));
+    printf("  %s: y and gradients against the sum's %.1e; the constant's gradient %g (the sum's %.1e)\n", bk == BK_REF ? "ref" : "cpu", e / mx, q1, q0);
+    free(xs), free(ws), free(o[0]), free(o[1]);
+    return ck("per-channel constant before an instance norm", e / mx <= 1e-5 && q1 == 0 && q0 <= 1e-3 * mx);
+}
+static int test_norm_bias(void)
+{
+    const int bk = nwc_backend();
+    int bad = norm_bias_case(BK_REF) | norm_bias_case(BK_CPU);
+    nwc_set_backend(bk);
+    return bad;
+}
+NWC_TEST_F(norm_bias, NWC_T_QUICK);
