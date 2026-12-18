@@ -1010,14 +1010,10 @@ static int64_t st_off(const kern *k, int a)   /* accumulator a's first sum */
 /* replicas of the exact sums (NWC_ST_REP, default 16; 1: one copy): block b adds into copy b % R, the stats_fin kernel adds the
    copies' digit words (exact: the same totals whatever R) - one copy took every block's 128 atomics onto the same 128 words (mega2
    at 512^3: 262144 blocks a conv, 7 % of the step). Copy 0 where it was; copies 1.. after the flags and counter, 8 E floats each */
-static int st_rep(void)
+static int st_rep(void)   /* (read each time: plan_test pins it per test) */
 {
-    static int r = 0;
-    if (!r) {
-        const char *e = getenv("NWC_ST_REP");
-        r = e && atoi(e) > 0 ? atoi(e) : 16;
-    }
-    return r;
+    const char *e = getenv("NWC_ST_REP");
+    return e && atoi(e) > 0 ? atoi(e) : 16;
 }
 static int64_t st_xo(const kern *k) { return (9 * st_off(k, st_nacc(k)) + 3) / 2; }   /* (copy 1's first word, in 64-bit words) */
 int64_t nwc_conv_part_floats(const kern *k)
