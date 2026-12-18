@@ -309,6 +309,10 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
             const int f = c == 'b' ? NT_FMT_BF16 : c == '4' ? NT_FMT_MX4 : NT_FMT_MX8;
             seti(u, &t->a[0], f);
             if (f == NT_FMT_BF16) seti(u, &t->a[2], 0);
+            /* NWC_SR4=1: a site set e2m1 rounds stochastically, the forward's stores too (NWC_ACT_SR seeds gradients only); seeded
+               by the site, the same every step */
+            const int sr4 = getenv("NWC_SR4") && !strcmp(getenv("NWC_SR4"), "1");
+            if (sr4 && f == NT_FMT_MX4 && !t->a[2] && t->a[1] && t->a[3] != 2) seti(u, &t->a[2], (int64_t)(nwc_hash(0x5eed4f4ull, (uint64_t)t->a[4]) | 1));
         } else if (t->op == OP_MATMUL) {   /* the block-scaled GEMM: 8 e4m3, 4 e2m1, else bf16 (lower.c gmx); a[6] its SR seed */
             const char *sr = getenv("NWC_ACT_SR");
             const int gr = mm_grids(c);   /* (a mixed choice: A's and B's grids, a[1]; e4m3 codes, the e4m3 mma) */

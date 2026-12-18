@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <cuda_runtime.h>
 #include "jit.h"
 #include "../third_party/ultra/fp.h"
@@ -560,3 +561,48 @@ static int test_stage_part(void)
     return bad;
 }
 NWC_TEST_F(stage_part, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* NWC_SR4=1 (prec.c apply): an activation site set e2m1 (NWC_PREC_SET "* 4....") rounds its forward store stochastically -
+   a conv chain's output other than round-to-nearest's, as near f32's, the same every run */
+static void sr4_run(float *out, const char *sf)
+{
+    enum { C = 32, D = 6, N = C * D * D * D };
+    static float x[N];
+    for (int i = 0; i < N; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    nt W = nt_param("w4", 5, (int64_t[]){C, C, 1, 1, 1}), V = nt_param("v4", 5, (int64_t[]){C, C, 1, 1, 1});
+    nt_init_he(W, C, 3), nt_init_he(V, C, 4);
+    if (sf) setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){1, C, D, D, D}, x);
+    nt h = nt_relu(nwc_act_store_out(nt_conv(X, W, nullptr, nullptr, nullptr, 1)));   /* (the site: the first conv's stored output) */
+    nt y = nt_conv(nt_relu(nwc_act_store_out(nt_conv(h, V, nullptr, nullptr, nullptr, 1))), V, nullptr, nullptr, nullptr, 1);
+    nt g[2];
+    nt_grad(nt_sum_all(nt_square(y)), 2, (nt[]){W, V}, g);
+    nt_out(y, out);
+    nt_step_end();
+    nt_free_all();
+    unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1);
+}
+static int test_sr4_store(void)
+{
+    enum { N = 32 * 216 };
+    static float a[N], b[N], c[N], f[N];
+    char sf[] = "/tmp/nwc-sr4-XXXXXX";
+    const int fd = mkstemp(sf);
+    if (fd < 0 || write(fd, "* 4....\n", 8) != 8) return printf("  FAIL: temp file\n"), 1;
+    close(fd);
+    nwc_jit_reset(), sr4_run(f, nullptr);
+    nwc_jit_reset(), sr4_run(a, sf);
+    setenv("NWC_SR4", "1", 1);
+    nwc_jit_reset(), sr4_run(b, sf);
+    nwc_jit_reset(), sr4_run(c, sf);
+    unsetenv("NWC_SR4"), nwc_jit_reset();
+    unlink(sf);
+    int nd = 0;
+    double mx = 0, ea = 0, eb = 0;
+    for (int i = 0; i < N; i++) mx = fmax(mx, fabs(f[i])), nd += a[i] != b[i], ea = fmax(ea, fabs(a[i] - f[i])), eb = fmax(eb, fabs(b[i] - f[i]));
+    printf("  %d of %d values other than nearest's; max error / max: nearest %.3g, stochastic %.3g; runs %s\n", nd, N, ea / mx, eb / mx,
+           memcmp(b, c, sizeof b) ? "differ" : "equal");
+    return !(nd > N / 20) || !(eb / mx < 0.5) || !(ea > 0) || memcmp(b, c, sizeof b) != 0;
+}
+NWC_TEST_F(sr4_store, NWC_T_QUICK | NWC_T_PLAIN);
