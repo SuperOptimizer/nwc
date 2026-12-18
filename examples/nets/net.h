@@ -31,6 +31,7 @@ static struct {
     int frozen;       /* params made while set are not trained */
     uint64_t seed;
     int64_t count;
+    const char *name;   /* the next parameter's name (a checkpoint's: NET_PT), else p<n> */
 } NP;
 enum { I_ZERO, I_ONE, I_HE, I_NORM };
 static nt par(int rank, const int64_t *sh, int init, double a)
@@ -41,8 +42,10 @@ static nt par(int rank, const int64_t *sh, int init, double a)
             if (nt_dim(p, i) != sh[i]) { fprintf(stderr, "par %d: shape changed\n", NP.k - 1); exit(1); }
         return p;
     }
-    char name[32];
-    snprintf(name, sizeof name, "p%d", NP.n);
+    char name[96];
+    if (NP.name) snprintf(name, sizeof name, "%s", NP.name);
+    else snprintf(name, sizeof name, "p%d", NP.n);
+    NP.name = nullptr;
     nt p = nt_param(name, rank, sh);
     int64_t n = 1;
     for (int i = 0; i < rank; i++) n *= sh[i];
@@ -369,6 +372,26 @@ static int ufsm_load(const char *path)
     fprintf(stderr, "net %s: %s: %lld parameters (%s)\n", NET_NAME, path, npar, ema ? "ema" : "model");
     return 0;
 }
+
+/* NET_PT=file.pt: a PyTorch checkpoint's state dict (its top-level NET_PT_KEY, default the net's NET_PT_DICT, else the top
+   level) into the parameters of the same names (a net names them: NP.name before par); every parameter must be filled.
+   0, else a message and -1 */
+#ifndef NET_PT_DICT
+#define NET_PT_DICT nullptr
+#endif
+static int net_pt(void)
+{
+    const char *f = getenv("NET_PT"), *k = getenv("NET_PT_KEY") ? getenv("NET_PT_KEY") : NET_PT_DICT;
+    if (!f || !*f) return 0;
+    const int n = nt_load_pt(f, k, nullptr);
+    if (n < 0) return fprintf(stderr, "net %s: NET_PT %s: not a torch checkpoint\n", NET_NAME, f), -1;
+    for (int i = 0; i < NP.n; i++)
+        if (!nt_pt_loaded(NP.p[i])) return fprintf(stderr, "net %s: NET_PT %s: parameter %d not in it (NWC_PT_VERBOSE=1 lists names)\n", NET_NAME, f, i), -1;
+    return 0;
+}
+#ifdef NET_MAIN_EXTRA
+static int NET_MAIN_EXTRA(int argc, char **argv);
+#endif
 
 /* the hybrid depth-fusion stem (vesuvius hybrid_3d2d.py, Koine): [N][1][Z][H][W] -> conv3 IN LReLU x 2 to c, 1^3 attention
    logits, softmax over Z, the attention-weighted sum and the max over Z -> [N][2c][H][W] */
@@ -721,6 +744,12 @@ static void micro_step(const net_cfg *cfg, nt_opt *o, float *x, int nm, float *t
 int main(int argc, char **argv)
 {
     nt_prec_net(NET_NAME);   /* (its precision table lines: one orphaned by a graph change is reported, NWC_PREC_STRICT fails) */
+#ifdef NET_MAIN_EXTRA
+    {   /* (a net's own modes: -1 when argv is not one of them) */
+        const int r = NET_MAIN_EXTRA(argc, argv);
+        if (r >= 0) return r;
+    }
+#endif
     if (argc > 1 && !strcmp(argv[1], "volume")) return net_volume(net_main(), argc, argv);
     const int train = argc < 2 || strcmp(argv[1], "infer");
     const int steps = argc > 2 ? atoi(argv[2]) : 10, warm = getenv("NET_WARM") ? atoi(getenv("NET_WARM")) : 3;   /* (NET_WARM: untimed steps) */
@@ -748,6 +777,7 @@ int main(int argc, char **argv)
         o.lr = cfg.lr > 0 ? cfg.lr : 1e-4;
     }
     if (getenv("NET_CKPT") && *getenv("NET_CKPT") && ufsm_load(getenv("NET_CKPT"))) return 1;   /* (weights: a real checkpoint) */
+    if (net_pt()) return 1;
     /* NET_PRETRAIN=n (inference): n f32 training steps of the net on its random data first, so that the weights inferred with
        (and NWC_PREC's A/B against f32) are trained ones, not a random init's (whose GroupNorm U-Nets amplify any rounding) */
     const int pre = !train && getenv("NET_PRETRAIN") ? atoi(getenv("NET_PRETRAIN")) : 0;
