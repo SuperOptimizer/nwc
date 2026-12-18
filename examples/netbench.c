@@ -148,7 +148,7 @@ int main(int argc, char **argv)
     static const char *all[] = {"wind96", "ift3", "papyrus", "ufsm_tiny", "restore", "dino_train", "vwt", "villawind", "dinovol",
                                 "surfrecto", "gambiarra", "dino3d", "v8in", "hecate96", "reader_v3", "ultra", "ssl_heads",
                                 "vesuvius_ps128", "fiber", "ink3d", "hybrid21", "unet25d", "guided_unet", "mednext", "primus",
-                                "dinovol_vit", "kaggle_surf", "lasagna", "resnet3d_ink", "timesformer"};
+                                "dinovol_vit", "kaggle_surf", "lasagna", "resnet3d_ink", "timesformer", "scrollsr"};
     const char **nets = (const char **)argv + i;
     int nn = argc - i;
     if (!nn) nets = all, nn = (int)(sizeof all / sizeof *all);

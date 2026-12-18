@@ -1,0 +1,397 @@
+/* scrollsr: 2x CT super-resolution of scroll volumes, a port of Scroll-Super-Resolution's UNet3DRestorer
+   (https://github.com/JasonW25/Scroll-Super-Resolution, commit 4c9eaf6, upscaler/model.py; MIT License, Copyright (c) its
+   authors: the architecture, the DoG input filter and the Hann-tiled upscale_volume are theirs, and their checkpoints
+   (weights/r7_clean, r10_v3_surfanom, r7_lite32, r7_lite16 .pt) load as they are: NET_PT=<file>.pt).
+   A z-scored volume [N][1][D][H][W] (D H W multiples of 4) -> [N][1][2D][2H][2W]: the input and its 5-term
+   difference-of-Gaussians sharpening (separable blurs, replicate padding) as 2 channels; a 3-level U-Net of ConvBlock3D
+   (conv3 GN SiLU conv3 GN SiLU, GN of 8 groups; with res_block a 1^3 skip), 2^3 average pools down, trilinear 2x up and
+   concatenation; the head trilinear-upsamples the features ('tri'; 'shuffle': a conv3 to 8x the channels and a voxel shuffle)
+   into a ConvBlock3D (up2_skip: with the input upsampled), and adds a 1^3 conv of them to the upsampled input.
+   The configuration is the checkpoint's ("config": base_ch, head, res_block, up2_blocks, up2_skip, in_ch / use_dog); without
+   NET_PT: SSR_BASE (48), SSR_HEAD (tri). Real: 96^3 tiles, overlap 24.
+   Modes besides the harness': build/examples/nets/scrollsr upscale IN OUT [tile=96 overlap=24 [z y x d h w]] [--down 2] (NET_PT required)
+   upscales the zarr array IN (or a box of it) the way upscale_volume does - z-scored by the statistics of its voxels > 0,
+   tiles Hann-weighted and summed, the result z-scored and given the input's scale back - into OUT, an f32 zarr v2 array
+   (zstd chunks of 128^3), streamed: memory 2 tiles deep at 2x; --down 2 mean-pools it back to the input's grid as it goes (the
+   2x volume never stored); --u8: u8 values, rounded and clipped to 0..255. SSR_CMP=<another OUT> prints the difference to it. */
+#define NET_NAME "scrollsr"
+#define NET_PT_DICT "state_dict"
+#define NET_MAIN_EXTRA ssr_main
+#include "net.h"
+#include "nt_data.h"
+#include <errno.h>
+#include <sys/stat.h>
+#include <zstd.h>
+
+static struct {
+    int init, base, in_ch, shuffle, res, up2_blocks, up2_skip;
+} SC;
+
+/* a number or boolean of the JSON object text j (no nesting needed: the config is flat) */
+static int jval(const char *j, const char *key, int def)
+{
+    char k[64];
+    snprintf(k, sizeof k, "\"%s\"", key);
+    const char *p = j ? strstr(j, k) : nullptr;
+    if (!p || !(p = strchr(p + strlen(k), ':'))) return def;
+    while (*++p == ' ') {}
+    return !strncmp(p, "true", 4) ? 1 : !strncmp(p, "false", 5) ? 0 : *p == '-' || (*p >= '0' && *p <= '9') ? atoi(p) : def;
+}
+static void ssr_cfg(void)
+{
+    if (SC.init) return;
+    SC.init = 1;
+    const char *f = getenv("NET_PT");
+    char *j = f && *f ? nt_pt_json(f, "config") : nullptr;
+    if (f && *f && !j) fprintf(stderr, "scrollsr: %s has no config; defaults\n", f);
+    SC.base = jval(j, "base_ch", getenv("SSR_BASE") ? atoi(getenv("SSR_BASE")) : 48);
+    SC.in_ch = jval(j, "in_ch", jval(j, "use_dog", 1) ? 2 : 1);
+    const char *h = j ? strstr(j, "\"head\"") : nullptr;
+    SC.shuffle = h ? strstr(h, "\"shuffle\"") == strchr(h + 6, '"') : getenv("SSR_HEAD") && !strcmp(getenv("SSR_HEAD"), "shuffle");
+    SC.res = jval(j, "res_block", 0), SC.up2_blocks = jval(j, "up2_blocks", 1), SC.up2_skip = jval(j, "up2_skip", 0);
+    if (jval(j, "scale", 2) != 2) fprintf(stderr, "scrollsr: only scale 2 is ported\n"), exit(2);
+    free(j);
+}
+
+static net_cfg net_main(void)
+{
+    ssr_cfg();
+    const int64_t P = patch(getenv("NWC_SMOKE") ? 48 : 96);   /* (the gate's smoke: 48^3, whose training fits a 16 GB card) */
+    return (net_cfg){5, {1, 1, P, P, P}, 1, "96^3 tiles", 1e-4};
+}
+
+/* ---- named parameters (the state dict's) ---- */
+static nt npar(const char *pre, const char *what, int rank, const int64_t *sh, int init, double a)
+{
+    char n[96];
+    snprintf(n, sizeof n, "%s.%s", pre, what);
+    NP.name = n;
+    return par(rank, sh, init, a);
+}
+static nt nconv(nt x, const char *pre, int64_t co, int k, int b)
+{
+    const int64_t ci = nt_dim(x, 1);
+    nt w = npar(pre, "weight", 5, (int64_t[]){co, ci, k, k, k}, I_HE, (double)(ci * k * k * k));
+    const int p = k / 2, s[3] = {1, 1, 1}, pp[3] = {p, p, p};
+    nt y = nt_conv(x, w, s, pp, nullptr, 1);
+    return b ? nt_add(y, chan(npar(pre, "bias", 1, (int64_t[]){co}, I_ZERO, 0), y)) : y;
+}
+static nt ngn(nt x, const char *pre)
+{
+    const int64_t c = nt_dim(x, 1);
+    int g = 8 < c ? 8 : (int)c;
+    while (c % g) g--;
+    nt w = npar(pre, "weight", 1, (int64_t[]){c}, I_ONE, 0), b = npar(pre, "bias", 1, (int64_t[]){c}, I_ZERO, 0);
+    return nt_group_norm(x, g, w, b, 1e-5);
+}
+/* ConvBlock3D: block.0 conv3, block.1 GN, SiLU, block.3 conv3, block.4 GN, SiLU (+ skip) */
+static nt cblock(nt x, const char *pre, int64_t co, int res)
+{
+    char n[64];
+    snprintf(n, sizeof n, "%s.block.0", pre);
+    nt y = nconv(x, n, co, 3, 1);
+    snprintf(n, sizeof n, "%s.block.1", pre);
+    y = nt_silu(ngn(y, n));
+    snprintf(n, sizeof n, "%s.block.3", pre);
+    y = nconv(y, n, co, 3, 1);
+    snprintf(n, sizeof n, "%s.block.4", pre);
+    y = nt_silu(ngn(y, n));
+    if (!res) return y;
+    if (nt_dim(x, 1) == co) return nt_add(y, x);
+    snprintf(n, sizeof n, "%s.skip", pre);
+    return nt_add(y, nconv(x, n, co, 1, 0));
+}
+
+/* ---- the DoG input filter (DoGSharpen): 2.981 x - 3.092 G0.6 x + 0.928 G1.2 x + 0.153 G2.5 x + 0.174 G5.0 x, each G a
+   separable blur along D, H, W of radius ceil(3.5 sigma), replicate-padded; elementwise (f32 in every precision mode) ---- */
+static const double DOG_S[4] = {0.6, 1.2, 2.5, 5.0}, DOG_C[5] = {2.981, -3.092, 0.928, 0.153, 0.174};
+static nt blur(nt v, double sigma)
+{
+    const int r = (int)ceil(3.5 * sigma), K = 2 * r + 1;
+    float k[64], sum = 0;
+    for (int i = 0; i < K; i++) {   /* (in f32, as torch computes it) */
+        const float t = (float)(i - r) / (float)sigma;
+        sum += k[i] = expf(-0.5f * t * t);
+    }
+    for (int ax = 2; ax < 5; ax++) {
+        int64_t lo[5] = {0}, hi[5] = {0}, st[5] = {0}, sp[5];
+        lo[ax] = hi[ax] = r;
+        nt p = nt_pad_mode(v, lo, hi, NT_PAD_BORDER), acc = nullptr;
+        for (int d = 0; d < 5; d++) sp[d] = nt_dim(v, d);
+        for (int i = 0; i < K; i++) {
+            st[ax] = i, sp[ax] = i + nt_dim(v, ax);
+            nt term = nt_mul(nt_slice(p, st, sp), nt_const((double)(k[i] / sum)));
+            acc = acc ? nt_add(acc, term) : term;
+        }
+        v = acc;
+    }
+    return v;
+}
+static nt dog(nt x)
+{
+    nt o = nt_mul(x, nt_const(DOG_C[0]));
+    for (int i = 0; i < 4; i++) o = nt_add(o, nt_mul(blur(x, DOG_S[i]), nt_const(DOG_C[1 + i])));
+    return o;
+}
+
+static nt up2(nt x)
+{
+    return nt_upsample_linear(x, (int64_t[]){2 * nt_dim(x, 2), 2 * nt_dim(x, 3), 2 * nt_dim(x, 4)}, 0);
+}
+static nt cat2(nt a, nt b) { return nt_concat(2, (nt[]){a, b}, 1); }
+
+static nt net_forward(nt x, int train)
+{
+    (void)train;
+    ssr_cfg();
+    const int64_t c = SC.base;
+    const int two[3] = {2, 2, 2};
+    nt in = SC.in_ch == 2 ? cat2(x, dog(x)) : x;
+    nt s1 = cblock(in, "e1", c, SC.res);
+    nt s2 = cblock(nt_avg_pool(s1, two, nullptr, nullptr), "e2", 2 * c, SC.res);
+    nt b = cblock(nt_avg_pool(s2, two, nullptr, nullptr), "e3", 4 * c, SC.res);
+    nt u2 = cblock(cat2(up2(b), s2), "d2", 2 * c, SC.res);
+    nt u1 = cblock(cat2(up2(u2), s1), "d1", c, SC.res);
+    nt base = up2(x);
+    nt e = SC.shuffle ? nt_pixel_shuffle(nconv(u1, "expand", 8 * c, 3, 1), two) : up2(u1);
+    if (SC.up2_skip) e = cat2(e, up2(in));
+    nt u = cblock(e, "up2", c, SC.res);
+    for (int i = 1; i < SC.up2_blocks; i++) {
+        char n[32];
+        snprintf(n, sizeof n, "up2_extra.%d", i - 1);
+        u = cblock(u, n, c, 1);
+    }
+    return nt_add(base, nconv(u, "out", 1, 1, 1));
+}
+
+/* ---- upscale: upscale.py's upscale_volume (mode unet), tiled and Hann-blended, streamed ----
+   The tiles run a z row at a time. Hann windows are separable and the tile grid a product, so the blend's weight sum is
+   Wz Wy Wx, known beforehand: an output plane is final once no later row reaches it, and only a slab of 2 tile depths of the
+   output (2 tile x 2H x 2W floats) is kept. Final planes are mean-pooled by --down (1 or 2: the input grid) and written as zstd
+   chunks; a second pass gives every chunk the z-score of the whole 2x output (its statistics summed at 2x as planes finish) and
+   the input's scale. */
+enum { ZC = 128 };   /* (output chunks: ZC^3) */
+static int64_t *starts(int64_t len, int64_t tile, int64_t stride, int *n)
+{
+    int64_t *s = malloc(sizeof *s * (size_t)(len / stride + 3));
+    *n = 0;
+    if (len <= tile) return s[(*n)++] = 0, s;
+    for (int64_t p = 0; p <= len - tile; p += stride) s[(*n)++] = p;
+    if (s[*n - 1] != len - tile) s[(*n)++] = len - tile;
+    return s;
+}
+static int64_t reflect(int64_t i, int64_t n) { return n == 1 ? 0 : i < n ? i : 2 * (n - 1) - i; }   /* (np.pad reflect, pad < n) */
+static int chunk_io(const char *dir, int64_t cz, int64_t cy, int64_t cx, void *cb, int wr, size_t es)   /* es: element bytes */
+{
+    static void *z;
+    static size_t cap;
+    const size_t nb = (size_t)ZC * ZC * ZC * es;
+    if (!z) cap = ZSTD_compressBound(nb), z = malloc(cap);
+    char p[1200];
+    snprintf(p, sizeof p, "%s/%lld.%lld.%lld", dir, (long long)cz, (long long)cy, (long long)cx);
+    FILE *f = fopen(p, wr ? "wb" : "rb");
+    if (!f) return -1;
+    size_t zl;
+    if (wr) zl = ZSTD_compress(z, cap, cb, nb, 3), zl = ZSTD_isError(zl) || fwrite(z, 1, zl, f) != zl ? 0 : zl;
+    else zl = fread(z, 1, cap, f), zl = zl && ZSTD_decompress(cb, nb, z, zl) == nb;
+    fclose(f);
+    return zl ? 0 : -1;
+}
+/* planes [0, n) of the staged rows (n <= ZC, [n][sh[1]][sh[2]]) as chunk row cz */
+static int write_row(const char *dir, int64_t cz, const float *st, int64_t n, const int64_t sh[3], float *cb)
+{
+    for (int64_t cy = 0; cy * ZC < sh[1]; cy++)
+        for (int64_t cx = 0; cx * ZC < sh[2]; cx++) {
+            for (int64_t a = 0; a < ZC; a++)
+                for (int64_t b = 0; b < ZC; b++) {
+                    const int64_t yy = cy * ZC + b, x0 = cx * ZC, nx = sh[2] - x0 < ZC ? sh[2] - x0 : ZC;
+                    float *o = cb + (a * ZC + b) * ZC;
+                    if (a < n && yy < sh[1]) memcpy(o, st + (a * sh[1] + yy) * sh[2] + x0, (size_t)nx * sizeof *o), memset(o + nx, 0, (size_t)(ZC - nx) * sizeof *o);
+                    else memset(o, 0, ZC * sizeof *o);
+                }
+            if (chunk_io(dir, cz, cy, cx, cb, 1, 4)) return -1;
+        }
+    return 0;
+}
+static int ssr_upscale(int argc, char **argv)
+{
+    const char *pos[16];
+    int np = 0, down = 1, u8 = 0;
+    for (int i = 2; i < argc; i++)
+        if (!strcmp(argv[i], "--down") && i + 1 < argc) down = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--u8")) u8 = 1;
+        else if (np < 16) pos[np++] = argv[i];
+    if (np < 2 || !getenv("NET_PT") || (down != 1 && down != 2))
+        return fprintf(stderr, "usage: NET_PT=ckpt.pt %s upscale IN.zarr OUT.zarr [tile=96 overlap=24 [z y x d h w]] [--down 1|2] [--u8]\n", argv[0]), 2;
+    const int64_t T = np > 2 ? atoll(pos[2]) : 96, ov = np > 3 ? atoll(pos[3]) : 24, S2 = 2 * T;
+    if (T % 4 || ov >= T || ov < 0) return fprintf(stderr, "scrollsr: tile %lld (a multiple of 4) and overlap %lld\n", (long long)T, (long long)ov), 2;
+    nt_arr *a = nt_arr_open(pos[0]);
+    if (!a) return fprintf(stderr, "scrollsr: %s: %s\n", pos[0], nt_data_error()), 1;
+    int64_t box[6] = {0};
+    nt_arr_shape(a, box + 3);
+    if (np > 9)
+        for (int i = 0; i < 6; i++) box[i] = atoll(pos[4 + i]);
+    const int64_t d = box[3], h = box[4], w = box[5], hw = h * w;
+    const double t0 = now();
+    /* the statistics of the voxels > 0 (all of them when there are 1000 or fewer), population std; read in slabs */
+    float *rd = malloc((size_t)(T * hw > ZC * ZC * ZC ? T * hw : ZC * ZC * ZC) * sizeof *rd);   /* (input rows; SSR_CMP chunks) */
+    double sf = 0, qf = 0, sa = 0, qa = 0;
+    int64_t nfg = 0;
+    for (int64_t z = 0; z < d; z += T) {
+        const int64_t nz = d - z < T ? d - z : T;
+        if (nt_arr_read(a, (int64_t[]){box[0] + z, box[1], box[2], nz, h, w}, NT_D_F32, rd)) return fprintf(stderr, "scrollsr: read: %s\n", nt_data_error()), 1;
+        for (int64_t i = 0; i < nz * hw; i++) {
+            const double v = rd[i];
+            sa += v, qa += v * v;
+            if (v > 0) sf += v, qf += v * v, nfg++;
+        }
+    }
+    const int fg = nfg > 1000;
+    const double nn = fg ? (double)nfg : (double)(d * hw), mu = (fg ? sf : sa) / nn, sd = fmax(sqrt(fmax((fg ? qf : qa) / nn - mu * mu, 0)), 1e-6);
+    const int64_t dp = d > T ? d : T, hp = h > T ? h : T, wp = w > T ? w : T, OH = 2 * hp, OW = 2 * wp;   /* (smaller: reflect-padded) */
+    const int64_t od = 2 * d, oh = 2 * h, ow = 2 * w, sh[3] = {od / down, oh / down, ow / down};
+    float *hn = malloc((size_t)S2 * sizeof *hn);
+    for (int64_t i = 0; i < S2; i++) hn[i] = fmaxf((float)(0.5 - 0.5 * cos(2 * M_PI * (double)i / (double)(S2 - 1))), 1e-3f);
+    int nz, ny, nx;
+    int64_t *zs = starts(dp, T, T - ov, &nz), *ys = starts(hp, T, T - ov, &ny), *xs = starts(wp, T, T - ov, &nx);
+    float *W[3];   /* the weight sums along each axis */
+    const int64_t *st3[3] = {zs, ys, xs}, ext[3] = {2 * dp, OH, OW};
+    const int n3[3] = {nz, ny, nx};
+    for (int k = 0; k < 3; k++) {
+        W[k] = calloc((size_t)ext[k], sizeof *W[k]);
+        for (int i = 0; i < n3[k]; i++)
+            for (int64_t o = 0; o < S2; o++) W[k][2 * st3[k][i] + o] += hn[o];
+    }
+    if (mkdir(pos[1], 0755) && errno != EEXIST) return fprintf(stderr, "scrollsr: cannot make %s\n", pos[1]), 1;
+    char zp[1200];
+    snprintf(zp, sizeof zp, "%s/.zarray", pos[1]);
+    FILE *zf = fopen(zp, "w");
+    if (!zf) return fprintf(stderr, "scrollsr: cannot write %s\n", zp), 1;
+    fprintf(zf, "{\"zarr_format\": 2, \"shape\": [%lld, %lld, %lld], \"chunks\": [%d, %d, %d], \"dtype\": \"<f4\", \"compressor\": "
+                "{\"id\": \"zstd\", \"level\": 3}, \"fill_value\": 0.0, \"order\": \"C\", \"filters\": null, \"dimension_separator\": \".\"}\n",
+            (long long)sh[0], (long long)sh[1], (long long)sh[2], ZC, ZC, ZC);
+    fclose(zf);
+    float *in = malloc((size_t)(T * hp * wp) * sizeof *in), *F = calloc((size_t)(S2 * OH * OW), sizeof *F);
+    float *stg = malloc((size_t)(ZC * sh[1] * sh[2]) * sizeof *stg), *cb = malloc((size_t)ZC * ZC * ZC * sizeof *cb);
+    float *tin = nt_host_alloc((size_t)(T * T * T) * sizeof *tin), *tout = nt_host_alloc((size_t)(S2 * S2 * S2) * sizeof *tout);
+    double first = 0, run = 0, m1 = 0, m2 = 0;
+    int ntl = 0;
+    int64_t fb = 0, ns = 0, crow = 0;   /* F's first plane (2x output), staged planes, chunk rows written */
+    for (int iz = 0; iz < nz; iz++) {
+        const int64_t z0 = zs[iz], nr = d - z0 < T ? d - z0 : T;   /* (the input rows, z-scored, reflect-padded) */
+        if (nt_arr_read(a, (int64_t[]){box[0] + z0, box[1], box[2], nr, h, w}, NT_D_F32, rd)) return fprintf(stderr, "scrollsr: read: %s\n", nt_data_error()), 1;
+        for (int64_t z = 0; z < T; z++)
+            for (int64_t y = 0; y < hp; y++)
+                for (int64_t x = 0; x < wp; x++)
+                    in[(z * hp + y) * wp + x] = (rd[((reflect(z0 + z, d) - z0) * h + reflect(y, h)) * w + reflect(x, w)] - (float)mu) / (float)sd;
+        for (int iy = 0; iy < ny; iy++)
+            for (int ix = 0; ix < nx; ix++) {
+                const int64_t y0 = ys[iy], x0 = xs[ix];
+                for (int64_t z = 0; z < T; z++)
+                    for (int64_t y = 0; y < T; y++) memcpy(tin + (z * T + y) * T, in + (z * hp + y0 + y) * wp + x0, (size_t)T * sizeof *tin);
+                const double ts = now();
+                nt_step_begin();
+                NP.k = 0;
+                nt_out(net_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, tin), 0), tout);
+                nt_step_end();
+                if (!ntl) {
+                    first = now() - ts;
+                    if (net_pt()) return 1;   /* (the parameters exist now: the checkpoint's values, and the tile again) */
+                    nt_step_begin();
+                    NP.k = 0;
+                    nt_out(net_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, tin), 0), tout);
+                    nt_step_end();
+                } else run += now() - ts;
+                ntl++;
+                for (int64_t z = 0; z < S2; z++)
+                    for (int64_t y = 0; y < S2; y++) {
+                        const float hzy = hn[z] * hn[y];
+                        float *o = F + ((2 * z0 - fb + z) * OH + 2 * y0 + y) * OW + 2 * x0;
+                        const float *p = tout + (z * S2 + y) * S2;
+                        for (int64_t x = 0; x < S2; x++) o[x] += p[x] * hzy * hn[x];
+                    }
+            }
+        /* the planes no later row reaches: divided by the weight sums, counted, pooled, staged and written by chunk rows */
+        const int64_t fe = iz + 1 < nz ? 2 * zs[iz + 1] : 2 * dp;
+        for (int64_t p = fb; p < fe && p < od; p++) {
+            float *f = F + (p - fb) * OH * OW;
+            for (int64_t y = 0; y < oh; y++)
+                for (int64_t x = 0; x < ow; x++) {
+                    const float r = f[y * OW + x] / fmaxf(W[0][p] * W[1][y] * W[2][x], 1e-6f);
+                    f[y * OW + x] = r, m1 += r, m2 += (double)r * r;
+                }
+            if (down == 2 && p % 2 == 0) continue;
+            float *s = stg + ns * sh[1] * sh[2];
+            for (int64_t y = 0; y < sh[1]; y++)
+                for (int64_t x = 0; x < sh[2]; x++)
+                    if (down == 1) s[y * sh[2] + x] = f[y * OW + x];
+                    else {
+                        const float *g = f - OH * OW;   /* (the plane pair p - 1, p) */
+                        const int64_t i = 2 * y * OW + 2 * x;
+                        s[y * sh[2] + x] = (g[i] + g[i + 1] + g[i + OW] + g[i + OW + 1] + f[i] + f[i + 1] + f[i + OW] + f[i + OW + 1]) * 0.125f;
+                    }
+            if (++ns == ZC) {
+                if (write_row(pos[1], crow++, stg, ns, sh, cb)) return fprintf(stderr, "scrollsr: cannot write %s\n", pos[1]), 1;
+                ns = 0;
+            }
+        }
+        const int64_t keep = fb + S2 - fe;   /* (planes of F the next row adds to) */
+        if (keep > 0) memmove(F, F + (fe - fb) * OH * OW, (size_t)(keep * OH * OW) * sizeof *F);
+        memset(F + (keep > 0 ? keep : 0) * OH * OW, 0, (size_t)((S2 - (keep > 0 ? keep : 0)) * OH * OW) * sizeof *F);
+        fb = fe;
+    }
+    if (ns && write_row(pos[1], crow++, stg, ns, sh, cb)) return fprintf(stderr, "scrollsr: cannot write %s\n", pos[1]), 1;
+    nt_arr_close(a);
+    /* the z-score of the 2x output and the input's scale, chunk by chunk (SSR_CMP: the difference to another upscale) */
+    const double no = (double)(od * oh * ow), om = m1 / no, osd = fmax(sqrt(fmax(m2 / no - om * om, 0)), 1e-6);
+    const char *cmp = getenv("SSR_CMP");
+    nt_arr *c = cmp && *cmp ? nt_arr_open(cmp) : nullptr;
+    int64_t cs[3] = {0};
+    if (c) nt_arr_shape(c, cs);
+    if (cmp && *cmp && (!c || cs[0] != sh[0] || cs[1] != sh[1] || cs[2] != sh[2])) fprintf(stderr, "scrollsr: SSR_CMP %s: not an upscale of this box\n", cmp), c = nullptr;
+    double e = 0, e2 = 0, rs1 = 0, rs2 = 0;
+    for (int64_t cz = 0; cz * ZC < sh[0]; cz++)
+        for (int64_t cy = 0; cy * ZC < sh[1]; cy++)
+            for (int64_t cx = 0; cx * ZC < sh[2]; cx++) {
+                if (chunk_io(pos[1], cz, cy, cx, cb, 0, 4)) return fprintf(stderr, "scrollsr: cannot read back %s\n", pos[1]), 1;
+                for (int64_t i = 0; i < ZC * ZC * ZC; i++) {
+                    cb[i] = (float)((cb[i] - om) / osd * sd + mu);
+                    if (u8) cb[i] = nearbyintf(fminf(fmaxf(cb[i], 0), 255)), ((uint8_t *)cb)[i] = (uint8_t)cb[i];   /* (in place: byte i <= float i) */
+                }
+                if (chunk_io(pos[1], cz, cy, cx, cb, 1, u8 ? 1 : 4)) return fprintf(stderr, "scrollsr: cannot write %s\n", pos[1]), 1;
+                if (u8)
+                    for (int64_t i = ZC * ZC * ZC - 1; i >= 0; i--) cb[i] = ((uint8_t *)cb)[i];   /* (back to floats for SSR_CMP) */
+                if (!c) continue;
+                const int64_t n0 = sh[0] - cz * ZC < ZC ? sh[0] - cz * ZC : ZC, n1 = sh[1] - cy * ZC < ZC ? sh[1] - cy * ZC : ZC, n2 = sh[2] - cx * ZC < ZC ? sh[2] - cx * ZC : ZC;
+                if (nt_arr_read(c, (int64_t[]){cz * ZC, cy * ZC, cx * ZC, n0, n1, n2}, NT_D_F32, rd)) { c = nullptr; continue; }
+                for (int64_t i = 0; i < n0; i++)
+                    for (int64_t j = 0; j < n1; j++)
+                        for (int64_t k = 0; k < n2; k++) {
+                            const double r = rd[(i * n1 + j) * n2 + k], dd = fabs((double)cb[(i * ZC + j) * ZC + k] - r);
+                            e = fmax(e, dd), e2 += dd * dd, rs1 += r, rs2 += r * r;
+                        }
+            }
+    if (u8) {   /* (the array's type: u8 since the second pass) */
+        if (!(zf = fopen(zp, "w"))) return fprintf(stderr, "scrollsr: cannot write %s\n", zp), 1;
+        fprintf(zf, "{\"zarr_format\": 2, \"shape\": [%lld, %lld, %lld], \"chunks\": [%d, %d, %d], \"dtype\": \"|u1\", \"compressor\": "
+                    "{\"id\": \"zstd\", \"level\": 3}, \"fill_value\": 0, \"order\": \"C\", \"filters\": null, \"dimension_separator\": \".\"}\n",
+                (long long)sh[0], (long long)sh[1], (long long)sh[2], ZC, ZC, ZC);
+        fclose(zf);
+    }
+    if (c) {
+        const double n = (double)(sh[0] * sh[1] * sh[2]), rm = rs1 / n, rsd = sqrt(fmax(rs2 / n - rm * rm, 0));
+        printf("scrollsr upscale against %s: max %.3g rms %.3g (of its std %.4g)\n", cmp, e / rsd, sqrt(e2 / n) / rsd, rsd);
+        nt_arr_close(c);
+    }
+    printf("scrollsr upscale %lldx%lldx%lld -> %lldx%lldx%lld%s: %d tiles of %lld^3 (overlap %lld), first %.2f s (compile), then %.2f ms a "
+           "tile; %.2f s in all (mu %.4g sd %.4g)\n", (long long)d, (long long)h, (long long)w, (long long)sh[0], (long long)sh[1],
+           (long long)sh[2], down == 2 ? " (2x, mean-pooled back)" : "", ntl, (long long)T, (long long)ov, first, ntl > 1 ? run / (ntl - 1) * 1e3 : 0.0, now() - t0, mu, sd);
+    free(rd), free(in), free(F), free(stg), free(cb), free(hn), free(zs), free(ys), free(xs), free(W[0]), free(W[1]), free(W[2]);
+    nt_free_all();
+    return 0;
+}
+static int ssr_main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "upscale")) return ssr_cfg(), ssr_upscale(argc, argv);
+    return -1;
+}
