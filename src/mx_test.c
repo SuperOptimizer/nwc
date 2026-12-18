@@ -358,7 +358,8 @@ NWC_TEST_F(prec_mixed, NWC_T_QUICK);
 /* the weight gradient on the block-scaled mma (NWC_ACT=mx4 / fp8, graph.c wg_mx): its operands rounded along x (g stochastically under
    NWC_ACT_SR), on the GPU against the reference's emulation (NWC_WG_MX=1); and the rounding's own error against f32. A conv of
    Ci -> Co (multiples of 32) at N x D x H x W, W not a multiple of 64 (a pair half past the row); gn: its input silu(gn(x)),
-   an expression of a stored tensor the rounding evaluates (the GPU's float against the reference's double: 1e-2) */
+   an expression of a stored tensor the rounding evaluates (the GPU's float against the reference's double: 1e-2); conv: its input a
+   1^3 conv's output, stored by it, and the GPU against itself with the prep's scalar loads (NWC_WGQ_VEC=0), bit for bit */
 static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H, int W, int gn)
 {
     const int64_t xs[5] = {N, Ci, D, H, W}, ws[5] = {Co, Ci, 3, 3, 3}, ys[5] = {N, Co, D, H, W}, nw = Co * Ci * 27;
@@ -374,19 +375,25 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
         o[c] = malloc(sizeof(float) * (size_t)nw);
         if (c < 2) setenv("NWC_ACT", fmt, 1), setenv("NWC_WG_MXPAD", "1", 1);
         if (c == 0) setenv("NWC_WG_MX", "1", 1);
-        if (c == 1) setenv("NWC_GEMM", "bf16", 1);
-        nwc_set_backend(c == 1 ? BK_GPU : BK_REF);
+        if (c == 1 || (c == 0 && gn == 2)) setenv("NWC_GEMM", "bf16", 1);
+        if (c == 0 && gn == 2) setenv("NWC_WGQ_VEC", "0", 1);   /* (conv: the GPU against itself with the prep's scalar loads, bit for bit) */
+        nwc_set_backend(c == 1 || (c == 0 && gn == 2) ? BK_GPU : BK_REF);
         nt W1 = nt_param("w", 5, ws);
         nt_param_set(W1, w);
         nt_step_begin();
         nt X = nt_input(NT_F32, 5, xs, x), U = nt_input(NT_F32, 5, ys, r);
-        if (gn) X = nt_silu(nt_group_norm(X, 4, nullptr, nullptr, 1e-5));
+        if (gn == 1) X = nt_silu(nt_group_norm(X, 4, nullptr, nullptr, 1e-5));
+        if (gn == 2) {   /* (x a conv's output, stored e4m3 / e2m1 by its epilogue: the prep's vector load of it) */
+            nt W0 = nt_param("w0", 5, (int64_t[]){Ci, Ci, 1, 1, 1});
+            nt_init_uniform(W0, -0.3, 0.3, 5);
+            X = nt_conv(X, W0, nullptr, (int[]){0, 0, 0}, nullptr, 1);
+        }
         nt y = nt_conv(X, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1), g;
         nt_grad(nt_sum_all(nt_mul(y, U)), 1, (nt[]){W1}, &g);
         nt_out(g, o[c]);
         nt_step_end();
         nt_free_all();
-        unsetenv("NWC_WG_MX"), unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_WG_MXPAD");
+        unsetenv("NWC_WG_MX"), unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_WG_MXPAD"), unsetenv("NWC_WGQ_VEC");
     }
     unsetenv("NWC_ACT_SR");
     nwc_set_backend(BK_CPU);
@@ -398,8 +405,8 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
     }
     /* (the emulation 3-5e-2 from f32 at fp8, 1-2e-1 at mx4; bf16 operands, the wgrad not on the block-scaled mma, about 4e-3:
        65fdf56 read the conv geometry as int64, every wgrad ran bf16 and this passed against itself) */
-    const int ok = e1 <= (gn ? 1e-2 : 1e-4) * mx && e2 <= 0.3 * mx && e2 > 1e-2 * mx;
-    printf("  wgrad %s%s%s %dx%d %dx%dx%dx%d: gpu against the emulation %.1e, the emulation against f32 %.1e%s\n", fmt, sr ? "+sr" : "", gn ? " gn" : "", Ci, Co,
+    const int ok = e1 <= (gn == 2 ? 0 : gn ? 1e-2 : 1e-4) * mx && e2 <= 0.3 * mx && e2 > 1e-2 * mx;
+    printf("  wgrad %s%s%s %dx%d %dx%dx%dx%d: gpu against the emulation %.1e, the emulation against f32 %.1e%s\n", fmt, sr ? "+sr" : "", gn == 2 ? " conv" : gn ? " gn" : "", Ci, Co,
            N, D, H, W, e1 / mx, e2 / mx, ok ? "" : " FAIL");
     for (int c = 0; c < 3; c++) free(o[c]);
     free(x), free(w), free(r);
@@ -420,6 +427,7 @@ static int test_wg_mx(void)
         bad |= wg_case(fmt, 1, 1, 32, 64, 9, 3, 128, 1);
         bad |= wg_case(fmt, 1, 1, 16, 48, 5, 4, 64, 1);   /* (other counts: padded to 32) */
         bad |= wg_case(fmt, 0, 1, 65, 24, 4, 5, 40, 0);
+        bad |= wg_case(fmt, 1, 1, 64, 32, 5, 4, 70, 2);
     }
     return bad;
 }

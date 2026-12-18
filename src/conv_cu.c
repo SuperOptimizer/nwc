@@ -3471,16 +3471,18 @@ int64_t nwc_conv_wgq_bytes(const kern *k)
     plan(k, &c);
     return wgq_xoff(&c) + 3 * wq_ku(&c) * c.Cip * (32 + wq_sb(&c));
 }
-/* the prep's operand (x: ga at v0..v4, else g: gbx at v5..v9) a plain load of a channels-last e2m1 slot whose 32-channel
-   blocks are 16 aligned bytes (index c + 32-aligned base, the block's scale one byte): the load node, else -1. Such an operand is
-   read a position a thread, a uint4 and a scale byte decoded to its 32 channels, not a byte and a scale byte per value */
+/* the prep's operand (x: ga at v0..v4, else g: gbx at v5..v9) a plain load of a channels-last e2m1 or e4m3 slot whose
+   32-channel blocks are 16 or 32 aligned bytes (index c + 32-aligned base, the block's scale one byte): the load node, else -1. Such
+   an operand is read a position a thread, one or two uint4 and a scale byte decoded to its 32 channels, not a byte and a scale byte
+   per value (the same values). NWC_WGQ_VEC=0: never; 4: e2m1 only */
 static int wq_fast(const jprog *p, const kern *k, int x)
 {
     const char *e = getenv("NWC_WGQ_VEC");
     if (e && !strcmp(e, "0")) return -1;
     const int r = x ? k->ga : k->gbx;
     const xn *l = &k->p.x[r];
-    if (l->k != X_LOAD || (int)p->slot[l->a].dt != ST_MX4 || nwc_slot_bw(&p->slot[l->a]) != 32) return -1;
+    const int dt = (int)p->slot[l->a].dt;
+    if (l->k != X_LOAD || (dt != ST_MX4 && !(dt == ST_MX8 && !(e && !strcmp(e, "4")))) || nwc_slot_bw(&p->slot[l->a]) != 32) return -1;
     const int vn = x ? 0 : 5, vc = vn + 1;
     static const int64_t pts[3][4] = {{0, 0, 0, 0}, {0, 1, 2, 3}, {0, 2, 1, 5}};
     for (int t = 0; t < 3; t++) {
@@ -3506,11 +3508,20 @@ static void wq_vload(sbuf *b, const jprog *p, const kern *k, int x, const char *
     sb(b, "%*s    int64_t base;\n", ind, "");
     value(b, k, k->p.x[r].b, "base", ind + 4);
     sb(b, "%*s    float *const d = fs + (%d + %s) * 33;\n", ind, "", s0, i);
-    sb(b, "%*s    if (ok) {\n%*s        const uint4 w = *(const uint4 *)(b%d + (base >> 1));\n", ind, "", ind, "", s);
-    sb(b, "%*s        const float sc = nwc_mx_scale(b%d[%lldll + (base >> 5)]);\n", ind, "", s, (long long)nwc_slot_so(&p->slot[s]));
     static const char *const wc[4] = {"x", "y", "z", "w"};
-    for (int q = 0; q < 4; q++)
-        for (int h = 0; h < 8; h++) sb(b, "%*s        d[%d] = nwc_e2m1_dec(w.%s >> %d & 15u) * sc;\n", ind, "", 8 * q + h, wc[q], 4 * h);
+    if ((int)p->slot[s].dt == ST_MX8) {   /* (e4m3: 32 bytes, two uint4) */
+        sb(b, "%*s    if (ok) {\n%*s        const uint4 w0 = *(const uint4 *)(b%d + base), w1 = *(const uint4 *)(b%d + base + 16);\n", ind, "", ind, "", s, s);
+        sb(b, "%*s        const float sc = nwc_mx_scale(b%d[%lldll + (base >> 5)]);\n", ind, "", s, (long long)nwc_slot_so(&p->slot[s]));
+        for (int u = 0; u < 2; u++)
+            for (int q = 0; q < 4; q++)
+                for (int h = 0; h < 4; h++)
+                    sb(b, "%*s        d[%d] = nwc_dec_e4m3(w%d.%s >> %d & 255u) * sc;\n", ind, "", 16 * u + 4 * q + h, u, wc[q], 8 * h);
+    } else {
+        sb(b, "%*s    if (ok) {\n%*s        const uint4 w = *(const uint4 *)(b%d + (base >> 1));\n", ind, "", ind, "", s);
+        sb(b, "%*s        const float sc = nwc_mx_scale(b%d[%lldll + (base >> 5)]);\n", ind, "", s, (long long)nwc_slot_so(&p->slot[s]));
+        for (int q = 0; q < 4; q++)
+            for (int h = 0; h < 8; h++) sb(b, "%*s        d[%d] = nwc_e2m1_dec(w.%s >> %d & 15u) * sc;\n", ind, "", 8 * q + h, wc[q], 4 * h);
+    }
     sb(b, "%*s    } else\n%*s        for (int c = 0; c < 32; c++) d[c] = 0.f;\n%*s}\n", ind, "", ind, "", ind, "");
 }
 
