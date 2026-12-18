@@ -1145,12 +1145,15 @@ static int big_load(const kern *k, int e, int64_t *best, int depth)
 }
 /* a reduction whose largest operand lies along the innermost reduced axis (a row sum, a softmax over a contiguous last axis):
    a warp an output, its lanes reading consecutive elements, not a thread an output reading a row each (the threads of a warp
-   then a row apart); NWC_NO_WARPRED=1: not */
+   then a row apart); NWC_NO_WARPRED=1: not. Rows of NWC_WARPRED_MIN (32) or more */
 int nwc_cu_warpred(const kern *k)
 {
     static int off = -1;
     if (off < 0) off = getenv("NWC_NO_WARPRED") && strcmp(getenv("NWC_NO_WARPRED"), "0");
-    if (off || k->kind != K_MAP || k->redop == R_NONE || nwc_cu_blockred(k) || prod(k->red, 0, k->nred) < 64) return 0;
+    /* (rows of 32 or more: a ViT head's 48-wide q / k RMSNorm sum of squares, a thread a row, ran at ~100 GB/s; NWC_WARPRED_MIN=n) */
+    static int64_t mn = 0;
+    if (!mn) mn = getenv("NWC_WARPRED_MIN") && atoi(getenv("NWC_WARPRED_MIN")) > 0 ? atoi(getenv("NWC_WARPRED_MIN")) : 32;
+    if (off || k->kind != K_MAP || k->redop == R_NONE || nwc_cu_blockred(k) || prod(k->red, 0, k->nred) < mn) return 0;
     int64_t best = 0;
     const int l = big_load(k, k->root, &best, 0);
     int rv = -1, ov = -1;
