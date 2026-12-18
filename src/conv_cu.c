@@ -502,7 +502,6 @@ static void plan(const kern *k, dplan *c)
     }
     /* experiments: NWC_DCV="d0,d1,..,d8" a variant for every conv kernel that has none (ignored where it does not fit) */
     const char *ov = getenv("NWC_DCV");
-    if (!ov && c->wg && !c->wgq) ov = getenv("NWC_WG_DV");   /* (NWC_WG_DV: the same, the bf16 / f32 weight gradients only) */
     int any = 0;
     for (int i = 0; i < NWC_DV; i++) any |= dv[i];
     if (ov && k->kind == K_CONV && !any) {
