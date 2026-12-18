@@ -44,7 +44,7 @@ static void ssr_cfg(void)
 {
     if (SC.init) return;
     SC.init = 1;
-    const char *f = getenv("NET_PT");
+    const char *f = getenv("NET_PT") && *getenv("NET_PT") ? getenv("NET_PT") : getenv("SSR_INIT");   /* (SSR_INIT: train's init, its config too) */
     char *j = f && *f ? nt_pt_json(f, "config") : nullptr;
     if (f && *f && !j) fprintf(stderr, "scrollsr: %s has no config; defaults\n", f);
     SC.base = jval(j, "base_ch", getenv("SSR_BASE") ? atoi(getenv("SSR_BASE")) : 48);
