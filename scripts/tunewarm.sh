@@ -29,6 +29,7 @@ GPU=${TUNEWARM_GPU:-vast}
 # and build/tunewarm.txt brought back for tunepicks.sh here)
 if [ "$GPU" = vast ] && [ $dry = 0 ]; then
     cd "$here" || exit 1; mkdir -p build; t00=$(date +%s)
+    case " $NETS " in *" megaink "*|*" megaft "*) export RUN_SECRETS=hf ;; esac   # (their checkpoints: verditelabs/mega-ckpt)
     RUN_FETCH=build/tunewarm.txt sh scripts/gpurun.sh -g vast${TUNEWARM_VAST:+:$TUNEWARM_VAST} \
         env TUNEWARM_GPU=here sh scripts/tunewarm.sh $NETS || echo "tunewarm: the vast run failed"
     [ -s build/tunewarm.txt ] && sh scripts/tunepicks.sh -u build/tunewarm.txt
