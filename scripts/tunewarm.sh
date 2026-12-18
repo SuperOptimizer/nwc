@@ -91,7 +91,7 @@ for n in $NETS; do
         done
         printf 'syn\t%s\t%s\t-\t1\tprob\tbase:wsm2,scroll:frag-dls\n' "$D/vol.zarr" "$D/tgt.zarr" > "$D/items.tsv" && printf '* 88888\n' > "$D/q3.set"
         rm -rf "$D/out"
-        run megaft.train env -C "$D/src" MEGA_CTPRIOR=0 MEGA_BASE_SRC=base:dg NWC_STORE_BF16=100 NWC_MASTER_BF16=1 NWC_ADAMW8=1 NWC_CONV_FP8=1 NWC_PREC_SET="$D/q3.set" \
+        run megaft.train sh -c 'cd "$0" && exec env "$@"' "$D/src" MEGA_CTPRIOR=0 MEGA_BASE_SRC=base:dg NWC_STORE_BF16=100 NWC_MASTER_BF16=1 NWC_ADAMW8=1 NWC_CONV_FP8=1 NWC_PREC_SET="$D/q3.set" \
             "$D/src/build/mega" ft "$C" "$D/items.tsv" "$D/out" --side 192 --steps 3 --warmup 0 --seed 8
     elif [ "$n" = n2i ]; then   # (the kernels of recon's runs: a random model and scan give the same ones - a7da's n2ilint.sh)
         D=$here/build/tunewarm/n2i; mkdir -p "$D"
