@@ -473,7 +473,7 @@ localprep() {
 # pre-flight (scripts/precheck.sh's checks, -P: not): lint and the quick CPU suite on the built tree - a new warning failed 5 of
 # 16 gates' cpu jobs an hour in. Beside the hosts' preps, not before them (the pods' fetch and builds took 75 s that waited
 # for its 38 s, 2026-12-18): failed, it stops the run - every host's prep and job, its rented pods terminated (the TERM trap
-# below) - and the run fails naming it. The jobs' slots wait for it (WORK/preflight.ok) before their first job
+# below) - and the run fails naming it. The local hosts' slots wait for it (WORK/preflight.ok) before their first job
 preflight() {
     t2=$(date +%s)
     (cd "$WORK/src" && MCC=$MCC LINT_J=16 sh scripts/lint.sh) > "$WORK/lint.log" 2>&1; rc=$?
@@ -788,7 +788,9 @@ accrefs() {   # POD: the winding references on it, before its first acc job (REF
 }
 slot() {   # HOST MEM: jobs until the queue has none for the host
     h=$1 mem=$2 hk=$(echo "$1" | tr -c 'a-zA-Z0-9\n' _)
-    while [ ! -f "$WORK/preflight.ok" ]; do sleep 2; done   # (failed: the run is stopped meanwhile)
+    # (a local host's jobs wait for the pre-flight; a remote host's do not: the pre-flight waits for the local seed, which
+    # took 267 s on 2026-12-19 while the pods were ready at 40-121 s. A failed pre-flight still stops the run, its pods' jobs with it)
+    if [ "$(kind "$h")" = local ]; then while [ ! -f "$WORK/preflight.ok" ]; do sleep 2; done; fi
     while :; do
         [ -f "$WORK/lost-$hk" ] && break
         n=$(pop "$h" "$mem")

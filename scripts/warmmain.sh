@@ -42,7 +42,7 @@ fi
 if [ $busy = 1 ] || [ $((now - last)) -lt "$GAP" ]; then
     if [ -f $Wt ] && kill -0 "$(cat $Wt)" 2>/dev/null; then echo "warmmain: a waiter ($(cat $Wt)) will start the newest main"; exit 0; fi
     setsid nohup sh -c 'echo $$ > "$1"
-        while { read g s t < "$2" && kill -0 -"$g"; } 2>/dev/null || [ $(($(date +%s) - ${t:-0})) -lt "$3" ]; do sleep 60; done
+        while { read g s t _ < "$2" && kill -0 -"$g"; } 2>/dev/null || [ $(($(date +%s) - ${t:-0})) -lt "$3" ]; do sleep 60; done
         rm -f "$1"; cd "$4" && git fetch -q && git checkout -q origin/main && exec sh scripts/warmmain.sh "$5"' \
         sh $Wt $P "$GAP" "$here" "$MCC" < /dev/null > /tmp/nwc-warmmain.waiter.log 2>&1 &
     echo "warmmain: $sha queued: the newest main starts when the running one ends and ${GAP} s have passed since the last start"
