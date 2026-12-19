@@ -30,14 +30,16 @@ GPU=${TUNEWARM_GPU:-vast}
 if [ "$GPU" = vast ] && [ $dry = 0 ]; then
     cd "$here" || exit 1; mkdir -p build; t00=$(date +%s)
     case " $NETS " in *" megaink "*|*" megaft "*) export RUN_SECRETS=hf ;; esac   # (their checkpoints: verditelabs/mega-ckpt)
-    rm -f build/tunewarm.txt   # (an earlier run's: not taken for this one's)
-    RUN_FETCH=build/tunewarm.txt sh scripts/gpurun.sh -g vast${TUNEWARM_VAST:+:$TUNEWARM_VAST} \
+    rm -f build/tunewarm.txt build/tunewarm.txt.bad build/tunewarm/smoke.mega2.txt   # (an earlier run's: not taken for this one's)
+    RUN_FETCH="build/tunewarm.txt build/tunewarm.txt.bad build/tunewarm/smoke.mega2.txt" sh scripts/gpurun.sh -g vast${TUNEWARM_VAST:+:$TUNEWARM_VAST} \
         env TUNEWARM_GPU=here sh scripts/tunewarm.sh $NETS || echo "tunewarm: the vast run failed"
     if [ -s build/tunewarm.txt ]; then
         sh scripts/tunepicks.sh -u build/tunewarm.txt
         echo "tunewarm: $(($(date +%s) - t00)) s (vast); commit src/tune_picks.inc"; exit 0
     fi
-    echo "tunewarm: $(($(date +%s) - t00)) s (vast); no picks came back (the run or its smoke failed): src/tune_picks.inc unchanged"; exit 1
+    echo "tunewarm: $(($(date +%s) - t00)) s (vast); no picks came back (the run or its smoke failed): src/tune_picks.inc unchanged"
+    [ -s build/tunewarm.txt.bad ] && echo "tunewarm: the failed smoke's picks in build/tunewarm.txt.bad, its output in build/tunewarm/smoke.mega2.txt"
+    exit 1
 fi
 WARM=${TUNEWARM_CACHE:-/data/nwc-warm} CKPT=${WINDING_CKPT:-/data/hfmodels/winding_surface_model/atlas.pt}
 if [ "$GPU" = here ]; then   # (on the instance: its cache, and the public atlas checkpoint from HF)
@@ -124,7 +126,9 @@ if [ "$GPU" = here ] && [ -s "$O" ] && [ -z "${TUNEWARM_NOSMOKE:-}" ]; then
     mv build/tune_picks.inc.was src/tune_picks.inc
     if [ $r != 0 ]; then
         echo "tunewarm: SMOKE FAILED (rc $r): mega2 train 3 256 with the new picks; picks kept in $O.bad, not brought back"
-        tail -5 "$LOG/smoke.mega2.txt" "$LOG/smoke.build.txt" 2> /dev/null | cut -c1-300
+        for f in "$LOG/smoke.build.txt" "$LOG/smoke.mega2.txt"; do
+            [ -f "$f" ] && grep -E "nwc|mcuda|error|rror:" "$f" | tail -6 | sed "s|^|tunewarm smoke $(basename "$f"): |" | cut -c1-300
+        done
         mv "$O" "$O.bad"
     else
         echo "tunewarm: smoke mega2 train 3 256 with the new picks: ran ($(($(date +%s) - t0)) s, $(grep -h 'ms in kernels\|step_ms' "$LOG/smoke.mega2.txt" | tail -1 | cut -c1-120))"
