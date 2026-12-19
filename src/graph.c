@@ -822,9 +822,103 @@ static nt drop_axes(nt t, unsigned axes)
         if (!(axes >> i & 1)) s[r++] = t->shape[i];
     return nt_reshape(t, r, s);
 }
+/* a sum over a concatenation's axis, a sum of each piece's: the elementwise expression it sums read through slices, each piece's
+   pad conditions then constant (a select chain of every piece a value, evaluated for each, before). mega2 at P1024: its
+   GroupNorm statistics, their gradient's sums and the affine's over the 16 z-slabs of a level - 5 reductions, 388 ms a step at
+   19 - 68x their floor (job 1340, RTX PRO 6000); now 498 -> 169 ms in those sums, the step 12099 -> 11869 ms (job 1344, one pod). The concatenation found below the summand through elementwise, movement and
+   quantising nodes (an add of 4 or more zero pads along one axis); the summed axis its axis (extent D, the planes after it P
+   elements) or a flattened tail holding it (GroupNorm's [N][G][M]: viewed [..][M / (D P)][D][P]). Any cut gives the same sum:
+   a mismatch costs kernels, not values. NWC_CAT_SUM=0: one sum */
+static nt reduce(nwc_op op, nt x, unsigned axes, int keepdim);
+static _Thread_local nt_node *cat_vis[512];
+static int cat_find(nt_node *t, int d, int *seen, int64_t *cut, int *np, int64_t *D, int64_t *P)
+{
+    if (d > 24 || *seen >= 512 || t->op == OP_INPUT || t->op == OP_PARAM || t->op == OP_CONST || t->xbuf) return 0;
+    for (int i = 0; i < *seen; i++)
+        if (cat_vis[i] == t) return 0;
+    cat_vis[(*seen)++] = t;
+    if (t->op == OP_ADD && t->in[0]->op != OP_PAD && t->in[1]->op == OP_PAD) {   /* (nt_concat: ((p0 + p1) + p2) + ...) */
+        nt_node *pc[64];
+        int n = 0, ax = -1, ok = 1;
+        nt_node *a = t;
+        while (a->op == OP_ADD && a->in[1]->op == OP_PAD && n < 63) pc[n++] = a->in[1], a = a->in[0];
+        if (a->op == OP_PAD) pc[n++] = a;
+        else ok = 0;
+        for (int i = 0; i < n && ok; i++)
+            for (int k = 0; k < t->rank && ok; k++)
+                if (pc[i]->a[k] || pc[i]->b[k]) ok = ax < 0 || ax == k, ax = k;
+        if (ok && ax >= 0 && n >= 4 && n < 64) {
+            int64_t c[64];
+            for (int i = 0; i < n; i++) c[i] = pc[i]->a[ax];
+            for (int i = 1; i < n; i++)   /* (by offset) */
+                for (int j = i; j > 0 && c[j] < c[j - 1]; j--) { const int64_t u = c[j]; c[j] = c[j - 1], c[j - 1] = u; }
+            int64_t pl = 1;
+            for (int k = ax + 1; k < t->rank; k++) pl *= t->shape[k];
+            for (int i = 0; i < n; i++) cut[i] = c[i];
+            cut[n] = t->shape[ax], *np = n, *D = t->shape[ax], *P = pl;
+            return 1;
+        }
+    }
+    const int pass = (t->op >= OP_NEG && t->op <= OP_WHERE) || t->op == OP_RESHAPE || t->op == OP_EXPAND || t->op == OP_SLICE;
+    if (!pass) return 0;
+    for (int i = 0; i < t->nin; i++)
+        if (cat_find(t->in[i], d + 1, seen, cut, np, D, P)) return 1;
+    return 0;
+}
+static _Thread_local int cat_in;   /* (a piece's sum: not split again) */
+static nt cat_sum(nt x, unsigned axes, int keepdim)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_CAT_SUM") && !strcmp(getenv("NWC_CAT_SUM"), "0"));
+    if (!on || cat_in || nwc_numel(x) < (1ll << 24)) return nullptr;
+    int64_t cut[65], D = 0, P = 0;
+    int np = 0, seen = 0;
+    const int fnd = cat_find(x, 0, &seen, cut, &np, &D, &P);
+    if (!fnd) return nullptr;
+    /* the axis: its extent D with P after it, or the last, a multiple of D P (a flattened tail) */
+    int a = -1, flat = 0;
+    for (int k = 0; k < x->rank && a < 0; k++) {
+        if (!(axes >> k & 1)) continue;
+        int64_t in = 1;
+        for (int j = k + 1; j < x->rank; j++) in *= x->shape[j];
+        if (x->shape[k] == D && in == P) a = k;
+        else if (k == x->rank - 1 && x->shape[k] % (D * P) == 0 && x->rank + 2 <= NT_MAXDIM) a = k, flat = 1;
+    }
+    if (a < 0) return nullptr;
+    nt v = x;
+    unsigned ax = axes;
+    int za = a;
+    if (flat) {   /* [..][M] -> [..][M / (D P)][D][P] */
+        int64_t s[NT_MAXDIM];
+        for (int k = 0; k < x->rank - 1; k++) s[k] = x->shape[k];
+        s[a] = x->shape[a] / (D * P), s[a + 1] = D, s[a + 2] = P;
+        v = nt_reshape(x, x->rank + 2, s);
+        ax = axes | 1u << (a + 1) | 1u << (a + 2), za = a + 1;
+    }
+    cat_in = 1;
+    nt r = nullptr;
+    for (int i = 0; i < np; i++) {
+        int64_t st[NT_MAXDIM] = {0}, sp[NT_MAXDIM];
+        for (int k = 0; k < v->rank; k++) sp[k] = v->shape[k];
+        st[za] = cut[i], sp[za] = cut[i + 1];
+        nt q = reduce(OP_SUM, nt_slice(v, st, sp), ax, 1);
+        r = r ? nt_add(r, q) : q;
+    }
+    cat_in = 0;
+    if (flat) {
+        int64_t s[NT_MAXDIM];
+        for (int k = 0; k < x->rank; k++) s[k] = axes >> k & 1 ? 1 : x->shape[k];
+        r = nt_reshape(r, x->rank, s);
+    }
+    return keepdim ? r : drop_axes(r, axes);
+}
 static nt reduce(nwc_op op, nt x, unsigned axes, int keepdim)
 {
     if (x->rank < 32) axes &= (1u << x->rank) - 1;
+    if (op == OP_SUM && axes && x->dt != NT_U8) {
+        nt c = cat_sum(x, axes, keepdim);
+        if (c) return c;
+    }
     int64_t s[NT_MAXDIM];
     for (int i = 0; i < x->rank; i++) s[i] = axes >> i & 1 ? 1 : x->shape[i];
     nt_node *t = x;
