@@ -8,6 +8,8 @@
 # 0). With /root/.hf_hdr (coord -S hf): OUT as inkqual/TAG.tar uploaded to the private dataset verditelabs/mega-data.
 # INKQUAL_TTA="PROFILE=N ...": inksdk --tta N for those profiles (dihedral test-time augmentation; default 1). INKQUAL_MAP=
 # "PROFILE=A,B ...": surfrender --map A B for those (an intensity domain). OUT/<sheet>/surface.png: the CT on the surface.
+# INKQUAL_CHARTS="NAME ..." with INKQUAL_CHARTS_URL (a private HF folder, /root/.hf_hdr): each profile also on those charts of
+# each sheet (URL/<sheet>/NAME.uv.f32.zst, surfrender --uv), outputs suffixed -NAME (gambiarra: the grid only).
 #   sh scripts/inkqual.sh bench "ink_9um@reader-v3 hecate@9.6um" "000001"
 # Defaults: PHerc1756p 20261205132653 (volcomp, 8.139 um) and qual's sandwich-v5 segments.
 set -u
@@ -53,21 +55,33 @@ for s in $SHEETS; do
     if seg "$n"; then side="--toward $W/seg/$n"; elif seg "$p"; then side="--toward $W/seg/$p --away"; else side=""; fi
     o=$OUT/$s r=$W/r-$s
     mkdir -p "$o" "$r"
+    for arm in grid ${INKQUAL_CHARTS:-}; do
+    # an arm: the mesh's own grid, or a chart (NAME.uv.f32 of $INKQUAL_CHARTS_URL/<sheet>/NAME.uv.f32.zst: surfrender --uv)
+    asfx= uvo=
+    if [ "$arm" != grid ]; then
+        asfx=-$arm uvo="--uv $W/charts/$s/$arm.uv.f32"
+        if [ ! -s "$W/charts/$s/$arm.uv.f32" ]; then
+            mkdir -p "$W/charts/$s"
+            curl -sfL -H @/root/.hf_hdr -o "$W/charts/$s/$arm.uv.f32.zst" "$INKQUAL_CHARTS_URL/$s/$arm.uv.f32.zst" && zstd -q -d -f --rm "$W/charts/$s/$arm.uv.f32.zst" ||
+                { echo "inkqual: no chart $arm for $s"; continue; }
+        fi
+    fi
     cur=
     for m in $PROFS; do
-        # the surface volume at the model's scale: 1 voxel a pixel (8 - 9.6 um models), or gambiarra's 4.8 um (65 layers)
-        case $m in gambiarra@*) want="--res $(awk -v u=${INKQUAL_UM:-8.139} 'BEGIN { printf "%.5f", 4.8 / u }') --half 32" sfx=-4.8um ;; *) want="" sfx= ;; esac
+        # the surface volume at the model's scale: 1 voxel a pixel (8 - 9.6 um models), or gambiarra's 4.8 um (65 layers; the grid only)
+        case $m in gambiarra@*) [ "$arm" = grid ] || continue; want="--res $(awk -v u=${INKQUAL_UM:-8.139} 'BEGIN { printf "%.5f", 4.8 / u }') --half 32" sfx=-4.8um ;; *) want="" sfx= ;; esac
         mp=$(echo " ${INKQUAL_MAP:-} " | sed -n "s/.* $m=\([-0-9.]*\),\([-0-9.]*\) .*/\1 \2/p")
         [ -n "$mp" ] && want="$want --map $mp" sfx="$sfx-map"
+        sfx=$asfx$sfx
         if [ "$cur" != "x$want" ]; then
-            line=$("$B/surfrender" render "$W/vol" "$W/seg/$s" "$r" $want $side --threads "$(nproc)" | tee /dev/stderr | grep '^surfrender: [0-9]')
+            line=$("$B/surfrender" render "$W/vol" "$W/seg/$s" "$r" $want $uvo $side --threads "$(nproc)" | tee /dev/stderr | grep '^surfrender: [0-9]')
             set -- $line
             D=$2 H=$3 Wd=$4 cur="x$want"
             zs=$(echo "$line" | sed 's/.*px, \([0-9.]*\) of them.*/\1/')
             cp "$r/mask.u8" "$o/mask$sfx.u8" && zstd -q -f --rm "$o/mask$sfx.u8"
             cp "$r/surface.png" "$o/surface$sfx.png"
         fi
-        mn=$(echo "$m" | tr '@' '-')
+        mn=$(echo "$m" | tr '@' '-')$asfx
         rm -f "$r"/forward.f32 "$r"/reverse.f32
         ts=$(date +%s)
         tta=$(echo " ${INKQUAL_TTA:-} " | sed -n "s/.* $m=\([0-9]*\) .*/\1/p")
@@ -76,8 +90,9 @@ for s in $SHEETS; do
         tiles=$(echo "$res" | sed -n 's/.*, \([0-9]*\) tiles in.*/\1/p')
         [ -f "$r/forward.f32" ] && "$B/surfrender" png "$r/forward.f32" "$r/mask.u8" "$H" "$Wd" "$o/$mn-fwd.png"
         [ -f "$r/reverse.f32" ] && [ "$m" = "${m#gambiarra@}" ] && [ "$m" = "${m#hecate@}" ] && "$B/surfrender" png "$r/reverse.f32" "$r/mask.u8" "$H" "$Wd" "$o/$mn-rev.png"
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$m" "$te" "${tiles:-?}" "$zs" "$D" "$H" "$Wd" >> "$OUT/log.tsv"
-        echo "inkqual: $s $m ${te} s"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$m$asfx" "$te" "${tiles:-?}" "$zs" "$D" "$H" "$Wd" >> "$OUT/log.tsv"
+        echo "inkqual: $s $m$asfx ${te} s"
+    done
     done
     rm -f "$r/vol.u8" "$r/mask.u8" "$r/forward.f32" "$r/reverse.f32" "$r/mean.f32" "$r/valid.u8"
     rmdir "$r" 2> /dev/null
