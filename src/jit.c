@@ -164,9 +164,11 @@ static struct {
     unsigned char *done;
     int nseq, capseq, seq0;   /* seq0: nseq when opened */
 } pool;
-static void pool_close(void)
+static void pool_close(const char *why)
 {
     if (!pool.n) return;
+    nwc_jit_log("pool close %s: %d of %d sent done", why, pool.nseq - pool.seq0, pool.nseq);
+    if (getenv("NWC_JIT_VERBOSE")) fprintf(stderr, "nwc precompile: the %d workers closed (%s)\n", pool.n, why);
     close(pool.wfd);
     if (pool.nseq == pool.seq0)   /* given nothing to do (the kernels were in the caches): not waited for to make their contexts */
         for (int i = 0; i < pool.n; i++) kill(pool.pid[i], SIGKILL);
@@ -213,9 +215,13 @@ static void pool_pump(int ms)
         for (ssize_t i = 0; i < r / (ssize_t)sizeof *b; i++)
             if (b[i] >= 0 && b[i] < pool.nseq) pool.done[b[i]] = 1;
     } else if (!dead && ms > 0)
-        for (int i = 0; i < pool.n && !dead; i++) dead = waitpid(pool.pid[i], nullptr, WNOHANG) != 0;
+        for (int i = 0; i < pool.n && !dead; i++) {
+            int st = 0;
+            const pid_t w = waitpid(pool.pid[i], &st, WNOHANG);
+            if (w) dead = 2, nwc_jit_log("pool worker %d: waitpid %d errno %d status %#x", (int)pool.pid[i], (int)w, w < 0 ? errno : 0, st);
+        }
     signal(SIGPIPE, sp);
-    if (dead) pool_close();
+    if (dead) pool_close(dead == 2 ? "a worker exited" : "the pipe failed");
 }
 static int pool_done(int s0, int s1)   /* whether seq s0 .. s1 - 1 are all done */
 {
@@ -473,7 +479,7 @@ static void *dev_copy(nt_node *p)
            16 GB card, its parameters short. Closed, then once more) */
         p->dbuf = nullptr;
         cudaGetLastError();
-        pool_close();
+        pool_close("a parameter's device memory");
     }
     if (!p->dbuf) ck(cudaMalloc(&p->dbuf, pbytes(p) ? pbytes(p) : 4), "parameter alloc");
     if (!(p->fresh & NWC_F_D)) {
@@ -2500,7 +2506,7 @@ static void build(jprog *p)
                     nwc_wall() - je2, je0 - jb0);
         for (int s = 0; s < np; s++) free(paths[s]);
         free(paths), free(srcs);
-        if (!pool.hold && !pool.own) pool_close();
+        if (!pool.hold && !pool.own) pool_close("built");
         p->kmod = malloc(sizeof *p->kmod * (size_t)p->nk);
         for (int i = 0; i < p->nk; i++) p->kmod[i] = mods[kpart[home[i]]];
         if (p->novq) {
@@ -2510,7 +2516,7 @@ static void build(jprog *p)
         free(mods), free(k0), free(kpart), free(home);
         if (p->arena_bytes && pool.n) {   /* (the workers' contexts take GPU memory - own SASS workers too, cold mednext ran out without this: closed when the arena needs it) */
             size_t fr = 0, tot = 0;
-            if (cudaMemGetInfo(&fr, &tot) || (double)fr < (double)p->arena_bytes + 5e8) pool_close();
+            if (cudaMemGetInfo(&fr, &tot) || (double)fr < (double)p->arena_bytes + 5e8) pool_close("the arena's device memory");
         }
         if (p->arena_bytes) arena_alloc(p);
     }
@@ -3822,7 +3828,7 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
         if (!alt) {
             if (verbose) fprintf(stderr, "nwc search: %.2f GFLOP, %d kernels: no other schedule\n", flops / 1e9, best->nk);
             build(best);
-            if (!pool.own) pool_close();
+            if (!pool.own) pool_close("searched");
             char tp[1400];
             if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%d\n", 0), nwc_cache_wclose(f, tp, path);
             if (spath && (f = nwc_cache_wopen(spath, tp, sizeof tp))) fprintf(f, "%d\n", 0), nwc_cache_wclose(f, tp, spath);
@@ -3906,7 +3912,7 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
     prog_drop(best);
     best = lower_build(nr, roots, kinds, targets, bk, key, h, win);
     pool.hold = 0;
-    if (!pool.own) pool_close();
+    if (!pool.own) pool_close("searched");
     if (verbose) fprintf(stderr, "nwc search: schedule %d of %d candidates, %.3f ms, %.1f s (tuned: %.1f s)\n", win, ncand, bt * 1e3, t1 - t0, wall() - t0);
     nwc_remark("search", 3, nullptr, -1, nullptr, "search", 0, "", "schedule search: schedule %d of %d built and timed, %.3f ms a step, %.1f s searching", win, ncand,
                bt * 1e3, t1 - t0);
