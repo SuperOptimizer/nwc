@@ -4989,6 +4989,10 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
                (mx_test sq_stored). NWC_SQ_W4=1: staged) */
             const int sw4 = getenv("NWC_SQ_W4") && strcmp(getenv("NWC_SQ_W4"), "0");   /* (read each time: mx_test sq_stored sets it) */
             const int f4off = getenv("NWC_MXF4") && !strcmp(getenv("NWC_MXF4"), "0");   /* (conv_cu.c plan's w4: e4m3 weights, NWC_MXF4=0, no kind::mxf4) */
+            /* (nor one read by convs on e2m1 weights, kind::mxf4: the student with e2m1 weights at P512 on an RTX PRO 6000 (job 1264):
+               staged mxf4q convs x8-23 their floor, all kernels 2092 ms a step; stored once (NWC_SQ=0) 1404, against 1677 for the
+               e4m3 weights. NWC_SQ_F4=1: staged) */
+            const int sf4 = getenv("NWC_SQ_F4") && strcmp(getenv("NWC_SQ_F4"), "0");
             int ok = 1, nu = 0, nb = 0, bud = 256;
             const nt_node *one = nullptr;
             ok &= (big_reads(t->in[0], nwc_numel(t), &one, &nb, &bud) && nb == 1) || cat_blocks(t);
@@ -4999,7 +5003,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
                     if (u->in[k] == t) {
                         nu++;
                         ok &= k == 0 && (u->op == OP_CONV || u->op == OP_CONV_BWD_DATA) && dconv_ok(&L, u) && !conv_strided(u) && !conv_fma(&L, u) &&
-                              u->a[5] != NWC_W_BF16 && (sw4 || t->a[0] != NT_FMT_MX4 || !(u->a[5] == NWC_W_E4M3 || f4off || !nwc_gpu_has(GPU_MXMMA)));
+                              u->a[5] != NWC_W_BF16 && (t->a[0] != NT_FMT_MX4 || ((u->a[5] == NWC_W_E4M3 || f4off || !nwc_gpu_has(GPU_MXMMA)) ? sw4 : sf4));
                     }
             }
             if (ok && nu == L.g.users[i]) L.sq[i] = 1, mat[i] = 0;
