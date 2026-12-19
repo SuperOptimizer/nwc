@@ -1,13 +1,14 @@
 /* surfrender: a surface volume from a tifxyz segment over a zarr scan (ink inference input for inksdk run --vol), and 8-bit PNGs
    of the maps. No flattening: the output grid is the mesh's own grid, upsampled to one pixel a voxel.
 
-     build/examples/surfrender render ZARR SEGDIR OUTDIR [--half N] [--res R] [--toward SEGDIR2 [--away]] [--threads N]
+     build/examples/surfrender render ZARR SEGDIR OUTDIR [--half N] [--res R] [--map A B] [--toward SEGDIR2 [--away]] [--threads N]
        SEGDIR: x.tif y.tif z.tif (float32, absolute L0 x y z, -1 = no vertex; strip TIFF, raw or deflate) and meta.json's scale
        (vertex spacing 1 / scale voxels: [0.25, 0.25] = every 4 voxels). Each output pixel is a point of the mesh, bilinear
        inside the cells whose 4 vertices exist; its normal the bilinear mix of the vertex normals (central differences, cross
        product of the column and row tangents). Layer k (0 .. 2N) samples the scan trilinearly at point + (k - N) * normal.
        --toward: the normals' sign chosen to point toward that segment's mesh (--away: away from it); otherwise as the cross
-       product gives it. --res R: R voxels a pixel and a layer (default 1; 4.8 um on an 8.139 um scan: 0.5898). Writes OUTDIR/vol.u8 [2N+1][H][W], OUTDIR/mask.u8 [H][W] (255 on the surface) and prints
+       product gives it. --res R: R voxels a pixel and a layer (default 1; 4.8 um on an 8.139 um scan: 0.5898).
+       --map A B: each sample v becomes A v + B, clamped to 1..255 (0, no scan, stays 0): a model's intensity domain. Writes OUTDIR/vol.u8 [2N+1][H][W], OUTDIR/mask.u8 [H][W] (255 on the surface) and prints
        "surfrender: D H W ..." with the share of surface pixels whose centre sample reads 0 (masked or outside the scan).
      build/examples/surfrender png MAP.f32 MASK.u8 H W OUT.png [--down F]
        a [H][W] map in [0, 1] as 8-bit grayscale (0 off the mask); --down F: block-averaged by F (a preview). */
@@ -178,7 +179,7 @@ typedef struct {
     nt_arr *a;
     int64_t half, H, W, D;
     double f;      /* mesh cells a pixel: res / step */
-    float sign, res;
+    float sign, res, ga, gb;   /* ga, gb: the intensity map v -> ga v + gb (clamped to 0..255; 0 stays 0) */
     uint8_t *vol, *mask;
     int64_t next, nband, surf, zero;
     pthread_mutex_t mu;
@@ -248,7 +249,7 @@ static void tile(job *J, int64_t i0, int64_t j0, int64_t th, int64_t tw, uint8_t
                 const uint8_t *c = crop + (iz * h + iy) * w + ix;
                 const float v = (1 - az) * ((1 - ay) * ((1 - ax) * c[0] + ax * c[1]) + ay * ((1 - ax) * c[w] + ax * c[w + 1])) +
                                 az * ((1 - ay) * ((1 - ax) * c[h * w] + ax * c[h * w + 1]) + ay * ((1 - ax) * c[h * w + w] + ax * c[h * w + w + 1]));
-                J->vol[k * HW + i * J->W + j] = (uint8_t)fminf(255.0f, v + 0.5f);
+                J->vol[k * HW + i * J->W + j] = v == 0 ? 0 : (uint8_t)fminf(255.0f, fmaxf(1.0f, J->ga * v + J->gb + 0.5f));
                 if (k == J->half && v == 0) (*zero)++;
             }
         }
@@ -297,12 +298,13 @@ static int render(int argc, char **argv)
     const char *zarr = argv[2], *seg = argv[3], *out = argv[4], *toward = nullptr;
     int64_t half = 16;
     int away = 0, threads = 0;
-    double res = 1;
+    double res = 1, ga = 1, gb = 0;
     for (int i = 5; i < argc; i++) {
         if (!strcmp(argv[i], "--half") && i + 1 < argc) half = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--toward") && i + 1 < argc) toward = argv[++i];
         else if (!strcmp(argv[i], "--away")) away = 1;
         else if (!strcmp(argv[i], "--res") && i + 1 < argc) res = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--map") && i + 2 < argc) ga = atof(argv[++i]), gb = atof(argv[++i]);
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) threads = atoi(argv[++i]);
         else { fprintf(stderr, "surfrender: unknown option %s\n", argv[i]); return 2; }
     }
@@ -320,7 +322,7 @@ static int render(int argc, char **argv)
     const int64_t S = (int64_t)llround(1.0 / meta_scale(seg));
     const double fc = res / (double)S;
     job J = {.m = &m, .a = a, .f = fc, .res = (float)res, .half = half, .H = (int64_t)floor((double)(m.h - 1) / fc + 1e-6) + 1,
-             .W = (int64_t)floor((double)(m.w - 1) / fc + 1e-6) + 1, .D = 2 * half + 1, .sign = sign};
+             .W = (int64_t)floor((double)(m.w - 1) / fc + 1e-6) + 1, .D = 2 * half + 1, .sign = sign, .ga = (float)ga, .gb = (float)gb};
     J.vol = calloc((size_t)(J.D * J.H * J.W), 1), J.mask = calloc((size_t)(J.H * J.W), 1);
     J.nband = ((J.H + TILE - 1) / TILE) * ((J.W + TILE - 1) / TILE);
     pthread_mutex_init(&J.mu, nullptr);
@@ -409,7 +411,7 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "render")) r = render(argc, argv);
     else if (argc >= 2 && !strcmp(argv[1], "png")) r = png(argc, argv);
     if (r == 2)
-        fprintf(stderr, "usage: surfrender render ZARR SEGDIR OUTDIR [--half N] [--res R] [--toward SEGDIR2 [--away]] [--threads N]\n"
+        fprintf(stderr, "usage: surfrender render ZARR SEGDIR OUTDIR [--half N] [--res R] [--map A B] [--toward SEGDIR2 [--away]] [--threads N]\n"
                         "       surfrender png MAP.f32 MASK.u8 H W OUT.png [--down F]\n");
     return r;
 }
