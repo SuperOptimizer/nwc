@@ -30,10 +30,14 @@ GPU=${TUNEWARM_GPU:-vast}
 if [ "$GPU" = vast ] && [ $dry = 0 ]; then
     cd "$here" || exit 1; mkdir -p build; t00=$(date +%s)
     case " $NETS " in *" megaink "*|*" megaft "*) export RUN_SECRETS=hf ;; esac   # (their checkpoints: verditelabs/mega-ckpt)
+    rm -f build/tunewarm.txt   # (an earlier run's: not taken for this one's)
     RUN_FETCH=build/tunewarm.txt sh scripts/gpurun.sh -g vast${TUNEWARM_VAST:+:$TUNEWARM_VAST} \
         env TUNEWARM_GPU=here sh scripts/tunewarm.sh $NETS || echo "tunewarm: the vast run failed"
-    [ -s build/tunewarm.txt ] && sh scripts/tunepicks.sh -u build/tunewarm.txt
-    echo "tunewarm: $(($(date +%s) - t00)) s (vast); commit src/tune_picks.inc"; exit 0
+    if [ -s build/tunewarm.txt ]; then
+        sh scripts/tunepicks.sh -u build/tunewarm.txt
+        echo "tunewarm: $(($(date +%s) - t00)) s (vast); commit src/tune_picks.inc"; exit 0
+    fi
+    echo "tunewarm: $(($(date +%s) - t00)) s (vast); no picks came back (the run or its smoke failed): src/tune_picks.inc unchanged"; exit 1
 fi
 WARM=${TUNEWARM_CACHE:-/data/nwc-warm} CKPT=${WINDING_CKPT:-/data/hfmodels/winding_surface_model/atlas.pt}
 if [ "$GPU" = here ]; then   # (on the instance: its cache, and the public atlas checkpoint from HF)
@@ -108,5 +112,23 @@ for n in $NETS; do
         run "$n.infer" build/examples/nets/$n infer 1
     fi
 done
+# The picks' smoke, on the instance: mega2 train 3 256 (Q3) built with them, shipped picks taken, must run. Tuned alone, a pick can
+# win with a frame the driver then refuses in a net's run, its buffers allocated (c6d9403: a 46 KB frame, 13.9 GB on an RTX
+# 5060 Ti; mega2 trains on 16 GB cards). Failed: the picks are not brought back (TUNEWARM_NOSMOKE=1: no smoke)
+if [ "$GPU" = here ] && [ -s "$O" ] && [ -z "${TUNEWARM_NOSMOKE:-}" ]; then
+    t0=$(date +%s)
+    cp src/tune_picks.inc build/tune_picks.inc.was && sh scripts/tunepicks.sh -u "$O" > /dev/null &&
+        make -s -j"$(nproc)" MCC="$MCC" examples > "$LOG/smoke.build.txt" 2>&1 &&
+        env -u NWC_TUNE_PICKS NWC_TUNE=cached NWC_TUNE_SHIPPED=1 build/examples/nets/mega2 train 3 256 > "$LOG/smoke.mega2.txt" 2>&1
+    r=$?
+    mv build/tune_picks.inc.was src/tune_picks.inc
+    if [ $r != 0 ]; then
+        echo "tunewarm: SMOKE FAILED (rc $r): mega2 train 3 256 with the new picks; picks kept in $O.bad, not brought back"
+        tail -5 "$LOG/smoke.mega2.txt" "$LOG/smoke.build.txt" 2> /dev/null | cut -c1-300
+        mv "$O" "$O.bad"
+    else
+        echo "tunewarm: smoke mega2 train 3 256 with the new picks: ran ($(($(date +%s) - t0)) s, $(grep -h 'ms in kernels\|step_ms' "$LOG/smoke.mega2.txt" | tail -1 | cut -c1-120))"
+    fi
+fi
 [ "$GPU" != here ] && [ -s "$O" ] && sh scripts/tunepicks.sh -u "$O"   # (-u: the device's other picks kept, the 16 nets tunepicks.sh covers besides)
 echo "tunewarm: $(($(date +%s) - t00)) s"
