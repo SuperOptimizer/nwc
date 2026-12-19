@@ -3590,7 +3590,9 @@ static void wq_vload(sbuf *b, const jprog *p, const kern *k, int x, const char *
     const int r = x ? k->ga : k->gbx, s = k->p.x[r].a;
     sb(b, "%*s{\n%*s    const int xx = x0 %s+ %s, ok = xx >= 0 && xx < %lld%s;\n", ind, "", ind, "", x ? "- 1 " : "", i, W, wo && !x ? " && gok" : "");
     if (x) sb(b, "%*s    const int64_t v0 = n, v1 = j * 32, v2 = z, v3 = y, v4 = xx < 0 ? 0 : xx < %lld ? xx : %lld;\n", ind, "", W, W - 1);
-    else sb(b, "%*s    const int64_t v5 = n, v6 = j * 32, v7 = %s, v8 = y, v9 = xx < %lld ? xx : %lld;\n", ind, "", wo ? "gz" : "z", W, W - 1);
+    else if (wo) sb(b, "%*s    const int64_t v5 = n, v6 = j * 32, v7 = gz < 0 ? 0 : gz < %lld ? gz : %lld, v8 = y, v9 = xx < %lld ? xx : %lld;\n", ind, "", k->dc[7],
+                    k->dc[7] - 1, W, W - 1);   /* (clamped as the scalar staging's: its load is under ok) */
+    else sb(b, "%*s    const int64_t v5 = n, v6 = j * 32, v7 = z, v8 = y, v9 = xx < %lld ? xx : %lld;\n", ind, "", W, W - 1);
     sb(b, "%*s    int64_t base;\n", ind, "");
     value(b, k, k->p.x[r].b, "base", ind + 4);
     sb(b, "%*s    float *const d = fs + (%d + %s) * 33;\n", ind, "", s0, i);
