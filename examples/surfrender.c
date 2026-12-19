@@ -1,7 +1,7 @@
 /* surfrender: a surface volume from a tifxyz segment over a zarr scan (ink inference input for inksdk run --vol), and 8-bit PNGs
    of the maps. No flattening: the output grid is the mesh's own grid, upsampled to one pixel a voxel.
 
-     build/examples/surfrender render ZARR SEGDIR OUTDIR [--half N] [--res R] [--uv F] [--shift S] [--map A B] [--toward SEGDIR2 [--away]] [--threads N]
+     build/examples/surfrender render ZARR SEGDIR OUTDIR [--half N] [--res R] [--uv F] [--shift S] [--rows A B] [--geom] [--map A B] [--toward SEGDIR2 [--away]] [--threads N]
        SEGDIR: x.tif y.tif z.tif (float32, absolute L0 x y z, -1 = no vertex; strip TIFF, raw or deflate) and meta.json's scale
        (vertex spacing 1 / scale voxels: [0.25, 0.25] = every 4 voxels). Each output pixel is a point of the mesh, bilinear
        inside the cells whose 4 vertices exist; its normal the bilinear mix of the vertex normals (central differences, cross
@@ -10,6 +10,8 @@
        product gives it. --res R: R voxels a pixel and a layer (default 1; 4.8 um on an 8.139 um scan: 0.5898).
        --uv FILE: render on a chart instead of the mesh grid: float32 [2][mesh h][mesh w], each vertex's u (column) and v (row)
        in output pixels (-1: none), the cells split top right - bottom left; pixel (i, j)'s centre is (j + 0.5, i + 0.5).
+       --rows A B: only output rows A .. B - 1 (a band; the output's row 0 is row A). --geom: also OUTDIR/pos.f32 and
+       OUTDIR/nrm.f32, [H][W][3] (x y z) each pixel's point and unit normal (0 off the surface).
        --shift S: every layer S voxels further along the normal (the surface volume centred off the mesh).
        --map A B: each sample v becomes A v + B, clamped to 1..255 (0, no scan, stays 0): a model's intensity domain.
        Writes OUTDIR/vol.u8 [2N+1][H][W], OUTDIR/mask.u8 [H][W] (255 on the surface), OUTDIR/surface.png (the mean of the 5
@@ -184,6 +186,7 @@ typedef struct {
     nt_arr *a;
     int64_t half, H, W, D;
     double f;      /* mesh cells a pixel: res / step */
+    int64_t row0;   /* --rows: output row 0 is this row of the full grid */
     float sign, res, ga, gb, shift;   /* shift: voxels added to every layer's offset along the normal */   /* ga, gb: the intensity map v -> ga v + gb (clamped to 0..255; 0 stays 0) */
     uint8_t *vol, *mask;
     int32_t *tri;   /* --uv: each pixel's mesh vertices (3, -1: none) and barycentric weights of the first two */
@@ -197,8 +200,9 @@ enum { TILE = 128 };
 static int pix(const job *J, int64_t i, int64_t j, v3 *p, v3 *n)
 {
     const mesh *m = J->m;
+    i += J->row0;
     if (J->tri) {   /* a chart: the triangle under the pixel */
-        const int64_t q = i * J->W + j;
+        const int64_t q = i * J->W + j;   /* (the chart's table covers the full grid: W the same) */
         const int32_t a = J->tri[3 * q], b = J->tri[3 * q + 1], c = J->tri[3 * q + 2];
         if (a < 0) return 0;
         const float wa = J->bw[2 * q], wb = J->bw[2 * q + 1], wc = 1 - wa - wb;
@@ -358,6 +362,8 @@ static int render(int argc, char **argv)
     int64_t half = 16;
     int away = 0, threads = 0;
     double res = 1, ga = 1, gb = 0, shift = 0;
+    int64_t row0 = 0, row1 = 0;
+    int geom = 0;
     for (int i = 5; i < argc; i++) {
         if (!strcmp(argv[i], "--half") && i + 1 < argc) half = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--toward") && i + 1 < argc) toward = argv[++i];
@@ -365,6 +371,8 @@ static int render(int argc, char **argv)
         else if (!strcmp(argv[i], "--res") && i + 1 < argc) res = atof(argv[++i]);
         else if (!strcmp(argv[i], "--uv") && i + 1 < argc) uvf = argv[++i];
         else if (!strcmp(argv[i], "--shift") && i + 1 < argc) shift = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--rows") && i + 2 < argc) row0 = atoll(argv[++i]), row1 = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--geom")) geom = 1;
         else if (!strcmp(argv[i], "--map") && i + 2 < argc) ga = atof(argv[++i]), gb = atof(argv[++i]);
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) threads = atoi(argv[++i]);
         else { fprintf(stderr, "surfrender: unknown option %s\n", argv[i]); return 2; }
@@ -392,6 +400,10 @@ static int render(int argc, char **argv)
         if (raster(&J, uv)) return 1;
         free(uv);
     }
+    if (row1 > row0) {
+        if (row0 < 0 || row1 > J.H) { fprintf(stderr, "surfrender: --rows %lld %lld outside 0 .. %lld\n", (long long)row0, (long long)row1, (long long)J.H); return 1; }
+        J.row0 = row0, J.H = row1 - row0;
+    }
     J.vol = calloc((size_t)(J.D * J.H * J.W), 1), J.mask = calloc((size_t)(J.H * J.W), 1);
     J.nband = ((J.H + TILE - 1) / TILE) * ((J.W + TILE - 1) / TILE);
     pthread_mutex_init(&J.mu, nullptr);
@@ -416,6 +428,25 @@ static int render(int argc, char **argv)
         snprintf(path, sizeof path, "%s/surface.png", out);
         if (png_gray(path, sf, J.H, J.W)) { fprintf(stderr, "surfrender: cannot write %s\n", path); return 1; }
         free(sf);
+    }
+    if (geom) {
+        float *g = calloc((size_t)(6 * J.H * J.W), sizeof(float));
+        for (int64_t i = 0; i < J.H; i++)
+            for (int64_t j = 0; j < J.W; j++) {
+                v3 p, n;
+                if (!pix(&J, i, j, &p, &n)) continue;
+                float *a = g + 3 * (i * J.W + j), *b = g + 3 * (J.H * J.W + i * J.W + j);
+                a[0] = p.x, a[1] = p.y, a[2] = p.z, b[0] = n.x, b[1] = n.y, b[2] = n.z;
+            }
+        snprintf(path, sizeof path, "%s/pos.f32", out);
+        FILE *gf = fopen(path, "wb");
+        if (!gf || fwrite(g, sizeof(float), (size_t)(3 * J.H * J.W), gf) != (size_t)(3 * J.H * J.W)) return 1;
+        fclose(gf);
+        snprintf(path, sizeof path, "%s/nrm.f32", out);
+        gf = fopen(path, "wb");
+        if (!gf || fwrite(g + 3 * J.H * J.W, sizeof(float), (size_t)(3 * J.H * J.W), gf) != (size_t)(3 * J.H * J.W)) return 1;
+        fclose(gf);
+        free(g);
     }
     snprintf(path, sizeof path, "%s/mask.u8", out);
     f = fopen(path, "wb");
@@ -492,7 +523,7 @@ int main(int argc, char **argv)
     if (argc >= 2 && !strcmp(argv[1], "render")) r = render(argc, argv);
     else if (argc >= 2 && !strcmp(argv[1], "png")) r = png(argc, argv);
     if (r == 2)
-        fprintf(stderr, "usage: surfrender render ZARR SEGDIR OUTDIR [--half N] [--res R] [--uv F] [--shift S] [--map A B] [--toward SEGDIR2 [--away]] [--threads N]\n"
+        fprintf(stderr, "usage: surfrender render ZARR SEGDIR OUTDIR [--half N] [--res R] [--uv F] [--shift S] [--rows A B] [--geom] [--map A B] [--toward SEGDIR2 [--away]] [--threads N]\n"
                         "       surfrender png MAP.f32 MASK.u8 H W OUT.png [--down F]\n");
     return r;
 }
