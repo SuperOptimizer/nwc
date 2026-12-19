@@ -1,0 +1,409 @@
+/* surfrender: a surface volume from a tifxyz segment over a zarr scan (ink inference input for inksdk run --vol), and 8-bit PNGs
+   of the maps. No flattening: the output grid is the mesh's own grid, upsampled to one pixel a voxel.
+
+     build/examples/surfrender render ZARR SEGDIR OUTDIR [--half N] [--toward SEGDIR2 [--away]] [--threads N]
+       SEGDIR: x.tif y.tif z.tif (float32, absolute L0 x y z, -1 = no vertex; strip TIFF, raw or deflate) and meta.json's scale
+       (vertex spacing 1 / scale voxels: [0.25, 0.25] = every 4 voxels). Each output pixel is a point of the mesh, bilinear
+       inside the cells whose 4 vertices exist; its normal the bilinear mix of the vertex normals (central differences, cross
+       product of the column and row tangents). Layer k (0 .. 2N) samples the scan trilinearly at point + (k - N) * normal.
+       --toward: the normals' sign chosen to point toward that segment's mesh (--away: away from it); otherwise as the cross
+       product gives it. Writes OUTDIR/vol.u8 [2N+1][H][W], OUTDIR/mask.u8 [H][W] (255 on the surface) and prints
+       "surfrender: D H W ..." with the share of surface pixels whose centre sample reads 0 (masked or outside the scan).
+     build/examples/surfrender png MAP.f32 MASK.u8 H W OUT.png [--down F]
+       a [H][W] map in [0, 1] as 8-bit grayscale (0 off the mask); --down F: block-averaged by F (a preview). */
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <zlib.h>
+#include "nt.h"
+#include "nt_data.h"
+
+static double now_s(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
+}
+static void *readall(const char *path, int64_t *len)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return nullptr;
+    fseek(f, 0, SEEK_END);
+    const long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    void *p = malloc((size_t)n + 1);
+    if (fread(p, 1, (size_t)n, f) != (size_t)n) { fclose(f), free(p); return nullptr; }
+    fclose(f);
+    *len = n;
+    return p;
+}
+
+/* ---- a float32 strip TIFF (little endian, one sample, no predictor; raw or deflate) ---- */
+static uint32_t rd16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
+static uint32_t rd32(const uint8_t *p) { return rd16(p) | rd16(p + 2) << 16; }
+static float *tiff_f32(const char *path, int64_t *h, int64_t *w)
+{
+    int64_t n = 0;
+    uint8_t *b = readall(path, &n);
+    if (!b || n < 8 || b[0] != 'I' || b[1] != 'I' || rd16(b + 2) != 42) { fprintf(stderr, "surfrender: %s: not a little-endian TIFF\n", path); return nullptr; }
+    const uint8_t *ifd = b + rd32(b + 4);
+    const uint32_t ne = rd16(ifd);
+    uint32_t W = 0, H = 0, bps = 0, comp = 1, spp = 1, rps = 0, fmt = 1, pred = 1, nso = 0, nsc = 0, so = 0, sc = 0, sot = 0, sct = 0;
+    for (uint32_t i = 0; i < ne; i++) {
+        const uint8_t *e = ifd + 2 + 12 * i;
+        const uint32_t tag = rd16(e), typ = rd16(e + 2), cnt = rd32(e + 4), v = typ == 3 ? rd16(e + 8) : rd32(e + 8);
+        switch (tag) {
+        case 256: W = v; break;
+        case 257: H = v; break;
+        case 258: bps = v; break;
+        case 259: comp = v; break;
+        case 277: spp = v; break;
+        case 278: rps = v; break;
+        case 317: pred = v; break;
+        case 339: fmt = v; break;
+        case 273: nso = cnt, so = rd32(e + 8), sot = typ; break;
+        case 279: nsc = cnt, sc = rd32(e + 8), sct = typ; break;
+        case 322: fprintf(stderr, "surfrender: %s: tiled TIFF not supported\n", path); return nullptr;
+        }
+    }
+    if (bps != 32 || fmt != 3 || spp != 1 || pred != 1 || (comp != 1 && comp != 8 && comp != 32946) || !nso || nso != nsc) {
+        fprintf(stderr, "surfrender: %s: unsupported TIFF (bps %u fmt %u spp %u predictor %u compression %u)\n", path, bps, fmt, spp, pred, comp);
+        return nullptr;
+    }
+    if (!rps || rps > H) rps = H;
+    float *out = malloc(sizeof(float) * (size_t)W * H);
+    for (uint32_t s = 0; s < nso; s++) {
+        /* one strip: its offset and byte count inline when single, else in the arrays they point to */
+        const uint32_t off = nso == 1 ? so : (sot == 3 ? rd16(b + so + 2 * s) : rd32(b + so + 4 * s));
+        const uint32_t len = nsc == 1 ? sc : (sct == 3 ? rd16(b + sc + 2 * s) : rd32(b + sc + 4 * s));
+        const uint32_t r0 = s * rps, rows = r0 + rps > H ? H - r0 : rps;
+        const size_t want = (size_t)rows * W * 4;
+        uint8_t *dst = (uint8_t *)(out + (size_t)r0 * W);
+        if (off + (int64_t)len > n) { fprintf(stderr, "surfrender: %s: strip %u past the end\n", path, s); return nullptr; }
+        if (comp == 1) {
+            if (len < want) { fprintf(stderr, "surfrender: %s: short strip\n", path); return nullptr; }
+            memcpy(dst, b + off, want);
+        } else {
+            uLongf got = want;
+            if (uncompress(dst, &got, b + off, len) != Z_OK || got != want) { fprintf(stderr, "surfrender: %s: strip %u inflate failed\n", path, s); return nullptr; }
+        }
+    }
+    free(b);
+    *h = H, *w = W;
+    return out;
+}
+
+/* ---- the mesh ---- */
+typedef struct { float x, y, z; } v3;
+static v3 sub(v3 a, v3 b) { return (v3){a.x - b.x, a.y - b.y, a.z - b.z}; }
+static v3 cross(v3 a, v3 b) { return (v3){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+static float dot(v3 a, v3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static v3 unit(v3 a)
+{
+    const float l = sqrtf(dot(a, a));
+    return l > 0 ? (v3){a.x / l, a.y / l, a.z / l} : (v3){0, 0, 0};
+}
+
+typedef struct {
+    int64_t h, w;
+    v3 *p, *n;   /* [h][w] position (x < 0: none) and unit normal */
+} mesh;
+static int ok(const mesh *m, int64_t r, int64_t c) { return r >= 0 && c >= 0 && r < m->h && c < m->w && m->p[r * m->w + c].x >= 0; }
+
+static int mesh_load(const char *dir, mesh *m)
+{
+    char path[1024];
+    float *a[3];
+    int64_t h = 0, w = 0;
+    for (int k = 0; k < 3; k++) {
+        int64_t hh = 0, ww = 0;
+        snprintf(path, sizeof path, "%s/%c.tif", dir, "xyz"[k]);
+        if (!(a[k] = tiff_f32(path, &hh, &ww))) return -1;
+        if (k && (hh != h || ww != w)) { fprintf(stderr, "surfrender: %s: x y z shapes differ\n", dir); return -1; }
+        h = hh, w = ww;
+    }
+    m->h = h, m->w = w;
+    m->p = malloc(sizeof(v3) * (size_t)(h * w)), m->n = malloc(sizeof(v3) * (size_t)(h * w));
+    for (int64_t i = 0; i < h * w; i++) {
+        const int none = a[0][i] < 0 || a[1][i] < 0 || a[2][i] < 0 || !(a[0][i] == a[0][i]);
+        m->p[i] = none ? (v3){-1, -1, -1} : (v3){a[0][i], a[1][i], a[2][i]};
+    }
+    for (int k = 0; k < 3; k++) free(a[k]);
+    for (int64_t r = 0; r < h; r++)
+        for (int64_t c = 0; c < w; c++) {
+            v3 nn = {0, 0, 0};
+            if (ok(m, r, c)) {
+                const int64_t c0 = ok(m, r, c - 1) ? c - 1 : c, c1 = ok(m, r, c + 1) ? c + 1 : c;
+                const int64_t r0 = ok(m, r - 1, c) ? r - 1 : r, r1 = ok(m, r + 1, c) ? r + 1 : r;
+                if (c0 != c1 && r0 != r1) nn = unit(cross(sub(m->p[r * w + c1], m->p[r * w + c0]), sub(m->p[r1 * w + c], m->p[r0 * w + c])));
+            }
+            m->n[r * w + c] = nn;
+        }
+    return 0;
+}
+
+/* +1 if the normals point toward mesh o on the whole (nearest vertex of a subsample), else -1 */
+static int mesh_side(const mesh *m, const mesh *o)
+{
+    int64_t no = 0;
+    v3 *q = malloc(sizeof(v3) * (size_t)(o->h * o->w / 9 + o->w + o->h + 1));
+    for (int64_t r = 0; r < o->h; r += 3)
+        for (int64_t c = 0; c < o->w; c += 3)
+            if (ok(o, r, c)) q[no++] = o->p[r * o->w + c];
+    double s = 0;
+    int64_t used = 0;
+    const int64_t step = m->h * m->w / 2000 + 1;
+    for (int64_t i = 0; i < m->h * m->w && no; i += step) {
+        if (m->p[i].x < 0 || dot(m->n[i], m->n[i]) == 0) continue;
+        float best = 1e30f;
+        v3 bq = {0, 0, 0};
+        for (int64_t j = 0; j < no; j++) {
+            const v3 d = sub(q[j], m->p[i]);
+            const float dd = dot(d, d);
+            if (dd < best) best = dd, bq = d;
+        }
+        if (best < 200.0f * 200.0f) s += dot(bq, m->n[i]) > 0 ? 1 : -1, used++;
+    }
+    free(q);
+    printf("surfrender: side: %lld of %lld samples toward the other mesh\n", (long long)((used + (int64_t)s) / 2), (long long)used);
+    return s >= 0 ? 1 : -1;
+}
+
+/* ---- rendering ---- */
+typedef struct {
+    const mesh *m;
+    nt_arr *a;
+    int64_t S, half, H, W, D;
+    float sign;
+    uint8_t *vol, *mask;
+    int64_t next, nband, surf, zero;
+    pthread_mutex_t mu;
+} job;
+enum { TILE = 128 };
+
+/* point and normal of output pixel (i, j); 0 off the mesh */
+static int pix(const job *J, int64_t i, int64_t j, v3 *p, v3 *n)
+{
+    const mesh *m = J->m;
+    const int64_t r = i / J->S, c = j / J->S;
+    const float fr = (float)(i - r * J->S) / (float)J->S, fc = (float)(j - c * J->S) / (float)J->S;
+    const int64_t r1 = fr > 0 ? r + 1 : r, c1 = fc > 0 ? c + 1 : c;
+    if (!ok(m, r, c) || !ok(m, r1, c) || !ok(m, r, c1) || !ok(m, r1, c1)) return 0;
+    const float w00 = (1 - fr) * (1 - fc), w01 = (1 - fr) * fc, w10 = fr * (1 - fc), w11 = fr * fc;
+    const v3 *P = m->p, *N = m->n;
+    const int64_t a = r * m->w + c, b = r * m->w + c1, d = r1 * m->w + c, e = r1 * m->w + c1;
+    *p = (v3){w00 * P[a].x + w01 * P[b].x + w10 * P[d].x + w11 * P[e].x, w00 * P[a].y + w01 * P[b].y + w10 * P[d].y + w11 * P[e].y,
+              w00 * P[a].z + w01 * P[b].z + w10 * P[d].z + w11 * P[e].z};
+    *n = unit((v3){w00 * N[a].x + w01 * N[b].x + w10 * N[d].x + w11 * N[e].x, w00 * N[a].y + w01 * N[b].y + w10 * N[d].y + w11 * N[e].y,
+                   w00 * N[a].z + w01 * N[b].z + w10 * N[d].z + w11 * N[e].z});
+    if (dot(*n, *n) == 0) return 0;
+    n->x *= J->sign, n->y *= J->sign, n->z *= J->sign;
+    return 1;
+}
+
+/* render pixels [i0, i0 + th) x [j0, j0 + tw): one crop of the scan around all their samples (split while it is too large) */
+static void tile(job *J, int64_t i0, int64_t j0, int64_t th, int64_t tw, uint8_t *crop, int64_t cap, int64_t *surf, int64_t *zero)
+{
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    int any = 0;
+    for (int64_t i = i0; i < i0 + th; i++)
+        for (int64_t j = j0; j < j0 + tw; j++) {
+            v3 p, n;
+            if (!pix(J, i, j, &p, &n)) continue;
+            any = 1;
+            const float h = (float)J->half;
+            const float q[2][3] = {{p.x - h * n.x, p.y - h * n.y, p.z - h * n.z}, {p.x + h * n.x, p.y + h * n.y, p.z + h * n.z}};
+            for (int s = 0; s < 2; s++)
+                for (int k = 0; k < 3; k++) lo[k] = fminf(lo[k], q[s][k]), hi[k] = fmaxf(hi[k], q[s][k]);
+        }
+    if (!any) return;
+    /* crop box in z y x */
+    const int64_t z0 = (int64_t)floorf(lo[2]) - 1, y0 = (int64_t)floorf(lo[1]) - 1, x0 = (int64_t)floorf(lo[0]) - 1;
+    const int64_t d = (int64_t)ceilf(hi[2]) + 2 - z0, h = (int64_t)ceilf(hi[1]) + 2 - y0, w = (int64_t)ceilf(hi[0]) + 2 - x0;
+    if (d * h * w > cap && (th > 8 || tw > 8)) {
+        const int64_t a = th / 2, b = tw / 2;
+        tile(J, i0, j0, a, b, crop, cap, surf, zero), tile(J, i0, j0 + b, a, tw - b, crop, cap, surf, zero);
+        tile(J, i0 + a, j0, th - a, b, crop, cap, surf, zero), tile(J, i0 + a, j0 + b, th - a, tw - b, crop, cap, surf, zero);
+        return;
+    }
+    if (d * h * w > cap) { fprintf(stderr, "surfrender: a %lld x %lld x %lld crop at pixel %lld %lld: skipped\n", (long long)d, (long long)h, (long long)w, (long long)i0, (long long)j0); return; }
+    const int64_t box[6] = {z0, y0, x0, d, h, w};
+    if (nt_arr_read(J->a, box, NT_D_U8, crop)) { fprintf(stderr, "surfrender: read failed: %s\n", nt_data_error()); exit(1); }
+    const int64_t HW = J->H * J->W;
+    for (int64_t i = i0; i < i0 + th; i++)
+        for (int64_t j = j0; j < j0 + tw; j++) {
+            v3 p, n;
+            if (!pix(J, i, j, &p, &n)) continue;
+            J->mask[i * J->W + j] = 255, (*surf)++;
+            for (int64_t k = 0; k < J->D; k++) {
+                const float t = (float)(k - J->half);
+                const float fx = p.x + t * n.x - (float)x0, fy = p.y + t * n.y - (float)y0, fz = p.z + t * n.z - (float)z0;
+                const int64_t ix = (int64_t)floorf(fx), iy = (int64_t)floorf(fy), iz = (int64_t)floorf(fz);
+                const float ax = fx - (float)ix, ay = fy - (float)iy, az = fz - (float)iz;
+                const uint8_t *c = crop + (iz * h + iy) * w + ix;
+                const float v = (1 - az) * ((1 - ay) * ((1 - ax) * c[0] + ax * c[1]) + ay * ((1 - ax) * c[w] + ax * c[w + 1])) +
+                                az * ((1 - ay) * ((1 - ax) * c[h * w] + ax * c[h * w + 1]) + ay * ((1 - ax) * c[h * w + w] + ax * c[h * w + w + 1]));
+                J->vol[k * HW + i * J->W + j] = (uint8_t)fminf(255.0f, v + 0.5f);
+                if (k == J->half && v == 0) (*zero)++;
+            }
+        }
+}
+
+static void *worker(void *arg)
+{
+    job *J = arg;
+    const int64_t cap = 48ll << 20;
+    uint8_t *crop = malloc((size_t)cap);
+    const int64_t tj = (J->W + TILE - 1) / TILE;
+    int64_t surf = 0, zero = 0;
+    for (;;) {
+        pthread_mutex_lock(&J->mu);
+        const int64_t t = J->next++;
+        pthread_mutex_unlock(&J->mu);
+        if (t >= J->nband) break;
+        const int64_t i0 = t / tj * TILE, j0 = t % tj * TILE;
+        tile(J, i0, j0, i0 + TILE > J->H ? J->H - i0 : TILE, j0 + TILE > J->W ? J->W - j0 : TILE, crop, cap, &surf, &zero);
+    }
+    pthread_mutex_lock(&J->mu);
+    J->surf += surf, J->zero += zero;
+    pthread_mutex_unlock(&J->mu);
+    free(crop);
+    return nullptr;
+}
+
+static double meta_scale(const char *dir)
+{
+    char path[1024];
+    snprintf(path, sizeof path, "%s/meta.json", dir);
+    int64_t n = 0;
+    char *s = readall(path, &n);
+    if (!s) return 0.25;
+    s[n] = 0;
+    const char *p = strstr(s, "\"scale\"");
+    double v = 0.25;
+    if (p && (p = strchr(p, '['))) v = atof(p + 1);
+    free(s);
+    return v > 0 ? v : 0.25;
+}
+
+static int render(int argc, char **argv)
+{
+    if (argc < 5) return 2;
+    const char *zarr = argv[2], *seg = argv[3], *out = argv[4], *toward = nullptr;
+    int64_t half = 16;
+    int away = 0, threads = 0;
+    for (int i = 5; i < argc; i++) {
+        if (!strcmp(argv[i], "--half") && i + 1 < argc) half = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--toward") && i + 1 < argc) toward = argv[++i];
+        else if (!strcmp(argv[i], "--away")) away = 1;
+        else if (!strcmp(argv[i], "--threads") && i + 1 < argc) threads = atoi(argv[++i]);
+        else { fprintf(stderr, "surfrender: unknown option %s\n", argv[i]); return 2; }
+    }
+    const double t0 = now_s();
+    mesh m, o;
+    if (mesh_load(seg, &m)) return 1;
+    float sign = 1;
+    if (toward) {
+        if (mesh_load(toward, &o)) return 1;
+        sign = (float)(mesh_side(&m, &o) * (away ? -1 : 1));
+    }
+    nt_arr *a = nt_arr_open(zarr);
+    if (!a) { fprintf(stderr, "surfrender: cannot open %s: %s\n", zarr, nt_data_error()); return 1; }
+    nt_arr_cache(a, 4096ll << 20);
+    const int64_t S = (int64_t)llround(1.0 / meta_scale(seg));
+    job J = {.m = &m, .a = a, .S = S, .half = half, .H = (m.h - 1) * S + 1, .W = (m.w - 1) * S + 1, .D = 2 * half + 1, .sign = sign};
+    J.vol = calloc((size_t)(J.D * J.H * J.W), 1), J.mask = calloc((size_t)(J.H * J.W), 1);
+    J.nband = ((J.H + TILE - 1) / TILE) * ((J.W + TILE - 1) / TILE);
+    pthread_mutex_init(&J.mu, nullptr);
+    if (threads <= 0) threads = 16;
+    pthread_t th[64];
+    if (threads > 64) threads = 64;
+    for (int i = 0; i < threads; i++) pthread_create(&th[i], nullptr, worker, &J);
+    for (int i = 0; i < threads; i++) pthread_join(th[i], nullptr);
+    char path[1024];
+    snprintf(path, sizeof path, "%s/vol.u8", out);
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(J.vol, 1, (size_t)(J.D * J.H * J.W), f) != (size_t)(J.D * J.H * J.W)) { fprintf(stderr, "surfrender: cannot write %s\n", path); return 1; }
+    fclose(f);
+    snprintf(path, sizeof path, "%s/mask.u8", out);
+    f = fopen(path, "wb");
+    if (!f || fwrite(J.mask, 1, (size_t)(J.H * J.W), f) != (size_t)(J.H * J.W)) { fprintf(stderr, "surfrender: cannot write %s\n", path); return 1; }
+    fclose(f);
+    printf("surfrender: %lld %lld %lld  mesh %lld x %lld step %lld, sign %+.0f, %lld surface px, %.4f of them 0 at the centre, %.1f s\n",
+           (long long)J.D, (long long)J.H, (long long)J.W, (long long)m.h, (long long)m.w, (long long)S, sign, (long long)J.surf,
+           J.surf ? (double)J.zero / (double)J.surf : 0.0, now_s() - t0);
+    nt_arr_close(a);
+    return 0;
+}
+
+/* ---- 8-bit grayscale PNG ---- */
+static void be32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24), p[1] = (uint8_t)(v >> 16), p[2] = (uint8_t)(v >> 8), p[3] = (uint8_t)v; }
+static void chunk(FILE *f, const char *type, const uint8_t *data, uint32_t n)
+{
+    uint8_t h[8];
+    be32(h, n), memcpy(h + 4, type, 4);
+    fwrite(h, 1, 8, f);
+    if (n) fwrite(data, 1, n, f);
+    uLong c = crc32(0, (const Bytef *)type, 4);
+    if (n) c = crc32(c, data, n);
+    be32(h, (uint32_t)c);
+    fwrite(h, 1, 4, f);
+}
+static int png_gray(const char *path, const uint8_t *img, int64_t h, int64_t w)
+{
+    const size_t raw = (size_t)h * (size_t)(w + 1);
+    uint8_t *r = malloc(raw);
+    for (int64_t i = 0; i < h; i++) r[i * (w + 1)] = 0, memcpy(r + i * (w + 1) + 1, img + i * w, (size_t)w);
+    uLongf zn = compressBound(raw);
+    uint8_t *z = malloc(zn);
+    if (compress2(z, &zn, r, raw, 6) != Z_OK) return -1;
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    fwrite("\x89PNG\r\n\x1a\n", 1, 8, f);
+    uint8_t ih[13];
+    be32(ih, (uint32_t)w), be32(ih + 4, (uint32_t)h), ih[8] = 8, ih[9] = 0, ih[10] = ih[11] = ih[12] = 0;
+    chunk(f, "IHDR", ih, 13), chunk(f, "IDAT", z, (uint32_t)zn), chunk(f, "IEND", nullptr, 0);
+    fclose(f);
+    free(r), free(z);
+    return 0;
+}
+
+static int png(int argc, char **argv)
+{
+    if (argc < 7) return 2;
+    const int64_t H = atoll(argv[4]), W = atoll(argv[5]);
+    int64_t F = 1, lm = 0, lk = 0;
+    for (int i = 7; i < argc; i++)
+        if (!strcmp(argv[i], "--down") && i + 1 < argc) F = atoll(argv[++i]);
+    float *m = readall(argv[2], &lm);
+    uint8_t *k = readall(argv[3], &lk);
+    if (!m || !k || lm != 4 * H * W || lk != H * W) { fprintf(stderr, "surfrender: png: %s / %s are not [%lld][%lld]\n", argv[2], argv[3], (long long)H, (long long)W); return 1; }
+    if (F < 1) F = 1;
+    const int64_t h = H / F, w = W / F;
+    uint8_t *img = malloc((size_t)(h * w));
+    for (int64_t i = 0; i < h; i++)
+        for (int64_t j = 0; j < w; j++) {
+            double s = 0;
+            for (int64_t a = 0; a < F; a++)
+                for (int64_t b = 0; b < F; b++) {
+                    const int64_t o = (i * F + a) * W + j * F + b;
+                    s += k[o] ? fmin(1.0, fmax(0.0, m[o])) : 0.0;
+                }
+            img[i * w + j] = (uint8_t)lround(255.0 * s / (double)(F * F));
+        }
+    return png_gray(argv[6], img, h, w) ? 1 : 0;
+}
+
+int main(int argc, char **argv)
+{
+    int r = 2;
+    if (argc >= 2 && !strcmp(argv[1], "render")) r = render(argc, argv);
+    else if (argc >= 2 && !strcmp(argv[1], "png")) r = png(argc, argv);
+    if (r == 2)
+        fprintf(stderr, "usage: surfrender render ZARR SEGDIR OUTDIR [--half N] [--toward SEGDIR2 [--away]] [--threads N]\n"
+                        "       surfrender png MAP.f32 MASK.u8 H W OUT.png [--down F]\n");
+    return r;
+}
