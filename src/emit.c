@@ -288,6 +288,9 @@ static int sel_load(const kern *k, int e)
             default: break;
             }
         }
+        ref[k->root]++;   /* (a value named by number elsewhere - the kernel's value, its further outputs - stays a statement) */
+        for (int j = 0; j < k->nxo && j < 8; j++)
+            if (k->xr[j] >= 0 && k->xr[j] < dfn) ref[k->xr[j]]++;
         int nd = 0;
         for (int i = 0; i < dfn; i++) {
             const xn *x = &k->p.x[i];
@@ -299,6 +302,11 @@ static int sel_load(const kern *k, int e)
     for (int j = 0; j < xov_c; j++)
         if (xov_n[j] == e) return 0;   /* (a load given as text: emitted as such) */
     return e >= 0 && e < dfn && dfm[e];
+}
+static void sel_val(sbuf *b, const kern *k, int c)   /* (a select's value: its load in place where deferred) */
+{
+    if (k->p.x[c].k == X_LOAD && sel_load(k, c)) load(b, k->p.prog, k->p.x[c].a, k->p.x[c].b);
+    else sb(b, "t%d", c);
 }
 static void stmt(sbuf *b, const kern *k, int e, int ind)
 {
@@ -391,16 +399,7 @@ static void stmt(sbuf *b, const kern *k, int e, int ind)
         }
         break;
     }
-    case X_SEL: {
-        sb(b, "t%d ? ", x->a);
-        for (int i = 0; i < 2; i++) {
-            const int c = i ? x->c : x->b;
-            if (k->p.x[c].k == X_LOAD && sel_load(k, c)) load(b, k->p.prog, k->p.x[c].a, k->p.x[c].b);
-            else sb(b, "t%d", c);
-            if (!i) sb(b, " : ");
-        }
-        break;
-    }
+    case X_SEL: sb(b, "t%d ? ", x->a), sel_val(b, k, x->b), sb(b, " : "), sel_val(b, k, x->c); break;
     case X_CAST:
         if (x->op == NT_F32) sb(b, "(float)t%d", x->a);
         else if (A->ty == TY_F) sb(b, "nwc_f2i(t%d, %d)", x->a, x->op == NT_U8);
@@ -2617,9 +2616,9 @@ static void emit_owned(sbuf *b, const kern *k, const char *u, const int *own, in
         }
         sb(b, "%*s%s t%d;\n%*sif (t%d) {\n", ind, "", x->ty == TY_F ? "float" : x->lo >= INT32_MIN && x->hi <= INT32_MAX ? "int" : "int64_t", e, ind, "", x->a);
         emit_owned(b, k, u, own, 2 * e + 1, ind + 4);
-        sb(b, "%*s    t%d = t%d;\n%*s} else {\n", ind, "", e, x->b, ind, "");
+        sb(b, "%*s    t%d = ", ind, "", e), sel_val(b, k, x->b), sb(b, ";\n%*s} else {\n", ind, "");
         emit_owned(b, k, u, own, 2 * e + 2, ind + 4);
-        sb(b, "%*s    t%d = t%d;\n%*s}\n", ind, "", e, x->c, ind, "");
+        sb(b, "%*s    t%d = ", ind, "", e), sel_val(b, k, x->c), sb(b, ";\n%*s}\n", ind, "");
     }
 }
 static void emit_sub(sbuf *b, const kern *k, int root, int ind)
