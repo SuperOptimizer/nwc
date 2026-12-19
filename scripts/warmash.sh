@@ -19,13 +19,13 @@ mkdir -p "$W" || exit 1
 leak() {   # (0: clean; prints what it found otherwise)
     T=$(mktemp -d "$W/.leak.XXXXXX") || return 1
     zstd -q -dc --long=27 "$1" | tar -C "$T" -xf - || { rm -rf "$T"; echo "leak: unpack failed"; return 1; }
-    n=$(find "$T" -type f | wc -l)
+    ln_=$(find "$T" -type f | wc -l)
     h=$(cd "$T" && { find . -type f | grep -vE '^\./([0-9a-f]+\.ptx\.zst|[0-9a-f]+\.so|mcudahw/[0-9a-f]+\.cubin|(tune|sched|prec)/[^/]+)$';
         grep -rlaE '/home/|/data/|/root/|/tmp/|/usr/|forlindesk|forrest|([0-9]{1,3}\.){3}[0-9]{1,3}' . ;
         for z in $(find . -name '*.ptx.zst'); do zstd -q -dc "$z" | grep -qaE '/home/|/data/|/root/|/tmp/|/usr/|forlindesk|forrest' && echo "$z"; done; } | head -5)
     rm -rf "$T"
-    [ -z "$h" ] && { echo "leak: $n files, none with a path, host, user or IP"; return 0; }
-    echo "leak: $n files; these have one: $(echo $h)"; return 1
+    [ -z "$h" ] && { echo "leak: $ln_ files, none with a path, host, user or IP"; return 0; }
+    echo "leak: $ln_ files; these have one: $(echo $h)"; return 1
 }
 index() {   # (KEY's index.txt from the mirror, uploaded with the bundles named)
     (cd "$W/$1" && ls -1 *.tar.zst 2>/dev/null | LC_ALL=C sort) > "$W/$1/index.txt"
