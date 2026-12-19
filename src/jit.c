@@ -167,7 +167,9 @@ static struct {
 static void pool_close(const char *why)
 {
     if (!pool.n) return;
-    nwc_jit_log("pool close %s: %d of %d sent done", why, pool.nseq - pool.seq0, pool.nseq);
+    int nd = 0;
+    for (int s = pool.seq0; s < pool.nseq; s++) nd += pool.done[s];
+    nwc_jit_log("pool close %s: %d of the %d kernels sent made", why, nd, pool.nseq - pool.seq0);
     if (getenv("NWC_JIT_VERBOSE")) fprintf(stderr, "nwc precompile: the %d workers closed (%s)\n", pool.n, why);
     close(pool.wfd);
     if (pool.nseq == pool.seq0)   /* given nothing to do (the kernels were in the caches): not waited for to make their contexts */
@@ -2516,7 +2518,14 @@ static void build(jprog *p)
         free(mods), free(k0), free(kpart), free(home);
         if (p->arena_bytes && pool.n) {   /* (the workers' contexts take GPU memory - own SASS workers too, cold mednext ran out without this: closed when the arena needs it) */
             size_t fr = 0, tot = 0;
-            if (cudaMemGetInfo(&fr, &tot) || (double)fr < (double)p->arena_bytes + 5e8) pool_close("the arena's device memory");
+            if (cudaMemGetInfo(&fr, &tot) || (double)fr < (double)p->arena_bytes + 5e8) {
+                /* (own SASS workers: what was sent to them made first - closed with it unsent, the rest of a cold build's
+                   kernels were made one at a time at the first run: mega2 P512's distill set on a vast 5060 Ti, 464 of 528
+                   kernels, 63-97 s of SASS for ~8 s) */
+                if (pool.own)
+                    while (pool.n && !pool_done(pool.seq0, pool.nseq)) pool_pump(1000);
+                pool_close("the arena's device memory");
+            }
         }
         if (p->arena_bytes) arena_alloc(p);
     }
