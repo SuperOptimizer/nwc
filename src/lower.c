@@ -43,6 +43,60 @@ static int by_key(const void *a, const void *b)
     return x != y ? x - y : (s->t->id > t->t->id) - (s->t->id < t->t->id);
 }
 
+/* a loss term computed as soon as its operands are: a sum to a few values (64 or fewer) of a large tensor (2^20 or more), the
+   elementwise, movement and quantising nodes below it, one conv among them (a head), and, below that, elementwise ones, one of
+   them reading the step's data (an input: the target), at the place of the latest node they read that is not theirs, not
+   where they were made (constants first). mega2 at P1024 made its 16 level-0 slabs, its 16 heads, then their 16 loss terms
+   (MEGA2_SLAB: nt_slice of the heads' concat, each a slab's own): every slab's 1 GB bf16 head output kept to the forward pass's
+   end, 16 GB at the step's peak. Now each slab's head and term follow it: dry, RTX PRO 6000 (NWC_VRAM=94000M, e2m1 weights)
+   live peak 184 -> 159 GB, planned host (offloads) 34.0 -> 23.7 GB, arena 93.6 -> 91.2 GB, offloads' estimate 5.96 -> 4.21 s.
+   The order stays a topological one: a node's key at least its operands', ties by creation. NWC_LOSS_ASAP=0: creation order */
+static int la_op(nwc_op o)
+{
+    return (o >= OP_NEG && o <= OP_QUANT) || (o >= OP_ADD && o <= OP_WHERE) || o == OP_SUM || o == OP_AMAX || (o >= OP_RESHAPE && o <= OP_FLIP);
+}
+static uint64_t la_key(nt_node *n, int d, keyed *ks, uint64_t *memo, int *data, int conv)
+{
+    if (n->op == OP_INPUT) return *data = 1, 0;
+    if (is_leaf(n)) return 0;
+    keyed *e = &ks[n->lix - 1];
+    if (n->op == OP_CONST || n->op == OP_ARANGE) return memo[n->lix - 1] = 1, 0;   /* (no operands: placed first) */
+    const int cv = conv && n->op == OP_CONV;   /* (one conv: a head) */
+    if (d >= 24 || (!la_op(n->op) && !cv)) return e->k;
+    if (memo[n->lix - 1]) return memo[n->lix - 1] - 1;
+    uint64_t m = 0;
+    for (int i = 0; i < n->nin; i++) {
+        const uint64_t k = la_key(n->in[i], d + 1, ks, memo, data, cv ? 0 : conv);
+        if (k > m) m = k;
+    }
+    memo[n->lix - 1] = m + 1;
+    return m;
+}
+static void la_set(nt_node *n, int d, keyed *ks, uint64_t *memo)
+{
+    if (is_leaf(n) || d >= 24 || !memo[n->lix - 1]) return;   /* (memo: the nodes la_key placed) */
+    keyed *e = &ks[n->lix - 1];
+    if (memo[n->lix - 1] - 1 < e->k) e->k = memo[n->lix - 1] - 1;
+    memo[n->lix - 1] = 0;   /* (set once) */
+    for (int i = 0; i < n->nin; i++) la_set(n->in[i], d + 1, ks, memo);
+}
+static void loss_asap(graph *g, keyed *ks)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_LOSS_ASAP") && !strcmp(getenv("NWC_LOSS_ASAP"), "0"));
+    if (!on) return;
+    uint64_t *memo = nullptr;
+    for (int i = 0; i < g->n; i++) {
+        nt_node *t = g->list[i];
+        if (t->op != OP_SUM || nwc_numel(t) > 64 || nwc_numel(t->in[0]) < (1 << 20)) continue;
+        if (!memo) memo = calloc((size_t)g->n + 1, sizeof *memo);
+        else memset(memo, 0, ((size_t)g->n + 1) * sizeof *memo);
+        int data = 0;
+        const uint64_t k = la_key(t, 0, ks, memo, &data, 1);
+        if (data && k < ks[i].k) la_set(t, 0, ks, memo);
+    }
+    free(memo);
+}
 static void collect(int nr, nt_node *const *roots, graph *g)
 {
     int cap = 256, top = 0, sc = nr + 256;   /* (every root may go on the stack at once) */
@@ -65,8 +119,10 @@ static void collect(int nr, nt_node *const *roots, graph *g)
     free(stack);
     keyed *ks = malloc((size_t)(g->n + 1) * sizeof *ks);
     for (int i = 0; i < g->n; i++) ks[i].t = g->list[i], ks[i].k = g->list[i]->id, g->list[i]->lix = i + 1;
+    int nar = 0;
     for (int i = 0; i < g->n; i++)
-        if (ks[i].t->op == OP_ALLREDUCE) ks[i].k = ar_key(ks[i].t->in[0], 0, ks);
+        if (ks[i].t->op == OP_ALLREDUCE) ks[i].k = ar_key(ks[i].t->in[0], 0, ks), nar++;
+    if (!nar) loss_asap(g, ks);
     /* nodes made after their readers (prec.c qa_wrap: a GEMM's A stored by its producer, made when the choice is applied) take
        their readers' place, and the order is a topological one by key (Kahn's, the smallest key first): any graph whose ids are
        in creation order the sorted order, as before */
