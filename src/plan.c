@@ -595,34 +595,178 @@ static size_t pack1(item *it, int n, int order, int best)
 /* NWC_MEM_SEARCH=n: n orders tried after the best of the 8 (a seeded local search: the item that set the top moved earlier,
    or two of the 400 placed first swapped; kept when the arena is no larger) - the offsets only, the same every run. mega2's
    P512 training at 12G (a4t): the live peak 92.6 B/vox, packed 106.9 -> 99.6 in 7000 orders */
+/* (each try placed from where its order first differs from the kept one, the kept placement's prefix taken as it was - the
+   placements of the first m items do not depend on the rest - and stopped once its top passes the kept top, the top only
+   growing: the same offsets and top as placing every try whole, a third less time on mega2's P512 distill plan) */
+/* o[m..n) placed after a prefix already placed: pl its items in offset order (np), top / ti its top and the top's
+   position; the top returned (past lim: stopped there, the rest unplaced); rt / rti: the running top and its position at
+   each position */
+static size_t pack_from(item **o, int n, int m, int best, item **pl, int np, size_t top, int ti, size_t lim, int *topi, size_t *rt, int *rti)
+{
+    for (int i = m; i < n; i++) {
+        item *a = o[i];
+        /* (pl is kept in offset order, so the items overlapping a in time come in offset order without a sort of
+           their own: that sort was 41% of winding train's step-0 host time. The order of equal offsets does not
+           change the result: the first of them that fits breaks or records the same gap, the rest end at or past it) */
+        size_t at = 0, bat = (size_t)-1, bgap = (size_t)-1;
+        for (int j = 0; j < np; j++) {
+            const item *q = pl[j];
+            if (!(q->s <= a->e && a->s <= q->e)) continue;
+            if (q->off >= at + a->b) {
+                if (!best) break;
+                if (q->off - at < bgap) bgap = q->off - at, bat = at;
+            }
+            if (q->off + q->b > at) at = q->off + q->b;
+        }
+        if (best && bat != (size_t)-1) at = bat;
+        a->off = at;
+        int lo = 0, hi = np;   /* (after the equal offsets) */
+        while (lo < hi) { const int h = (lo + hi) / 2; if (pl[h]->off <= at) lo = h + 1; else hi = h; }
+        memmove(pl + lo + 1, pl + lo, (size_t)(np - lo) * sizeof *pl), pl[lo] = a, np++;
+        if (at + a->b > top) {
+            top = at + a->b, ti = i;
+            if (top > lim) return top;
+        }
+        if (rt) rt[i] = top, rti[i] = ti;
+    }
+    if (topi) *topi = ti;
+    return top;
+}
 static size_t pack_search(item *it, int n, int order, int best, size_t cur, long iters)
 {
-    item **o = malloc((size_t)(n + 1) * sizeof *o), **p = malloc((size_t)(n + 1) * sizeof *p);
+    const size_t nn = (size_t)(n + 1);
+    item **o = malloc(nn * sizeof *o), **p = malloc(nn * sizeof *p), **opl = malloc(nn * sizeof *opl), **pl = malloc(nn * sizeof *pl);
+    size_t *rt = malloc(nn * sizeof *rt), *rt2 = malloc(nn * sizeof *rt2), *off = malloc(nn * sizeof *off);   /* off, pos: the kept placement's, by item */
+    int *rti = malloc(nn * sizeof *rti), *rti2 = malloc(nn * sizeof *rti2), *pos = malloc(nn * sizeof *pos);
     for (int i = 0; i < n; i++) o[i] = &it[i];
     pk_order = order;
     qsort(o, (size_t)n, sizeof *o, cmpitem);
     int ti = 0, tj = 0;
-    size_t t = pack_in(o, n, best, &ti);
+    size_t t = pack_from(o, n, 0, best, pl, 0, 0, 0, (size_t)-1, &ti, rt, rti);
+    memcpy(opl, pl, sizeof *pl * (size_t)n);
+    for (int i = 0; i < n; i++) pos[o[i] - it] = i, off[o[i] - it] = o[i]->off;
     uint64_t r = 0x9e3779b97f4a7c15ull;
     const int big = n < 400 ? n : 400;
     for (long k = 0; k < iters && n > 1; k++) {
-        memcpy(p, o, sizeof *p * (size_t)n);
+        int m;
         r ^= r << 13, r ^= r >> 7, r ^= r << 17;
         if (r & 1) {   /* (the top's item placed earlier) */
             const int j = (int)((r >> 1) % (uint64_t)(ti + 1));
+            if (j == ti) continue;   /* (the kept order itself: kept as it is) */
+            memcpy(p, o, sizeof *p * (size_t)n);
             item *a = p[ti];
             memmove(p + j + 1, p + j, sizeof *p * (size_t)(ti - j)), p[j] = a;
-        } else {
+            m = j;
+        } else {   /* (two of the 400 placed first swapped) */
             const int a = (int)((r >> 1) % (uint64_t)big), b = (int)((r >> 21) % (uint64_t)big);
+            if (a == b) continue;
+            memcpy(p, o, sizeof *p * (size_t)n);
             item *x = p[a];
             p[a] = p[b], p[b] = x;
+            m = a < b ? a : b;
         }
-        const size_t u = pack_in(p, n, best, &tj);
-        if (u <= t) t = u, ti = tj, memcpy(o, p, sizeof *o * (size_t)n);
+        int np = 0;   /* (p[0..m) = o[0..m), placed as the kept order placed them) */
+        for (int q = 0; q < n; q++)
+            if (pos[opl[q] - it] < m) pl[np++] = opl[q];
+        for (int q = 0; q < m; q++) o[q]->off = off[o[q] - it];
+        const size_t u = pack_from(p, n, m, best, pl, np, m ? rt[m - 1] : 0, m ? rti[m - 1] : 0, t, &tj, rt2, rti2);
+        if (u <= t) {
+            t = u, ti = tj;
+            memcpy(o, p, sizeof *o * (size_t)n), memcpy(opl, pl, sizeof *pl * (size_t)n);
+            memcpy(rt + m, rt2 + m, sizeof *rt * (size_t)(n - m)), memcpy(rti + m, rti2 + m, sizeof *rti * (size_t)(n - m));
+            for (int q = m; q < n; q++) pos[o[q] - it] = q, off[o[q] - it] = o[q]->off;
+        }
     }
-    if (t <= cur) pack_in(o, n, best, nullptr);   /* (its offsets left in it[]) */
-    free(o), free(p);
+    if (t <= cur)   /* (its offsets left in it[]) */
+        for (int i = 0; i < n; i++) it[i].off = off[i];
+    free(o), free(p), free(opl), free(pl), free(rt), free(rt2), free(off), free(rti), free(rti2), free(pos);
     return t;
+}
+/* The search's answers kept (NWC_MEM_SEARCH): a program's builds pack the same items again (distill: ~11 searches a build,
+   several the same), and every run of it does. Keyed by two hashes of everything the search reads - the items' sizes and
+   live ranges, the order and placement it starts from, the arena to beat, the tries - the top and the offsets (when it beat
+   that arena) kept in this process and in <cache>/mempack (a few hundred kB a program; not in the warm bundles). */
+static void pack_key(const item *it, int n, int order, int best, size_t cur, long iters, uint64_t key[2])
+{
+    uint64_t h = 1469598103934665603ull, g = 0x84222325cbf29ce4ull;
+    const uint64_t hd[5] = {(uint64_t)n, (uint64_t)order, (uint64_t)best, (uint64_t)cur, (uint64_t)iters};
+    for (int i = 0; i < 5 + 3 * n; i++) {
+        uint64_t w;
+        if (i < 5) w = hd[i];
+        else {
+            const item *a = &it[(i - 5) / 3];
+            const int f = (i - 5) % 3;
+            if (f == 0) w = (uint64_t)a->b;
+            else memcpy(&w, f == 1 ? &a->s : &a->e, sizeof w);
+        }
+        for (int k = 0; k < 8; k++, w >>= 8) h = (h ^ (w & 255)) * 1099511628211ull, g = (g ^ (w & 255)) * 0x100000001b3ull + 0x9e3779b97f4a7c15ull;
+    }
+    key[0] = h, key[1] = g;
+}
+typedef struct pmemo { uint64_t key[2]; int n, have; size_t t, *off; struct pmemo *next; } pmemo;
+static pmemo *pmemos;
+static pthread_mutex_t pmemo_mu = PTHREAD_MUTEX_INITIALIZER;
+static char *pack_memo_path(const uint64_t key[2])
+{
+    char k[40];
+    snprintf(k, sizeof k, "%016llx%016llx", (unsigned long long)key[0], (unsigned long long)key[1]);
+    return nwc_cache_dev_path("mempack", k);
+}
+static int pack_memo_on(void)
+{
+    const char *e = getenv("NWC_MEM_MEMO");   /* (0: searched every time) */
+    return !e || atoi(e) != 0;
+}
+static int pack_memo_get(const uint64_t key[2], item *it, int n, size_t *t)
+{
+    if (!pack_memo_on()) return 0;
+    pthread_mutex_lock(&pmemo_mu);
+    for (pmemo *m = pmemos; m; m = m->next)
+        if (m->key[0] == key[0] && m->key[1] == key[1] && m->n == n) {
+            *t = m->t;
+            if (m->have)
+                for (int i = 0; i < n; i++) it[i].off = m->off[i];
+            pthread_mutex_unlock(&pmemo_mu);
+            return 1;
+        }
+    pthread_mutex_unlock(&pmemo_mu);
+    char *path = pack_memo_path(key);
+    FILE *f = fopen(path, "rb");
+    free(path);
+    if (!f) return 0;
+    uint64_t h[5];   /* (the keys, n, have, the top) */
+    int ok = fread(h, sizeof h, 1, f) == 1 && h[0] == key[0] && h[1] == key[1] && h[2] == (uint64_t)n && h[3] <= 1;
+    size_t *off = ok && h[3] ? malloc(sizeof *off * (size_t)(n + 1)) : nullptr;
+    if (ok && h[3]) ok = fread(off, sizeof *off, (size_t)n, f) == (size_t)n;
+    fclose(f);
+    if (!ok) return free(off), 0;
+    *t = (size_t)h[4];
+    if (h[3])
+        for (int i = 0; i < n; i++) it[i].off = off[i];
+    free(off);
+    return 1;
+}
+static void pack_memo_put(const uint64_t key[2], const item *it, int n, size_t t, int have)
+{
+    if (!pack_memo_on()) return;
+    pmemo *m = calloc(1, sizeof *m);
+    m->key[0] = key[0], m->key[1] = key[1], m->n = n, m->have = have, m->t = t;
+    if (have) {
+        m->off = malloc(sizeof *m->off * (size_t)(n + 1));
+        for (int i = 0; i < n; i++) m->off[i] = it[i].off;
+    }
+    pthread_mutex_lock(&pmemo_mu);
+    m->next = pmemos, pmemos = m;
+    pthread_mutex_unlock(&pmemo_mu);
+    char *path = pack_memo_path(key), tp[1400];
+    FILE *f = nwc_cache_wopen(path, tp, sizeof tp);
+    if (f) {
+        const uint64_t h[5] = {key[0], key[1], (uint64_t)n, (uint64_t)have, (uint64_t)t};
+        fwrite(h, sizeof h, 1, f);
+        if (have) fwrite(m->off, sizeof *m->off, (size_t)n, f);
+        nwc_cache_wclose(f, tp, path);
+    }
+    free(path);
 }
 static size_t pack(item *it, int n)
 {
@@ -652,12 +796,25 @@ static size_t pack(item *it, int n)
         }
     const char *ms = getenv("NWC_MEM_SEARCH");
     const long iters = ms ? atol(ms) : 0;
-    const size_t t = iters > 0 ? pack_search(it, n, bo, bb, best, iters) : (size_t)-1;
+    size_t t = (size_t)-1;
+    if (iters > 0) {   /* (the search's answer for these items found again: pack_memo) */
+        uint64_t key[2];
+        pack_key(it, n, bo, bb, best, iters, key);
+        if (!pack_memo_get(key, it, n, &t)) {
+            t = pack_search(it, n, bo, bb, best, iters);
+            pack_memo_put(key, it, n, t, t <= best);
+        }
+    }
     if (iters > 0 && nwc_mem_report()) fprintf(stderr, "nwc mem pack: searched %ld orders: %.1f -> %.1f MB\n", iters, (double)best / 1e6, (double)(t < best ? t : best) / 1e6);
     if (t <= best) best = t;
     else
         for (int i = 0; i < n; i++) it[i].off = off[i];
     free(off);
+    if (nwc_mem_report()) {   /* (the placement's fingerprint: two runs or builds that should pack alike compared) */
+        uint64_t h = 1469598103934665603ull;
+        for (int i = 0; i < n; i++) h = (h ^ it[i].off) * 1099511628211ull;
+        fprintf(stderr, "nwc mem pack: %d buffers, offsets %016llx\n", n, (unsigned long long)h);
+    }
     if (getenv("NWC_PACK_CHECK")) {   /* (debugging: no two buffers live at once share an address) */
         int bad = 0;
         for (int i = 0; i < n; i++)
