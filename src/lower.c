@@ -43,30 +43,28 @@ static int by_key(const void *a, const void *b)
     return x != y ? x - y : (s->t->id > t->t->id) - (s->t->id < t->t->id);
 }
 
-/* a loss term computed as soon as its operands are: a sum to a few values (64 or fewer) of a large tensor (2^20 or more), the
-   elementwise, movement and quantising nodes below it, one conv among them (a head), and, below that, elementwise ones, one of
-   them reading the step's data (an input: the target), at the place of the latest node they read that is not theirs, not
-   where they were made (constants first). mega2 at P1024 made its 16 level-0 slabs, its 16 heads, then their 16 loss terms
-   (MEGA2_SLAB: nt_slice of the heads' concat, each a slab's own): every slab's 1 GB bf16 head output kept to the forward pass's
-   end, 16 GB at the step's peak. Now each slab's head and term follow it: dry, RTX PRO 6000 (NWC_VRAM=94000M, e2m1 weights)
+/* a loss term computed as soon as its operands are: a sum to a few values (64 or fewer) of a large tensor (2^20 or more) and the
+   elementwise and movement nodes below it, one of them reading the step's data (an input: the target), at the place of the
+   latest node they read that is not theirs, not where they were made (constants first). mega2 at P1024 made its 16 level-0
+   slabs and their heads, then their 16 loss terms (MEGA2_SLAB: nt_slice of the heads' concat, each a slab's own): every
+   slab's 1 GB bf16 head output kept to the forward pass's end, 16 GB at the step's peak. Now each term follows its head: dry, RTX PRO 6000 (NWC_VRAM=94000M, e2m1 weights)
    live peak 184 -> 159 GB, planned host (offloads) 34.0 -> 23.7 GB, arena 93.6 -> 91.2 GB, offloads' estimate 5.96 -> 4.21 s.
    The order stays a topological one: a node's key at least its operands', ties by creation. NWC_LOSS_ASAP=0: creation order */
 static int la_op(nwc_op o)
 {
-    return (o >= OP_NEG && o <= OP_QUANT) || (o >= OP_ADD && o <= OP_WHERE) || o == OP_SUM || o == OP_AMAX || (o >= OP_RESHAPE && o <= OP_FLIP);
+    return (o >= OP_NEG && o <= OP_CAST) || (o >= OP_ADD && o <= OP_WHERE) || o == OP_SUM || o == OP_AMAX || (o >= OP_RESHAPE && o <= OP_FLIP);
 }
-static uint64_t la_key(nt_node *n, int d, keyed *ks, uint64_t *memo, int *data, int conv)
+static uint64_t la_key(nt_node *n, int d, keyed *ks, uint64_t *memo, int *data)
 {
     if (n->op == OP_INPUT) return *data = 1, 0;
     if (is_leaf(n)) return 0;
     keyed *e = &ks[n->lix - 1];
     if (n->op == OP_CONST || n->op == OP_ARANGE) return memo[n->lix - 1] = 1, 0;   /* (no operands: placed first) */
-    const int cv = conv && n->op == OP_CONV;   /* (one conv: a head) */
-    if (d >= 24 || (!la_op(n->op) && !cv)) return e->k;
+    if (d >= 24 || !la_op(n->op)) return e->k;
     if (memo[n->lix - 1]) return memo[n->lix - 1] - 1;
     uint64_t m = 0;
     for (int i = 0; i < n->nin; i++) {
-        const uint64_t k = la_key(n->in[i], d + 1, ks, memo, data, cv ? 0 : conv);
+        const uint64_t k = la_key(n->in[i], d + 1, ks, memo, data);
         if (k > m) m = k;
     }
     memo[n->lix - 1] = m + 1;
@@ -92,7 +90,7 @@ static void loss_asap(graph *g, keyed *ks)
         if (!memo) memo = calloc((size_t)g->n + 1, sizeof *memo);
         else memset(memo, 0, ((size_t)g->n + 1) * sizeof *memo);
         int data = 0;
-        const uint64_t k = la_key(t, 0, ks, memo, &data, 1);
+        const uint64_t k = la_key(t, 0, ks, memo, &data);
         if (data && k < ks[i].k) la_set(t, 0, ks, memo);
     }
     free(memo);
