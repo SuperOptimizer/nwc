@@ -455,16 +455,21 @@ seed() {
 }
 
 # ---- local prep: the checkout, the build, the cache (shared by gpuN and cpu) ----
+# (beside the remote hosts' preps, which need none of it: the seed's copy of the warm cache took 56-117 s, 2026-12-19, that
+# every pod waited for. The local hosts' preps and the pre-flight wait for it (WORK/local.ok); failed, it stops the run)
 LOCALS=; for h in $HOSTS; do [ "$(kind "$h")" = local ] && LOCALS="$LOCALS $h"; done
-if [ -n "$LOCALS" ]; then
+localprep() {
     t0=$(date +%s)
     mkdir -p "$WORK/src" && git -C "$REPO" archive "$FULL" | tar -C "$WORK/src" -xf - && echo "$FULL" > "$WORK/src/.sha"
     seed "$WORK/cache"
     t1=$(date +%s); tline "seed cache (local, $SEEDHOW)" local "$t0" "$t1" 0 ""
     out=$(cd "$WORK/src" && make -s -j"$(nproc)" MCC="$MCC" all examples 2>&1); rc=$?
     t2=$(date +%s); tline "build nwc+examples (local)" local "$t1" "$t2" $rc ""
-    [ $rc = 0 ] || { printf '%s\n' "$out" | grep -i -m5 error; echo "intgate: local build failed"; exit 1; }
-fi
+    if [ $rc != 0 ]; then
+        printf '%s\n' "$out" | grep -i -m5 error; echo "local build failed" > "$WORK/preflight.fail"; kill -TERM $$; return 1
+    fi
+    : > "$WORK/local.ok"
+}
 # pre-flight (scripts/precheck.sh's checks, -P: not): lint and the quick CPU suite on the built tree - a new warning failed 5 of
 # 16 gates' cpu jobs an hour in. Beside the hosts' preps, not before them (the pods' fetch and builds took 75 s that waited
 # for its 38 s, 2026-12-18): failed, it stops the run - every host's prep and job, its rented pods terminated (the TERM trap
@@ -485,6 +490,7 @@ preflight() {
        echo "pre-flight cpu quick failed: ${r:-no summary} ($WORK/quick.log)" > "$WORK/preflight.fail"; kill -TERM $$; return 1 ;;
     esac
 }
+[ -n "$LOCALS" ] || : > "$WORK/local.ok"
 { [ -n "$LOCALS" ] && [ $PRE = 1 ]; } || : > "$WORK/preflight.ok"
 
 # ---- the queue: a host takes the longest job it can run ----
@@ -569,7 +575,7 @@ hrun() {   # HOST ARGS: intgate-host.sh ARGS on HOST
 }
 # a remote host's prep: the checkout and the compiler (an ssh host: uploaded from here; a pod: from GitHub, nothing
 # uploaded but this script), the warm cache when it has another (pods run -W nowarm), the host script
-ASHURL=${ASHURL:-https://dl.ash2txt.org/community-uploads/forrest/nwc-warm}
+ASHURL=${ASHURL:-https://dl.ash2txt.org/community-uploads/forrest/nwc-warm} ASHDIR=${WARMASH_DIR:-/data/nwc-warm-ash}
 ashstart() {   # HOST DIR: the ash bundles of mcc-MCCREV fetched on the pod in the background (DIR/ash.log; DIR/ash.done at the end)
     [ "$(kind "$1")" = pod ] && [ "${ASHPULL:-1}" = 1 ] && [ -n "$MCCREV" ] || return 0
     ASHT0=$(date +%s)
@@ -644,7 +650,18 @@ rprep() {
             # the image's own (the pod image: /usr/mcc, /usr/linux-x64, /usr/cuda, the layout of an install)
             rsh "$h" "rm -rf $d/mcc && mkdir -p $d/mcc && for f in mcc linux-x64 cuda VERSION; do ln -s /usr/\$f $d/mcc/\$f; done && { ! [ -x /usr/bin/mcuda-smi ] || ln -s /usr/bin/mcuda-smi $d/mcc/mcuda-smi; } && echo $MCCID > $d/mcc/.id" || return 1
             tline "image mcc" "$h" "$t1" "$(date +%s)" 0 "$MCCREV"
+        elif [ "$(kind "$h")" = pod ] && [ "${ASHMCC:-1}" = 1 ] && ish=$(cat "$ASHDIR/mcc-$MCCREV/mcc-install.tzst.sha256" 2>/dev/null) &&
+            [ -n "$ish" ] && rsh "$h" "rm -rf $d/mcc && mkdir -p $d/mcc && cd $d/mcc &&
+                curl -sf -m 300 -o ../mcc-install.tzst $ASHURL/mcc-$MCCREV/mcc-install.tzst &&
+                [ \"\$(sha256sum < ../mcc-install.tzst | cut -d' ' -f1)\" = $ish ] && zstd -q -dc ../mcc-install.tzst | tar -xf - &&
+                [ \"\$(cksum < mcc | cut -d' ' -f1)\" = $MCCID ] && rm -rf linux-x64/ext && cp -r /usr/linux-x64/ext linux-x64/ext &&
+                { [ ! -x microbuild ] || [ ! -w /usr/bin ] || ln -sf $d/mcc/microbuild /usr/bin/microbuild; } && echo $MCCID > .id" < /dev/null; then
+            # this desk's own install of it (the one the gate runs, byte for byte: the kernel cache's key), from the public mirror
+            # (scripts/warmash.sh mcc, pushed by a passing gate), its tarball checked against this desk's hash and its mcc against
+            # MCCID; the image's ext. Not there or not matching: built from GitHub below (25-150 s a pod). ASHMCC=0: not tried
+            tline "fetch mcc (ash)" "$h" "$t1" "$(date +%s)" 0 "$MCCREV"
         elif [ "$(kind "$h")" = pod ]; then
+            [ "${ASHMCC:-1}" = 1 ] && [ -n "${ish:-}" ] && echo "intgate: $h: warning: the mirror's mcc-$MCCREV install did not fetch or match: built from GitHub" >&2
             # microc at that revision from GitHub, built on the pod (scripts/podmcc.sh; the image's ext reused)
             { rsh "$h" "cat > $d/podmcc.sh" < "$here/scripts/podmcc.sh" &&
                 rsh "$h" "sh $d/podmcc.sh $MCCREV $d/mcc && echo $MCCID > $d/mcc/.id"; } ||
@@ -716,7 +733,8 @@ worker() {   # HOST: prep, then jobs until the queue has none for it
     pf=$WORK/prep-$(echo "$h" | tr -c 'a-zA-Z0-9\n' _)
     # (a remote host's prep tried twice, 20 s apart: a fresh pod's first ssh or GitHub fetch can fail; its reason kept)
     for try in 1 2; do
-        if [ "$(kind "$h")" = local ]; then mkdir -p "$WORK/h/$h"; (NOBUILD=1 hrun "$h" prep > "$pf" 2>&1) &
+        if [ "$(kind "$h")" = local ]; then mkdir -p "$WORK/h/$h"
+            (while [ ! -f "$WORK/local.ok" ]; do sleep 2; done; NOBUILD=1 hrun "$h" prep > "$pf" 2>&1) &
         else (rprep "$h" > "$pf.rprep" 2>&1 || { echo "RESULT FAIL remote prep: $(grep -v '^$' "$pf.rprep" | tail -1)"; exit 1; }
               hrun "$h" prep 2>&1) > "$pf" 2>&1 & fi
         pp=$!
@@ -833,7 +851,8 @@ stopped() {
 }
 trap stopped INT TERM
 : > "$WORK/podusage"
-[ -f "$WORK/preflight.ok" ] || { preflight & }
+touch "$WORK/seed.mark"   # (before any host's prep: what a host compiles from here on is newer, for the warm update)
+if [ -n "$LOCALS" ]; then { localprep && { [ -f "$WORK/preflight.ok" ] || preflight; }; } & fi
 for h in $HOSTS; do worker "$h" & done
 wait
 T1=$(date +%s)
@@ -937,8 +956,8 @@ if { [ $ok = 1 ] && [ $UPDATE = 1 ]; } || [ $UPDATE = 2 ]; then
     # ... and the public one (dl.ash2txt.org, mcc-MCCREV, scripts/warmash.sh seed: its leak check refuses a bundle with a path,
     # host, user or IP): what this run added, one bundle the next gates' pods pull; in the background, the verdict waits for
     # none of it. ASHSEED=0: not
-    if [ "${ASHSEED:-1}" = 1 ] && [ -n "$MCCREV" ] && [ -f "$WORK/seed.mark" ] && [ "$nf" != 0 ] && [ -r "${ASH:-/data/recon/p1756/ash.sh}" ]; then
-        setsid sh "$here/scripts/warmash.sh" seed "mcc-$MCCREV" "$WORK/cache" "$WORK/seed.mark" > "$WORK/ashseed.log" 2>&1 < /dev/null &
+    if [ "${ASHSEED:-1}" = 1 ] && [ -n "$MCCREV" ] && [ -f "$WORK/seed.mark" ] && [ -r "${ASH:-/data/recon/p1756/ash.sh}" ]; then
+        setsid sh -c "sh '$here/scripts/warmash.sh' mcc 'mcc-$MCCREV' '$MCCDIR'; sh '$here/scripts/warmash.sh' seed 'mcc-$MCCREV' '$WORK/cache' '$WORK/seed.mark'" > "$WORK/ashseed.log" 2>&1 < /dev/null &
         echo "intgate: its new entries go to $ASHURL/mcc-$MCCREV in the background ($WORK/ashseed.log)"
     fi
 fi
