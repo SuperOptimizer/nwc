@@ -1305,3 +1305,32 @@ static int test_jit_churn(void)
     return bad;
 }
 NWC_TEST_F(jit_churn, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* the schedule search's winner is shared by a graph's siblings (jit.c nwc_sched_share_path): a conv at another dilation finds it,
+   another input size or another structure does not (12-18: mega aug2's RandConv dilations searched again each, ~25 s a variant) */
+static char *share_of(int64_t n, int dil, int relu)
+{
+    static float z[24 * 24 * 24];
+    nt_step_begin();
+    nt x = nt_input(NT_F32, 5, (int64_t[]){1, 1, n, n, n}, z), w = nt_input(NT_F32, 5, (int64_t[]){1, 1, 3, 3, 3}, z);
+    nt y = nt_conv(x, w, nullptr, (int[]){dil, dil, dil}, (int[]){dil, dil, dil}, 1);
+    if (relu) y = nt_relu(y);
+    const int kind[1] = {0};
+    char *a = nwc_graph_key(1, &y, kind, nullptr, BK_GPU), *p = nwc_sched_share_path(1, &y, kind, nullptr, BK_GPU);
+    free(a);
+    nt_step_end();
+    return p;
+}
+static int test_sched_share(void)
+{
+    char *a = share_of(16, 1, 0), *b = share_of(16, 3, 0), *c = share_of(24, 1, 0), *d = share_of(16, 1, 1);
+    const int bad = !a || !b || !c || !d || strcmp(a, b) || !strcmp(a, c) || !strcmp(a, d);
+    setenv("NWC_SEARCH_SHARE", "0", 1);
+    char *e = share_of(16, 1, 0);
+    unsetenv("NWC_SEARCH_SHARE");
+    printf("  dilation 1 / 3: %s; another size: %s; another op: %s; NWC_SEARCH_SHARE=0: %s\n", a && b && !strcmp(a, b) ? "shared" : "apart",
+           a && c && !strcmp(a, c) ? "shared" : "apart", a && d && !strcmp(a, d) ? "shared" : "apart", e ? "a path" : "none");
+    free(a), free(b), free(c), free(d), free(e);
+    return bad || e;
+}
+NWC_TEST_F(sched_share, NWC_T_QUICK);

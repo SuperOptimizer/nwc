@@ -210,10 +210,10 @@ static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kin
         for (int k = 0; k < t->nin; k++) sbc(b, '<'), sbi(b, t->in[k]->lix - 1);
         uint64_t c;
         memcpy(&c, &t->c, 8);
-        if (t->op == OP_CONST && shapes) sbc(b, 'c'), sbu(b, c, 16);
+        if (t->op == OP_CONST && shapes == 1) sbc(b, 'c'), sbu(b, c, 16);
         for (int d = 0; shapes && d < NT_MAXDIM; d++)
             if (t->a[d] || t->b[d]) sbc(b, 'a'), sbi(b, d), sbc(b, '='), sbi(b, t->a[d]), sbc(b, '/'), sbi(b, t->b[d]);
-        if (t->op >= OP_CONV)
+        if (t->op >= OP_CONV && shapes < 2)
             for (int d = 0; d < 11; d++) sbc(b, '.'), sbi(b, t->cv[d]);
         if (t->smask && t->smask->lix > 0) sbc(b, 'm'), sbi(b, t->smask->lix - 1), sbc(b, '/'), sbi(b, t->sblk[0]);
         sbc(b, ';');
@@ -226,6 +226,16 @@ static void key_of(const graph *g, int nr, nt_node *const *roots, const int *kin
     b->s[b->n] = 0;
 }
 
+/* shapes 2: the sizes, but no constants and no conv attributes (stride, padding, dilation): the schedule search's siblings */
+char *nwc_graph_shkey(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend)
+{
+    graph g;
+    collect(nr, roots, &g);
+    sbuf b = {0};
+    key_of(&g, nr, roots, kinds, targets, backend, 2, &b);
+    release(&g);
+    return b.s;
+}
 char *nwc_graph_key(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend)
 {
     graph g;
