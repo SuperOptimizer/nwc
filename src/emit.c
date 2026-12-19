@@ -678,10 +678,11 @@ static int qst_v32(const kern *k, int *lds)
     }
     return nl;
 }
-/* a bf16 writer of 8- or 16-channel blocks, all the tensor's channels (at most 256) one tile: 32 positions x every block, a warp's
+/* a bf16 writer of 8- or 16-channel blocks, all the tensor's channels (at most 128) one tile: 32 positions x every block, a warp's
    lanes the positions, the warps the channels in turn (a block's own channel c each), the position's index terms again a block;
    then 16-byte stores of the tile's contiguous run (positions x channels). The one-block tile of 32 positions (qst_pf) stored 2 bytes
-   a thread, half its threads idle: n2i's 72-channel concat writer with its inline upsample at x2.0-2.9 its floor. NWC_QST_ALL=0: not */
+   a thread, half its threads idle: n2i's 72-channel concat writer with its inline upsample at x2.1 its floor, now x1.4 (41.0 -> 28.0 ms,
+   RTX 5060 Ti, job 1148). NWC_QST_ALL=0: not */
 static int qst_all(const kern *k)
 {
     static int off = -1;
@@ -690,7 +691,7 @@ static int qst_all(const kern *k)
         k->red[0] % 8 || k->red[0] > 32 || qst_cl(k) || !qst_pf(k))
         return 0;
     const int64_t nb = k->shape[k->rank - 1];
-    return nb * k->red[0] <= 256 ? (int)nb : 0;
+    return nb * k->red[0] <= 128 ? (int)nb : 0;   /* (n2i's 144-channel writer, 16-channel blocks: 7.1 -> 11.3 ms, job 1148) */
 }
 static int qst_wide(const kern *k)
 {
