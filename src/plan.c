@@ -685,7 +685,8 @@ static size_t pack_search(item *it, int n, int order, int best, size_t cur, long
 /* The search's answers kept (NWC_MEM_SEARCH): a program's builds pack the same items again (distill: ~11 searches a build,
    several the same), and every run of it does. Keyed by two hashes of everything the search reads - the items' sizes and
    live ranges, the order and placement it starts from, the arena to beat, the tries - the top and the offsets (when it beat
-   that arena) kept in this process and in <cache>/mempack (a few hundred kB a program; not in the warm bundles). */
+   that arena) kept in this process and in <cache>/mempack (a few hundred kB a program), shipped in the warm bundles
+   (warmash.sh): a pod's first build finds a search another run on that device made. */
 static void pack_key(const item *it, int n, int order, int best, size_t cur, long iters, uint64_t key[2])
 {
     uint64_t h = 1469598103934665603ull, g = 0x84222325cbf29ce4ull;
@@ -797,15 +798,22 @@ static size_t pack(item *it, int n)
     const char *ms = getenv("NWC_MEM_SEARCH");
     const long iters = ms ? atol(ms) : 0;
     size_t t = (size_t)-1;
+    int memo = 0;
+    double st = 0;
     if (iters > 0) {   /* (the search's answer for these items found again: pack_memo) */
         uint64_t key[2];
         pack_key(it, n, bo, bb, best, iters, key);
-        if (!pack_memo_get(key, it, n, &t)) {
+        const double s0 = nwc_wall();
+        memo = pack_memo_get(key, it, n, &t);
+        if (!memo) {
             t = pack_search(it, n, bo, bb, best, iters);
             pack_memo_put(key, it, n, t, t <= best);
         }
+        st = nwc_wall() - s0;
     }
-    if (iters > 0 && nwc_mem_report()) fprintf(stderr, "nwc mem pack: searched %ld orders: %.1f -> %.1f MB\n", iters, (double)best / 1e6, (double)(t < best ? t : best) / 1e6);
+    if (iters > 0 && nwc_mem_report())
+        fprintf(stderr, "nwc mem pack: searched %ld orders: %.1f -> %.1f MB (%s, %.1f s)\n", iters, (double)best / 1e6, (double)(t < best ? t : best) / 1e6,
+                memo ? "remembered" : "searched", st);
     if (t <= best) best = t;
     else
         for (int i = 0; i < n; i++) it[i].off = off[i];

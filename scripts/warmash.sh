@@ -2,7 +2,8 @@
 # warmash.sh push KEY TAR | seed KEY CACHE [NEWER-THAN] | mcc KEY DIR | merge KEY | gc KEEP | leak TAR  (on forlindesk2)
 # The public kernel cache on dl.ash2txt.org (the user's choice, 12-18): https://dl.ash2txt.org/community-uploads/forrest/nwc-warm/KEY/
 # holds index.txt (one bundle name a line, oldest first) and the bundles, each a tar.zst of GPU cache entries (NWC_CACHE layout:
-# *.ptx.zst, *.so, mcudahw/*.cubin, tune/, sched/, prec/; the CPU kernels' .so are keyed by the host's instruction set as well,
+# *.ptx.zst, *.so, mcudahw/*.cubin, tune/, sched/, prec/, mempack/ (plan.c's memory-search answers, by device: a P1024 distill
+# plans 7 programs, each a 3000-order search); the CPU kernels' .so are keyed by the host's instruction set as well,
 # so an instance finds those a host with its extensions made). KEY: mcc-<rev>. Instances fetch it over plain HTTPS (mega's mtjob.sh), no
 # credentials; only this desk uploads, over sftp (lftp via ASH, recon's wrapper: the password from ~/ash2txt, never printed).
 # A local mirror (W, /data/nwc-warm-ash/KEY/) holds what was uploaded. Every bundle is checked for desk paths, hostnames, user
@@ -20,7 +21,7 @@ leak() {   # (0: clean; prints what it found otherwise)
     T=$(mktemp -d "$W/.leak.XXXXXX") || return 1
     zstd -q -dc --long=27 "$1" | tar -C "$T" -xf - || { rm -rf "$T"; echo "leak: unpack failed"; return 1; }
     ln_=$(find "$T" -type f | wc -l)
-    h=$(cd "$T" && { find . -type f | grep -vE '^\./([0-9a-f]+\.ptx\.zst|[0-9a-f]+\.so|mcudahw/[0-9a-f]+\.cubin|(tune|sched|prec)/[^/]+)$';
+    h=$(cd "$T" && { find . -type f | grep -vE '^\./([0-9a-f]+\.ptx\.zst|[0-9a-f]+\.so|mcudahw/[0-9a-f]+\.cubin|(tune|sched|prec|mempack)/[^/]+)$';
         grep -rlaE '/home/|/data/|/root/|/tmp/|/usr/|forlindesk|forrest|([0-9]{1,3}\.){3}[0-9]{1,3}' . ;
         for z in $(find . -name '*.ptx.zst'); do zstd -q -dc "$z" | grep -qaE '/home/|/data/|/root/|/tmp/|/usr/|forlindesk|forrest' && echo "$z"; done; } | head -5)
     rm -rf "$T"
@@ -50,7 +51,7 @@ push)
 seed)
     K=$2 C=$3 N=${4:-}; S=$(mktemp -d "$W/.seed.XXXXXX") || exit 1
     (cd "$C" && find . -type f \( \( -name '*.ptx.zst' -o -name '*.so' \) -path './*' ! -path './*/*' -o -path './mcudahw/*.cubin' -o -path './tune/*' \
-        -o -path './sched/*' -o -path './prec/*' \) ! -name '*.lock' ! -name '*.tmp' ${N:+-newer "$N"} | LC_ALL=C sort) > "$S.list"
+        -o -path './sched/*' -o -path './prec/*' -o -path './mempack/*' \) ! -name '*.lock' ! -name '*.tmp' ${N:+-newer "$N"} | LC_ALL=C sort) > "$S.list"
     [ -s "$S.list" ] || { rm -rf "$S" "$S.list"; echo "warmash: nothing to seed"; exit 0; }
     (cd "$C" && tar -cf - -T "$S.list") | nice -n 19 zstd -q -19 -T8 --long=27 -o "$S.tar.zst" || { rm -rf "$S" "$S.list" "$S.tar.zst"; exit 1; }
     echo "warmash: $(wc -l < "$S.list") entries, $(($(wc -c < "$S.tar.zst") / 1000000)) MB"
