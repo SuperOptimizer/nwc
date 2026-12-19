@@ -1586,7 +1586,8 @@ static void **cargs(ctune *t, int c)
    job 1276, tune picks c6d9403). The default (candidate 0) is kept whatever its frame. (weak: an mcc without
    __mcuda_local_bytes keeps them all) */
 extern int __mcuda_local_bytes(struct __mcuda_module *m, const char *kernel) __attribute__((weak));
-static int tune_lmem_over(struct __mcuda_module *m, const char *kn)
+static int conv_desc(const kern *k, char *sg, size_t n);
+static int lmem_over_bytes(double lb)   /* (lb bytes a thread: over NWC_TUNE_LMEM of the device's memory for every thread it holds) */
 {
     static double cap = -1, thr;
     if (cap < 0) {
@@ -1596,9 +1597,55 @@ static int tune_lmem_over(struct __mcuda_module *m, const char *kn)
         if (!cudaGetDeviceProperties(&dp, 0))
             cap = (e ? atof(e) : 0.05) * (double)dp.totalGlobalMem, thr = (double)dp.multiProcessorCount * dp.maxThreadsPerMultiProcessor;
     }
-    if (!__mcuda_local_bytes || cap <= 0) return 0;
-    const int lb = __mcuda_local_bytes(m, kn);
-    return lb > 0 && (double)lb * thr > cap;
+    return cap > 0 && lb > 0 && lb * thr > cap;
+}
+static int tune_lmem_over(struct __mcuda_module *m, const char *kn)
+{
+    if (!__mcuda_local_bytes) return 0;
+    return lmem_over_bytes(__mcuda_local_bytes(m, kn));
+}
+/* The same at the use: picks are keyed by a conv's geometry without its extents (shipped picks across nets, the tune cache),
+   so one tuned where its code had no frame can have one here. A tuned conv whose compiled text (PTX: mcc's local array,
+   __local_depot) is over the budget takes its default schedule instead, said on stderr, and the program is built again
+   (c6d9403's pick for geom 8613321c7375d073, tuned under ufsm_tiny's infer: in mega2 train 3 256 a 45 KB frame, refused,
+   the run aborted). Returns how many convs were set back */
+static int lmem_use_check(jprog *p, char **paths, int np, const int *kpart, const int *home)
+{
+    int n = 0;
+    char **txt = calloc((size_t)(np ? np : 1), sizeof *txt);
+    for (int i = 0; i < p->nk; i++) {
+        kern *k = &p->k[i];
+        int tuned = 0;
+        for (int j = 0; j < NWC_DV; j++) tuned |= k->dv[j] != 0;
+        if (k->kind != K_CONV || !tuned || home[i] != i) continue;
+        const int q = kpart[i];
+        if (!txt[q]) {
+            FILE *f = fopen(paths[q], "rb");
+            if (!f) continue;
+            fseek(f, 0, SEEK_END);
+            const long len = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            txt[q] = malloc((size_t)len + 1);
+            txt[q][fread(txt[q], 1, (size_t)len, f)] = 0;
+            fclose(f);
+        }
+        long most = 0;
+        char pat[64];
+        snprintf(pat, sizeof pat, ".entry %s", p->kn[i]);
+        for (const char *e = strstr(txt[q], pat); e; e = strstr(e + 1, pat)) {   /* (each of its entries: _f and the rest too) */
+            const char *end = strstr(e + 1, ".entry "), *d = strstr(e, "__local_depot[");
+            if (d && (!end || d < end)) most = atol(d + 14) > most ? atol(d + 14) : most;
+        }
+        if (!lmem_over_bytes((double)most)) continue;
+        char sg[400] = "";
+        if (!conv_desc(k, sg, sizeof sg)) sg[0] = 0;
+        fprintf(stderr, "nwc: kernel %d (%s): its tuned schedule keeps %ld bytes of local memory a thread, over NWC_TUNE_LMEM: the default taken (%s)\n", i,
+                p->kn[i], most, sg);
+        memset(k->dv, 0, sizeof k->dv), n++;
+    }
+    for (int q = 0; q < np; q++) free(txt[q]);
+    free(txt);
+    return n;
 }
 /* its buffers allocated and each candidate loaded, by a launch of one block (that costs nothing to run) */
 static void tune_prep(jprog *p, void **scratch, ctune *t)
@@ -2400,6 +2447,8 @@ static void build(jprog *p)
             for (int s = 0; s < p->nslot; s++) scr_free1(scr, s);
             free(scr);
         }
+        int lmem_rebuilt = 0;   /* (lmem_use_check: built again once, with the convs it set back to their defaults) */
+    lmem_rebuild:
         /* a conv's packing kernel lays the weights out for the plan the conv took (direct or Winograd) */
         for (int i = 0; i < p->nk; i++)
             if (p->k[i].kind == K_CONV && !p->k[i].dc[0])
@@ -2502,6 +2551,12 @@ static void build(jprog *p)
         const double je1 = nwc_wall();
         if (!cached) pool_open();
         char **paths = nwc_cc_many(srcs, np, 1);
+        if (!lmem_rebuilt && !getenv("NWC_NO_LMEM_CHECK") && lmem_use_check(p, paths, np, kpart, home)) {
+            for (int s = 0; s < np; s++) free(paths[s]), free(srcs[s]);
+            free(paths), free(srcs), free(k0), free(kpart), free(home), free(p->kn);
+            p->kn = nullptr, lmem_rebuilt = 1;
+            goto lmem_rebuild;
+        }
         const double je2 = nwc_wall();
         struct __mcuda_module **mods = malloc(sizeof *mods * (size_t)np);
         for (int s = 0; s < np; s++) mods[s] = ptx_module(paths[s]), mods[s]->name = "nwc", free(srcs[s]);
