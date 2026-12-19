@@ -3208,7 +3208,12 @@ static void enqueue_kernels(jprog *p, void **B)
         else if (prof) {
             float ms = 0;
             ck(cudaEventRecord(ev[1], gstream), "event");
-            ck(cudaEventSynchronize(ev[1]), "profile");
+            const cudaError_t pe_ = cudaEventSynchronize(ev[1]);
+            if (pe_) {   /* (the kernel that failed, by name and what it is: a P1024 fault named only "profile" before) */
+                profent d = {0};
+                prof_desc(p, i, &d);
+                nwc_fail("profile: kernel %d %s (%s): CUDA error %d (%s)", i, p->kn ? p->kn[i] : kname(i), d.what, (int)pe_, cudaGetErrorString(pe_));
+            }
             ck(cudaEventElapsedTime(&ms, ev[0], ev[1]), "event");
             prof_note(p, i, ms * 1e-3);
         }
