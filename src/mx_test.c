@@ -905,7 +905,7 @@ NWC_TEST_F(gn_unfused, NWC_T_HW | NWC_T_PLAIN);
 /* a staged rounding (lower.c L.sq: each block-scaled conv's staging rounds its input expression, GroupNorm + SiLU of a stored
    conv output) against stored once by a QST kernel (NWC_SQ=0): the same bits; e4m3 (NWC_ACT=fp8) and e2m1 widened onto the e4m3
    mma (NWC_ACT=mx4 NWC_MXF4=0: the "mx4q" kind of mega2's student job, x6-8 its floor staged; stored once by default, NWC_SQ_W4=1
-   staged) */
+   staged) and on e2m1 weights (kind::mxf4; stored once by default, NWC_SQ_F4=1 staged) */
 static int sq_case(const char *act, int f4w)
 {
     const int64_t xs[5] = {1, 64, 8, 9, 40}, w0s[5] = {64, 64, 3, 3, 3}, w1s[5] = {32, 64, 3, 3, 3};
@@ -921,7 +921,7 @@ static int sq_case(const char *act, int f4w)
         setenv("NWC_GEMM", "bf16", 1), setenv("NWC_ACT", act, 1);
         if (f4w) setenv("NWC_MXF4", "0", 1);
         if (m) setenv("NWC_SQ", "0", 1);
-        else setenv("NWC_KLIST", kl, 1), setenv("NWC_SQ_W4", "1", 1);   /* (staged: e2m1 onto the e4m3 mma is stored once by default) */
+        else setenv("NWC_KLIST", kl, 1), setenv("NWC_SQ_W4", "1", 1), setenv("NWC_SQ_F4", "1", 1);   /* (staged: e2m1 is stored once by default) */
         nwc_jit_reset();
         nwc_set_backend(BK_GPU);
         nt W0 = nt_param("w0", 5, w0s), W1 = nt_param("w1", 5, w1s);
@@ -933,7 +933,7 @@ static int sq_case(const char *act, int f4w)
         o[m] = malloc(sizeof(float) * (size_t)ny), nt_out(z, o[m]);
         nt_step_end();
         nt_free_all();
-        unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_MXF4"), unsetenv("NWC_SQ"), unsetenv("NWC_KLIST"), unsetenv("NWC_SQ_W4");
+        unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_MXF4"), unsetenv("NWC_SQ"), unsetenv("NWC_KLIST"), unsetenv("NWC_SQ_W4"), unsetenv("NWC_SQ_F4");
     }
     nwc_jit_reset();
     nwc_set_backend(BK_CPU);
