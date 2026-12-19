@@ -741,6 +741,10 @@ static char *tune_path(const char *key);
 static double prog_floor(const jprog *p);
 static struct __mcuda_module *ptx_module(const char *ptxp);
 static double mac_rate(int bf, const char *name);
+/* the rate of a kernel's class (nwc_conv_bf: 0 f32, 1 bf16, 2 e4m3 / mxf8, 3 e2m1 / kind::mxf4): mxf4 twice mxf8's (sm_120 GeForce,
+   vast job 730: 325 vs 163 TFLOPS; tcgen05 the same ratio) - it took bf16's rate, its floors 4x too high (mxf4 convs read x0.4-0.7,
+   job 1254) */
+static double mac_of(const double rate[3], int bf) { return bf >= 3 ? 2 * rate[2] : rate[bf == 2 ? 2 : bf ? 1 : 0]; }
 static double kern_floor(const kern *k)
 {
     static double bw, mac, rate[3];
@@ -759,7 +763,7 @@ static double kern_floor(const kern *k)
     if (!bw) return 0;
     const int gbf = gemm_prec() == GP_BF16;
     const int bf = k->kind == K_CONV ? k->rbf : k->kind == K_GEMM ? (k->gmx && nwc_gpu_has(GPU_MXMMA) ? 2 : gbf && !k->dfma) : 0;
-    const double fm = k->rbytes / bw, fc = k->rmacs / (mac * rate[bf == 2 ? 2 : bf ? 1 : 0]);
+    const double fm = k->rbytes / bw, fc = k->rmacs / (mac * mac_of(rate, bf));
     return fm > fc ? fm : fc;
 }
 static int tknob(const char *name, int dflt)
@@ -2796,7 +2800,7 @@ static void prof_dump(void)
         char fl[80] = "";
         if (bw > 0) {   /* the floor: the larger of the memory time and the tensor time */
             const int bf = profs[i].bf;
-            const double fm = profs[i].bytes / bw * 1e3, fc = profs[i].macs / (sms * clk * rate[bf == 2 ? 2 : bf ? 1 : 0]) * 1e3, f = fm > fc ? fm : fc;
+            const double fm = profs[i].bytes / bw * 1e3, fc = profs[i].macs / (sms * clk * mac_of(rate, bf)) * 1e3, f = fm > fc ? fm : fc;
             snprintf(fl, sizeof fl, " floor %.3f ms (%s) x%.1f", f, fm > fc ? "mem" : "mac", f > 0 ? ms / f : 0.0);
         }
         if (show && i < top)
@@ -2806,7 +2810,7 @@ static void prof_dump(void)
             double f = 0;
             if (bw > 0) {
                 const int bf = profs[i].bf;
-                const double fm = profs[i].bytes / bw, fc = profs[i].macs / (sms * clk * rate[bf == 2 ? 2 : bf ? 1 : 0]);
+                const double fm = profs[i].bytes / bw, fc = profs[i].macs / (sms * clk * mac_of(rate, bf));
                 f = fm > fc ? fm : fc;
             }
             nwc_lint_kernel(profs[i].id, what, profs[i].kn, profs[i].t, f, profs[i].n);
