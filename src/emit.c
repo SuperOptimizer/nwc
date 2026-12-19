@@ -536,9 +536,11 @@ static int qst_wide(const kern *k);
 static int qst_small(const kern *k);
 static int qst_v32(const kern *k, int *lds);
 static int qst_pt(const kern *k);
+static int qst_all(const kern *k);
 int64_t nwc_qst_tiles(const kern *k)
 {
     if (qst_small(k) || qst_v32(k, nullptr)) return (prod(k->shape, 0, k->rank) + 255) / 256;
+    if (qst_all(k)) return (prod(k->shape, 0, k->rank) / k->shape[k->rank - 1] + 31) / 32;
     const int64_t nb = k->shape[k->rank - 1], G = qst_wide(k), T = 32 * qst_pt(k);
     return (prod(k->shape, 0, k->rank) / nb + T - 1) / T * (G ? (nb + G - 1) / G : nb);
 }
@@ -675,6 +677,20 @@ static int qst_v32(const kern *k, int *lds)
         lds[nl++] = e;
     }
     return nl;
+}
+/* a bf16 writer of 8- or 16-channel blocks, all the tensor's channels (at most 256) one tile: 32 positions x every block, a warp's
+   lanes the positions, the warps the channels in turn (a block's own channel c each), the position's index terms again a block;
+   then 16-byte stores of the tile's contiguous run (positions x channels). The one-block tile of 32 positions (qst_pf) stored 2 bytes
+   a thread, half its threads idle: n2i's 72-channel concat writer with its inline upsample at x2.0-2.9 its floor. NWC_QST_ALL=0: not */
+static int qst_all(const kern *k)
+{
+    static int off = -1;
+    if (off < 0) off = getenv("NWC_QST_ALL") && !atoi(getenv("NWC_QST_ALL"));
+    if (off || k->kind != K_QST || !k->p.prog || k->p.prog->backend != BK_GPU || (int)k->p.prog->slot[k->out].dt != ST_BF16 || k->nst || k->nxo ||
+        k->red[0] % 8 || k->red[0] > 32 || qst_cl(k) || !qst_pf(k))
+        return 0;
+    const int64_t nb = k->shape[k->rank - 1];
+    return nb * k->red[0] <= 256 ? (int)nb : 0;
 }
 static int qst_wide(const kern *k)
 {
@@ -831,6 +847,32 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
                (long long)S);
         }
         sb(b, "    }\n}\n");
+        lv_free(&L);
+        return;
+    }
+    const int GA = cu ? qst_all(k) : 0;
+    if (GA) {
+        const int CW = GA * bw;   /* (the tile's channels: a position's run of CW bf16, 16 bytes a store) */
+        sb(b, "    __shared__ float qt[%d];\n", 33 * CW);
+        sb(b, "    for (int64_t tb = blockIdx.x; tb < %s; tb += gridDim.x) {\n", num('l', nwc_qst_tiles(k)));
+        sb(b, "        const int64_t pos0 = tb * 32;\n        const int pl = threadIdx.x & 31, ok = pos0 + pl < %s;\n", num('l', np));
+        sb(b, "        #pragma unroll\n        for (int g = 0; g < %d; g++) {\n", GA);
+        sb(b, "            const int64_t p = (ok ? pos0 + pl : %s) * %d + g;\n", num('l', np - 1), GA);
+        unravel_vars(b, k, 0, r, k->shape, "p", 12);
+        emit_level(b, &L, 1, 12);
+        sb(b, "            #pragma unroll\n            for (int i = 0; i < %d; i++) {\n                const int c = (int)(threadIdx.x >> 5) + 8 * i;\n", (bw + 7) / 8);
+        sb(b, "                const int64_t v%d = c;\n", r);
+        sub_lvl = L.lvl;
+        emit_sub(b, k, k->root, 16);
+        sub_lvl = nullptr;
+        sb(b, "                qt[(g * %d + c) * 33 + pl] = ok ? t%d : 0.0f;\n            }\n        }\n        __syncthreads();\n", bw, k->root);
+        sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", 32 * CW / 8);
+        sb(b, "            const int ql = e / %d, j = e %% %d * 8;\n            const int64_t pos = pos0 + ql;\n", CW / 8, CW / 8);
+        sb(b, "            if (pos < %s) {\n", num('l', np));
+        sb(b, "                uint4 u;\n");
+        for (int i = 0; i < 4; i++)
+            sb(b, "                u.%c = (uint32_t)nwc_stbf(qt[(j + %d) * 33 + ql]) | (uint32_t)nwc_stbf(qt[(j + %d) * 33 + ql]) << 16;\n", "xyzw"[i], 2 * i, 2 * i + 1);
+        sb(b, "                *(uint4 *)&b%d[pos * %d + j] = u;\n            }\n        }\n        __syncthreads();\n    }\n}\n", o, CW);
         lv_free(&L);
         return;
     }
