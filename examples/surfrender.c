@@ -8,7 +8,9 @@
        product of the column and row tangents). Layer k (0 .. 2N) samples the scan trilinearly at point + (k - N) * normal.
        --toward: the normals' sign chosen to point toward that segment's mesh (--away: away from it); otherwise as the cross
        product gives it. --res R: R voxels a pixel and a layer (default 1; 4.8 um on an 8.139 um scan: 0.5898).
-       --map A B: each sample v becomes A v + B, clamped to 1..255 (0, no scan, stays 0): a model's intensity domain. Writes OUTDIR/vol.u8 [2N+1][H][W], OUTDIR/mask.u8 [H][W] (255 on the surface) and prints
+       --map A B: each sample v becomes A v + B, clamped to 1..255 (0, no scan, stays 0): a model's intensity domain.
+       Writes OUTDIR/vol.u8 [2N+1][H][W], OUTDIR/mask.u8 [H][W] (255 on the surface), OUTDIR/surface.png (the mean of the 5
+       central layers, 8-bit: a presentation image) and prints
        "surfrender: D H W ..." with the share of surface pixels whose centre sample reads 0 (masked or outside the scan).
      build/examples/surfrender png MAP.f32 MASK.u8 H W OUT.png [--down F]
        a [H][W] map in [0, 1] as 8-bit grayscale (0 off the mask); --down F: block-averaged by F (a preview). */
@@ -277,6 +279,7 @@ static void *worker(void *arg)
     return nullptr;
 }
 
+static int png_gray(const char *path, const uint8_t *img, int64_t h, int64_t w);
 static double meta_scale(const char *dir)
 {
     char path[1024];
@@ -336,6 +339,18 @@ static int render(int argc, char **argv)
     FILE *f = fopen(path, "wb");
     if (!f || fwrite(J.vol, 1, (size_t)(J.D * J.H * J.W), f) != (size_t)(J.D * J.H * J.W)) { fprintf(stderr, "surfrender: cannot write %s\n", path); return 1; }
     fclose(f);
+    {   /* the CT on the surface: the mean of the 5 central layers */
+        uint8_t *sf = malloc((size_t)(J.H * J.W));
+        const int64_t HW = J.H * J.W, k0 = half >= 2 ? half - 2 : 0, k1 = half + 2 < J.D ? half + 2 : J.D - 1;
+        for (int64_t i = 0; i < HW; i++) {
+            int t = 0;
+            for (int64_t k = k0; k <= k1; k++) t += J.vol[k * HW + i];
+            sf[i] = (uint8_t)(t / (int)(k1 - k0 + 1));
+        }
+        snprintf(path, sizeof path, "%s/surface.png", out);
+        if (png_gray(path, sf, J.H, J.W)) { fprintf(stderr, "surfrender: cannot write %s\n", path); return 1; }
+        free(sf);
+    }
     snprintf(path, sizeof path, "%s/mask.u8", out);
     f = fopen(path, "wb");
     if (!f || fwrite(J.mask, 1, (size_t)(J.H * J.W), f) != (size_t)(J.H * J.W)) { fprintf(stderr, "surfrender: cannot write %s\n", path); return 1; }
