@@ -8,9 +8,9 @@ net in examples/nets/.
 
 ## Machines
 - **Laptop (WSL, RTX 5080 Laptop): no GPU jobs.** Edit, build, CPU tests only (`MCUDA_BACKEND=cpu build/nwc test`).
-- **forlindesk2** (ssh; 32 cores, 2x RTX 5060 Ti 16 GB, sm_120): mega's and recon's (2026-12-11). gpu1 is mega's
-  (/data/nwc-gateq/reserve-gpu1); gpu0 is the desk pool, recon's and mega's with mega's jobs first (reserve-gpu0
-  "recon mega"); its CPU is for mega's data and labels and recon. **Nothing else runs there**: no gates, warm or tune
+- **forlindesk2** (ssh; 32 cores, 2x RTX 5060 Ti 16 GB, sm_120): both GPUs are recon's (2026-12-18; reserve-gpu0 and
+  reserve-gpu1 in /data/nwc-gateq), one scroll per GPU. mega's GPU work runs on vast; its CPU prep (nice 19) and recon
+  share the CPU. **Nothing else runs there**: no gates, warm or tune
   runs, timing A/Bs or other agents' GPU or heavy CPU work (gpurun refuses them on both GPUs; `-g any` sends them to
   vast). Only the gate queue's runner and the vast backend (/data/nwc-vast) live there. Work dirs under /data.
 - **vast.ai** (scripts/vast/, installed in /data/nwc-vast; key ~/vastai, never printed): gates, warm and tune runs, perf
@@ -38,8 +38,9 @@ net in examples/nets/.
   `NWC_SEARCH=0`/`cached`; tune only when measuring perf.
 - Share caches: `NWC_CACHE` is safe across processes and checkouts with the same mcc. The warm cache is
   forlindesk2's /data/nwc-warm, keyed by the mcc's bytes. A gate's local hosts (cpu) start from a copy of this mcc's
-  entries in it; pods get nothing from the desk or HF (no build artifacts on HF: HFPULL and RUN_HFPUT are off) and compile
-  cold, and a passing or -U gate copies the kernels its pods compiled back into /data/nwc-warm. Kernels are named by their
+  entries in it; pods get nothing from the desk (HFPULL and RUN_HFPUT are off) and compile cold, except the kernel cache: private HF
+  verditelabs/nwc-warm holds one tar per mcc (last 2 mccs; user 2026-12-18), which mega's vast jobs pull at start and
+  add to at the end; no other build artifacts on HF. And a passing or -U gate copies the kernels its pods compiled back into /data/nwc-warm. Kernels are named by their
   text (jit.c `nwc_kcanon`), so one cache serves every net, test and mode. **After every push to main**, run
   `scripts/warmmain.sh` on forlindesk2 (the gate on origin/main, -U, queued and run on vast pods, filling /data/nwc-warm).
 
@@ -58,8 +59,8 @@ net in examples/nets/.
   gives the gate's $ and GB). Correctness checks (--ref, det, tests) go through the gate, not your own GPU runs: once
   CPU tests pass, submit; the queue batches everyone's branches and bisects a failure. Your own GPU runs are timing A/Bs
   and profiles: `sh scripts/gpurun.sh -g TAG CMD...` (compiles dry outside the lock first; an A/B's arms in one call,
-  `gpurun.sh sh ab.sh`, or each call `-g same:KEY`; `-c` shares the GPU, for a run that times nothing). TAG: `mega`
-  (gpu1, then gpu0), `recon` (gpu0); the desk GPUs are mega's and recon's only: everyone else's GPU work - timing
+  `gpurun.sh sh ab.sh`, or each call `-g same:KEY`; `-c` shares the GPU, for a run that times nothing). TAG: `recon`
+  (both desk GPUs); the desk GPUs are recon's only: everyone else's GPU work - timing
   A/Bs, profiles, the nvrm repro, multi-GPU tests (`-g vast:4x5090`) - runs on vast, `-g vast[:TYPE]` (`-g any` does it
   for them), and heavy CPU work too. `sh scripts/gpuq.sh`: who holds and waits on each GPU.
 - A microc change: build and install a new mcc (`make && make x64 && make cuda && make desk-install
