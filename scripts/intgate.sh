@@ -464,21 +464,28 @@ if [ -n "$LOCALS" ]; then
     out=$(cd "$WORK/src" && make -s -j"$(nproc)" MCC="$MCC" all examples 2>&1); rc=$?
     t2=$(date +%s); tline "build nwc+examples (local)" local "$t1" "$t2" $rc ""
     [ $rc = 0 ] || { printf '%s\n' "$out" | grep -i -m5 error; echo "intgate: local build failed"; exit 1; }
-    # pre-flight (scripts/precheck.sh's checks, -P: not): lint and the quick CPU suite on the built tree before any job runs
-    # or anything ships - a new warning failed 5 of 16 gates' cpu jobs an hour in
-    if [ $PRE = 1 ]; then
-        (cd "$WORK/src" && MCC=$MCC LINT_J=16 sh scripts/lint.sh) > "$WORK/lint.log" 2>&1; rc=$?
-        t3=$(date +%s); tline "pre-flight lint" local "$t2" "$t3" $rc ""
-        [ $rc = 0 ] || { grep -E -m10 'warning:|error:' "$WORK/lint.log"; echo "intgate: pre-flight lint failed ($WORK/lint.log)"; exit 1; }
-        r=$(cd "$WORK/src" && MCUDA_BACKEND=cpu NWC_BACKEND=cpu NWC_TUNE=0 NWC_SEARCH=0 NWC_CACHE=$WORK/cache NWC_MCC=$MCC build/nwc test --quick 2>&1 |
-            tee "$WORK/quick.log" | grep -E '^[0-9]+ tests:' | tail -1)
-        t4=$(date +%s)
-        case $r in *" 0 failed"*) tline "pre-flight cpu quick" local "$t3" "$t4" 0 "$r" ;;
-        *) tline "pre-flight cpu quick" local "$t3" "$t4" 1 "${r:-no summary}"; grep -E '^failed:' "$WORK/quick.log" | head -3
-           echo "intgate: pre-flight cpu quick failed: ${r:-no summary} ($WORK/quick.log)"; exit 1 ;;
-        esac
-    fi
 fi
+# pre-flight (scripts/precheck.sh's checks, -P: not): lint and the quick CPU suite on the built tree - a new warning failed 5 of
+# 16 gates' cpu jobs an hour in. Beside the hosts' preps, not before them (the pods' fetch and builds took 75 s that waited
+# for its 38 s, 2026-12-18): failed, it stops the run - every host's prep and job, its rented pods terminated (the TERM trap
+# below) - and the run fails naming it. The jobs' slots wait for it (WORK/preflight.ok) before their first job
+preflight() {
+    t2=$(date +%s)
+    (cd "$WORK/src" && MCC=$MCC LINT_J=16 sh scripts/lint.sh) > "$WORK/lint.log" 2>&1; rc=$?
+    t3=$(date +%s); tline "pre-flight lint" local "$t2" "$t3" $rc ""
+    if [ $rc != 0 ]; then
+        grep -E -m10 'warning:|error:' "$WORK/lint.log"; echo "pre-flight lint failed ($WORK/lint.log)" > "$WORK/preflight.fail"
+        kill -TERM $$; return 1
+    fi
+    r=$(cd "$WORK/src" && MCUDA_BACKEND=cpu NWC_BACKEND=cpu NWC_TUNE=0 NWC_SEARCH=0 NWC_CACHE=$WORK/cache NWC_MCC=$MCC build/nwc test --quick 2>&1 |
+        tee "$WORK/quick.log" | grep -E '^[0-9]+ tests:' | tail -1)
+    t4=$(date +%s)
+    case $r in *" 0 failed"*) tline "pre-flight cpu quick" local "$t3" "$t4" 0 "$r"; : > "$WORK/preflight.ok" ;;
+    *) tline "pre-flight cpu quick" local "$t3" "$t4" 1 "${r:-no summary}"; grep -E '^failed:' "$WORK/quick.log" | head -3
+       echo "pre-flight cpu quick failed: ${r:-no summary} ($WORK/quick.log)" > "$WORK/preflight.fail"; kill -TERM $$; return 1 ;;
+    esac
+}
+{ [ -n "$LOCALS" ] && [ $PRE = 1 ]; } || : > "$WORK/preflight.ok"
 
 # ---- the queue: a host takes the longest job it can run ----
 # GPU memory shared by a host's job slots: a job with its GB in the cost table (scripts/intgate-costs.txt) runs beside
@@ -562,6 +569,32 @@ hrun() {   # HOST ARGS: intgate-host.sh ARGS on HOST
 }
 # a remote host's prep: the checkout and the compiler (an ssh host: uploaded from here; a pod: from GitHub, nothing
 # uploaded but this script), the warm cache when it has another (pods run -W nowarm), the host script
+ASHURL=${ASHURL:-https://dl.ash2txt.org/community-uploads/forrest/nwc-warm}
+ashstart() {   # HOST DIR: the ash bundles of mcc-MCCREV fetched on the pod in the background (DIR/ash.log; DIR/ash.done at the end)
+    [ "$(kind "$1")" = pod ] && [ "${ASHPULL:-1}" = 1 ] && [ -n "$MCCREV" ] || return 0
+    ASHT0=$(date +%s)
+    rsh "$1" "cat > $2/ashpull.sh" << ASHEOF || return 0
+#!/bin/sh
+U=$ASHURL/mcc-$MCCREV C=/root/cache M=/root/cache/.ash-mcc-$MCCREV n=0 f=0
+if ! command -v zstd > /dev/null || ! command -v curl > /dev/null; then echo "ash: no curl or zstd here: cold"
+elif ! idx=\$(curl -sf -m 60 \$U/index.txt); then echo "ash: no bundles for mcc-$MCCREV: cold"
+else
+    for b in \$idx; do
+        grep -qx "\$b" \$M 2>/dev/null && continue
+        if curl -sf -m 1800 \$U/\$b | zstd -q -dc --long=27 | tar -C \$C -xf -; then echo "\$b" >> \$M; n=\$((n + 1)); else f=\$((f + 1)); fi
+    done
+    echo "ash: mcc-$MCCREV: \$n bundles fetched, \$f failed, \$(wc -l < \$M 2>/dev/null || echo 0) held"
+fi
+ASHEOF
+    rsh "$1" "rm -f $2/ash.done; nohup sh -c 'sh $2/ashpull.sh > $2/ash.log 2>&1; : > $2/ash.done' > /dev/null 2>&1 < /dev/null &" < /dev/null || return 0
+}
+ashwait() {   # HOST DIR: the fetch ashstart began, finished (up to 20 min: past that the pod goes on with what it has)
+    [ "$(kind "$1")" = pod ] && [ "${ASHPULL:-1}" = 1 ] && [ -n "$MCCREV" ] || return 0
+    i=0; while [ $i -lt 240 ] && ! rsh "$1" "test -e $2/ash.done" < /dev/null 2> /dev/null; do sleep 5; i=$((i + 1)); done
+    r=$(rsh "$1" "tail -1 $2/ash.log" < /dev/null 2> /dev/null); [ $i -lt 240 ] || r="ash: still fetching after 20 min, going on (${r:-no log})"
+    case $r in *" 0 failed"*) ;; *) echo "intgate: $1: warning: ${r:-ash: no answer}" >&2 ;; esac
+    tline "fetch cache (ash)" "$1" "${ASHT0:-$(date +%s)}" "$(date +%s)" 0 "${r:-no answer}"
+}
 rprep() {
     h=$1 d=$(rdir "$1")
     t0=$(date +%s)
@@ -575,6 +608,10 @@ rprep() {
     if [ "$(kind "$h")" = pod ]; then
         # (its own work directory this gate, the pod's cache linked in)
         rsh "$h" "mkdir -p /root/cache $d && ln -sfn /root/cache $d/cache" || { echo "intgate: $h: ssh failed making $d" >&2; return 1; }
+        # the public warm cache for this mcc (dl.ash2txt.org, plain HTTPS: scripts/warmash.sh; nothing goes up from here) pulled
+        # into the pod's cache while it builds, the bundles it has not got yet (/root/cache/.ash-KEY); none, or a failure: a
+        # warning, and the kernels it lacks are compiled cold. ASHPULL=0: not
+        ashstart "$h" "$d"
         # a pod fetches the commit from GitHub (nothing goes up from here): a commit not pushed fails here, loudly
         # (ssh's own failure, 255, is the pod's: a pod that dropped its connection was reported as "is it pushed?" while
         # gateq had pushed the commit, 2026-12-11; git's last line goes with a real fetch failure)
@@ -622,7 +659,7 @@ rprep() {
         fi
     fi
     wid=$(cat "$WARM/.warm-id" 2>/dev/null)
-    # (never to a pod: nothing goes up to one; it compiles cold)
+    # (never to a pod: nothing goes up to one; it pulls the public ash bundles instead, ashstart)
     if [ -n "$wid" ] && [ "$(kind "$h")" != pod ] && [ "$(rsh "$h" "cat $d/cache/.warm-id 2>/dev/null")" != "$wid" ]; then
         # only the files the host lacks: cache entries are named by content and never rewritten, and a pod's uplink from
         # here is slow (a whole 7 GB cache at ~0.5 MB/s took hours on every warm refresh)
@@ -653,6 +690,7 @@ rprep() {
         tline "fetch cache (HF)" "$h" "$t1" "$(date +%s)" 0 "$r"
     fi
     [ "$(kind "$h")" = pod ] && [ -r "$HFTOK" ] && hfdone "$h"
+    ashwait "$h" "$d"
     rsh "$h" "touch $d/cache/.seeded"
 }
 hasjob() {   # HOST [MEM]: does the queue hold a job it could run (MEM unknown or not given: any GPU job)
@@ -732,6 +770,7 @@ accrefs() {   # POD: the winding references on it, before its first acc job (REF
 }
 slot() {   # HOST MEM: jobs until the queue has none for the host
     h=$1 mem=$2 hk=$(echo "$1" | tr -c 'a-zA-Z0-9\n' _)
+    while [ ! -f "$WORK/preflight.ok" ]; do sleep 2; done   # (failed: the run is stopped meanwhile)
     while :; do
         [ -f "$WORK/lost-$hk" ] && break
         n=$(pop "$h" "$mem")
@@ -784,8 +823,17 @@ slot() {   # HOST MEM: jobs until the queue has none for the host
     done
 }
 
-trap 'trap - INT TERM; podsdown; kill 0' INT TERM   # (stopped: its jobs on this machine with it, its rented pods)
+# (stopped: its jobs on this machine with it, its rented pods; by a failed pre-flight: the same, and the run fails naming it)
+stopped() {
+    trap - INT TERM; podsdown
+    if [ -f "$WORK/preflight.fail" ]; then
+        echo "intgate: $(cat "$WORK/preflight.fail"): the run stopped"; trap '' TERM; kill 0; exit 1
+    fi
+    kill 0
+}
+trap stopped INT TERM
 : > "$WORK/podusage"
+[ -f "$WORK/preflight.ok" ] || { preflight & }
 for h in $HOSTS; do worker "$h" & done
 wait
 T1=$(date +%s)
@@ -886,5 +934,12 @@ if { [ $ok = 1 ] && [ $UPDATE = 1 ]; } || [ $UPDATE = 2 ]; then
     echo "$RUNID" > "$WARM/.warm-id.t" && mv "$WARM/.warm-id.t" "$WARM/.warm-id"
     t1=$(date +%s); tline "update warm cache" local "$t0" "$t1" 0 "$WARM: $nf new entries"
     echo "intgate: warm cache $WARM updated ($nf new entries, $((t1 - t0)) s)"
+    # ... and the public one (dl.ash2txt.org, mcc-MCCREV, scripts/warmash.sh seed: its leak check refuses a bundle with a path,
+    # host, user or IP): what this run added, one bundle the next gates' pods pull; in the background, the verdict waits for
+    # none of it. ASHSEED=0: not
+    if [ "${ASHSEED:-1}" = 1 ] && [ -n "$MCCREV" ] && [ -f "$WORK/seed.mark" ] && [ "$nf" != 0 ] && [ -r "${ASH:-/data/recon/p1756/ash.sh}" ]; then
+        setsid sh "$here/scripts/warmash.sh" seed "mcc-$MCCREV" "$WORK/cache" "$WORK/seed.mark" > "$WORK/ashseed.log" 2>&1 < /dev/null &
+        echo "intgate: its new entries go to $ASHURL/mcc-$MCCREV in the background ($WORK/ashseed.log)"
+    fi
 fi
 [ $ok = 1 ]

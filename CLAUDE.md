@@ -40,8 +40,10 @@ net in examples/nets/.
   forlindesk2's /data/nwc-warm, keyed by the mcc's bytes. A gate's local hosts (cpu) start from a copy of this mcc's
   entries in it; pods get nothing from the desk (HFPULL and RUN_HFPUT are off) and compile cold, except the kernel cache: the public
   dl.ash2txt mirror (community-uploads/.../nwc-warm/mcc-<rev>/, scripts/warmash.sh: push / seed / merge / gc / leak; leak-checked,
-  no paths or hosts; uploads only from the desk) holds tar.zst bundles per mcc, which vast jobs pull over HTTPS at start, their
-  deltas fetched back and merged by the desk (user 2026-12-18); no build artifacts on HF. And a passing or -U gate copies the kernels its pods compiled back into /data/nwc-warm. Kernels are named by their
+  no paths or hosts; uploads only from the desk) holds tar.zst bundles per mcc (GPU entries and the CPU kernels' .so), which vast jobs and gate pods pull over HTTPS at
+  start (intgate.sh's prep, beside the builds; missing or failed: a warning, and cold), their deltas fetched back and merged
+  by the desk (user 2026-12-18); no build artifacts on HF. And a passing or -U gate copies the kernels its pods compiled back
+  into /data/nwc-warm and seeds them to the mirror as a bundle (warmash.sh seed, leak-checked, in the background). Kernels are named by their
   text (jit.c `nwc_kcanon`), so one cache serves every net, test and mode. **After every push to main**, run
   `scripts/warmmain.sh` on forlindesk2 (the gate on origin/main, -U, queued and run on vast pods, filling /data/nwc-warm).
 
