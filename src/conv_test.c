@@ -105,12 +105,14 @@ static int conv_direct_body(void)
                                {2, 16, 16, 5, 6, 7, 1, 0, 1},   {1, 32, 32, 4, 5, 6, 3, 2, 1},   {2, 16, 32, 9, 11, 10, 3, 1, 2},
                                {1, 64, 32, 10, 9, 12, 3, 1, 2}, {1, 16, 16, 7, 6, 9, 2, 0, 2},   {1, 3, 16, 8, 8, 8, 3, 0, 2},
                                {1, 16, 32, 6, 7, 8, 1, 0, 2},   {1, 48, 32, 6, 9, 10, 3, 1, 1}, {1, 65, 48, 5, 8, 9, 3, 1, 1},
-                               {2, 1, 32, 9, 11, 10, 3, 1, 1},  {1, 32, 1, 7, 9, 10, 3, 1, 1},  {1, 1, 16, 8, 8, 9, 3, 1, 2}};
-    /* (the last three: 1 input channel, the taps the mma's K (conv_cu.c plan tk) - a stem, a head whose data gradient has one,
-       a strided stem that does not) */
+                               {2, 1, 32, 9, 11, 10, 3, 1, 1},  {1, 32, 1, 7, 9, 10, 3, 1, 1},  {1, 1, 16, 8, 8, 9, 3, 1, 2},
+                               {1, 24, 24, 6, 9, 10, 3, 1, 1},  {2, 72, 24, 5, 8, 9, 3, 1, 1},  {1, 40, 16, 7, 6, 9, 3, 1, 1}};
+    /* (1 input channel, the taps the mma's K (conv_cu.c plan tk) - a stem, a head whose data gradient has one, a strided stem
+       that does not; then 24, 72 and 40 input channels, the K steps across the taps (plan kq): n2i's 24 x 24 and 72 x 24, its
+       data gradient 24 x 72) */
     int bad = 0;
     setenv("NWC_WINO", "0", 1);   /* (the direct conv: Winograd has its own tests) */
-    static const unsigned char f32[] = {1, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 0, 1, 0, 0, 0};   /* (f32's shapes in the trimmed set) */
+    static const unsigned char f32[] = {1, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0};   /* (f32's shapes in the trimmed set) */
     for (int p = 0; p < 2; p++)
         for (size_t i = 0; i < sizeof c / sizeof *c; i++)
             if (!p || f32[i] || test_full())

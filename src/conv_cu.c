@@ -107,6 +107,9 @@ typedef struct {
     int tk;                      /* bf16 forward, 1 input channel (a stem; a 1-channel head's data gradient): the taps are the mma's K
                                     (2 steps of 16 for up to 32 taps, the weights in registers) and not 16 padded channels a tap;
                                     bf16 weight gradient, 1 input channel: a warp's x taps are its n tile's columns (wg_grp_bf16) */
+    int kq, NS;                  /* bf16 forward, chunks of CK = 8 (mod 16) channels (24, 40; 72 as three 24s): the mma's K steps of 16 run
+                                    across the taps, 8 channels each half (the halves' ldmatrix rows a lane apart), not CK padded to 16
+                                    a tap: n2i's 24 x 24 convs ran 27 x 2 steps a chunk, a quarter zeros; NS the K steps a chunk */
     int tp, TU;                  /* mx 2, input channels an odd number of 32-blocks: K 64 = a pair of taps x 32 channels (ultra's conv.cu),
                                     chunks of 32 channels, 16 bytes a position; TU the K units a chunk (tap pairs; else the taps) */
 } dplan;
@@ -366,6 +369,19 @@ static void plan(const kern *k, dplan *c)
         c->nthr = 32 * nw;
         c->SW = c->CK / 2 + 4;
         if (c->mx && c->NT % 2) c->mx = c->tp = c->sp = 0;
+        /* K quilting (kq): input channels 8 more than a multiple of 16. The packing kernel follows its conv's choice (kern wino 5).
+           A chunk of CK channels: CK / 2 words a position (8 rows CK / 2 = 4 mod 8 words apart: conflict-free ldmatrix). NWC_CONV_KQ=0:
+           not */
+        {
+            const char *kqe = getenv("NWC_CONV_KQ");
+            c->kq = k->kind == K_CONVW ? k->wino == 5
+                                       : !c->mx && !c->sp && !c->str && !c->tk && !k->s2d && !k->dph[0] && !c->msk && !dv[2] && c->Ci % 16 == 8 &&
+                                             (c->Ci <= 40 || c->Ci % 24 == 0) && !(kqe && !strcmp(kqe, "0"));
+            if (c->kq) {
+                c->CK = c->Ci <= 40 ? (int)c->Ci : 24, c->Cip = c->Ci, c->SW = c->CK / 2;
+                c->NS = (c->T * (c->CK / 8) + 1) / 2;
+            }
+        }
         if (c->sq && !c->mx && !any_dv(dv)) nwc_fail("conv: a staged rounding needs the block-scaled kernel (%d n tiles)", c->NT);
         c->f8 = c->mx && !nwc_gpu_has(GPU_MXMMA);
         /* the block-scaled kernel at 128 registers spills (2x slower); tap pairs do not (32x32 at 128^3 with a stored output and its
@@ -527,6 +543,7 @@ static int64_t pack_elems(const dplan *c)
     if (c->mx) return c->Cop / 16 * c->TU * (c->Cip / c->CK) * (c->sp ? 192 : 160);
     if (c->sp) return c->Cop / 16 * c->T * (c->Cip / 32) * 160;
     if (c->wino) return c->Copw / 16 * c->T * (c->Cipw / 16) * 128;
+    if (c->kq) return c->Cop / 16 * (c->Cip / c->CK) * c->NS * 128;
     return c->bf ? c->Cop / 16 * c->T * (c->Cip / 16) * 128 : c->Cop * c->Cip * c->T;
 }
 /* the buffer: room for the direct and the Winograd layouts where either may be picked after lowering (the tuner) */
@@ -556,7 +573,7 @@ int nwc_conv_pack(const kern *k)
 {
     dplan c;
     plan(k, &c);
-    return c.wino ? 2 : c.t5 ? 3 : c.tk ? 4 : 1;
+    return c.wino ? 2 : c.t5 ? 3 : c.tk ? 4 : c.kq ? 5 : 1;
 }
 
 /* a direct conv weight gradient's chunks (blocks along the voxels whose sums add up): 0 for other kernels */
@@ -928,7 +945,8 @@ static void split_e(sbuf *b, int cl, int npos, int nch, const char *pos, const c
         sb(b, "%*sconst int %s = e %% %d, %s = e / %d;\n", ind, "", pos, npos, ch, npos);
         return;
     }
-    const int cb = nch < 8 ? nch : 8;
+    int cb = nch < 8 ? nch : 8;
+    while (nch % cb && cb > 1) cb /= 2;   /* (kq's 24-channel chunk: 12 pairs in runs of 4) */
     if (nch % cb) nwc_fail("conv: %d channels in runs of %d", nch, cb);
     sb(b, "%*sconst int %s = e / %d %% %d, %s = e / %d * %d + e %% %d;\n", ind, "", pos, cb, npos, ch, cb * npos, cb, cb);
 }
@@ -1370,6 +1388,28 @@ static void emit_pack(sbuf *b, const jprog *p, int ki, const dplan *c)
         for (int h = 0; h < 2; h++) {
             sb(b, "            if (tk + %d < %d) {\n", h, c->T);
             sb(b, "                const int64_t tap = tk + %d, v2 = tap / %d, v3 = tap / %d %% %d, v4 = tap %% %d;\n", h, KH * KW, KW, KH, KW);
+            value(b, k, k->root, h ? "hi" : "lo", 16);
+            sb(b, "            }\n");
+        }
+        sb(b, "        }\n        b%d[e] = (int32_t)dc_pk(lo, hi);\n    }\n", k->out);
+        for (int i = 0; i < k->nst; i++)
+            sb(b, "    for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += (int64_t)gridDim.x * 256) b%d[e] = 0.f;\n",
+               (long long)p->slot[k->sts[i]].numel, k->sts[i]);
+        sb(b, "}\n");
+        return;
+    }
+    if (c->kq) {   /* (fragments [m tile][chunk][K step][lane][4]; step s's K half h the 8-channel group 2 s + h of the chunk's taps x groups) */
+        const int NGR = c->CK / 8, NG = c->T * NGR;
+        const int64_t STOT = c->Cip / c->CK * c->NS;
+        sb(b, "        const int r = (int)(e & 3), l = (int)(e >> 2 & 31);\n");
+        sb(b, "        const int64_t f = e >> 7, sa = f %% %lld, mt = f / %lld, ch = sa / %d, q = sa %% %d * 2 + (r >> 1);\n", (long long)STOT, (long long)STOT,
+           c->NS, c->NS);
+        sb(b, "        const int64_t co = mt * 16 + (l >> 2) + (r & 1) * 8, tap = q / %d, ci = ch * %d + q %% %d * 8 + 2 * (l & 3);\n", NGR, c->CK, NGR);
+        sb(b, "        float lo = 0.0f, hi = 0.0f;\n");
+        sb(b, "        if (co < %lld && q < %d) {\n", (long long)c->Co, NG);
+        sb(b, "            const int64_t v0 = co, v2 = tap / %d, v3 = tap / %d %% %d, v4 = tap %% %d;\n", KH * KW, KW, KH, KW);
+        for (int h = 0; h < 2; h++) {
+            sb(b, "            {\n                const int64_t v1 = ci + %d;\n", h);
             value(b, k, k->root, h ? "hi" : "lo", 16);
             sb(b, "            }\n");
         }
@@ -2091,9 +2131,18 @@ static int fwd_tail(const dplan *c)
    i * G / NI, its stores lag groups after (the last group at the latest) */
 /* the shared slot of halo x position x (dplan PXE: along a strided x, the even positions first) */
 static int halo_x(const dplan *c, int x) { return c->S[2] > 1 ? (x & 1 ? c->PXE : 0) + x / 2 : x; }
+/* kq: the byte offset of 8-channel group q (tap q / (CK / 8), channels 8 (q % (CK / 8)) ..) for n tile j's rows; past the taps' groups,
+   group q - 1's (the step's half 0: its weights zero) */
+static uint32_t kq_off(const dplan *c, int q, int j)
+{
+    const int NGR = c->CK / 8, KH = (int)c->K[1], KW = (int)c->K[2];
+    if (q >= c->T * NGR) q--;
+    const int tap = q / NGR, cg = q % NGR, tz = tap / (KH * KW), ty = tap / KW % KH, tx = tap % KW;
+    return (uint32_t)((((tz * c->PY + ty + c->S[1] * j) * c->PX + halo_x(c, tx)) * c->SW + cg * 4) * 4);
+}
 static void fwd_chunk(sbuf *b, const jprog *p, const kern *k, const dplan *c, int64_t KC, int ind)
 {
-    const int KH = (int)c->K[1], KW = (int)c->K[2], KS = c->sp ? 32 : 16, G = c->CK / KS * c->T, tail = fwd_tail(c);
+    const int KH = (int)c->K[1], KW = (int)c->K[2], KS = c->sp ? 32 : 16, G = c->kq ? c->NS : c->CK / KS * c->T, tail = fwd_tail(c);
     const int NI = (fst_total(p, k, c) + c->nthr - 1) / c->nthr;
     sb(b, "%*s__syncthreads();\n", ind, "");
     if (c->ST == 1) {
@@ -2104,6 +2153,23 @@ static void fwd_chunk(sbuf *b, const jprog *p, const kern *k, const dplan *c, in
         sb(b, "%*suint32_t *const xn = xs + ((it + 1) & 1) * %zu;\n%*sconst int nx = c0 + %d < %lld, c1 = c0 + %d;\n", ind, "", c->sbuf / 4, ind,
            "", c->CK, (long long)c->Cip, c->CK);
     }
+    /* kq: step s's halves h the chunk's 8-channel groups 2 s + h (tap, group), their rows' offsets apart by D: the lanes of half 1
+       (lh) at lb + D, one register a distinct D (a group past the taps': half 0's rows, its weights zero) */
+    int nkd = 0;
+    uint32_t kd[64];
+    if (c->kq) {
+        sb(b, "%*sconst uint4 *wc = wa + it * %d;\n", ind, "", c->NS * 32);
+        for (int s = 0; s < c->NS; s++) {
+            const uint32_t d = kq_off(c, 2 * s + 1, 0) - kq_off(c, 2 * s, 0);
+            int f = 0;
+            for (int i = 0; i < nkd; i++) f |= kd[i] == d;
+            if (!f) {
+                if (nkd == 64) nwc_fail("conv kq: offsets");
+                kd[nkd++] = d;
+            }
+        }
+        for (int i = 0; i < nkd; i++) sb(b, "%*sconst uint32_t lq%d = lb + lh * %uu;\n", ind, "", i, kd[i]);
+    } else
     sb(b, "%*sconst uint4 *wc = wa + (c0 >> %d) * 32;\n", ind, "", c->sp ? 5 : 4);
     if (c->sp) sb(b, "%*sconst uint32_t *ec = we + (c0 >> 5) * 32;\n", ind, "");
     const int lag = 2;
@@ -2112,6 +2178,24 @@ static void fwd_chunk(sbuf *b, const jprog *p, const kern *k, const dplan *c, in
         for (; c->ST == 2 && pl < NI && pl * G / NI <= gi; pl++) fst_piece(b, p, k, c, "c1", pl, pl * c->nthr, "nx", ind);
         if (tail && gi == c->T) sb(b, "%*sif (c0 < %lld) {\n", ind, "", (long long)(c->Cip - c->CK));
         sb(b, "%*s{\n", ind, "");
+        if (c->kq) {
+            const int64_t STOT = c->Cip / c->CK * c->NS;
+            for (int i = 0; i < c->MT; i++) sb(b, "%*s    const uint4 a%d = __ldg(wc + %lld);\n", ind, "", i, (long long)((int64_t)i * STOT + gi) * 32);
+            const uint32_t d = kq_off(c, 2 * gi + 1, 0) - kq_off(c, 2 * gi, 0);
+            int li = 0;
+            while (kd[li] != d) li++;
+            for (int j = 0; j < c->NT; j += 2) {
+                sb(b, "%*s    { uint32_t b0, b1, b2, b3;\n", ind, "");
+                sb(b, "%*s      asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%u];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lq%d));\n",
+                   ind, "", kq_off(c, 2 * gi, j), li);
+                for (int i = 0; i < c->MT; i++)
+                    sb(b, "%*s      DC_MMA(d%d_%d, a%d, b0, b1); DC_MMA(d%d_%d, a%d, b2, b3);\n", ind, "", i, j, i, i, j + 1, i);
+                sb(b, "%*s    }\n", ind, "");
+            }
+            sb(b, "%*s}\n", ind, "");
+            for (; c->ST == 2 && ps < pl && (ps * G / NI + lag <= gi || gi == G - 1); ps++) fst_el(b, p, k, c, "c1", "xn", ps, 2, ind);
+            continue;
+        }
         for (int i = 0; i < c->MT; i++)
             sb(b, "%*s    const uint4 a%d = __ldg(wc + %lld);\n", ind, "", i, (long long)(((int64_t)i * c->T + tap) * KC + kc) * 32);
         for (int i = 0; c->sp && i < c->MT; i++)
@@ -2182,11 +2266,14 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
     if (c->str)   /* (row l & 7 of a tap: x position S (l & 7), the halo slot l & 7 along a strided x: dplan PXE) */
         sb(b, "    const uint32_t lb0 = (uint32_t)__cvta_generic_to_shared(xs) + (uint32_t)((((%d * rz * %d + %d * (ry + (l >> 4 & 1))) * %d + (l & 7)) * %d + (l >> 3 & 1) * 4) * 4);\n",
            c->S[0], c->PY, c->S[1], c->PX, c->SW);
+    else if (c->kq)   /* (the K half a lane's row is in: added per step, lh) */
+        sb(b, "    const uint32_t lh = l >> 3 & 1, lb0 = (uint32_t)__cvta_generic_to_shared(xs) + (uint32_t)((((rz * %d + ry + (l >> 4 & 1)) * %d + (l & 7)) * %d) * 4);\n",
+           c->PY, c->PX, c->SW);
     else
         sb(b, "    const uint32_t lb0 = (uint32_t)__cvta_generic_to_shared(xs) + (uint32_t)((((rz * %d + ry + (l >> 4 & 1)) * %d + (l & 7)) * %d + (l >> 3 & 1) * 4) * 4);\n",
            c->PY, c->PX, c->SW);
     sb(b, "    const uint4 *wa = (const uint4 *)b%d + ((int64_t)(cb * %d + wm * %d) * %lld) * 32 + l;\n", k->aux, c->BM / 16, c->MT,
-       (long long)(c->T * KC));
+       (long long)(c->kq ? c->Cip / c->CK * c->NS : c->T * KC));
     if (c->sp)   /* the metadata: a word a lane after the fragments */
         sb(b, "    const uint32_t *we = (const uint32_t *)b%d + %lldll + ((int64_t)(cb * %d + wm * %d) * %lld) * 32 + l;\n", k->aux,
            (long long)(c->Cop / 16 * c->T * KC * 128), c->BM / 16, c->MT, (long long)(c->T * KC));
