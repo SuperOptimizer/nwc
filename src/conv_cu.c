@@ -1047,6 +1047,15 @@ int64_t nwc_conv_part_floats(const kern *k)
     return st_rep() > 1 ? 2 * st_xo(k) + (st_rep() - 1) * 8 * E : 9 * E + 2;
 }
 /* the block's copy of the sums (A: the slot's first word) */
+/* the statistics epilogue's loop over a thread's rows, r: a block of its own where there is one row. mcc does not unroll
+   a loop of one trip that holds another loop (the warps' w), so ql[r] / qh[r] took a variable index and stayed in local
+   memory - a 48-byte frame and its stores and copies (sassy: 122 register copies against ptxas's 20) in 13 of mega2
+   a4's 370 kernels, every GroupNorm-statistics conv */
+static void rfor(sbuf *b, int R)
+{
+    if (R == 1) sb(b, "        {\n            const int r = 0;\n");
+    else sb(b, "        for (int r = 0; r < %d; r++) {\n", R);
+}
 static void st_copy(sbuf *b, const kern *k)
 {
     if (st_rep() > 1)
@@ -1192,7 +1201,8 @@ static void stats_flush(sbuf *b, const kern *k, const dplan *c)
         sb(b, "    __syncthreads();\n    {\n        unsigned long long *A = (unsigned long long *)b%d, *const xq = (unsigned long long *)ssw;\n", ps);
         st_copy(b, k);
         sb(b, "        unsigned long long ql[%d][%d], qh[%d][%d];\n", R, NA, R, NA);
-        sb(b, "        for (int r = 0; r < %d; r++) {\n            const int e = threadIdx.x + r * %d;\n", R, c->nthr);
+        rfor(b, R);
+        sb(b, "            const int e = threadIdx.x + r * %d;\n", c->nthr);
         sb(b, "            for (int a = 0; a < %d; a++) ql[r][a] = qh[r][a] = 0ull;\n", NA);
         sb(b, "            if (e < %d && (int64_t)cb * %d + e < %lld) {\n", c->BM, c->BM, (long long)c->Co);
         sb(b, "                float S = 0.f, nv = 0.f;\n                int hS = 0;\n");
@@ -1221,7 +1231,8 @@ static void stats_flush(sbuf *b, const kern *k, const dplan *c)
             sb(b, "                dc_x128(d%d, (float *)b%d + %lldll + %s * %lldll + ((int64_t)cb * %d + e) / %lld, &ql[r][%d], &qh[r][%d]);\n", a, ps,
                (long long)(8 * E + st_off(k, a)), st_nb(k, a) ? "0" : "n", (long long)st_groups(k, a), c->BM, (long long)(c->Co / st_groups(k, a)), a, a);
         sb(b, "            }\n        }\n        __syncthreads();\n");
-        sb(b, "        for (int r = 0; r < %d; r++) {\n            const int e = threadIdx.x + r * %d;\n            if (e < %d)\n", R, c->nthr, c->BM);
+        rfor(b, R);
+        sb(b, "            const int e = threadIdx.x + r * %d;\n            if (e < %d)\n", c->nthr, c->BM);
         sb(b, "                for (int a = 0; a < %d; a++) xq[2 * (a * %d + e)] = ql[r][a], xq[2 * (a * %d + e) + 1] = qh[r][a];\n        }\n        __syncthreads();\n",
            NA, c->BM, c->BM);
         for (int a = 0; a < NA; a++) {
@@ -1247,7 +1258,8 @@ static void stats_flush(sbuf *b, const kern *k, const dplan *c)
         sb(b, "    __syncthreads();\n    {\n        unsigned long long *A = (unsigned long long *)b%d, *const xq = (unsigned long long *)ssw;\n", ps);
         st_copy(b, k);
         sb(b, "        unsigned long long ql[%d], qh[%d];\n", (NA * c->BM + c->nthr - 1) / c->nthr, (NA * c->BM + c->nthr - 1) / c->nthr);
-        sb(b, "        for (int r = 0; r < %d; r++) {\n            const int q = threadIdx.x + r * %d;\n            ql[r] = qh[r] = 0ull;\n", (NA * c->BM + c->nthr - 1) / c->nthr, c->nthr);
+        rfor(b, (NA * c->BM + c->nthr - 1) / c->nthr);
+        sb(b, "            const int q = threadIdx.x + r * %d;\n            ql[r] = qh[r] = 0ull;\n", c->nthr);
         sb(b, "            if (q < %d) {\n                const int a = q / %d, e = q %% %d;\n", NA * c->BM, c->BM, c->BM);
         sb(b, "                if ((int64_t)cb * %d + e < %lld) {\n", c->BM, (long long)c->Co);
         sb(b, "                    double v = 0.0;\n                    for (int w = 0; w < %d; w++) v += (double)ssw[(w * %d + a) * %d + e];\n", NW, NA, c->BM);
@@ -1258,8 +1270,9 @@ static void stats_flush(sbuf *b, const kern *k, const dplan *c)
                (long long)st_groups(k, a), (long long)(c->Co / st_groups(k, a)));
         sb(b, "                    dc_x128(v, (float *)b%d + fo + ((int64_t)cb * %d + e) / ng, &ql[r], &qh[r]);\n", ps, c->BM);
         sb(b, "                }\n            }\n        }\n        __syncthreads();\n");
-        sb(b, "        for (int r = 0; r < %d; r++) {\n            const int q = threadIdx.x + r * %d;\n            if (q < %d) xq[2 * q] = ql[r], xq[2 * q + 1] = qh[r];\n        }\n        __syncthreads();\n",
-           (NA * c->BM + c->nthr - 1) / c->nthr, c->nthr, NA * c->BM);
+        rfor(b, (NA * c->BM + c->nthr - 1) / c->nthr);
+        sb(b, "            const int q = threadIdx.x + r * %d;\n            if (q < %d) xq[2 * q] = ql[r], xq[2 * q + 1] = qh[r];\n        }\n        __syncthreads();\n",
+           c->nthr, NA * c->BM);
         for (int a = 0; a < NA; a++) {
             const int64_t G = st_groups(k, a), Cg = c->Co / G;
             sb(b, "        for (int c = threadIdx.x; c < %d; c += %d) {\n", c->BM, c->nthr);
