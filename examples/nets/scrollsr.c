@@ -546,12 +546,27 @@ static int ssr_index(const char *path, ssr_pair **out)
     *out = P;
     return n;
 }
+/* a pair's volume: DIR/NAME (x.u8.zst: n bytes of zstd), else DIR/x.zarr (the same n voxels as a u8 zarr: the volcomp form the pair
+   sets move to, one cube of side cbrt(n)) */
 static uint8_t *ssr_zread(const char *dir, const char *name, int64_t n)
 {
     char p[700];
     snprintf(p, sizeof p, "%s/%s", dir, name);
     FILE *f = fopen(p, "rb");
-    if (!f) return fprintf(stderr, "scrollsr: cannot open %s\n", p), nullptr;
+    if (!f) {
+        const char *e = strstr(name, ".u8.zst");
+        snprintf(p, sizeof p, "%s/%.*s.zarr", dir, e ? (int)(e - name) : (int)strlen(name), name);
+        nt_arr *a = nt_arr_open(p);
+        if (!a) return fprintf(stderr, "scrollsr: cannot open %s/%s or %s\n", dir, name, p), nullptr;
+        int64_t sh[3];
+        nt_arr_shape(a, sh);
+        uint8_t *o = sh[0] * sh[1] * sh[2] == n ? malloc((size_t)n) : nullptr;
+        nt_arr_cache(a, 0);
+        const int bad = !o || nt_arr_read(a, (int64_t[]){0, 0, 0, sh[0], sh[1], sh[2]}, NT_D_U8, o);
+        nt_arr_close(a);
+        if (bad) return fprintf(stderr, "scrollsr: %s: not %lld voxels of u8\n", p, (long long)n), free(o), nullptr;
+        return o;
+    }
     fseek(f, 0, SEEK_END);
     const long L = ftell(f);
     fseek(f, 0, SEEK_SET);
