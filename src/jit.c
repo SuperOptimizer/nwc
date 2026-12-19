@@ -1619,16 +1619,7 @@ static int lmem_use_check(jprog *p, char **paths, int np, const int *kpart, cons
         for (int j = 0; j < NWC_DV; j++) tuned |= k->dv[j] != 0;
         if (k->kind != K_CONV || !tuned || home[i] != i) continue;
         const int q = kpart[i];
-        if (!txt[q]) {
-            FILE *f = fopen(paths[q], "rb");
-            if (!f) continue;
-            fseek(f, 0, SEEK_END);
-            const long len = ftell(f);
-            fseek(f, 0, SEEK_SET);
-            txt[q] = malloc((size_t)len + 1);
-            txt[q][fread(txt[q], 1, (size_t)len, f)] = 0;
-            fclose(f);
-        }
+        if (!txt[q] && !(txt[q] = nwc_read_ptx(paths[q], nullptr))) continue;   /* (the cache's PTX is compressed) */
         long most = 0;
         char pat[64];
         snprintf(pat, sizeof pat, ".entry %s", p->kn[i]);
