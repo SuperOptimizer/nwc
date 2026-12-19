@@ -3753,6 +3753,33 @@ static jprog *lower_build(int nr, nt_node *const *roots, const int *kinds, nt_no
     build(p);
     return p;
 }
+/* the schedule search's winner is shared by a graph's siblings: the same graph at the same sizes but for constants and conv
+   attributes (nwc_graph_shkey), e.g. mega aug2's RandConv at another dilation, which searched again for each (~25 s a variant, 2/3 of
+   a 100-step distill run's wall: coord job 1081). NWC_SEARCH_SHARE=0: each graph its own search. */
+char *nwc_sched_share_path(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int bk)
+{
+    const char *e = getenv("NWC_SEARCH_SHARE");
+    if (e && !strcmp(e, "0")) return nullptr;
+    char *sk = nwc_graph_shkey(nr, roots, kinds, targets, bk);
+    const size_t n = strlen(sk) + 8;
+    char *k = malloc(n);
+    if (!k) nwc_fail("out of memory");
+    snprintf(k, n, "share\n%s", sk);
+    free(sk);
+    char *p = sched_path(k);
+    free(k);
+    return p;
+}
+static int sched_read(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    int sc = -1;
+    if (f) {
+        if (fscanf(f, "%d", &sc) != 1) sc = -1;
+        fclose(f);
+    }
+    return sc;
+}
 int nwc_sched_force = -1;
 static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int bk, const char *key, uint64_t h)
 {
@@ -3764,24 +3791,21 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
                  "a step at schedule 0: the schedule search is off (NWC_SEARCH=0)");
         return lower_build(nr, roots, kinds, targets, bk, key, h, 0);
     }
-    char *path = sched_path(key);
-    FILE *f = tune_fresh() ? nullptr : fopen(path, "r");
-    int sc = -1;
-    if (f) {
-        if (fscanf(f, "%d", &sc) != 1) sc = -1;
-        fclose(f);
-    }
-    if (sc >= 0) return free(path), lower_build(nr, roots, kinds, targets, bk, key, h, sc);
+    char *path = sched_path(key), *spath = nwc_sched_share_path(nr, roots, kinds, targets, bk);
+    int sc = tune_fresh() ? -1 : sched_read(path);
+    if (sc < 0 && spath && !tune_fresh()) sc = sched_read(spath);   /* (a sibling's: the same structure and shapes, other attributes) */
+    if (sc >= 0) return free(path), free(spath), lower_build(nr, roots, kinds, targets, bk, key, h, sc);
+    FILE *f;
     if (se && !strcmp(se, "cached")) {   /* (no search) */
         nwc_lint(nullptr, -1, "search-off", -1, nullptr, "a run with NWC_SEARCH unset (searched once a step graph, cached)",
                  "a step at schedule 0: no schedule cached and NWC_SEARCH=cached");
-        return free(path), lower_build(nr, roots, kinds, targets, bk, key, h, 0);
+        return free(path), free(spath), lower_build(nr, roots, kinds, targets, bk, key, h, 0);
     }
     jprog *best = nwc_lower(nr, roots, kinds, targets, bk, key, 0);
     best->hash = h;
     double flops = 0;
     for (int i = 0; i < best->nk; i++) flops += 2 * best->k[i].rmacs;
-    if (!se && flops < 1e9) return free(path), build(best), best;
+    if (!se && flops < 1e9) return free(path), free(spath), build(best), best;
     pool_open();   /* a new step: the workers make their contexts while it is emitted and mcc runs */
     const double budget = (getenv("NWC_SEARCH_MS") ? atof(getenv("NWC_SEARCH_MS")) : 30000) / 1e3, t0 = wall();
     const int verbose = getenv("NWC_SEARCH_VERBOSE") && strcmp(getenv("NWC_SEARCH_VERBOSE"), "0");
@@ -3801,7 +3825,8 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
             if (!pool.own) pool_close();
             char tp[1400];
             if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%d\n", 0), nwc_cache_wclose(f, tp, path);
-            free(path);
+            if (spath && (f = nwc_cache_wopen(spath, tp, sizeof tp))) fprintf(f, "%d\n", 0), nwc_cache_wclose(f, tp, spath);
+            free(path), free(spath);
             return best;
         }
     }
@@ -3887,7 +3912,8 @@ static jprog *new_prog(int nr, nt_node *const *roots, const int *kinds, nt_node 
                bt * 1e3, t1 - t0);
     char tp[1400];
     if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%d\n", win), nwc_cache_wclose(f, tp, path);
-    free(path);
+    if (spath && (f = nwc_cache_wopen(spath, tp, sizeof tp))) fprintf(f, "%d\n", win), nwc_cache_wclose(f, tp, spath);
+    free(path), free(spath);
     return best;
 }
 

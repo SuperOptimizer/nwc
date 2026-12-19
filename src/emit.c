@@ -4156,24 +4156,35 @@ static void rs_add(const char *e1, const char *e2, const char *v)
     if (rs_n == RS_MAXE) nwc_fail("GEMM row statistics: over %d accumulators a thread", RS_MAXE);
     snprintf(rs_e1[rs_n], 96, "%s", e1), snprintf(rs_e2[rs_n], 96, "%s", e2), snprintf(rs_v[rs_n], 24, "%s", v), rs_n++;
 }
-/* one element's scope: v1, v2 the row and column, v4 the product, v5 + j the maxes so far (pass 2) */
-static void rs_elem_open(sbuf *b, const kern *k, int e, int p2, int BM)
+/* the per-thread values rq<g>_<f> of field f (op max or sum) of each row group into rs_res[f]: through rs_sh, the row's
+   threads in order */
+static void rs_combine(sbuf *b, int ng, const int *grow, int f, int mx, int BM, int ncid, const char *cid, int quad)
 {
-    sb(b, "        {\n            const int64_t v1 = %s, v2 = %s;\n            const float v4 = %s;\n", rs_e1[e], rs_e2[e], rs_v[e]);
-    if (p2)
-        for (int j = 0; j < k->rs; j++)
-            if (k->rsk[j] == RS_MAX) sb(b, "            const float v%d = rs_res[%d][(int)(v1 - m0) < %d ? (int)(v1 - m0) : 0];\n", 5 + j, k->rsf[j], BM);
-    sb(b, "            if (v1 < %lldll && v2 < %lldll) {\n", (long long)k->gm, (long long)k->gn);
-}
-/* the per-thread values of field f (op max or sum) of each row group into rs_res[f]: through rs_sh, the row's threads in order */
-static void rs_combine(sbuf *b, int ng, const int *grow, int f, int mx, int BM, int ncid, const char *cid)
-{
-    for (int g = 0; g < ng; g++) sb(b, "        rs_sh[(int)((%s) - m0)][%s] = rq%d;\n", rs_e1[grow[g]], cid, g);
+    for (int g = 0; g < ng; g++) {
+        if (quad) {   /* (the mma's 4 lanes of a row first, by shuffles in a fixed pattern: then a warp column one value a row) */
+            for (int o = 1; o <= 2; o <<= 1)
+                if (mx) sb(b, "        { const float u = __shfl_xor_sync(0xffffffffu, rq%d_%d, %d); rq%d_%d = u > rq%d_%d ? u : rq%d_%d; }\n", g, f, o, g, f, g, f, g, f);
+                else sb(b, "        rq%d_%d += __shfl_xor_sync(0xffffffffu, rq%d_%d, %d);\n", g, f, g, f, o);
+            sb(b, "        if (t == 0) ");
+        } else sb(b, "        ");
+        sb(b, "rs_sh[(int)((%s) - m0)][%s] = rq%d_%d;\n", rs_e1[grow[g]], cid, g, f);
+    }
     sb(b, "        __syncthreads();\n        for (int r = threadIdx.x; r < %d; r += blockDim.x) {\n            float a = rs_sh[r][0];\n", BM);
     sb(b, "            for (int i = 1; i < %d; i++) a = %s;\n", ncid, mx ? "rs_sh[r][i] > a ? rs_sh[r][i] : a" : "a + rs_sh[r][i]");
     sb(b, "            rs_res[%d][r] = a;\n        }\n        __syncthreads();\n", f);
 }
-static void emit_rs(sbuf *b, const jprog *p, const kern *k, const gcfg *c, const char *cid, int ncid)
+/* one statistic's summand at an element (its own scope: the subexpressions' names are per statistic) into rq<g>_<f> */
+static void rs_term(sbuf *b, const kern *k, int j, int h, int g)
+{
+    const int f = k->rsf[j] + h, mx = k->rsk[j] == RS_MAX || k->rsk[j] == RS_SELMAX;
+    sb(b, "                {\n");
+    if (h) sb(b, "                const float v%d = __int_as_float(0x7f800000);\n", 5 + k->rsd[j]);
+    emit_sub(b, k, k->xr[j], 16);
+    if (mx) sb(b, "                rq%d_%d = t%d > rq%d_%d ? t%d : rq%d_%d;\n", g, f, k->xr[j], g, f, k->xr[j], g, f);
+    else sb(b, "                rq%d_%d += t%d;\n", g, f, k->xr[j]);
+    sb(b, "                }\n");
+}
+static void emit_rs(sbuf *b, const jprog *p, const kern *k, const gcfg *c, const char *cid, int ncid, int quad)
 {
     const int BM = c->bm, BN = c->bn, F = k->rspf;
     const int64_t T = (k->gn + BN - 1) / BN;
@@ -4185,26 +4196,42 @@ static void emit_rs(sbuf *b, const jprog *p, const kern *k, const gcfg *c, const
         gid[e] = g;
     }
     sb(b, "    {\n        __shared__ float rs_sh[%d][%d], rs_res[%d][%d];\n", BM, ncid, F, BM);
-    for (int pass = 1; pass <= 2; pass++)
+    /* pass 1 the maxes, pass 2 every other statistic: one walk over the accumulators each */
+    for (int pass = 1; pass <= 2; pass++) {
+        int any = 0;
+        for (int j = 0; j < k->rs; j++) any |= (pass == 1) == (k->rsk[j] == RS_MAX);
+        if (!any) continue;
+        sb(b, "        {\n");
+        for (int g = 0; g < ng; g++) {
+            for (int j = 0; j < k->rs; j++) {
+                if ((pass == 1) != (k->rsk[j] == RS_MAX)) continue;
+                const int mx = k->rsk[j] == RS_MAX || k->rsk[j] == RS_SELMAX;
+                for (int h = 0; h <= (k->rsk[j] == RS_SELMAX); h++)
+                    sb(b, "        float rq%d_%d = %s;\n", g, k->rsf[j] + h, mx ? "-__int_as_float(0x7f800000)" : "0.f");
+            }
+            if (pass == 2)   /* (a row's tile maxes once, in registers) */
+                for (int j = 0; j < k->rs; j++)
+                    if (k->rsk[j] == RS_MAX) sb(b, "        const float rm%d_%d = rs_res[%d][(int)((%s) - m0)];\n", g, j, k->rsf[j], rs_e1[grow[g]]);
+        }
+        for (int e = 0; e < rs_n; e++) {
+            sb(b, "        {\n            const int64_t v1 = %s, v2 = %s;\n            const float v4 = %s;\n", rs_e1[e], rs_e2[e], rs_v[e]);
+            if (pass == 2)
+                for (int j = 0; j < k->rs; j++)
+                    if (k->rsk[j] == RS_MAX) sb(b, "            const float v%d = rm%d_%d;\n", 5 + j, gid[e], j);
+            sb(b, "            if (v1 < %lldll && v2 < %lldll) {\n", (long long)k->gm, (long long)k->gn);
+            for (int j = 0; j < k->rs; j++) {
+                if ((pass == 1) != (k->rsk[j] == RS_MAX)) continue;
+                for (int h = 0; h <= (k->rsk[j] == RS_SELMAX); h++) rs_term(b, k, j, h, gid[e]);
+            }
+            sb(b, "            }\n        }\n");
+        }
         for (int j = 0; j < k->rs; j++) {
             if ((pass == 1) != (k->rsk[j] == RS_MAX)) continue;
-            const int sel = k->rsk[j] == RS_SELMAX, mx = k->rsk[j] == RS_MAX || sel;
-            for (int h = 0; h <= sel; h++) {   /* (SELMAX: h 0 against the tile's max, h 1 with every element below it) */
-                sb(b, "        {\n");
-                for (int g = 0; g < ng; g++) sb(b, "        float rq%d = %s;\n", g, mx ? "-__int_as_float(0x7f800000)" : "0.f");
-                for (int e = 0; e < rs_n; e++) {
-                    rs_elem_open(b, k, e, pass == 2, BM);
-                    sb(b, "                {\n");
-                    if (h) sb(b, "                const float v%d = __int_as_float(0x7f800000);\n", 5 + k->rsd[j]);
-                    emit_sub(b, k, k->xr[j], 16);
-                    if (mx) sb(b, "                rq%d = t%d > rq%d ? t%d : rq%d;\n", gid[e], k->xr[j], gid[e], k->xr[j], gid[e]);
-                    else sb(b, "                rq%d += t%d;\n", gid[e], k->xr[j]);
-                    sb(b, "                }\n            }\n        }\n");
-                }
-                rs_combine(b, ng, grow, k->rsf[j] + h, mx, BM, ncid, cid);
-                sb(b, "        }\n");
-            }
+            const int mx = k->rsk[j] == RS_MAX || k->rsk[j] == RS_SELMAX;
+            for (int h = 0; h <= (k->rsk[j] == RS_SELMAX); h++) rs_combine(b, ng, grow, k->rsf[j] + h, mx, BM, ncid, cid, quad);
         }
+        sb(b, "        }\n");
+    }
     sb(b, "        for (int r = threadIdx.x; r < %d; r += blockDim.x)\n            if (m0 + r < %lldll) {\n", BM, (long long)k->gm);
     sb(b, "                float *q = b%d + ((v0 * %lldll + m0 + r) * %lldll + bx) * %d;\n", k->out, (long long)k->gm, (long long)T, F);
     for (int f = 0; f < F; f++) sb(b, "                q[%d] = rs_res[%d][r];\n", f, f);
@@ -4413,7 +4440,7 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
                 } else if (k->rs) rs_add(e1, e2, v);
                 else gemm_store(b, k, c, stor, e1, e2, v, dsplit);
             }
-        if (k->rs) emit_rs(b, p, k, c, "tc", RX);
+        if (k->rs) emit_rs(b, p, k, c, "tc", RX, 0);
         sb(b, "}\n");
         return;
     }
@@ -4469,8 +4496,8 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
         if (mxst) gemm_mxst_flush(b, k, c, 32 * NW);
         if (k->rs) {
             char cid[48];
-            snprintf(cid, sizeof cid, "((w %% %d) * 4 + t)", WX);
-            emit_rs(b, p, k, c, cid, 4 * WX);
+            snprintf(cid, sizeof cid, "(w %% %d)", WX);
+            emit_rs(b, p, k, c, cid, WX, 1);
         }
         sb(b, "}\n");
         return;
@@ -4658,8 +4685,8 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
             }
     if (k->rs) {
         char cid[48];
-        snprintf(cid, sizeof cid, "((w %% %d) * 4 + t)", WX);
-        emit_rs(b, p, k, c, cid, 4 * WX);
+        snprintf(cid, sizeof cid, "(w %% %d)", WX);
+        emit_rs(b, p, k, c, cid, WX, 1);
     }
     sb(b, "}\n");
     unroll_note(b);
@@ -4771,8 +4798,9 @@ static int ksplit(const kern *k, const gcfg *c, int sms)
     return s < 1 ? 1 : (int)s;
 }
 static int gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int max);
-/* (row statistics, kern rs: tiles of 64 columns or more - the partials' n tiles - and at most 64 x 128, their shared arrays
-   beside the operands'; no split-K, no tcgen05 tile: emit_rs is in the mma and FMA epilogues) */
+/* (row statistics, kern rs: tiles of 64 columns or more - the partials' n tiles; no split-K, no tcgen05 tile: emit_rs is in
+   the mma and FMA epilogues. Up to 128 x 128: its shared arrays are a row's warp columns (the mma's lanes shuffled first),
+   a few KB beside the operands' - capped at 64 x 128 with a slot a lane, the logits GEMM ran 6.3 ms, 2.5x its floor) */
 int nwc_gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int max)
 {
     int n = gemm_candidates(k, prec, sms, out, max);
@@ -4790,7 +4818,7 @@ int nwc_gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int max)
     if (!k->rs) return n;
     int m = 0;
     for (int i = 0; i < n; i++)
-        if (out[i].bn >= 64 && out[i].bm * out[i].bn <= 64 * 128 && out[i].prec != GP_TC5) out[m] = out[i], out[m++].split = 1;
+        if (out[i].bn >= 64 && out[i].prec != GP_TC5) out[m] = out[i], out[m++].split = 1;
     return m;
 }
 static int gemm_candidates(const kern *k, gprec prec, int sms, gcfg *out, int max)

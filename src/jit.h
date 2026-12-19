@@ -302,6 +302,8 @@ typedef struct jprog {
 jprog *nwc_lower(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, const char *key, int sched);
 char *nwc_graph_key(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend);
 char *nwc_graph_skey(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend);   /* ... the structure alone, no sizes */
+char *nwc_graph_shkey(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend);   /* ... sizes, no constants or conv attributes */
+char *nwc_sched_share_path(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend);   /* the search's winner for siblings (null: NWC_SEARCH_SHARE=0) */
 void nwc_prog_free(jprog *);
 size_t nwc_slot_bytes(const jslot *);
 int nwc_slot_bw(const jslot *);       /* ST_MX*: the block */
