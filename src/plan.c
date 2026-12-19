@@ -1247,7 +1247,7 @@ static void mem_report(const pctx *c, const sv *v, const char *what, size_t aren
         if (cnt[r]) fprintf(stderr, "nwc mem   %-20s %9.1f MB  %5d buffers\n", mr_name[r], by[r] / 1e6, cnt[r]);
     cmpsz_by = c->bytes;
     qsort(st, (size_t)nst, sizeof *st, cmpsz);
-    for (int j = 0; j < nst && j < 12; j++) {
+    for (int j = 0; j < nst && (j < 12 || nwc_mem_report() > 2); j++) {   /* (NWC_MEM_REPORT=3: every one; 4: and their readers) */
         const int s = st[j], w = c->writer[s];
         const kern *k = w >= 0 ? &p->k[w] : nullptr;
         int last = -1, next = -1;
@@ -1258,6 +1258,11 @@ static void mem_report(const pctx *c, const sv *v, const char *what, size_t aren
         fprintf(stderr, "nwc mem     %8.1f MB %-5s k%d..%d..%d (%d uses) %s\n", (double)c->bytes[s] / 1e6,
                 dt == ST_BF16 ? "bf16" : dt == ST_MX8 ? "e4m3" : dt == ST_MX4 ? "e2m1" : dt == NT_F32 ? "f32" : "other", w, last, next,
                 c->nuse[s], k && k->lop ? k->lop : "?");
+        if (nwc_mem_report() > 3)
+            for (int u = 0; u < c->nuse[s]; u++) {
+                const kern *q = &p->k[c->use[s][u]];
+                fprintf(stderr, "nwc mem         use k%d kind %d %s\n", c->use[s][u], q->kind, q->lop ? q->lop : "?");
+            }
     }
     /* the stashed bytes by storage format, by the writer's kind, and by module (the net op's parameter, its first 4 names) */
     double bdt[4] = {0}, bkind[8] = {0};
@@ -1326,6 +1331,33 @@ static void mem_report(const pctx *c, const sv *v, const char *what, size_t aren
         const int z = on[a];
         strcpy(t, oname[a]), strcpy(oname[a], oname[b]), strcpy(oname[b], t), oby[a] = oby[b], oby[b] = y, on[a] = on[b], on[b] = z;
         fprintf(stderr, "nwc mem   stashed op %-110s %9.1f MB %4d\n", oname[a], oby[a] / 1e6, on[a]);
+    }
+    if (nwc_mem_report() > 3) {   /* (4: the remedies by the writer's op: what is recomputed, offloaded, compressed) */
+        static const char *const mn[5] = {"", "recomputed", "offloaded", "compressed", "offloaded (copy stream)"};
+        for (int m = 1; m < 5; m++) {
+            no = 0;
+            memset(oby, 0, NO * sizeof *oby), memset(on, 0, NO * sizeof *on);
+            for (int s = 0; s < ns; s++) {
+                if (v[s].mode != m || c->writer[s] < 0) continue;
+                const char *op = p->k[c->writer[s]].lop ? p->k[c->writer[s]].lop : "?", *at = strstr(op, " of ");
+                if (!at) at = strstr(op, " near ");
+                char o[160];
+                snprintf(o, sizeof o, "%.*s", at ? (int)(at - op) : 100, op);
+                int oi = 0;
+                while (oi < no && strcmp(oname[oi], o)) oi++;
+                if (oi == no && no < NO) strcpy(oname[no++], o);
+                if (oi < NO) oby[oi] += (double)c->bytes[s], on[oi]++;
+            }
+            for (int a = 0; a < no; a++) {
+                int b = a;
+                for (int x = a + 1; x < no; x++) b = oby[x] > oby[b] ? x : b;
+                char t[160];
+                const double y = oby[a];
+                const int z = on[a];
+                strcpy(t, oname[a]), strcpy(oname[a], oname[b]), strcpy(oname[b], t), oby[a] = oby[b], oby[b] = y, on[a] = on[b], on[b] = z;
+                if (a < 16) fprintf(stderr, "nwc mem   %s %-80s %9.1f MB %4d\n", mn[m], oname[a], oby[a] / 1e6, on[a]);
+            }
+        }
     }
     free(oname), free(oby), free(on);
     free(ws), free(optk), free(root), free(E), free(st);
