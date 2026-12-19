@@ -260,9 +260,58 @@ static void lit_f(sbuf *b, double v)
    the text xov_t[i] (per thread) */
 static _Thread_local int xov_c, xov_n[8], fast_on;   /* (fast_on: exp, the sigmoid in fast math: __expf, __fdividef) */
 static _Thread_local const char *xov_t[8];
+/* a float load read only by one select as its value (a piece of a concatenation along a dimension, its padding the other
+   value) is loaded under the select's condition, in it, not eagerly before it: mega2's level-1 GroupNorm statistics at P1024
+   read the 16 z-slabs of their input as a sum of 16 selects, each loading every slab's value for every position - 16 loads
+   where one counts, 89 ms a reduction, 70x its floor (job 1311). Where a kernel has 4 such loads or more (a concatenation's
+   pieces; a padded input's one load stays eager). NWC_SEL_LOAD=0: eager. */
+static _Thread_local const kern *dfk;
+static _Thread_local const xn *dfx;
+static _Thread_local int dfn;
+static _Thread_local uint8_t *dfm;
+static int sel_load(const kern *k, int e)
+{
+    if (k != dfk || k->p.x != dfx || k->p.n != dfn) {
+        dfk = k, dfx = k->p.x, dfn = k->p.n;
+        free(dfm);
+        dfm = calloc((size_t)dfn + 1, 1);
+        const char *ev = getenv("NWC_SEL_LOAD");
+        if ((k->kind != K_MAP && k->kind != K_QST) || (ev && !strcmp(ev, "0"))) return 0;
+        int *ref = calloc((size_t)dfn + 1, sizeof *ref), *sref = calloc((size_t)dfn + 1, sizeof *sref);
+        for (int i = 0; i < dfn; i++) {
+            const xn *x = &k->p.x[i];
+            switch (x->k) {
+            case X_LOAD: case X_RAND: ref[x->b]++; break;
+            case X_UN: case X_CAST: case X_QUANT: ref[x->a]++; break;
+            case X_BIN: ref[x->a]++, ref[x->b]++; break;
+            case X_SEL: ref[x->a]++, ref[x->b]++, ref[x->c]++, sref[x->b]++, sref[x->c]++; break;
+            default: break;
+            }
+        }
+        ref[k->root]++;   /* (a value named by number elsewhere - the kernel's value, its further outputs - stays a statement) */
+        for (int j = 0; j < k->nxo && j < 8; j++)
+            if (k->xr[j] >= 0 && k->xr[j] < dfn) ref[k->xr[j]]++;
+        int nd = 0;
+        for (int i = 0; i < dfn; i++) {
+            const xn *x = &k->p.x[i];
+            if (x->k == X_LOAD && x->ty == TY_F && ref[i] == 1 && sref[i] == 1) dfm[i] = 1, nd++;
+        }
+        if (nd < 4) memset(dfm, 0, (size_t)dfn);
+        free(ref), free(sref);
+    }
+    for (int j = 0; j < xov_c; j++)
+        if (xov_n[j] == e) return 0;   /* (a load given as text: emitted as such) */
+    return e >= 0 && e < dfn && dfm[e];
+}
+static void sel_val(sbuf *b, const kern *k, int c)   /* (a select's value: its load in place where deferred) */
+{
+    if (k->p.x[c].k == X_LOAD && sel_load(k, c)) load(b, k->p.prog, k->p.x[c].a, k->p.x[c].b);
+    else sb(b, "t%d", c);
+}
 static void stmt(sbuf *b, const kern *k, int e, int ind)
 {
     const xn *x = &k->p.x[e];
+    if (x->k == X_LOAD && sel_load(k, e)) return;   /* (in its select: below) */
     /* integers whose bounds fit 32 bits compute in 32 (the GPU's 64-bit division is a long subroutine) */
     sb(b, "%*sconst %s t%d = ", ind, "", x->ty == TY_F ? "float" : x->lo >= INT32_MIN && x->hi <= INT32_MAX ? "int" : "int64_t", e);
     const xn *A = x->k == X_UN || x->k == X_BIN || x->k == X_CAST || x->k == X_QUANT ? &k->p.x[x->a] : nullptr;
@@ -350,7 +399,7 @@ static void stmt(sbuf *b, const kern *k, int e, int ind)
         }
         break;
     }
-    case X_SEL: sb(b, "t%d ? t%d : t%d", x->a, x->b, x->c); break;
+    case X_SEL: sb(b, "t%d ? ", x->a), sel_val(b, k, x->b), sb(b, " : "), sel_val(b, k, x->c); break;
     case X_CAST:
         if (x->op == NT_F32) sb(b, "(float)t%d", x->a);
         else if (A->ty == TY_F) sb(b, "nwc_f2i(t%d, %d)", x->a, x->op == NT_U8);
@@ -2567,9 +2616,9 @@ static void emit_owned(sbuf *b, const kern *k, const char *u, const int *own, in
         }
         sb(b, "%*s%s t%d;\n%*sif (t%d) {\n", ind, "", x->ty == TY_F ? "float" : x->lo >= INT32_MIN && x->hi <= INT32_MAX ? "int" : "int64_t", e, ind, "", x->a);
         emit_owned(b, k, u, own, 2 * e + 1, ind + 4);
-        sb(b, "%*s    t%d = t%d;\n%*s} else {\n", ind, "", e, x->b, ind, "");
+        sb(b, "%*s    t%d = ", ind, "", e), sel_val(b, k, x->b), sb(b, ";\n%*s} else {\n", ind, "");
         emit_owned(b, k, u, own, 2 * e + 2, ind + 4);
-        sb(b, "%*s    t%d = t%d;\n%*s}\n", ind, "", e, x->c, ind, "");
+        sb(b, "%*s    t%d = ", ind, "", e), sel_val(b, k, x->c), sb(b, ";\n%*s}\n", ind, "");
     }
 }
 static void emit_sub(sbuf *b, const kern *k, int root, int ind)
