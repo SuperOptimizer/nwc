@@ -137,7 +137,8 @@ suite_check() {
     [ -n "$sum" ] || { echo "=== $log: no summary; its last 200 lines"; tail -200 "$log"; echo "RESULT FAIL no summary ($(tail -3 "$log" | tr '\n' ' '))"; return 1; }
     failed=$(echo "$sum" | sed -E 's/.* ([0-9]+) failed.*/\1/')
     skipped=$(awk '/^[^ ]/ { name = $1 } /^  SKIP$/ { print name }' "$log" | sort -u)
-    hw=$(build/nwc test --list 2>/dev/null | awk '/ hw$/ { print $1 }')
+    names=$(build/nwc test --list 2>/dev/null)
+    hw=$(echo "$names" | awk '/ hw$/ { print $1 }')
     bad=
     [ -n "$oncpu" ] || for s in $skipped; do echo "$hw" | grep -qx "$s" || bad="$bad $s"; done
     fl=$(grep '^failed:' "$log" | head -1)
@@ -149,7 +150,9 @@ suite_check() {
         for t in $(echo "${fl#failed:}" | tr ',' ' ' | head -c 4000); do
             [ "$(printf '%s\n' "$shown" | wc -w)" -lt 10 ] || break; shown="$shown $t"
             echo "=== $t (failed): its output, the last 200 lines"
-            awk -v t="$t" '/^[^ ]/ { on = ($1 == t) } on' "$log" | tail -200
+            # (to the next test's name: the test's own lines need not be indented - conv_sparse_mx's and jit_tensorcore's
+            # ref failures on 5090 pods showed only their names, 12-18 and 12-19, their errors and FAIL dropped)
+            echo "$names" | awk -v t="$t" 'NR == FNR { n[$1] = 1; next } ($0 in n) { on = ($0 == t) } on' - "$log" | tail -200
         done
     fi
     if [ "$failed" != 0 ] || [ -n "$bad" ]; then echo "RESULT FAIL $sum ${fl:+($fl)}${bad:+ skipped, not NWC_T_HW:$bad}"; return 1; fi
