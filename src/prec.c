@@ -1493,7 +1493,9 @@ static uint64_t index_sig(const site *S, int n)
    net op (NWC_PREC_SITES) contains text ('*' every site; "@name" the site of that name, NWC_PREC_SITES' key=; "~text" the sites whose name contains text, "~act:conv:"
    every conv output's; "#i-j" the sites
    i..j, only under a line "index N <hex>" equal to this graph's first N sites' signature, the dump's header) take the kinds'
-   formats (act, grad, staged act, staged grad, weight; '.' keeps), later lines over earlier; the heads (mark_heads) kept. In
+   formats (act, grad, staged act, staged grad, weight; '.' keeps), later lines over earlier; the heads (mark_heads) kept. Text
+   after "train:" or "infer:": that line in training (inference) graphs alone - a distillation's student apart from its teachers
+   (mega2 S1: "train:* 88484", e2m1 weights on the student, the teachers' inference graphs untouched). In
    the run's first graph a line that names no site fails the run ('?' before it: optional): a set made from another graph's
    dump must not land elsewhere (a7da's job 535: "#i" lines from a dump without NWC_CONV_FP8, run with it, set conv
    activations and weights to e2m1). NWC_PREC_SITES=<file>: the sites, a line each (index, kind, format, voxels, net op, key=
@@ -1512,6 +1514,8 @@ static char *site_set(int nr, nt_node *const *roots, const int *kinds, const sit
     int nset = 0, idx_ok = -1, nskip = 0;   /* (idx_ok: -1 no "index" line, 0 not this graph's, 1 this graph's) */
     char **nm = f ? site_names(S, ns) : nullptr;
     const int strict = f && set_graphs++ == 0;
+    int gtrain = 0;   /* (a "train:" / "infer:" line: that mode's graphs alone) */
+    for (int r = 0; r < nr; r++) gtrain |= kinds[r] == 1;
     while (f && getline(&line, &cap, f) > 0) {
         if (line[0] == '\n' || (line[0] == '#' && line[1] != '#' && !(line[1] >= '0' && line[1] <= '9'))) continue;
         int in;
@@ -1524,8 +1528,13 @@ static char *site_set(int nr, nt_node *const *roots, const int *kinds, const sit
             continue;
         }
         if (sscanf(line, "%299s %7s", pat, fm) != 2 || strlen(fm) != 5 || strspn(fm, "fb84xyefgn.") != 5) nwc_fail("NWC_PREC_SET: bad line: %s", line);
-        const int opt = pat[0] == '?';
-        const char *pt = pat + opt;
+        const int mtr = !strncmp(pat, "train:", 6), min = !strncmp(pat, "infer:", 6);
+        if ((mtr && !gtrain) || (min && gtrain)) {
+            nskip++;
+            continue;
+        }
+        const int opt = pat[6 * (mtr || min)] == '?';
+        const char *pt = pat + 6 * (mtr || min) + opt;
         int lo = -1, hi = -1;
         if (pt[0] == '#' && sscanf(pt + 1, "%d-%d", &lo, &hi) < 1) nwc_fail("NWC_PREC_SET: bad range: %s", pt);
         if (lo >= 0 && hi < 0) hi = lo;
