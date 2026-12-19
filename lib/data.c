@@ -139,6 +139,7 @@ struct nt_arr {
     centry *ch[NBUCKET], *head, *tail;
     sentry *sh[NBUCKET];
     int64_t cap, bytes;
+    _Atomic int vq16, vseen;   /* (volcomp: the largest stream q seen x 16, and whether a chunk was decoded yet; nt_arr_read's deblock) */
 };
 
 static int read_file(const char *path, void **buf, size_t *n)
@@ -493,7 +494,14 @@ static int decode1(const nt_arr *a, const uint8_t *raw, size_t n, uint8_t *out, 
         static const volcomp_dtype vd[] = {VOLCOMP_DTYPE_U8, VOLCOMP_DTYPE_U8, VOLCOMP_DTYPE_U16, VOLCOMP_DTYPE_I16,
                                            VOLCOMP_DTYPE_U32, VOLCOMP_DTYPE_I32, VOLCOMP_DTYPE_F32, VOLCOMP_DTYPE_F32};
         const volcomp_status s = volcomp_decode_typed(raw, n, out, ce, vd[a->st]);
-        return s != VOLCOMP_OK ? fail("volcomp chunk failed: %s", volcomp_status_string(s)) : 0;
+        if (s != VOLCOMP_OK) return fail("volcomp chunk failed: %s", volcomp_status_string(s));
+        float q = 0;
+        if (volcomp_stream_q(raw, n, &q) == VOLCOMP_OK) {
+            const int q16 = (int)(q * 16 + 0.5f);
+            for (int v = atomic_load(&a->vq16); q16 > v && !atomic_compare_exchange_weak(&a->vq16, &v, q16);) {}
+        }
+        atomic_store(&a->vseen, 1);
+        return 0;
     }
     case C_VCD3:
 #ifndef NWC_FROZEN
@@ -690,7 +698,7 @@ static int read_threads(void)
     return n;
 }
 
-int nt_arr_read(nt_arr *a, const int64_t crop[6], nt_dtype_host as, void *dst)
+static int read_plain(nt_arr *a, const int64_t crop[6], nt_dtype_host as, void *dst)
 {
     const int64_t *o = crop, *sz = crop + 3, *S = a->shape, *C = a->chunk;
     if (sz[0] < 0 || sz[1] < 0 || sz[2] < 0) return fail("negative crop size");
@@ -713,6 +721,49 @@ int nt_arr_read(nt_arr *a, const int64_t crop[6], nt_dtype_host as, void *dst)
     rwork(&j);
     for (int i = 0; i < nt; i++) pthread_join(th[i], 0);
     if (j.err) return fail("%s", j.msg);
+    return 0;
+}
+
+/* Decode-side deblocking of lossy volcomp data (mega 12-19: +0.15 dB at q8 to +0.4 dB at q32 on scroll CT, blocking 1.5x -> ~1.1x,
+   ~5% of decode; volcomp.h): a u8 volcomp array whose chunks were encoded at q >= 8 (volcomp_stream_q, the largest seen) is read as a
+   region grown to the 16-voxel block grid plus one block on each side (clipped to the array: the crop's own block faces are then
+   interior), filtered by volcomp_deblock_ex with VOLCOMP_DEBLOCK_ZERO_GUARD (masked air's exact zeros and the faces touching them are
+   left alone), and the crop copied out. q < 8 (q1 banks, lossless; q4 measured +0.01 dB) reads as before. NT_VC_DEBLOCK=0: off. */
+static int vc_deblock_on(void)
+{
+    const char *e = getenv("NT_VC_DEBLOCK");   /* (read each time: cheap beside a region read, and a test can toggle it) */
+    return !e || strcmp(e, "0");
+}
+int nt_arr_read(nt_arr *a, const int64_t crop[6], nt_dtype_host as, void *dst)
+{
+    if (a->codec != C_VOLCOMP || a->st != S_U8 || !vc_deblock_on() || (atomic_load(&a->vseen) && atomic_load(&a->vq16) < 128))
+        return read_plain(a, crop, as, dst);
+    const int64_t *o = crop, *sz = crop + 3, *S = a->shape;
+    if (sz[0] <= 0 || sz[1] <= 0 || sz[2] <= 0) return read_plain(a, crop, as, dst);
+    int64_t g[6];   /* the grown region: block-aligned, one block of context each side, inside the array */
+    for (int d = 0; d < 3; d++) {
+        int64_t lo = o[d] < 0 ? 0 : o[d], hi = o[d] + sz[d] > S[d] ? S[d] : o[d] + sz[d];
+        if (hi <= lo) return read_plain(a, crop, as, dst);   /* (wholly outside: zeros) */
+        lo = lo / 16 * 16 - 16, hi = (hi + 15) / 16 * 16 + 16;
+        g[d] = lo < 0 ? 0 : lo, g[3 + d] = (hi > S[d] ? S[d] : hi) - g[d];
+    }
+    const size_t gn = (size_t)(g[3] * g[4] * g[5]);
+    uint8_t *t = malloc(gn);
+    if (!t) return fail("out of memory (deblock region)");
+    if (read_plain(a, g, NT_D_U8, t)) return free(t), -1;
+    const int q16 = atomic_load(&a->vq16);
+    if (q16 >= 128) volcomp_deblock_ex(t, (size_t)g[3], (size_t)g[4], (size_t)g[5], (float)q16 / 16, VOLCOMP_DEBLOCK_ZERO_GUARD);
+    const int64_t total = sz[0] * sz[1] * sz[2];
+    int inside = 1;
+    for (int d = 0; d < 3; d++) inside &= o[d] >= 0 && o[d] + sz[d] <= S[d];
+    if (!inside) memset(dst, 0, (size_t)total * hsize[as]);
+    int64_t b[3], e[3];
+    for (int d = 0; d < 3; d++) b[d] = o[d] < 0 ? 0 : o[d], e[d] = o[d] + sz[d] > S[d] ? S[d] : o[d] + sz[d];
+    for (int64_t z = b[0]; z < e[0]; z++)
+        for (int64_t y = b[1]; y < e[1]; y++)
+            put_row(a, as, dst, ((z - o[0]) * sz[1] + (y - o[1])) * sz[2] + (b[2] - o[2]),
+                    t + (size_t)(((z - g[0]) * g[4] + (y - g[1])) * g[5] + (b[2] - g[2])), e[2] - b[2]);
+    free(t);
     return 0;
 }
 
