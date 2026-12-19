@@ -3670,7 +3670,11 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
                 }
                 sb(b, "                const int cc = j * 32 + c, xx = x0 %s+ i, ok = xx >= 0 && xx < %lld%s;\n", x ? "- 1 " : "", W, c->wo && !x ? " && gok" : "");
                 if (x) sb(b, "                const int64_t v0 = n, v1 = cc, v2 = z, v3 = y, v4 = xx < 0 ? 0 : xx < %lld ? xx : %lld;\n", W, W - 1);
-                else sb(b, "                const int64_t v5 = n, v6 = cc, v7 = %s, v8 = y, v9 = xx < %lld ? xx : %lld;\n", c->wo ? "gz" : "z", W, W - 1);
+                /* (wo: g's plane gz clamped into its D planes like xx: the value is masked by gok, but value_fast loads it
+                   eagerly, and gz = D (a z-chunk's last plane past g's) read a plane beyond g's buffer - a GPU fault (CUDA 719) at
+                   P1024 wherever the plan put g at the arena's end: mega2 q3 + MEGA2_LOSS=x, wgq qe4b95df64a27477f) */
+                else if (c->wo) sb(b, "                const int64_t v5 = n, v6 = cc, v7 = gz < 0 ? 0 : gz < %lld ? gz : %lld, v8 = y, v9 = xx < %lld ? xx : %lld;\n", D, D - 1, W, W - 1);
+                else sb(b, "                const int64_t v5 = n, v6 = cc, v7 = z, v8 = y, v9 = xx < %lld ? xx : %lld;\n", W, W - 1);
                 char dst[16];
                 snprintf(dst, sizeof dst, "val%d", jj);
                 value_fast(b, k, x ? k->ga : k->gbx, dst, 16);   /* (rounded to e2m1 / e4m3 after: value_fast's 2 ulp rarely move it) */

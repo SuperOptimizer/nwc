@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <dirent.h>
 #include <cuda_runtime.h>
 #include "jit.h"
 #include "../third_party/ultra/mx.h"
@@ -361,12 +362,43 @@ NWC_TEST_F(prec_mixed, NWC_T_QUICK);
    an expression of a stored tensor the rounding evaluates (the GPU's float against the reference's double: 1e-2); conv: its input a
    1^3 conv's output, stored by it, and the GPU against itself with the prep's scalar loads (NWC_WGQ_VEC=0), bit for bit. z0: the
    conv's z padding 0 (x D + 2 planes: mega2's MEGA2_SLAB slabs); 2: and z-chunked (NWC_WGQ_ZCAP) */
+/* a z-chunked weight gradient's texts (NWC_KSRC dir d, removed after): 1 if one stages g at its plane gz unclamped. value_fast loads
+   it before gok masks it, and a chunk's last plane past g's read beyond g's buffer: CUDA 719 at mega2 P1024 where the plan put g at
+   the arena's end (conv_cu.c wq staging) */
+static int wg_gz_unclamped(const char *d)
+{
+    int bad = 0;
+    DIR *dir = opendir(d);
+    if (!dir) return 0;
+    for (struct dirent *e; (e = readdir(dir));) {
+        if (e->d_name[0] == '.') continue;
+        char fn[600];
+        snprintf(fn, sizeof fn, "%s/%s", d, e->d_name);
+        FILE *f = fopen(fn, "r");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            const long n = ftell(f);
+            char *t = malloc((size_t)n + 1);
+            fseek(f, 0, SEEK_SET);
+            t[fread(t, 1, (size_t)n, f)] = 0;
+            fclose(f);
+            if (strstr(t, "gok = gz") && strstr(t, "= gz, ")) bad = 1;
+            free(t);
+        }
+        unlink(fn);
+    }
+    closedir(dir);
+    rmdir(d);
+    return bad;
+}
 static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H, int W, int gn, int z0)
 {
     const int64_t xs[5] = {N, Ci, D + (z0 ? 2 : 0), H, W}, ws[5] = {Co, Ci, 3, 3, 3}, ys[5] = {N, Co, D, H, W}, nw = Co * Ci * 27;
     const int64_t nx = N * Ci * xs[2] * H * W, ny = N * Co * D * H * W;
     float *x = malloc(sizeof(float) * (size_t)nx), *w = malloc(sizeof(float) * (size_t)nw), *r = malloc(sizeof(float) * (size_t)ny);
     float *o[3];
+    char kd[] = "/tmp/nwc-wgzXXXXXX";
+    int unclamped = 0;
     uint64_t h = 7;
     for (int64_t i = 0; i < nx; i++) h = nwc_hash(h, (uint64_t)i), x[i] = (float)((double)(h >> 11) * 0x1p-53 - 0.5);
     for (int64_t i = 0; i < nw; i++) h = nwc_hash(h, (uint64_t)i), w[i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * 0.1);
@@ -381,6 +413,7 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
         if (c == 1 && gn == 2 && Ci == 32) setenv("NWC_WGQ_XD", "1", 1);
         if (c == 1 && z0 == 2) setenv("NWC_WGQ_ZCAP", "64K", 1);   /* (and with the CONV rounding x itself, off by default) */
         nwc_set_backend(c == 1 || (c == 0 && gn == 2) ? BK_GPU : BK_REF);
+        if (c == 1 && z0 == 2 && mkdtemp(kd)) setenv("NWC_KSRC", kd, 1);   /* (the chunked kernels' texts: g's plane clamped, below) */
         nt W1 = nt_param("w", 5, ws);
         nt_param_set(W1, w);
         nt_step_begin();
@@ -396,6 +429,7 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
         nt_out(g, o[c]);
         nt_step_end();
         nt_free_all();
+        if (getenv("NWC_KSRC") && !strcmp(getenv("NWC_KSRC"), kd)) unclamped = wg_gz_unclamped(kd), unsetenv("NWC_KSRC");
         unsetenv("NWC_WG_MX"), unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_WG_MXPAD"), unsetenv("NWC_WGQ_VEC"), unsetenv("NWC_WGQ_XD"), unsetenv("NWC_WGQ_ZCAP");
     }
     unsetenv("NWC_ACT_SR");
@@ -408,7 +442,8 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
     }
     /* (the emulation 3-5e-2 from f32 at fp8, 1-2e-1 at mx4; bf16 operands, the wgrad not on the block-scaled mma, about 4e-3:
        65fdf56 read the conv geometry as int64, every wgrad ran bf16 and this passed against itself) */
-    const int ok = e1 <= (gn == 2 ? 0 : gn ? 1e-2 : 1e-4) * mx && e2 <= 0.3 * mx && e2 > 1e-2 * mx;
+    const int ok = e1 <= (gn == 2 ? 0 : gn ? 1e-2 : 1e-4) * mx && e2 <= 0.3 * mx && e2 > 1e-2 * mx && !unclamped;
+    if (unclamped) printf("  wgrad %s z-chunked: a kernel loads g at an unclamped plane gz (one past g's last at a chunk's end)\n", fmt);
     printf("  wgrad %s%s%s%s %dx%d %dx%dx%dx%d: gpu against the emulation %.1e, the emulation against f32 %.1e%s\n", fmt, sr ? "+sr" : "", gn == 2 ? " conv" : gn ? " gn" : "", z0 == 2 ? " zpad0+zcap" : z0 ? " zpad0" : "", Ci, Co,
            N, D, H, W, e1 / mx, e2 / mx, ok ? "" : " FAIL");
     for (int c = 0; c < 3; c++) free(o[c]);
