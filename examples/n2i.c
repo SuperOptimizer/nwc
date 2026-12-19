@@ -2,7 +2,8 @@
    U-Net learns to map one part's reconstruction to the other's (independent noise and view aliasing, the same structure). Applied to
    each part separately, the denoised parts keep independent noise (their split-half measures stay valid); the volume is their mean.
      n2i train MODEL STEPS nz,ny,nx PREFIX...    PREFIX_0.f32 / PREFIX_1.f32: raw f32 [nz][ny][nx] pairs (1/cm); MODEL: nwc checkpoint
-     n2i train-n2s MODEL STEPS nz,ny,nx BOX.f32...  a blind-spot model from single volumes (no projections; see train_n2s)
+     n2i train-n2s MODEL STEPS nz,ny,nx BOX.f32...  a blind-spot model from single volumes (no projections; see train_n2s);
+                                                   or one VOL.zarr: N2S_BOXES (24) boxes of nz,ny,nx sampled from it
      n2i infer MODEL nz,ny,nx IN.f32 OUT.f32     tiled whole-volume inference (nt_infer_volume), throughput printed
      n2i volume MODEL IN.zarr OUT.zarr           recon's u8 volume (vol's output: attributes recon.lo_per_cm / hi_per_cm) denoised
                                                    in one pass into a u8 zarr of the same shape, window and attributes (volcomp q 1)
@@ -198,6 +199,8 @@ static int train(const char *model, int steps, const int64_t *sh, int nb, char *
    hidden behind a box of HZ x (2 HY + 1) x (2 HX + 1) voxels (N2S_BOX "hz,hy,hx", default 1,2,2: reconstructed CT noise is correlated over
    +-1 slice and +-2 voxels in-plane at 9 um), each box voxel replaced by a voxel drawn from outside the box within +-8 (independent noise,
    local statistics); the loss is the squared error at the centres only. The net is the same residual U-Net; inference is volume mode. */
+static char *slurp(const char *p);
+static int attr_num(const char *s, const char *key, double *v);
 static int train_n2s(const char *model, int steps, const int64_t *sh, int nb, char **files)
 {
     enum { B = 4, Pt = 64, CELL = 8, R = 8 };
@@ -205,7 +208,37 @@ static int train_n2s(const char *model, int steps, const int64_t *sh, int nb, ch
     if (getenv("N2S_BOX")) sscanf(getenv("N2S_BOX"), "%d,%d,%d", &hz, &hy, &hx);
     const size_t n = (size_t)sh[0] * sh[1] * sh[2], pv = (size_t)Pt * Pt * Pt;
     float **A = malloc(sizeof(float *) * nb);
-    for (int i = 0; i < nb; i++) A[i] = rd(files[i], n);
+    const size_t fl = strlen(files[0]);
+    if (nb == 1 && fl > 5 && !strcmp(files[0] + fl - 5, ".zarr")) {   /* a whole volume: N2S_BOXES (24) boxes of nz,ny,nx with content */
+        nt_arr *za = nt_arr_open(files[0]);
+        if (!za) return fprintf(stderr, "n2s: %s: %s\n", files[0], nt_data_error()), 1;
+        double lo = -0.25, hi = 0.5;   /* the u8 levels mapped as volume mode will (its .zattrs window, else N2I_LOHI, else -0.25,0.5) */
+        char ap[1200];
+        snprintf(ap, sizeof ap, "%s/.zattrs", files[0]);
+        char *at = slurp(ap);
+        if ((attr_num(at, "\"lo_per_cm\"", &lo) || attr_num(at, "\"hi_per_cm\"", &hi)) && getenv("N2I_LOHI")) sscanf(getenv("N2I_LOHI"), "%lf,%lf", &lo, &hi);
+        int64_t vs[3];
+        nt_arr_shape(za, vs);
+        nb = getenv("N2S_BOXES") ? atoi(getenv("N2S_BOXES")) : 24;
+        A = realloc(A, sizeof(float *) * nb);
+        uint8_t *u = malloc(n);
+        uint64_t q = 0x2545f4914f6cdd1dull;
+        for (int i = 0, tries = 0; i < nb; tries++) {
+            const int64_t c[6] = {(int64_t)(rng(&q) % (uint64_t)(vs[0] - sh[0] + 1)), (int64_t)(rng(&q) % (uint64_t)(vs[1] - sh[1] + 1)),
+                                  (int64_t)(rng(&q) % (uint64_t)(vs[2] - sh[2] + 1)), sh[0], sh[1], sh[2]};
+            if (nt_arr_read(za, c, NT_D_U8, u)) return fprintf(stderr, "n2s: %s: %s\n", files[0], nt_data_error()), 1;
+            double m = 0, m2 = 0;
+            for (size_t j = 0; j < n; j++) m += u[j], m2 += (double)u[j] * u[j];
+            m /= n, m2 = m2 / n - m * m;
+            if (tries < 50 * nb && (sqrt(m2 > 0 ? m2 : 0) < 8 || m < 1)) continue;   /* boxes with structure (sd >= 8 levels), not blank */
+            A[i] = malloc(sizeof(float) * n);
+            for (size_t j = 0; j < n; j++) A[i][j] = (float)(lo + (hi - lo) / 255 * u[j]);
+            printf("n2s: box %d at %lld,%lld,%lld (mean %.0f sd %.1f)\n", i, (long long)c[0], (long long)c[1], (long long)c[2], m, sqrt(m2));
+            i++;
+        }
+        free(u), nt_arr_close(za);
+    } else
+        for (int i = 0; i < nb; i++) A[i] = rd(files[i], n);
     printf("n2s: training on %d volumes of %lldx%lldx%lld, %d steps of %d x %d^3, blind box +-%d,%d,%d, width %d\n", nb, (long long)sh[0], (long long)sh[1],
            (long long)sh[2], steps, B, Pt, hz, hy, hx, Wd);
     make();
