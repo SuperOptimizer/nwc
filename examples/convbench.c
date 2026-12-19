@@ -50,11 +50,12 @@ static int chain(int P, int C, int sp)
 
 /* -q P C [Co]: an inference chain, silu(gn(conv(silu(gn(conv(X, W0))), W))), C channels (the second conv's output Co), GN(8): under
    NWC_ACT the second conv's staging rounds the first's normed output (mega's decoder block convs; NWC_SQ=0: a QST kernel stores it
-   once) */
+   once). CONVBENCH_ZP0=1: both convs unpadded in z, the input P + 4 planes (mega2's MEGA2_SLAB slab convs, z halo in the data: their
+   own tuner geometry, nwc_conv_geom, not the cube's) */
 static int qchain(int P, int C, int Co)
 {
-    const int pad[3] = {1, 1, 1};
-    const int64_t xs[5] = {1, C, P, P, P}, ws[5] = {C, C, 3, 3, 3}, w1s[5] = {Co, C, 3, 3, 3}, rs[5] = {1, Co, P, P, P};
+    const int z0 = getenv("CONVBENCH_ZP0") && atoi(getenv("CONVBENCH_ZP0")), pad[3] = {!z0, 1, 1};
+    const int64_t xs[5] = {1, C, P + 4 * z0, P, P}, ws[5] = {C, C, 3, 3, 3}, w1s[5] = {Co, C, 3, 3, 3}, rs[5] = {1, Co, P, P, P};
     nt X = nt_param("x", 5, xs), W0 = nt_param("w0", 5, ws), W = nt_param("w", 5, w1s), R = nt_param("r", 5, rs);
     nt_init_uniform(X, -1, 1, 1), nt_init_uniform(W0, -0.1, 0.1, 2), nt_init_uniform(W, -0.1, 0.1, 3);
     double best = 1e9;
