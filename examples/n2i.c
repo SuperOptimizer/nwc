@@ -2,6 +2,7 @@
    U-Net learns to map one part's reconstruction to the other's (independent noise and view aliasing, the same structure). Applied to
    each part separately, the denoised parts keep independent noise (their split-half measures stay valid); the volume is their mean.
      n2i train MODEL STEPS nz,ny,nx PREFIX...    PREFIX_0.f32 / PREFIX_1.f32: raw f32 [nz][ny][nx] pairs (1/cm); MODEL: nwc checkpoint
+     n2i train-n2s MODEL STEPS nz,ny,nx BOX.f32...  a blind-spot model from single volumes (no projections; see train_n2s)
      n2i infer MODEL nz,ny,nx IN.f32 OUT.f32     tiled whole-volume inference (nt_infer_volume), throughput printed
      n2i volume MODEL IN.zarr OUT.zarr           recon's u8 volume (vol's output: attributes recon.lo_per_cm / hi_per_cm) denoised
                                                    in one pass into a u8 zarr of the same shape, window and attributes (volcomp q 1)
@@ -189,6 +190,81 @@ static int train(const char *model, int steps, const int64_t *sh, int nb, char *
     }
     if (nt_save(model)) return fprintf(stderr, "n2i: cannot save %s\n", model), 1;
     printf("n2i: saved %s after %.0f s (%.1f ms a step)\n", model, now() - t0, (now() - t0) / steps * 1e3);
+    return 0;
+}
+
+/* ---- train-n2s: a blind-spot (Noise2Self / structured Noise2Void) denoiser for volumes without projections ----
+   One volume (f32 boxes, the same scale as volume mode's input map) is its own target: in each 64^3 crop one centre per 8^3 cell is
+   hidden behind a box of HZ x (2 HY + 1) x (2 HX + 1) voxels (N2S_BOX "hz,hy,hx", default 1,2,2: reconstructed CT noise is correlated over
+   +-1 slice and +-2 voxels in-plane at 9 um), each box voxel replaced by a voxel drawn from outside the box within +-8 (independent noise,
+   local statistics); the loss is the squared error at the centres only. The net is the same residual U-Net; inference is volume mode. */
+static int train_n2s(const char *model, int steps, const int64_t *sh, int nb, char **files)
+{
+    enum { B = 4, Pt = 64, CELL = 8, R = 8 };
+    int hz = 1, hy = 2, hx = 2;
+    if (getenv("N2S_BOX")) sscanf(getenv("N2S_BOX"), "%d,%d,%d", &hz, &hy, &hx);
+    const size_t n = (size_t)sh[0] * sh[1] * sh[2], pv = (size_t)Pt * Pt * Pt;
+    float **A = malloc(sizeof(float *) * nb);
+    for (int i = 0; i < nb; i++) A[i] = rd(files[i], n);
+    printf("n2s: training on %d volumes of %lldx%lldx%lld, %d steps of %d x %d^3, blind box +-%d,%d,%d, width %d\n", nb, (long long)sh[0], (long long)sh[1],
+           (long long)sh[2], steps, B, Pt, hz, hy, hx, Wd);
+    make();
+    nt_opt o;
+    nt_opt_init(&o, NT_ADAMW, np, P);
+    o.lr = 2e-4, o.wd = 0;
+    float *y = malloc(sizeof(float) * B * pv), *x = malloc(sizeof(float) * B * pv), *m = malloc(sizeof(float) * B * pv);
+    uint64_t s = 0x9e3779b97f4a7c15ull;
+    const int nc = (Pt / CELL) * (Pt / CELL) * (Pt / CELL);
+    const float wscale = (float)pv / nc;   /* the loss over the centres: mse of all voxels x (all / centres) */
+    double run = 0, t0 = now();
+    for (int it = 0; it < steps; it++) {
+        for (int b = 0; b < B; b++) {
+            const int i = (int)(rng(&s) % nb), k = (int)(rng(&s) & 3);
+            const int64_t z0 = rng(&s) % (sh[0] - Pt + 1), y0 = rng(&s) % (sh[1] - Pt + 1), x0 = rng(&s) % (sh[2] - Pt + 1);
+            float *yb = y + (size_t)b * pv, *xb = x + (size_t)b * pv, *mb = m + (size_t)b * pv;
+            for (int zz = 0; zz < Pt; zz++)
+                for (int yy = 0; yy < Pt; yy++)
+                    for (int xx = 0; xx < Pt; xx++) {
+                        int ry = yy, rx = xx;
+                        for (int r = 0; r < k; r++) { const int t = ry; ry = rx, rx = Pt - 1 - t; }
+                        yb[((size_t)zz * Pt + yy) * Pt + xx] = A[i][((size_t)(z0 + zz) * sh[1] + (y0 + ry)) * sh[2] + (x0 + rx)];
+                    }
+            memcpy(xb, yb, sizeof(float) * pv);
+            memset(mb, 0, sizeof(float) * pv);
+            for (int cz = 0; cz < Pt; cz += CELL)
+                for (int cy = 0; cy < Pt; cy += CELL)
+                    for (int cx = 0; cx < Pt; cx += CELL) {
+                        const int pz = cz + (int)(rng(&s) % CELL), py = cy + (int)(rng(&s) % CELL), px = cx + (int)(rng(&s) % CELL);
+                        mb[((size_t)pz * Pt + py) * Pt + px] = 1;
+                        for (int dz = -hz; dz <= hz; dz++)
+                            for (int dy = -hy; dy <= hy; dy++)
+                                for (int dx = -hx; dx <= hx; dx++) {
+                                    const int qz = pz + dz, qy = py + dy, qx = px + dx;
+                                    if (qz < 0 || qz >= Pt || qy < 0 || qy >= Pt || qx < 0 || qx >= Pt) continue;
+                                    int sz, sy, sx;
+                                    do {   /* a donor outside the box, within +-R, inside the crop */
+                                        sz = pz + (int)(rng(&s) % (2 * R + 1)) - R, sy = py + (int)(rng(&s) % (2 * R + 1)) - R, sx = px + (int)(rng(&s) % (2 * R + 1)) - R;
+                                    } while (sz < 0 || sz >= Pt || sy < 0 || sy >= Pt || sx < 0 || sx >= Pt ||
+                                             (abs(sz - pz) <= hz && abs(sy - py) <= hy && abs(sx - px) <= hx));
+                                    xb[((size_t)qz * Pt + qy) * Pt + qx] = yb[((size_t)sz * Pt + sy) * Pt + sx];
+                                }
+                    }
+        }
+        nt_step_begin();
+        const int64_t d5[5] = {B, 1, Pt, Pt, Pt};
+        nt X = nt_input(NT_F32, 5, d5, x), Y = nt_input(NT_F32, 5, d5, y), M = nt_input(NT_F32, 5, d5, m);
+        nt loss = nt_muls(nt_mse(nt_mul(nt_muls(net(nullptr, X), 1.0f / SCALE), M), nt_mul(nt_muls(Y, 1.0f / SCALE), M)), wscale);
+        nt g[32];
+        nt_grad(loss, np, P, g);
+        nt_opt_step(&o, g);
+        float l;
+        nt_out(loss, &l);
+        nt_step_end();
+        run = it ? 0.98 * run + 0.02 * l : l;
+        if (it % 500 == 0 || it == steps - 1) printf("step %d loss %.5f (%.0f s)\n", it, run, now() - t0), fflush(stdout);
+    }
+    if (nt_save(model)) return fprintf(stderr, "n2s: cannot save %s\n", model), 1;
+    printf("n2s: saved %s after %.0f s (%.1f ms a step)\n", model, now() - t0, (now() - t0) / steps * 1e3);
     return 0;
 }
 
@@ -415,8 +491,11 @@ static int volume(const char *model, const char *in, const char *out)
     char p[1200];
     snprintf(p, sizeof p, "%s/.zattrs", in);
     char *at = slurp(p);
+    if (!at) at = strdup("{}");
     double lo, hi;
-    if (attr_num(at, "\"lo_per_cm\"", &lo) || attr_num(at, "\"hi_per_cm\"", &hi)) return fprintf(stderr, "n2i: %s: no recon window in .zattrs\n", in), 1;
+    if ((attr_num(at, "\"lo_per_cm\"", &lo) || attr_num(at, "\"hi_per_cm\"", &hi)) &&   /* N2I_LOHI lo,hi: a volume without recon's window (train-n2s boxes on the same map) */
+        !(getenv("N2I_LOHI") && sscanf(getenv("N2I_LOHI"), "%lf,%lf", &lo, &hi) == 2))
+        return fprintf(stderr, "n2i: %s: no recon window in .zattrs (N2I_LOHI lo,hi)\n", in), 1;
     nt_arr *a = nt_arr_open(in);
     if (!a) return fprintf(stderr, "n2i: %s: %s\n", in, nt_data_error()), 1;
     int64_t sh[3];
@@ -523,9 +602,11 @@ int main(int argc, char **argv)
     int64_t sh[3] = {0};
     if (argc > 4 && !strcmp(argv[1], "train") && sscanf(argv[4], "%lld,%lld,%lld", (long long *)&sh[0], (long long *)&sh[1], (long long *)&sh[2]) == 3)
         return train(argv[2], atoi(argv[3]), sh, argc - 5, argv + 5);
+    if (argc > 4 && !strcmp(argv[1], "train-n2s") && sscanf(argv[4], "%lld,%lld,%lld", (long long *)&sh[0], (long long *)&sh[1], (long long *)&sh[2]) == 3)
+        return train_n2s(argv[2], atoi(argv[3]), sh, argc - 5, argv + 5);
     if (argc == 6 && !strcmp(argv[1], "infer") && sscanf(argv[3], "%lld,%lld,%lld", (long long *)&sh[0], (long long *)&sh[1], (long long *)&sh[2]) == 3)
         return infer(argv[2], sh, argv[4], argv[5]);
-    fprintf(stderr, "usage: n2i train MODEL STEPS nz,ny,nx PREFIX... | n2i infer MODEL nz,ny,nx IN.f32 OUT.f32 | n2i volume MODEL IN.zarr OUT.zarr "
+    fprintf(stderr, "usage: n2i train MODEL STEPS nz,ny,nx PREFIX... | n2i train-n2s MODEL STEPS nz,ny,nx BOX.f32... | n2i infer MODEL nz,ny,nx IN.f32 OUT.f32 | n2i volume MODEL IN.zarr OUT.zarr "
                     "[--width W] [--blend B] [--below L] [--mask M.npy --mz Z [--mdil D]] [--zr Z0,NZ] [--maskout 1]\n");
     return 2;
 }
