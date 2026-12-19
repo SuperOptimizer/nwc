@@ -386,6 +386,31 @@ static void mask_apply(float *v, uint8_t *v8, int64_t za, int64_t ya, int64_t bz
         }
     }
 }
+/* a block whose whole read range mask_apply zeroes (no kept cell of the dilated mask, by its nearest-cell rule): every tile of it is
+   below --below and skipped, its output is its (zero) input and all its chunks are zero, so none is written. Skipping it unread is the same
+   bytes and saves its read (~2-4 s a block of 384 rows on 5445-8563 columns) */
+static int block_empty(int64_t za, int64_t ya, int64_t bz, int64_t by, int64_t nx)
+{
+    if (!Mk) return 0;
+    const int64_t xl = (nx - 1) / 4 < Ms[2] ? (nx - 1) / 4 : Ms[2] - 1;   /* the last mask column the block's columns map to */
+    int64_t pz = -1;
+    for (int64_t k = 0; k < bz; k++) {
+        int64_t mz = za + k - Mz0;
+        mz = mz < 0 ? 0 : mz / 4 >= Ms[0] ? Ms[0] - 1 : mz / 4;
+        if (mz == pz) continue;
+        pz = mz;
+        int64_t py = -1;
+        for (int64_t r = 0; r < by; r++) {
+            const int64_t my = (ya + r) / 4 < Ms[1] ? (ya + r) / 4 : Ms[1] - 1;
+            if (my == py) continue;
+            py = my;
+            const uint8_t *m = Mk + ((size_t)mz * Ms[1] + my) * Ms[2];
+            for (int64_t x = 0; x <= xl; x++)
+                if (m[x]) return 0;
+        }
+    }
+    return 1;
+}
 static char *slurp(const char *p)
 {
     FILE *f = fopen(p, "rb");
@@ -419,7 +444,7 @@ typedef struct {
     float *v, *o;
     uint8_t *v8;   /* (the input as bytes, N2I_U8: v unused) */
     uint8_t *o8;   /* (the output as bytes, made on the device: N2I_U8OUT; o unused) */
-    int err;
+    int err, empty;   /* empty: wholly outside the dilated --mask (input all 0 after mask_apply): not read, run or written */
     int64_t run, skipped;
 } blk;
 typedef struct { nt_arr *a; const char *out; int64_t sh[3]; blk *b; double s; } job;
@@ -428,6 +453,7 @@ static void *rd_blk(void *p)   /* reader thread: the block's input, f32 u8 level
 {
     job *j = p;
     blk *b = j->b;
+    if (b->empty) return nullptr;
     const double t = now();
     const size_t n = (size_t)b->bz * b->by * j->sh[2];
     void *in = U8 ? (void *)(b->v8 = malloc(n)) : (void *)(b->v = malloc(n * 4));
@@ -534,8 +560,12 @@ static int volume(const char *model, const char *in, const char *out)
     int64_t sh[3];
     nt_arr_shape(a, sh);
     nt_arr_cache(a, 0);
-    make();
-    if (nt_load(model)) return fprintf(stderr, "n2i: cannot load %s\n", model), 1;
+    static int loaded;   /* (volumes: one model for every job) */
+    if (!loaded) {
+        make();
+        if (nt_load(model)) return fprintf(stderr, "n2i: cannot load %s\n", model), 1;
+        loaded = 1;
+    }
     Lo = (float)lo, Kc = (float)((hi - lo) / 255);
     mkdir(out, 0775);
     const char *cdc = getenv("N2I_CODEC") ? getenv("N2I_CODEC") : "volcomp";
@@ -561,10 +591,12 @@ static int volume(const char *model, const char *in, const char *out)
             b->z0 = z0, b->y0 = y0, b->zc = ze - z0 < ZB ? ze - z0 : ZB, b->yc = sh[1] - y0 < YB ? sh[1] - y0 : YB;
             b->za = z0 - HALO > 0 ? z0 - HALO : 0, b->ya = y0 - HALO > 0 ? y0 - HALO : 0;
             b->bz = (z0 + b->zc + HALO < sh[0] ? z0 + b->zc + HALO : sh[0]) - b->za, b->by = (y0 + b->yc + HALO < sh[1] ? y0 + b->yc + HALO : sh[1]) - b->ya;
+            b->empty = !getenv("N2I_NOEMPTY") && Below > 0 && block_empty(b->za, b->ya, b->bz, b->by, sh[2]);
         }
     const double t0 = now();
     double run_s = 0, vox = 0;
     int64_t skipped = 0, ran = 0;
+    int nempty = 0;
     job rj = {.a = a, .sh = {sh[0], sh[1], sh[2]}}, wj = {.out = out, .sh = {sh[0], sh[1], sh[2]}};
     pthread_t rt, wt;
     int rbusy = 0, wbusy = 0, bad = 0;
@@ -575,6 +607,12 @@ static int volume(const char *model, const char *in, const char *out)
         if (b->err) { fprintf(stderr, "n2i: read: %s\n", nt_data_error()), bad = 1; break; }
         if (i + 1 < nb) rj.b = &B[i + 1], rbusy = !pthread_create(&rt, nullptr, rd_blk, &rj);
         if (i + 1 < nb && !rbusy) rd_blk(&rj);
+        if (b->empty) {
+            nempty++;
+            printf("n2i: slices %lld..%lld rows %lld..%lld: outside the mask, not read; %.0f s so far\n", (long long)b->z0, (long long)(b->z0 + b->zc - 1),
+                   (long long)b->y0, (long long)(b->y0 + b->yc - 1), now() - t0);
+            continue;
+        }
         /* tiles of 128 x 512 x 512 by default: smaller ones skip more air but pay more halo (128 full slices of PHerc0306B: 384^2 134 s,
            512^2 91 s, 640^2 101 s, nt's own pick, the largest that fits, 143 s) */
         nt_vol_opts op = {.cin = 1, .src = b->v, .src_u8 = b->v8, .shape = {b->bz, b->by, sh[2]}, .dst = b->o, .dst_u8 = b->o8, .u8_lo = Lo, .u8_k = Kc, .skip_below = 1, .below = Below, .tile = {128, 512, 512}};
@@ -593,13 +631,49 @@ static int volume(const char *model, const char *in, const char *out)
     }
     if (rbusy) pthread_join(rt, nullptr);
     if (wbusy) pthread_join(wt, nullptr), bad |= wj.b->err;
-    printf("n2i: %s -> %s: %lldx%lldx%lld in %d blocks, %lld tiles run, %lld skipped; device %.0f s (%.3g input voxels/s), reading %.0f s and "
-           "writing %.0f s on their threads; all %.0f s\n", in, out, (long long)sh[0], (long long)sh[1], (long long)sh[2], nb, (long long)ran,
+    printf("n2i: %s -> %s: %lldx%lldx%lld in %d blocks (%d outside the mask), %lld tiles run, %lld skipped; device %.0f s (%.3g input voxels/s), reading %.0f s and "
+           "writing %.0f s on their threads; all %.0f s\n", in, out, (long long)sh[0], (long long)sh[1], (long long)sh[2], nb, nempty, (long long)ran,
            (long long)skipped, run_s, vox / run_s, rj.s, wj.s, now() - t0);
     nt_arr_close(a), free(at), free(B);
     return bad;
 }
 
+/* n2i volumes MODEL: one process for a scan's slabs (the model loaded and the net built once: ~20 s a slab less). Each stdin line is a
+   job "IN.zarr OUT.zarr [--mask M.npy --mz Z [--mdil D]] [--zr Z0,NZ] [--maskout 1]" (volume's options; --width/--below on the command
+   line); after each "n2i: job IN rc N" on stdout. EOF ends it. */
+static int volumes(const char *model)
+{
+    if (Blend < 0) Blend = 0;
+    char line[4096];
+    int bad = 0;
+    while (fgets(line, sizeof line, stdin)) {
+        char *w[32];
+        int n = 0;
+        for (char *t = strtok(line, " \t\n"); t && n < 32; t = strtok(nullptr, " \t\n")) w[n++] = t;
+        if (n == 0) continue;
+        free(Mk), free(Mu), Mk = Mu = nullptr, Mout = 0, Mdil = 7, Mz0 = 0, Zr0 = 0, Zrn = -1;
+        const char *mpath = nullptr;
+        int rc = n < 2 || n % 2;
+        for (int i = 2; !rc && i + 1 < n; i += 2) {
+            if (!strcmp(w[i], "--maskout")) Mout = atoi(w[i + 1]);
+            else if (!strcmp(w[i], "--zr")) rc = sscanf(w[i + 1], "%lld,%lld", (long long *)&Zr0, (long long *)&Zrn) != 2;
+            else if (!strcmp(w[i], "--mask")) mpath = w[i + 1];
+            else if (!strcmp(w[i], "--mz")) Mz0 = atoll(w[i + 1]);
+            else if (!strcmp(w[i], "--mdil")) Mdil = atoi(w[i + 1]);
+            else rc = 1;
+        }
+        if (rc) fprintf(stderr, "n2i: volumes: bad job line\n");
+        else if (mpath && mask_load(mpath)) fprintf(stderr, "n2i: cannot read the mask %s (a u8 3-D .npy)\n", mpath), rc = 1;
+        else {
+            if (mpath) printf("n2i: mask %s: %lld x %lld x %lld at 1/4 from input slice %lld, dilated %d cells\n", mpath, (long long)Ms[0], (long long)Ms[1], (long long)Ms[2], (long long)Mz0, Mdil);
+            rc = volume(model, w[0], w[1]);
+        }
+        printf("n2i: job %s rc %d\n", n ? w[0] : "?", rc);
+        fflush(stdout);
+        bad |= rc;
+    }
+    return bad;
+}
 int main(int argc, char **argv)
 {
     setenv("NWC_UP_FUSE", "1", 0);   /* (the decoder's 2x upsamples as shifted reads, not matmuls: lib/ops.c up2) */
@@ -614,6 +688,7 @@ int main(int argc, char **argv)
             for (int j = i; j + 2 <= argc; j++) argv[j] = argv[j + 2];
             argc -= 2, i--;
         }
+    if (argc == 3 && !strcmp(argv[1], "volumes")) return volumes(argv[2]);
     const char *mpath = nullptr;
     for (int i = 1; i + 1 < argc; i++)
         if (!strcmp(argv[i], "--mask") || !strcmp(argv[i], "--mz") || !strcmp(argv[i], "--mdil") || !strcmp(argv[i], "--zr") || !strcmp(argv[i], "--maskout")) {
