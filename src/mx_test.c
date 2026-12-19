@@ -901,3 +901,61 @@ static int test_gn_unfused(void)
     return gn_unfused_case("* 88888\n") | gn_unfused_case("* 44444\n");
 }
 NWC_TEST_F(gn_unfused, NWC_T_HW | NWC_T_PLAIN);
+
+/* a staged rounding (lower.c L.sq: each block-scaled conv's staging rounds its input expression, GroupNorm + SiLU of a stored
+   conv output) against stored once by a QST kernel (NWC_SQ=0): the same bits; e4m3 (NWC_ACT=fp8) and e2m1 widened onto the e4m3
+   mma (NWC_ACT=mx4 NWC_MXF4=0: the "mx4q" kind of mega2's student job, x6-8 its floor staged; stored once by default, NWC_SQ_W4=1
+   staged) */
+static int sq_case(const char *act, int f4w)
+{
+    const int64_t xs[5] = {1, 64, 8, 9, 40}, w0s[5] = {64, 64, 3, 3, 3}, w1s[5] = {32, 64, 3, 3, 3};
+    const int64_t nx = 64 * 8 * 9 * 40, ny = 32 * 8 * 9 * 40;
+    float *x = malloc(sizeof(float) * (size_t)nx), *o[2];
+    uint64_t h = 17;
+    for (int64_t i = 0; i < nx; i++) h = nwc_hash(h, (uint64_t)i), x[i] = (float)((double)(h >> 11) * 0x1p-53 - 0.5);
+    char kl[] = "/tmp/nwc-sqk-XXXXXX";
+    const int kfd = mkstemp(kl);
+    if (kfd < 0) return printf("  FAIL: temp file\n"), 1;
+    close(kfd);
+    for (int m = 0; m < 2; m++) {
+        setenv("NWC_GEMM", "bf16", 1), setenv("NWC_ACT", act, 1);
+        if (f4w) setenv("NWC_MXF4", "0", 1);
+        if (m) setenv("NWC_SQ", "0", 1);
+        else setenv("NWC_KLIST", kl, 1), setenv("NWC_SQ_W4", "1", 1);   /* (staged: e2m1 onto the e4m3 mma is stored once by default) */
+        nwc_jit_reset();
+        nwc_set_backend(BK_GPU);
+        nt W0 = nt_param("w0", 5, w0s), W1 = nt_param("w1", 5, w1s);
+        nt_init_uniform(W0, -0.05, 0.05, 3), nt_init_uniform(W1, -0.05, 0.05, 4);
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 5, xs, x);
+        nt hh = nt_silu(nt_group_norm(nt_conv(X, W0, nullptr, (int[]){1, 1, 1}, nullptr, 1), 8, nullptr, nullptr, 1e-5));
+        nt z = nt_conv(hh, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1);
+        o[m] = malloc(sizeof(float) * (size_t)ny), nt_out(z, o[m]);
+        nt_step_end();
+        nt_free_all();
+        unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_MXF4"), unsetenv("NWC_SQ"), unsetenv("NWC_KLIST"), unsetenv("NWC_SQ_W4");
+    }
+    nwc_jit_reset();
+    nwc_set_backend(BK_CPU);
+    FILE *kf = fopen(kl, "r");
+    char ln[512];
+    int nq = 0;
+    while (kf && fgets(ln, sizeof ln, kf)) nq += strstr(ln, "dconv mx") && strstr(ln, "q ") != nullptr;
+    if (kf) fclose(kf);
+    unlink(kl);
+    int64_t nd = 0;
+    for (int64_t i = 0; i < ny; i++) nd += memcmp(&o[0][i], &o[1][i], sizeof(float)) != 0;
+    printf("  %s%s: staged convs %d, outputs differing from stored once: %lld of %lld%s\n", act, f4w ? " (e4m3 mma)" : "", nq, (long long)nd, (long long)ny,
+           nq && !nd ? "" : " FAIL");
+    free(o[0]), free(o[1]), free(x);
+    return !nq || nd;
+}
+static int test_sq_stored(void)
+{
+    if (!have_gpu() || !nwc_gpu_has(GPU_MXMMA)) {
+        printf("  skipped: no GPU with the block-scaled mma\n");
+        return NWC_SKIP;
+    }
+    return sq_case("fp8", 0) | sq_case("mx4", 1) | sq_case("mx4", 0);
+}
+NWC_TEST_F(sq_stored, NWC_T_HW | NWC_T_PLAIN);

@@ -4983,6 +4983,12 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
                 mat[i] = 1, mat_why(&L, i, "a staged rounding of a heavy operand (stored once, not staged by each conv)");
                 continue;
             }
+            /* (not an e2m1 rounding read by convs on e4m3 weights, the e2m1 widened onto the e4m3 mma: stored once, its convs read
+               it as stored - mega2's student at P512 on an RTX PRO 6000 (job 1201): those convs staged 596 ms a step at x5.4-8.3
+               their floor, stored 371 at x2.7 with 111 more in the writers, all its kernels 1780 -> 1557 ms; the same bits
+               (mx_test sq_stored). NWC_SQ_W4=1: staged) */
+            const int sw4 = getenv("NWC_SQ_W4") && strcmp(getenv("NWC_SQ_W4"), "0");   /* (read each time: mx_test sq_stored sets it) */
+            const int f4off = getenv("NWC_MXF4") && !strcmp(getenv("NWC_MXF4"), "0");   /* (conv_cu.c plan's w4: e4m3 weights, NWC_MXF4=0, no kind::mxf4) */
             int ok = 1, nu = 0, nb = 0, bud = 256;
             const nt_node *one = nullptr;
             ok &= (big_reads(t->in[0], nwc_numel(t), &one, &nb, &bud) && nb == 1) || cat_blocks(t);
@@ -4993,7 +4999,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
                     if (u->in[k] == t) {
                         nu++;
                         ok &= k == 0 && (u->op == OP_CONV || u->op == OP_CONV_BWD_DATA) && dconv_ok(&L, u) && !conv_strided(u) && !conv_fma(&L, u) &&
-                              u->a[5] != NWC_W_BF16;
+                              u->a[5] != NWC_W_BF16 && (sw4 || t->a[0] != NT_FMT_MX4 || !(u->a[5] == NWC_W_E4M3 || f4off || !nwc_gpu_has(GPU_MXMMA)));
                     }
             }
             if (ok && nu == L.g.users[i]) L.sq[i] = 1, mat[i] = 0;
