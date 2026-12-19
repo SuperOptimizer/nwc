@@ -546,14 +546,17 @@ static int64_t pack_elems(const dplan *c)
     if (c->kq) return c->Cop / 16 * (c->Cip / c->CK) * c->NS * 128;
     return c->bf ? c->Cop / 16 * c->T * (c->Cip / 16) * 128 : c->Cop * c->Cip * c->T;
 }
-/* the buffer: room for the direct and the Winograd layouts where either may be picked after lowering (the tuner) */
+/* the buffer: room for the direct and the Winograd layouts where either may be picked after lowering (the tuner), and K quilting's
+   (kern wino 5: its conv's choice, made later - a 1^3 conv of 120 channels takes 5 chunks of 2 K steps, 10 to the default's 8:
+   winding's transposed 2^3 conv wrote past its buffer, its gradients 1e5 off) */
 int64_t nwc_conv_wsize(const kern *k, nt_dtype *dt)
 {
     dplan c;
     plan(k, &c);
     *dt = c.bf ? NT_I32 : NT_F32;
     int64_t n = pack_elems(&c);
-    for (int w = 1; w <= 3; w++) {
+    for (int w = 1; w <= 5; w++) {
+        if (w == 4 || (w == 5 && c.Ci % 16 != 8)) continue;
         kern t = *k;
         t.wino = w;
         dplan v;
@@ -1376,6 +1379,8 @@ static void emit_pack(sbuf *b, const jprog *p, int ki, const dplan *c)
     const kern *k = &p->k[ki];
     const int64_t total = pack_elems(c);
     const int KH = (int)c->K[1], KW = (int)c->K[2];
+    if (total > p->slot[k->out].numel)   /* (nwc_conv_wsize sized it for every layout the conv may take) */
+        nwc_fail("conv pack: %lld elements, its buffer %lld (layout %d)", (long long)total, (long long)p->slot[k->out].numel, k->wino);
     header(b, p, ki, 256, 1);
     sb(b, "    for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += (int64_t)gridDim.x * 256) {\n", (long long)total);
     if (c->tk) {   /* (taps in K: fragments [m tile][K step of 16 taps][lane][4], channel 0) */
