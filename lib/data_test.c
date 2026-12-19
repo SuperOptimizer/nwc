@@ -543,6 +543,69 @@ static int test_zarr_volcomp(void)
 }
 NWC_TEST_F(zarr_volcomp, NWC_T_QUICK);
 
+/* volcomp deblocking on read (mega 12-19): a smooth "papyrus" field with air at q 16 - the deblocked read is closer to the source than
+   the plain one, a crop equals the same voxels of a whole read (the grown region gives every crop its context), exact zeros stay 0,
+   NT_VC_DEBLOCK=0 gives the plain decode, and a lossless array reads back exactly either way */
+static uint8_t vc_smooth(int z, int y, int x)
+{
+    if (x < 20) return 0;   /* (masked air: a real edge) */
+    return (uint8_t)(110 + 50 * sin(z * 0.07) * cos(y * 0.05) + 30 * sin(x * 0.11 + z * 0.03));
+}
+static int test_zarr_volcomp_deblock(void)
+{
+    char root[] = "/tmp/nwc-zarr-XXXXXX";
+    if (!mkdtemp(root)) return 1;
+    snprintf(dirs[ndirs++], 300, "%s", root);
+    int bad = 0;
+    char d[400];
+    const int S[3] = {150, 300, 140};
+    snprintf(d, sizeof d, "%s/smooth", root);
+    make_volcomp(d, S, 16.0f, vc_smooth);
+    const int64_t V = (int64_t)S[0] * S[1] * S[2];
+    uint8_t *on = malloc((size_t)V), *off = malloc((size_t)V);
+    setenv("NT_VC_DEBLOCK", "0", 1);
+    nt_arr *a = nt_arr_open(d);
+    bad |= !a || nt_arr_read(a, (int64_t[]){0, 0, 0, S[0], S[1], S[2]}, NT_D_U8, off) != 0;
+    nt_arr_close(a);
+    unsetenv("NT_VC_DEBLOCK");
+    a = nt_arr_open(d);
+    bad |= !a || nt_arr_read(a, (int64_t[]){0, 0, 0, S[0], S[1], S[2]}, NT_D_U8, on) != 0;
+    double e0 = 0, e1 = 0;
+    int64_t z0 = 0, nd = 0;
+    for (int64_t i = 0; i < V; i++) {
+        const int z = (int)(i / ((int64_t)S[1] * S[2])), y = (int)(i / S[2] % S[1]), x = (int)(i % S[2]);
+        const double s = vc_smooth(z, y, x);
+        e0 += (off[i] - s) * (off[i] - s), e1 += (on[i] - s) * (on[i] - s);
+        z0 += off[i] == 0 && on[i] != off[i], nd += on[i] != off[i];   /* (the guard: a decoded exact 0 is never changed) */
+    }
+    const double p0 = 10 * log10(255.0 * 255 * V / fmax(e0, 1)), p1 = 10 * log10(255.0 * 255 * V / fmax(e1, 1));
+    /* a crop not on the block grid, read alone (f32), against the whole read */
+    const int64_t c[6] = {37, 101, 9, 61, 77, 100};
+    float *cb = malloc(sizeof *cb * (size_t)(c[3] * c[4] * c[5]));
+    bad |= nt_arr_read(a, c, NT_D_F32, cb) != 0;
+    int64_t cd = 0;
+    for (int64_t z = 0; z < c[3]; z++)
+        for (int64_t y = 0; y < c[4]; y++)
+            for (int64_t x = 0; x < c[5]; x++) cd += cb[(z * c[4] + y) * c[5] + x] != on[((c[0] + z) * S[1] + c[1] + y) * S[2] + c[2] + x];
+    printf("  volcomp q16 deblock: PSNR %.2f -> %.2f dB, %lld voxels changed, %lld of them decoded zeros; a crop vs the whole read: %lld differ\n", p0, p1,
+           (long long)nd, (long long)z0, (long long)cd);
+    bad |= !(p1 > p0) || nd == 0 || z0 != 0 || cd != 0;
+    free(cb), nt_arr_close(a);
+    /* lossless: exact with the deblock on */
+    snprintf(d, sizeof d, "%s/ramp", root);
+    make_volcomp(d, S, VOLCOMP_Q_LOSSLESS, vc_ramp);
+    a = nt_arr_open(d);
+    bad |= !a || nt_arr_read(a, (int64_t[]){0, 0, 0, S[0], S[1], S[2]}, NT_D_U8, on) != 0;
+    int64_t le = 0;
+    for (int64_t i = 0; i < V; i++) le += on[i] != vc_ramp((int)(i / ((int64_t)S[1] * S[2])), (int)(i / S[2] % S[1]), (int)(i % S[2]));
+    printf("  lossless with the deblock on: %lld voxels differ\n", (long long)le);
+    bad |= le != 0;
+    nt_arr_close(a), free(on), free(off);
+    cleanup();
+    return bad;
+}
+NWC_TEST_F(zarr_volcomp_deblock, NWC_T_QUICK);
+
 /* vc-delta3d (third_party/vc_delta3d): three real chunks of a rank-4 [6, z, y, x] u8 fibre-prediction zarr (lib/testdata, see its
    README), each channel read through nt_arr_open_channel against the FNV-1a 64 of the Python decoder's output (vc-delta3d 0.3.2,
    numcodecs Delta3D(channel_axis="first")): byte for byte. Then a rank-3 u8 array encoded by the vendored encoder, read back. */
