@@ -837,3 +837,67 @@ static int test_gemm_mxst(void)
     return bad;
 }
 NWC_TEST_F(gemm_mxst, NWC_T_HW | NWC_T_PLAIN);   /* (sm_120a: the block-scaled mma; it sets NWC_PREC_SET itself) */
+
+/* GroupNorm's statistics fused into the conv's epilogue (exact sums: lower.c find_stats; NWC_GNFUSE_MX=1, not the block-scaled conv's
+   default) against computed after it (NWC_NO_GNFUSE=1):
+   a training step of two convs with GroupNorm + SiLU; the output and the weight gradients, the largest difference relative to the
+   largest value */
+static int gn_unfused_case(const char *line)
+{
+    const int64_t xs[5] = {1, 32, 6, 7, 40}, ws[5] = {32, 32, 3, 3, 3};
+    const int64_t nx = 32 * 6 * 7 * 40, nw = 32 * 32 * 27;
+    float *x = malloc(sizeof(float) * (size_t)nx), *u = malloc(sizeof(float) * (size_t)nx), *o[2][3];
+    uint64_t h = 13;
+    for (int64_t i = 0; i < nx; i++) h = nwc_hash(h, (uint64_t)i), x[i] = (float)((double)(h >> 11) * 0x1p-53 - 0.5), u[i] = (float)((double)(h & 0xffff) / 65536.0 - 0.5);
+    char sf[] = "/tmp/nwc-gnu-XXXXXX";
+    const int fd = mkstemp(sf);
+    if (fd < 0 || write(fd, line, strlen(line)) != (ssize_t)strlen(line)) return printf("  FAIL: temp file\n"), 1;
+    close(fd);
+    for (int m = 0; m < 2; m++) {
+        setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1), setenv("NWC_CONV_FP8", "1", 1);
+        if (m) setenv("NWC_NO_GNFUSE", "1", 1);
+        else setenv("NWC_GNFUSE_MX", "1", 1);   /* (fused: not the default for a block-scaled conv) */
+        nwc_jit_reset();
+        nwc_set_backend(BK_GPU);
+        nt W0 = nt_param("w0", 5, ws), W1 = nt_param("w1", 5, ws);
+        nt_init_uniform(W0, -0.1, 0.1, 3), nt_init_uniform(W1, -0.1, 0.1, 4);
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 5, xs, x), U = nt_input(NT_F32, 5, xs, u), g[2];
+        nt hh = nt_silu(nt_group_norm(nt_conv(X, W0, nullptr, (int[]){1, 1, 1}, nullptr, 1), 8, nullptr, nullptr, 1e-5));
+        nt z = nt_silu(nt_group_norm(nt_conv(hh, W1, nullptr, (int[]){1, 1, 1}, nullptr, 1), 8, nullptr, nullptr, 1e-5));
+        nt_grad(nt_sum_all(nt_mul(z, U)), 2, (nt[]){W0, W1}, g);
+        for (int j = 0; j < 2; j++) o[m][j] = malloc(sizeof(float) * (size_t)nw), nt_out(g[j], o[m][j]);
+        o[m][2] = malloc(sizeof(float) * (size_t)nx), nt_out(z, o[m][2]);
+        nt_step_end();
+        nt_free_all();
+        unsetenv("NWC_GEMM"), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_CONV_FP8"), unsetenv("NWC_NO_GNFUSE"), unsetenv("NWC_GNFUSE_MX");
+    }
+    unlink(sf);
+    nwc_jit_reset();
+    nwc_set_backend(BK_CPU);
+    int bad = 0;
+    for (int j = 0; j < 3; j++) {
+        const int64_t n = j < 2 ? nw : nx;
+        double mx = 0, e = 0;
+        int64_t nd = 0;
+        for (int64_t i = 0; i < n; i++) {
+            mx = fmax(mx, fabs(o[0][j][i])), e = fmax(e, fabs((double)o[0][j][i] - o[1][j][i]));
+            nd += memcmp(&o[0][j][i], &o[1][j][i], sizeof(float)) != 0;
+        }
+        const int ok = e <= 2e-2 * mx;
+        printf("  %c %s: %lld of %lld differ, max %.2e of %.2e%s\n", line[2], j == 2 ? "output" : j ? "grad w1" : "grad w0", (long long)nd, (long long)n, e, mx, ok ? "" : " FAIL");
+        bad |= !ok;
+    }
+    for (int m = 0; m < 2; m++) free(o[m][0]), free(o[m][1]), free(o[m][2]);
+    free(x), free(u);
+    return bad;
+}
+static int test_gn_unfused(void)
+{
+    if (!have_gpu() || !nwc_gpu_has(GPU_MXMMA)) {
+        printf("  skipped: no GPU with the block-scaled mma\n");
+        return NWC_SKIP;
+    }
+    return gn_unfused_case("* 88888\n") | gn_unfused_case("* 44444\n");
+}
+NWC_TEST_F(gn_unfused, NWC_T_HW | NWC_T_PLAIN);

@@ -1891,8 +1891,12 @@ static void find_qcat(lw *L, const int *mat, int nr, nt_node *const *roots, int 
 
 static void find_stats(lw *L)
 {
-    const char *e = getenv("NWC_NO_GNFUSE");
+    const char *e = getenv("NWC_NO_GNFUSE"), *xe = getenv("NWC_GNFUSE_MX");
     if ((e && strcmp(e, "0")) || (L->sched & SC_NOGN)) return;
+    /* (not into a block-scaled conv's epilogue (e4m3 / e2m1 weights): its exact sums took more than the 27-tap mma - mega2's student
+       at P512 (RTX PRO 6000, job 1180): its e2m1-input convs 876 -> 591 ms a step, all its kernels 2302 -> 1943, the statistics
+       computed after them bit for bit the same (mx_test gn_unfused). NWC_GNFUSE_MX=1: fused) */
+    const int mxf = xe && strcmp(xe, "0");
     int *cnt = calloc((size_t)L->g.n, sizeof *cnt);
     for (int i = 0; i < L->g.n; i++) {
         nt_node *s = L->g.list[i], *v, *m;
@@ -1905,6 +1909,10 @@ static void find_stats(lw *L)
             continue;
         nt_node *y = stat_conv(L, s->in[0], 0);
         if (!y || y->rank != 5 || y->shape[0] != s->shape[0] || y->shape[1] % s->shape[1] || cnt[y->lix - 1] == 3) continue;
+        if (!mxf) {   /* (a block-scaled conv: its statistics a kernel of their own, below) */
+            const nt_node *c = L->fq[y->lix - 1] ? y->in[0] : y;
+            if (c->op == OP_CONV && c->a[5] != NWC_W_BF16) continue;
+        }
         if (!stat_ok(L, s->in[0], y, s, 0) || stat_bigld(L, s->in[0], y, 0)) continue;
         L->stat_of[i] = y->lix - 1, cnt[y->lix - 1]++;
     }
