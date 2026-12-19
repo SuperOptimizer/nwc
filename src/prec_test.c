@@ -424,6 +424,35 @@ static int test_prec_dedup(void)
 }
 NWC_TEST_F(prec_dedup, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_PREC itself) */
 
+/* a NWC_PREC_SET line under "train:" leaves an inference graph as no set does, one under "infer:" sets it as the bare line does:
+   dedup_run's outputs bit for bit */
+static int test_prec_set_mode(void)
+{
+    if (nwc_backend() == BK_REF) return printf("  (a compiled backend's test)\n"), NWC_SKIP;
+    static float o[4][8 * 512];
+    const char *lines[4] = {nullptr, "train:* 8.8.8", "* 8.8.8", "infer:* 8.8.8"};
+    char fs[600];
+    snprintf(fs, sizeof fs, "%s/precmode-%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
+    setenv("NWC_PREC", "auto", 1);
+    for (int a = 0; a < 4; a++) {
+        if (lines[a]) {
+            FILE *f = fopen(fs, "w");
+            if (!f) return printf("  %s: not written\n", fs), 1;
+            fprintf(f, "%s\n", lines[a]), fclose(f), setenv("NWC_PREC_SET", fs, 1);
+        } else
+            unsetenv("NWC_PREC_SET");
+        dedup_run(o[a]);
+    }
+    unsetenv("NWC_PREC_SET"), unsetenv("NWC_PREC"), unlink(fs);
+    int same01 = 1, same23 = 1, diff02 = 0;
+    for (int i = 0; i < 8 * 512; i++)
+        same01 &= o[0][i] == o[1][i], same23 &= o[2][i] == o[3][i], diff02 |= o[0][i] != o[2][i];
+    printf("  train: line on an inference graph %s, infer: line %s, the bare line changes it: %s\n", same01 ? "ignored" : "APPLIED",
+           same23 ? "applied" : "DIFFERS", diff02 ? "yes" : "no");
+    return !(same01 && same23 && diff02);
+}
+NWC_TEST_F(prec_set_mode, NWC_T_QUICK | NWC_T_PLAIN);
+
 /* a transformer MLP's saved tensors as sites (NWC_TOK_SITES=1, graph.c nt_act_store): fc1's output m [T][2H] (SwiGLU's backward
    reads both halves) and fc2's input stored e4m3 in blocks of 32 along the features ("* 8.8.8"): a store kernel each (12 kernels,
    11 without the sites: a map they replace), the weight gradients within e4m3's rounding of the f32 ones (3%: the backward reads
