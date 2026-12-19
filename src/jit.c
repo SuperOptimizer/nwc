@@ -1580,6 +1580,26 @@ static void **cargs(ctune *t, int c)
     for (int j = 0; j < n; j++) t->args[t->ns + j] = v[j] == NWC_PV_SR ? (void *)&sr_none : &v[j];
     return t->args;
 }
+/* A candidate whose frame (local memory a thread) the driver would keep for every thread the GPU holds past NWC_TUNE_LMEM
+   (0.05) of its memory is left out: tuned alone on an idle 16 GB card, a schedule of mega2's Q3 wgrad (Ci 96 Co 32) with a
+   46 KB frame won, and in the net's run, its buffers allocated, the driver refused it (13.9 GB): out of device memory (vast
+   job 1276, tune picks c6d9403). The default (candidate 0) is kept whatever its frame. (weak: an mcc without
+   __mcuda_local_bytes keeps them all) */
+extern int __mcuda_local_bytes(struct __mcuda_module *m, const char *kernel) __attribute__((weak));
+static int tune_lmem_over(struct __mcuda_module *m, const char *kn)
+{
+    static double cap = -1, thr;
+    if (cap < 0) {
+        struct cudaDeviceProp dp;
+        const char *e = getenv("NWC_TUNE_LMEM");
+        cap = 0;
+        if (!cudaGetDeviceProperties(&dp, 0))
+            cap = (e ? atof(e) : 0.05) * (double)dp.totalGlobalMem, thr = (double)dp.multiProcessorCount * dp.maxThreadsPerMultiProcessor;
+    }
+    if (!__mcuda_local_bytes || cap <= 0) return 0;
+    const int lb = __mcuda_local_bytes(m, kn);
+    return lb > 0 && (double)lb * thr > cap;
+}
 /* its buffers allocated and each candidate loaded, by a launch of one block (that costs nothing to run) */
 static void tune_prep(jprog *p, void **scratch, ctune *t)
 {
@@ -1599,6 +1619,10 @@ static void tune_prep(jprog *p, void **scratch, ctune *t)
         nwc_conv_grid(&tk, t->grid[c], t->block[c], &t->shm[c], &zero);
         t->tm[c] = __mcuda_launch(t->m[c], t->cn[c], (unsigned[]){1, 1, 1}, t->block[c], t->shm[c], nullptr, cargs(t, c)) ? -1 : 1e30;
         cudaGetLastError();
+        if (c > 0 && t->tm[c] > 0 && tune_lmem_over(t->m[c], t->cn[c])) {
+            t->tm[c] = -1;
+            if (getenv("NWC_TUNE_VERBOSE")) fprintf(stderr, "nwc tune: conv kernel %d candidate %d [%s]: its frame is over NWC_TUNE_LMEM, left out\n", t->i, c, t->seen[c]);
+        }
         const char *tv = getenv("NWC_TUNE_VERBOSE");
         if (tv && !strcmp(tv, "2") && cudaDeviceSynchronize())
             fprintf(stderr, "nwc tune: conv kernel %d candidate %d [%s] (load) failed: %s\n", t->i, c, t->seen[c], cudaGetErrorString(cudaGetLastError())), exit(1);
@@ -2926,6 +2950,8 @@ static int conv_desc(const kern *k, char *sg, size_t n)
              (long long)d[0], (long long)d[1], (long long)d[2], (long long)d[3], (long long)d[4], (long long)d[5], (long long)d[6], (long long)d[7], (long long)d[8],
              (long long)d[9], (long long)d[10], (long long)d[11], (long long)d[12], (long long)d[13], (long long)d[14], (long long)d[15], k->msk, k->qo, k->q2, k->oex,
              k->dmx);
+    const size_t l2 = strlen(sg);   /* (and its shipped picks' key: a pick that fails is found in src/tune_picks.inc by it) */
+    snprintf(sg + l2, n - l2, " geom %016llx", (unsigned long long)nwc_conv_geom(k, 0));
     return 1;
 }
 static void plan_gpu(jprog *p)
@@ -2933,8 +2959,7 @@ static void plan_gpu(jprog *p)
     if (getenv("NWC_CONV_PICKS"))   /* (debugging: each direct conv's schedule, tuned or default, as its kernels run) */
         for (int i = 0; i < p->nk; i++) {
             char sg[400];
-            if (conv_desc(&p->k[i], sg, sizeof sg))
-                fprintf(stderr, "nwc conv k%d%s: %s geom %016llx\n", i, p->k[i].untuned ? " (untuned)" : "", sg, (unsigned long long)nwc_conv_geom(&p->k[i], 0));
+            if (conv_desc(&p->k[i], sg, sizeof sg)) fprintf(stderr, "nwc conv k%d%s: %s\n", i, p->k[i].untuned ? " (untuned)" : "", sg);
         }
     p->plan = calloc((size_t)p->nk + 1, sizeof *p->plan);
     if (!p->plan) nwc_fail("out of memory");
