@@ -2933,7 +2933,8 @@ static void plan_gpu(jprog *p)
     if (getenv("NWC_CONV_PICKS"))   /* (debugging: each direct conv's schedule, tuned or default, as its kernels run) */
         for (int i = 0; i < p->nk; i++) {
             char sg[400];
-            if (conv_desc(&p->k[i], sg, sizeof sg)) fprintf(stderr, "nwc conv k%d%s: %s\n", i, p->k[i].untuned ? " (untuned)" : "", sg);
+            if (conv_desc(&p->k[i], sg, sizeof sg))
+                fprintf(stderr, "nwc conv k%d%s: %s geom %016llx\n", i, p->k[i].untuned ? " (untuned)" : "", sg, (unsigned long long)nwc_conv_geom(&p->k[i], 0));
         }
     p->plan = calloc((size_t)p->nk + 1, sizeof *p->plan);
     if (!p->plan) nwc_fail("out of memory");
