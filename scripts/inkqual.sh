@@ -10,6 +10,8 @@
 # "PROFILE=A,B ...": surfrender --map A B for those (an intensity domain). OUT/<sheet>/surface.png: the CT on the surface.
 # INKQUAL_CHARTS="NAME ..." with INKQUAL_CHARTS_URL (a private HF folder, /root/.hf_hdr): each profile also on those charts of
 # each sheet (URL/<sheet>/NAME.uv.f32.zst, surfrender --uv), outputs suffixed -NAME (gambiarra: the grid only).
+# INKQUAL_SHIFTS="shiftS ...": each profile also on the surface volume shifted S voxels along the normal (-shiftS outputs).
+# INKQUAL_ARMS: the arms run instead (default: grid, the charts, the shifts).
 #   sh scripts/inkqual.sh bench "ink_9um@reader-v3 hecate@9.6um" "000001"
 # Defaults: PHerc1756p 20261205132653 (volcomp, 8.139 um) and qual's sandwich-v5 segments.
 set -u
@@ -55,10 +57,11 @@ for s in $SHEETS; do
     if seg "$n"; then side="--toward $W/seg/$n"; elif seg "$p"; then side="--toward $W/seg/$p --away"; else side=""; fi
     o=$OUT/$s r=$W/r-$s
     mkdir -p "$o" "$r"
-    for arm in grid ${INKQUAL_CHARTS:-}; do
+    for arm in ${INKQUAL_ARMS:-grid ${INKQUAL_CHARTS:-} ${INKQUAL_SHIFTS:-}}; do
     # an arm: the mesh's own grid, or a chart (NAME.uv.f32 of $INKQUAL_CHARTS_URL/<sheet>/NAME.uv.f32.zst: surfrender --uv)
     asfx= uvo=
-    if [ "$arm" != grid ]; then
+    case $arm in shift*) asfx=-$arm uvo="--shift ${arm#shift}" ;; esac
+    if [ "$arm" != grid ] && [ "${arm#shift}" = "$arm" ]; then
         asfx=-$arm uvo="--uv $W/charts/$s/$arm.uv.f32"
         if [ ! -s "$W/charts/$s/$arm.uv.f32" ]; then
             mkdir -p "$W/charts/$s"
