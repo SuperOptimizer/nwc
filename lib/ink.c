@@ -37,6 +37,8 @@ const ink_profile ink_profiles[] = {
     {"canonical_2um@r152-3ddec-v2-l5-epoch13", INK_CANONICAL, "canonical/r152_3ddec_v2_l5_epoch13.ckpt", 2.399, 62, 256, 128, 4, INK_FORWARD, 0, 0},
     {"hecate@2.4um", INK_HECATE, "hecate/hecate_2.4um.pth", 2.4, 64, 256, 128, 1, INK_FORWARD, 24, 0},
     {"hecate@9.6um", INK_HECATE, "hecate/hecate_9.6um.pth", 9.6, 16, 64, 32, 1, INK_FORWARD, 96, 0},
+    /* not an SDK profile: scrollprize/ink_paris4_3d_4.8um_gambiarra on a surface volume rendered at 4.8 um (lib/ink_gambiarra.c) */
+    {"gambiarra@paris4-4.8um", INK_GAMBIARRA, "gambiarra/model.safetensors", 4.8, 64, 64, 32, 8, INK_FORWARD, 0, 0},
 };
 const int ink_nprofiles = (int)(sizeof ink_profiles / sizeof ink_profiles[0]);
 
@@ -46,10 +48,11 @@ const ink_profile *ink_profile_find(const char *id)
         if (!strcmp(ink_profiles[i].id, id)) return &ink_profiles[i];
     return nullptr;
 }
-static const char *FAMN[INK_NFAM] = {"timesformer", "v8in", "canonical2um", "hecate", "ink9um", "studio"};
+static const char *FAMN[INK_NFAM] = {"timesformer", "v8in", "canonical2um", "hecate", "ink9um", "studio", "gambiarra"};
 const char *ink_family_name(ink_family f) { return f >= 0 && f < INK_NFAM ? FAMN[f] : "?"; }
 static const ink_ops *OPS[INK_NFAM] = {[INK_TIMESFORMER] = &ink_timesformer_ops, [INK_V8IN] = &ink_v8in_ops, [INK_INK9UM] = &ink_ink9um_ops,
-                                        [INK_STUDIO] = &ink_studio_ops, [INK_CANONICAL] = &ink_canonical_ops, [INK_HECATE] = &ink_hecate_ops};
+                                        [INK_STUDIO] = &ink_studio_ops, [INK_CANONICAL] = &ink_canonical_ops, [INK_HECATE] = &ink_hecate_ops,
+                                        [INK_GAMBIARRA] = &ink_gambiarra_ops};
 
 /* ---- parameter registry ---- */
 static struct { nt p; char *name; int state; } *REG;

@@ -110,6 +110,11 @@ Scope: the 27 net entries in the task list (about 33 distinct networks, counting
 ### 11a. gambiarra (inference, 4.8um teacher)
 - No stem; 5 stages, widths 32, 64, 128, 256, 320; blocks 1, 2, 2, 2, 2; strided first block of stages 1-4; 24.5M params.
 - Input 64^3 (128^3 crop avg-pooled 2); res 64, 32, 16, 8, 4. 1x1 ink head; no deep supervision.
+- With its published checkpoint (scrollprize/ink_paris4_3d_4.8um_gambiarra): lib/ink_gambiarra.c, the inksdk profile
+  `gambiarra@paris4-4.8um` (not an SDK profile). It runs on a surface volume rendered at 4.8 um a pixel and a layer
+  (`surfrender render --res`): central 64 layers, 64^2 tiles at stride 32, p1 / p99 of a 128^2 x 64 parent, the mean of the 9
+  central layers' voxel probabilities, gaussian blend (sigma 8). The net matches PyTorch to 2e-7 on the checkpoint; the test
+  ink_gambiarra (scripts/gambiarra_fixture.py) runs a shrunk net with synthetic weights.
 
 ### 11b. dino3d (inference, 2.4um teacher)
 - Stem conv3 1 -> 32 + IN + LReLU; 7 stages widths 32, 64, 128, 256, 320, 320, 320; blocks 1, 3, 4, 6, 6, 6, 6; 6 decoder stages.

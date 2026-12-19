@@ -35,7 +35,7 @@ int64_t ink_train_steps(const ink_model *m);   /* ink_train_adamw steps so far (
 extern int ink_training;
 int ink_prepare_clip(const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, int64_t z0, int nd,
                      int T, float scale, float *out);
-extern const ink_ops ink_timesformer_ops, ink_v8in_ops, ink_ink9um_ops, ink_studio_ops, ink_canonical_ops, ink_hecate_ops;
+extern const ink_ops ink_timesformer_ops, ink_v8in_ops, ink_ink9um_ops, ink_studio_ops, ink_canonical_ops, ink_hecate_ops, ink_gambiarra_ops;
 /* Studio's soft-loss training loss on a batch x [B][1][16][128][128], labels [B][128][128] (0 unknown, 1 papyrus, 2 ink) */
 nt ink_studio_loss(ink_model *, nt x, nt labels, double smooth, int dropout, uint64_t seed);
 

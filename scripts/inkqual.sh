@@ -4,7 +4,7 @@
 # checkpoint (public HF / GitHub, pinned revisions), renders every sheet (build/examples/surfrender: 33 layers, -16..+16 along
 # the normal, the normal toward the next sheet's mesh - the last sheet's away from the previous), runs each profile on it
 # (inksdk run --vol: forward and reverse maps where the profile has both) and writes OUT/<sheet>/<model>-{fwd,rev}.png (8-bit,
-# 0 off the surface) plus OUT/<sheet>/mask.u8.zst ([H][W], 255 on the surface) and OUT/log.tsv (sheet, model, seconds, tiles, the share of the surface reading
+# 0 off the surface; gambiarra's at 4.8 um a pixel: mask-4.8um) plus OUT/<sheet>/mask.u8.zst ([H][W], 255 on the surface) and OUT/log.tsv (sheet, model, seconds, tiles, the share of the surface reading
 # 0). With /root/.hf_hdr (coord -S hf): OUT as inkqual/TAG.tar uploaded to the private dataset verditelabs/mega-data.
 #   sh scripts/inkqual.sh bench "ink_9um@reader-v3 hecate@9.6um" "000001"
 # Defaults: PHerc1756p 20261205132653 (volcomp, 8.139 um) and qual's sandwich-v5 segments.
@@ -36,6 +36,7 @@ for p in $PROFS; do
     hecate@9.6um) get hecate/hecate_9.6um.pth $HF/scrollprize/hecate/resolve/9cb86e500e944b11a06a7020403cde5dffb5bcb2/hecate_9.6um.pth ;;
     studio@softloss-20261023) get studio/studio-softloss-20261023-ema.safetensors https://github.com/priyankaranke/vesuvius-studio-multiscroll-cpt/releases/download/studio-softloss-20261023/studio-softloss-20261023-ema.safetensors ;;
     timesformer@gp-scroll1) get timesformer-gp-scroll1/model.safetensors $HF/scrollprize/timesformer_GP_scroll1/resolve/61b81d31ddb93c89a2b3b00c66769d18bd96ccb2/model.safetensors ;;
+    gambiarra@paris4-4.8um) get gambiarra/model.safetensors $HF/scrollprize/ink_paris4_3d_4.8um_gambiarra/resolve/4c7119858d4390747e14ddfea6cedcebe65e0530/model.safetensors ;;
     v8in@ink-8um-v8in) get ink-8um-v8in/model.safetensors $HF/YoussefMoNader/ink-8um-v8in/resolve/d89166b41a3f5fad7749b3d7c0fdd1bd3695d844/model.safetensors
         get ink-8um-v8in/config.json $HF/YoussefMoNader/ink-8um-v8in/resolve/d89166b41a3f5fad7749b3d7c0fdd1bd3695d844/config.json ;;
     *) echo "inkqual: no checkpoint source for $p" ;;
@@ -50,11 +51,17 @@ for s in $SHEETS; do
     if seg "$n"; then side="--toward $W/seg/$n"; elif seg "$p"; then side="--toward $W/seg/$p --away"; else side=""; fi
     o=$OUT/$s r=$W/r-$s
     mkdir -p "$o" "$r"
-    line=$("$B/surfrender" render "$W/vol" "$W/seg/$s" "$r" $side --threads "$(nproc)" | tee /dev/stderr | grep '^surfrender: [0-9]')
-    set -- $line
-    D=$2 H=$3 Wd=$4
-    zs=$(echo "$line" | sed 's/.*px, \([0-9.]*\) of them.*/\1/')
+    cur=
     for m in $PROFS; do
+        # the surface volume at the model's scale: 1 voxel a pixel (8 - 9.6 um models), or gambiarra's 4.8 um (65 layers)
+        case $m in gambiarra@*) want="--res $(awk -v u=${INKQUAL_UM:-8.139} 'BEGIN { printf "%.5f", 4.8 / u }') --half 32" sfx=-4.8um ;; *) want="" sfx= ;; esac
+        if [ "$cur" != "x$want" ]; then
+            line=$("$B/surfrender" render "$W/vol" "$W/seg/$s" "$r" $want $side --threads "$(nproc)" | tee /dev/stderr | grep '^surfrender: [0-9]')
+            set -- $line
+            D=$2 H=$3 Wd=$4 cur="x$want"
+            zs=$(echo "$line" | sed 's/.*px, \([0-9.]*\) of them.*/\1/')
+            cp "$r/mask.u8" "$o/mask$sfx.u8" && zstd -q -f --rm "$o/mask$sfx.u8"
+        fi
         mn=$(echo "$m" | tr '@' '-')
         rm -f "$r"/forward.f32 "$r"/reverse.f32
         ts=$(date +%s)
@@ -62,11 +69,10 @@ for s in $SHEETS; do
         te=$(( $(date +%s) - ts ))
         tiles=$(echo "$res" | sed -n 's/.*, \([0-9]*\) tiles in.*/\1/p')
         [ -f "$r/forward.f32" ] && "$B/surfrender" png "$r/forward.f32" "$r/mask.u8" "$H" "$Wd" "$o/$mn-fwd.png"
-        [ -f "$r/reverse.f32" ] && "$B/surfrender" png "$r/reverse.f32" "$r/mask.u8" "$H" "$Wd" "$o/$mn-rev.png"
+        [ -f "$r/reverse.f32" ] && [ "$m" = "${m#gambiarra@}" ] && [ "$m" = "${m#hecate@}" ] && "$B/surfrender" png "$r/reverse.f32" "$r/mask.u8" "$H" "$Wd" "$o/$mn-rev.png"
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$m" "$te" "${tiles:-?}" "$zs" "$D" "$H" "$Wd" >> "$OUT/log.tsv"
         echo "inkqual: $s $m ${te} s"
     done
-    cp "$r/mask.u8" "$o/mask.u8" && zstd -q -f --rm "$o/mask.u8"
     rm -f "$r/vol.u8" "$r/mask.u8" "$r/forward.f32" "$r/reverse.f32" "$r/mean.f32" "$r/valid.u8"
     rmdir "$r" 2> /dev/null
 done
