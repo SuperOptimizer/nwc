@@ -1890,10 +1890,44 @@ static void nwc_pin_free(void *h, size_t n, int reg)
     cudaHostUnregister(h);
     munmap(h, n);
 }
+/* the programs' pinned host room, one for all (a program's own state, not a data-parallel replica's): a run's offloads come back
+   within the run and the runs are enqueued one after another, so every program's offloaded buffers can use the same bytes, the
+   room the largest program needs - as the device arena is shared. Each its own: mega's P1024 distill held a 35 GB room for each
+   student program it built (its augmentation variants), 125 GB of host before step 1 on a 170 GB pod (job 1314). Grown, the old
+   room is freed after the device has finished with it. NWC_PIN_SHARE=0: a room each, as before */
+static struct { void *h; size_t n; int reg; } pin_room;
+static pthread_mutex_t pin_mu = PTHREAD_MUTEX_INITIALIZER;
+static int pin_share(void)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_PIN_SHARE") && !strcmp(getenv("NWC_PIN_SHARE"), "0"));
+    return on;
+}
+static void *pin_room_get(size_t n, size_t *got)
+{
+    pthread_mutex_lock(&pin_mu);
+    if (pin_room.n < n) {
+        if (pin_room.h) {
+            cudaDeviceSynchronize();
+            nwc_pin_free(pin_room.h, pin_room.n, pin_room.reg);
+        }
+        pin_room.n = n, pin_room.h = nwc_pin_alloc(n, &pin_room.reg);
+        if (!pin_room.h) pin_room.n = 0;
+    }
+    void *h = pin_room.h;
+    *got = pin_room.n;
+    pthread_mutex_unlock(&pin_mu);
+    return h;
+}
 static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X)
 {
     const int ov = p->backend == BK_GPU && stream;
     if (i >= p->nk || p->xfi[i] >= p->xfi[i + 1]) return;
+    if (p->backend == BK_GPU && X == &p->xs && pin_share() && (!X->xhost || X->xreg == -1)) {   /* (the shared room: fetched each time, it may have grown) */
+        X->xhost = pin_room_get(p->host_bytes ? p->host_bytes : 1, &X->xhn);
+        X->xreg = -1;
+        if (!X->xhost) X->xreg = 0;
+    }
     if (!X->xhost) {
         if (p->backend == BK_GPU) {
             X->xhn = p->host_bytes ? p->host_bytes : 1;
@@ -1955,7 +1989,7 @@ static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X)
 }
 void nwc_plan_xstate_free(const jprog *p, jxstate *X)
 {
-    if (X->xhost) {
+    if (X->xhost && X->xreg != -1) {   /* (-1: the shared room's, not this program's) */
         if (p->backend == BK_GPU) nwc_pin_free(X->xhost, X->xhn, X->xreg);
         else free(X->xhost);
     }
