@@ -3353,7 +3353,10 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
     if (jfirst && !p->novq) preload(p);   /* (an overlapped build's: each part as it is made, ov_wait) */
     int reads = 0;
     for (int i = 0; i < p->nroot; i++) reads |= p->root[i].kind == 2;
-    const int usable = graphs_on() && !prof && !reads && !p->nograph && p->gruns >= 1;
+    /* (a plan with host transfers is not captured: nvrm replays a captured copy as a copy kernel, not on a copy engine -
+       device to host at 2.3-2.9 GB/s against the engine's 7.1: mega2 NWC_PLAN=offload NWC_VRAM=2000M 8.99 s a step vs 5.47
+       uncaptured; libcuda 5.47 either way) */
+    const int usable = graphs_on() && !prof && !reads && !p->nograph && !p->nxf && p->gruns >= 1;
     int same = 0;
     if (usable && p->gexec) {
         same = !memcmp(p->gB, B, (size_t)p->nslot * sizeof *B) && !memcmp(p->gdst, dstp, (size_t)p->nroot * sizeof *dstp);
