@@ -608,8 +608,36 @@ static int s2_train(int argc, char **argv)
     nt_free_all();
     return 0;
 }
+/* ---- upscale (srupscale.h, scrollsr's): sr2 upscale IN.zarr OUT.zarr [tile=64 overlap=16 [z y x d h w]] [--down ..] [--u8 | --vc Q], SR2_CKPT;
+   tiles a multiple of 8 (64: the encoder's context the size it trained at, the tile itself); SR2_UM the input's voxel size (9.362) */
+static int s2_weights(void)
+{
+    const char *c = getenv("SR2_CKPT");
+    if (getenv("SR2_RANDOM") && atoi(getenv("SR2_RANDOM"))) return 0;
+    return c && *c && !nt_load(c) ? 0 : (fprintf(stderr, "sr2: SR2_CKPT %s: cannot load\n", c ? c : "(unset)"), -1);
+}
+static nt s2_tile(nt x) { return chans(sr2_forward(x, x, nt_full(NT_F32, 2, (int64_t[]){1, 1}, envd("SR2_UM", 9.362))), 0, 1); }
+#define SRU_SCALE R4
+#define SRU_FWD(x) s2_tile(x)
+#define SRU_WEIGHTS() s2_weights()
+#define SRU_HAVE_WEIGHTS getenv("SR2_CKPT") || getenv("SR2_RANDOM")
+#include "srupscale.h"
+
 static int sr2_main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "upscale")) {
+        int64_t T = argc > 4 && argv[4][0] != '-' ? atoll(argv[4]) : 64;
+        if (T % 8) return fprintf(stderr, "sr2 upscale: tile %lld: a multiple of 8\n", (long long)T), 2;
+        char t[24], o[24], *av[40];
+        int ac = 0;   /* (srupscale.h's defaults are scrollsr's 96 / 24: sr2's 64 / 16 passed when not given) */
+        for (int i = 0; i < argc && ac < 36; i++) av[ac++] = argv[i];
+        if (argc <= 4 || argv[4][0] == '-') {
+            snprintf(t, sizeof t, "64"), snprintf(o, sizeof o, "16");
+            for (int i = ac; i > 4; i--) av[i + 1] = av[i - 1];
+            av[4] = t, av[5] = o, ac += 2;
+        }
+        return sr2_cfg(), ssr_upscale(ac, av);
+    }
     const int num = argc > 2 && argv[2][0] >= '0' && argv[2][0] <= '9';   /* (train [steps [P]]: net.h's synthetic step, the smoke's) */
     if (argc > 3 && !num && !strcmp(argv[1], "train")) return sr2_cfg(), s2_train(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "eval")) return sr2_cfg(), s2_eval(argc, argv);
