@@ -273,6 +273,51 @@ static void s2_alloc(s2_smp *s, int64_t c)
 static void s2_free(s2_smp *s) { free(s->x), free(s->ctx), free(s->t), free(s->m), free(s->w), free(s->nz); }
 /* the crop of input side c at o (input voxels, o >= 1, o + c <= C - 1) of a pair, its context and the target with margin MG, permuted and
    flipped; weights per the header */
+/* degmodel-v1's deg inputs sit half a source voxel off their targets (degrade.py plain(): an even-width uniform_filter, centred at
+   i - 1/2): LR content labelled k is at k - 0.5 / s (s = 9.362 / 2.401: 0.128 LR voxel) on every axis, so a net trained on them shifts
+   real inputs by ~0.5 HR voxel. SR2_DEGSHIFT (0.128; 0 off): the deg LR resampled at k + shift (Keys cubic, separable, clamped; voxels
+   0 in the input stay 0: the mask), measured to bring the deg pairs' best subvoxel shift from ~+0.5 to ~0 HR voxel. */
+static double S2_DEGSHIFT = 0.128;
+static void s2_lrshift(uint8_t *v, int64_t n, double t)
+{
+    if (t == 0) return;
+    const int64_t n3 = n * n * n;
+    float *a = malloc(sizeof *a * (size_t)n3), *b = malloc(sizeof *b * (size_t)n3);
+    for (int64_t i = 0; i < n3; i++) a[i] = v[i];
+    const int64_t fl = (int64_t)floor(t);
+    const double f = t - (double)fl, A = -0.5;
+    double w[4];
+    for (int j = 0; j < 4; j++) {   /* (taps at fl - 1 .. fl + 2) */
+        const double x = fabs((double)(j - 1) - f);
+        w[j] = x <= 1 ? ((A + 2) * x - (A + 3)) * x * x + 1 : ((A * x - 5 * A) * x + 8 * A) * x - 4 * A;
+    }
+    const int64_t st[3] = {n * n, n, 1};
+    for (int ax = 0; ax < 3; ax++) {
+        for (int64_t i = 0; i < n3; i++) {
+            const int64_t k = i / st[ax] % n, base = i - k * st[ax];
+            double acc = 0;
+            for (int j = 0; j < 4; j++) {
+                int64_t m = k + fl - 1 + j;
+                m = m < 0 ? 0 : m >= n ? n - 1 : m;
+                acc += w[j] * a[base + m * st[ax]];
+            }
+            b[i] = (float)acc;
+        }
+        float *t2 = a;
+        a = b, b = t2;
+    }
+    for (int64_t i = 0; i < n3; i++) v[i] = v[i] ? (uint8_t)fmin(fmax(rint(a[i]), 1), 255) : 0;
+    free(a), free(b);
+}
+/* a pair's cubes (LR C^3, HR (4C)^3; nullptr both on failure), the deg LR shifted */
+static int s2_read(const ssr_pair *q, uint8_t **lr, uint8_t **hr)
+{
+    const int64_t C = SC_;
+    *lr = ssr_zread(q->dir, "lr.u8.zst", C * C * C), *hr = *lr ? ssr_zread(q->dir, "hr.u8.zst", R4 * C * R4 * C * R4 * C) : nullptr;
+    if (!*hr) return free(*lr), *lr = nullptr, -1;
+    if (!q->real) s2_lrshift(*lr, C, getenv("SR2_DEGSHIFT") ? atof(getenv("SR2_DEGSHIFT")) : S2_DEGSHIFT);
+    return 0;
+}
 static void s2_crop(const uint8_t *lr, const uint8_t *hr, const int64_t o[3], int64_t c, const int perm[3], int flip, double ml, double sl,
                     double mh, double sh, s2_smp *s)
 {
@@ -461,8 +506,8 @@ static int s2_eval_run(const ssr_pair *P, int np, int held, int max)
     free(s.w), s.w = nullptr;
     for (int i = 0; i < np && seen < max; i++) {
         if (P[i].held != held) continue;
-        uint8_t *lr = ssr_zread(P[i].dir, "lr.u8.zst", C * C * C), *hr = lr ? ssr_zread(P[i].dir, "hr.u8.zst", R4 * C * R4 * C * R4 * C) : nullptr;
-        if (!hr) { free(lr); continue; }
+        uint8_t *lr, *hr;
+        if (s2_read(&P[i], &lr, &hr)) continue;
         double ml, sl, mh, sh;
         ssr_stats(lr, C * C * C, &ml, &sl), ssr_stats(hr, R4 * C * R4 * C * R4 * C, &mh, &sh);
         const int64_t o[3] = {(C - c) / 2, (C - c) / 2, (C - c) / 2};
@@ -545,9 +590,9 @@ static int s2_sample(const s2_src *S, uint64_t *sd, s2_smp *s)
     uint8_t *lr = nullptr, *hr = nullptr;
     const ssr_pair *q = nullptr;
     for (int tries = 0; !hr; tries++) {
-        if (tries == 20) return free(lr), -1;
+        if (tries == 20) return -1;
         q = &S->P[S->tr[rng(sd) % (uint64_t)S->ntr]];
-        free(lr), lr = ssr_zread(q->dir, "lr.u8.zst", C * C * C), hr = lr ? ssr_zread(q->dir, "hr.u8.zst", R4 * C * R4 * C * R4 * C) : nullptr;
+        s2_read(q, &lr, &hr);
     }
     double ml, sl, mh, sh;
     ssr_stats(lr, C * C * C, &ml, &sl), ssr_stats(hr, R4 * C * R4 * C * R4 * C, &mh, &sh);
@@ -860,8 +905,8 @@ static int s2_fm_eval(int argc, char **argv)
         sr_acc_reset(), seen = 0;
         for (int i = 0; i < np && seen < max; i++) {
             if (P[i].held != held) continue;
-            uint8_t *lr = ssr_zread(P[i].dir, "lr.u8.zst", C * C * C), *hr = lr ? ssr_zread(P[i].dir, "hr.u8.zst", R4 * C * R4 * C * R4 * C) : nullptr;
-            if (!hr) { free(lr); continue; }
+            uint8_t *lr, *hr;
+            if (s2_read(&P[i], &lr, &hr)) continue;
             double ml, sl, mh, sh;
             ssr_stats(lr, C * C * C, &ml, &sl), ssr_stats(hr, R4 * C * R4 * C * R4 * C, &mh, &sh);
             const int64_t o[3] = {(C - c) / 2, (C - c) / 2, (C - c) / 2};
@@ -993,8 +1038,8 @@ static int sr2_main(int argc, char **argv)
         const int np = ssr_index(argv[2], &P);
         for (int i = 0, k = 0; i < np; i++) {
             if (!P[i].held || P[i].real != want) continue;
-            uint8_t *lr = ssr_zread(P[i].dir, "lr.u8.zst", SC_ * SC_ * SC_), *hr = lr ? ssr_zread(P[i].dir, "hr.u8.zst", R4 * SC_ * R4 * SC_ * R4 * SC_) : nullptr;
-            if (hr) {
+            uint8_t *lr, *hr;
+            if (!s2_read(&P[i], &lr, &hr)) {
                 char o[700];
                 snprintf(o, sizeof o, "%s/%d.lr", argv[3], k);
                 FILE *f = fopen(o, "wb");
