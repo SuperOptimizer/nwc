@@ -3609,7 +3609,7 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
        a step vs 5.47 uncaptured; libcuda 5.47 either way). Uncaptured, its ~2300 launches a step went one by one: mega ft2 P512 on
        a 5090 (S2), overlapped offloads 1859-1922 ms a step against 1576 for a recompute plan captured (vast job 1483).
        NWC_GRAPH_XFER=0: not captured, as before) */
-    const int usable = graphs_on() && !prof && !reads && !p->nograph && (!p->nxf || graph_xfer()) && p->gruns >= 1;
+    const int usable = graphs_on() && !prof && !reads && !p->nograph && (!p->nxf || (graph_xfer() && !nwc_plan_jointime())) && p->gruns >= 1;
     int same = 0;
     if (usable && p->gexec) {
         same = !memcmp(p->gB, B, (size_t)p->nslot * sizeof *B) && !memcmp(p->gdst, dstp, (size_t)p->nroot * sizeof *dstp) &&

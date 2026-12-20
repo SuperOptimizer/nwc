@@ -495,6 +495,7 @@ void nwc_dp_free_prog(jprog *);
 void nwc_plan(jprog *);
 void nwc_plan_xfer(jprog *, int i, void **B, void *stream);   /* the transfers before kernel i */
 void nwc_plan_xfer_on(jprog *, int i, void **B, void *stream, jxstate *);   /* (dp.c: a replica's, its own state) */
+int nwc_plan_jointime(void);   /* NWC_JOIN_TIME: each overlapped transfer's join timed (uncaptured) */
 void *nwc_plan_xhost(jprog *);   /* the host room its transfers use now (the shared one fetched, grown if need be) */
 void nwc_plan_xstate_free(const jprog *, jxstate *);
 size_t nwc_plan_pin_bytes(void);   /* (the offloads' pinned host rooms held, bytes: NWC_HOST_REPORT) */
