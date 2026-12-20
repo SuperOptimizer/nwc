@@ -3757,11 +3757,12 @@ static void wq_vload(sbuf *b, const jprog *p, const kern *k, int x, const char *
    threadIdx.x & 31, not e & 31 of the clamped e = min(e0, ne - 1): the same in every iteration, so the per-channel loads of the
    fused operand (GroupNorm's scale and shift, the bias, the statistics: b4[t0], b5[t0], ... b14[t5]) are the same addresses in
    all 16 of a thread's elements and mcc keeps one of each. The clamp hid that: 128 of mega2 a4's wgq q138bae8c77d8784a's 194
-   LDGs a thread, in own SASS and ptxas alike. Off by default until timed */
+   LDGs a thread, in own SASS and ptxas alike: 74 with it, 76 registers for 126. Job 1382 (vast, own SASS): mega2 a4 step
+   712.5 -> 696.7 ms (-2.2%), q3 1683.3 -> 1681.3. NWC_WQ_LANE=0: the clamped form */
 static int wq_lane(void)
 {
     static int on = -1;
-    if (on < 0) on = getenv("NWC_WQ_LANE") && atoi(getenv("NWC_WQ_LANE")) > 0;
+    if (on < 0) on = !(getenv("NWC_WQ_LANE") && !strcmp(getenv("NWC_WQ_LANE"), "0"));
     return on;
 }
 static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)

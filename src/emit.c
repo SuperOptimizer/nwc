@@ -614,6 +614,24 @@ static int64_t xstride_reads(const kern *k, int e, int *bud, int depth)
     for (int i = 0; i < 3; i++) s += xstride_reads(k, ch[i], bud, depth + 1);
     return s;
 }
+/* NWC_QST_XOST=1: a writer's other outputs (find_qabs: xo, at xi) stored a channel a plane apart count with xstride_reads in
+   qst_cl's choice: lanes along the channels store 32 sectors for one value each. mega2 a4's store-mx4 q0e8cfd1e1c57cedb
+   (channels-last mx4 in, a row-major f32 copy out) 62 ms at x10.3 its floor. Off by default until timed */
+static int64_t xstride_xo(const kern *k)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("NWC_QST_XOST") && atoi(getenv("NWC_QST_XOST")) > 0;
+    int64_t s = 0;
+    if (!on || !k->p.prog) return 0;
+    for (int j = 0; j < k->nxo; j++) {
+        int64_t v[2 * NT_MAXDIM + 4] = {0};
+        const int64_t i0 = nwc_ieval(&k->p, k->xi[j], v);
+        v[k->rank] = 1;
+        const int64_t d = nwc_ieval(&k->p, k->xi[j], v) - i0;
+        if (d != 0 && d != 1) s += k->p.prog->slot[k->xo[j]].numel;
+    }
+    return s;
+}
 /* a stored format's writer whose largest operand is contiguous along the block's channels (channels-last), 256 a multiple of
    its channels: a thread one channel throughout (its tile read along the channels), what depends on the channel alone (a
    norm's scale, shift, mean; the activation's constants) computed once, out of the loop over the tiles */
@@ -634,7 +652,7 @@ static int qst_cl(const kern *k)
     if (nwc_ieval(&k->p, ix, v) - i0 != 1) return 0;
     if (e && !strcmp(e, "1")) return 1;
     int bud = 4096;
-    return xstride_reads(k, k->root, &bud, 0) * 2 < best;
+    return xstride_reads(k, k->root, &bud, 0) * 2 + xstride_xo(k) * 2 < best;
 }
 /* the GPU writer's other form (not qst_cl): a thread one position of the tile throughout, what depends on the position alone
    (the unravelled index, each operand's offset) once, the channels in a loop: it was all evaluated for every value (winding's
