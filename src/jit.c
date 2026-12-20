@@ -801,6 +801,7 @@ static double kern_floor(const kern *k)
     const double fm = k->rbytes / bw, fc = k->rmacs / (mac * mac_of(rate, bf));
     return fm > fc ? fm : fc;
 }
+double nwc_kern_floor(const kern *k) { return kern_floor(k); }
 static int tknob(const char *name, int dflt)
 {
     const char *e = getenv(name);
@@ -3182,6 +3183,13 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
     if (pt) ck(cudaEventRecord(pe[1], stream), "event");
     void *args[512];
     for (int s = 0; s < l->ns; s++) args[s] = &B[l->sl[s]];
+    if (p->nxf && p->xs.xhost && getenv("NWC_HOSTREAD_CHECK")) {   /* (debugging: a kernel bound to the offload room reads the host over PCIe) */
+        const char *h0 = p->xs.xhost, *h1 = h0 + p->xs.xhn;
+        for (int s = 0; s < l->ns; s++) {
+            const char *b = B[l->sl[s]];
+            if (b >= h0 && b < h1) fprintf(stderr, "HOSTREAD kernel %d %s slot s%d (%zu bytes) at room offset %zu\n", i, l->name, l->sl[s], nwc_slot_bytes(&p->slot[l->sl[s]]), (size_t)(b - h0));
+        }
+    }
     const kern *k = &p->k[i];   /* (then its sizes: emit.c lift_on) */
     if (l->ns + k->npv > 512) nwc_fail("launch %s: %d arguments", l->name, l->ns + k->npv);
     unsigned long long srw = 0;

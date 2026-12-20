@@ -498,6 +498,12 @@ static void apply_m(const pctx *c, sv *v, int s, int mode)
     /* (the recomputes' inputs again: one at the moved upload's own time, a copy at T(u) - 100, sorts before the upload, cmpop) */
     require_res(c, v);
 }
+static int tl_floor(void)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_PLAN_TL") && !strcmp(getenv("NWC_PLAN_TL"), "0"));
+    return on;
+}
 /* its estimated cost: the copies' time the kernels in its gap do not cover, each way, less what the other overlapped copies
    already take of that direction's stream in the gap (a download from the gap's start, an upload ending at its end: the
    full winding net at 192^3 on 16 GB offloaded 26 GB "at +12 ms" without it), and the launches */
@@ -1398,7 +1404,7 @@ static void *mix_run(void *arg)
     dv *D = malloc((size_t)(16 * ns + 4) * sizeof *D);
     int *sc = malloc(((size_t)ns + 1) * sizeof *sc);
     int nre = 0, noff = 0, ncmp = 0, nwin = 0, nit = 0;
-    double extra = 0, ta;
+    double extra = 0, ta, xoff = 0;   /* (xoff: the overlapped offloads' costs as picked) */
     size_t arena;
     nre = noff = ncmp = nwin = 0, extra = 0, ta = now_s();
     memcpy(v, v0, (size_t)ns * sizeof *v);
@@ -1509,6 +1515,7 @@ static void *mix_run(void *arg)
                 }
                 apply_m(c, v, bsl[j], bm[j]);
                 freed += (double)c->bytes[bsl[j]], extra += bc[j];
+                if (bm[j] == PM_OFFA) xoff += bc[j];
                 if (bm[j] == PM_RE) nre++;
                 else if (bm[j] == PM_CMP) ncmp++;
                 else noff++;
@@ -1518,6 +1525,15 @@ static void *mix_run(void *arg)
         arena = packed(c, v);
         target -= (double)arena - peak(c, v, 0, nullptr, E, nullptr);   /* fragmentation: aim lower */
         if (now_s() - ta > 60) break;
+    }
+    /* (the overlapped offloads' cost as the plan has them all: each was priced as it was picked, and later picks share the copy
+       streams in its gap - mega ft2 P512 on a 5090 (S2): 13 offloads priced 0.1 ms in all, 366 ms by the plan they made, 330 ms
+       measured against the plan recomputing (vast job 1483) - so the mixes compare at what their copies will cost) */
+    if (overlap && !(hcap < 0) && tl_floor()) {   /* (NWC_PLAN_TL=0: as picked) */
+        double xo = 0;
+        for (int s = 0; s < ns; s++)
+            if (v[s].mode == PM_OFFA) xo += offa_cost(c, v, s);
+        extra += xo - xoff;
     }
     j->nre = nre, j->noff = noff, j->ncmp = ncmp, j->nwin = nwin, j->nit = nit, j->extra = extra, j->arena = arena;
     free(w), free(E), free(D), free(sc);
@@ -1587,6 +1603,7 @@ void nwc_plan(jprog *p)
     }
     /* uses */
     const double bw = gpu ? 700e9 : 40e9, mac = gpu ? 40e12 : 0.4e12;
+    double kts = 0;   /* (the kernels' estimated time, the old model: p->mem.step_s) */
     for (int i = 0; i < nk; i++) {
         const kern *k = &p->k[i];
         int sl[256];
@@ -1606,7 +1623,13 @@ void nwc_plan(jprog *p)
         if (k->ar) multi[k->out] = 1;   /* (an all-reduced gradient: neither recomputed nor moved) */
         if (k->hm > 1) multi[k->out] = 1;   /* (lower.c hfuse: its members' outputs are among its buffers) */
         c.kt[i] = k->rbytes / bw + k->rmacs / mac + 3e-6;
-        c.kcum[i + 1] = c.kcum[i] + c.kt[i];
+        /* (the copies' timeline: the kernels at their floors on this GPU - a lower bound, so a copy fitted into a gap has at least
+           that long. The fixed 700 GB/s + 40 TMAC/s model ran 3.3x the kernels' real time on a 5090 (3031 ms estimated against
+           ~900): uploads went 15 kernels (~1 ms) before their readers, which waited ~28 ms for 606 MB each, mega ft2 P512 (S2)
+           1859-1922 ms a step overlapped against 1576 recomputing (vast jobs 1483, 1496). NWC_PLAN_TL=0: the old model) */
+        const double fl = gpu && tl_floor() ? nwc_kern_floor(k) : 0;
+        c.kcum[i + 1] = c.kcum[i] + (fl > 0 ? fl + 2e-6 : c.kt[i]);
+        kts += c.kt[i];
     }
     /* (a direct conv's packed weights, int32 words of bf16 / e4m3 / e2m1, are data, not indices: they share the arena by
        live range. Pinned whole-step they were 1.8 of plan_budget's 3.4 MB arena under NWC_GEMM=bf16, a 1.8 MB live peak) */
@@ -1887,7 +1910,7 @@ replan:;
     }
     p->mem = (nt_mem_info){.budget = budget, .naive = (int64_t)naive, .live = (int64_t)live, .arena = (int64_t)p->arena_bytes,
                            .params = nwc_persist_bytes(), .host = (int64_t)p->host_bytes, .recompute = nre, .offload = noff, .compress = ncmp, .extra_s = extra,
-                           .kernels = p->nk, .step_s = c.kcum[nk]};
+                           .kernels = p->nk, .step_s = kts};
     last = p->mem;
     if (budget && (double)p->arena_bytes > target0) {   /* (no plan found within the budget: say why, once a program) */
         fprintf(stderr, "nwc plan: the step does not fit the %s budget of %.1f MB: parameters and optimiser state %.1f MB, live peak %.1f MB, "
