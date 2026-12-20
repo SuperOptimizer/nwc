@@ -1732,8 +1732,18 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
         if (k->dph[0]) snprintf(c3[i], sizeof c3[i], "(int64_t)o%c * %lld + %lld", "zyx"[i], (long long)k->dph[i], (long long)k->dph[3 + i]);
         else snprintf(c3[i], sizeof c3[i], "(int64_t)o%c", "zyx"[i]);
     sb(b, "    {\n    const int64_t cw = (int64_t)cb * %d + wm * %d;\n", c->BM, c->MT * 16);
+    /* (a row-major bf16 output: a lane's two voxels 2t, 2t + 1 of a row are adjacent, so their values are stored as one 32-bit
+       word at the even voxel - the 16-bit stores took twice the instructions, each with its own 64-bit index, and half
+       filled every sector: S2's 32 x 32 data gradient at 68x512^2 x2.7 its floor where the same conv storing e2m1 was x1.9.
+       Needs an even row, no phase. NWC_BF_PAIR=0: not) */
+    const char *bpe = getenv("NWC_BF_PAIR");
+    const int pair = bf && !cl && !k->dph[0] && F2 % 2 == 0 && !(bpe && !strcmp(bpe, "0"));
     for (int j = 0; j < c->NT; j++)
         for (int x = 0; x < 2; x++) {
+            if (pair && !x) {
+                sb(b, "    {\n        int pok = 0;\n");
+                for (int i = 0; i < c->MT; i++) sb(b, "        uint32_t pw%d0 = 0u, pw%d1 = 0u;\n", i, i);
+            }
             sb(b, "    {\n        const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t + %d;\n", j, x);
             sb(b, "        const int ok = oz < %lld && oy < %lld && ox < %lld;\n", O0, O1, O2);
             sb(b, "        const int64_t pz = %s, py = %s, px = %s;\n", c3[0], c3[1], c3[2]);
@@ -1760,6 +1770,24 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
                             free(e);
                         } else sb(b, "            float fv%d%d = co%d%d < %lld ? d%d_%d_%d : 0.f;\n", i, h, i, h, Co, i, j, 2 * h + x);
                     }
+                if (bf && pair) {
+                    if (!x) sb(b, "            pok = ok;\n");
+                    else sb(b, "            const int64_t pr = (n * %lld + cw + g) * %lld + (pz * %lld + py) * %lld + px - 1;\n", Co, F0 * F1 * F2, F1, F2);
+                    for (int i = i0; i < i1; i++)
+                        for (int h = 0; h < 2; h++) {
+                            sb(b, "            { const uint16_t u = nwc_stbf(fv%d%d);%s\n", i, h, wb ? "" : " (void)0;");
+                            if (wb) sb(b, "              d%d_%d_%d = nwc_float((uint32_t)u << 16);\n", i, j, 2 * h + x);
+                            if (!x) sb(b, "              pw%d%d = u; }\n", i, h);
+                            else {
+                                sb(b, "              pw%d%d |= (uint32_t)u << 16;\n", i, h);
+                                sb(b, "              if (pok && co%d%d < %lld) { uint16_t *const pp = b%d + pr + %lldll;\n", i, h, Co, o, (long long)(i * 16 + h * 8) * F0 * F1 * F2);
+                                sb(b, "                if (ok) *(uint32_t *)pp = pw%d%d; else *pp = (uint16_t)pw%d%d; } }\n", i, h, i, h);
+                            }
+                        }
+                    sb(b, "        }\n");
+                    i0 = i1;
+                    continue;
+                }
                 if (bf) {
                     for (int i = i0; i < i1; i++)
                         for (int h = 0; h < 2; h++) {
@@ -1806,6 +1834,7 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
                 i0 = i1;
             }
             sb(b, "    }\n");
+            if (pair && x) sb(b, "    }\n");
         }
     sb(b, "    }\n");
 }
