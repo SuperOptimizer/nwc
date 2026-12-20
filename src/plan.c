@@ -1813,15 +1813,18 @@ replan:;
         const char *fe = getenv("NWC_MEM_HOSTFRAC"), *re = getenv("NWC_MEM_HOSTRES");
         const double fr = fe && atof(fe) > 0 ? atof(fe) : 0.85, ram = host_ram(), rss = proc_mem("VmRSS"), held = (double)pin_room_held(),
                      res = (re ? atof(re) : 16) * 1e9, pred = rss + fmax(hb - held, 0) + res;
-        const int fits = pred <= fr * ram;
+        /* (and the device: an overlapped copy holds its buffer on the device until its download is done, so an overlapped plan
+           may not fit where the compute stream's does - plan_auto's 1 MB budget: 1.11 MB after 12 offloads overlapped) */
+        const int dev_ok = !overlap || (double)packed(&c, v) <= target0, fits = pred <= fr * ram && dev_ok;
         if (!getenv("NWC_QUIET"))
             fprintf(stderr,
                     "nwc plan: offloads %s: %.1f GB of host memory pinned; host peak predicted %.1f GB (resident %.1f, pinned room held %.1f, "
                     "headroom %.1f), %s %.0f%% of %.1f GB (NWC_MEM_OVERLAP unset)\n",
                     overlap ? (fits ? (hcap < 0 ? "overlapped on the copy stream, host-frugal" : "overlapped on the copy stream")
+                                    : !dev_ok ? (hcap < 0 ? "overlapped, host-frugal, over the device's budget" : "overlapped, over the device's budget")
                                     : (hcap < 0 ? "too many to overlap, host-frugal too" : "too many to overlap"))
                             : "on the compute stream", hb / 1e9, pred / 1e9,
-                    rss / 1e9, held / 1e9, res / 1e9, fits ? "within" : "over", fr * 100, ram / 1e9);
+                    rss / 1e9, held / 1e9, res / 1e9, pred <= fr * ram ? "within" : "over", fr * 100, ram / 1e9);
         static int said;
         if (!said++) atexit(ov_peak_say);
         ov_pred = fmax(ov_pred, pred);
