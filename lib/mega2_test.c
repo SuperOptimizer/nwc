@@ -162,7 +162,7 @@ NWC_TEST_F(mega2_slab, NWC_T_QUICK | NWC_T_PLAIN);
    clamped; the 8 slabs' concat at full resolution and NWC_STAGE_PART's concats of channel blocks, their arms gathered
    (NWC_QST_V32_GATHER) - under the S1 student's "train:* 88484", one AdamW step: the loss and every updated parameter */
 #include <unistd.h>
-extern int nwc_v32cat_n, nwc_v32gather_n;
+extern int nwc_v32cat_n, nwc_v32gather_n, nwc_v32hoist_n;
 static int test_mega2_v32cat(void)
 {
     if (nwc_backend_default() != BK_GPU || !nwc_gpu_has(GPU_MXMMA)) return printf("  skipped: no GPU with the block-scaled mma\n"), NWC_SKIP;
@@ -180,7 +180,7 @@ static int test_mega2_v32cat(void)
     if (fd < 0 || write(fd, "train:* 88484\n", 14) != 14) return printf("  FAIL: temp file\n"), 1;
     close(fd);
     int64_t np = 0;
-    int ncat[3] = {0}, ngat[3] = {0};
+    int ncat[3] = {0}, ngat[3] = {0}, nhst[3] = {0};
     for (int m = 0; m < 3; m++) {   /* (m 0: the tile writers; 1: v32, gathered; 2: those quantizing before encoding, nwc_q8_requant) */
         setenv("MEGA2_SLAB", "4", 1), setenv("MEGA2_WIDTHS", "32,32,64,96,128,384", 1), setenv("MEGA2_CSCALE", "1", 1);
         setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1), setenv("NWC_STAGE_PART", "1", 1);   /* (the student's staged parts: its
@@ -189,7 +189,7 @@ static int test_mega2_v32cat(void)
         nwc_q8_requant = m == 2;
         nwc_jit_reset();
         nwc_set_backend(BK_GPU);
-        const int n0 = nwc_v32cat_n, g0 = nwc_v32gather_n;
+        const int n0 = nwc_v32cat_n, g0 = nwc_v32gather_n, h0 = nwc_v32hoist_n;
         nt_mega2_cfg c;
         nt_mega2_defaults(&c);
         static m2ps s;
@@ -213,7 +213,7 @@ static int test_mega2_v32cat(void)
         for (int i = 0; i < s.n; i++) nt_read(s.p[i], w[m] + off), off += nt_numel(s.p[i]);
         nt_opt_free(&o);
         nt_free_all();
-        ncat[m] = nwc_v32cat_n - n0, ngat[m] = nwc_v32gather_n - g0;
+        ncat[m] = nwc_v32cat_n - n0, ngat[m] = nwc_v32gather_n - g0, nhst[m] = nwc_v32hoist_n - h0;
         unsetenv("MEGA2_SLAB"), unsetenv("MEGA2_WIDTHS"), unsetenv("MEGA2_CSCALE"), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_QST_V32"), unsetenv("NWC_STAGE_PART");
     }
     nwc_q8_requant = 0;
@@ -223,9 +223,9 @@ static int test_mega2_v32cat(void)
     nwc_jit_reset();
     int64_t nw = 0, nq = 0;
     for (int64_t i = 0; i < np; i++) nw += memcmp(&w[0][i], &w[1][i], sizeof(float)) != 0, nq += memcmp(&w[2][i], &w[1][i], sizeof(float)) != 0;
-    const int bad = memcmp(&l[0], &l[1], sizeof(float)) || memcmp(&l[2], &l[1], sizeof(float)) || nw || nq || !ncat[1] || !ngat[1];
-    printf("  v32 writers with an operand read under a select: %d, a slab concat's arms gathered: %d; against the tile writers': loss %.9g / %.9g, "
-           "updated parameters differing %lld of %lld; against quantize-then-encode: loss %.9g, %lld differing%s\n", ncat[1], ngat[1], l[0], l[1],
+    const int bad = memcmp(&l[0], &l[1], sizeof(float)) || memcmp(&l[2], &l[1], sizeof(float)) || nw || nq || !ncat[1] || !ngat[1] || !nhst[1];
+    printf("  v32 writers with an operand read under a select: %d, a slab concat's arms gathered: %d, per-channel operands read once: %d; against the tile writers': loss %.9g / %.9g, "
+           "updated parameters differing %lld of %lld; against quantize-then-encode: loss %.9g, %lld differing%s\n", ncat[1], ngat[1], nhst[1], l[0], l[1],
            (long long)nw, (long long)np, l[2], (long long)nq, bad ? " FAIL" : "");
     for (int m = 0; m < 3; m++) free(w[m]);
     return bad;

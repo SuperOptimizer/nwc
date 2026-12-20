@@ -744,6 +744,121 @@ static int chop_uses(const kern *k, int e, int d);
    read the channel), the first's block clamped when none is. v32_gn: the group's loads (lds), 0 when none */
 enum { WG32 = 32 };
 static _Thread_local int v32_gn, v32_gl[WG32];
+/* ---- the v32 writer's per-channel operands, read once a thread (NWC_QST_V32_HOIST=0: in each channel's code, as before) ----
+   An f32 load whose index reads only the block and the channel (a GroupNorm's per-channel or per-group statistics, a
+   bias): the 32 channels' values in float4 registers, each loaded before the first channel reading it, where at every block
+   the offsets from channel 0's index are the same, channel 0's index is a multiple of 4, and every float4 is in the slot.
+   (The decision is this shape's: a text built from it encodes it, so a kernel sharing the text decided the same.) */
+static int v32_ix_ok(const xpool *p, int e, int depth)   /* (an index nwc_ieval evaluates: constants, variables, integer ops) */
+{
+    if (e < 0 || depth > 64) return 0;
+    const xn *x = &p->x[e];
+    switch (x->k) {
+    case X_CI: case X_VAR: return 1;
+    case X_SEL: return v32_ix_ok(p, x->a, depth + 1) && v32_ix_ok(p, x->b, depth + 1) && v32_ix_ok(p, x->c, depth + 1);
+    case X_BIN:
+        switch (x->op) {
+        case B_ADD: case B_SUB: case B_MUL: case B_DIV: case B_MOD: case B_MAX: case B_MIN: case B_LT: case B_EQ: case B_AND:
+            return v32_ix_ok(p, x->a, depth + 1) && v32_ix_ok(p, x->b, depth + 1);
+        default: return 0;
+        }
+    default: return 0;
+    }
+}
+static int64_t v32_ieval_t(const xpool *p, int e, const int64_t *v)   /* (nwc_ieval with C's division: the two agree or no hoist) */
+{
+    const xn *x = &p->x[e];
+    switch (x->k) {
+    case X_CI: return x->i;
+    case X_VAR: return v[x->a];
+    case X_SEL: return v32_ieval_t(p, x->a, v) ? v32_ieval_t(p, x->b, v) : v32_ieval_t(p, x->c, v);
+    case X_BIN: {
+        const int64_t a = v32_ieval_t(p, x->a, v), b = v32_ieval_t(p, x->b, v);
+        switch (x->op) {
+        case B_ADD: return a + b;
+        case B_SUB: return a - b;
+        case B_MUL: return a * b;
+        case B_DIV: return b ? a / b : 0;
+        case B_MOD: return b ? a % b : 0;
+        case B_MAX: return a > b ? a : b;
+        case B_MIN: return a < b ? a : b;
+        case B_LT: return a < b;
+        case B_EQ: return a == b;
+        case B_AND: return a && b;
+        default: return 0;
+        }
+    }
+    default: return 0;
+    }
+}
+static int v32_path_ch(const kern *k, const char *rch, int tgt, int *sel, int *arm, int *n, int chonly);
+enum { VH = 24 };
+typedef struct {
+    int n, e[VH], off[VH][32], nv[VH];   /* the loads, each channel's offset from channel 0's index, float4s */
+} v32hoist;
+int nwc_v32hoist_n;   /* (writers with per-channel operands read once a thread: mx_test, mega2_test) */
+static void v32_hoist_find(const jprog *p, const kern *k, const int *skip, int nskip, v32hoist *h)
+{
+    h->n = 0;
+    const char *ev = getenv("NWC_QST_V32_HOIST");
+    if (ev && !strcmp(ev, "0")) return;
+    const int r = k->rank;
+    const int64_t nb = k->shape[r - 1];
+    if (r < 1 || nb > 4096) return;
+    char *rch = calloc((size_t)k->p.n + 1, 1);
+    mark_reach(k, k->root, rch);
+    for (int e = 0; e < k->p.n && h->n < VH; e++) {
+        const xn *x = &k->p.x[e];
+        if (!rch[e] || x->k != X_LOAD || p->slot[x->a].dt != NT_F32) continue;
+        int sk = 0;
+        for (int i = 0; i < nskip; i++) sk |= skip[i] == e;
+        if (sk || !v32_ix_ok(&k->p, x->b, 0)) continue;
+        int ok = 1;
+        for (int d = 0; d < r - 1 && ok; d++) ok = !chop_uses(k, x->b, d);
+        /* (a load under a select's arm - a concat's - is read only where the arm is taken: its offsets matter there alone; its
+           index elsewhere, clamped, need only be inside the slot) */
+        int sel = -1, arm = 0, ns = 0;
+        if (!(ok && v32_path_ch(k, rch, e, &sel, &arm, &ns, 1) && ns == 1)) sel = -1;
+        const int64_t ne = p->slot[x->a].numel;
+        int off[32], has[32] = {0}, mo = 0;
+        for (int64_t bk = 0; bk < nb && ok; bk++) {
+            int64_t v[2 * NT_MAXDIM + 4] = {0}, b0 = 0;
+            v[r - 1] = bk;
+            for (int c = 0; c < 32 && ok; c++) {
+                v[r] = c;
+                const int64_t a = nwc_ieval(&k->p, x->b, v);
+                ok = a == v32_ieval_t(&k->p, x->b, v) && a >= 0 && a < ne;
+                if (!c) b0 = a, ok = ok && !(b0 & 3);
+                int live = 1;
+                if (sel >= 0) {
+                    const int64_t cv = nwc_ieval(&k->p, k->p.x[sel].a, v);
+                    ok = ok && cv == v32_ieval_t(&k->p, k->p.x[sel].a, v);
+                    live = !cv == !arm;
+                }
+                const int64_t o = a - b0;
+                if (!live) continue;
+                if (!has[c]) ok = ok && o >= 0 && o < 32, off[c] = (int)o, has[c] = 1, mo = (int)o > mo ? (int)o : mo;
+                else ok = ok && o == off[c];
+            }
+        }
+        for (int c = 0; c < 32; c++)
+            if (!has[c]) off[c] = 0;   /* (never read: any register) */
+        for (int64_t bk = 0; bk < nb && ok; bk++) {   /* (every block's float4s inside the slot, the arm taken or not) */
+            int64_t v[2 * NT_MAXDIM + 4] = {0};
+            v[r - 1] = bk;
+            ok = nwc_ieval(&k->p, x->b, v) + (mo | 3) < ne;
+        }
+        if (!ok) continue;
+        int dup = 0;   /* (the same slot and index text: one) */
+        for (int j = 0; j < h->n && !dup; j++) dup = k->p.x[h->e[j]].a == x->a && k->p.x[h->e[j]].b == x->b;
+        if (dup) continue;
+        h->e[h->n] = e, h->nv[h->n] = mo / 4 + 1;
+        memcpy(h->off[h->n], off, sizeof off);
+        h->n++;
+    }
+    free(rch);
+}
+
 /* (the nodes reached from e, not through node skip) */
 static void v32_reach_skip(const kern *k, int e, int skip, char *u)
 {
@@ -760,7 +875,10 @@ static void v32_reach_skip(const kern *k, int e, int skip, char *u)
 }
 /* a select every path from the root to load tgt goes through, by one arm (not its condition): sel and arm (1 the true arm, 0
    the false), n 1 - the load is read only where that select takes that arm. 0 when there is none (rch: what the root reaches) */
-static int v32_path(const kern *k, const char *rch, int tgt, int *sel, int *arm, int *n)
+static int v32_path_ch(const kern *k, const char *rch, int tgt, int *sel, int *arm, int *n, int chonly);
+static int v32_path(const kern *k, const char *rch, int tgt, int *sel, int *arm, int *n) { return v32_path_ch(k, rch, tgt, sel, arm, n, 0); }
+/* (chonly: a select whose condition reads the block and the channel alone, nwc_ieval's) */
+static int v32_path_ch(const kern *k, const char *rch, int tgt, int *sel, int *arm, int *n, int chonly)
 {
     *n = 0;
     char *u = calloc((size_t)k->p.n + 1, 1);
@@ -768,6 +886,11 @@ static int v32_path(const kern *k, const char *rch, int tgt, int *sel, int *arm,
     for (int s = 0; s < k->p.n && !found; s++) {
         const xn *x = &k->p.x[s];
         if (!rch[s] || x->k != X_SEL) continue;
+        if (chonly) {
+            int cok = v32_ix_ok(&k->p, x->a, 0);
+            for (int d = 0; d < k->rank - 1 && cok; d++) cok = !chop_uses(k, x->a, d);
+            if (!cok) continue;
+        }
         int in[3];
         for (int a = 0; a < 3; a++) {
             memset(u, 0, (size_t)k->p.n + 1);
@@ -781,7 +904,7 @@ static int v32_path(const kern *k, const char *rch, int tgt, int *sel, int *arm,
         sel[0] = s, arm[0] = in[1], *n = 1, found = 1;
     }
     free(u);
-    if (!found && getenv("NWC_QST_V32_WHY")) fprintf(stderr, "v32_path: node %d under no select's arm alone\n", tgt);
+    if (!found && !chonly && getenv("NWC_QST_V32_WHY")) fprintf(stderr, "v32_path: node %d under no select's arm alone\n", tgt);
     return found;
 }
 static int qst_v32(const kern *k, int *lds)
@@ -1065,20 +1188,48 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
                     snprintf(rep[j][c], sizeof rep[j][c], "__uint_as_float(q%d_%d.%c %s)", j, c / 8, "xyzw"[c % 8 / 2], c % 2 ? "& 0xffff0000u" : "<< 16");
             }
         }
+        static _Thread_local v32hoist H;
+        {
+            int skip[WG32 + WV32], nsk = 0;
+            for (int j = 0; j < v32_gn; j++) skip[nsk++] = v32_gl[j];
+            for (int j = 0; j < nv && !v32_gn; j++) skip[nsk++] = vl[j];
+            v32_hoist_find(p, k, skip, nsk, &H);
+        }
+        char (*htok)[160] = malloc(sizeof *htok * VH);
+        unsigned hl[VH] = {0};   /* (the float4s loaded so far, by bit) */
+        for (int j = 0; j < H.n; j++) {
+            const xn *l = &k->p.x[H.e[j]];
+            sb(b, "            int64_t h%d;\n            {\n                const int64_t v%d = 0;\n", j, r);
+            char *t = nwc_cu_sub(k, l->b, 16);
+            sb(b, "%s                h%d = t%d;\n            }\n", t, j, l->b);
+            free(t);
+            nwc_cu_load_text(htok[j], sizeof htok[j], p, l->a, l->b);
+        }
+        if (H.n) nwc_v32hoist_n++;
         sb(b, "            float w[32];\n");
         for (int c = 0; c < 32; c++) {
+            for (int j = 0; j < H.n; j++) {
+                const int u = H.off[j][c] / 4;
+                if (!(hl[j] >> u & 1)) {
+                    hl[j] |= 1u << u;
+                    sb(b, "            const float4 hv%d_%d = __ldg((const float4 *)(b%d + h%d) + %d);\n", j, u, k->p.x[H.e[j]].a, j, u);
+                }
+            }
             sb(b, "            {\n                const int64_t v%d = %d;\n", r, c);
             char *t = nwc_cu_sub(k, k->root, 16);
             for (const char *q = t; *q;) {
                 int hit = 0;
                 for (int j = 0; j < ntok && !hit; j++)
                     if (!strncmp(q, tok[j], strlen(tok[j]))) sb(b, "%s", rep[tri[j]][c]), q += strlen(tok[j]), hit = 1;
+                for (int j = 0; j < H.n && !hit; j++)
+                    if (!strncmp(q, htok[j], strlen(htok[j])) && !isalnum((unsigned char)q[strlen(htok[j])]))
+                        sb(b, "hv%d_%d.%c", j, H.off[j][c] / 4, "xyzw"[H.off[j][c] % 4]), q += strlen(htok[j]), hit = 1;
                 if (!hit) sb(b, "%c", *q++);
             }
             free(t);
             sb(b, "                w[%d] = t%d;\n            }\n", c, k->root);
         }
-        free(tok);
+        free(tok), free(htok);
         sb(b, "            uint32_t am = 0;\n            #pragma unroll\n            for (int c = 0; c < 32; c++) {\n                w[c] = nwc_mx_ftz(w[c]);\n"
               "                am = (nwc_bits(w[c]) & 0x7fffffffu) > am ? nwc_bits(w[c]) & 0x7fffffffu : am;\n            }\n");
         const int o4 = dt == ST_MX4;
