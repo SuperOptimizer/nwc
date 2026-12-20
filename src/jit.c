@@ -801,6 +801,7 @@ static double kern_floor(const kern *k)
     const double fm = k->rbytes / bw, fc = k->rmacs / (mac * mac_of(rate, bf));
     return fm > fc ? fm : fc;
 }
+double nwc_kern_floor(const kern *k) { return kern_floor(k); }
 static int tknob(const char *name, int dflt)
 {
     const char *e = getenv(name);
@@ -3182,6 +3183,13 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
     if (pt) ck(cudaEventRecord(pe[1], stream), "event");
     void *args[512];
     for (int s = 0; s < l->ns; s++) args[s] = &B[l->sl[s]];
+    if (p->nxf && p->xs.xhost && getenv("NWC_HOSTREAD_CHECK")) {   /* (debugging: a kernel bound to the offload room reads the host over PCIe) */
+        const char *h0 = p->xs.xhost, *h1 = h0 + p->xs.xhn;
+        for (int s = 0; s < l->ns; s++) {
+            const char *b = B[l->sl[s]];
+            if (b >= h0 && b < h1) fprintf(stderr, "HOSTREAD kernel %d %s slot s%d (%zu bytes) at room offset %zu\n", i, l->name, l->sl[s], nwc_slot_bytes(&p->slot[l->sl[s]]), (size_t)(b - h0));
+        }
+    }
     const kern *k = &p->k[i];   /* (then its sizes: emit.c lift_on) */
     if (l->ns + k->npv > 512) nwc_fail("launch %s: %d arguments", l->name, l->ns + k->npv);
     unsigned long long srw = 0;
@@ -3504,6 +3512,29 @@ static int graphs_on(void)
     if (on < 0) on = !getenv("NWC_GRAPH") || strcmp(getenv("NWC_GRAPH"), "0");
     return on;
 }
+/* NWC_GRAPH_XFER=1: plans with host transfers captured too - refused under nvrm (mcuda's own driver, no libcuda in the process):
+   its replays computed zeros (mega ft2 loss 0, vast job 1494; /data/isel/m3/nvrm-graph-zeros.md has the repro). Libcuda only */
+static int libcuda_mapped(void)
+{
+    FILE *f = fopen("/proc/self/maps", "r");
+    char ln[512];
+    int got = 0;
+    while (f && !got && fgets(ln, sizeof ln, f)) got = strstr(ln, "libcuda.so") != nullptr;
+    if (f) fclose(f);
+    return got;
+}
+static int graph_xfer(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        on = getenv("NWC_GRAPH_XFER") && strcmp(getenv("NWC_GRAPH_XFER"), "0");
+        if (on && strcmp(getenv("NWC_GRAPH_XFER"), "force") && !libcuda_mapped()) {   /* (force: nvrm too, for its repro) */
+            fprintf(stderr, "nwc: NWC_GRAPH_XFER=1 refused: not under libcuda (nvrm's replays of captured transfer plans computed zeros, vast job 1494); uncaptured\n");
+            on = 0;
+        }
+    }
+    return on;
+}
 
 /* run a step on the GPU and wait for it */
 /* NWC_HOSTTIME: the device time of the replayed graphs (events either side of the launch), summed when each is waited for */
@@ -3598,13 +3629,17 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
     if (jfirst && !p->novq) preload(p);   /* (an overlapped build's: each part as it is made, ov_wait) */
     int reads = 0;
     for (int i = 0; i < p->nroot; i++) reads |= p->root[i].kind == 2;
-    /* (a plan with host transfers is not captured: nvrm replays a captured copy as a copy kernel, not on a copy engine -
-       device to host at 2.3-2.9 GB/s against the engine's 7.1: mega2 NWC_PLAN=offload NWC_VRAM=2000M 8.99 s a step vs 5.47
-       uncaptured; libcuda 5.47 either way) */
-    const int usable = graphs_on() && !prof && !reads && !p->nograph && !p->nxf && p->gruns >= 1;
+    /* (a plan with host transfers, NWC_GRAPH_XFER=1: captured too - nvrm makes a captured copy a copy-engine node of the graph since microc e86f546
+       (before, a copy kernel - device to host at 2.3-2.9 GB/s against the engine's 7.1: mega2 NWC_PLAN=offload NWC_VRAM=2000M 8.99 s
+       a step vs 5.47 uncaptured; libcuda 5.47 either way). Uncaptured, its ~2300 launches a step went one by one: mega ft2 P512 on
+       a 5090 (S2), overlapped offloads 1859-1922 ms a step against 1576 for a recompute plan captured (vast job 1483) - though that
+       loss was the copies' joins (NWC_JOIN_TIME), not the launches (job 1492: graphs off cost a recompute plan nothing there).
+       NWC_GRAPH_XFER=1: captured - opt-in: under nvrm (mcc 4046d51) the replays computed zeros, loss 0 (job 1494)) */
+    const int usable = graphs_on() && !prof && !reads && !p->nograph && (!p->nxf || (graph_xfer() && !nwc_plan_jointime())) && p->gruns >= 1;
     int same = 0;
     if (usable && p->gexec) {
-        same = !memcmp(p->gB, B, (size_t)p->nslot * sizeof *B) && !memcmp(p->gdst, dstp, (size_t)p->nroot * sizeof *dstp);
+        same = !memcmp(p->gB, B, (size_t)p->nslot * sizeof *B) && !memcmp(p->gdst, dstp, (size_t)p->nroot * sizeof *dstp) &&
+               nwc_plan_xhost(p) == p->gxh;
         if (!same && ++p->gcaptures > 3) p->nograph = 1;   /* its buffers keep changing: not worth capturing again */
     }
     if (!(usable && p->gexec && same)) gdt.prev = 0;   /* (not a replay: no gap to the next one) */
@@ -3630,6 +3665,7 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
         cudaGraphDestroy(g);
         if (!p->gB) p->gB = malloc((size_t)p->nslot * sizeof *B), p->gdst = malloc((size_t)p->nroot * sizeof *dstp);
         memcpy(p->gB, B, (size_t)p->nslot * sizeof *B), memcpy(p->gdst, dstp, (size_t)p->nroot * sizeof *dstp);
+        p->gxh = p->nxf ? p->xs.xhost : nullptr;
         ck(cudaGraphLaunch((cudaGraphExec_t)p->gexec, gstream), "graph launch");
     } else {
         enqueue_kernels(p, B);

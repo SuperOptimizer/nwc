@@ -498,6 +498,12 @@ static void apply_m(const pctx *c, sv *v, int s, int mode)
     /* (the recomputes' inputs again: one at the moved upload's own time, a copy at T(u) - 100, sorts before the upload, cmpop) */
     require_res(c, v);
 }
+static int tl_floor(void)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_PLAN_TL") && !strcmp(getenv("NWC_PLAN_TL"), "0"));
+    return on;
+}
 /* its estimated cost: the copies' time the kernels in its gap do not cover, each way, less what the other overlapped copies
    already take of that direction's stream in the gap (a download from the gap's start, an upload ending at its end: the
    full winding net at 192^3 on 16 GB offloaded 26 GB "at +12 ms" without it), and the launches */
@@ -1398,7 +1404,7 @@ static void *mix_run(void *arg)
     dv *D = malloc((size_t)(16 * ns + 4) * sizeof *D);
     int *sc = malloc(((size_t)ns + 1) * sizeof *sc);
     int nre = 0, noff = 0, ncmp = 0, nwin = 0, nit = 0;
-    double extra = 0, ta;
+    double extra = 0, ta, xoff = 0;   /* (xoff: the overlapped offloads' costs as picked) */
     size_t arena;
     nre = noff = ncmp = nwin = 0, extra = 0, ta = now_s();
     memcpy(v, v0, (size_t)ns * sizeof *v);
@@ -1509,6 +1515,7 @@ static void *mix_run(void *arg)
                 }
                 apply_m(c, v, bsl[j], bm[j]);
                 freed += (double)c->bytes[bsl[j]], extra += bc[j];
+                if (bm[j] == PM_OFFA) xoff += bc[j];
                 if (bm[j] == PM_RE) nre++;
                 else if (bm[j] == PM_CMP) ncmp++;
                 else noff++;
@@ -1518,6 +1525,15 @@ static void *mix_run(void *arg)
         arena = packed(c, v);
         target -= (double)arena - peak(c, v, 0, nullptr, E, nullptr);   /* fragmentation: aim lower */
         if (now_s() - ta > 60) break;
+    }
+    /* (the overlapped offloads' cost as the plan has them all: each was priced as it was picked, and later picks share the copy
+       streams in its gap - mega ft2 P512 on a 5090 (S2): 13 offloads priced 0.1 ms in all, 366 ms by the plan they made, 330 ms
+       measured against the plan recomputing (vast job 1483) - so the mixes compare at what their copies will cost) */
+    if (overlap && !(hcap < 0) && tl_floor()) {   /* (NWC_PLAN_TL=0: as picked) */
+        double xo = 0;
+        for (int s = 0; s < ns; s++)
+            if (v[s].mode == PM_OFFA) xo += offa_cost(c, v, s);
+        extra += xo - xoff;
     }
     j->nre = nre, j->noff = noff, j->ncmp = ncmp, j->nwin = nwin, j->nit = nit, j->extra = extra, j->arena = arena;
     free(w), free(E), free(D), free(sc);
@@ -1587,6 +1603,7 @@ void nwc_plan(jprog *p)
     }
     /* uses */
     const double bw = gpu ? 700e9 : 40e9, mac = gpu ? 40e12 : 0.4e12;
+    double kts = 0;   /* (the kernels' estimated time, the old model: p->mem.step_s) */
     for (int i = 0; i < nk; i++) {
         const kern *k = &p->k[i];
         int sl[256];
@@ -1606,7 +1623,13 @@ void nwc_plan(jprog *p)
         if (k->ar) multi[k->out] = 1;   /* (an all-reduced gradient: neither recomputed nor moved) */
         if (k->hm > 1) multi[k->out] = 1;   /* (lower.c hfuse: its members' outputs are among its buffers) */
         c.kt[i] = k->rbytes / bw + k->rmacs / mac + 3e-6;
-        c.kcum[i + 1] = c.kcum[i] + c.kt[i];
+        /* (the copies' timeline: the kernels at their floors on this GPU - a lower bound, so a copy fitted into a gap has at least
+           that long. The fixed 700 GB/s + 40 TMAC/s model ran 3.3x the kernels' real time on a 5090 (3031 ms estimated against
+           ~900): uploads went 15 kernels (~1 ms) before their readers, which waited ~28 ms for 606 MB each, mega ft2 P512 (S2)
+           1859-1922 ms a step overlapped against 1576 recomputing (vast jobs 1483, 1496). NWC_PLAN_TL=0: the old model) */
+        const double fl = gpu && tl_floor() ? nwc_kern_floor(k) : 0;
+        c.kcum[i + 1] = c.kcum[i] + (fl > 0 ? fl + 2e-6 : c.kt[i]);
+        kts += c.kt[i];
     }
     /* (a direct conv's packed weights, int32 words of bf16 / e4m3 / e2m1, are data, not indices: they share the arena by
        live range. Pinned whole-step they were 1.8 of plan_budget's 3.4 MB arena under NWC_GEMM=bf16, a 1.8 MB live peak) */
@@ -1862,6 +1885,13 @@ replan:;
                    "+%.1f ms estimated", budget / 1e6, autob ? "the device's free memory" : "NWC_VRAM", nwc_persist_bytes() / 1e6, live / 1e6, nre, noff,
                    0.0, ncmp, extra * 1e3);
     }
+    if (getenv("NWC_PLAN_VERBOSE") && !strcmp(getenv("NWC_PLAN_VERBOSE"), "4")) {   /* (4: the offloads, their gaps and copies in the plan's time) */
+        fprintf(stderr, "nwc plan: offloads: step estimated %.1f ms, bw %.1f GB/s\n", c.kcum[nk] * 1e3, c.bw_pcie / 1e9);
+        for (int s = 0; s < ns; s++)
+            if (v[s].mode == PM_OFFA || v[s].mode == PM_OFF)
+                fprintf(stderr, "nwc plan:   s%d %.1f MB mode %d lastb %d cut %d gap %.1f..%.1f ms (%.1f) dur %.1f cost %.2f\n", s, c.bytes[s] / 1e6, v[s].mode, v[s].lastb, v[s].cut,
+                        c.kcum[v[s].lastb + 1] * 1e3, c.kcum[v[s].cut] * 1e3, (c.kcum[v[s].cut] - c.kcum[v[s].lastb + 1]) * 1e3, c.bytes[s] / c.bw_pcie * 1e3, offa_cost(&c, v, s) * 1e3);
+    }
     if (nre + noff + ncmp) rewrite(&c, v);
     else {
         item *it = calloc((size_t)ns + 1, sizeof *it);
@@ -1880,7 +1910,7 @@ replan:;
     }
     p->mem = (nt_mem_info){.budget = budget, .naive = (int64_t)naive, .live = (int64_t)live, .arena = (int64_t)p->arena_bytes,
                            .params = nwc_persist_bytes(), .host = (int64_t)p->host_bytes, .recompute = nre, .offload = noff, .compress = ncmp, .extra_s = extra,
-                           .kernels = p->nk, .step_s = c.kcum[nk]};
+                           .kernels = p->nk, .step_s = kts};
     last = p->mem;
     if (budget && (double)p->arena_bytes > target0) {   /* (no plan found within the budget: say why, once a program) */
         fprintf(stderr, "nwc plan: the step does not fit the %s budget of %.1f MB: parameters and optimiser state %.1f MB, live peak %.1f MB, "
@@ -1970,6 +2000,62 @@ static void late_run(jprog *p, int i, void **B, jxstate *X)
     for (int j = 0; j < p->nxf; j++)
         if (late_pend[j] && (p->xf[j].join <= i || i >= p->nk)) late_do(p, j, B, X);
 }
+/* NWC_JOIN_TIME=1 (measuring; uncaptured): the compute stream's time at each overlapped transfer's join - an event either side
+   of the wait, so a copy not done by its join shows as that join's stall - summed per transfer, printed at exit (the largest
+   first, with each one's bytes and direction). A profile charges such a stall to the kernel after the join. Libcuda only: under
+   nvrm a stream's wait holds its next kernel, not the event after it, so the joins read ~0 there (vast job 1496) */
+typedef struct { const jprog *p; int j; cudaEvent_t a, b; int pend; double sum; long n; jxfer x; int nk; } jtent;   /* (x, nk: copies - the program may be gone at exit) */
+static jtent *jt;
+static int njt, cjt;
+static pthread_mutex_t jt_mu = PTHREAD_MUTEX_INITIALIZER;
+int nwc_plan_jointime(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("NWC_JOIN_TIME") && strcmp(getenv("NWC_JOIN_TIME"), "0");
+    return on;
+}
+static void jt_take(jtent *e)
+{
+    if (!e->pend) return;
+    float ms = 0;
+    cudaEventSynchronize(e->b);
+    if (!cudaEventElapsedTime(&ms, e->a, e->b)) e->sum += ms, e->n++;
+    e->pend = 0;
+}
+static int jt_cmp(const void *x, const void *y)
+{
+    const jtent *a = x, *b = y;
+    return (a->sum < b->sum) - (a->sum > b->sum);
+}
+static void jt_say(void)
+{
+    double tot = 0;
+    long n = 0;
+    for (int i = 0; i < njt; i++) jt_take(&jt[i]), tot += jt[i].sum, n += jt[i].n;
+    qsort(jt, (size_t)njt, sizeof *jt, jt_cmp);
+    fprintf(stderr, "nwc join time: %.1f ms waiting at %ld overlapped-transfer joins (NWC_JOIN_TIME)\n", tot, n);
+    for (int i = 0; i < njt && i < 30 && jt[i].sum > 0; i++) {
+        const jxfer *x = &jt[i].x;
+        fprintf(stderr, "  %9.1f ms %5ld joins  %s %8.1f MB s%d (issued before kernel %d, joined before %d of %d)\n", jt[i].sum, jt[i].n, x->dir ? "up  " : "down",
+                x->bytes / 1e6, x->slot, x->at, x->join, jt[i].nk);
+    }
+}
+static jtent *jt_get(const jprog *p, int j)
+{
+    pthread_mutex_lock(&jt_mu);
+    jtent *e = nullptr;
+    for (int i = 0; i < njt && !e; i++)
+        if (jt[i].p == p && jt[i].j == j) e = &jt[i];
+    if (!e) {
+        if (njt == cjt) cjt = cjt ? 2 * cjt : 256, jt = realloc(jt, (size_t)cjt * sizeof *jt);
+        e = &jt[njt++];
+        *e = (jtent){.p = p, .j = j, .x = p->xf[j], .nk = p->nk};
+        cudaEventCreate(&e->a), cudaEventCreate(&e->b);
+        if (njt == 1) atexit(jt_say);
+    }
+    pthread_mutex_unlock(&jt_mu);
+    return e;
+}
 void nwc_plan_xfer(jprog *p, int i, void **B, void *stream) { nwc_plan_xfer_on(p, i, B, stream, &p->xs); }
 void nwc_plan_xfer_on(jprog *p, int i, void **B, void *stream, jxstate *X)
 {
@@ -1993,8 +2079,11 @@ void nwc_plan_xfer_on(jprog *p, int i, void **B, void *stream, jxstate *X)
         if (!(p->backend == BK_GPU && stream && X->xev)) continue;
         for (int j = 0; j < p->nxf; j++)
             if ((j >= i0 && j < i1) == pass && p->xf[j].join >= 0 && (p->xf[j].join == i || (i == p->nk && p->xf[j].join > i) || (pass && dbg_sync))) {
+                jtent *te = nwc_plan_jointime() ? jt_get(p, j) : nullptr;   /* (NWC_JOIN_TIME: the wait timed) */
+                if (te) jt_take(te), cudaEventRecord(te->a, (cudaStream_t)stream);
                 const cudaError_t e = cudaStreamWaitEvent((cudaStream_t)stream, (cudaEvent_t)X->xev[2 * j + 1], 0);
                 if (e) nwc_fail("plan: transfer join: %s", cudaGetErrorString(e));
+                if (te) cudaEventRecord(te->b, (cudaStream_t)stream), te->pend = 1;
             }
     }
 }
@@ -2096,15 +2185,28 @@ static void *pin_room_get(size_t n, size_t *got)
     pthread_mutex_unlock(&pin_mu);
     return h;
 }
-static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X)
+/* the shared room as p's transfers' host memory: fetched each time, it may have grown */
+static void xhost_fetch(jprog *p)
 {
-    const int ov = p->backend == BK_GPU && stream;
-    if (i >= p->nk || p->xfi[i] >= p->xfi[i + 1]) return;
-    if (p->backend == BK_GPU && X == &p->xs && pin_share() && (!X->xhost || X->xreg == -1)) {   /* (the shared room: fetched each time, it may have grown) */
+    jxstate *X = &p->xs;
+    if (p->backend == BK_GPU && pin_share() && (!X->xhost || X->xreg == -1)) {
         X->xhost = pin_room_get(p->host_bytes ? p->host_bytes : 1, &X->xhn);
         X->xreg = -1;
         if (!X->xhost) X->xreg = 0;
     }
+}
+/* (a captured run's transfers name the room's address: its replay is the same run only while the room is where it was) */
+void *nwc_plan_xhost(jprog *p)
+{
+    if (!p->nxf) return nullptr;
+    xhost_fetch(p);
+    return p->xs.xhost;
+}
+static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X)
+{
+    const int ov = p->backend == BK_GPU && stream;
+    if (i >= p->nk || p->xfi[i] >= p->xfi[i + 1]) return;
+    if (X == &p->xs) xhost_fetch(p);
     if (!X->xhost) {
         if (p->backend == BK_GPU) {
             X->xhn = p->host_bytes ? p->host_bytes : 1;
