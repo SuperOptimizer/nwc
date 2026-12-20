@@ -92,6 +92,24 @@ static void ssr_tri(const float *x, int64_t c, int R, float *y)
                 y[(a * n + b) * n + d] = (float)v;
             }
 }
+/* the k-th smallest of a[0..n) (a reordered; Hoare quickselect): the value sorting would put at index k */
+static double sr_kth(double *a, int64_t n, int64_t k)
+{
+    int64_t lo = 0, hi = n - 1;
+    while (lo < hi) {
+        const double pv = a[lo + (hi - lo) / 2];
+        int64_t i = lo, j = hi;
+        while (i <= j) {
+            while (a[i] < pv) i++;
+            while (a[j] > pv) j--;
+            if (i <= j) { const double t = a[i]; a[i] = a[j], a[j] = t, i++, j--; }
+        }
+        if (k <= j) hi = j;
+        else if (k >= i) lo = i;
+        else return a[k];
+    }
+    return a[k];
+}
 /* PSNR (u8 units: the target's std sh) of p against t (both z-scored; p matched to t's foreground mean and std first) over the
    foreground m inside a border bd; e: on the edge voxels (the top 20% of t's gradient magnitude) */
 static void ssr_psnr(const float *p, const float *t, const float *m, int64_t n, int64_t bd, double sh, double *all, double *e)
@@ -113,8 +131,7 @@ static void ssr_psnr(const float *p, const float *t, const float *m, int64_t n, 
             }
     gs = malloc(sizeof *gs * (size_t)(ng ? ng : 1));
     memcpy(gs, g, sizeof *g * (size_t)ng);
-    qsort(gs, (size_t)ng, sizeof *gs, cmpd);
-    const double thr = ng ? gs[(int64_t)(0.8 * (double)(ng - 1))] : 0;
+    const double thr = ng ? sr_kth(gs, ng, (int64_t)(0.8 * (double)(ng - 1))) : 0;
     double se = 0, see = 0;
     int64_t j = 0, ne = 0;
     for (int64_t a = bd; a < n - bd; a++)
@@ -190,8 +207,7 @@ static void sr_score(const float *p, const float *tm, const float *mm, int64_t n
             }
     double *gs = malloc(sizeof *gs * (size_t)(ng ? ng : 1));
     memcpy(gs, g, sizeof *g * (size_t)ng);
-    qsort(gs, (size_t)ng, sizeof *gs, cmpd);
-    const double thr = ng ? gs[(int64_t)(0.8 * (double)(ng - 1))] : 0, f = tsd / ps;
+    const double thr = ng ? sr_kth(gs, ng, (int64_t)(0.8 * (double)(ng - 1))) : 0, f = tsd / ps;
     double gp = 0, gt = 0;
     int64_t j = 0;
     for (int64_t a = bd; a < n - bd; a++)
