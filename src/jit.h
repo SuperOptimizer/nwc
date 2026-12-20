@@ -364,6 +364,7 @@ int nwc_gemm_pre(const kern *);                                   /* <name>_p be
 void nwc_gemm_pre_grid(const kern *, unsigned grid[3], unsigned block[3]);
 int nwc_conv_fin(const kern *);   /* its statistics finished by a kernel of their own after it, k<i>_f (glaunch fname) */
 int64_t nwc_conv_wgq_bytes(const kern *);
+int nwc_conv_wgq_check(const kern *, const uint8_t *, int64_t[5]);
 int nwc_wgq_xdirect(const jprog *, const kern *);   /* the wgq prep k's x: read by its CONV directly (kern wxd) */   /* the mxf4 weight gradient's CONVW: its rounded operands' bytes */
 int nwc_sms(void);   /* the device's SMs (conv_cu.c) */
 int64_t nwc_gemm_tiles(const kern *, const gcfg *);   /* a GEMM's output tiles under a schedule (emit.c) */
