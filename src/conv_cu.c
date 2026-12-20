@@ -23,6 +23,13 @@ typedef struct { char *s; size_t n, cap; } sbuf;
 /* the fp8 stores without stochastic rounding encode y itself: enc(q_e4m3(y)) = enc(dec(enc(y))) = enc(y), for every float
    (mx_test.c mx_codec; all 2^32 under NWC_ENCCHK_ALL=1). nwc_q8_requant (mx_test's byte check): the quantize first, as before */
 int nwc_q8_requant;
+/* (an e2m1 store's quantize kept too, as before: NWC_Q4_REQUANT=1 - an A/B of encoding once) */
+int nwc_q4_requant(void)
+{
+    static int e = -1;
+    if (e < 0) e = getenv("NWC_Q4_REQUANT") && atoi(getenv("NWC_Q4_REQUANT"));
+    return nwc_q8_requant || e;
+}
 #define Q8A (nwc_q8_requant ? "nwc_q_e4m3(" : "(")
 #define Q8B (nwc_q8_requant ? ", 0.0f, 0)" : ")")
 
@@ -1870,7 +1877,7 @@ static void fwd_store_qx(sbuf *b, const jprog *p, const kern *k, const dplan *c)
             sb(b, "            uint32_t u%d = 0u;\n", wd);
             for (int i = per * wd; i < per * wd + per; i++) {
                 if (seed) sb(b, "            { const float g = nwc_q_%s(w%d * qm, nwc_sr_u(%s, qi + %lldull), 1);", qf, i, nwc_srseed(seed), (long long)i * F);
-                else if (!f4 && !nwc_q8_requant) sb(b, "            { const float g = w%d * qm;", i); /* (only encoded: enc(q(y)) = enc(y), mx_test.c mx_codec) */
+                else if (f4 ? !nwc_q4_requant() : !nwc_q8_requant) sb(b, "            { const float g = w%d * qm;", i); /* (only encoded: enc(q(y)) = enc(y), mx_test.c mx_codec) */
                 else sb(b, "            { const float g = nwc_q_%s(w%d * qm, 0.0f, 0);", qf, i);
                 sb(b, " u%d |= (uint32_t)%s(g) << %d; }\n", wd, f4 ? "nwc_e2m1" : "nwc_enc_e4m3", f4 ? 4 * (i - per * wd) : 8 * (i - per * wd));
             }

@@ -700,16 +700,16 @@ static int q8_case(int N, int Ci, int C1, int C2, int D, int gn, int st, int bia
         const double sc = t == 0 ? 2 : t == 3 ? 1e-3 : 1 / sqrt(27.0 * (t == 1 ? Ci : C1));
         for (int64_t i = 0; i < nin[t]; i++) h = nwc_hash(h, (uint64_t)i), in[t][i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * sc);
     }
-    setenv("NWC_ACT", "fp8", 1);
     int bad = 0;
-    for (int g = 0; g < 2; g++) {
-        setenv("NWC_GEMM", g ? "bf16" : "f32", 1);
+    for (int g = 0; g < 4; g++) {   /* (fp8, then mx4: its writers' e2m1 codes too) */
+        setenv("NWC_ACT", g < 2 ? "fp8" : "mx4", 1);
+        setenv("NWC_GEMM", g % 2 ? "bf16" : "f32", 1);
         for (int r = 0; r < 2; r++) nwc_q8_requant = r, net(BK_GPU, N, Ci, C1, C2, D, in, o[r]);
         nwc_q8_requant = 0;
         int64_t nd = 0;
         for (int64_t i = 0; i < tot; i++) nd += memcmp(&o[0][i], &o[1][i], sizeof(float)) != 0;
-        printf("  fp8%s%s%s %d->%d->%d %s gemm: %lld of %lld differ%s\n", gn ? " gn" : "", st ? " s2" : "", bias ? " b" : "", Ci, C1, C2,
-               g ? "bf16" : "f32", (long long)nd, (long long)tot, nd ? " FAIL" : "");
+        printf("  %s%s%s%s %d->%d->%d %s gemm: %lld of %lld differ%s\n", g < 2 ? "fp8" : "mx4", gn ? " gn" : "", st ? " s2" : "", bias ? " b" : "", Ci, C1, C2,
+               g % 2 ? "bf16" : "f32", (long long)nd, (long long)tot, nd ? " FAIL" : "");
         bad |= nd != 0;
     }
     unsetenv("NWC_ACT"), unsetenv("NWC_GEMM");

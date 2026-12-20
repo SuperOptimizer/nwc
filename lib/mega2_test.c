@@ -159,7 +159,8 @@ NWC_TEST_F(mega2_slab, NWC_T_QUICK | NWC_T_PLAIN);
 /* emit.c qst_v32 on writers with an operand read under a select on the position (NWC_QST_V32_CAT: not checked where it is not
    read, its vector from a clamped block) against the tile writers (NWC_QST_V32=0), bit for bit: mega2 as the example trains it
    (widths 32 32 64 96 128 384, CSCALE) at P32 with MEGA2_SLAB=4 - its slabs' zero-padded planes, the plane past an operand's end
-   clamped; the 8 slabs' concat at full resolution, its arms gathered (NWC_QST_V32_GATHER) - under the S1 student's "train:* 88484", one AdamW step: the loss and every updated parameter */
+   clamped; the 8 slabs' concat at full resolution and NWC_STAGE_PART's concats of channel blocks, their arms gathered
+   (NWC_QST_V32_GATHER) - under the S1 student's "train:* 88484", one AdamW step: the loss and every updated parameter */
 #include <unistd.h>
 extern int nwc_v32cat_n, nwc_v32gather_n;
 static int test_mega2_v32cat(void)
@@ -182,7 +183,8 @@ static int test_mega2_v32cat(void)
     int ncat[2] = {0}, ngat[2] = {0};
     for (int m = 0; m < 2; m++) {
         setenv("MEGA2_SLAB", "4", 1), setenv("MEGA2_WIDTHS", "32,32,64,96,128,384", 1), setenv("MEGA2_CSCALE", "1", 1);
-        setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1);
+        setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1), setenv("NWC_STAGE_PART", "1", 1);   /* (the student's staged parts: its
+                                                                                                         concats of channel blocks gathered) */
         if (!m) setenv("NWC_QST_V32", "0", 1);
         nwc_jit_reset();
         nwc_set_backend(BK_GPU);
@@ -211,7 +213,7 @@ static int test_mega2_v32cat(void)
         nt_opt_free(&o);
         nt_free_all();
         ncat[m] = nwc_v32cat_n - n0, ngat[m] = nwc_v32gather_n - g0;
-        unsetenv("MEGA2_SLAB"), unsetenv("MEGA2_WIDTHS"), unsetenv("MEGA2_CSCALE"), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_QST_V32");
+        unsetenv("MEGA2_SLAB"), unsetenv("MEGA2_WIDTHS"), unsetenv("MEGA2_CSCALE"), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_QST_V32"), unsetenv("NWC_STAGE_PART");
     }
     unlink(sf);
     if (*go) setenv("NWC_GRAPHOPT", go, 1);
