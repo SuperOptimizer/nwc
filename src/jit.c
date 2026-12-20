@@ -3332,9 +3332,10 @@ static void enqueue_kernels(jprog *p, void **B)
         if (p->novq) ov_wait(p, i);
         if (nancheck() && i) {   /* (a strided conv's data gradient: its phases write one output, checked after the last) */
             const kern *k = &p->k[i - 1];
+            const int wo = k->wpart && k->kind == K_CONV ? k->wpart - 1 : k->out;   /* (a conv with partials writes them, not its out: lower.c conv_partials) */
             int later = 0;
-            for (int j = i; j < p->nk && !later; j++) later = p->k[j].out == k->out;
-            if (!later || !strcmp(getenv("NWC_NANCHECK"), "3")) nancheck_slot(p, i - 1, B, k->out, "out");   /* (3: each writer's, a later one adding) */
+            for (int j = i; j < p->nk && !later; j++) later = (p->k[j].wpart && p->k[j].kind == K_CONV ? p->k[j].wpart - 1 : p->k[j].out) == wo;
+            if (!later || !strcmp(getenv("NWC_NANCHECK"), "3")) nancheck_slot(p, i - 1, B, wo, "out");   /* (3: each writer's, a later one adding) */
             for (int j = 0; j < k->nxo; j++) nancheck_slot(p, i - 1, B, k->xo[j], "xo");
             for (int j = 0; j < k->nst; j++) nancheck_slot(p, i - 1, B, k->sts[j], "stats");
         }

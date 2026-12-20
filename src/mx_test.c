@@ -485,7 +485,7 @@ static int test_wg_mx(void)
             bad |= wg_case(fmt, zc & 1, 1, 32, 32, 20, 8, 64, zc == 2 ? 2 : 0, 2);
         }
         unsetenv("NWC_TEST_ZCAP");
-        setenv("NWC_TEST_RSCALE", "1e-36", 1);   /* (g tiny: mega2 P1024's per-voxel loss gradient ~1/P^3, blocks near and under f32's normal range) */
+        setenv("NWC_TEST_RSCALE", "1e-20", 1);   /* (g tiny: mega2 P1024's per-voxel loss gradient ~1/P^3; not subnormal - the GPU flushes those, the emulation not) */
         bad |= wg_case(fmt, 0, 1, 32, 32, 20, 8, 64, 0, 2);
         bad |= wg_case(fmt, 0, 1, 32, 32, 6, 5, 40, 0, 0);
         unsetenv("NWC_TEST_RSCALE");
