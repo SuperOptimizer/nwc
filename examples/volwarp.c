@@ -21,6 +21,10 @@
                     0 = none (128 = volume preserved)
          OUT/thick: the local sheet gap |X_{k+1} - X_k| / DZ * 64 (1..255; 64 = the ideal spacing), 0 = none
        --z A B: only output slices A .. B - 1 (multiples of 128 for A), for splitting a run.
+     build/examples/volwarp map ZARR MAPDIR OUT [--q Q] [--threads N] [--z A B]: any deformation given as a coarse map:
+       MAPDIR/map.txt "D H W STEP", MAPDIR/src.f32 float32 [D][H][W][4]: each node's source x y z (scan voxels; NaN: none) and an
+       aux value in 0..1 (NaN: 0); output [(D-1) STEP + 1][(H-1) STEP + 1][(W-1) STEP + 1], the map trilinear; OUT/ct, flags (1
+       data, 64 det < 0), detj (as render), thick = 1 + 254 aux (e.g. a confidence). The spiral target of a whole scroll.
      build/examples/volwarp slice ARRAY z|y|x I OUT.pgm [--down F]: one plane of a u8 zarr as a PGM (block-averaged by F).
      build/examples/volwarp planes CTARRAY DZ M K STRIDE OUT.f32: per sheet, where its papyrus (the CT maximum within +-DZ/2 of
        plane M + k DZ) lands, minus that plane, on a STRIDE grid of columns (a flatness check). [gap]: instead the gaps between
@@ -41,7 +45,9 @@
 #define CZ 128
 typedef struct { float x, y, z; } v3;
 static int K, H, W, STEP, M = 6, BLEND = 0;
-static float SEAM = 0.25f;   /* half width (in gaps) of the mid-gap blend between the two sheets' rays */
+static float SEAM = 0.25f;
+static float *MAP;   /* map mode: [MD][MH][MW][4] source x y z and an aux value per node (NaN: none) */
+static int64_t MD, MH, MW, MSTEP;   /* half width (in gaps) of the mid-gap blend between the two sheets' rays */
 static float DZ = 12.0f, Q = 1.0f;
 static float *POS, *NRM, *GF, *GB;   /* GF / GB: per pixel distance along +normal to sheet k + 1 / along -normal to k - 1 (NaN: none) */
 static int64_t OZ, OY, OX, ZA, ZB;
@@ -124,6 +130,48 @@ static float det3(v3 a, v3 b, v3 c)   /* columns a b c */
     return a.x * (b.y * c.z - b.z * c.y) - b.x * (a.y * c.z - a.z * c.y) + c.x * (a.y * b.z - a.z * b.y);
 }
 
+/* map mode: the chunk's source points by trilinear interpolation of the coarse map, |det J| from its analytic derivatives;
+   aux (the 4th channel, 0..1) into the thick array as 1 + 254 aux */
+static int64_t map_fill(int64_t cz, int64_t cy, int64_t cx, float *pt, uint8_t *fl, uint8_t *dj, uint8_t *th)
+{
+    int64_t n = 0;
+    for (int64_t s = 0; s < CZ; s++)
+        for (int64_t r = 0; r < CZ; r++)
+            for (int64_t c = 0; c < CZ; c++) {
+                const int64_t z = cz + s, y = cy + r, x = cx + c;
+                if (z >= OZ || y >= OY || x >= OX) continue;
+                const float gz = (float)z / (float)MSTEP, gy = (float)y / (float)MSTEP, gx = (float)x / (float)MSTEP;
+                int64_t i = (int64_t)gz, j = (int64_t)gy, k = (int64_t)gx;
+                if (i > MD - 2) i = MD - 2;
+                if (j > MH - 2) j = MH - 2;
+                if (k > MW - 2) k = MW - 2;
+                const float a = gz - (float)i, b = gy - (float)j, e = gx - (float)k;
+                float v[4] = {0, 0, 0, 0}, dz[3] = {0, 0, 0}, dy[3] = {0, 0, 0}, dx[3] = {0, 0, 0};
+                int bad = 0;
+                for (int q = 0; q < 8 && !bad; q++) {
+                    const int qa = q >> 2, qb = (q >> 1) & 1, qe = q & 1;
+                    const float *m = MAP + (((size_t)(i + qa) * MH + (size_t)(j + qb)) * MW + (size_t)(k + qe)) * 4;
+                    if (m[0] != m[0]) { bad = 1; break; }
+                    const float wa = qa ? a : 1 - a, wb = qb ? b : 1 - b, we = qe ? e : 1 - e;
+                    for (int d = 0; d < 4; d++) v[d] += wa * wb * we * (d < 3 || m[3] == m[3] ? m[d] : 0);
+                    for (int d = 0; d < 3; d++) {
+                        dz[d] += (qa ? 1.0f : -1.0f) * wb * we * m[d] / (float)MSTEP;
+                        dy[d] += wa * (qb ? 1.0f : -1.0f) * we * m[d] / (float)MSTEP;
+                        dx[d] += wa * wb * (qe ? 1.0f : -1.0f) * m[d] / (float)MSTEP;
+                    }
+                }
+                if (bad) continue;
+                const size_t o = ((size_t)s * CZ + r) * CZ + c;
+                pt[o * 3] = v[0], pt[o * 3 + 1] = v[1], pt[o * 3 + 2] = v[2];
+                const float dt = det3((v3){dz[2], dz[1], dz[0]}, (v3){dy[2], dy[1], dy[0]}, (v3){dx[2], dx[1], dx[0]});   /* z y x order: identity +1 */
+                dj[o] = dt == 0 ? 1 : (uint8_t)fminf(255, fmaxf(2, 128 + 64 * log2f(fabsf(dt)) + 0.5f));
+                fl[o] = 1 | (dt < 0 ? 64 : 0);
+                th[o] = (uint8_t)(1 + 254 * fminf(1, fmaxf(0, v[3])));
+                n++;
+            }
+    return n;
+}
+
 static void *worker(void *arg)
 {
     (void)arg;
@@ -138,6 +186,7 @@ static void *worker(void *arg)
         memset(ct, 0, cn), memset(fl, 0, cn), memset(dj, 0, cn), memset(th, 0, cn);
         for (size_t i = 0; i < cn * 3; i++) pt[i] = NAN;
         int64_t ndata = 0, nfold = 0;
+        if (MAP) { ndata = map_fill(cz, cy, cx, pt, fl, dj, th); goto sample; }
         /* the sheets this chunk's slices touch */
         const int k0 = (int)floorf(((float)cz - (float)M) / DZ) - 1, k1 = (int)floorf(((float)(cz + CZ) - (float)M) / DZ) + 2;
         for (int64_t r = 0; r < CZ; r++)
@@ -228,7 +277,7 @@ static void *worker(void *arg)
                     ndata++;
                 }
             }
-        /* CT: z sub-slabs whose source box fits the crop buffer */
+    sample:   /* CT: z sub-slabs whose source box fits the crop buffer */
         for (int64_t s0 = 0; s0 < CZ;) {
             int64_t sn = CZ - s0;
             for (;;) {
@@ -272,7 +321,8 @@ static void *worker(void *arg)
             }
             for (size_t o = 0; o < cn; o++) nfold += (fl[o] & 64) != 0;
         }
-        NDATA += ndata, NFOLD += nfold;
+        NDATA += ndata;
+        NFOLD += nfold;
         const int64_t dn = ++DONE;
         if (dn % 200 == 0) fprintf(stderr, "volwarp: %lld / %lld chunks\n", (long long)dn, (long long)NCH);
     }
@@ -388,8 +438,10 @@ int main(int argc, char **argv)
 {
     if (argc >= 8 && !strcmp(argv[1], "planes")) return planes(argc, argv);
     if (argc >= 6 && !strcmp(argv[1], "slice")) return slice(argc, argv);
-    if (argc < 5 || strcmp(argv[1], "render")) {
+    const int mapm = argc >= 5 && !strcmp(argv[1], "map");
+    if (argc < 5 || (strcmp(argv[1], "render") && !mapm)) {
         fprintf(stderr, "usage: volwarp render ZARR STACK OUT [--dz DZ] [--margin M] [--q Q] [--threads N] [--z A B] [--blend] [--seam S]\n"
+                        "       volwarp map ZARR MAPDIR OUT [--q Q] [--threads N] [--z A B]\n"
                         "       volwarp slice ARRAY z|y|x I OUT.pgm [--down F]\n"
                         "       volwarp planes CTARRAY DZ M K STRIDE OUT.f32 [gap]\n");
         return 1;
@@ -409,6 +461,15 @@ int main(int argc, char **argv)
         else { fprintf(stderr, "volwarp: unknown argument %s\n", argv[i]); return 1; }
     }
     char p[1200];
+    if (mapm) {
+        snprintf(p, sizeof p, "%s/map.txt", stack);
+        FILE *f = fopen(p, "r");
+        long long d_, h_, w_, s_;
+        if (!f || fscanf(f, "%lld %lld %lld %lld", &d_, &h_, &w_, &s_) != 4) { fprintf(stderr, "volwarp: cannot read %s\n", p); return 1; }
+        fclose(f);
+        MD = d_, MH = h_, MW = w_, MSTEP = s_;
+        MAP = loadf(stack, "src.f32", (size_t)(MD * MH * MW * 4));
+    } else {
     snprintf(p, sizeof p, "%s/stack.txt", stack);
     FILE *f = fopen(p, "r");
     if (!f || fscanf(f, "%d %d %d %d", &K, &H, &W, &STEP) != 4) { fprintf(stderr, "volwarp: cannot read %s\n", p); return 1; }
@@ -418,9 +479,11 @@ int main(int argc, char **argv)
     snprintf(p, sizeof p, "%s/gapf.f32", stack);
     if (!BLEND && (f = fopen(p, "rb"))) fclose(f), GF = loadf(stack, "gapf.f32", n / 3), GB = loadf(stack, "gapb.f32", n / 3);
     else if (!BLEND) { fprintf(stderr, "volwarp: no %s (gaps.py): use --blend\n", p); return 1; }
+    }
     A = nt_arr_open(zarr);
     if (!A) { fprintf(stderr, "volwarp: %s: %s\n", zarr, nt_data_error()); return 1; }
-    OZ = (int64_t)((float)(K - 1) * DZ) + 2 * M + 1, OY = (int64_t)H * STEP, OX = (int64_t)W * STEP;
+    if (mapm) OZ = (MD - 1) * MSTEP + 1, OY = (MH - 1) * MSTEP + 1, OX = (MW - 1) * MSTEP + 1;
+    else OZ = (int64_t)((float)(K - 1) * DZ) + 2 * M + 1, OY = (int64_t)H * STEP, OX = (int64_t)W * STEP;
     ZA = za, ZB = zb < 0 || zb > OZ ? OZ : zb;
     if (ZA % CZ || ZA >= ZB) { fprintf(stderr, "volwarp: --z A B: A a multiple of %d below the volume's %lld slices\n", CZ, (long long)OZ); return 1; }
     mkdir(OUT, 0775);
