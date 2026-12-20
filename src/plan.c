@@ -1517,6 +1517,26 @@ static void *mix_run(void *arg)
     return nullptr;
 }
 
+/* the host's memory, bytes: its cgroup's limit when lower than the machine's (a container on a rented host) */
+static double host_ram(void)
+{
+    double ram = 0, lim = 0;
+    FILE *f = fopen("/proc/meminfo", "r");
+    char ln[256];
+    while (f && fgets(ln, sizeof ln, f)) {
+        long long kb;
+        if (sscanf(ln, "MemTotal: %lld kB", &kb) == 1) ram = (double)kb * 1024;
+    }
+    if (f) fclose(f);
+    static const char *const cg[2] = {"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"};
+    for (int i = 0; i < 2 && !lim; i++)
+        if ((f = fopen(cg[i], "r"))) {
+            double x;
+            if (fscanf(f, "%lf", &x) == 1 && x > 0) lim = x;   /* ("max": none) */
+            fclose(f);
+        }
+    return lim > 0 && (ram <= 0 || lim < ram) ? lim : ram;
+}
 int nwc_plan_last_bd, nwc_plan_last_rsplit, nwc_plan_last_written;   /* (tests: recomputed convs with bd; recomputed reductions with partials of their own; candidates refused, a buffer they read written again) */
 void nwc_plan(jprog *p)
 {
@@ -1645,7 +1665,11 @@ void nwc_plan(jprog *p)
        NWC_VRAM below a net test's step stopped its workers with "planned with host offload: not supported") */
     int allow_off = (!pm || strcmp(pm, "recompute")) && !only_cmp && !nwc_net_sync;
     const char *mo = getenv("NWC_MEM_OVERLAP");   /* (offloads on a copy stream: GPU) */
-    const int overlap = (gpu && mo && strcmp(mo, "0")) || (mo && !strcmp(mo, "cpu"));   /* (cpu: the plan on the CPU too, its copies in order: debugging) */
+    /* (unset, on the GPU under the device's own budget (not NWC_VRAM): overlapped while the offloads' host bytes stay within 60%
+       of the host's memory (its cgroup's limit, NWC_MEM_HOSTFRAC), planned again on the compute stream otherwise - mega2 P1024 on
+       a PRO 6000 (job 1381): 8978 ms a step overlapped against 9570, its 72 GB pinned killing a 123 GB pod (job 1375)) */
+    const int ov_auto = !mo && gpu && autob;
+    int overlap = (gpu && mo && strcmp(mo, "0")) || (mo && !strcmp(mo, "cpu")) || ov_auto;   /* (cpu: the plan on the CPU too, its copies in order: debugging) */
     int nre = 0, noff = 0, ncmp = 0, nit = 0, ncand = 0, nwin = 0;
     for (int s = 0; s < ns; s++) ncand += c.cand[s];
     double extra = 0;
@@ -1750,6 +1774,22 @@ replan:;
     }
     if (nox && getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0"))
         fprintf(stderr, "nwc plan: %d compressed buffers offloaded instead (read by a recomputation or an equality)\n", nox);
+    if (ov_auto && noff) {   /* (overlapped or not: the host memory its offloads pin) */
+        double hb = 0;
+        for (int s = 0; s < ns; s++) hb += v[s].mode == PM_OFF || v[s].mode == PM_OFFA ? (double)c.bytes[s] : 0;
+        const char *fe = getenv("NWC_MEM_HOSTFRAC");
+        const double fr = fe && atof(fe) > 0 ? atof(fe) : 0.6, ram = host_ram();
+        if (!getenv("NWC_QUIET"))
+            fprintf(stderr, "nwc plan: offloads %s: %.1f GB of host memory pinned, %s %.0f%% of %.1f GB (NWC_MEM_OVERLAP unset)\n",
+                    overlap ? (hb <= fr * ram ? "overlapped on the copy stream" : "too many to overlap") : "on the compute stream", hb / 1e9,
+                    hb <= fr * ram ? "within" : "over", fr * 100, ram / 1e9);
+        if (overlap && hb > fr * ram) {
+            overlap = 0;
+            memcpy(v, v0, (size_t)ns * sizeof *v);
+            nre = noff = ncmp = nit = nwin = 0, extra = 0;
+            goto replan;
+        }
+    }
     nwc_plan_last_bd = nwc_plan_last_rsplit = 0;
     for (int s = 0; s < ns; s++) {
         const kern *w = &p->k[c.writer[s]];
