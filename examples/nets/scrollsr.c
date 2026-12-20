@@ -207,9 +207,9 @@ static int ssr_weights(void)
    output fed back as it is (mega2's G2 baseline "2x scrollsr^2"). */
 #include "srpair.h"
 /* the c^3 crop at o (input voxels) of a pair, and its (R c)^3 target, axes permuted (perm) and flipped (flip's bits); z-scored;
-   m: the target's foreground */
+   m: the target's foreground; hd (or nullptr): the target read that many HR voxels further on each source axis (clamped) */
 static void ssr_crop(const uint8_t *lr, const uint8_t *hr, int64_t C, int R, const int64_t o[3], int64_t c, const int perm[3], int flip,
-                     double ml, double sl, double mh, double sh, float *x, float *t, float *m)
+                     double ml, double sl, double mh, double sh, float *x, float *t, float *m, const int *hd)
 {
     for (int pass = 0; pass < 2; pass++) {
         const int64_t S = pass ? R * C : C, n = pass ? R * c : c, oo[3] = {pass ? R * o[0] : o[0], pass ? R * o[1] : o[1], pass ? R * o[2] : o[2]};
@@ -220,6 +220,8 @@ static void ssr_crop(const uint8_t *lr, const uint8_t *hr, int64_t C, int R, con
                     const int64_t q[3] = {a, b, d};
                     int64_t src[3];
                     for (int k = 0; k < 3; k++) src[perm[k]] = flip >> k & 1 ? n - 1 - q[k] : q[k];
+                    if (pass && hd)
+                        for (int k = 0; k < 3; k++) src[k] = oo[k] + src[k] + hd[k] < 0 ? -oo[k] : oo[k] + src[k] + hd[k] >= S ? S - 1 - oo[k] : src[k] + hd[k];
                     const uint8_t u = v[((oo[0] + src[0]) * S + oo[1] + src[1]) * S + oo[2] + src[2]];
                     const int64_t i = (a * n + b) * n + d;
                     if (pass) t[i] = (float)((u - mh) / sh), m[i] = u > 0;
@@ -247,7 +249,7 @@ static int ssr_eval_run(const ssr_pair *P, int np, int held, int max)
         double ml, sl, mh, sh;
         ssr_stats(lr, C * C * C, &ml, &sl), ssr_stats(hr, R * C * R * C * R * C, &mh, &sh);
         const int64_t o[3] = {(C - c) / 2, (C - c) / 2, (C - c) / 2};
-        ssr_crop(lr, hr, C, R, o, c, (const int[]){0, 1, 2}, 0, ml, sl, mh, sh, x, t, m);
+        ssr_crop(lr, hr, C, R, o, c, (const int[]){0, 1, 2}, 0, ml, sl, mh, sh, x, t, m, nullptr);
         nt_step_begin();
         NP.k = 0;
         nt_out(net_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, c, c, c}, x), 0), tw ? y1 : y);
@@ -314,16 +316,38 @@ static int ssr_sample(const ssr_src *S, uint64_t *s, float *x, float *t, float *
     static const int PERM[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
     const int64_t C = S->C, c = S->c, R = S->R, n3 = R * c * R * c * R * c;
     uint8_t *lr = nullptr, *hr = nullptr;
+    const ssr_pair *q = nullptr;
     for (int tries = 0; !hr; tries++) {
         if (tries == 20) return free(lr), -1;
-        const ssr_pair *q = &S->P[S->tr[rng(s) % (uint64_t)S->ntr]];
+        q = &S->P[S->tr[rng(s) % (uint64_t)S->ntr]];
         free(lr), lr = ssr_zread(q->dir, "lr.u8.zst", C * C * C), hr = lr ? ssr_zread(q->dir, "hr.u8.zst", R * C * R * C * R * C) : nullptr;
         if (hr && !q->real && getenv("SSR_DEGSHIFT")) ssr_lrshift(lr, C, atof(getenv("SSR_DEGSHIFT")));
     }
     double ml, sl, mh, sh;
     ssr_stats(lr, C * C * C, &ml, &sl), ssr_stats(hr, R * C * R * C * R * C, &mh, &sh);
     const int64_t o3[3] = {(int64_t)(rng(s) % (uint64_t)(C - c + 1)), (int64_t)(rng(s) % (uint64_t)(C - c + 1)), (int64_t)(rng(s) % (uint64_t)(C - c + 1))};
-    ssr_crop(lr, hr, C, (int)R, o3, c, PERM[rng(s) % 6], (int)(rng(s) & 7), ml, sl, mh, sh, x, t, m);
+    /* SSR_REG A (sr2's SR2_REG): a real target registered to the input's trilinear by the best integer shift in -A..A HR voxels,
+       found on the unpermuted crop, so the net never learns a pair's misregistration */
+    const int A = q->real && getenv("SSR_REG") ? atoi(getenv("SSR_REG")) : 0;
+    int bs[3] = {0, 0, 0};
+    if (A > 0) {
+        const int64_t n = R * c, N = n + 2 * A, SR = R * C;
+        float *y = malloc(sizeof *y * (size_t)(n * n * n)), *tm = malloc(sizeof *tm * (size_t)(N * N * N)), *mm = malloc(sizeof *mm * (size_t)(N * N * N));
+        ssr_crop(lr, hr, C, (int)R, o3, c, (const int[]){0, 1, 2}, 0, ml, sl, mh, sh, x, t, m, nullptr);
+        ssr_tri(x, c, (int)R, y);
+        for (int64_t a = 0; a < N; a++)
+            for (int64_t b = 0; b < N; b++)
+                for (int64_t d = 0; d < N; d++) {
+                    const int64_t z = R * o3[0] + a - A, yy = R * o3[1] + b - A, xx = R * o3[2] + d - A, i = (a * N + b) * N + d;
+                    const int in = z >= 0 && z < SR && yy >= 0 && yy < SR && xx >= 0 && xx < SR;
+                    const uint8_t u = in ? hr[(z * SR + yy) * SR + xx] : 0;
+                    tm[i] = (float)((u - mh) / sh), mm[i] = u > 0;
+                }
+        sr_bestshift(y, tm, mm, n, A, A, bs);
+        if (getenv("SSR_REG_DEBUG")) fprintf(stderr, "scrollsr reg: %s shift %d %d %d\n", q->dir, bs[0], bs[1], bs[2]);
+        free(y), free(tm), free(mm);
+    }
+    ssr_crop(lr, hr, C, (int)R, o3, c, PERM[rng(s) % 6], (int)(rng(s) & 7), ml, sl, mh, sh, x, t, m, A > 0 ? bs : nullptr);
     double f = 0;
     for (int64_t i = 0; i < n3; i++) f += m[i];
     *mfg = f;

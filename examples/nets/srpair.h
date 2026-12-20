@@ -218,8 +218,8 @@ static void sr_bestshift(const float *p, const float *tm, const float *mm, int64
                         }
                 if (k < 100) continue;
                 const double pm = s0 / k, pv = fmax(q0 / k - pm * pm, 1e-12), tmn = ts / k, tv = fmax(tq / k - tmn * tmn, 1e-12);
-                const double mse = 2 * tv - 2 * (pt / k - pm * tmn) * sqrt(tv / pv) - 1e-9 * (abs(dz) + abs(dy) + abs(dx));
-                if (mse < best - 1e-12 * fabs(best) || (mse <= best && abs(dz) + abs(dy) + abs(dx) < abs(bs[0]) + abs(bs[1]) + abs(bs[2])))
+                const double mse = 2 * tv - 2 * (pt / k - pm * tmn) * sqrt(tv / pv);
+                if (best == INFINITY || mse < best - 1e-9 * fabs(best) || (mse <= best && abs(dz) + abs(dy) + abs(dx) < abs(bs[0]) + abs(bs[1]) + abs(bs[2])))
                     best = mse, bs[0] = dz, bs[1] = dy, bs[2] = dx;
             }
 }
