@@ -688,12 +688,19 @@ static _Thread_local int sub_extra = -1, sub_min = 2;   /* (a second root emitte
 /* an MX writer of 4- or 8-channel blocks (a 1-channel input padded to 4: a stem's): a thread a block, its values in registers,
    one 4- or 8-byte store of its codes - the tile of 32 positions left 7 of 8 warps idle and synchronised twice a tile: mega's
    ink input writer at x6.0 its floor (0.85 ms). NWC_QST_SMALL=0: not */
+/* (...and mx4 of 4-channel blocks, two bytes of codes a block: mega2 P1024's input writers ([69][1024][1024], 1 channel padded
+   to 4) took the tile of 32 positions, a warp's 8 threads a position. NWC_QST_SMALL4=0: not) */
+static int qst_small4(void)
+{
+    const char *e = getenv("NWC_QST_SMALL4");
+    return !(e && !atoi(e));
+}
 static int qst_small(const kern *k)
 {
     const char *e = getenv("NWC_QST_SMALL");   /* (read each time: mx_test qst_absorb turns it off) */
     if ((e && !atoi(e)) || k->kind != K_QST || !k->p.prog || k->p.prog->backend != BK_GPU || k->nst || k->nxo) return 0;
     const int dt = (int)k->p.prog->slot[k->out].dt;
-    return (dt == ST_MX8 && (k->red[0] == 4 || k->red[0] == 8)) || (dt == ST_MX4 && k->red[0] == 8);
+    return (dt == ST_MX8 && (k->red[0] == 4 || k->red[0] == 8)) || (dt == ST_MX4 && (k->red[0] == 8 || (k->red[0] == 4 && qst_small4())));
 }
 /* an e4m3 writer of 32-channel blocks whose operands of the tensor's size are all channels-last e4m3 or bf16 slots read at the
    block's own 32 channels (a norm's apply of stored conv outputs, a gradient's expression of stored ones): a thread a block, each
@@ -973,9 +980,9 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         sb(b, "            b%d[%s + p] = (uint8_t)(qe + 127);\n", o, num('l', so));
         if (seed) sb(b, "            const int64_t pos = (int64_t)%s, blk = (int64_t)%s;\n            const uint64_t qi = (uint64_t)(((int64_t)%s * %s + blk * %d) * %s + (int64_t)%s);\n",
                      udiv("(unsigned)p", nb), umod("(unsigned)p", nb), udiv("(unsigned)pos", S), num('l', C), bw, num('l', S), umod("(unsigned)pos", S));
-        const int nw = f4 ? bw / 8 : bw / 4;   /* (32-bit words of codes) */
+        const int nw = f4 ? (bw + 7) / 8 : bw / 4, ni = f4 && bw == 4 ? 2 : 4;   /* (32-bit words of codes; bytes in one) */
         sb(b, "            uint32_t cw[%d];\n            #pragma unroll\n            for (int c = 0; c < %d; c++) {\n", nw, nw);
-        sb(b, "                uint32_t u = 0;\n                #pragma unroll\n                for (int i = 0; i < 4; i++) {\n");
+        sb(b, "                uint32_t u = 0;\n                #pragma unroll\n                for (int i = 0; i < %d; i++) {\n", ni);
         for (int h = 0; h < (f4 ? 2 : 1); h++) {
             const char *wi = f4 ? (h ? "w[8 * c + 2 * i + 1]" : "w[8 * c + 2 * i]") : "w[4 * c + i]";
             const char *ix = f4 ? (h ? "(8 * c + 2 * i + 1)" : "(8 * c + 2 * i)") : "(4 * c + i)";
@@ -988,7 +995,8 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         else sb(b, "                    u |= (uint32_t)nwc_enc_e4m3(g0) << (8 * i);\n");
         sb(b, "                }\n                cw[c] = u;\n            }\n");
         /* (the codes: bw bytes (e4m3) or bw / 2 (e2m1) at block p) */
-        if (nw == 1) sb(b, "            *(uint32_t *)(b%d + p * 4) = cw[0];\n", o);
+        if (ni == 2) sb(b, "            *(uint16_t *)(b%d + p * 2) = (uint16_t)cw[0];\n", o);
+        else if (nw == 1) sb(b, "            *(uint32_t *)(b%d + p * 4) = cw[0];\n", o);
         else sb(b, "            *(uint2 *)(b%d + p * 8) = make_uint2(cw[0], cw[1]);\n", o);
         sb(b, "        }\n    }\n}\n");
         lv_free(&L);

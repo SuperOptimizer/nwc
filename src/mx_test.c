@@ -786,9 +786,8 @@ static void qa_net(int D, float *const *w, float *o, int64_t *nk, int cat)   /* 
     if (nk) *nk = nt_mem_last().kernels;
     nt_free_all();
 }
-static int test_qst_absorb(void)
+static int qst_absorb1(const char *act)
 {
-    if (!have_gpu()) return NWC_SKIP;
     const int D = 32;
     const int64_t C = 32, V = (int64_t)D * D * (D + 2), nw[6] = {C * 27, C * C * 27, C * C * 27, C * C * 27, 6 * C, V};
     const int64_t no = 4 * C * V + 3 * (C * V / 8);
@@ -799,7 +798,7 @@ static int test_qst_absorb(void)
         const double sc = t == 5 ? 2 : t == 4 ? 0.5 : 1 / sqrt(27.0 * (t ? (double)C : 1));
         for (int64_t i = 0; i < nw[t]; i++) h = nwc_hash(h, (uint64_t)i), w[t][i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * sc + (t == 4 && (i / C) % 2 == 0 ? 1 : 0));
     }
-    setenv("NWC_ACT", "fp8", 1), setenv("NWC_GEMM", "bf16", 1), setenv("NWC_VNORM", "1", 1);
+    setenv("NWC_ACT", act, 1), setenv("NWC_GEMM", "bf16", 1), setenv("NWC_VNORM", "1", 1);
     int64_t nk[2], nkc[2];
     for (int r = 0; r < 2; r++) {
         if (r) setenv("NWC_NO_QABS", "1", 1), setenv("NWC_QST_SMALL", "0", 1), setenv("NWC_VNORM", "0", 1), setenv("NWC_NO_QCAT", "1", 1);   /* (and the input's 4-channel blocks a tile of 32 positions) */
@@ -811,13 +810,19 @@ static int test_qst_absorb(void)
     int64_t nd = 0;
     double ma = 0;
     for (int64_t i = 0; i < no; i++) nd += memcmp(&o[0][i], &o[1][i], sizeof(float)) != 0, ma = fmax(ma, fabs(o[0][i]));
-    printf("  (the concat net: %lld kernels, %lld)\n", (long long)nkc[0], (long long)nkc[1]);
+    printf("  NWC_ACT=%s (the concat net: %lld kernels, %lld)\n", act, (long long)nkc[0], (long long)nkc[1]);
     printf("  absorbed %lld kernels, the map kernels %lld: %lld of %lld values differ (largest %.3g)%s\n", (long long)nk[0], (long long)nk[1], (long long)nd,
            (long long)no, ma, nd || nk[0] >= nk[1] || !(ma > 0.1) ? " FAIL" : "");
     for (int t = 0; t < 6; t++) free(w[t]);
     free(o[0]), free(o[1]);
     fflush(stdout);
     return nd != 0 || nk[0] >= nk[1] || !(ma > 0.1);
+}
+/* (NWC_ACT=mx4 too: the input's 4-channel blocks e2m1, qst_small's two bytes of codes a block - NWC_QST_SMALL4) */
+static int test_qst_absorb(void)
+{
+    if (!have_gpu()) return NWC_SKIP;
+    return qst_absorb1("fp8") | qst_absorb1("mx4");
 }
 NWC_TEST_F(qst_absorb, NWC_T_PLAIN);   /* (it sets NWC_ACT / NWC_GEMM itself) */
 
