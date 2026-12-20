@@ -1852,6 +1852,38 @@ static double now_s(void)
    the program's copy stream for its direction, after the kernels before it (an event), and the stream waits for it before kernel `join`; at the
    end (i = nk) for every one still out, so a step (and its captured graph) ends with them all */
 static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X);
+/* NWC_MEM_OVERLAP_LATE=1 (testing, CPU with NWC_MEM_OVERLAP=cpu): each overlapped copy made as late as its joins allow - a
+   download as its join's kernel is reached (its source read then: a kernel before it overwriting the buffer shows), an upload
+   likewise (a kernel before its join reading the buffer reads what was there) - the copy streams at their slowest, so a missing
+   join changes the step's values on the CPU, not only a GPU's timing. An upload makes its download first */
+static int late_on(const jprog *p)
+{
+    const char *e = p->backend != BK_GPU && p->nxf ? getenv("NWC_MEM_OVERLAP_LATE") : nullptr;   /* (read each time: plan_test sets it) */
+    return e && !strcmp(e, "1");
+}
+static _Thread_local const jprog *late_p;
+static _Thread_local char *late_pend;   /* (per transfer: issued, not yet made) */
+static void late_do(jprog *p, int j, void **B, jxstate *X)
+{
+    if (!late_pend[j]) return;
+    const jxfer *x = &p->xf[j];
+    if (x->dir)
+        for (int d = j - 1; d >= 0; d--)
+            if (!p->xf[d].dir && p->xf[d].hoff == x->hoff) {
+                late_do(p, d, B, X);
+                break;
+            }
+    char *h = (char *)X->xhost + x->hoff;
+    if (x->dir) memcpy(B[x->slot], h, x->bytes);
+    else memcpy(h, B[x->slot], x->bytes);
+    late_pend[j] = 0;
+}
+static void late_run(jprog *p, int i, void **B, jxstate *X)
+{
+    if (late_p != p) late_p = p, free(late_pend), late_pend = calloc((size_t)p->nxf + 1, 1);
+    for (int j = 0; j < p->nxf; j++)
+        if (late_pend[j] && (p->xf[j].join <= i || i >= p->nk)) late_do(p, j, B, X);
+}
 void nwc_plan_xfer(jprog *p, int i, void **B, void *stream) { nwc_plan_xfer_on(p, i, B, stream, &p->xs); }
 void nwc_plan_xfer_on(jprog *p, int i, void **B, void *stream, jxstate *X)
 {
@@ -1869,6 +1901,7 @@ void nwc_plan_xfer_on(jprog *p, int i, void **B, void *stream, jxstate *X)
     static int dbg_sync = -1;   /* (NWC_MEM_OVERLAP_SYNC=1, debugging: each overlapped transfer joined as it is issued) */
     if (dbg_sync < 0) dbg_sync = getenv("NWC_MEM_OVERLAP_SYNC") && strcmp(getenv("NWC_MEM_OVERLAP_SYNC"), "0");
     const int i0 = i < p->nk ? p->xfi[i] : p->nxf, i1 = i < p->nk ? p->xfi[i + 1] : p->nxf;
+    if (late_on(p)) late_run(p, i, B, X);   /* (NWC_MEM_OVERLAP_LATE: the copies due by kernel i, at their latest) */
     for (int pass = 0; pass < 2; pass++) {
         if (pass) xfer_issue(p, i, B, stream, X);
         if (!(p->backend == BK_GPU && stream && X->xev)) continue;
@@ -2023,6 +2056,10 @@ static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X)
                                          : cudaMemcpyAsync(h, B[x->slot], x->bytes, cudaMemcpyDeviceToHost, st);
             if (e) nwc_fail("plan: transfer: CUDA error %d", (int)e);
             if (st != (cudaStream_t)stream && cudaEventRecord((cudaEvent_t)X->xev[2 * j + 1], st)) nwc_fail("plan: transfer done");
+        } else if (late_on(p) && x->join >= 0) {
+            if (late_p != p) late_p = p, free(late_pend), late_pend = calloc((size_t)p->nxf + 1, 1);
+            late_pend[j] = 1;
+            if (x->join <= i) late_do(p, j, B, X);   /* (joined at once) */
         } else if (x->dir) memcpy(B[x->slot], h, x->bytes);
         else memcpy(h, B[x->slot], x->bytes);
     }
