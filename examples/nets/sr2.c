@@ -273,49 +273,14 @@ static void s2_alloc(s2_smp *s, int64_t c)
 static void s2_free(s2_smp *s) { free(s->x), free(s->ctx), free(s->t), free(s->m), free(s->w), free(s->nz); }
 /* the crop of input side c at o (input voxels, o >= 1, o + c <= C - 1) of a pair, its context and the target with margin MG, permuted and
    flipped; weights per the header */
-/* degmodel-v1's deg inputs sit half a source voxel off their targets (degrade.py plain(): an even-width uniform_filter, centred at
-   i - 1/2): LR content labelled k is at k - 0.5 / s (s = 9.362 / 2.401: 0.128 LR voxel) on every axis, so a net trained on them shifts
-   real inputs by ~0.5 HR voxel. SR2_DEGSHIFT (0.128; 0 off): the deg LR resampled at k + shift (Keys cubic, separable, clamped; voxels
-   0 in the input stay 0: the mask), measured to bring the deg pairs' best subvoxel shift from ~+0.5 to ~0 HR voxel. */
-static double S2_DEGSHIFT = 0.128;
-static void s2_lrshift(uint8_t *v, int64_t n, double t)
-{
-    if (t == 0) return;
-    const int64_t n3 = n * n * n;
-    float *a = malloc(sizeof *a * (size_t)n3), *b = malloc(sizeof *b * (size_t)n3);
-    for (int64_t i = 0; i < n3; i++) a[i] = v[i];
-    const int64_t fl = (int64_t)floor(t);
-    const double f = t - (double)fl, A = -0.5;
-    double w[4];
-    for (int j = 0; j < 4; j++) {   /* (taps at fl - 1 .. fl + 2) */
-        const double x = fabs((double)(j - 1) - f);
-        w[j] = x <= 1 ? ((A + 2) * x - (A + 3)) * x * x + 1 : ((A * x - 5 * A) * x + 8 * A) * x - 4 * A;
-    }
-    const int64_t st[3] = {n * n, n, 1};
-    for (int ax = 0; ax < 3; ax++) {
-        for (int64_t i = 0; i < n3; i++) {
-            const int64_t k = i / st[ax] % n, base = i - k * st[ax];
-            double acc = 0;
-            for (int j = 0; j < 4; j++) {
-                int64_t m = k + fl - 1 + j;
-                m = m < 0 ? 0 : m >= n ? n - 1 : m;
-                acc += w[j] * a[base + m * st[ax]];
-            }
-            b[i] = (float)acc;
-        }
-        float *t2 = a;
-        a = b, b = t2;
-    }
-    for (int64_t i = 0; i < n3; i++) v[i] = v[i] ? (uint8_t)fmin(fmax(rint(a[i]), 1), 255) : 0;
-    free(a), free(b);
-}
 /* a pair's cubes (LR C^3, HR (4C)^3; nullptr both on failure), the deg LR shifted */
+static int S2_REG;   /* (SR2_REG: see s2_sample) */
 static int s2_read(const ssr_pair *q, uint8_t **lr, uint8_t **hr)
 {
     const int64_t C = SC_;
     *lr = ssr_zread(q->dir, "lr.u8.zst", C * C * C), *hr = *lr ? ssr_zread(q->dir, "hr.u8.zst", R4 * C * R4 * C * R4 * C) : nullptr;
     if (!*hr) return free(*lr), *lr = nullptr, -1;
-    if (!q->real) s2_lrshift(*lr, C, getenv("SR2_DEGSHIFT") ? atof(getenv("SR2_DEGSHIFT")) : S2_DEGSHIFT);
+    if (!q->real) ssr_lrshift(*lr, C, getenv("SR2_DEGSHIFT") ? atof(getenv("SR2_DEGSHIFT")) : 0.128);
     return 0;
 }
 static void s2_crop(const uint8_t *lr, const uint8_t *hr, const int64_t o[3], int64_t c, const int perm[3], int flip, double ml, double sl,
@@ -600,6 +565,26 @@ static int s2_sample(const s2_src *S, uint64_t *sd, s2_smp *s)
     const int64_t o3[3] = {1 + (int64_t)(rng(sd) % span), 1 + (int64_t)(rng(sd) % span), 1 + (int64_t)(rng(sd) % span)};
     s2_crop(lr, hr, o3, c, PERM[rng(sd) % 6], (int)(rng(sd) & 7), ml, sl, mh, sh, s);
     s->um = (float)q->um, s->real = (float)q->real;
+    if (q->real && S2_REG > 0) {   /* (SR2_REG A: the real target registered to the input's trilinear by the best integer shift in -A..A) */
+        const int64_t n = R4 * c, N = n + 2 * MG, N3 = N * N * N;
+        float *y = malloc(sizeof *y * (size_t)(n * n * n)), *b = malloc(sizeof *b * (size_t)N3);
+        int bs[3];
+        ssr_tri(s->x, c, R4, y), sr_bestshift(y, s->t, s->m, n, MG, S2_REG, bs);
+        if (bs[0] | bs[1] | bs[2])
+            for (int k = 0; k < 3; k++) {
+                float *v = k == 0 ? s->t : k == 1 ? s->m : s->w;
+                if (!v) continue;
+                for (int64_t a = 0; a < N; a++)
+                    for (int64_t e = 0; e < N; e++)
+                        for (int64_t d = 0; d < N; d++) {
+                            const int64_t za = a + bs[0], ye = e + bs[1], xd = d + bs[2];
+                            const int64_t A2 = za < 0 ? 0 : za >= N ? N - 1 : za, E2 = ye < 0 ? 0 : ye >= N ? N - 1 : ye, D2 = xd < 0 ? 0 : xd >= N ? N - 1 : xd;
+                            b[(a * N + e) * N + d] = v[(A2 * N + E2) * N + D2];
+                        }
+                memcpy(v, b, sizeof *b * (size_t)N3);
+            }
+        free(y), free(b);
+    }
     if (s->nz) gauss(sd, s->nz, R4 * c * R4 * c * R4 * c);
     free(lr), free(hr);
     return 0;
@@ -692,6 +677,7 @@ static int s2_train(int argc, char **argv)
     if (!ntr) return fprintf(stderr, "sr2 train: no train pairs in %s\n", argv[2]), 1;
     if (mkdir(argv[3], 0755) && errno != EEXIST) return fprintf(stderr, "sr2: cannot make %s\n", argv[3]), 1;
     const int steps = argc > 4 ? atoi(argv[4]) : 20000, B = envi("SR2_B", 4), shift = envi("SR2_SHIFT", 0);
+    S2_REG = envi("SR2_REG", 0);
     const int64_t C = SC_, c = envi("SR2_CROP", 32), n = R4 * c, N = n + 2 * MG, c3 = c * c * c, N3 = N * N * N, C3 = C * C * C;
     const int sv = envi("SR2_SAVE", 2000), ev = envi("SR2_EVAL", 2000);
     const double lr0 = envd("SR2_LR", 3e-4);
@@ -713,9 +699,9 @@ static int s2_train(int argc, char **argv)
     }
     o.lr = lr0, o.wd = 1e-4;
     if (getenv("SR2_CKPT") && *getenv("SR2_CKPT") && nt_load_opt(getenv("SR2_CKPT"), &o)) return fprintf(stderr, "sr2 train: SR2_CKPT: cannot load\n"), 1;
-    printf("sr2 train: widths %d %d %d %d, film %d attn %d, shift %d, %d train (%d real) / %d held pairs, B %d crop %lld^3 -> %lld^3, lr %.3g, "
+    printf("sr2 train: widths %d %d %d %d, film %d attn %d, shift %d reg %d, %d train (%d real) / %d held pairs, B %d crop %lld^3 -> %lld^3, lr %.3g, "
            "%d steps, %.2fM parameters; weights nll %g grad %g fft %g air %g edge %g\n",
-           S2.w[0], S2.w[1], S2.w[2], S2.w[3], S2.film, S2.attn, shift, ntr, nreal, nheld, B, (long long)c, (long long)n, lr0, steps, (double)NP.count / 1e6,
+           S2.w[0], S2.w[1], S2.w[2], S2.w[3], S2.film, S2.attn, shift, S2_REG, ntr, nreal, nheld, B, (long long)c, (long long)n, lr0, steps, (double)NP.count / 1e6,
            envd("SR2_NLLW", 0.1), envd("SR2_GRADW", 0), envd("SR2_FFTW", 0), envd("SR2_AIR", 0.25), envd("SR2_EDGEW", 2));
     fflush(stdout);
     const uint64_t seed = getenv("SR2_SEED") ? strtoull(getenv("SR2_SEED"), nullptr, 10) : 0x5eed5eedull;

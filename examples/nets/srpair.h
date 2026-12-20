@@ -69,6 +69,41 @@ static void ssr_stats(const uint8_t *v, int64_t n, double *mu, double *sd)   /* 
     const double nn = fg ? (double)k : (double)n;
     *mu = (fg ? s : sa) / nn, *sd = fmax(sqrt(fmax((fg ? q : qa) / nn - *mu * *mu, 0)), 1e-6);
 }
+/* degmodel-v1's deg inputs sit half a source voxel off their targets (degrade.py plain(): an even-width uniform_filter, centred at
+   i - 1/2): LR content labelled k is at k - 0.5 / s (s = 9.362 / 2.401: 0.128 LR voxel) on every axis, so a net trained on them shifts
+   real inputs by ~0.5 HR voxel. SR2_DEGSHIFT / SSR_DEGSHIFT (0.128 in sr2, 0 in scrollsr: r2 as trained): the deg LR resampled at k + shift (Keys cubic, separable, clamped; voxels
+   0 in the input stay 0: the mask), measured to bring the deg pairs' best subvoxel shift from ~+0.5 to ~0 HR voxel. */
+static void ssr_lrshift(uint8_t *v, int64_t n, double t)
+{
+    if (t == 0) return;
+    const int64_t n3 = n * n * n;
+    float *a = malloc(sizeof *a * (size_t)n3), *b = malloc(sizeof *b * (size_t)n3);
+    for (int64_t i = 0; i < n3; i++) a[i] = v[i];
+    const int64_t fl = (int64_t)floor(t);
+    const double f = t - (double)fl, A = -0.5;
+    double w[4];
+    for (int j = 0; j < 4; j++) {   /* (taps at fl - 1 .. fl + 2) */
+        const double x = fabs((double)(j - 1) - f);
+        w[j] = x <= 1 ? ((A + 2) * x - (A + 3)) * x * x + 1 : ((A * x - 5 * A) * x + 8 * A) * x - 4 * A;
+    }
+    const int64_t st[3] = {n * n, n, 1};
+    for (int ax = 0; ax < 3; ax++) {
+        for (int64_t i = 0; i < n3; i++) {
+            const int64_t k = i / st[ax] % n, base = i - k * st[ax];
+            double acc = 0;
+            for (int j = 0; j < 4; j++) {
+                int64_t m = k + fl - 1 + j;
+                m = m < 0 ? 0 : m >= n ? n - 1 : m;
+                acc += w[j] * a[base + m * st[ax]];
+            }
+            b[i] = (float)acc;
+        }
+        float *t2 = a;
+        a = b, b = t2;
+    }
+    for (int64_t i = 0; i < n3; i++) v[i] = v[i] ? (uint8_t)fmin(fmax(rint(a[i]), 1), 255) : 0;
+    free(a), free(b);
+}
 /* trilinear upsampling by R (align_corners false, edge-clamped: nt_upsample_linear's) of a c^3 cube */
 static void ssr_tri(const float *x, int64_t c, int R, float *y)
 {
@@ -160,6 +195,32 @@ static void sr_shift(const float *tm, const float *mm, int64_t n, int64_t M, con
             for (int64_t d = 0; d < n; d++) {
                 const int64_t j = ((a + M + s[0]) * N + b + M + s[1]) * N + d + M + s[2], i = (a * n + b) * n + d;
                 t[i] = tm[j], m[i] = mm[j];
+            }
+}
+/* the integer shift (each axis in -A..A) that best registers the target with margin M (tm, mm: (n + 2M)^3) to p (n^3), by the
+   moment-matched MSE on every other voxel; ties to the shorter shift */
+static void sr_bestshift(const float *p, const float *tm, const float *mm, int64_t n, int64_t M, int A, int bs[3])
+{
+    const int64_t N = n + 2 * M;
+    double best = INFINITY;
+    bs[0] = bs[1] = bs[2] = 0;
+    for (int dz = -A; dz <= A; dz++)
+        for (int dy = -A; dy <= A; dy++)
+            for (int dx = -A; dx <= A; dx++) {
+                double s0 = 0, q0 = 0, k = 0, ts = 0, tq = 0, pt = 0;
+                for (int64_t a = 0; a < n; a += 2)
+                    for (int64_t b = 0; b < n; b += 2)
+                        for (int64_t d = 0; d < n; d += 2) {
+                            const int64_t i = (a * n + b) * n + d, j = ((a + M + dz) * N + b + M + dy) * N + d + M + dx;
+                            if (!mm[j]) continue;
+                            const double tj = tm[j];
+                            s0 += p[i], q0 += (double)p[i] * p[i], ts += tj, tq += tj * tj, pt += (double)p[i] * tj, k++;
+                        }
+                if (k < 100) continue;
+                const double pm = s0 / k, pv = fmax(q0 / k - pm * pm, 1e-12), tmn = ts / k, tv = fmax(tq / k - tmn * tmn, 1e-12);
+                const double mse = 2 * tv - 2 * (pt / k - pm * tmn) * sqrt(tv / pv) - 1e-9 * (abs(dz) + abs(dy) + abs(dx));
+                if (mse < best - 1e-12 * fabs(best) || (mse <= best && abs(dz) + abs(dy) + abs(dx) < abs(bs[0]) + abs(bs[1]) + abs(bs[2])))
+                    best = mse, bs[0] = dz, bs[1] = dy, bs[2] = dx;
             }
 }
 static void sr_score(const float *p, const float *tm, const float *mm, int64_t n, int64_t M, int A, int64_t bd, double sh, double *o)

@@ -242,6 +242,7 @@ static int ssr_eval_run(const ssr_pair *P, int np, int held, int max)
     for (int i = 0; i < np && seen < max; i++) {
         if (P[i].held != held) continue;
         uint8_t *lr = ssr_zread(P[i].dir, "lr.u8.zst", C * C * C), *hr = lr ? ssr_zread(P[i].dir, "hr.u8.zst", R * C * R * C * R * C) : nullptr;
+        if (hr && !P[i].real && getenv("SSR_DEGSHIFT")) ssr_lrshift(lr, C, atof(getenv("SSR_DEGSHIFT")));
         if (!hr) { free(lr); continue; }
         double ml, sl, mh, sh;
         ssr_stats(lr, C * C * C, &ml, &sl), ssr_stats(hr, R * C * R * C * R * C, &mh, &sh);
@@ -317,6 +318,7 @@ static int ssr_sample(const ssr_src *S, uint64_t *s, float *x, float *t, float *
         if (tries == 20) return free(lr), -1;
         const ssr_pair *q = &S->P[S->tr[rng(s) % (uint64_t)S->ntr]];
         free(lr), lr = ssr_zread(q->dir, "lr.u8.zst", C * C * C), hr = lr ? ssr_zread(q->dir, "hr.u8.zst", R * C * R * C * R * C) : nullptr;
+        if (hr && !q->real && getenv("SSR_DEGSHIFT")) ssr_lrshift(lr, C, atof(getenv("SSR_DEGSHIFT")));
     }
     double ml, sl, mh, sh;
     ssr_stats(lr, C * C * C, &ml, &sl), ssr_stats(hr, R * C * R * C * R * C, &mh, &sh);
