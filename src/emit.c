@@ -736,8 +736,11 @@ static int qst_v32(const kern *k, int *lds)
     const jprog *p = k->p.prog;
     if (off || k->kind != K_QST || !p || p->backend != BK_GPU || k->nst || k->nxo ||
         ((int)p->slot[k->out].dt != ST_MX8 && !(f4 && (int)p->slot[k->out].dt == ST_MX4)) || k->red[0] != 32 ||
-        k->rank < 1 || k->rank > NT_MAXDIM)
+        k->rank < 1 || k->rank > NT_MAXDIM) {
+        if (getenv("NWC_QST_V32_WHY") && k->kind == K_QST && p)
+            fprintf(stderr, "qst_v32 s%d: nst %d nxo %d out dt %d red %lld rank %d\n", k->out, k->nst, k->nxo, (int)p->slot[k->out].dt, (long long)k->red[0], k->rank);
         return 0;
+    }
     const int r = k->rank;
     const int64_t total = prod(k->shape, 0, r);
     int nl = 0, dummy[WV32];
