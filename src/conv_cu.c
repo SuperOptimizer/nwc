@@ -396,9 +396,9 @@ static void plan(const kern *k, dplan *c)
         /* (two blocks an SM at 48 channels or fewer each side: their main loop is short, so one block's epilogue - its stored
            formats, its GN statistics - left the SM idle. Winding at 192^3 on the RTX 5060 Ti: 48 x 48 53.7 -> 40.9 ms, the
            32 x 32 data gradient 18.4 -> 14.6; at 56 channels and more, or 65, the second block lost (32 x 65 +11 ms, 480 x 480
-           +6). NWC_MX_MB2=0: one) */
+           +6). NWC_MX_MB2=0: one; =all: two at any width) */
         const char *mb2 = getenv("NWC_MX_MB2");
-        if (c->mx && !dv[4]) c->MB = c->tp || (c->Ci <= 48 && c->Co <= 48 && !(mb2 && !strcmp(mb2, "0"))) ? 2 : 1;
+        if (c->mx && !dv[4]) c->MB = c->tp || (mb2 && !strcmp(mb2, "all")) || (c->Ci <= 48 && c->Co <= 48 && !(mb2 && !strcmp(mb2, "0"))) ? 2 : 1;
     } else if (!c->wg) {
         c->BM = c->Co <= 16 ? 16 : c->Co <= 32 ? 32 : 64;
         c->CPT = c->BM == 64 ? 8 : 4;
@@ -2332,9 +2332,52 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
 /* mx with an input stored e2m1 (NWC_ACT=mx4; cl a multiple of 8): every e2m1 value is an e4m3 one under the same block scale, so
    staging widens the codes (8 nibbles a word load, a byte permute through the 8 magnitudes and the sign bits) and the kernel is
    the e4m3 one: chunk cc's codes into the stage at byte offset bo, zero outside */
+/* (the batched copy's addresses, the same for every chunk, made once before the chunk loop: each of a thread's words its
+   byte offset from the tile's corner in 32 bits, ~0 outside - per chunk each load took ~90 instructions of 64-bit index
+   arithmetic on the shape's parameters and a branch, the stage at x3.2 the mma's floor in S2's 64 x 32 at 66x512^2.
+   NWC_W4_HOIST=0: not) */
+static int w4_hoist(const dplan *c, int64_t cl)
+{
+    const char *e = getenv("NWC_W4_HOIST");
+    const int NI = (c->PZ * c->PY * c->PX * 4 + c->nthr - 1) / c->nthr;
+    const int64_t span = ((int64_t)(c->PZ + 1) * c->X[1] * c->X[2] + (int64_t)(c->PY + 1) * c->X[2] + c->PX + 1) * (cl / 2) + cl;
+    const char *be = getenv("NWC_W4_BATCH");
+    return !(e && !strcmp(e, "0")) && !(be && !strcmp(be, "0")) && NI <= 16 && c->ST == 1 && cl % 8 == 0 && span < (1ll << 31);
+}
+static void mx4_hoist(sbuf *b, const dplan *c, int s, int64_t cl, int ind)
+{
+    const int NPOS = c->PZ * c->PY * c->PX, NE = NPOS * 4, NI = (NE + c->nthr - 1) / c->nthr;
+    const int sz = c->str ? c->S[0] : 1, sy = c->str ? c->S[1] : 1, sx = c->str ? c->S[2] : 1;
+    sb(b, "%*sconst uint8_t *const w4b = b%d + (((n * %lld + (%d * z0 - %d)) * %lld + (%d * y0 - %d)) * %lld + (%d * x0 - %d)) * %lld;\n", ind, "", s,
+       (long long)c->X[0], sz, (int)c->P[0], (long long)c->X[1], sy, (int)c->P[1], (long long)c->X[2], sx, (int)c->P[2], (long long)(cl / 2));
+    for (int r = 0; r < NI; r++) {
+        sb(b, "%*suint32_t w4o%d = ~0u;\n%*s{\n%*s    const int e = threadIdx.x + %d, q = e >> 2, wd = e & 3;\n", ind, "", r, ind, "", ind, "", r * c->nthr);
+        halo_pos(b, c, "q", ind + 4);
+        sb(b, "%*s    if (e < %d && inb) w4o%d = ((uint32_t)(pz * %lld + py) * %lldu + (uint32_t)px) * %lldu + 4u * (uint32_t)wd;\n", ind, "", NE, r,
+           (long long)c->X[1], (long long)c->X[2], (long long)(cl / 2));
+        sb(b, "%*s}\n", ind, "");
+    }
+}
 static void mx4_copy(sbuf *b, const dplan *c, int s, int64_t cl, const char *cc, const char *bo, int ind)
 {
     const int NPOS = c->PZ * c->PY * c->PX, NE = NPOS * 4, NI = (NE + c->nthr - 1) / c->nthr;
+    if (w4_hoist(c, cl)) {
+        sb(b, "%*s{\n", ind, "");
+        for (int r = 0; r < NI; r++)
+            sb(b, "%*s    const uint32_t w4r%d = w4o%d != ~0u && %s + 8 * ((threadIdx.x + %d) & 3) < %lld ? __ldg((const uint32_t *)(w4b + w4o%d + (%s >> 1))) : 0u;\n",
+               ind, "", r, r, cc, r * c->nthr, (long long)cl, r, cc);
+        for (int r = 0; r < NI; r++) {
+            sb(b, "%*s    {\n%*s        const int e = threadIdx.x + %d, q = e >> 2, wd = e & 3;\n", ind, "", ind, "", r * c->nthr);
+            sb(b, "%*s        uint32_t x = w4r%d, w0, w1;\n", ind, "", r);
+            sb(b, "%*s        asm(\"prmt.b32 %%0, %%1, %%2, %%3;\" : \"=r\"(w0) : \"r\"(0x3c383000u), \"r\"(0x4c484440u), \"r\"(x & 0x7777u));\n", ind, "");
+            sb(b, "%*s        asm(\"prmt.b32 %%0, %%1, %%2, %%3;\" : \"=r\"(w1) : \"r\"(0x3c383000u), \"r\"(0x4c484440u), \"r\"(x >> 16 & 0x7777u));\n", ind, "");
+            sb(b, "%*s        w0 |= (x & 0x8u) << 4 | (x & 0x80u) << 8 | (x & 0x800u) << 12 | (x & 0x8000u) << 16;\n", ind, "");
+            sb(b, "%*s        x >>= 16;\n%*s        w1 |= (x & 0x8u) << 4 | (x & 0x80u) << 8 | (x & 0x800u) << 12 | (x & 0x8000u) << 16;\n", ind, "", ind, "");
+            sb(b, "%*s        if (e < %d) *(uint2 *)((uint8_t *)xs + %s + (uint32_t)(q * %d + 2 * wd) * 4u) = make_uint2(w0, w1);\n%*s    }\n", ind, "", NE, bo, c->SW, ind, "");
+        }
+        sb(b, "%*s}\n", ind, "");
+        return;
+    }
     /* (a thread's words all loaded before any is widened and stored: the loop took one load's latency an element, the stage's
        copy at x4.7 the e4m3 mma's floor - store-only mode's 64 x 32 at 512^3. NWC_W4_BATCH=0: one after another) */
     const char *be = getenv("NWC_W4_BATCH");
@@ -2650,6 +2693,7 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
                j * c->nthr, NPOS, sc2 ? "uint16_t" : "uint8_t", bo, NPOS * c->SW * 4, j * c->nthr, sc2 ? "uint16_t" : "uint8_t", j); \
     } while (0)
     sb(b, "    if (act) {\n");
+    if (w4 && w4_hoist(c, cl)) mx4_hoist(b, c, s, cl, 4);
     if (c->ST == 2) {
         sb(b, "    {\n");
         MX_COPY("0", "0u", 8);
@@ -2761,6 +2805,22 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
             const int o = (int)((int64_t)i * c->T * KC);
             sb(b, "        uint4 an%d = __ldg(wa + ((%d + kc) * 32));\n        uint32_t sn%d = __ldg(wsa + ((%d + kc) * 32));\n", i, o, i, o);
         }
+    /* (the activations a step ahead: a step (a tap, an n tile pair) took its ldmatrix and scale bytes just before its mma,
+       and the asm statements keep their order, so every step waited out the shared-memory latency in front of its mma -
+       S2's 64 x 32 at 66x512^2 x3.2 its floor. Here the next step's fragments and scales are loaded before this step's
+       mma. Off by default: our SASS scheduler orders them itself. NWC_MX_BPF=1: on) */
+    const char *bpe = getenv("NWC_MX_BPF");
+    const int bpf = !tp && !c->sp && !c->f8 && bpe && !strcmp(bpe, "1");
+    const int nstep = KD * KH * KW * (c->NT / 2);
+#define MX_STEP_OFF(st) ((((st) / (c->NT / 2)) / (KH * KW) * c->PY + ((st) / (c->NT / 2)) / KW % KH) * c->PX + ((st) % (c->NT / 2)) * 2 * RS + \
+                         halo_x(c, ((st) / (c->NT / 2)) % KW))
+#define MX_STEP_LD(st, ind)                                                                                                           \
+    sb(b, "%*sasm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(bn0), \"=r\"(bn1), \"=r\"(bn2), \"=r\"(bn3) : \"r\"(lb));\n" \
+          "%*sxn0 = xsc[pb + %d], xn1 = xsc[pb + %d];\n", ind, "", MX_STEP_OFF(st) * c->SW * 4, ind, "", MX_STEP_OFF(st), MX_STEP_OFF(st) + RS)
+    if (bpf) {
+        sb(b, "        uint32_t bn0, bn1, bn2, bn3, xn0, xn1;\n");
+        MX_STEP_LD(0, 8);
+    }
     for (int tz = 0; !tp && !c->sp && tz < KD; tz++)
         for (int ty = 0; ty < KH; ty++)
             for (int tx = 0; tx < KW; tx++) {
@@ -2783,6 +2843,16 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
                 }
                 for (int j = 0; j < c->NT; j += 2) {   /* ldmatrix x4: matrices (j, K 0..15), (j, 16..31), (j + 1, ..) */
                     const int off = (tz * c->PY + ty) * c->PX + j * RS + halo_x(c, tx);
+                    if (bpf) {
+                        const int st = tap * (c->NT / 2) + j / 2;
+                        sb(b, "            { const uint32_t b0 = bn0, b1 = bn1, b2 = bn2, b3 = bn3, s0 = xn0, s1 = xn1;\n");
+                        if (st + 1 < nstep) MX_STEP_LD(st + 1, 14);
+                        for (int i = 0; i < c->MT; i++)
+                            sb(b, "              DC_MX%sMMA(d%d_%d, a%d, b0, b1, sa%d, s0); DC_MX%sMMA(d%d_%d, a%d, b2, b3, sa%d, s1);\n", f4 ? "4" : "", i, j, i, i,
+                               f4 ? "4" : "", i, j + 1, i, i);
+                        sb(b, "            }\n");
+                        continue;
+                    }
                     sb(b, "            { uint32_t b0, b1, b2, b3;\n");
                     sb(b, "              asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lb));\n",
                        off * c->SW * 4);
@@ -2814,6 +2884,8 @@ static void emit_fwd_mx(sbuf *b, const jprog *p, int ki, const dplan *c)
         }
     }
 #undef MX_SPFIX
+#undef MX_STEP_OFF
+#undef MX_STEP_LD
 #undef MX_COPY
 #undef MX_SCLOAD
 #undef MX_SCSTORE
