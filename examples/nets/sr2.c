@@ -987,6 +987,26 @@ static int sr2_main(int argc, char **argv)
     }
     const int num = argc > 2 && argv[2][0] >= '0' && argv[2][0] <= '9';   /* (train [steps [P]]: net.h's synthetic step, the smoke's) */
     if (argc > 3 && !num && !strcmp(argv[1], "train")) return sr2_cfg(), s2_train(argc, argv);
+    if (argc > 3 && !strcmp(argv[1], "pairdump")) {   /* sr2 pairdump INDEX OUTDIR: the held real pairs' raw u8 cubes, OUTDIR/K.lr / K.hr (diagnostics) */
+        ssr_pair *P = nullptr;
+        const int np = ssr_index(argv[2], &P);
+        for (int i = 0, k = 0; i < np; i++) {
+            if (!P[i].held || !P[i].real) continue;
+            uint8_t *lr = ssr_zread(P[i].dir, "lr.u8.zst", SC_ * SC_ * SC_), *hr = lr ? ssr_zread(P[i].dir, "hr.u8.zst", R4 * SC_ * R4 * SC_ * R4 * SC_) : nullptr;
+            if (hr) {
+                char o[700];
+                snprintf(o, sizeof o, "%s/%d.lr", argv[3], k);
+                FILE *f = fopen(o, "wb");
+                if (f) fwrite(lr, 1, (size_t)(SC_ * SC_ * SC_), f), fclose(f);
+                snprintf(o, sizeof o, "%s/%d.hr", argv[3], k);
+                f = fopen(o, "wb");
+                if (f) fwrite(hr, 1, (size_t)(R4 * SC_ * R4 * SC_ * R4 * SC_), f), fclose(f);
+                printf("%d\t%s\t%s\n", k++, P[i].scroll, P[i].dir);
+            }
+            free(lr), free(hr);
+        }
+        return free(P), 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "eval")) return sr2_cfg(), s2_eval(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "fmeval")) return sr2_cfg(), s2_fm_eval(argc, argv);
     return -1;
