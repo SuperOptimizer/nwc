@@ -3753,6 +3753,18 @@ static void wq_vload(sbuf *b, const jprog *p, const kern *k, int x, const char *
     sb(b, "%*s    } else\n%*s        for (int c = 0; c < 32; c++) d[c] = 0.f;\n%*s}\n", ind, "", ind, "", ind, "");
 }
 
+/* NWC_WQ_LANE=1: a wgq gather iteration wholly inside the tile (128 (jj + 1) <= ne) takes its channel as the lane, c =
+   threadIdx.x & 31, not e & 31 of the clamped e = min(e0, ne - 1): the same in every iteration, so the per-channel loads of the
+   fused operand (GroupNorm's scale and shift, the bias, the statistics: b4[t0], b5[t0], ... b14[t5]) are the same addresses in
+   all 16 of a thread's elements and mcc keeps one of each. The clamp hid that: 128 of mega2 a4's wgq q138bae8c77d8784a's 194
+   LDGs a thread, in own SASS and ptxas alike: 74 with it, 76 registers for 126. Job 1382 (vast, own SASS): mega2 a4 step
+   712.5 -> 696.7 ms (-2.2%), q3 1683.3 -> 1681.3. NWC_WQ_LANE=0: the clamped form */
+static int wq_lane(void)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_WQ_LANE") && !strcmp(getenv("NWC_WQ_LANE"), "0"));
+    return on;
+}
 static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
 {
     const kern *k = &p->k[ki];
@@ -3806,8 +3818,11 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
                     else sb(b, "                const int i = e %% %d, c = e / %d;\n", nv, nv);
                 } else {
                     sb(b, "            float val%d;\n            int sl%d;\n            {\n", jj, jj);
-                    sb(b, "                const int e0 = threadIdx.x + %d, e = e0 < %d ? e0 : %d;\n", 128 * jj, ne, ne - 1);
-                    if (cl) sb(b, "                const int i = e >> 5, c = e & 31;\n");
+                    if (cl && wq_lane() && 128 * (jj + 1) <= ne)
+                        sb(b, "                const int e0 = threadIdx.x + %d, i = (threadIdx.x >> 5) + %d, c = threadIdx.x & 31;\n", 128 * jj, 4 * jj);
+                    else sb(b, "                const int e0 = threadIdx.x + %d, e = e0 < %d ? e0 : %d;\n", 128 * jj, ne, ne - 1);
+                    if (cl && wq_lane() && 128 * (jj + 1) <= ne) {
+                    } else if (cl) sb(b, "                const int i = e >> 5, c = e & 31;\n");
                     else sb(b, "                const int i = e %% %d, c = e / %d;\n", nv, nv);
                 }
                 sb(b, "                const int cc = j * 32 + c, xx = x0 %s+ i, ok = xx >= 0 && xx < %lld%s;\n", x ? "- 1 " : "", W, c->wo && !x ? " && gok" : "");
