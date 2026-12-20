@@ -415,7 +415,7 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
         if (c < 2) setenv("NWC_ACT", fmt, 1), setenv("NWC_WG_MXPAD", "1", 1);
         if (c == 0) setenv("NWC_WG_MX", "1", 1);
         if (c == 1 || (c == 0 && gn == 2)) setenv("NWC_GEMM", "bf16", 1);
-        if (c == 0 && gn == 2) setenv("NWC_WGQ_VEC", "0", 1);   /* (conv: the GPU against itself with the prep's scalar loads, bit for bit) */
+        if (c == 0 && gn == 2) setenv("NWC_WGQ_VEC", "0", 1);   /* (conv: the GPU against itself with the prep's scalar loads, bit for bit; z-chunked: its sums in another order, 1e-5) */
         if (c == 1 && gn == 2 && Ci == 32) setenv("NWC_WGQ_XD", "1", 1);
         if (c == 1 && z0 == 2) setenv("NWC_WGQ_ZCAP", getenv("NWC_TEST_ZCAP") ? getenv("NWC_TEST_ZCAP") : "64K", 1);   /* (and with the CONV rounding x itself, off by default) */
         if (c == 1) setenv("NWC_POISON", "1", 1);   /* (the temporaries NaN before their first writer: a read of what the prep did not write fails) */
@@ -449,7 +449,7 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
     }
     /* (the emulation 3-5e-2 from f32 at fp8, 1-2e-1 at mx4; bf16 operands, the wgrad not on the block-scaled mma, about 4e-3:
        65fdf56 read the conv geometry as int64, every wgrad ran bf16 and this passed against itself) */
-    const int ok = e1 <= (gn == 2 ? 0 : gn ? 1e-2 : 1e-4) * mx && e2 <= 0.3 * mx && e2 > 1e-2 * mx && !unclamped;
+    const int ok = e1 <= (gn == 2 ? (z0 == 2 ? 1e-5 : 0) : gn ? 1e-2 : 1e-4) * mx && e2 <= 0.3 * mx && e2 > 1e-2 * mx && !unclamped;
     if (unclamped) printf("  wgrad %s z-chunked: a kernel loads g at an unclamped plane gz (one past g's last at a chunk's end)\n", fmt);
     printf("  wgrad %s%s%s%s %dx%d %dx%dx%dx%d: gpu against the emulation %.1e, the emulation against f32 %.1e%s\n", fmt, sr ? "+sr" : "", gn == 2 ? " conv" : gn ? " gn" : "", z0 == 2 ? " zpad0+zcap" : z0 ? " zpad0" : "", Ci, Co,
            N, D, H, W, e1 / mx, e2 / mx, ok ? "" : " FAIL");

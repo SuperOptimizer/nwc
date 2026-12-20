@@ -3030,7 +3030,8 @@ static void plan_gpu(jprog *p)
             int zero;
             nwc_conv_grid(k, l->grid, l->block, &l->shm, &zero);
             if (k->wpart) {   /* (its partials: rows past its chunks zeroed for the sum after it) */
-                if (nwc_conv_chunks(k) < k->wpartn) l->zero = k->wpart - 1, l->zbytes = (size_t)p->slot[k->wpart - 1].numel * sizeof(float);
+                if (k->wzn > 1 ? !k->wzs : nwc_conv_chunks(k) < k->wpartn)   /* (z-chunked: by the first chunk, the later adding: lower.c conv_partials) */
+                    l->zero = k->wpart - 1, l->zbytes = (size_t)p->slot[k->wpart - 1].numel * sizeof(float);
             } else if (zero) l->zero = k->out;
             work = 0;
         } else if (k->kind == K_GEMM) {

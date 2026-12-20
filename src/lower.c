@@ -2454,16 +2454,28 @@ static void conv_partials(lw *L, int ki)
     const char *e = getenv("NWC_WG_ATOMIC");
     jprog *p = L->p;
     const int out = p->k[ki].out;
-    /* (not a z-chunked weight gradient (kern wzn, NWC_WGQ_ZCAP): its chunks add into one output, the first zeroing it, atomically.
-       Each chunk had partials and a sum of its own: every sum stored the output over the last, and a later chunk added its rows
-       into partials no kernel had written - garbage, NaN where the arena held NaN bit patterns: mega2 P1024's student, its
-       weight gradients non-finite in step 1 (jobs 1347 1353), wg_mx under NWC_POISON (job 1367)) */
-    if ((e && strcmp(e, "0")) || p->slot[out].cl || p->slot[out].dt != NT_F32 || p->k[ki].wzn > 1) return;
-    const int64_t ch = nwc_conv_chunks(&p->k[ki]), W = p->slot[out].numel;
+    /* a z-chunked weight gradient (kern wzn, NWC_WGQ_ZCAP): its chunks' convs (ki, the first, to kl) share the partials, the
+       first storing its rows and the later adding theirs (the rows past the first's zeroed: jit.c), one sum after the last. Each
+       chunk had partials and a sum of its own: every sum stored the output over the last, and a later chunk added its rows into
+       partials no kernel had written - garbage, NaN where the arena held NaN bit patterns: mega2 P1024's student, its weight
+       gradients non-finite (jobs 1347 1353), wg_mx under NWC_POISON (job 1367) */
+    if ((e && strcmp(e, "0")) || p->slot[out].cl || p->slot[out].dt != NT_F32 || p->k[ki].wpart || (p->k[ki].wzn > 1 && p->k[ki].wzs)) return;
+    int kl = ki;
+    int64_t ch = nwc_conv_chunks(&p->k[ki]);
+    const int64_t W = p->slot[out].numel;
+    if (p->k[ki].wzn > 1)
+        for (int j = ki + 1, s = 1; j < p->nk && s < p->k[ki].wzn; j++)
+            if (p->k[j].kind == K_CONV && p->k[j].out == out && p->k[j].wzn == p->k[ki].wzn && p->k[j].wzs == s) {
+                const int64_t c = nwc_conv_chunks(&p->k[j]);
+                ch = c > ch ? c : ch, kl = j, s++;
+            }
     if (ch <= 1) return;
     const int ps = new_slot(p, NT_F32, ch * W);
-    p->k[ki].wpart = ps + 1, p->k[ki].wpartn = (int)ch;
-    x_load(&p->k[ki].p, ps, x_ci(&p->k[ki].p, 0));   /* (a parameter of the kernel) */
+    for (int j = ki; j <= kl; j++)
+        if (j == ki || (p->k[j].kind == K_CONV && p->k[j].out == out && p->k[j].wzn > 1)) {
+            p->k[j].wpart = ps + 1, p->k[j].wpartn = (int)ch;
+            x_load(&p->k[j].p, ps, x_ci(&p->k[j].p, 0));   /* (a parameter of the kernel) */
+        }
     kern *k = new_kern(L, out);
     xpool *x = &k->p;
     k->kind = K_MAP, k->redop = R_SUM, k->rank = 1, k->nred = 1;
@@ -2471,6 +2483,7 @@ static void conv_partials(lw *L, int ki)
     var_ext(k);
     const int i = x_var(x, 0), r = x_var(x, 1);
     k->root = x_load(x, ps, x_bin(x, B_ADD, x_bin(x, B_MUL, r, x_ci(x, W)), i));
+    ki = kl;
     if (ki + 2 < p->nk) {   /* right after the conv (a strided one's gather into W reads its output next) */
         const kern s = *k;
         memmove(&p->k[ki + 2], &p->k[ki + 1], (size_t)(p->nk - 2 - ki) * sizeof *p->k);
