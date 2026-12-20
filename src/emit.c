@@ -1895,6 +1895,91 @@ int64_t nwc_cu_cloop(const kern *k)
     if (k->fast && (k->redop == R_NONE || k->fastf)) return 0;   /* (a map with threads along another axis: emit_cu_kernel1's f32) */
     return prod(k->shape, 0, k->rank) / k->shape[1];
 }
+/* chop: a channel reduction whose outputs lie along two axes and whose summand is the product of a factor on one of them and a
+   factor on the other (a 1x1 conv's weight gradient [Co][Ci], sum over the positions of g[co] x[ci]): a thread a TA x TB tile of
+   outputs, each position's TA + TB factors made once and their TA TB products summed in registers, the block's 256 / P groups
+   (P threads cover the outputs) along the positions. Before (the lane-an-output body), each output made both factors itself, a
+   load, a decode and its index arithmetic a factor an output a position: mega2 train 3 256's [16][16] weight gradient was its
+   largest kernel, x14 its floor in mx4 (qa01447cd69b8cc2c, 70 ms) and x69 in bf16 mode (q1d40ec3852879ef1, 415 ms). The factors,
+   their axes, the tile; 0: not. Job 1424 (vast 5060 Ti, own SASS): mega2 train 3 256 a4 step 541 -> 489 ms (-9.6%; the kernel 61.0 ->
+   8.1 ms, x1.6), q3 1507 -> 1159 ms (-23%; 367 -> 19.3 ms, x3.2). NWC_CHOP=0: not; NWC_CHOP_T: the tile's side (4; 1, 2, 4 or 8, at most 16 outputs a thread) */
+typedef struct { int fa, fb, da, db, ta, tb; } chop_t;
+int nwc_chop_n;   /* (kernels emitted so: mx_test chop) */
+static void mark_reach(const kern *k, int e, char *u);
+static int chop_uses(const kern *k, int e, int d)
+{
+    char *u = calloc((size_t)k->p.n + 1, 1);
+    mark_reach(k, e, u);
+    int r = 0;
+    for (int i = 0; i < k->p.n && !r; i++) r = u[i] && k->p.x[i].k == X_VAR && k->p.x[i].a == d;
+    free(u);
+    return r;
+}
+static int chop_of(const jprog *p, const kern *k, chop_t *c)
+{
+    const char *e = getenv("NWC_CHOP");
+    if ((e && !strcmp(e, "0")) || !p || p->backend != BK_GPU || k->redop != R_SUM || k->nxo || k->rperm) return 0;
+    const xn *x = &k->p.x[k->root];
+    if (x->k != X_BIN || x->op != B_MUL || x->ty != TY_F) return 0;
+    int ax[2], n = 0;
+    for (int d = 0; d < k->rank; d++)
+        if (k->shape[d] > 1) {
+            if (n == 2) return 0;
+            ax[n++] = d;
+        }
+    if (n != 2) return 0;
+    int fa = x->a, fb = x->b;
+    const int a0 = chop_uses(k, fa, ax[0]), a1 = chop_uses(k, fa, ax[1]), b0 = chop_uses(k, fb, ax[0]), b1 = chop_uses(k, fb, ax[1]);
+    if (a0 && !a1 && !b0 && b1) c->da = ax[0], c->db = ax[1];
+    else if (!a0 && a1 && b0 && !b1) c->da = ax[1], c->db = ax[0];
+    else return 0;
+    c->fa = fa, c->fb = fb;
+    const char *te = getenv("NWC_CHOP_T");
+    const int T0 = te ? atoi(te) : 4;
+    if (T0 != 1 && T0 != 2 && T0 != 4 && T0 != 8) return 0;
+    const int64_t NA = k->shape[c->da], NB = k->shape[c->db];
+    c->ta = T0, c->tb = T0;
+    while (c->ta > 1 && NA % c->ta) c->ta /= 2;
+    while (c->tb > 1 && NB % c->tb) c->tb /= 2;
+    while (c->ta * c->tb > 16) c->ta > c->tb ? (c->ta /= 2) : (c->tb /= 2);
+    const int64_t P = NA / c->ta * (NB / c->tb), T = NA * NB;
+    if (P < 1 || P > 256 || 256 % P || T > 256 || c->ta * c->tb < 2) return 0;
+    if (getenv("NWC_CHOP_LOG")) fprintf(stderr, "chop: s%d: [%lld][%lld], tiles %d x %d, %lld positions\n", k->out, (long long)NA, (long long)NB, c->ta, c->tb, (long long)prod(k->red, 0, k->nred));
+    return 1;
+}
+/* chop's body: the block's sums of an output in sh[0][o], o < T (0 above: the lane-an-output body's sum of sh[0][j T + o] over j) */
+static void emit_chop(sbuf *b, const kern *k, const chop_t *c, int64_t R, int cfast)
+{
+    const int64_t NA = k->shape[c->da], NB = k->shape[c->db], T = prod(k->shape, 0, k->rank), NBT = NB / c->tb, P = NA / c->ta * NBT,
+                  NG = 256 / P, SA = prod(k->shape, c->da + 1, k->rank), SB = prod(k->shape, c->db + 1, k->rank);
+    const int ta = c->ta, tb = c->tb;
+    sb(b, "    __shared__ float shp[%lld][%lld];\n", (long long)NG, (long long)T);
+    sb(b, "    {\n        const int g = (int)threadIdx.x / %lld, tt = (int)threadIdx.x %% %lld, ca = tt / %lld * %d, cb = tt %% %lld * %d;\n", (long long)P,
+       (long long)P, (long long)NBT, ta, (long long)NBT, tb);
+    for (int i = 0; i < ta; i++)
+        for (int j = 0; j < tb; j++) sb(b, "        float c%d_%d = 0;\n", i, j);
+    sb(b, "        for (int64_t s = (int64_t)blockIdx.x * %lld + g; s < %s; s += (int64_t)%lld * gridDim.x) {\n            const int64_t q = s;\n",
+       (long long)NG, num('l', R), (long long)NG);
+    unravel_vars(b, k, k->rank, k->rank + k->nred, k->red, "q", 12);
+    fast_on = cfast;
+    for (int side = 0; side < 2; side++) {
+        const int n = side ? tb : ta, f = side ? c->fb : c->fa, d = side ? c->db : c->da;
+        for (int i = 0; i < n; i++) {
+            sb(b, "            float %c%d;\n            {\n                const int64_t v%d = %s + %d;\n", side ? 'y' : 'x', i, d, side ? "cb" : "ca", i);
+            emit_sub(b, k, f, 16);
+            sb(b, "                %c%d = t%d;\n            }\n", side ? 'y' : 'x', i, f);
+        }
+    }
+    fast_on = 0;
+    for (int i = 0; i < ta; i++)
+        for (int j = 0; j < tb; j++) sb(b, "            c%d_%d += x%d * y%d;\n", i, j, i, j);
+    sb(b, "        }\n");
+    for (int i = 0; i < ta; i++)
+        for (int j = 0; j < tb; j++)
+            sb(b, "        shp[g][(ca + %d) * %lld + (cb + %d) * %lld] = c%d_%d;\n", i, (long long)SA, j, (long long)SB, i, j);
+    sb(b, "    }\n    __syncthreads();\n    {\n        float a = 0;\n        if ((int)threadIdx.x < %lld)\n", (long long)T);
+    sb(b, "            for (int i = 0; i < %lld; i++) a += shp[i][threadIdx.x];\n        sh[0][threadIdx.x] = a;\n    }\n", (long long)NG);
+}
 static void emit_cu_kernel1(sbuf *b, const jprog *p, int ki);
 /* chv_loads' body (see there): its sums into sh[r][w TF + c] (w the warp, TF = 32), as the lane-a-channel body leaves them */
 static void emit_chv(sbuf *b, const jprog *p, const kern *k, lv *L, int NR, const int *roots, const char *aty, const char *ini, int sum,
@@ -2147,8 +2232,13 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         int cvl[CHV_MAX];
         int64_t cI0[CHV_MAX], cS[CHV_MAX];
         const int ncv = chv_loads(p, k, cvl, cI0, cS);
+        chop_t chp;
         if (ncv) emit_chv(b, p, k, &L, NR, roots, aty, ini, k->redop == R_SUM, R / F, ncv, cvl, cI0, cS);
-        else {
+        else if (chop_of(p, k, &chp)) {
+            const char *cfe = getenv("NWC_CHRED_FAST");
+            emit_chop(b, k, &chp, R, !(cfe && !strcmp(cfe, "0")));
+            nwc_chop_n++;
+        } else {
         for (int r = 0; r < NR; r++) sb(b, "    %s acc%d = %s;\n", aty, r, ini);
         sb(b, "    if (j < J) {\n        const int64_t p = o;\n");
         unravel_vars(b, k, 0, k->rank, k->shape, "p", 8);

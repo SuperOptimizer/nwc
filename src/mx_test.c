@@ -988,3 +988,55 @@ static int test_sq_stored(void)
     return sq_case("fp8", 0) | sq_case("mx4", 1) | sq_case("mx4", 0);
 }
 NWC_TEST_F(sq_stored, NWC_T_HW | NWC_T_PLAIN);
+/* emit.c chop (a 1x1 conv's [Co][Ci] weight gradient as a thread a tile of outputs, a position's factors made once) against the
+   lane-an-output body (NWC_CHOP=0) and a double reference: f32, then NWC_ACT=mx4 (the factors' decode in the tile) */
+extern int nwc_chop_n;
+static int test_chop(void)
+{
+    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    enum { C = 16, D = 16, H = 20, W = 24 };
+    const int64_t xs[5] = {1, C, D, H, W}, ws[5] = {C, C, 1, 1, 1}, S = (int64_t)D * H * W, nx = C * S, nw = C * C;
+    float *x = malloc(sizeof(float) * (size_t)nx), *u = malloc(sizeof(float) * (size_t)nx), *o[2][2];
+    uint64_t h = 7;
+    for (int64_t i = 0; i < nx; i++) h = nwc_hash(h, (uint64_t)i), x[i] = (float)((double)(h >> 11) * 0x1p-53 - 0.5), u[i] = (float)((double)(h & 0xffff) / 65536.0 - 0.5);
+    int bad = 0;
+    for (int f = 0; f < 2; f++) {
+        int nch = 0;
+        for (int m = 0; m < 2; m++) {
+            setenv("NWC_CHOP", m ? "1" : "0", 1);
+            if (f) setenv("NWC_ACT", "mx4", 1), setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "auto", 1);
+            nwc_jit_reset();
+            nwc_set_backend(BK_GPU);
+            const int n0 = nwc_chop_n;
+            nt W0 = nt_param("w0", 5, ws);
+            nt_init_uniform(W0, -0.1, 0.1, 3);
+            nt_step_begin();
+            nt X = nt_input(NT_F32, 5, xs, x), U = nt_input(NT_F32, 5, xs, u), g[2];
+            nt z = nt_silu(nt_conv(nt_silu(X), W0, nullptr, (int[]){0, 0, 0}, nullptr, 1));
+            nt_grad(nt_sum_all(nt_mul(z, U)), 2, (nt[]){W0, X}, g);
+            o[m][0] = malloc(sizeof(float) * (size_t)nw), nt_out(g[0], o[m][0]);
+            o[m][1] = malloc(sizeof(float) * (size_t)nx), nt_out(g[1], o[m][1]);
+            nt_step_end();
+            nt_free_all();
+            if (m) nch = nwc_chop_n - n0;
+            unsetenv("NWC_CHOP"), unsetenv("NWC_ACT"), unsetenv("NWC_GEMM"), setenv("NWC_PREC", "f32", 1);
+        }
+        double md = 0, mx = 0;
+        for (int64_t i = 0; i < nw; i++) {
+            const double d = fabs((double)o[0][0][i] - o[1][0][i]);
+            md = d > md ? d : md, mx = fabs(o[0][0][i]) > mx ? fabs(o[0][0][i]) : mx;
+        }
+        int64_t nxd = 0;
+        for (int64_t i = 0; i < nx; i++) nxd += memcmp(&o[0][1][i], &o[1][1][i], sizeof(float)) != 0;
+        const int fail = !(md <= 1e-5 * (mx > 1 ? mx : 1)) || nxd || nch < 1;
+        printf("  %s: chop kernels %d, weight gradient max |chop - lane| %.3g of max %.3g, data gradient values differing %lld%s\n", f ? "mx4" : "f32", nch, md, mx,
+               (long long)nxd, fail ? " FAIL" : "");
+        bad += fail;
+        for (int m = 0; m < 2; m++) free(o[m][0]), free(o[m][1]);
+    }
+    nwc_jit_reset();
+    nwc_set_backend(BK_CPU);
+    free(x), free(u);
+    return bad != 0;
+}
+NWC_TEST_F(chop, NWC_T_QUICK | NWC_T_PLAIN);
