@@ -2096,15 +2096,28 @@ static void *pin_room_get(size_t n, size_t *got)
     pthread_mutex_unlock(&pin_mu);
     return h;
 }
-static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X)
+/* the shared room as p's transfers' host memory: fetched each time, it may have grown */
+static void xhost_fetch(jprog *p)
 {
-    const int ov = p->backend == BK_GPU && stream;
-    if (i >= p->nk || p->xfi[i] >= p->xfi[i + 1]) return;
-    if (p->backend == BK_GPU && X == &p->xs && pin_share() && (!X->xhost || X->xreg == -1)) {   /* (the shared room: fetched each time, it may have grown) */
+    jxstate *X = &p->xs;
+    if (p->backend == BK_GPU && pin_share() && (!X->xhost || X->xreg == -1)) {
         X->xhost = pin_room_get(p->host_bytes ? p->host_bytes : 1, &X->xhn);
         X->xreg = -1;
         if (!X->xhost) X->xreg = 0;
     }
+}
+/* (a captured run's transfers name the room's address: its replay is the same run only while the room is where it was) */
+void *nwc_plan_xhost(jprog *p)
+{
+    if (!p->nxf) return nullptr;
+    xhost_fetch(p);
+    return p->xs.xhost;
+}
+static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X)
+{
+    const int ov = p->backend == BK_GPU && stream;
+    if (i >= p->nk || p->xfi[i] >= p->xfi[i + 1]) return;
+    if (X == &p->xs) xhost_fetch(p);
     if (!X->xhost) {
         if (p->backend == BK_GPU) {
             X->xhn = p->host_bytes ? p->host_bytes : 1;
