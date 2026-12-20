@@ -1537,6 +1537,24 @@ static double host_ram(void)
         }
     return lim > 0 && (ram <= 0 || lim < ram) ? lim : ram;
 }
+/* this process's resident host memory (kB field of /proc/self/status: VmRSS now, VmHWM its peak), bytes */
+static double proc_mem(const char *field)
+{
+    FILE *f = fopen("/proc/self/status", "r");
+    char ln[256];
+    double b = 0;
+    const size_t n = strlen(field);
+    while (f && fgets(ln, sizeof ln, f))
+        if (!strncmp(ln, field, n) && ln[n] == ':') b = atof(ln + n + 1) * 1024;
+    if (f) fclose(f);
+    return b;
+}
+static double ov_pred;   /* (the automatic choice's last predicted host peak, bytes: said with the measured one at exit) */
+static void ov_peak_say(void)
+{
+    if (!getenv("NWC_QUIET")) fprintf(stderr, "nwc plan: host peak %.1f GB (VmHWM; the offload choice predicted %.1f GB)\n", proc_mem("VmHWM") / 1e9, ov_pred / 1e9);
+}
+static size_t pin_room_held(void);
 int nwc_plan_last_bd, nwc_plan_last_rsplit, nwc_plan_last_written;   /* (tests: recomputed convs with bd; recomputed reductions with partials of their own; candidates refused, a buffer they read written again) */
 void nwc_plan(jprog *p)
 {
@@ -1665,8 +1683,8 @@ void nwc_plan(jprog *p)
        NWC_VRAM below a net test's step stopped its workers with "planned with host offload: not supported") */
     int allow_off = (!pm || strcmp(pm, "recompute")) && !only_cmp && !nwc_net_sync;
     const char *mo = getenv("NWC_MEM_OVERLAP");   /* (offloads on a copy stream: GPU) */
-    /* (unset, on the GPU under the device's own budget (not NWC_VRAM): overlapped while the offloads' host bytes stay within 60%
-       of the host's memory (its cgroup's limit, NWC_MEM_HOSTFRAC), planned again on the compute stream otherwise - mega2 P1024 on
+    /* (unset, on the GPU under the device's own budget (not NWC_VRAM): overlapped while the predicted host peak stays within 85%
+       of the host's memory (its cgroup's limit, NWC_MEM_HOSTFRAC; below), planned again on the compute stream otherwise - mega2 P1024 on
        a PRO 6000 (job 1381): 8978 ms a step overlapped against 9570, its 72 GB pinned killing a 123 GB pod (job 1375)) */
     const int ov_auto = !mo && gpu && autob;
     int overlap = (gpu && mo && strcmp(mo, "0")) || (mo && !strcmp(mo, "cpu")) || ov_auto;   /* (cpu: the plan on the CPU too, its copies in order: debugging) */
@@ -1774,16 +1792,27 @@ replan:;
     }
     if (nox && getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0"))
         fprintf(stderr, "nwc plan: %d compressed buffers offloaded instead (read by a recomputation or an equality)\n", nox);
-    if (ov_auto && noff) {   /* (overlapped or not: the host memory its offloads pin) */
+    if (ov_auto && noff) {   /* (overlapped or not: the host's predicted peak with the host memory its offloads pin) */
+        /* predicted: the process's resident memory now, plus the offloads' host bytes beyond the shared pinned room it holds (in
+           the resident already), plus headroom for what grows later (loaders, other programs: NWC_MEM_HOSTRES GB, default 16);
+           overlapped while it stays within 85% of the host's memory (its cgroup's limit; NWC_MEM_HOSTFRAC). mega2 P1024: 72.3 GB
+           pinned overlapped, killed on a 118 GB cgroup (job 1375); the distill peaked at 142 GB on 551 (job 1393) */
         double hb = 0;
         for (int s = 0; s < ns; s++) hb += v[s].mode == PM_OFF || v[s].mode == PM_OFFA ? (double)c.bytes[s] : 0;
-        const char *fe = getenv("NWC_MEM_HOSTFRAC");
-        const double fr = fe && atof(fe) > 0 ? atof(fe) : 0.6, ram = host_ram();
+        const char *fe = getenv("NWC_MEM_HOSTFRAC"), *re = getenv("NWC_MEM_HOSTRES");
+        const double fr = fe && atof(fe) > 0 ? atof(fe) : 0.85, ram = host_ram(), rss = proc_mem("VmRSS"), held = (double)pin_room_held(),
+                     res = (re ? atof(re) : 16) * 1e9, pred = rss + fmax(hb - held, 0) + res;
+        const int fits = pred <= fr * ram;
         if (!getenv("NWC_QUIET"))
-            fprintf(stderr, "nwc plan: offloads %s: %.1f GB of host memory pinned, %s %.0f%% of %.1f GB (NWC_MEM_OVERLAP unset)\n",
-                    overlap ? (hb <= fr * ram ? "overlapped on the copy stream" : "too many to overlap") : "on the compute stream", hb / 1e9,
-                    hb <= fr * ram ? "within" : "over", fr * 100, ram / 1e9);
-        if (overlap && hb > fr * ram) {
+            fprintf(stderr,
+                    "nwc plan: offloads %s: %.1f GB of host memory pinned; host peak predicted %.1f GB (resident %.1f, pinned room held %.1f, "
+                    "headroom %.1f), %s %.0f%% of %.1f GB (NWC_MEM_OVERLAP unset)\n",
+                    overlap ? (fits ? "overlapped on the copy stream" : "too many to overlap") : "on the compute stream", hb / 1e9, pred / 1e9,
+                    rss / 1e9, held / 1e9, res / 1e9, fits ? "within" : "over", fr * 100, ram / 1e9);
+        static int said;
+        if (!said++) atexit(ov_peak_say);
+        ov_pred = fmax(ov_pred, pred);
+        if (overlap && !fits) {
             overlap = 0;
             memcpy(v, v0, (size_t)ns * sizeof *v);
             nre = noff = ncmp = nit = nwin = 0, extra = 0;
@@ -2015,6 +2044,14 @@ static int pin_share(void)
     static int on = -1;
     if (on < 0) on = !(getenv("NWC_PIN_SHARE") && !strcmp(getenv("NWC_PIN_SHARE"), "0"));
     return on;
+}
+static size_t pin_room_held(void)
+{
+    if (!pin_share()) return 0;
+    pthread_mutex_lock(&pin_mu);
+    const size_t n = pin_room.n;
+    pthread_mutex_unlock(&pin_mu);
+    return n;
 }
 static void *pin_room_get(size_t n, size_t *got)
 {
