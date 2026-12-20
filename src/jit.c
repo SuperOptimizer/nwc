@@ -3512,10 +3512,27 @@ static int graphs_on(void)
     if (on < 0) on = !getenv("NWC_GRAPH") || strcmp(getenv("NWC_GRAPH"), "0");
     return on;
 }
+/* NWC_GRAPH_XFER=1: plans with host transfers captured too - refused under nvrm (mcuda's own driver, no libcuda in the process):
+   its replays computed zeros (mega ft2 loss 0, vast job 1494; /data/isel/m3/nvrm-graph-zeros.md has the repro). Libcuda only */
+static int libcuda_mapped(void)
+{
+    FILE *f = fopen("/proc/self/maps", "r");
+    char ln[512];
+    int got = 0;
+    while (f && !got && fgets(ln, sizeof ln, f)) got = strstr(ln, "libcuda.so") != nullptr;
+    if (f) fclose(f);
+    return got;
+}
 static int graph_xfer(void)
 {
     static int on = -1;
-    if (on < 0) on = getenv("NWC_GRAPH_XFER") && strcmp(getenv("NWC_GRAPH_XFER"), "0");
+    if (on < 0) {
+        on = getenv("NWC_GRAPH_XFER") && strcmp(getenv("NWC_GRAPH_XFER"), "0");
+        if (on && strcmp(getenv("NWC_GRAPH_XFER"), "force") && !libcuda_mapped()) {   /* (force: nvrm too, for its repro) */
+            fprintf(stderr, "nwc: NWC_GRAPH_XFER=1 refused: not under libcuda (nvrm's replays of captured transfer plans computed zeros, vast job 1494); uncaptured\n");
+            on = 0;
+        }
+    }
     return on;
 }
 
