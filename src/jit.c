@@ -3185,9 +3185,53 @@ static int nancheck(void)
     if (on < 0) on = getenv("NWC_NANCHECK") && strcmp(getenv("NWC_NANCHECK"), "0");
     return on;
 }
+/* a stored format's non-finite values (NWC_NANCHECK): bf16 with an all-ones exponent, e4m3's NaN codes (S1111111), a block's
+   e8m0 scale 0xff (NaN) - codes first, then the scales (mxq.inc nwc_ld8 / nwc_ld4). -1: not a format read here */
+static int64_t nan_stored(const jslot *q, const void *d, int64_t *first)
+{
+    const int dt = (int)q->dt;
+    if (dt != ST_BF16 && dt != ST_MX8 && dt != ST_MX4) return -1;
+    const size_t nb = nwc_slot_bytes(q);
+    uint8_t *h = malloc(nb);
+    ck(cudaMemcpy(h, d, nb, cudaMemcpyDeviceToHost), "nancheck");
+    int64_t bad = 0;
+    *first = -1;
+    if (dt == ST_BF16) {
+        for (int64_t j = 0; j < q->numel; j++)
+            if ((((const uint16_t *)h)[j] & 0x7f80) == 0x7f80) bad++, *first = *first < 0 ? j : *first;
+    } else {
+        const int64_t so = dt == ST_MX8 ? q->numel : q->numel / 2, ns = q->numel / nwc_slot_bw(q);
+        if (dt == ST_MX8)
+            for (int64_t j = 0; j < q->numel; j++)
+                if ((h[j] & 0x7f) == 0x7f) bad++, *first = *first < 0 ? j : *first;
+        for (int64_t j = 0; j < ns; j++)
+            if (h[so + j] == 0xff) bad++, *first = *first < 0 ? so + j : *first;
+    }
+    free(h);
+    return bad;
+}
 static void nancheck_slot(jprog *p, int i, void **B, int s, const char *what)
 {
     const jslot *q = &p->slot[s];
+    if (q->numel && !(getenv("NWC_NANCHECK_ST") && !strcmp(getenv("NWC_NANCHECK_ST"), "0"))) {   /* (stored formats too) */
+        int64_t f;
+        ck(cudaStreamSynchronize(gstream), "nancheck");
+        const int64_t nb = nan_stored(q, B[s], &f);
+        if (nb > 0) {
+            const kern *k = &p->k[i];
+            fprintf(stderr, "nancheck: kernel %d %s (kind %d) %s slot %d (stored dt %d cl %lld): %lld non-finite codes or scales, first byte %lld; %s\n", i,
+                    (p->kn ? p->kn[i] : kname(i)), k->kind, what, s, (int)q->dt, (long long)q->cl, (long long)nb, (long long)f, k->lop ? k->lop : "?");
+            const glaunch *l = &p->plan[i];
+            for (int a = 0; a < l->ns; a++) {
+                const jslot *r = &p->slot[l->sl[a]];
+                int64_t f2;
+                const int64_t n2 = nan_stored(r, B[l->sl[a]], &f2);
+                fprintf(stderr, "  arg b%d: kind %d dt %d cl %lld numel %lld%s%lld\n", l->sl[a], r->kind, r->dt, (long long)r->cl, (long long)r->numel,
+                        n2 >= 0 ? ", non-finite stored " : "", (long long)(n2 >= 0 ? n2 : 0));
+            }
+            exit(3);
+        }
+    }
     if (q->dt != NT_F32 || q->cl || !q->numel) return;
     float *h = malloc((size_t)q->numel * 4);
     const cudaError_t e = cudaStreamSynchronize(gstream);
@@ -3220,7 +3264,10 @@ static void nancheck_slot(jprog *p, int i, void **B, int s, const char *what)
                 for (int64_t j = 0; j < r->numel; j++) nb += !isfinite(g[j]);
                 free(g);
             }
-            fprintf(stderr, "  arg b%d: kind %d dt %d cl %lld numel %lld, %lld non-finite\n", l->sl[a], r->kind, r->dt, (long long)r->cl, (long long)r->numel, (long long)nb);
+            int64_t f2;
+            const int64_t n2 = r->numel && r->dt != NT_F32 ? nan_stored(r, B[l->sl[a]], &f2) : -1;
+            fprintf(stderr, "  arg b%d: kind %d dt %d cl %lld numel %lld, %lld non-finite%s\n", l->sl[a], r->kind, r->dt, (long long)r->cl, (long long)r->numel,
+                    (long long)(n2 > 0 ? n2 : nb), n2 >= 0 ? " (stored: codes / scales)" : r->dt != NT_F32 ? " (not read: its format)" : "");
         }
         exit(3);
     }
