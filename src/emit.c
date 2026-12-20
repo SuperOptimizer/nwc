@@ -1902,7 +1902,8 @@ int64_t nwc_cu_cloop(const kern *k)
    load, a decode and its index arithmetic a factor an output a position: mega2 train 3 256's [16][16] weight gradient was its
    largest kernel, x14 its floor in mx4 (qa01447cd69b8cc2c, 70 ms) and x69 in bf16 mode (q1d40ec3852879ef1, 415 ms). The factors,
    their axes, the tile; 0: not. Job 1424 (vast 5060 Ti, own SASS): mega2 train 3 256 a4 step 541 -> 489 ms (-9.6%; the kernel 61.0 ->
-   8.1 ms, x1.6), q3 1507 -> 1159 ms (-23%; 367 -> 19.3 ms, x3.2). NWC_CHOP=0: not; NWC_CHOP_T: the tile's side (4; 1, 2, 4 or 8, at most 16 outputs a thread) */
+   8.1 ms, x1.6), q3 1507 -> 1159 ms (-23%; 367 -> 19.3 ms, x3.2). NWC_CHOP=0: not; NWC_CHOP_T: the tile's side (8; 1, 2, 4 or 8; at most 16 outputs a thread
+   unless a warp holds whole groups, 64 then). Job 1433 (vast 5060 Ti): 8x8 against 4x4, the kernel a4 8.1 -> 6.2 ms (x1.2), q3 18.4 -> 7.1 ms (x1.2) */
 typedef struct { int fa, fb, da, db, ta, tb; } chop_t;
 int nwc_chop_n;   /* (kernels emitted so: mx_test chop) */
 static void mark_reach(const kern *k, int e, char *u);
@@ -1935,13 +1936,17 @@ static int chop_of(const jprog *p, const kern *k, chop_t *c)
     else return 0;
     c->fa = fa, c->fb = fb;
     const char *te = getenv("NWC_CHOP_T");
-    const int T0 = te ? atoi(te) : 4;
+    const int T0 = te ? atoi(te) : 8;
     if (T0 != 1 && T0 != 2 && T0 != 4 && T0 != 8) return 0;
     const int64_t NA = k->shape[c->da], NB = k->shape[c->db];
     c->ta = T0, c->tb = T0;
     while (c->ta > 1 && NA % c->ta) c->ta /= 2;
     while (c->tb > 1 && NB % c->tb) c->tb /= 2;
-    while (c->ta * c->tb > 16) c->ta > c->tb ? (c->ta /= 2) : (c->tb /= 2);
+    /* (64 outputs a thread where a warp holds whole groups - P <= 32: its sums across them by shuffles, a warp's into shared
+       memory; else 16, every group's there) */
+    while (c->ta * c->tb > 64) c->ta > c->tb ? (c->ta /= 2) : (c->tb /= 2);
+    const char *we = getenv("NWC_CHOP_WV");
+    while (c->ta * c->tb > 16 && (NA / c->ta * (NB / c->tb) > 32 || (we && !strcmp(we, "0")))) c->ta > c->tb ? (c->ta /= 2) : (c->tb /= 2);
     const int64_t P = NA / c->ta * (NB / c->tb), T = NA * NB;
     if (P < 1 || P > 256 || 256 % P || T > 256 || c->ta * c->tb < 2) return 0;
     if (getenv("NWC_CHOP_LOG")) fprintf(stderr, "chop: s%d: [%lld][%lld], tiles %d x %d, %lld positions\n", k->out, (long long)NA, (long long)NB, c->ta, c->tb, (long long)prod(k->red, 0, k->nred));
@@ -1952,8 +1957,10 @@ static void emit_chop(sbuf *b, const kern *k, const chop_t *c, int64_t R, int cf
 {
     const int64_t NA = k->shape[c->da], NB = k->shape[c->db], T = prod(k->shape, 0, k->rank), NBT = NB / c->tb, P = NA / c->ta * NBT,
                   NG = 256 / P, SA = prod(k->shape, c->da + 1, k->rank), SB = prod(k->shape, c->db + 1, k->rank);
-    const int ta = c->ta, tb = c->tb;
-    sb(b, "    __shared__ float shp[%lld][%lld];\n", (long long)NG, (long long)T);
+    const char *we = getenv("NWC_CHOP_WV");
+    const int ta = c->ta, tb = c->tb, wv = P <= 32 && ta * tb > 16 && !(we && !strcmp(we, "0"));   /* (wv: the groups of a warp summed by shuffles,
+       where the tile is too big for every group's sums in shared memory - with 4x4 that was 2.5% slower; NWC_CHOP_WV=0: not) */
+    sb(b, "    __shared__ float shp[%lld][%lld];\n", wv ? 8ll : (long long)NG, (long long)T);
     sb(b, "    {\n        const int g = (int)threadIdx.x / %lld, tt = (int)threadIdx.x %% %lld, ca = tt / %lld * %d, cb = tt %% %lld * %d;\n", (long long)P,
        (long long)P, (long long)NBT, ta, (long long)NBT, tb);
     for (int i = 0; i < ta; i++)
@@ -1974,11 +1981,18 @@ static void emit_chop(sbuf *b, const kern *k, const chop_t *c, int64_t R, int cf
     for (int i = 0; i < ta; i++)
         for (int j = 0; j < tb; j++) sb(b, "            c%d_%d += x%d * y%d;\n", i, j, i, j);
     sb(b, "        }\n");
+    if (wv) {
+        for (int i = 0; i < ta; i++)
+            for (int j = 0; j < tb; j++)
+                for (int64_t m = P; m < 32; m *= 2) sb(b, "        c%d_%d += __shfl_xor_sync(0xffffffffu, c%d_%d, %lld);\n", i, j, i, j, (long long)m);
+        sb(b, "        if (((int)threadIdx.x & 31) < %lld) {\n", (long long)P);
+    }
     for (int i = 0; i < ta; i++)
         for (int j = 0; j < tb; j++)
-            sb(b, "        shp[g][(ca + %d) * %lld + (cb + %d) * %lld] = c%d_%d;\n", i, (long long)SA, j, (long long)SB, i, j);
+            sb(b, "        shp[%s][(ca + %d) * %lld + (cb + %d) * %lld] = c%d_%d;\n", wv ? "threadIdx.x >> 5" : "g", i, (long long)SA, j, (long long)SB, i, j);
+    if (wv) sb(b, "        }\n");
     sb(b, "    }\n    __syncthreads();\n    {\n        float a = 0;\n        if ((int)threadIdx.x < %lld)\n", (long long)T);
-    sb(b, "            for (int i = 0; i < %lld; i++) a += shp[i][threadIdx.x];\n        sh[0][threadIdx.x] = a;\n    }\n", (long long)NG);
+    sb(b, "            for (int i = 0; i < %lld; i++) a += shp[i][threadIdx.x];\n        sh[0][threadIdx.x] = a;\n    }\n", wv ? 8ll : (long long)NG);
 }
 static void emit_cu_kernel1(sbuf *b, const jprog *p, int ki);
 /* chv_loads' body (see there): its sums into sh[r][w TF + c] (w the warp, TF = 32), as the lane-a-channel body leaves them */
