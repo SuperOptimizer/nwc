@@ -323,6 +323,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_PROFILE=min` | per-kernel fastest run (a shared GPU) |
 | `NWC_PROFILE_PARTS=1` | a kernel with a pre-pass or finish (GEMM split-K, block-scaled rounding): each part's device time per launch on stderr |
 | `NWC_PROFILE_TOP=n` | kernels listed (default 25) |
+| `MCUDA_PROF=phase` (+ `NWC_GRAPH=0`, `MCUDA_PROF_OUT=/abs/file`) | mcuda's own-stack cycle probes, any NVIDIA GPU, no counters: mean `%clock64` cycles a warp before the first `mma.` (`MCUDA_PROF_MARK`), across the MMAs, and after (the epilogue), one `mcuda-phase` line a kernel; own SASS and ptxas get the same probes (mcc >= 4466f5a) |
 | `NWC_PERFLINT=1` | perf sanitizer: slower paths taken, ranked by estimated ms lost, with fixes (`NWC_PERFLINT_TOP=n`, default 40) |
 | `NWC_REMARKS=path` | the remarks machine-readable (nwc-remark v1, nwc-kernel v1; `1`: stderr) |
 | `NWC_EXPLAIN=1` | as `nwc explain`: the per-kernel report with every layer's decisions |
