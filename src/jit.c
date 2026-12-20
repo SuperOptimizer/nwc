@@ -2749,7 +2749,7 @@ double nwc_pcie_bw(void)
     cudaFree(d);
     if (reg) cudaHostUnregister(h), munmap(h, n);
     else cudaFreeHost(h);
-    if (getenv("NWC_PLAN_VERBOSE"))
+    if (!getenv("NWC_QUIET"))   /* (once a process, the first plan with offloads: the figure the planner prices them at) */
         fprintf(stderr, "nwc plan: host link %.1f GB/s (offloads; measured %.1f GB/s, down %.1f, up %.1f, %zu MB)\n", bw / 1e9, meas / 1e9,
                 best[0] > 0 ? (double)n / (best[0] * 1e-3) / 1e9 : 0, best[1] > 0 ? (double)n / (best[1] * 1e-3) / 1e9 : 0, n >> 20);
     return bw;
