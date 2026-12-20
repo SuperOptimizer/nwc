@@ -403,6 +403,12 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
     for (int64_t i = 0; i < nx; i++) h = nwc_hash(h, (uint64_t)i), x[i] = (float)((double)(h >> 11) * 0x1p-53 - 0.5);
     for (int64_t i = 0; i < nw; i++) h = nwc_hash(h, (uint64_t)i), w[i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * 0.1);
     for (int64_t i = 0; i < ny; i++) h = nwc_hash(h, (uint64_t)i), r[i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * (getenv("NWC_TEST_RSCALE") ? atof(getenv("NWC_TEST_RSCALE")) : 1e-3));
+    if (getenv("NWC_TEST_ZERO")) {   /* (z-planes zero: g (ys) below plane D/2, x's (xs) from plane 2 D/3 - whole chunks of amax 0) */
+        for (int64_t i = 0; i < ny; i++)
+            if ((i / ((int64_t)H * W)) % D < D / 2) r[i] = 0.f;
+        for (int64_t i = 0; i < nx; i++)
+            if ((i / ((int64_t)H * W)) % xs[2] >= 2 * xs[2] / 3) x[i] = 0.f;
+    }
     if (sr) setenv("NWC_ACT_SR", "1", 1);
     for (int c = 0; c < 3; c++) {   /* the reference emulating it, the GPU, the reference in f32 */
         o[c] = malloc(sizeof(float) * (size_t)nw);
@@ -483,6 +489,10 @@ static int test_wg_mx(void)
         bad |= wg_case(fmt, 0, 1, 32, 32, 20, 8, 64, 0, 2);
         bad |= wg_case(fmt, 0, 1, 32, 32, 6, 5, 40, 0, 0);
         unsetenv("NWC_TEST_RSCALE");
+        setenv("NWC_TEST_ZERO", "1", 1), setenv("NWC_TEST_ZCAP", "200K", 1);   /* (whole z-chunks of g and of x zero: amax 0) */
+        bad |= wg_case(fmt, 1, 1, 32, 32, 20, 8, 64, 0, 2);
+        bad |= wg_case(fmt, 0, 1, 32, 32, 20, 8, 64, 2, 2);
+        unsetenv("NWC_TEST_ZERO"), unsetenv("NWC_TEST_ZCAP");
     }
     return bad;
 }
