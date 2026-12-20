@@ -710,6 +710,25 @@ static int qst_v32f4(void)
     const char *e = getenv("NWC_QST_V32F4");   /* (read each time, as NWC_QST_V32) */
     return !(e && !atoi(e));
 }
+/* whether node tgt is read by e at the variables v: a select's condition evaluated, its other arm not entered (bud: a budget
+   of nodes visited, below 0 when spent) */
+static _Thread_local int v32_dead[WV32];   /* (of qst_v32's last loads: not read at some point, a concat's arm) */
+int nwc_v32cat_n;   /* (v32 writers emitted with such a load: mx_test qst_cat) */
+static int v32_live(const kern *k, int e, int tgt, int64_t *v, int *bud)
+{
+    if (e < 0 || --*bud < 0) return 0;
+    if (e == tgt) return 1;
+    const xn *x = &k->p.x[e];
+    switch (x->k) {
+    case X_LOAD: case X_RAND: return v32_live(k, x->b, tgt, v, bud);
+    case X_UN: case X_CAST: case X_QUANT: return v32_live(k, x->a, tgt, v, bud);
+    case X_BIN: return v32_live(k, x->a, tgt, v, bud) || v32_live(k, x->b, tgt, v, bud);
+    case X_SEL:
+        if (v32_live(k, x->a, tgt, v, bud)) return 1;
+        return v32_live(k, nwc_ieval(&k->p, x->a, v) ? x->b : x->c, tgt, v, bud);
+    default: return 0;
+    }
+}
 static int qst_v32(const kern *k, int *lds)
 {
     const char *ev = getenv("NWC_QST_V32");   /* (read each time: mx_test qst_v32 turns it off) */
@@ -736,10 +755,33 @@ static int qst_v32(const kern *k, int *lds)
             }
             continue;
         }
-        /* (at the block's own channels: index c + a 32-aligned base, at a few points of the position) */
+        /* (at the block's own channels: index c + a 32-aligned base, at a few points of the position - where the load is
+           read there: a concat's arm under a select on the block (v32_live) is skipped where it is not, the same for the
+           block's 32 channels; NWC_QST_V32_CAT=0: not) */
+        const char *ce = getenv("NWC_QST_V32_CAT");
+        const int cat = !(ce && !strcmp(ce, "0"));
+        int dead = 0;
         for (int t = 0; t < 3; t++) {
             int64_t v[2 * NT_MAXDIM + 4] = {0};
             for (int d = 0; d < r; d++) v[d] = t == 0 ? 0 : t == 1 ? (k->shape[d] > 1) : k->shape[d] - 1;
+            if (cat) {
+                int nl1 = 0;
+                for (int c = 0; c < 32; c++) {
+                    int bud = 4096;
+                    v[r] = c;
+                    nl1 += v32_live(k, k->root, e, v, &bud);
+                    if (bud < 0) nl1 = -64;
+                }
+                v[r] = 0;
+                if (nl1 < 0 || (nl1 && nl1 != 32)) {
+                    if (getenv("NWC_QST_V32_WHY")) fprintf(stderr, "qst_v32 s%d: load s%d read on some of the block's channels (point %d)\n", k->out, l->a, t);
+                    return 0;
+                }
+                if (!nl1) {
+                    dead = 1;
+                    continue;
+                }
+            }
             const int64_t i0 = nwc_ieval(&k->p, l->b, v);
             int bad = i0 % 32 != 0;
             for (int c = 1; c < 32 && !bad; c++) {
@@ -752,6 +794,7 @@ static int qst_v32(const kern *k, int *lds)
             }
         }
         if (nl == WV32) return 0;
+        v32_dead[nl] = dead;
         lds[nl++] = e;
     }
     return nl;
@@ -823,6 +866,11 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         sb(b, "        const int64_t p = tb * 256 + threadIdx.x;\n        if (p < %s) {\n", num('l', total));
         unravel_vars(b, k, 0, r, k->shape, "p", 12);
         char tok[WV32][160], rep[WV32][32][96];
+        for (int j = 0; j < nv; j++)
+            if (v32_dead[j]) {
+                nwc_v32cat_n++;
+                break;
+            }
         for (int j = 0; j < nv; j++) {
             const xn *l = &k->p.x[vl[j]];
             const jslot *qj = &p->slot[l->a];
@@ -830,6 +878,8 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
             char *t = nwc_cu_sub(k, l->b, 16);
             sb(b, "%s                i%d = t%d;\n            }\n", t, j, l->b);
             free(t);
+            /* (a concat's arm where it is not read: its index anywhere in the slot or past it - its block's start, clamped) */
+            if (v32_dead[j]) sb(b, "            i%d = i%d & ~31ll;\n            i%d = i%d < 0 ? 0 : i%d > %s ? %s : i%d;\n", j, j, j, j, j, num('l', qj->numel - 32), num('l', qj->numel - 32), j);
             nwc_cu_load_text(tok[j], sizeof tok[j], p, l->a, l->b);
             if ((int)qj->dt == ST_MX4) {
                 sb(b, "            const uint4 qa%d = __ldg((const uint4 *)(b%d + i%d / 2));\n", j, l->a, j);
