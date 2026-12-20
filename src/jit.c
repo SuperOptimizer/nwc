@@ -753,11 +753,18 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
             best = i, area = a;   /* (sm_8x: 64 x 128 before 128 x 64) */
     }
     if (best >= 0) return best;
+    /* every tile with blocks enough more than half empty (a side under 16 or 32): the fullest tile, then the largest - the
+       largest alone took 128 x 64 for a 9 x 32 product (the 9-channel head's 1^3 weight gradient over 16.7M voxels, S2 on a
+       5090: 3.3 ms, 5x its floor) and for 1 x 134M x 27. NWC_GEMM_FULL=0: the largest */
+    const char *ef = getenv("NWC_GEMM_FULL");
+    const int full = !(ef && !strcmp(ef, "0"));
+    double fill = 0;
     for (int i = 0; i < nc; i++) {
         if (c[i].qs || ((c[i].aord != ao || c[i].bord != bo) && !gring(&c[i])) || c[i].bm * c[i].bn > gcap(&c[i]) || !nwc_gemm_ok(k, &c[i])) continue;
         const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb * c[i].split;
         const double a = (double)c[i].bm * c[i].bn;
-        if (blocks >= 2.0 * sms && a > area) best = i, area = a;
+        const double fl = full ? (double)(c[i].bm < k->gm ? c[i].bm : k->gm) * (double)(c[i].bn < k->gn ? c[i].bn : k->gn) / a : 0;
+        if (blocks >= 2.0 * sms && (fl > fill || (fl == fill && a > area))) best = i, area = a, fill = fl;
     }
     if (best >= 0) return best;
     for (int i = 0; i < nc; i++)
