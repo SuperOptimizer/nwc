@@ -1077,12 +1077,25 @@ static void shift_decl(sbuf *b, const kern *k, int ind)
 {
     if (k->shs1) sb(b, "%*sfloat sc = 0.f, nv = 0.f;\n%*sint hv = 0;\n", ind, "", ind, "");
 }
+/* NWC_ST_LDHOIST=1: the shift's operand made before "if (!hv)", not in it. It is what the sums after it read again, so made
+   where it is reached on every way, its loads dominate theirs and mcc's GVN keeps one (the bias b4[co] of mega2's mxf4 convs:
+   two LDGs an element, 60 a thread, where ptxas, hoisting the load out of the branch, has 32). Off by default until timed */
+static int st_ldhoist(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("NWC_ST_LDHOIST") && atoi(getenv("NWC_ST_LDHOIST")) > 0;
+    return on;
+}
 static void shift_get(sbuf *b, const kern *k, const dplan *c, int ind)
 {
     (void)c;
     if (!k->shs1) return;
     char *o = stat_text(k, k->shf, ind + 4);
-    sb(b, "%*sif (!hv) {\n%s%*ssc = t%d;\n%*shv = 1;\n%*s}\n%*snv += 1.f;\n", ind, "", o, ind + 4, "", k->shf, ind + 4, "", ind, "", ind, "");
+    if (st_ldhoist())
+        sb(b, "%*s{\n%s%*sif (!hv) {\n%*ssc = t%d;\n%*shv = 1;\n%*s}\n%*s}\n%*snv += 1.f;\n", ind, "", o, ind + 4, "", ind + 8, "", k->shf, ind + 8,
+           "", ind + 4, "", ind, "", ind, "");
+    else
+        sb(b, "%*sif (!hv) {\n%s%*ssc = t%d;\n%*shv = 1;\n%*s}\n%*snv += 1.f;\n", ind, "", o, ind + 4, "", k->shf, ind + 4, "", ind, "", ind, "");
     free(o);
 }
 /* the thread's float sums u[i] of a channel as doubles d[a]: a variance's as sums of x and x^2 (and the count) */
