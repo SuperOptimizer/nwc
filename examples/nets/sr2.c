@@ -987,11 +987,12 @@ static int sr2_main(int argc, char **argv)
     }
     const int num = argc > 2 && argv[2][0] >= '0' && argv[2][0] <= '9';   /* (train [steps [P]]: net.h's synthetic step, the smoke's) */
     if (argc > 3 && !num && !strcmp(argv[1], "train")) return sr2_cfg(), s2_train(argc, argv);
-    if (argc > 3 && !strcmp(argv[1], "pairdump")) {   /* sr2 pairdump INDEX OUTDIR: the held real pairs' raw u8 cubes, OUTDIR/K.lr / K.hr (diagnostics) */
+    if (argc > 3 && !strcmp(argv[1], "pairdump")) {   /* sr2 pairdump INDEX OUTDIR [deg]: the held real (or deg) pairs' raw u8 cubes, OUTDIR/K.lr / K.hr */
+        const int want = !(argc > 4 && !strcmp(argv[4], "deg"));
         ssr_pair *P = nullptr;
         const int np = ssr_index(argv[2], &P);
         for (int i = 0, k = 0; i < np; i++) {
-            if (!P[i].held || !P[i].real) continue;
+            if (!P[i].held || P[i].real != want) continue;
             uint8_t *lr = ssr_zread(P[i].dir, "lr.u8.zst", SC_ * SC_ * SC_), *hr = lr ? ssr_zread(P[i].dir, "hr.u8.zst", R4 * SC_ * R4 * SC_ * R4 * SC_) : nullptr;
             if (hr) {
                 char o[700];
