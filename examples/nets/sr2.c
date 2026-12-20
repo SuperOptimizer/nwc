@@ -356,14 +356,6 @@ static nt s2_loss(nt out, nt T, nt W, nt FG, nt real, int shift, nt *parts)
 }
 
 /* ---- eval ---- */
-typedef struct { char key[64]; double a[12]; int n; } s2_acc;   /* a: net (6 sr_score values), trilinear (6) */
-static s2_acc *acc_of(s2_acc *A, int *na, const char *key)
-{
-    for (int i = 0; i < *na; i++)
-        if (!strcmp(A[i].key, key)) return &A[i];
-    snprintf(A[*na].key, sizeof A[*na].key, "%s", key);
-    return &A[(*na)++];
-}
 static int s2_eval_run(const ssr_pair *P, int np, int held, int max)
 {
     const int64_t c = envi("SR2_EVALCROP", 48), n = R4 * c, N = n + 2 * MG, C = SC_;
@@ -371,9 +363,8 @@ static int s2_eval_run(const ssr_pair *P, int np, int held, int max)
     s2_alloc(&s, c);
     float *y = nt_host_alloc(sizeof(float) * (size_t)(2 * n * n * n)), *tr = malloc(sizeof(float) * (size_t)(n * n * n));
     float *xi = nt_host_alloc(sizeof(float) * (size_t)(c * c * c)), *ci = nt_host_alloc(sizeof(float) * C * C * C), *um = nt_host_alloc(sizeof(float));
-    static s2_acc A[160];
-    memset(A, 0, sizeof A);
-    int na = 0, seen = 0;
+    int seen = 0;
+    sr_acc_reset();
     for (int i = 0; i < np && seen < max; i++) {
         if (P[i].held != held) continue;
         uint8_t *lr = ssr_zread(P[i].dir, "lr.u8.zst", C * C * C), *hr = lr ? ssr_zread(P[i].dir, "hr.u8.zst", R4 * C * R4 * C * R4 * C) : nullptr;
@@ -392,25 +383,11 @@ static int s2_eval_run(const ssr_pair *P, int np, int held, int max)
         ssr_tri(s.x, c, R4, tr);
         double a[12];
         sr_score(y, s.t, s.m, n, MG, 2, R4, sh, a), sr_score(tr, s.t, s.m, n, MG, 2, R4, sh, a + 6);
-        char key[64];
-        for (int k = 0; k < 2; k++) {
-            snprintf(key, sizeof key, "%s %s", P[i].real ? "real" : "deg", k ? P[i].scroll : "all");
-            s2_acc *q = acc_of(A, &na, key);
-            for (int j = 0; j < 12; j++) q->a[j] += a[j];
-            q->n++;
-            if (na > 150) break;
-        }
+        sr_acc_add(&P[i], a);
         seen++;
         free(lr), free(hr);
     }
-    for (int k = 0; k < na; k++) {
-        const double *a = A[k].a, m = A[k].n;
-        printf("sr2 eval %s %-22s %3d pairs: PSNR net %.2f tri %.2f (%+.2f); edges %.2f %.2f (%+.2f); aligned %.2f %.2f (%+.2f), edges %.2f %.2f (%+.2f); "
-               "sharp %.3f %.3f; shift %.2f %.2f\n",
-               held ? "held" : "train", A[k].key, A[k].n, a[0] / m, a[6] / m, (a[0] - a[6]) / m, a[1] / m, a[7] / m, (a[1] - a[7]) / m, a[2] / m,
-               a[8] / m, (a[2] - a[8]) / m, a[3] / m, a[9] / m, (a[3] - a[9]) / m, a[4] / m, a[10] / m, a[5] / m, a[11] / m);
-    }
-    fflush(stdout);
+    sr_acc_print("sr2", held);
     s2_free(&s), nt_host_free(y), free(tr), nt_host_free(xi), nt_host_free(ci), nt_host_free(um);
     return seen ? 0 : -1;
 }

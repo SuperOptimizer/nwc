@@ -555,6 +555,9 @@ static int ssr_eval_run(const ssr_pair *P, int np, int held, int max)
     float *t = malloc((size_t)(n * n * n) * sizeof *t), *m = malloc((size_t)(n * n * n) * sizeof *m), *tr = malloc((size_t)(n * n * n) * sizeof *tr);
     double acc[2][4] = {{0}};
     int cnt[2] = {0}, seen = 0;
+    const int sc2 = getenv("SSR_SCORE2") && atoi(getenv("SSR_SCORE2")), N2 = (int)(n + 8);
+    float *tm2 = sc2 ? malloc(sizeof(float) * (size_t)N2 * N2 * N2) : nullptr, *mm2 = sc2 ? malloc(sizeof(float) * (size_t)N2 * N2 * N2) : nullptr;
+    if (sc2) sr_acc_reset();
     for (int i = 0; i < np && seen < max; i++) {
         if (P[i].held != held) continue;
         uint8_t *lr = ssr_zread(P[i].dir, "lr.u8.zst", C * C * C), *hr = lr ? ssr_zread(P[i].dir, "hr.u8.zst", R * C * R * C * R * C) : nullptr;
@@ -576,6 +579,12 @@ static int ssr_eval_run(const ssr_pair *P, int np, int held, int max)
         ssr_tri(x, c, R, tr);
         double a, e, ta, te;
         ssr_psnr(y, t, m, n, R, sh, &a, &e), ssr_psnr(tr, t, m, n, R, sh, &ta, &te);
+        if (sc2) {   /* (SSR_SCORE2=1: sr2's scores too, per kind and scroll: aligned, sharpness) */
+            double a12[12];
+            sr_target_margin(hr, C, R, o, c, 4, mh, sh, tm2, mm2);
+            sr_score(y, tm2, mm2, n, 4, 2, R, sh, a12), sr_score(tr, tm2, mm2, n, 4, 2, R, sh, a12 + 6);
+            sr_acc_add(&P[i], a12);
+        }
         const int k = P[i].real;
         acc[k][0] += a, acc[k][1] += e, acc[k][2] += ta, acc[k][3] += te, cnt[k]++, seen++;
         free(lr), free(hr);
@@ -586,6 +595,7 @@ static int ssr_eval_run(const ssr_pair *P, int np, int held, int max)
                    held ? "held" : "train", k ? "real" : "deg", cnt[k], tw ? "2x^2" : "net", acc[k][0] / cnt[k], acc[k][2] / cnt[k],
                    (acc[k][0] - acc[k][2]) / cnt[k], tw ? "2x^2" : "net", acc[k][1] / cnt[k], acc[k][3] / cnt[k], (acc[k][1] - acc[k][3]) / cnt[k]);
     fflush(stdout);
+    if (sc2) sr_acc_print("scrollsr", held), free(tm2), free(mm2);
     nt_host_free(x), nt_host_free(y), free(t), free(m), free(tr);
     if (y1) nt_host_free(y1);
     return cnt[0] + cnt[1] ? 0 : -1;

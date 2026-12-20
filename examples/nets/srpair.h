@@ -156,14 +156,15 @@ static void sr_score(const float *p, const float *tm, const float *mm, int64_t n
     for (int dz = -A; dz <= A; dz++)
         for (int dy = -A; dy <= A; dy++)
             for (int dx = -A; dx <= A; dx++) {
-                sr_shift(tm, mm, n, M, (const int[]){dz, dy, dx}, t, m);
+                const int64_t N = n + 2 * M;
                 double s0 = 0, q0 = 0, k = 0, ts = 0, tq = 0, pt = 0;
                 for (int64_t a = bd; a < n - bd; a += 2)
                     for (int64_t b = bd; b < n - bd; b += 2)
                         for (int64_t d = bd; d < n - bd; d += 2) {
-                            const int64_t i = (a * n + b) * n + d;
-                            if (!m[i]) continue;
-                            s0 += p[i], q0 += (double)p[i] * p[i], ts += t[i], tq += (double)t[i] * t[i], pt += (double)p[i] * t[i], k++;
+                            const int64_t i = (a * n + b) * n + d, j = ((a + M + dz) * N + b + M + dy) * N + d + M + dx;
+                            if (!mm[j]) continue;
+                            const double tj = tm[j];
+                            s0 += p[i], q0 += (double)p[i] * p[i], ts += tj, tq += tj * tj, pt += (double)p[i] * tj, k++;
                         }
                 if (k < 100) continue;
                 const double pm = s0 / k, pv = fmax(q0 / k - pm * pm, 1e-12), tmn = ts / k, tv = fmax(tq / k - tmn * tmn, 1e-12);
@@ -203,4 +204,47 @@ static void sr_score(const float *p, const float *tm, const float *mm, int64_t n
             }
     o[4] = gt > 0 ? gp / gt : 0, o[5] = sqrt((double)(bs[0] * bs[0] + bs[1] * bs[1] + bs[2] * bs[2]));
     free(g), free(gs), free(t), free(m);
+}
+/* the evals' per kind and per scroll means of sr_score's values for the net (a[0..5]) and trilinear (a[6..11]) */
+typedef struct { char key[64]; double a[12]; int n; } sr_acc;
+static sr_acc SR_A[160];
+static int SR_NA;
+static void sr_acc_reset(void) { memset(SR_A, 0, sizeof SR_A), SR_NA = 0; }
+static void sr_acc_add(const ssr_pair *q, const double *a)
+{
+    for (int k = 0; k < 2; k++) {
+        char key[64];
+        snprintf(key, sizeof key, "%s %s", q->real ? "real" : "deg", k ? q->scroll : "all");
+        int i = 0;
+        while (i < SR_NA && strcmp(SR_A[i].key, key)) i++;
+        if (i == SR_NA) {
+            if (SR_NA == 160) return;
+            snprintf(SR_A[SR_NA++].key, sizeof SR_A[0].key, "%s", key);
+        }
+        for (int j = 0; j < 12; j++) SR_A[i].a[j] += a[j];
+        SR_A[i].n++;
+    }
+}
+static void sr_acc_print(const char *who, int held)
+{
+    for (int k = 0; k < SR_NA; k++) {
+        const double *a = SR_A[k].a, m = SR_A[k].n;
+        printf("%s eval %s %-22s %3d pairs: PSNR net %.2f tri %.2f (%+.2f); edges %.2f %.2f (%+.2f); aligned %.2f %.2f (%+.2f), edges %.2f %.2f (%+.2f); "
+               "sharp %.3f %.3f; shift %.2f %.2f\n",
+               who, held ? "held" : "train", SR_A[k].key, SR_A[k].n, a[0] / m, a[6] / m, (a[0] - a[6]) / m, a[1] / m, a[7] / m, (a[1] - a[7]) / m, a[2] / m,
+               a[8] / m, (a[2] - a[8]) / m, a[3] / m, a[9] / m, (a[3] - a[9]) / m, a[4] / m, a[10] / m, a[5] / m, a[11] / m);
+    }
+    fflush(stdout);
+}
+/* the (R c)^3 target of the c^3 input crop at o with a margin of M voxels a side ((R c + 2M)^3; R o >= M, R (o + c) + M <= R C),
+   z-scored by (mh, sh), and its foreground */
+static void sr_target_margin(const uint8_t *hr, int64_t C, int R, const int64_t o[3], int64_t c, int64_t M, double mh, double sh, float *tm, float *mm)
+{
+    const int64_t S = R * C, N = R * c + 2 * M;
+    for (int64_t a = 0; a < N; a++)
+        for (int64_t b = 0; b < N; b++)
+            for (int64_t d = 0; d < N; d++) {
+                const uint8_t u = hr[((R * o[0] - M + a) * S + R * o[1] - M + b) * S + R * o[2] - M + d];
+                tm[(a * N + b) * N + d] = (float)((u - mh) / sh), mm[(a * N + b) * N + d] = u > 0;
+            }
 }
