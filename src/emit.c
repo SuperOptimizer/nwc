@@ -703,11 +703,12 @@ static int qst_small(const kern *k)
 enum { WV32 = 4 };
 /* NWC_QST_V32F4=1: qst_v32 for mx4 too - an mx4 writer, and mx4 operands (one uint4 and a scale byte a block). mega2 a4's
    store-mx4 writers of stored mx4 conv outputs (q710f78bcbf7ac9d7: a tile of 32 positions through shared memory, a nibble a
-   load, two barriers a tile) ran at 4-6x their floor. Off by default until timed */
+   load, two barriers a tile) ran at 4-6x their floor. Job 1398 (vast, own SASS): mega2 a4 step 736.0 -> 719.4 ms (-2.3%),
+   kernels 2577 -> 2490 ms; q3 1681.5 -> 1679.6. NWC_QST_V32F4=0: the tile form */
 static int qst_v32f4(void)
 {
     const char *e = getenv("NWC_QST_V32F4");   /* (read each time, as NWC_QST_V32) */
-    return e && atoi(e) > 0;
+    return !(e && !atoi(e));
 }
 static int qst_v32(const kern *k, int *lds)
 {
