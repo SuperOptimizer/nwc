@@ -27,7 +27,7 @@ static int test_mx_codec(void)
         if ((c & 0x7f) != 0x7f && nwc_enc_e4m3(nwc_dec_e4m3(c)) != (c == 0x80 ? 0x80u : c)) bad++, printf("  e4m3 code %02x\n", c);
     /* enc(q(y)) = enc(dec(enc(y))) = enc(y): the kernels' fp8 stores without stochastic rounding encode y itself (conv_cu.c, emit.c).
        Every float whose low 11 mantissa bits are 0, 1, 0x3ff, 0x400, 0x401 or 0x7ff (the ties and their neighbours: e4m3 keeps at
-       most 3 of the 23 bits); NWC_ENCCHK_ALL=1: all 2^32 (15 s; none differ, 2026-12-10) */
+       most 3 of the 23 bits); NWC_ENCCHK_ALL=1: all 2^32 (15 s; none differ, 2026-12-10; e2m1 too, 42 s, 2026-12-20) */
     const int all = getenv("NWC_ENCCHK_ALL") != 0;
     static const uint32_t lo[6] = {0, 1, 0x3ff, 0x400, 0x401, 0x7ff};
     for (uint64_t hi = 0; hi < (all ? 1ull << 32 : 1ull << 21); hi++)
@@ -35,7 +35,11 @@ static int test_mx_codec(void)
             const uint32_t u = all ? (uint32_t)hi : (uint32_t)(hi << 11 | lo[l]);
             const unsigned e = nwc_enc_e4m3(nwc_float(u));
             if (nwc_enc_e4m3(nwc_q_e4m3(nwc_float(u), 0, 0)) != e && bad++ < 4) printf("  enc(q(%08x)) != enc\n", u);
+            /* (e2m1 the same: the mx4 stores encode y itself too, emit.c / conv_cu.c nwc_q4_requant) */
+            if (nwc_e2m1(nwc_q_e2m1(nwc_float(u), 0, 0)) != nwc_e2m1(nwc_float(u)) && bad++ < 8) printf("  e2m1 enc(q(%08x)) != enc\n", u);
         }
+    for (unsigned c = 0; c < 16; c++)   /* every e2m1 code decodes and encodes back (-0 too) */
+        if (nwc_e2m1(e2m1_dec(c)) != c) bad++, printf("  e2m1 code %x\n", c);
     uint64_t h = 1;
     for (int i = 0; i < 200000; i++) {   /* round to nearest = ref.c's e4m3 / e2m1 */
         h = nwc_hash(h, (uint64_t)i);
@@ -731,6 +735,84 @@ static int test_q8_store_bytes(void)
     return bad;
 }
 NWC_TEST_F(q8_store_bytes, NWC_T_PLAIN);   /* (it sets NWC_ACT / NWC_GEMM itself) */
+/* the mx4 stores encode y itself (enc(dec(enc(y))) = enc(y): mx_codec) - the block's scale comes from y before either, so it is the
+   same too: adversarial blocks through the GPU writers (the v32 thread-a-block form and the tile form) against the
+   quantize-first kernels (nwc_q8_requant), every byte: a block max just under and at each power of two of e2m1's top (6 * 2^k
+   (1 - 2^-24), 6 * 2^k, 5.9 rounding up to 6), the grid's ties (0.25, 0.75 ... 5 of the scale) and their neighbours,
+   saturation (values past 6 of the scale), maxima at FLT_MIN and below (a flushed block), all zero, -0, Inf and NaN */
+static void q4_blocks(float *x, int64_t npos)
+{
+    uint64_t h = 3;
+    for (int64_t p = 0; p < npos; p++) {
+        const int kind = (int)(p % 12), k = (int)(p / 12 % 40) - 20;   /* (k: the block's power of two) */
+        const float sc = ldexpf(1.f, k);
+        for (int c = 0; c < 32; c++) {
+            h = nwc_hash(h, (uint64_t)(p * 32 + c));
+            const float r = (float)((double)(h >> 11) * 0x1p-53 * 2 - 1);
+            static const float ties[16] = {.25f, .75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.f, -.25f, -.75f, -1.25f, -2.5f, -5.f, .2499999f, .2500001f, 4.999999f, 5.000001f};
+            float v = r * 6 * sc;
+            switch (kind) {
+            case 0: v = c == 7 ? 6 * sc * (1 - 0x1p-24f) : v * .9f; break;
+            case 1: v = c == 3 ? -6 * sc : v * .99f; break;
+            case 2: v = c == 0 ? 5.9f * sc : v * .9f; break;
+            case 3: v = ties[c % 16] * sc * (c == 31 ? 1.2f : 1); break;
+            case 4: v = c == 5 ? 6 * sc * 1.0000001f : v; break;
+            case 5: v = c < 2 ? 7 * sc : v; break;
+            case 6: v = r * 0x1p-127f; break;
+            case 7: v = c == 9 ? 0x1p-126f : r * 0x1p-126f; break;
+            case 8: v = c % 2 ? -0.f : 0.f; break;
+            case 9: v = c == 4 ? INFINITY : v; break;
+            case 10: v = c == 6 ? NAN : v; break;
+            default: v = c == 31 ? 3 * sc * (1 + 0x1p-23f) : v * .5f; break;
+            }
+            x[c * npos + p] = v;
+        }
+    }
+}
+static int test_q4_store_blocks(void)
+{
+    if (!have_gpu() || !nwc_gpu_has(GPU_MXMMA)) return NWC_SKIP;   /* (NWC_PREC=auto's mx4 operands: the block-scaled mma's) */
+    const int64_t sh[5] = {1, 32, 4, 6, 20}, npos = 4 * 6 * 20, n = 32 * npos;
+    float *x = malloc(sizeof(float) * (size_t)n), *w = calloc(32 * 32, sizeof(float)), *o[2][2];
+    q4_blocks(x, npos);
+    for (int i = 0; i < 32; i++) w[i * 32 + i] = 1;   /* (identity 1x1 convs: the first's epilogue stores x's blocks, the second reads codes) */
+    /* (a per-channel factor on the stored codes: the v32 / tile writer's blocks, maxima pushed to 6 * 2^k's neighbours and ties) */
+    static const float gf[32] = {1, .75f, 1.0000001f, 5.9f / 6, 1.25f, -1, .5f, 0x1p-130f, 3, 1.5f, .9999999f, 2.5f / 3, 1.75f, 5.f / 6, 7.f / 6, 1e30f,
+                                 1, .25f, 6, 1.0833333f, .625f, -.75f, 1.1666666f, 0x1p-126f, 4.f / 3, .3333333f, 0, -0.f, 1.2f, .8f, 1.4f, 11.f / 12};
+    setenv("NWC_ACT", "mx4", 1), setenv("NWC_PREC", "auto", 1), setenv("NWC_GEMM", "bf16", 1);
+    int bad = 0;
+    for (int v = 0; v < 2; v++) {   /* (v 0: the v32 writer; 1: NWC_QST_V32=0, the tile form) */
+        if (v) setenv("NWC_QST_V32", "0", 1);
+        for (int r = 0; r < 2; r++) {
+            nwc_q8_requant = r;
+            nwc_jit_reset();
+            nwc_set_backend(BK_GPU);
+            nt W = nt_param("w", 5, (int64_t[]){32, 32, 1, 1, 1}), G = nt_param("g", 5, (int64_t[]){1, 32, 1, 1, 1});
+            nt_param_set(W, w), nt_param_set(G, gf);
+            nt_step_begin();
+            nt h = nt_conv(nt_input(NT_F32, 5, sh, x), W, nullptr, (int[]){0, 0, 0}, nullptr, 1);
+            nt y = nt_mul(h, nt_expand(G, 5, sh));
+            o[v][r] = malloc(sizeof(float) * (size_t)n * 2);
+            nt_out(nt_conv(h, W, nullptr, (int[]){0, 0, 0}, nullptr, 1), o[v][r]);
+            nt_out(nt_conv(y, W, nullptr, (int[]){0, 0, 0}, nullptr, 1), o[v][r] + n);
+            nt_step_end();
+            nt_free_all();
+        }
+        nwc_q8_requant = 0;
+        int64_t nd = 0, nn = 0;
+        for (int64_t i = 0; i < 2 * n; i++) nd += memcmp(&o[v][0][i], &o[v][1][i], sizeof(float)) != 0, nn += o[v][0][i] != o[v][0][i];
+        printf("  %s writer: %lld of %lld values differ from the quantize-first kernels' (%lld NaN)%s\n", v ? "tile" : "v32", (long long)nd, (long long)(2 * n), (long long)nn,
+               nd ? " FAIL" : "");
+        bad |= nd != 0;
+    }
+    unsetenv("NWC_ACT"), unsetenv("NWC_QST_V32"), unsetenv("NWC_GEMM"), setenv("NWC_PREC", "f32", 1);
+    nwc_jit_reset();
+    nwc_set_backend(BK_CPU);
+    for (int v = 0; v < 2; v++) free(o[v][0]), free(o[v][1]);
+    free(x), free(w);
+    return bad;
+}
+NWC_TEST_F(q4_store_blocks, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_ACT itself) */
 
 /* a stored format's writer computing its operand, an elementwise node read by other kernels too (lower.c qabs): the stem and the
    residual block of mega's WSM encoder at 192^3 (conv, channel LayerNorm, ReLU; a residual add), fp8, inference. The norm's map
