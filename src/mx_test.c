@@ -402,7 +402,7 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
     uint64_t h = 7;
     for (int64_t i = 0; i < nx; i++) h = nwc_hash(h, (uint64_t)i), x[i] = (float)((double)(h >> 11) * 0x1p-53 - 0.5);
     for (int64_t i = 0; i < nw; i++) h = nwc_hash(h, (uint64_t)i), w[i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * 0.1);
-    for (int64_t i = 0; i < ny; i++) h = nwc_hash(h, (uint64_t)i), r[i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * 1e-3);
+    for (int64_t i = 0; i < ny; i++) h = nwc_hash(h, (uint64_t)i), r[i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * (getenv("NWC_TEST_RSCALE") ? atof(getenv("NWC_TEST_RSCALE")) : 1e-3));
     if (sr) setenv("NWC_ACT_SR", "1", 1);
     for (int c = 0; c < 3; c++) {   /* the reference emulating it, the GPU, the reference in f32 */
         o[c] = malloc(sizeof(float) * (size_t)nw);
@@ -411,7 +411,8 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
         if (c == 1 || (c == 0 && gn == 2)) setenv("NWC_GEMM", "bf16", 1);
         if (c == 0 && gn == 2) setenv("NWC_WGQ_VEC", "0", 1);   /* (conv: the GPU against itself with the prep's scalar loads, bit for bit) */
         if (c == 1 && gn == 2 && Ci == 32) setenv("NWC_WGQ_XD", "1", 1);
-        if (c == 1 && z0 == 2) setenv("NWC_WGQ_ZCAP", "64K", 1);   /* (and with the CONV rounding x itself, off by default) */
+        if (c == 1 && z0 == 2) setenv("NWC_WGQ_ZCAP", getenv("NWC_TEST_ZCAP") ? getenv("NWC_TEST_ZCAP") : "64K", 1);   /* (and with the CONV rounding x itself, off by default) */
+        if (c == 1) setenv("NWC_POISON", "1", 1);   /* (the temporaries NaN before their first writer: a read of what the prep did not write fails) */
         nwc_set_backend(c == 1 || (c == 0 && gn == 2) ? BK_GPU : BK_REF);
         if (c == 1 && z0 == 2 && mkdtemp(kd)) setenv("NWC_KSRC", kd, 1);   /* (the chunked kernels' texts: g's plane clamped, below) */
         nt W1 = nt_param("w", 5, ws);
@@ -430,7 +431,7 @@ static int wg_case(const char *fmt, int sr, int N, int Ci, int Co, int D, int H,
         nt_step_end();
         nt_free_all();
         if (getenv("NWC_KSRC") && !strcmp(getenv("NWC_KSRC"), kd)) unclamped = wg_gz_unclamped(kd), unsetenv("NWC_KSRC");
-        unsetenv("NWC_WG_MX"), unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_WG_MXPAD"), unsetenv("NWC_WGQ_VEC"), unsetenv("NWC_WGQ_XD"), unsetenv("NWC_WGQ_ZCAP");
+        unsetenv("NWC_WG_MX"), unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_WG_MXPAD"), unsetenv("NWC_WGQ_VEC"), unsetenv("NWC_WGQ_XD"), unsetenv("NWC_WGQ_ZCAP"), unsetenv("NWC_POISON");
     }
     unsetenv("NWC_ACT_SR");
     nwc_set_backend(BK_CPU);
@@ -472,6 +473,16 @@ static int test_wg_mx(void)
         bad |= wg_case(fmt, 1, 1, 32, 32, 6, 5, 40, 2, 1);   /* (z pad 0: x two planes more) */
         bad |= wg_case(fmt, 0, 1, 48, 32, 9, 6, 70, 1, 1);
         bad |= wg_case(fmt, 1, 1, 32, 32, 13, 6, 40, 0, 2);   /* (and z-chunked) */
+        /* (mega2 P1024's shape in small: 20 planes, z pad 0 (22 of x), 6 and 4 chunks, the last uneven; x a stored conv output) */
+        for (int zc = 0; zc < 3; zc++) {
+            setenv("NWC_TEST_ZCAP", zc == 0 ? "200K" : zc == 1 ? "300K" : "120K", 1);
+            bad |= wg_case(fmt, zc & 1, 1, 32, 32, 20, 8, 64, zc == 2 ? 2 : 0, 2);
+        }
+        unsetenv("NWC_TEST_ZCAP");
+        setenv("NWC_TEST_RSCALE", "1e-36", 1);   /* (g tiny: mega2 P1024's per-voxel loss gradient ~1/P^3, blocks near and under f32's normal range) */
+        bad |= wg_case(fmt, 0, 1, 32, 32, 20, 8, 64, 0, 2);
+        bad |= wg_case(fmt, 0, 1, 32, 32, 6, 5, 40, 0, 0);
+        unsetenv("NWC_TEST_RSCALE");
     }
     return bad;
 }

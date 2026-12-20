@@ -3319,7 +3319,8 @@ static void enqueue_kernels(jprog *p, void **B)
 {
     prof_init();
     if (!p->plan) plan_gpu(p);
-    char *seen = nancheck() ? calloc((size_t)p->nslot, 1) : nullptr;
+    const char *pz = getenv("NWC_POISON");   /* (1: the temporaries poisoned as NWC_NANCHECK does, not checked: a read of what no kernel wrote shows as NaN) */
+    char *seen = nancheck() || (pz && !strcmp(pz, "1")) ? calloc((size_t)p->nslot, 1) : nullptr;
     if (profg) {
         for (; npgev < p->nk + 1; npgev++) {
             pgev = realloc(pgev, sizeof *pgev * (size_t)(npgev + 1));
