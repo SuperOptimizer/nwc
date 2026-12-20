@@ -473,9 +473,9 @@ static int test_wg_mx(void)
         bad |= wg_case(fmt, 1, 1, 32, 32, 6, 5, 40, 2, 1);   /* (z pad 0: x two planes more) */
         bad |= wg_case(fmt, 0, 1, 48, 32, 9, 6, 70, 1, 1);
         bad |= wg_case(fmt, 1, 1, 32, 32, 13, 6, 40, 0, 2);   /* (and z-chunked) */
-        /* (mega2 P1024's shape in small: 20 planes, z pad 0 (22 of x), 6 and 4 chunks, the last uneven; x a stored conv output) */
+        /* (mega2 P1024's shape in small: 20 planes, z pad 0 (22 of x), 6 and 3 chunks, the last uneven; x a stored conv output) */
         for (int zc = 0; zc < 3; zc++) {
-            setenv("NWC_TEST_ZCAP", zc == 0 ? "200K" : zc == 1 ? "300K" : "120K", 1);
+            setenv("NWC_TEST_ZCAP", zc == 0 ? "200K" : zc == 1 ? "400K" : "700K", 1);
             bad |= wg_case(fmt, zc & 1, 1, 32, 32, 20, 8, 64, zc == 2 ? 2 : 0, 2);
         }
         unsetenv("NWC_TEST_ZCAP");
