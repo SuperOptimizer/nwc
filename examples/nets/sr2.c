@@ -294,6 +294,7 @@ static void s2_crop(const uint8_t *lr, const uint8_t *hr, const int64_t o[3], in
                     else (pass ? s->ctx : s->x)[i] = (float)((u - ml) / sl);
                 }
     }
+    if (!s->w) return;   /* (the evals: no loss weights) */
     /* weights: papyrus / air, edges x SR2_EDGEW (the top 20% of |grad t|^2 over the foreground, from a strided sample) */
     const double pap = envd("SR2_PAP", -0.5), air = envd("SR2_AIR", 0.25), ew = envd("SR2_EDGEW", 2);
     const int64_t N3 = N * N * N;
@@ -426,15 +427,38 @@ static nt s2_loss(nt out, nt T, nt W, nt FG, nt real, int shift, nt *parts)
 }
 
 /* ---- eval ---- */
+/* the eval's scoring runs on SR2_EVAL_THREADS (4) threads beside the forwards (the host part dominated: ~3 s a pair, one thread) */
+typedef struct { const ssr_pair *q; float *y, *x, *t, *m; int64_t c; double sh; } s2_job;
+static pthread_mutex_t EV_MU = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t EV_CV = PTHREAD_COND_INITIALIZER;
+static int EV_RUN;
+static void *s2_score_job(void *a)
+{
+    s2_job *j = a;
+    const int64_t n = R4 * j->c;
+    float *tr = malloc(sizeof(float) * (size_t)(n * n * n));
+    ssr_tri(j->x, j->c, R4, tr);
+    double v[12];
+    sr_score(j->y, j->t, j->m, n, MG, 2, R4, j->sh, v), sr_score(tr, j->t, j->m, n, MG, 2, R4, j->sh, v + 6);
+    pthread_mutex_lock(&EV_MU);
+    sr_acc_add(j->q, v);
+    EV_RUN--;
+    pthread_cond_broadcast(&EV_CV);
+    pthread_mutex_unlock(&EV_MU);
+    free(tr), free(j->y), free(j->x), free(j->t), free(j->m), free(j);
+    return nullptr;
+}
 static int s2_eval_run(const ssr_pair *P, int np, int held, int max)
 {
-    const int64_t c = envi("SR2_EVALCROP", 48), n = R4 * c, N = n + 2 * MG, C = SC_;
+    const int64_t c = envi("SR2_EVALCROP", 48), n = R4 * c, N = n + 2 * MG, C = SC_, n3 = n * n * n, N3 = N * N * N, c3 = c * c * c;
+    const int nth = envi("SR2_EVAL_THREADS", 4) < 1 ? 1 : envi("SR2_EVAL_THREADS", 4);
     s2_smp s;
     s2_alloc(&s, c);
-    float *y = nt_host_alloc(sizeof(float) * (size_t)(2 * n * n * n)), *tr = malloc(sizeof(float) * (size_t)(n * n * n));
-    float *xi = nt_host_alloc(sizeof(float) * (size_t)(c * c * c)), *ci = nt_host_alloc(sizeof(float) * C * C * C), *um = nt_host_alloc(sizeof(float));
+    float *y = nt_host_alloc(sizeof(float) * (size_t)(2 * n3));
+    float *xi = nt_host_alloc(sizeof(float) * (size_t)c3), *ci = nt_host_alloc(sizeof(float) * C * C * C), *um = nt_host_alloc(sizeof(float));
     int seen = 0;
     sr_acc_reset();
+    free(s.w), s.w = nullptr;
     for (int i = 0; i < np && seen < max; i++) {
         if (P[i].held != held) continue;
         uint8_t *lr = ssr_zread(P[i].dir, "lr.u8.zst", C * C * C), *hr = lr ? ssr_zread(P[i].dir, "hr.u8.zst", R4 * C * R4 * C * R4 * C) : nullptr;
@@ -443,22 +467,33 @@ static int s2_eval_run(const ssr_pair *P, int np, int held, int max)
         ssr_stats(lr, C * C * C, &ml, &sl), ssr_stats(hr, R4 * C * R4 * C * R4 * C, &mh, &sh);
         const int64_t o[3] = {(C - c) / 2, (C - c) / 2, (C - c) / 2};
         s2_crop(lr, hr, o, c, (const int[]){0, 1, 2}, 0, ml, sl, mh, sh, &s);
-        memcpy(xi, s.x, sizeof(float) * (size_t)(c * c * c)), memcpy(ci, s.ctx, sizeof(float) * C * C * C), *um = (float)P[i].um;
+        memcpy(xi, s.x, sizeof(float) * (size_t)c3), memcpy(ci, s.ctx, sizeof(float) * C * C * C), *um = (float)P[i].um;
         nt_step_begin();
         NP.k = 0;
         nt out = sr2_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, c, c, c}, xi), nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, C, C, C}, ci),
                              nt_input_ref(NT_F32, 2, (int64_t[]){1, 1}, um));
         nt_out(out, y);
         nt_step_end();
-        ssr_tri(s.x, c, R4, tr);
-        double a[12];
-        sr_score(y, s.t, s.m, n, MG, 2, R4, sh, a), sr_score(tr, s.t, s.m, n, MG, 2, R4, sh, a + 6);
-        sr_acc_add(&P[i], a);
+        s2_job *jb = malloc(sizeof *jb);
+        jb->q = &P[i], jb->c = c, jb->sh = sh;
+        jb->y = malloc(sizeof(float) * (size_t)n3), jb->x = malloc(sizeof(float) * (size_t)c3), jb->t = malloc(sizeof(float) * (size_t)N3), jb->m = malloc(sizeof(float) * (size_t)N3);
+        memcpy(jb->y, y, sizeof(float) * (size_t)n3), memcpy(jb->x, s.x, sizeof(float) * (size_t)c3);
+        memcpy(jb->t, s.t, sizeof(float) * (size_t)N3), memcpy(jb->m, s.m, sizeof(float) * (size_t)N3);
+        pthread_mutex_lock(&EV_MU);
+        while (EV_RUN >= nth) pthread_cond_wait(&EV_CV, &EV_MU);
+        EV_RUN++;
+        pthread_mutex_unlock(&EV_MU);
+        pthread_t th;
+        pthread_create(&th, nullptr, s2_score_job, jb);
+        pthread_detach(th);
         seen++;
         free(lr), free(hr);
     }
+    pthread_mutex_lock(&EV_MU);
+    while (EV_RUN > 0) pthread_cond_wait(&EV_CV, &EV_MU);
+    pthread_mutex_unlock(&EV_MU);
     sr_acc_print("sr2", held);
-    s2_free(&s), nt_host_free(y), free(tr), nt_host_free(xi), nt_host_free(ci), nt_host_free(um);
+    s2_free(&s), nt_host_free(y), nt_host_free(xi), nt_host_free(ci), nt_host_free(um);
     return seen ? 0 : -1;
 }
 static int s2_build(int64_t B, int64_t c)   /* (the parameters: one forward at the shape) */
