@@ -3507,7 +3507,7 @@ static int graphs_on(void)
 static int graph_xfer(void)
 {
     static int on = -1;
-    if (on < 0) on = !(getenv("NWC_GRAPH_XFER") && !strcmp(getenv("NWC_GRAPH_XFER"), "0"));
+    if (on < 0) on = getenv("NWC_GRAPH_XFER") && strcmp(getenv("NWC_GRAPH_XFER"), "0");
     return on;
 }
 
@@ -3604,11 +3604,12 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
     if (jfirst && !p->novq) preload(p);   /* (an overlapped build's: each part as it is made, ov_wait) */
     int reads = 0;
     for (int i = 0; i < p->nroot; i++) reads |= p->root[i].kind == 2;
-    /* (a plan with host transfers is captured too: nvrm makes a captured copy a copy-engine node of the graph since microc e86f546
+    /* (a plan with host transfers, NWC_GRAPH_XFER=1: captured too - nvrm makes a captured copy a copy-engine node of the graph since microc e86f546
        (before, a copy kernel - device to host at 2.3-2.9 GB/s against the engine's 7.1: mega2 NWC_PLAN=offload NWC_VRAM=2000M 8.99 s
        a step vs 5.47 uncaptured; libcuda 5.47 either way). Uncaptured, its ~2300 launches a step went one by one: mega ft2 P512 on
-       a 5090 (S2), overlapped offloads 1859-1922 ms a step against 1576 for a recompute plan captured (vast job 1483).
-       NWC_GRAPH_XFER=0: not captured, as before) */
+       a 5090 (S2), overlapped offloads 1859-1922 ms a step against 1576 for a recompute plan captured (vast job 1483) - though that
+       loss was the copies' joins (NWC_JOIN_TIME), not the launches (job 1492: graphs off cost a recompute plan nothing there).
+       NWC_GRAPH_XFER=1: captured - opt-in: under nvrm (mcc 4046d51) the replays computed zeros, loss 0 (job 1494)) */
     const int usable = graphs_on() && !prof && !reads && !p->nograph && (!p->nxf || (graph_xfer() && !nwc_plan_jointime())) && p->gruns >= 1;
     int same = 0;
     if (usable && p->gexec) {
