@@ -3646,6 +3646,28 @@ int64_t nwc_conv_wgq_bytes(const kern *k)
     plan(k, &c);
     return wgq_xoff(&c) + (k->wxd ? 0 : 3 * wq_ku(&c) * c.Cip * (32 + wq_sb(&c)));
 }
+/* NWC_NANCHECK: a wgq prep's workspace (host copy w) checked over the units its chunk wrote: n[0..3] its g codes, g scales, x
+   codes, x scales that are NaN (e4m3 S1111111; a scale byte 0xff), n[4] its largest scale byte; 0, or -1 if not a wgq workspace */
+int nwc_conv_wgq_check(const kern *k, const uint8_t *w, int64_t n[5])
+{
+    dplan c;
+    plan(k, &c);
+    if (!c.wgq) return -1;
+    const int SB = wq_sb(&c);
+    const int64_t KU = wq_ku(&c), nu = c.N * c.zxn * c.O[1] * c.NP, VST = KU * c.Cip * (32 + SB);
+    for (int i = 0; i < 5; i++) n[i] = 0;
+    for (int x = 0; x < (k->wxd ? 1 : 4); x++) {
+        const int64_t C = x ? c.Cip : c.Cop, base = x ? wgq_xoff(&c) + (x - 1) * VST : 0;
+        const uint8_t *cd = w + base, *sc = w + base + KU * C * 32;
+        if (c.mx == 1)
+            for (int64_t i = 0; i < nu * C * 32; i++) n[x ? 2 : 0] += (cd[i] & 0x7f) == 0x7f;
+        for (int64_t i = 0; i < nu * C * SB; i++) {
+            n[x ? 3 : 1] += sc[i] == 0xff;
+            if (sc[i] != 0xff && sc[i] > n[4]) n[4] = sc[i];
+        }
+    }
+    return 0;
+}
 /* the prep's operand (x: ga at v0..v4, else g: gbx at v5..v9) a plain load of a channels-last e2m1 or e4m3 slot whose
    32-channel blocks are 16 or 32 aligned bytes (index c + 32-aligned base, the block's scale one byte): the load node, else -1. Such
    an operand is read a position a thread, one or two uint4 and a scale byte decoded to its 32 channels, not a byte and a scale byte

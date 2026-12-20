@@ -3213,6 +3213,36 @@ static int64_t nan_stored(const jslot *q, const void *d, int64_t *first)
 static void nancheck_slot(jprog *p, int i, void **B, int s, const char *what)
 {
     const jslot *q = &p->slot[s];
+    if (p->k[i].kind == K_CONVW && p->k[i].out == s && q->numel) {   /* (a wgq prep's workspace: its codes and scales) */
+        int64_t n[5];
+        const size_t nb = (size_t)q->numel * 4;
+        uint8_t *h = malloc(nb);
+        ck(cudaStreamSynchronize(gstream), "nancheck");
+        ck(cudaMemcpy(h, B[s], nb, cudaMemcpyDeviceToHost), "nancheck");
+        const int r = nwc_conv_wgq_check(&p->k[i], h, n);
+        free(h);
+        if (getenv("NWC_NANCHECK_WGQ") || (!r && (n[0] || n[1] || n[2] || n[3])))
+            fprintf(stderr, "nancheck: kernel %d %s (wgq prep, chunk %d of %d, dmx %d wxd %d): NaN g codes %lld scales %lld, x codes %lld scales %lld; largest scale byte %lld\n", i,
+                    (p->kn ? p->kn[i] : kname(i)), p->k[i].wzs, p->k[i].wzn, p->k[i].dmx, p->k[i].wxd, (long long)n[0], (long long)n[1], (long long)n[2], (long long)n[3], (long long)n[4]);
+        if (!r && (n[0] || n[1] || n[2] || n[3])) {
+            const glaunch *l = &p->plan[i];
+            for (int a = 0; a < l->ns; a++) {
+                const jslot *rr = &p->slot[l->sl[a]];
+                fprintf(stderr, "  arg b%d: kind %d dt %d cl %lld numel %lld\n", l->sl[a], rr->kind, rr->dt, (long long)rr->cl, (long long)rr->numel);
+            }
+            const char *kd = getenv("NWC_KSRC");
+            for (int t = i; p->kn && kd && t <= i + 1 && t < p->nk; t++) {   /* (the prep's text and its conv's, to the log) */
+                char fn[1200], ln[4096];
+                snprintf(fn, sizeof fn, "%s/%s.cu", kd, p->kn[t]);
+                FILE *f = fopen(fn, "r");
+                fprintf(stderr, "nancheck: text of kernel %d %s%s\n", t, p->kn[t], f ? ":" : " (not found)");
+                while (f && fgets(ln, sizeof ln, f)) fprintf(stderr, "| %s", ln);
+                if (f) fclose(f);
+            }
+            exit(3);
+        }
+        return;
+    }
     if (q->numel && !(getenv("NWC_NANCHECK_ST") && !strcmp(getenv("NWC_NANCHECK_ST"), "0"))) {   /* (stored formats too) */
         int64_t f;
         ck(cudaStreamSynchronize(gstream), "nancheck");
@@ -3269,6 +3299,16 @@ static void nancheck_slot(jprog *p, int i, void **B, int s, const char *what)
             fprintf(stderr, "  arg b%d: kind %d dt %d cl %lld numel %lld, %lld non-finite%s\n", l->sl[a], r->kind, r->dt, (long long)r->cl, (long long)r->numel,
                     (long long)(n2 > 0 ? n2 : nb), n2 >= 0 ? " (stored: codes / scales)" : r->dt != NT_F32 ? " (not read: its format)" : "");
         }
+        const char *kd = getenv("NWC_KSRC");
+        for (int t = i - 1; p->kn && kd && t <= i; t++) {   /* (its text and its prep's: a wgq conv's) */
+            if (t < 0 || (t < i && p->k[t].kind != K_CONVW)) continue;
+            char fn[1200], ln[4096];
+            snprintf(fn, sizeof fn, "%s/%s.cu", kd, p->kn[t]);
+            FILE *f = fopen(fn, "r");
+            fprintf(stderr, "nancheck: text of kernel %d %s%s\n", t, p->kn[t], f ? ":" : " (not found)");
+            while (f && fgets(ln, sizeof ln, f)) fprintf(stderr, "| %s", ln);
+            if (f) fclose(f);
+        }
         exit(3);
     }
 }
@@ -3293,7 +3333,7 @@ static void enqueue_kernels(jprog *p, void **B)
             const kern *k = &p->k[i - 1];
             int later = 0;
             for (int j = i; j < p->nk && !later; j++) later = p->k[j].out == k->out;
-            if (!later) nancheck_slot(p, i - 1, B, k->out, "out");
+            if (!later || !strcmp(getenv("NWC_NANCHECK"), "3")) nancheck_slot(p, i - 1, B, k->out, "out");   /* (3: each writer's, a later one adding) */
             for (int j = 0; j < k->nxo; j++) nancheck_slot(p, i - 1, B, k->xo[j], "xo");
             for (int j = 0; j < k->nst; j++) nancheck_slot(p, i - 1, B, k->sts[j], "stats");
         }
