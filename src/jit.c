@@ -17,6 +17,7 @@ int64_t nwc_c_gemm_tasks(const kern *k);
 int nwc_c_gemm_ks(const kern *k);
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 
 /* ---- compiling a module's kernels side by side (GPU) ----
    NVIDIA's driver compiles one PTX program at a time in a process, and mcuda compiles a kernel when it is first launched, so
@@ -2692,41 +2693,65 @@ void nwc_dev_calib_reset(void) { calib_mhz = calib_gbs = 0; }   /* (tests: measu
 /* (the copy's buffers: 2 x 256 MB, halved while the device has no room down to 2 x 16 MB, then none - the bandwidth from the
    spec then, and nothing cached: a later run with room measures it. A fresh cache meeting a full device ran out of memory here
    mid-run, its 512 MB after the training arena: arena_alloc measures before the first arena now) */
-/* the host link's bandwidth for the planner's offloads (plan.c bw_pcie), bytes a second: 64 MB each way between pinned host
-   memory and the device, the slower direction, once a process, at most 12 GB/s; NWC_PCIE_GBS=x: x GB/s. It was a constant 12 GB/s: megadv M3 on a
-   rented 5060 Ti (PCIe x8 on that host) offloaded 2.3 GB a step it thought cost 0.2 s - 1 s a step slower than the plan without
-   them (5305 against 4318 ms, coord job 507) */
+/* the host link's bandwidth for the planner's offloads (plan.c bw_pcie), bytes a second: 256 MB each way between pinned host
+   memory and the device - host memory pinned as the offloads' room is (mapped, touched and registered: plan.c nwc_pin_alloc),
+   a round untimed (it maps the pages), then the best of three rounds a direction, the slower direction; once a process, at most
+   NWC_PCIE_CAP GB/s (12); NWC_PCIE_GBS=x: x GB/s. It was a constant 12 GB/s: megadv M3 on a rented 5060 Ti (PCIe x8 on that
+   host) offloaded 2.3 GB a step it thought cost 0.2 s - 1 s a step slower than the plan without them (5305 against 4318 ms, coord
+   job 507). Then 64 MB from cudaMallocHost, the second round timed, read 3.4 - 7.3 GB/s on PRO 6000 hosts whose links run 25 - 55
+   (vast pcie_bw; the P1024 step's 50 GB of offloads took ~2.5 s, job 1349), the plans pricing each offload 4-8x too dear */
 double nwc_pcie_bw(void)
 {
     static double bw;
     const char *e = getenv("NWC_PCIE_GBS");   /* (read each call: plan_test pins it) */
     if (e && atof(e) > 0) return atof(e) * 1e9;
     if (bw > 0) return bw;
-    bw = 12e9;
+    const char *ce = getenv("NWC_PCIE_CAP");
+    const double cap = ce && atof(ce) > 0 ? atof(ce) * 1e9 : 12e9;   /* (at most 12 GB/s: a faster link's shorter holds packed
+                                                                         plan_budget's overlap plan above its budget) */
+    bw = cap;
     if (nwc_backend() != BK_GPU) return bw;
-    const size_t n = (size_t)64 << 20;
+    size_t n = (size_t)256 << 20;
     void *h = nullptr, *d = nullptr;
-    cudaEvent_t ev[3];
-    if (cudaMallocHost(&h, n)) return bw;
-    if (cudaMalloc(&d, n)) { cudaFreeHost(h); return bw; }
-    memset(h, 0, n);
-    for (int i = 0; i < 3; i++) cudaEventCreate(&ev[i]);
-    float t[2] = {0, 0};
-    for (int r = 0; r < 2; r++) {   /* (the second round timed: the first maps the pages) */
-        cudaEventRecord(ev[0], 0);
-        cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, 0);
-        cudaEventRecord(ev[1], 0);
-        cudaMemcpyAsync(h, d, n, cudaMemcpyDeviceToHost, 0);
-        cudaEventRecord(ev[2], 0);
-        cudaEventSynchronize(ev[2]);
-        cudaEventElapsedTime(&t[0], ev[0], ev[1]), cudaEventElapsedTime(&t[1], ev[1], ev[2]);
+    int reg = 0;
+    while (n >= ((size_t)16 << 20) && cudaMalloc(&d, n)) cudaGetLastError(), n /= 2;
+    if (!d) return bw;
+    char *m = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m != MAP_FAILED) {
+        memset(m, 0, n);
+        if (!cudaHostRegister(m, n, cudaHostRegisterDefault)) h = m, reg = 1;
+        else cudaGetLastError(), munmap(m, n);
     }
-    const double ms = t[0] > t[1] ? t[0] : t[1];
-    if (ms > 0 && (double)n / (ms * 1e-3) < bw) bw = (double)n / (ms * 1e-3);   /* (at most the 12 GB/s it was: a faster link's shorter
-                                                                                   holds packed plan_budget's overlap plan above its budget) */
-    for (int i = 0; i < 3; i++) cudaEventDestroy(ev[i]);
-    cudaFree(d), cudaFreeHost(h);
-    if (getenv("NWC_PLAN_VERBOSE")) fprintf(stderr, "nwc plan: host link %.1f GB/s (offloads)\n", bw / 1e9);
+    if (!h && cudaMallocHost(&h, n)) {
+        cudaFree(d);
+        return bw;
+    }
+    if (!reg) memset(h, 0, n);
+    cudaEvent_t ev[2];
+    for (int i = 0; i < 2; i++) cudaEventCreate(&ev[i]);
+    float best[2] = {0, 0};
+    for (int r = 0; r < 4; r++)   /* (round 0 untimed) */
+        for (int dir = 0; dir < 2; dir++) {
+            float t = 0;
+            cudaEventRecord(ev[0], 0);
+            if (dir) cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, 0);
+            else cudaMemcpyAsync(h, d, n, cudaMemcpyDeviceToHost, 0);
+            cudaEventRecord(ev[1], 0);
+            cudaEventSynchronize(ev[1]);
+            cudaEventElapsedTime(&t, ev[0], ev[1]);
+            if (r && t > 0 && (!best[dir] || t < best[dir])) best[dir] = t;
+        }
+    const double ms = best[0] > best[1] ? best[0] : best[1];
+    double meas = 0;
+    if (ms > 0) meas = (double)n / (ms * 1e-3);
+    if (meas > 0 && meas < bw) bw = meas;
+    for (int i = 0; i < 2; i++) cudaEventDestroy(ev[i]);
+    cudaFree(d);
+    if (reg) cudaHostUnregister(h), munmap(h, n);
+    else cudaFreeHost(h);
+    if (getenv("NWC_PLAN_VERBOSE"))
+        fprintf(stderr, "nwc plan: host link %.1f GB/s (offloads; measured %.1f GB/s, down %.1f, up %.1f, %zu MB)\n", bw / 1e9, meas / 1e9,
+                best[0] > 0 ? (double)n / (best[0] * 1e-3) / 1e9 : 0, best[1] > 0 ? (double)n / (best[1] * 1e-3) / 1e9 : 0, n >> 20);
     return bw;
 }
 
