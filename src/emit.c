@@ -701,12 +701,22 @@ static int qst_small(const kern *k)
    of 32 positions read a byte (two) and a scale byte a value through shared memory, 2.1-2.6x its floor on mega ft's writers.
    The same values. lds (WV32 at most): those loads' nodes. NWC_QST_V32=0: not */
 enum { WV32 = 4 };
+/* NWC_QST_V32F4=1: qst_v32 for mx4 too - an mx4 writer, and mx4 operands (one uint4 and a scale byte a block). mega2 a4's
+   store-mx4 writers of stored mx4 conv outputs (q710f78bcbf7ac9d7: a tile of 32 positions through shared memory, a nibble a
+   load, two barriers a tile) ran at 4-6x their floor. Job 1398 (vast, own SASS): mega2 a4 step 736.0 -> 719.4 ms (-2.3%),
+   kernels 2577 -> 2490 ms; q3 1681.5 -> 1679.6. NWC_QST_V32F4=0: the tile form */
+static int qst_v32f4(void)
+{
+    const char *e = getenv("NWC_QST_V32F4");   /* (read each time, as NWC_QST_V32) */
+    return !(e && !atoi(e));
+}
 static int qst_v32(const kern *k, int *lds)
 {
     const char *ev = getenv("NWC_QST_V32");   /* (read each time: mx_test qst_v32 turns it off) */
-    const int off = ev && !atoi(ev);
+    const int off = ev && !atoi(ev), f4 = qst_v32f4();
     const jprog *p = k->p.prog;
-    if (off || k->kind != K_QST || !p || p->backend != BK_GPU || k->nst || k->nxo || (int)p->slot[k->out].dt != ST_MX8 || k->red[0] != 32 ||
+    if (off || k->kind != K_QST || !p || p->backend != BK_GPU || k->nst || k->nxo ||
+        ((int)p->slot[k->out].dt != ST_MX8 && !(f4 && (int)p->slot[k->out].dt == ST_MX4)) || k->red[0] != 32 ||
         k->rank < 1 || k->rank > NT_MAXDIM)
         return 0;
     const int r = k->rank;
@@ -719,7 +729,7 @@ static int qst_v32(const kern *k, int *lds)
         const jslot *q = &p->slot[l->a];
         const int dt = (int)q->dt;
         const int64_t sz = q->numel;
-        if (!q->cl || (dt != ST_MX8 && dt != ST_BF16) || (dt == ST_MX8 && nwc_slot_bw(q) != 32)) {
+        if (!q->cl || (dt != ST_MX8 && dt != ST_BF16 && !(f4 && dt == ST_MX4)) || ((dt == ST_MX8 || dt == ST_MX4) && nwc_slot_bw(q) != 32)) {
             if (sz >= total * 4) {   /* (a big operand read otherwise: not this writer's) */
                 if (getenv("NWC_QST_V32_WHY")) fprintf(stderr, "qst_v32 s%d: load s%d dt %d cl %lld numel %lld\n", k->out, l->a, dt, (long long)q->cl, (long long)sz);
                 return 0;
@@ -821,7 +831,12 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
             sb(b, "%s                i%d = t%d;\n            }\n", t, j, l->b);
             free(t);
             nwc_cu_load_text(tok[j], sizeof tok[j], p, l->a, l->b);
-            if ((int)qj->dt == ST_MX8) {
+            if ((int)qj->dt == ST_MX4) {
+                sb(b, "            const uint4 qa%d = __ldg((const uint4 *)(b%d + i%d / 2));\n", j, l->a, j);
+                sb(b, "            const float qs%d = nwc_mx_scale(b%d[%s + i%d / 32]);\n", j, l->a, num('l', nwc_slot_so(qj)), j);
+                for (int c = 0; c < 32; c++)
+                    snprintf(rep[j][c], sizeof rep[j][c], "(nwc_e2m1_dec(qa%d.%c >> %d & 15u) * qs%d)", j, "xyzw"[c / 8], 4 * (c % 8), j);
+            } else if ((int)qj->dt == ST_MX8) {
                 sb(b, "            const uint4 qa%d = __ldg((const uint4 *)(b%d + i%d)), qb%d = __ldg((const uint4 *)(b%d + i%d + 16));\n", j, l->a, j, j, l->a, j);
                 sb(b, "            const float qs%d = nwc_mx_scale(b%d[%s + i%d / 32]);\n", j, l->a, num('l', nwc_slot_so(qj)), j);
                 for (int c = 0; c < 32; c++)
@@ -847,10 +862,21 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         }
         sb(b, "            uint32_t am = 0;\n            #pragma unroll\n            for (int c = 0; c < 32; c++) {\n                w[c] = nwc_mx_ftz(w[c]);\n"
               "                am = (nwc_bits(w[c]) & 0x7fffffffu) > am ? nwc_bits(w[c]) & 0x7fffffffu : am;\n            }\n");
-        sb(b, "            const int qe = nwc_mx_e(am, 0);\n            const float m = nwc_float((uint32_t)(127 - qe) << 23);\n");
+        const int o4 = dt == ST_MX4;
+        sb(b, "            const int qe = nwc_mx_e(am, %d);\n            const float m = nwc_float((uint32_t)(127 - qe) << 23);\n", o4);
         sb(b, "            b%d[%s + p] = (uint8_t)(qe + 127);\n", o, num('l', so));
         if (seed) sb(b, "            const int64_t pos = (int64_t)%s, blk = (int64_t)%s;\n            const uint64_t qi = (uint64_t)(((int64_t)%s * %s + blk * 32) * %s + (int64_t)%s);\n",
                      udiv("(unsigned)p", nb), umod("(unsigned)p", nb), udiv("(unsigned)pos", S), num('l', C), num('l', S), umod("(unsigned)pos", S));
+        if (o4) {   /* (mx4: 8 codes a word, the lower nibble first, one uint4 a block) */
+            sb(b, "            uint32_t cw[4];\n            #pragma unroll\n            for (int c = 0; c < 4; c++) {\n");
+            sb(b, "                uint32_t u = 0;\n                #pragma unroll\n                for (int i = 0; i < 8; i++) {\n");
+            if (seed) sb(b, "                    const float g0 = nwc_q_e2m1(w[8 * c + i] * m, nwc_sr_u(%s, qi + (uint64_t)(8 * c + i) * %s), 1);\n", nwc_srseed(seed), num('L', S));
+            else sb(b, "                    const float g0 = nwc_q_e2m1(w[8 * c + i] * m, 0.0f, 0);\n");
+            sb(b, "                    u |= (uint32_t)nwc_e2m1(g0) << (4 * i);\n                }\n                cw[c] = u;\n            }\n");
+            sb(b, "            *(uint4 *)(b%d + p * 16) = make_uint4(cw[0], cw[1], cw[2], cw[3]);\n        }\n    }\n}\n", o);
+            lv_free(&L);
+            return;
+        }
         sb(b, "            uint32_t cw[8];\n            #pragma unroll\n            for (int c = 0; c < 8; c++) {\n");
         sb(b, "                uint32_t u = 0;\n                #pragma unroll\n                for (int i = 0; i < 4; i++) {\n");
         if (seed) sb(b, "                    const float g0 = nwc_q_e4m3(w[4 * c + i] * m, nwc_sr_u(%s, qi + (uint64_t)(4 * c + i) * %s), 1);\n", nwc_srseed(seed), num('L', S));

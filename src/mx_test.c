@@ -499,7 +499,8 @@ static int test_wg_mx(void)
 NWC_TEST_F(wg_mx, NWC_T_QUICK | NWC_T_HW | NWC_T_PLAIN);   /* (sm_120a only: the block-scaled mma) */
 
 /* emit.c qst_v32 (an e4m3 writer of 32-channel blocks reading its channels-last operands as vectors) against the tile writer
-   (NWC_QST_V32=0), bit for bit: a training step of two convs with GroupNorm + SiLU, every site e4m3 ("* 88888", NWC_CONV_FP8=1), its weight gradients */
+   (NWC_QST_V32=0), bit for bit: a training step of two convs with GroupNorm + SiLU, every site e4m3 ("* 88888", NWC_CONV_FP8=1), its weight gradients;
+   then the same with NWC_ACT=mx4, NWC_QST_V32F4=1 (mx4 writers and operands) against =0 */
 static int test_qst_v32(void)
 {
     if (!have_gpu() || !nwc_gpu_has(GPU_MXMMA)) {
@@ -515,9 +516,12 @@ static int test_qst_v32(void)
     const int fd = mkstemp(sf);
     if (fd < 0 || write(fd, "* 88888\n", 8) != 8) return printf("  FAIL: temp file\n"), 1;
     close(fd);
+    int64_t nd = 0;
+    for (int f = 0; f < 2; f++) {   /* (f 1: mx4 - NWC_ACT=mx4, its writers' v32 form (NWC_QST_V32F4) against the tile writer) */
     for (int m = 0; m < 2; m++) {
-        setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1), setenv("NWC_CONV_FP8", "1", 1);
-        if (!m) setenv("NWC_QST_V32", "0", 1);
+        if (f) setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "auto", 1), setenv("NWC_ACT", "mx4", 1), setenv("NWC_QST_V32F4", m ? "1" : "0", 1);
+        else setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1), setenv("NWC_CONV_FP8", "1", 1);
+        if (!m && !f) setenv("NWC_QST_V32", "0", 1);
         nwc_jit_reset();
         nwc_set_backend(BK_GPU);
         nt W0 = nt_param("w0", 5, ws), W1 = nt_param("w1", 5, ws);
@@ -531,15 +535,19 @@ static int test_qst_v32(void)
         nt_step_end();
         nt_free_all();
         unsetenv("NWC_GEMM"), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_CONV_FP8"), unsetenv("NWC_QST_V32");
+        unsetenv("NWC_ACT"), unsetenv("NWC_QST_V32F4");
+    }
+    int64_t n1 = 0;
+    for (int j = 0; j < 2; j++)
+        for (int64_t i = 0; i < nw; i++) n1 += memcmp(&o[0][j][i], &o[1][j][i], sizeof(float)) != 0;
+    printf("  two convs, GroupNorm + SiLU, %s: weight gradients differing from the tile writer's: %lld of %lld%s\n", f ? "mx4" : "fp8", (long long)n1,
+           (long long)(2 * nw), n1 ? " FAIL" : "");
+    nd += n1;
+    for (int m = 0; m < 2; m++) free(o[m][0]), free(o[m][1]);
     }
     unlink(sf);
     nwc_jit_reset();
     nwc_set_backend(BK_CPU);
-    int64_t nd = 0;
-    for (int j = 0; j < 2; j++)
-        for (int64_t i = 0; i < nw; i++) nd += memcmp(&o[0][j][i], &o[1][j][i], sizeof(float)) != 0;
-    printf("  two convs, GroupNorm + SiLU, fp8: weight gradients differing from the tile writer's: %lld of %lld%s\n", (long long)nd, (long long)(2 * nw), nd ? " FAIL" : "");
-    for (int m = 0; m < 2; m++) free(o[m][0]), free(o[m][1]);
     free(x), free(u);
     return nd != 0;
 }
