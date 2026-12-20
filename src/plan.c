@@ -1992,7 +1992,16 @@ static void *pin_touch(void *a)
     for (size_t i = 0; i < c->n; i += 4096) c->p[i] = 0;
     return nullptr;
 }
+static size_t pin_bytes;   /* (the rooms held, bytes) */
+size_t nwc_plan_pin_bytes(void) { return pin_bytes; }
+static void *nwc_pin_alloc0(size_t n, int *reg);
 static void *nwc_pin_alloc(size_t n, int *reg)
+{
+    void *h = nwc_pin_alloc0(n, reg);
+    if (h) __atomic_fetch_add(&pin_bytes, n, __ATOMIC_RELAXED);
+    return h;
+}
+static void *nwc_pin_alloc0(size_t n, int *reg)
 {
     void *h = nullptr;
     *reg = 0;
@@ -2025,6 +2034,7 @@ static void *nwc_pin_alloc(size_t n, int *reg)
 }
 static void nwc_pin_free(void *h, size_t n, int reg)
 {
+    __atomic_fetch_sub(&pin_bytes, n, __ATOMIC_RELAXED);
     if (!reg) {
         cudaFreeHost(h);
         return;
@@ -2097,7 +2107,11 @@ static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X)
                          p->host_bytes / 1e9, avail / 1e9, total / 1e9,
                          avail >= 0 && (long long)p->host_bytes > avail ? ": not enough" : ": the driver refused it");
             }
-        } else if (!(X->xhost = malloc(p->host_bytes ? p->host_bytes : 1))) nwc_fail("out of memory");
+        } else {
+            X->xhn = p->host_bytes ? p->host_bytes : 1;
+            if (!(X->xhost = malloc(X->xhn))) nwc_fail("out of memory");
+            __atomic_fetch_add(&pin_bytes, X->xhn, __ATOMIC_RELAXED);   /* (counted as a room: NWC_HOST_REPORT) */
+        }
     }
     if (ov && !X->xev) {
         int any = 0;
@@ -2145,7 +2159,7 @@ void nwc_plan_xstate_free(const jprog *p, jxstate *X)
 {
     if (X->xhost && X->xreg != -1) {   /* (-1: the shared room's, not this program's) */
         if (p->backend == BK_GPU) nwc_pin_free(X->xhost, X->xhn, X->xreg);
-        else free(X->xhost);
+        else free(X->xhost), __atomic_fetch_sub(&pin_bytes, X->xhn, __ATOMIC_RELAXED);
     }
     if (X->xev) {
         for (int j = 0; j < 2 * p->nxf; j++) cudaEventDestroy((cudaEvent_t)X->xev[j]);
