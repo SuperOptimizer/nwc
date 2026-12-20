@@ -411,13 +411,14 @@ static int test_plan_inplace(void)
     nt_mem_info m0, m1, m2;
     inplace_run(0, 0, a, &n0, &m0);
     /* (budget 2: the offloads on the copy streams too, NWC_MEM_OVERLAP: bitwise as well - an upload once started before its
-       download's join read stale host memory) */
+       download's join read stale host memory; on the CPU the overlap plan with each copy made at its join, NWC_MEM_OVERLAP_LATE:
+       a join too early shows there) */
     for (int budget = 0; budget < 3; budget++) {
         const int bud = budget ? (int)(m0.live * (budget == 2 ? 5 : 7) / 10 + m0.params) : 0;
-        if (budget == 2) setenv("NWC_MEM_OVERLAP", "1", 1), setenv("NWC_PLAN", "offload", 1);
+        if (budget == 2) setenv("NWC_MEM_OVERLAP", gpu ? "1" : "cpu", 1), setenv("NWC_MEM_OVERLAP_LATE", "1", 1), setenv("NWC_PLAN", "offload", 1);
         inplace_run(1, bud, bb, &n1, &m1);
         if (budget) inplace_run(0, bud, cc, &n2, &m2);   /* (the plan alone, in place off: the planner's own exactness) */
-        unsetenv("NWC_MEM_OVERLAP"), unsetenv("NWC_PLAN");
+        unsetenv("NWC_MEM_OVERLAP"), unsetenv("NWC_MEM_OVERLAP_LATE"), unsetenv("NWC_PLAN");
         int diff = 0, diff2 = 0;
         for (int i = 0; i < 4 * NL; i++) {
             const int64_t n = (int64_t)C * C * 27;
