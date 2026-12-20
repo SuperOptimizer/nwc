@@ -585,12 +585,46 @@ static int host_pinned(const void *p, size_t n)
     return 0;
 }
 
+size_t nwc_hstage[2];   /* (page-locked input stages and output buffers of the programs, bytes) */
+/* NWC_HOST_REPORT=1: the process's host memory by owner after each of the first steps (and every 20th; =2 every step):
+   resident (anon / file), the offloads' pinned rooms (plan.c), nt_host_alloc blocks, the step inputs' buffers (live, idle),
+   the programs' input stages and output buffers, the rest (the caller's own: data, loaders; libraries; the allocator's slack) */
+static double status_kb(const char *field)
+{
+    FILE *f = fopen("/proc/self/status", "r");
+    char ln[256];
+    double b = 0;
+    const size_t n = strlen(field);
+    while (f && fgets(ln, sizeof ln, f))
+        if (!strncmp(ln, field, n) && ln[n] == ':') b = atof(ln + n + 1) * 1024;
+    if (f) fclose(f);
+    return b;
+}
+static size_t rawidle, rawlive, rawpeak;
+void nwc_host_report(void)
+{
+    static int on = -1, step;
+    if (on < 0) on = getenv("NWC_HOST_REPORT") ? atoi(getenv("NWC_HOST_REPORT")) : 0;
+    step++;
+    if (on <= 0 || (on == 1 && step > 4 && step % 20)) return;
+    double ha = 0, hp = 0;
+    for (int i = 0; i < nhb; i++) {
+        if (hbs[i].pinned) hp += (double)hbs[i].n;
+        else ha += (double)hbs[i].n;
+    }
+    const double rss = status_kb("VmRSS"), hwm = status_kb("VmHWM"), an = status_kb("RssAnon"), fi = status_kb("RssFile"), sh = status_kb("RssShmem"),
+                 pin = (double)nwc_plan_pin_bytes(), raw = (double)(rawlive + rawidle), st = (double)(nwc_hstage[0] + nwc_hstage[1]),
+                 known = pin + ha + hp + raw + st;
+    fprintf(stderr, "nwc host: step end %d: resident %.2f GB (peak %.2f; anon %.2f, file %.2f, shmem %.2f): offload rooms %.2f, nt_host_alloc %.2f "
+            "(%.2f pinned), step inputs %.2f (live %.2f, idle %.2f, most live %.2f), input stages %.2f, output buffers %.2f; the rest %.2f GB\n",
+            step, rss / 1e9, hwm / 1e9, an / 1e9, fi / 1e9, sh / 1e9, pin / 1e9, (ha + hp) / 1e9, hp / 1e9, raw / 1e9, rawlive / 1e9, rawidle / 1e9,
+            rawpeak / 1e9, nwc_hstage[0] / 1e9, nwc_hstage[1] / 1e9, (rss - known) / 1e9);
+}
 /* the live and the idle input buffers; idle ones are kept up to 1 GiB in all, or the most ever live at once (a step's inputs:
    dino_train's 3.2 GB target at 256^3 was pinned afresh every step, 2 s) */
 typedef struct { void *p; size_t n; int pinned, idle, held; } rawbuf;
 static rawbuf *raws;
 static int nraw, capraw, rawhold;   /* rawhold: a step is in flight (nt_step_end_async); the buffers freed meanwhile are held */
-static size_t rawidle, rawlive, rawpeak;
 void *nwc_raw_alloc(size_t n)
 {
     if (!n) n = 1;
@@ -3664,7 +3698,10 @@ static void prog_drop(jprog *p)
                 } else if (p->arena) cudaFree(p->arena);
                 if (p->gexec) cudaGraphExecDestroy((cudaGraphExec_t)p->gexec);
                 for (int r = 0; p->ostage && r < p->nroot; r++)
-                    if (p->ostage[r]) cudaFreeHost(p->ostage[r]);
+                    if (p->ostage[r]) {
+                        const size_t ob = (size_t)p->slot[p->root[r].slot].numel * esize(p->slot[p->root[r].slot].dt);
+                        cudaFreeHost(p->ostage[r]), nwc_hstage[1] -= ob ? ob : 4;
+                    }
                 for (int r = 0; p->oside && r < p->nroot; r++)
                     if (p->oside[r]) cudaFree(p->oside[r]);
                 free(p->oside);
@@ -3672,7 +3709,7 @@ static void prog_drop(jprog *p)
                     if (p->iside[q]) cudaFree(p->iside[q]);
                 free(p->iside);
                 for (int q = 0; p->istage && q < p->nslot; q++)
-                    if (p->istage[q]) cudaFreeHost(p->istage[q]);
+                    if (p->istage[q]) cudaFreeHost(p->istage[q]), nwc_hstage[0] -= (size_t)p->slot[q].numel * esize(p->slot[q].dt);
                 free(p->istage);
                 for (int k = 0; p->plan && k < p->nk; k++) free(p->plan[k].sl);
                 free(p->plan), free(p->ostage), free(p->gB), free(p->gdst);
@@ -4535,7 +4572,10 @@ static void inputs_prefetch(jprog *p, int nr, nt_node *const *roots)
         if (!p->iside[s]) ck(cudaMalloc(&p->iside[s], bytes), "input copy alloc");
         const void *src = t->raw;
         if (!host_pinned(t->raw, bytes)) {   /* (through a page-locked stage: the driver's copy from pageable memory waits for the device) */
-            if (!p->istage[s] && cudaMallocHost(&p->istage[s], bytes)) nwc_fail("input stage alloc");
+            if (!p->istage[s]) {
+                if (cudaMallocHost(&p->istage[s], bytes)) nwc_fail("input stage alloc");
+                nwc_hstage[0] += bytes;
+            }
             memcpy(p->istage[s], t->raw, bytes), src = p->istage[s];
         }
         ck(cudaMemcpyAsync(p->iside[s], src, bytes, cudaMemcpyHostToDevice, istream), "input upload");
@@ -4594,6 +4634,7 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
             if (r->kind == 0 && !p->ostage[i]) {
                 const size_t bytes = (size_t)q->numel * esize(q->dt);
                 if (cudaMallocHost(&p->ostage[i], bytes ? bytes : 4)) nwc_fail("output buffer alloc");
+                nwc_hstage[1] += bytes ? bytes : 4;
             } else if (r->kind == 1) {
                 void *d = dev_copy(targets[i]);
                 dstp[i] = d != B[r->slot] ? d : nullptr;

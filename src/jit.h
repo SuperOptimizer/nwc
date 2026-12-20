@@ -495,6 +495,8 @@ void nwc_plan(jprog *);
 void nwc_plan_xfer(jprog *, int i, void **B, void *stream);   /* the transfers before kernel i */
 void nwc_plan_xfer_on(jprog *, int i, void **B, void *stream, jxstate *);   /* (dp.c: a replica's, its own state) */
 void nwc_plan_xstate_free(const jprog *, jxstate *);
+size_t nwc_plan_pin_bytes(void);   /* (the offloads' pinned host rooms held, bytes: NWC_HOST_REPORT) */
+void nwc_host_report(void);   /* (jit.c, NWC_HOST_REPORT: after a step) */
 void nwc_plan_free(jprog *);
 double nwc_pcie_bw(void);          /* the host link, bytes a second (measured once: jit.c) */
 int64_t nwc_vram_budget(void);      /* the planner's: the one set, else on the GPU from its free memory */
