@@ -206,6 +206,34 @@ static nt fm_forward(nt rt, nt mu, nt hf, nt zc, nt t)
     return nconv(d0, "fm.out", 1, 1);
 }
 
+/* ---- the GAN arm (SR2_GAN=w > 0: the adversarial weight, 0.005..0.05; design REVISION 12-19): the mean net as the generator,
+   initialised from SR2_INIT (a mean net checkpoint), fine-tuned on its pixel losses plus w x the relativistic-average LSGAN loss of a
+   3D discriminator on [HR, trilinear 4x of the input]: 4 k4 s2 convs (32 64 128 192, LeakyReLU .2, weight-standardised: a stand-in for
+   spectral norm), per-voxel logits at 1/8 (a conv1 of the 128-wide level) and a global one (mean of the last), their sum per sample
+   and voxel; AdamW SR2_DLR (1e-4), betas .5 .99. No R1 (no double backward in nwc). The discriminator's parameters follow the
+   generator's in the checkpoint; the step log's grad / fft columns show the generator's / discriminator's adversarial losses. ---- */
+static double GANW;
+static int GAN_P0, GAN_K0;   /* (the discriminator's first trainable index, and its first in NP.p) */
+static nt dconv(nt x, const char *pre, int64_t co)
+{
+    const int64_t ci = nt_dim(x, 1);
+    nt w = nt_weight_std(npar(pre, "weight", 5, (int64_t[]){co, ci, 4, 4, 4}, I_NORM, 1 / sqrt((double)(ci * 64))), npar(pre, "gain", 1, (int64_t[]){co}, I_ONE, 0), 1e-5);
+    nt y = nt_conv(x, w, (const int[]){2, 2, 2}, (const int[]){1, 1, 1}, nullptr, 1);
+    y = nt_add(y, chan(npar(pre, "bias", 1, (int64_t[]){co}, I_ZERO, 0), y));
+    return nt_max(y, nt_muls(y, 0.2));
+}
+static nt disc(nt hr, nt lrup)   /* -> [B][1][n/8 ^3] logits */
+{
+    nt h = dconv(nt_concat(2, (nt[]){hr, lrup}, 1), "D.c0", 32);
+    h = dconv(h, "D.c1", 64);
+    nt h2 = dconv(h, "D.c2", 128);
+    nt h3 = dconv(h2, "D.c3", 192);
+    const int64_t B = nt_dim(h3, 0);
+    nt g = nlin(nt_reshape(nt_mean(h3, 28u, 0), 2, (int64_t[]){B, 192}), "D.g", 1, 0);
+    return nt_add(nconv(h2, "D.p", 1, 1), nt_reshape(g, 5, (int64_t[]){B, 1, 1, 1, 1}));
+}
+static nt lsq(nt x, double c) { return nt_mean_all(nt_square(nt_adds(x, -c))); }
+
 /* ---- train / eval on sr pairs (srpair.h) ----
    sr2 train INDEX OUTDIR [steps=20000]: B SR2_B (4) random SR2_CROP^3 (32) input crops of the train split (the encoder's context: the
    pair's whole input), flips and axis permutations, made by SR2_WORKERS (6) threads; the target with a margin of 4 voxels a side.
@@ -446,6 +474,8 @@ static int s2_build(int64_t B, int64_t c)   /* (the parameters: one forward at t
                        nt_input_ref(NT_F32, 2, (int64_t[]){B, 1}, um));
     NP.frozen = 0, FM_P0 = NP.n;
     if (FM) (void)fm_forward(chans(o, 0, 1), chans(o, 0, 1), S2_HF, S2_Z, nt_full(NT_F32, 2, (int64_t[]){B, 1}, 0.5));
+    GAN_P0 = NP.ntr, GAN_K0 = NP.n;
+    if (GANW > 0) (void)disc(chans(o, 0, 1), chans(o, 0, 1));
     nt_step_end();
     nt_host_free(x), nt_host_free(ci), nt_host_free(um);
     if (FM && getenv("SR2_MU") && *getenv("SR2_MU") && nt_load(getenv("SR2_MU"))) return fprintf(stderr, "sr2: SR2_MU %s: cannot load\n", getenv("SR2_MU")), -1;
@@ -591,9 +621,16 @@ static int s2_train(int argc, char **argv)
     float *t = nt_host_alloc(sizeof(float) * (size_t)(B * N3)), *m = nt_host_alloc(sizeof(float) * (size_t)(B * N3)), *w = nt_host_alloc(sizeof(float) * (size_t)(B * N3));
     float *um = nt_host_alloc(sizeof(float) * (size_t)B), *real = nt_host_alloc(sizeof(float) * (size_t)B), *lv = nt_host_alloc(sizeof(float) * 6);
     if (FM && !(getenv("SR2_MU") && *getenv("SR2_MU"))) return fprintf(stderr, "sr2 train: SR2_FM=1 needs SR2_MU (the mean net)\n"), 2;
+    GANW = envd("SR2_GAN", 0);
     if (s2_build(B, c)) return 1;
-    nt_opt o = {0};
-    nt_opt_init(&o, NT_ADAMW, NP.ntr, NP.tr);
+    nt_opt o = {0}, od = {0};
+    nt_opt_init(&o, NT_ADAMW, GANW > 0 ? GAN_P0 : NP.ntr, NP.tr);
+    if (GANW > 0) {
+        nt_opt_init(&od, NT_ADAMW, NP.ntr - GAN_P0, NP.tr + GAN_P0);
+        od.lr = envd("SR2_DLR", 1e-4), od.beta1 = 0.5, od.beta2 = 0.99;
+        const char *in = getenv("SR2_INIT");
+        if (!in || !*in || nt_load(in)) return fprintf(stderr, "sr2 train: SR2_GAN needs SR2_INIT, a mean net checkpoint\n"), 2;
+    }
     o.lr = lr0, o.wd = 1e-4;
     if (getenv("SR2_CKPT") && *getenv("SR2_CKPT") && nt_load_opt(getenv("SR2_CKPT"), &o)) return fprintf(stderr, "sr2 train: SR2_CKPT: cannot load\n"), 1;
     printf("sr2 train: widths %d %d %d %d, film %d attn %d, shift %d, %d train (%d real) / %d held pairs, B %d crop %lld^3 -> %lld^3, lr %.3g, "
@@ -636,8 +673,29 @@ static int s2_train(int argc, char **argv)
             L = nt_div(nt_sum_all(nt_mul(nt_square(nt_sub(v, nt_sub(r1, r0))), S2_WA)), nt_adds(nt_sum_all(S2_WA), 1e-3));
             parts[1] = L;
         }
+        if (GANW > 0) {   /* (RaLSGAN: the generator's term into L; the discriminator's own loss and step) */
+            nt lu = tri(nt_input_ref(NT_F32, 5, (int64_t[]){B, 1, c, c, c}, x), 4);   /* (real and fake through the same parameters) */
+            NP.k = GAN_K0;
+            nt cr = disc(S2_TA, lu);
+            NP.k = GAN_K0;
+            nt cf = disc(S2_YL, lu);
+            nt mr = nt_mean_all(cr), mf = nt_mean_all(cf);
+            nt Lg = nt_mul(nt_add(lsq(nt_sub(cr, mf), -1), lsq(nt_sub(cf, mr), 1)), nt_const(0.5));
+            NP.k = GAN_K0;
+            nt dr = disc(S2_TA, lu);
+            NP.k = GAN_K0;
+            nt df = disc(nt_detach(S2_YL), lu);
+            nt dmr = nt_mean_all(dr), dmf = nt_mean_all(df);
+            nt Ld = nt_mul(nt_add(lsq(nt_sub(dr, dmf), 1), lsq(nt_sub(df, dmr), -1)), nt_const(0.5));
+            L = nt_add(L, nt_muls(Lg, GANW));
+            parts[2] = Lg, parts[3] = Ld;
+            nt *gd = malloc((size_t)(NP.ntr - GAN_P0) * sizeof *gd);
+            nt_grad(Ld, NP.ntr - GAN_P0, NP.tr + GAN_P0, gd);
+            nt_opt_step(&od, gd);
+            free(gd);
+        }
         nt *g = malloc((size_t)NP.ntr * sizeof *g);
-        nt_grad(L, NP.ntr, NP.tr, g);
+        nt_grad(L, GANW > 0 ? GAN_P0 : NP.ntr, NP.tr, g);
         nt_opt_step(&o, g);
         free(g);
         nt_out(nt_concat(6, (nt[]){nt_reshape(L, 1, (int64_t[]){1}), nt_reshape(parts[0], 1, (int64_t[]){1}), nt_reshape(parts[1], 1, (int64_t[]){1}),
