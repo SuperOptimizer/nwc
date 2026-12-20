@@ -2500,7 +2500,7 @@ static void build(jprog *p)
                 fprintf(kl, "%s %d %zu %d %s shape", p->kn[i], k->kind, strlen(body[i]), k->npv, d);
                 for (int a = 0; a < k->rank; a++) fprintf(kl, " %lld", (long long)k->shape[a]);
                 for (int a = 0; a < k->nred; a++) fprintf(kl, "%s%lld", a ? " " : " red ", (long long)k->red[a]);
-                fprintf(kl, "\n");
+                fprintf(kl, " out s%d\n", k->out);
             }
             if (kl) fclose(kl);
         }

@@ -729,6 +729,7 @@ static int v32_live(const kern *k, int e, int tgt, int64_t *v, int *bud)
     default: return 0;
     }
 }
+static void mark_reach(const kern *k, int e, char *u);
 static int qst_v32(const kern *k, int *lds)
 {
     const char *ev = getenv("NWC_QST_V32");   /* (read each time: mx_test qst_v32 turns it off) */
@@ -745,16 +746,23 @@ static int qst_v32(const kern *k, int *lds)
     const int64_t total = prod(k->shape, 0, r);
     int nl = 0, dummy[WV32];
     if (!lds) lds = dummy;
+    /* (the loads the root reaches: a slab's concat leaves the other arms' loads in the kernel's nodes, not read - mega2 P1024's
+       level-0 GN/SiLU backward writers had 15 such and went to the tile form for "more than 4"; NWC_QST_V32_REACH=0: every
+       load counted) */
+    char *rch = calloc((size_t)k->p.n + 1, 1);
+    const char *re = getenv("NWC_QST_V32_REACH");
+    if (re && !strcmp(re, "0")) memset(rch, 1, (size_t)k->p.n);
+    else mark_reach(k, k->root, rch);
     for (int e = 0; e < k->p.n; e++) {
         const xn *l = &k->p.x[e];
-        if (l->k != X_LOAD) continue;
+        if (l->k != X_LOAD || !rch[e]) continue;
         const jslot *q = &p->slot[l->a];
         const int dt = (int)q->dt;
         const int64_t sz = q->numel;
         if (!q->cl || (dt != ST_MX8 && dt != ST_BF16 && !(f4 && dt == ST_MX4)) || ((dt == ST_MX8 || dt == ST_MX4) && nwc_slot_bw(q) != 32)) {
             if (sz >= total * 4) {   /* (a big operand read otherwise: not this writer's) */
                 if (getenv("NWC_QST_V32_WHY")) fprintf(stderr, "qst_v32 s%d: load s%d dt %d cl %lld numel %lld\n", k->out, l->a, dt, (long long)q->cl, (long long)sz);
-                return 0;
+                goto no;
             }
             continue;
         }
@@ -778,7 +786,7 @@ static int qst_v32(const kern *k, int *lds)
                 v[r] = 0;
                 if (nl1 < 0 || (nl1 && nl1 != 32)) {
                     if (getenv("NWC_QST_V32_WHY")) fprintf(stderr, "qst_v32 s%d: load s%d read on some of the block's channels (point %d)\n", k->out, l->a, t);
-                    return 0;
+                    goto no;
                 }
                 if (!nl1) {
                     dead = 1;
@@ -793,18 +801,22 @@ static int qst_v32(const kern *k, int *lds)
             }
             if (bad) {
                 if (getenv("NWC_QST_V32_WHY")) fprintf(stderr, "qst_v32 s%d: load s%d not at the block's channels (point %d)\n", k->out, l->a, t);
-                return 0;
+                goto no;
             }
         }
         if (nl == WV32) {
             if (getenv("NWC_QST_V32_WHY")) fprintf(stderr, "qst_v32 s%d: more than %d block loads\n", k->out, WV32);
-            return 0;
+            goto no;
         }
         v32_dead[nl] = dead;
         lds[nl++] = e;
     }
+    free(rch);
     if (!nl && getenv("NWC_QST_V32_WHY")) fprintf(stderr, "qst_v32 s%d: no block load\n", k->out);
     return nl;
+no:
+    free(rch);
+    return 0;
 }
 /* a bf16 writer of 8- or 16-channel blocks, all the tensor's channels (at most 128) one tile: 32 positions x every block, a warp's
    lanes the positions, the warps the channels in turn (a block's own channel c each), the position's index terms again a block;
@@ -868,7 +880,6 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
     emit_level(b, &L, 0, 4);
     int vl[WV32];
     const int nv = cu && !sm ? qst_v32(k, vl) : 0;
-    if (cu && getenv("NWC_QST_V32_WHY")) sb(b, "    /* qst s%d sm %d cl %d pf %d v32 %d */\n", k->out, sm, cl, pf, nv);   /* (a debug run's sources: which writer) */
     if (nv) {   /* (qst_v32: a thread a block, its operands' vectors in registers) */
         sb(b, "    for (int64_t tb = blockIdx.x; tb < %s; tb += gridDim.x) {\n", num('l', nwc_qst_tiles(k)));
         sb(b, "        const int64_t p = tb * 256 + threadIdx.x;\n        if (p < %s) {\n", num('l', total));
