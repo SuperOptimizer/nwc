@@ -2002,7 +2002,8 @@ static void late_run(jprog *p, int i, void **B, jxstate *X)
 }
 /* NWC_JOIN_TIME=1 (measuring; uncaptured): the compute stream's time at each overlapped transfer's join - an event either side
    of the wait, so a copy not done by its join shows as that join's stall - summed per transfer, printed at exit (the largest
-   first, with each one's bytes and direction). A profile charges such a stall to the kernel after the join */
+   first, with each one's bytes and direction). A profile charges such a stall to the kernel after the join. Libcuda only: under
+   nvrm a stream's wait holds its next kernel, not the event after it, so the joins read ~0 there (vast job 1496) */
 typedef struct { const jprog *p; int j; cudaEvent_t a, b; int pend; double sum; long n; jxfer x; int nk; } jtent;   /* (x, nk: copies - the program may be gone at exit) */
 static jtent *jt;
 static int njt, cjt;
