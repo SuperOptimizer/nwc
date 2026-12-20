@@ -616,11 +616,12 @@ static int64_t xstride_reads(const kern *k, int e, int *bud, int depth)
 }
 /* NWC_QST_XOST=1: a writer's other outputs (find_qabs: xo, at xi) stored a channel a plane apart count with xstride_reads in
    qst_cl's choice: lanes along the channels store 32 sectors for one value each. mega2 a4's store-mx4 q0e8cfd1e1c57cedb
-   (channels-last mx4 in, a row-major f32 copy out) 62 ms at x10.3 its floor. Off by default until timed */
+   (channels-last mx4 in, a row-major f32 copy out) 62 ms at x10.3 its floor. Job 1386 (vast, own SASS): mega2 a4 step
+   695.4 -> 630.4 ms (-9.3%), kernels 3368 -> 2926 ms; q3 1680.3 both. NWC_QST_XOST=0: not counted */
 static int64_t xstride_xo(const kern *k)
 {
     static int on = -1;
-    if (on < 0) on = getenv("NWC_QST_XOST") && atoi(getenv("NWC_QST_XOST")) > 0;
+    if (on < 0) on = !(getenv("NWC_QST_XOST") && !strcmp(getenv("NWC_QST_XOST"), "0"));
     int64_t s = 0;
     if (!on || !k->p.prog) return 0;
     for (int j = 0; j < k->nxo; j++) {
