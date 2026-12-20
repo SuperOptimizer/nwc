@@ -1378,7 +1378,7 @@ typedef struct {
     const sv *v0;
     sv *v;
     int allow_re, allow_off, allow_cmp, allow_win, overlap, gpu;
-    double target0;
+    double target0, hcap;   /* (hcap: the offloads' host bytes at most, 0 none: NWC_MEM_HOSTCAP / the automatic overlap's) */
     int nre, noff, ncmp, nwin, nit;
     double extra;
     size_t arena;
@@ -1391,7 +1391,7 @@ static void *mix_run(void *arg)
     const int win_only = getenv("NWC_MEM_WINDOW") && !strcmp(getenv("NWC_MEM_WINDOW"), "only");
     const int ns = c->ns, allow_re = j->allow_re, allow_off = j->allow_off, allow_cmp = j->allow_cmp, allow_win = j->allow_win,
               overlap = j->overlap, gpu = j->gpu;
-    const double target0 = j->target0;
+    const double target0 = j->target0, hcap = j->hcap;
     sv *v = j->v, *w = malloc(((size_t)ns + 1) * sizeof *w);
     const sv *v0 = j->v0;
     ev *E = malloc((size_t)(8 * ns + 4) * sizeof *E);
@@ -1429,12 +1429,15 @@ static void *mix_run(void *arg)
                ones too (their gains, each scored alone, roughly add while the peak stays where it was) */
             double bs[PL_TOP], bc[PL_TOP];
             int bsl[PL_TOP], bm[PL_TOP], nb = 0;
+            double hsum = 0;   /* (the offloads' host bytes so far: under hcap) */
+            if (hcap > 0)
+                for (int s = 0; s < ns; s++) hsum += v[s].mode == PM_OFF || v[s].mode == PM_OFFA ? (double)c->bytes[s] : 0;
             track_begin(ns, w, v);
             for (int q = 0; q < nsc; q++) {
                 const int s = sc[q];
                 for (int m = PM_RE; m <= PM_OFFA; m++) {
                     if ((m == PM_RE && (!allow_re || win_only)) || (m == PM_OFF && (!allow_off || overlap)) || (m == PM_OFFA && (!allow_off || !overlap)) ||
-                        (m == PM_CMP && (!allow_cmp || !cmp_ok(c, s))))
+                        (m == PM_CMP && (!allow_cmp || !cmp_ok(c, s))) || ((m == PM_OFF || m == PM_OFFA) && hcap > 0 && hsum + (double)c->bytes[s] > hcap))
                         continue;
                     untouch(w, v);
                     apply_m(c, w, s, m);
@@ -1443,8 +1446,8 @@ static void *mix_run(void *arg)
                     const double gain = (pk0 - pk1) + 0.5 * (ex0 - ex1);
                     const double cost = m == PM_RE    ? c->kt[c->writer[s]]
                                         : m == PM_CMP ? 3.0 * (double)c->bytes[s] / (gpu ? 700e9 : 40e9) + 6e-6
-                                        : m == PM_OFFA ? offa_cost(c, w, s)
-                                                      : 2.0 * (double)c->bytes[s] / c->bw_pcie;
+                                        : m == PM_OFFA && !(hcap < 0) ? offa_cost(c, w, s)
+                                                      : 2.0 * (double)c->bytes[s] / c->bw_pcie;   /* (hcap < 0: overlapped offloads chosen as if synchronous, host-frugal) */
                     if (gain <= 0) continue;
                     int j = nb < PL_TOP ? nb++ : PL_TOP;
                     if (j == PL_TOP && gain / cost <= bs[PL_TOP - 1]) continue;
@@ -1500,6 +1503,10 @@ static void *mix_run(void *arg)
                     continue;
                 }
                 if (v[bsl[j]].mode || (j && freed + (double)c->bytes[bsl[j]] > 0.5 * (pk0 - target))) continue;
+                if ((bm[j] == PM_OFF || bm[j] == PM_OFFA) && hcap > 0) {
+                    if (hsum + (double)c->bytes[bsl[j]] > hcap) continue;
+                    hsum += (double)c->bytes[bsl[j]];
+                }
                 apply_m(c, v, bsl[j], bm[j]);
                 freed += (double)c->bytes[bsl[j]], extra += bc[j];
                 if (bm[j] == PM_RE) nre++;
@@ -1517,6 +1524,46 @@ static void *mix_run(void *arg)
     return nullptr;
 }
 
+/* the host's memory, bytes: its cgroup's limit when lower than the machine's (a container on a rented host) */
+static double host_ram(void)
+{
+    double ram = 0, lim = 0;
+    FILE *f = fopen("/proc/meminfo", "r");
+    char ln[256];
+    while (f && fgets(ln, sizeof ln, f)) {
+        long long kb;
+        if (sscanf(ln, "MemTotal: %lld kB", &kb) == 1) ram = (double)kb * 1024;
+    }
+    if (f) fclose(f);
+    static const char *const cg[2] = {"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"};
+    for (int i = 0; i < 2 && !lim; i++)
+        if ((f = fopen(cg[i], "r"))) {
+            double x;
+            if (fscanf(f, "%lf", &x) == 1 && x > 0) lim = x;   /* ("max": none) */
+            fclose(f);
+        }
+    return lim > 0 && (ram <= 0 || lim < ram) ? lim : ram;
+}
+/* this process's resident host memory (kB field of /proc/self/status: VmRSS now, VmHWM its peak), bytes */
+static double proc_mem(const char *field)
+{
+    FILE *f = fopen("/proc/self/status", "r");
+    char ln[256];
+    double b = 0;
+    const size_t n = strlen(field);
+    while (f && fgets(ln, sizeof ln, f))
+        if (!strncmp(ln, field, n) && ln[n] == ':') b = atof(ln + n + 1) * 1024;
+    if (f) fclose(f);
+    return b;
+}
+/* NWC_MEM_FRUGAL=0: the automatic overlap goes from overlapped straight to the compute stream, not through the host-frugal plan */
+static int ov_frugal(void) { return !(getenv("NWC_MEM_FRUGAL") && !strcmp(getenv("NWC_MEM_FRUGAL"), "0")); }
+static double ov_pred;   /* (the automatic choice's last predicted host peak, bytes: said with the measured one at exit) */
+static void ov_peak_say(void)
+{
+    if (!getenv("NWC_QUIET")) fprintf(stderr, "nwc plan: host peak %.1f GB (VmHWM; the offload choice predicted %.1f GB)\n", proc_mem("VmHWM") / 1e9, ov_pred / 1e9);
+}
+static size_t pin_room_held(void);
 int nwc_plan_last_bd, nwc_plan_last_rsplit, nwc_plan_last_written;   /* (tests: recomputed convs with bd; recomputed reductions with partials of their own; candidates refused, a buffer they read written again) */
 void nwc_plan(jprog *p)
 {
@@ -1645,7 +1692,11 @@ void nwc_plan(jprog *p)
        NWC_VRAM below a net test's step stopped its workers with "planned with host offload: not supported") */
     int allow_off = (!pm || strcmp(pm, "recompute")) && !only_cmp && !nwc_net_sync;
     const char *mo = getenv("NWC_MEM_OVERLAP");   /* (offloads on a copy stream: GPU) */
-    const int overlap = (gpu && mo && strcmp(mo, "0")) || (mo && !strcmp(mo, "cpu"));   /* (cpu: the plan on the CPU too, its copies in order: debugging) */
+    /* (unset, on the GPU under the device's own budget (not NWC_VRAM): overlapped while the predicted host peak stays within 85%
+       of the host's memory (its cgroup's limit, NWC_MEM_HOSTFRAC; below), planned again on the compute stream otherwise - mega2 P1024 on
+       a PRO 6000 (job 1381): 8978 ms a step overlapped against 9570, its 72 GB pinned killing a 123 GB pod (job 1375)) */
+    const int ov_auto = !mo && gpu && autob;
+    int overlap = (gpu && mo && strcmp(mo, "0")) || (mo && !strcmp(mo, "cpu")) || ov_auto;   /* (cpu: the plan on the CPU too, its copies in order: debugging) */
     int nre = 0, noff = 0, ncmp = 0, nit = 0, ncand = 0, nwin = 0;
     for (int s = 0; s < ns; s++) ncand += c.cand[s];
     double extra = 0;
@@ -1666,6 +1717,8 @@ void nwc_plan(jprog *p)
        13 s mix 0 then the others at once) */
     enum { CMP_PASSES = 6 };
     int npass = 0;
+    /* (NWC_MEM_HOSTCAP=GB: the offloads' host bytes at most, recomputing the rest) */
+    double hcap = getenv("NWC_MEM_HOSTCAP") ? atof(getenv("NWC_MEM_HOSTCAP")) * 1e9 : 0;   /* (< 0: none, offloads chosen at their synchronous cost) */
     nwc_plan_last_cmpexact = 0;
 replan:;
     int bat = -1, nat = 0;
@@ -1676,7 +1729,7 @@ replan:;
         const int wok = !(wenv && !strcmp(wenv, "0"));
         for (int m = 0; m < 4; m++) {
             J[m] = (mixjob){.c = &c, .v0 = v0, .allow_re = m == 3 ? 0 : allow_re0, .allow_off = m == 1 ? 0 : allow_off0, .allow_cmp = allow_cmp,
-                            .allow_win = m != 2 && wok, .overlap = overlap, .gpu = gpu, .target0 = target0};
+                            .allow_win = m != 2 && wok, .overlap = overlap, .gpu = gpu, .target0 = target0, .hcap = hcap};
             run[m] = m == 0 || (m == 3 && allow_off0 && allow_re0) || (choose && allow_re0 && ((m == 1 && allow_off0) || (m == 2 && wok)));
             J[m].v = m ? malloc(((size_t)ns + 1) * sizeof *v) : v;
         }
@@ -1750,6 +1803,39 @@ replan:;
     }
     if (nox && getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0"))
         fprintf(stderr, "nwc plan: %d compressed buffers offloaded instead (read by a recomputation or an equality)\n", nox);
+    if (ov_auto && noff) {   /* (overlapped or not: the host's predicted peak with the host memory its offloads pin) */
+        /* predicted: the process's resident memory now, plus the offloads' host bytes beyond the shared pinned room it holds (in
+           the resident already), plus headroom for what grows later (loaders, other programs: NWC_MEM_HOSTRES GB, default 16);
+           overlapped while it stays within 85% of the host's memory (its cgroup's limit; NWC_MEM_HOSTFRAC). mega2 P1024: 72.3 GB
+           pinned overlapped, killed on a 118 GB cgroup (job 1375); the distill peaked at 142 GB on 551 (job 1393) */
+        double hb = 0;
+        for (int s = 0; s < ns; s++) hb += v[s].mode == PM_OFF || v[s].mode == PM_OFFA ? (double)c.bytes[s] : 0;
+        const char *fe = getenv("NWC_MEM_HOSTFRAC"), *re = getenv("NWC_MEM_HOSTRES");
+        const double fr = fe && atof(fe) > 0 ? atof(fe) : 0.85, ram = host_ram(), rss = proc_mem("VmRSS"), held = (double)pin_room_held(),
+                     res = (re ? atof(re) : 16) * 1e9, pred = rss + fmax(hb - held, 0) + res;
+        /* (and the device: an overlapped copy holds its buffer on the device until its download is done, so an overlapped plan
+           may not fit where the compute stream's does - plan_auto's 1 MB budget: 1.11 MB after 12 offloads overlapped) */
+        const int dev_ok = !overlap || (double)packed(&c, v) <= target0, fits = pred <= fr * ram && dev_ok;
+        if (!getenv("NWC_QUIET"))
+            fprintf(stderr,
+                    "nwc plan: offloads %s: %.1f GB of host memory pinned; host peak predicted %.1f GB (resident %.1f, pinned room held %.1f, "
+                    "headroom %.1f), %s %.0f%% of %.1f GB (NWC_MEM_OVERLAP unset)\n",
+                    overlap ? (fits ? (hcap < 0 ? "overlapped on the copy stream, host-frugal" : "overlapped on the copy stream")
+                                    : !dev_ok ? (hcap < 0 ? "overlapped, host-frugal, over the device's budget" : "overlapped, over the device's budget")
+                                    : (hcap < 0 ? "too many to overlap, host-frugal too" : "too many to overlap"))
+                            : "on the compute stream", hb / 1e9, pred / 1e9,
+                    rss / 1e9, held / 1e9, res / 1e9, pred <= fr * ram ? "within" : "over", fr * 100, ram / 1e9);
+        static int said;
+        if (!said++) atexit(ov_peak_say);
+        ov_pred = fmax(ov_pred, pred);
+        if (overlap && !fits) {   /* (planned again: overlapped, its offloads chosen at their synchronous cost (host-frugal), then on the compute stream) */
+            if (hcap < 0 || !ov_frugal()) overlap = 0;
+            else hcap = -1;
+            memcpy(v, v0, (size_t)ns * sizeof *v);
+            nre = noff = ncmp = nit = nwin = 0, extra = 0;
+            goto replan;
+        }
+    }
     nwc_plan_last_bd = nwc_plan_last_rsplit = 0;
     for (int s = 0; s < ns; s++) {
         const kern *w = &p->k[c.writer[s]];
@@ -1923,7 +2009,16 @@ static void *pin_touch(void *a)
     for (size_t i = 0; i < c->n; i += 4096) c->p[i] = 0;
     return nullptr;
 }
+static size_t pin_bytes;   /* (the rooms held, bytes) */
+size_t nwc_plan_pin_bytes(void) { return pin_bytes; }
+static void *nwc_pin_alloc0(size_t n, int *reg);
 static void *nwc_pin_alloc(size_t n, int *reg)
+{
+    void *h = nwc_pin_alloc0(n, reg);
+    if (h) __atomic_fetch_add(&pin_bytes, n, __ATOMIC_RELAXED);
+    return h;
+}
+static void *nwc_pin_alloc0(size_t n, int *reg)
 {
     void *h = nullptr;
     *reg = 0;
@@ -1956,6 +2051,7 @@ static void *nwc_pin_alloc(size_t n, int *reg)
 }
 static void nwc_pin_free(void *h, size_t n, int reg)
 {
+    __atomic_fetch_sub(&pin_bytes, n, __ATOMIC_RELAXED);
     if (!reg) {
         cudaFreeHost(h);
         return;
@@ -1975,6 +2071,14 @@ static int pin_share(void)
     static int on = -1;
     if (on < 0) on = !(getenv("NWC_PIN_SHARE") && !strcmp(getenv("NWC_PIN_SHARE"), "0"));
     return on;
+}
+static size_t pin_room_held(void)
+{
+    if (!pin_share()) return 0;
+    pthread_mutex_lock(&pin_mu);
+    const size_t n = pin_room.n;
+    pthread_mutex_unlock(&pin_mu);
+    return n;
 }
 static void *pin_room_get(size_t n, size_t *got)
 {
@@ -2020,7 +2124,11 @@ static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X)
                          p->host_bytes / 1e9, avail / 1e9, total / 1e9,
                          avail >= 0 && (long long)p->host_bytes > avail ? ": not enough" : ": the driver refused it");
             }
-        } else if (!(X->xhost = malloc(p->host_bytes ? p->host_bytes : 1))) nwc_fail("out of memory");
+        } else {
+            X->xhn = p->host_bytes ? p->host_bytes : 1;
+            if (!(X->xhost = malloc(X->xhn))) nwc_fail("out of memory");
+            __atomic_fetch_add(&pin_bytes, X->xhn, __ATOMIC_RELAXED);   /* (counted as a room: NWC_HOST_REPORT) */
+        }
     }
     if (ov && !X->xev) {
         int any = 0;
@@ -2068,7 +2176,7 @@ void nwc_plan_xstate_free(const jprog *p, jxstate *X)
 {
     if (X->xhost && X->xreg != -1) {   /* (-1: the shared room's, not this program's) */
         if (p->backend == BK_GPU) nwc_pin_free(X->xhost, X->xhn, X->xreg);
-        else free(X->xhost);
+        else free(X->xhost), __atomic_fetch_sub(&pin_bytes, X->xhn, __ATOMIC_RELAXED);
     }
     if (X->xev) {
         for (int j = 0; j < 2 * p->nxf; j++) cudaEventDestroy((cudaEvent_t)X->xev[j]);

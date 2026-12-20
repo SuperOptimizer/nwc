@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <cuda_runtime.h>
 #include "jit.h"
@@ -898,7 +899,11 @@ NWC_TEST(jit_gemm_rows);
 static int test_cc_cpu_isa(void)
 {
     char src[160];
-    snprintf(src, sizeof src, "int nwc_isa_probe_%d(void) { return 7; }\n", (int)getpid());
+    /* (named by the pid and the time: a pod's pids repeat across containers, and the kernel cache a gate's pods pull carries
+       other pods' probes - ISA b's from an earlier run under the same pid found here, gate 06847862's ref job) */
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    snprintf(src, sizeof src, "int nwc_isa_probe_%d_%lld_%ld(void) { return 7; }\n", (int)getpid(), (long long)ts.tv_sec, (long)ts.tv_nsec);
     const char *old = getenv("NWC_CPU_ISA");
     char *keep = old ? strdup(old) : nullptr;
     int bad = 0;
