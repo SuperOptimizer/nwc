@@ -164,7 +164,11 @@ NWC_TEST_F(mega2_slab, NWC_T_QUICK | NWC_T_PLAIN);
 extern int nwc_v32cat_n;
 static int test_mega2_v32cat(void)
 {
-    if (!nwc_gpu_has(GPU_MXMMA)) return printf("  skipped: no GPU with the block-scaled mma\n"), NWC_SKIP;
+    if (nwc_backend_default() != BK_GPU || !nwc_gpu_has(GPU_MXMMA)) return printf("  skipped: no GPU with the block-scaled mma\n"), NWC_SKIP;
+    /* (NWC_GRAPHOPT off: its rewrites are chosen by the kernels' costs, which the writer's form changes - another graph) */
+    char go[16] = "";
+    if (getenv("NWC_GRAPHOPT")) snprintf(go, sizeof go, "%s", getenv("NWC_GRAPHOPT"));
+    setenv("NWC_GRAPHOPT", "0", 1);
     enum { P = 32, NO = 8 * P * P * P };
     static float x[P * P * P], t[NO], *w[2];
     float l[2] = {0};
@@ -210,6 +214,8 @@ static int test_mega2_v32cat(void)
         unsetenv("MEGA2_SLAB"), unsetenv("MEGA2_WIDTHS"), unsetenv("MEGA2_CSCALE"), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_QST_V32");
     }
     unlink(sf);
+    if (*go) setenv("NWC_GRAPHOPT", go, 1);
+    else unsetenv("NWC_GRAPHOPT");
     nwc_jit_reset();
     int64_t nw = 0;
     for (int64_t i = 0; i < np; i++) nw += memcmp(&w[0][i], &w[1][i], sizeof(float)) != 0;

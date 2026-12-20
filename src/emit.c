@@ -796,10 +796,14 @@ static int qst_v32(const kern *k, int *lds)
                 return 0;
             }
         }
-        if (nl == WV32) return 0;
+        if (nl == WV32) {
+            if (getenv("NWC_QST_V32_WHY")) fprintf(stderr, "qst_v32 s%d: more than %d block loads\n", k->out, WV32);
+            return 0;
+        }
         v32_dead[nl] = dead;
         lds[nl++] = e;
     }
+    if (!nl && getenv("NWC_QST_V32_WHY")) fprintf(stderr, "qst_v32 s%d: no block load\n", k->out);
     return nl;
 }
 /* a bf16 writer of 8- or 16-channel blocks, all the tensor's channels (at most 128) one tile: 32 positions x every block, a warp's
@@ -864,6 +868,7 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
     emit_level(b, &L, 0, 4);
     int vl[WV32];
     const int nv = cu && !sm ? qst_v32(k, vl) : 0;
+    if (cu && getenv("NWC_QST_V32_WHY")) sb(b, "    /* qst s%d sm %d cl %d pf %d v32 %d */\n", k->out, sm, cl, pf, nv);   /* (a debug run's sources: which writer) */
     if (nv) {   /* (qst_v32: a thread a block, its operands' vectors in registers) */
         sb(b, "    for (int64_t tb = blockIdx.x; tb < %s; tb += gridDim.x) {\n", num('l', nwc_qst_tiles(k)));
         sb(b, "        const int64_t p = tb * 256 + threadIdx.x;\n        if (p < %s) {\n", num('l', total));
