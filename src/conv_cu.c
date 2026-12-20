@@ -398,7 +398,12 @@ static void plan(const kern *k, dplan *c)
            32 x 32 data gradient 18.4 -> 14.6; at 56 channels and more, or 65, the second block lost (32 x 65 +11 ms, 480 x 480
            +6). NWC_MX_MB2=0: one; =all: two at any width) */
         const char *mb2 = getenv("NWC_MX_MB2");
-        if (c->mx && !dv[4]) c->MB = c->tp || (mb2 && !strcmp(mb2, "all")) || (c->Ci <= 48 && c->Co <= 48 && !(mb2 && !strcmp(mb2, "0"))) ? 2 : 1;
+        /* (and two at any input width where a block owns 32 output channels or fewer: with the staging's addresses made
+           once (mx4_copy) the main loop fits 128 registers, the epilogue spilling a little. S2's 64 x 32 at 66x512^2 on the
+           RTX 5090: 7.7 -> 4.8 ms, 96 x 32 at 256^3 5.5 -> 4.5; kernels -33 ms a step, job 1517. NWC_MX_MB2=all: two at any
+           width) */
+        const int mb2a = mb2 && !strcmp(mb2, "all"), mb2o = !(mb2 && !strcmp(mb2, "0"));
+        if (c->mx && !dv[4]) c->MB = c->tp || mb2a || (mb2o && ((c->Ci <= 48 && c->Co <= 48) || c->BM <= 32)) ? 2 : 1;
     } else if (!c->wg) {
         c->BM = c->Co <= 16 ? 16 : c->Co <= 32 ? 32 : 64;
         c->CPT = c->BM == 64 ? 8 : 4;
