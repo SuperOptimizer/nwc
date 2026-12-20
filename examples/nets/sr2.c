@@ -25,6 +25,7 @@
 static struct {
     int init, w[4], film, attn, zd;
 } S2;
+static int FM;   /* (SR2_FM=1: train / sample the residual flow model over a frozen mean net) */
 static int envi(const char *k, int d) { return getenv(k) && *getenv(k) ? atoi(getenv(k)) : d; }
 static double envd(const char *k, double d) { return getenv(k) && *getenv(k) ? atof(getenv(k)) : d; }
 static void sr2_cfg(void)
@@ -33,6 +34,7 @@ static void sr2_cfg(void)
     S2.init = 1;
     const char *w = getenv("SR2_W") ? getenv("SR2_W") : "64,96,128,192";
     if (sscanf(w, "%d,%d,%d,%d", &S2.w[0], &S2.w[1], &S2.w[2], &S2.w[3]) != 4) fprintf(stderr, "sr2: SR2_W %s: 4 widths\n", w), exit(2);
+    FM = envi("SR2_FM", 0);
     S2.film = envi("SR2_FILM", 1), S2.attn = envi("SR2_ATTN", 1), S2.zd = envi("SR2_Z", 64);
 }
 
@@ -76,6 +78,7 @@ static nt chans(nt x, int64_t lo, int64_t hi)   /* channels [lo, hi) of [N][C][.
     return nt_slice(x, a, b);
 }
 static nt Z;   /* the degradation code [B][zd] of the forward being built (null: no FiLM) */
+static nt S2_HF, S2_Z;   /* (the last sr2_forward's HR head features [B][16][..] and degradation code: the flow model's conditions) */
 static nt film_gn(nt x, const char *pre)
 {
     const int64_t c = nt_dim(x, 1), B = nt_dim(x, 0);
@@ -165,6 +168,7 @@ static nt sr2_forward(nt x, nt ctx, nt um)
     a = naf(naf(a, "ha.b0"), "ha.b1");
     nt h = nt_add(nt_pixel_shuffle(nconv(a, "hb.exp", 8 * 16, 3), two), tri(nconv(a, "hb.skip", 16, 1), 2));
     h = naf(naf(h, "hb.b0"), "hb.b1");
+    S2_HF = h, S2_Z = Z;
     ZERO_NEXT = 1;
     nt o = nconv(h, "out", 2, 1);
     return nt_concat(2, (nt[]){nt_add(tri(x, 4), chans(o, 0, 1)), chans(o, 1, 2)}, 1);
@@ -173,6 +177,33 @@ static nt net_forward(nt x, int train)
 {
     (void)train;
     return sr2_forward(x, x, nt_full(NT_F32, 2, (int64_t[]){nt_dim(x, 0), 1}, 9.362));
+}
+
+/* ---- the residual flow model (SR2_FM=1; design REVISION 12-19): a velocity field on r = HR - mu, rectified flow from noise
+   r0 ~ N(0, SR2_FM_SIG^2) (0.5) at t = 0 to the residual at t = 1. A 3-level HR U-Net of NAF blocks (32 64 96) on [r_t, mu, the mean
+   net's 16 HR head features], FiLM'd by an MLP of [sin/cos embedding of t, the mean net's degradation code]; the mean net frozen
+   (SR2_MU: its checkpoint). Sampling (fmeval): SR2_FM_K (8) Euler steps, each followed by a data-consistency back-projection
+   (SR2_DC, 1: the sample's degradation - mean 4^3, Gaussian (0.8, 0.6, 0.6) input voxels, degmodel-v1's - made to match the input's,
+   affinely fitted to mu's) ---- */
+static float FM_FREQ[16];
+static int FM_P0;
+static nt fm_forward(nt rt, nt mu, nt hf, nt zc, nt t)
+{
+    const int64_t B = nt_dim(rt, 0);
+    for (int i = 0; i < 16; i++) FM_FREQ[i] = (float)(M_PI * exp(log(1000.0) * i / 15.0));
+    nt a = nt_mul(t, nt_input_ref(NT_F32, 2, (int64_t[]){1, 16}, FM_FREQ));   /* [B][16] */
+    nt c = nt_concat(2, (nt[]){nt_sin(a), nt_cos(a)}, 1);
+    if (zc) c = nt_concat(2, (nt[]){c, nt_detach(zc)}, 1);
+    Z = nlin(nt_silu(nlin(c, "fm.c0", 128, 0)), "fm.c1", 64, 0);
+    (void)B;
+    nt in = nt_concat(3, (nt[]){rt, nt_detach(mu), nt_detach(hf)}, 1);
+    nt e0 = naf(nconv(in, "fm.stem", 32, 3), "fm.e0");
+    nt e1 = naf(down(e0, "fm.d1", 64), "fm.e1");
+    nt e2 = naf(naf(down(e1, "fm.d2", 96), "fm.e2"), "fm.e2b");
+    nt d1 = naf(nt_add(up(e2, "fm.u1", 64), e1), "fm.dd1");
+    nt d0 = naf(nt_add(up(d1, "fm.u0", 32), e0), "fm.dd0");
+    ZERO_NEXT = 1;
+    return nconv(d0, "fm.out", 1, 1);
 }
 
 /* ---- train / eval on sr pairs (srpair.h) ----
@@ -193,16 +224,25 @@ static nt net_forward(nt x, int train)
    shift within +-2 HR voxels (fair to registration error), and the edge sharpness (1: as sharp as the target). */
 enum { SC_ = 64, R4 = 4, MG = 4 };   /* (pair input side, scale, target margin) */
 typedef struct {
-    float *x, *ctx, *t, *m, *w;
+    float *x, *ctx, *t, *m, *w, *nz;   /* (nz: N(0, 1) noise of the output's shape, the flow model's) */
     float um, real;
 } s2_smp;
+static void gauss(uint64_t *sd, float *o, int64_t n)   /* Box-Muller */
+{
+    for (int64_t i = 0; i < n; i += 2) {
+        const double u1 = ((double)(rng(sd) >> 11) + 1) / 9007199254740993.0, u2 = (double)(rng(sd) >> 11) / 9007199254740992.0, r = sqrt(-2 * log(u1));
+        o[i] = (float)(r * cos(2 * M_PI * u2));
+        if (i + 1 < n) o[i + 1] = (float)(r * sin(2 * M_PI * u2));
+    }
+}
 static void s2_alloc(s2_smp *s, int64_t c)
 {
     const int64_t N = R4 * c + 2 * MG, N3 = N * N * N;
     s->x = malloc(sizeof(float) * (size_t)(c * c * c)), s->ctx = malloc(sizeof(float) * SC_ * SC_ * SC_);
     s->t = malloc(sizeof(float) * (size_t)N3), s->m = malloc(sizeof(float) * (size_t)N3), s->w = malloc(sizeof(float) * (size_t)N3);
+    s->nz = FM ? malloc(sizeof(float) * (size_t)(R4 * c * R4 * c * R4 * c)) : nullptr;
 }
-static void s2_free(s2_smp *s) { free(s->x), free(s->ctx), free(s->t), free(s->m), free(s->w); }
+static void s2_free(s2_smp *s) { free(s->x), free(s->ctx), free(s->t), free(s->m), free(s->w), free(s->nz); }
 /* the crop of input side c at o (input voxels, o >= 1, o + c <= C - 1) of a pair, its context and the target with margin MG, permuted and
    flipped; weights per the header */
 static void s2_crop(const uint8_t *lr, const uint8_t *hr, const int64_t o[3], int64_t c, const int perm[3], int flip, double ml, double sl,
@@ -287,6 +327,7 @@ static nt logmag(nt x)
 static nt charb(nt r) { return nt_sqrt(nt_adds(nt_square(r), 1e-6)); }
 /* the loss of out [B][2][n^3] against T, W (target, weights [B][1][(n + 2MG)^3]) and FG (the foreground, same), real [B] (0 / 1).
    parts[0..4]: Charbonnier, NLL, gradient, FFT (unweighted), the mean |shift| chosen (real pairs) */
+static nt S2_TA, S2_WA, S2_YL;   /* (the last s2_loss's aligned target and weights (detached) and its mu, moment-matched for real pairs) */
 static nt s2_loss(nt out, nt T, nt W, nt FG, nt real, int shift, nt *parts)
 {
     const int64_t B = nt_dim(out, 0), n = nt_dim(out, 2);
@@ -352,6 +393,7 @@ static nt s2_loss(nt out, nt T, nt W, nt FG, nt real, int shift, nt *parts)
     }
     (void)B;
     if (parts) parts[0] = Lch, parts[1] = Lnll, parts[2] = Lg, parts[3] = Lf, parts[4] = msh;
+    S2_TA = Ta, S2_WA = Wa, S2_YL = Y;
     return L;
 }
 
@@ -399,10 +441,14 @@ static int s2_build(int64_t B, int64_t c)   /* (the parameters: one forward at t
     for (int64_t i = 0; i < B; i++) um[i] = 9.362f;
     nt_step_begin();
     NP.k = 0;
-    (void)sr2_forward(nt_input_ref(NT_F32, 5, (int64_t[]){B, 1, c, c, c}, x), nt_input_ref(NT_F32, 5, (int64_t[]){B, 1, C, C, C}, ci),
-                      nt_input_ref(NT_F32, 2, (int64_t[]){B, 1}, um));
+    NP.frozen = FM;
+    nt o = sr2_forward(nt_input_ref(NT_F32, 5, (int64_t[]){B, 1, c, c, c}, x), nt_input_ref(NT_F32, 5, (int64_t[]){B, 1, C, C, C}, ci),
+                       nt_input_ref(NT_F32, 2, (int64_t[]){B, 1}, um));
+    NP.frozen = 0, FM_P0 = NP.n;
+    if (FM) (void)fm_forward(chans(o, 0, 1), chans(o, 0, 1), S2_HF, S2_Z, nt_full(NT_F32, 2, (int64_t[]){B, 1}, 0.5));
     nt_step_end();
     nt_host_free(x), nt_host_free(ci), nt_host_free(um);
+    if (FM && getenv("SR2_MU") && *getenv("SR2_MU") && nt_load(getenv("SR2_MU"))) return fprintf(stderr, "sr2: SR2_MU %s: cannot load\n", getenv("SR2_MU")), -1;
     return 0;
 }
 static int s2_eval(int argc, char **argv)
@@ -444,6 +490,7 @@ static int s2_sample(const s2_src *S, uint64_t *sd, s2_smp *s)
     const int64_t o3[3] = {1 + (int64_t)(rng(sd) % span), 1 + (int64_t)(rng(sd) % span), 1 + (int64_t)(rng(sd) % span)};
     s2_crop(lr, hr, o3, c, PERM[rng(sd) % 6], (int)(rng(sd) & 7), ml, sl, mh, sh, s);
     s->um = (float)q->um, s->real = (float)q->real;
+    if (s->nz) gauss(sd, s->nz, R4 * c * R4 * c * R4 * c);
     free(lr), free(hr);
     return 0;
 }
@@ -491,7 +538,7 @@ static void s2_qstart(s2_q *q, const s2_src *S, int nw, int ns, uint64_t seed)
     }
 }
 /* the next sample into the batch's buffers at b */
-static int s2_pop(s2_q *q, int64_t b, float *x, float *ci, float *t, float *m, float *w, float *um, float *real)
+static int s2_pop(s2_q *q, int64_t b, float *x, float *ci, float *t, float *m, float *w, float *um, float *real, float *nz)
 {
     const int64_t c = q->S->c, c3 = c * c * c, C3 = (int64_t)SC_ * SC_ * SC_, N = R4 * c + 2 * MG, N3 = N * N * N;
     pthread_mutex_lock(&q->mu);
@@ -503,6 +550,7 @@ static int s2_pop(s2_q *q, int64_t b, float *x, float *ci, float *t, float *m, f
         memcpy(x + b * c3, e->s.x, sizeof(float) * (size_t)c3), memcpy(ci + b * C3, e->s.ctx, sizeof(float) * (size_t)C3);
         memcpy(t + b * N3, e->s.t, sizeof(float) * (size_t)N3), memcpy(m + b * N3, e->s.m, sizeof(float) * (size_t)N3);
         memcpy(w + b * N3, e->s.w, sizeof(float) * (size_t)N3), um[b] = e->s.um, real[b] = e->s.real;
+        if (nz) memcpy(nz + b * R4 * c * R4 * c * R4 * c, e->s.nz, sizeof(float) * (size_t)(R4 * c * R4 * c * R4 * c));
     }
     pthread_mutex_lock(&q->mu);
     e->full = 0, q->head++;
@@ -542,7 +590,8 @@ static int s2_train(int argc, char **argv)
     float *x = nt_host_alloc(sizeof(float) * (size_t)(B * c3)), *ci = nt_host_alloc(sizeof(float) * (size_t)(B * C3));
     float *t = nt_host_alloc(sizeof(float) * (size_t)(B * N3)), *m = nt_host_alloc(sizeof(float) * (size_t)(B * N3)), *w = nt_host_alloc(sizeof(float) * (size_t)(B * N3));
     float *um = nt_host_alloc(sizeof(float) * (size_t)B), *real = nt_host_alloc(sizeof(float) * (size_t)B), *lv = nt_host_alloc(sizeof(float) * 6);
-    s2_build(B, c);
+    if (FM && !(getenv("SR2_MU") && *getenv("SR2_MU"))) return fprintf(stderr, "sr2 train: SR2_FM=1 needs SR2_MU (the mean net)\n"), 2;
+    if (s2_build(B, c)) return 1;
     nt_opt o = {0};
     nt_opt_init(&o, NT_ADAMW, NP.ntr, NP.tr);
     o.lr = lr0, o.wd = 1e-4;
@@ -558,12 +607,14 @@ static int s2_train(int argc, char **argv)
     s2_q Q = {0};
     s2_qstart(&Q, &SS, nw, 2 * nw + B, seed ^ (uint64_t)o.t * 0x2545f4914f6cdd1dull);
     double acc[6] = {0}, t0 = now(), tio = 0;
+    float *tt = nt_host_alloc(sizeof(float) * (size_t)B), *nz = FM ? nt_host_alloc(sizeof(float) * (size_t)(B * n * n * n)) : nullptr;
+    uint64_t fs = seed ^ 0xf10f10f10ull ^ (uint64_t)o.t;
     int nl = 0, nrep = 0;
     char path[800];
     for (int it = (int)o.t; it < steps; it++) {
         const double ti = now();
         for (int b = 0; b < B; b++)
-            if (s2_pop(&Q, b, x, ci, t, m, w, um, real)) return fprintf(stderr, "sr2 train: 20 unreadable pairs in a row\n"), s2_qstop(&Q), 1;
+            if (s2_pop(&Q, b, x, ci, t, m, w, um, real, nz)) return fprintf(stderr, "sr2 train: 20 unreadable pairs in a row\n"), s2_qstop(&Q), 1;
         tio += now() - ti;
         const double wu = it < 500 ? (it + 1) / 500.0 : 1, f = (double)(it > 500 ? it - 500 : 0) / fmax(steps - 500, 1);
         o.lr = lr0 * wu * (0.05 + 0.95 * 0.5 * (1 + cos(M_PI * f)));
@@ -573,8 +624,18 @@ static int s2_train(int argc, char **argv)
                              nt_input_ref(NT_F32, 2, (int64_t[]){B, 1}, um));
         const int64_t ts[5] = {B, 1, N, N, N};
         nt parts[5];
-        nt L = s2_loss(out, nt_input_ref(NT_F32, 5, ts, t), nt_input_ref(NT_F32, 5, ts, w), nt_input_ref(NT_F32, 5, ts, m),
+        nt L = s2_loss(FM ? nt_detach(out) : out, nt_input_ref(NT_F32, 5, ts, t), nt_input_ref(NT_F32, 5, ts, w), nt_input_ref(NT_F32, 5, ts, m),
                        nt_input_ref(NT_F32, 1, (int64_t[]){B}, real), shift, parts);
+        if (FM) {   /* (the flow loss: the weighted MSE of the velocity at a random t, on the aligned residual) */
+            for (int b = 0; b < B; b++) tt[b] = (float)((double)(rng(&fs) >> 11) / 9007199254740992.0);
+            const int64_t hs[5] = {B, 1, n, n, n};
+            nt r1 = nt_detach(nt_sub(S2_TA, S2_YL)), r0 = nt_muls(nt_input_ref(NT_F32, 5, hs, nz), envd("SR2_FM_SIG", 0.5));
+            nt T1 = nt_input_ref(NT_F32, 2, (int64_t[]){B, 1}, tt), tb = nt_reshape(T1, 5, (int64_t[]){B, 1, 1, 1, 1});
+            nt rt = nt_add(nt_mul(r0, nt_sub(nt_const(1), tb)), nt_mul(r1, tb));
+            nt v = fm_forward(rt, S2_YL, S2_HF, S2_Z, T1);
+            L = nt_div(nt_sum_all(nt_mul(nt_square(nt_sub(v, nt_sub(r1, r0))), S2_WA)), nt_adds(nt_sum_all(S2_WA), 1e-3));
+            parts[1] = L;
+        }
         nt *g = malloc((size_t)NP.ntr * sizeof *g);
         nt_grad(L, NP.ntr, NP.tr, g);
         nt_opt_step(&o, g);
@@ -608,6 +669,153 @@ static int s2_train(int argc, char **argv)
     nt_free_all();
     return 0;
 }
+/* ---- fmeval: the flow model's samples on the held pairs ----
+   sr2 fmeval INDEX [held|train] [max=400] (SR2_MU, SR2_CKPT the flow model's checkpoint; SR2_FM_K, SR2_FM_N (4) samples, SR2_DC):
+   per kind and scroll the scores (sr_score) of mu, of one sample and of the samples' mean, the samples' std over the foreground
+   (the "invented" share: 0 for mu) and its ratio to mu's error */
+static void blur1(float *v, const int64_t *sh, int ax, double sg)   /* in place, edge-clamped */
+{
+    const int r = (int)ceil(3 * sg);
+    float k[32], sum = 0;
+    for (int i = -r; i <= r; i++) sum += k[i + r] = expf(-0.5f * (float)(i * i) / (float)(sg * sg));
+    for (int i = 0; i <= 2 * r; i++) k[i] /= sum;
+    const int64_t n = sh[ax], st = ax == 0 ? sh[1] * sh[2] : ax == 1 ? sh[2] : 1, tot = sh[0] * sh[1] * sh[2];
+    float *line = malloc(sizeof *line * (size_t)n);
+    for (int64_t base = 0; base < tot; base++) {
+        if ((base / st) % n) continue;   /* (the line's first voxel) */
+        for (int64_t i = 0; i < n; i++) line[i] = v[base + i * st];
+        for (int64_t i = 0; i < n; i++) {
+            float a = 0;
+            for (int j = -r; j <= r; j++) a += k[j + r] * line[i + j < 0 ? 0 : i + j >= n ? n - 1 : i + j];
+            v[base + i * st] = a;
+        }
+    }
+    free(line);
+}
+static void degr(const float *x, int64_t c, float *o)   /* degmodel-v1's linear part: 4^3 mean, then Gaussian (0.8, 0.6, 0.6) */
+{
+    const int64_t n = R4 * c;
+    for (int64_t a = 0; a < c; a++)
+        for (int64_t b = 0; b < c; b++)
+            for (int64_t d = 0; d < c; d++) {
+                float s = 0;
+                for (int i = 0; i < 64; i++) s += x[((R4 * a + i / 16) * n + R4 * b + i / 4 % 4) * n + R4 * d + i % 4];
+                o[(a * c + b) * c + d] = s / 64;
+            }
+    const int64_t sh[3] = {c, c, c};
+    blur1(o, sh, 0, 0.8), blur1(o, sh, 1, 0.6), blur1(o, sh, 2, 0.6);
+}
+static int s2_fm_eval(int argc, char **argv)
+{
+    if (argc < 3) return fprintf(stderr, "usage: SR2_MU=mu.nwc SR2_CKPT=fm.nwc %s fmeval INDEX [held|train] [max=400]\n", argv[0]), 2;
+    ssr_pair *P;
+    const int np = ssr_index(argv[2], &P);
+    if (np <= 0) return 1;
+    FM = 1;
+    const int64_t c = envi("SR2_EVALCROP", 48), n = R4 * c, n3 = n * n * n, c3 = c * c * c, C = SC_;
+    if (s2_build(1, c)) return 1;
+    const char *ck = getenv("SR2_CKPT");
+    if (!ck || !*ck || nt_load(ck)) return fprintf(stderr, "sr2 fmeval: SR2_CKPT %s: cannot load\n", ck ? ck : "(unset)"), 1;
+    const int held = argc > 3 ? !strcmp(argv[3], "held") : 1, max = argc > 4 ? atoi(argv[4]) : 400, K = envi("SR2_FM_K", 8), NS = envi("SR2_FM_N", 4), dc = envi("SR2_DC", 1);
+    const double sig = envd("SR2_FM_SIG", 0.5), lam = envd("SR2_DC_L", 1);
+    s2_smp s;
+    s2_alloc(&s, c);
+    float *y = nt_host_alloc(sizeof(float) * (size_t)(2 * n3)), *hf = nt_host_alloc(sizeof(float) * (size_t)(16 * n3)), *zc = nt_host_alloc(sizeof(float) * 64);
+    float *xi = nt_host_alloc(sizeof(float) * (size_t)c3), *ci = nt_host_alloc(sizeof(float) * (size_t)(C * C * C)), *um = nt_host_alloc(sizeof(float) * 2);
+    float *r = nt_host_alloc(sizeof(float) * (size_t)n3), *v = nt_host_alloc(sizeof(float) * (size_t)n3), *mu = malloc(sizeof(float) * (size_t)n3);
+    float *xs = malloc(sizeof(float) * (size_t)n3), *sm = malloc(sizeof(float) * (size_t)n3), *sq = malloc(sizeof(float) * (size_t)n3);
+    float *dl = malloc(sizeof(float) * (size_t)c3), *dm = malloc(sizeof(float) * (size_t)c3);
+    double cs[3][2] = {{0}};   /* (kind: the samples' std, mu's RMS error, over the foreground) */
+    int cn[2] = {0}, seen = 0;
+    uint64_t sd = 0x5a5a5eedull;
+    for (int pass = 0; pass < 3; pass++) {   /* (0: mu, 1: a sample, 2: the samples' mean; the accumulators printed per pass) */
+        sr_acc_reset(), seen = 0;
+        for (int i = 0; i < np && seen < max; i++) {
+            if (P[i].held != held) continue;
+            uint8_t *lr = ssr_zread(P[i].dir, "lr.u8.zst", C * C * C), *hr = lr ? ssr_zread(P[i].dir, "hr.u8.zst", R4 * C * R4 * C * R4 * C) : nullptr;
+            if (!hr) { free(lr); continue; }
+            double ml, sl, mh, sh;
+            ssr_stats(lr, C * C * C, &ml, &sl), ssr_stats(hr, R4 * C * R4 * C * R4 * C, &mh, &sh);
+            const int64_t o[3] = {(C - c) / 2, (C - c) / 2, (C - c) / 2};
+            s2_crop(lr, hr, o, c, (const int[]){0, 1, 2}, 0, ml, sl, mh, sh, &s);
+            memcpy(xi, s.x, sizeof(float) * (size_t)c3), memcpy(ci, s.ctx, sizeof(float) * (size_t)(C * C * C)), um[0] = (float)P[i].um;
+            nt_step_begin();
+            NP.k = 0;
+            nt out = sr2_forward(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, c, c, c}, xi), nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, C, C, C}, ci),
+                                 nt_input_ref(NT_F32, 2, (int64_t[]){1, 1}, um));
+            nt_out(out, y), nt_out(S2_HF, hf);
+            if (S2_Z) nt_out(S2_Z, zc);
+            nt_step_end();
+            memcpy(mu, y, sizeof(float) * (size_t)n3);
+            double a12[12];
+            if (pass == 0) {
+                ssr_tri(s.x, c, R4, xs);
+                sr_score(mu, s.t, s.m, n, MG, 2, R4, sh, a12), sr_score(xs, s.t, s.m, n, MG, 2, R4, sh, a12 + 6);
+                sr_acc_add(&P[i], a12), seen++, free(lr), free(hr);
+                continue;
+            }
+            /* data consistency: the target of D(x), a D(mu) + b fitted to the input */
+            degr(mu, c, dm);
+            double sx = 0, sy = 0, sxx = 0, sxy = 0;
+            for (int64_t j = 0; j < c3; j++) sx += xi[j], sy += dm[j], sxx += (double)xi[j] * xi[j], sxy += (double)xi[j] * dm[j];
+            const double ga = (sxy - sx * sy / (double)c3) / fmax(sxx - sx * sx / (double)c3, 1e-9), gb = (sy - ga * sx) / (double)c3;
+            memset(sm, 0, sizeof(float) * (size_t)n3), memset(sq, 0, sizeof(float) * (size_t)n3);
+            const int ns = pass == 1 ? 1 : NS;
+            for (int k = 0; k < ns; k++) {
+                gauss(&sd, r, n3);
+                for (int64_t j = 0; j < n3; j++) r[j] *= (float)sig;
+                for (int st = 0; st < K; st++) {
+                    um[1] = (float)st / (float)K;
+                    nt_step_begin();
+                    NP.k = FM_P0;   /* (the flow model's parameters: after the mean net's) */
+                    const int64_t hs[5] = {1, 1, n, n, n};
+                    nt_out(fm_forward(nt_input_ref(NT_F32, 5, hs, r), nt_input_ref(NT_F32, 5, hs, mu), nt_input_ref(NT_F32, 5, (int64_t[]){1, 16, n, n, n}, hf),
+                                      S2_Z ? nt_input_ref(NT_F32, 2, (int64_t[]){1, 64}, zc) : nullptr, nt_input_ref(NT_F32, 2, (int64_t[]){1, 1}, um + 1)), v);
+                    nt_step_end();
+                    for (int64_t j = 0; j < n3; j++) r[j] += v[j] / (float)K;
+                    if (dc) {   /* r -= lam up4(blur(D(mu + r) - (a x + b))) */
+                        for (int64_t j = 0; j < n3; j++) xs[j] = mu[j] + r[j];
+                        degr(xs, c, dl);
+                        for (int64_t j = 0; j < c3; j++) dl[j] -= (float)(ga * xi[j] + gb);
+                        const int64_t sh3[3] = {c, c, c};
+                        blur1(dl, sh3, 0, 0.8), blur1(dl, sh3, 1, 0.6), blur1(dl, sh3, 2, 0.6);
+                        for (int64_t a = 0; a < n; a++)
+                            for (int64_t b = 0; b < n; b++)
+                                for (int64_t d = 0; d < n; d++) r[(a * n + b) * n + d] -= (float)lam * dl[((a / R4) * c + b / R4) * c + d / R4];
+                    }
+                }
+                for (int64_t j = 0; j < n3; j++) sm[j] += r[j], sq[j] += r[j] * r[j];
+            }
+            for (int64_t j = 0; j < n3; j++) xs[j] = mu[j] + sm[j] / (float)ns;
+            ssr_tri(s.x, c, R4, v);
+            sr_score(xs, s.t, s.m, n, MG, 2, R4, sh, a12), sr_score(v, s.t, s.m, n, MG, 2, R4, sh, a12 + 6);
+            sr_acc_add(&P[i], a12);
+            if (pass == 2) {   /* the samples' std and mu's RMS error over the target's foreground (centre) */
+                double ss = 0, ee = 0, kk = 0;
+                const int64_t N = n + 2 * MG;
+                for (int64_t a = 0; a < n; a++)
+                    for (int64_t b = 0; b < n; b++)
+                        for (int64_t d = 0; d < n; d++) {
+                            const int64_t j = (a * n + b) * n + d, q = ((a + MG) * N + b + MG) * N + d + MG;
+                            if (!s.m[q]) continue;
+                            const double mm = sm[j] / ns;
+                            ss += fmax(sq[j] / ns - mm * mm, 0), ee += pow(mu[j] - s.t[q], 2), kk++;
+                        }
+                const int kd = P[i].real;
+                cs[kd][0] += sqrt(ss / fmax(kk, 1)), cs[kd][1] += sqrt(ee / fmax(kk, 1)), cn[kd]++;
+            }
+            seen++, free(lr), free(hr);
+        }
+        sr_acc_print(pass == 0 ? "sr2-mu" : pass == 1 ? "sr2-fm1" : "sr2-fmmean", held);
+    }
+    for (int k = 0; k < 2; k++)
+        if (cn[k]) printf("sr2 fmeval %s: %d pairs: samples' std %.4f vs mu's RMS error %.4f (z units; %d samples, %d steps, dc %d)\n", k ? "real" : "deg", cn[k],
+                          cs[k][0] / cn[k], cs[k][1] / cn[k], NS, K, dc);
+    fflush(stdout);
+    free(P), nt_free_all();
+    return 0;
+}
+
 /* ---- upscale (srupscale.h, scrollsr's): sr2 upscale IN.zarr OUT.zarr [tile=64 overlap=16 [z y x d h w]] [--down ..] [--u8 | --vc Q], SR2_CKPT;
    tiles a multiple of 8 (64: the encoder's context the size it trained at, the tile itself); SR2_UM the input's voxel size (9.362) */
 static int s2_weights(void)
@@ -641,5 +849,6 @@ static int sr2_main(int argc, char **argv)
     const int num = argc > 2 && argv[2][0] >= '0' && argv[2][0] <= '9';   /* (train [steps [P]]: net.h's synthetic step, the smoke's) */
     if (argc > 3 && !num && !strcmp(argv[1], "train")) return sr2_cfg(), s2_train(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "eval")) return sr2_cfg(), s2_eval(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "fmeval")) return sr2_cfg(), s2_fm_eval(argc, argv);
     return -1;
 }
