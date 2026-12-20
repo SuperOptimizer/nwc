@@ -299,7 +299,7 @@ static void s2_crop(const uint8_t *lr, const uint8_t *hr, const int64_t o[3], in
     const double pap = envd("SR2_PAP", -0.5), air = envd("SR2_AIR", 0.25), ew = envd("SR2_EDGEW", 2);
     const int64_t N3 = N * N * N;
     float *g = malloc(sizeof *g * (size_t)N3);
-    double *smp = malloc(sizeof *smp * (size_t)(N3 / 27 + 2));
+    double *smp = malloc(sizeof *smp * (size_t)((N / 3 + 1) * (N / 3 + 1) * (N / 3 + 1)));   /* (every third voxel a side: ceil(N / 3)^3) */
     int64_t ns = 0;
     for (int64_t a = 0; a < N; a++)
         for (int64_t b = 0; b < N; b++)
