@@ -1556,6 +1556,8 @@ static double proc_mem(const char *field)
     if (f) fclose(f);
     return b;
 }
+/* NWC_MEM_FRUGAL=0: the automatic overlap goes from overlapped straight to the compute stream, not through the host-frugal plan */
+static int ov_frugal(void) { return !(getenv("NWC_MEM_FRUGAL") && !strcmp(getenv("NWC_MEM_FRUGAL"), "0")); }
 static double ov_pred;   /* (the automatic choice's last predicted host peak, bytes: said with the measured one at exit) */
 static void ov_peak_say(void)
 {
@@ -1816,13 +1818,16 @@ replan:;
             fprintf(stderr,
                     "nwc plan: offloads %s: %.1f GB of host memory pinned; host peak predicted %.1f GB (resident %.1f, pinned room held %.1f, "
                     "headroom %.1f), %s %.0f%% of %.1f GB (NWC_MEM_OVERLAP unset)\n",
-                    overlap ? (fits ? "overlapped on the copy stream" : "too many to overlap") : "on the compute stream", hb / 1e9, pred / 1e9,
+                    overlap ? (fits ? (hcap < 0 ? "overlapped on the copy stream, host-frugal" : "overlapped on the copy stream")
+                                    : (hcap < 0 ? "too many to overlap, host-frugal too" : "too many to overlap"))
+                            : "on the compute stream", hb / 1e9, pred / 1e9,
                     rss / 1e9, held / 1e9, res / 1e9, fits ? "within" : "over", fr * 100, ram / 1e9);
         static int said;
         if (!said++) atexit(ov_peak_say);
         ov_pred = fmax(ov_pred, pred);
-        if (overlap && !fits) {
-            overlap = 0;
+        if (overlap && !fits) {   /* (planned again: overlapped, its offloads chosen at their synchronous cost (host-frugal), then on the compute stream) */
+            if (hcap < 0 || !ov_frugal()) overlap = 0;
+            else hcap = -1;
             memcpy(v, v0, (size_t)ns * sizeof *v);
             nre = noff = ncmp = nit = nwin = 0, extra = 0;
             goto replan;
