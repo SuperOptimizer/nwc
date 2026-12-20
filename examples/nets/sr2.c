@@ -763,6 +763,42 @@ static void degr(const float *x, int64_t c, float *o)   /* degmodel-v1's linear 
     const int64_t sh[3] = {c, c, c};
     blur1(o, sh, 0, 0.8), blur1(o, sh, 1, 0.6), blur1(o, sh, 2, 0.6);
 }
+/* one flow sample r (n^3, n = 4c) for the input xi (c^3) given the mean net's mu, its head features hf [16][n^3] and code zc (or null):
+   noise, SR2_FM_K Euler steps, each followed (SR2_DC) by the back-projection r -= SR2_DC_L up4(blur(D(mu + r) - (a xi + b))) with
+   a D(mu) + b fitted to xi. Buffers: r, v (n^3, host-allocated), xs (n^3), dl, dm (c^3) */
+static void fm_sample(const float *xi, int64_t c, const float *mu, float *hf, float *zc, float *r, float *v, float *xs, float *dl, float *dm, uint64_t *sd)
+{
+    const int64_t n = R4 * c, n3 = n * n * n, c3 = c * c * c;
+    const int K = envi("SR2_FM_K", 8), dc = envi("SR2_DC", 1);
+    const double sig = envd("SR2_FM_SIG", 0.5), lam = envd("SR2_DC_L", 1);
+    static float *tt;
+    if (!tt) tt = nt_host_alloc(sizeof(float));
+    degr(mu, c, dm);
+    double sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (int64_t j = 0; j < c3; j++) sx += xi[j], sy += dm[j], sxx += (double)xi[j] * xi[j], sxy += (double)xi[j] * dm[j];
+    const double ga = (sxy - sx * sy / (double)c3) / fmax(sxx - sx * sx / (double)c3, 1e-9), gb = (sy - ga * sx) / (double)c3;
+    gauss(sd, r, n3);
+    for (int64_t j = 0; j < n3; j++) r[j] *= (float)sig;
+    for (int st = 0; st < K; st++) {
+        *tt = (float)st / (float)K;
+        nt_step_begin();
+        NP.k = FM_P0;   /* (the flow model's parameters: after the mean net's) */
+        const int64_t hs[5] = {1, 1, n, n, n};
+        nt_out(fm_forward(nt_input_ref(NT_F32, 5, hs, r), nt_input_ref(NT_F32, 5, hs, mu), nt_input_ref(NT_F32, 5, (int64_t[]){1, 16, n, n, n}, hf),
+                          zc ? nt_input_ref(NT_F32, 2, (int64_t[]){1, 64}, zc) : nullptr, nt_input_ref(NT_F32, 2, (int64_t[]){1, 1}, tt)), v);
+        nt_step_end();
+        for (int64_t j = 0; j < n3; j++) r[j] += v[j] / (float)K;
+        if (!dc) continue;
+        for (int64_t j = 0; j < n3; j++) xs[j] = mu[j] + r[j];
+        degr(xs, c, dl);
+        for (int64_t j = 0; j < c3; j++) dl[j] -= (float)(ga * xi[j] + gb);
+        const int64_t sh3[3] = {c, c, c};
+        blur1(dl, sh3, 0, 0.8), blur1(dl, sh3, 1, 0.6), blur1(dl, sh3, 2, 0.6);
+        for (int64_t a = 0; a < n; a++)
+            for (int64_t b = 0; b < n; b++)
+                for (int64_t d = 0; d < n; d++) r[(a * n + b) * n + d] -= (float)lam * dl[((a / R4) * c + b / R4) * c + d / R4];
+    }
+}
 static int s2_fm_eval(int argc, char **argv)
 {
     if (argc < 3) return fprintf(stderr, "usage: SR2_MU=mu.nwc SR2_CKPT=fm.nwc %s fmeval INDEX [held|train] [max=400]\n", argv[0]), 2;
@@ -775,7 +811,6 @@ static int s2_fm_eval(int argc, char **argv)
     const char *ck = getenv("SR2_CKPT");
     if (!ck || !*ck || nt_load(ck)) return fprintf(stderr, "sr2 fmeval: SR2_CKPT %s: cannot load\n", ck ? ck : "(unset)"), 1;
     const int held = argc > 3 ? !strcmp(argv[3], "held") : 1, max = argc > 4 ? atoi(argv[4]) : 400, K = envi("SR2_FM_K", 8), NS = envi("SR2_FM_N", 4), dc = envi("SR2_DC", 1);
-    const double sig = envd("SR2_FM_SIG", 0.5), lam = envd("SR2_DC_L", 1);
     s2_smp s;
     s2_alloc(&s, c);
     float *y = nt_host_alloc(sizeof(float) * (size_t)(2 * n3)), *hf = nt_host_alloc(sizeof(float) * (size_t)(16 * n3)), *zc = nt_host_alloc(sizeof(float) * 64);
@@ -812,36 +847,10 @@ static int s2_fm_eval(int argc, char **argv)
                 sr_acc_add(&P[i], a12), seen++, free(lr), free(hr);
                 continue;
             }
-            /* data consistency: the target of D(x), a D(mu) + b fitted to the input */
-            degr(mu, c, dm);
-            double sx = 0, sy = 0, sxx = 0, sxy = 0;
-            for (int64_t j = 0; j < c3; j++) sx += xi[j], sy += dm[j], sxx += (double)xi[j] * xi[j], sxy += (double)xi[j] * dm[j];
-            const double ga = (sxy - sx * sy / (double)c3) / fmax(sxx - sx * sx / (double)c3, 1e-9), gb = (sy - ga * sx) / (double)c3;
             memset(sm, 0, sizeof(float) * (size_t)n3), memset(sq, 0, sizeof(float) * (size_t)n3);
             const int ns = pass == 1 ? 1 : NS;
             for (int k = 0; k < ns; k++) {
-                gauss(&sd, r, n3);
-                for (int64_t j = 0; j < n3; j++) r[j] *= (float)sig;
-                for (int st = 0; st < K; st++) {
-                    um[1] = (float)st / (float)K;
-                    nt_step_begin();
-                    NP.k = FM_P0;   /* (the flow model's parameters: after the mean net's) */
-                    const int64_t hs[5] = {1, 1, n, n, n};
-                    nt_out(fm_forward(nt_input_ref(NT_F32, 5, hs, r), nt_input_ref(NT_F32, 5, hs, mu), nt_input_ref(NT_F32, 5, (int64_t[]){1, 16, n, n, n}, hf),
-                                      S2_Z ? nt_input_ref(NT_F32, 2, (int64_t[]){1, 64}, zc) : nullptr, nt_input_ref(NT_F32, 2, (int64_t[]){1, 1}, um + 1)), v);
-                    nt_step_end();
-                    for (int64_t j = 0; j < n3; j++) r[j] += v[j] / (float)K;
-                    if (dc) {   /* r -= lam up4(blur(D(mu + r) - (a x + b))) */
-                        for (int64_t j = 0; j < n3; j++) xs[j] = mu[j] + r[j];
-                        degr(xs, c, dl);
-                        for (int64_t j = 0; j < c3; j++) dl[j] -= (float)(ga * xi[j] + gb);
-                        const int64_t sh3[3] = {c, c, c};
-                        blur1(dl, sh3, 0, 0.8), blur1(dl, sh3, 1, 0.6), blur1(dl, sh3, 2, 0.6);
-                        for (int64_t a = 0; a < n; a++)
-                            for (int64_t b = 0; b < n; b++)
-                                for (int64_t d = 0; d < n; d++) r[(a * n + b) * n + d] -= (float)lam * dl[((a / R4) * c + b / R4) * c + d / R4];
-                    }
-                }
+                fm_sample(xi, c, mu, hf, S2_Z ? zc : nullptr, r, v, xs, dl, dm, &sd);
                 for (int64_t j = 0; j < n3; j++) sm[j] += r[j], sq[j] += r[j] * r[j];
             }
             for (int64_t j = 0; j < n3; j++) xs[j] = mu[j] + sm[j] / (float)ns;
@@ -883,8 +892,45 @@ static int s2_weights(void)
     return c && *c && !nt_load(c) ? 0 : (fprintf(stderr, "sr2: SR2_CKPT %s: cannot load\n", c ? c : "(unset)"), -1);
 }
 static nt s2_tile(nt x) { return chans(sr2_forward(x, x, nt_full(NT_F32, 2, (int64_t[]){1, 1}, envd("SR2_UM", 9.362))), 0, 1); }
+/* SR2_FM=1 (SR2_CKPT the flow model's checkpoint: it holds the mean net too): the tile's output is mu plus one flow sample
+   (SR2_FM_N > 1: the mean of that many) */
+static void s2_tile_host(float *tin, int64_t T, float *tout)
+{
+    const int64_t n = R4 * T, n3 = n * n * n, c3 = T * T * T;
+    if (!FM) {
+        nt_step_begin();
+        NP.k = 0;
+        nt_out(s2_tile(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, tin)), tout);
+        nt_step_end();
+        return;
+    }
+    static float *y, *hf, *zc, *um, *mu, *r, *v, *xs, *dl, *dm;
+    static int64_t at;
+    static uint64_t sd = 0x5a5a5eedull;
+    if (at != T) {   /* (the buffers, kept for the run) */
+        at = T, y = nt_host_alloc(sizeof(float) * (size_t)(2 * n3)), hf = nt_host_alloc(sizeof(float) * (size_t)(16 * n3)), zc = nt_host_alloc(sizeof(float) * 64);
+        um = nt_host_alloc(sizeof(float)), mu = nt_host_alloc(sizeof(float) * (size_t)n3), r = nt_host_alloc(sizeof(float) * (size_t)n3), v = nt_host_alloc(sizeof(float) * (size_t)n3);
+        xs = malloc(sizeof(float) * (size_t)n3), dl = malloc(sizeof(float) * (size_t)c3), dm = malloc(sizeof(float) * (size_t)c3);
+    }
+    *um = (float)envd("SR2_UM", 9.362);
+    nt_step_begin();
+    NP.k = 0;
+    nt x = nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, tin);
+    nt out = sr2_forward(x, x, nt_input_ref(NT_F32, 2, (int64_t[]){1, 1}, um));
+    nt_out(out, y), nt_out(S2_HF, hf);
+    if (S2_Z) nt_out(S2_Z, zc);
+    if (!FM_P0) FM_P0 = NP.n;   /* (the first tile builds the parameters: the flow model's after the mean net's) */
+    nt_step_end();
+    memcpy(mu, y, sizeof(float) * (size_t)n3);
+    const int ns = envi("SR2_FM_N", 1) < 1 ? 1 : envi("SR2_FM_N", 1);
+    memset(tout, 0, sizeof(float) * (size_t)n3);
+    for (int k = 0; k < ns; k++) {
+        fm_sample(tin, T, mu, hf, S2_Z ? zc : nullptr, r, v, xs, dl, dm, &sd);
+        for (int64_t j = 0; j < n3; j++) tout[j] += (mu[j] + r[j]) / (float)ns;
+    }
+}
 #define SRU_SCALE R4
-#define SRU_FWD(x) s2_tile(x)
+#define SRU_TILE s2_tile_host
 #define SRU_WEIGHTS() s2_weights()
 #define SRU_HAVE_WEIGHTS getenv("SR2_CKPT") || getenv("SR2_RANDOM")
 #include "srupscale.h"

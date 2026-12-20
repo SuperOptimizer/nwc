@@ -1,6 +1,7 @@
 /* srupscale.h: the streamed, Hann-tiled upscale of a zarr volume (scrollsr's; shared with sr2). The includer defines, before it:
    SRU_SCALE (the net's scale, an int expression), SRU_FWD(x) (the net's 1-channel output tensor for the tile x [1][1][T^3]),
-   SRU_WEIGHTS() (loads the weights once the parameters exist: 0, or -1) and SRU_HAVE_WEIGHTS (an expression: weights given). */
+   SRU_WEIGHTS() (loads the weights once the parameters exist: 0, or -1) and SRU_HAVE_WEIGHTS (an expression: weights given); or, instead
+   of SRU_FWD, SRU_TILE: a function (float *tin, int64_t T, float *tout) running its own steps (sr2's flow sampler). */
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -123,6 +124,17 @@ static void blend_par(float *o, int64_t OH, int64_t OW, const float *p, int64_t 
     for (int k = 0; k < n; k++) j[k] = (blendj){o, OH, OW, S2, S2 * k / n, S2 * (k + 1) / n, p, hn}, pthread_create(&th[k], nullptr, blend_w, &j[k]);
     for (int k = 0; k < n; k++) pthread_join(th[k], nullptr);
 }
+#ifndef SRU_TILE
+static void sru_tile(float *tin, int64_t T, float *tout)   /* (one step: the net's output for the tile) */
+{
+    nt_step_begin();
+    NP.k = 0;
+    nt_out(SRU_FWD(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, tin)), tout);
+    nt_step_end();
+}
+#else
+#define sru_tile SRU_TILE
+#endif
 static int ssr_upscale(int argc, char **argv)
 {
     const char *pos[16];
@@ -209,17 +221,11 @@ static int ssr_upscale(int argc, char **argv)
                 for (int64_t z = 0; z < T; z++)
                     for (int64_t y = 0; y < T; y++) memcpy(tin + (z * T + y) * T, in + (z * hp + y0 + y) * wp + x0, (size_t)T * sizeof *tin);
                 const double ts = now();
-                nt_step_begin();
-                NP.k = 0;
-                nt_out(SRU_FWD(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, tin)), tout);
-                nt_step_end();
+                sru_tile(tin, T, tout);
                 if (!ntl) {
                     first = now() - ts;
                     if (SRU_WEIGHTS()) return 1;   /* (the parameters exist now: the checkpoint's values, and the tile again) */
-                    nt_step_begin();
-                    NP.k = 0;
-                    nt_out(SRU_FWD(nt_input_ref(NT_F32, 5, (int64_t[]){1, 1, T, T, T}, tin)), tout);
-                    nt_step_end();
+                    sru_tile(tin, T, tout);
                 } else run += now() - ts;
                 ntl++;
                 const double tb0 = now();
