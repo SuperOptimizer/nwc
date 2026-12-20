@@ -1378,7 +1378,7 @@ typedef struct {
     const sv *v0;
     sv *v;
     int allow_re, allow_off, allow_cmp, allow_win, overlap, gpu;
-    double target0;
+    double target0, hcap;   /* (hcap: the offloads' host bytes at most, 0 none: NWC_MEM_HOSTCAP / the automatic overlap's) */
     int nre, noff, ncmp, nwin, nit;
     double extra;
     size_t arena;
@@ -1391,7 +1391,7 @@ static void *mix_run(void *arg)
     const int win_only = getenv("NWC_MEM_WINDOW") && !strcmp(getenv("NWC_MEM_WINDOW"), "only");
     const int ns = c->ns, allow_re = j->allow_re, allow_off = j->allow_off, allow_cmp = j->allow_cmp, allow_win = j->allow_win,
               overlap = j->overlap, gpu = j->gpu;
-    const double target0 = j->target0;
+    const double target0 = j->target0, hcap = j->hcap;
     sv *v = j->v, *w = malloc(((size_t)ns + 1) * sizeof *w);
     const sv *v0 = j->v0;
     ev *E = malloc((size_t)(8 * ns + 4) * sizeof *E);
@@ -1429,12 +1429,15 @@ static void *mix_run(void *arg)
                ones too (their gains, each scored alone, roughly add while the peak stays where it was) */
             double bs[PL_TOP], bc[PL_TOP];
             int bsl[PL_TOP], bm[PL_TOP], nb = 0;
+            double hsum = 0;   /* (the offloads' host bytes so far: under hcap) */
+            if (hcap > 0)
+                for (int s = 0; s < ns; s++) hsum += v[s].mode == PM_OFF || v[s].mode == PM_OFFA ? (double)c->bytes[s] : 0;
             track_begin(ns, w, v);
             for (int q = 0; q < nsc; q++) {
                 const int s = sc[q];
                 for (int m = PM_RE; m <= PM_OFFA; m++) {
                     if ((m == PM_RE && (!allow_re || win_only)) || (m == PM_OFF && (!allow_off || overlap)) || (m == PM_OFFA && (!allow_off || !overlap)) ||
-                        (m == PM_CMP && (!allow_cmp || !cmp_ok(c, s))))
+                        (m == PM_CMP && (!allow_cmp || !cmp_ok(c, s))) || ((m == PM_OFF || m == PM_OFFA) && hcap > 0 && hsum + (double)c->bytes[s] > hcap))
                         continue;
                     untouch(w, v);
                     apply_m(c, w, s, m);
@@ -1443,8 +1446,8 @@ static void *mix_run(void *arg)
                     const double gain = (pk0 - pk1) + 0.5 * (ex0 - ex1);
                     const double cost = m == PM_RE    ? c->kt[c->writer[s]]
                                         : m == PM_CMP ? 3.0 * (double)c->bytes[s] / (gpu ? 700e9 : 40e9) + 6e-6
-                                        : m == PM_OFFA ? offa_cost(c, w, s)
-                                                      : 2.0 * (double)c->bytes[s] / c->bw_pcie;
+                                        : m == PM_OFFA && !(hcap < 0) ? offa_cost(c, w, s)
+                                                      : 2.0 * (double)c->bytes[s] / c->bw_pcie;   /* (hcap < 0: overlapped offloads chosen as if synchronous, host-frugal) */
                     if (gain <= 0) continue;
                     int j = nb < PL_TOP ? nb++ : PL_TOP;
                     if (j == PL_TOP && gain / cost <= bs[PL_TOP - 1]) continue;
@@ -1500,6 +1503,10 @@ static void *mix_run(void *arg)
                     continue;
                 }
                 if (v[bsl[j]].mode || (j && freed + (double)c->bytes[bsl[j]] > 0.5 * (pk0 - target))) continue;
+                if ((bm[j] == PM_OFF || bm[j] == PM_OFFA) && hcap > 0) {
+                    if (hsum + (double)c->bytes[bsl[j]] > hcap) continue;
+                    hsum += (double)c->bytes[bsl[j]];
+                }
                 apply_m(c, v, bsl[j], bm[j]);
                 freed += (double)c->bytes[bsl[j]], extra += bc[j];
                 if (bm[j] == PM_RE) nre++;
@@ -1708,6 +1715,8 @@ void nwc_plan(jprog *p)
        13 s mix 0 then the others at once) */
     enum { CMP_PASSES = 6 };
     int npass = 0;
+    /* (NWC_MEM_HOSTCAP=GB: the offloads' host bytes at most, recomputing the rest) */
+    double hcap = getenv("NWC_MEM_HOSTCAP") ? atof(getenv("NWC_MEM_HOSTCAP")) * 1e9 : 0;   /* (< 0: none, offloads chosen at their synchronous cost) */
     nwc_plan_last_cmpexact = 0;
 replan:;
     int bat = -1, nat = 0;
@@ -1718,7 +1727,7 @@ replan:;
         const int wok = !(wenv && !strcmp(wenv, "0"));
         for (int m = 0; m < 4; m++) {
             J[m] = (mixjob){.c = &c, .v0 = v0, .allow_re = m == 3 ? 0 : allow_re0, .allow_off = m == 1 ? 0 : allow_off0, .allow_cmp = allow_cmp,
-                            .allow_win = m != 2 && wok, .overlap = overlap, .gpu = gpu, .target0 = target0};
+                            .allow_win = m != 2 && wok, .overlap = overlap, .gpu = gpu, .target0 = target0, .hcap = hcap};
             run[m] = m == 0 || (m == 3 && allow_off0 && allow_re0) || (choose && allow_re0 && ((m == 1 && allow_off0) || (m == 2 && wok)));
             J[m].v = m ? malloc(((size_t)ns + 1) * sizeof *v) : v;
         }
