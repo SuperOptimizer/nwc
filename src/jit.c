@@ -2974,14 +2974,33 @@ static void prof_init(void)
     }
 }
 
+/* NWC_NANCHECK=2 on the CPU: each kernel's outputs hashed as the step runs, to compare runs (stderr, as the GPU's) */
+static void cpu_hash(const jprog *p, int run, int i, void **B, int sl, const char *what)
+{
+    const jslot *q = &p->slot[sl];
+    const size_t nb = nwc_slot_bytes(q) ? nwc_slot_bytes(q) : (size_t)q->numel * esize(q->dt);
+    uint64_t h = 1469598103934665603ull;
+    if (!B[sl]) return;
+    for (size_t j = 0; j < nb; j++) h = (h ^ ((const uint8_t *)B[sl])[j]) * 1099511628211ull;
+    fprintf(stderr, "nancheck: run %d kernel %d %s kind %d %s slot %d hash %016llx\n", run, i, p->kn ? p->kn[i] : "-", p->k[i].kind, what, sl, (unsigned long long)h);
+}
 static void run_cpu(jprog *p, void **B)
 {
+    static int runs;
+    const char *nc = getenv("NWC_NANCHECK");
+    const int hs = nc && !strcmp(nc, "2");
+    runs++;
     prof_init();
     for (int i = 0; i < p->nk; i++) {
         if (p->nxf) nwc_plan_xfer(p, i, B, nullptr);   /* (before the output is cleared: it may reuse a buffer going out) */
         const double t0 = prof ? wall() : 0;
         nwc_cpu_kernel(p, i, B);
         if (prof) prof_note(p, i, wall() - t0);
+        if (hs) {
+            cpu_hash(p, runs, i, B, p->k[i].out, "out");
+            for (int j = 0; j < p->k[i].nxo; j++) cpu_hash(p, runs, i, B, p->k[i].xo[j], "xo");
+            for (int j = 0; j < p->k[i].nst; j++) cpu_hash(p, runs, i, B, p->k[i].sts[j], "stats");
+        }
     }
 }
 void nwc_cpu_kernel(jprog *p, int i, void **B)

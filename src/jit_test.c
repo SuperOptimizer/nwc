@@ -231,6 +231,40 @@ static int test_lift_wide_gpu(void)
 }
 NWC_TEST_F(lift_wide_gpu, NWC_T_SOLO | NWC_T_BIG);
 
+/* a CPU GEMM of few outputs and a long inner axis (split along K): the splits' sums are added in one order, whichever thread is
+   first, so every run gives the same bits */
+static int test_splitk_order_cpu(void)
+{
+    enum { M = 24, N = 20, K = 40000, R = 40 };
+    const int bk = nwc_backend();
+    float *a = malloc(sizeof *a * M * K), *b = malloc(sizeof *b * K * N), c[M * N], c0[M * N];
+    uint64_t r = 7;
+    for (int64_t i = 0; i < (int64_t)M * K; i++) a[i] = (float)((r = r * 6364136223846793005ull + 1442695040888963407ull) >> 40) * 0x1p-23f - 1;
+    for (int64_t i = 0; i < (int64_t)K * N; i++) b[i] = (float)((r = r * 6364136223846793005ull + 1442695040888963407ull) >> 40) * 0x1p-23f - 1;
+    nwc_set_backend(BK_CPU);
+    int bad = 0;
+    for (int t = 0; t < R; t++) {
+        nt_step_begin();
+        nt_out(nt_matmul(nt_input_ref(NT_F32, 2, (int64_t[]){M, K}, a), nt_input_ref(NT_F32, 2, (int64_t[]){K, N}, b)), c);
+        nt_step_end();
+        if (!t) memcpy(c0, c, sizeof c);
+        bad += memcmp(c0, c, sizeof c) != 0;
+    }
+    nt_free_all();
+    nwc_set_backend(bk);
+    double e = 0;
+    for (int m = 0; m < M; m++)
+        for (int n = 0; n < N; n++) {
+            double s = 0;
+            for (int64_t k = 0; k < K; k++) s += (double)a[(int64_t)m * K + k] * b[k * N + n];
+            e = fmax(e, fabs(s - c0[m * N + n]));
+        }
+    free(a), free(b);
+    printf("  split-K: %d of %d runs differ from the first, worst error %.2g\n", bad, R, e);
+    return bad || e > 0.05;
+}
+NWC_TEST_F(splitk_order_cpu, NWC_T_QUICK);
+
 /* training: the same run on the reference and on bk; the loss curves agree and the steps replay one program */
 static int train(int bk)
 {
