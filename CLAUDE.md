@@ -75,7 +75,10 @@ net in examples/nets/.
   one vast instance, `gpurun -g vast`, from a cold cache; tune picks are keyed by the mcc, so a bump leaves the cache
   untuned); it brings build/tunewarm.txt back and writes src/tune_picks.inc here: commit that through the gate.
 - After integrating: delete merged branches and worktrees (local and origin), kill stale waiters on forlindesk2.
-- Time every integration step; the slow parts are compiling (thousands of kernels per net, per mode), not running.
+- Time every integration step. Compiling is no longer the slow part: a cold host-only compile of mega2's training step (325 kernels)
+  takes 15.5 s on 16 of forlindesk2's cores, 1.6 s from the cache; mega2 inference 3.8 s, reader_v3 inference 1.5 s (2026-12-21). A gate (629 s
+  median over 57) waited on the desk's CPU jobs, microc's suite above all (403 s median); it is skipped where that exact compiler
+  already passed it (scripts/microctest.sh; intgate.sh `-F` runs it anyway).
 
 ## Agents
 - Few agents: one or two at most; ask the user before starting more. Don't fan out because a list has many items.

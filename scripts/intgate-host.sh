@@ -302,11 +302,7 @@ acc:winding|acc:winding-untuned)
         echo "RESULT FAIL $why a miscompile? ($w, NWC_VRAM=$NWC_VRAM, train $vr)${vnote:+ [$vnote]}" ;;
 microc)
     [ -n "${MICROC:-}" ] && [ -d "$MICROC" ] || { echo "RESULT FAIL MICROC unset"; exit 1; }
-    # (CUDA_VISIBLE_DEVICES unset: the cpu host's empty value hides mcuda's CPU device too, and tc5 runs on it; half the
-    # cores, as the cpu job's suite)
-    out=$(unset CUDA_VISIBLE_DEVICES; cd "$MICROC" && make test J="${MU_J:-$(( ($(nproc) + 1) / 2 ))}" 2>&1); rc=$?
-    printf '%s\n' "$out" > "$O/microc.log"
-    s=$(printf '%s\n' "$out" | grep -E 'passed' | tr '\n' ';')
-    [ $rc = 0 ] && echo "RESULT OK $s" || echo "RESULT FAIL $s $(printf '%s\n' "$out" | grep -m3 FAIL | tr '\n' ' ')" ;;
+    # (the suite, or "skipped, passed on DATE" where this exact compiler passed it already: scripts/microctest.sh)
+    MICROCPASS=${MICROCPASS:-} MICROCFULL=${MICROCFULL:-0} sh "$HS/microctest.sh" "$MICROC" "$NWC_MCC" "$O" ;;
 *) echo "RESULT FAIL unknown job $JOB" ;;
 esac
