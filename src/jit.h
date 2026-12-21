@@ -288,6 +288,7 @@ typedef struct jprog {
     void **iside;                     /* per slot: a big input's device copy, uploaded on the input stream while the step before runs (NWC_IN_OVERLAP) */
     void *gexec;                      /* cudaGraphExec_t */
     void **gB, **gdst;                /* the bindings it was captured with */
+    void *gxh;                        /* and the host room its transfers used (nwc_plan_xhost) */
     int gruns, gcaptures, nograph;
     uint64_t srn;   /* its runs so far: stochastic rounding's step (nwc.h nwc_sr_set) */
     int nrep;                         /* data parallel: the replicas its all-reduces span (0: none) */
@@ -327,6 +328,7 @@ int nwc_gemm_ok(const kern *, const gcfg *);
 /* the GPU launch shape of kernel i: block-per-output reduction or thread-per-output */
 int nwc_cu_blockred(const kern *);
 extern int nwc_q8_requant;   /* (mx_test: the fp8 stores quantize then encode, as before enc(q(y)) = enc(y) was used) */
+int nwc_q4_requant(void);   /* (and the e2m1 stores: nwc_q8_requant or NWC_Q4_REQUANT=1) */
 int nwc_cu_warpred(const kern *);                               /* a reduction, a warp an output (emit.c) */
 int nwc_cu_colred(const kern *);                                /* a reduction, 32 outputs a block (emit.c) */
 int nwc_cu_chred(const jprog *, const kern *);                   /* a reduction to a channels-last operand's channels, a block all of them (emit.c) */
@@ -364,6 +366,7 @@ int nwc_gemm_pre(const kern *);                                   /* <name>_p be
 void nwc_gemm_pre_grid(const kern *, unsigned grid[3], unsigned block[3]);
 int nwc_conv_fin(const kern *);   /* its statistics finished by a kernel of their own after it, k<i>_f (glaunch fname) */
 int64_t nwc_conv_wgq_bytes(const kern *);
+int nwc_conv_wgq_check(const kern *, const uint8_t *, int64_t[5]);
 int nwc_wgq_xdirect(const jprog *, const kern *);   /* the wgq prep k's x: read by its CONV directly (kern wxd) */   /* the mxf4 weight gradient's CONVW: its rounded operands' bytes */
 int nwc_sms(void);   /* the device's SMs (conv_cu.c) */
 int64_t nwc_gemm_tiles(const kern *, const gcfg *);   /* a GEMM's output tiles under a schedule (emit.c) */
@@ -493,7 +496,12 @@ void nwc_dp_free_prog(jprog *);
 void nwc_plan(jprog *);
 void nwc_plan_xfer(jprog *, int i, void **B, void *stream);   /* the transfers before kernel i */
 void nwc_plan_xfer_on(jprog *, int i, void **B, void *stream, jxstate *);   /* (dp.c: a replica's, its own state) */
+double nwc_kern_floor(const kern *);   /* a kernel's roofline floor on this GPU, seconds (a lower bound; 0: no GPU) */
+int nwc_plan_jointime(void);   /* NWC_JOIN_TIME: each overlapped transfer's join timed (uncaptured) */
+void *nwc_plan_xhost(jprog *);   /* the host room its transfers use now (the shared one fetched, grown if need be) */
 void nwc_plan_xstate_free(const jprog *, jxstate *);
+size_t nwc_plan_pin_bytes(void);   /* (the offloads' pinned host rooms held, bytes: NWC_HOST_REPORT) */
+void nwc_host_report(void);   /* (jit.c, NWC_HOST_REPORT: after a step) */
 void nwc_plan_free(jprog *);
 double nwc_pcie_bw(void);          /* the host link, bytes a second (measured once: jit.c) */
 int64_t nwc_vram_budget(void);      /* the planner's: the one set, else on the GPU from its free memory */

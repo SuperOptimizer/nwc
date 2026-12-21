@@ -17,6 +17,7 @@ int64_t nwc_c_gemm_tasks(const kern *k);
 int nwc_c_gemm_ks(const kern *k);
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 
 /* ---- compiling a module's kernels side by side (GPU) ----
    NVIDIA's driver compiles one PTX program at a time in a process, and mcuda compiles a kernel when it is first launched, so
@@ -584,12 +585,46 @@ static int host_pinned(const void *p, size_t n)
     return 0;
 }
 
+size_t nwc_hstage[2];   /* (page-locked input stages and output buffers of the programs, bytes) */
+/* NWC_HOST_REPORT=1: the process's host memory by owner after each of the first steps (and every 20th; =2 every step):
+   resident (anon / file), the offloads' pinned rooms (plan.c), nt_host_alloc blocks, the step inputs' buffers (live, idle),
+   the programs' input stages and output buffers, the rest (the caller's own: data, loaders; libraries; the allocator's slack) */
+static double status_kb(const char *field)
+{
+    FILE *f = fopen("/proc/self/status", "r");
+    char ln[256];
+    double b = 0;
+    const size_t n = strlen(field);
+    while (f && fgets(ln, sizeof ln, f))
+        if (!strncmp(ln, field, n) && ln[n] == ':') b = atof(ln + n + 1) * 1024;
+    if (f) fclose(f);
+    return b;
+}
+static size_t rawidle, rawlive, rawpeak;
+void nwc_host_report(void)
+{
+    static int on = -1, step;
+    if (on < 0) on = getenv("NWC_HOST_REPORT") ? atoi(getenv("NWC_HOST_REPORT")) : 0;
+    step++;
+    if (on <= 0 || (on == 1 && step > 4 && step % 20)) return;
+    double ha = 0, hp = 0;
+    for (int i = 0; i < nhb; i++) {
+        if (hbs[i].pinned) hp += (double)hbs[i].n;
+        else ha += (double)hbs[i].n;
+    }
+    const double rss = status_kb("VmRSS"), hwm = status_kb("VmHWM"), an = status_kb("RssAnon"), fi = status_kb("RssFile"), sh = status_kb("RssShmem"),
+                 pin = (double)nwc_plan_pin_bytes(), raw = (double)(rawlive + rawidle), st = (double)(nwc_hstage[0] + nwc_hstage[1]),
+                 known = pin + ha + hp + raw + st;
+    fprintf(stderr, "nwc host: step end %d: resident %.2f GB (peak %.2f; anon %.2f, file %.2f, shmem %.2f): offload rooms %.2f, nt_host_alloc %.2f "
+            "(%.2f pinned), step inputs %.2f (live %.2f, idle %.2f, most live %.2f), input stages %.2f, output buffers %.2f; the rest %.2f GB\n",
+            step, rss / 1e9, hwm / 1e9, an / 1e9, fi / 1e9, sh / 1e9, pin / 1e9, (ha + hp) / 1e9, hp / 1e9, raw / 1e9, rawlive / 1e9, rawidle / 1e9,
+            rawpeak / 1e9, nwc_hstage[0] / 1e9, nwc_hstage[1] / 1e9, (rss - known) / 1e9);
+}
 /* the live and the idle input buffers; idle ones are kept up to 1 GiB in all, or the most ever live at once (a step's inputs:
    dino_train's 3.2 GB target at 256^3 was pinned afresh every step, 2 s) */
 typedef struct { void *p; size_t n; int pinned, idle, held; } rawbuf;
 static rawbuf *raws;
 static int nraw, capraw, rawhold;   /* rawhold: a step is in flight (nt_step_end_async); the buffers freed meanwhile are held */
-static size_t rawidle, rawlive, rawpeak;
 void *nwc_raw_alloc(size_t n)
 {
     if (!n) n = 1;
@@ -718,11 +753,18 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
             best = i, area = a;   /* (sm_8x: 64 x 128 before 128 x 64) */
     }
     if (best >= 0) return best;
+    /* every tile with blocks enough more than half empty (a side under 16 or 32): the fullest tile, then the largest - the
+       largest alone took 128 x 64 for a 9 x 32 product (the 9-channel head's 1^3 weight gradient over 16.7M voxels, S2 on a
+       5090: 3.3 ms, 5x its floor) and for 1 x 134M x 27. NWC_GEMM_FULL=0: the largest */
+    const char *ef = getenv("NWC_GEMM_FULL");
+    const int full = !(ef && !strcmp(ef, "0"));
+    double fill = 0;
     for (int i = 0; i < nc; i++) {
         if (c[i].qs || ((c[i].aord != ao || c[i].bord != bo) && !gring(&c[i])) || c[i].bm * c[i].bn > gcap(&c[i]) || !nwc_gemm_ok(k, &c[i])) continue;
         const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb * c[i].split;
         const double a = (double)c[i].bm * c[i].bn;
-        if (blocks >= 2.0 * sms && a > area) best = i, area = a;
+        const double fl = full ? (double)(c[i].bm < k->gm ? c[i].bm : k->gm) * (double)(c[i].bn < k->gn ? c[i].bn : k->gn) / a : 0;
+        if (blocks >= 2.0 * sms && (fl > fill || (fl == fill && a > area))) best = i, area = a, fill = fl;
     }
     if (best >= 0) return best;
     for (int i = 0; i < nc; i++)
@@ -766,6 +808,7 @@ static double kern_floor(const kern *k)
     const double fm = k->rbytes / bw, fc = k->rmacs / (mac * mac_of(rate, bf));
     return fm > fc ? fm : fc;
 }
+double nwc_kern_floor(const kern *k) { return kern_floor(k); }
 static int tknob(const char *name, int dflt)
 {
     const char *e = getenv(name);
@@ -2499,7 +2542,7 @@ static void build(jprog *p)
                 fprintf(kl, "%s %d %zu %d %s shape", p->kn[i], k->kind, strlen(body[i]), k->npv, d);
                 for (int a = 0; a < k->rank; a++) fprintf(kl, " %lld", (long long)k->shape[a]);
                 for (int a = 0; a < k->nred; a++) fprintf(kl, "%s%lld", a ? " " : " red ", (long long)k->red[a]);
-                fprintf(kl, "\n");
+                fprintf(kl, " out s%d\n", k->out);
             }
             if (kl) fclose(kl);
         }
@@ -2692,41 +2735,65 @@ void nwc_dev_calib_reset(void) { calib_mhz = calib_gbs = 0; }   /* (tests: measu
 /* (the copy's buffers: 2 x 256 MB, halved while the device has no room down to 2 x 16 MB, then none - the bandwidth from the
    spec then, and nothing cached: a later run with room measures it. A fresh cache meeting a full device ran out of memory here
    mid-run, its 512 MB after the training arena: arena_alloc measures before the first arena now) */
-/* the host link's bandwidth for the planner's offloads (plan.c bw_pcie), bytes a second: 64 MB each way between pinned host
-   memory and the device, the slower direction, once a process, at most 12 GB/s; NWC_PCIE_GBS=x: x GB/s. It was a constant 12 GB/s: megadv M3 on a
-   rented 5060 Ti (PCIe x8 on that host) offloaded 2.3 GB a step it thought cost 0.2 s - 1 s a step slower than the plan without
-   them (5305 against 4318 ms, coord job 507) */
+/* the host link's bandwidth for the planner's offloads (plan.c bw_pcie), bytes a second: 256 MB each way between pinned host
+   memory and the device - host memory pinned as the offloads' room is (mapped, touched and registered: plan.c nwc_pin_alloc),
+   a round untimed (it maps the pages), then the best of three rounds a direction, the slower direction; once a process, at most
+   NWC_PCIE_CAP GB/s (12); NWC_PCIE_GBS=x: x GB/s. It was a constant 12 GB/s: megadv M3 on a rented 5060 Ti (PCIe x8 on that
+   host) offloaded 2.3 GB a step it thought cost 0.2 s - 1 s a step slower than the plan without them (5305 against 4318 ms, coord
+   job 507). Then 64 MB from cudaMallocHost, the second round timed, read 3.4 - 7.3 GB/s on PRO 6000 hosts whose links run 25 - 55
+   (vast pcie_bw; the P1024 step's 50 GB of offloads took ~2.5 s, job 1349), the plans pricing each offload 4-8x too dear */
 double nwc_pcie_bw(void)
 {
     static double bw;
     const char *e = getenv("NWC_PCIE_GBS");   /* (read each call: plan_test pins it) */
     if (e && atof(e) > 0) return atof(e) * 1e9;
     if (bw > 0) return bw;
-    bw = 12e9;
+    const char *ce = getenv("NWC_PCIE_CAP");
+    const double cap = ce && atof(ce) > 0 ? atof(ce) * 1e9 : 12e9;   /* (at most 12 GB/s: a faster link's shorter holds packed
+                                                                         plan_budget's overlap plan above its budget) */
+    bw = cap;
     if (nwc_backend() != BK_GPU) return bw;
-    const size_t n = (size_t)64 << 20;
+    size_t n = (size_t)256 << 20;
     void *h = nullptr, *d = nullptr;
-    cudaEvent_t ev[3];
-    if (cudaMallocHost(&h, n)) return bw;
-    if (cudaMalloc(&d, n)) { cudaFreeHost(h); return bw; }
-    memset(h, 0, n);
-    for (int i = 0; i < 3; i++) cudaEventCreate(&ev[i]);
-    float t[2] = {0, 0};
-    for (int r = 0; r < 2; r++) {   /* (the second round timed: the first maps the pages) */
-        cudaEventRecord(ev[0], 0);
-        cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, 0);
-        cudaEventRecord(ev[1], 0);
-        cudaMemcpyAsync(h, d, n, cudaMemcpyDeviceToHost, 0);
-        cudaEventRecord(ev[2], 0);
-        cudaEventSynchronize(ev[2]);
-        cudaEventElapsedTime(&t[0], ev[0], ev[1]), cudaEventElapsedTime(&t[1], ev[1], ev[2]);
+    int reg = 0;
+    while (n >= ((size_t)16 << 20) && cudaMalloc(&d, n)) cudaGetLastError(), n /= 2;
+    if (!d) return bw;
+    char *m = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m != MAP_FAILED) {
+        memset(m, 0, n);
+        if (!cudaHostRegister(m, n, cudaHostRegisterDefault)) h = m, reg = 1;
+        else cudaGetLastError(), munmap(m, n);
     }
-    const double ms = t[0] > t[1] ? t[0] : t[1];
-    if (ms > 0 && (double)n / (ms * 1e-3) < bw) bw = (double)n / (ms * 1e-3);   /* (at most the 12 GB/s it was: a faster link's shorter
-                                                                                   holds packed plan_budget's overlap plan above its budget) */
-    for (int i = 0; i < 3; i++) cudaEventDestroy(ev[i]);
-    cudaFree(d), cudaFreeHost(h);
-    if (getenv("NWC_PLAN_VERBOSE")) fprintf(stderr, "nwc plan: host link %.1f GB/s (offloads)\n", bw / 1e9);
+    if (!h && cudaMallocHost(&h, n)) {
+        cudaFree(d);
+        return bw;
+    }
+    if (!reg) memset(h, 0, n);
+    cudaEvent_t ev[2];
+    for (int i = 0; i < 2; i++) cudaEventCreate(&ev[i]);
+    float best[2] = {0, 0};
+    for (int r = 0; r < 4; r++)   /* (round 0 untimed) */
+        for (int dir = 0; dir < 2; dir++) {
+            float t = 0;
+            cudaEventRecord(ev[0], 0);
+            if (dir) cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, 0);
+            else cudaMemcpyAsync(h, d, n, cudaMemcpyDeviceToHost, 0);
+            cudaEventRecord(ev[1], 0);
+            cudaEventSynchronize(ev[1]);
+            cudaEventElapsedTime(&t, ev[0], ev[1]);
+            if (r && t > 0 && (!best[dir] || t < best[dir])) best[dir] = t;
+        }
+    const double ms = best[0] > best[1] ? best[0] : best[1];
+    double meas = 0;
+    if (ms > 0) meas = (double)n / (ms * 1e-3);
+    if (meas > 0 && meas < bw) bw = meas;
+    for (int i = 0; i < 2; i++) cudaEventDestroy(ev[i]);
+    cudaFree(d);
+    if (reg) cudaHostUnregister(h), munmap(h, n);
+    else cudaFreeHost(h);
+    if (!getenv("NWC_QUIET"))   /* (once a process, the first plan with offloads: the figure the planner prices them at) */
+        fprintf(stderr, "nwc plan: host link %.1f GB/s (offloads; measured %.1f GB/s, down %.1f, up %.1f, %zu MB)\n", bw / 1e9, meas / 1e9,
+                best[0] > 0 ? (double)n / (best[0] * 1e-3) / 1e9 : 0, best[1] > 0 ? (double)n / (best[1] * 1e-3) / 1e9 : 0, n >> 20);
     return bw;
 }
 
@@ -3030,7 +3097,8 @@ static void plan_gpu(jprog *p)
             int zero;
             nwc_conv_grid(k, l->grid, l->block, &l->shm, &zero);
             if (k->wpart) {   /* (its partials: rows past its chunks zeroed for the sum after it) */
-                if (nwc_conv_chunks(k) < k->wpartn) l->zero = k->wpart - 1, l->zbytes = (size_t)p->slot[k->wpart - 1].numel * sizeof(float);
+                if (k->wzn > 1 ? !k->wzs : nwc_conv_chunks(k) < k->wpartn)   /* (z-chunked: by the first chunk, the later adding: lower.c conv_partials) */
+                    l->zero = k->wpart - 1, l->zbytes = (size_t)p->slot[k->wpart - 1].numel * sizeof(float);
             } else if (zero) l->zero = k->out;
             work = 0;
         } else if (k->kind == K_GEMM) {
@@ -3122,6 +3190,13 @@ void nwc_gpu_launch(jprog *p, int i, void **B, void *stream)
     if (pt) ck(cudaEventRecord(pe[1], stream), "event");
     void *args[512];
     for (int s = 0; s < l->ns; s++) args[s] = &B[l->sl[s]];
+    if (p->nxf && p->xs.xhost && getenv("NWC_HOSTREAD_CHECK")) {   /* (debugging: a kernel bound to the offload room reads the host over PCIe) */
+        const char *h0 = p->xs.xhost, *h1 = h0 + p->xs.xhn;
+        for (int s = 0; s < l->ns; s++) {
+            const char *b = B[l->sl[s]];
+            if (b >= h0 && b < h1) fprintf(stderr, "HOSTREAD kernel %d %s slot s%d (%zu bytes) at room offset %zu\n", i, l->name, l->sl[s], nwc_slot_bytes(&p->slot[l->sl[s]]), (size_t)(b - h0));
+        }
+    }
     const kern *k = &p->k[i];   /* (then its sizes: emit.c lift_on) */
     if (l->ns + k->npv > 512) nwc_fail("launch %s: %d arguments", l->name, l->ns + k->npv);
     unsigned long long srw = 0;
@@ -3185,9 +3260,83 @@ static int nancheck(void)
     if (on < 0) on = getenv("NWC_NANCHECK") && strcmp(getenv("NWC_NANCHECK"), "0");
     return on;
 }
+/* a stored format's non-finite values (NWC_NANCHECK): bf16 with an all-ones exponent, e4m3's NaN codes (S1111111), a block's
+   e8m0 scale 0xff (NaN) - codes first, then the scales (mxq.inc nwc_ld8 / nwc_ld4). -1: not a format read here */
+static int64_t nan_stored(const jslot *q, const void *d, int64_t *first)
+{
+    const int dt = (int)q->dt;
+    if (dt != ST_BF16 && dt != ST_MX8 && dt != ST_MX4) return -1;
+    const size_t nb = nwc_slot_bytes(q);
+    uint8_t *h = malloc(nb);
+    ck(cudaMemcpy(h, d, nb, cudaMemcpyDeviceToHost), "nancheck");
+    int64_t bad = 0;
+    *first = -1;
+    if (dt == ST_BF16) {
+        for (int64_t j = 0; j < q->numel; j++)
+            if ((((const uint16_t *)h)[j] & 0x7f80) == 0x7f80) bad++, *first = *first < 0 ? j : *first;
+    } else {
+        const int64_t so = dt == ST_MX8 ? q->numel : q->numel / 2, ns = q->numel / nwc_slot_bw(q);
+        if (dt == ST_MX8)
+            for (int64_t j = 0; j < q->numel; j++)
+                if ((h[j] & 0x7f) == 0x7f) bad++, *first = *first < 0 ? j : *first;
+        for (int64_t j = 0; j < ns; j++)
+            if (h[so + j] == 0xff) bad++, *first = *first < 0 ? so + j : *first;
+    }
+    free(h);
+    return bad;
+}
 static void nancheck_slot(jprog *p, int i, void **B, int s, const char *what)
 {
     const jslot *q = &p->slot[s];
+    if (p->k[i].kind == K_CONVW && p->k[i].out == s && q->numel) {   /* (a wgq prep's workspace: its codes and scales) */
+        int64_t n[5];
+        const size_t nb = (size_t)q->numel * 4;
+        uint8_t *h = malloc(nb);
+        ck(cudaStreamSynchronize(gstream), "nancheck");
+        ck(cudaMemcpy(h, B[s], nb, cudaMemcpyDeviceToHost), "nancheck");
+        const int r = nwc_conv_wgq_check(&p->k[i], h, n);
+        free(h);
+        if (getenv("NWC_NANCHECK_WGQ") || (!r && (n[0] || n[1] || n[2] || n[3])))
+            fprintf(stderr, "nancheck: kernel %d %s (wgq prep, chunk %d of %d, dmx %d wxd %d): NaN g codes %lld scales %lld, x codes %lld scales %lld; largest scale byte %lld\n", i,
+                    (p->kn ? p->kn[i] : kname(i)), p->k[i].wzs, p->k[i].wzn, p->k[i].dmx, p->k[i].wxd, (long long)n[0], (long long)n[1], (long long)n[2], (long long)n[3], (long long)n[4]);
+        if (!r && (n[0] || n[1] || n[2] || n[3])) {
+            const glaunch *l = &p->plan[i];
+            for (int a = 0; a < l->ns; a++) {
+                const jslot *rr = &p->slot[l->sl[a]];
+                fprintf(stderr, "  arg b%d: kind %d dt %d cl %lld numel %lld\n", l->sl[a], rr->kind, rr->dt, (long long)rr->cl, (long long)rr->numel);
+            }
+            const char *kd = getenv("NWC_KSRC");
+            for (int t = i; p->kn && kd && t <= i + 1 && t < p->nk; t++) {   /* (the prep's text and its conv's, to the log) */
+                char fn[1200], ln[4096];
+                snprintf(fn, sizeof fn, "%s/%s.cu", kd, p->kn[t]);
+                FILE *f = fopen(fn, "r");
+                fprintf(stderr, "nancheck: text of kernel %d %s%s\n", t, p->kn[t], f ? ":" : " (not found)");
+                while (f && fgets(ln, sizeof ln, f)) fprintf(stderr, "| %s", ln);
+                if (f) fclose(f);
+            }
+            exit(3);
+        }
+        return;
+    }
+    if (q->numel && !(getenv("NWC_NANCHECK_ST") && !strcmp(getenv("NWC_NANCHECK_ST"), "0"))) {   /* (stored formats too) */
+        int64_t f;
+        ck(cudaStreamSynchronize(gstream), "nancheck");
+        const int64_t nb = nan_stored(q, B[s], &f);
+        if (nb > 0) {
+            const kern *k = &p->k[i];
+            fprintf(stderr, "nancheck: kernel %d %s (kind %d) %s slot %d (stored dt %d cl %lld): %lld non-finite codes or scales, first byte %lld; %s\n", i,
+                    (p->kn ? p->kn[i] : kname(i)), k->kind, what, s, (int)q->dt, (long long)q->cl, (long long)nb, (long long)f, k->lop ? k->lop : "?");
+            const glaunch *l = &p->plan[i];
+            for (int a = 0; a < l->ns; a++) {
+                const jslot *r = &p->slot[l->sl[a]];
+                int64_t f2;
+                const int64_t n2 = nan_stored(r, B[l->sl[a]], &f2);
+                fprintf(stderr, "  arg b%d: kind %d dt %d cl %lld numel %lld%s%lld\n", l->sl[a], r->kind, r->dt, (long long)r->cl, (long long)r->numel,
+                        n2 >= 0 ? ", non-finite stored " : "", (long long)(n2 >= 0 ? n2 : 0));
+            }
+            exit(3);
+        }
+    }
     if (q->dt != NT_F32 || q->cl || !q->numel) return;
     float *h = malloc((size_t)q->numel * 4);
     const cudaError_t e = cudaStreamSynchronize(gstream);
@@ -3220,7 +3369,20 @@ static void nancheck_slot(jprog *p, int i, void **B, int s, const char *what)
                 for (int64_t j = 0; j < r->numel; j++) nb += !isfinite(g[j]);
                 free(g);
             }
-            fprintf(stderr, "  arg b%d: kind %d dt %d cl %lld numel %lld, %lld non-finite\n", l->sl[a], r->kind, r->dt, (long long)r->cl, (long long)r->numel, (long long)nb);
+            int64_t f2;
+            const int64_t n2 = r->numel && r->dt != NT_F32 ? nan_stored(r, B[l->sl[a]], &f2) : -1;
+            fprintf(stderr, "  arg b%d: kind %d dt %d cl %lld numel %lld, %lld non-finite%s\n", l->sl[a], r->kind, r->dt, (long long)r->cl, (long long)r->numel,
+                    (long long)(n2 > 0 ? n2 : nb), n2 >= 0 ? " (stored: codes / scales)" : r->dt != NT_F32 ? " (not read: its format)" : "");
+        }
+        const char *kd = getenv("NWC_KSRC");
+        for (int t = i - 1; p->kn && kd && t <= i; t++) {   /* (its text and its prep's: a wgq conv's) */
+            if (t < 0 || (t < i && p->k[t].kind != K_CONVW)) continue;
+            char fn[1200], ln[4096];
+            snprintf(fn, sizeof fn, "%s/%s.cu", kd, p->kn[t]);
+            FILE *f = fopen(fn, "r");
+            fprintf(stderr, "nancheck: text of kernel %d %s%s\n", t, p->kn[t], f ? ":" : " (not found)");
+            while (f && fgets(ln, sizeof ln, f)) fprintf(stderr, "| %s", ln);
+            if (f) fclose(f);
         }
         exit(3);
     }
@@ -3232,7 +3394,8 @@ static void enqueue_kernels(jprog *p, void **B)
 {
     prof_init();
     if (!p->plan) plan_gpu(p);
-    char *seen = nancheck() ? calloc((size_t)p->nslot, 1) : nullptr;
+    const char *pz = getenv("NWC_POISON");   /* (1: the temporaries poisoned as NWC_NANCHECK does, not checked: a read of what no kernel wrote shows as NaN) */
+    char *seen = nancheck() || (pz && !strcmp(pz, "1")) ? calloc((size_t)p->nslot, 1) : nullptr;
     if (profg) {
         for (; npgev < p->nk + 1; npgev++) {
             pgev = realloc(pgev, sizeof *pgev * (size_t)(npgev + 1));
@@ -3244,9 +3407,10 @@ static void enqueue_kernels(jprog *p, void **B)
         if (p->novq) ov_wait(p, i);
         if (nancheck() && i) {   /* (a strided conv's data gradient: its phases write one output, checked after the last) */
             const kern *k = &p->k[i - 1];
+            const int wo = k->wpart && k->kind == K_CONV ? k->wpart - 1 : k->out;   /* (a conv with partials writes them, not its out: lower.c conv_partials) */
             int later = 0;
-            for (int j = i; j < p->nk && !later; j++) later = p->k[j].out == k->out;
-            if (!later) nancheck_slot(p, i - 1, B, k->out, "out");
+            for (int j = i; j < p->nk && !later; j++) later = (p->k[j].wpart && p->k[j].kind == K_CONV ? p->k[j].wpart - 1 : p->k[j].out) == wo;
+            if (!later || !strcmp(getenv("NWC_NANCHECK"), "3")) nancheck_slot(p, i - 1, B, wo, "out");   /* (3: each writer's, a later one adding) */
             for (int j = 0; j < k->nxo; j++) nancheck_slot(p, i - 1, B, k->xo[j], "xo");
             for (int j = 0; j < k->nst; j++) nancheck_slot(p, i - 1, B, k->sts[j], "stats");
         }
@@ -3355,6 +3519,29 @@ static int graphs_on(void)
     if (on < 0) on = !getenv("NWC_GRAPH") || strcmp(getenv("NWC_GRAPH"), "0");
     return on;
 }
+/* NWC_GRAPH_XFER=1: plans with host transfers captured too - refused under nvrm (mcuda's own driver, no libcuda in the process):
+   its replays computed zeros (mega ft2 loss 0, vast job 1494; /data/isel/m3/nvrm-graph-zeros.md has the repro). Libcuda only */
+static int libcuda_mapped(void)
+{
+    FILE *f = fopen("/proc/self/maps", "r");
+    char ln[512];
+    int got = 0;
+    while (f && !got && fgets(ln, sizeof ln, f)) got = strstr(ln, "libcuda.so") != nullptr;
+    if (f) fclose(f);
+    return got;
+}
+static int graph_xfer(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        on = getenv("NWC_GRAPH_XFER") && strcmp(getenv("NWC_GRAPH_XFER"), "0");
+        if (on && strcmp(getenv("NWC_GRAPH_XFER"), "force") && !libcuda_mapped()) {   /* (force: nvrm too, for its repro) */
+            fprintf(stderr, "nwc: NWC_GRAPH_XFER=1 refused: not under libcuda (nvrm's replays of captured transfer plans computed zeros, vast job 1494); uncaptured\n");
+            on = 0;
+        }
+    }
+    return on;
+}
 
 /* run a step on the GPU and wait for it */
 /* NWC_HOSTTIME: the device time of the replayed graphs (events either side of the launch), summed when each is waited for */
@@ -3449,13 +3636,17 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
     if (jfirst && !p->novq) preload(p);   /* (an overlapped build's: each part as it is made, ov_wait) */
     int reads = 0;
     for (int i = 0; i < p->nroot; i++) reads |= p->root[i].kind == 2;
-    /* (a plan with host transfers is not captured: nvrm replays a captured copy as a copy kernel, not on a copy engine -
-       device to host at 2.3-2.9 GB/s against the engine's 7.1: mega2 NWC_PLAN=offload NWC_VRAM=2000M 8.99 s a step vs 5.47
-       uncaptured; libcuda 5.47 either way) */
-    const int usable = graphs_on() && !prof && !reads && !p->nograph && !p->nxf && p->gruns >= 1;
+    /* (a plan with host transfers, NWC_GRAPH_XFER=1: captured too - nvrm makes a captured copy a copy-engine node of the graph since microc e86f546
+       (before, a copy kernel - device to host at 2.3-2.9 GB/s against the engine's 7.1: mega2 NWC_PLAN=offload NWC_VRAM=2000M 8.99 s
+       a step vs 5.47 uncaptured; libcuda 5.47 either way). Uncaptured, its ~2300 launches a step went one by one: mega ft2 P512 on
+       a 5090 (S2), overlapped offloads 1859-1922 ms a step against 1576 for a recompute plan captured (vast job 1483) - though that
+       loss was the copies' joins (NWC_JOIN_TIME), not the launches (job 1492: graphs off cost a recompute plan nothing there).
+       NWC_GRAPH_XFER=1: captured - opt-in: under nvrm (mcc 4046d51) the replays computed zeros, loss 0 (job 1494)) */
+    const int usable = graphs_on() && !prof && !reads && !p->nograph && (!p->nxf || (graph_xfer() && !nwc_plan_jointime())) && p->gruns >= 1;
     int same = 0;
     if (usable && p->gexec) {
-        same = !memcmp(p->gB, B, (size_t)p->nslot * sizeof *B) && !memcmp(p->gdst, dstp, (size_t)p->nroot * sizeof *dstp);
+        same = !memcmp(p->gB, B, (size_t)p->nslot * sizeof *B) && !memcmp(p->gdst, dstp, (size_t)p->nroot * sizeof *dstp) &&
+               nwc_plan_xhost(p) == p->gxh;
         if (!same && ++p->gcaptures > 3) p->nograph = 1;   /* its buffers keep changing: not worth capturing again */
     }
     if (!(usable && p->gexec && same)) gdt.prev = 0;   /* (not a replay: no gap to the next one) */
@@ -3481,6 +3672,7 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
         cudaGraphDestroy(g);
         if (!p->gB) p->gB = malloc((size_t)p->nslot * sizeof *B), p->gdst = malloc((size_t)p->nroot * sizeof *dstp);
         memcpy(p->gB, B, (size_t)p->nslot * sizeof *B), memcpy(p->gdst, dstp, (size_t)p->nroot * sizeof *dstp);
+        p->gxh = p->nxf ? p->xs.xhost : nullptr;
         ck(cudaGraphLaunch((cudaGraphExec_t)p->gexec, gstream), "graph launch");
     } else {
         enqueue_kernels(p, B);
@@ -3549,7 +3741,10 @@ static void prog_drop(jprog *p)
                 } else if (p->arena) cudaFree(p->arena);
                 if (p->gexec) cudaGraphExecDestroy((cudaGraphExec_t)p->gexec);
                 for (int r = 0; p->ostage && r < p->nroot; r++)
-                    if (p->ostage[r]) cudaFreeHost(p->ostage[r]);
+                    if (p->ostage[r]) {
+                        const size_t ob = (size_t)p->slot[p->root[r].slot].numel * esize(p->slot[p->root[r].slot].dt);
+                        cudaFreeHost(p->ostage[r]), nwc_hstage[1] -= ob ? ob : 4;
+                    }
                 for (int r = 0; p->oside && r < p->nroot; r++)
                     if (p->oside[r]) cudaFree(p->oside[r]);
                 free(p->oside);
@@ -3557,7 +3752,7 @@ static void prog_drop(jprog *p)
                     if (p->iside[q]) cudaFree(p->iside[q]);
                 free(p->iside);
                 for (int q = 0; p->istage && q < p->nslot; q++)
-                    if (p->istage[q]) cudaFreeHost(p->istage[q]);
+                    if (p->istage[q]) cudaFreeHost(p->istage[q]), nwc_hstage[0] -= (size_t)p->slot[q].numel * esize(p->slot[q].dt);
                 free(p->istage);
                 for (int k = 0; p->plan && k < p->nk; k++) free(p->plan[k].sl);
                 free(p->plan), free(p->ostage), free(p->gB), free(p->gdst);
@@ -4420,7 +4615,10 @@ static void inputs_prefetch(jprog *p, int nr, nt_node *const *roots)
         if (!p->iside[s]) ck(cudaMalloc(&p->iside[s], bytes), "input copy alloc");
         const void *src = t->raw;
         if (!host_pinned(t->raw, bytes)) {   /* (through a page-locked stage: the driver's copy from pageable memory waits for the device) */
-            if (!p->istage[s] && cudaMallocHost(&p->istage[s], bytes)) nwc_fail("input stage alloc");
+            if (!p->istage[s]) {
+                if (cudaMallocHost(&p->istage[s], bytes)) nwc_fail("input stage alloc");
+                nwc_hstage[0] += bytes;
+            }
             memcpy(p->istage[s], t->raw, bytes), src = p->istage[s];
         }
         ck(cudaMemcpyAsync(p->iside[s], src, bytes, cudaMemcpyHostToDevice, istream), "input upload");
@@ -4479,6 +4677,7 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
             if (r->kind == 0 && !p->ostage[i]) {
                 const size_t bytes = (size_t)q->numel * esize(q->dt);
                 if (cudaMallocHost(&p->ostage[i], bytes ? bytes : 4)) nwc_fail("output buffer alloc");
+                nwc_hstage[1] += bytes ? bytes : 4;
             } else if (r->kind == 1) {
                 void *d = dev_copy(targets[i]);
                 dstp[i] = d != B[r->slot] ? d : nullptr;
