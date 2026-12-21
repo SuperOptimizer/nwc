@@ -868,6 +868,58 @@ static void qa_net(int D, float *const *w, float *o, int64_t *nk, int cat)   /* 
     if (nk) *nk = nt_mem_last().kernels;
     nt_free_all();
 }
+/* an up-convolution whose channels are in voxel order ([s^3][c], c 32), its shuffle and a skip in one concat stored for a conv, as
+   mega's resenc decoder: its output channels-last (lower.c cl_split, NWC_CL_SPLIT=0: row-major) gives the same values */
+static void up_net(int D, float *const *w, float *o, int split)
+{
+    const int64_t C = 32, h = D / 2;
+    const int pd[3] = {1, 1, 1};
+    setenv("NWC_CL_SPLIT", split ? "1" : "0", 1);
+    nwc_set_backend(BK_GPU);
+    nt W0 = nt_param("w0", 5, (int64_t[]){C, 8, 3, 3, 3}), W1 = nt_param("w1", 5, (int64_t[]){8 * C, C, 1, 1, 1});
+    nt W2 = nt_param("w2", 5, (int64_t[]){C, 2 * C, 3, 3, 3});
+    nt_param_set(W0, w[1]), nt_param_set(W1, w[2]), nt_param_set(W2, w[3]);
+    nt_step_begin();
+    nt x = nt_input(NT_F32, 5, (int64_t[]){1, 8, D, D, D}, w[0]);
+    nt s = nt_relu(nt_conv(x, W0, nullptr, pd, nullptr, 1));
+    nt u = nt_reshape(nt_conv(nt_avg_pool(s, (int[]){2, 2, 2}, nullptr, nullptr), W1, nullptr, nullptr, nullptr, 1), 8, (int64_t[]){1, 2, 2, 2, C, h, h, h});
+    u = nt_reshape(nt_permute(u, (int[]){0, 4, 5, 1, 6, 2, 7, 3}), 5, (int64_t[]){1, C, D, D, D});
+    nt_out(nt_conv(nt_concat(2, (nt[]){u, s}, 1), W2, nullptr, pd, nullptr, 1), o);
+    nt_step_end();
+    nt_free_all();
+    unsetenv("NWC_CL_SPLIT");
+}
+static int test_upconv_cl(void)
+{
+    if (!have_gpu()) return NWC_SKIP;
+    const int D = 32;
+    const int64_t C = 32, V = (int64_t)D * D * D, nw[4] = {8 * V, C * 8 * 27, 8 * C * C, C * 2 * C * 27}, no = C * V;
+    float *w[4], *o[2] = {calloc((size_t)no, sizeof(float)), calloc((size_t)no, sizeof(float))};
+    uint64_t h = 23;
+    for (int t = 0; t < 4; t++) {
+        w[t] = malloc(sizeof(float) * (size_t)nw[t]);
+        const double sc = t == 0 ? 2 : t == 1 ? 0.14 : t == 2 ? 0.35 : 0.05;
+        for (int64_t i = 0; i < nw[t]; i++) h = nwc_hash(h, (uint64_t)i), w[t][i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * sc);
+    }
+    int bad = 0;
+    for (int a = 0; a < 2; a++) {
+        setenv("NWC_ACT", a ? "mx4" : "fp8", 1), setenv("NWC_GEMM", "bf16", 1);
+        for (int r = 0; r < 2; r++) up_net(D, w, o[r], !r);
+        unsetenv("NWC_ACT"), unsetenv("NWC_GEMM");
+        nwc_set_backend(BK_CPU);
+        int64_t nd = 0;
+        double ma = 0;
+        for (int64_t i = 0; i < no; i++) nd += memcmp(&o[0][i], &o[1][i], sizeof(float)) != 0, ma = fmax(ma, fabs(o[0][i]));
+        const int f = nd || !(ma > 0.01);
+        printf("  NWC_ACT=%s: %lld of %lld values differ (largest %.3g)%s\n", a ? "mx4" : "fp8", (long long)nd, (long long)no, ma, f ? " FAIL" : "");
+        bad |= f;
+    }
+    for (int t = 0; t < 4; t++) free(w[t]);
+    free(o[0]), free(o[1]);
+    return bad;
+}
+NWC_TEST_F(upconv_cl, NWC_T_PLAIN);   /* (it sets NWC_ACT / NWC_GEMM itself) */
+
 static int qst_absorb1(const char *act)
 {
     const int D = 32;

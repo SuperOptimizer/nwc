@@ -983,8 +983,23 @@ static int is_elem(nwc_op op);
    74.7 -> 97.4 ms (73.1 -> 81.4 with the rule below for maps computed again: forward activations and their
    gradients still meet in one map in two layouts). NWC_CL_MAPS=0: off, =2: training graphs too) */
 static int cl_maps;
+/* (an up-convolution's channels split [N][C][z][y][x] -> [N][s..][c][z][y][x], c whole blocks of 32: the shuffle after it reads
+   a voxel's c channels as runs of a channels-last buffer - with the shuffle's factors inside (C = c s^3 as nt_pixel_shuffle takes
+   it) they lie s^3 apart, 32 strided loads a block in the writer of the concat after it. Inference graphs (cl_maps 1). mega's resenc
+   at 256^3 with NWC_QCAT_WIDE=1 and NWC_STORE_BF16=100: the fp8 writers 41.5 -> 27.6 ms of 216 a window; without those two the
+   whole net 2.4 % slower (vast job 1550). NWC_CL_SPLIT=0: not) */
+static int cl_split(const nt_node *u)
+{
+    const nt_node *t = u->in[0];
+    const char *e = getenv("NWC_CL_SPLIT");
+    if (u->op != OP_RESHAPE || t->rank != 5 || u->rank <= 5 || (e && !strcmp(e, "0")) || u->shape[0] != t->shape[0] || u->shape[u->rank - 4] % 32) return 0;
+    for (int d = 1; d <= 3; d++)
+        if (u->shape[u->rank - d] != t->shape[5 - d]) return 0;
+    return 1;
+}
 static int cl_reader(const lw *L, const nt_node *u, int k)
 {
+    if (cl_maps == 1 && cl_split(u)) return 1;
     if (cl_maps && is_elem(u->op) && !is_kernel_op(u) && u->rank == 5 && nwc_numel(u) >= nwc_numel(u->in[k])) return 1;   /* (not a reduction: a pool) */
     if (!dconv_ok(L, u)) return 0;
     return u->op == OP_CONV_BWD_WEIGHT ? k < 2 : k == 0;
