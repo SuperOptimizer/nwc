@@ -73,12 +73,22 @@ static nt logits(ink_model *m, nt x)
     }
     return ink_conv(y, "task_heads.ink", 1, (int[]){1, 1, 1}, nullptr, nullptr, 1);
 }
+/* INK_GAMB_OFF=k, INK_GAMB_BAND=b (default 0, 4): the map is the mean over layers centre + k - b .. centre + k + b (a depth
+   profile: one run per k with b = 0) */
+static int envi(const char *n, int dflt)
+{
+    const char *v = getenv(n);
+    return v && *v ? atoi(v) : dflt;
+}
 static nt forward(ink_model *m, nt x)
 {
     const int64_t B = nt_dim(x, 0), d = nt_dim(x, 2), T = nt_dim(x, 3);
+    const int off = envi("INK_GAMB_OFF", 0), band = envi("INK_GAMB_BAND", BAND);
+    int64_t lo = d / 2 + off - band, hi = d / 2 + off + band + 1;
+    lo = lo < 0 ? 0 : lo, hi = hi > d ? d : hi;
     nt p = nt_sigmoid(ink_rs(logits(m, x), 4, B, d, T, T));
-    p = ink_sl(p, 1, d / 2 - BAND, d / 2 + BAND + 1);
-    return nt_muls(nt_sum(p, 1u << 1, 0), 1.0 / (2 * BAND + 1));   /* [B][T][T] */
+    p = ink_sl(p, 1, lo, hi);
+    return nt_muls(nt_sum(p, 1u << 1, 0), 1.0 / (double)(hi - lo));   /* [B][T][T] */
 }
 
 /* np.percentile (linear) of n values given by their histogram */

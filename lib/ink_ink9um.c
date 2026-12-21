@@ -183,6 +183,7 @@ static int open9(ink_model *m, const char *ckpt)
     double dls = 0;
     if (jdbl(jkey(lc, "dice_label_smoothing"), &dls) && dls != 0) snprintf(c->notrain, sizeof c->notrain, "dice label smoothing");
     free(j);
+    if (m->p->tile % 32 == 0) c->tile = m->p->tile;   /* (inksdk --tile: the net is convolutional) */
     if (c->tile != m->p->tile || c->depth != m->p->depth) {
         fprintf(stderr, "ink: %s: the checkpoint's tile %d x depth %d, the profile's %d x %d\n", ckpt, c->tile, c->depth, m->p->tile, m->p->depth);
         return -1;

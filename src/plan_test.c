@@ -101,7 +101,7 @@ static int budget_run(void)
         else unsetenv("NWC_PLAN");
         if (md == 4) setenv("NWC_MEM_OVERLAP", "1", 1);
         else unsetenv("NWC_MEM_OVERLAP");
-        setenv("NWC_MEM_COMPRESS", "0", 1);   /* (lossy: on by default under NWC_ACT; checked alone, md 3) */
+        setenv("NWC_MEM_COMPRESS", "0", 1);   /* (lossy: under NWC_ACT where no exact plan fits; checked alone, md 3) */
         const int64_t arena_budget = m0.live * (md == 3 ? stored() ? 95 : 85 : md == 4 ? reach(0) + 10 : reach(md == 1)) / 100;   /* (recomputation alone bottoms out higher; on the GPU the inputs stay) */
         nt_set_vram(arena_budget + m0.params);
         nwc_jit_reset();
@@ -120,6 +120,30 @@ static int budget_run(void)
                    (md == 3 && (!m.compress || m.offload || m.recompute)) || !(m.recompute + m.offload + m.compress);
     }
     unsetenv("NWC_PLAN"), unsetenv("NWC_MEM_OVERLAP"), unsetenv("NWC_MEM_COMPRESS");
+    /* NWC_MEM_COMPRESS unset under low-precision activations: bf16 copies only where the exact plan (=0) does not fit the budget */
+    if (!tails) {
+        const char *act0 = getenv("NWC_ACT");
+        int planned = 0;
+        if (!act0) setenv("NWC_ACT", "bf16", 1);
+        for (int pct = 80; pct >= 30; pct -= 10) {
+            nt_mem_info m[2];
+            for (int u = 0; u < 2; u++) {
+                if (u) unsetenv("NWC_MEM_COMPRESS");
+                else setenv("NWC_MEM_COMPRESS", "0", 1);
+                nt_set_vram(m0.live * pct / 100 + m0.params);
+                nwc_jit_reset();
+                step(&l1, got);
+                m[u] = nt_mem_last();
+            }
+            const int fits = m[0].arena <= m0.live * pct / 100, lossy = fits && m[1].compress;
+            planned += fits && m[0].recompute + m[0].offload > 0;
+            printf("  NWC_ACT, budget %d %%: exact arena %.2f MB (%s), unset %.2f MB, %d compressed%s\n", pct, m[0].arena / 1e6, fits ? "fits" : "does not fit",
+                   m[1].arena / 1e6, m[1].compress, lossy ? " FAIL" : "");
+            bad |= lossy;
+        }
+        if (!act0) unsetenv("NWC_ACT");
+        bad |= !planned;
+    }
     if (pin) unsetenv("NWC_PCIE_GBS");
     nt_set_vram(-1);
     nwc_jit_reset();

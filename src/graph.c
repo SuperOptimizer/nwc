@@ -245,6 +245,7 @@ void nt_step_end(void)
     nstep = 0;
     nwc_cur.nout = nwc_cur.nas = 0;
     nwc_cur.open = 0;
+    nwc_host_report();
 }
 
 /* the open step's tensors freed, nothing run (tile.c: graphs built to be analysed or sized) */

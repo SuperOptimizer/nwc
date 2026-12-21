@@ -8,12 +8,19 @@
        --zarr PATH --box Z0 Y0 X0 D H W   or a box of a zarr array (local, uint8)
        --dir f|r|b         directions (default the profile's)
        --batch N           tiles a step (default the profile's)
+       --tile N            another tile than the profile's (a multiple of 32; the ink_9um nets, which are convolutional)
        --out DIR           forward.f32 / reverse.f32 / mean.f32 / valid.u8 ([H][W])
        --ref DIR           compare with DIR's forward.f32 / reverse.f32 (the SDK's maps, tools: inksdk_ref.py)
        --tiles DIR         instead of the pipeline: the net on DIR/tiles_x.f32 ([n][depth][tile][tile], prepared) against
                            DIR/tiles_y.f32 ([n][tile][tile] probabilities)
        --bench N           run the pipeline N more times, report the fastest
        --float             the maps before the SDK's 8-bit write (precision comparisons: scripts/mapcmp.py)
+       --tta N             test-time augmentation: the pipeline on N of the 8 in-plane dihedral transforms of the volume
+                           (identity, flip x, flip y, rotate 180, transpose, rotate 90, rotate 270, anti-transpose; N = 1, 2,
+                           4 or 8 takes the first N), each map transformed back; the maps the mean of the N, valid the union
+       --crop C            one-crop test: the net sees one C x C crop of the volume at a time, centred in its tile, nothing else;
+       --cstride S         crops every S px (default C / 2), blended with a Hann window over the crop
+       --cfill z|m         the tile outside the crop: 0 (as past a volume's edge), or the crop mirrored about its edges
      build/examples/inksdk train PROFILE [--models DIR | --ckpt PATH] (--vol F D H W | --zarr ..) --labels F [options]
        the checkpoint config's training recipe (families with one: ink9um), forward-direction tiles of the volume at random
        positions (seed 1), prepared as the pipeline prepares them:
@@ -24,6 +31,7 @@
                            (train.py's diffusers_cosine_warmup; default warmup steps / 10)
        --save PATH         the trained tensors as safetensors (state-dict names) */
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,6 +51,186 @@ static void *readall(const char *path, int64_t *len)
     fclose(f);
     *len = n;
     return p;
+}
+/* the in-plane dihedral transform t (0..7) of pixel (y, x) of an h x w image: its position in the transformed image (whose
+   size is w x h when t >= 4); bit 0 flips x, bit 1 flips y, bit 2 transposes first */
+static void dih(int t, int64_t h, int64_t w, int64_t y, int64_t x, int64_t *ty, int64_t *tx)
+{
+    if (t & 4) { const int64_t a = y; y = x, x = a, h ^= w, w ^= h, h ^= w; }
+    *ty = t & 2 ? h - 1 - y : y, *tx = t & 1 ? w - 1 - x : x;
+}
+/* ink_infer averaged over the first n dihedral transforms of the volume (n = 1: ink_infer itself) */
+static int64_t infer_tta(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev,
+                         uint8_t *valid, int n)
+{
+    static const int ORD[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    if (n <= 1) return ink_infer(m, vol, D, H, W, dir, fwd, rev, valid);
+    const int64_t P = H * W;
+    uint8_t *tv = malloc((size_t)(D * P)), *tval = malloc((size_t)P);
+    float *tf = calloc((size_t)P, sizeof(float)), *tr = calloc((size_t)P, sizeof(float));
+    memset(fwd, 0, sizeof(float) * (size_t)P), memset(rev, 0, sizeof(float) * (size_t)P);
+    if (valid) memset(valid, 0, (size_t)P);
+    int64_t tiles = 0;
+    ink_stats tot = {0};
+    for (int k = 0; k < n; k++) {
+        const int t = ORD[k];
+        const int64_t h = t & 4 ? W : H, w = t & 4 ? H : W;
+        for (int64_t z = 0; z < D; z++)
+            for (int64_t y = 0; y < H; y++)
+                for (int64_t x = 0; x < W; x++) {
+                    int64_t a, b;
+                    dih(t, H, W, y, x, &a, &b);
+                    tv[z * P + a * w + b] = vol[z * P + y * W + x];
+                }
+        const int64_t r = ink_infer(m, tv, D, h, w, dir, tf, tr, tval);
+        if (r < 0) return r;
+        tiles += r;
+        const ink_stats s = ink_last_stats();
+        tot.step_s += s.step_s, tot.host_s += s.host_s, tot.tiles += s.tiles, tot.steps += s.steps;
+        for (int64_t y = 0; y < H; y++)
+            for (int64_t x = 0; x < W; x++) {
+                int64_t a, b;
+                dih(t, H, W, y, x, &a, &b);
+                fwd[y * W + x] += tf[a * w + b] / (float)n, rev[y * W + x] += tr[a * w + b] / (float)n;
+                if (valid) valid[y * W + x] |= tval[a * w + b];
+            }
+    }
+    printf("inksdk: tta %d: %lld tiles, steps %.2f s, host %.2f s\n", n, (long long)tot.tiles, tot.step_s, tot.host_s);
+    free(tv), free(tval), free(tf), free(tr);
+    return tiles;
+}
+/* infer_crops' batches in flight: a thread cuts and prepares the crops, the calling thread runs the net, another blends, each in the crops'
+   order, so the map is the one-thread loop's to the bit */
+enum { CROP_SLOTS = 4 };
+typedef struct {
+    int st;   /* 0 free, 1 prepared, 2 run */
+    int64_t k, *cy, *cx;   /* k 0: the end */
+    float *x, *y;
+} crop_slot;
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    crop_slot s[CROP_SLOTS];
+    ink_model *m;
+    const uint8_t *vol;
+    int64_t D, H, W, C, S, T, B, tv;
+    int dir, mirror;
+    float *out, *w;
+} crop_run;
+static void crop_wait(crop_run *r, const crop_slot *s, int st)
+{
+    pthread_mutex_lock(&r->mu);
+    while (s->st != st) pthread_cond_wait(&r->cv, &r->mu);
+    pthread_mutex_unlock(&r->mu);
+}
+static void crop_set(crop_run *r, crop_slot *s, int st)
+{
+    pthread_mutex_lock(&r->mu);
+    s->st = st;
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+}
+/* the crop's row or column a tile's reads: -1 outside it (mirrored about its edge voxels with mirror) */
+static int64_t crop_at(int64_t i, int64_t o0, int64_t C, int mirror)
+{
+    int64_t a = i - o0;
+    if ((a < 0 || a >= C) && mirror) a = a < 0 ? -a : 2 * (C - 1) - a;
+    return a >= 0 && a < C ? a : -1;
+}
+static void *crop_read(void *v)
+{
+    crop_run *r = v;
+    const int64_t T = r->T, C = r->C, H = r->H, W = r->W, S = r->S, o0 = (T - C) / 2;
+    uint8_t *t = malloc((size_t)(r->D * T * T));
+    int64_t *at = malloc(sizeof(int64_t) * (size_t)T);
+    for (int64_t i = 0; i < T; i++) at[i] = crop_at(i, o0, C, r->mirror);
+    const int64_t ny = H <= C ? 1 : (H - C + S - 1) / S + 1, nx = W <= C ? 1 : (W - C + S - 1) / S + 1;
+    int si = 0;
+    crop_slot *s = &r->s[0];
+    crop_wait(r, s, 0), s->k = 0;
+    for (int64_t q = 0; q < ny * nx; q++) {
+        int64_t y0 = q / nx * S, x0 = q % nx * S;
+        if (y0 > H - C) y0 = H > C ? H - C : 0;
+        if (x0 > W - C) x0 = W > C ? W - C : 0;
+        for (int64_t z = 0; z < r->D; z++)
+            for (int64_t i = 0; i < T; i++) {
+                uint8_t *d = t + (z * T + i) * T;
+                if (at[i] < 0 || y0 + at[i] >= H) { memset(d, 0, (size_t)T); continue; }
+                const uint8_t *u = r->vol + (z * H + y0 + at[i]) * W + x0;
+                for (int64_t j = 0; j < T; j++) d[j] = at[j] >= 0 && x0 + at[j] < W ? u[at[j]] : 0;
+            }
+        if (ink_prepare_tile(r->m, t, r->D, T, T, r->dir, 0, 0, s->x + s->k * r->tv) != 1) continue;   /* empty */
+        s->cy[s->k] = y0, s->cx[s->k] = x0;
+        if (++s->k < r->B) continue;
+        crop_set(r, s, 1), si = (si + 1) % CROP_SLOTS, s = &r->s[si];
+        crop_wait(r, s, 0), s->k = 0;
+    }
+    if (s->k) crop_set(r, s, 1), si = (si + 1) % CROP_SLOTS, s = &r->s[si], crop_wait(r, s, 0), s->k = 0;
+    crop_set(r, s, 1);
+    free(t), free(at);
+    return nullptr;
+}
+static void *crop_blend(void *v)
+{
+    crop_run *r = v;
+    const int64_t T = r->T, C = r->C, H = r->H, W = r->W, o0 = (T - C) / 2;
+    float *g = malloc(sizeof(float) * (size_t)(C * C));
+    for (int64_t i = 0; i < C; i++)
+        for (int64_t j = 0; j < C; j++) {
+            const double hy = 0.5 - 0.5 * cos(2 * M_PI * ((double)i + 0.5) / (double)C), hx = 0.5 - 0.5 * cos(2 * M_PI * ((double)j + 0.5) / (double)C);
+            g[i * C + j] = (float)fmax(hy * hx, 1e-3);
+        }
+    for (int si = 0;; si = (si + 1) % CROP_SLOTS) {
+        crop_slot *s = &r->s[si];
+        crop_wait(r, s, 2);
+        if (!s->k) break;
+        for (int64_t c = 0; c < s->k; c++)
+            for (int64_t i = 0; i < C && s->cy[c] + i < H; i++)
+                for (int64_t j = 0; j < C && s->cx[c] + j < W; j++) {
+                    const int64_t o = (s->cy[c] + i) * W + s->cx[c] + j;
+                    r->out[o] += g[i * C + j] * s->y[(c * T + o0 + i) * T + o0 + j], r->w[o] += g[i * C + j];
+                }
+        crop_set(r, s, 0);
+    }
+    free(g);
+    return nullptr;
+}
+/* The map when every crop of C x C px is inferred alone: the tile holds the crop in its middle and zeros or the crop's own
+   mirror image around it, so no value from outside the crop reaches the net or its normalisation. Returns the crops run. */
+static int64_t infer_crops(ink_model *m, const ink_profile *p, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t C,
+                           int64_t S, int mirror, float *out)
+{
+    const int64_t T = p->tile, tv = (int64_t)p->depth * T * T, P = H * W, B = ink_model_batch(m);
+    crop_run r = {.m = m, .vol = vol, .D = D, .H = H, .W = W, .C = C, .S = S, .T = T, .B = B, .tv = tv, .dir = dir, .mirror = mirror, .out = out,
+                  .w = calloc((size_t)P, sizeof(float))};
+    pthread_mutex_init(&r.mu, nullptr), pthread_cond_init(&r.cv, nullptr);
+    for (int i = 0; i < CROP_SLOTS; i++)
+        r.s[i].x = malloc(sizeof(float) * (size_t)(B * tv)), r.s[i].y = malloc(sizeof(float) * (size_t)(B * T * T)),
+        r.s[i].cy = malloc(sizeof(int64_t) * (size_t)B), r.s[i].cx = malloc(sizeof(int64_t) * (size_t)B);
+    memset(out, 0, sizeof(float) * (size_t)P);
+    pthread_t rt, bt;
+    if (pthread_create(&rt, nullptr, crop_read, &r) || pthread_create(&bt, nullptr, crop_blend, &r)) { fprintf(stderr, "inksdk: no thread\n"); exit(1); }
+    double tnet = 0, t1 = 0;
+    int64_t nst = 0, n1 = 0, n = 0;
+    for (int si = 0;; si = (si + 1) % CROP_SLOTS) {
+        crop_slot *s = &r.s[si];
+        crop_wait(&r, s, 1);
+        const int64_t k = s->k;
+        if (k) {
+            const double tn = ink_now();
+            ink_run_tiles(m, s->x, k, s->y);
+            tnet += ink_now() - tn, nst++, n += k;
+            if (nst == 1) t1 = ink_now(), n1 = k, tnet = 0;
+        }
+        crop_set(&r, s, 2);
+        if (!k) break;
+    }
+    pthread_join(rt, nullptr), pthread_join(bt, nullptr);
+    for (int64_t i = 0; i < P; i++) out[i] = r.w[i] > 0 ? out[i] / r.w[i] : 0;
+    if (nst > 1) printf("inksdk: after the first step: %.2f ms a crop (net %.2f), %lld steps\n", (ink_now() - t1) * 1e3 / (double)(n - n1), tnet * 1e3 / (double)(n - n1), (long long)nst);
+    for (int i = 0; i < CROP_SLOTS; i++) free(r.s[i].x), free(r.s[i].y), free(r.s[i].cy), free(r.s[i].cx);
+    free(r.w);
+    return n;
 }
 static void writef(const char *dir, const char *name, const void *p, size_t n)
 {
@@ -73,7 +261,7 @@ int main(int argc, char **argv)
 {
     if (argc < 2 || ((!strcmp(argv[1], "run") || !strcmp(argv[1], "train")) && argc < 3)) {
         fprintf(stderr, "usage: inksdk list | run PROFILE [--models DIR | --ckpt PATH] (--vol F D H W | --zarr P --box z y x d h w)\n"
-                        "       [--dir f|r|b] [--batch N] [--out DIR] [--ref DIR] [--tiles DIR] [--bench N] [--float]\n");
+                        "       [--dir f|r|b] [--batch N] [--out DIR] [--ref DIR] [--tiles DIR] [--bench N] [--float] [--tta N]\n");
         return 2;
     }
     if (!strcmp(argv[1], "list")) {
@@ -86,9 +274,16 @@ int main(int argc, char **argv)
     }
     const ink_profile *p = ink_profile_find(argv[2]);
     if (!p) { fprintf(stderr, "inksdk: unknown profile %s (inksdk list)\n", argv[2]); return 2; }
+    ink_profile pt = *p;   /* --tile N */
+    for (int i = 3; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--tile")) {
+            pt.tile = atoi(argv[i + 1]), pt.stride = pt.tile / 2, p = &pt;
+            if (p->fam != INK_INK9UM || pt.tile < 64 || pt.tile % 32) return fprintf(stderr, "inksdk: --tile: a multiple of 32, ink_9um's nets only\n"), 2;
+        }
     const char *models = nullptr, *ckpt = nullptr, *volf = nullptr, *zarr = nullptr, *out = nullptr, *ref = nullptr, *tiles = nullptr;
     int64_t D = 0, H = 0, W = 0, box[6] = {0};
-    int dir = p->direction, batch = 0, bench = 0, steps = 100, warmup = -1;
+    int dir = p->direction, batch = 0, bench = 0, steps = 100, warmup = -1, tta = 1, mirror = 0;
+    int64_t crop = 0, cstride = 0;
     const char *labf = nullptr, *maskf = nullptr, *save = nullptr;
     double lr = 0;
     for (int i = 3; i < argc; i++) {
@@ -101,12 +296,17 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--dir") && i + 1 < argc) {
             const char c = argv[++i][0];
             dir = c == 'f' ? INK_FORWARD : c == 'r' ? INK_REVERSE : INK_BOTH;
-        } else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--tile") && i + 1 < argc) i++;
+        else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--ref") && i + 1 < argc) ref = argv[++i];
         else if (!strcmp(argv[i], "--tiles") && i + 1 < argc) tiles = argv[++i];
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--float")) ink_set_float_maps(1);
+        else if (!strcmp(argv[i], "--tta") && i + 1 < argc) tta = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--crop") && i + 1 < argc) crop = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--cstride") && i + 1 < argc) cstride = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--cfill") && i + 1 < argc) mirror = argv[++i][0] == 'm';
         else if (!strcmp(argv[i], "--labels") && i + 1 < argc) labf = argv[++i];
         else if (!strcmp(argv[i], "--mask") && i + 1 < argc) maskf = argv[++i];
         else if (!strcmp(argv[i], "--steps") && i + 1 < argc) steps = atoi(argv[++i]);
@@ -199,9 +399,26 @@ int main(int argc, char **argv)
     }
     float *fwd = calloc((size_t)(H * W), sizeof(float)), *rev = calloc((size_t)(H * W), sizeof(float));
     uint8_t *valid = calloc((size_t)(H * W), 1);
-    int64_t n = ink_infer(m, vol, D, H, W, dir, fwd, rev, valid);
+    if (crop) {
+        if (crop > p->tile) { fprintf(stderr, "inksdk: --crop %lld over the tile (%d)\n", (long long)crop, p->tile); return 2; }
+        if (cstride <= 0) cstride = crop / 2;
+        const double tc = ink_now();
+        int64_t n = 0;
+        for (int d = 1; d <= 2; d++)
+            if (dir & d) n += infer_crops(m, p, vol, D, H, W, d, crop, cstride, mirror, d == 1 ? fwd : rev);
+        printf("inksdk: %lld crops of %lld px, every %lld, fill %s: %.2f s\n", (long long)n, (long long)crop, (long long)cstride,
+               mirror ? "mirror" : "0", ink_now() - tc);
+        if (out && dir & 1) writef(out, "forward.f32", fwd, sizeof(float) * (size_t)(H * W));
+        if (out && dir & 2) writef(out, "reverse.f32", rev, sizeof(float) * (size_t)(H * W));
+        ink_model_free(m);
+        return n > 0 ? 0 : 1;
+    }
+    if (tta != 1 && tta != 2 && tta != 4 && tta != 8) { fprintf(stderr, "inksdk: --tta 1, 2, 4 or 8\n"); return 2; }
+    const double tt0 = ink_now();
+    int64_t n = infer_tta(m, vol, D, H, W, dir, fwd, rev, valid, tta);
     if (n < 0) return 1;
     ink_stats s = ink_last_stats();
+    if (tta > 1) s.tiles = n, s.step_s = ink_now() - tt0, s.host_s = 0;
     printf("inksdk: %lld x %lld x %lld, %lld tiles in %lld steps: %.2f s (steps %.2f s, host %.2f s)\n", (long long)D, (long long)H, (long long)W,
            (long long)s.tiles, (long long)s.steps, s.step_s + s.host_s, s.step_s, s.host_s);
     double best = 1e30;

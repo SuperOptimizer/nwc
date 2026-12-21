@@ -25,6 +25,7 @@
        MAPDIR/map.txt "D H W STEP", MAPDIR/src.f32 float32 [D][H][W][4]: each node's source x y z (scan voxels; NaN: none) and an
        aux value in 0..1 (NaN: 0); output [(D-1) STEP + 1][(H-1) STEP + 1][(W-1) STEP + 1], the map trilinear; OUT/ct, flags (1
        data, 64 det < 0), detj (as render), thick = 1 + 254 aux (e.g. a confidence). The spiral target of a whole scroll.
+     build/examples/volwarp dump ARRAY Z0 Y0 X0 D H W OUT.u8: a box of a u8 array, raw (C order z y x).
      build/examples/volwarp slice ARRAY z|y|x I OUT.pgm [--down F]: one plane of a u8 zarr as a PGM (block-averaged by F).
      build/examples/volwarp planes CTARRAY DZ M K STRIDE OUT.f32: per sheet, where its papyrus (the CT maximum within +-DZ/2 of
        plane M + k DZ) lands, minus that plane, on a STRIDE grid of columns (a flatness check). [gap]: instead the gaps between
@@ -438,6 +439,18 @@ int main(int argc, char **argv)
 {
     if (argc >= 8 && !strcmp(argv[1], "planes")) return planes(argc, argv);
     if (argc >= 6 && !strcmp(argv[1], "slice")) return slice(argc, argv);
+    if (argc >= 10 && !strcmp(argv[1], "dump")) {   /* volwarp dump ARRAY Z0 Y0 X0 D H W OUT.u8: a box of a u8 array, raw C order */
+        nt_arr *a = nt_arr_open(argv[2]);
+        if (!a) return fprintf(stderr, "volwarp: %s: %s\n", argv[2], nt_data_error()), 1;
+        int64_t b[6];
+        for (int k = 0; k < 6; k++) b[k] = atoll(argv[3 + k]);
+        if (b[3] < 1 || b[4] < 1 || b[5] < 1) return fprintf(stderr, "volwarp: dump: D H W must be positive\n"), 1;
+        uint8_t *u = malloc((size_t)(b[3] * b[4] * b[5]));
+        if (!u || nt_arr_read(a, b, NT_D_U8, u)) return fprintf(stderr, "volwarp: read failed: %s\n", nt_data_error()), 1;
+        FILE *f = fopen(argv[9], "wb");
+        if (!f || fwrite(u, 1, (size_t)(b[3] * b[4] * b[5]), f) != (size_t)(b[3] * b[4] * b[5]) || fclose(f)) return fprintf(stderr, "volwarp: cannot write %s\n", argv[9]), 1;
+        return 0;
+    }
     const int mapm = argc >= 5 && !strcmp(argv[1], "map");
     if (argc < 5 || (strcmp(argv[1], "render") && !mapm)) {
         fprintf(stderr, "usage: volwarp render ZARR STACK OUT [--dz DZ] [--margin M] [--q Q] [--threads N] [--z A B] [--blend] [--seam S]\n"
