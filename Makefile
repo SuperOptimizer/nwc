@@ -53,7 +53,7 @@ $(B)/libnwc.a: $(LIBOBJ) $(STAMP)
 $(B)/%.o: %.c $(STAMP) Makefile
 	@mkdir -p $(dir $@)
 	$(MCC) $(CFLAGS) -c $< -o $@
-$(B)/examples/nets/%: examples/nets/%.c examples/nets/net.h examples/ss3d_painter.h examples/inkpaint.h $(B)/libnwc.a $(STAMP) Makefile
+$(B)/examples/nets/%: examples/nets/%.c examples/nets/net.h examples/nets/srpair.h examples/nets/scrollnet.h examples/nets/srupscale.h examples/ss3d_painter.h examples/inkpaint.h $(B)/libnwc.a $(STAMP) Makefile
 	@mkdir -p $(dir $@)
 	$(MCC) $(CFLAGS) -o $@ $< $(B)/libnwc.a $(LIBS)
 $(B)/examples/%: examples/%.c examples/ss3d_painter.h examples/inkpaint.h $(B)/libnwc.a $(STAMP) Makefile
