@@ -456,6 +456,7 @@ typedef struct { const ssr_pair *q; float *y, *x, *t, *m; int64_t c; double sh; 
 static pthread_mutex_t EV_MU = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t EV_CV = PTHREAD_COND_INITIALIZER;
 static int EV_RUN;
+static double EV_R[2][2];   /* (kind: the residual target - mu, its RMS over the foreground in z units summed over pairs, pairs: SR2_FM_SIG) */
 static void *s2_score_job(void *a)
 {
     s2_job *j = a;
@@ -463,9 +464,17 @@ static void *s2_score_job(void *a)
     float *tr = malloc(sizeof(float) * (size_t)(n * n * n));
     ssr_tri(j->x, j->c, R4, tr);
     double v[12];
+    double e2 = 0, ek = 0;
+    const int64_t N = n + 2 * MG;
+    for (int64_t a = 0; a < n; a++)
+        for (int64_t b = 0; b < n; b++)
+            for (int64_t d = 0; d < n; d++) {
+                const int64_t q = ((a + MG) * N + b + MG) * N + d + MG;
+                if (j->m[q]) e2 += pow(j->y[(a * n + b) * n + d] - j->t[q], 2), ek++;
+            }
     sr_score(j->y, j->t, j->m, n, MG, 2, R4, j->sh, v), sr_score(tr, j->t, j->m, n, MG, 2, R4, j->sh, v + 6);
     pthread_mutex_lock(&EV_MU);
-    sr_acc_add(j->q, v);
+    sr_acc_add(j->q, v), EV_R[j->q->real != 0][0] += sqrt(e2 / fmax(ek, 1)), EV_R[j->q->real != 0][1]++;
     EV_RUN--;
     pthread_cond_broadcast(&EV_CV);
     pthread_mutex_unlock(&EV_MU);
@@ -481,6 +490,7 @@ static int s2_eval_run(const ssr_pair *P, int np, int held, int max)
     float *y = nt_host_alloc(sizeof(float) * (size_t)(2 * n3));
     float *xi = nt_host_alloc(sizeof(float) * (size_t)c3), *ci = nt_host_alloc(sizeof(float) * C * C * C), *um = nt_host_alloc(sizeof(float));
     int seen = 0;
+    memset(EV_R, 0, sizeof EV_R);
     sr_acc_reset();
     free(s.w), s.w = nullptr;
     for (int i = 0; i < np && seen < max; i++) {
@@ -517,6 +527,9 @@ static int s2_eval_run(const ssr_pair *P, int np, int held, int max)
     while (EV_RUN > 0) pthread_cond_wait(&EV_CV, &EV_MU);
     pthread_mutex_unlock(&EV_MU);
     sr_acc_print("sr2", held);
+    for (int k = 0; k < 2; k++)
+        if (EV_R[k][1] > 0) printf("sr2 eval %s %s: residual RMS %.4f (z units, mean of %.0f pairs)\n", held ? "held" : "train", k ? "real" : "deg", EV_R[k][0] / EV_R[k][1], EV_R[k][1]);
+    fflush(stdout);
     s2_free(&s), nt_host_free(y), nt_host_free(xi), nt_host_free(ci), nt_host_free(um);
     return seen ? 0 : -1;
 }
