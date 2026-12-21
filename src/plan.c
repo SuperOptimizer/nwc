@@ -1704,10 +1704,15 @@ void nwc_plan(jprog *p)
     const int64_t budget = nwc_plan_nobudget ? 0 : nwc_vram_budget();
     const double target0 = budget ? (double)budget - (double)nwc_persist_bytes() : 0;
     const char *pm = getenv("NWC_PLAN");   /* recompute | offload: one remedy only (tests) */
-    /* (compress: a lossy remedy: NWC_MEM_COMPRESS=bf16 on, 0 off; unset on when the step stores activations in a lower precision
-       already (NWC_ACT bf16 / fp8 / mx4 set; not NWC_PREC auto, whose training rule stores f32); NWC_PLAN=compress that alone) */
+    /* (compress: a lossy remedy: NWC_MEM_COMPRESS=bf16 on, 0 off; unset, only where no exact plan fits and the step stores
+       activations in a lower precision already (NWC_ACT bf16 / fp8 / mx4 set; not NWC_PREC auto, whose training rule stores f32);
+       NWC_PLAN=compress that alone. Allowed from the start, it made the losses depend on which plan the budget and the measured
+       host link gave) */
     const char *mc = getenv("NWC_MEM_COMPRESS");
-    const int only_cmp = pm && !strcmp(pm, "compress"), allow_cmp = only_cmp || (mc ? !strcmp(mc, "bf16") || !strcmp(mc, "fp8") : act_low());
+    const int only_cmp = pm && !strcmp(pm, "compress");
+    int auto_cmp = !mc && !only_cmp && act_low();
+    size_t exact_arena = 0;   /* (the smallest exact plan's, where none fits) */
+    int allow_cmp = only_cmp || (mc && (!strcmp(mc, "bf16") || !strcmp(mc, "fp8")));
     int allow_re = (!pm || strcmp(pm, "offload")) && !only_cmp;
     /* (the budget: the program's, else on the GPU the device's free memory; data-parallel replicas cannot offload: dp.c) */
     const int autob = budget && !vram_is_set() && gpu;
@@ -1783,6 +1788,16 @@ replan:;
         if (bat > 0) memcpy(v, J[bat].v, (size_t)ns * sizeof *v);
         nre = J[bat].nre, noff = J[bat].noff, ncmp = J[bat].ncmp, nwin = J[bat].nwin, nit = J[bat].nit, extra = J[bat].extra;
         for (int m = 1; m < 4; m++) free(J[m].v);
+        /* (no exact plan fits: again with bf16 copies; and back to the exact one where they do not make it fit or 1 % smaller) */
+        const int tryc = auto_cmp && !allow_cmp && !bfit, back = auto_cmp && allow_cmp && !bfit && (double)J[bat].arena > 0.99 * (double)exact_arena;
+        if (tryc || back) {
+            if (tryc) exact_arena = J[bat].arena;
+            else auto_cmp = 0;
+            allow_cmp = tryc;
+            memcpy(v, v0, (size_t)ns * sizeof *v);
+            nre = noff = ncmp = nit = nwin = 0, extra = 0;
+            goto replan;
+        }
         if (getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0") && nat > 1)
             fprintf(stderr, "nwc plan: %d mixes planned, %s kept (+%.1f ms estimated), %.1f s\n", nat, aname[bat], extra * 1e3, now_s() - t0);
     }
@@ -1892,6 +1907,7 @@ replan:;
                 fprintf(stderr, "nwc plan:   s%d %.1f MB mode %d lastb %d cut %d gap %.1f..%.1f ms (%.1f) dur %.1f cost %.2f\n", s, c.bytes[s] / 1e6, v[s].mode, v[s].lastb, v[s].cut,
                         c.kcum[v[s].lastb + 1] * 1e3, c.kcum[v[s].cut] * 1e3, (c.kcum[v[s].cut] - c.kcum[v[s].lastb + 1]) * 1e3, c.bytes[s] / c.bw_pcie * 1e3, offa_cost(&c, v, s) * 1e3);
     }
+    if (ncmp) fprintf(stderr, "nwc plan: %d buffers held as %s copies to fit the budget: the step's values differ from an exact plan's (NWC_MEM_COMPRESS=0: never)\n", ncmp, cmp_fp8() ? "e4m3" : "bf16");
     if (nre + noff + ncmp) rewrite(&c, v);
     else {
         item *it = calloc((size_t)ns + 1, sizeof *it);

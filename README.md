@@ -343,7 +343,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_MEM_REPORT=1` | what the step's memory holds at its live peak, by role (stashed, working, workspaces, gradients, optimiser results), format and module, before and after the plan |
 | `NWC_MEM_WINDOW=0` | the planner recomputes single buffers only, not windows of the forward (every stashed buffer a stretch of 6, 24 or 96 kernels writes, recomputed together: checkpointing); `only`: windows alone (tests) |
 | `NWC_MEM_CHOOSE=0` | the first remedy mix that fits (every remedy, then offload alone), not the cheapest of several (every remedy, recompute alone, single buffers, offload alone; estimated time) |
-| `NWC_MEM_COMPRESS=bf16` | the planner may hold a stashed f32 buffer as a bf16 copy across its gap (lossy: the backward reads the rounded values) |
+| `NWC_MEM_COMPRESS=bf16` | the planner may hold a stashed f32 buffer as a bf16 copy across its gap (lossy: every later reader, forward or backward, gets the rounded values). Unset, with low-precision activations (`NWC_ACT`), only where no exact plan fits the budget, and stderr says so; `=0`: never |
 | `NWC_MEM_COMPRESS=fp8` | the same with e4m3 copies, a scale per 32 consecutive elements (a quarter of f32's bytes; the forward unchanged) |
 | `NWC_MEM_OVERLAP=1` | offloads on a copy stream overlapping the kernels (GPU), joined where the copied buffer is next needed |
 | `NWC_MEM_SHARE=0` | each GPU program its own arena, not one shared by the process's programs (a step and its update, evaluation, inference: one stream, one after another) |
