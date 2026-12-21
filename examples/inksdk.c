@@ -31,6 +31,7 @@
                            (train.py's diffusers_cosine_warmup; default warmup steps / 10)
        --save PATH         the trained tensors as safetensors (state-dict names) */
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -98,56 +99,137 @@ static int64_t infer_tta(ink_model *m, const uint8_t *vol, int64_t D, int64_t H,
     free(tv), free(tval), free(tf), free(tr);
     return tiles;
 }
+/* infer_crops' batches in flight: a thread cuts and prepares the crops, the calling thread runs the net, another blends, each in the crops'
+   order, so the map is the one-thread loop's to the bit */
+enum { CROP_SLOTS = 4 };
+typedef struct {
+    int st;   /* 0 free, 1 prepared, 2 run */
+    int64_t k, *cy, *cx;   /* k 0: the end */
+    float *x, *y;
+} crop_slot;
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    crop_slot s[CROP_SLOTS];
+    ink_model *m;
+    const uint8_t *vol;
+    int64_t D, H, W, C, S, T, B, tv;
+    int dir, mirror;
+    float *out, *w;
+} crop_run;
+static void crop_wait(crop_run *r, const crop_slot *s, int st)
+{
+    pthread_mutex_lock(&r->mu);
+    while (s->st != st) pthread_cond_wait(&r->cv, &r->mu);
+    pthread_mutex_unlock(&r->mu);
+}
+static void crop_set(crop_run *r, crop_slot *s, int st)
+{
+    pthread_mutex_lock(&r->mu);
+    s->st = st;
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+}
+/* the crop's row or column a tile's reads: -1 outside it (mirrored about its edge voxels with mirror) */
+static int64_t crop_at(int64_t i, int64_t o0, int64_t C, int mirror)
+{
+    int64_t a = i - o0;
+    if ((a < 0 || a >= C) && mirror) a = a < 0 ? -a : 2 * (C - 1) - a;
+    return a >= 0 && a < C ? a : -1;
+}
+static void *crop_read(void *v)
+{
+    crop_run *r = v;
+    const int64_t T = r->T, C = r->C, H = r->H, W = r->W, S = r->S, o0 = (T - C) / 2;
+    uint8_t *t = malloc((size_t)(r->D * T * T));
+    int64_t *at = malloc(sizeof(int64_t) * (size_t)T);
+    for (int64_t i = 0; i < T; i++) at[i] = crop_at(i, o0, C, r->mirror);
+    const int64_t ny = H <= C ? 1 : (H - C + S - 1) / S + 1, nx = W <= C ? 1 : (W - C + S - 1) / S + 1;
+    int si = 0;
+    crop_slot *s = &r->s[0];
+    crop_wait(r, s, 0), s->k = 0;
+    for (int64_t q = 0; q < ny * nx; q++) {
+        int64_t y0 = q / nx * S, x0 = q % nx * S;
+        if (y0 > H - C) y0 = H > C ? H - C : 0;
+        if (x0 > W - C) x0 = W > C ? W - C : 0;
+        for (int64_t z = 0; z < r->D; z++)
+            for (int64_t i = 0; i < T; i++) {
+                uint8_t *d = t + (z * T + i) * T;
+                if (at[i] < 0 || y0 + at[i] >= H) { memset(d, 0, (size_t)T); continue; }
+                const uint8_t *u = r->vol + (z * H + y0 + at[i]) * W + x0;
+                for (int64_t j = 0; j < T; j++) d[j] = at[j] >= 0 && x0 + at[j] < W ? u[at[j]] : 0;
+            }
+        if (ink_prepare_tile(r->m, t, r->D, T, T, r->dir, 0, 0, s->x + s->k * r->tv) != 1) continue;   /* empty */
+        s->cy[s->k] = y0, s->cx[s->k] = x0;
+        if (++s->k < r->B) continue;
+        crop_set(r, s, 1), si = (si + 1) % CROP_SLOTS, s = &r->s[si];
+        crop_wait(r, s, 0), s->k = 0;
+    }
+    if (s->k) crop_set(r, s, 1), si = (si + 1) % CROP_SLOTS, s = &r->s[si], crop_wait(r, s, 0), s->k = 0;
+    crop_set(r, s, 1);
+    free(t), free(at);
+    return nullptr;
+}
+static void *crop_blend(void *v)
+{
+    crop_run *r = v;
+    const int64_t T = r->T, C = r->C, H = r->H, W = r->W, o0 = (T - C) / 2;
+    float *g = malloc(sizeof(float) * (size_t)(C * C));
+    for (int64_t i = 0; i < C; i++)
+        for (int64_t j = 0; j < C; j++) {
+            const double hy = 0.5 - 0.5 * cos(2 * M_PI * ((double)i + 0.5) / (double)C), hx = 0.5 - 0.5 * cos(2 * M_PI * ((double)j + 0.5) / (double)C);
+            g[i * C + j] = (float)fmax(hy * hx, 1e-3);
+        }
+    for (int si = 0;; si = (si + 1) % CROP_SLOTS) {
+        crop_slot *s = &r->s[si];
+        crop_wait(r, s, 2);
+        if (!s->k) break;
+        for (int64_t c = 0; c < s->k; c++)
+            for (int64_t i = 0; i < C && s->cy[c] + i < H; i++)
+                for (int64_t j = 0; j < C && s->cx[c] + j < W; j++) {
+                    const int64_t o = (s->cy[c] + i) * W + s->cx[c] + j;
+                    r->out[o] += g[i * C + j] * s->y[(c * T + o0 + i) * T + o0 + j], r->w[o] += g[i * C + j];
+                }
+        crop_set(r, s, 0);
+    }
+    free(g);
+    return nullptr;
+}
 /* The map when every crop of C x C px is inferred alone: the tile holds the crop in its middle and zeros or the crop's own
    mirror image around it, so no value from outside the crop reaches the net or its normalisation. Returns the crops run. */
 static int64_t infer_crops(ink_model *m, const ink_profile *p, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t C,
                            int64_t S, int mirror, float *out)
 {
-    const int64_t T = p->tile, tv = (int64_t)p->depth * T * T, P = H * W, B = ink_model_batch(m), o0 = (T - C) / 2;
-    uint8_t *t = malloc((size_t)(D * T * T));
-    float *x = malloc(sizeof(float) * (size_t)(B * tv)), *y = malloc(sizeof(float) * (size_t)(B * T * T)), *w = calloc((size_t)P, sizeof(float));
-    int64_t *cy = malloc(sizeof(int64_t) * (size_t)B), *cx = malloc(sizeof(int64_t) * (size_t)B), k = 0, n = 0;
-    double tnet = 0, t1 = 0;
-    int64_t nst = 0, n1 = 0;
+    const int64_t T = p->tile, tv = (int64_t)p->depth * T * T, P = H * W, B = ink_model_batch(m);
+    crop_run r = {.m = m, .vol = vol, .D = D, .H = H, .W = W, .C = C, .S = S, .T = T, .B = B, .tv = tv, .dir = dir, .mirror = mirror, .out = out,
+                  .w = calloc((size_t)P, sizeof(float))};
+    pthread_mutex_init(&r.mu, nullptr), pthread_cond_init(&r.cv, nullptr);
+    for (int i = 0; i < CROP_SLOTS; i++)
+        r.s[i].x = malloc(sizeof(float) * (size_t)(B * tv)), r.s[i].y = malloc(sizeof(float) * (size_t)(B * T * T)),
+        r.s[i].cy = malloc(sizeof(int64_t) * (size_t)B), r.s[i].cx = malloc(sizeof(int64_t) * (size_t)B);
     memset(out, 0, sizeof(float) * (size_t)P);
-    const int64_t ny = H <= C ? 1 : (H - C + S - 1) / S + 1, nx = W <= C ? 1 : (W - C + S - 1) / S + 1;
-    for (int64_t q = 0; q <= ny * nx; q++) {
-        if (q < ny * nx) {
-            int64_t y0 = q / nx * S, x0 = q % nx * S;
-            if (y0 > H - C) y0 = H > C ? H - C : 0;
-            if (x0 > W - C) x0 = W > C ? W - C : 0;
-            for (int64_t i = 0; i < T; i++)
-                for (int64_t j = 0; j < T; j++) {
-                    int64_t a = i - o0, b = j - o0;
-                    int in = a >= 0 && a < C && b >= 0 && b < C;
-                    if (!in && mirror) {
-                        a = a < 0 ? -a : a >= C ? 2 * (C - 1) - a : a, b = b < 0 ? -b : b >= C ? 2 * (C - 1) - b : b;
-                        in = a >= 0 && a < C && b >= 0 && b < C;
-                    }
-                    a += y0, b += x0;
-                    for (int64_t z = 0; z < D; z++) t[(z * T + i) * T + j] = in && a < H && b < W ? vol[(z * H + a) * W + b] : 0;
-                }
-            if (ink_prepare_tile(m, t, D, T, T, dir, 0, 0, x + k * tv) != 1) continue;   /* empty */
-            cy[k] = y0, cx[k] = x0, k++;
+    pthread_t rt, bt;
+    if (pthread_create(&rt, nullptr, crop_read, &r) || pthread_create(&bt, nullptr, crop_blend, &r)) { fprintf(stderr, "inksdk: no thread\n"); exit(1); }
+    double tnet = 0, t1 = 0;
+    int64_t nst = 0, n1 = 0, n = 0;
+    for (int si = 0;; si = (si + 1) % CROP_SLOTS) {
+        crop_slot *s = &r.s[si];
+        crop_wait(&r, s, 1);
+        const int64_t k = s->k;
+        if (k) {
+            const double tn = ink_now();
+            ink_run_tiles(m, s->x, k, s->y);
+            tnet += ink_now() - tn, nst++, n += k;
+            if (nst == 1) t1 = ink_now(), n1 = k, tnet = 0;
         }
-        if (k < B && (q < ny * nx || !k)) continue;
-        const double tn = ink_now();
-        ink_run_tiles(m, x, k, y);
-        tnet += ink_now() - tn, nst++;
-        if (nst == 1) t1 = ink_now(), n1 = k, tnet = 0;
-        for (int64_t c = 0; c < k; c++)
-            for (int64_t i = 0; i < C && cy[c] + i < H; i++)
-                for (int64_t j = 0; j < C && cx[c] + j < W; j++) {
-                    const double hy = 0.5 - 0.5 * cos(2 * M_PI * ((double)i + 0.5) / (double)C), hx = 0.5 - 0.5 * cos(2 * M_PI * ((double)j + 0.5) / (double)C);
-                    const float g = (float)fmax(hy * hx, 1e-3);
-                    const int64_t o = (cy[c] + i) * W + cx[c] + j;
-                    out[o] += g * y[(c * T + o0 + i) * T + o0 + j], w[o] += g;
-                }
-        n += k, k = 0;
+        crop_set(&r, s, 2);
+        if (!k) break;
     }
-    for (int64_t i = 0; i < P; i++) out[i] = w[i] > 0 ? out[i] / w[i] : 0;
+    pthread_join(rt, nullptr), pthread_join(bt, nullptr);
+    for (int64_t i = 0; i < P; i++) out[i] = r.w[i] > 0 ? out[i] / r.w[i] : 0;
     if (nst > 1) printf("inksdk: after the first step: %.2f ms a crop (net %.2f), %lld steps\n", (ink_now() - t1) * 1e3 / (double)(n - n1), tnet * 1e3 / (double)(n - n1), (long long)nst);
-    free(t), free(x), free(y), free(w), free(cy), free(cx);
+    for (int i = 0; i < CROP_SLOTS; i++) free(r.s[i].x), free(r.s[i].y), free(r.s[i].cy), free(r.s[i].cx);
+    free(r.w);
     return n;
 }
 static void writef(const char *dir, const char *name, const void *p, size_t n)
