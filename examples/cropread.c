@@ -9,7 +9,8 @@
      build/examples/cropread train CKPT BANKS OUT [options]
      build/examples/cropread val CKPT BANKS [--weights F] [options]
          BANKS: a text file, a line a bank: "DIR DIRECTION WEIGHT ROLE": DIRECTION f or r, the layer order the ink reads in
-         (as inksdk's --dir); ROLE train or val
+         (as inksdk's --dir); ROLE train or val. A header with `tile` set is a bank of sheets that a sheet finder cut from crops, tiles
+         [tile][tile] one above another: its maps are the teacher's (0 unknown) and the tiles' masks; shown turned, not moved in depth
        --steps N --batch N --lr X --wd X --warmup N --seed N   (4000, 8, 1e-4, 1e-4, 200, 1)
        --tile N        the net's tile, a multiple of 32 (288); pieces are 264 to N wide
        --every N       the held-out banks' scores and OUT/step-NNNNN.safetensors (1000)
@@ -34,10 +35,10 @@
 #include "nt_ink.h"
 
 enum { ND = 17, NC = ND + 3, MAXB = 256, MAGIC = 0x46524331 };
-typedef struct { int32_t magic, D, H, W, r[12]; } hdr;
+typedef struct { int32_t magic, D, H, W, tile, r[11]; } hdr;
 typedef struct {
     char name[256];
-    int rev, val, D;
+    int rev, val, D, tile;   /* tile: a bank of found sheets, tiles of this side one above another; its second map is the tiles' mask */
     double w;
     int64_t H, W, nink, nsurf;
     const uint8_t *v, *map[2];   /* [H][W][D]; the maps: 0 forward, 1 reverse */
@@ -57,6 +58,7 @@ typedef struct {   /* what is done to a piece */
     double slant;        /* share of pieces cut by the crop cube at an angle */
     double noise;
     int flat;            /* the whole tile as it is */
+    int found;           /* validation on the banks of found sheets */
 } aug;
 static const aug TRAIN = {.4, .5, -1, 1.5, .8, .7, .3, 0}, FLAT = {0, 0, 0, 0, 0, 0, 0, 1};
 static const struct { const char *name; aug a; } CONDS[] = {
@@ -65,6 +67,7 @@ static const struct { const char *name; aug a; } CONDS[] = {
     {"264 turned 45", {0, 0, 45, 0, 0, 0, 0, 0}},
     {"264 depth error", {0, 0, 0, 2, .8, 0, 0, 0}},
     {"all", {.4, .5, -1, 1.5, .8, .7, 0, 0}},
+    {"found", {.found = 1}},
 };
 enum { NCOND = sizeof CONDS / sizeof *CONDS };
 
@@ -138,8 +141,9 @@ static void banks(const char *list)
         const hdr *h = (const hdr *)p;
         if (p == MAP_FAILED || h->magic != MAGIC || h->D < NC || st.st_size != (int64_t)sizeof *h + (int64_t)(h->D + 2) * h->H * h->W) die("not a bank: ", path);
         const int64_t P = (int64_t)h->H * h->W;
-        b->D = h->D, b->H = h->H, b->W = h->W, b->v = p + sizeof *h, b->map[0] = b->v + h->D * P, b->map[1] = b->map[0] + P;
-        const uint8_t *m = b->map[b->rev];
+        b->D = h->D, b->H = h->H, b->W = h->W, b->v = p + sizeof *h, b->map[0] = b->v + h->D * P, b->map[1] = b->map[0] + P, b->tile = h->tile;
+        if (b->tile && (h->H % h->tile || h->W != h->tile || !b->rev)) die("a bank of found sheets: tiles one above another, order r: ", path);
+        const uint8_t *m = b->map[b->tile ? 0 : b->rev];
         for (int pass = 0; pass < 2; pass++) {   /* every 8th pixel both ways */
             b->nink = b->nsurf = 0;
             for (int64_t y = 0; y < b->H; y += 8)
@@ -229,9 +233,11 @@ static void nearest(scratch *s)
 /* one piece of bank b into the prepared tile x [ND][T][T], the teacher's map y and the weights w [T][T]; 0: too little surface there */
 static int piece(ink_model *m, const bank *b, rng *r, const aug *a, int other, scratch *s, float *x, float *y, float *w)
 {
-    const int T = s->T, C = a->flat ? T : 264, ord = b->rev ^ other;
+    const int T = s->T, C = a->flat ? T : 264, ord = b->rev ^ (other && !b->tile);
     const int64_t at = u01(r) < .6 && b->nink ? b->ink[(int64_t)(u01(r) * (double)b->nink)] : b->surf[(int64_t)(u01(r) * (double)b->nsurf)];
-    const double cy = (double)(at / b->W) + uab(r, -90, 90), cx = (double)(at % b->W) + uab(r, -90, 90);
+    double cy = (double)(at / b->W) + uab(r, -90, 90), cx = (double)(at % b->W) + uab(r, -90, 90);
+    const int64_t t0 = b->tile ? at / b->W / b->tile * b->tile : 0, t1 = b->tile ? t0 + b->tile : b->H;   /* a found sheet: its own tile, where it lies */
+    if (b->tile) cy = (double)t0 + b->tile / 2 - .5, cx = b->tile / 2 - .5;
     /* the turn and the scale: tile (v, u) from its centre -> the surface */
     double th = 0, sc = 1, sh = 0;
     if (a->fixturn > 0) th = a->fixturn * (u01(r) < .5 ? -1 : 1);
@@ -244,7 +250,7 @@ static int piece(ink_model *m, const bank *b, rng *r, const aug *a, int other, s
     const double c = cos(th) * sc, si = sin(th) * sc;
     /* the crop's cube: the sheet's plane at a distance from its centre, its normal n (z y x), the tile's axes along z and across */
     double n[3] = {0, 1, 0}, ev[3] = {1, 0, 0}, eu[3] = {0, 0, 1}, off = 0;
-    if (u01(r) < a->slant) {
+    if (u01(r) < a->slant && !b->tile) {
         const double el = .25 * gau(r), az = uab(r, 0, 2 * M_PI);
         n[0] = sin(el), n[1] = cos(el) * cos(az), n[2] = cos(el) * sin(az);
         ev[0] = cos(el), ev[1] = -sin(el) * cos(az), ev[2] = -sin(el) * sin(az);
@@ -254,12 +260,12 @@ static int piece(ink_model *m, const bank *b, rng *r, const aug *a, int other, s
     /* depth: a constant, a slope, a smooth part; the layers' centre stays inside the bank */
     const double lim = (b->D - NC) / 2.0;
     const double d0 = a->depth * gau(r), dy = a->depth * .5 * gau(r) / T, dx = a->depth * .5 * gau(r) / T;
-    if (a->warp > 0) field(r, T, 40, s->d);
+    if (a->warp > 0 && !b->tile) field(r, T, 40, s->d);
     else memset(s->d, 0, sizeof(float) * (size_t)(T * T));
     if (a->fixturn < 0) field(r, T, 72, s->wy), field(r, T, 72, s->wx);
     else memset(s->wy, 0, sizeof(float) * (size_t)(T * T)), memset(s->wx, 0, sizeof(float) * (size_t)(T * T));
     int64_t nm = 0;
-    const uint8_t *map = b->map[ord];
+    const uint8_t *map = b->map[b->tile ? 0 : ord], *msk = b->tile ? b->map[1] : map;
     const int z0 = b->D / 2 - NC / 2;
     for (int i = 0; i < T; i++)
         for (int j = 0; j < T; j++) {
@@ -270,14 +276,15 @@ static int piece(ink_model *m, const bank *b, rng *r, const aug *a, int other, s
             for (int k = 0; k < 3 && in; k++) in = fabs(n[k] * off + ev[k] * v + eu[k] * u) <= C / 2 - (a->flat ? 0 : 4);
             const int64_t iy = (int64_t)floor(sy), ix = (int64_t)floor(sx);
             s->m[q] = 0, y[q] = 0;
-            if (!in || iy < 1 || ix < 1 || iy + 2 >= b->H || ix + 2 >= b->W) continue;
+            if (!in || iy < t0 + 1 || ix < 1 || iy + 2 >= t1 || ix + 2 >= b->W) continue;
             const float gy = (float)(sy - (double)iy), gx = (float)(sx - (double)ix);
-            const uint8_t *p0 = map + iy * b->W + ix, *p1 = p0 + b->W;
-            if (!p0[0] || !p0[1] || !p1[0] || !p1[1]) continue;
-            y[q] = (((float)p0[0] * (1 - gx) + (float)p0[1] * gx) * (1 - gy) + ((float)p1[0] * (1 - gx) + (float)p1[1] * gx) * gy - 1) / 254;
+            const uint8_t *p0 = map + iy * b->W + ix, *p1 = p0 + b->W, *k0 = msk + iy * b->W + ix, *k1 = k0 + b->W;
+            if (!k0[0] || !k0[1] || !k1[0] || !k1[1]) continue;
+            const int known = p0[0] && p0[1] && p1[0] && p1[1];
+            y[q] = !known ? -1 : (((float)p0[0] * (1 - gx) + (float)p0[1] * gx) * (1 - gy) + ((float)p1[0] * (1 - gx) + (float)p1[1] * gx) * gy - 1) / 254;
             float wy[4], wx[4], wz[4], col[NC] = {0};
             cubic(gy, wy), cubic(gx, wx);
-            double dz = d0 + dy * v + dx * u + a->warp * s->d[q];
+            double dz = b->tile ? 0 : d0 + dy * v + dx * u + a->warp * s->d[q];
             dz = dz < -lim ? -lim : dz > lim ? lim : dz;
             const int iz = (int)floor(dz);
             cubic(dz - iz, wz);
@@ -318,19 +325,27 @@ static int piece(ink_model *m, const bank *b, rng *r, const aug *a, int other, s
             }
             for (int k = 0; k < ND; k++) s->raw[k * T * T + q] = s->t[k * T * T + f];
             const float hy = .5f - .5f * cosf((float)(2 * M_PI) * ((float)i + .5f) / (float)T), hx = .5f - .5f * cosf((float)(2 * M_PI) * ((float)j + .5f) / (float)T);
-            w[q] = s->m[q] ? .25f + .75f * hy * hx : 0;
+            w[q] = s->m[q] && y[q] >= 0 ? .25f + .75f * hy * hx : 0;
+            if (y[q] < 0) y[q] = 0;
         }
     return ink_prepare_tile(m, s->raw, ND, T, T, INK_FORWARD, 0, 0, x) == 1;
 }
-static const bank *pick(rng *r, int val)
+static int kind(const bank *b, int val, int found) { return b->val == val && (!val || found == (b->tile > 0)); }
+static int any(int val, int found)
+{
+    for (int i = 0; i < NB; i++)
+        if (kind(&BK[i], val, found)) return 1;
+    return 0;
+}
+static const bank *pick(rng *r, int val, int found)
 {
     double t = 0, u;
-    for (int i = 0; i < NB; i++) t += BK[i].val == val ? BK[i].w : 0;
+    for (int i = 0; i < NB; i++) t += kind(&BK[i], val, found) ? BK[i].w : 0;
     if (t <= 0) die(val ? "no val bank" : "no train bank", "");
     u = u01(r) * t;
     const bank *l = nullptr;
     for (int i = 0; i < NB; i++)
-        if (BK[i].val == val) {
+        if (kind(&BK[i], val, found)) {
             l = &BK[i];
             if ((u -= BK[i].w) < 0) break;
         }
@@ -367,7 +382,7 @@ static void *feeder(void *v)
         for (;;) {
             const int other = u01(&r) < f->rev;
             const aug *a = u01(&r) < f->flat ? &FLAT : f->a;
-            if (piece(f->m, pick(&r, f->val), &r, a, other, s, f->x[k] + j * ND * t2, f->y[k] + j * t2, f->w[k] + j * t2)) break;
+            if (piece(f->m, pick(&r, f->val, a->found), &r, a, other, s, f->x[k] + j * ND * t2, f->y[k] + j * t2, f->w[k] + j * t2)) break;
         }
         pthread_mutex_lock(&f->mu);
         if (--f->left[k] == 0) pthread_cond_broadcast(&f->cv);
@@ -419,6 +434,7 @@ static void validate(ink_model *m, int T, int B, int nval, const char *tag)
         if (!o) die("cannot write ", SHOW);
         size_t ok = 1;
         for (int c = 0; c <= NCOND; c++) {   /* the last: training's */
+            if (c < NCOND && !any(1, CONDS[c].a.found)) continue;
             feed f = {.m = m, .T = T, .B = B, .val = c < NCOND, .a = c < NCOND ? &CONDS[c].a : &TRAIN, .seed = 7777 + (uint64_t)c, .want = B};
             pthread_t t[64];
             feed_open(&f, t);
@@ -434,6 +450,7 @@ static void validate(ink_model *m, int T, int B, int nval, const char *tag)
     }
     printf("cropread: %s", tag);
     for (int c = 0; c < NCOND; c++) {
+        if (!any(1, CONDS[c].a.found)) continue;
         feed f = {.m = m, .T = T, .B = B, .val = 1, .a = &CONDS[c].a, .seed = 7777 + (uint64_t)c, .want = (int64_t)nb * B};
         pthread_t t[64];
         feed_open(&f, t);
