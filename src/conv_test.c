@@ -308,6 +308,58 @@ static int test_conv_q2bf16(void)
     return !(e < 5e-2);
 }
 NWC_TEST_F(conv_q2bf16, NWC_T_PLAIN);   /* (it sets NWC_GEMM / NWC_ACT itself) */
+/* the forward epilogue with what is known of its tiles and blocks (NWC_EPI_WHOLE: no bounds tests that always hold, a norm's
+   scale and shift loaded once a channel, the flush one instruction) against the plain code, the same bytes. Two convs with a channel
+   LayerNorm (its sums in the epilogue: vn) or a group norm, scale, shift and ReLU between them, or the scale, shift and ReLU alone,
+   the first one's output e4m3 or e2m1; C out not a multiple of 32 too (its padding channels 0), extents that are and are not
+   multiples of the tile, large enough for the norm to be the epilogue's with its stored format */
+static void epi_run(float *out, int C, int D, int ln)
+{
+    static float x[64 * 32 * 32 * 32];
+    for (int i = 0; i < C * D * D * D; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    nt W[2];
+    for (int i = 0; i < 2; i++) {
+        const char nm[4] = {'e', (char)('0' + i), 0};
+        W[i] = nt_param(nm, 5, (int64_t[]){C, C, 3, 3, 3}), nt_init_he(W[i], C * 27, 3 + i);
+    }
+    nt G = nt_param("eg", 1, (int64_t[]){C}), B = nt_param("eb", 1, (int64_t[]){C});
+    nt_init_uniform(G, 0.8, 1.2, 5), nt_init_uniform(B, -0.1, 0.1, 6);
+    const int pad[3] = {1, 1, 1};
+    nt_step_begin();
+    nt y = nt_conv(nt_input(NT_F32, 5, (int64_t[]){1, C, D, D, D}, x), W[0], nullptr, pad, nullptr, 1);
+    if (ln) {
+        nt c = nt_sub(y, nt_mean(y, 2, 1));
+        if (ln == 1) y = nt_mul(c, nt_rsqrt(nt_adds(nt_mean(nt_square(c), 2, 1), 1e-5)));
+        y = nt_add(nt_mul(y, nt_reshape(G, 5, (int64_t[]){1, C, 1, 1, 1})), nt_reshape(B, 5, (int64_t[]){1, C, 1, 1, 1}));
+    } else y = nt_group_norm(y, C / 8, G, B, 1e-5);
+    nt_out(nt_conv(nt_relu(y), W[1], nullptr, pad, nullptr, 1), out);
+    nt_step_end();
+    nt_free_all();
+}
+static int test_conv_epi_whole(void)
+{
+    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    enum { NM = 64 * 32 * 32 * 32 };
+    static float a[NM], b[NM];
+    int bad = 0;
+    nwc_set_backend(BK_GPU);
+    setenv("NWC_GEMM", "bf16", 1);
+    for (int m = 0; m < 24; m++) {
+        const int c = m / 6, ln = m / 2 % 3, C = c == 3 ? 48 : c == 2 ? 64 : 32, D = c == 0 ? 29 : c == 1 ? 32 : c == 2 ? 16 : 11, n = C * D * D * D;
+        setenv("NWC_ACT", m & 1 ? "mx4" : "fp8", 1);
+        setenv("NWC_EPI_WHOLE", "0", 1), nwc_jit_reset(), epi_run(a, C, D, ln);
+        unsetenv("NWC_EPI_WHOLE"), nwc_jit_reset(), epi_run(b, C, D, ln);
+        int d = 0, nz = 0;
+        for (int i = 0; i < n; i++) d += memcmp(a + i, b + i, 4) != 0, nz += a[i] != 0;
+        const int f = d || nz < n / 2;
+        printf("  %s %s, %d channels, %d^3: %d of %d values differ%s\n", m & 1 ? "mx4" : "fp8", ln == 2 ? "scale and shift" : ln ? "channel norm" : "group norm", C, D, d, n, f ? " FAIL" : "");
+        bad |= f;
+    }
+    unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_DCONV_ANY");
+    nwc_jit_reset(), nwc_set_backend(BK_CPU);
+    return bad;
+}
+NWC_TEST_F(conv_epi_whole, NWC_T_PLAIN);   /* (it sets NWC_GEMM / NWC_ACT itself) */
 /* Winograd F(2,3) (conv_cu.c emit_fwd_wino): the forward conv and data gradient of 3^3 convs against the reference as
    conv_direct, at bf16's tolerance (U and V rounded to bf16), under each of its variants (NWC_DCV, [8] = 2) */
 static int test_conv_wino(void)

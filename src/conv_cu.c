@@ -705,6 +705,8 @@ static void header(sbuf *b, const jprog *p, int ki, int nthr, int minb)
           "#define dc_xget(p) dc_xgetn(p, 1, 0ll, 0ll)\n"
           /* the codecs of mxq.inc as instructions (nwc_enc_e4m3 = cvt.rn.satfinite.e4m3x2.f32, nwc_e2m1 = ... e2m1x2): branch free;
              mxq.inc's software codecs on a GPU without them (e4m3 before sm_89, e2m1 before sm_100a) */
+          /* nwc_mx_ftz as one instruction (a subnormal to its signed zero: x + -0, flushed) */
+          "F float dc_ftz(float x) { float y; asm(\"add.rn.ftz.f32 %%0, %%1, 0f80000000;\" : \"=f\"(y) : \"f\"(x)); return y; }\n"
           "#if __CUDA_ARCH__ >= 890\n"
           "F uint32_t dc_e4m3x2(float lo, float hi) {\n"
           "    uint32_t d;\n"
@@ -998,6 +1000,78 @@ static void cl_load4(sbuf *b, const jprog *p, const kern *k, const dplan *c, int
     for (int i = 0; i < 4; i++)
         if (i == 0 || c->Ci % 4) sb(b, "%*su.%c = ok && ch + %d < %lld ? u.%c : 0.f;\n", ind, "", "xyzw"[i], i, Ci, "xyzw"[i]);
         else sb(b, "%*su.%c = ok ? u.%c : 0.f;\n", ind, "", "xyzw"[i], "xyzw"[i]);
+}
+
+/* what the epilogue can take as known (NWC_EPI_WHOLE=0: nothing, as before): every voxel of a tile inside the output (its extents
+   are multiples of the tile's), every channel of a block below Co */
+static int epi_known(void)
+{
+    const char *e = getenv("NWC_EPI_WHOLE");
+    return !(e && !atoi(e));
+}
+/* "the voxel (oz, oy, ox) is inside the output" with the axes that need no test left out; 1 when none does */
+static const char *vox_in(char *s, size_t n, const dplan *c)
+{
+    const int T[3] = {c->TZ, c->TY, c->TX};
+    int l = 0;
+    s[0] = 0;
+    for (int a = 0; a < 3; a++)
+        if (!epi_known() || c->TX != 8 || c->O[a] % T[a]) l += snprintf(s + l, n - (size_t)l, "%so%c < %lld", l ? " && " : "", "zyx"[a], (long long)c->O[a]);
+    return l ? s : "1";
+}
+static int chan_whole(const dplan *c) { return epi_known() && c->Cop == c->Co && c->Co % c->BM == 0; }
+/* the text of b from at on: "NAME < NUM" for a name starting with co (a channel of the block), its bound met by every one of
+   them (chan_whole), is 1 */
+static void co_known(sbuf *b, size_t at)
+{
+    char *w = b->s + at;
+    for (const char *q = b->s + at; *q;) {
+        const int st = q == b->s || !(q[-1] == '_' || (q[-1] >= '0' && q[-1] <= '9') || ((q[-1] | 32) >= 'a' && (q[-1] | 32) <= 'z'));
+        if (st && q[0] == 'c' && q[1] == 'o') {
+            const char *e = q + 2;
+            while (*e >= '0' && *e <= '9') e++;
+            if (!strncmp(e, " < ", 3) && e[3] >= '0' && e[3] <= '9') {
+                e += 3;
+                while (*e >= '0' && *e <= '9') e++;
+                *w++ = '1', q = e;
+                continue;
+            }
+        }
+        *w++ = *q++;
+    }
+    *w = 0, b->n = (size_t)(w - b->s);
+}
+/* the epilogue text e's loads that depend on the channel alone ("const int tK = v11;" ... "const float tN = bM[tK];", a norm's
+   scale and shift): one load a channel of the thread's, made before its voxels (the names lcN_ih, declared into b), not one a value
+   - the stores between them kept the compiler from sharing them, and each value waited for its own. NUM of them; the text with
+   the names at ih in place of the loads: chan_text */
+static int chan_loads(const char *e, int *tn, int *bm, int cap)
+{
+    int n = 0;
+    for (const char *q = e; (q = strstr(q, "const float t")); q++) {
+        int N, M, K, len = 0;
+        if (sscanf(q, "const float t%d = b%d[t%d];%n", &N, &M, &K, &len) != 3 || !len || n == cap) continue;
+        char d[64];
+        snprintf(d, sizeof d, "const int t%d = v11;", K);
+        if (strstr(e, d)) tn[n] = N, bm[n++] = M;
+    }
+    return n;
+}
+static char *chan_text(const char *e, const int *tn, const int *bm, int n, int i, int h)
+{
+    sbuf o = {0};
+    sb(&o, "%s", "");
+    for (const char *q = e; *q;) {
+        int hit = 0;
+        for (int j = 0; j < n && !hit; j++) {
+            char d[64];
+            const int l = snprintf(d, sizeof d, "const float t%d = b%d[", tn[j], bm[j]);
+            if (strncmp(q, d, (size_t)l)) continue;
+            sb(&o, "const float t%d = lc%d_%d%d;", tn[j], tn[j], i, h), q = strchr(q, ';') + 1, hit = 1;
+        }
+        if (!hit) sb(&o, "%c", *q++);
+    }
+    return o.s;
 }
 
 /* statistic i's summand at the variables set before, the output value ev and the group's shift sc, added to acc */
@@ -1738,6 +1812,24 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
        Needs an even row, no phase. NWC_BF_PAIR=0: not) */
     const char *bpe = getenv("NWC_BF_PAIR");
     const int pair = bf && !cl && !k->dph[0] && F2 % 2 == 0 && !(bpe && !strcmp(bpe, "0"));
+    const int kw = chan_whole(c);
+    char vb[128];
+    const char *const vin = vox_in(vb, sizeof vb, c);
+    const size_t at = b->n;
+    int ltn[8], lbm[8], nl = 0;
+    if (qxe && epi_known()) {
+        char *e = stat_text(k, qxe - 1, 16);
+        nl = chan_loads(e, ltn, lbm, 8);
+        for (int i = 0; nl && i < c->MT; i++)
+            for (int h = 0; h < 2; h++) {
+                sb(b, "    const int64_t co%d%d_ = cw + %d + g;\n", i, h, i * 16 + h * 8);
+                for (int a = 0; a < nl; a++) {
+                    if (kw) sb(b, "    const float lc%d_%d%d = b%d[co%d%d_];\n", ltn[a], i, h, lbm[a], i, h);
+                    else sb(b, "    const float lc%d_%d%d = b%d[co%d%d_ < %lld ? co%d%d_ : %lld];\n", ltn[a], i, h, lbm[a], i, h, Co, i, h, Co - 1);
+                }
+            }
+        free(e);
+    }
     for (int j = 0; j < c->NT; j++)
         for (int x = 0; x < 2; x++) {
             if (pair && !x) {
@@ -1745,7 +1837,7 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
                 for (int i = 0; i < c->MT; i++) sb(b, "        uint32_t pw%d0 = 0u, pw%d1 = 0u;\n", i, i);
             }
             sb(b, "    {\n        const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t + %d;\n", j, x);
-            sb(b, "        const int ok = oz < %lld && oy < %lld && ox < %lld;\n", O0, O1, O2);
+            sb(b, "        const int ok = %s;\n", vin);
             sb(b, "        const int64_t pz = %s, py = %s, px = %s;\n", c3[0], c3[1], c3[2]);
             sb(b, "        const int64_t pos = ((n * %lld + pz) * %lld + py) * %lld + px;\n", F0, F1, F2);
             if (seed) sb(b, "        const uint64_t qi = (uint64_t)(n * %lld * %lld + (pz * %lld + py) * %lld + px);\n", Co, F0 * F1 * F2, F1, F2);
@@ -1763,6 +1855,10 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
                         sb(b, "            const int64_t co%d%d = cw + %d + g;\n", i, h, i * 16 + h * 8);
                         if (qxe) {
                             char *e = stat_text(k, qxe - 1, 16);
+                            if (nl) {
+                                char *l = chan_text(e, ltn, lbm, nl, i, h);
+                                free(e), e = l;
+                            }
                             sb(b, "            float fv%d%d;\n            {\n                const int64_t v11 = co%d%d < %lld ? co%d%d : %lld;\n", i, h, i, h, Co, i, h, Co - 1);
                             sb(b, "                const float ev = d%d_%d_%d;\n%s", i, j, 2 * h + x, e);
                             sb(b, "                fv%d%d = ok && co%d%d < %lld ? t%d : 0.f;\n            }\n            d%d_%d_%d = fv%d%d;\n", i, h, i, h, Co, qxe - 1, i, j,
@@ -1805,10 +1901,11 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
                 sb(b, "            uint32_t am = 0;\n");
                 for (int i = i0; i < i1; i++)
                     for (int h = 0; h < 2; h++)
-                        sb(b, "            fv%d%d = nwc_mx_ftz(fv%d%d); am = (nwc_bits(fv%d%d) & 0x7fffffffu) > am ? nwc_bits(fv%d%d) & 0x7fffffffu : am;\n", i, h, i, h, i, h, i, h);
+                        sb(b, "            fv%d%d = %s(fv%d%d); am = (nwc_bits(fv%d%d) & 0x7fffffffu) > am ? nwc_bits(fv%d%d) & 0x7fffffffu : am;\n", i, h, epi_known() ? "dc_ftz" : "nwc_mx_ftz", i, h, i, h, i, h);
                 for (int m = 4; m < 32; m <<= 1) sb(b, "            { const uint32_t a = __shfl_xor_sync(0xffffffffu, am, %d); am = a > am ? a : am; }\n", m);
                 sb(b, "            const int qe = nwc_mx_e(am, %d);\n", f4);
                 sb(b, "            const float qm = nwc_float((uint32_t)(127 - qe) << 23), qs = nwc_float((uint32_t)(127 + qe) << 23);\n");
+                const int cwk = kw && cl == Co;   /* (every block's first channel below cl) */
                 for (int i = i0; i < i1; i++)
                     for (int h = 0; h < 2; h++) {
                         if (seed) sb(b, "            const float g%d%d = nwc_q_%s(fv%d%d * qm, nwc_sr_u(%s, qi + (uint64_t)co%d%d * %lldull), 1);\n", i, h, qf, i, h, nwc_srseed(seed), i, h, F0 * F1 * F2);
@@ -1829,13 +1926,14 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
                             if (Cop < cl) sb(b, "            if (ok && cw + %d == %lld && co%d%d + 16 < %lld) b%d[pos * %lld + co%d%d + 16] = 0;\n", i * 16 + 16, Cop, i, h, cl, o, cl, i, h);
                         }
                     }
-                sb(b, "            if (ok && g == 0 && cw + %d < %lld) b%d[%lldll + pos * %lld + (cw + %d) / %lld] = (uint8_t)(qe + 127);\n", i0 * 16, cl, o, so, cl / bw, i0 * 16, bw);
+                sb(b, "            if (ok && g == 0 && (%d || cw + %d < %lld)) b%d[%lldll + pos * %lld + (cw + %d) / %lld] = (uint8_t)(qe + 127);\n", cwk, i0 * 16, cl, o, so, cl / bw, i0 * 16, bw);
                 sb(b, "        }\n");
                 i0 = i1;
             }
             sb(b, "    }\n");
             if (pair && x) sb(b, "    }\n");
         }
+    if (kw) co_known(b, at);
     sb(b, "    }\n");
 }
 /* kern qx onto an MX format (a data gradient's fused reader, lower.c dg_epi): the sums go through shared memory a 32-channel
@@ -1973,11 +2071,13 @@ static void fwd_vstats(sbuf *b, const jprog *p, const kern *k, const dplan *c)
         xt[a] = stat_text(k, k->xr[a], 24);
     }
     const int64_t O0 = c->O[0], O1 = c->O[1], O2 = c->O[2];
+    char vb[128];
+    const char *const vin = vox_in(vb, sizeof vb, c);
+    const size_t at = b->n;
     for (int j = 0; j < c->NT; j++)
         for (int x = 0; x < 2; x++) {
             sb(b, "    {\n        const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t + %d;\n", j, x);
-            sb(b, "        const int in = oz < %lld && oy < %lld && ox < %lld;\n        const int64_t v10 = n, v12 = oz, v13 = oy, v14 = ox;\n", (long long)O0,
-               (long long)O1, (long long)O2);
+            sb(b, "        const int in = %s;\n        const int64_t v10 = n, v12 = oz, v13 = oy, v14 = ox;\n", vin);
             for (int pass = 0; pass < 2; pass++)
                 for (int a = 0; a < k->nxo; a++) {
                     if ((k->vsk[a] >= 0) != pass) continue;
@@ -2006,6 +2106,7 @@ static void fwd_vstats(sbuf *b, const jprog *p, const kern *k, const dplan *c)
             (void)cl;
             sb(b, "    }\n");
         }
+    if (chan_whole(c)) co_known(b, at);
     for (int a = 0; a < k->nxo; a++) free(xt[a]);
     free(ot);
 }
@@ -2089,6 +2190,8 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c,
        as the output's store) */
     if (k->q2) fwd_store_q(b, p, k, c, k->q2 - 1, (int)p->slot[k->q2 - 1].dt, k->qo && k->qx ? k->q2x + 1 : k->qx, k->qo && k->qx ? 1 : !k->qx);
     if (k->nst && !qx_tiled(p, k)) {
+        char vb[128];
+        const char *const vin = vox_in(vb, sizeof vb, c);
         st_bf = st_lane_f() && st_blkf(k) && c->BM <= c->nthr;
         stats_init(b, k, c);
         for (int i = 0; i < c->MT; i++)
@@ -2096,11 +2199,12 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c,
                 sb(b, "    {\n        const int64_t co = cb * %d + (wm * %d + %d) * 16 + g + %d;\n", c->BM, c->MT, i, h * 8);
                 sb(b, "        float s0 = 0.f, s1 = 0.f, s2 = 0.f;\n");
                 shift_decl(b, k, 8);
-                sb(b, "        if (co < %lld) {\n            const int64_t v11 = co;\n", (long long)c->Co);
+                if (chan_whole(c)) sb(b, "        {\n            const int64_t v11 = co;\n");
+                else sb(b, "        if (co < %lld) {\n            const int64_t v11 = co;\n", (long long)c->Co);
                 for (int j = 0; j < c->NT; j++)
                     for (int x = 0; x < 2; x++) {
                         sb(b, "            {\n                const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + 2 * t + %d;\n", j, x);
-                        sb(b, "                if (oz < %lld && oy < %lld && ox < %lld) {\n", (long long)c->O[0], (long long)c->O[1], (long long)c->O[2]);
+                        sb(b, "                if (%s) {\n", vin);
                         sb(b, "                    const int64_t v12 = oz, v13 = oy, v14 = ox;\n                    const float ev = d%d_%d_%d;\n", i, j, 2 * h + x);
                         shift_get(b, k, c, 20);
                         for (int st = 0; st < k->nst; st++) stat_add(b, k, st, st == 0 ? "s0" : st == 1 ? "s1" : "s2", 20);
