@@ -35,10 +35,11 @@
 #include "nt_ink.h"
 
 enum { ND = 17, NC = ND + 3, MAXB = 256, MAGIC = 0x46524331 };
-typedef struct { int32_t magic, D, H, W, tile, r[11]; } hdr;
+typedef struct { int32_t magic, D, H, W, tile, labels, r[10]; } hdr;
 typedef struct {
     char name[256];
-    int rev, val, D, tile;   /* tile: a bank of found sheets, tiles of this side one above another; its second map is the tiles' mask */
+    int rev, val, D, tile, labels;   /* labels: a flat bank whose first map is ink labels (0 unknown), its second the surface's mask; no ink in the other order */
+    /* tile: a bank of found sheets, tiles of this side one above another; its second map is the tiles' mask */
     double w;
     int64_t H, W, nink, nsurf;
     const uint8_t *v, *map[2];   /* [H][W][D]; the maps: 0 forward, 1 reverse */
@@ -141,9 +142,9 @@ static void banks(const char *list)
         const hdr *h = (const hdr *)p;
         if (p == MAP_FAILED || h->magic != MAGIC || h->D < NC || st.st_size != (int64_t)sizeof *h + (int64_t)(h->D + 2) * h->H * h->W) die("not a bank: ", path);
         const int64_t P = (int64_t)h->H * h->W;
-        b->D = h->D, b->H = h->H, b->W = h->W, b->v = p + sizeof *h, b->map[0] = b->v + h->D * P, b->map[1] = b->map[0] + P, b->tile = h->tile;
+        b->D = h->D, b->H = h->H, b->W = h->W, b->v = p + sizeof *h, b->map[0] = b->v + h->D * P, b->map[1] = b->map[0] + P, b->tile = h->tile, b->labels = h->labels;
         if (b->tile && (h->H % h->tile || h->W != h->tile || !b->rev)) die("a bank of found sheets: tiles one above another, order r: ", path);
-        const uint8_t *m = b->map[b->tile ? 0 : b->rev];
+        const uint8_t *m = b->map[b->tile || b->labels ? 0 : b->rev];
         for (int pass = 0; pass < 2; pass++) {   /* every 8th pixel both ways */
             b->nink = b->nsurf = 0;
             for (int64_t y = 0; y < b->H; y += 8)
@@ -265,7 +266,7 @@ static int piece(ink_model *m, const bank *b, rng *r, const aug *a, int other, s
     if (a->fixturn < 0) field(r, T, 72, s->wy), field(r, T, 72, s->wx);
     else memset(s->wy, 0, sizeof(float) * (size_t)(T * T)), memset(s->wx, 0, sizeof(float) * (size_t)(T * T));
     int64_t nm = 0;
-    const uint8_t *map = b->map[b->tile ? 0 : ord], *msk = b->tile ? b->map[1] : map;
+    const uint8_t *map = b->map[b->tile || b->labels ? 0 : ord], *msk = b->tile || b->labels ? b->map[1] : map;
     const int z0 = b->D / 2 - NC / 2;
     for (int i = 0; i < T; i++)
         for (int j = 0; j < T; j++) {
@@ -282,6 +283,7 @@ static int piece(ink_model *m, const bank *b, rng *r, const aug *a, int other, s
             if (!k0[0] || !k0[1] || !k1[0] || !k1[1]) continue;
             const int known = p0[0] && p0[1] && p1[0] && p1[1];
             y[q] = !known ? -1 : (((float)p0[0] * (1 - gx) + (float)p0[1] * gx) * (1 - gy) + ((float)p1[0] * (1 - gx) + (float)p1[1] * gx) * gy - 1) / 254;
+            if (b->labels && known && ord != b->rev) y[q] = 0;
             float wy[4], wx[4], wz[4], col[NC] = {0};
             cubic(gy, wy), cubic(gx, wx);
             double dz = b->tile ? 0 : d0 + dy * v + dx * u + a->warp * s->d[q];
