@@ -17,6 +17,9 @@
        --tta N             test-time augmentation: the pipeline on N of the 8 in-plane dihedral transforms of the volume
                            (identity, flip x, flip y, rotate 180, transpose, rotate 90, rotate 270, anti-transpose; N = 1, 2,
                            4 or 8 takes the first N), each map transformed back; the maps the mean of the N, valid the union
+       --crop C            one-crop test: the net sees one C x C crop of the volume at a time, centred in its tile, nothing else;
+       --cstride S         crops every S px (default C / 2), blended with a Hann window over the crop
+       --cfill z|m         the tile outside the crop: 0 (as past a volume's edge), or the crop mirrored about its edges
      build/examples/inksdk train PROFILE [--models DIR | --ckpt PATH] (--vol F D H W | --zarr ..) --labels F [options]
        the checkpoint config's training recipe (families with one: ink9um), forward-direction tiles of the volume at random
        positions (seed 1), prepared as the pipeline prepares them:
@@ -94,6 +97,52 @@ static int64_t infer_tta(ink_model *m, const uint8_t *vol, int64_t D, int64_t H,
     free(tv), free(tval), free(tf), free(tr);
     return tiles;
 }
+/* The map when every crop of C x C px is inferred alone: the tile holds the crop in its middle and zeros or the crop's own
+   mirror image around it, so no value from outside the crop reaches the net or its normalisation. Returns the crops run. */
+static int64_t infer_crops(ink_model *m, const ink_profile *p, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t C,
+                           int64_t S, int mirror, float *out)
+{
+    const int64_t T = p->tile, tv = (int64_t)p->depth * T * T, P = H * W, B = ink_model_batch(m), o0 = (T - C) / 2;
+    uint8_t *t = malloc((size_t)(D * T * T));
+    float *x = malloc(sizeof(float) * (size_t)(B * tv)), *y = malloc(sizeof(float) * (size_t)(B * T * T)), *w = calloc((size_t)P, sizeof(float));
+    int64_t *cy = malloc(sizeof(int64_t) * (size_t)B), *cx = malloc(sizeof(int64_t) * (size_t)B), k = 0, n = 0;
+    memset(out, 0, sizeof(float) * (size_t)P);
+    const int64_t ny = H <= C ? 1 : (H - C + S - 1) / S + 1, nx = W <= C ? 1 : (W - C + S - 1) / S + 1;
+    for (int64_t q = 0; q <= ny * nx; q++) {
+        if (q < ny * nx) {
+            int64_t y0 = q / nx * S, x0 = q % nx * S;
+            if (y0 > H - C) y0 = H > C ? H - C : 0;
+            if (x0 > W - C) x0 = W > C ? W - C : 0;
+            for (int64_t i = 0; i < T; i++)
+                for (int64_t j = 0; j < T; j++) {
+                    int64_t a = i - o0, b = j - o0;
+                    int in = a >= 0 && a < C && b >= 0 && b < C;
+                    if (!in && mirror) {
+                        a = a < 0 ? -a : a >= C ? 2 * (C - 1) - a : a, b = b < 0 ? -b : b >= C ? 2 * (C - 1) - b : b;
+                        in = a >= 0 && a < C && b >= 0 && b < C;
+                    }
+                    a += y0, b += x0;
+                    for (int64_t z = 0; z < D; z++) t[(z * T + i) * T + j] = in && a < H && b < W ? vol[(z * H + a) * W + b] : 0;
+                }
+            if (ink_prepare_tile(m, t, D, T, T, dir, 0, 0, x + k * tv) != 1) continue;   /* empty */
+            cy[k] = y0, cx[k] = x0, k++;
+        }
+        if (k < B && (q < ny * nx || !k)) continue;
+        ink_run_tiles(m, x, k, y);
+        for (int64_t c = 0; c < k; c++)
+            for (int64_t i = 0; i < C && cy[c] + i < H; i++)
+                for (int64_t j = 0; j < C && cx[c] + j < W; j++) {
+                    const double hy = 0.5 - 0.5 * cos(2 * M_PI * ((double)i + 0.5) / (double)C), hx = 0.5 - 0.5 * cos(2 * M_PI * ((double)j + 0.5) / (double)C);
+                    const float g = (float)fmax(hy * hx, 1e-3);
+                    const int64_t o = (cy[c] + i) * W + cx[c] + j;
+                    out[o] += g * y[(c * T + o0 + i) * T + o0 + j], w[o] += g;
+                }
+        n += k, k = 0;
+    }
+    for (int64_t i = 0; i < P; i++) out[i] = w[i] > 0 ? out[i] / w[i] : 0;
+    free(t), free(x), free(y), free(w), free(cy), free(cx);
+    return n;
+}
 static void writef(const char *dir, const char *name, const void *p, size_t n)
 {
     char path[1024];
@@ -138,7 +187,8 @@ int main(int argc, char **argv)
     if (!p) { fprintf(stderr, "inksdk: unknown profile %s (inksdk list)\n", argv[2]); return 2; }
     const char *models = nullptr, *ckpt = nullptr, *volf = nullptr, *zarr = nullptr, *out = nullptr, *ref = nullptr, *tiles = nullptr;
     int64_t D = 0, H = 0, W = 0, box[6] = {0};
-    int dir = p->direction, batch = 0, bench = 0, steps = 100, warmup = -1, tta = 1;
+    int dir = p->direction, batch = 0, bench = 0, steps = 100, warmup = -1, tta = 1, mirror = 0;
+    int64_t crop = 0, cstride = 0;
     const char *labf = nullptr, *maskf = nullptr, *save = nullptr;
     double lr = 0;
     for (int i = 3; i < argc; i++) {
@@ -158,6 +208,9 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--float")) ink_set_float_maps(1);
         else if (!strcmp(argv[i], "--tta") && i + 1 < argc) tta = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--crop") && i + 1 < argc) crop = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--cstride") && i + 1 < argc) cstride = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--cfill") && i + 1 < argc) mirror = argv[++i][0] == 'm';
         else if (!strcmp(argv[i], "--labels") && i + 1 < argc) labf = argv[++i];
         else if (!strcmp(argv[i], "--mask") && i + 1 < argc) maskf = argv[++i];
         else if (!strcmp(argv[i], "--steps") && i + 1 < argc) steps = atoi(argv[++i]);
@@ -250,6 +303,20 @@ int main(int argc, char **argv)
     }
     float *fwd = calloc((size_t)(H * W), sizeof(float)), *rev = calloc((size_t)(H * W), sizeof(float));
     uint8_t *valid = calloc((size_t)(H * W), 1);
+    if (crop) {
+        if (crop > p->tile) { fprintf(stderr, "inksdk: --crop %lld over the tile (%d)\n", (long long)crop, p->tile); return 2; }
+        if (cstride <= 0) cstride = crop / 2;
+        const double tc = ink_now();
+        int64_t n = 0;
+        for (int d = 1; d <= 2; d++)
+            if (dir & d) n += infer_crops(m, p, vol, D, H, W, d, crop, cstride, mirror, d == 1 ? fwd : rev);
+        printf("inksdk: %lld crops of %lld px, every %lld, fill %s: %.2f s\n", (long long)n, (long long)crop, (long long)cstride,
+               mirror ? "mirror" : "0", ink_now() - tc);
+        if (out && dir & 1) writef(out, "forward.f32", fwd, sizeof(float) * (size_t)(H * W));
+        if (out && dir & 2) writef(out, "reverse.f32", rev, sizeof(float) * (size_t)(H * W));
+        ink_model_free(m);
+        return n > 0 ? 0 : 1;
+    }
     if (tta != 1 && tta != 2 && tta != 4 && tta != 8) { fprintf(stderr, "inksdk: --tta 1, 2, 4 or 8\n"); return 2; }
     const double tt0 = ink_now();
     int64_t n = infer_tta(m, vol, D, H, W, dir, fwd, rev, valid, tta);
