@@ -3258,9 +3258,9 @@ static const char cpu_gemm_prelude[] =
     "    _mm256_storeu_ps(c + 3 * ldc, c30); _mm256_storeu_ps(c + 3 * ldc + 8, c31);\n"
     "    _mm256_storeu_ps(c + 4 * ldc, c40); _mm256_storeu_ps(c + 4 * ldc + 8, c41);\n"
     "}\n"
-    "static inline void nwc_addf(float *p, float v) {\n"
-    "    uint32_t o = __atomic_load_n((uint32_t *)p, __ATOMIC_RELAXED), n;\n"
-    "    do { n = nwc_bits(nwc_float(o) + v); } while (!__atomic_compare_exchange_n((uint32_t *)p, &o, n, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));\n"
+    "extern int sched_yield(void);\n"
+    "static inline void nwc_turn(int *t, int me) {\n"   /* (until the splits before this one have stored) */
+    "    for (int n = 0; __atomic_load_n(t, __ATOMIC_ACQUIRE) != me; n++) if (n >= 256) sched_yield();\n"
     "}\n";
 
 /* CPU operand packing: the nodes of an operand's expression split by what they depend on, the row variable r and k (v3):
@@ -3342,6 +3342,7 @@ static void emit_c_gemm(sbuf *b, const jprog *p, int ki)
     const long long asz = acache ? nkb * G_MC * G_KC : G_MC * G_KC;
     cpack ca, cbp;
     cp_init(&ca, k, k->ga, 1), cp_init(&cbp, k, k->gbx, 2);
+    if (KS > 1) sb(b, "static int turn%d[%lld];\n", ki, (long long)k->gb * nmt * nnt);   /* (a tile's split to store next) */
     sb(b, "static void k%d(void *const *B, int64_t lo, int64_t hi) {\n", ki);
     for (int i = 0; i < ns; i++) sb(b, "    %s *const b%d = (%s *)B[%d];\n", ctype(p->slot[sl[i]].dt), sl[i], ctype(p->slot[sl[i]].dt), sl[i]);
     sb(b, "    float *const ws = malloc(sizeof(float) * (%dll + %lldll + %dll));\n", G_KC * NB, asz, G_MC * NB);
@@ -3399,13 +3400,17 @@ static void emit_c_gemm(sbuf *b, const jprog *p, int ki)
     sb(b, "                for (int i0 = 0; i0 < mc; i0 += 5) nwc_ukr(kc, ap + (i0 / 5) * %d, bp + jp * %d, cb + i0 * %d + jp * 16, %d);\n", G_KC * G_MR,
        G_KC * 16, NB, NB);
     sb(b, "        }\n");
-    /* store (split-K: added atomically into the output the runtime zeroed) */
+    /* store (split-K: added into the output the runtime zeroed, a tile's splits in order, so a sum does not depend on which
+       thread finished first; the earlier splits' tasks were taken before this one, so the wait ends) */
+    if (KS > 1) sb(b, "        const int64_t tile = t3 * %lldll + nt;\n        nwc_turn(&turn%d[tile], (int)ks);\n", nnt, ki);
     sb(b, "        for (int i = 0; i < mc; i++) {\n            const int64_t v1 = m0 + i;\n");
     sb(b, "            for (int j = 0; j < nc; j++) {\n                const int64_t v2 = n0 + j;\n");
     emit_sub(b, k, k->gout, 16);
-    if (KS > 1) sb(b, "                nwc_addf(&b%d[t%d], cb[i * %d + j]);\n", k->out, k->gout, NB);
+    if (KS > 1) sb(b, "                b%d[t%d] += cb[i * %d + j];\n", k->out, k->gout, NB);
     else sb(b, "                b%d[t%d] = cb[i * %d + j];\n", k->out, k->gout, NB);
-    sb(b, "            }\n        }\n    }\n    free(ws);\n}\n");
+    sb(b, "            }\n        }\n");
+    if (KS > 1) sb(b, "        __atomic_store_n(&turn%d[tile], ks == %d ? 0 : (int)ks + 1, __ATOMIC_RELEASE);\n", ki, KS - 1);   /* (the last: ready for the next run) */
+    sb(b, "    }\n    free(ws);\n}\n");
     cp_free(&ca), cp_free(&cbp);
 }
 
