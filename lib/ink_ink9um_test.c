@@ -58,3 +58,35 @@ static int test_ink_ink9um_train(void)
     return worst > 5e-5;
 }
 NWC_TEST_F(ink_ink9um_train, NWC_T_PLAIN);   /* (parity with PyTorch f32 to ~1e-5: run in f32 under every mode) */
+
+/* ink_distill_step: its first loss against the same formula on the net's own probabilities, and the loss falling after it */
+static int test_ink_distill(void)
+{
+    if (ink_test_lossy_act()) return NWC_SKIP;
+    ink_profile p = *ink_profile_find(ID);
+    p.arch = ARCH;
+    ink_model *m = ink_model_open(&p, nullptr, 2);
+    if (!m) return 1;
+    ink_model_synth(m);
+    const int64_t T = 128, n = 2 * 17 * T * T, no = 2 * T * T;
+    float *x = malloc(sizeof(float) * (size_t)n), *y = malloc(sizeof(float) * (size_t)no), *w = malloc(sizeof(float) * (size_t)no), *o = malloc(sizeof(float) * (size_t)no);
+    for (int64_t i = 0; i < n; i++) x[i] = (float)ink_synth("x", i);
+    for (int64_t i = 0; i < no; i++) y[i] = i / 16 % 2 ? 0.75f : 0.25f, w[i] = ink_synth("w", i) > 0.3 ? (float)ink_synth("v", i) : 0;
+    ink_run_tiles(m, x, 2, o);
+    double b = 0, sw = 0, py = 0, pp = 0, yy = 0;
+    for (int64_t i = 0; i < no; i++) {
+        const double q = o[i], t = y[i], v = w[i];
+        b -= v * (t * log(q) + (1 - t) * log(1 - q)), sw += v, py += v * q * t, pp += v * q * q, yy += v * t * t;
+    }
+    const double want = b / sw + 0.5 * (1 - (2 * py + 1) / (pp + yy + 1));
+    double first = 0, last = 0;
+    for (int s = 0; s < 12; s++) {
+        last = ink_distill_step(m, x, y, w, 1e-3, 1e-4);
+        if (!s) first = last;
+    }
+    printf("  loss %.6f (host %.6f), after 11 steps %.6f\n", first, want, last);
+    ink_model_free(m);
+    free(x), free(y), free(w), free(o);
+    return !(fabs(first - want) < 1e-4 && last < first - 1e-3);
+}
+NWC_TEST_F(ink_distill, NWC_T_PLAIN);
