@@ -498,3 +498,38 @@ static int test_tok_sites(void)
     return !(k1 >= k0 && d > 0 && d < 0.08 * a);   /* (the sites' stores a kernel of their own, or under NWC_GRAPHOPT=1 their producers': as many) */
 }
 NWC_TEST_F(tok_sites, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_PREC itself) */
+/* the emulated 4-bit GEMM sites (prec.c emu_gemm: m mx4, v nvfp4, rounded in a graph pass before a bf16 GEMM; NWC_EMU_HAD the
+   Walsh-Hadamard rotation along K, NWC_EMU_SR stochastic rounding of a gradient operand): a GEMM A [96][128] x B [128][64] with
+   outliers against its f32 product. e2m1's relative error a value is up to 2^-2: the product's relative (Frobenius) error lands
+   within [0.01, 0.35] (mx4 0.24 here: a 32 with an outlier crushes the rest); nvfp4's finer scales below mx4's; the rotation keeps the product (an error of the same order, not of a
+   wrong transform: an operand rotated on one side only is ~1.4); had "16": the 16-point rotation (NWC_EMU_HADN), "w2d": nvfp4's
+   16 x 16 weight tiles (NWC_EMU_W2D: B, a forward's weight, scaled a tile, its error of the same order) */
+static double emu_err(const char *c, const char *had)
+{
+    enum { M = 96, K = 128, N = 64 };
+    static float o[M * N], r[M * N];
+    setenv("NWC_GEMM_SITES", "1", 1), setenv("NWC_PREC_FORCE", c, 1);
+    if (had && !strcmp(had, "w2d")) setenv("NWC_EMU_W2D", "1", 1);
+    else if (had) setenv("NWC_EMU_HAD", "1", 1), setenv("NWC_EMU_HADN", had, 1);
+    nt_step_begin();
+    nt A = nt_mul(nt_adds(nt_rand(2, (int64_t[]){M, K}, 11), -0.5), nt_adds(nt_muls(nt_lt(nt_const(0.97), nt_rand(2, (int64_t[]){M, K}, 12)), 30), 1));
+    nt B = nt_adds(nt_rand(2, (int64_t[]){K, N}, 13), -0.5);
+    nt_out(nt_matmul(A, B), o), nt_out(nt_matmul_f32(A, B), r);
+    nt_step_end();
+    unsetenv("NWC_GEMM_SITES"), unsetenv("NWC_PREC_FORCE"), unsetenv("NWC_EMU_HAD"), unsetenv("NWC_EMU_HADN"), unsetenv("NWC_EMU_W2D");
+    nt_free_all();
+    double e = 0, s = 0;
+    for (int i = 0; i < M * N; i++) e += (double)(o[i] - r[i]) * (o[i] - r[i]), s += (double)r[i] * r[i];
+    return sqrt(e / s);
+}
+static int test_prec_emu4(void)
+{
+    const double eb = emu_err("b", nullptr), em = emu_err("m", nullptr), ev = emu_err("v", nullptr), eh = emu_err("m", "32"), evh = emu_err("v", "32");
+    const double e16 = emu_err("v", "16"), ew = emu_err("v", "w2d");
+    const int bad = !(eb < 0.01) || !(em > 0.01 && em < 0.35) || !(ev > 0.005 && ev < em) || !(eh > 0.005 && eh < 0.35) || !(evh > 0.002 && evh < 0.25) ||
+                    !(e16 > 0.002 && e16 < 0.25) || !(ew > 0.002 && ew < 0.25);
+    printf("  relative error of the product: bf16 %.4f, mx4 %.4f, nvfp4 %.4f, mx4 rotated %.4f, nvfp4 rotated %.4f (16-point %.4f), nvfp4 2D weight tiles %.4f%s\n",
+           eb, em, ev, eh, evh, e16, ew, bad ? " FAIL" : "");
+    return bad;
+}
+NWC_TEST_F(prec_emu4, NWC_T_QUICK | NWC_T_PLAIN);

@@ -270,6 +270,88 @@ static int qa_fmt(const nt_node *t, char c)
     if (a->op == OP_QUANT || a->op == OP_PERMUTE) return 0;   /* (a stored tensor, a transposed view: as it is) */
     return c == '8' || c == 'x' || c == 'f' ? NT_FMT_MX8 : c == '4' ? NT_FMT_MX4 : 0;
 }
+/* Emulated 4-bit GEMM operands (site chars m, v: a graph pass rounds both operands, the GEMM then runs bf16; for the 4-bit training
+   recipe's accept, not speed): m mx4 (e2m1, a ue8m0 scale 2^ceil(log2(amax / 6)) a 32 along K: the native '4's rule, mxq.inc nwc_mx_e, no value clipped), v nvfp4 (e2m1,
+   an e4m3 scale amax / 6 a 16 along K under a per-tensor f32 scale amax / (6 448)). NWC_EMU_SR=1: the gradient operand (a data
+   gradient's A, a weight gradient's B: dY) rounded stochastically, u uniform from the index and the value's own bits (so it moves
+   step to step). NWC_EMU_HAD=1 (every GEMM) / bwd (the gradients' GEMMs): both operands rotated along K by D H32 / sqrt(32) (Walsh-
+   Hadamard, D random signs a site) before rounding: the product is unchanged, a block's outliers spread over its 32 values;
+   wgrad: the weight gradients' GEMMs only (the NVFP4 training recipe's RHT). NWC_EMU_HADN=16: a 16-point transform (default 32).
+   NWC_EMU_W2D=1 (v): the weight operand (a forward's and a data gradient's B) with one scale a 16 x 16 tile, so the forward and the
+   backward round W the same way (the recipe's 2D weight scaling; else a 16 along K, different blocks for W and W^T). */
+static nt emu_e2m1(nt y, int sr, uint64_t seed)
+{
+    nt ay = nt_abs(y);
+    nt st = nt_where(nt_lt(ay, nt_const(2)), nt_const(0.5), nt_where(nt_lt(ay, nt_const(4)), nt_const(1), nt_const(2)));
+    nt u = nt_const(0.5);
+    if (sr) {
+        nt r = nt_rand(y->rank, y->shape, seed), d = nt_muls(ay, 4093.171);
+        u = nt_add(r, nt_sub(d, nt_floor(d)));
+        u = nt_sub(u, nt_floor(u));
+    }
+    nt q = nt_min(nt_const(6), nt_mul(st, nt_floor(nt_add(nt_div(ay, st), u))));
+    return nt_where(nt_lt(y, nt_const(0)), nt_neg(q), q);
+}
+static nt emu_had(uint64_t seed, int n)   /* D Hn / sqrt(n), [n][n] (n 16 or 32) */
+{
+    nt i = nt_reshape(nt_cast(nt_arange(n), NT_F32), 2, (int64_t[]){n, 1}), j = nt_reshape(i, 2, (int64_t[]){1, n}), h = nt_const(1);
+    for (int b = 0; (1 << b) < n; b++) {
+        nt bi = nt_sub(nt_floor(nt_muls(i, 1.0 / (1 << b))), nt_muls(nt_floor(nt_muls(i, 1.0 / (2 << b))), 2));
+        nt bj = nt_sub(nt_floor(nt_muls(j, 1.0 / (1 << b))), nt_muls(nt_floor(nt_muls(j, 1.0 / (2 << b))), 2));
+        h = nt_mul(h, nt_adds(nt_muls(nt_mul(bi, bj), -2), 1));
+    }
+    nt d = nt_where(nt_lt(nt_rand(2, (int64_t[]){n, 1}, seed), nt_const(0.5)), nt_const(-1), nt_const(1));
+    return nt_muls(nt_mul(d, h), 1 / sqrt((double)n));
+}
+static nt emu_q(nt x, int nv, int sr, int had, uint64_t seed)   /* x [..., K] (K % 32 == 0), rounded along K */
+{
+    const int R = x->rank;
+    const int64_t K = x->shape[R - 1], B = nv ? 16 : 32;
+    int64_t sh[NT_MAXDIM + 1];
+    for (int i = 0; i < R - 1; i++) sh[i] = x->shape[i];
+    if (had) {
+        sh[R - 1] = K / had, sh[R] = had;
+        x = nt_reshape(nt_matmul_f32(nt_reshape(x, R + 1, sh), emu_had(nwc_hash(seed, 0x4ad), had)), R, x->shape);
+    }
+    sh[R - 1] = K / B, sh[R] = B;
+    nt xb = nt_reshape(x, R + 1, sh), a = nt_amax(nt_abs(xb), 1u << R, 1), s;
+    if (nv) {
+        nt g = nt_muls(nt_amax(nt_abs(x), (1u << R) - 1, 1), 1 / (6.0 * 448));
+        g = nt_where(nt_lt(nt_const(0), g), g, nt_const(1));
+        s = nt_mul(nt_quant(nt_div(nt_muls(a, 1 / 6.0), g), NT_FMT_E4M3), g);
+    } else
+        s = nt_exp(nt_muls(nt_neg(nt_floor(nt_adds(nt_muls(nt_log(nt_max(nt_muls(a, 1 / 6.0), nt_const(1e-38))), -1 / log(2.0)), 1e-6))), log(2.0)));
+    s = nt_where(nt_lt(nt_const(0), s), s, nt_const(1));
+    return nt_reshape(nt_mul(emu_e2m1(nt_div(xb, s), sr, seed), s), R, x->shape);
+}
+static nt emu_q2d(nt x)   /* nvfp4 with a scale a 16 x 16 tile of the last two dims (x [..., N, K], N, K % 16 == 0) */
+{
+    const int R = x->rank;
+    int64_t sh[NT_MAXDIM + 2];
+    for (int i = 0; i < R - 2; i++) sh[i] = x->shape[i];
+    sh[R - 2] = x->shape[R - 2] / 16, sh[R - 1] = 16, sh[R] = x->shape[R - 1] / 16, sh[R + 1] = 16;
+    nt xb = nt_reshape(x, R + 2, sh), a = nt_amax(nt_amax(nt_abs(xb), 1u << (R + 1), 1), 1u << (R - 1), 1);
+    nt g = nt_muls(nt_amax(nt_abs(x), (1u << R) - 1, 1), 1 / (6.0 * 448));
+    g = nt_where(nt_lt(nt_const(0), g), g, nt_const(1));
+    nt s = nt_mul(nt_quant(nt_div(nt_muls(a, 1 / 6.0), g), NT_FMT_E4M3), g);
+    s = nt_where(nt_lt(nt_const(0), s), s, nt_const(1));
+    return nt_reshape(nt_mul(emu_e2m1(nt_div(xb, s), 0, 0), s), R, x->shape);
+}
+static void emu_gemm(nt_node *t, char c, ulog *u)
+{
+    nt_node *A = t->in[0], *B = t->in[1];
+    const int ra = A->rank, rb = B->rank;
+    if (ra < 2 || rb < 2 || A->shape[ra - 1] % 32) return;
+    int64_t par;
+    const int ro = nwc_mm_role(t->a[4], &par), nv = c == 'v';
+    const char *hs = getenv("NWC_EMU_HAD"), *ss = getenv("NWC_EMU_SR"), *hn = getenv("NWC_EMU_HADN"), *w2 = getenv("NWC_EMU_W2D");
+    const int on = hs && (!strcmp(hs, "1") || (!strcmp(hs, "bwd") && ro) || (!strcmp(hs, "wgrad") && ro == 2)), sr = ss && !strcmp(ss, "1");
+    const int had = on ? (hn && atoi(hn) == 16 ? 16 : 32) : 0;
+    const int w2d = nv && w2 && !strcmp(w2, "1") && ro != 2 && !had && B->shape[rb - 1] % 16 == 0 && B->shape[rb - 2] % 16 == 0;
+    const uint64_t seed = nwc_hash(0x5e3b07ull, (uint64_t)t->a[4]);
+    setp(u, &t->in[0], emu_q(A, nv, sr && ro == 1, had, seed));
+    setp(u, &t->in[1], w2d ? emu_q2d(B) : nt_transpose(emu_q(nt_transpose(B, rb - 2, rb - 1), nv, sr && ro == 2, had, seed), rb - 2, rb - 1));
+}
 static nt_node *through(nt_node *t, const char *as)
 {
     while (dropped(t, as)) t = t->in[0];
@@ -299,6 +381,8 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
 {
     size_t n, nn, nas = strlen(as);
     nt_node *const *v = nwc_step_nodes(&n);
+    nt_node **em = nullptr;
+    int nem = 0, cem = 0;
     for (size_t i = 0; i < n; i++) {
         nt_node *t = (v = nwc_step_nodes(&nn))[i];   /* (re-read: nodes made here may move the list) */
         for (int k = 0; k < t->nin; k++)
@@ -313,6 +397,10 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
                by the site, the same every step */
             const int sr4 = getenv("NWC_SR4") && !strcmp(getenv("NWC_SR4"), "1");
             if (sr4 && f == NT_FMT_MX4 && !t->a[2] && t->a[1] && t->a[3] != 2) seti(u, &t->a[2], (int64_t)(nwc_hash(0x5eed4f4ull, (uint64_t)t->a[4]) | 1));
+        } else if (t->op == OP_MATMUL && (c == 'm' || c == 'v')) {   /* (emulated 4-bit: the operands rounded once the walk is done) */
+            seti(u, &t->a[5], NWC_W_BF16), seti(u, &t->a[1], 0), seti(u, &t->a[6], 0);
+            if (nem == cem) em = realloc(em, (size_t)(cem = cem ? 2 * cem : 64) * sizeof *em);
+            em[nem++] = t;
         } else if (t->op == OP_MATMUL) {   /* the block-scaled GEMM: 8 e4m3, 4 e2m1, else bf16 (lower.c gmx); a[6] its SR seed */
             const char *sr = getenv("NWC_ACT_SR");
             const int gr = mm_grids(c);   /* (a mixed choice: A's and B's grids, a[1]; e4m3 codes, the e4m3 mma) */
@@ -366,6 +454,8 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
             }
         }
     }
+    for (int i = 0; i < nem; i++) emu_gemm(em[i], as[em[i]->a[4] - 1], u);   /* (new nodes: after the walk over the step's nodes) */
+    free(em);
     for (int r = 0; r < nr; r++)
         if (dropped(roots[r], as)) setp(u, &roots[r], through(roots[r], as));
     /* one tensor stored twice in one format - a site each conv reading it (graph.c nt_conv): full WSM's 192^3 decoder concat,
@@ -1194,7 +1284,7 @@ static char *tab_line(const char *l, uint64_t sig, uint64_t ssig, int ns, char *
     int k, off = 0;
     if (sscanf(l, "%63s %15s %llx %d %n", nm, md, &sg, &k, &off) != 4 || !off || (sg != sig && sg != ssig) || k != ns) return nullptr;
     const char *a = l + off;
-    if ((int)strspn(a, "fb84xyefgn") < ns) return nullptr;
+    if ((int)strspn(a, "fb84xyefgnmv") < ns) return nullptr;
     const char *d = strchr(a + ns, '@');
     *exact = 0;
     if (d) {
@@ -1527,7 +1617,7 @@ static char *site_set(int nr, nt_node *const *roots, const int *kinds, const sit
                          in, ih, ns, in <= ns ? in : ns, (unsigned long long)index_sig(S, in <= ns && in >= 0 ? in : ns));
             continue;
         }
-        if (sscanf(line, "%299s %7s", pat, fm) != 2 || strlen(fm) != 5 || strspn(fm, "fb84xyefgn.") != 5) nwc_fail("NWC_PREC_SET: bad line: %s", line);
+        if (sscanf(line, "%299s %7s", pat, fm) != 2 || strlen(fm) != 5 || strspn(fm, "fb84xyefgnmv.") != 5) nwc_fail("NWC_PREC_SET: bad line: %s", line);
         const int mtr = !strncmp(pat, "train:", 6), min = !strncmp(pat, "infer:", 6);
         if ((mtr && !gtrain) || (min && gtrain)) {
             nskip++;
@@ -1551,11 +1641,11 @@ static char *site_set(int nr, nt_node *const *roots, const int *kinds, const sit
             const int hit = lo >= 0 ? i >= lo && i <= hi : pt[0] == '@' ? !strcmp(nm[i], pt + 1) : pt[0] == '~' ? strstr(nm[i], pt + 1) != nullptr : !strcmp(pt, "*") || strstr(site_op(&S[i], op, sizeof op), pt);
             nhit += hit, ghit += hit && S[i].t->op == OP_MATMUL;
             if (!hit || head[i] || fm[S[i].kind] == '.') continue;
-            if (strchr("xyefgn", fm[S[i].kind]) && S[i].t->op != OP_MATMUL) continue;   /* (the mixed choices a GEMM's alone) */
+            if (strchr("xyefgnmv", fm[S[i].kind]) && S[i].t->op != OP_MATMUL) continue;   /* (the mixed choices a GEMM's alone) */
             o[i] = fm[S[i].kind], nset++;
         }
-        if (nhit && !ghit && strict && !opt && strpbrk(fm, "xyefgn"))   /* (a letter no site it names takes: not silently dropped) */
-            nwc_fail("NWC_PREC_SET %s: \"%s %s\": x y e f g n are a GEMM site's formats, and the line names no GEMM site", fs, pt, fm);
+        if (nhit && !ghit && strict && !opt && strpbrk(fm, "xyefgnmv"))   /* (a letter no site it names takes: not silently dropped) */
+            nwc_fail("NWC_PREC_SET %s: \"%s %s\": x y e f g n m v are a GEMM site's formats, and the line names no GEMM site", fs, pt, fm);
         if (!nhit && strict && !opt) nwc_fail("NWC_PREC_SET %s: \"%s\" names no site of this graph (%d sites; NWC_PREC_SITES lists them)", fs, pt, ns);
         if (!nhit) nskip++;
     }

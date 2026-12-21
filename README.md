@@ -276,6 +276,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_JOINT_VERBOSE=1`, `NWC_JOINT_CACHE=0`, `NWC_JOINT_KT` | report; search again; the measured kernel-time table (default in `<cache>/tune`) |
 | `NWC_GRAPHOPT_COST=measured` | graphopt's lowered cost from the joint search's measured-time model |
 | `NWC_PREC_FORCE=<pattern>` | the sites' formats, cyclic: `f` `b` `8` `4` (tests) |
+| `NWC_EMU_HAD=1\|bwd\|wgrad`, `NWC_EMU_HADN=16`, `NWC_EMU_SR=1`, `NWC_EMU_W2D=1` | emulated 4-bit GEMM sites (letters `m` mx4, `v` nvfp4 in an `NWC_PREC_SET`; the GEMM runs bf16, so for accuracy tests, not speed): Hadamard rotation, its 16-point form, stochastic rounding of gradient operands, one weight scale a 16 x 16 tile |
 | `NWC_GEMM_MX=8\|4\|n\|x\|y\|e\|f\|g` | every GEMM on the block-scaled mma at that choice (the GEMM sites' letters: `n` nvfp4, e2m1 with an e4m3 scale a 16 and a per-tensor f32 scale on kind::mxf4nvf4), whatever the sites say (an A/B; tests) |
 | `NWC_GEMM_F4P=0` | an e2m1 GEMM as e4m3 codes on the e4m3 mma, not packed on kind::mxf4 |
 | `NWC_GEMM_QS=n` | the block-scaled GEMM's ring stages (default 4, 3 where 4 do not fit the shared memory) |
@@ -323,6 +324,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_PROFILE=min` | per-kernel fastest run (a shared GPU) |
 | `NWC_PROFILE_PARTS=1` | a kernel with a pre-pass or finish (GEMM split-K, block-scaled rounding): each part's device time per launch on stderr |
 | `NWC_PROFILE_TOP=n` | kernels listed (default 25) |
+| `NWC_PROFILE_OPS=MS` | with `NWC_PROFILE=1`: the kernels under MS ms a run, summed by kind and net op (what the many small kernels cost together) |
 | `MCUDA_PROF=phase` (+ `NWC_GRAPH=0`, `MCUDA_PROF_OUT=/abs/file`) | mcuda's own-stack cycle probes, any NVIDIA GPU, no counters: mean `%clock64` cycles a warp before the first `mma.` (`MCUDA_PROF_MARK`), across the MMAs, and after (the epilogue), one `mcuda-phase` line a kernel; own SASS and ptxas get the same probes (mcc >= 4466f5a) |
 | `NWC_PERFLINT=1` | perf sanitizer: slower paths taken, ranked by estimated ms lost, with fixes (`NWC_PERFLINT_TOP=n`, default 40) |
 | `NWC_REMARKS=path` | the remarks machine-readable (nwc-remark v1, nwc-kernel v1; `1`: stderr) |
