@@ -12,6 +12,7 @@
    - Progressive thin HR head: 2x (conv3 to 8 x 32, voxel shuffle, plus a trilinear 2x of a conv1 of the trunk, 2 NAF blocks of 32),
      then 4x the same at 16, a conv1 to the 2 outputs. The exact target grid (2.4 um from 8.64 / 9.36 um, not exactly 4x) is not in
      the net yet: the output is the 4x grid, resampled after when a 2.4 um grid is wanted.
+   SR2_MEAN=scrollsr: the mean net is scrollsr's x4 net instead (scrollnet.h; r2x), its checkpoints as they are.
    Modes besides the harness': train / eval on sr pairs (srpair.h; below, before sr2_main). */
 #define NET_NAME "sr2"
 #define NET_MAIN_EXTRA sr2_main
@@ -21,9 +22,10 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include "srpair.h"
+#include "scrollnet.h"
 
 static struct {
-    int init, w[4], film, attn, zd;
+    int init, w[4], film, attn, zd, mean;   /* (mean: SR2_MEAN=scrollsr) */
 } S2;
 static int FM;   /* (SR2_FM=1: train / sample the residual flow model over a frozen mean net) */
 static int envi(const char *k, int d) { return getenv(k) && *getenv(k) ? atoi(getenv(k)) : d; }
@@ -36,6 +38,9 @@ static void sr2_cfg(void)
     if (sscanf(w, "%d,%d,%d,%d", &S2.w[0], &S2.w[1], &S2.w[2], &S2.w[3]) != 4) fprintf(stderr, "sr2: SR2_W %s: 4 widths\n", w), exit(2);
     FM = envi("SR2_FM", 0);
     S2.film = envi("SR2_FILM", 1), S2.attn = envi("SR2_ATTN", 1), S2.zd = envi("SR2_Z", 64);
+    const char *mn = getenv("SR2_MEAN");
+    if (mn && *mn && strcmp(mn, "scrollsr") && strcmp(mn, "sr2")) fprintf(stderr, "sr2: SR2_MEAN %s: sr2 or scrollsr\n", mn), exit(2);
+    if (mn && !strcmp(mn, "scrollsr")) setenv("SSR_SCALE", "4", 1), ssr_cfg(), S2.mean = 1;
 }
 
 static net_cfg net_main(void)
@@ -78,7 +83,8 @@ static nt chans(nt x, int64_t lo, int64_t hi)   /* channels [lo, hi) of [N][C][.
     return nt_slice(x, a, b);
 }
 static nt Z;   /* the degradation code [B][zd] of the forward being built (null: no FiLM) */
-static nt S2_HF, S2_Z;   /* (the last sr2_forward's HR head features [B][16][..] and degradation code: the flow model's conditions) */
+static nt S2_HF, S2_Z;   /* (the last sr2_forward's HR head features [B][s2_hf()][..] and degradation code: the flow model's conditions) */
+static int s2_hf(void) { return S2.mean ? SC.base : 16; }
 static nt film_gn(nt x, const char *pre)
 {
     const int64_t c = nt_dim(x, 1), B = nt_dim(x, 0);
@@ -146,6 +152,12 @@ static const float *gpos(int64_t D, int64_t H, int64_t W)   /* (RoPE positions: 
 static nt sr2_forward(nt x, nt ctx, nt um)
 {
     sr2_cfg();
+    if (S2.mean) {   /* (SR2_MEAN=scrollsr: scrollsr's x4 net under its own parameter names; no code, no uncertainty: channel 1 zero) */
+        nt y = ssr_forward(x);
+        S2_HF = SSR_HF, S2_Z = nullptr;
+        const int64_t s[5] = {nt_dim(y, 0), 1, nt_dim(y, 2), nt_dim(y, 3), nt_dim(y, 4)};
+        return nt_concat(2, (nt[]){y, nt_full(NT_F32, 5, s, 0)}, 1);
+    }
     Z = S2.film ? encoder(ctx, um) : nullptr;
     const int *w = S2.w;
     nt e0 = naf(nconv(x, "stem", w[0], 3), "e0");
@@ -196,7 +208,9 @@ static nt fm_forward(nt rt, nt mu, nt hf, nt zc, nt t)
     if (zc) c = nt_concat(2, (nt[]){c, nt_detach(zc)}, 1);
     Z = nlin(nt_silu(nlin(c, "fm.c0", 128, 0)), "fm.c1", 64, 0);
     (void)B;
-    nt in = nt_concat(3, (nt[]){rt, nt_detach(mu), nt_detach(hf)}, 1);
+    nt h = nt_detach(hf);
+    if (S2.mean) h = nconv(h, "fm.hf", 16, 1);   /* (scrollsr's 48 channels: a conv1 to 16, trained with the flow) */
+    nt in = nt_concat(3, (nt[]){rt, nt_detach(mu), h}, 1);
     nt e0 = naf(nconv(in, "fm.stem", 32, 3), "fm.e0");
     nt e1 = naf(down(e0, "fm.d1", 64), "fm.e1");
     nt e2 = naf(naf(down(e1, "fm.d2", 96), "fm.e2"), "fm.e2b");
@@ -850,7 +864,7 @@ static void fm_sample(const float *xi, int64_t c, const float *mu, float *hf, fl
         nt_step_begin();
         NP.k = FM_P0;   /* (the flow model's parameters: after the mean net's) */
         const int64_t hs[5] = {1, 1, n, n, n};
-        nt_out(fm_forward(nt_input_ref(NT_F32, 5, hs, r), nt_input_ref(NT_F32, 5, hs, mu), nt_input_ref(NT_F32, 5, (int64_t[]){1, 16, n, n, n}, hf),
+        nt_out(fm_forward(nt_input_ref(NT_F32, 5, hs, r), nt_input_ref(NT_F32, 5, hs, mu), nt_input_ref(NT_F32, 5, (int64_t[]){1, s2_hf(), n, n, n}, hf),
                           zc ? nt_input_ref(NT_F32, 2, (int64_t[]){1, 64}, zc) : nullptr, nt_input_ref(NT_F32, 2, (int64_t[]){1, 1}, tt)), v);
         nt_step_end();
         for (int64_t j = 0; j < n3; j++) r[j] += v[j] / (float)K;
@@ -879,7 +893,7 @@ static int s2_fm_eval(int argc, char **argv)
     const int held = argc > 3 ? !strcmp(argv[3], "held") : 1, max = argc > 4 ? atoi(argv[4]) : 400, K = envi("SR2_FM_K", 8), NS = envi("SR2_FM_N", 4), dc = envi("SR2_DC", 1);
     s2_smp s;
     s2_alloc(&s, c);
-    float *y = nt_host_alloc(sizeof(float) * (size_t)(2 * n3)), *hf = nt_host_alloc(sizeof(float) * (size_t)(16 * n3)), *zc = nt_host_alloc(sizeof(float) * 64);
+    float *y = nt_host_alloc(sizeof(float) * (size_t)(2 * n3)), *hf = nt_host_alloc(sizeof(float) * (size_t)(s2_hf() * n3)), *zc = nt_host_alloc(sizeof(float) * 64);
     float *xi = nt_host_alloc(sizeof(float) * (size_t)c3), *ci = nt_host_alloc(sizeof(float) * (size_t)(C * C * C)), *um = nt_host_alloc(sizeof(float) * 2);
     float *r = nt_host_alloc(sizeof(float) * (size_t)n3), *v = nt_host_alloc(sizeof(float) * (size_t)n3), *mu = malloc(sizeof(float) * (size_t)n3);
     float *xs = malloc(sizeof(float) * (size_t)n3), *sm = malloc(sizeof(float) * (size_t)n3), *sq = malloc(sizeof(float) * (size_t)n3);
@@ -974,7 +988,7 @@ static void s2_tile_host(float *tin, int64_t T, float *tout)
     static int64_t at;
     static uint64_t sd = 0x5a5a5eedull;
     if (at != T) {   /* (the buffers, kept for the run) */
-        at = T, y = nt_host_alloc(sizeof(float) * (size_t)(2 * n3)), hf = nt_host_alloc(sizeof(float) * (size_t)(16 * n3)), zc = nt_host_alloc(sizeof(float) * 64);
+        at = T, y = nt_host_alloc(sizeof(float) * (size_t)(2 * n3)), hf = nt_host_alloc(sizeof(float) * (size_t)(s2_hf() * n3)), zc = nt_host_alloc(sizeof(float) * 64);
         um = nt_host_alloc(sizeof(float)), mu = nt_host_alloc(sizeof(float) * (size_t)n3), r = nt_host_alloc(sizeof(float) * (size_t)n3), v = nt_host_alloc(sizeof(float) * (size_t)n3);
         xs = malloc(sizeof(float) * (size_t)n3), dl = malloc(sizeof(float) * (size_t)c3), dm = malloc(sizeof(float) * (size_t)c3);
     }
