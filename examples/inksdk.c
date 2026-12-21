@@ -8,6 +8,7 @@
        --zarr PATH --box Z0 Y0 X0 D H W   or a box of a zarr array (local, uint8)
        --dir f|r|b         directions (default the profile's)
        --batch N           tiles a step (default the profile's)
+       --tile N            another tile than the profile's (a multiple of 32; the ink_9um nets, which are convolutional)
        --out DIR           forward.f32 / reverse.f32 / mean.f32 / valid.u8 ([H][W])
        --ref DIR           compare with DIR's forward.f32 / reverse.f32 (the SDK's maps, tools: inksdk_ref.py)
        --tiles DIR         instead of the pipeline: the net on DIR/tiles_x.f32 ([n][depth][tile][tile], prepared) against
@@ -106,6 +107,8 @@ static int64_t infer_crops(ink_model *m, const ink_profile *p, const uint8_t *vo
     uint8_t *t = malloc((size_t)(D * T * T));
     float *x = malloc(sizeof(float) * (size_t)(B * tv)), *y = malloc(sizeof(float) * (size_t)(B * T * T)), *w = calloc((size_t)P, sizeof(float));
     int64_t *cy = malloc(sizeof(int64_t) * (size_t)B), *cx = malloc(sizeof(int64_t) * (size_t)B), k = 0, n = 0;
+    double tnet = 0, t1 = 0;
+    int64_t nst = 0, n1 = 0;
     memset(out, 0, sizeof(float) * (size_t)P);
     const int64_t ny = H <= C ? 1 : (H - C + S - 1) / S + 1, nx = W <= C ? 1 : (W - C + S - 1) / S + 1;
     for (int64_t q = 0; q <= ny * nx; q++) {
@@ -128,7 +131,10 @@ static int64_t infer_crops(ink_model *m, const ink_profile *p, const uint8_t *vo
             cy[k] = y0, cx[k] = x0, k++;
         }
         if (k < B && (q < ny * nx || !k)) continue;
+        const double tn = ink_now();
         ink_run_tiles(m, x, k, y);
+        tnet += ink_now() - tn, nst++;
+        if (nst == 1) t1 = ink_now(), n1 = k, tnet = 0;
         for (int64_t c = 0; c < k; c++)
             for (int64_t i = 0; i < C && cy[c] + i < H; i++)
                 for (int64_t j = 0; j < C && cx[c] + j < W; j++) {
@@ -140,6 +146,7 @@ static int64_t infer_crops(ink_model *m, const ink_profile *p, const uint8_t *vo
         n += k, k = 0;
     }
     for (int64_t i = 0; i < P; i++) out[i] = w[i] > 0 ? out[i] / w[i] : 0;
+    if (nst > 1) printf("inksdk: after the first step: %.2f ms a crop (net %.2f), %lld steps\n", (ink_now() - t1) * 1e3 / (double)(n - n1), tnet * 1e3 / (double)(n - n1), (long long)nst);
     free(t), free(x), free(y), free(w), free(cy), free(cx);
     return n;
 }
@@ -185,6 +192,12 @@ int main(int argc, char **argv)
     }
     const ink_profile *p = ink_profile_find(argv[2]);
     if (!p) { fprintf(stderr, "inksdk: unknown profile %s (inksdk list)\n", argv[2]); return 2; }
+    ink_profile pt = *p;   /* --tile N */
+    for (int i = 3; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--tile")) {
+            pt.tile = atoi(argv[i + 1]), pt.stride = pt.tile / 2, p = &pt;
+            if (p->fam != INK_INK9UM || pt.tile < 64 || pt.tile % 32) return fprintf(stderr, "inksdk: --tile: a multiple of 32, ink_9um's nets only\n"), 2;
+        }
     const char *models = nullptr, *ckpt = nullptr, *volf = nullptr, *zarr = nullptr, *out = nullptr, *ref = nullptr, *tiles = nullptr;
     int64_t D = 0, H = 0, W = 0, box[6] = {0};
     int dir = p->direction, batch = 0, bench = 0, steps = 100, warmup = -1, tta = 1, mirror = 0;
@@ -201,7 +214,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--dir") && i + 1 < argc) {
             const char c = argv[++i][0];
             dir = c == 'f' ? INK_FORWARD : c == 'r' ? INK_REVERSE : INK_BOTH;
-        } else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--tile") && i + 1 < argc) i++;
+        else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--ref") && i + 1 < argc) ref = argv[++i];
         else if (!strcmp(argv[i], "--tiles") && i + 1 < argc) tiles = argv[++i];
