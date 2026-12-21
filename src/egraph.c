@@ -610,6 +610,7 @@ static int try_node(eg *g, const gpat *p, int ni, goal *st, int top, gbind *b, m
 {
     const enode *n = &g->n[ni];
     if ((n->op == OP_MUL && (n->a[0] || n->a[1])) || n->sb || n->opq) return 0;   /* (a sparsity mask's MUL: kept as it is) */
+    if (n->op == OP_MATMUL && (n->a[0] || n->a[4])) return 0;   /* (nt_matmul_f32, a precision site: the rules' products have neither mark, so the f32 or the site's format would be lost) */
     const int k = gp_attr_kind(p->op);
     int bound = 0;
     if (k == 'A' || k == 'P' || k == 'G') {

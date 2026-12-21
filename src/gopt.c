@@ -261,7 +261,7 @@ static int h_merge(eg *g, hctx *H)
                 for (int k = 0; k < nu; k++) dup |= eg_find(g, g->n[us[k]].cls) == eg_find(g, n->cls);
                 if (!dup) us[nu++] = u;
             }
-            if (n->op == OP_MATMUL && H->on[H_MERGEMM]) {
+            if (n->op == OP_MATMUL && !n->a[0] && !n->a[4] && H->on[H_MERGEMM]) {   /* (an f32 product or a precision site: its mark would be lost) */
                 int dup = 0;
                 for (int k = 0; k < nu; k++) dup |= eg_find(g, g->n[us[k]].cls) == eg_find(g, n->cls);
                 if (!dup) us[nu++] = u;
@@ -527,6 +527,7 @@ static int h_upconv(eg *g, hctx *H)
             }
             if (!nodes_of(g, mc, OP_MATMUL, mm, 1)) continue;
             const enode m = g->n[mm[0]];
+            if (m.a[0] || m.a[4]) continue;   /* (as H_MERGEMM) */
             int y = m.ch[0];
             if (form) {
                 if (!nodes_of(g, m.ch[0], OP_PERMUTE, p2, 1) || memcmp(g->n[p2[0]].a, g->n[P].a, sizeof g->n[P].a)) continue;
@@ -1387,7 +1388,7 @@ nt_node **nwc_graphopt_roots(int nr, nt_node *const *roots, const int *kinds, nt
     memcpy(r, roots, (size_t)nr * sizeof *r);
     char knobs[256];
     const grule *R_;
-    snprintf(knobs, sizeof knobs, ";graphopt v1 r%d %d%s %s %s %s %s %s %s %s", gp_rules(&R_), nwc_graphopt_mode(), measured_cost() ? " measured" : "", getenv("NWC_GRAPHOPT_EXACT") ? getenv("NWC_GRAPHOPT_EXACT") : "",
+    snprintf(knobs, sizeof knobs, ";graphopt v2 r%d %d%s %s %s %s %s %s %s %s", gp_rules(&R_), nwc_graphopt_mode(), measured_cost() ? " measured" : "", getenv("NWC_GRAPHOPT_EXACT") ? getenv("NWC_GRAPHOPT_EXACT") : "",
              getenv("NWC_GRAPHOPT_ALGO") ? getenv("NWC_GRAPHOPT_ALGO") : "", getenv("NWC_GRAPHOPT_OFF") ? getenv("NWC_GRAPHOPT_OFF") : "", getenv("NWC_GRAPHOPT_GEN") ? getenv("NWC_GRAPHOPT_GEN") : "",
              getenv("NWC_GEMM") ? getenv("NWC_GEMM") : "", getenv("NWC_ACT") ? getenv("NWC_ACT") : "", getenv("NWC_PREC") ? getenv("NWC_PREC") : "");
     imap im = step_index();
