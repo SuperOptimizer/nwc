@@ -1086,6 +1086,84 @@ static void qst_xo(sbuf *b, const jprog *p, const kern *k, int ind)   /* (lower.
     for (int j = 0; j < k->nxo; j++)
         sb(b, "%*sb%d[t%d] = %st%d%s;\n", ind, "", k->xo[j], k->xi[j], stcast(p->slot[k->xo[j]].dt), k->xr[j], stend(p->slot[k->xo[j]].dt));
 }
+/* ---- the writer's channel loop, a copy a run of blocks (NWC_QST_RUNS=0: one loop, its selects branched, as before) ----
+   A select whose condition is the block's alone - a concat's piece, where the pieces are whole blocks: the same at each of the
+   block's channels, tried at every one - is decided once, outside the loop. Inside it the piece's loads are then straight code,
+   issued together for the thread's channels; a branch a channel made each channel wait for its own.
+   kr[g]: k with those selects replaced by the arm the blocks below to[g] (from to[g - 1]) take; the caller frees kr[g].p.x.
+   0: no such select, or more than QST_RUNS runs */
+enum { QST_RUNS = 4 };
+static int only_vars(const xpool *p, int e, int v0, int v1)   /* (of an index v32_ix_ok took) */
+{
+    const xn *x = &p->x[e];
+    if (x->k == X_VAR) return x->a == v0 || x->a == v1;
+    if (x->k == X_BIN) return only_vars(p, x->a, v0, v1) && only_vars(p, x->b, v0, v1);
+    if (x->k == X_SEL) return only_vars(p, x->a, v0, v1) && only_vars(p, x->b, v0, v1) && only_vars(p, x->c, v0, v1);
+    return 1;
+}
+static int has_load(const kern *k, int e)
+{
+    char *u = calloc((size_t)k->p.n + 1, 1);
+    mark_reach(k, e, u);
+    int l = 0;
+    for (int i = 0; i < k->p.n && !l; i++) l = u[i] && k->p.x[i].k == X_LOAD;
+    free(u);
+    return l;
+}
+static int qst_runs(const kern *k, int r, int64_t nb, int bw, kern *kr, int64_t *to)
+{
+    const char *ev = getenv("NWC_QST_RUNS");
+    if ((ev && !atoi(ev)) || r < 1 || nb < 2 || nb > 256 || k->shape[r - 1] != nb) return 0;
+    const int n = k->p.n;
+    int sel[16], ns = 0;
+    char *u = calloc((size_t)n + 1, 1), pat[256][16];
+    mark_reach(k, k->root, u);
+    for (int e = 0; e < n && ns < 16; e++) {
+        const xn *x = &k->p.x[e];
+        if (!u[e] || x->k != X_SEL || !v32_ix_ok(&k->p, x->a, 0) || !only_vars(&k->p, x->a, r - 1, r) || !(has_load(k, x->b) || has_load(k, x->c))) continue;
+        int same = 1;
+        int64_t v[2 * NT_MAXDIM + 4] = {0};
+        for (int64_t q = 0; q < nb && same; q++)
+            for (int c = 0; c < bw && same; c++) {
+                v[r - 1] = q, v[r] = c;
+                const char t = v32_ieval_t(&k->p, x->a, v) != 0;
+                if (!c) pat[q][ns] = t;
+                same = t == pat[q][ns];
+            }
+        if (same) sel[ns++] = e;
+    }
+    free(u);
+    int nr = 0;
+    for (int64_t q = 0; q < nb && ns; q++) {
+        if (q && !memcmp(pat[q], pat[q - 1], (size_t)ns)) {
+            to[nr - 1] = q + 1;
+            continue;
+        }
+        if (nr == QST_RUNS) {
+            for (int g = 0; g < nr; g++) free(kr[g].p.x);
+            return 0;
+        }
+        kr[nr] = *k;
+        xn *x = kr[nr].p.x = malloc(sizeof(xn) * (size_t)n);
+        memcpy(x, k->p.x, sizeof(xn) * (size_t)n);
+        int *at = malloc(sizeof(int) * (size_t)n);   /* (the node in a node's place: a select's arm, itself resolved, for its ids are lower) */
+        for (int e = 0, i = 0; e < n; e++) {
+            xn *y = &x[e];
+            switch (y->k) {
+            case X_LOAD: case X_RAND: y->b = at[y->b]; break;
+            case X_UN: case X_CAST: case X_QUANT: y->a = at[y->a]; break;
+            case X_BIN: y->a = at[y->a], y->b = at[y->b]; break;
+            case X_SEL: y->a = at[y->a], y->b = at[y->b], y->c = at[y->c]; break;
+            default: break;
+            }
+            at[e] = i < ns && sel[i] == e ? pat[q][i++] ? y->b : y->c : e;
+        }
+        kr[nr].root = at[k->root];
+        free(at);
+        to[nr++] = q + 1;
+    }
+    return nr;
+}
 static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
 {
     const kern *k = &p->k[ki];
@@ -1412,6 +1490,12 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         sb(b, "            const int64_t p = (ok ? pos0 + pl : %s) * %s + blk;\n", num('l', np - 1), num('l', nb));
         unravel_vars(b, k, 0, r, k->shape, "p", 12);
         emit_level(b, &L, 1, 12);
+        int64_t to[QST_RUNS];
+        kern kr[QST_RUNS];
+        const int nr = k->nxo ? 0 : qst_runs(k, r, nb, bw, kr, to);
+        for (int g = 0; g < (nr ? nr : 1); g++) {
+        const kern *const kg = nr ? &kr[g] : k;
+        if (nr > 1) sb(b, g == nr - 1 ? "            else {\n" : "            %sif (blk < %s) {\n", g ? "else " : "", num('l', to[g]));
         sb(b, "            #pragma unroll\n            for (int i = 0; i < %d; i++) {\n                const int c = (int)(threadIdx.x >> 5) + 8 * i;\n", (bw + 7) / 8);
         if (bw % 8) sb(b, "                if (c >= %d) break;\n", bw);
         sb(b, "                const int64_t v%d = c;\n", r);
@@ -1426,11 +1510,14 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
                                                                                decoder writers loaded all three, 4.9x their floor.
                                                                                NWC_QST_LAZY_POS=0: not) */
             sub_lvl = L.lvl;
-            emit_sub(b, k, k->root, 16);
+            emit_sub(b, kg, kg->root, 16);
             sub_lvl = nullptr;
         } else emit_level(b, &L, 2, 16);
-        sb(b, "                %s[c * 33 + pl] = ok ? t%d : 0.0f;\n            }\n        }\n%s        __syncthreads();\n", PT > 1 ? "qtu" : "qt", k->root,
-           PT > 1 ? "        }\n" : "");
+        sb(b, "                %s[c * 33 + pl] = ok ? t%d : 0.0f;\n            }\n", PT > 1 ? "qtu" : "qt", kg->root);
+        if (nr > 1) sb(b, "            }\n");
+        if (nr) free(kr[g].p.x);
+        }
+        sb(b, "        }\n%s        __syncthreads();\n", PT > 1 ? "        }\n" : "");
     } else {
     sb(b, "        for (int e = threadIdx.x; e < %d; e += 256) {\n", 32 * bw);
     if (cl) sb(b, "            const int pl = e / %d;\n            float val = 0.0f;\n", bw);

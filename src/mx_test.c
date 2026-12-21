@@ -920,6 +920,63 @@ static int test_upconv_cl(void)
 }
 NWC_TEST_F(upconv_cl, NWC_T_PLAIN);   /* (it sets NWC_ACT / NWC_GEMM itself) */
 
+/* the writer of a concat's block codes, its channel loop once a run of blocks (emit.c qst_runs) against one loop that branches at
+   every channel (NWC_QST_RUNS=0): the same bytes. Pieces of whole blocks (32 + 32, 64 + 32 + 32) and not (48 + 16: the second
+   block's select stays), one an upsampled map, one normed with a scale and shift */
+static void runs_net(int D, const int *pc, int np, const float *x, float *o)
+{
+    const int pd[3] = {1, 1, 1};
+    nwc_set_backend(BK_GPU);
+    nt W[3], G[3], B[3], q[3];
+    int C = 0;
+    for (int i = 0; i < np; i++) {
+        char nm[3][4] = {{'r', (char)('0' + i)}, {'s', (char)('0' + i)}, {'t', (char)('0' + i)}};
+        W[i] = nt_param(nm[0], 5, (int64_t[]){pc[i], 8, 3, 3, 3}), nt_init_he(W[i], 8 * 27, 3 + i);
+        G[i] = nt_param(nm[1], 1, (int64_t[]){pc[i]}), B[i] = nt_param(nm[2], 1, (int64_t[]){pc[i]});
+        nt_init_uniform(G[i], 0.8, 1.2, 9 + i), nt_init_uniform(B[i], -0.1, 0.1, 19 + i), C += pc[i];
+    }
+    nt W2 = nt_param("rz", 5, (int64_t[]){32, C, 3, 3, 3});
+    nt_init_he(W2, C * 27, 31);
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){1, 8, D, D, D}, x);
+    for (int i = 0; i < np; i++) {
+        if (!i) q[i] = nt_upsample_linear(nt_conv(X, W[i], (int[]){2, 2, 2}, pd, nullptr, 1), (int64_t[]){D, D, D}, 0);
+        else q[i] = nt_silu(nt_group_norm(nt_conv(X, W[i], nullptr, pd, nullptr, 1), pc[i] / 8, G[i], B[i], 1e-5));
+    }
+    nt_out(nt_conv(nt_concat(np, q, 1), W2, nullptr, pd, nullptr, 1), o);
+    nt_step_end();
+    nt_free_all();
+}
+static int test_qst_runs(void)
+{
+    if (!have_gpu()) return NWC_SKIP;
+    enum { D = 24, V = D * D * D };
+    static const int pc[3][3] = {{32, 32}, {64, 32, 32}, {48, 16}};
+    float *x = malloc(sizeof(float) * 8 * V), *o[2] = {malloc(sizeof(float) * 32 * V), malloc(sizeof(float) * 32 * V)};
+    for (int i = 0; i < 8 * V; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    int bad = 0;
+    setenv("NWC_GEMM", "bf16", 1);
+    for (int m = 0; m < 6; m++) {
+        setenv("NWC_ACT", m & 1 ? "mx4" : "fp8", 1);
+        const int *c = pc[m / 2], np = c[2] ? 3 : 2;
+        for (int r = 0; r < 2; r++) {
+            if (r) unsetenv("NWC_QST_RUNS");
+            else setenv("NWC_QST_RUNS", "0", 1);
+            nwc_jit_reset(), runs_net(D, c, np, x, o[r]);
+        }
+        int nd = 0, nz = 0;
+        for (int i = 0; i < 32 * V; i++) nd += memcmp(&o[0][i], &o[1][i], 4) != 0, nz += o[0][i] != 0;
+        const int f = nd || nz < 16 * V;
+        printf("  %s %d + %d + %d: %d of %d values differ%s\n", m & 1 ? "mx4" : "fp8", c[0], c[1], c[2], nd, 32 * V, f ? " FAIL" : "");
+        bad |= f;
+    }
+    unsetenv("NWC_ACT"), unsetenv("NWC_GEMM");
+    nwc_jit_reset(), nwc_set_backend(BK_CPU);
+    free(x), free(o[0]), free(o[1]);
+    return bad;
+}
+NWC_TEST_F(qst_runs, NWC_T_PLAIN);   /* (it sets NWC_ACT / NWC_GEMM itself) */
+
 static int qst_absorb1(const char *act)
 {
     const int D = 32;

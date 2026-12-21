@@ -89,7 +89,11 @@ F float nwc_q_e5m2(float y) {
     return nwc_float((b + 0x0fffffu + (b >> 21 & 1u)) & 0xffe00000u);
 }
 /* below FLT_MIN to (signed) zero, as the device's fast-math flushes */
+#if defined(__CUDA_ARCH__)   /* (one instruction: x + -0 rounds to x itself, its zeros keep their sign, a subnormal is flushed on the way in) */
+F float nwc_mx_ftz(float x) { float y; asm("add.rn.ftz.f32 %0, %1, 0f80000000;" : "=f"(y) : "f"(x)); return y; }
+#else
 F float nwc_mx_ftz(float x) { return (nwc_bits(x) & 0x7fffffffu) < 0x00800000u ? nwc_float(nwc_bits(x) & 0x80000000u) : x; }
+#endif
 /* the scale exponent of a block whose largest magnitude has the bits am */
 F int nwc_mx_e(uint32_t am, int f4) {
     const uint32_t q = nwc_bits(nwc_float(am) * (f4 ? 1.f / 6.f : 1.f / 448.f));
