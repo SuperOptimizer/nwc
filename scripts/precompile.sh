@@ -61,7 +61,7 @@ mkdir -p "$C" || exit 1
 n=$(nproc) lo=$((n - J)); [ $lo -lt 0 ] && lo=0
 t0=$(date +%s)
 env MCUDA_DRY=1 MCUDA_DRIVER=libcuda ${AS:+MCUDA_DRY_AS=$AS} NWC_TUNE=cached NWC_SEARCH=cached NWC_CACHE="$C" NWC_JIT_TIMES=1 ${V:+NWC_VRAM=$V} \
-    timeout -k 30 "$TMO" nice -n 19 taskset -c $lo-$((n - 1)) "$@" > "$C/.precompile.log" 2>&1
+    sh "$(dirname "$0")/prio.sh" bg timeout -k 30 "$TMO" taskset -c $lo-$((n - 1)) "$@" > "$C/.precompile.log" 2>&1
 rc=$? hung=0
 # (timeout: its own process group, signalled whole - the JIT's workers too; 124 TERM, 137 the KILL 30 s on)
 case $rc in 124|137) hung=1 rc=0; echo "precompile: $* hung: killed after $TMO s; the kernels compiled before it kept" >&2 ;; esac
