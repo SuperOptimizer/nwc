@@ -13,7 +13,7 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 ## Quick start
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
-time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 4046d51 (device code promotes locals up to a 2^28-entry table: no local array left of a big unrolled kernel).
+time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 6e8ffa9 (a `for` loop that counts with a field no longer clears a local of the same name).
 With [microbuild](https://github.com/SuperOptimizer/microbuild) on PATH, `make` is a shim over it (`BUILD` holds the
 rules: the same commands and bytes, cached by content across checkouts; a no-op build takes ~5 ms); without it, make builds as before.
 
