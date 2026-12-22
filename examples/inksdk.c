@@ -6,7 +6,7 @@
        --ckpt PATH         a checkpoint instead (none: random weights)
        --vol FILE D H W    the surface volume, raw uint8 [D][H][W] at the profile's scale
        --zarr PATH --box Z0 Y0 X0 D H W   or a box of a zarr array (local, uint8)
-       --dir f|r|b         directions (default the profile's)
+       --dir f|r|b         directions (default the profile's; canonical_2um and gambiarra: f only)
        --batch N           tiles a step (default the profile's; run on a studio profile: 16, the faster)
        --prec mixed|16bit  studio's number formats on the GPU (docs/nets.md, "Studio: mixed or 16-bit"): mixed (the default of
                            studio@softloss-20261023) runs all but the first layers and the head in 8 bits; 16bit (the default
@@ -321,6 +321,13 @@ int main(int argc, char **argv)
     }
     if (prec && (p->fam != INK_STUDIO || (strcmp(prec, "mixed") && strcmp(prec, "16bit"))))
         return fprintf(stderr, "inksdk: --prec: mixed or 16bit, the studio profiles only\n"), 2;
+    /* (canonical_2um and gambiarra read forward only: their library pipelines fill the reversed map with zeros, which scored as AUC .500) */
+    if ((p->fam == INK_CANONICAL || p->fam == INK_GAMBIARRA) && !strcmp(argv[1], "run") && dir & INK_REVERSE) {
+        const char *how = "for the other direction stack the layers the other way round and run --dir f";
+        if (dir == INK_REVERSE) return fprintf(stderr, "inksdk: %s reads forward only: %s\n", p->id, how), 2;
+        fprintf(stderr, "inksdk: %s reads forward only: no reverse.f32 or mean.f32; %s\n", p->id, how);
+        dir = INK_FORWARD;
+    }
     if (p->fam == INK_STUDIO && !strcmp(argv[1], "run")) {
         if (!batch) batch = 16;
         /* (src/prectab.inc's studio line is keyed by the graph, which every studio checkpoint shares, and judged on one of them:
