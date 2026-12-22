@@ -18,6 +18,7 @@
        --show FILE     val: the first batch of each condition as f32 [conditions][batch][3][tile][tile]: the centre layer as
                        the net gets it, the teacher's map, the weights; and no scores
        --rev X         share of pieces shown in the other layer order, towards the teacher's map of that order (.15)
+       --depth X       standard deviation of a piece's constant depth error, voxels, cut off where the bank's layers end (1.5; no error on found sheets)
        --sharp X       each piece but the flat ones: its finest detail times a random 1/X to X, less at coarser detail (1: off)
        --flat X        share shown as they are: no turn, no depth error, the whole tile (.2)
        --jobs N        sampling threads (8)
@@ -62,7 +63,8 @@ typedef struct {   /* what is done to a piece */
     int flat;            /* the whole tile as it is */
     int found;           /* validation on the banks of found sheets */
 } aug;
-static const aug TRAIN = {.4, .5, -1, 1.5, .8, .7, .3, 0}, FLAT = {0, 0, 0, 0, 0, 0, 0, 1};
+static aug TRAIN = {.4, .5, -1, 1.5, .8, .7, .3, 0};   /* --depth sets its depth */
+static const aug FLAT = {0, 0, 0, 0, 0, 0, 0, 1};
 static const struct { const char *name; aug a; } CONDS[] = {
     {"flat tile", {0, 0, 0, 0, 0, 0, 0, 1}},
     {"264 crop", {0, 0, 0, 0, 0, 0, 0, 0}},
@@ -544,6 +546,7 @@ int main(int argc, char **argv)
         else if (!strcmp(k, "--nval")) nval = atoi(v);
         else if (!strcmp(k, "--rev")) rev = atof(v);
         else if (!strcmp(k, "--flat")) flat = atof(v);
+        else if (!strcmp(k, "--depth")) TRAIN.depth = atof(v);
         else if (!strcmp(k, "--sharp")) SHARP = atof(v);
         else if (!strcmp(k, "--jobs")) JOBS = atoi(v);
         else if (!strcmp(k, "--weights")) over = v;
@@ -561,7 +564,7 @@ int main(int argc, char **argv)
     if (over && nt_load_safetensors(over)) die("cannot load ", over);
     printf("cropread: %.1fM parameters, tile %d, batch %d%s%s\n", (double)ink_model_nparams(m) / 1e6, T, B, over ? ", " : "", over ? over : "");
     if (!tr) return validate(m, T, B, nval, "val"), 0;
-    printf("cropread: train %d steps, lr %g, wd %g, warmup %d, seed %llu, reversed %g, flat %g, sharp %g\n", steps, lr, wd, warm, (unsigned long long)seed, rev, flat, SHARP);
+    printf("cropread: train %d steps, lr %g, wd %g, warmup %d, seed %llu, reversed %g, flat %g, sharp %g, depth %g\n", steps, lr, wd, warm, (unsigned long long)seed, rev, flat, SHARP, TRAIN.depth);
     if (nval) validate(m, T, B, nval, "step 0");
     feed f = {.m = m, .T = T, .B = B, .a = &TRAIN, .rev = rev, .flat = flat, .seed = seed, .want = (int64_t)steps * B};
     pthread_t t[64];
