@@ -54,10 +54,24 @@ static const ink_ops *OPS[INK_NFAM] = {[INK_TIMESFORMER] = &ink_timesformer_ops,
                                         [INK_STUDIO] = &ink_studio_ops, [INK_CANONICAL] = &ink_canonical_ops, [INK_HECATE] = &ink_hecate_ops,
                                         [INK_GAMBIARRA] = &ink_gambiarra_ops};
 
-/* ---- parameter registry ---- */
-static struct { nt p; char *name; int state; } *REG;
-static int NREG, CREG;
-static int64_t NPAR;
+/* ---- parameter registry: the current model's ---- */
+static ink_reg G;
+static ink_model *CURM;   /* whose G is */
+#define REG G.e
+#define NREG G.n
+#define CREG G.cap
+#define NPAR G.npar
+
+/* m's parameters and formats are the ones its steps are built with: before anything that builds one (several models may be open) */
+static void use(ink_model *m)
+{
+    if (CURM != m) {
+        if (CURM) CURM->reg = G;
+        else ink_reg_reset();
+        G = m->reg, m->reg = (ink_reg){0}, CURM = m;
+    }
+    nt_prec_file(m->prec);
+}
 
 nt ink_find(const char *name)
 {
@@ -207,6 +221,7 @@ static int ends(const char *s, const char *t)
 }
 void ink_model_synth(ink_model *m)
 {
+    use(m);
     for (int k = 0; k < NREG; k++) {
         const char *nm = REG[k].name;
         if (ends(nm, ".inv_freqs") || ends(nm, ".scales")) continue;   /* architecture constants */
@@ -245,7 +260,7 @@ ink_model *ink_model_open(const ink_profile *p, const char *ckpt, int batch)
     ink_model *m = calloc(1, sizeof *m);
     m->p = p, m->batch = batch > 0 ? batch : p->batch;
     if (o->open && o->open(m, ckpt) < 0) return free(m), nullptr;
-    ink_reg_reset();
+    use(m);
     /* the parameters: one build of the net (nothing runs: no outputs) */
     nt_step_begin();
     o->forward(m, nt_full(NT_F32, 5, (int64_t[]){m->batch, 1, p->depth, p->tile, p->tile}, 0));
@@ -263,20 +278,23 @@ ink_model *ink_model_open(const ink_profile *p, const char *ckpt, int batch)
         if (n <= 0) { fprintf(stderr, "ink: %s: no tensors loaded\n", ckpt); ink_model_free(m); return nullptr; }
     }
     if (o->loaded) o->loaded(m);
+    nt_prec_file(nullptr);
     return m;
 }
 static void dice_trainer_free(ink_model *m);
 void ink_model_free(ink_model *m)
 {
     if (!m) return;
+    use(m);
     dice_trainer_free(m);
     nt_free_all();
-    ink_reg_reset();
+    ink_reg_reset(), CURM = nullptr;
     free(m->cfg), free(m->tab), free(m);
 }
 int64_t ink_model_nparams(const ink_model *m) { return m->nparams; }
 int ink_model_batch(const ink_model *m) { return m->batch; }
-nt ink_forward(ink_model *m, nt x) { return OPS[m->p->fam]->forward(m, x); }
+nt ink_forward(ink_model *m, nt x) { return use(m), OPS[m->p->fam]->forward(m, x); }
+void ink_model_prec(ink_model *m, const char *set) { m->prec = set; }
 
 /* ---- running ---- */
 static ink_stats ST;
@@ -315,6 +333,7 @@ void ink_run_tiles(ink_model *m, const float *x, int64_t n, float *y)
         if (k < B) memcpy(y + i * to, yb, sizeof(float) * (size_t)(k * to));
     }
     free(xb), free(yb);
+    nt_prec_file(nullptr);   /* (the caller's own steps: the environment's) */
 }
 
 int ink_grid(int64_t len, int tile, int stride, int64_t *pos)
@@ -329,8 +348,10 @@ int ink_grid(int64_t len, int tile, int stride, int64_t *pos)
 int64_t ink_infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid)
 {
     ink_stats_reset();
+    use(m);
     const double t0 = ink_now();
     const int64_t r = OPS[m->p->fam]->infer(m, vol, D, H, W, dir, fwd, rev, valid);
+    nt_prec_file(nullptr);
     ST.host_s = ink_now() - t0 - ST.step_s;
     return r;
 }
@@ -443,7 +464,10 @@ double ink_train_step(ink_model *m, const float *x, const float *y, const float 
 {
     const ink_ops *o = OPS[m->p->fam];
     if (!o->train) { fprintf(stderr, "ink: no training recipe for the %s family\n", ink_family_name(m->p->fam)); return NAN; }
-    return o->train(m, x, y, mask, lr);
+    use(m);
+    const double l = o->train(m, x, y, mask, lr);
+    nt_prec_file(nullptr);
+    return l;
 }
 int ink_prepare_tile(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, float *out)
 {

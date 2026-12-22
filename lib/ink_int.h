@@ -4,6 +4,8 @@
 #include "nt.h"
 #include "nt_ink.h"
 
+typedef struct { nt p; char *name; int state; } ink_regent;
+typedef struct { ink_regent *e; int n, cap; int64_t npar; } ink_reg;   /* a model's parameters by state-dict name */
 struct ink_model {
     const ink_profile *p;
     int batch;
@@ -12,6 +14,8 @@ struct ink_model {
     float *tab;  /* family tables (timesformer rotary sin / cos) */
     const char *ptkey;   /* a torch checkpoint's state-dict entry (set by the family's open; null: the top level, then "state_dict") */
     void *train;         /* the training recipe's state (ink.c's ink_train_adamw) */
+    ink_reg reg;         /* its parameters while another model is the current one */
+    const char *prec;    /* its steps' NWC_PREC_SET (ink_model_prec) */
 };
 
 typedef struct {

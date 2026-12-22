@@ -58,3 +58,33 @@ static int test_ink_ink9um_train(void)
     return worst > 5e-5;
 }
 NWC_TEST_F(ink_ink9um_train, NWC_T_PLAIN);   /* (parity with PyTorch f32 to ~1e-5: run in f32 under every mode) */
+
+/* three models open together, the first two one net with different weights: each keeps its own whichever ran before it */
+static int test_ink_models_together(void)
+{
+    static const int SARCH[14] = {4, 8, 8, 16, 16, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    ink_profile p = *ink_profile_find(ID), q = *ink_profile_find("studio@softloss-20261023");
+    p.arch = ARCH, q.arch = SARCH;
+    const int64_t T = 128, n = 2 * 17 * T * T, no = 2 * T * T;
+    float *x = malloc(sizeof(float) * (size_t)n), *y = malloc(sizeof(float) * (size_t)no), *o = malloc(sizeof(float) * (size_t)(6 * no));
+    for (int64_t i = 0; i < n; i++) x[i] = (float)ink_synth("x", i);
+    for (int64_t i = 0; i < no; i++) y[i] = ink_synth("y", i) > 0.5;
+    ink_model *m[3] = {ink_model_open(&p, nullptr, 2)};
+    ink_model_synth(m[0]);
+    ink_run_tiles(m[0], x, 2, o);
+    m[1] = ink_model_open(&p, nullptr, 2);
+    ink_model_synth(m[1]);
+    ink_train_step(m[1], x, y, nullptr, .1);   /* (now other weights than m[0]'s) */
+    ink_run_tiles(m[1], x, 2, o + no);
+    m[2] = ink_model_open(&q, nullptr, 2);
+    ink_model_synth(m[2]);
+    ink_run_tiles(m[2], x, 2, o + 2 * no);
+    for (int i = 0; i < 3; i++) ink_run_tiles(m[i], x, 2, o + (3 + i) * no);
+    int bad = 0, same = !memcmp(o, o + no, sizeof(float) * (size_t)no);
+    for (int i = 0; i < 3; i++) bad |= memcmp(o + i * no, o + (3 + i) * no, sizeof(float) * (size_t)no) != 0;
+    printf("  each model's tiles again after the others': %s; the two of one net %s\n", bad ? "FAIL" : "the same", same ? "FAIL: equal" : "differ");
+    ink_model_free(m[2]), ink_model_free(m[1]), ink_model_free(m[0]);
+    free(x), free(y), free(o);
+    return bad || same;
+}
+NWC_TEST(ink_models_together);

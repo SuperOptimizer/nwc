@@ -1365,6 +1365,8 @@ static void net_check(void)
         fflush(stderr), _exit(3);
     }
 }
+static const char *set_over;   /* (nt_prec_file) */
+void nt_prec_file(const char *path) { set_over = path; }
 void nt_prec_net(const char *name)
 {
     if (!*net_name) atexit(net_check);
@@ -1376,7 +1378,7 @@ static char *tab_find(uint64_t sig, uint64_t ssig, int ns, char *who, size_t nw)
     int bx = -1, x;
     /* (the file's lines before the shipped table's; a line of this device over one naming none, else the first) */
     const char *fn = getenv("NWC_PREC_TABLE");
-    if (fn && !strcmp(fn, "none")) return nullptr;   /* (no table: the rules) */
+    if ((set_over && !*set_over) || (fn && !strcmp(fn, "none"))) return nullptr;   /* (no table: the rules) */
     FILE *f = fn && *fn ? fopen(fn, "r") : nullptr;
     char *line = nullptr;
     size_t cap = 0;
@@ -1594,7 +1596,7 @@ static uint64_t index_sig(const site *S, int n)
 static int set_graphs;   /* (graphs site_set has read a set for: the first is strict) */
 static char *site_set(int nr, nt_node *const *roots, const int *kinds, const site *S, int ns, const char *as)
 {
-    const char *fs = getenv("NWC_PREC_SET"), *fd = getenv("NWC_PREC_SITES");
+    const char *fs = set_over ? set_over : getenv("NWC_PREC_SET"), *fd = getenv("NWC_PREC_SITES");
     if (!(fs && *fs) && !(fd && *fd)) return nullptr;
     char *o = dupas(as), *head = malloc((size_t)ns + 1), op[256];
     mark_heads(nr, roots, kinds, S, ns, head);

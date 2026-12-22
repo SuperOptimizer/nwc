@@ -32,11 +32,14 @@ const ink_profile *ink_profile_find(const char *id);   /* null if unknown */
 const char *ink_family_name(ink_family);
 
 /* a model: the profile's net, its parameters named as the checkpoint's state dict. ckpt: a safetensors or torch file (null:
-   the initialisation, random); batch: tiles a step (0: the profile's). One model at a time: its parameters are nwc's
-   (ink_model_free is nt_free_all). Null on failure (a message on stderr). */
+   the initialisation, random); batch: tiles a step (0: the profile's). Its parameters are nwc's
+   (ink_model_free is nt_free_all). Several may be open, two of one net with different weights too: each step is built on its own
+   model's parameters; free them together, at the end. Null on failure (a message on stderr). */
 typedef struct ink_model ink_model;
 ink_model *ink_model_open(const ink_profile *, const char *ckpt, int batch);
 void ink_model_free(ink_model *);
+/* the number formats of the model's steps, as nt_prec_file: null (the default) the environment's */
+void ink_model_prec(ink_model *, const char *set);   /* (set: kept, not copied) */
 int64_t ink_model_nparams(const ink_model *);
 /* every tensor set from its name (the tests' weights, as scripts/inksdk_fixture.py sets the PyTorch model's): value i of
    tensor `name` is ink_synth(name, i) scaled by the tensor's role (below); architecture constants (rotary tables) kept */

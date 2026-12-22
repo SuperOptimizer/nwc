@@ -351,6 +351,10 @@ const char *nt_prec_trained(void);
    device's or any device's) that no graph of the process matched is reported at exit - orphaned by a graph change - and under
    NWC_PREC_STRICT=1 (the gate's smoke jobs) fails the process */
 void nt_prec_net(const char *name);
+/* the NWC_PREC_SET file of the steps built from here on, whatever the environment says: "" none and no line of the precision
+   table (NWC_PREC=auto's rules alone); null: the environment's again. For a process whose nets take different formats: a net is
+   built, and its file read, at every step. path is kept, not copied */
+void nt_prec_file(const char *path);
 static inline int nt_save(const char *path) { return nt_save_opt(path, nullptr); }
 static inline int nt_load(const char *path) { return nt_load_opt(path, nullptr); }
 static inline int nt_save_safetensors(const char *path) { return nt_save_safetensors_opt(path, nullptr); }
