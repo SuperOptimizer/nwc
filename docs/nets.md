@@ -250,7 +250,8 @@ Whole sheets on one RTX 5060 Ti (2026-12-21, mcc 4046d51, both layer orders):
 | all layers 8-bit (rejected) | 156 s | 523 s | .9354 / .5331 | .911 to .978 | .58 |
 
 The limits, set before any map was made: text AUC within .002 in each order, correlation .999 or more in each order on both sheets,
-the same preferred order.
+the same preferred order. Read again on mcc 6e8ffa9 through this program (w047, a cold kernel cache in both): 558 against 711 s,
+AUC .9389 / .5352 against .9390 / .5352, correlation .99988 / .99976.
 
 The tier-1 tests (`nwc test ink_timesformer ink_v8in ink_ink9um ink_ink9um_train ink_studio ink_canonical2um ink_hecate`) run shrunk nets with synthetic
 weights (`ink_synth`, a hash the fixture script shares), so they download nothing. Each checks the tiles, the maps, and (where
