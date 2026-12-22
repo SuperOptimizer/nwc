@@ -18,6 +18,7 @@
        --show FILE     val: the first batch of each condition as f32 [conditions][batch][3][tile][tile]: the centre layer as
                        the net gets it, the teacher's map, the weights; and no scores
        --rev X         share of pieces shown in the other layer order, towards the teacher's map of that order (.15)
+       --sharp X       each piece but the flat ones: its finest detail times a random 1/X to X, less at coarser detail (1: off)
        --flat X        share shown as they are: no turn, no depth error, the whole tile (.2)
        --jobs N        sampling threads (8)
 
@@ -168,10 +169,45 @@ static void banks(const char *list)
 }
 
 /* ---- a piece ---- */
+static double SHARP = 1;   /* training only: the finest detail's gain, log-uniform between 1 / SHARP and SHARP */
 static void cubic(double f, float w[4])
 {
     const double a = f, b = a * a, c = b * a;
     w[0] = (float)(-.5 * a + b - .5 * c), w[1] = (float)(1 - 2.5 * b + 1.5 * c), w[2] = (float)(.5 * a + 2 * b - 1.5 * c), w[3] = (float)(.5 * (c - b));
+}
+/* the fine detail of a piece changed as another scan would show it: along each axis the gain 1 + (G - 1) (1 - cos w)^2 / 4, G at the finest
+   (w = pi), (3 + G) / 4 at half of it, nothing at the coarse end. t [ND][T*T] inside m; past the piece's edge the voxel itself */
+static void sharpen(uint8_t *t, const uint8_t *m, int T, double G)
+{
+    const size_t n = (size_t)T * (size_t)T;
+    const float b = (float)((G - 1) / 16);
+    float *a = xm(4 * ND * n), *o = xm(4 * ND * n);
+    for (size_t i = 0; i < ND * n; i++) a[i] = (float)t[i];
+    for (int ax = 0; ax < 3; ax++) {
+        const int64_t st = ax == 0 ? (int64_t)n : ax == 1 ? T : 1;
+        for (int k = 0; k < ND; k++)
+            for (int y = 0; y < T; y++)
+                for (int x = 0; x < T; x++) {
+                    const int64_t q = (int64_t)y * T + x, i = k * (int64_t)n + q;
+                    if (!m[q]) continue;
+                    const int at = ax == 0 ? k : ax == 1 ? y : x, len = ax == 0 ? ND : T;
+                    float v[5];
+                    for (int e = -2; e <= 2; e++) {
+                        const bool in = at + e >= 0 && at + e < len && (ax == 0 || m[q + e * st]);
+                        v[e + 2] = in ? a[i + e * st] : a[i];
+                    }
+                    o[i] = v[2] + b * (v[0] - 4 * v[1] + 6 * v[2] - 4 * v[3] + v[4]);
+                }
+        float *z = a;
+        a = o, o = z;
+    }
+    for (int k = 0; k < ND; k++)
+        for (size_t q = 0; q < n; q++)
+            if (m[q]) {
+                const float v = a[(size_t)k * n + q] + .5f;
+                t[(size_t)k * n + q] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+            }
+    free(a), free(o);
 }
 /* a smooth random field on [T][T], standard deviation 1: cubic between normals every `cell` pixels */
 static void field(rng *r, int T, int cell, float *o)
@@ -305,6 +341,7 @@ static int piece(ink_model *m, const bank *b, rng *r, const aug *a, int other, s
             s->m[q] = 1, nm++;
         }
     if (nm < 5000) return 0;
+    if (SHARP > 1 && !a->flat) sharpen(s->t, s->m, T, exp(uab(r, -1, 1) * log(SHARP)));
     /* noise: a gain, a shift and grain */
     if (u01(r) < a->noise) {
         const float g = (float)uab(r, .85, 1.15), o = (float)(6 * gau(r)), sd = (float)uab(r, 0, 4);
@@ -507,11 +544,13 @@ int main(int argc, char **argv)
         else if (!strcmp(k, "--nval")) nval = atoi(v);
         else if (!strcmp(k, "--rev")) rev = atof(v);
         else if (!strcmp(k, "--flat")) flat = atof(v);
+        else if (!strcmp(k, "--sharp")) SHARP = atof(v);
         else if (!strcmp(k, "--jobs")) JOBS = atoi(v);
         else if (!strcmp(k, "--weights")) over = v;
         else if (!strcmp(k, "--show")) SHOW = v;
         else die("unknown option ", k);
     }
+    if (SHARP < 1 || (!tr && SHARP > 1)) die("--sharp: 1 or more, and only to train", "");
     if (T < 264 || T % 32 || B < 1 || JOBS < 1 || JOBS > 64 || steps < 1 || every < 1) die("bad options", "");
     setvbuf(stdout, nullptr, _IOLBF, 0);
     banks(argv[3]);
@@ -522,7 +561,7 @@ int main(int argc, char **argv)
     if (over && nt_load_safetensors(over)) die("cannot load ", over);
     printf("cropread: %.1fM parameters, tile %d, batch %d%s%s\n", (double)ink_model_nparams(m) / 1e6, T, B, over ? ", " : "", over ? over : "");
     if (!tr) return validate(m, T, B, nval, "val"), 0;
-    printf("cropread: train %d steps, lr %g, wd %g, warmup %d, seed %llu, reversed %g, flat %g\n", steps, lr, wd, warm, (unsigned long long)seed, rev, flat);
+    printf("cropread: train %d steps, lr %g, wd %g, warmup %d, seed %llu, reversed %g, flat %g, sharp %g\n", steps, lr, wd, warm, (unsigned long long)seed, rev, flat, SHARP);
     if (nval) validate(m, T, B, nval, "step 0");
     feed f = {.m = m, .T = T, .B = B, .a = &TRAIN, .rev = rev, .flat = flat, .seed = seed, .want = (int64_t)steps * B};
     pthread_t t[64];
