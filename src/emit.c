@@ -2212,10 +2212,20 @@ int nwc_cu_chred(const jprog *p, const kern *k)
     for (int d = 0; d < k->rank; d++)
         if (k->shape[d] > 1) ov = d, n1++;
     /* (outputs along several axes, no channel groups: a 1x1 conv's weight gradient, [Co][Ci] - mega2's 16 -> 8 head, a block
-       an output reading its column of a channels-last operand a byte a sector, 10x its floor; NWC_CHRED_ND=0: not) */
-    static int nd = -1;
-    if (nd < 0) nd = !(getenv("NWC_CHRED_ND") && !strcmp(getenv("NWC_CHRED_ND"), "0"));
-    if (l >= 0 && n1 > 1 && nd && F == 1 && T >= 16) return 1;
+       an output reading its column of a channels-last operand a byte a sector, 10x its floor; NWC_CHRED_ND=0: not. An output's
+       values in one run, a norm's sums over [batch][channels] of a row-major operand, are read whole by a block an output: a
+       block all of them read 8 bytes a sector, 9x the floor in the 9 um reader's training; NWC_CHRED_ND=1: those too) */
+    const int nd = getenv("NWC_CHRED_ND") ? atoi(getenv("NWC_CHRED_ND")) : 2;   /* (read each time: the test compiles both) */
+    if (l >= 0 && n1 > 1 && nd && F == 1 && T >= 16) {
+        /* (its own run: the index moves along every output axis. A 1x1 conv's weight gradient of row-major operands has a
+           run an input channel that all the output channels read: a block all of them reads it once) */
+        int inv, own = 1;
+        int64_t w[2 * NT_MAXDIM + 4] = {0};
+        const int64_t j0 = nwc_ieval(&k->p, k->p.x[l].b, w);
+        for (int d = 0; d < k->rank; d++)
+            if (k->shape[d] > 1) w[d] = 1, own &= nwc_ieval(&k->p, k->p.x[l].b, w) != j0, w[d] = 0;
+        return nd == 1 || !own || chred_lin(k, k->p.x[l].b, &inv) != 1;
+    }
     if (l < 0 || n1 != 1) return 0;
     int64_t v[2 * NT_MAXDIM + 4] = {0};
     const int ix = k->p.x[l].b;

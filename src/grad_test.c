@@ -749,3 +749,44 @@ static int test_store_rows(void)
     return bad;
 }
 NWC_TEST_F(store_rows, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* a norm's backward sums over a row-major [batch][channels][z][y][x] (emit.c nwc_cu_chred: a block an output, NWC_CHRED_ND=1 a
+   block all of them): two sums in one kernel against double, both ways, and the same bits when run again */
+static int test_chred_row(void)
+{
+    enum { B = 8, C = 16, N = 5 * 32 * 32, T = B * C };
+    const int64_t sh[] = {B, C, 5, 32, 32};
+    float *x = malloc(sizeof(float) * T * N), *g = malloc(sizeof(float) * T * N), y[2][2][2][T];
+    uint32_t r = 7;
+    for (int i = 0; i < T * N; i++) {
+        r = r * 1664525u + 1013904223u, x[i] = (float)(r >> 8) / 8388608.f - 1;
+        r = r * 1664525u + 1013904223u, g[i] = (float)(r >> 8) / 8388608.f - .5f;
+    }
+    const char *was = getenv("NWC_CHRED_ND");
+    char keep[16] = "";
+    if (was) snprintf(keep, sizeof keep, "%s", was);
+    for (int m = 0; m < 2; m++) {
+        setenv("NWC_CHRED_ND", m ? "2" : "1", 1);
+        for (int k = 0; k < 2; k++) {
+            nt_free_all();
+            nt_step_begin();
+            nt a = nt_input(NT_F32, 5, sh, x), b = nt_input(NT_F32, 5, sh, g);
+            nt_out(nt_sum(b, 7u << 2, 0), y[m][k][0]), nt_out(nt_sum(nt_mul(a, b), 7u << 2, 0), y[m][k][1]);
+            nt_step_end();
+        }
+    }
+    if (was) setenv("NWC_CHRED_ND", keep, 1);
+    else unsetenv("NWC_CHRED_ND");
+    double e[2] = {0};
+    for (int t = 0; t < T; t++) {
+        double s[2] = {0}, n[2] = {0};
+        for (int i = t * N; i < (t + 1) * N; i++) s[0] += g[i], n[0] += fabs(g[i]), s[1] += (double)x[i] * g[i], n[1] += fabs((double)x[i] * g[i]);
+        for (int m = 0; m < 2; m++)
+            for (int q = 0; q < 2; q++) e[m] = fmax(e[m], fabs(y[m][0][q][t] - s[q]) / n[q]);
+    }
+    const int same = !memcmp(y[0][0], y[0][1], sizeof y[0][0]) && !memcmp(y[1][0], y[1][1], sizeof y[1][0]);
+    printf("  max error over the terms' size: a block all outputs %.2g, a block an output %.2g; again: %s\n", e[0], e[1], same ? "equal" : "differ");
+    free(x), free(g);
+    return !(e[0] < 1e-6 && e[1] < 1e-6 && same);
+}
+NWC_TEST_F(chred_row, NWC_T_QUICK | NWC_T_PLAIN);
