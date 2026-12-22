@@ -10,7 +10,8 @@
    windows of 128 px at (y - 16, x - 16) for y, x on range(0, h, stride) plus h - 96 (stride 64 in both profiles), the parts
    outside the image reflect-padded (numpy's reflect, of the cropped part); uint8 clamped to 200, / 255; the central 96 px
    of the sigmoid, weighted by a pixel-centred Hann window (0.5 - 0.5 cos(2 pi (i + .5) / 96), outer product); the
-   weighted mean where the weight is positive, 0 where all 16 planes are 0. */
+   weighted mean where the weight is positive, 0 where all 16 planes are 0. A window whose central 96 px hold only such
+   pixels is not run. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -150,7 +151,15 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
         if (pass) nx = c;
         else ny = c;
     }
-    const int64_t nt_ = (int64_t)ny * nx, chunk = 4 * (int64_t)m->batch, tv = (int64_t)PL * T * T;
+    /* the windows whose central 96 px reach a pixel of the output (ok): the others' values are used nowhere */
+    int64_t *todo = malloc(sizeof(int64_t) * (size_t)((int64_t)ny * nx)), nt_ = 0;
+    for (int64_t i = 0; i < (int64_t)ny * nx; i++) {
+        const int64_t y0 = ys[i / nx], x0 = xs[i % nx];
+        int any = 0;
+        for (int64_t y = y0; y < y0 + K && y < H && !any; y++) any = memchr(ok + y * W + x0, 1, (size_t)(x0 + K < W ? K : W - x0)) != nullptr;
+        if (any) todo[nt_++] = i;
+    }
+    const int64_t chunk = 4 * (int64_t)m->batch, tv = (int64_t)PL * T * T;
     float k96[K * K];
     for (int i = 0; i < K; i++)
         for (int j = 0; j < K; j++) {
@@ -167,7 +176,7 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
         for (int64_t i0 = 0; i0 < nt_; i0 += chunk) {
             const int64_t n = nt_ - i0 < chunk ? nt_ - i0 : chunk;
             for (int64_t i = 0; i < n; i++) {
-                const int64_t y0 = ys[(i0 + i) / nx] - OFF, x0 = xs[(i0 + i) % nx] - OFF;
+                const int64_t y0 = ys[todo[i0 + i] / nx] - OFF, x0 = xs[todo[i0 + i] % nx] - OFF;
                 for (int pass = 0; pass < 2; pass++) {   /* the window's rows / columns in the image, reflected in the crop */
                     const int64_t o = pass ? x0 : y0, len = pass ? W : H, a = o > 0 ? o : 0, b = o + T < len ? o + T : len;
                     int64_t *r = pass ? rx : ry;
@@ -184,7 +193,7 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
             }
             ink_run_tiles(m, xin, n, prob);
             for (int64_t i = 0; i < n; i++) {
-                const int64_t y0 = ys[(i0 + i) / nx], x0 = xs[(i0 + i) % nx];
+                const int64_t y0 = ys[todo[i0 + i] / nx], x0 = xs[todo[i0 + i] % nx];
                 for (int y = 0; y < K && y0 + y < H; y++)
                     for (int x = 0; x < K && x0 + x < W; x++) {
                         const int64_t o = (y0 + y) * W + x0 + x;
@@ -197,7 +206,7 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
             out[i] = !ok[i] ? 0.0f : hann ? (wt[i] > 0 ? res[i] / fmaxf(wt[i], 1e-12f) : 0.0f) : res[i];
     }
     if (valid) memcpy(valid, ok, (size_t)(H * W));
-    free(ok), free(ys), free(xs), free(xin), free(prob), free(res), free(wt), free(ry), free(rx);
+    free(todo), free(ok), free(ys), free(xs), free(xin), free(prob), free(res), free(wt), free(ry), free(rx);
     return nt_ * (((dir & 1) && fwd) + ((dir & 2) && rev));
 }
 
