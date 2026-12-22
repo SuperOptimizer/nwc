@@ -9,7 +9,8 @@
      build/examples/cropread train CKPT BANKS OUT [options]
      build/examples/cropread val CKPT BANKS [--weights F] [options]
          BANKS: a text file, a line a bank: "DIR DIRECTION WEIGHT ROLE": DIRECTION f or r, the layer order the ink reads in
-         (as inksdk's --dir); ROLE train or val. A header with `tile` set is a bank of sheets that a sheet finder cut from crops, tiles
+         (as inksdk's --dir); ROLE train, hard or val. hard: a training bank whose pieces are made harder than what its labels were
+         read from: a depth error of sd 3 (found sheets keep their own) and, half of them, a blur of sd .5 to 1.2 voxels. A header with `tile` set is a bank of sheets that a sheet finder cut from crops, tiles
          [tile][tile] one above another: its maps are the teacher's (0 unknown) and the tiles' masks; shown turned, not moved in depth
        --steps N --batch N --lr X --wd X --warmup N --seed N   (4000, 8, 1e-4, 1e-4, 200, 1)
        --tile N        the net's tile, a multiple of 32 (288); pieces are 264 to N wide
@@ -40,7 +41,7 @@ enum { ND = 17, NC = ND + 3, MAXB = 256, MAGIC = 0x46524331 };
 typedef struct { int32_t magic, D, H, W, tile, labels, r[10]; } hdr;
 typedef struct {
     char name[256];
-    int rev, val, D, tile, labels;   /* labels: a flat bank whose first map is ink labels (0 unknown), its second the surface's mask; no ink in the other order */
+    int rev, val, hard, D, tile, labels;   /* labels: a flat bank whose first map is ink labels (0 unknown), its second the surface's mask; no ink in the other order */
     /* tile: a bank of found sheets, tiles of this side one above another; its second map is the tiles' mask */
     double w;
     int64_t H, W, nink, nsurf;
@@ -135,7 +136,7 @@ static void banks(const char *list)
     double w;
     while (NB < MAXB && fscanf(f, " %255s %c %lf %15s", dir, &d, &w, role) == 4) {
         bank *b = &BK[NB++];
-        snprintf(b->name, sizeof b->name, "%s", dir), b->rev = d == 'r', b->w = w, b->val = !strcmp(role, "val");
+        snprintf(b->name, sizeof b->name, "%s", dir), b->rev = d == 'r', b->w = w, b->val = !strcmp(role, "val"), b->hard = !strcmp(role, "hard");
         snprintf(path, sizeof path, "%s/flat.bin", dir);
         const int fd = open(path, O_RDONLY);
         struct stat st;
@@ -209,6 +210,39 @@ static void sharpen(uint8_t *t, const uint8_t *m, int T, double G)
                 const float v = a[(size_t)k * n + q] + .5f;
                 t[(size_t)k * n + q] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
             }
+    free(a), free(o);
+}
+/* t [ND][T*T] inside m blurred along each axis by a normal of standard deviation sd; past the piece's edge the voxel itself */
+static void blur(uint8_t *t, const uint8_t *m, int T, double sd)
+{
+    enum { R = 4 };
+    const size_t n = (size_t)T * (size_t)T;
+    float g[R + 1], sum = 0, *a = xm(4 * ND * n), *o = xm(4 * ND * n);
+    for (int e = 0; e <= R; e++) g[e] = (float)exp(-e * e / (2 * sd * sd)), sum += e ? 2 * g[e] : g[e];
+    for (int e = 0; e <= R; e++) g[e] /= sum;
+    for (size_t i = 0; i < ND * n; i++) a[i] = o[i] = (float)t[i];
+    for (int ax = 0; ax < 3; ax++) {
+        const int64_t st = ax == 0 ? (int64_t)n : ax == 1 ? T : 1;
+        for (int k = 0; k < ND; k++)
+            for (int y = 0; y < T; y++)
+                for (int x = 0; x < T; x++) {
+                    const int64_t q = (int64_t)y * T + x, i = k * (int64_t)n + q;
+                    if (!m[q]) continue;
+                    const int at = ax == 0 ? k : ax == 1 ? y : x, len = ax == 0 ? ND : T;
+                    float v = g[0] * a[i];
+                    for (int e = 1; e <= R; e++)
+                        for (int d = -e; d <= e; d += 2 * e) {
+                            const bool in = at + d >= 0 && at + d < len && (ax == 0 || m[q + d * st]);
+                            v += g[e] * (in ? a[i + d * st] : a[i]);
+                        }
+                    o[i] = v;
+                }
+        float *z = a;
+        a = o, o = z;
+    }
+    for (int k = 0; k < ND; k++)
+        for (size_t q = 0; q < n; q++)
+            if (m[q]) t[(size_t)k * n + q] = (uint8_t)(a[(size_t)k * n + q] + .5f);
     free(a), free(o);
 }
 /* a smooth random field on [T][T], standard deviation 1: cubic between normals every `cell` pixels */
@@ -298,7 +332,7 @@ static int piece(ink_model *m, const bank *b, rng *r, const aug *a, int other, s
     }
     /* depth: a constant, a slope, a smooth part; the layers' centre stays inside the bank */
     const double lim = (b->D - NC) / 2.0;
-    const double d0 = a->depth * gau(r), dy = a->depth * .5 * gau(r) / T, dx = a->depth * .5 * gau(r) / T;
+    const double ds = b->hard && !a->flat ? fmax(3, a->depth) : a->depth, d0 = ds * gau(r), dy = ds * .5 * gau(r) / T, dx = ds * .5 * gau(r) / T;
     if (a->warp > 0 && !b->tile) field(r, T, 40, s->d);
     else memset(s->d, 0, sizeof(float) * (size_t)(T * T));
     if (a->fixturn < 0) field(r, T, 72, s->wy), field(r, T, 72, s->wx);
@@ -344,6 +378,7 @@ static int piece(ink_model *m, const bank *b, rng *r, const aug *a, int other, s
         }
     if (nm < 5000) return 0;
     if (SHARP > 1 && !a->flat) sharpen(s->t, s->m, T, exp(uab(r, -1, 1) * log(SHARP)));
+    if (b->hard && u01(r) < .5) blur(s->t, s->m, T, uab(r, .5, 1.2));
     /* noise: a gain, a shift and grain */
     if (u01(r) < a->noise) {
         const float g = (float)uab(r, .85, 1.15), o = (float)(6 * gau(r)), sd = (float)uab(r, 0, 4);
