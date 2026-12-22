@@ -231,6 +231,27 @@ where the original code exists. Run on the GPU with `NWC_BACKEND=gpu`; the defau
 | canonical2um | r152-3ddec-v2-l5-epoch13 | ResNet3D-152 encoder + Decoder3DUNet (lib/ink_r152.c) | 62 planes at 2.4 um, tile 256 stride 128, forward | none: the Lightning training code is not public |
 | hecate | 2.4um, 9.6um | ResNet3D-152 + 3D U-Net with ResConvBlock3D (GN 32), per-depth logits, depth-coordinate attention collapse (9.6: a 3^3 stem, no max-pool) | 64 / 16 planes, margin, CT-support mask, uint8 maps | none: no Hecate trainer upstream |
 
+### Studio: mixed or 16-bit
+
+`inksdk run studio@softloss-20261023` runs in a mix of formats on the GPU: the activations are 8-bit (fp8) everywhere but in the
+stem, the first residual block and the head, which stay 16-bit. `--prec 16bit` computes on 16-bit activations throughout
+(`NWC_PREC=auto`'s rules: their weights are 8-bit in both settings): use it for faint marks and for the final pages papyrologists
+read, where a small local difference may matter. Other checkpoints (`--ckpt`,
+jeff-0846a-sub8) run in 16 bits unless `--prec mixed` asks: the mix was judged on this one. Windows whose central 96 px hold no
+papyrus are skipped, and `run` takes 16 windows a step.
+
+Whole sheets on one RTX 5060 Ti (2026-12-21, mcc 4046d51, both layer orders):
+
+| | PHerc1756p 000022 | PHerc0139 w047 | w047 text AUC, right / wrong order | map correlation with 16-bit | largest pixel difference |
+|---|---|---|---|---|---|
+| before (16-bit, 8 windows, none skipped) | 370 s | 917 s | .9390 / .5352 | | |
+| `--prec 16bit` | 205 s | 693 s | .9390 / .5352 | > .99999 | .004 |
+| `--prec mixed` | 159 s | 541 s | .9389 / .5352 | .9997 to .9999 | .041 |
+| all layers 8-bit (rejected) | 156 s | 523 s | .9354 / .5331 | .911 to .978 | .58 |
+
+The limits, set before any map was made: text AUC within .002 in each order, correlation .999 or more in each order on both sheets,
+the same preferred order.
+
 The tier-1 tests (`nwc test ink_timesformer ink_v8in ink_ink9um ink_ink9um_train ink_studio ink_canonical2um ink_hecate`) run shrunk nets with synthetic
 weights (`ink_synth`, a hash the fixture script shares), so they download nothing. Each checks the tiles, the maps, and (where
 there is a recipe) three training steps against the SDK's own code (`scripts/inksdk_fixture.py FAMILY` regenerates `lib/ink_fixture.inc`).

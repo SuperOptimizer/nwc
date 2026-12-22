@@ -30,6 +30,12 @@
        activations per level over auto, float maps against f32: no level within max |dp| 0.05 (62x64x64 0.151, 31x32x32 0.166,
        16^3 0.148, 8^3 0.062; auto 0.022), mask@0.5 flips 0.18-0.65% against auto's 0.10%; kernel time -5.4, -5.9, -3.7,
        -0.1%, all levels -15.0% (auto 5972 ms). reader-v3 (27x512x512): no level 5% faster (the 2.5M-voxel level 19% slower) */
+    /* studio, inference (examples/inksdk run studio@softloss-20261023; RTX 5060 Ti, 2026-12-21, mcc 4046d51, checked again on
+       6e8ffa9): fp8 activations everywhere but the stem, enc.0.0 and the head (kept as the rules have them). Judged on the
+       task, not on max |dp| (.041 against the 0.05 above): w047's text AUC .9389 against .9390, r .9997 or more on two whole
+       sheets, both layer orders (limits set first: .002 and .999); whole sheets 22% faster than the rules. enc.0.0 in fp8 too:
+       r .911, out. Another studio checkpoint shares this graph: inksdk runs it by the rules (--prec) until it is judged */
+    "studio infer e37837a6252de554 187 f8ff8ff8888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888888fb",
     /* vwt train (RTX PRO 4500 32 GB, 2026-12-10, wf/prec7 40980b3; its graph grew to 208 sites, the old 42-site line
        orphaned): mx4 throughout, the search's 335.6 ms against its f32 397.2, deviation 5.8e-3 (f32 against itself 7.1e-4,
        k=10); benched 348.9 ms a step against the bf16 baseline's 370.0 */

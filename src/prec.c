@@ -1376,6 +1376,7 @@ static char *tab_find(uint64_t sig, uint64_t ssig, int ns, char *who, size_t nw)
     int bx = -1, x;
     /* (the file's lines before the shipped table's; a line of this device over one naming none, else the first) */
     const char *fn = getenv("NWC_PREC_TABLE");
+    if (fn && !strcmp(fn, "none")) return nullptr;   /* (no table: the rules) */
     FILE *f = fn && *fn ? fopen(fn, "r") : nullptr;
     char *line = nullptr;
     size_t cap = 0;

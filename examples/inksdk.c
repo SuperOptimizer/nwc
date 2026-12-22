@@ -7,7 +7,10 @@
        --vol FILE D H W    the surface volume, raw uint8 [D][H][W] at the profile's scale
        --zarr PATH --box Z0 Y0 X0 D H W   or a box of a zarr array (local, uint8)
        --dir f|r|b         directions (default the profile's)
-       --batch N           tiles a step (default the profile's)
+       --batch N           tiles a step (default the profile's; run on a studio profile: 16, the faster)
+       --prec mixed|16bit  studio's number formats on the GPU (docs/nets.md, "Studio: mixed or 16-bit"): mixed (the default of
+                           studio@softloss-20261023) runs all but the first layers and the head in 8 bits; 16bit (the default
+                           of every other checkpoint) for faint marks and final pages
        --tile N            another tile than the profile's (a multiple of 32; the ink_9um nets, which are convolutional)
        --out DIR           forward.f32 / reverse.f32 / mean.f32 / valid.u8 ([H][W])
        --ref DIR           compare with DIR's forward.f32 / reverse.f32 (the SDK's maps, tools: inksdk_ref.py)
@@ -261,7 +264,7 @@ int main(int argc, char **argv)
 {
     if (argc < 2 || ((!strcmp(argv[1], "run") || !strcmp(argv[1], "train")) && argc < 3)) {
         fprintf(stderr, "usage: inksdk list | run PROFILE [--models DIR | --ckpt PATH] (--vol F D H W | --zarr P --box z y x d h w)\n"
-                        "       [--dir f|r|b] [--batch N] [--out DIR] [--ref DIR] [--tiles DIR] [--bench N] [--float] [--tta N]\n");
+                        "       [--dir f|r|b] [--batch N] [--out DIR] [--ref DIR] [--tiles DIR] [--bench N] [--float] [--tta N] [--prec mixed|16bit]\n");
         return 2;
     }
     if (!strcmp(argv[1], "list")) {
@@ -284,7 +287,7 @@ int main(int argc, char **argv)
     int64_t D = 0, H = 0, W = 0, box[6] = {0};
     int dir = p->direction, batch = 0, bench = 0, steps = 100, warmup = -1, tta = 1, mirror = 0;
     int64_t crop = 0, cstride = 0;
-    const char *labf = nullptr, *maskf = nullptr, *save = nullptr;
+    const char *labf = nullptr, *maskf = nullptr, *save = nullptr, *prec = nullptr;
     double lr = 0;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--models") && i + 1 < argc) models = argv[++i];
@@ -298,6 +301,7 @@ int main(int argc, char **argv)
             dir = c == 'f' ? INK_FORWARD : c == 'r' ? INK_REVERSE : INK_BOTH;
         } else if (!strcmp(argv[i], "--tile") && i + 1 < argc) i++;
         else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--prec") && i + 1 < argc) prec = argv[++i];
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--ref") && i + 1 < argc) ref = argv[++i];
         else if (!strcmp(argv[i], "--tiles") && i + 1 < argc) tiles = argv[++i];
@@ -314,6 +318,17 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--lr") && i + 1 < argc) lr = atof(argv[++i]);
         else if (!strcmp(argv[i], "--save") && i + 1 < argc) save = argv[++i];
         else { fprintf(stderr, "inksdk: unknown option %s\n", argv[i]); return 2; }
+    }
+    if (prec && (p->fam != INK_STUDIO || (strcmp(prec, "mixed") && strcmp(prec, "16bit"))))
+        return fprintf(stderr, "inksdk: --prec: mixed or 16bit, the studio profiles only\n"), 2;
+    if (p->fam == INK_STUDIO && !strcmp(argv[1], "run")) {
+        if (!batch) batch = 16;
+        /* (src/prectab.inc's studio line is keyed by the graph, which every studio checkpoint shares, and judged on one of them:
+           the others, and --ckpt, run it only when asked) */
+        if (!prec) prec = !ckpt && !strcmp(p->id, "studio@softloss-20261023") ? "mixed" : "16bit";
+        if (!strcmp(prec, "16bit")) setenv("NWC_PREC_TABLE", "none", 1);
+        else nt_prec_net("studio");   /* (its table line: one orphaned by a graph change is reported) */
+        printf("inksdk: studio in %s\n", !strcmp(prec, "16bit") ? "16 bits (--prec 16bit)" : "8 and 16 bits (--prec mixed)");
     }
     char cpath[1024];
     if (!ckpt && models) snprintf(cpath, sizeof cpath, "%s/%s", models, p->ckpt), ckpt = cpath;
