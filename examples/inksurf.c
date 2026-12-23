@@ -14,7 +14,7 @@
        --tmp DIR          the chunks on their way (default /tmp); --conns N: connections at once (default 64)
 
    The map is ink_infer's on the whole volume: one row of windows at a time, their sums added (ink_set_sums). A family without
-   sums runs on all the rows in one call. Memory: a row of windows and the chunks under it and under the next.
+   sums runs on all the rows in one call. Memory: a row of windows, the chunks under it and two bands of 2 rows of chunks more.
    A run that was stopped goes on from the rows its .u8 files hold: give it the same arguments. */
 #include <errno.h>
 #include <math.h>
@@ -183,7 +183,7 @@ static double rows(int64_t y, int64_t n, uint8_t *vol)
     const double t = ink_now();
     pthread_mutex_lock(&mu);
     const int64_t e = (y + n - 1) / bh + 1;
-    if (want < e + 1) want = e + 1;   /* (and the one after, while the nets run) */
+    if (want < e + 2) want = e + 2;   /* (and the next two while the nets run: a stride of 384 rows may enter two) */
     if (want > last) want = last;
     pthread_cond_broadcast(&cv);
     while (have < e && !failed) pthread_cond_wait(&cv, &mu);

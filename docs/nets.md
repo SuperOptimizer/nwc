@@ -237,9 +237,18 @@ by side on the same rows, and a stopped run goes on where its files end (example
 
 canonical_2um and hecate@2.4um spend 4 windows on each pixel at the profile's tile 256, stride 128. With `--tile 512 --stride 384
 --batch 1` (inksurf: `PROFILE,tile=512,stride=384,batch=1`) they spend 1.8, and take 7.7 s instead of 16.2 to 17.0 for 2048 x 2048 px on an RTX 5060 Ti
-(2026-12-23, mcc 6e8ffa9). The maps are as close to the profile's as those of the profile's own windows moved by half a stride
-(correlation .987 and .985 against .979 and .965 on PHerc0139 w040); AUC on the team's labels, profile's / large windows, w040 and Paris 4
-20231210121321, one 2048 x 2048 square each: hecate .992 / .993 and .949 / .941, canonical .961 / .956 and .917 / .926.
+(2026-12-23, mcc 6e8ffa9). Subsampling before the strided 1x1x1 convs took another 3.5 %. Measured on 2048
+rows across Paris 4 20231210121321 (39980 px, 4.3 cm^2 of papyrus, both nets in one inksurf run from the public bucket), AUC on the team's
+labels; the errors are over the 6 blocks of 2048 columns with enough labels:
+
+| | hecate | canonical | hecate AUC | canonical AUC |
+|---|---|---|---|---|
+| the profile's windows, 16-bit | 361 s | 355 s | .9415 | .9219 |
+| 512 / 384, 16-bit | 176 s | 167 s | .9399 | .9272 |
+| 512 / 384, 8-bit activations (`prec=` a file holding `* 8....`) | 141 s | 134 s | .9405 | .9267 |
+
+8-bit against 16-bit, a block: hecate +.0008 +- .0011, canonical +.0018 +- .0012; correlation .9987 and .9907. Large windows against the
+profile's, a block: hecate -.0066 +- .0035 (a small loss is likely on this scroll; on a PHerc0139 w040 square +.0011), canonical -.0011 +- .0188.
 
 dino3d@guided-78k (scrollprize/ink_3d_dino_guided, lib/ink_dino3d.c; tested in lib/ink_dino3d_test.c) needs 128 layers at 2.4 um, more than the 109 published.
 
