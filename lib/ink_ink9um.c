@@ -434,6 +434,7 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
         memset(num, 0, sizeof(float) * (size_t)(H * W)), memset(den, 0, sizeof(float) * (size_t)(H * W));
         ink_run_piped(m, n, prep_tile, blend_tile, &(job){c, vol, D, H, W, d, by, bx, wm, num, den});
         ran += n;
+        if (d == 1) ink_add_sums(num, den, H * W);
         const int fl = ink_float_maps();
         for (int64_t i = 0; i < H * W; i++) {   /* write_output_tiff, then the adapter's / 255 */
             float p = den[i] > 1e-6f ? num[i] / den[i] : num[i];

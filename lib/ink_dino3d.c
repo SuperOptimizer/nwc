@@ -161,6 +161,7 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
         if (any) ay[run] = y0, ax[run] = x0, run++;
     }
     ink_run_piped(m, run, prep_tile, blend_tile, &(job){vol, H, W, z0, d, T, ay, ax, win, num, den});
+    ink_add_sums(num, den, H * W);
     for (int64_t i = 0; i < H * W; i++) {
         const int ok = vol[zc * H * W + i] > 0;
         fwd[i] = ok && den[i] > 0 ? num[i] / den[i] : 0.0f;

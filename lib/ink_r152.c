@@ -243,6 +243,7 @@ static int64_t canonical_infer(ink_model *m, const uint8_t *vol, int64_t D, int6
     for (int i = 0; i < T * T; i++) win[i] /= mx;
     float *tot = calloc((size_t)(h * w), sizeof(float)), *nrm = calloc((size_t)(h * w), sizeof(float));
     ink_run_piped(m, n, prep_tile, canonical_blend, &(job){vol, nullptr, H, W, lo, w, F, T, 0, 255.0f, ty, tx, win, tot, nrm});
+    if (h == H && w == W) ink_add_sums(tot, nrm, H * W);
     for (int64_t y = 0; y < H; y++)
         for (int64_t x = 0; x < W; x++) {
             const int64_t o = y * w + x;
@@ -296,6 +297,7 @@ static int64_t hecate_infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t
         }
         ink_run_piped(m, k, prep_tile, hecate_blend, &(job){vol, ok, H, W, zs, W, d, p, r == 2, (float)c->divisor, ay, ax, win, num, den});
         run += k;
+        if (r == 1) ink_add_sums(num, den, H * W);
         const int fl = ink_float_maps();
         for (int64_t i = 0; i < H * W; i++) {   /* uint8 rint(255 clip(sum / weight)), then / 255 */
             const float v = fminf(fmaxf(num[i] / den[i], 0), 1);

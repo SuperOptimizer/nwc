@@ -395,6 +395,14 @@ static void *pipe_blend(void *v)
     }
     return nullptr;
 }
+static float *sum_num, *sum_den;
+void ink_set_sums(float *num, float *den) { sum_num = num, sum_den = den; }
+int ink_has_sums(const ink_profile *p) { return p->fam == INK_CANONICAL || p->fam == INK_HECATE || p->fam == INK_INK9UM || p->fam == INK_DINO3D; }
+void ink_add_sums(const float *num, const float *den, int64_t n)
+{
+    if (!sum_num) return;
+    for (int64_t i = 0; i < n; i++) sum_num[i] += num[i], sum_den[i] += den[i];
+}
 void ink_run_piped(ink_model *m, int64_t n, void (*prep)(void *, int64_t, float *), void (*blend)(void *, int64_t, const float *), void *arg)
 {
     if (n <= 0) return;
