@@ -11,7 +11,12 @@
        --prec mixed|16bit  studio's number formats on the GPU (docs/nets.md, "Studio: mixed or 16-bit"): mixed (the default of
                            studio@softloss-20261023) runs all but the first layers and the head in 8 bits; 16bit (the default
                            of every other checkpoint) for faint marks and final pages
-       --tile N            another tile than the profile's (a multiple of 32; the ink_9um nets, which are convolutional)
+       --tile N            another tile than the profile's (a multiple of 32, of 64 for dino3d; the ink_9um nets, canonical_2um,
+                           hecate@2.4um, gambiarra and dino3d, which are convolutional), at the same ratio of stride to tile
+       --stride N          another stride than the profile's (those nets but the ink_9um ones, and studio: 96 is its crop, one
+                           window a pixel); fewer windows a pixel, the same blend
+       --shift N           the volume from its row N and column N on: the same surface under another window grid (how far a map
+                           depends on the grid is what a longer stride's difference is judged against)
        --out DIR           forward.f32 / reverse.f32 / mean.f32 / valid.u8 ([H][W])
        --ref DIR           compare with DIR's forward.f32 / reverse.f32 (the SDK's maps, tools: inksdk_ref.py)
        --tiles DIR         instead of the pipeline: the net on DIR/tiles_x.f32 ([n][depth][tile][tile], prepared) against
@@ -277,16 +282,25 @@ int main(int argc, char **argv)
     }
     const ink_profile *p = ink_profile_find(argv[2]);
     if (!p) { fprintf(stderr, "inksdk: unknown profile %s (inksdk list)\n", argv[2]); return 2; }
-    ink_profile pt = *p;   /* --tile N */
+    ink_profile pt = *p;   /* --tile N, --stride N */
+    const int r3d = p->fam == INK_CANONICAL || p->fam == INK_HECATE || p->fam == INK_GAMBIARRA || p->fam == INK_DINO3D;
     for (int i = 3; i + 1 < argc; i++)
         if (!strcmp(argv[i], "--tile")) {
-            pt.tile = atoi(argv[i + 1]), pt.stride = pt.tile / 2, p = &pt;
-            if (p->fam != INK_INK9UM || pt.tile < 64 || pt.tile % 32) return fprintf(stderr, "inksdk: --tile: a multiple of 32, ink_9um's nets only\n"), 2;
+            pt.tile = atoi(argv[i + 1]), pt.stride = (int)((int64_t)p->stride * pt.tile / p->tile);
+            if ((p->fam != INK_INK9UM && !r3d) || pt.tile < 64 || pt.tile % (p->fam == INK_DINO3D ? 64 : 32))
+                return fprintf(stderr, "inksdk: --tile: a multiple of 32 (dino3d: 64), the ink_9um, 2.4 um and gambiarra nets only\n"), 2;
         }
+    for (int i = 3; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--stride")) {
+            pt.stride = atoi(argv[i + 1]);
+            if ((!r3d && p->fam != INK_STUDIO) || pt.stride < 1 || pt.stride > (p->fam == INK_STUDIO ? 96 : pt.tile))
+                return fprintf(stderr, "inksdk: --stride: 1 to the tile (studio: 96), not the ink_9um nets\n"), 2;
+        }
+    p = &pt;
     const char *models = nullptr, *ckpt = nullptr, *volf = nullptr, *zarr = nullptr, *out = nullptr, *ref = nullptr, *tiles = nullptr;
     int64_t D = 0, H = 0, W = 0, box[6] = {0};
     int dir = p->direction, batch = 0, bench = 0, steps = 100, warmup = -1, tta = 1, mirror = 0;
-    int64_t crop = 0, cstride = 0;
+    int64_t crop = 0, cstride = 0, shift = 0;
     const char *labf = nullptr, *maskf = nullptr, *save = nullptr, *prec = nullptr;
     double lr = 0;
     for (int i = 3; i < argc; i++) {
@@ -299,7 +313,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--dir") && i + 1 < argc) {
             const char c = argv[++i][0];
             dir = c == 'f' ? INK_FORWARD : c == 'r' ? INK_REVERSE : INK_BOTH;
-        } else if (!strcmp(argv[i], "--tile") && i + 1 < argc) i++;
+        } else if ((!strcmp(argv[i], "--tile") || !strcmp(argv[i], "--stride")) && i + 1 < argc) i++;
+        else if (!strcmp(argv[i], "--shift") && i + 1 < argc) shift = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--prec") && i + 1 < argc) prec = argv[++i];
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
@@ -377,6 +392,12 @@ int main(int argc, char **argv)
     } else {
         fprintf(stderr, "inksdk: no volume (--vol or --zarr)\n");
         return 2;
+    }
+    if (shift > 0 && shift < H && shift < W) {
+        const int64_t h = H - shift, w = W - shift;
+        for (int64_t z = 0; z < D; z++)
+            for (int64_t y = 0; y < h; y++) memmove(vol + (z * h + y) * w, vol + (z * H + y + shift) * W + shift, (size_t)w);
+        H = h, W = w;
     }
     if (!strcmp(argv[1], "train")) {
         int64_t ll = 0, lm = 0;
