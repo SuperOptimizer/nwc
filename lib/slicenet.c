@@ -61,7 +61,9 @@ static nt res(const sp *p, nt x, const char *pre, int l, int k)
     nt h = conv(p, act(p, x, a[0]), c, 3, 1, NT_SL_HE, a[1]);
     return nt_add(x, conv(p, act(p, h, a[2]), c, 3, 1, NT_SL_ZERO, a[3]));
 }
-/* (the slope and line heads start random: from zero they send nothing back, the levels below follow the slope alone and the
+/* (the convs between levels have no activation before them: HE's gain of 2 in variance a conv would make the deep, smooth part
+   thousands of times the picture's detail by the time it is back at the top, and the sheet lines are then never learnt)
+   (the slope and line heads start random: from zero they send nothing back, the levels below follow the slope alone and the
    lines stay unlearnt for thousands of steps) */
 static nt head(const sp *p, nt x, int64_t co, int init, const char *nm)
 {
@@ -149,7 +151,7 @@ void nt_slice_forward(const nt_slice_cfg *c, nt x, nt geo, nt_slice_out *o, nt_s
     nt h = conv(p, v, c->w[0], 3, 1, NT_SL_HE, "in"), sk[NT_SL_MAXL];
     char nm[32];
     for (int l = 0; l < L; l++) {
-        if (l) snprintf(nm, sizeof nm, "down.%d", l), h = conv(p, h, c->w[l], 3, 2, NT_SL_HE, nm);
+        if (l) snprintf(nm, sizeof nm, "down.%d", l), h = conv(p, h, c->w[l], 3, 2, NT_SL_NORMAL, nm);
         for (int b = 0; b < c->nb[l]; b++) h = res(p, h, "enc", l, b);
         sk[l] = h;
     }
@@ -179,7 +181,7 @@ void nt_slice_forward(const nt_slice_cfg *c, nt x, nt geo, nt_slice_out *o, nt_s
     const int64_t h4 = H / 4, w4 = W / 4;
     for (int l = L - 2; l >= 0; l--) {
         snprintf(nm, sizeof nm, "up.%d", l);
-        h = nt_add(nt_upsample_nearest(conv(p, h, c->w[l], 1, 1, NT_SL_HE, nm), (int[]){2, 2}), sk[l]);
+        h = nt_add(nt_upsample_nearest(conv(p, h, c->w[l], 1, 1, NT_SL_NORMAL, nm), (int[]){2, 2}), sk[l]);
         for (int b = 0; b < c->nb[l]; b++) h = res(p, h, "dec", l, b);
         if (l == q4 + 1) {
             nt e = nt_upsample_linear(head(p, nt_detach(h), 1, NT_SL_ZERO, "err"), (int64_t[]){h4, w4}, 0);
