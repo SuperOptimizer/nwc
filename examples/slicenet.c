@@ -1,5 +1,6 @@
 /* slicenet: trains and runs the whole-slice net of include/nt_slice.h (sheet lines at full size, turn numbers at a quarter).
-     slicenet train OUT data=LIST[,LIST..] [steps=4000 lr=4e-4 aug=1 seed=1 warm=200 every=500 val=LIST workers=6 maxmin=0 resume=CKPT wt=1,.05,.05,.01,.2]
+     slicenet train OUT data=LIST[,LIST..] [steps=4000 lr=4e-4 aug=1 seed=1 warm=200 every=500 val=LIST workers=6 maxmin=0 resume=CKPT wt=1,.05,.05,.01,.2
+                         crop=1024 cropsteps=0 mix=0]   (windows of crop pixels with sheet lines: for the first cropsteps steps, then a share mix of them)
      slicenet eval CKPT data=LIST [dump=DIR]       scores each slice whole; dump: the outputs, for other scorers
      slicenet bench H W [C=1 steps=5 infer=0]      random data: seconds a step and the memory plan
      slicenet check data=LIST [aug=1 dump=DIR]     builds the samples only (no net), prints them
@@ -128,7 +129,8 @@ static inline int turn_at(const slc *s, double y, double x, int bit, float *u)
     return 1;
 }
 /* the slice whole, turned by any angle, mirrored and scaled .9 to 1.1 (aug), its grey values changed a little; aug 0: cut to the papyrus */
-static sample *sample_make(const slc *s, rng r, int aug, int step)
+/* crop: a window of crop x crop pixels at a random place with sheet lines instead (null if the slice has none) */
+static sample *sample_make(const slc *s, rng r, int aug, int step, int crop)
 {
     const double t0 = now();
     sample *o = calloc(1, sizeof *o);
@@ -143,8 +145,19 @@ static sample *sample_make(const slc *s, rng r, int aug, int step)
                 for (int d = 0; d < 2; d++) lo[d] = fmin(lo[d], p[d]), hi[d] = fmax(hi[d], p[d] + 1);
             }
     if (lo[0] > hi[0]) die(s->name, "an empty slice");
-    const int64_t C = o->C = s->C, H = o->H = canvas(hi[0] - lo[0] + 2 * MARGIN, step), W = o->W = canvas(hi[1] - lo[1] + 2 * MARGIN, step), h4 = H / 4, w4 = W / 4;
+    const int64_t C = o->C = s->C, H = o->H = crop ? crop : canvas(hi[0] - lo[0] + 2 * MARGIN, step), W = o->W = crop ? crop : canvas(hi[1] - lo[1] + 2 * MARGIN, step), h4 = H / 4, w4 = W / 4;
     double sh[2] = {(double)H / 2 - (lo[0] + hi[0]) / 2, (double)W / 2 - (lo[1] + hi[1]) / 2};
+    if (crop) {
+        int t = 0;
+        for (; t < 400; t++) {
+            const int64_t i = (int64_t)(rn(&r) % (uint64_t)(s->H / 2 * (s->W / 2)));
+            if (!(s->v[i] & 2)) continue;
+            const double y = (double)(i / (s->W / 2)) * 2, x = (double)(i % (s->W / 2)) * 2;
+            sh[0] = (double)H * rr(&r, 0.25, 0.75) - (R[0][0] * y + R[0][1] * x), sh[1] = (double)W * rr(&r, 0.25, 0.75) - (R[1][0] * y + R[1][1] * x);
+            break;
+        }
+        if (t == 400) return free(o), nullptr;
+    }
     if (!aug) sh[0] = floor(sh[0]), sh[1] = floor(sh[1]);   /* (whole pixels: the slice's own bytes) */
     const double det = R[0][0] * R[1][1] - R[0][1] * R[1][0], I[2][2] = {{R[1][1] / det, -R[0][1] / det}, {-R[1][0] / det, R[0][0] / det}};
     o->x = nt_host_alloc((size_t)(C * H * W)), o->ph = nt_host_alloc((size_t)(H * W));
@@ -227,15 +240,17 @@ static sample *sample_make(const slc *s, rng r, int aug, int step)
 
 /* samples made ahead by threads: sample k is a function of (seed, k) alone, handed out in order */
 enum { QN = 32 };
-static struct { list *l; int nl, aug, step, n, stop; uint64_t seed; int64_t next, out; sample *q[QN]; pthread_mutex_t m; pthread_cond_t c; pthread_t th[32]; } F;
+static struct { list *l; int nl, aug, step, n, stop, crop; double mix; uint64_t seed; int64_t next, out, ncrop; sample *q[QN]; pthread_mutex_t m; pthread_cond_t c; pthread_t th[32]; } F;
 static sample *draw(int64_t k)
 {
     for (int t = 0;; t++) {
         rng r = F.seed * 0x9e3779b97f4a7c15ull ^ (uint64_t)k * 0xd1b54a32d192ed03ull ^ (uint64_t)t << 48;
         const list *l = &F.l[rn(&r) % (uint64_t)F.nl];
         slc s = slc_read(l->p[rn(&r) % (uint64_t)l->n]);
-        sample *o = sample_make(&s, r, F.aug, F.step);
+        rng q = F.seed + (uint64_t)k * 0x8cb92ba72f3d8dd7ull;
+        sample *o = sample_make(&s, r, F.aug, F.step, k < F.ncrop || ru(&q) < F.mix ? F.crop : 0);
         slc_free(&s);
+        if (!o) { if (t > 50) die("train", "no slice with sheet lines in 50 draws"); continue; }
         o->k = k;
         if (o->ok) return o;
         if (t > 50) die(o->name, "no usable slice in 50 draws");
@@ -409,7 +424,7 @@ static void evaluate(const list *l, int avg, const char *dump)
     score all = {0};
     for (int i = 0; i < l->n; i++) {
         slc f = slc_read(l->p[i]);
-        sample *s = sample_make(&f, 1, 0, nt_slice_step(&CFG));
+        sample *s = sample_make(&f, 1, 0, nt_slice_step(&CFG), 0);
         slc_free(&f);
         const size_t n4 = (size_t)(s->H / 4 * (s->W / 4)), n1 = (size_t)(s->H * s->W);
         float *u = nt_host_alloc(n4 * 4), *ln = nt_host_alloc(n1 * 8), *e = nt_host_alloc(n4 * 4), *sl = nt_host_alloc(n4 * 4);
@@ -518,6 +533,7 @@ static int train(int argc, char **argv)
     if (!res && !stat(ck, &st)) res = ck;   /* (an interrupted run goes on) */
     if (res && nt_load_opt(res, &opt)) die(res, "cannot load");
     printf("slicenet: %.2fM parameters, %d lists, from step %lld to %lld\n", (double)NP.count / 1e6, nl, (long long)opt.t, (long long)steps), fflush(stdout);
+    F.crop = (int)num_of(argc, argv, "crop", 1024), F.ncrop = (int64_t)num_of(argc, argv, "cropsteps", 0), F.mix = num_of(argc, argv, "mix", 0);
     feed_start(l, nl, (int)num_of(argc, argv, "aug", 1), nt_slice_step(&CFG), seed, opt.t, (int)num_of(argc, argv, "workers", 6));
     double av[NL] = {0}, t0 = now(), tl = t0, tw = 0, tm = 0;
     int64_t shapes[64][2], na = 0, bad = 0;
@@ -616,7 +632,8 @@ int main(int argc, char **argv)
         list l = list_read(data);
         for (int i = 0; i < l.n; i++) {
             slc f = slc_read(l.p[i]);
-            sample *s = sample_make(&f, (uint64_t)i + 1, (int)num_of(argc, argv, "aug", 1), nt_slice_step(&CFG));
+            sample *s = sample_make(&f, (uint64_t)i + 1, (int)num_of(argc, argv, "aug", 1), nt_slice_step(&CFG), (int)num_of(argc, argv, "crop", 0));
+            if (!s) { printf("%s: no sheet lines\n", f.name), slc_free(&f); continue; }
             int64_t k = 0, p = 0, j = 0, a = 0;
             for (int64_t q = 0; q < s->H / 4 * (s->W / 4); q++) k += s->w[q] > 0;
             for (int64_t q = 0; q < s->H * s->W; q++) p += s->ph[q] < 252, a += s->x[q] > 0;
