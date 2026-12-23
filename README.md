@@ -41,6 +41,34 @@ beside other processes, its own and libcuda's, on one GPU (testmodes at -j 8 und
 same card, 24 rounds clean, 2026-12-14). NVIDIA's assembler (`NWC_SASS=ptxas`, a gate's ref suite) is libcuda's: mcuda
 takes libcuda by default where it is asked for.
 
+### Windows
+
+nwc builds and runs as a native Windows program, without WSL and without another compiler: microc's `mcc.exe` compiles nwc and,
+at run time, its kernels; mcuda takes the GPU through NVIDIA's `nvcuda.dll` (nvrm is Linux only), with our own SASS as on Linux.
+Tested with mcc fa528d2 on Windows 11 and an RTX 5080 Laptop. In Git Bash:
+
+    M=C:/path/to/mcc                         # an install of microc's rootfs/mkwininstall.sh: mcc.exe, microbuild.exe, bin/ (our sh and tools)
+    $M/mcc.exe make MCC=$M/mcc.exe -j16 all examples      # out/nwc.exe, out/libnwc.a, out/examples/... (out, not build: the file BUILD is in the way)
+    export NWC_MCC=$M/mcc.exe NWC_CACHE=C:/path/to/cache PATH="$PATH:/c/path/to/mcc/bin"
+    out/nwc.exe test --quick
+    NWC_BACKEND=cpu MCUDA_BACKEND=cpu out/nwc.exe test    # the CPU suite
+    NWC_BIN=out/nwc.exe scripts/testmodes.sh              # the GPU suite in its four modes
+
+- `NWC_MCC` and `NWC_CACHE` take paths as Windows writes them (`C:/...`). `scripts/` other than `testmodes.sh` have not been tried there.
+- A GPU job started while another holds the lock of your choice waits with `$M/bin/flock.exe FILE CMD...`.
+- `nwc test` there (2026-12-23, cold caches): 184 passed and 27 skipped on the CPU, 209 passed and 2 skipped (sm_100a / sm_103a only) in
+  each of the four GPU modes.
+- Step times on that laptop, untuned, warm cache, min / median ms of 10 steps:
+
+  | net | `NWC_GEMM=bf16` train | infer | `NWC_ACT=fp8` train | infer |
+  |---|---|---|---|---|
+  | ufsm_tiny (96^3, B2) | 44.4 / 50.8 | 10.8 / 10.9 | 31.3 / 32.0 | 9.5 / 9.7 |
+  | ultra (128^3) | 56.6 / 58.2 | 21.8 / 22.5 | 69.1 / 70.3 | 20.9 / 21.2 |
+  | reader_v3 (17x384x384, B4) | 148.9 / 162.9 | 31.2 / 32.8 | 108.2 / 114.7 | 25.8 / 29.7 |
+  | winding (192^3, `WINDING_SYNC=1`) | 1355 / 1370 | 396 / 405 | 1105 / 1111 | 360 / 372 |
+- mcc itself builds on Windows too (microc: `libc/mkwinlibc.sh`, `cuda/mkcuda.sh` with `CUDA_FLAVOURS=windows-x64`,
+  `rootfs/mkwininstall.sh`, each given `mcc.exe`; tests: `tests/win.sh`, `tests/winself.sh`).
+
 Tests register with `NWC_TEST(name)` after `static int test_name(void)` (0 pass, `NWC_SKIP` skip) in any `*_test.c`,
 or `NWC_TEST_F(name, flags)`: `NWC_T_QUICK` (in `--quick`), `NWC_T_SOLO` (runs alone), `NWC_T_TUNE` (keeps the tuner,
 the schedule search and the precompile workers on), `NWC_T_PLAIN` (runs with `NWC_ACT*` unset: inherently f32, as
