@@ -365,6 +365,24 @@ static const struct nwc_libm libm = {expf, logf, sqrtf, tanhf, sinf, cosf, floor
 static int backend = -1;
 static jprog **tab;
 static size_t tabcap, tabn;
+/* The memory given back to the driver, the last ranges of it: a captured graph holds the allocations it was captured with, not
+   their addresses. One freed and another made at the same address (the shared arena grown) looks like the same binding; Linux's
+   driver replays such a graph on whatever is mapped there now, Windows' refuses it ("invalid argument") */
+static struct { const char *p; size_t n; } gfree[64];
+static uint64_t ngfree;
+void nwc_gfreed(const void *p, size_t n)
+{
+    const uint64_t k = __atomic_fetch_add(&ngfree, 1, __ATOMIC_RELAXED) % 64;
+    gfree[k].p = p, gfree[k].n = n;
+}
+static int gfreed_since(uint64_t seen, void *const *b, int n)   /* one of b[0 .. n) in a range freed since seen */
+{
+    if (ngfree - seen > 64) return 1;
+    for (uint64_t k = seen; k < ngfree; k++)
+        for (int i = 0; i < n; i++)
+            if ((const char *)b[i] >= gfree[k % 64].p && (const char *)b[i] < gfree[k % 64].p + gfree[k % 64].n) return 1;
+    return 0;
+}
 static struct { void *ptr; size_t bytes; int users; } sharena;   /* (the arena the GPU programs share: arena_alloc) */
 /* every program on the shared arena, the cached steps' and the trials' (prec.c, joint.c: built outside the cache), each pointed at
    a grown arena: a trial program kept across another's build (joint.c's candidate, then its A/B's f32 reference, larger) had
@@ -519,12 +537,12 @@ void nwc_jit_free_node(nt_node *t)
 {
     if (t->op == OP_PARAM) {
         free(t->hbuf);
-        if (t->dbuf) cudaFree(t->dbuf);
+        if (t->dbuf) nwc_gfreed(t->dbuf, pbytes(t)), cudaFree(t->dbuf);
         t->hbuf = nullptr, t->dbuf = nullptr;
         nwc_dp_free_node(t);
     }
     if (t->xbuf) {
-        if (t->xdev) cudaFree(t->xbuf), dev_reads -= (int64_t)t->xdbytes, dev_nreads--, t->xdbytes = 0;
+        if (t->xdev) nwc_gfreed(t->xbuf, t->xdbytes), cudaFree(t->xbuf), dev_reads -= (int64_t)t->xdbytes, dev_nreads--, t->xdbytes = 0;
         else free(t->xbuf);
         t->xbuf = nullptr;
     }
@@ -550,7 +568,7 @@ void nt_host_free(void *p)
 {
     for (int i = 0; i < nhb; i++)
         if (hbs[i].p == p) {
-            if (hbs[i].pinned) cudaFreeHost(p);
+            if (hbs[i].pinned) nwc_gfreed(p, hbs[i].n), cudaFreeHost(p);
             else free(p);
             hbs[i] = hbs[--nhb];
             return;
@@ -658,7 +676,7 @@ void nwc_raw_free(void *p)
             const size_t budget = rawpeak > (1ull << 30) ? rawpeak : (1ull << 30);
             for (int j = 0; j < nraw && rawidle > budget; j++)
                 if (raws[j].idle && j != i) {
-                    if (raws[j].pinned) cudaFreeHost(raws[j].p);
+                    if (raws[j].pinned) nwc_gfreed(raws[j].p, raws[j].n), cudaFreeHost(raws[j].p);
                     else free(raws[j].p);
                     rawidle -= raws[j].n, raws[j--] = raws[--nraw];
                     if (i == nraw) i = j + 1;
@@ -2093,7 +2111,7 @@ static void arena_alloc(jprog *p)
     if (p->arena_bytes > sharena.bytes) {
         retire();
         ck(cudaDeviceSynchronize(), "arena grow");
-        if (sharena.ptr) cudaFree(sharena.ptr), sharena.ptr = nullptr;
+        if (sharena.ptr) nwc_gfreed(sharena.ptr, sharena.bytes), cudaFree(sharena.ptr), sharena.ptr = nullptr;
         const size_t was = sharena.bytes;
         sharena.bytes = 0;
         arena_alloc_own(p);   /* (out of memory: says so and stops) */
@@ -3715,6 +3733,8 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
         same = !memcmp(p->gB, B, (size_t)p->nslot * sizeof *B) && !memcmp(p->gdst, dstp, (size_t)p->nroot * sizeof *dstp) &&
                nwc_plan_xhost(p) == p->gxh;
         if (!same && ++p->gcaptures > 3) p->nograph = 1;   /* its buffers keep changing: not worth capturing again */
+        if (same && ngfree != p->gfree) same = !gfreed_since(p->gfree, B, p->nslot) && !gfreed_since(p->gfree, dstp, p->nroot) && !gfreed_since(p->gfree, &p->gxh, 1);
+        if (same) p->gfree = ngfree;
     }
     if (!(usable && p->gexec && same)) gdt.prev = 0;   /* (not a replay: no gap to the next one) */
     if (usable && p->gexec && same) {
@@ -3739,7 +3759,7 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
         cudaGraphDestroy(g);
         if (!p->gB) p->gB = malloc((size_t)p->nslot * sizeof *B), p->gdst = malloc((size_t)p->nroot * sizeof *dstp);
         memcpy(p->gB, B, (size_t)p->nslot * sizeof *B), memcpy(p->gdst, dstp, (size_t)p->nroot * sizeof *dstp);
-        p->gxh = p->nxf ? p->xs.xhost : nullptr;
+        p->gxh = p->nxf ? p->xs.xhost : nullptr, p->gfree = ngfree;
         ck(cudaGraphLaunch((cudaGraphExec_t)p->gexec, gstream), "graph launch");
     } else {
         enqueue_kernels(p, B);
@@ -3804,7 +3824,7 @@ static void prog_drop(jprog *p)
                 if (p->ashared) {
                     for (int i = 0; i < nshp; i++)
                         if (shp[i] == p) shp[i--] = shp[--nshp];
-                    if (!--sharena.users) cudaFree(sharena.ptr), sharena.ptr = nullptr, sharena.bytes = 0;
+                    if (!--sharena.users) nwc_gfreed(sharena.ptr, sharena.bytes), cudaFree(sharena.ptr), sharena.ptr = nullptr, sharena.bytes = 0;
                 } else if (p->arena) cudaFree(p->arena);
                 if (p->gexec) cudaGraphExecDestroy((cudaGraphExec_t)p->gexec);
                 for (int r = 0; p->ostage && r < p->nroot; r++)

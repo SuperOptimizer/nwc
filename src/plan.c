@@ -2157,6 +2157,7 @@ static void *nwc_pin_alloc0(size_t n, int *reg)
 static void nwc_pin_free(void *h, size_t n, int reg)
 {
     __atomic_fetch_sub(&pin_bytes, n, __ATOMIC_RELAXED);
+    nwc_gfreed(h, n);
     if (!reg) {
         cudaFreeHost(h);
         return;

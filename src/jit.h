@@ -289,6 +289,7 @@ typedef struct jprog {
     void *gexec;                      /* cudaGraphExec_t */
     void **gB, **gdst;                /* the bindings it was captured with */
     void *gxh;                        /* and the host room its transfers used (nwc_plan_xhost) */
+    uint64_t gfree;                   /* and how many allocations had been freed then (jit.c nwc_gfreed) */
     int gruns, gcaptures, nograph;
     uint64_t srn;   /* its runs so far: stochastic rounding's step (nwc.h nwc_sr_set) */
     int nrep;                         /* data parallel: the replicas its all-reduces span (0: none) */
@@ -499,6 +500,7 @@ void nwc_plan_xfer_on(jprog *, int i, void **B, void *stream, jxstate *);   /* (
 double nwc_kern_floor(const kern *);   /* a kernel's roofline floor on this GPU, seconds (a lower bound; 0: no GPU) */
 int nwc_plan_jointime(void);   /* NWC_JOIN_TIME: each overlapped transfer's join timed (uncaptured) */
 void *nwc_plan_xhost(jprog *);   /* the host room its transfers use now (the shared one fetched, grown if need be) */
+void nwc_gfreed(const void *p, size_t n);   /* called before memory a captured graph may hold is freed (jit.c) */
 void nwc_plan_xstate_free(const jprog *, jxstate *);
 size_t nwc_plan_pin_bytes(void);   /* (the offloads' pinned host rooms held, bytes: NWC_HOST_REPORT) */
 void nwc_host_report(void);   /* (jit.c, NWC_HOST_REPORT: after a step) */
