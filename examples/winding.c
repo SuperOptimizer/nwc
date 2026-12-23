@@ -1016,6 +1016,11 @@ static void canonical_frame(const double *nz, float *fr)   /* canonical_frame_to
     unit3(c, tu);
     for (int i = 0; i < 3; i++) fr[i] = (float)tu[i], fr[3 + i] = (float)tv[i], fr[6 + i] = (float)n[i];
 }
+static int cmpd(const void *a, const void *b)
+{
+    const double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
 static int cmpf(const void *a, const void *b) { const float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
 static float median_of(const float *v, const int *idx, int n, float *tmp)   /* torch.median: the lower middle */
 {
@@ -2614,7 +2619,7 @@ int main(int argc, char **argv)
     float loss = 0, *gdump[NGRADS] = {0};
     int64_t gn_[NGRADS] = {0};
     const int total = steps + bench;
-    double tmin = 1e30, tsum = 0, tb0 = 0;
+    double tmin = 1e30, tsum = 0, tb0 = 0, *bt = calloc((size_t)bench + 1, sizeof *bt);
     const int async = !train && !getenv("WINDING_SYNC");
     /* train --bench: the timed steps launched async too (the next step's trace, gradient and graph key built on the host while
        the device runs this one: synchronous, the host's ~107 ms a step left the device idle, and a loaded host stretched it - the
@@ -2667,7 +2672,7 @@ int main(int argc, char **argv)
         if (sa) nt_step_end_async();
         else nt_step_end();
         const double dt = now() - ts;
-        if (s >= steps) tmin = dt < tmin ? dt : tmin, tsum += dt;
+        if (s >= steps) tmin = dt < tmin ? dt : tmin, tsum += dt, bt[s - steps] = dt;
         if (train && sa) printf("step %d launched %.1f ms (step %d loss %.8f)\n", s, 1e3 * dt, s - 1, loss);
         else if (train) printf("step %d loss %.8f %.1f ms\n", s, loss, 1e3 * dt);
         if (getenv("WINDING_PCHECK"))   /* debug: parameters gone non-finite */
@@ -2720,6 +2725,11 @@ int main(int argc, char **argv)
     nt_sync();   /* (the last step's outputs) */
     if (tasync) printf("step %d loss %.8f\n", total - 1, loss);
     if ((async || tasync) && bench) tmin = tsum / bench > 0 ? (now() - tb0) / bench : tmin, tsum = tmin * bench;   /* (a step's own time is its launch: the throughput) */
+    if (bench && !async && !tasync) {   /* (WINDING_SYNC=1: each step waited for, so each has a time) */
+        qsort(bt, (size_t)bench, sizeof *bt, cmpd);
+        printf("winding: %s step median %.1f ms\n", train ? "train" : "infer", 1e3 * (bt[(bench - 1) / 2] + bt[bench / 2]) / 2);
+    }
+    free(bt);
     if (bench) printf("winding: %s step min %.1f ms, mean %.1f ms over %d\n", train ? "train" : "infer", 1e3 * tmin, 1e3 * tsum / bench, bench);
     if (!train) {
         compare(ref, "enc_band", o_band, V, 1), compare(ref, "enc_normal", o_normal, 3 * V, 3), compare(ref, "enc_embedding", o_emb, EDIM * V, EDIM);

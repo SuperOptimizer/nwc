@@ -16,7 +16,7 @@
        --ref DIR           compare with DIR's forward.f32 / reverse.f32 (the SDK's maps, tools: inksdk_ref.py)
        --tiles DIR         instead of the pipeline: the net on DIR/tiles_x.f32 ([n][depth][tile][tile], prepared) against
                            DIR/tiles_y.f32 ([n][tile][tile] probabilities)
-       --bench N           run the pipeline N more times, report the fastest
+       --bench N           run the pipeline N more times, report the fastest and the median
        --float             the maps before the SDK's 8-bit write (precision comparisons: scripts/mapcmp.py)
        --tta N             test-time augmentation: the pipeline on N of the 8 in-plane dihedral transforms of the volume
                            (identity, flip x, flip y, rotate 180, transpose, rotate 90, rotate 270, anti-transpose; N = 1, 2,
@@ -42,6 +42,11 @@
 #include "nt_data.h"
 #include "nt_ink.h"
 
+static int cmp_dbl(const void *a, const void *b)
+{
+    const double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
 static void *readall(const char *path, int64_t *len)
 {
     FILE *f = fopen(path, "rb");
@@ -443,13 +448,15 @@ int main(int argc, char **argv)
     if (tta > 1) s.tiles = n, s.step_s = ink_now() - tt0, s.host_s = 0;
     printf("inksdk: %lld x %lld x %lld, %lld tiles in %lld steps: %.2f s (steps %.2f s, host %.2f s)\n", (long long)D, (long long)H, (long long)W,
            (long long)s.tiles, (long long)s.steps, s.step_s + s.host_s, s.step_s, s.host_s);
-    double best = 1e30;
+    double best = 1e30, *bt = calloc((size_t)bench + 1, sizeof *bt);
     for (int b = 0; b < bench; b++) {
         ink_infer(m, vol, D, H, W, dir, fwd, rev, valid);
         s = ink_last_stats();
-        best = fmin(best, s.step_s + s.host_s);
+        best = fmin(best, bt[b] = s.step_s + s.host_s);
     }
-    if (bench) printf("inksdk: bench %s: fastest of %d %.3f s (%.1f tiles/s)\n", p->id, bench, best, (double)s.tiles / best);
+    qsort(bt, (size_t)bench, sizeof *bt, cmp_dbl);
+    if (bench) printf("inksdk: bench %s: fastest of %d %.3f s (%.1f tiles/s), median %.3f s\n", p->id, bench, best, (double)s.tiles / best, (bt[(bench - 1) / 2] + bt[bench / 2]) / 2);
+    free(bt);
     float *mean = malloc(sizeof(float) * (size_t)(H * W));
     for (int64_t i = 0; i < H * W; i++) mean[i] = (fwd[i] + rev[i]) / 2;
     if (out) {
