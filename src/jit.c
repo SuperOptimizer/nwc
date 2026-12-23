@@ -2854,7 +2854,10 @@ static void dev_measure(double *mhz, double *gbs)
             if (x) cudaMemset(x, 0, (size_t)n * 16);
             if (r) cudaMemset(r, 0, 16);
             if (!x) fprintf(stderr, "nwc: calib: no device memory for the copy test: the spec bandwidth, nothing cached\n");
-            unsigned g[3] = {(unsigned)blocks, 1, 1}, bl[3] = {256, 1, 1};
+            /* (mcuda's CPU emulator runs the threads in turn, each its 100 ms: one of them there. All of them took over 20 minutes,
+               and whichever test met a cold cache first ran out of its time) */
+            const int emu = !strcmp(mcuda_backend(), "cpu");
+            unsigned g[3] = {emu ? 1 : (unsigned)blocks, 1, 1}, bl[3] = {emu ? 1 : 256, 1, 1};
             void *a1[2] = {&o, &r};
             double best = 0;
             for (int rep = 0; o && rep < 3; rep++) {   /* the first loads the kernel; the best of the others */
@@ -2867,7 +2870,7 @@ static void dev_measure(double *mhz, double *gbs)
             }
             cm = best;
             long nn = n;
-            g[0] = 1024;   /* 4 x 1024 x 256 divides n */
+            g[0] = 1024, bl[0] = 256;   /* 4 x 1024 x 256 divides n */
             void *a2[3] = {&x, &y, &nn};
             double bt = 1e30;
             for (int rep = 0; x && rep < 6; rep++) {
