@@ -54,7 +54,7 @@ Tested with mcc fa528d2 on Windows 11 and an RTX 5080 Laptop. In Git Bash:
     NWC_BACKEND=cpu MCUDA_BACKEND=cpu out/nwc.exe test    # the CPU suite
     NWC_BIN=out/nwc.exe scripts/testmodes.sh              # the GPU suite in its four modes
 
-- `NWC_MCC` and `NWC_CACHE` take paths as Windows writes them (`C:/...`). of `scripts/`, only `testmodes.sh` and `windows/` have been tried there.
+- `NWC_MCC` and `NWC_CACHE` take paths as Windows writes them (`C:/...`). Of `scripts/`, only `testmodes.sh` and `windows/` have been tried there.
 - A GPU job started while another holds the lock of your choice waits with `$M/bin/flock.exe FILE CMD...`.
 - `nwc test` there (2026-12-23, cold caches): 184 passed and 27 skipped on the CPU, 209 passed and 2 skipped (sm_100a / sm_103a only) in
   each of the four GPU modes.
