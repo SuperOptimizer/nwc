@@ -101,6 +101,44 @@ static double pct(const int64_t *h, int64_t n, double q)
     return a + (r - (double)lo) * (b - a);
 }
 
+typedef struct {
+    const uint8_t *vol;
+    int64_t H, W, z0;
+    int d, T;
+    const int64_t *ay, *ax;
+    const float *win;
+    float *num, *den;
+} job;
+static void prep_tile(void *v, int64_t i, float *xi)
+{
+    const job *j = v;
+    const int64_t H = j->H, W = j->W, y0 = j->ay[i], x0 = j->ax[i];
+    const int T = j->T, d = j->d, m = 0;   /* the percentiles' box: the tile's own box */
+    int64_t hist[256] = {0}, n = 0;
+    const int64_t py0 = y0 - m < 0 ? 0 : y0 - m, px0 = x0 - m < 0 ? 0 : x0 - m;
+    const int64_t py1 = y0 + T + m > H ? H : y0 + T + m, px1 = x0 + T + m > W ? W : x0 + T + m;
+    for (int64_t z = j->z0; z < j->z0 + d; z++)
+        for (int64_t y = py0; y < py1; y++)
+            for (int64_t x = px0; x < px1; x++) hist[j->vol[(z * H + y) * W + x]]++, n++;
+    const double lo = pct(hist, n, 1), hi = pct(hist, n, 99), sc = hi - lo < 1e-6 ? 0 : 1 / (hi - lo);
+    float lut[256];
+    for (int u = 0; u < 256; u++) lut[u] = (float)((fmin(fmax(u, lo), hi) - lo) * sc);
+    for (int64_t z = 0; z < d; z++)
+        for (int64_t y = 0; y < T; y++)
+            for (int64_t x = 0; x < T; x++)
+                xi[(z * T + y) * T + x] = lut[y0 + y < H && x0 + x < W ? j->vol[((j->z0 + z) * H + y0 + y) * W + x0 + x] : 0];
+}
+static void blend_tile(void *v, int64_t i, const float *prob)
+{
+    const job *j = v;
+    const int T = j->T;
+    for (int64_t y = 0; y < T && j->ay[i] + y < j->H; y++)
+        for (int64_t x = 0; x < T && j->ax[i] + x < j->W; x++) {
+            const int64_t o = (j->ay[i] + y) * j->W + j->ax[i] + x;
+            j->num[o] += prob[y * T + x] * j->win[y * T + x], j->den[o] += j->win[y * T + x];
+        }
+}
+
 static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid)
 {
     const int d = m->p->depth, T = m->p->tile, st = m->p->stride;
@@ -112,54 +150,24 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
     float *win = malloc(sizeof(float) * (size_t)(T * T)), *h1 = malloc(sizeof(float) * (size_t)T);
     for (int i = 0; i < T; i++) h1[i] = (float)exp(-0.5 * pow((i - (T - 1) / 2.0) / (T / 8.0), 2));   
     for (int i = 0; i < T * T; i++) win[i] = fmaxf(h1[i / T] * h1[i % T], 1e-6f);
-    const int64_t tv = (int64_t)d * T * T, chunk = 4 * (int64_t)m->batch;
-    float *xin = malloc(sizeof(float) * (size_t)(chunk * tv)), *prob = malloc(sizeof(float) * (size_t)(chunk * T * T));
-    int64_t *ay = malloc(sizeof(int64_t) * (size_t)chunk), *ax = malloc(sizeof(int64_t) * (size_t)chunk);
-    float *num = calloc((size_t)(H * W), sizeof(float)), *den = calloc((size_t)(H * W), sizeof(float));
     const int64_t ntile = (int64_t)ny * nx;
-    int64_t k = 0, run = 0;
-    for (int64_t t = 0; t <= ntile; t++) {
-        if (t < ntile) {
-            const int64_t y0 = ys[t / nx], x0 = xs[t % nx];
-            int any = 0;
-            for (int64_t y = y0; y < y0 + T && y < H && !any; y++)
-                for (int64_t x = x0; x < x0 + T && x < W && !any; x++) any = vol[(zc * H + y) * W + x] > 0;
-            if (any) {
-                
-                int64_t hist[256] = {0}, n = 0;
-                const int64_t py0 = y0, px0 = x0, py1 = y0 + T > H ? H : y0 + T, px1 = x0 + T > W ? W : x0 + T;
-                for (int64_t z = z0; z < z0 + d; z++)
-                    for (int64_t y = py0; y < py1; y++)
-                        for (int64_t x = px0; x < px1; x++) hist[vol[(z * H + y) * W + x]]++, n++;
-                const double lo = pct(hist, n, 1), hi = pct(hist, n, 99), sc = hi - lo < 1e-6 ? 0 : 1 / (hi - lo);
-                float *xi = xin + k * tv;
-                for (int64_t z = 0; z < d; z++)
-                    for (int64_t y = 0; y < T; y++)
-                        for (int64_t x = 0; x < T; x++) {
-                            const double u = y0 + y < H && x0 + x < W ? vol[((z0 + z) * H + y0 + y) * W + x0 + x] : 0;
-                            xi[(z * T + y) * T + x] = (float)((fmin(fmax(u, lo), hi) - lo) * sc);
-                        }
-                ay[k] = y0, ax[k] = x0, k++;
-            }
-        }
-        if (k == chunk || (t == ntile && k)) {
-            ink_run_tiles(m, xin, k, prob);
-            for (int64_t i = 0; i < k; i++)
-                for (int64_t y = 0; y < T && ay[i] + y < H; y++)
-                    for (int64_t x = 0; x < T && ax[i] + x < W; x++) {
-                        const int64_t o = (ay[i] + y) * W + ax[i] + x;
-                        num[o] += prob[(i * T + y) * T + x] * win[y * T + x], den[o] += win[y * T + x];
-                    }
-            run += k, k = 0;
-        }
+    int64_t *ay = malloc(sizeof(int64_t) * (size_t)ntile), *ax = malloc(sizeof(int64_t) * (size_t)ntile), run = 0;
+    float *num = calloc((size_t)(H * W), sizeof(float)), *den = calloc((size_t)(H * W), sizeof(float));
+    for (int64_t t = 0; t < ntile; t++) {
+        const int64_t y0 = ys[t / nx], x0 = xs[t % nx];
+        int any = 0;
+        for (int64_t y = y0; y < y0 + T && y < H && !any; y++)
+            for (int64_t x = x0; x < x0 + T && x < W && !any; x++) any = vol[(zc * H + y) * W + x] > 0;
+        if (any) ay[run] = y0, ax[run] = x0, run++;
     }
+    ink_run_piped(m, run, prep_tile, blend_tile, &(job){vol, H, W, z0, d, T, ay, ax, win, num, den});
     for (int64_t i = 0; i < H * W; i++) {
         const int ok = vol[zc * H * W + i] > 0;
         fwd[i] = ok && den[i] > 0 ? num[i] / den[i] : 0.0f;
         if (valid) valid[i] = (uint8_t)ok;
     }
     if (rev && (dir & INK_REVERSE)) memset(rev, 0, sizeof(float) * (size_t)(H * W));
-    free(ys), free(xs), free(win), free(h1), free(xin), free(prob), free(ay), free(ax), free(num), free(den);
+    free(ys), free(xs), free(win), free(h1), free(ay), free(ax), free(num), free(den);
     return run;
 }
 

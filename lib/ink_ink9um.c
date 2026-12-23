@@ -374,6 +374,34 @@ static int positions(int64_t len, int tile, int stride, int64_t *pos)   /* _slid
     if (pos[n - 1] != len - tile) pos[n++] = len - tile;
     return n;
 }
+typedef struct {
+    const cfg9 *c;
+    const uint8_t *vol;
+    int64_t D, H, W;
+    int d;
+    const int64_t *by, *bx;
+    const float *wm;
+    float *num, *den;
+} job;
+static void prep_tile(void *v, int64_t i, float *x)
+{
+    const job *j = v;
+    uint8_t *raw = malloc((size_t)j->c->depth * (size_t)j->c->tile * (size_t)j->c->tile);
+    prep9(j->c, j->vol, j->D, j->H, j->W, j->d, j->by[i], j->bx[i], raw, x);
+    free(raw);
+}
+static void blend_tile(void *v, int64_t i, const float *prob)
+{
+    const job *j = v;
+    const int T = j->c->tile;
+    const int64_t vh = j->H - j->by[i] < T ? j->H - j->by[i] : T, vw = j->W - j->bx[i] < T ? j->W - j->bx[i] : T;
+    for (int64_t y = 0; y < vh; y++)
+        for (int64_t x = 0; x < vw; x++) {
+            const int64_t o = (j->by[i] + y) * j->W + j->bx[i] + x;
+            const float w = j->wm[y * T + x];
+            j->num[o] += prob[y * T + x] * w, j->den[o] += w;
+        }
+}
 static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid)
 {
     const cfg9 *c = m->cfg;
@@ -388,37 +416,24 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
     for (int i = 0; i < T * T; i++) wm[i] = hw[i / T] * hw[i % T], mx = fmaxf(mx, wm[i]);
     if (mx < 1.1920929e-07f) mx = 1.1920929e-07f;
     for (int i = 0; i < T * T; i++) wm[i] = fmaxf(wm[i] / mx, 1e-3f);
-    const int64_t tv = (int64_t)ND * T * T, chunk = 4 * (int64_t)m->batch;
-    uint8_t *raw = malloc((size_t)tv);
-    float *xin = malloc(sizeof(float) * (size_t)(chunk * tv)), *prob = malloc(sizeof(float) * (size_t)(chunk * T * T));
     float *num = malloc(sizeof(float) * (size_t)(H * W)), *den = malloc(sizeof(float) * (size_t)(H * W));
-    int64_t *by = malloc(sizeof(int64_t) * (size_t)chunk), *bx = malloc(sizeof(int64_t) * (size_t)chunk), ran = 0;
+    const int64_t nb = (int64_t)ny * nx, z0 = D / 2 - ND / 2;
+    uint8_t *ok = calloc((size_t)(H * W), 1);   /* CT in one of the planes read */
+    for (int64_t z = z0; z < z0 + ND; z++)
+        for (int64_t i = 0; i < H * W; i++) ok[i] |= vol[z * H * W + i] != 0;
+    int64_t *by = malloc(sizeof(int64_t) * (size_t)nb), *bx = malloc(sizeof(int64_t) * (size_t)nb), n = 0, ran = 0;
+    for (int64_t b = 0; b < nb; b++) {   /* all-zero patches are skipped upstream */
+        const int64_t y0 = py[b / nx], x0 = px[b % nx];
+        int any = 0;
+        for (int64_t y = y0; y < y0 + T && y < H && !any; y++) any = memchr(ok + y * W + x0, 1, (size_t)(W - x0 < T ? W - x0 : T)) != nullptr;
+        if (any) by[n] = y0, bx[n] = x0, n++;
+    }
     for (int d = 1; d <= 2; d++) {
         float *out = d == 1 ? fwd : rev;
         if (!(dir & d) || !out) continue;
         memset(num, 0, sizeof(float) * (size_t)(H * W)), memset(den, 0, sizeof(float) * (size_t)(H * W));
-        int64_t k = 0;
-        for (int64_t b = 0; b <= (int64_t)ny * nx; b++) {
-            if (b < (int64_t)ny * nx) {
-                const int64_t y0 = py[b / nx], x0 = px[b % nx];
-                if (!prep9(c, vol, D, H, W, d, y0, x0, raw, xin + k * tv)) continue;
-                by[k] = y0, bx[k] = x0, k++;
-                if (k < chunk) continue;
-            }
-            if (!k) continue;
-            ink_run_tiles(m, xin, k, prob);
-            ran += k;
-            for (int64_t i = 0; i < k; i++) {
-                const int64_t vh = H - by[i] < T ? H - by[i] : T, vw = W - bx[i] < T ? W - bx[i] : T;
-                for (int64_t y = 0; y < vh; y++)
-                    for (int64_t x = 0; x < vw; x++) {
-                        const int64_t o = (by[i] + y) * W + bx[i] + x;
-                        const float w = wm[y * T + x];
-                        num[o] += prob[(i * T + y) * T + x] * w, den[o] += w;
-                    }
-            }
-            k = 0;
-        }
+        ink_run_piped(m, n, prep_tile, blend_tile, &(job){c, vol, D, H, W, d, by, bx, wm, num, den});
+        ran += n;
         const int fl = ink_float_maps();
         for (int64_t i = 0; i < H * W; i++) {   /* write_output_tiff, then the adapter's / 255 */
             float p = den[i] > 1e-6f ? num[i] / den[i] : num[i];
@@ -427,7 +442,7 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
         }
     }
     if (valid) memset(valid, 1, (size_t)(H * W));   /* the SDK: the prepared validity, else everywhere */
-    free(py), free(px), free(wm), free(raw), free(xin), free(prob), free(num), free(den), free(by), free(bx);
+    free(py), free(px), free(wm), free(ok), free(num), free(den), free(by), free(bx);
     return ran;
 }
 

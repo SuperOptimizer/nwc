@@ -66,6 +66,11 @@ nt ink_cat2(nt a, nt b, int axis);
 nt ink_rs(nt x, int rank, ...);                                                /* reshape, dims as int64_t varargs */
 
 /* host helpers of the SDK pipelines */
+/* tiles 0 .. n - 1 through the net, the host's work beside it: prep(arg, i, x) writes tile i's input [depth][tile][tile] (on
+   several threads at once), blend(arg, i, y) takes its map [tile][tile] (one tile at a time, in the order of i, so the sums are
+   the one-thread loop's to the bit). The steps are launched one behind the other (nt_step_end_async). INK_SYNC=1: one at a time */
+void ink_run_piped(ink_model *, int64_t n, void (*prep)(void *arg, int64_t i, float *x), void (*blend)(void *arg, int64_t i, const float *y),
+                   void *arg);
 int ink_grid(int64_t len, int tile, int stride, int64_t *pos);   /* the SDK's grid(): range(0, len - tile + 1, stride) + len - tile */
 void ink_stats_reset(void);
 void ink_stats_add(double step_s, int64_t tiles);

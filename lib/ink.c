@@ -1,6 +1,7 @@
 /* The ink models of LimeGS/ink-sdk (7a8c6c8): the profile table, the parameter registry, torch-layout layers and the tile
    runner shared by the families (lib/ink_<family>.c). */
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -335,6 +336,107 @@ void ink_run_tiles(ink_model *m, const float *x, int64_t n, float *y)
         if (k < B) memcpy(y + i * to, yb, sizeof(float) * (size_t)(k * to));
     }
     free(xb), free(yb);
+    nt_prec_file(nullptr);   /* (the caller's own steps: the environment's) */
+}
+
+/* ink_run_piped: a ring of batches, each free -> prepared -> run -> free */
+enum { PIPE_SLOTS = 5, PIPE_PREP = 3 };
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int st[PIPE_SLOTS];     /* 0 free, 1 prepared, 2 run */
+    int64_t of[PIPE_SLOTS]; /* the batch the slot serves next */
+    float *x[PIPE_SLOTS], *y[PIPE_SLOTS];
+    int64_t n, nb, B, tv, to, next;
+    void (*prep)(void *, int64_t, float *);
+    void (*blend)(void *, int64_t, const float *);
+    void *arg;
+} pipe_run;
+static int64_t pipe_len(const pipe_run *r, int64_t b) { return r->n - b * r->B < r->B ? r->n - b * r->B : r->B; }
+static void pipe_wait(pipe_run *r, int64_t b, int st)   /* until batch b's slot serves it and is in state st */
+{
+    const int s = (int)(b % PIPE_SLOTS);
+    pthread_mutex_lock(&r->mu);
+    while (r->of[s] != b || r->st[s] != st) pthread_cond_wait(&r->cv, &r->mu);
+    pthread_mutex_unlock(&r->mu);
+}
+static void pipe_set(pipe_run *r, int64_t b, int st)
+{
+    const int s = (int)(b % PIPE_SLOTS);
+    pthread_mutex_lock(&r->mu);
+    r->st[s] = st;
+    if (!st) r->of[s] = b + PIPE_SLOTS;
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+}
+static void *pipe_prep(void *v)
+{
+    pipe_run *r = v;
+    for (;;) {
+        pthread_mutex_lock(&r->mu);
+        const int64_t b = r->next++;
+        pthread_mutex_unlock(&r->mu);
+        if (b >= r->nb) return nullptr;
+        pipe_wait(r, b, 0);
+        float *x = r->x[b % PIPE_SLOTS];
+        const int64_t k = pipe_len(r, b);
+        for (int64_t i = 0; i < k; i++) r->prep(r->arg, b * r->B + i, x + i * r->tv);
+        if (k < r->B) memset(x + k * r->tv, 0, sizeof(float) * (size_t)((r->B - k) * r->tv));   /* one program for every step */
+        pipe_set(r, b, 1);
+    }
+}
+static void *pipe_blend(void *v)
+{
+    pipe_run *r = v;
+    for (int64_t b = 0; b < r->nb; b++) {
+        pipe_wait(r, b, 2);
+        for (int64_t i = 0; i < pipe_len(r, b); i++) r->blend(r->arg, b * r->B + i, r->y[b % PIPE_SLOTS] + i * r->to);
+        pipe_set(r, b, 0);
+    }
+    return nullptr;
+}
+void ink_run_piped(ink_model *m, int64_t n, void (*prep)(void *, int64_t, float *), void (*blend)(void *, int64_t, const float *), void *arg)
+{
+    if (n <= 0) return;
+    const ink_profile *p = m->p;
+    const char *es = getenv("INK_SYNC");
+    const int sync = es && *es && strcmp(es, "0");
+    const int64_t B = m->batch;
+    pipe_run r = {.n = n, .nb = (n + B - 1) / B, .B = B, .tv = (int64_t)p->depth * p->tile * p->tile, .to = (int64_t)p->tile * p->tile,
+                  .prep = prep, .blend = blend, .arg = arg};
+    pthread_mutex_init(&r.mu, nullptr), pthread_cond_init(&r.cv, nullptr);
+    for (int s = 0; s < PIPE_SLOTS; s++) {
+        r.of[s] = s;
+        r.x[s] = nt_host_alloc(sizeof(float) * (size_t)(B * r.tv)), r.y[s] = nt_host_alloc(sizeof(float) * (size_t)(B * r.to));
+        if (!r.x[s] || !r.y[s]) { fprintf(stderr, "ink: no host memory for the tiles\n"); exit(1); }
+    }
+    pthread_t pt[PIPE_PREP], bt;
+    int bad = pthread_create(&bt, nullptr, pipe_blend, &r);
+    for (int i = 0; i < PIPE_PREP; i++) bad |= pthread_create(&pt[i], nullptr, pipe_prep, &r);
+    if (bad) { fprintf(stderr, "ink: no thread\n"); exit(1); }
+    int64_t flying = -1;   /* the batch launched and not delivered: the next launch, or nt_sync, delivers it */
+    double wait = 0;
+    const double t0 = ink_now();
+    for (int64_t b = 0; b < r.nb; b++) {
+        const double tw = ink_now();
+        pipe_wait(&r, b, 1);
+        wait += ink_now() - tw;
+        nt_step_begin();
+        nt_out(ink_forward(m, nt_input_ref(NT_F32, 5, (int64_t[]){B, 1, p->depth, p->tile, p->tile}, r.x[b % PIPE_SLOTS])), r.y[b % PIPE_SLOTS]);
+        const int as = !sync && b > 0;   /* (the first: compiled on its own) */
+        if (as) nt_step_end_async();
+        else nt_step_end();
+        if (flying >= 0) pipe_set(&r, flying, 2);
+        flying = b;
+        if (!as) pipe_set(&r, b, 2), flying = -1;
+        ST.tiles += pipe_len(&r, b), ST.steps++;
+    }
+    if (flying >= 0) nt_sync(), pipe_set(&r, flying, 2);
+    ST.step_s += ink_now() - t0 - wait;
+    for (int i = 0; i < PIPE_PREP; i++) pthread_join(pt[i], nullptr);
+    pthread_join(bt, nullptr);
+    for (int s = 0; s < PIPE_SLOTS; s++) nt_host_free(r.x[s]), nt_host_free(r.y[s]);
+    pthread_mutex_destroy(&r.mu), pthread_cond_destroy(&r.cv);
     nt_prec_file(nullptr);   /* (the caller's own steps: the environment's) */
 }
 
