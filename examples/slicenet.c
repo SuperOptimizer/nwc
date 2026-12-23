@@ -477,7 +477,25 @@ static void train_step(const sample *s, nt_opt *opt, double decay, float *l)
     for (int i = 0; i < NP.n; i++) nt_assign(NP.avg[i], nt_add(nt_mul(NP.avg[i], D), nt_mul(NP.p[i], nt_sub(nt_const(1), D))));
     const nt a[NL] = {L, q.phase, q.pair, q.slope, q.conf, q.slip, q.far, gn};
     for (int i = 0; i < NL; i++) nt_out(a[i], &l[i]);
+    float ds[4];   /* (SLICE_INCHECK=1: the inputs' means as the device sees them against the host's: a stale upload shows) */
+    static int ic = -1;
+    if (ic < 0) ic = getenv("SLICE_INCHECK") && atoi(getenv("SLICE_INCHECK"));
+    if (ic) {
+        nt X = nt_cast(nt_input_ref(NT_U8, 4, (int64_t[]){1, s->C, H, W}, s->x), NT_F32);
+        nt_out(nt_mean_all(X), &ds[0]), nt_out(nt_mean_all(nt_cast(t.phase, NT_F32)), &ds[1]), nt_out(nt_mean_all(t.t), &ds[2]), nt_out(nt_mean_all(nt_cast(t.i, NT_F32)), &ds[3]);
+    }
     nt_step_end();
+    if (ic) {
+        double h[4] = {0};
+        for (int64_t i = 0; i < s->C * H * W; i++) h[0] += s->x[i];
+        for (int64_t i = 0; i < H * W; i++) h[1] += s->ph[i];
+        for (int64_t i = 0; i < h4 * w4; i++) h[2] += (double)s->t[i];
+        for (int i = 0; i < NPT; i++) h[3] += s->i[i];
+        h[0] /= (double)(s->C * H * W), h[1] /= (double)(H * W), h[2] /= (double)(h4 * w4), h[3] /= NPT;
+        int bad = 0;
+        for (int i = 0; i < 4; i++) bad |= fabs(h[i] - (double)ds[i]) > 1e-3 * (1 + fabs(h[i]));
+        printf("  inputs %s %s: device %.3f %.3f %.4f %.1f, host %.3f %.3f %.4f %.1f\n", bad ? "WRONG" : "right", s->name, (double)ds[0], (double)ds[1], (double)ds[2], (double)ds[3], h[0], h[1], h[2], h[3]);
+    }
 }
 static void mem_print(int64_t H, int64_t W)
 {
