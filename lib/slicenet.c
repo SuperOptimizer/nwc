@@ -44,7 +44,7 @@ static nt chan(nt v) { return nt_reshape(v, 4, (int64_t[]){1, nt_dim(v, 0), 1, 1
 static nt conv(const sp *p, nt x, int64_t co, int k, int s, int init, const char *nm)
 {
     const int64_t ci = nt_dim(x, 1);
-    nt w = P(p, 4, (int64_t[]){co, ci, k, k}, init, (double)(ci * k * k), "%s.w", nm), b = P(p, 1, (int64_t[]){co}, NT_SL_ZERO, 0, "%s.b", nm);
+    nt w = P(p, 4, (int64_t[]){co, ci, k, k}, init, init == NT_SL_NORMAL ? 1 / sqrt(3.0 * (double)(ci * k * k)) : (double)(ci * k * k), "%s.w", nm), b = P(p, 1, (int64_t[]){co}, NT_SL_ZERO, 0, "%s.b", nm);
     return nt_add(nt_conv(x, w, (int[]){s, s}, (int[]){k / 2, k / 2}, nullptr, 1), chan(b));
 }
 static nt act(const sp *p, nt x, const char *nm)   /* GroupNorm (16 channels a group) + SiLU */
@@ -61,6 +61,8 @@ static nt res(const sp *p, nt x, const char *pre, int l, int k)
     nt h = conv(p, act(p, x, a[0]), c, 3, 1, NT_SL_HE, a[1]);
     return nt_add(x, conv(p, act(p, h, a[2]), c, 3, 1, NT_SL_ZERO, a[3]));
 }
+/* (the slope and line heads start random: from zero they send nothing back, the levels below follow the slope alone and the
+   lines stay unlearnt for thousands of steps) */
 static nt head(const sp *p, nt x, int64_t co, int init, const char *nm)
 {
     char a[2][48];
@@ -185,7 +187,7 @@ void nt_slice_forward(const nt_slice_cfg *c, nt x, nt geo, nt_slice_out *o, nt_s
             o->err = nt_adds(nt_add(nt_relu(e), nt_log(nt_adds(nt_exp(nt_neg(nt_abs(e))), 1))), 0.02);
         }
         if (l == q4) {   /* size (spacings differ tenfold) and direction, from the frame (outward, round) to (down, right) */
-            nt g = head(p, h, 2, NT_SL_ZERO, "slope");
+            nt g = head(p, h, 2, NT_SL_NORMAL, "slope");
             nt mg = nt_muls(nt_exp(nt_clamp(plane(g, 0), -4, 3)), 0.1), th = plane(g, 1), a = nt_mul(mg, nt_cos(th)), b = nt_mul(mg, nt_sin(th));
             nt fy, fx, fr;
             frame(geo, h4, w4, 4, &fy, &fx, &fr);
@@ -193,7 +195,7 @@ void nt_slice_forward(const nt_slice_cfg *c, nt x, nt geo, nt_slice_out *o, nt_s
             o->slip = plane(head(p, nt_detach(h), 1, NT_SL_ZERO, "slip"), 0);
         }
     }
-    o->lines = nt_pixel_shuffle(head(p, h, 2 * fo * fo, NT_SL_ZERO, "lines"), (int[]){fo, fo});
+    o->lines = nt_pixel_shuffle(head(p, h, 2 * fo * fo, NT_SL_NORMAL, "lines"), (int[]){fo, fo});
     o->u = nt_poisson2(o->gy, o->gx);
 }
 
