@@ -6,29 +6,38 @@
 # or MB=path) this is a shim over it and BUILD says how
 # everything is built: the same commands, so the same bytes, with content-addressed caching shared across checkouts
 # (no-op ~5 ms). Without it (MB=, or not installed) the rules below build it all as before.
+# On Windows (mcc.exe, which make on Windows is part of: mcc.exe make) the output directory is out, not build: a Windows
+# directory cannot hold the file BUILD and a directory build. Programs end in .exe there.
 MCC   ?= $(HOME)/.local/mcc/mcc
-B     ?= build
+WIN   := $(filter %.exe,$(MCC) $(wildcard $(MCC).exe))
+ifneq ($(WIN),)
+override MCC := $(subst \,/,$(firstword $(WIN)))
+endif
+HOST  := $(if $(WIN),windows-x64,linux-x64)
+X     := $(if $(WIN),.exe)
+BDEF  := $(if $(WIN),out,build)
+B     ?= $(BDEF)
 CFLAGS := -static -std=c23 -Werror=incompatible-pointer-types -Wall -Wextra -Wconversion -Werror -O2 -march=native -ffast-math -g -pthread -D_GNU_SOURCE -MMD -Iinclude -Isrc -Ithird_party/volcomp -Ithird_party/sfc
 CUDA  ?= $(dir $(MCC))cuda
 CFLAGS += -isystem $(CUDA)/include
 # the third-party libraries (blosc, zstd, lz4, z): beside mcc, else in ~/.local/mcc's (a desk-install without them)
-EXT   ?= $(firstword $(wildcard $(dir $(MCC))linux-x64/ext/lib/libblosc.a $(HOME)/.local/mcc/linux-x64/ext/lib/libblosc.a))
+EXT   ?= $(firstword $(wildcard $(dir $(MCC))$(HOST)/ext/lib/libblosc.a $(HOME)/.local/mcc/$(HOST)/ext/lib/libblosc.a))
 EXT   := $(patsubst %/lib/libblosc.a,%,$(EXT))
 CFLAGS += -isystem $(EXT)/include
 LIBS   := -L$(CUDA)/lib64 -L$(EXT)/lib -lcudart -lblosc -lzstd -llz4 -lz -lm -lpthread
 
-MB ?= $(firstword $(wildcard $(dir $(MCC))microbuild) $(shell command -v microbuild 2>/dev/null) $(wildcard $(HOME)/.local/bin/microbuild))
-ifneq ($(and $(strip $(MB)),$(filter build,$(B))),)
+MB ?= $(firstword $(wildcard $(dir $(MCC))microbuild$(X)) $(shell command -v microbuild 2>/dev/null) $(wildcard $(HOME)/.local/bin/microbuild$(X)))
+ifneq ($(and $(strip $(MB)),$(filter $(BDEF),$(B))),)
 # make's goals as microbuild's targets, in one run (files too: mega's `make -C nwc build/libnwc.a`); make's -s and -jN passed on
-MBGOAL = $(if $(filter examples $(B)/examples/%,$(1)),:examples,$(if $(filter $(B)/libnwc.a,$(1)),:nwc,$(if $(filter $(B)/nwc,$(1)),:nwc_bin,$(if $(filter all check,$(1)),:default))))
+MBGOAL = $(if $(filter examples $(B)/examples/%,$(1)),:examples,$(if $(filter $(B)/libnwc.a,$(1)),:nwc,$(if $(filter $(B)/nwc$(X),$(1)),:nwc_bin,$(if $(filter all check,$(1)),:default))))
 MBT := $(sort $(foreach g,$(or $(MAKECMDGOALS),all),$(call MBGOAL,$(g))))
 all examples: mb
-$(B)/nwc $(B)/libnwc.a: mb ;
+$(B)/nwc$(X) $(B)/libnwc.a: mb ;
 $(B)/examples/%: mb ;
 mb:
 	@MCC='$(MCC)' CUDA='$(CUDA)' EXT='$(EXT)' $(MB) $(if $(findstring s,$(firstword -$(MAKEFLAGS))),-s) $(patsubst -j,,$(filter -j%,$(MAKEFLAGS))) $(MBT)
 check: mb
-	$(B)/nwc test
+	$(B)/nwc$(X) test
 .PHONY: mb
 else
 # what an object depends on besides its sources and headers (-MMD): the compiler (its resolved path and cksum) and the
@@ -43,20 +52,20 @@ LIBSRC := $(filter-out src/main.c %_test.c,$(wildcard src/*.c lib/*.c lib/vcd3d/
 TSTSRC := $(wildcard src/*_test.c lib/*_test.c)
 LIBOBJ := $(patsubst %.c,$(B)/%.o,$(LIBSRC))
 TSTOBJ := $(patsubst %.c,$(B)/%.o,$(TSTSRC))
-EXAMPLES := $(patsubst examples/%.c,$(B)/examples/%,$(wildcard examples/*.c examples/nets/*.c))
+EXAMPLES := $(patsubst examples/%.c,$(B)/examples/%$(X),$(wildcard examples/*.c examples/nets/*.c))
 
-all: $(B)/nwc $(B)/libnwc.a
-$(B)/nwc: $(B)/src/main.o $(TSTOBJ) $(LIBOBJ) $(STAMP)
+all: $(B)/nwc$(X) $(B)/libnwc.a
+$(B)/nwc$(X): $(B)/src/main.o $(TSTOBJ) $(LIBOBJ) $(STAMP)
 	$(MCC) $(CFLAGS) -o $@ $(filter %.o,$^) $(LIBS)
 $(B)/libnwc.a: $(LIBOBJ) $(STAMP)
 	rm -f $@ && $(MCC) ar $@ $(LIBOBJ)
 $(B)/%.o: %.c $(STAMP) Makefile
 	@mkdir -p $(dir $@)
 	$(MCC) $(CFLAGS) -c $< -o $@
-$(B)/examples/nets/%: examples/nets/%.c examples/nets/net.h examples/nets/srpair.h examples/nets/scrollnet.h examples/nets/srupscale.h examples/ss3d_painter.h examples/inkpaint.h $(B)/libnwc.a $(STAMP) Makefile
+$(B)/examples/nets/%$(X): examples/nets/%.c examples/nets/net.h examples/nets/srpair.h examples/nets/scrollnet.h examples/nets/srupscale.h examples/ss3d_painter.h examples/inkpaint.h $(B)/libnwc.a $(STAMP) Makefile
 	@mkdir -p $(dir $@)
 	$(MCC) $(CFLAGS) -o $@ $< $(B)/libnwc.a $(LIBS)
-$(B)/examples/%: examples/%.c examples/ss3d_painter.h examples/inkpaint.h $(B)/libnwc.a $(STAMP) Makefile
+$(B)/examples/%$(X): examples/%.c examples/ss3d_painter.h examples/inkpaint.h $(B)/libnwc.a $(STAMP) Makefile
 	@mkdir -p $(dir $@)
 	$(MCC) $(CFLAGS) -o $@ $< $(B)/libnwc.a $(LIBS)
 $(B)/src/emit.o $(B)/src/ref.o: src/mxq.inc
@@ -66,8 +75,8 @@ $(B)/lib/vcd3d/%.o: CFLAGS += -fno-finite-math-only -Wno-error -w -Ithird_party/
 $(B)/lib/data_test.o: lib/testdata/vcd3d_l4_21_3_10.bin lib/testdata/vcd3d_l4_21_12_6.bin lib/testdata/vcd3d_l4_21_12_7.bin
 $(B)/src/freeze_files.o: frozen/rt.h frozen/rt.c frozen/main.c src/pool.c lib/data.c include/nt.h include/nt_data.h third_party/volcomp/volcomp.h
 examples: $(EXAMPLES)
-check: $(B)/nwc
-	$(B)/nwc test
+check: $(B)/nwc$(X)
+	$(B)/nwc$(X) test
 -include $(shell find $(B) -name '*.d' 2>/dev/null)
 endif
 lint:

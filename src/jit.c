@@ -3593,7 +3593,7 @@ static int libcuda_mapped(void)
     FILE *f = fopen("/proc/self/maps", "r");
     char ln[512];
     int got = 0;
-    while (f && !got && fgets(ln, sizeof ln, f)) got = strstr(ln, "libcuda.so") != nullptr;
+    while (f && !got && fgets(ln, sizeof ln, f)) got = strstr(ln, "libcuda.so") || strcasestr(ln, "nvcuda");
     if (f) fclose(f);
     return got;
 }

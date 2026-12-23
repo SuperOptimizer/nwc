@@ -1,11 +1,13 @@
 /* Compiling generated source with mcc, through a content-addressed cache: ~/.cache/nwc/<hash>.so or .ptx (NWC_CACHE
    overrides the directory, NWC_MCC the compiler). The same source is compiled once, ever. */
 #include <errno.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <sys/file.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <fcntl.h>
@@ -70,6 +72,12 @@ static const char *mcc_path(void)
     const char *e = getenv("NWC_MCC");
     if (e) snprintf(p, sizeof p, "%s", e);
     else snprintf(p, sizeof p, "%s/.local/mcc/mcc", getenv("HOME") ? getenv("HOME") : "");
+#ifdef __mcc_windows__   /* (a path as Windows writes it, with or without .exe; the include paths are cut from this one) */
+    for (char *c = p; *c; c++)
+        if (*c == '\\') *c = '/';
+    const size_t l = strlen(p);
+    if ((l < 4 || strcasecmp(p + l - 4, ".exe")) && l + 5 <= sizeof p) memcpy(p + l, ".exe", 5);
+#endif
     return p;
 }
 
@@ -94,32 +102,22 @@ const char *nwc_cache_dir(void) { return cache_dir(); }
 
 /* A child started without copying this process: fork() copies the page tables, and a process holding a CUDA context
    (gigabytes of mappings) took tens of milliseconds a fork, with the parent waiting, for each of hundreds of compiles. The
-   child shares the memory (CLONE_VM) and the parent waits until it has exec'd (CLONE_VFORK), as vfork / posix_spawn do. */
-/* (microc libc: its __clone sets the thread pointer of a thread; this child keeps the caller's until it execs) */
-long __clone_raw(int (*fn)(void *), void *stack, long flags, void *arg, int *ptid, void *fs, int *ctid);
-typedef struct { const char *path; char *const *argv, *const *envp; int quiet, in, out; } spawnarg;
-static int spawn_child(void *a)
-{
-    const spawnarg *s = a;
-    if (s->quiet) {
-        const int fd = open("/dev/null", O_WRONLY);
-        if (fd >= 0) dup2(fd, 1), dup2(fd, 2);
-    }
-    if (s->in >= 0) dup2(s->in, 0);
-    if (s->out >= 0) dup2(s->out, 1);
-    execve(s->path, s->argv, s->envp);
-    _exit(127);
-}
+   library's posix_spawn does not: its child shares the memory (CLONE_VM) and the parent waits until it has exec'd
+   (CLONE_VFORK); on Windows, where a fork is emulated, it is a CreateProcess. */
 pid_t nwc_spawn_io(const char *path, char *const *argv, char *const *envp, int quiet, int in, int out)
 {
     extern char **environ;
-    spawnarg s = {path, argv, envp ? envp : environ, quiet, in, out};
-    enum { STK = 64 << 10 };
-    static _Alignas(16) char stack[STK];   /* (the parent is stopped until the child has exec'd: one stack does) */
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (quiet) posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0), posix_spawn_file_actions_adddup2(&fa, 1, 2);
+    if (in >= 0) posix_spawn_file_actions_adddup2(&fa, in, 0);
+    if (out >= 0) posix_spawn_file_actions_adddup2(&fa, out, 1);
     fflush(nullptr);
-    const long pid = __clone_raw(spawn_child, stack + STK, 0x100 | 0x4000 | 17 /* CLONE_VM | CLONE_VFORK | SIGCHLD */, &s, nullptr, nullptr, nullptr);
-    if (pid < 0) nwc_fail("clone: %s", strerror((int)-pid));
-    return (pid_t)pid;
+    pid_t pid = 0;
+    const int e = posix_spawn(&pid, path, &fa, nullptr, argv, envp ? envp : environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (e) nwc_fail("cannot start %s: %s", path, strerror(e));
+    return pid;
 }
 pid_t nwc_spawn(const char *path, char *const *argv, char *const *envp, int quiet) { return nwc_spawn_io(path, argv, envp, quiet, -1, -1); }
 static pid_t start(char *const *argv) { return nwc_spawn(argv[0], argv, nullptr, 0); }

@@ -373,18 +373,25 @@ int nt_freeze_write(const char *dir, const nt_freeze_opts *o)
     if (put(dir, "model.c", m.s, m.n)) return -1;
     free(m.s);
     /* the Makefile: mcc and nothing else */
+#ifdef __mcc_windows__
+#define HOST "windows-x64"
+#define PROG "prog.exe"
+#else
+#define HOST "linux-x64"
+#define PROG "prog"
+#endif
     const char *mcc = nwc_mcc_path(), *arch = nwc_cuda_arch_flag();
     sb mk = {0};
     sp(&mk, "# a frozen program (nwc src/freeze.c): `make` builds ./prog with mcc alone; no libnwc, no JIT at run time\n"
-            "MCC = %s\nCUDA = $(dir $(MCC))cuda\nEXT = $(dir $(MCC))linux-x64/ext\n"
+            "MCC = %s\nCUDA = $(dir $(MCC))cuda\nEXT = $(dir $(MCC))" HOST "/ext\n"
             "CFLAGS := -static -std=c23 -O2 -march=native -ffast-math -pthread -D_GNU_SOURCE -DNWC_FROZEN%s -I. -isystem $(CUDA)/include -isystem $(EXT)/include\n"
             "LIBS := %s-L$(EXT)/lib -lblosc -lzstd -llz4 -lz -lm -lpthread\nOBJS := main.o rt.o pool.o data.o model.o",
        mcc, gpu ? " -DFZ_GPU" : "", gpu ? "-L$(CUDA)/lib64 -lcudart " : "");
     for (int i = 0; i < nfp; i++) sp(&mk, " kern%d.o", i);
-    sp(&mk, "\nprog: $(OBJS)\n\t$(MCC) $(CFLAGS) -o $@ $(OBJS) $(LIBS)\n%%.o: %%.c rt.h\n\t$(MCC) $(CFLAGS) -c $< -o $@\n");
+    sp(&mk, "\n" PROG ": $(OBJS)\n\t$(MCC) $(CFLAGS) -o $@ $(OBJS) $(LIBS)\n%%.o: %%.c rt.h\n\t$(MCC) $(CFLAGS) -c $< -o $@\n");
     if (gpu) sp(&mk, "kern%%.o: kern%%.cu\n\t$(MCC) -O3 -isystem $(CUDA)/include -include $(CUDA)/include/mcuda_device.h %s --cuda-fast-math -c $< -o $@\n", arch);
     else sp(&mk, "kern%%.o: kern%%.c\n\t$(MCC) -O3 -march=native -ffast-math -c $< -o $@\n");
-    sp(&mk, "clean:\n\trm -f prog *.o\n.PHONY: clean\n");
+    sp(&mk, "clean:\n\trm -f " PROG " *.o\n.PHONY: clean\n");
     if (put(dir, "Makefile", mk.s, mk.n)) return -1;
     free(mk.s);
     if (!o->no_params) {

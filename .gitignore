@@ -56,5 +56,6 @@ dkms.conf
 
 # nwc
 build/
+out/
 *.swp
 .mkcheck.*/

@@ -2,10 +2,14 @@
 #   microbuild              build/nwc and build/libnwc.a
 #   microbuild :examples    build/examples/*
 #   microbuild test :quick  build/nwc test --quick (CPU)
-MCC = env("MCC", env("HOME") + "/.local/mcc/mcc")
+# on Windows (the install has an mcc.exe) everything goes to out/ instead: a Windows directory cannot hold both BUILD and build
+MCC = env("MCC", env("HOME") + "/.local/mcc/" + ("mcc.exe" if exists(env("HOME") + "/.local/mcc/mcc.exe") else "mcc"))
+WIN = exists(dir(MCC) + "mcc.exe")
+workspace(out = "out" if WIN else "build")
+HOST = "windows-x64" if WIN else "linux-x64"
 CUDA = env("CUDA", dir(MCC) + "cuda")
 # the third-party libraries (blosc, zstd, lz4, z): beside mcc, else in ~/.local/mcc's
-EXT = env("EXT", dir(MCC) + "linux-x64/ext" if exists(dir(MCC) + "linux-x64/ext/lib/libblosc.a") else env("HOME") + "/.local/mcc/linux-x64/ext")
+EXT = env("EXT", dir(MCC) + HOST + "/ext" if exists(dir(MCC) + HOST + "/ext/lib/libblosc.a") else env("HOME") + "/.local/mcc/" + HOST + "/ext")
 
 CFLAGS = ["-static", "-std=c23", "-Werror=incompatible-pointer-types", "-Wall", "-Wextra", "-Wconversion", "-Werror", "-O2",
           "-march=native", "-ffast-math", "-g", "-pthread", "-D_GNU_SOURCE", "-MMD", "-Iinclude", "-Isrc", "-Ithird_party/volcomp",
