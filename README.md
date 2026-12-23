@@ -54,7 +54,7 @@ Tested with mcc fa528d2 on Windows 11 and an RTX 5080 Laptop. In Git Bash:
     NWC_BACKEND=cpu MCUDA_BACKEND=cpu out/nwc.exe test    # the CPU suite
     NWC_BIN=out/nwc.exe scripts/testmodes.sh              # the GPU suite in its four modes
 
-- `NWC_MCC` and `NWC_CACHE` take paths as Windows writes them (`C:/...`). `scripts/` other than `testmodes.sh` have not been tried there.
+- `NWC_MCC` and `NWC_CACHE` take paths as Windows writes them (`C:/...`). of `scripts/`, only `testmodes.sh` and `windows/` have been tried there.
 - A GPU job started while another holds the lock of your choice waits with `$M/bin/flock.exe FILE CMD...`.
 - `nwc test` there (2026-12-23, cold caches): 184 passed and 27 skipped on the CPU, 209 passed and 2 skipped (sm_100a / sm_103a only) in
   each of the four GPU modes.
@@ -66,6 +66,10 @@ Tested with mcc fa528d2 on Windows 11 and an RTX 5080 Laptop. In Git Bash:
   | ultra (128^3) | 56.6 / 58.2 | 21.8 / 22.5 | 69.1 / 70.3 | 20.9 / 21.2 |
   | reader_v3 (17x384x384, B4) | 148.9 / 162.9 | 31.2 / 32.8 | 108.2 / 114.7 | 25.8 / 29.7 |
   | winding (192^3, `WINDING_SYNC=1`) | 1355 / 1370 | 396 / 405 | 1105 / 1111 | 360 / 372 |
+- The whole stack from fresh clones, with only Git and NVIDIA's driver on the machine: `sh scripts/windows/build.sh mcc-boot-<rev>.tar.gz` in
+  Git Bash clones microc, mega and recon beside this clone and builds the toolchain (with the `mcc.exe` of that archive, then with
+  itself), nwc, mega and recon; `-x`: the third-party libraries from source too; `-t`: the quick tests. The archive (11 MB) is made by
+  `scripts/windows/mkboot.sh M` from any install; there is no published one yet.
 - mcc itself builds on Windows too (microc: `libc/mkwinlibc.sh`, `cuda/mkcuda.sh` with `CUDA_FLAVOURS=windows-x64`,
   `rootfs/mkwininstall.sh`, each given `mcc.exe`; tests: `tests/win.sh`, `tests/winself.sh`).
 
