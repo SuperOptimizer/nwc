@@ -32,6 +32,8 @@ static nt cbr(nt x, const char *pre, const char *conv, const char *bn, int64_t c
     char a[128], b[128];
     snprintf(a, sizeof a, "%s%s", pre, conv), snprintf(b, sizeof b, "%s%s", pre, bn);
     const int p = k / 2;
+    /* a strided 1^3 conv reads one position in s^3: those first (as one kernel it read its whole input) */
+    if (k == 1 && s > 1 && !getenv("INK_NOSUB")) x = nt_max_pool(x, (int[]){1, 1, 1}, (int[]){s, s, s}, (int[]){0, 0, 0}), s = 1;
     nt y = ink_bn(ink_conv(x, a, co, (int[]){k, k, k}, (int[]){s, s, s}, (int[]){p, p, p}, 0), b, 1e-5);
     return relu ? nt_relu(y) : y;
 }

@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "jit.h"
 #include "nt_ink.h"
 
@@ -31,9 +32,21 @@ static int test_ink_dino3d(void)
     const int64_t nt = ink_infer(m, v, D, H, W, INK_FORWARD, f, nullptr, nullptr);
     int inv = 0;
     for (int64_t i = 0; i < H * W; i++) inv += !(f[i] >= 0 && f[i] <= 1) || ((f[i] != 0) != (v[D / 2 * H * W + i] != 0));
-    printf("  tiles max |d| %.2e; map: %lld tiles, %d pixels off\n", worst, (long long)nt, inv);
+    /* the same map from strips one window high (ink_set_sums): rows 0..127 and 2..129 */
+    float *num = calloc((size_t)(H * W), sizeof(float)), *den = calloc((size_t)(H * W), sizeof(float)), *g = malloc(sizeof(float) * (size_t)(T * W));
+    uint8_t *sv = malloc((size_t)(D * T * W));
+    double strip = 0;
+    for (int64_t y0 = 0; y0 <= H - T; y0 += H - T) {
+        for (int64_t z = 0; z < D; z++) memcpy(sv + z * T * W, v + (z * H + y0) * W, (size_t)(T * W));
+        ink_set_sums(num + y0 * W, den + y0 * W);
+        ink_infer(m, sv, D, T, W, INK_FORWARD, g, nullptr, nullptr);
+    }
+    ink_set_sums(nullptr, nullptr);
+    for (int64_t i = 0; i < H * W; i++) strip = fmax(strip, f[i] != 0 ? fabs(f[i] - num[i] / den[i]) : 0);
+    printf("  tiles max |d| %.2e; map: %lld tiles, %d pixels off; from strips max |d| %.2e\n", worst, (long long)nt, inv, strip);
+    free(num), free(den), free(g), free(sv);
     ink_model_free(m);
     free(x), free(y), free(v), free(f);
-    return worst > 2e-5 || inv || nt != 4;
+    return worst > 2e-5 || inv || nt != 4 || strip > 1e-5;
 }
 NWC_TEST_F(ink_dino3d, NWC_T_PLAIN);   /* (parity with PyTorch f32 to ~1e-5: run in f32 under every mode) */
