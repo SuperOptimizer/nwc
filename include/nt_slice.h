@@ -29,7 +29,7 @@ nt nt_poisson2(nt gy, nt gx);
 typedef struct { nt phase, t, w, i, j, jw, lagw, dz; } nt_slice_truth;
 typedef struct { double phase, pair, slope, conf, slip; } nt_slice_wt;
 typedef struct { nt phase, pair, slope, conf, slip, far; } nt_slice_loss;   /* each term, unweighted; far: what the count's gradient was cut by */
-void nt_slice_wt_defaults(nt_slice_wt *w);   /* 1 .05 .05 .1 .2 */
+void nt_slice_wt_defaults(nt_slice_wt *w);   /* 1 .05 .05 .01 .2 */
 /* the scalar to minimise. The pair term's gradient reaches the steps through the Poisson solve many times the slope term's size: it
    is cut to the slope term's norm */
 nt nt_slice_losses(const nt_slice_out *o, const nt_slice_truth *t, const nt_slice_wt *w, nt_slice_loss *parts);

@@ -197,7 +197,7 @@ void nt_slice_forward(const nt_slice_cfg *c, nt x, nt geo, nt_slice_out *o, nt_s
     o->u = nt_poisson2(o->gy, o->gx);
 }
 
-void nt_slice_wt_defaults(nt_slice_wt *w) { *w = (nt_slice_wt){1, 0.05, 0.05, 0.1, 0.2}; }
+void nt_slice_wt_defaults(nt_slice_wt *w) { *w = (nt_slice_wt){1, 0.05, 0.05, 0.01, 0.2}; }
 
 static nt softplus(nt x) { return nt_add(nt_relu(x), nt_log(nt_adds(nt_exp(nt_neg(nt_abs(x))), 1))); }
 static nt part(nt x, int ax, int64_t a, int64_t n)   /* rows (ax 0) or columns a .. a + n - 1 of [H][W] */

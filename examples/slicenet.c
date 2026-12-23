@@ -1,5 +1,5 @@
 /* slicenet: trains and runs the whole-slice net of include/nt_slice.h (sheet lines at full size, turn numbers at a quarter).
-     slicenet train OUT data=LIST[,LIST..] [steps=4000 lr=4e-4 aug=1 seed=1 warm=200 every=500 val=LIST workers=6 maxmin=0 resume=CKPT]
+     slicenet train OUT data=LIST[,LIST..] [steps=4000 lr=4e-4 aug=1 seed=1 warm=200 every=500 val=LIST workers=6 maxmin=0 resume=CKPT wt=1,.05,.05,.01,.2]
      slicenet eval CKPT data=LIST [dump=DIR]       scores each slice whole; dump: the outputs, for other scorers
      slicenet bench H W [C=1 steps=5 infer=0]      random data: seconds a step and the memory plan
      slicenet check data=LIST [aug=1 dump=DIR]     builds the samples only (no net), prints them
@@ -440,6 +440,7 @@ static void evaluate(const list *l, int avg, const char *dump)
 /* ---- a training step ---- */
 enum { NL = 8 };
 static const char *const LN[NL] = {"loss", "phase", "pair", "slope", "conf", "slip", "cut", "gnorm"};
+static nt_slice_wt Wt;   /* (wt=phase,pair,slope,conf,slip) */
 static void train_step(const sample *s, nt_opt *opt, double decay, float *l)
 {
     const int64_t H = s->H, W = s->W, h4 = H / 4, w4 = W / 4;
@@ -449,10 +450,8 @@ static void train_step(const sample *s, nt_opt *opt, double decay, float *l)
     const int64_t n[1] = {NPT}, nl[1] = {NT_SL_LAGS}, one[1] = {1};
     nt_slice_truth t = {nt_input_ref(NT_U8, 2, (int64_t[]){H, W}, s->ph), nt_input_ref(NT_F32, 2, (int64_t[]){h4, w4}, s->t), nt_input_ref(NT_F32, 2, (int64_t[]){h4, w4}, s->w),
                         nt_input_ref(NT_I32, 1, n, s->i), nt_input_ref(NT_I32, 1, n, s->j), nt_input_ref(NT_F32, 1, n, s->jw), nt_input_ref(NT_F32, 1, nl, s->lagw), nt_input_ref(NT_F32, 1, one, &s->dz)};
-    nt_slice_wt w;
-    nt_slice_wt_defaults(&w);
     nt_slice_loss q;
-    nt L = nt_slice_losses(&o, &t, &w, &q), g[MAXP], ss = nt_const(0);
+    nt L = nt_slice_losses(&o, &t, &Wt, &q), g[MAXP], ss = nt_const(0);
     nt_grad(L, NP.n, NP.p, g);
     for (int i = 0; i < NP.n; i++) ss = nt_add(ss, nt_sum_all(nt_square(g[i])));
     nt gn = nt_sqrt(ss), c = nt_min(nt_const(1), nt_div(nt_const(1), nt_adds(gn, 1e-6)));
@@ -594,6 +593,9 @@ static int bench(int argc, char **argv)
 int main(int argc, char **argv)
 {
     nt_slice_defaults(&CFG);
+    nt_slice_wt_defaults(&Wt);
+    const char *wt = opt_of(argc, argv, "wt", nullptr);
+    if (wt && sscanf(wt, "%lf,%lf,%lf,%lf,%lf", &Wt.phase, &Wt.pair, &Wt.slope, &Wt.conf, &Wt.slip) != 5) die(wt, "wt=phase,pair,slope,conf,slip");
     gauss_init();
     nt_prec_net("slicenet");
     if (argc > 2 && !strcmp(argv[1], "train")) return train(argc, argv);
