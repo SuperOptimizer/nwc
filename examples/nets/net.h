@@ -4,6 +4,7 @@
    prints one line "net <name> <mode> ... step_ms <min> <median>" after `warm` untimed steps (compile, tune, search).
    Parameters are created in build order on the first step and returned in the same order after, so a forward is
    written once, inline, and called every step. Data is random (a pure function of the step). */
+#include <ctype.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -741,6 +742,46 @@ static void micro_step(const net_cfg *cfg, nt_opt *o, float *x, int nm, float *t
     *l = sum / nm;
 }
 
+/* NET_EXPORT=file.c (inference): the net as one C file with its weights in a safetensors file beside it (nt_export_c), and a test
+   vector: file.x.raw the input, file.y0.raw the output on the first of its targets (the GPU, where there is one), file.y1.raw on
+   the CPU. NET_EXPORT_TARGETS=cpu|gpu one alone; NET_EXPORT_EMBED=1 the weights in the C file; NET_EXPORT_PTX=1 the kernels as PTX too;
+   NET_EXPORT_ARCHS=120,89 the GPUs to write code for */
+typedef struct { net_cfg cfg; float *x, *y; int64_t nx, no; int runs; const char *path; } net_exp;
+static void net_raw(const char *path, const char *ext, const float *d, int64_t n)
+{
+    char p[1100];
+    snprintf(p, sizeof p, "%.*s%s", (int)(strlen(path) - (strlen(path) > 2 && !strcmp(path + strlen(path) - 2, ".c") ? 2 : 0)), path, ext);
+    FILE *f = fopen(p, "wb");
+    if (!f || fwrite(d, sizeof *d, (size_t)n, f) != (size_t)n) fprintf(stderr, "cannot write %s\n", p);
+    if (f) fclose(f);
+}
+static void net_exp_step(void *v)
+{
+    net_exp *e = v;
+    nt_step_begin();
+    NP.k = 0;
+    nt X = nt_input_ref(NT_F32, e->cfg.rank, e->cfg.in, e->x), Y = net_forward(X, 0);
+    if (!e->y) e->no = nt_numel(Y), e->y = malloc((size_t)e->no * sizeof *e->y);
+    nt_name(X, "x"), nt_name(Y, "y"), nt_out(Y, e->y);
+    nt_step_end();
+    net_raw(e->path, e->runs++ ? ".y1.raw" : ".y0.raw", e->y, e->no);
+}
+static int net_export(net_cfg cfg, float *x, int64_t n)
+{
+    net_exp e = {.cfg = cfg, .x = x, .nx = n, .path = getenv("NET_EXPORT")};
+    const char *tg = getenv("NET_EXPORT_TARGETS"), *em = getenv("NET_EXPORT_EMBED"), *px = getenv("NET_EXPORT_PTX");
+    char nm[80];
+    int i = 0;
+    if (isdigit((unsigned char)*NET_NAME)) nm[i++] = 'n';
+    for (const char *s = NET_NAME; *s && i < 79; s++) nm[i++] = isalnum((unsigned char)*s) ? *s : '_';
+    nm[i] = 0;
+    net_raw(e.path, ".x.raw", x, n);
+    const int r = nt_export_c(e.path, &(nt_export_opts){.name = nm, .step = net_exp_step, .ctx = &e, .archs = getenv("NET_EXPORT_ARCHS"), .embed = em && atoi(em), .ptx = px && atoi(px),
+                                                       .targets = !tg ? 0 : !strcmp(tg, "cpu") ? NT_EXPORT_CPU : !strcmp(tg, "gpu") ? NT_EXPORT_GPU : 0});
+    free(e.y);
+    return r != 0;
+}
+
 int main(int argc, char **argv)
 {
     nt_prec_net(NET_NAME);   /* (its precision table lines: one orphaned by a graph change is reported, NWC_PREC_STRICT fails) */
@@ -828,6 +869,10 @@ int main(int argc, char **argv)
         nt_profile_reset();   /* (NWC_PROFILE: the inference's kernels only) */
         if (pe) setenv("NWC_PREC", pe, 1), free(pe);
         else unsetenv("NWC_PREC");
+    }
+    if (!train && getenv("NET_EXPORT") && *getenv("NET_EXPORT")) {
+        for (int64_t i = 0; i < n; i++) x[i] = (float)((double)(rng(&s) >> 11) / 9007199254740992.0 * 2 - 1);
+        return net_export(cfg, x, n);
     }
     /* NET_SAME=1 (inference): every step the same input, the output's largest difference to the first step's printed
        (repeatability: 0 when every kernel reduces in a fixed order), NET_DUMP=file writes it; NET_XMEAN=m: the input's mean m (uniform in m +- 1) */

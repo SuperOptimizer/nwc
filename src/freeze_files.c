@@ -28,6 +28,11 @@ static const char f_nt_data_h[] = {
 #embed "../include/nt_data.h"
     , 0};
 
+/* nt_export_c's template (export.c) */
+const char nwc_one_c[] = {
+#embed "../frozen/one.c"
+    , 0};
+
 const struct { const char *name, *text; size_t n; } nwc_frozen_files[] = {
     {"rt.h", f_rt_h, sizeof f_rt_h - 1},       {"rt.c", f_rt_c, sizeof f_rt_c - 1},       {"main.c", f_main_c, sizeof f_main_c - 1},
     {"pool.c", f_pool_c, sizeof f_pool_c - 1}, {"data.c", f_data_c, sizeof f_data_c - 1}, {"nt.h", f_nt_h, sizeof f_nt_h - 1},

@@ -176,3 +176,58 @@ static int test_freeze_train(void) { return freeze_train(NT_ADAMW); }
 NWC_TEST_F(freeze_train, NWC_T_QUICK);
 static int test_freeze_train_normuon(void) { return freeze_train(NT_NORMUON); }
 NWC_TEST_F(freeze_train_normuon, NWC_T_QUICK);
+
+/* an nvfp4 GEMM: its operands' maxima are a kernel of their own before the rounding's (glaunch.aname). The frozen program and the
+   exported C file (nt_export_c) both give the JIT run's bits */
+const char *mcuda_backend(void);
+static int test_freeze_nvfp4(void)
+{
+    if (strcmp(mcuda_backend(), "gpu") || !nwc_gpu_has(GPU_MXMMA)) return printf("  no GPU with block-scaled mma (sm_120)\n"), NWC_SKIP;
+    enum { M = 200, K = 96, N = 72 };
+    static float a[M * K], w[K * N], jit[M * N], got[M * N];
+    char dir[] = "/tmp/nwc_freeze_XXXXXX", p[200], cmd[1600];
+    if (!mkdtemp(dir)) return 1;
+    for (int i = 0; i < M * K; i++) a[i] = (float)sin(i * 0.731) * (float)(1 + (i / K) % 5);
+    for (int i = 0; i < K * N; i++) w[i] = (float)cos(i * 0.377) * 0.3f;
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_GEMM_MX", "n", 1);
+    nwc_set_backend(BK_GPU);
+    nwc_jit_reset();
+    nt_freeze_begin();
+    nt_step_begin();
+    nt x = nt_input(NT_F32, 2, (int64_t[]){M, K}, a), y = nt_input(NT_F32, 2, (int64_t[]){K, N}, w), z = nt_matmul(x, y);
+    nt_name(x, "a"), nt_name(y, "w"), nt_name(z, "y"), nt_out(z, jit);
+    nt_step_end();
+    int bad = 0;
+    snprintf(p, sizeof p, "%s/net.c", dir);
+    const int ex = nt_export_c(p, nullptr) != 0;
+    snprintf(p, sizeof p, "%s/frozen", dir);
+    bad |= ex | (nt_freeze_write(p, nullptr) != 0);
+    unsetenv("NWC_GEMM"), unsetenv("NWC_GEMM_MX");
+    const struct { const char *n; const float *d; size_t b; } in[2] = {{"a", a, sizeof a}, {"w", w, sizeof w}};
+    for (int i = 0; i < 2; i++) {
+        snprintf(p, sizeof p, "%s/%s", dir, in[i].n);
+        FILE *f = fopen(p, "wb");
+        bad |= !f || fwrite(in[i].d, 1, in[i].b, f) != in[i].b;
+        if (f) fclose(f);
+    }
+    for (int k = 0; k < 2 && !bad; k++) {
+        if (k) snprintf(cmd, sizeof cmd, "cd %s && '%s' -O2 net.c -o net.exe -lm -ldl -lpthread >b.log 2>&1 && ./net.exe run --device gpu --in a=a --in w=w --out y=o1 2>r.log", dir, nwc_mcc_path());
+        else snprintf(cmd, sizeof cmd, "cd %s && make -s -C frozen >b.log 2>&1 && frozen/prog run --in a=a --in w=w --out y=o0 >r.log 2>&1", dir);
+        if (system(cmd)) { printf("  the %s does not build and run\n", k ? "exported file" : "frozen program"), bad = 1; break; }
+        snprintf(p, sizeof p, "%s/o%d", dir, k);
+        FILE *f = fopen(p, "rb");
+        bad |= !f || fread(got, 1, sizeof got, f) != sizeof got;
+        if (f) fclose(f);
+        double e = 0, m = 0;
+        for (int i = 0; i < M * N; i++) m = fmax(m, fabs(jit[i])), e = isnan(got[i]) ? 1e30 : fmax(e, fabs(got[i] - jit[i]));
+        const int same = !memcmp(got, jit, sizeof got);
+        printf("  nvfp4 GEMM, %s: max rel diff to the JIT run %.1e %s\n", k ? "exported C file" : "frozen program", e / m, same ? "(the same bits)" : "FAIL");
+        bad |= !same;
+    }
+    if (bad) printf("  (kept: %s)\n", dir);
+    else rmtree(dir);
+    nt_free_all();
+    nwc_jit_reset();
+    return bad;
+}
+NWC_TEST_F(freeze_nvfp4, NWC_T_PLAIN | NWC_T_HW);

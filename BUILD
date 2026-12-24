@@ -54,7 +54,7 @@ PER_SRC = {
     "lib/wds_item.c": ["-fno-finite-math-only"],
 }
 EMBEDS = {
-    "src/freeze_files.c": ["frozen/rt.h", "frozen/rt.c", "frozen/main.c", "src/pool.c", "lib/data.c", "include/nt.h",
+    "src/freeze_files.c": ["frozen/rt.h", "frozen/rt.c", "frozen/main.c", "frozen/one.c", "src/pool.c", "lib/data.c", "include/nt.h",
                            "include/nt_data.h", "third_party/volcomp/volcomp.h"],
     "src/emit.c": ["src/mxq.inc"],
     "src/ref.c": ["src/mxq.inc"],

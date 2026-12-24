@@ -13,10 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include "jit.h"
-#include "nt_data.h"
+#include "freeze.h"
 
-int nwc_freeze_on;
+int nwc_freeze_on, nwc_freeze_dry;
 extern const struct { const char *name, *text; size_t n; } nwc_frozen_files[];
 int nwc_c_split(const kern *k);
 int64_t nwc_c_gemm_tasks(const kern *k);
@@ -34,16 +33,6 @@ void nt_name(nt t, const char *name)
     t->name = tab[n++] = strdup(name);
 }
 
-typedef struct { char *name; int rank; int64_t shape[NT_MAXDIM], numel; } fparam;
-typedef struct {
-    jprog *p;
-    char **sname;           /* per slot: the parameter's or the input's name */
-    int *sparam;            /* per slot: the parameter's index (PARAM) */
-    void **indata;          /* per slot: the input's data at the last run, if small */
-    char **rname;           /* per root: output name, or the assigned parameter's */
-    int *rparam;
-    int ninput;
-} fprog;
 static fprog *fp;
 static int nfp, capfp;
 static fparam *fpar;
@@ -56,7 +45,7 @@ static int param_index(const nt_node *t)
         if (!strcmp(fpar[i].name, t->name)) return i;
     if (nfpar == capfpar) fpar = realloc(fpar, (size_t)(capfpar = capfpar ? 2 * capfpar : 16) * sizeof *fpar);
     fparam *q = &fpar[nfpar];
-    q->name = strdup(t->name), q->rank = t->rank, q->numel = nwc_numel(t);
+    q->name = strdup(t->name), q->rank = t->rank, q->numel = nwc_numel(t), q->t = (nt_node *)t;
     memcpy(q->shape, t->shape, sizeof q->shape);
     return nfpar++;
 }
@@ -67,7 +56,7 @@ static void clear(void)
         fprog *f = &fp[i];
         for (int s = 0; s < f->p->nslot; s++) free(f->sname[s]), free(f->indata[s]);
         for (int r = 0; r < f->p->nroot; r++) free(f->rname[r]);
-        free(f->sname), free(f->sparam), free(f->indata), free(f->rname), free(f->rparam);
+        free(f->sname), free(f->sparam), free(f->indata), free(f->rname), free(f->rparam), free(f->sshape), free(f->named), free(f->rshape);
     }
     for (int i = 0; i < nfpar; i++) free(fpar[i].name);
     free(fp), free(fpar), free(bad);
@@ -83,6 +72,8 @@ void nwc_freeze_reset(void)
     nwc_freeze_on = 0;
     clear();
 }
+
+fcapture nwc_freeze_capture(void) { return (fcapture){fp, nfp, fpar, nfpar, bad}; }
 
 #define MAX_DEFAULT_INPUT (64u << 20)
 static void fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -110,6 +101,7 @@ void nwc_freeze_note(jprog *p, nt_node *const *leaf, int nleaf, int nr, nt_node 
         f->sname = calloc((size_t)p->nslot + 1, sizeof *f->sname), f->sparam = calloc((size_t)p->nslot + 1, sizeof *f->sparam);
         f->indata = calloc((size_t)p->nslot + 1, sizeof *f->indata);
         f->rname = calloc((size_t)p->nroot + 1, sizeof *f->rname), f->rparam = calloc((size_t)p->nroot + 1, sizeof *f->rparam);
+        f->named = calloc((size_t)p->nslot + 1, 1), f->sshape = calloc((size_t)p->nslot + 1, sizeof *f->sshape), f->rshape = calloc((size_t)p->nroot + 1, sizeof *f->rshape);
         if (p->nxf) fail("a program planned with host offload (nt_set_vram) cannot be frozen");
         if (nwc_backend() == BK_REF) fail("freezing needs the cpu or gpu backend");
         int li = 0;
@@ -123,12 +115,14 @@ void nwc_freeze_note(jprog *p, nt_node *const *leaf, int nleaf, int nr, nt_node 
                 char nm[32];
                 snprintf(nm, sizeof nm, "in%d", f->ninput);
                 f->sname[s] = strdup(t->name ? t->name : nm), f->ninput++;
+                f->named[s] = t->name != nullptr, f->sshape[s].rank = t->rank, memcpy(f->sshape[s].shape, t->shape, sizeof t->shape);
             } else fail("a step reads a tensor realised by an earlier step (nt_read): not frozen");
         }
         for (int r = 0, j = 0; r < p->nroot; r++) {
             const jroot *q = &p->root[r];
             char nm[32];
             snprintf(nm, sizeof nm, "out%d", j);
+            f->rshape[r].rank = roots[r]->rank, memcpy(f->rshape[r].shape, roots[r]->shape, sizeof roots[r]->shape);
             if (q->kind == 0) f->rname[r] = strdup(roots[r]->name ? roots[r]->name : nm), j++;
             else if (q->kind == 1) f->rname[r] = strdup(targets[r]->name), f->rparam[r] = param_index(targets[r]);
             else fail("a step reads a tensor into a later step (nt_read): not frozen");
@@ -209,7 +203,7 @@ static char *cu_source(const jprog *p, int pi)
             if (*q == 'k' && (q[-1] == ' ' || q[-1] == '\t') && q[1] >= '0' && q[1] <= '9') {
                 const char *d = q + 1;
                 while (*d >= '0' && *d <= '9') d++;
-                if (*d == '(' || !strncmp(d, "_f(", 3) || !strncmp(d, "_p(", 3)) break;
+                if (*d == '(' || !strncmp(d, "_f(", 3) || !strncmp(d, "_p(", 3) || !strncmp(d, "_a(", 3)) break;
             }
         }
         if (!*q) break;
@@ -223,6 +217,12 @@ static char *cu_source(const jprog *p, int pi)
     for (int i = 0; i < p->nk; i++) {
         const glaunch *l = &p->plan[i];
         sp(&b, "    case %d: ", i);
+        if (l->aname) {   /* (nvfp4's operand maxima, before the preparation that reads them: emit.c emit_cu_gemm_amax) */
+            sp(&b, "p%d_k%d_a<<<dim3(%u, %u, %u), dim3(%u, %u, %u), 0, (cudaStream_t)stream>>>(", pi, i, l->agrid[0], l->agrid[1], l->agrid[2], l->pblock[0],
+               l->pblock[1], l->pblock[2]);
+            for (int a = 0; a < l->ns; a++) sp(&b, "%sB[%d]", a ? ", " : "", l->sl[a]);
+            sp(&b, ");\n        ");
+        }
         if (l->pname) {   /* (its preparation before it: attn_cu.c attn_prep) */
             sp(&b, "p%d_k%d_p<<<dim3(%u, %u, %u), dim3(%u, %u, %u), 0, (cudaStream_t)stream>>>(", pi, i, l->pgrid[0], l->pgrid[1], l->pgrid[2], l->pblock[0],
                l->pblock[1], l->pblock[2]);

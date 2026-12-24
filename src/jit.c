@@ -2625,7 +2625,7 @@ static void build(jprog *p)
             snprintf(st, sizeof st, "%s/pre", nwc_cache_dir());
             mkdir(st, 0755);
             snprintf(st, sizeof st, "%s/pre/%016llx", nwc_cache_dir(), (unsigned long long)h);
-            if (!cached || getenv("NWC_PRECOMPILE_ALWAYS") || access(st, F_OK)) {
+            if (!nwc_freeze_dry && (!cached || getenv("NWC_PRECOMPILE_ALWAYS") || access(st, F_OK))) {
                 int *q = !cached && ov_on() ? malloc(sizeof *q * 2 * (size_t)(np ? np : 1)) : nullptr;
                 if (q && cu_precompile_start(paths, mods, np, q))   /* (the stamp once the first run has them all: ov_end) */
                     p->ovq = q, p->novq = np, p->ovst = strdup(st);
@@ -4736,6 +4736,12 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
     nlist L = {0};
     leaves(nr, roots, &L);
     if (nwc_freeze_on) nwc_freeze_note(p, L.v, L.n, nr, roots, kinds, targets);
+    if (nwc_freeze_on && nwc_freeze_dry) {
+        for (int i = 0; i < nr; i++)
+            if (p->root[i].kind == 0 && dst[i] && !rawdst(dst[i])) memset(dst[i], 0, (size_t)p->slot[p->root[i].slot].numel * sizeof(float));
+        free(L.v);
+        return;
+    }
     void **B = calloc((size_t)p->nslot, sizeof *B);
     if (bk == BK_GPU && !gstream) ck(cudaStreamCreate(&gstream), "stream");
     int li = 0;

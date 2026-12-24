@@ -406,6 +406,7 @@ const char *nwc_mcc_path(void);
 /* the GPU code is made for, ten times its compute capability (1200 Blackwell RTX 50xx, 890 Ada, 860 / 800 Ampere): NWC_CUDA_ARCH's
    number, else device 0's; 1200 on mcuda's CPU emulator. Gates what the kernels use (nwc_gpu_has) */
 int nwc_gpu_arch(void);
+void nwc_set_gpu_arch(int arch);   /* code for that GPU from now on, not this machine's (only compiled then: nwc_freeze_dry); 0: this machine's again */
 const char *nwc_cuda_arch_flag(void);   /* mcc's --cuda-arch=N[a] for it (NWC_CUDA_ARCH verbatim if set) */
 uint64_t nwc_mcc_id(void);   /* the compiler's identity (a hash of its bytes; 0: no compiler), in the caches' keys */
 enum { GPU_MXMMA, GPU_F8MMA, GPU_F8CVT, GPU_F4CVT, GPU_TC5 };
@@ -436,6 +437,7 @@ void nwc_jit_reset(void);
 void nwc_gpu_plan(jprog *);           /* the launches of a GPU program (grid, block, arguments), worked out once */
 /* freeze.c: nt_freeze_begin turns on nwc_freeze_on; jit.c then tells it each run's program and its bound leaves */
 extern int nwc_freeze_on;
+extern int nwc_freeze_dry;   /* 1: a step is compiled and noted, not run, its outputs zeros (export.c: another GPU's code) */
 void nwc_freeze_note(jprog *, nt_node *const *leaf, int nleaf, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets);
 void nwc_freeze_reset(void);          /* the programs are going away */
 /* prec.c: trial programs (not cached; schedule 0, cached kernel tiles), run as a step or timed (kernels only, seconds) */

@@ -24,9 +24,11 @@ static uint64_t fnv(const char *s)
 }
 
 const char *mcuda_backend(void);
+static int arch, arch_set;
+static char arch_flag[40];
+void nwc_set_gpu_arch(int a) { arch = arch_set = a, arch_flag[0] = 0; }
 int nwc_gpu_arch(void)
 {
-    static int arch;
     if (!arch) {
         const char *e = getenv("NWC_CUDA_ARCH");
         if (e && strchr(e, '=')) e = strchr(e, '=') + 1;
@@ -54,9 +56,9 @@ int nwc_gpu_smem(void)
 }
 const char *nwc_cuda_arch_flag(void)
 {
-    static char f[40];
-    if (getenv("NWC_CUDA_ARCH")) return getenv("NWC_CUDA_ARCH");
-    if (!*f) snprintf(f, sizeof f, "--cuda-arch=%d%s", nwc_gpu_arch(), nwc_gpu_arch() >= 900 ? "a" : "");
+    char *f = arch_flag;
+    if (!arch_set && getenv("NWC_CUDA_ARCH")) return getenv("NWC_CUDA_ARCH");
+    if (!*f) snprintf(f, sizeof arch_flag, "--cuda-arch=%d%s", nwc_gpu_arch(), nwc_gpu_arch() >= 900 ? "a" : "");
     return f;
 }
 int nwc_gpu_has(int x)
