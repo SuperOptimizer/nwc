@@ -724,18 +724,21 @@ int nt_export_c(const char *path, const nt_export_opts *o)
         refuse("the file would hold '%s', a name of this machine", leak(h.s, h.n) ? leak(h.s, h.n) : leak(k.s, k.n));
         goto done;
     }
-    /* the template with these in it, nwcx_ as the net's name */
+    /* the template with these in it, nwcx_ as the net's name; without carriage returns, which git puts into it on Windows (core.autocrlf) */
     {
-        const char *s = nwc_one_c, *mark[3] = {"/*@HEADER@*/\n", "/*@KERNELS@*/\n", "/*@TABLES@*/\n"};
+        char *one = strdup(nwc_one_c), *w = one;
+        for (const char *r = one; *r; r++) if (*r != '\r') *w++ = *r;
+        *w = 0;
+        const char *s = one, *mark[3] = {"/*@HEADER@*/\n", "/*@KERNELS@*/\n", "/*@TABLES@*/\n"};
         const sb *with[3] = {&h, &k, &t};
         for (int i = 0; i < 3; i++) {
             const char *m = strstr(s, mark[i]);
-            if (!m) { refuse("frozen/one.c has no %s", mark[i]); goto done; }
+            if (!m) { refuse("frozen/one.c has no %s", mark[i]), free(one); goto done; }
             put(&out, s, (size_t)(m - s));
             if (with[i]->n) put(&out, with[i]->s, with[i]->n);
             s = m + strlen(mark[i]);
         }
-        put(&out, s, strlen(s));
+        put(&out, s, strlen(s)), free(one);
         char low[140], up[140];
         snprintf(low, sizeof low, "%.120s_", name), snprintf(up, sizeof up, "%.120s_", name);
         for (char *q = up; *q; q++) *q = (char)(*q >= 'a' && *q <= 'z' ? *q - 32 : *q);
