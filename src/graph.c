@@ -223,6 +223,9 @@ void nt_step_end(void)
         nt_node **r = nwc_prec_roots(nr, roots, kinds, targets);
         free(roots), roots = r;
     }
+    /* (a rewritten output keeps the name nt_name gave it: a frozen or exported program knows its outputs by their names) */
+    for (int i = 0; i < nwc_cur.nout; i++)
+        if (nwc_cur.out[i].t->name && !roots[i]->name) nt_name(roots[i], nwc_cur.out[i].t->name);
     if (nr && nwc_backend() != BK_REF) nwc_sched_force = jsc, nwc_jit_run(nr, roots, kinds, targets, dst), nwc_sched_force = -1;
     else if (nr) {
         sr_ref_step(nr, roots, kinds, targets);
