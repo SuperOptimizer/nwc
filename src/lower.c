@@ -3828,6 +3828,20 @@ static int sum_ok(void)   /* (NWC_STORE_BF16_SUM=1: a reduction's output too - a
     if (on < 0) on = getenv("NWC_STORE_BF16_SUM") && atoi(getenv("NWC_STORE_BF16_SUM"));
     return on;
 }
+static int store16;
+void nt_store16(int on) { store16 = on; }
+static int s16_now(void)
+{
+    const char *g = getenv("NWC_GEMM");
+    return store16 && g && !strcmp(g, "bf16");
+}
+/* a Winograd conv's products in f16 (kern whf: set here, once, for the conv and its packed weights; conv_cu.c, "Winograd's
+   products in f16"): NWC_WINO_F16, else nt_store16's */
+static int nwc_wino_f16(void)
+{
+    const char *e = getenv("NWC_WINO_F16");
+    return e ? strcmp(e, "0") != 0 : s16_now();
+}
 /* NWC_STORE_BF16: why node i's buffer stays f32 (a short reason), or null: stored bf16 */
 static const char *store_skip(lw *Lp, const int *mat, nt_node *const *roots, int nr, int i, double mb, int wide, int sbc)
 {
@@ -5226,7 +5240,9 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     nwc_store_bf16_last = 0;
     {
         const char *sb = getenv("NWC_STORE_BF16"), *sw = getenv("NWC_STORE_BF16_WIDE");
-        const double mb = sb ? atof(sb) * 1e6 : 0;
+        int asg = 0;   /* (nt_store16: an inference step's) */
+        for (int r = 0; r < nr; r++) asg |= kinds[r] == 1;
+        const double mb = sb ? atof(sb) * 1e6 : s16_now() && !asg ? 0.1 * 1e6 : 0;
         const char *sc = getenv("NWC_STORE_BF16_CONV");
         const int wide = !(sw && !strcmp(sw, "0")), sbc = !(sc && !strcmp(sc, "0"));
         /* (not an optimiser's step: what feeds only assignments, through maps, reductions and views - its moments, the new
@@ -5339,6 +5355,8 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
         }
     for (int s = 0; s < p->nslot; s++)
         if (p->slot[s].kind == SB_INPUT && p->slot[s].node->a[0] > p->nrep) p->nrep = (int)p->slot[s].node->a[0];
+    for (int i = 0, h = nwc_wino_f16(); i < p->nk; i++)
+        if (p->k[i].kind == K_CONV || p->k[i].kind == K_CONVW) p->k[i].whf = h;
     for (int i = 0; i < p->nk; i++)
         if (p->k[i].ar) {
             if (p->slot[p->k[i].out].dt != NT_F32 || p->slot[p->k[i].out].cl) nwc_fail("an all-reduce of a stored format");

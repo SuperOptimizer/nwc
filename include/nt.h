@@ -352,9 +352,13 @@ const char *nt_prec_trained(void);
    NWC_PREC_STRICT=1 (the gate's smoke jobs) fails the process */
 void nt_prec_net(const char *name);
 /* the NWC_PREC_SET file of the steps built from here on, whatever the environment says: "" none and no line of the precision
-   table (NWC_PREC=auto's rules alone); null: the environment's again. For a process whose nets take different formats: a net is
+   table (NWC_PREC=auto's rules alone); "=LINE;LINE.." these lines, no file; null: the environment's again. For a process whose nets take different formats: a net is
    built, and its file read, at every step. path is kept, not copied */
 void nt_prec_file(const char *path);
+/* 1: the inference steps built from here on keep their large buffers (0.1 MB or more) in bf16 and run Winograd convs' products in
+   f16, where they compute in 16 bits (on the GPU, not NWC_PREC=off's f32) and the environment (NWC_STORE_BF16, NWC_WINO_F16) does
+   not say otherwise: for a net judged so, its values well inside f16's range. 0: as before */
+void nt_store16(int on);
 static inline int nt_save(const char *path) { return nt_save_opt(path, nullptr); }
 static inline int nt_load(const char *path) { return nt_load_opt(path, nullptr); }
 static inline int nt_save_safetensors(const char *path) { return nt_save_safetensors_opt(path, nullptr); }
