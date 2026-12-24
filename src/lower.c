@@ -2608,12 +2608,17 @@ static int mm_tiny(const nt_node *t)
     return (M <= 16 && N <= 16 && (K <= 256 || nwc_numel(t) <= 4096)) || K <= 8;   /* (a long k over many outputs: the GEMM) */
 }
 
-/* a 1x1 conv's weight gradient to at most 256 weights (papyrus' 16 -> 1 head: a GEMM 1 x 16 x 16.7M, 8.1 ms on 64-row tiles
-   for 0.6 ms of reads): a reduction over the voxels, a block all its outputs (emit.c nwc_cu_chred). NWC_TINY_GEMM=1: the GEMM */
+/* a 1x1 conv's weight gradient to one output channel and at most 256 weights (papyrus' 16 -> 1 head): a reduction over the
+   voxels, a block all its outputs (emit.c nwc_cu_chred), as fast as the GEMM and in f32. To more output channels the GEMM:
+   measured on an RTX 5060 Ti at 96^3 and 192^3, 2 - 4 interleaved rounds, the reduction is far behind where its chop body does
+   not fit (at 192^3 32 -> 5 145.6 ms against 2.6, 16 -> 12 82.5 against 3.9, 32 -> 3 85.1 against 2.4) and little ahead where
+   it does (16 -> 16 3.2 against 4.4, 8 -> 8 1.2 against 2.3 there, .46 against .59 and .23 against .33 at 96^3; 8 -> 32 there
+   .53 against .72, but 4.0 against 2.7 at 192^3).
+   NWC_TINY_GEMM=1: always the GEMM; 0: the reduction to any number of outputs */
 static int wg_tiny(const nt_node *t)
 {
     const char *e = getenv("NWC_TINY_GEMM");
-    if (t->op != OP_CONV_BWD_WEIGHT || (e && strcmp(e, "0")) || nwc_numel(t) > 256) return 0;
+    if (t->op != OP_CONV_BWD_WEIGHT || (e && strcmp(e, "0")) || nwc_numel(t) > 256 || (t->shape[0] > 1 && !e)) return 0;
     for (int d = 2; d < t->rank; d++)
         if (t->shape[d] != 1) return 0;
     return 1;

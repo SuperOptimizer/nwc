@@ -1410,7 +1410,7 @@ static int test_chop(void)
     for (int f = 0; f < 2; f++) {
         int nch = 0;
         for (int m = 0; m < 2; m++) {
-            setenv("NWC_CHOP", m ? "1" : "0", 1);
+            setenv("NWC_CHOP", m ? "1" : "0", 1), setenv("NWC_TINY_GEMM", "0", 1);   /* (the reduction, not the GEMM: lower.c wg_tiny) */
             if (f) setenv("NWC_ACT", "mx4", 1), setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "auto", 1);
             nwc_jit_reset();
             nwc_set_backend(BK_GPU);
@@ -1426,7 +1426,7 @@ static int test_chop(void)
             nt_step_end();
             nt_free_all();
             if (m) nch = nwc_chop_n - n0;
-            unsetenv("NWC_CHOP"), unsetenv("NWC_ACT"), unsetenv("NWC_GEMM"), setenv("NWC_PREC", "f32", 1);
+            unsetenv("NWC_CHOP"), unsetenv("NWC_TINY_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_GEMM"), setenv("NWC_PREC", "f32", 1);
         }
         double md = 0, mx = 0;
         for (int64_t i = 0; i < nw; i++) {
