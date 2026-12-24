@@ -152,7 +152,9 @@ typedef struct {
     int targets;                 /* with step: NT_EXPORT_*; 0: both on the GPU backend, else the CPU */
     int embed;                   /* the weights in the C file (base 85: 1.25 bytes a byte), not beside it */
     const char *weights;         /* the safetensors file to write (null: path with .safetensors for .c) */
-    int ptx;                     /* the GPU's kernels as PTX too, which the driver compiles */
+    const char *archs;           /* with step: the GPUs to write machine code for, compute capabilities as "120,89,86,80" (null: this
+                                    machine's). Another generation's is compiled, not run; one our assembler does not know gets PTX */
+    int ptx;                     /* each one's kernels as PTX too, which the driver compiles: of 8.x, for all later GPUs */
     const char *const *fixed;    /* names, null at the end: inputs whose data in the recorded step is put in the file */
     const char *about, *license; /* lines for the file's head: what the net is; its weights' licence */
 } nt_export_opts;

@@ -15,7 +15,7 @@
 #include <sys/stat.h>
 #include "freeze.h"
 
-int nwc_freeze_on;
+int nwc_freeze_on, nwc_freeze_dry;
 extern const struct { const char *name, *text; size_t n; } nwc_frozen_files[];
 int nwc_c_split(const kern *k);
 int64_t nwc_c_gemm_tasks(const kern *k);

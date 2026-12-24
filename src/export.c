@@ -384,15 +384,20 @@ static int kernel_texts(gfns *F)
     rmdir(dir);
     return bad ? -1 : 0;
 }
-static int emit_gpu(sb *t, const fprog *f, const iface *I, const nt_export_opts *o, int *sm_, int *nptx, int *nkern, uint64_t *arena)
+/* a generation of GPUs in the file: its program (a net is lowered anew for each: what the kernels may use differs), its kernels'
+   machine code (code: 0 when our assembler has none for it), their PTX */
+enum { GENS = 8 };
+typedef struct { int at, sm, ran, code, ptx, nptx, nkern; uint64_t arena; const fprog *f; } gen;
+static int emit_gpu(sb *t, gen *G, int gi, const iface *I, const nt_export_opts *o)
 {
+    const fprog *f = G->f;
     jprog *p = (jprog *)f->p;
-    const int sm = *sm_ = nwc_gpu_arch() / 10;
+    const int sm = G->sm;
     gfns F = {0};
     sb args = {0}, vals = {0};
     int na = 0, nv = 0, nl = 0, rc = -1;
     nwc_gpu_plan(p);
-    sp(t, "/* the GPU's program: buffers, launches */\nstatic const x_slot x_g0slot[] = {\n");
+    sp(t, "/* the program of GPUs of compute capability %d.%d: buffers, launches */\nstatic const x_slot x_g%dslot[] = {\n", sm / 10, sm % 10, gi);
     for (int s = 0; s < p->nslot; s++) {
         const jslot *q = &p->slot[s];
         const int fx = q->kind == SB_INPUT ? find(I->fix, I->nfix, f->sname[s]) : -1;
@@ -401,7 +406,7 @@ static int emit_gpu(sb *t, const fprog *f, const iface *I, const nt_export_opts 
         else if (fx >= 0) sp(t, "{X_FIXED, %d, 0},\n", fx);
         else sp(t, "{X_INPUT, %d, %zu},\n", find(I->in, I->nin, f->sname[s]), q->off);
     }
-    sp(t, "{0, 0, 0}};\nstatic const x_gk x_g0k[] = {\n");
+    sp(t, "{0, 0, 0}};\nstatic const x_gk x_g%dk[] = {\n", gi);
     for (int i = 0; i < p->nk; i++) {   /* (as jit.c nwc_gpu_launch) */
         const glaunch *l = &p->plan[i];
         const kern *k = &p->k[i];
@@ -423,40 +428,39 @@ static int emit_gpu(sb *t, const fprog *f, const iface *I, const nt_export_opts 
         }
         na += l->ns, nv += k->npv;
     }
-    sp(t, "{0, {0, 0, 0}, {0, 0, 0}, 0, 0, 0, 0, 0, 0}};\nstatic const short x_g0args[] = {");
+    sp(t, "{0, {0, 0, 0}, {0, 0, 0}, 0, 0, 0, 0, 0, 0}};\nstatic const short x_g%dargs[] = {", gi);
     put(t, args.s ? args.s : "", args.n);
-    sp(t, "0};\nstatic const uint64_t x_g0vals[] = {");
+    sp(t, "0};\nstatic const uint64_t x_g%dvals[] = {", gi);
     put(t, vals.s ? vals.s : "", vals.n);
-    sp(t, "0};\nstatic const int x_g0out[] = {");
+    sp(t, "0};\nstatic const int x_g%dout[] = {", gi);
     for (int j = 0; j < I->nout; j++)
         for (int r = 0; r < p->nroot; r++)
             if (!strcmp(f->rname[r], I->out[j].name)) sp(t, "%d, ", p->root[r].slot);
-    sp(t, "0};\nstatic const char *const x_g0name[] = {\n");
+    sp(t, "0};\nstatic const char *const x_g%dname[] = {\n", gi);
     for (int i = 0; i < F.n; i++) cstr(t, F.v[i].name), sp(t, ",\n");
-    sp(t, "0};\nstatic const x_gprog x_g0 = {x_g0slot, %d, x_g0k, %d, x_g0out, %lluull, x_g0args, x_g0vals, x_g0name, %d};\n", p->nslot, nl,
-       (unsigned long long)p->arena_bytes, F.n);
+    sp(t, "0};\nstatic const x_gprog x_g%d = {x_g%dslot, %d, x_g%dk, %d, x_g%dout, %lluull, x_g%dargs, x_g%dvals, x_g%dname, %d};\n", gi, gi, p->nslot, gi, nl, gi,
+       (unsigned long long)p->arena_bytes, gi, gi, gi, F.n);
     if (kernel_texts(&F)) goto done;
     /* the machine code */
     if (!mgpu_px_cubin || !mgpu_sass_set_sm) {
         refuse("this mcc's mcuda has no assembler of its own (px_cubin)");
         goto done;
     }
-    if (!mgpu_sass_set_sm(sm)) {
-        refuse("no assembler of our own for compute capability %d.%d", sm / 10, sm % 10);
-        goto done;
-    }
+    G->code = mgpu_sass_set_sm(sm);
+    G->ptx = o->ptx || !G->code;
+    if (!G->code) fprintf(stderr, "nwc: export: no assembler of our own for compute capability %d.%d: its kernels as PTX, which the driver compiles\n", sm / 10, sm % 10);
     if (&mgpu_px_elf_abi7) mgpu_px_elf_abi7 = sm < 90;   /* (what drivers before CUDA 13 read too) */
-    for (int set = 0; set < 1 + (o->ptx != 0); set++) {   /* 0 the machine code, 1 the same kernels' PTX */
+    for (int set = !G->code; set < 1 + G->ptx; set++) {   /* 0 the machine code, 1 the same kernels' PTX */
         sb code = {0};
         static const char pad[64];
-        sp(t, "static const x_img x_s%dimg[] = {\n", set);
+        sp(t, "static const x_img x_s%d_%dimg[] = {\n", gi, set);
         for (int i = 0; i < F.n; i++) {
             gfn *q = &F.v[i];
             char why[256] = "";
             int ptx = set;
             if (!set && mgpu_px_cubin((const char *const[]){q->ptx}, 1, &q->code, &q->ncode, nullptr, why) < 0) {
                 fprintf(stderr, "nwc: export: kernel %s as PTX, which the driver compiles: our assembler: %s\n", q->name, why);
-                ptx = 1, ++*nptx;
+                ptx = 1, G->nptx++;
             }
             put(&code, pad, (64 - code.n % 64) % 64);
             const size_t n = ptx ? strlen(q->ptx) + 1 : q->ncode;
@@ -469,13 +473,13 @@ static int emit_gpu(sb *t, const fprog *f, const iface *I, const nt_export_opts 
             free(code.s);
             goto done;
         }
-        char nm[24];
-        snprintf(nm, sizeof nm, "x_s%ddata", set);
+        char nm[40];
+        snprintf(nm, sizeof nm, "x_s%d_%ddata", gi, set);
         data(t, nm, (const unsigned char *)code.s, code.n);
-        sp(t, "#define X_S%dBYTES %zuull\n", set, code.n);
+        sp(t, "#define X_S%d_%dBYTES %zuull\n", gi, set, code.n);
         free(code.s);
     }
-    *nkern = F.n, *arena = p->arena_bytes;
+    G->nkern = F.n, G->arena = p->arena_bytes;
     rc = 0;
 done:
     for (int i = 0; i < F.n; i++) free(F.v[i].ptx), free(F.v[i].code);
@@ -541,6 +545,8 @@ int nt_export_c(const char *path, const nt_export_opts *o)
     static const nt_export_opts none;
     if (!o) o = &none;
     const char *name = o->name ? o->name : "net";
+    gen gn[GENS];
+    int ngen = 0;
     for (const char *c = name; *c || c == name; c++)
         if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || *c == '_' || (c > name && *c >= '0' && *c <= '9')))
             return refuse("name '%s': it begins the names of the C functions, so letters, digits and _", name);
@@ -548,18 +554,45 @@ int nt_export_c(const char *path, const nt_export_opts *o)
     if (o->step) {
         const int was = nwc_backend(), want = o->targets ? o->targets : was == BK_GPU ? NT_EXPORT_CPU | NT_EXPORT_GPU : NT_EXPORT_CPU;
         nt_freeze_begin();
-        if (want & NT_EXPORT_GPU) nwc_set_backend(BK_GPU), o->step(o->ctx);
+        if (want & NT_EXPORT_GPU) {
+            nwc_set_backend(BK_GPU);
+            const int own = nwc_gpu_arch() / 10;
+            char *end = nullptr;
+            for (const char *a = o->archs; a && *a; a = *end ? end + 1 : end) {
+                const long sm = strtol(a, &end, 10);
+                if (end == a || (*end && *end != ',') || sm < 80 || sm > 200 || ngen == GENS) return refuse("archs '%s': up to %d compute capabilities, as 120,89,80 for 12.0, 8.9 and 8.0", o->archs, GENS);
+                for (int i = 0; i < ngen; i++)
+                    if (gn[i].sm == sm) return refuse("archs '%s': %ld twice", o->archs, sm);
+                gn[ngen++] = (gen){.sm = (int)sm, .ran = sm == own};
+            }
+            if (!ngen) gn[ngen++] = (gen){.sm = own, .ran = 1};
+            for (int i = 0; i < ngen; i++) {   /* (another generation's code is compiled and planned, not run) */
+                if (!gn[i].ran) nwc_set_gpu_arch(gn[i].sm * 10), nwc_freeze_dry = 1;
+                const int n0 = nwc_freeze_capture().n;
+                o->step(o->ctx);
+                nwc_freeze_dry = 0, nwc_set_gpu_arch(0);
+                const fcapture q = nwc_freeze_capture();
+                if (!q.bad && q.n != n0 + 1) {
+                    nwc_set_backend(was);
+                    return refuse("the net ran as more than one program (several shapes, or a step in parts): export each shape by itself");
+                }
+                gn[i].at = n0;
+            }
+        }
         if (want & NT_EXPORT_CPU) nwc_set_backend(BK_CPU), o->step(o->ctx);
         nwc_set_backend(was);
     }
     const fcapture C = nwc_freeze_capture();
     if (C.bad) return refuse("%s", C.bad);
     const fprog *g = nullptr, *c = nullptr;
-    for (int i = 0; i < C.n; i++) {
+    for (int i = 0; i < ngen; i++) gn[i].f = &C.p[gn[i].at];
+    for (int i = ngen; i < C.n; i++) {
         const fprog **q = C.p[i].p->backend == BK_GPU ? &g : &c;
         if (*q) return refuse("the net ran as more than one program (several shapes, or a step in parts): export each shape by itself");
         *q = &C.p[i];
     }
+    if (ngen) g = gn[0].f;
+    else if (g) gn[ngen++] = (gen){.sm = nwc_gpu_arch() / 10, .ran = 1, .f = g};
     if (!g && !c) return refuse("no step was run since nt_freeze_begin");
     static iface I, J;
     I = (iface){0}, J = (iface){0};
@@ -567,22 +600,26 @@ int nt_export_c(const char *path, const nt_export_opts *o)
     for (int i = 0; o->fixed && o->fixed[i]; i++)
         if (find(I.fix, I.nfix, o->fixed[i]) < 0) return refuse("no input '%s' to fix", o->fixed[i]);
     if (!I.nin) return refuse("no input of the step has a name: nt_name(x, \"x\") those the caller gives (the others are fixed in the file)");
-    if (g && c) {
-        if (gather(c, o, &J) || same_ports(I.in, I.nin, J.in, J.nin, "input") || same_ports(I.fix, I.nfix, J.fix, J.nfix, "fixed input") ||
+    for (int i = 0; i < ngen + (g && c != nullptr); i++) {   /* (each lowering has the first one's interface) */
+        const fprog *b = i < ngen ? gn[i].f : c;
+        if (b == g) continue;
+        J = (iface){0};
+        if (gather(b, o, &J) || same_ports(I.in, I.nin, J.in, J.nin, "input") || same_ports(I.fix, I.nfix, J.fix, J.nfix, "fixed input") ||
             same_ports(I.out, I.nout, J.out, J.nout, "output")) return -1;
-        const int d = same_params(g, c, C.npar);
-        if (d >= 0) return refuse("the GPU's and the CPU's programs differ: parameter '%s' is in one only", C.par[d].name);
+        const int d = same_params(g, b, C.npar);
+        if (d >= 0) return refuse("the net's programs for two devices differ: parameter '%s' is in one only", C.par[d].name);
     }
     if (!c) fprintf(stderr, "nwc: export: no CPU kernels in %s (the CPU was not asked for): it runs on a GPU only\n", path);
 
     sb k = {0}, t = {0}, h = {0}, out = {0};
-    uint64_t carena = 0, garena = 0, parb = 0, wb = 0;
-    int sm = 0, nptx = 0, nkern = 0, rc = -1;
+    uint64_t carena = 0, parb = 0, wb = 0;
+    int rc = -1, nset = 0;
     char wpath[1300] = "";
     for (int i = 0; i < C.npar; i++) parb += nwc_param_bytes(C.par[i].t);
     if (c && emit_cpu(&k, &t, c, &I, &carena)) goto done;
     if (!c) sp(&t, "#define X_CPU 0, 0, 0, 0, 0, 0, 0\n");
-    if (g && emit_gpu(&t, g, &I, o, &sm, &nptx, &nkern, &garena)) goto done;
+    for (int i = 0; i < ngen; i++)
+        if (emit_gpu(&t, &gn[i], i, &I, o)) goto done;
     ports(&t, "x_in", I.in, I.nin), ports(&t, "x_out", I.out, I.nout);
     sp(&t, "static const x_param x_par[] = {\n");
     for (int i = 0; i < C.npar; i++) {
@@ -626,14 +663,18 @@ int nt_export_c(const char *path, const nt_export_opts *o)
         if (write_weights(wpath, &C)) goto done;
     }
     if (g) {
-        sp(&t, "static const x_gset x_sets[] = {\n{%d, 0, &x_g0, x_s0img, %d, x_s0data, X_S0BYTES},\n", sm, nkern);
-        if (o->ptx) sp(&t, "{%d, %d, &x_g0, x_s1img, %d, x_s1data, X_S1BYTES},\n", sm, sm >= 90 ? 2 : 1, nkern);
+        sp(&t, "static const x_gset x_sets[] = {\n");
+        for (int i = 0; i < ngen; i++) {
+            const gen *G = &gn[i];
+            if (G->code) sp(&t, "{%d, 0, &x_g%d, x_s%d_0img, %d, x_s%d_0data, X_S%d_0BYTES},\n", G->sm, i, i, G->nkern, i, i), nset++;
+            if (G->ptx) sp(&t, "{%d, %d, &x_g%d, x_s%d_1img, %d, x_s%d_1data, X_S%d_1BYTES},\n", G->sm, G->sm >= 90 ? 2 : 1, i, i, G->nkern, i, i), nset++;
+        }
         sp(&t, "{0, 0, 0, 0, 0, 0, 0}};\n");
     }
     sp(&t, "static const x_model x_net = {x_in, x_out, %d, %d, x_par, %d, %s, %d, %s, %lluull, %s, %lluull, X_CPU, %s, %d};\n"
            "static const x_model *x_the_model(void) { return &x_net; }\n",
        I.nin, I.nout, C.npar, I.nfix ? "x_fix" : "0", I.nfix, I.nfix ? "x_fixdata" : "0", (unsigned long long)I.fixbytes, o->embed && C.npar ? "x_wdata" : "0",
-       (unsigned long long)(o->embed ? wb : 0), g ? "x_sets" : "0", g ? 1 + (o->ptx != 0) : 0);
+       (unsigned long long)(o->embed ? wb : 0), g ? "x_sets" : "0", nset);
 
     /* the head */
     const char *base = strrchr(path, '/') ? strrchr(path, '/') + 1 : path, *wbase = strrchr(wpath, '/') ? strrchr(wpath, '/') + 1 : wpath;
@@ -653,11 +694,16 @@ int nt_export_c(const char *path, const nt_export_opts *o)
     if (nn) sp(&h, "   (and %d inputs without a name, tables the net makes for itself)\n", nn);
     sp(&h, "\n   Weights: %.1f MB, %s%s\n", (double)parb / 1e6, !C.npar ? "none" : o->embed ? "in this file" : "in a safetensors file, written beside this one as ", wbase);
     sp(&h, "   Runs on:\n");
-    if (g) {
-        sp(&h, "     GPUs of compute capability %d.%d: machine code (nwc ran the same kernels when it wrote this file); %.0f MB of the GPU's memory\n", sm / 10, sm % 10,
-           (double)(garena + parb + I.fixbytes) / 1e6);
-        if (nptx) sp(&h, "       (%d of its %d kernels are PTX text, which the driver compiles when the net is opened)\n", nptx, nkern);
-        if (o->ptx) sp(&h, "     the same kernels as PTX, for GPUs of %d.%d%s: compiled, not run\n", sm / 10, sm % 10, sm >= 90 ? " alone" : " and later");
+    for (int i = 0; i < ngen; i++) {
+        const gen *G = &gn[i];
+        const int a = G->sm / 10, d = G->sm % 10;
+        if (G->code) {
+            sp(&h, "     GPUs of compute capability %d.%d: machine code (%s); %.0f MB of the GPU's memory\n", a, d,
+               G->ran ? "nwc ran the same kernels when it wrote this file" : "compiled, not run", (double)(G->arena + parb + I.fixbytes) / 1e6);
+            if (G->nptx) sp(&h, "       (%d of its %d kernels are PTX text, which the driver compiles when the net is opened)\n", G->nptx, G->nkern);
+        }
+        if (G->ptx) sp(&h, "     GPUs of compute capability %d.%d%s: PTX, which the driver compiles when the net is opened (compiled, not run); %.0f MB of the GPU's memory\n",
+                       a, d, G->sm >= 90 ? " alone" : " and later", (double)(G->arena + parb + I.fixbytes) / 1e6);
     }
     if (c) sp(&h, "     CPUs, %.0f MB of memory; x86-64 ones need AVX2 and FMA, unless compiled with -DNWCX_NO_AVX2\n", (double)(carena + parb + I.fixbytes) / 1e6);
     else sp(&h, "     (no CPU kernels)\n");

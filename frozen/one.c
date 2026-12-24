@@ -34,6 +34,10 @@ int nwcx_outputs(const nwcx_tensor **t);
 nwcx_net *nwcx_open(const char *weights, const char *device, char *err, size_t n);
 /* one run: in[i] and out[i] point at the bytes of input and output i. 0, or -1 (nwcx_error says why) */
 int nwcx_run(nwcx_net *, const void *const *in, void *const *out);
+/* memory the net's device copies from and to fastest (page-locked, on a GPU), for the bytes of inputs and outputs: any memory
+   does, this saves a GPU's run a copy on each side. Null when there is none; to be freed before nwcx_close */
+void *nwcx_alloc(nwcx_net *, size_t bytes);
+void nwcx_free(nwcx_net *, void *);
 const char *nwcx_error(const nwcx_net *);
 const char *nwcx_device(const nwcx_net *);             /* what it runs on, in words */
 void nwcx_close(nwcx_net *);
@@ -157,6 +161,8 @@ typedef unsigned long long x_dptr;
     X(MemAlloc, "cuMemAlloc_v2", (x_dptr *, size_t)) \
     X(MemFree, "cuMemFree_v2", (x_dptr)) \
     X(HtoD, "cuMemcpyHtoD_v2", (x_dptr, const void *, size_t)) \
+    X(MemHostAlloc, "cuMemHostAlloc", (void **, size_t, unsigned)) \
+    X(MemFreeHost, "cuMemFreeHost", (void *)) \
     X(DtoH, "cuMemcpyDtoH_v2", (void *, x_dptr, size_t)) \
     X(MemsetD8Async, "cuMemsetD8Async", (x_dptr, unsigned char, size_t, void *)) \
     X(ModuleLoadDataEx, "cuModuleLoadDataEx", (void **, const void *, unsigned, int *, void **)) \
@@ -836,6 +842,24 @@ int nwcx_outputs(const nwcx_tensor **t)
     if (t) *t = x_the_model()->out;
     return x_the_model()->nout;
 }
+void *nwcx_alloc(nwcx_net *N, size_t bytes)
+{
+    void *p = NULL, *c;
+    if (!N->gpu) return malloc(bytes ? bytes : 1);
+    if (N->cu.CtxPush(N->ctx)) return NULL;
+    if (N->cu.MemHostAlloc(&p, bytes ? bytes : 1, 0)) p = NULL;
+    N->cu.CtxPop(&c);
+    return p;
+}
+void nwcx_free(nwcx_net *N, void *p)
+{
+    void *c;
+    if (!p) return;
+    if (!N->gpu) { free(p); return; }
+    if (N->cu.CtxPush(N->ctx)) return;
+    N->cu.MemFreeHost(p);
+    N->cu.CtxPop(&c);
+}
 const char *nwcx_error(const nwcx_net *N) { return N->err; }
 const char *nwcx_device(const nwcx_net *N) { return N->dev; }
 void nwcx_close(nwcx_net *N)
@@ -979,13 +1003,19 @@ int main(int argc, char **argv)
         fclose(h);
         if (got != it[i].bytes) return fprintf(stderr, "%s: %s bytes than the %llu of input '%s'\n", f, got > it[i].bytes ? "more" : "fewer", (unsigned long long)it[i].bytes, it[i].name), 1;
     }
-    for (i = 0; i < no; i++)
-        if (!(out[i] = malloc(ot[i].bytes + 1))) return fprintf(stderr, "out of memory\n"), 1;
     t0 = x_now();
     N = nwcx_open(weights, device, err, sizeof err);
     if (!N) return fprintf(stderr, "%s\n", err), 1;
     t1 = x_now();
     fprintf(stderr, "on %s: ready in %.3f s\n", nwcx_device(N), t1 - t0);
+    for (i = 0; i < ni; i++) {                           /* (the inputs into the device's kind of memory) */
+        void *p = nwcx_alloc(N, it[i].bytes);
+        if (!p) return fprintf(stderr, "out of memory\n"), 1;
+        memcpy(p, in[i], it[i].bytes), free(in[i]), in[i] = p;
+    }
+    for (i = 0; i < no; i++)
+        if (!(out[i] = nwcx_alloc(N, ot[i].bytes))) return fprintf(stderr, "out of memory\n"), 1;
+    t1 = x_now();
     if (nwcx_run(N, (const void *const *)in, out)) goto fail;
     fprintf(stderr, "first run %.3f ms\n", 1e3 * (x_now() - t1));
     if (bench > 0) {
@@ -1011,9 +1041,9 @@ int main(int argc, char **argv)
 fail:
         fprintf(stderr, "%s\n", nwcx_error(N));
     }
+    for (i = 0; i < ni; i++) nwcx_free(N, in[i]);
+    for (i = 0; i < no; i++) nwcx_free(N, out[i]);
     nwcx_close(N);
-    for (i = 0; i < ni; i++) free(in[i]);
-    for (i = 0; i < no; i++) free(out[i]);
     free(in), free(out), free(iv), free(ov);
     return rc;
 }

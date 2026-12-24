@@ -1,7 +1,7 @@
 /* nt_export_c (export.c): small nets exported as one C file, compiled by every C compiler of others found on the machine (and by
    mcc), run in an empty directory with an empty environment, and compared with the JIT (the CPU within CPU_TOL, and with the
    reference too; the GPU bit for bit).
-   NWC_EXPORT_CC: a compiler to use beside those found, as a command that is given `net.c -o net.exe` and the libraries. */
+   NWC_EXPORT_CC: a compiler to use beside those found, as a command that is given `net.c -o net.exe` (or several files and -D's) and the libraries. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -116,29 +116,29 @@ static int compilers(comp *v, const char *dir)
         0;
 #endif
     const char *flags = "-O2 -w", *libs = win ? "" : "-lm -ldl -lpthread", *own = getenv("NWC_EXPORT_CC");
-    if (own && *own) snprintf(v[n].name, sizeof v[n].name, "NWC_EXPORT_CC"), snprintf(v[n].cmd, sizeof v[n].cmd, "%s net.c -o net.exe %s", own, libs), v[n++].foreign = 1;
+    if (own && *own) snprintf(v[n].name, sizeof v[n].name, "NWC_EXPORT_CC"), snprintf(v[n].cmd, sizeof v[n].cmd, "%s $NWCSRC -o net.exe %s", own, libs), v[n++].foreign = 1;
     for (int i = 0; i < 2; i++) {
         const char *c = i ? "clang" : "gcc";
         char t[200];
         snprintf(t, sizeof t, "%s --version >/dev/null 2>&1", c);
         if (sh(t)) continue;
-        snprintf(v[n].name, sizeof v[n].name, "%s", c), snprintf(v[n].cmd, sizeof v[n].cmd, "%s %s net.c -o net.exe %s", c, flags, libs), v[n++].foreign = 1;
+        snprintf(v[n].name, sizeof v[n].name, "%s", c), snprintf(v[n].cmd, sizeof v[n].cmd, "%s %s $NWCSRC -o net.exe %s", c, flags, libs), v[n++].foreign = 1;
     }
     if (win) {
         char g[600], p[700];
         if (first("ls -d C:/Program?Files/Microsoft?Visual?Studio/*/*/VC/Tools/Llvm/x64/bin/clang.exe 2>/dev/null", g, sizeof g))
-            snprintf(v[n].name, sizeof v[n].name, "Visual Studio's clang"), snprintf(v[n].cmd, sizeof v[n].cmd, "\"%s\" %s net.c -o net.exe", g, flags), v[n++].foreign = 1;
+            snprintf(v[n].name, sizeof v[n].name, "Visual Studio's clang"), snprintf(v[n].cmd, sizeof v[n].cmd, "\"%s\" %s $NWCSRC -o net.exe", g, flags), v[n++].foreign = 1;
         if (first("ls -d C:/Program?Files/Microsoft?Visual?Studio/*/*/VC/Auxiliary/Build/vcvars64.bat 2>/dev/null", g, sizeof g)) {
             snprintf(p, sizeof p, "%s/cl.bat", dir);
             FILE *f = fopen(p, "wb");
             if (f) {
-                fprintf(f, "@call \"%s\" >nul 2>nul\r\n@cl /nologo /O2 /std:c11 /W0 /arch:AVX2 net.c /Fe:net.exe\r\n", g);
+                fprintf(f, "@call \"%s\" >nul 2>nul\r\n@cl /nologo /O2 /std:c11 /W0 /arch:AVX2 %%NWCSRC%% /Fe:net.exe\r\n", g);
                 fclose(f);
                 snprintf(v[n].name, sizeof v[n].name, "MSVC"), snprintf(v[n].cmd, sizeof v[n].cmd, "MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c '.\\cl.bat'"), v[n++].foreign = 1;
             }
         }
     }
-    snprintf(v[n].name, sizeof v[n].name, "mcc"), snprintf(v[n].cmd, sizeof v[n].cmd, "\"%s\" -O2 net.c -o net.exe %s", nwc_mcc_path(), libs), v[n++].foreign = 0;
+    snprintf(v[n].name, sizeof v[n].name, "mcc"), snprintf(v[n].cmd, sizeof v[n].cmd, "\"%s\" -O2 $NWCSRC -o net.exe %s", nwc_mcc_path(), libs), v[n++].foreign = 0;
     return n;
 }
 static int write_file(const char *dir, const char *name, const void *d, size_t n)
@@ -210,7 +210,7 @@ static int one(int net, int embed)
     int foreign = 0;
     for (int i = 0; i < ncc && !bad; i++) {
         foreign += cc[i].foreign;
-        snprintf(cmd, sizeof cmd, "cd '%s' && rm -rf run net.exe && mkdir run && %s > build.log 2>&1 && mv net.exe %s run/", dir, cc[i].cmd, embed ? "" : "net.safetensors");
+        snprintf(cmd, sizeof cmd, "cd '%s' && export NWCSRC=net.c && rm -rf run net.exe && mkdir run && %s > build.log 2>&1 && mv net.exe %s run/", dir, cc[i].cmd, embed ? "" : "net.safetensors");
         if (sh(cmd)) { printf("  %s does not compile it:\n", cc[i].name), show(dir, "build.log"), bad = 1; break; }
         for (int b = 0; b < 1 + gpu && !bad; b++) {
             /* (an empty environment; what Windows itself needs aside) */
@@ -240,6 +240,80 @@ static int test_export_unet(void) { return one(0, 0); }
 NWC_TEST_F(export_unet, NWC_T_PLAIN);
 static int test_export_words(void) { return one(1, 1); }
 NWC_TEST_F(export_words, NWC_T_PLAIN);
+
+/* two exports and a program of the user's: the interface alone, two copies of one net open at once beside another net's, memory of
+   nwc_alloc's and its own, errors said in words */
+static const char user_c[] =
+    "#define ONE_DECLS_ONLY\n#include \"one.c\"\n#define TWO_DECLS_ONLY\n#include \"two.c\"\n"
+    "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "#define CHECK(x) do { if (!(x)) { printf(\"line %d: %s\\n\", __LINE__, #x); return 1; } } while (0)\n"
+    "int main(int argc, char **argv)\n{\n"
+    "    const one_tensor *it, *ot; const two_tensor *jt; char err[300]; const char *dev = argc > 1 ? argv[1] : \"cpu:2\";\n"
+    "    one_net *a, *b, *c; two_net *d; void *in, *o[3]; const void *ip[1]; void *op[1]; int i; FILE *f;\n"
+    "    CHECK(one_inputs(&it) == 1 && one_outputs(&ot) == 1 && two_inputs(&jt) == 1 && !strcmp(it[0].name, \"x\") && jt[0].bytes == it[0].bytes);\n"
+    "    CHECK(!one_open(\"one.safetensors\", \"tpu\", err, sizeof err) && strstr(err, \"tpu\"));\n"
+    "    CHECK(!one_open(\"none.safetensors\", dev, err, sizeof err) && strstr(err, \"none.safetensors\"));\n"
+    "    CHECK(!one_open(\"two.c\", dev, err, sizeof err) && *err);\n"
+    "    CHECK(!one_open(NULL, dev, err, sizeof err) && *err);\n"
+    "    CHECK(!one_open(\"two.safetensors\", dev, err, sizeof err) && strstr(err, \"p\"));\n"
+    "    a = one_open(\"one.safetensors\", dev, err, sizeof err); if (!a) return printf(\"%s\\n\", err), 1;\n"
+    "    b = one_open(\"one.safetensors\", dev, err, sizeof err); d = two_open(\"two.safetensors\", dev, err, sizeof err); if (!b || !d) return printf(\"%s\\n\", err), 1;\n"
+    "    in = one_alloc(a, it[0].bytes); CHECK(in); for (i = 0; i < 64; i++) ((float *)in)[i] = (float)(i - 20) * .25f; ip[0] = in;\n"
+    "    for (i = 0; i < 3; i++) { o[i] = i ? malloc(ot[0].bytes) : one_alloc(a, ot[0].bytes); CHECK(o[i]); }\n"
+    "    for (i = 0; i < 4; i++) { op[0] = o[0]; CHECK(!one_run(a, ip, op)); op[0] = o[2]; CHECK(!two_run(d, ip, op)); op[0] = o[1]; CHECK(!one_run(b, ip, op)); }\n"
+    "    CHECK(!memcmp(o[0], o[1], ot[0].bytes) && memcmp(o[0], o[2], ot[0].bytes));\n"
+    "    f = fopen(\"o\", \"wb\"); CHECK(f); fwrite(o[1], 1, ot[0].bytes, f); fwrite(o[2], 1, ot[0].bytes, f); CHECK(!fclose(f));\n"
+    "    one_free(a, in), one_free(a, o[0]), free(o[1]), free(o[2]), one_close(a), one_close(b), two_close(d);\n"
+    "    for (i = 0; i < 20; i++) { c = one_open(\"one.safetensors\", dev, err, sizeof err); CHECK(c); one_close(c); }\n"
+    "    return 0;\n}\n";
+typedef struct { const float *x; float *o; int64_t inner; nt w; } uctx;
+static void ustep(void *v)
+{
+    uctx *c = v;
+    nt_step_begin();
+    nt x = nt_input(NT_F32, 2, (int64_t[]){4, 16}, c->x), y = nt_gelu(nt_matmul(x, c->w));
+    nt_name(x, "x"), nt_name(y, "y"), nt_out(y, c->o);
+    nt_step_end();
+}
+static int test_export_program(void)
+{
+    const char *tmp = getenv("TMPDIR"), *nm[2] = {"one", "two"};
+    char dir[600], path[700], cmd[3000];
+    snprintf(dir, sizeof dir, "%s/nwc_export_test_XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) return printf("  no temporary directory\n"), 1;
+    float x[64], want[2][4 * 16] = {0}, scratch[4 * 16];
+    for (int i = 0; i < 64; i++) x[i] = (float)(i - 20) * .25f;
+    const int gpu = have_gpu();
+    int bad = 0;
+    for (int k = 0; k < 2; k++) {
+        uctx c = {.x = x, .o = want[k], .w = par(k ? "q" : "p", 2, (int64_t[]){16, 16}, .3, 5 + k)};
+        nwc_set_backend(BK_CPU), ustep(&c);
+        nwc_set_backend(gpu ? BK_GPU : BK_CPU), c.o = scratch;
+        snprintf(path, sizeof path, "%s/%s.c", dir, nm[k]);
+        bad |= nt_export_c(path, &(nt_export_opts){.name = nm[k], .step = ustep, .ctx = &c}) != 0;
+    }
+    bad |= write_file(dir, "user.c", user_c, sizeof user_c - 1);
+    comp cc[8];
+    const int ncc = bad ? 0 : compilers(cc, dir);
+    for (int i = 0; i < ncc && !bad; i++) {
+        snprintf(cmd, sizeof cmd, "cd '%s' && export NWCSRC='user.c one.c two.c -DONE_NO_MAIN -DTWO_NO_MAIN' && rm -f net.exe && %s > log 2>&1", dir, cc[i].cmd);
+        if (sh(cmd)) { printf("  %s does not compile it:\n", cc[i].name), show(dir, "log"), bad = 1; break; }
+        for (int b = 0; b < 1 + gpu && !bad; b++) {
+            snprintf(cmd, sizeof cmd, "cd '%s' && env -i ./net.exe %s > log 2>&1", dir, b ? "gpu" : "cpu:2");
+            if (sh(cmd)) { printf("  built by %s, on the %s:\n", cc[i].name, b ? "GPU" : "CPU"), show(dir, "log"), bad = 1; break; }
+            float *o = read_file(dir, "o", sizeof want);
+            const double e = o ? err(o, want[0], 2 * 64) : 1e30;
+            printf("  %-22s %s error to the JIT %.1e\n", cc[i].name, b ? "gpu" : "cpu", e);
+            bad |= !(e <= CPU_TOL);
+            free(o);
+        }
+    }
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir), sh(cmd);
+    nt_free_all();
+    nwc_set_backend(nwc_backend_default());
+    return bad;
+}
+NWC_TEST_F(export_program, NWC_T_PLAIN);
 
 /* what is not exported is refused, and no file left */
 static int test_export_refused(void)

@@ -744,7 +744,8 @@ static void micro_step(const net_cfg *cfg, nt_opt *o, float *x, int nm, float *t
 
 /* NET_EXPORT=file.c (inference): the net as one C file with its weights in a safetensors file beside it (nt_export_c), and a test
    vector: file.x.raw the input, file.y0.raw the output on the first of its targets (the GPU, where there is one), file.y1.raw on
-   the CPU. NET_EXPORT_TARGETS=cpu|gpu one alone; NET_EXPORT_EMBED=1 the weights in the C file; NET_EXPORT_PTX=1 the kernels as PTX too */
+   the CPU. NET_EXPORT_TARGETS=cpu|gpu one alone; NET_EXPORT_EMBED=1 the weights in the C file; NET_EXPORT_PTX=1 the kernels as PTX too;
+   NET_EXPORT_ARCHS=120,89 the GPUs to write code for */
 typedef struct { net_cfg cfg; float *x, *y; int64_t nx, no; int runs; const char *path; } net_exp;
 static void net_raw(const char *path, const char *ext, const float *d, int64_t n)
 {
@@ -775,7 +776,7 @@ static int net_export(net_cfg cfg, float *x, int64_t n)
     for (const char *s = NET_NAME; *s && i < 79; s++) nm[i++] = isalnum((unsigned char)*s) ? *s : '_';
     nm[i] = 0;
     net_raw(e.path, ".x.raw", x, n);
-    const int r = nt_export_c(e.path, &(nt_export_opts){.name = nm, .step = net_exp_step, .ctx = &e, .embed = em && atoi(em), .ptx = px && atoi(px),
+    const int r = nt_export_c(e.path, &(nt_export_opts){.name = nm, .step = net_exp_step, .ctx = &e, .archs = getenv("NET_EXPORT_ARCHS"), .embed = em && atoi(em), .ptx = px && atoi(px),
                                                        .targets = !tg ? 0 : !strcmp(tg, "cpu") ? NT_EXPORT_CPU : !strcmp(tg, "gpu") ? NT_EXPORT_GPU : 0});
     free(e.y);
     return r != 0;
