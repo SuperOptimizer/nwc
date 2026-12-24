@@ -150,7 +150,7 @@ typedef struct {
     void (*step)(void *ctx);
     void *ctx;
     int targets;                 /* with step: NT_EXPORT_*; 0: both on the GPU backend, else the CPU */
-    int embed;                   /* the weights in the C file (base 85: 1.25 bytes a byte), not beside it */
+    int embed;                   /* the weights in the C file (base 85: 1.25 bytes a byte), not beside it; 1500 MB at most */
     const char *weights;         /* the safetensors file to write (null: path with .safetensors for .c) */
     const char *archs;           /* with step: the GPUs to write machine code for, compute capabilities as "120,89,86,80" (null: this
                                     machine's). Another generation's is compiled, not run; one our assembler does not know gets PTX */

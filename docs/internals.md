@@ -1167,8 +1167,8 @@ refuses the export.
 - **Data in the file** (kernels, fixed inputs, weights with `opts.embed`): base 85 in strings of 13,000 characters, 1.25 bytes a byte.
   10 MB of data compiles in 0.9 s with clang and with MSVC (octal strings: a 40 MB source, 0.9 and 1.2 s; an array of 64-bit
   numbers: 2.5 s and 486 MB of the compiler's memory). At 100, 400 and 1600 MB: clang 5.5, 18.6 and 80 s; MSVC 4.5 and 16 s with
-  0.7 and 2.6 GB of memory. The program that comes out must stay under 2 GB, the limit of a Windows executable: weights over about 1.5 GB
-  belong beside the file, which is the default.
+  0.7 and 2.6 GB of memory; stopped at 1600 MB after 26 minutes, unfinished. clang's 1600 MB program was built, not run. So
+  up to 400 MB is measured with both; over that the export says so, and over 1500 MB it refuses (a Windows program ends at 2 GB).
 - **Weights**: safetensors, mapped, taken by name with shape and type checked.
 - **Privacy**: the export is refused when the home directory, user name, working directory or host name is in the text or a kernel.
 - **Memory**: `net_alloc` gives page-locked memory, which the GPU copies directly; other pointers work and cost a copy.

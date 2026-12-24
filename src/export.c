@@ -644,6 +644,8 @@ int nt_export_c(const char *path, const nt_export_opts *o)
         data(&t, "x_fixdata", b, I.fixbytes);
         free(b);
     }
+    if (o->embed && wb > 1500000000ull) { refuse("%.0f MB of weights in a C file: 1500 MB at most (Windows programs end at 2 GB); leave opts.embed out", (double)wb / 1e6); goto done; }
+    if (o->embed && wb > 400000000ull) fprintf(stderr, "nwc: export: %.0f MB of weights in the C file: measured up to 400 MB with MSVC (1600 MB: not done after 26 minutes)\n", (double)wb / 1e6);
     if (o->embed && C.npar) {
         unsigned char *b = calloc(1, wb);
         uint64_t at = 0;
