@@ -253,6 +253,27 @@ static int test_conv_wgvec(void)
     return !(e < 1e-3) || nm < 1;
 }
 NWC_TEST_F(conv_wgvec, NWC_T_PLAIN);   /* (it sets NWC_GEMM / NWC_ACT itself) */
+/* a 1^3 conv's gradients to few channels against the reference, its weight gradient by each of the three routes (lower.c
+   wg_tiny, wg1_direct): the default (one output a reduction, more the GEMM), NWC_TINY_GEMM=0 the reduction, NWC_WG1_DIRECT=1 */
+static int test_conv_wg1(void)
+{
+    if (!have_gpu()) return unsetenv("NWC_DCONV_ANY"), printf("  no GPU\n"), NWC_SKIP;
+    static const int c[][2] = {{16, 1}, {8, 2}, {32, 5}, {16, 12}, {32, 8}};
+    const char *env[3] = {"NWC_NONE", "NWC_TINY_GEMM", "NWC_WG1_DIRECT"}, *val[3] = {"0", "0", "1"};
+    int bad = 0;
+    for (int r = 0; r < 3; r++) {
+        setenv(env[r], val[r], 1);
+        nwc_jit_reset();
+        for (size_t i = 0; i < sizeof c / sizeof *c; i++)
+            bad |= dcase("bf16", 2e-3, 1, c[i][0], c[i][1], 9, 14, 17, 1, 0, 1);
+        unsetenv(env[r]);
+    }
+    nwc_jit_reset();
+    unsetenv("NWC_DCONV_ANY");
+    nwc_set_backend(BK_CPU);
+    return bad;
+}
+NWC_TEST(conv_wg1);
 /* conv, group norm, ReLU and residual blocks trained with every activation e4m3 (mega's fp8 line, NWC_PREC_SET "* 8.8.8") and
    with bf16 output stores on top (NWC_STORE_BF16, as mega ft runs): the gradients near each other. (The epilogue storing both
    a bf16 output and a further e4m3 copy of its map - conv_cu.c fwd_store_q twice, which redeclared cw and took the bf16 store's
