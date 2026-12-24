@@ -997,9 +997,24 @@ static int cl_split(const nt_node *u)
         if (u->shape[u->rank - d] != t->shape[5 - d]) return 0;
     return 1;
 }
+/* (a group norm's view, nt_group_norm: x [N][C][z][y][x] as [N][G][rest], the elementwise nodes on it, and back, none stored: the
+   map after it still reads each element at its own place. Inference graphs; 32 channels or more (fewer leave the transposing
+   map's 32 x 32 tiles part empty: 16 at 16x384x384 n2 .84 -> 1.61 ms). reader5 on the RTX 5060 Ti 65.9 -> 64.9 ms a tile (runs
+   .4 apart). NWC_CL_GN=0: a reshape ends it) */
+static int cl_gview(const lw *L, const nt_node *u, int k)
+{
+    const nt_node *t = u->in[k];
+    const char *e = getenv("NWC_CL_GN");
+    if (cl_maps != 1 || L->slot[u->lix - 1] >= 0 || (e && !strcmp(e, "0"))) return 0;
+    if (u->op == OP_RESHAPE) {
+        const nt_node *a = u->rank == 5 ? u : t, *b = u->rank == 5 ? t : u;   /* (the 5D side, the grouped one) */
+        return a->rank == 5 && b->rank == 3 && a->shape[0] == b->shape[0] && a->shape[1] >= 32 && a->shape[1] % b->shape[1] == 0;
+    }
+    return is_elem(u->op) && !is_kernel_op(u) && u->rank == 3 && nwc_numel(u) == nwc_numel(t);
+}
 static int cl_reader(const lw *L, const nt_node *u, int k)
 {
-    if (cl_maps == 1 && cl_split(u)) return 1;
+    if (cl_maps == 1 && (cl_split(u) || cl_gview(L, u, k))) return 1;
     if (cl_maps && is_elem(u->op) && !is_kernel_op(u) && u->rank == 5 && nwc_numel(u) >= nwc_numel(u->in[k])) return 1;   /* (not a reduction: a pool) */
     if (!dconv_ok(L, u)) return 0;
     return u->op == OP_CONV_BWD_WEIGHT ? k < 2 : k == 0;
@@ -1022,18 +1037,26 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
     /* (a map that is not stored is computed again in each kernel that reads it: it reads channels-last only if all of those
        do. A norm's gradient computed again in the reduction of its statistics walked a channels-last operand along x: with
        NWC_CL_MAPS=2 ufsm_tiny's train step 98 ms, 81 with this rule; winding's encoder 1004 -> 970 ms a cube) */
-    char *cap = malloc((size_t)n);
+    char *cap = malloc((size_t)n), *live = calloc((size_t)n + 1, 1);
     memset(cap, 1, (size_t)n);
+    /* (what only the sums in a conv's epilogue read - find_stats: the reshape into groups, a variance's squares - is no reader
+       of the conv's buffer: the group norm's statistics kept every normed conv output row-major, transposed by the map after
+       it. NWC_CL_STATS=0: it is) */
+    const char *cs = getenv("NWC_CL_STATS");
+    const int cst = !(cs && !strcmp(cs, "0"));
+    for (int i = 0; i < nr; i++) live[roots[i]->lix - 1] = 1;
     for (int i = n - 1; i >= 0; i--) {
         const nt_node *u = L->g.list[i];
-        if (is_leaf(u)) continue;
-        const int inl = L->slot[i] < 0 && is_elem(u->op) && !is_kernel_op(u);
+        if (is_leaf(u) || (cst && (L->stat_of[i] >= 0 || L->m2_of[i] >= 0))) continue;
+        if (cst && !live[i] && L->slot[i] < 0) continue;
+        for (int k = 0; k < u->nin; k++) live[u->in[k]->lix - 1] = 1;
+        const int inl = L->slot[i] < 0 && ((is_elem(u->op) && !is_kernel_op(u)) || (u->op == OP_RESHAPE && cl_gview(L, u, 0)));
         for (int k = 0; k < u->nin; k++) {
             const int j = u->in[k]->lix - 1;
             if (!cl_reader(L, u, k) || (inl && !cap[i])) ok[j] = 0, cap[j] = 0;
         }
     }
-    free(cap);
+    free(cap), free(live);
     for (int i = 0; i < n; i++)
         if (ok[i] && L->g.users[i]) {
             jslot *q = &L->p->slot[L->slot[i]];
@@ -1980,7 +2003,10 @@ static void find_stats(lw *L)
         if (!y || y->rank != 5 || y->shape[0] != s->shape[0] || y->shape[1] % s->shape[1] || cnt[y->lix - 1] == 3) continue;
         if (!mxf) {   /* (a block-scaled conv: its statistics a kernel of their own, below) */
             const nt_node *c = L->fq[y->lix - 1] ? y->in[0] : y;
-            if (c->op == OP_CONV && c->a[5] != NWC_W_BF16) continue;
+            /* (its weights e4m3 with an input that is not an MX format: the bf16 mma - NWC_PREC=auto's rules on an inference
+               graph. NWC_GNFUSE_W8=0: not fused, by the weights' format alone) */
+            const char *w8 = getenv("NWC_GNFUSE_W8");
+            if (c->op == OP_CONV && c->a[5] != NWC_W_BF16 && (is_qst(c->in[0]) || (w8 && !strcmp(w8, "0")))) continue;
         }
         if (!stat_ok(L, s->in[0], y, s, 0) || stat_bigld(L, s->in[0], y, 0)) continue;
         L->stat_of[i] = y->lix - 1, cnt[y->lix - 1]++;
