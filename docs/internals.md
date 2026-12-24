@@ -1148,6 +1148,32 @@ SASS), then 7.5e6 (JIT) vs 6.3e6 (frozen) voxels/s: the same kernels and plan, t
 GPU; output identical. Training the same net, a 32^3 patch: the frozen step is 5.4 ms after a first step of 190 ms (module load and
 graph capture), losses equal the JIT's to 1e-4 over 20 steps (1e-6 over 5).
 
+### One C file: nt_export_c
+
+`src/export.c` writes, `frozen/one.c` is the template: its `nwcx_` becomes the net's name, and three marks are replaced by the head
+comment, the CPU's kernels and the tables. `opts.step` is run once for each target between `nt_freeze_begin` and the end, so the net
+is lowered anew for each; the programs' inputs, outputs and parameters are compared by name, shape and type, and any difference
+refuses the export.
+
+- **CPU kernels**: emit.c's text, with what only mcc or GCC takes rewritten (the vector libm table cut, atomics behind macros, the
+  AVX2 GEMM kernel beside a plain form for `-DNET_NO_AVX2`). A construct the writer does not know refuses the export.
+- **GPU kernels**: each kernel's own PTX as mcuda gives it to the assembler (`MCUDA_DUMP`), assembled by `px_cubin` for the
+  generation asked for. A kernel our assembler refuses is embedded as PTX, and the head counts them. The launches are `jprog.plan`'s
+  (clear, operand maxima, preparation, kernel, finish). The second run is captured as a CUDA graph and replayed.
+- **Other generations** (`opts.archs`): `nwc_set_gpu_arch` lowers for them, `nwc_freeze_dry` stops the step after it is compiled and
+  planned. That code is not run here, and the head says so. PTX (`opts.ptx`) of an 8.x generation runs on every later GPU; from
+  9.0 on mcc's targets are of one generation ("a").
+- **Data in the file** (kernels, fixed inputs, weights with `opts.embed`): base 85 in strings of 13,000 characters, 1.25 bytes a byte.
+  10 MB of data compiles in 0.9 s with clang and with MSVC (octal strings: a 40 MB source, 0.9 and 1.2 s; an array of 64-bit
+  numbers: 2.5 s and 486 MB of the compiler's memory). At 100, 400 and 1600 MB: clang 5.5, 18.6 and 80 s; MSVC 4.5 and 16 s with
+  0.7 and 2.6 GB of memory. The program that comes out must stay under 2 GB, the limit of a Windows executable: weights over about 1.5 GB
+  belong beside the file, which is the default.
+- **Weights**: safetensors, mapped, taken by name with shape and type checked.
+- **Privacy**: the export is refused when the home directory, user name, working directory or host name is in the text or a kernel.
+- **Memory**: `net_alloc` gives page-locked memory, which the GPU copies directly; other pointers work and cost a copy.
+
+The tests build the file with every compiler found and run it in an empty directory with an empty environment: the GPU's output
+must be the JIT's, bit for bit; the CPU's within 1e-5 of the largest value, of the JIT's and of the reference's.
 
 ### Quantisation at the producers (fp8 / mx4)
 

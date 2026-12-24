@@ -254,6 +254,22 @@ parameters by name, and the runtime in `frozen/`). `prog run | train | volume` r
 `nt_infer_volume`'s tiling over zarr volumes; checkpoints load and save as nwc or safetensors. Frozen output equals the JIT run
 (`nwc test freeze_volume freeze_train`); `build/examples/freeze infer|train <dir>` is an example. Details: docs/internals.md.
 
+## One C file
+
+`nt_export_c("net.c", &opts)` (`include/nt_data.h`, `src/export.c`) writes an inference step as a single C11 file for deployment:
+it needs a C compiler (gcc, clang, MSVC or mcc; Linux or Windows) and nothing of nwc, mcc or CUDA's toolkit. On a GPU it needs
+NVIDIA's driver, whose library it looks for when it runs.
+
+    cc -O2 net.c -o net -lm -ldl -lpthread                       # Windows: clang -O2 net.c -o net.exe, or cl /O2 /std:c11 /arch:AVX2 net.c
+    ./net run --weights net.safetensors --in x=x.raw --out y=y.raw [--device auto|gpu|gpu:1|cpu|cpu:8] [--bench 50]
+
+Inside: the CPU's kernels as C, the GPU's as machine code of our own assembler with the JIT's launches and memory plan, a C interface
+(`net_open`, `net_run`, `net_close`, .. : the file's head describes it; `-DNET_NO_MAIN` leaves the program out). Inputs and outputs
+are raw arrays, named in the step with `nt_name`. The weights are a safetensors file beside it, or with `opts.embed` in the file.
+`opts.archs = "120,89,80"` writes code for several GPU generations; the file's head says which was run and which only compiled.
+Any net of `examples/nets`: `NET_EXPORT=net.c build/examples/nets/papyrus infer 1 128`, with a test vector beside it. Training steps
+and stochastic rounding are refused. Tests: `nwc test export_unet export_words export_program export_refused`. Details: docs/internals.md.
+
 ## Environment variables
 
 Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
@@ -414,6 +430,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_WORK_DIR` | `nwc work`: where job logs go |
 | `NET_LOSS_LOG` | nets: step, samples, loss, group loss, seconds a line |
 | `NET_LR`, `NET_OPT` | nets under NWC_NET: the inner optimiser's lr, `muon` for (Nor)Muon instead of AdamW |
+| `NET_EXPORT`, `NET_EXPORT_ARCHS`, `NET_EXPORT_TARGETS`, `NET_EXPORT_EMBED`, `NET_EXPORT_PTX` | `examples/nets infer`: write the net as one C file (`NET_EXPORT=net.c`) for these GPUs (`120,89`), for `cpu` or `gpu` alone, with its weights inside (1), with PTX too (1) |
+| `NWC_EXPORT_CC` | the export tests: a further C compiler to build with |
 | `NET_DRY`, `NET_VERBOSE` | `examples/nets`: build the graph and stop; print each step's time and loss |
 | `NETBENCH_TIMEOUT` | netbench: seconds a run may take (default 2400); `TMPDIR` for its scratch |
 
@@ -428,6 +446,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `src/jit.c`, `src/jit.h`, `src/cc.c`, `src/pool.c` | program cache, tuner, schedule search, replay; mcc compile cache; CPU thread pool |
 | `src/dp.c` | data parallel: split inputs, replica runs, gradient all-reduce |
 | `src/net.c`, `src/coord.c`, `src/mnode.c`, `include/nt_net.h` | multi-node: transport, coordinator, worker (docs/multinode.md) |
+| `src/export.c`, `frozen/one.c` | `nt_export_c`: a net as one C file; its run time |
 | `src/freeze.c`, `frozen/` | standalone programs from captured steps: writer; the runtime and main copied next to the kernels |
 | `src/plan.c`, `src/tile.c` | memory planner; receptive-field analysis and tiled inference |
 | `src/ckpt.c`, `src/mxq.inc` | checkpoints (nwc, safetensors); stored-format codecs |
