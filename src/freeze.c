@@ -203,7 +203,7 @@ static char *cu_source(const jprog *p, int pi)
             if (*q == 'k' && (q[-1] == ' ' || q[-1] == '\t') && q[1] >= '0' && q[1] <= '9') {
                 const char *d = q + 1;
                 while (*d >= '0' && *d <= '9') d++;
-                if (*d == '(' || !strncmp(d, "_f(", 3) || !strncmp(d, "_p(", 3)) break;
+                if (*d == '(' || !strncmp(d, "_f(", 3) || !strncmp(d, "_p(", 3) || !strncmp(d, "_a(", 3)) break;
             }
         }
         if (!*q) break;
@@ -217,6 +217,12 @@ static char *cu_source(const jprog *p, int pi)
     for (int i = 0; i < p->nk; i++) {
         const glaunch *l = &p->plan[i];
         sp(&b, "    case %d: ", i);
+        if (l->aname) {   /* (nvfp4's operand maxima, before the preparation that reads them: emit.c emit_cu_gemm_amax) */
+            sp(&b, "p%d_k%d_a<<<dim3(%u, %u, %u), dim3(%u, %u, %u), 0, (cudaStream_t)stream>>>(", pi, i, l->agrid[0], l->agrid[1], l->agrid[2], l->pblock[0],
+               l->pblock[1], l->pblock[2]);
+            for (int a = 0; a < l->ns; a++) sp(&b, "%sB[%d]", a ? ", " : "", l->sl[a]);
+            sp(&b, ");\n        ");
+        }
         if (l->pname) {   /* (its preparation before it: attn_cu.c attn_prep) */
             sp(&b, "p%d_k%d_p<<<dim3(%u, %u, %u), dim3(%u, %u, %u), 0, (cudaStream_t)stream>>>(", pi, i, l->pgrid[0], l->pgrid[1], l->pgrid[2], l->pblock[0],
                l->pblock[1], l->pblock[2]);
