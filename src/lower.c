@@ -2610,9 +2610,10 @@ static int mm_tiny(const nt_node *t)
 
 /* a 1x1 conv's weight gradient to one output channel and at most 256 weights (papyrus' 16 -> 1 head): a reduction over the
    voxels, a block all its outputs (emit.c nwc_cu_chred), as fast as the GEMM and in f32. To more output channels the GEMM:
-   measured on an RTX 5060 Ti, 8, 16 and 32 channels to 2 .. 12 at 96^3 and 192^3, 2 - 4 interleaved rounds, the reduction
-   was behind (32 -> 5 at 192^3 145.6 ms against 2.6, 16 -> 12 82.5 against 3.9, 32 -> 3 85.1 against 2.4) or within .3 ms
-   ahead (8 -> 2 at 192^3: .72 against .96; 32 -> 8 there 4.7 - 6.0 against 2.7 - 5.5).
+   measured on an RTX 5060 Ti at 96^3 and 192^3, 2 - 4 interleaved rounds, the reduction is far behind where its chop body does
+   not fit (at 192^3 32 -> 5 145.6 ms against 2.6, 16 -> 12 82.5 against 3.9, 32 -> 3 85.1 against 2.4) and little ahead where
+   it does (16 -> 16 3.2 against 4.4, 8 -> 8 1.2 against 2.3 there, .46 against .59 and .23 against .33 at 96^3; 8 -> 32 there
+   .53 against .72, but 4.0 against 2.7 at 192^3).
    NWC_TINY_GEMM=1: always the GEMM; 0: the reduction to any number of outputs */
 static int wg_tiny(const nt_node *t)
 {
