@@ -159,14 +159,23 @@ static int any_dv(const int *dv)
     return a;
 }
 
-/* Winograd by default (no variant chosen, the tuner's starting point): where it measured faster, 64 or more channels in and
-   out (RTX 5060 Ti, tuned, 3^3 x 64 at 128^3: 9.75 -> 8.06 ms, x 128 at 64^3: 4.87 -> 3.74; at 16 and 32 the direct conv
-   wins). NWC_WINO=1: every eligible conv, 0: none (nor in the tuner) */
+/* Winograd's products in f16 with f16 sums within a chunk of input channels (NWC_WINO_F16=1), f32 across the chunks: a GeForce runs
+   mma with f16 sums at 434 MACs a clock an SM, with f32 sums (bf16 or f16 operands) at 231 (RTX 5060 Ti, every SM busy, own SASS:
+   36.8 against 19.6 TMAC/s at 2355 MHz). RMS error 1.6e-3 on random data against bf16's 4.4e-3 (test wino_accuracy); reader5 64.4 ->
+   63.1 ms a tile. Not the default: past f16's range (|V| = 4 |x| or a chunk's sum over 65504) it overflows where bf16 does not */
+static int wino_hf(void)
+{
+    const char *e = getenv("NWC_WINO_F16");
+    return e && strcmp(e, "0");
+}
+/* Winograd by default (no variant chosen, the tuner's starting point): where it measured faster, 48 or more channels in and
+   out (RTX 5060 Ti, tuned, 3^3 x 64 at 128^3: 9.75 -> 8.06 ms, x 128 at 64^3: 4.87 -> 3.74; x 48 at 64^3, untuned: 1.13 -> 1.01,
+   at 128^3 8.80 -> 8.11; at 16 and 32 the direct conv wins). NWC_WINO=1: every eligible conv, 0: none (nor in the tuner) */
 static int wino_default(const dplan *c)
 {
     const char *e = getenv("NWC_WINO");
     if (e) return strcmp(e, "0") != 0;
-    return c->Ci >= 64 && c->Co >= 64;
+    return c->Ci >= 48 && c->Co >= 48;
 }
 
 /* Ada: the defaults the tuner moved to on an RTX 4090 (convbench 64^3 / 128^3 x 16..128 channels) that held on the nets
@@ -202,6 +211,14 @@ static int t5_elig(const kern *k, const int *dv, int mx)
         }
     }
     return wd ? wd == 3 : (t5e && !strcmp(t5e, "1")) || (d[2] >= 64 && d[3] >= 64);
+}
+/* the outputs the Winograd epilogue writes: f32 or bf16 (kern qo), the sums or a map of them (find_epis: kern oex, qx); not an
+   MX format's blocks, a second stored format (q2) or a channel norm (vn). NWC_WINO_OUT=0: f32 sums only */
+static int wino_out(const kern *k, int qo)
+{
+    const char *e = getenv("NWC_WINO_OUT");
+    if (e && !strcmp(e, "0")) return !qo && !k->oex;
+    return (!qo || qo == ST_BF16) && !k->q2 && !k->vn;
 }
 static void plan(const kern *k, dplan *c)
 {
@@ -268,11 +285,12 @@ static void plan(const kern *k, dplan *c)
     }
     /* Winograd F(2x2, 3x3) (forward form, bf16, 3^3, not the block-scaled mma): dv[8] 1 direct, 2 Winograd, 0 the default
        (wino_default); SC_DIRECT (kern wino 1) direct; the packing kernel follows its conv's choice (kern wino, set by jit.c).
-       Not with what only the direct kernels do: 2:4 weights (dsp), a stored output (qo), a block mask, a phase, a space-to-depth */
+       Not with what only the direct kernels do: 2:4 weights (dsp), an MX stored output (wino_out), a block mask, a phase, a
+       space-to-depth */
     const int wd = k->kind == K_CONVW || k->wino == 1 ? k->wino : dv[8];
     const char *we = getenv("NWC_WINO");
     c->t5 = t5_elig(k, dv, c->mx) && !c->w4 && !c->vs && !c->str;
-    c->wino = !c->t5 && !c->vs && !c->wg && c->bf && !c->mx && !k->dsp && !c->qo && !(k->kind == K_CONV && k->oex) && !k->msk && !k->dph[0] && !k->s2d && !c->str && KD == 3 && KH == 3 && KW == 3 && !(we && !strcmp(we, "0")) && (wd ? wd == 2 : wino_default(c));
+    c->wino = !c->t5 && !c->vs && !c->wg && c->bf && !c->mx && !k->dsp && !(k->kind == K_CONV && !wino_out(k, c->qo)) && !k->msk && !k->dph[0] && !k->s2d && !c->str && KD == 3 && KH == 3 && KW == 3 && !(we && !strcmp(we, "0")) && (wd ? wd == 2 : wino_default(c));
     if (c->t5) {   /* 128 output channels x TZ 8 8 voxels a block; 8 warps as the bf16 form's 2 x 4 for its epilogue */
         c->BM = 128, c->CK = c->mx == 2 ? 256 : c->mx ? 128 : 64, c->WM = 2, c->WN = 4, c->MT = 4, c->nthr = 256, c->MB = 1;
         c->TZ = c->O[0] == 1 ? 1 : 2;
@@ -288,12 +306,15 @@ static void plan(const kern *k, dplan *c)
             c->TZ = 4;
             if (!dv[3]) c->ST = 2;
         }
+        int nw = 8;
+        /* (48 output channels a block where 64 would pad more, 4 planes, 12 warps: x 96 at 128^3 on the RTX 5060 Ti 28.7 -> 26.8 ms,
+           x 48 at 64^3 1.04 -> 1.01, reader5's 96 at 4x96x96 n2 .77 -> .71. NWC_WINO48=0: not) */
+        if (!any_dv(dv) && rup(c->Co, 48) < rup(c->Co, 64) && c->Co > 32 && c->O[0] % 4 == 0 && !(getenv("NWC_WINO48") && !strcmp(getenv("NWC_WINO48"), "0"))) c->BM = 48, c->TZ = 4, nw = 12;
         if (dv[6]) c->BM = dv[6];
         if (dv[0]) c->TZ = dv[0];
         if (dv[2]) c->CK = dv[2];
         c->TT = c->TZ * 16;
         c->WM = c->BM / 16;
-        int nw = 8;
         if (c->WM * c->TT / 8 < nw) nw = c->WM * c->TT / 8;
         if (dv[5]) nw = dv[5];
         if (dv[1]) c->WM = dv[1];
@@ -670,6 +691,18 @@ static void header(sbuf *b, const jprog *p, int ki, int nthr, int minb)
           "#define DC_MMAC(d, a, b0, b1, c) asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%%0,%%1,%%2,%%3}, "
           "{%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%10,%%11,%%12,%%13};\" : \"=f\"(d##_0), \"=f\"(d##_1), \"=f\"(d##_2), \"=f\"(d##_3) : "
           "\"r\"(a.x), \"r\"(a.y), \"r\"(a.z), \"r\"(a.w), \"r\"(b0), \"r\"(b1), \"f\"(c##_0), \"f\"(c##_1), \"f\"(c##_2), \"f\"(c##_3))\n"
+          /* the same products in f16 with f16 sums (wino_hf): D and C two f16x2 registers each, (row g, columns 2t, 2t + 1), row g + 8 */
+          "F uint32_t dc_ph(float lo, float hi) {\n"
+          "    uint32_t d;\n"
+          "    asm(\"{ .reg .b16 l, h; .reg .b32 u, v; cvt.rn.f16.f32 l, %%1; cvt.rn.f16.f32 h, %%2; cvt.u32.u16 u, l; cvt.u32.u16 v, h; shl.b32 v, v, 16; or.b32 %%0, u, v; }\" : \"=r\"(d) : \"f\"(lo), \"f\"(hi));\n"
+          "    return d; }\n"
+          "F float2 dc_uh(uint32_t c) {\n"
+          "    float2 r;\n"
+          "    asm(\"{ .reg .b16 l, h; mov.b32 {l, h}, %%2; cvt.f32.f16 %%0, l; cvt.f32.f16 %%1, h; }\" : \"=f\"(r.x), \"=f\"(r.y) : \"r\"(c));\n"
+          "    return r; }\n"
+          "#define DC_MMAH(d, a, b0, b1, c) asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%%0,%%1}, {%%2,%%3,%%4,%%5}, "
+          "{%%6,%%7}, {%%8,%%9};\" : \"=r\"(d##_0), \"=r\"(d##_1) : \"r\"(a.x), \"r\"(a.y), \"r\"(a.z), \"r\"(a.w), \"r\"(b0), \"r\"(b1), "
+          "\"r\"(c##_0), \"r\"(c##_1))\n"
           "F float dc_wg(int a, int t) { return a == 0 ? (t == 0 ? 1.0f : 0.0f) : a == 3 ? (t == 2 ? 1.0f : 0.0f) : a == 2 && t == 1 ? -0.5f : 0.5f; }\n"
           /* group statistics, exactly (stats_*): v 2^48 as a 128-bit integer (p[0] the low word, p[1] the high) added into p:
              integer adds, so the sum is the same whatever order the blocks and warps come in. |v| < 2^78; v 2^48's fraction
@@ -1637,7 +1670,7 @@ static void emit_pack_wino(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "                u[h][4 * y] = a, u[h][4 * y + 1] = 0.5f * (a + bb + cc), u[h][4 * y + 2] = 0.5f * (a - bb + cc), u[h][4 * y + 3] = -cc;\n");
     sb(b, "            }\n        }\n");
     sb(b, "        int32_t *const o = b%d + ((mt * %d + wz * 16) * %lld + kc) * 128 + (e & 127);\n", k->out, c->T, (long long)KC);
-    sb(b, "        for (int j = 0; j < 16; j++) o[(int64_t)j * %lld] = (int32_t)dc_pk(u[0][j], u[1][j]);\n    }\n", (long long)(KC * 128));
+    sb(b, "        for (int j = 0; j < 16; j++) o[(int64_t)j * %lld] = (int32_t)%s(u[0][j], u[1][j]);\n    }\n", (long long)(KC * 128), wino_hf() ? "dc_ph" : "dc_pk");
     for (int i = 0; i < k->nst; i++)
         sb(b, "    for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += (int64_t)gridDim.x * 256) b%d[e] = 0.f;\n",
            (long long)p->slot[k->sts[i]].numel, k->sts[i]);
@@ -3679,7 +3712,7 @@ static void wino2_transform(sbuf *b, const dplan *c, int ind)
                     sb(b, "%*sconst float g%d%d_%d = f%d%d_%d %c f%d%d_%d;\n", in, "", bb, j, h, bb, wino_bt[j][0][0], h, wino_bt[j][1][1] > 0 ? '+' : '-', bb,
                        wino_bt[j][1][0], h);
         for (int bb = 0; bb < 4; bb++)
-            for (int cc = 0; cc < 4; cc++) sb(b, "%*svp[%d] = dc_pk(g%d%d_0, g%d%d_1);\n", in, "", (bb * 4 + cc) * c->PZ * 16 * CK2, bb, cc, bb, cc);
+            for (int cc = 0; cc < 4; cc++) sb(b, "%*svp[%d] = %s(g%d%d_0, g%d%d_1);\n", in, "", (bb * 4 + cc) * c->PZ * 16 * CK2, wino_hf() ? "dc_ph" : "dc_pk", bb, cc, bb, cc);
         sb(b, "%*s    }\n%*s}\n", ind, "", ind, "");
     }
 }
@@ -3690,10 +3723,18 @@ static void wino2_cols(sbuf *b, const dplan *c, int j, int x)
     sb(b, "            {\n                const int nn = (wn * %d + %d) * 8 + 2 * t + %d, t2 = nn %% 16;\n", c->NT, j, x);
     sb(b, "                const int bz = z0 + nn / 16, by = y0 + t2 / 4 * 2, bx = x0 + t2 %% 4 * 2;\n");
 }
+_Atomic int nwc_wino_outs;   /* (the Winograd kernels emitted with a bf16 output or a map: conv_test.c) */
 static void wino2_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c)
 {
     const int64_t cl = p->slot[k->out].cl;
     const int pair = c->O[2] % 2 == 0 && !cl;
+    /* the stored value: the sums, or the epilogue's map of them (kern oex, or qx of a bf16 output), which the statistics after
+       take too; bf16 (kern qo) rounds the sums where it stores (a map's statistics read it unrounded), as fwd_store_q */
+    const int bf = k->qo == ST_BF16, ex = k->qx ? k->qx - 1 : k->oex ? k->oex : -1;
+    char odd[48];
+    snprintf(odd, sizeof odd, "if (ox + 1 < %lld) ", (long long)c->O[2]);
+    nwc_wino_outs += bf || ex >= 0;
+    char *et = ex >= 0 ? stat_text(k, ex, 24) : nullptr;
     for (int i = 0; i < c->MT; i++)
         for (int h = 0; h < 2; h++) {
             sb(b, "    {\n        const int64_t co = cb * %d + (wm * %d + %d) * 16 + g + %d;\n", c->BM, c->MT, i, h * 8);
@@ -3710,7 +3751,17 @@ static void wino2_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *
                         else
                             sb(b, "                    const int64_t o = (((n * %lld + co) * %lld + oz) * %lld + oy) * %lld + ox;\n", (long long)c->Co, (long long)c->O[0],
                                (long long)c->O[1], (long long)c->O[2]);
-                        if (pair)
+                        for (int e = 0; et && e < 2; e++) {
+                            sb(b, "                    %s{\n                        const int64_t v10 = n, v11 = co, v12 = oz, v13 = oy, v14 = ox + %d;\n", e && !pair ? odd : "", e);
+                            sb(b, "                        const float ev = y%d_%d_%d_%d;\n%s                        y%d_%d_%d_%d = t%d;\n                    }\n", i, j, 2 * oy + e, 2 * h + x,
+                               et, i, j, 2 * oy + e, 2 * h + x, ex);
+                        }
+                        if (bf) {
+                            for (int e = 0; e < 2; e++) sb(b, "                    const uint16_t u%d = nwc_stbf(y%d_%d_%d_%d);\n", e, i, j, 2 * oy + e, 2 * h + x);
+                            for (int e = 0; !et && e < 2; e++) sb(b, "                    y%d_%d_%d_%d = nwc_float((uint32_t)u%d << 16);\n", i, j, 2 * oy + e, 2 * h + x, e);
+                            if (pair) sb(b, "                    *(uint32_t *)&b%d[o] = (uint32_t)u0 | (uint32_t)u1 << 16;\n", k->out);
+                            else sb(b, "                    b%d[o] = u0;\n                    if (ox + 1 < %lld) b%d[o + %lld] = u1;\n", k->out, (long long)c->O[2], k->out, (long long)(cl ? cl : 1));
+                        } else if (pair)
                             sb(b, "                    *(float2 *)&b%d[o] = make_float2(y%d_%d_%d_%d, y%d_%d_%d_%d);\n", k->out, i, j, 2 * oy, 2 * h + x, i, j, 2 * oy + 1,
                                2 * h + x);
                         else
@@ -3722,6 +3773,7 @@ static void wino2_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *
                 }
             sb(b, "        }\n    }\n");
         }
+    free(et);
     if (k->nst) {
         st_bf = st_lane_f() && st_blkf(k) && c->BM <= c->nthr;
         stats_init(b, k, c);
@@ -3760,7 +3812,7 @@ static void wino2_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *
 static void emit_fwd_wino2(sbuf *b, const jprog *p, int ki, const dplan *c)
 {
     const kern *k = &p->k[ki];
-    const int CK2 = c->CK / 2, KS = c->CK / 16, RPL = 128 / (c->CK * 2), NCH = c->CK / 8, S = 48, PF = 2;
+    const int CK2 = c->CK / 2, KS = c->CK / 16, RPL = 128 / (c->CK * 2), NCH = c->CK / 8, S = 48, PF = 2, hf = wino_hf();
     const int64_t KCW = c->Cipw / 16;
     const int HW = (int)(c->hbytes / 4), NI = (fst_total(p, k, c) + c->nthr - 1) / c->nthr;
     header(b, p, ki, c->nthr, c->MB);
@@ -3772,7 +3824,7 @@ static void emit_fwd_wino2(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    const uint32_t vb = (uint32_t)__cvta_generic_to_shared(vs) + (uint32_t)((((wn * %d + (l >> 4 & 1)) * 8 + (l & 7)) * %d) * 4);\n", c->NT, CK2);
     for (int kc = 0; kc < KS; kc++) sb(b, "    const uint32_t lb%d = vb + (uint32_t)(((%d ^ hs) * 4) * 4);\n", kc, 2 * kc);
     sb(b, "    const uint4 *wa = (const uint4 *)b%d + ((int64_t)(cb * %d + wm * %d) * %lld) * 32 + l;\n", k->aux, c->BM / 16, c->MT, (long long)(48 * KCW));
-    sb(b, "    const float zf_0 = 0.f, zf_1 = 0.f, zf_2 = 0.f, zf_3 = 0.f;\n");
+    sb(b, hf ? "    const uint32_t zf_0 = 0, zf_1 = 0;\n" : "    const float zf_0 = 0.f, zf_1 = 0.f, zf_2 = 0.f, zf_3 = 0.f;\n");
     for (int i = 0; i < c->MT; i++)
         for (int j = 0; j < c->NT; j++)
             for (int o = 0; o < 4; o++) sb(b, "    float y%d_%d_%d_0 = 0.f, y%d_%d_%d_1 = 0.f, y%d_%d_%d_2 = 0.f, y%d_%d_%d_3 = 0.f;\n", i, j, o, i, j, o, i, j, o, i, j, o);
@@ -3804,7 +3856,8 @@ static void emit_fwd_wino2(sbuf *b, const jprog *p, int ki, const dplan *c)
         if (s % 12 == 0)
             for (int i = 0; i < c->MT; i++)
                 for (int j = 0; j < c->NT; j++)
-                    sb(b, "        float t%d_%d_%d_0, t%d_%d_%d_1, t%d_%d_%d_2, t%d_%d_%d_3, p%d_%d_%d_0, p%d_%d_%d_1, p%d_%d_%d_2, p%d_%d_%d_3, q%d_%d_%d_0, q%d_%d_%d_1, q%d_%d_%d_2, q%d_%d_%d_3;\n",
+                    if (hf) sb(b, "        uint32_t t%d_%d_%d_0, t%d_%d_%d_1, p%d_%d_%d_0, p%d_%d_%d_1, q%d_%d_%d_0, q%d_%d_%d_1;\n", bb, i, j, bb, i, j, bb, i, j, bb, i, j, bb, i, j, bb, i, j);
+                    else sb(b, "        float t%d_%d_%d_0, t%d_%d_%d_1, t%d_%d_%d_2, t%d_%d_%d_3, p%d_%d_%d_0, p%d_%d_%d_1, p%d_%d_%d_2, p%d_%d_%d_3, q%d_%d_%d_0, q%d_%d_%d_1, q%d_%d_%d_2, q%d_%d_%d_3;\n",
                        bb, i, j, bb, i, j, bb, i, j, bb, i, j, bb, i, j, bb, i, j, bb, i, j, bb, i, j, bb, i, j, bb, i, j, bb, i, j, bb, i, j);
         for (; c->ST == 2 && pl < NI && pl * S / NI <= s; pl++) fst_piece(b, p, k, c, "c1", pl, pl * c->nthr, "nx", 8);
         if (s + PF < S) WINO_LOADA(s + PF);
@@ -3832,15 +3885,32 @@ static void emit_fwd_wino2(sbuf *b, const jprog *p, int ki, const dplan *c)
                         char s0[32];
                         if (cc == 1 || cc == 2) snprintf(s0, sizeof s0, "zf");
                         else snprintf(s0, sizeof s0, "t%d_%d_%d", bb, i, j);
-                        sb(b, "            DC_MMAC(%s%d_%d_%d, %s, b%d_%d_0, b%d_%d_1, %s);\n", dst, bb, i, j, a, j, kc, j, kc, s0);
-                    } else
+                        sb(b, "            DC_MMA%s(%s%d_%d_%d, %s, b%d_%d_0, b%d_%d_1, %s);\n", hf ? "H" : "C", dst, bb, i, j, a, j, kc, j, kc, s0);
+                    } else if (hf)
+                        sb(b, "            DC_MMAH(%s%d_%d_%d, %s, b%d_%d_0, b%d_%d_1, %s%d_%d_%d);\n", dst, bb, i, j, a, j, kc, j, kc, dst, bb, i, j);
+                    else
                         sb(b, "            DC_MMA(%s%d_%d_%d, %s, b%d_%d_0, b%d_%d_1);\n", dst, bb, i, j, a, j, kc, j, kc);
                 }
         sb(b, "        }\n");
         if (s % 12 == 11)   /* the point's chain done: p, q folded along y into the sums */
             for (int i = 0; i < c->MT; i++)
-                for (int j = 0; j < c->NT; j++)
-                    for (int r = 0; r < 4; r++) {
+                for (int j = 0; j < c->NT; j++) {
+                    if (hf)   /* (the point's f16 sums to f32: the folds and the sums over the chunks) */
+                        for (int h = 0; h < 2; h++) {
+                            sb(b, "        const float2 ft%d_%d_%d_%d = dc_uh(t%d_%d_%d_%d);\n", bb, i, j, h, bb, i, j, h);
+                            sb(b, "        float2 fp%d_%d_%d_%d = dc_uh(p%d_%d_%d_%d), fq%d_%d_%d_%d = dc_uh(q%d_%d_%d_%d);\n", bb, i, j, h, bb, i, j, h, bb, i, j, h, bb, i, j, h);
+                            for (int e = 0; e < 2; e++) {
+                                const char xy = "xy"[e];
+                                sb(b, "        fp%d_%d_%d_%d.%c += ft%d_%d_%d_%d.%c; fq%d_%d_%d_%d.%c -= ft%d_%d_%d_%d.%c;\n", bb, i, j, h, xy, bb, i, j, h, xy, bb, i, j, h, xy, bb, i, j, h, xy);
+                                for (int oy = 0; oy < 2; oy++) {
+                                    const int sg = wino_at[oy][bb];
+                                    if (sg)
+                                        sb(b, "        y%d_%d_%d_%d %c= fp%d_%d_%d_%d.%c; y%d_%d_%d_%d %c= fq%d_%d_%d_%d.%c;\n", i, j, 2 * oy, 2 * h + e, sg > 0 ? '+' : '-', bb, i, j, h, xy,
+                                           i, j, 2 * oy + 1, 2 * h + e, sg > 0 ? '+' : '-', bb, i, j, h, xy);
+                                }
+                            }
+                        }
+                    for (int r = 0; r < 4 && !hf; r++) {
                         sb(b, "        p%d_%d_%d_%d += t%d_%d_%d_%d; q%d_%d_%d_%d -= t%d_%d_%d_%d;\n", bb, i, j, r, bb, i, j, r, bb, i, j, r, bb, i, j, r);
                         for (int oy = 0; oy < 2; oy++) {
                             const int sg = wino_at[oy][bb];
@@ -3849,6 +3919,7 @@ static void emit_fwd_wino2(sbuf *b, const jprog *p, int ki, const dplan *c)
                                    2 * oy + 1, r, sg > 0 ? '+' : '-', bb, i, j, r);
                         }
                     }
+                }
         for (; c->ST == 2 && ps < pl && (ps * S / NI + 2 <= s || s == S - 1); ps++) fst_el(b, p, k, c, "c1", "xn", ps, 2, 8);
     }
 #undef WINO_LOADA
