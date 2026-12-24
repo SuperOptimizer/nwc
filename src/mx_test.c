@@ -708,6 +708,60 @@ static int test_act_mx_convs(void)
 }
 NWC_TEST_F(act_mx_convs, NWC_T_QUICK | NWC_T_HW | NWC_T_PLAIN);   /* (it sets NWC_ACT itself; sm_120a: the block-scaled mma) */
 
+/* under NWC_ACT=fp8 / mx4 a tensor of 1 to 3 channels - a net's input volume - is bf16 (graph.c nwc_act_quant): its conv and the
+   weight gradient lie within bf16's rounding of f32's, on every backend; with NWC_ACT_FEW=0, as it was, fp8's and mx4's error shows
+   (the test's own check); 4 channels keep the format */
+static double few_err(const char *act, const char *few, int C, const float *x, int bk, float *y0, float *g0)
+{
+    enum { S = 16, O = 32, N = S * S * S };
+    if (act) setenv("NWC_ACT", act, 1);
+    else unsetenv("NWC_ACT");
+    if (few) setenv("NWC_ACT_FEW", few, 1);
+    else unsetenv("NWC_ACT_FEW");
+    unsetenv("NWC_GEMM"), setenv("NWC_PREC", "f32", 1);
+    nwc_set_backend(bk), nwc_jit_reset();
+    char nm[16];
+    snprintf(nm, sizeof nm, "few%d", C);
+    nt w = nt_param(nm, 5, (int64_t[]){O, C, 3, 3, 3}), g;
+    nt_init_he(w, 27 * C, 77);
+    float *y = malloc(sizeof *y * O * N), *gw = malloc(sizeof *gw * O * (size_t)C * 27);
+    nt_step_begin();
+    nt h = nt_conv(nt_input(NT_F32, 5, (int64_t[]){1, C, S, S, S}, x), w, nullptr, (int[]){1, 1, 1}, nullptr, 1);
+    nt_grad(nt_sum_all(nt_square(h)), 1, &w, &g);
+    nt_out(h, y), nt_out(g, gw);
+    nt_step_end();
+    double e = 0, m = 0, eg = 0, mg = 0;
+    if (!act) memcpy(y0, y, sizeof *y * O * N), memcpy(g0, gw, sizeof *gw * O * (size_t)C * 27);
+    for (int i = 0; i < O * N; i++) e += ((double)y[i] - y0[i]) * ((double)y[i] - y0[i]), m += (double)y0[i] * y0[i];
+    for (int i = 0; i < O * C * 27; i++) eg += ((double)gw[i] - g0[i]) * ((double)gw[i] - g0[i]), mg += (double)g0[i] * g0[i];
+    free(y), free(gw);
+    return fmax(sqrt(e / m), sqrt(eg / mg));
+}
+static int test_act_few(void)
+{
+    enum { S = 16, O = 32, N = S * S * S };
+    int bad = 0;
+    float *x = malloc(sizeof *x * 4 * N), *y0 = malloc(sizeof *y0 * O * N), *g0 = malloc(sizeof *g0 * O * 4 * 27);
+    uint64_t h = 5;
+    for (int i = 0; i < 4 * N; i++) h = nwc_hash(h, (uint64_t)i), x[i] = (float)((double)(h >> 11) * 0x1p-52 - 1);
+    static const int cs[3] = {1, 3, 4};
+    for (int b = 0; b < 2 + have_gpu(); b++)
+        for (int c = 0; c < 3; c++) {
+            const int bk = b == 0 ? BK_REF : b == 1 ? BK_CPU : BK_GPU, C = cs[c];
+            few_err(nullptr, nullptr, C, x, bk, y0, g0);
+            const double bf = few_err("bf16", nullptr, C, x, bk, y0, g0), e8 = few_err("fp8", nullptr, C, x, bk, y0, g0), e4 = few_err("mx4", nullptr, C, x, bk, y0, g0),
+                         o8 = few_err("fp8", "0", C, x, bk, y0, g0), o4 = few_err("mx4", "0", C, x, bk, y0, g0);
+            const int few = C < 4, no = !(o8 > 3 * bf) || !(o4 > o8) || (few ? !(e8 <= .02) || !(e4 < o4) || !(e8 < o8) : e8 != o8 || e4 != o4);
+            printf("  %s, %d channels: error to f32 bf16 %.2g, fp8 %.2g (as it was %.2g), mx4 %.2g (%.2g)%s\n", b == 0 ? "ref" : b == 1 ? "cpu" : "gpu", C, bf, e8, o8, e4, o4, no ? " FAIL" : "");
+            bad |= no;
+        }
+    unsetenv("NWC_ACT"), unsetenv("NWC_ACT_FEW"), unsetenv("NWC_GEMM"), unsetenv("NWC_PREC");
+    nwc_set_backend(nwc_backend_default()), nwc_jit_reset();
+    free(x), free(y0), free(g0);
+    return bad;
+}
+NWC_TEST_F(act_few, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_ACT itself) */
+
 /* NWC_GEMM=bf16: a tensor an elementwise map writes and only bf16 GEMMs read (the forward's and, through a transpose, the weight
    gradient's) stored bf16 (lower.c gemm_bf16_store): the loss and gradients the same to the bit as stored f32 */
 static int test_gemm_bf16_store(void)
