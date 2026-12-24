@@ -13,7 +13,7 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 ## Quick start
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
-time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 6e8ffa9 (a `for` loop that counts with a field no longer clears a local of the same name).
+time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 94659a5 (native Windows programs; Linux as with 6e8ffa9).
 With [microbuild](https://github.com/SuperOptimizer/microbuild) on PATH, `make` is a shim over it (`BUILD` holds the
 rules: the same commands and bytes, cached by content across checkouts; a no-op build takes ~5 ms); without it, make builds as before.
 
@@ -45,7 +45,7 @@ takes libcuda by default where it is asked for.
 
 nwc builds and runs as a native Windows program, without WSL and without another compiler: microc's `mcc.exe` compiles nwc and,
 at run time, its kernels; mcuda takes the GPU through NVIDIA's `nvcuda.dll` (nvrm is Linux only), with our own SASS as on Linux.
-Tested with mcc fa528d2 on Windows 11 and an RTX 5080 Laptop. In Git Bash:
+Tested with mcc 94659a5 on Windows 11 and an RTX 5080 Laptop. In Git Bash:
 
     M=C:/path/to/mcc                         # an install of microc's rootfs/mkwininstall.sh: mcc.exe, microbuild.exe, bin/ (our sh and tools)
     $M/mcc.exe make MCC=$M/mcc.exe -j16 all examples      # out/nwc.exe, out/libnwc.a, out/examples/... (out, not build: the file BUILD is in the way)
