@@ -3924,6 +3924,51 @@ static int wq_fast(const jprog *p, const kern *k, int x)
     }
     return r;
 }
+/* the prep's operand x as an expression (a norm's apply and its activation, or their backward, fused) over stored loads, each of
+   one block of 32 channels at the operand's own position, as wq_fast's: their nodes into lds, the number; 0: not so. Every
+   other load may depend on the channel and n only (a scale, a shift, a statistic). NWC_WGQ_VEC=0 or 1: not (1: bare loads only) */
+static int wq_vexpr(const jprog *p, const kern *k, int x, int *lds)
+{
+    const char *e = getenv("NWC_WGQ_VEC");
+    if (e && (!strcmp(e, "0") || !strcmp(e, "1") || !strcmp(e, "4"))) return 0;
+    const xpool *xp = &k->p;
+    const int vn = x ? 0 : 5, vc = vn + 1;
+    static const int64_t pts[4][4] = {{0, 0, 0, 0}, {0, 1, 2, 3}, {0, 2, 1, 5}, {0, 1, 1, 1}};
+    int nl = 0, bad = 0, top = 0, *st = malloc(sizeof *st * (size_t)(3 * xp->n + 1));
+    char *u = calloc((size_t)xp->n + 1, 1);
+    st[top++] = x ? k->ga : k->gbx;
+    while (top && !bad) {
+        const int i = st[--top];
+        if (i < 0 || u[i]) continue;
+        u[i] = 1;
+        const xn *n = &xp->x[i];
+        if (n->k == X_RAND) bad = 1;
+        if (n->k == X_LOAD) {
+            const jslot *q = &p->slot[n->a];
+            const int dt = (int)q->dt;
+            int64_t at[4][32];
+            for (int t = 0; t < 4; t++)
+                for (int ch = 0; ch < 32; ch++) {
+                    int64_t v[2 * NT_MAXDIM + 12] = {0};
+                    v[vn] = pts[t][0], v[vc] = ch, v[vn + 2] = pts[t][1], v[vn + 3] = pts[t][2], v[vn + 4] = pts[t][3];
+                    at[t][ch] = nwc_ieval(xp, n->b, v);
+                }
+            int run = 1, still = 1;
+            for (int t = 0; t < 4; t++)
+                for (int ch = 0; ch < 32; ch++) run &= at[t][0] % 32 == 0 && at[t][ch] == at[t][0] + ch, still &= at[t][ch] == at[0][ch];
+            if (still) continue;
+            if (!run || !q->cl || !(dt == ST_BF16 || ((dt == ST_MX8 || dt == ST_MX4) && nwc_slot_bw(q) == 32)) || nl == WGV_MAX) bad = 1;
+            else lds[nl++] = i;
+            continue;   /* (its index is loaded at the block's first channel) */
+        }
+        if (n->k == X_UN || n->k == X_CAST || n->k == X_QUANT || n->k == X_BIN || n->k == X_SEL) st[top++] = n->a;
+        if (n->k == X_BIN || n->k == X_SEL) st[top++] = n->b;
+        if (n->k == X_SEL) st[top++] = n->c;
+    }
+    free(st), free(u);
+    return bad ? 0 : nl;
+}
+_Atomic int nwc_wgq_vexpr_n;   /* (operands staged so: the tests ask) */
 /* the wgq prep k's x read by its CONV itself (kern wxd: wgq_xraw, wgq_xq): an e4m3 weight gradient whose x is a stored e4m3 slot
    read plainly (wq_fast), Ci a multiple of 32, the rings and the raw rows within shared memory. The x views' bytes (3 per value
    written by the prep, read again by the CONV) become one read of the stored slot; the same rounding. Off unless NWC_WGQ_XD=1: on
@@ -3945,11 +3990,47 @@ static void wq_vload(sbuf *b, const jprog *p, const kern *k, int x, const char *
 {
     const long long W = k->dc[9];
     const int r = x ? k->ga : k->gbx, s = k->p.x[r].a;
+    int lds[WGV_MAX];
+    const int ve = wq_fast(p, k, x) < 0 ? wq_vexpr(p, k, x, lds) : 0;
     sb(b, "%*s{\n%*s    const int xx = x0 %s+ %s, ok = xx >= 0 && xx < %lld%s;\n", ind, "", ind, "", x ? "- 1 " : "", i, W, wo && !x ? " && gok" : "");
     if (x) sb(b, "%*s    const int64_t v0 = n, v1 = j * 32, v2 = z, v3 = y, v4 = xx < 0 ? 0 : xx < %lld ? xx : %lld;\n", ind, "", W, W - 1);
     else if (wo) sb(b, "%*s    const int64_t v5 = n, v6 = j * 32, v7 = gz < 0 ? 0 : gz < %lld ? gz : %lld, v8 = y, v9 = xx < %lld ? xx : %lld;\n", ind, "", k->dc[7],
                     k->dc[7] - 1, W, W - 1);   /* (clamped as the scalar staging's: its load is under ok) */
     else sb(b, "%*s    const int64_t v5 = n, v6 = j * 32, v7 = z, v8 = y, v9 = xx < %lld ? xx : %lld;\n", ind, "", W, W - 1);
+    if (ve) {   /* (a position's 32 channels in one thread: each stored load a vector and its scale, then the expression by channel) */
+        char tok[WGV_MAX][96], rep[WGV_MAX][96];
+        nwc_wgq_vexpr_n++;
+        sb(b, "%*s    float *const d = fs + (%d + %s) * 33;\n%*s    if (ok) {\n", ind, "", s0, i, ind, "");
+        for (int l = 0; l < ve; l++) {
+            const xn *n = &k->p.x[lds[l]];
+            const jslot *q = &p->slot[n->a];
+            const int dt = (int)q->dt, nv = dt == ST_BF16 ? 4 : dt == ST_MX8 ? 2 : 1;
+            nwc_cu_load_text(tok[l], sizeof tok[l], p, n->a, n->b);
+            sb(b, "%*s        int64_t base%d;\n", ind, "", l);
+            char bn[16];
+            snprintf(bn, sizeof bn, "base%d", l);
+            value(b, k, n->b, bn, ind + 8);
+            for (int u = 0; u < nv; u++)
+                sb(b, "%*s        const uint4 w%d_%d = *(const uint4 *)((const uint8_t *)b%d + (base%d %s) + %d);\n", ind, "", l, u, n->a, l,
+                   dt == ST_BF16 ? "* 2" : dt == ST_MX8 ? "* 1" : ">> 1", 16 * u);
+            if (dt != ST_BF16) sb(b, "%*s        const float sc%d = nwc_mx_scale(b%d[%lldll + (base%d >> 5)]);\n", ind, "", l, n->a, (long long)nwc_slot_so(q), l);
+        }
+        for (int c = 0; c < 32; c++) {
+            for (int l = 0; l < ve; l++) {
+                const int dt = (int)p->slot[k->p.x[lds[l]].a].dt;
+                if (dt == ST_BF16) snprintf(rep[l], sizeof rep[l], "__uint_as_float(w%d_%d.%c %s)", l, c / 8, "xyzw"[c % 8 / 2], c % 2 ? "& 0xffff0000u" : "<< 16");
+                else if (dt == ST_MX8) snprintf(rep[l], sizeof rep[l], "(nwc_dec_e4m3(w%d_%d.%c >> %d & 255u) * sc%d)", l, c / 16, "xyzw"[c % 16 / 4], 8 * (c % 4), l);
+                else snprintf(rep[l], sizeof rep[l], "(nwc_e2m1_dec(w%d_0.%c >> %d & 15u) * sc%d)", l, "xyzw"[c / 8], 4 * (c % 8), l);
+            }
+            sb(b, "%*s        {\n%*s            const int64_t v%d = j * 32 + %d;\n", ind, "", ind, "", x ? 1 : 6, c);
+            char dst[16];
+            snprintf(dst, sizeof dst, "d[%d]", c);
+            value_sub_fast(b, k, r, dst, ind + 12, ve, tok, rep);
+            sb(b, "%*s        }\n", ind, "");
+        }
+        sb(b, "%*s    } else\n%*s        for (int c = 0; c < 32; c++) d[c] = 0.f;\n%*s}\n", ind, "", ind, "", ind, "");
+        return;
+    }
     sb(b, "%*s    int64_t base;\n", ind, "");
     value(b, k, k->p.x[r].b, "base", ind + 4);
     sb(b, "%*s    float *const d = fs + (%d + %s) * 33;\n", ind, "", s0, i);
@@ -4005,7 +4086,9 @@ static void emit_wgq_prep(sbuf *b, const jprog *p, int ki, const dplan *c)
     if (c->wo) sb(b, "    const int gz = z - 1, gok = gz >= 0 && gz < %lld;   /* (g's output plane: zeros past its planes) */\n", D);
     /* slots of 33 floats: g at x0 + i in slot i (64), x at x0 - 1 + i in slot 64 + i (66), then a zero slot; consecutive threads
        along the channels of a channels-last operand, else along x */
-    const int fg = CO % 32 == 0 && wq_fast(p, k, 0) >= 0, fx = CI % 32 == 0 && wq_fast(p, k, 1) >= 0, nx = !k->wxd;   /* (wxd: g only) */
+    int vl[WGV_MAX];
+    const int fg = CO % 32 == 0 && (wq_fast(p, k, 0) >= 0 || wq_vexpr(p, k, 0, vl)), nx = !k->wxd;
+    const int fx = CI % 32 == 0 && (wq_fast(p, k, 1) >= 0 || (nx && wq_vexpr(p, k, 1, vl)));   /* (wxd: g only) */
     if (fg && fx && nx) {   /* both fast: g's 64 positions and x's 66 over the 128 threads */
         sb(b, "    for (int i = threadIdx.x; i < 130; i += 128) {\n");
         sb(b, "        if (i < 64) {\n            if (j < %lld) {\n", COP / 32);

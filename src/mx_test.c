@@ -1126,8 +1126,11 @@ NWC_TEST_F(gemm_mxst, NWC_T_HW | NWC_T_PLAIN);   /* (sm_120a: the block-scaled m
    default) against computed after it (NWC_NO_GNFUSE=1):
    a training step of two convs with GroupNorm + SiLU; the output and the weight gradients, the largest difference relative to the
    largest value */
-static int gn_unfused_case(const char *line)
+extern _Atomic int nwc_wgq_vexpr_n;
+static int gn_unfused_case(const char *line, int vec)   /* (vec: instead, the wgq prep's vector staging of these expressions against its scalar loads, bit for bit) */
 {
+    const int n0 = nwc_wgq_vexpr_n;
+    int nv = 0;
     const int64_t xs[5] = {1, 32, 6, 7, 40}, ws[5] = {32, 32, 3, 3, 3};
     const int64_t nx = 32 * 6 * 7 * 40, nw = 32 * 32 * 27;
     float *x = malloc(sizeof(float) * (size_t)nx), *u = malloc(sizeof(float) * (size_t)nx), *o[2][3];
@@ -1139,7 +1142,10 @@ static int gn_unfused_case(const char *line)
     close(fd);
     for (int m = 0; m < 2; m++) {
         setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1), setenv("NWC_CONV_FP8", "1", 1);
-        if (m) setenv("NWC_NO_GNFUSE", "1", 1);
+        if (vec) setenv("NWC_ACT_SR", "1", 1);
+        if (vec && m) setenv("NWC_WGQ_VEC", "1", 1);
+        if (vec) setenv("NWC_NO_GNFUSE", "1", 1);
+        else if (m) setenv("NWC_NO_GNFUSE", "1", 1);
         else setenv("NWC_GNFUSE_MX", "1", 1);   /* (fused: not the default for a block-scaled conv) */
         nwc_jit_reset();
         nwc_set_backend(BK_GPU);
@@ -1155,7 +1161,10 @@ static int gn_unfused_case(const char *line)
         nt_step_end();
         nt_free_all();
         unsetenv("NWC_GEMM"), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_CONV_FP8"), unsetenv("NWC_NO_GNFUSE"), unsetenv("NWC_GNFUSE_MX");
+        unsetenv("NWC_WGQ_VEC"), unsetenv("NWC_ACT_SR");
+        if (!m) nv = nwc_wgq_vexpr_n - n0;
     }
+    if (vec) printf("  %d operands staged by vectors\n", nv);
     unlink(sf);
     nwc_jit_reset();
     nwc_set_backend(BK_CPU);
@@ -1168,7 +1177,7 @@ static int gn_unfused_case(const char *line)
             mx = fmax(mx, fabs(o[0][j][i])), e = fmax(e, fabs((double)o[0][j][i] - o[1][j][i]));
             nd += memcmp(&o[0][j][i], &o[1][j][i], sizeof(float)) != 0;
         }
-        const int ok = e <= 2e-2 * mx;
+        const int ok = vec ? !nd && nv > 0 : e <= 2e-2 * mx;
         printf("  %c %s: %lld of %lld differ, max %.2e of %.2e%s\n", line[2], j == 2 ? "output" : j ? "grad w1" : "grad w0", (long long)nd, (long long)n, e, mx, ok ? "" : " FAIL");
         bad |= !ok;
     }
@@ -1182,9 +1191,18 @@ static int test_gn_unfused(void)
         printf("  skipped: no GPU with the block-scaled mma\n");
         return NWC_SKIP;
     }
-    return gn_unfused_case("* 88888\n") | gn_unfused_case("* 44444\n");
+    return gn_unfused_case("* 88888\n", 0) | gn_unfused_case("* 44444\n", 0);
 }
 NWC_TEST_F(gn_unfused, NWC_T_HW | NWC_T_PLAIN);
+static int test_wgq_vexpr(void)
+{
+    if (!have_gpu() || !nwc_gpu_has(GPU_MXMMA)) {
+        printf("  skipped: no GPU with the block-scaled mma\n");
+        return NWC_SKIP;
+    }
+    return gn_unfused_case("* 88888\n", 1) | gn_unfused_case("* 44444\n", 1);
+}
+NWC_TEST_F(wgq_vexpr, NWC_T_QUICK | NWC_T_HW | NWC_T_PLAIN);
 
 /* a staged rounding (lower.c L.sq: each block-scaled conv's staging rounds its input expression, GroupNorm + SiLU of a stored
    conv output) against stored once by a QST kernel (NWC_SQ=0): the same bits; e4m3 (NWC_ACT=fp8) and e2m1 widened onto the e4m3
