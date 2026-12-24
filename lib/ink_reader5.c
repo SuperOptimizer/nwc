@@ -147,6 +147,19 @@ static nt bicubic(nt x, int64_t T)   /* F.interpolate(bicubic, align_corners Fal
     nt y = nt_matmul_f32(nt_matmul_f32(W, ink_rs(x, 3, B, n, n)), nt_transpose(W, 0, 1));
     return ink_rs(y, 4, B, (int64_t)1, T, T);
 }
+/* a conv of [co][c][5][3][3], in-plane dilation r (1 or 2), padded to its input's size, as 3^3 and 2x3x3 ones: the direct conv's
+   shapes (nwc's lower.c dconv_ok), where the 5-tap one is an implicit GEMM at 7x its floor (RTX 5060 Ti: .82 ms each, six a tile).
+   The taps along the depth split (-2..0, then 1, 2); a dilated conv is r^2 plain ones, one a phase of the pixels */
+static nt conv5(nt x, nt w, int r)
+{
+    const int64_t B = nt_dim(x, 0), c = nt_dim(x, 1), D = nt_dim(x, 2), h = nt_dim(x, 3) / r, l = nt_dim(x, 4) / r, co = nt_dim(w, 0);
+    if (r > 1) x = ink_rs(nt_permute(ink_rs(x, 7, B, c, D, h, (int64_t)r, l, (int64_t)r), (int[]){0, 4, 6, 1, 2, 3, 5}), 5, B * r * r, c, D, h, l);
+    nt y = nt_add(ink_sl(nt_conv(x, ink_sl(w, 2, 0, 3), nullptr, (int[]){2, 1, 1}, nullptr, 1), 2, 0, D),
+                  nt_pad(ink_sl(nt_conv(x, ink_sl(w, 2, 3, 5), nullptr, (int[]){1, 1, 1}, nullptr, 1), 2, 2, D + 1), (int64_t[]){0, 0, 0, 0, 0},
+                         (int64_t[]){0, 0, 1, 0, 0}));
+    if (r > 1) y = ink_rs(nt_permute(ink_rs(y, 7, B, (int64_t)r, (int64_t)r, co, D, h, l), (int[]){0, 3, 4, 5, 1, 6, 2}), 5, B, co, D, h * r, l * r);
+    return y;
+}
 /* AutoFocus.offset_and_side: the offsets [B][1][T][T] in layers, and (side non-null) the logit [B] that the recto faces up */
 static nt autofocus(nt x, const char *pre, nt *side)
 {
@@ -163,9 +176,9 @@ static nt autofocus(nt x, const char *pre, nt *side)
         char n0[160], n1[160], n3[160], n4[160];
         NM(n0, "%s.block%d.0", pre, b), NM(n1, "%s.block%d.1", pre, b), NM(n3, "%s.block%d.3", pre, b), NM(n4, "%s.block%d.4", pre, b);
         nt k = ink_P(5, (int64_t[]){c, c, 5, 3, 3}, sqrt(2.0 / (64 * 45)), 0, "%s.weight", n0);
-        nt y = nt_conv(f, k, nullptr, (int[]){2, b, b}, (int[]){1, b, b}, 1);
+        nt y = conv5(f, k, b);
         y = nt_silu(ink_gn(y, n1, 8, 1e-5));
-        y = b == 1 ? ink_conv(y, n3, c, (int[]){5, 3, 3}, nullptr, (int[]){2, 1, 1}, 0) : conv3(y, n3, c, 1);
+        y = b == 1 ? conv5(y, ink_P(5, (int64_t[]){c, c, 5, 3, 3}, sqrt(2.0 / (64 * 45)), 0, "%s.weight", n3), 1) : conv3(y, n3, c, 1);
         f = nt_silu(nt_add(f, ink_gn(y, n4, 8, 1e-5)));
     }
     if (side) {   /* pol_head: AdaptiveAvgPool3d((5, 1, 1)) */
