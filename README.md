@@ -13,7 +13,8 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 ## Quick start
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
-time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 6290473 on Linux (RTX 5060 Ti); native Windows programs with 94659a5.
+time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 6290473, on Linux (RTX 5060 Ti) and as native Windows
+programs (RTX 5080 Laptop); its code for sm_100a / sm_103a is compiled, not run.
 With [microbuild](https://github.com/SuperOptimizer/microbuild) on PATH, `make` is a shim over it (`BUILD` holds the
 rules: the same commands and bytes, cached by content across checkouts; a no-op build takes ~5 ms); without it, make builds as before.
 
@@ -45,7 +46,7 @@ takes libcuda by default where it is asked for.
 
 nwc builds and runs as a native Windows program, without WSL and without another compiler: microc's `mcc.exe` compiles nwc and,
 at run time, its kernels; mcuda takes the GPU through NVIDIA's `nvcuda.dll` (nvrm is Linux only), with our own SASS as on Linux.
-Tested with mcc 94659a5 on Windows 11 and an RTX 5080 Laptop. In Git Bash:
+Tested with mcc 6290473 on Windows 11 and an RTX 5080 Laptop. In Git Bash:
 
     M=C:/path/to/mcc                         # an install of microc's rootfs/mkwininstall.sh: mcc.exe, microbuild.exe, bin/ (our sh and tools)
     $M/mcc.exe make MCC=$M/mcc.exe -j16 all examples      # out/nwc.exe, out/libnwc.a, out/examples/... (out, not build: the file BUILD is in the way)
@@ -56,8 +57,8 @@ Tested with mcc 94659a5 on Windows 11 and an RTX 5080 Laptop. In Git Bash:
 
 - `NWC_MCC` and `NWC_CACHE` take paths as Windows writes them (`C:/...`). Of `scripts/`, only `testmodes.sh` and `windows/` have been tried there.
 - A GPU job started while another holds the lock of your choice waits with `$M/bin/flock.exe FILE CMD...`.
-- `nwc test` there (2026-12-23, cold caches): 184 passed and 27 skipped on the CPU, 209 passed and 2 skipped (sm_100a / sm_103a only) in
-  each of the four GPU modes.
+- `nwc test` there (2026-12-24, cold caches): 195 passed and 29 skipped on the CPU, 222 passed and 2 skipped (sm_100a / sm_103a only) on
+  the GPU; its fp8, mx4 and graphopt modes last on 2026-12-23, with mcc 94659a5: 209 passed and 2 skipped in each.
 - Step times on that laptop, untuned, warm cache, min / median ms of 10 steps:
 
   | net | `NWC_GEMM=bf16` train | infer | `NWC_ACT=fp8` train | infer |
