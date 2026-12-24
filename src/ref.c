@@ -335,7 +335,8 @@ static void eval(nt_node *t)
     case OP_SCATTER_ADD:
         for (int64_t i = 0, m = nwc_numel(x); i < m; i++) {
             const int64_t k = (int64_t)xv[i];
-            if (k < 0 || k >= n) nwc_fail("scatter_add: index %lld of %lld", (long long)k, (long long)n);
+            if (k < 0) continue;   /* (nothing to add) */
+            if (k >= n) nwc_fail("scatter_add: index %lld of %lld", (long long)k, (long long)n);
             o[k] += yv[i];
         }
         break;

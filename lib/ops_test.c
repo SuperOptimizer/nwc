@@ -216,6 +216,33 @@ static int test_atan2(void)
 }
 NWC_TEST_F(atan2, NWC_T_QUICK | NWC_T_PLAIN);
 
+/* nt_scatter_add leaves out negative indices, on the reference and on the backend */
+static int test_scatter_skip(void)
+{
+    const int bk = nwc_backend();
+    int bad = 0;
+    enum { N = 3000, M = 50 };
+    static int32_t ix[N];
+    static float v[N], o[M];
+    double w[M] = {0};
+    for (int i = 0; i < N; i++) {
+        ix[i] = i % 3 ? i * 7 % M : -1 - i % 5, v[i] = (float)(i % 11) - 4.5f;
+        if (ix[i] >= 0) w[ix[i]] += v[i];
+    }
+    for (int b = 0; b < 2; b++) {
+        nwc_set_backend(b ? bk : BK_REF);
+        nt_step_begin();
+        nt_out(nt_scatter_add(nt_input(NT_I32, 1, (int64_t[]){N}, ix), nt_input(NT_F32, 1, (int64_t[]){N}, v), M), o);
+        nt_step_end();
+        double e = 0;
+        for (int i = 0; i < M; i++) e = fmax(e, fabs(o[i] - w[i]));
+        bad |= ck(b ? "scatter skip backend" : "scatter skip ref", e == 0);
+    }
+    nwc_set_backend(bk);
+    return bad;
+}
+NWC_TEST_F(scatter_skip, NWC_T_QUICK);
+
 /* replicate padding (nt_pad_mode NT_PAD_BORDER) on the backend against a clamped-index loop, and its gradient against the
    reference interpreter's */
 static int test_pad_border(void)
