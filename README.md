@@ -301,6 +301,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_ATTN_SAVE=1` | a bf16 attention's output and log-sum-exp kept bf16 for its readers and backward, not f32 (M3 224: -234 MB live, +1.4% step) |
 | `NWC_ACT` | `f32`, `bf16`, `fp8`, `mx4`: conv operand storage |
 | `NWC_ACT_SR=1` | stochastic rounding of gradients in `NWC_ACT` formats, new uniforms each step (`NWC_SR_STEP=0`: the same each step) |
+| `NWC_STORE_BF16_FEW=1` | under `NWC_STORE_BF16`, fields of 1 to 3 channels are stored bf16 too; by default they stay f32 (a loss's phase or directions, whose neighbours are subtracted) |
 | `NWC_ACT_FEW=0` | fp8 / mx4 tensors of 1 to 3 channels (a net's input volume) in their format too; by default `NWC_ACT` keeps them bf16, whose two bytes a voxel one channel takes in fp8 anyway |
 | `NWC_ACT_AT=in` | round low-precision operands at each consumer instead of at the producer (default) |
 | `NWC_WG_MX` | `0`: the 3^3 conv weight gradient under `NWC_ACT=mx4` / `fp8` stays bf16 (default: block-scaled mma on sm_120a; `1` everywhere, the reference emulating it) |

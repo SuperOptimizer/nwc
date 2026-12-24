@@ -358,6 +358,86 @@ static int test_store_bf16(void)
     return bad;
 }
 NWC_TEST_F(store_bf16, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_GEMM itself) */
+/* NWC_STORE_BF16 leaves a field of 1 to 3 channels f32 (lower.c store_skip): a loss on the differences of a large value's neighbours
+   (a phase in cycles, as WSM's) has f32's gradient; NWC_STORE_BF16_FEW=1, as it was: bf16's noise in the differences shows */
+static int test_store_bf16_few(void)
+{
+    if (!have_gpu()) return printf("  no GPU run time\n"), NWC_SKIP;
+    enum { C = 8, S = 16, N = S * S * S };
+    float *x = malloc(sizeof *x * C * N), g[3][C], l[3];
+    uint64_t h = 19;
+    for (int i = 0; i < C * N; i++) h = nwc_hash(h, (uint64_t)i), x[i] = (float)((double)(h >> 11) * 0x1p-52 - 1) * 0.02f;
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "f32", 1);
+    nwc_set_backend(BK_GPU);
+    int st[3];
+    for (int a = 0; a < 3; a++) {
+        if (a) setenv("NWC_STORE_BF16", "0.000001", 1);
+        if (a == 2) setenv("NWC_STORE_BF16_FEW", "1", 1);
+        nwc_jit_reset();
+        nt w = nt_param("sbf.w", 5, (int64_t[]){1, C, 1, 1, 1}), gw;
+        nt_param_set(w, (float[C]){1, -1, .5f, .25f, -.5f, 1, .75f, -.25f});
+        nt_step_begin();
+        nt p = nt_adds(nt_conv(nt_input(NT_F32, 5, (int64_t[]){1, C, S, S, S}, x), w, nullptr, (int[]){0, 0, 0}, nullptr, 1), 20);
+        nt ls = nt_const(0);
+        for (int ax = 2; ax < 5; ax++) {
+            int64_t lo[5] = {0}, hi[5] = {1, 1, S, S, S}, l2[5] = {0}, h2[5] = {1, 1, S, S, S};
+            lo[ax] = 1, h2[ax] = S - 1;
+            nt d = nt_sub(nt_slice(p, lo, hi), nt_slice(p, l2, h2));
+            ls = nt_add(ls, nt_sum_all(nt_square(d)));
+        }
+        nt_grad(ls, 1, &w, &gw);
+        nt_out(ls, &l[a]), nt_out(gw, g[a]);
+        nt_step_end();
+        st[a] = nwc_store_bf16_last;
+        nt_free_all();
+    }
+    unsetenv("NWC_GEMM"), unsetenv("NWC_PREC"), unsetenv("NWC_STORE_BF16"), unsetenv("NWC_STORE_BF16_FEW");
+    nwc_set_backend(nwc_backend_default()), nwc_jit_reset(), free(x);
+    double e[3] = {0}, m = 0;
+    for (int i = 0; i < C; i++) m += (double)g[0][i] * g[0][i], e[1] += ((double)g[1][i] - g[0][i]) * ((double)g[1][i] - g[0][i]), e[2] += ((double)g[2][i] - g[0][i]) * ((double)g[2][i] - g[0][i]);
+    e[1] = sqrt(e[1] / m), e[2] = sqrt(e[2] / m);
+    const int ok = e[1] < 2e-3 && e[2] > 10 * e[1] && st[2] > st[1];
+    printf("  gradient's error to f32: %.1e (%d stored bf16), as it was %.1e (%d); loss %g %g %g%s\n", e[1], st[1], e[2], st[2], l[0], l[1], l[2], ok ? "" : " FAIL");
+    return !ok;
+}
+NWC_TEST_F(store_bf16_few, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_GEMM itself) */
+/* ... but never a sine's or cosine's argument: a phase of some 50 turns (a GEMM's output, through a map), forward and gradient */
+static int test_store_bf16_phase(void)
+{
+    if (!have_gpu()) return printf("  store bf16 phase: no GPU run time\n"), 0;
+    enum { N = 64, K = 32, M = 48 };
+    static float A[N * K], B[K * M], R[N * M], o[2][2 * N * M + N * K];
+    uint64_t h = 5;
+    for (int i = 0; i < N * K; i++) h = nwc_hash(h, (uint64_t)i), A[i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * 8);
+    for (int i = 0; i < K * M; i++) h = nwc_hash(h, (uint64_t)i), B[i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * 8);
+    for (int i = 0; i < N * M; i++) h = nwc_hash(h, (uint64_t)i), R[i] = (float)((double)(h >> 11) * 0x1p-53 - 0.5);
+    int nst = 0;
+    for (int on = 0; on < 2; on++) {
+        if (on) setenv("NWC_STORE_BF16", "0.000001", 1);
+        nwc_set_backend(BK_GPU);
+        const int64_t as[2] = {N, K}, bs[2] = {K, M}, rs[2] = {N, M};
+        nt a = nt_param("a", 2, as);
+        nt_param_set(a, A);
+        nt_step_begin();
+        nt b = nt_input(NT_F32, 2, bs, B), r = nt_input(NT_F32, 2, rs, R), u = nt_matmul(a, b);
+        nt w = nt_muls(u, 2 * M_PI), s = nt_sin(w), c = nt_cos(w), g;
+        nt q = nt_matmul(nt_mul(s, r), nt_permute(b, (int[]){1, 0}));   /* (a stored map beside them) */
+        nt_grad(nt_add(nt_add(nt_sum_all(nt_mul(s, r)), nt_sum_all(nt_mul(nt_square(c), r))), nt_sum_all(nt_square(q))), 1, &a, &g);
+        nt_out(nt_muls(s, 1.0), o[on]), nt_out(nt_muls(c, 1.0), o[on] + N * M), nt_out(g, o[on] + 2 * N * M);
+        nt_step_end();
+        if (on) nst = nwc_store_bf16_last;
+        nt_free_all();
+        unsetenv("NWC_STORE_BF16");
+    }
+    nwc_set_backend(BK_CPU);
+    double e = 0, eg = 0, mg = 0;
+    for (int i = 0; i < 2 * N * M; i++) e = fmax(e, fabs((double)o[1][i] - o[0][i]));
+    for (int i = 2 * N * M; i < 2 * N * M + N * K; i++) eg = fmax(eg, fabs((double)o[1][i] - o[0][i])), mg = fmax(mg, fabs(o[0][i]));
+    const int ok = nst >= 1 && e <= 1e-2 && eg <= 3e-2 * mg;
+    printf("  store bf16 phase: %d temporaries stored bf16, sine and cosine off by %.1e, gradient / scale %.1e %s\n", nst, e, eg / mg, ok ? "ok" : "FAIL");
+    return !ok;
+}
+NWC_TEST_F(store_bf16_phase, NWC_T_QUICK | NWC_T_PLAIN);
 static int test_act_quant(void)
 {
     int bad = 0;
