@@ -181,6 +181,41 @@ static int test_grid_sample(void)
 }
 NWC_TEST_F(grid_sample, NWC_T_QUICK);
 
+/* nt_atan2 and its gradient against libm's, on the reference and on the backend: every octant, the axes, the origin, sizes 1e-12 .. 1e12 */
+static int test_atan2(void)
+{
+    const int bk = nwc_backend();
+    int bad = 0;
+    enum { N = 1000 };
+    static float y[N], x[N], a[N], gy[N], gx[N];
+    for (int i = 0; i < N; i++) {
+        const double t = 6.283185307179586 * i / 360, r = i < 360 ? 1 : pow(10, i % 25 - 12);
+        y[i] = (float)(r * sin(t)), x[i] = (float)(r * cos(t));
+    }
+    const float ax[][2] = {{0, 0}, {0, 1}, {0, -1}, {1, 0}, {-1, 0}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1}};
+    for (int i = 0; i < 9; i++) y[i] = ax[i][0], x[i] = ax[i][1];
+    for (int b = 0; b < 2; b++) {
+        nwc_set_backend(b ? bk : BK_REF);
+        nt_step_begin();
+        nt w[2] = {nt_input(NT_F32, 1, (int64_t[]){N}, y), nt_input(NT_F32, 1, (int64_t[]){N}, x)}, g[2], v = nt_atan2(w[0], w[1]);
+        nt_grad(nt_sum_all(v), 2, w, g);
+        nt_out(v, a), nt_out(g[0], gy), nt_out(g[1], gx);
+        nt_step_end();
+        double e = 0, eg = 0;
+        for (int i = 0; i < N; i++) {
+            const double Y = y[i], X = x[i], r2 = X * X + Y * Y, r = sqrt(r2);
+            e = fmax(e, fabs(a[i] - atan2(Y, X)));
+            eg = fmax(eg, r2 == 0 ? fabs(gy[i]) + fabs(gx[i]) : fmax(fabs(gy[i] * r - X / r), fabs(gx[i] * r + Y / r)));
+        }
+        char nm[96];
+        snprintf(nm, sizeof nm, "atan2 %s (err %.1e, gradient %.1e)", b ? "backend" : "ref", e, eg);
+        bad |= ck(nm, e < 6e-7 && eg < 1e-6);
+    }
+    nwc_set_backend(bk);
+    return bad;
+}
+NWC_TEST_F(atan2, NWC_T_QUICK | NWC_T_PLAIN);
+
 /* replicate padding (nt_pad_mode NT_PAD_BORDER) on the backend against a clamped-index loop, and its gradient against the
    reference interpreter's */
 static int test_pad_border(void)

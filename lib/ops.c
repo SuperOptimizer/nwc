@@ -347,6 +347,27 @@ nt nt_dice_loss(nt p, nt t, nt w, double eps)
     return nt_sub(nt_const(1), nt_div(nt_adds(nt_muls(inter, 2), eps), nt_adds(den, eps)));
 }
 
+/* ---- atan2 ----
+   The value without gradient: the smaller of |y|, |x| over the larger, brought under tan(pi / 8), an odd polynomial (Cephes' atanf:
+   2e-8 of the angle), then the octants put back. The gradient is a term t - detach(t), t = y x0 / r^2 - x y0 / r^2: 0 in value,
+   exact in slope. */
+nt nt_atan2(nt y, nt x)
+{
+    nt y0 = nt_detach(y), x0 = nt_detach(x), ay = nt_abs(y0), ax = nt_abs(x0), hi = nt_max(ax, ay), lo = nt_min(ax, ay);
+    nt q = nt_div(lo, nt_max(hi, nt_const(1e-37))), big = nt_gt(q, nt_const(0.4142135623730950));
+    q = nt_where(big, nt_div(nt_adds(q, -1), nt_adds(q, 1)), q);
+    nt z = nt_square(q), p = nt_adds(nt_mul(nt_adds(nt_mul(nt_adds(nt_muls(z, 8.05374449538e-2), -1.38776856032e-1), z), 1.99777106478e-1), z), -3.33329491539e-1);
+    nt a = nt_add(nt_add(nt_mul(nt_mul(p, z), q), q), nt_where(big, nt_const(0.78539816339744831), nt_const(0)));
+    a = nt_where(nt_gt(ay, ax), nt_sub(nt_const(1.5707963267948966), a), a);
+    a = nt_where(nt_lt(x0, nt_const(0)), nt_sub(nt_const(3.1415926535897932), a), a);
+    a = nt_where(nt_lt(y0, nt_const(0)), nt_neg(a), a);
+    /* (x0 / r^2 as (x0 / hi) / hi / (1 + (lo / hi)^2): r^2 itself leaves f32's range at 1e19 and 1e-19) */
+    nt h = nt_where(nt_gt(hi, nt_const(0)), nt_recip(nt_max(hi, nt_const(1e-37))), nt_const(0));
+    nt s = nt_div(h, nt_adds(nt_square(nt_mul(lo, h)), 1));
+    nt t = nt_sub(nt_mul(y, nt_mul(nt_mul(x0, h), s)), nt_mul(x, nt_mul(nt_mul(y0, h), s)));
+    return nt_add(a, nt_sub(t, nt_detach(t)));
+}
+
 /* ---- grid sampling (torch.nn.functional.grid_sample, 3D, bilinear) ----
    vol [N][C][D][H][W], grid [N][P][3] holding (x, y, z) in [-1, 1] (torch's order): out [N][C][P]. align_corners as torch's
    (1: -1 and 1 are the corner voxels' centres; 0: their outer edges); padding NT_PAD_ZEROS (corners outside read 0) or

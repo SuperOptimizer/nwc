@@ -96,6 +96,7 @@ double nt_item(nt);              /* nt_read of a one-element tensor */
 /* ---- elementwise ---- */
 nt nt_neg(nt), nt_exp(nt), nt_log(nt), nt_sqrt(nt), nt_rsqrt(nt), nt_recip(nt), nt_relu(nt), nt_sigmoid(nt), nt_tanh(nt),
    nt_abs(nt), nt_sin(nt), nt_cos(nt), nt_floor(nt), nt_erf(nt), nt_square(nt), nt_gelu(nt), nt_silu(nt);
+nt nt_atan2(nt y, nt x);   /* the angle of (x, y), -pi .. pi (0 at the origin); its gradient (x dy - y dx) / (x^2 + y^2), 0 at the origin */
 nt nt_gelu_erf(nt);   /* x Phi(x), the exact (erf) form; nt_gelu is the tanh form */
 nt nt_add(nt, nt), nt_sub(nt, nt), nt_mul(nt, nt), nt_div(nt, nt), nt_max(nt, nt), nt_min(nt, nt);
 nt nt_lt(nt, nt), nt_le(nt, nt), nt_gt(nt, nt), nt_ge(nt, nt), nt_eq(nt, nt);   /* U8 0 / 1 */
