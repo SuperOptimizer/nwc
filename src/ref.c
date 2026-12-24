@@ -464,7 +464,34 @@ void nwc_ref_run(int n, nt_node *const *roots)
             if (!t->in[i]->val || t->in[i]->op == OP_PARAM) stack[top++] = t->in[i];
     }
     qsort(list, nl, sizeof *list, by_id);   /* inputs are always made before their users */
+    /* a value is freed after its last reader (computed again should a later read want it), so a run holds what is live, not all it
+       made. Kept: the roots, and what attention reads (its gradient reads its operands' operands) */
+    size_t ne = 0;
+    for (size_t i = 0; i < nl; i++) ne += (size_t)list[i]->nin;
+    int64_t *in = malloc((ne + 1) * sizeof *in), *left = calloc(nl + 1, sizeof *left);   /* each operand's place in list (-1: not in it); readers left */
+    if (!in || !left) nwc_fail("out of memory");
+    for (size_t i = 0; i < nl; i++) list[i]->val = (double *)(left + i);
+    ne = 0;
+    for (size_t i = 0; i < nl; i++)
+        for (int k = 0; k < list[i]->nin; k++) {
+            const uintptr_t v = (uintptr_t)list[i]->in[k]->val, l0 = (uintptr_t)left;
+            const int64_t j = v >= l0 && v < l0 + nl * sizeof *left ? (int64_t)((v - l0) / sizeof *left) : -1;
+            in[ne++] = j;
+            if (j >= 0) left[j] += list[i]->op == OP_ATTN || list[i]->op == OP_ATTN_BWD ? (int64_t)1 << 40 : 1;
+        }
+    for (int i = 0; i < n; i++) {
+        const uintptr_t v = (uintptr_t)roots[i]->val, l0 = (uintptr_t)left;
+        if (v >= l0 && v < l0 + nl * sizeof *left) left[(v - l0) / sizeof *left] += (int64_t)1 << 40;
+    }
     for (size_t i = 0; i < nl; i++) list[i]->val = nullptr;
-    for (size_t i = 0; i < nl; i++) eval(list[i]);
+    ne = 0;
+    for (size_t i = 0; i < nl; i++) {
+        eval(list[i]);
+        for (int k = 0; k < list[i]->nin; k++) {
+            const int64_t j = in[ne++];
+            if (j >= 0 && --left[j] == 0) free(list[j]->val), list[j]->val = nullptr;
+        }
+    }
+    free(in), free(left);
     free(stack), free(list);
 }
