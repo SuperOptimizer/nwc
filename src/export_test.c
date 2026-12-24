@@ -174,7 +174,8 @@ static void show(const char *dir, const char *log)
     sh(cmd);
 }
 
-static int one(int net, int embed)
+/* archs: the code of other generations in place of this GPU's, their PTX compiled here by the driver (null: this GPU's) */
+static int one(int net, int embed, const char *archs)
 {
     const char *tmp = getenv("TMPDIR");
     char dir[600], path[700], cmd[3000];
@@ -199,14 +200,14 @@ static int one(int net, int embed)
     float *scratch[2] = {calloc((size_t)nout[0] + 1, 4), calloc((size_t)nout[1] + 1, 4)};
     c.out[0] = scratch[0], c.out[1] = scratch[1];
     snprintf(path, sizeof path, "%s/net.c", dir);
-    int bad = nt_export_c(path, &(nt_export_opts){.name = net ? "words" : "ink", .step = step, .ctx = &c, .embed = embed, .license = "none */ (a test)",
+    int bad = nt_export_c(path, &(nt_export_opts){.name = net ? "words" : "ink", .step = step, .ctx = &c, .embed = embed, .archs = archs, .ptx = archs != nullptr, .license = "none */ (a test)",
                                                   .fixed = net ? (const char *const[]){"positions", nullptr} : nullptr}) != 0;
     if (bad) printf("  export failed\n");
     const char *outn[2] = {net ? "probabilities" : "ink", "mean"};
     const int no = net ? 1 : 2;
     bad |= net ? write_file(dir, "in.raw", c.ids, 96 * 4) : write_file(dir, "in.raw", c.x[0], (size_t)nin * 4);
     comp cc[8];
-    const int ncc = bad ? 0 : compilers(cc, dir);
+    const int nc0 = bad ? 0 : compilers(cc, dir), ncc = archs && nc0 > 1 ? 1 : nc0;   /* (archs: one compiler is enough) */
     int foreign = 0;
     for (int i = 0; i < ncc && !bad; i++) {
         foreign += cc[i].foreign;
@@ -221,8 +222,8 @@ static int one(int net, int embed)
                 float *o = read_file(dir, j ? "run/o1" : "run/o0", (size_t)nout[j] * 4);
                 if (!o) { printf("  no output '%s'\n", outn[j]), bad = 1; continue; }
                 const double e = err(o, jit[b][j], nout[j]), er = err(o, ref[j], nout[j]);
-                const int no_ = b ? memcmp(o, jit[b][j], (size_t)nout[j] * 4) != 0 : !(e <= CPU_TOL) || !(er <= CPU_TOL);
-                if (b) printf("  %-22s gpu %-14s %s (error to the JIT %.1e, to the reference %.1e)\n", cc[i].name, outn[j], no_ ? "FAIL: not the JIT's bits" : "the JIT's bits", e, er);
+                const int no_ = b && !archs ? memcmp(o, jit[b][j], (size_t)nout[j] * 4) != 0 : !(e <= CPU_TOL) || !(er <= CPU_TOL);
+                if (b) printf("  %-22s gpu %-14s %s (error to the JIT %.1e, to the reference %.1e)\n", cc[i].name, outn[j], no_ ? "FAIL" : archs ? "code of 8.0" : "the JIT's bits", e, er);
                 else printf("  %-22s cpu %-14s error to the JIT %.1e, to the reference %.1e%s\n", cc[i].name, outn[j], e, er, no_ ? " FAIL" : "");
                 bad |= no_;
                 free(o);
@@ -236,10 +237,16 @@ static int one(int net, int embed)
     nwc_set_backend(nwc_backend_default());
     return bad;
 }
-static int test_export_unet(void) { return one(0, 0); }
+static int test_export_unet(void) { return one(0, 0, nullptr); }
 NWC_TEST_F(export_unet, NWC_T_PLAIN);
-static int test_export_words(void) { return one(1, 1); }
+static int test_export_words(void) { return one(1, 1, nullptr); }
 NWC_TEST_F(export_words, NWC_T_PLAIN);
+static int test_export_archs(void)
+{
+    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    return one(0, 0, "80");
+}
+NWC_TEST_F(export_archs, NWC_T_PLAIN);
 
 /* two exports and a program of the user's: the interface alone, two copies of one net open at once beside another net's, memory of
    nwc_alloc's and its own, errors said in words */

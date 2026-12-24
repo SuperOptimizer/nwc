@@ -1160,6 +1160,7 @@ refuses the export.
 - **GPU kernels**: each kernel's own PTX as mcuda gives it to the assembler (`MCUDA_DUMP`), assembled by `px_cubin` for the
   generation asked for. A kernel our assembler refuses is embedded as PTX, and the head counts them. The launches are `jprog.plan`'s
   (clear, operand maxima, preparation, kernel, finish). The second run is captured as a CUDA graph and replayed.
+  `-DNET_NO_GRAPH` leaves that out.
 - **Other generations** (`opts.archs`): `nwc_set_gpu_arch` lowers for them, `nwc_freeze_dry` stops the step after it is compiled and
   planned. That code is not run here, and the head says so. PTX (`opts.ptx`) of an 8.x generation runs on every later GPU; from
   9.0 on mcc's targets are of one generation ("a").

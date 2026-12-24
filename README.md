@@ -268,7 +268,7 @@ Inside: the CPU's kernels as C, the GPU's as machine code of our own assembler w
 are raw arrays, named in the step with `nt_name`. The weights are a safetensors file beside it, or with `opts.embed` in the file.
 `opts.archs = "120,89,80"` writes code for several GPU generations; the file's head says which was run and which only compiled.
 Any net of `examples/nets`: `NET_EXPORT=net.c build/examples/nets/papyrus infer 1 128`, with a test vector beside it. Training steps
-and stochastic rounding are refused. Tests: `nwc test export_unet export_words export_program export_refused`. Details: docs/internals.md.
+and stochastic rounding are refused. Tests: `nwc test export_unet export_words export_program export_archs export_refused`. Details: docs/internals.md.
 
 ## Environment variables
 

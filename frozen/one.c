@@ -48,6 +48,11 @@ void nwcx_close(nwcx_net *);
 
 #ifndef NWCX_DECLS_ONLY
 /* ---- the run time ---- */
+#ifdef NWCX_NO_GRAPH
+#define X_GRAPH 0
+#else
+#define X_GRAPH 1
+#endif
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -214,7 +219,7 @@ struct nwcx_net {
     void **mod, **fn;
     x_dptr dmem, *D;
     void **pack;                                        /* every launch's argument pointers */
-    int runs, nograph;
+    int runs;
 };
 
 static int x_fail(nwcx_net *N, const char *fmt, ...)
@@ -785,8 +790,9 @@ static int x_run_gpu(nwcx_net *N, const void *const *in, void *const *out)
             const int t = p->slot[i].idx;
             X_CK("sending an input", N->cu.HtoD(N->D[i], in[t], m->in[t].bytes));
         }
+    /* (-DNWCX_NO_GRAPH: each run's launches one by one) */
     if (N->gexec) X_CK("starting the net", N->cu.GraphLaunch(N->gexec, N->stream));
-    else if (N->runs == 1 && !N->nograph) {              /* the second run: the launches recorded as one graph, replayed from now on */
+    else if (N->runs == 1 && X_GRAPH) {              /* the second run: the launches recorded as one graph, replayed from now on */
         void *g = NULL;
         X_CK("recording the net", N->cu.StreamBeginCapture(N->stream, 0));
         if (x_enqueue(N)) {
