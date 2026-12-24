@@ -712,9 +712,12 @@ int nt_export_c(const char *path, const nt_export_opts *o)
     sp(&h, "\n   Compile:   cc -O2 %s -o %s -lm -ldl -lpthread          (gcc, clang; Linux)\n"
            "              clang -O2 %s -o %s.exe                       (Windows)\n"
            "              cl /O2 /std:c11 /arch:AVX2 %s               (Windows, MSVC)\n"
-           "   Run:       ./%s run %s%s%s--in %s=FILE --out %s=FILE [--device auto|gpu|cpu] [--bench N]\n"
+           "   Run:       ./%s run%s%s",
+       base, name, base, name, base, name, wpath[0] ? " --weights " : "", wpath[0] ? wbase : "");
+    for (int i = 0; i < I.nin; i++) sp(&h, " --in %s=FILE", I.in[i].name);
+    for (int i = 0; i < I.nout; i++) sp(&h, " --out %s=FILE", I.out[i].name);
+    sp(&h, "\n              [--device auto|gpu|cpu] [--bench N]; an --out left out is not written\n"
            "   Leave out: -DNWCX_NO_MAIN the program%s */\n",
-       base, name, base, name, base, name, wpath[0] ? "--weights " : "", wpath[0] ? wbase : "", wpath[0] ? " " : "", I.nin ? I.in[0].name : "x", I.out[0].name,
        c && g ? ", -DNWCX_NO_CPU the CPU's kernels" : "");
 
     if (leak(h.s, h.n) || (k.s && leak(k.s, k.n))) {
