@@ -16,10 +16,10 @@ extern const char nwc_one_c[];
 int nwc_c_split(const kern *k);
 int64_t nwc_c_gemm_tasks(const kern *k);
 int nwc_c_gemm_ks(const kern *k);
-/* mcuda's assembler (sass/px_elf.h, sass/sass.h): PTX texts to a cubin for the set compute capability */
-extern int px_cubin(const char *const *text, int ntext, unsigned char **out, size_t *olen, FILE *log, char *why) __attribute__((weak));
-extern int sass_set_sm(int sm) __attribute__((weak));
-extern int px_elf_abi7 __attribute__((weak));
+/* mcuda's assembler (microc sass/px_elf.h, sass/sass.h; cuda/mux/mkmux.sh puts mgpu_ before the GPU run time's names): PTX texts to a cubin for the set compute capability */
+extern int mgpu_px_cubin(const char *const *text, int ntext, unsigned char **out, size_t *olen, FILE *log, char *why) __attribute__((weak));
+extern int mgpu_sass_set_sm(int sm) __attribute__((weak));
+extern int mgpu_px_elf_abi7 __attribute__((weak));
 
 typedef struct { char *s; size_t n, cap; } sb;
 static void put(sb *b, const char *s, size_t n)
@@ -437,15 +437,15 @@ static int emit_gpu(sb *t, const fprog *f, const iface *I, const nt_export_opts 
        (unsigned long long)p->arena_bytes, F.n);
     if (kernel_texts(&F)) goto done;
     /* the machine code */
-    if (!px_cubin || !sass_set_sm) {
+    if (!mgpu_px_cubin || !mgpu_sass_set_sm) {
         refuse("this mcc's mcuda has no assembler of its own (px_cubin)");
         goto done;
     }
-    if (!sass_set_sm(sm)) {
+    if (!mgpu_sass_set_sm(sm)) {
         refuse("no assembler of our own for compute capability %d.%d", sm / 10, sm % 10);
         goto done;
     }
-    if (&px_elf_abi7) px_elf_abi7 = sm < 90;   /* (what drivers before CUDA 13 read too) */
+    if (&mgpu_px_elf_abi7) mgpu_px_elf_abi7 = sm < 90;   /* (what drivers before CUDA 13 read too) */
     for (int set = 0; set < 1 + (o->ptx != 0); set++) {   /* 0 the machine code, 1 the same kernels' PTX */
         sb code = {0};
         static const char pad[64];
@@ -454,7 +454,7 @@ static int emit_gpu(sb *t, const fprog *f, const iface *I, const nt_export_opts 
             gfn *q = &F.v[i];
             char why[256] = "";
             int ptx = set;
-            if (!set && px_cubin((const char *const[]){q->ptx}, 1, &q->code, &q->ncode, nullptr, why) < 0) {
+            if (!set && mgpu_px_cubin((const char *const[]){q->ptx}, 1, &q->code, &q->ncode, nullptr, why) < 0) {
                 fprintf(stderr, "nwc: export: kernel %s as PTX, which the driver compiles: our assembler: %s\n", q->name, why);
                 ptx = 1, ++*nptx;
             }
