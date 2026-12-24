@@ -158,6 +158,49 @@ const char *nwc_srseed(uint64_t seed)
     snprintf(s, 160, "nwc_srs(%lluull, \001P0\002)", (unsigned long long)seed);
     return s;
 }
+/* the salted seeds of the GPU kernels in b from byte at on, each made once at its kernel's head (nwc_sk<i>): written where they
+   are used, the step word was loaded and hashed again for every element (a store may alias it) */
+static void srseed_hoist(sbuf *b, size_t at)
+{
+    static const char pre[] = "nwc_srs(";
+    if (!b->s || at >= b->n || !strstr(b->s + at, pre)) return;
+    char *src = strdup(b->s + at);
+    b->n = at, b->s[at] = 0;
+    for (char *k = src, *next; *k; k = next) {   /* (a piece: up to the next kernel's start) */
+        next = strstr(k + 1, "extern \"C\" __global__");
+        if (!next) next = k + strlen(k);
+        const char keep = *next;
+        *next = 0;
+        char sd[8][170];
+        int n = 0;
+        char *body = strstr(k, "__global__") ? strstr(k, ") {\n") : nullptr;
+        for (const char *q = body; q && (q = strstr(q, pre)); q++) {
+            const char *e = strchr(q, ')');
+            if (!e || e - q > 160) { n = 0; break; }
+            int j = 0;
+            while (j < n && (strncmp(sd[j], q, (size_t)(e + 1 - q)) || sd[j][e + 1 - q])) j++;
+            if (j == n) {
+                if (n == 8) { n = 0; break; }
+                snprintf(sd[n++], sizeof sd[0], "%.*s", (int)(e + 1 - q), q);
+            }
+        }
+        if (!n) sb(b, "%s", k);
+        else {
+            sb(b, "%.*s", (int)(body + 4 - k), k);
+            for (int j = 0; j < n; j++) sb(b, "    const uint64_t nwc_sk%d = %s;\n", j, sd[j]);
+            for (const char *q = body + 4; *q;) {
+                const char *h = strstr(q, pre);
+                if (!h) { sb(b, "%s", q); break; }
+                int j = 0;
+                while (strncmp(sd[j], h, strlen(sd[j]))) j++;
+                sb(b, "%.*snwc_sk%d", (int)(h - q), q, j);
+                q = h + strlen(sd[j]);
+            }
+        }
+        *next = keep;
+    }
+    free(src);
+}
 static const char *numf(double v)   /* a float constant */
 {
     const float f = (float)v;
@@ -1326,7 +1369,7 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         if (o4) {   /* (mx4: 8 codes a word, the lower nibble first, one uint4 a block) */
             sb(b, "            uint32_t cw[4];\n            #pragma unroll\n            for (int c = 0; c < 4; c++) {\n");
             sb(b, "                uint32_t u = 0;\n                #pragma unroll\n                for (int i = 0; i < 8; i++) {\n");
-            if (seed) sb(b, "                    const float g0 = nwc_q_e2m1(w[8 * c + i] * m, nwc_sr_u(%s, qi + (uint64_t)(8 * c + i) * %s), 1);\n", nwc_srseed(seed), num('L', S));
+            if (seed) sb(b, "                    const float g0 = nwc_q_e2m1(w[8 * c + i] * m, nwc_sr_uc(%s, qi, 8 * c + i, %s), 1);\n", nwc_srseed(seed), num('L', S));
             else if (!nwc_q4_requant()) sb(b, "                    const float g0 = w[8 * c + i] * m;\n");   /* (only encoded: enc(q(y)) = enc(y)) */
             else sb(b, "                    const float g0 = nwc_q_e2m1(w[8 * c + i] * m, 0.0f, 0);\n");
             sb(b, "                    u |= (uint32_t)nwc_e2m1(g0) << (4 * i);\n                }\n                cw[c] = u;\n            }\n");
@@ -1336,7 +1379,7 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         }
         sb(b, "            uint32_t cw[8];\n            #pragma unroll\n            for (int c = 0; c < 8; c++) {\n");
         sb(b, "                uint32_t u = 0;\n                #pragma unroll\n                for (int i = 0; i < 4; i++) {\n");
-        if (seed) sb(b, "                    const float g0 = nwc_q_e4m3(w[4 * c + i] * m, nwc_sr_u(%s, qi + (uint64_t)(4 * c + i) * %s), 1);\n", nwc_srseed(seed), num('L', S));
+        if (seed) sb(b, "                    const float g0 = nwc_q_e4m3(w[4 * c + i] * m, nwc_sr_uc(%s, qi, 4 * c + i, %s), 1);\n", nwc_srseed(seed), num('L', S));
         else if (!nwc_q8_requant) sb(b, "                    const float g0 = w[4 * c + i] * m;\n");
         else sb(b, "                    const float g0 = nwc_q_e4m3(w[4 * c + i] * m, 0.0f, 0);\n");
         sb(b, "                    u |= (uint32_t)nwc_enc_e4m3(g0) << (8 * i);\n                }\n                cw[c] = u;\n            }\n");
@@ -1367,7 +1410,7 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         for (int h = 0; h < (f4 ? 2 : 1); h++) {
             const char *wi = f4 ? (h ? "w[8 * c + 2 * i + 1]" : "w[8 * c + 2 * i]") : "w[4 * c + i]";
             const char *ix = f4 ? (h ? "(8 * c + 2 * i + 1)" : "(8 * c + 2 * i)") : "(4 * c + i)";
-            if (seed) sb(b, "                    const float g%d = nwc_q_%s(%s * m, nwc_sr_u(%s, qi + (uint64_t)%s * %s), 1);\n", h, f4 ? "e2m1" : "e4m3", wi,
+            if (seed) sb(b, "                    const float g%d = nwc_q_%s(%s * m, nwc_sr_uc(%s, qi, %s, %s), 1);\n", h, f4 ? "e2m1" : "e4m3", wi,
                          nwc_srseed(seed), ix, num('L', S));
             else if (f4 ? !nwc_q4_requant() : !nwc_q8_requant) sb(b, "                    const float g%d = %s * m;\n", h, wi);
             else sb(b, "                    const float g%d = nwc_q_%s(%s * m, 0.0f, 0);\n", h, f4 ? "e2m1" : "e4m3", wi);
@@ -1556,8 +1599,9 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         sb(b, "                if (j0 == 0) b%d[%s + p] = (uint8_t)(qe + 127);\n", o, num('l', so));
         if (seed) sb(b, "                const uint64_t qi = (uint64_t)(((int64_t)%s * %s + blk * %d + j0) * %s + (int64_t)%s);\n", udiv("(unsigned)pos", S),
                      num('l', C), bw, num('l', S), umod("(unsigned)pos", S));
+        if (seed && cpt % 4) sb(b, "                const uint64_t qj = (uint64_t)j0 * %s;\n", num('L', S));   /* (a hash's four channels span two threads: from the block's start) */
         for (int i = 0; i < cpt; i++) {
-            if (seed) sb(b, "                const float g%d = nwc_q_%s(w%d * m, nwc_sr_u(%s, qi + %dull * %s), 1);\n", i, f4 ? "e2m1" : "e4m3", i, nwc_srseed(seed), i, num('L', S));
+            if (seed) sb(b, "                const float g%d = nwc_q_%s(w%d * m, nwc_sr_uc(%s, qi%s, %s%d, %s), 1);\n", i, f4 ? "e2m1" : "e4m3", i, nwc_srseed(seed), cpt % 4 ? " - qj" : "", cpt % 4 ? "j0 + " : "", i, num('L', S));
             else if (f4 ? !nwc_q4_requant() : !nwc_q8_requant) sb(b, "                const float g%d = w%d * m;\n", i, i); /* (only encoded: enc(q(y)) = enc(y), mx_test.c mx_codec) */
             else sb(b, "                const float g%d = nwc_q_%s(w%d * m, 0.0f, 0);\n", i, f4 ? "e2m1" : "e4m3", i);
         }
@@ -2577,8 +2621,10 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl);
 static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
 {
     const kern *k = &p->k[ki];
+    const size_t at = b->n;
     if (k->hm <= 1) {
         emit_cu_kernel1(b, p, ki);
+        srseed_hoist(b, at);
         return;
     }
     /* the program with this kernel unfused: a copy of all the kernels (the emitter reads others than k[ki]: a pointer to
@@ -2607,6 +2653,7 @@ static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
     }
     sb(b, "%s", body + 4);
     free(t.s);
+    srseed_hoist(b, at);
 }
 char *nwc_emit_cu_one(const jprog *p, int ki)
 {

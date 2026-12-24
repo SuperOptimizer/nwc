@@ -65,6 +65,65 @@ static int test_mx_codec(void)
 }
 NWC_TEST_F(mx_codec, NWC_T_QUICK);
 
+/* the stochastic rounding's uniforms (nwc_sr_uc: four neighbours of a block share a hash, 16 bits each):
+   - the bound: of the 65536 values a uniform takes, those below a fraction r are r 65536 to within a half, so P(up) is r to
+     2^-17 of a step, and a value on the grid never moves;
+   - the values rounded are unbiased, to 5 sigma of n draws, at fractions near 0 and 1 too;
+   - no pattern: a uniform is uncorrelated (5 sigma) with its neighbours along the channels (the shared hash's and the next
+     one's), along each axis of the volume, and with the same element's under another seed; each channel's mean is a half */
+static int test_mx_sr_uniform(void)
+{
+    int bad = 0;
+    for (int t = 0; t <= 4096; t++) {
+        const float r = t & 1 ? (float)t * 0x1p-12f : (float)t * 0x1p-12f + 0x1.8p-18f;
+        if (r >= 1) continue;
+        int n = 0;
+        for (int k = 0; k < 65536; k++) n += ((float)k + 0.5f) * 0x1p-16f < r;
+        if (fabs(n * 0x1p-16 - r) > 0x1p-17 && bad++ < 4) printf("  P(up) %g for %g\n", n * 0x1p-16, r);
+    }
+    enum { X = 32, P = X * X * X, C = 32 };
+    float *u = malloc(sizeof *u * P * C), *w = malloc(sizeof *w * P * C);
+    for (int p = 0; p < P; p++)
+        for (int c = 0; c < C; c++) {
+            u[p * C + c] = nwc_sr_uc(0x51ab5eed1ull, (uint64_t)p, (uint64_t)c, P), w[p * C + c] = nwc_sr_uc(0x51ab5eed3ull, (uint64_t)p, (uint64_t)c, P);
+            if (!(u[p * C + c] > 0 && u[p * C + c] < 1)) bad++;
+        }
+    for (int c = 0; c < C; c++) {
+        double m = 0;
+        for (int p = 0; p < P; p++) m += u[p * C + c];
+        if (fabs(m / P - 0.5) > 5 * 0.288675 / sqrt(P)) bad++, printf("  channel %d: mean %g\n", c, m / P);
+    }
+    static const int lag[][2] = {{1, 0}, {2, 0}, {3, 0}, {4, 0}, {8, 0}, {16, 0}, {0, 1}, {0, 2}, {0, 4}, {0, X}, {0, X * X}, {1, 1}, {3, X}};
+    for (int l = 0; l <= (int)(sizeof lag / sizeof *lag); l++) {   /* (the last: the other seed) */
+        const int dc = l < (int)(sizeof lag / sizeof *lag) ? lag[l][0] : 0, dp = l < (int)(sizeof lag / sizeof *lag) ? lag[l][1] : 0;
+        const float *v = l < (int)(sizeof lag / sizeof *lag) ? u : w;
+        double s = 0;
+        int64_t n = 0;
+        for (int p = 0; p + dp < P; p++)
+            for (int c = 0; c + dc < C; c++) s += (u[p * C + c] - 0.5) * (v[(p + dp) * C + c + dc] - 0.5), n++;
+        const double r = s / (double)n * 12;
+        if (fabs(r) > 5 / sqrt((double)n)) bad++, printf("  lag %d channels, %d positions%s: correlation %g\n", dc, dp, v == w ? ", another seed" : "", r);
+    }
+    static const float fr[6] = {0.002f, 0.03f, 0.25f, 0.5f, 0.77f, 0.998f};
+    for (int t = 0; t < 6; t++)
+        for (int f4 = 0; f4 < 2; f4++) {   /* 2 .. 3 (e2m1: a step of 1), 1 .. 1.125 (e4m3) */
+            const float y = f4 ? 2 + fr[t] : 1 + fr[t] * 0.125f, st = f4 ? 1 : 0.125f, lo = f4 ? 2 : 1;
+            double m = 0;
+            for (int i = 0; i < P * C; i++) {
+                const float q = f4 ? nwc_q_e2m1(i & 1 ? -y : y, u[i], 1) : nwc_q_e4m3(i & 1 ? -y : y, u[i], 1);
+                if (fabsf(q) != lo && fabsf(q) != lo + st) bad++;
+                m += fabsf(q);
+            }
+            const double e = (m / (P * C) - y) / st, sg = sqrt(fr[t] * (1 - fr[t]) / (P * C));
+            if (fabs(e) > 5 * sg + 0x1p-17) bad++, printf("  %s at %g of a step: bias %g of a step (sigma %g)\n", f4 ? "e2m1" : "e4m3", fr[t], e, sg);
+        }
+    for (int i = 0; i < 65536; i++)
+        if (nwc_q_e2m1(3.f, u[i], 1) != 3.f || nwc_q_e4m3(1.125f, u[i], 1) != 1.125f || nwc_q_e2m1(0.f, u[i], 1) != 0.f) bad++;
+    free(u), free(w);
+    return bad;
+}
+NWC_TEST_F(mx_sr_uniform, NWC_T_QUICK);
+
 static int have_gpu(void)
 {
     int n = 0;

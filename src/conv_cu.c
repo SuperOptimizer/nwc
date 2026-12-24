@@ -1908,7 +1908,7 @@ static void fwd_store_q(sbuf *b, const jprog *p, const kern *k, const dplan *c, 
                 const int cwk = kw && cl == Co;   /* (every block's first channel below cl) */
                 for (int i = i0; i < i1; i++)
                     for (int h = 0; h < 2; h++) {
-                        if (seed) sb(b, "            const float g%d%d = nwc_q_%s(fv%d%d * qm, nwc_sr_u(%s, qi + (uint64_t)co%d%d * %lldull), 1);\n", i, h, qf, i, h, nwc_srseed(seed), i, h, F0 * F1 * F2);
+                        if (seed) sb(b, "            const float g%d%d = nwc_q_%s(fv%d%d * qm, nwc_sr_uc(%s, qi, co%d%d, %lldull), 1);\n", i, h, qf, i, h, nwc_srseed(seed), i, h, F0 * F1 * F2);
                         else if (!f4 && !nwc_q8_requant)   /* (encoded once: enc(q(y)) = enc(y), mx_test.c mx_codec; q(y) = dec(enc(y))) */
                             {
                             sb(b, "            const unsigned e%d%d = nwc_enc_e4m3(fv%d%d * qm);\n", i, h, i, h);
@@ -2008,7 +2008,7 @@ static void fwd_store_qx(sbuf *b, const jprog *p, const kern *k, const dplan *c)
         for (int wd = 0, per = f4 ? 8 : 4; wd < 32 / per; wd++) {   /* (a word's codes at a time: few values live) */
             sb(b, "            uint32_t u%d = 0u;\n", wd);
             for (int i = per * wd; i < per * wd + per; i++) {
-                if (seed) sb(b, "            { const float g = nwc_q_%s(w%d * qm, nwc_sr_u(%s, qi + %lldull), 1);", qf, i, nwc_srseed(seed), (long long)i * F);
+                if (seed) sb(b, "            { const float g = nwc_q_%s(w%d * qm, nwc_sr_uc(%s, qi, %d, %lldull), 1);", qf, i, nwc_srseed(seed), i, (long long)F);
                 else if (f4 ? !nwc_q4_requant() : !nwc_q8_requant) sb(b, "            { const float g = w%d * qm;", i); /* (only encoded: enc(q(y)) = enc(y), mx_test.c mx_codec) */
                 else sb(b, "            { const float g = nwc_q_%s(w%d * qm, 0.0f, 0);", qf, i);
                 sb(b, " u%d |= (uint32_t)%s(g) << %d; }\n", wd, f4 ? "nwc_e2m1" : "nwc_enc_e4m3", f4 ? 4 * (i - per * wd) : 8 * (i - per * wd));
@@ -2694,8 +2694,8 @@ static void mxq_stage(sbuf *b, const kern *k, const dplan *c, const char *cc, co
         sb(b, "%*s    const uint64_t fi = (uint64_t)((((v0 * %lld + %s + 8 * part) * %lld + v2) * %lld + v3) * %lld + v4);\n", ind, "", Ci, cc,
            (long long)c->X[0], (long long)c->X[1], (long long)c->X[2]);
         for (int j = 0; j < 8; j++)
-            sb(b, "%*s    y%d = nwc_q_%s(y%d, nwc_sr_u(%s, fi + %lldull), 1);\n", ind, "", j, c->sq == 4 ? "e2m1" : "e4m3", j,
-               nwc_srseed(k->sqseed), (long long)j * c->X[0] * c->X[1] * c->X[2]);
+            sb(b, "%*s    y%d = nwc_q_%s(y%d, nwc_sr_uc(%s, fi, %d, %lldull), 1);\n", ind, "", j, c->sq == 4 ? "e2m1" : "e4m3", j,
+               nwc_srseed(k->sqseed), j, (long long)c->X[0] * c->X[1] * c->X[2]);
     }
     if (f4) {   /* e2m1 codes as they are */
         sb(b, "%*s    const uint32_t xq = dc_e2m1x2(y0, y1) | dc_e2m1x2(y2, y3) << 8 | dc_e2m1x2(y4, y5) << 16 | dc_e2m1x2(y6, y7) << 24;\n", ind, "");
