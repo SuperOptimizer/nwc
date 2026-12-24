@@ -291,6 +291,14 @@ typedef struct jprog {
     void *gxh;                        /* and the host room its transfers used (nwc_plan_xhost) */
     uint64_t gfree;                   /* and how many allocations had been freed then (jit.c nwc_gfreed) */
     int gruns, gcaptures, nograph;
+    /* GPU, a program that assigns nothing: its kernels of parameters alone (jit.c konst_find) and the buffers they write, kept
+       between runs and made again when a parameter changed (kver: nwc_pver at the last time; kpar: the parameters' addresses then) */
+    char *kon;                        /* per kernel; null: none or not looked for (konst: 0 not yet, 1 looked) */
+    int konst;
+    int64_t *koff;                    /* per slot: its offset in kbuf, or -1 */
+    void *kbuf, **kpar;
+    size_t kbytes;
+    uint64_t kver;
     uint64_t srn;   /* its runs so far: stochastic rounding's step (nwc.h nwc_sr_set) */
     int nrep;                         /* data parallel: the replicas its all-reduces span (0: none) */
     void *dp;                         /* their state (dp.c) */
