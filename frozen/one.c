@@ -194,7 +194,7 @@ typedef struct {
 #define X_MAXT 256
 struct nwcx_net {
     const x_model *m;
-    char err[600], dev[200];
+    char err[600], dev[400];
     int gpu;
     /* the weights */
     void *map;                                          /* the file's bytes */

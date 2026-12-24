@@ -269,14 +269,14 @@ static int emit_cpu(sb *k, sb *t, const fprog *f, const iface *I, uint64_t *aren
     if (!src) return -1;
     sp(k, "/* ---- the CPU's kernels ---- */\n#ifndef NWCX_NO_CPU\n"
           "#if defined(__clang__)\n#ifdef X_AVX2\n#pragma clang attribute push(__attribute__((target(\"avx2,fma\"))), apply_to = function)\n#endif\n"
-          "#pragma clang fp reassociate(on) contract(fast)\n"
-          "#elif defined(__GNUC__) && !defined(__mcc__)\n#pragma GCC push_options\n#ifdef X_AVX2\n#pragma GCC target(\"avx2,fma\")\n#endif\n#pragma GCC optimize(\"O3\", \"fast-math\")\n"
+          "#pragma clang fp reassociate(on) contract(fast)\n#pragma clang diagnostic push\n#pragma clang diagnostic ignored \"-Wunused-variable\"\n#pragma clang diagnostic ignored \"-Wunused-function\"\n"
+          "#elif defined(__GNUC__) && !defined(__mcc__)\n#pragma GCC push_options\n#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored \"-Wunused-variable\"\n#pragma GCC diagnostic ignored \"-Wunused-function\"\n#ifdef X_AVX2\n#pragma GCC target(\"avx2,fma\")\n#endif\n#pragma GCC optimize(\"O3\", \"fast-math\")\n"
           "#elif defined(_MSC_VER)\n#pragma float_control(precise, off, push)\n#pragma fp_contract(on)\n#endif\n");
     put(k, src, strlen(src));
     free(src);
     sp(k, "#undef F\n#undef FI\n#undef fabsf\n"
-          "#if defined(__clang__)\n#ifdef X_AVX2\n#pragma clang attribute pop\n#endif\n#pragma clang fp reassociate(off) contract(on)\n"
-          "#elif defined(__GNUC__) && !defined(__mcc__)\n#pragma GCC pop_options\n#elif defined(_MSC_VER)\n#pragma float_control(pop)\n#endif\n#endif\n");
+          "#if defined(__clang__)\n#ifdef X_AVX2\n#pragma clang attribute pop\n#endif\n#pragma clang fp reassociate(off) contract(on)\n#pragma clang diagnostic pop\n"
+          "#elif defined(__GNUC__) && !defined(__mcc__)\n#pragma GCC pop_options\n#pragma GCC diagnostic pop\n#elif defined(_MSC_VER)\n#pragma float_control(pop)\n#endif\n#endif\n");
     sp(t, "#ifndef NWCX_NO_CPU\nstatic const x_slot x_cslot[] = {\n");
     for (int s = 0; s < p->nslot; s++) {
         const jslot *q = &p->slot[s];
