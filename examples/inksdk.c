@@ -12,7 +12,8 @@
        --batch N           tiles a step (default the profile's; run on a studio profile: 16, the faster)
        --prec mixed|16bit  studio's number formats on the GPU (docs/nets.md, "Studio: mixed or 16-bit"): mixed (the default of
                            studio@softloss-20261023) runs all but the first layers and the head in 8 bits; 16bit (the default
-                           of every other checkpoint) for faint marks and final pages
+                           of every other checkpoint) for faint marks and final pages. reader5: 16bit, mixed (its default:
+                           8 bits where they do not show) or fast (docs/nets.md, "reader-v5")
        --tile N            another tile than the profile's (a multiple of 32, of 64 for dino3d and reader5; the ink_9um nets, canonical_2um,
                            hecate@2.4um, gambiarra, dino3d and reader5, which are convolutional), at the same ratio of stride to tile
        --stride N          another stride than the profile's (those nets but the ink_9um ones, and studio: 96 is its crop, one
@@ -343,8 +344,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--save") && i + 1 < argc) save = argv[++i];
         else { fprintf(stderr, "inksdk: unknown option %s\n", argv[i]); return 2; }
     }
-    if (prec && (p->fam != INK_STUDIO || (strcmp(prec, "mixed") && strcmp(prec, "16bit"))))
-        return fprintf(stderr, "inksdk: --prec: mixed or 16bit, the studio profiles only\n"), 2;
+    if (prec && ((p->fam != INK_STUDIO && p->fam != INK_READER5) || (strcmp(prec, "mixed") && strcmp(prec, "16bit") && (p->fam != INK_READER5 || strcmp(prec, "fast")))))
+        return fprintf(stderr, "inksdk: --prec: mixed or 16bit, the studio profiles and reader5 only (reader5: fast too)\n"), 2;
     if ((autodir || offsets) && p->fam != INK_READER5) return fprintf(stderr, "inksdk: --dir auto, --offsets: reader5 only\n"), 2;
     /* (canonical_2um and gambiarra read forward only: their library pipelines fill the reversed map with zeros, which scored as AUC .500) */
     if ((p->fam == INK_CANONICAL || p->fam == INK_GAMBIARRA) && !strcmp(argv[1], "run") && dir & INK_REVERSE) {
@@ -368,6 +369,7 @@ int main(int argc, char **argv)
     const double t0 = ink_now();
     ink_model *m = ink_model_open(p, ckpt, batch);
     if (!m) return 1;
+    if (p->fam == INK_READER5) printf("inksdk: reader5, --prec %s\n", ink_formats(m, prec));
     printf("inksdk: %s (%s), %.1fM parameters, batch %d, %s in %.1f s\n", p->id, ink_family_name(p->fam), (double)ink_model_nparams(m) / 1e6,
            ink_model_batch(m), ckpt ? ckpt : "random weights", ink_now() - t0);
 

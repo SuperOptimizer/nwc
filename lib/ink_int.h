@@ -16,6 +16,7 @@ struct ink_model {
     void *train;         /* the training recipe's state (ink.c's ink_train_adamw) */
     ink_reg reg;         /* its parameters while another model is the current one */
     const char *prec;    /* its steps' NWC_PREC_SET (ink_model_prec) */
+    int s16;             /* its steps' nt_store16 (ink_formats) */
     int outs;            /* maps a tile: 0, 1 the probabilities; 2: ink_forward gives [batch][2][tile][tile], the second the family's own (reader5's offset) */
 };
 

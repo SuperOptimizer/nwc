@@ -410,7 +410,7 @@ int ink_find_direction(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, i
         nt_step_end();
         s[0] += l[0], s[1] += l[1], n++;
     }
-    nt_prec_file(nullptr);
+    nt_prec_file(nullptr), nt_store16(0);
     if (n) score[0] = s[0] / n, score[1] = s[1] / n;
     free(x);
     return n;
