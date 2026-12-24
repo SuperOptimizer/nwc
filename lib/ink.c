@@ -42,6 +42,8 @@ const ink_profile ink_profiles[] = {
     {"gambiarra@paris4-4.8um", INK_GAMBIARRA, "gambiarra/model.safetensors", 4.8, 64, 64, 32, 8, INK_FORWARD, 0, 0},
     /* scrollprize/ink_3d_dino_guided (ckpt_78k_fullsup, its EMA weights) on a surface volume at 2.4 um (lib/ink_dino3d.c) */
     {"dino3d@guided-78k", INK_DINO3D, "dino3d/dino78k-ema.safetensors", 2.4, 128, 256, 128, 1, INK_FORWARD, 0, 0},
+    /* DomRusso2/reader-v5, for surface volumes at 8 to 9.6 um (lib/ink_reader5.c) */
+    {"reader5@v5", INK_READER5, "reader-v5/reader-v5.pt", 8.64, 21, 384, 192, 2, INK_BOTH, 0, 0},
 };
 const int ink_nprofiles = (int)(sizeof ink_profiles / sizeof ink_profiles[0]);
 
@@ -51,11 +53,11 @@ const ink_profile *ink_profile_find(const char *id)
         if (!strcmp(ink_profiles[i].id, id)) return &ink_profiles[i];
     return nullptr;
 }
-static const char *FAMN[INK_NFAM] = {"timesformer", "v8in", "canonical2um", "hecate", "ink9um", "studio", "gambiarra", "dino3d"};
+static const char *FAMN[INK_NFAM] = {"timesformer", "v8in", "canonical2um", "hecate", "ink9um", "studio", "gambiarra", "dino3d", "reader5"};
 const char *ink_family_name(ink_family f) { return f >= 0 && f < INK_NFAM ? FAMN[f] : "?"; }
 static const ink_ops *OPS[INK_NFAM] = {[INK_TIMESFORMER] = &ink_timesformer_ops, [INK_V8IN] = &ink_v8in_ops, [INK_INK9UM] = &ink_ink9um_ops,
                                         [INK_STUDIO] = &ink_studio_ops, [INK_CANONICAL] = &ink_canonical_ops, [INK_HECATE] = &ink_hecate_ops,
-                                        [INK_GAMBIARRA] = &ink_gambiarra_ops, [INK_DINO3D] = &ink_dino3d_ops};
+                                        [INK_GAMBIARRA] = &ink_gambiarra_ops, [INK_DINO3D] = &ink_dino3d_ops, [INK_READER5] = &ink_reader5_ops};
 
 /* ---- parameter registry: the current model's ---- */
 static ink_reg G;
@@ -66,7 +68,7 @@ static ink_model *CURM;   /* whose G is */
 #define NPAR G.npar
 
 /* m's parameters and formats are the ones its steps are built with: before anything that builds one (several models may be open) */
-static void use(ink_model *m)
+void ink_use(ink_model *m)
 {
     if (CURM != m) {
         if (CURM) CURM->reg = G;
@@ -224,7 +226,7 @@ static int ends(const char *s, const char *t)
 }
 void ink_model_synth(ink_model *m)
 {
-    use(m);
+    ink_use(m);
     for (int k = 0; k < NREG; k++) {
         const char *nm = REG[k].name;
         if (ends(nm, ".inv_freqs") || ends(nm, ".scales")) continue;   /* architecture constants */
@@ -263,7 +265,7 @@ ink_model *ink_model_open(const ink_profile *p, const char *ckpt, int batch)
     ink_model *m = calloc(1, sizeof *m);
     m->p = p, m->batch = batch > 0 ? batch : p->batch;
     if (o->open && o->open(m, ckpt) < 0) return free(m), nullptr;
-    use(m);
+    ink_use(m);
     /* the parameters: one build of the net (nothing runs: no outputs) */
     nt_step_begin();
     o->forward(m, nt_full(NT_F32, 5, (int64_t[]){m->batch, 1, p->depth, p->tile, p->tile}, 0));
@@ -288,7 +290,7 @@ static void dice_trainer_free(ink_model *m);
 void ink_model_free(ink_model *m)
 {
     if (!m) return;
-    use(m);
+    ink_use(m);
     dice_trainer_free(m);
     nt_free_all();
     ink_reg_reset(), CURM = nullptr;
@@ -296,7 +298,7 @@ void ink_model_free(ink_model *m)
 }
 int64_t ink_model_nparams(const ink_model *m) { return m->nparams; }
 int ink_model_batch(const ink_model *m) { return m->batch; }
-nt ink_forward(ink_model *m, nt x) { return use(m), OPS[m->p->fam]->forward(m, x); }
+nt ink_forward(ink_model *m, nt x) { return ink_use(m), OPS[m->p->fam]->forward(m, x); }
 void ink_model_prec(ink_model *m, const char *set) { m->prec = set; }
 
 /* ---- running ---- */
@@ -317,7 +319,7 @@ int ink_float_maps(void) { return FLOATMAPS; }
 void ink_run_tiles(ink_model *m, const float *x, int64_t n, float *y)
 {
     const ink_profile *p = m->p;
-    const int64_t B = m->batch, tv = (int64_t)p->depth * p->tile * p->tile, to = (int64_t)p->tile * p->tile;
+    const int64_t B = m->batch, tv = (int64_t)p->depth * p->tile * p->tile, to = (int64_t)p->tile * p->tile * (m->outs > 1 ? m->outs : 1);
     float *xb = nullptr, *yb = nullptr;
     for (int64_t i = 0; i < n; i += B) {
         const int64_t k = n - i < B ? n - i : B;
@@ -397,7 +399,7 @@ static void *pipe_blend(void *v)
 }
 static float *sum_num, *sum_den;
 void ink_set_sums(float *num, float *den) { sum_num = num, sum_den = den; }
-int ink_has_sums(const ink_profile *p) { return p->fam == INK_CANONICAL || p->fam == INK_HECATE || p->fam == INK_INK9UM || p->fam == INK_DINO3D; }
+int ink_has_sums(const ink_profile *p) { return p->fam == INK_CANONICAL || p->fam == INK_HECATE || p->fam == INK_INK9UM || p->fam == INK_DINO3D || p->fam == INK_READER5; }
 void ink_add_sums(const float *num, const float *den, int64_t n)
 {
     if (!sum_num) return;
@@ -410,7 +412,7 @@ void ink_run_piped(ink_model *m, int64_t n, void (*prep)(void *, int64_t, float 
     const char *es = getenv("INK_SYNC");
     const int sync = es && *es && strcmp(es, "0");
     const int64_t B = m->batch;
-    pipe_run r = {.n = n, .nb = (n + B - 1) / B, .B = B, .tv = (int64_t)p->depth * p->tile * p->tile, .to = (int64_t)p->tile * p->tile,
+    pipe_run r = {.n = n, .nb = (n + B - 1) / B, .B = B, .tv = (int64_t)p->depth * p->tile * p->tile, .to = (int64_t)p->tile * p->tile * (m->outs > 1 ? m->outs : 1),
                   .prep = prep, .blend = blend, .arg = arg};
     pthread_mutex_init(&r.mu, nullptr), pthread_cond_init(&r.cv, nullptr);
     for (int s = 0; s < PIPE_SLOTS; s++) {
@@ -460,7 +462,7 @@ int ink_grid(int64_t len, int tile, int stride, int64_t *pos)
 int64_t ink_infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid)
 {
     ink_stats_reset();
-    use(m);
+    ink_use(m);
     const double t0 = ink_now();
     const int64_t r = OPS[m->p->fam]->infer(m, vol, D, H, W, dir, fwd, rev, valid);
     nt_prec_file(nullptr);
@@ -576,7 +578,7 @@ double ink_train_step(ink_model *m, const float *x, const float *y, const float 
 {
     const ink_ops *o = OPS[m->p->fam];
     if (!o->train) { fprintf(stderr, "ink: no training recipe for the %s family\n", ink_family_name(m->p->fam)); return NAN; }
-    use(m);
+    ink_use(m);
     const double l = o->train(m, x, y, mask, lr);
     nt_prec_file(nullptr);
     return l;

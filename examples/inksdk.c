@@ -6,13 +6,15 @@
        --ckpt PATH         a checkpoint instead (none: random weights)
        --vol FILE D H W    the surface volume, raw uint8 [D][H][W] at the profile's scale
        --zarr PATH --box Z0 Y0 X0 D H W   or a box of a zarr array (local, uint8)
-       --dir f|r|b         directions (default the profile's; canonical_2um and gambiarra: f only)
+       --dir f|r|b|auto    directions (default the profile's; canonical_2um and gambiarra: f only); auto (reader5): the one its
+                           autofocus nets take for the right one, both when they are not sure
+       --offsets           reader5: with --out, also the focus offsets (forward_offset.f32 / reverse_offset.f32), in layers
        --batch N           tiles a step (default the profile's; run on a studio profile: 16, the faster)
        --prec mixed|16bit  studio's number formats on the GPU (docs/nets.md, "Studio: mixed or 16-bit"): mixed (the default of
                            studio@softloss-20261023) runs all but the first layers and the head in 8 bits; 16bit (the default
                            of every other checkpoint) for faint marks and final pages
-       --tile N            another tile than the profile's (a multiple of 32, of 64 for dino3d; the ink_9um nets, canonical_2um,
-                           hecate@2.4um, gambiarra and dino3d, which are convolutional), at the same ratio of stride to tile
+       --tile N            another tile than the profile's (a multiple of 32, of 64 for dino3d and reader5; the ink_9um nets, canonical_2um,
+                           hecate@2.4um, gambiarra, dino3d and reader5, which are convolutional), at the same ratio of stride to tile
        --stride N          another stride than the profile's (those nets but the ink_9um ones, and studio: 96 is its crop, one
                            window a pixel); fewer windows a pixel, the same blend
        --shift N           the volume from its row N and column N on: the same surface under another window grid (how far a map
@@ -288,12 +290,12 @@ int main(int argc, char **argv)
     const ink_profile *p = ink_profile_find(argv[2]);
     if (!p) { fprintf(stderr, "inksdk: unknown profile %s (inksdk list)\n", argv[2]); return 2; }
     ink_profile pt = *p;   /* --tile N, --stride N */
-    const int r3d = p->fam == INK_CANONICAL || p->fam == INK_HECATE || p->fam == INK_GAMBIARRA || p->fam == INK_DINO3D;
+    const int r3d = p->fam == INK_CANONICAL || p->fam == INK_HECATE || p->fam == INK_GAMBIARRA || p->fam == INK_DINO3D || p->fam == INK_READER5;
     for (int i = 3; i + 1 < argc; i++)
         if (!strcmp(argv[i], "--tile")) {
             pt.tile = atoi(argv[i + 1]), pt.stride = (int)((int64_t)p->stride * pt.tile / p->tile);
-            if ((p->fam != INK_INK9UM && !r3d) || pt.tile < 64 || pt.tile % (p->fam == INK_DINO3D ? 64 : 32))
-                return fprintf(stderr, "inksdk: --tile: a multiple of 32 (dino3d: 64), the ink_9um, 2.4 um and gambiarra nets only\n"), 2;
+            if ((p->fam != INK_INK9UM && !r3d) || pt.tile < 64 || pt.tile % (p->fam == INK_DINO3D || p->fam == INK_READER5 ? 64 : 32))
+                return fprintf(stderr, "inksdk: --tile: a multiple of 32 (dino3d, reader5: 64), the ink_9um, 2.4 um, gambiarra and reader5 nets only\n"), 2;
         }
     for (int i = 3; i + 1 < argc; i++)
         if (!strcmp(argv[i], "--stride")) {
@@ -304,7 +306,7 @@ int main(int argc, char **argv)
     p = &pt;
     const char *models = nullptr, *ckpt = nullptr, *volf = nullptr, *zarr = nullptr, *out = nullptr, *ref = nullptr, *tiles = nullptr;
     int64_t D = 0, H = 0, W = 0, box[6] = {0};
-    int dir = p->direction, batch = 0, bench = 0, steps = 100, warmup = -1, tta = 1, mirror = 0;
+    int dir = p->direction, batch = 0, bench = 0, steps = 100, warmup = -1, tta = 1, mirror = 0, autodir = 0, offsets = 0;
     int64_t crop = 0, cstride = 0, shift = 0;
     const char *labf = nullptr, *maskf = nullptr, *save = nullptr, *prec = nullptr;
     double lr = 0;
@@ -317,6 +319,7 @@ int main(int argc, char **argv)
             for (int k = 0; k < 6; k++) box[k] = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--dir") && i + 1 < argc) {
             const char c = argv[++i][0];
+            autodir = c == 'a';
             dir = c == 'f' ? INK_FORWARD : c == 'r' ? INK_REVERSE : INK_BOTH;
         } else if ((!strcmp(argv[i], "--tile") || !strcmp(argv[i], "--stride")) && i + 1 < argc) i++;
         else if (!strcmp(argv[i], "--shift") && i + 1 < argc) shift = atoll(argv[++i]);
@@ -326,6 +329,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--ref") && i + 1 < argc) ref = argv[++i];
         else if (!strcmp(argv[i], "--tiles") && i + 1 < argc) tiles = argv[++i];
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--offsets")) offsets = 1;
         else if (!strcmp(argv[i], "--float")) ink_set_float_maps(1);
         else if (!strcmp(argv[i], "--tta") && i + 1 < argc) tta = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--crop") && i + 1 < argc) crop = atoll(argv[++i]);
@@ -341,6 +345,7 @@ int main(int argc, char **argv)
     }
     if (prec && (p->fam != INK_STUDIO || (strcmp(prec, "mixed") && strcmp(prec, "16bit"))))
         return fprintf(stderr, "inksdk: --prec: mixed or 16bit, the studio profiles only\n"), 2;
+    if ((autodir || offsets) && p->fam != INK_READER5) return fprintf(stderr, "inksdk: --dir auto, --offsets: reader5 only\n"), 2;
     /* (canonical_2um and gambiarra read forward only: their library pipelines fill the reversed map with zeros, which scored as AUC .500) */
     if ((p->fam == INK_CANONICAL || p->fam == INK_GAMBIARRA) && !strcmp(argv[1], "run") && dir & INK_REVERSE) {
         const char *how = "for the other direction stack the layers the other way round and run --dir f";
@@ -462,6 +467,17 @@ int main(int argc, char **argv)
         return n > 0 ? 0 : 1;
     }
     if (tta != 1 && tta != 2 && tta != 4 && tta != 8) { fprintf(stderr, "inksdk: --tta 1, 2, 4 or 8\n"); return 2; }
+    if (autodir) {
+        double sc[2];
+        ink_find_direction(m, vol, D, H, W, sc);
+        dir = fabs(sc[0] - sc[1]) < 0.12 ? INK_BOTH : sc[1] > sc[0] ? INK_REVERSE : INK_FORWARD;
+        printf("inksdk: layer order: forward %.2f, reverse %.2f: %s\n", sc[0], sc[1], dir == INK_BOTH ? "not sure, both" : dir == INK_FORWARD ? "forward" : "reverse");
+    }
+    float *off[2] = {nullptr, nullptr};
+    if (offsets && tta == 1) {
+        for (int d = 0; d < 2; d++) off[d] = calloc((size_t)(H * W), sizeof(float));
+        ink_set_offsets(off[0], off[1]);
+    }
     const double tt0 = ink_now();
     int64_t n = infer_tta(m, vol, D, H, W, dir, fwd, rev, valid, tta);
     if (n < 0) return 1;
@@ -485,6 +501,8 @@ int main(int argc, char **argv)
         if (dir & 2) writef(out, "reverse.f32", rev, sizeof(float) * (size_t)(H * W));
         if (dir == INK_BOTH) writef(out, "mean.f32", mean, sizeof(float) * (size_t)(H * W));
         writef(out, "valid.u8", valid, (size_t)(H * W));
+        for (int d = 0; d < 2; d++)
+            if (off[d] && dir & 1 << d) writef(out, d ? "reverse_offset.f32" : "forward_offset.f32", off[d], sizeof(float) * (size_t)(H * W));
     }
     if (ref)
         for (int d = 1; d <= 2; d++) {

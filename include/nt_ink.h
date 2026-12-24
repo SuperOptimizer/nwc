@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-typedef enum { INK_TIMESFORMER, INK_V8IN, INK_CANONICAL, INK_HECATE, INK_INK9UM, INK_STUDIO, INK_GAMBIARRA, INK_DINO3D, INK_NFAM } ink_family;
+typedef enum { INK_TIMESFORMER, INK_V8IN, INK_CANONICAL, INK_HECATE, INK_INK9UM, INK_STUDIO, INK_GAMBIARRA, INK_DINO3D, INK_READER5, INK_NFAM } ink_family;
 enum { INK_FORWARD = 1, INK_REVERSE = 2, INK_BOTH = 3 };
 
 typedef struct {
@@ -61,10 +61,18 @@ int64_t ink_infer(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t
 
 /* the forward map's sums, for a volume too large for one call: num / den [H][W] (null: off), to which ink_infer adds each window's
    weight times probability, and weight. A strip one window high is one row of the whole volume's windows, so the strips' sums,
-   added where they overlap, divide to the whole volume's map (examples/inksurf.c). Families: canonical, hecate, ink9um, dino3d
+   added where they overlap, divide to the whole volume's map (examples/inksurf.c). Families: canonical, hecate, ink9um, dino3d, reader5
    (ink_has_sums); H and W at least a window. */
 void ink_set_sums(float *num, float *den);
 int ink_has_sums(const ink_profile *);
+
+/* reader5: beside the maps, ink_infer's focus offsets: how far, in layers of the order read, the sheet lies past the middle layer;
+   fwd / rev [H][W], either may be null (both null: off) */
+void ink_set_offsets(float *fwd, float *rev);
+/* reader5: which way round its layers are, judged on up to 9 tiles across the volume: score[0] as stored, score[1] reversed (.5
+   each where no tile holds enough papyrus); the higher is the side to read, a gap under .12 undecided (its author's limit).
+   Returns the tiles read, -1 for other families */
+int ink_find_direction(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, double score[2]);
 
 /* timing of the last ink_infer: seconds in the steps, on the host around them; tiles, steps */
 typedef struct { double step_s, host_s; int64_t tiles, steps; } ink_stats;
