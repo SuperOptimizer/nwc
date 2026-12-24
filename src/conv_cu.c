@@ -3926,7 +3926,9 @@ static int wq_fast(const jprog *p, const kern *k, int x)
 }
 /* the prep's operand x as an expression (a norm's apply and its activation, or their backward, fused) over stored loads, each of
    one block of 32 channels at the operand's own position, as wq_fast's: their nodes into lds, the number; 0: not so. Every
-   other load may depend on the channel and n only (a scale, a shift, a statistic). NWC_WGQ_VEC=0 or 1: not (1: bare loads only) */
+   other load may depend on the channel and n only (a scale, a shift, a statistic). All of them are loaded whether their value is
+   used or not, so none may stand under a select (a concat's arms, c < C1 ? a[c] : b[c - C1]: mega2_v32cat read past b, CUDA
+   719); without one the scalar staging reads the same elements. NWC_WGQ_VEC=0 or 1: not (1: bare loads only) */
 static int wq_vexpr(const jprog *p, const kern *k, int x, int *lds)
 {
     const char *e = getenv("NWC_WGQ_VEC");
@@ -3942,7 +3944,7 @@ static int wq_vexpr(const jprog *p, const kern *k, int x, int *lds)
         if (i < 0 || u[i]) continue;
         u[i] = 1;
         const xn *n = &xp->x[i];
-        if (n->k == X_RAND) bad = 1;
+        if (n->k == X_RAND || n->k == X_SEL) bad = 1;
         if (n->k == X_LOAD) {
             const jslot *q = &p->slot[n->a];
             const int dt = (int)q->dt;
@@ -3961,14 +3963,50 @@ static int wq_vexpr(const jprog *p, const kern *k, int x, int *lds)
             else lds[nl++] = i;
             continue;   /* (its index is loaded at the block's first channel) */
         }
-        if (n->k == X_UN || n->k == X_CAST || n->k == X_QUANT || n->k == X_BIN || n->k == X_SEL) st[top++] = n->a;
-        if (n->k == X_BIN || n->k == X_SEL) st[top++] = n->b;
-        if (n->k == X_SEL) st[top++] = n->c;
+        if (n->k == X_UN || n->k == X_CAST || n->k == X_QUANT || n->k == X_BIN) st[top++] = n->a;
+        if (n->k == X_BIN) st[top++] = n->b;
     }
     free(st), free(u);
     return bad ? 0 : nl;
 }
 _Atomic int nwc_wgq_vexpr_n;   /* (operands staged so: the tests ask) */
+/* the f32 loads of wq_vexpr's expression that depend on the channel (and n) only: their nodes into cs, their index's distance from
+   the block's first channel's into dl; those whose distances are the same in every block and row n. (The index is written with
+   launch parameters, clift: the compiler does not see that a group's channels read one statistic.) */
+enum { WGV_CMAX = 16 };
+static int wq_cloads(const jprog *p, const kern *k, int x, int *cs, int64_t (*dl)[32])
+{
+    const xpool *xp = &k->p;
+    const int vn = x ? 0 : 5;
+    int nc = 0, top = 0, *st = malloc(sizeof *st * (size_t)(3 * xp->n + 1));
+    char *u = calloc((size_t)xp->n + 1, 1);
+    st[top++] = x ? k->ga : k->gbx;
+    while (top) {
+        const int i = st[--top];
+        if (i < 0 || u[i]) continue;
+        u[i] = 1;
+        const xn *n = &xp->x[i];
+        if (n->k == X_LOAD) {
+            if (p->slot[n->a].cl || (int)p->slot[n->a].dt != NT_F32 || nc == WGV_CMAX) continue;
+            int ok = 1;
+            for (int t = 0; t < 6 && ok; t++)   /* (n 0, 1; blocks 0, 1, 2) */
+                for (int ch = 0; ch < 32; ch++) {
+                    int64_t v[2 * NT_MAXDIM + 12] = {0}, v0[2 * NT_MAXDIM + 12] = {0};
+                    v[vn] = v0[vn] = t / 3, v[vn + 1] = t % 3 * 32 + ch, v0[vn + 1] = t % 3 * 32;
+                    const int64_t d = nwc_ieval(xp, n->b, v) - nwc_ieval(xp, n->b, v0);
+                    if (!t) dl[nc][ch] = d;
+                    else ok &= d == dl[nc][ch];
+                }
+            if (ok) cs[nc++] = i;
+            continue;
+        }
+        if (n->k == X_UN || n->k == X_CAST || n->k == X_QUANT || n->k == X_BIN || n->k == X_SEL) st[top++] = n->a;
+        if (n->k == X_BIN || n->k == X_SEL) st[top++] = n->b;
+        if (n->k == X_SEL) st[top++] = n->c;
+    }
+    free(st), free(u);
+    return nc;
+}
 /* the wgq prep k's x read by its CONV itself (kern wxd: wgq_xraw, wgq_xq): an e4m3 weight gradient whose x is a stored e4m3 slot
    read plainly (wq_fast), Ci a multiple of 32, the rings and the raw rows within shared memory. The x views' bytes (3 per value
    written by the prep, read again by the CONV) become one read of the stored slot; the same rounding. Off unless NWC_WGQ_XD=1: on
@@ -3998,7 +4036,10 @@ static void wq_vload(sbuf *b, const jprog *p, const kern *k, int x, const char *
                     k->dc[7] - 1, W, W - 1);   /* (clamped as the scalar staging's: its load is under ok) */
     else sb(b, "%*s    const int64_t v5 = n, v6 = j * 32, v7 = z, v8 = y, v9 = xx < %lld ? xx : %lld;\n", ind, "", W, W - 1);
     if (ve) {   /* (a position's 32 channels in one thread: each stored load a vector and its scale, then the expression by channel) */
-        char tok[WGV_MAX][96], rep[WGV_MAX][96];
+        char tok[WGV_MAX + WGV_CMAX][96], rep[WGV_MAX + WGV_CMAX][96];
+        int cs[WGV_CMAX];
+        int64_t dl[WGV_CMAX][32];
+        const int nc = wq_cloads(p, k, x, cs, dl);
         nwc_wgq_vexpr_n++;
         sb(b, "%*s    float *const d = fs + (%d + %s) * 33;\n%*s    if (ok) {\n", ind, "", s0, i, ind, "");
         for (int l = 0; l < ve; l++) {
@@ -4015,17 +4056,47 @@ static void wq_vload(sbuf *b, const jprog *p, const kern *k, int x, const char *
                    dt == ST_BF16 ? "* 2" : dt == ST_MX8 ? "* 1" : ">> 1", 16 * u);
             if (dt != ST_BF16) sb(b, "%*s        const float sc%d = nwc_mx_scale(b%d[%lldll + (base%d >> 5)]);\n", ind, "", l, n->a, (long long)nwc_slot_so(q), l);
         }
-        for (int c = 0; c < 32; c++) {
-            for (int l = 0; l < ve; l++) {
-                const int dt = (int)p->slot[k->p.x[lds[l]].a].dt;
-                if (dt == ST_BF16) snprintf(rep[l], sizeof rep[l], "__uint_as_float(w%d_%d.%c %s)", l, c / 8, "xyzw"[c % 8 / 2], c % 2 ? "& 0xffff0000u" : "<< 16");
-                else if (dt == ST_MX8) snprintf(rep[l], sizeof rep[l], "(nwc_dec_e4m3(w%d_%d.%c >> %d & 255u) * sc%d)", l, c / 16, "xyzw"[c % 16 / 4], 8 * (c % 4), l);
-                else snprintf(rep[l], sizeof rep[l], "(nwc_e2m1_dec(w%d_0.%c >> %d & 15u) * sc%d)", l, "xyzw"[c / 8], 4 * (c % 8), l);
+        for (int l = 0; l < nc; l++) {
+            const xn *n = &k->p.x[cs[l]];
+            char in[16];
+            nwc_cu_load_text(tok[ve + l], sizeof tok[0], p, n->a, n->b);
+            snprintf(in, sizeof in, "ci%d", l);
+            sb(b, "%*s        int64_t %s;\n", ind, "", in);
+            value(b, k, n->b, in, ind + 8);
+        }
+        /* (CH channels at a time: their parameters, each value once, then the expressions, then the stores - a store may alias the
+           loads, so one between two of them orders both. All 32 at once took 126 registers and a frame) */
+        const char *che = getenv("NWC_WGQ_CH");
+        const int CH = che && atoi(che) > 0 && 32 % atoi(che) == 0 ? atoi(che) : 8;
+        for (int g = 0; g < 32; g += CH) {
+            sb(b, "%*s        {\n%*s        float ", ind, "", ind, "");
+            for (int c = g; c < g + CH; c++) sb(b, "%sr%d", c > g ? ", " : "", c);
+            sb(b, ";\n");
+            for (int l = 0; l < nc; l++)
+                for (int c = g; c < g + CH; c++) {
+                    int c0 = g;
+                    while (dl[l][c0] != dl[l][c]) c0++;
+                    if (c0 == c) sb(b, "%*s        const float cv%d_%d = b%d[ci%d + %lld];\n", ind, "", l, c, k->p.x[cs[l]].a, l, (long long)dl[l][c]);
+                }
+            for (int c = g; c < g + CH; c++) {
+                for (int l = 0; l < nc; l++) {
+                    int c0 = g;
+                    while (dl[l][c0] != dl[l][c]) c0++;
+                    snprintf(rep[ve + l], sizeof rep[0], "cv%d_%d", l, c0);
+                }
+                for (int l = 0; l < ve; l++) {
+                    const int dt = (int)p->slot[k->p.x[lds[l]].a].dt;
+                    if (dt == ST_BF16) snprintf(rep[l], sizeof rep[l], "__uint_as_float(w%d_%d.%c %s)", l, c / 8, "xyzw"[c % 8 / 2], c % 2 ? "& 0xffff0000u" : "<< 16");
+                    else if (dt == ST_MX8) snprintf(rep[l], sizeof rep[l], "(nwc_dec_e4m3(w%d_%d.%c >> %d & 255u) * sc%d)", l, c / 16, "xyzw"[c % 16 / 4], 8 * (c % 4), l);
+                    else snprintf(rep[l], sizeof rep[l], "(nwc_e2m1_dec(w%d_0.%c >> %d & 15u) * sc%d)", l, "xyzw"[c / 8], 4 * (c % 8), l);
+                }
+                sb(b, "%*s        {\n%*s            const int64_t v%d = j * 32 + %d;\n", ind, "", ind, "", x ? 1 : 6, c);
+                char dst[16];
+                snprintf(dst, sizeof dst, "r%d", c);
+                value_sub_fast(b, k, r, dst, ind + 12, ve + nc, tok, rep);
+                sb(b, "%*s        }\n", ind, "");
             }
-            sb(b, "%*s        {\n%*s            const int64_t v%d = j * 32 + %d;\n", ind, "", ind, "", x ? 1 : 6, c);
-            char dst[16];
-            snprintf(dst, sizeof dst, "d[%d]", c);
-            value_sub_fast(b, k, r, dst, ind + 12, ve, tok, rep);
+            for (int c = g; c < g + CH; c++) sb(b, "%*s        d[%d] = r%d;\n", ind, "", c, c);
             sb(b, "%*s        }\n", ind, "");
         }
         sb(b, "%*s    } else\n%*s        for (int c = 0; c < 32; c++) d[c] = 0.f;\n%*s}\n", ind, "", ind, "", ind, "");
