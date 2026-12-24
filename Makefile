@@ -73,7 +73,7 @@ $(B)/lib/sfc.o $(B)/lib/wds.o $(B)/lib/wds_item.o: CFLAGS += -fno-finite-math-on
 $(B)/lib/sfc.o: CFLAGS += -Wno-error -w   # third_party/sfc, vendored unmodified
 $(B)/lib/vcd3d/%.o: CFLAGS += -fno-finite-math-only -Wno-error -w -Ithird_party/vc_delta3d/include -Ithird_party/vc_delta3d/src   # third_party/vc_delta3d, vendored unmodified
 $(B)/lib/data_test.o: lib/testdata/vcd3d_l4_21_3_10.bin lib/testdata/vcd3d_l4_21_12_6.bin lib/testdata/vcd3d_l4_21_12_7.bin
-$(B)/src/freeze_files.o: frozen/rt.h frozen/rt.c frozen/main.c src/pool.c lib/data.c include/nt.h include/nt_data.h third_party/volcomp/volcomp.h
+$(B)/src/freeze_files.o: frozen/rt.h frozen/rt.c frozen/main.c frozen/one.c src/pool.c lib/data.c include/nt.h include/nt_data.h third_party/volcomp/volcomp.h
 examples: $(EXAMPLES)
 check: $(B)/nwc$(X)
 	$(B)/nwc$(X) test

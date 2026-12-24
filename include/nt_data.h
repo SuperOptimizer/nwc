@@ -136,6 +136,28 @@ typedef struct {
 void nt_freeze_begin(void);
 int nt_freeze_write(const char *dir, const nt_freeze_opts *);   /* 0, or -1 (message on stderr) */
 
+/* ---- one C file (src/export.c) ----
+ * nt_export_c(path, &opts) writes an inference step as one C11 file that gcc, clang, MSVC or mcc compiles (cc -O2 net.c -lm -ldl
+ * -lpthread) and that needs nothing of nwc, mcc or CUDA's toolkit: a small C interface (its head describes it), a main, the CPU's
+ * kernels as C and the GPU's as machine code of our own assembler, NVIDIA's driver library found at run time. opts.step runs one
+ * step (nt_step_begin .. nt_step_end, its inputs and outputs named with nt_name); it is called once for each target. Without
+ * opts.step: the step run since nt_freeze_begin, on the backend it ran on. The weights go to a safetensors file beside it.
+ * Inputs
+ * without a name (the tables the library makes) are fixed in the file as they were in the recorded step. Refused, with the reason on stderr: steps that assign to parameters (training), stochastic rounding, several shapes, nt_read. */
+enum { NT_EXPORT_CPU = 1, NT_EXPORT_GPU = 2 };
+typedef struct {
+    const char *name;            /* begins the interface's names: "net" gives net_open, net_run .. (null: net) */
+    void (*step)(void *ctx);
+    void *ctx;
+    int targets;                 /* with step: NT_EXPORT_*; 0: both on the GPU backend, else the CPU */
+    int embed;                   /* the weights in the C file (base 85: 1.25 bytes a byte), not beside it */
+    const char *weights;         /* the safetensors file to write (null: path with .safetensors for .c) */
+    int ptx;                     /* the GPU's kernels as PTX too, which the driver compiles */
+    const char *const *fixed;    /* names, null at the end: inputs whose data in the recorded step is put in the file */
+    const char *about, *license; /* lines for the file's head: what the net is; its weights' licence */
+} nt_export_opts;
+int nt_export_c(const char *path, const nt_export_opts *);   /* 0, or -1 (message on stderr) */
+
 #ifdef __cplusplus
 }
 #endif
