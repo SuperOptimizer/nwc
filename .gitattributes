@@ -1,0 +1,3 @@
+# LF in every checkout, Windows' too (core.autocrlf): the scripts do not parse with carriage returns in every sh, and frozen/ and
+# src/mxq.inc are embedded byte for byte
+* text=auto eol=lf
