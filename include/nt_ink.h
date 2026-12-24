@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-typedef enum { INK_TIMESFORMER, INK_V8IN, INK_CANONICAL, INK_HECATE, INK_INK9UM, INK_STUDIO, INK_GAMBIARRA, INK_NFAM } ink_family;
+typedef enum { INK_TIMESFORMER, INK_V8IN, INK_CANONICAL, INK_HECATE, INK_INK9UM, INK_STUDIO, INK_GAMBIARRA, INK_DINO3D, INK_NFAM } ink_family;
 enum { INK_FORWARD = 1, INK_REVERSE = 2, INK_BOTH = 3 };
 
 typedef struct {
@@ -58,6 +58,13 @@ double ink_now(void);   /* seconds, monotonic */
 /* the SDK pipeline over a surface volume: dir INK_FORWARD / INK_REVERSE / INK_BOTH; fwd / rev [H][W] (either may be null);
    valid [H][W] (or null): where the SDK marks the map valid. Returns the tiles run, -1 on error. */
 int64_t ink_infer(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid);
+
+/* the forward map's sums, for a volume too large for one call: num / den [H][W] (null: off), to which ink_infer adds each window's
+   weight times probability, and weight. A strip one window high is one row of the whole volume's windows, so the strips' sums,
+   added where they overlap, divide to the whole volume's map (examples/inksurf.c). Families: canonical, hecate, ink9um, dino3d
+   (ink_has_sums); H and W at least a window. */
+void ink_set_sums(float *num, float *den);
+int ink_has_sums(const ink_profile *);
 
 /* timing of the last ink_infer: seconds in the steps, on the host around them; tiles, steps */
 typedef struct { double step_s, host_s; int64_t tiles, steps; } ink_stats;

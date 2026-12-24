@@ -39,7 +39,7 @@ int64_t ink_train_steps(const ink_model *m);   /* ink_train_adamw steps so far (
 extern int ink_training;
 int ink_prepare_clip(const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, int64_t z0, int nd,
                      int T, float scale, float *out);
-extern const ink_ops ink_timesformer_ops, ink_v8in_ops, ink_ink9um_ops, ink_studio_ops, ink_canonical_ops, ink_hecate_ops, ink_gambiarra_ops;
+extern const ink_ops ink_timesformer_ops, ink_v8in_ops, ink_ink9um_ops, ink_studio_ops, ink_canonical_ops, ink_hecate_ops, ink_gambiarra_ops, ink_dino3d_ops;
 /* Studio's soft-loss training loss on a batch x [B][1][16][128][128], labels [B][128][128] (0 unknown, 1 papyrus, 2 ink) */
 nt ink_studio_loss(ink_model *, nt x, nt labels, double smooth, int dropout, uint64_t seed);
 
@@ -66,6 +66,12 @@ nt ink_cat2(nt a, nt b, int axis);
 nt ink_rs(nt x, int rank, ...);                                                /* reshape, dims as int64_t varargs */
 
 /* host helpers of the SDK pipelines */
+/* tiles 0 .. n - 1 through the net, the host's work beside it: prep(arg, i, x) writes tile i's input [depth][tile][tile] (on
+   several threads at once), blend(arg, i, y) takes its map [tile][tile] (one tile at a time, in the order of i, so the sums are
+   the one-thread loop's to the bit). The steps are launched one behind the other (nt_step_end_async). INK_SYNC=1: one at a time */
+void ink_add_sums(const float *num, const float *den, int64_t n);   /* (ink_set_sums) */
+void ink_run_piped(ink_model *, int64_t n, void (*prep)(void *arg, int64_t i, float *x), void (*blend)(void *arg, int64_t i, const float *y),
+                   void *arg);
 int ink_grid(int64_t len, int tile, int stride, int64_t *pos);   /* the SDK's grid(): range(0, len - tile + 1, stride) + len - tile */
 void ink_stats_reset(void);
 void ink_stats_add(double step_s, int64_t tiles);

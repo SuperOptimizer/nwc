@@ -2,16 +2,21 @@
 "unet", as ufsm's tests/gambiarra_ref.py rebuilt it with the state-dict names) shrunk to features 4 8 8 8 8 (the test's arch),
 its tensors set by lib/ink.c's ink_model_synth hash, run in f32 on the CPU on two synthetic 64^3 tiles; the tile value is the
 mean over the 9 central layers of the voxel probabilities (lib/ink_gambiarra.c forward). Prints the C array.
+With dino3d: scrollprize/ink_3d_dino_guided's (a stem, seven stages; features 4 8 8 8 8 8 8), two 128^3 tiles, the 17 central
+layers: lib/ink_dino3d_test.c's.
 
-  python scripts/gambiarra_fixture.py
+  python scripts/gambiarra_fixture.py [dino3d]
 """
+import sys
 import math
 import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-FEAT, NBLK = [4, 8, 8, 8, 8], [1, 2, 2, 2, 2]
+DINO = sys.argv[1:] == ["dino3d"]
+FEAT, NBLK = ([4] + 6 * [8], [1, 3, 4, 6, 6, 6, 6]) if DINO else ([4, 8, 8, 8, 8], [1, 2, 2, 2, 2])
+NS, T, BAND, NAME = len(FEAT), 128 if DINO else 64, 8 if DINO else 4, "DINO" if DINO else "GAMB"
 
 
 def synth_array(name, n):
@@ -65,7 +70,10 @@ class Encoder(nn.Module):
     def __init__(self):
         super().__init__()
         st, ci = [], 1
-        for s in range(5):
+        if DINO:
+            self.stem, ci = nn.Module(), FEAT[0]
+            self.stem.convs = nn.Sequential(CNR(1, FEAT[0], 3, 1, True, True))
+        for s in range(NS):
             st.append(Stage(ci, FEAT[s], NBLK[s], 1 if s == 0 else 2))
             ci = FEAT[s]
         self.stages = nn.Sequential(*st)
@@ -80,8 +88,8 @@ class DecStage(nn.Module):
 class Decoder(nn.Module):
     def __init__(self):
         super().__init__()
-        self.transpconvs = nn.ModuleList([nn.ConvTranspose3d(FEAT[-s], FEAT[-(s + 1)], 2, 2) for s in range(1, 5)])
-        self.stages = nn.ModuleList([DecStage(2 * FEAT[-(s + 1)], FEAT[-(s + 1)]) for s in range(1, 5)])
+        self.transpconvs = nn.ModuleList([nn.ConvTranspose3d(FEAT[-s], FEAT[-(s + 1)], 2, 2) for s in range(1, NS)])
+        self.stages = nn.ModuleList([DecStage(2 * FEAT[-(s + 1)], FEAT[-(s + 1)]) for s in range(1, NS)])
 
 
 class Net(nn.Module):
@@ -93,11 +101,13 @@ class Net(nn.Module):
 
     def forward(self, x):
         skips = []
+        if DINO:
+            x = self.shared_encoder.stem.convs(x)
         for s in self.shared_encoder.stages:
             x = s(x)
             skips.append(x)
         x = skips[-1]
-        for i in range(4):
+        for i in range(NS - 1):
             x = torch.cat((self.shared_decoder.transpconvs[i](x), skips[-(i + 2)]), 1)
             x = self.shared_decoder.stages[i].convs(x)
         return self.task_heads["ink"](x)
@@ -119,8 +129,8 @@ def synth_model(model):
 
 
 m = synth_model(Net()).eval()
-x = torch.from_numpy(synth_array("x", 2 * 64 ** 3).astype(np.float32).reshape(2, 1, 64, 64, 64))
+x = torch.from_numpy(synth_array("x", 2 * T ** 3).astype(np.float32).reshape(2, 1, T, T, T))
 with torch.no_grad():
-    y = torch.sigmoid(m(x))[:, 0, 28:37].mean(1).numpy().astype(np.float64).ravel()
+    y = torch.sigmoid(m(x))[:, 0, T // 2 - BAND:T // 2 + BAND + 1].mean(1).numpy().astype(np.float64).ravel()
 idx = [(k * y.size) // 64 + (41 * k) % 61 for k in range(64)]
-print("static const double GAMB_TILES[65] = {" + ", ".join(f"{y[i]:.9g}" for i in idx) + f", {y.mean():.9g}}};")
+print(f"static const double {NAME}_TILES[65] = {{" + ", ".join(f"{y[i]:.9g}" for i in idx) + f", {y.mean():.9g}}};")

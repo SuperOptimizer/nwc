@@ -32,6 +32,8 @@ static nt cbr(nt x, const char *pre, const char *conv, const char *bn, int64_t c
     char a[128], b[128];
     snprintf(a, sizeof a, "%s%s", pre, conv), snprintf(b, sizeof b, "%s%s", pre, bn);
     const int p = k / 2;
+    /* a strided 1^3 conv reads one position in s^3: those first (as one kernel it read its whole input) */
+    if (k == 1 && s > 1) x = nt_max_pool(x, (int[]){1, 1, 1}, (int[]){s, s, s}, (int[]){0, 0, 0}), s = 1;
     nt y = ink_bn(ink_conv(x, a, co, (int[]){k, k, k}, (int[]){s, s, s}, (int[]){p, p, p}, 0), b, 1e-5);
     return relu ? nt_relu(y) : y;
 }
@@ -172,6 +174,50 @@ static nt hecate_forward(ink_model *m, nt x)
 }
 
 /* ---- pipelines ---- */
+typedef struct {
+    const uint8_t *vol, *ok;   /* ok: hecate's CT support [H][W] */
+    int64_t H, W, z0, w;       /* w: the sums' row (the volume's, at least a tile) */
+    int d, T, rev;
+    float div;
+    const int64_t *ty, *tx;
+    const float *win;
+    float *num, *den;
+} job;
+static void prep_tile(void *v, int64_t i, float *xi)
+{
+    const job *j = v;
+    const int T = j->T, d = j->d;
+    float lut[256];
+    for (int u = 0; u < 256; u++) lut[u] = (float)u / j->div;
+    for (int z = 0; z < d; z++) {
+        const uint8_t *pl = j->vol + (j->rev ? j->z0 + d - 1 - z : j->z0 + z) * j->H * j->W;
+        for (int64_t y = 0; y < T; y++)
+            for (int64_t x = 0; x < T; x++) {
+                const int64_t yy = j->ty[i] + y, xx = j->tx[i] + x;
+                xi[(z * T + y) * T + x] = yy < j->H && xx < j->W ? lut[pl[yy * j->W + xx]] : 0.0f;
+            }
+    }
+}
+static void canonical_blend(void *v, int64_t i, const float *prob)
+{
+    const job *j = v;
+    const int T = j->T;
+    for (int y = 0; y < T; y++)
+        for (int x = 0; x < T; x++) {
+            const int64_t o = (j->ty[i] + y) * j->w + j->tx[i] + x;
+            j->num[o] += prob[y * T + x] * j->win[y * T + x], j->den[o] += j->win[y * T + x];
+        }
+}
+static void hecate_blend(void *v, int64_t i, const float *prob)
+{
+    const job *j = v;
+    const int p = j->T;
+    for (int64_t y = 0; y < p && j->ty[i] + y < j->H; y++)
+        for (int64_t x = 0; x < p && j->tx[i] + x < j->W; x++) {
+            const int64_t o = (j->ty[i] + y) * j->W + j->tx[i] + x;
+            j->num[o] += prob[y * p + x] * (float)j->ok[o] * j->win[y * p + x];
+        }
+}
 static int64_t canonical_infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid)
 {
     const int F = m->p->depth, T = m->p->tile, st = m->p->stride;
@@ -197,26 +243,9 @@ static int64_t canonical_infer(ink_model *m, const uint8_t *vol, int64_t D, int6
     float mx = 0;
     for (int i = 0; i < T * T; i++) mx = fmaxf(mx, win[i] = h1[i / T] * h1[i % T]);
     for (int i = 0; i < T * T; i++) win[i] /= mx;
-    const int64_t tv = (int64_t)F * T * T, chunk = 4 * (int64_t)m->batch;
-    float *xin = malloc(sizeof(float) * (size_t)(chunk * tv)), *prob = malloc(sizeof(float) * (size_t)(chunk * T * T));
     float *tot = calloc((size_t)(h * w), sizeof(float)), *nrm = calloc((size_t)(h * w), sizeof(float));
-    for (int64_t i0 = 0; i0 < n; i0 += chunk) {
-        const int64_t k = n - i0 < chunk ? n - i0 : chunk;
-        for (int64_t i = 0; i < k; i++)
-            for (int z = 0; z < F; z++)
-                for (int y = 0; y < T; y++)
-                    for (int x = 0; x < T; x++) {
-                        const int64_t yy = ty[i0 + i] + y, xx = tx[i0 + i] + x;
-                        xin[((i * F + z) * T + y) * T + x] = yy < H && xx < W ? (float)vol[((lo + z) * H + yy) * W + xx] / 255.0f : 0.0f;
-                    }
-        ink_run_tiles(m, xin, k, prob);
-        for (int64_t i = 0; i < k; i++)
-            for (int y = 0; y < T; y++)
-                for (int x = 0; x < T; x++) {
-                    const int64_t o = (ty[i0 + i] + y) * w + tx[i0 + i] + x;
-                    tot[o] += prob[(i * T + y) * T + x] * win[y * T + x], nrm[o] += win[y * T + x];
-                }
-    }
+    ink_run_piped(m, n, prep_tile, canonical_blend, &(job){vol, nullptr, H, W, lo, w, F, T, 0, 255.0f, ty, tx, win, tot, nrm});
+    if (h == H && w == W) ink_add_sums(tot, nrm, H * W);
     for (int64_t y = 0; y < H; y++)
         for (int64_t x = 0; x < W; x++) {
             const int64_t o = y * w + x;
@@ -224,7 +253,7 @@ static int64_t canonical_infer(ink_model *m, const uint8_t *vol, int64_t D, int6
             if (valid) valid[y * W + x] = ok[o];
         }
     if (rev && (dir & INK_REVERSE)) memset(rev, 0, sizeof(float) * (size_t)(H * W));
-    free(ok), free(ys), free(xs), free(ty), free(tx), free(win), free(h1), free(xin), free(prob), free(tot), free(nrm);
+    free(ok), free(ys), free(xs), free(ty), free(tx), free(win), free(h1), free(tot), free(nrm);
     return n;
 }
 
@@ -246,50 +275,31 @@ static int64_t hecate_infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t
     float mx = 0;
     for (int i = 0; i < p * p; i++) mx = fmaxf(mx, win[i] = h1[i / p] * h1[i % p]);
     for (int i = 0; i < p * p; i++) win[i] = fmaxf(win[i] / fmaxf(mx, 1.1920929e-07f), 0.001f);
-    const int64_t tv = (int64_t)d * p * p, chunk = 8 * (int64_t)m->batch, ntile = (int64_t)ny * nx;
-    float *xin = malloc(sizeof(float) * (size_t)(chunk * tv)), *prob = malloc(sizeof(float) * (size_t)(chunk * p * p));
-    uint8_t *sup = malloc((size_t)(chunk * p * p));
-    int64_t *ay = malloc(sizeof(int64_t) * (size_t)chunk), *ax = malloc(sizeof(int64_t) * (size_t)chunk);
+    const int64_t ntile = (int64_t)ny * nx;
+    uint8_t *ok = malloc((size_t)(H * W));
+    int64_t *ay = malloc(sizeof(int64_t) * (size_t)ntile), *ax = malloc(sizeof(int64_t) * (size_t)ntile), run = 0;
     float *num = malloc(sizeof(float) * (size_t)(H * W)), *den = malloc(sizeof(float) * (size_t)(H * W));
-    int64_t run = 0;
     for (int r = 1; r <= 2; r++) {
         float *out = r == 1 ? fwd : rev;
         if (!(dir & r) || !out) continue;
         const int64_t zs = r == 2 ? D - z0 - d : z0;   /* the reverse window, read deepest first */
         memset(num, 0, sizeof(float) * (size_t)(H * W)), memset(den, 0, sizeof(float) * (size_t)(H * W));
+        memset(ok, 0, (size_t)(H * W));
+        for (int64_t z = zs; z < zs + d; z++)
+            for (int64_t i = 0; i < H * W; i++) ok[i] |= vol[z * H * W + i] > 0;
         int64_t k = 0;
-        for (int64_t t = 0; t <= ntile; t++) {
-            if (t < ntile) {
-                const int64_t y0 = ys[t / nx], x0 = xs[t % nx], ph = H - y0 < p ? H - y0 : p, pw = W - x0 < p ? W - x0 : p;
-                for (int64_t y = 0; y < ph; y++)
-                    for (int64_t x = 0; x < pw; x++) den[(y0 + y) * W + x0 + x] += win[y * p + x];
-                float *xi = xin + k * tv;
-                uint8_t *si = sup + k * p * p;
-                int any = 0;
-                memset(si, 0, (size_t)(p * p));
-                for (int z = 0; z < d; z++) {
-                    const int64_t zz = r == 2 ? zs + d - 1 - z : zs + z;
-                    for (int64_t y = 0; y < p; y++)
-                        for (int64_t x = 0; x < p; x++) {
-                            const int u = y < ph && x < pw ? vol[(zz * H + y0 + y) * W + x0 + x] : 0;
-                            xi[(z * p + y) * p + x] = (float)u / (float)c->divisor;
-                            if (u) si[y * p + x] = 1, any = 1;
-                        }
-                }
-                if (!any) continue;
-                ay[k] = y0, ax[k] = x0, k++;
+        for (int64_t t = 0; t < ntile; t++) {
+            const int64_t y0 = ys[t / nx], x0 = xs[t % nx], ph = H - y0 < p ? H - y0 : p, pw = W - x0 < p ? W - x0 : p;
+            int any = 0;
+            for (int64_t y = 0; y < ph; y++) {
+                any |= memchr(ok + (y0 + y) * W + x0, 1, (size_t)pw) != nullptr;
+                for (int64_t x = 0; x < pw; x++) den[(y0 + y) * W + x0 + x] += win[y * p + x];
             }
-            if (k == chunk || (t == ntile && k)) {
-                ink_run_tiles(m, xin, k, prob);
-                for (int64_t i = 0; i < k; i++) {
-                    const int64_t ph = H - ay[i] < p ? H - ay[i] : p, pw = W - ax[i] < p ? W - ax[i] : p;
-                    for (int64_t y = 0; y < ph; y++)
-                        for (int64_t x = 0; x < pw; x++)
-                            num[(ay[i] + y) * W + ax[i] + x] += prob[(i * p + y) * p + x] * (float)sup[(i * p + y) * p + x] * win[y * p + x];
-                }
-                run += k, k = 0;
-            }
+            if (any) ay[k] = y0, ax[k] = x0, k++;   /* (an empty tile is not run: its weight counts) */
         }
+        ink_run_piped(m, k, prep_tile, hecate_blend, &(job){vol, ok, H, W, zs, W, d, p, r == 2, (float)c->divisor, ay, ax, win, num, den});
+        run += k;
+        if (r == 1) ink_add_sums(num, den, H * W);
         const int fl = ink_float_maps();
         for (int64_t i = 0; i < H * W; i++) {   /* uint8 rint(255 clip(sum / weight)), then / 255 */
             const float v = fminf(fmaxf(num[i] / den[i], 0), 1);
@@ -302,7 +312,7 @@ static int64_t hecate_infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t
             for (int64_t z = 0; z < D && !a; z++) a = vol[z * H * W + i] > 0;
             valid[i] = a;
         }
-    free(ys), free(xs), free(win), free(h1), free(xin), free(prob), free(sup), free(ay), free(ax), free(num), free(den);
+    free(ys), free(xs), free(win), free(h1), free(ok), free(ay), free(ax), free(num), free(den);
     return run;
 }
 

@@ -126,6 +126,45 @@ static int64_t reflect(int64_t l, int64_t L)   /* numpy's reflect padding of an 
     if (l < 0) l += p;
     return l < L ? l : p - l;
 }
+typedef struct {
+    const uint8_t *vol;
+    int64_t H, W, z0;
+    int d, hann, nx;
+    const int64_t *ys, *xs, *todo;
+    const float *k96;
+    float *res, *wt;
+} job;
+static void prep_tile(void *v, int64_t i, float *xi)
+{
+    const job *j = v;
+    const int64_t H = j->H, W = j->W, y0 = j->ys[j->todo[i] / j->nx] - OFF, x0 = j->xs[j->todo[i] % j->nx] - OFF;
+    int64_t ry[T], rx[T];
+    for (int pass = 0; pass < 2; pass++) {   /* the window's rows / columns in the image, reflected in the crop */
+        const int64_t o = pass ? x0 : y0, len = pass ? W : H, a = o > 0 ? o : 0, b = o + T < len ? o + T : len;
+        int64_t *r = pass ? rx : ry;
+        for (int t = 0; t < T; t++) r[t] = a + reflect(o + t - a, b - a);
+    }
+    for (int z = 0; z < PL; z++) {
+        const int64_t zz = j->d == 2 ? j->z0 + PL - 1 - z : j->z0 + z;
+        for (int y = 0; y < T; y++)
+            for (int x = 0; x < T; x++) {
+                const int u = j->vol[(zz * H + ry[y]) * W + rx[x]];
+                xi[(z * T + y) * T + x] = (float)(u < 200 ? u : 200) / 255.0f;
+            }
+    }
+}
+static void blend_tile(void *v, int64_t i, const float *prob)
+{
+    const job *j = v;
+    const int64_t y0 = j->ys[j->todo[i] / j->nx], x0 = j->xs[j->todo[i] % j->nx];
+    for (int y = 0; y < K && y0 + y < j->H; y++)
+        for (int x = 0; x < K && x0 + x < j->W; x++) {
+            const int64_t o = (y0 + y) * j->W + x0 + x;
+            const float q = prob[(y + OFF) * T + x + OFF];
+            if (j->hann) j->res[o] += q * j->k96[y * K + x], j->wt[o] += j->k96[y * K + x];
+            else j->res[o] = q;
+        }
+}
 static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid)
 {
     if (D < PL) { fprintf(stderr, "ink: studio needs %d layers\n", PL); return -1; }
@@ -159,54 +198,23 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
         for (int64_t y = y0; y < y0 + K && y < H && !any; y++) any = memchr(ok + y * W + x0, 1, (size_t)(x0 + K < W ? K : W - x0)) != nullptr;
         if (any) todo[nt_++] = i;
     }
-    const int64_t chunk = 4 * (int64_t)m->batch, tv = (int64_t)PL * T * T;
     float k96[K * K];
     for (int i = 0; i < K; i++)
         for (int j = 0; j < K; j++) {
             const double a = 0.5 - 0.5 * cos(2 * M_PI * (i + 0.5) / K), b = 0.5 - 0.5 * cos(2 * M_PI * (j + 0.5) / K);
             k96[i * K + j] = (float)a * (float)b;
         }
-    float *xin = malloc(sizeof(float) * (size_t)(chunk * tv)), *prob = malloc(sizeof(float) * (size_t)(chunk * T * T));
     float *res = malloc(sizeof(float) * (size_t)(H * W)), *wt = malloc(sizeof(float) * (size_t)(H * W));
-    int64_t *ry = malloc(sizeof(int64_t) * T), *rx = malloc(sizeof(int64_t) * T);
     for (int d = 1; d <= 2; d++) {
         float *out = d == 1 ? fwd : rev;
         if (!(dir & d) || !out) continue;
         memset(res, 0, sizeof(float) * (size_t)(H * W)), memset(wt, 0, sizeof(float) * (size_t)(H * W));
-        for (int64_t i0 = 0; i0 < nt_; i0 += chunk) {
-            const int64_t n = nt_ - i0 < chunk ? nt_ - i0 : chunk;
-            for (int64_t i = 0; i < n; i++) {
-                const int64_t y0 = ys[todo[i0 + i] / nx] - OFF, x0 = xs[todo[i0 + i] % nx] - OFF;
-                for (int pass = 0; pass < 2; pass++) {   /* the window's rows / columns in the image, reflected in the crop */
-                    const int64_t o = pass ? x0 : y0, len = pass ? W : H, a = o > 0 ? o : 0, b = o + T < len ? o + T : len;
-                    int64_t *r = pass ? rx : ry;
-                    for (int t = 0; t < T; t++) r[t] = a + reflect(o + t - a, b - a);
-                }
-                for (int z = 0; z < PL; z++) {
-                    const int64_t zz = d == 2 ? z0 + PL - 1 - z : z0 + z;
-                    for (int y = 0; y < T; y++)
-                        for (int x = 0; x < T; x++) {
-                            const int u = vol[(zz * H + ry[y]) * W + rx[x]];
-                            xin[((i * PL + z) * T + y) * T + x] = (float)(u < 200 ? u : 200) / 255.0f;
-                        }
-                }
-            }
-            ink_run_tiles(m, xin, n, prob);
-            for (int64_t i = 0; i < n; i++) {
-                const int64_t y0 = ys[todo[i0 + i] / nx], x0 = xs[todo[i0 + i] % nx];
-                for (int y = 0; y < K && y0 + y < H; y++)
-                    for (int x = 0; x < K && x0 + x < W; x++) {
-                        const int64_t o = (y0 + y) * W + x0 + x;
-                        if (hann) res[o] += prob[(i * T + y + OFF) * T + x + OFF] * k96[y * K + x], wt[o] += k96[y * K + x];
-                        else res[o] = prob[(i * T + y + OFF) * T + x + OFF];
-                    }
-            }
-        }
+        ink_run_piped(m, nt_, prep_tile, blend_tile, &(job){vol, H, W, z0, d, hann, nx, ys, xs, todo, k96, res, wt});
         for (int64_t i = 0; i < H * W; i++)
             out[i] = !ok[i] ? 0.0f : hann ? (wt[i] > 0 ? res[i] / fmaxf(wt[i], 1e-12f) : 0.0f) : res[i];
     }
     if (valid) memcpy(valid, ok, (size_t)(H * W));
-    free(todo), free(ok), free(ys), free(xs), free(xin), free(prob), free(res), free(wt), free(ry), free(rx);
+    free(todo), free(ok), free(ys), free(xs), free(res), free(wt);
     return nt_ * (((dir & 1) && fwd) + ((dir & 2) && rev));
 }
 
