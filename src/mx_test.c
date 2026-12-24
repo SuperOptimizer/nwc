@@ -65,6 +65,65 @@ static int test_mx_codec(void)
 }
 NWC_TEST_F(mx_codec, NWC_T_QUICK);
 
+/* the stochastic rounding's uniforms (nwc_sr_uc: four neighbours of a block share a hash, 16 bits each):
+   - the bound: of the 65536 values a uniform takes, those below a fraction r are r 65536 to within a half, so P(up) is r to
+     2^-17 of a step, and a value on the grid never moves;
+   - the values rounded are unbiased, to 5 sigma of n draws, at fractions near 0 and 1 too;
+   - no pattern: a uniform is uncorrelated (5 sigma) with its neighbours along the channels (the shared hash's and the next
+     one's), along each axis of the volume, and with the same element's under another seed; each channel's mean is a half */
+static int test_mx_sr_uniform(void)
+{
+    int bad = 0;
+    for (int t = 0; t <= 4096; t++) {
+        const float r = t & 1 ? (float)t * 0x1p-12f : (float)t * 0x1p-12f + 0x1.8p-18f;
+        if (r >= 1) continue;
+        int n = 0;
+        for (int k = 0; k < 65536; k++) n += ((float)k + 0.5f) * 0x1p-16f < r;
+        if (fabs(n * 0x1p-16 - r) > 0x1p-17 && bad++ < 4) printf("  P(up) %g for %g\n", n * 0x1p-16, r);
+    }
+    enum { X = 32, P = X * X * X, C = 32 };
+    float *u = malloc(sizeof *u * P * C), *w = malloc(sizeof *w * P * C);
+    for (int p = 0; p < P; p++)
+        for (int c = 0; c < C; c++) {
+            u[p * C + c] = nwc_sr_uc(0x51ab5eed1ull, (uint64_t)p, (uint64_t)c, P), w[p * C + c] = nwc_sr_uc(0x51ab5eed3ull, (uint64_t)p, (uint64_t)c, P);
+            if (!(u[p * C + c] > 0 && u[p * C + c] < 1)) bad++;
+        }
+    for (int c = 0; c < C; c++) {
+        double m = 0;
+        for (int p = 0; p < P; p++) m += u[p * C + c];
+        if (fabs(m / P - 0.5) > 5 * 0.288675 / sqrt(P)) bad++, printf("  channel %d: mean %g\n", c, m / P);
+    }
+    static const int lag[][2] = {{1, 0}, {2, 0}, {3, 0}, {4, 0}, {8, 0}, {16, 0}, {0, 1}, {0, 2}, {0, 4}, {0, X}, {0, X * X}, {1, 1}, {3, X}};
+    for (int l = 0; l <= (int)(sizeof lag / sizeof *lag); l++) {   /* (the last: the other seed) */
+        const int dc = l < (int)(sizeof lag / sizeof *lag) ? lag[l][0] : 0, dp = l < (int)(sizeof lag / sizeof *lag) ? lag[l][1] : 0;
+        const float *v = l < (int)(sizeof lag / sizeof *lag) ? u : w;
+        double s = 0;
+        int64_t n = 0;
+        for (int p = 0; p + dp < P; p++)
+            for (int c = 0; c + dc < C; c++) s += (u[p * C + c] - 0.5) * (v[(p + dp) * C + c + dc] - 0.5), n++;
+        const double r = s / (double)n * 12;
+        if (fabs(r) > 5 / sqrt((double)n)) bad++, printf("  lag %d channels, %d positions%s: correlation %g\n", dc, dp, v == w ? ", another seed" : "", r);
+    }
+    static const float fr[6] = {0.002f, 0.03f, 0.25f, 0.5f, 0.77f, 0.998f};
+    for (int t = 0; t < 6; t++)
+        for (int f4 = 0; f4 < 2; f4++) {   /* 2 .. 3 (e2m1: a step of 1), 1 .. 1.125 (e4m3) */
+            const float y = f4 ? 2 + fr[t] : 1 + fr[t] * 0.125f, st = f4 ? 1 : 0.125f, lo = f4 ? 2 : 1;
+            double m = 0;
+            for (int i = 0; i < P * C; i++) {
+                const float q = f4 ? nwc_q_e2m1(i & 1 ? -y : y, u[i], 1) : nwc_q_e4m3(i & 1 ? -y : y, u[i], 1);
+                if (fabsf(q) != lo && fabsf(q) != lo + st) bad++;
+                m += fabsf(q);
+            }
+            const double e = (m / (P * C) - y) / st, sg = sqrt(fr[t] * (1 - fr[t]) / (P * C));
+            if (fabs(e) > 5 * sg + 0x1p-17) bad++, printf("  %s at %g of a step: bias %g of a step (sigma %g)\n", f4 ? "e2m1" : "e4m3", fr[t], e, sg);
+        }
+    for (int i = 0; i < 65536; i++)
+        if (nwc_q_e2m1(3.f, u[i], 1) != 3.f || nwc_q_e4m3(1.125f, u[i], 1) != 1.125f || nwc_q_e2m1(0.f, u[i], 1) != 0.f) bad++;
+    free(u), free(w);
+    return bad;
+}
+NWC_TEST_F(mx_sr_uniform, NWC_T_QUICK);
+
 static int have_gpu(void)
 {
     int n = 0;
@@ -299,6 +358,86 @@ static int test_store_bf16(void)
     return bad;
 }
 NWC_TEST_F(store_bf16, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_GEMM itself) */
+/* NWC_STORE_BF16 leaves a field of 1 to 3 channels f32 (lower.c store_skip): a loss on the differences of a large value's neighbours
+   (a phase in cycles, as WSM's) has f32's gradient; NWC_STORE_BF16_FEW=1, as it was: bf16's noise in the differences shows */
+static int test_store_bf16_few(void)
+{
+    if (!have_gpu()) return printf("  no GPU run time\n"), NWC_SKIP;
+    enum { C = 8, S = 16, N = S * S * S };
+    float *x = malloc(sizeof *x * C * N), g[3][C], l[3];
+    uint64_t h = 19;
+    for (int i = 0; i < C * N; i++) h = nwc_hash(h, (uint64_t)i), x[i] = (float)((double)(h >> 11) * 0x1p-52 - 1) * 0.02f;
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "f32", 1);
+    nwc_set_backend(BK_GPU);
+    int st[3];
+    for (int a = 0; a < 3; a++) {
+        if (a) setenv("NWC_STORE_BF16", "0.000001", 1);
+        if (a == 2) setenv("NWC_STORE_BF16_FEW", "1", 1);
+        nwc_jit_reset();
+        nt w = nt_param("sbf.w", 5, (int64_t[]){1, C, 1, 1, 1}), gw;
+        nt_param_set(w, (float[C]){1, -1, .5f, .25f, -.5f, 1, .75f, -.25f});
+        nt_step_begin();
+        nt p = nt_adds(nt_conv(nt_input(NT_F32, 5, (int64_t[]){1, C, S, S, S}, x), w, nullptr, (int[]){0, 0, 0}, nullptr, 1), 20);
+        nt ls = nt_const(0);
+        for (int ax = 2; ax < 5; ax++) {
+            int64_t lo[5] = {0}, hi[5] = {1, 1, S, S, S}, l2[5] = {0}, h2[5] = {1, 1, S, S, S};
+            lo[ax] = 1, h2[ax] = S - 1;
+            nt d = nt_sub(nt_slice(p, lo, hi), nt_slice(p, l2, h2));
+            ls = nt_add(ls, nt_sum_all(nt_square(d)));
+        }
+        nt_grad(ls, 1, &w, &gw);
+        nt_out(ls, &l[a]), nt_out(gw, g[a]);
+        nt_step_end();
+        st[a] = nwc_store_bf16_last;
+        nt_free_all();
+    }
+    unsetenv("NWC_GEMM"), unsetenv("NWC_PREC"), unsetenv("NWC_STORE_BF16"), unsetenv("NWC_STORE_BF16_FEW");
+    nwc_set_backend(nwc_backend_default()), nwc_jit_reset(), free(x);
+    double e[3] = {0}, m = 0;
+    for (int i = 0; i < C; i++) m += (double)g[0][i] * g[0][i], e[1] += ((double)g[1][i] - g[0][i]) * ((double)g[1][i] - g[0][i]), e[2] += ((double)g[2][i] - g[0][i]) * ((double)g[2][i] - g[0][i]);
+    e[1] = sqrt(e[1] / m), e[2] = sqrt(e[2] / m);
+    const int ok = e[1] < 2e-3 && e[2] > 10 * e[1] && st[2] > st[1];
+    printf("  gradient's error to f32: %.1e (%d stored bf16), as it was %.1e (%d); loss %g %g %g%s\n", e[1], st[1], e[2], st[2], l[0], l[1], l[2], ok ? "" : " FAIL");
+    return !ok;
+}
+NWC_TEST_F(store_bf16_few, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_GEMM itself) */
+/* ... but never a sine's or cosine's argument: a phase of some 50 turns (a GEMM's output, through a map), forward and gradient */
+static int test_store_bf16_phase(void)
+{
+    if (!have_gpu()) return printf("  store bf16 phase: no GPU run time\n"), 0;
+    enum { N = 64, K = 32, M = 48 };
+    static float A[N * K], B[K * M], R[N * M], o[2][2 * N * M + N * K];
+    uint64_t h = 5;
+    for (int i = 0; i < N * K; i++) h = nwc_hash(h, (uint64_t)i), A[i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * 8);
+    for (int i = 0; i < K * M; i++) h = nwc_hash(h, (uint64_t)i), B[i] = (float)(((double)(h >> 11) * 0x1p-53 - 0.5) * 8);
+    for (int i = 0; i < N * M; i++) h = nwc_hash(h, (uint64_t)i), R[i] = (float)((double)(h >> 11) * 0x1p-53 - 0.5);
+    int nst = 0;
+    for (int on = 0; on < 2; on++) {
+        if (on) setenv("NWC_STORE_BF16", "0.000001", 1);
+        nwc_set_backend(BK_GPU);
+        const int64_t as[2] = {N, K}, bs[2] = {K, M}, rs[2] = {N, M};
+        nt a = nt_param("a", 2, as);
+        nt_param_set(a, A);
+        nt_step_begin();
+        nt b = nt_input(NT_F32, 2, bs, B), r = nt_input(NT_F32, 2, rs, R), u = nt_matmul(a, b);
+        nt w = nt_muls(u, 2 * M_PI), s = nt_sin(w), c = nt_cos(w), g;
+        nt q = nt_matmul(nt_mul(s, r), nt_permute(b, (int[]){1, 0}));   /* (a stored map beside them) */
+        nt_grad(nt_add(nt_add(nt_sum_all(nt_mul(s, r)), nt_sum_all(nt_mul(nt_square(c), r))), nt_sum_all(nt_square(q))), 1, &a, &g);
+        nt_out(nt_muls(s, 1.0), o[on]), nt_out(nt_muls(c, 1.0), o[on] + N * M), nt_out(g, o[on] + 2 * N * M);
+        nt_step_end();
+        if (on) nst = nwc_store_bf16_last;
+        nt_free_all();
+        unsetenv("NWC_STORE_BF16");
+    }
+    nwc_set_backend(BK_CPU);
+    double e = 0, eg = 0, mg = 0;
+    for (int i = 0; i < 2 * N * M; i++) e = fmax(e, fabs((double)o[1][i] - o[0][i]));
+    for (int i = 2 * N * M; i < 2 * N * M + N * K; i++) eg = fmax(eg, fabs((double)o[1][i] - o[0][i])), mg = fmax(mg, fabs(o[0][i]));
+    const int ok = nst >= 1 && e <= 1e-2 && eg <= 3e-2 * mg;
+    printf("  store bf16 phase: %d temporaries stored bf16, sine and cosine off by %.1e, gradient / scale %.1e %s\n", nst, e, eg / mg, ok ? "ok" : "FAIL");
+    return !ok;
+}
+NWC_TEST_F(store_bf16_phase, NWC_T_QUICK | NWC_T_PLAIN);
 static int test_act_quant(void)
 {
     int bad = 0;
@@ -648,6 +787,60 @@ static int test_act_mx_convs(void)
     return bad;
 }
 NWC_TEST_F(act_mx_convs, NWC_T_QUICK | NWC_T_HW | NWC_T_PLAIN);   /* (it sets NWC_ACT itself; sm_120a: the block-scaled mma) */
+
+/* under NWC_ACT=fp8 / mx4 a tensor of 1 to 3 channels - a net's input volume - is bf16 (graph.c nwc_act_quant): its conv and the
+   weight gradient lie within bf16's rounding of f32's, on every backend; with NWC_ACT_FEW=0, as it was, fp8's and mx4's error shows
+   (the test's own check); 4 channels keep the format */
+static double few_err(const char *act, const char *few, int C, const float *x, int bk, float *y0, float *g0)
+{
+    enum { S = 16, O = 32, N = S * S * S };
+    if (act) setenv("NWC_ACT", act, 1);
+    else unsetenv("NWC_ACT");
+    if (few) setenv("NWC_ACT_FEW", few, 1);
+    else unsetenv("NWC_ACT_FEW");
+    unsetenv("NWC_GEMM"), setenv("NWC_PREC", "f32", 1);
+    nwc_set_backend(bk), nwc_jit_reset();
+    char nm[16];
+    snprintf(nm, sizeof nm, "few%d", C);
+    nt w = nt_param(nm, 5, (int64_t[]){O, C, 3, 3, 3}), g;
+    nt_init_he(w, 27 * C, 77);
+    float *y = malloc(sizeof *y * O * N), *gw = malloc(sizeof *gw * O * (size_t)C * 27);
+    nt_step_begin();
+    nt h = nt_conv(nt_input(NT_F32, 5, (int64_t[]){1, C, S, S, S}, x), w, nullptr, (int[]){1, 1, 1}, nullptr, 1);
+    nt_grad(nt_sum_all(nt_square(h)), 1, &w, &g);
+    nt_out(h, y), nt_out(g, gw);
+    nt_step_end();
+    double e = 0, m = 0, eg = 0, mg = 0;
+    if (!act) memcpy(y0, y, sizeof *y * O * N), memcpy(g0, gw, sizeof *gw * O * (size_t)C * 27);
+    for (int i = 0; i < O * N; i++) e += ((double)y[i] - y0[i]) * ((double)y[i] - y0[i]), m += (double)y0[i] * y0[i];
+    for (int i = 0; i < O * C * 27; i++) eg += ((double)gw[i] - g0[i]) * ((double)gw[i] - g0[i]), mg += (double)g0[i] * g0[i];
+    free(y), free(gw);
+    return fmax(sqrt(e / m), sqrt(eg / mg));
+}
+static int test_act_few(void)
+{
+    enum { S = 16, O = 32, N = S * S * S };
+    int bad = 0;
+    float *x = malloc(sizeof *x * 4 * N), *y0 = malloc(sizeof *y0 * O * N), *g0 = malloc(sizeof *g0 * O * 4 * 27);
+    uint64_t h = 5;
+    for (int i = 0; i < 4 * N; i++) h = nwc_hash(h, (uint64_t)i), x[i] = (float)((double)(h >> 11) * 0x1p-52 - 1);
+    static const int cs[3] = {1, 3, 4};
+    for (int b = 0; b < 2 + have_gpu(); b++)
+        for (int c = 0; c < 3; c++) {
+            const int bk = b == 0 ? BK_REF : b == 1 ? BK_CPU : BK_GPU, C = cs[c];
+            few_err(nullptr, nullptr, C, x, bk, y0, g0);
+            const double bf = few_err("bf16", nullptr, C, x, bk, y0, g0), e8 = few_err("fp8", nullptr, C, x, bk, y0, g0), e4 = few_err("mx4", nullptr, C, x, bk, y0, g0),
+                         o8 = few_err("fp8", "0", C, x, bk, y0, g0), o4 = few_err("mx4", "0", C, x, bk, y0, g0);
+            const int few = C < 4, no = !(o8 > 3 * bf) || !(o4 > o8) || (few ? !(e8 <= .02) || !(e4 < o4) || !(e8 < o8) : e8 != o8 || e4 != o4);
+            printf("  %s, %d channels: error to f32 bf16 %.2g, fp8 %.2g (as it was %.2g), mx4 %.2g (%.2g)%s\n", b == 0 ? "ref" : b == 1 ? "cpu" : "gpu", C, bf, e8, o8, e4, o4, no ? " FAIL" : "");
+            bad |= no;
+        }
+    unsetenv("NWC_ACT"), unsetenv("NWC_ACT_FEW"), unsetenv("NWC_GEMM"), unsetenv("NWC_PREC");
+    nwc_set_backend(nwc_backend_default()), nwc_jit_reset();
+    free(x), free(y0), free(g0);
+    return bad;
+}
+NWC_TEST_F(act_few, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_ACT itself) */
 
 /* NWC_GEMM=bf16: a tensor an elementwise map writes and only bf16 GEMMs read (the forward's and, through a transpose, the weight
    gradient's) stored bf16 (lower.c gemm_bf16_store): the loss and gradients the same to the bit as stored f32 */
@@ -1067,8 +1260,11 @@ NWC_TEST_F(gemm_mxst, NWC_T_HW | NWC_T_PLAIN);   /* (sm_120a: the block-scaled m
    default) against computed after it (NWC_NO_GNFUSE=1):
    a training step of two convs with GroupNorm + SiLU; the output and the weight gradients, the largest difference relative to the
    largest value */
-static int gn_unfused_case(const char *line)
+extern _Atomic int nwc_wgq_vexpr_n;
+static int gn_unfused_case(const char *line, int vec)   /* (vec: instead, the wgq prep's vector staging of these expressions against its scalar loads, bit for bit) */
 {
+    const int n0 = nwc_wgq_vexpr_n;
+    int nv = 0;
     const int64_t xs[5] = {1, 32, 6, 7, 40}, ws[5] = {32, 32, 3, 3, 3};
     const int64_t nx = 32 * 6 * 7 * 40, nw = 32 * 32 * 27;
     float *x = malloc(sizeof(float) * (size_t)nx), *u = malloc(sizeof(float) * (size_t)nx), *o[2][3];
@@ -1080,7 +1276,10 @@ static int gn_unfused_case(const char *line)
     close(fd);
     for (int m = 0; m < 2; m++) {
         setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1), setenv("NWC_CONV_FP8", "1", 1);
-        if (m) setenv("NWC_NO_GNFUSE", "1", 1);
+        if (vec) setenv("NWC_ACT_SR", "1", 1);
+        if (vec && m) setenv("NWC_WGQ_VEC", "1", 1);
+        if (vec) setenv("NWC_NO_GNFUSE", "1", 1);
+        else if (m) setenv("NWC_NO_GNFUSE", "1", 1);
         else setenv("NWC_GNFUSE_MX", "1", 1);   /* (fused: not the default for a block-scaled conv) */
         nwc_jit_reset();
         nwc_set_backend(BK_GPU);
@@ -1096,7 +1295,10 @@ static int gn_unfused_case(const char *line)
         nt_step_end();
         nt_free_all();
         unsetenv("NWC_GEMM"), unsetenv("NWC_PREC_SET"), setenv("NWC_PREC", "f32", 1), unsetenv("NWC_CONV_FP8"), unsetenv("NWC_NO_GNFUSE"), unsetenv("NWC_GNFUSE_MX");
+        unsetenv("NWC_WGQ_VEC"), unsetenv("NWC_ACT_SR");
+        if (!m) nv = nwc_wgq_vexpr_n - n0;
     }
+    if (vec) printf("  %d operands staged by vectors\n", nv);
     unlink(sf);
     nwc_jit_reset();
     nwc_set_backend(BK_CPU);
@@ -1109,7 +1311,7 @@ static int gn_unfused_case(const char *line)
             mx = fmax(mx, fabs(o[0][j][i])), e = fmax(e, fabs((double)o[0][j][i] - o[1][j][i]));
             nd += memcmp(&o[0][j][i], &o[1][j][i], sizeof(float)) != 0;
         }
-        const int ok = e <= 2e-2 * mx;
+        const int ok = vec ? !nd && nv > 0 : e <= 2e-2 * mx;
         printf("  %c %s: %lld of %lld differ, max %.2e of %.2e%s\n", line[2], j == 2 ? "output" : j ? "grad w1" : "grad w0", (long long)nd, (long long)n, e, mx, ok ? "" : " FAIL");
         bad |= !ok;
     }
@@ -1123,9 +1325,18 @@ static int test_gn_unfused(void)
         printf("  skipped: no GPU with the block-scaled mma\n");
         return NWC_SKIP;
     }
-    return gn_unfused_case("* 88888\n") | gn_unfused_case("* 44444\n");
+    return gn_unfused_case("* 88888\n", 0) | gn_unfused_case("* 44444\n", 0);
 }
 NWC_TEST_F(gn_unfused, NWC_T_HW | NWC_T_PLAIN);
+static int test_wgq_vexpr(void)
+{
+    if (!have_gpu() || !nwc_gpu_has(GPU_MXMMA)) {
+        printf("  skipped: no GPU with the block-scaled mma\n");
+        return NWC_SKIP;
+    }
+    return gn_unfused_case("* 88888\n", 1) | gn_unfused_case("* 44444\n", 1);
+}
+NWC_TEST_F(wgq_vexpr, NWC_T_QUICK | NWC_T_HW | NWC_T_PLAIN);
 
 /* a staged rounding (lower.c L.sq: each block-scaled conv's staging rounds its input expression, GroupNorm + SiLU of a stored
    conv output) against stored once by a QST kernel (NWC_SQ=0): the same bits; e4m3 (NWC_ACT=fp8) and e2m1 widened onto the e4m3

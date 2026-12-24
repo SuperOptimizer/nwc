@@ -600,8 +600,13 @@ nt nwc_act_quant(nt x, int grad)
         return t;
     }
     if (!e || !*e || !strcmp(e, "f32")) return x;
-    const int f = !strcmp(e, "bf16") ? NT_FMT_BF16 : !strcmp(e, "fp8") ? NT_FMT_MX8 : !strcmp(e, "mx4") ? NT_FMT_MX4 : -1;
+    int f = !strcmp(e, "bf16") ? NT_FMT_BF16 : !strcmp(e, "fp8") ? NT_FMT_MX8 : !strcmp(e, "mx4") ? NT_FMT_MX4 : -1;
     if (f < 0) nwc_fail("NWC_ACT=%s: f32, bf16, fp8 or mx4", e);
+    /* fewer than 4 channels - a net's input volume - are bf16: a block is 32 channels under one scale byte, so one channel in e4m3 takes
+       bf16's two bytes and keeps 3 bits of its mantissa. It was the largest single error of max's ink net in fp8: that input alone moved p by
+       .0145 and the gradient's cosine to .994; all else in fp8, .0114 and .996 to .998 (with it .0227, .972). NWC_ACT_FEW=0: as before */
+    const char *few = getenv("NWC_ACT_FEW");
+    if (f != NT_FMT_BF16 && x->rank >= 3 && x->shape[1] < 4 && !(few && !strcmp(few, "0"))) f = NT_FMT_BF16;
     const uint64_t seed = grad && f != NT_FMT_BF16 && sr && strcmp(sr, "0") ? nwc_hash(0x5eed5eedull, qseq++) | 1 : 0;
     nt t = nwc_quant_store(x, f, seed);
     t->a[3] = grad;

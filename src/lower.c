@@ -3824,6 +3824,9 @@ static const char *store_skip(lw *Lp, const int *mat, nt_node *const *roots, int
     if (s < 0 || is_leaf(t) || p->slot[s].kind != SB_TEMP || p->slot[s].dt != NT_F32 || t->dt != NT_F32) return "kind";
     if (t->op == OP_QUANT || !prod) return "producer";
     if ((p->slot[s].cl && !wide) || t->rank < (wide ? 2 : 4) || (double)nwc_numel(t) * 4 < mb) return "size";
+    /* (1 to 3 channels: a loss's fields, not features - a phase, its neighbours' differences, a direction. bf16's 8 bits are noise
+       in a difference of neighbours, and the memory is small. NWC_STORE_BF16_FEW=1: rounded too, as before) */
+    if (t->rank == 5 && t->shape[1] < 4 && !(getenv("NWC_STORE_BF16_FEW") && atoi(getenv("NWC_STORE_BF16_FEW")))) return "few channels";
     if ((L.ep[i] && !(L.ep[i] > 0 && cv)) || L.absorb[i]) return "fused";
     if (L.stat_of[i] >= 0 || L.vst_of[i] >= 0 || L.m2_of[i] >= 0 || L.qsum[i] >= 0) return "stats";
     if ((L.gp && L.gp[i]) || (L.gs && L.gs[i]) || (L.bfm && L.bfm[i]) || (L.fq && L.fq[i]) || (L.sq && L.sq[i])) return "format";
@@ -5233,11 +5236,12 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             free(ok), free(has);
         }
         /* (never a coordinate: what a floor or a cast to an integer reads, and back through elementwise ops and views - a sampler's
-           lattice and its floors, nt_sample3; bf16's 8 bits move an index past 256 and a voxel's fraction everywhere) */
+           lattice and its floors, nt_sample3; bf16's 8 bits move an index past 256 and a voxel's fraction everywhere; nor a sine's
+           or cosine's argument, whose error counts whole and not beside its size: a phase of 50 turns is right to .1 turn) */
         char *crd = mb > 0 && backend == BK_GPU ? calloc((size_t)n + 1, 1) : nullptr;
         for (int j = n - 1; crd && j >= 0; j--) {
             const nt_node *u = L.g.list[j];
-            const int src = u->op == OP_FLOOR || (u->op == OP_CAST && u->dt != NT_F32);
+            const int src = u->op == OP_FLOOR || u->op == OP_SIN || u->op == OP_COS || (u->op == OP_CAST && u->dt != NT_F32);
             if (!src && !(crd[j] && ((u->op >= OP_NEG && u->op <= OP_WHERE) || (u->op >= OP_RESHAPE && u->op <= OP_FLIP)))) continue;
             crd[j] = 1;
             for (int k = 0; k < u->nin; k++) {

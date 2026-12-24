@@ -176,8 +176,9 @@ static int test_plan_auto(void)
     /* (the chunked weight gradients' partials, lower.c conv_partials: 0.44 MB live for a kernel and its sum, which no remedy
        shrinks, more than these small budgets leave; the atomic form here, the environment restored after the test; GroupNorm's
        gradient by autodiff, as these budgets were set for: the closed form, NWC_NORM_BWD, leaves an arena of 1.11 MB over 1.01;
-       one copy of the conv statistics' exact sums: NWC_ST_REP's 16 outgrow them too) */
-    setenv("NWC_WG_ATOMIC", "1", 1), setenv("NWC_NORM_BWD", "0", 1), setenv("NWC_ST_REP", "1", 1);
+       one copy of the conv statistics' exact sums: NWC_ST_REP's 16 outgrow them too; under mx4 the one-channel
+       input in mx4, NWC_ACT_FEW: in bf16 it is live at the peak, and the plan ends at 0.30 MB, just over what these leave) */
+    setenv("NWC_WG_ATOMIC", "1", 1), setenv("NWC_NORM_BWD", "0", 1), setenv("NWC_ST_REP", "1", 1), setenv("NWC_ACT_FEW", "0", 1);
     const int bk = env_backend();
     if (bk == BK_REF) return NWC_SKIP;
     for (int i = 0; i < NL; i++) {

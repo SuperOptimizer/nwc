@@ -56,6 +56,14 @@ FI float nwc_dec_e4m3(unsigned b) {
 #endif
 /* the uniform of a stochastically rounded element: 24 bits of its hash, exact in float */
 F float nwc_sr_u(uint64_t seed, uint64_t i) { return (float)(nwc_hash(seed, i) >> 40) * 0x1p-24f; }
+/* the uniform of element c of a block (its index along the block's axis, elements is apart in the tensor from i0): four
+   neighbours share the hash of the first one's flat index, 16 bits each - (k + 1/2) 2^-16, exact in float, so that a value is
+   rounded up with its probability to 2^-17 of a step, without a bias of one sign, and one on the grid stays. A hash an element
+   was most of a gradient store's arithmetic (splitmix64: two 64-bit products). c a constant at the use: one hash a four */
+FI float nwc_sr_uc(uint64_t seed, uint64_t i0, uint64_t c, uint64_t is) {
+    const uint64_t h = nwc_hash(seed, i0 + (c & ~(uint64_t)3) * is);
+    return ((float)(int)((uint32_t)(h >> 16 * (c & 3)) & 0xffffu) + 0.5f) * 0x1p-16f;
+}
 /* a site's seed salted with the step (graph.c nwc_sr_seed): st the address of the step word the run uploads (jit.c sr_upload; 0
    in a frozen or tuned kernel: the seed as it is) */
 F uint64_t nwc_srs(uint64_t seed, unsigned long long st) { const uint64_t s = st ? *(const uint64_t *)st : 0; return s ? nwc_hash(seed, s) | 1 : seed; }
@@ -102,7 +110,7 @@ F int nwc_mx_e(uint32_t am, int f4) {
     return e < -126 ? -126 : e > 126 ? 126 : e;
 }
 /* a block of n values in place: each becomes its grid value (before the scale); returns the scale byte e + 127. f4: e2m1, else
-   e4m3; seed nonzero: stochastic rounding, element i's uniform keyed by i0 + i is (its flat index in the row-major tensor) */
+   e4m3; seed nonzero: stochastic rounding, element i's uniform keyed by i0 and i (nwc_sr_uc; i0 + i is its flat index in the row-major tensor) */
 F unsigned nwc_mxq(float *v, int n, int f4, uint64_t seed, uint64_t i0, uint64_t is) {
     uint32_t am = 0;
     for (int i = 0; i < n; i++) {
@@ -113,7 +121,7 @@ F unsigned nwc_mxq(float *v, int n, int f4, uint64_t seed, uint64_t i0, uint64_t
     const int e = nwc_mx_e(am, f4);
     const float m = nwc_float((uint32_t)(127 - e) << 23);
     for (int i = 0; i < n; i++) {
-        const float y = v[i] * m, u = seed ? nwc_sr_u(seed, i0 + (uint64_t)i * is) : 0.f;
+        const float y = v[i] * m, u = seed ? nwc_sr_uc(seed, i0, (uint64_t)i, is) : 0.f;
         v[i] = f4 ? nwc_q_e2m1(y, u, seed != 0) : nwc_q_e4m3(y, u, seed != 0);
     }
     return (unsigned)(e + 127);

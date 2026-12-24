@@ -13,7 +13,8 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 ## Quick start
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
-time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 94659a5 (native Windows programs; Linux as with 6e8ffa9).
+time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 6290473, on Linux (RTX 5060 Ti) and as native Windows
+programs (RTX 5080 Laptop); its code for sm_100a / sm_103a is compiled, not run.
 With [microbuild](https://github.com/SuperOptimizer/microbuild) on PATH, `make` is a shim over it (`BUILD` holds the
 rules: the same commands and bytes, cached by content across checkouts; a no-op build takes ~5 ms); without it, make builds as before.
 
@@ -45,7 +46,7 @@ takes libcuda by default where it is asked for.
 
 nwc builds and runs as a native Windows program, without WSL and without another compiler: microc's `mcc.exe` compiles nwc and,
 at run time, its kernels; mcuda takes the GPU through NVIDIA's `nvcuda.dll` (nvrm is Linux only), with our own SASS as on Linux.
-Tested with mcc 94659a5 on Windows 11 and an RTX 5080 Laptop. In Git Bash:
+Tested with mcc 6290473 on Windows 11 and an RTX 5080 Laptop. In Git Bash:
 
     M=C:/path/to/mcc                         # an install of microc's rootfs/mkwininstall.sh: mcc.exe, microbuild.exe, bin/ (our sh and tools)
     $M/mcc.exe make MCC=$M/mcc.exe -j16 all examples      # out/nwc.exe, out/libnwc.a, out/examples/... (out, not build: the file BUILD is in the way)
@@ -56,8 +57,8 @@ Tested with mcc 94659a5 on Windows 11 and an RTX 5080 Laptop. In Git Bash:
 
 - `NWC_MCC` and `NWC_CACHE` take paths as Windows writes them (`C:/...`). Of `scripts/`, only `testmodes.sh` and `windows/` have been tried there.
 - A GPU job started while another holds the lock of your choice waits with `$M/bin/flock.exe FILE CMD...`.
-- `nwc test` there (2026-12-23, cold caches): 184 passed and 27 skipped on the CPU, 209 passed and 2 skipped (sm_100a / sm_103a only) in
-  each of the four GPU modes.
+- `nwc test` there (2026-12-24, cold caches): 195 passed and 29 skipped on the CPU, 222 passed and 2 skipped (sm_100a / sm_103a only) on
+  the GPU; its fp8, mx4 and graphopt modes last on 2026-12-23, with mcc 94659a5: 209 passed and 2 skipped in each.
 - Step times on that laptop, untuned, warm cache, min / median ms of 10 steps:
 
   | net | `NWC_GEMM=bf16` train | infer | `NWC_ACT=fp8` train | infer |
@@ -301,6 +302,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_ATTN_SAVE=1` | a bf16 attention's output and log-sum-exp kept bf16 for its readers and backward, not f32 (M3 224: -234 MB live, +1.4% step) |
 | `NWC_ACT` | `f32`, `bf16`, `fp8`, `mx4`: conv operand storage |
 | `NWC_ACT_SR=1` | stochastic rounding of gradients in `NWC_ACT` formats, new uniforms each step (`NWC_SR_STEP=0`: the same each step) |
+| `NWC_STORE_BF16_FEW=1` | under `NWC_STORE_BF16`, fields of 1 to 3 channels are stored bf16 too; by default they stay f32 (a loss's phase or directions, whose neighbours are subtracted) |
+| `NWC_ACT_FEW=0` | fp8 / mx4 tensors of 1 to 3 channels (a net's input volume) in their format too; by default `NWC_ACT` keeps them bf16, whose two bytes a voxel one channel takes in fp8 anyway |
 | `NWC_ACT_AT=in` | round low-precision operands at each consumer instead of at the producer (default) |
 | `NWC_WG_MX` | `0`: the 3^3 conv weight gradient under `NWC_ACT=mx4` / `fp8` stays bf16 (default: block-scaled mma on sm_120a; `1` everywhere, the reference emulating it) |
 | `NWC_RELU_MASK=f32` | `NWC_ACT`: a ReLU read by a conv through its stored format takes its gradient mask from its f32 input (default: from the stored copy, as ultra) |

@@ -1229,6 +1229,24 @@ upsample and the concat after it fuse into one elementwise kernel (27 loads an e
 that U-Net it measured even with the matmuls (64^3: 7.4 vs 7.2 ms, 128^3: 55-71 vs 60-62 ms, noisy), so it is not the default.
 
 
+### Low precision in training: what holds, what was left (2026-12-24)
+
+The test: the gradient at fixed weights on fixed crops against full f32's (`NWC_GEMM=f32 NWC_PREC=f32`); pass at a cosine of .999 and more on
+every crop, tensors under .99 holding 1 % of the squared norm at most. It clears a format for a loss-curve test, not for training: WSM v3's
+`auto` passes at its released weights (.9993) and fails after 300 training steps (.9934).
+
+- fp8's error comes from the forward pass. In a 3D ink U-Net and in WSM v3 fp8 gradients alone pass (.9994 and more); fp8 activations and weights
+  of the full-resolution layers do not, nor does any part of WSM's forward pass (.45 - .996). A mix picked on four crops (fp8 but for the
+  full-resolution encoder, step -16 % against bf16) passed there by .00003 and failed on eight fresh ones (.9987).
+- **The attention's backward in 8 bits**, `NWC_ATTN_FP8_BWD=1` (the products for V and P in block-scaled e4m3) and `=2` (K and Q too), off by
+  default. WSM v3's training step on an RTX 5060 Ti, three interleaved rounds against auto: 1667 -> 1614 ms (-3.2 %) and 1601 ms (-4.0 %);
+  the kernel itself 276 -> 222 and 208 ms a step. Both pass the test at v3's weights (.9993 and .9991 at least); no loss curve was run, the
+  gain being small. The fp8 forward fails (.988 - .991), and with only P V in fp8 narrowly (.9989).
+- **An idea, not built: a weight as the sum of two e4m3 terms**, the rounded weight and its rounded remainder, each a block-scaled mma pass on the
+  same fp8 operand. It would take the 8-bit weights' error away at half of fp8's mma rate, by the rates (1021 against 256 products a clock an SM)
+  still about twice bf16's; the activations' own rounding stays. An estimate: staging, memory and the second accumulation are not in it, and
+  some 40 % of the ink net's bf16 step is maps and stores, not convs.
+
 ### 2:4 weight sparsity
 
 `nt_sparse24(w, axis)` (lib/nn.c) is a graph composition, so the reference, CPU and GPU agree exactly: of each 4 consecutive
