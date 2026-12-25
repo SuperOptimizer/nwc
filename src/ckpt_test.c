@@ -160,3 +160,25 @@ static int test_ckpt_unknown(void)
     return r || nt_load(tpath("does_not_exist")) != -1;
 }
 NWC_TEST_F(ckpt_unknown, NWC_T_QUICK);
+/* a state named ~ is scratch: neither saved nor missed at a load */
+static int test_ckpt_scratch(void)
+{
+    nt a = nt_param("a", 1, (int64_t[]){2}), t = nt_state_dt("~t", NT_U8, 1, (int64_t[]){4096});
+    nt_param_set(a, (float[]){1, 2});
+    nt_step_begin(), nt_assign(t, nt_adds(nt_muls(nt_cast(nt_arange(4096), NT_F32), 0), 7)), nt_step_end();
+    const char *path = tpath("ckpt_scr.nwck");
+    if (nt_save(path)) return 1;
+    nt_param_set(a, (float[]){0, 0});
+    if (nt_load(path) || pv(a, 1) != 2) return 1;
+    float s = 0;
+    nt_step_begin(), nt_out(nt_sum_all(nt_cast(t, NT_F32)), &s), nt_step_end();
+    nt_free_all();
+    FILE *f = fopen(path, "rb");
+    if (!f) return 1;
+    char b[4096];
+    const size_t n = fread(b, 1, sizeof b, f);
+    fclose(f);
+    for (size_t i = 0; i + 1 < n; i++) if (b[i] == '~' && b[i + 1] == 't') return 1;
+    return s != 7 * 4096 || n > 2048;
+}
+NWC_TEST_F(ckpt_scratch, NWC_T_QUICK);

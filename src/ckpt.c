@@ -19,10 +19,10 @@ static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "checkpoints are little
 static int persist_list(nt_node ***out)
 {
     int n = 0;
-    for (nt_node *p = nwc_persist_head(); p; p = p->pnext) n++;
+    for (nt_node *p = nwc_persist_head(); p; p = p->pnext) n += *p->name != '~';   /* (a name with ~ in front: scratch between steps, not saved) */
     nt_node **a = calloc((size_t)n + 1, sizeof *a);
     int i = n;
-    for (nt_node *p = nwc_persist_head(); p; p = p->pnext) a[--i] = p;
+    for (nt_node *p = nwc_persist_head(); p; p = p->pnext) if (*p->name != '~') a[--i] = p;
     *out = a;
     return n;
 }

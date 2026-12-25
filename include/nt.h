@@ -53,7 +53,8 @@ nt nt_input_ref(nt_dtype, int rank, const int64_t *shape, const void *data);   /
 void *nt_host_alloc(size_t bytes);
 void nt_host_free(void *);
 nt nt_param(const char *name, int rank, const int64_t *shape);             /* real, persistent, zero; trainable */
-nt nt_state(const char *name, int rank, const int64_t *shape);             /* real, persistent, zero; not trainable */
+nt nt_state(const char *name, int rank, const int64_t *shape);             /* real, persistent, zero; not trainable;
+   a name that starts with ~: scratch between steps (a batch made on the device), which no checkpoint holds */
 nt nt_state_dt(const char *name, nt_dtype dt, int rank, const int64_t *shape);   /* a state of type dt (f32, u8: an 8-bit optimiser's codes); nt_assign casts to it */
 /* a parameter stored as bf16 from now on (bf16 master weights): its copies 2 bytes an element, its value rounded to bf16 (nearest
    even) now and at every nt_param_set; a value assigned to it is rounded by the store (nearest even: nt_opt_step rounds its
