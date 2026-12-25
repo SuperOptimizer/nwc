@@ -1,6 +1,7 @@
 /* Compiled programs: replay (one program per distinct step), large reductions, and training on each backend against the
    reference. */
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1289,6 +1290,35 @@ static int test_jit_async_big(void)
     return bad;
 }
 NWC_TEST_F(jit_async_big, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* a loader's threads allocate and free page-locked blocks at once (nt_host_alloc's list has a lock): 16 threads, each block marked
+   by its thread and still whole when it goes back */
+static _Atomic int hostbad;
+static void *hostw(void *a)
+{
+    enum { K = 40 };
+    const int me = (int)(intptr_t)a;
+    unsigned char *b[K];
+    for (int r = 0; r < 60; r++) {
+        for (int k = 0; k < K; k++) memset(b[k] = nt_host_alloc((size_t)(64 + 8 * k)), me + k, (size_t)(64 + 8 * k));
+        for (int k = 0; k < K; k++) {
+            for (int i = 0; i < 64 + 8 * k; i++) if (b[k][i] != (unsigned char)(me + k)) hostbad++;
+            nt_host_free(b[k]);
+        }
+    }
+    return nullptr;
+}
+static int test_jit_host_threads(void)
+{
+    pthread_t th[16];
+    nwc_set_backend(BK_CPU);
+    hostbad = 0;
+    for (int i = 0; i < 16; i++) pthread_create(&th[i], nullptr, hostw, (void *)(intptr_t)(3 * i + 1));
+    for (int i = 0; i < 16; i++) pthread_join(th[i], nullptr);
+    printf("  16 threads, 38400 blocks: %d bytes wrong\n", (int)hostbad);
+    return hostbad != 0;
+}
+NWC_TEST_F(jit_host_threads, NWC_T_QUICK | NWC_T_PLAIN);
 
 /* the program-churn guard (jit.c churn): one net run at 11 input shapes under NWC_CHURN=4 builds 11 programs, warns once and keeps
    the 4 most recently run (7 freed); a recent shape runs again without a build, a freed one is built again, results stay right; one

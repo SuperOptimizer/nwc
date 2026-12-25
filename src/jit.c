@@ -28,6 +28,7 @@ int nwc_c_gemm_ks(const kern *k);
 #include <fcntl.h>
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -550,30 +551,36 @@ void nwc_jit_free_node(nt_node *t)
     t->raw = nullptr;
 }
 
-/* nt_host_alloc's blocks (page-locked on the GPU): a destination inside one takes the device's copy directly */
+/* nt_host_alloc's blocks (page-locked on the GPU): a destination inside one takes the device's copy directly. A loader's threads
+   allocate and free while the step runs: hmu guards the list (not the driver's calls, which are slow and safe) */
 typedef struct { char *p; size_t n; int pinned; } hblk;
 static hblk *hbs;
 static int nhb, caphb;
+static pthread_mutex_t hmu = PTHREAD_MUTEX_INITIALIZER;
 void *nt_host_alloc(size_t n)
 {
     hblk h = {nullptr, n ? n : 1, 0};
     if (nwc_backend() == BK_GPU && !cudaMallocHost((void **)&h.p, h.n)) h.pinned = 1;
     else h.p = malloc(h.n);
     if (!h.p) nwc_fail("nt_host_alloc: out of memory (%zu bytes)", n);
+    pthread_mutex_lock(&hmu);
     if (nhb == caphb) hbs = realloc(hbs, (size_t)(caphb = caphb ? 2 * caphb : 8) * sizeof *hbs);
     hbs[nhb++] = h;
+    pthread_mutex_unlock(&hmu);
     return h.p;
 }
 void nt_host_free(void *p)
 {
+    hblk h = {nullptr, 0, 0};
+    pthread_mutex_lock(&hmu);
     for (int i = 0; i < nhb; i++)
         if (hbs[i].p == p) {
-            if (hbs[i].pinned) nwc_gfreed(p, hbs[i].n), cudaFreeHost(p);
-            else free(p);
-            hbs[i] = hbs[--nhb];
-            return;
+            h = hbs[i], hbs[i] = hbs[--nhb];
+            break;
         }
-    free(p);
+    pthread_mutex_unlock(&hmu);   /* (off the list before it is freed: the address may be handed out again at once) */
+    if (h.pinned) nwc_gfreed(p, h.n), cudaFreeHost(p);
+    else free(p);
 }
 /* raw output destinations (nt_out_u8): a step's value delivered as its own bytes, not as floats */
 static struct { const char *p; size_t n; } rawd[16];
@@ -598,9 +605,11 @@ static int rawdst(const void *p)
 }
 static int host_pinned(const void *p, size_t n)
 {
-    for (int i = 0; i < nhb; i++)
-        if (hbs[i].pinned && (const char *)p >= hbs[i].p && (const char *)p + n <= hbs[i].p + hbs[i].n) return 1;
-    return 0;
+    int in = 0;
+    pthread_mutex_lock(&hmu);
+    for (int i = 0; i < nhb && !in; i++) in = hbs[i].pinned && (const char *)p >= hbs[i].p && (const char *)p + n <= hbs[i].p + hbs[i].n;
+    pthread_mutex_unlock(&hmu);
+    return in;
 }
 
 size_t nwc_hstage[2];   /* (page-locked input stages and output buffers of the programs, bytes) */
@@ -626,10 +635,12 @@ void nwc_host_report(void)
     step++;
     if (on <= 0 || (on == 1 && step > 4 && step % 20)) return;
     double ha = 0, hp = 0;
+    pthread_mutex_lock(&hmu);
     for (int i = 0; i < nhb; i++) {
         if (hbs[i].pinned) hp += (double)hbs[i].n;
         else ha += (double)hbs[i].n;
     }
+    pthread_mutex_unlock(&hmu);
     const double rss = status_kb("VmRSS"), hwm = status_kb("VmHWM"), an = status_kb("RssAnon"), fi = status_kb("RssFile"), sh = status_kb("RssShmem"),
                  pin = (double)nwc_plan_pin_bytes(), raw = (double)(rawlive + rawidle), st = (double)(nwc_hstage[0] + nwc_hstage[1]),
                  known = pin + ha + hp + raw + st;
