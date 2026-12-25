@@ -790,3 +790,47 @@ static int test_chred_row(void)
     return !(e[0] < 1e-6 && e[1] < 1e-6 && same);
 }
 NWC_TEST_F(chred_row, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* a conv that cuts its input into patches (kernel = stride, no pad): its data gradient as a 1^3 conv onto the patch's places
+   (graph.c dgrad_shuffled) against the direct one and the reference's; patches of unequal sides; an input a voxel too long for
+   them keeps the direct one, 0 where no patch reads */
+static int test_dgrad_patch(void)
+{
+    enum { MX = 2 * 6 * 8 * 9 * 12, MW = 5 * 6 * 2 * 3 * 4 };
+    static const int K[3][3] = {{2, 2, 2}, {1, 2, 2}, {2, 3, 4}};
+    static float x[MX], w[MW], r[MX], g[3][MX];
+    for (int i = 0; i < MX; i++) x[i] = (float)(i * 37 % 41 - 20) / 16, r[i] = (float)(i * 13 % 29 - 14) / 8;
+    for (int i = 0; i < MW; i++) w[i] = (float)(i * 29 % 31 - 15) / 16;
+    const char *was = getenv("NWC_DGRAD_PATCH");
+    char keep[16] = "";
+    if (was) snprintf(keep, sizeof keep, "%s", was);
+    const int bk = nwc_backend();
+    int bad = 0;
+    for (int c = 0; c < 4; c++) {
+        const int *k = K[c % 3], odd = c == 3;
+        const int64_t xs[5] = {2, 6, 8, 6, 8 + odd}, ws[5] = {5, 6, k[0], k[1], k[2]}, ys[5] = {2, 5, xs[2] / k[0], xs[3] / k[1], xs[4] / k[2]};
+        for (int m = 0; m < 3; m++) {
+            nwc_set_backend(m ? bk : BK_REF);
+            setenv("NWC_DGRAD_PATCH", m == 2 ? "1" : "0", 1);
+            nt_step_begin();
+            nt X = nt_input(NT_F32, 5, xs, x), W = nt_input(NT_F32, 5, ws, w), R = nt_input(NT_F32, 5, ys, r), d;
+            nt_grad(nt_sum_all(nt_mul(nt_conv(X, W, k, nullptr, nullptr, 1), R)), 1, &X, &d);
+            nt_out(d, g[m]);
+            nt_step_end();
+            nt_free_all();
+        }
+        const int64_t n = 2 * 6 * 8 * 6 * (8 + odd);
+        double e[3] = {0}, mx = 0;
+        for (int64_t i = 0; i < n; i++) {
+            mx = fmax(mx, fabs(g[0][i]));
+            for (int m = 1; m < 3; m++) { const double v = fabs((double)g[m][i] - g[0][i]); e[m] = v <= e[m] ? e[m] : v; }
+        }
+        printf("  %dx%dx%d%s: against the reference, direct %.1e, as a 1^3 conv %.1e\n", k[0], k[1], k[2], odd ? ", a voxel over" : "", e[1] / mx, e[2] / mx);
+        bad |= !(e[1] <= 1e-5 * mx && e[2] <= 1e-5 * mx) || mx == 0;
+    }
+    nwc_set_backend(bk);
+    if (was) setenv("NWC_DGRAD_PATCH", keep, 1);
+    else unsetenv("NWC_DGRAD_PATCH");
+    return bad;
+}
+NWC_TEST_F(dgrad_patch, NWC_T_QUICK | NWC_T_PLAIN);

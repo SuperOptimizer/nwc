@@ -1443,6 +1443,20 @@ nt nt_conv(nt x, nt w, const int *stride, const int *pad, const int *dil, int gr
     return sm ? sparse_mul(t, sm, Bo) : t;
 }
 
+/* a 3D conv that cuts its input into patches (kernel = stride, no pad; a U-Net's way down): its data gradient is a matrix product
+   a patch. As a direct data gradient it is a kernel a place of the patch, 8 for 2^3, each reading all of g and writing every
+   other voxel of its rows (16 x 8 at 256^3: 8.7 ms for 1.5 ms of traffic, RTX 5060 Ti). NWC_DGRAD_PATCH=0: so; 1: on any backend */
+static int dgrad_shuffled(const nt_node *f, const nt_node *g, const nt_node *w)
+{
+    const char *e = getenv("NWC_DGRAD_PATCH");
+    if (f->cv[10] != 3 || f->cv[9] != 1 || f->a[0] || g->rank != 5 || (e ? !strcmp(e, "0") : nwc_backend() != BK_GPU)) return 0;
+    int64_t n = 1;
+    for (int i = 0; i < 3; i++) {
+        if (w->shape[2 + i] != f->cv[i] || f->cv[3 + i] || f->cv[6 + i] != 1 || f->in[0]->shape[2 + i] != f->cv[i] * g->shape[2 + i]) return 0;
+        n *= f->cv[i];
+    }
+    return n > 1;
+}
 /* the gradients of a conv (grad.c): with respect to its input, from the output gradient g and the weights; with respect to
    its weights, from the input x and g. f is the forward conv node, whose geometry they share. */
 nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w)
@@ -1451,6 +1465,15 @@ nt nwc_conv_bwd_data(const nt_node *f, nt g, nt w)
     int64_t s[NT_MAXDIM];   /* (the input's shape; its channels the weights': grad.c may pass weights sliced to some of them) */
     memcpy(s, f->in[0]->shape, sizeof s);
     s[1] = w->shape[1] * f->cv[9];
+    if (dgrad_shuffled(f, g, w)) {   /* g through a 1^3 conv onto the input's channels at every place of the patch, then the patches laid out */
+        const int64_t *k = w->shape + 2, *o = g->shape + 2, C = w->shape[1], K = k[0] * k[1] * k[2];
+        nt wp = nt_reshape(nt_permute(w, (int[]){1, 2, 3, 4, 0}), 5, (int64_t[]){C * K, w->shape[0], 1, 1, 1});
+        nt_node *t = nwc_node(OP_CONV, NT_F32, 5, (int64_t[]){s[0], C * K, o[0], o[1], o[2]}, 2, (nt[]){g, wp});
+        set_cv(t, 3, nullptr, nullptr, nullptr, 1);
+        t->a[4] = f->a[4], t->a[5] = f->a[5];
+        nt y = nt_reshape(t, 8, (int64_t[]){s[0], C, k[0], k[1], k[2], o[0], o[1], o[2]});
+        return nt_reshape(nt_permute(y, (int[]){0, 1, 5, 2, 6, 3, 7, 4}), 5, s);
+    }
     nt_node *t = nwc_node(OP_CONV_BWD_DATA, NT_F32, f->in[0]->rank, s, 2, in);
     memcpy(t->cv, f->cv, sizeof t->cv);
     t->a[4] = f->a[4], t->a[5] = f->a[5];   /* (the forward conv's weight format) */

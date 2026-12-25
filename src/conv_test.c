@@ -108,14 +108,16 @@ static int conv_direct_body(void)
                                {2, 1, 32, 9, 11, 10, 3, 1, 1},  {1, 32, 1, 7, 9, 10, 3, 1, 1},  {1, 1, 16, 8, 8, 9, 3, 1, 2},
                                {1, 24, 24, 6, 9, 10, 3, 1, 1},  {2, 72, 24, 5, 8, 9, 3, 1, 1},  {1, 40, 16, 7, 6, 9, 3, 1, 1},
                                {1, 8, 16, 7, 6, 9, 3, 1, 1},   {1, 16, 8, 7, 6, 9, 3, 1, 1},   {1, 168, 96, 3, 8, 8, 3, 1, 1},
-                               {1, 120, 64, 5, 8, 9, 1, 0, 1}, {1, 64, 120, 5, 8, 9, 1, 0, 1}};
+                               {1, 120, 64, 5, 8, 9, 1, 0, 1}, {1, 64, 120, 5, 8, 9, 1, 0, 1},
+                               {2, 8, 32, 6, 8, 12, 2, 0, 2}};
     /* (1 input channel, the taps the mma's K (conv_cu.c plan tk) - a stem, a head whose data gradient has one, a strided stem
        that does not; then 24, 72 and 40 input channels, the K steps across the taps (plan kq): n2i's 24 x 24 and 72 x 24, its
        data gradient 24 x 72; 8 channels, a data gradient of 8, 168 (7 chunks of 24), and a 1^3 conv of 120 (and its data gradient):
-       5 chunks of 2 K steps, a bigger pack than the default's - winding's transposed 2^3 conv wrote past its buffer) */
+       5 chunks of 2 K steps, a bigger pack than the default's - winding's transposed 2^3 conv wrote past its buffer); and whole
+       2^3 patches, their data gradient a 1^3 conv (graph.c dgrad_shuffled) */
     int bad = 0;
     setenv("NWC_WINO", "0", 1);   /* (the direct conv: Winograd has its own tests) */
-    static const unsigned char f32[] = {1, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};   /* (f32's shapes in the trimmed set) */
+    static const unsigned char f32[] = {1, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};   /* (f32's shapes in the trimmed set) */
     for (int p = 0; p < 2; p++)
         for (size_t i = 0; i < sizeof c / sizeof *c; i++)
             if (!p || f32[i] || test_full())
