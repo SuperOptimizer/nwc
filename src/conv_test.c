@@ -133,6 +133,54 @@ static int test_conv_direct(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends wit
     return r;
 }
 NWC_TEST(conv_direct);
+/* a net's first conv on bytes: a volume folded to 8 channels, normed by two scalars, and beside it where there is anything - 16
+   channels of which each byte is two, staged a position at a time (conv_cu.c fst_pos); odd channel counts, no pads; weight gradients
+   whose tiles are dealt out in several waves of blocks (wg_loop) */
+static int test_conv_bytes(void)
+{
+    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    static const int c[][6] = {{1, 8, 20, 18, 22, 1}, {2, 16, 10, 24, 14, 1}, {1, 8, 48, 64, 64, 1}, {1, 5, 16, 14, 18, 0}};   /* N, Co, the volume, whether both halves */
+    int bad = 0;
+    setenv("NWC_WINO", "0", 1), setenv("NWC_GEMM", "bf16", 1);
+    for (size_t i = 0; i < sizeof c / sizeof *c; i++) {
+        const int64_t N = c[i][0], Co = c[i][1], D = c[i][2], H = c[i][3], W = c[i][4], Ci = c[i][5] ? 16 : 11, nx = N * D * H * W, ny = N * Co * D * H * W / 8, nw = Co * Ci * 27;
+        uint8_t *u = malloc((size_t)nx);
+        float *w = malloc(4 * (size_t)nw), *r = malloc(4 * (size_t)ny), *o[2];
+        for (int64_t j = 0; j < nx; j++) u[j] = (uint8_t)(j * 2654435761u >> 9 & 15);   /* (small whole numbers: every sum exact) */
+        for (int64_t j = 0; j < nw; j++) w[j] = wgrid(j, 3);
+        for (int64_t j = 0; j < ny; j++) r[j] = wgrid(j, 5);
+        for (int pass = 0; pass < 2; pass++) {
+            o[pass] = malloc(4 * (size_t)(ny + nw));
+            nwc_set_backend(pass ? BK_GPU : BK_REF);
+            nt Wt = nt_param("w", 5, (int64_t[]){Co, Ci, 3, 3, 3}), g;
+            nt_param_set(Wt, w);
+            nt_step_begin();
+            nt m = nt_input(NT_F32, 1, (int64_t[]){2}, (float[]){3, .5f}), v = nt_cast(nt_pixel_unshuffle(nt_input(NT_U8, 5, (int64_t[]){N, 1, D, H, W}, u), (int[]){2, 2, 2}), NT_F32);
+            nt fg = nt_cast(nt_gt(v, nt_const(0)), NT_F32), one[5];
+            for (int d = 0; d < 2; d++) one[d] = nt_reshape(nt_slice(m, (int64_t[]){d}, (int64_t[]){d + 1}), 5, (int64_t[]){1, 1, 1, 1, 1});
+            nt x = nt_concat(2, (nt[]){nt_mul(nt_mul(nt_sub(v, one[0]), one[1]), fg), fg}, 1);
+            if (Ci < 16) x = nt_slice(x, (int64_t[]){0, 3, 0, 0, 0}, (int64_t[]){N, 3 + Ci, D / 2, H / 2, W / 2});
+            nt y = nt_conv(x, Wt, (int[]){1, 1, 1}, (int[]){1, 1, 1}, nullptr, 1);
+            nt_grad(nt_sum_all(nt_mul(y, nt_input(NT_F32, 5, (int64_t[]){N, Co, D / 2, H / 2, W / 2}, r))), 1, (nt[]){Wt}, &g);
+            nt_out(y, o[pass]), nt_out(g, o[pass] + ny);
+            nt_step_end(), nt_free_all();
+        }
+        double e[2] = {0}, s[2] = {0};
+        for (int64_t j = 0; j < ny + nw; j++) {
+            const int t = j >= ny;
+            const double d = fabs((double)o[0][j] - o[1][j]);
+            s[t] = fmax(s[t], fabs((double)o[0][j])), e[t] = fp_le(d, e[t]) ? e[t] : d;
+        }
+        const int ok = fp_le(e[0], 1e-5 * s[0]) && fp_le(e[1], 1e-5 * s[1]) && s[0] > 0 && s[1] > 0;
+        printf("  bytes N%d %d -> %d %dx%dx%d: fwd %.1e wgrad %.1e%s\n", (int)N, (int)Ci, (int)Co, (int)D / 2, (int)H / 2, (int)W / 2, e[0] / s[0], e[1] / s[1], ok ? "" : " FAIL");
+        bad |= !ok;
+        free(u), free(w), free(r), free(o[0]), free(o[1]);
+    }
+    unsetenv("NWC_WINO"), unsetenv("NWC_GEMM"), unsetenv("NWC_DCONV_ANY");
+    nwc_set_backend(BK_CPU);
+    return bad;
+}
+NWC_TEST_F(conv_bytes, NWC_T_PLAIN);   /* (it sets NWC_GEMM itself; NWC_ACT's formats do not hold these values) */
 /* the tuner's variants (conv_cu.c plan: tiles, warps, channel chunks, two-stage rings, launch bounds, staging batches, voxel
    chunks), forced with NWC_DCV on every conv of a case (a variant that does not fit a kernel leaves it at its default), in bf16,
    f32 and with e4m3 inputs on the block-scaled mma; each against the reference as conv_direct */

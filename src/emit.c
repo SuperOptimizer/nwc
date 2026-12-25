@@ -3224,6 +3224,27 @@ char *nwc_cu_sub(const kern *k, int root, int ind)
     return b.s;
 }
 
+/* ... of root with variable v at 0 .. n - 1, all in one block: what two of the values share is there once (a voxel's grey and whether
+   there is any, two channels of one byte), and what depends on v alone is folded (which piece of a concatenation, its clamps).
+   Value i is t<id[i]> */
+char *nwc_cu_sub_each(const kern *k, int root, int v, int n, int *id, int ind)
+{
+    kern *c = malloc(sizeof *c);
+    if (!c) nwc_fail("out of memory");
+    *c = *k;
+    x_clone(&c->p, &k->p);
+    int all = -1;
+    for (int i = 0; i < n; i++) {
+        id[i] = x_subst(&c->p, root, v, x_ci(&c->p, i));
+        all = all < 0 ? id[i] : x_node(&c->p, (xn){.k = X_BIN, .ty = TY_F, .op = B_ADD, .a = all, .b = id[i]});   /* (one root over all of them; the sum itself is dead) */
+    }
+    dfk = nullptr;
+    char *s = nwc_cu_sub(c, all, ind);
+    dfk = nullptr;
+    x_free(&c->p), free(c);
+    return s;
+}
+
 /* the statements of the subexpression at root, in a block of their own (so names t<id> never collide), its value t<root> */
 static void mark_reach(const kern *k, int e, char *u)
 {

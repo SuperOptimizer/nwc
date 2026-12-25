@@ -510,7 +510,13 @@ static void plan(const kern *k, dplan *c)
         const int64_t cb = c->cbm * cdiv(c->Ci, c->BN);
         /* (Ada: half the voxel chunks, fewer atomics, -17 % on the nets' weight gradients; the RTX A5000's tuner picks it too, but
            on its nets it was neutral) */
-        int64_t ch = cdiv((dv[7] ? dv[7] : sm8x() == 2 ? 2 : 4) * sms(), cb);
+        int m = dv[7] ? dv[7] : sm8x() == 2 ? 2 : 4;
+        /* (up to four times as many where their partial sums, a row of weights a chunk written and read, stay under 1 / 32 of the
+           input: the chunks left over when most SMs are done then weigh less. 16 x 8 at 256^3 6.7 -> 4.6 ms) */
+        if (!dv[7] && c->bf)
+            for (const double in = (double)c->N * ((double)c->Ci * (double)(c->X[0] * c->X[1] * c->X[2]) + (double)c->Co * (double)(c->O[0] * c->O[1] * c->O[2]));
+                 m < 16 && 64. * 2 * m * sms() / (double)cb * (double)(c->Ci * c->Co * c->T) <= in;) m *= 2;
+        int64_t ch = cdiv(m * sms(), cb);
         if (!dv[7]) {   /* (whole waves of its blocks, MB an SM: papyrus' 48x16 at 256^3 was 330 blocks on 164 places, a third wave of 2) */
             const int64_t sl = (int64_t)c->MB * sms(), w = ch * cb / sl;
             if (w >= 1 && w * sl / cb >= 1) ch = w * sl / cb;
@@ -2310,9 +2316,65 @@ static void fst_piece(sbuf *b, const jprog *p, const kern *k, const dplan *c, co
     if (ok) sb(b, "%*s    if (!(%s)) s%d = -1;\n", ind, "", ok, j);
     sb(b, "%*s}\n", ind, "");
 }
+/* a conv of one chunk whose input is an expression over row-major buffers: a thread stages a position with all its channels, each
+   channel put into the expression as the text is written (emit.c nwc_cu_sub_each). An element a pair of channels chose the piece of
+   a concatenation at run time and loaded a byte twice, once for the grey and once for whether there is any: ~100 instructions a
+   value in the winding net's first conv, over half its time. NWC_STAGE_POS=0: not */
+enum { SPOS = 32 };
+static int stage_pos(void)
+{
+    static int on = -1;
+    if (on < 0) on = !(getenv("NWC_STAGE_POS") && !strcmp(getenv("NWC_STAGE_POS"), "0"));
+    return on;
+}
+static int fst_pos_ok(const jprog *p, const kern *k, const dplan *c)
+{
+    return stage_pos() && c->ST == 1 && c->Cip <= c->CK && c->Ci <= SPOS && !c->tk && !c->wino && cl_plain(p, k) < 0 && !reads_cl(p, k, k->ga);
+}
+static void fst_pos(sbuf *b, const kern *k, const dplan *c, const char *dst, int ind)
+{
+    const int NPOS = c->PZ * c->PY * c->PX, ni = (NPOS + c->nthr - 1) / c->nthr, W = c->CK / 2, U = 2, vw = c->SW % 4 || W % 4 ? c->SW % 2 || W % 2 ? 1 : 2 : 4;
+    int id[SPOS];
+    char *tx = nwc_cu_sub_each(k, k->ga, 1, (int)c->Ci, id, ind + 12);
+    for (int j0 = 0; j0 < ni; j0 += U) {
+        sb(b, "%*s{\n", ind, "");
+        for (int j = j0; j < ni && j < j0 + U; j++) {
+            sb(b, "%*s    uint32_t", ind, "");
+            for (int w = 0; w < W; w++) sb(b, "%s w%d_%d = 0u", w ? "," : "", j, w);
+            sb(b, ";\n%*s    const int e%d = threadIdx.x + %d;\n%*s    ", ind, "", j, j * c->nthr, ind, "");
+            if ((j + 1) * c->nthr > NPOS) sb(b, "if (e%d < %d) ", j, NPOS);   /* (the last piece: nothing evaluated past the end) */
+            sb(b, "{\n%*s        const int q = e%d;\n", ind, "", j);
+            halo_pos(b, c, "q", ind + 8);
+            sb(b, "%*s        const int64_t v0 = n, v2 = iz < 0 ? 0 : iz < %lld ? iz : %lld, v3 = iy < 0 ? 0 : iy < %lld ? iy : %lld, v4 = ix < 0 ? 0 : ix < %lld ? ix : %lld;\n", ind, "",
+               (long long)c->X[0], (long long)c->X[0] - 1, (long long)c->X[1], (long long)c->X[1] - 1, (long long)c->X[2], (long long)c->X[2] - 1);
+            sb(b, "%*s        {\n%s", ind, "", tx);
+            for (int w = 0; w < W && 2 * w < c->Ci; w++) {
+                sb(b, "%*s            w%d_%d = dc_pk(inb ? t%d : 0.0f, ", ind, "", j, w, id[2 * w]);
+                if (2 * w + 1 < c->Ci) sb(b, "inb ? t%d : 0.0f);\n", id[2 * w + 1]);
+                else sb(b, "0.0f);\n");
+            }
+            sb(b, "%*s        }\n%*s    }\n", ind, "", ind, "");
+        }
+        for (int j = j0; j < ni && j < j0 + U; j++) {
+            sb(b, "%*s    if (e%d < %d) {\n%*s        uint32_t *const o = &%s[e%d * %d];\n", ind, "", j, NPOS, ind, "", dst, j, c->SW);
+            for (int w = 0; w < W; w += vw) {
+                if (vw == 1) sb(b, "%*s        o[%d] = w%d_%d;\n", ind, "", w, j, w);
+                else if (vw == 2) sb(b, "%*s        *(uint2 *)&o[%d] = make_uint2(w%d_%d, w%d_%d);\n", ind, "", w, j, w, j, w + 1);
+                else sb(b, "%*s        *(uint4 *)&o[%d] = make_uint4(w%d_%d, w%d_%d, w%d_%d, w%d_%d);\n", ind, "", w, j, w, j, w + 1, j, w + 2, j, w + 3);
+            }
+            sb(b, "%*s    }\n", ind, "");
+        }
+        sb(b, "%*s}\n", ind, "");
+    }
+    free(tx);
+}
 /* the whole chunk at c0 into dst: unrolled, the loads of a batch of U elements, then their stores */
 static void fst_all(sbuf *b, const jprog *p, const kern *k, const dplan *c, const char *c0, const char *dst, int ind)
 {
+    if (fst_pos_ok(p, k, c)) {
+        fst_pos(b, k, c, dst, ind);
+        return;
+    }
     const int tot = fst_total(p, k, c), ni = (tot + c->nthr - 1) / c->nthr, U = c->U;
     for (int j0 = 0; j0 < ni; j0 += U) {
         sb(b, "%*s{\n", ind, "");
@@ -3499,10 +3561,19 @@ static void wg_head(sbuf *b, const dplan *c, const char *ty)
 typedef void wg_grp(sbuf *, const dplan *, int gi);
 static void wg_loop(sbuf *b, const jprog *p, const kern *k, const dplan *c, int G, wg_grp *grp, const char *ty)
 {
-    sb(b, "    const int64_t tb = (int64_t)blockIdx.x * %lld, te = tb + %lld < %lld ? tb + %lld : %lld;\n", (long long)c->tpc, (long long)c->tpc,
-       (long long)c->ntile, (long long)c->tpc, (long long)c->ntile);
+    /* the tiles dealt out: a wave of R blocks shares a stretch of them, block r the tiles r, r + R .. of it, so what runs at once lies
+       together and finds more of its halo in the cache (the winding net's at 512^3: 1 ms of 30, RTX 5060 Ti). NWC_WG_DEAL=0: a stretch a
+       block */
+    const char *de = getenv("NWC_WG_DEAL");
+    const long long sl = (long long)c->MB * sms(), R = de && !strcmp(de, "0") ? 1 : c->chunks < sl ? c->chunks : sl, tw = R * c->tpc, last = c->chunks / R * R;
+    if (R == 1) sb(b, "    const int64_t ts = 1, tb = (int64_t)blockIdx.x * %lld, te = tb + %lld < %lld ? tb + %lld : %lld;\n", (long long)c->tpc, (long long)c->tpc, (long long)c->ntile, (long long)c->tpc, (long long)c->ntile);
+    else {
+        if (last < c->chunks) sb(b, "    const int64_t ts = blockIdx.x < %lldu ? %lld : %lld;\n", last, R, c->chunks - last);
+        else sb(b, "    const int64_t ts = %lld;\n", R);
+        sb(b, "    const int64_t tw = (int64_t)(blockIdx.x / %lldu) * %lld, tb = tw + blockIdx.x %% %lldu, te = tw + %lld < %lld ? tw + %lld : %lld;\n", R, tw, R, tw, (long long)c->ntile, tw, (long long)c->ntile);
+    }
     if (c->ST == 1) {
-        sb(b, "    for (int64_t tile = tb; tile < te; tile++) {\n        %s *const gs = gs0, *const xs = xs0;\n", ty);
+        sb(b, "    for (int64_t tile = tb; tile < te; tile += ts) {\n        %s *const gs = gs0, *const xs = xs0;\n", ty);
         sb(b, "        {\n");
         wg_tile(b, c, "tile", 12);
         sb(b, "            __syncthreads();\n");
@@ -3519,11 +3590,11 @@ static void wg_loop(sbuf *b, const jprog *p, const kern *k, const dplan *c, int 
     wg_tile(b, c, "tb", 8);
     wg_stage(b, p, k, c, "gs0", "xs0", 8);
     sb(b, "    }\n");
-    sb(b, "    for (int64_t tile = tb, it = 0; tile < te; tile++, it++) {\n        __syncthreads();\n");
+    sb(b, "    for (int64_t tile = tb, it = 0; tile < te; tile += ts, it++) {\n        __syncthreads();\n");
     sb(b, "        %s *const gs = gs0 + (it & 1) * %zu, *const xs = xs0 + (it & 1) * %zu;\n", ty, bw, bw);
     sb(b, "        %s *const gn = gs0 + (~it & 1) * %zu, *const xn = xs0 + (~it & 1) * %zu;\n", ty, bw, bw);
-    sb(b, "        const int nx = tile + 1 < te;\n");
-    wg_tile(b, c, "nx ? tile + 1 : tile", 8);   /* the last tile stages itself again, stores nothing */
+    sb(b, "        const int nx = tile + ts < te;\n");
+    wg_tile(b, c, "nx ? tile + ts : tile", 8);   /* the last tile stages itself again, stores nothing */
     for (int gi = 0, pl = 0, ps = 0; gi < G; gi++) {
         for (; pl < NI && pl * G / NI <= gi; pl++) {
             const int x = pl >= n0, e = x ? pl - n0 : pl;
