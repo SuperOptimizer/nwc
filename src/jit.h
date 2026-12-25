@@ -112,6 +112,8 @@ typedef struct {
                                          sums them in order: lower.c dw_partials); 0: added atomically into the output. CONV weight
                                          gradient: [chunk][weights], wpartn rows (its chunks at most; lower.c conv_partials) */
     int wpartn;
+    int wsw;                          /* CONV weight gradient: g and x in each other's places (lower.c wg_swaps): dc with them so, the
+                                         sums' output and input channel and taps turned back as they are stored (conv_cu.c wg_store) */
     int wzn, wzs;                     /* wgq: the pair's z-chunk wzs of wzn (lower.c NWC_WGQ_ZCAP; conv_cu.c wq_zc), 0 0 the whole volume */
     int wxd;                          /* wgq (CONVW prep and its CONV): x read by the CONV itself from its stored e4m3 slot (its ga), rounded
                                          along x in shared memory; the prep rounds g only (conv_cu.c nwc_wgq_xdirect) */

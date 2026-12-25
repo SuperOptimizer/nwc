@@ -117,6 +117,8 @@ typedef struct {
     int kq, NS;                  /* bf16 forward, chunks of CK = 8 (mod 16) channels (24, 40; 72 as three 24s): the mma's K steps of 16 run
                                     across the taps, 8 channels each half (the halves' ldmatrix rows a lane apart), not CK padded to 16
                                     a tap: n2i's 24 x 24 convs ran 27 x 2 steps a chunk, a quarter zeros; NS the K steps a chunk */
+    int sw;                      /* bf16 forward, 8 output channels or fewer: the mma's 16 rows are 16 voxels (two rows of x, as ldmatrix
+                                    brings them) and its 8 columns the output channels, not 16 rows for 8 channels: half as many mma */
     int tp, TU;                  /* mx 2, input channels an odd number of 32-blocks: K 64 = a pair of taps x 32 channels (ultra's conv.cu),
                                     chunks of 32 channels, 16 bytes a position; TU the K units a chunk (tap pairs; else the taps) */
 } dplan;
@@ -389,6 +391,10 @@ static void plan(const kern *k, dplan *c)
                 c->NS = (c->T * (c->CK / 8) + 1) / 2;
             }
         }
+        /* (a plain epilogue: fwd_epilogue_sw. NWC_CONV_SW=0: not) */
+        const char *swe = getenv("NWC_CONV_SW");
+        c->sw = k->kind == K_CONV && c->Co <= 8 && c->BM == 16 && c->WM == 1 && c->NT % 2 == 0 && !c->mx && !c->sp && !c->tk && !c->kq && !c->qo && !c->vs && !c->msk && !k->msk && !k->dph[0] &&
+                !k->nst && !k->q2 && !k->vn && !k->nos && !(swe && !strcmp(swe, "0"));
         if (c->sq && !c->mx && !any_dv(dv)) nwc_fail("conv: a staged rounding needs the block-scaled kernel (%d n tiles)", c->NT);
         c->f8 = c->mx && !nwc_gpu_has(GPU_MXMMA);
         /* the block-scaled kernel at 128 registers spills (2x slower); tap pairs do not (32x32 at 128^3 with a stored output and its
@@ -2221,6 +2227,30 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c,
     sb(b, "}\n");
 }
 
+/* plan sw: value 2 h + x of fragment j is voxel (rz, ry + 2 j + h, g), channel 2 t + x */
+static void fwd_epilogue_sw(sbuf *b, const jprog *p, const kern *k, const dplan *c)
+{
+    epi_coords(b, c, 1, 0);
+    char oi[512];
+    out_at(oi, sizeof oi, p, k, c, "oz", "oy", "ox");
+    for (int j = 0; j < c->NT / 2; j++)
+        for (int h = 0; h < 2; h++)
+            for (int x = 0; x < 2; x++) {
+                sb(b, "    {\n        const int64_t co = 2 * t + %d;\n        const int oz = z0 + rz, oy = y0 + ry + %d, ox = x0 + g;\n", x, 2 * j + h);
+                sb(b, "        if (co < %lld && oz < %lld && oy < %lld && ox < %lld) {\n            const int64_t o = %s;\n", (long long)c->Co, (long long)c->O[0], (long long)c->O[1],
+                   (long long)c->O[2], oi);
+                if (k->oex) {
+                    char *ot = stat_text(k, k->oex, 16);
+                    sb(b, "            const int64_t v10 = n, v11 = co, v12 = oz, v13 = oy, v14 = ox;\n            const float ev = d0_%d_%d;\n%s", j, 2 * h + x, ot);
+                    sb(b, "            b%d[o] = t%d;\n", k->out, k->oex);
+                    free(ot);
+                } else sb(b, "            b%d[o] = d0_%d_%d;\n", k->out, j, 2 * h + x);
+                sb(b, "        }\n    }\n");
+            }
+    if (epi_reload()) sb(b, "    }\n");
+    sb(b, "}\n");
+}
+
 /* the bf16 forward form's staging: element e of the chunk at channel c0 (an expression) into the words at dst. Mode 0 loads and
    stores; 1 loads into registers suffixed j (declared before, s<j> the word to store or -1); 2 stores them. A plain channels-last
    f32 input goes 4 channels a load (u: 2 words), any other 2 channels (lo, hi: a word) */
@@ -2389,7 +2419,9 @@ static void fwd_chunk(sbuf *b, const jprog *p, const kern *k, const dplan *c, in
             const int off = (((tz * c->PY + ty + c->S[1] * j) * c->PX + halo_x(c, tx)) * c->SW + kc * 8) * 4;
             sb(b, "%*s    { uint32_t b0, b1, b2, b3;\n", ind, "");
             sb(b, "%*s      asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lb));\n", ind, "", off);
-            for (int i = 0; i < c->MT; i++)
+            if (c->sw)   /* (the rows' two halves of K as an A fragment; the packed weights' rows 0 .. 7 as a B one) */
+                sb(b, "%*s      const uint4 av = make_uint4(b0, b2, b1, b3); DC_MMA(d0_%d, av, a0.x, a0.z);\n", ind, "", j / 2);
+            for (int i = 0; !c->sw && i < c->MT; i++)
                 sb(b, "%*s      DC_MMA(d%d_%d, a%d, b0, b1); DC_MMA(d%d_%d, a%d, b2, b3);\n", ind, "", i, j, i, i, j + 1, i);
             sb(b, "%*s    }\n", ind, "");
         }
@@ -2454,7 +2486,7 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
         sb(b, "    const uint32_t *we = (const uint32_t *)b%d + %lldll + ((int64_t)(cb * %d + wm * %d) * %lld) * 32 + l;\n", k->aux,
            (long long)(c->Cop / 16 * c->T * KC * 128), c->BM / 16, c->MT, (long long)(c->T * KC));
     for (int i = 0; i < c->MT; i++)
-        for (int j = 0; j < c->NT; j++) sb(b, "    float d%d_%d_0 = 0.f, d%d_%d_1 = 0.f, d%d_%d_2 = 0.f, d%d_%d_3 = 0.f;\n", i, j, i, j, i, j, i, j);
+        for (int j = 0; j < (c->sw ? c->NT / 2 : c->NT); j++) sb(b, "    float d%d_%d_0 = 0.f, d%d_%d_1 = 0.f, d%d_%d_2 = 0.f, d%d_%d_3 = 0.f;\n", i, j, i, j, i, j, i, j);
     if (c->tk) {
         fwd_tk(b, p, k, c);
         fwd_epilogue(b, p, k, c, c->WM, 0);
@@ -2465,7 +2497,8 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    for (int c0 = 0, it = 0; c0 < %lld; c0 += %d, it++) {\n", (long long)c->Cip, c->CK);
     fwd_chunk(b, p, k, c, KC, 8);
     sb(b, "    }\n    }\n");
-    fwd_epilogue(b, p, k, c, c->WM, 0);
+    if (c->sw) fwd_epilogue_sw(b, p, k, c);
+    else fwd_epilogue(b, p, k, c, c->WM, 0);
 }
 /* mx with an input stored e2m1 (NWC_ACT=mx4; cl a multiple of 8): every e2m1 value is an e4m3 one under the same block scale, so
    staging widens the codes (8 nibbles a word load, a byte permute through the 8 magnitudes and the sign bits) and the kernel is
@@ -3506,6 +3539,16 @@ static void wg_loop(sbuf *b, const jprog *p, const kern *k, const dplan *c, int 
 
 static void wg_store(sbuf *b, const kern *k, const dplan *c, const char *co, const char *ci, const char *tx, const char *v)
 {
+    if (k->wsw) {   /* (W[ci][co][K - 1 - tap]) */
+        char at[384];
+        const long long K0 = c->K[0], K1 = c->K[1], K2 = c->K[2], w = c->Co * c->Ci * K0 * K1 * K2;
+        snprintf(at, sizeof at, "((%s * %lld + %s) * %lld + (%lld - wz)) * %lld + (%lld - wy) * %lld + (%lld - %s)", ci, (long long)c->Co, co, K0, K0 - 1, K1 * K2, K1 - 1, K2, K2 - 1, tx);
+        sb(b, "    if (%s < %lld && %s < %lld) ", co, (long long)c->Co, ci, (long long)c->Ci);
+        if (k->wpart) sb(b, "b%d[(int64_t)blockIdx.x * %lldll + %s] = %s;\n", k->wpart - 1, w, at, v);
+        else if (c->chunks > 1) sb(b, "atomicAdd(&b%d[%s], %s);\n", k->out, at, v);
+        else sb(b, "b%d[%s] = %s;\n", k->out, at, v);
+        return;
+    }
     char at[256];
     snprintf(at, sizeof at, "b%d[((%s * %lld + %s) * %lld + wz) * %lld + wy * %lld + %s]", k->out, co, (long long)c->Ci, ci, (long long)c->K[0],
              (long long)(c->K[1] * c->K[2]), (long long)c->K[2], tx);

@@ -1279,9 +1279,20 @@ static void dg_epi_setup(lw *L, nt_node *c, nt_node *q, kern *cw)
 /* one direct conv (and the CONVW kernel packing its weights) into L->k on: geometry dc, phase dph, the flipped taps of a data
    gradient W[tap0 - S v]; sy the node whose statistics (and, a QUANT, whose stored format: kern qo) its
    epilogue adds; Q (or null) the phases of a space-to-depth (s2d_geo) */
-static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], const int64_t dph[9], const int64_t tap0[3], const int64_t *Q, int xq)
+/* a weight gradient's mma has 16 rows for g's channels and 8 columns for x's: 16 -> 8 channels (a net's first conv) left half its
+   rows empty. The sum is the same with the two in each other's places - g the input, x the output, the taps counted from the other
+   end (W'[ci][co][K - 1 - tap], pad K - 1 - P) - so they are where that takes fewer products a tap. NWC_WG_SWAP=0: not */
+static int wg_swaps(const int64_t dc[16])
+{
+    const char *e = getenv("NWC_WG_SWAP");
+    const int64_t a = (dc[3] + 15) / 16 * ((dc[2] + 7) / 8), b = (dc[2] + 15) / 16 * ((dc[3] + 7) / 8);
+    return b < a && dc[13] < dc[10] && dc[14] < dc[11] && dc[15] < dc[12] && !(e && !strcmp(e, "0"));
+}
+static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc_[16], const int64_t dph[9], const int64_t tap0[3], const int64_t *Q, int xq)
 {
     jprog *p = L->p;
+    int64_t dc[16];
+    memcpy(dc, dc_, sizeof dc);
     const int wg = t->op == OP_CONV_BWD_WEIGHT, bd = t->op == OP_CONV_BWD_DATA;
     nt_node *X = t->in[0];
     int v[10];
@@ -1392,6 +1403,12 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         c->out = out, c->p.prog = p, c->aux = ws;
     }
     kern *k = L->k;
+    const int sw = wg && !Q && xq < 0 && !conv_strided(t) && !fma && gm && !strcmp(gm, "bf16") && p->backend == BK_GPU && wg_swaps(dc);
+    if (sw) {
+        dc[2] = dc_[3], dc[3] = dc_[2];
+        for (int d = 0; d < 3; d++) dc[4 + d] = dc_[7 + d], dc[7 + d] = dc_[4 + d], dc[13 + d] = dc_[10 + d] - 1 - dc_[13 + d];
+        k->wsw = 1;
+    }
     k->kind = K_CONV, k->dmx = dmx, k->dfma = fma, k->w8 = t->a[5] == NWC_W_E4M3, k->dsp = dsp, k->wino = dir, k->bd = bd;
     memcpy(k->dc, dc, sizeof k->dc);
     memcpy(k->dph, dph, sizeof k->dph);
@@ -1401,7 +1418,7 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         int f = v[0];
         for (int d = 1; d < 5; d++) f = x_bin(&k->p, B_ADD, x_bin(&k->p, B_MUL, f, x_ci(&k->p, dc[d == 1 ? 2 : 2 + d])), v[d]);
         k->ga = x_load(&k->p, xq, f);
-    } else k->ga = Q ? s2d_x(L, t, v, Q) : expr(L, sq ? X->in[0] : X, v, 0);
+    } else k->ga = Q ? s2d_x(L, t, v, Q) : expr(L, sq ? X->in[0] : sw ? t->in[1] : X, v, 0);
     if (sq) k->sxl = staged_load(L, k, v, dc), k->sqseed = (uint64_t)X->a[2];
     if (sy != t && L->vn && L->vn[t->lix - 1] == sy->lix) {
         k->vn = 1;   /* (find_vnorm: its value after the sums, below; a stored format's, kern qo / qx) */
@@ -1435,7 +1452,7 @@ static void dconv_one(lw *L, nt_node *t, nt_node *sy, const int64_t dc[16], cons
         k->s2d = 1;
         k->tmacs = (double)dc[1] * (double)nwc_numel(wg ? t : t->in[1]) * (double)(dc[7] * dc[8] * dc[9]);
     }
-    if (wg) k->gbx = expr(L, t->in[1], v + 5, 0);
+    if (wg) k->gbx = expr(L, sw ? X : t->in[1], v + 5, 0);
     if (wg || dph[0]) return;
     /* block sparsity (nt_sparse_begin): the mask's buffer, if it has one, row-major f32, and the conv's one user the masking MUL */
     if (mask_ok(L, t)) {
