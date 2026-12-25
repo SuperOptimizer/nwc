@@ -40,6 +40,7 @@ Scope: the 27 net entries in the task list (about 33 distinct networks, counting
 | 28 | ss3d_painter (SS3D painter, test / benchmark net) | vincentl065/synthetic-scrolls-3d painter/common.py, inflate.py; examples/ss3d_paint.c | CT-like 96^3 blocks painted around a sheet geometry (EDM diffusion, 24 Heun steps) | 2D FiLM GN U-Net 64-256 with self-attention at the 2 coarsest levels + 27 Z couplings, 42.9M | 4 x 32 slices of 96^2 | bf16 autocast |
 | 29 | scrollsr (2x CT super-resolution, inference) | JasonW25/Scroll-Super-Resolution (MIT) upscaler/model.py, upscale.py; examples/nets/scrollsr.c | 2x upscaling + sharpening of overview CT | 3-level GN U-Net (base 16/32/48) on [z, DoG(z)], trilinear 2x head | 96^3 tiles, overlap 24, Hann-blended | bf16 autocast (theirs) |
 | 30 | inkpaint (2.4 um ink inpainting) | examples/inkpaint.h, examples/inkpaint.c | repaints a thin shell on the recto surface of real CT, conditioned on context, sheet geometry, a 3-state ink map and a scroll style (rectified flow) | 3D FiLM GN U-Net 32-256, convolutions only, 25.6M | 4 x 64^3 | f32 reference; 8 / 4-bit target |
+| 31 | slicenet (whole-slice turns and sheet lines) | include/nt_slice.h, lib/slicenet.c, examples/slicenet.c | a scroll's whole cross-section, cut to the papyrus and never shrunk, one slice a step: sheet lines at full size, turn numbers at a quarter (a Poisson solve of predicted steps) | 2D GN U-Net 96-480 on 4 x 4 folded pixels, 4 attention blocks at 1/128 | up to 10240 x 10240, any shape | bf16 / fp8 |
 
 ## Layer lists
 
