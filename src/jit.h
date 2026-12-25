@@ -548,3 +548,8 @@ void nwc_lint_kernel(int id, const char *what, const char *kn, double t, double 
 void nwc_lint_report(void);
 void nwc_conv_lint(const jprog *p, int ki);   /* conv_cu.c: a built conv's remarks */
 void nwc_gemm_lint(const jprog *p, int ki);   /* emit.c: a built GEMM's remarks (its schedule p->cfg[ki]) */
+/* the top 53 bits of h as a fraction, rounded once (to even) to a float, in 32-bit integers: h moved up so that its first bit leads,
+   the upper half with the lower one's bits as one sticky bit made a float, times 2^-(32 + z). NWC_CLZ(0) is 32: what is left then
+   has 21 bits and is exact. Here for emit.c's text and for the test */
+#define NWC_UNIT_BODY { h &= ~0x7ffull; const int z = NWC_CLZ((unsigned)(h >> 32)); h <<= z; \
+    return (float)((unsigned)(h >> 32) | (unsigned)((unsigned)h != 0u)) * nwc_float((uint32_t)(95 - z) << 23); }

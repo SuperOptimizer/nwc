@@ -25,6 +25,8 @@ static void sb(sbuf *b, const char *fmt, ...)
 }
 
 /* helpers both targets share; F marks a function (static inline, and __device__ in CUDA) */
+#define UNIT_STR1(...) #__VA_ARGS__
+#define UNIT_STR(...) UNIT_STR1(__VA_ARGS__)
 static const char prelude[] =
     "typedef union { float f; uint32_t u; } nwc_fu;\n"
     "F uint32_t nwc_bits(float f) { nwc_fu x; x.f = f; return x.u; }\n"
@@ -38,7 +40,11 @@ static const char prelude[] =
     "F uint64_t nwc_hash(uint64_t seed, uint64_t i) {\n"
     "    uint64_t z = seed ^ (i + 1) * 0x9e3779b97f4a7c15ull;\n"
     "    z = (z ^ z >> 30) * 0xbf58476d1ce4e5b9ull; z = (z ^ z >> 27) * 0x94d049bb133111ebull; return z ^ z >> 31; }\n"
-    "F float nwc_rand(uint64_t seed, uint64_t i) { return (float)((double)(nwc_hash(seed, i) >> 11) * 0x1p-53); }\n"
+    /* (float)((double)(h >> 11) * 0x1p-53). A consumer GPU does doubles at a 64th of its rate - the three operations were most of a
+       random field's kernel - so there the same rounding in integers, NWC_UNIT_BODY */
+    "#ifdef NWC_HW_CODEC\n#define NWC_CLZ __clz\nF float nwc_unit(uint64_t h) " UNIT_STR(NWC_UNIT_BODY) "\n"
+    "#else\nF float nwc_unit(uint64_t h) { return (float)((double)(h >> 11) * 0x1p-53); }\n#endif\n"
+    "F float nwc_rand(uint64_t seed, uint64_t i) { return nwc_unit(nwc_hash(seed, i)); }\n"
     "F int64_t nwc_f2i(float x, int u8) {\n"
     "    if (!nwc_fin(x)) return 0;\n"
     "    float t = truncf(x);\n"

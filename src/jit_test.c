@@ -1257,6 +1257,40 @@ static int test_udiv_magic(void)
 }
 NWC_TEST_F(udiv_magic, NWC_T_QUICK);
 
+/* a random field's floats: the integer rounding the GPU uses (jit.h NWC_UNIT_BODY) is that of the double formula for every count
+   of leading zeros, at the ties and beside them; and nt_rand on this backend gives the formula's bits */
+static float nwc_float(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+#define NWC_CLZ(x) ((x) ? __builtin_clz(x) : 32)
+static float unit_int(uint64_t h) NWC_UNIT_BODY
+static int test_rand_unit(void)
+{
+    uint64_t r = 88172645463325252ull;
+    int bad = 0;
+    for (int i = 0; i < 3000000 && bad < 5; i++) {
+        r ^= r << 13, r ^= r >> 7, r ^= r << 17;
+        const int z = i % 65, k = (int)(r >> 58) % 8;
+        uint64_t h = z > 63 ? 0 : (r << 6 | 1ull << 63) >> z;
+        /* (after 24 bits: a half exactly, one under it, one over it, ones all the way) */
+        if (k < 4 && z < 40) {
+            const uint64_t u = 1ull << (63 - z), low = u >> 23, half = low >> 1;
+            h = (h & ~(low - 1)) | (k == 0 ? half : k == 1 ? half - 1 : k == 2 ? half + (1ull << 11) : low - 1);
+            if (i & 1) h |= u - low;   /* (the mantissa all ones: up to the next power) */
+        }
+        const float a = (float)((double)(h >> 11) * 0x1p-53), b = unit_int(h);
+        if (memcmp(&a, &b, 4)) printf("  %016llx: %a, not %a\n", (unsigned long long)h, (double)b, (double)a), bad++;
+    }
+    enum { N = 1 << 20 };
+    float *o = malloc(4 * (size_t)N);
+    nt_step_begin(), nt_out(nt_rand(2, (int64_t[]){1024, N / 1024}, 77), o), nt_step_end();
+    for (int i = 0; i < N && bad < 5; i++) {
+        const float a = (float)((double)(nwc_hash(77, (uint64_t)i) >> 11) * 0x1p-53);
+        if (memcmp(&a, o + i, 4)) printf("  nt_rand[%d]: %a, not %a\n", i, (double)o[i], (double)a), bad++;
+    }
+    free(o), nt_free_all();
+    return bad != 0;
+}
+NWC_TEST_F(rand_unit, NWC_T_QUICK);
+
 /* nt_step_end_async with big outputs (jit.c big_launch: past 64 MB each is copied on the device and downloaded on the copy
    stream while the next step runs): y = 2 x + s (s the step) and a small sum, 4 steps launched back to back, each into its
    own buffers (one page-locked, one malloc'd), all delivered as a synchronous step computes them */
