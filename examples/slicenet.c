@@ -3,6 +3,8 @@
                          crop=1024 cropsteps=0 mix=0]   (windows of crop pixels with sheet lines: for the first cropsteps steps, then a share mix of them)
      slicenet eval CKPT data=LIST [dump=DIR]       scores each slice whole; dump: the outputs, for other scorers
      slicenet bench H W [C=1 steps=5 infer=0]      random data: seconds a step and the memory plan
+     slicenet field CKPT|random data=LIST [n=3 points=4]   how far from an output the picture still moves it (include/nt_field.h)
+     slicenet spirals DIR N H W C TURNS SEED      made-up slices of C neighbours: DIR/sNNN.slc, DIR/LIST
      slicenet check data=LIST [aug=1 dump=DIR]     builds the samples only (no net), prints them
    LIST: a text file, a slice file a line ('#': skipped). train draws a list at random, then a slice of it: name one list a source.
    Slice files (.slc): the text line "SLC1 C H W cy cx hand real phoff oy ox name\n" (centre in pixels; hand +1: on a sheet U - angle /
@@ -20,6 +22,7 @@
 #include <time.h>
 #include <zstd.h>
 #include "nt.h"
+#include "nt_field.h"
 #include "nt_slice.h"
 
 enum { NPT = 2048, MARGIN = 24, NGAUSS = 1 << 16 };
@@ -140,7 +143,7 @@ static sample *sample_make(const slc *s, rng r, int aug, int step, int crop)
     double lo[2] = {1e18, 1e18}, hi[2] = {-1e18, -1e18};
     for (int64_t y = 0; y < s->H; y += 8)
         for (int64_t x = 0; x < s->W; x += 8)
-            if (s->ct[y * s->W + x]) {
+            if (s->ct[(s->C / 2 * s->H + y) * s->W + x]) {   /* (the middle slice's: the one answered) */
                 const double p[2] = {R[0][0] * (double)y + R[0][1] * (double)x, R[1][0] * (double)y + R[1][1] * (double)x};
                 for (int d = 0; d < 2; d++) lo[d] = fmin(lo[d], p[d]), hi[d] = fmax(hi[d], p[d] + 1);
             }
@@ -589,6 +592,113 @@ static int train(int argc, char **argv)
     printf("TRAINDONE\n");
     return 0;
 }
+static void zput(FILE *f, const void *p, size_t n)
+{
+    void *c = xm(ZSTD_compressBound(n));
+    const int64_t z = (int64_t)ZSTD_compress(c, ZSTD_compressBound(n), p, n, 3);
+    fwrite(&z, 8, 1, f), fwrite(c, 1, (size_t)z, f), free(c);
+}
+/* made-up spirals: oval, dented, of uneven spacing, with patches where the sheets touch, and noise; easy ones: for a first look at a net, not a stand-in for scrolls */
+static int spirals(char **v)
+{
+    const int N = atoi(v[3]);
+    const int64_t H = atoll(v[4]), W = atoll(v[5]), C = atoll(v[6]);
+    const double T = atof(v[7]);
+    mkdir(v[2], 0775);
+    char p[1200];
+    snprintf(p, sizeof p, "%s/LIST", v[2]);
+    FILE *l = fopen(p, "w");
+    if (!l) die(p, "cannot write");
+    for (int s = 0; s < N; s++) {
+        rng r = (uint64_t)atoll(v[8]) * 7919 + (uint64_t)s;
+        const double R = 0.46 * (double)(H < W ? H : W), t = T * rr(&r, .7, 1.3), pit = R / t, cy = (double)H / 2 + rr(&r, -.02, .02) * (double)H, cx = (double)W / 2 + rr(&r, -.02, .02) * (double)W, r0 = pit * rr(&r, 1, 3);
+        const int hand = rn(&r) & 1 ? 1 : -1;
+        double a[4], ph[4], dz[4], ky[6], kx[6], kp[6], kz[6], b = rr(&r, 0, .5), L = rr(&r, 3, 9), bp = rr(&r, 0, 2 * PI), qy[24], qx[24], qr[24];
+        for (int k = 0; k < 4; k++) a[k] = rr(&r, 0, k ? .06 : .18) / (k + 1), ph[k] = rr(&r, 0, 2 * PI), dz[k] = rr(&r, -.002, .002);
+        for (int k = 0; k < 6; k++) { const double lam = rr(&r, 6, 30) * pit, th = rr(&r, 0, 2 * PI); ky[k] = 2 * PI * cos(th) / lam, kx[k] = 2 * PI * sin(th) / lam, kp[k] = rr(&r, 0, 2 * PI), kz[k] = rr(&r, -.02, .02); }
+        for (int k = 0; k < 24; k++) { const double th = rr(&r, 0, 2 * PI), q = R * sqrt(ru(&r)); qy[k] = cy + q * cos(th), qx[k] = cx + q * sin(th), qr[k] = pit * rr(&r, 1.5, 5); }
+        const double wd = rr(&r, .22, .34), ns = rr(&r, 6, 18), pap = rr(&r, 120, 170), gap = rr(&r, 30, 60);
+        uint8_t *ct = xm((size_t)(C * H * W)), *fl = xm((size_t)(H / 2 * (W / 2)));
+        int16_t *U = xm((size_t)(H / 2 * (W / 2)) * 2);
+        for (int64_t z = 0; z < C; z++) for (int64_t i = 0; i < H * W; i++) {
+            const double y = (double)(i / W) - cy, x = (double)(i % W) - cx, th = atan2(y, x), rd = hypot(y, x), dzc = (double)(z - C / 2);
+            double e = 1;
+            for (int k = 0; k < 4; k++) e += a[k] * cos((k + 2) * th + ph[k] + dz[k] * dzc);
+            const double q = rd * e / pit;
+            double u = q + b * L / (2 * PI) * sin(2 * PI * q / L + bp);
+            for (int k = 0; k < 6; k++) u += .05 * 6 / (1 + k) * sin(ky[k] * y + kx[k] * x + kp[k] + kz[k] * dzc) * fmin(1, q / 4);
+            const int in = rd * e > r0 && q < t * .95;
+            int tight = 0;
+            for (int k = 0; k < 24; k++) tight |= hypot((double)(i / W) - qy[k], (double)(i % W) - qx[k]) < qr[k];
+            double f = u - hand * th / (2 * PI); f -= floor(f + .5);
+            const double m = 1 / (1 + exp((fabs(f) - (tight ? .47 : wd)) * pit / .8));
+            const double g = gap + (pap - gap) * m + (m > .5 ? 14 * sin(9 * th + 40 * u) : 0) + ns * Gauss[rn(&r) % NGAUSS];
+            ct[z * H * W + i] = !in ? (q < t * .95 ? (uint8_t)(20 + rn(&r) % 12) : 0) : g < 6 ? 6 : g > 255 ? 255 : (uint8_t)g;
+            if (z == C / 2 && !(i / W & 1) && !(i % W & 1) && i / W / 2 < H / 2 && i % W / 2 < W / 2) { const int64_t j = i / W / 2 * (W / 2) + i % W / 2; U[j] = (int16_t)lround(u * 128), fl[j] = in ? (uint8_t)(tight ? 7 : 3) : 0; }
+        }
+        snprintf(p, sizeof p, "%s/s%03d.slc", v[2], s);
+        FILE *f = fopen(p, "wb");
+        if (!f) die(p, "cannot write");
+        fprintf(f, "SLC1 %lld %lld %lld %f %f %d 0 0 0 0 s%03d\n", (long long)C, (long long)H, (long long)W, cy, cx, hand, s);
+        zput(f, ct, (size_t)(C * H * W)), zput(f, U, (size_t)(H / 2 * (W / 2)) * 2), zput(f, fl, (size_t)(H / 2 * (W / 2))), fclose(f), fprintf(l, "%s\n", p);
+        free(ct), free(U), free(fl);
+    }
+    fclose(l);
+    return 0;
+}
+/* ---- the effective field: how far from an output the picture moves it (nt_field.h), at points half way out on whole slices ---- */
+static int field(const char *ck, const char *data, int n, int np)
+{
+    enum { NK = 4 };
+    static const char *const K[NK] = {"sheet line, a pixel", "slope, a cell", "turns over 60 px", "turns over 480 px"};
+    static nt_field F4[NK];
+    list l = list_read(data);
+    nt_opt opt;
+    make_params(channels_of(&l), 1, &opt, 1e-4);
+    const int own = strcmp(ck, "random");
+    if (own && nt_load_opt(ck, &opt)) die(ck, "cannot load");
+    printf("effective field of %s, step %lld, %s\n", ck, (long long)opt.t, data);
+    for (int q = 0; q < n && q < l.n; q++) {
+        slc f = slc_read(l.p[q]);
+        sample *s = sample_make(&f, 1, 0, nt_slice_step(&CFG), 0);
+        const int64_t H = s->H, W = s->W, h4 = H / 4, w4 = W / 4, M = s->C * H * W, one[1] = {1};
+        float *x = nt_host_alloc((size_t)M * 4), *g[NK];
+        for (int64_t i = 0; i < M; i++) x[i] = s->x[i];
+        for (int k = 0; k < NK; k++) g[k] = nt_host_alloc((size_t)M * 4);
+        for (int a = 0; a < np; a++) {
+            const double th = 2 * PI * (a + 0.3) / np, rad = 0.25 * (double)(H < W ? H : W), ry = sin(th), rx = cos(th), y = (double)s->geo[0] + rad * ry, xx = (double)s->geo[1] + rad * rx, zm = (double)(s->C / 2);
+            int32_t c0 = (int32_t)((int64_t)(y / 4) * w4 + (int64_t)(xx / 4)), ln = (int32_t)((int64_t)y * W + (int64_t)xx), c[2][2];
+            double at[NK][2][3] = {{{zm, floor(y), floor(xx)}}, {{zm, y, xx}}};
+            for (int k = 0; k < 2; k++)
+                for (int e = 0; e < 2; e++) {
+                    const double d = (e ? 1 : -1) * (k ? 240 : 30);
+                    const int64_t cy = (int64_t)fmin(fmax((y + d * ry) / 4, 0), (double)(h4 - 1)), cx = (int64_t)fmin(fmax((xx + d * rx) / 4, 0), (double)(w4 - 1));
+                    c[k][e] = (int32_t)(cy * w4 + cx), at[2 + k][e][0] = zm, at[2 + k][e][1] = (double)cy * 4 + 1.5, at[2 + k][e][2] = (double)cx * 4 + 1.5;
+                }
+            nt_step_begin();
+            NP.k = 0, NP.use_avg = own;
+            nt X = nt_input_ref(NT_F32, 4, (int64_t[]){1, s->C, H, W}, x), Y[NK], i0 = nt_input(NT_I32, 1, one, &c0);
+            nt_slice_out o;
+            nt_slice_forward(&CFG, X, nt_input(NT_F32, 1, (int64_t[]){3}, s->geo), &o, par, nullptr);
+            NP.use_avg = 0;
+            Y[0] = nt_gather(nt_reshape(o.lines, 1, (int64_t[]){2 * H * W}), nt_input(NT_I32, 1, one, &ln));
+            Y[1] = nt_add(nt_muls(nt_gather(o.gy, i0), ry), nt_muls(nt_gather(o.gx, i0), rx));
+            for (int k = 0; k < 2; k++) Y[2 + k] = nt_sub(nt_gather(o.u, nt_input(NT_I32, 1, one, &c[k][1])), nt_gather(o.u, nt_input(NT_I32, 1, one, &c[k][0])));
+            for (int k = 0; k < NK; k++) {
+                nt G;
+                nt_grad(nt_sum_all(Y[k]), 1, &X, &G), nt_out(G, g[k]);
+            }
+            nt_step_end();
+            for (int k = 0; k < NK; k++) nt_field_add(&F4[k], g[k], s->C, H, W, k < 2 ? 1 : 2, at[k]);
+        }
+        printf("  %s: %lld x %lld x %lld\n", s->name, (long long)s->C, (long long)H, (long long)W);
+        for (int k = 0; k < NK; k++) nt_host_free(g[k]);
+        nt_host_free(x), sample_free(s), slc_free(&f);
+    }
+    for (int k = 0; k < NK; k++) nt_field_print(&F4[k], K[k], stdout);
+    nt_opt_free(&opt), nt_free_all();
+    return 0;
+}
 static int bench(int argc, char **argv)
 {
     const int64_t H = atoll(argv[2]), W = atoll(argv[3]), C = (int64_t)num_of(argc, argv, "C", 1), h4 = H / 4, w4 = W / 4;
@@ -646,6 +756,8 @@ int main(int argc, char **argv)
         nt_opt_free(&opt), nt_free_all();
         return 0;
     }
+    if (argc > 2 && !strcmp(argv[1], "field") && data) return field(argv[2], data, (int)num_of(argc, argv, "n", 3), (int)num_of(argc, argv, "points", 4));
+    if (argc > 8 && !strcmp(argv[1], "spirals")) return spirals(argv);
     if (argc > 2 && !strcmp(argv[1], "check") && data) {
         list l = list_read(data);
         for (int i = 0; i < l.n; i++) {
@@ -672,6 +784,6 @@ int main(int argc, char **argv)
         }
         return 0;
     }
-    fprintf(stderr, "usage: slicenet train OUT data=LIST.. | eval CKPT data=LIST | bench H W | check data=LIST (the head of examples/slicenet.c)\n");
+    fprintf(stderr, "usage: slicenet train OUT data=LIST.. | eval CKPT data=LIST | bench H W | field CKPT|random data=LIST | spirals DIR N H W C TURNS SEED | check data=LIST (the head of examples/slicenet.c)\n");
     return 2;
 }

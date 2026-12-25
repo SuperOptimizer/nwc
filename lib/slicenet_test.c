@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "jit.h"
+#include "nt_field.h"
 #include "nt_slice.h"
 
 static int test_slice_poisson(void)
@@ -59,20 +60,20 @@ static nt tpar(void *ctx, const char *name, int rank, const int64_t *shape, int 
     s->p[s->n++] = p, s->k++;
     return p;
 }
-static int ref_case(int fold)
+static int ref_case(int fold, int C, int zw)
 {
-    enum { H = 128, W = 160, C = 2, H4 = H / 4, W4 = W / 4, N = 64, NP = 7 };
-    static uint8_t x[C * H * W], ph[H * W];
+    enum { H = 128, W = 160, CM = 32, H4 = H / 4, W4 = W / 4, N = 64, NP = 7 };
+    static uint8_t x[CM * H * W], ph[H * W];
     static float t[H4 * W4], w[H4 * W4], jw[N], u[2][H4 * W4], ln[2][2 * H * W], pt[2][NP], *g[2];
     static int32_t I[N], J[N];
     const float geo[3] = {60, 85, 1}, lagw[3] = {1, 0.7f, 0.5f}, dz = 0.05f;
     for (int c = 0; c < C; c++)
         for (int y = 0; y < H; y++)
-            for (int z = 0; z < W; z++) x[(c * H + y) * W + z] = y < 9 ? 0 : (uint8_t)(120 + 80 * sin(0.4 * hypot(y - 60, z - 85) + c));
+            for (int z = 0; z < W; z++) x[(c * H + y) * W + z] = y < 9 ? 0 : (uint8_t)(120 + 80 * sin(0.4 * hypot(y - 60, z - 85) + (C > 2 ? 0.15 : 1) * c));
     for (int i = 0; i < H * W; i++) ph[i] = (uint8_t)(i * 37 % 256);
     for (int i = 0; i < H4 * W4; i++) t[i] = (float)(hypot(i / W4 * 4 - 58, i % W4 * 4 - 83) / 16), w[i] = i % 11 ? 1 + (i % 3 == 0) : 0;
     for (int i = 0; i < N; i++) I[i] = i * 19 % (H4 * W4), J[i] = i * 31 % (H4 * W4), jw[i] = i % 4 != 0;
-    nt_slice_cfg c = {.fold = fold, .levels = 5 - (fold == 4), .w = {16, 16, 32, fold == 4 ? 48 : 32, 48}, .nb = {1, 1, 1, 1, 1}, .att = 1, .heads = 4, .mlp = 64};
+    nt_slice_cfg c = {.fold = fold, .levels = 5 - (fold == 4), .w = {16, 16, 32, fold == 4 ? 48 : 32, 48}, .nb = {1, 1, 1, 1, 1}, .att = 1, .heads = 4, .mlp = 64, .zw = zw};
     nt_slice_wt wt;
     nt_slice_wt_defaults(&wt);
     const int bk = nwc_backend_default();
@@ -108,10 +109,31 @@ static int ref_case(int fold)
     for (int i = 0; i < NP; i++) ep = fmax(ep, fabs(pt[0][i] - pt[1][i]) / (1 + fabs(pt[0][i])));
     for (int64_t i = 0; i < np; i++) gs = fmax(gs, fabs(g[0][i]));
     for (int64_t i = 0; i < np; i++) eg = fmax(eg, fabs(g[0][i] - g[1][i]) / (gs + 1e-30));
+    printf("  fold %d, %d slices, 3D stem %d\n", fold, C, zw);
     printf("  loss %.4f: phase %.4f pair %.4f slope %.4f conf %.4f slip %.4f, count's gradient x %.3g\n", pt[0][0], pt[0][1], pt[0][2], pt[0][3], pt[0][4], pt[0][5], pt[0][6]);
     printf("  turns max rel %.1e, lines %.1e, losses %.1e, gradients (of the largest, %.2g) %.1e over %lld values\n", eu, el, ep, gs, eg, (long long)np);
     free(g[0]), free(g[1]);
     return !(eu < 1e-3 && el < 1e-3 && ep < 1e-3 && eg < 2e-3);
 }
-static int test_slice_ref(void) { return ref_case(4) | ref_case(2); }
+static int test_slice_ref(void) { return ref_case(4, 2, 0) | ref_case(2, 2, 0); }
 NWC_TEST_F(slice_ref, NWC_T_PLAIN);
+/* stacks of neighbouring slices: as channels, and through the 3D stem */
+static int test_slice_stack(void) { return ref_case(4, 8, 0) | ref_case(4, 16, 16) | ref_case(4, 32, 16) | ref_case(2, 8, 16); }
+NWC_TEST_F(slice_stack, NWC_T_PLAIN);
+/* nt_field.h: a known gradient's radii */
+static int test_slice_field(void)
+{
+    enum { D = 5, H = 64, W = 64 };
+    static float g[D * H * W];
+    static nt_field f;
+    for (int i = 0; i < D * H * W; i++) {
+        const double r = hypot(i / W % H - 30, i % W - 30);
+        g[i] = r < 10.5 && i / (H * W) == 3 ? 2 : 0;   /* (a disc of radius 10, one slice above the output's) */
+    }
+    nt_field_add(&f, g, D, H, W, 1, (const double[][3]){{2, 30, 30}});
+    memset(g, 0, sizeof g), nt_field_add(&f, g, D, H, W, 1, (const double[][3]){{2, 30, 30}});
+    const int a = nt_field_radius(&f, 0, 0, 0.5), b = nt_field_radius(&f, 0, 1, 0.999), z = nt_field_radius(&f, 1, 1, 0.9);
+    printf("  half within %d (8: 10.5 / sqrt 2 rounded up), all within %d, %d slice away, %d empty\n", a, b, z - 1, f.zero);
+    return !(a == 8 && b == 11 && z == 2 && f.zero == 1 && f.n == 1);
+}
+NWC_TEST_F(slice_field, NWC_T_QUICK | NWC_T_PLAIN);

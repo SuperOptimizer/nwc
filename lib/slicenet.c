@@ -18,6 +18,7 @@ void nt_slice_defaults(nt_slice_cfg *c)
     const int f = c->fold == 2;
     c->levels = 6 + f, c->att = 4, c->heads = 8, c->mlp = 960;
     memcpy(c->w, w[f], sizeof w[f]), memcpy(c->nb, nb[f], sizeof nb[f]);
+    c->zw = getenv("SLICE_ZW") ? atoi(getenv("SLICE_ZW")) : 0;
     const char *e = getenv("SLICE_WIDTHS");
     if (e && *e) {
         int n = 0;
@@ -52,6 +53,21 @@ static nt act(const sp *p, nt x, const char *nm)   /* GroupNorm (16 channels a g
     const int64_t c = nt_dim(x, 1);
     nt g = P(p, 1, (int64_t[]){c}, NT_SL_ONE, 0, "%s.g", nm), b = P(p, 1, (int64_t[]){c}, NT_SL_ZERO, 0, "%s.be", nm);
     return nt_silu(nt_group_norm(x, c < 16 ? 1 : (int)(c / 16), g, b, 1e-5));
+}
+static nt conv3(const sp *p, nt x, int64_t co, int init, const char *nm)
+{
+    const int64_t ci = nt_dim(x, 1);
+    nt w = P(p, 5, (int64_t[]){co, ci, 3, 3, 3}, init, (double)(ci * 27), "%s.w", nm), b = P(p, 1, (int64_t[]){co}, NT_SL_ZERO, 0, "%s.b", nm);
+    return nt_add(nt_conv(x, w, (int[]){1, 1, 1}, (int[]){1, 1, 1}, nullptr, 1), nt_reshape(b, 5, (int64_t[]){1, co, 1, 1, 1}));
+}
+/* a stack v [1][C][H][W] as [1][zw C / 4][H / fo][W / fo]: cells of 4 x fo x fo voxels, a 3D conv and a residual block over them */
+static nt zstem(const sp *p, nt v, int fo, int zw)
+{
+    const int64_t C = nt_dim(v, 1), H = nt_dim(v, 2), W = nt_dim(v, 3);
+    nt h = nt_pixel_unshuffle(nt_reshape(v, 5, (int64_t[]){1, 1, C, H, W}), (int[]){4, fo, fo});
+    h = conv3(p, h, zw, NT_SL_HE, "zin");
+    h = nt_add(h, conv3(p, act(p, conv3(p, act(p, h, "z.n0"), zw, NT_SL_HE, "z.c0"), "z.n1"), zw, NT_SL_ZERO, "z.c1"));
+    return nt_reshape(h, 4, (int64_t[]){1, zw * (C / 4), H / fo, W / fo});
 }
 static nt res(const sp *p, nt x, const char *pre, int l, int k)
 {
@@ -146,8 +162,8 @@ void nt_slice_forward(const nt_slice_cfg *c, nt x, nt geo, nt_slice_out *o, nt_s
     frame(geo, h2, w2, fo, &ey, &ex, &r);
     f[0] = nt_muls(r, 1.0 / 1500), f[1] = ex, f[2] = ey, f[3] = nt_expand(at(geo, 2), 2, (int64_t[]){h2, w2});
     for (int i = 0; i < 4; i++) f[i] = nt_reshape(f[i], 4, (int64_t[]){1, 1, h2, w2});
-    v = nt_concat(5, (nt[]){nt_pixel_unshuffle(v, (int[]){fo, fo}), f[0], f[1], f[2], f[3]}, 1);
-    (void)C;
+    if (c->zw && (c->zw % 16 || C % 4)) nwc_fail("nt_slice_forward: zw a multiple of 16, slices of 4");
+    v = nt_concat(5, (nt[]){c->zw && C > 4 ? zstem(p, v, fo, c->zw) : nt_pixel_unshuffle(v, (int[]){fo, fo}), f[0], f[1], f[2], f[3]}, 1);
     nt h = conv(p, v, c->w[0], 3, 1, NT_SL_HE, "in"), sk[NT_SL_MAXL];
     char nm[32];
     for (int l = 0; l < L; l++) {

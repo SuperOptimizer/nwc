@@ -1,5 +1,5 @@
 /* A 2D net that sees a whole scroll cross-section (lib/slicenet.c; examples/slicenet.c trains it): any height x width in steps of
-   128, any number of picture channels, one slice a step. The picture's 4 x 4 (or 2 x 2) pixels are folded into channels; levels at 1/4 .. 1/128
+   128, any number of picture channels (a stack of neighbouring slices: 1, 8, 16, 32; the answer is the middle one's, C / 2), one stack a step. The picture's 4 x 4 (or 2 x 2) pixels are folded into channels; levels at 1/4 .. 1/128
    (a pre-activation residual GN U-Net, attention over the whole slice at the last); it writes
      lines  [1][2][H][W]    cos, sin of the phase between sheets (0: a sheet's middle) at full size
      gy gx  [H/4][W/4]      the turn field's steps to the next cell down / right, predicted in the frame (outward, round) of the centre
@@ -12,10 +12,11 @@
 enum { NT_SL_ZERO, NT_SL_ONE, NT_SL_HE, NT_SL_NORMAL };   /* init: a = fan-in (HE) or std (NORMAL) */
 enum { NT_SL_MAXL = 8, NT_SL_LAGS = 3 };
 typedef nt (*nt_slice_par)(void *ctx, const char *name, int rank, const int64_t *shape, int init, double a);
-typedef struct { int fold, levels, w[NT_SL_MAXL], nb[NT_SL_MAXL], att, heads; int64_t mlp; } nt_slice_cfg;
+typedef struct { int fold, levels, w[NT_SL_MAXL], nb[NT_SL_MAXL], att, heads; int64_t mlp; int zw; } nt_slice_cfg;   /* zw > 0: a stack of 4 n slices, n > 1, first goes
+   through 3D convs of zw channels on cells of 4 slices, so that sheets that lean from slice to slice are followed; else its slices are plain channels */
 typedef struct { nt lines, gy, gx, u, err, slip; } nt_slice_out;
 void nt_slice_defaults(nt_slice_cfg *c);   /* fold 4: 96 160 256 384 480 480; SLICE_FOLD=2: 32 at 1/2 before them; 4 attention blocks;
-                                             SLICE_WIDTHS=a,b,.. (their count the levels) */
+                                             SLICE_WIDTHS=a,b,.. (their count the levels); SLICE_ZW=n: zw (0) */
 int nt_slice_step(const nt_slice_cfg *c);  /* H and W are multiples of this */
 /* x U8 [1][C][H][W] (0: air or outside), geo real [3]: the centre's y, x in pixels and the hand (+1, -1, 0 unknown) */
 void nt_slice_forward(const nt_slice_cfg *c, nt x, nt geo, nt_slice_out *o, nt_slice_par par, void *ctx);
