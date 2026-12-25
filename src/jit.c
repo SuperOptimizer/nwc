@@ -4694,17 +4694,17 @@ enum { IN_BIG = 8 << 20 };
 static cudaStream_t istream;
 static cudaEvent_t iev_done, iev_free;   /* (the uploads done; the step before's arena copies done with the device buffers) */
 static int ipend;                        /* (exec's inputs are in their device buffers, iside) */
-static int in_overlap(void)
+static int in_overlap(void)   /* 0: off; -k: the k-th copy and those after it refused, as by a full device (tests) */
 {
-    static int on = -1;
-    if (on < 0) on = !(getenv("NWC_IN_OVERLAP") && !strcmp(getenv("NWC_IN_OVERLAP"), "0"));
-    return on;
+    const char *e = getenv("NWC_IN_OVERLAP");
+    return e && *e ? atoi(e) : 1;
 }
 static void inputs_prefetch(jprog *p, int nr, nt_node *const *roots)
 {
     ipend = 0;
-    if (!pend.p || p->nrep >= 1 || !in_overlap()) return;
-    int big = 0;
+    const int ov = in_overlap();
+    if (!pend.p || p->nrep >= 1 || !ov) return;
+    int big = 0, nc = 0;
     for (int s = 0; s < p->nslot; s++) big |= p->slot[s].kind == SB_INPUT && (size_t)p->slot[s].numel * esize(p->slot[s].dt) >= IN_BIG;
     if (!big) return;
     if (!istream) {
@@ -4725,7 +4725,15 @@ static void inputs_prefetch(jprog *p, int nr, nt_node *const *roots)
         const nt_node *t = L.v[li++];
         const size_t bytes = (size_t)q->numel * esize(q->dt);
         if (q->kind != SB_INPUT || bytes < IN_BIG) continue;
-        if (!p->iside[s]) ck(cudaMalloc(&p->iside[s], bytes), "input copy alloc");
+        nc++;
+        if (!p->iside[s]) {   /* (no room for a second copy: this input goes up after the step in flight, as without the overlap, and none is asked for again) */
+            if (p->ifull) continue;
+            if ((ov < 0 && nc >= -ov) || cudaMalloc(&p->iside[s], bytes)) {
+                p->iside[s] = nullptr, p->ifull = 1;
+                fprintf(stderr, "nwc: no room for a second copy of a %.0f MB input: uploaded with the device idle\n", (double)bytes / 1e6);
+                continue;
+            }
+        }
         const void *src = t->raw;
         if (!host_pinned(t->raw, bytes)) {   /* (through a page-locked stage: the driver's copy from pageable memory waits for the device) */
             if (!p->istage[s]) {

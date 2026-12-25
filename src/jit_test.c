@@ -1325,6 +1325,42 @@ static int test_jit_async_big(void)
 }
 NWC_TEST_F(jit_async_big, NWC_T_QUICK | NWC_T_PLAIN);
 
+/* a step's big inputs sent up while the step before runs (jit.c inputs_prefetch), and the device too full for their second copies:
+   all of them refused, or the second on; the same results as without the overlap. New inputs each step, one page-locked, one not */
+static int test_jit_async_full(void)
+{
+    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    nwc_set_backend(BK_GPU);
+    enum { N = 3 << 20, S = 5 };   /* (12 MB an input: over IN_BIG) */
+    static const char *const mode[] = {"1", "-1", "-2", "0"};
+    int bad = 0;
+    float *a[S], *b[S], *y[S];
+    for (int s = 0; s < S; s++) {
+        a[s] = nt_host_alloc(sizeof(float) * N), b[s] = malloc(sizeof(float) * N), y[s] = malloc(sizeof(float) * N);
+        for (int i = 0; i < N; i++) a[s][i] = (float)((i + 7 * s) % 1000), b[s][i] = (float)((i * 3 + s) % 512);
+    }
+    for (int m = 0; m < 4; m++) {
+        setenv("NWC_IN_OVERLAP", mode[m], 1);
+        for (int s = 0; s < S; s++) {
+            nt_step_begin();   /* (a program of its own each mode: a copy once made stays) */
+            nt_out(nt_add(nt_muls(nt_input(NT_F32, 1, (int64_t[]){N}, a[s]), m + 2), nt_muls(nt_input(NT_F32, 1, (int64_t[]){N}, b[s]), 1024)), y[s]);
+            nt_step_end_async();
+        }
+        nt_sync();
+        for (int s = 0; s < S; s++) {
+            int64_t e = 0;
+            for (int i = 0; i < N; i++) e += y[s][i] != (float)(m + 2) * a[s][i] + 1024 * b[s][i];
+            if (e) printf("  NWC_IN_OVERLAP=%s, step %d: %lld wrong values\n", mode[m], s, (long long)e), bad = 1;
+        }
+    }
+    unsetenv("NWC_IN_OVERLAP");
+    for (int s = 0; s < S; s++) nt_host_free(a[s]), free(b[s]), free(y[s]);
+    nt_free_all();
+    nwc_set_backend(BK_CPU);
+    return bad;
+}
+NWC_TEST_F(jit_async_full, NWC_T_QUICK | NWC_T_PLAIN);
+
 /* a loader's threads allocate and free page-locked blocks at once (nt_host_alloc's list has a lock): 16 threads, each block marked
    by its thread and still whole when it goes back */
 static _Atomic int hostbad;
