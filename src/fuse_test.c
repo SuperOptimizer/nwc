@@ -84,6 +84,66 @@ static int test_fuse_counts(void)
 }
 NWC_TEST_F(fuse_counts, NWC_T_QUICK | NWC_T_PLAIN);   /* (fusion's counts, in f32: a stored format adds its own kernels) */
 
+/* a picture sampled at computed places (each used by the gather as its index and by a mask), noised, narrowed to bytes and read by
+   four (all in dyadic numbers, exact in f32): the places go into the gather's kernel (NWC_SINK_GATHER), the bytes are stored once (NWC_STORE_U8). All is the
+   reference's to the bit, in fewer kernels and no more memory than without */
+static int sample(float *o, float *o2, float *f, double *mb, int ref)
+{
+    enum { E = 70, H = 64 };
+    static uint8_t src[E * E * E];
+    static float w[8 * H * H * H];
+    for (int i = 0; i < 8 * H * H * H; i++) w[i] = (float)((uint32_t)i * 2654435761u >> 24) / 256;
+    for (int i = 0; i < E * E * E; i++) src[i] = (uint8_t)((i * 2654435761u >> 24) % 5 ? i * 40503u >> 7 : 0);
+    const int64_t n = (int64_t)E * E * E, sh[5] = {1, 8, H, H, H};
+    static const float d[3] = {.9375f, -.375f, 1.0625f}, p0[3] = {-1, 60, 3};
+    nt_step_begin();
+    nt x = nt_input_ref(NT_U8, 1, &n, src), w_ = nt_input(NT_F32, 5, sh, w), u = nt_muls(nt_add(w_, nt_flip(w_, 1u << 3)), .5), idx = nt_const(0), in = nt_const(1);
+    for (int a = 0; a < 3; a++) {
+        int64_t s[5] = {1, 1, 1, 1, 1};
+        s[2 + a] = H;
+        nt p = nt_add(nt_adds(nt_muls(nt_cast(nt_reshape(nt_arange(H), 5, s), NT_F32), d[a]), p0[a]), nt_muls(u, a ? .875 : .5));
+        in = nt_mul(in, nt_mul(nt_cast(nt_ge(p, nt_const(0)), NT_F32), nt_cast(nt_lt(p, nt_const((double)E)), NT_F32)));
+        idx = nt_add(nt_mul(idx, nt_const((double)E)), nt_floor(nt_min(nt_max(p, nt_const(0)), nt_const((double)(E - 1)))));
+    }
+    nt v = nt_mul(nt_cast(nt_gather(x, nt_expand(nt_cast(idx, NT_I32), 5, sh)), NT_F32), in), z = nt_muls(nt_flip(u, 1u << 4 | 1u << 2), 9);
+    nt b = nt_cast(nt_mul(nt_floor(nt_min(nt_max(nt_add(v, z), nt_const(1)), nt_const(255))), nt_cast(nt_gt(v, nt_const(0)), NT_F32)), NT_U8);
+    nt c = nt_cast(b, NT_F32), m = nt_mean_all(c);
+    if (ref) nt_out(c, o);
+    else nt_out_u8(b, (uint8_t *)o);
+    nt_out(nt_concat(2, (nt[]){nt_reshape(m, 1, (int64_t[]){1}), nt_reshape(nt_mean_all(nt_mul(c, nt_cast(nt_gt(c, nt_const(90)), NT_F32))), 1, (int64_t[]){1})}, 0), f);
+    nt_out(nt_mul(nt_floor(nt_min(nt_add(c, nt_muls(z, .75)), nt_const(255))), nt_cast(nt_gt(c, nt_const(0)), NT_F32)), o2);
+    nt_out(nt_sum(c, 1u << 1 | 1u << 2 | 1u << 3, 0), f + 2);
+    nt_step_end();
+    const nt_mem_info q = nt_mem_last();
+    *mb = (double)q.arena / 1e6;
+    nt_free_all();
+    return q.kernels;
+}
+static int test_sample_bytes(void)
+{
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    enum { N = 8 * 64 * 64 * 64 };
+    float *o = malloc(6 * 4 * (size_t)N);
+    float f[3][66];
+    double mb[3] = {0};
+    int nk[3] = {0}, bad = 0;
+    for (int m = 0; m < 3; m++) {
+        nwc_set_backend(m ? nwc_backend_default() : BK_REF);
+        if (m == 1) setenv("NWC_SINK_GATHER", "0", 1), setenv("NWC_STORE_U8", "0", 1);
+        nwc_jit_reset(), nk[m] = sample(o + 2 * m * N, o + (2 * m + 1) * N, f[m], mb + m, !m);
+        for (int i = N; m && i-- > 0;) o[2 * m * N + i] = ((uint8_t *)(o + 2 * m * N))[i];
+        unsetenv("NWC_SINK_GATHER"), unsetenv("NWC_STORE_U8");
+    }
+    for (int m = 1; m < 3; m++) {
+        if (memcmp(o, o + 2 * m * N, 8 * (size_t)N)) printf("  values differ from the reference's (%s)\n", m == 1 ? "as before" : "stored and sunk"), bad = 1;
+        for (int i = 0; i < 66; i++) if (!(fabs(f[m][i] - f[0][i]) <= 1e-5 * fabs(f[0][i]))) bad = 1;
+    }
+    printf("  kernels %d -> %d, arena %.1f -> %.1f MB\n", nk[1], nk[2], mb[1], mb[2]);
+    free(o), nwc_jit_reset();
+    return bad || nk[2] >= nk[1] || mb[2] > mb[1];
+}
+NWC_TEST_F(sample_bytes, NWC_T_QUICK | NWC_T_PLAIN);
+
 /* the block under NWC_NANCHECK=1 (each temporary poisoned with NaN before its first kernel, every kernel's outputs checked:
    jit.c nancheck) and lower.c's order check: no flag. A flag there once was a real read before a write (redfuse moving a
    norm's backward sums above the conv adding into the statistics they read), dismissed as the checker's own noise */

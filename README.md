@@ -356,6 +356,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_NO_MXMMA=1` | GPU: bf16 mma on decoded fp8 / mx4 input instead of block-scaled mma |
 | `NWC_NO_RECOMP=1` | elementwise nodes with several users stored, not recomputed in each (schedule bit `SC_STORE`) |
 | `NWC_NO_MULTI=1` | no multi-output maps (an AdamW update three kernels a parameter) |
+| `NWC_SINK_GATHER=0`, `NWC_ABSORB_ONCE=1`, `NWC_STORE_U8=0`, `NWC_RECOMP_DRY=0` | a program that samples and noises pictures: a gather's indices stored, not computed in its kernel; one pass of the folding into later kernels; a computed value cast to bytes and read by several recomputed in each, not stored; an expression of small tensors only (a random field) recomputed up to 48 nodes, not 96 |
 | `NWC_ATTN` | `0`: attention as its composite ops; `1`: the fused node on any backend (default: GPU with `NWC_GEMM=bf16`, or any precision from 2^24 scores up, 2^26 past head dim 96: f32 tiled FMA forward and backward) |
 | `NWC_ATTN_FP8` | GPU: the fp8 (e4m3, block-scaled mma) flash-attention forward, default under `NWC_ACT=fp8` (`0`: bf16; `1`: fp8 even for small ones) |
 | `NWC_ATTN_PF` | GPU bf16 flash-attention forward: `0` stages each key tile after the previous one's products (default: the next tile's k and v loaded into registers during this one's, ptxas 947 -> 908 ms a winding cube) |

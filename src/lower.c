@@ -357,6 +357,13 @@ static int is_move(nwc_op op) { return op >= OP_RESHAPE && op <= OP_FLIP; }
 static void add_vstats(lw *L, nt_node *t, nt_node *sy);
 static int is_elem(nwc_op op);
 static int is_cheap(nwc_op op) { return is_move(op) || op == OP_CONST || op == OP_ARANGE || op == OP_CAST; }
+/* (a computed value narrowed to bytes - a picture's greys between two passes - is worth a buffer when several read it: written
+   once at a byte, where each reader would do its f32 expression again. NWC_STORE_U8=0: a cast like another, recomputed) */
+static int narrows(const nt_node *t)
+{
+    const char *e = getenv("NWC_STORE_U8");   /* (read each lowering: tests switch it) */
+    return !(e && !strcmp(e, "0")) && t->op == OP_CAST && t->dt == NT_U8 && t->nin && !is_leaf(t->in[0]) && t->in[0]->dt == NT_F32 && nwc_numel(t) >= 1 << 20;
+}
 static int is_kernel_op(const nt_node *t)
 {
     return t->op == OP_SUM || t->op == OP_AMAX || t->op == OP_MATMUL || t->op >= OP_CONV || t->op == OP_SCATTER_ADD || t->op == OP_ALLREDUCE ||
@@ -2965,6 +2972,11 @@ static int rc_cost(void)
 /* (the most users the short rule takes: NWC_RECOMP_SHORT=n, 0 off; default 8: a channel LayerNorm's centring x - mean with its
    gradient's readers has 6, each reading x and the mean instead of the centred value - the same bytes, the write saved) */
 static int rc_short(void) { return getenv("NWC_RECOMP_SHORT") ? atoi(getenv("NWC_RECOMP_SHORT")) : 8; }
+static int rc_dry(void)
+{
+    const char *e = getenv("NWC_RECOMP_DRY");
+    return !(e && !strcmp(e, "0"));
+}
 static void recompute(lw *L, int *mat, const char *pure)
 {
     const char *e = getenv("NWC_NO_RECOMP");
@@ -2982,6 +2994,15 @@ static void recompute(lw *L, int *mat, const char *pure)
                 ul[uo[j] + fill[j]++] = i;
             }
     }
+    /* (rc_above without its limit of 16 nodes up, which a noise used at the end of a long expression runs into: is it read, through
+       what has no buffer for sure, as a gather's source or by a large slice) */
+    char *shifted = calloc((size_t)n + 1, 1);
+    for (int i = n - 1; i >= 0; i--)
+        for (int e2 = uo[i]; e2 < uo[i + 1]; e2++) {
+            const nt_node *u = L->g.list[ul[e2]];
+            shifted[i] |= (u->op == OP_GATHER && u->in[0] == L->g.list[i]) || (u->op == OP_SLICE && nwc_numel(u) * 8 > nwc_numel(L->g.list[i])) ||
+                          (mat[ul[e2]] != 1 && !is_kernel_op(u) && shifted[ul[e2]]);
+        }
     rcw w = {.mat = mat, .pure = pure, .seen = seen};
     for (int i = 0; i < n; i++) {
         const nt_node *t = L->g.list[i];
@@ -2989,6 +3010,7 @@ static void recompute(lw *L, int *mat, const char *pure)
         w.mark++, w.nodes = 0, w.big = 0, w.bigs = 0, w.lim = nwc_numel(t);
         seen[i] = w.mark;
         for (int k = 0; k < t->nin; k++) rc_below(&w, t->in[k]);
+        if (narrows(t) && w.big) continue;
         /* (or by bytes: recomputed in its U users it reads its large operands U times; stored, once, plus itself written once and
            read U times - (U - 1) big <= (U + 1) numel; taken for U = 2, big <= 2 numel, a few nodes. Only when its users are elementwise maps or sums: a conv's staging evaluates
            it about twice an element and more. A residual add of two 48-channel tensors read by two maps at 192^3 was stored, 1.36 GB
@@ -3011,9 +3033,12 @@ static void recompute(lw *L, int *mat, const char *pure)
            node: it kept the normalised q stored, written and read back, 26.5 MB a head set. Under a conv's staging, not: the
            decoder's 192^3 convs re-evaluating a per-voxel 32-channel statistic cost 6 ms a window, RTX 5060 Ti) */
         if (!cost && w.big > w.lim && w.bigs <= w.lim && rc_noconv(L, uo, ul, mat, t, 0)) cost = 1;
-        if ((w.big <= w.lim || cost) && w.nodes < 48 && !rc_above(L, uo, ul, mat, t, 0, &(int){0})) mat[i] = 0;
+        /* (from small tensors alone - a random field's noise, a grid's places - up to 96 nodes: a GPU does about a hundred operations in
+           the time of four bytes' traffic, and the store is a write and a read a user. NWC_RECOMP_DRY=0: 48 too) */
+        const int dry = w.big == 0 && w.lim >= (1 << 20) && rc_dry();
+        if ((w.big <= w.lim || cost) && w.nodes < (dry ? 96 : 48) && ((dry && !shifted[i]) || !rc_above(L, uo, ul, mat, t, 0, &(int){0}))) mat[i] = 0;
     }
-    free(uo), free(ul), free(seen), free(fill);
+    free(uo), free(ul), free(seen), free(fill), free(shifted);
 }
 
 /* ---- one map, several outputs ----
@@ -3023,6 +3048,13 @@ static void recompute(lw *L, int *mat, const char *pure)
    otherwise. Decided producers first; a chain A -> B -> C ends in C's kernel. NWC_NO_MULTI=1: off. */
 static int same_shape(const nt_node *a, const nt_node *b) { return a->rank == b->rank && !memcmp(a->shape, b->shape, (size_t)a->rank * sizeof *a->shape); }
 static int map_node(const nt_node *t) { return is_elem(t->op) && !is_kernel_op(t); }
+/* (a gather is elementwise in its indices: one of them computed from t - a picture's places, turned and stretched - reads t at
+   its own element. NWC_SINK_GATHER=0: not) */
+static int by_index(const nt_node *u, const nt_node *t)
+{
+    const char *e = getenv("NWC_SINK_GATHER");   /* (read each lowering: tests switch it) */
+    return !(e && !strcmp(e, "0")) && u->op == OP_GATHER && u->in[1] == t && u->in[0] != t;
+}
 /* the node every use of t flows into (list index), -1 none, -2 not one */
 static int sink_of(const lw *L, const int *uo, const int *ul, const int *mat, const nt_node *t, int depth)
 {
@@ -3031,7 +3063,7 @@ static int sink_of(const lw *L, const int *uo, const int *ul, const int *mat, co
     if (depth > 32) return -2;
     for (int e = uo[i]; e < uo[i + 1]; e++) {
         const nt_node *u = L->g.list[ul[e]];
-        if (!map_node(u) || !same_shape(u, t)) return -2;
+        if ((!map_node(u) && !by_index(u, t)) || !same_shape(u, t)) return -2;
         const int c = mat[ul[e]] ? ul[e] : sink_of(L, uo, ul, mat, u, depth + 1);
         if (c == -2 || (c >= 0 && b >= 0 && c != b)) return -2;
         if (c >= 0) b = c;
@@ -3057,19 +3089,22 @@ static void absorb(lw *L, int *mat, int nr, nt_node *const *roots)
                 ul[uo[j] + fill[j]++] = i;
             }
     }
-    for (int i = 0; i < n; i++) {
+    /* (again while a buffer went: one whose uses ran into two others is free once those are gone. NWC_ABSORB_ONCE=1: one pass) */
+    const char *once = getenv("NWC_ABSORB_ONCE");
+    for (int i = 0, went = 0; i < n || (went && !(once && !strcmp(once, "1"))); i++) {
+        if (i == n) i = went = 0;
         const nt_node *t = L->g.list[i];
-        if (!mat[i] || is_leaf(t) || !map_node(t) || t->op == OP_ALLREDUCE) continue;
+        if (!mat[i] || L->absorb[i] || is_leaf(t) || !map_node(t) || t->op == OP_ALLREDUCE) continue;
         /* (only a root, or a buffer kept for its users alone, may go; not one a GEMM, a gather or a broadcast needs) */
         if (!root[i] && mat[i] != 2) continue;
         const int b = sink_of(L, uo, ul, mat, t, 0);
-        if (b < 0 || !map_node(L->g.list[b])) continue;
+        if (b < 0 || (!map_node(L->g.list[b]) && (root[i] || L->g.list[b]->op != OP_GATHER))) continue;
         int f = b;
         while (into[f] >= 0) f = into[f];
         if (root[i] && cnt[f] == 8) continue;
         into[i] = b, cnt[f] += root[i];
         if (root[i]) L->absorb[i] = 1;
-        else mat[i] = 0;
+        else mat[i] = 0, went = 1;
     }
     for (int i = 0; i < n; i++)
         if (L->absorb[i] & 1) {   /* (an absorbed root; bit 2 alone, set below on a sink further on, has no into) */
@@ -5009,8 +5044,13 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
            16030 loads and 456 KB of local memory a thread, refused) */
         if (is_move(t->op) && nsh[i] > 4) L.mwhy = "a stencil's source, read at several shifted places", mat_below(&L, t, mat);
         if (is_kernel_op(t)) mat[i] = 1;
-        if (L.g.users[i] > 1 && !is_cheap(t->op) && !pure[i] && sfed[i] != 1 && !mat[i])
+        if (L.g.users[i] > 1 && (!is_cheap(t->op) || narrows(t)) && !pure[i] && sfed[i] != 1 && !mat[i])
             mat[i] = 2, mat_why(&L, i, "several consumers (each would recompute it; recompute() keeps it when that is too costly)");   /* (2: for its users only, see recompute) */
+        if (L.g.users[i] > 1 && is_cheap(t->op) && t->nin) {   /* (the bytes read again as floats, by several) */
+            nt_node *u = t->in[0];
+            while (!is_leaf(u) && is_cheap(u->op) && u->nin && !narrows(u)) u = u->in[0];
+            if (narrows(u) && !is_leaf(u) && !pure[u->lix - 1] && !mat[u->lix - 1]) mat[u->lix - 1] = 2, mat_why(&L, u->lix - 1, "bytes several consumers read");
+        }
         /* (a direct conv evaluates its operands while staging them, each element a few times at most: they fuse in) */
         L.mwhy = t->op == OP_MATMUL ? "a GEMM's operand (a reduction boundary: each element read once a tile)"
                                     : "an operand of a conv the direct path does not take (a reduction boundary)";

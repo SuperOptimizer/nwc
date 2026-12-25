@@ -458,7 +458,12 @@ read, not in the producer's epilogue (which would need the group norm's statisti
 sums stay in the conv epilogue. Second, a root (an assignment) whose every use flows through elementwise nodes of its shape
 into one other elementwise kernel is computed and stored there as a further output (`kern` `xo` / `xr`, up to 8, row-major):
 AdamW's two moments go into the parameter's kernel (three kernels a parameter become one, the moments not read back), as
-does SGD's momentum; a buffered node all of whose uses flow into one map loses its buffer. Every form of an elementwise GPU
+does SGD's momentum; a buffered node all of whose uses flow into one map loses its buffer. The passes repeat until none does, and a use
+as a gather's index counts (the gather reads it at its own element): a program that cuts pictures out of a volume at turned,
+jittered places does it in one kernel. Values it narrows to bytes and several then read are stored as those bytes
+(`narrows`), and a random field, small tensors only, is computed where it is read up to 96 nodes: a GPU does some hundred
+operations in the time of four bytes' traffic. synth's windows of 512^3 at 2.4 um, RTX 5060 Ti: 66 -> 14 ms in kernels, and a
+fourth of the memory (`nwc test sample_bytes`; `NWC_SINK_GATHER=0`, `NWC_ABSORB_ONCE=1`, `NWC_STORE_U8=0`, `NWC_RECOMP_DRY=0`). Every form of an elementwise GPU
 map stores them: the 4x unrolled one of 2^22+ elements did not (and the tiled transpose takes none), so a weight that big
 (vesuvius_ps128, fiber: 320 -> 640 3^3 convs) kept moments of whatever the arena held there: their loss went NaN at step 2
 (`nwc test adamw_big`; `scripts/nancheck.sh` trains the two nets and fails on a non-finite loss; `NWC_NANCHECK=1` with
