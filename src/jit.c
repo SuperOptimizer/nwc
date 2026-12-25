@@ -2694,8 +2694,8 @@ int nwc_cu_split(const jprog *, const kern *);
 /* NWC_PROFILE=1: every kernel synchronised and timed; the totals per kernel print at exit */
 static int prof;
 /* each entry snapshots what the report needs: the program may be freed (nt_free_all) before the atexit dump */
-typedef struct { const jprog *p; int k; double t, mn; long n; char what[96]; double bytes, macs; int bf; const char *kn; int id; char *lop; } profent;
-static int profid;   /* (NWC_PERFLINT: an entry's remarks name it by id) */
+typedef struct { const jprog *p; int k; double t, mn; long n; char what[96]; double bytes, macs; int bf; const char *kn; int id, pno; char *lop; } profent;
+static int profid, profprogs;   /* (NWC_PERFLINT: an entry's remarks name it by id); the programs that ran so far: pno, in their order */
 static profent *profs;
 static int nprof, capprof;
 static void prof_desc(const jprog *p, int ki, profent *e)
@@ -2720,6 +2720,9 @@ static void prof_desc(const jprog *p, int ki, profent *e)
 }
 static void prof_note(const jprog *p, int k, double t)
 {
+    int pno = -1;
+    for (int i = 0; i < nprof; i++) if (profs[i].p == p) { pno = profs[i].pno; break; }
+    if (pno < 0) pno = profprogs++;
     for (int i = 0; i < nprof; i++)
         if (profs[i].p == p && profs[i].k == k) {
             if (profs[i].n < 0) profs[i].t = profs[i].mn = t, profs[i].n = 1;   /* the first run loads the kernel: not counted */
@@ -2727,7 +2730,7 @@ static void prof_note(const jprog *p, int k, double t)
             return;
         }
     if (nprof == capprof) profs = realloc(profs, (size_t)(capprof = capprof ? 2 * capprof : 64) * sizeof *profs);
-    profs[nprof] = (profent){.p = p, .k = k, .n = -1, .id = profid++};
+    profs[nprof] = (profent){.p = p, .k = k, .n = -1, .id = profid++, .pno = pno};
     prof_desc(p, k, &profs[nprof]);
     profs[nprof].lop = p->k[k].lop ? strdup(p->k[k].lop) : nullptr;   /* (its net op: NWC_PROFILE_OPS) */
     nwc_lint_link(p, k, profs[nprof].id, profs[nprof].kn);
@@ -2963,6 +2966,13 @@ static void prof_dump(void)
                     sms * clk * rate[2] / 1e12, sms * clk * rate[1] / 1e12, sms * clk * rate[0] / 1e12);
         }
     }
+    for (int j = 0; show && profprogs > 1 && j < profprogs; j++) {   /* a kernel's number is its place in its own program */
+        double t = 0;
+        long n = 0;
+        int nk = 0;
+        for (int i = 0; i < nprof; i++) if (profs[i].pno == j && profs[i].n > 0) t += profs[i].t, nk++, n = profs[i].n > n ? profs[i].n : n;
+        if (nk) fprintf(stderr, "  program p%d: %d kernels, %ld runs, %.3f ms a run\n", j, nk, n, t * 1e3 / (double)n);
+    }
     const int top = getenv("NWC_PROFILE_TOP") ? atoi(getenv("NWC_PROFILE_TOP")) : 25;   /* (the kernels listed) */
     for (int i = 0; i < nprof; i++) {
         const char *what = profs[i].what;
@@ -2973,8 +2983,10 @@ static void prof_dump(void)
             const double fm = profs[i].bytes / bw * 1e3, fc = profs[i].macs / (sms * clk * mac_of(rate, bf)) * 1e3, f = fm > fc ? fm : fc;
             snprintf(fl, sizeof fl, " floor %.3f ms (%s) x%.1f", f, fm > fc ? "mem" : "mac", f > 0 ? ms / f : 0.0);
         }
+        char pn[16] = "";
+        if (profprogs > 1) snprintf(pn, sizeof pn, "p%d ", profs[i].pno);
         if (show && i < top)
-            fprintf(stderr, "  %6.1f%% %9.3f ms/run  k%-3d %s  %.1f MB %.2f GMAC%s%s%s\n", 100 * profs[i].t / tot, ms, profs[i].k, what,
+            fprintf(stderr, "  %6.1f%% %9.3f ms/run  %sk%-3d %s  %.1f MB %.2f GMAC%s%s%s\n", 100 * profs[i].t / tot, ms, pn, profs[i].k, what,
                     profs[i].bytes / 1e6, profs[i].macs / 1e9, fl, profs[i].kn ? "  " : "", profs[i].kn ? profs[i].kn : "");
         if (profs[i].n > 0) {
             double f = 0;
