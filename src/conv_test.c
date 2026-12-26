@@ -135,7 +135,7 @@ static int test_conv_direct(void)   /* (NWC_DCONV_ANY, set by have_gpu, ends wit
 NWC_TEST(conv_direct);
 /* a net's first conv on bytes: a volume folded to 8 channels, normed by two scalars, and beside it where there is anything - 16
    channels of which each byte is two, staged a position at a time (conv_cu.c fst_pos); odd channel counts, no pads; weight gradients
-   whose tiles are dealt out in several waves of blocks (wg_loop) */
+   of more blocks than run at once */
 static int test_conv_bytes(void)
 {
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;

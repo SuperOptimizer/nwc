@@ -3561,19 +3561,10 @@ static void wg_head(sbuf *b, const dplan *c, const char *ty)
 typedef void wg_grp(sbuf *, const dplan *, int gi);
 static void wg_loop(sbuf *b, const jprog *p, const kern *k, const dplan *c, int G, wg_grp *grp, const char *ty)
 {
-    /* the tiles dealt out: a wave of R blocks shares a stretch of them, block r the tiles r, r + R .. of it, so what runs at once lies
-       together and finds more of its halo in the cache (the winding net's at 512^3: 1 ms of 30, RTX 5060 Ti). NWC_WG_DEAL=0: a stretch a
-       block */
-    const char *de = getenv("NWC_WG_DEAL");
-    const long long sl = (long long)c->MB * sms(), R = de && !strcmp(de, "0") ? 1 : c->chunks < sl ? c->chunks : sl, tw = R * c->tpc, last = c->chunks / R * R;
-    if (R == 1) sb(b, "    const int64_t ts = 1, tb = (int64_t)blockIdx.x * %lld, te = tb + %lld < %lld ? tb + %lld : %lld;\n", (long long)c->tpc, (long long)c->tpc, (long long)c->ntile, (long long)c->tpc, (long long)c->ntile);
-    else {
-        if (last < c->chunks) sb(b, "    const int64_t ts = blockIdx.x < %lldu ? %lld : %lld;\n", last, R, c->chunks - last);
-        else sb(b, "    const int64_t ts = %lld;\n", R);
-        sb(b, "    const int64_t tw = (int64_t)(blockIdx.x / %lldu) * %lld, tb = tw + blockIdx.x %% %lldu, te = tw + %lld < %lld ? tw + %lld : %lld;\n", R, tw, R, tw, (long long)c->ntile, tw, (long long)c->ntile);
-    }
+    sb(b, "    const int64_t tb = (int64_t)blockIdx.x * %lld, te = tb + %lld < %lld ? tb + %lld : %lld;\n", (long long)c->tpc, (long long)c->tpc,
+       (long long)c->ntile, (long long)c->tpc, (long long)c->ntile);
     if (c->ST == 1) {
-        sb(b, "    for (int64_t tile = tb; tile < te; tile += ts) {\n        %s *const gs = gs0, *const xs = xs0;\n", ty);
+        sb(b, "    for (int64_t tile = tb; tile < te; tile++) {\n        %s *const gs = gs0, *const xs = xs0;\n", ty);
         sb(b, "        {\n");
         wg_tile(b, c, "tile", 12);
         sb(b, "            __syncthreads();\n");
@@ -3590,11 +3581,11 @@ static void wg_loop(sbuf *b, const jprog *p, const kern *k, const dplan *c, int 
     wg_tile(b, c, "tb", 8);
     wg_stage(b, p, k, c, "gs0", "xs0", 8);
     sb(b, "    }\n");
-    sb(b, "    for (int64_t tile = tb, it = 0; tile < te; tile += ts, it++) {\n        __syncthreads();\n");
+    sb(b, "    for (int64_t tile = tb, it = 0; tile < te; tile++, it++) {\n        __syncthreads();\n");
     sb(b, "        %s *const gs = gs0 + (it & 1) * %zu, *const xs = xs0 + (it & 1) * %zu;\n", ty, bw, bw);
     sb(b, "        %s *const gn = gs0 + (~it & 1) * %zu, *const xn = xs0 + (~it & 1) * %zu;\n", ty, bw, bw);
-    sb(b, "        const int nx = tile + ts < te;\n");
-    wg_tile(b, c, "nx ? tile + ts : tile", 8);   /* the last tile stages itself again, stores nothing */
+    sb(b, "        const int nx = tile + 1 < te;\n");
+    wg_tile(b, c, "nx ? tile + 1 : tile", 8);   /* the last tile stages itself again, stores nothing */
     for (int gi = 0, pl = 0, ps = 0; gi < G; gi++) {
         for (; pl < NI && pl * G / NI <= gi; pl++) {
             const int x = pl >= n0, e = x ? pl - n0 : pl;

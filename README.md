@@ -349,7 +349,6 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_WG_SWAP=0` | a bf16 conv weight gradient with the output's channels always the products' 16 rows (default: the input's, where that takes fewer products a tap, as at 16 -> 8 channels) |
 | `NWC_IN_OVERLAP=0` | inputs of 8 MB and more go up after the step in flight (default: while it runs, into a second copy on the device; where that finds no room, as with 0) |
 | `NWC_STAGE_POS=0` | a bf16 3D conv of at most 32 input channels that reads an expression: staged a pair of channels a thread, as before (default: a position with all its channels, their expressions folded and what they share loaded once) |
-| `NWC_WG_DEAL=0` | a conv weight gradient's blocks each walk a stretch of the volume of their own (default: the tiles dealt out among the blocks that run together) |
 | `NWC_CHRED_ND=1` | sums to outputs along several axes ([batch][channels]) of a row-major operand by a block all the outputs too, as before (`0`: never; default: a block an output there, each reading its own run) |
 | `NWC_QST_RUNS=0` | GPU: a joined (concat) map's block-code writer branches at every channel, as before (default: once a run of blocks, where the pieces are whole blocks; the same bytes) |
 | `NWC_GEMM_PIPE=0`, `NWC_GEMM_ORD=0`, `NWC_NO_BFOLD=1`, `NWC_TINY_GEMM=1` | GPU GEMM: no software pipeline, A along k / B along n, no batch folding, tiny matmuls and 1x1 convs' weight gradients to one channel as GEMMs (`0`: those weight gradients to any few channels as sums) |

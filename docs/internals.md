@@ -101,8 +101,8 @@ between the MMA groups (plain loads, as the staging does math), and the fp8 kern
 fill outside). A bf16 conv of one input chunk (32 channels at most) whose input is an expression is staged by position
 (`fst_pos`): a thread takes a voxel with all its channels, the channel written into the expression at compile time, so the
 pieces of a concatenation fold away and shared loads are made once. The weight gradient's chunks: 4 blocks an SM's worth, up
-to 16 while their partial sums stay under 1 / 32 of the input's bytes, and a wave's tiles are dealt out among its blocks
-(`wg_loop`). The bf16 product has 16 rows and 8 columns: with 8 channels on one side of a conv those are the columns
+to 16 while their partial sums stay under 1 / 32 of the input's bytes (a wave's tiles dealt out among its blocks, for the
+halo's sake, gained .5 % and made the f32 sums' error 3.7 times larger: left out). The bf16 product has 16 rows and 8 columns: with 8 channels on one side of a conv those are the columns
 (`sw`, `wsw`). Convs of 5e8 multiply-adds or more are tuned on the device like the GEMMs: a coordinate search from the default
 (every one-parameter change of the best so far, the GPU kept busy 0.3 s first when idle, 3 round-robin passes timed by CUDA
 events, one run each and then the faster of two for the candidates within 10 % of the best, up to 3 rounds), kept in `<cache>/tune` per kernel source
