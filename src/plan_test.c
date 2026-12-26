@@ -292,6 +292,52 @@ static int test_plan_recompute_dgrad(void)
     for (int i = 0; i < 3 * NL; i++) free(ref[i]), free(got[i]);
     return bad;
 }
+/* a kernel copied by the planner whose expressions hold two equal nodes: the packing of a conv's weights whose zeroing of the norm's two
+   statistics became a kernel of its own (lower.c pack_split, weights no step changes), the packed weights computed again before the
+   backward. Its pool copied node by node merged them and nwc_fail'd (mednext's step with its gradients as outputs) */
+static int test_plan_remap_equal(void)
+{
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    enum { B = 2, K = 16, S = 12, NV = 6 };
+    static float x[B * K * S * S * S], g[NV][K * K * 27];
+    static float g0[NV][K * K * 27];
+    float l, l0 = 0;
+    for (int i = 0; i < B * K * S * S * S; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    nt p[NV], q[NV];
+    for (int i = 0; i < NV; i++) {
+        char nm[8];
+        snprintf(nm, sizeof nm, "p%d", i);
+        p[i] = i % 3 == 0 ? nt_param(nm, 5, (int64_t[]){K, 1, 3, 3, 3}) : i % 3 == 1 ? nt_param(nm, 1, (int64_t[]){K}) : nt_param(nm, 5, (int64_t[]){K, K, 1, 1, 1});
+        nt_init_normal(p[i], 0.3, 60 + i);
+    }
+    int bad = 0, re = 0;
+    nt_mem_info m0 = {0};
+    setenv("NWC_PLAN", "recompute", 1);
+    for (int pct = 0; pct <= 90; pct += pct ? 10 : 40) {   /* (0: no budget) */
+        nt_set_vram(pct ? m0.live * (size_t)pct / 100 + m0.params : 0);
+        nwc_jit_reset();
+        nt_step_begin();
+        nt h = nt_input(NT_F32, 5, (int64_t[]){B, K, S, S, S}, x);
+        for (int i = 0; i < NV; i += 3) {
+            nt y = nt_group_norm(nt_conv(h, p[i], nullptr, (int[]){1, 1, 1}, nullptr, K), K, p[i + 1], nullptr, 1e-5);
+            h = nt_add(h, nt_gelu(nt_conv(y, p[i + 2], nullptr, nullptr, nullptr, 1)));
+        }
+        nt v = nt_mean_all(nt_square(h));
+        nt_grad(v, NV, p, q), nt_out(v, &l);
+        for (int i = 0; i < NV; i++) nt_out(q[i], g[i]);
+        nt_step_end();
+        if (!pct) { m0 = nt_mem_last(), l0 = l, memcpy(g0, g, sizeof g); continue; }
+        re += nt_mem_last().recompute;
+        double e = fabs(l - l0) / fabs(l0);
+        for (int i = 0; i < NV; i++) e = fmax(e, maxrel(g0[i], g[i], nt_numel(p[i])));
+        printf("  budget %d%% of the live peak: %d recomputed; max rel diff %.1e%s\n", pct, nt_mem_last().recompute, e, e <= 1e-5 ? "" : " FAIL");
+        bad |= !(e <= 1e-5);
+    }
+    unsetenv("NWC_PLAN"), nt_set_vram(-1), nwc_jit_reset(), nt_free_all();
+    return bad || !re || !isfinite(l0);
+}
+NWC_TEST_F(plan_remap_equal, NWC_T_QUICK | NWC_T_PLAIN);
+
 NWC_TEST_F(plan_recompute_dgrad, NWC_T_QUICK | NWC_T_PLAIN);   /* (the planner's choices, in f32: under fp8 / mx4 the data-gradient convs are another kind) */
 
 /* recomputes give the original's bits (the same kernels, deterministic here: exact equality). A split-K GEMM's output and a

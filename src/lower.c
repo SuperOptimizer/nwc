@@ -4422,14 +4422,8 @@ static void assign_inplace(jprog *p)
             const int n = nwc_kslots(p, k, sl);
             for (int j = 0; j < n; j++) any |= map[sl[j]] >= 0;
             if (!any) continue;
-            xpool q = {0};   /* (the pool rebuilt, as plan.c remap_pool: nodes are looked up by their contents) */
-            memcpy(q.vext, k->p.vext, sizeof q.vext);
-            q.prog = k->p.prog;
-            for (int a = 0; a < k->p.n; a++) {
-                xn x = k->p.x[a];
-                if (x.k == X_LOAD && map[x.a] >= 0) x.a = map[x.a];
-                if (x_node(&q, x) != a) nwc_fail("assign_inplace: a kernel's expressions do not copy");
-            }
+            xpool q;
+            x_remap(&q, &k->p, map);
             x_free(&k->p);
             k->p = q;
             if (map[k->out] >= 0) k->out = map[k->out];

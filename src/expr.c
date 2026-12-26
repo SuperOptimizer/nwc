@@ -112,6 +112,19 @@ void x_clone(xpool *d, const xpool *s)
     memcpy(d->x, s->x, (size_t)s->n * sizeof *d->x);
     rehash(d);
 }
+/* the same with its loads' slots mapped (map[s] < 0: kept). Rebuilt node by node (mk) instead, two equal nodes became one and those
+   after them no longer sat at their index: two loads that now name one slot, or lower.c pack_split's zeros for two statistics */
+void x_remap(xpool *d, const xpool *s, const int *map)
+{
+    xpool m = *s;
+    m.x = malloc(((size_t)s->n + 1) * sizeof *m.x);
+    if (!m.x) nwc_fail("out of memory");
+    memcpy(m.x, s->x, (size_t)s->n * sizeof *m.x);
+    for (int i = 0; i < m.n; i++)
+        if (m.x[i].k == X_LOAD && map[m.x[i].a] >= 0) m.x[i].a = map[m.x[i].a];
+    x_clone(d, &m);
+    free(m.x);
+}
 
 int x_cf(xpool *p, double v) { return mk(p, (xn){.k = X_CF, .ty = TY_F, .f = (double)(float)v}); }
 int x_ci(xpool *p, int64_t v) { return mk(p, (xn){.k = X_CI, .ty = TY_I, .i = v}); }

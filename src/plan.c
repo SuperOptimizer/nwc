@@ -862,14 +862,8 @@ static size_t packed(const pctx *c, const sv *v)
    them at its end) */
 static void remap_pool(xpool *x, const int *map, int own)
 {
-    xpool q = {0};
-    memcpy(q.vext, x->vext, sizeof q.vext);
-    q.prog = x->prog;
-    for (int i = 0; i < x->n; i++) {
-        xn e = x->x[i];
-        if (e.k == X_LOAD && map[e.a] >= 0) e.a = map[e.a];
-        if (x_node(&q, e) != i) nwc_fail("plan: a kernel's expressions do not copy");
-    }
+    xpool q;
+    x_remap(&q, x, map);
     if (own) x_free(x);
     *x = q;
 }
