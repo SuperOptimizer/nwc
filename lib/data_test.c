@@ -558,7 +558,7 @@ static int test_zarr_volcomp_deblock(void)
     snprintf(dirs[ndirs++], 300, "%s", root);
     int bad = 0;
     char d[400];
-    const int S[3] = {150, 300, 140};
+    const int S[3] = {161, 305, 145};   /* (a block of one voxel at each end, as PHercParis3's 68417 planes: its face has no second voxel to look at) */
     snprintf(d, sizeof d, "%s/smooth", root);
     make_volcomp(d, S, 16.0f, vc_smooth);
     const int64_t V = (int64_t)S[0] * S[1] * S[2];
@@ -580,7 +580,7 @@ static int test_zarr_volcomp_deblock(void)
     }
     const double p0 = 10 * log10(255.0 * 255 * V / fmax(e0, 1)), p1 = 10 * log10(255.0 * 255 * V / fmax(e1, 1));
     /* a crop not on the block grid, read alone (f32), against the whole read */
-    const int64_t c[6] = {37, 101, 9, 61, 77, 100};
+    const int64_t c[6] = {100, 228, 45, 61, 77, 100};
     float *cb = malloc(sizeof *cb * (size_t)(c[3] * c[4] * c[5]));
     bad |= nt_arr_read(a, c, NT_D_F32, cb) != 0;
     int64_t cd = 0;
@@ -619,11 +619,11 @@ static int test_zarr_volcomp_box(void)
     if (!mkdtemp(root)) return 1;
     snprintf(dirs[ndirs++], 300, "%s", root);
     int bad = 0;
-    const int S[3] = {300, 290, 278};
     const int64_t N = 310;
     float *u = malloc(sizeof *u * (size_t)(N * N * N)), *v = malloc(sizeof *v * (size_t)(N * N * N));
     for (int t = 0; t < 4; t++) {
         const float q = (float[]){VOLCOMP_Q_LOSSLESS, 2, 8, 24}[t];
+        const int S[3] = {t % 2 ? 300 : 289, t % 2 ? 290 : 305, t % 2 ? 278 : 273};   /* (whole blocks and a part; or one voxel more than whole blocks) */
         char d[400];
         snprintf(d, sizeof d, "%s/q%g", root, q), make_volcomp(d, S, q, vc_rough);
         nt_arr *a = nt_arr_open(d), *b = nt_arr_open(d);

@@ -1,2 +1,3 @@
 https://github.com/SuperOptimizer/ultra 830c82007401609d21df7695f81a665ff1f8ff1d
-volcomp.h (format version 1, revision 5; ultra/third_party/volcomp.h): unmodified copy
+volcomp.h (format version 1, revision 5; ultra/third_party/volcomp.h): with one change (2026-12-26): vf_deblock_axis leaves a face alone whose block is cut to one voxel by the volume's end;
+it read a voxel past the row, the plane or the buffer (a crash at the last plane of a volume of 16 n + 1 planes)

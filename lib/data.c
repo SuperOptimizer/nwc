@@ -906,8 +906,8 @@ static void *vc_work(void *arg)
         const int64_t end = j->c && L + 1 < j->nl ? j->zh - 1 : j->zh, *o = j->o, *sz = j->sz;
         for (int64_t k; (k = 32 * atomic_fetch_add(&j->next, 1)) < R;) {
             const int64_t m = R - k < 32 ? R - k : 32;
-            if (j->c) for (int64_t f = j->zl; f < j->zh; f += 16) if (f > j->g[0])
-                vf_deblock_axis(j->t + ((f - j->base - 16) * j->A + k * j->C), (size_t)m, (size_t)j->C, 17, (size_t)j->C, 1, (size_t)j->A, j->c, 1);
+            if (j->c) for (int64_t f = j->zl; f + 1 < j->zh; f += 16) if (f > j->g[0])
+                vf_deblock_axis(j->t + ((f - j->base - 16) * j->A + k * j->C), (size_t)m, (size_t)j->C, 18, (size_t)j->C, 1, (size_t)j->A, j->c, 1);
             for (int64_t z = j->done > o[0] ? j->done : o[0]; z < end && z < o[0] + sz[0]; z++)
                 for (int64_t y = j->g[1] + k > o[1] ? j->g[1] + k : o[1]; y < j->g[1] + k + m && y < o[1] + sz[1]; y++) {
                     const int64_t x0 = o[2] > 0 ? o[2] : 0, x1 = o[2] + sz[2] < a->shape[2] ? o[2] + sz[2] : a->shape[2];
@@ -939,7 +939,6 @@ static int vc_box(nt_arr *a, const int64_t crop[6], nt_dtype_host as, void *dst)
         j.g[d] = b / 16 * 16 - m, j.e[d] = (e + 15) / 16 * 16 + m;
         if (j.g[d] < 0) j.g[d] = 0;
         if (j.e[d] > S[d]) j.e[d] = S[d];
-        if (j.c && (j.e[d] - j.g[d]) % 16 == 1) return 1;   /* (volcomp_deblock_ex filters a face there with a voxel past the row) */
         j.lo[d] = j.g[d] / 128, j.n[d] = (j.e[d] - 1) / 128 - j.lo[d] + 1, inside &= o[d] >= 0 && o[d] + sz[d] <= S[d];
     }
     const int64_t n = j.n[0] * j.n[1] * j.n[2];
