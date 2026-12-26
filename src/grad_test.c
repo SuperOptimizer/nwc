@@ -539,6 +539,58 @@ static int test_dg_store(void)
 }
 NWC_TEST_F(dg_store, NWC_T_QUICK | NWC_T_PLAIN);
 
+/* NWC_WG_GSTORE (graph.c nwc_wg_gexpr): a bf16 weight gradient whose g is an expression of two maps (a norm's and an activation's
+   backward over the next conv's data gradient) reads it stored once in bf16: the gradients against those with g staged from the
+   expression (=1), without storage sites and with them (NWC_PREC=auto, as the cube net trains) */
+extern int nwc_wg_gexpr_n;
+static int test_wg_gexpr(void)
+{
+    if (nwc_backend() != BK_GPU) return printf("  no GPU\n"), NWC_SKIP;
+    const char *gm = getenv("NWC_GEMM");
+    char *gm0 = gm ? strdup(gm) : nullptr;
+    setenv("NWC_GEMM", "bf16", 1);
+    enum { C = 32, S = 64 };
+    const int64_t xs[5] = {1, C, S, S, S}, ws[5] = {C, C, 3, 3, 3}, nx = (int64_t)C * S * S * S, nw = C * C * 27;
+    float *x = malloc(sizeof *x * nx), *w = malloc(sizeof *w * nw), *g[2][2];
+    for (int64_t i = 0; i < nx; i++) x[i] = (float)((i * 37 % 1023) - 511) / 512;
+    for (int64_t i = 0; i < nw; i++) w[i] = (float)((i * 13 % 127) - 63) / 512;
+    const char *pr = getenv("NWC_PREC"), *gs = getenv("NWC_WG_GSTORE");
+    char *pr0 = pr ? strdup(pr) : nullptr, *gs0 = gs ? strdup(gs) : nullptr;
+    int bad = 0;
+    for (int prec = 0; prec < 2; prec++) {
+        setenv("NWC_PREC", prec ? "auto" : "off", 1);
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass) unsetenv("NWC_WG_GSTORE");
+            else setenv("NWC_WG_GSTORE", "1", 1);
+            for (int k = 0; k < 2; k++) g[pass][k] = malloc(sizeof(float) * (size_t)nw);
+            nt W = nt_param("w", 5, ws), V = nt_param("v", 5, ws);
+            nt_param_set(W, w), nt_param_set(V, w);
+            nwc_wg_gexpr_n = 0;
+            nt_step_begin();
+            nt X = nt_input(NT_F32, 5, xs, x), gr[2];
+            nt h = nt_silu(nt_group_norm(nt_conv(X, W, (int[]){1, 1, 1}, (int[]){1, 1, 1}, nullptr, 1), 8, nullptr, nullptr, 1e-5));
+            nt o = nt_conv(h, V, (int[]){1, 1, 1}, (int[]){1, 1, 1}, nullptr, 1);
+            nt_grad(nt_sum_all(nt_square(o)), 2, (nt[]){W, V}, gr);
+            for (int k = 0; k < 2; k++) nt_out(gr[k], g[pass][k]);
+            nt_step_end();
+            nt_free_all();
+            if (!!nwc_wg_gexpr_n != pass) printf("  prec %d, pass %d: the rule %s FAIL\n", prec, pass, pass ? "did not fire" : "fired"), bad = 1;
+        }
+        for (int k = 0; k < 2; k++) {
+            double m = 0, d = 0;
+            for (int64_t i = 0; i < nw; i++) m = fmax(m, fabs((double)g[0][k][i])), d = fmax(d, fabs((double)g[1][k][i] - g[0][k][i]));
+            printf("  %s, %s: max |g| %.3g, off the staged one %.3g of it\n", prec ? "sites" : "no sites", k ? "second conv" : "first conv", m, d / (m + 1e-30));
+            bad |= !(m > 0) || !(d <= 1e-6 * m);
+            free(g[0][k]), free(g[1][k]);
+        }
+    }
+    pr0 ? setenv("NWC_PREC", pr0, 1) : unsetenv("NWC_PREC"), gs0 ? setenv("NWC_WG_GSTORE", gs0, 1) : unsetenv("NWC_WG_GSTORE");
+    gm0 ? setenv("NWC_GEMM", gm0, 1) : unsetenv("NWC_GEMM");
+    free(pr0), free(gs0), free(gm0), free(x), free(w);
+    return bad;
+}
+NWC_TEST_F(wg_gexpr, NWC_T_QUICK | NWC_T_PLAIN);
+
 /* NWC_SLAB_GSTORE=fp8|mx4 (grad.c slab_gstore): h upsampled per z-slab (mega2's dec0_slab: a slice of h's planes each, up2,
    a conv), each slab's gradient of h stored in the format before the slabs' are summed - against f32, h's gradient within the
    format's rounding, the weights' unchanged; a slice of a view (up2's shifts) not stored */

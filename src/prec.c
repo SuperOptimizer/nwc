@@ -451,6 +451,8 @@ static void apply(const char *as, int nr, nt_node **roots, ulog *u)
                 const char *gk = getenv("NWC_WGQ_GSTORE");
                 if (wf && !(gk && !strcmp(gk, "1")) && g->op == OP_QUANT && g->a[0] == NT_FMT_BF16 && g->a[1] == 2 && g->a[4] <= 0)
                     setp(u, &t->in[1], g->in[0]);
+                /* (a site of g's left at f32: its expression, stored for this reader as grad.c does without sites) */
+                else if (!wf && nwc_wg_gexpr(t)) setp(u, &t->in[1], nwc_quant_store(t->in[1], NT_FMT_BF16, 0));
             }
         }
     }

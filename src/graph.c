@@ -744,6 +744,24 @@ int nwc_stage_reads(const nt_node *x)
     int budget = 4096;
     return reads_walk(x, nwc_numel(x), &budget);
 }
+/* a bf16 direct weight gradient (t) of 16 input channels and more whose g is an expression of two maps or more of its size, none
+   of them its own: the block of every 16 input channels evaluates it again, a value a load. Stored once as bf16, the rounding the
+   mma applies anyway, it is read 8 channels a load. The cube net's 32 -> 32 at 96^3 n2 on an RTX
+   3090: 4.8 -> 2.5 ms, the store .76. NWC_WG_GSTORE=1: only where g is made of stored formats, 0: never */
+int nwc_wg_gexpr_n;   /* (how often: tests) */
+int nwc_wg_gexpr(const nt_node *t)
+{
+    const char *e = getenv("NWC_WG_GSTORE");
+    if ((e && (!strcmp(e, "0") || !strcmp(e, "1"))) || t->op != OP_CONV_BWD_WEIGHT || nwc_backend() != BK_GPU || nwc_gemm_eps() < 0x1p-8 || t->a[5] == NWC_W_F32 || t->a[6]) return 0;
+    const nt_node *x = t->in[0], *g = t->in[1];
+    if (x->rank != 5 || x->shape[1] <= 16 || t->cv[10] != 3 || t->cv[9] != 1 || t->shape[2] * t->shape[3] * t->shape[4] < 9 || nwc_numel(g) < 1 << 23) return 0;
+    for (int i = 0; i < 3; i++)
+        if (t->cv[i] != 1 || t->cv[6 + i] != 1 || t->shape[2 + i] > 3) return 0;
+    if (!((g->op >= OP_NEG && g->op <= OP_WHERE) || (g->op >= OP_RESHAPE && g->op <= OP_FLIP))) return 0;   /* (a kernel's own output) */
+    if (nwc_stage_reads(g) < 2) return 0;
+    nwc_wg_gexpr_n++;
+    return 1;
+}
 int nwc_stored_fed(const nt_node *x, int grad)
 {
     if (!nwc_act_out()) return 0;

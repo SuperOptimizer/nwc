@@ -191,6 +191,13 @@ its 48 sums a channel pair (27 direct) leave registers for blocks of 1024 pairs 
 small a block costs what the mma saves. RTX 5080 Laptop, convbench's weight gradient, two rounds, direct against the best of seven
 shapes: 64 x 64 at 128^3 11.2 to 11.4 -> 10.6 to 11.2 ms, 128 x 128 at 96^3 19.4 to 19.6 -> 19.2 to 19.6, 32 x 32 at 128^3 3.0 to
 3.1 both.
+A direct weight gradient stages its g once for every block of 16 input channels. Where g is an expression of two maps or more (a
+norm's and an activation's backward over the next conv's data gradient) that is every map read again, a value a load, so above 16 input
+channels and 2^23 values it is stored once in bf16, the rounding its mma applies anyway, and read 8 channels a load (graph.c
+`nwc_wg_gexpr`; `NWC_WG_GSTORE=1`: only where g is made of stored formats, 0: never). The cube net's 32 x 32 at 96^3, batch 2, on an RTX
+3090: 4.8 -> 2.5 ms, the store .76; all its weight gradients 34.6 -> 28.6 ms with 2.0 ms of stores more, the step .131 -> .127 s. The RTX
+5080 Laptop gains nothing to tell (.148 -> .147), nor does the critic on either.
+
 
 Low-precision activations: `NWC_ACT=f32|bf16|fp8|mx4` (default f32) stores every conv operand, the input and in the backward
 pass the output gradient, in that format: bf16, or MX blocks of 32 channels with one ue8m0 scale each, e4m3 values (fp8) or

@@ -399,11 +399,13 @@ static void back(nt_node *t, nt g)
             nt xw = x->op == OP_QUANT && x->a[1] && x->a[3] == 2 ? x->in[0] : x, w = nwc_conv_bwd_weight(t, xw, g);
             /* a bf16 direct weight gradient whose g is recomputed from stored tensors (a norm's backward through its activation)
                evaluates g once per block of 16 input channels: above 16 of them g is stored once as bf16 instead, the rounding
-               its mma applies anyway (winding's 65 -> 32 head conv at 192^3: g five times). NWC_WG_GSTORE=0: off */
+               its mma applies anyway (winding's 65 -> 32 head conv at 192^3: g five times). Elsewhere where its
+               expression reads two maps or more (nwc_wg_gexpr). NWC_WG_GSTORE=0: off */
             const char *gs = getenv("NWC_WG_GSTORE");
             if (!(gs && !strcmp(gs, "0")) && !w->a[6] && nwc_backend() == BK_GPU && nwc_conv_direct(t) && g->op != OP_QUANT && nwc_stored_fed(g, 1) &&
                 xw->rank == 5 && xw->shape[1] > 16)
                 w = nwc_conv_bwd_weight(t, xw, nwc_quant_store(g, NT_FMT_BF16, 0));
+            else if (nwc_wg_gexpr(w)) w = nwc_conv_bwd_weight(t, xw, nwc_quant_store(g, NT_FMT_BF16, 0));   /* (a g with a site: prec.c) */
             acc(y, w);
         }
         break;
