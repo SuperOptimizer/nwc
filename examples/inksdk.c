@@ -488,8 +488,9 @@ int main(int argc, char **argv)
     if (n < 0) return 1;
     ink_stats s = ink_last_stats();
     if (tta > 1) s.tiles = n, s.step_s = ink_now() - tt0, s.host_s = 0;
-    printf("inksdk: %lld x %lld x %lld, %lld tiles in %lld steps: %.2f s (steps %.2f s, host %.2f s)\n", (long long)D, (long long)H, (long long)W,
-           (long long)s.tiles, (long long)s.steps, s.step_s + s.host_s, s.step_s, s.host_s);
+    const nt_mem_info mi = nt_mem_last();
+    printf("inksdk: %lld x %lld x %lld, %lld tiles in %lld steps: %.2f s (steps %.2f s, host %.2f s); arena %.2f GB, parameters %.2f\n", (long long)D, (long long)H, (long long)W,
+           (long long)s.tiles, (long long)s.steps, s.step_s + s.host_s, s.step_s, s.host_s, (double)mi.arena / 1e9, (double)mi.params / 1e9);
     double best = 1e30, *bt = calloc((size_t)bench + 1, sizeof *bt);
     for (int b = 0; b < bench; b++) {
         ink_infer(m, vol, D, H, W, dir, fwd, rev, valid);
