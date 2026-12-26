@@ -395,6 +395,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_ARCH_TILES=0` | sm_120's shapes for the bf16 weight gradient on Ada too (docs/internals.md, "Tuning on Ada and Ampere") |
 | `NWC_DCV=d0,..,d8` | force a direct-conv variant on every conv (tests; d8 1 direct, 2 Winograd) |
 | `NWC_NORM_BWD` | `0`: a group norm's gradient by autodiff's chain of sums; `1` (default): in closed form, from the same two sums a channel where groups are channels, else the sums by channel (scale, shift) and by group apart; `2`: from two sums a channel for any groups: faster, but the memory planner has fewer buffers to recompute under a tight budget |
+| `NWC_CONV_FLAT` | `0`: flat convs of many input channels (3^2 from 256, on small maps from 128; 1^2 on small maps from 384) run as others do (default: smaller blocks, the next chunk staged while one is multiplied; docs/internals.md) |
 | `NWC_VSTAT_WINO=1` | a channel norm's statistics summed in the conv's epilogue even where that takes the conv from Winograd to the direct kernel (default: there a kernel of their own) |
 | `NWC_WINO` | `0`: no Winograd convs (nor in the tuner); `1`: Winograd for every eligible conv by default |
 | `NWC_SEARCH` | `0` off, `1` on for any step (default: steps of 1 GFLOP or more); `cached`: a cached schedule or schedule 0, no search |

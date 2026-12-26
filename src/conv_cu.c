@@ -219,6 +219,7 @@ static int wino_out(const kern *k, int qo)
     if (e && !strcmp(e, "0")) return !qo && !k->oex;
     return (!qo || qo == ST_BF16) && !k->q2 && !k->vn;
 }
+int nwc_conv_flat_n;   /* (plans made for flat convs on small maps: tests) */
 static void plan(const kern *k, dplan *c)
 {
     memset(c, 0, sizeof *c);
@@ -369,6 +370,21 @@ static void plan(const kern *k, dplan *c)
                plane: 1.49 against 1.68) */
             c->TZ = stz && atoi(stz) > 0 ? atoi(stz) : c->mx && c->Ci >= 64 ? 2 : 1, c->CK = c->mx ? 32 : 16;
             if (c->TZ * c->TY % (2 * (nw / c->WM))) c->TZ = 2;   /* (whole n tile pairs a warp: a small output's few rows) */
+        }
+        /* flat convs of many channels (a U-Net's lower levels): a few blocks an SM, whose time is the wait for the weights, 10 us a
+           32-channel chunk whatever the card. So the next chunk is staged while one is multiplied, one block an SM; at 3^2 half the output
+           channels a block (twice the blocks), at 1^2 chunks of 64. RTX 5080 Laptop: 3^2 640 x 320 at 24^2 .225 -> .074 ms, 512 x 256 at 48^2
+           .196 -> .132, 256 x 256 .101 -> .078 (at batch 4 .32 -> .26), 256 x 128 at 96^2 .161 -> .125, but no gain at batch 4 nor at 128 x 64; 1^2
+           1152 x 384 at 24^2 .104 -> .055, 640 x 256 at 48^2 .111 -> .078. NWC_CONV_FLAT=0: not */
+        const char *fle = getenv("NWC_CONV_FLAT");
+        if (k->kind == K_CONV && c->O[0] == 1 && KD == 1 && KH == KW && (KH == 1 || KH == 3) && !c->str && !c->mx && !c->sp && !c->vs && !k->s2d && !k->dph[0] && !any_dv(dv) && c->BM == 64 && c->CK == 32 &&
+            !(fle && !strcmp(fle, "0"))) {
+            const int few = c->N * cdiv(c->O[1], 8) * cdiv(c->O[2], 8) * cdiv(c->Co, 64) <= 5 * (int64_t)sms();
+            if (KH == 1 ? few && c->Ci >= 384 && c->Cip % 64 == 0 : c->Ci >= (few ? 128 : 256)) {
+                if (KH == 1) c->CK = 64;
+                else c->BM = 32;
+                c->ST = 2, c->MB = 1, nwc_conv_flat_n++;   /* (Cip, Cop stay the packed weights') */
+            }
         }
         if (dv[6]) c->BM = dv[6];
         if (dv[0]) c->TZ = dv[0];

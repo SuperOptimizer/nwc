@@ -1105,7 +1105,7 @@ one GPU or two; the end loss of a 20-step run is noise.)
 
 `nwc_gpu_arch()` (`src/cc.c`) is device 0's compute capability x 10 (`NWC_CUDA_ARCH` overrides; 1200 on mcuda's emulator);
 mcc compiles for it (`--cuda-arch=860`, `890`, `1200a`; mcc refuses an instruction the target lacks, naming the GPU it needs,
-and its own SASS backend, nwc's default (`NWC_SASS=own`), is used on sm_120, sm_100 / sm_103 and Ampere / Ada (sm_80, sm_86, sm_89; 2026-12-26, microc e3f0105: the suite of 253 tests in its
+and its own SASS backend, nwc's default (`NWC_SASS=own`), is used on sm_120, sm_100 / sm_103 and Ampere / Ada (sm_80, sm_86, sm_89; 2026-12-26, microc 6290473: the suite of 253 tests in its
 four modes on an RTX 3090 and an RTX 4070 Ti Super), the driver's ptxas elsewhere and for a kernel it
 refuses, each logged). What the kernels use (`nwc_gpu_has`):
 
@@ -1231,6 +1231,14 @@ step at 512^3 with bf16 maps. The RTX 4070 Ti Super's column is a card at 2610 M
 - **Rates in registers alone** (m16n8k16, multiply-adds a clock an SM): bf16 with f32 sums 253 on a 3090, 254 on the 4070 Ti Super, 253 on the
   5060 Ti; f16 with f32 sums 243 on the first two; f16 with f16 sums 457, 458 and 467. `mac_rate`'s 214 for sm_120 is what a 5060 Ti sustains against
   2810 MHz with every SM busy, not its rate a clock.
+- **Flat convs of many channels** (`conv_cu.c` plan, `NWC_CONV_FLAT=0`: as before) lost the most on the 5090: a U-Net's lower levels give it a block an
+  SM or fewer, and a block's time was the wait for the weights, 10 us a 32-channel chunk on any card (640 x 320 at 24^2: .182 ms on the 5060 Ti,
+  .200 on the 5090). Now 3^2 convs from 256 input channels (from 128 where there are at most 5 blocks an SM) run in blocks of 32 output channels, 1^2
+  ones from 384 (at most 5 blocks an SM) in chunks of 64, both with the next chunk staged while one is multiplied, one block an SM. RTX 5090,
+  one V5 batch of 1: that conv .193 -> .046 ms, 512 x 256 at 48^2 .155 -> .044, the eleven 256 x 256 .87 -> .27; V5 1.730 -> 1.642 s for 96 tiles, at batch 2 1.602 -> 1.571, at 4 the same. The
+  same bits in the maps. No gain to tell on the RTX 5080 Laptop (V5 2.340 -> 2.327 s, V3 none): the fewer units, the more blocks each has.
+- **V5's batch**: 96 tiles at batch 1, 2, 4, 8 take 1.73, 1.60, 1.65, 1.85 s on the 5090, 3.79, 3.67, 3.65, 3.83 on a 4070 Ti Super; no gain on the RTX 5080
+  Laptop.
 - **8 bits**: on Ampere, which has no such mma, the 8-bit decoder and the 8-bit cube step lose 8 % and 10 %: bf16 there. On Ada the cube step wins
   10 %, the decoder 1 %.
 - **Ada's own shapes against sm_120's** (`NWC_ARCH_TILES`, one RTX 4070 Ti Super, time in kernels): Winograd kernels 25.2 -> 16.2 ms of a V5

@@ -271,7 +271,7 @@ static const char user_c[] =
     "    CHECK(!memcmp(o[0], o[1], ot[0].bytes) && memcmp(o[0], o[2], ot[0].bytes));\n"
     "    f = fopen(\"o\", \"wb\"); CHECK(f); fwrite(o[1], 1, ot[0].bytes, f); fwrite(o[2], 1, ot[0].bytes, f); CHECK(!fclose(f));\n"
     "    one_free(a, in), one_free(a, o[0]), free(o[1]), free(o[2]), one_close(a), one_close(b), two_close(d);\n"
-    "    for (i = 0; i < 20; i++) { c = one_open(\"one.safetensors\", dev, err, sizeof err); CHECK(c); one_close(c); }\n"
+    "    for (i = 0; i < 20; i++) { c = one_open(\"one.safetensors\", dev, err, sizeof err); if (!c) return printf(\"open %d of 20: %s\\n\", i + 1, err), 1; one_close(c); }\n"
     "    return 0;\n}\n";
 typedef struct { const float *x; float *o; int64_t inner; nt w; } uctx;
 static void ustep(void *v)

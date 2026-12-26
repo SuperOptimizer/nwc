@@ -454,6 +454,50 @@ static int test_conv_wino(void)
     return bad;
 }
 NWC_TEST(conv_wino);
+
+/* flat convs of many channels, 3^2 and 1^2 (conv_cu.c plan, NWC_CONV_FLAT): each with a group norm and an activation after it,
+   and one in front, against the plan before it (the same sums, the same bits) and the reference */
+extern int nwc_conv_flat_n;
+static int test_conv_flat(void)
+{
+    if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU\n"), NWC_SKIP;
+    static const int cs[][6] = {{1, 128, 64, 24, 24, 3}, {1, 160, 96, 20, 33, 3}, {2, 256, 320, 9, 16, 3}, {1, 384, 160, 24, 24, 3}, {2, 640, 256, 17, 24, 1}, {1, 1152, 384, 12, 12, 1}};
+    int bad = 0;
+    setenv("NWC_GEMM", "bf16", 1);
+    for (size_t j = 0; j < sizeof cs / sizeof *cs; j++) {
+        const int64_t N = cs[j][0], Ci = cs[j][1], Co = cs[j][2], H = cs[j][3], Wd = cs[j][4], xs[5] = {N, Ci, 1, H, Wd}, ws[5] = {Co, Ci, 1, cs[j][5], cs[j][5]};
+        const int P = cs[j][5] / 2;
+        const int64_t nx = N * Ci * H * Wd, ny = N * Co * H * Wd;
+        float *x = malloc(sizeof *x * (size_t)nx), *o[3];
+        for (int64_t i = 0; i < nx; i++) x[i] = (float)(i * 37 % 17 - 8) / 8;
+        int used[3];
+        for (int p = 0; p < 3; p++) {
+            o[p] = malloc(sizeof(float) * (size_t)ny);
+            nwc_set_backend(p ? BK_GPU : BK_REF), nwc_jit_reset();
+            if (p == 1) setenv("NWC_CONV_FLAT", "0", 1);
+            else unsetenv("NWC_CONV_FLAT");
+            nwc_conv_flat_n = 0;
+            nt W = nt_param("w", 5, ws);
+            nt_init_he(W, ws[3] * ws[4] * Ci, 5);
+            nt_step_begin();
+            nt y = nt_conv(nt_relu(nt_input(NT_F32, 5, xs, x)), W, (int[]){1, 1, 1}, (int[]){0, P, P}, nullptr, 1);
+            nt_out(nt_relu(nt_group_norm(y, (int)Co, nullptr, nullptr, 1e-5)), o[p]);
+            nt_step_end();
+            nt_free_all();
+            used[p] = nwc_conv_flat_n;
+        }
+        double mx = 0, e0 = 0, e1 = 0;
+        for (int64_t i = 0; i < ny; i++) mx = fmax(mx, fabs(o[0][i])), e0 = fmax(e0, fabs((double)o[2][i] - o[0][i])), e1 = fmax(e1, fabs((double)o[2][i] - o[1][i]));
+        const int ok = e0 <= 1e-2 * mx && e1 <= 1e-6 * mx && !used[1] && used[2];
+        printf("  N%d %d -> %d at %d x %d, k%d: off the reference %.1e, off the plan before %.1e%s%s\n", (int)N, (int)Ci, (int)Co, (int)H, (int)Wd, cs[j][5], e0 / mx, e1 / mx, used[2] ? "" : " NOT PLANNED SO", ok ? "" : " FAIL");
+        bad |= !ok;
+        free(x), free(o[0]), free(o[1]), free(o[2]);
+    }
+    unsetenv("NWC_GEMM"), unsetenv("NWC_CONV_FLAT"), unsetenv("NWC_DCONV_ANY");
+    nwc_set_backend(BK_CPU), nwc_jit_reset();
+    return bad;
+}
+NWC_TEST_F(conv_flat, NWC_T_QUICK | NWC_T_PLAIN);
 /* Winograd convs with what its epilogue writes besides f32 sums (conv_cu.c wino_out): bf16 outputs (NWC_STORE_BF16) and the map
    after the conv (find_epis), row-major and channels-last, odd and even widths: an inference graph of residual blocks against
    the reference */
