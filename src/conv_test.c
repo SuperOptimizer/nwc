@@ -518,7 +518,7 @@ static int test_conv_wino_out(void)
 NWC_TEST_F(conv_wino_out, NWC_T_PLAIN);   /* (it sets NWC_GEMM / NWC_STORE_BF16 itself) */
 /* The residual blocks above as an inference program keeps them small (Studio's): a group norm's statistics of a map its conv's
    epilogue computes added up there (lower.c stat_epi), the maps an MX writer reads channels-last (lower.c cl_qst; 48 channels: a
-   block half full), the weights packed once and the sums zeroed apart (lower.c pack_split). bf16 and with e4m3 inputs, odd and
+   block half full), the weights packed once and the sums zeroed apart (lower.c pack_split). bf16, with e4m3 and e2m1 inputs, odd and
    even widths, maps stored f32 and bf16, two steps: against the reference, against the statistics as kernels of their own, and
    bit for bit against each of the other two off */
 static int test_conv_infer_maps(void)
@@ -528,15 +528,17 @@ static int test_conv_infer_maps(void)
     static const char *const off[4] = {"NWC_NONE", "NWC_STAT_EPI", "NWC_CL_QST", "NWC_PACK_SPLIT"};
     char sf[] = "/tmp/nwc-eps-XXXXXX";
     const int fd = mkstemp(sf);
-    static const char ln[] = "* 8.8.8\n";
-    if (fd < 0 || write(fd, ln, sizeof ln - 1) != (ssize_t)(sizeof ln - 1)) return printf("  FAIL: temp file\n"), 1;
+    if (fd < 0) return printf("  FAIL: temp file\n"), 1;
     close(fd);
     int bad = 0;
     setenv("NWC_SEARCH", "0", 1), setenv("NWC_EPI_ALL", "1", 1), setenv("NWC_GNFUSE_MX", "1", 1), setenv("NWC_SQ", "0", 1);
-    for (int c = 0; c < 24; c++) {
+    for (int c = 0; c < 36; c++) {
         static const int Cs[3] = {32, 48, 64};
-        const int W = c & 1 ? 15 : 16, C = Cs[c / 2 % 3], s16 = c / 6 & 1, q = c >= 12;
+        const int W = c & 1 ? 15 : 16, C = Cs[c / 2 % 3], s16 = c / 6 & 1, q = c / 12;
+        const char *const ln = q == 2 ? "* 4.4.4\n" : "* 8.8.8\n";
         if (q && !nwc_gpu_has(GPU_MXMMA)) continue;
+        FILE *const F = fopen(sf, "w");
+        if (!F || fputs(ln, F) < 0 || fclose(F)) return printf("  FAIL: temp file\n"), 1;
         const int64_t n = 2ll * C * 6 * 10 * W;
         nwc_set_backend(BK_REF);
         wout_run(r, W, 1, C, 1);
@@ -556,10 +558,10 @@ static int test_conv_infer_maps(void)
             for (int64_t i = 0; i < n; i++) d[j] = fmax(d[j], fabs(a[j][i] - a[0][i]));
         }
         for (int64_t i = 0; i < n; i++) e = fmax(e, fabs(a[0][i] - r[i])), mx = fmax(mx, fabs(r[i]));
-        const double tol = q ? 1.2e-1 : 2e-2;
+        const double tol = q == 2 ? 2.5e-1 : q ? 1.2e-1 : 2e-2;
         const int f = !(e / mx < tol) || !(d[1] / mx < tol / 4) || d[2] != 0 || d[3] != 0 || nk[1] <= nk[3];
         printf("  %d channels, width %d, %s, store %s: %d kernels (%d %d %d with one off), max rel diff to the reference %.1e, to statistics apart %.1e, row-major %.1e, packed every step %.1e%s\n",
-               C, W, q ? "e4m3" : "bf16", s16 ? "bf16" : "f32", nk[0], nk[1], nk[2], nk[3], e / mx, d[1] / mx, d[2] / mx, d[3] / mx, f ? " FAIL" : "");
+               C, W, q == 2 ? "e2m1" : q ? "e4m3" : "bf16", s16 ? "bf16" : "f32", nk[0], nk[1], nk[2], nk[3], e / mx, d[1] / mx, d[2] / mx, d[3] / mx, f ? " FAIL" : "");
         bad |= f;
         unsetenv("NWC_STORE_BF16"), unsetenv("NWC_PREC_SET"), unsetenv("NWC_GEMM"), setenv("NWC_PREC", "f32", 1);
     }

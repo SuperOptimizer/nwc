@@ -320,7 +320,8 @@ rounded to 8 bits any more. One layer order of 17 x 1024 x 2048 px, 561 windows,
 | `16bit` | 13.5 s | | > .99999 | .0002 | .005 | .02 % |
 | `mixed` | 10.1 s | 9.2 s | .99980 | .0017 | .024 | .16 % |
 
-Tuned (`NWC_TUNE` not set; some 40 s once a card) the kernels of `mixed` take 8 % less on the laptop.
+Tuned (`NWC_TUNE` not set) `mixed` takes 9.2 instead of 10.1 s on the RTX 5060 Ti; the first run on a card takes some 15 s longer
+for it there, some 40 s on the laptop.
 
 `--tile 256` and `--tile 384` run larger windows with the same 32 px of overlap, so each pixel is computed 1.8 and 1.4 times
 instead of 4: 7.0 and 5.1 s for the crop above on the RTX 5060 Ti. The net's group norms then take their mean over a larger
@@ -338,6 +339,21 @@ window, so the maps differ, and the default stays 128: they did not pass the sec
 afterwards), so 95 % of all was more than any grid gives, but the large windows also lose more of the large areas than a shift
 does. With 256 all letters of the sheet are there and what is missing are weak spots between them, one of them long enough for a
 stroke; with 384 the windows' borders cut strokes. 256 will do to find where writing is, not for a page to be read.
+
+4 bits (e2m1) in the inner layers did not pass either, by a rule set beforehand, and are no setting of their own. Maps and weights of
+the residual blocks (`enc`, `dec`) in 4 bits, given with `NWC_PREC_SET`; the laptop, three rounds in turn:
+
+| against `mixed`, reading order | 192 channels and more | 96 and more |
+|---|---|---|
+| time | -8 % | -16 % |
+| AUC, fragment 5 | +.0011 +- .0015 | -.0031 +- .0020 |
+| AUC, fragment 6 | -.0007 +- .0003 | -.0012 +- .0007 |
+| AUC, four Paris 4 boxes | .0000 +- .0006 | -.0005 +- .0016 |
+| PHerc1585p, areas of 50 px or more held, both ways (95 % asked) | 100, 97.1 % | 100, 94.9 % |
+| the same in the other layer order | 100, 96.7 % | 99.2, 89.8 % |
+
+The first misses it on fragment 6 alone (no place was to be lower by over two of its own errors), and by an amount that no reader
+would see; the second lifts faint spots over .5.
 
 The tier-1 tests (`nwc test ink_timesformer ink_v8in ink_ink9um ink_ink9um_train ink_studio ink_canonical2um ink_hecate`) run shrunk nets with synthetic
 weights (`ink_synth`, a hash the fixture script shares), so they download nothing. Each checks the tiles, the maps, and (where
