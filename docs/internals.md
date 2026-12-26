@@ -618,6 +618,11 @@ workers did not compile). Where the time went, GPU suite, def mode:
   field rounded to fp8, `nwc_act_hold`; graphopt's e-graph segfaulting on block-sparse convs). Only grad stays
   `NWC_T_PLAIN` (finite differences of a rounded function are 0).
 
+**Comparing two builds by their kernels' texts** (`NWC_KSRC=dir`, `MCUDA_DRY=1`, `test --quick`, then `diff -rq`): leave out `joint_search`. That
+test searches formats by timing candidates, so what it compiles varies from run to run with the same build: main's own, ten times in turn, made 49
+texts seven times and 45 three times (2026-12-26), among them a Winograd kernel that had looked like a difference between two builds. Of the
+quick suite's 4,400 or so texts a mode no other differed between two builds with the same code generation. The compiler is not at fault: another choice is another text, and has another name in the cache.
+
 ## Kernels that are wrong without a word: the checks (2026-12-26)
 
 Four faults of one week, none seen by the suites: a fusion or a recomputation that gives a wrong number and no error.
