@@ -877,6 +877,13 @@ static int wg1_direct(const nt_node *t)
     const char *e = getenv("NWC_WG1_DIRECT");
     return e && !strcmp(e, "1") && t->shape[0] <= 32 && t->shape[1] <= 32;
 }
+/* a strided data gradient's taps past 3 along axis i (a 4^3 at stride 2: two taps a phase): its phases take them, conv_phase has the
+   limit, 3 a phase. As the im2col GEMM each output voxel ran through all K^3 taps, 7 of 8 of them zeros. NWC_STR_WIDE=0: that */
+static int str_wide(const nt_node *t, int i)
+{
+    const char *e = getenv("NWC_STR_WIDE");
+    return t->cv[i] == 2 && !(e && !strcmp(e, "0"));
+}
 static int dconv_ok(const lw *L, const nt_node *t)
 {
     const char *e = getenv("NWC_NO_DCONV"), *gm = getenv("NWC_GEMM");
@@ -920,7 +927,7 @@ static int dconv_ok(const lw *L, const nt_node *t)
     const char *ns = getenv("NWC_NO_DCONV_STRIDE");
     if (t->op == OP_CONV_BWD_DATA && conv_strided(t) && !(ns && strcmp(ns, "0"))) {   /* the phases (stride 2 at most) */
         for (int i = 0; i < 3; i++) {
-            if (t->cv[i] > 2 || t->cv[6 + i] != 1 || W->shape[2 + i] > 3) return 0;
+            if (t->cv[i] > 2 || t->cv[6 + i] != 1 || (W->shape[2 + i] > 3 && !str_wide(t, i))) return 0;
             for (int r = 0; r < t->cv[i]; r++) {
                 dphase f;
                 if (!conv_phase(t, W, i, r, &f)) return 0;
