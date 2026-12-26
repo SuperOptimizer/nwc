@@ -2288,6 +2288,21 @@ static size_t kc_lit(char *out, char ty, uint64_t v)   /* the literal a marker s
     default: nwc_fail("kc_lits: marker type %c", ty);
     }
 }
+/* whether a text's sizes stay literals: where the work is large, 2^20 or more positions, voxels or a stride as long as that among
+   its numbers. A constant folds where an argument cannot (a concatenation's halves each read their own input alone, a stride of a
+   power of two is a shift) and takes no register: WSM's last concatenation 688 -> 520 instructions, 60 -> 40 loads. Read from the
+   text, so that the program and the tuners name a kernel alike. NWC_KLIFT=1: always arguments; 0: never; n: from n positions on */
+int nwc_klift_n;   /* (the sizes lifted: tests) */
+static int kc_big(const char *s)
+{
+    const char *e = getenv("NWC_KLIFT");
+    const uint64_t lim = e && !strcmp(e, "1") ? UINT64_MAX : e ? strtoull(e, nullptr, 10) : 1u << 20;
+    for (const char *q = strchr(s, '\001'); q; q = strchr(q + 1, '\001')) {
+        const uint64_t v = strtoull(q + 2, nullptr, 16);
+        if ((q[1] == 'i' && (int32_t)(uint32_t)v >= 0 && v >= lim) || (q[1] == 'l' && (int64_t)v >= 0 && v >= lim) || (e && !lim)) return 1;
+    }
+    return 0;
+}
 static char *klift(const char *s, uint64_t **pv, int *npv)
 {
     *pv = nullptr, *npv = 0;
@@ -2310,7 +2325,7 @@ static char *klift(const char *s, uint64_t **pv, int *npv)
             else if (*c == ',' && depth == 1) nb++;
         if (nb > nbuf) nbuf = nb;
     }
-    const int cap_n = nbuf + KL_MAX > KL_ARGS ? (KL_ARGS > nbuf ? KL_ARGS - nbuf : 0) : KL_MAX;
+    const int cap_n = kc_big(s) ? 0 : nbuf + KL_MAX > KL_ARGS ? (KL_ARGS > nbuf ? KL_ARGS - nbuf : 0) : KL_MAX;
     size_t cap = strlen(s) + 64, o = 0;
     char *out = malloc(cap);
     for (const char *q = s; *q;) {
@@ -2380,7 +2395,7 @@ static char *klift(const char *s, uint64_t **pv, int *npv)
         default: v[i] = P[i].v; break;
         }
     free(P);
-    *pv = v, *npv = n;
+    *pv = v, *npv = n, __atomic_fetch_add(&nwc_klift_n, n, __ATOMIC_RELAXED);
     return res;
 }
 /* the markers written as the literals they stand for (a frozen program's source: freeze.c) */

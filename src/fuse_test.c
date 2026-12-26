@@ -228,6 +228,44 @@ static int test_fuse_bigwin(void)
 }
 NWC_TEST(fuse_bigwin);
 
+/* the sizes of a kernel of 2^20 positions and more are written in its text (jit.c kc_big), a smaller one's are its arguments
+   (NWC_KLIFT=1: always, 0: never): a U-Net's concatenation, one half upsampled in x, the other a skip through its norm and
+   SiLU: the same values whichever way, and by default the large map lifts nothing */
+extern int nwc_klift_n;
+static int test_fuse_sizes(void)
+{
+    if (nwc_backend() != BK_GPU) return printf("  no GPU\n"), NWC_SKIP;
+    const char *e = getenv("NWC_KLIFT");
+    char *e0 = e ? strdup(e) : nullptr;
+    int bad = 0;
+    for (int big = 0; big < 2; big++) {
+        const int64_t C = 16, Z = 16, Y = 32, X = big ? 256 : 32, n = C * Z * Y * X;
+        float *a = malloc(sizeof *a * (size_t)(n / 2)), *b = malloc(sizeof *b * (size_t)n), *o[3];
+        for (int64_t i = 0; i < n / 2; i++) a[i] = (float)((i * 37 % 1023) - 511) / 512;
+        for (int64_t i = 0; i < n; i++) b[i] = (float)((i * 53 % 2047) - 1023) / 512;
+        int lifted[3];
+        for (int m = 0; m < 3; m++) {
+            m == 2 ? unsetenv("NWC_KLIFT") : setenv("NWC_KLIFT", m ? "0" : "1", 1);
+            nwc_jit_reset(), nwc_klift_n = 0, o[m] = malloc(sizeof(float) * (size_t)(2 * n));
+            nt_step_begin();
+            nt A = nt_input(NT_F32, 5, (int64_t[]){1, C, Z, Y, X / 2}, a), B = nt_input(NT_F32, 5, (int64_t[]){1, C, Z, Y, X}, b);
+            nt u = nt_upsample_nearest(A, (int[]){1, 1, 2});
+            nt_out(nt_concat(2, (nt[]){u, nt_silu(nt_group_norm(B, 4, nullptr, nullptr, 1e-5))}, 1), o[m]);
+            nt_step_end(), nt_free_all();
+            lifted[m] = nwc_klift_n;
+        }
+        double d = 0;
+        for (int64_t i = 0; i < 2 * n; i++) d = fmax(d, fmax(fabs((double)o[1][i] - o[0][i]), fabs((double)o[2][i] - o[0][i])));
+        printf("  %s: %d sizes as arguments, %d with NWC_KLIFT=0, %d by the rule; largest difference %.1e\n", big ? "large" : "small", lifted[0], lifted[1], lifted[2], d);
+        bad |= !(d <= 1e-6) || !lifted[0] || lifted[1] || (big ? lifted[2] >= lifted[0] : lifted[2] != lifted[0]);
+        free(a), free(b), free(o[0]), free(o[1]), free(o[2]);
+    }
+    e0 ? setenv("NWC_KLIFT", e0, 1) : unsetenv("NWC_KLIFT");
+    free(e0), nwc_jit_reset();
+    return bad;
+}
+NWC_TEST_F(fuse_sizes, NWC_T_QUICK | NWC_T_PLAIN);
+
 /* a stencil over a transcendental: mega's WSM decoder upsamples a GroupNorm + SiLU x2 with three reads an axis (concats of
    shifted slices), 27 a value in 3D, then concatenates a skip and convolves, activations in e4m3. The SiLU is stored once at
    half resolution (lower.c mat_taps), not evaluated at each tap by the kernels reading it: one more kernel than

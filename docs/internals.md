@@ -23,7 +23,14 @@ reduction's loop (32-bit), and stencils (a depthwise conv's weight gradient, red
 per-element index arithmetic folds; lifted, mednext was 16% slower). An unrolled map whose domain is its output's shape
 stores at its flat index. One
 kernel then serves every shape of its op pattern: ink3d's cold run compiles 410 kernels where it compiled 1829. Kernels of
-2^31 elements or more, and `NWC_NO_LIFT=1`, keep their sizes as literals. GEMMs and attention keep theirs (their tiles and
+2^31 elements or more, and `NWC_NO_LIFT=1`, keep their sizes as literals. So do large ones (jit.c `kc_big`: 2^20 or more among the
+text's numbers; `NWC_KLIFT=1` lifts there too, `0` nowhere): a constant folds where an argument cannot, and takes no register. WSM's
+last concatenation, one half of its channels upsampled and the other a skip through its norm, worked out both halves for every
+channel: 688 -> 520 instructions, 60 -> 40 loads, 125 -> 46 registers, 8.84 -> 2.71 ms on an RTX 3090. There, medians of three rounds,
+`NWC_KLIFT=1` -> by this rule: a WSM tile .203 -> .196 s, the cube net's step .127 -> .123, V5 4.465 -> 4.350 (96 tiles, batch 2). `0`,
+every size in the text, does the same for the cube net, .195 for WSM, 4.414 for V5, .327 -> .324 for the 3D ink net's step and nothing
+for the critic; on the RTX 5080 Laptop `0` against `1`: WSM .229 -> .223, V5 2.25 -> 2.21, cube .146 -> .141. A net's cold
+compile takes 2 to 5 s more of 25 to 30, for as many kernels; it is across nets and shapes that a large kernel is no longer shared. GEMMs and attention keep theirs (their tiles and
 loop bounds are specialised). Forward and data-gradient convs lift their batch, spatial extents, padding and tile counts
 (`nwc_emit_cu_conv`): the generator emits each conv twice, the second time with a shadow geometry (the batch + 1, each axis
 of more than one output 32 larger), and every number the two texts differ in becomes a marker; numbers in preprocessor
@@ -185,12 +192,6 @@ conv would be Winograd (`vs_wino`: 48 channels or more in and out) the pass over
 bignet's training step at 1024^3 on an RTX 5060 Ti, its four 64 x 64 convs at 128^3 46.7 -> 29 ms, the step .800 -> .789 s. So the
 statistics are a kernel of their own there (`NWC_VSTAT_WINO=1`: in the epilogue all the same).
 
-The weight gradient by Winograd was tried on 26 December 2026 and not taken: the transpose of the forward form, F(2x2, 3x3) in y, x, the
-z taps direct, w = G^T (sum over the 2 x 2 patches of (A g A^T) (B^T x B)) G, right in every shape tested. It has 12 / 27 of the mma, but
-its 48 sums a channel pair (27 direct) leave registers for blocks of 1024 pairs at most, and staging and transforming g and x for so
-small a block costs what the mma saves. RTX 5080 Laptop, convbench's weight gradient, two rounds, direct against the best of seven
-shapes: 64 x 64 at 128^3 11.2 to 11.4 -> 10.6 to 11.2 ms, 128 x 128 at 96^3 19.4 to 19.6 -> 19.2 to 19.6, 32 x 32 at 128^3 3.0 to
-3.1 both.
 A direct weight gradient stages its g once for every block of 16 input channels. Where g is an expression of two maps or more (a
 norm's and an activation's backward over the next conv's data gradient) that is every map read again, a value a load, so above 16 input
 channels and 2^23 values it is stored once in bf16, the rounding its mma applies anyway, and read 8 channels a load (graph.c
@@ -198,6 +199,12 @@ channels and 2^23 values it is stored once in bf16, the rounding its mma applies
 3090: 4.8 -> 2.5 ms, the store .76; all its weight gradients 34.6 -> 28.6 ms with 2.0 ms of stores more, the step .131 -> .127 s. The RTX
 5080 Laptop gains nothing to tell (.148 -> .147), nor does the critic on either.
 
+The weight gradient by Winograd was tried on 26 December 2026 and not taken: the transpose of the forward form, F(2x2, 3x3) in y, x, the
+z taps direct, w = G^T (sum over the 2 x 2 patches of (A g A^T) (B^T x B)) G, right in every shape tested. It has 12 / 27 of the mma, but
+its 48 sums a channel pair (27 direct) leave registers for blocks of 1024 pairs at most, and staging and transforming g and x for so
+small a block costs what the mma saves. RTX 5080 Laptop, convbench's weight gradient, two rounds, direct against the best of seven
+shapes: 64 x 64 at 128^3 11.2 to 11.4 -> 10.6 to 11.2 ms, 128 x 128 at 96^3 19.4 to 19.6 -> 19.2 to 19.6, 32 x 32 at 128^3 3.0 to
+3.1 both.
 
 Low-precision activations: `NWC_ACT=f32|bf16|fp8|mx4` (default f32) stores every conv operand, the input and in the backward
 pass the output gradient, in that format: bf16, or MX blocks of 32 channels with one ue8m0 scale each, e4m3 values (fp8) or

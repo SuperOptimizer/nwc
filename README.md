@@ -307,6 +307,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_CL_MAPS` | `0`: buffers elementwise maps read stay row-major; default (`1`): in inference graphs channels-last when convs and maps read them, a map computed again in its readers only when all of those take channels-last; `2`: training graphs too (ufsm_tiny train 73.1 -> 81.4 ms, papyrus 624 -> 614) |
 | `NWC_KEEP_SOURCE=1` | keep the generated C / .cu in the cache |
 | `NWC_NO_LIFT=1` | GPU maps and reductions keep their sizes as literals (default: arguments, one kernel per op pattern; docs/internals.md) |
+| `NWC_KLIFT` | from how many positions on a GPU map has its sizes in its text, not as arguments (default 2^20: faster code, compiled per shape); `1`: never, `0`: always |
 | `NWC_KLIST=file` | append each distinct GPU kernel of a build to file: name, kind, source bytes, arguments, description |
 | `NWC_JIT_VERBOSE` | show mcuda's per-kernel compile messages |
 | `NWC_JIT_PROCS` | worker processes that precompile a new module's kernels (default the usable cores less one, max 64; 1 off) |
@@ -396,8 +397,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_DCV=d0,..,d8` | force a direct-conv variant on every conv (tests; d8 1 direct, 2 Winograd) |
 | `NWC_NORM_BWD` | `0`: a group norm's gradient by autodiff's chain of sums; `1` (default): in closed form, from the same two sums a channel where groups are channels, else the sums by channel (scale, shift) and by group apart; `2`: from two sums a channel for any groups: faster, but the memory planner has fewer buffers to recompute under a tight budget |
 | `NWC_CONV_FLAT` | `0`: flat convs of many input channels (3^2 from 256, on small maps from 128; 1^2 on small maps from 384) run as others do (default: smaller blocks, the next chunk staged while one is multiplied; docs/internals.md) |
-| `NWC_VSTAT_WINO=1` | a channel norm's statistics summed in the conv's epilogue even where that takes the conv from Winograd to the direct kernel (default: there a kernel of their own) |
 | `NWC_WG_GSTORE` | a direct bf16 weight gradient's output gradient stored once in bf16 where its expression reads two maps or more (default); `1`: only where it is made of stored formats; `0`: never, staged again for every 16 input channels |
+| `NWC_VSTAT_WINO=1` | a channel norm's statistics summed in the conv's epilogue even where that takes the conv from Winograd to the direct kernel (default: there a kernel of their own) |
 | `NWC_WINO` | `0`: no Winograd convs (nor in the tuner); `1`: Winograd for every eligible conv by default |
 | `NWC_SEARCH` | `0` off, `1` on for any step (default: steps of 1 GFLOP or more); `cached`: a cached schedule or schedule 0, no search |
 | `NWC_SEARCH_MS` | schedule search time bound (default 30000) |
