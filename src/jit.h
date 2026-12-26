@@ -407,6 +407,7 @@ void nwc_attn_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *sm
 
 /* emit.c, for conv_cu.c: the statements of the subexpression at root (names t<id>, variables v<i>) */
 char *nwc_cu_sub(const kern *, int root, int ind);
+int nwc_x_picks(const kern *, int root, int v);   /* whether root chooses between expressions by variable v itself */
 char *nwc_cu_sub_each(const kern *, int root, int v, int n, int *id, int ind);   /* root at variable v = 0 .. n - 1 (value i: t<id[i]>) */
 enum { NWC_KSLOTS = 256 };   /* the most buffers a kernel touches (callers' int sl[NWC_KSLOTS]) */
 int nwc_kslots(const jprog *, const kern *, int *s);

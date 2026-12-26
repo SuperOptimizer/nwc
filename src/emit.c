@@ -3259,6 +3259,23 @@ static void mark_reach(const kern *k, int e, char *u)
     default: break;
     }
 }
+/* whether root chooses between two expressions by variable v itself, not by anything loaded: the pieces of a concatenation along v */
+int nwc_x_picks(const kern *k, int root, int v)
+{
+    char *u = calloc((size_t)k->p.n + 1, 1), *w = malloc((size_t)k->p.n + 1);
+    if (!u || !w) nwc_fail("out of memory");
+    mark_reach(k, root, u);
+    int y = 0;
+    for (int e = 0; e < k->p.n && !y; e++) {
+        if (!u[e] || k->p.x[e].k != X_SEL) continue;
+        memset(w, 0, (size_t)k->p.n + 1), mark_reach(k, k->p.x[e].a, w);
+        int has = 0, ld = 0;
+        for (int i = 0; i < k->p.n; i++) has |= w[i] && k->p.x[i].k == X_VAR && k->p.x[i].a == v, ld |= w[i] && k->p.x[i].k == X_LOAD;
+        y = has && !ld;
+    }
+    free(u), free(w);
+    return y;
+}
 /* ... not entering the nodes stop marks */
 static void mark_reach_to(const kern *k, int e, char *u, const char *stop)
 {
