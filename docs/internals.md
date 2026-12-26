@@ -424,6 +424,16 @@ scores and dP part 28 ms. winding f32 training at 96^3 (synthetic cube, one shee
 (NWC_ATTN=1), 385 ms tiled, 421 ms as the composite (so the threshold moved from 2^26 to 2^24); 192^3 f32 training needs
 38 GB and does not fit the 32 GB pod (its 10 encoder backward kernels: 10.9 s scalar, 0.57 s tiled).
 
+The bf16 forward's products in f16 with f16 sums (`NWC_ATTN_F16=1`, off): `mma.f16.f16.f16.f16` ran 1.8 times as fast as the bf16 one
+in registers on sm_120 and sm_89, and f16 keeps 3 bits more. The scores' sums over a head's dims and those of P v over a tile of 64
+keys are f16, widened and added in f32; the backward is bf16's. winding's tile of 192^3 on an RTX 5080 Laptop: attention 74.2 -> 59.9
+ms, the tile 5 % shorter, the output's mean error a quarter to a fifth of bf16's. Nothing is scaled: a net whose longest query row
+times its longest key row, or 64 times its largest value, comes near 65504 must not use it (winding's stay 76 times under).
+The same in the GEMMs was tried and not taken (2026-12-26, branch f16-gemm, deleted): mean error 7 to 9 times smaller than bf16's,
+but winding's tile got slower, .225 -> .250 s with its MLPs so (.27 before their operands were stored in f16 as well; one round, three
+before), and without scaling gradients of 5e-4 fall under f16's smallest normal number: up to 1.4 % off in act_quant. It would need
+block scales, and to refuse training steps by itself.
+
 fp8 attention forward (wf/fp8attn; the default under `NWC_ACT=fp8`, `NWC_ATTN_FP8=0` bf16, `=1` fp8 even where too small
 to pay): both products on the block-scaled `mma.m16n8k32.kind::mxf8f6f4`, q and k e4m3 with a ue8m0 scale per row and 32
 head columns, v per column and 32 keys (MX blocks along each mma's K, so the scales are the mma's own), P x 256 to e4m3
