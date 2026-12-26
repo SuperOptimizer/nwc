@@ -2362,7 +2362,9 @@ static void fst_piece(sbuf *b, const jprog *p, const kern *k, const dplan *c, co
 /* a conv of one chunk whose input is an expression over row-major buffers: a thread stages a position with all its channels, each
    channel put into the expression as the text is written (emit.c nwc_cu_sub_each). An element a pair of channels chose the piece of
    a concatenation at run time and loaded a byte twice, once for the grey and once for whether there is any: ~100 instructions a
-   value in the winding net's first conv, over half its time. NWC_STAGE_POS=0: not */
+   value in the winding net's first conv, over half its time. Only such a choice: with one piece there is nothing to fold, and the
+   16-channel convs of Reader V5 at 384^2 on a norm and a ReLU staged so took 1.2 to 2.1 x their time by pairs (five kernels, 2.1 ms of
+   its volumetric step's 42, RTX 5080 Laptop). NWC_STAGE_POS=0: not */
 enum { SPOS = 32 };
 static int stage_pos(void)
 {
@@ -2372,7 +2374,8 @@ static int stage_pos(void)
 }
 static int fst_pos_ok(const jprog *p, const kern *k, const dplan *c)
 {
-    return stage_pos() && c->ST == 1 && c->Cip <= c->CK && c->Ci <= SPOS && !c->tk && !c->wino && cl_plain(p, k) < 0 && !reads_cl(p, k, k->ga);
+    return stage_pos() && c->ST == 1 && c->Cip <= c->CK && c->Ci <= SPOS && !c->tk && !c->wino && cl_plain(p, k) < 0 && !reads_cl(p, k, k->ga) &&
+           nwc_x_picks(k, k->ga, 1);
 }
 static void fst_pos(sbuf *b, const kern *k, const dplan *c, const char *dst, int ind)
 {
