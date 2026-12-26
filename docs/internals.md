@@ -98,7 +98,7 @@ cap), warps, output channels a block, the staging batch, and for the weight grad
 an SM the chunks aim for). Staging is unrolled and branch free: an operand is evaluated at coordinates clamped into its domain
 and selected after, a batch of elements' loads in flight before their stores; the 2-stage ring spreads the next stage's pieces
 between the MMA groups (plain loads, as the staging does math), and the fp8 kernel copies its codes with `cp.async` (zero
-fill outside). A bf16 conv of one input chunk (32 channels at most) whose input is an expression is staged by position
+fill outside). A bf16 conv of one input chunk (32 channels at most) whose input is a concatenation of expressions is staged by position
 (`fst_pos`): a thread takes a voxel with all its channels, the channel written into the expression at compile time, so the
 pieces of a concatenation fold away and shared loads are made once. The weight gradient's chunks: 4 blocks an SM's worth, up
 to 16 while their partial sums stay under 1 / 32 of the input's bytes (a wave's tiles dealt out among its blocks, for the
