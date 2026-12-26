@@ -556,6 +556,66 @@ static int test_fuse_cln_reflect(void)
 }
 NWC_TEST_F(fuse_cln_reflect, NWC_T_PLAIN);
 
+/* a group norm over the voxels a mask keeps, written out (the ink net's), before convs, with a residual sum, a skip's concat and SiLUs: x - mean, the scaled
+   value and its sigmoid are computed from x where the backward pass reads them, not stored beside it (lower.c rc_above;
+   NWC_RECOMP_DEEP=0: stored): the same loss and gradients in less memory */
+static nt mnorm(nt x, nt w, nt g, nt b)
+{
+    const int64_t C = nt_dim(x, 1), D = nt_dim(x, 2), s[3] = {4, C / 4, D * D * D}, c5[5] = {1, C, 1, 1, 1};
+    nt q = nt_reshape(x, 3, s), v = nt_reshape(w, 3, (int64_t[]){1, 1, D * D * D}), n = nt_muls(nt_max(nt_sum_all(v), nt_const(1)), (double)(C / 4));
+    nt m = nt_div(nt_sum(nt_mul(q, v), 6u, 1), n), z = nt_sub(nt_div(nt_sum(nt_mul(nt_square(q), v), 6u, 1), n), nt_square(m));
+    nt y = nt_mul(nt_sub(q, m), nt_rsqrt(nt_adds(nt_max(z, nt_const(0)), 1e-5)));
+    return nt_silu(nt_add(nt_mul(nt_reshape(y, 5, (int64_t[]){1, C, D, D, D}), nt_reshape(g, 5, c5)), nt_reshape(b, 5, c5)));
+}
+static int64_t mnorm_run(float *loss, float *out, int64_t *n)
+{
+    enum { D = 48, B = 4, NP = 1 + 3 * B + 6 };   /* (B residual blocks: the way from a norm up to a buffer is long) */
+    static float x[2 * D * D * D], w[D * D * D];
+    for (int i = 0; i < 2 * D * D * D; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    for (int i = 0; i < D * D * D; i++) w[i] = i % 7 != 3;
+    const int one[3] = {1, 1, 1};
+    nt P[NP], g[NP];
+    for (int i = 0; i < NP; i++) {
+        char nm[8];
+        const int k = i ? (i - 1) % 3 : 2, last = i > 3 * B, in = !i ? 2 : last && i < 3 * B + 4 ? 16 : 8, o = i == NP - 1 ? 1 : 8, q = i == NP - 1 ? 1 : 3;
+        snprintf(nm, sizeof nm, "p%d", i), P[i] = k < 2 ? nt_param(nm, 1, (int64_t[]){in}) : nt_param(nm, 5, (int64_t[]){o, in, q, q, q});
+        if (k == 2) nt_init_he(P[i], in * q * q * q, 40 + i);
+        else nt_init_uniform(P[i], k ? -0.1 : 0.8, k ? 0.1 : 1.2, 50 + i);
+    }
+    nt_step_begin();
+    nt X = nt_input(NT_F32, 5, (int64_t[]){1, 2, D, D, D}, x), W = nt_input(NT_F32, 5, (int64_t[]){1, 1, D, D, D}, w), *p = P + 1;
+    nt h0 = nt_conv(X, P[0], nullptr, one, nullptr, 1), h = h0;
+    for (int b = 0; b < B; b++, p += 3) h = nt_add(h, nt_conv(mnorm(h, W, p[0], p[1]), p[2], nullptr, one, nullptr, 1));
+    h = nt_conv(mnorm(nt_concat(2, (nt[]){h, h0}, 1), W, p[0], p[1]), p[2], nullptr, one, nullptr, 1);
+    nt l = nt_mean_all(nt_square(nt_mul(nt_conv(mnorm(h, W, p[3], p[4]), p[5], nullptr, nullptr, nullptr, 1), W)));
+    nt_grad(l, NP, P, g), nt_out(l, loss);
+    *n = 0;
+    for (int i = 0; i < NP; i++) nt_out(g[i], out + *n), *n += nwc_numel(P[i]);
+    nt_step_end();
+    const int64_t live = nt_mem_last().live;
+    nt_free_all();
+    return live;
+}
+static int test_fuse_norm_deep(void)
+{
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    static float a[20000], b[20000];
+    float la, lb;
+    int64_t n;
+    setenv("NWC_RECOMP_DEEP", "0", 1);
+    nwc_jit_reset();
+    const int64_t m0 = mnorm_run(&la, a, &n);
+    unsetenv("NWC_RECOMP_DEEP");
+    nwc_jit_reset();
+    const int64_t m1 = mnorm_run(&lb, b, &n);
+    nwc_jit_reset();
+    double e = 0, mx = 0;
+    for (int64_t i = 0; i < n; i++) mx = fmax(mx, fabs(a[i])), e = fmax(e, fabs(a[i] - b[i]));
+    printf("  live %.1f -> %.1f MB, loss %.7f / %.7f, max rel diff %.1e\n", (double)m0 / 1e6, (double)m1 / 1e6, la, lb, e / mx);
+    return e > 1e-5 * mx || fabs(la - lb) > 1e-6 * fabs(la) || (nwc_backend() == BK_GPU && m1 * 4 > m0 * 3) || !(mx > 0);   /* (the CPU's convs read stored operands: nothing to save there) */
+}
+NWC_TEST_F(fuse_norm_deep, NWC_T_PLAIN);
+
 /* a channel LayerNorm after a direct conv (megadv's stem: LayerNormNd, its bias, ReLU): its per-voxel mean and variance summed
    in the conv's epilogue (lower.c find_vstats), not by two kernels reading the conv's output again; the same loss and gradients
    as without (NWC_NO_VSTAT=1), at 32 / 48 (channels padded to the block) / 64 channels, an odd tile edge, a batch of 2 */

@@ -117,7 +117,7 @@ static int conv_direct_body(void)
        5 chunks of 2 K steps, a bigger pack than the default's - winding's transposed 2^3 conv wrote past its buffer); and whole
        2^3 patches, their data gradient a 1^3 conv (graph.c dgrad_shuffled); 24 and 5 output channels, the weight gradient's g and x
        in each other's places (lower.c wg_swaps, as at 16 -> 8, 16 -> 3 and 32 -> 1), the forward's rows voxels (conv_cu.c plan sw); 4, 5 and 6 taps
-       at stride 2, the data gradient's phases of 2 and 3 (lower.c str_wide) */
+       at stride 2, the data gradient's phases of 2 and 3 (lower.c str_taps) */
     int bad = 0;
     setenv("NWC_WINO", "0", 1);   /* (the direct conv: Winograd has its own tests) */
     static const unsigned char f32[] = {1, 1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0};   /* (f32's shapes in the trimmed set) */

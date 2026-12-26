@@ -835,13 +835,22 @@ static void s2d_geo(const nt_node *t, const nt_node *X, const nt_node *W, const 
         dc[4 + i] = S == 1 ? X->shape[2 + i] : Y->shape[2 + i] + dc[10 + i] - 1;
     }
 }
+/* the most taps along axis i the direct conv takes: 3; at stride 2 a data gradient's phases of 2 and 3 taps make 6 (conv_phase has the
+   limit; the im2col GEMM ran each output voxel through all K^3 taps, 7 of 8 of them zeros: the ink net's 8 -> 48 of 4^3 onto 256^3,
+   482 -> 8 ms on the RTX 5080 laptop), a weight gradient 4 (from 256^3 27.7 -> 7.7 ms on the 5060 Ti; the forward conv is faster as the
+   GEMM, 7.3 against 8.6). NWC_STR_WIDE=0: 3 */
+static int str_taps(const nt_node *t, int i)
+{
+    const char *e = getenv("NWC_STR_WIDE");
+    return t->cv[i] != 2 || (e && !strcmp(e, "0")) ? 3 : t->op == OP_CONV_BWD_DATA ? 6 : t->op == OP_CONV_BWD_WEIGHT ? 4 : 3;
+}
 static int s2d_ok(const nt_node *t, const nt_node *W)
 {
     const char *ns = getenv("NWC_NO_DCONV_STRIDE");
     if (ns && strcmp(ns, "0")) return 0;
     for (int i = 0; i < 3; i++) {
         const int64_t S = t->cv[i], K = W->shape[2 + i];
-        if (S > 2 || t->cv[6 + i] != 1 || K > 3 || (S == 1 && t->cv[3 + i] > K - 1)) return 0;
+        if (S > 2 || t->cv[6 + i] != 1 || K > str_taps(t, i) || (S == 1 && t->cv[3 + i] > K - 1)) return 0;
     }
     return 1;
 }
@@ -875,14 +884,8 @@ static int s2d_x(lw *L, nt_node *t, const int *v, const int64_t Q[3])
 static int wg1_direct(const nt_node *t)
 {
     const char *e = getenv("NWC_WG1_DIRECT");
-    return e && !strcmp(e, "1") && t->shape[0] <= 32 && t->shape[1] <= 32;
-}
-/* a strided data gradient's taps past 3 along axis i (a 4^3 at stride 2: two taps a phase): its phases take them, conv_phase has the
-   limit, 3 a phase. As the im2col GEMM each output voxel ran through all K^3 taps, 7 of 8 of them zeros. NWC_STR_WIDE=0: that */
-static int str_wide(const nt_node *t, int i)
-{
-    const char *e = getenv("NWC_STR_WIDE");
-    return t->cv[i] == 2 && !(e && !strcmp(e, "0"));
+    const int m = e ? atoi(e) : 0, l = m == 1 ? 32 : m;
+    return l > 0 && t->shape[0] <= l && t->shape[1] <= l;
 }
 static int dconv_ok(const lw *L, const nt_node *t)
 {
@@ -927,7 +930,7 @@ static int dconv_ok(const lw *L, const nt_node *t)
     const char *ns = getenv("NWC_NO_DCONV_STRIDE");
     if (t->op == OP_CONV_BWD_DATA && conv_strided(t) && !(ns && strcmp(ns, "0"))) {   /* the phases (stride 2 at most) */
         for (int i = 0; i < 3; i++) {
-            if (t->cv[i] > 2 || t->cv[6 + i] != 1 || (W->shape[2 + i] > 3 && !str_wide(t, i))) return 0;
+            if (t->cv[i] > 2 || t->cv[6 + i] != 1 || W->shape[2 + i] > str_taps(t, i)) return 0;
             for (int r = 0; r < t->cv[i]; r++) {
                 dphase f;
                 if (!conv_phase(t, W, i, r, &f)) return 0;
@@ -3005,10 +3008,21 @@ static int rc_slices(void)
     const char *e = getenv("NWC_RECOMP_SLICE");
     return e ? atoi(e) : 1;
 }
-static int rc_above(const lw *L, const int *uo, const int *ul, const int *mat, const nt_node *t, int depth, int *ns)
+/* (each node above visited once, however many paths lead to it: a gradient's mul, mul, sub and mul of a sigmoid meet in one product, and
+   the slices of that one are read once each. Before, paths were counted, 16 nodes up at most, and a longer one was taken for a shifted
+   read: a training graph's x - mean, sigmoid and scaled value under its group norm's gradient were each stored beside x.
+   NWC_RECOMP_DEEP=0: that) */
+static int rc_deep(void)
+{
+    const char *e = getenv("NWC_RECOMP_DEEP");
+    return !(e && !strcmp(e, "0"));
+}
+static int rc_above(const lw *L, const int *uo, const int *ul, const int *mat, const nt_node *t, int depth, int *ns, int *seen, int mark)
 {
     const int i = t->lix - 1;
-    if (depth > 16) return 1;
+    if (seen ? depth > 400 : depth > 16) return 1;
+    if (seen && seen[i] == mark) return 0;
+    if (seen) seen[i] = mark;
     /* (slices of t that tile it without overlap - RoPE's two halves of a head, x1 and x2 - read each element once between them:
        one slice. NWC_RECOMP_TILE=0: each counted) */
     static int tl = -1;
@@ -3031,7 +3045,7 @@ static int rc_above(const lw *L, const int *uo, const int *ul, const int *mat, c
         const nt_node *u = L->g.list[ul[e]];
         if (u->op == OP_GATHER && u->in[0] == t) return 1;
         if (u->op == OP_SLICE && (rc_slices() == 2 || nwc_numel(u) * 8 > nwc_numel(t)) && !(tiled && nsl > 1 && took++) && (!rc_slices() || ++*ns > 2)) return 1;
-        if (mat[ul[e]] != 1 && !is_kernel_op(u) && rc_above(L, uo, ul, mat, u, depth + 1, ns)) return 1;
+        if (mat[ul[e]] != 1 && !is_kernel_op(u) && rc_above(L, uo, ul, mat, u, depth + 1, ns, seen, mark)) return 1;
     }
     return 0;
 }
@@ -3091,6 +3105,7 @@ static void recompute(lw *L, int *mat, const char *pure)
             shifted[i] |= (u->op == OP_GATHER && u->in[0] == L->g.list[i]) || (u->op == OP_SLICE && nwc_numel(u) * 8 > nwc_numel(L->g.list[i])) ||
                           (mat[ul[e2]] != 1 && !is_kernel_op(u) && shifted[ul[e2]]);
         }
+    int *up = rc_deep() ? calloc((size_t)n, sizeof *up) : nullptr;
     rcw w = {.mat = mat, .pure = pure, .seen = seen};
     for (int i = 0; i < n; i++) {
         const nt_node *t = L->g.list[i];
@@ -3124,9 +3139,15 @@ static void recompute(lw *L, int *mat, const char *pure)
         /* (from small tensors alone - a random field's noise, a grid's places - up to 96 nodes: a GPU does about a hundred operations in
            the time of four bytes' traffic, and the store is a write and a read a user. NWC_RECOMP_DRY=0: 48 too) */
         const int dry = w.big == 0 && w.lim >= (1 << 20) && rc_dry();
-        if ((w.big <= w.lim || cost) && w.nodes < (dry ? 96 : 48) && ((dry && !shifted[i]) || !rc_above(L, uo, ul, mat, t, 0, &(int){0}))) mat[i] = 0;
+        if ((w.big <= w.lim || cost) && w.nodes < (dry ? 96 : 48) && ((dry && !shifted[i]) || !rc_above(L, uo, ul, mat, t, 0, &(int){0}, up, i + 1))) mat[i] = 0;
+        else if (getenv("NWC_MAT_LOG") && (double)w.lim * 4 >= atof(getenv("NWC_MAT_LOG")) * 1e6) {
+            char b1[96];
+            fprintf(stderr, "nwc mat keep: %s %s, %d users, reads %.1f M large of its %.1f, %d nodes, shifted %d, above %d:", nwc_op_name[t->op], nwc_shape_str(t, b1, sizeof b1), L->g.users[i], (double)w.big / 1e6, (double)w.lim / 1e6, w.nodes, shifted[i], rc_above(L, uo, ul, mat, t, 0, &(int){0}, up, n + i + 1));
+            for (int e2 = uo[i]; e2 < uo[i + 1]; e2++) fprintf(stderr, " %s%s", nwc_op_name[L->g.list[ul[e2]]->op], mat[ul[e2]] ? "*" : "");
+            fputc('\n', stderr);
+        }
     }
-    free(uo), free(ul), free(seen), free(fill), free(shifted);
+    free(uo), free(ul), free(seen), free(fill), free(shifted), free(up);
 }
 
 /* ---- one map, several outputs ----
