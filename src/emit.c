@@ -2407,6 +2407,58 @@ static void unravel_i32(sbuf *b, const kern *k, int64_t total, int f, int ind)
     if (f >= 0 && k->fastf > 1)
         sb(b, "%*sconst int v%d = (int)%s * %d + f_;\n", ind, "", f, s * (k->shape[f] / k->fastf) == total ? udiv("(unsigned)p", s) : umod(udiv("(unsigned)p", s), k->shape[f] / k->fastf), k->fastf);
 }
+/* does e read the output's place (a variable)? */
+static int has_var(const kern *k, int e, int depth)
+{
+    if (e < 0 || depth > 64) return 0;
+    const xn *x = &k->p.x[e];
+    if (x->k == X_VAR) return 1;
+    if (x->k == X_LOAD || x->k == X_RAND) return has_var(k, x->b, depth + 1);
+    return (x->k == X_UN || x->k == X_CAST || x->k == X_QUANT || x->k == X_BIN || x->k == X_SEL ? has_var(k, x->a, depth + 1) : 0) ||
+           (x->k == X_BIN || x->k == X_SEL ? has_var(k, x->b, depth + 1) : 0) || (x->k == X_SEL ? has_var(k, x->c, depth + 1) : 0);
+}
+/* A map that gathers: a large buffer read at places other buffers hold (a window turned and stretched out of a volume, a warp). In
+   the output's own order a volume turned about reads a sector of 32 bytes for each byte: its neighbours are wanted a plane later, when
+   they have long left the cache. So the threads take the last three axes brick by brick, 32 x 32 rows of 64: what lies together in
+   the output lies together in the source, whichever way it is turned. The same elements in another order, nothing else.
+   RTX 5060 Ti: bignet's windows made on the card, 1024^3 out of 1032^3 bytes, 157 -> 57 ms (rows of 128: 63, of 32: 54); 768^3 bytes
+   gathered along the source's own axes 6.1 -> 8.1 ms, turned the two other ways 81 -> 9.1 and 11.3 -> 7.9 (rows of 256: 8.0, 11.9, 11.0).
+   e: the brick's sides (z, y, x). NWC_BRICK=0: not */
+int nwc_brick_n;   /* (kernels written so: tests) */
+int nwc_cu_brick(const jprog *p, const kern *k, int e[3])
+{
+    const char *en = getenv("NWC_BRICK");
+    if ((en && !strcmp(en, "0")) || k->kind != K_MAP || k->redop != R_NONE || k->dw || k->fast || k->rank < 3 || p->slot[k->out].cl) return 0;
+    const int64_t total = prod(k->shape, 0, k->rank);
+    if (total < (1 << 20) || total >= (1ll << 31)) return 0;
+    for (int a = 0; a < 3; a++) {
+        const int64_t d = k->shape[k->rank - 3 + a];
+        for (e[a] = a == 2 ? 64 : 32; d % e[a]; e[a] /= 2) {}
+        if (d < 64 || e[a] < (a == 2 ? 32 : 8)) return 0;
+    }
+    int ls[64], n = 0;
+    loads_of(k, k->root, ls, &n, 64, 0);
+    for (int j = 0; j < k->nxo; j++) loads_of(k, k->xr[j], ls, &n, 64, 0);
+    for (int i = 0; i < n; i++) {
+        const xn *x = &k->p.x[ls[i]];
+        if (p->slot[x->a].numel < (1 << 20)) continue;
+        int in[16], m = 0;
+        loads_of(k, x->b, in, &m, 16, 0);
+        for (int j = 0; j < m; j++)
+            if (has_var(k, k->p.x[in[j]].b, 0)) return 1;
+    }
+    return 0;
+}
+/* const int TO = the element that step FROM of the bricks is, of an output whose last three axes are d */
+static void emit_brick(sbuf *b, const int64_t d[3], const int e[3], const char *from, const char *to, int ind)
+{
+    const int ex = __builtin_ctz((unsigned)e[2]), ey = __builtin_ctz((unsigned)e[1]), ez = __builtin_ctz((unsigned)e[0]);
+    sb(b, "%*sconst unsigned bq_ = (unsigned)%s, bk_ = bq_ >> %d, br_ = %s;\n", ind, "", from, ex + ey + ez, udiv("bk_", d[2] / e[2]));
+    sb(b, "%*sconst unsigned bs_ = %s;\n", ind, "", udiv("br_", d[1] / e[1]));
+    sb(b, "%*sconst unsigned bx_ = %s << %d | (bq_ & %du), by_ = %s << %d | (bq_ >> %d & %du);\n", ind, "", umod("bk_", d[2] / e[2]), ex, e[2] - 1,
+       umod("br_", d[1] / e[1]), ey, ex, e[1] - 1);
+    sb(b, "%*sconst int %s = (int)(((bs_ << %d | (bq_ >> %d & %du)) * %s + by_) * %s + bx_);\n", ind, "", to, ez, ex + ey, e[0] - 1, num('u', d[1]), num('u', d[2]));
+}
 /* an elementwise map unrolled 4 times (emit_cu_kernel; NWC_NO_MAP_UNROLL=1: not) */
 int nwc_cu_unrolled(const kern *k)
 {
@@ -3076,10 +3128,16 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
        an element, and what does not depend on the channel (a norm's per-voxel statistics) read once a position by the compiler's
        hoisting or the L1. NWC_MAP_CLOOP=0: not */
     const int ca = 1;
+    int be[3];
+    const int brick = nwc_cu_brick(p, k, be);
+    nwc_brick_n += brick;
+    const int64_t *const bd = k->shape + k->rank - 3;
     if (nwc_cu_cloop(k) && f32 < 0 && lift_on) {
         const int64_t E = k->shape[ca], inner = prod(k->shape, ca + 1, k->rank), qt = total / E;
         sb(b, "    const int st = gridDim.x * blockDim.x;\n");
-        sb(b, "    for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < %s; q += st) {\n", num('i', qt));
+        const int cbrick = brick && k->rank >= 5;   /* (the channels are not of the three) */
+        sb(b, "    for (int %s = blockIdx.x * blockDim.x + threadIdx.x; %s < %s; %s += st) {\n", cbrick ? "q0_" : "q", cbrick ? "q0_" : "q", num('i', qt), cbrick ? "q0_" : "q");
+        if (cbrick) emit_brick(b, bd, be, "q0_", "q", 8);
         /* (q's coordinates: the axes after C from q % inner, those before from q / inner) */
         sb(b, "        const int qi = (int)%s, qo = (int)%s;\n", umod("(unsigned)q", inner), udiv("(unsigned)q", inner));
         int64_t s1 = 1;
@@ -3121,7 +3179,8 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         sb(b, "        if (p0 + 3 * st < %s) {\n", num('i', total));
         for (int u = 0; u < 4; u++) {
             sb(b, "            %s r%d;\n            int64_t o%d;\n", aty, u, u);
-            sb(b, "            {\n                const int p = p0 + %d * st;\n", u);
+            sb(b, "            {\n                const int %s = p0 + %d * st;\n", brick ? "pq_" : "p", u);
+            if (brick) emit_brick(b, bd, be, "pq_", "p", 16);
             unravel_i32(b, k, total, f32, 16);
             emit_level(b, &L, 1, 16);
             sb(b, "                r%d = t%d;\n                o%d = ", u, k->root, u), out_index_flat(b, k, "p", f32 < 0 ? total : -1), sb(b, ";\n");
@@ -3129,7 +3188,9 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
             sb(b, "            }\n");
         }
         for (int u = 0; u < 4; u++) sb(b, "            b%d[o%d] = %sr%d%s;\n", k->out, u, stcast(p->slot[k->out].dt), u, stend(p->slot[k->out].dt));
-        sb(b, "        } else\n            for (int p = p0; p < %s; p += st) {\n", num('i', total));
+        const char *const pn = brick ? "pq_" : "p";
+        sb(b, "        } else\n            for (int %s = p0; %s < %s; %s += st) {\n", pn, pn, num('i', total), pn);
+        if (brick) emit_brick(b, bd, be, "pq_", "p", 16);
         unravel_i32(b, k, total, f32, 16);
         emit_level(b, &L, 1, 16);
         for (int j = 0; j < k->nxo; j++) sb(b, "                b%d[", k->xo[j]), out_index_flat(b, k, "p", f32 < 0 ? total : -1), sb(b, "] = %st%d%s;\n", stcast(p->slot[k->xo[j]].dt), k->xr[j], stend(p->slot[k->xo[j]].dt));
@@ -3137,11 +3198,15 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         lv_free(&L);
         return;
     }
+    const char *const pn = brick ? "pq_" : "p";
     if (i32) {
-        sb(b, "    for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < %s; p += gridDim.x * blockDim.x) {\n", num('i', total));
+        sb(b, "    for (int %s = blockIdx.x * blockDim.x + threadIdx.x; %s < %s; %s += gridDim.x * blockDim.x) {\n", pn, pn, num('i', total), pn);
+        if (brick) emit_brick(b, bd, be, "pq_", "p", 8);
         unravel_i32(b, k, total, f32, 8);
-    } else
-    sb(b, "    for (int64_t p = %s; p < %s; p += %s) {\n", gtid, num('l', total), gstride);
+    } else {
+        sb(b, "    for (int64_t %s = %s; %s < %s; %s += %s) {\n", pn, gtid, pn, num('l', total), pn, gstride);
+        if (brick) emit_brick(b, bd, be, "pq_", "p", 8);
+    }
     if (i32) {
     } else if (k->fast && k->redop == R_NONE && k->kind == K_MAP) {   /* threads along another axis than the last (lower.c: loads coalesce) */
         const int f = k->fast - 1;

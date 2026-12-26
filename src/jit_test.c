@@ -1524,3 +1524,75 @@ static int test_jit_konst(void)
     return bad || !eq || !ch;
 }
 NWC_TEST_F(jit_konst, NWC_T_PLAIN);   /* (it sets NWC_GEMM itself) */
+
+/* a map that gathers takes its places brick by brick (emit.c nwc_cu_brick): the same bytes as in the output's order (NWC_BRICK=0) and
+   as the gather done here, for a turned volume - each axis of the output another of the source - in the three shapes of the loop: one
+   element a thread, four (4M elements and more), the channels in a loop */
+static int64_t brick_one(int bk, int64_t C, int64_t Z, int64_t Y, int64_t X, float *o)
+{
+    enum { SZ = 128, SY = 96, SX = 160 };
+    static uint8_t src[SZ * SY * SX];
+    static int32_t tx[2][256], ty[2][256], tz[2][256];
+    for (int i = 0; i < SZ * SY * SX; i++) src[i] = (uint8_t)((uint32_t)i * 2654435761u >> 24);
+    for (int b = 0; b < 2; b++)
+        for (int i = 0; i < 256; i++) tz[b][i] = (i * 5 / 7 + b) % SZ, ty[b][i] = (i * 3 / 4 + 5 * b) % SY, tx[b][i] = (SX - 1 - i % SX + b) % SX;
+    const int64_t N = C > 1 ? 1 : 2, n = N * C * Z * Y * X;
+    if (bk < 0) {
+        for (int64_t i = 0; i < n; i++) {
+            const int64_t x = i % X, y = i / X % Y, z = i / (X * Y) % Z, c = i / (X * Y * Z) % C, b = i / (X * Y * Z * C);
+            o[i] = (float)src[((int64_t)tz[b][x] * SY + ty[b][z]) * SX + tx[b][y]] * (float)(c + 1) + 0.5f;
+        }
+        return n;
+    }
+    nwc_set_backend(bk);
+    nt_step_begin();
+    const int64_t sh[5] = {N, C, Z, Y, X};
+    int32_t t[3][512];
+    for (int b = 0; b < 2; b++)
+        for (int i = 0; i < 256; i++) {   /* ([N][extent] each) */
+            if (i < X) t[0][b * X + i] = tz[b][i];
+            if (i < Z) t[1][b * Z + i] = ty[b][i];
+            if (i < Y) t[2][b * Y + i] = tx[b][i];
+        }
+    nt a = nt_input(NT_I32, 5, (int64_t[]){N, 1, 1, 1, X}, t[0]), b = nt_input(NT_I32, 5, (int64_t[]){N, 1, Z, 1, 1}, t[1]), c = nt_input(NT_I32, 5, (int64_t[]){N, 1, 1, Y, 1}, t[2]);
+    const int32_t dims[2] = {SY, SX};
+    nt sy = nt_expand(nt_input(NT_I32, 5, (int64_t[]){1, 1, 1, 1, 1}, dims), 5, sh), sx = nt_expand(nt_input(NT_I32, 5, (int64_t[]){1, 1, 1, 1, 1}, dims + 1), 5, sh);
+    nt idx = nt_add(nt_mul(nt_add(nt_mul(nt_expand(a, 5, sh), sy), nt_expand(b, 5, sh)), sx), nt_expand(c, 5, sh));
+    nt v = nt_cast(nt_gather(nt_input_ref(NT_U8, 1, (int64_t[]){SZ * SY * SX}, src), idx), NT_F32);
+    float w[8];
+    for (int i = 0; i < 8; i++) w[i] = (float)(i + 1);
+    nt_out(nt_adds(nt_mul(v, nt_expand(nt_input(NT_F32, 5, (int64_t[]){1, C, 1, 1, 1}, w), 5, sh)), 0.5), o);
+    nt_step_end();
+    nt_free_all();
+    return n;
+}
+static int test_map_brick(void)
+{
+    static const int64_t S[3][4] = {{1, 72, 64, 128}, {1, 160, 96, 256}, {8, 64, 96, 128}};
+    const int was = nwc_backend();
+    int bad = 0;
+    for (int s = 0; s < 3; s++) {
+        const int64_t n = (S[s][0] > 1 ? 1 : 2) * S[s][0] * S[s][1] * S[s][2] * S[s][3];
+        float *o[3];
+        int took[2];
+        for (int i = 0; i < 3; i++) o[i] = malloc((size_t)n * 4);
+        brick_one(-1, S[s][0], S[s][1], S[s][2], S[s][3], o[2]);
+        for (int i = 0; i < 2; i++) {
+            if (i) setenv("NWC_BRICK", "0", 1);
+            nwc_jit_reset();
+            const int n0 = nwc_brick_n;
+            brick_one(was, S[s][0], S[s][1], S[s][2], S[s][3], o[i]);
+            took[i] = nwc_brick_n - n0;
+        }
+        unsetenv("NWC_BRICK");
+        const int e0 = memcmp(o[0], o[2], (size_t)n * 4) != 0, e1 = memcmp(o[1], o[2], (size_t)n * 4) != 0;
+        const int ok = !e0 && !e1 && !took[1] && (was != BK_GPU || took[0]);
+        printf("  %lld x [%lld %lld %lld]: %d kernels by bricks, %s; in the output's order %s%s\n", (long long)S[s][0], (long long)S[s][1], (long long)S[s][2], (long long)S[s][3], took[0],
+               e0 ? "WRONG" : "right", e1 ? "WRONG" : "right", ok ? "" : " FAIL");
+        bad |= !ok;
+        for (int i = 0; i < 3; i++) free(o[i]);
+    }
+    nwc_jit_reset(), nwc_set_backend(was);
+    return bad;
+}
+NWC_TEST_F(map_brick, NWC_T_QUICK);

@@ -650,6 +650,11 @@ Measured on an RTX PRO 6000 Blackwell (188 SMs, 1.6 TB/s) at the nets' real patc
   through shared memory (`NWC_NO_TMAP=1`); a reduction along its operand's contiguous axis a warp an output
   (`NWC_NO_WARPRED=1`), a long strided reduction to at most 1M outputs 32 outputs a block, 8 warps over the reduction
   (`NWC_NO_COLRED=1`).
+- Maps that gather (`emit.c` `nwc_cu_brick`: a buffer of a million values or more read at places other buffers hold): the
+  threads take the output in bricks of 32 x 32 x 64 instead of row by row, so what a cache line holds is wanted together
+  whichever way the volume is turned. bignet's windows, cut on the card turned and stretched, 1024^3 out of 1032^3 bytes: 157 ->
+  57 ms on the RTX 5060 Ti, its step .92 -> .80 s, the same bytes. A 768^3 gather: turned about 81 -> 9.1 and 11.3 -> 7.9 ms, along
+  the source's own axes 6.1 -> 8.1 (`NWC_BRICK=0` where no window is ever turned).
 - Host time: an output over 64 MB downloads after the step in 32 MB pieces into its pinned buffer, 8 in flight, each
   converted to the caller's floats on the pool as it lands (`NWC_OUT_WHOLE=1`: one copy); `nt_input` copies on the pool;
   idle pinned input buffers are kept up to the most ever live at once (dino_train's 3.2 GB target was pinned afresh every

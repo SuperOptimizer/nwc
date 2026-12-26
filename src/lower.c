@@ -1053,7 +1053,7 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
     const int n = L->g.n;
     char *ok = calloc((size_t)n, 1);
     const char *cm = getenv("NWC_CL_MAPS");
-    cl_maps = !cm || atoi(cm);
+    cl_maps = cm ? atoi(cm) : 1;
     for (int i = 0; i < n && cl_maps == 1; i++) cl_maps = L->g.list[i]->op != OP_CONV_BWD_WEIGHT && L->g.list[i]->op != OP_CONV_BWD_DATA;
     for (int i = 0; i < n; i++) {
         const nt_node *t = L->g.list[i];
@@ -1084,8 +1084,8 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
             const int j = u->in[k]->lix - 1;
             const int rm = !cl_reader(L, u, k) || (inl && !cap[i]);
             if (rm && getenv("NWC_CL_LOG") && nwc_numel(u->in[k]) >= atoll(getenv("NWC_CL_LOG")) && (ok[j] || L->slot[j] < 0))
-                fprintf(stderr, "nwc cl: node %d %s slot %d: row-major for node %d %s rank %d slot %d%s\n", j, nwc_op_name[u->in[k]->op], L->slot[j], i, nwc_op_name[u->op], u->rank,
-                        L->slot[i], inl && !cap[i] ? " (itself read by a row-major reader)" : "");
+                fprintf(stderr, "nwc cl: node %d %s %s slot %d: row-major for node %d %s rank %d slot %d%s\n", j, nwc_op_name[u->in[k]->op], nwc_shape_str(u->in[k], (char[96]){0}, 96), L->slot[j], i,
+                        nwc_op_name[u->op], u->rank, L->slot[i], inl && !cap[i] ? " (itself read by a row-major reader)" : "");
             if (rm) ok[j] = 0, cap[j] = 0;
         }
     }

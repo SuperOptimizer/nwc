@@ -288,6 +288,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_CL_GN` | `0`: a group norm's view of a conv's output (32 or more channels) keeps it row-major; default: channels-last through it (inference graphs) |
 | `NWC_CL_STATS` | `0`: statistics summed in a conv's epilogue count as readers of its buffer (row-major then) |
 | `NWC_CL_QST` | `0`: a map that an 8- or 4-bit store kernel reads stays row-major; default: channels-last (inference graphs) |
+| `NWC_BRICK` | `0`: maps that gather take their output row by row, not in bricks of 32 x 32 x 64 |
 | `NWC_CL_LOG=N` | says which reader keeps each map of N or more values row-major |
 | `NWC_STAT_EPI` | `0`: the group norm's statistics of a map a conv's epilogue computes (a residual sum) are kernels of their own; default: added up there |
 | `NWC_PACK_SPLIT` | `0`: a conv's sums are zeroed by the kernel that packs its weights, so both run at every step; default: apart in inference, the weights packed once |
