@@ -60,8 +60,8 @@ __attribute__((constructor)) static void precompile_child(void)
     setenv("CUDA_CACHE_MAXSIZE", "4294967296", 0);
     /* The GPU kernels' machine code: NWC_SASS=own (the default) mcc's own SASS assembler (mcuda's MCUDA_SASS=own), each
        kernel made once (microc PX_FAST=1: none of its tries for faster code, which took 25-250 times as long, nwc's large
-       modules a minute or more); =full own with those tries; a kernel it refuses, or a GPU it has no assembler for (not
-       sm_120), given to the driver's ptxas and logged (mcuda: stderr, and a line in MCUDA_SASS_FALLBACKS, default
+       modules a minute or more); =full own with those tries; a kernel it refuses, or a GPU it has no assembler for,
+       given to the driver's ptxas and logged (mcuda: stderr, and a line in MCUDA_SASS_FALLBACKS, default
        <NWC_CACHE>/sass-fallbacks.log); =ptxas (or =driver) NVIDIA's ptxas in the driver, the reference; =auto the
        fastest of ptxas, own and own superoptimised on the device at a kernel's first launch (microc
        docs/sass-superopt.md; the choice kept in mcuda's cache); =super own superoptimised always. */
@@ -90,6 +90,11 @@ __attribute__((constructor)) static void precompile_child(void)
         snprintf(nt, sizeof nt, "%d", nwc_cpus());
         setenv("MCUDA_THREADS", nt, 0);
     }
+    /* a tuner's candidate that no compiler takes (own SASS out of registers, on a machine without the driver's ptxas: 3D ink's
+       GEMMs on a rented RTX 3090 and 4070 Ti Super) is left out, not the end of the program as mcuda has it: its launch returns
+       the error, which the tuners read and a net's own launches stop at (nwc_fail). Only where something is tuned */
+    const char *tu = getenv("NWC_TUNE");
+    if (!tu || (strcmp(tu, "0") && strcmp(tu, "cached"))) setenv("MCUDA_LOAD_SOFT", "1", 0);
     if (!getenv("NWC_PRECOMPILE_WORKER")) {
         if (getenv("NWC_JIT_TIMES")) atexit(jt_dump);   /* (warm runs too: their first runs, the kernels loaded) */
         return;
@@ -2838,7 +2843,7 @@ static void dev_measure(double *mhz, double *gbs)
         struct cudaDeviceProp dp;
         cudaGetDeviceProperties(&dp, 0);
         char key[40];
-        snprintf(key, sizeof key, "dev-%016llx", (unsigned long long)fnv1(dp.name, fnv1(calib_src, 1469598103934665603ull)));
+        snprintf(key, sizeof key, "dev-%016llx", (unsigned long long)fnv1(dp.name, fnv1(calib_src, fnv1("2", 1469598103934665603ull))));   /* ("2": the clock waited for) */
         char *path = tune_path(key);
         FILE *f = fopen(path, "r");
         if (f) {
@@ -2875,12 +2880,18 @@ static void dev_measure(double *mhz, double *gbs)
             unsigned g[3] = {emu ? 1 : (unsigned)blocks, 1, 1}, bl[3] = {emu ? 1 : 256, 1, 1};
             void *a1[2] = {&o, &r};
             double best = 0;
-            for (int rep = 0; o && rep < 3; rep++) {   /* the first loads the kernel; the best of the others */
+            /* the first loads the kernel; the best of the others, two at least, and on for 3 s while the clock still climbs or is
+               under half the driver's: a card at rest takes its time (an RTX 3090 read 372 MHz after 0.3 s, and runs at 1900) */
+            double last = 0;
+            const double tc = wall();
+            for (int rep = 0; o && (rep < 3 || (!emu && wall() - tc < 3 && (last < .5e-3 * dp.clockRate || best > 1.02 * last))); rep++) {
                 if (__mcuda_launch(m, "clk", g, bl, 0, nullptr, a1)) break;
                 ck(cudaDeviceSynchronize(), "calib");
                 unsigned long long h[2];
                 cudaMemcpy(h, r, 16, cudaMemcpyDeviceToHost);
-                const double v = h[1] ? (double)h[0] / (double)h[1] * 1e3 : 0;   /* cycles / ns = GHz */
+                if (!h[1]) break;   /* (a dry run: nothing ran) */
+                const double v = (double)h[0] / (double)h[1] * 1e3;   /* cycles / ns = GHz */
+                last = best;
                 if (rep && v > best) best = v;
             }
             cm = best;
