@@ -373,6 +373,7 @@ int nwc_cu_load_text(char *buf, size_t n, const jprog *p, int s, int i);   /* em
 extern _Atomic int nwc_wgvec_multi;   /* weight-gradient parts staged with several vector loads (conv_cu.c wg_vec_loads; a test's count) */
 extern int nwc_conv_cands_done;   /* NWC_CONV_CANDS=1: the convs' candidates compiled so far (jit.c nwc_conv_cands_cc) */
 int nwc_conv_pack(const kern *);                                  /* CONV: its weights' packing (1 direct, 2 Winograd, 3 tcgen05) */
+int nwc_wino_default(int64_t ci, int64_t co);                /* a 3^3 conv of ci -> co channels runs Winograd where it can, untuned */
 int nwc_conv_wino(const kern *);                                  /* CONV: its plan is Winograd F(2,3) */
 void nwc_conv_grid(const kern *, unsigned grid[3], unsigned block[3], size_t *smem, int *zero);
 int64_t nwc_conv_chunks(const kern *);

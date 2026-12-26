@@ -291,6 +291,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_CUDA_ARCH` | mcc flag for the target, e.g. `--cuda-arch=890`; default the device's (`--cuda-arch=1200a` on an RTX 50xx) |
 | `NWC_CL_GN` | `0`: a group norm's view of a conv's output (32 or more channels) keeps it row-major; default: channels-last through it (inference graphs) |
 | `NWC_CL_STATS` | `0`: statistics summed in a conv's epilogue count as readers of its buffer (row-major then) |
+| `NWC_CL_DOWN=0` | the map a 2^3 conv of stride 2 reads stays row-major in training (default: channels-last, for its weight gradient) |
 | `NWC_CL_QST` | `0`: a map that an 8- or 4-bit store kernel reads stays row-major; default: channels-last (inference graphs) |
 | `NWC_BRICK` | `0`: maps that gather take their output row by row, not in bricks of 32 x 32 x 64 |
 | `NWC_CL_LOG=N` | says which reader keeps each map of N or more values row-major |
@@ -367,7 +368,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_DGRAD_PATCH=0` | the data gradient of a 3D conv that cuts its input into patches (kernel = stride, no pad) as a kernel a place of the patch, as before (default on the GPU: one 1^3 conv onto all of them; `1`: on the CPU too) |
 | `NWC_CONV_SW=0` | a bf16 3D conv with 8 output channels or fewer as one with 16, half the rows of its products empty (default: 16 voxels a product by 8 channels, half as many products) |
 | `NWC_WG_SWAP=0` | a bf16 conv weight gradient with the output's channels always the products' 16 rows (default: the input's, where that takes fewer products a tap, as at 16 -> 8 channels) |
-| `NWC_IN_OVERLAP=0` | inputs of 8 MB and more go up after the step in flight (default: while it runs, into a second copy on the device; where that finds no room, as with 0) |
+| `NWC_IN_OVERLAP=0` | inputs of 1 MB and more go up after the step in flight (default: while it runs, into a second copy on the device; where that finds no room, as with 0) |
 | `NWC_STAGE_POS=0` | a bf16 3D conv of at most 32 input channels that reads a concatenation of expressions: staged a pair of channels a thread, as before (default: a position with all its channels, their expressions folded and what they share loaded once) |
 | `NWC_CHRED_ND=1` | sums to outputs along several axes ([batch][channels]) of a row-major operand by a block all the outputs too, as before (`0`: never; default: a block an output there, each reading its own run) |
 | `NWC_QST_RUNS=0` | GPU: a joined (concat) map's block-code writer branches at every channel, as before (default: once a run of blocks, where the pieces are whole blocks; the same bytes) |
@@ -392,6 +393,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_TUNE_VERBOSE=1` | report the tuner (GEMMs: the pick against the heuristic's tile and time) |
 | `NWC_ARCH_TILES=0` | sm_120's conv defaults and GEMM heuristic on Ada too (docs/internals.md, "Tuning on Ada and Ampere") |
 | `NWC_DCV=d0,..,d8` | force a direct-conv variant on every conv (tests; d8 1 direct, 2 Winograd) |
+| `NWC_NORM_BWD` | `0`: a group norm's gradient by autodiff's chain of sums; `1` (default): in closed form, from the same two sums a channel where groups are channels, else the sums by channel (scale, shift) and by group apart; `2`: from two sums a channel for any groups: faster, but the memory planner has fewer buffers to recompute under a tight budget |
+| `NWC_VSTAT_WINO=1` | a channel norm's statistics summed in the conv's epilogue even where that takes the conv from Winograd to the direct kernel (default: there a kernel of their own) |
 | `NWC_WINO` | `0`: no Winograd convs (nor in the tuner); `1`: Winograd for every eligible conv by default |
 | `NWC_SEARCH` | `0` off, `1` on for any step (default: steps of 1 GFLOP or more); `cached`: a cached schedule or schedule 0, no search |
 | `NWC_SEARCH_MS` | schedule search time bound (default 30000) |

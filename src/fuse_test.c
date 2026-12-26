@@ -694,26 +694,26 @@ NWC_TEST_F(fuse_vnorm_two, NWC_T_PLAIN);
 /* a channel LayerNorm after a direct conv (megadv's stem: LayerNormNd, its bias, ReLU): its per-voxel mean and variance summed
    in the conv's epilogue (lower.c find_vstats), not by two kernels reading the conv's output again; the same loss and gradients
    as without (NWC_NO_VSTAT=1), at 32 / 48 (channels padded to the block) / 64 channels, an odd tile edge, a batch of 2 */
-static int vst_run(int64_t C, int64_t *nk, float *out)
+static int vst_run(int64_t Ci, int64_t C, int64_t *nk, float *out)
 {
     enum { D = 13 };
-    static float x[2 * 3 * D * D * D];
-    for (int i = 0; i < 2 * 3 * D * D * D; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
-    nt W = nt_param("w", 5, (int64_t[]){C, 3, 3, 3, 3}), Bc = nt_param("bc", 1, (int64_t[]){C}), G = nt_param("g", 1, (int64_t[]){C}), B = nt_param("b", 1, (int64_t[]){C});
-    nt_init_he(W, 3 * 27, 1), nt_init_uniform(Bc, -0.5, 0.5, 2), nt_init_uniform(G, 0.8, 1.2, 3), nt_init_uniform(B, -0.1, 0.1, 4);
+    static float x[2 * 48 * D * D * D];
+    for (int i = 0; i < 2 * (int)Ci * D * D * D; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    nt W = nt_param("w", 5, (int64_t[]){C, Ci, 3, 3, 3}), Bc = nt_param("bc", 1, (int64_t[]){C}), G = nt_param("g", 1, (int64_t[]){C}), B = nt_param("b", 1, (int64_t[]){C});
+    nt_init_he(W, (int)Ci * 27, 1), nt_init_uniform(Bc, -0.5, 0.5, 2), nt_init_uniform(G, 0.8, 1.2, 3), nt_init_uniform(B, -0.1, 0.1, 4);
     nt_step_begin();
-    nt X = nt_input(NT_F32, 5, (int64_t[]){2, 3, D, D, D}, x);
+    nt X = nt_input(NT_F32, 5, (int64_t[]){2, Ci, D, D, D}, x);
     nt h = nt_add(nt_conv(X, W, nullptr, (int[]){1, 1, 1}, nullptr, 1), nt_reshape(Bc, 5, (int64_t[]){1, C, 1, 1, 1}));
     nt c = nt_sub(h, nt_mean(h, 2, 1));
     nt y = nt_mul(c, nt_rsqrt(nt_adds(nt_mean(nt_square(c), 2, 1), 1e-5)));
     y = nt_relu(nt_add(nt_mul(y, nt_reshape(G, 5, (int64_t[]){1, C, 1, 1, 1})), nt_reshape(B, 5, (int64_t[]){1, C, 1, 1, 1})));
     nt l = nt_mean_all(nt_square(nt_adds(y, -0.4))), g[3];
     nt_grad(l, 3, (nt[]){W, Bc, G}, g);
-    nt_out(l, out), nt_out(g[0], out + 1), nt_out(g[1], out + 1 + C * 81), nt_out(g[2], out + 1 + C * 82);
+    nt_out(l, out), nt_out(g[0], out + 1), nt_out(g[1], out + 1 + C * Ci * 27), nt_out(g[2], out + 1 + C * (Ci * 27 + 1));
     nt_step_end();
     *nk = nt_mem_last().kernels;
     nt_free_all();
-    return (int)(1 + C * 83);
+    return (int)(1 + C * (Ci * 27 + 2));
 }
 static int test_fuse_vstat(void)
 {
@@ -728,10 +728,10 @@ static int test_fuse_vstat(void)
         int64_t k0, k1;
         setenv("NWC_NO_VSTAT", "1", 1);
         nwc_jit_reset();
-        const int n = vst_run(C, &k0, a);
+        const int n = vst_run(3, C, &k0, a);
         unsetenv("NWC_NO_VSTAT");
         nwc_jit_reset();
-        vst_run(C, &k1, b);
+        vst_run(3, C, &k1, b);
         nwc_jit_reset();
         double e = 0, mx = 0;
         for (int i = 0; i < n; i++) mx = fmax(mx, fabs(a[i]));
@@ -744,6 +744,100 @@ static int test_fuse_vstat(void)
     return bad;
 }
 NWC_TEST(fuse_vstat);
+
+/* the same norm after a conv of 48 -> 48 channels, which runs Winograd: its statistics are summed by a kernel of their own, for in the
+   epilogue they would take the conv to the direct kernel (lower.c vs_wino; NWC_VSTAT_WINO=1: do). Loss and gradients of both against
+   f32's, Winograd's no farther off than twice the direct conv's */
+static int test_fuse_vstat_wino(void)
+{
+    enum { C = 48, N = 1 + C * (C * 27 + 2) };
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    const char *g0 = getenv("NWC_GEMM"), *w0 = getenv("NWC_WINO");
+    char gs[32] = "";
+    if (g0) snprintf(gs, sizeof gs, "%s", g0);
+    if (w0) return NWC_SKIP;
+    float *r[3];
+    int64_t nk[3];
+    int bad = 0;
+    double err[3] = {0}, mx = 0;
+    for (int m = 0; m < 3; m++) {   /* f32; bf16, the statistics in the epilogue; bf16 */
+        r[m] = malloc(N * sizeof(float));
+        setenv("NWC_GEMM", m ? "bf16" : "f32", 1);
+        if (m == 1) setenv("NWC_VSTAT_WINO", "1", 1);
+        nwc_jit_reset();
+        vst_run(C, C, &nk[m], r[m]);
+        unsetenv("NWC_VSTAT_WINO");
+    }
+    nwc_jit_reset();
+    for (int i = 1; i < N; i++) mx = fmax(mx, fabs(r[0][i]));
+    for (int m = 1; m < 3; m++) {
+        double e = 0;
+        for (int i = 1; i < N; i++) e += pow((r[m][i] - r[0][i]) / mx, 2);
+        err[m] = sqrt(e / (N - 1));
+    }
+    printf("  kernels: f32 %lld, statistics in the epilogue %lld, not %lld; loss %.6f %.6f %.6f, rms error %.1e %.1e\n", (long long)nk[0],
+           (long long)nk[1], (long long)nk[2], r[0][0], r[1][0], r[2][0], err[1], err[2]);
+    bad |= err[2] > 2 * err[1] || fabs(r[2][0] - r[0][0]) > 1e-3 * fabs(r[0][0]);
+    if (env_backend() == BK_GPU) bad |= nk[1] >= nk[2];
+    for (int m = 0; m < 3; m++) free(r[m]);
+    if (gs[0]) setenv("NWC_GEMM", gs, 1);
+    else unsetenv("NWC_GEMM");
+    return bad;
+}
+NWC_TEST_F(fuse_vstat_wino, NWC_T_PLAIN);
+
+/* a U-Net's way down: a map read by a 2^3 conv of stride 2 whose weight gradient takes it channels-last (lower.c cl_down;
+   NWC_CL_DOWN=0: row-major): loss and gradients the same as row-major, in f32 and bf16, at 6 (padded to 8), 8 and 32 channels, a
+   batch of 2 and sides that differ */
+extern _Atomic int nwc_cl_slots;
+static int down_run(int64_t C, float *out)
+{
+    enum { D = 8, H = 10, X = 12 };
+    static float x[2 * 3 * D * H * X];
+    for (int i = 0; i < 2 * 3 * D * H * X; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    nt W = nt_param("w", 5, (int64_t[]){C, 3, 3, 3, 3}), V = nt_param("v", 5, (int64_t[]){2 * C, C, 2, 2, 2});
+    nt_init_he(W, 3 * 27, 1), nt_init_he(V, (int)C * 8, 2);
+    nt_step_begin();
+    nt h = nt_conv(nt_input(NT_F32, 5, (int64_t[]){2, 3, D, H, X}, x), W, nullptr, (int[]){1, 1, 1}, nullptr, 1);   /* (no activation: its gradient would read h as well, row-major) */
+    nt l = nt_mean_all(nt_square(nt_adds(nt_conv(h, V, (int[]){2, 2, 2}, nullptr, nullptr, 1), -0.4))), g[2];
+    nt_grad(l, 2, (nt[]){W, V}, g);
+    nt_out(l, out), nt_out(g[0], out + 1), nt_out(g[1], out + 1 + C * 81);
+    nt_step_end(), nt_free_all();
+    return (int)(1 + C * 81 + C * C * 16);
+}
+static int test_fuse_cl_down(void)
+{
+    enum { N = 1 + 32 * 81 + 32 * 32 * 16 };
+    static const int64_t Cs[3] = {6, 8, 32};
+    static float r[N], a[N], b[N];
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    const char *g0 = getenv("NWC_GEMM");
+    char gs[32] = "";
+    if (g0) snprintf(gs, sizeof gs, "%s", g0);
+    int bad = 0;
+    for (int c = 0; c < 6; c++) {
+        const int64_t C = Cs[c % 3];
+        setenv("NWC_GEMM", "f32", 1), nwc_set_backend(BK_REF), nwc_jit_reset();
+        const int n = down_run(C, r);
+        setenv("NWC_GEMM", c / 3 ? "bf16" : "f32", 1), env_backend();
+        const int k0 = nwc_cl_slots;
+        setenv("NWC_DCONV_ANY", "1", 1);   /* (direct convs at this small size too: they read channels-last) */
+        setenv("NWC_CL_DOWN", "0", 1), nwc_jit_reset(), down_run(C, a), unsetenv("NWC_CL_DOWN");
+        const int k1 = nwc_cl_slots;
+        nwc_jit_reset(), down_run(C, b), unsetenv("NWC_DCONV_ANY");
+        const int k2 = nwc_cl_slots;
+        double ea = 0, eb = 0, s = 0;
+        for (int i = 1; i < n; i++) s += r[i] * r[i], ea += pow(a[i] - r[i], 2), eb += pow(b[i] - r[i], 2);
+        ea = sqrt(ea / s), eb = sqrt(eb / s);
+        const int f = !(eb < (c / 3 ? 1e-2 : 1e-5)) || !(eb <= 1.5 * ea + 1e-6) || !(fabs(b[0] - r[0]) <= (c / 3 ? 1e-3 : 1e-5) * fabs(r[0])) || (env_backend() == BK_GPU && k2 - k1 <= k1 - k0);
+        printf("  %lld channels, %s: %d maps channels-last, %d without; relative rms error %.1e, without %.1e%s\n", (long long)C, c / 3 ? "bf16" : "f32", k2 - k1, k1 - k0, eb, ea, f ? " FAIL" : "");
+        bad |= f;
+    }
+    if (gs[0]) setenv("NWC_GEMM", gs, 1);
+    else unsetenv("NWC_GEMM");
+    return nwc_jit_reset(), bad;
+}
+NWC_TEST_F(fuse_cl_down, NWC_T_PLAIN);
 
 /* a reflect padding (3 axes, each a concat of two edge slices around the tensor) of a computed value, into a conv, with its
    gradient: the concats read the value once at a reflected index (lower.c cat_expr), the same numbers as every piece computed

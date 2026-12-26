@@ -64,10 +64,18 @@ channels-last with its channels padded to 4 (`NWC_NO_CL=1`: row-major): its load
 domain is permuted, and a conv stages a plain one 16 bytes a load. In an inference graph (no conv gradients) a buffer elementwise maps read (not
 reductions) may be channels-last too, so a full-resolution chain of group norm, activation and residual add between two convs
 is not transposed to row-major and back (winding's encoder 1225 -> 1180 ms a 192^3 cube, ufsm_tiny's inference 23.4 -> 22.3
-ms; in training graphs ufsm_tiny's step went 74.7 -> 97.4 ms, so not there; `NWC_CL_MAPS=0`: off). An 8- or 4-bit store
+ms; in training graphs ufsm_tiny's step went 74.7 -> 97.4 ms, so not there; `NWC_CL_MAPS=0`: off). In training the weight
+gradient of a 2^3 conv of stride 2 takes its map channels-last (`cl_down`; bignet at 1024^3 on an RTX 5060 Ti: the 8 channels at
+512^3, conv and weight gradient 34.8 -> 27.1 ms; `NWC_CL_DOWN=0`: row-major). An 8- or 4-bit store
 kernel counts among those readers (`cl_qst`): it takes 32 channels of a position at once from registers, where a row-major map
 goes through shared memory at 3 to 6 times its floor; such a map of more than 32 channels is padded to a multiple of 32, the
-last block half full. When a direct conv's output feeds a group norm (`lib/nn.c`:
+last block half full. A group norm's gradient (`grad.c`, NWC_ADD_NORMAFF) can take
+everything from two sums a channel, of g and of g x^: the gradients of scale and shift over the batch, the norm's own over its group.
+So it is where groups are channels; for groups of more channels only with `NWC_NORM_BWD=2` (`0`: autodiff's chain). Summed by channel and
+by group separately, each of g and x is read twice: the cube net's sums over 32 channels at 96^3 1.29 -> .76 ms with it, its step
+.150 -> .143 s. It is not the default because it leaves the memory planner fewer buffers to recompute (mega2's step within 12 GB:
++105 ms of recomputing for +49, within 10 GB no plan fits; plan_recompute_dgrad found it), and mega2 is no faster with it.
+When a direct conv's output feeds a group norm (`lib/nn.c`:
 mean x, then mean (x - mean)^2, precise when |mean| >> std), the conv's epilogue adds up the group's sums, the same bits in
 every run: a thread sums its values of a channel in floats about its own first value c (x - c, (x - c)^2, their count: nothing
 cancels when |mean| >> std), turns them into doubles (sums of x and x^2; plain sums stay floats), adds them with its lanes in a
@@ -171,6 +179,18 @@ direct only (`NWC_WINO=0`) -> the Winograd default: ufsm_tiny train 125.2 -> 122
 128.6 -> 129.6. Within noise except ufsm_tiny: these nets spend their time in convs of 32 channels or fewer, the
 implicit GEMM stems and the weight gradients; vesuvius_ps128's 64+-channel convs (about 30% of its inference) run at the
 direct conv's MAC floor under Winograd, but its direct convs at 64^3 and below were already near it.
+
+A conv whose channel norm's statistics are summed in its epilogue (`find_vstats`) runs the direct kernel, for only that one can. Where the
+conv would be Winograd (`vs_wino`: 48 channels or more in and out) the pass over the output that this saves costs less than Winograd wins:
+bignet's training step at 1024^3 on an RTX 5060 Ti, its four 64 x 64 convs at 128^3 46.7 -> 29 ms, the step .800 -> .789 s. So the
+statistics are a kernel of their own there (`NWC_VSTAT_WINO=1`: in the epilogue all the same).
+
+The weight gradient by Winograd was tried on 26 December 2026 and not taken: the transpose of the forward form, F(2x2, 3x3) in y, x, the
+z taps direct, w = G^T (sum over the 2 x 2 patches of (A g A^T) (B^T x B)) G, right in every shape tested. It has 12 / 27 of the mma, but
+its 48 sums a channel pair (27 direct) leave registers for blocks of 1024 pairs at most, and staging and transforming g and x for so
+small a block costs what the mma saves. RTX 5080 Laptop, convbench's weight gradient, two rounds, direct against the best of seven
+shapes: 64 x 64 at 128^3 11.2 to 11.4 -> 10.6 to 11.2 ms, 128 x 128 at 96^3 19.4 to 19.6 -> 19.2 to 19.6, 32 x 32 at 128^3 3.0 to
+3.1 both.
 
 Low-precision activations: `NWC_ACT=f32|bf16|fp8|mx4` (default f32) stores every conv operand, the input and in the backward
 pass the output gradient, in that format: bf16, or MX blocks of 32 channels with one ue8m0 scale each, e4m3 values (fp8) or
@@ -764,6 +784,11 @@ lookup, bind + upload, enqueue, wait for the device, output copies), averaged ov
 (2 x 16^3, 3 convs, 47 kernels a step, GPU): 1.75 ms a step (570 steps/s) before, 0.85 ms (1180 steps/s) after: bind and
 upload 294 -> 64 us, enqueue 516 -> 102 us, outputs and assignments 337 -> 20 us; what is left is the device (390 us, 47 small
 kernels), the example's own sampling and metrics (190 us), graph key and lookup (55 us) and building the graph (32 us).
+
+With `nt_step_end_async` the next step is built while the device runs this one, and its inputs of 1 MB and more go up meanwhile
+(`inputs_prefetch`). Synth's cube net (192^3, batch 2, an RTX 5080 Laptop), whose program had waited for every step: the device idle
+26 -> 1.5 ms a step, the step .168 -> .154 s, weights and losses the same bits. Many small kernels are not a cost in a replay: 600 of 64
+values each take .3 ms, for the graph runs independent ones side by side (in `NWC_PROFILE` each shows as .02 to .03 ms, the events').
 
 ## Memory planning and whole-volume inference
 

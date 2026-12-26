@@ -1326,7 +1326,8 @@ static int test_jit_async_big(void)
 NWC_TEST_F(jit_async_big, NWC_T_QUICK | NWC_T_PLAIN);
 
 /* a step's big inputs sent up while the step before runs (jit.c inputs_prefetch), and the device too full for their second copies:
-   all of them refused, or the second on; the same results as without the overlap. New inputs each step, one page-locked, one not */
+   all of them refused, or the second on; the same results as without the overlap. New inputs each step, one page-locked, one not,
+   and a number (small: uploaded once the step before is done) */
 static int test_jit_async_full(void)
 {
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
@@ -1343,13 +1344,15 @@ static int test_jit_async_full(void)
         setenv("NWC_IN_OVERLAP", mode[m], 1);
         for (int s = 0; s < S; s++) {
             nt_step_begin();   /* (a program of its own each mode: a copy once made stays) */
-            nt_out(nt_add(nt_muls(nt_input(NT_F32, 1, (int64_t[]){N}, a[s]), m + 2), nt_muls(nt_input(NT_F32, 1, (int64_t[]){N}, b[s]), 1024)), y[s]);
+            const float k = (float)(3 * s + 1);
+            nt u = nt_add(nt_muls(nt_input(NT_F32, 1, (int64_t[]){N}, a[s]), m + 2), nt_muls(nt_input(NT_F32, 1, (int64_t[]){N}, b[s]), 1024));
+            nt_out(nt_add(u, nt_input(NT_F32, 0, nullptr, &k)), y[s]);
             nt_step_end_async();
         }
         nt_sync();
         for (int s = 0; s < S; s++) {
             int64_t e = 0;
-            for (int i = 0; i < N; i++) e += y[s][i] != (float)(m + 2) * a[s][i] + 1024 * b[s][i];
+            for (int i = 0; i < N; i++) e += y[s][i] != (float)(m + 2) * a[s][i] + 1024 * b[s][i] + (float)(3 * s + 1);
             if (e) printf("  NWC_IN_OVERLAP=%s, step %d: %lld wrong values\n", mode[m], s, (long long)e), bad = 1;
         }
     }

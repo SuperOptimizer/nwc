@@ -229,9 +229,19 @@ static void back(nt_node *t, nt g)
                one pass for the sums, one for v's (autodiff's: four passes of sums, their chain, then v's) */
             nt_node *mg = x, *xh = mg->in[0]->in[0], *gr = mg->in[1]->in[0], *br = y->in[0], *v = xh->in[0]->in[0], *rs = xh->in[1];
             const double M = (double)xh->shape[2];
+            const int64_t N = xh->shape[0], G = xh->shape[1], c = nwc_numel(gr) / G;
+            if (c > 1) {   /* groups of c channels: v's from sum_c g_c S1 and sum_c g_c S2 over the group, S1 and S2 a channel's all the same */
+                const int64_t s4[4] = {N, G, c, xh->shape[2] / c};
+                nt gg = nt_reshape(g, 4, s4), xc = nt_reshape(xh, 4, s4), s1 = nt_sum(gg, 8, 1), s2 = nt_sum(nt_mul(gg, xc), 8, 1);
+                acc(br, nt_reshape(nt_sum(s1, 1, 1), br->rank, br->shape)), acc(gr, nt_reshape(nt_sum(s2, 1, 1), gr->rank, gr->shape));
+                nt gc = nt_reshape(gr, 4, (int64_t[]){1, G, c, 1}), t1 = nt_sum(nt_mul(s1, gc), 4, 1), t2 = nt_sum(nt_mul(s2, gc), 4, 1);
+                nt d = nt_sub(nt_sub(nt_mul(gg, gc), nt_muls(t1, 1 / M)), nt_mul(xc, nt_muls(t2, 1 / M)));
+                acc(v, nt_reshape(nt_mul(nt_reshape(rs->op == OP_EXPAND ? rs->in[0] : rs, 4, (int64_t[]){N, G, 1, 1}), d), v->rank, v->shape));
+                break;
+            }
             nt gg = nt_reshape(g, 3, xh->shape), s1 = nt_sum(gg, 4, 1), s2 = nt_sum(nt_mul(gg, xh), 4, 1);
             acc(br, nt_reshape(nt_sum(s1, 1, 1), br->rank, br->shape)), acc(gr, nt_reshape(nt_sum(s2, 1, 1), gr->rank, gr->shape));
-            nt gc = nt_reshape(gr, 3, (int64_t[]){1, xh->shape[1], 1});
+            nt gc = nt_reshape(gr, 3, (int64_t[]){1, G, 1});
             acc(v, nt_mul(nt_mul(rs, gc), nt_sub(nt_sub(gg, nt_muls(s1, 1 / M)), nt_mul(xh, nt_muls(s2, 1 / M)))));
             break;
         }

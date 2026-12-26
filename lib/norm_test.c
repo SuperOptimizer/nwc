@@ -114,22 +114,23 @@ static int test_norm(void)
 }
 NWC_TEST_F(norm, NWC_T_QUICK);
 
-/* NWC_NORM_BWD: GroupNorm's gradient in closed form (grad.c NWC_MUL_NORM; groups = channels with g and b, NWC_ADD_NORMAFF)
-   against autodiff's, on each backend: x, g and b's gradients, relative to their largest; a few shapes up to a 192^3-like
+/* NWC_NORM_BWD: GroupNorm's gradient in closed form (grad.c NWC_MUL_NORM; with g and b NWC_ADD_NORMAFF, under 1 only where
+   groups = channels) against autodiff's, on each backend: x, g and b's gradients, relative to their largest; a few shapes up to a 192^3-like
    reduction (an instance norm's 2^21 voxels a channel: the CPU only, f32 sums in either order) */
 extern int nwc_norm_bwd_last;
 static int norm_bwd_case(int bk, int64_t N, int64_t C, int64_t D, int64_t HW, int groups, double tol)
 {
     const int64_t T = N * C * D * HW;
     float *xs = malloc(sizeof(float) * (size_t)T), *ws = malloc(sizeof(float) * (size_t)T), *gv = malloc(sizeof(float) * (size_t)C), *bv = malloc(sizeof(float) * (size_t)C);
-    float *o[2] = {malloc(sizeof(float) * (size_t)(T + 2 * C)), malloc(sizeof(float) * (size_t)(T + 2 * C))};
+    float *o[3];
+    for (int k = 0; k < 3; k++) o[k] = malloc(sizeof(float) * (size_t)(T + 2 * C));
     for (int64_t i = 0; i < T; i++) xs[i] = (float)((i * 7) % 13) * 0.3f - 1.1f + (float)(i % 5) * 2.f, ws[i] = (float)((i * 5) % 11) * 0.1f - 0.4f;
     for (int64_t c = 0; c < C; c++) gv[c] = 0.5f + 0.1f * (float)c, bv[c] = 0.2f * (float)c - 0.3f;
     nwc_set_backend(bk);
-    int hit = 0;
-    for (int on = 0; on < 2; on++) {
+    int hit = 0, bad = 0;
+    for (int on = 0; on < 3; on++) {
         nwc_norm_bwd_last = 0;
-        setenv("NWC_NORM_BWD", on ? "1" : "0", 1);
+        setenv("NWC_NORM_BWD", (const char *[]){"0", "1", "2"}[on], 1);
         const int64_t xsh[4] = {N, C, D, HW}, cs[1] = {C};
         nt G = nt_param("g", 1, cs), B = nt_param("b", 1, cs);
         nt_param_set(G, gv), nt_param_set(B, bv);
@@ -138,21 +139,24 @@ static int norm_bwd_case(int bk, int64_t N, int64_t C, int64_t D, int64_t HW, in
         nt y = nt_group_norm(X, groups, G, B, 1e-5);
         nt_grad(nt_sum_all(nt_mul(nt_square(y), W)), 3, (nt[]){X, G, B}, d);
         nt_out(d[0], o[on]), nt_out(d[1], o[on] + T), nt_out(d[2], o[on] + T + C);
-        if (on) hit = nwc_norm_bwd_last;
+        if (on) hit += nwc_norm_bwd_last;
         nt_step_end();
         nt_free_all();
         unsetenv("NWC_NORM_BWD");
     }
-    double e[3] = {0}, mx[3] = {0};   /* (x, g, b: each against its own largest) */
-    for (int64_t i = 0; i < T + 2 * C; i++) {
-        const int w = i < T ? 0 : i < T + C ? 1 : 2;
-        mx[w] = fmax(mx[w], fabs(o[0][i])), e[w] = fmax(e[w], fabs((double)o[1][i] - o[0][i]));
+    for (int k = 1; k < 3; k++) {
+        double e[3] = {0}, mx[3] = {0};   /* (x, g, b: each against its own largest) */
+        for (int64_t i = 0; i < T + 2 * C; i++) {
+            const int w = i < T ? 0 : i < T + C ? 1 : 2;
+            mx[w] = fmax(mx[w], fabs(o[0][i])), e[w] = fmax(e[w], fabs((double)o[k][i] - o[0][i]));
+        }
+        const double r = fmax(e[0] / mx[0], fmax(e[1] / mx[1], e[2] / mx[2]));
+        printf("  %s %lldx%lldx%lldx%lld groups %d: closed form (NWC_NORM_BWD=%d) against autodiff %.1e (x %.1e, g %.1e, b %.1e)\n",
+               bk == BK_REF ? "ref" : bk == BK_CPU ? "cpu" : "gpu", (long long)N, (long long)C, (long long)D, (long long)HW, groups, k, r, e[0] / mx[0], e[1] / mx[1], e[2] / mx[2]);
+        bad |= ck("closed-form norm gradient", r <= tol && hit == 2);
     }
-    const double r = fmax(e[0] / mx[0], fmax(e[1] / mx[1], e[2] / mx[2]));
-    printf("  %s %lldx%lldx%lldx%lld groups %d: closed form (%d) against autodiff %.1e (x %.1e, g %.1e, b %.1e)\n", bk == BK_REF ? "ref" : bk == BK_CPU ? "cpu" : "gpu",
-           (long long)N, (long long)C, (long long)D, (long long)HW, groups, hit, r, e[0] / mx[0], e[1] / mx[1], e[2] / mx[2]);
-    free(xs), free(ws), free(gv), free(bv), free(o[0]), free(o[1]);
-    return ck("closed-form norm gradient", r <= tol && hit == 1);
+    free(xs), free(ws), free(gv), free(bv), free(o[0]), free(o[1]), free(o[2]);
+    return bad;
 }
 static int test_norm_bwd(void)
 {
