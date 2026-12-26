@@ -2157,7 +2157,9 @@ static void find_vstats(lw *L, int nr, nt_node *const *roots)
             for (int j = 0; j < i; j++) {   /* (a sum reading the plain sum j of the same conv) */
                 if (L->vst_of[j] < 0 || cnt[L->vst_of[j]] >= 3) continue;
                 nt_node *y = L->g.list[L->vst_of[j]], *s1 = L->g.list[j];
-                if (o->shape[1] != y->shape[1] || !vs_ok(L, o, y, s1, 0)) continue;
+                /* (at y's own places, and reading it: a sum over 8 channels of something else altogether - a loss mask's 2^3 cells
+                   as channels, computed from inputs - passed vs_ok and was added up at the conv's voxels, a wrong loss) */
+                if (memcmp(o->shape, y->shape, 5 * sizeof *y->shape) || !after(L, o, y) || !vs_ok(L, o, y, s1, 0)) continue;
                 L->vst_of[i] = L->vst_of[j], cnt[L->vst_of[j]] = 3;
                 break;
             }

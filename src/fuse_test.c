@@ -624,6 +624,45 @@ static int test_fuse_norm_deep(void)
 }
 NWC_TEST_F(fuse_norm_deep, NWC_T_PLAIN);
 
+/* a conv of 8 channels whose channel mean its epilogue adds up (lower.c find_vstats), beside a mask's means over 2^3 cells - a sum over
+   8 channels too, of nothing the conv computes: a kernel of its own. The loss and gradients with NWC_NO_VSTAT=1 */
+static int test_fuse_vstat_other(void)
+{
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    enum { D = 16, H = D / 2, W = 8 * 8 * 27 };
+    static float x[8 * D * D * D], g[2][W], l[2], m[2][H * H * H];
+    static uint8_t u[D * D * D];
+    for (int i = 0; i < 8 * D * D * D; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    for (int i = 0; i < D * D * D; i++) u[i] = (uint8_t)(i % 7 != 3 && i % 5 != 1);
+    setenv("NWC_ACT", "bf16", 1), setenv("NWC_GEMM", "bf16", 1);
+    for (int f = 0; f < 2; f++) {
+        if (f) setenv("NWC_NO_VSTAT", "1", 1);
+        nwc_jit_reset();
+        nt P = nt_param("p", 5, (int64_t[]){8, 8, 3, 3, 3}), G;
+        nt_init_he(P, 8 * 27, 40);
+        nt_step_begin();
+        nt y = nt_conv(nt_input(NT_F32, 5, (int64_t[]){1, 8, D, D, D}, x), P, nullptr, (int[]){1, 1, 1}, nullptr, 1), p = nt_mean(nt_sigmoid(y), 2u, 1);
+        nt k = nt_cast(nt_gt(nt_input(NT_U8, 5, (int64_t[]){1, 1, D, D, D}, u), nt_const(0)), NT_F32);
+        nt c = nt_mean(nt_pixel_unshuffle(k, (int[]){2, 2, 2}), 2u, 1), q = nt_mean(nt_pixel_unshuffle(p, (int[]){2, 2, 2}), 2u, 1);
+        nt v = nt_mean_all(nt_mul(c, nt_square(q)));
+        nt_grad(v, 1, &P, &G), nt_out(v, &l[f]), nt_out(G, g[f]), nt_out(c, m[f]);
+        nt_step_end(), nt_free_all();
+    }
+    unsetenv("NWC_NO_VSTAT"), unsetenv("NWC_ACT"), unsetenv("NWC_GEMM"), nwc_jit_reset();
+    double e = 0, mx = 0, w = 0;
+    for (int i = 0; i < W; i++) mx = fmax(mx, fabs(g[1][i])), e = fmax(e, fabs(g[0][i] - g[1][i]));
+    for (int z = 0, j = 0; z < H; z++)
+        for (int yy = 0; yy < H; yy++)
+            for (int xx = 0; xx < H; xx++, j++) {
+                double s = 0;
+                for (int b = 0; b < 8; b++) s += u[((2 * z + (b >> 2)) * D + 2 * yy + (b >> 1 & 1)) * D + 2 * xx + (b & 1)] / 8.;
+                w = fmax(w, fabs(s - m[0][j]));
+            }
+    printf("  loss %.7f / %.7f, gradient max rel diff %.1e, the mask's means off by %.1e\n", l[0], l[1], e / mx, w);
+    return !(fabs(l[0] - l[1]) <= 1e-5 * fabs(l[1])) || !(e <= 1e-3 * mx) || !(mx > 0) || !(w < 1e-6);
+}
+NWC_TEST_F(fuse_vstat_other, NWC_T_PLAIN);
+
 /* a channel LayerNorm after a direct conv (megadv's stem: LayerNormNd, its bias, ReLU): its per-voxel mean and variance summed
    in the conv's epilogue (lower.c find_vstats), not by two kernels reading the conv's output again; the same loss and gradients
    as without (NWC_NO_VSTAT=1), at 32 / 48 (channels padded to the block) / 64 channels, an odd tile edge, a batch of 2 */
