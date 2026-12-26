@@ -1473,3 +1473,54 @@ static int test_sched_share(void)
     return bad || e;
 }
 NWC_TEST_F(sched_share, NWC_T_QUICK);
+
+/* kernels of parameters alone kept between runs (jit.c konst_find: a conv's packed weights): an inference step run again computes
+   them once; a parameter set anew, assigned by a step, or another one under the same program, again - each run's output that of
+   NWC_KONST=0 */
+extern int nwc_konst_runs;
+static void konst_step(nt *w, int upd, float *o)
+{
+    enum { C = 32, D = 8 };
+    static float x[C * D * D * D];
+    for (int i = 0; i < C * D * D * D; i++) x[i] = (float)sin(i * 0.37);
+    nt_step_begin();
+    if (upd) nt_assign(w[0], nt_muls(w[0], 1.5));
+    else nt_out(nt_conv(nt_conv(nt_input(NT_F32, 5, (int64_t[]){1, C, D, D, D}, x), w[0], nullptr, (int[]){1, 1, 1}, nullptr, 1), w[1], nullptr, (int[]){1, 1, 1}, nullptr, 1), o);
+    nt_step_end();
+}
+static int test_jit_konst(void)
+{
+    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    enum { C = 32, D = 8, NO = C * D * D * D, NW = C * C * 27, RUNS = 7 };
+    static float o[2][RUNS][NO], v[NW];
+    static const int want[RUNS] = {1, 0, 0, 1, 1, 1, 1};   /* (their computations in each run) */
+    int bad = 0, seen = 0;
+    nwc_set_backend(BK_GPU);
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_DCONV_ANY", "1", 1), setenv("NWC_SEARCH", "0", 1);
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass) setenv("NWC_KONST", "0", 1);
+        nwc_jit_reset();
+        nt w[4];
+        for (int i = 0; i < 4; i++) {
+            const char nm[3] = {'w', (char)('0' + i), 0};
+            w[i] = nt_param(nm, 5, (int64_t[]){C, C, 3, 3, 3}), nt_init_he(w[i], C * 27, 3 + (uint64_t)i);
+        }
+        for (int r = 0; r < RUNS; r++) {
+            if (r == 3) {   /* new values */
+                for (int i = 0; i < NW; i++) v[i] = (float)cos(i * 0.77) * 0.03f;
+                nt_param_set(w[1], v);
+            }
+            if (r == 4) konst_step(w, 1, nullptr);      /* a step assigns one */
+            const int n0 = nwc_konst_runs;
+            konst_step(r == 5 ? w + 2 : w, 0, o[pass][r]);   /* (5: another net's parameters; 6: back) */
+            if (!pass) bad |= nwc_konst_runs - n0 != want[r], seen += nwc_konst_runs - n0;
+        }
+        nt_free_all();
+    }
+    unsetenv("NWC_KONST"), unsetenv("NWC_GEMM"), unsetenv("NWC_DCONV_ANY"), unsetenv("NWC_SEARCH");
+    nwc_jit_reset(), nwc_set_backend(BK_CPU);
+    const int eq = !memcmp(o[0], o[1], sizeof o[0]), ch = memcmp(o[0][2], o[0][3], sizeof o[0][0]) && memcmp(o[0][3], o[0][4], sizeof o[0][0]) && memcmp(o[0][4], o[0][5], sizeof o[0][0]);
+    printf("  the weights packed %d times in %d runs%s; outputs %s NWC_KONST=0's, %s\n", seen, RUNS, bad ? " (not when they changed)" : "", eq ? "equal to" : "NOT", ch ? "each change seen" : "a change NOT seen");
+    return bad || !eq || !ch;
+}
+NWC_TEST_F(jit_konst, NWC_T_PLAIN);   /* (it sets NWC_GEMM itself) */

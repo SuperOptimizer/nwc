@@ -253,6 +253,38 @@ profile's, a block: hecate -.0066 +- .0035 (a small loss is likely on this scrol
 
 dino3d@guided-78k (scrollprize/ink_3d_dino_guided, lib/ink_dino3d.c; tested in lib/ink_dino3d_test.c) needs 128 layers at 2.4 um, more than the 109 published.
 
+### reader-v5
+
+`inksdk run reader5@v5 --ckpt reader-v5.pt --vol F D H W` runs Reader V5 by Domenico Russo (https://github.com/DomRusso2/reader-v5, code MIT,
+weights CC BY-NC 4.0: fetched from there, not in this repository) on a surface volume at 8 to 9.6 um: 21 layers, tiles of 384 px at
+stride 192, both layer orders (`--dir auto`: the order its autofocus nets prefer; `--offsets`: their focus offsets). 64.4 M
+parameters, 680 GMAC a tile: a volumetric reader on the plain and the focused layers (one batch of 2, 571 GMAC), a planar one (77)
+and two autofocus nets (29 together). lib/ink_reader5.c; `nwc test ink_reader5` checks a shrunk net against the author's code.
+Not ported: his repeated passes and tilted views (`--passes`, `--view`).
+
+Its number formats, `--prec` (`ink_formats`). All three keep large buffers in bf16 and run Winograd's products in f16; weights are
+e4m3 under fp8 layers and where the rules put them:
+
+- `mixed`, the default: fp8 in the planar encoder's stages 2, 4 and 5 and the volumetric encoder's last stage.
+- `16bit`: no fp8 activations.
+- `fast`: fp8 also in the volumetric encoder's stages 2 and 3, its down-sampling convs and decoder, and the rest of the planar encoder
+  and decoder. Never the autofocus nets: in fp8 their offset moved and one pixel changed by .052.
+
+On one RTX 5060 Ti at 2355 MHz (2026-12-24, mcc 94659a5), a 21 x 1300 x 1700 stack, 48 tiles an order, both orders, batch 1, the
+fastest of 5 runs. Differences are from PyTorch's f32 maps, over the whole map, the worse order:
+
+| | ms a tile, untuned | tuned | correlation | mean difference | largest | IoU of ink > .5 |
+|---|---|---|---|---|---|---|
+| PyTorch, bf16 autocast (batch 6) | 151.6 | | .999970 | 5.4e-4 | .0046 | .9919 |
+| `16bit` | 63.4 | 62.7 | .999990 | 3.3e-4 | .0043 | .9932 |
+| `mixed` | 61.0 | 60.3 | .999988 | 3.9e-4 | .0049 | .9925 |
+| `fast` | 55.6 | 53.6 | .99970 | 1.8e-3 | .0248 | .9645 |
+| fp8 everywhere (rejected; the worse of the map's two ends) | 61.8 | | .9969 | 6.0e-3 | .048 | .850 |
+
+The layers were chosen on the tiles left of column 700; right of column 960, no tile in common, the differences are the same size.
+What a difference of that size does to reading a text was not measured. The floor of the kernels (arithmetic at the measured rates,
+or memory at 448 GB/s, the larger of the two for each) sums to 28.7 ms in `mixed` and 26.1 in `fast`.
+
 ### Studio: mixed or 16-bit
 
 `inksdk run studio@softloss-20261023` runs in a mix of formats on the GPU: the activations are 8-bit (fp8) everywhere but in the

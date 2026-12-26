@@ -283,6 +283,13 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_MCC` | path of the `mcc` the JIT runs (default `~/.local/mcc/mcc`) |
 | `NWC_CACHE` | compile / tune / schedule cache directory; when set, mcuda's cache of the kernels' machine code (own SASS or ptxas) is `<cache>/mcudahw` unless `MCUDA_CACHE` says otherwise, so one shared directory serves both |
 | `NWC_CUDA_ARCH` | mcc flag for the target, e.g. `--cuda-arch=890`; default the device's (`--cuda-arch=1200a` on an RTX 50xx) |
+| `NWC_CL_GN` | `0`: a group norm's view of a conv's output (32 or more channels) keeps it row-major; default: channels-last through it (inference graphs) |
+| `NWC_CL_STATS` | `0`: statistics summed in a conv's epilogue count as readers of its buffer (row-major then) |
+| `NWC_GNFUSE_W8` | `0`: a conv with e4m3 weights and a 16-bit input leaves the group norm's statistics to kernels of their own |
+| `NWC_KONST` | `0`: kernels that read parameters alone run at every step; default: once a version of the parameters (inference) |
+| `NWC_WINO48` | `0`: no 48-channel Winograd blocks |
+| `NWC_WINO_F16` | `1`: Winograd's products and their sums in f16: faster and closer to f32 than bf16's, for nets whose values stay well inside f16's range |
+| `NWC_WINO_OUT` | `0`: Winograd convs write f32 outputs only (no bf16 stores, no epilogue map) |
 | `NWC_CL_MAPS` | `0`: buffers elementwise maps read stay row-major; default (`1`): in inference graphs channels-last when convs and maps read them, a map computed again in its readers only when all of those take channels-last; `2`: training graphs too (ufsm_tiny train 73.1 -> 81.4 ms, papyrus 624 -> 614) |
 | `NWC_KEEP_SOURCE=1` | keep the generated C / .cu in the cache |
 | `NWC_NO_LIFT=1` | GPU maps and reductions keep their sizes as literals (default: arguments, one kernel per op pattern; docs/internals.md) |

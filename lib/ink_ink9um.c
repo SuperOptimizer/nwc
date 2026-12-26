@@ -224,38 +224,48 @@ static nt transp(nt x, const char *pre, int64_t co, int s)   /* ConvTranspose2d(
     nt y = s == 1 ? nt_conv(x, w2, nullptr, nullptr, nullptr, 1) : nt_pixel_shuffle(nt_conv(x, w2, nullptr, nullptr, nullptr, 1), (int[]){s, s});
     return nt_add(y, ink_chanv(ink_P1(co, 0, "%s.bias", pre), 4));
 }
-static nt forward(ink_model *m, nt x)
+/* the net's logits [B][1][T][T] of x [B][1][depth][T][T], its parameters under the prefix pre (reader v5's planar reader is this net: lib/ink_reader5.c) */
+nt ink_stem2d(nt x, const char *pre, int S, int ns, const int *feat, const int *blocks, const int *stride, const int *dconv)
 {
-    const cfg9 *c = m->cfg;
-    const int64_t B = nt_dim(x, 0), T = nt_dim(x, -1), S = c->stem;
+    char nm[160], n2[160];
     /* LocalDepthFusionStem */
-    nt f = lrelu(inorm(ink_conv(x, "depth_fusion.features.0", S, (int[]){3, 3, 3}, nullptr, (int[]){1, 1, 1}, 0), "depth_fusion.features.1"));
-    f = lrelu(inorm(ink_conv(f, "depth_fusion.features.3", S, (int[]){3, 3, 3}, nullptr, (int[]){1, 1, 1}, 0), "depth_fusion.features.4"));
-    nt w = nt_softmax(ink_conv(f, "depth_fusion.attention_logits", 1, (int[]){1, 1, 1}, nullptr, nullptr, 1), 2);
+    snprintf(nm, sizeof nm, "%sdepth_fusion.features.0", pre), snprintf(n2, sizeof n2, "%sdepth_fusion.features.1", pre);
+    nt f = lrelu(inorm(ink_conv(x, nm, S, (int[]){3, 3, 3}, nullptr, (int[]){1, 1, 1}, 0), n2));
+    snprintf(nm, sizeof nm, "%sdepth_fusion.features.3", pre), snprintf(n2, sizeof n2, "%sdepth_fusion.features.4", pre);
+    f = lrelu(inorm(ink_conv(f, nm, S, (int[]){3, 3, 3}, nullptr, (int[]){1, 1, 1}, 0), n2));
+    snprintf(nm, sizeof nm, "%sdepth_fusion.attention_logits", pre);
+    nt w = nt_softmax(ink_conv(f, nm, 1, (int[]){1, 1, 1}, nullptr, nullptr, 1), 2);
     nt y = ink_cat2(nt_sum(nt_mul(f, w), 1u << 2, 0), nt_amax(f, 1u << 2, 0), 1);
     /* the 2D U-Net */
-    char nm[160];
-    y = cnl(y, "network.shared_encoder.stem.convs.0", c->feat[0], 3, 1, 1, 1);
+    snprintf(nm, sizeof nm, "%snetwork.shared_encoder.stem.convs.0", pre);
+    y = cnl(y, nm, feat[0], 3, 1, 1, 1);
     nt sk[MAXS];
-    for (int s = 0; s < c->ns; s++) {
-        for (int b = 0; b < c->blocks[s]; b++) {
-            snprintf(nm, sizeof nm, "network.shared_encoder.stages.%d.blocks.%d", s, b);
-            y = basic_block(y, nm, c->feat[s], b ? 1 : c->stride[s]);
+    for (int s = 0; s < ns; s++) {
+        for (int b = 0; b < blocks[s]; b++) {
+            snprintf(nm, sizeof nm, "%snetwork.shared_encoder.stages.%d.blocks.%d", pre, s, b);
+            y = basic_block(y, nm, feat[s], b ? 1 : stride[s]);
         }
         sk[s] = y;
     }
-    nt lr = sk[c->ns - 1];
-    for (int s = 0; s < c->ns - 1; s++) {
-        const int lo = c->ns - 1 - s;   /* the level below */
-        snprintf(nm, sizeof nm, "network.shared_decoder.transpconvs.%d", s);
-        nt u = ink_cat2(transp(lr, nm, c->feat[lo - 1], c->stride[lo]), sk[lo - 1], 1);
-        for (int k = 0; k < c->dconv[s]; k++) {
-            snprintf(nm, sizeof nm, "network.shared_decoder.stages.%d.convs.%d", s, k);
-            u = cnl(u, nm, c->feat[lo - 1], 3, 1, 1, 1);
+    nt lr = sk[ns - 1];
+    for (int s = 0; s < ns - 1; s++) {
+        const int lo = ns - 1 - s;   /* the level below */
+        snprintf(nm, sizeof nm, "%snetwork.shared_decoder.transpconvs.%d", pre, s);
+        nt u = ink_cat2(transp(lr, nm, feat[lo - 1], stride[lo]), sk[lo - 1], 1);
+        for (int k = 0; k < dconv[s]; k++) {
+            snprintf(nm, sizeof nm, "%snetwork.shared_decoder.stages.%d.convs.%d", pre, s, k);
+            u = cnl(u, nm, feat[lo - 1], 3, 1, 1, 1);
         }
         lr = u;
     }
-    nt z = ink_conv(lr, "network.task_heads.ink", 1, (int[]){1, 1}, nullptr, nullptr, 1);
+    snprintf(nm, sizeof nm, "%snetwork.task_heads.ink", pre);
+    return ink_conv(lr, nm, 1, (int[]){1, 1}, nullptr, nullptr, 1);
+}
+static nt forward(ink_model *m, nt x)
+{
+    const cfg9 *c = m->cfg;
+    const int64_t B = nt_dim(x, 0), T = nt_dim(x, -1);
+    nt z = ink_stem2d(x, "", c->stem, c->ns, c->feat, c->blocks, c->stride, c->dconv);
     if (c->logits) return z;   /* training: [B][1][T][T] logits */
     nt p = nt_sigmoid(z);
     if (nt_dim(p, 2) != T) p = nt_upsample_linear(p, (int64_t[]){T, T}, 0);   /* logits_to_probabilities */
@@ -295,10 +305,9 @@ static double pct(const int64_t *h, int64_t n, double q)   /* np.percentile(line
     const double d = b - a;
     return g >= 0.5 ? b - d * (1 - g) : a + d * g;
 }
-static void robust(const uint8_t *u, int64_t n, float *out)
+/* lo, hi: the 1st and 99th percentile of the n values of histogram h; the median and the MAD of the values clipped to them */
+void ink_robust_stats(const int64_t *h, int64_t n, float *plo, float *phi, float *pmed, float *pmad)
 {
-    int64_t h[256] = {0};
-    for (int64_t i = 0; i < n; i++) h[u[i]]++;
     const float lo = (float)pct(h, n, 1.0), hi = (float)pct(h, n, 99.0);
     /* the clipped values as atoms */
     atom a[258];
@@ -320,6 +329,14 @@ static void robust(const uint8_t *u, int64_t n, float *out)
     for (int i = 0; i < ns; i++) d[i] = (atom){fabsf(s[i].v - med), s[i].n};
     qsort(d, (size_t)ns, sizeof *d, cmpatom);
     const float mad = n % 2 ? kth(d, ns, n / 2) : (float)(((double)kth(d, ns, n / 2 - 1) + (double)kth(d, ns, n / 2)) / 2);
+    *plo = lo, *phi = hi, *pmed = med, *pmad = mad;
+}
+static void robust(const uint8_t *u, int64_t n, float *out)
+{
+    int64_t h[256] = {0};
+    for (int64_t i = 0; i < n; i++) h[u[i]]++;
+    float lo, hi, med, mad;
+    ink_robust_stats(h, n, &lo, &hi, &med, &mad);
     double sm = 1.4826 * (double)mad;
     if (!isfinite(sm) || sm < 1e-6) {   /* the fallbacks: the pre-clip std, half the percentile span, else 1 */
         double m1 = 0, m2 = 0;

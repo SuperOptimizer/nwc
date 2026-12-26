@@ -1594,22 +1594,36 @@ static uint64_t index_sig(const site *S, int n)
    activations and weights to e2m1). NWC_PREC_SITES=<file>: the sites, a line each (index, kind, format, voxels, net op, key=
    name) - a per-site search's input */
 static int set_graphs;   /* (graphs site_set has read a set for: the first is strict) */
+/* (the set's next line: a file's, or, for nt_prec_file("=..."), of the text after the '=', whose lines end at ';' or '\n') */
+static int set_line(FILE *f, const char **t, char **line, size_t *cap)
+{
+    if (f) return getline(line, cap, f) > 0;
+    if (!*t || !**t) return 0;
+    const size_t n = strcspn(*t, ";\n");
+    if (*cap < n + 2) *line = realloc(*line, *cap = n + 2);
+    while (**t == ' ') ++*t;
+    const size_t m = strcspn(*t, ";\n");
+    memcpy(*line, *t, m), (*line)[m] = '\n', (*line)[m + 1] = 0;
+    *t += m + ((*t)[m] != 0);
+    return 1;
+}
 static char *site_set(int nr, nt_node *const *roots, const int *kinds, const site *S, int ns, const char *as)
 {
     const char *fs = set_over ? set_over : getenv("NWC_PREC_SET"), *fd = getenv("NWC_PREC_SITES");
     if (!(fs && *fs) && !(fd && *fd)) return nullptr;
     char *o = dupas(as), *head = malloc((size_t)ns + 1), op[256];
     mark_heads(nr, roots, kinds, S, ns, head);
-    FILE *f = fs && *fs ? fopen(fs, "r") : nullptr;
-    if (fs && *fs && !f) nwc_fail("NWC_PREC_SET: cannot read %s", fs);
+    const char *tx = fs && *fs == '=' ? fs + 1 : nullptr;
+    FILE *f = fs && *fs && !tx ? fopen(fs, "r") : nullptr;
+    if (fs && *fs && !f && !tx) nwc_fail("NWC_PREC_SET: cannot read %s", fs);
     char *line = nullptr, pat[300], fm[8];
     size_t cap = 0;
     int nset = 0, idx_ok = -1, nskip = 0;   /* (idx_ok: -1 no "index" line, 0 not this graph's, 1 this graph's) */
-    char **nm = f ? site_names(S, ns) : nullptr;
-    const int strict = f && set_graphs++ == 0;
+    char **nm = f || tx ? site_names(S, ns) : nullptr;
+    const int strict = (f || tx) && set_graphs++ == 0;
     int gtrain = 0;   /* (a "train:" / "infer:" line: that mode's graphs alone) */
     for (int r = 0; r < nr; r++) gtrain |= kinds[r] == 1;
-    while (f && getline(&line, &cap, f) > 0) {
+    while (set_line(f, &tx, &line, &cap)) {
         if (line[0] == '\n' || (line[0] == '#' && line[1] != '#' && !(line[1] >= '0' && line[1] <= '9'))) continue;
         int in;
         unsigned long long ih;
@@ -1654,7 +1668,7 @@ static char *site_set(int nr, nt_node *const *roots, const int *kinds, const sit
     }
     if (f) fclose(f);
     free(line);
-    if (fs && *fs) fprintf(stderr, "nwc prec: NWC_PREC_SET %s: %d site formats set%s%.0d%s\n", fs, nset, nskip ? ", lines naming no site here: " : "", nskip, "");
+    if (fs && *fs) fprintf(stderr, "nwc prec: NWC_PREC_SET %s: %d site formats set%s%.0d%s\n", *fs == '=' ? "(the program's)" : fs, nset, nskip ? ", lines naming no site here: " : "", nskip, "");
     static int dumped;   /* (every graph of the run, each under its header: a run of several graphs, winding --discover's encoder and decoder) */
     FILE *d = fd && *fd ? fopen(fd, dumped++ ? "a" : "w") : nullptr;
     if (d) {

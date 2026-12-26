@@ -474,6 +474,7 @@ size_t nwc_param_bytes(const nt_node *p) { return pbytes(p); }
 int nwc_param_sdt(const nt_node *p) { return p->op == OP_PARAM && p->pbf ? ST_BF16 : (int)p->dt; }
 
 static void retire(void);
+static uint64_t nwc_pver = 1;   /* (parameters' device copies changed so many times: an upload, a step's assignments; jprog kver) */
 static float *host_copy(nt_node *p)
 {
     const int64_t n = nwc_numel(p);
@@ -507,7 +508,7 @@ static void *dev_copy(nt_node *p)
     if (!(p->fresh & NWC_F_D)) {
         retire();
         ck(cudaMemcpy(p->dbuf, host_copy(p), pbytes(p), cudaMemcpyHostToDevice), "parameter upload");
-        p->fresh |= NWC_F_D;
+        p->fresh |= NWC_F_D, nwc_pver++;
     }
     return p->dbuf;
 }
@@ -3516,6 +3517,10 @@ static void enqueue_kernels(jprog *p, void **B)
     }
     for (int i = 0; i < p->nk; i++) {
         if (p->novq) ov_wait(p, i);
+        if (p->kon && p->kon[i] && B[p->k[i].out] == (char *)p->kbuf + p->koff[p->k[i].out]) {   /* (konst_run; not bind_dev's timed runs) */
+            if (profg) ck(cudaEventRecord(pgev[i + 1], gstream), "event");
+            continue;
+        }
         if (nancheck() && i) {   /* (a strided conv's data gradient: its phases write one output, checked after the last) */
             const kern *k = &p->k[i - 1];
             const int wo = k->wpart && k->kind == K_CONV ? k->wpart - 1 : k->out;   /* (a conv with partials writes them, not its out: lower.c conv_partials) */
@@ -3738,6 +3743,82 @@ static void preload(jprog *p)
     }
     free(nm);
 }
+/* ---- kernels of parameters alone ----
+   A program that assigns nothing (inference) computes some buffers from its parameters only: the direct convs' packed weights, a
+   table of a parameter and constants. The same every run, they are kept in memory of their own (kbuf) and computed when a
+   parameter's device copy has changed since (nwc_pver) or another one is bound. reader5 at 384^2 on the RTX 5060 Ti: 129 of
+   its 1190 kernels, 103 MB. The buffers' places in the arena stay: the timed runs (bind_dev) compute them there each time. Not when
+   the memory is budgeted (NWC_VRAM) or they take over a 16th of the device's. NWC_KONST=0: off */
+int nwc_konst_runs;   /* (times they were computed: jit_test.c) */
+static void konst_find(jprog *p)
+{
+    p->konst = 1;
+    const char *e = getenv("NWC_KONST");
+    if ((e && !strcmp(e, "0")) || p->backend != BK_GPU || p->nrep >= 1 || p->nxf || nwc_freeze_on || nancheck() || getenv("NWC_VRAM") || getenv("NWC_NANWATCH") || getenv("NWC_POISON")) return;   /* (NWC_POISON: NaN into every temporary before its first writer, a step) */
+    int *nw = calloc((size_t)p->nslot + 1, sizeof *nw), sl[256], any = 0;
+    for (int r = 0; r < p->nroot; r++) {
+        if (p->root[r].kind == 1) {
+            free(nw);
+            return;
+        }
+        nw[p->root[r].slot] = 2;   /* (an output: not kept) */
+    }
+    char *kon = calloc((size_t)p->nk + 1, 1);
+    int64_t *off = malloc(sizeof *off * ((size_t)p->nslot + 1));
+    for (int s = 0; s < p->nslot; s++) off[s] = -1;
+    for (int i = 0; i < p->nk; i++) {
+        const kern *k = &p->k[i];
+        nw[k->out]++;
+        for (int j = 0; j < k->nxo; j++) nw[k->xo[j]] = 2;
+        for (int j = 0; j < k->nst; j++) nw[k->sts[j]] = 2;
+        if (k->shs1) nw[k->shs1 - 1] = 2;
+        if (k->part) nw[k->part - 1] = 2;
+        if (k->wpart) nw[k->wpart - 1] = 2;
+        if (k->q2) nw[k->q2 - 1] = 2;
+        for (int j = 0; k->hm > 1 && j < nwc_kslots(p, k, sl); j++) nw[sl[j]] = 2;
+    }
+    size_t at = 0;
+    for (int i = 0; i < p->nk; i++) {
+        const kern *k = &p->k[i];
+        if (k->hm > 1 || k->nxo || k->nst || k->part || k->wpart || k->q2 || k->shs1 || k->ar || k->qseed || k->sqseed || p->slot[k->out].kind != SB_TEMP || nw[k->out] != 1)
+            continue;
+        const int n = nwc_kslots(p, k, sl);
+        int ok = n > 1;
+        for (int j = 0; j < n && ok; j++)
+            ok = sl[j] == k->out || off[sl[j]] >= 0 || (p->slot[sl[j]].kind == SB_PARAM && !p->slot[sl[j]].wr);
+        for (int x = 0; x < k->p.n && ok; x++) ok = k->p.x[x].k != X_RAND && !(k->p.x[x].k == X_LOAD && k->p.x[x].a == k->out && k->kind == K_MAP);
+        if (!ok) continue;
+        kon[i] = 1, any = 1, off[k->out] = (int64_t)at, at += (nwc_slot_bytes(&p->slot[k->out]) + 255) & ~(size_t)255;
+    }
+    free(nw);
+    size_t fr = 0, tot = 0;
+    if (any && !cudaMemGetInfo(&fr, &tot) && at <= tot / 16 && at + (tot >> 5) <= fr && !cudaMalloc(&p->kbuf, at)) {
+        p->kon = kon, p->koff = off, p->kbytes = at, p->kpar = calloc((size_t)p->nslot + 1, sizeof *p->kpar);
+        if (getenv("NWC_KONST_LOG")) {
+            int n = 0;
+            for (int i = 0; i < p->nk; i++) n += kon[i];
+            fprintf(stderr, "nwc konst: %d of %d kernels, %.1f MB\n", n, p->nk, at / 1e6);
+        }
+        return;
+    }
+    if (any) cudaGetLastError(), p->kbuf = nullptr;
+    free(kon), free(off);
+}
+static void konst_run(jprog *p, void **B)   /* (before the step's kernels, never in its captured graph) */
+{
+    if (!p->kon) return;
+    int same = p->kver == nwc_pver;
+    for (int s = 0; s < p->nslot; s++)
+        if (p->slot[s].kind == SB_PARAM && p->kpar[s] != B[s]) p->kpar[s] = B[s], same = 0;
+    if (same) return;
+    if (!p->plan) plan_gpu(p);
+    for (int i = 0; i < p->nk; i++)
+        if (p->kon[i]) {
+            if (p->novq) ov_wait(p, i);
+            nwc_gpu_launch(p, i, B, gstream);
+        }
+    p->kver = nwc_pver, nwc_konst_runs++;
+}
 static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *targets, void *const *dstp, int async)
 {
     prof_init();
@@ -3745,6 +3826,7 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
     const int jfirst = !p->gruns;
     nwc_sr_set(p->srn++), nwc_sr_upload(gstream);   /* (before a capture: the graph keeps the word's address, not its value) */
     if (jfirst && !p->novq) preload(p);   /* (an overlapped build's: each part as it is made, ov_wait) */
+    konst_run(p, B);
     int reads = 0;
     for (int i = 0; i < p->nroot; i++) reads |= p->root[i].kind == 2;
     /* (a plan with host transfers, NWC_GRAPH_XFER=1: captured too - nvrm makes a captured copy a copy-engine node of the graph since microc e86f546
@@ -3853,6 +3935,8 @@ static void prog_drop(jprog *p)
                     if (!--sharena.users) nwc_gfreed(sharena.ptr, sharena.bytes), cudaFree(sharena.ptr), sharena.ptr = nullptr, sharena.bytes = 0;
                 } else if (p->arena) cudaFree(p->arena);
                 if (p->gexec) cudaGraphExecDestroy((cudaGraphExec_t)p->gexec);
+                if (p->kbuf) nwc_gfreed(p->kbuf, p->kbytes), cudaFree(p->kbuf);
+                free(p->kon), free(p->koff), free(p->kpar);
                 for (int r = 0; p->ostage && r < p->nroot; r++)
                     if (p->ostage[r]) {
                         const size_t ob = (size_t)p->slot[p->root[r].slot].numel * esize(p->slot[p->root[r].slot].dt);
@@ -4752,6 +4836,11 @@ static void inputs_prefetch(jprog *p, int nr, nt_node *const *roots)
 static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst)
 {
     const int bk = p->backend;
+    for (int i = 0; i < nr && bk == BK_GPU; i++)
+        if (p->root[i].kind == 1) {
+            nwc_pver++;   /* (its assignments change parameters: kernels of parameters alone, konst_find) */
+            break;
+        }
     if (bk == BK_GPU) inputs_prefetch(p, nr, roots), htp(8);   /* (before the step in flight is waited for) */
     if (bk == BK_GPU) retire_k(), htp(9);   /* (a step in flight's big outputs: after this one is launched, big_launch) */
     if (bk == BK_GPU && gdt.prev && gdt.e[3]) ck(cudaEventRecord(gdt.e[3], gstream), "event"), gdt.r = 1;   /* (NWC_HOSTTIME's gap split) */
@@ -4776,9 +4865,10 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
     void **B = calloc((size_t)p->nslot, sizeof *B);
     if (bk == BK_GPU && !gstream) ck(cudaStreamCreate(&gstream), "stream");
     int li = 0;
+    if (bk == BK_GPU && !p->konst) konst_find(p);
     for (int s = 0; s < p->nslot; s++) {
         jslot *q = &p->slot[s];
-        if (q->kind == SB_TEMP) { B[s] = (char *)p->arena + q->off; continue; }
+        if (q->kind == SB_TEMP) { B[s] = p->kon && p->koff[s] >= 0 ? (char *)p->kbuf + p->koff[s] : (char *)p->arena + q->off; continue; }
         if (li >= L.n) nwc_fail("jit: the graph has fewer leaves than its program");
         nt_node *t = L.v[li++];
         if (q->kind == SB_PARAM) B[s] = bk == BK_GPU ? dev_copy(t) : (void *)host_copy(t);

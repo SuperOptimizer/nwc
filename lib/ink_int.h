@@ -16,6 +16,8 @@ struct ink_model {
     void *train;         /* the training recipe's state (ink.c's ink_train_adamw) */
     ink_reg reg;         /* its parameters while another model is the current one */
     const char *prec;    /* its steps' NWC_PREC_SET (ink_model_prec) */
+    int s16;             /* its steps' nt_store16 (ink_formats) */
+    int outs;            /* maps a tile: 0, 1 the probabilities; 2: ink_forward gives [batch][2][tile][tile], the second the family's own (reader5's offset) */
 };
 
 typedef struct {
@@ -39,7 +41,7 @@ int64_t ink_train_steps(const ink_model *m);   /* ink_train_adamw steps so far (
 extern int ink_training;
 int ink_prepare_clip(const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, int64_t z0, int nd,
                      int T, float scale, float *out);
-extern const ink_ops ink_timesformer_ops, ink_v8in_ops, ink_ink9um_ops, ink_studio_ops, ink_canonical_ops, ink_hecate_ops, ink_gambiarra_ops, ink_dino3d_ops;
+extern const ink_ops ink_timesformer_ops, ink_v8in_ops, ink_ink9um_ops, ink_studio_ops, ink_canonical_ops, ink_hecate_ops, ink_gambiarra_ops, ink_dino3d_ops, ink_reader5_ops;
 /* Studio's soft-loss training loss on a batch x [B][1][16][128][128], labels [B][128][128] (0 unknown, 1 papyrus, 2 ink) */
 nt ink_studio_loss(ink_model *, nt x, nt labels, double smooth, int dropout, uint64_t seed);
 
@@ -47,6 +49,7 @@ nt ink_studio_loss(ink_model *, nt x, nt labels, double smooth, int dropout, uin
    constant -init. state: not trainable (running statistics, buffers). */
 nt ink_P(int rank, const int64_t *sh, double init, int state, const char *fmt, ...);
 nt ink_P1(int64_t n, double init, const char *fmt, ...);
+void ink_use(ink_model *);   /* the model whose parameters and formats the steps built from here on take (ink_forward's does it) */
 nt ink_find(const char *name);   /* a registered tensor, or null */
 void ink_reg_reset(void);
 int64_t ink_reg_count(void);
@@ -65,7 +68,12 @@ nt ink_sl(nt x, int axis, int64_t lo, int64_t hi);
 nt ink_cat2(nt a, nt b, int axis);
 nt ink_rs(nt x, int rank, ...);                                                /* reshape, dims as int64_t varargs */
 
+/* the ink_9um lane's net (lib/ink_ink9um.c): logits [B][1][T][T] of x [B][1][depth][T][T], ns stages, parameters under pre */
+nt ink_stem2d(nt x, const char *pre, int stem, int ns, const int *feat, const int *blocks, const int *stride, const int *dconv);
+
 /* host helpers of the SDK pipelines */
+/* of the n values of a 256-bin histogram: the 1st / 99th percentile, the median and the MAD of the values clipped to them */
+void ink_robust_stats(const int64_t *h, int64_t n, float *lo, float *hi, float *med, float *mad);
 /* tiles 0 .. n - 1 through the net, the host's work beside it: prep(arg, i, x) writes tile i's input [depth][tile][tile] (on
    several threads at once), blend(arg, i, y) takes its map [tile][tile] (one tile at a time, in the order of i, so the sums are
    the one-thread loop's to the bit). The steps are launched one behind the other (nt_step_end_async). INK_SYNC=1: one at a time */

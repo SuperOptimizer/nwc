@@ -429,7 +429,7 @@ NWC_TEST_F(prec_dedup, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_PREC itself
 static int test_prec_set_mode(void)
 {
     if (nwc_backend() == BK_REF) return printf("  (a compiled backend's test)\n"), NWC_SKIP;
-    static float o[4][8 * 512];
+    static float o[5][8 * 512];
     const char *lines[4] = {nullptr, "train:* 8.8.8", "* 8.8.8", "infer:* 8.8.8"};
     char fs[600];
     snprintf(fs, sizeof fs, "%s/precmode-%d", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
@@ -443,13 +443,17 @@ static int test_prec_set_mode(void)
             unsetenv("NWC_PREC_SET");
         dedup_run(o[a]);
     }
-    unsetenv("NWC_PREC_SET"), unsetenv("NWC_PREC"), unlink(fs);
-    int same01 = 1, same23 = 1, diff02 = 0;
+    unsetenv("NWC_PREC_SET");
+    nt_prec_file("=train:* f.f.f; * 8.8.8");   /* (the lines themselves, no file) */
+    dedup_run(o[4]);
+    nt_prec_file(nullptr);
+    unsetenv("NWC_PREC"), unlink(fs);
+    int same01 = 1, same23 = 1, diff02 = 0, same24 = 1;
     for (int i = 0; i < 8 * 512; i++)
-        same01 &= o[0][i] == o[1][i], same23 &= o[2][i] == o[3][i], diff02 |= o[0][i] != o[2][i];
-    printf("  train: line on an inference graph %s, infer: line %s, the bare line changes it: %s\n", same01 ? "ignored" : "APPLIED",
-           same23 ? "applied" : "DIFFERS", diff02 ? "yes" : "no");
-    return !(same01 && same23 && diff02);
+        same01 &= o[0][i] == o[1][i], same23 &= o[2][i] == o[3][i], same24 &= o[2][i] == o[4][i], diff02 |= o[0][i] != o[2][i];
+    printf("  train: line on an inference graph %s, infer: line %s, the bare line changes it: %s, given as text: %s\n", same01 ? "ignored" : "APPLIED",
+           same23 ? "applied" : "DIFFERS", diff02 ? "yes" : "no", same24 ? "the same" : "DIFFERS");
+    return !(same01 && same23 && diff02 && same24);
 }
 NWC_TEST_F(prec_set_mode, NWC_T_QUICK | NWC_T_PLAIN);
 

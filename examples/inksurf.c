@@ -261,8 +261,9 @@ int main(int argc, char **argv)
                 else if (!strncmp(o, "prec=", 5)) prec = o + 5;
                 else die("no such setting", o);
             }
-            if ((q->p.tile != p->tile || q->p.stride != p->stride) && p->fam != INK_CANONICAL && p->fam != INK_HECATE && p->fam != INK_DINO3D)
-                die("windows other than its own only for canonical_2um, hecate and dino3d, not", s);
+            if ((q->p.tile != p->tile || q->p.stride != p->stride) && p->fam != INK_CANONICAL && p->fam != INK_HECATE && p->fam != INK_DINO3D &&
+                p->fam != INK_READER5)
+                die("windows other than its own only for canonical_2um, hecate, dino3d and reader5, not", s);
             if (p->fam == INK_STUDIO && !strcmp(p->id, "studio@softloss-20261023")) nt_prec_net("studio");   /* (inksdk's --prec mixed) */
             if (q->p.tile < 32 || q->p.stride < 1 || q->p.stride > q->p.tile || q->p.batch < 1) die("bad windows for", s);
             q->prec = prec;

@@ -452,6 +452,68 @@ static int test_conv_wino(void)
     return bad;
 }
 NWC_TEST(conv_wino);
+/* Winograd convs with what its epilogue writes besides f32 sums (conv_cu.c wino_out): bf16 outputs (NWC_STORE_BF16) and the map
+   after the conv (find_epis), row-major and channels-last, odd and even widths: an inference graph of residual blocks against
+   the reference */
+extern _Atomic int nwc_wino_outs;
+static void wout_run(float *o, int W, int res)
+{
+    enum { C = 64, D = 6, H = 10 };
+    static float x[2 * C * D * H * 16];
+    const int64_t n = 2ll * C * D * H * W;
+    for (int64_t i = 0; i < n; i++) x[i] = (float)sin((double)i * 0.37) + 0.3f * (float)cos((double)i * 0.011);
+    nt w[3], g[2], b[2];
+    for (int i = 0; i < 3; i++) {
+        const char nm[3] = {'v', (char)('0' + i), 0}, ng[3] = {'g', (char)('0' + i), 0}, nb[3] = {'b', (char)('0' + i), 0};
+        w[i] = nt_param(nm, 5, (int64_t[]){C, C, 3, 3, 3}), nt_init_he(w[i], C * 27, 3 + (uint64_t)i);
+        if (i < 2) g[i] = nt_param(ng, 1, (int64_t[]){C}), nt_init_uniform(g[i], 0.8, 1.2, 5 + (uint64_t)i), b[i] = nt_param(nb, 1, (int64_t[]){C}), nt_init_uniform(b[i], -0.1, 0.1, 7 + (uint64_t)i);
+    }
+    const int pad[3] = {1, 1, 1};
+    nt_step_begin();
+    nt y = nt_conv(nt_input(NT_F32, 5, (int64_t[]){2, C, D, H, W}, x), w[0], nullptr, pad, nullptr, 1);
+    for (int i = 0; i < 2; i++) {
+        nt z = nt_conv(nt_silu(nt_group_norm(y, 4, g[i], b[i], 1e-5)), w[i + 1], nullptr, pad, nullptr, 1);
+        y = res ? nt_add(z, y) : nt_silu(nt_muls(z, 0.9));
+    }
+    nt_out(y, o);
+    nt_step_end();
+    nt_free_all();
+}
+static int test_conv_wino_out(void)
+{
+    if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return unsetenv("NWC_DCONV_ANY"), printf("  no GPU (the emulator would take minutes)\n"), NWC_SKIP;
+    static float r[2 * 64 * 6 * 10 * 16], a[2 * 64 * 6 * 10 * 16];
+    static const char *const m[4][2] = {{nullptr, nullptr}, {"0.000001", nullptr}, {nullptr, "1"}, {"0.000001", "1"}};
+    int bad = 0;
+    setenv("NWC_SEARCH", "0", 1);
+    for (int c = 0; c < 4; c++) {
+        const int W = c & 1 ? 15 : 16;
+        const int64_t n = 2ll * 64 * 6 * 10 * W;
+        nwc_set_backend(BK_REF);
+        wout_run(r, W, c >> 1);
+        nwc_set_backend(BK_GPU);
+        setenv("NWC_GEMM", "bf16", 1);
+        for (int j = 0; j < 4; j++) {
+            if (m[j][0]) setenv("NWC_STORE_BF16", m[j][0], 1);
+            if (m[j][1]) setenv("NWC_EPI_ALL", m[j][1], 1);
+            nwc_jit_reset();
+            const int o0 = nwc_wino_outs;
+            wout_run(a, W, c >> 1);
+            double e = 0, mx = 0;
+            for (int64_t i = 0; i < n; i++) e = fmax(e, fabs(a[i] - r[i])), mx = fmax(mx, fabs(r[i]));
+            const int f = !(e / mx < 2e-2) || (j && nwc_wino_outs == o0);
+            printf("  width %d%s, store %s, epilogue maps %s: %d such kernels, max rel diff %.1e%s\n", W, c >> 1 ? ", residual" : "", m[j][0] ? "bf16" : "f32", m[j][1] ? "all" : "default",
+                   nwc_wino_outs - o0, e / mx, f ? " FAIL" : "");
+            bad |= f;
+            unsetenv("NWC_STORE_BF16"), unsetenv("NWC_EPI_ALL");
+        }
+        unsetenv("NWC_GEMM");
+    }
+    unsetenv("NWC_SEARCH"), unsetenv("NWC_DCONV_ANY");
+    nwc_jit_reset(), nwc_set_backend(BK_CPU);
+    return bad;
+}
+NWC_TEST_F(conv_wino_out, NWC_T_PLAIN);   /* (it sets NWC_GEMM / NWC_STORE_BF16 itself) */
 /* Winograd's accuracy against the direct conv's, both bf16, on random data (x uniform in [-1, 1], weights He-scaled): the
    relative RMS and max error of the forward conv and the data gradient against the f64 reference, per channel count.
    Winograd rounds V = B^T d B (sums of 8 inputs) and U = G g G^T to bf16 where the direct conv rounds d and g: a few
@@ -517,7 +579,12 @@ static int test_wino_accuracy(void)
     static const int c[][2] = {{16, 16}, {32, 32}, {64, 64}, {128, 64}, {256, 32}};
     int bad = 0;
     setenv("NWC_SEARCH", "0", 1);
-    for (size_t i = 0; i < sizeof c / sizeof *c; i++) bad |= acase(c[i][0], c[i][1], 12);
+    for (int h = 0; h < 2; h++) {   /* (then its products and sums in f16: conv_cu.c wino_hf) */
+        if (h) setenv("NWC_WINO_F16", "1", 1), printf("  f16:\n");
+        nwc_jit_reset();
+        for (size_t i = 0; i < sizeof c / sizeof *c; i++) bad |= acase(c[i][0], c[i][1], 12);
+    }
+    unsetenv("NWC_WINO_F16"), nwc_jit_reset();
     unsetenv("NWC_SEARCH"), unsetenv("NWC_DCONV_ANY");   /* (set by have_gpu) */
     return bad;
 }

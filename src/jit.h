@@ -118,6 +118,7 @@ typedef struct {
     int wxd;                          /* wgq (CONVW prep and its CONV): x read by the CONV itself from its stored e4m3 slot (its ga), rounded
                                          along x in shared memory; the prep rounds g only (conv_cu.c nwc_wgq_xdirect) */
     int dv[NWC_DV];                   /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
+    int whf;                          /* CONV, CONVW: Winograd's products in f16 (lower.c nwc_wino_f16) */
     int wino;                         /* CONVW: its conv's dv[8] (0 the default, 1 direct, 2 Winograd, 3 tcgen05, 4 taps in K: the packed weights' layout);
                                          CONV: 1 direct only (schedule SC_DIRECT) */
     int ar;                           /* MAP: a copy whose output the replicas all-reduce in place, their number (dp.c) */
@@ -294,6 +295,14 @@ typedef struct jprog {
     void *gxh;                        /* and the host room its transfers used (nwc_plan_xhost) */
     uint64_t gfree;                   /* and how many allocations had been freed then (jit.c nwc_gfreed) */
     int gruns, gcaptures, nograph;
+    /* GPU, a program that assigns nothing: its kernels of parameters alone (jit.c konst_find) and the buffers they write, kept
+       between runs and made again when a parameter changed (kver: nwc_pver at the last time; kpar: the parameters' addresses then) */
+    char *kon;                        /* per kernel; null: none or not looked for (konst: 0 not yet, 1 looked) */
+    int konst;
+    int64_t *koff;                    /* per slot: its offset in kbuf, or -1 */
+    void *kbuf, **kpar;
+    size_t kbytes;
+    uint64_t kver;
     uint64_t srn;   /* its runs so far: stochastic rounding's step (nwc.h nwc_sr_set) */
     int nrep;                         /* data parallel: the replicas its all-reduces span (0: none) */
     void *dp;                         /* their state (dp.c) */
