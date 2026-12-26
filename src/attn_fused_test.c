@@ -213,14 +213,17 @@ static int test_attn_save(void)
     nwc_set_backend(BK_GPU), setenv("NWC_GEMM", "bf16", 1);
     static float o[2][3 * 4 * 1024 * 48];
     int64_t l1, l0;
-    char sv[16] = "";
+    char sv[16] = "", go[16] = "";
     if (getenv("NWC_ATTN_SAVE")) snprintf(sv, sizeof sv, "%s", getenv("NWC_ATTN_SAVE"));
+    if (getenv("NWC_GRAPHOPT")) snprintf(go, sizeof go, "%s", getenv("NWC_GRAPHOPT"));
+    setenv("NWC_GRAPHOPT", "0", 1);   /* (its rewrites store none of those maps either: 4.72 MB at the peak without the copy, 9.08 with it) */
     setenv("NWC_RECOMP_DEEP", "0", 1);   /* (the maps after it stored, the peak past the attention: computed from the output, as they are now, the peak is elsewhere) */
     setenv("NWC_ATTN_SAVE", "1", 1);
     const int64_t n = save_run(o[0], &l1);
     setenv("NWC_ATTN_SAVE", "0", 1);
     save_run(o[1], &l0);
     unsetenv("NWC_RECOMP_DEEP");
+    if (*go) setenv("NWC_GRAPHOPT", go, 1); else unsetenv("NWC_GRAPHOPT");
     if (*sv) setenv("NWC_ATTN_SAVE", sv, 1); else unsetenv("NWC_ATTN_SAVE");
     if (*gm) setenv("NWC_GEMM", gm, 1); else unsetenv("NWC_GEMM");
     nwc_set_backend(was);

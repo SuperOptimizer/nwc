@@ -290,7 +290,8 @@ static int sr_step_case(void)
             mx = fmax(mx, fabs(o[0][0][i])), dr = fmax(dr, fabs((double)o[1][0][i] - o[0][0][i]));
             for (int run = 0; run < 2; run++) e[run] = fmax(e[run], fabs((double)o[run][1][i] - o[run][0][i]));
         }
-        const int ok = e[0] <= 1e-5 * mx && e[1] <= 1e-5 * mx && (off ? dr == 0 : dr > 0);
+        const double tol = nwc_gpu_has(GPU_F8MMA) && !nwc_gpu_has(GPU_MXMMA) ? 1e-4 : 1e-5;   /* (Ada's e4m3 mma rounds its sums, act_case: 2.3e-5 on an RTX 4070 Ti Super; two runs' uniforms differ by 4.5e-4) */
+        const int ok = e[0] <= tol * mx && e[1] <= tol * mx && (off ? dr == 0 : dr > 0);
         printf("  sr step%s: the reference's runs differ by %.1e, the GPU against it %.1e %.1e %s\n", off ? " (NWC_SR_STEP=0)" : "", dr / mx, e[0] / mx,
                e[1] / mx, ok ? "ok" : "FAIL");
         bad |= !ok;
@@ -1005,7 +1006,7 @@ static int test_q4_store_blocks(void)
     free(x), free(w);
     return bad;
 }
-NWC_TEST_F(q4_store_blocks, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_ACT itself) */
+NWC_TEST_F(q4_store_blocks, NWC_T_QUICK | NWC_T_PLAIN | NWC_T_HW);   /* (it sets NWC_ACT itself) */
 
 /* a stored format's writer computing its operand, an elementwise node read by other kernels too (lower.c qabs): the stem and the
    residual block of mega's WSM encoder at 192^3 (conv, channel LayerNorm, ReLU; a residual add), fp8, inference. The norm's map
