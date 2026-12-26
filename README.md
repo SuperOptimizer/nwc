@@ -24,6 +24,8 @@ rules: the same commands and bytes, cached by content across checkouts; a no-op 
     build/nwc test --quick                   # the inner-loop tier (every area and emitter; ~50 s on a GPU, warm cache)
     build/nwc test --area conv,mx            # the tests of src/conv_test.c, src/mx_test.c; --list shows areas and flags
     scripts/testmodes.sh                     # GPU: def, NWC_ACT=fp8, NWC_ACT=mx4, NWC_GRAPHOPT=1 side by side
+    scripts/gfuzz.sh -c -g -n 400 -s SEED -k 14   # GPU: random conv nets with a loss against the reference, in six modes
+    scripts/fusecmp.sh                       # GPU: a training step of every example net, all fusions off against as it is
     make examples                            # build/examples/{tinyconv,convbench,netbench,volinfer,nets/*}
     build/examples/tinyconv 60               # a 3D conv net segmenting noisy sheets, prints the loss
 

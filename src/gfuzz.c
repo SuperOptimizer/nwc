@@ -12,10 +12,14 @@
    (x^2 + 1/2), exp's argument clamped, comparisons only between inputs (exact in both). A run is a child process each
    (a crash or an nwc_fail is that run's result, not the fuzzer's end).
 
-   usage: nwc fuzz [-n N] [-s SEED] [-k OPS] [-o DIR] [-t TOL] [-g] [--no-reduce] [--replay FILE]
+   usage: nwc fuzz [-n N] [-s SEED] [-k OPS] [-o DIR] [-t TOL] [-g] [-c] [-w SECONDS] [--no-reduce] [--replay FILE]
      -n N        programs (default 100), seeds SEED .. SEED+N-1 (default 1)
      -k OPS      ops a program (default 8)
      -g          with gradients (half the programs: -g 2 all)
+     -c          programs shaped like a 3-D conv net and its loss: [N][C][D][H][W] with 8 or 16 channels and sides of 8 to 16,
+                 the inputs of different sides, mostly 3^3 convs, norms, activations and sums and means over the channels. Small
+                 random graphs never reach what lower.c hangs onto a direct conv's epilogue (its sizes, NWC_GEMM=bf16)
+     -w SECONDS  what a run may take, compiling included (default 600); over it: the backend fails (142)
      -o DIR      failures written there as DIR/fz-SEED.txt and DIR/fz-SEED.min.txt (default .)
      -t TOL      the relative error allowed (|got - ref| / (1 + the largest |ref| of that output tensor); default max(2e-4, 4 x the GEMM's epsilon); a
                  program with a conv under NWC_ACT=fp8 / mx4: 2^-3 / 2^-1, as grad_test's jit_vs_ref)
@@ -190,25 +194,35 @@ static int shapes(const fz_prog *p, fz_shape *s)
 }
 
 /* ---- the generator ---- */
-static void gen(fz_prog *p, uint64_t seed, int nops, int grad)
+static int one_of(int n, const int *v) { return v[rn(n)]; }
+#define ONE_OF(...) one_of((int)(sizeof (int[]){__VA_ARGS__} / sizeof(int)), (int[]){__VA_ARGS__})
+static void gen(fz_prog *p, uint64_t seed, int nops, int grad, int cnet)
 {
     rs = seed * 0x9e3779b97f4a7c15ull + 1;
     memset(p, 0, sizeof *p);
     p->grad = grad == 2 || (grad == 1 && rn(2));
     /* one shape for the inputs (several of them, some with dims of 1, to broadcast), rank 2..5 */
-    const int r = 2 + rn(4);
+    const int r = cnet ? 5 : 2 + rn(4);
     int64_t base[FZ_MAXR];
     for (int k = 0; k < r; k++) base[k] = 1 + rn(k < 2 ? 6 : 9);
+    if (cnet) base[0] = 1 + (rn(4) == 0), base[1] = ONE_OF(8, 8, 16), base[2] = base[3] = base[4] = ONE_OF(8, 12, 16);
     p->nin = 2 + rn(3);
     for (int i = 0; i < p->nin; i++) {
         p->inr[i] = r;
-        for (int k = 0; k < r; k++) p->ind[i][k] = i && rn(3) == 0 ? 1 : base[k];
+        for (int k = 0; k < r; k++) p->ind[i][k] = i && !cnet && rn(3) == 0 ? 1 : base[k];
+        if (cnet && i && rn(3) == 0) p->ind[i][1] = 1;   /* (a mask) */
+        if (cnet && i && rn(4)) p->ind[i][2] = p->ind[i][3] = p->ind[i][4] = ONE_OF(4, 6, 8);   /* (another level) */
     }
     fz_shape s[FZ_MAXIN + FZ_MAXOP];
     shapes(p, s);
     for (int tries = 0; p->nop < nops && tries < nops * 50; tries++) {
         const int nv = p->nin + p->nop;
         fz_op o = {.op = rn(FZ_NOPS), .a = nv - 1 - rn(rn(2) ? 2 : nv), .b = -1};
+        const int own = cnet && rn(8);   /* (one op of eight is any) */
+        if (own)
+            o.op = ONE_OF(FZ_conv, FZ_conv, FZ_conv, FZ_gnorm, FZ_lnorm, FZ_relu, FZ_gelu, FZ_sigmoid, FZ_tanh, FZ_sum, FZ_sum, FZ_sum, FZ_mean, FZ_mean,
+                          FZ_add, FZ_sub, FZ_mul, FZ_mul, FZ_muls, FZ_concat);
+        if (own && (o.op == FZ_sum || o.op == FZ_mean) && rn(3) == 0) o.a = rn(p->nin);   /* (a loss's mask: of an input alone) */
         const fz_shape *A = &s[o.a];
         switch (o.op) {
         case FZ_adds: case FZ_muls: o.d = (rn(2) ? -1 : 1) * (0.25 + rf() * 2); break;
@@ -269,11 +283,33 @@ static void gen(fz_prog *p, uint64_t seed, int nops, int grad)
         case FZ_gnorm: o.i[0] = A->r >= 3 && A->d[1] % 2 == 0 && rn(2) ? 2 : 1; break;
         default: break;
         }
+        if (own && A->r == 5 && (o.op == FZ_sum || o.op == FZ_mean) && rn(4)) o.i[0] = 2, o.i[1] = 1;
+        if (own && o.op == FZ_conv) {
+            if (A->r != 5 || A->d[2] < 4) continue;
+            o.i[0] = ONE_OF(8, 8, 16), o.i[1] = rn(5) ? 3 : 1, o.i[2] = 1 + (rn(6) == 0);
+        }
+        /* (a sum over hundreds of values, and a tanh of it, would tell the formats' rounding, not a fault: their mean) */
+        if (cnet && o.op == FZ_sum && o.i[0] != 2) o.op = FZ_mean;
+        /* (a norm over one element is 0 / sqrt(eps): what is left of a large value computed twice, not a wrong answer) */
+        if (cnet && ((o.op == FZ_gnorm && (A->r < 3 || numel(A) / A->d[0] / A->d[1] < 8)) || (o.op == FZ_lnorm && A->d[A->r - 1] < 2))) continue;
+        if (own && o.op == FZ_gnorm && A->r == 5 && A->d[1] % 8 == 0) o.i[0] = ONE_OF(1, 2, 8);
         fz_shape y;
-        if (infer(&o, A, o.b >= 0 ? &s[o.b] : A, &y) < 0 || numel(&y) > 1 << 14) continue;
+        if (infer(&o, A, o.b >= 0 ? &s[o.b] : A, &y) < 0 || numel(&y) > (cnet ? 1 << 16 : 1 << 14)) continue;
         p->ops[p->nop] = o;
         s[nv] = y;
         p->nop++;
+    }
+    /* (and as a loss has it: the last conv's answer and what the masks hold, summed over the channels, each read by something: a sum
+       that is an output is a kernel by itself) */
+    int c = -1;
+    for (int k = 0; cnet && k < p->nop; k++)
+        if (p->ops[k].op == FZ_conv && s[p->nin + k].r == 5) c = p->nin + k;
+    for (int i = -1; c >= 0 && i < p->nin && p->nop + 3 <= FZ_MAXOP; i++) {
+        const int v = i < 0 ? c : i, at = p->nin + p->nop;
+        if (s[v].r != 5 || s[v].d[1] != s[c].d[1] || numel(&s[v]) > 1 << 16 || (i >= 0 && rn(2))) continue;
+        p->ops[p->nop++] = (fz_op){.op = rn(2) ? FZ_sigmoid : FZ_relu, .a = v, .b = -1};
+        p->ops[p->nop++] = (fz_op){.op = rn(2) ? FZ_sum : FZ_mean, .a = at, .b = -1, .i = {2, 1}};
+        p->ops[p->nop++] = (fz_op){.op = FZ_tanh, .a = at + 1, .b = -1};
     }
 }
 
@@ -467,13 +503,22 @@ static int64_t run_prog(const fz_prog *p, float *out, int64_t cap)
 
 /* ---- the parent's side ---- */
 static float *shm;   /* [0]: count (as an int64 in the first 8 bytes), then the values */
+static unsigned limit = 600;   /* (-w: seconds a run may take) */
+static int here;   /* (nwc_fuzz_here: in this process, whose end a crash or an nwc_fail is) */
 static int run_child(const fz_prog *p, int bk, int64_t *n, int quiet)
 {
+    if (here) {
+        const int was = nwc_backend();
+        if (bk >= 0) nwc_set_backend(bk);
+        *n = run_prog(p, shm + 2, FZ_OUTCAP - 2);
+        nwc_set_backend(was);
+        return 0;
+    }
     fflush(stdout), fflush(stderr);
     const pid_t c = fork();
     if (c < 0) nwc_fail("fuzz: fork");
     if (!c) {
-        alarm(600);
+        alarm(limit);
         if (quiet) {
             FILE *z = fopen("/dev/null", "w");
             if (z) dup2(fileno(z), 2);
@@ -642,9 +687,36 @@ static void reduce(fz_prog *p, int cls)
     }
 }
 
+/* (NWC_ACT=fp8 / mx4 store a conv's operands rounded, which the reference does not: grad_test's jit_vs_ref allows 2^-3 / 2^-1
+   there; every program without a conv keeps tol) */
+static double act_tol(void)
+{
+    const char *act = getenv("NWC_ACT");
+    return act && !strcmp(act, "fp8") ? 0x1p-3 : act && !strcmp(act, "mx4") ? 0x1p-1 : 0;
+}
+
+/* a fixed set for the tests (gfuzz_test.c): the programs of n seeds, run in this process, nothing reduced; how many differ */
+int nwc_fuzz_here(uint64_t seed, int n, int k, int grad, int cnet)
+{
+    int bad = 0;
+    here = 1, tol = fmax(2e-4, 4 * nwc_gemm_eps()), tol_conv = act_tol();
+    shm = fz_calloc(FZ_OUTCAP, sizeof *shm), refv = fz_calloc(FZ_OUTCAP, sizeof *refv);
+    for (int i = 0; i < n; i++) {
+        fz_prog p;
+        gen(&p, seed + (uint64_t)i, k, grad, cnet);
+        if (judge(&p, 1) == FZ_AGREE) continue;
+        printf("  seed %llu: %s (nwc fuzz%s%s -k %d -n 1 -s %llu reduces it)\n", (unsigned long long)seed + (unsigned)i, why, cnet ? " -c" : "", grad == 2 ? " -g 2" : grad ? " -g" : "",
+               k, (unsigned long long)seed + (unsigned)i);
+        bad++;
+    }
+    free(shm), free(refv);
+    shm = refv = nullptr, here = 0;
+    return bad;
+}
+
 int nwc_fuzz_main(int argc, char **argv)
 {
-    int n = 100, k = 8, grad = 0, red = 1;
+    int n = 100, k = 8, grad = 0, red = 1, cnet = 0;
     uint64_t seed = 1;
     const char *dir = ".", *replay = nullptr;
     tol = -1;
@@ -655,9 +727,11 @@ int nwc_fuzz_main(int argc, char **argv)
         else if (!strcmp(argv[i], "-o") && i + 1 < argc) dir = argv[++i];
         else if (!strcmp(argv[i], "-t") && i + 1 < argc) tol = atof(argv[++i]);
         else if (!strcmp(argv[i], "-g")) grad = i + 1 < argc && !strcmp(argv[i + 1], "2") ? (i++, 2) : 1;
+        else if (!strcmp(argv[i], "-c")) cnet = 1;
+        else if (!strcmp(argv[i], "-w") && i + 1 < argc) limit = (unsigned)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--no-reduce")) red = 0;
         else if (!strcmp(argv[i], "--replay") && i + 1 < argc) replay = argv[++i];
-        else return fprintf(stderr, "usage: nwc fuzz [-n N] [-s SEED] [-k OPS] [-o DIR] [-t TOL] [-g [2]] [--no-reduce] [--replay FILE]\n"), 2;
+        else return fprintf(stderr, "usage: nwc fuzz [-n N] [-s SEED] [-k OPS] [-o DIR] [-t TOL] [-g [2]] [-c] [-w SECONDS] [--no-reduce] [--replay FILE]\n"), 2;
     }
     if (k < 1) k = 1;
     if (k > FZ_MAXOP) k = FZ_MAXOP;
@@ -679,12 +753,7 @@ int nwc_fuzz_main(int argc, char **argv)
         if (WIFEXITED(st) && !WEXITSTATUS(st)) memcpy(&e, shm, sizeof e);
         tol = fmax(2e-4, 4 * e);
     }
-    {
-        /* (NWC_ACT=fp8 / mx4 store a conv's operands rounded, which the reference does not: grad_test's jit_vs_ref
-           allows 2^-3 / 2^-1 there; every program without a conv keeps tol) */
-        const char *act = getenv("NWC_ACT");
-        tol_conv = act && !strcmp(act, "fp8") ? 0x1p-3 : act && !strcmp(act, "mx4") ? 0x1p-1 : 0;
-    }
+    tol_conv = act_tol();
     if (replay) {
         fz_prog p;
         if (read_prog(replay, &p)) return fprintf(stderr, "nwc fuzz: %s: not a program\n", replay), 2;
@@ -704,7 +773,7 @@ int nwc_fuzz_main(int argc, char **argv)
     for (int i = 0; i < n; i++) {
         fz_prog p;
         const uint64_t s = seed + (uint64_t)i;
-        gen(&p, s, k, grad);
+        gen(&p, s, k, grad, cnet);
         const int r = judge(&p, 1);
         cnt[r]++;
         if (r == FZ_AGREE) continue;

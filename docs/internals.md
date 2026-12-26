@@ -582,6 +582,39 @@ workers did not compile). Where the time went, GPU suite, def mode:
   field rounded to fp8, `nwc_act_hold`; graphopt's e-graph segfaulting on block-sparse convs). Only grad stays
   `NWC_T_PLAIN` (finite differences of a rounded function are 0).
 
+## Kernels that are wrong without a word: the checks (2026-12-26)
+
+Four faults of one week, none seen by the suites: a fusion or a recomputation that gives a wrong number and no error.
+
+| fault | where | who met it | why the tests did not |
+|---|---|---|---|
+| a sum over channels of a loss mask, half the conv's size, added up at the conv's voxels (`find_vstats`, fixed in 4cada20: loss .605 for 2.911) | `NWC_GEMM=bf16` | the ink net's training step | no mode of `testmodes.sh`'s defaults sets `NWC_GEMM=bf16`; no net was compared with its fusions off |
+| a conv read only by its channel sum given two stored formats and writing one: the other's reader read what the buffer held (`find_vnorm`) | `NWC_ACT=fp8` or `mx4` with `NWC_GEMM=bf16` | random graphs only: no example net in 210 lowerings | the fp8 and mx4 modes run f32 weights |
+| `nt_amax`'s gradient (and `nt_max_pool`'s) goes where x == max(x); two kernels that each evaluate x may fuse a product into a sum in the one and not in the other: no element is the maximum and the gradient is gone (`amax_mat`) | every mode, CPU too | random graphs only: the mend changes the lowering of none of the 35 example nets | a maximum's operand was a leaf or a stored node in every test |
+| a pool of expressions with two equal nodes rebuilt node by node (`x_remap`) | a plan that shares slots | mednext, with its gradients as outputs: stopped with an error, not silent | - |
+
+What looks for them now:
+
+- **`order_check`** (lower.c, every compile): a kernel that loads a temporary no kernel writes before it stops the compile
+  (`NWC_ORDER_CHECK=warn`: says so; `0`: not looked for). It let one that no kernel writes at all pass, which was the second fault.
+- **`nwc fuzz -c`** (gfuzz.c): random graphs shaped like a 3-D conv net and its loss, each against the reference. The small graphs of plain
+  `nwc fuzz` never reach what is hung onto a direct conv's epilogue. The suite runs a fixed few (gfuzz_test.c): `gfuzz_quick`, in `--quick`, 12
+  small graphs and on a GPU 6 conv ones (2.8 s cold, .6 s warm on an RTX 5060 Ti), and `gfuzz_conv`, 40 more. By hand
+  `scripts/gfuzz.sh -c -g -n 400 -s SEED -k 14`, any number, in six modes; choose seeds nobody has run.
+- **`scripts/fusecmp.sh`**: one training step of every net in examples/nets/ with all fusions off and as it is, loss and every gradient compared.
+  The switches are read out of the source. Several nets' gradients move by a percent for a change of 1e-7 in the weights (norms over few
+  elements at smoke size), so a net past its tolerance is compared with its own movement, not given a wider one.
+
+Covered so far, on an RTX 5060 Ti (sm_120): `nwc fuzz -c`, 2400 graphs of up to 14 or 16 ops, 6600 runs: seeds 10001-11000 in bf16; 20001-20400,
+30001-30100, 31001-31100, 32001-32100, 33001-33100, 40001-40200, 41001-41200 and 42001-42200 in bf16, fp8, mx4 and f32 (the last 600 with
+everything mended: all agree in all four). The generator changed twice on the way, so a seed below 40001 is another graph today. They met the
+second fault three times in 800 fp8 and mx4 runs, the third once in 400 f32 runs. `NWC_TEST_MODES=bf16,auto scripts/testmodes.sh`, the two
+modes that are not in its defaults: bf16 passes; in auto `sched_share` fails, and did before (604dada: the search's winner is not shared
+between two dilations there, a matter of time, not of numbers).
+
+What these do not see: a fusion without a switch (fusecmp), what random graphs of up to 14 ops do not make (attention, sparse convs, the
+memory plan at a tight budget: `plan_*` tests), and an error under the 16-bit formats' own rounding.
+
 ## Off-floor kernels: strided, depthwise and tiny convs, maps, host time
 
 Measured on an RTX PRO 6000 Blackwell (188 SMs, 1.6 TB/s) at the nets' real patches; `docs/netperf.md` has the tables.
@@ -1270,6 +1303,9 @@ every crop, tensors under .99 holding 1 % of the squared norm at most. It clears
   default. WSM v3's training step on an RTX 5060 Ti, three interleaved rounds against auto: 1667 -> 1614 ms (-3.2 %) and 1601 ms (-4.0 %);
   the kernel itself 276 -> 222 and 208 ms a step. Both pass the test at v3's weights (.9993 and .9991 at least); no loss curve was run, the
   gain being small. The fp8 forward fails (.988 - .991), and with only P V in fp8 narrowly (.9989).
+- **f16 sums in the direct bf16 convs** (`mma` products with f16 accumulation, added to f32 sums a chunk at a time) and stores gathered 16 bytes
+  at a time: tried and not landed (519fe27). No faster in the winding net or the ink net (1034-1048 against 1045-1061 ms a step at 512^3),
+  and the ink net's loss on the same data came out at 1.65 for 1.09.
 - **An idea, not built: a weight as the sum of two e4m3 terms**, the rounded weight and its rounded remainder, each a block-scaled mma pass on the
   same fp8 operand. It would take the 8-bit weights' error away at half of fp8's mma rate, by the rates (1021 against 256 products a clock an SM)
   still about twice bf16's; the activations' own rounding stays. An estimate: staging, memory and the second accumulation are not in it, and

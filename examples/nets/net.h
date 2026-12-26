@@ -664,6 +664,61 @@ static int net_volume(net_cfg cfg, int argc, char **argv)
     return 0;
 }
 
+/* NET_GRADS=file (training): one step without the optimiser's update; its loss and every parameter's gradient are written there, raw
+   f32 (the loss first), and the run ends. NET_GRADS_REF=file: compared with such a file, one line: the loss's relative difference, and of the
+   gradients |g - r| / |r| (norms), over all of them and the largest of one parameter. NET_JITTER=e: every weight times 1 + e or 1 - e at
+   random before it: how far the net's own gradient moves for a change of the weights' last bits (e 1e-7), which no other order of its
+   sums can be asked to stay below. scripts/fusecmp.sh: the fusions on against off */
+static float *GRADS;
+static void jitter(double e)
+{
+    uint64_t s = 1;
+    for (int i = 0; i < NP.ntr; i++) {
+        const int64_t m = nt_numel(NP.tr[i]);
+        float *v = malloc((size_t)m * sizeof *v);
+        nt_param_get(NP.tr[i], v);
+        for (int64_t k = 0; k < m; k++) v[k] = (float)(v[k] * (1 + (rng(&s) >> 63 ? e : -e)));
+        nt_param_set(NP.tr[i], v);
+        free(v);
+    }
+}
+static int64_t grads_n(void)
+{
+    int64_t n = 0;
+    for (int i = 0; i < NP.ntr; i++) n += nt_numel(NP.tr[i]);
+    return n;
+}
+static int grads_done(double loss)
+{
+    const int64_t n = grads_n();
+    const float l = (float)loss;
+    const char *w = getenv("NET_GRADS"), *rf = getenv("NET_GRADS_REF");
+    FILE *f = fopen(w, "wb");
+    if (!f || fwrite(&l, sizeof l, 1, f) != 1 || fwrite(GRADS, sizeof *GRADS, (size_t)n, f) != (size_t)n || fclose(f)) return fprintf(stderr, "net %s: cannot write %s\n", NET_NAME, w), 1;
+    double worst = 0, top = 0, dd = 0, rr = 0, l0 = loss;
+    int at = -1;
+    if (rf) {
+        float *r = malloc((size_t)(n + 1) * sizeof *r);
+        if (!(f = fopen(rf, "rb")) || fread(r, sizeof *r, (size_t)(n + 1), f) != (size_t)(n + 1)) return fprintf(stderr, "net %s: %s: not this net's gradients\n", NET_NAME, rf), 1;
+        fclose(f), l0 = r[0];
+        for (int pass = 0; pass < 2; pass++) {   /* (a parameter's gradient far below the others' counts against 1e-3 of the largest: it is rounding) */
+            const float *g = GRADS, *q = r + 1;
+            for (int i = 0; i < NP.ntr; i++) {
+                const int64_t m = nt_numel(NP.tr[i]);
+                double d = 0, s = 0;
+                for (int64_t k = 0; k < m; k++) d += ((double)g[k] - q[k]) * ((double)g[k] - q[k]), s += (double)q[k] * q[k];
+                g += m, q += m;
+                if (!pass) { top = fmax(top, sqrt(s / (double)m)), dd += d, rr += s; continue; }
+                const double e = sqrt(d / (double)m) / fmax(fmax(sqrt(s / (double)m), 1e-3 * top), 1e-300);
+                if (!(e <= worst)) worst = isfinite(e) ? e : INFINITY, at = i;
+            }
+        }
+        free(r);
+    }
+    printf("net %s grads loss %.7g ref %.7g off %.2e gradient off %.2e worst %.2e (parameter %d of %d)\n", NET_NAME, loss, l0, fabs(loss - l0) / fmax(fabs(l0), 1e-30), sqrt(dd / fmax(rr, 1e-300)), worst, at, NP.ntr);
+    return !isfinite(loss);
+}
+
 /* a training step's loss of the output Y of X (its gradients and the optimiser's step added; acc: the gradients summed into
    those instead, k the micro-batch: 0 assigns) */
 static nt net_loss_step(const net_cfg *cfg, nt_opt *o, nt X, nt Y, int yr, const int64_t *ys, int64_t no, float *t, int32_t **lab, uint64_t *s, nt *acc, int k)
@@ -687,7 +742,11 @@ static nt net_loss_step(const net_cfg *cfg, nt_opt *o, nt X, nt Y, int yr, const
     }
     nt *g = malloc((size_t)NP.ntr * sizeof *g);
     nt_grad(L, NP.ntr, NP.tr, g);
-    if (acc)
+    if (getenv("NET_GRADS")) {
+        if (!GRADS) GRADS = malloc((size_t)grads_n() * sizeof *GRADS);
+        float *p = GRADS;
+        for (int i = 0; i < NP.ntr; i++) nt_out(g[i], p), p += nt_numel(NP.tr[i]);
+    } else if (acc)
         for (int i = 0; i < NP.ntr; i++) nt_assign(acc[i], k ? nt_add(acc[i], g[i]) : g[i]);
     else nt_opt_step(o, g);
     free(g);
@@ -884,6 +943,7 @@ int main(int argc, char **argv)
     float *y0 = nullptr;
     double drift = 0;
     int nonfin = 0;   /* steps whose loss was not finite (the exit status is 3 then) */
+    if (train && getenv("NET_JITTER")) jitter(atof(getenv("NET_JITTER")));
     for (int it = 0; it < steps + warm; it++) {
         if (!same || !it)
             for (int64_t i = 0; i < n; i++) x[i] = (float)((double)(rng(&s) >> 11) / 9007199254740992.0 * 2 - 1 + xmean);
@@ -918,6 +978,7 @@ int main(int argc, char **argv)
         }
         nt_step_end();
         ts[it] = (now() - t0) * 1e3;
+        if (train && GRADS) return grads_done(l);
         if (same && !it) {
             y0 = malloc((size_t)no * sizeof *y0), memcpy(y0, y, (size_t)no * sizeof *y0);
             FILE *df = getenv("NET_DUMP") ? fopen(getenv("NET_DUMP"), "wb") : nullptr;   /* (NET_DUMP=file: the first output, raw f32) */
