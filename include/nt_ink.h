@@ -94,6 +94,11 @@ int ink_float_maps(void);
    BatchNorm on batch statistics; no dropout or augmentation.
    ink9um: the checkpoint config's train.py recipe (lib/ink_ink9um.c). studio: train_softloss.py's soft loss and AdamW (lib/ink_studio.c). */
 double ink_train_step(ink_model *, const float *x, const float *y, const float *mask, double lr);
+/* distillation (the ink9um nets): one AdamW step (betas .9 .999, weight decay wd, gradient norm clipped to 1) at learning rate
+   lr > 0 on prepared tiles x towards soft targets y in [0, 1] (another model's map), each pixel weighted by w (all [batch][..] as
+   ink_train_step's): weighted BCE + 0.5 (1 - soft Dice). Returns the loss before the step. Its optimiser state is apart from
+   ink_train_step's: use one of the two on a model. */
+double ink_distill_step(ink_model *, const float *x, const float *y, const float *w, double lr, double wd);
 /* the pipeline's prepared tile at (y0, x0) of a surface volume, direction INK_FORWARD / INK_REVERSE, into out [depth][tile]
    [tile]: 1, 0 if the pipeline skips it (no scan), -1 if the family has no such hook or the volume is too thin */
 int ink_prepare_tile(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t y0, int64_t x0, float *out);

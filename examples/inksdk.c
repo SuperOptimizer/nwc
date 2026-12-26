@@ -4,6 +4,7 @@
      build/examples/inksdk run PROFILE [options]
        --models DIR        the SDK's models directory (`ink-sdk fetch --models-dir DIR`); the profile's checkpoint in it
        --ckpt PATH         a checkpoint instead (none: random weights)
+       --weights FILE      safetensors over it (examples/cropread's output: the same net and configuration)
        --vol FILE D H W    the surface volume, raw uint8 [D][H][W] at the profile's scale
        --zarr PATH --box Z0 Y0 X0 D H W   or a box of a zarr array (local, uint8)
        --dir f|r|b|auto    directions (default the profile's; canonical_2um and gambiarra: f only); auto (reader5): the one its
@@ -310,11 +311,12 @@ int main(int argc, char **argv)
     int64_t D = 0, H = 0, W = 0, box[6] = {0};
     int dir = p->direction, batch = 0, bench = 0, steps = 100, warmup = -1, tta = 1, mirror = 0, autodir = 0, offsets = 0;
     int64_t crop = 0, cstride = 0, shift = 0;
-    const char *labf = nullptr, *maskf = nullptr, *save = nullptr, *prec = nullptr;
+    const char *labf = nullptr, *over = nullptr, *maskf = nullptr, *save = nullptr, *prec = nullptr;
     double lr = 0;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--models") && i + 1 < argc) models = argv[++i];
         else if (!strcmp(argv[i], "--ckpt") && i + 1 < argc) ckpt = argv[++i];
+        else if (!strcmp(argv[i], "--weights") && i + 1 < argc) over = argv[++i];
         else if (!strcmp(argv[i], "--vol") && i + 4 < argc) volf = argv[++i], D = atoll(argv[++i]), H = atoll(argv[++i]), W = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--zarr") && i + 1 < argc) zarr = argv[++i];
         else if (!strcmp(argv[i], "--box") && i + 6 < argc)
@@ -368,6 +370,7 @@ int main(int argc, char **argv)
     const double t0 = ink_now();
     ink_model *m = ink_model_open(p, ckpt, batch);
     if (!m) return 1;
+    if (over && nt_load_safetensors(over)) { fprintf(stderr, "inksdk: cannot load %s\n", over); return 1; }
     if (p->fam == INK_READER5) printf("inksdk: reader5, --prec %s\n", ink_formats(m, prec));
     if (p->fam == INK_STUDIO && prec) ink_formats(m, prec);
     printf("inksdk: %s (%s), %.1fM parameters, batch %d, %s in %.1f s\n", p->id, ink_family_name(p->fam), (double)ink_model_nparams(m) / 1e6,

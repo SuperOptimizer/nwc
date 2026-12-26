@@ -543,4 +543,26 @@ static double train9(ink_model *m, const float *x, const float *y, const float *
     return L;
 }
 
+/* ---- distillation (ink_distill_step): soft targets y, pixel weights w: sum(w BCE(z, y)) / sum w + 0.5 (1 - the batch's soft
+   Dice 2 sum(w p y) / sum(w (p^2 + y^2))) ---- */
+static nt soft_loss(ink_model *m, nt x, nt y, nt w, void *arg)
+{
+    (void)arg;
+    cfg9 *c = m->cfg;
+    c->logits = 1;
+    nt z = forward(m, x);
+    c->logits = 0;
+    nt bce = nt_add(nt_sub(nt_relu(z), nt_mul(z, y)), nt_log(nt_adds(nt_exp(nt_neg(nt_abs(z))), 1)));
+    nt p = nt_sigmoid(z), wp = nt_mul(w, p);
+    nt ce = nt_div(nt_sum_all(nt_mul(bce, w)), nt_adds(nt_sum_all(w), 1e-6));
+    nt dc = nt_div(nt_adds(nt_muls(nt_sum_all(nt_mul(wp, y)), 2), 1),
+                   nt_adds(nt_add(nt_sum_all(nt_mul(wp, p)), nt_sum_all(nt_mul(w, nt_square(y)))), 1));
+    return nt_add(ce, nt_muls(nt_sub(nt_const(1), dc), 0.5));
+}
+double ink_distill_step(ink_model *m, const float *x, const float *y, const float *w, double lr, double wd)
+{
+    if (m->p->fam != INK_INK9UM) { fprintf(stderr, "ink: %s: distillation is the ink_9um nets' only\n", m->p->id); return NAN; }
+    return ink_train_adamw(m, lr, wd, soft_loss, nullptr, x, y, w, lr);
+}
+
 const ink_ops ink_ink9um_ops = {open9, forward, nullptr, infer, train9, prepare9};
