@@ -320,10 +320,24 @@ rounded to 8 bits any more. One layer order of 17 x 1024 x 2048 px, 561 windows,
 | `16bit` | 13.5 s | | > .99999 | .0002 | .005 | .02 % |
 | `mixed` | 10.1 s | 9.2 s | .99980 | .0017 | .024 | .16 % |
 
-Tuned (`NWC_TUNE` not set; some 40 s once a card) the kernels of `mixed` take 8 % less on the laptop. `--tile 256` and `--tile 384`
-run larger windows with the same 32 px of overlap, so each pixel is computed 1.8 and 1.4 times instead of 4: 7.0 and 5.1 s on
-the RTX 5060 Ti. The net's group norms then take their mean over a larger window, so the maps differ (correlation .91 and .89 here).
-Whether they read as well is being judged on labels that are not Studio's; the default stays 128.
+Tuned (`NWC_TUNE` not set; some 40 s once a card) the kernels of `mixed` take 8 % less on the laptop.
+
+`--tile 256` and `--tile 384` run larger windows with the same 32 px of overlap, so each pixel is computed 1.8 and 1.4 times
+instead of 4: 7.0 and 5.1 s for the crop above on the RTX 5060 Ti. The net's group norms then take their mean over a larger
+window, so the maps differ, and the default stays 128: they did not pass the second half of the rule set beforehand.
+
+| against 128 / 64, reading order | 128 / 96 | 256 / 192 | 384 / 320 |
+|---|---|---|---|
+| AUC, fragment 5 (.784) | -.007 +- .013 | -.014 +- .015 | -.012 +- .018 |
+| AUC, fragment 6 (.885) | -.005 +- .004 | -.001 +- .004 | -.001 +- .005 |
+| AUC, four Paris 4 boxes (.816) | -.032 +- .011 | +.003 +- .012 | -.004 +- .010 |
+| 10 cm2 of PHerc1585p: areas over .5 of 50 px or more held, both ways (95 % asked) | | 74, 93 % | 69, 89 % |
+| the same, 2000 px or more | | 92, 98 % | 89, 97 % |
+
+128 / 64 against itself on a grid shifted by 32 px holds 82 % of all such areas and 98 and 97 % of the large ones (measured
+afterwards), so 95 % of all was more than any grid gives, but the large windows also lose more of the large areas than a shift
+does. With 256 all letters of the sheet are there and what is missing are weak spots between them, one of them long enough for a
+stroke; with 384 the windows' borders cut strokes. 256 will do to find where writing is, not for a page to be read.
 
 The tier-1 tests (`nwc test ink_timesformer ink_v8in ink_ink9um ink_ink9um_train ink_studio ink_canonical2um ink_hecate`) run shrunk nets with synthetic
 weights (`ink_synth`, a hash the fixture script shares), so they download nothing. Each checks the tiles, the maps, and (where
