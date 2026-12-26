@@ -285,8 +285,14 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_CUDA_ARCH` | mcc flag for the target, e.g. `--cuda-arch=890`; default the device's (`--cuda-arch=1200a` on an RTX 50xx) |
 | `NWC_CL_GN` | `0`: a group norm's view of a conv's output (32 or more channels) keeps it row-major; default: channels-last through it (inference graphs) |
 | `NWC_CL_STATS` | `0`: statistics summed in a conv's epilogue count as readers of its buffer (row-major then) |
+| `NWC_CL_QST` | `0`: a map that an 8- or 4-bit store kernel reads stays row-major; default: channels-last (inference graphs) |
+| `NWC_CL_LOG=N` | says which reader keeps each map of N or more values row-major |
+| `NWC_STAT_EPI` | `0`: the group norm's statistics of a map a conv's epilogue computes (a residual sum) are kernels of their own; default: added up there |
+| `NWC_PACK_SPLIT` | `0`: a conv's sums are zeroed by the kernel that packs its weights, so both run at every step; default: apart in inference, the weights packed once |
+| `NWC_EPI_ALL=1`, `NWC_GNFUSE_MX=1`, `NWC_SQ=0` | every conv writes the map after it, also where it would run Winograd; a group norm's statistics are added up in 8-bit convs too; an 8-bit input is stored once, not rounded by each conv that reads it. What `nt_store16(NT_S16_MX)` sets for a program (Studio); training nets measured slower with them |
 | `NWC_GNFUSE_W8` | `0`: a conv with e4m3 weights and a 16-bit input leaves the group norm's statistics to kernels of their own |
 | `NWC_KONST` | `0`: kernels that read parameters alone run at every step; default: once a version of the parameters (inference) |
+| `NWC_KONST_LOG` | `1`: the kernels run once and their buffers; `2`: also why the others are not |
 | `NWC_WINO48` | `0`: no 48-channel Winograd blocks |
 | `NWC_WINO_F16` | `1`: Winograd's products and their sums in f16: faster and closer to f32 than bf16's, for nets whose values stay well inside f16's range |
 | `NWC_WINO_OUT` | `0`: Winograd convs write f32 outputs only (no bf16 stores, no epilogue map) |

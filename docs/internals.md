@@ -64,17 +64,22 @@ channels-last with its channels padded to 4 (`NWC_NO_CL=1`: row-major): its load
 domain is permuted, and a conv stages a plain one 16 bytes a load. In an inference graph (no conv gradients) a buffer elementwise maps read (not
 reductions) may be channels-last too, so a full-resolution chain of group norm, activation and residual add between two convs
 is not transposed to row-major and back (winding's encoder 1225 -> 1180 ms a 192^3 cube, ufsm_tiny's inference 23.4 -> 22.3
-ms; in training graphs ufsm_tiny's step went 74.7 -> 97.4 ms, so not there; `NWC_CL_MAPS=0`: off). When a direct conv's output feeds a group norm (`lib/nn.c`:
+ms; in training graphs ufsm_tiny's step went 74.7 -> 97.4 ms, so not there; `NWC_CL_MAPS=0`: off). An 8- or 4-bit store
+kernel counts among those readers (`cl_qst`): it takes 32 channels of a position at once from registers, where a row-major map
+goes through shared memory at 3 to 6 times its floor; such a map of more than 32 channels is padded to a multiple of 32, the
+last block half full. When a direct conv's output feeds a group norm (`lib/nn.c`:
 mean x, then mean (x - mean)^2, precise when |mean| >> std), the conv's epilogue adds up the group's sums, the same bits in
 every run: a thread sums its values of a channel in floats about its own first value c (x - c, (x - c)^2, their count: nothing
 cancels when |mean| >> std), turns them into doubles (sums of x and x^2; plain sums stay floats), adds them with its lanes in a
 fixed order into its warp's slot in shared memory (one writer a slot: plain adds; the stored-format epilogue `fwd_store_qx`
 reduces a warp's 32 channels by a 31-shuffle butterfly, lane l ending with channel l, its slots in the staged tile's unused 33rd
 column); the block adds its warps' slots in order and those as 128-bit fixed point (value 2^48, |sum| < 2^78) into the kernel's
-own scratch slot (`kern part`, zeroed by the packing kernel), 4 32-bit digits in 4 64-bit words (integer atomics nobody waits
+own scratch slot (`kern part`, zeroed by the packing kernel; in an inference graph by a small kernel of its own, `pack_split`, so the
+packing reads parameters alone and runs once), 4 32-bit digits in 4 64-bit words (integer atomics nobody waits
 on: the order the blocks come in changes no bit). A one-block kernel after the conv (`k<i>_f`, conv_cu.c `stats_fin`, glaunch
 `fname`) writes the output's sums, a variance's about the group's mean (as the shift c), and a tiny kernel at the variance's
-place finishes sum (x - mean)^2 = S2 - 2 (mean - c) S1 + M (mean - c)^2 from them and the mean. (wf/nanfix first had the
+place finishes sum (x - mean)^2 = S2 - 2 (mean - c) S1 + M (mean - c)^2 from them and the mean. The norm of a map the epilogue
+computes, a residual block's sum, is added up the same way from the values the epilogue stores (lower.c `stat_epi`). (wf/nanfix first had the
 blocks add doubles into 128-bit sums in shared memory, each warp and channel, and the last block to finish convert them: ultra's
 data gradients 15.5 -> 24.4 ms; now 13.9.) The reductions get no big kernels
 (`NWC_NO_GNFUSE=1`: they do). Before, the sums were float atomics about the first value any block offered (one atomicCAS):

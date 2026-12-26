@@ -307,6 +307,24 @@ The limits, set before any map was made: text AUC within .002 in each order, cor
 the same preferred order. Read again on mcc 6e8ffa9 through this program (w047, a cold kernel cache in both): 558 against 711 s,
 AUC .9389 / .5352 against .9390 / .5352, correlation .99988 / .99976.
 
+Since December 26 both settings are faster at the same maps: large maps are kept in bf16 and each 8-bit map is stored once, a
+conv writes the map after it and adds up its group norm's statistics, and the weights are packed once (`nt_store16(NT_S16_MX)`,
+[internals.md](internals.md)). In `--prec mixed` the convs' own outputs, read by a group norm and the residual sum alone, are not
+rounded to 8 bits any more. One layer order of 17 x 1024 x 2048 px, 561 windows, seconds for the second of two runs, untuned
+(mcc 6290473; differences are from the maps of the old `16bit`):
+
+| | RTX 5060 Ti | RTX 5080 Laptop | correlation | mean difference | largest | other side of .5 |
+|---|---|---|---|---|---|---|
+| before, `16bit` | 19.0 s | 17.5 s | | | | |
+| before, `mixed` | 15.0 s | 13.3 s | .99962 | .0023 | .029 | .19 % |
+| `16bit` | 13.5 s | | > .99999 | .0002 | .005 | .02 % |
+| `mixed` | 10.1 s | 9.2 s | .99980 | .0017 | .024 | .16 % |
+
+Tuned (`NWC_TUNE` not set; some 40 s once a card) the kernels of `mixed` take 8 % less on the laptop. `--tile 256` and `--tile 384`
+run larger windows with the same 32 px of overlap, so each pixel is computed 1.8 and 1.4 times instead of 4: 7.0 and 5.1 s on
+the RTX 5060 Ti. The net's group norms then take their mean over a larger window, so the maps differ (correlation .91 and .89 here).
+Whether they read as well is being judged on labels that are not Studio's; the default stays 128.
+
 The tier-1 tests (`nwc test ink_timesformer ink_v8in ink_ink9um ink_ink9um_train ink_studio ink_canonical2um ink_hecate`) run shrunk nets with synthetic
 weights (`ink_synth`, a hash the fixture script shares), so they download nothing. Each checks the tiles, the maps, and (where
 there is a recipe) three training steps against the SDK's own code (`scripts/inksdk_fixture.py FAMILY` regenerates `lib/ink_fixture.inc`).
