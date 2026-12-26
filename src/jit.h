@@ -120,6 +120,7 @@ typedef struct {
                                          along x in shared memory; the prep rounds g only (conv_cu.c nwc_wgq_xdirect) */
     int dv[NWC_DV];                   /* CONV: the variant of its plan the tuner picked (conv_cu.c dvar), zeros the default */
     int whf;                          /* CONV, CONVW: Winograd's products in f16 (lower.c nwc_wino_f16) */
+    int phf;                          /* ATTN: the bf16 forward's products in f16, their sums in f16 a tile of 64 keys (or a head's dims), f32 across the tiles (NWC_ATTN_F16) */
     int wino;                         /* CONVW: its conv's dv[8] (0 the default, 1 direct, 2 Winograd, 3 tcgen05, 4 taps in K: the packed weights' layout);
                                          CONV: 1 direct only (schedule SC_DIRECT) */
     int ar;                           /* MAP: a copy whose output the replicas all-reduce in place, their number (dp.c) */

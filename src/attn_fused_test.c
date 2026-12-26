@@ -98,6 +98,9 @@ static int test_attn_fused(void)
     const int gpu = !cudaGetDeviceCount(&ngpu) && ngpu > 0;
     char gm[16] = "";
     if (getenv("NWC_GEMM")) snprintf(gm, sizeof gm, "%s", getenv("NWC_GEMM"));
+    char f16[8] = "";   /* (its own arm below: the others' forward bf16, whatever the caller set) */
+    if (getenv("NWC_ATTN_F16")) snprintf(f16, sizeof f16, "%s", getenv("NWC_ATTN_F16"));
+    unsetenv("NWC_ATTN_F16");
     const int was = nwc_backend();
     for (int i = 0; i < NCASE; i++) {
         const acase *c = &cases[i];
@@ -129,6 +132,19 @@ static int test_attn_fused(void)
             setenv("NWC_GEMM", "bf16", 1);
             run(c, BK_GPU, 1, o);
             bad |= cmp("gpu bf16", c, ref, o, 3e-2);
+            {   /* (the forward's products in f16: closer than bf16's over the output, the gradients bf16's still) */
+                float *o2 = malloc(sizeof(float) * (size_t)size_of(c)), *o3 = malloc(sizeof(float) * (size_t)size_of(c));
+                setenv("NWC_ATTN_F16", "1", 1);
+                const int64_t n = run(c, BK_GPU, 1, o2);
+                bad |= cmp("gpu f16", c, ref, o2, 3e-2);
+                run(c, BK_GPU, 1, o3);
+                unsetenv("NWC_ATTN_F16");
+                if (memcmp(o2, o3, sizeof(float) * (size_t)n)) printf("  %-8s gpu f16 not bit-identical across runs FAIL\n", c->name), bad = 1;
+                double eb = 0, eh = 0;
+                for (int64_t j = 0; j < (int64_t)c->B * c->H * c->Sq * c->Dv; j++) eb += fabs((double)o[j] - ref[j]), eh += fabs((double)o2[j] - ref[j]);
+                if (!(eh < eb)) printf("  %-8s gpu f16's output no closer than bf16's: %.2e against %.2e FAIL\n", c->name, eh, eb), bad = 1;
+                free(o2), free(o3);
+            }
             {
                 float *o2 = malloc(sizeof(float) * (size_t)size_of(c));
                 const int64_t n = run(c, BK_GPU, 1, o2);
@@ -176,6 +192,7 @@ static int test_attn_fused(void)
         }
         free(ref), free(o);
     }
+    if (f16[0]) setenv("NWC_ATTN_F16", f16, 1);
     nwc_set_backend(was);
     fflush(stdout);
     return bad;

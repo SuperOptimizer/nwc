@@ -411,13 +411,16 @@ static void stage_ld(sbuf *b, const kern *k, int root, int cp, int64_t cols, con
 {
     stage_ldr(b, k, root, cp, cols, r0, n, rv, cv, ind, px, decl, 64, 128);
 }
+/* the kernel being written has f16 products (kern phf, the bf16 forward): how its staged pairs are rounded */
+static _Thread_local int AHF;
+#define fpk (AHF ? "fa_ph" : "fa_pk")
 static void stage_str(sbuf *b, const char *sm, int st, int cp, const char *px, int ind, int R, int NT)
 {
     const int N = R * cp / 2, U = (N + NT - 1) / NT;
     for (int u = 0; u < U; u++) {
         sb(b, "%*s{ const int e = threadIdx.x + %d; ", ind, "", NT * u);
         if ((u + 1) * NT > N) sb(b, "if (e < %d) ", N);
-        sb(b, "*(uint32_t *)(%s + e / %d * %d + e %% %d * 2) = fa_pk(%s%d_0, %s%d_1); }\n", sm, cp / 2, st, cp / 2, px, u, px, u);
+        sb(b, "*(uint32_t *)(%s + e / %d * %d + e %% %d * 2) = %s(%s%d_0, %s%d_1); }\n", sm, cp / 2, st, cp / 2, fpk, px, u, px, u);
     }
 }
 static void stage_st(sbuf *b, const char *sm, int st, int cp, const char *px, int ind) { stage_str(b, sm, st, cp, px, ind, 64, 128); }
@@ -458,6 +461,8 @@ static void header(sbuf *b, const jprog *p, int ki, int nthr)
           "#define FA_LDM2(r0, r1, a) asm volatile(\"ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%%0,%%1}, [%%2];\" : \"=r\"(r0), \"=r\"(r1) : \"r\"(a))\n"
           "#define FA_LDM4T(r0, r1, r2, r3, a) asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%%0,%%1,%%2,%%3}, [%%4];\" : "
           "\"=r\"(r0), \"=r\"(r1), \"=r\"(r2), \"=r\"(r3) : \"r\"(a))\n"
+          /* the products in f16 with f16 sums (kern phf): D and C two f16x2 registers, (row g, columns 2t, 2t + 1) and row g + 8 */
+          "%s"
           "F float fa_ex2(float x) { float y; asm(\"ex2.approx.ftz.f32 %%0, %%1;\" : \"=f\"(y) : \"f\"(x)); return y; }\n"
           "#if __CUDA_ARCH__ >= 890\n"   /* (the fp8 forward runs on sm_120a only: nwc_gpu_has, plan) */
           "F uint32_t fa_e4(float lo, float hi) {\n"
@@ -468,7 +473,17 @@ static void header(sbuf *b, const jprog *p, int ki, int nthr)
           "#define FA_MX8(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sa, sb) asm volatile(\"mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
           "{%%0,%%1,%%2,%%3}, {%%4,%%5,%%6,%%7}, {%%8,%%9}, {%%0,%%1,%%2,%%3}, %%10, {0, 0}, %%11, {0, 0};\" : \"+f\"(d0), \"+f\"(d1), \"+f\"(d2), \"+f\"(d3) : "
           "\"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1), \"r\"((uint32_t)(sa)), \"r\"((uint32_t)(sb)))\n"
-          "#endif\n");
+          "#endif\n", k->phf ?
+          "F uint32_t fa_ph(float lo, float hi) {\n"
+          "    uint32_t d;\n"
+          "    asm(\"{ .reg .b16 l, h; .reg .b32 u, v; cvt.rn.f16.f32 l, %1; cvt.rn.f16.f32 h, %2; cvt.u32.u16 u, l; cvt.u32.u16 v, h; shl.b32 v, v, 16; or.b32 %0, u, v; }\" : \"=r\"(d) : \"f\"(lo), \"f\"(hi));\n"
+          "    return d; }\n"
+          "F float2 fa_uh(uint32_t c) {\n"
+          "    float2 r;\n"
+          "    asm(\"{ .reg .b16 l, h; .reg .b32 g; cvt.u16.u32 l, %2; shr.b32 g, %2, 16; cvt.u16.u32 h, g; cvt.f32.f16 %0, l; cvt.f32.f16 %1, h; }\" : \"=f\"(r.x), \"=f\"(r.y) : \"r\"(c));\n"
+          "    return r; }\n"
+          "#define FA_MMAH(d0, d1, a0, a1, a2, a3, b0, b1) asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\" "
+          ": \"+r\"(d0), \"+r\"(d1) : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1))\n" : "");
     sb(b, "extern \"C\" __global__ void __launch_bounds__(%d, %d) k%d(", nthr, hdr_minb, ki);
     for (int i = 0; i < ns; i++) sb(b, "%s%s *b%d", i ? ", " : "", ctype(p->slot[sl[i]].dt), sl[i]);
     sb(b, ") {\n");
@@ -508,6 +523,22 @@ static void query_range(sbuf *b, const aplan *c, const char *j0, int ind)
    rows of shared tile at sm (row stride st) as the B operand (ldmatrix: rows are the columns of the result) */
 static void s_tile(sbuf *b, const char *s, const char *a, const char *sm, int st, int kd)
 {
+    if (AHF) {   /* (the tile's sums in f16, widened after the last chunk of columns) */
+        for (int n = 0; n < 8; n++) sb(b, "        uint32_t %sh%d_0 = 0u, %sh%d_1 = 0u;\n", s, n, s, n);
+        for (int kc = 0; kc < kd / 16; kc++)
+            for (int n = 0; n < 8; n += 2) {
+                sb(b, "        { uint32_t b0, b1, b2, b3;\n");
+                sb(b, "          FA_LDM4(b0, b1, b2, b3, %s + (uint32_t)(((%d + (l & 7) + (l >> 4) * 8) * %d + %d + (l >> 3 & 1) * 8) * 2));\n", sm, n * 8, st, kc * 16);
+                for (int h = 0; h < 2; h++)
+                    sb(b, "          FA_MMAH(%sh%d_0, %sh%d_1, %s%d_0, %s%d_1, %s%d_2, %s%d_3, b%d, b%d);\n", s, n + h, s, n + h, a, kc, a, kc, a, kc, a, kc, 2 * h, 2 * h + 1);
+                sb(b, "        }\n");
+            }
+        for (int n = 0; n < 8; n++) {
+            for (int h = 0; h < 2; h++) sb(b, "        const float2 %sw%d_%d = fa_uh(%sh%d_%d);\n", s, n, h, s, n, h);
+            sb(b, "        float %s%d_0 = %sw%d_0.x, %s%d_1 = %sw%d_0.y, %s%d_2 = %sw%d_1.x, %s%d_3 = %sw%d_1.y;\n", s, n, s, n, s, n, s, n, s, n, s, n, s, n, s, n);
+        }
+        return;
+    }
     for (int n = 0; n < 8; n++) sb(b, "        float %s%d_0 = 0.f, %s%d_1 = 0.f, %s%d_2 = 0.f, %s%d_3 = 0.f;\n", s, n, s, n, s, n, s, n);
     for (int kc = 0; kc < kd / 16; kc++)
         for (int n = 0; n < 8; n += 2) {
@@ -535,6 +566,20 @@ static void a_frags(sbuf *b, const char *nm, const char *sm, const char *r0, int
    st; transposed loads: its rows are the k index) */
 static void pv_tile(sbuf *b, const char *acc, const char *pa, const char *sm, int st, int nn)
 {
+    if (AHF) {   /* (the 64 keys' sums in f16, then added to the f32 ones) */
+        for (int n = 0; n < nn; n++) sb(b, "        uint32_t %sh%d_0 = 0u, %sh%d_1 = 0u;\n", acc, n, acc, n);
+        for (int kk = 0; kk < 4; kk++)
+            for (int n = 0; n < nn; n += 2) {
+                sb(b, "        { uint32_t b0, b1, b2, b3;\n");
+                sb(b, "          FA_LDM4T(b0, b1, b2, b3, %s + (uint32_t)(((%d + (l & 7) + (l >> 3 & 1) * 8) * %d + %d + (l >> 4) * 8) * 2));\n", sm, kk * 16, st, n * 8);
+                for (int h = 0; h < 2; h++)
+                    sb(b, "          FA_MMAH(%sh%d_0, %sh%d_1, %s%d_0, %s%d_1, %s%d_2, %s%d_3, b%d, b%d);\n", acc, n + h, acc, n + h, pa, kk, pa, kk, pa, kk, pa, kk, 2 * h, 2 * h + 1);
+                sb(b, "        }\n");
+            }
+        for (int n = 0; n < nn; n++)
+            sb(b, "        { const float2 u_ = fa_uh(%sh%d_0), v_ = fa_uh(%sh%d_1); %s%d_0 += u_.x, %s%d_1 += u_.y, %s%d_2 += v_.x, %s%d_3 += v_.y; }\n", acc, n, acc, n, acc, n, acc, n, acc, n, acc, n);
+        return;
+    }
     for (int kk = 0; kk < 4; kk++)
         for (int n = 0; n < nn; n += 2) {
             sb(b, "        { uint32_t b0, b1, b2, b3;\n");
@@ -550,11 +595,12 @@ static void pv_tile(sbuf *b, const char *acc, const char *pa, const char *sm, in
 /* the accumulators <s><n>_<c> as bf16 A fragments <pa><kk>_0..3 (16 x 64, k chunks of 16) */
 static void s_to_a(sbuf *b, const char *s, const char *pa)
 {
+    const char *f = AHF ? "fa_ph" : "fa_pk";
     for (int kk = 0; kk < 4; kk++) {
         const int n0 = 2 * kk, n1 = 2 * kk + 1;
-        sb(b, "        const uint32_t %s%d_0 = fa_pk(%s%d_0, %s%d_1), %s%d_1 = fa_pk(%s%d_2, %s%d_3), %s%d_2 = fa_pk(%s%d_0, %s%d_1), "
-              "%s%d_3 = fa_pk(%s%d_2, %s%d_3);\n",
-           pa, kk, s, n0, s, n0, pa, kk, s, n0, s, n0, pa, kk, s, n1, s, n1, pa, kk, s, n1, s, n1);
+        sb(b, "        const uint32_t %s%d_0 = %s(%s%d_0, %s%d_1), %s%d_1 = %s(%s%d_2, %s%d_3), %s%d_2 = %s(%s%d_0, %s%d_1), "
+              "%s%d_3 = %s(%s%d_2, %s%d_3);\n",
+           pa, kk, f, s, n0, s, n0, pa, kk, f, s, n0, s, n0, pa, kk, f, s, n1, s, n1, pa, kk, f, s, n1, s, n1);
     }
 }
 
@@ -709,7 +755,7 @@ static void fwd_prep(sbuf *b, const jprog *p, int ki, const aplan *c)
         value(b, k, k->at[1 + o], "x1 =", 12);
         sb(b, "        }\n    }\n");
     }
-    sb(b, "    d_[f] = fa_pk(x0, x1);\n}\n");
+    sb(b, "    d_[f] = %s(x0, x1);\n}\n", fpk);
 }
 
 /* the bf16 forward on rounded keys (c->pre): k<i>_p writes k and v once as bf16 rows (fwd_prep), and a block walks them through
@@ -2441,6 +2487,7 @@ char *nwc_emit_cu_attn(const jprog *p, int ki)
     aplan c;
     plan(&p->k[ki], &c);
     sbuf b = {0};
+    AHF = p->k[ki].phf && !c.f8 && !c.bwd;
     if (c.fa2 == 3) emit_bwd3(&b, p, ki, &c);
     else if (c.fa2) emit_bwd2(&b, p, ki, &c);
     else if (c.bwd) emit_bwd(&b, p, ki, &c);

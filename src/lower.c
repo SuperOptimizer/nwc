@@ -5688,6 +5688,11 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     for (int i = 0, h = nwc_wino_f16(); i < p->nk; i++)
         if (p->k[i].kind == K_CONV || p->k[i].kind == K_CONVW) p->k[i].whf = h;
     for (int i = 0; i < p->nk; i++)
+        if (p->k[i].kind == K_ATTN && !p->k[i].dc[7]) {
+            const char *e = getenv("NWC_ATTN_F16");
+            p->k[i].phf = e && strcmp(e, "0");
+        }
+    for (int i = 0; i < p->nk; i++)
         if (p->k[i].ar) {
             if (p->slot[p->k[i].out].dt != NT_F32 || p->slot[p->k[i].out].cl) nwc_fail("an all-reduce of a stored format");
             p->nrep = p->k[i].ar;
