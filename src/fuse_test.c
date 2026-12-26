@@ -663,6 +663,34 @@ static int test_fuse_vstat_other(void)
 }
 NWC_TEST_F(fuse_vstat_other, NWC_T_PLAIN);
 
+/* a conv b read by its channel mean alone, beside another conv a, stored as e4m3: the epilogue that adds up b's mean can write one stored
+   format besides (lower.c find_vnorm), and both data gradients' operands qualified. It was given both and wrote the last, the other's
+   reader read what was there before. The loss and x's gradient with NWC_VNORM=0 */
+static int test_fuse_vnorm_two(void)
+{
+    if (env_backend() == BK_REF) return NWC_SKIP;
+    enum { D = 16, N = D * D * D };
+    static float g[2][N], l[2];
+    setenv("NWC_ACT", "fp8", 1), setenv("NWC_GEMM", "bf16", 1);
+    for (int f = 0; f < 2; f++) {
+        if (f) setenv("NWC_VNORM", "0", 1);
+        nwc_jit_reset();
+        nt X = nt_param("x", 5, (int64_t[]){1, 1, D, D, D}), A = nt_param("a", 5, (int64_t[]){8, 1, 3, 3, 3}), B = nt_param("b", 5, (int64_t[]){8, 1, 1, 1, 1}), G;
+        nt_init_normal(X, 1, 40), nt_init_he(A, 27, 41), nt_init_he(B, 1, 42);
+        nt_step_begin();
+        nt a = nt_conv(X, A, nullptr, (int[]){1, 1, 1}, nullptr, 1), b = nt_conv(X, B, nullptr, nullptr, nullptr, 1);
+        nt v = nt_add(nt_mean_all(nt_square(a)), nt_mean_all(nt_square(nt_mean(b, 2u, 1))));
+        nt_grad(v, 1, &X, &G), nt_out(v, &l[f]), nt_out(G, g[f]);
+        nt_step_end(), nt_free_all();
+    }
+    unsetenv("NWC_VNORM"), unsetenv("NWC_ACT"), unsetenv("NWC_GEMM"), nwc_jit_reset();
+    double e = 0, mx = 0;
+    for (int i = 0; i < N; i++) mx = fmax(mx, fabs(g[1][i])), e = fmax(e, fabs(g[0][i] - g[1][i]));
+    printf("  loss %.7f / %.7f, gradient max rel diff %.1e\n", l[0], l[1], e / mx);
+    return !(fabs(l[0] - l[1]) <= 1e-5 * fabs(l[1])) || !(e <= 1e-3 * mx) || !(mx > 0);
+}
+NWC_TEST_F(fuse_vnorm_two, NWC_T_PLAIN);
+
 /* a channel LayerNorm after a direct conv (megadv's stem: LayerNormNd, its bias, ReLU): its per-voxel mean and variance summed
    in the conv's epilogue (lower.c find_vstats), not by two kernels reading the conv's output again; the same loss and gradients
    as without (NWC_NO_VSTAT=1), at 32 / 48 (channels padded to the block) / 64 channels, an odd tile edge, a batch of 2 */

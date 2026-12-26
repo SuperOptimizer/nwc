@@ -1916,7 +1916,7 @@ static void find_vnorm(lw *L, const int *mat, int nr, nt_node *const *roots, int
             if (u) iz = i;
         }
         /* (or a stored format of such a map read by nothing else, written by a QST kernel: the epilogue stores the format only) */
-        for (int i = iy + 1; i < n && iz < 0; i++) {
+        for (int i = iy + 1; i < n && iz == -1; i++) {
             nt_node *q = L->g.list[i];
             if (!is_qst(q) || is_leaf(q->in[0]) || L->slot[i] < 0 || p->slot[L->slot[i]].kind != SB_TEMP || L->fq[i] || L->sq[i] || L->qsum[i] >= 0 || L->ep[i] ||
                 (L->bfm && L->bfm[i]) || q->rank != 5 || memcmp(q->shape, y->shape, sizeof q->shape) || (q->a[0] != NT_FMT_MX8 && q->a[0] != NT_FMT_MX4))
@@ -4212,7 +4212,9 @@ static int kloads(const kern *k, int s)
 /* the kernels' order (after redfuse and hfuse moved them): a kernel that loads a temporary nothing before it writes, while a
    later kernel does, reads the last step's bytes or another tensor's (redfuse once moved a norm's backward sums above the conv
    adding into the statistics they read: vwt's train finite by luck, NaN once the attention backward's scratch had those
-   bytes). NWC_ORDER_CHECK=0: not checked; warn: reported, not fatal */
+   bytes). And one that no kernel writes at all: a node some fusion took for written by another (find_vnorm gave one conv two
+   stored formats, of which it wrote the last; found by nwc fuzz -c, let through here until then).
+   NWC_ORDER_CHECK=0: not checked; warn: reported, not fatal */
 static void order_check(const jprog *p)
 {
     const char *e = getenv("NWC_ORDER_CHECK");
@@ -4232,9 +4234,15 @@ static void order_check(const jprog *p)
         const kern *k = &p->k[i];
         for (int x = 0; x < k->p.n; x++) {
             const int s = k->p.x[x].a;
-            if (k->p.x[x].k == X_LOAD && s >= 0 && s < p->nslot && p->slot[s].kind == SB_TEMP && fw[s] > i && fw[s] < p->nk)
+            if (k->p.x[x].k == X_LOAD && s >= 0 && s < p->nslot && p->slot[s].kind == SB_TEMP && fw[s] > i)
             {
-                if (!(e && !strcmp(e, "warn")))
+                const int warn = e && !strcmp(e, "warn");
+                if (fw[s] == p->nk) {
+                    if (!warn) nwc_fail("kernel %d (kind %d) loads temporary s%d, which no kernel writes", i, k->kind, s);
+                    fprintf(stderr, "nwc: order: kernel %d (kind %d) loads temporary s%d, which no kernel writes\n", i, k->kind, s);
+                    continue;
+                }
+                if (!warn)
                     nwc_fail("kernel %d (kind %d) loads temporary s%d before kernel %d (kind %d) writes it", i, k->kind, s, fw[s], p->k[fw[s]].kind);
                 fprintf(stderr, "nwc: order: kernel %d (kind %d) loads temporary s%d before kernel %d (kind %d) writes it\n", i, k->kind, s, fw[s],
                         p->k[fw[s]].kind);
