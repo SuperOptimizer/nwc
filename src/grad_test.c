@@ -324,6 +324,37 @@ static int test_jit_gpu(void)
 }
 NWC_TEST_F(jit_gpu, NWC_T_QUICK);
 
+/* the gradient of a maximum whose operand every kernel evaluates again (tanh(1.3 x + x), 1.3 x read by the loss too): the kernel of
+   the maximum and the one that looks for the element equal to it must hold the same value, not one with the product rounded and one
+   with it fused into the sum (lower.c amax_mat; nwc fuzz -c, seed 33089). Row by row against the reference */
+static int test_amax_shared(void)
+{
+    enum { R = 64, C = 16 };
+    static float g[2][R * C];
+    const int was = nwc_backend();
+    for (int b = 0; b < 2; b++) {
+        nwc_set_backend(b ? was : BK_REF);
+        nt x = nt_param("x", 2, (int64_t[]){R, C}), gx;
+        nt_init_uniform(x, -.5, .5, 3);
+        nt_step_begin();
+        nt m = nt_muls(x, 1.2965829295328253), y = nt_tanh(nt_add(m, x));
+        nt_grad(nt_add(nt_sum_all(nt_amax(y, 2u, 0)), nt_mean_all(nt_square(m))), 1, &x, &gx);
+        nt_out(gx, g[b]);
+        nt_step_end();
+        nt_free_all();
+    }
+    nwc_set_backend(was);
+    int off = 0;
+    for (int r = 0; r < R; r++) {
+        double e = 0;
+        for (int c = 0; c < C; c++) e = fmax(e, fabs((double)g[0][r * C + c] - g[1][r * C + c]));
+        off += !(e < 1e-4);
+    }
+    printf("  %d rows of %d off the reference\n", off, R);
+    return off != 0;
+}
+NWC_TEST_F(amax_shared, NWC_T_QUICK | NWC_T_PLAIN);
+
 /* nt_detach: d/dx sum(x detach(x) + detach(x)^2) is x (the detached factors are constants), on the reference and the backend */
 static int test_detach(void)
 {

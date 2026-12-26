@@ -5236,6 +5236,36 @@ static void lint_convs(const jprog *p)
                      nl, nu);
     }
 }
+/* What is compared with its own maximum (grad.c: the gradient of nt_amax, and through it of nt_max_pool, goes where x == max) is stored
+   where two kernels that each evaluate it may differ in the last bit: a product added to something becomes one rounding (fused) in the
+   one, two in the other, where the product is read by something else too. No element was the maximum then and the gradient was lost
+   without a word (nwc fuzz -c, seed 33089: .064 for 20.66). After recompute(), which decides what is evaluated again. NWC_AMAX_MAT=0: not */
+static int two_roundings(const nt_node *t, const int *mat, int add, int *left)   /* (add: t's value goes into a sum; left: nodes to look at yet) */
+{
+    if (is_leaf(t) || mat[t->lix - 1] || is_kernel_op(t)) return 0;
+    if (--*left < 0) return 1;
+    if (add && t->op == OP_MUL) return 1;
+    const int a = t->op == OP_ADD || t->op == OP_SUB || (add && (is_move(t->op) || t->op == OP_NEG));
+    for (int k = 0; k < t->nin; k++)
+        if (two_roundings(t->in[k], mat, a, left)) return 1;
+    return 0;
+}
+static void amax_mat(lw *L, int *mat)
+{
+    const char *e = getenv("NWC_AMAX_MAT");
+    if (e && !strcmp(e, "0")) return;
+    for (int i = 0; i < L->g.n; i++) {
+        const nt_node *t = L->g.list[i];
+        if (is_leaf(t) || t->op != OP_EQ) continue;
+        for (int k = 0; k < 2; k++) {
+            const nt_node *m = t->in[k], *x = t->in[!k];
+            while (!is_leaf(m) && is_move(m->op)) m = m->in[0];
+            if (is_leaf(m) || m->op != OP_AMAX || m->in[0] != x) continue;
+            while (!is_leaf(x) && is_move(x->op)) x = x->in[0];   /* (a pool's windows: the map under them) */
+            if (two_roundings(x, mat, 0, &(int){1000})) mat[x->lix - 1] = 1, mat_why(L, x->lix - 1, "compared with its maximum");
+        }
+    }
+}
 jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int backend, const char *key, int sched)
 {
     lw L = {.sched = backend == BK_GPU ? sched : 0};
@@ -5408,6 +5438,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     mat_trace(&L, mat, "before recompute");
     recompute(&L, mat, pure);
     mat_trace(&L, mat, "recompute");
+    amax_mat(&L, mat);
     L.absorb = calloc((size_t)n, 1);
     mat_trace(&L, mat, "before stage_guard");
     stage_guard(&L, mat);
