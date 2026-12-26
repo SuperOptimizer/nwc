@@ -3780,13 +3780,21 @@ static void konst_find(jprog *p)
     size_t at = 0;
     for (int i = 0; i < p->nk; i++) {
         const kern *k = &p->k[i];
-        if (k->hm > 1 || k->nxo || k->nst || k->part || k->wpart || k->q2 || k->shs1 || k->ar || k->qseed || k->sqseed || p->slot[k->out].kind != SB_TEMP || nw[k->out] != 1)
+        if (k->hm > 1 || k->nxo || k->nst || k->part || k->wpart || k->q2 || k->shs1 || k->ar || k->qseed || k->sqseed || p->slot[k->out].kind != SB_TEMP || nw[k->out] != 1) {
+            if (getenv("NWC_KONST_LOG") && !strcmp(getenv("NWC_KONST_LOG"), "2"))
+                fprintf(stderr, "nwc konst: k%d kind %d never, hm %d nxo %d nst %d part %d %d q2 %d shs1 %d ar %d seeds %d %d out s%d kind %d nw %d\n", i, k->kind, k->hm, k->nxo, k->nst, k->part, k->wpart, k->q2, k->shs1, k->ar, k->qseed != 0, k->sqseed != 0, k->out, p->slot[k->out].kind, nw[k->out]);
             continue;
+        }
         const int n = nwc_kslots(p, k, sl);
         int ok = n > 1;
         for (int j = 0; j < n && ok; j++)
             ok = sl[j] == k->out || off[sl[j]] >= 0 || (p->slot[sl[j]].kind == SB_PARAM && !p->slot[sl[j]].wr);
         for (int x = 0; x < k->p.n && ok; x++) ok = k->p.x[x].k != X_RAND && !(k->p.x[x].k == X_LOAD && k->p.x[x].a == k->out && k->kind == K_MAP);
+        if (!ok && getenv("NWC_KONST_LOG") && !strcmp(getenv("NWC_KONST_LOG"), "2")) {
+            fprintf(stderr, "nwc konst: k%d kind %d not, reads", i, k->kind);
+            for (int j = 0; j < n; j++) fprintf(stderr, " s%d(%d%s%s)", sl[j], p->slot[sl[j]].kind, p->slot[sl[j]].wr ? "w" : "", off[sl[j]] >= 0 ? "k" : "");
+            fprintf(stderr, "\n");
+        }
         if (!ok) continue;
         kon[i] = 1, any = 1, off[k->out] = (int64_t)at, at += (nwc_slot_bytes(&p->slot[k->out]) + 255) & ~(size_t)255;
     }

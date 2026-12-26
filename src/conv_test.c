@@ -456,10 +456,10 @@ NWC_TEST(conv_wino);
    after the conv (find_epis), row-major and channels-last, odd and even widths: an inference graph of residual blocks against
    the reference */
 extern _Atomic int nwc_wino_outs;
-static void wout_run(float *o, int W, int res)
+static void wout_run(float *o, int W, int res, int C, int steps)
 {
-    enum { C = 64, D = 6, H = 10 };
-    static float x[2 * C * D * H * 16];
+    enum { D = 6, H = 10 };
+    static float x[2 * 64 * D * H * 16];
     const int64_t n = 2ll * C * D * H * W;
     for (int64_t i = 0; i < n; i++) x[i] = (float)sin((double)i * 0.37) + 0.3f * (float)cos((double)i * 0.011);
     nt w[3], g[2], b[2];
@@ -469,14 +469,16 @@ static void wout_run(float *o, int W, int res)
         if (i < 2) g[i] = nt_param(ng, 1, (int64_t[]){C}), nt_init_uniform(g[i], 0.8, 1.2, 5 + (uint64_t)i), b[i] = nt_param(nb, 1, (int64_t[]){C}), nt_init_uniform(b[i], -0.1, 0.1, 7 + (uint64_t)i);
     }
     const int pad[3] = {1, 1, 1};
-    nt_step_begin();
-    nt y = nt_conv(nt_input(NT_F32, 5, (int64_t[]){2, C, D, H, W}, x), w[0], nullptr, pad, nullptr, 1);
-    for (int i = 0; i < 2; i++) {
-        nt z = nt_conv(nt_silu(nt_group_norm(y, 4, g[i], b[i], 1e-5)), w[i + 1], nullptr, pad, nullptr, 1);
-        y = res ? nt_add(z, y) : nt_silu(nt_muls(z, 0.9));
+    for (int s = 0; s < steps; s++) {   /* (the second with the weights packed by the first) */
+        nt_step_begin();
+        nt y = nt_conv(nt_input(NT_F32, 5, (int64_t[]){2, C, D, H, W}, x), w[0], nullptr, pad, nullptr, 1);
+        for (int i = 0; i < 2; i++) {
+            nt z = nt_conv(nt_silu(nt_group_norm(y, 4, g[i], b[i], 1e-5)), w[i + 1], nullptr, pad, nullptr, 1);
+            y = res ? nt_add(z, y) : nt_silu(nt_muls(z, 0.9));
+        }
+        nt_out(y, o);
+        nt_step_end();
     }
-    nt_out(y, o);
-    nt_step_end();
     nt_free_all();
 }
 static int test_conv_wino_out(void)
@@ -490,7 +492,7 @@ static int test_conv_wino_out(void)
         const int W = c & 1 ? 15 : 16;
         const int64_t n = 2ll * 64 * 6 * 10 * W;
         nwc_set_backend(BK_REF);
-        wout_run(r, W, c >> 1);
+        wout_run(r, W, c >> 1, 64, 1);
         nwc_set_backend(BK_GPU);
         setenv("NWC_GEMM", "bf16", 1);
         for (int j = 0; j < 4; j++) {
@@ -498,7 +500,7 @@ static int test_conv_wino_out(void)
             if (m[j][1]) setenv("NWC_EPI_ALL", m[j][1], 1);
             nwc_jit_reset();
             const int o0 = nwc_wino_outs;
-            wout_run(a, W, c >> 1);
+            wout_run(a, W, c >> 1, 64, 1);
             double e = 0, mx = 0;
             for (int64_t i = 0; i < n; i++) e = fmax(e, fabs(a[i] - r[i])), mx = fmax(mx, fabs(r[i]));
             const int f = !(e / mx < 2e-2) || (j && nwc_wino_outs == o0);
@@ -514,6 +516,59 @@ static int test_conv_wino_out(void)
     return bad;
 }
 NWC_TEST_F(conv_wino_out, NWC_T_PLAIN);   /* (it sets NWC_GEMM / NWC_STORE_BF16 itself) */
+/* The residual blocks above as an inference program keeps them small (Studio's): a group norm's statistics of a map its conv's
+   epilogue computes added up there (lower.c stat_epi), the maps an MX writer reads channels-last (lower.c cl_qst; 48 channels: a
+   block half full), the weights packed once and the sums zeroed apart (lower.c pack_split). bf16 and with e4m3 inputs, odd and
+   even widths, maps stored f32 and bf16, two steps: against the reference, against the statistics as kernels of their own, and
+   bit for bit against each of the other two off */
+static int test_conv_infer_maps(void)
+{
+    if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return unsetenv("NWC_DCONV_ANY"), printf("  no GPU (the emulator would take minutes)\n"), NWC_SKIP;
+    static float r[2 * 64 * 6 * 10 * 16], a[4][2 * 64 * 6 * 10 * 16];
+    static const char *const off[4] = {"NWC_NONE", "NWC_STAT_EPI", "NWC_CL_QST", "NWC_PACK_SPLIT"};
+    char sf[] = "/tmp/nwc-eps-XXXXXX";
+    const int fd = mkstemp(sf);
+    static const char ln[] = "* 8.8.8\n";
+    if (fd < 0 || write(fd, ln, sizeof ln - 1) != (ssize_t)(sizeof ln - 1)) return printf("  FAIL: temp file\n"), 1;
+    close(fd);
+    int bad = 0;
+    setenv("NWC_SEARCH", "0", 1), setenv("NWC_EPI_ALL", "1", 1), setenv("NWC_GNFUSE_MX", "1", 1), setenv("NWC_SQ", "0", 1);
+    for (int c = 0; c < 24; c++) {
+        static const int Cs[3] = {32, 48, 64};
+        const int W = c & 1 ? 15 : 16, C = Cs[c / 2 % 3], s16 = c / 6 & 1, q = c >= 12;
+        if (q && !nwc_gpu_has(GPU_MXMMA)) continue;
+        const int64_t n = 2ll * C * 6 * 10 * W;
+        nwc_set_backend(BK_REF);
+        wout_run(r, W, 1, C, 1);
+        nwc_set_backend(BK_GPU);
+        setenv("NWC_GEMM", "bf16", 1);
+        if (s16) setenv("NWC_STORE_BF16", "0.000001", 1);
+        if (q) setenv("NWC_PREC", "auto", 1), setenv("NWC_PREC_SET", sf, 1);
+        int nk[4];
+        double d[4] = {0}, e = 0, mx = 0;
+        for (int j = 0; j < 4; j++) {
+            setenv(off[j], "0", 1);
+            if (j == 1) setenv("NWC_PACK_SPLIT", "0", 1);   /* (as the last: the kernels of the statistics alone more) */
+            nwc_jit_reset();
+            wout_run(a[j], W, 1, C, 2);
+            nk[j] = nt_mem_last().kernels;
+            unsetenv(off[j]), unsetenv("NWC_PACK_SPLIT");
+            for (int64_t i = 0; i < n; i++) d[j] = fmax(d[j], fabs(a[j][i] - a[0][i]));
+        }
+        for (int64_t i = 0; i < n; i++) e = fmax(e, fabs(a[0][i] - r[i])), mx = fmax(mx, fabs(r[i]));
+        const double tol = q ? 1.2e-1 : 2e-2;
+        const int f = !(e / mx < tol) || !(d[1] / mx < tol / 4) || d[2] != 0 || d[3] != 0 || nk[1] <= nk[3];
+        printf("  %d channels, width %d, %s, store %s: %d kernels (%d %d %d with one off), max rel diff to the reference %.1e, to statistics apart %.1e, row-major %.1e, packed every step %.1e%s\n",
+               C, W, q ? "e4m3" : "bf16", s16 ? "bf16" : "f32", nk[0], nk[1], nk[2], nk[3], e / mx, d[1] / mx, d[2] / mx, d[3] / mx, f ? " FAIL" : "");
+        bad |= f;
+        unsetenv("NWC_STORE_BF16"), unsetenv("NWC_PREC_SET"), unsetenv("NWC_GEMM"), setenv("NWC_PREC", "f32", 1);
+    }
+    unlink(sf);
+    unsetenv("NWC_SEARCH"), unsetenv("NWC_DCONV_ANY"), unsetenv("NWC_EPI_ALL"), unsetenv("NWC_GNFUSE_MX"), unsetenv("NWC_SQ");
+    nwc_jit_reset(), nwc_set_backend(BK_CPU);
+    return bad;
+}
+NWC_TEST_F(conv_infer_maps, NWC_T_PLAIN);   /* (it sets the formats itself) */
 /* Winograd's accuracy against the direct conv's, both bf16, on random data (x uniform in [-1, 1], weights He-scaled): the
    relative RMS and max error of the forward conv and the data gradient against the f64 reference, per channel count.
    Winograd rounds V = B^T d B (sums of 8 inputs) and U = G g G^T to bf16 where the direct conv rounds d and g: a few

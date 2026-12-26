@@ -1658,11 +1658,11 @@ static char *site_set(int nr, nt_node *const *roots, const int *kinds, const sit
             const int hit = lo >= 0 ? i >= lo && i <= hi : pt[0] == '@' ? !strcmp(nm[i], pt + 1) : pt[0] == '~' ? strstr(nm[i], pt + 1) != nullptr : !strcmp(pt, "*") || strstr(site_op(&S[i], op, sizeof op), pt);
             nhit += hit, ghit += hit && S[i].t->op == OP_MATMUL;
             if (!hit || head[i] || fm[S[i].kind] == '.') continue;
-            if (strchr("xyefgnmv", fm[S[i].kind]) && S[i].t->op != OP_MATMUL) continue;   /* (the mixed choices a GEMM's alone) */
+            if (strchr("xyegnmv", fm[S[i].kind]) && S[i].t->op != OP_MATMUL) continue;   /* (the mixed choices a GEMM's alone; f elsewhere is f32) */
             o[i] = fm[S[i].kind], nset++;
         }
-        if (nhit && !ghit && strict && !opt && strpbrk(fm, "xyefgnmv"))   /* (a letter no site it names takes: not silently dropped) */
-            nwc_fail("NWC_PREC_SET %s: \"%s %s\": x y e f g n m v are a GEMM site's formats, and the line names no GEMM site", fs, pt, fm);
+        if (nhit && !ghit && strict && !opt && strpbrk(fm, "xyegnmv"))   /* (a letter no site it names takes: not silently dropped) */
+            nwc_fail("NWC_PREC_SET %s: \"%s %s\": x y e g n m v are a GEMM site's formats, and the line names no GEMM site", fs, pt, fm);
         if (!nhit && strict && !opt) nwc_fail("NWC_PREC_SET %s: \"%s\" names no site of this graph (%d sites; NWC_PREC_SITES lists them)", fs, pt, ns);
         if (!nhit) nskip++;
     }

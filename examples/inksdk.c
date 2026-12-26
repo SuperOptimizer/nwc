@@ -295,14 +295,15 @@ int main(int argc, char **argv)
     for (int i = 3; i + 1 < argc; i++)
         if (!strcmp(argv[i], "--tile")) {
             pt.tile = atoi(argv[i + 1]), pt.stride = (int)((int64_t)p->stride * pt.tile / p->tile);
-            if ((p->fam != INK_INK9UM && !r3d) || pt.tile < 64 || pt.tile % (p->fam == INK_DINO3D || p->fam == INK_READER5 ? 64 : 32))
-                return fprintf(stderr, "inksdk: --tile: a multiple of 32 (dino3d, reader5: 64), the ink_9um, 2.4 um, gambiarra and reader5 nets only\n"), 2;
+            if (p->fam == INK_STUDIO && pt.tile > 128 && pt.tile % 32 == 0) { pt.stride = pt.tile - 64; continue; }   /* (its crop less 32 px of overlap) */
+            if ((p->fam != INK_INK9UM && !r3d && p->fam != INK_STUDIO) || pt.tile < 64 || (p->fam == INK_STUDIO && pt.tile != 128) || pt.tile % (p->fam == INK_DINO3D || p->fam == INK_READER5 ? 64 : 32))
+                return fprintf(stderr, "inksdk: --tile: a multiple of 32 (dino3d, reader5: 64), the ink_9um, 2.4 um, gambiarra and reader5 nets, studio from 128\n"), 2;
         }
     for (int i = 3; i + 1 < argc; i++)
         if (!strcmp(argv[i], "--stride")) {
             pt.stride = atoi(argv[i + 1]);
-            if ((!r3d && p->fam != INK_STUDIO) || pt.stride < 1 || pt.stride > (p->fam == INK_STUDIO ? 96 : pt.tile))
-                return fprintf(stderr, "inksdk: --stride: 1 to the tile (studio: 96), not the ink_9um nets\n"), 2;
+            if ((!r3d && p->fam != INK_STUDIO) || pt.stride < 1 || pt.stride > (p->fam == INK_STUDIO ? pt.tile - 32 : pt.tile))
+                return fprintf(stderr, "inksdk: --stride: 1 to the tile (studio: its crop, tile - 32), not the ink_9um nets\n"), 2;
         }
     p = &pt;
     const char *models = nullptr, *ckpt = nullptr, *volf = nullptr, *zarr = nullptr, *out = nullptr, *ref = nullptr, *tiles = nullptr;
@@ -355,12 +356,10 @@ int main(int argc, char **argv)
         dir = INK_FORWARD;
     }
     if (p->fam == INK_STUDIO && !strcmp(argv[1], "run")) {
-        if (!batch) batch = 16;
+        if (!batch) batch = pt.tile <= 128 ? 16 : pt.tile <= 256 ? 4 : pt.tile <= 384 ? 2 : 1;
         /* (src/prectab.inc's studio line is keyed by the graph, which every studio checkpoint shares, and judged on one of them:
            the others, and --ckpt, run it only when asked) */
         if (!prec) prec = !ckpt && !strcmp(p->id, "studio@softloss-20261023") ? "mixed" : "16bit";
-        if (!strcmp(prec, "16bit")) setenv("NWC_PREC_TABLE", "none", 1);
-        else nt_prec_net("studio");   /* (its table line: one orphaned by a graph change is reported) */
         printf("inksdk: studio in %s\n", !strcmp(prec, "16bit") ? "16 bits (--prec 16bit)" : "8 and 16 bits (--prec mixed)");
     }
     char cpath[1024];
@@ -370,6 +369,7 @@ int main(int argc, char **argv)
     ink_model *m = ink_model_open(p, ckpt, batch);
     if (!m) return 1;
     if (p->fam == INK_READER5) printf("inksdk: reader5, --prec %s\n", ink_formats(m, prec));
+    if (p->fam == INK_STUDIO && prec) ink_formats(m, prec);
     printf("inksdk: %s (%s), %.1fM parameters, batch %d, %s in %.1f s\n", p->id, ink_family_name(p->fam), (double)ink_model_nparams(m) / 1e6,
            ink_model_batch(m), ckpt ? ckpt : "random weights", ink_now() - t0);
 

@@ -641,6 +641,13 @@ void nwc_conv_grid(const kern *k, unsigned grid[3], unsigned block[3], size_t *s
         else grid[0] = (unsigned)c.chunks, grid[1] = (unsigned)(c.Cip / 32), grid[2] = (unsigned)(c.Cop / 32), *zero = c.chunks > 1 && !c.za;   /* (a later z-chunk adds) */
         return;
     }
+    if (k->zs) {   /* (the sums' zeros: blocks of 256 threads for the largest) */
+        int64_t m = k->p.prog->slot[k->out].numel;
+        for (int j = 0; j < k->nst; j++) m = k->p.prog->slot[k->sts[j]].numel > m ? k->p.prog->slot[k->sts[j]].numel : m;
+        m = cdiv(m, 256);
+        grid[0] = (unsigned)(m < 1 ? 1 : m > 1024 ? 1024 : m), block[0] = 256;
+        return;
+    }
     if (k->kind == K_CONVW) {
         nt_dtype dt;
         (void)dt;
@@ -664,6 +671,10 @@ int nwc_conv_bf(const kern *k)
 void nwc_conv_desc(const kern *k, char *buf, size_t n)
 {
     dplan c;
+    if (k->zs) {
+        snprintf(buf, n, "zero %d", k->nst + 1);
+        return;
+    }
     plan(k, &c);
     snprintf(buf, n, "%s %s %lldx%lld %lldx%lldx%lld n%lld", k->kind == K_CONVW ? (c.wgq ? "wgq" : "convw") : c.wg ? "dconv-wgrad" : k->bd ? (k->dph[0] ? "dgrad-ph" : "dgrad") : "dconv",
              c.mx == 2 ? (c.sq ? (c.tp ? "mxf4tpq" : c.sp ? "mxf4spq" : "mxf4q") : c.tp ? "mxf4tp" : c.sp ? "mxf4sp" : "mxf4") : c.mx && c.w4 ? (c.sq ? "mx4q" : "mx4f8") : c.mx ? (c.sq ? (c.sp ? "mxf8spq" : "mxf8q") : c.sp ? "mxf8sp" : "mxf8") : c.sp ? "bf16sp" : c.wino ? "wino-bf16" : c.bf ? "bf16" : "f32",
@@ -2216,6 +2227,8 @@ static void fwd_epilogue(sbuf *b, const jprog *p, const kern *k, const dplan *c,
                         if (k->nos) ;   /* (lower.c find_qcat: only its stored format, q2) */
                         else if (ep2) sb(b, "                zp%d = t%d;\n", x, k->oex);
                         else sb(b, "                b%d[o + %lld] = t%d;\n", k->out, x ? (long long)out_dx(p, k) : 0ll, k->oex);
+                        /* (the statistics below are the stored value's: lower.c stat_epi) */
+                        if (k->nst && !qt) sb(b, "                d%d_%d_%d = t%d;\n", i, j, 2 * h + x, k->oex);
                         /* (the stored format's value, from this one: quantised after the loop by fwd_store_q) */
                         if (qt) sb(b, "                {\n                    const float ev = t%d;\n%s                    d%d_%d_%d = t%d;\n                }\n", k->oex, qt, i, j, 2 * h + x, k->q2x);
                         sb(b, "            }\n");
@@ -5091,6 +5104,15 @@ static char *emit_conv(const jprog *p, int ki, const char *name)
     sbuf b = {0};
     sb(&b, "%s", "");
     kname = name;
+    if (k->zs) {
+        header(&b, p, ki, 256, 1);
+        for (int i = -1; i < k->nst; i++) {
+            const int s = i < 0 ? k->out : k->sts[i];
+            sb(&b, "    for (int64_t e = (int64_t)blockIdx.x * 256 + threadIdx.x; e < %lldll; e += (int64_t)gridDim.x * 256) b%d[e] = 0.f;\n", (long long)p->slot[s].numel, s);
+        }
+        sb(&b, "}\n");
+        return b.s;
+    }
     if (c.wgq) (k->kind == K_CONVW ? emit_wgq_prep : emit_wgq_mm)(&b, p, ki, &c);
     else if (k->kind == K_CONVW) (c.t5 ? emit_pack_t5 : c.mx ? (c.sp ? emit_pack_mxsp : emit_pack_mx) : c.sp ? emit_pack_sp : c.wino ? emit_pack_wino : emit_pack)(&b, p, ki, &c);
     else if (c.wg) (c.bf ? emit_wg_bf16 : emit_wg_f32)(&b, p, ki, &c);

@@ -1019,8 +1019,17 @@ static int cl_gview(const lw *L, const nt_node *u, int k)
     }
     return is_elem(u->op) && !is_kernel_op(u) && u->rank == 3 && nwc_numel(u) == nwc_numel(t);
 }
+/* (an MX writer reads a channels-last map a block of 32 channels at once, in registers (emit.c qst_v32), a row-major one a value a
+   plane apart through shared memory: Studio's group norm + SiLU writers of 48 and 96 channels ran at 3 to 6 times their floor.
+   Inference graphs. NWC_CL_QST=0: a writer keeps what it reads row-major) */
+static int cl_qst(const nt_node *u)
+{
+    const char *e = getenv("NWC_CL_QST");
+    return cl_maps == 1 && is_qst(u) && u->rank == 5 && !(e && !strcmp(e, "0"));
+}
 static int cl_reader(const lw *L, const nt_node *u, int k)
 {
+    if (k == 0 && cl_qst(u)) return 1;
     if (cl_maps == 1 && (cl_split(u) || cl_gview(L, u, k))) return 1;
     if (cl_maps && is_elem(u->op) && !is_kernel_op(u) && u->rank == 5 && nwc_numel(u) >= nwc_numel(u->in[k])) return 1;   /* (not a reduction: a pool) */
     if (!dconv_ok(L, u)) return 0;
@@ -1044,7 +1053,7 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
     /* (a map that is not stored is computed again in each kernel that reads it: it reads channels-last only if all of those
        do. A norm's gradient computed again in the reduction of its statistics walked a channels-last operand along x: with
        NWC_CL_MAPS=2 ufsm_tiny's train step 98 ms, 81 with this rule; winding's encoder 1004 -> 970 ms a cube) */
-    char *cap = malloc((size_t)n), *live = calloc((size_t)n + 1, 1);
+    char *cap = malloc((size_t)n), *live = calloc((size_t)n + 1, 1), *qr = calloc((size_t)n + 1, 1);   /* (qr: an MX writer reads it) */
     memset(cap, 1, (size_t)n);
     /* (what only the sums in a conv's epilogue read - find_stats: the reshape into groups, a variance's squares - is no reader
        of the conv's buffer: the group norm's statistics kept every normed conv output row-major, transposed by the map after
@@ -1058,9 +1067,15 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
         if (cst && !live[i] && L->slot[i] < 0) continue;
         for (int k = 0; k < u->nin; k++) live[u->in[k]->lix - 1] = 1;
         const int inl = L->slot[i] < 0 && ((is_elem(u->op) && !is_kernel_op(u)) || (u->op == OP_RESHAPE && cl_gview(L, u, 0)));
+        const int mxr = (cl_qst(u) && L->slot[i] >= 0 && u->a[0] != NT_FMT_BF16) || (inl && qr[i]);
+        for (int k = 0; mxr && k < u->nin; k++) qr[u->in[k]->lix - 1] = 1;
         for (int k = 0; k < u->nin; k++) {
             const int j = u->in[k]->lix - 1;
-            if (!cl_reader(L, u, k) || (inl && !cap[i])) ok[j] = 0, cap[j] = 0;
+            const int rm = !cl_reader(L, u, k) || (inl && !cap[i]);
+            if (rm && getenv("NWC_CL_LOG") && nwc_numel(u->in[k]) >= atoll(getenv("NWC_CL_LOG")) && (ok[j] || L->slot[j] < 0))
+                fprintf(stderr, "nwc cl: node %d %s slot %d: row-major for node %d %s rank %d slot %d%s\n", j, nwc_op_name[u->in[k]->op], L->slot[j], i, nwc_op_name[u->op], u->rank,
+                        L->slot[i], inl && !cap[i] ? " (itself read by a row-major reader)" : "");
+            if (rm) ok[j] = 0, cap[j] = 0;
         }
     }
     free(cap), free(live);
@@ -1068,10 +1083,12 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
         if (ok[i] && L->g.users[i]) {
             jslot *q = &L->p->slot[L->slot[i]];
             const nt_node *t = L->g.list[i];
-            q->cl = (t->shape[1] + 3) / 4 * 4;
+            /* (an MX writer's operand: whole blocks of 32, a position's first channel at a multiple of 32) */
+            const int64_t m = qr[i] && t->shape[1] > 32 ? 32 : 4;
+            q->cl = (t->shape[1] + m - 1) / m * m;
             q->numel = nwc_numel(t) / t->shape[1] * q->cl;
         }
-    free(ok);
+    free(ok), free(qr);
 }
 
 /* the tensors of a size comparable to big (an eighth or more) an elementwise expression reads through movement ops: distinct
@@ -1671,11 +1688,27 @@ static int stat_bigld(const lw *L, const nt_node *t, const nt_node *y, int depth
     int seen[64], ns = 0;
     return stat_bigsum(L, t, y, depth, seen, &ns) * 4 >= nwc_numel(y);
 }
-/* the direct conv below the operand t, through elementwise ops and reshapes */
+/* the map z a forward conv's epilogue computes from its sums and stores (find_epis: a residual sum, h + x): the epilogue adds up z's
+   statistics too, a group norm after it reads z once, not three times. Not with a stored format of z beside it (the epilogue's
+   values are that format's by then). Inference graphs: on a training step's nothing has been measured. NWC_STAT_EPI=0: a kernel
+   of their own, =1: every graph */
+static int stat_epi(const lw *L, const nt_node *z)
+{
+    const int c = L->ep[z->lix - 1] - 1;
+    const char *e = getenv("NWC_STAT_EPI");
+    if (c < 0 || (e && !strcmp(e, "0")) || L->g.list[c]->op != OP_CONV || !dconv_fwd(L, L->g.list[c]) || conv_fma(L, L->g.list[c])) return 0;
+    for (int j = 0; j < L->g.n; j++) {
+        if (L->ep[j] == -z->lix) return 0;
+        if (!e && (L->g.list[j]->op == OP_CONV_BWD_DATA || L->g.list[j]->op == OP_CONV_BWD_WEIGHT)) return 0;
+    }
+    return 1;
+}
+/* the direct conv below the operand t, through elementwise ops and reshapes (or the map its epilogue stores: stat_epi) */
 static nt_node *stat_conv(const lw *L, nt_node *t, int depth)
 {
     if (depth > 64) return nullptr;
     if (L->fqx[t->lix - 1]) return nullptr;   /* (a data gradient's epilogue expression: its statistics are its channel sums) */
+    if (L->slot[t->lix - 1] >= 0 && !is_leaf(t) && stat_epi(L, t)) return t;
     if (L->slot[t->lix - 1] >= 0) {   /* (a strided data gradient's phases add no statistics) */
         const nt_node *c = L->fq[t->lix - 1] ? t->in[0] : t;
         return !is_leaf(t) && (dconv_fwd(L, t) || L->fq[t->lix - 1]) && !(c->op == OP_CONV_BWD_DATA && conv_strided(c)) ? t : nullptr;
@@ -2005,9 +2038,10 @@ static void find_qcat(lw *L, const int *mat, int nr, nt_node *const *roots, int 
     }
 }
 
+static const char *mx_switch(const char *name, const char *mx);
 static void find_stats(lw *L)
 {
-    const char *e = getenv("NWC_NO_GNFUSE"), *xe = getenv("NWC_GNFUSE_MX");
+    const char *e = getenv("NWC_NO_GNFUSE"), *xe = mx_switch("NWC_GNFUSE_MX", "1");
     if ((e && strcmp(e, "0")) || (L->sched & SC_NOGN)) return;
     /* (not into a block-scaled conv's epilogue (e4m3 / e2m1 weights): its exact sums took more than the 27-tap mma - mega2's student
        at P512 (RTX PRO 6000, job 1180): its e2m1-input convs 876 -> 591 ms a step, all its kernels 2302 -> 1943, the statistics
@@ -2017,6 +2051,10 @@ static void find_stats(lw *L)
     for (int i = 0; i < L->g.n; i++) {
         nt_node *s = L->g.list[i], *v, *m;
         nt_node *y2 = L->slot[i] >= 0 && L->p->slot[L->slot[i]].kind == SB_TEMP ? m2_match(L, s, &v, &m) : nullptr;
+        if (y2 && xe && !mxf) {   /* (NWC_GNFUSE_MX=0: the variance neither; unset, only the mean is a kernel of its own) */
+            const nt_node *c = L->ep[y2->lix - 1] > 0 ? L->g.list[L->ep[y2->lix - 1] - 1] : L->fq[y2->lix - 1] ? y2->in[0] : y2;
+            if (c->op == OP_CONV && c->a[5] != NWC_W_BF16 && is_qst(c->in[0])) continue;
+        }
         if (y2 && cnt[y2->lix - 1] <= 1) {
             L->m2_of[i] = y2->lix - 1, cnt[y2->lix - 1] += 2;
             continue;
@@ -2026,7 +2064,7 @@ static void find_stats(lw *L)
         nt_node *y = stat_conv(L, s->in[0], 0);
         if (!y || y->rank != 5 || y->shape[0] != s->shape[0] || y->shape[1] % s->shape[1] || cnt[y->lix - 1] == 3) continue;
         if (!mxf) {   /* (a block-scaled conv: its statistics a kernel of their own, below) */
-            const nt_node *c = L->fq[y->lix - 1] ? y->in[0] : y;
+            const nt_node *c = L->ep[y->lix - 1] > 0 ? L->g.list[L->ep[y->lix - 1] - 1] : L->fq[y->lix - 1] ? y->in[0] : y;
             /* (its weights e4m3 with an input that is not an MX format: the bf16 mma - NWC_PREC=auto's rules on an inference
                graph. NWC_GNFUSE_W8=0: not fused, by the weights' format alone) */
             const char *w8 = getenv("NWC_GNFUSE_W8");
@@ -3468,7 +3506,7 @@ static void find_epis(lw *L, int *mat, int nr, nt_node *const *roots)
             const nt_node *w = y->in[1];
             const int64_t ci = w->rank == 5 ? w->shape[1] : 0, co = w->rank == 5 ? w->shape[0] : 0;
             const int k3 = w->rank == 5 && w->shape[2] == 3 && w->shape[3] == 3 && w->shape[4] == 3;
-            const char *we = getenv("NWC_WINO"), *ea = getenv("NWC_EPI_ALL");
+            const char *we = getenv("NWC_WINO"), *ea = mx_switch("NWC_EPI_ALL", "1");
             const int wino = k3 && ci >= 64 && co >= 64 && !(we && !strcmp(we, "0"));
             const int nb = getenv("NWC_EPI_NBIG") ? atoi(getenv("NWC_EPI_NBIG")) : 2;
             if (!(ea && strcmp(ea, "0")) && (wino || (ci && co && (ci < 8 || co < 8)) || nbig > nb)) {
@@ -3891,6 +3929,12 @@ static int s16_now(void)
 {
     const char *g = getenv("NWC_GEMM");
     return store16 && g && !strcmp(g, "bf16");
+}
+/* a switch of NWC_EPI_ALL's, NWC_GNFUSE_MX's or NWC_SQ's kind: the environment's, else what an 8-bit program (nt_store16(NT_S16_MX)) wants */
+static const char *mx_switch(const char *name, const char *mx)
+{
+    const char *e = getenv(name);
+    return e ? e : store16 == NT_S16_MX && s16_now() ? mx : nullptr;
 }
 /* a Winograd conv's products in f16 (kern whf: set here, once, for the conv and its packed weights; conv_cu.c, "Winograd's
    products in f16"): NWC_WINO_F16, else nt_store16's */
@@ -4769,6 +4813,40 @@ static void gsplit(jprog *p)
         j++;
     }
 }
+/* a conv's packing kernel also zeroes the sums its conv's epilogue adds to (a group norm's statistics), so it ran every step though
+   an inference program's weights stay as they are: the zeroing a kernel of its own, and the packing reads parameters alone
+   (jit.c konst_find: once). Studio (223 M parameters, 57 such convs): 10.6 ms of 287 a step on an RTX 5080 Laptop.
+   NWC_PACK_SPLIT=0: together */
+static void pack_split(jprog *p)
+{
+    const char *e = getenv("NWC_PACK_SPLIT"), *ke = getenv("NWC_KONST");
+    if ((e && !strcmp(e, "0")) || (ke && !strcmp(ke, "0"))) return;
+    for (int i = 0; i < p->nk; i++) {
+        kern *k = &p->k[i];
+        if (k->kind != K_CONVW || !k->nst || k->zs || k->nxo || k->part || k->wxd) continue;
+        int ok = 1;
+        for (int x = 0; x < k->p.n && ok; x++) {
+            if (k->p.x[x].k == X_RAND) ok = 0;
+            if (k->p.x[x].k != X_LOAD) continue;
+            int st = 0;
+            for (int j = 0; j < k->nst; j++) st |= k->sts[j] == k->p.x[x].a;
+            ok = st || (p->slot[k->p.x[x].a].kind == SB_PARAM && !p->slot[k->p.x[x].a].wr);
+        }
+        if (!ok) continue;
+        kern z = *k;
+        z.p = (xpool){0}, z.p.prog = k->p.prog, z.zs = 1, z.lop = k->lop ? strdup(k->lop) : nullptr, z.pv = nullptr, z.npv = 0, z.hsl = nullptr, z.root = 0;
+        z.out = k->sts[0], z.nst = k->nst - 1;
+        for (int j = 0; j < z.nst; j++) z.sts[j] = k->sts[j + 1], x_load(&z.p, z.sts[j], x_ci(&z.p, 0));
+        for (int x = 0; x < k->p.n; x++)
+            for (int j = 0; j < k->nst; j++)
+                if (k->p.x[x].k == X_LOAD && k->p.x[x].a == k->sts[j]) k->p.x[x] = (xn){.k = X_CF, .ty = TY_F, .a = -1, .b = -1, .c = -1};
+        k->nst = 0;
+        p->k = realloc(p->k, (size_t)(p->nk + 1) * sizeof *p->k);
+        if (!p->k) nwc_fail("out of memory");
+        memmove(&p->k[i + 2], &p->k[i + 1], sizeof *p->k * (size_t)(p->nk - i - 1));
+        p->k[i + 1] = z, p->nk++, i++;
+    }
+}
 static int rf_dbg(void) { const char *e = getenv("NWC_REDFUSE_DEBUG"); return e && strcmp(e, "0"); }
 static void redfuse(jprog *p)
 {
@@ -5160,7 +5238,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     {
         const char *nm = getenv("NWC_NO_MXMMA"), *gm = getenv("NWC_GEMM");
         /* (an e4m3 mma: block-scaled on sm_120a, plain on Ada; none before sm_89) */
-        const char *sqe = getenv("NWC_SQ");   /* (NWC_SQ=0: none staged, each stored once by a QST kernel) */
+        const char *sqe = mx_switch("NWC_SQ", "0");   /* (NWC_SQ=0: none staged, each stored once by a QST kernel) */
         const int on = backend == BK_GPU && !(nm && strcmp(nm, "0")) && gm && !strcmp(gm, "bf16") && nwc_gpu_has(GPU_F8MMA) && !(sqe && !strcmp(sqe, "0"));
         for (int i = 0; on && i < n; i++) {
             nt_node *t = L.g.list[i];
@@ -5389,6 +5467,11 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
                     if (!p->k[j].lop) p->k[j].lop = strdup(op), p->k[j].lid = on->id + 1;
             }
         }
+    }
+    {
+        int asg = 0;
+        for (int r = 0; r < nr; r++) asg |= kinds[r] == 1;
+        if (backend == BK_GPU && !asg) pack_split(p);
     }
     if (backend == BK_GPU) gemm_rowstats(p);
     if (backend == BK_GPU) gsplit(p);

@@ -359,7 +359,10 @@ void nt_prec_net(const char *name);
 void nt_prec_file(const char *path);
 /* 1: the inference steps built from here on keep their large buffers (0.1 MB or more) in bf16 and run Winograd convs' products in
    f16, where they compute in 16 bits (on the GPU, not NWC_PREC=off's f32) and the environment (NWC_STORE_BF16, NWC_WINO_F16) does
-   not say otherwise: for a net judged so, its values well inside f16's range. 0: as before */
+   not say otherwise: for a net judged so, its values well inside f16's range. NT_S16_MX: also as a net of residual blocks with 8-bit
+   convs runs fastest (NWC_EPI_ALL=1, NWC_GNFUSE_MX=1, NWC_SQ=0: each conv writes the map after it, adds up its group norm's
+   statistics and reads its 8-bit input as stored once). 0: as before */
+enum { NT_S16 = 1, NT_S16_MX = 2 };
 void nt_store16(int on);
 static inline int nt_save(const char *path) { return nt_save_opt(path, nullptr); }
 static inline int nt_load(const char *path) { return nt_load_opt(path, nullptr); }

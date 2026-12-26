@@ -11,7 +11,11 @@
    outside the image reflect-padded (numpy's reflect, of the cropped part); uint8 clamped to 200, / 255; the central 96 px
    of the sigmoid, weighted by a pixel-centred Hann window (0.5 - 0.5 cos(2 pi (i + .5) / 96), outer product); the
    weighted mean where the weight is positive, 0 where all 16 planes are 0. A window whose central 96 px hold only such
-   pixels is not run. */
+   pixels is not run.
+
+   Larger windows (profile tile over 128, inksdk --tile): the same 16 px left out at each side; the crops overlap by crop - stride
+   px, 32 unless --stride says otherwise, and are joined there under half a cosine. A pixel is computed 1.8 times at 256 and 1.4
+   times at 384, not 4 times. Not the author's setting: the group norms' means are then a larger window's. */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,7 +24,7 @@
 
 /* arch: widths[5], encoder blocks[5], decoder blocks[4]; default the released network */
 static const int ARCH[14] = {48, 96, 192, 384, 640, 2, 3, 4, 5, 6, 3, 3, 2, 2};
-enum { PL = 16, T = 128, K = 96, OFF = 16 };
+enum { PL = 16, T = 128, K = 96, OFF = 16 };   /* (T, K: the author's window and its crop; the pipeline's are the profile's) */
 
 static double DROPS[5] = {.02, .05, .10, .15, .20};   /* Dropout3d of the residual branches, per stage (training) */
 static int TRAIN;          /* building a training step: Dropout3d on */
@@ -129,16 +133,17 @@ static int64_t reflect(int64_t l, int64_t L)   /* numpy's reflect padding of an 
 typedef struct {
     const uint8_t *vol;
     int64_t H, W, z0;
-    int d, hann, nx;
+    int d, hann, nx, T, K;
     const int64_t *ys, *xs, *todo;
-    const float *k96;
+    const float *kw;
     float *res, *wt;
 } job;
 static void prep_tile(void *v, int64_t i, float *xi)
 {
     const job *j = v;
     const int64_t H = j->H, W = j->W, y0 = j->ys[j->todo[i] / j->nx] - OFF, x0 = j->xs[j->todo[i] % j->nx] - OFF;
-    int64_t ry[T], rx[T];
+    const int T = j->T;
+    int64_t *const ry = malloc(sizeof *ry * (size_t)(2 * T)), *const rx = ry + T;
     for (int pass = 0; pass < 2; pass++) {   /* the window's rows / columns in the image, reflected in the crop */
         const int64_t o = pass ? x0 : y0, len = pass ? W : H, a = o > 0 ? o : 0, b = o + T < len ? o + T : len;
         int64_t *r = pass ? rx : ry;
@@ -152,28 +157,30 @@ static void prep_tile(void *v, int64_t i, float *xi)
                 xi[(z * T + y) * T + x] = (float)(u < 200 ? u : 200) / 255.0f;
             }
     }
+    free(ry);
 }
 static void blend_tile(void *v, int64_t i, const float *prob)
 {
     const job *j = v;
     const int64_t y0 = j->ys[j->todo[i] / j->nx], x0 = j->xs[j->todo[i] % j->nx];
+    const int T = j->T, K = j->K;
     for (int y = 0; y < K && y0 + y < j->H; y++)
         for (int x = 0; x < K && x0 + x < j->W; x++) {
             const int64_t o = (y0 + y) * j->W + x0 + x;
             const float q = prob[(y + OFF) * T + x + OFF];
-            if (j->hann) j->res[o] += q * j->k96[y * K + x], j->wt[o] += j->k96[y * K + x];
+            if (j->hann) j->res[o] += q * j->kw[y * K + x], j->wt[o] += j->kw[y * K + x];
             else j->res[o] = q;
         }
 }
 static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid)
 {
     if (D < PL) { fprintf(stderr, "ink: studio needs %d layers\n", PL); return -1; }
-    const int st = m->p->stride;
+    const int st = m->p->stride, T = m->p->tile, K = T - 2 * OFF;
     const int64_t z0 = D / 2 - 7 < D - PL ? D / 2 - 7 : D - PL;
     uint8_t *ok = calloc((size_t)(H * W), 1);
     for (int64_t z = z0; z < z0 + PL; z++)
         for (int64_t i = 0; i < H * W; i++) ok[i] |= vol[z * H * W + i] != 0;
-    /* window starts: range(0, n, stride) and n - 96 (hann), sorted, unique */
+    /* window starts: range(0, n, stride) and n - crop (hann), sorted, unique */
     int64_t *ys = malloc(sizeof(int64_t) * (size_t)(H / st + 3)), *xs = malloc(sizeof(int64_t) * (size_t)(W / st + 3));
     int ny = 0, nx = 0;
     const int hann = st != K;
@@ -181,7 +188,7 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
         const int64_t n = pass ? W : H, last = n - K > 0 ? n - K : 0;
         int64_t *s = pass ? xs : ys;
         int c = 0;
-        for (int64_t v = 0; v < n; v += st) s[c++] = v;
+        for (int64_t v = 0; v < n && (T == 128 || v <= last); v += st) s[c++] = v;   /* (the author's go on past the last whole crop) */
         if (hann) {   /* insert n - 96 in order unless present */
             int j = 0;
             while (j < c && s[j] < last) j++;
@@ -198,23 +205,25 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
         for (int64_t y = y0; y < y0 + K && y < H && !any; y++) any = memchr(ok + y * W + x0, 1, (size_t)(x0 + K < W ? K : W - x0)) != nullptr;
         if (any) todo[nt_++] = i;
     }
-    float k96[K * K];
+    float *kw = malloc(sizeof(float) * (size_t)(K * K)), *k1 = malloc(sizeof(float) * (size_t)K);
+    const double V = T == 128 ? K / 2. : K - st;   /* (the ramp at each end: at 128 the author's, half the crop whatever the stride) */
+    for (int i = 0; i < K; i++) {
+        const double e = fmin(i, K - 1 - i) + .5;
+        k1[i] = (float)(e < V ? 0.5 - 0.5 * cos(M_PI * e / V) : 1);
+    }
     for (int i = 0; i < K; i++)
-        for (int j = 0; j < K; j++) {
-            const double a = 0.5 - 0.5 * cos(2 * M_PI * (i + 0.5) / K), b = 0.5 - 0.5 * cos(2 * M_PI * (j + 0.5) / K);
-            k96[i * K + j] = (float)a * (float)b;
-        }
+        for (int j = 0; j < K; j++) kw[i * K + j] = k1[i] * k1[j];
     float *res = malloc(sizeof(float) * (size_t)(H * W)), *wt = malloc(sizeof(float) * (size_t)(H * W));
     for (int d = 1; d <= 2; d++) {
         float *out = d == 1 ? fwd : rev;
         if (!(dir & d) || !out) continue;
         memset(res, 0, sizeof(float) * (size_t)(H * W)), memset(wt, 0, sizeof(float) * (size_t)(H * W));
-        ink_run_piped(m, nt_, prep_tile, blend_tile, &(job){vol, H, W, z0, d, hann, nx, ys, xs, todo, k96, res, wt});
+        ink_run_piped(m, nt_, prep_tile, blend_tile, &(job){vol, H, W, z0, d, hann, nx, T, K, ys, xs, todo, kw, res, wt});
         for (int64_t i = 0; i < H * W; i++)
             out[i] = !ok[i] ? 0.0f : hann ? (wt[i] > 0 ? res[i] / fmaxf(wt[i], 1e-12f) : 0.0f) : res[i];
     }
     if (valid) memcpy(valid, ok, (size_t)(H * W));
-    free(todo), free(ok), free(ys), free(xs), free(res), free(wt);
+    free(todo), free(ok), free(ys), free(xs), free(res), free(wt), free(kw), free(k1);
     return nt_ * (((dir & 1) && fwd) + ((dir & 2) && rev));
 }
 

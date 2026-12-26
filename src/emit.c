@@ -1010,16 +1010,21 @@ static int qst_v32(const kern *k, int *lds)
         for (int t = 0; t < 3; t++) {
             int64_t v[2 * NT_MAXDIM + 4] = {0};
             for (int d = 0; d < r; d++) v[d] = t == 0 ? 0 : t == 1 ? (k->shape[d] > 1) : k->shape[d] - 1;
+            uint32_t lc = 0xffffffffu;   /* (the channels it is read on) */
             if (cat) {
                 int nl1 = 0;
                 for (int c = 0; c < 32; c++) {
                     int bud = 4096;
                     v[r] = c;
-                    nl1 += v32_live(k, k->root, e, v, &bud);
+                    const int on = v32_live(k, k->root, e, v, &bud);
+                    if (!on) lc &= ~(1u << c);
+                    nl1 += on;
                     if (bud < 0) nl1 = -64;
                 }
                 v[r] = 0;
-                if (nl1 < 0 || (nl1 && nl1 != 32)) {
+                /* (some of them alone: the tensor's last block, 48 channels padded to 64 - whole blocks in the buffer, so the others
+                   are read and not used) */
+                if (nl1 < 0 || (nl1 && nl1 != 32 && (q->cl % 32 || !(lc & 1)))) {
                     if (getenv("NWC_QST_V32_WHY")) fprintf(stderr, "qst_v32 s%d: load s%d read on some of the block's channels (point %d)\n", k->out, l->a, t);
                     goto no;
                 }
@@ -1032,7 +1037,7 @@ static int qst_v32(const kern *k, int *lds)
             int bad = i0 % 32 != 0;
             for (int c = 1; c < 32 && !bad; c++) {
                 v[r] = c;
-                bad = nwc_ieval(&k->p, l->b, v) != i0 + c;
+                bad = (lc >> c & 1) && nwc_ieval(&k->p, l->b, v) != i0 + c;
             }
             if (bad) {
                 if (getenv("NWC_QST_V32_WHY")) fprintf(stderr, "qst_v32 s%d: load s%d not at the block's channels (point %d)\n", k->out, l->a, t);

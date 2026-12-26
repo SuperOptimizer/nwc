@@ -311,12 +311,20 @@ static const char *const r5_set[3][2] = {
     {"mixed", "=" R5_SAFE},
     {"fast", "=" R5_SAFE "; ?~stages. 8.8..; ?~shared_decoder 8.8..; ?~volumetric.enc2 8.8..; ?~volumetric.enc3 8.8..; ?~volumetric.down 8.8..; ?~volumetric.dec 8.8.."},
 };
+/* studio@softloss-20261023's: 8 bits but in the stem, the first residual block and the head (docs/nets.md, "Studio: mixed or
+   16-bit"), by the sites' names, so for any window. The convs' own outputs, which only their group norm and the residual sum read,
+   stay in 16 bits: rounding them to 8 cost a kernel each and .0005 of the maps' likeness to 16 bits */
+static const char STUDIO_MIXED[] = "=~:enc.0.1. 8.8..; ~:enc.1. 8.8..; ~:enc.2. 8.8..; ~:enc.3. 8.8..; ~:enc.4. 8.8..; ~:down. 8.8..; ~:up. 8.8..; ~:fuse. 8.8..; ~:dec. 8.8..; ~act:conv: f....";
 const char *ink_formats(ink_model *m, const char *prec)
 {
+    if (m->p->fam == INK_STUDIO && prec) {
+        m->s16 = NT_S16_MX, m->prec = getenv("NWC_PREC_SET") ? nullptr : !strcmp(prec, "mixed") ? STUDIO_MIXED : "";
+        return !strcmp(prec, "mixed") ? "mixed" : "16bit";
+    }
     if (m->p->fam != INK_READER5) return nullptr;
     for (int i = 0; i < 3; i++)
         if (!strcmp(r5_set[i][0], prec ? prec : "mixed")) {
-            m->s16 = 1, m->prec = !prec && getenv("NWC_PREC_SET") ? nullptr : r5_set[i][1];
+            m->s16 = NT_S16, m->prec = !prec && getenv("NWC_PREC_SET") ? nullptr : r5_set[i][1];
             return r5_set[i][0];
         }
     return nullptr;
