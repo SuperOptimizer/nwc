@@ -57,7 +57,7 @@ int nwc_gpu_smem(void)
 const char *nwc_cuda_arch_flag(void)
 {
     char *f = arch_flag;
-    if (!arch_set && getenv("NWC_CUDA_ARCH")) return getenv("NWC_CUDA_ARCH");
+    if (!arch_set && getenv("NWC_CUDA_ARCH") && strchr(getenv("NWC_CUDA_ARCH"), '=')) return getenv("NWC_CUDA_ARCH");   /* (a whole flag; a bare 860 or sm_86 is made one below) */
     if (!*f) snprintf(f, sizeof arch_flag, "--cuda-arch=%d%s", nwc_gpu_arch(), nwc_gpu_arch() >= 900 ? "a" : "");
     return f;
 }
