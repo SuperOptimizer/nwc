@@ -243,10 +243,10 @@ static void pool_open(void)
     nwc_perflint();   /* (NWC_PERFLINT sets MCC_PERF_REMARKS for the workers to inherit) */
     if (pool.n || strcmp(mcuda_backend(), "gpu")) return;
     const char *e = getenv("NWC_JIT_PROCS");
-    /* own SASS (sm_120, sm_100 / sm_103): the workers make no context (no GPU memory, none of the driver's lock), see
+    /* own SASS (sm_120, sm_100 / sm_103, sm_86, sm_89): the workers make no context (no GPU memory, none of the driver's lock), see
        precompile_child */
     const char *ms = getenv("MCUDA_SASS");
-    const int ga = nwc_gpu_arch(), own = ms && !strcmp(ms, "own") && ((ga >= 1200 && ga < 1300) || (ga >= 1000 && ga < 1100));
+    const int ga = nwc_gpu_arch(), own = ms && !strcmp(ms, "own") && ((ga >= 1200 && ga < 1300) || (ga >= 1000 && ga < 1100) || ga == 860 || ga == 890);
     /* (at most 32 by default with own SASS, 12 with the driver's: the driver's workers ran slower past 12 - each slower as
        they were added. Cold, untuned, RTX PRO 4500 pod with 31 cores, precompile: vwt infer (95 kernels) 4 workers 2.0 s,
        8 1.7 s, 30 4.3 s; papyrus train (243) 8 3.0 s, 16 3.1 s, 30 4.4 s; winding train (944) 8 6.0 s, 16 4.8 s, 30 5.4 s.
@@ -773,19 +773,13 @@ static int heuristic(const kern *k, const gcfg *c, int nc, int sms)
     if (eo && strlen(eo) == 2) ao = eo[0] == '1', bo = eo[1] == '1';   /* (debugging: NWC_GEMM_ORD=ab forces both) */
     /* the tile's area within the matrix, among tiles at most half empty (a 13-row product: 16-row tiles, not 128), counting the
        blocks of split-K (ksplit): a long-K product with few output tiles takes big tiles split along K, not small ones */
-    /* Ada (bf16): tiles of at most 64 x 128 where both sides pass 128, the tuner's pick on an RTX 4090 for every large GEMM
-       measured (128 x 128: 1.2-1.4x slower; a 96-wide one keeps its one 128 x 128 column of tiles). The RTX A5000's tuner
-       picks them too, 5-10 % in isolation, but its nets' GEMMs did not move: Ampere keeps sm_120's choice */
-    const char *ea = getenv("NWC_ARCH_TILES");
-    const int ag = nwc_gpu_arch();
-    const double amax = c[0].prec == GP_BF16 && k->gm > 128 && k->gn > 128 && ag >= 890 && ag < 1200 && !(ea && !strcmp(ea, "0")) ? 64.0 * 128 : 1e30;
     for (int i = 0; i < nc; i++) {
-        if (c[i].qs || ((c[i].aord != ao || c[i].bord != bo) && !gring(&c[i])) || c[i].bm * c[i].bn > gcap(&c[i]) || !nwc_gemm_ok(k, &c[i]) || (double)c[i].bm * c[i].bn > amax) continue;   /* (qs: the tuner's alone) */
+        if (c[i].qs || ((c[i].aord != ao || c[i].bord != bo) && !gring(&c[i])) || c[i].bm * c[i].bn > gcap(&c[i]) || !nwc_gemm_ok(k, &c[i])) continue;   /* (qs: the tuner's alone) */
         const double blocks = (double)((k->gm + c[i].bm - 1) / c[i].bm) * (double)((k->gn + c[i].bn - 1) / c[i].bn) * (double)k->gb * c[i].split;
         const double a = (double)(c[i].bm < k->gm ? c[i].bm : k->gm) * (double)(c[i].bn < k->gn ? c[i].bn : k->gn);
         if (blocks >= 2.0 * sms && 2 * a >= (double)c[i].bm * c[i].bn &&
-            (a > area || (amax < 1e30 && a == area && c[i].bn > c[best].bn) || (lk && a == area && c[i].bm * c[i].bn < c[best].bm * c[best].bn)))
-            best = i, area = a;   /* (sm_8x: 64 x 128 before 128 x 64) */
+            (a > area || (lk && a == area && c[i].bm * c[i].bn < c[best].bm * c[best].bn)))
+            best = i, area = a;
     }
     if (best >= 0) return best;
     /* every tile with blocks enough more than half empty (a side under 16 or 32): the fullest tile, then the largest - the

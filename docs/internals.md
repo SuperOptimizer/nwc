@@ -1086,8 +1086,8 @@ one GPU or two; the end loss of a 20-step run is noise.)
 
 `nwc_gpu_arch()` (`src/cc.c`) is device 0's compute capability x 10 (`NWC_CUDA_ARCH` overrides; 1200 on mcuda's emulator);
 mcc compiles for it (`--cuda-arch=860`, `890`, `1200a`; mcc refuses an instruction the target lacks, naming the GPU it needs,
-and its own SASS backend, nwc's default (`NWC_SASS=own`), is used on sm_120, sm_100 / sm_103 and Ampere / Ada (sm_80, sm_86, sm_89; since microc 7069ed1: 116 of 119 GPU tests in each mode
-on an RTX 4070 Ti and an RTX A4000), the driver's ptxas elsewhere and for a kernel it
+and its own SASS backend, nwc's default (`NWC_SASS=own`), is used on sm_120, sm_100 / sm_103 and Ampere / Ada (sm_80, sm_86, sm_89; 2026-12-26, microc e3f0105: the suite of 253 tests in its
+four modes on an RTX 3090 and an RTX 4070 Ti Super), the driver's ptxas elsewhere and for a kernel it
 refuses, each logged). What the kernels use (`nwc_gpu_has`):
 
 - sm_120a: the block-scaled `mma.m16n8k32.kind::mxf8f6f4` for an fp8 / mx4 input of a direct conv; e4m3 / e2m1 `cvt`.
@@ -1138,13 +1138,11 @@ staging and the software encode in the epilogue cost more than the reads saved a
   sm_120's is out of reach there; only sm_80's 163 KB is left unused (plans stop at 99 KB). The staged operands are f32
   expressions converted on the way (cp.async copies bytes only); the stored fp8 / mx4 operands already stage by
   cp.async in a ring of up to 2 stages, chosen per device by the tuner.
-- Ada defaults (`conv_cu.c` `sm8x`, `NWC_ARCH_TILES=0` off): from where the tuner moved on the 4090 (convbench 64^3 / 128^3 x
-  16..128 channels) and the nets agreed: Winograd 4 planes a block, staging double buffered; the 16-channel forward 2
-  planes a block; the weight gradient one n tile a warp at 16 / 32 input channels, half the voxel chunks. Two warps along m
-  at 32 channels won 5-15 % in convbench and lost 40 % on ultra's 32 x 32 convs (fused GN statistics): not taken. The A5000's
-  tuner kept sm_120's defaults but for the voxel chunks, neutral on its nets: Ampere keeps them.
-- GEMM heuristic on Ada: tiles of at most 64 x 128 when both sides pass 128 (the tuner's pick for every large GEMM there):
-  untuned 4096^3 67.5 -> 81.3 TFLOP/s (the tuned rate), 864x4096x3456 51.1 -> 71.0.
+- Ada defaults (`conv_cu.c` `sm8x_wg`, `NWC_ARCH_TILES=0` off): the bf16 weight gradient takes one n tile a warp at 16 / 32 input
+  channels and half the voxel chunks. Ampere keeps sm_120's (a cube net's step on an RTX 3090: 135.8 ms, 139.2 with
+  Ada's; the chunks were neutral on the A5000's nets). Until 2026-12-26 Ada also had, from the 4090's tuner, Winograd 4 planes a block with its staging double buffered,
+  the 16-channel forward 2 planes a block and GEMM tiles of at most 64 x 128 where both sides pass 128. The kernels have changed
+  since, and all three had become losses (see "Four cards, seven jobs" below): gone.
 - e4m3 decode on sm_80 / sm_86 branch free through f16 (exact). fp4 / mx4: Ada widens e2m1 to e4m3 onto its fp8 mma, Ampere
   decodes to bf16; `NWC_PREC=search` on the 4090 stores every site fp8, none mx4 (ufsm_tiny x1.18, ultra x1.21 against f32).
   On the A5000 `NWC_ACT=fp8` train steps went 77.3 / 183.3 / 176.1 -> 72.3 / 163.1 / 164.2 ms (ufsm_tiny / ultra / wind96)
@@ -1180,6 +1178,53 @@ Step ms (min of 5), before -> after:
 2-5 % on these pods.) What is left: the GEMM's staging (scalar f32 loads, a convert, a 32-bit store per pair) holds it to 30-40 %
 of the tensor rate, worst on the professional Ampere cards whose mma is twice the GeForce rate; vector loads of contiguous
 operands are the next step there. PyTorch was not compared: the pod image has no glibc (no Python, no torch wheels).
+
+### Four cards, seven jobs (2026-12-26)
+
+The same package, inputs and commands on rented single cards, `NWC_TUNE=0 NWC_SEARCH=0`, mcc 6290473, own SASS; ms a tile or a step,
+the median of three rounds that stay within 1 % of each other. reader5@v5: tiles of a 21 x 1300 x 1700 volume, batch 1; WSM: winding
+surface model v3, tiles of 192^3, the decoder in 8 bits or all bf16; cube net: a training step on two 192^3 crops; 3D ink net: a training
+step at 512^3 with bf16 maps. The RTX 4070 Ti Super's column is a card at 2610 MHz measured before Ada's shapes went (50.4, 169.3, 175.8,
+123, 105, 294.5), times what the change won on another at 2340 (below).
+
+| ms (tuned) | RTX 3090 | RTX 4070 Ti Super | RTX 5060 Ti | RTX 5090 |
+|---|---|---|---|---|
+| reader5@v5, mixed | 45.4 (44.6) | 39.7 | 53.1 (52.3) | 16.7 (16.1) |
+| WSM, decoder 8 bits | 205.5 | 164.5 | 247.1 (242.9) | 60.2 (60.4) |
+| WSM, bf16 | 189.6 (189.9) | 166.4 | 276.2 (273.1) | 66.7 (66.5) |
+| cube net, bf16 | 131 (134.5) | 117 | 178 (179.5) | 49 (48) |
+| cube net, 8 bits | 144 | 105 | 125 (122) | 37 (37) |
+| 3D ink net | 293.8 (285.1) | 278.5 | 440.4 (424.1) | 119.3 (113.9) |
+
+| share of the hardware limit | RTX 3090 | RTX 4070 Ti Super | RTX 5060 Ti | RTX 5090 |
+|---|---|---|---|---|
+| reader5@v5, mixed | .50 | .57 | .68 | .46 |
+| WSM, decoder 8 bits | .66 | .70 | .76 | .69 |
+| WSM, bf16 | .72 | .78 | .80 | .74 |
+| cube net, bf16 | .53 | .63 | .66 | .58 |
+| cube net, 8 bits | .48 | .56 | .61 | .53 |
+| 3D ink net | .58 | .65 | .65 | .61 |
+
+- **Share of the hardware limit**: each kernel's floor (its bytes at the card's bandwidth, its multiply-adds at 256 bf16 a clock an SM - 512 e4m3
+  on Ada, 1024 mxf8 on sm_120 - and the clock it ran at, whichever is longer; no kernel counted above 1), summed, over the time in
+  kernels. It falls with the size of the card more than with its age: the 5090 stands where the 3090 does, the 4070 Ti Super between them and
+  the 5060 Ti. Small kernels (reader5's maps and convs of 1-2 ms) lose the most on the wide cards.
+- **Rates in registers alone** (m16n8k16, multiply-adds a clock an SM): bf16 with f32 sums 253 on a 3090, 254 on the 4070 Ti Super, 253 on the
+  5060 Ti; f16 with f32 sums 243 on the first two; f16 with f16 sums 457, 458 and 467. `mac_rate`'s 214 for sm_120 is what a 5060 Ti sustains against
+  2810 MHz with every SM busy, not its rate a clock.
+- **8 bits**: on Ampere, which has no such mma, the 8-bit decoder and the 8-bit cube step lose 8 % and 10 %: bf16 there. On Ada the cube step wins
+  10 %, the decoder 1 %.
+- **Ada's own shapes against sm_120's** (`NWC_ARCH_TILES`, one RTX 4070 Ti Super, time in kernels): Winograd kernels 25.2 -> 16.2 ms of a V5
+  tile, 26.7 -> 19.2 of a WSM tile in bf16, 70.7 -> 57.7 of the 3D ink step; 16-channel forward convs 7.8 -> 4.8 (V5); GEMMs over 128 a side
+  31.6 -> 28.8 (WSM). The weight gradient keeps its own: 35.2 -> 28.5 ms of the cube step, both rules together (one n tile a warp alone
+  loses 15 %). On the clock: V5 56.3 -> 44.3 ms a tile, WSM 185.4 -> 180.1, 3D ink 360.8 -> 341.2, the outputs within the same bounds of an
+  RTX 5080's (V5's maps at most .0037 apart).
+- **Tuning** wins little on top: 3D ink 3-5 %, V5 1-4 %, WSM -1 to 2 %, the cube step in bf16 -3 to 2 %. A kernel timed alone is not the kernel in
+  the step. The picks of these jobs for the 5060 Ti, the 4070 Ti Super and the 5090 are in
+  `src/tune_picks.inc`, which saves a fresh machine the search (15-90 s a job).
+- **Clocks**: mcuda gave every card the 5060 Ti's clocks. With the true ones V5, WSM and the 3D ink net compile to the same kernels (159 files
+  for the 3090, 156 for the 4070 Ti Super): the figures only reach the profile's floors, the graph optimiser and the precision search. nwc
+  measures the SMs' clock itself, under load until it stops climbing.
 
 ## microc notes
 nwc wants microc at c8c24e9 or later: since then the FMA intrinsics accumulate in place (vfmadd231), which the CPU

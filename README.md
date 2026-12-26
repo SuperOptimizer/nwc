@@ -391,7 +391,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_UP_FUSE=1` | `nt_upsample_linear` x2 as slices / pads / arithmetic instead of a matmul per axis |
 | `NWC_TUNE` | `0`: heuristic tiles, no on-device tuning; `gemm`: GEMMs tuned, convs not; `cached`: picks from the cache only, the heuristic elsewhere (no tuning); `fresh`: everything tuned and searched again, cached picks and schedules ignored. Picks are keyed by the kernel, the device and the compiler (mcc's bytes), so a cache shared across versions never applies a stale one |
 | `NWC_TUNE_VERBOSE=1` | report the tuner (GEMMs: the pick against the heuristic's tile and time) |
-| `NWC_ARCH_TILES=0` | sm_120's conv defaults and GEMM heuristic on Ada too (docs/internals.md, "Tuning on Ada and Ampere") |
+| `NWC_ARCH_TILES=0` | sm_120's shapes for the bf16 weight gradient on Ada too (docs/internals.md, "Tuning on Ada and Ampere") |
 | `NWC_DCV=d0,..,d8` | force a direct-conv variant on every conv (tests; d8 1 direct, 2 Winograd) |
 | `NWC_NORM_BWD` | `0`: a group norm's gradient by autodiff's chain of sums; `1` (default): in closed form, from the same two sums a channel where groups are channels, else the sums by channel (scale, shift) and by group apart; `2`: from two sums a channel for any groups: faster, but the memory planner has fewer buffers to recompute under a tight budget |
 | `NWC_VSTAT_WINO=1` | a channel norm's statistics summed in the conv's epilogue even where that takes the conv from Winograd to the direct kernel (default: there a kernel of their own) |

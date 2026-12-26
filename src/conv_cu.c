@@ -176,17 +176,18 @@ int nwc_wino_default(int64_t ci, int64_t co)
     return ci >= 48 && co >= 48;
 }
 
-/* Ada: the defaults the tuner moved to on an RTX 4090 (convbench 64^3 / 128^3 x 16..128 channels) that held on the nets
-   (docs/internals.md, GPU architectures), the variant's starting point there; on an RTX A5000 (sm_86) the tuner kept sm_120's
-   but for the weight gradient's voxel chunks, neutral on the nets, so Ampere keeps them all. 0 sm_120 (or NWC_ARCH_TILES=0),
-   1 Ampere, 2 Ada */
-static int sm8x(void)
+/* Ada's own shapes for the bf16 weight gradient (one n tile a warp at 32 input channels and fewer, half the voxel chunks: 35 -> 28 ms
+   of a cube net's 132 ms step on an RTX 4070 Ti Super). Every other default is sm_120's: the ones the tuner picked on an RTX 4090
+   under earlier code (Winograd 4 planes a block, 16-channel convs 2, GEMM tiles of at most 64 x 128) cost reader5@v5 a fifth of
+   its time (docs/internals.md, "Tuning on Ada and Ampere"). Ampere takes none: the same step on an RTX
+   3090 went 135.8 -> 139.2 ms with these. NWC_ARCH_TILES=0: sm_120's on Ada too */
+static int sm8x_wg(void)
 {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("NWC_ARCH_TILES");
         const int a = nwc_gpu_arch();
-        v = (e && !strcmp(e, "0")) || a >= 1200 ? 0 : a >= 890 ? 2 : 1;
+        v = a >= 890 && a < 1000 && !(e && !strcmp(e, "0"));
     }
     return v;
 }
@@ -301,10 +302,6 @@ static void plan(const kern *k, dplan *c)
     } else if (c->wino) {
         c->BM = c->Co <= 16 ? 16 : c->Co <= 32 ? 32 : 64;
         c->TZ = 2, c->CK = 16;
-        if (sm8x() == 2) {   /* (Winograd at 64 and 128 channels: 4 output planes a block and the staging double buffered, +5-9 %) */
-            c->TZ = 4;
-            if (!dv[3]) c->ST = 2;
-        }
         int nw = 8;
         /* (48 output channels a block where 64 would pad more, 4 planes, 12 warps: x 96 at 128^3 on the RTX 5060 Ti 28.7 -> 26.8 ms,
            x 48 at 64^3 1.04 -> 1.01, reader5's 96 at 4x96x96 n2 .77 -> .71. NWC_WINO48=0: not) */
@@ -345,9 +342,6 @@ static void plan(const kern *k, dplan *c)
         c->Cip = c->mx ? rup(c->Ci, c->CK) : c->sp ? rup(c->Ci, 32) : rup(c->Ci, c->CK), c->Cop = rup(c->Co, c->BM);
         c->TZ = c->BM == 16 && c->CK == 16 ? 8 : 4;
         c->WM = c->BM == 64 ? 2 : 1;
-        /* (16 channels: 2 planes a block, +16-26 % in convbench, -15 % on the nets' 16-channel convs. Two warps along m at 32
-           channels won 5-15 % in convbench but lost 40 % on ultra's 32 x 32 convs with their fused GN statistics: not taken) */
-        if (sm8x() == 2 && !c->mx && !c->sp && c->BM == 16 && c->CK == 16) c->TZ = 2;
         int nw = 8;
         /* (e4m3 block-scaled 3^3 on sm_120: an mma a quarter of bf16's time left 8 warps of 4 x 8 x 8 voxels at x2.7-3.9 their
            floor on winding infer 192^3 (RTX 5060 Ti, own SASS). Four warps where the weights are many (Ci > 48 or BM >= 48:
@@ -438,7 +432,7 @@ static void plan(const kern *k, dplan *c)
         c->Cop = rup(c->Co, c->BM);
     } else if (c->bf) {
         c->MT = c->Co <= 16 ? 1 : 2, c->NT = c->Ci <= 8 ? 1 : 2, c->TZ = c->O[0] == 1 ? 1 : 4;
-        if (sm8x() == 2 && c->Ci <= 32) c->NT = 1;   /* (one 8-channel n tile a warp at 16 and 32 input channels: +40-90 %) */
+        if (c->Ci <= 32 && sm8x_wg()) c->NT = 1;   /* (one 8-channel n tile a warp at 16 and 32 input channels; without the chunks below a loss) */
         /* few taps (a space-to-depth's 2^3: 4 warps) and many input channels: wider n tiles (256 -> 64 at 64^3 2.3x faster;
            at 3^3 they are slower) */
         if (KD * KH <= 4 && c->Ci >= 128) c->NT = 4;
@@ -528,7 +522,7 @@ static void plan(const kern *k, dplan *c)
         const int64_t cb = c->cbm * cdiv(c->Ci, c->BN);
         /* (Ada: half the voxel chunks, fewer atomics, -17 % on the nets' weight gradients; the RTX A5000's tuner picks it too, but
            on its nets it was neutral) */
-        int m = dv[7] ? dv[7] : sm8x() == 2 ? 2 : 4;
+        int m = dv[7] ? dv[7] : sm8x_wg() ? 2 : 4;
         /* (up to four times as many where their partial sums, a row of weights a chunk written and read, stay under 1 / 32 of the
            input: the chunks left over when most SMs are done then weigh less. 16 x 8 at 256^3 6.7 -> 4.6 ms) */
         if (!dv[7] && c->bf)
