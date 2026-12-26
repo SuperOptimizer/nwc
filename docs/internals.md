@@ -297,6 +297,12 @@ Both operands e2m1 run packed, two codes a byte, on kind::mxf4's m16n8k64. The p
 rows (a weight gradient's X^T and dY^T, a [K][N] weight) a row a lane, coalesced; a tensor only GEMMs read is stored bf16 for
 block-scaled readers too, so the pre-pass reads half the bytes (one rounding more: f32 -> bf16 -> the codes).
 
+A checkpoint is written from one buffer (ckpt.c): the state is counted, then each tensor's bytes go straight to their places in the
+byte-transposed form the frame holds, then zstd writes it out in pieces of 1 MB, to `path.part`, renamed over `path` when it is whole. It
+was a buffer that doubled, a transposed copy and room for the whole frame. A state of 1.18 GB on Windows: 7.67 -> 4.58 GB
+of committed memory for the program in all, 2.8-3.0 -> 2.4-2.7 s, the same file; `NWC_CKPT_RAW=1` 3.46 GB, 2.1 s. That was a trainer's
+crash (2026-12-26): the save asked for memory at Windows' commit limit (README, Windows).
+
 Checkpoints record the precision their weights were trained in (`nwc.prec.train`, in nwc's format and safetensors metadata;
 `nt_prec_trained`): the format most of the training step's stored activations took under NWC_PREC, or NWC_ACT's, else the
 loaded checkpoint's carried over. An untagged checkpoint, or a torch .pt, is f32. An inference search compares its candidates
@@ -607,7 +613,7 @@ What looks for them now:
 
 Covered so far, on an RTX 5060 Ti (sm_120): `nwc fuzz -c`, 2400 graphs of up to 14 or 16 ops, 6600 runs: seeds 10001-11000 in bf16; 20001-20400,
 30001-30100, 31001-31100, 32001-32100, 33001-33100, 40001-40200, 41001-41200 and 42001-42200 in bf16, fp8, mx4 and f32 (the last 600 with
-everything mended: all agree in all four). The generator changed twice on the way, so a seed below 40001 is another graph today. They met the
+everything mended: all agree in all four). `fusecmp.sh`, all 35 nets: they agree in f32, bf16, fp8 and mx4 (9e28289). The generator changed twice on the way, so a seed below 40001 is another graph today. They met the
 second fault three times in 800 fp8 and mx4 runs, the third once in 400 f32 runs. `NWC_TEST_MODES=bf16,auto scripts/testmodes.sh`, the two
 modes that are not in its defaults: bf16 passes; in auto `sched_share` fails, and did before (604dada: the search's winner is not shared
 between two dilations there, a matter of time, not of numbers).

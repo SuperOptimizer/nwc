@@ -1,8 +1,11 @@
 /* Checkpoint round trips on the reference / CPU: nwc format, safetensors, and training resumed from a checkpoint. */
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "nwc.h"
 
 /* test files go in $TMPDIR (default /tmp) */
@@ -73,6 +76,55 @@ static int test_ckpt_compressed(void)
     return bad;
 }
 NWC_TEST_F(ckpt_compressed, NWC_T_QUICK);
+/* a state whose tensors start at every place within a word (names of 1 to 4 letters), written a tensor at a time in the compressed
+   form's transposed order: the file is what packing the whole blob gives, and its bytes come back; a save that cannot be written
+   leaves the file before as it was (it is written beside it, then renamed) */
+static int test_ckpt_pieces(void)
+{
+    enum { NP = 9 };
+    static const char *const nm[NP] = {"a", "bc", "def", "ghij", "k", "lm", "n", "opq", "r"};
+    static const int sz[NP] = {1, 7, 300, 1021, 2, 64, 5, 4096, 3};
+    float v[4096], w[4096];
+    nt a[NP];
+    for (int p = 0; p < NP; p++) {
+        a[p] = nt_param(nm[p], 1, (int64_t[]){sz[p]});
+        for (int i = 0; i < sz[p]; i++) v[i] = (float)sin(i * 0.37 + p);
+        nt_param_set(a[p], v);
+    }
+    int bad = 0;
+    const char *path = tpath("ckpt_p.nwck");
+    char part[1200];
+    snprintf(part, sizeof part, "%s.part", path);
+    for (int raw = 1; raw >= 0; raw--) {
+        if (raw) setenv("NWC_CKPT_RAW", "1", 1);
+        size_t n, z;
+        void *b = nwc_ckpt_blob(nullptr, &n), *q = nwc_ckpt_pack(b, n, &z);
+        uint8_t *g = malloc(z + 1);
+        if (nt_save(path)) bad |= printf("  not saved\n");
+        FILE *f = fopen(path, "rb");
+        const size_t got = f ? fread(g, 1, z + 1, f) : 0;
+        if (f) fclose(f);
+        const int same = got == z && !memcmp(g, q, z), whole = !raw || (z == n && !memcmp(q, b, n));
+        printf("  %s: %zu bytes, the file %s the packed blob\n", raw ? "plain" : "compressed", z, same && whole ? "is" : "is NOT");
+        bad |= !same || !whole || !access(part, F_OK);
+        free(b), free(q), free(g);
+        unsetenv("NWC_CKPT_RAW");
+    }
+    memset(w, 0, sizeof w);
+    mkdir(part, 0700);   /* (in the way of the next save) */
+    for (int p = 0; p < NP; p++) nt_param_set(a[p], w);
+    if (!nt_save(path)) bad |= printf("  a save that cannot be written says it was\n");
+    rmdir(part);
+    if (nt_load(path)) bad |= printf("  the file before is gone\n");
+    for (int p = 0; p < NP; p++) {
+        nt_param_get(a[p], w);
+        for (int i = 0; i < sz[p]; i++) bad |= w[i] != (float)sin(i * 0.37 + p);
+    }
+    printf("  after a save that failed the checkpoint before it loads: %s\n", bad ? "NO" : "yes");
+    nt_free_all();
+    return bad;
+}
+NWC_TEST_F(ckpt_pieces, NWC_T_QUICK | NWC_T_PLAIN);
 static int test_ckpt_safetensors(void) { return roundtrip(1); }
 NWC_TEST_F(ckpt_safetensors, NWC_T_QUICK);
 

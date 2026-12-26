@@ -159,16 +159,32 @@ static void opt_set(nt_opt *o, const char *k, const char *v)
 /* ---- nwc format: "NWCKPT\0\0", u32 version, u32 count, then per tensor: u32 name length, name, u32 dtype (0 = f32),
    u32 rank, i64 shape[rank], f32 data; version 2 adds, after the tensors, u32 count then string pairs (u32 length, bytes)
    of optimiser metadata ---- */
-typedef struct { uint8_t *b; size_t n, cap; } wbuf;
+/* where the bytes go: counted only (W_COUNT, p unread), into a buffer of cap bytes as they are (W_MEM) or byte-transposed (W_SHUF:
+   the compressed form's order, below), or into a file (W_FILE). A state of gigabytes is held once, not as a buffer that doubles,
+   its transposed copy and room for the frame: Windows gives a process with much GPU memory little more than it has */
+enum { W_COUNT, W_MEM, W_SHUF, W_FILE };
+typedef struct { int to; uint8_t *b; size_t n, cap; FILE *f; int bad; } wbuf;
+static void shuffle_at(uint8_t *dst, size_t total, size_t at, const uint8_t *src, size_t n)
+{
+    const size_t m = total / 4;
+    size_t i = 0;
+    for (; i < n && (at + i) % 4 && at + i < 4 * m; i++) dst[(at + i) % 4 * m + (at + i) / 4] = src[i];
+    if ((at + i) % 4 == 0 && at + i < 4 * m) {
+        const size_t q0 = (at + i) / 4, q = (n - i) / 4 < m - q0 ? (n - i) / 4 : m - q0;
+        for (size_t j = 0; j < q; j++)
+            for (size_t k = 0; k < 4; k++) dst[k * m + q0 + j] = src[i + 4 * j + k];
+        i += 4 * q;
+    }
+    for (; i < n; i++) dst[at + i < 4 * m ? (at + i) % 4 * m + (at + i) / 4 : at + i] = src[i];
+}
 static void wput(wbuf *w, const void *p, size_t sz, size_t cnt)
 {
     const size_t m = sz * cnt;
-    if (w->n + m > w->cap) {
-        while (w->n + m > w->cap) w->cap = w->cap ? w->cap * 2 : 1 << 16;
-        w->b = realloc(w->b, w->cap);
-        if (!w->b) nwc_fail("checkpoint: out of memory");
-    }
-    memcpy(w->b + w->n, p, m), w->n += m;
+    if (w->to != W_COUNT && w->to != W_FILE && w->n + m > w->cap) nwc_fail("checkpoint: %zu bytes, %zu counted", w->n + m, w->cap);
+    if (w->to == W_MEM) memcpy(w->b + w->n, p, m);
+    else if (w->to == W_SHUF) shuffle_at(w->b, w->cap, w->n, p, m);
+    else if (w->to == W_FILE) w->bad |= fwrite(p, 1, m, w->f) != m;
+    w->n += m;
 }
 static void put_str(wbuf *f, const char *s)
 {
@@ -227,42 +243,53 @@ const char *nwc_ckpt_meta_get(const char *k)
     return nullptr;
 }
 
-void *nwc_ckpt_blob(const nt_opt *o, size_t *len)
+static void ckpt_write(wbuf *f, const nt_opt *o)
 {
-    wbuf f = {0};
     nt_node **ps;
     const int n = persist_list(&ps);
-    tag_prec();
     int nm = 0;
     for (int i = 0; i < meta.n; i++) nm += meta.v[i] != nullptr;
     const uint32_t ver = o || nm ? 2 : 1, cnt = (uint32_t)(n + extras.n);
-    wput(&f, "NWCKPT\0\0", 1, 8), wput(&f, &ver, 4, 1), wput(&f, &cnt, 4, 1);
+    wput(f, "NWCKPT\0\0", 1, 8), wput(f, &ver, 4, 1), wput(f, &cnt, 4, 1);
     for (int i = 0; i < n + extras.n; i++) {
         const nt_node *p = i < n ? ps[i] : nullptr;
         const char *name = p ? p->name : extras.x[i - n].name;
         const int64_t one = i < n ? 0 : extras.x[i - n].n;
         const uint32_t nl = (uint32_t)strlen(name), dt = 0, rk = p ? (uint32_t)p->rank : 1;
-        wput(&f, &nl, 4, 1), wput(&f, name, 1, nl), wput(&f, &dt, 4, 1), wput(&f, &rk, 4, 1);
-        wput(&f, p ? p->shape : &one, 8, rk);
-        if (!p) { wput(&f, extras.x[i - n].data, 4, (size_t)one); continue; }
+        wput(f, &nl, 4, 1), wput(f, name, 1, nl), wput(f, &dt, 4, 1), wput(f, &rk, 4, 1);
+        wput(f, p ? p->shape : &one, 8, rk);
+        if (!p) { wput(f, extras.x[i - n].data, 4, (size_t)one); continue; }
+        if (f->to == W_COUNT) { wput(f, nullptr, 4, (size_t)nwc_numel(p)); continue; }
         float *d = tensor_f32(ps[i]);
-        wput(&f, d, 4, (size_t)nwc_numel(p));
+        wput(f, d, 4, (size_t)nwc_numel(p));
         free(d);
     }
     free(ps);
     if (ver == 2) {
         char v[NOKEYS][32];
         const uint32_t mc = (o ? NOKEYS : 0) + (uint32_t)nm;
-        wput(&f, &mc, 4, 1);
+        wput(f, &mc, 4, 1);
         if (o) {
             opt_vals(o, v);
-            for (int i = 0; i < NOKEYS; i++) put_str(&f, okeys[i]), put_str(&f, v[i]);
+            for (int i = 0; i < NOKEYS; i++) put_str(f, okeys[i]), put_str(f, v[i]);
         }
         for (int i = 0; i < meta.n; i++)
-            if (meta.v[i]) put_str(&f, meta.k[i]), put_str(&f, meta.v[i]);
+            if (meta.v[i]) put_str(f, meta.k[i]), put_str(f, meta.v[i]);
     }
-    *len = f.n;
-    return f.b;
+}
+static size_t ckpt_size(const nt_opt *o)
+{
+    wbuf w = {.to = W_COUNT};
+    tag_prec(), ckpt_write(&w, o);
+    return w.n;
+}
+void *nwc_ckpt_blob(const nt_opt *o, size_t *len)
+{
+    wbuf w = {.to = W_MEM, .cap = ckpt_size(o)};
+    if (!(w.b = malloc(w.cap))) nwc_fail("checkpoint: no memory for its %zu bytes", w.cap);
+    ckpt_write(&w, o);
+    *len = w.n;
+    return w.b;
 }
 
 /* the compressed form of a checkpoint blob (vast instances pay for the bytes they download): "NWCKPTZ1", the raw length (u64),
@@ -270,42 +297,52 @@ void *nwc_ckpt_blob(const nt_opt *o, size_t *len)
    and high mantissa bytes sit together and a bf16-trained weight's zero low bytes become long runs), then one zstd frame of
    the shuffled bytes. Lossless. NWC_CKPT_ZLEVEL (default 3), NWC_CKPT_RAW=1: the plain blob. */
 static const char zmagic[8] = {'N', 'W', 'C', 'K', 'P', 'T', 'Z', '1'};
-static void shuffle(uint8_t *dst, const uint8_t *src, size_t n, int inv)
+static void unshuffle(uint8_t *dst, const uint8_t *src, size_t n)
 {
     const size_t m = n / 4;
     for (size_t i = 0; i < m; i++)
-        for (int k = 0; k < 4; k++) {
-            if (inv) dst[4 * i + (size_t)k] = src[(size_t)k * m + i];
-            else dst[(size_t)k * m + i] = src[4 * i + (size_t)k];
-        }
+        for (size_t k = 0; k < 4; k++) dst[4 * i + k] = src[k * m + i];
     memcpy(dst + 4 * m, src + 4 * m, n - 4 * m);   /* (the tail as it is) */
 }
-void *nwc_ckpt_pack(const void *blob, size_t len, size_t *zlen)
+static int ckpt_raw(void)
 {
     const char *e = getenv("NWC_CKPT_RAW");
-    if (e && atoi(e)) {
-        void *c = malloc(len ? len : 1);
-        memcpy(c, blob, len);
-        *zlen = len;
-        return c;
-    }
-    uint8_t *sh = malloc(len ? len : 1);
-    shuffle(sh, blob, len, 0);
-    const size_t cap = 20 + ZSTD_compressBound(len);
-    uint8_t *z = malloc(cap);
-    memcpy(z, zmagic, 8);
+    return e && atoi(e);
+}
+/* the file form of the len shuffled bytes sh into w: the header and the frame, a piece at a time */
+static void ckpt_frame(wbuf *w, const uint8_t *sh, size_t len)
+{
     const uint64_t rl = len;
     const uint32_t st = 4;
-    memcpy(z + 8, &rl, 8), memcpy(z + 16, &st, 4);
+    wput(w, zmagic, 1, 8), wput(w, &rl, 8, 1), wput(w, &st, 4, 1);
     ZSTD_CCtx *cx = ZSTD_createCCtx();
+    const size_t cap = (size_t)1 << 20;
+    void *o = malloc(cap);
+    if (!cx || !o) nwc_fail("checkpoint: no memory to compress it");
     const char *zl = getenv("NWC_CKPT_ZLEVEL");
     ZSTD_CCtx_setParameter(cx, ZSTD_c_compressionLevel, zl ? atoi(zl) : 3);
     ZSTD_CCtx_setParameter(cx, ZSTD_c_nbWorkers, 4);   /* (fails quietly in a single-threaded libzstd) */
-    const size_t r = ZSTD_compress2(cx, z + 20, cap - 20, sh, len);
-    ZSTD_freeCCtx(cx), free(sh);
-    if (ZSTD_isError(r)) nwc_fail("checkpoint: zstd: %s", ZSTD_getErrorName(r));
-    *zlen = 20 + r;
-    return z;
+    ZSTD_CCtx_setPledgedSrcSize(cx, len);
+    ZSTD_inBuffer in = {sh, len, 0};
+    for (size_t left = 1; left && !w->bad;) {
+        ZSTD_outBuffer out = {o, cap, 0};
+        left = ZSTD_compressStream2(cx, &out, &in, ZSTD_e_end);
+        if (ZSTD_isError(left)) nwc_fail("checkpoint: zstd: %s", ZSTD_getErrorName(left));
+        wput(w, o, 1, out.pos);
+    }
+    ZSTD_freeCCtx(cx), free(o);
+}
+void *nwc_ckpt_pack(const void *blob, size_t len, size_t *zlen)
+{
+    const int raw = ckpt_raw();
+    wbuf w = {.to = W_MEM, .cap = raw ? len : 20 + ZSTD_compressBound(len)};
+    w.b = malloc(w.cap ? w.cap : 1);
+    uint8_t *sh = raw ? nullptr : malloc(len ? len : 1);
+    if (!w.b || (!raw && !sh)) nwc_fail("checkpoint: no memory to pack its %zu bytes", len);
+    if (raw) wput(&w, blob, 1, len);
+    else shuffle_at(sh, len, 0, blob, len), ckpt_frame(&w, sh, len), free(sh);
+    *zlen = w.n;
+    return w.b;
 }
 /* a compressed blob's raw bytes (malloc'd), null if b is not one (an old, plain checkpoint) */
 static void *ckpt_unpack(const void *b, size_t len, size_t *rlen)
@@ -316,26 +353,57 @@ static void *ckpt_unpack(const void *b, size_t len, size_t *rlen)
     memcpy(&rl, (const uint8_t *)b + 8, 8), memcpy(&st, (const uint8_t *)b + 16, 4);
     if (st != 4 || rl > ((uint64_t)1 << 40)) return nullptr;
     uint8_t *sh = malloc(rl ? rl : 1), *raw = malloc(rl ? rl : 1);
+    if (!sh || !raw) { free(sh), free(raw); return nullptr; }
     const size_t r = ZSTD_decompress(sh, rl, (const uint8_t *)b + 20, len - 20);
     if (ZSTD_isError(r) || r != rl) { free(sh), free(raw); return nullptr; }
-    shuffle(raw, sh, rl, 1);
+    unshuffle(raw, sh, rl);
     free(sh);
     *rlen = rl;
     return raw;
 }
 
+/* from's bytes into to as it lies there; 0 if all of them are */
+static int copy_over(const char *from, const char *to)
+{
+    FILE *const a = fopen(from, "rb"), *const b = a ? fopen(to, "wb") : nullptr;
+    const size_t cap = (size_t)1 << 20;
+    char *const c = malloc(cap);
+    int bad = !a || !b || !c;
+    for (size_t n; !bad && (n = fread(c, 1, cap, a)) > 0;) bad = fwrite(c, 1, n, b) != n;
+    if (a) bad |= ferror(a) != 0, fclose(a);
+    if (b) bad |= fclose(b) != 0;
+    free(c);
+    return bad;
+}
+/* written beside path and put in its place when it is whole: a run that dies in the middle of it, or a full disk, leaves the
+   checkpoint before. Windows lets no file be replaced that a program holds open to read (Python's open): then it is copied over the
+   old one, and path.part stays until that is done. (What is no plain file, a pipe, is written to as it is.) */
 int nt_save_opt(const char *path, const nt_opt *o)
 {
-    size_t n0, n;
-    void *b0 = nwc_ckpt_blob(o, &n0), *b = nwc_ckpt_pack(b0, n0, &n);
-    free(b0);
     char dp[1200];
     path = nwc_ckpt_path(path, 1, dp, sizeof dp);
-    FILE *f = fopen(path, "wb");
-    if (!f) { free(b); return -1; }
-    const int ok = fwrite(b, 1, n, f) == n;
-    free(b);
-    return fclose(f) || !ok ? -1 : 0;
+    struct stat sb;
+    const int plain = lstat(path, &sb) || S_ISREG(sb.st_mode);
+    char *part = malloc(strlen(path) + 8);
+    if (!part) return -1;
+    sprintf(part, plain ? "%s.part" : "%s", path);
+    const size_t n = ckpt_size(o);
+    uint8_t *sh = ckpt_raw() ? nullptr : malloc(n);
+    wbuf w = {.to = W_FILE, .f = fopen(part, "wb")};
+    if (!w.f) { free(part), free(sh); return -1; }
+    if (sh) {
+        wbuf s = {.to = W_SHUF, .b = sh, .cap = n};
+        ckpt_write(&s, o), ckpt_frame(&w, sh, n), free(sh);
+    } else if (ckpt_raw()) ckpt_write(&w, o);
+    else w.bad = 1, fprintf(stderr, "nwc: checkpoint: no memory for its %zu bytes (NWC_CKPT_RAW=1 needs none)\n", n);
+    w.bad |= fclose(w.f) != 0;
+    if (plain && w.bad) remove(part);
+    else if (plain && rename(part, path)) {
+        if (!copy_over(part, path)) remove(part);
+        else w.bad = 1, fprintf(stderr, "nwc: checkpoint: %s is whole, but cannot take the place of %s: %s\n", part, path, strerror(errno));
+    }
+    free(part);
+    return w.bad ? -1 : 0;
 }
 
 int nwc_ckpt_load_blob(const void *blob, size_t len, nt_opt *o, const char *path)

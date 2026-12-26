@@ -340,7 +340,10 @@ void nt_opt_free(nt_opt *);
    shape mismatch, warns and skips names the program has no tensor for. Both return 0 on success, -1 if the file cannot be
    opened or is malformed (nwc_fail on shape mismatch). The _opt forms also store the host-side optimiser state (step count
    t, lr, momentum, beta1, beta2, eps, wd) as metadata, and load restores it into the given nt_opt (null = tensors only);
-   a file without that metadata leaves the optimiser as it is. nt_save(p) is nt_save_opt(p, nullptr). */
+   a file without that metadata leaves the optimiser as it is. nt_save(p) is nt_save_opt(p, nullptr).
+   A save goes to path.part first and takes path's place when it is whole, so a run that dies in it keeps the checkpoint before; it
+   needs host memory for the state once, and its compressor's (NWC_CKPT_RAW=1: a tensor at a time, not compressed). -1 too if the
+   file cannot be written to its end: check it. On Windows see the README on memory. */
 int nt_save_opt(const char *path, const nt_opt *o);
 int nt_load_opt(const char *path, nt_opt *o);
 int nt_save_safetensors_opt(const char *path, const nt_opt *o);

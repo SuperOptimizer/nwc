@@ -59,6 +59,10 @@ Tested with mcc 6290473 on Windows 11 and an RTX 5080 Laptop. In Git Bash:
 
 - `NWC_MCC` and `NWC_CACHE` take paths as Windows writes them (`C:/...`). Of `scripts/`, only `testmodes.sh` and `windows/` have been tried there.
 - A GPU job started while another holds the lock of your choice waits with `$M/bin/flock.exe FILE CMD...`.
+- Memory: Windows promises programs no more than RAM and page file together, touched or not, and a program is charged for much of its GPU
+  arena too (about 16 GB for a 10 GB arena). At that limit a program is refused memory with gigabytes of RAM free, and one built with
+  mcc 6290473 or older then dies at the first touch: `killed by SIGSEGV`. A trainer meets it where it needs memory in one piece, when it
+  saves. Watch "Committed" in the Task Manager; a larger page file moves the limit, `NWC_CKPT_RAW=1` makes the save need less.
 - `nwc test` there (2026-12-24, cold caches): 195 passed and 29 skipped on the CPU, 222 passed and 2 skipped (sm_100a / sm_103a only) on
   the GPU; its fp8, mx4 and graphopt modes last on 2026-12-23, with mcc 94659a5: 209 passed and 2 skipped in each.
 - Step times on that laptop, untuned, warm cache, min / median ms of 10 steps:
@@ -441,6 +445,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_DILOCO_ADAPT` | 1 (default): a round closes when the first node has done H steps (shares follow speed) |
 | `NWC_DILOCO_FRAGS`, `NWC_DILOCO_OVERLAP` | streaming DiLoCo: fragments synced staggered (1); inner steps an exchange may overlap (0) |
 | `NWC_CKPT_DIR`, `NWC_CKPT_EVERY` | checkpoints (resumed from at start) and the rounds between them (100) |
+| `NWC_CKPT_RAW=1` | checkpoints not compressed, written a tensor at a time: no buffer of the state's size in host memory (Windows, below its limit: see there) |
+| `NWC_CKPT_ZLEVEL` | zstd level of a checkpoint (3) |
 | `NWC_CKPT_PUSH=1`, `NWC_CKPT_COPY` | also send checkpoints to the coordinator; a command run on each (`%s`: its path) |
 | `NWC_NET_HB`, `NWC_NET_TIMEOUT`, `NWC_NET_GRACE` | heartbeat (1 s); silence (10 s) and disconnection (3 s) before a node is gone |
 | `NWC_NET_STRAGGLE` | seconds after a collective's first contribution before it completes without the late (60) |
