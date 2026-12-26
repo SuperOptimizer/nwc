@@ -734,8 +734,245 @@ static int vc_deblock_on(void)
     const char *e = getenv("NT_VC_DEBLOCK");   /* (read each time: cheap beside a region read, and a test can toggle it) */
     return !e || strcmp(e, "0");
 }
+/* ---- a box of a lossy volcomp array, past the chunk cache ----
+   What nt_arr_read below does with a box larger than the cache holds, byte for byte what the way through the cache gives: a layer of chunks at a
+   time is unpacked straight into a buffer of 128 + 2 planes (of the chunks at the box's rim only the 16^3 blocks the box and its deblocking
+   touch), filtered there and copied out, every step by all threads. The whole box is never held twice, and the deblocking, once one thread's
+   work and mostly cache misses along x, is a tenth of it. */
+/* blocks [lo, hi) of a lossy chunk to dst, block lo's first voxel (sz a plane, sy a row): vf_decode_sub's loop; blocks not asked for are only read past, and nothing after the last one asked for */
+static int vc_blocks(const vf_parsed *p, const int lo[3], const int hi[3], uint8_t *dst, size_t sz, size_t sy)
+{
+    float blk[VF_BLKV] = {0}, vox[VF_BLKV];
+    for (int s = 0; s < (int)VF_NSUB; s++) {   /* (a substream: 2 rows of 8 blocks) */
+        const int z = s / 4, y0 = s % 4 * 2;
+        if (z < lo[0] || z >= hi[0] || y0 + 1 < lo[1] || y0 >= hi[1]) continue;
+        const int last = y0 + 1 < hi[1] ? 8 + hi[2] : hi[2];   /* (one past the last block asked for) */
+        const uint8_t *rb = p->payload + p->off[s];
+        vf_rdec rd;
+        vf_bitr br;
+        if (!vf_rdec_init(&rd, rb, p->tok_n[s])) return -1;
+        vf_br_init(&br, rb + p->tok_n[s], p->byp_n[s]);
+        int64_t dc = 0;
+        for (int i = 0; i < last; i++) {
+            const int y = y0 + i / 8, x = i % 8;
+            int t = vf_rdec_get(&rd, &p->models[VF_DC_CTX]);
+            uint32_t u, pos = 1, nac = 0, zmask = 1, hmask = 0;
+            if (t < 0 || (uint32_t)t > VF_TOKMAX_DC || !vf_hyb_read(&br, (uint32_t)t, &u)) return -1;
+            dc += vf_unzigzag(u);
+            if (dc < -VF_DC_ABS_MAX || dc > VF_DC_ABS_MAX) return -1;
+            if (dc) {
+                const float mag = vf_dequant_dc((uint32_t)(dc < 0 ? -dc : dc), p->step[0]) * 0.015625f;
+                blk[0] = dc < 0 ? -mag : mag;
+            }
+            for (;;) {
+                if ((t = vf_rdec_get(&rd, &p->models[vf_run_ctx(pos)])) < 0) return -1;
+                if ((uint32_t)t == VF_TOK_EOB) break;
+                uint32_t run, mag1, sign;
+                if ((uint32_t)t > VF_TOKMAX_RUN || !vf_hyb_read(&br, (uint32_t)t, &run) || (pos += run) >= VF_BLKV) return -1;
+                const int lt = vf_rdec_get(&rd, &p->models[vf_level_ctx(pos, run)]);
+                if (lt < 0 || (uint32_t)lt > VF_TOKMAX_LVL || !vf_hyb_read(&br, (uint32_t)lt, &mag1) || !vf_br_get(&br, 1, &sign) || mag1 + 1 > VF_AC_MAG_MAX) return -1;
+                const uint32_t nat = VF_SCAN16[pos++];
+                const float v = vf_dequant_ac(mag1 + 1, p->step[vf_radius(nat)]) * vf_dct_scale(nat);
+                blk[nat] = sign ? -v : v, zmask |= 1u << (nat >> 8), hmask |= (nat >> 7 & 1u) << (nat >> 8), nac++;
+            }
+            if (y < lo[1] || y >= hi[1] || x < lo[2] || x >= hi[2]) { vf_clear_planes(blk, zmask); continue; }
+            uint8_t *d = dst + ((size_t)(z - lo[0]) * sz + (size_t)(y - lo[1]) * sy + (size_t)(x - lo[2])) * 16;
+            if (nac) vf_dct16_inv(blk, zmask, hmask, vox), vf_clear_planes(blk, zmask), vf_scatter_block(d, sz, sy, vox);
+            else {
+                const uint8_t bv = vf_flat_value(blk[0]);
+                blk[0] = 0;
+                for (int k = 0; k < 16; k++) for (int j = 0; j < 16; j++) memset(d + (size_t)k * sz + (size_t)j * sy, bv, 16);
+            }
+        }
+        if (last == 16 && (!vf_rdec_finished(&rd) || !vf_br_finished(&br))) return -1;
+    }
+    return 0;
+}
+/* volcomp_deblock_ex's step across x on one row, zero-guarded: the faces at 16, 32, .. < n - 1 */
+#if VF_HAVE_AVX2
+VF_TARGET_AVX2 static int64_t vc_xrow8(uint8_t *r, int64_t n, int c)
+{
+    const __m256i at = _mm256_setr_epi32(0, 16, 32, 48, 64, 80, 96, 112), b = _mm256_set1_epi32(255), z = _mm256_setzero_si256(), cc = _mm256_set1_epi32(c), c4 = _mm256_set1_epi32(4 * c), four = _mm256_set1_epi32(4);
+    int64_t f = 16;
+    for (; f + 112 < n - 1; f += 128) {
+        const __m256i v = _mm256_i32gather_epi32((const int *)(const void *)(r + f - 2), at, 1);   /* p1 p0 | q0 q1 */
+        const __m256i p1 = _mm256_and_si256(v, b), p0 = _mm256_and_si256(_mm256_srli_epi32(v, 8), b), q0 = _mm256_and_si256(_mm256_srli_epi32(v, 16), b), q1 = _mm256_srli_epi32(v, 24);
+        const __m256i d = _mm256_sub_epi32(q0, p0), ad = _mm256_abs_epi32(d);
+        __m256i on = _mm256_and_si256(_mm256_cmpgt_epi32(ad, z), _mm256_cmpgt_epi32(c4, ad));
+        on = _mm256_and_si256(on, _mm256_and_si256(_mm256_cmpgt_epi32(cc, _mm256_abs_epi32(_mm256_sub_epi32(p1, p0))), _mm256_cmpgt_epi32(cc, _mm256_abs_epi32(_mm256_sub_epi32(q1, q0)))));
+        on = _mm256_andnot_si256(_mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi32(p1, z), _mm256_cmpeq_epi32(p0, z)), _mm256_or_si256(_mm256_cmpeq_epi32(q0, z), _mm256_cmpeq_epi32(q1, z))), on);
+        const int m = _mm256_movemask_epi8(on);
+        if (!m) continue;
+        __m256i t = _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(_mm256_add_epi32(ad, ad), ad), four), 3);
+        t = _mm256_and_si256(_mm256_sign_epi32(t, d), on);
+        uint32_t w[8];
+        _mm256_storeu_si256((__m256i *)(void *)w, _mm256_or_si256(_mm256_add_epi32(p0, t), _mm256_slli_epi32(_mm256_sub_epi32(q0, t), 8)));
+        for (int i = 0; i < 8; i++) {
+            const uint16_t h = (uint16_t)w[i];
+            memcpy(r + f + 16 * i - 1, &h, 2);
+        }
+    }
+    return f;
+}
+#endif
+static void vc_xrow(uint8_t *r, int64_t n, int c)
+{
+    int64_t f = 16;
+#if VF_HAVE_AVX2
+    if (vf_use_avx2()) f = vc_xrow8(r, n, c);
+#endif
+    for (; f < n - 1; f += 16) vf_deblock_1(r + f - 1, r + f, 1, c, 1);
+}
+
+typedef struct {
+    nt_arr *a;
+    const int64_t *o, *sz;       /* the box asked for */
+    nt_dtype_host as;
+    uint8_t *out, *t, fill;      /* t: planes base .. of the grown box g */
+    int64_t g[3], e[3], C, A;    /* g, e: the grown box's ends; a row C, a plane A */
+    int c, T, nl;                /* the filter's bound (0: none); threads; layers */
+    int64_t lo[3], n[3];         /* its chunks */
+    int64_t base, zl, zh, done;  /* the layer: planes [zl, zh) unpacked, those under done written out */
+    _Atomic int64_t next;
+    _Atomic int err;
+    int in, turn;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    char msg[256];
+} vjob;
+static int vc_meet(vjob *j)   /* all threads here; true for the one that came last, which the others wait for again (vc_go) */
+{
+    pthread_mutex_lock(&j->mu);
+    if (++j->in == j->T) return 1;
+    for (const int t = j->turn; t == j->turn;) pthread_cond_wait(&j->cv, &j->mu);
+    pthread_mutex_unlock(&j->mu);
+    return 0;
+}
+static void vc_go(vjob *j) { j->in = 0, j->turn++, atomic_store(&j->next, 0), pthread_cond_broadcast(&j->cv), pthread_mutex_unlock(&j->mu); }
+static int vc_chunk(vjob *j, const int64_t ci[3], uint8_t **tmp)   /* chunk ci's part of the grown box into t */
+{
+    nt_arr *a = j->a;
+    int64_t b[3], e[3];
+    int l[3], h[3], whole = 1;
+    for (int d = 0; d < 3; d++) {
+        const int64_t c0 = ci[d] * 128;
+        b[d] = c0 > j->g[d] ? c0 : j->g[d], e[d] = c0 + 128 < j->e[d] ? c0 + 128 : j->e[d];
+        l[d] = (int)(b[d] - c0) / 16, h[d] = (int)(e[d] - c0) / 16, whole &= (e[d] - c0) % 16 == 0;
+    }
+    uint8_t *dst = j->t + ((b[0] - j->base) * j->A + (b[1] - j->g[1]) * j->C + b[2] - j->g[2]);
+    void *raw = 0;
+    size_t n = 0;
+    const int r = fetch(a, ci, &raw, &n);
+    if (r < 0) return -1;
+    if (r) {
+        for (int64_t z = 0; z < e[0] - b[0]; z++) for (int64_t y = 0; y < e[1] - b[1]; y++) memset(dst + z * j->A + y * j->C, j->fill, (size_t)(e[2] - b[2]));
+        return 0;
+    }
+    int bad = 0;
+    vf_parsed p;
+    if (whole && !a->crc && vf_parse(raw, n, &p) == VOLCOMP_OK) {
+        const int q16 = (int)(p.q * 16 + 0.5f);
+        for (int v = atomic_load(&a->vq16); q16 > v && !atomic_compare_exchange_weak(&a->vq16, &v, q16);) {}
+        if (vc_blocks(&p, l, h, dst, (size_t)j->A, (size_t)j->C)) bad = fail("volcomp chunk failed: corrupt stream");
+    } else {   /* (another kind of chunk, or the array's end inside a block) */
+        if (!*tmp) *tmp = malloc(1 << 21);
+        bad = !*tmp ? fail("out of memory") : decode(a, raw, n, *tmp, 1 << 21);
+        for (int64_t z = b[0]; !bad && z < e[0]; z++) for (int64_t y = b[1]; y < e[1]; y++)
+            memcpy(j->t + ((z - j->base) * j->A + (y - j->g[1]) * j->C + b[2] - j->g[2]), *tmp + ((z - ci[0] * 128) * 128 + y - ci[1] * 128) * 128 + b[2] - ci[2] * 128, (size_t)(e[2] - b[2]));
+    }
+    free(raw);
+    return bad;
+}
+static void *vc_work(void *arg)
+{
+    vjob *j = arg;
+    nt_arr *a = j->a;
+    const int64_t R = j->e[1] - j->g[1];
+    uint8_t *tmp = 0;
+    for (int L = 0; L < j->nl; L++) {
+        for (int64_t k; !atomic_load(&j->err) && (k = atomic_fetch_add(&j->next, 1)) < j->n[1] * j->n[2];)
+            if (vc_chunk(j, (int64_t[]){j->lo[0] + L, j->lo[1] + k / j->n[2], j->lo[2] + k % j->n[2]}, &tmp) && !atomic_exchange(&j->err, 1)) snprintf(j->msg, sizeof j->msg, "%s", errbuf);
+        if (vc_meet(j)) vc_go(j);
+        if (atomic_load(&j->err)) break;
+        if (j->c) {   /* across x and y, a plane at a time */
+            for (int64_t k; (k = atomic_fetch_add(&j->next, 1)) < j->zh - j->zl;) {
+                uint8_t *p = j->t + (j->zl - j->base + k) * j->A;
+                for (int64_t y = 0; y < R; y++) vc_xrow(p + y * j->C, j->C, j->c);
+                vf_deblock_axis(p, 1, (size_t)j->C, (size_t)R, 0, 1, (size_t)j->C, j->c, 1);
+            }
+            if (vc_meet(j)) vc_go(j);
+        }
+        /* across z, and what is finished (all but the last plane, a face's side) copied out: 32 rows at a time */
+        const int64_t end = j->c && L + 1 < j->nl ? j->zh - 1 : j->zh, *o = j->o, *sz = j->sz;
+        for (int64_t k; (k = 32 * atomic_fetch_add(&j->next, 1)) < R;) {
+            const int64_t m = R - k < 32 ? R - k : 32;
+            if (j->c) for (int64_t f = j->zl; f < j->zh; f += 16) if (f > j->g[0])
+                vf_deblock_axis(j->t + ((f - j->base - 16) * j->A + k * j->C), (size_t)m, (size_t)j->C, 17, (size_t)j->C, 1, (size_t)j->A, j->c, 1);
+            for (int64_t z = j->done > o[0] ? j->done : o[0]; z < end && z < o[0] + sz[0]; z++)
+                for (int64_t y = j->g[1] + k > o[1] ? j->g[1] + k : o[1]; y < j->g[1] + k + m && y < o[1] + sz[1]; y++) {
+                    const int64_t x0 = o[2] > 0 ? o[2] : 0, x1 = o[2] + sz[2] < a->shape[2] ? o[2] + sz[2] : a->shape[2];
+                    put_row(a, j->as, j->out, ((z - o[0]) * sz[1] + y - o[1]) * sz[2] + x0 - o[2], j->t + ((z - j->base) * j->A + (y - j->g[1]) * j->C + x0 - j->g[2]), x1 - x0);
+                }
+        }
+        if (vc_meet(j)) {   /* the next layer: the two planes before it stay */
+            if (L + 1 < j->nl) {
+                memmove(j->t, j->t + (j->zh - 2 - j->base) * j->A, (size_t)(2 * j->A));
+                j->base = j->zh - 2, j->done = end, j->zl = j->zh, j->zh = j->zh + 128 < j->e[0] ? j->zh + 128 : j->e[0];
+            }
+            vc_go(j);
+        }
+    }
+    free(tmp);
+    return 0;
+}
+/* 0 read, -1 failed, 1: not a box for this way */
+static int vc_box(nt_arr *a, const int64_t crop[6], nt_dtype_host as, void *dst)
+{
+    const int64_t *o = crop, *sz = crop + 3, *S = a->shape;
+    const int q0 = atomic_load(&a->vq16);
+    if (!atomic_load(&a->vseen) || a->nch || a->chunk[0] != 128 || a->chunk[1] != 128 || a->chunk[2] != 128) return 1;   /* (the first read tells the step) */
+    vjob j = {.a = a, .o = o, .sz = sz, .as = as, .out = dst, .c = q0 >= 128 && vc_deblock_on()};
+    int inside = 1;
+    for (int d = 0; d < 3; d++) {
+        const int64_t b = o[d] < 0 ? 0 : o[d], e = o[d] + sz[d] > S[d] ? S[d] : o[d] + sz[d], m = j.c ? 16 : 0;
+        if (e <= b) return 1;
+        j.g[d] = b / 16 * 16 - m, j.e[d] = (e + 15) / 16 * 16 + m;
+        if (j.g[d] < 0) j.g[d] = 0;
+        if (j.e[d] > S[d]) j.e[d] = S[d];
+        if (j.c && (j.e[d] - j.g[d]) % 16 == 1) return 1;   /* (volcomp_deblock_ex filters a face there with a voxel past the row) */
+        j.lo[d] = j.g[d] / 128, j.n[d] = (j.e[d] - 1) / 128 - j.lo[d] + 1, inside &= o[d] >= 0 && o[d] + sz[d] <= S[d];
+    }
+    const int64_t n = j.n[0] * j.n[1] * j.n[2];
+    if (n << 21 <= a->cap || n < 8) return 1;   /* (the cache holds it, for the next box; a few chunks are not worth it) */
+    if (j.c) {
+        const float cf = 0.8f * ((float)q0 / 16) + 1.0f;
+        j.c = (int)(cf < 1.0f ? 1.0f : cf > 24.0f ? 24.0f : cf);
+    }
+    j.C = j.e[2] - j.g[2], j.A = j.C * (j.e[1] - j.g[1]), j.nl = (int)j.n[0];
+    j.base = j.zl = j.done = j.g[0], j.zh = (j.lo[0] + 1) * 128 < j.e[0] ? (j.lo[0] + 1) * 128 : j.e[0];
+    dstore(NT_D_U8, &j.fill, 0, a->fill);
+    if (!(j.t = malloc((size_t)(130 * j.A)))) return fail("out of memory (a layer of chunks)");
+    if (!inside) memset(dst, 0, (size_t)(sz[0] * sz[1] * sz[2]) * hsize[as]);
+    j.T = j.n[1] * j.n[2] < read_threads() ? (int)(j.n[1] * j.n[2]) : read_threads();
+    pthread_mutex_init(&j.mu, 0), pthread_cond_init(&j.cv, 0);
+    pthread_t th[32];
+    int nt = 0;
+    pthread_mutex_lock(&j.mu);   /* (T is what was started) */
+    for (int i = 1; i < j.T; i++) if (!pthread_create(&th[nt], 0, vc_work, &j)) nt++;
+    j.T = nt + 1;
+    pthread_mutex_unlock(&j.mu);
+    vc_work(&j);
+    for (int i = 0; i < nt; i++) pthread_join(th[i], 0);
+    free(j.t), pthread_mutex_destroy(&j.mu), pthread_cond_destroy(&j.cv);
+    if (j.err) return fail("%s", j.msg);
+    return atomic_load(&a->vq16) != q0;   /* (chunks of a larger step than any before: again, the other way) */
+}
 int nt_arr_read(nt_arr *a, const int64_t crop[6], nt_dtype_host as, void *dst)
 {
+    if (a->codec == C_VOLCOMP && a->st == S_U8) {
+        const int r = vc_box(a, crop, as, dst);
+        if (r <= 0) return r;
+    }
     if (a->codec != C_VOLCOMP || a->st != S_U8 || !vc_deblock_on() || (atomic_load(&a->vseen) && atomic_load(&a->vq16) < 128))
         return read_plain(a, crop, as, dst);
     const int64_t *o = crop, *sz = crop + 3, *S = a->shape;

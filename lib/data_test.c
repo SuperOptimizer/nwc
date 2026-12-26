@@ -606,6 +606,57 @@ static int test_zarr_volcomp_deblock(void)
 }
 NWC_TEST_F(zarr_volcomp_deblock, NWC_T_QUICK);
 
+/* a box larger than the chunk cache, unpacked a layer of chunks at a time (lib/data.c vc_box), against the same box through the cache: the same bytes, at steps without and with the
+   deblocking, of a lossless array (other chunks than the lossy ones), with chunks that are not there, on and off the block grid, at the array's ends and past them, u8 and f32 */
+static uint8_t vc_rough(int z, int y, int x)
+{
+    if (x < 20 || (z < 128 && y >= 128 && y < 256 && x >= 128)) return 0;
+    return (uint8_t)(110 + 50 * sin(z * 0.07) * cos(y * 0.05) + 30 * sin(x * 0.11 + z * 0.03) + (z * 7919 ^ y * 104729 ^ x * 1299709) % 13);
+}
+static int test_zarr_volcomp_box(void)
+{
+    char root[] = "/tmp/nwc-zarr-XXXXXX";
+    if (!mkdtemp(root)) return 1;
+    snprintf(dirs[ndirs++], 300, "%s", root);
+    int bad = 0;
+    const int S[3] = {300, 290, 278};
+    const int64_t N = 310;
+    float *u = malloc(sizeof *u * (size_t)(N * N * N)), *v = malloc(sizeof *v * (size_t)(N * N * N));
+    for (int t = 0; t < 4; t++) {
+        const float q = (float[]){VOLCOMP_Q_LOSSLESS, 2, 8, 24}[t];
+        char d[400];
+        snprintf(d, sizeof d, "%s/q%g", root, q), make_volcomp(d, S, q, vc_rough);
+        nt_arr *a = nt_arr_open(d), *b = nt_arr_open(d);
+        if (!a || !b) return 1;
+        nt_arr_cache(a, 0), nt_arr_cache(b, 1ll << 30);
+        bad |= nt_arr_read(a, (int64_t[]){0, 0, 0, 1, 1, 1}, NT_D_U8, u);   /* (the first read tells the step) */
+        int64_t diff = 0, vox = 0;
+        uint64_t h = 7;
+        for (int k = 0; k < 8; k++) {
+            int64_t c[6];
+            for (int i = 0; i < 3; i++) {   /* the whole; blocks; anywhere, past the ends too */
+                h = h * 6364136223846793005ull + 1442695040888963407ull;
+                const int64_t r = (int64_t)(h >> 33);
+                c[i] = k == 0 ? 0 : k < 4 ? r % 7 * 16 : r % 100 - 15, h = h * 6364136223846793005ull + 1442695040888963407ull;
+                c[3 + i] = k == 0 ? S[i] : k < 4 ? 160 : 140 + (int64_t)(h >> 33) % 160;
+            }
+            const nt_dtype_host as = k % 3 == 2 ? NT_D_F32 : NT_D_U8;
+            const int64_t n = c[3] * c[4] * c[5];
+            memset(u, 1, (size_t)n * 4), memset(v, 1, (size_t)n * 4);
+            bad |= nt_arr_read(a, c, as, u) || nt_arr_read(b, c, as, v);
+            for (int64_t i = 0; i < n; i++) diff += as == NT_D_F32 ? u[i] != v[i] : ((uint8_t *)u)[i] != ((uint8_t *)v)[i];
+            diff += memcmp((uint8_t *)u + n * (as == NT_D_F32 ? 4 : 1), (uint8_t *)v + n * (as == NT_D_F32 ? 4 : 1), as == NT_D_F32 ? 0 : (size_t)n) != 0;   /* (nothing past the box) */
+            vox += n;
+        }
+        printf("  volcomp q%g, boxes past the cache: %lld of %lld voxels differ\n", q, (long long)diff, (long long)vox);
+        bad |= diff != 0;
+        nt_arr_close(a), nt_arr_close(b);
+    }
+    free(u), free(v), cleanup();
+    return bad;
+}
+NWC_TEST_F(zarr_volcomp_box, NWC_T_QUICK);
+
 /* vc-delta3d (third_party/vc_delta3d): three real chunks of a rank-4 [6, z, y, x] u8 fibre-prediction zarr (lib/testdata, see its
    README), each channel read through nt_arr_open_channel against the FNV-1a 64 of the Python decoder's output (vc-delta3d 0.3.2,
    numcodecs Delta3D(channel_axis="first")): byte for byte. Then a rank-3 u8 array encoded by the vendored encoder, read back. */

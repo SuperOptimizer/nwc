@@ -27,7 +27,7 @@ nt_arr *nt_arr_open_channel(const char *path, int ch);   /* a v2 rank-4 array [c
 void nt_arr_close(nt_arr *);
 void nt_arr_shape(const nt_arr *, int64_t shape[3]);
 void nt_arr_chunks(const nt_arr *, int64_t chunks[3]);   /* the decode unit (a shard's inner chunk) */
-void nt_arr_cache(nt_arr *, int64_t bytes);              /* the decoded-chunk cache's cap (0: none kept between reads) */
+void nt_arr_cache(nt_arr *, int64_t bytes);              /* the decoded-chunk cache's cap (0: none kept between reads; the fastest way for u8 volcomp boxes of 512^3 and more that share little) */
 
 /* crop = {z, y, x, d, h, w}: reads the box into dst (d*h*w elements of `as`), converting (floats round and saturate into integers).
  * Parts outside the array read as 0. Returns 0, or -1 (see nt_data_error). */
