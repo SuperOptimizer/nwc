@@ -169,11 +169,11 @@ static int any_dv(const int *dv)
 /* Winograd by default (no variant chosen, the tuner's starting point): where it measured faster, 48 or more channels in and
    out (RTX 5060 Ti, tuned, 3^3 x 64 at 128^3: 9.75 -> 8.06 ms, x 128 at 64^3: 4.87 -> 3.74; x 48 at 64^3, untuned: 1.13 -> 1.01,
    at 128^3 8.80 -> 8.11; at 16 and 32 the direct conv wins). NWC_WINO=1: every eligible conv, 0: none (nor in the tuner) */
-static int wino_default(const dplan *c)
+int nwc_wino_default(int64_t ci, int64_t co)
 {
     const char *e = getenv("NWC_WINO");
     if (e) return strcmp(e, "0") != 0;
-    return c->Ci >= 48 && c->Co >= 48;
+    return ci >= 48 && co >= 48;
 }
 
 /* Ada: the defaults the tuner moved to on an RTX 4090 (convbench 64^3 / 128^3 x 16..128 channels) that held on the nets
@@ -283,13 +283,13 @@ static void plan(const kern *k, dplan *c)
         return;
     }
     /* Winograd F(2x2, 3x3) (forward form, bf16, 3^3, not the block-scaled mma): dv[8] 1 direct, 2 Winograd, 0 the default
-       (wino_default); SC_DIRECT (kern wino 1) direct; the packing kernel follows its conv's choice (kern wino, set by jit.c).
+       (nwc_wino_default); SC_DIRECT (kern wino 1) direct; the packing kernel follows its conv's choice (kern wino, set by jit.c).
        Not with what only the direct kernels do: 2:4 weights (dsp), an MX stored output (wino_out), a block mask, a phase, a
        space-to-depth */
     const int wd = k->kind == K_CONVW || k->wino == 1 ? k->wino : dv[8];
     const char *we = getenv("NWC_WINO");
     c->t5 = t5_elig(k, dv, c->mx) && !c->w4 && !c->vs && !c->str;
-    c->wino = !c->t5 && !c->vs && !c->wg && c->bf && !c->mx && !k->dsp && !(k->kind == K_CONV && !wino_out(k, c->qo)) && !k->msk && !k->dph[0] && !k->s2d && !c->str && KD == 3 && KH == 3 && KW == 3 && !(we && !strcmp(we, "0")) && (wd ? wd == 2 : wino_default(c));
+    c->wino = !c->t5 && !c->vs && !c->wg && c->bf && !c->mx && !k->dsp && !(k->kind == K_CONV && !wino_out(k, c->qo)) && !k->msk && !k->dph[0] && !k->s2d && !c->str && KD == 3 && KH == 3 && KW == 3 && !(we && !strcmp(we, "0")) && (wd ? wd == 2 : nwc_wino_default(c->Ci, c->Co));
     if (c->t5) {   /* 128 output channels x TZ 8 8 voxels a block; 8 warps as the bf16 form's 2 x 4 for its epilogue */
         c->BM = 128, c->CK = c->mx == 2 ? 256 : c->mx ? 128 : 64, c->WM = 2, c->WN = 4, c->MT = 4, c->nthr = 256, c->MB = 1;
         c->TZ = c->O[0] == 1 ? 1 : 2;

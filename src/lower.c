@@ -1038,14 +1038,27 @@ static int cl_qst(const nt_node *u)
     const char *e = getenv("NWC_CL_QST");
     return cl_maps == 1 && is_qst(u) && u->rank == 5 && !(e && !strcmp(e, "0"));
 }
+/* (the weight gradient of a 2^3 conv of stride 2, a GEMM of its own (s2d_ok's one tap a phase): the 8 taps x C channels of a voxel are
+   its rows, and channels-last they lie in runs of C. Its forward conv stages runs of channels as well. bignet at 1024^3 on an RTX
+   5060 Ti, the map of 8 channels at 512^3: the conv 23.0 -> 19.1 ms, the weight gradient 11.8 -> 8.0, the step .794 -> .789 s.
+   NWC_CL_DOWN=0: it keeps the map row-major) */
+static int cl_down(const nt_node *u)
+{
+    const char *e = getenv("NWC_CL_DOWN");
+    if (u->op != OP_CONV_BWD_WEIGHT || u->cv[10] != 3 || u->cv[9] != 1 || (e && !strcmp(e, "0"))) return 0;
+    for (int i = 0; i < 3; i++)
+        if (u->shape[2 + i] != 2 || u->cv[i] != 2 || u->cv[3 + i] || u->cv[6 + i] != 1) return 0;
+    return 1;
+}
 static int cl_reader(const lw *L, const nt_node *u, int k)
 {
-    if (k == 0 && cl_qst(u)) return 1;
+    if (k == 0 && (cl_qst(u) || cl_down(u))) return 1;
     if (cl_maps == 1 && (cl_split(u) || cl_gview(L, u, k))) return 1;
     if (cl_maps && is_elem(u->op) && !is_kernel_op(u) && u->rank == 5 && nwc_numel(u) >= nwc_numel(u->in[k])) return 1;   /* (not a reduction: a pool) */
     if (!dconv_ok(L, u)) return 0;
     return u->op == OP_CONV_BWD_WEIGHT ? k < 2 : k == 0;
 }
+_Atomic int nwc_cl_slots;   /* (the buffers laid out channels-last so far: fuse_test.c) */
 static void lower_layout(lw *L, int nr, nt_node *const *roots)
 {
     const char *e = getenv("NWC_NO_CL");
@@ -1098,6 +1111,7 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
             const int64_t m = qr[i] && t->shape[1] > 32 ? 32 : 4;
             q->cl = (t->shape[1] + m - 1) / m * m;
             q->numel = nwc_numel(t) / t->shape[1] * q->cl;
+            nwc_cl_slots++;
         }
     free(ok), free(qr);
 }
@@ -2108,9 +2122,20 @@ static int vs_ok(const lw *L, const nt_node *t, const nt_node *y, const nt_node 
     }
     return !sl && !after(L, t, y);
 }
+/* a conv that runs Winograd by default (conv_cu.c plan: 3^3, dense, its input not in 8 or 4 bits). Statistics in its epilogue would
+   take it to the direct kernel, which costs more than the pass over its output they save: bignet's training step at 1024^3, RTX 5060
+   Ti, its four 64 x 64 convs at 128^3 46.7 -> 29 ms without them, the step .800 -> .789 s. NWC_VSTAT_WINO=1: in the epilogue all the same */
+static int vs_wino(const lw *L, const nt_node *y)
+{
+    const nt_node *X = y->in[0], *W = y->in[1];
+    const char *e = getenv("NWC_VSTAT_WINO");
+    const int xs = L->slot[X->lix - 1], sdt = xs >= 0 ? (int)L->p->slot[xs].dt : 0;
+    if ((e && atoi(e)) || is_qst(X) || sdt == ST_MX8 || sdt == ST_MX4 || (L->sched & SC_DIRECT) || (y->a[0] & (NWC_CSP_CI | NWC_CSP_PAIR))) return 0;
+    return W->shape[2] == 3 && W->shape[3] == 3 && W->shape[4] == 3 && nwc_wino_default(W->shape[1], W->shape[0]);
+}
 static int vs_conv(const lw *L, const nt_node *y)
 {
-    return y->op == OP_CONV && y->rank == 5 && y->dt == NT_F32 && y->shape[1] <= 64 && dconv_ok(L, y) && !conv_strided(y) && !conv_fma(L, y) && !y->smask;
+    return y->op == OP_CONV && y->rank == 5 && y->dt == NT_F32 && y->shape[1] <= 64 && dconv_ok(L, y) && !conv_strided(y) && !conv_fma(L, y) && !y->smask && !vs_wino(L, y);
 }
 /* the conv's output below the operand t: the conv (its own buffer) or the node its epilogue computes (find_epis) */
 static nt_node *vs_find(const lw *L, nt_node *t, int depth)

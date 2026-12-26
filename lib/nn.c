@@ -102,9 +102,12 @@ nt nt_group_norm(nt x, int groups, nt g, nt b, double eps)
     y = nt_reshape(y, r, sh);
     if (g) y = nt_mul(y, nt_reshape(g, r, cs));
     if (b) y = nt_add(y, nt_reshape(b, r, cs));
-    /* (groups = channels: the affine's gradients from the norm's own two sums, grad.c NWC_ADD_NORMAFF) */
+    /* (the affine's gradients from the norm's own two sums, grad.c NWC_ADD_NORMAFF: where groups = channels. NWC_NORM_BWD=2: for groups of
+       more channels too, whose sums by channel and by group read g and v twice else: faster (synth's cube net 4 % of its step), but fewer of
+       its buffers can be recomputed: under a tight memory budget the plan is worse (mega2 at 12 GB: +105 ms a step for +49; at 10 GB it
+       does not fit), and mega2 is no faster with it) */
     nt_node *mg = g && b && y->op == OP_ADD ? y->in[0] : nullptr;
-    if (mg && groups == C && mg->op == OP_MUL && mg->in[0]->op == OP_RESHAPE && mg->in[0]->in[0]->a[0] == NWC_MUL_NORM && mg->in[1]->op == OP_EXPAND &&
+    if (mg && (groups == C || (nb && !strcmp(nb, "2"))) && mg->op == OP_MUL && mg->in[0]->op == OP_RESHAPE && mg->in[0]->in[0]->a[0] == NWC_MUL_NORM && mg->in[1]->op == OP_EXPAND &&
         y->in[1]->op == OP_EXPAND)
         y->a[0] = NWC_ADD_NORMAFF;
     return y;
