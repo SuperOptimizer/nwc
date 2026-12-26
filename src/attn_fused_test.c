@@ -215,10 +215,12 @@ static int test_attn_save(void)
     int64_t l1, l0;
     char sv[16] = "";
     if (getenv("NWC_ATTN_SAVE")) snprintf(sv, sizeof sv, "%s", getenv("NWC_ATTN_SAVE"));
+    setenv("NWC_RECOMP_DEEP", "0", 1);   /* (the maps after it stored, the peak past the attention: computed from the output, as they are now, the peak is elsewhere) */
     setenv("NWC_ATTN_SAVE", "1", 1);
     const int64_t n = save_run(o[0], &l1);
     setenv("NWC_ATTN_SAVE", "0", 1);
     save_run(o[1], &l0);
+    unsetenv("NWC_RECOMP_DEEP");
     if (*sv) setenv("NWC_ATTN_SAVE", sv, 1); else unsetenv("NWC_ATTN_SAVE");
     if (*gm) setenv("NWC_GEMM", gm, 1); else unsetenv("NWC_GEMM");
     nwc_set_backend(was);

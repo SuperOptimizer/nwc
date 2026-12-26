@@ -837,12 +837,12 @@ static void s2d_geo(const nt_node *t, const nt_node *X, const nt_node *W, const 
 }
 /* the most taps along axis i the direct conv takes: 3; at stride 2 a data gradient's phases of 2 and 3 taps make 6 (conv_phase has the
    limit; the im2col GEMM ran each output voxel through all K^3 taps, 7 of 8 of them zeros: the ink net's 8 -> 48 of 4^3 onto 256^3,
-   482 -> 8 ms on the RTX 5080 laptop), a weight gradient 4 (from 256^3 27.7 -> 7.7 ms on the 5060 Ti; the forward conv is faster as the
-   GEMM, 7.3 against 8.6). NWC_STR_WIDE=0: 3 */
+   482 -> 8 ms on the RTX 5080 laptop), a weight gradient and the forward conv 4 (from 256^3 27.7 -> 7.7 ms on the 5060 Ti; the forward 7.3 ->
+   8.6 there alone, but its epilogue adds the bias and stores bf16, 8.7 -> 5.4 in the ink net's step). NWC_STR_WIDE=0: 3; 1: the forward the GEMM */
 static int str_taps(const nt_node *t, int i)
 {
     const char *e = getenv("NWC_STR_WIDE");
-    return t->cv[i] != 2 || (e && !strcmp(e, "0")) ? 3 : t->op == OP_CONV_BWD_DATA ? 6 : t->op == OP_CONV_BWD_WEIGHT ? 4 : 3;
+    return t->cv[i] != 2 || (e && !strcmp(e, "0")) ? 3 : t->op == OP_CONV_BWD_DATA ? 6 : t->op == OP_CONV_BWD_WEIGHT || !(e && !strcmp(e, "1")) ? 4 : 3;
 }
 static int s2d_ok(const nt_node *t, const nt_node *W)
 {
@@ -880,7 +880,8 @@ static int s2d_x(lw *L, nt_node *t, const int *v, const int64_t Q[3])
 
 /* NWC_WG1_DIRECT=1: a 1^3 weight gradient of 32 or fewer in and out channels direct, its operand staged (evaluated from the
    stored tensors it is made of), not a GEMM over a stored operand: mega2's 16 -> 8 head at full resolution, whose input
-   (dec0's GroupNorm + SiLU) was stored bf16 for it, 32 B a voxel at the forward's end */
+   (dec0's GroupNorm + SiLU) was stored bf16 for it, 32 B a voxel at the forward's end. =n: n or fewer channels. The ink net's 8 x 16 at 256^3
+   3.9 -> 1.6 ms (RTX 5080 laptop) but nothing in its step, its 96 x 48 at 128^3 2.9 -> 5.3 */
 static int wg1_direct(const nt_node *t)
 {
     const char *e = getenv("NWC_WG1_DIRECT");
@@ -1761,11 +1762,13 @@ static void find_qsums(lw *L, int *mat, int nr, nt_node *const *roots, int backe
     for (int i = 0; i < n; i++) L->qsum[i] = -1;
     const char *e = getenv("NWC_NO_QSUM");
     if (backend != BK_GPU || (e && strcmp(e, "0"))) return;
+    const char *ve = getenv("NWC_QSUM_VIEW");   /* (the value through a reshape, a group norm's gradient from [G][C / G][voxels]: 0 as before) */
+    const int view = !(ve && !strcmp(ve, "0"));
     for (int i = 0; i < n; i++) {
         nt_node *t = L->g.list[i], *y = t->nin ? t->in[0] : nullptr;
-        if (!is_qst(t) || L->fq[i] || L->sq[i] || t->rank != 5 || is_leaf(y) || is_kernel_op(y) || !is_elem(y->op)) continue;
+        if (!is_qst(t) || L->fq[i] || L->sq[i] || t->rank != 5 || is_leaf(y) || is_kernel_op(y) || !(is_elem(y->op) || (view && y->op == OP_RESHAPE))) continue;
         const int yi = y->lix - 1;
-        if (mat[yi] != 2 || L->g.users[yi] != 2 || L->qsum[i] >= 0) continue;
+        if (mat[yi] != (y->op == OP_RESHAPE ? 0 : 2) || L->g.users[yi] != 2 || L->qsum[i] >= 0) continue;
         int si = -1, root = 0;
         for (int r = 0; r < nr; r++) root |= roots[r] == y || roots[r] == t;
         for (int j = 0; j < n && !root; j++) {
@@ -3079,6 +3082,89 @@ static int rc_dry(void)
     const char *e = getenv("NWC_RECOMP_DRY");
     return !(e && !strcmp(e, "0"));
 }
+/* what t's readers' kernels read anyway: a node over several large operands, most of which its readers read beside it (a gradient times
+   an activation's slope, a function of the conv's output x: the norm's sums and gradient after it read x too), costs less computed in
+   each of them than written and read back. The readers: the nearest stored or kernel nodes above; sums of one shape over the same axes are
+   one kernel (hfuse). Counted in elements: stored, t's operands read once, t written and read by each kernel; else each kernel reads the operands it does
+   not read already. Not where a conv or a GEMM evaluates t. NWC_RECOMP_SHARE=0: off */
+enum { RS_ROOTS = 16, RS_BIGS = 24 };
+typedef struct { int id[RS_BIGS], n, over; } rcset;
+static int rc_share(void)
+{
+    const char *e = getenv("NWC_RECOMP_SHARE");
+    return !(e && !strcmp(e, "0"));
+}
+static void rcs_add(rcset *s, int id)
+{
+    for (int k = 0; k < s->n; k++)
+        if (s->id[k] == id) return;
+    if (s->n == RS_BIGS) s->over = 1;
+    else s->id[s->n++] = id;
+}
+/* the large buffers read below a, not through node `skip` */
+static void rcs_below(const lw *L, const int *mat, const char *pure, const nt_node *a, int skip, int64_t lim, int *seen, int mark, rcset *s)
+{
+    const int i = a->lix - 1;
+    if (i == skip || seen[i] == mark) return;
+    seen[i] = mark;
+    if (pure[i] || a->op == OP_CONST) return;
+    if (is_leaf(a) || mat[i]) {
+        if (nwc_numel(a) * 64 > lim) rcs_add(s, i);
+        return;
+    }
+    for (int k = 0; k < a->nin; k++) rcs_below(L, mat, pure, a->in[k], skip, lim, seen, mark, s);
+}
+static int rcs_roots(const lw *L, const int *uo, const int *ul, const int *mat, int i, int *seen, int mark, int *root, int n)
+{
+    for (int e = uo[i]; e < uo[i + 1] && n >= 0; e++) {
+        const int j = ul[e];
+        const nt_node *u = L->g.list[j];
+        if (seen[j] == mark) continue;
+        seen[j] = mark;
+        if (is_kernel_op(u) && u->op != OP_SUM && !(u->op == OP_QUANT && mat[j])) return -1;
+        if (!mat[j] && !is_kernel_op(u)) n = rcs_roots(L, uo, ul, mat, j, seen, mark, root, n);
+        else if (n == RS_ROOTS) return -1;
+        else root[n++] = j;
+    }
+    return n;
+}
+static int rc_shared(const lw *L, const int *uo, const int *ul, const int *mat, const char *pure, const nt_node *t, int64_t lim, int *seen, int *mark)
+{
+    const nt_node *const *g = (const nt_node *const *)L->g.list;
+    const int i = t->lix - 1;
+    int root[RS_ROOTS];
+    rcset b = {0}, r[RS_ROOTS];
+    ++*mark;
+    for (int k = 0; k < t->nin; k++) rcs_below(L, mat, pure, t->in[k], i, lim, seen, *mark, &b);
+    const int nr = rcs_roots(L, uo, ul, mat, i, seen, ++*mark, root, 0);
+    if (nr < 2 || b.over || b.n < 2) return 0;
+    double again = 0, once = (double)lim;
+    for (int k = 0; k < b.n; k++) once += (double)nwc_numel(g[b.id[k]]);
+    for (int q = 0; q < nr; q++) {
+        const nt_node *u = g[root[q]];
+        int m = q;
+        for (int p = 0; p < q && m == q && u->op == OP_SUM; p++) {
+            if (root[p] < 0) continue;
+            const nt_node *v = g[root[p]];
+            if (v->op == OP_SUM && v->a[0] == u->a[0] && v->in[0]->rank == u->in[0]->rank && !memcmp(v->in[0]->shape, u->in[0]->shape, (size_t)u->in[0]->rank * sizeof *u->shape)) m = p;
+        }
+        if (m == q) r[q] = (rcset){0};
+        ++*mark;
+        for (int k = 0; k < u->nin; k++) rcs_below(L, mat, pure, u->in[k], i, lim, seen, *mark, &r[m]);
+        if (r[m].over) return 0;
+        if (m != q) root[q] = -1;
+    }
+    for (int q = 0; q < nr; q++) {
+        if (root[q] < 0) continue;
+        once += (double)lim;
+        for (int k = 0; k < b.n; k++) {
+            int has = 0;
+            for (int p = 0; p < r[q].n; p++) has |= r[q].id[p] == b.id[k];
+            if (!has) again += (double)nwc_numel(g[b.id[k]]);
+        }
+    }
+    return again * 1.25 <= once;
+}
 static void recompute(lw *L, int *mat, const char *pure)
 {
     const char *e = getenv("NWC_NO_RECOMP");
@@ -3105,7 +3191,7 @@ static void recompute(lw *L, int *mat, const char *pure)
             shifted[i] |= (u->op == OP_GATHER && u->in[0] == L->g.list[i]) || (u->op == OP_SLICE && nwc_numel(u) * 8 > nwc_numel(L->g.list[i])) ||
                           (mat[ul[e2]] != 1 && !is_kernel_op(u) && shifted[ul[e2]]);
         }
-    int *up = rc_deep() ? calloc((size_t)n, sizeof *up) : nullptr;
+    int *up = rc_deep() ? calloc((size_t)n, sizeof *up) : nullptr, *sh = calloc((size_t)n + 1, sizeof *sh), shm = 0;
     rcw w = {.mat = mat, .pure = pure, .seen = seen};
     for (int i = 0; i < n; i++) {
         const nt_node *t = L->g.list[i];
@@ -3136,6 +3222,7 @@ static void recompute(lw *L, int *mat, const char *pure)
            node: it kept the normalised q stored, written and read back, 26.5 MB a head set. Under a conv's staging, not: the
            decoder's 192^3 convs re-evaluating a per-voxel 32-channel statistic cost 6 ms a window, RTX 5060 Ti) */
         if (!cost && w.big > w.lim && w.bigs <= w.lim && rc_noconv(L, uo, ul, mat, t, 0)) cost = 1;
+        if (!cost && w.big > w.lim && w.lim >= (1 << 20) && w.nodes <= 32 && rc_share() && rc_shared(L, uo, ul, mat, pure, t, w.lim, sh, &shm)) cost = 1;
         /* (from small tensors alone - a random field's noise, a grid's places - up to 96 nodes: a GPU does about a hundred operations in
            the time of four bytes' traffic, and the store is a write and a read a user. NWC_RECOMP_DRY=0: 48 too) */
         const int dry = w.big == 0 && w.lim >= (1 << 20) && rc_dry();
@@ -3147,7 +3234,7 @@ static void recompute(lw *L, int *mat, const char *pure)
             fputc('\n', stderr);
         }
     }
-    free(uo), free(ul), free(seen), free(fill), free(shifted), free(up);
+    free(uo), free(ul), free(seen), free(fill), free(shifted), free(up), free(sh);
 }
 
 /* ---- one map, several outputs ----
@@ -4781,7 +4868,8 @@ static int br_fusable(const jprog *p, const kern *k)   /* a block reduction (not
    gradients), per group two sums its input gradient needs - four passes over the same tensors, two of them block reductions
    to N G outputs of C/G x spatial each. A group's sum is its channels' sums added: the group reduction becomes one to the N C
    channels (another output of the channel sums' kernel, redfuse) and a kernel adding each group's C/G of them. Done when a
-   block-reduction sibling of the finer domain is near (within redfuse's reach). NWC_NO_GSPLIT=1: not */
+   block-reduction sibling of the finer domain is near (within redfuse's reach). As many groups as channels: the channel sums' shape alone.
+   NWC_NO_GSPLIT=1: not */
 static void gsplit(jprog *p)
 {
     const char *e = getenv("NWC_NO_GSPLIT");
@@ -4796,7 +4884,8 @@ static void gsplit(jprog *p)
             const kern *a = &p->k[i];
             if (i == j || !br_fusable(p, a)) continue;
             const int64_t Ta = prodd(a->shape, 0, a->rank), Ra = prodd(a->red, 0, a->nred);
-            if (Ta > Tb && Ta % Tb == 0 && Ra * (Ta / Tb) == Rb) ai = i, Cg = Ta / Tb;
+            const int same = a->rank == b->rank && a->nred == b->nred && !memcmp(a->shape, b->shape, (size_t)a->rank * sizeof *a->shape) && !memcmp(a->red, b->red, (size_t)a->nred * sizeof *a->red);
+            if (Ta >= Tb && !same && Ta % Tb == 0 && Ra * (Ta / Tb) == Rb) ai = i, Cg = Ta / Tb;
         }
         if (ai < 0) continue;
         const kern *a = &p->k[ai];
@@ -4817,11 +4906,15 @@ static void gsplit(jprog *p)
             x_free(&q);
             continue;
         }
-        const int out = b->out, tmp = new_slot(p, NT_F32, Ta);
+        const int out = b->out, tmp = Cg > 1 ? new_slot(p, NT_F32, Ta) : out;
         b = &p->k[j];
         kern t = *b;
         t.p = q, t.root = root, t.out = tmp, t.rank = a->rank, t.nred = a->nred;
         memcpy(t.shape, a->shape, sizeof t.shape), memcpy(t.red, a->red, sizeof t.red);
+        if (Cg == 1) {   /* (groups of one channel: the same sums over the finer domain's shape, for redfuse) */
+            x_free(&b->p), *b = t;
+            continue;
+        }
         /* the groups' sums: out[o] = sum of tmp[o Cg + c], c < Cg, in order */
         kern f = *b;
         f.p = (xpool){0};

@@ -488,7 +488,12 @@ fuse_counts` checks a GN U-Net block's AdamW steps against them (equal to 1e-7, 
 at shifted places above is not recomputed (`rc_above`); each node above is visited once, at any depth. Until 2026-12 a way of more than 16
 nodes counted as shifted, so a residual net's training step stored x - mean, the scaled value and the sigmoid of its written-out group norms
 beside x (`nwc test fuse_norm_deep`: 86 -> 47 MB live; a 3D ink net at 1024^3: 78 -> 55 GB; `NWC_RECOMP_DEEP=0`; training steps on the
-RTX 5060 Ti: lasagna 406 -> 376 ms, ink3d 212 -> 197, reader_v3 231 -> 222, dinovol 242 -> 240, others unchanged). The step's live
+RTX 5060 Ti, untuned: primus 215 -> 165 ms, unet25d 119 -> 107, fiber 409 -> 376, lasagna 406 -> 376, dino3d 214 -> 198, ink3d 212 -> 197,
+hybrid21 347 -> 325, guided_unet 132 -> 124, villawind 790 -> 748, inkpaint 204 -> 194, ss3d_painter 224 -> 208, surfrecto 240 -> 229, reader_v3
+231 -> 222, dinovol 242 -> 240; wind96 71.5 -> 72.8; mega2, ultra, ufsm_tiny, papyrus, hecate96, mednext, resnet3d_ink, scrollsr the same). A node over
+several large operands is computed in its readers' kernels when they read most of those operands anyway (`rc_shared`: a gradient times an
+activation's slope, a function of the conv's output that the norm's sums and gradient read too; `NWC_RECOMP_SHARE=0`), and a sum of a value that
+a stored format's writer computes through a reshape is added up there (`NWC_QSUM_VIEW=0`: a kernel of its own). The step's live
 peak drops with the buffers (plan_budget's net: 4.2 -> 2.6 MB on the CPU), and the memory planner, when its greedy mix of
 recomputation and offload stalls above the budget, retries with offload alone.
 
@@ -588,8 +593,9 @@ Measured on an RTX PRO 6000 Blackwell (188 SMs, 1.6 TB/s) at the nets' real patc
   writing its phase of dx (`kern dph`). The implicit GEMM these replaced ran 15-28x its floor (`gemm 32x16777216x1728`: 150 ms
   at 256^3); `NWC_NO_DCONV_STRIDE=1` keeps it. Roofline MACs count the conv's own taps, not the space-to-depth's zeros.
   Kernels past 3^3 at stride 2 (`str_taps`): the data gradient's phases take up to 6 taps an axis, the weight gradient up to 4. An 8 -> 48
-  layer of 4^3 from 256^3: data gradient 482 -> 8 ms on the RTX 5080 laptop, weight gradient 27.7 -> 7.7 ms on the 5060 Ti; its forward stays
-  the GEMM (7.3 ms; 8.6 as the direct conv). `NWC_STR_WIDE=0`: GEMMs.
+  layer of 4^3 from 256^3: data gradient 482 -> 8 ms on the RTX 5080 laptop, weight gradient 27.7 -> 7.7 ms on the 5060 Ti; its forward alone
+  7.3 -> 8.6 ms there, but the direct conv's epilogue adds the bias and stores bf16 (8.7 -> 5.4 ms in the ink net's step on the laptop).
+  `NWC_STR_WIDE=0`: GEMMs; `=1`: the forward the GEMM.
 - Small convs: a forward or data-gradient conv with fewer than 8 tiles of 256 voxels x 64 channels (`NWC_DCONV_MINTILES`)
   goes to the GEMM, which splits k (a 1024 -> 160 conv at 8^3: 46x its floor as a direct conv); 4-16 measured within 3% on
   hecate96 / resnet3d_ink, 20 and 30 8-20% slower. A 2D conv is a 3D one of depth 1 (`graph.c`; `NWC_CONV2D_GEMM=1`: not),

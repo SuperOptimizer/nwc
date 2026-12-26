@@ -129,10 +129,10 @@ static int test_sample_bytes(void)
     int nk[3] = {0}, bad = 0;
     for (int m = 0; m < 3; m++) {
         nwc_set_backend(m ? nwc_backend_default() : BK_REF);
-        if (m == 1) setenv("NWC_SINK_GATHER", "0", 1), setenv("NWC_STORE_U8", "0", 1);
+        if (m == 1) setenv("NWC_SINK_GATHER", "0", 1), setenv("NWC_STORE_U8", "0", 1), setenv("NWC_RECOMP_DEEP", "0", 1);
         nwc_jit_reset(), nk[m] = sample(o + 2 * m * N, o + (2 * m + 1) * N, f[m], mb + m, !m);
         for (int i = N; m && i-- > 0;) o[2 * m * N + i] = ((uint8_t *)(o + 2 * m * N))[i];
-        unsetenv("NWC_SINK_GATHER"), unsetenv("NWC_STORE_U8");
+        unsetenv("NWC_SINK_GATHER"), unsetenv("NWC_STORE_U8"), unsetenv("NWC_RECOMP_DEEP");
     }
     for (int m = 1; m < 3; m++) {
         if (memcmp(o, o + 2 * m * N, 8 * (size_t)N)) printf("  values differ from the reference's (%s)\n", m == 1 ? "as before" : "stored and sunk"), bad = 1;
@@ -559,10 +559,10 @@ NWC_TEST_F(fuse_cln_reflect, NWC_T_PLAIN);
 /* a group norm over the voxels a mask keeps, written out (the ink net's), before convs, with a residual sum, a skip's concat and SiLUs: x - mean, the scaled
    value and its sigmoid are computed from x where the backward pass reads them, not stored beside it (lower.c rc_above;
    NWC_RECOMP_DEEP=0: stored): the same loss and gradients in less memory */
-static nt mnorm(nt x, nt w, nt g, nt b)
+static nt mnorm(nt x, nt w, nt g, nt b, int64_t G)
 {
-    const int64_t C = nt_dim(x, 1), D = nt_dim(x, 2), s[3] = {4, C / 4, D * D * D}, c5[5] = {1, C, 1, 1, 1};
-    nt q = nt_reshape(x, 3, s), v = nt_reshape(w, 3, (int64_t[]){1, 1, D * D * D}), n = nt_muls(nt_max(nt_sum_all(v), nt_const(1)), (double)(C / 4));
+    const int64_t C = nt_dim(x, 1), D = nt_dim(x, 2), s[3] = {G, C / G, D * D * D}, c5[5] = {1, C, 1, 1, 1};
+    nt q = nt_reshape(x, 3, s), v = nt_reshape(w, 3, (int64_t[]){1, 1, D * D * D}), n = nt_muls(nt_max(nt_sum_all(v), nt_const(1)), (double)(C / G));
     nt m = nt_div(nt_sum(nt_mul(q, v), 6u, 1), n), z = nt_sub(nt_div(nt_sum(nt_mul(nt_square(q), v), 6u, 1), n), nt_square(m));
     nt y = nt_mul(nt_sub(q, m), nt_rsqrt(nt_adds(nt_max(z, nt_const(0)), 1e-5)));
     return nt_silu(nt_add(nt_mul(nt_reshape(y, 5, (int64_t[]){1, C, D, D, D}), nt_reshape(g, 5, c5)), nt_reshape(b, 5, c5)));
@@ -585,9 +585,9 @@ static int64_t mnorm_run(float *loss, float *out, int64_t *n)
     nt_step_begin();
     nt X = nt_input(NT_F32, 5, (int64_t[]){1, 2, D, D, D}, x), W = nt_input(NT_F32, 5, (int64_t[]){1, 1, D, D, D}, w), *p = P + 1;
     nt h0 = nt_conv(X, P[0], nullptr, one, nullptr, 1), h = h0;
-    for (int b = 0; b < B; b++, p += 3) h = nt_add(h, nt_conv(mnorm(h, W, p[0], p[1]), p[2], nullptr, one, nullptr, 1));
-    h = nt_conv(mnorm(nt_concat(2, (nt[]){h, h0}, 1), W, p[0], p[1]), p[2], nullptr, one, nullptr, 1);
-    nt l = nt_mean_all(nt_square(nt_mul(nt_conv(mnorm(h, W, p[3], p[4]), p[5], nullptr, nullptr, nullptr, 1), W)));
+    for (int b = 0; b < B; b++, p += 3) h = nt_add(h, nt_conv(mnorm(h, W, p[0], p[1], b % 2 ? 8 : 4), p[2], nullptr, one, nullptr, 1));
+    h = nt_conv(mnorm(nt_concat(2, (nt[]){h, h0}, 1), W, p[0], p[1], 4), p[2], nullptr, one, nullptr, 1);
+    nt l = nt_mean_all(nt_square(nt_mul(nt_conv(mnorm(h, W, p[3], p[4], 8), p[5], nullptr, nullptr, nullptr, 1), W)));
     nt_grad(l, NP, P, g), nt_out(l, loss);
     *n = 0;
     for (int i = 0; i < NP; i++) nt_out(g[i], out + *n), *n += nwc_numel(P[i]);
@@ -599,20 +599,28 @@ static int64_t mnorm_run(float *loss, float *out, int64_t *n)
 static int test_fuse_norm_deep(void)
 {
     if (env_backend() == BK_REF) return NWC_SKIP;
+    static const char *const sw[] = {"NWC_RECOMP_DEEP", "NWC_RECOMP_SHARE", "NWC_QSUM_VIEW", "NWC_NO_GSPLIT"};   /* (0, 0, 0 and 1: as before) */
     static float a[20000], b[20000];
-    float la, lb;
-    int64_t n;
-    setenv("NWC_RECOMP_DEEP", "0", 1);
-    nwc_jit_reset();
-    const int64_t m0 = mnorm_run(&la, a, &n);
-    unsetenv("NWC_RECOMP_DEEP");
-    nwc_jit_reset();
-    const int64_t m1 = mnorm_run(&lb, b, &n);
-    nwc_jit_reset();
-    double e = 0, mx = 0;
-    for (int64_t i = 0; i < n; i++) mx = fmax(mx, fabs(a[i])), e = fmax(e, fabs(a[i] - b[i]));
-    printf("  live %.1f -> %.1f MB, loss %.7f / %.7f, max rel diff %.1e\n", (double)m0 / 1e6, (double)m1 / 1e6, la, lb, e / mx);
-    return e > 1e-5 * mx || fabs(la - lb) > 1e-6 * fabs(la) || (nwc_backend() == BK_GPU && m1 * 4 > m0 * 3) || !(mx > 0);   /* (the CPU's convs read stored operands: nothing to save there) */
+    int bad = 0;
+    for (int f = 0; f < 2; f++) {   /* f32; then bf16 stores and products, where fewer stored maps are fewer roundings */
+        float la, lb;
+        int64_t n;
+        if (f) setenv("NWC_ACT", "bf16", 1), setenv("NWC_GEMM", "bf16", 1), setenv("NWC_STORE_BF16", ".1", 1);
+        for (int i = 0; i < 4; i++) setenv(sw[i], i == 3 ? "1" : "0", 1);
+        nwc_jit_reset();
+        const int64_t m0 = mnorm_run(&la, a, &n);
+        for (int i = 0; i < 4; i++) unsetenv(sw[i]);
+        nwc_jit_reset();
+        const int64_t m1 = mnorm_run(&lb, b, &n);
+        nwc_jit_reset();
+        if (f) unsetenv("NWC_ACT"), unsetenv("NWC_GEMM"), unsetenv("NWC_STORE_BF16");
+        double e = 0, mx = 0;
+        for (int64_t i = 0; i < n; i++) mx = fmax(mx, fabs(a[i])), e = fmax(e, fabs(a[i] - b[i]));
+        printf("  %s live %.1f -> %.1f MB, loss %.7f / %.7f, max rel diff %.1e\n", f ? "bf16" : "f32", (double)m0 / 1e6, (double)m1 / 1e6, la, lb, e / mx);
+        /* (the CPU's convs read stored operands: nothing to save there) */
+        bad |= !(e <= (f ? 2e-2 : 1e-5) * mx) || !(fabs(la - lb) <= (f ? 1e-3 : 1e-6) * fabs(la)) || (nwc_backend() == BK_GPU && m1 * 4 > m0 * 3) || !(mx > 0);
+    }
+    return bad;
 }
 NWC_TEST_F(fuse_norm_deep, NWC_T_PLAIN);
 
