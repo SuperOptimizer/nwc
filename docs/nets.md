@@ -285,6 +285,34 @@ The layers were chosen on the tiles left of column 700; right of column 960, no 
 What a difference of that size does to reading a text was not measured. The floor of the kernels (arithmetic at the measured rates,
 or memory at 448 GB/s, the larger of the two for each) sums to 28.7 ms in `mixed` and 26.1 in `fast`.
 
+### ink_9um: maps in 16 bits
+
+Reader V3, V4 and the other `ink_9um` profiles multiply in bf16, as their authors' own runs do, and kept the maps between the layers in f32.
+`--prec 16bit` keeps those in bf16 too (`nt_store16`): 3.2 instead of 6.0 GB read and written a step of two windows, half the arena.
+It is the default of `ink_9um@reader-v3`; the others keep `--prec 32bit` unless asked.
+
+| 64 windows of 384, both orders, batch 2 | before | `16bit`, and the 12 x 12 level as direct convs |
+|---|---|---|
+| Reader V3, RTX 4070 Ti Super | .587 s | .476 s |
+| Reader V4, the same | .586 s | .476 s |
+| Reader V3, RTX 5080 Laptop | .69 s | .55 s |
+| Reader V4, the same | .74 s | .55 s |
+
+Medians of four rounds, in turns; V4's two on the 4070 Ti Super come from two sessions half an hour apart, V3 beside them at .585 in both. At batch 1,
+the better one before, both nets took .573 s there.
+
+Maps of five real strips (PHerc0139 w034 and w047, PHerc0009B, PHerc0343P, one more), both orders, by the rule for Studio and V5 (correlation
+.999, no pixel over .05 apart):
+
+| | against f32 throughout: lowest r, largest, largest mean | against the maps before: largest | |
+|---|---|---|---|
+| V3 before | .99996, .0087, .0004 | | |
+| V3 `16bit` | .99992, .0107, .0005 | .0089 | passes |
+| V4 before | .99989, .0489, .0005 | | |
+| V4 `16bit` | .99984, .0439, .0005 | .0549 | passes against f32; against the maps before 3 of 10 maps have a pixel over .05 (one in 2.2 million in the two counted) |
+
+V4 is the more restless of the two: its maps before were as far from f32 as the new ones are.
+
 ### Studio: mixed or 16-bit
 
 `inksdk run studio@softloss-20261023` runs in a mix of formats on the GPU: the activations are 8-bit (fp8) everywhere but in the

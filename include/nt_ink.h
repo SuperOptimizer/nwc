@@ -42,7 +42,8 @@ void ink_model_free(ink_model *);
 void ink_model_prec(ink_model *, const char *set);   /* (set: kept, not copied) */
 /* a family's own number formats on the GPU, by name: reader5's "16bit", "mixed" (what it opens with: 8 bits where they do not show)
    and "fast" (docs/nets.md, "reader-v5"); null: its default. Studio's "16bit", "mixed", and "auto": mixed for the checkpoint it was judged
-   on where the GPU multiplies 8-bit blocks (RTX 50), else 16bit. What was taken, null where the family has no such setting */
+   on where the GPU multiplies 8-bit blocks (RTX 50), else 16bit. The ink_9um nets' "16bit" (the maps between
+   the layers in bf16; Reader V3's default) and "32bit" (f32; the others'). What was taken, null where the family has no such setting */
 const char *ink_formats(ink_model *, const char *prec);
 int64_t ink_model_nparams(const ink_model *);
 /* every tensor set from its name (the tests' weights, as scripts/inksdk_fixture.py sets the PyTorch model's): value i of

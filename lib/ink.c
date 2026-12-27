@@ -324,6 +324,11 @@ const char *ink_formats(ink_model *m, const char *prec)
         m->s16 = NT_S16_MX, m->prec = getenv("NWC_PREC_SET") ? nullptr : !strcmp(prec, "mixed") ? STUDIO_MIXED : "";
         return !strcmp(prec, "mixed") ? "mixed" : "16bit";
     }
+    if (m->p->fam == INK_INK9UM) {   /* (docs/nets.md, "ink_9um: maps in 16 bits": judged on Reader V3 and V4, the default of V3 alone) */
+        const int s = prec ? !strcmp(prec, "16bit") : !strcmp(m->p->id, "ink_9um@reader-v3");
+        m->s16 = s ? NT_S16 : 0;
+        return s ? "16bit" : "32bit";
+    }
     if (m->p->fam != INK_READER5) return nullptr;
     for (int i = 0; i < 3; i++)
         if (!strcmp(r5_set[i][0], prec ? prec : "mixed")) {

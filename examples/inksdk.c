@@ -16,6 +16,8 @@
                            default of every other checkpoint, and on an RTX 30 or 40, where it is the faster) for faint marks and
                            final pages. reader5: 16bit, mixed (its default:
                            8 bits where they do not show) or fast (docs/nets.md, "reader-v5")
+                           the ink_9um nets: 16bit keeps the maps between the layers in bf16 (Reader V3's default: a sixth
+                           to a fifth less time), 32bit in f32 (the others' default)
        --tile N            another tile than the profile's (a multiple of 32, of 64 for dino3d and reader5; the ink_9um nets, canonical_2um,
                            hecate@2.4um, gambiarra, dino3d and reader5, which are convolutional), at the same ratio of stride to tile
        --stride N          another stride than the profile's (those nets - the ink_9um ones: from half the tile, their own, on - and studio:
@@ -415,7 +417,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--save") && i + 1 < argc) save = argv[++i];
         else { fprintf(stderr, "inksdk: unknown option %s\n", argv[i]); return 2; }
     }
-    if (prec && ((p->fam != INK_STUDIO && p->fam != INK_READER5) || (strcmp(prec, "mixed") && strcmp(prec, "16bit") && (p->fam != INK_READER5 || strcmp(prec, "fast")))))
+    if (prec && p->fam == INK_INK9UM && strcmp(prec, "16bit") && strcmp(prec, "32bit")) return fprintf(stderr, "inksdk: --prec: 16bit or 32bit for the ink_9um nets\n"), 2;
+    if (prec && p->fam != INK_INK9UM && ((p->fam != INK_STUDIO && p->fam != INK_READER5) || (strcmp(prec, "mixed") && strcmp(prec, "16bit") && (p->fam != INK_READER5 || strcmp(prec, "fast")))))
         return fprintf(stderr, "inksdk: --prec: mixed or 16bit, the studio profiles and reader5 only (reader5: fast too)\n"), 2;
     if (crop < 0 || crop > p->tile) return fprintf(stderr, "inksdk: --crop %lld: 1 to the tile (%d)\n", (long long)crop, p->tile), 2;
     if (crop && cstride <= 0) cstride = crop > 1 ? crop / 2 : 1;
@@ -440,6 +443,7 @@ int main(int argc, char **argv)
     ink_model *m = ink_model_open(p, ckpt, batch);
     if (!m) return 1;
     if (over && nt_load_safetensors(over)) { fprintf(stderr, "inksdk: cannot load %s\n", over); return 1; }
+    if (p->fam == INK_INK9UM && !strcmp(argv[1], "run")) printf("inksdk: maps between the layers in %s\n", !strcmp(ink_formats(m, prec), "16bit") ? "16 bits (--prec 16bit)" : "f32 (--prec 32bit)");
     if (p->fam == INK_READER5) printf("inksdk: reader5, --prec %s\n", ink_formats(m, prec));
     if (p->fam == INK_STUDIO && prec) printf("inksdk: studio in %s\n", !strcmp(ink_formats(m, prec), "16bit") ? "16 bits (--prec 16bit)" : "8 and 16 bits (--prec mixed)");
     printf("inksdk: %s (%s), %.1fM parameters, batch %d, %s in %.1f s\n", p->id, ink_family_name(p->fam), (double)ink_model_nparams(m) / 1e6,
