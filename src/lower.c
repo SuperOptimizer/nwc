@@ -505,6 +505,24 @@ static int gn_src(const lw *L, const nt_node *z)
     }
     return 0;
 }
+/* (z = x + h or x + (h + a bias), h a forward direct conv's output nothing else reads, z read more than once: the conv's epilogue
+   stores z where it would store h, so that each reader loads one map, not two, and a norm's statistics are added up there (stat_epi) */
+static int res_src(const lw *L, const nt_node *z)
+{
+    const char *e = getenv("NWC_RES_SRC");
+    if (z->op != OP_ADD || z->rank != 5 || z->dt != NT_F32 || L->g.users[z->lix - 1] < 2 || (e && !strcmp(e, "0"))) return 0;
+    for (int k = 0; k < 2; k++) {
+        const nt_node *h = z->in[k], *x = z->in[1 - k];
+        if (nwc_numel(x) != nwc_numel(z) || x->op == OP_EXPAND) continue;
+        for (int d = 0; d < 2; d++) {
+            if (is_leaf(h) || L->g.users[h->lix - 1] != 1) break;
+            if (h->op == OP_CONV) return dconv_fwd(L, h);
+            if (h->op != OP_ADD || (h->in[0]->op != OP_EXPAND && h->in[1]->op != OP_EXPAND)) break;
+            h = h->in[h->in[0]->op == OP_EXPAND];
+        }
+    }
+    return 0;
+}
 static int below_quant(const nt_node *t)
 {
     while (is_move(t->op) && !is_leaf(t)) t = t->in[0];
@@ -1065,6 +1083,21 @@ static int cl_down(const nt_node *u)
         if (u->shape[2 + i] != 2 || u->cv[i] != 2 || u->cv[3 + i] || u->cv[6 + i] != 1) return 0;
     return 1;
 }
+/* (a movement that every kernel computes in a direct conv's staging: a concat's pads along the channels, an up-convolution's channels
+   split [C] -> [c][s..], whatever c. The staging takes a tile's voxels by its channels; row-major each channel is a plane of its own,
+   of which a tile's row is 16 bytes, 8 after a shuffle, in as many pages as there are channels. Inference graphs. NWC_CL_MOVE=0: not) */
+_Atomic int nwc_cl_moves;   /* (counted for conv_test) */
+static int cl_move(const lw *L, const nt_node *u, const char *dc)
+{
+    const char *e = getenv("NWC_CL_MOVE");
+    const nt_node *t = u->in[0];
+    const int i = u->lix - 1;
+    if (cl_maps != 1 || !dc[i] || L->slot[i] >= 0 || t->rank != 5 || u->shape[0] != t->shape[0] || (e && !strcmp(e, "0"))) return 0;
+    if (u->op != OP_PAD && (u->op != OP_RESHAPE || u->rank <= 5)) return 0;
+    for (int d = 1; d <= 3; d++)
+        if (u->shape[u->rank - d] != t->shape[5 - d]) return 0;
+    return nwc_cl_moves++, 1;
+}
 static int cl_reader(const lw *L, const nt_node *u, int k)
 {
     if (k == 0 && (cl_qst(u) || cl_down(u))) return 1;
@@ -1093,13 +1126,14 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
        do. A norm's gradient computed again in the reduction of its statistics walked a channels-last operand along x: with
        NWC_CL_MAPS=2 ufsm_tiny's train step 98 ms, 81 with this rule; winding's encoder 1004 -> 970 ms a cube) */
     char *cap = malloc((size_t)n), *live = calloc((size_t)n + 1, 1), *qr = calloc((size_t)n + 1, 1);   /* (qr: an MX writer reads it) */
-    memset(cap, 1, (size_t)n);
+    char *dc = malloc((size_t)n);   /* (every kernel that computes the node is a direct conv, in the staging of its input: cl_move) */
+    memset(cap, 1, (size_t)n), memset(dc, 1, (size_t)n);
     /* (what only the sums in a conv's epilogue read - find_stats: the reshape into groups, a variance's squares - is no reader
        of the conv's buffer: the group norm's statistics kept every normed conv output row-major, transposed by the map after
        it. NWC_CL_STATS=0: it is) */
     const char *cs = getenv("NWC_CL_STATS");
     const int cst = !(cs && !strcmp(cs, "0"));
-    for (int i = 0; i < nr; i++) live[roots[i]->lix - 1] = 1;
+    for (int i = 0; i < nr; i++) live[roots[i]->lix - 1] = 1, dc[roots[i]->lix - 1] = 0;
     for (int i = n - 1; i >= 0; i--) {
         const nt_node *u = L->g.list[i];
         if (is_leaf(u) || (cst && (L->stat_of[i] >= 0 || L->m2_of[i] >= 0))) continue;
@@ -1110,14 +1144,15 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
         for (int k = 0; mxr && k < u->nin; k++) qr[u->in[k]->lix - 1] = 1;
         for (int k = 0; k < u->nin; k++) {
             const int j = u->in[k]->lix - 1;
-            const int rm = !cl_reader(L, u, k) || (inl && !cap[i]);
+            const int rm = !(cl_reader(L, u, k) || (k == 0 && cl_move(L, u, dc))) || (inl && !cap[i]);
+            dc[j] &= L->slot[i] < 0 ? dc[i] : k == 0 && dconv_fwd(L, u);
             if (rm && getenv("NWC_CL_LOG") && nwc_numel(u->in[k]) >= atoll(getenv("NWC_CL_LOG")) && (ok[j] || L->slot[j] < 0))
                 fprintf(stderr, "nwc cl: node %d %s %s slot %d: row-major for node %d %s rank %d slot %d%s\n", j, nwc_op_name[u->in[k]->op], nwc_shape_str(u->in[k], (char[96]){0}, 96), L->slot[j], i,
                         nwc_op_name[u->op], u->rank, L->slot[i], inl && !cap[i] ? " (itself read by a row-major reader)" : "");
             if (rm) ok[j] = 0, cap[j] = 0;
         }
     }
-    free(cap), free(live);
+    free(cap), free(live), free(dc);
     for (int i = 0; i < n; i++)
         if (ok[i] && L->g.users[i]) {
             jslot *q = &L->p->slot[L->slot[i]];
@@ -3514,6 +3549,7 @@ static const nt_node *ep_fnode;      /* (NWC_EPI_LOG: the node it gave up at) */
 /* (a node z's expression reads more than once - silu(x) = x * sigmoid(x) of a conv's sum: its readers all within the expression
    (ep_in, set by ep_count), the walk's answer for it kept (ep_res) - is no node with other readers, nor two operands. NWC_EPI_DAG=0: not) */
 static int *ep_in, *ep_seen, *ep_res, ep_stamp;
+static int ep_skip = -1;   /* (the conv find_epis' second walk takes for a buffer) */
 static int ep_dag(void) { return !(getenv("NWC_EPI_DAG") && !strcmp(getenv("NWC_EPI_DAG"), "0")); }
 static int ep_other(const lw *L, int i) { return L->g.users[i] != 1 && !(ep_in && ep_seen[i] == ep_stamp && ep_in[i] == L->g.users[i]); }
 static void ep_count(const lw *L, const int *mat, const nt_node *t, const nt_node *z, int depth)
@@ -3542,7 +3578,7 @@ static int ep_walk(const lw *L, const int *mat, const nt_node *t, const nt_node 
     if (t != z && (mat[i] || is_leaf(t))) {
         if (nwc_numel(t) * 8 < n) return 0;   /* (small: read through any index) */
         if (!same || t->rank != ref->rank || memcmp(t->shape, ref->shape, sizeof *t->shape * (size_t)t->rank)) return EPF("a large operand of another shape");
-        if (ref == z && !is_leaf(t) && dconv_fwd(L, t) && !conv_strided(t) && !ep_other(L, i) && !L->fq[i] && *conv < 0) {
+        if (ref == z && i != ep_skip && !is_leaf(t) && dconv_fwd(L, t) && !conv_strided(t) && !ep_other(L, i) && !L->fq[i] && *conv < 0) {
             *conv = i;
             return 1;
         }
@@ -3611,6 +3647,8 @@ static void find_epis(lw *L, int *mat, int nr, nt_node *const *roots)
     L->ep = calloc((size_t)L->g.n, sizeof *L->ep);
     if (L->p->backend != BK_GPU || (e && strcmp(e, "0")) || !gm || strcmp(gm, "bf16")) return;
     if (ep_dag()) ep_in = calloc((size_t)L->g.n, sizeof *ep_in), ep_seen = calloc((size_t)L->g.n, sizeof *ep_seen), ep_res = calloc((size_t)L->g.n, sizeof *ep_res), ep_stamp = 0;
+    int inf = !(getenv("NWC_RES_SRC") && !strcmp(getenv("NWC_RES_SRC"), "0"));
+    for (int i = 0; i < L->g.n; i++) inf &= L->g.list[i]->op != OP_CONV_BWD_WEIGHT && L->g.list[i]->op != OP_CONV_BWD_DATA;
     if (getenv("NWC_EPI_USERS"))   /* (debugging: the readers of the nodes listed, "a,b,c") */
         for (const char *p = getenv("NWC_EPI_USERS"); *p; p += *p == ',') {
             char *q;
@@ -3630,7 +3668,14 @@ static void find_epis(lw *L, int *mat, int nr, nt_node *const *roots)
         int nbig = 0, c = -1;
         ep_why = nullptr, ep_fail = nullptr, ep_fnode = nullptr;
         if (ep_in) ep_stamp++, ep_seen[i] = ep_stamp, ep_in[i] = 1, ep_res[i] = 1 << 30, ep_count(L, mat, z, z, 0);
-        const int ew = ep_walk(L, mat, z, z, z, nwc_numel(z), 1, &nbig, &c, 0);
+        int ew = ep_walk(L, mat, z, z, z, nwc_numel(z), 1, &nbig, &c, 0);
+        /* (a residual sum x + h whose x is a conv's output and its bias, which others compute too: the first conv the walk meets. Its
+           output is a buffer to read; the walk again for h's conv. Inference graphs) */
+        if (ew < 0 && inf && c >= 0 && ep_fail && !strncmp(ep_fail, "a node between", 14)) {
+            ep_skip = c, nbig = 0, c = -1, ep_why = ep_fail = nullptr, ep_fnode = nullptr;
+            if (ep_in) ep_stamp++, ep_seen[i] = ep_stamp, ep_in[i] = 1, ep_res[i] = 1 << 30, ep_count(L, mat, z, z, 0);
+            ew = ep_walk(L, mat, z, z, z, nwc_numel(z), 1, &nbig, &c, 0), ep_skip = -1;
+        }
         if (getenv("NWC_EPI_LOG") && nwc_numel(z) >= atoll(getenv("NWC_EPI_LOG")))
             fprintf(stderr, "nwc epi: node %d %s [%lld x %lld]: walk %d%s%s%s%s\n", i, nwc_op_name[z->op], (long long)z->shape[1], (long long)(nwc_numel(z) / z->shape[1]), ew,
                     ep_fail ? ": " : "", ep_fail ? ep_fail : "", ep_why ? "; " : "", ep_why ? ep_why : "");
@@ -5352,7 +5397,8 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
        ufsm_tiny 11.9 -> 11.8, hecate96 20.5 -> 20.6; arenas up to 1.4x. Below 32 too when the operand reads its inputs more than 8
        times a value (heavy_operand: a concat with an up2 upsample; n2i's full-resolution 48 -> 16 conv staged it at x4.1). Not in training graphs (SC_MAT, the search's, decides
        there: the buffers live until the backward pass) */
-    int inf_mat = 0;
+    int inf_mat = 0, inf = backend == BK_GPU;
+    for (int i = 0; i < n; i++) inf &= L.g.list[i]->op != OP_CONV_BWD_WEIGHT && L.g.list[i]->op != OP_CONV_BWD_DATA;
     {
         const char *im = getenv("NWC_INF_MAT");
         inf_mat = backend == BK_GPU && !(im && !strcmp(im, "0")) ? im ? atoi(im) : 32 : 0;
@@ -5386,6 +5432,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
            NWC_GN_SRC=0: not) */
         if (inf_mat && t->op == OP_RESHAPE && L.g.users[i] > 1 && t->rank == 3 && gn_src(&L, t->in[0]))
             mat[t->in[0]->lix - 1] = 1, mat_why(&L, t->in[0]->lix - 1, "a group norm's input: read by its mean, its variance and its map");
+        if (inf && mat[i] == 2 && res_src(&L, t)) mat[i] = 1, mat_why(&L, i, "a residual sum read more than once: a conv's epilogue stores it");
         /* (a direct conv evaluates its operands while staging them, each element a few times at most: they fuse in) */
         L.mwhy = t->op == OP_MATMUL ? "a GEMM's operand (a reduction boundary: each element read once a tile)"
                                     : "an operand of a conv the direct path does not take (a reduction boundary)";

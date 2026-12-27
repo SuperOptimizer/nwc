@@ -651,6 +651,104 @@ static int test_conv_gn_src(void)
     return f;
 }
 NWC_TEST_F(conv_gn_src, NWC_T_PLAIN);
+/* 8 output channels or fewer: 16 voxels a product instead of 8 empty rows (conv_cu.c plan sw), with any epilogue - the group norm's
+   statistics, a bf16 output - and quilted inputs (8, 24 channels): the same values as the plain form */
+extern _Atomic int nwc_sw_turns;
+static int test_conv_swap(void)
+{
+    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    enum { N = 2, D = 6, H = 9, NM = N * 24 * D * H * 16 };
+    static float x[NM], o[2][NM];
+    for (int i = 0; i < NM; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    int bad = 0;
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_EPI_ALL", "1", 1);
+    for (int c = 0; c < 16; c++) {
+        static const int cs[4][3] = {{8, 8, 3}, {16, 8, 1}, {24, 5, 3}, {8, 1, 3}};
+        const int Ci = cs[c / 4][0], Co = cs[c / 4][1], K = cs[c / 4][2], W = c & 1 ? 15 : 16, s16 = c >> 1 & 1, n = N * 16 * D * H * W, t0 = nwc_sw_turns;
+        if (s16) setenv("NWC_STORE_BF16", "0.000001", 1);
+        for (int j = 0; j < 2; j++) {
+            if (j) unsetenv("NWC_CONV_SW");
+            else setenv("NWC_CONV_SW", "0", 1);
+            nwc_jit_reset(), nwc_set_backend(BK_GPU);
+            nt w1 = nt_param("w1", 5, (int64_t[]){Co, Ci, K, K, K}), w2 = nt_param("w2", 5, (int64_t[]){16, Co, 1, 1, 1});
+            nt g = nt_param("g", 1, (int64_t[]){Co}), b = nt_param("b", 1, (int64_t[]){Co});
+            nt_init_he(w1, Ci * K * K * K, 3), nt_init_he(w2, Co, 5), nt_init_uniform(g, 0.8, 1.2, 7), nt_init_uniform(b, -0.1, 0.1, 9);
+            nt_step_begin();
+            nt y = nt_conv(nt_input(NT_F32, 5, (int64_t[]){N, Ci, D, H, W}, x), w1, nullptr, (int[]){K / 2, K / 2, K / 2}, nullptr, 1);
+            nt_out(nt_conv(nt_silu(nt_group_norm(y, Co, g, b, 1e-5)), w2, nullptr, nullptr, nullptr, 1), o[j]);
+            nt_step_end();
+            nt_free_all();
+        }
+        double e = 0, mx = 0;
+        for (int i = 0; i < n; i++) e = fmax(e, fabs(o[0][i] - o[1][i])), mx = fmax(mx, fabs(o[0][i]));
+        const int turned = nwc_sw_turns - t0, f = !(e / mx < 1e-5) || !(mx > 0.1) || !turned;
+        printf("  %d -> %d, %d^3 taps, width %d, store %s: %d turned, max rel diff to the plain form %.1e%s\n", Ci, Co, K, W, s16 ? "bf16" : "f32", turned, e / mx, f ? " FAIL" : "");
+        bad |= f;
+        unsetenv("NWC_STORE_BF16");
+    }
+    unsetenv("NWC_GEMM"), unsetenv("NWC_EPI_ALL"), unsetenv("NWC_CONV_SW");
+    nwc_jit_reset(), nwc_set_backend(BK_CPU);
+    return bad;
+}
+NWC_TEST_F(conv_swap, NWC_T_PLAIN);   /* (it sets NWC_GEMM itself) */
+/* a U-Net's way up as a net that only reads computes it: maps read through a concat and an up-convolution's shuffle by a conv's staging
+   alone are stored channels-last (lower.c cl_move), a residual sum read more than once is stored by its conv's epilogue (res_src), also
+   where the sum's other operand is a conv's output too (find_epis' second walk): against the reference and against both off */
+extern _Atomic int nwc_cl_moves;
+static nt up_block(nt h, int C, int k)
+{
+    char a[8][8];
+    for (int i = 0; i < 8; i++) snprintf(a[i], sizeof a[i], "%c%d", "gbwcgbwc"[i], k * 8 + i);
+    nt y = h;
+    for (int i = 0; i < 2; i++) {
+        nt g = nt_param(a[4 * i], 1, (int64_t[]){C}), b = nt_param(a[4 * i + 1], 1, (int64_t[]){C}), w = nt_param(a[4 * i + 2], 5, (int64_t[]){C, C, 3, 3, 3}), c = nt_param(a[4 * i + 3], 1, (int64_t[]){C});
+        nt_init_uniform(g, 0.8, 1.2, 7 + k), nt_init_uniform(b, -0.1, 0.1, 9 + k), nt_init_he(w, C * 27, 11 + k + i), nt_init_uniform(c, -0.1, 0.1, 13 + k + i);
+        y = nt_add(nt_conv(nt_silu(nt_group_norm(y, 4, g, b, 1e-5)), w, nullptr, (int[]){1, 1, 1}, nullptr, 1), nt_reshape(c, 5, (int64_t[]){1, C, 1, 1, 1}));
+    }
+    return nt_add(h, y);
+}
+static int test_conv_up_way(void)
+{
+    if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
+    enum { D = 4, H = 6, W = 8, N = 8 * 8 * D * H * W };
+    static float x[2][N], o[3][N];
+    for (int i = 0; i < N; i++) x[0][i] = (float)sin(i * 0.37), x[1][i] = (float)cos(i * 0.23);
+    int bad = 0;
+    setenv("NWC_EPI_ALL", "1", 1), setenv("NWC_INF_MAT", "0", 1);
+    for (int s16 = 0; s16 < 2; s16++) {
+        int nk[3], mv[3];
+        if (s16) setenv("NWC_STORE_BF16", "0.000001", 1);
+        for (int j = 0; j < 3; j++) {
+            if (j == 1) setenv("NWC_CL_MOVE", "0", 1), setenv("NWC_RES_SRC", "0", 1);
+            else unsetenv("NWC_CL_MOVE"), unsetenv("NWC_RES_SRC");
+            setenv("NWC_GEMM", "bf16", 1);
+            const int t0 = nwc_cl_moves;
+            nwc_jit_reset(), nwc_set_backend(j ? BK_GPU : BK_REF);
+            nt wu = nt_param("wu", 5, (int64_t[]){64, 16, 1, 1, 1}), we = nt_param("we", 5, (int64_t[]){8, 8, 3, 3, 3}), wc = nt_param("wc", 5, (int64_t[]){8, 16, 1, 1, 1}), wo = nt_param("wo", 5, (int64_t[]){8, 8, 1, 1, 1});
+            nt_init_he(wu, 16, 1), nt_init_he(we, 8 * 27, 2), nt_init_he(wc, 16, 3), nt_init_he(wo, 8, 4);
+            nt_step_begin();
+            nt e = nt_conv(nt_input(NT_F32, 5, (int64_t[]){1, 8, 2 * D, 2 * H, 2 * W}, x[0]), we, nullptr, (int[]){1, 1, 1}, nullptr, 1);
+            nt u = nt_pixel_shuffle(nt_conv(nt_input(NT_F32, 5, (int64_t[]){1, 16, D, H, W}, x[1]), wu, nullptr, nullptr, nullptr, 1), (int[]){2, 2, 2});
+            nt cb = nt_param("cb", 1, (int64_t[]){8});
+            nt_init_uniform(cb, -0.1, 0.1, 5);
+            nt h = nt_add(nt_conv(nt_silu(nt_concat(2, (nt[]){u, e}, 1)), wc, nullptr, nullptr, nullptr, 1), nt_reshape(cb, 5, (int64_t[]){1, 8, 1, 1, 1}));
+            nt_out(nt_conv(up_block(up_block(h, 8, 0), 8, 1), wo, nullptr, nullptr, nullptr, 1), o[j]);
+            nt_step_end();
+            nk[j] = nt_mem_last().kernels, mv[j] = nwc_cl_moves - t0;
+            nt_free_all();
+        }
+        double e = 0, d = 0, mx = 0;
+        for (int i = 0; i < N; i++) e = fmax(e, fabs(o[2][i] - o[0][i])), d = fmax(d, fabs(o[1][i] - o[0][i])), mx = fmax(mx, fabs(o[0][i]));
+        const int f = !(e / mx < 3e-2) || !(d / mx < 3e-2) || !(mx > 0.1) || !mv[2] || mv[1] || nk[2] >= nk[1];
+        printf("  store %s: %d kernels (%d without), %d maps through movements, max rel diff to the reference %.1e (%.1e without)%s\n", s16 ? "bf16" : "f32", nk[2], nk[1], mv[2], e / mx, d / mx, f ? " FAIL" : "");
+        bad |= f;
+        unsetenv("NWC_STORE_BF16");
+    }
+    unsetenv("NWC_GEMM"), unsetenv("NWC_EPI_ALL"), unsetenv("NWC_INF_MAT");
+    nwc_jit_reset(), nwc_set_backend(BK_CPU);
+    return bad;
+}
+NWC_TEST_F(conv_up_way, NWC_T_PLAIN);   /* (it sets NWC_GEMM itself) */
 /* 1^3 convs' matrix products on operands stored bf16 channels-last (emit.c gemm_cldir), and those of convs of kernel and stride 2
    (gemm_dview: rows in twos, fours and eights): 16 bytes a cp.async or 8 a load against value by value, under several schedules, channels in eights and not: the same bits */
 extern int nwc_gemm_ncldir[2];

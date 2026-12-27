@@ -297,6 +297,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_CL_LOG=N` | says which reader keeps each map of N or more values row-major |
 | `NWC_STAT_EPI` | `0`: the group norm's statistics of a map a conv's epilogue computes (a residual sum) are kernels of their own; default: added up there |
 | `NWC_GN_SRC` | `0`: a residual sum only a group norm reads is evaluated by its mean, its variance and its map each; default: stored by its conv's epilogue (inference graphs) |
+| `NWC_RES_SRC` | `0`: a residual sum read more than once is evaluated by each reader where it is large; default: stored by its conv's epilogue (inference graphs) |
+| `NWC_CL_MOVE` | `0`: a map that convs read through a concat or an up-convolution's shuffle alone stays row-major; default: channels-last (inference graphs) |
 | `NWC_QST_REG` | `0`: an fp8 or bf16 writer of a row-major source goes through a tile's shared memory; default: its values in registers (e4m3: not a concat's; `1`: that too) |
 | `NWC_PACK_SPLIT` | `0`: a conv's sums are zeroed by the kernel that packs its weights, so both run at every step; default: apart in inference, the weights packed once |
 | `NWC_EPI_ALL=1`, `NWC_GNFUSE_MX=1`, `NWC_SQ=0` | every conv writes the map after it, also where it would run Winograd; a group norm's statistics are added up in 8-bit convs too; an 8-bit input is stored once, not rounded by each conv that reads it. What `nt_store16(NT_S16_MX)` sets for a program (Studio); training nets measured slower with them |
@@ -371,7 +373,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_DCONV_MINTILES=n` | GPU: forward / data-gradient convs of fewer voxel x channel tiles take the GEMM (default 8; `NWC_DCONV_ANY=1`: never); a tile is 256 voxels x 64 channels, 64 x 32 in a flat 3^2 conv |
 | `NWC_EPI_WHOLE=0` | GPU: a forward conv's stores and statistics test every voxel and channel against the output's bounds and load a norm's scale and shift a value, as before (default: only the tests its tiles need; the same bytes) |
 | `NWC_DGRAD_PATCH=0` | the data gradient of a 3D conv that cuts its input into patches (kernel = stride, no pad) as a kernel a place of the patch, as before (default on the GPU: one 1^3 conv onto all of them; `1`: on the CPU too) |
-| `NWC_CONV_SW=0` | a bf16 3D conv with 8 output channels or fewer as one with 16, half the rows of its products empty (default: 16 voxels a product by 8 channels, half as many products) |
+| `NWC_CONV_SW=0`, `=1` | a bf16 3D conv with 8 output channels or fewer as one with 16, half the rows of its products empty (default: 16 voxels a product by 8 channels, half as many products); `1`: so only where nothing is computed in the conv's epilogue |
+| `NWC_CONV_KQ_STR=0` | a strided bf16 3D conv of 8 or 24 input channels pads its products' depth with zeros (default: the taps' channels side by side in it, as without a stride) |
 | `NWC_WG_SWAP=0` | a bf16 conv weight gradient with the output's channels always the products' 16 rows (default: the input's, where that takes fewer products a tap, as at 16 -> 8 channels) |
 | `NWC_IN_OVERLAP=0` | inputs of 1 MB and more go up after the step in flight (default: while it runs, into a second copy on the device; where that finds no room, as with 0) |
 | `NWC_STAGE_POS=0` | a bf16 3D conv of at most 32 input channels that reads a concatenation of expressions: staged a pair of channels a thread, as before (default: a position with all its channels, their expressions folded and what they share loaded once) |

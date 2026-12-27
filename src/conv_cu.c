@@ -429,9 +429,9 @@ static void plan(const kern *k, dplan *c)
            A chunk of CK channels: CK / 2 words a position (8 rows CK / 2 = 4 mod 8 words apart: conflict-free ldmatrix). NWC_CONV_KQ=0:
            not */
         {
-            const char *kqe = getenv("NWC_CONV_KQ");
+            const char *kqe = getenv("NWC_CONV_KQ"), *kqs = getenv("NWC_CONV_KQ_STR");
             c->kq = k->kind == K_CONVW ? k->wino == 5
-                                       : !c->mx && !c->sp && !c->str && !c->tk && !k->s2d && !k->dph[0] && !c->msk && !dv[2] && c->Ci % 16 == 8 &&
+                                       : !c->mx && !c->sp && !(c->str && kqs && !strcmp(kqs, "0")) && !c->tk && !k->s2d && !k->dph[0] && !c->msk && !dv[2] && c->Ci % 16 == 8 &&
                                              (c->Ci <= 40 || c->Ci % 24 == 0) && !(kqe && !strcmp(kqe, "0"));
             if (c->kq) {
                 c->CK = c->Ci <= 40 ? (int)c->Ci : 24, c->Cip = c->Ci, c->SW = c->CK / 2;
@@ -440,8 +440,10 @@ static void plan(const kern *k, dplan *c)
         }
         /* (a plain epilogue: fwd_epilogue_sw. NWC_CONV_SW=0: not) */
         const char *swe = getenv("NWC_CONV_SW");
-        c->sw = k->kind == K_CONV && c->Co <= 8 && c->BM == 16 && c->WM == 1 && c->NT % 2 == 0 && !c->mx && !c->sp && !c->tk && !c->kq && !c->qo && !c->vs && !c->msk && !k->msk && !k->dph[0] &&
-                !k->nst && !k->q2 && !k->vn && !k->nos && !(swe && !strcmp(swe, "0"));
+        c->sw = k->kind == K_CONV && c->Co <= 8 && c->BM == 16 && c->WM == 1 && c->NT % 2 == 0 && !c->mx && !c->sp && !c->tk && !c->vs && !c->msk && !k->msk && !k->dph[0] && !k->vn && !k->nos &&
+                !(swe && !strcmp(swe, "0"));
+        /* (any other epilogue - a stored format, group statistics - takes the sums in the plain form's layout: fwd_sw_turn. NWC_CONV_SW=1: not) */
+        if (c->sw && (c->kq || c->qo || k->nst || k->q2)) c->sw = swe && !strcmp(swe, "1") ? 0 : c->qo || k->nst || k->q2 ? 2 : 1;
         if (c->sq && !c->mx && !any_dv(dv)) nwc_fail("conv: a staged rounding needs the block-scaled kernel (%d n tiles)", c->NT);
         c->f8 = c->mx && !nwc_gpu_has(GPU_MXMMA);
         /* the block-scaled kernel at 128 registers spills (2x slower); tap pairs do not (32x32 at 128^3 with a stored output and its
@@ -2532,7 +2534,8 @@ static void fwd_chunk(sbuf *b, const jprog *p, const kern *k, const dplan *c, in
                 sb(b, "%*s    { uint32_t b0, b1, b2, b3;\n", ind, "");
                 sb(b, "%*s      asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%u];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lq%d));\n",
                    ind, "", kq_off(c, 2 * gi, j), li);
-                for (int i = 0; i < c->MT; i++)
+                if (c->sw) sb(b, "%*s      const uint4 av = make_uint4(b0, b2, b1, b3); DC_MMA(%s0_%d, av, a0.x, a0.z);\n", ind, "", c->sw == 2 ? "e" : "d", j / 2);
+                for (int i = 0; !c->sw && i < c->MT; i++)
                     sb(b, "%*s      DC_MMA(d%d_%d, a%d, b0, b1); DC_MMA(d%d_%d, a%d, b2, b3);\n", ind, "", i, j, i, i, j + 1, i);
                 sb(b, "%*s    }\n", ind, "");
             }
@@ -2558,7 +2561,7 @@ static void fwd_chunk(sbuf *b, const jprog *p, const kern *k, const dplan *c, in
             sb(b, "%*s    { uint32_t b0, b1, b2, b3;\n", ind, "");
             sb(b, "%*s      asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lb));\n", ind, "", off);
             if (c->sw)   /* (the rows' two halves of K as an A fragment; the packed weights' rows 0 .. 7 as a B one) */
-                sb(b, "%*s      const uint4 av = make_uint4(b0, b2, b1, b3); DC_MMA(d0_%d, av, a0.x, a0.z);\n", ind, "", j / 2);
+                sb(b, "%*s      const uint4 av = make_uint4(b0, b2, b1, b3); DC_MMA(%s0_%d, av, a0.x, a0.z);\n", ind, "", c->sw == 2 ? "e" : "d", j / 2);
             for (int i = 0; !c->sw && i < c->MT; i++)
                 sb(b, "%*s      DC_MMA(d%d_%d, a%d, b0, b1); DC_MMA(d%d_%d, a%d, b2, b3);\n", ind, "", i, j, i, i, j + 1, i);
             sb(b, "%*s    }\n", ind, "");
@@ -2597,6 +2600,22 @@ static void fwd_tk(sbuf *b, const jprog *p, const kern *k, const dplan *c)
     }
     sb(b, "    }\n");
 }
+/* plan sw 2: the sums (e: voxel g of tiles 2 j + h, channel 2 t + x, fwd_epilogue_sw) in the plain form's layout (d of tile j: channel
+   g, voxel 2 t + x; its channels 8 .. 15 are none): lane (g, t)'s value x is channel g % 2 of lane (2 t + x, g / 2) */
+_Atomic int nwc_sw_turns;   /* (such kernels emitted: conv_test.c) */
+static void fwd_sw_turn(sbuf *b, const dplan *c)
+{
+    nwc_sw_turns++;
+    sb(b, "    const int sl0 = (l & 3) << 3 | l >> 3, sl1 = sl0 + 4;\n");
+    for (int j = 0; j < c->NT; j++) {
+        for (int x = 0; x < 2; x++) {
+            sb(b, "    float d0_%d_%d;\n    {\n        const float p0 = __shfl_sync(0xffffffffu, e0_%d_%d, sl%d), p1 = __shfl_sync(0xffffffffu, e0_%d_%d, sl%d);\n", j, x, j / 2, 2 * (j % 2), x,
+               j / 2, 2 * (j % 2) + 1, x);
+            sb(b, "        d0_%d_%d = l >> 2 & 1 ? p1 : p0;\n    }\n", j, x);
+        }
+        sb(b, "    float d0_%d_2 = 0.f, d0_%d_3 = 0.f;\n", j, j);
+    }
+}
 static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
 {
     const kern *k = &p->k[ki];
@@ -2609,7 +2628,10 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
     mask_act(b, k, c);
     sb(b, "    const int cb = blockIdx.y, r0 = wn * %d, rz = r0 / %d, ry = r0 %% %d;\n", c->NT, c->TY, c->TY);
     /* ldmatrix x4: matrix m = l >> 3 is n tile (m >> 1) of the pair, k half (m & 1); row l & 7 the voxel */
-    if (c->str)   /* (row l & 7 of a tap: x position S (l & 7), the halo slot l & 7 along a strided x: dplan PXE) */
+    if (c->str && c->kq)
+        sb(b, "    const uint32_t lh = l >> 3 & 1, lb0 = (uint32_t)__cvta_generic_to_shared(xs) + (uint32_t)((((%d * rz * %d + %d * (ry + (l >> 4 & 1))) * %d + (l & 7)) * %d) * 4);\n",
+           c->S[0], c->PY, c->S[1], c->PX, c->SW);
+    else if (c->str)   /* (row l & 7 of a tap: x position S (l & 7), the halo slot l & 7 along a strided x: dplan PXE) */
         sb(b, "    const uint32_t lb0 = (uint32_t)__cvta_generic_to_shared(xs) + (uint32_t)((((%d * rz * %d + %d * (ry + (l >> 4 & 1))) * %d + (l & 7)) * %d + (l >> 3 & 1) * 4) * 4);\n",
            c->S[0], c->PY, c->S[1], c->PX, c->SW);
     else if (c->kq)   /* (the K half a lane's row is in: added per step, lh) */
@@ -2624,7 +2646,8 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
         sb(b, "    const uint32_t *we = (const uint32_t *)b%d + %lldll + ((int64_t)(cb * %d + wm * %d) * %lld) * 32 + l;\n", k->aux,
            (long long)(c->Cop / 16 * c->T * KC * 128), c->BM / 16, c->MT, (long long)(c->T * KC));
     for (int i = 0; i < c->MT; i++)
-        for (int j = 0; j < (c->sw ? c->NT / 2 : c->NT); j++) sb(b, "    float d%d_%d_0 = 0.f, d%d_%d_1 = 0.f, d%d_%d_2 = 0.f, d%d_%d_3 = 0.f;\n", i, j, i, j, i, j, i, j);
+        for (int j = 0; j < (c->sw ? c->NT / 2 : c->NT); j++)
+            for (int r = 0; r < 4; r++) sb(b, "%s%c%d_%d_%d = 0.f%s", r ? ", " : "    float ", c->sw == 2 ? 'e' : 'd', i, j, r, r == 3 ? ";\n" : "");
     if (c->tk) {
         fwd_tk(b, p, k, c);
         fwd_epilogue(b, p, k, c, c->WM, 0);
@@ -2635,7 +2658,8 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    for (int c0 = 0, it = 0; c0 < %lld; c0 += %d, it++) {\n", (long long)c->Cip, c->CK);
     fwd_chunk(b, p, k, c, KC, 8);
     sb(b, "    }\n    }\n");
-    if (c->sw) fwd_epilogue_sw(b, p, k, c);
+    if (c->sw == 2) fwd_sw_turn(b, c);
+    if (c->sw == 1) fwd_epilogue_sw(b, p, k, c);
     else fwd_epilogue(b, p, k, c, c->WM, 0);
 }
 /* mx with an input stored e2m1 (NWC_ACT=mx4; cl a multiple of 8): every e2m1 value is an e4m3 one under the same block scale, so

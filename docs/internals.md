@@ -749,6 +749,18 @@ The mx4 training of the small-channel GroupNorm U-Nets (papyrus, ufsm_tiny, ift3
   by the conv that writes it, the skip has been summed already for the norm before the down conv. And a residual sum that only a norm
   reads is stored by its conv, which sums it too (`lower.c` `gn_src`; `NWC_GN_SRC=0`). Studio at 4 windows of 256 px, RTX 5080
   Laptop: the reductions 18.6 -> 9.1 ms, the head 5.3 -> 1.5, all kernels 257.6 -> 240.7 with the stores of the next point.
+- A 3D U-Net that only reads, at 2.4 um on windows of 1024^3 (max's ink net; RTX 5080 Laptop): its dearest kernels were not the widest
+  convs but those at the ends of the ways, 8 to 96 channels on 256^3 and 512^3, 4 to 7 times over their DRAM floor. Four causes:
+  - 8 input channels fill half a product's depth; the quilting of 8-channel groups (`conv_cu.c` `kq`) now takes strided convs too: the
+    6^3 by 2 layer 8 -> 48 78 -> 28 ms (`NWC_CONV_KQ_STR=0`).
+  - 8 output channels fill half a product's rows; the form with 16 voxels a row block (`sw`) had only the plain epilogue. Its sums are
+    turned into the plain layout by a shuffle (`fwd_sw_turn`), so any epilogue can follow (`NWC_CONV_SW=1`: as before).
+  - A map read through a concat or an up-convolution's shuffle was row-major: a staging tile takes 8 or 16 bytes a sector there, from a
+    page a channel. Where direct convs alone read it, it is channels-last (`lower.c` `cl_move`; `NWC_CL_MOVE=0`).
+  - A residual sum read by a norm, its map and the next sum was evaluated by each; now its conv's epilogue stores it and sums it
+    (`res_src`; `NWC_RES_SRC=0`), also where the sum's other operand is a conv's output (`find_epis`' second walk).
+  Together a window 683 / 658 -> 539 / 587 ms (two rounds; the laptop's clock wanders), kernels 543 -> 484. Of our other nets only
+  dinovol's kernels change (14.5 -> 13.7 GB a step, 62.6 -> 61.9 ms, three rounds in turn); no training step's does.
 - Stored-format writers of a row-major source: a thread's codes in one store of 4 to 8 bytes, not one each (`NWC_QST_PACK=0`), and its
   values in registers, a warp 32 positions, without the tile's shared memory and its two barriers (`emit.c` `qst_reg`;
   `NWC_QST_REG=0`). The ink net's training step at 512^3 on the laptop: its bf16 writers 44.8 -> 35.9 ms of about 350. An e4m3 concat's
