@@ -7,11 +7,16 @@
 #include <string.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zstd.h>
 #include "nwc.h"
+
+void nwc_param_take(nt_node *p, float *h);   /* (jit.h, whose names clash with some here) */
+int nwc_threads(void);
 
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "checkpoints are little-endian on disk");
 
@@ -52,7 +57,8 @@ static void apply(const char *path, int n, entry *e)
             nwc_fail("checkpoint %s: tensor '%s' has a different shape (the program's is %s)", path, e[i].name, nwc_shape_str(p, b, sizeof b));
         }
         used[hit] = 1;
-        nt_param_set(p, e[i].data);
+        if (p->dt == NT_F32) nwc_param_take(p, e[i].data), e[i].data = nullptr;   /* (its memory becomes the parameter's: no copy) */
+        else nt_param_set(p, e[i].data);
     }
     if (skip > 3) fprintf(stderr, "nwc: %s: skipping %d more unknown tensors\n", path, skip - 3);
     free(used), free(ps);
@@ -695,23 +701,77 @@ static int jtensor(jp *j, entry *t, const char *path, long long off[2], int *kin
     return ok;
 }
 
+/* the tensors' values, each read straight into its own memory by a few threads, a file open in each (Studio's 894 MB) */
+typedef struct { int64_t off; size_t m; int kind, esz; } st_src;
+typedef struct { const char *path; entry *e; const st_src *s; int n; _Atomic int next, bad; } st_job;
+static void *st_reader(void *v)
+{
+    st_job *j = v;
+    const int fd = open(j->path, O_RDONLY);
+    if (fd < 0) return j->bad = 1, nullptr;
+    for (int i; !j->bad && (i = j->next++) < j->n;) {
+        const st_src *s = &j->s[i];
+        float *d = malloc((s->m ? s->m : 1) * 4);
+        unsigned char *q = s->kind == ST_F32 ? (unsigned char *)d : malloc(s->m * (size_t)s->esz + 1);
+        j->e[i].data = d;
+        const size_t nb = s->m * (size_t)s->esz;
+        size_t at = 0;
+        while (d && q && at < nb) {
+            const ssize_t r = pread(fd, q + at, nb - at < 1 << 24 ? nb - at : 1 << 24, (off_t)(s->off + (int64_t)at));
+            if (r <= 0) break;
+            at += (size_t)r;
+        }
+        if (at < nb || !d || !q) j->bad = 1;
+        else if (s->kind != ST_F32)
+            for (size_t k = 0; k < s->m; k++) {   /* little-endian */
+                if (s->kind == ST_F64) { double f; memcpy(&f, q + 8 * k, 8); d[k] = (float)f; }
+                else {
+                    const uint16_t h = (uint16_t)(q[2 * k] | q[2 * k + 1] << 8);
+                    if (s->kind == ST_F16) d[k] = st_f16(h);
+                    else { const uint32_t u = (uint32_t)h << 16; memcpy(d + k, &u, 4); }
+                }
+            }
+        if (q != (unsigned char *)d) free(q);
+    }
+    close(fd);
+    return nullptr;
+}
+static int st_read(const char *path, int n, entry *e, const st_src *s)
+{
+    st_job j = {path, e, s, n};
+    pthread_t t[8];
+    int k = nwc_threads() < 8 ? nwc_threads() : 8, up = 0;
+    while (up + 1 < k && up + 1 < n && !pthread_create(&t[up], nullptr, st_reader, &j)) up++;
+    st_reader(&j);
+    for (int i = 0; i < up; i++) pthread_join(t[i], nullptr);
+    return j.bad;
+}
 int nt_load_safetensors_opt(const char *path, nt_opt *o)
 {
-    size_t len;
-    char *b = slurp(path, &len);
+    char dp[1200];
+    const char *fpath = nwc_ckpt_path(path, 0, dp, sizeof dp);
+    const int fd = open(fpath, O_RDONLY);
+    struct stat sst;
+    if (fd < 0) return -1;
+    const size_t len = fstat(fd, &sst) ? 0 : (size_t)sst.st_size;
+    uint64_t hl = 0;
+    char *b = nullptr;   /* the header alone */
+    if (len >= 8 && pread(fd, &hl, 8, 0) == 8 && hl <= len - 8 && (b = malloc(hl + 9))) {
+        size_t at = 0;
+        for (ssize_t r; at < hl && (r = pread(fd, b + 8 + at, hl - at, (off_t)(8 + at))) > 0;) at += (size_t)r;
+        if (at < hl) free(b), b = nullptr;
+        else b[8 + hl] = 0;
+    }
+    close(fd);
     if (!b) return -1;
-    uint64_t hl;
+    st_src *src = nullptr;
     entry *e = nullptr;
     int n = 0, cap = 0, bad = 1;
     nt_opt tmp = o ? *o : (nt_opt){0};
-    if (len < 8) goto done;
-    memcpy(&hl, b, 8);
-    if (hl > len - 8) goto done;
     for (int q = 0; q < lmeta.n; q++) free(lmeta.k[q]), free(lmeta.v[q]);
     lmeta.n = 0;
     {
         jp j = {b + 8, b + 8 + hl};
-        const char *data = b + 8 + hl;
         const size_t dlen = len - 8 - hl;
         if (!eat(&j, '{')) goto done;
         if (!eat(&j, '}')) do {
@@ -722,7 +782,7 @@ int nt_load_safetensors_opt(const char *path, nt_opt *o)
                 if (!jmeta(&j, &tmp, o != nullptr)) goto done;
                 continue;
             }
-            if (n == cap) e = realloc(e, (size_t)(cap = cap ? 2 * cap : 16) * sizeof *e);
+            if (n == cap) e = realloc(e, (size_t)(cap = cap ? 2 * cap : 16) * sizeof *e), src = realloc(src, (size_t)cap * sizeof *src);
             entry *t = &e[n++];
             memset(t, 0, sizeof *t);
             t->name = name;
@@ -733,23 +793,14 @@ int nt_load_safetensors_opt(const char *path, nt_opt *o)
             for (int d = 0; d < t->rank; d++) m *= (size_t)t->shape[d];
             if (off[0] < 0 || off[1] != off[0] + (long long)(esz * m) || (size_t)off[1] > dlen) goto done;
             if (kind == ST_SKIP) { free(name), n--; continue; }
-            t->data = malloc((m ? m : 1) * 4);
-            const unsigned char *q = (const unsigned char *)data + off[0];
-            for (size_t i = 0; i < m; i++) {   /* little-endian */
-                if (kind == ST_F32) memcpy(t->data + i, q + 4 * i, 4);
-                else if (kind == ST_F64) { double v; memcpy(&v, q + 8 * i, 8); t->data[i] = (float)v; }
-                else {
-                    const uint16_t h = (uint16_t)(q[2 * i] | q[2 * i + 1] << 8);
-                    if (kind == ST_F16) t->data[i] = st_f16(h);
-                    else { const uint32_t u = (uint32_t)h << 16; memcpy(t->data + i, &u, 4); }
-                }
-            }
+            src[n - 1] = (st_src){(int64_t)(8 + hl) + off[0], m, kind, esz};
         } while (eat(&j, ','));
     }
+    if (st_read(fpath, n, e, src)) goto done;
     nwc_ckpt_loaded_prec(nwc_ckpt_meta_get("nwc.prec.train"));
     bad = 0;
 done:
-    free(b);
+    free(b), free(src);
     if (bad) { free_entries(n, e); return -1; }
     apply(path, n, e);
     free_entries(n, e);
