@@ -4079,11 +4079,11 @@ static const char *mx_switch(const char *name, const char *mx)
     return e ? e : store16 == NT_S16_MX && s16_now() ? mx : nullptr;
 }
 /* a Winograd conv's products in f16 (kern whf: set here, once, for the conv and its packed weights; conv_cu.c, "Winograd's
-   products in f16"): NWC_WINO_F16, else nt_store16's */
+   products in f16"): NWC_WINO_F16, else nt_store16's, but not on Ampere and Ada, where bf16's are faster */
 static int nwc_wino_f16(void)
 {
     const char *e = getenv("NWC_WINO_F16");
-    return e ? strcmp(e, "0") != 0 : s16_now();
+    return e ? strcmp(e, "0") != 0 : s16_now() && nwc_gpu_arch() >= 1000;
 }
 /* NWC_STORE_BF16: why node i's buffer stays f32 (a short reason), or null: stored bf16 */
 static const char *store_skip(lw *Lp, const int *mat, nt_node *const *roots, int nr, int i, double mb, int wide, int sbc)

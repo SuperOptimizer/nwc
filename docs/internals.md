@@ -1253,6 +1253,13 @@ step at 512^3 with bf16 maps. The RTX 4070 Ti Super's column is a card at 2610 M
   same bits in the maps. No gain to tell on the RTX 5080 Laptop (V5 2.340 -> 2.327 s, V3 none): the fewer units, the more blocks each has.
 - **V5's batch**: 96 tiles at batch 1, 2, 4, 8 take 1.73, 1.60, 1.65, 1.85 s on the 5090, 3.79, 3.67, 3.65, 3.83 on a 4070 Ti Super; no gain on the RTX 5080
   Laptop.
+- **Winograd's products in 16-bit programs** (`NWC_WINO_F16`, `lower.c` `nwc_wino_f16`): f16 on Blackwell, bf16 on Ampere and Ada since 2026-12-26. V5, 96
+  tiles at batch 2, f16 -> bf16: RTX 3090 4.34 -> 4.12 s, 4070 Ti Super 3.70 -> 3.49 (mixed: 3.68 -> 3.47; its 30 Winograd kernels 26.7 -> 21.9 ms a
+  run), RTX 5080 Laptop no difference beyond its spread (2.07 - 2.19 s). Studio on the 4070 Ti Super: the same, 12.71 and 12.69 s. The maps of the two:
+  V5 r .999995 or better, at most .0039 apart, .0002 in the mean; Studio r .9997, at most .015, .0006 in the mean.
+- **The day's three changes on Ada** (convs of flat windows, the weight gradient's g stored once, large kernels' sizes in the text), the 4070 Ti Super again, off -> on:
+  Reader V3 at batch 1 1.016 -> .933 s for 96 tiles, at batch 4 the same; the cube step .124 -> .120 s; WSM .1676 -> .1658 s a tile (8-bit decoder
+  .1645 -> .1628); V5 3.70 -> 3.68; the 3D ink step 299.5 -> 295.1 ms; the critic within its spread (128 - 139 ms). The same bits in V5's maps and WSM's tiles.
 - **8 bits**: on Ampere, which has no such mma, the 8-bit decoder and the 8-bit cube step lose 8 % and 10 %: bf16 there. On Ada the cube step wins
   10 %, the decoder 1 %.
 - **Ada's own shapes against sm_120's** (`NWC_ARCH_TILES`, one RTX 4070 Ti Super, time in kernels): Winograd kernels 25.2 -> 16.2 ms of a V5
