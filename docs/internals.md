@@ -761,6 +761,11 @@ The mx4 training of the small-channel GroupNorm U-Nets (papyrus, ufsm_tiny, ift3
     (`res_src`; `NWC_RES_SRC=0`), also where the sum's other operand is a conv's output (`find_epis`' second walk).
   Together a window 683 / 658 -> 539 / 587 ms (two rounds; the laptop's clock wanders), kernels 543 -> 484. Of our other nets only
   dinovol's kernels change (14.5 -> 13.7 GB a step, 62.6 -> 61.9 ms, three rounds in turn); no training step's does.
+  Read with 8-bit inputs from 48 channels on (`nt_prec_file`, `NT_S16_MX`), old program against new: RTX 5090 247 -> 158 ms a window, RTX
+  5070 Ti 514 -> 338; its kernels on the 5090 217 -> 126.5 ms. Three things tried there and left out: the 8-bit rounding in the convs'
+  staging in place of a kernel that stores it (88 -> 73 GB a window, but 498 -> 555 ms on the laptop: every conv lost, 128 x 128 at 128^3
+  15 against 23 ms with its store counted in); reductions split into 2,048 or 8,192 blocks for 512 (no difference); the tuner's picks on
+  the 5090 (its kernels one by one 4 % faster, a window 158 -> 180 ms, two rounds; why is not known).
 - Stored-format writers of a row-major source: a thread's codes in one store of 4 to 8 bytes, not one each (`NWC_QST_PACK=0`), and its
   values in registers, a warp 32 positions, without the tile's shared memory and its two barriers (`emit.c` `qst_reg`;
   `NWC_QST_REG=0`). The ink net's training step at 512^3 on the laptop: its bf16 writers 44.8 -> 35.9 ms of about 350. An e4m3 concat's
