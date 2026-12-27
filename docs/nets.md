@@ -295,11 +295,13 @@ It is the default of `ink_9um@reader-v3`; the others keep `--prec 32bit` unless 
 |---|---|---|
 | Reader V3, RTX 4070 Ti Super | .587 s | .476 s |
 | Reader V4, the same | .586 s | .476 s |
+| Reader V3, RTX 3090 | .760 s | .640 s |
+| Reader V4, the same | .755 s | .626 s |
 | Reader V3, RTX 5080 Laptop | .69 s | .55 s |
 | Reader V4, the same | .74 s | .55 s |
 
 Medians of four rounds, in turns; V4's two on the 4070 Ti Super come from two sessions half an hour apart, V3 beside them at .585 in both. At batch 1,
-the better one before, both nets took .573 s there.
+the better one before, both nets took .573 s there. V4 with its f32 maps gains 3 % (RTX 3090: .752 -> .728 s).
 
 Maps of five real strips (PHerc0139 w034 and w047, PHerc0009B, PHerc0343P, one more), both orders, by the rule for Studio and V5 (correlation
 .999, no pixel over .05 apart):

@@ -1266,7 +1266,7 @@ step at 512^3 with bf16 maps. The RTX 4070 Ti Super's column is a card at 2610 M
   same bits in the maps. No gain to tell on the RTX 5080 Laptop (V5 2.340 -> 2.327 s, V3 none): the fewer units, the more blocks each has.
 - **Blocks of 96 output channels** (`conv_cu.c` plan, `NWC_BM96=0`, `NWC_WINO96`): 96 channels ran as two blocks of 64, a quarter of the
   mma on zeros. In one block of 96, and at 1^3 in blocks of 128 or 96 of one plane: Studio in `mixed` on an RTX 5080 Laptop 4.43 -> 4.05 s
-  (80 windows of 256, medians of 4), in 16 bits on a 4070 Ti Super 4.78 -> 4.57 s, 10.42 -> 9.92 in windows of 128; V5 there 3.277 -> 3.242,
+  (80 windows of 256, medians of 4), in 16 bits on a 4070 Ti Super 4.78 -> 4.57 s, 10.42 -> 9.92 in windows of 128 (RTX 3090 6.28 -> 5.98 and 13.63 -> 13.05); V5 there 3.277 -> 3.242,
   the 3D ink net's step 250 -> 246.5 ms at 512^3, WSM and the cube net the same. A conv's sums are the same bits; a group norm's statistics are
   added up in another order (Studio's maps at most .004 apart). Winograd in one block of 96 instead of two of 48 transforms its input once:
   95 -> 80 ms for ten convs on the laptop, but Studio 1 % slower on the 4070 Ti Super: Blackwell only. Blocks of 128 there: half as slow again.
