@@ -368,7 +368,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_NO_GEMM` | f32 convs / matmuls not lowered to the GEMM kernel (tests) |
 | `NWC_NO_DCONV=1` | GPU: implicit GEMM instead of the direct conv |
 | `NWC_NO_DCONV_STRIDE=1`, `NWC_CONV2D_GEMM=1`, `NWC_NO_DW=1`, `NWC_DW_GEMM=1` | GPU: stride-2 convs, 2D convs, depthwise convs on the GEMM / plain maps |
-| `NWC_DCONV_MINTILES=n` | GPU: forward / data-gradient convs of fewer voxel x channel tiles take the GEMM (default 8; `NWC_DCONV_ANY=1`: never) |
+| `NWC_DCONV_MINTILES=n` | GPU: forward / data-gradient convs of fewer voxel x channel tiles take the GEMM (default 8; `NWC_DCONV_ANY=1`: never); a tile is 256 voxels x 64 channels, 64 x 32 in a flat 3^2 conv |
 | `NWC_EPI_WHOLE=0` | GPU: a forward conv's stores and statistics test every voxel and channel against the output's bounds and load a norm's scale and shift a value, as before (default: only the tests its tiles need; the same bytes) |
 | `NWC_DGRAD_PATCH=0` | the data gradient of a 3D conv that cuts its input into patches (kernel = stride, no pad) as a kernel a place of the patch, as before (default on the GPU: one 1^3 conv onto all of them; `1`: on the CPU too) |
 | `NWC_CONV_SW=0` | a bf16 3D conv with 8 output channels or fewer as one with 16, half the rows of its products empty (default: 16 voxels a product by 8 channels, half as many products) |

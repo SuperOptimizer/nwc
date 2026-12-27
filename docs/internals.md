@@ -684,7 +684,7 @@ Measured on an RTX PRO 6000 Blackwell (188 SMs, 1.6 TB/s) at the nets' real patc
   layer of 4^3 from 256^3: data gradient 482 -> 8 ms on the RTX 5080 laptop, weight gradient 27.7 -> 7.7 ms on the 5060 Ti; its forward alone
   7.3 -> 8.6 ms there, but the direct conv's epilogue adds the bias and stores bf16 (8.7 -> 5.4 ms in the ink net's step on the laptop).
   `NWC_STR_WIDE=0`: GEMMs; `=1`: the forward the GEMM.
-- Small convs: a forward or data-gradient conv with fewer than 8 tiles of 256 voxels x 64 channels (`NWC_DCONV_MINTILES`)
+- Small convs: a forward or data-gradient conv with fewer than 8 tiles of 256 voxels x 64 channels (`NWC_DCONV_MINTILES`; 64 x 32 in a flat 3^2 one from 128 input channels)
   goes to the GEMM, which splits k (a 1024 -> 160 conv at 8^3: 46x its floor as a direct conv); 4-16 measured within 3% on
   hecate96 / resnet3d_ink, 20 and 30 8-20% slower. A 2D conv is a 3D one of depth 1 (`graph.c`; `NWC_CONV2D_GEMM=1`: not),
   so it takes the direct conv (TZ 1).
@@ -1264,6 +1264,15 @@ step at 512^3 with bf16 maps. The RTX 4070 Ti Super's column is a card at 2610 M
   ones from 384 (at most 5 blocks an SM) in chunks of 64, both with the next chunk staged while one is multiplied, one block an SM. RTX 5090,
   one V5 batch of 1: that conv .193 -> .046 ms, 512 x 256 at 48^2 .155 -> .044, the eleven 256 x 256 .87 -> .27; V5 1.730 -> 1.642 s for 96 tiles, at batch 2 1.602 -> 1.571, at 4 the same. The
   same bits in the maps. No gain to tell on the RTX 5080 Laptop (V5 2.340 -> 2.327 s, V3 none): the fewer units, the more blocks each has.
+- **Blocks of 96 output channels** (`conv_cu.c` plan, `NWC_BM96=0`, `NWC_WINO96`): 96 channels ran as two blocks of 64, a quarter of the
+  mma on zeros. In one block of 96, and at 1^3 in blocks of 128 or 96 of one plane: Studio in `mixed` on an RTX 5080 Laptop 4.43 -> 4.05 s
+  (80 windows of 256, medians of 4), in 16 bits on a 4070 Ti Super 4.78 -> 4.57 s, 10.42 -> 9.92 in windows of 128; V5 there 3.277 -> 3.242,
+  the 3D ink net's step 250 -> 246.5 ms at 512^3, WSM and the cube net the same. A conv's sums are the same bits; a group norm's statistics are
+  added up in another order (Studio's maps at most .004 apart). Winograd in one block of 96 instead of two of 48 transforms its input once:
+  95 -> 80 ms for ten convs on the laptop, but Studio 1 % slower on the 4070 Ti Super: Blackwell only. Blocks of 128 there: half as slow again.
+- **Flat 3^2 convs of few voxels** (`lower.c` `dconv_ok`): 320 x 320 at 12^2 ran as a GEMM of 25 blocks, .13 ms; direct .05: V3 .495 -> .472 s for 64 windows.
+- **An instance norm's statistics in its conv's epilogue** (as a group norm's in 3D) lost where tried, V3 .495 -> .535 s, V5 3.26 -> 3.38: a sum a
+  channel is an atomic add a channel and block, while the two passes of their own read the map at the card's bandwidth, .7 ms of V3's 11.3.
 - **V5's batch**: 96 tiles at batch 1, 2, 4, 8 take 1.73, 1.60, 1.65, 1.85 s on the 5090, 3.79, 3.67, 3.65, 3.83 on a 4070 Ti Super; no gain on the RTX 5080
   Laptop.
 - **Winograd's products in 16-bit programs** (`NWC_WINO_F16`, `lower.c` `nwc_wino_f16`): f16 on Blackwell, bf16 on Ampere and Ada since 2026-12-26. V5, 96

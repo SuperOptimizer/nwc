@@ -925,8 +925,11 @@ static int dconv_ok(const lw *L, const nt_node *t)
            k. Below 8 (256-voxel, 64-channel tiles; RTX PRO 6000: 4-20 within 4% on hecate96, resnet3d_ink at 8 the best of
            16 and 30 by 8-20%); NWC_DCONV_MINTILES sets it */
         const int64_t co = t->op == OP_CONV ? W->shape[0] : W->shape[1];
-        const char *mt = getenv("NWC_DCONV_MINTILES");
-        if (nwc_numel(t) / t->shape[1] / 256 * ((co + 63) / 64) < (mt ? atoi(mt) : 8)) return 0;
+        const char *mt = getenv("NWC_DCONV_MINTILES"), *fl = getenv("NWC_CONV_FLAT");
+        /* (a flat 3^2 conv runs in tiles of 64 voxels and 32 channels, conv_cu.c "flat convs of many channels": 320 x 320 at 12^2, batch 2,
+           .13 ms as a GEMM of 25 blocks, .05 direct; the twelve of Reader V3 .495 -> .472 s for 64 tiles, RTX 4070 Ti Super) */
+        const int flat = t->op == OP_CONV && t->shape[2] == 1 && W->shape[2] == 1 && W->shape[3] == 3 && W->shape[4] == 3 && W->shape[1] >= 128 && !(fl && !strcmp(fl, "0"));
+        if (nwc_numel(t) / t->shape[1] / (flat ? 64 : 256) * (flat ? (co + 31) / 32 : (co + 63) / 64) < (mt ? atoi(mt) : 8)) return 0;
     }
     if (t->op == OP_CONV_BWD_WEIGHT && !getenv("NWC_DCONV_ANY") && !act8) {
         /* a weight gradient over few voxels an image: the GEMM (K the voxels of every image, split), not the direct conv's
