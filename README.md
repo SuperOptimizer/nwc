@@ -304,6 +304,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_KONST` | `0`: kernels that read parameters alone run at every step; default: once a version of the parameters (inference) |
 | `NWC_KONST_LOG` | `1`: the kernels run once and their buffers; `2`: also why the others are not |
 | `NWC_WINO48` | `0`: no 48-channel Winograd blocks |
+| `NWC_WINO96` | `1` / `0`: 96 and 192 output channels of a Winograd conv in blocks of 96 or not; by default on Blackwell only |
+| `NWC_BM96` | `0`: no blocks of 96 output channels in a direct conv (96, 288 ... channels), none of 128 or 96 at 1^3 in bf16 |
 | `NWC_WINO_F16` | `1`: Winograd's products and their sums in f16: closer to f32 than bf16's, for nets whose values stay well inside f16's range; the default of a program in 16 bits (`nt_store16`) on Blackwell. `0`: bf16, the default on Ampere and Ada, where it is faster |
 | `NWC_WINO_OUT` | `0`: Winograd convs write f32 outputs only (no bf16 stores, no epilogue map) |
 | `NWC_CL_MAPS` | `0`: buffers elementwise maps read stay row-major; default (`1`): in inference graphs channels-last when convs and maps read them, a map computed again in its readers only when all of those take channels-last; `2`: training graphs too (ufsm_tiny train 73.1 -> 81.4 ms, papyrus 624 -> 614) |

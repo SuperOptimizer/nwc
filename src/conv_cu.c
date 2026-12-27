@@ -149,7 +149,7 @@ static int plan_ok(const dplan *c)
                (c->TZ == 1 || c->TZ == 2 || c->TZ == 4);
     if (!c->wg && c->bf)
         return c->MT >= 1 && c->NT >= 2 && c->NT % 2 == 0 && c->WM * c->WN * 32 == c->nthr && c->R % c->WN == 0 && c->CK % 16 == 0 &&
-               c->NT <= c->TY && c->TY % c->NT == 0 && c->Cip % c->CK == 0 && c->Cop % c->BM == 0 && c->BM % (16 * c->WM) == 0 && (!c->mx || c->CK == (c->tp ? 32 : c->sp ? 64 : 32 * c->mx));
+               c->NT <= c->TY && c->TY % c->NT == 0 && c->Cip % c->CK == 0 && c->cbm * c->BM <= c->Cop && c->BM % (16 * c->WM) == 0 && (!c->mx || c->CK == (c->tp ? 32 : c->sp ? 64 : 32 * c->mx));
     if (c->wg && c->bf) return c->MT >= 1 && c->MT <= 4 && c->NT >= 1 && c->NT <= 4 && c->TZ >= 1 && c->WS >= 1 && c->nthr <= 1024;
     if (c->wg && (c->BM % 16 || c->BM > 32 || c->BN % 16 || c->BN > 32)) return 0;
     return c->TZ >= 1 && (c->wg || (c->Cip % c->CK == 0 && c->ST == 1));
@@ -310,8 +310,14 @@ static void plan(const kern *k, dplan *c)
         if (dv[6]) c->BM = dv[6];
         if (dv[0]) c->TZ = dv[0];
         if (dv[2]) c->CK = dv[2];
+        /* (96 and 192 channels in blocks of 96, two channel tiles a warp: the input is transformed once for 96, not for two blocks of
+           48. Studio in 16 bits on an RTX 5080 Laptop, batch 4: 96 x 96 to 16 x 128 x 128, ten of them, 95 -> 80 ms, 192 x 192 56 -> 53;
+           384 loses 2 %, blocks of 128 lose half and more. An RTX 4070 Ti Super loses 1 % of Studio: not there. NWC_WINO96=0, 1) */
+        const char *w96 = getenv("NWC_WINO96");
+        const int b96 = !any_dv(dv) && (c->Co == 96 || c->Co == 192) && c->O[0] % 4 == 0 && (w96 ? strcmp(w96, "0") != 0 : nwc_gpu_arch() >= 1000);
+        if (b96) c->BM = 96, c->TZ = 4, nw = 12;
         c->TT = c->TZ * 16;
-        c->WM = c->BM / 16;
+        c->WM = b96 ? 3 : c->BM / 16;
         if (c->WM * c->TT / 8 < nw) nw = c->WM * c->TT / 8;
         if (dv[5]) nw = dv[5];
         if (dv[1]) c->WM = dv[1];
@@ -386,6 +392,18 @@ static void plan(const kern *k, dplan *c)
                 else c->BM = 32;
                 c->ST = 2, c->MB = 1, nwc_conv_flat_n++;   /* (Cip, Cop stay the packed weights') */
             }
+        }
+        /* blocks of 96 output channels, three warps of 32, where blocks of 64 would pad: 96 channels ran as 128, a quarter of the mma
+           on zeros. Studio, batch 4, RTX 5080 Laptop, e4m3: 96 x 96 to 16 x 128 x 128, ten of them, 66.9 -> 44.4 ms, 48 x 96 at strides
+           (1, 2, 2) 6.4 -> 3.3; in bf16 that one 11.7 -> 6.5 on an RTX 4070 Ti Super. At 1^3 in bf16 the mma is short and each block
+           reads its input again: blocks of 128 or 96 of one plane, a warp for 32 channels. RTX 4070 Ti Super: 192 x 96 at 16 x 128 x 128
+           batch 4 4.4 -> 2.0 and 2.5 ms, 384 x 192 1.9 -> 1.1; the ink net's training step on the laptop: 256 x 1024 at 32^3 1.27 -> .74 ms at
+           the same clock, all its 1^3 convs a third less, WSM's a quarter. The same bits in
+           a conv's sums; a norm's statistics are added up in another order. NWC_BM96=0: not */
+        const char *b96 = getenv("NWC_BM96");
+        if (k->kind == K_CONV && c->BM == 64 && !any_dv(dv) && !c->sp && !c->w4 && !c->tp && !c->vs && !c->msk && !k->msk && !k->s2d && !k->dph[0] && !(b96 && !strcmp(b96, "0"))) {
+            if (c->T == 1 && !c->mx && !c->str && c->ST == 1 && (c->Co % 128 == 0 || c->Co % 96 == 0)) c->BM = c->Co % 128 ? 96 : 128, c->WM = c->BM / 32, c->TZ = 1, nw = c->WM;
+            else if (c->Co % 96 == 0 && c->Co % 64 && c->O[0] % 4 == 0 && (!c->str || c->S[0] == 1)) c->BM = 96, c->WM = 3, c->TZ = 4, nw = 12;
         }
         if (dv[6]) c->BM = dv[6];
         if (dv[0]) c->TZ = dv[0];
@@ -490,6 +508,7 @@ static void plan(const kern *k, dplan *c)
     c->nt[0] = cdiv(c->O[0], c->TZ), c->nt[1] = cdiv(c->O[1], c->TY), c->nt[2] = cdiv(c->O[2], c->TX);
     c->ntile = c->N * c->nt[0] * c->nt[1] * c->nt[2];
     c->cbm = c->Cop / c->BM;
+    if (k->kind == K_CONV && !c->wg && !c->wino && !c->t5 && c->bf) c->cbm = cdiv(c->Co, c->BM);   /* (Cop is the packed weights': a block of other size than theirs need not run their zeros) */
     if (c->t5) {   /* a stage: the weights (128 rows of 128 bytes), the voxels (TZ 64 rows); the sums staged as floats after */
         c->sbuf = (size_t)(128 + c->R * c->TX) * 128;
         if (c->mx) c->sbuf = (size_t)rup((int64_t)c->sbuf + 512 * c->mx * (1 + c->R * c->TX / 128), 1024);   /* (the scales: 512 bytes a 128 rows and 4 blocks) */

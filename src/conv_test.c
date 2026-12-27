@@ -651,6 +651,41 @@ static int test_conv_gn_src(void)
     return f;
 }
 NWC_TEST_F(conv_gn_src, NWC_T_PLAIN);
+/* blocks of 96 output channels (conv_cu.c plan, NWC_BM96, NWC_WINO96) against blocks of 64 and 48: a conv at strides (1, 2, 2), one at
+   stride 1 and a 1^3 one on a concat, their gradients behind them, in bf16, in fp8 and in bf16 with Winograd: the same bits */
+static int test_conv_bm96(void)
+{
+    if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU\n"), NWC_SKIP;
+    enum { C = 48, D = 8, W = 32, V = D * W * W, M = 96 * D * W * W / 4 };
+    static float x[2 * C * V], o[2][2 * M + C * C * 2 * 9];
+    for (int i = 0; i < 2 * C * V; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    int f = 0;
+    setenv("NWC_GEMM", "bf16", 1);
+    for (int a = 0; a < 3; a++) {
+        setenv("NWC_WINO", a == 2 ? "1" : "0", 1), setenv("NWC_ACT", a == 1 ? "fp8" : "bf16", 1), setenv("NWC_STORE_BF16", "0.000001", 1);
+        for (int j = 0; j < 2; j++) {
+            setenv("NWC_BM96", j ? "1" : "0", 1), setenv("NWC_WINO96", j ? "1" : "0", 1), nwc_jit_reset(), nwc_set_backend(BK_GPU);
+            nt w1 = nt_param("w1", 5, (int64_t[]){96, C, 1, 3, 3}), w2 = nt_param("w2", 5, (int64_t[]){96, 96, 3, 3, 3}), w3 = nt_param("w3", 5, (int64_t[]){96, 192, 1, 1, 1}), g;
+            nt_init_he(w1, C * 9, 3), nt_init_he(w2, 96 * 27, 5), nt_init_he(w3, 192, 7);
+            nt_step_begin();
+            nt X = nt_input(NT_F32, 5, (int64_t[]){2, C, D, W, W}, x);
+            nt h = nt_silu(nt_group_norm(nt_conv(X, w1, (int[]){1, 2, 2}, (int[]){0, 1, 1}, nullptr, 1), 16, nullptr, nullptr, 1e-5));
+            nt k = nt_silu(nt_group_norm(nt_conv(h, w2, nullptr, (int[]){1, 1, 1}, nullptr, 1), 16, nullptr, nullptr, 1e-5));
+            nt y = nt_conv(nt_concat(2, (nt[]){h, k}, 1), w3, nullptr, nullptr, nullptr, 1);
+            nt_grad(nt_sum_all(nt_mul(y, y)), 1, (nt[]){w1}, &g);
+            nt_out(y, o[j]), nt_out(g, o[j] + 2 * M);
+            nt_step_end(), nt_free_all();
+        }
+        double e = 0, mx = 0;
+        for (int i = 0; i < 2 * M + 96 * C * 9; i++) e = fmax(e, fabs(o[0][i] - o[1][i])), mx = fmax(mx, fabs(o[0][i]));
+        const int bad = !(e == 0) || !(mx > 0.1);
+        printf("  %s: max diff %.1e of %.1e%s\n", a == 1 ? "fp8" : a ? "bf16, Winograd" : "bf16", e, mx, bad ? " FAIL" : ""), f |= bad;
+    }
+    unsetenv("NWC_GEMM"), unsetenv("NWC_WINO"), unsetenv("NWC_ACT"), unsetenv("NWC_STORE_BF16"), unsetenv("NWC_BM96"), unsetenv("NWC_WINO96"), unsetenv("NWC_DCONV_ANY");
+    nwc_jit_reset(), nwc_set_backend(BK_CPU);
+    return f;
+}
+NWC_TEST_F(conv_bm96, NWC_T_PLAIN);
 /* Winograd's accuracy against the direct conv's, both bf16, on random data (x uniform in [-1, 1], weights He-scaled): the
    relative RMS and max error of the forward conv and the data gradient against the f64 reference, per channel count.
    Winograd rounds V = B^T d B (sums of 8 inputs) and U = G g G^T to bf16 where the direct conv rounds d and g: a few
