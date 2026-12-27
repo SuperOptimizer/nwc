@@ -1273,6 +1273,10 @@ step at 512^3 with bf16 maps. The RTX 4070 Ti Super's column is a card at 2610 M
 - **Flat 3^2 convs of few voxels** (`lower.c` `dconv_ok`): 320 x 320 at 12^2 ran as a GEMM of 25 blocks, .13 ms; direct .05: V3 .495 -> .472 s for 64 windows.
 - **An instance norm's statistics in its conv's epilogue** (as a group norm's in 3D) lost where tried, V3 .495 -> .535 s, V5 3.26 -> 3.38: a sum a
   channel is an atomic add a channel and block, while the two passes of their own read the map at the card's bandwidth, .7 ms of V3's 11.3.
+- **A profile's tiny kernels cost nothing on the clock.** 130 of V3's 405 kernels a step compute one value a channel (a norm's mean and 1 / std from its
+  sums), 14 us each in the profile, 1.8 of 18.3 ms. Done by their readers instead (V3 289 kernels, V5 829 for 1,048): the profile's sum fell to
+  16.4 ms, but V3, V4 and V5 took the same time on an RTX 5080 Laptop (four rounds in turns, V5 1 % more). The profile waits after every kernel;
+  a run does not. Not kept.
 - **V5's batch**: 96 tiles at batch 1, 2, 4, 8 take 1.73, 1.60, 1.65, 1.85 s on the 5090, 3.79, 3.67, 3.65, 3.83 on a 4070 Ti Super; no gain on the RTX 5080
   Laptop.
 - **Winograd's products in 16-bit programs** (`NWC_WINO_F16`, `lower.c` `nwc_wino_f16`): f16 on Blackwell, bf16 on Ampere and Ada since 2026-12-26. V5, 96
