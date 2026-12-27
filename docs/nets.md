@@ -312,8 +312,12 @@ Maps of five real strips (PHerc0139 w034 and w047, PHerc0009B, PHerc0343P, one m
 | V3 `16bit` | .99992, .0107, .0005 | .0089 | passes |
 | V4 before | .99989, .0489, .0005 | | |
 | V4 `16bit` | .99984, .0439, .0005 | .0549 | passes against f32; against the maps before 3 of 10 maps have a pixel over .05 (one in 2.2 million in the two counted) |
+| KALAMOS S, its two nets, f32 maps | .99992, .0132, .0009 | | |
+| the same, `16bit` | .99992, .0216, .0010 | .0138 | passes |
+| the mean of the two nets, `16bit` | .99995, .0128, .0006 | .0140 | passes |
 
-V4 is the more restless of the two: its maps before were as far from f32 as the new ones are.
+V4 is the more restless of the two: its maps before were as far from f32 as the new ones are. KALAMOS S (V3's net with other weights, twice) runs
+through V3's profile; its rows are from four other strips of 1536 x 1536, an RTX 3090.
 
 ### Studio: mixed or 16-bit
 
