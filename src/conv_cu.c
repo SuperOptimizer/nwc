@@ -367,8 +367,9 @@ static void plan(const kern *k, dplan *c)
             const char *stz = getenv("NWC_STR_TZ");
             /* (e4m3, lower.c str_mx: 32-channel chunks; 2 planes from 64 input channels, the tuner's pick - convbench -e fwd fp8,
                RTX 5060 Ti: 64 -> 128 from 96^3 0.858 -> 0.659 ms, 128 -> 256 from 48^3 0.371 -> 0.279; 32 -> 64 from 192^3 stays at 1
-               plane: 1.49 against 1.68) */
-            c->TZ = stz && atoi(stz) > 0 ? atoi(stz) : c->mx && c->Ci >= 64 ? 2 : 1, c->CK = c->mx ? 32 : 16;
+               plane: 1.49 against 1.68. Strides (1, 2, 2), whose planes share their halo: 4 - Studio's 48 -> 96 to 16 x 128 x 128,
+               batch 4, RTX 5080 Laptop: 10.7 -> 5.6 ms) */
+            c->TZ = stz && atoi(stz) > 0 ? atoi(stz) : c->mx && c->S[0] == 1 && c->O[0] >= 4 ? 4 : c->mx && c->Ci >= 64 ? 2 : 1, c->CK = c->mx ? 32 : 16;
             if (c->TZ * c->TY % (2 * (nw / c->WM))) c->TZ = 2;   /* (whole n tile pairs a warp: a small output's few rows) */
         }
         /* flat convs of many channels (a U-Net's lower levels): a few blocks an SM, whose time is the wait for the weights, 10 us a

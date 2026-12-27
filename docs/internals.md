@@ -731,6 +731,14 @@ The mx4 training of the small-channel GroupNorm U-Nets (papyrus, ufsm_tiny, ift3
   group norm after a U-Net's skip still took the block over all: `chred_run` looks at the index itself. Studio at 4 windows of 256 px
   on the RTX 5080 Laptop: its two largest such sums 46.5 and 41.8 -> 1.9 and 1.8 ms, a step 409 -> 269 ms. It shows only at 256 outputs or
   fewer (Studio's 32 groups: 8 windows a step or fewer); no kernel of our other nets changed.
+- A norm of a concat is the parts' norms where each group lies within one part (`ink_studio.c` `gns_cat`): the up-sampled part is summed
+  by the conv that writes it, the skip has been summed already for the norm before the down conv. And a residual sum that only a norm
+  reads is stored by its conv, which sums it too (`lower.c` `gn_src`; `NWC_GN_SRC=0`). Studio at 4 windows of 256 px, RTX 5080
+  Laptop: the reductions 18.6 -> 9.1 ms, the head 5.3 -> 1.5, all kernels 257.6 -> 240.7 with the stores of the next point.
+- Stored-format writers of a row-major source: a thread's codes in one store of 4 to 8 bytes, not one each (`NWC_QST_PACK=0`), and its
+  values in registers, a warp 32 positions, without the tile's shared memory and its two barriers (`emit.c` `qst_reg`;
+  `NWC_QST_REG=0`). The ink net's training step at 512^3 on the laptop: its bf16 writers 44.8 -> 35.9 ms of about 350. An e4m3 concat's
+  writer keeps the tile: 32 channels' code for each piece ran 1.5 to 2.5 times as long.
 - bf16 weight gradient: the staged operand in fast math (`conv_cu.c` `value_fast`, it is rounded to bf16 anyway;
   `NWC_WG_FAST=0`), voxel chunks rounded to whole waves of blocks.
 - Stored-format writers on a channels-last operand: a thread one channel, the per-channel terms out of the tile loop

@@ -493,6 +493,18 @@ static int heavy_operand(const nt_node *t)
     int bud = 4096;
     return nreads(t, nwc_numel(t), &bud) > 8;
 }
+static int dconv_fwd(const lw *L, const nt_node *t);
+/* z = h + x, h a forward direct conv's output nothing else reads, x of its size, z read once (as a group norm's view) */
+static int gn_src(const lw *L, const nt_node *z)
+{
+    const char *e = getenv("NWC_GN_SRC");
+    if (z->op != OP_ADD || z->rank != 5 || z->dt != NT_F32 || L->g.users[z->lix - 1] != 1 || (e && !strcmp(e, "0"))) return 0;
+    for (int k = 0; k < 2; k++) {
+        const nt_node *h = z->in[k], *x = z->in[1 - k];
+        if (h->op == OP_CONV && dconv_fwd(L, h) && L->g.users[h->lix - 1] == 1 && nwc_numel(x) == nwc_numel(z) && x->op != OP_EXPAND) return 1;
+    }
+    return 0;
+}
 static int below_quant(const nt_node *t)
 {
     while (is_move(t->op) && !is_leaf(t)) t = t->in[0];
@@ -5366,6 +5378,11 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
             while (!is_leaf(u) && is_cheap(u->op) && u->nin && !narrows(u)) u = u->in[0];
             if (narrows(u) && !is_leaf(u) && !pure[u->lix - 1] && !mat[u->lix - 1]) mat[u->lix - 1] = 2, mat_why(&L, u->lix - 1, "bytes several consumers read");
         }
+        /* (a residual sum of a conv's output that only a group norm reads - its mean, its variance and its map, each both terms: stored
+           by the conv's epilogue, which adds the statistics up too (stat_epi). The norm before Studio's last conv; inference graphs.
+           NWC_GN_SRC=0: not) */
+        if (inf_mat && t->op == OP_RESHAPE && L.g.users[i] > 1 && t->rank == 3 && gn_src(&L, t->in[0]))
+            mat[t->in[0]->lix - 1] = 1, mat_why(&L, t->in[0]->lix - 1, "a group norm's input: read by its mean, its variance and its map");
         /* (a direct conv evaluates its operands while staging them, each element a few times at most: they fuse in) */
         L.mwhy = t->op == OP_MATMUL ? "a GEMM's operand (a reduction boundary: each element read once a tile)"
                                     : "an operand of a conv the direct path does not take (a reduction boundary)";

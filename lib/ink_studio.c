@@ -36,6 +36,44 @@ static nt gns(nt x, const char *pre)   /* norm(c) + SiLU */
     const int c = (int)nt_dim(x, 1);
     return nt_silu(ink_gn(x, pre, gcd(32, c), 1e-5));
 }
+static int INFER;          /* building an inference step (forward) */
+static nt sl1(nt v, int64_t lo, int64_t hi) { return nt_slice(v, (int64_t[]){lo}, (int64_t[]){hi}); }
+/* a group norm's mean and variance [N][G][1], and the norm from them with channels lo .. of the gain and bias g, b (nt_group_norm's terms) */
+typedef struct { nt m, q; } gstat;
+static gstat gn_stat(nt x, int64_t G)
+{
+    nt v = ink_rs(x, 3, nt_dim(x, 0), G, (int64_t)-1), m = nt_mean(v, 4, 1);
+    return (gstat){m, nt_mean(nt_square(nt_sub(v, m)), 4, 1)};
+}
+static nt gn_of(nt x, gstat s, nt g, nt b)
+{
+    nt y = nt_mul(nt_sub(ink_rs(x, 3, nt_dim(x, 0), nt_dim(s.m, 1), (int64_t)-1), s.m), nt_rsqrt(nt_adds(s.q, 1e-5)));
+    y = ink_rs(y, 5, nt_dim(x, 0), nt_dim(x, 1), nt_dim(x, 2), nt_dim(x, 3), nt_dim(x, 4));
+    return nt_silu(nt_add(nt_mul(y, ink_chanv(g, 5)), ink_chanv(b, 5)));
+}
+/* norm(c) + SiLU of the concat of a and the skip s, w channels each, a part at a time: a group lies within one part, so its mean and
+   variance are the part's. a's are summed by the conv that writes it; s's are the norm's before the down conv (ss, F groups), of
+   groups as large or half as large, two of which give a group's. The concat's own took two passes over all of it. Inference;
+   INK_STUDIO_CATGN=0: the concat's own */
+static int catgn(int64_t w, int64_t *H, int64_t *F)
+{
+    const char *e = getenv("INK_STUDIO_CATGN");
+    const int64_t per = 2 * w / gcd(32, (int)(2 * w));
+    *H = w / per, *F = gcd(32, (int)w);
+    return INFER && w % per == 0 && *F % *H == 0 && !(e && !strcmp(e, "0"));
+}
+static nt gns_cat(nt a, nt s, gstat ss, const char *pre)
+{
+    const int64_t w = nt_dim(s, 1), N = nt_dim(s, 0);
+    int64_t H, F;
+    if (nt_dim(a, 1) != w || !catgn(w, &H, &F)) return gns(ink_cat2(a, s, 1), pre);
+    nt g = ink_P1(2 * w, -1, "%s.weight", pre), b = ink_P1(2 * w, 0, "%s.bias", pre);
+    if (F != H) {
+        nt m = ink_rs(ss.m, 3, N, H, F / H), q = ink_rs(ss.q, 3, N, H, F / H);
+        ss.m = nt_mean(m, 4, 1), ss.q = nt_mean(nt_add(q, nt_square(nt_sub(m, ss.m))), 4, 1);
+    }
+    return ink_cat2(gn_of(a, gn_stat(a, H), sl1(g, 0, w), sl1(b, 0, w)), gn_of(s, ss, sl1(g, w, 2 * w), sl1(b, w, 2 * w)), 1);
+}
 static nt conv3(nt x, const char *pre, int64_t co, const int *s)
 {
     return ink_conv(x, pre, co, (int[]){3, 3, 3}, s ? s : (int[]){1, 1, 1}, (int[]){1, 1, 1}, 0);
@@ -64,12 +102,17 @@ static nt logits(ink_model *m, nt x)   /* [B][1][H][W] */
     const int64_t D = nt_dim(x, 2);
     char nm[96];
     nt y = conv3(x, "stem", w[0], nullptr), skip[4];
+    gstat ss[5] = {0};
     for (int i = 0; i < 5; i++) {
         for (int b = 0; b < cnt[i]; b++) snprintf(nm, sizeof nm, "enc.%d.%d", i, b), y = resblock(y, nm, DROPS[i]);
         if (i < 4) {
             skip[i] = y;
             snprintf(nm, sizeof nm, "down.%d.0", i);
-            y = gns(y, nm);
+            int64_t H, F;
+            if (catgn(w[i], &H, &F)) {
+                const gstat s = ss[i] = gn_stat(y, F);
+                y = gn_of(y, s, ink_P1(w[i], -1, "%s.weight", nm), ink_P1(w[i], 0, "%s.bias", nm));
+            } else y = gns(y, nm);
             snprintf(nm, sizeof nm, "down.%d.2", i);
             y = conv3(y, nm, w[i + 1], (int[]){i == 0 ? 1 : 2, 2, 2});
         }
@@ -79,9 +122,8 @@ static nt logits(ink_model *m, nt x)   /* [B][1][H][W] */
         y = nt_upsample_linear(y, (int64_t[]){nt_dim(s, 2), nt_dim(s, 3), nt_dim(s, 4)}, 0);
         snprintf(nm, sizeof nm, "up.%d", j);
         y = ink_conv(y, nm, w[3 - j], (int[]){1, 1, 1}, nullptr, nullptr, 0);
-        y = ink_cat2(y, s, 1);
         snprintf(nm, sizeof nm, "fuse.%d.0", j);
-        y = gns(y, nm);
+        y = gns_cat(y, s, ss[3 - j], nm);
         snprintf(nm, sizeof nm, "fuse.%d.2", j);
         y = ink_conv(y, nm, w[3 - j], (int[]){1, 1, 1}, nullptr, nullptr, 0);
         for (int b = 0; b < dc[j]; b++) snprintf(nm, sizeof nm, "dec.%d.%d", j, b), y = resblock(y, nm, DROPS[3 - j]);
@@ -92,7 +134,9 @@ static nt logits(ink_model *m, nt x)   /* [B][1][H][W] */
 }
 static nt forward(ink_model *m, nt x)
 {
+    INFER = 1;
     nt y = logits(m, x);
+    INFER = 0;
     return ink_rs(nt_sigmoid(y), 3, nt_dim(y, 0), nt_dim(y, 2), nt_dim(y, 3));
 }
 

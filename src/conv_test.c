@@ -617,6 +617,40 @@ static int test_conv_infer_maps(void)
     return bad;
 }
 NWC_TEST_F(conv_infer_maps, NWC_T_PLAIN);   /* (it sets the formats itself) */
+/* a residual sum only a group norm reads (lower.c gn_src: the norm before a U-Net's last conv): stored by its conv's epilogue with the
+   statistics, not evaluated by the mean, the variance and the map each: fewer kernels, the same values to rounding */
+static int test_conv_gn_src(void)
+{
+    if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU\n"), NWC_SKIP;
+    enum { C = 48, D = 8, W = 32, N = 2, V = D * W * W };
+    static float x[N * C * V], o[2][N * V];
+    for (int i = 0; i < N * C * V; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    int nk[2];
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_EPI_ALL", "1", 1);
+    for (int j = 0; j < 2; j++) {
+        if (j) unsetenv("NWC_GN_SRC");
+        else setenv("NWC_GN_SRC", "0", 1);
+        nwc_jit_reset(), nwc_set_backend(BK_GPU);
+        nt w1 = nt_param("w1", 5, (int64_t[]){C, C, 3, 3, 3}), w2 = nt_param("w2", 5, (int64_t[]){1, C, 1, 1, 1});
+        nt g = nt_param("g", 1, (int64_t[]){C}), b = nt_param("b", 1, (int64_t[]){C});
+        nt_init_he(w1, C * 27, 3), nt_init_he(w2, C, 5), nt_init_uniform(g, 0.8, 1.2, 7), nt_init_uniform(b, -0.1, 0.1, 9);
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 5, (int64_t[]){N, C, D, W, W}, x);
+        nt y = nt_add(X, nt_conv(nt_silu(X), w1, nullptr, (int[]){1, 1, 1}, nullptr, 1));
+        nt_out(nt_conv(nt_silu(nt_group_norm(y, 16, g, b, 1e-5)), w2, nullptr, nullptr, nullptr, 1), o[j]);
+        nt_step_end();
+        nk[j] = nt_mem_last().kernels;
+        nt_free_all();
+    }
+    unsetenv("NWC_GEMM"), unsetenv("NWC_EPI_ALL"), unsetenv("NWC_GN_SRC");
+    nwc_jit_reset(), nwc_set_backend(BK_CPU);
+    double e = 0, mx = 0;
+    for (int i = 0; i < N * V; i++) e = fmax(e, fabs(o[0][i] - o[1][i])), mx = fmax(mx, fabs(o[0][i]));
+    const int f = nk[1] >= nk[0] || !(e / mx < 2e-2) || !(mx > 0.1);
+    printf("  %d kernels, %d with the sum evaluated by each reader; max rel diff %.1e%s\n", nk[1], nk[0], e / mx, f ? " FAIL" : "");
+    return f;
+}
+NWC_TEST_F(conv_gn_src, NWC_T_PLAIN);
 /* Winograd's accuracy against the direct conv's, both bf16, on random data (x uniform in [-1, 1], weights He-scaled): the
    relative RMS and max error of the forward conv and the data gradient against the f64 reference, per channel count.
    Winograd rounds V = B^T d B (sums of 8 inputs) and U = G g G^T to bf16 where the direct conv rounds d and g: a few

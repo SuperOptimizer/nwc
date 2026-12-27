@@ -643,9 +643,13 @@ static int qst_small(const kern *k);
 static int qst_v32(const kern *k, int *lds);
 static int qst_pt(const kern *k);
 static int qst_all(const kern *k);
-int64_t nwc_qst_tiles(const kern *k)
+static int qst_reg(const kern *k);
+static void mark_reach(const kern *k, int e, char *u);
+static int chop_uses(const kern *k, int e, int d);
+int64_t nwc_qst_tiles(const kern *k)   /* (blocks of 256 threads) */
 {
     if (qst_small(k) || qst_v32(k, nullptr)) return (prod(k->shape, 0, k->rank) + 255) / 256;
+    if (qst_reg(k)) return ((prod(k->shape, 0, k->rank - 1) + 31) / 32 * k->shape[k->rank - 1] + 7) / 8;   /* (8 warps a block of threads) */
     if (qst_all(k)) return (prod(k->shape, 0, k->rank) / k->shape[k->rank - 1] + 31) / 32;
     const int64_t nb = k->shape[k->rank - 1], G = qst_wide(k), T = 32 * qst_pt(k);
     return (prod(k->shape, 0, k->rank) / nb + T - 1) / T * (G ? (nb + G - 1) / G : nb);
@@ -730,6 +734,26 @@ static int qst_pt(const kern *k)
     if (pt < 0) pt = getenv("NWC_QST_PT") ? atoi(getenv("NWC_QST_PT")) : 1, pt = pt < 1 ? 1 : pt > 8 ? 8 : pt;
     if (pt == 1 || k->kind != K_QST || k->nst || k->nxo || qst_small(k) || qst_v32(k, nullptr) || qst_wide(k) || qst_cl(k) || !qst_pf(k)) return 1;
     return pt;
+}
+/* the writer of a row-major source without the tile's shared memory: a warp 32 positions of one block, a thread one position, its
+   channels in registers - their loads all in flight, no barrier, the codes stored in words of 16 bytes. The ink net's training step
+   at 512^3, RTX 5080 Laptop: its bf16 writers 39.3 -> 35.9 ms of 350, none slower; Studio's e4m3 writers 7 % less where a block reads
+   one tensor, but a concat's 1.5 to 2.5 times slower (32 channels' code for each piece: 3.9 -> 6.7 ms), so not there.
+   NWC_QST_REG=0: the tile through shared memory, 1: a concat's e4m3 writers too */
+static int qst_reg(const kern *k)
+{
+    const char *e = getenv("NWC_QST_REG");
+    if ((e && !atoi(e)) || k->kind != K_QST || !k->p.prog || k->p.prog->backend != BK_GPU || k->nst || k->nxo || k->rank < 2) return 0;
+    const int dt = (int)k->p.prog->slot[k->out].dt, bw = (int)k->red[0];
+    if (!(dt == ST_MX8 && bw == 32) && !(dt == ST_BF16 && (bw == 8 || bw == 16 || bw == 32))) return 0;
+    if (qst_small(k) || qst_v32(k, nullptr) || qst_wide(k) || qst_all(k) || qst_cl(k) || !qst_pf(k)) return 0;
+    if (e || dt == ST_BF16) return 1;
+    int one = 1;   /* (no select on the channel: a concat's) */
+    char *u = calloc((size_t)k->p.n + 1, 1);
+    mark_reach(k, k->root, u);
+    for (int i = 0; i < k->p.n && one; i++) one = !u[i] || k->p.x[i].k != X_SEL || (!chop_uses(k, k->p.x[i].a, k->rank) && !chop_uses(k, k->p.x[i].a, k->rank - 1));
+    free(u);
+    return one;
 }
 /* a bf16 writer of narrow channel blocks (a channels-last tensor padded to 4: 4 channels a block): a tile G blocks of its 32
    positions (G * bw = 32 channels) instead of one, so that a position's run of 64 bytes is stored by 8 neighbouring threads
@@ -1146,7 +1170,6 @@ static void qst_xo(sbuf *b, const jprog *p, const kern *k, int ind)   /* (lower.
    issued together for the thread's channels; a branch a channel made each channel wait for its own.
    kr[g]: k with those selects replaced by the arm the blocks below to[g] (from to[g - 1]) take; the caller frees kr[g].p.x.
    0: no such select, or more than QST_RUNS runs */
-enum { QST_RUNS = 4 };
 static int only_vars(const xpool *p, int e, int v0, int v1)   /* (of an index v32_ix_ok took) */
 {
     const xn *x = &p->x[e];
@@ -1164,6 +1187,7 @@ static int has_load(const kern *k, int e)
     free(u);
     return l;
 }
+enum { QST_RUNS = 4 };
 static int qst_runs(const kern *k, int r, int64_t nb, int bw, kern *kr, int64_t *to)
 {
     const char *ev = getenv("NWC_QST_RUNS");
@@ -1457,6 +1481,86 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         lv_free(&L);
         return;
     }
+    if (qst_reg(k)) {
+        const int64_t nt = (np + 31) / 32 * nb;
+        sb(b, "    for (int64_t tb = blockIdx.x; tb < %s; tb += gridDim.x) {\n", num('l', nwc_qst_tiles(k)));
+        sb(b, "        const int64_t wt = tb * 8 + (threadIdx.x >> 5), blk = (int64_t)%s, pos = (int64_t)%s * 32 + (threadIdx.x & 31);\n",
+           umod("(unsigned)wt", nb), udiv("(unsigned)wt", nb));
+        sb(b, "        if (wt < %s && pos < %s) {\n            const int64_t p = pos * %s + blk;\n", num('l', nt), num('l', np), num('l', nb));
+        unravel_vars(b, k, 0, r, k->shape, "p", 12);
+        emit_level(b, &L, 1, 12);
+        sb(b, "            float w[%d];\n", bw);
+        int64_t to[QST_RUNS];
+        kern kr[QST_RUNS];
+        const int nr = qst_runs(k, r, nb, bw, kr, to);
+        for (int g = 0; g < (nr ? nr : 1); g++) {
+            const kern *const kg = nr ? &kr[g] : k;
+            if (nr > 1) sb(b, g == nr - 1 ? "            else {\n" : "            %sif (blk < %s) {\n", g ? "else " : "", num('l', to[g]));
+            /* (what depends on the block and the channel alone - a norm's gain and bias - in float4s, as qst_v32) */
+            static _Thread_local v32hoist H;
+            v32_hoist_find(p, kg, nullptr, 0, &H);
+            char (*htok)[160] = malloc(sizeof *htok * VH);
+            unsigned hl[VH] = {0};
+            for (int j = 0; j < H.n; j++) {
+                const xn *l = &kg->p.x[H.e[j]];
+                sb(b, "            int64_t h%d;\n            {\n                const int64_t v%d = 0;\n", j, r);
+                char *t = nwc_cu_sub(kg, l->b, 16);
+                sb(b, "%s                h%d = t%d;\n            }\n", t, j, l->b);
+                free(t);
+                nwc_cu_load_text(htok[j], sizeof htok[j], p, l->a, l->b);
+            }
+            for (int c = 0; c < bw; c++) {
+                for (int j = 0; j < H.n; j++) {
+                    const int u = H.off[j][c] / 4;
+                    if (!(hl[j] >> u & 1)) {
+                        hl[j] |= 1u << u;
+                        sb(b, "            const float4 hv%d_%d = __ldg((const float4 *)(b%d + h%d) + %d);\n", j, u, kg->p.x[H.e[j]].a, j, u);
+                    }
+                }
+                sbuf s = {0};
+                sub_lvl = L.lvl;
+                emit_sub(&s, kg, kg->root, 16);
+                sub_lvl = nullptr;
+                sb(b, "            {\n                const int64_t v%d = %d;\n", r, c);
+                for (const char *q = s.s ? s.s : ""; *q;) {
+                    int hit = 0;
+                    for (int j = 0; j < H.n && !hit; j++)
+                        if (!strncmp(q, htok[j], strlen(htok[j])) && !isalnum((unsigned char)q[strlen(htok[j])]))
+                            sb(b, "hv%d_%d.%c", j, H.off[j][c] / 4, "xyzw"[H.off[j][c] % 4]), q += strlen(htok[j]), hit = 1;
+                    if (!hit) sb(b, "%c", *q++);
+                }
+                free(s.s);
+                sb(b, "                w[%d] = t%d;\n            }\n", c, kg->root);
+            }
+            free(htok);
+            if (nr > 1) sb(b, "            }\n");
+            if (nr) free(kr[g].p.x);
+        }
+        if (dt == ST_BF16) {
+            for (int c = 0; c < bw; c += 8) {
+                sb(b, "            *(uint4 *)&b%d[p * %d + %d] = make_uint4(", o, bw, c);
+                for (int i = 0; i < 8; i += 2) sb(b, "%s(uint32_t)nwc_stbf(w[%d]) | (uint32_t)nwc_stbf(w[%d]) << 16", i ? ", " : "", c + i, c + i + 1);
+                sb(b, ");\n");
+            }
+        } else {
+            sb(b, "            uint32_t am = 0;\n            #pragma unroll\n            for (int c = 0; c < %d; c++) {\n                w[c] = nwc_mx_ftz(w[c]);\n"
+                  "                am = (nwc_bits(w[c]) & 0x7fffffffu) > am ? nwc_bits(w[c]) & 0x7fffffffu : am;\n            }\n", bw);
+            sb(b, "            const int qe = nwc_mx_e(am, 0);\n            const float m = nwc_float((uint32_t)(127 - qe) << 23);\n");
+            sb(b, "            b%d[%s + p] = (uint8_t)(qe + 127);\n", o, num('l', so));
+            if (seed) sb(b, "            const uint64_t qi = (uint64_t)(((int64_t)%s * %s + blk * %d) * %s + (int64_t)%s);\n", udiv("(unsigned)pos", S), num('l', C), bw, num('l', S),
+                         umod("(unsigned)pos", S));
+            sb(b, "            uint32_t cw[%d];\n            #pragma unroll\n            for (int c = 0; c < %d; c++) {\n                uint32_t u = 0;\n"
+                  "                #pragma unroll\n                for (int i = 0; i < 4; i++) {\n", bw / 4, bw / 4);
+            if (seed) sb(b, "                    const float g0 = nwc_q_e4m3(w[4 * c + i] * m, nwc_sr_uc(%s, qi, 4 * c + i, %s), 1);\n", nwc_srseed(seed), num('L', S));
+            else if (!nwc_q8_requant) sb(b, "                    const float g0 = w[4 * c + i] * m;\n");
+            else sb(b, "                    const float g0 = nwc_q_e4m3(w[4 * c + i] * m, 0.0f, 0);\n");
+            sb(b, "                    u |= (uint32_t)nwc_enc_e4m3(g0) << (8 * i);\n                }\n                cw[c] = u;\n            }\n");
+            for (int c = 0; c < bw / 4; c += 4) sb(b, "            *(uint4 *)(b%d + p * %d + %d) = make_uint4(cw[%d], cw[%d], cw[%d], cw[%d]);\n", o, bw, 4 * c, c, c + 1, c + 2, c + 3);
+        }
+        sb(b, "        }\n    }\n}\n");
+        lv_free(&L);
+        return;
+    }
     const int GA = cu ? qst_all(k) : 0;
     if (GA) {
         const int CW = GA * bw;   /* (the tile's channels: a position's run of CW bf16, 16 bytes a store) */
@@ -1602,7 +1706,16 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
         for (int m = 1; m < 8; m <<= 1) sb(b, "            { const uint32_t o = __shfl_xor_sync(0xffffffffu, am, %d); am = o > am ? o : am; }\n", m);
     }
     sb(b, "            if (pos < %s && j0 < %d) {\n", num('l', np), bw);
-    if (dt == ST_BF16) {
+    /* (a thread's codes 4 or 2 in one store, not one each. NWC_QST_PACK=0: one each) */
+    const int pk = dt == ST_MX4 || (getenv("NWC_QST_PACK") && !atoi(getenv("NWC_QST_PACK"))) ? 0 : cpt % 4 == 0 && bw % 4 == 0 ? 4 : bw % 2 == 0 ? 2 : 0;
+    if (dt == ST_BF16 && pk) {
+        for (int i = 0; i < cpt; i += pk) {
+            if (i) sb(b, "                if (j0 + %d < %d)\n    ", i, bw);
+            if (pk == 4) sb(b, "                *(uint2 *)&b%d[p * %d + j0 + %d] = make_uint2((uint32_t)nwc_stbf(w%d) | (uint32_t)nwc_stbf(w%d) << 16, (uint32_t)nwc_stbf(w%d) | (uint32_t)nwc_stbf(w%d) << 16);\n",
+                            o, bw, i, i, i + 1, i + 2, i + 3);
+            else sb(b, "                *(uint32_t *)&b%d[p * %d + j0 + %d] = (uint32_t)nwc_stbf(w%d) | (uint32_t)nwc_stbf(w%d) << 16;\n", o, bw, i, i, i + 1);
+        }
+    } else if (dt == ST_BF16) {
         for (int i = 0; i < cpt; i++) sb(b, "                if (j0 + %d < %d) b%d[p * %d + j0 + %d] = nwc_stbf(w%d);\n", i, bw, o, bw, i, i);
     } else {
         const int f4 = dt == ST_MX4;
@@ -1616,7 +1729,14 @@ static void emit_qst(sbuf *b, const jprog *p, int ki, int cu)
             else if (f4 ? !nwc_q4_requant() : !nwc_q8_requant) sb(b, "                const float g%d = w%d * m;\n", i, i); /* (only encoded: enc(q(y)) = enc(y), mx_test.c mx_codec) */
             else sb(b, "                const float g%d = nwc_q_%s(w%d * m, 0.0f, 0);\n", i, f4 ? "e2m1" : "e4m3", i);
         }
-        for (int i = 0; i < cpt; i += f4 ? 2 : 1) {
+        for (int i = 0; i < cpt; i += f4 ? 2 : pk ? pk : 1) {
+            if (pk) {
+                if (i) sb(b, "                if (j0 + %d < %d)\n    ", i, bw);
+                if (pk == 4) sb(b, "                *(uint32_t *)(b%d + p * %d + j0 + %d) = (uint32_t)nwc_enc_e4m3(g%d) | (uint32_t)nwc_enc_e4m3(g%d) << 8 | (uint32_t)nwc_enc_e4m3(g%d) << 16 | (uint32_t)nwc_enc_e4m3(g%d) << 24;\n",
+                                o, bw, i, i, i + 1, i + 2, i + 3);
+                else sb(b, "                *(uint16_t *)(b%d + p * %d + j0 + %d) = (uint16_t)((uint32_t)nwc_enc_e4m3(g%d) | (uint32_t)nwc_enc_e4m3(g%d) << 8);\n", o, bw, i, i, i + 1);
+                continue;
+            }
             sb(b, "                if (j0 + %d < %d) ", i, bw);
             if (f4) sb(b, "b%d[(p * %d + j0 + %d) >> 1] = (uint8_t)(nwc_e2m1(g%d) | nwc_e2m1(g%d) << 4);\n", o, bw, i, i, i + 1);
             else sb(b, "b%d[p * %d + j0 + %d] = (uint8_t)nwc_enc_e4m3(g%d);\n", o, bw, i, i);

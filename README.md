@@ -296,6 +296,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_BRICK` | `0`: maps that gather take their output row by row, not in bricks of 32 x 32 x 64 |
 | `NWC_CL_LOG=N` | says which reader keeps each map of N or more values row-major |
 | `NWC_STAT_EPI` | `0`: the group norm's statistics of a map a conv's epilogue computes (a residual sum) are kernels of their own; default: added up there |
+| `NWC_GN_SRC` | `0`: a residual sum only a group norm reads is evaluated by its mean, its variance and its map each; default: stored by its conv's epilogue (inference graphs) |
+| `NWC_QST_REG` | `0`: an fp8 or bf16 writer of a row-major source goes through a tile's shared memory; default: its values in registers (e4m3: not a concat's; `1`: that too) |
 | `NWC_PACK_SPLIT` | `0`: a conv's sums are zeroed by the kernel that packs its weights, so both run at every step; default: apart in inference, the weights packed once |
 | `NWC_EPI_ALL=1`, `NWC_GNFUSE_MX=1`, `NWC_SQ=0` | every conv writes the map after it, also where it would run Winograd; a group norm's statistics are added up in 8-bit convs too; an 8-bit input is stored once, not rounded by each conv that reads it. What `nt_store16(NT_S16_MX)` sets for a program (Studio); training nets measured slower with them |
 | `NWC_GNFUSE_W8` | `0`: a conv with e4m3 weights and a 16-bit input leaves the group norm's statistics to kernels of their own |
@@ -374,7 +376,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_CHRED_ND=1` | sums to outputs along several axes ([batch][channels]) of a row-major operand by a block all the outputs too, as before (`0`: never; default: a block an output there, each reading its own run) |
 | `NWC_QST_RUNS=0` | GPU: a joined (concat) map's block-code writer branches at every channel, as before (default: once a run of blocks, where the pieces are whole blocks; the same bytes) |
 | `NWC_GEMM_PIPE=0`, `NWC_GEMM_ORD=0`, `NWC_NO_BFOLD=1`, `NWC_TINY_GEMM=1` | GPU GEMM: no software pipeline, A along k / B along n, no batch folding, tiny matmuls and 1x1 convs' weight gradients to one channel as GEMMs (`0`: those weight gradients to any few channels as sums) |
-| `NWC_NO_MAP_UNROLL=1`, `NWC_NO_TMAP=1`, `NWC_TMAP_MIX=0`, `NWC_QST_WIDE=0`, `NWC_QST_LAZY=0`, `NWC_QST_PACK=0`, `NWC_QST_MINB=n`, `NWC_NO_WARPRED=1`, `NWC_NO_COLRED=1`, `NWC_MAP_I64=1` | GPU maps: no 4-a-thread unroll, tiled transpose, tiled transpose of a map whose operands are in mixed layouts, a bf16 writer of 4-channel blocks 8 blocks a tile, its selects as branches, its 8-byte stores, its blocks an SM asked (default 4), warp / column reductions, 32-bit indices |
+| `NWC_NO_MAP_UNROLL=1`, `NWC_NO_TMAP=1`, `NWC_TMAP_MIX=0`, `NWC_QST_WIDE=0`, `NWC_QST_LAZY=0`, `NWC_QST_PACK=0`, `NWC_QST_MINB=n`, `NWC_NO_WARPRED=1`, `NWC_NO_COLRED=1`, `NWC_MAP_I64=1` | GPU maps: no 4-a-thread unroll, tiled transpose, tiled transpose of a map whose operands are in mixed layouts, a bf16 writer of 4-channel blocks 8 blocks a tile, its selects as branches, any writer's codes one a store (default 4 or 2), its blocks an SM asked (default 4), warp / column reductions, 32-bit indices |
 | `NWC_OUT_WHOLE=1` | GPU: outputs over 64 MB download in one copy in the step, not in pieces after it |
 | `NWC_NO_SPARSE=1` | GPU: block-masked convs (`nt_sparse_begin`) computed in full, no tiles skipped |
 | `NWC_NO_CL=1` | GPU: row-major buffers instead of channels-last |

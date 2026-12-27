@@ -1171,6 +1171,42 @@ static int test_qst_runs(void)
 }
 NWC_TEST_F(qst_runs, NWC_T_PLAIN);   /* (it sets NWC_ACT / NWC_GEMM itself) */
 
+/* a writer's values in registers (emit.c qst_reg) or through a tile's shared memory, its codes stored in words or one each
+   (NWC_QST_PACK): the same bytes, bf16 blocks of 8, 16 and 32 channels and e4m3 of 32, one tensor or a concat */
+static int test_qst_reg(void)
+{
+    if (!have_gpu()) return NWC_SKIP;
+    enum { D = 24, V = D * D * D };
+    static const int pc[5][2] = {{8}, {16}, {32}, {32, 32}, {48, 48}};
+    float *x = malloc(sizeof(float) * 8 * V), *o[3];
+    for (int i = 0; i < 3; i++) o[i] = malloc(sizeof(float) * 32 * V);
+    for (int i = 0; i < 8 * V; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    int bad = 0;
+    setenv("NWC_GEMM", "bf16", 1);
+    for (int m = 0; m < 10; m++) {
+        setenv("NWC_ACT", m & 1 ? "fp8" : "bf16", 1);
+        const int *c = pc[m / 2];
+        for (int r = 0; r < 3; r++) {
+            setenv("NWC_QST_REG", r == 2 ? "1" : "0", 1), setenv("NWC_QST_PACK", r ? "1" : "0", 1);
+            nwc_jit_reset(), runs_net(D, c, c[1] ? 2 : 1, x, o[r]);
+        }
+        int nd[3] = {0}, nz = 0;
+        for (int i = 0; i < 32 * V; i++) {
+            for (int r = 1; r < 3; r++) nd[r] += memcmp(&o[0][i], &o[r][i], 4) != 0;
+            nz += o[0][i] != 0;
+        }
+        const int f = nd[1] || nd[2] || nz < 16 * V;
+        printf("  %s %d + %d: of %d values %d differ with the codes in words, %d from registers%s\n", m & 1 ? "fp8" : "bf16", c[0], c[1], 32 * V, nd[1], nd[2], f ? " FAIL" : "");
+        bad |= f;
+    }
+    unsetenv("NWC_ACT"), unsetenv("NWC_GEMM"), unsetenv("NWC_QST_REG"), unsetenv("NWC_QST_PACK");
+    nwc_jit_reset(), nwc_set_backend(BK_CPU);
+    free(x);
+    for (int i = 0; i < 3; i++) free(o[i]);
+    return bad;
+}
+NWC_TEST_F(qst_reg, NWC_T_PLAIN);   /* (it sets NWC_ACT / NWC_GEMM itself) */
+
 static int qst_absorb1(const char *act)
 {
     const int D = 32;
