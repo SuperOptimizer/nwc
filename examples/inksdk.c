@@ -17,14 +17,17 @@
                            8 bits where they do not show) or fast (docs/nets.md, "reader-v5")
        --tile N            another tile than the profile's (a multiple of 32, of 64 for dino3d and reader5; the ink_9um nets, canonical_2um,
                            hecate@2.4um, gambiarra, dino3d and reader5, which are convolutional), at the same ratio of stride to tile
-       --stride N          another stride than the profile's (those nets but the ink_9um ones, and studio: 96 is its crop, one
-                           window a pixel); fewer windows a pixel, the same blend
+       --stride N          another stride than the profile's (those nets - the ink_9um ones: from half the tile, their own, on - and studio:
+                           96 is its crop, one window a pixel); fewer windows a pixel, the same blend
        --shift N           the volume from its row N and column N on: the same surface under another window grid (how far a map
                            depends on the grid is what a longer stride's difference is judged against)
        --ask FILE          studio: the volume holds pieces side by side, rectangles with a row or column of 0 or more between them.
                            FILE is u8 [H][W]: 0 between pieces, 1 a piece's pixel, 2 a pixel that is wanted. Each piece gets
                            windows of its own, whole inside it; those whose crop holds no 2 are not run. valid.u8: what was read
        --out DIR           forward.f32 / reverse.f32 / mean.f32 / valid.u8 ([H][W])
+       --u8                with --out: forward.u8 / reverse.u8 / mean.u8 in place of all those: 1 + 254 p rounded, 0 not read
+       --jobs FILE         volumes one after another, the net loaded and built once: a line each, "FILE D H W OUT [ASK]" (-: stdin,
+                           as they come); a line each on stdout, "inksdk: done OUT .." or "inksdk: failed OUT: why"
        --ref DIR           compare with DIR's forward.f32 / reverse.f32 (the SDK's maps, tools: inksdk_ref.py)
        --tiles DIR         instead of the pipeline: the net on DIR/tiles_x.f32 ([n][depth][tile][tile], prepared) against
                            DIR/tiles_y.f32 ([n][tile][tile] probabilities)
@@ -277,11 +280,65 @@ static void compare(const char *what, const float *a, const float *b, int64_t n)
            bad ? ", NaN" : "");
 }
 
+/* the maps of one volume, as --out and --u8 say */
+static void put_maps(const char *out, int u8, int dir, int64_t H, int64_t W, const float *fwd, const float *rev, const uint8_t *valid)
+{
+    const size_t n = (size_t)(H * W);
+    float *mean = dir == INK_BOTH ? malloc(sizeof(float) * n) : nullptr;
+    for (size_t i = 0; mean && i < n; i++) mean[i] = (fwd[i] + rev[i]) / 2;
+    const float *f[3] = {dir & 1 ? fwd : nullptr, dir & 2 ? rev : nullptr, mean};
+    static const char *const nm[2][3] = {{"forward.f32", "reverse.f32", "mean.f32"}, {"forward.u8", "reverse.u8", "mean.u8"}};
+    uint8_t *q = u8 ? malloc(n) : nullptr;
+    for (int d = 0; d < 3; d++) {
+        if (!f[d]) continue;
+        if (!u8) { writef(out, nm[0][d], f[d], sizeof(float) * n); continue; }
+        for (size_t i = 0; i < n; i++) q[i] = valid[i] ? (uint8_t)nearbyintf(fminf(fmaxf(1 + 254 * f[d][i], 1), 255)) : 0;
+        writef(out, nm[1][d], q, n);
+    }
+    if (!u8) writef(out, "valid.u8", valid, n);
+    free(mean), free(q);
+}
+/* --jobs: volumes one after another with one loaded net and one built program. A line a volume, "FILE D H W OUT [ASK]"; a line of
+   answer each, on stdout: "inksdk: done OUT ..." or "inksdk: failed OUT: why", and on with the next */
+static int run_jobs(ink_model *m, const ink_profile *p, const char *list, int dir, int u8)
+{
+    FILE *f = strcmp(list, "-") ? fopen(list, "r") : stdin;
+    if (!f) return fprintf(stderr, "inksdk: cannot read %s\n", list), 1;
+    char l[4096], volf[1024], out[1024], askf[1024];
+    int bad = 0;
+    while (fgets(l, sizeof l, f)) {
+        long long D = 0, H = 0, W = 0;
+        const int k = sscanf(l, "%1023s %lld %lld %lld %1023s %1023s", volf, &D, &H, &W, out, askf);
+        if (k < 1 || volf[0] == '#') continue;
+        const double t0 = ink_now();
+        const char *why = nullptr;
+        int64_t len = 0, la = 0;
+        uint8_t *vol = nullptr, *ask = nullptr, *valid = nullptr;
+        float *fwd = nullptr, *rev = nullptr;
+        if (k < 5 || D < 1 || H < 1 || W < 1) why = "not FILE D H W OUT [ASK]", k < 5 ? (void)snprintf(out, sizeof out, "?") : (void)0;
+        else if (vol = readall(volf, &len), !vol || len != D * H * W) why = "the volume's file does not hold D H W bytes";
+        else if (k > 5 && (ask = readall(askf, &la), !ask || la != H * W || p->fam != INK_STUDIO)) why = "ASK: u8 [H][W], studio";
+        else {
+            const size_t n = (size_t)(H * W);
+            fwd = calloc(n, sizeof(float)), rev = calloc(n, sizeof(float)), valid = calloc(n, 1);
+            if (p->fam == INK_STUDIO) ink_studio_ask(ask);
+            if (ink_infer(m, vol, D, H, W, dir, fwd, rev, valid) < 0) why = "the net failed";
+            else put_maps(out, u8, dir, H, W, fwd, rev, valid);
+        }
+        const ink_stats s = ink_last_stats();
+        if (why) printf("inksdk: failed %s: %s\n", out, why), bad = 1;
+        else printf("inksdk: done %s %lld tiles in %lld steps: %.2f s, %.2f with the files\n", out, (long long)s.tiles, (long long)s.steps, s.step_s + s.host_s, ink_now() - t0);
+        fflush(stdout);
+        free(vol), free(ask), free(fwd), free(rev), free(valid);
+    }
+    if (f != stdin) fclose(f);
+    return bad;
+}
 int main(int argc, char **argv)
 {
     if (argc < 2 || ((!strcmp(argv[1], "run") || !strcmp(argv[1], "train")) && argc < 3)) {
         fprintf(stderr, "usage: inksdk list | run PROFILE [--models DIR | --ckpt PATH] (--vol F D H W | --zarr P --box z y x d h w)\n"
-                        "       [--dir f|r|b] [--batch N] [--out DIR] [--ref DIR] [--tiles DIR] [--bench N] [--float] [--tta N] [--prec mixed|16bit] [--ask FILE]\n");
+                        "       [--dir f|r|b] [--batch N] [--out DIR] [--ref DIR] [--tiles DIR] [--bench N] [--float] [--tta N] [--prec mixed|16bit] [--ask FILE] [--u8] [--jobs FILE|-]\n");
         return 2;
     }
     if (!strcmp(argv[1], "list")) {
@@ -306,15 +363,15 @@ int main(int argc, char **argv)
     for (int i = 3; i + 1 < argc; i++)
         if (!strcmp(argv[i], "--stride")) {
             pt.stride = atoi(argv[i + 1]);
-            if ((!r3d && p->fam != INK_STUDIO) || pt.stride < 1 || pt.stride > (p->fam == INK_STUDIO ? pt.tile - 32 : pt.tile))
-                return fprintf(stderr, "inksdk: --stride: 1 to the tile (studio: its crop, tile - 32), not the ink_9um nets\n"), 2;
+            if ((!r3d && p->fam != INK_STUDIO && p->fam != INK_INK9UM) || pt.stride < (p->fam == INK_INK9UM ? pt.tile / 2 : 1) || pt.stride > (p->fam == INK_STUDIO ? pt.tile - 32 : pt.tile))
+                return fprintf(stderr, "inksdk: --stride: 1 to the tile (studio: its crop, tile - 32; the ink_9um nets: from half the tile)\n"), 2;
         }
     p = &pt;
     const char *models = nullptr, *ckpt = nullptr, *volf = nullptr, *zarr = nullptr, *out = nullptr, *ref = nullptr, *tiles = nullptr;
     int64_t D = 0, H = 0, W = 0, box[6] = {0};
-    int dir = p->direction, batch = 0, bench = 0, steps = 100, warmup = -1, tta = 1, mirror = 0, autodir = 0, offsets = 0;
+    int dir = p->direction, batch = 0, bench = 0, steps = 100, warmup = -1, tta = 1, mirror = 0, autodir = 0, offsets = 0, u8 = 0;
     int64_t crop = 0, cstride = 0, shift = 0;
-    const char *labf = nullptr, *over = nullptr, *maskf = nullptr, *save = nullptr, *prec = nullptr, *askf = nullptr;
+    const char *labf = nullptr, *over = nullptr, *maskf = nullptr, *save = nullptr, *prec = nullptr, *askf = nullptr, *jobs = nullptr;
     double lr = 0;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--models") && i + 1 < argc) models = argv[++i];
@@ -341,6 +398,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--tta") && i + 1 < argc) tta = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--crop") && i + 1 < argc) crop = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--ask") && i + 1 < argc) askf = argv[++i];
+        else if (!strcmp(argv[i], "--u8")) u8 = 1;
+        else if (!strcmp(argv[i], "--jobs") && i + 1 < argc) jobs = argv[++i];
         else if (!strcmp(argv[i], "--cstride") && i + 1 < argc) cstride = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--cfill") && i + 1 < argc) mirror = argv[++i][0] == 'm';
         else if (!strcmp(argv[i], "--labels") && i + 1 < argc) labf = argv[++i];
@@ -396,6 +455,14 @@ int main(int argc, char **argv)
         return 0;
     }
 
+    if (jobs) {
+        if (strcmp(argv[1], "run") || tta != 1 || crop || autodir || offsets || shift || bench) return fprintf(stderr, "inksdk: --jobs: run, with --dir f, r or b, --u8 and --float alone\n"), 2;
+        setvbuf(stdout, nullptr, _IOLBF, 1 << 16);
+        printf("inksdk: ready\n"), fflush(stdout);
+        const int r = run_jobs(m, p, jobs, dir, u8);
+        ink_model_free(m);
+        return r;
+    }
     uint8_t *vol = nullptr;
     if (volf) {
         int64_t len = 0;
@@ -511,16 +578,9 @@ int main(int argc, char **argv)
     qsort(bt, (size_t)bench, sizeof *bt, cmp_dbl);
     if (bench) printf("inksdk: bench %s: fastest of %d %.3f s (%.1f tiles/s), median %.3f s\n", p->id, bench, best, (double)s.tiles / best, (bt[(bench - 1) / 2] + bt[bench / 2]) / 2);
     free(bt);
-    float *mean = malloc(sizeof(float) * (size_t)(H * W));
-    for (int64_t i = 0; i < H * W; i++) mean[i] = (fwd[i] + rev[i]) / 2;
-    if (out) {
-        if (dir & 1) writef(out, "forward.f32", fwd, sizeof(float) * (size_t)(H * W));
-        if (dir & 2) writef(out, "reverse.f32", rev, sizeof(float) * (size_t)(H * W));
-        if (dir == INK_BOTH) writef(out, "mean.f32", mean, sizeof(float) * (size_t)(H * W));
-        writef(out, "valid.u8", valid, (size_t)(H * W));
-        for (int d = 0; d < 2; d++)
-            if (off[d] && dir & 1 << d) writef(out, d ? "reverse_offset.f32" : "forward_offset.f32", off[d], sizeof(float) * (size_t)(H * W));
-    }
+    if (out) put_maps(out, u8, dir, H, W, fwd, rev, valid);
+    for (int d = 0; d < 2 && out && !u8; d++)
+        if (off[d] && dir & 1 << d) writef(out, d ? "reverse_offset.f32" : "forward_offset.f32", off[d], sizeof(float) * (size_t)(H * W));
     if (ref)
         for (int d = 1; d <= 2; d++) {
             if (!(dir & d)) continue;

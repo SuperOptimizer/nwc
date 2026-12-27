@@ -422,7 +422,8 @@ static void blend_tile(void *v, int64_t i, const float *prob)
 static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid)
 {
     const cfg9 *c = m->cfg;
-    const int T = c->tile, ND = c->depth, st = (int)lround(T * 0.5) > 1 ? (int)lround(T * 0.5) : 1;
+    const int T = c->tile, ND = c->depth, half = (int)lround(T * 0.5) > 1 ? (int)lround(T * 0.5) : 1;
+    const int st = m->p->tile == T && m->p->stride > half ? m->p->stride : half;   /* (inksdk --stride: wider than the author's half a tile) */
     if (D < ND) { fprintf(stderr, "ink: %s needs %d layers, the volume has %lld\n", m->p->id, ND, (long long)D); return -1; }
     int64_t *py = malloc(sizeof(int64_t) * (size_t)(H / st + 3)), *px = malloc(sizeof(int64_t) * (size_t)(W / st + 3));
     const int ny = positions(H, T, st, py), nx = positions(W, T, st, px);
