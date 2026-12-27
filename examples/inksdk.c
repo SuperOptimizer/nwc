@@ -221,7 +221,7 @@ static void *crop_blend(void *v)
 /* The map when every crop of C x C px is inferred alone: the tile holds the crop in its middle and zeros or the crop's own
    mirror image around it, so no value from outside the crop reaches the net or its normalisation. Returns the crops run. */
 static int64_t infer_crops(ink_model *m, const ink_profile *p, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, int64_t C,
-                           int64_t S, int mirror, float *out)
+                           int64_t S, int mirror, float *out, uint8_t *valid)
 {
     const int64_t T = p->tile, tv = (int64_t)p->depth * T * T, P = H * W, B = ink_model_batch(m);
     crop_run r = {.m = m, .vol = vol, .D = D, .H = H, .W = W, .C = C, .S = S, .T = T, .B = B, .tv = tv, .dir = dir, .mirror = mirror, .out = out,
@@ -249,7 +249,7 @@ static int64_t infer_crops(ink_model *m, const ink_profile *p, const uint8_t *vo
         if (!k) break;
     }
     pthread_join(rt, nullptr), pthread_join(bt, nullptr);
-    for (int64_t i = 0; i < P; i++) out[i] = r.w[i] > 0 ? out[i] / r.w[i] : 0;
+    for (int64_t i = 0; i < P; i++) out[i] = r.w[i] > 0 ? out[i] / r.w[i] : 0, valid[i] |= r.w[i] > 0;
     if (nst > 1) printf("inksdk: after the first step: %.2f ms a crop (net %.2f), %lld steps\n", (ink_now() - t1) * 1e3 / (double)(n - n1), tnet * 1e3 / (double)(n - n1), (long long)nst);
     for (int i = 0; i < CROP_SLOTS; i++) free(r.s[i].x), free(r.s[i].y), free(r.s[i].cy), free(r.s[i].cx);
     free(r.w);
@@ -300,7 +300,8 @@ static void put_maps(const char *out, int u8, int dir, int64_t H, int64_t W, con
 }
 /* --jobs: volumes one after another with one loaded net and one built program. A line a volume, "FILE D H W OUT [ASK]"; a line of
    answer each, on stdout: "inksdk: done OUT ..." or "inksdk: failed OUT: why", and on with the next */
-static int run_jobs(ink_model *m, const ink_profile *p, const char *list, int dir, int u8)
+typedef struct { int64_t C, S; int mirror; } crop_opt;   /* --crop, --cstride, --cfill; C 0: whole */
+static int run_jobs(ink_model *m, const ink_profile *p, const char *list, int dir, int u8, crop_opt cr)
 {
     FILE *f = strcmp(list, "-") ? fopen(list, "r") : stdin;
     if (!f) return fprintf(stderr, "inksdk: cannot read %s\n", list), 1;
@@ -312,21 +313,24 @@ static int run_jobs(ink_model *m, const ink_profile *p, const char *list, int di
         if (k < 1 || volf[0] == '#') continue;
         const double t0 = ink_now();
         const char *why = nullptr;
-        int64_t len = 0, la = 0;
+        int64_t len = 0, la = 0, nc = 0;
         uint8_t *vol = nullptr, *ask = nullptr, *valid = nullptr;
         float *fwd = nullptr, *rev = nullptr;
         if (k < 5 || D < 1 || H < 1 || W < 1) why = "not FILE D H W OUT [ASK]", k < 5 ? (void)snprintf(out, sizeof out, "?") : (void)0;
         else if (vol = readall(volf, &len), !vol || len != D * H * W) why = "the volume's file does not hold D H W bytes";
-        else if (k > 5 && (ask = readall(askf, &la), !ask || la != H * W || p->fam != INK_STUDIO)) why = "ASK: u8 [H][W], studio";
+        else if (k > 5 && (ask = readall(askf, &la), !ask || la != H * W || p->fam != INK_STUDIO || cr.C)) why = "ASK: u8 [H][W], studio, without --crop";
         else {
             const size_t n = (size_t)(H * W);
             fwd = calloc(n, sizeof(float)), rev = calloc(n, sizeof(float)), valid = calloc(n, 1);
             if (p->fam == INK_STUDIO) ink_studio_ask(ask);
-            if (ink_infer(m, vol, D, H, W, dir, fwd, rev, valid) < 0) why = "the net failed";
+            for (int d = 1; d <= 2 && cr.C; d++)
+                if (dir & d) nc += infer_crops(m, p, vol, D, H, W, d, cr.C, cr.S, cr.mirror, d == 1 ? fwd : rev, valid);
+            if (!cr.C && ink_infer(m, vol, D, H, W, dir, fwd, rev, valid) < 0) why = "the net failed";
             else put_maps(out, u8, dir, H, W, fwd, rev, valid);
         }
         const ink_stats s = ink_last_stats();
         if (why) printf("inksdk: failed %s: %s\n", out, why), bad = 1;
+        else if (cr.C) printf("inksdk: done %s %lld crops: %.2f with the files\n", out, (long long)nc, ink_now() - t0);
         else printf("inksdk: done %s %lld tiles in %lld steps: %.2f s, %.2f with the files\n", out, (long long)s.tiles, (long long)s.steps, s.step_s + s.host_s, ink_now() - t0);
         fflush(stdout);
         free(vol), free(ask), free(fwd), free(rev), free(valid);
@@ -412,6 +416,8 @@ int main(int argc, char **argv)
     }
     if (prec && ((p->fam != INK_STUDIO && p->fam != INK_READER5) || (strcmp(prec, "mixed") && strcmp(prec, "16bit") && (p->fam != INK_READER5 || strcmp(prec, "fast")))))
         return fprintf(stderr, "inksdk: --prec: mixed or 16bit, the studio profiles and reader5 only (reader5: fast too)\n"), 2;
+    if (crop < 0 || crop > p->tile) return fprintf(stderr, "inksdk: --crop %lld: 1 to the tile (%d)\n", (long long)crop, p->tile), 2;
+    if (crop && cstride <= 0) cstride = crop > 1 ? crop / 2 : 1;
     if ((autodir || offsets) && p->fam != INK_READER5) return fprintf(stderr, "inksdk: --dir auto, --offsets: reader5 only\n"), 2;
     /* (canonical_2um and gambiarra read forward only: their library pipelines fill the reversed map with zeros, which scored as AUC .500) */
     if ((p->fam == INK_CANONICAL || p->fam == INK_GAMBIARRA) && !strcmp(argv[1], "run") && dir & INK_REVERSE) {
@@ -456,10 +462,10 @@ int main(int argc, char **argv)
     }
 
     if (jobs) {
-        if (strcmp(argv[1], "run") || tta != 1 || crop || autodir || offsets || shift || bench) return fprintf(stderr, "inksdk: --jobs: run, with --dir f, r or b, --u8 and --float alone\n"), 2;
+        if (strcmp(argv[1], "run") || tta != 1 || autodir || offsets || shift || bench) return fprintf(stderr, "inksdk: --jobs: run, with --dir f, r or b, --u8, --float and --crop alone\n"), 2;
         setvbuf(stdout, nullptr, _IOLBF, 1 << 16);
         printf("inksdk: ready\n"), fflush(stdout);
-        const int r = run_jobs(m, p, jobs, dir, u8);
+        const int r = run_jobs(m, p, jobs, dir, u8, (crop_opt){crop, cstride, mirror});
         ink_model_free(m);
         return r;
     }
@@ -529,16 +535,13 @@ int main(int argc, char **argv)
     float *fwd = calloc((size_t)(H * W), sizeof(float)), *rev = calloc((size_t)(H * W), sizeof(float));
     uint8_t *valid = calloc((size_t)(H * W), 1);
     if (crop) {
-        if (crop > p->tile) { fprintf(stderr, "inksdk: --crop %lld over the tile (%d)\n", (long long)crop, p->tile); return 2; }
-        if (cstride <= 0) cstride = crop / 2;
         const double tc = ink_now();
         int64_t n = 0;
         for (int d = 1; d <= 2; d++)
-            if (dir & d) n += infer_crops(m, p, vol, D, H, W, d, crop, cstride, mirror, d == 1 ? fwd : rev);
+            if (dir & d) n += infer_crops(m, p, vol, D, H, W, d, crop, cstride, mirror, d == 1 ? fwd : rev, valid);
         printf("inksdk: %lld crops of %lld px, every %lld, fill %s: %.2f s\n", (long long)n, (long long)crop, (long long)cstride,
                mirror ? "mirror" : "0", ink_now() - tc);
-        if (out && dir & 1) writef(out, "forward.f32", fwd, sizeof(float) * (size_t)(H * W));
-        if (out && dir & 2) writef(out, "reverse.f32", rev, sizeof(float) * (size_t)(H * W));
+        if (out) put_maps(out, u8, dir, H, W, fwd, rev, valid);
         ink_model_free(m);
         return n > 0 ? 0 : 1;
     }

@@ -344,7 +344,8 @@ For training labels, where much matters more than every weak stroke, 256 is a fa
 each a rectangle with a row or column of 0 around it, are read with `--ask FILE` (u8 [H][W]: 0 between pieces, 1 a piece's pixel, 2 a
 pixel that is wanted): each piece gets windows of its own, whole inside it, and those whose crop holds no wanted pixel are not run.
 `--u8` writes the maps as bytes (1 + 254 p, 0 not read) in place of the .f32 files; `--jobs FILE` (`-`: stdin) reads volumes one after
-another, a line each, with the net loaded and built once, for every net of `inksdk run`.
+another, a line each, with the net loaded and built once, for every net of `inksdk run`, with `--crop`, `--cstride` and
+`--batch` too.
 24 pieces of 768 x 768 px of Paris 3, RTX 5080 Laptop, untuned: 2,874 windows of 128 in 46.1 s, 382 of 256 in 26.4 s; correlation
 .955, mean difference .032, 11.7 and 10.6 % of the pixels over .5, 3.3 % on the other side of .5.
 
