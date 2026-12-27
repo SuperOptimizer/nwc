@@ -21,6 +21,9 @@
                            window a pixel); fewer windows a pixel, the same blend
        --shift N           the volume from its row N and column N on: the same surface under another window grid (how far a map
                            depends on the grid is what a longer stride's difference is judged against)
+       --ask FILE          studio: the volume holds pieces side by side, rectangles with a row or column of 0 or more between them.
+                           FILE is u8 [H][W]: 0 between pieces, 1 a piece's pixel, 2 a pixel that is wanted. Each piece gets
+                           windows of its own, whole inside it; those whose crop holds no 2 are not run. valid.u8: what was read
        --out DIR           forward.f32 / reverse.f32 / mean.f32 / valid.u8 ([H][W])
        --ref DIR           compare with DIR's forward.f32 / reverse.f32 (the SDK's maps, tools: inksdk_ref.py)
        --tiles DIR         instead of the pipeline: the net on DIR/tiles_x.f32 ([n][depth][tile][tile], prepared) against
@@ -278,7 +281,7 @@ int main(int argc, char **argv)
 {
     if (argc < 2 || ((!strcmp(argv[1], "run") || !strcmp(argv[1], "train")) && argc < 3)) {
         fprintf(stderr, "usage: inksdk list | run PROFILE [--models DIR | --ckpt PATH] (--vol F D H W | --zarr P --box z y x d h w)\n"
-                        "       [--dir f|r|b] [--batch N] [--out DIR] [--ref DIR] [--tiles DIR] [--bench N] [--float] [--tta N] [--prec mixed|16bit]\n");
+                        "       [--dir f|r|b] [--batch N] [--out DIR] [--ref DIR] [--tiles DIR] [--bench N] [--float] [--tta N] [--prec mixed|16bit] [--ask FILE]\n");
         return 2;
     }
     if (!strcmp(argv[1], "list")) {
@@ -311,7 +314,7 @@ int main(int argc, char **argv)
     int64_t D = 0, H = 0, W = 0, box[6] = {0};
     int dir = p->direction, batch = 0, bench = 0, steps = 100, warmup = -1, tta = 1, mirror = 0, autodir = 0, offsets = 0;
     int64_t crop = 0, cstride = 0, shift = 0;
-    const char *labf = nullptr, *over = nullptr, *maskf = nullptr, *save = nullptr, *prec = nullptr;
+    const char *labf = nullptr, *over = nullptr, *maskf = nullptr, *save = nullptr, *prec = nullptr, *askf = nullptr;
     double lr = 0;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--models") && i + 1 < argc) models = argv[++i];
@@ -337,6 +340,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--float")) ink_set_float_maps(1);
         else if (!strcmp(argv[i], "--tta") && i + 1 < argc) tta = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--crop") && i + 1 < argc) crop = atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--ask") && i + 1 < argc) askf = argv[++i];
         else if (!strcmp(argv[i], "--cstride") && i + 1 < argc) cstride = atoll(argv[++i]);
         else if (!strcmp(argv[i], "--cfill") && i + 1 < argc) mirror = argv[++i][0] == 'm';
         else if (!strcmp(argv[i], "--labels") && i + 1 < argc) labf = argv[++i];
@@ -470,6 +474,13 @@ int main(int argc, char **argv)
         if (out && dir & 2) writef(out, "reverse.f32", rev, sizeof(float) * (size_t)(H * W));
         ink_model_free(m);
         return n > 0 ? 0 : 1;
+    }
+    uint8_t *askv = nullptr;
+    if (askf) {
+        int64_t len = 0;
+        askv = readall(askf, &len);
+        if (!askv || len != H * W || p->fam != INK_STUDIO || tta != 1) { fprintf(stderr, "inksdk: --ask: u8 [%lld][%lld], studio, without --tta\n", (long long)H, (long long)W); return 2; }
+        ink_studio_ask(askv);
     }
     if (tta != 1 && tta != 2 && tta != 4 && tta != 8) { fprintf(stderr, "inksdk: --tta 1, 2, 4 or 8\n"); return 2; }
     if (autodir) {

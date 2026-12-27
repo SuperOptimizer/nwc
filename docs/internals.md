@@ -726,6 +726,11 @@ The mx4 training of the small-channel GroupNorm U-Nets (papyrus, ufsm_tiny, ift3
   a trip (latency bound: a nibble load in flight a thread); siblings over the same domain one kernel (`lower.c` `redfuse`,
   `kern xo / xr` on a reduction; `NWC_NO_REDFUSE=1`). A 1x1 weight gradient to at most 256 weights is such a reduction, not a
   GEMV-shaped GEMM (`lower.c` `wg_tiny`).
+- Not where an output's values lie in one run, as a norm's over [batch][groups] of a row-major operand: a block all of them reads
+  a few bytes a sector, so there a block an output. A concat's parts are read under clamps, which `chred_lin` cannot follow, so the
+  group norm after a U-Net's skip still took the block over all: `chred_run` looks at the index itself. Studio at 4 windows of 256 px
+  on the RTX 5080 Laptop: its two largest such sums 46.5 and 41.8 -> 1.9 and 1.8 ms, a step 409 -> 269 ms. It shows only at 256 outputs or
+  fewer (Studio's 32 groups: 8 windows a step or fewer); no kernel of our other nets changed.
 - bf16 weight gradient: the staged operand in fast math (`conv_cu.c` `value_fast`, it is rounded to bf16 anyway;
   `NWC_WG_FAST=0`), voxel chunks rounded to whole waves of blocks.
 - Stored-format writers on a channels-last operand: a thread one channel, the per-channel terms out of the tile loop

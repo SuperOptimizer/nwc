@@ -340,6 +340,12 @@ afterwards), so 95 % of all was more than any grid gives, but the large windows 
 does. With 256 all letters of the sheet are there and what is missing are weak spots between them, one of them long enough for a
 stroke; with 384 the windows' borders cut strokes. 256 will do to find where writing is, not for a page to be read.
 
+For training labels, where much matters more than every weak stroke, 256 is a fair choice. Many pieces of papyrus in one volume,
+each a rectangle with a row or column of 0 around it, are read with `--ask FILE` (u8 [H][W]: 0 between pieces, 1 a piece's pixel, 2 a
+pixel that is wanted): each piece gets windows of its own, whole inside it, and those whose crop holds no wanted pixel are not run.
+24 pieces of 768 x 768 px of Paris 3, RTX 5080 Laptop, untuned: 2,874 windows of 128 in 46.1 s, 382 of 256 in 26.4 s; correlation
+.955, mean difference .032, 11.7 and 10.6 % of the pixels over .5, 3.3 % on the other side of .5.
+
 4 bits (e2m1) in the inner layers did not pass either, by a rule set beforehand, and are no setting of their own. Maps and weights of
 the residual blocks (`enc`, `dec`) in 4 bits, given with `NWC_PREC_SET`; the laptop, three rounds in turn:
 

@@ -2254,6 +2254,28 @@ static int64_t chred_lin(const kern *k, int ix, int *inv)
     *inv = S == 0;
     return S;
 }
+/* an output's values in one run but for clamps: a concat's parts, each read at min(i, its last) or max(i - its first, 0), and nothing of
+   it where the element is the other's (chred_lin takes no such index). Looked at in the middle and at the ends of the reduction */
+static int chred_run(const kern *k, int ix)
+{
+    const int64_t T = prod(k->shape, 0, k->rank), NS = prod(k->red, 0, k->nred), R = k->red[k->nred - 1];
+    if (R < 4) return 0;
+    const int64_t ss[] = {0, R / 2, NS / 4 / R * R, NS / 2 / R * R + R / 2, NS / 4 * 3 / R * R + 1, NS - 2};
+    int one = 0;
+    for (int e = 0; e < 3; e++) {
+        int64_t v[2 * NT_MAXDIM + 4] = {0}, o = e == 2 ? T - 1 : e ? T / 2 : 0;
+        for (int d = k->rank - 1; d >= 0; d--) v[d] = o % k->shape[d], o /= k->shape[d];
+        for (size_t j = 0; j < sizeof ss / sizeof *ss; j++) {
+            chred_vars(k, ss[j], v);
+            const int64_t i0 = nwc_ieval(&k->p, ix, v);
+            chred_vars(k, ss[j] + 1, v);
+            const int64_t d = nwc_ieval(&k->p, ix, v) - i0;
+            if (d != 0 && d != 1) return 0;
+            one |= d == 1;
+        }
+    }
+    return one;
+}
 int nwc_cu_chred(const jprog *p, const kern *k)
 {
     static int off = -1;
@@ -2279,7 +2301,17 @@ int nwc_cu_chred(const jprog *p, const kern *k)
         const int64_t j0 = nwc_ieval(&k->p, k->p.x[l].b, w);
         for (int d = 0; d < k->rank; d++)
             if (k->shape[d] > 1) w[d] = 1, own &= nwc_ieval(&k->p, k->p.x[l].b, w) != j0, w[d] = 0;
-        return nd == 1 || !own || chred_lin(k, k->p.x[l].b, &inv) != 1;
+        if (nd == 1 || (own && chred_lin(k, k->p.x[l].b, &inv) == 1)) return nd == 1;
+        /* (a concat's sums, a group norm's after a U-Net's skip: Studio at 4 windows of 256 px, [4][32] sums of 3 M values each, 41.8 and
+           46.5 ms a block all of them, of 410 a step. Its index may stand still at the first output: looked at from the last one too) */
+        int own1 = 1;
+        int64_t z[2 * NT_MAXDIM + 4] = {0};
+        for (int d = 0; d < k->rank; d++) z[d] = k->shape[d] - 1;
+        for (int r = 0; r < k->nred; r++) z[k->rank + r] = k->red[r] - 1;
+        const int64_t j1 = nwc_ieval(&k->p, k->p.x[l].b, z);
+        for (int d = 0; d < k->rank; d++)
+            if (k->shape[d] > 1) z[d]--, own1 &= nwc_ieval(&k->p, k->p.x[l].b, z) != j1, z[d]++;
+        return !((own || own1) && chred_run(k, k->p.x[l].b));
     }
     if (l < 0 || n1 != 1) return 0;
     int64_t v[2 * NT_MAXDIM + 4] = {0};

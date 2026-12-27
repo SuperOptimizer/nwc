@@ -69,6 +69,10 @@ int64_t ink_infer(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t
 void ink_set_sums(float *num, float *den);
 int ink_has_sums(const ink_profile *);
 
+/* studio: the volume of the next ink_infer calls holds pieces side by side; u8 [H][W], 0 between them, 1 a piece's pixel, 2 one that
+   is wanted (each piece its own windows, whole inside it, those that reach no 2 not run); null: one surface again */
+void ink_studio_ask(const uint8_t *ask);
+
 /* reader5: beside the maps, ink_infer's focus offsets: how far, in layers of the order read, the sheet lies past the middle layer;
    fwd / rev [H][W], either may be null (both null: off) */
 void ink_set_offsets(float *fwd, float *rev);

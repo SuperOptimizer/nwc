@@ -133,15 +133,15 @@ static int64_t reflect(int64_t l, int64_t L)   /* numpy's reflect padding of an 
 typedef struct {
     const uint8_t *vol;
     int64_t H, W, z0;
-    int d, hann, nx, T, K;
-    const int64_t *ys, *xs, *todo;
+    int d, hann, T, K;
+    const int64_t (*at)[2];   /* a window's crop (its central K x K) begins at row, column */
     const float *kw;
     float *res, *wt;
 } job;
 static void prep_tile(void *v, int64_t i, float *xi)
 {
     const job *j = v;
-    const int64_t H = j->H, W = j->W, y0 = j->ys[j->todo[i] / j->nx] - OFF, x0 = j->xs[j->todo[i] % j->nx] - OFF;
+    const int64_t H = j->H, W = j->W, y0 = j->at[i][0] - OFF, x0 = j->at[i][1] - OFF;
     const int T = j->T;
     int64_t *const ry = malloc(sizeof *ry * (size_t)(2 * T)), *const rx = ry + T;
     for (int pass = 0; pass < 2; pass++) {   /* the window's rows / columns in the image, reflected in the crop */
@@ -162,7 +162,7 @@ static void prep_tile(void *v, int64_t i, float *xi)
 static void blend_tile(void *v, int64_t i, const float *prob)
 {
     const job *j = v;
-    const int64_t y0 = j->ys[j->todo[i] / j->nx], x0 = j->xs[j->todo[i] % j->nx];
+    const int64_t y0 = j->at[i][0], x0 = j->at[i][1];
     const int T = j->T, K = j->K;
     for (int y = 0; y < K && y0 + y < j->H; y++)
         for (int x = 0; x < K && x0 + x < j->W; x++) {
@@ -172,6 +172,66 @@ static void blend_tile(void *v, int64_t i, const float *prob)
             else j->res[o] = q;
         }
 }
+/* ink_studio_ask: pieces laid side by side in one volume (nothing need lie between them but one row or column of 0), and which of
+   their pixels are wanted: u8 [H][W], 0 between pieces, 1 a piece's pixel, 2 one that is wanted. A piece is a rectangle; each has
+   its own windows, all whole inside it, and those whose central crop holds no wanted pixel are not run. */
+static const uint8_t *ask_map;
+void ink_studio_ask(const uint8_t *ask) { ask_map = ask; }
+/* where the crops of a side of n pixels begin: at 128 the author's step and one flush with the end; larger windows as few as lie at
+   most st apart, spread evenly (their overlaps so are as wide as they can be). The count; none where the side is shorter than a window */
+static int ask_places(int64_t n, int T, int st, int64_t *at)
+{
+    int c = 0;
+    if (n < T) return 0;
+    if (T == 128) {
+        for (int64_t v = 0; v < n - T; v += st) at[c++] = v;
+        at[c++] = n - T;
+        return c;
+    }
+    const int64_t k = (n - T + st - 1) / st;
+    for (int64_t i = 0; i <= k; i++) at[c++] = k ? ((n - T) * i + k / 2) / k : 0;
+    return c;
+}
+static int64_t ask_windows(const uint8_t *ask, int64_t H, int64_t W, int T, int st, int64_t (**out)[2])
+{
+    int64_t (*at)[2] = nullptr, n = 0, cap = 0, small = 0, *ys = malloc(sizeof *ys * (size_t)(H / st + W / st + 6)), *xs = ys + H / st + 3;
+    const int K = T - 2 * OFF;
+    for (int64_t y = 0; y < H; y++)
+        for (int64_t x = 0; x < W; x++) {
+            if (!ask[y * W + x]) continue;
+            const uint8_t *z = memchr(ask + y * W + x, 0, (size_t)(W - x));
+            const int64_t w = z ? z - (ask + y * W + x) : W - x;
+            if (y && ask[(y - 1) * W + x]) { x += w; continue; }   /* (a row of a piece begun above) */
+            int64_t h = 1;
+            while (y + h < H && ask[(y + h) * W + x]) h++;
+            for (int64_t r = y - 1; r <= y + h; r++) {   /* (a rectangle, and alone) */
+                if (r < 0 || r >= H) continue;
+                const uint8_t *q = ask + r * W;
+                const int in = r >= y && r < y + h, edge = (x && q[x - 1]) || (x + w < W && q[x + w]);
+                if (in ? edge || memchr(q + x, 0, (size_t)w) != nullptr : memchr(q + x, 1, (size_t)w) || memchr(q + x, 2, (size_t)w)) {
+                    fprintf(stderr, "ink: studio: the piece at row %lld, column %lld (%lld x %lld) is no rectangle with 0 around it (row %lld)\n", (long long)y, (long long)x, (long long)h, (long long)w, (long long)r);
+                    free(ys), free(at);
+                    return -1;
+                }
+            }
+            const int cy = ask_places(h, T, st, ys), cx = ask_places(w, T, st, xs);
+            small += !cy || !cx;
+            for (int i = 0; i < cy; i++)
+                for (int j = 0; j < cx; j++) {
+                    const int64_t y0 = y + ys[i] + OFF, x0 = x + xs[j] + OFF;
+                    int any = 0;
+                    for (int r = 0; r < K && !any; r++) any = memchr(ask + (y0 + r) * W + x0, 2, (size_t)K) != nullptr;
+                    if (!any) continue;
+                    if (n == cap) at = realloc(at, sizeof *at * (size_t)(cap = cap ? 2 * cap : 1024));
+                    at[n][0] = y0, at[n++][1] = x0;
+                }
+            x += w;
+        }
+    if (small) fprintf(stderr, "ink: studio: %lld piece(s) smaller than a window (%d) not read\n", (long long)small, T);
+    free(ys);
+    *out = at;
+    return n;
+}
 static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int64_t W, int dir, float *fwd, float *rev, uint8_t *valid)
 {
     if (D < PL) { fprintf(stderr, "ink: studio needs %d layers\n", PL); return -1; }
@@ -180,11 +240,13 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
     uint8_t *ok = calloc((size_t)(H * W), 1);
     for (int64_t z = z0; z < z0 + PL; z++)
         for (int64_t i = 0; i < H * W; i++) ok[i] |= vol[z * H * W + i] != 0;
+    const int hann = st != K;
+    int64_t (*at)[2] = nullptr, nt_ = 0;
+    if (ask_map && (nt_ = ask_windows(ask_map, H, W, T, st, &at)) < 0) { free(ok); return -1; }
     /* window starts: range(0, n, stride) and n - crop (hann), sorted, unique */
     int64_t *ys = malloc(sizeof(int64_t) * (size_t)(H / st + 3)), *xs = malloc(sizeof(int64_t) * (size_t)(W / st + 3));
     int ny = 0, nx = 0;
-    const int hann = st != K;
-    for (int pass = 0; pass < 2; pass++) {
+    for (int pass = 0; pass < 2 && !ask_map; pass++) {
         const int64_t n = pass ? W : H, last = n - K > 0 ? n - K : 0;
         int64_t *s = pass ? xs : ys;
         int c = 0;
@@ -198,12 +260,12 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
         else ny = c;
     }
     /* the windows whose central 96 px reach a pixel of the output (ok): the others' values are used nowhere */
-    int64_t *todo = malloc(sizeof(int64_t) * (size_t)((int64_t)ny * nx)), nt_ = 0;
+    if (!ask_map) at = malloc(sizeof *at * (size_t)((int64_t)ny * nx));
     for (int64_t i = 0; i < (int64_t)ny * nx; i++) {
         const int64_t y0 = ys[i / nx], x0 = xs[i % nx];
         int any = 0;
         for (int64_t y = y0; y < y0 + K && y < H && !any; y++) any = memchr(ok + y * W + x0, 1, (size_t)(x0 + K < W ? K : W - x0)) != nullptr;
-        if (any) todo[nt_++] = i;
+        if (any) at[nt_][0] = y0, at[nt_++][1] = x0;
     }
     float *kw = malloc(sizeof(float) * (size_t)(K * K)), *k1 = malloc(sizeof(float) * (size_t)K);
     const double V = T == 128 ? K / 2. : K - st;   /* (the ramp at each end: at 128 the author's, half the crop whatever the stride) */
@@ -218,12 +280,17 @@ static int64_t infer(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, int
         float *out = d == 1 ? fwd : rev;
         if (!(dir & d) || !out) continue;
         memset(res, 0, sizeof(float) * (size_t)(H * W)), memset(wt, 0, sizeof(float) * (size_t)(H * W));
-        ink_run_piped(m, nt_, prep_tile, blend_tile, &(job){vol, H, W, z0, d, hann, nx, T, K, ys, xs, todo, kw, res, wt});
+        ink_run_piped(m, nt_, prep_tile, blend_tile, &(job){vol, H, W, z0, d, hann, T, K, at, kw, res, wt});
         for (int64_t i = 0; i < H * W; i++)
-            out[i] = !ok[i] ? 0.0f : hann ? (wt[i] > 0 ? res[i] / fmaxf(wt[i], 1e-12f) : 0.0f) : res[i];
+            out[i] = !ok[i] && !ask_map ? 0.0f : hann ? (wt[i] > 0 ? res[i] / fmaxf(wt[i], 1e-12f) : 0.0f) : res[i];
     }
     if (valid) memcpy(valid, ok, (size_t)(H * W));
-    free(todo), free(ok), free(ys), free(xs), free(res), free(wt), free(kw), free(k1);
+    if (valid && ask_map) {   /* (what the windows' crops covered) */
+        memset(valid, 0, (size_t)(H * W));
+        for (int64_t i = 0; i < nt_; i++)
+            for (int y = 0; y < K; y++) memset(valid + (at[i][0] + y) * W + at[i][1], 1, (size_t)K);
+    }
+    free(at), free(ok), free(ys), free(xs), free(res), free(wt), free(kw), free(k1);
     return nt_ * (((dir & 1) && fwd) + ((dir & 2) && rev));
 }
 

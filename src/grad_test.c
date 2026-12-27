@@ -868,6 +868,24 @@ static int test_chred_row(void)
             for (int q = 0; q < 2; q++) e[m] = fmax(e[m], fabs(y[m][0][q][t] - s[q]) / n[q]);
     }
     const int same = !memcmp(y[0][0], y[0][1], sizeof y[0][0]) && !memcmp(y[1][0], y[1][1], sizeof y[1][0]);
+    /* a concat's group sums (a group norm after a skip): each part read under a clamp (chred_run); groups of 4 channels, the parts of 16 */
+    enum { G = 8 };
+    float q[B][G];
+    const int64_t gs[] = {B, G, 2 * C / G * N};
+    nt_free_all();
+    nt_step_begin();
+    nt_out(nt_sum(nt_reshape(nt_concat(2, (nt[]){nt_input(NT_F32, 5, sh, x), nt_input(NT_F32, 5, sh, g)}, 1), 3, gs), 1u << 2, 0), q[0]);
+    nt_step_end();
+    double ec = 0;
+    for (int b = 0; b < B; b++)
+        for (int k = 0; k < G; k++) {
+            const float *w = (k < G / 2 ? x : g) + (int64_t)(b * C + k % (G / 2) * (2 * C / G)) * N;
+            double s = 0, n = 0;
+            for (int i = 0; i < 2 * C / G * N; i++) s += w[i], n += fabs(w[i]);
+            ec = fmax(ec, fabs(q[b][k] - s) / n);
+        }
+    printf("  a concat's group sums: max error %.2g\n", ec);
+    e[0] = fmax(e[0], ec);
     printf("  max error over the terms' size: a block all outputs %.2g, a block an output %.2g; again: %s\n", e[0], e[1], same ? "equal" : "differ");
     free(x), free(g);
     return !(e[0] < 1e-6 && e[1] < 1e-6 && same);
