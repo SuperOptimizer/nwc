@@ -12,8 +12,9 @@
        --offsets           reader5: with --out, also the focus offsets (forward_offset.f32 / reverse_offset.f32), in layers
        --batch N           tiles a step (default the profile's; run on a studio profile: 16, the faster)
        --prec mixed|16bit  studio's number formats on the GPU (docs/nets.md, "Studio: mixed or 16-bit"): mixed (the default of
-                           studio@softloss-20261023) runs all but the first layers and the head in 8 bits; 16bit (the default
-                           of every other checkpoint) for faint marks and final pages. reader5: 16bit, mixed (its default:
+                           studio@softloss-20261023 on an RTX 50) runs all but the first layers and the head in 8 bits; 16bit (the
+                           default of every other checkpoint, and on an RTX 30 or 40, where it is the faster) for faint marks and
+                           final pages. reader5: 16bit, mixed (its default:
                            8 bits where they do not show) or fast (docs/nets.md, "reader-v5")
        --tile N            another tile than the profile's (a multiple of 32, of 64 for dino3d and reader5; the ink_9um nets, canonical_2um,
                            hecate@2.4um, gambiarra, dino3d and reader5, which are convolutional), at the same ratio of stride to tile
@@ -430,8 +431,7 @@ int main(int argc, char **argv)
         if (!batch) batch = pt.tile <= 128 ? 16 : pt.tile <= 256 ? 4 : pt.tile <= 384 ? 2 : 1;
         /* (src/prectab.inc's studio line is keyed by the graph, which every studio checkpoint shares, and judged on one of them:
            the others, and --ckpt, run it only when asked) */
-        if (!prec) prec = !ckpt && !strcmp(p->id, "studio@softloss-20261023") ? "mixed" : "16bit";
-        printf("inksdk: studio in %s\n", !strcmp(prec, "16bit") ? "16 bits (--prec 16bit)" : "8 and 16 bits (--prec mixed)");
+        if (!prec) prec = ckpt ? "16bit" : "auto";
     }
     char cpath[1024];
     if (!ckpt && models) snprintf(cpath, sizeof cpath, "%s/%s", models, p->ckpt), ckpt = cpath;
@@ -441,7 +441,7 @@ int main(int argc, char **argv)
     if (!m) return 1;
     if (over && nt_load_safetensors(over)) { fprintf(stderr, "inksdk: cannot load %s\n", over); return 1; }
     if (p->fam == INK_READER5) printf("inksdk: reader5, --prec %s\n", ink_formats(m, prec));
-    if (p->fam == INK_STUDIO && prec) ink_formats(m, prec);
+    if (p->fam == INK_STUDIO && prec) printf("inksdk: studio in %s\n", !strcmp(ink_formats(m, prec), "16bit") ? "16 bits (--prec 16bit)" : "8 and 16 bits (--prec mixed)");
     printf("inksdk: %s (%s), %.1fM parameters, batch %d, %s in %.1f s\n", p->id, ink_family_name(p->fam), (double)ink_model_nparams(m) / 1e6,
            ink_model_batch(m), ckpt ? ckpt : "random weights", ink_now() - t0);
 

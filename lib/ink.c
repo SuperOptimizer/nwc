@@ -8,6 +8,7 @@
 #include <string.h>
 #include <time.h>
 #include "ink_int.h"
+#include "../src/jit.h"   /* nwc_gpu_has */
 
 /* ---- the SDK's profiles (src/ink_sdk/profiles/NAME.toml): checkpoint path under the models directory, scale, depth, tile,
    stride, batch, direction, family variant ---- */
@@ -318,6 +319,8 @@ static const char STUDIO_MIXED[] = "=~:enc.0.1. 8.8..; ~:enc.1. 8.8..; ~:enc.2. 
 const char *ink_formats(ink_model *m, const char *prec)
 {
     if (m->p->fam == INK_STUDIO && prec) {
+        /* (without block-scaled mma, the 30 and 40 series, 8 bits only cost time: RTX 4070 Ti Super 6.45 s mixed, 5.26 in 16 bits) */
+        if (!strcmp(prec, "auto")) prec = nwc_gpu_has(GPU_MXMMA) && !strcmp(m->p->id, "studio@softloss-20261023") ? "mixed" : "16bit";
         m->s16 = NT_S16_MX, m->prec = getenv("NWC_PREC_SET") ? nullptr : !strcmp(prec, "mixed") ? STUDIO_MIXED : "";
         return !strcmp(prec, "mixed") ? "mixed" : "16bit";
     }

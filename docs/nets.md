@@ -291,7 +291,10 @@ or memory at 448 GB/s, the larger of the two for each) sums to 28.7 ms in `mixed
 stem, the first residual block and the head, which stay 16-bit. `--prec 16bit` computes on 16-bit activations throughout
 (`NWC_PREC=auto`'s rules: their weights are 8-bit in both settings): use it for faint marks and for the final pages papyrologists
 read, where a small local difference may matter. Other checkpoints (`--ckpt`,
-jeff-0846a-sub8) run in 16 bits unless `--prec mixed` asks: the mix was judged on this one. Windows whose central 96 px hold no
+jeff-0846a-sub8) run in 16 bits unless `--prec mixed` asks: the mix was judged on this one. So does this one on an RTX 30 or 40: only
+the 50 series multiplies 8-bit blocks with their scales in hardware, and on the others the 16-bit convs, most of them Winograd's, are the
+faster (RTX 4070 Ti Super, 17 x 1280 x 1280 px, untuned: windows of 256 6.45 s in `mixed`, 5.26 in `16bit`; of 128 14.0 and 11.4 s; the
+maps .019 apart at most, .001 on the mean). Windows whose central 96 px hold no
 papyrus are skipped, and `run` takes 16 windows a step.
 
 Whole sheets on one RTX 5060 Ti (2026-12-21, mcc 4046d51, both layer orders):
