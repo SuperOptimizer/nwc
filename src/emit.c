@@ -4301,6 +4301,14 @@ static int vgrp(const xpool *p, int e, int d, int64_t *c, int64_t *g)
         return 0;
     }
 }
+/* a bf16 operand stored channels-last (a stored conv input or gradient: its index is the slot's own, lower.c sflat) read as a row-major
+   one is: 16 bytes a cp.async, 8 a load. NWC_GEMM_CLDIR=0: value by value, as until 2026-12-27 */
+int nwc_gemm_ncldir[2];   /* (tests: operands so read, and gemm_dview's) */
+static int gemm_cldir(void)
+{
+    const char *e = getenv("NWC_GEMM_CLDIR");
+    return e ? atoi(e) : 2;
+}
 /* the vector width an operand's loads take (ldop vec): its root a plain load of an f32 or bf16 buffer whose index, over 4 consecutive
    values of k (order 1) or of the row (order 0) from a multiple of 4, is 4 consecutive 16-byte-aligned elements (vgrp); else
    0. NWC_GEMM_VEC=0: none */
@@ -4311,7 +4319,8 @@ static int ld_vec(const kern *k, const ldop *o, int root, int rvi, int64_t rext)
        encoder's 13829-row GEMMs loaded A a float at a time) */
     if ((e && !strcmp(e, "0")) || o->lit || !o->cnt || o->bk % 4 || (!o->ord && rext % 4) || o->rows % 4) return 0;
     const xn *l = &k->p.x[root];
-    if (l->k != X_LOAD || (k->p.prog->slot[l->a].dt != NT_F32 && (int)k->p.prog->slot[l->a].dt != ST_BF16) || k->p.prog->slot[l->a].cl)
+    if (l->k != X_LOAD || (k->p.prog->slot[l->a].dt != NT_F32 && (int)k->p.prog->slot[l->a].dt != ST_BF16) ||
+        (k->p.prog->slot[l->a].cl && ((int)k->p.prog->slot[l->a].dt != ST_BF16 || !gemm_cldir())))
         return 0;   /* (bf16: 4 values an 8-byte load, lower.c gemm_bf16_store's operands) */
     const int w = o->ord ? 4 : 8, d = o->ord ? 3 : rvi;
     if (o->cnt % w || (o->rows * o->bk / w) % o->nthr) return 0;
@@ -4357,7 +4366,7 @@ static int64_t gemm_ct(const kern *k)
     }
     return (ct + 3) / 4 * 4;
 }
-typedef struct { int on, tr, s; int64_t c0, bs, ld; } gdir;   /* (gemm_direct) */
+typedef struct { int on, tr, s; int64_t c0, bs, ld; int pv, ix; } gdir;   /* (gemm_direct; pv, ix: gemm_dview) */
 static gdir gemm_direct(const jprog *p, const kern *k, int root, int rv, int rows, int bk, int nthr);
 /* the block-scaled GEMM's operands rounded once (gemm_q): <name>_p before it (jit.c plan_gpu, glaunch pname) rounds A and B
    (rows of K padded to 32, KP) into the part slot after the split-K partials: A's codes [batch][M][KP], their scales
@@ -5395,6 +5404,7 @@ static int gemm_cpasync(void)
     const char *e = getenv("NWC_GEMM_CPASYNC");
     return !(e && !strcmp(e, "0"));
 }
+static gdir gemm_dview(const jprog *p, const kern *k, int root, int rv, int rows, int bk, int nthr);
 /* a direct bf16 operand of the mma.sync GEMM: a load of a bf16 slot at c0 + bs v0 + ld row + kst k. tr 0: k contiguous (kst 1),
    staged as rows of k ([row][k], as the register path stores it); tr 1: rows contiguous (ld 1, the operand transposed - a weight
    gradient's activations), staged as [k][row] and read by ldmatrix .trans. Every 16-byte chunk aligned; the tile's chunks
@@ -5406,25 +5416,89 @@ static gdir gemm_direct(const jprog *p, const kern *k, int root, int rv, int row
     if (x->k != X_LOAD) return d;
     const jslot *q = &p->slot[x->a];
     const int ce = 8;   /* (elements a 16-byte chunk) */
-    if ((int)q->dt != ST_BF16 || q->cl || (rows * bk / ce) % nthr) return d;
+    if ((int)q->dt != ST_BF16 || (q->cl && !gemm_cldir()) || (rows * bk / ce) % nthr) return d;
     int64_t co[4] = {0, 0, 0, 0}, c = 0;
-    if (!t5_lin(&k->p, x->b, 1, co, &c) || co[3 - rv] || c < 0 || co[0] < 0 || co[rv] < 0 || co[3] < 0 || c % ce || co[0] % ce) return d;
+    if (!t5_lin(&k->p, x->b, 1, co, &c)) return gemm_dview(p, k, root, rv, rows, bk, nthr);
+    if (co[3 - rv] || c < 0 || co[0] < 0 || co[rv] < 0 || co[3] < 0 || c % ce || co[0] % ce) return d;
     const int64_t R = rv == 1 ? k->gm : k->gn;
     if (co[3] == 1 && co[rv] % ce == 0) d = (gdir){1, 0, x->a, c, co[0], co[rv]};
     else if (co[rv] == 1 && co[3] % ce == 0 && R % ce == 0) d = (gdir){1, 1, x->a, c, co[0], co[3]};
     else return d;
     /* every chunk read in the slot */
     if (c + co[0] * (k->gb - 1) + co[rv] * (R - 1) + co[3] * (k->gk - 1) >= q->numel) d.on = 0;
+    if (d.on && q->cl) nwc_gemm_ncldir[0]++;
     return d;
+}
+/* does e read variable v? */
+static int x_reads(const xpool *p, int e, int v)
+{
+    const xn *x = &p->x[e];
+    if (x->k == X_VAR) return x->a == v;
+    if (x->k == X_BIN) return x_reads(p, x->a, v) || x_reads(p, x->b, v);
+    return x->k != X_CI;
+}
+/* e as a sum of terms of the row variable alone (kept in r[], at most 32) and of terms without it, each a multiple of 8 */
+static int dview_sum(const xpool *p, int e, int rv, int *r, int *nr)
+{
+    const xn *x = &p->x[e];
+    if (x_reads(p, e, 3 - rv) || !v32_ix_ok(p, e, 0)) return 0;
+    if (!x_reads(p, e, rv)) {
+        int64_t c, g;
+        return vgrp(p, e, -1, &c, &g) && g % 8 == 0;
+    }
+    if (!x_reads(p, e, 0) && !x_reads(p, e, 3)) return *nr < 32 && (r[(*nr)++] = e, 1);
+    return x->k == X_BIN && x->op == B_ADD && dview_sum(p, x->a, rv, r, nr) && dview_sum(p, x->b, rv, r, nr);
+}
+/* a patch view as the operand (a conv of kernel and stride 2 as a GEMM: its rows are channel x position in the patch, the channel
+   slowest): rows j + s a, a = 0 .. 7, lie next to each other for each k, s = 8, 4 or 2 (gdir pv). Those 8 are a 16-byte chunk
+   staged as neighbours, so the tile's rows stand permuted within each 8 s (gdir_row) and the output is stored by the row a column
+   stands for. Every row's place tested, the k part a multiple of 8 */
+static gdir gemm_dview(const jprog *p, const kern *k, int root, int rv, int rows, int bk, int nthr)
+{
+    gdir d = {0};
+    const xn *x = &k->p.x[root];
+    const int64_t R = rv == 1 ? k->gm : k->gn;
+    int r[32], nr = 0;
+    if (gemm_cldir() < 2 || k->gpair || k->gsym || k->gsplit || k->rs || R > 1 << 16 || !dview_sum(&k->p, x->b, rv, r, &nr) || !nr) return d;
+    int64_t *h = malloc(sizeof(int64_t) * (size_t)R), v[2 * NT_MAXDIM + 4] = {0};
+    if (!h) return d;
+    for (int64_t i = 0; i < R; i++) {
+        h[i] = 0, v[rv] = i;
+        for (int j = 0; j < nr; j++) h[i] += nwc_ieval(&k->p, r[j], v);
+    }
+    for (int s = 8; s >= 2 && !d.on; s /= 2) {
+        int ok = R % (8 * s) == 0 && rows % (8 * s) == 0;
+        for (int64_t i = 0; i < R && ok; i++) {
+            const int64_t i0 = i / (8 * s) * (8 * s) + i % s;
+            ok = h[i0] % 8 == 0 && h[i] == h[i0] + (i - i0) / s;
+        }
+        if (ok) d = (gdir){.on = 1, .tr = 1, .s = x->a, .pv = s, .ix = x->b};
+    }
+    free(h);
+    nwc_gemm_ncldir[1] += d.on;
+    return d;
+}
+/* the row that staged row e of a direct operand is (gemm_dview's permutation; else itself) */
+static const char *gdir_row(const gdir *d, const char *e, char *o, size_t n)
+{
+    if (!d->pv) snprintf(o, n, "%s", e);
+    else snprintf(o, n, "(%s) / %d * %d + (%s) / 8 %% %d + (%s) %% 8 * %d", e, 8 * d->pv, 8 * d->pv, e, d->pv, e, d->pv);
+    return o;
 }
 /* the cp.async copies of a direct operand's k tile at k0 into stage buffer buf of smem array sm (tr 0: [rows][bk + 8], tr 1:
    [bk][rows + 8]) */
-static void gemm_dload(sbuf *b, const gdir *d, int rows, int bk, int nthr, const char *row0, int64_t rext, const char *sm, const char *buf)
+static void gemm_dload(sbuf *b, const kern *k, int rv, const gdir *d, int rows, int bk, int nthr, const char *row0, int64_t rext, const char *sm, const char *buf)
 {
     const int ce = 8, es = 2, n = rows * bk / ce / nthr, cr = d->tr ? rows / ce : bk / ce;   /* (chunks along a stored row) */
     sb(b, "            for (int i_ = 0; i_ < %d; i_++) {\n", n);
     sb(b, "                const int c_ = threadIdx.x + i_ * %d, r_ = c_ / %d, q_ = c_ %% %d;\n", nthr, cr, cr);
-    if (!d->tr) {
+    if (d->pv) {   /* (gemm_dview: the chunk's first row's place) */
+        sb(b, "                const int64_t kk_ = k0 + r_, row_ = %s + q_ / %d * %d + q_ %% %d;\n", row0, d->pv, 8 * d->pv, d->pv);
+        sb(b, "                const int ok_ = kk_ < kend && row_ < %lldll, nb_ = ok_ ? 16 : 0;\n                int64_t o_ = 0;\n", (long long)rext);
+        sb(b, "                if (ok_) {\n                    const int64_t v%d = row_, v3 = kk_;\n", rv);
+        emit_sub(b, k, d->ix, 20);
+        sb(b, "                    o_ = t%d;\n                }\n", d->ix);
+    } else if (!d->tr) {
         sb(b, "                const int64_t row_ = %s + r_, kk_ = k0 + q_ * %d;\n", row0, ce);
         sb(b, "                const int64_t nb_ = row_ < %lldll ? (kend - kk_) * %d : 0;\n", (long long)rext, es);
         sb(b, "                const int ok_ = nb_ > 0;\n");
@@ -5546,7 +5620,7 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     }
     /* tensor cores: warps WY x WX (tm, tn), each a (BM / WY) x (BN / WX) tile of 16 x 8 mma tiles */
     const int WY = c->tm, WX = c->tn, NW = WY * WX, WM = BM / WY, WN = BN / WX, MT = WM / 16, NTL = WN / 8;
-    const int st2 = gemm_st2(p, k, c) && !dsplit;
+    int st2 = gemm_st2(p, k, c) && !dsplit;
     const int bf = c->prec == GP_BF16, ks = bf ? 16 : 8, pad = bf ? 8 : 4;
     if (!bf) sb(b, "    __shared__ uint32_t As[%d][%d], Bs[%d][%d];\n", BM, BK + pad, BN, BK + pad);
     sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31, g = l >> 2, t = l & 3;\n");
@@ -5629,6 +5703,7 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     if (!pipe) da = db = (gdir){0};
     if (da.on) la.cnt = 0;
     if (db.on) lb.cnt = 0;
+    if (da.pv || db.pv) st2 = 0;
     if (pipe && !da.on) la.vec = ld_vec(k, &la, k->ga, 1, k->gm);
     if (pipe && !db.on) lb.vec = ld_vec(k, &lb, k->gbx, 2, k->gn);
     la.bfv = la.vec && (int)p->slot[k->p.x[k->ga].a].dt == ST_BF16, lb.bfv = lb.vec && (int)p->slot[k->p.x[k->gbx].a].dt == ST_BF16;
@@ -5654,8 +5729,8 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     ld_pre(b, &la), ld_pre(b, &lb);
     if (pipe) {
         sb(b, "    {\n        const int64_t k0 = kbeg;\n");
-        if (da.on) gemm_dload(b, &da, BM, BK, 32 * NW, "m0", k->gm, "As2", "0");
-        if (db.on) gemm_dload(b, &db, BN, BK, 32 * NW, "n0", k->gn, "Bs2", "0");
+        if (da.on) gemm_dload(b, k, 1, &da, BM, BK, 32 * NW, "m0", k->gm, "As2", "0");
+        if (db.on) gemm_dload(b, k, 2, &db, BN, BK, 32 * NW, "n0", k->gn, "Bs2", "0");
         if (da.on || db.on) nwc_cu_cpasync_wait(b, 1, -1, "        ");
         if (!da.on) ld_loop(b, &la, "            ra_%d = val;\n", 1);
         if (!db.on) ld_loop(b, &lb, "            rb_%d = val;\n", 1);
@@ -5670,8 +5745,8 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
         sb(b, "    for (int64_t k0 = kbeg; k0 < kend; k0 += %d) {\n", BK);
         sb(b, "        const int more = k0 + %d < kend;\n", BK);
         sb(b, "        if (more) {\n            const int64_t k1 = k0 + %d;\n            {\n            const int64_t k0 = k1;\n", BK);
-        if (da.on) gemm_dload(b, &da, BM, BK, 32 * NW, "m0", k->gm, "As2", "buf ^ 1");
-        if (db.on) gemm_dload(b, &db, BN, BK, 32 * NW, "n0", k->gn, "Bs2", "buf ^ 1");
+        if (da.on) gemm_dload(b, k, 1, &da, BM, BK, 32 * NW, "m0", k->gm, "As2", "buf ^ 1");
+        if (db.on) gemm_dload(b, k, 2, &db, BN, BK, 32 * NW, "n0", k->gn, "Bs2", "buf ^ 1");
         if (da.on || db.on) nwc_cu_cpasync_wait(b, 1, -1, "            ");
         if (!da.on) ld_loop(b, &la, "            ra_%d = val;\n", 1);
         if (!db.on) ld_loop(b, &lb, "            rb_%d = val;\n", 1);
@@ -5778,8 +5853,9 @@ static void emit_cu_gemm_main(sbuf *b, const jprog *p, int ki, const gcfg *c, co
     for (int i = 0; i < MT; i++)
         for (int j = 0; j < NTL; j++)
             for (int q = 0; q < 4; q++) {
-                char e1[96], e2[96], v[24];
-                snprintf(e1, sizeof e1, "m0 + wm + %d + g + %d", i * 16, q >= 2 ? 8 : 0), snprintf(e2, sizeof e2, "n0 + wn + %d + 2 * t + %d", j * 8, q & 1);
+                char r1[64], r2[64], o1[280], o2[280], e1[300], e2[300], v[24];
+                snprintf(r1, sizeof r1, "wm + %d + g + %d", i * 16, q >= 2 ? 8 : 0), snprintf(r2, sizeof r2, "wn + %d + 2 * t + %d", j * 8, q & 1);
+                snprintf(e1, sizeof e1, "m0 + %s", gdir_row(&da, r1, o1, sizeof o1)), snprintf(e2, sizeof e2, "n0 + %s", gdir_row(&db, r2, o2, sizeof o2));
                 snprintf(v, sizeof v, "d%d_%d_%d", i, j, q);
                 if (k->gpair) {   /* (q, q + 1: columns 2 t, 2 t + 1) */
                     char vb[24];

@@ -206,6 +206,20 @@ small a block costs what the mma saves. RTX 5080 Laptop, convbench's weight grad
 shapes: 64 x 64 at 128^3 11.2 to 11.4 -> 10.6 to 11.2 ms, 128 x 128 at 96^3 19.4 to 19.6 -> 19.2 to 19.6, 32 x 32 at 128^3 3.0 to
 3.1 both.
 
+The weight gradients of 1^3 convs, and of convs whose kernel is their stride (2^3, 2 x 2, a patch), are GEMMs over the voxels: small
+sides, k in the hundred thousands. Their operands, stored bf16 channels-last, were read value by value, a warp's 32 loads in 32
+different sectors, because the 16-byte stages (emit.c `gemm_direct`, `ld_vec`) took row-major slots alone. Since 27 December 2026
+they take these too (`gemm_cldir`): [k][channel] as it lies, by cp.async, read by a transposed ldmatrix. A patch conv's input rows
+are channel x place in the patch, so the 8 neighbours in memory are 8, 4 or 2 rows apart: `gemm_dview` tests every row's place,
+stages the 8 as neighbours and stores each output column under the row it stands for. The same mma on the same values: the same
+bits (test conv_cldir), an ink net's 60 training steps equal in every digit of loss and gradient norms. That net (max's first24 at
+512^3, bf16) on the RTX 5080 Laptop: its nine largest such products 22 -> 7.5 ms a step (11
+without the patches), the step, in turns, against the build of the day before (4cada20) 382 -> 343 and 393 -> 359 ms. The training
+steps of 20 of the 24 nets of examples/nets looked at hold some; two timed on the same card in bf16, each run's fastest step:
+hecate96 (161 kernels) 79.8 -> 75.6 and 78.3 -> 75.9 ms, mednext 713 -> 664, once. `NWC_GEMM_CLDIR=0`: as before; `=1`: without
+the patches. Tried beside it and not taken: `NWC_QST_ALL=0` (that net's 8-channel writers in registers, qst_reg, 9.8 -> 8.9 ms, its
+others slower: 41.2 -> 41.5 in all).
+
 Low-precision activations: `NWC_ACT=f32|bf16|fp8|mx4` (default f32) stores every conv operand, the input and in the backward
 pass the output gradient, in that format: bf16, or MX blocks of 32 channels with one ue8m0 scale each, e4m3 values (fp8) or
 e2m1 (mx4). The graph gets a stored-format OP_QUANT on each operand (`nwc_act_quant`), so the reference emulates it bit for

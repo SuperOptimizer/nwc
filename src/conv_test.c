@@ -651,6 +651,53 @@ static int test_conv_gn_src(void)
     return f;
 }
 NWC_TEST_F(conv_gn_src, NWC_T_PLAIN);
+/* 1^3 convs' matrix products on operands stored bf16 channels-last (emit.c gemm_cldir), and those of convs of kernel and stride 2
+   (gemm_dview: rows in twos, fours and eights): 16 bytes a cp.async or 8 a load against value by value, under several schedules, channels in eights and not: the same bits */
+extern int nwc_gemm_ncldir[2];
+static int test_conv_cldir(void)
+{
+    if (!have_gpu() || strcmp(mcuda_backend(), "gpu")) return printf("  no GPU\n"), NWC_SKIP;
+    enum { D = 8, W = 16, V = D * W * W, MC = 48 };
+    static const int cs[7][5] = {{8, 16, 1, 1, 1}, {48, 24, 1, 1, 1}, {12, 20, 1, 1, 1}, {16, 32, 2, 2, 2}, {48, 24, 2, 2, 2}, {16, 24, 1, 2, 2}, {32, 24, 1, 1, 2}};   /* (channels in, out, kernel and stride) */
+    static float x[MC * V], o[2][MC * V + MC * MC * 2 + MC * V];
+    for (int i = 0; i < MC * V; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
+    int f = 0;
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_ACT", "bf16", 1), setenv("NWC_STORE_BF16", "0.000001", 1), setenv("NWC_DCONV_ANY", "1", 1);
+    for (int a = 0; a < 7; a++) {
+        const int C = cs[a][0], E = cs[a][1], K = cs[a][2] * cs[a][3] * cs[a][4], st[3] = {cs[a][2], cs[a][3], cs[a][4]};
+        int n = 0, nv = 0;
+        double e = 0, mx = 0;
+        for (int c = -1; c < 24; c += 6) {
+            char s[16];
+            snprintf(s, sizeof s, "%d", c);
+            if (c >= 0) setenv("NWC_GEMM_CAND", s, 1);
+            for (int j = 0; j < 2; j++) {
+                setenv("NWC_GEMM_CLDIR", j ? "2" : "0", 1), nwc_jit_reset(), nwc_set_backend(BK_GPU);
+                nwc_gemm_ncldir[0] = nwc_gemm_ncldir[1] = 0;
+                nt w0 = nt_param("w0", 5, (int64_t[]){C, C, 3, 3, 3}), w1 = nt_param("w1", 5, (int64_t[]){E, C, st[0], st[1], st[2]}), w2 = nt_param("w2", 5, (int64_t[]){C, E, 3, 3, 3}), g[3];
+                nt_init_he(w0, C * 27, 3), nt_init_he(w1, C * K, 5), nt_init_he(w2, E * 27, 7);
+                nt_step_begin();
+                nt X = nt_input(NT_F32, 5, (int64_t[]){1, C, D, W, W}, x);
+                nt h = nt_silu(nt_conv(X, w0, nullptr, (int[]){1, 1, 1}, nullptr, 1));
+                nt k = nt_silu(nt_conv(h, w1, st, nullptr, nullptr, 1));
+                nt y = nt_conv(k, w2, nullptr, (int[]){1, 1, 1}, nullptr, 1);
+                nt_grad(nt_sum_all(nt_mul(y, y)), 3, (nt[]){w0, w1, w2}, g);
+                nt_out(y, o[j]), nt_out(g[1], o[j] + C * V), nt_out(g[0], o[j] + C * V + E * C * K);
+                nt_step_end(), nt_free_all();
+                if (j) n += nwc_gemm_ncldir[0], nv += nwc_gemm_ncldir[1];
+                else if (nwc_gemm_ncldir[0] + nwc_gemm_ncldir[1]) n = -1 << 20;
+            }
+            for (int i = 0; i < C * V + E * C * K + C * C * 27; i++) e = fmax(e, fabs(o[0][i] - o[1][i])), mx = fmax(mx, fabs(o[0][i]));
+        }
+        unsetenv("NWC_GEMM_CAND");
+        const int bad = !(e == 0) || !(mx > 0.1) || (C % 8 == 0 && n + nv <= 0) || (K > 1 && nv <= 0);
+        printf("  %d -> %d channels, stride %d %d %d: %d operands taken as they lie, %d of patches, max diff %.1e of %.1e%s\n", C, E, st[0], st[1], st[2], n, nv, e, mx, bad ? " FAIL" : ""), f |= bad;
+    }
+    unsetenv("NWC_GEMM"), unsetenv("NWC_ACT"), unsetenv("NWC_STORE_BF16"), unsetenv("NWC_DCONV_ANY"), unsetenv("NWC_GEMM_CLDIR");
+    nwc_jit_reset(), nwc_set_backend(BK_CPU);
+    return f;
+}
+NWC_TEST_F(conv_cldir, NWC_T_PLAIN);
 /* blocks of 96 output channels (conv_cu.c plan, NWC_BM96, NWC_WINO96) against blocks of 64 and 48: a conv at strides (1, 2, 2), one at
    stride 1 and a 1^3 one on a concat, their gradients behind them, in bf16, in fp8 and in bf16 with Winograd: the same bits */
 static int test_conv_bm96(void)
