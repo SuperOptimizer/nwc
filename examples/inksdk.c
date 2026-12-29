@@ -16,10 +16,10 @@
                            default of every other checkpoint, and on an RTX 30 or 40, where it is the faster) for faint marks and
                            final pages. reader5: 16bit, mixed (its default:
                            8 bits where they do not show) or fast (docs/nets.md, "reader-v5")
-                           the ink_9um nets: 16bit keeps the maps between the layers in bf16 (Reader V3's default: a sixth
-                           to a fifth less time), 32bit in f32 (the others' default)
+                           the ink_9um nets and ink2d: 16bit keeps the maps between the layers in bf16 (Reader V3's
+                           and ink2d's default: a sixth to a fifth less time), 32bit in f32 (the others' default)
        --tile N            another tile than the profile's (a multiple of 32, of 64 for dino3d and reader5; the ink_9um nets, canonical_2um,
-                           hecate@2.4um, gambiarra, dino3d and reader5, which are convolutional), at the same ratio of stride to tile
+                           hecate@2.4um, gambiarra, dino3d, reader5 and ink2d, which are convolutional), at the same ratio of stride to tile
        --stride N          another stride than the profile's (those nets - the ink_9um ones: from half the tile, their own, on - and studio:
                            96 is its crop, one window a pixel); fewer windows a pixel, the same blend
        --shift N           the volume from its row N and column N on: the same surface under another window grid (how far a map
@@ -38,7 +38,8 @@
        --float             the maps before the SDK's 8-bit write (precision comparisons: scripts/mapcmp.py)
        --tta N             test-time augmentation: the pipeline on N of the 8 in-plane dihedral transforms of the volume
                            (identity, flip x, flip y, rotate 180, transpose, rotate 90, rotate 270, anti-transpose; N = 1, 2,
-                           4 or 8 takes the first N), each map transformed back; the maps the mean of the N, valid the union
+                           4 or 8 takes the first N), each map transformed back; the maps the mean of the N, valid the union.
+                           ink2d: each window's N views in one batch, the mean of the logits (ink_set_views)
        --crop C            one-crop test: the net sees one C x C crop of the volume at a time, centred in its tile, nothing else;
        --cstride S         crops every S px (default C / 2), blended with a Hann window over the crop
        --cfill z|m         the tile outside the crop: 0 (as past a volume's edge), or the crop mirrored about its edges
@@ -90,6 +91,7 @@ static int64_t infer_tta(ink_model *m, const uint8_t *vol, int64_t D, int64_t H,
                          uint8_t *valid, int n)
 {
     static const int ORD[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    if (!ink_set_views(m, n)) n = 1;
     if (n <= 1) return ink_infer(m, vol, D, H, W, dir, fwd, rev, valid);
     const int64_t P = H * W;
     uint8_t *tv = malloc((size_t)(D * P)), *tval = malloc((size_t)P);
@@ -359,13 +361,13 @@ int main(int argc, char **argv)
     const ink_profile *p = ink_profile_find(argv[2]);
     if (!p) { fprintf(stderr, "inksdk: unknown profile %s (inksdk list)\n", argv[2]); return 2; }
     ink_profile pt = *p;   /* --tile N, --stride N */
-    const int r3d = p->fam == INK_CANONICAL || p->fam == INK_HECATE || p->fam == INK_GAMBIARRA || p->fam == INK_DINO3D || p->fam == INK_READER5;
+    const int r3d = p->fam == INK_CANONICAL || p->fam == INK_HECATE || p->fam == INK_GAMBIARRA || p->fam == INK_DINO3D || p->fam == INK_READER5 || p->fam == INK_INK2D;
     for (int i = 3; i + 1 < argc; i++)
         if (!strcmp(argv[i], "--tile")) {
             pt.tile = atoi(argv[i + 1]), pt.stride = (int)((int64_t)p->stride * pt.tile / p->tile);
             if (p->fam == INK_STUDIO && pt.tile > 128 && pt.tile % 32 == 0) { pt.stride = pt.tile - 64; continue; }   /* (its crop less 32 px of overlap) */
             if ((p->fam != INK_INK9UM && !r3d && p->fam != INK_STUDIO) || pt.tile < 64 || (p->fam == INK_STUDIO && pt.tile != 128) || pt.tile % (p->fam == INK_DINO3D || p->fam == INK_READER5 ? 64 : 32))
-                return fprintf(stderr, "inksdk: --tile: a multiple of 32 (dino3d, reader5: 64), the ink_9um, 2.4 um, gambiarra and reader5 nets, studio from 128\n"), 2;
+                return fprintf(stderr, "inksdk: --tile: a multiple of 32 (dino3d, reader5: 64), the ink_9um, 2.4 um, gambiarra, reader5 and ink2d nets, studio from 128\n"), 2;
         }
     for (int i = 3; i + 1 < argc; i++)
         if (!strcmp(argv[i], "--stride")) {
@@ -417,8 +419,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--save") && i + 1 < argc) save = argv[++i];
         else { fprintf(stderr, "inksdk: unknown option %s\n", argv[i]); return 2; }
     }
-    if (prec && p->fam == INK_INK9UM && strcmp(prec, "16bit") && strcmp(prec, "32bit")) return fprintf(stderr, "inksdk: --prec: 16bit or 32bit for the ink_9um nets\n"), 2;
-    if (prec && p->fam != INK_INK9UM && ((p->fam != INK_STUDIO && p->fam != INK_READER5) || (strcmp(prec, "mixed") && strcmp(prec, "16bit") && (p->fam != INK_READER5 || strcmp(prec, "fast")))))
+    if (prec && (p->fam == INK_INK9UM || p->fam == INK_INK2D) && strcmp(prec, "16bit") && strcmp(prec, "32bit")) return fprintf(stderr, "inksdk: --prec: 16bit or 32bit for the ink_9um nets and ink2d\n"), 2;
+    if (prec && p->fam != INK_INK9UM && p->fam != INK_INK2D && ((p->fam != INK_STUDIO && p->fam != INK_READER5) || (strcmp(prec, "mixed") && strcmp(prec, "16bit") && (p->fam != INK_READER5 || strcmp(prec, "fast")))))
         return fprintf(stderr, "inksdk: --prec: mixed or 16bit, the studio profiles and reader5 only (reader5: fast too)\n"), 2;
     if (crop < 0 || crop > p->tile) return fprintf(stderr, "inksdk: --crop %lld: 1 to the tile (%d)\n", (long long)crop, p->tile), 2;
     if (crop && cstride <= 0) cstride = crop > 1 ? crop / 2 : 1;
@@ -443,7 +445,7 @@ int main(int argc, char **argv)
     ink_model *m = ink_model_open(p, ckpt, batch);
     if (!m) return 1;
     if (over && nt_load_safetensors(over)) { fprintf(stderr, "inksdk: cannot load %s\n", over); return 1; }
-    if (p->fam == INK_INK9UM && !strcmp(argv[1], "run")) printf("inksdk: maps between the layers in %s\n", !strcmp(ink_formats(m, prec), "16bit") ? "16 bits (--prec 16bit)" : "f32 (--prec 32bit)");
+    if ((p->fam == INK_INK9UM || p->fam == INK_INK2D) && !strcmp(argv[1], "run")) printf("inksdk: maps between the layers in %s\n", !strcmp(ink_formats(m, prec), "16bit") ? "16 bits (--prec 16bit)" : "f32 (--prec 32bit)");
     if (p->fam == INK_READER5) printf("inksdk: reader5, --prec %s\n", ink_formats(m, prec));
     if (p->fam == INK_STUDIO && prec) printf("inksdk: studio in %s\n", !strcmp(ink_formats(m, prec), "16bit") ? "16 bits (--prec 16bit)" : "8 and 16 bits (--prec mixed)");
     printf("inksdk: %s (%s), %.1fM parameters, batch %d, %s in %.1f s\n", p->id, ink_family_name(p->fam), (double)ink_model_nparams(m) / 1e6,

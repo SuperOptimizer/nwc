@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-typedef enum { INK_TIMESFORMER, INK_V8IN, INK_CANONICAL, INK_HECATE, INK_INK9UM, INK_STUDIO, INK_GAMBIARRA, INK_DINO3D, INK_READER5, INK_NFAM } ink_family;
+typedef enum { INK_TIMESFORMER, INK_V8IN, INK_CANONICAL, INK_HECATE, INK_INK9UM, INK_STUDIO, INK_GAMBIARRA, INK_DINO3D, INK_READER5, INK_INK2D, INK_NFAM } ink_family;
 enum { INK_FORWARD = 1, INK_REVERSE = 2, INK_BOTH = 3 };
 
 typedef struct {
@@ -66,10 +66,14 @@ int64_t ink_infer(ink_model *, const uint8_t *vol, int64_t D, int64_t H, int64_t
 
 /* the forward map's sums, for a volume too large for one call: num / den [H][W] (null: off), to which ink_infer adds each window's
    weight times probability, and weight. A strip one window high is one row of the whole volume's windows, so the strips' sums,
-   added where they overlap, divide to the whole volume's map (examples/inksurf.c). Families: canonical, hecate, ink9um, dino3d, reader5
-   (ink_has_sums); H and W at least a window. */
+   added where they overlap, divide to the whole volume's map (examples/inksurf.c). Families: canonical, hecate, ink9um, dino3d, reader5,
+   ink2d (ink_has_sums; 2: the sums are of logits, whose mean's sigmoid is the map); H and W at least a window. */
 void ink_set_sums(float *num, float *den);
 int ink_has_sums(const ink_profile *);
+
+/* ink2d: every window read n times (1, 2, 4 or 8: as it is, mirrored, upside down, both; then the same with rows and columns
+   exchanged), the mean of the logits; -1 for other families or numbers */
+int ink_set_views(ink_model *, int n);
 
 /* studio: the volume of the next ink_infer calls holds pieces side by side; u8 [H][W], 0 between them, 1 a piece's pixel, 2 one that
    is wanted (each piece its own windows, whole inside it, those that reach no 2 not run); null: one surface again */

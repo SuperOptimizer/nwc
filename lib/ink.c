@@ -45,6 +45,8 @@ const ink_profile ink_profiles[] = {
     {"dino3d@guided-78k", INK_DINO3D, "dino3d/dino78k-ema.safetensors", 2.4, 128, 256, 128, 1, INK_FORWARD, 0, 0},
     /* DomRusso2/reader-v5, for surface volumes at 8 to 9.6 um (lib/ink_reader5.c) */
     {"reader5@v5", INK_READER5, "reader-v5/reader-v5.pt", 8.64, 21, 384, 192, 1, INK_BOTH, 0, 0},
+    /* our own small net for a quick look (lib/ink_ink2d.c; docs/nets.md, "ink2d") */
+    {"ink2d@small-2.8m", INK_INK2D, "ink2d-small-2.8m/ink2d-small-2.8m.safetensors", 9.362, 17, 256, 128, 8, INK_BOTH, 0, 0},
 };
 const int ink_nprofiles = (int)(sizeof ink_profiles / sizeof ink_profiles[0]);
 
@@ -54,11 +56,11 @@ const ink_profile *ink_profile_find(const char *id)
         if (!strcmp(ink_profiles[i].id, id)) return &ink_profiles[i];
     return nullptr;
 }
-static const char *FAMN[INK_NFAM] = {"timesformer", "v8in", "canonical2um", "hecate", "ink9um", "studio", "gambiarra", "dino3d", "reader5"};
+static const char *FAMN[INK_NFAM] = {"timesformer", "v8in", "canonical2um", "hecate", "ink9um", "studio", "gambiarra", "dino3d", "reader5", "ink2d"};
 const char *ink_family_name(ink_family f) { return f >= 0 && f < INK_NFAM ? FAMN[f] : "?"; }
 static const ink_ops *OPS[INK_NFAM] = {[INK_TIMESFORMER] = &ink_timesformer_ops, [INK_V8IN] = &ink_v8in_ops, [INK_INK9UM] = &ink_ink9um_ops,
                                         [INK_STUDIO] = &ink_studio_ops, [INK_CANONICAL] = &ink_canonical_ops, [INK_HECATE] = &ink_hecate_ops,
-                                        [INK_GAMBIARRA] = &ink_gambiarra_ops, [INK_DINO3D] = &ink_dino3d_ops, [INK_READER5] = &ink_reader5_ops};
+                                        [INK_GAMBIARRA] = &ink_gambiarra_ops, [INK_DINO3D] = &ink_dino3d_ops, [INK_READER5] = &ink_reader5_ops, [INK_INK2D] = &ink_ink2d_ops};
 
 /* ---- parameter registry: the current model's ---- */
 static ink_reg G;
@@ -329,6 +331,11 @@ const char *ink_formats(ink_model *m, const char *prec)
         m->s16 = s ? NT_S16 : 0;
         return s ? "16bit" : "32bit";
     }
+    if (m->p->fam == INK_INK2D) {   /* (docs/nets.md, "ink2d") */
+        const int s = !prec || !strcmp(prec, "16bit");
+        m->s16 = s ? NT_S16 : 0;
+        return s ? "16bit" : "32bit";
+    }
     if (m->p->fam != INK_READER5) return nullptr;
     for (int i = 0; i < 3; i++)
         if (!strcmp(r5_set[i][0], prec ? prec : "mixed")) {
@@ -436,7 +443,7 @@ static void *pipe_blend(void *v)
 }
 static float *sum_num, *sum_den;
 void ink_set_sums(float *num, float *den) { sum_num = num, sum_den = den; }
-int ink_has_sums(const ink_profile *p) { return p->fam == INK_CANONICAL || p->fam == INK_HECATE || p->fam == INK_INK9UM || p->fam == INK_DINO3D || p->fam == INK_READER5; }
+int ink_has_sums(const ink_profile *p) { return p->fam == INK_CANONICAL || p->fam == INK_HECATE || p->fam == INK_INK9UM || p->fam == INK_DINO3D || p->fam == INK_READER5 ? 1 : p->fam == INK_INK2D ? 2 : 0; }
 void ink_add_sums(const float *num, const float *den, int64_t n)
 {
     if (!sum_num) return;

@@ -1,15 +1,18 @@
 /* inksurf: ink models on a published surface volume of any size, read from where it is published while they run.
 
-     build/examples/inksurf URL|DIR OUT PROFILE[,tile=N][,stride=N][,batch=N][,prec=FILE] [PROFILE..] [options]
+     build/examples/inksurf URL|DIR OUT PROFILE[,tile=N][,stride=N][,batch=N][,views=N][,prec=FILE] [PROFILE..] [options]
        URL | DIR          one level of a zarr v2 surface volume [depth][H][W], raw uint8 chunks as deep as the volume (the open
                           bucket's SCROLL/segments/SEG/surface-volumes/VOLUME.zarr/0); http(s): fetched by curl, only the bytes of
                           the layers the models read (a chunk's layers are contiguous)
        OUT                a directory: OUT/PROFILE.u8 [rows][W], 0 where the model says nothing, else 1 + 254 p (rounded)
        PROFILE            an inksdk profile, forward; several run side by side on the same rows
          ,tile= ,stride=  other windows than the profile's (canonical_2um and hecate@2.4um: tile=512,stride=384,batch=1)
+         ,views=N         ink2d: every window read 1 (default), 2, 4 or 8 times, turned and mirrored; the mean of the logits
          ,prec=FILE       its number formats (NWC_PREC_SET's file)
        --models DIR       the checkpoints (inksdk's; default models); none: made-up weights (tests)
        --order f|r        the layers as stored (default), or the other way round
+       --bin N            the mean of N stored layers for one of the nets': a 2.4 um volume keeps its 2.4 um from layer to layer at every
+                          level, so level 2 (9.6 um in the plane) with --bin 4 is what the nets of 8 to 9.6 um read
        --rows Y0 Y1       the map of these rows only (the windows covering them read up to a window beyond)
        --tmp DIR          the chunks on their way (default /tmp); --conns N: connections at once (default 64)
 
@@ -33,7 +36,8 @@ typedef struct {
     ink_model *m;
     const char *prec;
     int64_t *ys, T;           /* the rows of windows' tops, their height */
-    int ny, k, whole;         /* how many, the next one */
+    int ny, k, whole, views;  /* how many, the next one; how often a window is read (ink2d) */
+    int logits;               /* the sums are of logits */
     float *num, *den, *map;   /* the sums of rows ys[k] .. + T, [T][W]; a call's map */
     uint8_t *ok, *okr;        /* ... the pixels valid in them */
     int64_t top, done;        /* the sums' first row; the next row to write */
@@ -42,7 +46,7 @@ typedef struct {
     int64_t tiles;
 } mod;
 static const char *url, *tmp = "/tmp";
-static int http, conns = 64, rev;
+static int http, conns = 64, rev, bin = 1;
 static int64_t D, H, W, cy, cx, z0, nz, bh;   /* the volume, its chunks, the stored layers read [z0, z0 + nz), a band's rows */
 static uint8_t **band;                        /* [nz][bh][W] in the stored order, null: not here */
 static int64_t have, want, last;              /* the next band to fetch; fetch up to want; the end */
@@ -193,7 +197,15 @@ static double rows(int64_t y, int64_t n, uint8_t *vol)
     for (int64_t z = 0; z < nz; z++)
         for (int64_t r = 0; r < n;) {
             const int64_t b = (y + r) / bh, i = (y + r) % bh, c = bh - i < n - r ? bh - i : n - r;
-            memcpy(vol + (z * n + r) * W, band[b] + ((rev ? nz - 1 - z : z) * bh + i) * W, (size_t)(c * W));
+            if (bin == 1) memcpy(vol + (z * n + r) * W, band[b] + ((rev ? nz - 1 - z : z) * bh + i) * W, (size_t)(c * W));
+            else if (z % bin == 0) {   /* the mean of the stored layers z .. z + bin - 1, rounded */
+                uint8_t *o = vol + ((rev ? nz - bin - z : z) / bin * n + r) * W;
+                for (int64_t x = 0; x < c * W; x++) {
+                    int v = bin / 2;
+                    for (int k = 0; k < bin; k++) v += band[b][((z + k) * bh + i) * W + x];
+                    o[x] = (uint8_t)(v / bin);
+                }
+            }
             r += c;
         }
     return w;
@@ -208,7 +220,8 @@ static void flush(mod *q, int64_t y, int64_t y0, int64_t y1)
         const float *a = q->num + (r - q->top) * W, *b = q->den + (r - q->top) * W;
         const uint8_t *o = q->ok + (r - q->top) * W;
         for (int64_t x = 0; x < W; x++) {
-            const float p = o[x] && b[x] > 0 ? a[x] / b[x] : 0;
+            float p = o[x] && b[x] > 0 ? a[x] / b[x] : 0;
+            if (q->logits && o[x] && b[x] > 0) p = 1 / (1 + expf(-p));
             ln[x] = p > 0 ? (uint8_t)(1 + lrintf(254 * fminf(p, 1))) : 0;
         }
         if (fwrite(ln, 1, (size_t)W, q->f) != (size_t)W) die("cannot write the map of", q->p.id);
@@ -235,6 +248,7 @@ int main(int argc, char **argv)
             if (strcmp(v, "f") && strcmp(v, "r")) die("--order is f or r, not", v);
             rev = *v == 'r', i++;
         }
+        else if (!strcmp(a, "--bin")) bin = atoi(v), i++;
         else if (!strcmp(a, "--tmp")) tmp = v, i++;
         else if (!strcmp(a, "--conns")) conns = atoi(v), i++;
         else if (!strcmp(a, "--rows")) {
@@ -258,21 +272,22 @@ int main(int argc, char **argv)
                 if (!strncmp(o, "tile=", 5)) q->p.tile = atoi(o + 5);
                 else if (!strncmp(o, "stride=", 7)) q->p.stride = atoi(o + 7);
                 else if (!strncmp(o, "batch=", 6)) q->p.batch = atoi(o + 6);
+                else if (!strncmp(o, "views=", 6)) q->views = atoi(o + 6);
                 else if (!strncmp(o, "prec=", 5)) prec = o + 5;
                 else die("no such setting", o);
             }
             if ((q->p.tile != p->tile || q->p.stride != p->stride) && p->fam != INK_CANONICAL && p->fam != INK_HECATE && p->fam != INK_DINO3D &&
-                p->fam != INK_READER5)
-                die("windows other than its own only for canonical_2um, hecate, dino3d and reader5, not", s);
+                p->fam != INK_READER5 && p->fam != INK_INK2D)
+                die("windows other than its own only for canonical_2um, hecate, dino3d, reader5 and ink2d, not", s);
             if (p->fam == INK_STUDIO && !strcmp(p->id, "studio@softloss-20261023")) nt_prec_net("studio");   /* (inksdk's --prec mixed) */
             if (q->p.tile < 32 || q->p.stride < 1 || q->p.stride > q->p.tile || q->p.batch < 1) die("bad windows for", s);
             q->prec = prec;
-            q->whole = !ink_has_sums(p);
+            q->whole = !ink_has_sums(p), q->logits = ink_has_sums(p) == 2;
         }
     }
     if (!n) die("URL|DIR OUT PROFILE.. (see the top of examples/inksurf.c)", nullptr);
     if (!plain(url) || !plain(tmp) || strlen(url) > 1000 || strlen(tmp) > 1000) die("quotes or control characters in, or too long", "the volume or --tmp");
-    if (conns < 1) die("--conns: at least 1", nullptr);
+    if (conns < 1 || bin < 1 || bin > 64) die("--conns: at least 1; --bin: 1 to 64", nullptr);
     for (int i = 0; i < n; i++) {
         mod *q = &M[i];
         const int synth = !strcmp(models, "none");
@@ -281,6 +296,7 @@ int main(int argc, char **argv)
         if (!(q->m = ink_model_open(&q->p, synth ? nullptr : path, q->p.batch))) die("cannot open", path);
         if (synth) ink_model_synth(q->m);
         if (q->prec) ink_model_prec(q->m, q->prec);
+        if (q->views && ink_set_views(q->m, q->views)) die("views=1, 2, 4 or 8, for ink2d; not for", q->p.id);
     }
     http = !strncmp(url, "http://", 7) || !strncmp(url, "https://", 8);
     const char *j = zarray();
@@ -294,13 +310,14 @@ int main(int argc, char **argv)
     /* the layers read: the middle ones, with the middle D / 2 where the models look for it */
     for (int i = 0; i < n; i++) {
         const int64_t d = M[i].p.depth;
-        if (d > D) die("more layers than the volume has, needed by", M[i].p.id);
+        if (d * bin > D) die("more layers than the volume has, needed by", M[i].p.id);
         if (d / 2 > half) half = d / 2;
         if (d - d / 2 > odd) odd = d - d / 2;
     }
-    nz = half + odd, z0 = D / 2 - half;
+    nz = half + odd;
     if (nz / 2 != half) nz = 2 * half + 1;
-    if (z0 + nz > D) die("the volume is too shallow", nullptr);
+    z0 = D / 2 - half * bin - bin / 2, nz *= bin;
+    if (z0 < 0 || z0 + nz > D) die("the volume is too shallow", nullptr);
     if (rev) z0 = D - z0 - nz;
     mkdir(out, 0777), mkdir(tmp, 0777);
     int64_t first = H, end = 0, volrows = 0;
@@ -338,7 +355,7 @@ int main(int argc, char **argv)
     if (!volrows) { printf("nothing left to do\n"); return 0; }
     band = need(calloc((size_t)((H + bh - 1) / bh + 1), sizeof *band));
     have = want = first / bh, last = (end + bh - 1) / bh;
-    uint8_t *vol = need(malloc((size_t)(nz * volrows * W)));
+    uint8_t *vol = need(malloc((size_t)(nz / bin * volrows * W)));
     pthread_t th;
     if (pthread_create(&th, nullptr, fetcher, nullptr)) die("no thread", nullptr);
     double wait = 0;
@@ -355,7 +372,7 @@ int main(int argc, char **argv)
         wait += rows(y, q->T, vol);
         const double t = ink_now();
         if (!q->whole) ink_set_sums(q->num, q->den);
-        const int64_t k = ink_infer(q->m, vol, nz, q->T, W, INK_FORWARD, q->map, nullptr, q->okr);
+        const int64_t k = ink_infer(q->m, vol, nz / bin, q->T, W, INK_FORWARD, q->map, nullptr, q->okr);
         ink_set_sums(nullptr, nullptr);
         if (k < 0) die("failed", q->p.id);
         for (int64_t i = 0; i < q->T * W; i++) q->ok[i] |= q->okr[i];

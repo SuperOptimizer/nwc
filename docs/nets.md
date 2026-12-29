@@ -285,6 +285,46 @@ The layers were chosen on the tiles left of column 700; right of column 960, no 
 What a difference of that size does to reading a text was not measured. The floor of the kernels (arithmetic at the measured rates,
 or memory at 448 GB/s, the larger of the two for each) sums to 28.7 ms in `mixed` and 26.1 in `fast`.
 
+### ink2d
+
+A small 2D ink net of our own (lib/ink_ink2d.c) for a first look at a strip: 2.81 million parameters, Reader V3's shape with narrower layers, random weights
+at the start, taught by the mean of the maps of Reader V3, Reader V4 (Domenico Russo) and Studio (Priyank Aranke). It does not take their place: it
+loses fine detail in letters, and it marks some 3 % of papyrus that is most likely blank. Weights, scores and the scrolls it was taught on:
+https://dl.ash2txt.org/community-uploads/forrest/models/ink2d-small-2.8m/ (CC BY-NC 4.0, because of Studio's maps). Only the reading is here, not the training.
+
+One command from a published strip to its map, on a machine with an NVIDIA card (`make examples` first):
+
+    U=https://dl.ash2txt.org/community-uploads/forrest/models/ink2d-small-2.8m W=ink2d-small-2.8m
+    V=https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0139/segments/20250108000000-w025_2025010863/surface-volumes/9.362um-1.2m-113keV-volume-20250728140407.zarr/0
+    curl -f --create-dirs -o models/$W/$W.safetensors $U/$W.safetensors &&
+    NWC_BACKEND=gpu build/examples/inksurf $V out ink2d@small-2.8m,views=4
+
+- **In:** the 17 middle layers of a strip, 8 to 9.6 um apart and as fine in the plane, u8. The papyrus' inside comes first, the written face is the middle
+  layer, and what lies in front of it comes last; most published strips are stored so. `--order r` reads the layers the other way round. A strip rendered
+  at 2.4 um: its level 2 with `--bin 4`.
+- **Out:** `out/ink2d@small-2.8m.u8`, [rows][columns]: 0 where there is no papyrus, else 1 + 254 p.
+- **No seams:** windows of 256 every 128 px run through the whole strip, their logits are averaged under a Hann window, and the sigmoid comes last.
+  `views=4` reads each window also mirrored, upside down and both.
+- `inksdk run ink2d@small-2.8m --ckpt FILE --vol F D H W` (or `--zarr P --box z y x d h w`) reads a volume of layers or a box of a zarr, both orders, with `--tta 4` for
+  the four views.
+
+The maps against those of the program it was trained in, on a piece of 640 x 640 px with writing (PHerc0139, RTX 5080), with `--prec 32bit`: no pixel further apart than .002 with one view and .0035 with
+four, .001 on the mean, which is the rounding of the 8-bit map they were compared with. The default keeps the maps between the layers in bf16: at most
+.011 from `32bit` on 11.5 cm2, .0003 on the mean, r 1.00000, a sixth less time.
+
+The nets alone on one RTX 5080 (inksdk, 17 x 2560 x 5120 px = 11.5 cm2, one layer order, untuned, the fastest of 3 to 5 runs, 2026-12-29):
+
+| | windows | s | cm2 a second |
+|---|---|---|---|
+| ink2d, one view | 256 every 128 | .92 | 12.5 |
+| ink2d, `views=4` | the same, 4 times | 2.81 | 4.1 |
+| Reader V3 | 384 every 192 | 1.64 | 7.0 |
+| Reader V4, `--prec 16bit` | the same | 1.65 | 7.0 |
+| Studio, `--prec mixed` | 128 every 64 | 21.1 | .55 |
+
+`nwc test ink_ink2d` checks the net against Reader V3's (the same weights, the biases 0), the pipeline against its rule written down once more, the views,
+strips one window high, and the shape read from the file's metadata.
+
 ### ink_9um: maps in 16 bits
 
 Reader V3, V4 and the other `ink_9um` profiles multiply in bf16, as their authors' own runs do, and kept the maps between the layers in f32.
