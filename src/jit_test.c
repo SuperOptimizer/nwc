@@ -958,6 +958,35 @@ static int test_cc_cpu_isa(void)
 }
 NWC_TEST_F(cc_cpu_isa, NWC_T_QUICK);
 
+/* a file in the kernel cache that a crash left as zeros, or cut short, is not taken for the kernel: it is made again (every program that asked for that kernel ended in dlopen's
+   error until somebody removed the file) */
+static int test_cc_damaged(void)
+{
+    char src[160];
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    snprintf(src, sizeof src, "int nwc_damage_probe_%d_%lld_%ld(void) { return 7; }\n", (int)getpid(), (long long)ts.tv_sec, (long)ts.tv_nsec);
+    int bad = 0;
+    char *a = nwc_cc(src, 0);
+    if (!a) return printf("  not built\n"), 1;
+    for (int k = 0; k < 2; k++) {
+        const char z[4096] = {0};
+        FILE *f = fopen(a, "wb");
+        if (!f || (k == 0 && fwrite(z, 1, sizeof z, f) != sizeof z)) bad++;
+        if (f) fclose(f);
+        if (nwc_cc_cached(src, 0)) bad++, printf("  %s: taken for the kernel\n", k ? "an empty file" : "a file of zeros");
+        char *b = nwc_cc(src, 0), m[4] = {0};
+        f = b ? fopen(b, "rb") : nullptr;
+        if (!f || fread(m, 1, 4, f) != 4 || memcmp(m, "\x7f" "ELF", 4) || strcmp(a, b) || !nwc_cc_cached(src, 0)) bad++, printf("  %s: not made again\n", k ? "an empty file" : "a file of zeros");
+        if (f) fclose(f);
+        free(b);
+    }
+    unlink(a), free(a);
+    if (!bad) printf("  a file of zeros and an empty one in the cache: the kernel made again\n");
+    return bad;
+}
+NWC_TEST_F(cc_damaged, NWC_T_QUICK);
+
 /* GEMM schedules the device cannot launch are never picked: the tuner timed them as the fastest (the launch fails, nothing
    runs) and the step then left the output unwritten. A grid past gridDim.y / .z's 65535 is folded into x (emit.c gemm_fold:
    a 2M-row product's 16- and 32-row tiles launch so), so nwc_gemm_ok must agree with the grid as launched: every candidate

@@ -136,6 +136,19 @@ static int exists(const char *p)
     struct stat s;
     return !stat(p, &s);
 }
+/* is a kernel's compiled file there? One that a crash of the machine left as zeros (its name on the disk, its bytes not yet) is not:
+   it is made again, over it, where it would have ended every program that asks for the kernel. (A .ptx.zst that did not get
+   smaller holds the text itself: a zstd frame is not asked for) */
+static int made(const char *p)
+{
+    const size_t n = strlen(p);
+    char b[4];
+    FILE *f = fopen(p, "rb");
+    if (!f) return 0;
+    const int ok = fread(b, 1, 4, f) == 4 && (n > 3 && !strcmp(p + n - 3, ".so") ? !memcmp(b, "\x7f" "ELF", 4) : b[0] || b[1] || b[2] || b[3]);
+    fclose(f);
+    return ok;
+}
 
 /* one compile: its paths, and the mcc started on it (pid 0: already in the cache) */
 typedef struct { char out[1200], srcp[1300], tmp[1300]; pid_t pid; int cuda, lockfd, waiting; char *src; double t0; size_t len; } ccjob;
@@ -283,7 +296,7 @@ static void cc_begin(const char *src, int cuda, ccjob *j, const ccjob *prev, int
 {
     if (!cc_out(src, cuda, j->out, sizeof j->out)) nwc_fail("no compiler at %s (set NWC_MCC)", mcc_path());
     j->pid = 0, j->cuda = cuda, j->lockfd = -1, j->waiting = 0, j->src = nullptr;
-    if (exists(j->out)) {
+    if (made(j->out)) {
         nwc_jt.nccache++;
         return;
     }
@@ -293,7 +306,7 @@ static void cc_begin(const char *src, int cuda, ccjob *j, const ccjob *prev, int
         j->waiting = 1, j->src = strdup(src);
         return;
     }
-    if (exists(j->out)) {   /* (finished while we took the lock) */
+    if (made(j->out)) {   /* (finished while we took the lock) */
         cc_unlock(j);
         nwc_jt.nccache++;
         return;
@@ -305,9 +318,9 @@ static void cc_begin(const char *src, int cuda, ccjob *j, const ccjob *prev, int
 static int cc_wait(ccjob *j, int wait)
 {
     for (;;) {
-        if (exists(j->out)) break;
+        if (made(j->out)) break;
         if (cc_lock(j)) {
-            if (!exists(j->out)) {
+            if (!made(j->out)) {
                 cc_launch(j, j->src);
                 break;
             }
@@ -394,7 +407,7 @@ static void cc_end(ccjob *j)
 int nwc_cc_cached(const char *src, int cuda)   /* (the same key as cc_begin's: the arch in it) */
 {
     char out[1200];
-    return cc_out(src, cuda, out, sizeof out) && exists(out);
+    return cc_out(src, cuda, out, sizeof out) && made(out);
 }
 
 char *nwc_cc(const char *src, int cuda)
@@ -419,7 +432,7 @@ nwc_ccjob *nwc_cc_begin(const char *src, int cuda)
     for (int i = 0; i < nflying; i++) prev[i] = flying[i]->j;
     cc_begin(src, cuda, &a->j, prev, nflying);
     free(prev);
-    if (!a->j.pid && !a->j.waiting && !exists(a->j.out)) a->alias = 1;   /* (another job's source) */
+    if (!a->j.pid && !a->j.waiting && !made(a->j.out)) a->alias = 1;   /* (another job's source) */
     if (a->j.pid) {
         if (nflying == capflying) flying = realloc(flying, sizeof *flying * (size_t)(capflying = capflying ? 2 * capflying : 64));
         flying[nflying++] = a;
@@ -430,7 +443,7 @@ char *nwc_cc_poll(nwc_ccjob *a, int wait)
 {
     if (a->j.waiting && !cc_wait(&a->j, wait)) return nullptr;
     if (a->alias) {
-        while (!exists(a->j.out)) {
+        while (!made(a->j.out)) {
             if (!wait) return nullptr;
             usleep(1000);
         }
