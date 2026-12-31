@@ -383,7 +383,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_GEMM_CLDIR=0` | the GEMMs of 1^3 and patch convs' weight gradients read operands stored bf16 channels-last value by value (`=1`: only the patches'); default: 16 bytes a copy, the same bits |
 | `NWC_GEMM_PIPE=0`, `NWC_GEMM_ORD=0`, `NWC_NO_BFOLD=1`, `NWC_TINY_GEMM=1` | GPU GEMM: no software pipeline, A along k / B along n, no batch folding, tiny matmuls and 1x1 convs' weight gradients to one channel as GEMMs (`0`: those weight gradients to any few channels as sums) |
 | `NWC_NO_MAP_UNROLL=1`, `NWC_NO_TMAP=1`, `NWC_TMAP_MIX=0`, `NWC_QST_WIDE=0`, `NWC_QST_LAZY=0`, `NWC_QST_PACK=0`, `NWC_QST_MINB=n`, `NWC_NO_WARPRED=1`, `NWC_NO_COLRED=1`, `NWC_MAP_I64=1` | GPU maps: no 4-a-thread unroll, tiled transpose, tiled transpose of a map whose operands are in mixed layouts, a bf16 writer of 4-channel blocks 8 blocks a tile, its selects as branches, any writer's codes one a store (default 4 or 2), its blocks an SM asked (default 4), warp / column reductions, 32-bit indices |
-| `NWC_OUT_WHOLE=1` | GPU: outputs over 64 MB download in one copy in the step, not in pieces after it |
+| `NWC_OUT_WHOLE=1` | GPU: outputs over 32 MB download in one copy in the step, not in pieces after it |
 | `NWC_NO_SPARSE=1` | GPU: block-masked convs (`nt_sparse_begin`) computed in full, no tiles skipped |
 | `NWC_NO_CL=1` | GPU: row-major buffers instead of channels-last |
 | `NWC_NO_GNFUSE=1` | GPU: group-norm sums as their own reductions, not in the conv epilogue |

@@ -443,6 +443,8 @@ void nt_grad(nt loss, int n, const nt *wrt, nt *g)
             if (!list || !stack) nwc_fail("out of memory");
         }
         list[nl++] = t;
+        if (t->op == OP_CAST && t->a[0] == 1) continue;   /* nt_detach: nothing under it gets a gradient (a checkpointed step differentiates
+                                                             a hundred slabs, each on the kept, detached output of all before it) */
         for (int i = 0; i < t->nin; i++)
             if (!t->in[i]->gneed) t->in[i]->gneed = -1, stack[top++] = t->in[i];
     }

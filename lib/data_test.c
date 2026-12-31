@@ -763,6 +763,32 @@ static int test_zarr_vcd3d(void)
         bad |= e != 0;
         free(r), nt_arr_close(a);
     }
+    /* rank 4, a chunk a channel: [11, 5, 6, 9] in [1, 4, 4, 4] chunks, raw; channel 10's keys have two digits, one chunk is absent */
+    {
+        enum { Z = 5, Y = 6, X = 9 };
+        snprintf(d, sizeof d, "%s/sep", root), mk(d);
+        const char *m = "{\"zarr_format\":2,\"shape\":[11,5,6,9],\"chunks\":[1,4,4,4],\"dtype\":\"|u1\",\"compressor\":null,\"fill_value\":7,\"order\":\"C\",\"filters\":null}";
+        snprintf(p, sizeof p, "%s/.zarray", d), put(p, m, strlen(m));
+        uint8_t s4[64], r[Z * Y * X];
+        for (int ch = 0; ch < 11; ch++)
+            for (int k = 0; k < 2 * 2 * 3; k++) {
+                if (ch == 10 && k == 11) continue;
+                for (int i = 0; i < 64; i++) s4[i] = (uint8_t)(100 * ch + (k / 6 * 4 + i / 16) * 31 + (k / 3 % 2 * 4 + i / 4 % 4) * 5 + k % 3 * 4 + i % 4);
+                snprintf(p, sizeof p, "%s/%d.%d.%d.%d", d, ch, k / 6, k / 3 % 2, k % 3), put(p, s4, 64);
+            }
+        int e = 0;
+        for (int ch = 0; ch < 11; ch += 5) {
+            nt_arr *a = nt_arr_open_channel(d, ch);
+            if (!a || nt_arr_read(a, (int64_t[]){0, 0, 0, Z, Y, X}, NT_D_U8, r)) { printf("  a chunk a channel: %s\n", nt_data_error()), bad = 1, nt_arr_close(a); continue; }
+            for (int i = 0; i < Z * Y * X; i++) {
+                const int z = i / (Y * X), y = i / X % Y, x = i % X;
+                e += r[i] != (ch == 10 && z > 3 && y > 3 && x > 7 ? 7 : (uint8_t)(100 * ch + z * 31 + y * 5 + x));
+            }
+            nt_arr_close(a);
+        }
+        printf("  rank 4, a chunk a channel: %d voxels differ\n", e);
+        bad |= e != 0 || nt_arr_open(d) != nullptr || nt_arr_open_channel(d, 11) != nullptr;
+    }
     cleanup();
     return bad;
 }

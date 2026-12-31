@@ -3620,10 +3620,10 @@ static void enqueue_kernels(jprog *p, void **B)
 
 /* the step after the kernels, in stream order: outputs to their pinned buffers, reads kept on the device, then the
    assignments (dstp[i], or null when the value is already in the parameter) */
-/* an output past 64 MB in the arena downloads after the step in 32 MB pieces, outside its graph, each converted to the caller's
+/* an output past 32 MB in the arena downloads after the step in 32 MB pieces, outside its graph, each converted to the caller's
    floats while the next is on the bus (ssl_heads' 1.07 GB of features: the copy and the conversion overlap); NWC_OUT_WHOLE=1:
    one copy in the step */
-enum { OUT_BIG = 64 << 20, OUT_PIECE = 32 << 20, OUT_WIN = 8 };
+enum { OUT_BIG = 32 << 20, OUT_PIECE = 32 << 20, OUT_WIN = 8 };
 static int out_big(const jprog *p, const jroot *r)
 {
     static int whole = -1;

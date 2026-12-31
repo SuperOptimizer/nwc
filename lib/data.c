@@ -131,6 +131,7 @@ struct nt_arr {
                                               (crc32c-checked); crc: a chunk's bytes end in a crc32c */
     int64_t shard[3];
     int nch, chsel;   /* rank 4 [nch, z, y, x] with every channel in one chunk: nch, and the channel read (nt_arr_open_channel) */
+    int nsep;         /* rank 4 with a chunk a channel (v2): the channels; nch is 0 then, and the chunks read are channel chsel's */
     stype st;
     codec codec;
     double fill;
@@ -285,8 +286,9 @@ static int parse_meta(nt_arr *a, const jv *root)
         const jv *comp = jget(root, "compressor"), *ord = jget(root, "order"), *ds = jget(root, "dimension_separator"), *fv = jget(root, "fill_value"), *fl = jget(root, "filters");
         int64_t ls = 0, lc = 0;
         if (get34(jget(root, "shape"), a->shape, &ls, "shape") || get34(jget(root, "chunks"), a->chunk, &lc, "chunks")) return -1;
-        if ((ls > 0) != (lc > 0) || (ls > 0 && lc != ls) || ls > 4096) return fail("zarr rank 4: the leading (channel) axis must be one chunk");
-        a->nch = (int)ls;
+        if ((ls > 0) != (lc > 0) || (ls > 0 && lc != ls && lc != 1) || ls > 4096) return fail("zarr rank 4: the leading (channel) axis must be one chunk, or a chunk a channel");
+        if (ls > 1 && lc == 1) a->nsep = (int)ls;
+        else a->nch = (int)ls;
         if (parse_dtype(jstr(jget(root, "dtype")), &a->st, 0)) return -1;
         if (jstr(ord) && jstr(ord)[0] != 'C') return fail("zarr order F is not supported");
         if (fl && fl->t == 'a' && fl->n) return fail("zarr filters are not supported");
@@ -347,9 +349,10 @@ static nt_arr *arr_open(const char *path, int ch)
         goto out;
     }
     bad = parse_meta(a, &root);
-    if (!bad && a->nch == 0 && ch > 0) bad = fail("%s is rank 3: no channel %d", path, ch);
-    if (!bad && a->nch > 0 && ch < 0) bad = fail("%s is rank 4 (%d channels): open it with nt_arr_open_channel", path, a->nch);
-    if (!bad && a->nch > 0 && ch >= a->nch) bad = fail("%s has %d channels: no channel %d", path, a->nch, ch);
+    const int nc = a->nch ? a->nch : a->nsep;
+    if (!bad && nc == 0 && ch > 0) bad = fail("%s is rank 3: no channel %d", path, ch);
+    if (!bad && nc > 0 && ch < 0) bad = fail("%s is rank 4 (%d channels): open it with nt_arr_open_channel", path, nc);
+    if (!bad && nc > 0 && ch >= nc) bad = fail("%s has %d channels: no channel %d", path, nc, ch);
     a->chsel = ch < 0 ? 0 : ch;
 out:
     jfree(&root), free(txt), free(fn);
@@ -360,8 +363,8 @@ out:
 /* the object holding chunk (or shard) index c */
 static void okey(const nt_arr *a, const int64_t c[3], char *fn)
 {
-    char lead[4] = {0};   /* rank 4: the channel axis' one chunk */
-    if (a->nch) lead[0] = '0', lead[1] = (char)a->sep;
+    char lead[16] = {0};   /* rank 4: the channel axis' one chunk, or the channel's own */
+    if (a->nch || a->nsep) sprintf(lead, "%d%c", a->nsep ? a->chsel : 0, a->sep);
     if (a->v3 && a->prefix) sprintf(fn, "%s/c%c%s%lld%c%lld%c%lld", a->dir, a->sep, lead, (long long)c[0], a->sep, (long long)c[1], a->sep, (long long)c[2]);
     else sprintf(fn, "%s/%s%lld%c%lld%c%lld", a->dir, lead, (long long)c[0], a->sep, (long long)c[1], a->sep, (long long)c[2]);
 }
