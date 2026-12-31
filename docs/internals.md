@@ -899,6 +899,9 @@ allocate; now it plans 237 recomputed and 66 offloaded buffers under 10 GB in 5.
 stops with the sizes and exit status 2 (jit.c arena_alloc), not an abort.
 `NWC_PLAN=recompute|offload` allows one remedy only, `NWC_PLAN_VERBOSE=1` reports, `NWC_NO_PLAN=1` gives every buffer its own
 memory; `nt_mem_last()` returns the last plan's numbers.
+An input lives until its last reader, an 8-bit one too since 2026-12-31 (`NWC_PLAN_IN8=0`: to the end, as indices still do): a 1024^3 window
+of a scan is 1.07 GB that a net looks at once or twice. Reading 1024^3: a winding net 8.13 -> 7.06 GB,
+the 3D ink net 10.8 -> 9.7 (dry plans); the winding net at 512^3 on an RTX 5080 Laptop 1.02 -> .88 GB, 54 ms a read both ways, the same output.
 
 ### Remedies, the chooser, exactness (2026-12-11)
 

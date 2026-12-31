@@ -1593,7 +1593,9 @@ void nwc_plan(jprog *p)
         c.inarena[s] = q->kind == SB_TEMP || (q->kind == SB_INPUT && gpu);
         c.bytes[s] = al(nwc_slot_bytes(q));
         if (c.inarena[s]) naive += c.bytes[s];
-        c.pinned[s] = c.inarena[s] && (q->dt == NT_I32 || q->dt == NT_U8);
+        /* (indices stay for the whole program; an 8-bit input is data, a scan's cube, and goes after its last reader as an f32 one does:
+           1.07 GB of a 1024^3 window, held through a reading net that looks at it twice. NWC_PLAN_IN8=0: held, as before) */
+        c.pinned[s] = c.inarena[s] && (q->dt == NT_I32 || (q->dt == NT_U8 && (q->kind != SB_INPUT || (getenv("NWC_PLAN_IN8") && !atoi(getenv("NWC_PLAN_IN8"))))));
     }
     /* uses */
     const double bw = gpu ? 700e9 : 40e9, mac = gpu ? 40e12 : 0.4e12;

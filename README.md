@@ -436,6 +436,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_VRAM_RESERVE` | GPU memory the automatic budget leaves out of the plan (context, modules, graphs, tuner scratch; default max(512 MB, 4% of the device)) |
 | `NWC_PLAN` | `recompute`, `offload` or `compress`: allow one remedy only |
 | `NWC_PLAN_VERBOSE=1` | report the memory plan |
+| `NWC_PLAN_IN8=0` | hold an 8-bit input (a scan's cube) in the arena for the whole program, as before 2026-12-31, not until its last reader |
 | `NWC_PLAN_CHECK=1` | (debugging) check the rewritten step: every second version (a recompute's or an upload's) made before a kernel reads it; with `NWC_PLAN_WHO=b` a slot's origin, transfers, writers (and their buffers' versions), readers and the buffers packed into its memory; `NWC_PLAN_WHO=k<i>` kernel i's buffers. `NWC_NANWATCH=b` (with `NWC_NANCHECK=1 NWC_GRAPH=0`): the kernels before which slot b's count of non-finite values changes (`h<b>`: its hash), and which poisoned buffers share its memory |
 | `NWC_MEM_REPORT=1` | what the step's memory holds at its live peak, by role (stashed, working, workspaces, gradients, optimiser results), format and module, before and after the plan |
 | `NWC_MEM_WINDOW=0` | the planner recomputes single buffers only, not windows of the forward (every stashed buffer a stretch of 6, 24 or 96 kernels writes, recomputed together: checkpointing); `only`: windows alone (tests) |

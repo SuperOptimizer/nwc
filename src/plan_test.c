@@ -771,3 +771,43 @@ static int test_plan_cmp_exact(void)
     return bad || !hit || !ncmp[0] || !ncmp[1];
 }
 NWC_TEST_F(plan_cmp_exact, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* an 8-bit input (a scan's cube) goes after its last reader, as an f32 one does: a net that looks at it once needs less memory by its size
+   (NWC_PLAN_IN8=0: held to the end, as before), its answers the same bits over steps whose cubes differ */
+static int test_plan_in8(void)
+{
+    if (env_backend() == BK_REF || nwc_backend() != BK_GPU) return printf("  inputs are in the GPU's arena alone\n"), NWC_SKIP;
+    enum { S = 128, H = S / 2, C = 8, STEPS = 3, NL = 3 };
+    const int64_t n = (int64_t)S * S * S, m = (int64_t)H * H * H;
+    uint8_t *x = malloc((size_t)(n * STEPS));
+    float *o[2] = {malloc((size_t)(4 * m * STEPS)), malloc((size_t)(4 * m * STEPS))};
+    int64_t ar[2] = {0};
+    uint64_t h = 5;
+    for (int64_t i = 0; i < n * STEPS; i++) h = nwc_hash(h, (uint64_t)i), x[i] = (uint8_t)(h >> 40);
+    for (int a = 0; a < 2; a++) {
+        setenv("NWC_PLAN_IN8", a ? "1" : "0", 1);
+        nwc_jit_reset();
+        nt w[NL + 1];
+        for (int l = 0; l <= NL; l++) {
+            char nm[16];
+            snprintf(nm, sizeof nm, "in8.w%d", l);
+            w[l] = nt_param(nm, 5, (int64_t[]){l < NL ? C : 1, C, 3, 3, 3}), nt_init_he(w[l], C * 27, 90 + l);
+        }
+        for (int s = 0; s < STEPS; s++) {
+            nt_step_begin();
+            nt v = nt_muls(nt_cast(nt_pixel_unshuffle(nt_input(NT_U8, 5, (int64_t[]){1, 1, S, S, S}, x + n * s), (int[]){2, 2, 2}), NT_F32), 1. / 256);
+            for (int l = 0; l <= NL; l++) v = nt_conv(l ? nt_tanh(v) : v, w[l], (int[]){1, 1, 1}, (int[]){1, 1, 1}, nullptr, 1);
+            nt_out(v, o[a] + m * s);
+            nt_step_end();
+        }
+        ar[a] = nt_mem_last().arena;
+        nt_free_all();
+    }
+    unsetenv("NWC_PLAN_IN8"), nwc_jit_reset();
+    const int same = !memcmp(o[0], o[1], (size_t)(4 * m * STEPS)), moved = memcmp(o[1], o[1] + m, (size_t)(4 * m)) != 0;
+    const int ok = same && moved && ar[1] <= ar[0] - n * 9 / 10;
+    printf("  arena %.2f MB, the input held %.2f MB; %d steps the same bits: %s%s\n", (double)ar[1] / 1e6, (double)ar[0] / 1e6, STEPS, same ? "yes" : "no", ok ? "" : " FAIL");
+    free(x), free(o[0]), free(o[1]);
+    return !ok;
+}
+NWC_TEST_F(plan_in8, NWC_T_QUICK);
