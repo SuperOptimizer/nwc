@@ -337,6 +337,7 @@ typedef struct {
     int *ep;          /* by list index: an elementwise node a direct conv's epilogue computes from its output (find_epis), the conv's
                          list index + 1 (the conv gets no buffer); else 0 */
     char *bfm;   /* NWC_INF_BF16: the node's buffer stored bf16 by a QST kernel of its own value (null: none) */
+    char *few;   /* NWC_STORE_BF16: a field of 1 to 3 channels, in whatever shape (few_mark) */
     char *upd;   /* NWC_STORE_BF16: the node feeds only assignments (an optimiser's step: its moments, the new weights), through maps,
                     reductions and views (null: not computed) */
     int *vst_of;      /* by list index: a SUM over the channels a direct conv's epilogue computes per voxel (find_vstats), the
@@ -4145,6 +4146,24 @@ static int nwc_wino_f16(void)
     const char *e = getenv("NWC_WINO_F16");
     return e ? strcmp(e, "0") != 0 : s16_now() && nwc_gpu_arch() >= 1000;
 }
+/* the nodes that are fields of 1 to 3 channels: [n][c < 4][d][h][w], and what elementwise ops and views make of one in a shape without a
+   channel axis: a net's answer brought to [d][h][w], less its label there, is the loss's field still (a winding net's: the loss 1 % up) */
+static char *few_mark(const lw *L)
+{
+    const char *e = getenv("NWC_STORE_BF16_FEW");
+    char *few = calloc((size_t)L->g.n + 1, 1);
+    for (int j = 0; j < L->g.n && !(e && atoi(e)); j++) {
+        const nt_node *t = L->g.list[j];
+        const int view = t->op >= OP_RESHAPE && t->op <= OP_FLIP, ew = t->op >= OP_NEG && t->op <= OP_WHERE && !is_kernel_op(t);
+        if (t->rank == 5) few[j] = t->shape[1] < 4;
+        else for (int k = 0; (view || ew) && !is_leaf(t) && k < t->nin; k++) {
+            const nt_node *u = t->in[k];
+            const int a = u->lix - 1;
+            few[j] |= a >= 0 && a < j && L->g.list[a] == u && few[a] && (view || nwc_numel(u) == nwc_numel(t));
+        }
+    }
+    return few;
+}
 /* NWC_STORE_BF16: why node i's buffer stays f32 (a short reason), or null: stored bf16 */
 static const char *store_skip(lw *Lp, const int *mat, nt_node *const *roots, int nr, int i, double mb, int wide, int sbc)
 {
@@ -4164,7 +4183,7 @@ static const char *store_skip(lw *Lp, const int *mat, nt_node *const *roots, int
     if ((p->slot[s].cl && !wide) || t->rank < (wide ? 2 : 4) || (double)nwc_numel(t) * 4 < mb) return "size";
     /* (1 to 3 channels: a loss's fields, not features - a phase, its neighbours' differences, a direction. bf16's 8 bits are noise
        in a difference of neighbours, and the memory is small. NWC_STORE_BF16_FEW=1: rounded too, as before) */
-    if (t->rank == 5 && t->shape[1] < 4 && !(getenv("NWC_STORE_BF16_FEW") && atoi(getenv("NWC_STORE_BF16_FEW")))) return "few channels";
+    if (L.few && L.few[i]) return "few channels";
     if ((L.ep[i] && !(L.ep[i] > 0 && cv)) || L.absorb[i]) return "fused";
     if (L.stat_of[i] >= 0 || L.vst_of[i] >= 0 || L.m2_of[i] >= 0 || L.qsum[i] >= 0) return "stats";
     if ((L.gp && L.gp[i]) || (L.gs && L.gs[i]) || (L.bfm && L.bfm[i]) || (L.fq && L.fq[i]) || (L.sq && L.sq[i])) return "format";
@@ -5674,6 +5693,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
                 if (a >= 0 && a < n && L.g.list[a] == u->in[k]) crd[a] = 1;
             }
         }
+        if (mb > 0 && backend == BK_GPU) L.few = few_mark(&L);
         for (int i = 0; mb > 0 && backend == BK_GPU && i < n; i++)
             if (!crd[i] && !store_skip(&L, mat, roots, nr, i, mb, wide, sbc)) p->slot[L.slot[i]].dt = (nt_dtype)ST_BF16, nwc_store_bf16_last++;
         free(crd);
@@ -5815,7 +5835,7 @@ jprog *nwc_lower(int nr, nt_node *const *roots, const int *kinds, nt_node *const
     }
     if (getenv("NWC_KDUMP")) kdump(p);
     for (int s = 0; s < p->nslot; s++) p->slot[s].node = nullptr;   /* nodes die with the step */
-    free(mat), free(pure), free(sfed), free(nsh), free(L.absorb), free(L.slot), free(L.stat_of), free(L.vst_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm), free(L.upd), free(L.qab), free(L.qsk), free(L.vn), free(L.vnsk), free(L.qcs), free(L.qcq), free(L.qnost);
+    free(mat), free(pure), free(sfed), free(nsh), free(L.absorb), free(L.slot), free(L.stat_of), free(L.vst_of), free(L.m2_of), free(L.m2s), free(L.fq), free(L.fqx), free(L.sq), free(L.qsum), free(L.ep), free(L.gp), free(L.gs), free(L.epw), free(L.matw), free(L.bfm), free(L.upd), free(L.few), free(L.qab), free(L.qsk), free(L.vn), free(L.vnsk), free(L.qcs), free(L.qcq), free(L.qnost);
     release(&L.g);
     roofline(p);
     nwc_plan(p);   /* the arena: temporaries, and on the GPU the inputs too (plan.c) */

@@ -1492,6 +1492,12 @@ every crop, tensors under .99 holding 1 % of the squared norm at most. It clears
 - **f16 sums in the direct bf16 convs** (`mma` products with f16 accumulation, added to f32 sums a chunk at a time) and stores gathered 16 bytes
   at a time: tried and not landed (519fe27). No faster in the winding net or the ink net (1034-1048 against 1045-1061 ms a step at 512^3),
   and the ink net's loss on the same data came out at 1.65 for 1.09.
+- **Maps stored in bf16** (`NWC_STORE_BF16=MB`), a trained winding U-Net of 3.3 M parameters, four crops of 512^3: at 40 MB the gradient's
+  cosine to the same step with f32 maps is .999995 and more and the loss within .0004. At 4 MB the loss was .3 to 1.1 % too high (1.2024
+  for 1.1935): the net's one-channel answer stays f32 as `[1][1][d][h][w]`, but the loss brings it to `[d][h][w]`, takes its label off
+  and subtracts neighbours, and in that shape it was rounded. Such a field now stays f32 whatever its shape (`few_mark`): at 4 and at
+  .1 MB the loss is within .0005 and the cosine .99999, against .99996 between bf16 and f32 products. A dozen steps on noise had shown
+  no difference: check a setting at trained weights on real crops. RTX 5080 Laptop at 512^3: 237 -> 198 ms a step and 5.9 -> 3.2 GB.
 - **An idea, not built: a weight as the sum of two e4m3 terms**, the rounded weight and its rounded remainder, each a block-scaled mma pass on the
   same fp8 operand. It would take the 8-bit weights' error away at half of fp8's mma rate, by the rates (1021 against 256 products a clock an SM)
   still about twice bf16's; the activations' own rounding stays. An estimate: staging, memory and the second accumulation are not in it, and

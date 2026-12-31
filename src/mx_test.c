@@ -365,41 +365,50 @@ static int test_store_bf16_few(void)
 {
     if (!have_gpu()) return printf("  no GPU run time\n"), NWC_SKIP;
     enum { C = 8, S = 16, N = S * S * S };
-    float *x = malloc(sizeof *x * C * N), g[3][C], l[3];
+    float *x = malloc(sizeof *x * C * N), *f = malloc(sizeof *f * N);
     uint64_t h = 19;
+    int bad = 0;
     for (int i = 0; i < C * N; i++) h = nwc_hash(h, (uint64_t)i), x[i] = (float)((double)(h >> 11) * 0x1p-52 - 1) * 0.02f;
+    for (int i = 0; i < N; i++) f[i] = (float)(i % S) * 0.001f;
     setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "f32", 1);
     nwc_set_backend(BK_GPU);
-    int st[3];
-    for (int a = 0; a < 3; a++) {
-        if (a) setenv("NWC_STORE_BF16", "0.000001", 1);
-        if (a == 2) setenv("NWC_STORE_BF16_FEW", "1", 1);
-        nwc_jit_reset();
-        nt w = nt_param("sbf.w", 5, (int64_t[]){1, C, 1, 1, 1}), gw;
-        nt_param_set(w, (float[C]){1, -1, .5f, .25f, -.5f, 1, .75f, -.25f});
-        nt_step_begin();
-        nt p = nt_adds(nt_conv(nt_input(NT_F32, 5, (int64_t[]){1, C, S, S, S}, x), w, nullptr, (int[]){0, 0, 0}, nullptr, 1), 20);
-        nt ls = nt_const(0);
-        for (int ax = 2; ax < 5; ax++) {
-            int64_t lo[5] = {0}, hi[5] = {1, 1, S, S, S}, l2[5] = {0}, h2[5] = {1, 1, S, S, S};
-            lo[ax] = 1, h2[ax] = S - 1;
-            nt d = nt_sub(nt_slice(p, lo, hi), nt_slice(p, l2, h2));
-            ls = nt_add(ls, nt_sum_all(nt_square(d)));
+    for (int flat = 0; flat < 2; flat++) {   /* (flat: brought to [S][S][S], a label taken off it there, as a loss does) */
+        float g[3][C], l[3];
+        int st[3];
+        for (int a = 0; a < 3; a++) {
+            if (a) setenv("NWC_STORE_BF16", "0.000001", 1);
+            if (a == 2) setenv("NWC_STORE_BF16_FEW", "1", 1);
+            nwc_jit_reset();
+            nt w = nt_param("sbf.w", 5, (int64_t[]){1, C, 1, 1, 1}), gw;
+            nt_param_set(w, (float[C]){1, -1, .5f, .25f, -.5f, 1, .75f, -.25f});
+            nt_step_begin();
+            nt p = nt_conv(nt_input(NT_F32, 5, (int64_t[]){1, C, S, S, S}, x), w, nullptr, (int[]){0, 0, 0}, nullptr, 1);
+            p = flat ? nt_adds(nt_sub(nt_reshape(p, 3, (int64_t[]){S, S, S}), nt_input(NT_F32, 3, (int64_t[]){S, S, S}, f)), 20) : nt_adds(p, 20);
+            nt ls = nt_const(0);
+            for (int ax = 2; ax < 5; ax++) {
+                int64_t lo[5] = {0}, hi[5] = {1, 1, S, S, S}, l2[5] = {0}, h2[5] = {1, 1, S, S, S};
+                const int o = flat ? 2 : 0;
+                lo[ax] = 1, h2[ax] = S - 1;
+                nt d = nt_sub(nt_slice(p, lo + o, hi + o), nt_slice(p, l2 + o, h2 + o));
+                ls = nt_add(ls, nt_sum_all(nt_square(d)));
+            }
+            nt_grad(ls, 1, &w, &gw);
+            nt_out(ls, &l[a]), nt_out(gw, g[a]);
+            nt_step_end();
+            st[a] = nwc_store_bf16_last;
+            unsetenv("NWC_STORE_BF16"), unsetenv("NWC_STORE_BF16_FEW");
+            nt_free_all();
         }
-        nt_grad(ls, 1, &w, &gw);
-        nt_out(ls, &l[a]), nt_out(gw, g[a]);
-        nt_step_end();
-        st[a] = nwc_store_bf16_last;
-        nt_free_all();
+        double e[3] = {0}, m = 0;
+        for (int i = 0; i < C; i++) m += (double)g[0][i] * g[0][i], e[1] += ((double)g[1][i] - g[0][i]) * ((double)g[1][i] - g[0][i]), e[2] += ((double)g[2][i] - g[0][i]) * ((double)g[2][i] - g[0][i]);
+        e[1] = sqrt(e[1] / m), e[2] = sqrt(e[2] / m);
+        const int ok = e[1] < 2e-3 && e[2] > 10 * e[1] && st[2] > st[1];
+        printf("  %s: gradient's error to f32: %.1e (%d stored bf16), as it was %.1e (%d); loss %g %g %g%s\n", flat ? "[d][h][w]" : "one channel", e[1], st[1], e[2], st[2], l[0], l[1], l[2], ok ? "" : " FAIL");
+        bad |= !ok;
     }
-    unsetenv("NWC_GEMM"), unsetenv("NWC_PREC"), unsetenv("NWC_STORE_BF16"), unsetenv("NWC_STORE_BF16_FEW");
-    nwc_set_backend(nwc_backend_default()), nwc_jit_reset(), free(x);
-    double e[3] = {0}, m = 0;
-    for (int i = 0; i < C; i++) m += (double)g[0][i] * g[0][i], e[1] += ((double)g[1][i] - g[0][i]) * ((double)g[1][i] - g[0][i]), e[2] += ((double)g[2][i] - g[0][i]) * ((double)g[2][i] - g[0][i]);
-    e[1] = sqrt(e[1] / m), e[2] = sqrt(e[2] / m);
-    const int ok = e[1] < 2e-3 && e[2] > 10 * e[1] && st[2] > st[1];
-    printf("  gradient's error to f32: %.1e (%d stored bf16), as it was %.1e (%d); loss %g %g %g%s\n", e[1], st[1], e[2], st[2], l[0], l[1], l[2], ok ? "" : " FAIL");
-    return !ok;
+    unsetenv("NWC_GEMM"), unsetenv("NWC_PREC");
+    nwc_set_backend(nwc_backend_default()), nwc_jit_reset(), free(x), free(f);
+    return bad;
 }
 NWC_TEST_F(store_bf16_few, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_GEMM itself) */
 /* ... but never a sine's or cosine's argument: a phase of some 50 turns (a GEMM's output, through a map), forward and gradient */
