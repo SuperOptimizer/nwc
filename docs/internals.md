@@ -1009,7 +1009,7 @@ blocks) and fills the outputs of inactive blocks as `empty` says; it is approxim
 
 **Readers** (`lib/data.c`): zarr v3 `sharding_indexed` (inner chunks of a shard, the index at the end or start, its `bytes` +
 `crc32c` codecs checked; absent chunks, `~0` in the index, and absent shards read as the fill value), the `crc32c` codec and
-`volcomp` (`third_party/volcomp/volcomp.h`, ultra's MIT single-header codec, 128^3 chunks; the scroll corpus stores every
+`volcomp` (`third_party/volcomp/volcomp.h`, volume-compressor's single header, 1.5.0, every mode it has; 128^3 chunks; the scroll corpus stores every
 level as shards of 1024^3 holding volcomp chunks of 128^3). The decode unit is the inner chunk; a shard's index is read once
 (pread of its tail) and kept, a chunk's bytes are one pread. A read's chunks are fetched and decoded on `NT_READ_THREADS`
 threads (default: the CPUs, at most 32) into the array's LRU cache of decoded chunks (`NT_ZARR_CACHE_MB`, default 1 GB;
@@ -1018,9 +1018,9 @@ u8 / u16 to f32 rows convert without the generic per-element path. A u8 volcomp 
 `nt_arr_cache(a, 0)`: every box of 8 chunks and more, from the second read on) goes past the cache: a layer of chunks at a time straight
 into a buffer of 130 planes, of the rim's chunks only the 16^3 blocks the box and its deblocking touch, deblocked there and copied
 out, all steps on all threads; the same bytes. A window of 1024^3 at q 8 (PHercParis3, 2.4 um): 6.0 to 7.4 -> 2.2 to 2.9 core-seconds
-(half of it had been the deblocking, one thread's work), 1.2 GB less memory. `nwc test zarr_shard zarr_volcomp zarr_volcomp_box`: sharded fixtures
+(half of it had been the deblocking, one thread's work), 1.2 GB less memory. `nwc test zarr_shard zarr_volcomp zarr_volcomp_box zarr_volcomp_modes`: sharded fixtures
 written in C (raw, zstd, blosc, gzip inner codecs, crc32c, index at either end, an absent chunk and shard, a corrupt index
-refused), lossless volcomp read back exactly, and a net over a sharded volcomp volume equal to the same volume from host memory,
+refused), lossless volcomp read back exactly, a winding volume's two arrays (modes "predict" and "labels") too, and a net over a sharded volcomp volume equal to the same volume from host memory,
 dense and with a sharded mask (tiles placed, batches of 2).
 
 **Active tiles** (`src/tile.c`): the tiles to run are the grid's tiles the mask does not call empty, a compacted list in grid

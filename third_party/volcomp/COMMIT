@@ -1,2 +1,2 @@
-https://github.com/SuperOptimizer/ultra 78a7b66bfdd3bb081400877f7bc5bb5070e6f94e
-volcomp.h (format version 1, revision 5; ultra/third_party/volcomp.h), unmodified. A change is made here first, then in ultra, recon, ufsm and max: all the same bytes
+https://github.com/SuperOptimizer/volume-compressor 444bb3ece58fdf551a93875eca0d7db5ab0cadba
+volcomp.h (version 1.5.0, format revision 6) with faster encoder loops (the same bytes: the bit writer stores words, the tANS lanes stay in registers), the same file as tools/uw/volcomp.h in max. A change of the decoder or the format is made in volume-compressor first

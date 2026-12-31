@@ -657,6 +657,67 @@ static int test_zarr_volcomp_box(void)
 }
 NWC_TEST_F(zarr_volcomp_box, NWC_T_QUICK);
 
+/* a dense winding volume's two arrays, one shard each: windings (int32, volcomp's mode "predict") and kinds (u8, mode "labels", 5 where a chunk is absent) come back exactly, through the chunk
+   cache and past it, on and off the chunk grid */
+static int32_t vm_wind(int z, int y, int x) { return (int32_t)(256 * (sqrt((y - 90.0) * (y - 90.0) + (x - 40.0 - z * 0.1) * (x - 40.0 - z * 0.1)) / 7) + 3 * sin(z * 0.2)) - 900; }
+static uint8_t vm_kind(int z, int y, int x) { return y >= 128 && x >= 128 ? 5 : (uint8_t)((vm_wind(z, y, x) >> 5 & 3) | (x * 31 + y * 17 + z) % 97 / 96 << 6); }
+static int test_zarr_volcomp_modes(void)
+{
+    char root[] = "/tmp/nwc-zarr-XXXXXX", d[400], p[420], meta[1600];
+    if (!mkdtemp(root)) return 1;
+    snprintf(dirs[ndirs++], 300, "%s", root);
+    enum { NZ = 128, NY = 200, NX = 256 };
+    int bad = 0;
+    int32_t *w = malloc(sizeof *w * NZ * NY * NX), *ch = malloc(sizeof *ch * VOLCOMP_CHUNK_VOXELS);
+    uint8_t *kc = malloc(VOLCOMP_CHUNK_VOXELS);
+    for (int a = 0; a < 2; a++) {
+        snprintf(d, sizeof d, "%s/%s", root, a ? "kinds" : "winding"), mk(d);
+        snprintf(meta, sizeof meta,
+                 "{\"zarr_format\":3,\"node_type\":\"array\",\"shape\":[%d,%d,%d],\"data_type\":\"%s\",\"chunk_grid\":{\"name\":\"regular\","
+                 "\"configuration\":{\"chunk_shape\":[128,256,256]}},\"chunk_key_encoding\":{\"name\":\"default\",\"configuration\":{\"separator\":\"/\"}},"
+                 "\"fill_value\":%d,\"codecs\":[{\"name\":\"sharding_indexed\",\"configuration\":{\"chunk_shape\":[128,128,128],\"codecs\":[{\"name\":"
+                 "\"volcomp\",\"configuration\":{\"mode\":\"%s\"}}],\"index_codecs\":[{\"name\":\"bytes\",\"configuration\":{\"endian\":\"little\"}},"
+                 "{\"name\":\"crc32c\"}],\"index_location\":\"end\"}}]}",
+                 NZ, NY, NX, a ? "uint8" : "int32", a ? 5 : 0, a ? "labels" : "predict");
+        snprintf(p, sizeof p, "%s/zarr.json", d), put(p, meta, strlen(meta));
+        void *encs[4] = {0};
+        size_t len[4];
+        for (int i = 0; i < (a ? 3 : 4); i++) {   /* (the kinds' last chunk: absent) */
+            for (int j = 0; j < (int)VOLCOMP_CHUNK_VOXELS; j++) {
+                const int z = j >> 14, y = i / 2 * 128 + (j >> 7 & 127), x = i % 2 * 128 + (j & 127);
+                ch[j] = vm_wind(z, y, x), kc[j] = vm_kind(z, y, x);
+            }
+            encs[i] = malloc(VOLCOMP_TYPED_ENCODE_BOUND);
+            const volcomp_status s = a ? volcomp_labels_encode(kc, encs[i], VOLCOMP_TYPED_ENCODE_BOUND, &len[i])
+                                       : volcomp_encode_typed_pred(ch, VOLCOMP_DTYPE_I32, 0, encs[i], VOLCOMP_TYPED_ENCODE_BOUND, &len[i]);
+            if (s != VOLCOMP_OK) bad = 1, printf("  encode failed\n");
+        }
+        for (const char *q = "/c\0/c/0\0/c/0/0\0"; *q; q += strlen(q) + 1) snprintf(p, sizeof p, "%s%s", d, q), mk(p);
+        snprintf(p, sizeof p, "%s/c/0/0/0", d), put_shard(p, 4, encs, len, 0);
+        for (int i = 0; i < 4; i++) free(encs[i]);
+        for (int cached = 0; cached < 2; cached++) {
+            nt_arr *r = nt_arr_open(d);
+            if (!r) return printf("  open: %s\n", nt_data_error()), cleanup(), 1;
+            nt_arr_cache(r, cached ? 1ll << 30 : 0);
+            int64_t diff = 0;
+            const int64_t box[2][6] = {{0, 0, 0, NZ, NY, NX}, {17, 60, 101, 90, 131, 150}};
+            for (int k = 0; k < 2; k++) {
+                const int64_t *c = box[k];
+                if (nt_arr_read(r, c, a ? NT_D_U8 : NT_D_F32, w)) bad = 1, printf("  read: %s\n", nt_data_error());
+                for (int64_t i = 0; i < c[3] * c[4] * c[5]; i++) {
+                    const int z = (int)(c[0] + i / (c[4] * c[5])), y = (int)(c[1] + i / c[5] % c[4]), x = (int)(c[2] + i % c[5]);
+                    diff += a ? ((uint8_t *)w)[i] != vm_kind(z, y, x) : ((float *)w)[i] != (float)vm_wind(z, y, x);
+                }
+            }
+            printf("  %s, %s the cache: %lld cells differ\n", a ? "kinds" : "windings", cached ? "through" : "past", (long long)diff);
+            bad |= diff != 0, nt_arr_close(r);
+        }
+    }
+    free(w), free(ch), free(kc), cleanup();
+    return bad;
+}
+NWC_TEST_F(zarr_volcomp_modes, NWC_T_QUICK);
+
 /* vc-delta3d (third_party/vc_delta3d): three real chunks of a rank-4 [6, z, y, x] u8 fibre-prediction zarr (lib/testdata, see its
    README), each channel read through nt_arr_open_channel against the FNV-1a 64 of the Python decoder's output (vc-delta3d 0.3.2,
    numcodecs Delta3D(channel_axis="first")): byte for byte. Then a rank-3 u8 array encoded by the vendored encoder, read back. */
