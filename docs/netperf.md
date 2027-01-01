@@ -554,6 +554,30 @@ All weight gradients of the step, two rounds: 195.7, 214.4 -> 176.3, 178.7 ms (t
 124.1). The gradient at trained weights on six real crops of 512^3: cosine 1.0000000 to the old forms' on each, .99917 at the least to full f32's,
 as before.
 
+The step, three rounds in turns (ms: a fifth of the steps under it, the fastest, the median; the card's own time a step in each round):
+
+| | a fifth under | fastest | median | card |
+|---|---|---|---|---|
+| all of it off | 613 | 604 | 623 | 635.0, 675.2, 622.7 |
+| all of it on (the default) | 576 | 565 | 604 | 600.1, 584.4, 666.3 |
+| on, Muon a matrix at a time (`NWC_NS_GRAM=0`) | 584 | 577 | 592 | 648.8, 587.5, 593.2 |
+| on, and the convs' gradients in e4m3 | 540 | 527 | 550 | 556.0, 545.6, 552.2 |
+
+So 1809 kernels fewer in Muon gain nothing that shows over the spread.
+
+- **The gradients alone in 8 bits** (`NWC_PREC_SET` with the line `* .8.8.`; not the default): 6 % of the step. At trained weights on the six
+  crops the gradient's cosine is .99998 and more to the bf16 step's and .99908 at the least to full f32's (.99917 without): it passes the .999 test,
+  with little room, and its length is .3 to .7 % short on every crop. Six crops and no loss curve: another mix passed by as little
+  on four crops and failed on eight fresh ones (internals.md, "Low precision in training: what holds").
+- **A weight as the sum of two e4m3 terms**, by estimate only, not built: two passes at the 8-bit rate are 61 TMAC/s for bf16's 32.5. The 64-channel convs run
+  through Winograd at .8 to 1.0 of a direct bf16 floor already, which two 8-bit passes at Studio's 1.7 times their floor would not beat; the
+  24 x 24 ones would win some 3 ms each, 2 % of the step in all, and the activations' own rounding stays.
+- `NWC_STORE_BF16=4`, `NWC_GRAPHOPT=1`, `NWC_GRAPH=0` on the net before its norms were rewritten, three rounds on a busy machine: 764, 785, 749 ms as it is; 768,
+  734, 839; 776, 842, 775; 881, 876, 797. None wins.
+
+Left: 8 x 24 at 256^3, whose input is the 8-bit volume, 15 ms at a floor of 3.8 (staged a value at a time; loading its other operand by rows
+changed nothing), and the stores to bf16, 27 - 31 ms at a floor of 20.
+
 ## Per net: the 10 kernels losing the most time to their floor
 
 #### wind96, train (1x4x128x128x128): 277.7 ms a step, kernels 242.2 ms, floor 102.03 ms (step x2.7, kernels x2.4), 1416 GMAC, 53.56 GB
