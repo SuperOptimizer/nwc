@@ -161,7 +161,7 @@ static void muon_step(nt_opt *o, int i, nt g, nt lr)
     pset(o, i, nt_sub(pf, nt_mul(nt_muls(lr, scale), nt_reshape(x, nt_rank(p), p->shape))));
 }
 
-/* NorMuon's five Newton-Schulz iterations (X = a X + (b A + c A A) X, A = X X^T) on n matrices X_0 = sc[i] x[i] [Co][K], in
+/* NorMuon's (and Muon's, below) five Newton-Schulz iterations (X = a X + (b A + c A A) X, A = X X^T) on n matrices X_0 = sc[i] x[i] [Co][K], in
    place (x[i] becomes X_5). The scale sc (1 / (|x|_F + 1e-7)) is applied to the Co x Co factors, never to x itself: x X^T
    scaled by sc^2, the first left factor by sc, so no normalised copy of x is written.
    A matrix of at most NS_GRAM rows and K >= 3 Co takes them in the Gram space (every A_t and the polynomials of it commute):
@@ -171,23 +171,27 @@ static void muon_step(nt_opt *o, int i, nt g, nt lr)
    Those Co x Co iterations run batched, the matrices zero-padded to the largest Co (a zero row block stays zero: B = 0
    there, and the padding of Q is sliced off). The others (Co > NS_GRAM: the up-convs, K ~ 4 Co) iterate in X space
    (NWC_GEMM's precision) as X <- (a I + B) X: one product, the a X term folded into the Co x Co factor (no K-wide map).
-   NWC_NS_GRAM=0: all in X space. */
+   NWC_NS_GRAM=0: all in X space.
+   any (Muon): matrices of every shape. One of more rows than columns is iterated as its transpose (X p(X^T X) = p(X X^T) X, the
+   factors K x K: an up-conv's 1024 x 160 made products of 1024^3 before), and the Gram space takes all of at most NS_GRAM rows or columns. */
 enum { NS_GRAM = 192 };
 static nt eye(int64_t n, int rank)
 {
     nt I = nt_cast(nt_eq(nt_reshape(nt_arange(n), 2, (int64_t[]){n, 1}), nt_reshape(nt_arange(n), 2, (int64_t[]){1, n})), NT_F32);
     return rank == 2 ? I : nt_reshape(I, 3, (int64_t[]){1, n, n});
 }
-static void newton_schulz(int n, nt *x, const nt *sc)
+static void newton_schulz(int n, nt *x, const nt *sc, int any)
 {
     const double a = 3.4445, b = -4.7750, c = 2.0315;
     const char *e = getenv("NWC_NS_GRAM");
     const int gram = !(e && !strcmp(e, "0"));
     int *gi = malloc(sizeof *gi * (size_t)(n + 1)), ng = 0;
+    char *tall = calloc((size_t)n + 1, 1);
     int64_t cp = 0;
     for (int i = 0; i < n; i++) {
+        if (any && x[i]->shape[0] > x[i]->shape[1]) tall[i] = 1, x[i] = nt_transpose(x[i], 0, 1);
         const int64_t co = x[i]->shape[0], k = x[i]->shape[1];
-        if (gram && co <= NS_GRAM && k >= 3 * co && co > 1) {
+        if (gram && co <= NS_GRAM && (any || (k >= 3 * co && co > 1))) {
             gi[ng++] = i;
             if (co > cp) cp = co;
             continue;
@@ -231,7 +235,32 @@ static void newton_schulz(int n, nt *x, const nt *sc)
             x[gi[j]] = nt_matmul_f32(nt_mul(q, sc[gi[j]]), X);
         }
     }
-    free(gi);
+    for (int i = 0; i < n; i++)
+        if (tall[i]) x[i] = nt_transpose(x[i], 0, 1);
+    free(gi), free(tall);
+}
+/* muon_step for all matrices at once, their iterations together (newton_schulz): the same update. The winding net's 77 matrices took 1045 products
+   of 15 a matrix, one after the other */
+static void muon_all(nt_opt *o, const nt *g, nt lr)
+{
+    nt *x = malloc(sizeof *x * 2 * (size_t)(o->n + 1)), *sc = x + o->n + 1;
+    int *mi = malloc(sizeof *mi * (size_t)(o->n + 1)), nm = 0;
+    for (int i = 0; i < o->n; i++) {
+        nt p = o->p[i];
+        if (nt_rank(p) < 2) continue;
+        nt mom = nt_add(nt_muls(o->m[i], o->momentum), g[i]);
+        nt_assign(o->m[i], mom);
+        x[nm] = nt_reshape(nt_add(g[i], nt_muls(mom, o->momentum)), 2, (int64_t[]){p->shape[0], nt_numel(p) / p->shape[0]});
+        sc[nm] = nt_recip(nt_adds(nt_sqrt(nt_sum_all(nt_square(x[nm]))), 1e-7)), mi[nm++] = i;
+    }
+    newton_schulz(nm, x, sc, 1);
+    for (int j = 0; j < nm; j++) {
+        nt p = o->p[mi[j]];
+        const double co = (double)p->shape[0], k = (double)nt_numel(p) / co;
+        nt pf = o->wd != 0 ? nt_sub(p, nt_mul(nt_muls(lr, o->wd), p)) : p;
+        pset(o, mi[j], nt_sub(pf, nt_mul(nt_muls(lr, sqrt(fmax(1.0, co / k))), nt_reshape(x[j], nt_rank(p), p->shape))));
+    }
+    free(x), free(mi);
 }
 
 /* NorMuon for one matrix (ultra opt.c normuon / pc_grad, kind 1): see nt.h. c2 = 1 / (1 - beta2^t). Before the
@@ -298,13 +327,16 @@ void nt_opt_step(nt_opt *o, const nt *g)
         int *mi = malloc(sizeof *mi * (size_t)(o->n + 1)), nm = 0;
         for (int i = 0; i < o->n; i++)
             if (nt_rank(o->p[i]) >= 2) mi[nm] = i, x[nm] = normuon_pre(o, i, g[i], &ss[nm], &sc[nm]), nm++;
-        newton_schulz(nm, x, sc);
+        newton_schulz(nm, x, sc, 0);
         for (int j = 0; j < nm; j++) normuon_step(o, mi[j], g[mi[j]], x[j], ss[j], lr, c2);
         free(x), free(mi);
     }
+    const char *me = getenv("NWC_NS_GRAM");
+    const int mall = o->kind == NT_MUON && !(me && !strcmp(me, "0"));   /* (0: a matrix at a time in X space, as before) */
+    if (mall) muon_all(o, g, lr);
     for (int i = 0; i < o->n; i++) {
         if (o->kind == NT_MUON && nt_rank(o->p[i]) >= 2) {
-            muon_step(o, i, g[i], lr);
+            if (!mall) muon_step(o, i, g[i], lr);
             continue;
         }
         if (o->kind == NT_NORMUON && nt_rank(o->p[i]) >= 2) continue;

@@ -311,6 +311,87 @@ static int test_muon_exact(void)
 }
 NWC_TEST_F(muon_exact, NWC_T_QUICK);
 
+/* three Muon steps on matrices of every shape at once (one row, one column, tall, square, wide, a conv's rank 5, more rows than
+   the Gram space takes) against the formula in double: their iterations run together, tall ones as their transposes (optim.c
+   newton_schulz) */
+static void mu_ref(int co, int k, const double *x0, double *out)   /* (x0 normalised -> five iterations in X space) */
+{
+    double *A = malloc(sizeof *A * (size_t)(2 * co * co + co * k)), *B = A + co * co, *Y = B + co * co;
+    memcpy(out, x0, sizeof *out * (size_t)(co * k));
+    for (int it = 0; it < 5; it++) {
+        for (int i = 0; i < co; i++)
+            for (int j = 0; j < co; j++) {
+                double t = 0;
+                for (int q = 0; q < k; q++) t += out[i * k + q] * out[j * k + q];
+                A[i * co + j] = t;
+            }
+        for (int i = 0; i < co; i++)
+            for (int j = 0; j < co; j++) {
+                double t = 0;
+                for (int q = 0; q < co; q++) t += A[i * co + q] * A[q * co + j];
+                B[i * co + j] = -4.7750 * A[i * co + j] + 2.0315 * t;
+            }
+        for (int i = 0; i < co; i++)
+            for (int q = 0; q < k; q++) {
+                double t = 3.4445 * out[i * k + q];
+                for (int j = 0; j < co; j++) t += B[i * co + j] * out[j * k + q];
+                Y[i * k + q] = t;
+            }
+        memcpy(out, Y, sizeof *out * (size_t)(co * k));
+    }
+    free(A);
+}
+static int test_muon_shapes(void)
+{
+    enum { NP = 8, T = 3, NM = 200 * 220 };
+    static const int64_t sh[NP][5] = {{1, 5}, {5, 1}, {12, 4}, {7, 7}, {4, 12}, {6, 3, 3, 3, 3}, {40, 32}, {200, 220}};
+    static const int rk[NP] = {2, 2, 2, 2, 2, 5, 2, 2};
+    static float w0[NP][NM], gv[NP][NM], got[NM];
+    static double p[NP][NM], mom[NP][NM], X[NM], Y[NM];
+    nt W[NP];
+    memset(mom, 0, sizeof mom);
+    for (int j = 0; j < NP; j++) {
+        char nm[8];
+        snprintf(nm, sizeof nm, "ms%d", j);
+        W[j] = nt_param(nm, rk[j], sh[j]);
+        for (int64_t i = 0; i < nt_numel(W[j]); i++) p[j][i] = w0[j][i] = (float)((int)(nwc_hash(3 + (uint64_t)j, (uint64_t)i) % 2001) - 1000) / 1000;
+        nt_param_set(W[j], w0[j]);
+    }
+    nt_opt o;
+    nt_opt_init(&o, NT_MUON, NP, W);
+    o.lr = 0.05, o.wd = 0.02;
+    for (int s = 0; s < T; s++) {
+        nt_step_begin();
+        nt g[NP];
+        for (int j = 0; j < NP; j++) {
+            const int64_t n = nt_numel(W[j]), co = sh[j][0], k = n / co;
+            for (int64_t i = 0; i < n; i++) gv[j][i] = (float)((int)(nwc_hash(100 + (uint64_t)(s * NP + j), (uint64_t)i) % 2001) - 1000) / 500;
+            g[j] = nt_input(NT_F32, rk[j], sh[j], gv[j]);
+            double ss = 0;
+            for (int64_t i = 0; i < n; i++) mom[j][i] = 0.95 * mom[j][i] + gv[j][i], X[i] = gv[j][i] + 0.95 * mom[j][i], ss += X[i] * X[i];
+            for (int64_t i = 0; i < n; i++) X[i] /= sqrt(ss) + 1e-7;
+            mu_ref((int)co, (int)k, X, Y);
+            for (int64_t i = 0; i < n; i++) p[j][i] = p[j][i] * (1 - 0.05 * 0.02) - 0.05 * sqrt(fmax(1.0, (double)co / (double)k)) * Y[i];
+        }
+        nt_opt_step(&o, g);
+        nt_step_end();
+    }
+    int bad = 0;
+    for (int j = 0; j < NP; j++) {
+        const int64_t n = nt_numel(W[j]);
+        nt_param_get(W[j], got);
+        double e = 0;
+        for (int64_t i = 0; i < n; i++) e = fmax(e, fabs(got[i] - p[j][i]));
+        /* (200 x 220 stays in X space, in NWC_GEMM's precision) */
+        const double lim = j == NP - 1 && getenv("NWC_GEMM") && strcmp(getenv("NWC_GEMM"), "f32") ? 2e-2 : 2e-5;
+        printf("  %lld x %lld: max error %.1e\n", (long long)sh[j][0], (long long)(n / sh[j][0]), e);
+        bad |= !fp_le(e, lim);
+    }
+    nt_opt_free(&o);
+    return bad;
+}
+NWC_TEST_F(muon_shapes, NWC_T_QUICK);
+
 /* three NorMuon steps (ultra src/opt.c kind 1) on a 3x8 matrix whose last row never has a gradient (a dead row: not counted in the
    RMS rescale), plus an Adam bias, against the formula in double */
 static int normuon_case(int K)   /* K 8: Newton-Schulz in X space; 16: in the Gram space (optim.c newton_schulz) */
