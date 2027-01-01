@@ -405,7 +405,7 @@ int ink_find_direction(ink_model *m, const uint8_t *vol, int64_t D, int64_t H, i
         nt_step_begin();
         nt a, b, xi = nt_input(NT_F32, 5, (int64_t[]){2, 1, ND, T, T}, x);
         ink_use(m);
-        autofocus(xi, "focus_volumetric", &a), autofocus(xi, "focus_planar", &b);
+        ink_gn_once = 1, autofocus(xi, "focus_volumetric", &a), autofocus(xi, "focus_planar", &b), ink_gn_once = 0;
         nt_out(nt_sigmoid(nt_muls(nt_add(a, b), 0.5)), l);
         nt_step_end();
         s[0] += l[0], s[1] += l[1], n++;

@@ -188,10 +188,22 @@ nt ink_ln(nt x, const char *pre, double eps)
     const int64_t c = nt_dim(x, -1);
     return nt_layer_norm(x, ink_P1(c, -1, "%s.weight", pre), ink_P1(c, 0, "%s.bias", pre), eps);
 }
+/* GroupNorm. ink_gn_once (ink_forward sets it while a net that only reads is laid out; INK_GN=0, 1: never, always): both sums in one pass over the map, where nt_group_norm's second waits for the first's mean, and the mean and deviation made for every
+   voxel where the map is read, a handful of operations more in place of two launches a norm. The mean of x^2 less the mean's square cancels where |mean| >> deviation: a conv's answers have means of their deviations' size or less */
+_Thread_local int ink_gn_once;
 nt ink_gn(nt x, const char *pre, int groups, double eps)
 {
-    const int64_t c = nt_dim(x, 1);
-    return nt_group_norm(x, groups, ink_P1(c, -1, "%s.weight", pre), ink_P1(c, 0, "%s.bias", pre), eps);
+    const char *e = getenv("INK_GN");
+    const int64_t C = nt_dim(x, 1);
+    if (!(e && *e ? atoi(e) : ink_gn_once)) return nt_group_norm(x, groups, ink_P1(C, -1, "%s.weight", pre), ink_P1(C, 0, "%s.bias", pre), eps);
+    const int r = nt_rank(x);
+    const int64_t N = nt_dim(x, 0), G = groups, m = nt_numel(x) / (N * C), n = m * (C / G), g4[4] = {N, G, 1, 1}, c4[4] = {N, G, C / G, m};
+    int64_t s[NT_MAXDIM], c[NT_MAXDIM];
+    for (int i = 0; i < r; i++) s[i] = nt_dim(x, i), c[i] = i == 1 ? C : 1;
+    nt v = nt_reshape(x, 3, (int64_t[]){N, G, n}), u = nt_sum(v, 4, 1), q = nt_sum(nt_square(v), 4, 1);
+    u = nt_muls(nt_reshape(nt_expand(nt_reshape(u, 4, g4), 4, c4), r, s), 1. / (double)n), q = nt_muls(nt_reshape(nt_expand(nt_reshape(q, 4, g4), 4, c4), r, s), 1. / (double)n);
+    nt y = nt_mul(nt_sub(x, u), nt_rsqrt(nt_adds(nt_max(nt_sub(q, nt_square(u)), nt_const(0)), eps)));
+    return nt_add(nt_mul(y, nt_reshape(ink_P1(C, -1, "%s.weight", pre), r, c)), nt_reshape(ink_P1(C, 0, "%s.bias", pre), r, c));
 }
 nt ink_sl(nt x, int axis, int64_t lo, int64_t hi)
 {
@@ -302,7 +314,7 @@ void ink_model_free(ink_model *m)
 }
 int64_t ink_model_nparams(const ink_model *m) { return m->nparams; }
 int ink_model_batch(const ink_model *m) { return m->batch; }
-nt ink_forward(ink_model *m, nt x) { return ink_use(m), OPS[m->p->fam]->forward(m, x); }
+nt ink_forward(ink_model *m, nt x) { ink_use(m), ink_gn_once = 1; nt y = OPS[m->p->fam]->forward(m, x); return ink_gn_once = 0, y; }
 void ink_model_prec(ink_model *m, const char *set) { m->prec = set; }
 /* reader5's formats: "16bit" all in 16 bits; "mixed" (its default) with the layers in 8 bits whose rounding does not show, its maps
    as near f32's as the 16-bit ones; "fast" with every layer in 8 bits that is faster so, but the stems, the first depth pools and the

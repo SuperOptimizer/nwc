@@ -64,6 +64,7 @@ nt ink_linear(nt x, const char *pre, int64_t out, int bias);                   /
 nt ink_bn(nt x, const char *pre, double eps);                                  /* BatchNorm (eval: running statistics) */
 nt ink_ln(nt x, const char *pre, double eps);                                  /* LayerNorm over the last axis */
 nt ink_gn(nt x, const char *pre, int groups, double eps);                      /* GroupNorm */
+extern _Thread_local int ink_gn_once;                                          /* 1: ink_gn as a net that only reads can have it (lib/ink.c) */
 nt ink_sl(nt x, int axis, int64_t lo, int64_t hi);
 nt ink_cat2(nt a, nt b, int axis);
 nt ink_rs(nt x, int rank, ...);                                                /* reshape, dims as int64_t varargs */
