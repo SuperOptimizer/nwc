@@ -377,6 +377,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_CONV_SW=0`, `=1` | a bf16 3D conv with 8 output channels or fewer as one with 16, half the rows of its products empty (default: 16 voxels a product by 8 channels, half as many products); `1`: so only where nothing is computed in the conv's epilogue |
 | `NWC_CONV_KQ_STR=0` | a strided bf16 3D conv of 8 or 24 input channels pads its products' depth with zeros (default: the taps' channels side by side in it, as without a stride) |
 | `NWC_CONV_SW24=0` | a bf16 3D conv with 17 to 24 output channels as one with 32 (default: 16 voxels a product by 8 channels, three products for four; the same bits) |
+| `NWC_WG_TZ=4` | a bf16 conv weight gradient in tiles of 4 planes at every depth (default: of 1 or 2 where the map is 2, 3, 5 or 6 planes deep and has 256 input channels or fewer) |
 | `NWC_WG_BAL=0` | a bf16 3^3 conv weight gradient's products split over 9 warps, one a row of taps (default: one a pair of channel tiles and plane of taps, 12 to 24 warps, and blocks of exactly 24 input channels where there are 24) |
 | `NWC_WG_ROW=0` | its operands from row-major maps staged a value at a time (default: a row of 8 to 10 voxels at a time, 16 bytes a load) |
 | `NWC_WG_SWAP=0` | a bf16 conv weight gradient with the output's channels always the products' 16 rows (default: the input's, where that takes fewer products a tap, as at 16 -> 8 channels) |

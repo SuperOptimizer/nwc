@@ -477,6 +477,11 @@ static void plan(const kern *k, dplan *c)
         c->Cop = rup(c->Co, c->BM);
     } else if (c->bf) {
         c->MT = c->Co <= 16 ? 1 : 2, c->NT = c->Ci <= 8 ? 1 : 2, c->TZ = c->O[0] == 1 ? 1 : 4;
+        /* (a shallow map that tiles of 4 planes fit badly: of 1 or 2, no row of a tile is waste. RTX 5080 Laptop, 20 cubes, medians of 4
+           rounds in turns: 128 x 128 at 6x64x64 12.9 -> 12.3 ms, 256 x 128 27.9 -> 25.3, 192 x 192 at 3x32x32 3.12 -> 2.68; 384 x 192
+           lost, 7.0 -> 8.0. NWC_WG_TZ=4: tiles of 4) */
+        const char *tze = getenv("NWC_WG_TZ");
+        if (c->O[0] > 1 && c->O[0] <= 6 && c->O[0] % 4 && c->Ci <= 256 && !(tze && atoi(tze) == 4)) c->TZ = c->O[0] % 2 ? 1 : 2;
         if (c->Ci <= 32 && sm8x_wg()) c->NT = 1;   /* (one 8-channel n tile a warp at 16 and 32 input channels; without the chunks below a loss) */
         /* few taps (a space-to-depth's 2^3: 4 warps) and many input channels: wider n tiles (256 -> 64 at 64^3 2.3x faster;
            at 3^3 they are slower) */
