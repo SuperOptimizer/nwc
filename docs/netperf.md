@@ -498,6 +498,30 @@ Not diagnosed. The small ones work on a few MB to 120 MB, which the L2 holds: th
 the step runs it cold. The 12^3 weight gradient (131 MB) and the 65 x 32 (934 MB) do not fit that. A cheap fix, not made:
 tunewarm re-times its final pick against the default in the step and keeps the faster.
 
+## Studio and WSM v3: what is left (31 December 2026)
+
+RTX 5080 Laptop, native Windows, mcc 6290473, each comparison in turns; other jobs used the CPU, and the card's clock moved by up to a sixth
+between runs.
+
+Studio in `mixed`, a step of 16 windows (fastest run of each of its 440 kernels): 161.6 ms, floors 105.2.
+
+| kernels | ms | floor ms | x |
+|---|---|---|---|
+| 70 convs on 8-bit maps | 113.3 | 68.6 | 1.7 |
+| 70 stores to 8 bits (norm and SiLU in them) | 23.8 | 15.4 | 1.5 |
+| 2 Winograd convs in 16 bits (their floor is a direct conv's) | 15.5 | 17.0 | .9 |
+| all others | 9.0 | 4.2 | 2.1 |
+
+Its 48 -> 48 convs that write a residual sum channels-last take 5.2 and 6.1 ms, the one that writes it row-major 4.1. Tried on that, and not kept:
+
+- **Channels-last bf16 outputs by whole 32-byte sectors** (two shuffles, one 4-byte store in the place of two 2-byte ones): the same bits,
+  4.16, 4.21, 4.25 -> 4.22, 4.27, 4.30 s for 17 x 1024 x 1024. Half-filled sectors are not what it costs.
+- **Row-major maps**: the readers lose more than the writer wins. 3.92 and 4.04 s as it is; `NWC_CL_QST=0` 4.07, 4.12; `NWC_CL_MAPS=0` 4.06, 4.22;
+  `NWC_CL_STATS=0` 4.33, 4.30; `NWC_CL_GN=0` 4.42, 4.27.
+- **Tuned kernels** (`NWC_TUNE` and `NWC_SEARCH` unset): Studio 3.69, 3.91, 3.71 -> 3.58, 3.57, 3.58 s; WSM v3 .206, .213, .217 -> .197, .208, .220 s a
+  tile, no more than its spread. Tuning takes some 90 s for v3 there, in every job that starts with an empty cache.
+- **Winograd for WSM v3's convs** (`NWC_WINO=1`): .239, .246 -> .251, .248 s a tile.
+
 ## Per net: the 10 kernels losing the most time to their floor
 
 #### wind96, train (1x4x128x128x128): 277.7 ms a step, kernels 242.2 ms, floor 102.03 ms (step x2.7, kernels x2.4), 1416 GMAC, 53.56 GB
