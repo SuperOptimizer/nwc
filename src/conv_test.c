@@ -306,6 +306,69 @@ static int test_conv_wgvec(void)
     return !(e < 1e-3) || nm < 1;
 }
 NWC_TEST_F(conv_wgvec, NWC_T_PLAIN);   /* (it sets NWC_GEMM / NWC_ACT itself) */
+/* the weight gradients of a small U-Net's way down (conv3, a strided conv of 4 taps, conv3, each with its norm, the first's times a mask over the voxels), whose maps lie row-major in
+   bf16: their operands staged a row at a time (conv_cu.c wg_row_loads) and their products split evenly over the warps (emit_wg_bal),
+   the same gradients as a word at a time over a warp a tap row */
+extern _Atomic int nwc_wgrow_n, nwc_wgbal_n;
+static void wgr_run(float *out)
+{
+    enum { D = 16 };
+    static float x[2 * 24 * D * D * D];
+    for (size_t i = 0; i < sizeof x / sizeof *x; i++) x[i] = (float)sin((double)i * 0.37) + 0.3f * (float)cos((double)i * 0.011);
+    static const int c[3][4] = {{24, 24, 3, 1}, {24, 32, 4, 2}, {32, 32, 3, 1}};
+    const int pad[3] = {1, 1, 1};
+    nt W[3];
+    for (int i = 0; i < 3; i++) {
+        char nm[4] = {'r', (char)('0' + i), 0};
+        W[i] = nt_param(nm, 5, (int64_t[]){c[i][1], c[i][0], c[i][2], c[i][2], c[i][2]}), nt_init_he(W[i], c[i][0] * c[i][2] * c[i][2] * c[i][2], 7 + i);
+    }
+    nt_step_begin();
+    static float mk[2 * D * D * D];
+    for (size_t i = 0; i < sizeof mk / sizeof *mk; i++) mk[i] = i % 7 ? 1 : 0.25f;
+    nt y = nt_input(NT_F32, 5, (int64_t[]){2, 24, D, D, D}, x), m = nt_input(NT_F32, 5, (int64_t[]){2, 1, D, D, D}, mk);
+    for (int i = 0; i < 3; i++) {
+        y = nt_group_norm(nt_conv(y, W[i], (const int[]){c[i][3], c[i][3], c[i][3]}, pad, nullptr, 1), 8, nullptr, nullptr, 1e-5);
+        if (!i) y = nt_mul(y, m);
+        y = nt_max(y, nt_muls(y, 0.01));
+    }
+    nt g[3];
+    nt_grad(nt_sum_all(nt_mul(y, nt_sin(nt_muls(nt_reshape(nt_arange(nt_numel(y)), 5, y->shape), 0.13)))), 3, W, g);
+    for (int i = 0; i < 3; i++) nt_out(g[i], out), out += nt_numel(W[i]);
+    nt_step_end();
+    nt_free_all();
+}
+static int test_conv_wg_rows(void)
+{
+    if (!have_gpu()) return unsetenv("NWC_DCONV_ANY"), printf("  no GPU\n"), NWC_SKIP;
+    enum { N0 = 24 * 24 * 27, N1 = N0 + 32 * 24 * 64, N2 = N1 + 32 * 32 * 27 };
+    static float a[N2], b[N2];
+    nwc_set_backend(BK_GPU);
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_STORE_BF16", "0.000001", 1);
+    setenv("NWC_WG_ROW", "0", 1), setenv("NWC_WG_BAL", "0", 1);
+    nwc_jit_reset();
+    int r0 = nwc_wgrow_n, b0 = nwc_wgbal_n;
+    wgr_run(a);
+    const int old = nwc_wgrow_n == r0 && nwc_wgbal_n == b0;   /* (the reference in the old forms) */
+    unsetenv("NWC_WG_ROW"), unsetenv("NWC_WG_BAL");
+    nwc_jit_reset();
+    r0 = nwc_wgrow_n, b0 = nwc_wgbal_n;
+    wgr_run(b);
+    const int nr = nwc_wgrow_n - r0, nb = nwc_wgbal_n - b0;
+    nwc_jit_reset();
+    unsetenv("NWC_GEMM"), unsetenv("NWC_STORE_BF16"), unsetenv("NWC_DCONV_ANY");
+    nwc_set_backend(BK_CPU);
+    const int at[4] = {0, N0, N1, N2};
+    int bad = nr < 1 || nb < 1 || !old;
+    printf("  row elements %d, balanced kernels %d, max rel diff", nr, nb);
+    for (int j = 0; j < 3; j++) {
+        double e = 0, mx = 0;
+        for (int i = at[j]; i < at[j + 1]; i++) mx = fmax(mx, fabs(a[i])), e = fmax(e, fabs(a[i] - b[i]));
+        printf(" %.1e", e / mx), bad |= !(e < 1e-3 * mx) || !(mx > 0);
+    }
+    printf("\n");
+    return bad;
+}
+NWC_TEST_F(conv_wg_rows, NWC_T_PLAIN);   /* (it sets NWC_GEMM itself) */
 /* a 1^3 conv's gradients to few channels against the reference, its weight gradient by each of the three routes (lower.c
    wg_tiny, wg1_direct): the default (one output a reduction, more the GEMM), NWC_TINY_GEMM=0 the reduction, NWC_WG1_DIRECT=1 */
 static int test_conv_wg1(void)
@@ -652,7 +715,8 @@ static int test_conv_gn_src(void)
 }
 NWC_TEST_F(conv_gn_src, NWC_T_PLAIN);
 /* 8 output channels or fewer: 16 voxels a product instead of 8 empty rows (conv_cu.c plan sw), with any epilogue - the group norm's
-   statistics, a bf16 output - and quilted inputs (8, 24 channels): the same values as the plain form */
+   statistics, a bf16 output - and quilted inputs (8, 24 channels): the same values as the plain form. So at 17 to 24 (plan sw 3: three
+   products for four), strided too */
 extern _Atomic int nwc_sw_turns;
 static int test_conv_swap(void)
 {
@@ -662,19 +726,21 @@ static int test_conv_swap(void)
     for (int i = 0; i < NM; i++) x[i] = (float)sin(i * 0.37) + 0.3f * (float)cos(i * 0.011);
     int bad = 0;
     setenv("NWC_GEMM", "bf16", 1), setenv("NWC_EPI_ALL", "1", 1);
-    for (int c = 0; c < 16; c++) {
-        static const int cs[4][3] = {{8, 8, 3}, {16, 8, 1}, {24, 5, 3}, {8, 1, 3}};
-        const int Ci = cs[c / 4][0], Co = cs[c / 4][1], K = cs[c / 4][2], W = c & 1 ? 15 : 16, s16 = c >> 1 & 1, n = N * 16 * D * H * W, t0 = nwc_sw_turns;
+    for (int c = 0; c < 36; c++) {
+        static const int cs[9][4] = {{8, 8, 3, 1}, {16, 8, 1, 1}, {24, 5, 3, 1}, {8, 1, 3, 1}, {24, 24, 3, 1}, {16, 20, 3, 1}, {8, 24, 3, 1}, {20, 17, 1, 1}, {24, 24, 3, 2}};
+        const int Ci = cs[c / 4][0], Co = cs[c / 4][1], K = cs[c / 4][2], st = cs[c / 4][3], W = c & 1 ? 15 : 16, s16 = c >> 1 & 1, t0 = nwc_sw_turns;
+        int n = 0;
         if (s16) setenv("NWC_STORE_BF16", "0.000001", 1);
         for (int j = 0; j < 2; j++) {
-            if (j) unsetenv("NWC_CONV_SW");
-            else setenv("NWC_CONV_SW", "0", 1);
+            if (j) unsetenv("NWC_CONV_SW"), unsetenv("NWC_CONV_SW24");
+            else setenv("NWC_CONV_SW", "0", 1), setenv("NWC_CONV_SW24", "0", 1);
             nwc_jit_reset(), nwc_set_backend(BK_GPU);
             nt w1 = nt_param("w1", 5, (int64_t[]){Co, Ci, K, K, K}), w2 = nt_param("w2", 5, (int64_t[]){16, Co, 1, 1, 1});
             nt g = nt_param("g", 1, (int64_t[]){Co}), b = nt_param("b", 1, (int64_t[]){Co});
             nt_init_he(w1, Ci * K * K * K, 3), nt_init_he(w2, Co, 5), nt_init_uniform(g, 0.8, 1.2, 7), nt_init_uniform(b, -0.1, 0.1, 9);
             nt_step_begin();
-            nt y = nt_conv(nt_input(NT_F32, 5, (int64_t[]){N, Ci, D, H, W}, x), w1, nullptr, (int[]){K / 2, K / 2, K / 2}, nullptr, 1);
+            nt y = nt_conv(nt_input(NT_F32, 5, (int64_t[]){N, Ci, D, H, W}, x), w1, (int[]){st, st, st}, (int[]){K / 2, K / 2, K / 2}, nullptr, 1);
+            n = (int)(nt_numel(y) / Co * 16);
             nt_out(nt_conv(nt_silu(nt_group_norm(y, Co, g, b, 1e-5)), w2, nullptr, nullptr, nullptr, 1), o[j]);
             nt_step_end();
             nt_free_all();
@@ -682,11 +748,11 @@ static int test_conv_swap(void)
         double e = 0, mx = 0;
         for (int i = 0; i < n; i++) e = fmax(e, fabs(o[0][i] - o[1][i])), mx = fmax(mx, fabs(o[0][i]));
         const int turned = nwc_sw_turns - t0, f = !(e / mx < 1e-5) || !(mx > 0.1) || !turned;
-        printf("  %d -> %d, %d^3 taps, width %d, store %s: %d turned, max rel diff to the plain form %.1e%s\n", Ci, Co, K, W, s16 ? "bf16" : "f32", turned, e / mx, f ? " FAIL" : "");
+        printf("  %d -> %d, %d^3 taps, stride %d, width %d, store %s: %d turned, max rel diff to the plain form %.1e%s\n", Ci, Co, K, st, W, s16 ? "bf16" : "f32", turned, e / mx, f ? " FAIL" : "");
         bad |= f;
         unsetenv("NWC_STORE_BF16");
     }
-    unsetenv("NWC_GEMM"), unsetenv("NWC_EPI_ALL"), unsetenv("NWC_CONV_SW");
+    unsetenv("NWC_GEMM"), unsetenv("NWC_EPI_ALL"), unsetenv("NWC_CONV_SW"), unsetenv("NWC_CONV_SW24");
     nwc_jit_reset(), nwc_set_backend(BK_CPU);
     return bad;
 }

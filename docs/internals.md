@@ -66,7 +66,8 @@ instead (`src/conv_cu.c`, `NWC_NO_DCONV=1`: the GEMM): a block stages its output
 once per chunk of channels, its operand's fused expression evaluated on the way, and every tap is an offset into it;
 bf16 mma with the weights packed into fragment order by a kernel of their own, or f32 FMA. The data gradient is the
 same kernel on the flipped, transposed weights; the weight gradient reduces chunks of voxel tiles per block and adds
-them atomically. A buffer only these convs read, written by an elementwise kernel or a direct conv, is stored
+them atomically. Of 3^3 taps in bf16 it gives a warp one pair of channel tiles and one plane of taps (`emit_wg_bal`; docs/netperf.md has the
+numbers), and stages maps that lie row-major a row of voxels at a time (`wg_row_loads`). A buffer only these convs read, written by an elementwise kernel or a direct conv, is stored
 channels-last with its channels padded to 4 (`NWC_NO_CL=1`: row-major): its loads go through that layout, its writer's
 domain is permuted, and a conv stages a plain one 16 bytes a load. In an inference graph (no conv gradients) a buffer elementwise maps read (not
 reductions) may be channels-last too, so a full-resolution chain of group norm, activation and residual add between two convs

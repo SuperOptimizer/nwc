@@ -338,7 +338,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_RELU_MASK=f32` | `NWC_ACT`: a ReLU read by a conv through its stored format takes its gradient mask from its f32 input (default: from the stored copy, as ultra) |
 | `NWC_NO_QEPIX=1` | GPU `NWC_GEMM=bf16`: a stored format of a function of a direct conv's output (bias, mask, ReLU) in a kernel of its own, not the conv's epilogue |
 | `NWC_NO_EPI=1` | GPU `NWC_GEMM=bf16`: an elementwise function of a direct conv's output in a kernel of its own, not the conv's epilogue |
-| `NWC_NS_GRAM=0` | NorMuon: every Newton-Schulz iteration in X space (bf16), none in the Gram space (f32, batched) |
+| `NWC_NS_GRAM=0` | NorMuon and Muon: every Newton-Schulz iteration in X space (bf16), a matrix at a time, none in the Gram space (f32, all matrices of a step batched) |
 | `NWC_KDUMP=1` | print each kernel with the slots it writes and reads and their nodes' ops |
 | `NWC_NO_QSUM=1` | `NWC_ACT`: a gradient's channel sums (bias) in their own kernel, not in its stored format's writer |
 | `NWC_QSUM_ATOMIC=1`, `NWC_DW_ATOMIC=1`, `NWC_WG_ATOMIC=1` | GPU: the stored format's channel sums, the depthwise weight gradient, the chunked direct-conv weight gradient added atomically (default: per-tile / per-chunk partials summed in order, the same bit for bit every run) |
@@ -376,6 +376,9 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_DGRAD_PATCH=0` | the data gradient of a 3D conv that cuts its input into patches (kernel = stride, no pad) as a kernel a place of the patch, as before (default on the GPU: one 1^3 conv onto all of them; `1`: on the CPU too) |
 | `NWC_CONV_SW=0`, `=1` | a bf16 3D conv with 8 output channels or fewer as one with 16, half the rows of its products empty (default: 16 voxels a product by 8 channels, half as many products); `1`: so only where nothing is computed in the conv's epilogue |
 | `NWC_CONV_KQ_STR=0` | a strided bf16 3D conv of 8 or 24 input channels pads its products' depth with zeros (default: the taps' channels side by side in it, as without a stride) |
+| `NWC_CONV_SW24=0` | a bf16 3D conv with 17 to 24 output channels as one with 32 (default: 16 voxels a product by 8 channels, three products for four; the same bits) |
+| `NWC_WG_BAL=0` | a bf16 3^3 conv weight gradient's products split over 9 warps, one a row of taps (default: one a pair of channel tiles and plane of taps, 12 to 24 warps, and blocks of exactly 24 input channels where there are 24) |
+| `NWC_WG_ROW=0` | its operands from row-major maps staged a value at a time (default: a row of 8 to 10 voxels at a time, 16 bytes a load) |
 | `NWC_WG_SWAP=0` | a bf16 conv weight gradient with the output's channels always the products' 16 rows (default: the input's, where that takes fewer products a tap, as at 16 -> 8 channels) |
 | `NWC_IN_OVERLAP=0` | inputs of 1 MB and more go up after the step in flight (default: while it runs, into a second copy on the device; where that finds no room, as with 0) |
 | `NWC_STAGE_POS=0` | a bf16 3D conv of at most 32 input channels that reads a concatenation of expressions: staged a pair of channels a thread, as before (default: a position with all its channels, their expressions folded and what they share loaded once) |

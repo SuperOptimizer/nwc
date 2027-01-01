@@ -522,6 +522,38 @@ Its 48 -> 48 convs that write a residual sum channels-last take 5.2 and 6.1 ms, 
   tile, no more than its spread. Tuning takes some 90 s for v3 there, in every job that starts with an empty cache.
 - **Winograd for WSM v3's convs** (`NWC_WINO=1`): .239, .246 -> .251, .248 s a tile.
 
+## A 28 M-parameter U-Net's training step at 512^3: the weight gradients (1 January 2027)
+
+max's winding net (24, 64, 96, 128, 160, 192 channels from 256^3 down, Muon, bf16 convs, maps of 40 MB and more in bf16), RTX 5080 Laptop,
+mcc 4beda54, `NWC_TUNE=0 NWC_SEARCH=0`, each comparison in turns; the card's clock moved by up to a sixth between runs.
+
+Its 38 bf16 weight gradients were the largest kind of kernel, at twice their floor. What they spend, with the products or the staging taken out of
+the kernel (ms, one run; the parts overlap):
+
+| kernel | whole | products alone | staging alone | floor |
+|---|---|---|---|---|
+| 24 x 24 at 256^3 | 23 - 26 | 18 - 23 | 15 - 16 | 8.2 |
+| 64 x 64 at 128^3 | 9.7 - 14.8 | 6.5 - 8.2 | 7.6 - 8.7 | 7.3 |
+
+- **A warp a pair of channel tiles** (`conv_cu.c` `emit_wg_bal`; `NWC_WG_BAL=0`): a block of 9 warps, one a row of taps, leaves the four schedulers of an
+  SM with 3, 2, 2 and 2. With a warp an (m tile, n tile, plane of taps) a block has 12, 18 or 24, and more channels a block cost warps, not
+  registers: 24 input channels go in one block of exactly 24 (they were two of 16), 64 and 96 in blocks of 32. `convbench -g`, three rounds:
+  24 x 24 at 256^3 25.5 - 28.8 -> 19.4 - 20.4 ms, 64 x 64 at 128^3 12.3 - 13.5 -> 9.2 - 11.6, 96 x 96 at 64^3 2.72 - 3.01 -> 2.63 - 2.65, 128 x 128 at 32^3
+  .79 -> .74 - .85. Blocks of 32 at 128 and 160 channels lost 10 and 25 %, three m tiles at 64 a half. 2D convs keep the old form: not timed.
+- **Row-major operands a row at a time** (`wg_row_loads`; `NWC_WG_ROW=0`): in a training step the maps lie row-major, and were staged two bytes
+  a load, a norm's five numbers of the channel read again for every two values. 24 x 64 of stride 2 at 128^3, two rounds: 14.2, 15.9 -> 12.9,
+  12.5 ms; the 3^3 ones, whose products hide it, within the noise. A map of one channel (a mask over the voxels) is read so too.
+- **Exact blocks in the old form do not pay** (`NWC_DCV=0,0,3`: 24 channels in 9 warps): 26.5, 24.8 -> 34.7, 27.3 ms; two-stage staging
+  (`0,0,0,2`) 37.1, 36.2, both together 51.9, 50.4. Winograd for weight gradients was tried on 26 December 2026 and did not pay either.
+- **17 to 24 output channels in three products for four** (`fwd_sw_turn`, plan sw 3; `NWC_CONV_SW24=0`): 24 -> 24 at 256^3, three rounds, the forward
+  15.2 - 15.9 -> 13.2 - 14.4 ms, the data gradient 15.9 - 16.6 -> 15.3 - 15.8; 8 -> 24 no different. The same bits.
+- **Plain Muon's matrices together** (`lib/optim.c` `muon_all`; `NWC_NS_GRAM=0`): NorMuon's Gram-space path for matrices of any shape, tall ones
+  as their transposes. 4603 -> 2794 kernels a step; the GEMMs' own time stayed at 13 - 16 ms.
+
+All weight gradients of the step, two rounds: 195.7, 214.4 -> 176.3, 178.7 ms (the Winograd convs, which nothing changed, 118.5, 126.0 and 121.8,
+124.1). The gradient at trained weights on six real crops of 512^3: cosine 1.0000000 to the old forms' on each, .99917 at the least to full f32's,
+as before.
+
 ## Per net: the 10 kernels losing the most time to their floor
 
 #### wind96, train (1x4x128x128x128): 277.7 ms a step, kernels 242.2 ms, floor 102.03 ms (step x2.7, kernels x2.4), 1416 GMAC, 53.56 GB

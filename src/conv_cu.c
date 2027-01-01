@@ -92,6 +92,8 @@ typedef struct {
     int64_t Cip, Cop;            /* channels padded: in to CK (forward) , out to BM */
     int MT, NT, WM, WN;          /* bf16: m tiles, n tiles a warp; warps along m, n */
     int WS;                      /* bf16 weight gradient: warp sets along n (each its NT n tiles of the block's BN) */
+    int bal;                     /* ... a warp owns one (m, n) tile pair, a tap plane and its rows: MT NT KD warps (12 at 3^3, 3 to each of an SM's
+                                    4 tensor cores), not a tap row with every tile (9 warps: 3, 2, 2, 2): emit_wg_bal */
     int nthr, ST, MB, U;         /* threads; stages of the shared ring; blocks an SM (launch bounds); staging batch */
     int PZ, PY, PX, PXs;         /* the halo tile (PXs: rows padded) */
     int S[3], str, PXE;          /* natively strided (kern cs; the bf16 forward form): the stride along z, y, x, any > 1; along a
@@ -444,6 +446,12 @@ static void plan(const kern *k, dplan *c)
                 !(swe && !strcmp(swe, "0"));
         /* (any other epilogue - a stored format, group statistics - takes the sums in the plain form's layout: fwd_sw_turn. NWC_CONV_SW=1: not) */
         if (c->sw && (c->kq || c->qo || k->nst || k->q2)) c->sw = swe && !strcmp(swe, "1") ? 0 : c->qo || k->nst || k->q2 ? 2 : 1;
+        /* (17 to 24 output channels: a pair of n tiles as the 16 rows, three products of 8 columns instead of four of 8 - the two m tiles hold
+           8 channels of zeros -, the sums turned as above, whatever the epilogue. NWC_CONV_SW24=0: not) */
+        const char *s24 = getenv("NWC_CONV_SW24");
+        if (k->kind == K_CONV && c->Co > 16 && c->Co <= 24 && c->BM == 32 && c->MT == 2 && c->NT % 2 == 0 && !c->mx && !c->sp && !c->tk && !c->vs && !c->msk && !k->msk && !k->dph[0] && !k->vn &&
+            !k->nos && !(s24 && !strcmp(s24, "0")))
+            c->sw = 3;
         if (c->sq && !c->mx && !any_dv(dv)) nwc_fail("conv: a staged rounding needs the block-scaled kernel (%d n tiles)", c->NT);
         c->f8 = c->mx && !nwc_gpu_has(GPU_MXMMA);
         /* the block-scaled kernel at 128 registers spills (2x slower); tap pairs do not (32x32 at 128^3 with a stored output and its
@@ -487,12 +495,22 @@ static void plan(const kern *k, dplan *c)
            3.54 -> 1.89, 128 -> 256 from 48^3 1.94 -> 0.86; the space-to-depth's were 10.9, 6.1, 2.7). One plane a tile: 2 lost
            at 48^3 (2.56) and were within 5 % elsewhere */
         if (c->str) c->TZ = 1, c->MT = c->Co >= 64 ? 4 : c->Co > 32 ? 3 : c->Co > 16 ? 2 : 1, c->NT = 1;
+        /* the balanced form (emit_wg_bal) for 3^3 taps: a warp an (m tile, n tile, tap plane), 12 warps and more, not one a tap row, 9 of them,
+           which a SM's four schedulers share 3 2 2 2. So n tiles cost warps, not registers: 24 input channels in blocks of 24 (not 2 of 16), 64
+           and 96 in blocks of 32. RTX 5080 Laptop, three rounds in turns: 24 x 24 at 256^3 25.5 - 28.8 -> 19.4 - 20.4 ms (blocks of 16: 23.0 -
+           24.7), 64 x 64 at 128^3 12.3 - 13.5 -> 9.2 - 11.6 (10.7 - 12.0), 96 x 96 at 64^3 2.72 - 3.01 -> 2.63 - 2.65, 128 x 128 at 32^3 .79 ->
+           .74 - .85, 160 x 160 .20 -> .19; blocks of 32 at 128 and 160 lost 10 and 25 %. NWC_WG_BAL=0: not */
+        const char *bale = getenv("NWC_WG_BAL");
+        c->bal = (dv[8] ? dv[8] == 2 : !(bale && !strcmp(bale, "0"))) && c->WS == 1 && !dv[6] && !c->str && KD == 3 && KH == 3;
+        if (c->bal) c->NT = c->Ci > 16 && c->Ci <= 24 ? 3 : c->Ci == 64 || c->Ci == 96 ? 4 : c->NT;
         if (dv[0]) c->TZ = dv[0];
         if (dv[1]) c->MT = dv[1];
         if (dv[2]) c->NT = dv[2];
         if (dv[6]) c->WS = dv[6];
         c->BM = 16 * c->MT, c->BN = 8 * c->NT * c->WS, c->R = c->TZ * c->TY;
         c->nthr = 32 * KD * KH * c->WS;
+        if (c->bal && (32 * c->MT * c->NT * KD > 1024 || (!dv[8] && c->NT != 3 && c->MT * c->NT * KD % 4))) c->bal = 0;
+        if (c->bal) c->nthr = 32 * c->MT * c->NT * KD;
         {   /* one input channel: column g of the n tile is tap x g, not channel g (7 of 8 zeros), one mma a group, not KW */
             const char *tke = getenv("NWC_CONV_TK");
             c->tk = c->Ci == 1 && c->NT == 1 && c->WS == 1 && !c->str && KW > 1 && KW <= 8 && !(tke && !strcmp(tke, "0"));
@@ -2486,6 +2504,13 @@ static uint32_t kq_off(const dplan *c, int q, int j)
     const int tap = q / NGR, cg = q % NGR, tz = tap / (KH * KW), ty = tap / KW % KH, tx = tap % KW;
     return (uint32_t)((((tz * c->PY + ty + c->S[1] * j) * c->PX + halo_x(c, tx)) * c->SW + cg * 4) * 4);
 }
+/* plan sw: the rows' two halves of K as an A fragment, the packed weights' rows 0 .. 7 (sw 3: 8 .. 15 and the second m tile's 0 .. 7
+   too) as a B one */
+static void fwd_sw_mma(sbuf *b, const dplan *c, int jj, int ind)
+{
+    sb(b, "%*s      const uint4 av = make_uint4(b0, b2, b1, b3); DC_MMA(%s0_%d, av, a0.x, a0.z);\n", ind, "", c->sw >= 2 ? "e" : "d", jj);
+    if (c->sw == 3) sb(b, "%*s      DC_MMA(e1_%d, av, a0.y, a0.w); DC_MMA(e2_%d, av, a1.x, a1.z);\n", ind, "", jj, jj);
+}
 static void fwd_chunk(sbuf *b, const jprog *p, const kern *k, const dplan *c, int64_t KC, int ind)
 {
     const int KH = (int)c->K[1], KW = (int)c->K[2], KS = c->sp ? 32 : 16, G = c->kq ? c->NS : c->CK / KS * c->T, tail = fwd_tail(c);
@@ -2534,7 +2559,7 @@ static void fwd_chunk(sbuf *b, const jprog *p, const kern *k, const dplan *c, in
                 sb(b, "%*s    { uint32_t b0, b1, b2, b3;\n", ind, "");
                 sb(b, "%*s      asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%u];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lq%d));\n",
                    ind, "", kq_off(c, 2 * gi, j), li);
-                if (c->sw) sb(b, "%*s      const uint4 av = make_uint4(b0, b2, b1, b3); DC_MMA(%s0_%d, av, a0.x, a0.z);\n", ind, "", c->sw == 2 ? "e" : "d", j / 2);
+                if (c->sw) fwd_sw_mma(b, c, j / 2, ind);
                 for (int i = 0; !c->sw && i < c->MT; i++)
                     sb(b, "%*s      DC_MMA(d%d_%d, a%d, b0, b1); DC_MMA(d%d_%d, a%d, b2, b3);\n", ind, "", i, j, i, i, j + 1, i);
                 sb(b, "%*s    }\n", ind, "");
@@ -2561,7 +2586,7 @@ static void fwd_chunk(sbuf *b, const jprog *p, const kern *k, const dplan *c, in
             sb(b, "%*s    { uint32_t b0, b1, b2, b3;\n", ind, "");
             sb(b, "%*s      asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"(lb));\n", ind, "", off);
             if (c->sw)   /* (the rows' two halves of K as an A fragment; the packed weights' rows 0 .. 7 as a B one) */
-                sb(b, "%*s      const uint4 av = make_uint4(b0, b2, b1, b3); DC_MMA(%s0_%d, av, a0.x, a0.z);\n", ind, "", c->sw == 2 ? "e" : "d", j / 2);
+                fwd_sw_mma(b, c, j / 2, ind);
             for (int i = 0; !c->sw && i < c->MT; i++)
                 sb(b, "%*s      DC_MMA(d%d_%d, a%d, b0, b1); DC_MMA(d%d_%d, a%d, b2, b3);\n", ind, "", i, j, i, i, j + 1, i);
             sb(b, "%*s    }\n", ind, "");
@@ -2607,14 +2632,17 @@ static void fwd_sw_turn(sbuf *b, const dplan *c)
 {
     nwc_sw_turns++;
     sb(b, "    const int sl0 = (l & 3) << 3 | l >> 3, sl1 = sl0 + 4;\n");
-    for (int j = 0; j < c->NT; j++) {
-        for (int x = 0; x < 2; x++) {
-            sb(b, "    float d0_%d_%d;\n    {\n        const float p0 = __shfl_sync(0xffffffffu, e0_%d_%d, sl%d), p1 = __shfl_sync(0xffffffffu, e0_%d_%d, sl%d);\n", j, x, j / 2, 2 * (j % 2), x,
-               j / 2, 2 * (j % 2) + 1, x);
-            sb(b, "        d0_%d_%d = l >> 2 & 1 ? p1 : p0;\n    }\n", j, x);
+    for (int j = 0; j < c->NT; j++)
+        for (int r = 0; r < 4 * c->MT; r++) {   /* (r: m tile r / 4, its channels 8 (r / 2 % 2) + g, voxel 2 t + r % 2) */
+            const int e = r / 2, x = r % 2;
+            if (e >= (c->sw == 3 ? 3 : 1)) {
+                sb(b, "    float d%d_%d_%d = 0.f;\n", r / 4, j, r % 4);
+                continue;
+            }
+            sb(b, "    float d%d_%d_%d;\n    {\n        const float p0 = __shfl_sync(0xffffffffu, e%d_%d_%d, sl%d), p1 = __shfl_sync(0xffffffffu, e%d_%d_%d, sl%d);\n", r / 4, j, r % 4, e, j / 2,
+               2 * (j % 2), x, e, j / 2, 2 * (j % 2) + 1, x);
+            sb(b, "        d%d_%d_%d = l >> 2 & 1 ? p1 : p0;\n    }\n", r / 4, j, r % 4);
         }
-        sb(b, "    float d0_%d_2 = 0.f, d0_%d_3 = 0.f;\n", j, j);
-    }
 }
 static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
 {
@@ -2645,9 +2673,9 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
     if (c->sp)   /* the metadata: a word a lane after the fragments */
         sb(b, "    const uint32_t *we = (const uint32_t *)b%d + %lldll + ((int64_t)(cb * %d + wm * %d) * %lld) * 32 + l;\n", k->aux,
            (long long)(c->Cop / 16 * c->T * KC * 128), c->BM / 16, c->MT, (long long)(c->T * KC));
-    for (int i = 0; i < c->MT; i++)
+    for (int i = 0; i < (c->sw == 3 ? 3 : c->MT); i++)
         for (int j = 0; j < (c->sw ? c->NT / 2 : c->NT); j++)
-            for (int r = 0; r < 4; r++) sb(b, "%s%c%d_%d_%d = 0.f%s", r ? ", " : "    float ", c->sw == 2 ? 'e' : 'd', i, j, r, r == 3 ? ";\n" : "");
+            for (int r = 0; r < 4; r++) sb(b, "%s%c%d_%d_%d = 0.f%s", r ? ", " : "    float ", c->sw >= 2 ? 'e' : 'd', i, j, r, r == 3 ? ";\n" : "");
     if (c->tk) {
         fwd_tk(b, p, k, c);
         fwd_epilogue(b, p, k, c, c->WM, 0);
@@ -2658,7 +2686,7 @@ static void emit_fwd_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
     sb(b, "    for (int c0 = 0, it = 0; c0 < %lld; c0 += %d, it++) {\n", (long long)c->Cip, c->CK);
     fwd_chunk(b, p, k, c, KC, 8);
     sb(b, "    }\n    }\n");
-    if (c->sw == 2) fwd_sw_turn(b, c);
+    if (c->sw >= 2) fwd_sw_turn(b, c);
     if (c->sw == 1) fwd_epilogue_sw(b, p, k, c);
     else fwd_epilogue(b, p, k, c, c->WM, 0);
 }
@@ -3420,6 +3448,70 @@ static int wg_vec(const jprog *p, const kern *k, const dplan *c, int x)
     int lds[WGV_MAX];
     return wg_vec_loads(p, k, c, x, lds) ? lds[0] : -1;
 }
+/* the same for an operand that lies row-major ([n][c][z][y][x], bf16 or f32: a training step's maps, which its norms' sums read a
+   channel at a time): an element is a row of the part (g: 8 voxels; the halo: its PX positions) of one channel, loaded 16 bytes at a
+   time from x0 on, the few positions before x0 and after the last whole run by themselves, and a norm's numbers of the channel once.
+   It was a 2-byte load a value, and the channel's five numbers loaded again for every two values (24 x 64 of stride 2 at 128^3, RTX
+   5080 Laptop: 14.2, 15.9 -> 12.9, 12.5 ms; 3^3 ones, whose products hide it, no different). The loads at the part's own coordinates, or 0; every other load small. NWC_WG_ROW=0: not.
+   one[i]: load i is of a map of one channel (a mask over the voxels) that every channel reads at its voxel */
+_Atomic int nwc_wgrow_n;
+static int wg_row_loads(const jprog *p, const kern *k, const dplan *c, int x, int *lds, char *one)
+{
+    const char *e = getenv("NWC_WG_ROW");
+    const int64_t *D = x ? c->X : c->O, C = x ? c->Ci : c->Co;
+    if ((e && !strcmp(e, "0")) || !c->bf || D[2] % 8 || D[2] < 8 || (x && c->P[2] > 7)) return 0;
+    const xpool *xp = &k->p;
+    const int root = x ? k->ga : k->gbx, vb = x ? 0 : 5;
+    const int64_t pts[][5] = {{0, 0, 0, 0, 0}, {0, 1, 0, 0, 0}, {0, 0, 1, 0, 0}, {0, 0, 0, 1, 0}, {0, 0, 0, 0, 1}, {c->N - 1, C - 1, D[0] - 1, D[1] - 1, D[2] - 1},
+                              {c->N > 1, C / 2, D[0] / 2, D[1] > 1, D[2] - 2}};
+    int nl = 0, bad = 0, *st = malloc(sizeof *st * (size_t)(3 * xp->n + 1)), top = 0;
+    char *u = calloc((size_t)xp->n + 1, 1);
+    st[top++] = root;
+    while (top && !bad) {
+        const int i = st[--top];
+        if (i < 0 || u[i]) continue;
+        u[i] = 1;
+        const xn *n = &xp->x[i];
+        if (n->k == X_LOAD) {
+            const jslot *q = &p->slot[n->a];
+            const int64_t nv = c->N * D[0] * D[1] * D[2];
+            const int m1 = C > 1 && q->numel == nv;
+            int own = !q->cl && ((int)q->dt == ST_BF16 || q->dt == NT_F32) && (m1 || q->numel == nv * C);
+            for (size_t j = 0; own && j < sizeof pts / sizeof *pts; j++) {
+                int64_t v[2 * NT_MAXDIM + 12] = {0};
+                for (int d = 0; d < 5; d++) v[vb + d] = pts[j][d] < 0 || pts[j][d] >= (int64_t[]){c->N, C, D[0], D[1], D[2]}[d] ? 0 : pts[j][d];
+                own = nwc_ieval(xp, n->b, v) == (((m1 ? v[vb] : v[vb] * C + v[vb + 1]) * D[0] + v[vb + 2]) * D[1] + v[vb + 3]) * D[2] + v[vb + 4];
+            }
+            if (own && nl < WGV_MAX) one[nl] = (char)m1, lds[nl++] = i;
+            else if (own || q->numel > 65536) bad = 1;
+        }
+        if (n->k == X_LOAD || n->k == X_RAND) st[top++] = n->b;
+        if (n->k == X_UN || n->k == X_CAST || n->k == X_QUANT || n->k == X_BIN || n->k == X_SEL) st[top++] = n->a;
+        if (n->k == X_BIN || n->k == X_SEL) st[top++] = n->b;
+        if (n->k == X_SEL) st[top++] = n->c;
+    }
+    free(st), free(u);
+    return bad ? 0 : nl;
+}
+/* how part x is staged: 1 runs of channels (wg_vec), 2 rows (wg_row_loads), 0 a word at a time */
+static int wg_mode(const jprog *p, const kern *k, const dplan *c, int x)
+{
+    int lds[WGV_MAX];
+    char one[WGV_MAX];
+    return wg_vec(p, k, c, x) >= 0 ? 1 : wg_row_loads(p, k, c, x, lds, one) ? 2 : 0;
+}
+static int wg_rows(const dplan *c, int x) { return x ? c->PZ * c->PY : c->R; }
+static int wg_rwords(const dplan *c, int x) { return x ? c->PXs / 2 : 4; }
+/* the registers of element j (wg_el, modes 1 and 2) */
+static void wg_decl(sbuf *b, const dplan *c, int x, int mode, int j, int ind)
+{
+    if (mode == 2) {
+        sb(b, "%*suint32_t ", ind, "");
+        for (int i = 0; i < wg_rwords(c, x); i++) sb(b, "%sr%d_%d", i ? ", " : "", j, i);
+        sb(b, ";\n%*sint s%d;\n", ind, "", j);
+    } else if (mode) sb(b, "%*suint4 w%d_0, w%d_1;\n%*sint s%d;\n", ind, "", j, j, ind, "", j);
+    else sb(b, "%*sfloat lo%d, hi%d;\n%*sint s%d;\n", ind, "", j, j, ind, "", j);
+}
 /* root's value into dst, the text tok replaced by rep, in fast math as value_fast */
 static void value_sub_fast(sbuf *b, const kern *k, int root, const char *dst, int ind, int nt, char (*tok)[96], char (*rep)[96])
 {
@@ -3531,6 +3623,78 @@ static void wg_vec_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, in
     ind -= 4;
     sb(b, "%*s}\n", ind, "");
 }
+/* one row element (wg_row_loads) of part x into r<j>_<word> and s<j> (the first word's place); mode 2 stores them */
+static void wg_row_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, int x, const char *dst, int j, int mode, int ind)
+{
+    const int nw = wg_rwords(c, x), nr = wg_rows(c, x);
+    if (mode == 2) {
+        sb(b, "%*sif (s%d >= 0) {\n", ind, "", j);
+        for (int q = 0; q < nw; q++) sb(b, "%*s    %s[s%d + %d] = r%d_%d;\n", ind, "", dst, j, q, j, q);
+        sb(b, "%*s}\n", ind, "");
+        return;
+    }
+    int lds[WGV_MAX];
+    char one[WGV_MAX];
+    const int nl = wg_row_loads(p, k, c, x, lds, one), root = x ? k->ga : k->gbx, vb = x ? 0 : 5;
+    const int64_t *D = x ? c->X : c->O;
+    const long long C = (long long)(x ? c->Ci : c->Co), D2 = (long long)D[2];
+    const int P = x ? (int)c->P[2] : 0, S = x ? c->S[2] : 1, np = x ? c->PX : 8;   /* (positions S x0 - P .. + np) */
+    nwc_wgrow_n++;
+    char tok[WGV_MAX][96], rep[WGV_MAX][96];
+    for (int i = 0; i < nl; i++) nwc_cu_load_text(tok[i], sizeof tok[i], p, k->p.x[lds[i]].a, k->p.x[lds[i]].b);
+    sb(b, "%*s{\n", ind, "");
+    ind += 4;
+    sb(b, "%*sconst int rr = e %% %d, cl = e / %d, ch = %s + cl, x00 = %d * x0;\n", ind, "", nr, nr, x ? "ci0" : "co0", S);
+    if (x)
+        sb(b, "%*sconst int py = rr %% %d, pz = rr / %d, pa = %d * z0 + pz - %d, pb = %d * y0 + py - %d;\n", ind, "", c->PY, c->PY, c->S[0], (int)c->P[0], c->S[1], (int)c->P[1]);
+    else sb(b, "%*sconst int pa = z0 + rr / %d, pb = y0 + rr %% %d;\n", ind, "", c->TY, c->TY);
+    sb(b, "%*ss%d = cl * %d + rr * %d;\n", ind, "", j, x ? c->XS : c->GS, nw);
+    sb(b, "%*sconst int ok = ch < %lld && pa >= 0 && pa < %lld && pb >= 0 && pb < %lld;\n", ind, "", C, (long long)D[0], (long long)D[1]);
+    sb(b, "%*sconst int64_t v%d = n, v%d = ch < %lld ? ch : %lld, v%d = pa < 0 ? 0 : pa < %lld ? pa : %lld, v%d = pb < 0 ? 0 : pb < %lld ? pb : %lld;\n", ind, "", vb, vb + 1, C, C - 1, vb + 2,
+       (long long)D[0], (long long)D[0] - 1, vb + 3, (long long)D[1], (long long)D[1] - 1);
+    sb(b, "%*sconst int64_t rb = (((v%d * %lldll + v%d) * %lld + v%d) * %lld + v%d) * %lld;\n", ind, "", vb, C, vb + 1, (long long)D[0], vb + 2, (long long)D[1], vb + 3, D2);
+    int any1 = 0;
+    for (int i = 0; i < nl; i++) any1 |= one[i];
+    if (any1) sb(b, "%*sconst int64_t rb1 = ((v%d * %lldll + v%d) * %lld + v%d) * %lld;\n", ind, "", vb, (long long)D[0], vb + 2, (long long)D[1], vb + 3, D2);
+    /* whole runs of 8 from x00 where three or more of their positions are asked, the others one by one; each place clamped into the row */
+    const int nrun = (np - P) / 8 + ((np - P) % 8 >= 3);
+    for (int q = 0; q < nrun; q++) sb(b, "%*sconst int q%d = x00 + %d <= %lld ? x00 + %d : %lld;\n", ind, "", q, 8 * q, D2 - 8, 8 * q, D2 - 8);
+    for (int i = 0; i < nl; i++) {
+        const int sl = k->p.x[lds[i]].a, bf = (int)p->slot[sl].dt == ST_BF16;
+        for (int q = 0; q < nrun; q++)
+            if (bf) sb(b, "%*sconst uint4 u%d_%d = __ldg((const uint4 *)(b%d + %s + q%d));\n", ind, "", i, q, sl, one[i] ? "rb1" : "rb", q);
+            else
+                sb(b, "%*sconst float4 u%d_%d = __ldg((const float4 *)(b%d + %s + q%d)), y%d_%d = __ldg((const float4 *)(b%d + %s + q%d) + 1);\n", ind, "", i, q, sl, one[i] ? "rb1" : "rb", q, i, q,
+                   sl, one[i] ? "rb1" : "rb", q);
+    }
+    for (int a = 0; a < np; a++) {
+        const int o = a - P;
+        sb(b, "%*sfloat f%d = 0.0f;\n%*s{\n", ind, "", a, ind, "");
+        sb(b, "%*s    const int xx = x00 + %d;\n%*s    const int64_t v%d = xx < 0 ? 0 : xx < %lld ? xx : %lld;\n", ind, "", o, ind, "", vb + 4, D2, D2 - 1);
+        for (int i = 0; i < nl; i++) {
+            const int sl = k->p.x[lds[i]].a, bf = (int)p->slot[sl].dt == ST_BF16, q = o >= 0 ? o / 8 : -1, h = o & 7;
+            if (q < 0 || q >= nrun) {
+                if (bf) sb(b, "%*s    const uint32_t z%d = (uint32_t)__ldg(b%d + %s + v%d) << 16;\n", ind, "", i, sl, one[i] ? "rb1" : "rb", vb + 4), snprintf(rep[i], sizeof rep[i], "__uint_as_float(z%d)", i);
+                else sb(b, "%*s    const float z%d = __ldg(b%d + %s + v%d);\n", ind, "", i, sl, one[i] ? "rb1" : "rb", vb + 4), snprintf(rep[i], sizeof rep[i], "z%d", i);
+            } else if (bf) snprintf(rep[i], sizeof rep[i], "__uint_as_float(u%d_%d.%c %s)", i, q, "xyzw"[h / 2], h % 2 ? "& 0xffff0000u" : "<< 16");
+            else snprintf(rep[i], sizeof rep[i], "%c%d_%d.%c", h < 4 ? 'u' : 'y', i, q, "xyzw"[h % 4]);
+        }
+        sb(b, "%*s    float tv;\n", ind, "");
+        value_sub_fast(b, k, root, "tv", ind + 4, nl, tok, rep);
+        sb(b, "%*s    f%d = ok && xx >= 0 && xx < %lld ? tv : 0.0f;\n%*s}\n", ind, "", a, D2, ind, "");
+    }
+    for (int w = 0; w < nw; w++) {   /* (word w: slots 2w, 2w + 1, the positions wg_halo_x gives them) */
+        int at[2];
+        for (int h = 0; h < 2; h++) {
+            const int px = 2 * w + h, ne = (c->PX + 1) / 2, no = c->PX / 2;
+            at[h] = !x ? px : S > 1 ? (px < c->PXE ? (px < ne ? 2 * px : -1) : px - c->PXE < no ? 2 * (px - c->PXE) + 1 : -1) : px < c->PX ? px : -1;
+        }
+        char v[2][16];
+        for (int h = 0; h < 2; h++) at[h] < 0 ? snprintf(v[h], sizeof v[h], "0.0f") : snprintf(v[h], sizeof v[h], "f%d", at[h]);
+        sb(b, "%*sr%d_%d = dc_pk(%s, %s);\n", ind, "", j, w, v[0], v[1]);
+    }
+    sb(b, "%*s}\n", ind - 4, "");
+}
 static int wg_count(const dplan *c, int x)
 {
     return x ? c->BN * (c->PZ * c->PY * c->PXs / (c->bf ? 2 : 1)) : c->BM * c->R * 8 / (c->bf ? 2 : 1);
@@ -3538,11 +3702,17 @@ static int wg_count(const dplan *c, int x)
 /* (a part's elements: words, or under wg_vec runs of 8 channels at a position pair) */
 static int wg_cnt(const jprog *p, const kern *k, const dplan *c, int x)
 {
-    return wg_vec(p, k, c, x) < 0 ? wg_count(c, x) : x ? c->BN / 8 * (c->PZ * c->PY * c->PXs / 2) : c->BM / 8 * c->R * 4;
+    const int m = wg_mode(p, k, c, x);
+    if (m == 2) return (x ? c->BN : c->BM) * wg_rows(c, x);
+    return !m ? wg_count(c, x) : x ? c->BN / 8 * (c->PZ * c->PY * c->PXs / 2) : c->BM / 8 * c->R * 4;
 }
 static void wg_el(sbuf *b, const jprog *p, const kern *k, const dplan *c, int x, const char *dst, int j, int mode, int ind)
 {
     const int bf = c->bf, vl = wg_vec(p, k, c, x);
+    if (vl < 0 && wg_mode(p, k, c, x) == 2) {
+        wg_row_el(b, p, k, c, x, dst, j, mode, ind);
+        return;
+    }
     if (vl >= 0) {
         wg_vec_el(b, p, k, c, x, vl, dst, j, mode, ind);
         return;
@@ -3617,12 +3787,11 @@ static void wg_stage(sbuf *b, const jprog *p, const kern *k, const dplan *c, con
 {
     const int U = c->U;
     for (int x = 0; x < 2; x++) {
-        const int tot = wg_cnt(p, k, c, x), ni = (tot + c->nthr - 1) / c->nthr, gv = wg_vec(p, k, c, x) >= 0;
+        const int tot = wg_cnt(p, k, c, x), ni = (tot + c->nthr - 1) / c->nthr, gv = wg_mode(p, k, c, x);
         for (int j0 = 0; j0 < ni; j0 += U) {
             sb(b, "%*s{\n", ind, "");
             for (int j = j0; j < ni && j < j0 + U; j++) {
-                if (gv) sb(b, "%*s    uint4 w%d_0, w%d_1;\n%*s    int s%d;\n", ind, "", j, j, ind, "", j);
-                else sb(b, "%*s    float lo%d, hi%d;\n%*s    int s%d;\n", ind, "", j, j, ind, "", j);
+                wg_decl(b, c, x, gv, j, ind + 4);
                 wg_piece(b, p, k, c, x, j, j * c->nthr, nullptr, ind + 4);
             }
             for (int j = j0; j < ni && j < j0 + U; j++) wg_el(b, p, k, c, x, x ? xd : gd, j, 2, ind + 4);
@@ -3675,7 +3844,7 @@ static void wg_loop(sbuf *b, const jprog *p, const kern *k, const dplan *c, int 
         return;
     }
     const int n0 = (wg_cnt(p, k, c, 0) + c->nthr - 1) / c->nthr, n1 = (wg_cnt(p, k, c, 1) + c->nthr - 1) / c->nthr, NI = n0 + n1, lag = 2;
-    const int gv[2] = {wg_vec(p, k, c, 0) >= 0, wg_vec(p, k, c, 1) >= 0};
+    const int gv[2] = {wg_mode(p, k, c, 0), wg_mode(p, k, c, 1)};
     const size_t bw = c->sbuf / 4;
     sb(b, "    {\n");
     wg_tile(b, c, "tb", 8);
@@ -3689,8 +3858,7 @@ static void wg_loop(sbuf *b, const jprog *p, const kern *k, const dplan *c, int 
     for (int gi = 0, pl = 0, ps = 0; gi < G; gi++) {
         for (; pl < NI && pl * G / NI <= gi; pl++) {
             const int x = pl >= n0, e = x ? pl - n0 : pl;
-            if (gv[x]) sb(b, "        uint4 w%d_0, w%d_1;\n        int s%d;\n", pl, pl, pl);
-            else sb(b, "        float lo%d, hi%d;\n        int s%d;\n", pl, pl, pl);
+            wg_decl(b, c, x, gv[x], pl, 8);
             wg_piece(b, p, k, c, x, pl, e * c->nthr, "nx", 8);
         }
         grp(b, c, gi);
@@ -3753,11 +3921,65 @@ static void wg_grp_bf16(sbuf *b, const dplan *c, int s)
     sb(b, "        }\n");
 }
 
+/* the balanced form (dplan bal): warp w takes m tile w % MT, n tile w / MT % NT and tap plane w / (MT NT), its products the
+   plane's KH x KW taps. Group s as wg_grp_bf16's: A = the m tile's g, B = the halo's rows at tap rows ky (two voxel rows, so
+   KH + 1 rows of the halo a group, each loaded once) */
+static void wg_grp_bal(sbuf *b, const dplan *c, int s)
+{
+    const int KH = (int)c->K[1], KW = (int)c->K[2], r0 = 2 * s, nw = KW / 2 + 1;
+    sb(b, "        {\n            const uint32_t ga = (uint32_t)__cvta_generic_to_shared(gs) + gl;\n            const uint32_t *const xb = xs + xo;\n");
+    sb(b, "            uint4 a; asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%%0,%%1,%%2,%%3}, [%%4+%d];\" : \"=r\"(a.x), \"=r\"(a.y), \"=r\"(a.z), \"=r\"(a.w) : \"r\"(ga));\n", 8 * s * 4);
+    const int R0 = (r0 / c->TY * c->PY + r0 % c->TY) * c->PXs / 2;   /* (r0 even: r0 + 1 in its plane) */
+    for (int r = 0; r <= KH; r++)
+        for (int q = 0; q < nw; q++) sb(b, "            const uint32_t h%d_%d = xb[%d];\n", r, q, R0 + r * c->PXs / 2 + q);
+    for (int y = 0; y < KH; y++)
+        for (int x = 0; x < KW; x++) {
+            if (x % 2 == 0) sb(b, "            DC_MMA(d%d_%d, a, h%d_%d, h%d_%d);\n", y, x, y, x / 2, y + 1, x / 2);
+            else
+                sb(b, "            { const uint32_t b0 = __byte_perm(h%d_%d, h%d_%d, 0x5432), b1 = __byte_perm(h%d_%d, h%d_%d, 0x5432); DC_MMA(d%d_%d, a, b0, b1); }\n", y, x / 2, y, x / 2 + 1,
+                   y + 1, x / 2, y + 1, x / 2 + 1, y, x);
+        }
+    sb(b, "        }\n");
+}
+_Atomic int nwc_wgbal_n;   /* (such kernels emitted: conv_test.c) */
+static void emit_wg_bal(sbuf *b, const jprog *p, const kern *k, const dplan *c)
+{
+    nwc_wgbal_n++;
+    const int KH = (int)c->K[1], KW = (int)c->K[2], Q = c->MT * c->NT;
+    sb(b, "    const int g = l >> 2, t = l & 3, mt = w %% %d, nt = w / %d %% %d, wz = w / %d;\n", c->MT, c->MT, c->NT, Q);
+    sb(b, "    const uint32_t gl = (uint32_t)(((mt * 16 + (l & 7) + (l >> 3 & 1) * 8) * %d + (l >> 4) * 4) * 4);\n", c->GS);
+    sb(b, "    const int xo = (nt * 8 + g) * %d + t + wz * %d;\n", c->XS, c->PY * c->PXs / 2);
+    for (int y = 0; y < KH; y++)
+        for (int x = 0; x < KW; x++) sb(b, "    float d%d_%d_0 = 0.f, d%d_%d_1 = 0.f, d%d_%d_2 = 0.f, d%d_%d_3 = 0.f;\n", y, x, y, x, y, x, y, x);
+    wg_loop(b, p, k, c, c->R / 2, wg_grp_bal, "uint32_t");
+    for (int y = 0; y < KH; y++) {
+        sb(b, "    { const int wy = %d;\n", y);
+        for (int x = 0; x < KW; x++)
+            for (int q = 0; q < 4; q++) {
+                char co[64], ci[64], v[32], tx[8];
+                snprintf(co, sizeof co, "(int64_t)(co0 + mt * 16 + %d + g)", (q >> 1) * 8);
+                snprintf(ci, sizeof ci, "(int64_t)(ci0 + nt * 8 + %d + 2 * t)", q & 1);
+                snprintf(v, sizeof v, "d%d_%d_%d", y, x, q);
+                snprintf(tx, sizeof tx, "%d", x);
+                wg_store(b, k, c, co, ci, tx, v);
+            }
+        sb(b, "    }\n");
+    }
+    sb(b, "}\n");
+}
+
 static void emit_wg_bf16(sbuf *b, const jprog *p, int ki, const dplan *c)
 {
     const kern *k = &p->k[ki];
     const int KW = (int)c->K[2];
     header(b, p, ki, c->nthr, c->MB);
+    if (c->bal) {
+        sb(b, "    extern __shared__ uint32_t sm[];\n    uint32_t *const gs0 = sm, *const xs0 = sm + %d;\n", c->BM * c->GS);
+        sb(b, "    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;\n");
+        sb(b, "    const int co0 = (int)(blockIdx.y %% %lld) * %d, ci0 = (int)(blockIdx.y / %lld) * %d;\n", (long long)c->cbm, c->BM, (long long)c->cbm, c->BN);
+        emit_wg_bal(b, p, k, c);
+        return;
+    }
     wg_head(b, c, "uint32_t");
     sb(b, "    const int g = l >> 2, t = l & 3;\n");
     /* ldmatrix x4 of g: matrix m = l >> 3 is rows (m & 1) * 8.. (channels), k half m >> 1 */
@@ -5054,7 +5276,7 @@ static void conv_shadow(kern *t, int nb)
         }
 }
 /* NWC_PERFLINT: the remarks on a built conv kernel (its plan as tuned) */
-static int wg_vec(const jprog *p, const kern *k, const dplan *c, int x);
+static int wg_mode(const jprog *p, const kern *k, const dplan *c, int x);
 /* (a weight gradient's operand expression: its loads and float operations) */
 static void wg_ops(const kern *k, int root, int *nl, int *no, int *ld1)
 {
@@ -5084,7 +5306,7 @@ void nwc_conv_lint(const jprog *p, int ki)
     if (k->kind == K_CONV && c.wg) {   /* the weight gradient's path: its mma, how g and x are staged, g stored or recomputed */
         int gl, go, gs, xl, xo, xs;
         wg_ops(k, k->gbx, &gl, &go, &gs), wg_ops(k, k->ga, &xl, &xo, &xs);
-        const int gst = gl == 1 && !go && gs >= 0 && (int)p->slot[gs].dt >= ST_BF16, gv = c.bf && wg_vec(p, k, &c, 0) >= 0, xv = c.bf && wg_vec(p, k, &c, 1) >= 0;
+        const int gst = gl == 1 && !go && gs >= 0 && (int)p->slot[gs].dt >= ST_BF16, gv = c.bf && wg_mode(p, k, &c, 0), xv = c.bf && wg_mode(p, k, &c, 1);
         char g[160], x[160];
         if (gst) snprintf(g, sizeof g, "g read from %s store%s", (int)p->slot[gs].dt == ST_BF16 ? "a bf16" : (int)p->slot[gs].dt == ST_MX8 ? "an e4m3" : "an e2m1",
                           (int)p->slot[gs].dt == ST_BF16 ? " (grad.c NWC_WG_GSTORE: its expression computed once)" : "");
@@ -5221,7 +5443,7 @@ int nwc_conv_variant(const kern *k, const int dv[NWC_DV], char *sig, size_t n)
     dplan c;
     plan(&t, &c);
     if (!plan_ok(&c)) return 0;
-    snprintf(sig, n, "%d %d %d %d %d %d %d %d %d %d %d %d %lld %d", c.wino + 4 * c.t5, c.TZ, c.BM, c.BN, c.CK, c.MT, c.NT, c.WM, c.nthr, c.ST, c.MB, c.U, (long long)c.tpc, c.WS);
+    snprintf(sig, n, "%d %d %d %d %d %d %d %d %d %d %d %d %lld %d %d", c.wino + 4 * c.t5, c.TZ, c.BM, c.BN, c.CK, c.MT, c.NT, c.WM, c.nthr, c.ST, c.MB, c.U, (long long)c.tpc, c.WS, c.bal);
     return 1;
 }
 
