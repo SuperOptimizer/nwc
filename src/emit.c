@@ -2833,6 +2833,48 @@ static void emit_chv(sbuf *b, const jprog *p, const kern *k, lv *L, int NR, cons
 }
 static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl);
 /* a fused kernel (kern hm): the leader's text, its buffers chosen by blockIdx.y among the members' (parameters h<m>_<o>) */
+/* a scatter of many sources into at most 1,024 targets (an embedding table's gradient): a block adds its sources up in shared
+   memory and the card's once a target. Every source did two 64-bit atomics on the card's memory, all on a few addresses: 8 M
+   sources 88 times their bytes' time. The blocks, 8192 sources each (32,768 at most: emit_scatter_sh's pieces), or 0: not.
+   NWC_SCATTER_SHARED=0: never */
+int nwc_scatter_sh(const jprog *p, const kern *k)
+{
+    const char *e = getenv("NWC_SCATTER_SHARED");
+    if (k->kind != K_SCATTER || !k->part || k->sn || k->hm > 1 || p->slot[k->out].numel > 1024 || (e && !strcmp(e, "0"))) return 0;
+    const int64_t n = prod(k->shape, 0, k->rank), g = (n + 8191) / 8192;
+    return n >= 1 << 18 && n >= 64 * p->slot[k->out].numel && g <= 65535 ? (int)g : 0;
+}
+/* |v|'s 24 bits at their place in the 128-bit sum (64 of them fraction): at most three of its eight 16-bit pieces, each added
+   with v's sign to an int of the block's; 32,768 such adds fit one. Bits under 2^-64 are dropped; 2^62 and up, or not finite:
+   the float beside the sum, as without */
+static void emit_scatter_sh(sbuf *b, const jprog *p, const kern *k)
+{
+    sb(b, "        if (t%d >= 0 && t%d < %s) {\n", k->aux, k->aux, num('l', p->slot[k->out].numel));
+    sb(b, "            const float v_ = t%d;\n            const int i_ = (int)t%d;\n", k->root, k->aux);
+    sb(b, "            if (fabsf(v_) < 0x1p62f) {\n"
+          "                const unsigned u_ = __float_as_uint(v_), e_ = u_ >> 23 & 255;\n"
+          "                unsigned m_ = e_ ? (u_ & 0x7fffffu) | 0x800000u : 0u;\n"
+          "                int s_ = (int)e_ - 86;\n"
+          "                if (s_ < 0) m_ = s_ > -24 ? m_ >> -s_ : 0u, s_ = 0;\n"
+          "                const unsigned long long x_ = (unsigned long long)m_ << (s_ & 15);\n"
+          "                const int a_ = (int)(x_ & 0xffff), b_ = (int)(x_ >> 16 & 0xffff), c_ = (int)(x_ >> 32), n_ = (int)u_ >> 31;\n"
+          "                int *const h_ = sh_ + 8 * i_ + (s_ >> 4);\n"
+          "                if (a_) atomicAdd(h_, (a_ ^ n_) - n_);\n"
+          "                if (b_) atomicAdd(h_ + 1, (b_ ^ n_) - n_);\n"
+          "                if (c_) atomicAdd(h_ + 2, (c_ ^ n_) - n_);\n");
+    sb(b, "            } else atomicAdd((float *)((unsigned long long *)b%d + 3 * i_ + 2), v_);\n        }\n", k->part - 1);
+}
+static void emit_scatter_sh_end(sbuf *b, const jprog *p, const kern *k)
+{
+    sb(b, "    __syncthreads();\n    for (int i = threadIdx.x; i < %d; i += blockDim.x) {\n", (int)p->slot[k->out].numel);
+    sb(b, "        long long c = 0;\n        unsigned long long w[2] = {0, 0};\n"
+          "        for (int j = 0; j < 8; j++) c += sh_[8 * i + j], w[j >> 2] |= (unsigned long long)(c & 0xffff) << 16 * (j & 3), c >>= 16;\n"
+          "        if (!(w[0] | w[1])) continue;\n");
+    sb(b, "        unsigned long long *const q = (unsigned long long *)b%d + 3 * i;\n"
+          "        const unsigned long long o = atomicAdd(q, w[0]);\n"
+          "        atomicAdd(q + 1, w[1] + (o + w[0] < o ? 1ull : 0ull));\n    }\n", k->part - 1);
+}
+
 static void emit_cu_kernel(sbuf *b, const jprog *p, int ki)
 {
     const kern *k = &p->k[ki];
@@ -2971,6 +3013,8 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
     const char *aty = rty == TY_F ? "float" : "int64_t";
     const int64_t total = prod(k->shape, 0, k->rank);
     emit_level(b, &L, 0, 4);
+    const int shs = nwc_scatter_sh(p, k);
+    if (shs) sb(b, "    __shared__ int sh_[%d];\n    for (int i = threadIdx.x; i < %d; i += blockDim.x) sh_[i] = 0;\n    __syncthreads();\n", 8 * (int)p->slot[k->out].numel, 8 * (int)p->slot[k->out].numel);
     if (br && nwc_cu_chred(p, k)) {   /* (nwc_cu_chred: a block all T outputs, J positions a step; lower.c redfuse: NR values, outputs) */
         const int S = nwc_cu_split(p, k), part = S > 1 && k->part, NR = 1 + k->nxo;
         const int64_t R = prod(k->red, 0, k->nred);
@@ -3375,7 +3419,8 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         sub_lvl = nullptr, sub_min = 2, sub_extra = -1;
     } else emit_level(b, &L, 1, 8);
     int ind = 8, l = 2;
-    if (k->kind == K_SCATTER && k->part) {
+    if (shs) emit_scatter_sh(b, p, k);
+    else if (k->kind == K_SCATTER && k->part) {
         /* deterministic: the value into its output's 128-bit fixed point (integer part, then 64 bits of fraction: every f32 in
            [2^-41, 2^62) exactly), integer adds in any order the same sum; past that range (or not finite) a float added apart.
            k<i>_f joins them */
@@ -3410,7 +3455,9 @@ static void emit_cu_map(sbuf *b, const jprog *p, int ki, int ns, const int *sl)
         sb(b, "%*sb%d[", ind, "", k->out), out_index(b, k), sb(b, "] = %st%d%s;\n", stcast(p->slot[k->out].dt), k->root, stend(p->slot[k->out].dt));
         for (int j = 0; j < k->nxo; j++) sb(b, "%*sb%d[", ind, "", k->xo[j]), out_index(b, k), sb(b, "] = %st%d%s;\n", stcast(p->slot[k->xo[j]].dt), k->xr[j], stend(p->slot[k->xo[j]].dt));
     }
-    sb(b, "    }\n}\n");
+    sb(b, "    }\n");
+    if (shs) emit_scatter_sh_end(b, p, k);
+    sb(b, "}\n");
     lv_free(&L);
     if (k->kind == K_SCATTER && k->part) {   /* (jit.c plan_gpu: after it, an output a thread) */
         sb(b, "extern \"C\" __global__ void __launch_bounds__(256) k%d_f(", ki);

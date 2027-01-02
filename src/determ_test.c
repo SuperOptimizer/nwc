@@ -209,6 +209,40 @@ static int test_scatter_repeat(void)
 }
 NWC_TEST_F(scatter_repeat, NWC_T_QUICK);
 
+/* ... into few targets, a block's sources added up in shared memory (emit.c emit_scatter_sh): the same bits as an atomic a
+   source (NWC_SCATTER_SHARED=0), values of 2^-29 to 2^40 of either sign, most into one target, some targets out of range */
+static int test_scatter_shared(void)
+{
+    if (!gpu_here()) return printf("  no GPU\n"), NWC_SKIP;
+    enum { M = (1 << 20) + 77, NO = 400 };
+    int32_t *ix = malloc(M * 4);
+    float *v = malloc(M * 4), *o[2];
+    unsigned s = 11;
+    for (int i = 0; i < M; i++) {
+        ix[i] = lcg(&s) >> 8 & 3 ? 7 : (int)(lcg(&s) >> 8) % (NO + 2) - 1;
+        v[i] = ldexpf(1.f + (float)(lcg(&s) >> 9) * 0x1p-23f, (int)((lcg(&s) >> 8) % 70) - 29) * (lcg(&s) >> 20 & 1 ? -1.f : 1.f);
+    }
+    nwc_set_backend(BK_GPU);
+    for (int k = 0; k < 2; k++) {
+        if (!k) setenv("NWC_SCATTER_SHARED", "0", 1);
+        else unsetenv("NWC_SCATTER_SHARED");
+        nwc_jit_reset();
+        o[k] = malloc(NO * 4);
+        nt_step_begin();
+        nt I = nt_input(NT_I32, 1, (int64_t[]){M}, ix), V = nt_input(NT_F32, 1, (int64_t[]){M}, v);
+        nt_out(nt_scatter_add(I, V, NO), o[k]);
+        nt_step_end();
+    }
+    nt_free_all();
+    nwc_set_backend(BK_CPU);
+    int diff = 0, zero = 0;
+    for (int j = 0; j < NO; j++) diff += memcmp(&o[0][j], &o[1][j], 4) != 0, zero += o[1][j] == 0;
+    printf("  %d of %d outputs differ from an atomic a source, %d are 0%s\n", diff, NO, zero, diff || zero ? " FAIL" : "");
+    free(ix), free(v), free(o[0]), free(o[1]);
+    return diff || zero;
+}
+NWC_TEST_F(scatter_shared, NWC_T_QUICK);
+
 /* ... in chunks of targets (lower.c scatter_chunks: a chunk's scratch under NWC_MEM_SCATTER_MB; here 3 and 10 chunks): the same
    exact sums */
 static int test_scatter_chunks(void)

@@ -461,6 +461,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_CL_BIG=1` | under a budget, a training step's map of a twelfth of it or more may lie channels-last too; by default it stays row-major, in every precision, so that the plan can store it over the map it is made from |
 | `NWC_MEM_INPLACE=0` | assignments (the optimiser's new parameters and moments) kept as temporaries and copied over, not written in place |
 | `NWC_MEM_SCATTER_MB` | a GPU scatter's exact-sum scratch over this (default 256) runs in chunks of targets (0: never); `NWC_MEM_SCATTER_PRE=0`: each chunk evaluates the sources itself |
+| `NWC_SCATTER_SHARED=0` | every source of a GPU scatter into at most 1,024 targets its own atomics on the card's memory (default: a block of 8,192 sources adds up in shared memory first; the same bits) |
 | `NWC_MEM_PACK` | arena packing orders to try, a bit each (1 biggest first, 2 size x lifetime, 4 by start, 8 longest first; default 15: all, the smallest kept), first and best fit |
 | `NWC_MEM_DUMP=file` | append the arena's buffers (size start end) for packing offline |
 | `NWC_NO_PLAN=1` | every buffer its own memory |

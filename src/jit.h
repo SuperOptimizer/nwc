@@ -389,6 +389,7 @@ int nwc_wgq_xdirect(const jprog *, const kern *);   /* the wgq prep k's x: read 
 int nwc_sms(void);   /* the device's SMs (conv_cu.c) */
 int64_t nwc_gemm_tiles(const kern *, const gcfg *);   /* a GEMM's output tiles under a schedule (emit.c) */
 int nwc_scatter_fin(const kern *);                    /* a scatter's exact sums: k<i>_f joins them (emit.c) */
+int nwc_scatter_sh(const jprog *, const kern *);      /* ... added up a block in shared memory: its blocks, or 0 (emit.c) */
 int nwc_gemm_fin(const kern *, const gcfg *);         /* split-K, deterministic: its sums by a kernel after it, k<i>_f */
 unsigned nwc_gemm_shm(const kern *, const gcfg *);   /* a GEMM schedule's dynamic shared bytes (emit.c) */
 int64_t nwc_conv_wsize(const kern *, nt_dtype *dt);   /* CONVW: the packed weights' elements and type */

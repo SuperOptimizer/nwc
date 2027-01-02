@@ -3364,6 +3364,7 @@ static void plan_gpu(jprog *p)
             else if (nwc_cu_tmap(k, &tvo, &tvi)) work = 256 * nwc_cu_tmap_tiles(k, tvo, tvi);
             const int64_t g = (work + 255) / 256;
             l->grid[0] = (unsigned)(g < 1 ? 1 : g > 65535 ? 65535 : g);
+            if (nwc_scatter_sh(p, k)) l->grid[0] = (unsigned)nwc_scatter_sh(p, k);
         }
         if (k->hm > 1) l->grid[1] = (unsigned)k->hm;   /* (lower.c hfuse: member m at blockIdx.y m) */
         l->name = p->kn ? p->kn[i] : kname(i);

@@ -109,7 +109,8 @@ partials and the last of them sums them in order; a GEMM's split-K stores each s
 of a dense inference give the same bits (vesuvius_ps128 128^3: before ~3e-4 apart). Float atomics left, all in the backward
 pass or in ops that are atomic by nature: the direct conv's weight gradient over voxel chunks (conv_cu.c, `chunks > 1`, and
 the block-scaled one), the depthwise conv's weight gradient (emit.c `emit_dw`), a stored format's channel sums under `NWC_ACT`
-(a bias or norm affine gradient, emit.c `emit_qst`), `nt_scatter_add` (and the gathers whose gradient it is), and on the CPU
+(a bias or norm affine gradient, emit.c `emit_qst`), `nt_scatter_add` with `NWC_SCATTER_ATOMIC=1` (and the gathers whose gradient it is; by default its sums are integers of 128 bits, into few
+targets added up a block in shared memory first, emit.c `emit_scatter_sh`), and on the CPU
 a GEMM split along K over threads (`nwc_addf`). A CPU reduction adds up in double (a group of 4e5 values of mean 1e3 lost the
 mean in a float sum).
 
