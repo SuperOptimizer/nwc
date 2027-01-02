@@ -890,6 +890,12 @@ context's growth, modules, the step's graph, reads kept on the device, the tuner
 or a GPU shared with another job) failed at `cudaMalloc`. A step that fits is planned as before (no remedies, no cost).
 Data-parallel replicas get recomputation only (dp.c cannot offload). When parameters and optimiser state alone exceed the
 budget, or no more buffers can be recomputed or moved, the plan says so on stderr with the numbers (`nwc test plan_auto`).
+
+The next step's big inputs go up while a step runs (`NWC_IN_OVERLAP`), into second copies on the card. Under a plan with host offloads, where the card is
+full and the step is launched kernel by kernel, they go into the arena itself instead, past the last kernel that touches the place (jit.c `tail_find`:
+the earliest kernel from which a gap of their size stays free, if what follows takes as long as the upload). The winding net's step at 1,024^3 on an
+RTX 5090 (`NWC_VRAM=30G`, 1.16 GB of inputs): 1,104 MiB less on the card, 1,361 against 1,361 ms a step; `NWC_IN_OVERLAP=0` saves the same and costs 31 ms.
+Another program between two steps uses the same arena: then they go up with the card idle, from the third such time into second copies.
 What the card holds besides: with `NWC_PLAN_VERBOSE` or `NWC_MEM_REPORT` the plan's line gives the second copies of the step's inputs (jit.c
 `inputs_prefetch`: the next step's go up while this one runs; left out where there is no room), and after a program's fourth run a line gives the
 card's use by what nwc asked for and, for the rest, how much was there before the first arena, after the first run (the kernels' code and local memory)

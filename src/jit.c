@@ -2860,6 +2860,7 @@ void nwc_dev_calib_reset(void) { calib_mhz = calib_gbs = 0; }   /* (tests: measu
    host) offloaded 2.3 GB a step it thought cost 0.2 s - 1 s a step slower than the plan without them (5305 against 4318 ms, coord
    job 507). Then 64 MB from cudaMallocHost, the second round timed, read 3.4 - 7.3 GB/s on PRO 6000 hosts whose links run 25 - 55
    (vast pcie_bw; the P1024 step's 50 GB of offloads took ~2.5 s, job 1349), the plans pricing each offload 4-8x too dear */
+static double pcie_meas;   /* (the link as measured, uncapped; 0: not) */
 double nwc_pcie_bw(void)
 {
     static double bw;
@@ -2904,6 +2905,7 @@ double nwc_pcie_bw(void)
     const double ms = best[0] > best[1] ? best[0] : best[1];
     double meas = 0;
     if (ms > 0) meas = (double)n / (ms * 1e-3);
+    pcie_meas = meas;
     if (meas > 0 && meas < bw) bw = meas;
     for (int i = 0; i < 2; i++) cudaEventDestroy(ev[i]);
     cudaFree(d);
@@ -3593,6 +3595,7 @@ static void nancheck_slot(jprog *p, int i, void **B, int s, const char *what)
 
 static void ov_wait(jprog *p, int i);
 static void ov_end(jprog *p);
+static cudaEvent_t iev_tail;   /* (the running step past its kernel tailk: tail_find) */
 static void enqueue_kernels(jprog *p, void **B)
 {
     prof_init();
@@ -3607,6 +3610,10 @@ static void enqueue_kernels(jprog *p, void **B)
         ck(cudaEventRecord(pgev[0], gstream), "event");
     }
     for (int i = 0; i < p->nk; i++) {
+        if (p->tail > 0 && i == p->tailk) {
+            if (!iev_tail) ck(cudaEventCreateWithFlags(&iev_tail, cudaEventDisableTiming), "event");
+            ck(cudaEventRecord(iev_tail, gstream), "event");
+        }
         if (p->novq) ov_wait(p, i);
         if (p->kon && p->kon[i] && B[p->k[i].out] == (char *)p->kbuf + p->koff[p->k[i].out]) {   /* (konst_run; not bind_dev's timed runs) */
             if (profg) ck(cudaEventRecord(pgev[i + 1], gstream), "event");
@@ -4898,6 +4905,78 @@ static int in_overlap(void)   /* 0: off; -k: the k-th copy and those after it re
     const char *e = getenv("NWC_IN_OVERLAP");
     return e && *e ? atoi(e) : 1;
 }
+/* ... without a second copy: under a plan that moves maps to host memory (the card is full, and such a step is launched kernel by
+   kernel, not as a graph) the next step's inputs go up into a part of the arena that no kernel from number tailk on touches,
+   while those run: the end of a backward pass holds little of what its peak does. tail_at: the earliest such kernel, by each
+   slot's last toucher (kernels, transfers; a root and an input's own place: to the end and into the next step's start), and the
+   room's offset. Only where those kernels' floors (they take 1.5 - 3 times those) are at least the copies'
+   time at the link's measured speed. Another program run between two of p's steps uses the same arena: the inputs then go up with
+   the device idle, and after three such misses p has second copies as before. NWC_IN_TAIL=0: never, 2: whatever the time (tests) */
+int nwc_in_tail_n;   /* (tests: the steps whose inputs went up so) */
+typedef struct { size_t a, b; } span;
+static int by_a(const void *x, const void *y) { const span *p = x, *q = y; return (p->a > q->a) - (p->a < q->a); }
+static size_t tail_gap(const jprog *p, const int *last, int k, span *S)   /* the largest gap's start among what lives from k on; its size in S[0].b */
+{
+    int n = 0;
+    for (int s = 0; s < p->nslot; s++) {
+        const size_t z = (p->slot[s].kind == SB_TEMP || p->slot[s].kind == SB_INPUT) ? nwc_slot_bytes(&p->slot[s]) : 0;
+        if (z && last[s] >= k) S[n++] = (span){p->slot[s].off, p->slot[s].off + z};
+    }
+    qsort(S, (size_t)n, sizeof *S, by_a);
+    size_t at = 0, best = 0, bz = 0;
+    for (int i = 0; i <= n; i++) {
+        const size_t lo = (at + 255) & ~(size_t)255, hi = i < n ? S[i].a : p->arena_bytes;
+        if (hi > lo && hi - lo > bz) bz = hi - lo, best = lo;
+        if (i < n && S[i].b > at) at = S[i].b;
+    }
+    S[0].b = bz;
+    return best;
+}
+static size_t in_bytes(const jprog *p, int s)   /* a big input's room, 0: not one */
+{
+    const size_t b = p->slot[s].kind == SB_INPUT ? (size_t)p->slot[s].numel * esize(p->slot[s].dt) : 0;
+    return b >= IN_BIG ? (b + 255) & ~(size_t)255 : 0;
+}
+static void tail_find(jprog *p)
+{
+    const char *e = getenv("NWC_IN_TAIL");
+    p->tail = -1;
+    if (!p->nxf || graph_xfer() || p->nrep >= 1 || p->nk < 2 || in_overlap() != 1 || (e && !strcmp(e, "0"))) return;
+    for (int j = 0; j < p->nxf; j++)
+        if (p->xf[j].join >= 0) return;   /* (copies beside the kernels: not in their order) */
+    size_t need = 0;
+    for (int s = 0; s < p->nslot; s++) need += in_bytes(p, s);
+    if (!need || need > p->arena_bytes) return;
+    int *last = malloc(((size_t)p->nslot + 1) * sizeof *last), sl[256];
+    span *S = malloc(((size_t)p->nslot + 2) * sizeof *S);
+    for (int s = 0; s < p->nslot; s++) last[s] = p->slot[s].kind == SB_INPUT ? p->nk : -1;
+    for (int i = 0; i < p->nk; i++) {
+        const int m = nwc_kslots(p, &p->k[i], sl);
+        for (int j = 0; j < m + p->k[i].nst; j++) {
+            const int s = j < m ? sl[j] : p->k[i].sts[j - m];
+            if (last[s] < i) last[s] = i;
+        }
+    }
+    for (int j = 0; j < p->nxf; j++)
+        if (last[p->xf[j].slot] < p->xf[j].at) last[p->xf[j].slot] = p->xf[j].at;
+    for (int i = 0; i < p->nroot; i++) last[p->root[i].slot] = p->nk;
+    int lo = 1, hi = p->nk;   /* (fewer live the later: the earliest kernel with room) */
+    while (lo < hi) {
+        const int k = lo + (hi - lo) / 2;
+        tail_gap(p, last, k, S);
+        if (S[0].b >= need) hi = k;
+        else lo = k + 1;
+    }
+    double t = 0;
+    for (int i = lo; i < p->nk; i++) t += nwc_kern_rated(&p->k[i]);
+    const double bw = nwc_pcie_bw(), up = (double)need / (pcie_meas > 0 ? pcie_meas : bw);
+    const size_t at = tail_gap(p, last, lo, S);
+    if (lo < p->nk && S[0].b >= need && (t >= up || (e && !strcmp(e, "2")))) p->tail = 1, p->tailk = lo, p->tailo = at;
+    if (getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0"))
+        fprintf(stderr, "nwc plan: the next step's inputs (%.2f GB, %.0f ms up) %s: room from kernel %d of %d on, %.0f ms of kernels at least\n", (double)need / 1e9,
+                up * 1e3, p->tail > 0 ? "into the arena beside the step's last kernels" : "into second copies", lo, p->nk, t * 1e3);
+    free(last), free(S);
+}
 static void inputs_prefetch(jprog *p, const nlist *L)   /* (L: the graph's leaves, in the slots' order) */
 {
     ipend = 0;
@@ -4906,6 +4985,11 @@ static void inputs_prefetch(jprog *p, const nlist *L)   /* (L: the graph's leave
     int big = 0, nc = 0;
     for (int s = 0; s < p->nslot; s++) big |= p->slot[s].kind == SB_INPUT && (size_t)p->slot[s].numel * esize(p->slot[s].dt) >= IN_BIG;
     if (!big) return;
+    size_t to = p->tailo;
+    if (p->tail > 0 && pend.p != p) {
+        if (++p->tailmiss < 3) return;
+        p->tail = -1;
+    }
     if (!istream) {
         ck(cudaStreamCreateWithFlags(&istream, cudaStreamNonBlocking), "stream");
         ck(cudaEventCreateWithFlags(&iev_done, cudaEventDisableTiming), "event"), ck(cudaEventCreateWithFlags(&iev_free, cudaEventDisableTiming), "event");
@@ -4915,6 +4999,7 @@ static void inputs_prefetch(jprog *p, const nlist *L)   /* (L: the graph's leave
     if (!p->istage) p->istage = calloc((size_t)p->nslot, sizeof *p->istage);
     ck(cudaStreamWaitEvent(istream, iev_free, 0), "event");
     ck(cudaEventSynchronize(iev_done), "input upload");   /* (the stages free: the uploads before done) */
+    if (p->tail > 0) ck(cudaStreamWaitEvent(istream, iev_tail, 0), "event"), nwc_in_tail_n++;
     int li = 0;
     for (int s = 0; s < p->nslot; s++) {
         const jslot *q = &p->slot[s];
@@ -4923,7 +5008,8 @@ static void inputs_prefetch(jprog *p, const nlist *L)   /* (L: the graph's leave
         const size_t bytes = (size_t)q->numel * esize(q->dt);
         if (q->kind != SB_INPUT || bytes < IN_BIG) continue;
         nc++;
-        if (!p->iside[s]) {   /* (no room for a second copy: this input goes up after the step in flight, as without the overlap, and none is asked for again) */
+        if (p->tail > 0) p->iside[s] = (char *)p->arena + to, to += in_bytes(p, s);   /* (only an address: unset again once copied, exec) */
+        else if (!p->iside[s]) {   /* (no room for a second copy: this input goes up after the step in flight, as without the overlap, and none is asked for again) */
             if (p->ifull) continue;
             if ((ov < 0 && nc >= -ov) || cudaMalloc(&p->iside[s], bytes)) {
                 p->iside[s] = nullptr, p->ifull = 1;
@@ -4955,6 +5041,7 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
         }
     nlist L = {0};
     leaves(nr, roots, &L);   /* (a walk over the graph: here, not after the wait with the device idle) */
+    if (bk == BK_GPU && !p->tail) tail_find(p);
     if (bk == BK_GPU) inputs_prefetch(p, &L), htp(8);   /* (before the step in flight is waited for) */
     if (bk == BK_GPU) retire_k(), htp(9);   /* (a step in flight's big outputs: after this one is launched, big_launch) */
     if (bk == BK_GPU && gdt.prev && gdt.e[3]) ck(cudaEventRecord(gdt.e[3], gstream), "event"), gdt.r = 1;   /* (NWC_HOSTTIME's gap split) */
@@ -4997,6 +5084,7 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
         } else B[s] = t->raw;
     }
     free(L.v);
+    for (int s = 0; p->tail > 0 && p->iside && s < p->nslot; s++) p->iside[s] = nullptr;
     if (ipend) ck(cudaEventRecord(iev_free, gstream), "event"), ipend = 0;
     if (bk == BK_GPU) {
         void **dstp = calloc((size_t)nr, sizeof *dstp);

@@ -508,6 +508,77 @@ static int test_plan_inplace(void)
     return bad;
 }
 NWC_TEST_F(plan_inplace, NWC_T_QUICK | NWC_T_PLAIN);
+
+/* a step under a plan with offloads: the next step's inputs go up into the arena beside its last kernels (jit.c tail_find), new ones
+   each step: the losses and the weights of steps with second copies of them, bit for bit; and with another program run between
+   the steps, which uses the same arena */
+enum { TL = 8, TB = 2048, TD = 512, TS = 6 };
+static int tail_run(const char *mode, int between, int64_t live, float *x[TS], float *loss, float *out, nt_mem_info *mi)
+{
+    static int run;
+    run++;
+    nt A[TL];
+    for (int i = 0; i < TL; i++) {
+        char nm[32];
+        snprintf(nm, 32, "tl%da%d", run, i);
+        A[i] = nt_param(nm, 2, (int64_t[]){TD, TD}), nt_init_he(A[i], TD, 70 + i);
+    }
+    nt_opt o;
+    nt_opt_init(&o, NT_ADAMW, TL, A);
+    o.lr = 1e-3;
+    nwc_jit_reset();
+    setenv("NWC_IN_TAIL", mode, 1), setenv("NWC_PLAN", "offload", 1);
+    nt_set_vram(live ? live * 65 / 100 + nwc_persist_bytes() + (int64_t)2 * TL * TD * TD * 4 : 0);
+    const int n0 = nwc_in_tail_n;
+    float q[TS];
+    for (int s = 0; s < TS; s++) {
+        nt_step_begin();
+        nt h = nt_input(NT_F32, 2, (int64_t[]){TB, TD}, x[s]), y = nt_input(NT_F32, 2, (int64_t[]){TB, TD}, x[(s + 1) % TS]), g[TL];
+        for (int i = 0; i < TL; i++) h = nt_tanh(nt_matmul_f32(h, A[i]));
+        nt L = nt_mean_all(nt_square(nt_sub(h, y)));
+        nt_grad(L, TL, A, g);
+        nt_out(L, &loss[s]);
+        nt_opt_step(&o, g);
+        nt_step_end_async();
+        if (!s) *mi = nt_mem_last();
+        if (between && s % 2) {
+            nt_step_begin();
+            nt z = nt_input(NT_F32, 2, (int64_t[]){TB, TD}, x[s]);
+            nt_out(nt_mean_all(nt_matmul_f32(z, nt_transpose(z, 0, 1))), &q[s]);
+            nt_step_end_async();
+        }
+    }
+    nt_sync();
+    for (int i = 0; i < TL; i++) memcpy(out + (size_t)i * TD * TD, nwc_host_copy(A[i]), (size_t)TD * TD * 4);
+    nt_opt_free(&o), nt_set_vram(-1);
+    unsetenv("NWC_IN_TAIL"), unsetenv("NWC_PLAN");
+    return nwc_in_tail_n - n0;
+}
+static int test_plan_in_tail(void)
+{
+    if (nwc_backend() != BK_GPU) return printf("  no GPU\n"), NWC_SKIP;
+    const size_t np = (size_t)TL * TD * TD;
+    float *x[TS], *a = malloc(np * 4), *b = malloc(np * 4), la[TS], lb[TS];
+    for (int s = 0; s < TS; s++) {
+        x[s] = nt_host_alloc((size_t)TB * TD * 4);
+        for (int i = 0; i < TB * TD; i++) x[s][i] = (float)sin(i * .013 * (s + 1)) + .1f * (float)s;
+    }
+    nt_mem_info m0, m;
+    int bad = 0;
+    tail_run("0", 0, 0, x, la, a, &m0);
+    for (int k = 0; k < 3; k++) {   /* (second copies; the arena's tail; that and another program between) */
+        const int n = tail_run(k ? "2" : "0", k == 2, m0.live, x, lb, b, &m);
+        const int dl = memcmp(la, lb, sizeof la) != 0, dw = memcmp(a, b, np * 4) != 0, ok = !dl && !dw && m.offload > 0 && (k ? n > 0 : !n);
+        printf("  %s: %d offloaded, %d steps' inputs into the arena; losses %s, weights %s%s\n", k == 2 ? "another program between" : k ? "the arena's tail" : "second copies",
+               m.offload, n, dl ? "differ" : "the same", dw ? "differ" : "the same", ok ? "" : " FAIL");
+        bad |= !ok;
+    }
+    for (int s = 0; s < TS; s++) nt_host_free(x[s]);
+    free(a), free(b);
+    nt_free_all();
+    return bad;
+}
+NWC_TEST_F(plan_in_tail, NWC_T_QUICK | NWC_T_PLAIN);
 /* a writer is not recomputed when a buffer it reads is written again before the recompute: z = sum_i (x A_i) (B_i A_i);
    AdamW over A_0..15, a 16 MB peak of other work, then AdamW over B_0..15, in place. B_i's gradient (y_i^T dz) A_i^T is a GEMM
    reading A_i, live across A_i's update: a recompute before B_i's update read the new A_i. Under recompute-only budgets the

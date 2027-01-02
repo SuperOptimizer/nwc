@@ -293,6 +293,8 @@ typedef struct jprog {
     void **istage;                    /* per slot: its page-locked host stage (a pageable source's upload does not overlap the kernels) */
     void **iside;                     /* per slot: a big input's device copy, uploaded on the input stream while the step before runs (NWC_IN_OVERLAP) */
     int ifull;                        /* an iside was refused: the device is full */
+    int tail, tailk, tailmiss;        /* GPU: the next step's inputs into the arena at tailo once kernel tailk is reached (jit.c tail_find; tail 0: not looked, -1: no) */
+    size_t tailo;
     void *gexec;                      /* cudaGraphExec_t */
     void **gB, **gdst;                /* the bindings it was captured with */
     void *gxh;                        /* and the host room its transfers used (nwc_plan_xhost) */
@@ -456,6 +458,7 @@ void nwc_dev_calib_reset(void);   /* tests: the device's clock and bandwidth mea
 extern int nwc_plan_last_cmpexact;   /* the last plan's compressed buffers offloaded instead: read by a recomputation or an equality (plan.c; tests) */
 extern int nwc_plan_last_cmpshare;   /* the last plan's compressed slots sharing bytes with a buffer live at their copy (plan.c; tests) */
 extern int nwc_plan_last_bd, nwc_plan_last_rsplit, nwc_plan_last_written;   /* the last plan's recomputed data-gradient convs, block-split reductions, candidates refused as written again (plan.c; tests) */
+extern int nwc_in_tail_n;   /* jit.c tail_find: the steps whose inputs went up into the arena (tests) */
 void nwc_set_backend(int);
 void nwc_ht_step_begin(void);
 void nwc_jit_run(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, float *const *dst);

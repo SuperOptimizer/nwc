@@ -385,6 +385,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_WG_ROW=0` | its operands from row-major maps staged a value at a time (default: a row of 8 to 10 voxels at a time, 16 bytes a load) |
 | `NWC_WG_SWAP=0` | a bf16 conv weight gradient with the output's channels always the products' 16 rows (default: the input's, where that takes fewer products a tap, as at 16 -> 8 channels) |
 | `NWC_IN_OVERLAP=0` | inputs of 1 MB and more go up after the step in flight (default: while it runs, into a second copy on the device; where that finds no room, as with 0) |
+| `NWC_IN_TAIL=0` | under a plan that moves maps to host memory too the next inputs go into second copies (default: into a part of the arena that the last kernels of the step in flight leave free) |
 | `NWC_STAGE_POS=0` | a bf16 3D conv of at most 32 input channels that reads a concatenation of expressions: staged a pair of channels a thread, as before (default: a position with all its channels, their expressions folded and what they share loaded once) |
 | `NWC_CHRED_ND=1` | sums to outputs along several axes ([batch][channels]) of a row-major operand by a block all the outputs too, as before (`0`: never; default: a block an output there, each reading its own run) |
 | `NWC_QST_RUNS=0` | GPU: a joined (concat) map's block-code writer branches at every channel, as before (default: once a run of blocks, where the pieces are whole blocks; the same bytes) |
