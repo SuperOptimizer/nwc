@@ -963,6 +963,21 @@ Measured at 512^3 (an eighth of the maps) on an RTX 5080 Laptop, arms in turns, 
 4.3 GB 615 ms (nothing moved; before, no plan without moving 9.5 GB a step), in 3.5 GB 937 ms (3.5 GB moved); the loss after 12 steps 3.2277 and 3.2278. The
 gradient at trained weights on six real crops: the smallest cosine to f32's .99917 before and now.
 
+Recompute, or keep a low-precision copy for the way back? `NWC_BACK_STORE=fp8|mx4` (the forward exact, the gradients reading an 8- or 4-bit copy of its
+maps; written, not in this tree yet) against the plan alone, the same net. Measured at 512^3 on an RTX 5060 Ti, medians of 12 steps, two
+passes within 1 %:
+
+| copies | arena, all memory | ms a step | arena, 4.4 GB budget | ms a step |
+|---|---|---|---|---|
+| none | 8.0 GB | 639 - 644 | 4.1 GB, 35 recomputed | 685 - 686 |
+| 8 bits | 5.0 GB | 719 - 722 | 3.7 GB, 1.2 GB moved | 933 - 938 |
+| 4 bits | 3.4 GB | 680 - 683 | 3.4 GB | 684 |
+
+Down to about half the memory recompute: it costs what the 4-bit copies cost and the gradient stays exact. 4-bit copies pay only below that,
+and 8-bit ones lose in both columns. At 1024^3, from DRY PLANS only (estimates, no step was run): at 32.2 and 30.1 GB recomputing adds .27 s; at 27.9 GB
+.83 s with 2.5 GB moved, where the 4-bit copies fit whole (26.8 GB of maps); the 8-bit ones add 1.4 to 2.1 s over that range. What the
+copies do to a training run is a question of its own, not answered by these times.
+
 Overlap (`NWC_MEM_OVERLAP=1`) stays off by default: it wins only where the plan must offload a lot. RTX 5060 Ti 16 GB, ms a
 step (median), budgets the parameters and optimiser state plus a share of the unplanned live peak:
 
