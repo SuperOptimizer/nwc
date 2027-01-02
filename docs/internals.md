@@ -202,6 +202,11 @@ channels and 2^23 values it is stored once in bf16, the rounding its mma applies
 and read 8 a load, and the copy is left out: a winding U-Net's step at 384^3 on the RTX 5080 Laptop takes as long without (medians 293 against 285 ms, on
 the card's own clock 264 against 269) and holds a map less.
 
+The x of such a weight gradient, where it is an expression (a norm's x^, scaled, shifted and through the activation), is worked out again for every block
+of 32 output channels, and 2.3 times a voxel in each for the blocks' halos. Above 32 output channels it is stored once in bf16 as well, just before the
+kernel (graph.c `nwc_wg_xexpr`, `NWC_WG_XSTORE=0`: never; not with formats per site or `NWC_ACT`, nor a map of over 1 GB): a 27 M diffusion U-Net's step
+(8 x 24 x 256^2, `NWC_STORE_BF16=16`) on an RTX 5090 149.9 -> 139.2 ms, the peak of its memory unchanged, the gradients the same bits.
+
 The weight gradient by Winograd was tried on 26 December 2026 and not taken: the transpose of the forward form, F(2x2, 3x3) in y, x, the
 z taps direct, w = G^T (sum over the 2 x 2 patches of (A g A^T) (B^T x B)) G, right in every shape tested. It has 12 / 27 of the mma, but
 its 48 sums a channel pair (27 direct) leave registers for blocks of 1024 pairs at most, and staging and transforming g and x for so

@@ -775,6 +775,25 @@ int nwc_wg_gexpr(const nt_node *t)
     nwc_wg_gexpr_n++;
     return 1;
 }
+/* the same weight gradient's x: an expression (a norm's x^, scaled and shifted, through the activation) is worked out again for every block of 32
+   output channels, 2.3 times a voxel each with the blocks' halos. Above 32 of them it is stored once in bf16 too, just before: a 27 M diffusion
+   U-Net's step (8 x 24 x 256^2, NWC_STORE_BF16=16) on an RTX 5090 149.9 -> 139.2 ms, its weight gradients 56 -> 42, the stores 4, the peak the
+   same. Not with formats per site or
+   NWC_ACT (the block-scaled kernels evaluate x once; dino_train lost 1 %), nor a map of over 1 GB in bf16: at a tight budget the copy is what does not
+   fit, and at 1,024^3 it gained nothing. NWC_WG_XSTORE=0: never */
+int nwc_wg_xexpr_n;   /* (how often: tests) */
+int nwc_wg_xexpr(const nt_node *t)
+{
+    const char *e = getenv("NWC_WG_XSTORE");
+    if ((e && !strcmp(e, "0")) || nwc_act_out() || t->op != OP_CONV_BWD_WEIGHT || nwc_backend() != BK_GPU || nwc_gemm_eps() < 0x1p-8 || t->a[5] == NWC_W_F32 || t->a[6]) return 0;
+    const nt_node *x = t->in[0];
+    if (x->rank != 5 || t->shape[0] <= 32 || t->cv[10] != 3 || t->cv[9] != 1 || t->shape[2] * t->shape[3] * t->shape[4] < 9 || nwc_numel(x) < 1 << 20 || nwc_numel(x) > 1 << 29) return 0;
+    for (int i = 0; i < 3; i++)
+        if (t->cv[i] != 1 || t->cv[6 + i] != 1 || t->shape[2 + i] > 3) return 0;
+    if (!(x->op >= OP_NEG && x->op <= OP_WHERE) || nwc_stage_reads(x) < 1) return 0;   /* (a stored map, or a view of one: read as it is) */
+    nwc_wg_xexpr_n++;
+    return 1;
+}
 int nwc_stored_fed(const nt_node *x, int grad)
 {
     if (!nwc_act_out()) return 0;

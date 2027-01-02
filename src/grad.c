@@ -406,6 +406,7 @@ static void back(nt_node *t, nt g)
                 xw->rank == 5 && xw->shape[1] > 16)
                 w = nwc_conv_bwd_weight(t, xw, nwc_quant_store(g, NT_FMT_BF16, 0));
             else if (nwc_wg_gexpr(w)) w = nwc_conv_bwd_weight(t, xw, nwc_quant_store(g, NT_FMT_BF16, 0));   /* (a g with a site: prec.c) */
+            if (nwc_wg_xexpr(w)) w = nwc_conv_bwd_weight(t, nwc_quant_store(w->in[0], NT_FMT_BF16, 0), w->in[1]);
             acc(y, w);
         }
         break;

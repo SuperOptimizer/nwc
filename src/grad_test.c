@@ -355,6 +355,52 @@ static int test_amax_shared(void)
 }
 NWC_TEST_F(amax_shared, NWC_T_QUICK | NWC_T_PLAIN);
 
+/* NWC_WG_XSTORE (graph.c nwc_wg_xexpr): a bf16 weight gradient of more than 32 output channels whose x is an expression (a norm's and
+   an activation's) reads it stored once in bf16: the gradients against those with x staged from the expression (=0) */
+extern int nwc_wg_xexpr_n;
+static int test_wg_xexpr(void)
+{
+    if (nwc_backend() != BK_GPU) return printf("  no GPU\n"), NWC_SKIP;
+    enum { C = 48, S = 32 };
+    const int64_t xs[5] = {1, C, S, S, S}, ws[5] = {C, C, 3, 3, 3}, nx = (int64_t)C * S * S * S, nw = C * C * 27;
+    const char *ev[4] = {"NWC_GEMM", "NWC_PREC", "NWC_WG_XSTORE", "NWC_ACT"};
+    char *old[4];
+    for (int i = 0; i < 4; i++) { const char *e = getenv(ev[i]); old[i] = e ? strdup(e) : nullptr; }
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "off", 1), unsetenv("NWC_ACT");
+    float *x = malloc(sizeof *x * nx), *w = malloc(sizeof *w * nw), *g[2][2];
+    for (int64_t i = 0; i < nx; i++) x[i] = (float)((i * 37 % 1023) - 511) / 512;
+    for (int64_t i = 0; i < nw; i++) w[i] = (float)((i * 13 % 127) - 63) / 512;
+    int bad = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass) unsetenv("NWC_WG_XSTORE");
+        else setenv("NWC_WG_XSTORE", "0", 1);
+        for (int k = 0; k < 2; k++) g[pass][k] = malloc(sizeof(float) * (size_t)nw);
+        nt W = nt_param("w", 5, ws), V = nt_param("v", 5, ws);
+        nt_param_set(W, w), nt_param_set(V, w);
+        nwc_wg_xexpr_n = 0;
+        nt_step_begin();
+        nt X = nt_input(NT_F32, 5, xs, x), gr[2];
+        nt h = nt_silu(nt_group_norm(nt_conv(X, W, (int[]){1, 1, 1}, (int[]){1, 1, 1}, nullptr, 1), 8, nullptr, nullptr, 1e-5));
+        nt o = nt_conv(h, V, (int[]){1, 1, 1}, (int[]){1, 1, 1}, nullptr, 1);
+        nt_grad(nt_sum_all(nt_square(o)), 2, (nt[]){W, V}, gr);
+        for (int k = 0; k < 2; k++) nt_out(gr[k], g[pass][k]);
+        nt_step_end();
+        nt_free_all();
+        if (pass ? nwc_wg_xexpr_n < 1 : nwc_wg_xexpr_n) printf("  pass %d: the rule fired %d times FAIL\n", pass, nwc_wg_xexpr_n), bad = 1;
+    }
+    for (int k = 0; k < 2; k++) {
+        double m = 0, d = 0;
+        for (int64_t i = 0; i < nw; i++) m = fmax(m, fabs((double)g[0][k][i])), d = fmax(d, fabs((double)g[1][k][i] - g[0][k][i]));
+        printf("  %s: max |g| %.3g, off the staged one %.3g of it\n", k ? "second conv" : "first conv", m, d / (m + 1e-30));
+        bad |= !(m > 0) || !(d <= 1e-6 * m);
+        free(g[0][k]), free(g[1][k]);
+    }
+    for (int i = 0; i < 4; i++) old[i] ? setenv(ev[i], old[i], 1) : unsetenv(ev[i]), free(old[i]);
+    free(x), free(w);
+    return bad;
+}
+NWC_TEST_F(wg_xexpr, NWC_T_QUICK | NWC_T_PLAIN);
+
 /* nt_detach: d/dx sum(x detach(x) + detach(x)^2) is x (the detached factors are constants), on the reference and the backend */
 static int test_detach(void)
 {
