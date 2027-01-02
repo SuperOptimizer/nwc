@@ -714,6 +714,45 @@ int nwc_fuzz_here(uint64_t seed, int n, int k, int grad, int cnet)
     return bad;
 }
 
+/* the same programs on the GPU three times: no map stored over an input (NWC_MEM_OVER=0), maps of any size stored over one where the planner may, and
+   that in six tenths of the memory (recomputation, offloads, and taken back). The same bytes, a NaN's aside. how: how many maps were overlaid in all */
+extern int nwc_plan_last_over;
+int nwc_fuzz_over(uint64_t seed, int n, int k, int grad, int cnet, int *how)
+{
+    int bad = 0;
+    float *o[3];
+    for (int a = 0; a < 3; a++) o[a] = fz_calloc(FZ_OUTCAP, sizeof **o);
+    setenv("NWC_MEM_OVER_MIN", "1", 1);
+    for (int i = 0; i < n; i++) {
+        fz_prog p;
+        gen(&p, seed + (uint64_t)i, k, grad, cnet);
+        int64_t m[3];
+        for (int a = 0; a < 3; a++) {
+            if (!a) setenv("NWC_MEM_OVER", "0", 1);
+            else unsetenv("NWC_MEM_OVER");
+            nwc_jit_reset();
+            m[a] = run_prog(&p, o[a], FZ_OUTCAP - 2);
+            if (a) *how += nwc_plan_last_over;
+            if (a == 1) {
+                const nt_mem_info q = nt_mem_last();
+                nt_set_vram((size_t)(q.params + q.arena * 6 / 10 + 1));
+            }
+        }
+        nt_set_vram((size_t)-1);
+        for (int a = 1; a < 3; a++)
+            for (int64_t j = 0; j < m[0]; j++)
+                if (m[a] != m[0] || (memcmp(&o[a][j], &o[0][j], 4) && !(isnan(o[a][j]) && isnan(o[0][j])))) {
+                    printf("  seed %llu, %s: output %lld is %.9g, %.9g without maps stored over their inputs\n", (unsigned long long)seed + (unsigned)i,
+                           a == 2 ? "in less memory" : "no budget", (long long)j, (double)o[a][j], (double)o[0][j]);
+                    bad++;
+                    break;
+                }
+    }
+    unsetenv("NWC_MEM_OVER_MIN"), nwc_jit_reset();
+    for (int a = 0; a < 3; a++) free(o[a]);
+    return bad;
+}
+
 int nwc_fuzz_main(int argc, char **argv)
 {
     int n = 100, k = 8, grad = 0, red = 1, cnet = 0;

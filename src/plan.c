@@ -1696,12 +1696,13 @@ static size_t pin_room_held(void);
 static void find_over(pctx *c, const char *multi, const char *isroot)
 {
     const jprog *p = c->p;
+    const int64_t omin = getenv("NWC_MEM_OVER_MIN") ? atoll(getenv("NWC_MEM_OVER_MIN")) : 1 << 20;   /* (bytes; gfuzz_over: small graphs too) */
     for (int i = 0; i < c->nk; i++) {
         const kern *k = &p->k[i];
         const int b = k->out;
         const jslot *q = &p->slot[b];
         if (k->kind != K_MAP || k->redop != R_NONE || k->nred || k->nxo || k->nst || k->part || k->wpart || k->shs1 || k->hm > 1 || k->ar || k->dw || k->q2) continue;
-        if (q->kind != SB_TEMP || !c->inarena[b] || c->pinned[b] || multi[b] || c->writer[b] != i || c->nuse[b] < 2 || c->use[b][0] != i || q->cl || c->bytes[b] < 1 << 20) continue;
+        if (q->kind != SB_TEMP || !c->inarena[b] || c->pinned[b] || multi[b] || c->writer[b] != i || c->nuse[b] < 2 || c->use[b][0] != i || q->cl || (int64_t)c->bytes[b] < omin) continue;
         int64_t dn = 1;
         for (int d = 0; d < k->rank; d++) dn *= k->shape[d];
         if (dn != q->numel) continue;
@@ -2091,9 +2092,9 @@ replan:;
     for (int s = 0; s < ns && gpu; s++) inb += p->slot[s].kind == SB_INPUT && c.bytes[s] >= 1 << 20 ? (double)c.bytes[s] : 0;
     if (getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0"))
         fprintf(stderr, "nwc plan: %d kernels, buffers %.1f MB, live peak %.1f MB, arena %.1f MB (budget %.1f MB%s less %.1f MB parameters): "
-                        "%d recomputed (%d windows), %d offloaded (%.1f MB host), +%.2f ms estimated, %d compressed; %d candidates, %d rounds, %.1f s; on the card besides, up to %.1f MB: second copies of the inputs\n",
+                        "%d recomputed (%d windows), %d offloaded (%.1f MB host), +%.2f ms estimated, %d compressed; %d candidates, %d rounds, %.1f s; %d stored over an input; on the card besides, up to %.1f MB: second copies of the inputs\n",
                 nk, naive / 1e6, live / 1e6, p->arena_bytes / 1e6, budget / 1e6, autob ? " free" : "", nwc_persist_bytes() / 1e6, nre, nwin, noff, p->host_bytes / 1e6,
-                extra * 1e3, ncmp, ncand, nit, now_s() - t0, inb / 1e6);
+                extra * 1e3, ncmp, ncand, nit, now_s() - t0, nwc_plan_last_over, inb / 1e6);
     if (getenv("NWC_PLAN_VERBOSE") && !strcmp(getenv("NWC_PLAN_VERBOSE"), "5") && budget && (double)arena0v > target0) {   /* (5: what is live at the plan's peak, and what making it again reads) */
         double tpk = 0;
         peak(&c, v, 0, nullptr, E, &tpk);

@@ -456,6 +456,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_MEM_SHARE=0` | each GPU program its own arena, not one shared by the process's programs (a step and its update, evaluation, inference: one stream, one after another) |
 | `NWC_MEM_SPLIT=n` | `nt_mem_split` (the chooser's micro-batches or tiles, from the last plan) returns n; nets: `NET_MICRO=n\|auto` trains the batch in n micro-batches (auto: the chooser's split), gradients accumulated |
 | `NWC_MEM_OVER=0` | no map is stored over the input that its elementwise kernel is the last to read (GPU) |
+| `NWC_MEM_OVER_MIN=bytes` | the smallest map stored over its input (default 1048576; the test gfuzz_over sets 1) |
 | `NWC_MEM_BACK=0` | the planner takes no recomputation back where it stalls above the budget |
 | `NWC_MEM_INPLACE=0` | assignments (the optimiser's new parameters and moments) kept as temporaries and copied over, not written in place |
 | `NWC_MEM_SCATTER_MB` | a GPU scatter's exact-sum scratch over this (default 256) runs in chunks of targets (0: never); `NWC_MEM_SCATTER_PRE=0`: each chunk evaluates the sources itself |

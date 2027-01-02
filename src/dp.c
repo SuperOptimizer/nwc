@@ -420,7 +420,7 @@ static void *rep_of(const dpst *d, nt_node *t, int r, int bk, int fill)
     }
     if (!q->b[r]) {
         if (bk == BK_GPU) setdev(d, d->dev[r]), ck(cudaMalloc(&q->b[r], bytes + 4), "replica parameter"), setdev(d, 0);
-        else if (!(q->b[r] = malloc(bytes + 4))) nwc_fail("out of memory");
+        else if (!(q->b[r] = malloc(bytes + 4))) nwc_fail("out of memory: a replica's copy of a parameter (%zu bytes)", bytes + 4);
         q->dev[r] = d->dev[r];
         t->fresh &= ~NWC_F_R;
     }

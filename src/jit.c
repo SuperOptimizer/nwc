@@ -499,7 +499,7 @@ static float *host_copy(nt_node *p)
 {
     const int64_t n = nwc_numel(p);
     retire();
-    if (!p->hbuf && !(p->hbuf = malloc(pbytes(p) ? pbytes(p) : 4))) nwc_fail("out of memory");
+    if (!p->hbuf && !(p->hbuf = malloc(pbytes(p) ? pbytes(p) : 4))) nwc_fail("out of memory: the host copy of a parameter (%zu bytes)", (size_t)pbytes(p));
     if (!(p->fresh & NWC_F_H)) {
         if (p->fresh & NWC_F_D) ck(cudaMemcpy(p->hbuf, p->dbuf, pbytes(p), cudaMemcpyDeviceToHost), "parameter download");
         else {
@@ -2555,7 +2555,7 @@ static void build(jprog *p)
     if (!p->nk) {   /* only copies: nothing to compile */
         if (p->arena_bytes) {
             if (p->backend == BK_GPU) arena_alloc(p);
-            else if (!(p->arena = malloc(p->arena_bytes))) nwc_fail("out of memory");
+            else if (!(p->arena = malloc(p->arena_bytes))) nwc_fail("out of memory (arena %zu bytes)", p->arena_bytes);
         }
         return;
     }
@@ -4758,7 +4758,7 @@ double nwc_jit_time(jprog *p, int nr, nt_node *const *roots)
         B[s] = q->kind == SB_PARAM ? (void *)host_copy(t) : q->kind == SB_EXT ? t->xbuf : t->raw;
         if (q->kind == SB_PARAM && q->wr) {   /* (written in place: the timed runs write a copy) */
             void *c = malloc(pbytes(t) ? pbytes(t) : 4);
-            if (!c) nwc_fail("out of memory");
+            if (!c) nwc_fail("out of memory: a timed run's copy of a parameter (%zu bytes)", (size_t)pbytes(t));
             B[s] = memcpy(c, B[s], pbytes(t));
         }
     }

@@ -23,3 +23,21 @@ static int test_gfuzz_quick(void) { return fz_set(501, 12, 8, 0) | (nwc_backend(
 NWC_TEST_F(gfuzz_quick, NWC_T_QUICK);
 static int test_gfuzz_conv(void) { return nwc_backend() == BK_GPU ? fz_set(801, 40, 14, 1) : NWC_SKIP; }
 NWC_TEST(gfuzz_conv);
+
+/* maps stored over the inputs they are made from (plan.c find_over), of any size, in graphs of every kind: the same bytes as without */
+int nwc_fuzz_over(uint64_t seed, int n, int k, int grad, int cnet, int *how);
+static int test_gfuzz_over(void)
+{
+    if (nwc_backend() != BK_GPU) return NWC_SKIP;
+    int how = 0, bad = nwc_fuzz_over(1501, 30, 10, 2, 0, &how);
+    const int plain = how;
+    char *g = getenv("NWC_GEMM") ? strdup(getenv("NWC_GEMM")) : nullptr;
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_STORE_BF16", "0.000001", 1), nwc_jit_reset();
+    bad += nwc_fuzz_over(1701, 30, 14, 1, 1, &how);
+    if (g) setenv("NWC_GEMM", g, 1), free(g);
+    else unsetenv("NWC_GEMM");
+    unsetenv("NWC_STORE_BF16"), nwc_jit_reset();
+    printf("  60 programs, %d and %d maps stored over an input, %d outputs differ\n", plain, how - plain, bad);
+    return bad || !plain || how == plain;
+}
+NWC_TEST(gfuzz_over);
