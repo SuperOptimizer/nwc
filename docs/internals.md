@@ -925,7 +925,8 @@ The planner's menu, cheapest first (`src/plan.c`; README lists the switches):
   counts the shared arena as free.
   An elementwise kernel's output is stored over an input of the same size, format and layout that the kernel is the last to read, at the
   element it writes (`find_over`, GPU; the same bits; `NWC_MEM_OVER=0`: not): a gradient through a norm and its activation takes one map, not
-  two. Under a budget, a training step's map of a twelfth of it and more stays row-major for that (`NWC_CL_BIG=1`: channels-last all the same).
+  two. Under a budget (the automatic one too), a training step's map of a twelfth of it and more stays row-major for that, whatever the precision
+  (lower.c; `NWC_CL_BIG=1`: channels-last all the same). These two and the recomputation taken back (`take_back`, below) are on for every net.
 - *Nearly free.* Recompute (a writer runs again before the next use after a gap; its inputs kept or recomputed in turn) where
   the kernels are cheap; windows of 6, 24 or 96 forward kernels recomputed together (`NWC_MEM_WINDOW`: checkpointing, a block's
   stash for its inputs); offload to pinned host memory, on the step's stream, or (`NWC_MEM_OVERLAP=1`) on two copy streams

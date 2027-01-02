@@ -295,7 +295,6 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_CL_GN` | `0`: a group norm's view of a conv's output (32 or more channels) keeps it row-major; default: channels-last through it (inference graphs) |
 | `NWC_CL_STATS` | `0`: statistics summed in a conv's epilogue count as readers of its buffer (row-major then) |
 | `NWC_CL_DOWN=0` | the map a 2^3 conv of stride 2 reads stays row-major in training (default: channels-last, for its weight gradient) |
-| `NWC_CL_BIG=1` | a training step's map of a twelfth of the memory budget or more may lie channels-last too, though the plan then cannot store it over the map it is made from |
 | `NWC_CL_QST` | `0`: a map that an 8- or 4-bit store kernel reads stays row-major; default: channels-last (inference graphs) |
 | `NWC_BRICK` | `0`: maps that gather take their output row by row, not in bricks of 32 x 32 x 64 |
 | `NWC_CL_LOG=N` | says which reader keeps each map of N or more values row-major |
@@ -458,6 +457,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_MEM_OVER=0` | no map is stored over the input that its elementwise kernel is the last to read (GPU) |
 | `NWC_MEM_OVER_MIN=bytes` | the smallest map stored over its input (default 1048576; the test gfuzz_over sets 1) |
 | `NWC_MEM_BACK=0` | the planner takes no recomputation back where it stalls above the budget |
+| `NWC_CL_BIG=1` | under a budget, a training step's map of a twelfth of it or more may lie channels-last too; by default it stays row-major, in every precision, so that the plan can store it over the map it is made from |
 | `NWC_MEM_INPLACE=0` | assignments (the optimiser's new parameters and moments) kept as temporaries and copied over, not written in place |
 | `NWC_MEM_SCATTER_MB` | a GPU scatter's exact-sum scratch over this (default 256) runs in chunks of targets (0: never); `NWC_MEM_SCATTER_PRE=0`: each chunk evaluates the sources itself |
 | `NWC_MEM_PACK` | arena packing orders to try, a bit each (1 biggest first, 2 size x lifetime, 4 by start, 8 longest first; default 15: all, the smallest kept), first and best fit |
