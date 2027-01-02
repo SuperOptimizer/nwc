@@ -4733,6 +4733,18 @@ jprog *nwc_jit_trial(int nr, nt_node *const *roots, const int *kinds, nt_node *c
 {
     return nwc_jit_trial_sched(nr, roots, kinds, targets, 0);
 }
+/* would the program of these roots fit the device: lowered and planned, nothing built; else, what it needs and what is free, GB */
+int nwc_jit_trial_fits(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int sched, double gb[2])
+{
+    const int64_t room = nwc_vram_room();
+    if (room <= 0) return 1;
+    char *key = nwc_graph_key(nr, roots, kinds, targets, nwc_backend());
+    jprog *p = nwc_lower(nr, roots, kinds, targets, nwc_backend(), key, sched);
+    const double need = (double)p->arena_bytes + (double)nwc_persist_bytes();
+    free(key), nwc_prog_free(p);
+    gb[0] = need / 1e9, gb[1] = (double)room / 1e9;
+    return need <= (double)room;
+}
 int nwc_trial_tune;   /* (the joint search's finalists: built as a step's program is, their kernels tuned) */
 jprog *nwc_jit_trial_sched(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int sched)
 {

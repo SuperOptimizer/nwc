@@ -712,7 +712,7 @@ void nwc_ptrial_order(const trial *T, nt_node *const *roots, nt_node **out)
 }
 
 /* 1. calibration: the all-f32 graph with the sites' samples (and the weight operands) as outputs */
-void nwc_prec_calibrate(trial *T, nt_node *const *rr, site *S, int ns)
+int nwc_prec_calibrate(trial *T, nt_node *const *rr, site *S, int ns, double gb[2])
 {
     const double budget = envf("NWC_PREC_BUDGET", 0.2);
     const char *sre = getenv("NWC_ACT_SR");
@@ -735,7 +735,10 @@ void nwc_prec_calibrate(trial *T, nt_node *const *rr, site *S, int ns)
         else if (smp[i]->op == OP_INPUT && smp[i]->dt == NT_F32) sv[i] = smp[i]->raw;
         else C.roots[C.nr] = smp[i], C.dst[C.nr] = sv[i] = malloc((size_t)nwc_numel(smp[i]) * sizeof(float)), C.nr++;
     }
-    jprog *p = nwc_jit_trial(C.nr, C.roots, C.kinds, C.targets);
+    const int fits = !gb || nwc_jit_trial_fits(C.nr, C.roots, C.kinds, C.targets, 0, gb);
+    if (!fits) undo(&u);
+    jprog *p = fits ? nwc_jit_trial(C.nr, C.roots, C.kinds, C.targets) : nullptr;
+    if (!fits) goto out;
     restore(T);
     nwc_jit_exec(p, C.nr, C.roots, C.kinds, C.targets, C.dst);
     nwc_jit_drop(p);
@@ -759,8 +762,10 @@ void nwc_prec_calibrate(trial *T, nt_node *const *rr, site *S, int ns)
                 if (s->err[f] <= budget && !(f == 1 && (s->kind == S_SACT || s->kind == S_SGRAD))) s->p = lvc[f];
         }
     }
+out:
     for (int i = nr; i < C.nr; i++) free(C.dst[i]);
     free(sv), free(smp), free(C.roots), free(C.targets), free(C.kinds), free(C.dst), free(ref);
+    return fits;
 }
 /* 2. candidates */
 /* a site's voxels: its tensor's (a weight site: its conv's output) extent past the batch and channel axes */
@@ -1040,7 +1045,7 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
     const int Ks = T->Ks;
     const int64_t olen = T->olen;
     char *ref = nwc_prec_ref(S, ns);
-    nwc_prec_calibrate(T, nullptr, S, ns);
+    nwc_prec_calibrate(T, nullptr, S, ns, nullptr);
     char *ref0 = dupas(ref);   /* (the f32 reference) */
     if (!T->train) trained_ref(ref, S, ns);   /* (the calibration's errors against f32 values; the A/B against the training's precision) */
     const int tagged = strcmp(ref, ref0) != 0;

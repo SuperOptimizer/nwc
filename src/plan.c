@@ -85,6 +85,13 @@ static int64_t vram_auto(void)
     const int64_t b = (int64_t)fr + persist_dev_bytes() + nwc_shared_arena_bytes() - res;   /* (the shared arena: this program's to reuse, jit.c) */
     return b > 1 ? b : 1;
 }
+int64_t nwc_vram_room(void)
+{
+    size_t fr = 0, tot = 0;
+    if (nwc_backend() != BK_GPU || cudaMemGetInfo(&fr, &tot) || !tot) return 0;
+    if (nwc_vram_free_test >= 0) fr = (size_t)nwc_vram_free_test;
+    return (int64_t)fr + persist_dev_bytes() + nwc_shared_arena_bytes();
+}
 /* the planner's budget: the one set, else on the GPU vram_auto's */
 /* (a set budget above vram_auto's is cut to it on the GPU: the modules a step loads at its kernels' first launches, after the
    arena, found the device full - M3 at 256^3 under NWC_VRAM=15000M on a 16 GB card: "the driver does not load what it

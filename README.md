@@ -355,7 +355,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_PREC_PERTURB=0` | the search's second f32 reference run starts from the same parameters, not bf16-rounded ones |
 | `NWC_PREC_BUDGET`, `NWC_PREC_TOL`, `NWC_PREC_STEPS` | the prune's relative RMS error bound (0.2), the A/B's loss tolerance (0.01), its steps (8) |
 | `NWC_PREC_VERBOSE=1`, `NWC_PREC_CACHE=0` | report the search; search again |
-| `NWC_JOINT`, `NWC_JOINT_DIMS`, `NWC_JOINT_TOPK`, `NWC_JOINT_MS` | joint search: on / off; dimensions (`gps`); candidates timed (4); time bound (300000 ms) |
+| `NWC_JOINT`, `NWC_JOINT_DIMS`, `NWC_JOINT_TOPK`, `NWC_JOINT_MS` | joint search: on / off (where its f32 programs do not fit the GPU the run says so and goes on without it, about 1.4 % a step slower on mega2); dimensions (`gps`); candidates timed (4); time bound (300000 ms) |
 | `NWC_JOINT_VERBOSE=1`, `NWC_JOINT_CACHE=0`, `NWC_JOINT_KT` | report; search again; the measured kernel-time table (default in `<cache>/tune`) |
 | `NWC_GRAPHOPT_COST=measured` | graphopt's lowered cost from the joint search's measured-time model |
 | `NWC_PREC_FORCE=<pattern>` | the sites' formats, cyclic: `f` `b` `8` `4` (tests) |

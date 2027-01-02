@@ -49,13 +49,17 @@ static int verbose(void)
     const char *e = getenv("NWC_JOINT_VERBOSE");
     return e && *e && strcmp(e, "0");
 }
+static int gaveup;
+int nwc_joint_gaveup(void) { return gaveup; }
 int nwc_joint_on(void)
 {
+    if (gaveup) return 0;
     const char *e = getenv("NWC_JOINT");
     if (e && *e) return strcmp(e, "0") != 0 && nwc_backend() != BK_REF;
     const char *p = getenv("NWC_PREC"), *g = getenv("NWC_GRAPHOPT");
     return p && !strcmp(p, "search") && g && !strcmp(g, "search") && nwc_backend() != BK_REF;
 }
+static char last[1200];   /* (the last choice's report) */
 static int dim(char c)
 {
     const char *e = getenv("NWC_JOINT_DIMS");
@@ -384,6 +388,17 @@ static int by_model(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
+/* the search runs f32 programs (the calibration's, the reference's): where the step fits in bf16 alone they do not (mega2 at its patch
+   on 16 GB: 18.2 GB at the least, and the run ended there). Then it is off for the rest of the run, and every step takes what it takes
+   without NWC_JOINT: each site's format from the table or the rules, a schedule as NWC_SEARCH has it */
+static void give_up(const double gb[2])
+{
+    gaveup = 1;
+    snprintf(last, sizeof last, "nwc joint: not searched: its f32 program needs %.2f GB at the least, parameters included, and there are %.2f", gb[0], gb[1]);
+    fprintf(stderr, "%s; off for this run, the formats %s instead\n", last, nwc_prec_auto() ? "by NWC_PREC=auto" : "as NWC_ACT and NWC_GEMM say");
+    if (nwc_prec_auto() && !getenv("NWC_GEMM")) setenv("NWC_GEMM", "bf16", 1);   /* (as nt_step_begin does for auto) */
+}
+
 typedef struct { int g, sc; char *as; void *plan; char rep[1024]; } choice;
 
 static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets)
@@ -399,7 +414,24 @@ static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *c
     X.G[0] = malloc((size_t)nr * sizeof *X.G[0]);
     nwc_ptrial_order(X.T, roots, X.G[0]);
     X.ng = 1;
-    if (dim('p')) nwc_prec_calibrate(X.T, X.G[0], X.S[0], X.ns);
+    char *ref = nwc_prec_ref(X.S[0], X.ns);
+    double gb[2] = {0};
+    {
+        void *u = nwc_prec_log();
+        nt_node **r = malloc((size_t)nr * sizeof *r);
+        memcpy(r, X.G[0], (size_t)nr * sizeof *r);
+        nwc_prec_apply(ref, nr, r, u);
+        const int *tk;
+        nt_node *const *tg;
+        nwc_ptrial_kinds(X.T, &tk, &tg);
+        const int fits = nwc_jit_trial_fits(nr, r, tk, tg, 0, gb);
+        nwc_prec_undo(u), free(r);
+        if (!fits || (dim('p') && !nwc_prec_calibrate(X.T, X.G[0], X.S[0], X.ns, gb))) {
+            free(X.G[0]), free(X.S[0]), nwc_ptrial_free(X.T);
+            give_up(gb);
+            return ch.as = ref, ch.sc = -1, ch;
+        }
+    }
     const double t_cal = nwc_prec_now() - t0;
     void *gp = dim('g') ? nwc_gopt_propose(nr, roots, kinds, targets) : nullptr;
     const double t_gopt = nwc_prec_now() - t0 - t_cal;
@@ -409,11 +441,10 @@ static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *c
         X.G[1] = malloc((size_t)nr * sizeof *X.G[1]);
         nwc_ptrial_order(X.T, r2, X.G[1]);
         nwc_psites(nr, r2, &X.S[1]);
-        if (dim('p')) nwc_prec_calibrate(X.T, X.G[1], X.S[1], X.ns);
         free(r2);
-        X.ng = 2;
+        if (!dim('p') || nwc_prec_calibrate(X.T, X.G[1], X.S[1], X.ns, gb)) X.ng = 2;
+        else free(X.G[1]), free(X.S[1]), nwc_gopt_free(gp), gp = nullptr;   /* (the rewritten graph's does not fit: the step's own alone) */
     }
-    char *ref = nwc_prec_ref(X.S[0], X.ns);
     /* 3. the model: every (graph, precision) at schedule 0, then the schedule bits on the best few */
     const double t_m0 = nwc_prec_now();
     for (int g = 0; g < X.ng; g++) {
@@ -602,11 +633,10 @@ static choice search(int nr, nt_node *const *roots, const int *kinds, nt_node *c
 /* ---- per graph key ---- */
 static struct { uint64_t h; choice c; } memo[32];
 static int nmemo, nsearch;
-static char last[1200];
 void nwc_joint_reset(void)
 {
     for (int i = 0; i < nmemo; i++) free(memo[i].c.as), nwc_gopt_free(memo[i].c.plan);
-    nmemo = 0;
+    nmemo = 0, gaveup = 0;
 }
 const char *nwc_joint_last(int *searches)
 {
@@ -659,7 +689,11 @@ nt_node **nwc_joint_roots(int nr, nt_node *const *roots, const int *kinds, nt_no
             const int fz = nwc_freeze_on;
             nwc_freeze_on = 0;
             got = search(nr, roots, kinds, targets);
-            nwc_freeze_on = fz, nsearch++;
+            nwc_freeze_on = fz, nsearch += !gaveup;
+            if (gaveup) {   /* (this step's sites: graph.c has them chosen by NWC_PREC auto; where that is off they hold f32) */
+                if (!nwc_prec_auto()) nwc_prec_apply(got.as, nr, r, nullptr);
+                return free(got.as), free(path), free(key), r;
+            }
             if (got.sc >= 0) {
                 char tp[1400];
                 if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "nwc-joint 1 %d %d %s\n", got.g, got.sc, got.as), nwc_cache_wclose(f, tp, path);

@@ -7,6 +7,7 @@
 int nwc_joint_on(void);   /* NWC_JOINT=1, or NWC_PREC=search with NWC_GRAPHOPT=search (NWC_JOINT=0: never) */
 /* the step's graph as the joint choice has it (searched, or cached); *sched: the schedule its program is lowered under */
 nt_node **nwc_joint_roots(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, int *sched);
+int nwc_joint_gaveup(void);   /* its f32 programs did not fit the device: off since, NWC_PREC auto instead (graph.c) */
 void nwc_joint_reset(void);
 const char *nwc_joint_last(int *searches);   /* tests: the last choice's report, the searches run so far */
 

@@ -114,6 +114,48 @@ static int test_joint_search(void)
 }
 NWC_TEST_F(joint_search, NWC_T_QUICK);
 
+/* NWC_JOINT=1 where its f32 programs do not fit the device (here: as if it had 64 KB free): no search, a line that says so, and the steps
+   train as they do without NWC_JOINT, under the formats the run has and under NWC_PREC=auto. The run ended there (mega2 on 16 GB) */
+static int joint_nofit(void)
+{
+    enum { S = 3 };
+    float la[S], lb[S];
+    int n0, n1;
+    const int gemm = getenv("NWC_GEMM") != nullptr, autop = nwc_prec_auto();
+    const double ca = run(S, la);
+    nwc_joint_last(&n0);
+    setenv("NWC_JOINT", "1", 1), setenv("NWC_JOINT_CACHE", "0", 1), setenv("NWC_VRAM", "0", 1);
+    if (!gemm) unsetenv("NWC_GEMM");
+    nwc_vram_free_test = 65536;
+    const double cb = run(S, lb);
+    char rep[1200];
+    snprintf(rep, sizeof rep, "%s", nwc_joint_last(&n1));
+    nwc_vram_free_test = -1;
+    unsetenv("NWC_JOINT"), unsetenv("NWC_JOINT_CACHE"), unsetenv("NWC_VRAM");
+    if (!gemm) unsetenv("NWC_GEMM");
+    nwc_joint_reset();
+    const double tol = autop ? 1e-3 : 0.05;   /* (NWC_ACT or NWC_GEMM set: the first step, begun under the search, is f32) */
+    int bad = nwc_joint_gaveup() || n1 != n0 || !strstr(rep, "not searched");
+    for (int s = 0; s < S; s++) bad |= !(fabs(la[s] - lb[s]) <= tol * fabs(la[s]));
+    bad |= !(fabs(ca - cb) <= 0.05 * fabs(ca));
+    printf("  %s\n  losses %.6f %.6f %.6f / with NWC_JOINT %.6f %.6f %.6f, params %.9g / %.9g%s\n", rep, la[0], la[1], la[2], lb[0], lb[1], lb[2], ca, cb,
+           bad ? " FAIL" : "");
+    return bad;
+}
+static int test_joint_nofit(void)
+{
+    if (nwc_backend() != BK_GPU) return printf("  (a GPU's test)\n"), NWC_SKIP;
+    int bad = joint_nofit();
+    const char *e = getenv("NWC_PREC");
+    char was[32];
+    snprintf(was, sizeof was, "%s", e ? e : "");
+    setenv("NWC_PREC", "auto", 1);
+    bad |= joint_nofit();
+    e ? setenv("NWC_PREC", was, 1) : unsetenv("NWC_PREC");
+    return bad;
+}
+NWC_TEST_F(joint_nofit, NWC_T_QUICK);
+
 /* NWC_PREC=auto: a training graph not in the table takes the rules (the bf16 baseline: stored f32, bf16 weights); with a table
    line for its signature (NWC_PREC_TABLE) it takes that choice, and trains as the choice forced does. Keyed by the site
    signature, the line serves a batch of 3 sheets and one of 4 (graphs that differ outside the sites) */

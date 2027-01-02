@@ -467,6 +467,7 @@ void nwc_freeze_note(jprog *, nt_node *const *leaf, int nleaf, int nr, nt_node *
 void nwc_freeze_reset(void);          /* the programs are going away */
 /* prec.c: trial programs (not cached; schedule 0, cached kernel tiles), run as a step or timed (kernels only, seconds) */
 jprog *nwc_jit_trial(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets);
+int nwc_jit_trial_fits(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int sched, double gb[2]);
 jprog *nwc_jit_trial_sched(int n, nt_node *const *roots, const int *kinds, nt_node *const *targets, int sched);
 extern int nwc_trial_tune;   /* nonzero: trials tune their kernels (as a step does), not only the tuner's cached choices */
 void nwc_jit_time_kernels(jprog *, int n, nt_node *const *roots, double *kt, int reps);   /* joint.c: each kernel's time (GPU) */
@@ -539,6 +540,7 @@ int64_t nwc_vram_set_bytes(void);   /* the one set (nt_set_vram, NWC_VRAM), 0 no
 int64_t nwc_persist_bytes(void);
 int64_t nwc_parse_bytes(const char *);
 extern int nwc_plan_nobudget;
+int64_t nwc_vram_room(void);   /* what a program may take, parameters included: the free memory, the parameters there, the shared arena (0: no GPU) */
 extern int64_t nwc_vram_free_test;   /* tests: the free device memory the automatic budget sees (-1: cudaMemGetInfo) */
 
 /* pool.c */

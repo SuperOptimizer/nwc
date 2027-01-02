@@ -19,6 +19,12 @@ reuses), `src/joint.h`.
 
 ## The search
 
+The search runs f32 programs: the calibration's and the reference's. Where they do not fit the device (planned, with everything
+recomputed or offloaded that can be: mega2 at its patch on 16 GB needs 18.2 GB at the least, its bf16 step 15.1) there is no
+search: a line on stderr says what was needed and what there is, and the run goes on as without `NWC_JOINT` (`nwc test
+joint_nofit`), its first step's program held besides the later ones': mega2's step is about 1.4 % longer so (1,087 against 1,072 ms on an
+RTX 5060 Ti, 2.8 GB offloaded instead of 2.7). The run ended there before.
+
 1. **Graphs**: the step's own and graphopt's proposal: the same equality saturation and extraction, the rules
    backward-eliminated under the model below (`nwc_gopt_propose`), not accepted by graphopt's own threshold.
 2. **Precisions**: per graph, prec.c's calibration on that graph's tensors (one f32 run with the sites' samples), its

@@ -29,7 +29,7 @@ ptrial *nwc_ptrial_new(int nr, nt_node *const *roots, const int *kinds, nt_node 
 void nwc_ptrial_free(ptrial *);
 void nwc_ptrial_order(const ptrial *, nt_node *const *roots, nt_node **out);   /* step-order roots (any graph's) in the trial's order */
 /* calibration: the all-f32 graph rr (trial order) runs once with the sites' samples; each site's errors and pruned format */
-void nwc_prec_calibrate(ptrial *, nt_node *const *rr, psite *S, int ns);
+int nwc_prec_calibrate(ptrial *, nt_node *const *rr, psite *S, int ns, double gb[2]);   /* (0: its program does not fit: gb, what it needs and what there is) */
 jprog *nwc_ptrial_build(ptrial *, nt_node *const *rr, const char *as, int sched);
 double nwc_ptrial_time(ptrial *, jprog *, nt_node *const *rr, const char *as);
 /* the f32 reference (rr, ref, its program p): its K-step outputs twice, the steps compared and the tolerance (prec.c's) */
