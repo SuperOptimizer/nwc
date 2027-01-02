@@ -1350,6 +1350,7 @@ static int test_conv_wide_gpu(void)
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
     enum { Ci = CW_Ci, Co = CW_Co, D = CW_D };
     const int64_t V = (int64_t)D * D * D, ny = Co * V, pl = (int64_t)D * D, NR = 200000;
+    if (!nwc_test_room(4 * (Ci * V + ny), 4 * (Ci * V + ny))) return NWC_SKIP;   /* (x and y here, and both again on the card) */
     float *x = malloc(sizeof *x * (size_t)(Ci * V)), *y = malloc(sizeof *y * (size_t)ny), w[Co * Ci * 27];
     int64_t *rnd = malloc(sizeof *rnd * (size_t)NR);
     if (!x || !y || !rnd) return free(x), free(y), free(rnd), printf("  no memory\n"), NWC_SKIP;

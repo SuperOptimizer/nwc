@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <cuda_runtime.h>
 #include "jit.h"
+const char *mcuda_backend(void);
 #include "../third_party/ultra/fp.h"
 
 double nwc_train_spirals(int kind, int steps, double lr, double *loss0, double *loss1);
@@ -228,9 +229,18 @@ static int wide(int64_t L)
 static int test_lift_wide_gpu(void)
 {
     if (!have_gpu()) return printf("  no GPU\n"), NWC_SKIP;
-    return wide(89478480) | wide(102261127);
+    const int64_t L = 102261127;
+    if (!nwc_test_room(21 * L + 4 * 24 * (L + 4), 21 * L + 24 * (L + 4))) return NWC_SKIP;   /* (x a byte, z floats here and bytes on the card) */
+    return wide(89478480) | wide(L);
 }
 NWC_TEST_F(lift_wide_gpu, NWC_T_SOLO | NWC_T_BIG);
+/* what those two ask first: a little there always is, and a petabyte never */
+static int test_mem_room(void)
+{
+    const int a = nwc_test_room(1 << 20, 1 << 20), b = nwc_test_room((int64_t)1 << 50, 0), c = nwc_test_room(0, (int64_t)1 << 50), dry = getenv("MCUDA_DRY") && strcmp(getenv("MCUDA_DRY"), "0");
+    return !a || (!dry && (b || (c && !strcmp(mcuda_backend(), "gpu"))));
+}
+NWC_TEST_F(mem_room, NWC_T_QUICK);
 
 /* a CPU GEMM of few outputs and a long inner axis (split along K): the splits' sums are added in one order, whichever thread is
    first, so every run gives the same bits */

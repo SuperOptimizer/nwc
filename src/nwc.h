@@ -238,6 +238,7 @@ double nwc_quant(double v, int fmt);   /* one value to bf16, f16, e4m3 or e5m2 (
 /* tests: NWC_TEST(name) after "static int test_name(void)" (0 = pass, NWC_SKIP = skipped, prints why); NWC_TEST_F(name,
    flags) with NWC_T_* (main.c run_tests: each test a process of its own, several at once under -j) */
 #define NWC_SKIP 77
+int nwc_test_room(int64_t host, int64_t card);   /* main.c: is there so much memory (bytes)? Prints what is short */
 enum {
     NWC_T_SOLO = 1,    /* runs with no other test beside it (many processes, wall-clock timing, much memory) */
     NWC_T_TUNE = 2,    /* tests the tuner or the schedule search: NWC_TUNE / NWC_SEARCH left as the user set them (others: 0) */

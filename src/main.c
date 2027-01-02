@@ -4,6 +4,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
@@ -19,6 +20,41 @@
 
 int nwc_net_child(int argc, char **argv);
 const char *mcuda_backend(void);   /* net_test.c: a worker of the multi-node tests */
+
+/* room for a big test: host bytes of its own and card bytes of arena? 1, or 0 with a line that says what is short. A card's
+   memory is promised by Windows a second time as the host's (measured: 9 GB on the card take 9 GB from a limit on the
+   process), and mcuda's CPU run time has it there altogether: there the two count together. Windows is asked by promising
+   it all once, which a limit on the process (a job's) refuses too: malloc says yes to everything and the first touch of a
+   page that cannot be had ends the process. Elsewhere by MemAvailable. A dry run: always (its kernels are to be compiled) */
+int nwc_test_room(int64_t host, int64_t card)
+{
+    if (getenv("MCUDA_DRY") && strcmp(getenv("MCUDA_DRY"), "0")) return 1;
+    const int64_t over = 500 << 20;   /* (the context, the program, staging) */
+    const int emu = strcmp(mcuda_backend(), "gpu") != 0;
+    size_t fr = 0, tot = 0;
+    if (!emu && cudaMemGetInfo(&fr, &tot) == cudaSuccess && (int64_t)fr < card + over)
+        return printf("  not run: needs %.1f GB free on the card, %.1f of %.1f are\n", (double)(card + over) * 1e-9, (double)fr * 1e-9, (double)tot * 1e-9), 0;
+    void *k = dlopen("kernel32.dll", RTLD_NOW);
+    const int64_t need = host + over + (k || emu ? card : 0);
+    int ok = 1;
+    if (k) {
+        typedef long (*fn)(...);
+        const fn get = (fn)dlsym(k, "VirtualAlloc"), put = (fn)dlsym(k, "VirtualFree");
+        const long p = get && put ? get(0L, (long)need, 0x3000L /* reserve, commit */, 4L /* read, write */) : 1;
+        ok = p != 0;
+        if (p > 1) put(p, 0L, 0x8000L);
+        dlclose(k);
+    } else {
+        FILE *f = fopen("/proc/meminfo", "r");
+        char ln[256];
+        long long kb;
+        while (f && fgets(ln, sizeof ln, f))
+            if (sscanf(ln, "MemAvailable: %lld kB", &kb) == 1) ok = kb * 1024 >= need;
+        if (f) fclose(f);
+    }
+    if (!ok) printf("  not run: needs %.1f GB of memory%s, more than this process can have\n", (double)need * 1e-9, k || emu ? " (the card's counted in)" : "");
+    return ok;
+}
 
 extern const nwc_test __start_nwc_tests[], __stop_nwc_tests[];
 
