@@ -250,3 +250,55 @@ static int test_attn_save(void)
     return !(l1 < l0 && e <= 2e-2 * m);
 }
 NWC_TEST_F(attn_save, NWC_T_QUICK);
+
+/* NWC_STORE_BF16: a bf16 attention's q, k and v, and the map they are cut from, stored bf16 (lower.c store_reader), where NWC_STORE_BF16_ATTN=0
+   keeps them f32: less live memory, and a gradient no further from a step that stores everything in f32 than bf16's rounding */
+static int64_t store_run(float *o, int64_t *live)
+{
+    enum { B = 8, S = 256, H = 4, D = 32, C = H * D };
+    nt P[3] = {nt_param("stx", 3, (int64_t[]){B, S, C}), nt_param("stw", 2, (int64_t[]){C, 3 * C}), nt_param("sto", 2, (int64_t[]){C, C})};
+    for (int i = 0; i < 3; i++) nt_init_uniform(P[i], i ? -.1 : -1, i ? .1 : 1, 41 + (uint64_t)i);
+    nt_step_begin();
+    nt h = P[0], g[3];
+    for (int l = 0; l < 2; l++) {
+        nt t = nt_matmul(nt_tanh(h), P[1]), q[3];
+        for (int i = 0; i < 3; i++) q[i] = nt_transpose(nt_reshape(nt_slice(t, (int64_t[]){0, 0, i * C}, (int64_t[]){B, S, (i + 1) * C}), 4, (int64_t[]){B, S, H, D}), 1, 2);
+        for (int i = 0; i < 2; i++) q[i] = nt_mul(q[i], nt_rsqrt(nt_adds(nt_mean(nt_square(q[i]), 8, 1), 1e-4)));
+        h = nt_add(h, nt_matmul(nt_reshape(nt_transpose(nwc_attention(q[0], q[1], q[2], nullptr, 0, 0), 1, 2), 3, (int64_t[]){B, S, C}), P[2]));
+    }
+    nt_grad(nt_mean_all(nt_square(h)), 3, P, g);
+    int64_t n = 0;
+    for (int i = 0; i < 3; i++) nt_out(g[i], o + n), n += nt_numel(g[i]);
+    nt_step_end();
+    *live = nt_mem_last().live;
+    nt_free_all();
+    return n;
+}
+static int test_attn_store(void)
+{
+    int ngpu = 0;
+    if (cudaGetDeviceCount(&ngpu) || !ngpu) return printf("  (no GPU)\n"), NWC_SKIP;
+    const int was = nwc_backend();
+    char gm[16] = "";
+    if (getenv("NWC_GEMM")) snprintf(gm, sizeof gm, "%s", getenv("NWC_GEMM"));
+    nwc_set_backend(BK_GPU), setenv("NWC_GEMM", "bf16", 1);
+    static float o[3][8 * 256 * 128 + 4 * 128 * 128];
+    int64_t lv[3], n = 0;
+    for (int a = 0; a < 3; a++) {   /* (all f32; stored bf16 but the attention's; those too) */
+        if (a) setenv("NWC_STORE_BF16", ".1", 1);
+        if (a == 1) setenv("NWC_STORE_BF16_ATTN", "0", 1);
+        nwc_jit_reset(), n = store_run(o[a], &lv[a]);
+        unsetenv("NWC_STORE_BF16"), unsetenv("NWC_STORE_BF16_ATTN");
+    }
+    if (*gm) setenv("NWC_GEMM", gm, 1); else unsetenv("NWC_GEMM");
+    nwc_set_backend(was);
+    double e[3] = {0}, m = 0;
+    for (int64_t i = 0; i < n; i++) {
+        m += (double)o[0][i] * o[0][i];
+        for (int a = 1; a < 3; a++) e[a] += ((double)o[a][i] - o[0][i]) * ((double)o[a][i] - o[0][i]);
+    }
+    for (int a = 1; a < 3; a++) e[a] = sqrt(e[a] / m);
+    printf("  live peak %.2f MB all f32, %.2f MB, %.2f MB with the attention's maps bf16; gradients off f32's by %.1e and %.1e\n", lv[0] / 1e6, lv[1] / 1e6, lv[2] / 1e6, e[1], e[2]);
+    return !(lv[2] < lv[1] && e[2] < 2e-2);
+}
+NWC_TEST_F(attn_store, NWC_T_QUICK | NWC_T_PLAIN);

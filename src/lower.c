@@ -1114,6 +1114,10 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
     if (L->p->backend != BK_GPU || (e && strcmp(e, "0")) || (L->sched & SC_ROWMAJOR)) return;
     const int n = L->g.n;
     char *ok = calloc((size_t)n, 1);
+    /* (a training step's map that a kernel of its own computes, of a twelfth of the memory's budget and more, stays row-major: the planner
+       stores it over the map it is made from only where both lie alike (plan.c find_over). wind96 at 1024^3 in 30 GB, 6.4 GB a map: 332
+       offloads and 1.34 s a step as planned with one channels-last, 38 maps computed again and .27 s without. NWC_CL_BIG=1: it may be) */
+    const double big = nwc_plan_nobudget || (getenv("NWC_CL_BIG") && atoi(getenv("NWC_CL_BIG"))) ? 0 : (double)nwc_vram_budget() / 12;
     const char *cm = getenv("NWC_CL_MAPS");
     cl_maps = cm ? atoi(cm) : 1;
     for (int i = 0; i < n && cl_maps == 1; i++) cl_maps = L->g.list[i]->op != OP_CONV_BWD_WEIGHT && L->g.list[i]->op != OP_CONV_BWD_DATA;
@@ -1121,6 +1125,7 @@ static void lower_layout(lw *L, int nr, nt_node *const *roots)
         const nt_node *t = L->g.list[i];
         if (L->slot[i] < 0 || L->p->slot[L->slot[i]].kind != SB_TEMP || t->rank != 5 || t->dt != NT_F32 || L->stat_of[i] >= 0 || L->vst_of[i] >= 0) continue;
         ok[i] = dconv_fwd(L, t) || (!is_kernel_op(t) && t->op != OP_GATHER && !L->absorb[i]);
+        if (!cl_maps && big > 0 && !is_kernel_op(t) && (double)nwc_numel(t) * 2 >= big) ok[i] = 0;
     }
     for (int i = 0; i < nr; i++) ok[roots[i]->lix - 1] = 0;
     /* (a map that is not stored is computed again in each kernel that reads it: it reads channels-last only if all of those
@@ -4103,6 +4108,9 @@ static void gemm_mx_store(lw *L, const int *mat, int nr, nt_node *const *roots)
 static int store_reader(const lw *L, const int *mat, const nt_node *t, int depth, int wide)
 {
     int nu = 0, ok = 1;
+    /* (an attention in bf16 rounds its q, k and v to bf16 in its tiles anyway. NWC_STORE_BF16_ATTN=0: they stay f32) */
+    const char *ae = getenv("NWC_STORE_BF16_ATTN"), *ag = getenv("NWC_GEMM");
+    const int attn16 = !(ae && !atoi(ae)) && ag && !strcmp(ag, "bf16");
     for (int j = t->lix; ok && j < L->g.n; j++) {
         const nt_node *u = L->g.list[j];
         for (int k = 0; ok && k < u->nin; k++) {
@@ -4114,7 +4122,7 @@ static int store_reader(const lw *L, const int *mat, const nt_node *t, int depth
                 ok = 1;
             else
                 ok = wide && ((u->op == OP_MATMUL && u->dt == NT_F32 && !mm_tiny(u)) || (u->op == OP_CONV && k == 0) ||
-                              u->op == OP_CONV_BWD_DATA || u->op == OP_CONV_BWD_WEIGHT);
+                              u->op == OP_CONV_BWD_DATA || u->op == OP_CONV_BWD_WEIGHT || ((u->op == OP_ATTN || u->op == OP_ATTN_BWD) && k < 3 && attn16));
         }
     }
     return ok && nu == L->g.users[t->lix - 1] && nu > 0;
@@ -4147,7 +4155,8 @@ static int nwc_wino_f16(void)
     return e ? strcmp(e, "0") != 0 : s16_now() && nwc_gpu_arch() >= 1000;
 }
 /* the nodes that are fields of 1 to 3 channels: [n][c < 4][d][h][w], and what elementwise ops and views make of one in a shape without a
-   channel axis: a net's answer brought to [d][h][w], less its label there, is the loss's field still (a winding net's: the loss 1 % up) */
+   channel axis: a net's answer brought to [d][h][w], less its label there, is the loss's field still (a winding net's: the loss 1 % up). Not one
+   that an expand gives to 4 channels or more: a norm's mask of the cells that hold scan, times the map, is a map (12.9 GB of f32 at 1024^3) */
 static char *few_mark(const lw *L)
 {
     const char *e = getenv("NWC_STORE_BF16_FEW");
@@ -4159,7 +4168,7 @@ static char *few_mark(const lw *L)
         else for (int k = 0; (view || ew) && !is_leaf(t) && k < t->nin; k++) {
             const nt_node *u = t->in[k];
             const int a = u->lix - 1;
-            few[j] |= a >= 0 && a < j && L->g.list[a] == u && few[a] && (view || nwc_numel(u) == nwc_numel(t));
+            few[j] |= a >= 0 && a < j && L->g.list[a] == u && few[a] && (view ? t->op != OP_EXPAND || nwc_numel(t) < 4 * nwc_numel(u) : nwc_numel(u) == nwc_numel(t));
         }
     }
     return few;
@@ -4443,7 +4452,7 @@ static uint64_t ip_rng(uint64_t *s)
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull, z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
     return z ^ (z >> 31);
 }
-static int ip_same_index(const kern *k, int ps)
+int nwc_same_index(const kern *k, int ps)   /* kernel k, a map, reads slot ps only at the element it writes */
 {
     uint64_t seed = 12345;
     for (int t = 0; t < 40; t++) {
@@ -4509,7 +4518,7 @@ static void assign_inplace(jprog *p)
         if (k->kind != K_MAP || k->redop != R_NONE || k->nred || k->part || k->wpart || k->nst || k->hm > 1 || k->ar || k->dw || dn != q->numel) continue;
         for (int u = ucnt[ps]; u < ucnt[ps + 1] && ok; u++) {
             const int i = ul[u];
-            ok = i < w || (i == w && ip_same_index(k, ps));
+            ok = i < w || (i == w && nwc_same_index(k, ps));
         }
         for (int u = ucnt[rs]; u < ucnt[rs + 1] && ok; u++) {
             const int i = ul[u];

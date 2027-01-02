@@ -411,6 +411,49 @@ static int test_store_bf16_few(void)
     return bad;
 }
 NWC_TEST_F(store_bf16_few, NWC_T_QUICK | NWC_T_PLAIN);   /* (it sets NWC_GEMM itself) */
+/* ... and only those: the maps of a norm over the cells that a mask of one channel marks, expanded to the map's, are stored bf16, not taken
+   for fields for the mask's sake (lower.c few_mark): as many as with NWC_STORE_BF16_FEW=1 */
+static int test_store_bf16_mask(void)
+{
+    if (!have_gpu()) return printf("  no GPU run time\n"), NWC_SKIP;
+    enum { C = 8, S = 32, N = S * S * S };
+    float *x = malloc(sizeof *x * N), *m = malloc(sizeof *m * N), g[3][C * C * 27], l[3];
+    for (int i = 0; i < N; i++) x[i] = (float)sin(i * .37), m[i] = (float)(i % 3 != 0);
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_PREC", "f32", 1);
+    nwc_set_backend(BK_GPU);
+    int n[3];
+    for (int a = 0; a < 3; a++) {
+        if (a) setenv("NWC_STORE_BF16", "0.1", 1);
+        if (a == 2) setenv("NWC_STORE_BF16_FEW", "1", 1);
+        nwc_jit_reset(), nwc_store_bf16_last = 0;
+        const int p[3] = {1, 1, 1};
+        nt w[3], gw[3];
+        for (int i = 0; i < 3; i++) {
+            char nm[16];
+            snprintf(nm, 16, "sbm.w%d", i), w[i] = nt_param(nm, 5, (int64_t[]){C, i ? C : 1, 3, 3, 3}), nt_init_he(w[i], 27 * (i ? C : 1), 5 + i);
+        }
+        nt_step_begin();
+        nt k = nt_expand(nt_reshape(nt_input(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, m), 3, (int64_t[]){1, 1, N}), 3, (int64_t[]){1, C, N});
+        nt h = nt_conv(nt_input(NT_F32, 5, (int64_t[]){1, 1, S, S, S}, x), w[0], nullptr, p, nullptr, 1);
+        for (int i = 1; i < 3; i++) {
+            nt y = nt_reshape(h, 3, (int64_t[]){1, C, N}), c = nt_sum(k, 4u, 1), mu = nt_div(nt_sum(nt_mul(y, k), 4u, 1), c), d = nt_mul(nt_sub(y, mu), k), v = nt_div(nt_sum(nt_square(d), 4u, 1), c);
+            h = nt_add(h, nt_conv(nt_reshape(nt_silu(nt_mul(nt_mul(d, nt_rsqrt(nt_adds(v, 1e-5))), k)), 5, (int64_t[]){1, C, S, S, S}), w[i], nullptr, p, nullptr, 1));
+        }
+        nt L = nt_mean_all(nt_square(h));
+        nt_grad(L, 3, w, gw);
+        nt_out(L, &l[a]), nt_out(gw[1], g[a]);
+        nt_step_end();
+        n[a] = nwc_store_bf16_last;
+        nt_free_all();
+    }
+    unsetenv("NWC_STORE_BF16"), unsetenv("NWC_STORE_BF16_FEW"), unsetenv("NWC_GEMM"), unsetenv("NWC_PREC");
+    double e = 0, s = 0;
+    for (int i = 0; i < C * C * 27; i++) e += ((double)g[1][i] - g[0][i]) * ((double)g[1][i] - g[0][i]), s += (double)g[0][i] * g[0][i];
+    const int ok = !n[0] && n[1] && n[1] == n[2] && sqrt(e / s) < 2e-2;
+    printf("  norms over a mask: %d maps stored bf16, %d with every field too; gradient's error to f32 %.1e %s\n", n[1], n[2], sqrt(e / s), ok ? "ok" : "FAIL");
+    return free(x), free(m), !ok;
+}
+NWC_TEST_F(store_bf16_mask, NWC_T_QUICK | NWC_T_PLAIN);
 /* ... but never a sine's or cosine's argument: a phase of some 50 turns (a GEMM's output, through a map), forward and gradient */
 static int test_store_bf16_phase(void)
 {

@@ -416,6 +416,12 @@ int nwc_x_picks(const kern *, int root, int v);   /* whether root chooses betwee
 char *nwc_cu_sub_each(const kern *, int root, int v, int n, int *id, int ind);   /* root at variable v = 0 .. n - 1 (value i: t<id[i]>) */
 enum { NWC_KSLOTS = 256 };   /* the most buffers a kernel touches (callers' int sl[NWC_KSLOTS]) */
 int nwc_kslots(const jprog *, const kern *, int *s);
+int nwc_same_index(const kern *, int slot);
+/* (an allocation asked of the driver keeps its size for the message where it is refused: nwc_asked.h, ck in jit.c and dp.c) */
+extern thread_local size_t nwc_asked;
+[[noreturn]] void nwc_refused(const char *what);
+long long nwc_host_avail(void);       /* the host's memory to be had, bytes (-1: not known) */
+int nwc_host_room(size_t n);          /* n bytes of host memory can be had now */
 
 /* cc.c: compile source text through the cache; returns the path of the built artefact (.so or .ptx), malloc'd */
 char *nwc_cc(const char *src, int cuda);
