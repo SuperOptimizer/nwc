@@ -13,8 +13,8 @@ oracle every compiled kernel is tested against), `cpu` or `gpu`; unset, `gpu` wh
 ## Quick start
 
 nwc is built only by mcc (microc, `~/trex-deps/microc`), installed at `~/.local/mcc/mcc`; `make MCC=/path/to/mcc` or `NWC_MCC` at run
-time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc 4beda54, on Linux (RTX 5060 Ti) and as native Windows
-programs (RTX 5080 Laptop): the whole suite on both cards and on the CPU.
+time (the compiler the JIT calls) point elsewhere. This tree is tested with mcc ad6e733 as native Windows
+programs (RTX 5080 Laptop, card and CPU); on Linux (RTX 5060 Ti) the whole suite last ran with 4beda54.
 Its code for sm_100a / sm_103a is compiled, not run.
 With [microbuild](https://github.com/SuperOptimizer/microbuild) on PATH, `make` is a shim over it (`BUILD` holds the
 rules: the same commands and bytes, cached by content across checkouts; a no-op build takes ~5 ms); without it, make builds as before.
@@ -49,7 +49,7 @@ takes libcuda by default where it is asked for.
 
 nwc builds and runs as a native Windows program, without WSL and without another compiler: microc's `mcc.exe` compiles nwc and,
 at run time, its kernels; mcuda takes the GPU through NVIDIA's `nvcuda.dll` (nvrm is Linux only), with our own SASS as on Linux.
-Tested with mcc 4beda54 on Windows 11 and an RTX 5080 Laptop. In Git Bash:
+Tested with mcc ad6e733 on Windows 11 and an RTX 5080 Laptop. In Git Bash:
 
     M=C:/path/to/mcc                         # an install of microc's rootfs/mkwininstall.sh: mcc.exe, microbuild.exe, bin/ (our sh and tools)
     $M/mcc.exe make MCC=$M/mcc.exe -j16 all examples      # out/nwc.exe, out/libnwc.a, out/examples/... (out, not build: the file BUILD is in the way)
@@ -64,8 +64,10 @@ Tested with mcc 4beda54 on Windows 11 and an RTX 5080 Laptop. In Git Bash:
   arena too (about 16 GB for a 10 GB arena). At that limit a program is refused memory with gigabytes of RAM free, and one built with
   mcc 6290473 or older then dies at the first touch: `killed by SIGSEGV`. A trainer meets it where it needs memory in one piece, when it
   saves. Watch "Committed" in the Task Manager; a larger page file moves the limit, `NWC_CKPT_RAW=1` makes the save need less.
-- `nwc test` there: 267 passed and 2 skipped (sm_100a / sm_103a only) on the GPU (2027-01-01, 8 minutes at `-j 4`), 195 passed and 29
-  skipped on the CPU (2026-12-24); its fp8, mx4 and graphopt modes last on 2026-12-23, with mcc 94659a5: 209 passed and 2 skipped in each.
+- `nwc test` there (2027-01-01, mcc ad6e733): 270 passed and 2 skipped (sm_100a / sm_103a only) on the GPU. On the CPU 230 passed and 40
+  skipped, in the fp8, mx4 and graphopt modes 267, 266 and 268 passed and 2 skipped, all with 13 GB of memory allowed: `conv_wide_gpu` and
+  `lift_wide_gpu` need more and could not run. `ink_ink2d_16` fails in fp8 and mx4, `plan_in8` in mx4, with 4beda54 and the main before too:
+  their limits are for the default mode.
 - Step times on that laptop, untuned, warm cache, min / median ms of 10 steps:
 
   | net | `NWC_GEMM=bf16` train | infer | `NWC_ACT=fp8` train | infer |
