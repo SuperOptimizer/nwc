@@ -397,6 +397,10 @@ rounded to 8 bits any more. One layer order of 17 x 1024 x 2048 px, 561 windows,
 | `16bit` | 13.5 s | | > .99999 | .0002 | .005 | .02 % |
 | `mixed` | 10.1 s | 9.2 s | .99980 | .0017 | .024 | .16 % |
 
+The group norms in one pass (6dd060a, 1 January 2027) took the places away that one line of the `mixed` list names, and `mixed` stopped at its start until the line
+was made optional; `nwc test ink_formats_studio` and its four fellows now hold every ink net's default list against its graph. The maps of `mixed` are as before:
+230 pieces of 256 x 256 px of two scrolls, correlation with the older program's `mixed` .999998, mean difference .0003, largest .0064.
+
 Tuned (`NWC_TUNE` not set) `mixed` takes 9.2 instead of 10.1 s on the RTX 5060 Ti; the first run on a card takes some 15 s longer
 for it there, some 40 s on the laptop.
 

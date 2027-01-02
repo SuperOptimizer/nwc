@@ -328,8 +328,9 @@ static const char *const r5_set[3][2] = {
 };
 /* studio@softloss-20261023's: 8 bits but in the stem, the first residual block and the head (docs/nets.md, "Studio: mixed or
    16-bit"), by the sites' names, so for any window. The convs' own outputs, which only their group norm and the residual sum read,
-   stay in 16 bits: rounding them to 8 cost a kernel each and .0005 of the maps' likeness to 16 bits */
-static const char STUDIO_MIXED[] = "=~:enc.0.1. 8.8..; ~:enc.1. 8.8..; ~:enc.2. 8.8..; ~:enc.3. 8.8..; ~:enc.4. 8.8..; ~:down. 8.8..; ~:up. 8.8..; ~:fuse. 8.8..; ~:dec. 8.8..; ~act:conv: f....";
+   stay in 16 bits: rounding them to 8 cost a kernel each and .0005 of the maps' likeness to 16 bits. With the group norms of ink_gn_once
+   a conv's own output is no site, and stays so by itself: the last line is for INK_GN=0 */
+static const char STUDIO_MIXED[] = "=~:enc.0.1. 8.8..; ~:enc.1. 8.8..; ~:enc.2. 8.8..; ~:enc.3. 8.8..; ~:enc.4. 8.8..; ~:down. 8.8..; ~:up. 8.8..; ~:fuse. 8.8..; ~:dec. 8.8..; ?~act:conv: f....";
 const char *ink_formats(ink_model *m, const char *prec)
 {
     if (m->p->fam == INK_STUDIO && prec) {
