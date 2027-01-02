@@ -345,7 +345,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_KDUMP=1` | print each kernel with the slots it writes and reads and their nodes' ops |
 | `NWC_NO_QSUM=1` | `NWC_ACT`: a gradient's channel sums (bias) in their own kernel, not in its stored format's writer |
 | `NWC_QSUM_ATOMIC=1`, `NWC_DW_ATOMIC=1`, `NWC_WG_ATOMIC=1` | GPU: the stored format's channel sums, the depthwise weight gradient, the chunked direct-conv weight gradient added atomically (default: per-tile / per-chunk partials summed in order, the same bit for bit every run) |
-| `NWC_PREC` | `auto` (the GPU's default: the precision table, else rules), `search` (per-tensor precision search), `f32` / `off` |
+| `NWC_PREC` | `auto` (the GPU's default: the precision table, else rules), `search` (per-tensor precision search; `auto` instead, and a line that says so, where its f32 calibration does not fit the GPU), `f32` / `off` |
 | `NWC_PREC_TABLE` | `none`: no table, the rules alone; else a precision table file read before `src/prectab.inc` (lines `name mode signature sites choice [@device]`: `@device`, the GPU's `nwc_dev_key`, for that GPU only, over a line naming none) |
 | `NWC_PREC_K` | the A/B's bound anchored to bf16: a candidate may deviate up to max(`NWC_PREC_TOL`, K x the bf16 candidate's deviation) (default 10; 0: `NWC_PREC_TOL` alone) |
 | `NWC_PREC_PICK` | `bits` (default): the cheapest passing candidate (post-norm-only ones over bf16 only when 3% faster); `time`: the fastest passing |

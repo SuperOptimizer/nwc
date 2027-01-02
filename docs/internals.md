@@ -358,7 +358,9 @@ Checkpoints record the precision their weights were trained in (`nwc.prec.train`
 `nt_prec_trained`): the format most of the training step's stored activations took under NWC_PREC, or NWC_ACT's, else the
 loaded checkpoint's carried over. An untagged checkpoint, or a torch .pt, is f32. An inference search compares its candidates
 against inference at that precision, not f32, so an mx4-trained net is judged against itself at mx4. The calibration's
-per-site errors stay against f32 values. A table hit also seeds `<cache>/prec`, so `NWC_PREC=search` takes the calibrated choice. `NWC_PREC=f32`
+per-site errors stay against f32 values. A table hit also seeds `<cache>/prec`, so `NWC_PREC=search` takes the calibrated choice. Where
+the search's f32 calibration does not fit the device it is not run: a line says what it needed and what there is, and the rest of the run is under `auto` (f32 where
+`NWC_GEMM=f32` or `NWC_ACT` rules auto out; `nwc test prec_nofit`). `NWC_PREC=f32`
 (or `off`) is the old default: no sites, `NWC_ACT` / `NWC_GEMM` as set. `nwc test` sets it unless the mode says otherwise
 (testmodes `auto` runs the suite at `NWC_PREC=auto`; `NWC_T_PLAIN` tests unset `NWC_ACT*` and `NWC_GEMM`).
 

@@ -156,6 +156,46 @@ static int test_joint_nofit(void)
 }
 NWC_TEST_F(joint_nofit, NWC_T_QUICK);
 
+/* NWC_PREC=search where its f32 calibration does not fit: no search, and the steps train as under NWC_PREC=auto; with NWC_GEMM=f32 set, which
+   auto gives way to, as in f32 */
+static int test_prec_nofit(void)
+{
+    if (nwc_backend() != BK_GPU) return printf("  (a GPU's test)\n"), NWC_SKIP;
+    enum { S = 3 };
+    static const char *const var[] = {"NWC_ACT", "NWC_GEMM", "NWC_PREC", "NWC_GRAPHOPT"};
+    char was[4][64];
+    int set[4], bad = 0;
+    for (int i = 0; i < 4; i++) {
+        const char *e = getenv(var[i]);
+        set[i] = e != nullptr, snprintf(was[i], sizeof was[i], "%s", e ? e : ""), unsetenv(var[i]);
+    }
+    for (int f32 = 0; f32 < 2; f32++) {
+        float la[S], lb[S];
+        int n0, n1;
+        f32 ? setenv("NWC_GEMM", "f32", 1) : unsetenv("NWC_GEMM");
+        setenv("NWC_PREC", f32 ? "f32" : "auto", 1);
+        const double ca = run(S, la);
+        if (!f32) unsetenv("NWC_GEMM");   /* (auto set it) */
+        setenv("NWC_PREC", "search", 1), setenv("NWC_PREC_CACHE", "0", 1), setenv("NWC_VRAM", "0", 1);
+        nwc_prec_last(&n0);
+        nwc_vram_free_test = 65536;
+        const double cb = run(S, lb);
+        nwc_vram_free_test = -1;
+        nwc_prec_last(&n1);
+        const char *g = getenv("NWC_GEMM");
+        int b = n1 != n0 || nwc_prec_nofit() || !g || strcmp(g, f32 ? "f32" : "bf16");
+        unsetenv("NWC_PREC_CACHE"), unsetenv("NWC_VRAM");
+        for (int s = 0; s < S; s++) b |= !(fabs(la[s] - lb[s]) <= 1e-3 * fabs(la[s]));
+        b |= !(fabs(ca - cb) <= 0.05 * fabs(ca));
+        printf("  %s: losses %.6f %.6f %.6f / with NWC_PREC=search %.6f %.6f %.6f, params %.9g / %.9g, %d searches%s\n", f32 ? "NWC_GEMM=f32" : "auto", la[0], la[1],
+               la[2], lb[0], lb[1], lb[2], ca, cb, n1 - n0, b ? " FAIL" : "");
+        bad |= b;
+    }
+    for (int i = 0; i < 4; i++) set[i] ? setenv(var[i], was[i], 1) : unsetenv(var[i]);
+    return bad;
+}
+NWC_TEST_F(prec_nofit, NWC_T_QUICK);
+
 /* NWC_PREC=auto: a training graph not in the table takes the rules (the bf16 baseline: stored f32, bf16 weights); with a table
    line for its signature (NWC_PREC_TABLE) it takes that choice, and trains as the choice forced does. Keyed by the site
    signature, the line serves a batch of 3 sheets and one of 4 (graphs that differ outside the sites) */

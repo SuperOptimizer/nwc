@@ -167,6 +167,7 @@ nt nwc_quant_store(nt x, int fmt, uint64_t seed);
 enum { NWC_W_DEF, NWC_W_BF16, NWC_W_F32, NWC_W_E4M3, NWC_W_NV4 };   /* (NV4: a GEMM site's nvfp4, prec.c 'n') */
 int nwc_prec_on(void);
 int nwc_prec_auto(void);
+int nwc_prec_nofit(void);   /* (prec.c: NWC_PREC=search found no room for its f32 program) */
 uint64_t nwc_dev_key(void);   /* the GPU's class: its name and SM count hashed (the tuner's shipped picks, the precision table) */
 int nwc_wg_mx_ok(const nt_node *wgrad);
 void nwc_site_late(nt_node *t);   /* graph.c: t a late precision site (NWC_PREC on) */

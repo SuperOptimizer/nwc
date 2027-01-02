@@ -735,7 +735,7 @@ int nwc_prec_calibrate(trial *T, nt_node *const *rr, site *S, int ns, double gb[
         else if (smp[i]->op == OP_INPUT && smp[i]->dt == NT_F32) sv[i] = smp[i]->raw;
         else C.roots[C.nr] = smp[i], C.dst[C.nr] = sv[i] = malloc((size_t)nwc_numel(smp[i]) * sizeof(float)), C.nr++;
     }
-    const int fits = !gb || nwc_jit_trial_fits(C.nr, C.roots, C.kinds, C.targets, 0, gb);
+    const int fits = nwc_jit_trial_fits(C.nr, C.roots, C.kinds, C.targets, 0, gb);
     if (!fits) undo(&u);
     jprog *p = fits ? nwc_jit_trial(C.nr, C.roots, C.kinds, C.targets) : nullptr;
     if (!fits) goto out;
@@ -1037,6 +1037,10 @@ static void refine_groups(trial *T, const site *S, int ns, const char *head, dou
     }
     free(g), free(reg), free(gv), free(gvox), free(tg), free(ord), free(cs), free(mr);
 }
+/* the search's f32 calibration did not fit the device: NWC_PREC=search is auto for the rest of the run (graph.c nwc_prec_auto) */
+static int nofit;
+int nwc_prec_nofit(void) { return nofit; }
+/* (null: the calibration, the largest program it runs, does not fit) */
 static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *const *targets, site *S, int ns)
 {
     const double t0 = now();
@@ -1045,7 +1049,16 @@ static char *search(int nr, nt_node *const *roots, const int *kinds, nt_node *co
     const int Ks = T->Ks;
     const int64_t olen = T->olen;
     char *ref = nwc_prec_ref(S, ns);
-    nwc_prec_calibrate(T, nullptr, S, ns, nullptr);
+    double gb[2] = {0};
+    if (!nwc_prec_calibrate(T, nullptr, S, ns, gb)) {
+        nofit = 1;
+        const int au = nwc_prec_auto();
+        fprintf(stderr, "nwc prec: not searched: its f32 program needs %.2f GB at the least, parameters included, and there are %.2f; %s\n", gb[0], gb[1],
+                au ? "NWC_PREC=auto for the rest of this run" : "f32, as NWC_GEMM says");
+        if (au && !getenv("NWC_GEMM")) setenv("NWC_GEMM", "bf16", 1);   /* (as nt_step_begin does for auto) */
+        nwc_ptrial_free(T);
+        return free(ref), nullptr;
+    }
     char *ref0 = dupas(ref);   /* (the f32 reference) */
     if (!T->train) trained_ref(ref, S, ns);   /* (the calibration's errors against f32 values; the A/B against the training's precision) */
     const int tagged = strcmp(ref, ref0) != 0;
@@ -1187,7 +1200,7 @@ static char last[4096];
 void nwc_prec_reset(void)
 {
     for (int i = 0; i < nmemo; i++) free(memo[i].as);
-    nmemo = 0;
+    nmemo = 0, nofit = 0;
 }
 /* the step's graph, cheaply (the memo's key: the graph key costs as much again as the program cache's lookup, ~1.5 ms on
    ultra): every node's op, type, shape, attributes and inputs (by distance back, parameters by id), the roots, the knobs */
@@ -1757,9 +1770,10 @@ nt_node **nwc_prec_roots(int nr, nt_node *const *roots, const int *kinds, nt_nod
             const int fz = nwc_freeze_on;
             nwc_freeze_on = 0;
             got = search(nr, roots, kinds, targets, S, ns);
-            nwc_freeze_on = fz, nsearch++;
+            nwc_freeze_on = fz, nsearch += got != nullptr;
             char tp[1400];
-            if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%s\n", got), nwc_cache_wclose(f, tp, path);
+            if (!got) got = nwc_prec_auto() ? auto_choice(nr, roots, kinds, targets, S, ns) : nwc_prec_ref(S, ns);   /* (no search: not kept in the file) */
+            else if ((f = nwc_cache_wopen(path, tp, sizeof tp))) fprintf(f, "%s\n", got), nwc_cache_wclose(f, tp, path);
         }
         free(path);
         if (nmemo == 64) free(memo[--nmemo].as);

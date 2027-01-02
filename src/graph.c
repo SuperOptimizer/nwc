@@ -570,7 +570,7 @@ int nwc_prec_auto(void)
     if ((f && *f) || nwc_joint_on() || (a && *a) || (g && *g && strcmp(g, "bf16"))) return 0;   /* (NWC_ACT, NWC_GEMM f32 / tf32 set: theirs) */
     if (e && *e) {
         if (!strcmp(e, "auto")) return nwc_backend() != BK_REF;
-        if (!strcmp(e, "search") && nwc_joint_gaveup()) return nwc_backend() != BK_REF;   /* (no room for the search's f32 programs) */
+        if (!strcmp(e, "search") && (nwc_joint_gaveup() || nwc_prec_nofit())) return nwc_backend() != BK_REF;   /* (no room for the search's f32 programs) */
         if (strcmp(e, "search") && strcmp(e, "off") && strcmp(e, "f32")) nwc_fail("NWC_PREC=%s: auto, search, f32 or off", e);
         return 0;
     }
