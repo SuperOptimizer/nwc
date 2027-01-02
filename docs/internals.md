@@ -198,7 +198,9 @@ norm's and an activation's backward over the next conv's data gradient) that is 
 channels and 2^23 values it is stored once in bf16, the rounding its mma applies anyway, and read 8 channels a load (graph.c
 `nwc_wg_gexpr`; `NWC_WG_GSTORE=1`: only where g is made of stored formats, 0: never). The cube net's 32 x 32 at 96^3, batch 2, on an RTX
 3090: 4.8 -> 2.5 ms, the store .76; all its weight gradients 34.6 -> 28.6 ms with 2.0 ms of stores more, the step .131 -> .127 s. The RTX
-5080 Laptop gains nothing to tell (.148 -> .147), nor does the critic on either.
+5080 Laptop gains nothing to tell (.148 -> .147), nor does the critic on either. Under `NWC_STORE_BF16` maps of that size are bf16 as they are
+and read 8 a load, and the copy is left out: a winding U-Net's step at 384^3 on the RTX 5080 Laptop takes as long without (medians 293 against 285 ms, on
+the card's own clock 264 against 269) and holds a map less.
 
 The weight gradient by Winograd was tried on 26 December 2026 and not taken: the transpose of the forward form, F(2x2, 3x3) in y, x, the
 z taps direct, w = G^T (sum over the 2 x 2 patches of (A g A^T) (B^T x B)) G, right in every shape tested. It has 12 / 27 of the mma, but
@@ -879,6 +881,11 @@ context's growth, modules, the step's graph, reads kept on the device, the tuner
 or a GPU shared with another job) failed at `cudaMalloc`. A step that fits is planned as before (no remedies, no cost).
 Data-parallel replicas get recomputation only (dp.c cannot offload). When parameters and optimiser state alone exceed the
 budget, or no more buffers can be recomputed or moved, the plan says so on stderr with the numbers (`nwc test plan_auto`).
+What the card holds besides: with `NWC_PLAN_VERBOSE` or `NWC_MEM_REPORT` the plan's line gives the second copies of the step's inputs (jit.c
+`inputs_prefetch`: the next step's go up while this one runs; left out where there is no room), and after a program's fourth run a line gives the
+card's use by what nwc asked for and, for the rest, how much was there before the first arena, after the first run (the kernels' code and local memory)
+and after the later ones. An allocation the driver refuses, the card's or pinned host memory's, ends with a line that names its size, its purpose
+and what is free and held; host memory a process limit would refuse is asked for before it is mapped (`nwc_host_room`), not met as a fault in it.
 The graph optimiser's memory check (`src/gopt.c`) compares unbudgeted arenas (its lowering used to plan twice).
 RTX 5060 Ti 16 GB, `NWC_GEMM=bf16 NWC_TUNE=0 NWC_SEARCH=0`, training at the nets' default patches, another process holding
 6 GB of the card (min step ms; before: main at a2906fc):
@@ -916,6 +923,9 @@ The planner's menu, cheapest first (`src/plan.c`; README lists the switches):
   (13.0 GB) held while the update program planned for the 2.6 GB left, under its parameters and optimiser state (2.4 GB) plus
   its own 1.9 GB peak: out of memory; shared, the update takes the step's bytes and the fit runs. The planner's device budget
   counts the shared arena as free.
+  An elementwise kernel's output is stored over an input of the same size, format and layout that the kernel is the last to read, at the
+  element it writes (`find_over`, GPU; the same bits; `NWC_MEM_OVER=0`: not): a gradient through a norm and its activation takes one map, not
+  two. Under a budget, a training step's map of a twelfth of it and more stays row-major for that (`NWC_CL_BIG=1`: channels-last all the same).
 - *Nearly free.* Recompute (a writer runs again before the next use after a gap; its inputs kept or recomputed in turn) where
   the kernels are cheap; windows of 6, 24 or 96 forward kernels recomputed together (`NWC_MEM_WINDOW`: checkpointing, a block's
   stash for its inputs); offload to pinned host memory, on the step's stream, or (`NWC_MEM_OVERLAP=1`) on two copy streams
@@ -927,9 +937,27 @@ The planner's menu, cheapest first (`src/plan.c`; README lists the switches):
 
 The chooser (`NWC_MEM_CHOOSE`, default on) runs the greedy under four mixes in threads - every remedy, recompute alone,
 single buffers (no windows), offload alone - and keeps the one that fits at the least estimated time (roofline kernel time,
-PCIe 12 GB/s), else the smallest arena. Winding 128^3 at a 5 GB budget (RTX PRO 4000, no checkpoint): every remedy with
+PCIe 12 GB/s), else the smallest arena. Where the greedy stalls above its target it takes a recomputation back (`take_back`, `NWC_MEM_BACK=0`:
+not): a buffer made again needs its inputs live or made again too, and three maps of a residual block made again at one kernel, each from
+the one before, held more than the last of them kept would. Winding 128^3 at a 5 GB budget (RTX PRO 4000, no checkpoint): every remedy with
 overlap 332 recomputed (6 windows) + 85 offloaded, +3.9 s estimated; recompute alone 355 (10 windows), +51 ms; offload alone 377
 (5.6 GB host), +936 ms.
+
+A winding U-Net of widths 24, 64, 96, 128, 160, 192 from 512^3 x 24 down, a training step on 1024^3 in bf16 (`NWC_STORE_BF16=40`), as planned (a dry
+run). One map of its top level is 6.4 GB. Before, five of them met in one kernel and no plan went under 33.9 GB: one was in f32 for a mask's sake
+(`few_mark`), one was the gradient's second copy for the weight gradients (`NWC_WG_GSTORE`), one the output beside the input it was made from.
+
+| budget | before: arena | added, estimated | now: arena | added, estimated |
+|---|---|---|---|---|
+| none | 70.1 GB | | 62.9 GB | |
+| 46.9 GB | 40.4 | .15 s, 36 maps recomputed | 45.3 | .06 s, 21 recomputed |
+| 32.2 GB | 33.9 (too much) | 11.8 s, 862 moved to the host | 29.8 | .27 s, 38 recomputed |
+| 27.9 GB | | | 27.5 | 1.2 s, 166 recomputed, 5.5 GB moved |
+| 25.8 GB | | | 24.0 | 5.0 s, 70 recomputed, 27.8 GB moved |
+
+Measured at 512^3 (an eighth of the maps) on an RTX 5080 Laptop, arms in turns, medians: before in 7.0 GB 606 ms; now in 7.0 GB 592 ms, in
+4.3 GB 615 ms (nothing moved; before, no plan without moving 9.5 GB a step), in 3.5 GB 937 ms (3.5 GB moved); the loss after 12 steps 3.2277 and 3.2278. The
+gradient at trained weights on six real crops: the smallest cosine to f32's .99917 before and now.
 
 Overlap (`NWC_MEM_OVERLAP=1`) stays off by default: it wins only where the plan must offload a lot. RTX 5060 Ti 16 GB, ms a
 step (median), budgets the parameters and optimiser state plus a share of the unplanned live peak:
@@ -1501,7 +1529,8 @@ every crop, tensors under .99 holding 1 % of the squared norm at most. It clears
   for 1.1935): the net's one-channel answer stays f32 as `[1][1][d][h][w]`, but the loss brings it to `[d][h][w]`, takes its label off
   and subtracts neighbours, and in that shape it was rounded. Such a field now stays f32 whatever its shape (`few_mark`): at 4 and at
   .1 MB the loss is within .0005 and the cosine .99999, against .99996 between bf16 and f32 products. A dozen steps on noise had shown
-  no difference: check a setting at trained weights on real crops. RTX 5080 Laptop at 512^3: 237 -> 198 ms a step and 5.9 -> 3.2 GB.
+  no difference: check a setting at trained weights on real crops. A mask of one channel expanded to a map's channels is no such field: a norm over
+  the cells that hold scan had its maps in f32 for it, 12 of 4.3 to 12.9 GB at 1024^3 in a wider net, until `few_mark` stopped at the expand. RTX 5080 Laptop at 512^3: 237 -> 198 ms a step and 5.9 -> 3.2 GB.
 - **An idea, not built: a weight as the sum of two e4m3 terms**, the rounded weight and its rounded remainder, each a block-scaled mma pass on the
   same fp8 operand. It would take the 8-bit weights' error away at half of fp8's mma rate, by the rates (1021 against 256 products a clock an SM)
   still about twice bf16's; the activations' own rounding stays. An estimate: staging, memory and the second accumulation are not in it, and

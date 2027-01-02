@@ -295,6 +295,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_CL_GN` | `0`: a group norm's view of a conv's output (32 or more channels) keeps it row-major; default: channels-last through it (inference graphs) |
 | `NWC_CL_STATS` | `0`: statistics summed in a conv's epilogue count as readers of its buffer (row-major then) |
 | `NWC_CL_DOWN=0` | the map a 2^3 conv of stride 2 reads stays row-major in training (default: channels-last, for its weight gradient) |
+| `NWC_CL_BIG=1` | a training step's map of a twelfth of the memory budget or more may lie channels-last too, though the plan then cannot store it over the map it is made from |
 | `NWC_CL_QST` | `0`: a map that an 8- or 4-bit store kernel reads stays row-major; default: channels-last (inference graphs) |
 | `NWC_BRICK` | `0`: maps that gather take their output row by row, not in bricks of 32 x 32 x 64 |
 | `NWC_CL_LOG=N` | says which reader keeps each map of N or more values row-major |
@@ -334,6 +335,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_ACT` | `f32`, `bf16`, `fp8`, `mx4`: conv operand storage |
 | `NWC_ACT_SR=1` | stochastic rounding of gradients in `NWC_ACT` formats, new uniforms each step (`NWC_SR_STEP=0`: the same each step) |
 | `NWC_STORE_BF16_FEW=1` | under `NWC_STORE_BF16`, fields of 1 to 3 channels are stored bf16 too; by default they stay f32, in whatever shape the loss brings them to (a phase or directions, whose neighbours are subtracted) |
+| `NWC_STORE_BF16_ATTN=0` | under `NWC_STORE_BF16`, the queries, keys and values of a bf16 attention stay f32 (default: stored bf16, as its tiles hold them) |
 | `NWC_ACT_FEW=0` | fp8 / mx4 tensors of 1 to 3 channels (a net's input volume) in their format too; by default `NWC_ACT` keeps them bf16, whose two bytes a voxel one channel takes in fp8 anyway |
 | `NWC_ACT_AT=in` | round low-precision operands at each consumer instead of at the producer (default) |
 | `NWC_WG_MX` | `0`: the 3^3 conv weight gradient under `NWC_ACT=mx4` / `fp8` stays bf16 (default: block-scaled mma on sm_120a; `1` everywhere, the reference emulating it) |
@@ -412,7 +414,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_DCV=d0,..,d8` | force a direct-conv variant on every conv (tests; d8 1 direct, 2 Winograd) |
 | `NWC_NORM_BWD` | `0`: a group norm's gradient by autodiff's chain of sums; `1` (default): in closed form, from the same two sums a channel where groups are channels, else the sums by channel (scale, shift) and by group apart; `2`: from two sums a channel for any groups: faster, but the memory planner has fewer buffers to recompute under a tight budget |
 | `NWC_CONV_FLAT` | `0`: flat convs of many input channels (3^2 from 256, on small maps from 128; 1^2 on small maps from 384) run as others do (default: smaller blocks, the next chunk staged while one is multiplied; docs/internals.md) |
-| `NWC_WG_GSTORE` | a direct bf16 weight gradient's output gradient stored once in bf16 where its expression reads two maps or more (default); `1`: only where it is made of stored formats; `0`: never, staged again for every 16 input channels |
+| `NWC_WG_GSTORE` | a direct bf16 weight gradient's output gradient stored once in bf16 where its expression reads two maps or more (default); `1`: only where it is made of stored formats; `0`: never, staged again for every 16 input channels; `2`: also where `NWC_STORE_BF16` has those maps in bf16 already |
 | `NWC_VSTAT_WINO=1` | a channel norm's statistics summed in the conv's epilogue even where that takes the conv from Winograd to the direct kernel (default: there a kernel of their own) |
 | `NWC_WINO` | `0`: no Winograd convs (nor in the tuner); `1`: Winograd for every eligible conv by default |
 | `NWC_SEARCH` | `0` off, `1` on for any step (default: steps of 1 GFLOP or more); `cached`: a cached schedule or schedule 0, no search |
@@ -442,7 +444,7 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_VRAM` | device-memory budget for planning and tiled inference, e.g. `6G` (`0`: none); unset: the GPU's free memory less `NWC_VRAM_RESERVE` |
 | `NWC_VRAM_RESERVE` | GPU memory the automatic budget leaves out of the plan (context, modules, graphs, tuner scratch; default max(512 MB, 4% of the device)) |
 | `NWC_PLAN` | `recompute`, `offload` or `compress`: allow one remedy only |
-| `NWC_PLAN_VERBOSE=1` | report the memory plan |
+| `NWC_PLAN_VERBOSE=1` | report the memory plan (`5`: each mix's, and under a budget the large buffers that are made again or moved, and what is live at the peak) |
 | `NWC_PLAN_IN8=0` | hold an 8-bit input (a scan's cube) in the arena for the whole program, as before 2026-12-31, not until its last reader |
 | `NWC_PLAN_CHECK=1` | (debugging) check the rewritten step: every second version (a recompute's or an upload's) made before a kernel reads it; with `NWC_PLAN_WHO=b` a slot's origin, transfers, writers (and their buffers' versions), readers and the buffers packed into its memory; `NWC_PLAN_WHO=k<i>` kernel i's buffers. `NWC_NANWATCH=b` (with `NWC_NANCHECK=1 NWC_GRAPH=0`): the kernels before which slot b's count of non-finite values changes (`h<b>`: its hash), and which poisoned buffers share its memory |
 | `NWC_MEM_REPORT=1` | what the step's memory holds at its live peak, by role (stashed, working, workspaces, gradients, optimiser results), format and module, before and after the plan |
@@ -453,6 +455,8 @@ Cache dir `<cache>` is `NWC_CACHE`, default `~/.cache/nwc`.
 | `NWC_MEM_OVERLAP=1` | offloads on a copy stream overlapping the kernels (GPU), joined where the copied buffer is next needed |
 | `NWC_MEM_SHARE=0` | each GPU program its own arena, not one shared by the process's programs (a step and its update, evaluation, inference: one stream, one after another) |
 | `NWC_MEM_SPLIT=n` | `nt_mem_split` (the chooser's micro-batches or tiles, from the last plan) returns n; nets: `NET_MICRO=n\|auto` trains the batch in n micro-batches (auto: the chooser's split), gradients accumulated |
+| `NWC_MEM_OVER=0` | no map is stored over the input that its elementwise kernel is the last to read (GPU) |
+| `NWC_MEM_BACK=0` | the planner takes no recomputation back where it stalls above the budget |
 | `NWC_MEM_INPLACE=0` | assignments (the optimiser's new parameters and moments) kept as temporaries and copied over, not written in place |
 | `NWC_MEM_SCATTER_MB` | a GPU scatter's exact-sum scratch over this (default 256) runs in chunks of targets (0: never); `NWC_MEM_SCATTER_PRE=0`: each chunk evaluates the sources itself |
 | `NWC_MEM_PACK` | arena packing orders to try, a bit each (1 biggest first, 2 size x lifetime, 4 by start, 8 longest first; default 15: all, the smallest kept), first and best fit |
