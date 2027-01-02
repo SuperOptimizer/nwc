@@ -390,6 +390,26 @@ static int test_conv_wg1(void)
     return bad;
 }
 NWC_TEST(conv_wg1);
+/* the weight gradient of maps 2, 3, 5 and 6 planes deep, in tiles of 1 or 2 planes (conv_cu.c plan) and of 4 (NWC_WG_TZ), against the reference */
+static int test_conv_wg_shallow(void)
+{
+    if (!have_gpu()) return unsetenv("NWC_DCONV_ANY"), printf("  no GPU\n"), NWC_SKIP;
+    static const int c[][6] = {{2, 16, 16, 3, 12, 14}, {2, 32, 32, 6, 16, 16}, {1, 24, 24, 3, 16, 18}, {2, 64, 32, 5, 9, 16}, {3, 32, 64, 2, 16, 12},
+                               {2, 128, 64, 6, 16, 16}, {1, 48, 96, 3, 8, 8}};
+    int bad = 0;
+    for (int r = 0; r < 2; r++) {
+        if (r) setenv("NWC_WG_TZ", "4", 1);
+        nwc_jit_reset();
+        for (size_t i = 0; i < sizeof c / sizeof *c; i++)
+            bad |= dcase("bf16", 2e-3, c[i][0], c[i][1], c[i][2], c[i][3], c[i][4], c[i][5], 3, 1, 1);
+    }
+    unsetenv("NWC_WG_TZ");
+    nwc_jit_reset();
+    unsetenv("NWC_DCONV_ANY");
+    nwc_set_backend(BK_CPU);
+    return bad;
+}
+NWC_TEST(conv_wg_shallow);
 /* conv, group norm, ReLU and residual blocks trained with every activation e4m3 (mega's fp8 line, NWC_PREC_SET "* 8.8.8") and
    with bf16 output stores on top (NWC_STORE_BF16, as mega ft runs): the gradients near each other. (The epilogue storing both
    a bf16 output and a further e4m3 copy of its map - conv_cu.c fwd_store_q twice, which redeclared cw and took the bf16 store's
