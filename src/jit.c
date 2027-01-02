@@ -60,7 +60,8 @@ __attribute__((constructor)) static void precompile_child(void)
     setenv("CUDA_CACHE_MAXSIZE", "4294967296", 0);
     /* The GPU kernels' machine code: NWC_SASS=own (the default) mcc's own SASS assembler (mcuda's MCUDA_SASS=own), each
        kernel made once (microc PX_FAST=1: none of its tries for faster code, which took 25-250 times as long, nwc's large
-       modules a minute or more); =full own with those tries; a kernel it refuses, or a GPU it has no assembler for,
+       modules a minute or more; PX_TRIES=1 beside it: the large kernels in four other ways too, for training that runs for
+       hours: README.md, NWC_SASS); =full own with those tries; a kernel it refuses, or a GPU it has no assembler for,
        given to the driver's ptxas and logged (mcuda: stderr, and a line in MCUDA_SASS_FALLBACKS, default
        <NWC_CACHE>/sass-fallbacks.log); =ptxas (or =driver) NVIDIA's ptxas in the driver, the reference; =auto the
        fastest of ptxas, own and own superoptimised on the device at a kernel's first launch (microc

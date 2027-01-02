@@ -575,6 +575,26 @@ So 1809 kernels fewer in Muon gain nothing that shows over the spread.
 - `NWC_STORE_BF16=4`, `NWC_GRAPHOPT=1`, `NWC_GRAPH=0` on the net before its norms were rewritten, three rounds on a busy machine: 764, 785, 749 ms as it is; 768,
   734, 839; 776, 842, 775; 881, 876, 797. None wins.
 
+**The whole step with the compiler of the same day** (mcc ad6e733: integer sums in one form, own SASS's new orders), and the net's group norms by
+sums of each channel that the convolutions add up. Three rounds in turns, ms; the time to get going from an empty cache, six compiling processes, twice:
+
+| | fastest | a fifth under | median | card | from an empty cache |
+|---|---|---|---|---|---|
+| mcc 4beda54, nwc and the net before | 713 | 724 | 747 | 748 | 35, 37 s |
+| now | 561 | 600 | 631 | 604 | 25, 23 s |
+| now, with `PX_TRIES=1` | 546 | 577 | 602 | 579 | 47, 59 s |
+
+`PX_TRIES=1` (own SASS: the large kernels in four other ways too) is off unless it is in the environment. Timed kernel by kernel in their place it is worth 3 ms
+a step, less than the rounds above are apart. For training that runs for hours; not for tests, gates or short runs. It is part of the key of
+mcuda's cubin cache, so such a run makes its kernels anew once, beside those made without.
+
+**Its gradient against full f32's**, at trained weights on six real crops of 512^3: in f32 the old and the new step agree to cosine 1.0000000. In bf16 the
+smallest cosine is .99917 where it was .99939; the limit is .999. The cause is the net's new norm alone: a group's mean and spread follow from sums over
+each channel, which a 16-bit map rounds in another way. The new compiler and nwc with the old norm give the old digits, the old ones with the new norm
+.99917. It is one crop, always the same: as it is and with 6 % more and 6 % less contrast .99917 each time, with the old norm .99939, .99935 and .99952; the
+other five stay over .9998 with both, and of all 18 comparisons the new norm is the nearer to f32 in 7. The loss after 12 steps moves by the same cause from
+3.2251 to 3.2277; in full f32 it is 3.2299 with either norm.
+
 Left: 8 x 24 at 256^3, whose input is the 8-bit volume, 15 ms at a floor of 3.8 (staged a value at a time; loading its other operand by rows
 changed nothing), and the stores to bf16, 27 - 31 ms at a floor of 20.
 
