@@ -2022,6 +2022,15 @@ replan:;
             goto replan;
         }
     }
+    /* the estimate that is told (the plan's line, nt_mem_info: what a batch in parts and the joint search weigh): the kernels run again at
+       this GPU's rated speeds. The fixed 700 GB/s + 40 TMAC/s they are picked by were 1.3 to 1.5 x too low on an RTX 5060 Ti (the step
+       times of six nets at half their arenas) and 2 x too high on an RTX PRO 5000. Picking by the rated speeds was no faster: of 24 cases on
+       the 5060 Ti 19 within .6 %, two faster by .8 and 1.3 %, three slower by 1.2, 1.2 and 5.5 % */
+    for (int s = 0; gpu && s < ns; s++)
+        if (v[s].mode == PM_RE) {
+            const double t = nwc_kern_rated(&p->k[c.writer[s]]);
+            if (t > 0) extra += t + 2e-6 - c.kt[c.writer[s]];
+        }
     nwc_plan_last_bd = nwc_plan_last_rsplit = 0;
     for (int s = 0; s < ns; s++) {
         const kern *w = &p->k[c.writer[s]];

@@ -831,7 +831,8 @@ static double mac_rate(int bf, const char *name);
    vast job 730: 325 vs 163 TFLOPS; tcgen05 the same ratio) - it took bf16's rate, its floors 4x too high (mxf4 convs read x0.4-0.7,
    job 1254) */
 static double mac_of(const double rate[3], int bf) { return bf >= 3 ? 2 * rate[2] : rate[bf == 2 ? 2 : bf ? 1 : 0]; }
-static double kern_floor(const kern *k)
+/* (slack: the memory 1.2 x and the clock 1.5 x the driver's, for a floor no run goes under; else the driver's own) */
+static double kern_roof(const kern *k, int slack)
 {
     static double bw, mac, rate[3];
     static int init;
@@ -840,7 +841,7 @@ static double kern_floor(const kern *k)
         struct cudaDeviceProp dp;
         int bus = 0;
         if (!cudaGetDeviceProperties(&dp, 0) && !cudaDeviceGetAttribute(&bus, (enum cudaDeviceAttr)37, 0) && bus && dp.clockRate) {
-            bw = 1.2 * (double)dp.memoryClockRate * 1e3 * 2 * bus / 8, mac = 1.5 * dp.clockRate * 1e3 * dp.multiProcessorCount;
+            bw = (double)dp.memoryClockRate * 1e3 * 2 * bus / 8, mac = dp.clockRate * 1e3 * dp.multiProcessorCount;
             for (int i = 0; i < 3; i++) rate[i] = i == 2 ? 1024 : i ? 256 : 128;
             if (nwc_gpu_arch() >= 1200 && nwc_gpu_arch() < 1300)   /* (sm_120: the measured rates, mac_rate's) */
                 for (int i = 0; i < 3; i++) rate[i] = mac_rate(i, dp.name);
@@ -849,10 +850,12 @@ static double kern_floor(const kern *k)
     if (!bw) return 0;
     const int gbf = gemm_prec() == GP_BF16;
     const int bf = k->kind == K_CONV ? k->rbf : k->kind == K_GEMM ? (k->gmx && nwc_gpu_has(GPU_MXMMA) ? 2 : gbf && !k->dfma) : 0;
-    const double fm = k->rbytes / bw, fc = k->rmacs / (mac * mac_of(rate, bf));
+    const double fm = k->rbytes / (slack ? 1.2 * bw : bw), fc = k->rmacs / ((slack ? 1.5 * mac : mac) * mac_of(rate, bf));
     return fm > fc ? fm : fc;
 }
+static double kern_floor(const kern *k) { return kern_roof(k, 1); }
 double nwc_kern_floor(const kern *k) { return kern_floor(k); }
+double nwc_kern_rated(const kern *k) { return kern_roof(k, 0); }
 static int tknob(const char *name, int dflt)
 {
     const char *e = getenv(name);

@@ -525,6 +525,7 @@ void nwc_plan(jprog *);
 void nwc_plan_xfer(jprog *, int i, void **B, void *stream);   /* the transfers before kernel i */
 void nwc_plan_xfer_on(jprog *, int i, void **B, void *stream, jxstate *);   /* (dp.c: a replica's, its own state) */
 double nwc_kern_floor(const kern *);   /* a kernel's roofline floor on this GPU, seconds (a lower bound; 0: no GPU) */
+double nwc_kern_rated(const kern *);   /* the same at the driver's own clocks: what a kernel run again is told to cost (plan.c) */
 int nwc_plan_jointime(void);   /* NWC_JOIN_TIME: each overlapped transfer's join timed (uncaptured) */
 void *nwc_plan_xhost(jprog *);   /* the host room its transfers use now (the shared one fetched, grown if need be) */
 void nwc_gfreed(const void *p, size_t n);   /* called before memory a captured graph may hold is freed (jit.c) */

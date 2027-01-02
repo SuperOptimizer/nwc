@@ -873,7 +873,8 @@ range; integer buffers never share, so tuning runs on the arena's layout stay sa
 device-memory budget for a step (arena + parameters): a step whose live peak is over it gets buffers recomputed (the kernel that
 wrote one runs again just before its first use after a gap, its inputs kept or recomputed in turn: activation checkpointing) or
 sent to pinned host memory and back (copies in the step's stream, captured in its CUDA graph), picked greedily by bytes saved at
-the peak per estimated second (roofline kernel time vs PCIe). Gradients equal the unplanned step's (`nwc test plan_budget`).
+the peak per estimated second (roofline kernel time at fixed rates vs PCIe; the cost the plan reports takes the kernels run again at this
+GPU's rated speeds instead: .9 to 1.25 of the real cost on an RTX 5060 Ti, six nets at half their arenas). Gradients equal the unplanned step's (`nwc test plan_budget`).
 With no budget set (`NWC_VRAM` unset, `nt_set_vram(-1)`) the GPU's budget is what `cudaMemGetInfo` reports free when the step
 is lowered, plus the parameters already on the device, less `NWC_VRAM_RESERVE` (default max(512 MB, 4% of the device): the
 context's growth, modules, the step's graph, reads kept on the device, the tuner's per-kernel scratch); `NWC_VRAM=0` or
