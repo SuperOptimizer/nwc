@@ -714,43 +714,69 @@ int nwc_fuzz_here(uint64_t seed, int n, int k, int grad, int cnet)
     return bad;
 }
 
-/* the same programs on the GPU three times: no map stored over an input (NWC_MEM_OVER=0), maps of any size stored over one where the planner may, and
-   that in six tenths of the memory (recomputation, offloads, and taken back). The same bytes, a NaN's aside. how: how many maps were overlaid in all */
+/* random programs on the GPU under plans that have to give the same bytes (a NaN's aside), at all memory or at six tenths of it, with one way of saving
+   memory there (NWC_PLAN). how: how many maps were overlaid, or how many recomputed, in all. Returns how many comparisons failed */
 extern int nwc_plan_last_over;
-int nwc_fuzz_over(uint64_t seed, int n, int k, int grad, int cnet, int *how)
+typedef struct { int over, less; const char *plan; } fz_arm;
+static int64_t arm_run(const fz_prog *p, const fz_arm *a, int64_t less, float *o)
+{
+    if (a->over) unsetenv("NWC_MEM_OVER");
+    else setenv("NWC_MEM_OVER", "0", 1);
+    if (a->plan) setenv("NWC_PLAN", a->plan, 1);
+    else unsetenv("NWC_PLAN");
+    nt_set_vram(a->less ? less : -1), nwc_jit_reset();
+    const int64_t m = run_prog(p, o, FZ_OUTCAP - 2);
+    nt_set_vram(-1), unsetenv("NWC_PLAN"), unsetenv("NWC_MEM_OVER");
+    return m;
+}
+/* arms in pairs: the second of each against the first. recompute: how counts recomputed buffers, else overlaid maps */
+static int arm_pairs(uint64_t seed, int n, int k, int grad, int cnet, const fz_arm *arm, int narm, int recompute, int *how)
 {
     int bad = 0;
-    float *o[3];
-    for (int a = 0; a < 3; a++) o[a] = fz_calloc(FZ_OUTCAP, sizeof **o);
+    float *o[2] = {fz_calloc(FZ_OUTCAP, sizeof **o), fz_calloc(FZ_OUTCAP, sizeof **o)};
     setenv("NWC_MEM_OVER_MIN", "1", 1);
+    /* (under NWC_ACT=fp8 / mx4 a budget not met otherwise is met by bf16 copies of f32 buffers, which change the values and say so: not here) */
+    char *cmp = getenv("NWC_MEM_COMPRESS") ? strdup(getenv("NWC_MEM_COMPRESS")) : nullptr;
+    setenv("NWC_MEM_COMPRESS", "0", 1);
     for (int i = 0; i < n; i++) {
         fz_prog p;
         gen(&p, seed + (uint64_t)i, k, grad, cnet);
-        int64_t m[3];
-        for (int a = 0; a < 3; a++) {
-            if (!a) setenv("NWC_MEM_OVER", "0", 1);
-            else unsetenv("NWC_MEM_OVER");
-            nwc_jit_reset();
-            m[a] = run_prog(&p, o[a], FZ_OUTCAP - 2);
-            if (a) *how += nwc_plan_last_over;
-            if (a == 1) {
-                const nt_mem_info q = nt_mem_last();
-                nt_set_vram((size_t)(q.params + q.arena * 6 / 10 + 1));
+        int64_t less = 0;
+        for (int a = 0; a + 1 < narm; a += 2) {
+            int64_t m[2];
+            for (int q = 0; q < 2; q++) {
+                m[q] = arm_run(&p, &arm[a + q], less, o[q]);
+                const nt_mem_info t = nt_mem_last();
+                if (!less) less = t.params + t.arena * 6 / 10 + 1;   /* (the first arm has all memory) */
+                if (q) *how += recompute ? t.recompute : nwc_plan_last_over;
             }
+            int64_t nd = m[0] != m[1], f = 0;
+            for (int64_t j = 0; j < m[0] && m[0] == m[1]; j++)
+                if (memcmp(&o[1][j], &o[0][j], 4) && !(isnan(o[1][j]) && isnan(o[0][j])) && !nd++) f = j;
+            if (!nd) continue;
+            printf("  seed %llu, %s, %s: %lld of %lld outputs differ, output %lld is %.9g, %.9g without\n", (unsigned long long)seed + (unsigned)i, recompute ? "recomputation" : "maps overlaid",
+                   !arm[a + 1].less ? "all memory" : arm[a + 1].plan ? arm[a + 1].plan : "less memory", (long long)nd, (long long)m[0], (long long)f, (double)o[1][f], (double)o[0][f]);
+            bad++;
         }
-        nt_set_vram((size_t)-1);
-        for (int a = 1; a < 3; a++)
-            for (int64_t j = 0; j < m[0]; j++)
-                if (m[a] != m[0] || (memcmp(&o[a][j], &o[0][j], 4) && !(isnan(o[a][j]) && isnan(o[0][j])))) {
-                    printf("  seed %llu, %s: output %lld is %.9g, %.9g without maps stored over their inputs\n", (unsigned long long)seed + (unsigned)i,
-                           a == 2 ? "in less memory" : "no budget", (long long)j, (double)o[a][j], (double)o[0][j]);
-                    bad++;
-                    break;
-                }
     }
-    unsetenv("NWC_MEM_OVER_MIN"), nwc_jit_reset();
-    for (int a = 0; a < 3; a++) free(o[a]);
+    unsetenv("NWC_MEM_OVER_MIN");
+    if (cmp) setenv("NWC_MEM_COMPRESS", cmp, 1), free(cmp);
+    else unsetenv("NWC_MEM_COMPRESS");
+    nwc_jit_reset();
+    free(o[0]), free(o[1]);
     return bad;
+}
+/* maps of any size stored over their inputs where the planner may, against none: with all memory, and in less with either way of saving, the same in both */
+int nwc_fuzz_over(uint64_t seed, int n, int k, int grad, int cnet, int *how)
+{
+    static const fz_arm arm[] = {{0, 0, nullptr}, {1, 0, nullptr}, {0, 1, "recompute"}, {1, 1, "recompute"}, {0, 1, "offload"}, {1, 1, "offload"}};
+    return arm_pairs(seed, n, k, grad, cnet, arm, 6, 0, how);
+}
+/* recomputation in less memory against all memory, no map stored over an input in either */
+int nwc_fuzz_recompute(uint64_t seed, int n, int k, int grad, int cnet, int *how)
+{
+    static const fz_arm arm[] = {{0, 0, nullptr}, {0, 1, "recompute"}};
+    return arm_pairs(seed, n, k, grad, cnet, arm, 2, 1, how);
 }
 
 int nwc_fuzz_main(int argc, char **argv)
