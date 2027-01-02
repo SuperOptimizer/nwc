@@ -550,20 +550,22 @@ static int test_wg_gexpr(void)
     char *gm0 = gm ? strdup(gm) : nullptr;
     setenv("NWC_GEMM", "bf16", 1);
     enum { C = 32, S = 64 };
-    const int64_t xs[5] = {1, C, S, S, S}, ws[5] = {C, C, 3, 3, 3}, nx = (int64_t)C * S * S * S, nw = C * C * 27;
+    const int64_t ws[5] = {C, C, 3, 3, 3}, nx = (int64_t)C * S * S * S, nw = C * C * 27;
     float *x = malloc(sizeof *x * nx), *w = malloc(sizeof *w * nw), *g[2][2];
     for (int64_t i = 0; i < nx; i++) x[i] = (float)((i * 37 % 1023) - 511) / 512;
     for (int64_t i = 0; i < nw; i++) w[i] = (float)((i * 13 % 127) - 63) / 512;
     const char *pr = getenv("NWC_PREC"), *gs = getenv("NWC_WG_GSTORE");
     char *pr0 = pr ? strdup(pr) : nullptr, *gs0 = gs ? strdup(gs) : nullptr;
     int bad = 0;
-    for (int prec = 0; prec < 2; prec++) {
+    for (int run = 0; run < 4; run++) {   /* (the last two: 8 input channels in the first conv) */
+        const int prec = run & 1, few = run > 1;
+        const int64_t ci = few ? 8 : C, xs[5] = {1, ci, S, S, S}, wf[5] = {C, ci, 3, 3, 3}, n0[2] = {C * ci * 27, nw};
         setenv("NWC_PREC", prec ? "auto" : "off", 1);
         for (int pass = 0; pass < 2; pass++) {
             if (pass) unsetenv("NWC_WG_GSTORE");
             else setenv("NWC_WG_GSTORE", "1", 1);
             for (int k = 0; k < 2; k++) g[pass][k] = malloc(sizeof(float) * (size_t)nw);
-            nt W = nt_param("w", 5, ws), V = nt_param("v", 5, ws);
+            nt W = nt_param("w", 5, wf), V = nt_param("v", 5, ws);
             nt_param_set(W, w), nt_param_set(V, w);
             nwc_wg_gexpr_n = 0;
             nt_step_begin();
@@ -574,12 +576,12 @@ static int test_wg_gexpr(void)
             for (int k = 0; k < 2; k++) nt_out(gr[k], g[pass][k]);
             nt_step_end();
             nt_free_all();
-            if (!!nwc_wg_gexpr_n != pass) printf("  prec %d, pass %d: the rule %s FAIL\n", prec, pass, pass ? "did not fire" : "fired"), bad = 1;
+            if (pass ? nwc_wg_gexpr_n < 2 : nwc_wg_gexpr_n) printf("  prec %d, %d channels, pass %d: the rule fired %d times FAIL\n", prec, (int)ci, pass, nwc_wg_gexpr_n), bad = 1;   /* (each conv; more where the graph is built again, NWC_GRAPHOPT) */
         }
         for (int k = 0; k < 2; k++) {
             double m = 0, d = 0;
-            for (int64_t i = 0; i < nw; i++) m = fmax(m, fabs((double)g[0][k][i])), d = fmax(d, fabs((double)g[1][k][i] - g[0][k][i]));
-            printf("  %s, %s: max |g| %.3g, off the staged one %.3g of it\n", prec ? "sites" : "no sites", k ? "second conv" : "first conv", m, d / (m + 1e-30));
+            for (int64_t i = 0; i < n0[k]; i++) m = fmax(m, fabs((double)g[0][k][i])), d = fmax(d, fabs((double)g[1][k][i] - g[0][k][i]));
+            printf("  %d channels, %s, %s: max |g| %.3g, off the staged one %.3g of it\n", (int)ci, prec ? "sites" : "no sites", k ? "second conv" : "first conv", m, d / (m + 1e-30));
             bad |= !(m > 0) || !(d <= 1e-6 * m);
             free(g[0][k]), free(g[1][k]);
         }

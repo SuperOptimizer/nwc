@@ -750,20 +750,28 @@ int nwc_stage_reads(const nt_node *x)
    mma applies anyway, it is read 8 channels a load. The cube net's 32 -> 32 at 96^3 n2 on an RTX
    3090: 4.8 -> 2.5 ms, the store .76. NWC_WG_GSTORE=1: only where g is made of stored formats, 0: never. Nor (unless it is 2) where
    NWC_STORE_BF16 stores the maps of g's size in bf16 already: they are read 8 channels a load as they are, and the copy is a map more at the
-   step's peak (wind96's step at 384^3 on an RTX 5080, medians: 293 ms without, 285 with, 264 and 269 on the card's own clock; 6.4 GB at 1024^3) */
+   step's peak (wind96's step at 384^3 on an RTX 5080, medians: 293 ms without, 285 with, 264 and 269 on the card's own clock; 6.4 GB at 1024^3). With 8 to 16
+   input channels one block reads all of x, and g is staged once, but f32 maps are then read a value a load, the norm's and the activation's backward
+   worked out for the 32 rows of the block whatever the output channels: stored too, unless every map g is made of has a stored format already (a loss
+   of up to 1 % of a step), and under NWC_STORE_BF16 above 16 output channels (8 x 24 at 256^3 on an RTX 5090: 7.4 -> 1.7 ms, the store beside it; 12 x
+   12 loses there: a 2D ink net's step 113 -> 116 ms) */
 int nwc_wg_gexpr_n;   /* (how often: tests) */
 int nwc_wg_gexpr(const nt_node *t)
 {
     const char *e = getenv("NWC_WG_GSTORE");
     if ((e && (!strcmp(e, "0") || !strcmp(e, "1"))) || t->op != OP_CONV_BWD_WEIGHT || nwc_backend() != BK_GPU || nwc_gemm_eps() < 0x1p-8 || t->a[5] == NWC_W_F32 || t->a[6]) return 0;
     const nt_node *x = t->in[0], *g = t->in[1];
-    const char *sb = e ? nullptr : getenv("NWC_STORE_BF16");
+    if (x->rank != 5) return 0;
+    const int few = x->shape[1] <= 16;
+    const char *sb = e || (few && g->shape[1] > 16) ? nullptr : getenv("NWC_STORE_BF16");
     if (sb && atof(sb) > 0 && (double)nwc_numel(g) * 4 >= atof(sb) * 1e6) return 0;
-    if (x->rank != 5 || x->shape[1] <= 16 || t->cv[10] != 3 || t->cv[9] != 1 || t->shape[2] * t->shape[3] * t->shape[4] < 9 || nwc_numel(g) < 1 << 23) return 0;
+    if (x->shape[1] < 8 || t->cv[10] != 3 || t->cv[9] != 1 || t->shape[2] * t->shape[3] * t->shape[4] < 9 || nwc_numel(g) < 1 << 23) return 0;
     for (int i = 0; i < 3; i++)
         if (t->cv[i] != 1 || t->cv[6 + i] != 1 || t->shape[2 + i] > 3) return 0;
     if (!((g->op >= OP_NEG && g->op <= OP_WHERE) || (g->op >= OP_RESHAPE && g->op <= OP_FLIP))) return 0;   /* (a kernel's own output) */
     if (nwc_stage_reads(g) < 2) return 0;
+    int seen = 0, budget = 4096;
+    if (few && fed_walk(g, nwc_numel(g), 1, &seen, &budget)) return 0;   /* (every map it reads has a stored format) */
     nwc_wg_gexpr_n++;
     return 1;
 }

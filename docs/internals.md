@@ -196,7 +196,7 @@ statistics are a kernel of their own there (`NWC_VSTAT_WINO=1`: in the epilogue 
 A direct weight gradient stages its g once for every block of 16 input channels. Where g is an expression of two maps or more (a
 norm's and an activation's backward over the next conv's data gradient) that is every map read again, a value a load, so above 16 input
 channels and 2^23 values it is stored once in bf16, the rounding its mma applies anyway, and read 8 channels a load (graph.c
-`nwc_wg_gexpr`; `NWC_WG_GSTORE=1`: only where g is made of stored formats, 0: never). The cube net's 32 x 32 at 96^3, batch 2, on an RTX
+`nwc_wg_gexpr`; with 8 to 16 channels too, unless every map it reads has a stored format already, and under `NWC_STORE_BF16` above 16 output channels; `NWC_WG_GSTORE=1`: only where g is made of stored formats, 0: never). The cube net's 32 x 32 at 96^3, batch 2, on an RTX
 3090: 4.8 -> 2.5 ms, the store .76; all its weight gradients 34.6 -> 28.6 ms with 2.0 ms of stores more, the step .131 -> .127 s. The RTX
 5080 Laptop gains nothing to tell (.148 -> .147), nor does the critic on either. Under `NWC_STORE_BF16` maps of that size are bf16 as they are
 and read 8 a load, and the copy is left out: a winding U-Net's step at 384^3 on the RTX 5080 Laptop takes as long without (medians 293 against 285 ms, on
