@@ -750,6 +750,8 @@ static int test_plan_cmp_exact(void)
     if (env_backend() == BK_REF) return NWC_SKIP;
     float *g0 = malloc((size_t)CXD * CXN * 4), *g1 = malloc((size_t)CXD * CXN * 4), l0, l1;
     nt_mem_info m0, m1;
+    /* (no map over the one it is made from: these logits' step then peaks at the kernel reading them, where no copy helps and none is made) */
+    setenv("NWC_MEM_OVER", "0", 1);
     cmpx_run(0, g0, &l0, &m0);
     int bad = 0, hit = 0, ncmp[2] = {0, 0};
     for (int f8 = 0; f8 < 2; f8++)   /* (bf16 copies, then NWC_MEM_COMPRESS=fp8's e4m3 ones) */
@@ -763,7 +765,7 @@ static int test_plan_cmp_exact(void)
                pct, m1.compress, nwc_plan_last_cmpexact, (double)l1, (double)l0, e);
         bad |= !(e < (f8 ? 1.5e-1 : 3e-2)), hit += nwc_plan_last_cmpexact, ncmp[f8] += m1.compress;
     }
-    unsetenv("NWC_PLAN"), unsetenv("NWC_MEM_COMPRESS");
+    unsetenv("NWC_PLAN"), unsetenv("NWC_MEM_COMPRESS"), unsetenv("NWC_MEM_OVER");
     nwc_jit_reset();
     free(g0), free(g1);
     if (!hit) printf("  no compressed buffer kept for its bits FAIL\n");
@@ -811,3 +813,69 @@ static int test_plan_in8(void)
     return !ok;
 }
 NWC_TEST_F(plan_in8, NWC_T_QUICK);
+
+/* maps stored over an input (plan.c find_over): a residual net's step, its maps in f32 and in bf16, with and without a budget: the bits
+   of the step that stores none so, in less memory. And under a budget that recomputing alone does not meet, the arena with a remedy taken
+   back where the plan stalls (NWC_MEM_BACK) against without: the same bits, no more memory */
+static float over_step(const nt *w, float *const *g, const float *x)
+{
+    enum { c = 24, s = 48 };
+    const int p1[3] = {1, 1, 1};
+    float l;
+    nt_step_begin();
+    nt h = nt_conv(nt_input(NT_F32, 5, (int64_t[]){1, 1, s, s, s}, x), w[0], nullptr, p1, nullptr, 1);
+    for (int i = 1; i < 5; i++) {
+        nt a = nt_reshape(h, 3, (int64_t[]){1, c, s * s * s}), m = nt_mean(a, 4u, 1), v = nt_mean(nt_square(nt_sub(a, m)), 4u, 1);
+        h = nt_add(h, nt_conv(nt_reshape(nt_silu(nt_mul(nt_sub(a, m), nt_rsqrt(nt_adds(v, 1e-5)))), 5, (int64_t[]){1, c, s, s, s}), w[i], nullptr, p1, nullptr, 1));
+    }
+    nt L = nt_mean_all(nt_square(nt_adds(h, -.5))), q[5];
+    nt_grad(L, 5, w, q);
+    nt_out(L, &l);
+    for (int i = 0; i < 5; i++) nt_out(q[i], g[i]);
+    nt_step_end();
+    return l;
+}
+extern int nwc_plan_last_over;
+static int test_plan_over(void)
+{
+    enum { c = 24, s = 48 };
+    if (env_backend() != BK_GPU) return printf("  on the GPU only\n"), NWC_SKIP;
+    nt w[5];
+    float *x = malloc(sizeof *x * s * s * s), *g[2][5];
+    int bad = 0;
+    for (int i = 0; i < s * s * s; i++) x[i] = (float)sin(i * .37) + .3f * (float)cos(i * .011);
+    for (int i = 0; i < 5; i++) {
+        char nm[16];
+        snprintf(nm, 16, "ov%d", i), w[i] = nt_param(nm, 5, (int64_t[]){c, i ? c : 1, 3, 3, 3}), nt_init_he(w[i], 27 * (i ? c : 1), 50 + i);
+        for (int k = 0; k < 2; k++) g[k][i] = malloc(sizeof(float) * 27 * c * c);
+    }
+    setenv("NWC_GEMM", "bf16", 1), setenv("NWC_WG_GSTORE", "0", 1);
+    for (int b16 = 0; b16 < 2; b16++) {
+        if (b16) setenv("NWC_STORE_BF16", ".1", 1);
+        int64_t room = 0;
+        for (int budget = 0; budget < 3; budget++) {
+            float l[2];
+            nt_mem_info m[2];
+            int n[2];
+            nt_set_vram(room);
+            for (int k = 0; k < 2; k++) {
+                setenv("NWC_MEM_OVER", k || budget == 2 ? "1" : "0", 1), setenv("NWC_MEM_BACK", k || budget < 2 ? "1" : "0", 1), nwc_jit_reset();
+                if (budget == 2) setenv("NWC_PLAN", "recompute", 1);
+                for (int rep = 0; rep < 2; rep++) l[k] = over_step(w, g[k], x);
+                m[k] = nt_mem_last(), n[k] = nwc_plan_last_over;
+            }
+            int same = !memcmp(&l[0], &l[1], sizeof *l);
+            for (int i = 0; i < 5; i++) same &= !memcmp(g[0][i], g[1][i], sizeof(float) * 27 * (size_t)(c * (i ? c : 1)));
+            printf("  %s, %s: %d maps over an input; live peak %.2f -> %.2f MB, arena %.2f -> %.2f MB, %d / %d recomputed, %d / %d offloaded; the same bits: %s\n", b16 ? "bf16" : "f32",
+                   budget == 2 ? "a smaller one, remedies taken back" : budget ? "a budget" : "no budget", n[1], m[0].live * 1e-6, m[1].live * 1e-6, m[0].arena * 1e-6, m[1].arena * 1e-6, m[0].recompute, m[1].recompute, m[0].offload,
+                   m[1].offload, same ? "yes" : "NO");
+            bad |= !same || (budget < 2 && n[0]) || !n[1] || m[1].live > m[0].live || (budget && m[1].arena > m[0].arena * (budget == 2 ? 1 : 1.05));
+            room = (int64_t)((budget ? .3 : .6) * (double)m[0].live) + m[0].params;
+            unsetenv("NWC_PLAN"), unsetenv("NWC_MEM_BACK");
+        }
+    }
+    unsetenv("NWC_GEMM"), unsetenv("NWC_WG_GSTORE"), unsetenv("NWC_STORE_BF16"), unsetenv("NWC_MEM_OVER"), nt_set_vram(-1);
+    for (int i = 0; i < 5; i++) free(g[0][i]), free(g[1][i]);
+    return free(x), bad;
+}
+NWC_TEST_F(plan_over, NWC_T_QUICK | NWC_T_PLAIN);

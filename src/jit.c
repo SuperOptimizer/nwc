@@ -33,6 +33,7 @@ int nwc_c_gemm_ks(const kern *k);
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "nwc_asked.h"
 extern char **environ;
 const char *mcuda_backend(void);
 nwc_jt_t nwc_jt;
@@ -443,8 +444,21 @@ int nwc_backend(void)
 void nwc_set_backend(int b) { backend = b; }
 nwc_jit_stats nwc_jit_get_stats(void) { return stats; }
 
+thread_local size_t nwc_asked;   /* (the bytes last asked of the driver in this thread: jit.h's NWC_ASKED) */
+/* a refused allocation: what it was for, how much, and what there is */
+[[noreturn]] void nwc_refused(const char *what)
+{
+    const double n = (double)nwc_asked * 1e-9;
+    size_t fr = 0, tot = 0;
+    char held[400];
+    (void)cudaGetLastError();
+    cudaMemGetInfo(&fr, &tot);
+    nwc_dev_held(held, sizeof held);
+    nwc_fail("%s: %.3f GB refused (the card: %.2f GB free of %.2f; the host: %.1f GB available); %s", what, n, (double)fr * 1e-9, (double)tot * 1e-9, (double)nwc_host_avail() * 1e-9, held);
+}
 static void ck(cudaError_t e, const char *what)
 {
+    if (e == cudaErrorMemoryAllocation) nwc_refused(what);
     if (e) nwc_fail("%s: CUDA error %d (%s)", what, (int)e, cudaGetErrorString(e));
 }
 /* ---- the step word (stochastic rounding keyed by the step: graph.c nwc_sr_step, mxq.inc nwc_srs): a device's 8 bytes, its
@@ -2108,10 +2122,62 @@ static int share_on(void)
 int64_t nwc_shared_arena_bytes(void) { return share_on() ? (int64_t)sharena.bytes : 0; }
 int nwc_arena_share(void) { return share_on(); }
 static void arena_alloc_own(jprog *p);
+/* ---- what the card holds beside a step's arena ----
+   NWC_MEM_REPORT or NWC_PLAN_VERBOSE: after a program's fourth run, the card's use by what nwc asked for, and the rest by when it came: what was
+   there before the first arena (the context; other processes), and what the driver took at the first run (the kernels' code, their threads'
+   local memory) and at the capture of the step's graph. A plan's budget has to leave that room (NWC_VRAM_RESERVE) */
+static double acc_base = -1, acc_run[5];   /* (used before the first arena; beside nwc's own after run 1..4) */
+static double card_rest(double *used, double *tot)   /* the card's use less what nwc asked for */
+{
+    size_t fr = 0, t = 0;
+    if (cudaMemGetInfo(&fr, &t) || !t) return -1;
+    double own = (double)sharena.bytes + (double)dev_reads;
+    for (nt_node *q = nwc_persist_head(); q; q = q->pnext)
+        if (q->dbuf) own += (double)nwc_param_bytes(q);
+    for (size_t i = 0; i < tabcap; i++) {
+        const jprog *p = tab ? tab[i] : nullptr;
+        if (!p || p->backend != BK_GPU) continue;
+        if (p->arena && !p->ashared) own += (double)p->arena_bytes;
+        if (p->kbuf) own += (double)p->kbytes;
+        for (int r = 0; p->oside && r < p->nroot; r++)
+            if (p->oside[r]) own += (double)p->slot[p->root[r].slot].numel * esize(p->slot[p->root[r].slot].dt);
+        for (int s = 0; p->iside && s < p->nslot; s++)
+            if (p->iside[s]) own += (double)p->slot[s].numel * esize(p->slot[s].dt);
+    }
+    *used = (double)(t - fr), *tot = (double)t;
+    return *used - own;
+}
+static int acc_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = nwc_mem_report() || (getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0"));
+    return on;
+}
+static void dev_account(const jprog *p)   /* (after each of a program's first four runs) */
+{
+    if (!acc_on() || p->gruns < 1 || p->gruns > 4) return;
+    double used = 0, tot = 0, in = 0, out = 0, par = 0;
+    acc_run[p->gruns] = card_rest(&used, &tot);
+    if (p->gruns < 4) return;
+    for (int s = 0; p->iside && s < p->nslot; s++) in += p->iside[s] ? (double)p->slot[s].numel * esize(p->slot[s].dt) : 0;
+    for (int r = 0; p->oside && r < p->nroot; r++) out += p->oside[r] ? (double)p->slot[p->root[r].slot].numel * esize(p->slot[p->root[r].slot].dt) : 0;
+    for (nt_node *q = nwc_persist_head(); q; q = q->pnext) par += q->dbuf ? (double)nwc_param_bytes(q) : 0;
+    char held[400];
+    nwc_dev_held(held, sizeof held);
+    fprintf(stderr, "nwc mem: the card: %.2f GB in use of %.2f: this step's arena %.2f, parameters and optimiser state %.2f, second copies of its inputs %.2f and outputs %.2f, its constants %.2f; "
+                    "not asked for by nwc %.2f: %.2f before the first arena, then %.2f after the first run (kernels' code, threads' local memory), %.2f after the second, %.2f after the fourth\n",
+            used * 1e-9, tot * 1e-9, (double)p->arena_bytes * 1e-9, par * 1e-9, in * 1e-9, out * 1e-9, p->kbuf ? (double)p->kbytes * 1e-9 : 0, acc_run[4] * 1e-9, acc_base * 1e-9, acc_run[1] * 1e-9,
+            acc_run[2] * 1e-9, acc_run[4] * 1e-9);
+    fprintf(stderr, "nwc mem: in all: %s\n", held);
+}
 static double calib_mhz, calib_gbs;   /* (dev_measure's: 0 until measured or read) */
 static void dev_measure(double *mhz, double *gbs);
 static void arena_alloc(jprog *p)
 {
+    if (acc_base < 0 && acc_on()) {
+        double u, t;
+        acc_base = card_rest(&u, &t);
+    }
     if (!calib_mhz) {   /* (the device's calibration, if not cached yet, before the first arena takes the memory it copies in) */
         double a, b;
         dev_measure(&a, &b);
@@ -3582,6 +3648,9 @@ static void enqueue_kernels(jprog *p, void **B)
                 const int s = j < m ? sl[j] : p->k[i].sts[j - m];
                 if (seen[s] || p->slot[s].kind != SB_TEMP) continue;
                 seen[s] = 1;
+                int over = 0;   /* (an output stored over an input that this kernel is the last to read: plan.c find_over) */
+                for (int u = 0; u < m && s == p->k[i].out && !over; u++) over = sl[u] != s && p->slot[sl[u]].numel && B[sl[u]] == B[s];
+                if (over) continue;
                 if (getenv("NWC_NANWATCH")) {
                     const char *ws = getenv("NWC_NANWATCH");
                     const int w = atoi(ws + (*ws == 'h'));
@@ -3904,6 +3973,7 @@ static void run_gpu(jprog *p, void **B, nt_node *const *roots, nt_node *const *t
     }
 done:
     p->gruns++;
+    dev_account(p);
     htp(4);
     if (async) {   /* (an async first run: its enqueue - the kernels loaded at their first launches - counted) */
         if (jfirst) nwc_jt.first += nwc_wall() - jf0;
@@ -4848,7 +4918,7 @@ static void inputs_prefetch(jprog *p, const nlist *L)   /* (L: the graph's leave
         const void *src = t->raw;
         if (!host_pinned(t->raw, bytes)) {   /* (through a page-locked stage: the driver's copy from pageable memory waits for the device) */
             if (!p->istage[s]) {
-                if (cudaMallocHost(&p->istage[s], bytes)) nwc_fail("input stage alloc");
+                if (cudaMallocHost(&p->istage[s], bytes)) nwc_refused("the host copy of an input");
                 nwc_hstage[0] += bytes;
             }
             memcpy(p->istage[s], t->raw, bytes), src = p->istage[s];
@@ -4920,7 +4990,7 @@ static void exec(jprog *p, int nr, nt_node *const *roots, const int *kinds, nt_n
             const jslot *q = &p->slot[r->slot];
             if (r->kind == 0 && !p->ostage[i]) {
                 const size_t bytes = (size_t)q->numel * esize(q->dt);
-                if (cudaMallocHost(&p->ostage[i], bytes ? bytes : 4)) nwc_fail("output buffer alloc");
+                if (cudaMallocHost(&p->ostage[i], bytes ? bytes : 4)) nwc_refused("the host copy of an output");
                 nwc_hstage[1] += bytes ? bytes : 4;
             } else if (r->kind == 1) {
                 void *d = dev_copy(targets[i]);

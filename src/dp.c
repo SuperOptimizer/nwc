@@ -21,11 +21,13 @@
 #include <cuda_runtime.h>
 #include <mcuda.h>
 #include "jit.h"
+#include "nwc_asked.h"
 
 enum { MAXREP = 8 };
 
 static void ck(cudaError_t e, const char *what)
 {
+    if (e == cudaErrorMemoryAllocation) nwc_refused(what);
     if (e) nwc_fail("data parallel: %s: CUDA error %d (%s)", what, (int)e, cudaGetErrorString(e));
 }
 static size_t esize(nt_dtype dt) { return dt == NT_U8 ? 1 : (int)dt == ST_BF16 ? 2 : 4; }

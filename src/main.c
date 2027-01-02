@@ -34,24 +34,10 @@ int nwc_test_room(int64_t host, int64_t card)
     size_t fr = 0, tot = 0;
     if (!emu && cudaMemGetInfo(&fr, &tot) == cudaSuccess && (int64_t)fr < card + over)
         return printf("  not run: needs %.1f GB free on the card, %.1f of %.1f are\n", (double)(card + over) * 1e-9, (double)fr * 1e-9, (double)tot * 1e-9), 0;
-    void *k = dlopen("kernel32.dll", RTLD_NOW);
+    void *k = dlopen("kernel32.dll", RTLD_NOW);   /* (Windows) */
+    if (k) dlclose(k);
     const int64_t need = host + over + (k || emu ? card : 0);
-    int ok = 1;
-    if (k) {
-        typedef long (*fn)(...);
-        const fn get = (fn)dlsym(k, "VirtualAlloc"), put = (fn)dlsym(k, "VirtualFree");
-        const long p = get && put ? get(0L, (long)need, 0x3000L /* reserve, commit */, 4L /* read, write */) : 1;
-        ok = p != 0;
-        if (p > 1) put(p, 0L, 0x8000L);
-        dlclose(k);
-    } else {
-        FILE *f = fopen("/proc/meminfo", "r");
-        char ln[256];
-        long long kb;
-        while (f && fgets(ln, sizeof ln, f))
-            if (sscanf(ln, "MemAvailable: %lld kB", &kb) == 1) ok = kb * 1024 >= need;
-        if (f) fclose(f);
-    }
+    const int ok = nwc_host_room((size_t)need);   /* (the promise, or MemAvailable: plan.c) */
     if (!ok) printf("  not run: needs %.1f GB of memory%s, more than this process can have\n", (double)need * 1e-9, k || emu ? " (the card's counted in)" : "");
     return ok;
 }

@@ -14,6 +14,7 @@
 #include <string.h>
 #include <cuda_runtime.h>
 #include <pthread.h>
+#include <dlfcn.h>
 #include <sys/mman.h>
 #include "jit.h"
 
@@ -139,6 +140,8 @@ typedef struct {
     double bw_pcie;
     double *kcum;         /* kcum[i]: the estimated seconds of kernels 0 .. i-1 */
     char *nocmp;          /* not to be compressed: its bits needed (a replan's) */
+    int *over, *overby;   /* over[b] = a + 1: b's writer may store it over a, which it is the last to read; overby[a] = b + 1 */
+    int *ovl, novl;       /* those b, by their writers' order */
 } pctx;
 static const int pl_wscale[3] = {6, 24, 96};
 /* kernel k writes slot s: its output, extra outputs, statistics, partials, or (an hfused kernel: lower.c hfuse) a member's
@@ -153,12 +156,12 @@ static int kwrote(const jprog *p, const kern *k, int s)
     if (k->hm > 1 && p->slot[s].wr) return 1;
     return 0;
 }
-static int win_members(const pctx *c, const sv *v, int a, int W, double tpk, int *out)
+static int win_members(const pctx *c, const sv *v, const char *ban, int a, int W, double tpk, int *out)
 {
     int n = 0;
     for (int s = 0; s < c->ns; s++) {
         const int wr = c->writer[s];
-        if (c->cand[s] && !v[s].mode && wr >= a && wr < a + W && T(v[s].lastb) < tpk && tpk < T(v[s].cut)) out[n++] = s;
+        if (c->cand[s] && !(ban && ban[s]) && !v[s].mode && wr >= a && wr < a + W && T(v[s].lastb) < tpk && tpk < T(v[s].cut)) out[n++] = s;
     }
     return n;
 }
@@ -210,15 +213,16 @@ static int cmpi(const void *a, const void *b) { return *(const int *)a - *(const
    slot in peak_delta were a fifth of a planned step's build */
 static thread_local int *dl, ndl, dcap, dtrack;
 static thread_local unsigned char *dmark;
-static void touch(int s)
+static void touch(const pctx *c, int s)   /* (and who may be stored over it: its live range's start goes by s's end, slot_events) */
 {
     if (!dtrack || dmark[s]) return;
     dmark[s] = 1, dl[ndl++] = s;
+    if (c->overby && c->overby[s]) touch(c, c->overby[s] - 1);
 }
 static void require(const pctx *c, sv *v, int s, double t, int depth)
 {
     if (!c->inarena[s] || c->pinned[s] || depth > 64) return;
-    touch(s);
+    touch(c, s);
     sv *q = &v[s];
     if (t >= q->s0 && t <= q->e0) return;
     /* (live from s1 means made at s1: a reader at s1 itself, a recompute's copy at the same T(cut) - 100, ran before it - the
@@ -248,6 +252,23 @@ static int re_part(const pctx *c, const sv *v, int s)
     const kern *w = &c->p->k[c->writer[s]];
     return (w->kind == K_GEMM || (w->kind == K_MAP && !w->dw)) && w->part && c->inarena[w->part - 1] ? w->part - 1 : -1;
 }
+
+/* ---- a map stored over the map it is made from ----
+   An elementwise kernel's output takes the memory of an input of the same size, format and layout, when the kernel is the last to read it
+   and reads it only at the element that it writes (nwc_same_index): a gradient taken through a norm and its activation. Two maps and not
+   three while it runs: wind96's step at 1024^3 had five maps of 6.4 GB live in the gradient of its first blocks. The bits are the same.
+   Which input: found once (find_over). Whether under a plan: the input's last live range must end at that very kernel (a recomputation
+   may need it later; a first version that is downloaded after it may not be written over either, its copy runs afterwards). In the arena
+   the two are one item. Only on the GPU, and only kernels without a second output, a reduction or a fused member. NWC_MEM_OVER=0: off */
+static int ovr(const pctx *c, const sv *v, int b)   /* the slot that b is stored over in the plan v, or -1 */
+{
+    if (!c->over || !c->over[b]) return -1;
+    const int a = c->over[b] - 1;
+    return (v[a].mode ? v[a].e1 : v[a].e0) == T(c->writer[b]) && v[b].s0 == T(c->writer[b]) ? a : -1;
+}
+/* the items of it, first[s] and last[s] those of slot s's first and last live range: a slot stored over another made one with it, its own
+   left empty; top[i]: the item that i went into (itself) */
+static int top_of(const int *top, int i) { while (top[i] != i) i = top[i]; return i; }
 
 typedef struct { double t; int64_t d; } ev;
 static int cmpev(const void *a, const void *b)
@@ -293,7 +314,9 @@ static int slot_events(const pctx *c, const sv *v, int s, ev *E)
 {
     int n = 0;
     if (!c->inarena[s]) return 0;
-    E[n++] = (ev){v[s].s0, (int64_t)c->bytes[s]}, E[n++] = (ev){e0x(&v[s]) + 1e-6, -(int64_t)c->bytes[s]};
+    /* (stored over another: from just after that one's end) */
+    const double st = ovr(c, v, s) >= 0 ? v[s].s0 + 2e-6 : v[s].s0;
+    E[n++] = (ev){st, (int64_t)c->bytes[s]}, E[n++] = (ev){fmax(e0x(&v[s]), st) + 1e-6, -(int64_t)c->bytes[s]};
     if (v[s].mode) E[n++] = (ev){v[s].s1, (int64_t)c->bytes[s]}, E[n++] = (ev){v[s].e1 + 1e-6, -(int64_t)c->bytes[s]};
     const int ps = re_part(c, v, s);
     if (ps >= 0) E[n++] = (ev){v[s].s1, (int64_t)c->bytes[ps]}, E[n++] = (ev){v[s].s1 + 1e-6, -(int64_t)c->bytes[ps]};
@@ -371,7 +394,7 @@ static double peak_delta(const pctx *c, const sv *v, const sv *w, double target,
     const int nl = dtrack ? ndl : c->ns;   /* (the written slots in order, or every slot) */
     for (int q = 0; q < nl; q++) {
         const int s = dtrack ? dl[q] : q;
-        if (!c->inarena[s] || !memcmp(&v[s], &w[s], sizeof *v)) continue;
+        if (!c->inarena[s] || (!memcmp(&v[s], &w[s], sizeof *v) && ovr(c, v, s) == ovr(c, w, s))) continue;
         int k = slot_events(c, v, s, t8);
         for (int i = 0; i < k; i++) D[nd++] = (dv){t8[i].t, -t8[i].d, t8[i].d > 0, -1};
         k = slot_events(c, w, s, t8);
@@ -465,7 +488,7 @@ static void require_res(const pctx *c, sv *v)
 }
 static void apply(const pctx *c, sv *v, int s, int mode)
 {
-    touch(s);
+    touch(c, s);
     sv *q = &v[s];
     q->mode = mode;
     q->e1 = q->e0;
@@ -841,19 +864,31 @@ static size_t pack(item *it, int n)
     return best;
 }
 
+static void join_over(const pctx *c, const sv *v, item *it, const int *first, const int *last, int *top, int n)
+{
+    for (int i = 0; i < n; i++) top[i] = i;
+    for (int j = 0; j < c->novl; j++) {
+        const int b = c->ovl[j], a = ovr(c, v, b);
+        if (a < 0) continue;
+        const int ia = top_of(top, last[a]), ib = first[b];
+        it[ia].e = fmax(it[ia].e, it[ib].e), it[ib].b = 0, top[ib] = ia;
+    }
+}
 /* the packed arena of a plan (offsets not kept) */
 static size_t packed(const pctx *c, const sv *v)
 {
     item *it = malloc((size_t)(3 * c->ns + 1) * sizeof *it);
-    int n = 0;
+    int n = 0, *first = malloc(3 * (size_t)(3 * c->ns + 1) * sizeof *first), *lst = first + 3 * c->ns + 1, *top = lst + 3 * c->ns + 1;
     for (int s = 0; s < c->ns; s++) {
         if (!c->inarena[s]) continue;
+        first[s] = lst[s] = n;
         it[n++] = (item){c->bytes[s], 0, c->pinned[s] ? -1e300 : v[s].s0, c->pinned[s] ? 1e300 : e0x(&v[s])};
-        if (v[s].mode) it[n++] = (item){c->bytes[s], 0, v[s].s1, v[s].e1};
+        if (v[s].mode) lst[s] = n, it[n++] = (item){c->bytes[s], 0, v[s].s1, v[s].e1};
         if (v[s].mode == PM_CMP) it[n++] = (item){cmp_bytes(c, s), 0, v[s].e0 + 1, v[s].s1};
     }
+    join_over(c, v, it, first, lst, top, n);
     const size_t r = pack1(it, n, 0, 0);
-    free(it);
+    free(it), free(first);
     return r;
 }
 
@@ -896,6 +931,21 @@ static int cmpop(const void *x, const void *y)
     return (a->a > b->a) - (a->a < b->a);
 }
 
+int nwc_plan_last_over;   /* (the maps of the last plan that are stored over an input: tests) */
+/* the program's offsets: items it[s] a slot's first live range, nslot[s] (none: null) its second, packed */
+static void place(const pctx *c, const sv *v, item *it, const int *nslot, int nall)
+{
+    jprog *p = c->p;
+    int *first = malloc(3 * (size_t)(nall + 1) * sizeof *first), *lst = first + nall + 1, *top = lst + nall + 1;
+    for (int s = 0; s < c->ns; s++) first[s] = s, lst[s] = nslot && v[s].mode ? nslot[s] : s;
+    nwc_plan_last_over = 0;
+    for (int j = 0; j < c->novl; j++) nwc_plan_last_over += ovr(c, v, c->ovl[j]) >= 0;
+    join_over(c, v, it, first, lst, top, nall);
+    p->arena_bytes = pack(it, nall);
+    for (int s = 0; s < nall; s++)
+        if (s >= c->ns || c->inarena[s]) p->slot[s].off = it[top_of(top, s)].off;
+    free(first);
+}
 static void rewrite(pctx *c, sv *v)
 {
     jprog *p = c->p;
@@ -1071,7 +1121,7 @@ static void rewrite(pctx *c, sv *v)
             if (i >= 0 && i < nkn) {
                 int sl[256];
                 const int n = nwc_kslots(p, &nk2[i], sl);
-                fprintf(stderr, "nwc plan who k%d (time %.0f, kind %d, out b%d):\n", i, ktm[i], nk2[i].kind, nk2[i].out);
+                fprintf(stderr, "nwc plan who k%d (time %.0f, kind %d, out b%d): %s\n", i, ktm[i], nk2[i].kind, nk2[i].out, nk2[i].lop ? nk2[i].lop : "?");
                 for (int q = 0; q < n; q++) {
                     int o2 = -1, k2 = 0;
                     for (int s2 = 0; s2 < ns && o2 < 0; s2++)
@@ -1080,8 +1130,9 @@ static void rewrite(pctx *c, sv *v)
                         else if (pslot[s2] == sl[q]) o2 = s2, k2 = 2;
                         else if (cslot[s2] == sl[q]) o2 = s2, k2 = 3;
                     if (o2 >= 0)
-                        fprintf(stderr, "  b%d: %s of b%d (kind %d), mode %d, writer %d, lastb %d cut %d, s0 %.0f e0 %.0f s1 %.0f e1 %.0f\n", sl[q],
-                                (const char *[]){"original", "second version", "partials", "compressed"}[k2], o2, (int)p->slot[o2].kind, v[o2].mode, c->writer[o2],
+                        fprintf(stderr, "  b%d: %s of b%d (%.1f MB, %s), mode %d, writer %d, lastb %d cut %d, s0 %.0f e0 %.0f s1 %.0f e1 %.0f\n", sl[q],
+                                (const char *[]){"original", "second version", "partials", "compressed"}[k2], o2, (double)c->bytes[o2] * 1e-6,
+                                c->writer[o2] >= 0 && p->k[c->writer[o2]].lop ? p->k[c->writer[o2]].lop : "?", v[o2].mode, c->writer[o2],
                                 v[o2].lastb, v[o2].cut, v[o2].s0, v[o2].e0, v[o2].s1, v[o2].e1);
                 }
             }
@@ -1134,9 +1185,7 @@ static void rewrite(pctx *c, sv *v)
     for (int s = ns; s < nall; s++)   /* (a new slot packed at size 0 would sit over live buffers) */
         if (it[s].b < nwc_slot_bytes(&p->slot[s])) nwc_fail("plan: slot %d (of %d new) packed at %zu bytes, %zu wanted", s, nall - ns, it[s].b, nwc_slot_bytes(&p->slot[s]));
     /* (slots outside the arena get no item: size 0, never in conflict) */
-    p->arena_bytes = pack(it, nall);
-    for (int s = 0; s < nall; s++)
-        if ((s < ns && c->inarena[s]) || (s >= ns)) p->slot[s].off = it[s].off;
+    place(c, v, it, nslot, nall);
     nwc_plan_last_cmpshare = 0;
     for (int s = 0; s < ns; s++) {   /* (a compressed slot's bytes, while its copy reads them, are no other buffer's) */
         if (cslot[s] < 0) continue;
@@ -1372,6 +1421,51 @@ static void mem_report(const pctx *c, const sv *v, const char *what, size_t aren
 }
 
 static double now_s(void);
+/* ---- a remedy taken back, when no further one helps ----
+   A buffer made again is made from others, and those have to stay (or be made again themselves) from there on, each once. wind96 at 1024^3:
+   the three maps of the first block all made again at one kernel, the last from the other two, so that five of 6.4 GB were live where the
+   last one kept leaves two. So where the greedy stalls above its target, its plan is put aside (the best so far), the recomputed buffer whose
+   taking back leaves least live at the peak's time is taken back for good, and the greedy goes on: the peaks that the buffer raises elsewhere
+   have remedies of their own. Where that stalls at a higher peak, the plan put aside is taken up again and the next one tried, TB_TRY of them in all.
+   NWC_MEM_BACK=0: off */
+enum { TB_TRY = 24 };
+typedef struct { int s, m; double cost; } remedy;   /* (a slot, its mode, the seconds it was priced at) */
+typedef struct {
+    remedy *r;   /* the remedies so far, in order, one of a slot at most */
+    int n;
+    char *ban;   /* taken back: not recomputed again */
+} remset;
+/* the plan v of the remedies of q but the i-th (-1: of them all) */
+static void plan_of(const pctx *c, const sv *v0, sv *v, const remset *q, int i)
+{
+    memcpy(v, v0, (size_t)c->ns * sizeof *v);
+    for (int k = 0; k < q->n; k++)
+        if (k != i && !v[q->r[k].s].mode) apply_m(c, v, q->r[k].s, q->r[k].m);
+}
+static double live_at(const pctx *c, const sv *v, double t)
+{
+    double b = 0;
+    ev e[8];
+    for (int s = 0; s < c->ns; s++)
+        for (int k = slot_events(c, v, s, e) - 1; k >= 0; k--) b += e[k].t <= t ? (double)e[k].d : 0;
+    return b;
+}
+static void take_out(remset *q, int i) { q->ban[q->r[i].s] = 1, q->n--, memmove(&q->r[i], &q->r[i + 1], (size_t)(q->n - i) * sizeof *q->r); }
+/* the one of q's recomputed buffers live at the peak's time (v its plan) to take back, -1: none left that is not in tried (then it is) and leaves less there */
+static int take_back(const pctx *c, const sv *v0, const sv *v, sv *w, const remset *q, char *tried, double tpk, double pk0)
+{
+    int best = -1, n = 0;
+    double bl = .99 * pk0;
+    for (int i = 0; i < q->n && n < 32; i++) {
+        const int s = q->r[i].s;
+        if (q->r[i].m != PM_RE || tried[s] || v[s].mode != PM_RE || (double)c->bytes[s] < .01 * pk0 || tpk < v[s].s1 || tpk > v[s].e1) continue;
+        n++, plan_of(c, v0, w, q, i);
+        const double l = live_at(c, w, tpk);
+        if (l < bl) bl = l, best = i;
+    }
+    if (best >= 0) tried[q->r[best].s] = 1;
+    return best;
+}
 /* one mix of the chooser (a thread each): the greedy from the unplanned state under its remedies */
 typedef struct {
     pctx *c;
@@ -1379,7 +1473,7 @@ typedef struct {
     sv *v;
     int allow_re, allow_off, allow_cmp, allow_win, overlap, gpu;
     double target0, hcap;   /* (hcap: the offloads' host bytes at most, 0 none: NWC_MEM_HOSTCAP / the automatic overlap's) */
-    int nre, noff, ncmp, nwin, nit;
+    int nre, noff, ncmp, nwin, nit, nback;
     double extra;
     size_t arena;
 } mixjob;
@@ -1397,6 +1491,12 @@ static void *mix_run(void *arg)
     ev *E = malloc((size_t)(8 * ns + 4) * sizeof *E);
     dv *D = malloc((size_t)(16 * ns + 4) * sizeof *D);
     int *sc = malloc(((size_t)ns + 1) * sizeof *sc);
+    const int back_on = allow_re && !(getenv("NWC_MEM_BACK") && !atoi(getenv("NWC_MEM_BACK")));
+    remset q0, qb;   /* (the remedies so far; those of the best plan put aside: take_back) */
+    q0.n = qb.n = 0, q0.r = malloc(((size_t)ns + 1) * sizeof *q0.r), qb.r = malloc(((size_t)ns + 1) * sizeof *qb.r), q0.ban = calloc((size_t)ns + 1, 1), qb.ban = calloc((size_t)ns + 1, 1);
+    char *tried = malloc((size_t)ns + 1), *ban = q0.ban;
+    double bpk = 0, btpk = 0;   /* (the plan put aside: its peak, 0 none, and when) */
+    int ntry = 0;
     int nre = 0, noff = 0, ncmp = 0, nwin = 0, nit = 0;
     double extra = 0, ta, xoff = 0;   /* (xoff: the overlapped offloads' costs as picked) */
     size_t arena;
@@ -1436,7 +1536,7 @@ static void *mix_run(void *arg)
             for (int q = 0; q < nsc; q++) {
                 const int s = sc[q];
                 for (int m = PM_RE; m <= PM_OFFA; m++) {
-                    if ((m == PM_RE && (!allow_re || win_only)) || (m == PM_OFF && (!allow_off || overlap)) || (m == PM_OFFA && (!allow_off || !overlap)) ||
+                    if ((m == PM_RE && (!allow_re || win_only || ban[s])) || (m == PM_OFF && (!allow_off || overlap)) || (m == PM_OFFA && (!allow_off || !overlap)) ||
                         (m == PM_CMP && (!allow_cmp || !cmp_ok(c, s))) || ((m == PM_OFF || m == PM_OFFA) && hcap > 0 && hsum + (double)c->bytes[s] > hcap))
                         continue;
                     untouch(w, v);
@@ -1463,7 +1563,7 @@ static void *mix_run(void *arg)
                 double wb[PL_WIN];
                 for (int si = 0; si < 3; si++)
                     for (int a = 0; a < kpk; a += pl_wscale[si] / 2) {
-                        const int n = win_members(c, v, a, pl_wscale[si], tpk, sc);
+                        const int n = win_members(c, v, ban, a, pl_wscale[si], tpk, sc);
                         if (n < 2) continue;
                         double b = 0;
                         for (int i = 0; i < n; i++) b += (double)c->bytes[sc[i]];
@@ -1474,7 +1574,7 @@ static void *mix_run(void *arg)
                         wb[j] = b, wa[j] = a, wsc[j] = si;
                     }
                 for (int q = 0; q < nw; q++) {
-                    const int n = win_members(c, v, wa[q], pl_wscale[wsc[q]], tpk, sc);
+                    const int n = win_members(c, v, ban, wa[q], pl_wscale[wsc[q]], tpk, sc);
                     untouch(w, v);
                     double cost = 0;
                     for (int i = 0; i < n; i++) apply(c, w, sc[i], PM_RE), cost += c->kt[c->writer[sc[i]]];
@@ -1494,12 +1594,12 @@ static void *mix_run(void *arg)
             double freed = 0;
             for (int j = 0; j < nb; j++) {
                 if (bm[j] >= PM_WIN0) {   /* (a window: its members now; none left when an earlier pick took them) */
-                    const int n = win_members(c, v, bsl[j], pl_wscale[bm[j] - PM_WIN0], tpk, sc);
+                    const int n = win_members(c, v, ban, bsl[j], pl_wscale[bm[j] - PM_WIN0], tpk, sc);
                     double b = 0;
                     for (int i = 0; i < n; i++) b += (double)c->bytes[sc[i]];
                     if (n < 2 || (j && freed + b > 0.5 * (pk0 - target))) continue;
-                    for (int i = 0; i < n; i++) apply(c, v, sc[i], PM_RE);
-                    freed += b, extra += bc[j], nre += n, nwin++;
+                    for (int i = 0; i < n; i++) apply(c, v, sc[i], PM_RE), q0.r[q0.n++] = (remedy){sc[i], PM_RE, c->kt[c->writer[sc[i]]]};
+                    freed += b, nwin++;
                     continue;
                 }
                 if (v[bsl[j]].mode || (j && freed + (double)c->bytes[bsl[j]] > 0.5 * (pk0 - target))) continue;
@@ -1508,14 +1608,27 @@ static void *mix_run(void *arg)
                     hsum += (double)c->bytes[bsl[j]];
                 }
                 apply_m(c, v, bsl[j], bm[j]);
-                freed += (double)c->bytes[bsl[j]], extra += bc[j];
-                if (bm[j] == PM_OFFA) xoff += bc[j];
-                if (bm[j] == PM_RE) nre++;
-                else if (bm[j] == PM_CMP) ncmp++;
-                else noff++;
+                q0.r[q0.n++] = (remedy){bsl[j], bm[j], bc[j]};
+                freed += (double)c->bytes[bsl[j]];
+            }
+            if (!nb && back_on && ntry < TB_TRY) {
+                if (!bpk || pk0 < .999 * bpk) {   /* (the best so far: put aside) */
+                    bpk = pk0, btpk = tpk, qb.n = q0.n;
+                    memcpy(qb.r, q0.r, (size_t)q0.n * sizeof *q0.r), memcpy(qb.ban, ban, (size_t)ns), memset(tried, 0, (size_t)ns);
+                } else {
+                    q0.n = qb.n;
+                    memcpy(q0.r, qb.r, (size_t)q0.n * sizeof *q0.r), memcpy(ban, qb.ban, (size_t)ns), plan_of(c, v0, v, &q0, -1);
+                }
+                const int b = take_back(c, v0, v, w, &q0, tried, btpk, bpk);
+                if (b >= 0) take_out(&q0, b), plan_of(c, v0, v, &q0, -1), ntry++, j->nback++, nb = 1;
             }
             if (!nb || now_s() - ta > 60) break;
         }
+        if (bpk && peak(c, v, 0, nullptr, E, nullptr) > bpk) {   /* (the plan put aside is the best) */
+            q0.n = qb.n;
+            memcpy(q0.r, qb.r, (size_t)q0.n * sizeof *q0.r), memcpy(ban, qb.ban, (size_t)ns), plan_of(c, v0, v, &q0, -1);
+        }
+        bpk = 0;
         arena = packed(c, v);
         target -= (double)arena - peak(c, v, 0, nullptr, E, nullptr);   /* fragmentation: aim lower */
         if (now_s() - ta > 60) break;
@@ -1523,6 +1636,11 @@ static void *mix_run(void *arg)
     /* (the overlapped offloads' cost as the plan has them all: each was priced as it was picked, and later picks share the copy
        streams in its gap - mega ft2 P512 on a 5090 (S2): 13 offloads priced 0.1 ms in all, 366 ms by the plan they made, 330 ms
        measured against the plan recomputing (vast job 1483) - so the mixes compare at what their copies will cost) */
+    nre = noff = ncmp = 0, extra = xoff = 0;
+    for (int i = 0; i < q0.n; i++) {
+        const int m = q0.r[i].m;
+        nre += m == PM_RE, ncmp += m == PM_CMP, noff += m == PM_OFF || m == PM_OFFA, extra += q0.r[i].cost, xoff += m == PM_OFFA ? q0.r[i].cost : 0;
+    }
     if (overlap && !(hcap < 0) && tl_floor()) {   /* (NWC_PLAN_TL=0: as picked) */
         double xo = 0;
         for (int s = 0; s < ns; s++)
@@ -1530,7 +1648,7 @@ static void *mix_run(void *arg)
         extra += xo - xoff;
     }
     j->nre = nre, j->noff = noff, j->ncmp = ncmp, j->nwin = nwin, j->nit = nit, j->extra = extra, j->arena = arena;
-    free(w), free(E), free(D), free(sc);
+    free(w), free(E), free(D), free(sc), free(q0.r), free(qb.r), free(q0.ban), free(qb.ban), free(tried);
     return nullptr;
 }
 
@@ -1574,6 +1692,33 @@ static void ov_peak_say(void)
     if (!getenv("NWC_QUIET")) fprintf(stderr, "nwc plan: host peak %.1f GB (VmHWM; the offload choice predicted %.1f GB)\n", proc_mem("VmHWM") / 1e9, ov_pred / 1e9);
 }
 static size_t pin_room_held(void);
+/* ovr's pairs: each elementwise kernel's output and the input it may be stored over (the uses still in the kernels' order) */
+static void find_over(pctx *c, const char *multi, const char *isroot)
+{
+    const jprog *p = c->p;
+    for (int i = 0; i < c->nk; i++) {
+        const kern *k = &p->k[i];
+        const int b = k->out;
+        const jslot *q = &p->slot[b];
+        if (k->kind != K_MAP || k->redop != R_NONE || k->nred || k->nxo || k->nst || k->part || k->wpart || k->shs1 || k->hm > 1 || k->ar || k->dw || k->q2) continue;
+        if (q->kind != SB_TEMP || !c->inarena[b] || c->pinned[b] || multi[b] || c->writer[b] != i || c->nuse[b] < 2 || c->use[b][0] != i || q->cl || c->bytes[b] < 1 << 20) continue;
+        int64_t dn = 1;
+        for (int d = 0; d < k->rank; d++) dn *= k->shape[d];
+        if (dn != q->numel) continue;
+        int best = -1, sl[256];
+        const int n = nwc_kslots(p, k, sl);
+        for (int j = 0; j < n; j++) {
+            const int a = sl[j];
+            const jslot *r = &p->slot[a];
+            if (a == b || r->kind != SB_TEMP || !c->inarena[a] || c->pinned[a] || isroot[a] || r->cl || r->dt != q->dt || r->numel != q->numel || c->writer[a] < 0) continue;
+            int last = -1;
+            for (int u = 0; u < c->nuse[a]; u++) last = c->use[a][u] > last ? c->use[a][u] : last;
+            if (last != i || !nwc_same_index(k, a)) continue;
+            if (best < 0 || (multi[a] && !multi[best])) best = a;   /* (rather one that the planner cannot move or make again) */
+        }
+        if (best >= 0) c->over[b] = best + 1, c->overby[best] = b + 1, c->ovl[c->novl++] = b;
+    }
+}
 int nwc_plan_last_bd, nwc_plan_last_rsplit, nwc_plan_last_written;   /* (tests: recomputed convs with bd; recomputed reductions with partials of their own; candidates refused, a buffer they read written again) */
 void nwc_plan(jprog *p)
 {
@@ -1632,6 +1777,8 @@ void nwc_plan(jprog *p)
     for (int s = 0; s < ns; s++)
         if (c.pinned[s] && c.writer[s] >= 0 && p->k[c.writer[s]].kind == K_CONVW) c.pinned[s] = 0;
     for (int r = 0; r < p->nroot; r++) isroot[p->root[r].slot] = 1;
+    c.over = calloc((size_t)ns + 1, sizeof *c.over), c.overby = calloc((size_t)ns + 1, sizeof *c.overby), c.ovl = malloc(((size_t)ns + 1) * sizeof *c.ovl);
+    if (gpu && !(getenv("NWC_MEM_OVER") && !atoi(getenv("NWC_MEM_OVER")))) find_over(&c, multi, isroot);
     sv *v = calloc((size_t)ns + 1, sizeof *v);
     for (int s = 0; s < ns; s++) {
         if (c.nuse[s]) qsort(c.use[s], (size_t)c.nuse[s], sizeof **c.use, cmpi);
@@ -1725,6 +1872,7 @@ void nwc_plan(jprog *p)
     for (int s = 0; s < ns; s++) ncand += c.cand[s];
     double extra = 0;
     size_t arena = packed(&c, v);
+    const size_t arena0v = arena;
     if (nwc_mem_report()) mem_report(&c, v, "unplanned", arena);
     sv *w = malloc(((size_t)ns + 1) * sizeof *w), *v0 = malloc(((size_t)ns + 1) * sizeof *v0);
     memcpy(v0, v, (size_t)ns * sizeof *v);
@@ -1778,6 +1926,9 @@ replan:;
                 nwc_remark("mem", 3, p, -1, nullptr, "mem-choice", -1, nullptr,
                            "plan with %s: arena %.1f MB %s the budget, %d recomputed (%d windows), %d offloaded, %d compressed, +%.1f ms estimated",
                            aname[m], (double)J[m].arena / 1e6, fit ? "within" : "over", J[m].nre, J[m].nwin, J[m].noff, J[m].ncmp, J[m].extra * 1e3);
+            if (getenv("NWC_PLAN_VERBOSE") && !strcmp(getenv("NWC_PLAN_VERBOSE"), "5"))
+                fprintf(stderr, "nwc plan: %s: arena %.1f MB (at most %.1f), %d recomputed, %d taken back, %d offloaded, +%.1f ms, %d rounds\n", aname[m], (double)J[m].arena / 1e6, target0 / 1e6, J[m].nre, J[m].nback,
+                        J[m].noff, J[m].extra * 1e3, J[m].nit);
             /* (NWC_MEM_CHOOSE=0: the first that fits, mix 0 then 3, as before the chooser) */
             if (bat < 0 || (fit && (!bfit || (choose && J[m].extra < J[bat].extra))) || (!fit && !bfit && J[m].arena < J[bat].arena)) bat = m, bfit = fit;
         }
@@ -1909,9 +2060,7 @@ replan:;
         item *it = calloc((size_t)ns + 1, sizeof *it);
         for (int s = 0; s < ns; s++)
             if (c.inarena[s]) it[s] = (item){c.bytes[s], 0, c.pinned[s] ? -1e300 : v[s].s0, c.pinned[s] ? 1e300 : e0x(&v[s])};
-        p->arena_bytes = pack(it, ns);
-        for (int s = 0; s < ns; s++)
-            if (c.inarena[s]) p->slot[s].off = it[s].off;
+        place(&c, v, it, nullptr, ns);
         free(it);
     }
     if (getenv("NWC_NO_PLAN") && strcmp(getenv("NWC_NO_PLAN"), "0")) {   /* every buffer its own memory (as before the planner) */
@@ -1938,11 +2087,29 @@ replan:;
                     persist_dev_bytes() / 1e9, held);
         }
     }
+    double inb = 0;   /* (jit.c inputs_prefetch's, for a step that another follows) */
+    for (int s = 0; s < ns && gpu; s++) inb += p->slot[s].kind == SB_INPUT && c.bytes[s] >= 1 << 20 ? (double)c.bytes[s] : 0;
     if (getenv("NWC_PLAN_VERBOSE") && strcmp(getenv("NWC_PLAN_VERBOSE"), "0"))
         fprintf(stderr, "nwc plan: %d kernels, buffers %.1f MB, live peak %.1f MB, arena %.1f MB (budget %.1f MB%s less %.1f MB parameters): "
-                        "%d recomputed (%d windows), %d offloaded (%.1f MB host), +%.2f ms estimated, %d compressed; %d candidates, %d rounds, %.1f s\n",
+                        "%d recomputed (%d windows), %d offloaded (%.1f MB host), +%.2f ms estimated, %d compressed; %d candidates, %d rounds, %.1f s; on the card besides, up to %.1f MB: second copies of the inputs\n",
                 nk, naive / 1e6, live / 1e6, p->arena_bytes / 1e6, budget / 1e6, autob ? " free" : "", nwc_persist_bytes() / 1e6, nre, nwin, noff, p->host_bytes / 1e6,
-                extra * 1e3, ncmp, ncand, nit, now_s() - t0);
+                extra * 1e3, ncmp, ncand, nit, now_s() - t0, inb / 1e6);
+    if (getenv("NWC_PLAN_VERBOSE") && !strcmp(getenv("NWC_PLAN_VERBOSE"), "5") && budget && (double)arena0v > target0) {   /* (5: what is live at the plan's peak, and what making it again reads) */
+        double tpk = 0;
+        peak(&c, v, 0, nullptr, E, &tpk);
+        for (int s = 0; s < ns; s++)
+            if (v[s].mode && (double)c.bytes[s] >= 3e-2 * live)
+                fprintf(stderr, "nwc plan: %s b%d %.1f MB (k%d %s) %.1f..%.1f, %.1f..%.1f\n", v[s].mode == PM_RE ? "recomputed" : "moved", s, c.bytes[s] / 1e6, c.writer[s], p->k[c.writer[s]].lop ? p->k[c.writer[s]].lop : "?",
+                        v[s].s0 / 1e3, v[s].e0 / 1e3, v[s].s1 / 1e3, v[s].e1 / 1e3);
+        for (int s = 0; s < ns; s++) {
+            const int live1 = tpk >= v[s].s0 && tpk <= v[s].e0, live2 = v[s].mode && tpk >= v[s].s1 && tpk <= v[s].e1;
+            if (!c.inarena[s] || (!live1 && !live2) || (double)c.bytes[s] < 1e-2 * live) continue;
+            fprintf(stderr, "nwc plan: at %.1f: b%d %.1f MB mode %d %.1f..%.1f, %.1f..%.1f lastb %d cut %d%s; writer k%d reads", tpk / 1e3, s, c.bytes[s] / 1e6, v[s].mode, v[s].s0 / 1e3,
+                    v[s].e0 / 1e3, v[s].s1 / 1e3, v[s].e1 / 1e3, v[s].lastb, v[s].cut, c.cand[s] ? " (a candidate)" : "", c.writer[s]);
+            for (int j = 0; j < c.nin[s]; j++) if (c.bytes[c.in[s][j]] > 1 << 20) fprintf(stderr, " b%d(%.1f MB, to %.1f)", c.in[s][j], c.bytes[c.in[s][j]] / 1e6, v[c.in[s][j]].e0 / 1e3);
+            fprintf(stderr, "\n");
+        }
+    }
     if (getenv("NWC_PLAN_VERBOSE") && !strcmp(getenv("NWC_PLAN_VERBOSE"), "2"))   /* (2: the buffers written by reductions through partials) */
         for (int s = 0; s < ns; s++)
             if (c.writer[s] >= 0 && p->k[c.writer[s]].part && p->k[c.writer[s]].out == s)
@@ -1964,7 +2131,7 @@ replan:;
             fprintf(stderr, "\n");
         }
     for (int s = 0; s < ns; s++) free(c.use[s]), free(c.in[s]);
-    free(c.nocmp), free(c.inarena), free(c.pinned), free(c.cand), free(c.bytes), free(c.writer), free(c.use), free(c.nuse), free(c.in), free(c.nin), free(c.kt), free(c.kcum);
+    free(c.nocmp), free(c.inarena), free(c.pinned), free(c.cand), free(c.bytes), free(c.writer), free(c.use), free(c.nuse), free(c.in), free(c.nin), free(c.kt), free(c.kcum), free(c.over), free(c.overby), free(c.ovl);
     free(multi), free(isroot), free(v), free(v0), free(w), free(E), free(sc);
 }
 
@@ -2119,10 +2286,39 @@ static void *nwc_pin_alloc(size_t n, int *reg)
     if (h) __atomic_fetch_add(&pin_bytes, n, __ATOMIC_RELAXED);
     return h;
 }
+/* MemAvailable, bytes; -1: not told */
+long long nwc_host_avail(void)
+{
+    long long avail = -1, kb;
+    FILE *f = fopen("/proc/meminfo", "r");
+    char ln[256];
+    while (f && fgets(ln, sizeof ln, f))
+        if (sscanf(ln, "MemAvailable: %lld kB", &kb) == 1) avail = kb * 1024;
+    if (f) fclose(f);
+    return avail;
+}
+/* whether n bytes of host memory can be had: Windows is asked to promise them all once, which a limit on the process (a job's) refuses too;
+   elsewhere MemAvailable tells. malloc and mmap say yes to everything, and the first touch of a page that cannot be had ends the process -
+   a plan's 9.5 GB of moved buffers under a limit of 9 was a SIGSEGV in pin_touch's threads, with no word of what was too large */
+int nwc_host_room(size_t n)
+{
+    void *k = dlopen("kernel32.dll", RTLD_NOW);
+    if (!k) {
+        const long long a = nwc_host_avail();
+        return a < 0 || (long long)n <= a;
+    }
+    typedef long (*fn)(...);
+    const fn get = (fn)dlsym(k, "VirtualAlloc"), put = (fn)dlsym(k, "VirtualFree");
+    const long p = get && put ? get(0L, (long)n, 0x3000L /* reserve, commit */, 4L /* read, write */) : 1;
+    if (p > 1) put(p, 0L, 0x8000L);
+    dlclose(k);
+    return p != 0;
+}
 static void *nwc_pin_alloc0(size_t n, int *reg)
 {
     void *h = nullptr;
     *reg = 0;
+    if (!nwc_host_room(n)) return nullptr;
     const char *e = getenv("NWC_PIN_PAR");
     if (!(e && !strcmp(e, "0")) && n >= ((size_t)64 << 20)) {
         char *m = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -2225,23 +2421,15 @@ static void xfer_issue(jprog *p, int i, void **B, void *stream, jxstate *X)
             X->xhn = p->host_bytes ? p->host_bytes : 1;
             if (!(X->xhost = nwc_pin_alloc(X->xhn, &X->xreg))) {
                 /* (the offloaded buffers' pinned host copy: with too little RAM, or the driver's mapping refused, say which and how much) */
-                long long avail = -1, total = -1;
-                FILE *mi = fopen("/proc/meminfo", "r");
-                char ln[256];
-                while (mi && fgets(ln, sizeof ln, mi)) {
-                    long long kb;
-                    if (sscanf(ln, "MemAvailable: %lld kB", &kb) == 1) avail = kb * 1024;
-                    else if (sscanf(ln, "MemTotal: %lld kB", &kb) == 1) total = kb * 1024;
-                }
-                if (mi) fclose(mi);
-                nwc_fail("plan: %.1f GB of pinned host memory for the offloaded buffers refused (the host: %.1f GB available of %.1f GB%s); "
+                const long long avail = nwc_host_avail();
+                nwc_fail("plan: %.1f GB of pinned host memory for the offloaded buffers refused (the host: %.1f GB available%s); "
                          "a larger NWC_VRAM, a smaller patch or batch, or a host with more memory",
-                         p->host_bytes / 1e9, avail / 1e9, total / 1e9,
-                         avail >= 0 && (long long)p->host_bytes > avail ? ": not enough" : ": the driver refused it");
+                         p->host_bytes / 1e9, avail / 1e9,
+                         avail >= 0 && (long long)p->host_bytes > avail ? ": not enough" : ": a limit on this process, or the driver refused it");
             }
         } else {
             X->xhn = p->host_bytes ? p->host_bytes : 1;
-            if (!(X->xhost = malloc(X->xhn))) nwc_fail("out of memory");
+            if (!nwc_host_room(X->xhn) || !(X->xhost = malloc(X->xhn))) nwc_fail("plan: %.1f GB of host memory for the buffers moved out refused (%.1f GB available)", X->xhn / 1e9, nwc_host_avail() / 1e9);
             __atomic_fetch_add(&pin_bytes, X->xhn, __ATOMIC_RELAXED);   /* (counted as a room: NWC_HOST_REPORT) */
         }
     }
